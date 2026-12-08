@@ -1,0 +1,351 @@
+// std/ultra_mem.zc — ZC 0.01% Ultra-Memory Engine.
+// Canonical zero-mut wrapper over `csrc/zcvid_ultra_mem.h`.
+// Provides:
+//   1. Catalytic Memory (`ZcCatalyticBorrow` / `cat_borrow_dirty`, GF(256) DAG, prefix fold)
+//   2. Execute-Without-Decompressing Succinct LOUDS Trees (`ZcLoudsTree`, ~2.38 bits/node)
+//   3. Adaptive Block Frame-of-Reference 64-Element Arrays (`ZcFor64Array`, O(1) random read)
+//   4. Arbitrary 1..63-Bit BitBuffer, Fixed-Point `q8.4`/`q12.4`, 5-Byte `ZcPackedEntity5`,
+//      Bipolar Opposing Arena (`ZcBipolarArena`), and Zero-Stack O(1) Schorr-Waite Traversal.
+
+cimport "zcvid_ultra_mem.h"
+
+pub const LOUDS_NONE: i32 := -1i32
+pub const SW_NONE: i32 := -1i32
+pub const FOR64_BLOCK_LEN: u32 := 64u32
+pub const Q8_4_MAX: u16 := 4095u16
+pub const Q12_4_MAX: u16 := 65535u16
+
+// --- 0. Portable Bitwise Primitives ---
+
+pub fn umem_popcount64(x: u64) -> u32 {
+    zc_umem_popcount64(x)
+}
+
+pub fn umem_popcount64_swar(x: u64) -> u32 {
+    zc_umem_popcount64_swar(x)
+}
+
+pub fn umem_select1_u64(word: u64, k: u32) -> u32 {
+    zc_umem_select1_u64(word, k)
+}
+
+pub fn umem_select0_u64(word: u64, k: u32) -> u32 {
+    zc_umem_select0_u64(word, k)
+}
+
+pub fn umem_bit_width_u32(v: u32) -> u8 {
+    zc_umem_bit_width_u32(v)
+}
+
+// --- 1. Pillar 1: Catalytic Memory (`borrow_dirty`) ---
+
+pub fn cat_borrow_dirty(dirty: u8[]) -> ZcCatalyticBorrow {
+    zc_cat_borrow_dirty(as_mut_bytes_ptr(dirty), u64(dirty.len))
+}
+
+pub fn cat_xor_byte(cat: &ZcCatalyticBorrow, idx: u64, mask: u8) -> bool {
+    zc_cat_xor_byte(as_ptr(cat), idx, mask)
+}
+
+pub fn cat_add_u64(cat: &ZcCatalyticBorrow, byte_off: u64, delta: u64) -> bool {
+    zc_cat_add_u64(as_ptr(cat), byte_off, delta)
+}
+
+pub fn cat_sub_u64(cat: &ZcCatalyticBorrow, byte_off: u64, delta: u64) -> bool {
+    zc_cat_sub_u64(as_ptr(cat), byte_off, delta)
+}
+
+pub fn cat_gf256_mul(a: u8, b: u8) -> u8 {
+    zc_cat_gf256_mul(a, b)
+}
+
+pub fn cat_gf256_madd(cat: &ZcCatalyticBorrow, dst_idx: u64, a: u8, b: u8) -> bool {
+    zc_cat_gf256_madd(as_ptr(cat), dst_idx, a, b)
+}
+
+pub fn cat_gf256_madd_reg(
+    cat: &ZcCatalyticBorrow,
+    dst_idx: u64,
+    src_idx: u64,
+    coeff: u8,
+) -> bool {
+    zc_cat_gf256_madd_reg(as_ptr(cat), dst_idx, src_idx, coeff)
+}
+
+pub fn cat_dag_reach_gf256(
+    cat: &ZcCatalyticBorrow,
+    n_nodes: u64,
+    const edge_src: u32[],
+    const edge_dst: u32[],
+    const edge_w: u8[],
+    src: u32,
+    dst: u32,
+    out_val: u8[],
+) -> bool {
+    n_edges := u64(edge_src.len)
+    cold if u64(edge_dst.len) < n_edges => return false
+    cold if u64(edge_w.len) < n_edges => return false
+    cold if u64(out_val.len) < 1u64 => return false
+    zc_cat_dag_reach_gf256(
+        as_ptr(cat),
+        n_nodes,
+        as_ptr(edge_src),
+        as_ptr(edge_dst),
+        as_ptr(edge_w),
+        n_edges,
+        src,
+        dst,
+        as_mut_bytes_ptr(out_val),
+    )
+}
+
+pub fn cat_prefix_fold_dirty(
+    cat: &ZcCatalyticBorrow,
+    n_lanes: u64,
+    const input: u64[],
+    out_fold: u64[],
+) -> bool {
+    cold if u64(out_fold.len) < 1u64 => return false
+    zc_cat_prefix_fold_dirty(
+        as_ptr(cat),
+        n_lanes,
+        as_ptr(input),
+        u64(input.len),
+        as_ptr(out_fold),
+    )
+}
+
+// --- 2. Pillar 2: Execute-Without-Decompressing Succinct LOUDS Tree ---
+
+pub fn louds_empty() -> ZcLoudsTree {
+    zc_louds_empty()
+}
+
+pub fn louds_bits_words(n_nodes: u64) -> u64 {
+    zc_louds_bits_words(n_nodes)
+}
+
+pub fn louds_superblock_count(n_nodes: u64) -> u64 {
+    zc_louds_superblock_count(n_nodes)
+}
+
+pub fn louds_block_count(n_nodes: u64) -> u64 {
+    zc_louds_block_count(n_nodes)
+}
+
+pub fn louds_bytes_used(tree: &ZcLoudsTree) -> u64 {
+    zc_louds_bytes_used(as_ptr(tree))
+}
+
+pub fn louds_build_from_degrees(
+    tree: &ZcLoudsTree,
+    const degrees: u32[],
+    bits_buf: u64[],
+    sb_buf: u32[],
+    blk_buf: u8[],
+) -> bool {
+    n_nodes := u64(degrees.len)
+    cold if n_nodes == 0u64 => return false
+    cold if u64(bits_buf.len) < zc_louds_bits_words(n_nodes) => return false
+    cold if u64(sb_buf.len) < zc_louds_superblock_count(n_nodes) => return false
+    cold if u64(blk_buf.len) < zc_louds_block_count(n_nodes) => return false
+    zc_louds_build_from_degrees(
+        as_ptr(tree),
+        as_ptr(degrees),
+        n_nodes,
+        as_ptr(bits_buf),
+        as_ptr(sb_buf),
+        as_mut_bytes_ptr(blk_buf),
+    )
+}
+
+pub fn louds_rank1(tree: &ZcLoudsTree, pos: u64) -> u64 {
+    zc_louds_rank1(as_ptr(tree), pos)
+}
+
+pub fn louds_select1(tree: &ZcLoudsTree, k: u64) -> u64 {
+    zc_louds_select1(as_ptr(tree), k)
+}
+
+pub fn louds_select0(tree: &ZcLoudsTree, k: u64) -> u64 {
+    zc_louds_select0(as_ptr(tree), k)
+}
+
+pub fn louds_first_child(tree: &ZcLoudsTree, node_id: u32) -> i32 {
+    zc_louds_first_child(as_ptr(tree), node_id)
+}
+
+pub fn louds_degree(tree: &ZcLoudsTree, node_id: u32) -> u32 {
+    zc_louds_degree(as_ptr(tree), node_id)
+}
+
+pub fn louds_parent(tree: &ZcLoudsTree, node_id: u32) -> i32 {
+    zc_louds_parent(as_ptr(tree), node_id)
+}
+
+// --- 3. Pillar 3: Adaptive Block Frame-of-Reference (`ZcFor64Array`) ---
+
+pub fn for64_meta_zero() -> ZcFor64BlockMeta {
+    zc_for64_meta_zero()
+}
+
+pub fn for64_empty() -> ZcFor64Array {
+    zc_for64_empty()
+}
+
+pub fn for64_block_count(len: u64) -> u64 {
+    zc_for64_block_count(len)
+}
+
+pub fn for64_max_bitstream_words(len: u64) -> u64 {
+    zc_for64_max_bitstream_words(len)
+}
+
+pub fn for64_bytes_used(arr: &ZcFor64Array) -> u64 {
+    zc_for64_bytes_used(as_ptr(arr))
+}
+
+pub fn for64_meta_bit_width(m: ZcFor64BlockMeta) -> u8 {
+    zc_for64_meta_bit_width(m)
+}
+
+pub fn for64_meta_bit_offset(m: ZcFor64BlockMeta) -> u32 {
+    zc_for64_meta_bit_offset(m)
+}
+
+pub fn for64_build(
+    arr: &ZcFor64Array,
+    const src: u32[],
+    blocks_buf: ZcFor64BlockMeta[],
+    bitstream_buf: u64[],
+) -> bool {
+    n := u64(src.len)
+    cold if u64(blocks_buf.len) < zc_for64_block_count(n) => return false
+    zc_for64_build(
+        as_ptr(arr),
+        as_ptr(src),
+        n,
+        as_ptr(blocks_buf),
+        as_ptr(bitstream_buf),
+        u64(bitstream_buf.len),
+    )
+}
+
+pub fn for64_get(arr: &ZcFor64Array, idx: u64) -> u32 {
+    zc_for64_get(as_ptr(arr), idx)
+}
+
+// --- 4. Pillar 4: BitBuffer (1..63b), q8.4/q12.4, Entity5, Bipolar & Schorr-Waite ---
+
+pub fn bitbuf_get_u64(const buf: u8[], bit_pos: u64, width: u32) -> u64 {
+    zc_bitbuf_get_u64(as_ptr(buf), u64(buf.len), bit_pos, width)
+}
+
+pub fn bitbuf_set_u64(buf: u8[], bit_pos: u64, width: u32, val: u64) -> bool {
+    zc_bitbuf_set_u64(as_mut_bytes_ptr(buf), u64(buf.len), bit_pos, width, val)
+}
+
+pub fn q8_4_from_raw(raw: u16) -> ZcQ8_4 {
+    zc_q8_4_from_raw(raw)
+}
+
+pub fn q8_4_from_parts(int_part: u8, frac_16ths: u8) -> ZcQ8_4 {
+    zc_q8_4_from_parts(int_part, frac_16ths)
+}
+
+pub fn q8_4_int_part(q: ZcQ8_4) -> u8 {
+    zc_q8_4_int_part(q)
+}
+
+pub fn q8_4_frac_part(q: ZcQ8_4) -> u8 {
+    zc_q8_4_frac_part(q)
+}
+
+pub fn q8_4_add(a: ZcQ8_4, b: ZcQ8_4) -> ZcQ8_4 {
+    zc_q8_4_add(a, b)
+}
+
+pub fn q8_4_sub(a: ZcQ8_4, b: ZcQ8_4) -> ZcQ8_4 {
+    zc_q8_4_sub(a, b)
+}
+
+pub fn q8_4_mul(a: ZcQ8_4, b: ZcQ8_4) -> ZcQ8_4 {
+    zc_q8_4_mul(a, b)
+}
+
+pub fn q12_4_from_parts(int_part: u16, frac_16ths: u8) -> ZcQ12_4 {
+    zc_q12_4_from_parts(int_part, frac_16ths)
+}
+
+pub fn q12_4_add(a: ZcQ12_4, b: ZcQ12_4) -> ZcQ12_4 {
+    zc_q12_4_add(a, b)
+}
+
+pub fn q12_4_sub(a: ZcQ12_4, b: ZcQ12_4) -> ZcQ12_4 {
+    zc_q12_4_sub(a, b)
+}
+
+pub fn q12_4_mul(a: ZcQ12_4, b: ZcQ12_4) -> ZcQ12_4 {
+    zc_q12_4_mul(a, b)
+}
+
+pub fn entity5_pack(f: ZcEntityFields) -> ZcPackedEntity5 {
+    zc_entity5_pack(f)
+}
+
+pub fn entity5_unpack(e: ZcPackedEntity5) -> ZcEntityFields {
+    zc_entity5_unpack(e)
+}
+
+pub fn bipolar_empty() -> ZcBipolarArena {
+    zc_bipolar_empty()
+}
+
+pub fn bipolar_init(a: &ZcBipolarArena, buf: u8[]) -> bool {
+    zc_bipolar_init(as_ptr(a), as_mut_bytes_ptr(buf), u64(buf.len))
+}
+
+pub fn bipolar_free_bytes(a: &ZcBipolarArena) -> u64 {
+    zc_bipolar_free_bytes(as_ptr(a))
+}
+
+pub fn bipolar_alloc_left(a: &ZcBipolarArena, size: u64, align: u64) -> *u8 {
+    zc_bipolar_alloc_left(as_ptr(a), size, align)
+}
+
+pub fn bipolar_alloc_right(a: &ZcBipolarArena, size: u64, align: u64) -> *u8 {
+    zc_bipolar_alloc_right(as_ptr(a), size, align)
+}
+
+pub fn bipolar_reset_left(a: &ZcBipolarArena) {
+    zc_bipolar_reset_left(as_ptr(a))
+}
+
+pub fn bipolar_reset_right(a: &ZcBipolarArena) {
+    zc_bipolar_reset_right(as_ptr(a))
+}
+
+pub fn bipolar_reset_all(a: &ZcBipolarArena) {
+    zc_bipolar_reset_all(as_ptr(a))
+}
+
+pub fn schorr_waite_tree_sum(
+    left: i32[],
+    right: i32[],
+    const val: i64[],
+    tag: u8[],
+    root: i32,
+) -> i64 {
+    n := u64(val.len)
+    cold if u64(left.len) < n => return 0i64
+    cold if u64(right.len) < n => return 0i64
+    cold if u64(tag.len) < n => return 0i64
+    zc_schorr_waite_tree_sum(
+        as_ptr(left),
+        as_ptr(right),
+        as_ptr(val),
+        as_mut_bytes_ptr(tag),
+        n,
+        root,
+    )
+}

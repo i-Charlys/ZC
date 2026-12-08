@@ -1271,6 +1271,7 @@ def build_cc_compile_flags(
     backend: str = "auto",
     target: Optional[str] = None,
     opt: str = "O3",
+    tiny: bool = False,
     debug_lines: bool = False,
     flto: bool = False,
     fast_math: bool = False,
@@ -1309,7 +1310,7 @@ def build_cc_compile_flags(
                 ),
                 exit_code=EXIT_CLI_IO,
             )
-        compcert_opt = "O2" if opt == "O3" else opt
+        compcert_opt = "O1" if tiny else ("O2" if opt == "O3" else opt)
         flags.extend(
             [
                 f"-{compcert_opt}",
@@ -1343,7 +1344,7 @@ def build_cc_compile_flags(
                     exit_code=EXIT_CLI_IO,
                 )
         cl_opt_map = {"O0": "/Od", "O1": "/O1", "O2": "/O2", "O3": "/O2"}
-        cl_opt = cl_opt_map.get(opt, "/O2")
+        cl_opt = "/O1" if tiny else cl_opt_map.get(opt, "/O2")
         flags.extend(
             [
                 "/nologo",
@@ -1353,6 +1354,8 @@ def build_cc_compile_flags(
                 f"/I{eff_csrc}",
             ]
         )
+        if tiny:
+            flags.extend(["/Gw", "/Gy"])
         if debug_lines:
             flags.append("/Zi")
         if flto:
@@ -1408,10 +1411,11 @@ def build_cc_compile_flags(
                 ),
                 exit_code=EXIT_CLI_IO,
             )
+    eff_opt = "Os" if tiny else opt
     flags.extend(
         [
             "-std=c11",
-            f"-{opt}",
+            f"-{eff_opt}",
             "-Wall",
             "-Wextra",
             "-Werror",
@@ -1419,6 +1423,8 @@ def build_cc_compile_flags(
             f"-I{eff_csrc}",
         ]
     )
+    if tiny:
+        flags.extend(["-ffunction-sections", "-fdata-sections"])
     if debug_lines:
         flags.append("-g")
     if flto:
@@ -1468,6 +1474,7 @@ def build_cc_command(
     backend: str = "auto",
     target: Optional[str] = None,
     opt: str = "O3",
+    tiny: bool = False,
     debug_lines: bool = False,
     flto: bool = False,
     fast_math: bool = False,
@@ -1493,6 +1500,7 @@ def build_cc_command(
         backend=backend,
         target=target,
         opt=opt,
+        tiny=tiny,
         debug_lines=debug_lines,
         flto=flto,
         fast_math=fast_math,
@@ -1517,16 +1525,19 @@ def build_cc_command(
             cmd_cl.append("/LD")
         cmd_cl.extend(str(p) for p in c_inputs)
         cmd_cl.append(f"/Fe{output_path}")
-        cmd_cl.extend(
-            build_linker_tail_args(
-                static_archives=static_archives,
-                shared_libs=shared_libs,
-                lib_dirs=lib_dirs,
-                libs=[*libs, *link_libs_for_compiler(cc_prefix[0], target=target)],
-                compiler=cc_prefix[0],
-                platform_name="win32",
-            )
+        tail_cl = build_linker_tail_args(
+            static_archives=static_archives,
+            shared_libs=shared_libs,
+            lib_dirs=lib_dirs,
+            libs=[*libs, *link_libs_for_compiler(cc_prefix[0], target=target)],
+            compiler=cc_prefix[0],
+            platform_name="win32",
         )
+        if tiny:
+            if "/link" not in tail_cl:
+                tail_cl.append("/link")
+            tail_cl.extend(["/OPT:REF", "/OPT:ICF"])
+        cmd_cl.extend(tail_cl)
         return cmd_cl
 
     cmd: List[str] = [*cc_prefix, *compile_flags]
@@ -1543,6 +1554,13 @@ def build_cc_command(
         cmd.append("-shared")
     cmd.extend(str(p) for p in c_inputs)
     cmd.extend(["-o", str(output_path)])
+    if tiny and eff_backend != "compcert":
+        if eff_plat == "darwin":
+            cmd.append("-Wl,-dead_strip")
+        else:
+            cmd.append("-Wl,--gc-sections")
+            if not debug_lines and sanitize == "none":
+                cmd.append("-s")
     cmd.extend(
         build_linker_tail_args(
             static_archives=static_archives,
@@ -1565,6 +1583,7 @@ def plan_emit_lib_commands(
     backend: str = "auto",
     target: Optional[str] = None,
     opt: str = "O3",
+    tiny: bool = False,
     debug_lines: bool = False,
     flto: bool = False,
     fast_math: bool = False,
@@ -1594,6 +1613,7 @@ def plan_emit_lib_commands(
         backend=backend,
         target=target,
         opt=opt,
+        tiny=tiny,
         debug_lines=debug_lines,
         flto=flto,
         fast_math=fast_math,
@@ -1682,6 +1702,7 @@ def plan_emit_lib_commands(
         backend=backend,
         target=target,
         opt=opt,
+        tiny=tiny,
         debug_lines=debug_lines,
         flto=flto,
         fast_math=fast_math,
@@ -1725,6 +1746,7 @@ def compile_source(
     backend: str = "auto",
     target: Optional[str] = None,
     opt: str = "O3",
+    tiny: bool = False,
     debug_lines: bool = False,
     print_cc_cmd: bool = False,
     flto: bool = False,
@@ -1952,6 +1974,7 @@ def compile_source(
                 backend=backend,
                 target=target,
                 opt=opt,
+                tiny=tiny,
                 debug_lines=debug_lines,
                 flto=flto,
                 fast_math=fast_math,
@@ -1983,6 +2006,7 @@ def compile_source(
             backend=backend,
             target=target,
             opt=opt,
+            tiny=tiny,
             debug_lines=debug_lines,
             flto=flto,
             fast_math=fast_math,
@@ -2016,6 +2040,7 @@ def compile_source(
             backend=backend,
             target=target,
             opt=opt,
+            tiny=tiny,
             debug_lines=debug_lines,
             flto=flto,
             fast_math=fast_math,
@@ -2115,6 +2140,7 @@ def compile_source(
                 backend=backend,
                 target=target,
                 opt=opt,
+                tiny=tiny,
                 debug_lines=debug_lines,
                 flto=flto,
                 fast_math=fast_math,
@@ -2231,7 +2257,8 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
         "`zc test`, `zc clean`, `zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
-        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, `zc lsp`, "
+        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
+        "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json> [--ram-budget <bytes>]`, `zc lsp`, "
         "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
         if prog == "zc"
         else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
@@ -2318,6 +2345,11 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Cross-compilation target triple (e.g. x86_64-linux-musl, x86_64-windows-gnu, x86_64-windows-msvc, aarch64-macos; requires `--cc zig` or `--cc clang`)",
     )
     parser.add_argument("--opt", choices=["O0", "O1", "O2", "O3"], default="O3", help="Optimization level")
+    parser.add_argument(
+        "--tiny",
+        action="store_true",
+        help="Tiny executable mode (`-Os -ffunction-sections -fdata-sections` + GC/dead-strip, or MSVC `/O1 /Gw /Gy /OPT:REF /OPT:ICF`)",
+    )
     parser.add_argument(
         "-g",
         "--debug-lines",
@@ -3230,6 +3262,200 @@ def cmd_agent_loop(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def cmd_pack(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc pack <input.json> --emit-c <out.h> [--emit-zc <out.zc>] [--name <ident>] [--diag=ai|human|json]`."""
+    from zclang.pack_kolmogorov import (
+        emit_packed_table_c11,
+        emit_packed_table_zc,
+        pack_table,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} pack",
+        description="Automatic `.kkrieger` Kolmogorov program-synthesis integer LUT compressor (100% bit-exact, zero float).",
+    )
+    parser.add_argument("input", help="Path to JSON file containing an integer list or `{values, name?, elem_bits?, signed?}`")
+    parser.add_argument("--emit-c", dest="emit_c", default=None, help="Write standalone zero-malloc ISO C11 header (`.h`)")
+    parser.add_argument("--emit-zc", dest="emit_zc", default=None, help="Write canonical ZC source (`.zc`)")
+    parser.add_argument("--name", dest="name", default=None, help="Identifier prefix for generated LUT functions (default: stem or JSON `name`)")
+    parser.add_argument("--elem-bits", dest="elem_bits", type=int, choices=[8, 16, 32, 64], default=None, help="Target integer bit width (8, 16, 32, or 64)")
+    parser.add_argument("--signed", dest="force_signed", action="store_true", default=False, help="Force signed element type")
+    parser.add_argument("--unsigned", dest="force_unsigned", action="store_true", default=False, help="Force unsigned element type")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    if ns.force_signed and ns.force_unsigned:
+        print(f"{prog} pack: error[E0001]: `--signed` and `--unsigned` are mutually exclusive", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    in_path = Path(ns.input)
+    try:
+        raw_obj = json.loads(in_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"{prog} pack: error[E0002]: cannot read JSON `{in_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    if isinstance(raw_obj, list):
+        values = raw_obj
+        spec_name = None
+        spec_bits = None
+        spec_signed = None
+    elif isinstance(raw_obj, dict) and isinstance(raw_obj.get("values"), list):
+        values = raw_obj["values"]
+        spec_name = raw_obj.get("name")
+        spec_bits = raw_obj.get("elem_bits")
+        spec_signed = raw_obj.get("signed")
+    else:
+        print(
+            f"{prog} pack: error[E0001]: `{in_path}` must be a JSON list of integers or an object with a `values` list",
+            file=sys.stderr,
+        )
+        return EXIT_CLI_IO
+
+    eff_bits = ns.elem_bits if ns.elem_bits is not None else spec_bits
+    if ns.force_signed:
+        eff_signed: Optional[bool] = True
+    elif ns.force_unsigned:
+        eff_signed = False
+    else:
+        eff_signed = spec_signed if isinstance(spec_signed, bool) else None
+
+    raw_name = ns.name or spec_name or re.sub(r"[^A-Za-z0-9_]", "_", in_path.stem)
+    if not raw_name or raw_name[0].isdigit():
+        raw_name = f"lut_{raw_name}"
+
+    try:
+        plan = pack_table(values, elem_bits=eff_bits, signed=eff_signed)
+    except (ValueError, TypeError) as exc:
+        print(f"{prog} pack: error[E0001]: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    emitted: Dict[str, str] = {}
+    if ns.emit_c is not None:
+        c_out = Path(ns.emit_c)
+        c_out.parent.mkdir(parents=True, exist_ok=True)
+        c_out.write_text(emit_packed_table_c11(plan, name=raw_name), encoding="utf-8")
+        emitted["c11"] = str(c_out)
+
+    if ns.emit_zc is not None:
+        zc_out = Path(ns.emit_zc)
+        zc_out.parent.mkdir(parents=True, exist_ok=True)
+        zc_out.write_text(emit_packed_table_zc(plan, name=raw_name), encoding="utf-8")
+        emitted["zc"] = str(zc_out)
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "input": str(in_path),
+        "name": raw_name,
+        "emitted": emitted,
+        "plan": plan.to_dict(),
+    }
+    if ns.diag == "ai":
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    elif ns.diag == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        print(plan.format_human())
+        for k, v in emitted.items():
+            print(f"  emitted {k}: {v}")
+    return EXIT_OK
+
+
+def cmd_mem_plan(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc mem-plan <spec.json> [--ram-budget <bytes>] [--sram <bytes>] [--diag=ai|human|json]`."""
+    from zclang.errors import EXIT_AARA
+    from zclang.mem_budget import run_mem_plan_spec
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} mem-plan",
+        description="Static phase memory overlay planner, #[ram_budget] enforcer (E5601), 4-lock guarded remat (E5602/E5603), and Treeverse checkpoint planner.",
+    )
+    parser.add_argument("spec", help="Path to JSON memory plan specification")
+    parser.add_argument("--ram-budget", dest="ram_budget", type=int, default=None, help="Override static RAM budget in bytes")
+    parser.add_argument("--sram", dest="sram", type=int, default=None, help="Override L1 SRAM threshold in bytes for Lock 4")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    spec_path = Path(ns.spec)
+    try:
+        spec_obj = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"{prog} mem-plan: error[E0002]: cannot read spec `{spec_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    if not isinstance(spec_obj, dict):
+        print(f"{prog} mem-plan: error[E0001]: `{spec_path}` must contain a JSON object", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    try:
+        payload, diags = run_mem_plan_spec(
+            spec_obj,
+            ram_budget_override=ns.ram_budget,
+            sram_override=ns.sram,
+        )
+    except (KeyError, ValueError, TypeError) as exc:
+        print(f"{prog} mem-plan: error[E0001]: invalid spec `{spec_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    has_err = any(d.is_error() for d in diags)
+    rc = EXIT_AARA if has_err else EXIT_OK
+    payload["file"] = str(spec_path)
+    payload["exit_code"] = rc
+
+    if ns.diag == "ai":
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    elif ns.diag == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        ov = payload["overlay"]
+        print(
+            f"zc mem-plan `{spec_path}`: overlay={ov['overlay_bytes']} B "
+            f"(naive={ov['naive_overlay_bytes']} B, saved={ov['saved_bytes']} B, "
+            f"disjoint_verified={payload['overlay_disjoint_verified']})"
+        )
+        if "ram_budget" in payload:
+            rb = payload["ram_budget"]
+            print(
+                f"  ram_budget: {rb['total_bytes']} B / {rb['budget_bytes']} B "
+                f"({'PASS' if rb['status'] == 'ok' else 'FAIL [E5601]'})"
+            )
+        if "remat" in payload:
+            rm = payload["remat"]
+            print(
+                f"  remat: {rm['initial_ram_bytes']} B -> {rm['final_ram_bytes']} B "
+                f"(saved={rm['total_saved_bytes']} B, +cycles={rm['total_added_cycles']})"
+            )
+        if "treeverse" in payload:
+            tv = payload["treeverse"]
+            print(
+                f"  treeverse: N={tv['num_steps']} in S={tv['max_slots']} slots -> "
+                f"min_forward_steps={tv['min_forward_steps']} (reps={tv['repetition_count']})"
+            )
+        for d in diags:
+            print(f"error[{d.code}]: {d.message}", file=sys.stderr)
+    return rc
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -3257,6 +3483,10 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_synth(raw_argv[1:], prog=cli_prog)
         if sub == "agent-loop":
             return cmd_agent_loop(raw_argv[1:], prog=cli_prog)
+        if sub == "pack":
+            return cmd_pack(raw_argv[1:], prog=cli_prog)
+        if sub == "mem-plan":
+            return cmd_mem_plan(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -3381,6 +3611,7 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 backend=ns.backend,
                 target=ns.target,
                 opt=ns.opt,
+                tiny=ns.tiny,
                 debug_lines=ns.debug_lines,
                 print_cc_cmd=ns.print_cc_cmd,
                 flto=ns.flto,
@@ -3472,5 +3703,7 @@ __all__ = [
     "cmd_holes",
     "cmd_synth",
     "cmd_agent_loop",
+    "cmd_pack",
+    "cmd_mem_plan",
     "main",
 ]

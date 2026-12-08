@@ -594,6 +594,45 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         fix="Pair every C buffer pointer with an explicit length parameter (`const T * restrict ptr, size_t len`), or pass `--allow-unchecked-c` to opt out of safe slice checking.",
     ),
     # ------------------------------------------------------------------
+    # E56xx: Ultra-Memory Engine (RAM Budgets, Rematerialization, Catalytic)
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E5601",
+        title="Static RAM budget exceeded (`#[ram_budget(...)]`)",
+        category="Ultra-Memory Engine",
+        cause="The exact static memory footprint (`static_globals + pinned_globals + phase_overlay_scratchpad + worst_call_stack`) exceeded the declared `#[ram_budget(...)]` byte limit (even by 1 byte).",
+        bad="#[ram_budget(65536)]\n// static_globals=16384 + overlay=49152 + call_stack=4096 = 69632 B > 65536 B",
+        good="#[ram_budget(65536)]\n// overlay disjoint phases or mark pure DRAM-spilling buffers `@virtual` / `bitpacked struct`",
+        fix="Split overlapping buffer lifetimes across phases, pack fields into `bitpacked struct`, compress constant LUTs with `zc pack`, or run `zc mem-plan <spec.json> --ram-budget <bytes>` to inspect the exact byte map.",
+    ),
+    ErrorExplanation(
+        code="E5602",
+        title="Impure or mutated-input computation rejected for rematerialization (`@virtual`)",
+        category="Ultra-Memory Engine",
+        cause="A computation marked `@virtual` (explicit rematerialization) is either non-deterministic/impure (reads RNG, clocks, I/O, or ambient state) or has an input buffer mutated before its last consumer use, violating Lock 1 (Purity & Immutability).",
+        bad="@virtual\nfn sample(mut src: u32[]) -> u32 { /* src mutated before last use or calls rand() */ }",
+        good="@virtual\nfn weight(src: const u32[], i: usize) -> u32 { return src[i] * 3 + 1 }",
+        fix="Remove `@virtual` so the result is stored in RAM, or make the computation deterministically pure over inputs that remain immutable until the last consumer finishes.",
+    ),
+    ErrorExplanation(
+        code="E5603",
+        title="Rematerialization fan-out explosion rejected (`@virtual`)",
+        category="Ultra-Memory Engine",
+        cause="Rematerializing a high-fan-out computation would multiply per-element recompute cycles (`fan_out_reads * recompute_cycles_per_elem`) past the maximum allowed DRAM-miss overhead (`dram_miss_cycles_per_elem * max_overhead_factor`), risking an O(N) -> O(N^2) performance cliff (Lock 3).",
+        bad="@virtual // fan_out_reads=64, recompute=50 cycles/elem -> 3200 cycles >> 4 * 120 DRAM miss cycles",
+        good="// Store high-fan-out table in overlaid RAM or reduce fan-out via loop fusion / Treeverse checkpoints",
+        fix="Store high-fan-out intermediates in the phase overlay scratchpad, fuse consumer loops to reduce `fan_out_reads`, or use Treeverse checkpointing (`plan_treeverse_checkpoints`).",
+    ),
+    ErrorExplanation(
+        code="E5604",
+        title="Non-reversible operation inside catalytic scratchpad borrow",
+        category="Ultra-Memory Engine",
+        cause="A catalytic memory borrow temporarily reuses dirty RAM under the invariant that the workspace is restored bit-for-bit before release; a lossy or non-invertible write (`AND`, `OR`, shift-truncation, or direct clobber) destroys original bits and cannot be reversed.",
+        bad="// catalytic borrow: dst[i] = dst[i] & mask (lossy: cleared bits cannot be recovered)",
+        good="// catalytic borrow: dst[i] = dst[i] ^ tmp; ...; dst[i] = dst[i] ^ tmp (exact XOR involution)",
+        fix="Restrict catalytic workspace updates to algebraically reversible operations (XOR, modular add/sub, Feistel rounds) paired with their exact inverse before releasing the borrow.",
+    ),
+    # ------------------------------------------------------------------
     # E6xxx: C11 Backend & Codegen
     # ------------------------------------------------------------------
     ErrorExplanation(

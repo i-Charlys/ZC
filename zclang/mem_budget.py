@@ -1,0 +1,1612 @@
+"""ZC Ultra-Memory Engine: Exact Integer Phase Memory Overlay, Static RAM Budget
+Enforcer (`E5601`), 4-Lock Guarded Remat-vs-Store (`E5602`/`E5603`), Exact
+Griewank-Walther Treeverse Checkpointing, and `bitpacked struct` C11 Emitter.
+
+ZERO-FLOAT INVARIANT:
+Every sizing computation, alignment calculation, interval overlap proof,
+cost/benefit ratio, binomial checkpoint DP, and bit-offset layout in this
+module uses strictly exact Python `int` and `fractions.Fraction` arithmetic.
+Zero floating-point literals, zero `float()` conversions, and zero `/` ops.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction
+import math
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+from zclang.errors import Diagnostic
+
+
+# ---------------------------------------------------------------------------
+# Exact integer helpers
+# ---------------------------------------------------------------------------
+
+
+def _align_up(offset: int, align: int) -> int:
+    """Round non-negative `offset` up to the next multiple of positive `align`."""
+    if offset < 0:
+        raise ValueError(f"offset must be >= 0, got {offset}")
+    if align < 1:
+        raise ValueError(f"align must be >= 1, got {align}")
+    rem = offset % align
+    if rem == 0:
+        return offset
+    return offset + (align - rem)
+
+
+def _lifetimes_overlap(b1: int, d1: int, b2: int, d2: int) -> bool:
+    """Return True iff closed phase intervals `[b1, d1]` and `[b2, d2]` overlap."""
+    return b1 <= d2 and b2 <= d1
+
+
+# ---------------------------------------------------------------------------
+# 1. Phase Memory Overlay Planner & Independent Disjointness Verifier
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BufferSpec:
+    """Specification of a buffer participating in static phase memory planning."""
+
+    name: str
+    size_bytes: int
+    align: int = 8
+    birth_phase: int = 0
+    death_phase: int = 0
+    pinned_global: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("BufferSpec.name must be non-empty")
+        if self.size_bytes < 0:
+            raise ValueError(f"BufferSpec `{self.name}` size_bytes must be >= 0")
+        if self.align < 1:
+            raise ValueError(f"BufferSpec `{self.name}` align must be >= 1")
+        if self.death_phase < self.birth_phase:
+            raise ValueError(
+                f"BufferSpec `{self.name}` death_phase ({self.death_phase}) "
+                f"< birth_phase ({self.birth_phase})"
+            )
+
+
+@dataclass(frozen=True)
+class BufferPlacement:
+    """Exact byte placement of a buffer in the overlay scratchpad or pinned globals."""
+
+    name: str
+    size_bytes: int
+    align: int
+    birth_phase: int
+    death_phase: int
+    pinned_global: bool
+    offset: int
+
+    @property
+    def end_offset(self) -> int:
+        return self.offset + self.size_bytes
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "size_bytes": self.size_bytes,
+            "align": self.align,
+            "birth_phase": self.birth_phase,
+            "death_phase": self.death_phase,
+            "pinned_global": self.pinned_global,
+            "offset": self.offset,
+            "end_offset": self.end_offset,
+        }
+
+
+@dataclass(frozen=True)
+class OverlayPlan:
+    """Deterministic physical byte-offset overlay plan for phase buffers."""
+
+    placements: Tuple[BufferPlacement, ...]
+    overlay_bytes: int
+    pinned_bytes: int
+    naive_overlay_bytes: int
+    saved_bytes: int
+    max_alignment: int
+    interference_edges: Tuple[Tuple[str, str], ...]
+    strategy: str
+
+    def placement_map(self) -> Dict[str, BufferPlacement]:
+        return {p.name: p for p in self.placements}
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "overlay_bytes": self.overlay_bytes,
+            "pinned_bytes": self.pinned_bytes,
+            "naive_overlay_bytes": self.naive_overlay_bytes,
+            "saved_bytes": self.saved_bytes,
+            "max_alignment": self.max_alignment,
+            "strategy": self.strategy,
+            "interference_edge_count": len(self.interference_edges),
+            "interference_edges": [[a, b] for a, b in self.interference_edges],
+            "placements": [p.to_dict() for p in self.placements],
+        }
+
+
+def _find_lowest_aligned_offset(
+    size_bytes: int,
+    align: int,
+    occupied: Sequence[Tuple[int, int]],
+) -> int:
+    """Find the lowest aligned byte offset >= 0 disjoint from all `occupied` `[lo, hi)` intervals."""
+    if size_bytes == 0:
+        return 0
+    cand = 0
+    for lo, hi in sorted(occupied):
+        cand = _align_up(cand, align)
+        if cand + size_bytes <= lo:
+            return cand
+        if cand < hi:
+            cand = hi
+    return _align_up(cand, align)
+
+
+def _pack_overlaid_order(
+    ordered: Sequence[BufferSpec],
+    adj: Mapping[str, Tuple[str, ...]],
+) -> Tuple[int, Dict[str, int]]:
+    """Pack buffers in `ordered` sequence at lowest aligned non-interfering byte offsets."""
+    placed_offsets: Dict[str, int] = {}
+    size_by_name: Dict[str, int] = {b.name: b.size_bytes for b in ordered}
+    peak = 0
+    for buf in ordered:
+        occupied: List[Tuple[int, int]] = []
+        for nb in adj.get(buf.name, ()):
+            if nb in placed_offsets:
+                nb_size = size_by_name[nb]
+                if nb_size > 0:
+                    nb_off = placed_offsets[nb]
+                    occupied.append((nb_off, nb_off + nb_size))
+        off = _find_lowest_aligned_offset(buf.size_bytes, buf.align, occupied)
+        placed_offsets[buf.name] = off
+        end = off + buf.size_bytes
+        if end > peak:
+            peak = end
+    return peak, placed_offsets
+
+
+def plan_phase_overlays(buffers: Sequence[BufferSpec]) -> OverlayPlan:
+    """Build exact lifetime interference graph and pack non-pinned buffers into minimal overlay RAM."""
+    seen_names: Dict[str, int] = {}
+    for idx, buf in enumerate(buffers):
+        if buf.name in seen_names:
+            raise ValueError(f"duplicate BufferSpec name `{buf.name}`")
+        seen_names[buf.name] = idx
+
+    pinned_specs = [b for b in buffers if b.pinned_global]
+    overlay_specs = [b for b in buffers if not b.pinned_global]
+
+    # Lay out pinned global buffers sequentially with strict alignment
+    pinned_cursor = 0
+    pinned_offsets: Dict[str, int] = {}
+    for b in pinned_specs:
+        off = _align_up(pinned_cursor, b.align)
+        pinned_offsets[b.name] = off
+        pinned_cursor = off + b.size_bytes
+    pinned_bytes = pinned_cursor
+
+    # Naive (non-overlaid) aligned footprint for non-pinned buffers
+    naive_cursor = 0
+    for b in overlay_specs:
+        off = _align_up(naive_cursor, b.align)
+        naive_cursor = off + b.size_bytes
+    naive_overlay_bytes = naive_cursor
+
+    # Build exact lifetime interference graph on non-pinned buffers
+    adj_sets: Dict[str, List[str]] = {b.name: [] for b in overlay_specs}
+    edges: List[Tuple[str, str]] = []
+    n_ov = len(overlay_specs)
+    for i in range(n_ov):
+        bi = overlay_specs[i]
+        for j in range(i + 1, n_ov):
+            bj = overlay_specs[j]
+            if _lifetimes_overlap(bi.birth_phase, bi.death_phase, bj.birth_phase, bj.death_phase):
+                adj_sets[bi.name].append(bj.name)
+                adj_sets[bj.name].append(bi.name)
+                edges.append((bi.name, bj.name))
+    adj: Dict[str, Tuple[str, ...]] = {k: tuple(v) for k, v in adj_sets.items()}
+
+    # Evaluate deterministic DSA packing orderings and select strictly smallest peak bytes
+    degree = {k: len(v) for k, v in adj.items()}
+    orderings: List[Tuple[str, List[BufferSpec]]] = [
+        (
+            "largest_first",
+            sorted(
+                overlay_specs,
+                key=lambda b: (-b.size_bytes, -b.align, b.birth_phase, b.death_phase, b.name),
+            ),
+        ),
+        (
+            "birth_order",
+            sorted(
+                overlay_specs,
+                key=lambda b: (b.birth_phase, -b.size_bytes, -b.align, b.death_phase, b.name),
+            ),
+        ),
+        (
+            "longest_span_first",
+            sorted(
+                overlay_specs,
+                key=lambda b: (
+                    -(b.death_phase - b.birth_phase + 1),
+                    -b.size_bytes,
+                    b.birth_phase,
+                    b.name,
+                ),
+            ),
+        ),
+        (
+            "highest_degree_first",
+            sorted(
+                overlay_specs,
+                key=lambda b: (-degree[b.name], -b.size_bytes, -b.align, b.birth_phase, b.name),
+            ),
+        ),
+        (
+            "death_order",
+            sorted(
+                overlay_specs,
+                key=lambda b: (b.death_phase, -b.size_bytes, b.birth_phase, b.name),
+            ),
+        ),
+    ]
+
+    best_peak: Optional[int] = None
+    best_offsets: Dict[str, int] = {}
+    best_strategy = "empty"
+    for strat_name, seq in orderings:
+        peak, offsets = _pack_overlaid_order(seq, adj)
+        if best_peak is None or peak < best_peak:
+            best_peak = peak
+            best_offsets = offsets
+            best_strategy = strat_name
+
+    overlay_bytes = 0 if best_peak is None else best_peak
+    max_alignment = max((b.align for b in overlay_specs), default=1)
+
+    placements: List[BufferPlacement] = []
+    for b in buffers:
+        off = pinned_offsets[b.name] if b.pinned_global else best_offsets[b.name]
+        placements.append(
+            BufferPlacement(
+                name=b.name,
+                size_bytes=b.size_bytes,
+                align=b.align,
+                birth_phase=b.birth_phase,
+                death_phase=b.death_phase,
+                pinned_global=b.pinned_global,
+                offset=off,
+            )
+        )
+
+    plan = OverlayPlan(
+        placements=tuple(placements),
+        overlay_bytes=overlay_bytes,
+        pinned_bytes=pinned_bytes,
+        naive_overlay_bytes=naive_overlay_bytes,
+        saved_bytes=max(0, naive_overlay_bytes - overlay_bytes),
+        max_alignment=max_alignment,
+        interference_edges=tuple(edges),
+        strategy=best_strategy if overlay_specs else "empty",
+    )
+    if not verify_overlay_disjoint(plan):
+        raise RuntimeError("internal error: generated overlay plan failed disjointness verification")
+    return plan
+
+
+def find_overlay_conflicts(plan: OverlayPlan) -> List[str]:
+    """Independently check all alignment, bounds, and pairwise overlap disjointness invariants."""
+    errors: List[str] = []
+    overlaid: List[BufferPlacement] = []
+    for p in plan.placements:
+        if p.offset < 0:
+            errors.append(f"buffer `{p.name}` has negative offset {p.offset}")
+        if p.size_bytes < 0:
+            errors.append(f"buffer `{p.name}` has negative size {p.size_bytes}")
+        if p.align < 1:
+            errors.append(f"buffer `{p.name}` has invalid align {p.align}")
+        elif p.offset % p.align != 0:
+            errors.append(
+                f"buffer `{p.name}` offset {p.offset} violates alignment {p.align}"
+            )
+        if not p.pinned_global:
+            if p.offset + p.size_bytes > plan.overlay_bytes:
+                errors.append(
+                    f"buffer `{p.name}` [{p.offset}, {p.offset + p.size_bytes}) "
+                    f"exceeds overlay_bytes={plan.overlay_bytes}"
+                )
+            overlaid.append(p)
+
+    n = len(overlaid)
+    for i in range(n):
+        a = overlaid[i]
+        if a.size_bytes == 0:
+            continue
+        a_lo = a.offset
+        a_hi = a.offset + a.size_bytes
+        for j in range(i + 1, n):
+            b = overlaid[j]
+            if b.size_bytes == 0:
+                continue
+            if _lifetimes_overlap(a.birth_phase, a.death_phase, b.birth_phase, b.death_phase):
+                b_lo = b.offset
+                b_hi = b.offset + b.size_bytes
+                if not (a_hi <= b_lo or b_hi <= a_lo):
+                    errors.append(
+                        f"overlapping-lifetime buffers `{a.name}` [{a_lo}, {a_hi}) "
+                        f"and `{b.name}` [{b_lo}, {b_hi}) collide in overlay scratchpad"
+                    )
+    return errors
+
+
+def verify_overlay_disjoint(plan: OverlayPlan) -> bool:
+    """Return True iff EVERY pair of overlapping-lifetime buffers has strictly disjoint intervals."""
+    return len(find_overlay_conflicts(plan)) == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Static RAM Budget Enforcer (`#[ram_budget(...)]`, E5601)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RamBudgetReport:
+    """Byte-exact static RAM budget verification result and memory map."""
+
+    static_globals_bytes: int
+    pinned_globals_bytes: int
+    overlay_bytes: int
+    worst_call_stack_bytes: int
+    total_bytes: int
+    budget_bytes: int
+    headroom_bytes: int
+    overflow_bytes: int
+    overlay_plan: OverlayPlan
+    diagnostics: Tuple[Diagnostic, ...]
+
+    @property
+    def is_ok(self) -> bool:
+        return not any(d.is_error() for d in self.diagnostics)
+
+    def memory_map_sections(self) -> List[Dict[str, Any]]:
+        sections: List[Dict[str, Any]] = []
+        cursor = 0
+        sections.append(
+            {
+                "section": "static_globals",
+                "start_byte": cursor,
+                "end_byte": cursor + self.static_globals_bytes,
+                "size_bytes": self.static_globals_bytes,
+            }
+        )
+        cursor += self.static_globals_bytes
+        if self.pinned_globals_bytes > 0:
+            sections.append(
+                {
+                    "section": "pinned_globals",
+                    "start_byte": cursor,
+                    "end_byte": cursor + self.pinned_globals_bytes,
+                    "size_bytes": self.pinned_globals_bytes,
+                }
+            )
+            cursor += self.pinned_globals_bytes
+        overlay_base = cursor
+        sections.append(
+            {
+                "section": "phase_overlay_scratchpad",
+                "start_byte": overlay_base,
+                "end_byte": overlay_base + self.overlay_bytes,
+                "size_bytes": self.overlay_bytes,
+                "buffers": [
+                    {
+                        "name": p.name,
+                        "abs_start": overlay_base + p.offset,
+                        "abs_end": overlay_base + p.end_offset,
+                        "rel_offset": p.offset,
+                        "size_bytes": p.size_bytes,
+                        "align": p.align,
+                        "phases": [p.birth_phase, p.death_phase],
+                    }
+                    for p in self.overlay_plan.placements
+                    if not p.pinned_global
+                ],
+            }
+        )
+        cursor += self.overlay_bytes
+        sections.append(
+            {
+                "section": "worst_call_stack",
+                "start_byte": cursor,
+                "end_byte": cursor + self.worst_call_stack_bytes,
+                "size_bytes": self.worst_call_stack_bytes,
+            }
+        )
+        return sections
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "status": "ok" if self.is_ok else "error",
+            "static_globals_bytes": self.static_globals_bytes,
+            "pinned_globals_bytes": self.pinned_globals_bytes,
+            "overlay_bytes": self.overlay_bytes,
+            "worst_call_stack_bytes": self.worst_call_stack_bytes,
+            "total_bytes": self.total_bytes,
+            "budget_bytes": self.budget_bytes,
+            "headroom_bytes": self.headroom_bytes,
+            "overflow_bytes": self.overflow_bytes,
+            "overlay_saved_bytes": self.overlay_plan.saved_bytes,
+            "memory_map": self.memory_map_sections(),
+            "diagnostics": [d.to_dict() for d in self.diagnostics],
+        }
+
+    def format_human(self) -> str:
+        lines: List[str] = [
+            f"Static RAM Budget Report: {'PASS' if self.is_ok else 'FAIL [E5601]'}",
+            f"  static_globals   : {self.static_globals_bytes} B",
+        ]
+        if self.pinned_globals_bytes > 0:
+            lines.append(f"  pinned_globals   : {self.pinned_globals_bytes} B")
+        lines.extend(
+            [
+                f"  phase_overlay    : {self.overlay_bytes} B (saved {self.overlay_plan.saved_bytes} B vs naive {self.overlay_plan.naive_overlay_bytes} B)",
+                f"  worst_call_stack : {self.worst_call_stack_bytes} B",
+                f"  ----------------------------------------",
+                f"  total_bytes      : {self.total_bytes} B",
+                f"  budget_bytes     : {self.budget_bytes} B",
+            ]
+        )
+        if self.is_ok:
+            lines.append(f"  headroom_bytes   : {self.headroom_bytes} B")
+        else:
+            lines.append(f"  overflow_bytes   : {self.overflow_bytes} B (exceeds budget)")
+        lines.append("  Memory Map:")
+        for sec in self.memory_map_sections():
+            lines.append(
+                f"    [{sec['start_byte']:>8} .. {sec['end_byte']:>8}) "
+                f"{sec['section']} ({sec['size_bytes']} B)"
+            )
+            for b in sec.get("buffers", ()):
+                lines.append(
+                    f"      + [{b['abs_start']:>8} .. {b['abs_end']:>8}) "
+                    f"{b['name']} (rel=+{b['rel_offset']}, {b['size_bytes']} B, align={b['align']}, "
+                    f"phases={b['phases'][0]}..{b['phases'][1]})"
+                )
+        return "\n".join(lines)
+
+
+def verify_ram_budget(
+    plan: OverlayPlan,
+    static_globals_bytes: int,
+    worst_call_stack_bytes: int,
+    budget_bytes: int,
+) -> RamBudgetReport:
+    """Verify exact static RAM total against `budget_bytes` (returns E5601 if exceeded even by 1 byte)."""
+    if static_globals_bytes < 0:
+        raise ValueError(f"static_globals_bytes must be >= 0, got {static_globals_bytes}")
+    if worst_call_stack_bytes < 0:
+        raise ValueError(f"worst_call_stack_bytes must be >= 0, got {worst_call_stack_bytes}")
+    if budget_bytes < 0:
+        raise ValueError(f"budget_bytes must be >= 0, got {budget_bytes}")
+
+    total_bytes = (
+        static_globals_bytes
+        + plan.pinned_bytes
+        + plan.overlay_bytes
+        + worst_call_stack_bytes
+    )
+    headroom = budget_bytes - total_bytes
+    overflow = max(0, total_bytes - budget_bytes)
+
+    diags: List[Diagnostic] = []
+    if total_bytes > budget_bytes:
+        diags.append(
+            Diagnostic(
+                code="E5601",
+                severity="error",
+                kind="ram_budget_exceeded",
+                message=(
+                    f"static RAM footprint {total_bytes} B exceeds #[ram_budget({budget_bytes})] "
+                    f"by {overflow} B"
+                ),
+                hint=(
+                    "Overlay disjoint phase buffers, pack structs with `bitpacked struct`, "
+                    "compress constant LUTs with `zc pack`, or rematerialize pure DRAM-spilling nodes."
+                ),
+                facts={
+                    "static_globals_bytes": static_globals_bytes,
+                    "pinned_globals_bytes": plan.pinned_bytes,
+                    "overlay_bytes": plan.overlay_bytes,
+                    "worst_call_stack_bytes": worst_call_stack_bytes,
+                    "total_bytes": total_bytes,
+                    "budget_bytes": budget_bytes,
+                    "overflow_bytes": overflow,
+                },
+            )
+        )
+
+    return RamBudgetReport(
+        static_globals_bytes=static_globals_bytes,
+        pinned_globals_bytes=plan.pinned_bytes,
+        overlay_bytes=plan.overlay_bytes,
+        worst_call_stack_bytes=worst_call_stack_bytes,
+        total_bytes=total_bytes,
+        budget_bytes=budget_bytes,
+        headroom_bytes=headroom,
+        overflow_bytes=overflow,
+        overlay_plan=plan,
+        diagnostics=tuple(diags),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. 4-Lock Safe Guarded Remat-vs-Store (`E5602`, `E5603`, `E5601`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RematNode:
+    """Computation node evaluated by the 4-lock safe rematerialization planner."""
+
+    name: str
+    size_bytes: int
+    is_deterministic_pure: bool
+    inputs_mutated_before_last_use: bool
+    fan_out_reads: int
+    recompute_cycles_per_elem: int
+    num_elems: int
+    dram_miss_cycles_per_elem: int
+    explicit_virtual: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("RematNode.name must be non-empty")
+        if self.size_bytes < 0:
+            raise ValueError(f"RematNode `{self.name}` size_bytes must be >= 0")
+        if self.fan_out_reads < 0:
+            raise ValueError(f"RematNode `{self.name}` fan_out_reads must be >= 0")
+        if self.recompute_cycles_per_elem < 0:
+            raise ValueError(f"RematNode `{self.name}` recompute_cycles_per_elem must be >= 0")
+        if self.num_elems < 0:
+            raise ValueError(f"RematNode `{self.name}` num_elems must be >= 0")
+        if self.dram_miss_cycles_per_elem < 0:
+            raise ValueError(f"RematNode `{self.name}` dram_miss_cycles_per_elem must be >= 0")
+
+
+@dataclass(frozen=True)
+class RematDecision:
+    """Transparent per-node store-vs-remat decision."""
+
+    name: str
+    action: str  # "store" | "remat" | "rejected"
+    size_bytes: int
+    saved_bytes: int
+    added_cycles_per_elem: int
+    total_added_cycles: int
+    reason: str
+    error_code: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        d: Dict[str, Any] = {
+            "name": self.name,
+            "action": self.action,
+            "size_bytes": self.size_bytes,
+            "saved_bytes": self.saved_bytes,
+            "added_cycles_per_elem": self.added_cycles_per_elem,
+            "total_added_cycles": self.total_added_cycles,
+            "reason": self.reason,
+        }
+        if self.error_code is not None:
+            d["error_code"] = self.error_code
+        return d
+
+
+@dataclass(frozen=True)
+class RematPlan:
+    """Complete guarded rematerialization plan with transparent reporting and diagnostics."""
+
+    decisions: Tuple[RematDecision, ...]
+    initial_ram_bytes: int
+    final_ram_bytes: int
+    ram_budget_bytes: int
+    sram_l1_bytes: int
+    max_overhead_factor: int
+    total_saved_bytes: int
+    total_added_cycles: int
+    diagnostics: Tuple[Diagnostic, ...]
+
+    @property
+    def is_ok(self) -> bool:
+        return not any(d.is_error() for d in self.diagnostics)
+
+    def decision_map(self) -> Dict[str, RematDecision]:
+        return {d.name: d for d in self.decisions}
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "status": "ok" if self.is_ok else "error",
+            "initial_ram_bytes": self.initial_ram_bytes,
+            "final_ram_bytes": self.final_ram_bytes,
+            "ram_budget_bytes": self.ram_budget_bytes,
+            "sram_l1_bytes": self.sram_l1_bytes,
+            "max_overhead_factor": self.max_overhead_factor,
+            "total_saved_bytes": self.total_saved_bytes,
+            "total_added_cycles": self.total_added_cycles,
+            "decisions": [d.to_dict() for d in self.decisions],
+            "diagnostics": [d.to_dict() for d in self.diagnostics],
+        }
+
+    def format_human(self) -> str:
+        lines: List[str] = [
+            f"Guarded Remat-vs-Store Plan: {'PASS' if self.is_ok else 'FAIL'}",
+            f"  RAM: {self.initial_ram_bytes} B -> {self.final_ram_bytes} B "
+            f"(budget={self.ram_budget_bytes} B, sram_l1={self.sram_l1_bytes} B, saved={self.total_saved_bytes} B)",
+            f"  Added recompute cycles: {self.total_added_cycles}",
+        ]
+        for dec in self.decisions:
+            err_tag = f" [{dec.error_code}]" if dec.error_code else ""
+            lines.append(
+                f"  - {dec.name}: {dec.action.upper()}{err_tag} "
+                f"(size={dec.size_bytes} B, saved={dec.saved_bytes} B, "
+                f"+{dec.added_cycles_per_elem} cyc/elem, reason={dec.reason})"
+            )
+        return "\n".join(lines)
+
+
+def plan_remat_guarded(
+    nodes: Sequence[RematNode],
+    ram_budget_bytes: int,
+    sram_l1_bytes: int,
+    *,
+    max_overhead_factor: int = 4,
+) -> RematPlan:
+    """Enforce all 4 safety locks on rematerialization (`E5602`, `E5603`, `E5601`).
+
+    Lock 1 (Purity & Immutability):
+      Reject `@virtual` if impure or inputs mutated before last use (`E5602`);
+      never auto-remat impure or mutated-input nodes.
+    Lock 2 (Never Silent):
+      Never auto-remat non-`@virtual` nodes when RAM already fits within
+      `ram_budget_bytes`. Always emit transparent per-node decision logs.
+    Lock 3 (No O(N)->O(N^2) Fan-Out Explosion):
+      Reject `@virtual` with `E5603` (and skip auto-remat) when
+      `fan_out_reads * recompute_cycles_per_elem > dram_miss_cycles_per_elem * max_overhead_factor`.
+    Lock 4 (SRAM vs DRAM Rule):
+      Never auto-remat a node with `size_bytes <= sram_l1_bytes` when small
+      nodes fit inside `sram_l1_bytes`, avoiding CPU/battery waste on MCUs.
+    """
+    if ram_budget_bytes < 0:
+        raise ValueError(f"ram_budget_bytes must be >= 0, got {ram_budget_bytes}")
+    if sram_l1_bytes < 0:
+        raise ValueError(f"sram_l1_bytes must be >= 0, got {sram_l1_bytes}")
+    if max_overhead_factor < 1:
+        raise ValueError(f"max_overhead_factor must be >= 1, got {max_overhead_factor}")
+
+    seen: Dict[str, int] = {}
+    for idx, n in enumerate(nodes):
+        if n.name in seen:
+            raise ValueError(f"duplicate RematNode name `{n.name}`")
+        seen[n.name] = idx
+
+    initial_ram = sum(n.size_bytes for n in nodes)
+    diags: List[Diagnostic] = []
+    decision_by_name: Dict[str, RematDecision] = {}
+
+    # Track non-virtual remaining nodes after processing explicit `@virtual`
+    auto_pool: List[RematNode] = []
+    current_ram = initial_ram
+
+    for node in nodes:
+        recomp_per_elem = node.fan_out_reads * node.recompute_cycles_per_elem
+        total_recomp = recomp_per_elem * node.num_elems
+        max_allowed_per_elem = node.dram_miss_cycles_per_elem * max_overhead_factor
+        max_allowed_total = max_allowed_per_elem * node.num_elems
+        impure_or_mutated = (not node.is_deterministic_pure) or node.inputs_mutated_before_last_use
+        fanout_explodes = recomp_per_elem > max_allowed_per_elem
+
+        if node.explicit_virtual:
+            # Lock 1 check on explicit `@virtual`
+            if impure_or_mutated:
+                why = (
+                    "not deterministically pure"
+                    if not node.is_deterministic_pure
+                    else "inputs mutated before last use"
+                )
+                diags.append(
+                    Diagnostic(
+                        code="E5602",
+                        severity="error",
+                        kind="remat_impure_or_mutated",
+                        message=(
+                            f"Lock 1 rejected `@virtual` node `{node.name}`: {why}"
+                        ),
+                        hint=(
+                            "Remove `@virtual` to store the buffer in RAM, or make the "
+                            "computation pure over immutable inputs."
+                        ),
+                        facts={
+                            "node": node.name,
+                            "is_deterministic_pure": node.is_deterministic_pure,
+                            "inputs_mutated_before_last_use": node.inputs_mutated_before_last_use,
+                        },
+                    )
+                )
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="rejected",
+                    size_bytes=node.size_bytes,
+                    saved_bytes=0,
+                    added_cycles_per_elem=0,
+                    total_added_cycles=0,
+                    reason="lock1_rejected_impure_or_mutated",
+                    error_code="E5602",
+                )
+                continue
+
+            # Lock 3 check on explicit `@virtual`
+            if fanout_explodes:
+                diags.append(
+                    Diagnostic(
+                        code="E5603",
+                        severity="error",
+                        kind="remat_fanout_explosion",
+                        message=(
+                            f"Lock 3 rejected `@virtual` node `{node.name}`: "
+                            f"recompute cost {recomp_per_elem} cycles/elem "
+                            f"(fan_out={node.fan_out_reads} * {node.recompute_cycles_per_elem}) "
+                            f"exceeds allowed {max_allowed_per_elem} cycles/elem "
+                            f"({max_overhead_factor} * dram_miss={node.dram_miss_cycles_per_elem})"
+                        ),
+                        hint=(
+                            "Store this high-fan-out value in overlaid RAM, fuse consumer loops "
+                            "to reduce `fan_out_reads`, or use Treeverse checkpointing."
+                        ),
+                        facts={
+                            "node": node.name,
+                            "fan_out_reads": node.fan_out_reads,
+                            "recompute_cycles_per_elem": node.recompute_cycles_per_elem,
+                            "total_recompute_cycles": total_recomp,
+                            "dram_miss_cycles_per_elem": node.dram_miss_cycles_per_elem,
+                            "max_overhead_factor": max_overhead_factor,
+                            "max_allowed_cycles": max_allowed_total,
+                        },
+                    )
+                )
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="rejected",
+                    size_bytes=node.size_bytes,
+                    saved_bytes=0,
+                    added_cycles_per_elem=0,
+                    total_added_cycles=0,
+                    reason="lock3_rejected_fanout_explosion",
+                    error_code="E5603",
+                )
+                continue
+
+            # Valid explicit `@virtual` node -> rematerialize transparently
+            current_ram -= node.size_bytes
+            decision_by_name[node.name] = RematDecision(
+                name=node.name,
+                action="remat",
+                size_bytes=node.size_bytes,
+                saved_bytes=node.size_bytes,
+                added_cycles_per_elem=recomp_per_elem,
+                total_added_cycles=total_recomp,
+                reason="explicit_virtual",
+            )
+        else:
+            auto_pool.append(node)
+
+    # Lock 2: Never silent! If current_ram <= ram_budget_bytes, store ALL non-virtual nodes
+    if current_ram <= ram_budget_bytes:
+        for node in auto_pool:
+            decision_by_name[node.name] = RematDecision(
+                name=node.name,
+                action="store",
+                size_bytes=node.size_bytes,
+                saved_bytes=0,
+                added_cycles_per_elem=0,
+                total_added_cycles=0,
+                reason="lock2_within_ram_budget",
+            )
+    else:
+        # First filter Lock 1 (purity/immutability) and Lock 3 (fan-out explosion)
+        pure_non_exploding: List[RematNode] = []
+        for node in auto_pool:
+            impure_or_mutated = (
+                (not node.is_deterministic_pure) or node.inputs_mutated_before_last_use
+            )
+            recomp_per_elem = node.fan_out_reads * node.recompute_cycles_per_elem
+            max_allowed_per_elem = node.dram_miss_cycles_per_elem * max_overhead_factor
+            fanout_explodes = recomp_per_elem > max_allowed_per_elem
+
+            if impure_or_mutated:
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="store",
+                    size_bytes=node.size_bytes,
+                    saved_bytes=0,
+                    added_cycles_per_elem=0,
+                    total_added_cycles=0,
+                    reason="lock1_impure_or_mutated_ineligible",
+                )
+            elif fanout_explodes:
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="store",
+                    size_bytes=node.size_bytes,
+                    saved_bytes=0,
+                    added_cycles_per_elem=0,
+                    total_added_cycles=0,
+                    reason="lock3_fanout_explosion_skipped",
+                )
+            elif node.size_bytes == 0:
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="store",
+                    size_bytes=0,
+                    saved_bytes=0,
+                    added_cycles_per_elem=0,
+                    total_added_cycles=0,
+                    reason="zero_byte_store",
+                )
+            else:
+                pure_non_exploding.append(node)
+
+        # Lock 4: SRAM vs DRAM rule — protect SRAM-resident candidates when they fit in SRAM L1
+        total_sram_small = sum(
+            n.size_bytes for n in pure_non_exploding if n.size_bytes <= sram_l1_bytes
+        )
+        protect_sram_small = sram_l1_bytes > 0 and total_sram_small <= sram_l1_bytes
+
+        eligible: List[RematNode] = []
+        for node in pure_non_exploding:
+            if protect_sram_small and node.size_bytes <= sram_l1_bytes:
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="store",
+                    size_bytes=node.size_bytes,
+                    saved_bytes=0,
+                    added_cycles_per_elem=0,
+                    total_added_cycles=0,
+                    reason="lock4_fits_in_sram_l1",
+                )
+            else:
+                eligible.append(node)
+
+        # Rank DRAM-spilling nodes strictly ahead of any SRAM-sized nodes,
+        # then by exact rational cycles-per-byte-saved ascending
+        def _remat_rank(n: RematNode) -> Tuple[int, Fraction, int, str]:
+            tier = 0 if n.size_bytes > sram_l1_bytes else 1
+            tot_cyc = n.fan_out_reads * n.recompute_cycles_per_elem * n.num_elems
+            return (tier, Fraction(tot_cyc, n.size_bytes), -n.size_bytes, n.name)
+
+        eligible.sort(key=_remat_rank)
+
+        for node in eligible:
+            if current_ram > ram_budget_bytes:
+                recomp_per_elem = node.fan_out_reads * node.recompute_cycles_per_elem
+                total_recomp = recomp_per_elem * node.num_elems
+                current_ram -= node.size_bytes
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="remat",
+                    size_bytes=node.size_bytes,
+                    saved_bytes=node.size_bytes,
+                    added_cycles_per_elem=recomp_per_elem,
+                    total_added_cycles=total_recomp,
+                    reason="auto_budget_recovery_dram_spill",
+                )
+            else:
+                decision_by_name[node.name] = RematDecision(
+                    name=node.name,
+                    action="store",
+                    size_bytes=node.size_bytes,
+                    saved_bytes=0,
+                    added_cycles_per_elem=0,
+                    total_added_cycles=0,
+                    reason="lock2_budget_already_satisfied",
+                )
+
+    if current_ram > ram_budget_bytes:
+        overflow = current_ram - ram_budget_bytes
+        diags.append(
+            Diagnostic(
+                code="E5601",
+                severity="error",
+                kind="ram_budget_exceeded",
+                message=(
+                    f"RAM footprint {current_ram} B still exceeds budget {ram_budget_bytes} B "
+                    f"by {overflow} B after guarded rematerialization"
+                ),
+                hint=(
+                    "Reduce buffer sizes, apply phase memory overlays, compress LUTs with `zc pack`, "
+                    "or use Treeverse checkpointing."
+                ),
+                facts={
+                    "initial_ram_bytes": initial_ram,
+                    "final_ram_bytes": current_ram,
+                    "ram_budget_bytes": ram_budget_bytes,
+                    "overflow_bytes": overflow,
+                },
+            )
+        )
+
+    ordered_decisions = tuple(decision_by_name[n.name] for n in nodes)
+    total_saved = sum(d.saved_bytes for d in ordered_decisions)
+    total_added = sum(d.total_added_cycles for d in ordered_decisions)
+
+    return RematPlan(
+        decisions=ordered_decisions,
+        initial_ram_bytes=initial_ram,
+        final_ram_bytes=current_ram,
+        ram_budget_bytes=ram_budget_bytes,
+        sram_l1_bytes=sram_l1_bytes,
+        max_overhead_factor=max_overhead_factor,
+        total_saved_bytes=total_saved,
+        total_added_cycles=total_added,
+        diagnostics=tuple(diags),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Exact Griewank-Walther Binomial Treeverse Checkpointing
+# ---------------------------------------------------------------------------
+
+
+def binomial_capacity(slots: int, reps: int) -> int:
+    """Exact Griewank-Walther binomial capacity `beta(s, t) = C(s + t, s)`."""
+    if slots < 0 or reps < 0:
+        return 0
+    return math.comb(slots + reps, slots)
+
+
+def treeverse_repetition_count(num_steps: int, max_slots: int) -> int:
+    """Return smallest integer `t >= 0` such that `beta(max_slots, t) >= num_steps`."""
+    if num_steps < 0:
+        raise ValueError(f"num_steps must be >= 0, got {num_steps}")
+    if max_slots < 1:
+        raise ValueError(f"max_slots must be >= 1, got {max_slots}")
+    if num_steps <= 1:
+        return 0
+    t = 0
+    while binomial_capacity(max_slots, t) < num_steps:
+        t += 1
+    return t
+
+
+def treeverse_min_forward_steps(num_steps: int, max_slots: int) -> int:
+    """Exact minimum forward recomputation steps `F(N, S)` for Griewank-Walther Treeverse."""
+    if num_steps < 0:
+        raise ValueError(f"num_steps must be >= 0, got {num_steps}")
+    if max_slots < 1:
+        raise ValueError(f"max_slots must be >= 1, got {max_slots}")
+    if num_steps <= 1:
+        return 0
+    t = treeverse_repetition_count(num_steps, max_slots)
+    return t * num_steps - binomial_capacity(max_slots + 1, t - 1)
+
+
+@dataclass(frozen=True)
+class TreeverseOp:
+    """Single deterministic operation in a Treeverse checkpoint schedule."""
+
+    op: str  # "STORE" | "LOAD" | "ADVANCE" | "REVERSE" | "FREE"
+    slot: Optional[int] = None
+    state: Optional[int] = None
+    from_state: Optional[int] = None
+    to_state: Optional[int] = None
+    steps: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        d: Dict[str, Any] = {"op": self.op}
+        if self.slot is not None:
+            d["slot"] = self.slot
+        if self.state is not None:
+            d["state"] = self.state
+        if self.from_state is not None:
+            d["from_state"] = self.from_state
+        if self.to_state is not None:
+            d["to_state"] = self.to_state
+        if self.steps:
+            d["steps"] = self.steps
+        return d
+
+
+@dataclass(frozen=True)
+class TreeversePlan:
+    """Exact optimal Treeverse / Revolve checkpointing plan and schedule."""
+
+    num_steps: int
+    max_slots: int
+    repetition_count: int
+    binomial_cap: int
+    min_forward_steps: int
+    max_slots_used: int
+    ram_reduction_floor: int
+    ops: Tuple[TreeverseOp, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "num_steps": self.num_steps,
+            "max_slots": self.max_slots,
+            "repetition_count": self.repetition_count,
+            "binomial_capacity": self.binomial_cap,
+            "min_forward_steps": self.min_forward_steps,
+            "max_slots_used": self.max_slots_used,
+            "ram_reduction_floor": self.ram_reduction_floor,
+            "op_count": len(self.ops),
+        }
+
+    def format_human(self) -> str:
+        return (
+            f"Treeverse Checkpoint Plan: N={self.num_steps} steps, S={self.max_slots} slots "
+            f"(~{self.ram_reduction_floor}x RAM reduction, reps t={self.repetition_count}, "
+            f"beta(S,t)={self.binomial_cap}, exact min_forward_steps={self.min_forward_steps}, "
+            f"peak_slots={self.max_slots_used})"
+        )
+
+
+def plan_treeverse_checkpoints(num_steps: int, max_slots: int) -> TreeversePlan:
+    """Compute exact Griewank-Walther binomial checkpoint schedule for `num_steps` in `max_slots` RAM slots."""
+    if num_steps < 0:
+        raise ValueError(f"num_steps must be >= 0, got {num_steps}")
+    if max_slots < 1:
+        raise ValueError(f"max_slots must be >= 1, got {max_slots}")
+
+    if num_steps == 0:
+        return TreeversePlan(
+            num_steps=0,
+            max_slots=max_slots,
+            repetition_count=0,
+            binomial_cap=1,
+            min_forward_steps=0,
+            max_slots_used=0,
+            ram_reduction_floor=1,
+            ops=(),
+        )
+
+    eff_slots = min(max_slots, num_steps)
+    reps = treeverse_repetition_count(num_steps, eff_slots)
+    cap = binomial_capacity(eff_slots, reps)
+    min_fwd = treeverse_min_forward_steps(num_steps, eff_slots)
+
+    ops: List[TreeverseOp] = []
+    # Root checkpoint: store state 0 in slot 0
+    ops.append(TreeverseOp(op="STORE", slot=0, state=0))
+    active_state: List[int] = [0]
+
+    def _emit_range(lo: int, hi: int, avail_slots: int, base_slot: int) -> None:
+        length = hi - lo
+        if length == 1:
+            if active_state[0] != lo:
+                ops.append(TreeverseOp(op="LOAD", slot=base_slot, state=lo))
+                active_state[0] = lo
+            ops.append(TreeverseOp(op="REVERSE", state=lo))
+            return
+
+        if avail_slots == 1:
+            for target in range(hi - 1, lo, -1):
+                if active_state[0] != lo:
+                    ops.append(TreeverseOp(op="LOAD", slot=base_slot, state=lo))
+                    active_state[0] = lo
+                steps = target - lo
+                ops.append(
+                    TreeverseOp(op="ADVANCE", from_state=lo, to_state=target, steps=steps)
+                )
+                active_state[0] = target
+                ops.append(TreeverseOp(op="REVERSE", state=target))
+            if active_state[0] != lo:
+                ops.append(TreeverseOp(op="LOAD", slot=base_slot, state=lo))
+                active_state[0] = lo
+            ops.append(TreeverseOp(op="REVERSE", state=lo))
+            return
+
+        t = treeverse_repetition_count(length, avail_slots)
+        b_prev = binomial_capacity(avail_slots, t - 1)
+        b_right_prev = binomial_capacity(avail_slots - 1, t - 1)
+        k = min(b_prev, length - b_right_prev)
+        if k < 1:
+            k = 1
+        elif k >= length:
+            k = length - 1
+        mid = lo + k
+
+        if active_state[0] != lo:
+            ops.append(TreeverseOp(op="LOAD", slot=base_slot, state=lo))
+            active_state[0] = lo
+        ops.append(TreeverseOp(op="ADVANCE", from_state=lo, to_state=mid, steps=k))
+        active_state[0] = mid
+        child_slot = base_slot + 1
+        ops.append(TreeverseOp(op="STORE", slot=child_slot, state=mid))
+
+        _emit_range(mid, hi, avail_slots - 1, child_slot)
+        ops.append(TreeverseOp(op="FREE", slot=child_slot, state=mid))
+        _emit_range(lo, mid, avail_slots, base_slot)
+
+    _emit_range(0, num_steps, eff_slots, 0)
+    ops.append(TreeverseOp(op="FREE", slot=0, state=0))
+
+    plan = TreeversePlan(
+        num_steps=num_steps,
+        max_slots=max_slots,
+        repetition_count=reps,
+        binomial_cap=cap,
+        min_forward_steps=min_fwd,
+        max_slots_used=eff_slots if num_steps >= 2 else 1,
+        ram_reduction_floor=max(1, num_steps // max_slots),
+        ops=tuple(ops),
+    )
+    if not verify_treeverse_schedule(plan):
+        raise RuntimeError("internal error: Treeverse schedule failed independent execution check")
+    return plan
+
+
+def verify_treeverse_schedule(plan: TreeversePlan) -> bool:
+    """Independently simulate `plan.ops` to verify slot bounds, reproducibility, and exact step count."""
+    if plan.num_steps == 0:
+        return len(plan.ops) == 0 and plan.min_forward_steps == 0
+
+    live_slots: Dict[int, int] = {}
+    active: Optional[int] = 0
+    peak_slots = 0
+    fwd_total = 0
+    reversed_steps: List[int] = []
+
+    for op in plan.ops:
+        if op.op == "STORE":
+            if op.slot is None or op.state is None:
+                return False
+            if active != op.state:
+                return False
+            if op.slot in live_slots:
+                return False
+            live_slots[op.slot] = op.state
+            if len(live_slots) > peak_slots:
+                peak_slots = len(live_slots)
+            if len(live_slots) > plan.max_slots:
+                return False
+        elif op.op == "LOAD":
+            if op.slot is None or op.state is None:
+                return False
+            if live_slots.get(op.slot) != op.state:
+                return False
+            active = op.state
+        elif op.op == "ADVANCE":
+            if op.from_state is None or op.to_state is None or op.steps <= 0:
+                return False
+            if active != op.from_state:
+                return False
+            if op.to_state - op.from_state != op.steps:
+                return False
+            if op.to_state >= plan.num_steps:
+                return False
+            active = op.to_state
+            fwd_total += op.steps
+        elif op.op == "REVERSE":
+            if op.state is None or active != op.state:
+                return False
+            reversed_steps.append(op.state)
+        elif op.op == "FREE":
+            if op.slot is None or live_slots.get(op.slot) != op.state:
+                return False
+            del live_slots[op.slot]
+        else:
+            return False
+
+    expected_rev = list(range(plan.num_steps - 1, -1, -1))
+    if reversed_steps != expected_rev:
+        return False
+    if live_slots:
+        return False
+    if peak_slots > plan.max_slots:
+        return False
+    if fwd_total != plan.min_forward_steps:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 5. `bitpacked struct` (`u1..u63`, `i2..i63`, `qM.N`) C11 Emitter
+# ---------------------------------------------------------------------------
+
+_C_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_UINT_BIT_RE = re.compile(r"^u([1-9][0-9]*)$")
+_SINT_BIT_RE = re.compile(r"^i([1-9][0-9]*)$")
+_QFIX_RE = re.compile(r"^(u?)q([0-9]+)\.([1-9][0-9]*)$")
+
+
+@dataclass(frozen=True)
+class BitFieldSpec:
+    """Single field inside a `bitpacked struct`."""
+
+    name: str
+    type_spec: str  # "u1".."u63", "i2".."i63", "qM.N", "uqM.N"
+
+
+@dataclass(frozen=True)
+class ResolvedBitField:
+    """Resolved exact bit offset, width, signedness, and C11 accessor type."""
+
+    name: str
+    type_spec: str
+    bit_offset: int
+    bit_width: int
+    signed: bool
+    frac_bits: int
+    c_type: str
+
+
+@dataclass(frozen=True)
+class BitPackedLayout:
+    """Exact bit-packed struct layout with zero padding waste."""
+
+    struct_name: str
+    fields: Tuple[ResolvedBitField, ...]
+    total_bits: int
+    total_bytes: int
+
+
+def _c_int_type_for_bits(bit_width: int, signed: bool) -> str:
+    prefix = "int" if signed else "uint"
+    if bit_width <= 8:
+        return f"{prefix}8_t"
+    if bit_width <= 16:
+        return f"{prefix}16_t"
+    if bit_width <= 32:
+        return f"{prefix}32_t"
+    return f"{prefix}64_t"
+
+
+def parse_bitfield_type(type_spec: str) -> Tuple[int, bool, int]:
+    """Parse `u1..u63`, `i2..i63`, `qM.N`, or `uqM.N` into `(bit_width, signed, frac_bits)`."""
+    spec = type_spec.strip()
+    m_u = _UINT_BIT_RE.match(spec)
+    if m_u:
+        w = int(m_u.group(1))
+        if not (1 <= w <= 63):
+            raise ValueError(f"unsigned bitfield width must be in 1..63, got `{type_spec}`")
+        return w, False, 0
+
+    m_i = _SINT_BIT_RE.match(spec)
+    if m_i:
+        w = int(m_i.group(1))
+        if not (2 <= w <= 63):
+            raise ValueError(f"signed bitfield width must be in 2..63, got `{type_spec}`")
+        return w, True, 0
+
+    m_q = _QFIX_RE.match(spec)
+    if m_q:
+        is_unsigned = m_q.group(1) == "u"
+        m_bits = int(m_q.group(2))
+        n_bits = int(m_q.group(3))
+        total = m_bits + n_bits
+        if is_unsigned:
+            if not (1 <= total <= 63):
+                raise ValueError(f"unsigned fixed-point `{type_spec}` total bits must be in 1..63")
+            return total, False, n_bits
+        if m_bits < 1 or not (2 <= total <= 63):
+            raise ValueError(
+                f"signed fixed-point `{type_spec}` requires M >= 1 and 2 <= M+N <= 63"
+            )
+        return total, True, n_bits
+
+    raise ValueError(
+        f"unsupported bitpacked field type `{type_spec}` "
+        "(expected `u1..u63`, `i2..i63`, `qM.N`, or `uqM.N`)"
+    )
+
+
+def layout_bitpacked_struct(
+    struct_name: str,
+    fields: Sequence[Union[BitFieldSpec, Tuple[str, str]]],
+) -> BitPackedLayout:
+    """Compute exact bit offsets and zero-padding byte size for a `bitpacked struct`."""
+    if not _C_IDENT_RE.match(struct_name):
+        raise ValueError(f"invalid C identifier for struct_name: `{struct_name}`")
+    if not fields:
+        raise ValueError("bitpacked struct must contain at least one field")
+
+    resolved: List[ResolvedBitField] = []
+    seen: Dict[str, int] = {}
+    bit_cursor = 0
+    for idx, raw_f in enumerate(fields):
+        if isinstance(raw_f, BitFieldSpec):
+            fname, ftype = raw_f.name, raw_f.type_spec
+        else:
+            fname, ftype = raw_f
+        if not _C_IDENT_RE.match(fname):
+            raise ValueError(f"invalid C identifier for field name: `{fname}`")
+        if fname in seen:
+            raise ValueError(f"duplicate bitpacked field `{fname}` in `{struct_name}`")
+        seen[fname] = idx
+        width, signed, frac_bits = parse_bitfield_type(ftype)
+        resolved.append(
+            ResolvedBitField(
+                name=fname,
+                type_spec=ftype.strip(),
+                bit_offset=bit_cursor,
+                bit_width=width,
+                signed=signed,
+                frac_bits=frac_bits,
+                c_type=_c_int_type_for_bits(width, signed),
+            )
+        )
+        bit_cursor += width
+
+    total_bytes = (bit_cursor + 7) // 8
+    return BitPackedLayout(
+        struct_name=struct_name,
+        fields=tuple(resolved),
+        total_bits=bit_cursor,
+        total_bytes=total_bytes,
+    )
+
+
+def emit_bitpacked_struct_c11(
+    struct_name: str,
+    fields: Sequence[Union[BitFieldSpec, Tuple[str, str]]],
+) -> str:
+    """Emit strict ISO C11 `-O3 -Werror -Wpedantic` + UBSan-safe bitpacked struct & accessors."""
+    layout = layout_bitpacked_struct(struct_name, fields)
+    upper = struct_name.upper()
+    guard = f"ZC_BITPACKED_{upper}_H"
+
+    lines: List[str] = [
+        f"/* Auto-generated by ZC Ultra-Memory Engine (bitpacked struct `{struct_name}`). */",
+        f"#ifndef {guard}",
+        f"#define {guard}",
+        "",
+        "#include <stdint.h>",
+        "#include <stddef.h>",
+        "#include <string.h>",
+        "",
+        "#ifndef ZC_BITPACK_HELPERS_DEFINED",
+        "#define ZC_BITPACK_HELPERS_DEFINED",
+        "static inline uint64_t zc_bitpack_read_u64(",
+        "    const uint8_t *bytes, uint32_t bit_offset, uint32_t width) {",
+        "    uint64_t acc = 0ULL;",
+        "    uint32_t dst_bit = 0U;",
+        "    uint32_t cur_bit = bit_offset;",
+        "    uint32_t rem = width;",
+        "    while (rem > 0U) {",
+        "        uint32_t byte_idx = cur_bit >> 3U;",
+        "        uint32_t bit_in_byte = cur_bit & 7U;",
+        "        uint32_t avail = 8U - bit_in_byte;",
+        "        uint32_t take = rem < avail ? rem : avail;",
+        "        uint32_t mask = (1U << take) - 1U;",
+        "        uint64_t chunk = (uint64_t)(((uint32_t)bytes[byte_idx] >> bit_in_byte) & mask);",
+        "        acc |= (chunk << dst_bit);",
+        "        dst_bit += take;",
+        "        cur_bit += take;",
+        "        rem -= take;",
+        "    }",
+        "    return acc;",
+        "}",
+        "",
+        "static inline void zc_bitpack_write_u64(",
+        "    uint8_t *bytes, uint32_t bit_offset, uint32_t width, uint64_t val) {",
+        "    uint32_t src_bit = 0U;",
+        "    uint32_t cur_bit = bit_offset;",
+        "    uint32_t rem = width;",
+        "    while (rem > 0U) {",
+        "        uint32_t byte_idx = cur_bit >> 3U;",
+        "        uint32_t bit_in_byte = cur_bit & 7U;",
+        "        uint32_t avail = 8U - bit_in_byte;",
+        "        uint32_t take = rem < avail ? rem : avail;",
+        "        uint8_t mask = (uint8_t)(((1U << take) - 1U) << bit_in_byte);",
+        "        uint64_t piece = (val >> src_bit) & ((1ULL << take) - 1ULL);",
+        "        uint8_t chunk = (uint8_t)((uint32_t)piece << bit_in_byte);",
+        "        bytes[byte_idx] = (uint8_t)((bytes[byte_idx] & (uint8_t)(~mask)) | chunk);",
+        "        src_bit += take;",
+        "        cur_bit += take;",
+        "        rem -= take;",
+        "    }",
+        "}",
+        "",
+        "static inline int64_t zc_bitpack_sext_i64(uint64_t raw, uint32_t width) {",
+        "    uint64_t sign_bit = 1ULL << (width - 1U);",
+        "    uint64_t mask = (1ULL << width) - 1ULL;",
+        "    uint64_t v = raw & mask;",
+        "    if ((v & sign_bit) != 0ULL) {",
+        "        v |= ~mask;",
+        "    }",
+        "    int64_t out = 0;",
+        "    memcpy(&out, &v, sizeof(out));",
+        "    return out;",
+        "}",
+        "#endif /* ZC_BITPACK_HELPERS_DEFINED */",
+        "",
+        f"#define {upper}_TOTAL_BITS {layout.total_bits}U",
+        f"#define {upper}_TOTAL_BYTES {layout.total_bytes}U",
+        "",
+        "typedef struct {",
+        f"    uint8_t bytes[{layout.total_bytes}];",
+        f"}} {struct_name};",
+        "",
+        f'_Static_assert(sizeof({struct_name}) == {layout.total_bytes}U, '
+        f'"{struct_name} must be strictly bit-packed with zero padding");',
+        "",
+        f"static inline void {struct_name}_zero({struct_name} *s) {{",
+        "    memset(s->bytes, 0, sizeof(s->bytes));",
+        "}",
+    ]
+
+    for fld in layout.fields:
+        f_upper = fld.name.upper()
+        lines.append("")
+        lines.append(
+            f"/* field `{fld.name}`: {fld.type_spec} @ bit {fld.bit_offset}..{fld.bit_offset + fld.bit_width - 1} ({fld.bit_width} bits) */"
+        )
+        if fld.frac_bits > 0:
+            lines.append(f"#define {upper}_{f_upper}_FRAC_BITS {fld.frac_bits}U")
+            lines.append(f"#define {upper}_{f_upper}_SCALE (1ULL << {fld.frac_bits}U)")
+
+        if fld.signed:
+            lines.extend(
+                [
+                    f"static inline {fld.c_type} {struct_name}_get_{fld.name}(const {struct_name} *s) {{",
+                    f"    uint64_t raw = zc_bitpack_read_u64(s->bytes, {fld.bit_offset}U, {fld.bit_width}U);",
+                    f"    return ({fld.c_type})zc_bitpack_sext_i64(raw, {fld.bit_width}U);",
+                    "}",
+                    f"static inline void {struct_name}_set_{fld.name}({struct_name} *s, {fld.c_type} val) {{",
+                    "    int64_t s64 = (int64_t)val;",
+                    "    uint64_t raw = 0ULL;",
+                    "    memcpy(&raw, &s64, sizeof(raw));",
+                    f"    zc_bitpack_write_u64(s->bytes, {fld.bit_offset}U, {fld.bit_width}U, raw);",
+                    "}",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"static inline {fld.c_type} {struct_name}_get_{fld.name}(const {struct_name} *s) {{",
+                    f"    uint64_t raw = zc_bitpack_read_u64(s->bytes, {fld.bit_offset}U, {fld.bit_width}U);",
+                    f"    return ({fld.c_type})raw;",
+                    "}",
+                    f"static inline void {struct_name}_set_{fld.name}({struct_name} *s, {fld.c_type} val) {{",
+                    f"    zc_bitpack_write_u64(s->bytes, {fld.bit_offset}U, {fld.bit_width}U, (uint64_t)val);",
+                    "}",
+                ]
+            )
+
+    lines.extend(["", f"#endif /* {guard} */", ""])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI Helper (`zc mem-plan <spec.json>`)
+# ---------------------------------------------------------------------------
+
+
+def run_mem_plan_spec(
+    spec: Mapping[str, Any],
+    *,
+    ram_budget_override: Optional[int] = None,
+    sram_override: Optional[int] = None,
+) -> Tuple[Dict[str, Any], List[Diagnostic]]:
+    """Run phase overlay, RAM budget check, guarded remat, and Treeverse from a JSON spec dict."""
+    raw_buffers = spec.get("buffers", [])
+    buf_specs = [
+        BufferSpec(
+            name=str(b["name"]),
+            size_bytes=int(b["size_bytes"]),
+            align=int(b.get("align", 8)),
+            birth_phase=int(b.get("birth_phase", 0)),
+            death_phase=int(b.get("death_phase", 0)),
+            pinned_global=bool(b.get("pinned_global", False)),
+        )
+        for b in raw_buffers
+    ]
+    overlay_plan = plan_phase_overlays(buf_specs)
+    overlay_verified = verify_overlay_disjoint(overlay_plan)
+
+    static_globals = int(spec.get("static_globals_bytes", 0))
+    worst_stack = int(spec.get("worst_call_stack_bytes", 0))
+    eff_budget: Optional[int] = (
+        ram_budget_override
+        if ram_budget_override is not None
+        else (int(spec["ram_budget_bytes"]) if "ram_budget_bytes" in spec else None)
+    )
+    eff_sram = (
+        sram_override
+        if sram_override is not None
+        else int(spec.get("sram_l1_bytes", 32768))
+    )
+
+    all_diags: List[Diagnostic] = []
+    payload: Dict[str, Any] = {
+        "overlay": overlay_plan.to_dict(),
+        "overlay_disjoint_verified": overlay_verified,
+    }
+
+    if eff_budget is not None:
+        budget_rep = verify_ram_budget(
+            overlay_plan,
+            static_globals_bytes=static_globals,
+            worst_call_stack_bytes=worst_stack,
+            budget_bytes=eff_budget,
+        )
+        payload["ram_budget"] = budget_rep.to_dict()
+        all_diags.extend(budget_rep.diagnostics)
+
+    raw_remat = spec.get("remat_nodes")
+    if raw_remat is not None:
+        remat_nodes = [
+            RematNode(
+                name=str(n["name"]),
+                size_bytes=int(n["size_bytes"]),
+                is_deterministic_pure=bool(n["is_deterministic_pure"]),
+                inputs_mutated_before_last_use=bool(n["inputs_mutated_before_last_use"]),
+                fan_out_reads=int(n["fan_out_reads"]),
+                recompute_cycles_per_elem=int(n["recompute_cycles_per_elem"]),
+                num_elems=int(n["num_elems"]),
+                dram_miss_cycles_per_elem=int(n["dram_miss_cycles_per_elem"]),
+                explicit_virtual=bool(n.get("explicit_virtual", False)),
+            )
+            for n in raw_remat
+        ]
+        remat_budget = (
+            eff_budget
+            if eff_budget is not None
+            else sum(n.size_bytes for n in remat_nodes)
+        )
+        max_oh = int(spec.get("max_overhead_factor", 4))
+        remat_plan = plan_remat_guarded(
+            remat_nodes,
+            ram_budget_bytes=remat_budget,
+            sram_l1_bytes=eff_sram,
+            max_overhead_factor=max_oh,
+        )
+        payload["remat"] = remat_plan.to_dict()
+        all_diags.extend(remat_plan.diagnostics)
+
+    raw_tv = spec.get("treeverse")
+    if raw_tv is not None:
+        tv_plan = plan_treeverse_checkpoints(
+            num_steps=int(raw_tv["num_steps"]),
+            max_slots=int(raw_tv["max_slots"]),
+        )
+        payload["treeverse"] = tv_plan.to_dict()
+
+    payload["status"] = "error" if any(d.is_error() for d in all_diags) else "ok"
+    payload["diagnostics"] = [d.to_dict() for d in all_diags]
+    return payload, all_diags
+
+
+__all__ = [
+    "BufferSpec",
+    "BufferPlacement",
+    "OverlayPlan",
+    "plan_phase_overlays",
+    "find_overlay_conflicts",
+    "verify_overlay_disjoint",
+    "RamBudgetReport",
+    "verify_ram_budget",
+    "RematNode",
+    "RematDecision",
+    "RematPlan",
+    "plan_remat_guarded",
+    "binomial_capacity",
+    "treeverse_repetition_count",
+    "treeverse_min_forward_steps",
+    "TreeverseOp",
+    "TreeversePlan",
+    "plan_treeverse_checkpoints",
+    "verify_treeverse_schedule",
+    "BitFieldSpec",
+    "ResolvedBitField",
+    "BitPackedLayout",
+    "parse_bitfield_type",
+    "layout_bitpacked_struct",
+    "emit_bitpacked_struct_c11",
+    "run_mem_plan_spec",
+]
