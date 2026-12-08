@@ -16,7 +16,7 @@ extern "C" {
 }
 
 fn cauchy_fec_simd_u8x16(
-    mut dst: u8[256],
+    dst: &u8[256],
     src: u8[256],
     lo_lut_arr: u8[16],
     hi_lut_arr: u8[16],

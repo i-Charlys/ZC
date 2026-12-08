@@ -42,7 +42,7 @@ pub fn mmap_len(mf: MappedFile) -> u64 {
     zc_std_mmap_len(mf)
 }
 
-pub fn mmap_read(mf: MappedFile, offset: u64, mut dst: u8[]) -> u64 ! i32 {
+pub fn mmap_read(mf: MappedFile, offset: u64, dst: u8[]) -> u64 ! i32 {
     rc := zc_std_mmap_read(mf, offset, as_mut_bytes_ptr(dst), dst.len)
     if rc < 0i64 {
         Err(rc as i32)

@@ -1,0 +1,202 @@
+// std/gpu.zc — Unified Multi-GPU & Multi-CPU Runtime Stdlib (Wall 2)
+
+cimport "zcvid_gpu_runtime.h"
+
+pub const GPU_MAX_DEVICES: u32 := 16u32
+pub const GPU_MAX_SHARDS: u32 := 16u32
+pub const GPU_BLOCK_SIZE: u32 := 256u32
+pub const GPU_FRONTIER_CAP: u32 := 128u32
+pub const GPU_DMA_STAGES: u32 := 3u32
+
+pub const GPU_BACKEND_CPU_REF: i32 := 0i32
+pub const GPU_BACKEND_METAL: i32 := 1i32
+pub const GPU_BACKEND_OPENCL: i32 := 2i32
+
+pub const GPU_MEM_UMA_COHERENT: i32 := 0i32
+pub const GPU_MEM_UMA_NONCOHERENT: i32 := 1i32
+pub const GPU_MEM_DISCRETE_PCIE: i32 := 2i32
+
+pub const GPU_EXEC_CPU: i32 := 0i32
+pub const GPU_EXEC_GPU: i32 := 1i32
+pub const GPU_EXEC_GPU_IDX: i32 := 2i32
+pub const GPU_EXEC_GPUS: i32 := 3i32
+pub const GPU_EXEC_ALL: i32 := 4i32
+
+pub const GPU_RED_ADD: i32 := 0i32
+pub const GPU_RED_MUL: i32 := 1i32
+pub const GPU_RED_XOR: i32 := 2i32
+pub const GPU_RED_MIN: i32 := 3i32
+pub const GPU_RED_MAX: i32 := 4i32
+
+pub fn gpu_sram_odd_stride(tile_width: u64) -> u64 {
+    cold if tile_width == 0u64 => return 1u64
+    if (tile_width & 1u64) == 1u64 {
+        tile_width
+    } else {
+        tile_width + 1u64
+    }
+}
+
+pub fn gpu_sram_padded_slots(wg_size: u64, halo: u64) -> u64 {
+    logical := wg_size + 2u64 * halo
+    padded := logical + (logical >> 5u64) + 1u64
+    gpu_sram_odd_stride(padded)
+}
+
+pub fn gpu_discover(topo: &ZcGpuTopology) -> i32 ! i32 {
+    rc := zc_gpu_discover(as_ptr(topo))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn gpu_topology_simulated(
+    topo: &ZcGpuTopology,
+    num_gpus: u32,
+    const weights: u32[],
+    cpu_weight: u32,
+    mem_model: i32,
+) -> i32 ! i32 {
+    cold if u64(weights.len) < u64(num_gpus) => return Err(-22i32)
+    rc := zc_gpu_topology_init_simulated(as_ptr(topo), num_gpus, as_ptr(weights), cpu_weight, mem_model)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn gpu_plan_shards_1d(
+    topo: &ZcGpuTopology,
+    exec_space: i32,
+    gpu_idx: u32,
+    lo: i64,
+    hi: i64,
+    halo: i64,
+    buf_lo: i64,
+    buf_hi: i64,
+    elem_bytes: u64,
+    out_plan: &ZcGpuShardPlan,
+) -> i32 ! i32 {
+    rc := zc_gpu_plan_shards_1d(
+        as_ptr(topo),
+        exec_space,
+        gpu_idx,
+        lo,
+        hi,
+        halo,
+        buf_lo,
+        buf_hi,
+        elem_bytes,
+        as_ptr(out_plan),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn gpu_plan_shards_2d(
+    topo: &ZcGpuTopology,
+    exec_space: i32,
+    gpu_idx: u32,
+    rows: i64,
+    cols: i64,
+    halo_rows: i64,
+    elem_bytes: u64,
+    out_plan: &ZcGpuShardPlan,
+) -> i32 ! i32 {
+    rc := zc_gpu_plan_shards_2d(
+        as_ptr(topo),
+        exec_space,
+        gpu_idx,
+        rows,
+        cols,
+        halo_rows,
+        elem_bytes,
+        as_ptr(out_plan),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn gpu_validate_halo(plan: &ZcGpuShardPlan, buf_lo: i64, buf_hi: i64) -> i32 ! i32 {
+    rc := zc_gpu_validate_halo(as_ptr(plan), buf_lo, buf_hi)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn gpu_dyadic_init_f32(f: &ZcGpuDyadicFrontierF32) {
+    zc_gpu_dyadic_init_f32(as_ptr(f))
+}
+
+pub fn gpu_dyadic_push_f32(
+    f: &ZcGpuDyadicFrontierF32,
+    op: i32,
+    val: f32,
+    height: u8,
+    end_b: u64,
+) {
+    zc_gpu_dyadic_push_f32(as_ptr(f), op, val, height, end_b)
+}
+
+pub fn gpu_dyadic_merge_f32(
+    dst: &ZcGpuDyadicFrontierF32,
+    op: i32,
+    left: &ZcGpuDyadicFrontierF32,
+    right: &ZcGpuDyadicFrontierF32,
+) {
+    zc_gpu_dyadic_merge_f32(as_ptr(dst), op, as_ptr(left), as_ptr(right))
+}
+
+pub fn gpu_dyadic_finalize_f32(f: &ZcGpuDyadicFrontierF32, op: i32) -> f32 {
+    zc_gpu_dyadic_finalize_f32(as_ptr(f), op)
+}
+
+pub fn gpu_dyadic_init_f64(f: &ZcGpuDyadicFrontierF64) {
+    zc_gpu_dyadic_init_f64(as_ptr(f))
+}
+
+pub fn gpu_dyadic_push_f64(
+    f: &ZcGpuDyadicFrontierF64,
+    op: i32,
+    val: f64,
+    height: u8,
+    end_b: u64,
+) {
+    zc_gpu_dyadic_push_f64(as_ptr(f), op, val, height, end_b)
+}
+
+pub fn gpu_dyadic_merge_f64(
+    dst: &ZcGpuDyadicFrontierF64,
+    op: i32,
+    left: &ZcGpuDyadicFrontierF64,
+    right: &ZcGpuDyadicFrontierF64,
+) {
+    zc_gpu_dyadic_merge_f64(as_ptr(dst), op, as_ptr(left), as_ptr(right))
+}
+
+pub fn gpu_dyadic_finalize_f64(f: &ZcGpuDyadicFrontierF64, op: i32) -> f64 {
+    zc_gpu_dyadic_finalize_f64(as_ptr(f), op)
+}
+
+pub fn gpu_dyadic_init_i64(f: &ZcGpuDyadicFrontierI64) {
+    zc_gpu_dyadic_init_i64(as_ptr(f))
+}
+
+pub fn gpu_dyadic_push_i64(
+    f: &ZcGpuDyadicFrontierI64,
+    op: i32,
+    val: i64,
+    height: u8,
+    end_b: u64,
+) {
+    zc_gpu_dyadic_push_i64(as_ptr(f), op, val, height, end_b)
+}
+
+pub fn gpu_dyadic_merge_i64(
+    dst: &ZcGpuDyadicFrontierI64,
+    op: i32,
+    left: &ZcGpuDyadicFrontierI64,
+    right: &ZcGpuDyadicFrontierI64,
+) {
+    zc_gpu_dyadic_merge_i64(as_ptr(dst), op, as_ptr(left), as_ptr(right))
+}
+
+pub fn gpu_dyadic_finalize_i64(f: &ZcGpuDyadicFrontierI64, op: i32) -> i64 {
+    zc_gpu_dyadic_finalize_i64(as_ptr(f), op)
+}

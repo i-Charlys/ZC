@@ -7,7 +7,7 @@ extern "C" {
 }
 
 fn test_lifo_laminar() -> i64 {
-    outer := vararray<i64>[10, 20, 30, 40]
+    outer := i64[..][10, 20, 30, 40]
     sum := 0
     region {
         inner := i64[..4]
@@ -22,7 +22,7 @@ fn test_lifo_laminar() -> i64 {
 }
 
 fn test_bipolar_2color() -> i64 {
-    a := vararray<i64>[2, 4, 6, 8]
+    a := i64[..][2, 4, 6, 8]
     b := i64[..4]
     b.push(a[0] * 10)
     b.push(a[1] * 10)

@@ -41,18 +41,27 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
 - **Block scoping:** Strict C-style `{ ... }` block scope (no JS `var` hoisting).
 - **Optional semicolons (`;`):** Newlines terminate statements naturally; `;` is optional (permitted for multi-statement lines or C habit).
 - **Optional digit separators (`_`):** `1000000` and `1_000_000`, `0xFF_00`, `0b1010_0101`, `0o755` (legacy leading-zero octal like `010` is forbidden to prevent silent decimal/octal bugs).
+- **Byte / character literals (`u8`):** Single-quoted 1-byte ASCII or escape literals (`'G'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\x41'`). Empty `''`, multi-char `'ab'`, and unescaped non-ASCII (`> 0x7F`) are compile errors (`E1001`); usable directly in expressions, `const`, arrays (`['G', 'P', 'U']`), and `switch` / range patterns (`'a'..='z' => ...`).
+- **Byte string literals (`const u8[]`):** `b"GPU"`, `b"_zcstream._udp.local\x00"` (supporting `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\xNN`) produce immutable zero-copy `const u8[]` slices with statically known `.len`, indexing (`b"GPU"[0] == 'G'`), sub-slicing (`b"hello"[1..4]`), and fixed-array initialization (`tag: u8[3] := b"GPU"`).
 - **Compound assignments (single LHS evaluation):** `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
 
-## 3. Functions, Uniform Access & UFCS (Zero `::`, Zero `impl`, Zero `self`)
-- **Single function keyword:** `fn`
+## 3. Functions, Zero-`mut` References (`&T`), Uniform Access & UFCS (Zero `::`, Zero `impl`, Zero `self`)
+- **Single function keyword & zero-`mut` model (`const` + `&T` + mutable-by-default `T[]`):**
   ```zc
-  fn push_slot(mut r: RingArq, seq: u32) {
+  fn push_slot(r: &RingArq, seq: u32) {
       r.slots[r.head] = seq
       r.head = r.head +% 1
   }
+
+  fn write_u16_be(dst: u8[], val: u16) {
+      dst[0] = u8(val >> 8)
+      dst[1] = u8(val & 0xFF)
+  }
   ```
+- **Single-level non-null references (`&T`):** Parameters needing in-place mutation take `r: &T` (nested `&&T` is forbidden). Inside the callee, `r` auto-dereferences transparently (`r.field = x`, `r[i] = y`, forwarding `r` to another `&T` parameter stays single-level). Call sites accept explicit `&x` (`parse(wire, &out)`), bare mutable lvalues, or UFCS (`ring.push_slot(42)`), reject `const` / rvalue temporaries (`E2001`), and enforce the Law of Exclusivity (`E2012` + `ZC_RESTRICT`).
+- **Mutable-by-default slices (`T[]`) vs read-only views (`const T[]`):** Sub-slicing a mutable buffer (`write_u16_be(pkt[0..plen], 0x1234)`) requires zero `mut` noise at call sites, while mutation through `const` buffers or `const T[]` slices is statically rejected (`E2001`).
 - **Dot `.` everywhere (zero `::`):** `Frame.new(...)`, `r.head`, `ring.push_slot(42)`.
-- **UFCS (Uniform Function Call Syntax):** Any function `fn f(x: T, ...)` or `fn f(mut x: T, ...)` in scope may be called either as `f(x, ...)` or as `x.f(...)`.
+- **UFCS (Uniform Function Call Syntax):** Any function `fn f(x: T, ...)` or `fn f(x: &T, ...)` in scope may be called either as `f(x, ...)` or as `x.f(...)`.
 - **Module-level visibility:** Declarations and struct fields are private to their `.zc` file by default; prefix with `pub` to export across modules.
 
 ## 4. Control Flow Without Footguns
@@ -113,8 +122,9 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
 |---|---|---|
 | Arbitrary-width integers | `u1`..`u64`, `i1`..`i64` | Smallest native int + exact bit mask / sign-ext; static BCE (`u6` into `u32[64]` = 0 checks!) |
 | Fixed embedded array | `u8[16]`, `const u8[16]` | `uint8_t a[16]` |
-| Non-owning view (slice) | `u8[]`, `const u8[]` | `{ uint8_t *ptr; size_t len; }` (2 registers, 0 copy) |
-| Dynamic bounded array (0 malloc) | `u8[..]`, `u8[..1024]` | Auto-colored `LIFO` / `Bipolar` / `Ring` / `PackedCompact` |
+| Non-owning view (slice) | `u8[]`, `const u8[]` | `{ uint8_t *ptr; size_t len; }` (2 registers, 0 copy; mutable by default) |
+| Non-null parameter ref | `&T` (single-level; no `&&T`) | `T * restrict` (auto-deref in body, `E2012` disjointness) |
+| Dynamic bounded array (0 malloc) | `u8[..]`, `u8[..1024]`, `i64[..][1, 2, 3]` | Auto-colored `LIFO` / `Bipolar` / `Ring` / `PackedCompact` |
 | Lock-free thread pipe | `pipe i64[256]` | Lock-free SPSC ring buffer (19× faster than `pthread_mutex`) |
 | Optional value (anti-`NULL`) | `?u32` (`none`, `??`) | `{ bool ok; uint32_t val; }` — absence without error |
 | Fallible result | `u32 ! i32` (`Ok`, `Err`, `?`) | `{ bool ok; uint32_t val; int32_t err; }` — value or error code |
@@ -148,11 +158,13 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
   }
   ```
   Defaults to `u32` if `: uN` is omitted; supports `|`, `&`, `^`, `~`, `.has(f)`, `.any(m)`, `.bits()`, `Perms.from_bits(x)`, and `u8(p)`. (`flags` remains usable as a normal variable/field identifier.)
-- **Ergonomic fixed-size array initializers (`T[N]`):**
+- **Ergonomic fixed-size & VarArray initializers (`T[N]` and `T[..]`):**
   ```zc
   zeros: u8[64]  := [..0]                   // or [0; ..] — length inferred from type
   hdr:   u8[16]  := [0x5A, 0x43, ..0]       // prefix + default fill
   lut:   u8[256] := [0..4 = 0xFF, 4..=7 = 0xAA, 10 = 1, ..0]  // range & indexed fills
+  nums:  i64[..] := [1, 2, 3]               // VarArray initialized from list literal
+  xs             := i64[..][1, 2, 3]        // explicit canonical VarArray literal
   ```
 
 ## 9. `comptime`, `cimport` & Zero-Overhead C/Zig Interop
@@ -171,3 +183,86 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
 - **Automated verified fixes (`zc fix`):**
   - `zc fix file.zc --dry-run` — previews speculatively verified edits without writing.
   - `zc fix file.zc` — applies verified fixes in-place.
+
+## 11. Four-Walls Hardware-First Extensions (Fusion, Multi-CPU/GPU, Wire/Linear Protocols & Static Contracts)
+
+### 11.1 Automatic Inter-Loop Fusion & Dead-Temp Contraction (Wall 1A)
+- Adjacent `for` / `par for` loops (and trailing `par reduce`) over identical `[lo, hi)` domains are automatically fused when the exact rational Farkas solver proves legality (no negative-distance cross-loop dependence for `for`; strictly pointwise for `par for`).
+- Block-local pointwise temporaries (`tmp[i]`) that are dead after the fused group are **contracted to loop-local register scalars** (zero backing allocation, 0 DRAM traffic for `tmp`).
+- Resource-bounded grouping (`R_max` live streams cap with P0/P1/P2 Pareto pruning) prevents register spilling.
+- **Opt-out & observability:** annotate a loop with `#[no_fuse]` to disable fusion; pass `--dump-fusion` to print JSON fusion & DRAM-reduction metrics (`--no-fusion` disables globally).
+
+### 11.2 Unified Multi-CPU & Multi-GPU Parallel Syntax (Wall 2)
+`par` accepts an optional execution-space & schedule clause while keeping bare `par for` / `par reduce` 100% backward compatible:
+```zc
+par for i in 0..n { ... }                             // default multi-CPU pool (128B ARM64 / 64B x86 cacheline aligned)
+par(cpu, threads = 4) for i in 0..n { ... }           // explicit CPU thread cap
+par(numa) for i in 0..n { ... }                       // NUMA-aware static affinity
+par(steal) for i in 0..n { ... }                      // Chase-Lev work-stealing for irregular loops
+par(gpu) for i in 0..n { ... }                        // single GPU (device 0)
+par(gpu[d]) for i in 0..n { ... }                     // explicit GPU device index d
+par(gpus, tile = 256, halo = 1) for i in 1..n - 1 {   // balanced multi-GPU shard + stencil halo
+    out[i] = 0.25f32 * a[i - 1] + 0.5f32 * a[i] + 0.25f32 * a[i + 1]
+}
+s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // bit-exact heterogeneous CPU + multi-GPU reduction
+```
+- **Static GPU admissibility checks:** `E5105` rejects non-GPU-safe operations (`raw {}`, `region {}`, `chan`, `VarArray`, host `extern "C"` calls, recursion); `E5106` rejects WGSL/Metal `f64` (no silent truncation), SRAM tile budget overflows (`16 KiB` WGSL / `32 KiB` Metal / `48 KiB` OpenCL with `+1` odd-stride 32-bank padding), and halo mismatches.
+- **Portable GPU shader emission:** `--emit-gpu=wgsl|msl|opencl|all` (optional `--emit-gpu-dir <dir>`).
+
+### 11.3 Linear Protocol Typestate, Zero-Copy `#[wire]`, & `#[deterministic]` (Wall 3B)
+- **`linear struct` (QTT `Mult.ONE` — 0 bytes runtime overhead):**
+  ```zc
+  pub linear struct ConnInit   { id: i32 }
+  pub linear struct ConnAuthed { id: i32, epoch: i32 }
+  fn handshake(c: ConnInit) -> ConnAuthed {
+      id := c.id
+      drop(c)
+      ConnAuthed { id: id, epoch: 1 }
+  }
+  ```
+  Forbids BOTH double-use/replay (`E3001`) AND silent drop on any path (`E3002`), plus promotion to `shared` (`E3003`). Use zero-cost `drop(x)` inside terminal transitions to consume a linear value.
+- **Zero-copy `#[wire(...)]` on `packed struct`:**
+  ```zc
+  #[wire(magic = 0x5A433031, version = 1, endian = "le")]
+  packed struct PacketHdr { magic: u32, version: u16, flags: u16 }
+  // Auto-generates strict-aliasing-safe memcpy methods:
+  //   PacketHdr.validate_wire(buf: const u8[]) -> PacketHdr ! i32
+  //   PacketHdr.encode_wire(val: PacketHdr, buf: u8[]) -> u64 ! i32
+  //   PacketHdr.wire_size() -> u64
+  ```
+  Annotating `#[wire(schema = "dag")]` wires `validate_wire` directly to the Lean 4.36.0-generated $O(N)$ DAG validator (`csrc/zcvid_zerocopy_validator_gen.h`).
+- **`#[deterministic]` effect guard (`E5301`):** forbids `raw {}` and ambient OS clock/network/FS/RNG calls (`now_ns`, `std/net`, etc.) directly or transitively inside Deterministic Simulation Testing (`std/sim`) harnesses.
+
+### 11.4 Static Farkas Contracts & Sub-50ms `zc verify` CLI (Wall 4)
+- **Function & loop contracts (zero new reserved keywords):**
+  ```zc
+  fn ring_advance(head: i64, cap: i64) -> i64
+      requires(cap > 0)
+      requires(0 <= head and head < cap)
+      ensures(0 <= result and result < cap)
+  {
+      nxt := head + 1
+      if nxt == cap { 0 } else { nxt }
+  }
+
+  fn sum_to(n: i64) -> i64
+      requires(n >= 0)
+      ensures(result == n)
+  {
+      i := 0
+      while i < n
+          invariant(0 <= i and i <= n)
+          decreases(n - i)
+      {
+          i += 1
+      }
+      i
+  }
+  ```
+- **Three honest tiers (Exact Rational Two-Phase Bland Simplex + Chvátal-Gomory Integer Cuts — zero SMT/Z3, zero floats):**
+  1. **`PROVED_FARKAS`:** emits machine-checkable integer Farkas + `cg_cut` certificates in `--emit-proof-cert` bundle **v2** and **elides the check at 0 ns** in C11 codegen.
+  2. **`VIOLATED` (`E5201`–`E5204`):** extracts an exact integer counterexample vertex `x*` directly into `Diagnostic.facts["counterexample"]` (shown in `--diag=ai` and `--diag=human`).
+  3. **`RUNTIME_CHECKED` (`W5205`, or `E5205` under `--strict` / `--contracts=strict`):** non-linear/quantified obligations degrade honestly to checked C11 assertions (`--contracts=check|debug|assume|strict`).
+- **Sub-50ms AI verification loop:**
+  - `zc verify file.zc [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json]` (skips C11 compilation).
+  - `zc verify --check-cert out.json` — offline exact-integer audit of any v1/v2 proof certificate bundle.

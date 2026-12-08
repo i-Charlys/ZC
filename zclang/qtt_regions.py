@@ -15,6 +15,7 @@ from zclang.ast import (
     Block,
     BlockYieldStmt,
     BreakStmt,
+    BytesLitExpr,
     CallExpr,
     CastExpr,
     ChainedCmpExpr,
@@ -87,6 +88,7 @@ from zclang.typesys import (
     is_linear_default,
     is_scalar,
     is_simd_type,
+    is_strict_linear_struct_type,
     mult_from_qual,
 )
 
@@ -499,8 +501,9 @@ class _QttRegionAnalyzer:
         is_param: bool = False,
     ) -> _BindingState:
         # Determine multiplicity & strict linearity
+        is_lin_struct = is_strict_linear_struct_type(ty, self.tc.structs, self.tc.enums)
         if explicit_mult == Mult.ZERO:
-            if init_res is not None and init_res.is_strict_linear:
+            if is_lin_struct or (init_res is not None and init_res.is_strict_linear):
                 raise ZcError.single(
                     code="E3003",
                     message=f"cannot discard linear (`own`) resource into `erased` binding `{name}`",
@@ -514,7 +517,7 @@ class _QttRegionAnalyzer:
             is_strict_linear = True
             is_region_resource = not is_copyable_value(ty, self.tc.enums, self.tc.structs)
         elif explicit_mult == Mult.MANY:
-            if init_res is not None and init_res.is_strict_linear:
+            if is_lin_struct or (init_res is not None and init_res.is_strict_linear):
                 raise ZcError.single(
                     code="E3003",
                     message=f"cannot promote linear (`own`) resource to `shared` binding `{name}`",
@@ -525,7 +528,7 @@ class _QttRegionAnalyzer:
             is_region_resource = False
         else:
             # No explicit qualifier
-            if init_res is not None and init_res.is_strict_linear:
+            if is_lin_struct or (init_res is not None and init_res.is_strict_linear):
                 mult = Mult.ONE
                 is_strict_linear = True
                 is_region_resource = not is_copyable_value(ty, self.tc.enums, self.tc.structs)
@@ -1325,8 +1328,15 @@ class _QttRegionAnalyzer:
 
         if isinstance(stmt, ExprStmt):
             res = self._analyze_expr(stmt.expr, cur_reg=cur_reg, consume=False)
-            # If an expression statement returns a newly created strict-linear value and discards it?
-            # Note: `ExprStmt` of a call returning `own` or `IdentExpr` of `own` is rare; handled normally.
+            et = self.tc.type_of(stmt.expr)
+            if is_strict_linear_struct_type(et, self.tc.structs, self.tc.enums) and not isinstance(stmt.expr, IdentExpr):
+                raise ZcError.single(
+                    code="E3002",
+                    message=f"linear struct value of type `{et.pretty()}` discarded without consumption",
+                    span=stmt.expr.span,
+                    kind="linear_unconsumed",
+                    facts={"type": et.pretty(), "function": self._fn_name},
+                )
             _ = res
             return
 
@@ -1484,6 +1494,16 @@ class _QttRegionAnalyzer:
                 mult=Mult.MANY,
                 is_strict_linear=False,
                 is_region_resource=False,
+            )
+
+        if isinstance(expr, BytesLitExpr):
+            return _ExprResult(
+                reg=0,
+                mult=Mult.MANY,
+                is_strict_linear=False,
+                is_region_resource=False,
+                borrow_scope_depth=0,
+                captures_inner_scope=0,
             )
 
         if isinstance(expr, PathExpr):
@@ -1700,8 +1720,10 @@ class _QttRegionAnalyzer:
             buf_res = self._analyze_expr(expr.target, cur_reg=cur_reg, consume=False)
             self._analyze_expr(expr.start, cur_reg=cur_reg, consume=False)
             self._analyze_expr(expr.end, cur_reg=cur_reg, consume=False)
+            sl_ty = self.tc.type_of(expr)
+            eff_is_mut = expr.is_mut or (isinstance(sl_ty, SliceTy) and sl_ty.is_mut)
             self._check_slice_borrow_source(
-                expr.target, buf_res, is_mut=expr.is_mut, span=expr.span
+                expr.target, buf_res, is_mut=eff_is_mut, span=expr.span
             )
             buf_scope_d = buf_res.borrow_scope_depth
             if buf_res.source_var_id is None and not isinstance(self.tc.type_of(expr.target), SliceTy):
@@ -1814,6 +1836,23 @@ class _QttRegionAnalyzer:
             )
 
         if isinstance(expr, ArrayLitExpr):
+            if isinstance(self.tc.type_of(expr), VarArrayTy):
+                for el in expr.elems:
+                    r = self._analyze_expr(el, cur_reg=cur_reg, consume=True)
+                    el_ty = self.tc.type_of(el)
+                    if not is_copyable_value(el_ty, self.tc.enums, self.tc.structs):
+                        if r.reg > cur_reg or r.captures_inner_reg > cur_reg:
+                            raise ZcError.single(
+                                code="E3007",
+                                message="outlives violation: `VarArray` cannot store value from shorter-lived inner region",
+                                span=el.span,
+                            )
+                return _ExprResult(
+                    reg=cur_reg,
+                    mult=Mult.MANY,
+                    is_strict_linear=False,
+                    is_region_resource=True,
+                )
             max_r = cur_reg
             any_res = False
             for el in expr.elems:
@@ -1935,10 +1974,11 @@ class _QttRegionAnalyzer:
                     max_bscope = r.borrow_scope_depth
                 if r.captures_inner_scope > max_cap_scope:
                     max_cap_scope = r.captures_inner_scope
+            is_lin_s = is_strict_linear_struct_type(res_ty, self.tc.structs, self.tc.enums)
             return _ExprResult(
                 reg=max_reg,
-                mult=Mult.MANY,
-                is_strict_linear=False,
+                mult=Mult.ONE if is_lin_s else Mult.MANY,
+                is_strict_linear=is_lin_s,
                 is_region_resource=not is_copyable_value(res_ty, self.tc.enums, self.tc.structs),
                 captures_inner_reg=max_cap,
                 borrow_scope_depth=max_bscope,
@@ -2337,8 +2377,10 @@ class _QttRegionAnalyzer:
             if id(pat) in self.tc.varpat_ctors:
                 return
             is_copy = is_copyable_value(ty, self.tc.enums, self.tc.structs)
-            if is_copy:
-                exp_mult: Optional[Mult] = Mult.MANY
+            if is_strict_linear_struct_type(ty, self.tc.structs, self.tc.enums):
+                exp_mult: Optional[Mult] = Mult.ONE
+            elif is_copy:
+                exp_mult = Mult.MANY
             elif scrut_strict and scrut_mult == Mult.ONE:
                 exp_mult = Mult.ONE
             elif scrut_mult == Mult.MANY and is_linear_default(ty, self.tc.enums):
@@ -3013,6 +3055,11 @@ class _QttRegionAnalyzer:
 
         if target_info is not None and target_info.kind == "builtin":
             bname = target_info.name
+            if bname == "drop":
+                self._analyze_expr(expr.args[0], cur_reg=cur_reg, consume=True)
+                return _ExprResult(
+                    reg=cur_reg, mult=Mult.MANY, is_strict_linear=False, is_region_resource=False
+                )
             if bname in ("len", "cap"):
                 self._analyze_expr(expr.args[0], cur_reg=cur_reg, consume=False)
                 return _ExprResult(
@@ -3302,10 +3349,11 @@ class _QttRegionAnalyzer:
                     max_bscope = r.borrow_scope_depth
                 if r.captures_inner_scope > max_cap_scope:
                     max_cap_scope = r.captures_inner_scope
+            is_lin_ctor = is_strict_linear_struct_type(res_ty, self.tc.structs, self.tc.enums)
             return _ExprResult(
                 reg=max_reg,
-                mult=Mult.MANY,
-                is_strict_linear=False,
+                mult=Mult.ONE if is_lin_ctor else Mult.MANY,
+                is_strict_linear=is_lin_ctor,
                 is_region_resource=not is_copyable_value(res_ty, self.tc.enums, self.tc.structs),
                 source_var_ids=tuple(dict.fromkeys(ctor_src_ids)),
                 captures_inner_reg=max_cap,
@@ -3331,6 +3379,26 @@ class _QttRegionAnalyzer:
                                 span=arg.span,
                             )
                     continue
+                if param.by_ref:
+                    # `&T` / `mut self` / `mut r: T`: mutates target in place without consuming ownership
+                    cur_lv: Expr = arg.operand if (isinstance(arg, UnaryExpr) and arg.op == "&") else arg
+                    while isinstance(cur_lv, (FieldExpr, IndexExpr)):
+                        if isinstance(cur_lv, IndexExpr):
+                            self._analyze_expr(cur_lv.index, cur_reg=cur_reg, consume=False)
+                        cur_lv = cur_lv.target
+                    if isinstance(cur_lv, IdentExpr):
+                        rst = self._lookup(cur_lv.name)
+                        if rst is not None:
+                            if rst.mult == Mult.ZERO:
+                                raise ZcError.single(
+                                    code="E3004",
+                                    message=f"cannot mutate `erased` binding `{rst.name}` via `&` / `mut` reference",
+                                    span=arg.span,
+                                )
+                            self._mark_use(rst)
+                            self._record_outer_access(rst, is_mut=True, is_consume=False)
+                            self._check_parallel_mut(rst, arg.span)
+                    continue
                 if isinstance(param.ty, SliceTy):
                     r = self._analyze_expr(arg, cur_reg=cur_reg, consume=False)
                     self._check_slice_borrow_source(
@@ -3344,26 +3412,6 @@ class _QttRegionAnalyzer:
                     if not has_borrow_arg or arg_bscope > max_borrow_scope:
                         max_borrow_scope = arg_bscope
                     has_borrow_arg = True
-                    continue
-                if param.by_ref:
-                    # `mut self` receiver: mutates target in place without consuming ownership
-                    cur_lv: Expr = arg
-                    while isinstance(cur_lv, (FieldExpr, IndexExpr)):
-                        if isinstance(cur_lv, IndexExpr):
-                            self._analyze_expr(cur_lv.index, cur_reg=cur_reg, consume=False)
-                        cur_lv = cur_lv.target
-                    if isinstance(cur_lv, IdentExpr):
-                        rst = self._lookup(cur_lv.name)
-                        if rst is not None:
-                            if rst.mult == Mult.ZERO:
-                                raise ZcError.single(
-                                    code="E3004",
-                                    message=f"cannot mutate `erased` binding `{rst.name}` via `mut self`",
-                                    span=arg.span,
-                                )
-                            self._mark_use(rst)
-                            self._record_outer_access(rst, is_mut=True, is_consume=False)
-                            self._check_parallel_mut(rst, arg.span)
                     continue
                 is_shared_param = param.explicit_mult == Mult.MANY or (
                     isinstance(param.ty, FnTy) and param.explicit_mult != Mult.ONE
@@ -3401,10 +3449,11 @@ class _QttRegionAnalyzer:
                     borrow_scope_depth=ret_bscope,
                     captures_inner_scope=ret_bscope,
                 )
+            is_lin_ret = is_strict_linear_struct_type(ret_ty, self.tc.structs, self.tc.enums)
             return _ExprResult(
                 reg=cur_reg,
-                mult=Mult.MANY,
-                is_strict_linear=False,
+                mult=Mult.ONE if is_lin_ret else Mult.MANY,
+                is_strict_linear=is_lin_ret,
                 is_region_resource=not is_copyable_value(ret_ty, self.tc.enums, self.tc.structs),
             )
 
@@ -3412,10 +3461,11 @@ class _QttRegionAnalyzer:
             for arg in expr.args:
                 self._analyze_expr(arg, cur_reg=cur_reg, consume=False)
             ret_ty = self.tc.type_of(expr)
+            is_lin_ret = is_strict_linear_struct_type(ret_ty, self.tc.structs, self.tc.enums)
             return _ExprResult(
                 reg=cur_reg,
-                mult=Mult.MANY,
-                is_strict_linear=False,
+                mult=Mult.ONE if is_lin_ret else Mult.MANY,
+                is_strict_linear=is_lin_ret,
                 is_region_resource=not is_copyable_value(ret_ty, self.tc.enums, self.tc.structs),
             )
 

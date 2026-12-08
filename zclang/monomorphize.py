@@ -21,6 +21,7 @@ from zclang.ast import (
     Block,
     BlockYieldStmt,
     BreakStmt,
+    BytesLitExpr,
     CallExpr,
     CastExpr,
     ChainedCmpExpr,
@@ -73,6 +74,7 @@ from zclang.ast import (
     RangeExpr,
     RangePat,
     RawBlockExpr,
+    RefType,
     RegionExpr,
     ResultType,
     ReturnStmt,
@@ -367,6 +369,11 @@ def _subst_type_expr(
             span=te.span,
             is_const=te.is_const,
         )
+    if isinstance(te, RefType):
+        return RefType(
+            elem=_subst_type_expr(te.elem, type_subst, const_subst, self_target),
+            span=te.span,
+        )
     if isinstance(te, TupleType):
         return TupleType(
             elems=tuple(
@@ -471,6 +478,8 @@ def _subst_expr(
         return LitExpr(
             kind=expr.kind, value=expr.value, suffix=expr.suffix, span=expr.span
         )
+    if isinstance(expr, BytesLitExpr):
+        return BytesLitExpr(value=expr.value, span=expr.span)
     if isinstance(expr, IdentExpr):
         if self_target is not None and expr.name == "Self" and "Self" not in shadowed:
             return IdentExpr(name=self_target, span=expr.span)
@@ -615,6 +624,11 @@ def _subst_expr(
             body=_subst_block(expr.body, type_subst, const_subst, self_target, r_shadow),
             span=expr.span,
             inclusive=expr.inclusive,
+            exec_space=expr.exec_space,
+            gpu_index=_subst_expr(expr.gpu_index, type_subst, const_subst, self_target, shadowed) if expr.gpu_index is not None else None,
+            tile=_subst_expr(expr.tile, type_subst, const_subst, self_target, shadowed) if expr.tile is not None else None,
+            halo=_subst_expr(expr.halo, type_subst, const_subst, self_target, shadowed) if expr.halo is not None else None,
+            threads=_subst_expr(expr.threads, type_subst, const_subst, self_target, shadowed) if expr.threads is not None else None,
         )
     if isinstance(expr, ClosureExpr):
         new_params: List[ClosureParam] = []
@@ -886,6 +900,9 @@ def _subst_stmt(
             label=stmt.label,
             cond_inits=tuple(new_inits),
             is_bare_decl_cond=stmt.is_bare_decl_cond,
+            attrs=stmt.attrs,
+            invariants=tuple(_subst_expr(inv, type_subst, const_subst, self_target, w_shadow) for inv in stmt.invariants),
+            decreases=_subst_expr(stmt.decreases, type_subst, const_subst, self_target, w_shadow) if stmt.decreases is not None else None,
         )
     if isinstance(stmt, ForStmt):
         new_s = _subst_expr(stmt.start, type_subst, const_subst, self_target, shadowed)
@@ -899,6 +916,9 @@ def _subst_stmt(
             span=stmt.span,
             label=stmt.label,
             inclusive=stmt.inclusive,
+            attrs=stmt.attrs,
+            invariants=tuple(_subst_expr(inv, type_subst, const_subst, self_target, f_shadow) for inv in stmt.invariants),
+            decreases=_subst_expr(stmt.decreases, type_subst, const_subst, self_target, f_shadow) if stmt.decreases is not None else None,
         )
     if isinstance(stmt, ParForStmt):
         new_s = _subst_expr(stmt.start, type_subst, const_subst, self_target, shadowed)
@@ -911,6 +931,12 @@ def _subst_stmt(
             body=_subst_block(stmt.body, type_subst, const_subst, self_target, f_shadow),
             span=stmt.span,
             inclusive=stmt.inclusive,
+            attrs=stmt.attrs,
+            exec_space=stmt.exec_space,
+            gpu_index=_subst_expr(stmt.gpu_index, type_subst, const_subst, self_target, shadowed) if stmt.gpu_index is not None else None,
+            tile=_subst_expr(stmt.tile, type_subst, const_subst, self_target, shadowed) if stmt.tile is not None else None,
+            halo=_subst_expr(stmt.halo, type_subst, const_subst, self_target, shadowed) if stmt.halo is not None else None,
+            threads=_subst_expr(stmt.threads, type_subst, const_subst, self_target, shadowed) if stmt.threads is not None else None,
         )
     if isinstance(stmt, ReturnStmt):
         return ReturnStmt(
@@ -983,6 +1009,8 @@ def _subst_fndef(
         else None
     )
     new_body = _subst_block(fdef.body, type_subst, const_subst, self_target, shadowed)
+    new_reqs = tuple(_subst_expr(r, type_subst, const_subst, self_target, shadowed) for r in fdef.requires)
+    new_enss = tuple(_subst_expr(e, type_subst, const_subst, self_target, shadowed | {"result"}) for e in fdef.ensures)
     return FnDef(
         attrs=fdef.attrs,
         name=new_name,
@@ -994,6 +1022,9 @@ def _subst_fndef(
         extern_abi=fdef.extern_abi,
         generic_params=(),
         impl_target=fdef.impl_target,
+        is_comptime=fdef.is_comptime,
+        requires=new_reqs,
+        ensures=new_enss,
     )
 
 
@@ -1018,7 +1049,7 @@ _UFCS_BUILTIN_METHODS = frozenset(
 
 
 def _eval_const_int(expr: Expr, const_ints: Dict[str, int]) -> Optional[int]:
-    if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
+    if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
         return expr.value
     if isinstance(expr, IdentExpr):
         return const_ints.get(expr.name)
@@ -1097,7 +1128,7 @@ def _format_contract_sig(
 ) -> str:
     p_parts: List[str] = []
     for is_mut, pty in params:
-        p_parts.append(f"mut {pty.pretty()}" if is_mut else pty.pretty())
+        p_parts.append(f"&{pty.pretty()}" if is_mut else pty.pretty())
     ret_s = "" if ret_ty in (UNIT_TY, VOID_TY) else f" -> {ret_ty.pretty()}"
     return f"fn {name}({', '.join(p_parts)}){ret_s}"
 
@@ -1163,7 +1194,7 @@ class _Monomorphizer:
             self._check_type_expr_const_visibility(te.elem)
             if isinstance(te.cap, str) and te.cap in self.const_ints:
                 self._check_const_visibility(te.cap, te.span)
-        elif isinstance(te, (SliceType, OptionType, PtrType)):
+        elif isinstance(te, (SliceType, OptionType, PtrType, RefType)):
             self._check_type_expr_const_visibility(te.elem)
         elif isinstance(te, ResultType):
             self._check_type_expr_const_visibility(te.ok_type)
@@ -1244,7 +1275,11 @@ class _Monomorphizer:
         for p in fn_node.params:
             te = _subst_type_expr(p.type_expr, {}, {}, self_target) if self_target else p.type_expr
             te = self._normalize_struct_type_expr(self._subst_global_const_te(te))
-            params_sig.append((p.is_mut, self._resolve_te(te, allow_void=False)))
+            resolved_ty = self._resolve_te(te, allow_void=False, allow_ref=True)
+            is_ref_mut = isinstance(te, RefType) or (
+                (p.is_mut or p.by_ref) and not isinstance(resolved_ty, SliceTy)
+            )
+            params_sig.append((is_ref_mut, resolved_ty))
         if fn_node.return_type is None:
             rty: Type = UNIT_TY
         else:
@@ -1268,8 +1303,11 @@ class _Monomorphizer:
     ) -> bool:
         if len(gf.params) != len(exp_params):
             return False
-        for gp_p, (exp_mut, _exp_ty) in zip(gf.params, exp_params):
-            if gp_p.is_mut != exp_mut:
+        for gp_p, (exp_mut, exp_ty) in zip(gf.params, exp_params):
+            gp_is_ref = isinstance(gp_p.type_expr, RefType) or (
+                (gp_p.is_mut or gp_p.by_ref) and not isinstance(exp_ty, SliceTy)
+            )
+            if gp_is_ref != exp_mut:
                 return False
         tp_names = {gp.name for gp in gf.generic_params if not gp.is_const}
         cp_names = {gp.name for gp in gf.generic_params if gp.is_const}
@@ -1289,7 +1327,7 @@ class _Monomorphizer:
             sub_te = self._normalize_struct_type_expr(
                 self._subst_global_const_te(_subst_type_expr(gp_p.type_expr, tsub, cmap, None))
             )
-            if self._resolve_te(sub_te) != exp_ty:
+            if self._resolve_te(sub_te, allow_ref=True) != exp_ty:
                 return False
         if gf.return_type is None:
             actual_ret: Type = UNIT_TY
@@ -1357,6 +1395,7 @@ class _Monomorphizer:
                                 opaques=self.opaques,
                                 flags=self.flags,
                                 allow_void=False,
+                                allow_ref=True,
                             )
                         except ZcError as exc:
                             raise ZcError.single(
@@ -1367,7 +1406,10 @@ class _Monomorphizer:
                                 ),
                                 span=call_span,
                             ) from exc
-                        exp_params_list.append((cp.is_mut, exp_ty))
+                        cp_is_ref = isinstance(sub_te, RefType) or (
+                            (cp.is_mut or cp.by_ref) and not isinstance(exp_ty, SliceTy)
+                        )
+                        exp_params_list.append((cp_is_ref, exp_ty))
                     exp_params = tuple(exp_params_list)
                     if cm.return_type is None:
                         exp_ret: Type = UNIT_TY
@@ -1593,6 +1635,7 @@ class _Monomorphizer:
             layout=gs.layout,
             cimport_header=gs.cimport_header,
             generic_params=(),
+            is_linear=gs.is_linear,
         )
         self.structs[spec_name] = spec_def
         self.struct_fields[spec_name] = fmap
@@ -1683,6 +1726,11 @@ class _Monomorphizer:
                 span=te.span,
                 is_const=te.is_const,
             )
+        if isinstance(te, RefType):
+            return RefType(
+                elem=self._normalize_struct_type_expr(te.elem),
+                span=te.span,
+            )
         if isinstance(te, TupleType):
             return TupleType(
                 elems=tuple(self._normalize_struct_type_expr(e) for e in te.elems),
@@ -1700,7 +1748,7 @@ class _Monomorphizer:
             )
         return te
 
-    def _resolve_te(self, te: TypeExpr, *, allow_void: bool = False) -> Type:
+    def _resolve_te(self, te: TypeExpr, *, allow_void: bool = False, allow_ref: bool = False) -> Type:
         try:
             return resolve_type_expr(
                 te,
@@ -1709,12 +1757,13 @@ class _Monomorphizer:
                 opaques=self.opaques,
                 flags=self.flags,
                 allow_void=allow_void,
+                allow_ref=allow_ref,
             )
         except ZcError:
             return UNKNOWN_TY
 
     def _register_concrete_sig(self, fdef: FnDef) -> None:
-        ptys = tuple(self._resolve_te(p.type_expr, allow_void=False) for p in fdef.params)
+        ptys = tuple(self._resolve_te(p.type_expr, allow_void=False, allow_ref=True) for p in fdef.params)
         if fdef.return_type is None:
             rty: Type = UNIT_TY
         else:
@@ -1774,6 +1823,7 @@ class _Monomorphizer:
                     layout=item.layout,
                     cimport_header=item.cimport_header,
                     generic_params=item.generic_params,
+                    is_linear=item.is_linear,
                 )
             elif isinstance(item, FnDef) and self.const_ints and not item.generic_params:
                 new_params = tuple(
@@ -1804,6 +1854,9 @@ class _Monomorphizer:
                     extern_abi=item.extern_abi,
                     generic_params=item.generic_params,
                     impl_target=item.impl_target,
+                    is_comptime=item.is_comptime,
+                    requires=item.requires,
+                    ensures=item.ensures,
                 )
             normalized_items.append(item)
 
@@ -1854,6 +1907,8 @@ class _Monomorphizer:
             elif isinstance(cdef.init, LitExpr):
                 if cdef.init.kind == "int":
                     self.const_types[cname] = PrimTy(cdef.init.suffix) if cdef.init.suffix else I64_TY
+                elif cdef.init.kind == "byte":
+                    self.const_types[cname] = U8_TY
                 elif cdef.init.kind == "float":
                     self.const_types[cname] = PrimTy(cdef.init.suffix) if cdef.init.suffix else F64_TY
                 elif cdef.init.kind == "bool":
@@ -1862,6 +1917,8 @@ class _Monomorphizer:
                     self.const_types[cname] = CSTR_TY
                 else:
                     self.const_types[cname] = UNKNOWN_TY
+            elif isinstance(cdef.init, BytesLitExpr):
+                self.const_types[cname] = SliceTy(U8_TY, is_mut=False)
             elif cname in self.const_ints:
                 self.const_types[cname] = I64_TY
             else:
@@ -1917,7 +1974,7 @@ class _Monomorphizer:
                     if fdef.extern_abi is not None or not fdef.params:
                         can_overload = False
                         break
-                    p0_ty = self._resolve_te(fdef.params[0].type_expr)
+                    p0_ty = self._resolve_te(fdef.params[0].type_expr, allow_ref=True)
                     if p0_ty == UNKNOWN_TY or p0_ty in seen_p0:
                         can_overload = False
                         break
@@ -1938,6 +1995,9 @@ class _Monomorphizer:
                             extern_abi=fdef.extern_abi,
                             generic_params=(),
                             impl_target=fdef.impl_target,
+                            is_comptime=fdef.is_comptime,
+                            requires=fdef.requires,
+                            ensures=fdef.ensures,
                         )
                         self.ufcs_overloads[(fn_name, p0_ty)] = (mangled, lowered_ov)
                         self.concrete_fns[mangled] = lowered_ov
@@ -2032,6 +2092,7 @@ class _Monomorphizer:
                         layout=item.layout,
                         cimport_header=item.cimport_header,
                         generic_params=(),
+                        is_linear=item.is_linear,
                     )
                     self.structs[item.name] = item
                 elif isinstance(item, FnDef) and not item.generic_params:
@@ -2064,6 +2125,9 @@ class _Monomorphizer:
                         extern_abi=target_fn.extern_abi,
                         generic_params=(),
                         impl_target=target_fn.impl_target,
+                        is_comptime=target_fn.is_comptime,
+                        requires=target_fn.requires,
+                        ensures=target_fn.ensures,
                     )
                     if id(item) in ufcs_overload_replacements:
                         ufcs_overload_replacements[id(item)] = norm_fn
@@ -2119,8 +2183,11 @@ class _Monomorphizer:
     def _rewrite_fndef(self, fdef: FnDef) -> FnDef:
         env: List[Dict[str, Type]] = [{}]
         for p in fdef.params:
-            env[0][p.name] = self._resolve_te(p.type_expr)
+            env[0][p.name] = self._resolve_te(p.type_expr, allow_ref=True)
         ret_ty = self.fn_ret_types.get(fdef.name, UNIT_TY)
+        new_reqs = tuple(self._rewrite_expr(r, env, ret_ty, expected=BOOL_TY)[0] for r in fdef.requires)
+        env_ens = env + [{"result": ret_ty}]
+        new_enss = tuple(self._rewrite_expr(e, env_ens, ret_ty, expected=BOOL_TY)[0] for e in fdef.ensures)
         new_body, _ = self._rewrite_block(fdef.body, env, ret_ty, expected=ret_ty)
         return FnDef(
             attrs=fdef.attrs,
@@ -2133,6 +2200,9 @@ class _Monomorphizer:
             extern_abi=fdef.extern_abi,
             generic_params=(),
             impl_target=fdef.impl_target,
+            is_comptime=fdef.is_comptime,
+            requires=new_reqs,
+            ensures=new_enss,
         )
 
     def _lookup_env(self, env: List[Dict[str, Type]], name: str) -> Optional[Type]:
@@ -2264,6 +2334,8 @@ class _Monomorphizer:
                     CondInit(kind=ci.kind, name=ci.name, type_expr=ci_te, init=new_ci_init, span=ci.span)
                 )
             new_c, _ = self._rewrite_expr(stmt.cond, env, fn_ret, expected=(None if stmt.is_bare_decl_cond else BOOL_TY))
+            new_invs = tuple(self._rewrite_expr(inv, env, fn_ret, expected=BOOL_TY)[0] for inv in stmt.invariants)
+            new_dec = self._rewrite_expr(stmt.decreases, env, fn_ret)[0] if stmt.decreases is not None else None
             new_b, _ = self._rewrite_block(stmt.body, env, fn_ret)
             env.pop()
             return WhileStmt(
@@ -2273,6 +2345,9 @@ class _Monomorphizer:
                 label=stmt.label,
                 cond_inits=tuple(new_inits),
                 is_bare_decl_cond=stmt.is_bare_decl_cond,
+                attrs=stmt.attrs,
+                invariants=new_invs,
+                decreases=new_dec,
             )
         if isinstance(stmt, ForStmt):
             new_s, s_ty = self._rewrite_expr(stmt.start, env, fn_ret)
@@ -2281,6 +2356,8 @@ class _Monomorphizer:
             if _is_unsuffixed_int_lit(stmt.start) and is_int_type(e_ty):
                 idx_ty = e_ty
             env.append({stmt.var: idx_ty})
+            new_invs = tuple(self._rewrite_expr(inv, env, fn_ret, expected=BOOL_TY)[0] for inv in stmt.invariants)
+            new_dec = self._rewrite_expr(stmt.decreases, env, fn_ret)[0] if stmt.decreases is not None else None
             new_b, _ = self._rewrite_block(stmt.body, env, fn_ret)
             env.pop()
             return ForStmt(
@@ -2291,10 +2368,17 @@ class _Monomorphizer:
                 span=stmt.span,
                 label=stmt.label,
                 inclusive=stmt.inclusive,
+                attrs=stmt.attrs,
+                invariants=new_invs,
+                decreases=new_dec,
             )
         if isinstance(stmt, ParForStmt):
             new_s, s_ty = self._rewrite_expr(stmt.start, env, fn_ret)
             new_e, e_ty = self._rewrite_expr(stmt.end, env, fn_ret)
+            new_gidx = self._rewrite_expr(stmt.gpu_index, env, fn_ret)[0] if stmt.gpu_index is not None else None
+            new_tile = self._rewrite_expr(stmt.tile, env, fn_ret)[0] if stmt.tile is not None else None
+            new_halo = self._rewrite_expr(stmt.halo, env, fn_ret)[0] if stmt.halo is not None else None
+            new_threads = self._rewrite_expr(stmt.threads, env, fn_ret)[0] if stmt.threads is not None else None
             idx_ty = s_ty
             if _is_unsuffixed_int_lit(stmt.start) and is_int_type(e_ty):
                 idx_ty = e_ty
@@ -2308,6 +2392,12 @@ class _Monomorphizer:
                 body=new_b,
                 span=stmt.span,
                 inclusive=stmt.inclusive,
+                attrs=stmt.attrs,
+                exec_space=stmt.exec_space,
+                gpu_index=new_gidx,
+                tile=new_tile,
+                halo=new_halo,
+                threads=new_threads,
             )
         if isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
@@ -2336,6 +2426,8 @@ class _Monomorphizer:
                 if expected is not None and is_int_type(expected):
                     return expr, expected
                 return expr, I64_TY
+            if expr.kind == "byte":
+                return expr, U8_TY
             if expr.kind == "float":
                 if expr.suffix is not None:
                     return expr, PrimTy(expr.suffix)
@@ -2347,6 +2439,15 @@ class _Monomorphizer:
             if expr.kind == "str":
                 return expr, CSTR_TY
             return expr, UNIT_TY
+
+        if isinstance(expr, BytesLitExpr):
+            if (
+                isinstance(expected, FixedArrayTy)
+                and expected.elem == U8_TY
+                and len(expr.value) == expected.size
+            ):
+                return expr, expected
+            return expr, SliceTy(U8_TY, is_mut=False)
 
         if isinstance(expr, IdentExpr):
             local_ty = self._lookup_env(env, expr.name)
@@ -2563,6 +2664,10 @@ class _Monomorphizer:
         if isinstance(expr, ParReduceExpr):
             new_s, s_ty = self._rewrite_expr(expr.start, env, fn_ret)
             new_e, e_ty = self._rewrite_expr(expr.end, env, fn_ret)
+            new_gidx = self._rewrite_expr(expr.gpu_index, env, fn_ret)[0] if expr.gpu_index is not None else None
+            new_tile = self._rewrite_expr(expr.tile, env, fn_ret)[0] if expr.tile is not None else None
+            new_halo = self._rewrite_expr(expr.halo, env, fn_ret)[0] if expr.halo is not None else None
+            new_threads = self._rewrite_expr(expr.threads, env, fn_ret)[0] if expr.threads is not None else None
             idx_ty = s_ty
             if _is_unsuffixed_int_lit(expr.start) and is_int_type(e_ty):
                 idx_ty = e_ty
@@ -2578,6 +2683,11 @@ class _Monomorphizer:
                     body=new_b,
                     span=expr.span,
                     inclusive=expr.inclusive,
+                    exec_space=expr.exec_space,
+                    gpu_index=new_gidx,
+                    tile=new_tile,
+                    halo=new_halo,
+                    threads=new_threads,
                 ),
                 b_ty,
             )
@@ -2748,13 +2858,22 @@ class _Monomorphizer:
             return ArrayRepeatExpr(value=nv, count=cnt, span=expr.span), rt
 
         if isinstance(expr, ArrayLitExpr):
-            exp_el = expected.elem if isinstance(expected, FixedArrayTy) else None
+            exp_el = expected.elem if isinstance(expected, (FixedArrayTy, VarArrayTy)) else None
             new_els: List[Expr] = []
             el_tys: List[Type] = []
             for el in expr.elems:
                 nel, nty = self._rewrite_expr(el, env, fn_ret, expected=exp_el)
                 new_els.append(nel)
                 el_tys.append(nty)
+            if isinstance(expected, VarArrayTy):
+                return (
+                    VarArrayLitExpr(
+                        elem_type=_type_to_ast(expected.elem, expr.span),
+                        elems=tuple(new_els),
+                        span=expr.span,
+                    ),
+                    expected,
+                )
             eff_el = exp_el if exp_el is not None else UNKNOWN_TY
             if eff_el == UNKNOWN_TY:
                 for el, et in zip(expr.elems, el_tys):
@@ -2985,6 +3104,29 @@ class _Monomorphizer:
                         turbofish_args=expr.turbofish_args,
                     ),
                     FlagsTy(callee.target.name, u_ty),
+                )
+            # 2a-0b. Associated `#[wire]` struct call `Pkt.validate_wire(buf)` / `encode_wire` / `wire_size`
+            if (
+                isinstance(callee.target, IdentExpr)
+                and self._lookup_env(env, callee.target.name) is None
+                and callee.target.name in self.structs
+                and callee.field in ("validate_wire", "encode_wire", "wire_size")
+            ):
+                new_args = [self._rewrite_expr(a, env, fn_ret)[0] for a in expr.args]
+                if callee.field == "validate_wire":
+                    ret_w: Type = ResultTy(StructTy(callee.target.name), I32_TY)
+                elif callee.field == "encode_wire":
+                    ret_w = ResultTy(U64_TY, I32_TY)
+                else:
+                    ret_w = U64_TY
+                return (
+                    CallExpr(
+                        callee=callee,
+                        args=tuple(new_args),
+                        span=expr.span,
+                        turbofish_args=expr.turbofish_args,
+                    ),
+                    ret_w,
                 )
             # 2a. Dot-qualified enum variant or associated function `Type.member(...)`
             if (
@@ -3414,7 +3556,7 @@ class _Monomorphizer:
         out: List[Optional[Type]] = []
         for p in fdef.params:
             sub_te = _subst_type_expr(p.type_expr, type_subst, const_subst, self_target)
-            ty = self._resolve_te(sub_te)
+            ty = self._resolve_te(sub_te, allow_ref=True)
             out.append(None if ty == UNKNOWN_TY else ty)
         return tuple(out)
 
@@ -3582,6 +3724,19 @@ class _Monomorphizer:
             self._unify_type_expr(
                 param_te.elem,
                 arg_ty.elem,
+                type_param_names,
+                const_param_names,
+                type_map,
+                const_map,
+                span,
+                only_unbound=only_unbound,
+                const_only=const_only,
+            )
+            return
+        if isinstance(param_te, RefType):
+            self._unify_type_expr(
+                param_te.elem,
+                arg_ty,
                 type_param_names,
                 const_param_names,
                 type_map,
@@ -3864,6 +4019,9 @@ class _Monomorphizer:
                 extern_abi=inst_fdef.extern_abi,
                 generic_params=(),
                 impl_target=inst_fdef.impl_target,
+                is_comptime=inst_fdef.is_comptime,
+                requires=inst_fdef.requires,
+                ensures=inst_fdef.ensures,
             )
         # Pre-register signature before rewriting body so self-recursion works
         self._register_concrete_sig(inst_fdef)

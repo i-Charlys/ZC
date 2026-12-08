@@ -115,7 +115,7 @@ pub fn uma_write_bytes(b: UmaBuffer, off: u64, const src: u8[]) -> u64 ! i32 {
     }
 }
 
-pub fn uma_read_bytes(b: UmaBuffer, off: u64, mut dst: u8[]) -> u64 ! i32 {
+pub fn uma_read_bytes(b: UmaBuffer, off: u64, dst: u8[]) -> u64 ! i32 {
     rc := zc_std_uma_read_bytes(b, off, as_mut_bytes_ptr(dst), dst.len)
     if rc < 0i64 {
         Err(i32(rc))
@@ -170,7 +170,7 @@ pub fn tbuf_publish(tb: TripleBuf, const src: u8[]) -> i32 ! i32 {
     }
 }
 
-pub fn tbuf_read_latest(tb: TripleBuf, mut dst: u8[]) -> u64 ! i32 {
+pub fn tbuf_read_latest(tb: TripleBuf, dst: u8[]) -> u64 ! i32 {
     rc := zc_std_tbuf_read_latest(tb, as_mut_bytes_ptr(dst), dst.len)
     if rc < 0i64 {
         Err(i32(rc))
@@ -202,7 +202,7 @@ pub fn seqlock_write_u64x4(sl: SeqLock, a: u64, b: u64, c: u64, d: u64) -> i32 !
     }
 }
 
-pub fn seqlock_read_u64x4(sl: SeqLock, mut out4: u64[]) -> i32 ! i32 {
+pub fn seqlock_read_u64x4(sl: SeqLock, out4: u64[]) -> i32 ! i32 {
     rc := zc_std_seqlock_read_u64x4(sl, as_ptr(out4), out4.len)
     if rc < 0i32 {
         Err(rc)

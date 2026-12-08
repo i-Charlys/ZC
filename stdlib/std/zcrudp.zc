@@ -15,7 +15,7 @@ pub packed struct ZcrudpWireHdr {
 }
 
 // Build GF(2^8) 4-bit low/high nibble LUTs using `zcrudp_gf256_mul` imported directly via `cimport`
-pub fn zcrudp_nibble_luts(coeff: u8, mut lo: u8[16], mut hi: u8[16]) {
+pub fn zcrudp_nibble_luts(coeff: u8, lo: &u8[16], hi: &u8[16]) {
     for i in 0..16 {
         lo[i] = zcrudp_gf256_mul(coeff, u8(i))
         hi[i] = zcrudp_gf256_mul(coeff, u8(i << 4))
@@ -24,7 +24,7 @@ pub fn zcrudp_nibble_luts(coeff: u8, mut lo: u8[16], mut hi: u8[16]) {
 
 // 16B/iter portable SIMD Cauchy GF(2^8) XOR-accumulate (`dst[i] ^= coeff * src[i]`)
 pub fn zcrudp_fec_xor_simd16(
-    mut dst: u8[],
+    dst: u8[],
     const src: u8[],
     const lo_arr: u8[16],
     const hi_arr: u8[16],
@@ -53,7 +53,7 @@ pub fn zcrudp_fec_xor_simd16(
 
 // 32B/iter portable 256-bit SIMD Cauchy GF(2^8) XOR-accumulate (`dst[i] ^= coeff * src[i]`)
 pub fn zcrudp_fec_xor_simd32(
-    mut dst: u8[],
+    dst: u8[],
     const src: u8[],
     const lo_arr: u8[16],
     const hi_arr: u8[16],
@@ -81,7 +81,7 @@ pub fn zcrudp_fec_xor_simd32(
 }
 
 // Pack `ZcrudpWireHdr` into big-endian network bytes (6 bytes)
-pub fn zcrudp_pack_hdr(hdr: ZcrudpWireHdr, mut wire: u8[]) -> u32 ! i32 {
+pub fn zcrudp_pack_hdr(hdr: ZcrudpWireHdr, wire: u8[]) -> u32 ! i32 {
     cold if wire.len < 6 => return Err(-22i32)
     wire[0] = (u8(hdr.version) << 6u8) | u8(hdr.flags)
     wire[1] = (u8(hdr.channel) << 4u8) | u8(hdr.prio)
@@ -111,7 +111,7 @@ pub fn zcrudp_ge_new(decay_shift: u8) -> zcrudp_ge_estimator_s ! i32 {
 }
 
 pub fn zcrudp_ge_ingest_runs(
-    mut ge: zcrudp_ge_estimator_s,
+    ge: &zcrudp_ge_estimator_s,
     const runs: u8[],
 ) -> zcrudp_ackvec_counts_s ! i32 {
     counts := zeroed[zcrudp_ackvec_counts_s]()
@@ -121,7 +121,7 @@ pub fn zcrudp_ge_ingest_runs(
 }
 
 pub fn zcrudp_ge_decode_ackvec(
-    mut ge: zcrudp_ge_estimator_s,
+    ge: &zcrudp_ge_estimator_s,
     const wire: u8[],
 ) -> zcrudp_ackvec_counts_s ! i32 {
     cold if wire.len < 8 => return Err(-1i32)
@@ -179,7 +179,7 @@ pub fn zcrudp_pacer_new(
 }
 
 pub fn zcrudp_pacer_on_owd(
-    mut pacer: zcrudp_pacer_hull_s,
+    pacer: &zcrudp_pacer_hull_s,
     now_us: u64,
     owd_us: u32,
     acked_bytes: u32,
@@ -189,7 +189,7 @@ pub fn zcrudp_pacer_on_owd(
 }
 
 pub fn zcrudp_pacer_can_send(
-    mut pacer: zcrudp_pacer_hull_s,
+    pacer: &zcrudp_pacer_hull_s,
     now_us: u64,
     packet_bytes: u32,
 ) -> bool {
@@ -197,7 +197,7 @@ pub fn zcrudp_pacer_can_send(
 }
 
 pub fn zcrudp_pacer_consume(
-    mut pacer: zcrudp_pacer_hull_s,
+    pacer: &zcrudp_pacer_hull_s,
     packet_bytes: u32,
 ) -> i32 {
     zcrudp_pacer_hull_consume(as_ptr(pacer), packet_bytes)

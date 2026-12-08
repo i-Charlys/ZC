@@ -76,7 +76,7 @@ pub fn umem_send_batch(
 
 pub fn umem_recv_batch(
     ch: UmemChannel,
-    mut flat_buf: u8[],
+    flat_buf: u8[],
     pkt_stride: u32,
     max_count: u32,
 ) -> u32 ! i32 {

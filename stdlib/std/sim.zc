@@ -1,0 +1,170 @@
+// std/sim.zc — First-Party Zero-Malloc Deterministic Simulation Engine (DST) Runtime (Wall 3)
+
+cimport "zcvid_sim_dst.h"
+
+pub const SIM_PPM_SCALE: u32 := 1000000u32
+pub const SIM_MAX_NODES: u32 := 64u32
+pub const SIM_FLIGHT_CAP: u32 := 256u32
+
+pub const SIM_EV_NONE: u8 := 0u8
+pub const SIM_EV_NET_PKT: u8 := 1u8
+pub const SIM_EV_TIMER: u8 := 2u8
+pub const SIM_EV_DISK_DONE: u8 := 3u8
+pub const SIM_EV_CRASH: u8 := 4u8
+pub const SIM_EV_RECOVER: u8 := 5u8
+pub const SIM_EV_CUSTOM: u8 := 6u8
+
+pub fn sim_init(w: &ZcSimWorld, seed: u64, num_nodes: u16) -> i32 ! i32 {
+    rc := zc_sim_world_init(as_ptr(w), seed, num_nodes)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_init_swarm(w: &ZcSimWorld, seed: u64, num_nodes: u16) -> i32 ! i32 {
+    rc := zc_sim_world_init_swarm(as_ptr(w), seed, num_nodes)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_now_ns(w: &ZcSimWorld) -> u64 {
+    zc_sim_now_ns(as_ptr(w))
+}
+
+pub fn sim_trace_digest(w: &ZcSimWorld) -> u64 {
+    zc_sim_trace_digest(as_ptr(w))
+}
+
+pub fn sim_pending_events(w: &ZcSimWorld) -> u32 {
+    zc_sim_pending_events(as_ptr(w))
+}
+
+pub fn sim_schedule_timer(
+    w: &ZcSimWorld,
+    node: u16,
+    delay_ns: u64,
+    tag: u32,
+    aux: u32,
+) -> i32 ! i32 {
+    rc := zc_sim_schedule_timer(as_ptr(w), node, delay_ns, tag, aux)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_step(w: &ZcSimWorld) -> ZcSimEvent ! i32 {
+    ev := zeroed[ZcSimEvent]()
+    rc := zc_sim_step(as_ptr(w), as_ptr(ev))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(ev)
+}
+
+pub fn sim_advance_to(w: &ZcSimWorld, target_ns: u64) -> i32 ! i32 {
+    rc := zc_sim_advance_to(as_ptr(w), target_ns)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_net_send(
+    w: &ZcSimWorld,
+    src: u16,
+    dst: u16,
+    tag: u32,
+    const payload: u8[],
+) -> i32 ! i32 {
+    cold if payload.len > 128 => return Err(-1i32)
+    rc := zc_sim_net_send(as_ptr(w), src, dst, tag, as_bytes_ptr(payload), u16(payload.len))
+    cold if rc < 0i32 => return Err(rc)
+    Ok(rc)
+}
+
+pub fn sim_net_partition_dir(
+    w: &ZcSimWorld,
+    src: u16,
+    dst: u16,
+    blocked: bool,
+) -> i32 ! i32 {
+    rc := zc_sim_net_partition_dir(as_ptr(w), src, dst, blocked)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_net_partition_sym(
+    w: &ZcSimWorld,
+    a: u16,
+    b: u16,
+    blocked: bool,
+) -> i32 ! i32 {
+    rc := zc_sim_net_partition_sym(as_ptr(w), a, b, blocked)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_net_isolate(w: &ZcSimWorld, node: u16, isolated: bool) -> i32 ! i32 {
+    rc := zc_sim_net_isolate(as_ptr(w), node, isolated)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_net_heal_all(w: &ZcSimWorld) {
+    zc_sim_net_heal_all(as_ptr(w))
+}
+
+pub fn sim_disk_configure(
+    w: &ZcSimWorld,
+    node: u16,
+    sector_bytes: u32,
+    num_sectors: u32,
+) -> i32 ! i32 {
+    rc := zc_sim_disk_configure(as_ptr(w), node, sector_bytes, num_sectors)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_disk_write(
+    w: &ZcSimWorld,
+    node: u16,
+    sector_id: u32,
+    const data: u8[],
+) -> i32 ! i32 {
+    cold if data.len > 4096 => return Err(-5i32)
+    rc := zc_sim_disk_write(as_ptr(w), node, sector_id, as_bytes_ptr(data), u16(data.len))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_disk_fsync(w: &ZcSimWorld, node: u16) -> i32 ! i32 {
+    rc := zc_sim_disk_fsync(as_ptr(w), node)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_disk_read(
+    w: &ZcSimWorld,
+    node: u16,
+    sector_id: u32,
+    out_buf: u8[],
+) -> i32 ! i32 {
+    cold if out_buf.len > 4096 => return Err(-5i32)
+    rc := zc_sim_disk_read(as_ptr(w), node, sector_id, as_mut_bytes_ptr(out_buf), u16(out_buf.len))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_node_crash(w: &ZcSimWorld, node: u16) -> i32 ! i32 {
+    rc := zc_sim_node_crash(as_ptr(w), node)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_node_recover(w: &ZcSimWorld, node: u16) -> i32 ! i32 {
+    rc := zc_sim_node_recover(as_ptr(w), node)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn sim_buggify(w: &ZcSimWorld, site_id: u32, rate_ppm: u32) -> bool {
+    zc_sim_buggify(as_ptr(w), site_id, rate_ppm)
+}
+
+pub fn sim_flight_count(w: &ZcSimWorld) -> u32 {
+    zc_sim_flight_count(as_ptr(w))
+}

@@ -9420,7 +9420,7 @@ fn main() -> i32 {
     argc := args_count()
     if argc != 3i32 { return argc }
     buf := [0u8; 16]
-    switch arg_copy(1i32, mut buf[0..16]) {
+    switch arg_copy(1i32, buf[0..16]) {
         Ok(n) => if n == 5u32 and buf[0] == 97u8 { 42i32 } else { 2i32 }
         Err(e) => e
     }
@@ -9937,14 +9937,14 @@ def test_zc_3_0_features() -> None:
         # -----------------------------------------------------------------
         contract_pos_src = """
 pub contract PacketSink[T] {
-    fn send_pkt(mut s: T, const data: u8[]) -> u32 ! i32
+    fn send_pkt(s: &T, const data: u8[]) -> u32 ! i32
 }
 
 struct WireSink {
     total: u32
 }
 
-fn send_pkt(mut s: WireSink, const data: u8[]) -> u32 ! i32 {
+fn send_pkt(s: &WireSink, const data: u8[]) -> u32 ! i32 {
     s.total += u32(data.len)
     Ok(u32(data.len))
 }
@@ -9953,13 +9953,13 @@ struct DoubleSink {
     total: u32
 }
 
-fn send_pkt(mut s: DoubleSink, const data: u8[]) -> u32 ! i32 {
+fn send_pkt(s: &DoubleSink, const data: u8[]) -> u32 ! i32 {
     n := u32(data.len) * 2u32
     s.total += n
     Ok(n)
 }
 
-fn forward[T: PacketSink](mut sink: T, const pkt: u8[]) -> u32 ! i32 {
+fn forward[T: PacketSink](sink: &T, const pkt: u8[]) -> u32 ! i32 {
     sink.send_pkt(pkt)
 }
 
@@ -10000,14 +10000,14 @@ fn main() -> i32 {
         # Negative E2011: type missing required contract method
         contract_neg_src = """
 contract PacketSink[T] {
-    fn send_pkt(mut s: T, const data: u8[]) -> u32 ! i32
+    fn send_pkt(s: &T, const data: u8[]) -> u32 ! i32
 }
 
 struct BrokenSink {
     x: u32
 }
 
-fn forward[T: PacketSink](mut sink: T, const pkt: u8[]) -> u32 ! i32 {
+fn forward[T: PacketSink](sink: &T, const pkt: u8[]) -> u32 ! i32 {
     sink.send_pkt(pkt)
 }
 
@@ -10160,7 +10160,7 @@ fn test_uring_all() -> i32 ! i32 {
         if got == 4u32 => stop
         off_b := i64(got) * 64
         rem := 4u32 - got
-        n := uring_recv_batch(u, srv, mut rx[off_b..256], 64u32, rem)?
+        n := uring_recv_batch(u, srv, rx[off_b..256], 64u32, rem)?
         got = got + n
     }
     in_fl := uring_in_flight(u)
@@ -10249,7 +10249,7 @@ fn test_dataplane_all() -> i32 ! i32 {
         return Ok(4i32)
     }
 
-    got := umem_recv_batch(ch, mut rx[0..256], 64u32, 4u32)?
+    got := umem_recv_batch(ch, rx[0..256], 64u32, 4u32)?
     hot_sys := umem_hot_syscalls(ch)
     in_fl := umem_in_flight(ch)
     _cl := umem_close(ch)?
@@ -10301,7 +10301,7 @@ import "std/mmap"
 fn test_mmap_all() -> i32 ! i32 {
     cold if args_count() < 2i32 => return Ok(1i32)
     path_buf := [0u8; 512]
-    plen := arg_copy(1i32, mut path_buf[0..512])?
+    plen := arg_copy(1i32, path_buf[0..512])?
     path := path_buf[0..i64(plen)]
 
     mf := mmap_open_rw(path, 4096u64)?
@@ -10325,7 +10325,7 @@ fn test_mmap_all() -> i32 ! i32 {
         return Ok(4i32)
     }
     rbuf := [0u8; 64]
-    rn := mmap_read(ro, 256u64, mut rbuf[0..64])?
+    rn := mmap_read(ro, 256u64, rbuf[0..64])?
     ro_wr_rejected := switch mmap_write(ro, 0u64, wbuf[0..8]) {
         Ok(_) => false
         Err(_) => true
@@ -10594,7 +10594,7 @@ fn test_vmem_all() -> i32 ! i32 {
     weights := [4u64, 2u64, 5u64, 1u64, 8u64, 10u64, 2u64, 6u64, 3u64]
     _cb := csr_build(g, 6u32, row_off[0..7], col_tgt[0..9], weights[0..9])?
     dist := [0u64; 6]
-    _ss := csr_tropical_sssp(g, 0u32, mut dist[0..6])?
+    _ss := csr_tropical_sssp(g, 0u32, dist[0..6])?
     csr_close(g)
     cold if dist[0] != 0u64 or dist[1] != 3u64 or dist[2] != 2u64 {
         return Ok(15i32)
@@ -10648,7 +10648,7 @@ struct Pair {
     y: i64
 }
 
-fn swap_pairs(mut a: Pair, mut b: Pair) {
+fn swap_pairs(a: &Pair, b: &Pair) {
     tx := a.x
     a.x = b.x
     b.x = tx
@@ -10696,7 +10696,7 @@ struct Pair {
     y: i64
 }
 
-fn swap_pairs(mut a: Pair, mut b: Pair) {
+fn swap_pairs(a: &Pair, b: &Pair) {
     tx := a.x
     a.x = b.x
     b.x = tx
@@ -10745,11 +10745,11 @@ fn test_nvme_all() -> i32 ! i32 {
     cold if args_count() < 3i32 => return Ok(1i32)
 
     soa_buf := [0u8; 512]
-    soa_len := arg_copy(1i32, mut soa_buf[0..512])?
+    soa_len := arg_copy(1i32, soa_buf[0..512])?
     soa_path := soa_buf[0..i64(soa_len)]
 
     u4_buf := [0u8; 512]
-    u4_len := arg_copy(2i32, mut u4_buf[0..512])?
+    u4_len := arg_copy(2i32, u4_buf[0..512])?
     u4_path := u4_buf[0..i64(u4_len)]
 
     // 1. Little's Law exact queue depth & GPU 32-bank SRAM coprime stride
@@ -10786,9 +10786,9 @@ fn test_nvme_all() -> i32 ! i32 {
     _ws := nvme_write_disk_soa(soa_path, 8u32, 128u32, flat_cols[0..1024])?
 
     bytes_1 := [0u64; 1]
-    sum_1 := nvme_read_disk_soa_sum(r, soa_path, 8u64, mut bytes_1[0..1])?
+    sum_1 := nvme_read_disk_soa_sum(r, soa_path, 8u64, bytes_1[0..1])?
     bytes_all := [0u64; 1]
-    sum_all := nvme_read_disk_soa_sum(r, soa_path, 255u64, mut bytes_all[0..1])?
+    sum_all := nvme_read_disk_soa_sum(r, soa_path, 255u64, bytes_all[0..1])?
     cold if sum_1 != ref_col3 or sum_all != ref_all {
         _c := nvme_close_ring(r)?
         return Ok(4i32)
@@ -10812,7 +10812,7 @@ fn test_nvme_all() -> i32 ! i32 {
     _wu := nvme_write_u4_file(u4_path, nibbles[0..2048])?
 
     u4_bytes := [0u64; 1]
-    got_dot := nvme_stream_dot_u4(r, u4_path, 2048u64, acts[0..2048], mut u4_bytes[0..1])?
+    got_dot := nvme_stream_dot_u4(r, u4_path, 2048u64, acts[0..2048], u4_bytes[0..1])?
     _cl := nvme_close_ring(r)?
     cold if got_dot != ref_dot {
         return Ok(6i32)
@@ -10937,7 +10937,7 @@ fn test_uma_all() -> i32 ! i32 {
 
     _rd := uma_acquire_read(b, ENGINE_CPU)?
     rbuf := [0u8; 64]
-    rn := uma_read_bytes(b, 512u64, mut rbuf[0..64])?
+    rn := uma_read_bytes(b, 512u64, rbuf[0..64])?
     _rrd := uma_release_read(b, ENGINE_CPU)?
     cold if rn != 64u64 {
         return Ok(6i32)
@@ -10983,7 +10983,7 @@ fn test_uma_all() -> i32 ! i32 {
     _p1 := tbuf_publish(tb, f1[0..64])?
     _p2 := tbuf_publish(tb, f2[0..64])?
     tb_out := [0u8; 64]
-    got_tb := tbuf_read_latest(tb, mut tb_out[0..64])?
+    got_tb := tbuf_read_latest(tb, tb_out[0..64])?
     tbuf_close(tb)
     cold if got_tb != 64u64 {
         return Ok(11i32)
@@ -10998,7 +10998,7 @@ fn test_uma_all() -> i32 ! i32 {
     sl := seqlock_open()?
     _sw := seqlock_write_u64x4(sl, 1001u64, 2002u64, 3003u64, 4004u64)?
     q4 := [0u64; 4]
-    _sr := seqlock_read_u64x4(sl, mut q4[0..4])?
+    _sr := seqlock_read_u64x4(sl, q4[0..4])?
     seqlock_close(sl)
     cold if q4[0] != 1001u64 or q4[1] != 2002u64 or q4[2] != 3003u64 or q4[3] != 4004u64 {
         return Ok(13i32)

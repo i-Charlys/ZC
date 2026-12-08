@@ -60,7 +60,7 @@ fn send_recv_framed_udp(seq_no: u32) -> u32 ! i32 {
         seq: seq_no,
     }
     tx_pkt := [0u8; 38]
-    hdr_len := zcrudp_pack_hdr(hdr, mut tx_pkt[0..6])?
+    hdr_len := zcrudp_pack_hdr(hdr, tx_pkt[0..6])?
     cold if hdr_len != ZCRUDP_WIRE_HDR_BYTES {
         udp_close(tx_sock)
         udp_close(rx_sock)
@@ -72,7 +72,7 @@ fn send_recv_framed_udp(seq_no: u32) -> u32 ! i32 {
 
     sent := udp_send_loopback(tx_sock, rx_port, tx_pkt[0..38])?
     rx_pkt := [0u8; 64]
-    got := udp_recv(rx_sock, mut rx_pkt[0..64])?
+    got := udp_recv(rx_sock, rx_pkt[0..64])?
     udp_close(tx_sock)
     udp_close(rx_sock)
 
@@ -129,8 +129,8 @@ fn main() -> i32 {
         dst16[i] = init_b
         dst32[i] = init_b
     }
-    zcrudp_fec_xor_simd16(mut dst16[0..96], src[0..96], lo_lut, hi_lut)
-    zcrudp_fec_xor_simd32(mut dst32[0..96], src[0..96], lo_lut, hi_lut)
+    zcrudp_fec_xor_simd16(dst16[0..96], src[0..96], lo_lut, hi_lut)
+    zcrudp_fec_xor_simd32(dst32[0..96], src[0..96], lo_lut, hi_lut)
 
     for i in 0..96 {
         init_b := u8((i * 11 + 13) & 0xFF)

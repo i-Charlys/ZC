@@ -46,7 +46,7 @@ pub fn udp_send_loopback(sock: UdpSocket, port: u16, const data: u8[]) -> u32 ! 
     }
 }
 
-pub fn udp_recv(sock: UdpSocket, mut buf: u8[]) -> u32 ! i32 {
+pub fn udp_recv(sock: UdpSocket, buf: u8[]) -> u32 ! i32 {
     rc := zc_std_udp_recv(sock, as_mut_bytes_ptr(buf), buf.len)
     if rc < 0 {
         Err(rc as i32)
@@ -79,7 +79,7 @@ pub fn udp_send_batch_loopback(
 
 pub fn udp_recv_batch(
     sock: UdpSocket,
-    mut flat_buf: u8[],
+    flat_buf: u8[],
     pkt_stride: u32,
     max_count: u32,
 ) -> u32 ! i32 {

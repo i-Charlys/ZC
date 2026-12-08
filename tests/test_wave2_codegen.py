@@ -156,7 +156,7 @@ def _extract_c_fn(c_code: str, fn_name: str) -> str:
 
 def test_15_tbaa_typed_views() -> None:
     src = """
-fn saxpy_slice(mut y: f64[], x: const f64[], a: f64, n: i64) {
+fn saxpy_slice(y: f64[], x: const f64[], a: f64, n: i64) {
     if n <= y.len && n <= x.len {
         for i in 0..n {
             y[i] = y[i] + a * x[i]
@@ -210,7 +210,7 @@ fn main() -> i32 {
 
 def test_16_loop_nest_and_while_hoisting() -> None:
     src = """
-fn while_add(mut out: i64[], a: const i64[], b: const i64[], n: i64) {
+fn while_add(out: i64[], a: const i64[], b: const i64[], n: i64) {
     i := 0
     while i < n {
         out[i] = a[i] + b[i]
@@ -218,7 +218,7 @@ fn while_add(mut out: i64[], a: const i64[], b: const i64[], n: i64) {
     }
 }
 
-fn mat_add_2d(mut dst: i64[], src: const i64[], rows: i64, cols: i64) {
+fn mat_add_2d(dst: i64[], src: const i64[], rows: i64, cols: i64) {
     for r in 0..rows {
         for c in 0..cols {
             idx := r * cols + c
@@ -227,7 +227,7 @@ fn mat_add_2d(mut dst: i64[], src: const i64[], rows: i64, cols: i64) {
     }
 }
 
-fn while_pre_inc(mut a: i64[], n: i64) {
+fn while_pre_inc(a: i64[], n: i64) {
     i := 0
     while i < n - 1 {
         i += 1
@@ -284,7 +284,7 @@ struct PairBuf {
     b: f64[64]
 }
 
-fn add_into(mut dst: f64[], src: const f64[], n: i64) {
+fn add_into(dst: f64[], src: const f64[], n: i64) {
     if n <= dst.len && n <= src.len {
         for i in 0..n {
             dst[i] = dst[i] + src[i]
@@ -292,7 +292,7 @@ fn add_into(mut dst: f64[], src: const f64[], n: i64) {
     }
 }
 
-fn add_sub_into(mut dst: f64[], src: const f64[], n: i64) {
+fn add_sub_into(dst: f64[], src: const f64[], n: i64) {
     if n <= dst.len && n <= src.len {
         for i in 0..n {
             dst[i] = dst[i] + src[i]
@@ -300,13 +300,13 @@ fn add_sub_into(mut dst: f64[], src: const f64[], n: i64) {
     }
 }
 
-fn par_scale(mut dst: f64[], src: const f64[], n: i64) {
+fn par_scale(dst: f64[], src: const f64[], n: i64) {
     par for i in 0..n {
         dst[i] = src[i] * 2.0f64
     }
 }
 
-fn alias_caller(mut dst: f64[], src: const f64[], n: i64) {
+fn alias_caller(dst: f64[], src: const f64[], n: i64) {
     if n <= dst.len && n <= src.len {
         for i in 0..n {
             dst[i] = dst[i] + src[i]
@@ -320,14 +320,14 @@ fn main() -> i32 {
 
     buf := [3.0f64; 128]
     m := 64
-    add_sub_into(mut buf[0..m], buf[m..128], 64)
+    add_sub_into(buf[0..m], buf[m..128], 64)
 
     out := [0.0f64; 256]
     inp := [4.0f64; 256]
     par_scale(out, inp, 256)
 
     // Overlapping slices -> MUST NOT receive unsound ZC_RESTRICT (doubles buf[0..64]: 6.0 -> 12.0)
-    alias_caller(mut buf[0..64], buf[0..64], 64)
+    alias_caller(buf[0..64], buf[0..64], 64)
 
     if p.a[0] != 3.0f64 || buf[0] != 12.0f64 || out[255] != 8.0f64 {
         return 1
@@ -375,32 +375,32 @@ struct Item {
     v: i64
 }
 
-fn swap_item(mut x: Item, mut y: Item) {
+fn swap_item(x: &Item, y: &Item) {
     tmp := x.v
     x.v = y.v
     y.v = tmp
 }
 
-fn swap_guarded(mut a: Item[8], i: i64, j: i64) {
+fn swap_guarded(a: &Item[8], i: i64, j: i64) {
     if i != j {
         swap_item(a[i], a[j])
     }
 }
 
-fn swap_early_exit(mut a: Item[8], i: i64, j: i64) {
+fn swap_early_exit(a: &Item[8], i: i64, j: i64) {
     if i == j {
         return
     }
     swap_item(a[i], a[j])
 }
 
-fn swap_chained_mid(mut a: Item[8], i: i64, mid: i64, j: i64) {
+fn swap_chained_mid(a: &Item[8], i: i64, mid: i64, j: i64) {
     if i < mid <= j {
         swap_item(a[i], a[j])
     }
 }
 
-fn reverse_arr(mut a: Item[8]) {
+fn reverse_arr(a: &Item[8]) {
     lo := 0
     hi := 7
     while lo < hi {
@@ -451,12 +451,12 @@ fn main() -> i32 {
 struct Item {
     v: i64
 }
-fn swap_item(mut x: Item, mut y: Item) {
+fn swap_item(x: &Item, y: &Item) {
     tmp := x.v
     x.v = y.v
     y.v = tmp
 }
-fn bad(mut a: Item[8], i: i64, j: i64) {
+fn bad(a: &Item[8], i: i64, j: i64) {
     swap_item(a[i], a[j])
 }
 """
@@ -467,12 +467,12 @@ fn bad(mut a: Item[8], i: i64, j: i64) {
 struct Item {
     v: i64
 }
-fn swap_item(mut x: Item, mut y: Item) {
+fn swap_item(x: &Item, y: &Item) {
     tmp := x.v
     x.v = y.v
     y.v = tmp
 }
-fn bad(mut a: Item[8], mut i: i64, j: i64) {
+fn bad(a: &Item[8], i: &i64, j: i64) {
     if i != j {
         i = j
         swap_item(a[i], a[j])
@@ -490,7 +490,7 @@ fn bad(mut a: Item[8], mut i: i64, j: i64) {
 
 def test_20_bilinear_farkas_and_float_par_reduce() -> None:
     src = """
-fn fill_matrix(mut mat: i64[], rows: i64, stride: i64) {
+fn fill_matrix(mat: i64[], rows: i64, stride: i64) {
     par for i in 0..rows {
         for j in 0..stride {
             mat[i * stride + j] = i * 100 + j
@@ -498,7 +498,7 @@ fn fill_matrix(mut mat: i64[], rows: i64, stride: i64) {
     }
 }
 
-fn fill_tiled(mut dst: i64[], n: i64) {
+fn fill_tiled(dst: i64[], n: i64) {
     par for i in 0..n {
         dst[(i / 8) * 16 + (i % 8)] = i + 1
     }
@@ -528,7 +528,7 @@ fn main() -> i32 {
 
     # Negative: unbounded j in `i * stride + j` -> E5101
     bad_unbounded = """
-fn bad_mat(mut mat: i64[], rows: i64, stride: i64, j: i64) {
+fn bad_mat(mat: i64[], rows: i64, stride: i64, j: i64) {
     par for i in 0..rows {
         mat[i * stride + j] = i
     }
@@ -538,7 +538,7 @@ fn bad_mat(mut mat: i64[], rows: i64, stride: i64, j: i64) {
 
     # Negative: invalid tiling S=4 < B=8 -> E5101 (collides!)
     bad_tile = """
-fn bad_tile(mut dst: i64[], n: i64) {
+fn bad_tile(dst: i64[], n: i64) {
     par for i in 0..n {
         dst[(i / 8) * 4 + (i % 8)] = i
     }
@@ -578,8 +578,8 @@ fn sum_f32_par(a: const f32[], n: i64) -> f32 {
 
 fn main() -> i32 {
     // Non-power-of-2 length (8197) with cancellation & mixed magnitudes
-    mut a64 := [0.0f64; 8197]
-    mut a32 := [0.0f32; 8197]
+    a64 := [0.0f64; 8197]
+    a32 := [0.0f32; 8197]
     for i in 0..8197 {
         sign := if (i % 3) == 0 { -1.0f64 } else { 1.0f64 }
         mag := (f64(i) + 1.0f64) / (f64((i % 97) + 1) * 13.7f64)
@@ -685,7 +685,7 @@ soa struct Particle64 {
     flags: u32
 }
 
-fn step_and_reduce(mut p: Particle64[512], dt: f64) -> f64 {
+fn step_and_reduce(p: &Particle64[512], dt: f64) -> f64 {
     acc := 0.0f64
     for i in 0..512 {
         p[i].x = p[i].x + p[i].y * dt
@@ -910,7 +910,7 @@ soa struct Vec3F64 {
     z: f64
 }
 
-fn bench_slice_saxpy(mut y: f64[], x: const f64[], a: f64, n: i64) -> f64 {
+fn bench_slice_saxpy(y: f64[], x: const f64[], a: f64, n: i64) -> f64 {
     if n <= y.len && n <= x.len {
         for rep in 0..200 {
             for i in 0..n {

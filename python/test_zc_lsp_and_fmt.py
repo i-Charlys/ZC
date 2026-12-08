@@ -2131,8 +2131,8 @@ def test_strict_syntax_checker() -> None:
     repls = [fx.replacement for fx in fixes]
     for expected_repl in (
         "const u8[]",
-        "mut b: u8[]",
-        "u16[]",
+        "u8[]",
+        "c: u16[]",
         "*u8",
         "const *u32",
         "?u32 ! i32",
@@ -2234,7 +2234,7 @@ def test_lsp_code_actions_e2e() -> None:
         ca_list = ca_resp["result"]
         assert all(a["kind"] == "quickfix" for a in ca_list)
         all_new_texts = [a["edit"]["changes"][uri][0]["newText"] for a in ca_list]
-        for expected_txt in ("const u8[]", "mut b: u8[]", "*u8", "u32 ! i32", "total: i64 :=", "m :=", "switch", "next", "stop", "."):
+        for expected_txt in ("const u8[]", "u8[]", "*u8", "u32 ! i32", "total: i64 :=", "m :=", "switch", "next", "stop", "."):
             assert expected_txt in all_new_texts, f"missing quickfix replacement {expected_txt!r} in {all_new_texts}"
 
         # Apply all non-overlapping legacy quickfixes -> valid canonical ZC with 0 legacy findings!
@@ -2379,7 +2379,7 @@ def test_lsp_code_actions_e2e() -> None:
         )["result"]
         assert len(e2011_cas) == 1 and e2011_cas[0]["kind"] == "quickfix"
         skel_txt = e2011_cas[0]["edit"]["changes"][uri][0]["newText"]
-        assert "fn send_pkt(mut s: BrokenSink, data: const u8[]) -> u32 ! i32 {" in skel_txt, (
+        assert "fn send_pkt(s: &BrokenSink, data: const u8[]) -> u32 ! i32 {" in skel_txt, (
             f"unexpected E2011 contract skeleton:\n{skel_txt}"
         )
         patched_e2011 = _apply_lsp_text_edits(e2011_src, e2011_cas[0]["edit"]["changes"][uri])
@@ -2811,7 +2811,7 @@ def test_zc51_simd_bce_par_pool_and_cabi_byref() -> None:
     from zclang.driver import compile_source, detect_c_compiler, link_libs_for_compiler
 
     simd_and_par_prog = """\
-fn simd_xor_canon(mut dst: u8[], const src: u8[]) {
+fn simd_xor_canon(dst: u8[], const src: u8[]) {
     n := min(dst.len, src.len)
     n_blks := n / 16
     for blk in 0..n_blks {
@@ -2822,7 +2822,7 @@ fn simd_xor_canon(mut dst: u8[], const src: u8[]) {
     }
 }
 
-fn par_scale_and_sum(mut dst: u8[], const src: u8[]) -> u64 {
+fn par_scale_and_sum(dst: u8[], const src: u8[]) -> u64 {
     n := min(dst.len, src.len)
     par for i in 0..n {
         dst[i] = dst[i] ^ src[i]
@@ -2839,7 +2839,7 @@ fn main() -> i32 {
         a[i] = u8(i & 0xFF)
         b[i] = u8(((i * 3) + 7) & 0xFF)
     }
-    simd_xor_canon(mut a[0..4096], b[0..4096])
+    simd_xor_canon(a[0..4096], b[0..4096])
     expected := 0u64
     for i in 0..4096 {
         v := u8(i & 0xFF) ^ u8(((i * 3) + 7) & 0xFF)
@@ -2847,7 +2847,7 @@ fn main() -> i32 {
         expected = expected + u64(u8(i & 0xFF))
     }
     // XORing by b again restores original `a[i] = i & 0xFF`
-    got := par_scale_and_sum(mut a[0..4096], b[0..4096])
+    got := par_scale_and_sum(a[0..4096], b[0..4096])
     cold if got != expected => return 2i32
 
     // Nested `par for` + `par reduce` deadlock-freedom (re-entrant fallback to sequential)
@@ -2919,7 +2919,7 @@ pub struct OutPair {
     pub hi: u16
 }
 
-pub extern "C" fn zc_decode_pair(const inp: u8[], mut out: OutPair) -> i32 {
+pub extern "C" fn zc_decode_pair(const inp: u8[], out: &OutPair) -> i32 {
     cold if inp.len < 4 => return -1i32
     out.lo = read_u16_be(inp, 0)
     out.hi = read_u16_be(inp, 2)

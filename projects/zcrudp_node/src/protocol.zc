@@ -64,8 +64,8 @@ pub const CRC8_LUT: u8[256] := comptime {
 
 // Static zero-cost compile-time interface for batched packet transports (ZERO vtable!)
 pub contract PacketTransport[T] {
-    fn send_burst(mut t: T, port: u16, const buf: u8[], pkt_len: u32, count: u32) -> u32 ! i32
-    fn recv_burst(mut t: T, mut buf: u8[], pkt_stride: u32, max_count: u32) -> u32 ! i32
+    fn send_burst(t: &T, port: u16, const buf: u8[], pkt_len: u32, count: u32) -> u32 ! i32
+    fn recv_burst(t: &T, buf: u8[], pkt_stride: u32, max_count: u32) -> u32 ! i32
 }
 
 // Transport #1: Real OS loopback UDP + Linux io_uring batched I/O
@@ -106,7 +106,7 @@ pub fn uring_transport_new(entries: u32, try_sqpoll: bool, timeout_ms: u32) -> U
 }
 
 pub fn send_burst(
-    mut t: UringTransport,
+    t: &UringTransport,
     port: u16,
     const buf: u8[],
     pkt_len: u32,
@@ -164,7 +164,7 @@ pub fn send_burst(
         if got == sent => stop
         off_b := i64(got) * i64(pkt_len)
         rem := sent - got
-        n := switch uring_recv_batch(ring, server, mut stage[off_b..stage_need], pkt_len, rem) {
+        n := switch uring_recv_batch(ring, server, stage[off_b..stage_need], pkt_len, rem) {
             Ok(v) => v
             Err(e) => {
                 _cl := uring_close(ring)
@@ -199,8 +199,8 @@ pub fn send_burst(
 }
 
 pub fn recv_burst(
-    mut t: UringTransport,
-    mut buf: u8[],
+    t: &UringTransport,
+    buf: u8[],
     pkt_stride: u32,
     max_count: u32,
 ) -> u32 ! i32 {
@@ -272,7 +272,7 @@ pub fn shm_umem_transport_new(
 }
 
 pub fn send_burst(
-    mut t: ShmUmemTransport,
+    t: &ShmUmemTransport,
     port: u16,
     const buf: u8[],
     pkt_len: u32,
@@ -297,7 +297,7 @@ pub fn send_burst(
 
     stage := [0u8; 1024]
     stage_need := i64(pkt_len) * i64(sent)
-    got := switch umem_recv_batch(ch, mut stage[0..stage_need], pkt_len, sent) {
+    got := switch umem_recv_batch(ch, stage[0..stage_need], pkt_len, sent) {
         Ok(n) => n
         Err(e) => {
             _cl := umem_close(ch)
@@ -326,8 +326,8 @@ pub fn send_burst(
 }
 
 pub fn recv_burst(
-    mut t: ShmUmemTransport,
-    mut buf: u8[],
+    t: &ShmUmemTransport,
+    buf: u8[],
     pkt_stride: u32,
     max_count: u32,
 ) -> u32 ! i32 {
@@ -381,7 +381,7 @@ pub fn mock_transport_new() -> MockTransport {
 }
 
 pub fn send_burst(
-    mut t: MockTransport,
+    t: &MockTransport,
     port: u16,
     const buf: u8[],
     pkt_len: u32,
@@ -409,8 +409,8 @@ pub fn send_burst(
 }
 
 pub fn recv_burst(
-    mut t: MockTransport,
-    mut buf: u8[],
+    t: &MockTransport,
+    buf: u8[],
     pkt_stride: u32,
     max_count: u32,
 ) -> u32 ! i32 {
@@ -440,10 +440,10 @@ pub fn recv_burst(
 
 // Contract-bounded generic burst transfer (monomorphized statically, zero vtable!)
 pub fn transfer_burst[T: PacketTransport](
-    mut link: T,
+    link: &T,
     dst_port: u16,
     const tx_buf: u8[],
-    mut rx_buf: u8[],
+    rx_buf: u8[],
     pkt_len: u32,
     count: u32,
 ) -> u32 ! i32 {
@@ -455,10 +455,10 @@ pub fn transfer_burst[T: PacketTransport](
 
 // Multi-transport contract-bounded relay (bridges any two PacketTransport implementations)
 pub fn relay_burst[A: PacketTransport, B: PacketTransport](
-    mut src: A,
-    mut dst: B,
+    src: &A,
+    dst: &B,
     dst_port: u16,
-    mut scratch: u8[],
+    scratch: u8[],
     pkt_len: u32,
     max_count: u32,
 ) -> u32 ! i32 {
@@ -479,7 +479,7 @@ pub fn crc8_digest(const data: u8[]) -> u8 {
 }
 
 // Pack NodeHdr into 10 big-endian network bytes
-pub fn node_pack_hdr(hdr: NodeHdr, mut wire: u8[]) -> u32 ! i32 {
+pub fn node_pack_hdr(hdr: NodeHdr, wire: u8[]) -> u32 ! i32 {
     cold if wire.len < i64(NODE_HDR_BYTES) => return Err(-22i32)
     write_u16_be(wire, 0, hdr.magic)
     write_u32_be(wire, 2, hdr.seq)
@@ -530,7 +530,7 @@ pub fn fec_encode_parity(
     const s0: u8[],
     const s1: u8[],
     const s2: u8[],
-    mut parity: u8[],
+    parity: u8[],
 ) -> i32 ! i32 {
     n := parity.len
     cold if s0.len < n or s1.len < n or s2.len < n => return Err(-22i32)
@@ -563,7 +563,7 @@ pub fn fec_recover_shard(
     const keep_b: u8[],
     keep_b_idx: u16,
     const parity: u8[],
-    mut out_shard: u8[],
+    out_shard: u8[],
 ) -> i32 ! i32 {
     n := out_shard.len
     cold if keep_a.len < n or keep_b.len < n or parity.len < n or n > 64 => return Err(-22i32)
@@ -577,11 +577,11 @@ pub fn fec_recover_shard(
 
     ca := zcrudp_cauchy_coeff(0u16, keep_a_idx)
     zcrudp_nibble_luts(ca, lo, hi)
-    zcrudp_fec_xor_simd32(mut tmp[0..n], keep_a[0..n], lo, hi)
+    zcrudp_fec_xor_simd32(tmp[0..n], keep_a[0..n], lo, hi)
 
     cb := zcrudp_cauchy_coeff(0u16, keep_b_idx)
     zcrudp_nibble_luts(cb, lo, hi)
-    zcrudp_fec_xor_simd32(mut tmp[0..n], keep_b[0..n], lo, hi)
+    zcrudp_fec_xor_simd32(tmp[0..n], keep_b[0..n], lo, hi)
 
     cl := zcrudp_cauchy_coeff(0u16, lost_idx)
     inv_cl := zcrudp_gf256_inv(cl)
@@ -596,7 +596,7 @@ pub fn fec_recover_shard(
 
 // Record a received packet into the SoA PeerMetrics table
 pub fn record_peer_rx(
-    mut peers: PeerMetrics[64],
+    peers: &PeerMetrics[64],
     peer_id: i64,
     bytes: u64,
     seq: u32,

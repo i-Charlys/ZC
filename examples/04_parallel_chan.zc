@@ -6,7 +6,7 @@ extern "C" {
 }
 
 fn main() -> i64 {
-    const ro_arr := vararray<i64>[10, 20, 30, 40]
+    const ro_arr := i64[..][10, 20, 30, 40]
     ch_i64 := pipe i64[8]
 
     // 1. Structured parallel with immutable shared dynamic array + scalar SPSC pipe i64[8].

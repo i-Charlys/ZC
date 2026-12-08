@@ -79,7 +79,7 @@ pub fn uring_send_batch_loopback(
 pub fn uring_recv_batch(
     u: IoUring,
     sock: UdpSocket,
-    mut flat_buf: u8[],
+    flat_buf: u8[],
     pkt_stride: u32,
     max_count: u32,
 ) -> u32 ! i32 {

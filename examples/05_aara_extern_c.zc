@@ -12,7 +12,7 @@ extern "C" {
 fn dc_weighted_sum(n: i64) -> i64 {
     cold if n <= 1 => return n
     half := n / 2
-    tmp := vararray<i64>[n, half]
+    tmp := i64[..][n, half]
     local_contrib := tmp[0] + tmp[1]
     left := dc_weighted_sum(half)
     right := dc_weighted_sum(n - half)
@@ -28,7 +28,7 @@ fn bounded_triangle_loop(n: i64) -> i64 {
     total := 0
     for j in 0..n {
         region {
-            pair := vararray<i64>[scratch[j], j]
+            pair := i64[..][scratch[j], j]
             total = total + pair[0] + pair[1]
         }
     }
@@ -39,13 +39,13 @@ fn main() -> i64 {
     dc_val := dc_weighted_sum(16)
     loop_val := bounded_triangle_loop(10)
 
-    nums := vararray<i64>[1, 2, 3, 4, 5]
+    nums := i64[..][1, 2, 3, 4, 5]
     sum_before := zc_ffi_sum_i64(as_ptr(nums), nums.len)
     zc_ffi_scale_i64(as_ptr(nums), nums.len, 3)
     sum_after := zc_ffi_sum_i64(as_ptr(nums), nums.len)
 
-    va := vararray<i32>[1i32, 2i32, 3i32, 4i32]
-    vb := vararray<i32>[10i32, 20i32, 30i32, 40i32]
+    va := i32[..][1i32, 2i32, 3i32, 4i32]
+    vb := i32[..][10i32, 20i32, 30i32, 40i32]
     dot_val := zc_ffi_dot_i32(as_ptr(va), as_ptr(vb), va.len)
 
     zc_ffi_print_i64("aara_dc_16", dc_val)

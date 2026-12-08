@@ -20,6 +20,7 @@ from zclang.ast import (
     Block,
     BlockYieldStmt,
     BreakStmt,
+    BytesLitExpr,
     CImportDecl,
     CSourceDecl,
     CallExpr,
@@ -311,6 +312,8 @@ def _ct_val_to_ast(
         return LitExpr(kind="float", value=lit_s, suffix=suf_f, span=span)
     if isinstance(v, str):
         return LitExpr(kind="str", value=v, suffix=None, span=span)
+    if isinstance(v, bytes):
+        return BytesLitExpr(value=v, span=span)
     if isinstance(v, list):
         elem_te: Optional[TypeExpr] = None
         if isinstance(expected_type, FixedArrayType):
@@ -872,6 +875,8 @@ class ComptimeEvaluator:
         if isinstance(expr, LitExpr):
             if expr.kind == "int":
                 return _CtVal(expr.value, expr.suffix)
+            if expr.kind == "byte":
+                return _CtVal(expr.value, "u8")
             if expr.kind == "float":
                 fv = float(str(expr.value).replace("_", ""))
                 return _CtVal(_round_ieee754(fv, expr.suffix), expr.suffix)
@@ -886,6 +891,9 @@ class ComptimeEvaluator:
                 message=f"unsupported literal kind `{expr.kind}` in comptime expression",
                 span=expr.span,
             )
+
+        if isinstance(expr, BytesLitExpr):
+            return _CtVal(expr.value, "bytes")
 
         if isinstance(expr, IdentExpr):
             val = self._lookup(expr.name)
@@ -913,7 +921,7 @@ class ComptimeEvaluator:
                     span=expr.span,
                 )
             tgt = self.eval_expr(expr.target)
-            if expr.field == "len" and isinstance(tgt.val, (list, str)):
+            if expr.field == "len" and isinstance(tgt.val, (list, str, bytes)):
                 return _CtVal(len(tgt.val), "i64")
             raise ZcError.single(
                 code="E2010",
@@ -1084,6 +1092,14 @@ class ComptimeEvaluator:
         if isinstance(expr, IndexExpr):
             arr = self.eval_expr(expr.target)
             idx = self._expect_int(self.eval_expr(expr.index), expr.index.span)
+            if isinstance(arr.val, bytes):
+                if idx < 0 or idx >= len(arr.val):
+                    raise ZcError.single(
+                        code="E2010",
+                        message=f"comptime byte string index {idx} out of bounds (len={len(arr.val)})",
+                        span=expr.span,
+                    )
+                return _CtVal(arr.val[idx], "u8")
             if not isinstance(arr.val, list):
                 raise ZcError.single(
                     code="E2010",
@@ -1533,6 +1549,9 @@ class _ComptimeLowerer:
         for p in fdef.params:
             self.ev.scopes[-1][p.name] = _CtVal(_NON_CONST_SENTINEL, None)
         try:
+            new_reqs = tuple(self._lower_expr(r) for r in fdef.requires)
+            self.ev.scopes[-1]["result"] = _CtVal(_NON_CONST_SENTINEL, None)
+            new_enss = tuple(self._lower_expr(e) for e in fdef.ensures)
             body = self._lower_block(fdef.body)
         finally:
             self.ev._pop_scope()
@@ -1548,6 +1567,8 @@ class _ComptimeLowerer:
             generic_params=fdef.generic_params,
             impl_target=fdef.impl_target,
             is_comptime=False,
+            requires=new_reqs,
+            ensures=new_enss,
         )
 
     def _lower_block(self, block: Block) -> Block:
@@ -1665,6 +1686,8 @@ class _ComptimeLowerer:
                         )
                     )
                 new_cond = self._lower_expr(stmt.cond)
+                new_invs = tuple(self._lower_expr(inv) for inv in stmt.invariants)
+                new_dec = self._lower_expr(stmt.decreases) if stmt.decreases is not None else None
                 new_body = self._lower_block(stmt.body)
             finally:
                 self.ev._pop_scope()
@@ -1675,6 +1698,9 @@ class _ComptimeLowerer:
                 label=stmt.label,
                 cond_inits=tuple(new_inits),
                 is_bare_decl_cond=stmt.is_bare_decl_cond,
+                attrs=stmt.attrs,
+                invariants=new_invs,
+                decreases=new_dec,
             )
         if isinstance(stmt, ForStmt):
             new_start = self._lower_expr(stmt.start)
@@ -1682,6 +1708,8 @@ class _ComptimeLowerer:
             self.ev._push_scope()
             self.ev.scopes[-1][stmt.var] = _CtVal(_NON_CONST_SENTINEL, None)
             try:
+                new_invs = tuple(self._lower_expr(inv) for inv in stmt.invariants)
+                new_dec = self._lower_expr(stmt.decreases) if stmt.decreases is not None else None
                 new_body = self._lower_block(stmt.body)
             finally:
                 self.ev._pop_scope()
@@ -1693,10 +1721,17 @@ class _ComptimeLowerer:
                 span=stmt.span,
                 label=stmt.label,
                 inclusive=stmt.inclusive,
+                attrs=stmt.attrs,
+                invariants=new_invs,
+                decreases=new_dec,
             )
         if isinstance(stmt, ParForStmt):
             new_start = self._lower_expr(stmt.start)
             new_end = self._lower_expr(stmt.end)
+            new_gidx = self._lower_expr(stmt.gpu_index) if stmt.gpu_index is not None else None
+            new_tile = self._lower_expr(stmt.tile) if stmt.tile is not None else None
+            new_halo = self._lower_expr(stmt.halo) if stmt.halo is not None else None
+            new_threads = self._lower_expr(stmt.threads) if stmt.threads is not None else None
             self.ev._push_scope()
             self.ev.scopes[-1][stmt.var] = _CtVal(_NON_CONST_SENTINEL, None)
             try:
@@ -1710,6 +1745,12 @@ class _ComptimeLowerer:
                 body=new_body,
                 span=stmt.span,
                 inclusive=stmt.inclusive,
+                attrs=stmt.attrs,
+                exec_space=stmt.exec_space,
+                gpu_index=new_gidx,
+                tile=new_tile,
+                halo=new_halo,
+                threads=new_threads,
             )
         if isinstance(stmt, ReturnStmt):
             return ReturnStmt(
@@ -1956,6 +1997,10 @@ class _ComptimeLowerer:
         if isinstance(expr, ParReduceExpr):
             new_s = self._lower_expr(expr.start)
             new_e = self._lower_expr(expr.end)
+            new_gidx = self._lower_expr(expr.gpu_index) if expr.gpu_index is not None else None
+            new_tile = self._lower_expr(expr.tile) if expr.tile is not None else None
+            new_halo = self._lower_expr(expr.halo) if expr.halo is not None else None
+            new_threads = self._lower_expr(expr.threads) if expr.threads is not None else None
             self.ev._push_scope()
             self.ev.scopes[-1][expr.var] = _CtVal(_NON_CONST_SENTINEL, None)
             try:
@@ -1970,6 +2015,11 @@ class _ComptimeLowerer:
                 body=new_b,
                 span=expr.span,
                 inclusive=expr.inclusive,
+                exec_space=expr.exec_space,
+                gpu_index=new_gidx,
+                tile=new_tile,
+                halo=new_halo,
+                threads=new_threads,
             )
         if isinstance(expr, ChanNewExpr):
             return ChanNewExpr(

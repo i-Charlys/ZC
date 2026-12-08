@@ -135,7 +135,7 @@ class Field(AstNode):
 
 @dataclass(frozen=True)
 class StructDef(TopItem):
-    """Struct declaration `[pub] [packed|extern|soa] struct Name[[T, ...]] { ... }`."""
+    """Struct declaration `[pub] [linear] [packed|extern|soa] struct Name[[T, ...]] { ... }`."""
 
     attrs: Tuple[Attr, ...]
     name: str
@@ -145,6 +145,7 @@ class StructDef(TopItem):
     layout: str = "auto"  # "auto" | "packed" | "extern" | "soa"
     cimport_header: Optional[str] = None
     generic_params: Tuple[GenericParam, ...] = ()
+    is_linear: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,6 +300,8 @@ class FnDef(TopItem):
     generic_params: Tuple[GenericParam, ...] = ()
     impl_target: Optional[str] = None
     is_comptime: bool = False
+    requires: Tuple[Expr, ...] = ()
+    ensures: Tuple[Expr, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -394,6 +397,14 @@ class PtrType(TypeExpr):
     elem: TypeExpr
     span: SourceSpan
     is_const: bool = False
+
+
+@dataclass(frozen=True)
+class RefType(TypeExpr):
+    """Single-level non-null mutable reference parameter type `&T`."""
+
+    elem: TypeExpr
+    span: SourceSpan
 
 
 @dataclass(frozen=True)
@@ -515,7 +526,7 @@ class ContinueStmt(Stmt):
 
 @dataclass(frozen=True)
 class WhileStmt(Stmt):
-    """`[label:] while [CondInit] Expr Block`."""
+    """`[Attr*] [label:] while [CondInit] Expr [invariant(Expr)*] [decreases(Expr)] Block`."""
 
     cond: Expr
     body: Block
@@ -523,11 +534,14 @@ class WhileStmt(Stmt):
     label: Optional[str] = None
     cond_inits: Tuple[CondInit, ...] = ()
     is_bare_decl_cond: bool = False
+    attrs: Tuple[Attr, ...] = ()
+    invariants: Tuple[Expr, ...] = ()
+    decreases: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
 class ForStmt(Stmt):
-    """`[label:] for Ident in Expr..Expr Block` or `Expr..=Expr Block`."""
+    """`[Attr*] [label:] for Ident in Expr..Expr [invariant(Expr)*] [decreases(Expr)] Block`."""
 
     var: str
     start: Expr
@@ -536,11 +550,14 @@ class ForStmt(Stmt):
     span: SourceSpan
     label: Optional[str] = None
     inclusive: bool = False
+    attrs: Tuple[Attr, ...] = ()
+    invariants: Tuple[Expr, ...] = ()
+    decreases: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
 class ParForStmt(Stmt):
-    """`par for Ident in Expr..Expr Block` (Farkas-certified race-free parallel loop)."""
+    """`[Attr*] par[(exec_space, tile=N, halo=H, threads=K)] for Ident in Expr..Expr Block`."""
 
     var: str
     start: Expr
@@ -548,6 +565,12 @@ class ParForStmt(Stmt):
     body: Block
     span: SourceSpan
     inclusive: bool = False
+    attrs: Tuple[Attr, ...] = ()
+    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpu_idx" | "gpus" | "all"
+    gpu_index: Optional[Expr] = None
+    tile: Optional[Expr] = None
+    halo: Optional[Expr] = None
+    threads: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
@@ -580,9 +603,9 @@ class WildcardPat(Pattern):
 
 @dataclass(frozen=True)
 class LitPat(Pattern):
-    """Literal pattern (`int` or `bool`)."""
+    """Literal pattern (`int`, `byte`, or `bool`)."""
 
-    kind: str  # "int" | "bool"
+    kind: str  # "int" | "byte" | "bool"
     value: Union[int, bool]
     suffix: Optional[str]
     span: SourceSpan
@@ -733,7 +756,7 @@ class ParallelExpr(Expr):
 
 @dataclass(frozen=True)
 class ParReduceExpr(Expr):
-    """`par reduce(op) Ident in Expr..Expr Block` (bit-exact associative monoid reduction)."""
+    """`par[(exec_space, ...)] reduce(op) Ident in Expr..Expr Block` (bit-exact associative monoid reduction)."""
 
     op: str  # "+" | "*" | "^" | "min" | "max"
     var: str
@@ -742,6 +765,11 @@ class ParReduceExpr(Expr):
     body: Block
     span: SourceSpan
     inclusive: bool = False
+    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpu_idx" | "gpus" | "all"
+    gpu_index: Optional[Expr] = None
+    tile: Optional[Expr] = None
+    halo: Optional[Expr] = None
+    threads: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
@@ -775,7 +803,7 @@ class BinExpr(Expr):
 
 @dataclass(frozen=True)
 class UnaryExpr(Expr):
-    """Unary operation `op operand` (`!`, `-`, or `~`)."""
+    """Unary operation `op operand` (`!`, `-`, `~`, or `&`)."""
 
     op: str
     operand: Expr
@@ -968,10 +996,18 @@ class TupleExpr(Expr):
 
 
 @dataclass(frozen=True)
-class LitExpr(Expr):
-    """Literal expression (`int`, `float`, `bool`, `str`, `unit`)."""
+class BytesLitExpr(Expr):
+    """Byte string literal `b"..."` (typed as `const u8[]`)."""
 
-    kind: str  # "int" | "float" | "bool" | "str" | "unit"
+    value: bytes
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class LitExpr(Expr):
+    """Literal expression (`int`, `byte`, `float`, `bool`, `str`, `unit`)."""
+
+    kind: str  # "int" | "byte" | "float" | "bool" | "str" | "unit"
     value: Union[int, bool, str, None]
     suffix: Optional[str]
     span: SourceSpan
@@ -1044,6 +1080,7 @@ __all__ = [
     "OptionType",
     "ResultType",
     "PtrType",
+    "RefType",
     "FnType",
     "TupleType",
     "Block",
@@ -1101,6 +1138,7 @@ __all__ = [
     "ChanNewExpr",
     "PathExpr",
     "TupleExpr",
+    "BytesLitExpr",
     "LitExpr",
     "IdentExpr",
 ]

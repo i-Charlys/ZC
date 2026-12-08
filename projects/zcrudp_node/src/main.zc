@@ -8,7 +8,7 @@ import "std/zcrudp"
 import "std/stream"
 import "std/io"
 
-fn fill_shard(mut dst: u8[], seed: u8) {
+fn fill_shard(dst: u8[], seed: u8) {
     for i in 0..dst.len {
         dst[i] = u8((i * 13 + i64(seed) * 7 + 5) & 0xFF)
     }
@@ -43,10 +43,10 @@ fn run_node() -> i32 ! i32 {
     s1 := [0u8; 64]
     s2 := [0u8; 64]
     sp := [0u8; 64]
-    fill_shard(mut s0[0..64], 1u8)
-    fill_shard(mut s1[0..64], 2u8)
-    fill_shard(mut s2[0..64], 3u8)
-    _fec_rc := fec_encode_parity(s0[0..64], s1[0..64], s2[0..64], mut sp[0..64])?
+    fill_shard(s0[0..64], 1u8)
+    fill_shard(s1[0..64], 2u8)
+    fill_shard(s2[0..64], 3u8)
+    _fec_rc := fec_encode_parity(s0[0..64], s1[0..64], s2[0..64], sp[0..64])?
 
     // Pack 4 framed NodeHdr packets into contiguous TX burst buffer (4 * 74 = 296 bytes)
     tx_buf := [0u8; 296]
@@ -63,7 +63,7 @@ fn run_node() -> i32 ! i32 {
             flags: flags,
             payload_len: u16(NODE_SHARD_BYTES),
         }
-        _hlen := node_pack_hdr(hdr, mut tx_buf[off..off + i64(NODE_HDR_BYTES)])?
+        _hlen := node_pack_hdr(hdr, tx_buf[off..off + i64(NODE_HDR_BYTES)])?
         p_off := off + i64(NODE_HDR_BYTES)
         for j in 0..64 {
             if k == 0 {
@@ -85,7 +85,7 @@ fn run_node() -> i32 ! i32 {
         umem_link,
         9000u16,
         tx_buf[0..296],
-        mut umem_rx_buf[0..296],
+        umem_rx_buf[0..296],
         NODE_PKT_BYTES,
         NODE_TOTAL_SHARDS,
     )?
@@ -106,7 +106,7 @@ fn run_node() -> i32 ! i32 {
         transport,
         9000u16,
         tx_buf[0..296],
-        mut rx_buf[0..296],
+        rx_buf[0..296],
         NODE_PKT_BYTES,
         NODE_TOTAL_SHARDS,
     )?
@@ -129,7 +129,7 @@ fn run_node() -> i32 ! i32 {
         if direct_got == direct_sent => stop
         off_b := i64(direct_got) * i64(NODE_PKT_BYTES)
         rem := direct_sent - direct_got
-        n := uring_recv_batch(ring, server, mut direct_rx[off_b..296], NODE_PKT_BYTES, rem)?
+        n := uring_recv_batch(ring, server, direct_rx[off_b..296], NODE_PKT_BYTES, rem)?
         direct_got = direct_got + n
     }
     in_flight_after := uring_in_flight(ring)
@@ -180,7 +180,7 @@ fn run_node() -> i32 ! i32 {
     rx_s2 := rx_buf[158..222]
     rx_sp := rx_buf[232..296]
     recovered_s1 := [0u8; 64]
-    _rec_rc := fec_recover_shard(1u16, rx_s0, 0u16, rx_s2, 2u16, rx_sp, mut recovered_s1[0..64])?
+    _rec_rc := fec_recover_shard(1u16, rx_s0, 0u16, rx_s2, 2u16, rx_sp, recovered_s1[0..64])?
     for i in 0..64 {
         cold if recovered_s1[i] != s1[i] {
             arena_release(arena)

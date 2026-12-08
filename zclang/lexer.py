@@ -17,6 +17,8 @@ class TokenKind(str, Enum):
     INT_LIT = "INT_LIT"
     FLOAT_LIT = "FLOAT_LIT"
     STR_LIT = "STR_LIT"
+    CHAR_LIT = "CHAR_LIT"
+    BYTES_LIT = "BYTES_LIT"
 
     # Reserved keywords (`SPEC.md` §3.1)
     KW_ENUM = "enum"
@@ -299,6 +301,7 @@ class Token:
     float_text: Optional[str] = None
     float_suffix: Optional[str] = None
     str_value: Optional[str] = None
+    bytes_value: Optional[bytes] = None
 
 
 def _is_ident_start(ch: str) -> bool:
@@ -691,24 +694,117 @@ class Lexer:
             hint="add a closing `\"`",
         )
 
+    def _lex_bytes_string(self) -> Token:
+        start_line, start_col, start_off = self.line, self.col, self.pos
+        self._advance()  # 'b'
+        self._advance()  # opening '"'
+        data = bytearray()
+        while self.pos < self.n:
+            ch = self._peek()
+            if ch == '"':
+                self._advance()
+                lexeme = self.source[start_off:self.pos]
+                span = self._make_span(start_line, start_col, start_off)
+                return Token(
+                    kind=TokenKind.BYTES_LIT,
+                    lexeme=lexeme,
+                    span=span,
+                    bytes_value=bytes(data),
+                )
+            if ch == "\n" or ch == "\r":
+                span = self._make_span(start_line, start_col, start_off)
+                raise ZcError.single(
+                    code="E1004",
+                    message="unterminated byte string literal",
+                    span=span,
+                    hint='close the byte string literal with `"` before the end of the line',
+                )
+            if ch == "\\":
+                esc_line, esc_col, esc_off = self.line, self.col, self.pos
+                self._advance()  # '\'
+                if self.pos >= self.n:
+                    span = self._make_span(start_line, start_col, start_off)
+                    raise ZcError.single(
+                        code="E1004",
+                        message="unterminated byte string literal",
+                        span=span,
+                    )
+                esc = self._advance()
+                if esc == "n":
+                    data.append(0x0A)
+                elif esc == "r":
+                    data.append(0x0D)
+                elif esc == "t":
+                    data.append(0x09)
+                elif esc == "\\":
+                    data.append(0x5C)
+                elif esc == '"':
+                    data.append(0x22)
+                elif esc == "'":
+                    data.append(0x27)
+                elif esc == "0":
+                    data.append(0x00)
+                elif esc == "x":
+                    h1 = self._peek(0)
+                    h2 = self._peek(1)
+                    if h1 not in _HEX_DIGITS or h2 not in _HEX_DIGITS:
+                        span = self._make_span(esc_line, esc_col, esc_off)
+                        raise ZcError.single(
+                            code="E1004",
+                            message="invalid `\\x` hex escape in byte string literal",
+                            span=span,
+                            hint="expected two hexadecimal digits after `\\x`",
+                        )
+                    self._advance()
+                    self._advance()
+                    data.append(int(h1 + h2, 16))
+                else:
+                    span = self._make_span(esc_line, esc_col, esc_off)
+                    raise ZcError.single(
+                        code="E1004",
+                        message=f"invalid escape sequence `\\{esc}` in byte string literal",
+                        span=span,
+                    )
+            else:
+                raw_ch = self._advance()
+                data.extend(raw_ch.encode("utf-8"))
+
+        span = self._make_span(start_line, start_col, start_off)
+        raise ZcError.single(
+            code="E1004",
+            message="unterminated byte string literal",
+            span=span,
+            hint='add a closing `"`',
+        )
+
     def _lex_char(self, has_byte_prefix: bool = False) -> Token:
         start_line, start_col, start_off = self.line, self.col, self.pos
         if has_byte_prefix:
             self._advance()  # 'b'
         self._advance()  # opening "'"
-        if self.pos >= self.n or self._peek() in ("\n", "\r", "'"):
+        if self.pos >= self.n or self._peek() in ("\n", "\r"):
             span = self._make_span(start_line, start_col, start_off)
             raise ZcError.single(
-                code="E1004",
-                message="empty or unterminated character literal",
+                code="E1001",
+                message="unterminated character literal",
                 span=span,
+                hint="close the character literal with `'`",
+            )
+        if self._peek() == "'":
+            self._advance()  # consume closing "'" for accurate span
+            span = self._make_span(start_line, start_col, start_off)
+            raise ZcError.single(
+                code="E1001",
+                message="empty character literal `''` is not allowed",
+                span=span,
+                hint="character literals must contain exactly one ASCII byte or escape sequence (e.g. `'A'`, `'\\n'`, `'\\x41'`)",
             )
         ch = self._advance()
         if ch == "\\":
-            if self.pos >= self.n:
+            if self.pos >= self.n or self._peek() in ("\n", "\r"):
                 span = self._make_span(start_line, start_col, start_off)
                 raise ZcError.single(
-                    code="E1004",
+                    code="E1001",
                     message="unterminated character literal",
                     span=span,
                 )
@@ -733,9 +829,10 @@ class Lexer:
                 if h1 not in _HEX_DIGITS or h2 not in _HEX_DIGITS:
                     span = self._make_span(start_line, start_col, start_off)
                     raise ZcError.single(
-                        code="E1004",
+                        code="E1001",
                         message="invalid `\\x` hex escape in character literal",
                         span=span,
+                        hint="expected two hexadecimal digits after `\\x` (e.g. `'\\x41'`)",
                     )
                 self._advance()
                 self._advance()
@@ -743,31 +840,45 @@ class Lexer:
             else:
                 span = self._make_span(start_line, start_col, start_off)
                 raise ZcError.single(
-                    code="E1004",
+                    code="E1001",
                     message=f"invalid escape sequence `\\{esc}` in character literal",
                     span=span,
+                    hint="valid escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\'`, `\\\"`, and `\\xNN`",
                 )
         else:
             val = ord(ch)
-            if val > 255:
+            if val > 127:
                 span = self._make_span(start_line, start_col, start_off)
                 raise ZcError.single(
-                    code="E1004",
-                    message="character literal must be a single ASCII/byte value (0..=255)",
+                    code="E1001",
+                    message=f"non-ASCII character {ch!r} in byte/character literal (code point U+{val:04X} > 0x7F)",
                     span=span,
+                    hint="character literals represent a single ASCII byte (`u8`); use a `\\xNN` hex escape for raw bytes 0x80..0xFF",
                 )
-        if self.pos >= self.n or self._peek() != "'":
+        if self.pos >= self.n or self._peek() in ("\n", "\r"):
             span = self._make_span(start_line, start_col, start_off)
             raise ZcError.single(
-                code="E1004",
+                code="E1001",
                 message="unterminated character literal (expected closing `'`)",
                 span=span,
+            )
+        if self._peek() != "'":
+            while self.pos < self.n and self._peek() not in ("'", "\n", "\r"):
+                self._advance()
+            if self.pos < self.n and self._peek() == "'":
+                self._advance()
+            span = self._make_span(start_line, start_col, start_off)
+            raise ZcError.single(
+                code="E1001",
+                message="multi-character literal is not allowed; character literals must contain exactly one byte",
+                span=span,
+                hint='use a byte string literal `b"..."` for multiple bytes',
             )
         self._advance()  # closing "'"
         lexeme = self.source[start_off:self.pos]
         span = self._make_span(start_line, start_col, start_off)
         return Token(
-            kind=TokenKind.INT_LIT,
+            kind=TokenKind.CHAR_LIT,
             lexeme=lexeme,
             span=span,
             int_value=val,
@@ -793,6 +904,9 @@ class Lexer:
                 return tokens
 
             ch = self._peek()
+            if ch == "b" and self._peek(1) == '"':
+                tokens.append(self._lex_bytes_string())
+                continue
             if ch == "b" and self._peek(1) == "'":
                 tokens.append(self._lex_char(has_byte_prefix=True))
                 continue

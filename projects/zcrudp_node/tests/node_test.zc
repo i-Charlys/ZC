@@ -17,7 +17,7 @@ fn test_packed_hdr_and_stream_framing() -> i32 {
         payload_len: 16u16,
     }
     pkt := [0u8; 26]
-    packed_rc := switch node_pack_hdr(hdr, mut pkt[0..10]) {
+    packed_rc := switch node_pack_hdr(hdr, pkt[0..10]) {
         Ok(n) => if n == NODE_HDR_BYTES { 0i32 } else { 2i32 }
         Err(_) => 3i32
     }
@@ -136,7 +136,7 @@ fn test_fec_cauchy_simd_recovery() -> i32 {
         s1[i] = u8((i * 11 + 41) & 0xFF)
         s2[i] = u8((i * 29 + 7) & 0xFF)
     }
-    enc_ok := switch fec_encode_parity(s0[0..64], s1[0..64], s2[0..64], mut sp[0..64]) {
+    enc_ok := switch fec_encode_parity(s0[0..64], s1[0..64], s2[0..64], sp[0..64]) {
         Ok(_) => true
         Err(_) => false
     }
@@ -144,7 +144,7 @@ fn test_fec_cauchy_simd_recovery() -> i32 {
 
     rec := [0u8; 64]
     // Recover erased shard 0
-    r0 := switch fec_recover_shard(0u16, s1[0..64], 1u16, s2[0..64], 2u16, sp[0..64], mut rec[0..64]) {
+    r0 := switch fec_recover_shard(0u16, s1[0..64], 1u16, s2[0..64], 2u16, sp[0..64], rec[0..64]) {
         Ok(_) => true
         Err(_) => false
     }
@@ -154,7 +154,7 @@ fn test_fec_cauchy_simd_recovery() -> i32 {
     }
 
     // Recover erased shard 1
-    r1 := switch fec_recover_shard(1u16, s0[0..64], 0u16, s2[0..64], 2u16, sp[0..64], mut rec[0..64]) {
+    r1 := switch fec_recover_shard(1u16, s0[0..64], 0u16, s2[0..64], 2u16, sp[0..64], rec[0..64]) {
         Ok(_) => true
         Err(_) => false
     }
@@ -164,7 +164,7 @@ fn test_fec_cauchy_simd_recovery() -> i32 {
     }
 
     // Recover erased shard 2
-    r2 := switch fec_recover_shard(2u16, s0[0..64], 0u16, s1[0..64], 1u16, sp[0..64], mut rec[0..64]) {
+    r2 := switch fec_recover_shard(2u16, s0[0..64], 0u16, s1[0..64], 1u16, sp[0..64], rec[0..64]) {
         Ok(_) => true
         Err(_) => false
     }
@@ -185,7 +185,7 @@ fn test_mock_transport_contract() -> i32 {
 
     // Transfer 2 rounds of 4 packets to exercise ring wrap-around (8 slots total)
     for round in 0..2 {
-        got := switch transfer_burst(mock, u16(5000 + round), tx[0..296], mut rx[0..296], NODE_PKT_BYTES, 4u32) {
+        got := switch transfer_burst(mock, u16(5000 + round), tx[0..296], rx[0..296], NODE_PKT_BYTES, 4u32) {
             Ok(n) => n
             Err(_) => return 50i32
         }
@@ -221,7 +221,7 @@ fn test_uring_transport_contract_and_relay() -> i32 {
             flags: NODE_FLAG_DATA,
             payload_len: u16(NODE_SHARD_BYTES),
         }
-        _h := switch node_pack_hdr(hdr, mut tx[off..off + i64(NODE_HDR_BYTES)]) {
+        _h := switch node_pack_hdr(hdr, tx[off..off + i64(NODE_HDR_BYTES)]) {
             Ok(n) => n
             Err(_) => return 64i32
         }
@@ -231,7 +231,7 @@ fn test_uring_transport_contract_and_relay() -> i32 {
     }
 
     // 1. Direct UringTransport through generic PacketTransport contract
-    got_direct := switch transfer_burst(uring_link, 9001u16, tx[0..296], mut rx[0..296], NODE_PKT_BYTES, 4u32) {
+    got_direct := switch transfer_burst(uring_link, 9001u16, tx[0..296], rx[0..296], NODE_PKT_BYTES, 4u32) {
         Ok(n) => n
         Err(_) => 0u32
     }
@@ -241,12 +241,12 @@ fn test_uring_transport_contract_and_relay() -> i32 {
         Ok(n) => n == 4u32
         Err(_) => false
     }
-    relayed := switch relay_burst(mock, uring_link, 9002u16, mut scratch[0..296], NODE_PKT_BYTES, 4u32) {
+    relayed := switch relay_burst(mock, uring_link, 9002u16, scratch[0..296], NODE_PKT_BYTES, 4u32) {
         Ok(n) => n
         Err(_) => 0u32
     }
     rx_relayed := [0u8; 296]
-    got_relayed := switch uring_link.recv_burst(mut rx_relayed[0..296], NODE_PKT_BYTES, 4u32) {
+    got_relayed := switch uring_link.recv_burst(rx_relayed[0..296], NODE_PKT_BYTES, 4u32) {
         Ok(n) => n
         Err(_) => 0u32
     }
@@ -272,7 +272,7 @@ fn test_shm_umem_transport_contract() -> i32 {
             flags: NODE_FLAG_DATA,
             payload_len: u16(NODE_SHARD_BYTES),
         }
-        _h := switch node_pack_hdr(hdr, mut tx[off..off + i64(NODE_HDR_BYTES)]) {
+        _h := switch node_pack_hdr(hdr, tx[off..off + i64(NODE_HDR_BYTES)]) {
             Ok(n) => n
             Err(_) => return 70i32
         }
@@ -281,7 +281,7 @@ fn test_shm_umem_transport_contract() -> i32 {
         }
     }
 
-    got := switch transfer_burst(umem_link, 9100u16, tx[0..296], mut rx[0..296], NODE_PKT_BYTES, 4u32) {
+    got := switch transfer_burst(umem_link, 9100u16, tx[0..296], rx[0..296], NODE_PKT_BYTES, 4u32) {
         Ok(n) => n
         Err(_) => return 71i32
     }

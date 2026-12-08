@@ -48,7 +48,7 @@ enum PacketKind {
     Control
 }
 
-fn push_slot(mut r: RingArq, seq: u32) {
+fn push_slot(r: &RingArq, seq: u32) {
     r.slots[r.head] = seq
     r.head = r.head +% 1u6
     r.count = r.count +| 1u32
@@ -58,7 +58,7 @@ fn read_slot(r: RingArq, idx: u6) -> u32 {
     r.slots[idx]
 }
 
-fn copy_bytes[const N: usize](mut dst: u8[N], const src: u8[N]) {
+fn copy_bytes[const N: usize](dst: &u8[N], const src: u8[N]) {
     for i in 0..N {
         dst[i] = src[i]
     }
@@ -98,7 +98,7 @@ fn dispatch_kind(k: i64) -> PacketKind {
     }
 }
 
-fn process_wire(wire: const u8[], mut ring: RingArq) -> u32 ! i32 {
+fn process_wire(wire: const u8[], ring: &RingArq) -> u32 ! i32 {
     hdr := parse_header(wire)?
     cold if not (hdr.version == 3u2) => return Err(-5)
     ring.push_slot(hdr.seq)

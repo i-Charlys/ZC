@@ -26,6 +26,7 @@ from zclang.ast import (
     PrimType,
     Program,
     PtrType,
+    RefType,
     ResultType,
     SliceType,
     StructDef,
@@ -461,6 +462,35 @@ class StructDefInfo:
     total_bits: int = 0
     is_pub: bool = False
     cimport_header: Optional[str] = None
+    is_linear: bool = False
+
+
+@dataclass(frozen=True)
+class WireStructInfo:
+    """Resolved `#[wire(...)]` zero-copy validator/encoder metadata for a `packed struct`."""
+
+    struct_name: str
+    magic: Optional[int] = None
+    version: Optional[int] = None
+    endian: str = "le"  # "le" | "be"
+    schema: Optional[str] = None  # None | "dag"
+    wire_size: int = 0
+    has_magic_field: bool = False
+    has_version_field: bool = False
+
+
+@dataclass(frozen=True)
+class GpuLoopMeta:
+    """Resolved Wall 2 GPU admissibility, footprint, and schedule metadata for `ParForStmt`/`ParReduceExpr`."""
+
+    exec_space: str
+    tile: int = 256
+    halo: int = 0
+    uses_f64: bool = False
+    arrays: Tuple[Tuple[str, Type, bool, bool, int, int], ...] = ()  # (name, elem_ty, is_write, is_read, halo_lo, halo_hi)
+    scalars: Tuple[Tuple[str, Type], ...] = ()
+    reduce_op: Optional[str] = None
+    reduce_ty: Optional[Type] = None
 
 
 @dataclass(frozen=True)
@@ -570,6 +600,8 @@ class TypedProgram:
     array_init_plans: Dict[int, ArrayInitPlan] = field(default_factory=dict)
     block_yield_targets: Dict[int, int] = field(default_factory=dict)
     block_has_yields: Set[int] = field(default_factory=set)
+    wire_structs: Dict[str, WireStructInfo] = field(default_factory=dict)
+    gpu_loops: Dict[int, GpuLoopMeta] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -648,6 +680,14 @@ class TypeCheckResult:
     @property
     def flags(self) -> Dict[str, FlagsDefInfo]:
         return self.typed_program.flags
+
+    @property
+    def wire_structs(self) -> Dict[str, WireStructInfo]:
+        return self.typed_program.wire_structs
+
+    @property
+    def gpu_loops(self) -> Dict[int, GpuLoopMeta]:
+        return self.typed_program.gpu_loops
 
     @property
     def flags_member_refs(self) -> Dict[int, Tuple[str, str, int]]:
@@ -751,27 +791,67 @@ def is_copyable_value(
         )
     if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
         sinfo = structs[ty.name]
+        if sinfo.is_linear:
+            return False
         return all(is_copyable_value(f.ty, enums, structs) for f in sinfo.fields)
+    return False
+
+
+def is_strict_linear_struct_type(
+    ty: Type,
+    structs: Optional[Mapping[str, StructDefInfo]] = None,
+    enums: Optional[Mapping[str, EnumDefInfo]] = None,
+) -> bool:
+    """Return True if `ty` is or transitively contains a `linear struct` (enforces `Mult.ONE`: no drop, no reuse)."""
+    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
+        sinfo = structs[ty.name]
+        if sinfo.is_linear:
+            return True
+        return any(is_strict_linear_struct_type(f.ty, structs, enums) for f in sinfo.fields)
+    if isinstance(ty, FixedArrayTy):
+        return is_strict_linear_struct_type(ty.elem, structs, enums)
+    if isinstance(ty, OptionTy):
+        return is_strict_linear_struct_type(ty.elem, structs, enums)
+    if isinstance(ty, ResultTy):
+        return is_strict_linear_struct_type(ty.ok, structs, enums) or is_strict_linear_struct_type(
+            ty.err, structs, enums
+        )
+    if isinstance(ty, TupleTy):
+        return any(is_strict_linear_struct_type(e, structs, enums) for e in ty.elems)
+    if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
+        einfo = enums[ty.name]
+        if einfo.is_flat_value:
+            return any(
+                is_strict_linear_struct_type(pt, structs, enums)
+                for v in einfo.variants
+                for pt in v.payload_types
+            )
     return False
 
 
 def is_linear_default(
     ty: Type,
     enums: Optional[Mapping[str, EnumDefInfo]] = None,
+    structs: Optional[Mapping[str, StructDefInfo]] = None,
 ) -> bool:
     """Return True if `ty` represents a resource type whose natural ownership is linear/non-copyable."""
     if isinstance(ty, (VarArrayTy, ChanTy)):
         return True
+    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
+        sinfo = structs[ty.name]
+        if sinfo.is_linear:
+            return True
+        return any(is_linear_default(f.ty, enums, structs) for f in sinfo.fields)
     if isinstance(ty, FixedArrayTy):
-        return is_linear_default(ty.elem, enums)
+        return is_linear_default(ty.elem, enums, structs)
     if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
         return enums[ty.name].is_recursive
     if isinstance(ty, OptionTy):
-        return is_linear_default(ty.elem, enums)
+        return is_linear_default(ty.elem, enums, structs)
     if isinstance(ty, ResultTy):
-        return is_linear_default(ty.ok, enums) or is_linear_default(ty.err, enums)
+        return is_linear_default(ty.ok, enums, structs) or is_linear_default(ty.err, enums, structs)
     if isinstance(ty, TupleTy):
-        return any(is_linear_default(e, enums) for e in ty.elems)
+        return any(is_linear_default(e, enums, structs) for e in ty.elems)
     return False
 
 
@@ -1154,6 +1234,7 @@ def resolve_type_expr(
     opaques: Optional[Mapping[str, object]] = None,
     flags: Optional[Mapping[str, object]] = None,
     allow_void: bool = False,
+    allow_ref: bool = False,
 ) -> Type:
     """Resolve an AST `TypeExpr` into a semantic `Type`, raising `ZcError(E2001)` if unknown."""
     if isinstance(texpr, PrimType):
@@ -1267,6 +1348,23 @@ def resolve_type_expr(
             texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=True
         )
         return PtrTy(elem, is_const=texpr.is_const)
+
+    if isinstance(texpr, RefType):
+        if isinstance(texpr.elem, RefType):
+            raise ZcError.single(
+                code="E2001",
+                message="nested reference type `&&T` is not allowed: references `&T` are single-level non-null parameter references",
+                span=texpr.span,
+            )
+        if not allow_ref:
+            raise ZcError.single(
+                code="E2001",
+                message="reference type `&T` is only allowed on function or contract parameters",
+                span=texpr.span,
+            )
+        return resolve_type_expr(
+            texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=False, allow_ref=False
+        )
 
     if isinstance(texpr, FnType):
         params = tuple(
@@ -1541,6 +1639,8 @@ __all__ = [
     "ArrayInitPlan",
     "StructFieldInfo",
     "StructDefInfo",
+    "WireStructInfo",
+    "GpuLoopMeta",
     "ConstDefInfo",
     "ParamInfo",
     "ExternFnInfo",
@@ -1563,6 +1663,7 @@ __all__ = [
     "is_unit_or_void",
     "is_scalar",
     "is_copyable_value",
+    "is_strict_linear_struct_type",
     "is_linear_default",
     "is_recursive_enum",
     "is_flat_value_enum",

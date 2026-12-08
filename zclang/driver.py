@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport, verify_aara_bounds
 from zclang.ast import ImportDecl, Program, TopItem
@@ -22,6 +23,12 @@ from zclang.comptime import (
     expand_imports_cimports_and_comptime,
     resolve_target_info,
 )
+from zclang.contract_verifier import (
+    ContractVerificationReport,
+    verify_contract_cert_bundle,
+    verify_contracts,
+)
+from zclang.loop_fusion import LoopFusionReport, analyze_loop_fusion
 from zclang.diag_explain import (
     format_explanation_ai,
     format_explanation_human,
@@ -109,10 +116,489 @@ def _run_strict_syntax_check(source: str, filename: str) -> None:
         raise ZcError(diags)
 
 
+def is_msvc_target(target: Optional[str]) -> bool:
+    """Return True if `target` triple targets Windows MSVC (e.g. `x86_64-windows-msvc`)."""
+    if not target or not target.strip():
+        return False
+    return "msvc" in target.strip().lower()
+
+
+def is_cl_compiler(cc_kind_or_path: str) -> bool:
+    """Return True if compiler kind/path uses MSVC `cl.exe` / `clang-cl` CLI syntax."""
+    raw = cc_kind_or_path.strip().lower()
+    if raw in ("cl", "clang-cl", "cl.exe", "clang-cl.exe"):
+        return True
+    stem = Path(cc_kind_or_path).stem.lower()
+    return stem in ("cl", "clang-cl")
+
+
+def is_msvc_coff_lib_mode(
+    output_path: Optional[str],
+    *,
+    target: Optional[str] = None,
+    cc_kind: str = "",
+) -> bool:
+    """Return True when `--emit-lib` should emit a native MSVC COFF `.lib` static library."""
+    if output_path is not None and str(output_path).strip():
+        suf = Path(output_path).suffix.lower()
+        if suf == ".lib":
+            return True
+        if suf in (".a", ".so", ".dylib", ".dll", ".o", ".obj"):
+            return False
+    return is_msvc_target(target) or is_cl_compiler(cc_kind)
+
+
+def normalize_zig_target(target: str) -> str:
+    """Normalize 4-part LLVM/Rust Windows triples (e.g. `x86_64-pc-windows-msvc`) to Zig 3-part triples."""
+    t = target.strip()
+    parts = t.split("-")
+    if len(parts) == 4 and parts[1].lower() in ("pc", "unknown") and parts[2].lower() == "windows":
+        return f"{parts[0]}-{parts[2]}-{parts[3]}"
+    return t
+
+
+def _version_sort_key(name: str) -> Tuple[Tuple[int, int, str], ...]:
+    """Exact integer-aware version key (zero floats) for sorting MSVC / Windows SDK version dirs."""
+    parts = name.split(".")
+    key: List[Tuple[int, int, str]] = []
+    for p in parts:
+        if p.isdigit():
+            key.append((1, int(p), ""))
+        else:
+            key.append((0, 0, p.lower()))
+    return tuple(key)
+
+
+def _split_env_path_list(raw: str) -> List[str]:
+    """Split a Windows (`;`) or POSIX (`:`) path list without breaking Windows drive letters (`C:\\...`)."""
+    s = raw.strip()
+    if not s:
+        return []
+    if ";" in s:
+        return [p.strip() for p in s.split(";") if p.strip()]
+    if os.pathsep == ":" and ":" in s and not re.match(r"^[A-Za-z]:[/\\]", s):
+        return [p.strip() for p in s.split(":") if p.strip()]
+    return [s]
+
+
+def _msvc_arch_subdir(target: Optional[str] = None) -> str:
+    """Return MSVC `lib/<arch>` subdirectory (`arm64`, `x86`, or `x64`)."""
+    t = (target or "").strip().lower()
+    if t.startswith(("aarch64", "arm64")):
+        return "arm64"
+    if t.startswith(("i386", "i586", "i686", "x86-")):
+        return "x86"
+    if not t:
+        mach = platform.machine().lower()
+        if mach in ("arm64", "aarch64"):
+            return "arm64"
+    return "x64"
+
+
+def _add_unique_dir(
+    dest: List[str],
+    seen: Set[str],
+    candidate: Path,
+    *,
+    case_insensitive: bool,
+) -> bool:
+    if not candidate.is_dir():
+        return False
+    norm = str(candidate)
+    key = norm.lower() if case_insensitive else norm
+    if key not in seen:
+        seen.add(key)
+        dest.append(norm)
+    return True
+
+
+def discover_msvc_sdk_dirs(
+    *,
+    target: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    platform_name: Optional[str] = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> Dict[str, Any]:
+    """Auto-discover MSVC & Windows SDK include/lib directories for Windows MSVC targets.
+
+    Checks in order:
+    1. `INCLUDE` and `LIB` environment variables
+    2. `VCToolsInstallDir` environment variable
+    3. `WindowsSdkDir` + `WindowsSDKVersion` environment variables
+    4. On Windows (`win32`), `vswhere.exe` (`%ProgramFiles(x86)%\\Microsoft Visual Studio\\Installer\\vswhere.exe`)
+       and default `Windows Kits\\10` installation paths.
+    """
+    cur_env = env if env is not None else os.environ
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    is_win = plat == "win32"
+    arch_sub = _msvc_arch_subdir(target)
+
+    include_dirs: List[str] = []
+    lib_dirs: List[str] = []
+    seen_inc: Set[str] = set()
+    seen_lib: Set[str] = set()
+    searched: List[str] = []
+
+    vc_tools_dir: Optional[str] = None
+    windows_sdk_dir: Optional[str] = None
+    windows_sdk_version: Optional[str] = None
+
+    # 1. `INCLUDE` / `LIB` environment variables (e.g. VS Developer Prompt)
+    searched.append("env:INCLUDE")
+    raw_include = cur_env.get("INCLUDE", "")
+    for entry in _split_env_path_list(raw_include):
+        p = Path(entry)
+        searched.append(str(p))
+        _add_unique_dir(include_dirs, seen_inc, p, case_insensitive=is_win)
+
+    searched.append("env:LIB")
+    raw_lib = cur_env.get("LIB", "")
+    for entry in _split_env_path_list(raw_lib):
+        p = Path(entry)
+        _add_unique_dir(lib_dirs, seen_lib, p, case_insensitive=is_win)
+
+    # 2. `VCToolsInstallDir`
+    searched.append("env:VCToolsInstallDir")
+    raw_vc = cur_env.get("VCToolsInstallDir", "").strip().rstrip("\\/")
+    if raw_vc:
+        vc_root = Path(raw_vc)
+        searched.append(str(vc_root))
+        if vc_root.is_dir():
+            vc_tools_dir = str(vc_root)
+            vc_inc = vc_root / "include"
+            searched.append(str(vc_inc))
+            _add_unique_dir(include_dirs, seen_inc, vc_inc, case_insensitive=is_win)
+            vc_lib = vc_root / "lib" / arch_sub
+            _add_unique_dir(lib_dirs, seen_lib, vc_lib, case_insensitive=is_win)
+
+    # 3. `WindowsSdkDir` + `WindowsSDKVersion`
+    searched.append("env:WindowsSdkDir")
+    raw_sdk = cur_env.get("WindowsSdkDir", "").strip().rstrip("\\/")
+    raw_sdk_ver = cur_env.get("WindowsSDKVersion", "").strip().rstrip("\\/")
+    if raw_sdk:
+        sdk_root = Path(raw_sdk)
+        searched.append(str(sdk_root))
+        if sdk_root.is_dir():
+            windows_sdk_dir = str(sdk_root)
+            inc_base = sdk_root / "Include"
+            ver = raw_sdk_ver
+            if not ver and inc_base.is_dir():
+                vers = [d.name for d in inc_base.iterdir() if d.is_dir()]
+                if vers:
+                    vers.sort(key=_version_sort_key, reverse=True)
+                    ver = vers[0]
+            if ver:
+                windows_sdk_version = ver
+                for sub in ("ucrt", "um", "shared"):
+                    cand_inc = inc_base / ver / sub
+                    searched.append(str(cand_inc))
+                    _add_unique_dir(include_dirs, seen_inc, cand_inc, case_insensitive=is_win)
+                lib_base = sdk_root / "Lib" / ver
+                for sub in ("ucrt", "um"):
+                    cand_lib = lib_base / sub / arch_sub
+                    _add_unique_dir(lib_dirs, seen_lib, cand_lib, case_insensitive=is_win)
+
+    # 4. On Windows, optionally query `vswhere.exe` & default `Windows Kits\10`
+    if is_win:
+        pf86 = (
+            cur_env.get("ProgramFiles(x86)")
+            or cur_env.get("PROGRAMFILES(X86)")
+            or r"C:\Program Files (x86)"
+        )
+        pf64 = cur_env.get("ProgramFiles") or cur_env.get("PROGRAMFILES") or ""
+        vswhere_candidates: List[Path] = [
+            Path(pf86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+        ]
+        if pf64:
+            vswhere_candidates.append(
+                Path(pf64) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+            )
+        which_vswhere = shutil.which("vswhere.exe") or shutil.which("vswhere")
+        if which_vswhere:
+            vswhere_candidates.append(Path(which_vswhere))
+
+        if vc_tools_dir is None:
+            for vsw in vswhere_candidates:
+                searched.append(str(vsw))
+                if not vsw.is_file():
+                    continue
+                try:
+                    proc = runner(
+                        [str(vsw), "-latest", "-products", "*", "-property", "installationPath"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
+                    vs_root = Path(proc.stdout.strip().splitlines()[0].strip())
+                    msvc_base = vs_root / "VC" / "Tools" / "MSVC"
+                    searched.append(str(msvc_base))
+                    if msvc_base.is_dir():
+                        vc_vers = [d for d in msvc_base.iterdir() if d.is_dir()]
+                        vc_vers.sort(key=lambda d: _version_sort_key(d.name), reverse=True)
+                        for vc_cand in vc_vers:
+                            vc_inc = vc_cand / "include"
+                            if vc_inc.is_dir():
+                                vc_tools_dir = str(vc_cand)
+                                _add_unique_dir(include_dirs, seen_inc, vc_inc, case_insensitive=True)
+                                _add_unique_dir(
+                                    lib_dirs, seen_lib, vc_cand / "lib" / arch_sub, case_insensitive=True
+                                )
+                                break
+                if vc_tools_dir is not None:
+                    break
+
+        if windows_sdk_dir is None:
+            kits_root = Path(pf86) / "Windows Kits" / "10"
+            searched.append(str(kits_root))
+            inc_base = kits_root / "Include"
+            if inc_base.is_dir():
+                vers = [d.name for d in inc_base.iterdir() if d.is_dir()]
+                if vers:
+                    vers.sort(key=_version_sort_key, reverse=True)
+                    ver = vers[0]
+                    windows_sdk_dir = str(kits_root)
+                    windows_sdk_version = ver
+                    for sub in ("ucrt", "um", "shared"):
+                        cand_inc = inc_base / ver / sub
+                        searched.append(str(cand_inc))
+                        _add_unique_dir(include_dirs, seen_inc, cand_inc, case_insensitive=True)
+                    lib_base = kits_root / "Lib" / ver
+                    for sub in ("ucrt", "um"):
+                        _add_unique_dir(
+                            lib_dirs, seen_lib, lib_base / sub / arch_sub, case_insensitive=True
+                        )
+
+    return {
+        "include_dirs": include_dirs,
+        "lib_dirs": lib_dirs,
+        "vc_tools_dir": vc_tools_dir,
+        "windows_sdk_dir": windows_sdk_dir,
+        "windows_sdk_version": windows_sdk_version,
+        "searched": searched,
+    }
+
+
+def _find_vc_lib_exe(vc_tools_dir: Optional[str], *, target: Optional[str] = None) -> Optional[str]:
+    """Locate `lib.exe` inside a `VCToolsInstallDir` tree (`bin/Hostx64/x64/lib.exe`, etc.)."""
+    if not vc_tools_dir:
+        return None
+    bin_root = Path(vc_tools_dir) / "bin"
+    if not bin_root.is_dir():
+        return None
+    tgt_arch = _msvc_arch_subdir(target)
+    mach = platform.machine().lower()
+    host_order = (
+        ("Hostarm64", "Hostx64", "Hostx86")
+        if mach in ("arm64", "aarch64")
+        else ("Hostx64", "Hostarm64", "Hostx86")
+    )
+    tgt_order = [tgt_arch] + [a for a in ("x64", "arm64", "x86") if a != tgt_arch]
+    for h_dir in host_order:
+        for t_dir in tgt_order:
+            cand = bin_root / h_dir / t_dir / "lib.exe"
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
+def detect_msvc_archiver(
+    *,
+    compiler: str = "",
+    target: Optional[str] = None,
+    resolve_in_path: bool = True,
+    env: Optional[Mapping[str, str]] = None,
+    platform_name: Optional[str] = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> Tuple[str, List[str]]:
+    """Auto-discover MSVC COFF `.lib` archiver in priority order:
+    `lib.exe` (PATH / `VCToolsInstallDir` / `vswhere.exe`) -> `llvm-lib` -> `zig lib`.
+
+    Returns `(archiver_kind, archiver_prefix)` where `archiver_kind` is `"lib"`, `"llvm-lib"`, or `"zig-lib"`.
+    """
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    is_win = plat == "win32"
+
+    # 1. `lib.exe` on PATH (and bare `lib` on Windows)
+    lib_path = shutil.which("lib.exe") or (shutil.which("lib") if is_win else None)
+    if lib_path is not None:
+        return "lib", [lib_path]
+
+    # 1b. `lib.exe` via `VCToolsInstallDir` or `vswhere.exe`
+    sdk_info = discover_msvc_sdk_dirs(
+        target=target, env=env, platform_name=platform_name, runner=runner
+    )
+    vc_lib_exe = _find_vc_lib_exe(sdk_info.get("vc_tools_dir"), target=target)
+    if vc_lib_exe is not None:
+        return "lib", [vc_lib_exe]
+
+    # 2. `llvm-lib` / `llvm-lib.exe` on PATH
+    llvm_lib = shutil.which("llvm-lib") or shutil.which("llvm-lib.exe")
+    if llvm_lib is not None:
+        return "llvm-lib", [llvm_lib]
+
+    # 3. `zig lib` (if `zig` is available and supports `lib`)
+    zig_bin = shutil.which("zig")
+    if zig_bin is None and compiler and Path(compiler).stem.lower() == "zig" and Path(compiler).exists():
+        zig_bin = compiler
+    if zig_bin is not None:
+        if not resolve_in_path:
+            return "zig-lib", [zig_bin, "lib"]
+        try:
+            probe = runner(
+                [zig_bin, "lib", "--help"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            combined = f"{probe.stdout or ''}\n{probe.stderr or ''}".lower()
+            if probe.returncode == 0 or ("/out" in combined and "unknown" not in combined):
+                return "zig-lib", [zig_bin, "lib"]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not resolve_in_path:
+        cc_stem = Path(compiler).stem.lower() if compiler else ""
+        if cc_stem == "cl":
+            return "lib", ["lib.exe"]
+        if cc_stem in ("clang", "clang-cl"):
+            return "llvm-lib", ["llvm-lib"]
+        if cc_stem == "zig":
+            return "zig-lib", ["zig", "lib"]
+        return "lib", ["lib.exe"]
+
+    raise ZcError.single(
+        code="E6002",
+        kind="missing_msvc_archiver",
+        message="no MSVC COFF `.lib` archiver (`lib.exe`, `llvm-lib`, or `zig lib`) found",
+        hint=(
+            "Install Visual Studio Build Tools (`lib.exe`) or LLVM (`llvm-lib`), "
+            "or run from a Visual Studio Developer Command Prompt, "
+            "or target `--target x86_64-windows-gnu` with `.a` static library output."
+        ),
+        facts={
+            "target": target or "windows-msvc",
+            "searched": list(sdk_info.get("searched", ())),
+        },
+        exit_code=EXIT_C11_BACKEND,
+    )
+
+
+def build_msvc_archive_command(
+    archiver_kind: str,
+    archiver_prefix: Sequence[str],
+    output_lib: str,
+    obj_files: Sequence[str],
+) -> List[str]:
+    """Build exact MSVC COFF static library archive invocation (`lib.exe`, `llvm-lib`, or `zig lib`)."""
+    cmd: List[str] = list(archiver_prefix)
+    if archiver_kind == "lib":
+        cmd.append("/NOLOGO")
+    cmd.append(f"/OUT:{output_lib}")
+    cmd.extend(str(o) for o in obj_files)
+    return cmd
+
+
+def detect_posix_archiver_argv(
+    compiler: str,
+    *,
+    flto: bool = False,
+    resolve_in_path: bool = True,
+) -> List[str]:
+    """Detect POSIX/MinGW `.a` archiver argv (`ar`, `gcc-ar`, `llvm-ar`, or `zig ar`)."""
+    cc_stem = Path(compiler).stem.lower() if compiler else ""
+    if not resolve_in_path:
+        if cc_stem == "zig":
+            zig_found = shutil.which("zig")
+            return [zig_found, "ar"] if zig_found else ["zig", "ar"]
+        if flto:
+            if "clang" in cc_stem:
+                return ["llvm-ar"]
+            if "gcc" in cc_stem or cc_stem == "cc":
+                return ["gcc-ar"]
+        return ["ar"]
+
+    try:
+        return [detect_archiver(compiler, flto=flto)]
+    except ZcError:
+        if cc_stem == "zig":
+            zig_bin = shutil.which("zig") or (compiler if Path(compiler).exists() else None)
+            if zig_bin is not None:
+                return [zig_bin, "ar"]
+        raise
+
+
+def build_cc_compile_obj_command(
+    cc_kind: str,
+    cc_prefix: Sequence[str],
+    compile_flags: Sequence[str],
+    c_input: str,
+    obj_output: str,
+) -> List[str]:
+    """Build single-file compile-to-object command for GCC/Clang/Zig/CompCert or `cl`/`clang-cl`."""
+    if is_cl_compiler(cc_kind):
+        return [*cc_prefix, *compile_flags, "/c", str(c_input), f"/Fo{obj_output}"]
+    return [*cc_prefix, *compile_flags, "-c", str(c_input), "-o", str(obj_output)]
+
+
+def _raise_backend_compile_error(
+    compiler_label: str,
+    cc_kind: str,
+    returncode: int,
+    err_msg: str,
+    *,
+    target: Optional[str] = None,
+    context_file: Optional[str] = None,
+    sdk_info: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Raise structured backend error, upgrading `zig cc` `LibCStdLibHeaderNotFound` into `E6002`."""
+    if (
+        cc_kind == "zig"
+        and "LibCStdLibHeaderNotFound" in err_msg
+    ):
+        info = sdk_info if sdk_info is not None else discover_msvc_sdk_dirs(target=target)
+        tgt_label = target or "windows-msvc"
+        raise ZcError.single(
+            code="E6002",
+            kind="missing_msvc_sdk",
+            message=(
+                f"`zig cc` targeting `{tgt_label}` failed with `LibCStdLibHeaderNotFound`: "
+                "Windows SDK / MSVC C runtime headers were not found"
+            ),
+            hint=(
+                "Install Visual Studio Build Tools + Windows SDK and run from a Visual Studio Developer "
+                "Command Prompt (or set `INCLUDE`, `VCToolsInstallDir`, and `WindowsSdkDir`), "
+                "or compile with `--cc clang` / `--cc cl` with MSVC SDK installed, "
+                "or use `--target x86_64-windows-gnu` for zero-SDK MinGW cross-compilation."
+            ),
+            facts={
+                "compiler": compiler_label,
+                "target": tgt_label,
+                "zig_error": "LibCStdLibHeaderNotFound",
+                "discovered_include_dirs": list(info.get("include_dirs", ())),
+                "searched_paths": list(info.get("searched", ())),
+                "vc_tools_dir": info.get("vc_tools_dir"),
+                "windows_sdk_dir": info.get("windows_sdk_dir"),
+            },
+            exit_code=EXIT_C11_BACKEND,
+        )
+    on_suffix = f" on `{context_file}`" if context_file else ""
+    raise ZcError.single(
+        code="E6003",
+        message=f"C11 backend `{compiler_label}` failed{on_suffix} (rc={returncode}):\n{err_msg}",
+        exit_code=EXIT_C11_BACKEND,
+    )
+
+
 def detect_c_compiler(preference: str = "auto") -> str:
-    """Detect available C11 backend compiler (`gcc`, `clang`, `zig`, or `ccomp`)."""
+    """Detect available C11 backend compiler (`gcc`, `clang`, `clang-cl`, `cl`, `zig`, or `ccomp`)."""
     pref = " ".join(preference.strip().split())
-    if pref == "gcc":
+    pref_low = pref.lower()
+    if pref_low.endswith(".exe"):
+        pref_low = pref_low[:-4]
+    if pref_low == "gcc":
         path = shutil.which("gcc")
         if path is None:
             raise ZcError.single(
@@ -120,7 +606,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
                 message="requested C11 compiler `gcc` not found in PATH",
             )
         return path
-    if pref == "clang":
+    if pref_low == "clang":
         path = shutil.which("clang")
         if path is None:
             raise ZcError.single(
@@ -128,7 +614,23 @@ def detect_c_compiler(preference: str = "auto") -> str:
                 message="requested C11 compiler `clang` not found in PATH",
             )
         return path
-    if pref in ("zig", "zig cc"):
+    if pref_low == "clang-cl":
+        path = shutil.which("clang-cl") or shutil.which("clang-cl.exe")
+        if path is None:
+            raise ZcError.single(
+                code="E6002",
+                message="requested MSVC-compatible compiler `clang-cl` not found in PATH",
+            )
+        return path
+    if pref_low == "cl":
+        path = shutil.which("cl") or shutil.which("cl.exe")
+        if path is None:
+            raise ZcError.single(
+                code="E6002",
+                message="requested MSVC compiler `cl` (`cl.exe`) not found in PATH",
+            )
+        return path
+    if pref_low in ("zig", "zig cc"):
         path = shutil.which("zig")
         if path is None:
             raise ZcError.single(
@@ -136,7 +638,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
                 message="requested C11 compiler `zig` (`zig cc`) not found in PATH",
             )
         return path
-    if pref == "ccomp":
+    if pref_low == "ccomp":
         path = shutil.which("ccomp")
         if path is None:
             raise ZcError.single(
@@ -144,13 +646,13 @@ def detect_c_compiler(preference: str = "auto") -> str:
                 message="requested CompCert compiler `ccomp` not found in PATH",
             )
         return path
-    for cand in ("gcc", "clang", "cc"):
+    for cand in ("gcc", "clang", "cc", "clang-cl", "cl"):
         path = shutil.which(cand)
         if path is not None:
             return path
     raise ZcError.single(
         code="E6002",
-        message="no C11 compiler (`gcc`, `clang`, or `cc`) found in PATH",
+        message="no C11 compiler (`gcc`, `clang`, `cc`, `clang-cl`, or `cl`) found in PATH",
     )
 
 
@@ -161,8 +663,11 @@ def resolve_cc_kind_and_prefix(
     target: Optional[str] = None,
     resolve_in_path: bool = True,
 ) -> Tuple[str, List[str], str]:
-    """Resolve `(cc_kind, cc_argv_prefix, effective_backend)` for `gcc`, `clang`, `zig cc`, or `ccomp`."""
+    """Resolve `(cc_kind, cc_argv_prefix, effective_backend)` for `gcc`, `clang`, `clang-cl`, `cl`, `zig cc`, or `ccomp`."""
     cc_norm = " ".join(cc.strip().split())
+    cc_low = cc_norm.lower()
+    if cc_low in ("cl.exe", "clang-cl.exe"):
+        cc_low = cc_low[:-4]
     backend_norm = backend.strip().lower()
     eff_target = target.strip() if target is not None and target.strip() else None
     if backend_norm not in ("auto", "c11", "compcert"):
@@ -171,15 +676,18 @@ def resolve_cc_kind_and_prefix(
             message=f"unknown `--backend` value `{backend}` (expected `auto`, `c11`, or `compcert`)",
             exit_code=EXIT_CLI_IO,
         )
-    if cc_norm not in ("auto", "gcc", "clang", "zig", "zig cc", "ccomp"):
+    if cc_low not in ("auto", "gcc", "clang", "clang-cl", "cl", "zig", "zig cc", "ccomp"):
         raise ZcError.single(
             code="E0001",
-            message=f"unknown `--cc` compiler `{cc}` (expected `auto`, `gcc`, `clang`, `zig`, `zig cc`, or `ccomp`)",
+            message=(
+                f"unknown `--cc` compiler `{cc}` "
+                "(expected `auto`, `gcc`, `clang`, `clang-cl`, `cl`, `zig`, `zig cc`, or `ccomp`)"
+            ),
             exit_code=EXIT_CLI_IO,
         )
 
-    if backend_norm == "compcert" or cc_norm == "ccomp":
-        if backend_norm == "compcert" and cc_norm not in ("auto", "ccomp"):
+    if backend_norm == "compcert" or cc_low == "ccomp":
+        if backend_norm == "compcert" and cc_low not in ("auto", "ccomp"):
             raise ZcError.single(
                 code="E0001",
                 message=f"`--backend compcert` cannot be combined with `--cc {cc}` (use `--cc ccomp` or `--cc auto`)",
@@ -190,19 +698,27 @@ def resolve_cc_kind_and_prefix(
             return "ccomp", [ccomp_path], "compcert"
         return "ccomp", ["ccomp"], "compcert"
 
-    if cc_norm in ("zig", "zig cc"):
+    if cc_low in ("zig", "zig cc"):
         if resolve_in_path:
             zig_path = detect_c_compiler("zig")
             return "zig", [zig_path, "cc"], "c11"
         return "zig", ["zig", "cc"], "c11"
 
-    if cc_norm == "gcc":
+    if cc_low == "gcc":
         gcc_bin = detect_c_compiler("gcc") if resolve_in_path else "gcc"
         return "gcc", [gcc_bin], "c11"
 
-    if cc_norm == "clang":
+    if cc_low == "clang":
         clang_bin = detect_c_compiler("clang") if resolve_in_path else "clang"
         return "clang", [clang_bin], "c11"
+
+    if cc_low == "clang-cl":
+        clang_cl_bin = detect_c_compiler("clang-cl") if resolve_in_path else "clang-cl"
+        return "clang-cl", [clang_cl_bin], "c11"
+
+    if cc_low == "cl":
+        cl_bin = detect_c_compiler("cl") if resolve_in_path else "cl.exe"
+        return "cl", [cl_bin], "c11"
 
     # Smart `--cc auto`: for cross-compilation (`--target`), auto-prefer `zig cc` if `zig` is on PATH, else `clang`.
     if eff_target is not None:
@@ -212,6 +728,13 @@ def resolve_cc_kind_and_prefix(
         clang_path = shutil.which("clang")
         if clang_path is not None:
             return "clang", ([clang_path] if resolve_in_path else ["clang"]), "c11"
+        if is_msvc_target(eff_target):
+            clang_cl_path = shutil.which("clang-cl") or shutil.which("clang-cl.exe")
+            if clang_cl_path is not None:
+                return "clang-cl", ([clang_cl_path] if resolve_in_path else ["clang-cl"]), "c11"
+            cl_path = shutil.which("cl") or shutil.which("cl.exe")
+            if cl_path is not None:
+                return "cl", ([cl_path] if resolve_in_path else ["cl.exe"]), "c11"
         if resolve_in_path:
             raise ZcError.single(
                 code="E6002",
@@ -231,9 +754,13 @@ def resolve_cc_kind_and_prefix(
         zig_path = shutil.which("zig")
         if zig_path is not None:
             return "zig", [zig_path, "cc"], "c11"
+        for msvc_cand in ("clang-cl", "cl"):
+            msvc_bin = shutil.which(msvc_cand) or shutil.which(f"{msvc_cand}.exe")
+            if msvc_bin is not None:
+                return msvc_cand, [msvc_bin], "c11"
         raise ZcError.single(
             code="E6002",
-            message="no C11 compiler (`gcc`, `clang`, `cc`, or `zig`) found in PATH",
+            message="no C11 compiler (`gcc`, `clang`, `cc`, `zig`, `clang-cl`, or `cl`) found in PATH",
         )
     return "gcc", ["gcc"], "c11"
 
@@ -410,19 +937,29 @@ def build_linker_tail_args(
 
     tail.extend(shared_libs)
 
-    seen_ld: Set[str] = set()
+    deduped_libs = dedupe_link_libs_last(libs)
+    if cc_stem in ("cl", "clang-cl"):
+        for lb in deduped_libs:
+            tail.append(lb if lb.lower().endswith(".lib") else f"{lb}.lib")
+        seen_ld: Set[str] = set()
+        libpath_args: List[str] = []
+        for ld in lib_dirs:
+            if ld not in seen_ld:
+                seen_ld.add(ld)
+                libpath_args.append(f"/LIBPATH:{ld}")
+        if libpath_args:
+            tail.append("/link")
+            tail.extend(libpath_args)
+        return tail
+
+    seen_ld = set()
     for ld in lib_dirs:
         if ld not in seen_ld:
             seen_ld.add(ld)
             tail.extend(["-L", ld])
 
-    deduped_libs = dedupe_link_libs_last(libs)
-    if cc_stem in ("cl", "clang-cl"):
-        for lb in deduped_libs:
-            tail.append(lb if lb.lower().endswith(".lib") else f"{lb}.lib")
-    else:
-        for lb in deduped_libs:
-            tail.append(f"-l{lb}")
+    for lb in deduped_libs:
+        tail.append(f"-l{lb}")
     return tail
 
 
@@ -743,8 +1280,9 @@ def build_cc_compile_flags(
     defines: Sequence[str] = (),
     csrc_dir: Optional[Path] = None,
     resolve_in_path: bool = True,
+    msvc_sdk_dirs: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, List[str], str, List[str]]:
-    """Build `(cc_kind, cc_prefix, eff_backend, compile_flags)` for GCC, Clang, `zig cc`, or CompCert (`ccomp`)."""
+    """Build `(cc_kind, cc_prefix, eff_backend, compile_flags)` for GCC, Clang, `clang-cl`, `cl`, `zig cc`, or CompCert."""
     cc_kind, cc_prefix, eff_backend = resolve_cc_kind_and_prefix(
         cc, backend=backend, target=target, resolve_in_path=resolve_in_path
     )
@@ -783,13 +1321,17 @@ def build_cc_compile_flags(
             flags.append("-g")
         if simd == "scalar":
             flags.append("-DZC_RT_FORCE_SCALAR_SIMD")
-    else:
+        for inc in include_dirs:
+            flags.extend(["-I", str(inc)])
+        for d_flag in defines:
+            flags.append(f"-D{d_flag}")
+        return cc_kind, cc_prefix, eff_backend, flags
+
+    if is_cl_compiler(cc_kind):
         if eff_target is not None:
-            if cc_kind == "zig":
-                flags.extend(["-target", eff_target])
-            elif cc_kind == "clang":
+            if cc_kind == "clang-cl":
                 flags.append(f"--target={eff_target}")
-            else:
+            elif not is_msvc_target(eff_target):
                 raise ZcError.single(
                     code="E0001",
                     message=(
@@ -798,42 +1340,119 @@ def build_cc_compile_flags(
                     ),
                     exit_code=EXIT_CLI_IO,
                 )
+        cl_opt_map = {"O0": "/Od", "O1": "/O1", "O2": "/O2", "O3": "/O2"}
+        cl_opt = cl_opt_map.get(opt, "/O2")
         flags.extend(
             [
-                "-std=c11",
-                f"-{opt}",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-UNDEBUG",
-                f"-I{eff_csrc}",
+                "/nologo",
+                "/std:c11",
+                cl_opt,
+                "/UNDEBUG",
+                f"/I{eff_csrc}",
             ]
         )
         if debug_lines:
-            flags.append("-g")
+            flags.append("/Zi")
         if flto:
-            flags.append("-flto")
+            flags.append("/GL")
         if fast_math:
-            flags.extend(["-ffast-math", "-fno-math-errno"])
+            flags.append("/fp:fast")
+        if simd == "scalar":
+            flags.append("/DZC_RT_FORCE_SCALAR_SIMD")
+        elif simd == "avx2":
+            flags.append("/arch:AVX2")
+        elif simd == "avx512":
+            flags.append("/arch:AVX512")
         for cf in extra_cflags:
             cf_s = str(cf).strip()
-            if not cf_s or any(ch.isspace() for ch in cf_s) or not cf_s.startswith("-"):
+            if not cf_s or any(ch.isspace() for ch in cf_s) or not (cf_s.startswith("-") or cf_s.startswith("/")):
                 raise ZcError.single(
                     code="E0001",
-                    message=f"invalid `--cflag` value `{cf}` (must be a single `-flag` token without whitespace)",
+                    message=f"invalid `--cflag` value `{cf}` (must be a single `-flag` or `/flag` token without whitespace)",
                     exit_code=EXIT_CLI_IO,
                 )
             flags.append(cf_s)
-        # Strip incompatible host `-march=native` when cross-compiling with `--target`
-        eff_march = None if (eff_target is not None and march is not None and march.strip() == "native") else march
-        flags.extend(simd_and_march_flags(march=eff_march, simd=simd))
-        san_flags = _sanitizer_flags(sanitize, cc_prefix[0])
-        for sf in san_flags:
-            if sf not in flags:
-                flags.append(sf)
+        for inc in include_dirs:
+            flags.append(f"/I{inc}")
+        sdk_info = (
+            msvc_sdk_dirs
+            if msvc_sdk_dirs is not None
+            else (
+                discover_msvc_sdk_dirs(target=eff_target)
+                if not os.environ.get("INCLUDE", "").strip()
+                else None
+            )
+        )
+        if sdk_info is not None:
+            for sdk_inc in sdk_info.get("include_dirs", ()):
+                tok = f"/I{sdk_inc}"
+                if tok not in flags:
+                    flags.append(tok)
+        for d_flag in defines:
+            flags.append(f"/D{d_flag}")
+        return cc_kind, cc_prefix, eff_backend, flags
+
+    if eff_target is not None:
+        if cc_kind == "zig":
+            flags.extend(["-target", normalize_zig_target(eff_target)])
+        elif cc_kind == "clang":
+            flags.append(f"--target={eff_target}")
+        else:
+            raise ZcError.single(
+                code="E0001",
+                message=(
+                    f"cross-compilation `--target {eff_target}` requires `--cc zig` or `--cc clang` "
+                    f"(not supported with `{cc_kind}`)"
+                ),
+                exit_code=EXIT_CLI_IO,
+            )
+    flags.extend(
+        [
+            "-std=c11",
+            f"-{opt}",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-UNDEBUG",
+            f"-I{eff_csrc}",
+        ]
+    )
+    if debug_lines:
+        flags.append("-g")
+    if flto:
+        flags.append("-flto")
+    if fast_math:
+        flags.extend(["-ffast-math", "-fno-math-errno"])
+    for cf in extra_cflags:
+        cf_s = str(cf).strip()
+        if not cf_s or any(ch.isspace() for ch in cf_s) or not cf_s.startswith("-"):
+            raise ZcError.single(
+                code="E0001",
+                message=f"invalid `--cflag` value `{cf}` (must be a single `-flag` token without whitespace)",
+                exit_code=EXIT_CLI_IO,
+            )
+        flags.append(cf_s)
+    # Strip incompatible host `-march=native` when cross-compiling with `--target`
+    eff_march = None if (eff_target is not None and march is not None and march.strip() == "native") else march
+    flags.extend(simd_and_march_flags(march=eff_march, simd=simd))
+    san_flags = _sanitizer_flags(sanitize, cc_prefix[0])
+    for sf in san_flags:
+        if sf not in flags:
+            flags.append(sf)
 
     for inc in include_dirs:
         flags.extend(["-I", str(inc)])
+
+    # Auto-inject discovered MSVC / Windows SDK include dirs as `-isystem` for `zig cc` & `clang` targeting MSVC
+    if cc_kind in ("zig", "clang") and is_msvc_target(eff_target):
+        sdk_info = (
+            msvc_sdk_dirs
+            if msvc_sdk_dirs is not None
+            else discover_msvc_sdk_dirs(target=eff_target)
+        )
+        for sdk_inc in sdk_info.get("include_dirs", ()):
+            flags.extend(["-isystem", str(sdk_inc)])
+
     for d_flag in defines:
         flags.append(f"-D{d_flag}")
     return cc_kind, cc_prefix, eff_backend, flags
@@ -864,9 +1483,10 @@ def build_cc_command(
     libs: Sequence[str] = (),
     csrc_dir: Optional[Path] = None,
     resolve_in_path: bool = True,
+    msvc_sdk_dirs: Optional[Mapping[str, Any]] = None,
 ) -> List[str]:
-    """Assemble exact C compiler invocation argv for `gcc`, `clang`, `zig cc`, or CompCert (`ccomp`)."""
-    _cc_kind, cc_prefix, eff_backend, compile_flags = build_cc_compile_flags(
+    """Assemble exact C compiler invocation argv for `gcc`, `clang`, `clang-cl`, `cl`, `zig cc`, or CompCert."""
+    cc_kind, cc_prefix, eff_backend, compile_flags = build_cc_compile_flags(
         cc=cc,
         backend=backend,
         target=target,
@@ -882,7 +1502,31 @@ def build_cc_command(
         defines=defines,
         csrc_dir=csrc_dir,
         resolve_in_path=resolve_in_path,
+        msvc_sdk_dirs=msvc_sdk_dirs,
     )
+    if is_cl_compiler(cc_kind):
+        if compile_only:
+            cmd_cl: List[str] = [*cc_prefix, *compile_flags, "/c"]
+            cmd_cl.extend(str(p) for p in c_inputs)
+            cmd_cl.append(f"/Fo{output_path}")
+            return cmd_cl
+        cmd_cl = [*cc_prefix, *compile_flags]
+        if emit_lib:
+            cmd_cl.append("/LD")
+        cmd_cl.extend(str(p) for p in c_inputs)
+        cmd_cl.append(f"/Fe{output_path}")
+        cmd_cl.extend(
+            build_linker_tail_args(
+                static_archives=static_archives,
+                shared_libs=shared_libs,
+                lib_dirs=lib_dirs,
+                libs=[*libs, *link_libs_for_compiler(cc_prefix[0], target=target)],
+                compiler=cc_prefix[0],
+                platform_name="win32",
+            )
+        )
+        return cmd_cl
+
     cmd: List[str] = [*cc_prefix, *compile_flags]
     if compile_only:
         cmd.append("-c")
@@ -908,6 +1552,159 @@ def build_cc_command(
         )
     )
     return cmd
+
+
+def plan_emit_lib_commands(
+    main_c_path: str,
+    output_path: str,
+    *,
+    extra_c_files: Sequence[str] = (),
+    cc: str = "auto",
+    backend: str = "auto",
+    target: Optional[str] = None,
+    opt: str = "O3",
+    debug_lines: bool = False,
+    flto: bool = False,
+    fast_math: bool = False,
+    extra_cflags: Sequence[str] = (),
+    march: Optional[str] = None,
+    simd: str = "auto",
+    sanitize: str = "none",
+    include_dirs: Sequence[str] = (),
+    defines: Sequence[str] = (),
+    lib_dirs: Sequence[str] = (),
+    libs: Sequence[str] = (),
+    csrc_dir: Optional[Path] = None,
+    resolve_in_path: bool = False,
+    obj_dir: Optional[Path] = None,
+    msvc_sdk_dirs: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Plan exact compile + archive (or compile-only / shared-link) commands for `--emit-lib`.
+
+    Returns a dictionary with keys:
+    - `mode`: `"coff_lib"` | `"posix_a"` | `"obj"` | `"shared"`
+    - `compile_cmds`: `List[List[str]]`
+    - `archive_cmd`: `Optional[List[str]]`
+    - `cc_kind`: `str`
+    """
+    cc_kind, cc_prefix, _eff_be, compile_flags = build_cc_compile_flags(
+        cc=cc,
+        backend=backend,
+        target=target,
+        opt=opt,
+        debug_lines=debug_lines,
+        flto=flto,
+        fast_math=fast_math,
+        extra_cflags=extra_cflags,
+        march=march,
+        simd=simd,
+        sanitize=sanitize,
+        include_dirs=include_dirs,
+        defines=defines,
+        csrc_dir=csrc_dir,
+        resolve_in_path=resolve_in_path,
+        msvc_sdk_dirs=msvc_sdk_dirs,
+    )
+    out_p = Path(output_path)
+    out_suf = out_p.suffix.lower()
+    src_and_objs, static_archives, shared_libs = partition_link_inputs(extra_c_files)
+
+    is_coff = is_msvc_coff_lib_mode(str(out_p), target=target, cc_kind=cc_kind)
+    is_posix_a = (not is_coff) and out_suf == ".a"
+
+    if is_coff or is_posix_a:
+        obj_ext = ".obj" if is_coff else ".o"
+        main_obj = (
+            str(obj_dir / f"{out_p.stem}{obj_ext}")
+            if obj_dir is not None
+            else str(out_p.with_suffix(obj_ext))
+        )
+        compile_cmds: List[List[str]] = [
+            build_cc_compile_obj_command(cc_kind, cc_prefix, compile_flags, main_c_path, main_obj)
+        ]
+        ar_objs: List[str] = [main_obj]
+        for idx_e, extra in enumerate(src_and_objs):
+            ep = Path(extra)
+            if ep.suffix.lower() in (".c", ".s"):
+                e_obj = (
+                    str(obj_dir / f"extra_{idx_e}_{ep.stem}{obj_ext}")
+                    if obj_dir is not None
+                    else str((out_p.parent if str(out_p.parent) != "" else Path(".")) / f"extra_{idx_e}_{ep.stem}{obj_ext}")
+                )
+                compile_cmds.append(
+                    build_cc_compile_obj_command(cc_kind, cc_prefix, compile_flags, str(ep), e_obj)
+                )
+                ar_objs.append(e_obj)
+            else:
+                ar_objs.append(str(extra))
+
+        if is_coff:
+            ar_kind, ar_prefix = detect_msvc_archiver(
+                compiler=cc_prefix[0],
+                target=target,
+                resolve_in_path=resolve_in_path,
+            )
+            archive_cmd = build_msvc_archive_command(ar_kind, ar_prefix, str(out_p), ar_objs)
+            mode = "coff_lib"
+        else:
+            ar_prefix = detect_posix_archiver_argv(
+                cc_prefix[0],
+                flto=flto,
+                resolve_in_path=resolve_in_path,
+            )
+            archive_cmd = [*ar_prefix, "rcs", str(out_p), *ar_objs]
+            mode = "posix_a"
+
+        return {
+            "mode": mode,
+            "compile_cmds": compile_cmds,
+            "archive_cmd": archive_cmd,
+            "cc_kind": cc_kind,
+        }
+
+    if out_suf not in (".so", ".dylib", ".dll"):
+        compile_cmd = build_cc_compile_obj_command(
+            cc_kind, cc_prefix, compile_flags, main_c_path, str(out_p)
+        )
+        return {
+            "mode": "obj",
+            "compile_cmds": [compile_cmd],
+            "archive_cmd": None,
+            "cc_kind": cc_kind,
+        }
+
+    shared_cmd = build_cc_command(
+        [main_c_path, *src_and_objs],
+        str(out_p),
+        cc=cc,
+        backend=backend,
+        target=target,
+        opt=opt,
+        debug_lines=debug_lines,
+        flto=flto,
+        fast_math=fast_math,
+        extra_cflags=extra_cflags,
+        march=march,
+        simd=simd,
+        sanitize=sanitize,
+        include_dirs=include_dirs,
+        defines=defines,
+        emit_lib=True,
+        compile_only=False,
+        static_archives=static_archives,
+        shared_libs=shared_libs,
+        lib_dirs=lib_dirs,
+        libs=libs,
+        csrc_dir=csrc_dir,
+        resolve_in_path=resolve_in_path,
+        msvc_sdk_dirs=msvc_sdk_dirs,
+    )
+    return {
+        "mode": "shared",
+        "compile_cmds": [shared_cmd],
+        "archive_cmd": None,
+        "cc_kind": cc_kind,
+    }
 
 
 def compile_source(
@@ -944,6 +1741,11 @@ def compile_source(
     cimport_preprocess: bool = False,
     strict_syntax: bool = False,
     defines: Sequence[str] = (),
+    dump_fusion: bool = False,
+    no_fusion: bool = False,
+    contracts_mode: str = "check",
+    emit_gpu: Optional[str] = None,
+    emit_gpu_dir: Optional[str] = None,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
@@ -975,17 +1777,32 @@ def compile_source(
     tc = check_program(prog)
     qr = analyze_qtt_regions(prog, tc)
     sc = analyze_storage_coloring(prog, tc, qr)
+    contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
     aara = verify_aara_bounds(prog, tc, qr)
+    fusion_rep: Optional[LoopFusionReport] = (
+        None
+        if no_fusion
+        else analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
+    )
 
-    warnings: List[Diagnostic] = list(tc.warnings) + list(qr.warnings) + list(sc.warnings)
+    warnings: List[Diagnostic] = (
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+    )
     analysis_dict: Optional[Dict[str, Any]] = None
     if dump_analysis:
         analysis_dict = build_analysis_json(filename, tc, qr, sc, aara)
+        if fusion_rep is not None:
+            analysis_dict["loop_fusion"] = fusion_rep.to_dict()
+        analysis_dict["contracts"] = contract_rep.to_dict()
 
-    if check_only and emit_proof_cert_path is None:
+    if dump_fusion and fusion_rep is not None:
+        print(json.dumps(fusion_rep.to_dict(), indent=2))
+
+    if check_only and emit_proof_cert_path is None and emit_gpu is None:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
+    gpu_bundles: List[Any] = []
     c_code = emit_c11(
         prog,
         tc,
@@ -996,14 +1813,36 @@ def compile_source(
         cert_sink=farkas_certs if emit_proof_cert_path is not None else None,
         emit_line_directives=debug_lines,
         backend=eff_backend,
+        fusion_report=fusion_rep,
+        contract_report=contract_rep,
+        contracts_mode=contracts_mode,
+        emit_gpu=emit_gpu,
+        gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
     )
 
+    if emit_gpu is not None:
+        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl"}
+        if emit_gpu_dir is not None:
+            out_dir = Path(emit_gpu_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for b in gpu_bundles:
+                for d_name, d_src in b.sources.items():
+                    ext = _EXT_MAP.get(d_name, f".{d_name}")
+                    (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
+        else:
+            # Print emitted GPU shaders cleanly to stdout when no --emit-gpu-dir given
+            for b in gpu_bundles:
+                for d_name, d_src in b.sources.items():
+                    print(f"// === GPU KERNEL {b.kernel_name} ({d_name}) ===")
+                    print(d_src)
+
     if emit_proof_cert_path is not None:
+        all_certs = list(farkas_certs) + list(contract_rep.certificates)
         cert_bundle = {
             "kind": "bundle",
-            "version": 1,
+            "version": 2 if contract_rep.certificates else 1,
             "file": filename,
-            "certificates": farkas_certs,
+            "certificates": all_certs,
         }
         cert_path = Path(emit_proof_cert_path)
         cert_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1016,7 +1855,7 @@ def compile_source(
     resolved_header_path: Optional[Path] = None
     if emit_header_path is not None:
         resolved_header_path = Path(emit_header_path)
-    elif emit_lib:
+    elif emit_lib and not print_cc_cmd:
         if out_bin is not None:
             resolved_header_path = Path(out_bin).with_suffix(".h")
         elif emit_c_path is not None:
@@ -1050,6 +1889,9 @@ def compile_source(
         [*prog.csource_files, *extra_c_files]
     )
     eff_libs: List[str] = list(prog.link_libs) + list(libs)
+    if tc.gpu_loops and (eff_target_os == "linux" or (target is None and sys.platform.startswith("linux"))):
+        if "dl" not in eff_libs:
+            eff_libs.append("dl")
     uses_std_shim = any(name.startswith("zc_std_") for name in tc.extern_fns)
     if uses_std_shim:
         shim_path = csrc_dir / "zclang_std_shim.c"
@@ -1066,12 +1908,52 @@ def compile_source(
 
     if print_cc_cmd:
         dry_c = str(resolved_c_path) if resolved_c_path is not None else "out.c"
-        dry_out = str(out_bin) if out_bin is not None else ("out.o" if emit_lib else "a.out")
-        dry_suf = Path(dry_out).suffix.lower()
+        if out_bin is not None:
+            dry_out = str(out_bin)
+        elif emit_lib:
+            dry_out = (
+                "out.lib"
+                if is_msvc_coff_lib_mode(None, target=target, cc_kind=_cc_kind_pre)
+                else "out.o"
+            )
+        else:
+            dry_out = "a.out"
+
+        if emit_lib:
+            plan = plan_emit_lib_commands(
+                dry_c,
+                dry_out,
+                extra_c_files=eff_extra_c_files,
+                cc=cc,
+                backend=backend,
+                target=target,
+                opt=opt,
+                debug_lines=debug_lines,
+                flto=flto,
+                fast_math=fast_math,
+                extra_cflags=extra_cflags,
+                march=march,
+                simd=simd,
+                sanitize=sanitize,
+                include_dirs=all_inc_dirs,
+                defines=defines,
+                lib_dirs=lib_dirs,
+                libs=eff_libs,
+                csrc_dir=csrc_dir,
+                resolve_in_path=False,
+            )
+            if plan["archive_cmd"] is not None:
+                for c_cmd in plan["compile_cmds"]:
+                    print("compile: " + " ".join(shlex.quote(tok) for tok in c_cmd))
+                print("archive: " + " ".join(shlex.quote(tok) for tok in plan["archive_cmd"]))
+            else:
+                for c_cmd in plan["compile_cmds"]:
+                    print(" ".join(shlex.quote(tok) for tok in c_cmd))
+            return EXIT_OK, c_code, analysis_dict, warnings
+
         src_and_objs, static_archives, shared_libs = partition_link_inputs(eff_extra_c_files)
-        dry_compile_only = bool(emit_lib and dry_suf not in (".so", ".dylib", ".dll", ".a"))
         dry_cmd = build_cc_command(
-            [dry_c] if dry_compile_only else [dry_c, *src_and_objs],
+            [dry_c, *src_and_objs],
             dry_out,
             cc=cc,
             backend=backend,
@@ -1086,8 +1968,8 @@ def compile_source(
             sanitize=sanitize,
             include_dirs=all_inc_dirs,
             defines=defines,
-            emit_lib=emit_lib,
-            compile_only=dry_compile_only,
+            emit_lib=False,
+            compile_only=False,
             static_archives=static_archives,
             shared_libs=shared_libs,
             lib_dirs=lib_dirs,
@@ -1105,7 +1987,7 @@ def compile_source(
             resolved_c_path = Path(temp_dir_obj.name) / "out.c"
             resolved_c_path.write_text(c_code, encoding="utf-8")
 
-        _cc_kind, cc_prefix, _eff_be, compile_flags = build_cc_compile_flags(
+        cc_kind, cc_prefix, _eff_be, compile_flags = build_cc_compile_flags(
             cc=cc,
             backend=backend,
             target=target,
@@ -1124,64 +2006,81 @@ def compile_source(
         )
         compiler = cc_prefix[0]
         compiler_label = " ".join(cc_prefix)
-        cmd: List[str] = [*cc_prefix, *compile_flags]
 
         out_path = Path(out_bin)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_suf = out_path.suffix.lower()
 
-        if emit_lib and out_suf == ".a":
+        is_coff_lib = bool(
+            emit_lib and is_msvc_coff_lib_mode(str(out_path), target=target, cc_kind=cc_kind)
+        )
+        is_posix_a = bool(emit_lib and (not is_coff_lib) and out_suf == ".a")
+
+        if is_coff_lib or is_posix_a:
             if temp_dir_obj is None:
                 temp_dir_obj = tempfile.TemporaryDirectory(prefix="zclang_lib_")
-            tmp_obj = Path(temp_dir_obj.name) / f"{out_path.stem}.o"
-            base_cmd = list(cmd)
-            main_cmd = base_cmd + ["-c", str(resolved_c_path), "-o", str(tmp_obj)]
+            obj_ext = ".obj" if is_coff_lib else ".o"
+            tmp_obj = Path(temp_dir_obj.name) / f"{out_path.stem}{obj_ext}"
+            main_cmd = build_cc_compile_obj_command(
+                cc_kind, cc_prefix, compile_flags, str(resolved_c_path), str(tmp_obj)
+            )
             proc = subprocess.run(main_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if proc.returncode != 0:
                 err_msg = (proc.stderr or proc.stdout or "").strip()
-                raise ZcError.single(
-                    code="E6003",
-                    message=f"C11 backend `{compiler_label}` failed (rc={proc.returncode}):\n{err_msg}",
-                    exit_code=EXIT_C11_BACKEND,
+                _raise_backend_compile_error(
+                    compiler_label, cc_kind, proc.returncode, err_msg, target=target
                 )
             ar_objs: List[str] = [str(tmp_obj)]
             src_and_objs, _static_archives, _shared_libs = partition_link_inputs(eff_extra_c_files)
             for idx_e, extra in enumerate(src_and_objs):
                 ep = Path(extra)
                 if ep.suffix.lower() in (".c", ".s"):
-                    e_obj = Path(temp_dir_obj.name) / f"extra_{idx_e}_{ep.stem}.o"
-                    e_cmd = base_cmd + ["-c", str(ep), "-o", str(e_obj)]
+                    e_obj = Path(temp_dir_obj.name) / f"extra_{idx_e}_{ep.stem}{obj_ext}"
+                    e_cmd = build_cc_compile_obj_command(
+                        cc_kind, cc_prefix, compile_flags, str(ep), str(e_obj)
+                    )
                     e_proc = subprocess.run(e_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     if e_proc.returncode != 0:
                         err_msg = (e_proc.stderr or e_proc.stdout or "").strip()
-                        raise ZcError.single(
-                            code="E6003",
-                            message=f"C11 backend `{compiler_label}` failed on `{extra}` (rc={e_proc.returncode}):\n{err_msg}",
-                            exit_code=EXIT_C11_BACKEND,
+                        _raise_backend_compile_error(
+                            compiler_label,
+                            cc_kind,
+                            e_proc.returncode,
+                            err_msg,
+                            target=target,
+                            context_file=str(extra),
                         )
                     ar_objs.append(str(e_obj))
                 else:
                     ar_objs.append(str(extra))
-            ar_bin = detect_archiver(compiler, flto=flto)
-            ar_cmd = [ar_bin, "rcs", str(out_path)] + ar_objs
+            if is_coff_lib:
+                ar_kind, ar_prefix = detect_msvc_archiver(
+                    compiler=compiler, target=target, resolve_in_path=True
+                )
+                ar_cmd = build_msvc_archive_command(ar_kind, ar_prefix, str(out_path), ar_objs)
+                ar_label = " ".join(ar_prefix)
+            else:
+                ar_prefix = detect_posix_archiver_argv(compiler, flto=flto, resolve_in_path=True)
+                ar_cmd = [*ar_prefix, "rcs", str(out_path), *ar_objs]
+                ar_label = " ".join(ar_prefix)
             ar_proc = subprocess.run(ar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if ar_proc.returncode != 0:
                 err_msg = (ar_proc.stderr or ar_proc.stdout or "").strip()
                 raise ZcError.single(
                     code="E6003",
-                    message=f"archiver `ar` failed (rc={ar_proc.returncode}):\n{err_msg}",
+                    message=f"archiver `{ar_label}` failed (rc={ar_proc.returncode}):\n{err_msg}",
                     exit_code=EXIT_C11_BACKEND,
                 )
         elif emit_lib and out_suf not in (".so", ".dylib", ".dll"):
-            # Object file (.o) library mode: compile-only (`-c`), no link flags
-            cmd.extend(["-c", str(resolved_c_path), "-o", str(out_path)])
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            # Object file (.o / .obj) library mode: compile-only, no link flags
+            obj_cmd = build_cc_compile_obj_command(
+                cc_kind, cc_prefix, compile_flags, str(resolved_c_path), str(out_path)
+            )
+            proc = subprocess.run(obj_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if proc.returncode != 0:
                 err_msg = (proc.stderr or proc.stdout or "").strip()
-                raise ZcError.single(
-                    code="E6003",
-                    message=f"C11 backend `{compiler_label}` failed (rc={proc.returncode}):\n{err_msg}",
-                    exit_code=EXIT_C11_BACKEND,
+                _raise_backend_compile_error(
+                    compiler_label, cc_kind, proc.returncode, err_msg, target=target
                 )
         else:
             src_and_objs, static_archives, shared_libs = partition_link_inputs(eff_extra_c_files)
@@ -1219,10 +2118,8 @@ def compile_source(
             )
             if proc.returncode != 0:
                 err_msg = (proc.stderr or proc.stdout or "").strip()
-                raise ZcError.single(
-                    code="E6003",
-                    message=f"C11 backend `{compiler_label}` failed (rc={proc.returncode}):\n{err_msg}",
-                    exit_code=EXIT_C11_BACKEND,
+                _raise_backend_compile_error(
+                    compiler_label, cc_kind, proc.returncode, err_msg, target=target
                 )
     finally:
         if temp_dir_obj is not None:
@@ -1238,6 +2135,9 @@ _OPTIONS_WITH_VALUE = frozenset(
         "--emit-c",
         "--emit-header",
         "--emit-proof-cert",
+        "--emit-gpu",
+        "--emit-gpu-dir",
+        "--contracts",
         "--cc",
         "--backend",
         "--target",
@@ -1323,20 +2223,52 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         version=ZC_VERSION_BANNER,
     )
     parser.add_argument("inputs", nargs="+", help="Input .zc file and optional extra .c/.o files")
-    parser.add_argument("-o", "--output", dest="out_bin", default=None, help="Output native binary or library (.o/.a/.so) path")
+    parser.add_argument("-o", "--output", dest="out_bin", default=None, help="Output native binary or library (.o/.obj/.a/.lib/.so/.dylib/.dll) path")
     parser.add_argument("--run", action="store_true", help="Compile to a temporary executable, run it, and forward exit code")
     parser.add_argument("--emit-c", dest="emit_c", default=None, help="Write emitted C11 source to path")
     parser.add_argument("--emit-lib", action="store_true", help="Compile in library mode (no main required; emits C-ABI exports + .h header)")
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
-    parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness certificate bundle JSON to path")
+    parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
+    parser.add_argument(
+        "--emit-gpu",
+        dest="emit_gpu",
+        choices=["wgsl", "msl", "opencl", "all"],
+        default=None,
+        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, or `all`)",
+    )
+    parser.add_argument(
+        "--emit-gpu-dir",
+        dest="emit_gpu_dir",
+        default=None,
+        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`) into directory",
+    )
+    parser.add_argument(
+        "--dump-fusion",
+        dest="dump_fusion",
+        action="store_true",
+        help="Print Wall 1A inter-loop fusion & dead-temp array contraction JSON report",
+    )
+    parser.add_argument(
+        "--no-fusion",
+        dest="no_fusion",
+        action="store_true",
+        help="Disable automatic Wall 1A inter-loop fusion pass",
+    )
+    parser.add_argument(
+        "--contracts",
+        dest="contracts_mode",
+        choices=["check", "debug", "assume", "strict"],
+        default="check",
+        help="Wall 4 contract enforcement mode for Tier-3 unproved contracts (`check`, `debug`, `assume`, `strict`)",
+    )
     parser.add_argument("--keep-c", action="store_true", help="Keep emitted C11 source at <out_bin>.c")
     parser.add_argument("--check-only", action="store_true", help="Run static passes without compiling C11")
     parser.add_argument("--dump-analysis", action="store_true", help="Print JSON analysis report")
     parser.add_argument(
         "--cc",
-        choices=["auto", "gcc", "clang", "zig", "zig cc", "ccomp"],
+        choices=["auto", "gcc", "clang", "clang-cl", "cl", "zig", "zig cc", "ccomp"],
         default="auto",
-        help="C11 compiler (`auto`, `gcc`, `clang`, `zig`, `zig cc`, `ccomp`)",
+        help="C11 compiler (`auto`, `gcc`, `clang`, `clang-cl`, `cl`, `zig`, `zig cc`, `ccomp`)",
     )
     parser.add_argument(
         "--backend",
@@ -1347,7 +2279,7 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument(
         "--target",
         default=None,
-        help="Cross-compilation target triple (e.g. x86_64-linux-musl, x86_64-windows-gnu, aarch64-macos; requires `--cc zig` or `--cc clang`)",
+        help="Cross-compilation target triple (e.g. x86_64-linux-musl, x86_64-windows-gnu, x86_64-windows-msvc, aarch64-macos; requires `--cc zig` or `--cc clang`)",
     )
     parser.add_argument("--opt", choices=["O0", "O1", "O2", "O3"], default="O3", help="Optimization level")
     parser.add_argument(
@@ -1697,6 +2629,163 @@ def cmd_fix(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc verify <file.zc> [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json] [--check-cert c.json]`."""
+    import time
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} verify",
+        description="Sub-50ms static Farkas contract, QTT linearity, AARA, and proof-certificate verifier (skips C11 compilation).",
+    )
+    parser.add_argument("file", nargs="?", default=None, help="Path to `.zc` file to verify")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json", "sarif"],
+        default="human",
+        help="Output format (`human`, `ai`, `json`, or `sarif`)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Reject Tier-3 non-linear/unproved contracts with E5205 instead of W5205",
+    )
+    parser.add_argument(
+        "--strict-syntax",
+        dest="strict_syntax",
+        action="store_true",
+        help="Also enforce canonical ZC syntax (E4002)",
+    )
+    parser.add_argument(
+        "--emit-proof-cert",
+        dest="emit_proof_cert",
+        default=None,
+        help="Write v2 Farkas + Chvátal-Gomory contract proof certificate bundle JSON",
+    )
+    parser.add_argument(
+        "--check-cert",
+        dest="check_cert",
+        default=None,
+        help="Independently audit a v1 or v2 proof certificate bundle JSON using exact integer arithmetic",
+    )
+    parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory")
+    parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition")
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    # Offline certificate audit mode: `zc verify --check-cert bundle.json`
+    if ns.check_cert is not None and ns.file is None:
+        cert_path = Path(ns.check_cert)
+        try:
+            data = json.loads(cert_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"{prog} verify: error[E0002]: cannot read certificate `{cert_path}`: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        ok = verify_contract_cert_bundle(data)
+        if ns.diag in ("ai", "json"):
+            payload = {"file": str(cert_path), "valid": ok, "certificates": len(data.get("certificates", [])) if isinstance(data, dict) else 0}
+            print(json.dumps(payload, separators=(",", ":") if ns.diag == "ai" else None))
+        else:
+            print(f"{cert_path}: {'VALID' if ok else 'INVALID'} proof certificate bundle")
+        return EXIT_OK if ok else EXIT_CLI_IO
+
+    if not ns.file:
+        print(f"{prog} verify: error[E0001]: expected `<file.zc>` or `--check-cert <cert.json>`", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    zc_path = Path(ns.file)
+    try:
+        source = zc_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} verify: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    t0 = time.perf_counter()
+    try:
+        if ns.strict_syntax:
+            _run_strict_syntax_check(source, str(zc_path))
+        target_info = resolve_target_info()
+        ast_prog = parse_source(source, filename=str(zc_path))
+        ast_prog, _ = expand_imports_cimports_and_comptime(
+            ast_prog,
+            filename=str(zc_path),
+            include_dirs=ns.include_dirs,
+            stdlib_dir=_repo_stdlib_dir(),
+            csrc_dir=_repo_csrc_dir(),
+            target=target_info,
+            cimport_defines=ns.defines,
+        )
+        ast_prog = monomorphize_program(ast_prog)
+        tc = check_program(ast_prog)
+        qr = analyze_qtt_regions(ast_prog, tc)
+        sc = analyze_storage_coloring(ast_prog, tc, qr)
+        contract_rep = verify_contracts(ast_prog, tc, strict=bool(ns.strict))
+        _aara = verify_aara_bounds(ast_prog, tc, qr)
+    except ZcError as err:
+        print(
+            _format_diagnostics_for_mode(
+                err.diagnostics,
+                diag_mode=ns.diag,
+                primary_file=str(zc_path),
+                source=source,
+                exit_code=err.exit_code,
+            ),
+            file=sys.stderr,
+        )
+        return err.exit_code
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    if ns.emit_proof_cert is not None:
+        bundle = {
+            "kind": "bundle",
+            "version": 2,
+            "file": str(zc_path),
+            "certificates": list(contract_rep.certificates),
+        }
+        cp = Path(ns.emit_proof_cert)
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+
+    warnings: List[Diagnostic] = (
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+    )
+    if warnings and ns.diag == "human":
+        print(
+            _format_diagnostics_for_mode(
+                warnings, diag_mode="human", primary_file=str(zc_path), source=source, exit_code=EXIT_OK
+            ),
+            file=sys.stderr,
+        )
+
+    summary = contract_rep.to_dict()
+    if ns.diag in ("ai", "json"):
+        payload = {
+            "status": "verified",
+            "file": str(zc_path),
+            "elapsed_ms": elapsed_ms,
+            "proved_count": summary["proved_count"],
+            "runtime_checked_count": summary["runtime_checked_count"],
+            "certificate_count": summary["certificate_count"],
+            "warnings": [w.to_dict() for w in warnings],
+        }
+        if ns.diag == "ai":
+            print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+        else:
+            print(json.dumps(payload, indent=2))
+    elif ns.diag == "sarif":
+        print(format_diagnostics_sarif(warnings, tool_version=ZC_VERSION))
+    else:
+        print(
+            f"verified `{zc_path}` in {elapsed_ms} ms "
+            f"(proved={summary['proved_count']}, runtime_checked={summary['runtime_checked_count']}, "
+            f"certs={summary['certificate_count']})"
+        )
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1714,6 +2803,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_explain(raw_argv[1:], prog=cli_prog)
         if sub == "fix":
             return cmd_fix(raw_argv[1:], prog=cli_prog)
+        if sub == "verify":
+            return cmd_verify(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -1783,12 +2874,21 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
         out_bin is None
         and not ns.check_only
         and not ns.dump_analysis
+        and not ns.dump_fusion
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
         and ns.emit_proof_cert is None
+        and ns.emit_gpu is None
     ):
-        out_bin = f"{zc_path.stem}.o" if ns.emit_lib else "a.out"
+        if ns.emit_lib:
+            out_bin = (
+                f"{zc_path.stem}.lib"
+                if is_msvc_coff_lib_mode(None, target=ns.target, cc_kind=ns.cc)
+                else f"{zc_path.stem}.o"
+            )
+        else:
+            out_bin = "a.out"
 
     def _fmt_diags(diags: Sequence[Diagnostic], exit_code: Optional[int] = None) -> str:
         return _format_diagnostics_for_mode(
@@ -1844,6 +2944,11 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 cimport_preprocess=ns.cimport_preprocess,
                 strict_syntax=ns.strict_syntax,
                 defines=ns.defines,
+                dump_fusion=ns.dump_fusion,
+                no_fusion=ns.no_fusion,
+                contracts_mode=ns.contracts_mode,
+                emit_gpu=ns.emit_gpu,
+                emit_gpu_dir=ns.emit_gpu_dir,
             )
         except ZcError as err:
             final_diags: Sequence[Diagnostic] = err.diagnostics
@@ -1876,6 +2981,16 @@ __all__ = [
     "ZC_VERSION",
     "ZC_VERSION_BANNER",
     "resolve_zc_home",
+    "is_msvc_target",
+    "is_cl_compiler",
+    "is_msvc_coff_lib_mode",
+    "normalize_zig_target",
+    "discover_msvc_sdk_dirs",
+    "detect_msvc_archiver",
+    "detect_posix_archiver_argv",
+    "build_msvc_archive_command",
+    "build_cc_compile_obj_command",
+    "plan_emit_lib_commands",
     "detect_c_compiler",
     "resolve_cc_kind_and_prefix",
     "infer_target_os_arch",
@@ -1896,5 +3011,6 @@ __all__ = [
     "compile_source",
     "cmd_explain",
     "cmd_fix",
+    "cmd_verify",
     "main",
 ]

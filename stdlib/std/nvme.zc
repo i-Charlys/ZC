@@ -104,7 +104,7 @@ pub fn nvme_read_disk_soa_sum(
     r: NvmeRing,
     const path: u8[],
     col_mask: u64,
-    mut out_bytes_read: u64[],
+    out_bytes_read: u64[],
 ) -> u64 ! i32 {
     if out_bytes_read.len < 1i64 {
         return Err(-22i32)
@@ -146,7 +146,7 @@ pub fn nvme_stream_dot_u4(
     const path: u8[],
     num_weights: u64,
     const acts: u32[],
-    mut out_disk_bytes: u64[],
+    out_disk_bytes: u64[],
 ) -> u64 ! i32 {
     if out_disk_bytes.len < 1i64 {
         return Err(-22i32)

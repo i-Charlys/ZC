@@ -2,14 +2,15 @@
 
 Pure Python 3 stdlib only. Guarantees:
   - Preserves all line (`// ...`) and nested block (`/* ... */`) comments verbatim.
-  - Preserves all string literals, char/byte literals (`'a'`, `b'a'`), numeric literals
-    (including `_` digit separators and `u1..u64`/`i1..i64`/`f32`/`f64` suffixes).
+  - Preserves all string literals, byte string literals (`b"..."`), char/byte literals
+    (`'a'`, `'\n'`, `'\x41'`, `b'a'`), numeric literals (including `_` digit separators
+    and `u1..u64`/`i1..i64`/`f32`/`f64` suffixes).
   - Normalizes 4-space indentation by `{`/`(`/ `[` nesting, strips trailing whitespace,
     collapses excessive consecutive blank lines to a single blank line, ensures a single
     trailing newline (or empty string for empty input), and normalizes horizontal spacing
-    around ZC 1.0/2.0 operators without breaking unary `-`, `!`, `~`, `*T`, `?T`, `expr?`,
-    `T ! E`, `..`, `::`, `+%`/`-%`/`*%`, `+|`/`-|`, `??`, `:=`, `=>`, `->`, `#[...]`,
-    closures `|x|`, or generic `<...>` brackets.
+    around ZC 1.0/2.0 operators without breaking unary `-`, `!`, `~`, `&T`, `&expr`, `*T`,
+    `?T`, `expr?`, `T ! E`, `..`, `::`, `+%`/`-%`/`*%`, `+|`/`-|`, `??`, `:=`, `=>`, `->`,
+    `#[...]`, `T[..][...]`, closures `|x|`, or generic `<...>` brackets.
   - Strict idempotence: `format_source(format_source(s)) == format_source(s)`.
 """
 
@@ -308,6 +309,24 @@ def _tokenize_source(src: str) -> List[List[_FmtTok]]:
                 else:
                     i += 1
             cur_line.append(_FmtTok("BLOCK_COMMENT", src[start:i]))
+            continue
+
+        # Byte string literal `b"..."`
+        if ch == "b" and i + 1 < n and src[i + 1] == '"':
+            start = i
+            i += 2  # skip `b"`
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                if c == "\n":
+                    break
+                i += 1
+            cur_line.append(_FmtTok("STRING", src[start:i]))
             continue
 
         # String literal `"..."`
@@ -744,7 +763,7 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
             else:
                 roles[idx] = "BINARY"
         elif t == "&":
-            if _is_unary_context(prev) or _is_label_target_word(p_idx):
+            if _is_type_prefix_context(prev) or _is_unary_context(prev) or _is_label_target_word(p_idx):
                 roles[idx] = "UNARY"
             else:
                 roles[idx] = "BINARY"
@@ -867,9 +886,11 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
                 return True
             return False
 
-        # Opening `[`: no space after identifiers, types, `]`, `)`, `>`
+        # Opening `[`: no space after identifiers, types, byte strings (`b"GPU"[0]`), `]`, `)`, `>`
         if cur.kind == "OP" and cur.text == "[":
             if prev.kind == "WORD" and prev.text not in _SPACE_BEFORE_LPAREN_WORDS:
+                return False
+            if prev.kind == "STRING":
                 return False
             if prev.kind == "OP" and prev.text in (")", "]"):
                 return False

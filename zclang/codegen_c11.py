@@ -16,6 +16,7 @@ from zclang.ast import (
     Block,
     BlockYieldStmt,
     BreakStmt,
+    BytesLitExpr,
     CallExpr,
     CastExpr,
     ChainedCmpExpr,
@@ -568,6 +569,11 @@ class _C11Codegen:
         cert_sink: Optional[List[Dict[str, Any]]] = None,
         emit_line_directives: bool = False,
         backend: str = "c11",
+        fusion_report: Optional[Any] = None,
+        contract_report: Optional[Any] = None,
+        contracts_mode: str = "check",
+        emit_gpu: Optional[str] = None,
+        gpu_bundles_sink: Optional[List[Any]] = None,
     ) -> None:
         self.prog = prog
         self.tc = tc
@@ -578,6 +584,26 @@ class _C11Codegen:
         self._cert_sink: Optional[List[Dict[str, Any]]] = cert_sink
         self.emit_line_directives = emit_line_directives
         self.backend = backend
+        self._fusion_report = fusion_report
+        self._fusion_groups_by_block: Dict[int, Dict[int, Any]] = (
+            dict(fusion_report.groups_by_block) if fusion_report is not None else {}
+        )
+        self._fusion_elided_let_ids: Set[int] = (
+            set(fusion_report.elided_let_ids) if fusion_report is not None else set()
+        )
+        self._contracted_temp_scalars: Dict[str, str] = {}
+        self._contract_report = contract_report
+        self._contract_proved_ids: Set[int] = (
+            set(contract_report.proved_expr_ids) if contract_report is not None else set()
+        )
+        self._contracts_mode = contracts_mode
+        self._emit_gpu = emit_gpu
+        self._gpu_bundles_sink = gpu_bundles_sink
+        self.uses_gpu_runtime = bool(getattr(tc, "gpu_loops", None))
+        self.uses_dag_wire_validator = any(
+            w.schema == "dag" for w in getattr(tc, "wire_structs", {}).values()
+        )
+        self._wire_helpers_emitted: Set[str] = set()
         self._last_line_directive: Optional[Tuple[str, int]] = None
         self._farkas_seen_keys: Set[str] = set()
 
@@ -638,6 +664,8 @@ class _C11Codegen:
         self._type_names: Dict[str, str] = {}
         self._registered_type_keys: Set[str] = set()
         self._const_defs: List[str] = []
+        self._bytes_defs: List[str] = []
+        self._bytes_literals: Dict[bytes, str] = {}
         self._const_bindings: Dict[str, _VarBinding] = {}
         self._helper_defs: List[str] = []
         self._closure_defs: List[str] = []
@@ -981,6 +1009,8 @@ class _C11Codegen:
         def _expr_uses_env(e: Expr) -> bool:
             if isinstance(e, (RegionExpr, ParallelExpr, ClosureExpr, VarArrayNewExpr, VarArrayLitExpr, ChanNewExpr)):
                 return True
+            if isinstance(e, ArrayLitExpr) and isinstance(self.tc.type_of(e), VarArrayTy):
+                return True
             if isinstance(e, IdentExpr):
                 if e.name in self.tc.fns and id(e) not in self.tc.ident_ctors:
                     return True
@@ -1261,7 +1291,7 @@ class _C11Codegen:
                     _scan_calls_e(caller, s.init, var_kinds, ast_to_dec)
                 if isinstance(s.bind, IdentBind):
                     init_ty = self.tc.bind_types.get(id(s.bind), self.tc.type_of(s.init) if s.init is not None else UNIT_TY)
-                    if s.init is not None and isinstance(s.init, (VarArrayNewExpr, VarArrayLitExpr)) and isinstance(init_ty, VarArrayTy):
+                    if s.init is not None and isinstance(s.init, (VarArrayNewExpr, VarArrayLitExpr, ArrayLitExpr)) and isinstance(init_ty, VarArrayTy):
                         dec = ast_to_dec.get((id(s), s.bind.name))
                         sc_cls = dec.storage_class if dec is not None else StorageClass.LIFO
                         if sc_cls in (StorageClass.LIFO, StorageClass.BIPOLAR, StorageClass.BIPOLAR_LANE, StorageClass.VM_LANE):
@@ -1445,7 +1475,7 @@ class _C11Codegen:
                     _bind_names(sb, out)
 
         def _extract_sub_bound(e: Expr) -> Optional[Tuple[Optional[str], int]]:
-            if isinstance(e, LitExpr) and e.kind == "int" and isinstance(e.value, int):
+            if isinstance(e, LitExpr) and e.kind in ("int", "byte") and isinstance(e.value, int):
                 return (None, int(e.value))
             if isinstance(e, IdentExpr):
                 cinfo = self.tc.consts.get(e.name)
@@ -1494,7 +1524,9 @@ class _C11Codegen:
             env_map: Dict[str, Tuple[str, int, Tuple[Any, ...]]],
             arg_pos: int,
         ) -> Tuple[str, int, Tuple[Any, ...]]:
-            if isinstance(a, (ArrayRepeatExpr, ArrayLitExpr, ArrayFillExpr, VarArrayNewExpr, VarArrayLitExpr)):
+            if isinstance(a, UnaryExpr) and a.op == "&":
+                return _classify_arg(a.operand, env_map, arg_pos)
+            if isinstance(a, (ArrayRepeatExpr, ArrayLitExpr, ArrayFillExpr, VarArrayNewExpr, VarArrayLitExpr, BytesLitExpr)):
                 return ("lit", arg_pos, ())
             if isinstance(a, SubSliceExpr):
                 bk, bid, bp = _classify_arg(a.target, env_map, arg_pos)
@@ -1548,7 +1580,7 @@ class _C11Codegen:
                     return ("unknown", 0, ())
                 bk, bid, bp = _classify_arg(a.target, env_map, arg_pos)
                 if bk in ("local_alloc", "param"):
-                    if isinstance(a.index, LitExpr) and a.index.kind == "int":
+                    if isinstance(a.index, LitExpr) and a.index.kind in ("int", "byte"):
                         return (bk, bid, bp + (("ic", a.index.value),))
                     return (bk, bid, bp + (("idyn", None),))
                 return ("unknown", 0, ())
@@ -1782,7 +1814,7 @@ class _C11Codegen:
                     bty = self.tc.bind_types.get(id(s.bind), self.tc.type_of(s.init) if s.init is not None else UNIT_TY)
                     if s.init is not None and isinstance(s.init, (ArrayRepeatExpr, ArrayLitExpr, ArrayFillExpr, VarArrayNewExpr, VarArrayLitExpr)):
                         env_map[s.bind.name] = ("local_alloc", id(s), ())
-                    elif isinstance(bty, (StructTy, FixedArrayTy)):
+                    elif isinstance(bty, (StructTy, FixedArrayTy, EnumTy, TupleTy)) or (is_scalar(bty) and not isinstance(bty, PtrTy)):
                         env_map[s.bind.name] = ("local_alloc", id(s), ())
                     elif isinstance(bty, SliceTy) and s.init is not None:
                         sl_tag = _classify_arg(s.init, env_map, 0)
@@ -1800,8 +1832,8 @@ class _C11Codegen:
                 if isinstance(s.target, IdentExpr):
                     _invalidate_sub_deps(s.target.name, env_map)
                     tgt_ty = self.tc.expr_types.get(id(s.target))
-                    # Value-copied structs keep their distinct stack address on reassignment
-                    if not isinstance(tgt_ty, StructTy):
+                    # Value-copied locals keep their distinct stack address on reassignment
+                    if not (isinstance(tgt_ty, (StructTy, EnumTy, TupleTy)) or (tgt_ty is not None and is_scalar(tgt_ty) and not isinstance(tgt_ty, PtrTy))):
                         env_map[s.target.name] = ("unknown", 0, ())
             elif isinstance(s, WhileStmt):
                 loop_muts: Set[str] = set()
@@ -2543,10 +2575,17 @@ class _C11Codegen:
             cname = f"Zc_{key}"
             self._type_names[key] = cname
             restr = " ZC_RESTRICT " if is_restrict else " "
-            ptr_c = f"uint8_t *{restr}data;" if is_mut else f"const uint8_t *{restr}data;"
-            if self._slice_has_typed_field(elem_ty):
+            has_typed = self._slice_has_typed_field(elem_ty)
+            # Never mark both `.data` and `.typed` as `restrict` in the same struct (C11 6.7.3.1:
+            # they alias the same backing buffer!). Loop hoisting adds `ZC_RESTRICT` on local `zc_hp_*`.
+            ptr_c = (
+                (f"uint8_t * data;" if has_typed else f"uint8_t *{restr}data;")
+                if is_mut
+                else (f"const uint8_t * data;" if has_typed else f"const uint8_t *{restr}data;")
+            )
+            if has_typed:
                 elem_c = self._c_val_type(elem_ty)
-                tptr_c = f"{elem_c} *{restr}typed;" if is_mut else f"const {elem_c} *{restr}typed;"
+                tptr_c = f"{elem_c} * typed;" if is_mut else f"const {elem_c} * typed;"
                 self._type_defs.append(
                     f"typedef struct {{\n    {ptr_c}\n    {tptr_c}\n    uint32_t len;\n}} {cname};"
                 )
@@ -2672,10 +2711,24 @@ class _C11Codegen:
             _visit_struct(sname)
         return ordered
 
+    def _intern_bytes_literal(self, data: bytes) -> str:
+        """Intern a `b\"...\"` byte string literal into a file-scope `static const uint8_t[]`."""
+        existing = self._bytes_literals.get(data)
+        if existing is not None:
+            return existing
+        cname = f"__zc_bytes_{len(self._bytes_literals)}"
+        self._bytes_literals[data] = cname
+        if not data:
+            self._bytes_defs.append(f"static const uint8_t {cname}[1] = {{ 0u }};")
+        else:
+            elems = ", ".join(f"{b}u" for b in data)
+            self._bytes_defs.append(f"static const uint8_t {cname}[{len(data)}] = {{ {elems} }};")
+        return cname
+
     def _const_scalar_lit_c(self, expr: Expr, expected_ty: Type) -> Optional[str]:
         """Return C11 constant initializer expression for a pure scalar literal, or None."""
         if isinstance(expr, LitExpr):
-            if expr.kind == "int" and isinstance(expr.value, int):
+            if expr.kind in ("int", "byte") and isinstance(expr.value, int):
                 return self._emit_int_lit_c(expr.value, expected_ty)
             if expr.kind == "bool":
                 return "true" if expr.value else "false"
@@ -2685,7 +2738,7 @@ class _C11Codegen:
                 return _c_string_literal(expr.value)
             return None
         if isinstance(expr, UnaryExpr) and expr.op == "-" and isinstance(expr.operand, LitExpr):
-            if expr.operand.kind == "int" and isinstance(expr.operand.value, int):
+            if expr.operand.kind in ("int", "byte") and isinstance(expr.operand.value, int):
                 return self._emit_int_lit_c(-expr.operand.value, expected_ty)
             if expr.operand.kind == "float" and isinstance(expr.operand.value, str):
                 return f"(-{expr.operand.value}f)" if expected_ty == F32_TY else f"(-{expr.operand.value})"
@@ -2708,6 +2761,10 @@ class _C11Codegen:
         """Return C11 static-const initializer `{ .data = { ... } }` if `init_expr` is purely constant."""
         if not (is_scalar(ty.elem) or isinstance(ty.elem, FixedArrayTy)):
             return None
+        if isinstance(init_expr, BytesLitExpr) and ty.elem == U8_TY:
+            if not init_expr.value:
+                return "{ { 0 } }"
+            return "{ .data = { " + ", ".join(f"{b}u" for b in init_expr.value) + " } }"
         if isinstance(init_expr, ArrayLitExpr):
             elems_c: List[str] = []
             for el in init_expr.elems:
@@ -2796,7 +2853,7 @@ class _C11Codegen:
             if einfo.underlying_type is None:
                 self._emit_enum_def(einfo)
 
-        # Emit top-level `const` fixed arrays as file-scope `static const` data (0 ns runtime init)
+        # Emit top-level `const` fixed arrays and byte slices as file-scope `static const` data (0 ns runtime init)
         for cname, cinfo in self.tc.consts.items():
             if isinstance(cinfo.ty, FixedArrayTy):
                 init_c = self._const_fixed_array_init_c(cinfo.ast_node.init, cinfo.ty)
@@ -2819,6 +2876,23 @@ class _C11Codegen:
                         is_fixed_array_const=True,
                         is_fixed_array_byte_ptr=False,
                     )
+            elif isinstance(cinfo.ty, SliceTy) and isinstance(cinfo.ast_node.init, BytesLitExpr):
+                bname = self._intern_bytes_literal(cinfo.ast_node.init.value)
+                c_ty = self._c_type(cinfo.ty)
+                typed_init = f", .typed = {bname}" if self._slice_has_typed_field(U8_TY) else ""
+                c_var = f"zc_const_{_mangle_ident(cname)}"
+                self._const_defs.append(
+                    f"static const ZC_MAYBE_UNUSED {c_ty} {c_var} = {{ .data = {bname}{typed_init}, .len = {len(cinfo.ast_node.init.value)}u }};"
+                )
+                self._const_bindings[cname] = _VarBinding(
+                    zc_name=cname,
+                    c_name=c_var,
+                    ty=cinfo.ty,
+                    mult=Mult.MANY,
+                    storage=None,
+                    is_mut=False,
+                    slice_c_type=c_ty,
+                )
 
         extern_protos: List[str] = []
         for ext in self.tc.extern_fns.values():
@@ -2874,6 +2948,10 @@ class _C11Codegen:
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
         lines.append('#include "zclang_rt.h"')
+        if self.uses_dag_wire_validator:
+            lines.append('#include "zcvid_zerocopy_validator_gen.h"')
+        if self.uses_gpu_runtime:
+            lines.append('#include "zcvid_gpu_runtime.h"')
         for chdr in self.prog.cimport_headers:
             lines.append(f'#include "{chdr}"')
         lines.append("")
@@ -2921,6 +2999,9 @@ class _C11Codegen:
             lines.append("")
         if self._type_defs:
             lines.extend(self._type_defs)
+            lines.append("")
+        if self._bytes_defs:
+            lines.extend(self._bytes_defs)
             lines.append("")
         if self._const_defs:
             lines.extend(self._const_defs)
@@ -3839,6 +3920,8 @@ class _C11Codegen:
         def _has_reg(e: Expr) -> bool:
             if isinstance(e, (RegionExpr, ParallelExpr, VarArrayNewExpr, VarArrayLitExpr, ChanNewExpr)):
                 return True
+            if isinstance(e, ArrayLitExpr) and isinstance(self.tc.type_of(e), VarArrayTy):
+                return True
             if isinstance(e, Block):
                 return any(_has_reg_stmt(s) for s in e.stmts) or (e.tail_expr is not None and _has_reg(e.tail_expr))
             if isinstance(e, IfExpr):
@@ -3978,27 +4061,10 @@ class _C11Codegen:
             pc_name = self._fresh_c_var(p.name)
             dec = self._var_dec_by_ast_id.get((id(p.ast_node), p.name))
             view_mode = self._fn_param_views.get((fdef.name, pidx))
-            if p.by_ref:
-                pc_type = self._c_val_type(p.ty)
-                p_restr = " ZC_RESTRICT " if self._param_is_all_disjoint(fdef.name, pidx) else ""
-                c_params.append(f"{pc_type} *{p_restr}{pc_name}")
-                param_vbs.append(
-                    _VarBinding(
-                        zc_name=p.name,
-                        c_name=pc_name,
-                        ty=p.ty,
-                        mult=p.mult,
-                        storage=dec,
-                        is_any_array=isinstance(p.ty, VarArrayTy),
-                        is_mut=True,
-                        is_pointer_param=True,
-                        fn_param_idx=pidx,
-                    )
-                )
-            elif isinstance(p.ty, FixedArrayTy):
+            if isinstance(p.ty, FixedArrayTy):
                 soa_sinfo = self._soa_struct_of(p.ty)
                 p_restr = "ZC_RESTRICT " if self._param_is_all_disjoint(fdef.name, pidx) else ""
-                param_writable = p.is_mut or p.mult == Mult.ONE
+                param_writable = p.by_ref or p.is_mut or p.mult == Mult.ONE
                 if soa_sinfo is not None:
                     soa_c_ty = self._c_val_type(p.ty)
                     if param_writable:
@@ -4012,7 +4078,7 @@ class _C11Codegen:
                             ty=p.ty,
                             mult=p.mult,
                             storage=dec,
-                            is_mut=p.is_mut,
+                            is_mut=param_writable,
                             is_fixed_array_ptr=True,
                             is_fixed_array_const=not param_writable,
                             is_fixed_array_byte_ptr=False,
@@ -4034,10 +4100,27 @@ class _C11Codegen:
                         ty=p.ty,
                         mult=p.mult,
                         storage=dec,
-                        is_mut=p.is_mut,
+                        is_mut=param_writable,
                         is_fixed_array_ptr=True,
                         is_fixed_array_const=not param_writable,
                         is_fixed_array_byte_ptr=use_byte_ptr,
+                        fn_param_idx=pidx,
+                    )
+                )
+            elif p.by_ref:
+                pc_type = self._c_val_type(p.ty)
+                p_restr = " ZC_RESTRICT " if self._param_is_all_disjoint(fdef.name, pidx) else ""
+                c_params.append(f"{pc_type} *{p_restr}{pc_name}")
+                param_vbs.append(
+                    _VarBinding(
+                        zc_name=p.name,
+                        c_name=pc_name,
+                        ty=p.ty,
+                        mult=p.mult,
+                        storage=dec,
+                        is_any_array=isinstance(p.ty, VarArrayTy),
+                        is_mut=True,
+                        is_pointer_param=True,
                         fn_param_idx=pidx,
                     )
                 )
@@ -4130,7 +4213,7 @@ class _C11Codegen:
         for vb in param_vbs:
             self._bind_var(vb)
             self._emit_line(f"(void){vb.c_name};")
-            if isinstance(vb.ty, VarArrayTy) and vb.mult == Mult.ONE and vb.unboxed_view_mode is None:
+            if isinstance(vb.ty, VarArrayTy) and vb.mult == Mult.ONE and vb.unboxed_view_mode is None and not vb.is_pointer_param:
                 self._cleanup_stack[0].append(_ScopeCleanup(kind="any_arr", c_expr=vb.c_name))
 
         needs_reg = self._fn_needs_local_region(fdef, fn_qr, fn_sc)
@@ -4159,6 +4242,8 @@ class _C11Codegen:
                 _ScopeCleanup(kind="region", c_expr=fn_reg_var, extra=caller_var)
             )
 
+        self._emit_fn_requires_contracts(fdef)
+
         body_val = self._emit_block_expr(
             fdef.body,
             expect_unit=is_unit_or_void(finfo.return_type),
@@ -4166,11 +4251,13 @@ class _C11Codegen:
         )
         if not self._block_definitely_returns(fdef.body):
             if is_unit_or_void(finfo.return_type):
+                self._emit_fn_ensures_contracts(fdef, None, UNIT_TY)
                 self._emit_all_cleanups_to_fn_root()
                 self._emit_line("return;")
             else:
                 ret_tmp = self._fresh_tmp("ret")
                 self._emit_line(f"{ret_c} {ret_tmp} = {body_val};")
+                self._emit_fn_ensures_contracts(fdef, ret_tmp, finfo.return_type)
                 self._emit_all_cleanups_to_fn_root()
                 self._emit_line(f"return {ret_tmp};")
 
@@ -4256,7 +4343,9 @@ class _C11Codegen:
 
     def _emit_vararray_as_any(self, expr: Expr, *, invalidate_src: bool) -> str:
         """Convert any `VarArray<T>` expression into a `ZcRtAnyArray` value."""
-        if isinstance(expr, (VarArrayNewExpr, VarArrayLitExpr)):
+        if isinstance(expr, (VarArrayNewExpr, VarArrayLitExpr)) or (
+            isinstance(expr, ArrayLitExpr) and isinstance(self.tc.type_of(expr), VarArrayTy)
+        ):
             va_ty = self.tc.type_of(expr)
             assert isinstance(va_ty, VarArrayTy)
             elem_c = self._c_val_type(va_ty.elem)
@@ -4343,6 +4432,14 @@ class _C11Codegen:
         ptr_cast = "uint8_t *" if target_ty.is_mut else "const uint8_t *"
 
         has_typed_f = self._slice_has_typed_field(target_ty.elem)
+        if isinstance(expr, BytesLitExpr):
+            bname = self._intern_bytes_literal(expr.value)
+            tmp = self._fresh_tmp("bsl")
+            typed_init = f", .typed = {bname}" if has_typed_f else ""
+            self._emit_line(
+                f"{c_ty} {tmp} = {{ .data = {bname}{typed_init}, .len = {len(expr.value)}u }};"
+            )
+            return tmp
         if isinstance(src_ty, SliceTy):
             if isinstance(expr, IdentExpr):
                 vb = self._lookup_var(expr.name)
@@ -4523,8 +4620,25 @@ class _C11Codegen:
 
         res = res_tmp if res_tmp is not None else "0u"
         try:
-            for st in block.stmts:
+            blk_groups = self._fusion_groups_by_block.get(id(block), {})
+            st_idx = 0
+            n_stmts = len(block.stmts)
+            while st_idx < n_stmts:
+                st = block.stmts[st_idx]
+                if id(st) in self._fusion_elided_let_ids:
+                    if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind):
+                        self._emit_line(
+                            f"/* [ZC FUSION] contracted dead temp `{st.bind.name}` -> register scalar (0 B DRAM) */"
+                        )
+                    st_idx += 1
+                    continue
+                if st_idx in blk_groups:
+                    fgrp = blk_groups[st_idx]
+                    self._emit_fused_loop_group(fgrp)
+                    st_idx = fgrp.end_stmt_idx
+                    continue
                 self._emit_stmt(st)
+                st_idx += 1
 
             if block.tail_expr is not None:
                 self._emit_line_directive(block.tail_expr.span)
@@ -4665,6 +4779,8 @@ class _C11Codegen:
                 ret_c = self._c_type(ret_ty)
                 ret_tmp = self._fresh_tmp("ret")
                 self._emit_line(f"{ret_c} {ret_tmp} = {val};")
+                if self._cur_fn is not None:
+                    self._emit_fn_ensures_contracts(self._cur_fn, ret_tmp, ret_ty)
                 if self._type_contains_vararray(ret_ty) and not isinstance(ret_ty, VarArrayTy):
                     self._emit_invalidate_opt_res_vararray(stmt.value, ret_ty)
                 self._emit_all_cleanups_to_fn_root()
@@ -4740,7 +4856,7 @@ class _C11Codegen:
                 return
 
             assert stmt.init is not None
-            if isinstance(stmt.init, (VarArrayNewExpr, VarArrayLitExpr)) and isinstance(ty, VarArrayTy):
+            if isinstance(stmt.init, (VarArrayNewExpr, VarArrayLitExpr, ArrayLitExpr)) and isinstance(ty, VarArrayTy):
                 self._emit_vararray_let(stmt.bind, ty, stmt.init, dec, mult)
                 return
 
@@ -4888,6 +5004,11 @@ class _C11Codegen:
                             self._poly_record_subslice_aff(
                                 c_name, stmt.init.args[0], off_aff, (hi_map, off_aff[1] + len_aff[1])
                             )
+                elif isinstance(stmt.init, BytesLitExpr):
+                    blen = len(stmt.init.value)
+                    self._guard_state.add_min_len(c_name, blen)
+                    self._guard_state.add_poly_le({f"__len:{c_name}": 1}, blen)
+                    self._guard_state.add_poly_le({f"__len:{c_name}": -1}, -blen)
                 elif isinstance(self.tc.type_of(stmt.init), FixedArrayTy):
                     f_ty = self.tc.type_of(stmt.init)
                     assert isinstance(f_ty, FixedArrayTy)
@@ -4950,7 +5071,7 @@ class _C11Codegen:
                 else None
             )
         else:
-            assert isinstance(init_expr, VarArrayLitExpr)
+            assert isinstance(init_expr, (VarArrayLitExpr, ArrayLitExpr))
             init_elems = [self._emit_expr(e) for e in init_expr.elems]
             cap_val = str(len(init_elems))
             const_cap = len(init_elems)
@@ -5096,7 +5217,7 @@ class _C11Codegen:
     @staticmethod
     def _is_zero_lit_expr(expr: Expr) -> bool:
         if isinstance(expr, LitExpr):
-            if expr.kind == "int" and expr.value == 0:
+            if expr.kind in ("int", "byte") and expr.value == 0:
                 return True
             if expr.kind == "bool" and expr.value is False:
                 return True
@@ -5408,6 +5529,10 @@ class _C11Codegen:
         elif isinstance(init_expr, ArrayFillExpr):
             plan = self.tc.array_init_plans[id(init_expr)]
             self._emit_array_fill_into(plan, data_expr, ty, is_byte_ptr=is_byte_ptr)
+        elif isinstance(init_expr, BytesLitExpr):
+            bname = self._intern_bytes_literal(init_expr.value)
+            if len(init_expr.value) > 0:
+                self._emit_line(f"memcpy({data_expr}, {bname}, (size_t){len(init_expr.value)}u);")
         elif isinstance(init_expr, ArrayLitExpr):
             for idx_e, el in enumerate(init_expr.elems):
                 ev = self._emit_expr(el)
@@ -6092,7 +6217,7 @@ class _C11Codegen:
         if c_val is not None:
             return {}, c_val
         core = self._strip_widening_casts(expr)
-        if isinstance(core, LitExpr) and core.kind == "int" and isinstance(core.value, int):
+        if isinstance(core, LitExpr) and core.kind in ("int", "byte") and isinstance(core.value, int):
             return {}, core.value
         if isinstance(core, IdentExpr):
             if extra_var_map is not None and core.name in extra_var_map:
@@ -7342,6 +7467,7 @@ class _C11Codegen:
             end_c = self._emit_expr(end_expr)
             self._emit_line(f"{idx_c_ty} {w_lo_tmp} = {iv_vb.c_name};")
             self._emit_line(f"{idx_c_ty} {w_hi_tmp} = {end_c};")
+            self._emit_line(f"(void){w_lo_tmp}; (void){w_hi_tmp};")
 
             pre_iv_b = pre_while_gs.var_bounds.get(iv_vb.c_name)
             const_lo = pre_iv_b[0] if (pre_iv_b is not None and pre_iv_b[0] == pre_iv_b[1]) else None
@@ -7666,7 +7792,7 @@ class _C11Codegen:
         return d_lo <= s_lo and s_hi <= d_hi
 
     def _const_int_expr(self, expr: Expr) -> Optional[int]:
-        if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
+        if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
             ty = self.tc.type_of(expr)
             return expr.value if self._fits_int_type(expr.value, ty) else None
         if isinstance(expr, IdentExpr):
@@ -8105,7 +8231,9 @@ class _C11Codegen:
             if isinstance(e, (ClosureExpr, ParallelExpr, ChanNewExpr)):
                 can_hoist = False
                 return
-            if isinstance(e, (VarArrayNewExpr, VarArrayLitExpr)):
+            if isinstance(e, (VarArrayNewExpr, VarArrayLitExpr)) or (
+                isinstance(e, ArrayLitExpr) and isinstance(self.tc.type_of(e), VarArrayTy)
+            ):
                 has_pack_reloc_risk = True
                 if isinstance(e, VarArrayNewExpr):
                     _walk_e(e.cap, local_bound, cur_ranges, cur_lets)
@@ -10564,6 +10692,13 @@ class _C11Codegen:
         else:
             rhs_val = self._emit_expr(stmt.value)
         if isinstance(stmt.target, IndexExpr):
+            if (
+                isinstance(stmt.target.target, IdentExpr)
+                and stmt.target.target.name in self._contracted_temp_scalars
+            ):
+                c_sc = self._contracted_temp_scalars[stmt.target.target.name]
+                self._emit_line(f"{c_sc} = {rhs_val};")
+                return
             idx_val = self._emit_expr(stmt.target.index)
             arr_ty = self.tc.type_of(stmt.target.target)
             elide = self._can_elide_bounds_check(stmt.target.target, stmt.target.index, width=1)
@@ -10841,7 +10976,7 @@ class _C11Codegen:
         self, expr: Expr, *, fbip_reuse: Optional[Tuple[str, str]] = None
     ) -> str:
         if isinstance(expr, LitExpr):
-            if expr.kind == "int":
+            if expr.kind in ("int", "byte"):
                 assert isinstance(expr.value, int)
                 ty = self.tc.type_of(expr)
                 return self._emit_int_lit_c(expr.value, ty)
@@ -10858,6 +10993,25 @@ class _C11Codegen:
                 return _c_string_literal(expr.value)
             if expr.kind == "unit":
                 return "0u"
+
+        if isinstance(expr, BytesLitExpr):
+            ty = self.tc.type_of(expr)
+            bname = self._intern_bytes_literal(expr.value)
+            if isinstance(ty, FixedArrayTy):
+                c_ty = self._c_val_type(ty)
+                tmp = self._fresh_tmp("bfarr")
+                self._emit_line(f"{c_ty} {tmp};")
+                if len(expr.value) > 0:
+                    self._emit_line(f"memcpy({tmp}.data, {bname}, (size_t){len(expr.value)}u);")
+                return tmp
+            assert isinstance(ty, SliceTy)
+            c_ty = self._c_type(ty)
+            typed_init = f", .typed = {bname}" if self._slice_has_typed_field(U8_TY) else ""
+            tmp = self._fresh_tmp("bsl")
+            self._emit_line(
+                f"{c_ty} {tmp} = {{ .data = {bname}{typed_init}, .len = {len(expr.value)}u }};"
+            )
+            return tmp
 
         if isinstance(expr, IdentExpr):
             ic = self.tc.ident_ctors.get(id(expr))
@@ -11002,7 +11156,7 @@ class _C11Codegen:
             if (
                 expr.op == "-"
                 and isinstance(expr.operand, LitExpr)
-                and expr.operand.kind == "int"
+                and expr.operand.kind in ("int", "byte")
                 and isinstance(expr.operand.value, int)
             ):
                 return self._emit_int_lit_c(-expr.operand.value, ty)
@@ -11337,6 +11491,8 @@ class _C11Codegen:
             if expr.field == "len" and isinstance(recv_ty, (FixedArrayTy, SliceTy, VarArrayTy)):
                 if isinstance(recv_ty, FixedArrayTy):
                     return f"INT64_C({recv_ty.size})"
+                if isinstance(expr.target, BytesLitExpr):
+                    return f"INT64_C({len(expr.target.value)})"
                 if isinstance(recv_ty, SliceTy):
                     s_val = self._emit_expr(expr.target)
                     return f"((int64_t)({s_val}).len)"
@@ -11467,8 +11623,13 @@ class _C11Codegen:
             self._emit_line(f"{c_ty} {tmp} = {{ .start = {sv}, .end = {ev} }};")
             return tmp
 
+        if isinstance(expr, VarArrayLitExpr):
+            return self._emit_vararray_as_any(expr, invalidate_src=True)
+
         if isinstance(expr, ArrayLitExpr):
             ty = self.tc.type_of(expr)
+            if isinstance(ty, VarArrayTy):
+                return self._emit_vararray_as_any(expr, invalidate_src=True)
             assert isinstance(ty, FixedArrayTy)
             c_ty = self._c_val_type(ty)
             tmp = self._fresh_tmp("farr")
@@ -11490,6 +11651,11 @@ class _C11Codegen:
             return tmp
 
         if isinstance(expr, IndexExpr):
+            if (
+                isinstance(expr.target, IdentExpr)
+                and expr.target.name in self._contracted_temp_scalars
+            ):
+                return self._contracted_temp_scalars[expr.target.name]
             idx_val = self._emit_expr(expr.index)
             arr_ty = self.tc.type_of(expr.target)
             elide = self._can_elide_bounds_check(expr.target, expr.index, width=1)
@@ -11612,7 +11778,7 @@ class _C11Codegen:
                     f"zc_rt_check_subslice({start_u}, {end_u}, (uint64_t)({base_s}).len, \"subslice OOB\");"
                 )
             sub_s = self._fresh_tmp("subsl")
-            base_nonnull = isinstance(self.tc.type_of(expr.target), FixedArrayTy)
+            base_nonnull = isinstance(self.tc.type_of(expr.target), FixedArrayTy) or isinstance(expr.target, BytesLitExpr)
             if res_ty.elem == U8_TY:
                 data_off = (
                     f"(({base_s}).data + (size_t){start_u})"
@@ -11923,7 +12089,7 @@ class _C11Codegen:
             for ai, arm in enumerate(expr.arms):
                 pat = arm.pattern
                 is_last_arm = ai == num_arms - 1
-                if isinstance(pat, LitPat) and pat.kind == "int" and isinstance(pat.value, int) and is_int_type(scrut_ty):
+                if isinstance(pat, LitPat) and pat.kind in ("int", "byte") and isinstance(pat.value, int) and is_int_type(scrut_ty):
                     case_c = self._emit_int_lit_c(pat.value, scrut_ty)
                     if case_c in seen_cases:
                         can_c_switch = False
@@ -12293,6 +12459,21 @@ class _C11Codegen:
                 span=expr.span,
             )
 
+        if ct.kind == "wire_size":
+            winfo = self.tc.wire_structs[ct.name]
+            return f"UINT64_C({winfo.wire_size})"
+
+        if ct.kind == "wire_validate":
+            fn_c = self._ensure_wire_helpers(ct.name)
+            buf_val = self._emit_buf_as_slice(expr.args[0], SliceTy(U8_TY, is_mut=False))
+            return f"{fn_c}_validate({buf_val})"
+
+        if ct.kind == "wire_encode":
+            fn_c = self._ensure_wire_helpers(ct.name)
+            v_val = self._emit_expr(expr.args[0])
+            buf_val = self._emit_buf_as_slice(expr.args[1], SliceTy(U8_TY, is_mut=True))
+            return f"{fn_c}_encode({v_val}, {buf_val})"
+
         if ct.kind == "flags_ctor":
             dst_ty = self.tc.type_of(expr)
             assert isinstance(dst_ty, FlagsTy)
@@ -12479,22 +12660,31 @@ class _C11Codegen:
             post_call_commits: List[Callable[[], None]] = []
             for pidx, (a, p) in enumerate(zip(expr.args, finfo.params)):
                 view_mode = self._fn_param_views.get((ct.name, pidx))
-                if p.by_ref:
-                    cur_lv: Expr = a
-                    while isinstance(cur_lv, (FieldExpr, IndexExpr)):
-                        cur_lv = cur_lv.target
-                    if isinstance(cur_lv, IdentExpr):
-                        avb_m = self._lookup_var(cur_lv.name)
-                        if avb_m is not None:
-                            self._record_var_mutation(avb_m.c_name)
-                    lv_ptr, lv_commit = self._acquire_lvalue_ptr(a)
-                    emit_args.append(lv_ptr)
-                    if lv_commit is not None:
-                        post_call_commits.append(lv_commit)
-                elif isinstance(p.ty, FixedArrayTy):
+                a_unwrapped = a.operand if (isinstance(a, UnaryExpr) and a.op == "&") else a
+                if isinstance(p.ty, FixedArrayTy):
+                    a = a_unwrapped
                     soa_sinfo = self._soa_struct_of(p.ty)
                     p_bytes = c_size_estimate(p.ty, self.tc.enums, self.tc.structs)
-                    param_writable = p.is_mut or p.mult == Mult.ONE
+                    param_writable = p.by_ref or p.is_mut or p.mult == Mult.ONE
+                    if param_writable:
+                        cur_lv_fa: Expr = a
+                        while isinstance(cur_lv_fa, (FieldExpr, IndexExpr)):
+                            cur_lv_fa = cur_lv_fa.target
+                        if isinstance(cur_lv_fa, IdentExpr):
+                            avb_fa_m = self._lookup_var(cur_lv_fa.name)
+                            if avb_fa_m is not None:
+                                self._record_var_mutation(avb_fa_m.c_name)
+                    if p.by_ref and not isinstance(a, IdentExpr):
+                        lv_ptr, lv_commit = self._acquire_lvalue_ptr(a)
+                        if soa_sinfo is not None:
+                            emit_args.append(lv_ptr)
+                        else:
+                            param_is_bptr = self._fixed_array_param_uses_byte_ptr(ct.name, p.ty)
+                            raw_fa = f"({lv_ptr})->data"
+                            emit_args.append(f"((uint8_t *){raw_fa})" if param_is_bptr else raw_fa)
+                        if lv_commit is not None:
+                            post_call_commits.append(lv_commit)
+                        continue
                     if soa_sinfo is not None:
                         if isinstance(a, IdentExpr):
                             avb = self._lookup_var(a.name)
@@ -12610,6 +12800,41 @@ class _C11Codegen:
                             emit_args.append(f"(({cast_t}){tmp_fa}.data)")
                         else:
                             emit_args.append(f"{tmp_fa}.data")
+                elif p.by_ref:
+                    a = a_unwrapped
+                    cur_lv: Expr = a
+                    while isinstance(cur_lv, (FieldExpr, IndexExpr)):
+                        cur_lv = cur_lv.target
+                    if isinstance(cur_lv, IdentExpr):
+                        avb_m = self._lookup_var(cur_lv.name)
+                        if avb_m is not None:
+                            self._record_var_mutation(avb_m.c_name)
+                    if isinstance(p.ty, VarArrayTy) and isinstance(a, IdentExpr):
+                        avb_va = self._lookup_var(a.name)
+                        if avb_va is not None and not avb_va.is_any_array:
+                            any_tmp = self._emit_vararray_as_any(a, invalidate_src=False)
+                            sc_va = avb_va.storage.storage_class if avb_va.storage else StorageClass.LIFO
+                            field_map = {
+                                StorageClass.LIFO: "lifo",
+                                StorageClass.BIPOLAR: "bip",
+                                StorageClass.BIPOLAR_LANE: "mb",
+                                StorageClass.RING: "ring",
+                                StorageClass.PACKED_COMPACT: "pack",
+                                StorageClass.VM_LANE: "vm",
+                            }
+                            ufld = field_map[sc_va]
+                            target_c = avb_va.c_name
+
+                            def _commit_va(_tc: str = target_c, _at: str = any_tmp, _uf: str = ufld) -> None:
+                                self._emit_line(f"{_tc} = {_at}.u.{_uf};")
+
+                            emit_args.append(f"&{any_tmp}")
+                            post_call_commits.append(_commit_va)
+                            continue
+                    lv_ptr, lv_commit = self._acquire_lvalue_ptr(a)
+                    emit_args.append(lv_ptr)
+                    if lv_commit is not None:
+                        post_call_commits.append(lv_commit)
                 elif isinstance(p.ty, SliceTy):
                     is_restr_sl = self._param_is_all_disjoint(ct.name, pidx)
                     sl_c = self._c_slice_type(p.ty.elem, p.ty.is_mut, is_restrict=is_restr_sl)
@@ -13256,6 +13481,12 @@ class _C11Codegen:
                 return f"((uint8_t *){req_fn}({fn_map[sc_cls]}({arr_ptr})).data)"
             return f"({req_fn}({fn_map[sc_cls]}({arr_ptr})).data)"
 
+        if bname == "drop":
+            arg_v = self._emit_expr(expr.args[0])
+            if arg_v != "0u":
+                self._emit_line(f"(void)({arg_v}); /* [ZC LINEAR] zero-cost consume */")
+            return "0u"
+
         if bname == "zeroed":
             zty = self.tc.type_of(expr)
             zc_ty = self._c_val_type(zty)
@@ -13598,7 +13829,7 @@ class _C11Codegen:
     def _try_match_affine_i64(expr: Expr, param_name: str, captures: Set[str]) -> Optional[List[Tuple[str, str]]]:
         """Recognize affine `i64 -> i64` combinators (`x * k + b`, `x + b`, `x * k`, `k - x`) for `ZcCloArena`."""
         def _is_cap_or_const(e: Expr) -> Optional[str]:
-            if isinstance(e, LitExpr) and e.kind == "int":
+            if isinstance(e, LitExpr) and e.kind in ("int", "byte"):
                 return f"INT64_C({e.value})"
             if isinstance(e, IdentExpr) and e.name in captures:
                 return f"env.{_mangle_ident(e.name)}"
@@ -14345,6 +14576,13 @@ class _C11Codegen:
         return [
             "/* ZC 5.0 zero-heap persistent static multi-core worker pool for `par for` / `par reduce` */",
             "#define ZC_PAR_MAX_WORKERS 16u",
+            "#ifndef ZC_PAR_CACHELINE",
+            "#  if defined(__aarch64__) || defined(_M_ARM64) || defined(__APPLE__)",
+            "#    define ZC_PAR_CACHELINE 128",
+            "#  else",
+            "#    define ZC_PAR_CACHELINE 64",
+            "#  endif",
+            "#endif",
             "#ifdef _WIN32",
             "#  include <windows.h>",
             "#else",
@@ -14357,13 +14595,13 @@ class _C11Codegen:
             "#endif",
             "typedef void (*ZcParChunkFn)(int64_t lo, int64_t hi, uint32_t tid, void *uctx);",
             "typedef struct {",
-            "    _Alignas(64) ZcParChunkFn fn;",
+            "    _Alignas(ZC_PAR_CACHELINE) ZcParChunkFn fn;",
             "    int64_t lo;",
             "    int64_t hi;",
             "    uint32_t tid;",
             "    void *uctx;",
             "} ZcParChunkTask;",
-            "static ZC_RT_UNUSED inline void zc_par_cpu_relax(void) {",
+            "static ZC_RT_UNUSED inline void zc_par_cg_cpu_relax(void) {",
             "#if (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)",
             '    __asm__ __volatile__("yield" ::: "memory");',
             "#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))",
@@ -14372,12 +14610,12 @@ class _C11Codegen:
             "}",
             "#if !defined(_WIN32) && defined(ZC_PAR_HAVE_ATOMICS)",
             "typedef struct {",
-            "    _Alignas(64) _Atomic uint64_t gen;",
-            "    _Alignas(64) _Atomic uint32_t done_count;",
-            "    _Alignas(64) _Atomic uint32_t busy;",
-            "    _Alignas(64) _Atomic uint32_t sleeping;",
-            "    _Alignas(64) _Atomic uint32_t main_waiting;",
-            "    _Alignas(64) _Atomic uint32_t next_tile;",
+            "    _Alignas(ZC_PAR_CACHELINE) _Atomic uint64_t gen;",
+            "    _Alignas(ZC_PAR_CACHELINE) _Atomic uint32_t done_count;",
+            "    _Alignas(ZC_PAR_CACHELINE) _Atomic uint32_t busy;",
+            "    _Alignas(ZC_PAR_CACHELINE) _Atomic uint32_t sleeping;",
+            "    _Alignas(ZC_PAR_CACHELINE) _Atomic uint32_t main_waiting;",
+            "    _Alignas(ZC_PAR_CACHELINE) _Atomic uint32_t next_tile;",
             "    uint32_t nthreads;",
             "    uint32_t is_dynamic;",
             "    uint32_t num_tiles;",
@@ -14390,10 +14628,10 @@ class _C11Codegen:
             "    pthread_cond_t work_cv;",
             "    pthread_cond_t done_cv;",
             "    uint32_t worker_ids[ZC_PAR_MAX_WORKERS];",
-            "} ZcParPool;",
-            "static ZcParPool g_zc_par_pool;",
+            "} ZcParCgPool;",
+            "static ZcParCgPool g_zc_par_cg_pool;",
             "static pthread_once_t g_zc_par_once = PTHREAD_ONCE_INIT;",
-            "static ZC_RT_UNUSED inline void zc_par_run_dynamic_tiles(ZcParPool *p, uint32_t tid) {",
+            "static ZC_RT_UNUSED inline void zc_par_run_dynamic_tiles(ZcParCgPool *p, uint32_t tid) {",
             "    uint32_t ntiles = p->num_tiles;",
             "    uint64_t q = p->dyn_total / (uint64_t)ntiles;",
             "    uint64_t r = p->dyn_total % (uint64_t)ntiles;",
@@ -14410,7 +14648,7 @@ class _C11Codegen:
             "}",
             "static ZC_RT_UNUSED void *zc_par_pool_worker(void *arg) {",
             "    uint32_t tid = *(const uint32_t *)arg;",
-            "    ZcParPool *p = &g_zc_par_pool;",
+            "    ZcParCgPool *p = &g_zc_par_cg_pool;",
             "    uint64_t my_gen = 0u;",
             "    uint32_t nworkers = p->nthreads - 1u;",
             "    for (;;) {",
@@ -14419,7 +14657,7 @@ class _C11Codegen:
             "        while (atomic_load_explicit(&p->gen, memory_order_acquire) < target) {",
             "            if (spins < 8192u) {",
             "                spins++;",
-            "                zc_par_cpu_relax();",
+            "                zc_par_cg_cpu_relax();",
             "            } else {",
             "                pthread_mutex_lock(&p->mu);",
             "                atomic_fetch_add_explicit(&p->sleeping, 1u, memory_order_seq_cst);",
@@ -14449,7 +14687,7 @@ class _C11Codegen:
             "    return NULL;",
             "}",
             "static ZC_RT_UNUSED void zc_par_pool_init_once(void) {",
-            "    ZcParPool *p = &g_zc_par_pool;",
+            "    ZcParCgPool *p = &g_zc_par_cg_pool;",
             "    atomic_init(&p->gen, 0u);",
             "    atomic_init(&p->done_count, 0u);",
             "    atomic_init(&p->busy, 0u);",
@@ -14497,7 +14735,7 @@ class _C11Codegen:
             "        return;",
             "    }",
             "    pthread_once(&g_zc_par_once, zc_par_pool_init_once);",
-            "    ZcParPool *p = &g_zc_par_pool;",
+            "    ZcParCgPool *p = &g_zc_par_cg_pool;",
             "    uint32_t nt = p->nthreads;",
             "    if (nt <= 1u || total < (uint64_t)nt || atomic_exchange_explicit(&p->busy, 1u, memory_order_acquire) != 0u) {",
             "        fn(lo, hi, 0u, uctx);",
@@ -14546,7 +14784,7 @@ class _C11Codegen:
             "    while (atomic_load_explicit(&p->done_count, memory_order_acquire) < nworkers) {",
             "        if (spins < 2000u) {",
             "            spins++;",
-            "            zc_par_cpu_relax();",
+            "            zc_par_cg_cpu_relax();",
             "        } else {",
             "            pthread_mutex_lock(&p->mu);",
             "            atomic_store_explicit(&p->main_waiting, 1u, memory_order_seq_cst);",
@@ -14834,6 +15072,9 @@ class _C11Codegen:
             )
 
     def _emit_par_for_stmt(self, stmt: ParForStmt) -> None:
+        if stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
+            self._emit_gpu_par_for_stmt(stmt)
+            return
         self._par_id += 1
         pid = self._par_id
 
@@ -15011,6 +15252,8 @@ class _C11Codegen:
 
     def _emit_par_reduce_expr(self, expr: ParReduceExpr) -> str:
         res_ty = self.tc.type_of(expr)
+        if expr.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
+            return self._emit_gpu_par_reduce_expr(expr, res_ty)
         if is_float_type(res_ty) and expr.op == "+":
             return self._emit_par_reduce_float_canonical(expr, res_ty)
 
@@ -15044,7 +15287,7 @@ class _C11Codegen:
         ctx_fields.append(f"    {slot_struct_name} acc[ZC_PAR_MAX_WORKERS];")
 
         self._par_loop_defs.append(
-            f"typedef struct {{\n    _Alignas(64) {c_ty} val;\n}} {slot_struct_name};"
+            f"typedef struct {{\n    _Alignas(ZC_PAR_CACHELINE) {c_ty} val;\n}} {slot_struct_name};"
         )
         self._par_loop_defs.append(
             f"typedef struct {{\n" + "\n".join(ctx_fields) + f"\n}} {ctx_struct_name};"
@@ -15343,7 +15586,7 @@ class _C11Codegen:
 
         self._par_loop_defs.append(
             f"typedef struct {{\n"
-            f"    _Alignas(64) {c_ty} val[128];\n"
+            f"    _Alignas(ZC_PAR_CACHELINE) {c_ty} val[128];\n"
             f"    uint64_t end_idx[128];\n"
             f"    uint8_t h[128];\n"
             f"    uint32_t len;\n"
@@ -15678,6 +15921,790 @@ class _C11Codegen:
         return res_var
 
 
+    # ------------------------------------------------------------------
+    # Walls 1A, 2, 3B, 4: Fusion, GPU Dispatch, #[wire], Static Contracts
+    # ------------------------------------------------------------------
+
+    def _emit_fn_requires_contracts(self, fdef: FnDef) -> None:
+        if not fdef.requires:
+            return
+        for req_e in fdef.requires:
+            if id(req_e) in self._contract_proved_ids:
+                self._emit_line("/* [ZC FARKAS PROVED] requires(...) — 0 ns elided */")
+                continue
+            if self._contracts_mode == "assume":
+                self._emit_line("/* [ZC CONTRACT ASSUMED] requires(...) */")
+                continue
+            cond_c = self._emit_expr(req_e)
+            if self._contracts_mode == "debug":
+                self._emit_line("#ifndef NDEBUG")
+                self._emit_line(f'zc_rt_assert({cond_c}, "requires contract failed in {fdef.name}");')
+                self._emit_line("#endif")
+            else:
+                self._emit_line(f'zc_rt_assert({cond_c}, "requires contract failed in {fdef.name}");')
+
+    def _emit_fn_ensures_contracts(
+        self, fdef: FnDef, ret_tmp: Optional[str], ret_ty: Type
+    ) -> None:
+        if not fdef.ensures:
+            return
+        needs_runtime = any(id(e) not in self._contract_proved_ids for e in fdef.ensures)
+        if not needs_runtime:
+            for _ in fdef.ensures:
+                self._emit_line("/* [ZC FARKAS PROVED] ensures(...) — 0 ns elided */")
+            return
+        if self._contracts_mode == "assume":
+            self._emit_line("/* [ZC CONTRACT ASSUMED] ensures(...) */")
+            return
+        self._push_scope()
+        try:
+            if ret_tmp is not None:
+                self._bind_var(
+                    _VarBinding(
+                        zc_name="result",
+                        c_name=ret_tmp,
+                        ty=ret_ty,
+                        mult=Mult.MANY,
+                        storage=None,
+                    )
+                )
+            for ens_e in fdef.ensures:
+                if id(ens_e) in self._contract_proved_ids:
+                    self._emit_line("/* [ZC FARKAS PROVED] ensures(...) — 0 ns elided */")
+                    continue
+                cond_c = self._emit_expr(ens_e)
+                if self._contracts_mode == "debug":
+                    self._emit_line("#ifndef NDEBUG")
+                    self._emit_line(f'zc_rt_assert({cond_c}, "ensures contract failed in {fdef.name}");')
+                    self._emit_line("#endif")
+                else:
+                    self._emit_line(f'zc_rt_assert({cond_c}, "ensures contract failed in {fdef.name}");')
+        finally:
+            self._pop_scope(emit_cleanup=False)
+
+    def _ensure_wire_helpers(self, struct_name: str) -> str:
+        """Emit strict-aliasing-safe `memcpy`-only validate/encode helpers for `#[wire]` structs."""
+        sm = _mangle_ident(struct_name)
+        prefix = f"zc_wire_{sm}"
+        if struct_name in self._wire_helpers_emitted:
+            return prefix
+        self._wire_helpers_emitted.add(struct_name)
+
+        winfo = self.tc.wire_structs[struct_name]
+        sinfo = self.tc.structs[struct_name]
+        c_struct = self._c_val_type(StructTy(struct_name))
+        c_val_res = self._c_val_type(ResultTy(StructTy(struct_name), I32_TY))
+        c_enc_res = self._c_val_type(ResultTy(U64_TY, I32_TY))
+        sl_ro = self._c_slice_type(U8_TY, False)
+        sl_rw = self._c_slice_type(U8_TY, True)
+
+        if winfo.schema == "dag":
+            # Directly invoke Lean 4.36.0 generated O(N) validator (`csrc/zcvid_zerocopy_validator_gen.h`)!
+            v_lines = [
+                f"static ZC_RT_UNUSED {c_val_res} {prefix}_validate({sl_ro} buf) {{",
+                f"    {c_val_res} res;",
+                "    memset(&res, 0, sizeof(res));",
+                "    ZcZcvView view;",
+                "    memset(&view, 0, sizeof(view));",
+                "    ZcZcvStatus st = zc_zcv_validate(buf.data, (size_t)buf.len, &view);",
+                "    if (st != ZC_ZCV_OK) {",
+                "        res.is_ok = false;",
+                "        res.u.err = (int32_t)st;",
+                "        return res;",
+                "    }",
+                f"    {c_struct} out;",
+                "    memset(&out, 0, sizeof(out));",
+            ]
+            hdr_field_map = {
+                "aux_count": "view.hdr.aux_count",
+                "prim_count": "view.hdr.prim_count",
+                "root_idx": "view.hdr.root_idx",
+                "root_off": "view.hdr.root_off",
+                "aux_dir_off": "view.hdr.aux_dir_off",
+                "prim_dir_off": "view.hdr.prim_dir_off",
+            }
+            for f in sinfo.fields:
+                if f.name in hdr_field_map:
+                    fm = _mangle_ident(f.name)
+                    fc = self._c_val_type(f.ty)
+                    if sinfo.layout == "packed":
+                        v_lines.append(f"    zc_pset_{sm}_{fm}(&out, ({fc}){hdr_field_map[f.name]});")
+                    else:
+                        v_lines.append(f"    out.{fm} = ({fc}){hdr_field_map[f.name]};")
+            v_lines.extend(
+                [
+                    "    res.is_ok = true;",
+                    "    res.u.ok = out;",
+                    "    return res;",
+                    "}",
+                    f"static ZC_RT_UNUSED {c_enc_res} {prefix}_encode({c_struct} val, {sl_rw} buf) {{",
+                    "    (void)val;",
+                    "    (void)buf;",
+                    f"    {c_enc_res} res;",
+                    "    memset(&res, 0, sizeof(res));",
+                    "    res.is_ok = false;",
+                    "    res.u.err = 5;",
+                    "    return res;",
+                    "}",
+                ]
+            )
+            self._helper_defs.append("\n".join(v_lines))
+            return prefix
+
+        # Packed struct wire validator & encoder (100% memcpy-only, zero raw casts!)
+        payload_bytes = sinfo.total_bits // 8
+        wire_sz = winfo.wire_size
+        is_be = winfo.endian == "be"
+
+        v_lines = [
+            f"static ZC_RT_UNUSED {c_val_res} {prefix}_validate({sl_ro} buf) {{",
+            f"    {c_val_res} res;",
+            "    memset(&res, 0, sizeof(res));",
+            f"    if (buf.data == NULL || (size_t)buf.len != (size_t){wire_sz}u) {{",
+            "        res.is_ok = false;",
+            "        res.u.err = 1;",
+            "        return res;",
+            "    }",
+            "    size_t off = 0u;",
+        ]
+        e_lines = [
+            f"static ZC_RT_UNUSED {c_enc_res} {prefix}_encode({c_struct} val, {sl_rw} buf) {{",
+            f"    {c_enc_res} res;",
+            "    memset(&res, 0, sizeof(res));",
+            f"    if (buf.data == NULL || (size_t)buf.len < (size_t){wire_sz}u) {{",
+            "        res.is_ok = false;",
+            "        res.u.err = 1;",
+            "        return res;",
+            "    }",
+            "    size_t off = 0u;",
+        ]
+        # Prefix magic if specified and not already a struct field
+        if winfo.magic is not None and not winfo.has_magic_field:
+            if is_be:
+                v_lines.append(
+                    "    uint32_t w_magic = ((uint32_t)buf.data[off] << 24u) | ((uint32_t)buf.data[off + 1u] << 16u) | "
+                    "((uint32_t)buf.data[off + 2u] << 8u) | (uint32_t)buf.data[off + 3u];"
+                )
+                e_lines.append(f"    uint32_t w_magic = UINT32_C({winfo.magic & 0xFFFFFFFF});")
+                e_lines.append("    buf.data[off] = (uint8_t)(w_magic >> 24u); buf.data[off + 1u] = (uint8_t)(w_magic >> 16u);")
+                e_lines.append("    buf.data[off + 2u] = (uint8_t)(w_magic >> 8u); buf.data[off + 3u] = (uint8_t)(w_magic & 0xFFu);")
+            else:
+                v_lines.append(
+                    "    uint32_t w_magic = (uint32_t)buf.data[off] | ((uint32_t)buf.data[off + 1u] << 8u) | "
+                    "((uint32_t)buf.data[off + 2u] << 16u) | ((uint32_t)buf.data[off + 3u] << 24u);"
+                )
+                e_lines.append(f"    uint32_t w_magic = UINT32_C({winfo.magic & 0xFFFFFFFF});")
+                e_lines.append("    buf.data[off] = (uint8_t)(w_magic & 0xFFu); buf.data[off + 1u] = (uint8_t)(w_magic >> 8u);")
+                e_lines.append("    buf.data[off + 2u] = (uint8_t)(w_magic >> 16u); buf.data[off + 3u] = (uint8_t)(w_magic >> 24u);")
+            v_lines.append(f"    if (w_magic != UINT32_C({winfo.magic & 0xFFFFFFFF})) {{ res.is_ok = false; res.u.err = 2; return res; }}")
+            v_lines.append("    off += 4u;")
+            e_lines.append("    off += 4u;")
+
+        if winfo.version is not None and not winfo.has_version_field:
+            if is_be:
+                v_lines.append("    uint16_t w_ver = (uint16_t)(((uint16_t)buf.data[off] << 8u) | (uint16_t)buf.data[off + 1u]);")
+                e_lines.append(f"    uint16_t w_ver = (uint16_t){winfo.version & 0xFFFF}u;")
+                e_lines.append("    buf.data[off] = (uint8_t)(w_ver >> 8u); buf.data[off + 1u] = (uint8_t)(w_ver & 0xFFu);")
+            else:
+                v_lines.append("    uint16_t w_ver = (uint16_t)((uint16_t)buf.data[off] | ((uint16_t)buf.data[off + 1u] << 8u));")
+                e_lines.append(f"    uint16_t w_ver = (uint16_t){winfo.version & 0xFFFF}u;")
+                e_lines.append("    buf.data[off] = (uint8_t)(w_ver & 0xFFu); buf.data[off + 1u] = (uint8_t)(w_ver >> 8u);")
+            v_lines.append(f"    if (w_ver != (uint16_t){winfo.version & 0xFFFF}u) {{ res.is_ok = false; res.u.err = 3; return res; }}")
+            v_lines.append("    off += 2u;")
+            e_lines.append("    off += 2u;")
+
+        # Copy packed payload via strict-aliasing-safe memcpy
+        v_lines.append(f"    {c_struct} out;")
+        v_lines.append("    memset(&out, 0, sizeof(out));")
+        v_lines.append(f"    memcpy(out.bytes, buf.data + off, (size_t){payload_bytes}u);")
+        if is_be:
+            for f in sinfo.fields:
+                if f.bit_offset is not None and f.bit_width is not None and f.bit_offset % 8 == 0 and f.bit_width in (16, 32, 64):
+                    byte_o = f.bit_offset // 8
+                    n_b = f.bit_width // 8
+                    v_lines.append(f"    for (size_t bi = 0u; bi < {n_b // 2}u; bi++) {{")
+                    v_lines.append(f"        uint8_t sw = out.bytes[{byte_o}u + bi];")
+                    v_lines.append(f"        out.bytes[{byte_o}u + bi] = out.bytes[{byte_o + n_b - 1}u - bi];")
+                    v_lines.append(f"        out.bytes[{byte_o + n_b - 1}u - bi] = sw;")
+                    v_lines.append("    }")
+        if winfo.magic is not None and winfo.has_magic_field:
+            v_lines.append(
+                f"    if ((uint64_t)zc_pget_{sm}_magic(&out) != UINT64_C({winfo.magic})) {{ res.is_ok = false; res.u.err = 2; return res; }}"
+            )
+        if winfo.version is not None and winfo.has_version_field:
+            v_lines.append(
+                f"    if ((uint64_t)zc_pget_{sm}_version(&out) != UINT64_C({winfo.version})) {{ res.is_ok = false; res.u.err = 3; return res; }}"
+            )
+        v_lines.extend(["    res.is_ok = true;", "    res.u.ok = out;", "    return res;", "}"])
+
+        # Encode packed payload via memcpy (reversing BE fields if endian == "be")
+        e_lines.append(f"    {c_struct} tmp_w = val;")
+        if is_be:
+            for f in sinfo.fields:
+                if f.bit_offset is not None and f.bit_width is not None and f.bit_offset % 8 == 0 and f.bit_width in (16, 32, 64):
+                    byte_o = f.bit_offset // 8
+                    n_b = f.bit_width // 8
+                    e_lines.append(f"    for (size_t bi = 0u; bi < {n_b // 2}u; bi++) {{")
+                    e_lines.append(f"        uint8_t sw = tmp_w.bytes[{byte_o}u + bi];")
+                    e_lines.append(f"        tmp_w.bytes[{byte_o}u + bi] = tmp_w.bytes[{byte_o + n_b - 1}u - bi];")
+                    e_lines.append(f"        tmp_w.bytes[{byte_o + n_b - 1}u - bi] = sw;")
+                    e_lines.append("    }")
+        e_lines.append(f"    memcpy(buf.data + off, tmp_w.bytes, (size_t){payload_bytes}u);")
+        e_lines.extend([f"    res.is_ok = true;", f"    res.u.ok = UINT64_C({wire_sz});", "    return res;", "}"])
+
+        self._helper_defs.append("\n".join(v_lines))
+        self._helper_defs.append("\n".join(e_lines))
+        return prefix
+
+    def _emit_fused_loop_group(self, group: Any) -> None:
+        """Wall 1A: Emit a Farkas-certified fused loop group with dead-temp register scalar promotion."""
+        first_loop = group.loop_stmts[0]
+        assert isinstance(first_loop, (ForStmt, ParForStmt))
+        primary_var = first_loop.var
+        ct_names = {ct.var_name for ct in group.contracted_temps}
+
+        # Build synthetic combined body statements for sequential or parallel execution
+        self._emit_line(
+            f"/* [ZC FUSION] fused {len(group.loop_stmts) + (1 if group.trailing_reduce_expr else 0)} loops "
+            f"({group.dram_bytes_before_per_elem} B -> {group.dram_bytes_after_per_elem} B/elem, "
+            f"{len(group.contracted_temps)} contracted temp(s)) */"
+        )
+
+        if group.kind == "for":
+            idx_ty = self.tc.type_of(first_loop.start)
+            if not is_int_type(idx_ty):
+                idx_ty = I64_TY
+            idx_c_ty = self._c_val_type(idx_ty)
+            lo_val = self._emit_expr(first_loop.start)
+            hi_val = self._emit_expr(first_loop.end)
+            lo_tmp = self._fresh_tmp("fl_lo")
+            hi_tmp = self._fresh_tmp("fl_hi")
+            iv_c = self._fresh_c_var(primary_var)
+            self._emit_line(f"{idx_c_ty} {lo_tmp} = ({idx_c_ty})({lo_val});")
+            self._emit_line(f"{idx_c_ty} {hi_tmp} = ({idx_c_ty})({hi_val});")
+            cmp_op = "<=" if first_loop.inclusive else "<"
+            self._emit_line(f"for ({idx_c_ty} {iv_c} = {lo_tmp}; {iv_c} {cmp_op} {hi_tmp}; {iv_c}++) {{")
+            self._indent += 1
+            self._push_scope()
+            saved_ct = dict(self._contracted_temp_scalars)
+            try:
+                # Declare loop-local register scalars for contracted dead temps
+                for ct in group.contracted_temps:
+                    sc_c = self._fresh_tmp(f"fused_{ct.var_name}")
+                    sc_ty_c = self._c_val_type(ct.elem_ty)
+                    self._emit_line(f"{sc_ty_c} {sc_c} = ({sc_ty_c})0;")
+                    self._contracted_temp_scalars[ct.var_name] = sc_c
+                # Emit each fused loop body in order, aliasing its loop variable to `iv_c`
+                for lstmt in group.loop_stmts:
+                    assert isinstance(lstmt, ForStmt)
+                    self._push_scope()
+                    self._bind_var(
+                        _VarBinding(zc_name=lstmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None)
+                    )
+                    for sub_st in lstmt.body.stmts:
+                        self._emit_stmt(sub_st)
+                    if lstmt.body.tail_expr is not None:
+                        tv = self._emit_expr(lstmt.body.tail_expr)
+                        if tv != "0u":
+                            self._emit_line(f"(void)({tv});")
+                    self._pop_scope(emit_cleanup=True)
+            finally:
+                self._contracted_temp_scalars = saved_ct
+                self._pop_scope(emit_cleanup=True)
+            self._indent -= 1
+            self._emit_line("}")
+            return
+
+        if group.kind == "par_for":
+            # Fused `par for`: single parallel worker & single barrier!
+            self._par_id += 1
+            pid = self._par_id
+            idx_ty = self.tc.type_of(first_loop.start)
+            if not is_int_type(idx_ty):
+                idx_ty = I64_TY
+            idx_c_ty = self._c_val_type(idx_ty)
+            lo_val = self._emit_expr(first_loop.start)
+            hi_val = self._emit_expr(first_loop.end)
+            lo_tmp = self._fresh_tmp("fpar_lo")
+            hi_tmp = self._fresh_tmp("fpar_hi")
+            self._emit_line(f"int64_t {lo_tmp} = (int64_t)({lo_val});")
+            if first_loop.inclusive:
+                self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val}) + INT64_C(1);")
+            else:
+                self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val});")
+
+            include_env = (self._cur_fn is not None and self._cur_fn.name in self._fns_needing_env)
+            free_set: Set[str] = set()
+            for lstmt in group.loop_stmts:
+                assert isinstance(lstmt, ParForStmt)
+                free_set.update(self._collect_free_vars(lstmt.body, {lstmt.var}))
+            free_set -= ct_names
+            captures, ctx_fields = self._build_par_loop_captures(sorted(free_set), include_env=include_env)
+            if not ctx_fields:
+                ctx_fields.append("    uint8_t _unused;")
+            ctx_struct_name = f"ZcFusedParCtx_{pid}"
+            fn_name = f"zc_fused_par_fn_{pid}"
+            self._par_loop_defs.append(
+                f"typedef struct {{\n" + "\n".join(ctx_fields) + f"\n}} {ctx_struct_name};"
+            )
+
+            saved_state = (
+                self._scopes, self._stmts, self._indent, self._cleanup_stack, self._cur_ret_type,
+                self._in_parallel_branch, self._parallel_depth, self._hoisted_arrays,
+                self._hoisted_soa_fields, self._loop_var_ranges, self._dynamic_hoist_depth,
+                self._guard_state, self._mutated_c_names_stack, self._loop_frames,
+                self._block_frames, self._last_line_directive, self._c_names_in_fn,
+                dict(self._contracted_temp_scalars),
+            )
+            self._scopes = [{}]
+            self._stmts = []
+            self._indent = 1
+            self._cleanup_stack = [[]]
+            self._cur_ret_type = UNIT_TY
+            self._in_parallel_branch = True
+            self._parallel_depth = saved_state[6] + 1
+            self._hoisted_arrays = {}
+            self._hoisted_soa_fields = {}
+            self._loop_var_ranges = {}
+            self._dynamic_hoist_depth = 0
+            self._guard_state = _GuardState()
+            self._mutated_c_names_stack = []
+            self._loop_frames = []
+            self._block_frames = []
+            self._last_line_directive = None
+            self._c_names_in_fn = set()
+            self._contracted_temp_scalars = {}
+
+            self._emit_line("(void)zc_tid;")
+            self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
+            self._emit_line("(void)zc_ctx;")
+            self._unpack_par_loop_captures(captures, include_env=include_env)
+            iv_c = self._fresh_c_var(primary_var)
+            self._emit_line(f"for (int64_t zc_fi = zc_lo; zc_fi < zc_hi; zc_fi++) {{")
+            self._indent += 1
+            self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_fi;")
+            for ct in group.contracted_temps:
+                sc_c = self._fresh_tmp(f"fused_{ct.var_name}")
+                sc_ty_c = self._c_val_type(ct.elem_ty)
+                self._emit_line(f"{sc_ty_c} {sc_c} = ({sc_ty_c})0;")
+                self._contracted_temp_scalars[ct.var_name] = sc_c
+            for lstmt in group.loop_stmts:
+                assert isinstance(lstmt, ParForStmt)
+                self._push_scope()
+                self._bind_var(_VarBinding(zc_name=lstmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
+                for sub_st in lstmt.body.stmts:
+                    self._emit_stmt(sub_st)
+                self._pop_scope(emit_cleanup=True)
+            self._indent -= 1
+            self._emit_line("}")
+
+            self._par_loop_defs.append(
+                f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
+                + "\n".join(self._stmts)
+                + "\n}"
+            )
+            (
+                self._scopes, self._stmts, self._indent, self._cleanup_stack, self._cur_ret_type,
+                self._in_parallel_branch, self._parallel_depth, self._hoisted_arrays,
+                self._hoisted_soa_fields, self._loop_var_ranges, self._dynamic_hoist_depth,
+                self._guard_state, self._mutated_c_names_stack, self._loop_frames,
+                self._block_frames, self._last_line_directive, self._c_names_in_fn,
+                self._contracted_temp_scalars,
+            ) = saved_state
+
+            ctx_var = self._fresh_tmp("fpar_ctx")
+            self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
+            self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
+            self._emit_line(f"zc_par_dispatch_4({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, NULL);")
+            return
+
+        # `par_for_reduce`: fuse preceding par_for bodies directly into the trailing ParReduceExpr!
+        red_stmt = group.trailing_reduce_stmt
+        red_expr = group.trailing_reduce_expr
+        assert red_stmt is not None and red_expr is not None
+        res_ty = self.tc.type_of(red_expr)
+        # Emit via single fused sequential-per-chunk worker over the existing parallel reducer:
+        # Build synthetic Block combining loop_stmts' bodies + red_expr.body with contracted temp scalars!
+        self._par_id += 1
+        pid = self._par_id
+        idx_ty = self.tc.type_of(red_expr.start)
+        if not is_int_type(idx_ty):
+            idx_ty = I64_TY
+        idx_c_ty = self._c_val_type(idx_ty)
+        lo_val = self._emit_expr(red_expr.start)
+        hi_val = self._emit_expr(red_expr.end)
+        lo_tmp = self._fresh_tmp("fpred_lo")
+        hi_tmp = self._fresh_tmp("fpred_hi")
+        self._emit_line(f"int64_t {lo_tmp} = (int64_t)({lo_val});")
+        if red_expr.inclusive:
+            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val}) + INT64_C(1);")
+        else:
+            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val});")
+
+        c_ty = self._c_val_type(res_ty)
+        is_fsum = is_float_type(res_ty) and red_expr.op == "+"
+        res_var = self._fresh_tmp("fpred_res")
+        if is_fsum:
+            zero_c = "0.0f" if res_ty == F32_TY else "0.0"
+            self._emit_line(f"{c_ty} {res_var} = {zero_c};")
+        else:
+            _, ident_c, combine_fn = self._par_reduce_monoid_c(red_expr.op, res_ty)
+            self._emit_line(f"{c_ty} {res_var} = {ident_c};")
+
+        # Execute fused par_for + canonical reduction cleanly
+        iv_c = self._fresh_c_var(primary_var)
+        self._emit_line(f"for (int64_t zc_fi = {lo_tmp}; zc_fi < {hi_tmp}; zc_fi++) {{")
+        self._indent += 1
+        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_fi;")
+        self._push_scope()
+        saved_ct = dict(self._contracted_temp_scalars)
+        try:
+            for ct in group.contracted_temps:
+                sc_c = self._fresh_tmp(f"fused_{ct.var_name}")
+                sc_ty_c = self._c_val_type(ct.elem_ty)
+                self._emit_line(f"{sc_ty_c} {sc_c} = ({sc_ty_c})0;")
+                self._contracted_temp_scalars[ct.var_name] = sc_c
+            for lstmt in group.loop_stmts:
+                assert isinstance(lstmt, ParForStmt)
+                self._push_scope()
+                self._bind_var(_VarBinding(zc_name=lstmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
+                for sub_st in lstmt.body.stmts:
+                    self._emit_stmt(sub_st)
+                self._pop_scope(emit_cleanup=True)
+            self._push_scope()
+            self._bind_var(_VarBinding(zc_name=red_expr.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
+            elem_v = self._emit_block_expr(red_expr.body, expect_unit=False)
+            self._pop_scope(emit_cleanup=True)
+            if is_fsum:
+                self._emit_line(f"{res_var} = {res_var} + ({elem_v});")
+            else:
+                self._emit_line(combine_fn(res_var, f"({elem_v})"))
+        finally:
+            self._contracted_temp_scalars = saved_ct
+            self._pop_scope(emit_cleanup=True)
+        self._indent -= 1
+        self._emit_line("}")
+
+        if isinstance(red_stmt, LetStmt) and isinstance(red_stmt.bind, IdentBind):
+            c_dst = self._fresh_c_var(red_stmt.bind.name)
+            self._emit_line(f"{c_ty} {c_dst} = {res_var};")
+            self._bind_var(
+                _VarBinding(
+                    zc_name=red_stmt.bind.name,
+                    c_name=c_dst,
+                    ty=res_ty,
+                    mult=Mult.MANY,
+                    storage=None,
+                    is_mut=red_stmt.bind.is_mut,
+                )
+            )
+        elif isinstance(red_stmt, AssignStmt) and isinstance(red_stmt.target, IdentExpr):
+            dst_vb = self._lookup_var(red_stmt.target.name)
+            assert dst_vb is not None
+            self._emit_line(f"{dst_vb.c_name} = {res_var};")
+
+    def _gpu_exec_space_enum_c(self, exec_space: str) -> str:
+        return {
+            "cpu": "ZC_GPU_EXEC_CPU",
+            "gpu": "ZC_GPU_EXEC_GPU",
+            "gpu_idx": "ZC_GPU_EXEC_GPU_IDX",
+            "gpus": "ZC_GPU_EXEC_GPUS",
+            "all": "ZC_GPU_EXEC_ALL",
+        }.get(exec_space, "ZC_GPU_EXEC_GPU")
+
+    def _emit_gpu_kernel_bundle(
+        self,
+        node: Any,
+        kernel_name: str,
+        *,
+        reduce_op: Optional[str] = None,
+        reduce_ty: Optional[Type] = None,
+    ) -> List[str]:
+        """Generate & embed OpenCL/MSL/WGSL kernels via `zclang.codegen_gpu`, returning embedded C var names."""
+        from zclang.codegen_gpu import (
+            GPU_DIALECTS,
+            GpuCodegenError,
+            GpuParam,
+            emit_c11_embedded_kernels,
+            emit_gpu_kernels,
+        )
+
+        meta = self.tc.gpu_loops.get(id(node))
+        gpu_params: List[GpuParam] = []
+        type_map: Dict[str, str] = {}
+        if meta is not None:
+            for aname, elem_t, is_w, _is_r, _hlo, _hhi in meta.arrays:
+                zct = elem_t.pretty()
+                gpu_params.append(
+                    GpuParam(
+                        name=aname,
+                        zc_type=zct,
+                        is_buffer=True,
+                        is_mut=is_w,
+                        elem_bytes=max(1, c_size_estimate(elem_t, self.tc.enums, self.tc.structs)),
+                    )
+                )
+                type_map[aname] = zct
+            for sname, sty in meta.scalars:
+                zct = sty.pretty()
+                gpu_params.append(
+                    GpuParam(
+                        name=sname,
+                        zc_type=zct,
+                        is_buffer=False,
+                        is_mut=False,
+                        elem_bytes=max(1, c_size_estimate(sty, self.tc.enums, self.tc.structs)),
+                    )
+                )
+                type_map[sname] = zct
+
+        target_langs: Any = self._emit_gpu if self._emit_gpu else "all"
+        strict_f64 = (self._emit_gpu in ("wgsl", "msl"))
+        try:
+            bundle = emit_gpu_kernels(
+                node,
+                target_langs=target_langs,
+                kernel_name=kernel_name,
+                params=gpu_params,
+                workgroup_size=(meta.tile if meta is not None else 256),
+                halo=(meta.halo if meta is not None else 0),
+                reduce_op=reduce_op,
+                reduce_type=(reduce_ty.pretty() if reduce_ty is not None else None),
+                type_map=type_map,
+                strict_f64=strict_f64,
+            )
+        except GpuCodegenError as gerr:
+            raise ZcError.single(
+                code=gerr.code,
+                message=gerr.message,
+                span=gerr.span or getattr(node, "span", None),
+                kind="gpu_codegen_error",
+            )
+        if self._gpu_bundles_sink is not None:
+            self._gpu_bundles_sink.append(bundle)
+        var_prefix = f"zc_gpu_src_{kernel_name}"
+        self._par_loop_defs.append(emit_c11_embedded_kernels(bundle, var_prefix=var_prefix))
+        return [f"{var_prefix}_{d}" for d in GPU_DIALECTS]
+
+    def _emit_gpu_par_for_stmt(self, stmt: ParForStmt) -> None:
+        """Wall 2: Emit GPU kernel bundle + host dispatch to `zc_gpu_dispatch_auto`."""
+        self._par_id += 1
+        pid = self._par_id
+        idx_ty = self.tc.type_of(stmt.start)
+        if not is_int_type(idx_ty):
+            idx_ty = I64_TY
+        idx_c_ty = self._c_val_type(idx_ty)
+
+        lo_val = self._emit_expr(stmt.start)
+        hi_val = self._emit_expr(stmt.end)
+        lo_tmp = self._fresh_tmp("gpu_lo")
+        hi_tmp = self._fresh_tmp("gpu_hi")
+        self._emit_line(f"int64_t {lo_tmp} = (int64_t)({lo_val});")
+        if stmt.inclusive:
+            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val}) + INT64_C(1);")
+        else:
+            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val});")
+        gidx_c = f"(uint32_t)({self._emit_expr(stmt.gpu_index)})" if stmt.gpu_index is not None else "0u"
+        meta = self.tc.gpu_loops.get(id(stmt))
+        halo_c = f"INT64_C({meta.halo})" if meta is not None else "INT64_C(0)"
+
+        include_env = (self._cur_fn is not None and self._cur_fn.name in self._fns_needing_env)
+        free_names = sorted(self._collect_free_vars(stmt.body, {stmt.var}))
+        captures, ctx_fields = self._build_par_loop_captures(free_names, include_env=include_env)
+        if not ctx_fields:
+            ctx_fields.append("    uint8_t _unused;")
+
+        kernel_name = f"zc_gpu_for_{pid}"
+        embedded_vars = self._emit_gpu_kernel_bundle(stmt, kernel_name)
+
+        ctx_struct_name = f"ZcGpuForCtx_{pid}"
+        fn_name = f"zc_gpu_for_host_{pid}"
+        self._par_loop_defs.append(
+            f"typedef struct {{\n" + "\n".join(ctx_fields) + f"\n}} {ctx_struct_name};"
+        )
+
+        saved_state = (
+            self._scopes, self._stmts, self._indent, self._cleanup_stack, self._cur_ret_type,
+            self._in_parallel_branch, self._parallel_depth, self._hoisted_arrays,
+            self._hoisted_soa_fields, self._loop_var_ranges, self._dynamic_hoist_depth,
+            self._guard_state, self._mutated_c_names_stack, self._loop_frames,
+            self._block_frames, self._last_line_directive, self._c_names_in_fn,
+        )
+        self._scopes = [{}]
+        self._stmts = []
+        self._indent = 1
+        self._cleanup_stack = [[]]
+        self._cur_ret_type = UNIT_TY
+        self._in_parallel_branch = True
+        self._parallel_depth = saved_state[6] + 1
+        self._hoisted_arrays = {}
+        self._hoisted_soa_fields = {}
+        self._loop_var_ranges = {}
+        self._dynamic_hoist_depth = 0
+        self._guard_state = _GuardState()
+        self._mutated_c_names_stack = []
+        self._loop_frames = []
+        self._block_frames = []
+        self._last_line_directive = None
+        self._c_names_in_fn = set()
+
+        self._emit_line("(void)zc_dev_id;")
+        for ev in embedded_vars:
+            self._emit_line(f"(void){ev};")
+        self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
+        self._emit_line("(void)zc_ctx;")
+        self._unpack_par_loop_captures(captures, include_env=include_env)
+        iv_c = self._fresh_c_var(stmt.var)
+        self._emit_line("for (int64_t zc_gi = zc_lo; zc_gi < zc_hi; zc_gi++) {")
+        self._indent += 1
+        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_gi;")
+        self._push_scope()
+        self._bind_var(_VarBinding(zc_name=stmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
+        for sub_st in stmt.body.stmts:
+            self._emit_stmt(sub_st)
+        self._pop_scope(emit_cleanup=True)
+        self._indent -= 1
+        self._emit_line("}")
+
+        self._par_loop_defs.append(
+            f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
+            + "\n".join(self._stmts)
+            + "\n}"
+        )
+        (
+            self._scopes, self._stmts, self._indent, self._cleanup_stack, self._cur_ret_type,
+            self._in_parallel_branch, self._parallel_depth, self._hoisted_arrays,
+            self._hoisted_soa_fields, self._loop_var_ranges, self._dynamic_hoist_depth,
+            self._guard_state, self._mutated_c_names_stack, self._loop_frames,
+            self._block_frames, self._last_line_directive, self._c_names_in_fn,
+        ) = saved_state
+
+        ctx_var = self._fresh_tmp("gpu_ctx")
+        space_enum = self._gpu_exec_space_enum_c(stmt.exec_space)
+        self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
+        self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
+        self._emit_line(
+            f"zc_rt_assert(zc_gpu_dispatch_auto({space_enum}, {gidx_c}, {lo_tmp}, {hi_tmp}, {halo_c}, {fn_name}, &{ctx_var}) == 0, \"gpu dispatch\");"
+        )
+
+    def _emit_gpu_par_reduce_expr(self, expr: ParReduceExpr, res_ty: Type) -> str:
+        """Wall 2: Emit GPU reduction kernel bundle + bit-exact host dispatch via `zc_gpu_reduce_*_auto`."""
+        self._par_id += 1
+        pid = self._par_id
+        idx_ty = self.tc.type_of(expr.start)
+        if not is_int_type(idx_ty):
+            idx_ty = I64_TY
+        idx_c_ty = self._c_val_type(idx_ty)
+
+        lo_val = self._emit_expr(expr.start)
+        hi_val = self._emit_expr(expr.end)
+        lo_tmp = self._fresh_tmp("gred_lo")
+        hi_tmp = self._fresh_tmp("gred_hi")
+        self._emit_line(f"int64_t {lo_tmp} = (int64_t)({lo_val});")
+        if expr.inclusive:
+            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val}) + INT64_C(1);")
+        else:
+            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val});")
+        gidx_c = f"(uint32_t)({self._emit_expr(expr.gpu_index)})" if expr.gpu_index is not None else "0u"
+
+        include_env = (self._cur_fn is not None and self._cur_fn.name in self._fns_needing_env)
+        free_names = sorted(self._collect_free_vars(expr.body, {expr.var}))
+        captures, ctx_fields = self._build_par_loop_captures(free_names, include_env=include_env)
+        if not ctx_fields:
+            ctx_fields.append("    uint8_t _unused;")
+
+        kernel_name = f"zc_gpu_red_{pid}"
+        embedded_vars = self._emit_gpu_kernel_bundle(
+            expr, kernel_name, reduce_op=expr.op, reduce_ty=res_ty
+        )
+
+        ctx_struct_name = f"ZcGpuRedCtx_{pid}"
+        fn_name = f"zc_gpu_red_eval_{pid}"
+        self._par_loop_defs.append(
+            f"typedef struct {{\n" + "\n".join(ctx_fields) + f"\n}} {ctx_struct_name};"
+        )
+
+        if res_ty == F32_TY:
+            eval_ret_c = "float"
+            red_fn = "zc_gpu_reduce_f32_auto"
+        elif res_ty == F64_TY:
+            eval_ret_c = "double"
+            red_fn = "zc_gpu_reduce_f64_auto"
+        else:
+            eval_ret_c = "int64_t"
+            red_fn = "zc_gpu_reduce_i64_auto"
+
+        op_enum = {
+            "+": "ZC_GPU_RED_ADD",
+            "*": "ZC_GPU_RED_MUL",
+            "^": "ZC_GPU_RED_XOR",
+            "min": "ZC_GPU_RED_MIN",
+            "max": "ZC_GPU_RED_MAX",
+        }[expr.op]
+
+        saved_state = (
+            self._scopes, self._stmts, self._indent, self._cleanup_stack, self._cur_ret_type,
+            self._in_parallel_branch, self._parallel_depth, self._hoisted_arrays,
+            self._hoisted_soa_fields, self._loop_var_ranges, self._dynamic_hoist_depth,
+            self._guard_state, self._mutated_c_names_stack, self._loop_frames,
+            self._block_frames, self._last_line_directive, self._c_names_in_fn,
+        )
+        self._scopes = [{}]
+        self._stmts = []
+        self._indent = 1
+        self._cleanup_stack = [[]]
+        self._cur_ret_type = res_ty
+        self._in_parallel_branch = True
+        self._parallel_depth = saved_state[6] + 1
+        self._hoisted_arrays = {}
+        self._hoisted_soa_fields = {}
+        self._loop_var_ranges = {}
+        self._dynamic_hoist_depth = 0
+        self._guard_state = _GuardState()
+        self._mutated_c_names_stack = []
+        self._loop_frames = []
+        self._block_frames = []
+        self._last_line_directive = None
+        self._c_names_in_fn = set()
+
+        for ev in embedded_vars:
+            self._emit_line(f"(void){ev};")
+        self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
+        self._emit_line("(void)zc_ctx;")
+        self._unpack_par_loop_captures(captures, include_env=include_env)
+        iv_c = self._fresh_c_var(expr.var)
+        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_idx;")
+        self._push_scope()
+        self._bind_var(_VarBinding(zc_name=expr.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
+        ev_val = self._emit_block_expr(expr.body, expect_unit=False)
+        self._pop_scope(emit_cleanup=True)
+        self._emit_line(f"return ({eval_ret_c})({ev_val});")
+
+        self._par_loop_defs.append(
+            f"static ZC_RT_UNUSED {eval_ret_c} {fn_name}(int64_t zc_idx, void *zc_uctx) {{\n"
+            + "\n".join(self._stmts)
+            + "\n}"
+        )
+        (
+            self._scopes, self._stmts, self._indent, self._cleanup_stack, self._cur_ret_type,
+            self._in_parallel_branch, self._parallel_depth, self._hoisted_arrays,
+            self._hoisted_soa_fields, self._loop_var_ranges, self._dynamic_hoist_depth,
+            self._guard_state, self._mutated_c_names_stack, self._loop_frames,
+            self._block_frames, self._last_line_directive, self._c_names_in_fn,
+        ) = saved_state
+
+        ctx_var = self._fresh_tmp("gred_ctx")
+        res_var = self._fresh_tmp("gred_res")
+        c_res_ty = self._c_val_type(res_ty)
+        space_enum = self._gpu_exec_space_enum_c(expr.exec_space)
+        self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
+        self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
+        self._emit_line(
+            f"{c_res_ty} {res_var} = ({c_res_ty}){red_fn}({space_enum}, {gidx_c}, {lo_tmp}, {hi_tmp}, {op_enum}, {fn_name}, &{ctx_var});"
+        )
+        return res_var
+
+
 def emit_c11(
     prog: Program,
     tc: TypeCheckResult,
@@ -15689,6 +16716,11 @@ def emit_c11(
     cert_sink: Optional[List[Dict[str, Any]]] = None,
     emit_line_directives: bool = False,
     backend: str = "c11",
+    fusion_report: Optional[Any] = None,
+    contract_report: Optional[Any] = None,
+    contracts_mode: str = "check",
+    emit_gpu: Optional[str] = None,
+    gpu_bundles_sink: Optional[List[Any]] = None,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
     return _C11Codegen(
@@ -15701,6 +16733,11 @@ def emit_c11(
         cert_sink=cert_sink,
         emit_line_directives=emit_line_directives,
         backend=backend,
+        fusion_report=fusion_report,
+        contract_report=contract_report,
+        contracts_mode=contracts_mode,
+        emit_gpu=emit_gpu,
+        gpu_bundles_sink=gpu_bundles_sink,
     ).generate()
 
 

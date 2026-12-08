@@ -76,6 +76,7 @@ from zclang.ast import (
     Program,
     PtrType,
     RawBlockExpr,
+    RefType,
     RegionExpr,
     ResultType,
     ReturnStmt,
@@ -1101,9 +1102,15 @@ def _build_struct_hover(sinfo: StructDefInfo, tc: TypeCheckResult) -> str:
 
 
 def _format_fn_sig(finfo: FnTypeInfo) -> str:
-    params_s = ", ".join(
-        f"{'mut ' if p.is_mut else ''}{p.name}: {p.ty.pretty()}" for p in finfo.params
-    )
+    p_parts: List[str] = []
+    for p in finfo.params:
+        if p.by_ref:
+            p_parts.append(f"{p.name}: &{p.ty.pretty()}")
+        elif p.is_mut and not isinstance(p.ty, SliceTy):
+            p_parts.append(f"mut {p.name}: {p.ty.pretty()}")
+        else:
+            p_parts.append(f"{p.name}: {p.ty.pretty()}")
+    params_s = ", ".join(p_parts)
     ret_s = "" if finfo.return_type.pretty() in ("unit", "void") else f" -> {finfo.return_type.pretty()}"
     return f"fn {finfo.name}({params_s}){ret_s}"
 
@@ -1174,6 +1181,8 @@ def _format_type_expr_zc(te: TypeExpr) -> str:
     if isinstance(te, PtrType):
         prefix = "const *" if te.is_const else "*"
         return f"{prefix}{_format_type_expr_zc(te.elem)}"
+    if isinstance(te, RefType):
+        return f"&{_format_type_expr_zc(te.elem)}"
     if isinstance(te, TupleType):
         return "(" + ", ".join(_format_type_expr_zc(e) for e in te.elems) + ")"
     if isinstance(te, FnType):
@@ -1189,7 +1198,9 @@ def _build_contract_hover(cdecl: ContractDecl) -> str:
     body_lines: List[str] = []
     for m in cdecl.methods:
         ps = ", ".join(
-            f"{'mut ' if p.is_mut else ''}{p.name}: {_format_type_expr_zc(p.type_expr)}"
+            f"{p.name}: {_format_type_expr_zc(p.type_expr)}"
+            if isinstance(p.type_expr, (RefType, SliceType))
+            else f"{'mut ' if p.is_mut else ''}{p.name}: {_format_type_expr_zc(p.type_expr)}"
             for p in m.params
         )
         rs = f" -> {_format_type_expr_zc(m.return_type)}" if m.return_type is not None else ""
@@ -2225,6 +2236,8 @@ def _format_type_expr_with_subst(te: TypeExpr, subst_name: str, concrete: str) -
     if isinstance(te, PtrType):
         prefix = "const *" if te.is_const else "*"
         return f"{prefix}{_format_type_expr_with_subst(te.elem, subst_name, concrete)}"
+    if isinstance(te, RefType):
+        return f"&{_format_type_expr_with_subst(te.elem, subst_name, concrete)}"
     if isinstance(te, TupleType):
         return (
             "("
@@ -2310,8 +2323,14 @@ def _build_contract_method_skeleton(
                 p_strs: List[str] = []
                 for cp in cm.params:
                     ty_s = _format_type_expr_with_subst(cp.type_expr, tp_name, concrete_ty)
-                    mut_s = "mut " if cp.is_mut else ""
-                    p_strs.append(f"{mut_s}{cp.name}: {ty_s}")
+                    if isinstance(cp.type_expr, RefType):
+                        p_strs.append(f"{cp.name}: {ty_s}")
+                    elif isinstance(cp.type_expr, SliceType):
+                        p_strs.append(f"{cp.name}: {ty_s}")
+                    elif cp.is_mut:
+                        p_strs.append(f"{cp.name}: &{ty_s}")
+                    else:
+                        p_strs.append(f"{cp.name}: {ty_s}")
                 ret_s = ""
                 if cm.return_type is not None:
                     r_ty = _format_type_expr_with_subst(cm.return_type, tp_name, concrete_ty)
@@ -2327,11 +2346,15 @@ def _build_contract_method_skeleton(
     if m_sig:
         raw_params = _split_top_level_commas(m_sig.group(2))
         for idx, raw_p in enumerate(raw_params):
+            is_ref = raw_p.startswith("&")
             is_mut = raw_p.startswith("mut ")
-            ty_part = raw_p[4:].strip() if is_mut else raw_p
+            ty_part = raw_p[1:].strip() if is_ref else (raw_p[4:].strip() if is_mut else raw_p)
             canon_ty = _canonicalize_contract_type_str(ty_part)
             pname = "self_val" if idx == 0 else f"arg{idx}"
-            p_strs.append(f"{'mut ' if is_mut else ''}{pname}: {canon_ty}")
+            if is_ref or (is_mut and not canon_ty.endswith("[]")):
+                p_strs.append(f"{pname}: &{canon_ty}")
+            else:
+                p_strs.append(f"{pname}: {canon_ty}")
         if m_sig.group(3):
             canon_ret = _canonicalize_contract_type_str(m_sig.group(3))
             if canon_ret not in ("unit", "void"):

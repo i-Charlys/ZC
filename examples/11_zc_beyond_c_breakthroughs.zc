@@ -21,7 +21,7 @@ pub soa struct Body {
     vz: f32
 }
 
-fn step_bodies_soa(mut bodies: Body[4096], ax: f32, ay: f32, az: f32, dt: f32) {
+fn step_bodies_soa(bodies: &Body[4096], ax: f32, ay: f32, az: f32, dt: f32) {
     for i in 0..4096 {
         bodies[i].vx += ax * dt
         bodies[i].vy += ay * dt
@@ -89,10 +89,10 @@ fn affine_strided_sum(arr: const i64[], m: i64) -> i64 {
     acc
 }
 
-fn split_slice_accumulate(mut buf: i64[], mid: i64, n: i64) -> i64 {
+fn split_slice_accumulate(buf: i64[], mid: i64, n: i64) -> i64 {
     cold if mid < 0 or mid > n or n > buf.len => return -1
-    left := mut buf[0..mid]
-    right := mut buf[mid..n]
+    left := buf[0..mid]
+    right := buf[mid..n]
     k := min(mid, n - mid)
     for i in 0..k {
         left[i] = left[i] + right[i]

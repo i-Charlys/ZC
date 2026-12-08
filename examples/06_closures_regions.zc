@@ -17,7 +17,7 @@ enum PairBox {
 fn make_hoisted_array(base: i64) -> i64[..] {
     adj := 0
     region {
-        scratch := vararray<i64>[2, 3]
+        scratch := i64[..][2, 3]
         adj = scratch[0] + scratch[1]
     }
     out := i64[..4]
@@ -30,7 +30,7 @@ fn make_hoisted_array(base: i64) -> i64[..] {
 fn make_hoisted_pair(a: i64, b: i64) -> PairBox {
     extra := 0
     region {
-        tmp := vararray<i64>[a, b]
+        tmp := i64[..][a, b]
         extra = tmp[0] + tmp[1]
     }
     PairBox.Pair(extra, a * b)

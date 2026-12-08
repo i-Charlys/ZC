@@ -32,14 +32,14 @@ pub fn is_eof(c: StreamCursor) -> bool {
     c.pos >= c.limit
 }
 
-pub fn skip(mut c: StreamCursor, n: i64) -> i64 ! i32 {
+pub fn skip(c: &StreamCursor, n: i64) -> i64 ! i32 {
     cold if n < 0i64 => return Err(STREAM_ERR_INVAL)
     cold if c.pos < 0i64 or c.pos > c.limit or n > c.limit - c.pos => return Err(STREAM_ERR_EOF)
     c.pos += n
     Ok(c.pos)
 }
 
-pub fn read_u8(mut c: StreamCursor, const buf: u8[]) -> u8 ! i32 {
+pub fn read_u8(c: &StreamCursor, const buf: u8[]) -> u8 ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if c.pos < 0i64 or c.pos >= eff_lim => return Err(STREAM_ERR_EOF)
     v := buf[c.pos]
@@ -47,7 +47,7 @@ pub fn read_u8(mut c: StreamCursor, const buf: u8[]) -> u8 ! i32 {
     Ok(v)
 }
 
-pub fn read_u16_be_cur(mut c: StreamCursor, const buf: u8[]) -> u16 ! i32 {
+pub fn read_u16_be_cur(c: &StreamCursor, const buf: u8[]) -> u16 ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 2i64 => return Err(STREAM_ERR_EOF)
     v := read_u16_be(buf, c.pos)
@@ -55,7 +55,7 @@ pub fn read_u16_be_cur(mut c: StreamCursor, const buf: u8[]) -> u16 ! i32 {
     Ok(v)
 }
 
-pub fn read_u32_be_cur(mut c: StreamCursor, const buf: u8[]) -> u32 ! i32 {
+pub fn read_u32_be_cur(c: &StreamCursor, const buf: u8[]) -> u32 ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 4i64 => return Err(STREAM_ERR_EOF)
     v := read_u32_be(buf, c.pos)
@@ -63,7 +63,7 @@ pub fn read_u32_be_cur(mut c: StreamCursor, const buf: u8[]) -> u32 ! i32 {
     Ok(v)
 }
 
-pub fn read_u64_be_cur(mut c: StreamCursor, const buf: u8[]) -> u64 ! i32 {
+pub fn read_u64_be_cur(c: &StreamCursor, const buf: u8[]) -> u64 ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 8i64 => return Err(STREAM_ERR_EOF)
     v := read_u64_be(buf, c.pos)
@@ -71,7 +71,7 @@ pub fn read_u64_be_cur(mut c: StreamCursor, const buf: u8[]) -> u64 ! i32 {
     Ok(v)
 }
 
-pub fn read_u16_le_cur(mut c: StreamCursor, const buf: u8[]) -> u16 ! i32 {
+pub fn read_u16_le_cur(c: &StreamCursor, const buf: u8[]) -> u16 ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 2i64 => return Err(STREAM_ERR_EOF)
     v := read_u16_le(buf, c.pos)
@@ -79,7 +79,7 @@ pub fn read_u16_le_cur(mut c: StreamCursor, const buf: u8[]) -> u16 ! i32 {
     Ok(v)
 }
 
-pub fn read_u32_le_cur(mut c: StreamCursor, const buf: u8[]) -> u32 ! i32 {
+pub fn read_u32_le_cur(c: &StreamCursor, const buf: u8[]) -> u32 ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 4i64 => return Err(STREAM_ERR_EOF)
     v := read_u32_le(buf, c.pos)
@@ -87,7 +87,7 @@ pub fn read_u32_le_cur(mut c: StreamCursor, const buf: u8[]) -> u32 ! i32 {
     Ok(v)
 }
 
-pub fn read_u64_le_cur(mut c: StreamCursor, const buf: u8[]) -> u64 ! i32 {
+pub fn read_u64_le_cur(c: &StreamCursor, const buf: u8[]) -> u64 ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 8i64 => return Err(STREAM_ERR_EOF)
     v := read_u64_le(buf, c.pos)
@@ -95,7 +95,7 @@ pub fn read_u64_le_cur(mut c: StreamCursor, const buf: u8[]) -> u64 ! i32 {
     Ok(v)
 }
 
-pub fn read_slice(mut c: StreamCursor, const buf: u8[], n: i64) -> const u8[] ! i32 {
+pub fn read_slice(c: &StreamCursor, const buf: u8[], n: i64) -> const u8[] ! i32 {
     eff_lim := min(c.limit, buf.len)
     cold if n < 0i64 => return Err(STREAM_ERR_INVAL)
     cold if c.pos < 0i64 or c.pos > eff_lim or n > eff_lim - c.pos => return Err(STREAM_ERR_EOF)

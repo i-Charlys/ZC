@@ -7,7 +7,7 @@ Detects legacy v0/v4.5 syntax constructs and produces exact replacement spans:
   1. `let [mut|own|shared|erased] x[: T] = ...` -> canonical `[own|shared|erased] x[: T] := ...`
      (tuple destructuring `let (a, b) = ...` is preserved because ZC has no `(a, b) :=` form)
   2. `Slice<T>` -> `const T[]`
-  3. `MutSlice<T>` -> `mut x: T[]` (in parameter position) or `T[]` (when already `mut` or standalone)
+  3. `MutSlice<T>` -> `T[]` (slices are mutable by default)
   4. `Result<T, E>` -> `T ! E`
   5. `Option<T>` -> `?T`
   6. `ptr<T>` -> `*T` (or `const *T` for `ptr<const T>`)
@@ -15,6 +15,11 @@ Detects legacy v0/v4.5 syntax constructs and produces exact replacement spans:
   8. `break` -> `stop`
   9. `continue` -> `next`
   10. `Enum::Variant` / `Type::member` (`::`) -> `.`
+  11. `flags enum` -> `flags`
+  12. Legacy `mut` in parameters (`mut dst: T[]` -> `dst: T[]`, `mut self` -> `&self`,
+      `mut r: T` -> `r: &T`) and call-arg/subslice expressions (`mut pkt[0..n]` -> `pkt[0..n]`)
+  13. Legacy `VarArray<T>` -> `T[..]`, `vararray<T>(cap)` -> `T[..cap]`,
+      `vararray<T>[...]` -> `T[..][...]`
 
 Pure exact integer arithmetic (zero floats).
 """
@@ -45,7 +50,69 @@ class StrictFix:
 
 _MULT_KINDS = frozenset({TokenKind.KW_OWN, TokenKind.KW_SHARED, TokenKind.KW_ERASED})
 
-_ANGLE_LEGACY_NAMES = frozenset({"Slice", "MutSlice"})
+_ANGLE_LEGACY_NAMES = frozenset({"Slice", "MutSlice", "VarArray"})
+
+_CONTEXTUAL_IDENT_KINDS = frozenset(
+    {
+        TokenKind.IDENT,
+        TokenKind.KW_NEXT,
+        TokenKind.KW_RAW,
+        TokenKind.KW_PACKED,
+        TokenKind.KW_COLD,
+        TokenKind.KW_HOT,
+        TokenKind.KW_PIPE,
+        TokenKind.KW_CSOURCE,
+        TokenKind.KW_LINK,
+        TokenKind.KW_FLAGS,
+    }
+)
+
+
+def _find_matching_delim(
+    tokens: Sequence[Token], open_idx: int, open_kind: TokenKind, close_kind: TokenKind
+) -> Optional[int]:
+    """Return index of matching closing delimiter for `tokens[open_idx]`, or `None`."""
+    n = len(tokens)
+    if open_idx >= n or tokens[open_idx].kind != open_kind:
+        return None
+    depth = 0
+    idx = open_idx
+    while idx < n:
+        k = tokens[idx].kind
+        if k == TokenKind.EOF:
+            return None
+        if k == open_kind:
+            depth += 1
+        elif k == close_kind:
+            depth -= 1
+            if depth == 0:
+                return idx
+        idx += 1
+    return None
+
+
+def _is_let_tuple_context(tokens: Sequence[Token], idx: int) -> bool:
+    """Return True if `idx` sits inside the `( ... )` LHS of a `let (...) = ...` tuple binding."""
+    depth = 0
+    j = idx - 1
+    while j >= 0:
+        k = tokens[j].kind
+        if k == TokenKind.RPAREN:
+            depth += 1
+        elif k == TokenKind.LPAREN:
+            if depth == 0:
+                return j > 0 and tokens[j - 1].kind == TokenKind.KW_LET
+            depth -= 1
+        elif k in (TokenKind.SEMI, TokenKind.LBRACE, TokenKind.RBRACE):
+            return False
+        j -= 1
+    return False
+
+
+def _is_mutable_slice_type_text(canon_ty: str) -> bool:
+    """Return True if canonical type text is a mutable slice `T[]` (not `const T[]`)."""
+    t = canon_ty.strip()
+    return t.endswith("[]") and not t.startswith("const ")
 
 
 def _find_matching_angle(
@@ -157,6 +224,9 @@ def _canonicalize_type_fragment(frag: str) -> str:
                 elif tok.kind == TokenKind.IDENT and tok.lexeme == "MutSlice":
                     inner = _canonicalize_type_fragment(text[inner_start:inner_end])
                     repl = f"{inner}[]"
+                elif tok.kind == TokenKind.IDENT and tok.lexeme == "VarArray":
+                    inner = _canonicalize_type_fragment(text[inner_start:inner_end])
+                    repl = f"{inner}[..]"
                 elif tok.kind == TokenKind.KW_OPTION:
                     inner = _canonicalize_type_fragment(text[inner_start:inner_end])
                     repl = f"?{inner}"
@@ -191,17 +261,20 @@ def _canonicalize_type_fragment(frag: str) -> str:
 
 def _scan_let_binding(
     tokens: Sequence[Token], src: str, let_idx: int
-) -> Optional[StrictFix]:
-    """Analyze a `let` token at `let_idx` and return a `StrictFix`, or `None` for tuple destructuring."""
+) -> Tuple[Optional[StrictFix], int]:
+    """Analyze a `let` token at `let_idx` and return `(StrictFix | None, next_idx)`.
+
+    Returns `(None, let_idx + 1)` for tuple destructuring `let (a, b) = ...`.
+    """
     n = len(tokens)
     let_tok = tokens[let_idx]
     if let_idx + 1 >= n:
-        return None
+        return None, let_idx + 1
     next_tok = tokens[let_idx + 1]
 
     # Preserve tuple destructuring `let (a, b) = ...` (no `(a, b) :=` parser syntax exists yet).
     if next_tok.kind == TokenKind.LPAREN:
-        return None
+        return None, let_idx + 1
 
     j = let_idx + 1
     mult_prefix = ""
@@ -214,21 +287,24 @@ def _scan_let_binding(
         j += 1
 
     if j >= n or tokens[j].kind == TokenKind.EOF:
-        return StrictFix(
-            code="E4002",
-            message="legacy `let` binding; use canonical `x := expr` syntax",
-            hint="replace `let [mut] x = expr` with `x := expr`",
-            line=let_tok.span.start_line,
-            col=let_tok.span.start_col,
-            end_line=let_tok.span.end_line,
-            end_col=let_tok.span.end_col,
-            replacement=None,
-            title="Use canonical `:=` variable binding",
+        return (
+            StrictFix(
+                code="E4002",
+                message="legacy `let` binding; use canonical `x := expr` syntax",
+                hint="replace `let [mut] x = expr` with `x := expr`",
+                line=let_tok.span.start_line,
+                col=let_tok.span.start_col,
+                end_line=let_tok.span.end_line,
+                end_col=let_tok.span.end_col,
+                replacement=None,
+                title="Use canonical `:=` variable binding",
+            ),
+            let_idx + 1,
         )
 
     # Tuple destructuring with modifier `let mut (a, b) = ...`
     if tokens[j].kind == TokenKind.LPAREN:
-        return None
+        return None, j + 1
 
     name_tok = tokens[j]
     name_text = name_tok.lexeme
@@ -281,28 +357,203 @@ def _scan_let_binding(
         else:
             repl = f"{mult_prefix}{name_text} :="
         legacy_head = "let mut" if is_mut_kw else (f"let {mult_prefix.strip()}" if mult_prefix else "let")
-        return StrictFix(
-            code="E4002",
-            message=f"legacy `{legacy_head}` declaration; use canonical `{repl} ...`",
-            hint=f"replace `{src[let_tok.span.start_offset : eq_tok.span.end_offset]}` with `{repl}`",
-            line=let_tok.span.start_line,
-            col=let_tok.span.start_col,
-            end_line=eq_tok.span.end_line,
-            end_col=eq_tok.span.end_col,
-            replacement=repl,
-            title=f"Convert `{legacy_head} {name_text}` to `{repl}`",
+        return (
+            StrictFix(
+                code="E4002",
+                message=f"legacy `{legacy_head}` declaration; use canonical `{repl} ...`",
+                hint=f"replace `{src[let_tok.span.start_offset : eq_tok.span.end_offset]}` with `{repl}`",
+                line=let_tok.span.start_line,
+                col=let_tok.span.start_col,
+                end_line=eq_tok.span.end_line,
+                end_col=eq_tok.span.end_col,
+                replacement=repl,
+                title=f"Convert `{legacy_head} {name_text}` to `{repl}`",
+            ),
+            eq_idx + 1,
         )
 
-    return StrictFix(
-        code="E4002",
-        message="legacy `let` declaration; use canonical `:=` binding",
-        hint="replace `let [mut] x = expr` with `x := expr`",
-        line=let_tok.span.start_line,
-        col=let_tok.span.start_col,
-        end_line=let_tok.span.end_line,
-        end_col=let_tok.span.end_col,
-        replacement=None,
-        title="Convert `let` to canonical `:=`",
+    return (
+        StrictFix(
+            code="E4002",
+            message="legacy `let` declaration; use canonical `:=` binding",
+            hint="replace `let [mut] x = expr` with `x := expr`",
+            line=let_tok.span.start_line,
+            col=let_tok.span.start_col,
+            end_line=let_tok.span.end_line,
+            end_col=let_tok.span.end_col,
+            replacement=None,
+            title="Convert `let` to canonical `:=`",
+        ),
+        let_idx + 1,
+    )
+
+
+def _scan_mut_usage(
+    tokens: Sequence[Token], src: str, mut_idx: int
+) -> Tuple[Optional[StrictFix], int]:
+    """Analyze a standalone `mut` token in parameter or expression/call-arg position."""
+    n = len(tokens)
+    mut_tok = tokens[mut_idx]
+    prev_kind = tokens[mut_idx - 1].kind if mut_idx > 0 else None
+
+    # Ignore `let [own|shared|erased] mut ...` and tuple destructuring `let (mut a, mut b) = ...`
+    if prev_kind == TokenKind.KW_LET:
+        return None, mut_idx + 1
+    if prev_kind in _MULT_KINDS and mut_idx >= 2 and tokens[mut_idx - 2].kind == TokenKind.KW_LET:
+        return None, mut_idx + 1
+    if _is_let_tuple_context(tokens, mut_idx):
+        return None, mut_idx + 1
+    if mut_idx + 1 >= n or tokens[mut_idx + 1].kind == TokenKind.EOF:
+        return None, mut_idx + 1
+
+    nxt = tokens[mut_idx + 1]
+
+    # Case 1: `mut self` -> `&self`
+    if (
+        nxt.kind == TokenKind.IDENT
+        and nxt.lexeme == "self"
+        and (mut_idx + 2 >= n or tokens[mut_idx + 2].kind != TokenKind.COLON)
+    ):
+        return (
+            StrictFix(
+                code="E4002",
+                message="legacy `mut self` receiver; use canonical `&self`",
+                hint="replace `mut self` with `&self`",
+                line=mut_tok.span.start_line,
+                col=mut_tok.span.start_col,
+                end_line=nxt.span.end_line,
+                end_col=nxt.span.end_col,
+                replacement="&self",
+                title="Replace `mut self` with `&self`",
+            ),
+            mut_idx + 2,
+        )
+
+    # Case 2: Parameter position `mut name: Type`
+    if (
+        nxt.kind in _CONTEXTUAL_IDENT_KINDS
+        and mut_idx + 2 < n
+        and tokens[mut_idx + 2].kind == TokenKind.COLON
+    ):
+        ty_start = mut_idx + 3
+        paren_d = 0
+        bracket_d = 0
+        angle_d = 0
+        scan = ty_start
+        while scan < n:
+            tk = tokens[scan].kind
+            if tk == TokenKind.EOF:
+                break
+            if paren_d == 0 and bracket_d == 0 and angle_d == 0 and tk in (
+                TokenKind.COMMA,
+                TokenKind.RPAREN,
+                TokenKind.SEMI,
+                TokenKind.LBRACE,
+                TokenKind.RBRACE,
+                TokenKind.EQ,
+                TokenKind.COLON_EQ,
+            ):
+                break
+            if tk == TokenKind.LPAREN:
+                paren_d += 1
+            elif tk == TokenKind.RPAREN:
+                if paren_d > 0:
+                    paren_d -= 1
+            elif tk == TokenKind.LBRACKET:
+                bracket_d += 1
+            elif tk == TokenKind.RBRACKET:
+                if bracket_d > 0:
+                    bracket_d -= 1
+            elif tk == TokenKind.LT:
+                angle_d += 1
+            elif tk == TokenKind.GT:
+                if angle_d > 0:
+                    angle_d -= 1
+            elif tk == TokenKind.SHR:
+                angle_d = max(0, angle_d - 2)
+            scan += 1
+
+        ty_end_idx = scan - 1
+        if ty_end_idx >= ty_start:
+            raw_ty = src[tokens[ty_start].span.start_offset : tokens[ty_end_idx].span.end_offset].strip()
+            canon_ty = _canonicalize_type_fragment(raw_ty)
+            orig = src[mut_tok.span.start_offset : tokens[ty_end_idx].span.end_offset]
+            if _is_mutable_slice_type_text(canon_ty):
+                repl = f"{nxt.lexeme}: {canon_ty}"
+                msg = (
+                    f"legacy `mut` on slice parameter `{orig}`; "
+                    f"slices `{canon_ty}` are mutable by default — use `{repl}`"
+                )
+            else:
+                ref_ty = canon_ty if canon_ty.startswith("&") else f"&{canon_ty}"
+                repl = f"{nxt.lexeme}: {ref_ty}"
+                msg = (
+                    f"legacy `mut` parameter `{orig}`; "
+                    f"use canonical single-level reference `{repl}`"
+                )
+            return (
+                StrictFix(
+                    code="E4002",
+                    message=msg,
+                    hint=f"replace `{orig}` with `{repl}`",
+                    line=mut_tok.span.start_line,
+                    col=mut_tok.span.start_col,
+                    end_line=tokens[ty_end_idx].span.end_line,
+                    end_col=tokens[ty_end_idx].span.end_col,
+                    replacement=repl,
+                    title=f"Replace `{orig}` with `{repl}`",
+                ),
+                ty_end_idx + 1,
+            )
+
+    # Case 3: Call-argument / subslice expression `mut pkt[0..n]` -> `pkt[0..n]`
+    j = mut_idx + 1
+    if tokens[j].kind in _CONTEXTUAL_IDENT_KINDS:
+        end_idx = j
+        j += 1
+        while j < n:
+            tk = tokens[j].kind
+            if tk == TokenKind.DOT and j + 1 < n and tokens[j + 1].kind in _CONTEXTUAL_IDENT_KINDS:
+                end_idx = j + 1
+                j += 2
+            elif tk == TokenKind.LBRACKET:
+                rb = _find_matching_delim(tokens, j, TokenKind.LBRACKET, TokenKind.RBRACKET)
+                if rb is None:
+                    break
+                end_idx = rb
+                j = rb + 1
+            else:
+                break
+        expr_text = src[tokens[mut_idx + 1].span.start_offset : tokens[end_idx].span.end_offset]
+        orig = src[mut_tok.span.start_offset : tokens[end_idx].span.end_offset]
+        return (
+            StrictFix(
+                code="E4002",
+                message=f"legacy `mut` in expression `{orig}`; slices and mutable buffers do not need `mut` — use `{expr_text}`",
+                hint=f"replace `{orig}` with `{expr_text}`",
+                line=mut_tok.span.start_line,
+                col=mut_tok.span.start_col,
+                end_line=tokens[end_idx].span.end_line,
+                end_col=tokens[end_idx].span.end_col,
+                replacement=expr_text,
+                title=f"Replace `{orig}` with `{expr_text}`",
+            ),
+            end_idx + 1,
+        )
+
+    return (
+        StrictFix(
+            code="E4002",
+            message="legacy `mut` keyword; ZC uses `const` + `&T` and mutable-by-default slices `T[]`",
+            hint="remove `mut` (or use `r: &T` for mutable reference parameters)",
+            line=mut_tok.span.start_line,
+            col=mut_tok.span.start_col,
+            end_line=mut_tok.span.end_line,
+            end_col=mut_tok.span.end_col,
+            replacement=None,
+            title="Remove legacy `mut`",
+        ),
+        mut_idx + 1,
     )
 
 
@@ -333,10 +584,10 @@ def find_legacy_syntax(src: str, filename: str = "<input>") -> List[StrictFix]:
 
         # 1. `let [mut|own|shared|erased] x[: T] = ...` -> `[own|shared|erased] x[: T] := ...`
         if kind == TokenKind.KW_LET and prev_kind != TokenKind.DOT:
-            fix = _scan_let_binding(tokens, src, i)
+            fix, next_i = _scan_let_binding(tokens, src, i)
             if fix is not None:
                 fixes.append(fix)
-            i += 1
+            i = next_i
             continue
 
         # 2. `Slice<T>` -> `const T[]`
@@ -369,7 +620,7 @@ def find_legacy_syntax(src: str, filename: str = "<input>") -> List[StrictFix]:
             i += 1
             continue
 
-        # 3. `MutSlice<T>` -> `mut name: T[]` (param without `mut`) or `T[]` (param with `mut` / standalone)
+        # 3. `MutSlice<T>` -> `T[]` (slices are mutable by default in canonical ZC)
         if (
             kind == TokenKind.IDENT
             and tok.lexeme == "MutSlice"
@@ -382,44 +633,20 @@ def find_legacy_syntax(src: str, filename: str = "<input>") -> List[StrictFix]:
                 inner_raw = src[tokens[i + 1].span.end_offset : end_off - 1].strip()
                 inner = _canonicalize_type_fragment(inner_raw)
                 orig = src[tok.span.start_offset : end_off]
-
-                # Check if immediately preceded by `<param_name>:` (without `mut`) in a parameter list
-                if (
-                    i >= 2
-                    and tokens[i - 1].kind == TokenKind.COLON
-                    and tokens[i - 2].kind in (TokenKind.IDENT, TokenKind.KW_FLAGS)
-                    and (i < 3 or tokens[i - 3].kind in (TokenKind.LPAREN, TokenKind.COMMA))
-                ):
-                    pname_tok = tokens[i - 2]
-                    repl = f"mut {pname_tok.lexeme}: {inner}[]"
-                    fixes.append(
-                        StrictFix(
-                            code="E4002",
-                            message=f"legacy mutable slice type `{orig}`; use canonical `mut {pname_tok.lexeme}: {inner}[]`",
-                            hint=f"replace `{pname_tok.lexeme}: {orig}` with `{repl}`",
-                            line=pname_tok.span.start_line,
-                            col=pname_tok.span.start_col,
-                            end_line=end_line,
-                            end_col=end_col,
-                            replacement=repl,
-                            title=f"Replace `{pname_tok.lexeme}: {orig}` with `{repl}`",
-                        )
+                repl = f"{inner}[]"
+                fixes.append(
+                    StrictFix(
+                        code="E4002",
+                        message=f"legacy mutable slice type `{orig}`; use canonical `{repl}` (slices are mutable by default)",
+                        hint=f"replace `{orig}` with `{repl}`",
+                        line=tok.span.start_line,
+                        col=tok.span.start_col,
+                        end_line=end_line,
+                        end_col=end_col,
+                        replacement=repl,
+                        title=f"Replace `{orig}` with `{repl}`",
                     )
-                else:
-                    repl = f"{inner}[]"
-                    fixes.append(
-                        StrictFix(
-                            code="E4002",
-                            message=f"legacy mutable slice type `{orig}`; use canonical `mut <name>: {inner}[]` / `{repl}`",
-                            hint=f"replace `{orig}` with `{repl}` (mutable slice)",
-                            line=tok.span.start_line,
-                            col=tok.span.start_col,
-                            end_line=end_line,
-                            end_col=end_col,
-                            replacement=repl,
-                            title=f"Replace `{orig}` with `{repl}`",
-                        )
-                    )
+                )
             i += 1
             continue
 
@@ -599,6 +826,124 @@ def find_legacy_syntax(src: str, filename: str = "<input>") -> List[StrictFix]:
                 )
             )
             i += 2
+            continue
+
+        # 12. Legacy `mut` in parameter (`mut dst: T[]` -> `dst: T[]`, `mut r: T` -> `r: &T`,
+        #     `mut self` -> `&self`) or call-arg/subslice expression (`mut pkt[0..n]` -> `pkt[0..n]`)
+        if kind == TokenKind.KW_MUT and prev_kind != TokenKind.DOT:
+            fix, next_i = _scan_mut_usage(tokens, src, i)
+            if fix is not None:
+                fixes.append(fix)
+            i = next_i
+            continue
+
+        # 13. Legacy `VarArray<T>` -> `T[..]`
+        if (
+            kind == TokenKind.IDENT
+            and tok.lexeme == "VarArray"
+            and i + 1 < n
+            and tokens[i + 1].kind == TokenKind.LT
+        ):
+            matched = _find_matching_angle(tokens, i + 1)
+            if matched is not None:
+                close_idx, end_line, end_col, end_off, _commas = matched
+                inner_raw = src[tokens[i + 1].span.end_offset : end_off - 1].strip()
+                inner = _canonicalize_type_fragment(inner_raw)
+                repl = f"{inner}[..]"
+                orig = src[tok.span.start_offset : end_off]
+                fixes.append(
+                    StrictFix(
+                        code="E4002",
+                        message=f"legacy VarArray type `{orig}`; use canonical `{repl}`",
+                        hint=f"replace `{orig}` with `{repl}`",
+                        line=tok.span.start_line,
+                        col=tok.span.start_col,
+                        end_line=end_line,
+                        end_col=end_col,
+                        replacement=repl,
+                        title=f"Replace `{orig}` with `{repl}`",
+                    )
+                )
+                i = close_idx + 1
+                continue
+            i += 1
+            continue
+
+        # 14. Legacy `vararray<T>(cap)` -> `T[..cap]` and `vararray<T>[...]` -> `T[..][...]`
+        if kind == TokenKind.KW_VARARRAY and i + 1 < n and tokens[i + 1].kind == TokenKind.LT:
+            matched = _find_matching_angle(tokens, i + 1)
+            if matched is not None:
+                close_idx, end_line, end_col, end_off, _commas = matched
+                inner_raw = src[tokens[i + 1].span.end_offset : end_off - 1].strip()
+                inner = _canonicalize_type_fragment(inner_raw)
+                if close_idx + 1 < n and tokens[close_idx + 1].kind == TokenKind.LPAREN:
+                    rp_idx = _find_matching_delim(
+                        tokens, close_idx + 1, TokenKind.LPAREN, TokenKind.RPAREN
+                    )
+                    if rp_idx is not None:
+                        cap_raw = src[
+                            tokens[close_idx + 1].span.end_offset : tokens[rp_idx].span.start_offset
+                        ].strip()
+                        repl = f"{inner}[..{cap_raw}]"
+                        orig = src[tok.span.start_offset : tokens[rp_idx].span.end_offset]
+                        fixes.append(
+                            StrictFix(
+                                code="E4002",
+                                message=f"legacy VarArray constructor `{orig}`; use canonical `{repl}`",
+                                hint=f"replace `{orig}` with `{repl}`",
+                                line=tok.span.start_line,
+                                col=tok.span.start_col,
+                                end_line=tokens[rp_idx].span.end_line,
+                                end_col=tokens[rp_idx].span.end_col,
+                                replacement=repl,
+                                title=f"Replace `{orig}` with `{repl}`",
+                            )
+                        )
+                        i = rp_idx + 1
+                        continue
+                elif close_idx + 1 < n and tokens[close_idx + 1].kind == TokenKind.LBRACKET:
+                    rb_idx = _find_matching_delim(
+                        tokens, close_idx + 1, TokenKind.LBRACKET, TokenKind.RBRACKET
+                    )
+                    if rb_idx is not None:
+                        elems_raw = src[
+                            tokens[close_idx + 1].span.end_offset : tokens[rb_idx].span.start_offset
+                        ].strip()
+                        repl = f"{inner}[..][{elems_raw}]"
+                        orig = src[tok.span.start_offset : tokens[rb_idx].span.end_offset]
+                        fixes.append(
+                            StrictFix(
+                                code="E4002",
+                                message=f"legacy VarArray literal `{orig}`; use canonical `{repl}`",
+                                hint=f"replace `{orig}` with `{repl}`",
+                                line=tok.span.start_line,
+                                col=tok.span.start_col,
+                                end_line=tokens[rb_idx].span.end_line,
+                                end_col=tokens[rb_idx].span.end_col,
+                                replacement=repl,
+                                title=f"Replace `{orig}` with `{repl}`",
+                            )
+                        )
+                        i = rb_idx + 1
+                        continue
+                orig = src[tok.span.start_offset : end_off]
+                repl = f"{inner}[..]"
+                fixes.append(
+                    StrictFix(
+                        code="E4002",
+                        message=f"legacy `vararray` syntax `{orig}`; use canonical `{repl}`",
+                        hint=f"replace `{orig}` with `{repl}`",
+                        line=tok.span.start_line,
+                        col=tok.span.start_col,
+                        end_line=end_line,
+                        end_col=end_col,
+                        replacement=repl,
+                        title=f"Replace `{orig}` with `{repl}`",
+                    )
+                )
+                i = close_idx + 1
+                continue
+            i += 1
             continue
 
         i += 1

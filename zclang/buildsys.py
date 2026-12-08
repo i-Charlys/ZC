@@ -31,17 +31,26 @@ from zclang.comptime import (
 )
 from zclang.driver import (
     _platform_name_for_target,
+    _raise_backend_compile_error,
     _repo_csrc_dir,
     _repo_stdlib_dir,
     _run_strict_syntax_check,
     _sanitizer_flags,
     build_cc_compile_flags,
+    build_cc_compile_obj_command,
     build_linker_tail_args,
+    build_msvc_archive_command,
     dedupe_paths_canonical,
     detect_archiver,
     detect_c_compiler,
+    detect_msvc_archiver,
+    detect_posix_archiver_argv,
     infer_target_os_arch,
+    is_cl_compiler,
+    is_msvc_coff_lib_mode,
+    is_msvc_target,
     link_libs_for_compiler,
+    normalize_zig_target,
     partition_link_inputs,
     resolve_cc_kind_and_prefix,
     simd_and_march_flags,
@@ -385,7 +394,7 @@ def parse_toml(text: str) -> Dict[str, Any]:
 
 _VALID_MODES = frozenset({"bin", "lib"})
 _VALID_OPTS = frozenset({"O0", "O1", "O2", "O3"})
-_VALID_CCS = frozenset({"auto", "gcc", "clang", "zig", "zig cc", "ccomp"})
+_VALID_CCS = frozenset({"auto", "gcc", "clang", "clang-cl", "cl", "zig", "zig cc", "ccomp"})
 _VALID_BACKENDS = frozenset({"auto", "c11", "compcert"})
 _VALID_SIMDS = frozenset({"auto", "scalar", "sse2", "ssse3", "avx2", "neon"})
 _VALID_SANITIZERS = frozenset({"none", "ubsan", "asan", "ubasan", "tsan"})
@@ -791,8 +800,10 @@ def _compiler_identity(compiler: Union[str, Sequence[str]]) -> str:
     if cached is not None:
         return cached
     try:
+        stem_low = Path(bin_path).stem.lower()
+        ver_cmd = [bin_path] if stem_low in ("cl", "lib") else [*cc_argv, "--version"]
         proc = subprocess.run(
-            [*cc_argv, "--version"],
+            ver_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -904,11 +915,13 @@ def _compile_c_unit_cached(
     compiler_id: str,
     compile_flags: Sequence[str],
     header_search_dirs: Sequence[Path],
+    cc_kind: str = "",
+    target: Optional[str] = None,
     is_zc_unit: bool = False,
     quiet: bool = False,
     stream: TextIO = sys.stdout,
 ) -> Tuple[Path, str, bool]:
-    """Compile a C11 source unit to `.o` using `.zc-cache/` keyed by SHA-256.
+    """Compile a C11 source unit to `.o` / `.obj` using `.zc-cache/` keyed by SHA-256.
 
     Returns `(obj_path, sha256_hex, cache_hit)`.
     """
@@ -935,9 +948,14 @@ def _compile_c_unit_cached(
         compile_flags=compile_flags,
     )
 
+    cc_argv = [compiler] if isinstance(compiler, str) else list(compiler)
+    eff_cc_kind = cc_kind or Path(cc_argv[0]).stem.lower()
+    use_obj_ext = is_cl_compiler(eff_cc_kind) or is_msvc_target(target)
+    obj_ext = ".obj" if use_obj_ext else ".o"
+
     safe_stem = _sanitize_stem(unit_stem)
     obj_dir = cache_dir / "obj"
-    obj_path = obj_dir / f"{safe_stem}_{key[:24]}.o"
+    obj_path = obj_dir / f"{safe_stem}_{key[:24]}{obj_ext}"
 
     if obj_path.is_file():
         if not quiet:
@@ -957,10 +975,11 @@ def _compile_c_unit_cached(
         tag = "[zc]" if is_zc_unit else "[cc]"
         print(f"{tag} {display_name}", file=stream)
 
-    tmp_obj = obj_dir / f".{safe_stem}_{key[:24]}_{os.getpid()}.o.tmp"
-    cc_argv = [compiler] if isinstance(compiler, str) else list(compiler)
+    tmp_obj = obj_dir / f".{safe_stem}_{key[:24]}_{os.getpid()}.tmp{obj_ext}"
     cc_label = " ".join(cc_argv)
-    cmd = [*cc_argv, *compile_flags, "-c", str(c_src_path), "-o", str(tmp_obj)]
+    cmd = build_cc_compile_obj_command(
+        eff_cc_kind, cc_argv, compile_flags, str(c_src_path), str(tmp_obj)
+    )
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         try:
@@ -969,10 +988,13 @@ def _compile_c_unit_cached(
         except OSError:
             pass
         err_msg = (proc.stderr or proc.stdout or "").strip()
-        raise ZcError.single(
-            code="E6003",
-            message=f"C11 backend `{cc_label}` failed on `{display_name}` (rc={proc.returncode}):\n{err_msg}",
-            exit_code=EXIT_C11_BACKEND,
+        _raise_backend_compile_error(
+            cc_label,
+            eff_cc_kind,
+            proc.returncode,
+            err_msg,
+            target=target,
+            context_file=display_name,
         )
     os.replace(tmp_obj, obj_path)
     return obj_path, key, False
@@ -1269,6 +1291,8 @@ def build_project(
         compiler_id=compiler_id,
         compile_flags=compile_flags,
         header_search_dirs=all_inc_paths,
+        cc_kind=cc_kind,
+        target=target,
         is_zc_unit=True,
         quiet=quiet,
         stream=stream,
@@ -1295,6 +1319,8 @@ def build_project(
                 compiler_id=compiler_id,
                 compile_flags=compile_flags,
                 header_search_dirs=all_inc_paths,
+                cc_kind=cc_kind,
+                target=target,
                 is_zc_unit=False,
                 quiet=quiet,
                 stream=stream,
@@ -1315,9 +1341,21 @@ def build_project(
     stamp_path = link_dir / f"{_sanitize_stem(manifest.name)}_{mode}.sha256"
 
     if is_lib:
-        output_path = out_dir / f"lib{manifest.name}.a"
-        ar_bin = detect_archiver(compiler, flto=flto)
-        ar_id = _compiler_identity(ar_bin)
+        use_coff_lib = is_msvc_coff_lib_mode(None, target=target, cc_kind=cc_kind)
+        if use_coff_lib:
+            output_path = out_dir / f"{manifest.name}.lib"
+            ar_kind, ar_prefix = detect_msvc_archiver(
+                compiler=compiler, target=target, resolve_in_path=True
+            )
+            ar_id = _compiler_identity(ar_prefix)
+            ar_label = " ".join(ar_prefix)
+        else:
+            output_path = out_dir / f"lib{manifest.name}.a"
+            ar_kind = "ar"
+            ar_prefix = detect_posix_archiver_argv(compiler, flto=flto, resolve_in_path=True)
+            ar_id = _compiler_identity(ar_prefix)
+            ar_label = " ".join(ar_prefix)
+
         link_key = _hash_link_step(
             mode="lib",
             compiler_id=ar_id,
@@ -1341,10 +1379,18 @@ def build_project(
         else:
             if not quiet:
                 print(f"[link] {_rel_display(output_path, project_root)}", file=stream)
-            tmp_archive = out_dir / f".lib{manifest.name}_{os.getpid()}.a.tmp"
-            if tmp_archive.exists():
-                tmp_archive.unlink()
-            ar_cmd = [ar_bin, "rcs", str(tmp_archive)] + [str(o) for o in compiled_objs]
+            if use_coff_lib:
+                tmp_archive = out_dir / f".{manifest.name}_{os.getpid()}.tmp.lib"
+                if tmp_archive.exists():
+                    tmp_archive.unlink()
+                ar_cmd = build_msvc_archive_command(
+                    ar_kind, ar_prefix, str(tmp_archive), [str(o) for o in compiled_objs]
+                )
+            else:
+                tmp_archive = out_dir / f".lib{manifest.name}_{os.getpid()}.a.tmp"
+                if tmp_archive.exists():
+                    tmp_archive.unlink()
+                ar_cmd = [*ar_prefix, "rcs", str(tmp_archive), *(str(o) for o in compiled_objs)]
             ar_proc = subprocess.run(ar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if ar_proc.returncode != 0:
                 try:
@@ -1355,7 +1401,7 @@ def build_project(
                 err_msg = (ar_proc.stderr or ar_proc.stdout or "").strip()
                 raise ZcError.single(
                     code="E6003",
-                    message=f"archiver `ar` failed (rc={ar_proc.returncode}):\n{err_msg}",
+                    message=f"archiver `{ar_label}` failed (rc={ar_proc.returncode}):\n{err_msg}",
                     exit_code=EXIT_C11_BACKEND,
                 )
             os.replace(tmp_archive, output_path)
@@ -1381,12 +1427,13 @@ def build_project(
         link_flags: List[str] = []
         if target is not None:
             if cc_kind == "zig":
-                link_flags.extend(["-target", target])
-            elif cc_kind == "clang":
+                link_flags.extend(["-target", normalize_zig_target(target)])
+            elif cc_kind in ("clang", "clang-cl"):
                 link_flags.append(f"--target={target}")
-        if flto and eff_backend != "compcert":
+        if flto and eff_backend != "compcert" and not is_cl_compiler(cc_kind):
             link_flags.append("-flto")
-        link_flags.extend(san_flags)
+        if not is_cl_compiler(cc_kind):
+            link_flags.extend(san_flags)
 
         raw_link_files = [*raw_extra_objs, *(Path(a) for a in static_archives), *(Path(s) for s in shared_libs)]
         link_key = _hash_link_step(
@@ -1409,13 +1456,23 @@ def build_project(
         else:
             if not quiet:
                 print(f"[link] {_rel_display(output_path, project_root)}", file=stream)
-            link_cmd = (
-                list(cc_prefix)
-                + link_flags
-                + [str(o) for o in compiled_objs]
-                + ["-o", str(output_path)]
-                + tail_args
-            )
+            if is_cl_compiler(cc_kind):
+                link_cmd = (
+                    list(cc_prefix)
+                    + ["/nologo"]
+                    + link_flags
+                    + [str(o) for o in compiled_objs]
+                    + [f"/Fe{output_path}"]
+                    + tail_args
+                )
+            else:
+                link_cmd = (
+                    list(cc_prefix)
+                    + link_flags
+                    + [str(o) for o in compiled_objs]
+                    + ["-o", str(output_path)]
+                    + tail_args
+                )
             l_proc = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if l_proc.returncode != 0:
                 err_msg = (l_proc.stderr or l_proc.stdout or "").strip()
@@ -1890,6 +1947,8 @@ def _run_single_discovered_test(
             compiler_id=compiler_id,
             compile_flags=compile_flags,
             header_search_dirs=all_inc_paths,
+            cc_kind=cc_kind,
+            target=target,
             is_zc_unit=True,
             quiet=True,
         )
@@ -1909,6 +1968,8 @@ def _run_single_discovered_test(
                     compiler_id=compiler_id,
                     compile_flags=compile_flags,
                     header_search_dirs=all_inc_paths,
+                    cc_kind=cc_kind,
+                    target=target,
                     is_zc_unit=False,
                     quiet=True,
                 )
@@ -1933,23 +1994,34 @@ def _run_single_discovered_test(
         link_flags: List[str] = []
         if target is not None:
             if cc_kind == "zig":
-                link_flags.extend(["-target", target])
-            elif cc_kind == "clang":
+                link_flags.extend(["-target", normalize_zig_target(target)])
+            elif cc_kind in ("clang", "clang-cl"):
                 link_flags.append(f"--target={target}")
-        if flto and eff_backend != "compcert":
+        if flto and eff_backend != "compcert" and not is_cl_compiler(cc_kind):
             link_flags.append("-flto")
-        link_flags.extend(san_flags)
+        if not is_cl_compiler(cc_kind):
+            link_flags.extend(san_flags)
 
         with tempfile.TemporaryDirectory(prefix="zc_test_") as td:
             exe_suf = ".exe" if os.name == "nt" else ""
             exe_path = Path(td) / f"{_sanitize_stem(test.name)}{exe_suf}"
-            link_cmd = (
-                list(cc_prefix)
-                + link_flags
-                + [str(o) for o in test_objs]
-                + ["-o", str(exe_path)]
-                + tail_args
-            )
+            if is_cl_compiler(cc_kind):
+                link_cmd = (
+                    list(cc_prefix)
+                    + ["/nologo"]
+                    + link_flags
+                    + [str(o) for o in test_objs]
+                    + [f"/Fe{exe_path}"]
+                    + tail_args
+                )
+            else:
+                link_cmd = (
+                    list(cc_prefix)
+                    + link_flags
+                    + [str(o) for o in test_objs]
+                    + ["-o", str(exe_path)]
+                    + tail_args
+                )
             l_proc = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if l_proc.returncode != 0:
                 err_msg = (l_proc.stderr or l_proc.stdout or "").strip()
@@ -2129,13 +2201,17 @@ def _add_common_build_flags(parser: argparse.ArgumentParser, *, allow_lib: bool 
     prof.add_argument("--release", action="store_true", help="Build with `-O3` optimizations")
     prof.add_argument("--debug", action="store_true", help="Build with `-O0 -g` debug info")
     if allow_lib:
-        parser.add_argument("--lib", action="store_true", help="Build static library `out/lib<name>.a` + `out/<name>.h`")
+        parser.add_argument(
+            "--lib",
+            action="store_true",
+            help="Build static library `out/lib<name>.a` (or `out/<name>.lib` on MSVC) + `out/<name>.h`",
+        )
     parser.add_argument("--opt", choices=["O0", "O1", "O2", "O3"], default=None, help="Override C11 optimization level")
     parser.add_argument(
         "--cc",
-        choices=["auto", "gcc", "clang", "zig", "zig cc", "ccomp"],
+        choices=["auto", "gcc", "clang", "clang-cl", "cl", "zig", "zig cc", "ccomp"],
         default=None,
-        help="Override C11 compiler (`auto`, `gcc`, `clang`, `zig`, `zig cc`, `ccomp`)",
+        help="Override C11 compiler (`auto`, `gcc`, `clang`, `clang-cl`, `cl`, `zig`, `zig cc`, `ccomp`)",
     )
     parser.add_argument(
         "--backend",

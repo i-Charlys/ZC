@@ -22,7 +22,7 @@ impl FrameHeader {
         }
     }
 
-    fn bump_seq(mut self, delta: u32) {
+    fn bump_seq(&self, delta: u32) {
         self.seq += delta
         self.flags ^= 0x0002u16
     }
@@ -32,7 +32,7 @@ impl FrameHeader {
     }
 }
 
-fn xor_mask_block[const N: usize](mut dst: u8[N], src: u8[N], mask: u8) -> u8[N] {
+fn xor_mask_block[const N: usize](dst: &u8[N], src: u8[N], mask: u8) -> u8[N] {
     for i in 0..N {
         if i == 0 {
             dst[i] = src[i] ^ mask
@@ -46,7 +46,7 @@ fn xor_mask_block[const N: usize](mut dst: u8[N], src: u8[N], mask: u8) -> u8[N]
 fn encode_framed_packet[const N: usize](
     hdr: FrameHeader,
     payload: u8[N],
-    mut wire: u8[],
+    wire: u8[],
 ) -> u32 ! i32 {
     total := 12 + i64(N)
     cold if wire.len < total => return Err(-28i32)
@@ -87,14 +87,15 @@ fn run_loopback_roundtrip() -> i64 ! i32 {
     for i in 0..16 {
         raw_payload[i] = u8((i * 7 + 3) & 255)
     }
-    masked := xor_mask_block([0u8; 16], raw_payload, 0x5Au8)
+    masked_buf := [0u8; 16]
+    masked := xor_mask_block(&masked_buf, raw_payload, 0x5Au8)
 
     tx_wire := [0u8; 64]
-    frame_len := encode_framed_packet(hdr, masked, mut tx_wire[0..64])?
+    frame_len := encode_framed_packet(hdr, masked, tx_wire[0..64])?
     sent := udp_send_loopback(tx, rx_port, tx_wire[0..i64(frame_len)])?
 
     rx_wire := [0u8; 64]
-    recvd := udp_recv(rx, mut rx_wire[0..64])?
+    recvd := udp_recv(rx, rx_wire[0..64])?
 
     udp_close(tx)
     udp_close(rx)
