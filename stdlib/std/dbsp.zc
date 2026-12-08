@@ -1,0 +1,342 @@
+// std/dbsp.zc — ZC 2.0 Zero-Malloc Algebraic DBSP & State-Partitioned Table Runtime
+
+cimport "zcvid_dbsp.h"
+cimport "zcvid_table_state.h"
+
+pub const DBSP_OK: i32 := 0i32
+pub const DBSP_ERR_ARG: i32 := -1i32
+pub const DBSP_ERR_FULL: i32 := -2i32
+pub const DBSP_ERR_NOT_FOUND: i32 := -3i32
+pub const DBSP_ERR_BOUNDS: i32 := -4i32
+pub const DBSP_ERR_OVERFLOW: i32 := -5i32
+
+pub const TABLE_MAX_STATES: u32 := 8u32
+pub const TABLE_MAX_COLS: u32 := 16u32
+pub const TABLE_OK: i32 := 0i32
+pub const TABLE_SCAN_SPARSE: i32 := 0i32
+pub const TABLE_SCAN_DENSE: i32 := 1i32
+
+pub fn zset_init(z: &ZcZSet, backing: ZcZSetEntry[]) -> i32 ! i32 {
+    rc := zc_zset_init(as_ptr(z), as_ptr(backing), u32(backing.len))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn zset_clear(z: &ZcZSet) {
+    zc_zset_clear(as_ptr(z))
+}
+
+pub fn zset_nnz(z: &ZcZSet) -> u32 {
+    zc_zset_nnz(as_ptr(z))
+}
+
+pub fn zset_insert(z: &ZcZSet, key: u64, weight: i32) -> i32 ! i32 {
+    rc := zc_zset_insert(as_ptr(z), key, weight)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn zset_insert_payload(
+    z: &ZcZSet,
+    key: u64,
+    payload: i64,
+    weight: i32,
+) -> i32 ! i32 {
+    rc := zc_zset_insert_payload(as_ptr(z), key, payload, weight)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn zset_get_weight(z: &ZcZSet, key: u64) -> i32 {
+    zc_zset_get_weight(as_ptr(z), key)
+}
+
+pub fn zset_add(out_z: &ZcZSet, a: &ZcZSet, b: &ZcZSet) -> i32 ! i32 {
+    rc := zc_zset_add(as_ptr(out_z), as_ptr(a), as_ptr(b))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn zset_neg(out_z: &ZcZSet, a: &ZcZSet) -> i32 ! i32 {
+    rc := zc_zset_neg(as_ptr(out_z), as_ptr(a))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn zset_sub(out_z: &ZcZSet, a: &ZcZSet, b: &ZcZSet) -> i32 ! i32 {
+    rc := zc_zset_sub(as_ptr(out_z), as_ptr(a), as_ptr(b))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn zset_equal(a: &ZcZSet, b: &ZcZSet) -> bool {
+    zc_zset_equal(as_ptr(a), as_ptr(b))
+}
+
+pub fn dbsp_diff_init(d: &ZcDbspDiff, backing: ZcZSetEntry[]) -> i32 ! i32 {
+    rc := zc_dbsp_diff_init(as_ptr(d), as_ptr(backing), u32(backing.len))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn dbsp_diff_step(d: &ZcDbspDiff, in_now: &ZcZSet, out_delta: &ZcZSet) -> i32 ! i32 {
+    rc := zc_dbsp_diff_step(as_ptr(d), as_ptr(in_now), as_ptr(out_delta))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn dbsp_integ_init(ig: &ZcDbspInteg, backing: ZcZSetEntry[]) -> i32 ! i32 {
+    rc := zc_dbsp_integ_init(as_ptr(ig), as_ptr(backing), u32(backing.len))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn dbsp_integ_step(
+    ig: &ZcDbspInteg,
+    in_delta: &ZcZSet,
+    out_state: &ZcZSet,
+) -> i32 ! i32 {
+    rc := zc_dbsp_integ_step(as_ptr(ig), as_ptr(in_delta), as_ptr(out_state))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn group_sum_init(
+    gs: &ZcDbspGroupSum,
+    backing: ZcDbspGroupAggEntry[],
+) -> i32 ! i32 {
+    rc := zc_dbsp_group_sum_init(as_ptr(gs), as_ptr(backing), u32(backing.len))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn group_sum_clear(gs: &ZcDbspGroupSum) {
+    zc_dbsp_group_sum_clear(as_ptr(gs))
+}
+
+pub fn group_sum_apply_one(
+    gs: &ZcDbspGroupSum,
+    group_key: u64,
+    value: i64,
+    weight: i32,
+) -> i32 ! i32 {
+    rc := zc_dbsp_group_sum_apply_one(as_ptr(gs), group_key, value, weight)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn group_sum_get_sum(gs: &ZcDbspGroupSum, group_key: u64) -> i64 {
+    zc_dbsp_group_sum_get_sum(as_ptr(gs), group_key)
+}
+
+pub fn group_sum_get_count(gs: &ZcDbspGroupSum, group_key: u64) -> i64 {
+    zc_dbsp_group_sum_get_count(as_ptr(gs), group_key)
+}
+
+pub fn group_sum_active_groups(gs: &ZcDbspGroupSum) -> u32 {
+    zc_dbsp_group_sum_active_groups(as_ptr(gs))
+}
+
+pub fn reach_required_bytes(num_nodes: u32, edge_cap: u32) -> u64 {
+    zc_dbsp_reach_required_bytes(num_nodes, edge_cap)
+}
+
+pub fn reach_init(
+    st: &ZcDbspReachState,
+    num_nodes: u32,
+    edge_cap: u32,
+    backing: u8[],
+) -> i32 ! i32 {
+    rc := zc_dbsp_reach_init(
+        as_ptr(st),
+        num_nodes,
+        edge_cap,
+        as_mut_bytes_ptr(backing),
+        u64(backing.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn reach_set_root(
+    st: &ZcDbspReachState,
+    node: u32,
+    active: bool,
+    out_delta: &ZcZSet,
+) -> i32 ! i32 {
+    rc := zc_dbsp_reach_set_root(as_ptr(st), node, active, as_ptr(out_delta))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn reach_add_edge(
+    st: &ZcDbspReachState,
+    src: u32,
+    dst: u32,
+    out_delta: &ZcZSet,
+) -> i32 ! i32 {
+    rc := zc_dbsp_reach_add_edge(as_ptr(st), src, dst, as_ptr(out_delta))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn reach_remove_edge(
+    st: &ZcDbspReachState,
+    src: u32,
+    dst: u32,
+    out_delta: &ZcZSet,
+) -> i32 ! i32 {
+    rc := zc_dbsp_reach_remove_edge(as_ptr(st), src, dst, as_ptr(out_delta))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn reach_is_reachable(st: &ZcDbspReachState, node: u32) -> bool {
+    zc_dbsp_reach_is_reachable(as_ptr(st), node)
+}
+
+pub fn reach_count(st: &ZcDbspReachState) -> u32 {
+    zc_dbsp_reach_count(as_ptr(st))
+}
+
+pub fn minmax_required_bytes(cap: u32) -> u64 {
+    zc_dbsp_minmax_required_bytes(cap)
+}
+
+pub fn minmax_init(mm: &ZcDbspMinMax, cap: u32, backing: u8[]) -> i32 ! i32 {
+    rc := zc_dbsp_minmax_init(as_ptr(mm), cap, as_mut_bytes_ptr(backing), u64(backing.len))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn minmax_upsert(mm: &ZcDbspMinMax, key: u64, value: i64) -> i32 ! i32 {
+    rc := zc_dbsp_minmax_upsert(as_ptr(mm), key, value)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn minmax_delete(mm: &ZcDbspMinMax, key: u64) -> i32 ! i32 {
+    rc := zc_dbsp_minmax_delete(as_ptr(mm), key)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn minmax_get_min(mm: &ZcDbspMinMax) -> i64 ! i32 {
+    val_buf := [0i64; 1]
+    key_buf := [0u64; 1]
+    ok := zc_dbsp_minmax_get_min(as_ptr(mm), as_ptr(val_buf), as_ptr(key_buf))
+    cold if !ok => return Err(DBSP_ERR_NOT_FOUND)
+    Ok(val_buf[0])
+}
+
+pub fn minmax_get_max(mm: &ZcDbspMinMax) -> i64 ! i32 {
+    val_buf := [0i64; 1]
+    key_buf := [0u64; 1]
+    ok := zc_dbsp_minmax_get_max(as_ptr(mm), as_ptr(val_buf), as_ptr(key_buf))
+    cold if !ok => return Err(DBSP_ERR_NOT_FOUND)
+    Ok(val_buf[0])
+}
+
+pub fn minmax_count(mm: &ZcDbspMinMax) -> u32 {
+    zc_dbsp_minmax_count(as_ptr(mm))
+}
+
+pub fn table_init(
+    tbl: &ZcStateTable,
+    max_rows: u32,
+    num_states: u32,
+    const cols: ZcColDesc[],
+    backing: u8[],
+) -> i32 ! i32 {
+    rc := zc_table_init(
+        as_ptr(tbl),
+        max_rows,
+        num_states,
+        u32(cols.len),
+        as_ptr(cols),
+        as_mut_bytes_ptr(backing),
+        u64(backing.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn table_spawn(tbl: &ZcStateTable, state_id: u32) -> ZcRowHandle ! i32 {
+    h := zeroed[ZcRowHandle]()
+    rc := zc_table_spawn(as_ptr(tbl), state_id, as_ptr(h))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(h)
+}
+
+pub fn table_despawn(tbl: &ZcStateTable, h: ZcRowHandle) -> i32 ! i32 {
+    rc := zc_table_despawn(as_ptr(tbl), h)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn table_move_state(
+    tbl: &ZcStateTable,
+    h: ZcRowHandle,
+    dst_state: u32,
+) -> i32 ! i32 {
+    rc := zc_table_move_state(as_ptr(tbl), h, dst_state)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn table_is_valid(tbl: &ZcStateTable, h: ZcRowHandle) -> bool {
+    zc_table_is_valid(as_ptr(tbl), h)
+}
+
+pub fn table_state_count(tbl: &ZcStateTable, state_id: u32) -> u32 {
+    zc_table_state_count(as_ptr(tbl), state_id)
+}
+
+pub fn table_set_i64(
+    tbl: &ZcStateTable,
+    h: ZcRowHandle,
+    col: u32,
+    val: i64,
+) -> i32 ! i32 {
+    rc := zc_table_set_i64(as_ptr(tbl), h, col, val)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn table_get_i64(tbl: &ZcStateTable, h: ZcRowHandle, col: u32) -> i64 ! i32 {
+    out_buf := [0i64; 1]
+    rc := zc_table_get_i64(as_ptr(tbl), h, col, as_ptr(out_buf))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(out_buf[0])
+}
+
+pub fn table_snapshot(
+    tbl: &ZcStateTable,
+    snap: &ZcTableSnapshot,
+    backing: u8[],
+) -> i32 ! i32 {
+    rc := zc_table_snapshot(
+        as_ptr(tbl),
+        as_ptr(snap),
+        as_mut_bytes_ptr(backing),
+        u64(backing.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn table_restore(tbl: &ZcStateTable, snap: &ZcTableSnapshot) -> i32 ! i32 {
+    rc := zc_table_restore(as_ptr(tbl), as_ptr(snap))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn table_fork(src_tbl: &ZcStateTable, dst_tbl: &ZcStateTable) -> i32 ! i32 {
+    rc := zc_table_fork(as_ptr(src_tbl), as_ptr(dst_tbl))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn table_equal(a: &ZcStateTable, b: &ZcStateTable) -> bool {
+    zc_table_equal(as_ptr(a), as_ptr(b))
+}

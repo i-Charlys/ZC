@@ -114,6 +114,7 @@ class TokenKind(str, Enum):
     CARET_EQ = "^="
 
     # Single-character operators / delimiters
+    AT = "@"
     PLUS = "+"
     MINUS = "-"
     STAR = "*"
@@ -262,6 +263,7 @@ _TWO_CHAR_TOKENS: Dict[str, TokenKind] = {
 }
 
 _ONE_CHAR_TOKENS: Dict[str, TokenKind] = {
+    "@": TokenKind.AT,
     "+": TokenKind.PLUS,
     "-": TokenKind.MINUS,
     "*": TokenKind.STAR,

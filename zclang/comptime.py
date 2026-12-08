@@ -41,12 +41,14 @@ from zclang.ast import (
     FixedArrayType,
     FlagsDef,
     FnDef,
+    ForEachStmt,
     ForStmt,
     IdentBind,
     IdentExpr,
     IfExpr,
     ImplBlock,
     ImportDecl,
+    IncrementalViewDef,
     IndexExpr,
     LetStmt,
     LinkDecl,
@@ -58,6 +60,7 @@ from zclang.ast import (
     ParReduceExpr,
     ParallelExpr,
     Pattern,
+    PhaseDef,
     PrimType,
     Program,
     RangeExpr,
@@ -66,9 +69,13 @@ from zclang.ast import (
     RegionExpr,
     ReturnStmt,
     SizeofExpr,
+    StateTransitionExpr,
     Stmt,
     StructLitExpr,
     SubSliceExpr,
+    TableColumnDef,
+    TableDef,
+    TableStateDef,
     TernaryExpr,
     TopItem,
     TryExpr,
@@ -539,6 +546,24 @@ class ComptimeEvaluator:
         if isinstance(stmt, ContinueStmt):
             raise _ContinueSignal(stmt.label)
 
+        if isinstance(stmt, ForEachStmt):
+            new_iter = self._lower_expr(stmt.iterable)
+            self.ev._push_scope()
+            self.ev.scopes[-1][stmt.var] = _CtVal(_NON_CONST_SENTINEL, None)
+            try:
+                new_invs = tuple(self._lower_expr(inv) for inv in stmt.invariants)
+                new_body = self._lower_block(stmt.body)
+            finally:
+                self.ev._pop_scope()
+            return ForEachStmt(
+                var=stmt.var,
+                iterable=new_iter,
+                body=new_body,
+                span=stmt.span,
+                label=stmt.label,
+                attrs=stmt.attrs,
+                invariants=new_invs,
+            )
         if isinstance(stmt, ForStmt):
             start_v = self._expect_int(self.eval_expr(stmt.start), stmt.start.span)
             end_v = self._expect_int(self.eval_expr(stmt.end), stmt.end.span)
@@ -1534,6 +1559,41 @@ class _ComptimeLowerer:
                 except ZcError:
                     pass
                 out_items.append(new_cd)
+            elif isinstance(item, TableDef):
+                new_cap = self._lower_expr(item.capacity) if item.capacity is not None else None
+                out_items.append(
+                    TableDef(
+                        attrs=item.attrs,
+                        name=item.name,
+                        states=item.states,
+                        columns=item.columns,
+                        span=item.span,
+                        is_pub=item.is_pub,
+                        capacity=new_cap,
+                    )
+                )
+            elif isinstance(item, PhaseDef):
+                self.ev._push_scope()
+                for p in item.params:
+                    self.ev.scopes[-1][p.name] = _CtVal(_NON_CONST_SENTINEL, None)
+                try:
+                    new_body = self._lower_block(item.body)
+                finally:
+                    self.ev._pop_scope()
+                out_items.append(
+                    PhaseDef(
+                        attrs=item.attrs,
+                        name=item.name,
+                        params=item.params,
+                        reads=item.reads,
+                        writes=item.writes,
+                        transitions=item.transitions,
+                        body=new_body,
+                        span=item.span,
+                        is_pub=item.is_pub,
+                        exec_space=item.exec_space,
+                    )
+                )
             else:
                 out_items.append(item)
         return Program(
@@ -1701,6 +1761,24 @@ class _ComptimeLowerer:
                 attrs=stmt.attrs,
                 invariants=new_invs,
                 decreases=new_dec,
+            )
+        if isinstance(stmt, ForEachStmt):
+            new_iter = self._lower_expr(stmt.iterable)
+            self.ev._push_scope()
+            self.ev.scopes[-1][stmt.var] = _CtVal(_NON_CONST_SENTINEL, None)
+            try:
+                new_invs = tuple(self._lower_expr(inv) for inv in stmt.invariants)
+                new_body = self._lower_block(stmt.body)
+            finally:
+                self.ev._pop_scope()
+            return ForEachStmt(
+                var=stmt.var,
+                iterable=new_iter,
+                body=new_body,
+                span=stmt.span,
+                label=stmt.label,
+                attrs=stmt.attrs,
+                invariants=new_invs,
             )
         if isinstance(stmt, ForStmt):
             new_start = self._lower_expr(stmt.start)

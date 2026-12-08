@@ -266,3 +266,90 @@ s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // bit-exact heterogeneous
 - **Sub-50ms AI verification loop:**
   - `zc verify file.zc [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json]` (skips C11 compilation).
   - `zc verify --check-cert out.json` — offline exact-integer audit of any v1/v2 proof certificate bundle.
+
+---
+
+## 12. ZC 2.0 — Relational State-Space Computing, DBSP Incremental Views, Effect Phases & First-Class Time
+
+All ZC 2.0 keywords (`table`, `state`, `cap`, `invariant`, `incremental`, `view`, `from`, `where`, `group_by`, `join`, `on`, `fixpoint`, `reach`, `via`, `phase`, `reads`, `writes`, `transitions`) are parsed **strictly contextually** — existing variables, parameters, and struct fields with those names remain 100% valid.
+
+### 12.1 State-Partitioned & Flat SoA Tables (`table` / `state` / `invariant`)
+- **State-partitioned SoA `table` (canonical capacity `[cap N]`, default `1024` if omitted):**
+  ```zc
+  pub table Entities [cap 1024] {
+      state Alive {
+          pos_x: f32 @spatial(morton)
+          pos_y: f32
+          vel_x: f32
+          vel_y: f32
+          team: i64
+          hp: i32 invariant(hp > 0)
+      }
+      state Dead {
+          pos_x: f32
+          pos_y: f32
+          timer: f32
+      }
+  }
+  ```
+- **Flat single-state `table`:**
+  ```zc
+  table Scores [cap 1024] {
+      team: i64
+      pts: i64
+  }
+  ```
+- **Zero-branch dense iteration, auto-lifting, & $O(1)$ state transitions:**
+  - `for e in Entities.Alive { e.pos_x += e.vel_x }` scans only the dense `Alive` SoA partition with zero `if is_alive` branches.
+  - `Entities.Alive.apply(integrate, dt)` auto-lifts scalar functions across the dense partition.
+  - `h := Entities.spawn_Alive(...)` inserts into a state partition; `Entities.move_state(h, Alive -> Dead, ...)` performs an $O(1)$ swap-remove state transition.
+  - Column `invariant(expr)` predicates are checked statically via the exact Farkas prover (`E5403` with exact counterexample on violation).
+
+### 12.2 DBSP Incremental Views (`incremental view`)
+Incremental views differentiate relational queries algebraically over $\mathbb{Z}$-sets (deltas of weight $+1 / -1$) and maintain exact bit-for-bit equality with full from-scratch recomputation across inserts, updates, and deletes:
+- **Filter / Map / Group-By Aggregate (`sum`, `count` in $O(|\Delta|)$; non-invertible `min`, `max` via $O(\log N)$ indexed heap):**
+  ```zc
+  pub incremental view TeamScore :=
+      from Entities.Alive
+      where hp > 0
+      group_by team
+      sum(hp)
+  ```
+- **Equi-Join (Leibniz Bilinear DBSP rule $(\Delta A \bowtie B_{t-1}) + (A_{t-1} \bowtie \Delta B) + (\Delta A \bowtie \Delta B)$):**
+  ```zc
+  pub incremental view Hits :=
+      join a in Units.Alive, b in Towers.Alive
+      on a.cell == b.cell
+      where a.hp > 0
+  ```
+- **Recursive Reachability Fixpoint (DBSP $\mathcal{D}^2$ with exact $-1$ retraction):**
+  ```zc
+  pub incremental view Powered :=
+      fixpoint reach from Sources via Cables
+  ```
+- **View inspection & diagnostics:** call `ViewName.sync()`, `ViewName.get(key)`, `ViewName.count()`, `ViewName.delta_count()`, and inspect differentiated plans via `--dump-dbsp`.
+
+### 12.3 Effect-Declared Phases & Conflict-Free Parallel Scheduling (`phase` / `run_phases`)
+```zc
+pub phase Physics
+    reads(Entities.Alive.vel_x, Entities.Alive.vel_y)
+    writes(Entities.Alive.pos_x, Entities.Alive.pos_y)
+    transitions(Entities: Alive -> Dead)
+    on cpu
+{
+    for e in Entities.Alive {
+        e.pos_x += e.vel_x
+        e.pos_y += e.vel_y
+    }
+}
+```
+- **Static footprint enforcement:** reading an undeclared table column inside a `phase` raises `E5401` (`phase_undeclared_read`); writing an undeclared column raises `E5402` (`phase_undeclared_write`), both with structured `--diag=ai` facts and exact `reads(...)`/`writes(...)` fixes.
+- **Minimal parallel wave DAG:** inside functions, `run_phases(Physics, Ai, Render)` analyzes declared `reads`/`writes` footprints to group conflict-free phases into lock-free parallel execution waves (`--dump-phases` prints the exact conflict DAG and wave schedule).
+
+### 12.4 First-Class Time: Snapshots, Diffs, Patches & Parallel World Forks
+Every `table` supports deterministic, zero-`malloc` value-time operations:
+- `snap := Entities.snapshot()` — captures an exact point-in-time table state.
+- `Entities.restore(snap)` — rewinds the table to `snap`.
+- `patch := Entities.diff(snap)` and `Entities.apply_patch(patch)` — computes and applies exact $\mathbb{Z}$-set state deltas.
+- `alt := Entities.fork()` — clones an isolated table state for speculative/parallel simulation without mutating the original world.
+

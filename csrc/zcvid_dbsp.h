@@ -1,0 +1,2425 @@
+#ifndef ZCVID_DBSP_H
+#define ZCVID_DBSP_H
+
+/**
+ * @file zcvid_dbsp.h
+ * @brief ZC 2.0 — Zero-Malloc Algebraic DBSP Engine on Flat Z-Sets.
+ *
+ * Strictly portable ISO C11 header-only implementation:
+ *   - ZERO dynamic heap allocation (no malloc/calloc/realloc/free, no <stdlib.h>)
+ *   - ZERO binary floating-point types or literals (100% exact integer math)
+ *   - ZERO POSIX-only headers (portable GCC/Clang, macOS ARM64, Windows MSVC/MinGW)
+ *   - Strict-aliasing safe under -O3 -Wall -Wextra -Werror -Wpedantic & UBSan+ASan
+ *
+ * Formally certified algebraic laws in `lean4/ZcvidDbspAlgebra.lean`:
+ *   1. Fundamental Theorem of DBSP: I(D(s)) = s  and  D(I(d)) = d
+ *   2. Linear Incrementality:       L^Δ(Δx) = L(Δx)
+ *   3. Bilinear Leibniz Equi-Join:  (A ⋈ B)^Δ = (ΔA ⋈ B_{t-1}) + (A_{t-1} ⋈ ΔB) + (ΔA ⋈ ΔB)
+ *   4. Chain Rule:                  (Q2 ∘ Q1)^Δ = Q2^Δ ∘ Q1^Δ
+ *
+ * Engines:
+ *   - `ZcZSet`:          Flat power-of-2 open-addressing Z-Set (`key -> int32_t`,
+ *                        optional `int64_t payload`) with zero-tombstone backward-shift
+ *                        deletion on `weight == 0`.
+ *   - `ZcDbspDelay`, `ZcDbspDiff`, `ZcDbspInteg`: Stream operators (`z^-1`, `D`, `I`).
+ *   - `zc_dbsp_filter_delta`, `zc_dbsp_map_delta`, `ZcDbspGroupSum`: Exact O(|Δ|) linear ops.
+ *   - `ZcDbspJoinState` + `ZcDbspJoinOut`: Exact Leibniz equi-join with AMAC software prefetching.
+ *   - `ZcDbspReachState`: Exact incremental recursive graph reachability with Forest-Cut DRed
+ *                        handling arbitrary cycles and `-1` edge/root retractions.
+ *   - `ZcDbspMinMax`:    Honest O(log N) zero-malloc dual indexed min/max heap for non-invertible
+ *                        `min`/`max` aggregates supporting arbitrary deletions.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#  if defined(_M_X64) || defined(_M_IX86)
+#    include <xmmintrin.h>
+#  elif defined(_M_ARM64)
+#    include <arm64intr.h>
+#  endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* =========================================================================
+ * Portable Compiler Helpers & Return Codes
+ * ========================================================================= */
+
+#ifndef ZC_DBSP_UNUSED
+#  if defined(__GNUC__) || defined(__clang__)
+#    define ZC_DBSP_UNUSED __attribute__((unused))
+#  else
+#    define ZC_DBSP_UNUSED
+#  endif
+#endif
+
+#define ZC_DBSP_OK            0
+#define ZC_DBSP_ERR_ARG       (-1)
+#define ZC_DBSP_ERR_FULL      (-2)
+#define ZC_DBSP_ERR_NOT_FOUND (-3)
+#define ZC_DBSP_ERR_BOUNDS    (-4)
+#define ZC_DBSP_ERR_OVERFLOW  (-5)
+
+#define ZC_DBSP_NULL_IDX      UINT32_MAX
+#define ZC_DBSP_AMAC_DIST     8u
+
+#define ZC_ZSET_EMPTY         0u
+#define ZC_ZSET_OCCUPIED      1u
+
+static inline void zc_dbsp_prefetch_r(const void *ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch((const char *)ptr, _MM_HINT_T0);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __prefetch(ptr);
+#else
+    (void)ptr;
+#endif
+}
+
+static inline uint64_t zc_dbsp_hash64(uint64_t x) {
+    x += UINT64_C(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30u)) * UINT64_C(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27u)) * UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31u);
+}
+
+static inline uint64_t zc_dbsp_hash_triple(
+    uint64_t a,
+    uint64_t b,
+    uint64_t c
+) {
+    uint64_t h = zc_dbsp_hash64(a);
+    h ^= zc_dbsp_hash64(b + UINT64_C(0x517CC1B727220A95));
+    h = zc_dbsp_hash64(h ^ (c * UINT64_C(0x9E3779B97F4A7C15)));
+    return h;
+}
+
+static inline bool zc_dbsp_is_pow2_u32(uint32_t x) {
+    return (x >= 2u) && ((x & (x - 1u)) == 0u);
+}
+
+static inline size_t zc_dbsp_align_up(size_t n, size_t align) {
+    return (n + (align - 1u)) & ~(align - 1u);
+}
+
+/* =========================================================================
+ * 1. Flat Zero-Malloc Z-Set (`uint64_t key -> int32_t weight`, optional `int64_t payload`)
+ * ========================================================================= */
+
+typedef struct ZcZSetEntry {
+    uint64_t key;
+    int64_t  payload;
+    int32_t  weight;
+    uint8_t  state;
+    uint8_t  pad[3];
+} ZcZSetEntry;
+
+typedef struct ZcZSet {
+    ZcZSetEntry *entries;
+    uint32_t     cap;
+    uint32_t     mask;
+    uint32_t     nnz;
+    uint32_t     pad;
+} ZcZSet;
+
+static inline int zc_zset_init(
+    ZcZSet *z,
+    ZcZSetEntry *backing,
+    uint32_t cap
+) {
+    if (z == NULL || backing == NULL || !zc_dbsp_is_pow2_u32(cap)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    z->entries = backing;
+    z->cap     = cap;
+    z->mask    = cap - 1u;
+    z->nnz     = 0u;
+    z->pad     = 0u;
+    memset(backing, 0, (size_t)cap * sizeof(ZcZSetEntry));
+    return ZC_DBSP_OK;
+}
+
+static inline void zc_zset_clear(ZcZSet *z) {
+    if (z == NULL || z->entries == NULL) {
+        return;
+    }
+    memset(z->entries, 0, (size_t)z->cap * sizeof(ZcZSetEntry));
+    z->nnz = 0u;
+}
+
+static inline uint32_t zc_zset_nnz(const ZcZSet *z) {
+    return (z != NULL) ? z->nnz : 0u;
+}
+
+static inline void zc_zset_delete_slot(ZcZSet *z, uint32_t pos) {
+    uint32_t mask = z->mask;
+    uint32_t hole = pos;
+    uint32_t cur  = (pos + 1u) & mask;
+    while (z->entries[cur].state == ZC_ZSET_OCCUPIED) {
+        uint32_t ideal     = (uint32_t)(zc_dbsp_hash64(z->entries[cur].key) & (uint64_t)mask);
+        uint32_t dist_cur  = (cur - ideal) & mask;
+        uint32_t dist_hole = (hole - ideal) & mask;
+        if (dist_hole < dist_cur) {
+            z->entries[hole] = z->entries[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    z->entries[hole].key     = 0u;
+    z->entries[hole].payload = 0;
+    z->entries[hole].weight  = 0;
+    z->entries[hole].state   = ZC_ZSET_EMPTY;
+    z->nnz--;
+}
+
+static inline int zc_zset_insert_internal(
+    ZcZSet *z,
+    uint64_t key,
+    int64_t payload,
+    bool has_payload,
+    int32_t weight
+) {
+    uint32_t mask;
+    uint32_t pos;
+    uint32_t probe;
+
+    if (z == NULL || z->entries == NULL || !zc_dbsp_is_pow2_u32(z->cap)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (weight == 0) {
+        return ZC_DBSP_OK;
+    }
+
+    mask = z->mask;
+    pos  = (uint32_t)(zc_dbsp_hash64(key) & (uint64_t)mask);
+
+    for (probe = 0u; probe < z->cap; ++probe) {
+        ZcZSetEntry *e = &z->entries[pos];
+        if (e->state == ZC_ZSET_EMPTY) {
+            if (z->nnz + 1u >= z->cap) {
+                return ZC_DBSP_ERR_FULL;
+            }
+            e->key     = key;
+            e->payload = has_payload ? payload : 0;
+            e->weight  = weight;
+            e->state   = ZC_ZSET_OCCUPIED;
+            z->nnz++;
+            return ZC_DBSP_OK;
+        }
+        if (e->key == key) {
+            int64_t nw = (int64_t)e->weight + (int64_t)weight;
+            if (nw > (int64_t)INT32_MAX || nw < (int64_t)INT32_MIN) {
+                return ZC_DBSP_ERR_OVERFLOW;
+            }
+            if (nw == 0) {
+                zc_zset_delete_slot(z, pos);
+                return ZC_DBSP_OK;
+            }
+            e->weight = (int32_t)nw;
+            if (has_payload) {
+                e->payload = payload;
+            }
+            return ZC_DBSP_OK;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return ZC_DBSP_ERR_FULL;
+}
+
+static inline int zc_zset_insert(
+    ZcZSet *z,
+    uint64_t key,
+    int32_t weight
+) {
+    return zc_zset_insert_internal(z, key, 0, false, weight);
+}
+
+static inline int zc_zset_insert_payload(
+    ZcZSet *z,
+    uint64_t key,
+    int64_t payload,
+    int32_t weight
+) {
+    return zc_zset_insert_internal(z, key, payload, true, weight);
+}
+
+static inline int32_t zc_zset_get_weight(
+    const ZcZSet *z,
+    uint64_t key
+) {
+    uint32_t mask;
+    uint32_t pos;
+    uint32_t probe;
+
+    if (z == NULL || z->entries == NULL || z->nnz == 0u) {
+        return 0;
+    }
+    mask = z->mask;
+    pos  = (uint32_t)(zc_dbsp_hash64(key) & (uint64_t)mask);
+
+    for (probe = 0u; probe < z->cap; ++probe) {
+        const ZcZSetEntry *e = &z->entries[pos];
+        if (e->state == ZC_ZSET_EMPTY) {
+            return 0;
+        }
+        if (e->key == key) {
+            return e->weight;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return 0;
+}
+
+static inline bool zc_zset_get_payload(
+    const ZcZSet *z,
+    uint64_t key,
+    int64_t *out_payload
+) {
+    uint32_t mask;
+    uint32_t pos;
+    uint32_t probe;
+
+    if (z == NULL || z->entries == NULL || z->nnz == 0u) {
+        return false;
+    }
+    mask = z->mask;
+    pos  = (uint32_t)(zc_dbsp_hash64(key) & (uint64_t)mask);
+
+    for (probe = 0u; probe < z->cap; ++probe) {
+        const ZcZSetEntry *e = &z->entries[pos];
+        if (e->state == ZC_ZSET_EMPTY) {
+            return false;
+        }
+        if (e->key == key) {
+            if (out_payload != NULL) {
+                *out_payload = e->payload;
+            }
+            return true;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return false;
+}
+
+static inline int zc_zset_copy(ZcZSet *dst, const ZcZSet *src) {
+    uint32_t i;
+    if (dst == NULL || src == NULL || dst->entries == NULL || src->entries == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (dst == src) {
+        return ZC_DBSP_OK;
+    }
+    if (dst->cap == src->cap) {
+        memcpy(dst->entries, src->entries, (size_t)src->cap * sizeof(ZcZSetEntry));
+        dst->nnz = src->nnz;
+        return ZC_DBSP_OK;
+    }
+    zc_zset_clear(dst);
+    for (i = 0u; i < src->cap; ++i) {
+        const ZcZSetEntry *e = &src->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            int rc = zc_zset_insert_payload(dst, e->key, e->payload, e->weight);
+            if (rc != ZC_DBSP_OK) {
+                return rc;
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_zset_add_inplace(
+    ZcZSet *dst,
+    const ZcZSet *src
+) {
+    uint32_t i;
+    if (dst == NULL || src == NULL || dst->entries == NULL || src->entries == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (dst == src) {
+        for (i = 0u; i < dst->cap; ++i) {
+            ZcZSetEntry *e = &dst->entries[i];
+            if (e->state == ZC_ZSET_OCCUPIED) {
+                int64_t nw = (int64_t)e->weight + (int64_t)e->weight;
+                if (nw > (int64_t)INT32_MAX || nw < (int64_t)INT32_MIN) {
+                    return ZC_DBSP_ERR_OVERFLOW;
+                }
+                e->weight = (int32_t)nw;
+            }
+        }
+        return ZC_DBSP_OK;
+    }
+    for (i = 0u; i < src->cap; ++i) {
+        const ZcZSetEntry *e = &src->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            int rc = zc_zset_insert_internal(
+                dst, e->key, e->payload, e->payload != 0, e->weight
+            );
+            if (rc != ZC_DBSP_OK) {
+                return rc;
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_zset_neg(ZcZSet *out, const ZcZSet *a) {
+    uint32_t i;
+    if (out == NULL || a == NULL || out->entries == NULL || a->entries == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (out == a) {
+        for (i = 0u; i < out->cap; ++i) {
+            ZcZSetEntry *e = &out->entries[i];
+            if (e->state == ZC_ZSET_OCCUPIED) {
+                if (e->weight == INT32_MIN) {
+                    return ZC_DBSP_ERR_OVERFLOW;
+                }
+                e->weight = -e->weight;
+            }
+        }
+        return ZC_DBSP_OK;
+    }
+    zc_zset_clear(out);
+    for (i = 0u; i < a->cap; ++i) {
+        const ZcZSetEntry *e = &a->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            int rc;
+            if (e->weight == INT32_MIN) {
+                return ZC_DBSP_ERR_OVERFLOW;
+            }
+            rc = zc_zset_insert_payload(out, e->key, e->payload, -e->weight);
+            if (rc != ZC_DBSP_OK) {
+                return rc;
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_zset_sub_inplace(
+    ZcZSet *dst,
+    const ZcZSet *src
+) {
+    uint32_t i;
+    if (dst == NULL || src == NULL || dst->entries == NULL || src->entries == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (dst == src) {
+        zc_zset_clear(dst);
+        return ZC_DBSP_OK;
+    }
+    for (i = 0u; i < src->cap; ++i) {
+        const ZcZSetEntry *e = &src->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            int rc;
+            if (e->weight == INT32_MIN) {
+                return ZC_DBSP_ERR_OVERFLOW;
+            }
+            rc = zc_zset_insert_internal(
+                dst, e->key, e->payload, e->payload != 0, -e->weight
+            );
+            if (rc != ZC_DBSP_OK) {
+                return rc;
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_zset_add(
+    ZcZSet *out,
+    const ZcZSet *a,
+    const ZcZSet *b
+) {
+    int rc;
+    if (out == NULL || a == NULL || b == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (out == a) {
+        return zc_zset_add_inplace(out, b);
+    }
+    if (out == b) {
+        return zc_zset_add_inplace(out, a);
+    }
+    rc = zc_zset_copy(out, a);
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+    return zc_zset_add_inplace(out, b);
+}
+
+static inline int zc_zset_sub(
+    ZcZSet *out,
+    const ZcZSet *a,
+    const ZcZSet *b
+) {
+    int rc;
+    if (out == NULL || a == NULL || b == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (out == a) {
+        return zc_zset_sub_inplace(out, b);
+    }
+    if (out == b) {
+        rc = zc_zset_neg(out, b);
+        if (rc != ZC_DBSP_OK) {
+            return rc;
+        }
+        return zc_zset_add_inplace(out, a);
+    }
+    rc = zc_zset_copy(out, a);
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+    return zc_zset_sub_inplace(out, b);
+}
+
+static inline bool zc_zset_equal(
+    const ZcZSet *a,
+    const ZcZSet *b
+) {
+    uint32_t i;
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a->nnz != b->nnz) {
+        return false;
+    }
+    for (i = 0u; i < a->cap; ++i) {
+        const ZcZSetEntry *e = &a->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            if (zc_zset_get_weight(b, e->key) != e->weight) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* =========================================================================
+ * 2. DBSP Stream Operators: Delay (z^-1), Diff (D), Integrate (I)
+ * ========================================================================= */
+
+typedef struct ZcDbspDelay {
+    ZcZSet prev;
+} ZcDbspDelay;
+
+typedef struct ZcDbspDiff {
+    ZcZSet prev;
+} ZcDbspDiff;
+
+typedef struct ZcDbspInteg {
+    ZcZSet acc;
+} ZcDbspInteg;
+
+static inline int zc_dbsp_delay_init(
+    ZcDbspDelay *d,
+    ZcZSetEntry *backing,
+    uint32_t cap
+) {
+    if (d == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    return zc_zset_init(&d->prev, backing, cap);
+}
+
+static inline void zc_dbsp_delay_reset(ZcDbspDelay *d) {
+    if (d != NULL) {
+        zc_zset_clear(&d->prev);
+    }
+}
+
+static inline int zc_dbsp_delay_step(
+    ZcDbspDelay *d,
+    const ZcZSet *in_now,
+    ZcZSet *out_prev
+) {
+    int rc;
+    if (d == NULL || in_now == NULL || out_prev == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    rc = zc_zset_copy(out_prev, &d->prev);
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+    return zc_zset_copy(&d->prev, in_now);
+}
+
+static inline int zc_dbsp_diff_init(
+    ZcDbspDiff *d,
+    ZcZSetEntry *backing,
+    uint32_t cap
+) {
+    if (d == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    return zc_zset_init(&d->prev, backing, cap);
+}
+
+static inline void zc_dbsp_diff_reset(ZcDbspDiff *d) {
+    if (d != NULL) {
+        zc_zset_clear(&d->prev);
+    }
+}
+
+static inline int zc_dbsp_diff_step(
+    ZcDbspDiff *d,
+    const ZcZSet *in_now,
+    ZcZSet *out_delta
+) {
+    int rc;
+    if (d == NULL || in_now == NULL || out_delta == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    rc = zc_zset_sub(out_delta, in_now, &d->prev);
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+    return zc_zset_copy(&d->prev, in_now);
+}
+
+static inline int zc_dbsp_integ_init(
+    ZcDbspInteg *ig,
+    ZcZSetEntry *backing,
+    uint32_t cap
+) {
+    if (ig == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    return zc_zset_init(&ig->acc, backing, cap);
+}
+
+static inline void zc_dbsp_integ_reset(ZcDbspInteg *ig) {
+    if (ig != NULL) {
+        zc_zset_clear(&ig->acc);
+    }
+}
+
+static inline int zc_dbsp_integ_step(
+    ZcDbspInteg *ig,
+    const ZcZSet *in_delta,
+    ZcZSet *out_state
+) {
+    int rc;
+    if (ig == NULL || in_delta == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    rc = zc_zset_add_inplace(&ig->acc, in_delta);
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+    if (out_state != NULL) {
+        return zc_zset_copy(out_state, &ig->acc);
+    }
+    return ZC_DBSP_OK;
+}
+
+/* =========================================================================
+ * 3. Linear Operators: Filter, Map, and Incremental GroupBy + Sum/Count
+ *    Law: L^Δ(Δx) = L(Δx)  [exact O(|Δ|)]
+ * ========================================================================= */
+
+typedef bool (*ZcDbspPredFn)(uint64_t key, int64_t payload, void *ctx);
+
+typedef void (*ZcDbspMapFn)(
+    uint64_t in_key,
+    int64_t in_payload,
+    void *ctx,
+    uint64_t *out_key,
+    int64_t *out_payload
+);
+
+static inline int zc_dbsp_filter_delta(
+    const ZcZSet *delta_in,
+    ZcDbspPredFn pred,
+    void *ctx,
+    ZcZSet *delta_out
+) {
+    uint32_t i;
+    if (delta_in == NULL || pred == NULL || delta_out == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    zc_zset_clear(delta_out);
+    for (i = 0u; i < delta_in->cap; ++i) {
+        const ZcZSetEntry *e = &delta_in->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            if (pred(e->key, e->payload, ctx)) {
+                int rc = zc_zset_insert_payload(
+                    delta_out, e->key, e->payload, e->weight
+                );
+                if (rc != ZC_DBSP_OK) {
+                    return rc;
+                }
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_map_delta(
+    const ZcZSet *delta_in,
+    ZcDbspMapFn map_fn,
+    void *ctx,
+    ZcZSet *delta_out
+) {
+    uint32_t i;
+    if (delta_in == NULL || map_fn == NULL || delta_out == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    zc_zset_clear(delta_out);
+    for (i = 0u; i < delta_in->cap; ++i) {
+        const ZcZSetEntry *e = &delta_in->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            uint64_t out_key = 0u;
+            int64_t  out_pay = 0;
+            int      rc;
+            map_fn(e->key, e->payload, ctx, &out_key, &out_pay);
+            rc = zc_zset_insert_payload(delta_out, out_key, out_pay, e->weight);
+            if (rc != ZC_DBSP_OK) {
+                return rc;
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+typedef struct ZcDbspGroupDelta {
+    uint64_t group_key;
+    int64_t  value;
+    int32_t  weight;
+    uint32_t pad;
+} ZcDbspGroupDelta;
+
+typedef struct ZcDbspGroupAggEntry {
+    uint64_t group_key;
+    int64_t  sum;
+    int64_t  count;
+    uint8_t  state;
+    uint8_t  pad[7];
+} ZcDbspGroupAggEntry;
+
+typedef struct ZcDbspGroupSum {
+    ZcDbspGroupAggEntry *entries;
+    uint32_t             cap;
+    uint32_t             mask;
+    uint32_t             active_groups;
+    uint32_t             last_delta_count;
+} ZcDbspGroupSum;
+
+static inline int zc_dbsp_group_sum_init(
+    ZcDbspGroupSum *gs,
+    ZcDbspGroupAggEntry *backing,
+    uint32_t cap
+) {
+    if (gs == NULL || backing == NULL || !zc_dbsp_is_pow2_u32(cap)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    gs->entries          = backing;
+    gs->cap              = cap;
+    gs->mask             = cap - 1u;
+    gs->active_groups    = 0u;
+    gs->last_delta_count = 0u;
+    memset(backing, 0, (size_t)cap * sizeof(ZcDbspGroupAggEntry));
+    return ZC_DBSP_OK;
+}
+
+static inline void zc_dbsp_group_sum_clear(ZcDbspGroupSum *gs) {
+    if (gs == NULL || gs->entries == NULL) {
+        return;
+    }
+    memset(gs->entries, 0, (size_t)gs->cap * sizeof(ZcDbspGroupAggEntry));
+    gs->active_groups    = 0u;
+    gs->last_delta_count = 0u;
+}
+
+static inline void zc_dbsp_group_sum_delete_slot(
+    ZcDbspGroupSum *gs,
+    uint32_t pos
+) {
+    uint32_t mask = gs->mask;
+    uint32_t hole = pos;
+    uint32_t cur  = (pos + 1u) & mask;
+    while (gs->entries[cur].state == ZC_ZSET_OCCUPIED) {
+        uint32_t ideal     = (uint32_t)(zc_dbsp_hash64(gs->entries[cur].group_key) & (uint64_t)mask);
+        uint32_t dist_cur  = (cur - ideal) & mask;
+        uint32_t dist_hole = (hole - ideal) & mask;
+        if (dist_hole < dist_cur) {
+            gs->entries[hole] = gs->entries[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    gs->entries[hole].group_key = 0u;
+    gs->entries[hole].sum       = 0;
+    gs->entries[hole].count     = 0;
+    gs->entries[hole].state     = ZC_ZSET_EMPTY;
+    gs->active_groups--;
+}
+
+static inline int zc_dbsp_group_sum_apply_one(
+    ZcDbspGroupSum *gs,
+    uint64_t group_key,
+    int64_t value,
+    int32_t weight
+) {
+    uint32_t mask;
+    uint32_t pos;
+    uint32_t probe;
+    int64_t  d_count;
+    int64_t  d_sum;
+
+    if (gs == NULL || gs->entries == NULL || !zc_dbsp_is_pow2_u32(gs->cap)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (weight == 0) {
+        return ZC_DBSP_OK;
+    }
+
+    d_count = (int64_t)weight;
+    d_sum   = (int64_t)weight * value;
+    mask    = gs->mask;
+    pos     = (uint32_t)(zc_dbsp_hash64(group_key) & (uint64_t)mask);
+
+    for (probe = 0u; probe < gs->cap; ++probe) {
+        ZcDbspGroupAggEntry *e = &gs->entries[pos];
+        if (e->state == ZC_ZSET_EMPTY) {
+            if (gs->active_groups + 1u >= gs->cap) {
+                return ZC_DBSP_ERR_FULL;
+            }
+            e->group_key = group_key;
+            e->sum       = d_sum;
+            e->count     = d_count;
+            e->state     = ZC_ZSET_OCCUPIED;
+            gs->active_groups++;
+            return ZC_DBSP_OK;
+        }
+        if (e->group_key == group_key) {
+            e->sum   += d_sum;
+            e->count += d_count;
+            if (e->count == 0 && e->sum == 0) {
+                zc_dbsp_group_sum_delete_slot(gs, pos);
+            }
+            return ZC_DBSP_OK;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return ZC_DBSP_ERR_FULL;
+}
+
+static inline int zc_dbsp_group_sum_step(
+    ZcDbspGroupSum *gs,
+    const ZcDbspGroupDelta *deltas,
+    uint32_t delta_len
+) {
+    uint32_t i;
+    if (gs == NULL || (delta_len > 0u && deltas == NULL)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    gs->last_delta_count = delta_len;
+    for (i = 0u; i < delta_len; ++i) {
+        int rc;
+        if (i + ZC_DBSP_AMAC_DIST < delta_len) {
+            uint32_t pf_pos = (uint32_t)(
+                zc_dbsp_hash64(deltas[i + ZC_DBSP_AMAC_DIST].group_key) & (uint64_t)gs->mask
+            );
+            zc_dbsp_prefetch_r(&gs->entries[pf_pos]);
+        }
+        rc = zc_dbsp_group_sum_apply_one(
+            gs, deltas[i].group_key, deltas[i].value, deltas[i].weight
+        );
+        if (rc != ZC_DBSP_OK) {
+            return rc;
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline bool zc_dbsp_group_sum_get(
+    const ZcDbspGroupSum *gs,
+    uint64_t group_key,
+    int64_t *out_sum,
+    int64_t *out_count
+) {
+    uint32_t mask;
+    uint32_t pos;
+    uint32_t probe;
+
+    if (out_sum != NULL) {
+        *out_sum = 0;
+    }
+    if (out_count != NULL) {
+        *out_count = 0;
+    }
+    if (gs == NULL || gs->entries == NULL || gs->active_groups == 0u) {
+        return false;
+    }
+
+    mask = gs->mask;
+    pos  = (uint32_t)(zc_dbsp_hash64(group_key) & (uint64_t)mask);
+
+    for (probe = 0u; probe < gs->cap; ++probe) {
+        const ZcDbspGroupAggEntry *e = &gs->entries[pos];
+        if (e->state == ZC_ZSET_EMPTY) {
+            return false;
+        }
+        if (e->group_key == group_key) {
+            if (out_sum != NULL) {
+                *out_sum = e->sum;
+            }
+            if (out_count != NULL) {
+                *out_count = e->count;
+            }
+            return true;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return false;
+}
+
+static inline int64_t zc_dbsp_group_sum_get_sum(
+    const ZcDbspGroupSum *gs,
+    uint64_t group_key
+) {
+    int64_t s = 0;
+    (void)zc_dbsp_group_sum_get(gs, group_key, &s, NULL);
+    return s;
+}
+
+static inline int64_t zc_dbsp_group_sum_get_count(
+    const ZcDbspGroupSum *gs,
+    uint64_t group_key
+) {
+    int64_t c = 0;
+    (void)zc_dbsp_group_sum_get(gs, group_key, NULL, &c);
+    return c;
+}
+
+static inline uint32_t zc_dbsp_group_sum_active_groups(
+    const ZcDbspGroupSum *gs
+) {
+    return (gs != NULL) ? gs->active_groups : 0u;
+}
+
+static inline bool zc_dbsp_group_sum_equal(
+    const ZcDbspGroupSum *a,
+    const ZcDbspGroupSum *b
+) {
+    uint32_t i;
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a->active_groups != b->active_groups) {
+        return false;
+    }
+    for (i = 0u; i < a->cap; ++i) {
+        const ZcDbspGroupAggEntry *e = &a->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            int64_t bs = 0;
+            int64_t bc = 0;
+            if (!zc_dbsp_group_sum_get(b, e->group_key, &bs, &bc)) {
+                return false;
+            }
+            if (bs != e->sum || bc != e->count) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* =========================================================================
+ * 4. Bilinear Equi-Join — Exact Leibniz Rule with AMAC Software Prefetching
+ *    Law: (A ⋈ B)^Δ = (ΔA ⋈ B_{t-1}) + (A_{t-1} ⋈ ΔB) + (ΔA ⋈ ΔB)
+ *                   = (ΔA ⋈ B_{t-1}) + (A_t ⋈ ΔB)
+ * ========================================================================= */
+
+typedef struct ZcDbspJoinTuple {
+    uint64_t join_key;
+    uint64_t row_id;
+    int32_t  weight;
+    uint32_t pad;
+} ZcDbspJoinTuple;
+
+typedef struct ZcDbspJoinNode {
+    uint64_t join_key;
+    uint64_t row_id;
+    int32_t  weight;
+    uint32_t next;
+    uint32_t prev;
+    uint32_t bucket;
+} ZcDbspJoinNode;
+
+typedef struct ZcDbspJoinIndex {
+    uint32_t       *buckets;
+    uint32_t        bucket_cap;
+    uint32_t        bucket_mask;
+    uint32_t        node_cap;
+    ZcDbspJoinNode *nodes;
+    uint32_t        used_hw;
+    uint32_t        free_head;
+    uint32_t        active_tuples;
+    uint32_t        pad;
+} ZcDbspJoinIndex;
+
+typedef struct ZcDbspJoinState {
+    ZcDbspJoinIndex idx_a;
+    ZcDbspJoinIndex idx_b;
+    uint64_t        total_probes;
+    uint32_t        last_delta_out;
+    uint32_t        pad;
+} ZcDbspJoinState;
+
+typedef struct ZcDbspJoinOutEntry {
+    uint64_t join_key;
+    uint64_t row_a;
+    uint64_t row_b;
+    int32_t  weight;
+    uint8_t  state;
+    uint8_t  pad[3];
+} ZcDbspJoinOutEntry;
+
+typedef struct ZcDbspJoinOut {
+    ZcDbspJoinOutEntry *entries;
+    uint32_t            cap;
+    uint32_t            mask;
+    uint32_t            nnz;
+    uint32_t            pad;
+} ZcDbspJoinOut;
+
+static inline int zc_dbsp_join_index_init(
+    ZcDbspJoinIndex *idx,
+    uint32_t *buckets,
+    uint32_t bucket_cap,
+    ZcDbspJoinNode *nodes,
+    uint32_t node_cap
+) {
+    uint32_t i;
+    if (idx == NULL || buckets == NULL || nodes == NULL ||
+        !zc_dbsp_is_pow2_u32(bucket_cap) || node_cap == 0u) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    idx->buckets       = buckets;
+    idx->bucket_cap    = bucket_cap;
+    idx->bucket_mask   = bucket_cap - 1u;
+    idx->nodes         = nodes;
+    idx->node_cap      = node_cap;
+    idx->used_hw       = 0u;
+    idx->free_head     = ZC_DBSP_NULL_IDX;
+    idx->active_tuples = 0u;
+    idx->pad           = 0u;
+    for (i = 0u; i < bucket_cap; ++i) {
+        buckets[i] = ZC_DBSP_NULL_IDX;
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline void zc_dbsp_join_index_clear(ZcDbspJoinIndex *idx) {
+    uint32_t i;
+    if (idx == NULL || idx->buckets == NULL) {
+        return;
+    }
+    for (i = 0u; i < idx->bucket_cap; ++i) {
+        idx->buckets[i] = ZC_DBSP_NULL_IDX;
+    }
+    idx->used_hw       = 0u;
+    idx->free_head     = ZC_DBSP_NULL_IDX;
+    idx->active_tuples = 0u;
+}
+
+static inline int zc_dbsp_join_index_apply(
+    ZcDbspJoinIndex *idx,
+    uint64_t join_key,
+    uint64_t row_id,
+    int32_t weight
+) {
+    uint32_t b;
+    uint32_t cur;
+    uint32_t alloc_idx;
+
+    if (idx == NULL || idx->buckets == NULL || idx->nodes == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (weight == 0) {
+        return ZC_DBSP_OK;
+    }
+
+    b   = (uint32_t)(zc_dbsp_hash64(join_key) & (uint64_t)idx->bucket_mask);
+    cur = idx->buckets[b];
+
+    while (cur != ZC_DBSP_NULL_IDX) {
+        ZcDbspJoinNode *n = &idx->nodes[cur];
+        if (n->join_key == join_key && n->row_id == row_id) {
+            int64_t nw = (int64_t)n->weight + (int64_t)weight;
+            if (nw > (int64_t)INT32_MAX || nw < (int64_t)INT32_MIN) {
+                return ZC_DBSP_ERR_OVERFLOW;
+            }
+            if (nw == 0) {
+                /* O(1) doubly-linked unlink + push onto free list */
+                if (n->prev != ZC_DBSP_NULL_IDX) {
+                    idx->nodes[n->prev].next = n->next;
+                } else {
+                    idx->buckets[n->bucket] = n->next;
+                }
+                if (n->next != ZC_DBSP_NULL_IDX) {
+                    idx->nodes[n->next].prev = n->prev;
+                }
+                n->next        = idx->free_head;
+                n->prev        = ZC_DBSP_NULL_IDX;
+                n->weight      = 0;
+                idx->free_head = cur;
+                idx->active_tuples--;
+            } else {
+                n->weight = (int32_t)nw;
+            }
+            return ZC_DBSP_OK;
+        }
+        cur = n->next;
+    }
+
+    /* Not found: allocate node from free list or bump pool */
+    if (idx->free_head != ZC_DBSP_NULL_IDX) {
+        alloc_idx      = idx->free_head;
+        idx->free_head = idx->nodes[alloc_idx].next;
+    } else if (idx->used_hw < idx->node_cap) {
+        alloc_idx = idx->used_hw++;
+    } else {
+        return ZC_DBSP_ERR_FULL;
+    }
+
+    idx->nodes[alloc_idx].join_key = join_key;
+    idx->nodes[alloc_idx].row_id   = row_id;
+    idx->nodes[alloc_idx].weight   = weight;
+    idx->nodes[alloc_idx].bucket   = b;
+    idx->nodes[alloc_idx].prev     = ZC_DBSP_NULL_IDX;
+    idx->nodes[alloc_idx].next     = idx->buckets[b];
+    if (idx->buckets[b] != ZC_DBSP_NULL_IDX) {
+        idx->nodes[idx->buckets[b]].prev = alloc_idx;
+    }
+    idx->buckets[b] = alloc_idx;
+    idx->active_tuples++;
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_join_state_init(
+    ZcDbspJoinState *st,
+    uint32_t *buckets_a,
+    uint32_t bucket_cap_a,
+    ZcDbspJoinNode *nodes_a,
+    uint32_t node_cap_a,
+    uint32_t *buckets_b,
+    uint32_t bucket_cap_b,
+    ZcDbspJoinNode *nodes_b,
+    uint32_t node_cap_b
+) {
+    int rc;
+    if (st == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    rc = zc_dbsp_join_index_init(&st->idx_a, buckets_a, bucket_cap_a, nodes_a, node_cap_a);
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+    rc = zc_dbsp_join_index_init(&st->idx_b, buckets_b, bucket_cap_b, nodes_b, node_cap_b);
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+    st->total_probes   = 0u;
+    st->last_delta_out = 0u;
+    st->pad            = 0u;
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_join_out_init(
+    ZcDbspJoinOut *out,
+    ZcDbspJoinOutEntry *backing,
+    uint32_t cap
+) {
+    if (out == NULL || backing == NULL || !zc_dbsp_is_pow2_u32(cap)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    out->entries = backing;
+    out->cap     = cap;
+    out->mask    = cap - 1u;
+    out->nnz     = 0u;
+    out->pad     = 0u;
+    memset(backing, 0, (size_t)cap * sizeof(ZcDbspJoinOutEntry));
+    return ZC_DBSP_OK;
+}
+
+static inline void zc_dbsp_join_out_clear(ZcDbspJoinOut *out) {
+    if (out == NULL || out->entries == NULL) {
+        return;
+    }
+    memset(out->entries, 0, (size_t)out->cap * sizeof(ZcDbspJoinOutEntry));
+    out->nnz = 0u;
+}
+
+static inline uint32_t zc_dbsp_join_out_nnz(const ZcDbspJoinOut *out) {
+    return (out != NULL) ? out->nnz : 0u;
+}
+
+static inline void zc_dbsp_join_out_delete_slot(
+    ZcDbspJoinOut *out,
+    uint32_t pos
+) {
+    uint32_t mask = out->mask;
+    uint32_t hole = pos;
+    uint32_t cur  = (pos + 1u) & mask;
+    while (out->entries[cur].state == ZC_ZSET_OCCUPIED) {
+        uint32_t ideal = (uint32_t)(
+            zc_dbsp_hash_triple(
+                out->entries[cur].join_key,
+                out->entries[cur].row_a,
+                out->entries[cur].row_b
+            ) & (uint64_t)mask
+        );
+        uint32_t dist_cur  = (cur - ideal) & mask;
+        uint32_t dist_hole = (hole - ideal) & mask;
+        if (dist_hole < dist_cur) {
+            out->entries[hole] = out->entries[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    out->entries[hole].join_key = 0u;
+    out->entries[hole].row_a    = 0u;
+    out->entries[hole].row_b    = 0u;
+    out->entries[hole].weight   = 0;
+    out->entries[hole].state    = ZC_ZSET_EMPTY;
+    out->nnz--;
+}
+
+static inline int zc_dbsp_join_out_insert(
+    ZcDbspJoinOut *out,
+    uint64_t join_key,
+    uint64_t row_a,
+    uint64_t row_b,
+    int32_t weight
+) {
+    uint32_t mask;
+    uint32_t pos;
+    uint32_t probe;
+
+    if (out == NULL || out->entries == NULL || !zc_dbsp_is_pow2_u32(out->cap)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (weight == 0) {
+        return ZC_DBSP_OK;
+    }
+
+    mask = out->mask;
+    pos  = (uint32_t)(zc_dbsp_hash_triple(join_key, row_a, row_b) & (uint64_t)mask);
+
+    for (probe = 0u; probe < out->cap; ++probe) {
+        ZcDbspJoinOutEntry *e = &out->entries[pos];
+        if (e->state == ZC_ZSET_EMPTY) {
+            if (out->nnz + 1u >= out->cap) {
+                return ZC_DBSP_ERR_FULL;
+            }
+            e->join_key = join_key;
+            e->row_a    = row_a;
+            e->row_b    = row_b;
+            e->weight   = weight;
+            e->state    = ZC_ZSET_OCCUPIED;
+            out->nnz++;
+            return ZC_DBSP_OK;
+        }
+        if (e->join_key == join_key && e->row_a == row_a && e->row_b == row_b) {
+            int64_t nw = (int64_t)e->weight + (int64_t)weight;
+            if (nw > (int64_t)INT32_MAX || nw < (int64_t)INT32_MIN) {
+                return ZC_DBSP_ERR_OVERFLOW;
+            }
+            if (nw == 0) {
+                zc_dbsp_join_out_delete_slot(out, pos);
+            } else {
+                e->weight = (int32_t)nw;
+            }
+            return ZC_DBSP_OK;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return ZC_DBSP_ERR_FULL;
+}
+
+static inline int32_t zc_dbsp_join_out_get_weight(
+    const ZcDbspJoinOut *out,
+    uint64_t join_key,
+    uint64_t row_a,
+    uint64_t row_b
+) {
+    uint32_t mask;
+    uint32_t pos;
+    uint32_t probe;
+
+    if (out == NULL || out->entries == NULL || out->nnz == 0u) {
+        return 0;
+    }
+    mask = out->mask;
+    pos  = (uint32_t)(zc_dbsp_hash_triple(join_key, row_a, row_b) & (uint64_t)mask);
+
+    for (probe = 0u; probe < out->cap; ++probe) {
+        const ZcDbspJoinOutEntry *e = &out->entries[pos];
+        if (e->state == ZC_ZSET_EMPTY) {
+            return 0;
+        }
+        if (e->join_key == join_key && e->row_a == row_a && e->row_b == row_b) {
+            return e->weight;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return 0;
+}
+
+static inline int zc_dbsp_join_out_apply(
+    ZcDbspJoinOut *acc,
+    const ZcDbspJoinOut *delta
+) {
+    uint32_t i;
+    if (acc == NULL || delta == NULL || acc->entries == NULL || delta->entries == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    for (i = 0u; i < delta->cap; ++i) {
+        const ZcDbspJoinOutEntry *e = &delta->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            int rc = zc_dbsp_join_out_insert(
+                acc, e->join_key, e->row_a, e->row_b, e->weight
+            );
+            if (rc != ZC_DBSP_OK) {
+                return rc;
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline bool zc_dbsp_join_out_equal(
+    const ZcDbspJoinOut *a,
+    const ZcDbspJoinOut *b
+) {
+    uint32_t i;
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a->nnz != b->nnz) {
+        return false;
+    }
+    for (i = 0u; i < a->cap; ++i) {
+        const ZcDbspJoinOutEntry *e = &a->entries[i];
+        if (e->state == ZC_ZSET_OCCUPIED) {
+            if (zc_dbsp_join_out_get_weight(b, e->join_key, e->row_a, e->row_b) != e->weight) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static inline int zc_dbsp_join_probe_side_amac(
+    const ZcDbspJoinIndex *probe_idx,
+    const ZcDbspJoinTuple *deltas,
+    uint32_t delta_len,
+    bool delta_is_left,
+    ZcDbspJoinOut *out_delta_join,
+    uint64_t *probe_counter
+) {
+    uint32_t i;
+    uint32_t warmup;
+
+    if (delta_len == 0u) {
+        return ZC_DBSP_OK;
+    }
+
+    /* Stage 0 AMAC warmup: prefetch first K bucket heads */
+    warmup = (delta_len < ZC_DBSP_AMAC_DIST) ? delta_len : ZC_DBSP_AMAC_DIST;
+    for (i = 0u; i < warmup; ++i) {
+        uint32_t hb = (uint32_t)(
+            zc_dbsp_hash64(deltas[i].join_key) & (uint64_t)probe_idx->bucket_mask
+        );
+        zc_dbsp_prefetch_r(&probe_idx->buckets[hb]);
+    }
+
+    for (i = 0u; i < delta_len; ++i) {
+        uint32_t hb;
+        uint32_t cur;
+
+        /* AMAC Stage 1: prefetch bucket head K iterations ahead */
+        if (i + ZC_DBSP_AMAC_DIST < delta_len) {
+            uint32_t h_ahead = (uint32_t)(
+                zc_dbsp_hash64(deltas[i + ZC_DBSP_AMAC_DIST].join_key) &
+                (uint64_t)probe_idx->bucket_mask
+            );
+            zc_dbsp_prefetch_r(&probe_idx->buckets[h_ahead]);
+        }
+
+        /* AMAC Stage 2: prefetch first chain node 2 iterations ahead */
+        if (i + 2u < delta_len) {
+            uint32_t h2 = (uint32_t)(
+                zc_dbsp_hash64(deltas[i + 2u].join_key) &
+                (uint64_t)probe_idx->bucket_mask
+            );
+            uint32_t head2 = probe_idx->buckets[h2];
+            if (head2 != ZC_DBSP_NULL_IDX) {
+                zc_dbsp_prefetch_r(&probe_idx->nodes[head2]);
+            }
+        }
+
+        if (deltas[i].weight == 0) {
+            continue;
+        }
+
+        hb  = (uint32_t)(
+            zc_dbsp_hash64(deltas[i].join_key) & (uint64_t)probe_idx->bucket_mask
+        );
+        cur = probe_idx->buckets[hb];
+        if (probe_counter != NULL) {
+            (*probe_counter)++;
+        }
+
+        while (cur != ZC_DBSP_NULL_IDX) {
+            const ZcDbspJoinNode *n = &probe_idx->nodes[cur];
+            if (n->next != ZC_DBSP_NULL_IDX) {
+                zc_dbsp_prefetch_r(&probe_idx->nodes[n->next]);
+            }
+            if (n->join_key == deltas[i].join_key) {
+                int64_t prod = (int64_t)deltas[i].weight * (int64_t)n->weight;
+                int     rc;
+                if (prod > (int64_t)INT32_MAX || prod < (int64_t)INT32_MIN) {
+                    return ZC_DBSP_ERR_OVERFLOW;
+                }
+                if (delta_is_left) {
+                    rc = zc_dbsp_join_out_insert(
+                        out_delta_join,
+                        deltas[i].join_key,
+                        deltas[i].row_id,
+                        n->row_id,
+                        (int32_t)prod
+                    );
+                } else {
+                    rc = zc_dbsp_join_out_insert(
+                        out_delta_join,
+                        deltas[i].join_key,
+                        n->row_id,
+                        deltas[i].row_id,
+                        (int32_t)prod
+                    );
+                }
+                if (rc != ZC_DBSP_OK) {
+                    return rc;
+                }
+            }
+            cur = n->next;
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+/**
+ * Exact DBSP Leibniz Equi-Join step:
+ *   1. Emit ΔA ⋈ B_{t-1}
+ *   2. Advance index A: A_t = A_{t-1} + ΔA
+ *   3. Emit A_t ⋈ ΔB  (= (A_{t-1} ⋈ ΔB) + (ΔA ⋈ ΔB))
+ *   4. Advance index B: B_t = B_{t-1} + ΔB
+ * Total emitted delta = (ΔA ⋈ B_{t-1}) + (A_{t-1} ⋈ ΔB) + (ΔA ⋈ ΔB) in O(|ΔA|·deg + |ΔB|·deg).
+ */
+static inline int zc_dbsp_join_step(
+    ZcDbspJoinState *st,
+    const ZcDbspJoinTuple *delta_a,
+    uint32_t delta_a_len,
+    const ZcDbspJoinTuple *delta_b,
+    uint32_t delta_b_len,
+    ZcDbspJoinOut *out_delta_join
+) {
+    uint32_t i;
+    int      rc;
+
+    if (st == NULL || out_delta_join == NULL ||
+        (delta_a_len > 0u && delta_a == NULL) ||
+        (delta_b_len > 0u && delta_b == NULL)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+
+    zc_dbsp_join_out_clear(out_delta_join);
+
+    /* Term 1: ΔA ⋈ B_{t-1} */
+    rc = zc_dbsp_join_probe_side_amac(
+        &st->idx_b, delta_a, delta_a_len, true, out_delta_join, &st->total_probes
+    );
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+
+    /* Update A: A_t = A_{t-1} + ΔA */
+    for (i = 0u; i < delta_a_len; ++i) {
+        rc = zc_dbsp_join_index_apply(
+            &st->idx_a, delta_a[i].join_key, delta_a[i].row_id, delta_a[i].weight
+        );
+        if (rc != ZC_DBSP_OK) {
+            return rc;
+        }
+    }
+
+    /* Terms 2 + 3: A_t ⋈ ΔB = (A_{t-1} ⋈ ΔB) + (ΔA ⋈ ΔB) */
+    rc = zc_dbsp_join_probe_side_amac(
+        &st->idx_a, delta_b, delta_b_len, false, out_delta_join, &st->total_probes
+    );
+    if (rc != ZC_DBSP_OK) {
+        return rc;
+    }
+
+    /* Update B: B_t = B_{t-1} + ΔB */
+    for (i = 0u; i < delta_b_len; ++i) {
+        rc = zc_dbsp_join_index_apply(
+            &st->idx_b, delta_b[i].join_key, delta_b[i].row_id, delta_b[i].weight
+        );
+        if (rc != ZC_DBSP_OK) {
+            return rc;
+        }
+    }
+
+    st->last_delta_out = out_delta_join->nnz;
+    return ZC_DBSP_OK;
+}
+
+/* =========================================================================
+ * 5. Incremental Recursive Fixpoint — Graph Reachability with `-1` Retraction
+ *    Forest-Cut DRed: 100% exact on arbitrary cyclic directed graphs!
+ * ========================================================================= */
+
+typedef struct ZcDbspReachEdge {
+    uint32_t src;
+    uint32_t dst;
+    int32_t  weight;
+    uint32_t out_next;
+    uint32_t out_prev;
+    uint32_t in_next;
+    uint32_t in_prev;
+    uint32_t pad;
+} ZcDbspReachEdge;
+
+typedef struct ZcDbspReachState {
+    uint32_t         num_nodes;
+    uint32_t         edge_cap;
+    uint32_t         edge_used_hw;
+    uint32_t         edge_free_head;
+    uint32_t         active_edges;
+    uint32_t         reachable_count;
+    uint32_t        *out_head;
+    uint32_t        *in_head;
+    uint32_t        *parent;
+    uint32_t        *queue;
+    uint32_t        *suspect;
+    uint8_t         *is_root;
+    uint8_t         *reachable;
+    uint8_t         *in_suspect;
+    ZcDbspReachEdge *edges;
+} ZcDbspReachState;
+
+static inline size_t zc_dbsp_reach_required_bytes(
+    uint32_t num_nodes,
+    uint32_t edge_cap
+) {
+    size_t off = 0u;
+    size_t n   = (size_t)num_nodes;
+    size_t e   = (size_t)edge_cap;
+    off = zc_dbsp_align_up(off, 8u) + e * sizeof(ZcDbspReachEdge);
+    off = zc_dbsp_align_up(off, 4u) + n * sizeof(uint32_t); /* out_head */
+    off = zc_dbsp_align_up(off, 4u) + n * sizeof(uint32_t); /* in_head */
+    off = zc_dbsp_align_up(off, 4u) + n * sizeof(uint32_t); /* parent */
+    off = zc_dbsp_align_up(off, 4u) + n * sizeof(uint32_t); /* queue */
+    off = zc_dbsp_align_up(off, 4u) + n * sizeof(uint32_t); /* suspect */
+    off = zc_dbsp_align_up(off, 1u) + n * sizeof(uint8_t);  /* is_root */
+    off = zc_dbsp_align_up(off, 1u) + n * sizeof(uint8_t);  /* reachable */
+    off = zc_dbsp_align_up(off, 1u) + n * sizeof(uint8_t);  /* in_suspect */
+    off = zc_dbsp_align_up(off, 8u) + 8u; /* alignment headroom */
+    return off;
+}
+
+static inline int zc_dbsp_reach_init(
+    ZcDbspReachState *st,
+    uint32_t num_nodes,
+    uint32_t edge_cap,
+    uint8_t *backing,
+    size_t backing_bytes
+) {
+    size_t    req;
+    size_t    off = 0u;
+    size_t    n   = (size_t)num_nodes;
+    size_t    e   = (size_t)edge_cap;
+    uintptr_t raw_addr;
+    size_t    align_pad;
+    uint8_t  *abuf;
+    uint32_t  i;
+
+    if (st == NULL || backing == NULL || num_nodes == 0u || edge_cap == 0u) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    req = zc_dbsp_reach_required_bytes(num_nodes, edge_cap);
+    if (backing_bytes < req) {
+        return ZC_DBSP_ERR_BOUNDS;
+    }
+
+    raw_addr  = (uintptr_t)backing;
+    align_pad = (size_t)(((raw_addr + 7u) & ~(uintptr_t)7u) - raw_addr);
+    abuf      = backing + align_pad;
+
+    memset(abuf, 0, req - 8u);
+
+    off = zc_dbsp_align_up(off, 8u);
+    st->edges = (ZcDbspReachEdge *)(void *)(abuf + off);
+    off += e * sizeof(ZcDbspReachEdge);
+
+    off = zc_dbsp_align_up(off, 4u);
+    st->out_head = (uint32_t *)(void *)(abuf + off);
+    off += n * sizeof(uint32_t);
+
+    off = zc_dbsp_align_up(off, 4u);
+    st->in_head = (uint32_t *)(void *)(abuf + off);
+    off += n * sizeof(uint32_t);
+
+    off = zc_dbsp_align_up(off, 4u);
+    st->parent = (uint32_t *)(void *)(abuf + off);
+    off += n * sizeof(uint32_t);
+
+    off = zc_dbsp_align_up(off, 4u);
+    st->queue = (uint32_t *)(void *)(abuf + off);
+    off += n * sizeof(uint32_t);
+
+    off = zc_dbsp_align_up(off, 4u);
+    st->suspect = (uint32_t *)(void *)(abuf + off);
+    off += n * sizeof(uint32_t);
+
+    st->is_root = abuf + off;
+    off += n;
+
+    st->reachable = abuf + off;
+    off += n;
+
+    st->in_suspect = abuf + off;
+
+    st->num_nodes       = num_nodes;
+    st->edge_cap        = edge_cap;
+    st->edge_used_hw    = 0u;
+    st->edge_free_head  = ZC_DBSP_NULL_IDX;
+    st->active_edges    = 0u;
+    st->reachable_count = 0u;
+
+    for (i = 0u; i < num_nodes; ++i) {
+        st->out_head[i] = ZC_DBSP_NULL_IDX;
+        st->in_head[i]  = ZC_DBSP_NULL_IDX;
+        st->parent[i]   = ZC_DBSP_NULL_IDX;
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_reach_forward_propagate(
+    ZcDbspReachState *st,
+    uint32_t start_node,
+    uint32_t start_parent,
+    ZcZSet *out_delta
+) {
+    uint32_t qh = 0u;
+    uint32_t qt = 0u;
+
+    if (st->reachable[start_node] != 0u) {
+        return ZC_DBSP_OK;
+    }
+
+    st->reachable[start_node] = 1u;
+    st->parent[start_node]    = start_parent;
+    st->reachable_count++;
+    st->queue[qt++] = start_node;
+
+    if (out_delta != NULL) {
+        int rc = zc_zset_insert(out_delta, (uint64_t)start_node, 1);
+        if (rc != ZC_DBSP_OK) {
+            return rc;
+        }
+    }
+
+    while (qh < qt) {
+        uint32_t u  = st->queue[qh++];
+        uint32_t ei = st->out_head[u];
+        while (ei != ZC_DBSP_NULL_IDX) {
+            const ZcDbspReachEdge *ed = &st->edges[ei];
+            if (ed->weight > 0) {
+                uint32_t v = ed->dst;
+                if (st->reachable[v] == 0u) {
+                    st->reachable[v] = 1u;
+                    st->parent[v]    = u;
+                    st->reachable_count++;
+                    st->queue[qt++]  = v;
+                    if (out_delta != NULL) {
+                        int rc = zc_zset_insert(out_delta, (uint64_t)v, 1);
+                        if (rc != ZC_DBSP_OK) {
+                            return rc;
+                        }
+                    }
+                }
+            }
+            ei = ed->out_next;
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+/**
+ * Forest-Cut DRed Retraction rooted at `cut_root`:
+ *   Phase 1: Unmark ONLY `cut_root` and its parent-forest subtree T_{cut_root}.
+ *            All reachable nodes outside T_{cut_root} keep intact parent paths to roots!
+ *   Phase 2: Re-derive any x in T_{cut_root} that has a reachable incoming neighbor p
+ *            (p is outside T_{cut_root}) or is itself an active root.
+ *   Phase 3: Forward propagate from re-derived boundary nodes inside T_{cut_root}.
+ *   Emit `-1` in `out_delta` strictly for nodes remaining unreachable.
+ */
+static inline int zc_dbsp_reach_retract_subtree(
+    ZcDbspReachState *st,
+    uint32_t cut_root,
+    ZcZSet *out_delta
+) {
+    uint32_t qh = 0u;
+    uint32_t qt = 0u;
+    uint32_t sc = 0u;
+    uint32_t i;
+
+    if (st->reachable[cut_root] == 0u) {
+        return ZC_DBSP_OK;
+    }
+
+    /* Phase 1: Collect & unmark parent-forest subtree of cut_root */
+    st->reachable[cut_root]  = 0u;
+    st->parent[cut_root]     = ZC_DBSP_NULL_IDX;
+    st->in_suspect[cut_root] = 1u;
+    st->reachable_count--;
+    st->suspect[sc++] = cut_root;
+    st->queue[qt++]   = cut_root;
+
+    while (qh < qt) {
+        uint32_t x  = st->queue[qh++];
+        uint32_t ei = st->out_head[x];
+        while (ei != ZC_DBSP_NULL_IDX) {
+            const ZcDbspReachEdge *ed = &st->edges[ei];
+            if (ed->weight > 0) {
+                uint32_t y = ed->dst;
+                if (st->reachable[y] != 0u && st->parent[y] == x && st->is_root[y] == 0u) {
+                    st->reachable[y]  = 0u;
+                    st->parent[y]     = ZC_DBSP_NULL_IDX;
+                    st->in_suspect[y] = 1u;
+                    st->reachable_count--;
+                    st->suspect[sc++] = y;
+                    st->queue[qt++]   = y;
+                }
+            }
+            ei = ed->out_next;
+        }
+    }
+
+    /* Phase 2: Re-derive boundary nodes in suspect that have reachable predecessors */
+    qh = 0u;
+    qt = 0u;
+    for (i = 0u; i < sc; ++i) {
+        uint32_t x = st->suspect[i];
+        if (st->is_root[x] != 0u) {
+            st->reachable[x] = 1u;
+            st->parent[x]    = ZC_DBSP_NULL_IDX;
+            st->reachable_count++;
+            st->queue[qt++] = x;
+            continue;
+        }
+        {
+            uint32_t ei = st->in_head[x];
+            while (ei != ZC_DBSP_NULL_IDX) {
+                const ZcDbspReachEdge *ed = &st->edges[ei];
+                if (ed->weight > 0 && st->reachable[ed->src] != 0u &&
+                    st->in_suspect[ed->src] == 0u) {
+                    st->reachable[x] = 1u;
+                    st->parent[x]    = ed->src;
+                    st->reachable_count++;
+                    st->queue[qt++] = x;
+                    break;
+                }
+                ei = ed->in_next;
+            }
+        }
+    }
+
+    /* Phase 3: Forward propagate inside suspect cone from re-derived boundary */
+    while (qh < qt) {
+        uint32_t a  = st->queue[qh++];
+        uint32_t ei = st->out_head[a];
+        while (ei != ZC_DBSP_NULL_IDX) {
+            const ZcDbspReachEdge *ed = &st->edges[ei];
+            if (ed->weight > 0) {
+                uint32_t b = ed->dst;
+                if (st->reachable[b] == 0u) {
+                    st->reachable[b] = 1u;
+                    st->parent[b]    = a;
+                    st->reachable_count++;
+                    st->queue[qt++]  = b;
+                }
+            }
+            ei = ed->out_next;
+        }
+    }
+
+    /* Cleanup suspect flags & emit exact -1 retractions */
+    for (i = 0u; i < sc; ++i) {
+        uint32_t x = st->suspect[i];
+        st->in_suspect[x] = 0u;
+        if (st->reachable[x] == 0u && out_delta != NULL) {
+            int rc = zc_zset_insert(out_delta, (uint64_t)x, -1);
+            if (rc != ZC_DBSP_OK) {
+                return rc;
+            }
+        }
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_reach_set_root(
+    ZcDbspReachState *st,
+    uint32_t node,
+    bool active,
+    ZcZSet *out_delta
+) {
+    if (st == NULL || node >= st->num_nodes) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (active) {
+        if (st->is_root[node] != 0u) {
+            return ZC_DBSP_OK;
+        }
+        st->is_root[node] = 1u;
+        if (st->reachable[node] != 0u) {
+            /* Already reachable via another path: detach parent so it is a root */
+            st->parent[node] = ZC_DBSP_NULL_IDX;
+            return ZC_DBSP_OK;
+        }
+        return zc_dbsp_reach_forward_propagate(st, node, ZC_DBSP_NULL_IDX, out_delta);
+    } else {
+        if (st->is_root[node] == 0u) {
+            return ZC_DBSP_OK;
+        }
+        st->is_root[node] = 0u;
+        return zc_dbsp_reach_retract_subtree(st, node, out_delta);
+    }
+}
+
+static inline int zc_dbsp_reach_add_edge(
+    ZcDbspReachState *st,
+    uint32_t src,
+    uint32_t dst,
+    ZcZSet *out_delta
+) {
+    uint32_t ei;
+    uint32_t alloc_idx;
+
+    if (st == NULL || src >= st->num_nodes || dst >= st->num_nodes) {
+        return ZC_DBSP_ERR_ARG;
+    }
+
+    /* Check if edge (src -> dst) already exists */
+    ei = st->out_head[src];
+    while (ei != ZC_DBSP_NULL_IDX) {
+        if (st->edges[ei].dst == dst) {
+            if (st->edges[ei].weight == INT32_MAX) {
+                return ZC_DBSP_ERR_OVERFLOW;
+            }
+            st->edges[ei].weight++;
+            return ZC_DBSP_OK;
+        }
+        ei = st->edges[ei].out_next;
+    }
+
+    /* Allocate new edge slot */
+    if (st->edge_free_head != ZC_DBSP_NULL_IDX) {
+        alloc_idx          = st->edge_free_head;
+        st->edge_free_head = st->edges[alloc_idx].out_next;
+    } else if (st->edge_used_hw < st->edge_cap) {
+        alloc_idx = st->edge_used_hw++;
+    } else {
+        return ZC_DBSP_ERR_FULL;
+    }
+
+    st->edges[alloc_idx].src      = src;
+    st->edges[alloc_idx].dst      = dst;
+    st->edges[alloc_idx].weight   = 1;
+    st->edges[alloc_idx].out_prev = ZC_DBSP_NULL_IDX;
+    st->edges[alloc_idx].out_next = st->out_head[src];
+    if (st->out_head[src] != ZC_DBSP_NULL_IDX) {
+        st->edges[st->out_head[src]].out_prev = alloc_idx;
+    }
+    st->out_head[src] = alloc_idx;
+
+    st->edges[alloc_idx].in_prev = ZC_DBSP_NULL_IDX;
+    st->edges[alloc_idx].in_next = st->in_head[dst];
+    if (st->in_head[dst] != ZC_DBSP_NULL_IDX) {
+        st->edges[st->in_head[dst]].in_prev = alloc_idx;
+    }
+    st->in_head[dst] = alloc_idx;
+    st->active_edges++;
+
+    if (st->reachable[src] != 0u && st->reachable[dst] == 0u) {
+        return zc_dbsp_reach_forward_propagate(st, dst, src, out_delta);
+    }
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_reach_remove_edge(
+    ZcDbspReachState *st,
+    uint32_t src,
+    uint32_t dst,
+    ZcZSet *out_delta
+) {
+    uint32_t ei;
+
+    if (st == NULL || src >= st->num_nodes || dst >= st->num_nodes) {
+        return ZC_DBSP_ERR_ARG;
+    }
+
+    ei = st->out_head[src];
+    while (ei != ZC_DBSP_NULL_IDX) {
+        if (st->edges[ei].dst == dst) {
+            ZcDbspReachEdge *ed = &st->edges[ei];
+            ed->weight--;
+            if (ed->weight > 0) {
+                return ZC_DBSP_OK;
+            }
+            /* Unlink from out_head[src] */
+            if (ed->out_prev != ZC_DBSP_NULL_IDX) {
+                st->edges[ed->out_prev].out_next = ed->out_next;
+            } else {
+                st->out_head[src] = ed->out_next;
+            }
+            if (ed->out_next != ZC_DBSP_NULL_IDX) {
+                st->edges[ed->out_next].out_prev = ed->out_prev;
+            }
+            /* Unlink from in_head[dst] */
+            if (ed->in_prev != ZC_DBSP_NULL_IDX) {
+                st->edges[ed->in_prev].in_next = ed->in_next;
+            } else {
+                st->in_head[dst] = ed->in_next;
+            }
+            if (ed->in_next != ZC_DBSP_NULL_IDX) {
+                st->edges[ed->in_next].in_prev = ed->in_prev;
+            }
+            ed->out_next       = st->edge_free_head;
+            ed->out_prev       = ZC_DBSP_NULL_IDX;
+            ed->in_next        = ZC_DBSP_NULL_IDX;
+            ed->in_prev        = ZC_DBSP_NULL_IDX;
+            ed->weight         = 0;
+            st->edge_free_head = ei;
+            st->active_edges--;
+
+            /* Fast path O(1): if (src -> dst) is NOT a forest parent edge, no reachability lost! */
+            if (st->reachable[dst] != 0u && st->is_root[dst] == 0u && st->parent[dst] == src) {
+                return zc_dbsp_reach_retract_subtree(st, dst, out_delta);
+            }
+            return ZC_DBSP_OK;
+        }
+        ei = st->edges[ei].out_next;
+    }
+    return ZC_DBSP_ERR_NOT_FOUND;
+}
+
+static inline bool zc_dbsp_reach_is_reachable(
+    const ZcDbspReachState *st,
+    uint32_t node
+) {
+    if (st == NULL || node >= st->num_nodes) {
+        return false;
+    }
+    return st->reachable[node] != 0u;
+}
+
+static inline uint32_t zc_dbsp_reach_count(
+    const ZcDbspReachState *st
+) {
+    return (st != NULL) ? st->reachable_count : 0u;
+}
+
+/* =========================================================================
+ * 6. Honest Non-Invertible Aggregate: Zero-Malloc O(log N) Dual Indexed Heap
+ *    Supports insertions, value updates, AND arbitrary deletions!
+ * ========================================================================= */
+
+typedef struct ZcDbspMinMaxSlot {
+    uint64_t key;
+    int64_t  value;
+    int32_t  weight;
+    uint32_t min_pos;
+    uint32_t max_pos;
+    uint32_t next_free;
+} ZcDbspMinMaxSlot;
+
+typedef struct ZcDbspMinMaxHash {
+    uint64_t key;
+    uint32_t slot_idx;
+    uint8_t  state;
+    uint8_t  pad[3];
+} ZcDbspMinMaxHash;
+
+typedef struct ZcDbspMinMax {
+    ZcDbspMinMaxSlot *slots;
+    uint32_t         *min_heap;
+    uint32_t         *max_heap;
+    ZcDbspMinMaxHash *key_map;
+    uint32_t          cap;
+    uint32_t          hash_cap;
+    uint32_t          hash_mask;
+    uint32_t          count;
+    uint32_t          used_hw;
+    uint32_t          free_head;
+} ZcDbspMinMax;
+
+static inline size_t zc_dbsp_minmax_required_bytes(uint32_t cap) {
+    size_t off  = 0u;
+    size_t hcap = (size_t)cap * 2u;
+    off = zc_dbsp_align_up(off, 8u) + (size_t)cap * sizeof(ZcDbspMinMaxSlot);
+    off = zc_dbsp_align_up(off, 8u) + hcap * sizeof(ZcDbspMinMaxHash);
+    off = zc_dbsp_align_up(off, 4u) + (size_t)cap * sizeof(uint32_t);
+    off = zc_dbsp_align_up(off, 4u) + (size_t)cap * sizeof(uint32_t);
+    off = zc_dbsp_align_up(off, 8u) + 8u; /* alignment headroom */
+    return off;
+}
+
+static inline int zc_dbsp_minmax_init(
+    ZcDbspMinMax *mm,
+    uint32_t cap,
+    uint8_t *backing,
+    size_t backing_bytes
+) {
+    size_t    req;
+    size_t    off  = 0u;
+    size_t    hcap = (size_t)cap * 2u;
+    uintptr_t raw_addr;
+    size_t    align_pad;
+    uint8_t  *abuf;
+
+    if (mm == NULL || backing == NULL || !zc_dbsp_is_pow2_u32(cap)) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    req = zc_dbsp_minmax_required_bytes(cap);
+    if (backing_bytes < req) {
+        return ZC_DBSP_ERR_BOUNDS;
+    }
+
+    raw_addr  = (uintptr_t)backing;
+    align_pad = (size_t)(((raw_addr + 7u) & ~(uintptr_t)7u) - raw_addr);
+    abuf      = backing + align_pad;
+
+    memset(abuf, 0, req - 8u);
+
+    off = zc_dbsp_align_up(off, 8u);
+    mm->slots = (ZcDbspMinMaxSlot *)(void *)(abuf + off);
+    off += (size_t)cap * sizeof(ZcDbspMinMaxSlot);
+
+    off = zc_dbsp_align_up(off, 8u);
+    mm->key_map = (ZcDbspMinMaxHash *)(void *)(abuf + off);
+    off += hcap * sizeof(ZcDbspMinMaxHash);
+
+    off = zc_dbsp_align_up(off, 4u);
+    mm->min_heap = (uint32_t *)(void *)(abuf + off);
+    off += (size_t)cap * sizeof(uint32_t);
+
+    off = zc_dbsp_align_up(off, 4u);
+    mm->max_heap = (uint32_t *)(void *)(abuf + off);
+
+    mm->cap       = cap;
+    mm->hash_cap  = cap * 2u;
+    mm->hash_mask = mm->hash_cap - 1u;
+    mm->count     = 0u;
+    mm->used_hw   = 0u;
+    mm->free_head = ZC_DBSP_NULL_IDX;
+    return ZC_DBSP_OK;
+}
+
+static inline void zc_dbsp_minmax_clear(ZcDbspMinMax *mm) {
+    if (mm == NULL || mm->key_map == NULL) {
+        return;
+    }
+    memset(mm->key_map, 0, (size_t)mm->hash_cap * sizeof(ZcDbspMinMaxHash));
+    mm->count     = 0u;
+    mm->used_hw   = 0u;
+    mm->free_head = ZC_DBSP_NULL_IDX;
+}
+
+static inline bool zc_dbsp_minmax_less(
+    const ZcDbspMinMaxSlot *a,
+    const ZcDbspMinMaxSlot *b
+) {
+    if (a->value != b->value) {
+        return a->value < b->value;
+    }
+    return a->key < b->key;
+}
+
+static inline bool zc_dbsp_minmax_greater(
+    const ZcDbspMinMaxSlot *a,
+    const ZcDbspMinMaxSlot *b
+) {
+    if (a->value != b->value) {
+        return a->value > b->value;
+    }
+    return a->key > b->key;
+}
+
+static inline void zc_dbsp_min_swap(
+    ZcDbspMinMax *mm,
+    uint32_t i,
+    uint32_t j
+) {
+    uint32_t si = mm->min_heap[i];
+    uint32_t sj = mm->min_heap[j];
+    mm->min_heap[i]     = sj;
+    mm->min_heap[j]     = si;
+    mm->slots[sj].min_pos = i;
+    mm->slots[si].min_pos = j;
+}
+
+static inline void zc_dbsp_max_swap(
+    ZcDbspMinMax *mm,
+    uint32_t i,
+    uint32_t j
+) {
+    uint32_t si = mm->max_heap[i];
+    uint32_t sj = mm->max_heap[j];
+    mm->max_heap[i]     = sj;
+    mm->max_heap[j]     = si;
+    mm->slots[sj].max_pos = i;
+    mm->slots[si].max_pos = j;
+}
+
+static inline void zc_dbsp_min_sift_up(ZcDbspMinMax *mm, uint32_t pos) {
+    while (pos > 0u) {
+        uint32_t p = (pos - 1u) >> 1u;
+        if (zc_dbsp_minmax_less(&mm->slots[mm->min_heap[pos]], &mm->slots[mm->min_heap[p]])) {
+            zc_dbsp_min_swap(mm, pos, p);
+            pos = p;
+        } else {
+            break;
+        }
+    }
+}
+
+static inline void zc_dbsp_min_sift_down(ZcDbspMinMax *mm, uint32_t pos) {
+    for (;;) {
+        uint32_t left  = (pos << 1u) + 1u;
+        uint32_t right = left + 1u;
+        uint32_t best  = pos;
+        if (left < mm->count &&
+            zc_dbsp_minmax_less(&mm->slots[mm->min_heap[left]], &mm->slots[mm->min_heap[best]])) {
+            best = left;
+        }
+        if (right < mm->count &&
+            zc_dbsp_minmax_less(&mm->slots[mm->min_heap[right]], &mm->slots[mm->min_heap[best]])) {
+            best = right;
+        }
+        if (best != pos) {
+            zc_dbsp_min_swap(mm, pos, best);
+            pos = best;
+        } else {
+            break;
+        }
+    }
+}
+
+static inline void zc_dbsp_max_sift_up(ZcDbspMinMax *mm, uint32_t pos) {
+    while (pos > 0u) {
+        uint32_t p = (pos - 1u) >> 1u;
+        if (zc_dbsp_minmax_greater(&mm->slots[mm->max_heap[pos]], &mm->slots[mm->max_heap[p]])) {
+            zc_dbsp_max_swap(mm, pos, p);
+            pos = p;
+        } else {
+            break;
+        }
+    }
+}
+
+static inline void zc_dbsp_max_sift_down(ZcDbspMinMax *mm, uint32_t pos) {
+    for (;;) {
+        uint32_t left  = (pos << 1u) + 1u;
+        uint32_t right = left + 1u;
+        uint32_t best  = pos;
+        if (left < mm->count &&
+            zc_dbsp_minmax_greater(&mm->slots[mm->max_heap[left]], &mm->slots[mm->max_heap[best]])) {
+            best = left;
+        }
+        if (right < mm->count &&
+            zc_dbsp_minmax_greater(&mm->slots[mm->max_heap[right]], &mm->slots[mm->max_heap[best]])) {
+            best = right;
+        }
+        if (best != pos) {
+            zc_dbsp_max_swap(mm, pos, best);
+            pos = best;
+        } else {
+            break;
+        }
+    }
+}
+
+static inline uint32_t zc_dbsp_minmax_find_hash(
+    const ZcDbspMinMax *mm,
+    uint64_t key
+) {
+    uint32_t mask  = mm->hash_mask;
+    uint32_t pos   = (uint32_t)(zc_dbsp_hash64(key) & (uint64_t)mask);
+    uint32_t probe;
+    for (probe = 0u; probe < mm->hash_cap; ++probe) {
+        const ZcDbspMinMaxHash *h = &mm->key_map[pos];
+        if (h->state == ZC_ZSET_EMPTY) {
+            return ZC_DBSP_NULL_IDX;
+        }
+        if (h->key == key) {
+            return pos;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return ZC_DBSP_NULL_IDX;
+}
+
+static inline void zc_dbsp_minmax_hash_delete(
+    ZcDbspMinMax *mm,
+    uint32_t pos
+) {
+    uint32_t mask = mm->hash_mask;
+    uint32_t hole = pos;
+    uint32_t cur  = (pos + 1u) & mask;
+    while (mm->key_map[cur].state == ZC_ZSET_OCCUPIED) {
+        uint32_t ideal     = (uint32_t)(zc_dbsp_hash64(mm->key_map[cur].key) & (uint64_t)mask);
+        uint32_t dist_cur  = (cur - ideal) & mask;
+        uint32_t dist_hole = (hole - ideal) & mask;
+        if (dist_hole < dist_cur) {
+            mm->key_map[hole] = mm->key_map[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    mm->key_map[hole].key      = 0u;
+    mm->key_map[hole].slot_idx = 0u;
+    mm->key_map[hole].state    = ZC_ZSET_EMPTY;
+}
+
+static inline void zc_dbsp_minmax_remove_slot_internal(
+    ZcDbspMinMax *mm,
+    uint32_t hash_pos
+) {
+    uint32_t sidx     = mm->key_map[hash_pos].slot_idx;
+    uint32_t min_p    = mm->slots[sidx].min_pos;
+    uint32_t max_p    = mm->slots[sidx].max_pos;
+    uint32_t last_idx = mm->count - 1u;
+
+    /* Remove from min_heap in O(log N) */
+    if (min_p != last_idx) {
+        uint32_t moved = mm->min_heap[last_idx];
+        mm->min_heap[min_p]     = moved;
+        mm->slots[moved].min_pos = min_p;
+    }
+    /* Remove from max_heap in O(log N) */
+    if (max_p != last_idx) {
+        uint32_t moved = mm->max_heap[last_idx];
+        mm->max_heap[max_p]     = moved;
+        mm->slots[moved].max_pos = max_p;
+    }
+    mm->count--;
+
+    if (min_p < mm->count) {
+        zc_dbsp_min_sift_up(mm, min_p);
+        zc_dbsp_min_sift_down(mm, mm->slots[mm->min_heap[min_p]].min_pos);
+    }
+    if (max_p < mm->count) {
+        zc_dbsp_max_sift_up(mm, max_p);
+        zc_dbsp_max_sift_down(mm, mm->slots[mm->max_heap[max_p]].max_pos);
+    }
+
+    zc_dbsp_minmax_hash_delete(mm, hash_pos);
+
+    mm->slots[sidx].weight    = 0;
+    mm->slots[sidx].next_free = mm->free_head;
+    mm->free_head             = sidx;
+}
+
+static inline int zc_dbsp_minmax_upsert(
+    ZcDbspMinMax *mm,
+    uint64_t key,
+    int64_t value
+) {
+    uint32_t hpos;
+    uint32_t sidx;
+    uint32_t mask;
+    uint32_t pos;
+
+    if (mm == NULL || mm->slots == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+
+    hpos = zc_dbsp_minmax_find_hash(mm, key);
+    if (hpos != ZC_DBSP_NULL_IDX) {
+        sidx = mm->key_map[hpos].slot_idx;
+        mm->slots[sidx].value = value;
+        zc_dbsp_min_sift_up(mm, mm->slots[sidx].min_pos);
+        zc_dbsp_min_sift_down(mm, mm->slots[sidx].min_pos);
+        zc_dbsp_max_sift_up(mm, mm->slots[sidx].max_pos);
+        zc_dbsp_max_sift_down(mm, mm->slots[sidx].max_pos);
+        return ZC_DBSP_OK;
+    }
+
+    if (mm->count >= mm->cap) {
+        return ZC_DBSP_ERR_FULL;
+    }
+
+    if (mm->free_head != ZC_DBSP_NULL_IDX) {
+        sidx          = mm->free_head;
+        mm->free_head = mm->slots[sidx].next_free;
+    } else {
+        sidx = mm->used_hw++;
+    }
+
+    mm->slots[sidx].key       = key;
+    mm->slots[sidx].value     = value;
+    mm->slots[sidx].weight    = 1;
+    mm->slots[sidx].min_pos   = mm->count;
+    mm->slots[sidx].max_pos   = mm->count;
+    mm->slots[sidx].next_free = ZC_DBSP_NULL_IDX;
+
+    mm->min_heap[mm->count] = sidx;
+    mm->max_heap[mm->count] = sidx;
+    mm->count++;
+
+    zc_dbsp_min_sift_up(mm, mm->slots[sidx].min_pos);
+    zc_dbsp_max_sift_up(mm, mm->slots[sidx].max_pos);
+
+    /* Insert into key_map */
+    mask = mm->hash_mask;
+    pos  = (uint32_t)(zc_dbsp_hash64(key) & (uint64_t)mask);
+    while (mm->key_map[pos].state == ZC_ZSET_OCCUPIED) {
+        pos = (pos + 1u) & mask;
+    }
+    mm->key_map[pos].key      = key;
+    mm->key_map[pos].slot_idx = sidx;
+    mm->key_map[pos].state    = ZC_ZSET_OCCUPIED;
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_minmax_delete(
+    ZcDbspMinMax *mm,
+    uint64_t key
+) {
+    uint32_t hpos;
+    if (mm == NULL || mm->slots == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    hpos = zc_dbsp_minmax_find_hash(mm, key);
+    if (hpos == ZC_DBSP_NULL_IDX) {
+        return ZC_DBSP_ERR_NOT_FOUND;
+    }
+    zc_dbsp_minmax_remove_slot_internal(mm, hpos);
+    return ZC_DBSP_OK;
+}
+
+static inline int zc_dbsp_minmax_apply_delta(
+    ZcDbspMinMax *mm,
+    uint64_t key,
+    int64_t value,
+    int32_t weight
+) {
+    uint32_t hpos;
+    if (mm == NULL || mm->slots == NULL) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    if (weight == 0) {
+        return ZC_DBSP_OK;
+    }
+    hpos = zc_dbsp_minmax_find_hash(mm, key);
+    if (hpos == ZC_DBSP_NULL_IDX) {
+        int rc;
+        if (weight < 0) {
+            return ZC_DBSP_ERR_NOT_FOUND;
+        }
+        rc = zc_dbsp_minmax_upsert(mm, key, value);
+        if (rc != ZC_DBSP_OK) {
+            return rc;
+        }
+        hpos = zc_dbsp_minmax_find_hash(mm, key);
+        if (hpos != ZC_DBSP_NULL_IDX) {
+            mm->slots[mm->key_map[hpos].slot_idx].weight = weight;
+        }
+        return ZC_DBSP_OK;
+    } else {
+        uint32_t sidx = mm->key_map[hpos].slot_idx;
+        int64_t  nw   = (int64_t)mm->slots[sidx].weight + (int64_t)weight;
+        if (nw <= 0) {
+            zc_dbsp_minmax_remove_slot_internal(mm, hpos);
+            return ZC_DBSP_OK;
+        }
+        if (nw > (int64_t)INT32_MAX) {
+            return ZC_DBSP_ERR_OVERFLOW;
+        }
+        mm->slots[sidx].weight = (int32_t)nw;
+        if (weight > 0) {
+            mm->slots[sidx].value = value;
+            zc_dbsp_min_sift_up(mm, mm->slots[sidx].min_pos);
+            zc_dbsp_min_sift_down(mm, mm->slots[sidx].min_pos);
+            zc_dbsp_max_sift_up(mm, mm->slots[sidx].max_pos);
+            zc_dbsp_max_sift_down(mm, mm->slots[sidx].max_pos);
+        }
+        return ZC_DBSP_OK;
+    }
+}
+
+static inline bool zc_dbsp_minmax_get_min(
+    const ZcDbspMinMax *mm,
+    int64_t *out_value,
+    uint64_t *out_key
+) {
+    const ZcDbspMinMaxSlot *s;
+    if (mm == NULL || mm->count == 0u) {
+        return false;
+    }
+    s = &mm->slots[mm->min_heap[0]];
+    if (out_value != NULL) {
+        *out_value = s->value;
+    }
+    if (out_key != NULL) {
+        *out_key = s->key;
+    }
+    return true;
+}
+
+static inline bool zc_dbsp_minmax_get_max(
+    const ZcDbspMinMax *mm,
+    int64_t *out_value,
+    uint64_t *out_key
+) {
+    const ZcDbspMinMaxSlot *s;
+    if (mm == NULL || mm->count == 0u) {
+        return false;
+    }
+    s = &mm->slots[mm->max_heap[0]];
+    if (out_value != NULL) {
+        *out_value = s->value;
+    }
+    if (out_key != NULL) {
+        *out_key = s->key;
+    }
+    return true;
+}
+
+static inline uint32_t zc_dbsp_minmax_count(
+    const ZcDbspMinMax *mm
+) {
+    return (mm != NULL) ? mm->count : 0u;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ZCVID_DBSP_H */

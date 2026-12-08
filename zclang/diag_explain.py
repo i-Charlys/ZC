@@ -509,6 +509,42 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="#[deterministic]\nfn step(now_virtual_ns: i64) -> i64 { now_virtual_ns + 1000 }",
         fix="Remove `raw {}` and ambient OS calls; pass virtual time, PRNG, and fault-injected I/O explicitly via `std/sim` (`ZcSimWorld`).",
     ),
+    ErrorExplanation(
+        code="E5401",
+        title="Phase reads undeclared table column",
+        category="Relational & Phases",
+        cause="A `phase` read a table state column that was not listed in its `reads(...)` (or `writes(...)`) footprint, breaking static conflict analysis and race-free parallel wave scheduling.",
+        bad="phase Physics writes(Entities.Alive.pos_x) {\n  for e in Entities.Alive { e.pos_x = e.pos_x + e.vel_x }\n}",
+        good="phase Physics reads(Entities.Alive.vel_x) writes(Entities.Alive.pos_x) {\n  for e in Entities.Alive { e.pos_x = e.pos_x + e.vel_x }\n}",
+        fix="Add the read column to the phase's `reads(...)` clause (or apply the attached verified quick-fix).",
+    ),
+    ErrorExplanation(
+        code="E5402",
+        title="Phase writes undeclared table column",
+        category="Relational & Phases",
+        cause="A `phase` mutated a table state column that was not listed in its `writes(...)` footprint, which could cause silent data races in parallel `run_phases(...)` waves.",
+        bad="phase Physics reads(Entities.Alive.vel_x) {\n  for e in Entities.Alive { e.pos_x = e.pos_x + e.vel_x }\n}",
+        good="phase Physics reads(Entities.Alive.vel_x) writes(Entities.Alive.pos_x) {\n  for e in Entities.Alive { e.pos_x = e.pos_x + e.vel_x }\n}",
+        fix="Add the written column to the phase's `writes(...)` clause (or apply the attached verified quick-fix).",
+    ),
+    ErrorExplanation(
+        code="E5403",
+        title="Static Farkas table state `invariant(...)` violated",
+        category="Relational & Phases",
+        cause="A row spawn, column write, or state transition assigned a value that violates a table state's `invariant(...)` predicate, proved false by ZC's exact rational Farkas solver with a concrete integer counterexample.",
+        bad="table Entities [cap 64] { state Alive { hp: i32 invariant(hp > 0) } }\n// Entities.spawn_Alive(0) or e.hp = 0",
+        good="table Entities [cap 64] { state Alive { hp: i32 invariant(hp > 0) } }\n// Entities.spawn_Alive(100) or Entities.move_state(h, Alive -> Dead, ...)",
+        fix="Inspect `facts.counterexample`, supply a value satisfying the state invariant, or transition the row to a state whose invariant allows it.",
+    ),
+    ErrorExplanation(
+        code="E5404",
+        title="Invalid table state transition, phase schedule, or incremental view definition",
+        category="Relational & Phases",
+        cause="A `move_state` transition targeted an undefined state or was not declared in the enclosing phase's `transitions(...)` clause, a `run_phases(...)` call referenced an unknown phase, or an `incremental view` referenced an unknown table, state, or column.",
+        bad="phase Cull writes(Entities.Alive.hp) {\n  Entities.move_state(h, Alive -> Dead, 0.0)\n}",
+        good="phase Cull writes(Entities.Alive.hp) transitions(Entities: Alive -> Dead) {\n  Entities.move_state(h, Alive -> Dead, 0.0)\n}",
+        fix="Declare `transitions(Table: Src -> Dst)` on the phase, verify all table/state/column names in `incremental view`, and check `run_phases(...)` arguments.",
+    ),
     # ------------------------------------------------------------------
     # E6xxx: C11 Backend & Codegen
     # ------------------------------------------------------------------

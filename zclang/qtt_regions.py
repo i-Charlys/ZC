@@ -28,6 +28,7 @@ from zclang.ast import (
     ExprStmt,
     FieldExpr,
     FnDef,
+    ForEachStmt,
     ForStmt,
     IdentBind,
     IdentExpr,
@@ -40,12 +41,14 @@ from zclang.ast import (
     ParallelExpr,
     PathExpr,
     Pattern,
+    PhaseDef,
     Program,
     RangeExpr,
     RawBlockExpr,
     RegionExpr,
     ReturnStmt,
     SizeofExpr,
+    StateTransitionExpr,
     Stmt,
     StructLitExpr,
     SubSliceExpr,
@@ -1222,6 +1225,45 @@ class _QttRegionAnalyzer:
             self._extend_loop_uses(outer_ids, loop_start, loop_end)
             return
 
+        if isinstance(stmt, ForEachStmt):
+            self._analyze_expr(stmt.iterable, cur_reg=cur_reg, consume=False)
+            snap = self._snapshot_rem()
+            outer_ids = set(snap.keys())
+            loop_start = self._tick()
+            self._scopes.append([])
+            fe_info = self.tc.for_each_info.get(id(stmt))
+            from zclang.typesys import RowViewTy
+            row_ty: Type = (
+                RowViewTy(fe_info.table_name, fe_info.state_name, fe_info.is_instance)
+                if fe_info is not None
+                else UNKNOWN_TY
+            )
+            self._make_binding(
+                name=stmt.var,
+                ty=row_ty,
+                explicit_mult=Mult.MANY,
+                is_mut=True,
+                reg=cur_reg,
+                birth=self._tick(),
+                storage_hint=None,
+                ast_node_id=id(stmt),
+                init_expr_id=None,
+                span=stmt.span,
+            )
+            self._loop_scope_depths.append((stmt.label, len(self._scopes)))
+            try:
+                self._analyze_block(
+                    stmt.body, target_reg=cur_reg, is_region_block=False, is_fn_tail=False
+                )
+            finally:
+                self._loop_scope_depths.pop()
+                self._scopes.pop()
+            loop_end = self._tick()
+            self._check_loop_consumption(snap, outer_ids, stmt.span)
+            self._check_loop_slice_pops(outer_ids, loop_start, stmt.span)
+            self._extend_loop_uses(outer_ids, loop_start, loop_end)
+            return
+
         if isinstance(stmt, ForStmt):
             self._analyze_expr(stmt.start, cur_reg=cur_reg, consume=True)
             self._analyze_expr(stmt.end, cur_reg=cur_reg, consume=True)
@@ -1488,7 +1530,7 @@ class _QttRegionAnalyzer:
         consume: bool,
         allow_hoist: bool,
     ) -> _ExprResult:
-        if isinstance(expr, LitExpr):
+        if isinstance(expr, (LitExpr, StateTransitionExpr)):
             return _ExprResult(
                 reg=cur_reg,
                 mult=Mult.MANY,
@@ -2635,6 +2677,11 @@ class _QttRegionAnalyzer:
                                 nb_w.add(ci.name)
                         _walk_expr(st.cond, nb_w)
                         _walk_expr(st.body, nb_w)
+                    elif isinstance(st, ForEachStmt):
+                        _walk_expr(st.iterable, nb)
+                        nb2 = set(nb)
+                        nb2.add(st.var)
+                        _walk_expr(st.body, nb2)
                     elif isinstance(st, ForStmt):
                         _walk_expr(st.start, nb)
                         _walk_expr(st.end, nb)
@@ -3455,6 +3502,23 @@ class _QttRegionAnalyzer:
                 mult=Mult.ONE if is_lin_ret else Mult.MANY,
                 is_strict_linear=is_lin_ret,
                 is_region_resource=not is_copyable_value(ret_ty, self.tc.enums, self.tc.structs),
+            )
+
+        if target_info is not None and target_info.kind in (
+            "table_method",
+            "row_method",
+            "view_method",
+            "run_phases",
+        ):
+            if isinstance(callee, FieldExpr):
+                self._analyze_expr(callee.target, cur_reg=cur_reg, consume=False)
+            for arg in expr.args:
+                self._analyze_expr(arg, cur_reg=cur_reg, consume=False)
+            return _ExprResult(
+                reg=cur_reg,
+                mult=Mult.MANY,
+                is_strict_linear=False,
+                is_region_resource=False,
             )
 
         if target_info is not None and target_info.kind == "extern":

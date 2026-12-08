@@ -19,10 +19,12 @@ from zclang.ast import (
     FlagsDef,
     FnDef,
     FnType,
+    IncrementalViewDef,
     NamedType,
     OpaqueDef,
     OptionType,
     Param,
+    PhaseDef,
     PrimType,
     Program,
     PtrType,
@@ -30,6 +32,7 @@ from zclang.ast import (
     ResultType,
     SliceType,
     StructDef,
+    TableDef,
     TupleType,
     TypeExpr,
     VarArrayType,
@@ -245,6 +248,93 @@ class TupleTy(Type):
 
     def pretty(self) -> str:
         return "(" + ", ".join(e.pretty() for e in self.elems) + ")"
+
+
+@dataclass(frozen=True)
+class RowHandleTy(Type):
+    """Generational 8-byte row handle (`ZcRowHandle`) for a `table`."""
+
+    table_name: str
+
+    def pretty(self) -> str:
+        return f"RowHandle<{self.table_name}>"
+
+
+@dataclass(frozen=True)
+class RowViewTy(Type):
+    """Dense row cursor / view into a specific `table` state partition (`for e in Table.State` / `Table.State.get(h)`)."""
+
+    table_name: str
+    state_name: str
+    is_instance: bool = False
+
+    def pretty(self) -> str:
+        return f"{self.table_name}.{self.state_name}.Row"
+
+
+@dataclass(frozen=True)
+class TableRefTy(Type):
+    """Reference to a `table`, a `table.State` partition, or a forked `table` instance."""
+
+    table_name: str
+    state_name: Optional[str] = None
+    is_instance: bool = False
+
+    def pretty(self) -> str:
+        if self.state_name is not None:
+            return f"{self.table_name}.{self.state_name}"
+        return self.table_name
+
+
+@dataclass(frozen=True)
+class TableSnapshotTy(Type):
+    """Zero-malloc snapshot value returned by `Table.snapshot()`."""
+
+    table_name: str
+
+    def pretty(self) -> str:
+        return f"Snapshot<{self.table_name}>"
+
+
+@dataclass(frozen=True)
+class TablePatchTy(Type):
+    """Zero-malloc compact diff patch returned by `Table.diff(snap)`."""
+
+    table_name: str
+
+    def pretty(self) -> str:
+        return f"Patch<{self.table_name}>"
+
+
+@dataclass(frozen=True)
+class ViewRefTy(Type):
+    """Reference to a DBSP `incremental view`."""
+
+    view_name: str
+
+    def pretty(self) -> str:
+        return f"View<{self.view_name}>"
+
+
+@dataclass(frozen=True)
+class PhaseRefTy(Type):
+    """Reference to a declared `phase` (used in `run_phases(...)`)."""
+
+    phase_name: str
+
+    def pretty(self) -> str:
+        return f"Phase<{self.phase_name}>"
+
+
+@dataclass(frozen=True)
+class StateTransitionTy(Type):
+    """State transition arrow value `FromState -> ToState`."""
+
+    from_state: str
+    to_state: str
+
+    def pretty(self) -> str:
+        return f"{self.from_state} -> {self.to_state}"
 
 
 @dataclass(frozen=True)
@@ -567,6 +657,109 @@ class VarPatCtorInfo:
 
 
 @dataclass(frozen=True)
+class TableColumnInfo:
+    """Resolved column metadata inside a `table` state partition."""
+
+    name: str
+    ty: Type
+    col_idx: int
+    attrs: Tuple[Attr, ...]
+    invariants: Tuple[Expr, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TableStateInfo:
+    """Resolved state partition metadata inside a `table`."""
+
+    name: str
+    state_id: int
+    columns: Tuple[TableColumnInfo, ...]
+    col_map: Dict[str, TableColumnInfo]
+    invariants: Tuple[Expr, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TableDefInfo:
+    """Resolved `table` declaration (partitioned or flat normalized to single `Default` state)."""
+
+    name: str
+    capacity: int
+    is_partitioned: bool
+    states: Tuple[TableStateInfo, ...]
+    state_map: Dict[str, TableStateInfo]
+    ast_node: TableDef
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
+class IncrementalViewInfo:
+    """Resolved DBSP `incremental view` metadata."""
+
+    name: str
+    query_kind: str  # "from" | "join" | "fixpoint"
+    source_table: str
+    source_state: str
+    source_alias: Optional[str]
+    join_table: Optional[str]
+    join_state: Optional[str]
+    join_alias: Optional[str]
+    on_left_col: Optional[str]
+    on_right_col: Optional[str]
+    via_table: Optional[str]
+    via_state: Optional[str]
+    group_key_col: Optional[str]
+    group_key_ty: Optional[Type]
+    agg_op: Optional[str]  # None | "sum" | "count" | "min" | "max"
+    agg_val_ty: Optional[Type]
+    ast_node: IncrementalViewDef
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
+class PhaseInfo:
+    """Resolved `phase` declaration with expanded `(table, state, column)` footprints."""
+
+    name: str
+    params: Tuple[ParamInfo, ...]
+    reads: Tuple[Tuple[str, str, str], ...]
+    writes: Tuple[Tuple[str, str, str], ...]
+    transitions: Tuple[Tuple[str, str, str], ...]  # (table, from_state, to_state)
+    exec_space: str
+    ast_node: PhaseDef
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
+class ForEachInfo:
+    """Resolved `for e in Table[.State]` iteration target metadata."""
+
+    table_name: str
+    state_name: str
+    is_instance: bool = False
+
+
+@dataclass(frozen=True)
+class RunPhasesInfo:
+    """Resolved `run_phases(P1, P2, ...)` schedule invocation metadata."""
+
+    phase_names: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TableApplyInfo:
+    """Resolved `Table.State.apply(fn, extra_args...)` auto-lift binding plan."""
+
+    table_name: str
+    state_name: str
+    fn_name: str
+    param_bindings: Tuple[Tuple[str, str, Optional[str], Optional[int], bool], ...]
+    # Each entry: (param_name, "col"|"extra", col_name_or_None, extra_arg_idx_or_None, by_ref)
+    is_instance: bool = False
+
+
+@dataclass(frozen=True)
 class CallTargetInfo:
     """Resolved call target classification for `CallExpr` nodes."""
 
@@ -602,6 +795,13 @@ class TypedProgram:
     block_has_yields: Set[int] = field(default_factory=set)
     wire_structs: Dict[str, WireStructInfo] = field(default_factory=dict)
     gpu_loops: Dict[int, GpuLoopMeta] = field(default_factory=dict)
+    tables: Dict[str, TableDefInfo] = field(default_factory=dict)
+    incremental_views: Dict[str, IncrementalViewInfo] = field(default_factory=dict)
+    phases: Dict[str, PhaseInfo] = field(default_factory=dict)
+    for_each_info: Dict[int, ForEachInfo] = field(default_factory=dict)
+    run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
+    table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
+    table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -705,6 +905,34 @@ class TypeCheckResult:
     def block_has_yields(self) -> Set[int]:
         return self.typed_program.block_has_yields
 
+    @property
+    def tables(self) -> Dict[str, TableDefInfo]:
+        return self.typed_program.tables
+
+    @property
+    def incremental_views(self) -> Dict[str, IncrementalViewInfo]:
+        return self.typed_program.incremental_views
+
+    @property
+    def phases(self) -> Dict[str, PhaseInfo]:
+        return self.typed_program.phases
+
+    @property
+    def for_each_info(self) -> Dict[int, ForEachInfo]:
+        return self.typed_program.for_each_info
+
+    @property
+    def run_phases_calls(self) -> Dict[int, RunPhasesInfo]:
+        return self.typed_program.run_phases_calls
+
+    @property
+    def table_apply_calls(self) -> Dict[int, TableApplyInfo]:
+        return self.typed_program.table_apply_calls
+
+    @property
+    def table_move_state_calls(self) -> Dict[int, Tuple[str, str, str, Tuple[str, ...]]]:
+        return self.typed_program.table_move_state_calls
+
     def type_of(self, node: object) -> Type:
         return self.typed_program.type_of(node)
 
@@ -757,7 +985,7 @@ def is_scalar(ty: Type) -> bool:
             "void",
             "cstr",
         )
-    if isinstance(ty, (PtrTy, FlagsTy)):
+    if isinstance(ty, (PtrTy, FlagsTy, RowHandleTy)):
         return True
     return False
 
@@ -768,7 +996,21 @@ def is_copyable_value(
     structs: Optional[Mapping[str, StructDefInfo]] = None,
 ) -> bool:
     """Return True if `ty` can be copied implicitly without linear/region ownership."""
-    if is_scalar(ty) or is_simd_type(ty) or isinstance(ty, (OpaqueTy, ErrorTy)):
+    if is_scalar(ty) or is_simd_type(ty) or isinstance(
+        ty,
+        (
+            OpaqueTy,
+            ErrorTy,
+            RowHandleTy,
+            RowViewTy,
+            TableRefTy,
+            TableSnapshotTy,
+            TablePatchTy,
+            ViewRefTy,
+            PhaseRefTy,
+            StateTransitionTy,
+        ),
+    ):
         return True
     if isinstance(ty, FixedArrayTy):
         return is_copyable_value(ty.elem, enums, structs)
@@ -1056,7 +1298,7 @@ def c_align_of(
         ):
             return 128
         return c_align_of(ty.elem, enums, structs, _seen)
-    if isinstance(ty, (PtrTy, OpaqueTy, FnTy, VarArrayTy, SliceTy, ChanTy)):
+    if isinstance(ty, (PtrTy, OpaqueTy, FnTy, VarArrayTy, SliceTy, ChanTy, RowHandleTy, RowViewTy, TableRefTy, TableSnapshotTy, TablePatchTy, ViewRefTy, PhaseRefTy, StateTransitionTy)):
         return 8
     if isinstance(ty, TupleTy):
         if not ty.elems:
@@ -1142,8 +1384,12 @@ def c_size_estimate(
         elem_align = c_align_of(ty.elem, enums, structs, _seen)
         elem_size = c_size_estimate(ty.elem, enums, structs, _seen)
         return _align_up(elem_size, elem_align) * ty.size
-    if isinstance(ty, (PtrTy, OpaqueTy, FnTy)):
+    if isinstance(ty, (PtrTy, OpaqueTy, FnTy, RowHandleTy, ViewRefTy, PhaseRefTy, StateTransitionTy)):
         return 8
+    if isinstance(ty, (RowViewTy, TableRefTy)):
+        return 16
+    if isinstance(ty, (TableSnapshotTy, TablePatchTy)):
+        return 64
     if isinstance(ty, VarArrayTy):
         # ZcRtLifoArray / ZcBipHandle / ZcPackHandle header representation
         return 32
@@ -1597,6 +1843,14 @@ __all__ = [
     "OpaqueTy",
     "FnTy",
     "TupleTy",
+    "RowHandleTy",
+    "RowViewTy",
+    "TableRefTy",
+    "TableSnapshotTy",
+    "TablePatchTy",
+    "ViewRefTy",
+    "PhaseRefTy",
+    "StateTransitionTy",
     "UnknownTy",
     "ErrorTy",
     "ERROR_TY",
@@ -1648,6 +1902,14 @@ __all__ = [
     "FnTypeInfo",
     "VarPatCtorInfo",
     "CallTargetInfo",
+    "TableColumnInfo",
+    "TableStateInfo",
+    "TableDefInfo",
+    "IncrementalViewInfo",
+    "PhaseInfo",
+    "ForEachInfo",
+    "RunPhasesInfo",
+    "TableApplyInfo",
     "TypedProgram",
     "TypeCheckResult",
     "parse_int_prim_name",

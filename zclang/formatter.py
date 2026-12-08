@@ -60,7 +60,7 @@ _TWO_CHAR_OPS = frozenset(
         "^=",
     }
 )
-_ONE_CHAR_OPS = frozenset("+-*/%&|^~!?=<>(){}[].,;:")
+_ONE_CHAR_OPS = frozenset("@+-*/%&|^~!?=<>(){}[].,;:")
 
 _ALWAYS_BINARY_SPACE_OPS = frozenset(
     {
@@ -126,6 +126,7 @@ _SPACE_BEFORE_LPAREN_WORDS = frozenset(
         "erased",
         "region",
         "raw",
+        "where",
     }
 )
 
@@ -834,6 +835,10 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
         if cur.kind == "OP" and cur.text in _NO_SPACE_AROUND_OPS:
             return False
 
+        # Never space after `@` (e.g. `@spatial(morton)`)
+        if prev.kind == "OP" and prev.text == "@":
+            return False
+
         # Never space after opening `(`, `[`, `#[`, `<`(generic), unary ops, closure open `|`, or label `:`
         if prev.kind == "OP":
             if prev.text in ("(", "[", "#["):
@@ -887,9 +892,14 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
             return False
 
         # Opening `[`: no space after identifiers, types, byte strings (`b"GPU"[0]`), `]`, `)`, `>`
+        # Exception: `table Name [cap N]` keeps a single space before `[cap ...]`.
         if cur.kind == "OP" and cur.text == "[":
-            if prev.kind == "WORD" and prev.text not in _SPACE_BEFORE_LPAREN_WORDS:
-                return False
+            if prev.kind == "WORD":
+                p2 = _prev_code_index(tokens, i_prev)
+                if p2 is not None and tokens[p2].kind == "WORD" and tokens[p2].text == "table":
+                    return True
+                if prev.text not in _SPACE_BEFORE_LPAREN_WORDS:
+                    return False
             if prev.kind == "STRING":
                 return False
             if prev.kind == "OP" and prev.text in (")", "]"):
@@ -982,6 +992,26 @@ def _apply_line_indent_stack(
     return line_depth
 
 
+_VIEW_CLAUSE_WORDS = frozenset(
+    {
+        "from",
+        "join",
+        "fixpoint",
+        "where",
+        "group_by",
+        "on",
+        "via",
+        "select",
+        "map",
+        "sum",
+        "count",
+        "min",
+        "max",
+    }
+)
+_PHASE_CLAUSE_WORDS = frozenset({"reads", "writes", "transitions", "on"})
+
+
 def format_source(src: str, filename: str = "<input>") -> str:
     """Format ZC source code canonically while preserving all comments and literals."""
     _ = filename
@@ -994,9 +1024,12 @@ def format_source(src: str, filename: str = "<input>") -> str:
     formatted_lines: List[str] = []
     indent_stack: List[int] = []
     blank_run = 0
+    in_view_body = False
+    in_phase_header = False
 
     for tokens in raw_lines:
         if not tokens:
+            in_view_body = False
             if formatted_lines:
                 blank_run += 1
                 if blank_run == 1:
@@ -1005,7 +1038,44 @@ def format_source(src: str, filename: str = "<input>") -> str:
 
         blank_run = 0
         line_depth = _apply_line_indent_stack(tokens, indent_stack)
-        indent = "    " * line_depth
+        code = [t for t in tokens if t.kind not in ("LINE_COMMENT", "BLOCK_COMMENT")]
+        extra_indent = 0
+        if line_depth == 0 and code:
+            if in_view_body:
+                if code[0].kind == "WORD" and code[0].text in _VIEW_CLAUSE_WORDS:
+                    extra_indent = 1
+                else:
+                    in_view_body = False
+            if in_phase_header:
+                if code[0].kind == "OP" and code[0].text == "{":
+                    in_phase_header = False
+                elif code[0].kind == "WORD" and code[0].text in _PHASE_CLAUSE_WORDS:
+                    extra_indent = 1
+                    if any(t.kind == "OP" and t.text == "{" for t in code):
+                        in_phase_header = False
+                elif code[0].kind == "OP" and code[0].text == ")":
+                    extra_indent = 1
+                else:
+                    in_phase_header = False
+
+            head_idx = 1 if (len(code) >= 2 and code[0].kind == "WORD" and code[0].text == "pub") else 0
+            if (
+                len(code) >= head_idx + 4
+                and code[head_idx].kind == "WORD"
+                and code[head_idx].text == "incremental"
+                and code[head_idx + 1].kind == "WORD"
+                and code[head_idx + 1].text == "view"
+            ):
+                in_view_body = True
+            elif (
+                len(code) >= head_idx + 2
+                and code[head_idx].kind == "WORD"
+                and code[head_idx].text == "phase"
+            ):
+                if not any(t.kind == "OP" and t.text == "{" for t in code):
+                    in_phase_header = True
+
+        indent = "    " * (line_depth + extra_indent)
 
         # Special care for lines containing a multi-line block comment
         if len(tokens) == 1 and tokens[0].kind == "BLOCK_COMMENT" and "\n" in tokens[0].text:

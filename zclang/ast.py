@@ -316,6 +316,132 @@ class ImplBlock(TopItem):
 
 
 # ---------------------------------------------------------------------------
+# ZC 2.0 Relational State-Space, DBSP Incremental Views & Effect Phases
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TableColumnDef(AstNode):
+    """Column declaration `[#[attr]*] [pub] name: Type [@ann(...)]* [invariant(Expr)]*`."""
+
+    name: str
+    type_expr: TypeExpr
+    span: SourceSpan
+    is_pub: bool = False
+    attrs: Tuple[Attr, ...] = ()
+    invariants: Tuple[Expr, ...] = ()
+
+
+@dataclass(frozen=True)
+class TableStateDef(AstNode):
+    """State partition inside a `table`: `[#[attr]*] state Name [invariant(Expr)]* { col1, ... }`."""
+
+    name: str
+    columns: Tuple[TableColumnDef, ...]
+    span: SourceSpan
+    attrs: Tuple[Attr, ...] = ()
+    invariants: Tuple[Expr, ...] = ()
+
+
+@dataclass(frozen=True)
+class TableDef(TopItem):
+    """State-partitioned or flat SoA table `[pub] table Name [[cap Expr]] { ... }`.
+
+    - Partitioned tables populate `states` (non-empty) and leave `columns = ()`.
+    - Flat single-state tables populate `columns` (non-empty) and leave `states = ()`.
+    - `capacity` is `None` when omitted (default capacity: 1024).
+    """
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    states: Tuple[TableStateDef, ...]
+    columns: Tuple[TableColumnDef, ...]
+    span: SourceSpan
+    is_pub: bool = False
+    capacity: Optional[Expr] = None
+
+
+@dataclass(frozen=True)
+class TableRef(AstNode):
+    """Reference to a table or table state partition: `Table` or `Table.State`."""
+
+    table: str
+    state: Optional[str]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class IncrementalViewDef(TopItem):
+    """DBSP incremental view `[pub] incremental view Name := <query>`.
+
+    `query_kind`:
+      - `"from"`: `from [alias in] Table[.State] [where E] [group_by E] [select E] [sum(E)|count()|min(E)|max(E)]`
+      - `"join"`: `join a in T1[.S1], b in T2[.S2] on E [where E] [group_by E] [select E] [agg(...)]`
+      - `"fixpoint"`: `fixpoint reach from SeedTable[.State] via EdgeTable[.State] [where E]`
+    """
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    query_kind: str  # "from" | "join" | "fixpoint"
+    source: TableRef
+    span: SourceSpan
+    is_pub: bool = False
+    source_alias: Optional[str] = None
+    join_source: Optional[TableRef] = None
+    join_alias: Optional[str] = None
+    on_expr: Optional[Expr] = None
+    fixpoint_op: Optional[str] = None  # "reach"
+    via_source: Optional[TableRef] = None
+    where_expr: Optional[Expr] = None
+    group_by_expr: Optional[Expr] = None
+    select_expr: Optional[Expr] = None
+    agg_op: Optional[str] = None  # None | "sum" | "count" | "min" | "max"
+    agg_expr: Optional[Expr] = None
+
+
+@dataclass(frozen=True)
+class ColumnRef(AstNode):
+    """Table column footprint in `phase` `reads(...)` / `writes(...)`.
+
+    - `Table.State.col` -> `table="Table", state="State", column="col"`
+    - `Table.State.*`   -> `table="Table", state="State", column="*"`
+    - `Table.col`       -> `table="Table", state=None, column="col"`
+    - `Table`           -> `table="Table", state=None, column=None`
+    """
+
+    table: str
+    state: Optional[str]
+    column: Optional[str]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class PhaseTransition(AstNode):
+    """Declared state transition `Table: FromState -> ToState` inside `phase ... transitions(...)`."""
+
+    table: str
+    from_state: str
+    to_state: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class PhaseDef(TopItem):
+    """Effect-declared phase `[pub] phase Name[(params)] [reads(...)] [writes(...)] [transitions(...)] [on space] { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    params: Tuple[Param, ...]
+    reads: Tuple[ColumnRef, ...]
+    writes: Tuple[ColumnRef, ...]
+    transitions: Tuple[PhaseTransition, ...]
+    body: Block
+    span: SourceSpan
+    is_pub: bool = False
+    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpus" | "all"
+
+
+# ---------------------------------------------------------------------------
 # Type Expressions
 # ---------------------------------------------------------------------------
 
@@ -553,6 +679,19 @@ class ForStmt(Stmt):
     attrs: Tuple[Attr, ...] = ()
     invariants: Tuple[Expr, ...] = ()
     decreases: Optional[Expr] = None
+
+
+@dataclass(frozen=True)
+class ForEachStmt(Stmt):
+    """`[Attr*] [label:] for Ident in Expr [invariant(Expr)*] Block` (table / state partition scan)."""
+
+    var: str
+    iterable: Expr
+    body: Block
+    span: SourceSpan
+    label: Optional[str] = None
+    attrs: Tuple[Attr, ...] = ()
+    invariants: Tuple[Expr, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1014,6 +1153,15 @@ class LitExpr(Expr):
 
 
 @dataclass(frozen=True)
+class StateTransitionExpr(Expr):
+    """State transition arrow argument `FromState -> ToState` (e.g. `Entities.move_state(h, Alive -> Dead, ...)`)."""
+
+    from_state: str
+    to_state: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
 class IdentExpr(Expr):
     """Identifier expression."""
 
@@ -1071,6 +1219,14 @@ __all__ = [
     "OpaqueDef",
     "FnDef",
     "ImplBlock",
+    "TableColumnDef",
+    "TableStateDef",
+    "TableDef",
+    "TableRef",
+    "IncrementalViewDef",
+    "ColumnRef",
+    "PhaseTransition",
+    "PhaseDef",
     "PrimType",
     "FixedArrayType",
     "NamedType",
@@ -1094,6 +1250,7 @@ __all__ = [
     "ContinueStmt",
     "WhileStmt",
     "ForStmt",
+    "ForEachStmt",
     "ParForStmt",
     "ReturnStmt",
     "ExprStmt",
@@ -1140,5 +1297,6 @@ __all__ = [
     "TupleExpr",
     "BytesLitExpr",
     "LitExpr",
+    "StateTransitionExpr",
     "IdentExpr",
 ]

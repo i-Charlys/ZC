@@ -26,6 +26,7 @@ from zclang.ast import (
     ChanType,
     ClosureExpr,
     ClosureParam,
+    ColumnRef,
     ComptimeBlockExpr,
     ComptimeIfExpr,
     ComptimeIfTop,
@@ -47,6 +48,7 @@ from zclang.ast import (
     FlagsDef,
     FnDef,
     FnType,
+    ForEachStmt,
     ForStmt,
     GenericParam,
     IdentBind,
@@ -54,6 +56,7 @@ from zclang.ast import (
     IfExpr,
     ImplBlock,
     ImportDecl,
+    IncrementalViewDef,
     IndexExpr,
     LetBind,
     LetStmt,
@@ -71,6 +74,8 @@ from zclang.ast import (
     Param,
     PathExpr,
     Pattern,
+    PhaseDef,
+    PhaseTransition,
     PrimType,
     Program,
     PtrType,
@@ -83,10 +88,15 @@ from zclang.ast import (
     ReturnStmt,
     SizeofExpr,
     SliceType,
+    StateTransitionExpr,
     Stmt,
     StructDef,
     StructLitExpr,
     SubSliceExpr,
+    TableColumnDef,
+    TableDef,
+    TableRef,
+    TableStateDef,
     TernaryExpr,
     TopItem,
     TryExpr,
@@ -485,9 +495,22 @@ class Parser:
                 return self._parse_contract_decl(attrs, is_pub=True, start_span_override=pub_tok.span)
             if ntok.kind == TokenKind.IDENT and ntok.lexeme == "opaque":
                 return self._parse_opaque_def(attrs, is_pub=True, start_span_override=pub_tok.span)
+            if ntok.kind == TokenKind.IDENT and ntok.lexeme == "table":
+                return self._parse_table_def(attrs, is_pub=True, start_span_override=pub_tok.span)
+            if (
+                ntok.kind == TokenKind.IDENT
+                and ntok.lexeme == "incremental"
+                and self._peek(1).kind == TokenKind.IDENT
+                and self._peek(1).lexeme == "view"
+            ):
+                return self._parse_incremental_view_def(
+                    attrs, is_pub=True, start_span_override=pub_tok.span
+                )
+            if ntok.kind == TokenKind.IDENT and ntok.lexeme == "phase":
+                return self._parse_phase_def(attrs, is_pub=True, start_span_override=pub_tok.span)
             raise ZcError.single(
                 code="E1005",
-                message=f"expected `fn`, `extern`, `packed struct`, `struct`, `enum`, `flags`, `const`, `contract`, or `opaque` after `pub`, found `{ntok.lexeme or ntok.kind.value}`",
+                message=f"expected `fn`, `extern`, `packed struct`, `struct`, `enum`, `flags`, `const`, `contract`, `opaque`, `table`, `incremental view`, or `phase` after `pub`, found `{ntok.lexeme or ntok.kind.value}`",
                 span=ntok.span,
             )
         if tok.kind == TokenKind.KW_ENUM:
@@ -555,11 +578,22 @@ class Parser:
             return self._parse_contract_decl(attrs)
         if tok.kind == TokenKind.IDENT and tok.lexeme == "opaque":
             return self._parse_opaque_def(attrs)
+        if tok.kind == TokenKind.IDENT and tok.lexeme == "table":
+            return self._parse_table_def(attrs)
+        if (
+            tok.kind == TokenKind.IDENT
+            and tok.lexeme == "incremental"
+            and self._peek(1).kind == TokenKind.IDENT
+            and self._peek(1).lexeme == "view"
+        ):
+            return self._parse_incremental_view_def(attrs)
+        if tok.kind == TokenKind.IDENT and tok.lexeme == "phase":
+            return self._parse_phase_def(attrs)
         if tok.kind == TokenKind.KW_FN:
             return self._parse_fn_def(attrs)
         raise ZcError.single(
             code="E1005",
-            message=f"expected top-level item (`import`, `cimport`, `csource`, `link`, `comptime`, `enum`, `flags`, `struct`, `packed struct`, `extern struct`, `const`, `contract`, `impl`, `opaque`, `extern`, `pub`, or `fn`), found `{tok.lexeme or tok.kind.value}`",
+            message=f"expected top-level item (`import`, `cimport`, `csource`, `link`, `comptime`, `enum`, `flags`, `struct`, `packed struct`, `extern struct`, `const`, `contract`, `impl`, `opaque`, `table`, `incremental view`, `phase`, `extern`, `pub`, or `fn`), found `{tok.lexeme or tok.kind.value}`",
             span=tok.span,
         )
 
@@ -742,6 +776,607 @@ class Parser:
             name=name_tok.lexeme,
             span=start_span.merge(end_span),
             is_pub=is_pub,
+        )
+
+    # ------------------------------------------------------------------
+    # ZC 2.0: Relational Tables, DBSP Incremental Views & Effect Phases
+    # ------------------------------------------------------------------
+
+    def _parse_table_def(
+        self,
+        attrs: Tuple[Attr, ...],
+        *,
+        is_pub: bool = False,
+        start_span_override: Optional[SourceSpan] = None,
+    ) -> TableDef:
+        kw = self._advance()  # contextual `table`
+        start_span = attrs[0].span if attrs else (start_span_override or kw.span)
+        name_tok = self._expect_ident_like("expected table name after `table`")
+        capacity: Optional[Expr] = None
+        if self._at(TokenKind.LBRACKET):
+            self._advance()  # '['
+            cap_tok = self._expect_ident_like("expected `cap` inside table capacity clause `[cap N]`")
+            if cap_tok.lexeme != "cap":
+                raise ZcError.single(
+                    code="E1005",
+                    message=f"expected `cap` inside table capacity clause `[cap N]`, found `{cap_tok.lexeme}`",
+                    span=cap_tok.span,
+                )
+            if self._at(TokenKind.EQ):
+                self._advance()
+            self._paren_depth += 1
+            try:
+                capacity = self._parse_expr_with_struct_lit(False)
+            finally:
+                self._paren_depth -= 1
+            self._expect(TokenKind.RBRACKET, "expected `]` to close table capacity clause `[cap N]`")
+        elif self._at(TokenKind.LPAREN):
+            self._advance()  # '('
+            cap_tok = self._expect_ident_like("expected `cap` inside table capacity clause `(cap = N)`")
+            if cap_tok.lexeme != "cap":
+                raise ZcError.single(
+                    code="E1005",
+                    message=f"expected `cap` inside table capacity clause `(cap = N)`, found `{cap_tok.lexeme}`",
+                    span=cap_tok.span,
+                )
+            if self._at(TokenKind.EQ):
+                self._advance()
+            self._paren_depth += 1
+            try:
+                capacity = self._parse_expr_with_struct_lit(False)
+            finally:
+                self._paren_depth -= 1
+            self._expect(TokenKind.RPAREN, "expected `)` to close table capacity clause `(cap = N)`")
+        elif self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "cap":
+            self._advance()  # contextual `cap`
+            if self._at(TokenKind.EQ):
+                self._advance()
+            capacity = self._parse_expr_with_struct_lit(False)
+
+        self._expect(TokenKind.LBRACE, f"expected `{{` to open table `{name_tok.lexeme}`")
+        states: List[TableStateDef] = []
+        flat_columns: List[TableColumnDef] = []
+        while not self._at(TokenKind.RBRACE) and not self._at(TokenKind.EOF):
+            item_attrs = self._parse_attrs()
+            if (
+                self._cur().kind == TokenKind.IDENT
+                and self._cur().lexeme == "state"
+                and self._peek(1).kind != TokenKind.COLON
+            ):
+                if flat_columns:
+                    raise ZcError.single(
+                        code="E1005",
+                        message=f"table `{name_tok.lexeme}` cannot mix `state` partitions and top-level columns",
+                        span=self._cur().span,
+                    )
+                states.append(self._parse_table_state_def(item_attrs))
+                if self._at(TokenKind.COMMA):
+                    self._advance()
+            else:
+                if states:
+                    raise ZcError.single(
+                        code="E1005",
+                        message=f"table `{name_tok.lexeme}` cannot mix `state` partitions and top-level columns",
+                        span=self._cur().span,
+                    )
+                flat_columns.append(self._parse_table_column_def(item_attrs))
+                if self._at(TokenKind.COMMA):
+                    self._advance()
+                elif self._newline_before_cur() or self._at(TokenKind.RBRACE):
+                    continue
+                else:
+                    break
+
+        if not states and not flat_columns:
+            raise ZcError.single(
+                code="E1005",
+                message=f"table `{name_tok.lexeme}` must declare at least one `state` partition or column",
+                span=name_tok.span,
+            )
+        end_tok = self._expect(TokenKind.RBRACE, f"expected `}}` to close table `{name_tok.lexeme}`")
+        return TableDef(
+            attrs=attrs,
+            name=name_tok.lexeme,
+            states=tuple(states),
+            columns=tuple(flat_columns),
+            span=start_span.merge(end_tok.span),
+            is_pub=is_pub,
+            capacity=capacity,
+        )
+
+    def _parse_table_state_def(self, attrs: Tuple[Attr, ...]) -> TableStateDef:
+        kw = self._advance()  # contextual `state`
+        start_span = attrs[0].span if attrs else kw.span
+        name_tok = self._expect_ident_like("expected state partition name after `state`")
+        invariants: List[Expr] = []
+        while (
+            self._cur().kind == TokenKind.IDENT
+            and self._cur().lexeme == "invariant"
+            and self._peek(1).kind == TokenKind.LPAREN
+        ):
+            self._advance()  # 'invariant'
+            self._advance()  # '('
+            self._paren_depth += 1
+            try:
+                inv_expr = self._parse_expr()
+            finally:
+                self._paren_depth -= 1
+            self._expect(TokenKind.RPAREN, "expected `)` after state `invariant(...)` expression")
+            invariants.append(inv_expr)
+        self._expect(TokenKind.LBRACE, f"expected `{{` to open state `{name_tok.lexeme}`")
+        columns: List[TableColumnDef] = []
+        while not self._at(TokenKind.RBRACE) and not self._at(TokenKind.EOF):
+            col_attrs = self._parse_attrs()
+            if (
+                not col_attrs
+                and self._cur().kind == TokenKind.IDENT
+                and self._cur().lexeme == "invariant"
+                and self._peek(1).kind == TokenKind.LPAREN
+            ):
+                self._advance()  # 'invariant'
+                self._advance()  # '('
+                self._paren_depth += 1
+                try:
+                    inv_expr = self._parse_expr()
+                finally:
+                    self._paren_depth -= 1
+                self._expect(TokenKind.RPAREN, "expected `)` after state `invariant(...)` expression")
+                invariants.append(inv_expr)
+            else:
+                columns.append(self._parse_table_column_def(col_attrs))
+            if self._at(TokenKind.COMMA):
+                self._advance()
+            elif self._newline_before_cur() or self._at(TokenKind.RBRACE):
+                continue
+            else:
+                break
+        end_tok = self._expect(
+            TokenKind.RBRACE, f"expected `}}` or `,` after column in state `{name_tok.lexeme}`"
+        )
+        return TableStateDef(
+            name=name_tok.lexeme,
+            columns=tuple(columns),
+            span=start_span.merge(end_tok.span),
+            attrs=attrs,
+            invariants=tuple(invariants),
+        )
+
+    def _parse_table_column_def(self, leading_attrs: Tuple[Attr, ...]) -> TableColumnDef:
+        is_pub = False
+        start_span: Optional[SourceSpan] = leading_attrs[0].span if leading_attrs else None
+        if self._at(TokenKind.KW_PUB):
+            pub_tok = self._advance()
+            is_pub = True
+            if start_span is None:
+                start_span = pub_tok.span
+        col_name = self._expect_ident_like("expected table column name")
+        if start_span is None:
+            start_span = col_name.span
+        self._expect(TokenKind.COLON, f"expected `:` after table column `{col_name.lexeme}`")
+        col_ty = self._parse_type()
+        end_span = col_ty.span
+        col_attrs: List[Attr] = list(leading_attrs)
+        col_invariants: List[Expr] = []
+        while True:
+            if self._at(TokenKind.AT):
+                at_tok = self._advance()
+                ann_name = self._expect_ident_like("expected annotation name after `@`")
+                ann_args: List[AttrArg] = []
+                ann_end = ann_name.span
+                if self._at(TokenKind.LPAREN):
+                    self._advance()
+                    while not self._at(TokenKind.RPAREN) and not self._at(TokenKind.EOF):
+                        ann_args.append(self._parse_attr_arg())
+                        if self._at(TokenKind.COMMA):
+                            self._advance()
+                        else:
+                            break
+                    rp = self._expect(
+                        TokenKind.RPAREN, "expected `)` or `,` in `@` column annotation"
+                    )
+                    ann_end = rp.span
+                col_attrs.append(
+                    Attr(
+                        name=ann_name.lexeme,
+                        args=tuple(ann_args),
+                        span=at_tok.span.merge(ann_end),
+                    )
+                )
+                end_span = ann_end
+            elif (
+                not self._newline_before_cur()
+                and self._cur().kind == TokenKind.IDENT
+                and self._cur().lexeme == "invariant"
+                and self._peek(1).kind == TokenKind.LPAREN
+            ):
+                self._advance()  # 'invariant'
+                self._advance()  # '('
+                self._paren_depth += 1
+                try:
+                    inv_expr = self._parse_expr()
+                finally:
+                    self._paren_depth -= 1
+                rp = self._expect(
+                    TokenKind.RPAREN, "expected `)` after column `invariant(...)` expression"
+                )
+                col_invariants.append(inv_expr)
+                end_span = rp.span
+            else:
+                break
+        return TableColumnDef(
+            name=col_name.lexeme,
+            type_expr=col_ty,
+            span=start_span.merge(end_span),
+            is_pub=is_pub,
+            attrs=tuple(col_attrs),
+            invariants=tuple(col_invariants),
+        )
+
+    def _parse_table_ref(self, context: str) -> TableRef:
+        tbl_tok = self._expect_ident_like(f"expected table name in {context}")
+        state_name: Optional[str] = None
+        end_span = tbl_tok.span
+        if self._at(TokenKind.DOT):
+            self._advance()
+            st_tok = self._expect_ident_like(
+                f"expected state name after `{tbl_tok.lexeme}.` in {context}"
+            )
+            state_name = st_tok.lexeme
+            end_span = st_tok.span
+        return TableRef(
+            table=tbl_tok.lexeme,
+            state=state_name,
+            span=tbl_tok.span.merge(end_span),
+        )
+
+    def _parse_incremental_view_def(
+        self,
+        attrs: Tuple[Attr, ...],
+        *,
+        is_pub: bool = False,
+        start_span_override: Optional[SourceSpan] = None,
+    ) -> IncrementalViewDef:
+        inc_kw = self._advance()  # contextual `incremental`
+        self._advance()  # contextual `view`
+        start_span = attrs[0].span if attrs else (start_span_override or inc_kw.span)
+        name_tok = self._expect_ident_like("expected view name after `incremental view`")
+        if self._at(TokenKind.COLON_EQ):
+            self._advance()
+        else:
+            raise ZcError.single(
+                code="E1005",
+                message=f"expected `:=` after `incremental view {name_tok.lexeme}`, found `{self._cur().lexeme or self._cur().kind.value}`",
+                span=self._cur().span,
+            )
+
+        source_alias: Optional[str] = None
+        join_source: Optional[TableRef] = None
+        join_alias: Optional[str] = None
+        on_expr: Optional[Expr] = None
+        fixpoint_op: Optional[str] = None
+        via_source: Optional[TableRef] = None
+
+        head = self._cur()
+        if head.kind == TokenKind.IDENT and head.lexeme == "from":
+            self._advance()  # contextual `from`
+            if self._is_ident_like(self._cur()) and self._peek(1).kind == TokenKind.KW_IN:
+                source_alias = self._advance().lexeme
+                self._advance()  # `in`
+            source = self._parse_table_ref("`incremental view` `from` clause")
+            query_kind = "from"
+            end_span = source.span
+        elif head.kind == TokenKind.IDENT and head.lexeme == "join":
+            self._advance()  # contextual `join`
+            la_tok = self._expect_ident_like(
+                "expected left row alias after `join` (e.g. `join a in Units.Alive, b in Towers.Alive`)"
+            )
+            self._expect(TokenKind.KW_IN, f"expected `in` after join alias `{la_tok.lexeme}`")
+            source = self._parse_table_ref("left relation of `join`")
+            self._expect(TokenKind.COMMA, "expected `,` between left and right `join` relations")
+            ra_tok = self._expect_ident_like("expected right row alias after `,` in `join`")
+            self._expect(TokenKind.KW_IN, f"expected `in` after join alias `{ra_tok.lexeme}`")
+            join_source = self._parse_table_ref("right relation of `join`")
+            if not (self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "on"):
+                raise ZcError.single(
+                    code="E1005",
+                    message=f"expected `on <expr>` join predicate after `join`, found `{self._cur().lexeme or self._cur().kind.value}`",
+                    span=self._cur().span,
+                )
+            self._advance()  # contextual `on`
+            on_expr = self._parse_expr_with_struct_lit(False)
+            source_alias = la_tok.lexeme
+            join_alias = ra_tok.lexeme
+            query_kind = "join"
+            end_span = on_expr.span
+        elif head.kind == TokenKind.IDENT and head.lexeme == "fixpoint":
+            self._advance()  # contextual `fixpoint`
+            fixpoint_op = "reach"
+            if self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "reach":
+                self._advance()
+            if not (self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "from"):
+                raise ZcError.single(
+                    code="E1005",
+                    message=f"expected `from <SeedTable>` in `fixpoint reach` view, found `{self._cur().lexeme or self._cur().kind.value}`",
+                    span=self._cur().span,
+                )
+            self._advance()  # contextual `from`
+            source = self._parse_table_ref("`fixpoint` `from` seed relation")
+            if not (self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "via"):
+                raise ZcError.single(
+                    code="E1005",
+                    message=f"expected `via <EdgeTable>` in `fixpoint reach` view, found `{self._cur().lexeme or self._cur().kind.value}`",
+                    span=self._cur().span,
+                )
+            self._advance()  # contextual `via`
+            via_source = self._parse_table_ref("`fixpoint` `via` edge relation")
+            query_kind = "fixpoint"
+            end_span = via_source.span
+        else:
+            raise ZcError.single(
+                code="E1005",
+                message=f"expected `from`, `join`, or `fixpoint` in `incremental view {name_tok.lexeme}`, found `{head.lexeme or head.kind.value}`",
+                span=head.span,
+            )
+
+        where_expr: Optional[Expr] = None
+        group_by_expr: Optional[Expr] = None
+        select_expr: Optional[Expr] = None
+        agg_op: Optional[str] = None
+        agg_expr: Optional[Expr] = None
+
+        while not self._at(TokenKind.EOF):
+            ct = self._cur()
+            if ct.kind == TokenKind.IDENT and ct.lexeme == "where":
+                if where_expr is not None:
+                    raise ZcError.single(
+                        code="E1005",
+                        message="duplicate `where` clause in `incremental view`",
+                        span=ct.span,
+                    )
+                self._advance()
+                where_expr = self._parse_expr_with_struct_lit(False)
+                end_span = where_expr.span
+            elif ct.kind == TokenKind.IDENT and ct.lexeme == "group_by":
+                if group_by_expr is not None:
+                    raise ZcError.single(
+                        code="E1005",
+                        message="duplicate `group_by` clause in `incremental view`",
+                        span=ct.span,
+                    )
+                self._advance()
+                group_by_expr = self._parse_expr_with_struct_lit(False)
+                end_span = group_by_expr.span
+            elif ct.kind == TokenKind.IDENT and ct.lexeme in ("select", "map"):
+                if select_expr is not None:
+                    raise ZcError.single(
+                        code="E1005",
+                        message=f"duplicate `{ct.lexeme}` clause in `incremental view`",
+                        span=ct.span,
+                    )
+                self._advance()
+                select_expr = self._parse_expr_with_struct_lit(False)
+                end_span = select_expr.span
+            elif (
+                ct.kind == TokenKind.IDENT
+                and ct.lexeme in ("sum", "count", "min", "max")
+                and self._peek(1).kind == TokenKind.LPAREN
+            ):
+                if agg_op is not None:
+                    raise ZcError.single(
+                        code="E1005",
+                        message="duplicate aggregate operator in `incremental view`",
+                        span=ct.span,
+                    )
+                agg_op = self._advance().lexeme
+                self._advance()  # '('
+                self._paren_depth += 1
+                try:
+                    if agg_op == "count" and self._at(TokenKind.RPAREN):
+                        agg_expr = None
+                    else:
+                        agg_expr = self._parse_expr_with_struct_lit(True)
+                finally:
+                    self._paren_depth -= 1
+                rp = self._expect(
+                    TokenKind.RPAREN, f"expected `)` after `{agg_op}(...)` aggregate"
+                )
+                end_span = rp.span
+            else:
+                break
+
+        if self._at(TokenKind.SEMI):
+            end_span = self._advance().span
+
+        return IncrementalViewDef(
+            attrs=attrs,
+            name=name_tok.lexeme,
+            query_kind=query_kind,
+            source=source,
+            span=start_span.merge(end_span),
+            is_pub=is_pub,
+            source_alias=source_alias,
+            join_source=join_source,
+            join_alias=join_alias,
+            on_expr=on_expr,
+            fixpoint_op=fixpoint_op,
+            via_source=via_source,
+            where_expr=where_expr,
+            group_by_expr=group_by_expr,
+            select_expr=select_expr,
+            agg_op=agg_op,
+            agg_expr=agg_expr,
+        )
+
+    def _parse_column_ref(self) -> ColumnRef:
+        t_tok = self._expect_ident_like("expected table name in `phase` column footprint")
+        if not self._at(TokenKind.DOT):
+            return ColumnRef(table=t_tok.lexeme, state=None, column=None, span=t_tok.span)
+        self._advance()  # '.'
+        if self._at(TokenKind.STAR):
+            star = self._advance()
+            return ColumnRef(
+                table=t_tok.lexeme,
+                state=None,
+                column="*",
+                span=t_tok.span.merge(star.span),
+            )
+        second_tok = self._expect_ident_like(
+            f"expected state or column name after `{t_tok.lexeme}.`"
+        )
+        if not self._at(TokenKind.DOT):
+            return ColumnRef(
+                table=t_tok.lexeme,
+                state=None,
+                column=second_tok.lexeme,
+                span=t_tok.span.merge(second_tok.span),
+            )
+        self._advance()  # '.'
+        if self._at(TokenKind.STAR):
+            star = self._advance()
+            return ColumnRef(
+                table=t_tok.lexeme,
+                state=second_tok.lexeme,
+                column="*",
+                span=t_tok.span.merge(star.span),
+            )
+        col_tok = self._expect_ident_like(
+            f"expected column name after `{t_tok.lexeme}.{second_tok.lexeme}.`"
+        )
+        return ColumnRef(
+            table=t_tok.lexeme,
+            state=second_tok.lexeme,
+            column=col_tok.lexeme,
+            span=t_tok.span.merge(col_tok.span),
+        )
+
+    def _parse_phase_def(
+        self,
+        attrs: Tuple[Attr, ...],
+        *,
+        is_pub: bool = False,
+        start_span_override: Optional[SourceSpan] = None,
+    ) -> PhaseDef:
+        kw = self._advance()  # contextual `phase`
+        start_span = attrs[0].span if attrs else (start_span_override or kw.span)
+        name_tok = self._expect_ident_like("expected phase name after `phase`")
+        params: Tuple[Param, ...] = ()
+        if self._at(TokenKind.LPAREN):
+            self._advance()
+            params = self._parse_param_list()
+            self._expect(
+                TokenKind.RPAREN, f"expected `)` after `phase {name_tok.lexeme}` parameters"
+            )
+
+        reads: List[ColumnRef] = []
+        writes: List[ColumnRef] = []
+        transitions: List[PhaseTransition] = []
+        exec_space = "auto"
+        seen_on = False
+
+        while not self._at(TokenKind.LBRACE) and not self._at(TokenKind.EOF):
+            ct = self._cur()
+            if (
+                ct.kind == TokenKind.IDENT
+                and ct.lexeme in ("reads", "writes")
+                and self._peek(1).kind == TokenKind.LPAREN
+            ):
+                clause_kind = self._advance().lexeme
+                self._advance()  # '('
+                target_list = reads if clause_kind == "reads" else writes
+                while not self._at(TokenKind.RPAREN) and not self._at(TokenKind.EOF):
+                    target_list.append(self._parse_column_ref())
+                    if self._at(TokenKind.COMMA):
+                        self._advance()
+                    else:
+                        break
+                self._expect(
+                    TokenKind.RPAREN,
+                    f"expected `)` or `,` inside `phase` `{clause_kind}(...)` clause",
+                )
+            elif (
+                ct.kind == TokenKind.IDENT
+                and ct.lexeme == "transitions"
+                and self._peek(1).kind == TokenKind.LPAREN
+            ):
+                self._advance()  # 'transitions'
+                self._advance()  # '('
+                while not self._at(TokenKind.RPAREN) and not self._at(TokenKind.EOF):
+                    tbl_tok = self._expect_ident_like(
+                        "expected table name in `transitions(...)` (e.g. `Entities: Alive -> Dead`)"
+                    )
+                    self._expect(
+                        TokenKind.COLON,
+                        f"expected `:` after table `{tbl_tok.lexeme}` in `transitions(...)`",
+                    )
+                    from_tok = self._expect_ident_like(
+                        "expected source state name after `:` in `transitions(...)`"
+                    )
+                    self._expect(
+                        TokenKind.ARROW,
+                        f"expected `->` after source state `{from_tok.lexeme}` in `transitions(...)`",
+                    )
+                    to_tok = self._expect_ident_like(
+                        "expected target state name after `->` in `transitions(...)`"
+                    )
+                    transitions.append(
+                        PhaseTransition(
+                            table=tbl_tok.lexeme,
+                            from_state=from_tok.lexeme,
+                            to_state=to_tok.lexeme,
+                            span=tbl_tok.span.merge(to_tok.span),
+                        )
+                    )
+                    if self._at(TokenKind.COMMA):
+                        self._advance()
+                    else:
+                        break
+                self._expect(
+                    TokenKind.RPAREN, "expected `)` or `,` inside `phase` `transitions(...)` clause"
+                )
+            elif ct.kind == TokenKind.IDENT and ct.lexeme == "on":
+                if seen_on:
+                    raise ZcError.single(
+                        code="E1005",
+                        message=f"duplicate `on <exec_space>` clause on `phase {name_tok.lexeme}`",
+                        span=ct.span,
+                    )
+                seen_on = True
+                self._advance()  # contextual `on`
+                sp_tok = self._expect_ident_like(
+                    "expected execution space (`cpu`, `numa`, `steal`, `gpu`, `gpus`, `all`, or `auto`) after `on`"
+                )
+                if sp_tok.lexeme not in ("cpu", "numa", "steal", "gpu", "gpus", "all", "auto"):
+                    raise ZcError.single(
+                        code="E1005",
+                        message=(
+                            f"unknown `phase` execution space `{sp_tok.lexeme}` "
+                            "(expected `cpu`, `numa`, `steal`, `gpu`, `gpus`, `all`, or `auto`)"
+                        ),
+                        span=sp_tok.span,
+                    )
+                exec_space = sp_tok.lexeme
+            else:
+                raise ZcError.single(
+                    code="E1005",
+                    message=(
+                        f"expected `reads(...)`, `writes(...)`, `transitions(...)`, `on <space>`, or `{{` "
+                        f"in `phase {name_tok.lexeme}`, found `{ct.lexeme or ct.kind.value}`"
+                    ),
+                    span=ct.span,
+                )
+
+        body = self._parse_block()
+        return PhaseDef(
+            attrs=attrs,
+            name=name_tok.lexeme,
+            params=params,
+            reads=tuple(reads),
+            writes=tuple(writes),
+            transitions=tuple(transitions),
+            body=body,
+            span=start_span.merge(body.span),
+            is_pub=is_pub,
+            exec_space=exec_space,
         )
 
     def _parse_flags_def(
@@ -2143,31 +2778,49 @@ class Parser:
         label: Optional[str] = None,
         start_span_override: Optional[SourceSpan] = None,
         attrs: Tuple[Attr, ...] = (),
-    ) -> ForStmt:
+    ) -> Union[ForStmt, ForEachStmt]:
         kw = self._expect(TokenKind.KW_FOR)
         start_span = attrs[0].span if attrs else (start_span_override or kw.span)
         var_tok = self._expect_ident_like("expected loop variable after `for`")
         self._expect(TokenKind.KW_IN, "expected `in` after `for` loop variable")
         range_expr = self._parse_expr_with_struct_lit(False)
-        if not isinstance(range_expr, RangeExpr):
-            raise ZcError.single(
-                code="E1005",
-                message="expected `..` or `..=` in `for` range",
-                span=self._cur().span,
+        if isinstance(range_expr, RangeExpr):
+            invariants, decreases = self._parse_loop_contracts()
+            body = self._parse_block()
+            return ForStmt(
+                var=var_tok.lexeme,
+                start=range_expr.start,
+                end=range_expr.end,
+                body=body,
+                span=start_span.merge(body.span),
+                label=label,
+                inclusive=range_expr.inclusive,
+                attrs=attrs,
+                invariants=invariants,
+                decreases=decreases,
             )
-        invariants, decreases = self._parse_loop_contracts()
-        body = self._parse_block()
-        return ForStmt(
-            var=var_tok.lexeme,
-            start=range_expr.start,
-            end=range_expr.end,
-            body=body,
-            span=start_span.merge(body.span),
-            label=label,
-            inclusive=range_expr.inclusive,
-            attrs=attrs,
-            invariants=invariants,
-            decreases=decreases,
+        if isinstance(range_expr, (IdentExpr, FieldExpr)):
+            invariants, decreases = self._parse_loop_contracts()
+            if decreases is not None:
+                raise ZcError.single(
+                    code="E1005",
+                    message="`decreases(...)` is not supported on table/state `for` iteration",
+                    span=decreases.span,
+                )
+            body = self._parse_block()
+            return ForEachStmt(
+                var=var_tok.lexeme,
+                iterable=range_expr,
+                body=body,
+                span=start_span.merge(body.span),
+                label=label,
+                attrs=attrs,
+                invariants=invariants,
+            )
+        raise ZcError.single(
+            code="E1005",
+            message="expected `..` or `..=` in `for` range, or table/state iterable (e.g. `Entities.Alive`)",
+            span=self._cur().span,
         )
 
     def _par_after_clause_offset(self) -> Optional[int]:
@@ -3397,7 +4050,23 @@ class Parser:
     def _parse_arg_list(self) -> Tuple[Expr, ...]:
         args: List[Expr] = []
         while not self._at(TokenKind.RPAREN):
-            args.append(self._parse_expr())
+            if (
+                self._is_ident_like(self._cur())
+                and self._peek(1).kind == TokenKind.ARROW
+                and self._is_ident_like(self._peek(2))
+            ):
+                from_tok = self._advance()
+                self._advance()  # '->'
+                to_tok = self._advance()
+                args.append(
+                    StateTransitionExpr(
+                        from_state=from_tok.lexeme,
+                        to_state=to_tok.lexeme,
+                        span=from_tok.span.merge(to_tok.span),
+                    )
+                )
+            else:
+                args.append(self._parse_expr())
             if self._at(TokenKind.COMMA):
                 self._advance()
             else:

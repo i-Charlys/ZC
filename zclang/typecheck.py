@@ -22,6 +22,7 @@ from zclang.ast import (
     ChainedCmpExpr,
     ChanNewExpr,
     ClosureExpr,
+    ColumnRef,
     CondInit,
     ConstDef,
     ContinueStmt,
@@ -36,10 +37,12 @@ from zclang.ast import (
     FlagMember,
     FlagsDef,
     FnDef,
+    ForEachStmt,
     ForStmt,
     IdentBind,
     IdentExpr,
     IfExpr,
+    IncrementalViewDef,
     IndexExpr,
     LetBind,
     LetStmt,
@@ -53,6 +56,8 @@ from zclang.ast import (
     Param,
     PathExpr,
     Pattern,
+    PhaseDef,
+    PhaseTransition,
     Program,
     RangeExpr,
     RangePat,
@@ -62,10 +67,15 @@ from zclang.ast import (
     ParallelExpr,
     ReturnStmt,
     SizeofExpr,
+    StateTransitionExpr,
     Stmt,
     StructDef,
     StructLitExpr,
     SubSliceExpr,
+    TableColumnDef,
+    TableDef,
+    TableRef,
+    TableStateDef,
     TernaryExpr,
     TryExpr,
     TupleBind,
@@ -131,27 +141,43 @@ from zclang.typesys import (
     FlagsTy,
     FnTy,
     FnTypeInfo,
+    ForEachInfo,
     GpuLoopMeta,
+    IncrementalViewInfo,
     Mult,
     OpaqueDefInfo,
     OpaqueTy,
     OptionTy,
     ParamInfo,
+    PhaseInfo,
+    PhaseRefTy,
     PrimTy,
     PtrTy,
     RangeTy,
     ResultTy,
+    RowHandleTy,
+    RowViewTy,
+    RunPhasesInfo,
     SOA_ALLOWED_FIELD_TYPES,
     SliceTy,
+    StateTransitionTy,
     StructDefInfo,
     StructFieldInfo,
     StructTy,
+    TableApplyInfo,
+    TableColumnInfo,
+    TableDefInfo,
+    TablePatchTy,
+    TableRefTy,
+    TableSnapshotTy,
+    TableStateInfo,
     TupleTy,
     Type,
     TypeCheckResult,
     TypedProgram,
     VarArrayTy,
     VarPatCtorInfo,
+    ViewRefTy,
     WireStructInfo,
     c_align_of,
     c_size_estimate,
@@ -841,6 +867,13 @@ class TypeChecker:
         self.block_has_yields: Set[int] = set()
         self.wire_structs: Dict[str, WireStructInfo] = {}
         self.gpu_loops: Dict[int, GpuLoopMeta] = {}
+        self.tables: Dict[str, TableDefInfo] = {}
+        self.incremental_views: Dict[str, IncrementalViewInfo] = {}
+        self.phases: Dict[str, PhaseInfo] = {}
+        self.for_each_info: Dict[int, ForEachInfo] = {}
+        self.run_phases_calls: Dict[int, RunPhasesInfo] = {}
+        self.table_apply_calls: Dict[int, TableApplyInfo] = {}
+        self.table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = {}
         self.warnings: List[Diagnostic] = []
         self.errors: ErrorCollector = ErrorCollector(max_errors=50)
 
@@ -860,6 +893,11 @@ class TypeChecker:
         self._cf_escaped_targets: Set[Optional[int]] = set()
         self._expected_hint_ty: Optional[Type] = None
         self._branch_guards: _BranchGuardState = _BranchGuardState()
+        self._active_phase: Optional[PhaseInfo] = None
+        self._active_phase_reads: Set[Tuple[str, str, str]] = set()
+        self._active_phase_writes: Set[Tuple[str, str, str]] = set()
+        self._active_phase_transitions: Set[Tuple[str, str, str]] = set()
+        self._row_field_guards: List[Expr] = []
 
     def _resolve_te(
         self, texpr: TypeExpr, *, allow_void: bool = False, allow_ref: bool = False
@@ -1269,6 +1307,11 @@ class TypeChecker:
                     self._check_fn_def(item)
                 except ZcError as exc:
                     self.errors.extend(exc.diagnostics)
+            elif isinstance(item, PhaseDef):
+                try:
+                    self._check_phase_def(item)
+                except ZcError as exc:
+                    self.errors.extend(exc.diagnostics)
 
         self.errors.raise_if_errors()
 
@@ -1299,6 +1342,13 @@ class TypeChecker:
             block_has_yields=self.block_has_yields,
             wire_structs=self.wire_structs,
             gpu_loops=self.gpu_loops,
+            tables=self.tables,
+            incremental_views=self.incremental_views,
+            phases=self.phases,
+            for_each_info=self.for_each_info,
+            run_phases_calls=self.run_phases_calls,
+            table_apply_calls=self.table_apply_calls,
+            table_move_state_calls=self.table_move_state_calls,
         )
         return TypeCheckResult(typed_program=typed, warnings=tuple(self.warnings))
 
@@ -2090,6 +2140,9 @@ class TypeChecker:
                     ast_node=item,
                     is_pub=item.is_pub,
                 )
+
+        # Pass 1f: ZC 2.0 `table`, `incremental view`, and `phase` declarations
+        self._collect_zc20_items()
 
     def _eval_flag_expr(
         self,
@@ -2994,6 +3047,13 @@ class TypeChecker:
             return
 
         if isinstance(stmt, AssignStmt):
+            # ZC 2.0: direct row-view column assignment `e.col = val` / `e.col += val`
+            if isinstance(stmt.target, FieldExpr):
+                base_ty = self._try_synth_row_view_target(stmt.target.target)
+                if isinstance(base_ty, RowViewTy):
+                    self._check_row_col_assign(stmt, stmt.target, base_ty)
+                    return
+
             # Simple assignment `x = rhs` to a bare variable initializes `x` without reading `x` first!
             if isinstance(stmt.target, IdentExpr) and stmt.op is None:
                 binding = self._lookup(stmt.target.name)
@@ -3132,6 +3192,10 @@ class TypeChecker:
                     self._branch_guards.invalidate_var(vid)
                 self._loop_labels.pop()
                 self._pop_scope()
+            return
+
+        if isinstance(stmt, ForEachStmt):
+            self._check_for_each_stmt(stmt)
             return
 
         if isinstance(stmt, ForStmt):
@@ -4367,6 +4431,11 @@ class TypeChecker:
         if isinstance(expr, BytesLitExpr):
             return self._record_expr(expr, SliceTy(U8_TY, is_mut=False))
 
+        if isinstance(expr, StateTransitionExpr):
+            return self._record_expr(
+                expr, StateTransitionTy(from_state=expr.from_state, to_state=expr.to_state)
+            )
+
         if isinstance(expr, IdentExpr):
             b = self._lookup(expr.name)
             if b is not None:
@@ -4415,6 +4484,12 @@ class TypeChecker:
                     finfo.ast_node.span.file, finfo.is_pub, "function", finfo.name, expr.span
                 )
                 return self._record_expr(expr, finfo.fn_type)
+            if expr.name in self.tables:
+                return self._record_expr(expr, TableRefTy(expr.name, None, is_instance=False))
+            if expr.name in self.incremental_views:
+                return self._record_expr(expr, ViewRefTy(expr.name))
+            if expr.name in self.phases:
+                return self._record_expr(expr, PhaseRefTy(expr.name))
             self._raise_unknown_symbol(
                 expr.name,
                 expr.span,
@@ -4693,6 +4768,48 @@ class TypeChecker:
             target_ty = self._synth_expr(expr.target)
             if is_error_type(target_ty):
                 return self._record_expr(expr, ERROR_TY)
+            if isinstance(target_ty, TableRefTy) and target_ty.state_name is None:
+                tinfo = self.tables[target_ty.table_name]
+                if expr.field in tinfo.state_map:
+                    return self._record_expr(
+                        expr,
+                        TableRefTy(
+                            target_ty.table_name,
+                            expr.field,
+                            is_instance=target_ty.is_instance,
+                        ),
+                    )
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"table `{tinfo.name}` has no state `{expr.field}`",
+                    span=expr.span,
+                    hint=f"available states: {', '.join(s.name for s in tinfo.states)}",
+                    kind="unknown_table_state",
+                    facts={
+                        "table": tinfo.name,
+                        "state": expr.field,
+                        "available_states": [s.name for s in tinfo.states],
+                    },
+                )
+            if isinstance(target_ty, RowViewTy):
+                tinfo = self.tables[target_ty.table_name]
+                sinfo = tinfo.state_map[target_ty.state_name]
+                if expr.field not in sinfo.col_map:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"table state `{tinfo.name}.{sinfo.name}` has no column `{expr.field}`",
+                        span=expr.span,
+                        hint=f"available columns: {', '.join(c.name for c in sinfo.columns)}",
+                        kind="unknown_field",
+                        facts={
+                            "table": tinfo.name,
+                            "state": sinfo.name,
+                            "column": expr.field,
+                            "available_columns": [c.name for c in sinfo.columns],
+                        },
+                    )
+                self._enforce_phase_read(tinfo.name, sinfo.name, expr.field, expr.span)
+                return self._record_expr(expr, sinfo.col_map[expr.field].ty)
             if expr.field == "len" and isinstance(target_ty, (FixedArrayTy, SliceTy, VarArrayTy)):
                 return self._record_expr(expr, I64_TY)
             if not isinstance(target_ty, StructTy):
@@ -5157,7 +5274,11 @@ class TypeChecker:
             if expr.else_branch is None:
                 self._branch_guards = before_guards.copy()
                 self._extract_branch_facts(expr.cond, True, self._branch_guards)
-                self._check_block(expr.then_block, expected=None)
+                self._row_field_guards.append(expr.cond)
+                try:
+                    self._check_block(expr.then_block, expected=None)
+                finally:
+                    self._row_field_guards.pop()
                 then_assigned = set(self._assigned)
                 then_div = self._cf_diverged
                 self._assigned = before_assigned
@@ -5678,6 +5799,30 @@ class TypeChecker:
             recv_ty = self._with_extern_arg(False, lambda: self._synth_expr(callee.target))
             if is_error_type(recv_ty):
                 return self._record_expr(expr, ERROR_TY)
+            if isinstance(recv_ty, TableRefTy):
+                return self._check_table_method_call(expr, callee, recv_ty)
+            if isinstance(recv_ty, RowViewTy):
+                if callee.field == "handle":
+                    if len(expr.args) != 0:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`{recv_ty.pretty()}.handle()` expects 0 arguments, found {len(expr.args)}",
+                            span=expr.span,
+                        )
+                    self.call_targets[id(expr)] = CallTargetInfo(
+                        kind="row_method",
+                        name="handle",
+                        enum_name=recv_ty.table_name,
+                    )
+                    return self._record_expr(expr, RowHandleTy(recv_ty.table_name))
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"row view `{recv_ty.pretty()}` has no method `{callee.field}`",
+                    span=callee.span,
+                    hint="use `.handle()` to obtain the row's generational handle or access columns directly",
+                )
+            if isinstance(recv_ty, ViewRefTy):
+                return self._check_view_method_call(expr, callee, recv_ty)
             if isinstance(recv_ty, FlagsTy):
                 if callee.field in ("has", "any"):
                     if len(expr.args) != 1:
@@ -6108,6 +6253,9 @@ class TypeChecker:
                     kind="option_some", name="Some", enum_name="Option", tag=0
                 )
                 return self._record_expr(expr, OptionTy(t))
+
+            if name == "run_phases":
+                return self._check_run_phases_call(expr)
 
             if name == "drop":
                 if len(expr.args) != 1:
@@ -9341,6 +9489,1390 @@ class TypeChecker:
                 reduce_ty=res_ty,
             )
         return self._record_expr(expr, res_ty)
+
+    # ------------------------------------------------------------------
+    # ZC 2.0 Relational State-Space, DBSP Views & Effect Phases
+    # ------------------------------------------------------------------
+
+    def _resolve_table_ref(self, tref: TableRef, context: str) -> Tuple[TableDefInfo, TableStateInfo]:
+        if tref.table not in self.tables:
+            raise ZcError.single(
+                code="E5404",
+                message=f"unknown table `{tref.table}` in {context}",
+                span=tref.span,
+                kind="unknown_table",
+                facts={"table": tref.table, "context": context},
+            )
+        tinfo = self.tables[tref.table]
+        if tref.state is None:
+            if not tinfo.is_partitioned:
+                return tinfo, tinfo.states[0]
+            raise ZcError.single(
+                code="E5404",
+                message=f"partitioned table `{tinfo.name}` requires an explicit state (e.g. `{tinfo.name}.{tinfo.states[0].name}`) in {context}",
+                span=tref.span,
+                hint=f"available states: {', '.join(s.name for s in tinfo.states)}",
+                kind="missing_table_state",
+                facts={"table": tinfo.name, "available_states": [s.name for s in tinfo.states]},
+            )
+        if tref.state not in tinfo.state_map:
+            raise ZcError.single(
+                code="E5404",
+                message=f"table `{tinfo.name}` has no state `{tref.state}` in {context}",
+                span=tref.span,
+                hint=f"available states: {', '.join(s.name for s in tinfo.states)}",
+                kind="unknown_table_state",
+                facts={
+                    "table": tinfo.name,
+                    "state": tref.state,
+                    "available_states": [s.name for s in tinfo.states],
+                },
+            )
+        return tinfo, tinfo.state_map[tref.state]
+
+    def _collect_zc20_items(self) -> None:
+        # 1. Collect `table` declarations
+        for item in self.prog.items:
+            if not isinstance(item, TableDef):
+                continue
+            if (
+                item.name in self.tables
+                or item.name in self.structs
+                or item.name in self.enums
+                or item.name in self.flags
+                or item.name in self.consts
+                or item.name in self.fns
+            ):
+                raise ZcError.single(
+                    code="E2004",
+                    message=f"duplicate top-level definition `{item.name}`",
+                    span=item.span,
+                )
+            cap = 1024
+            if item.capacity is not None:
+                cval = self._eval_const_int_expr(item.capacity)
+                if cval is None or cval <= 0:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"table `{item.name}` capacity must be a positive integer constant",
+                        span=item.capacity.span,
+                    )
+                cap = int(cval)
+
+            is_part = len(item.states) > 0
+            raw_states: List[TableStateDef] = (
+                list(item.states)
+                if is_part
+                else [TableStateDef(name="Default", columns=item.columns, span=item.span)]
+            )
+            state_infos: List[TableStateInfo] = []
+            state_map: Dict[str, TableStateInfo] = {}
+            for st_idx, sdef in enumerate(raw_states):
+                if sdef.name in state_map:
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"duplicate state `{sdef.name}` in table `{item.name}`",
+                        span=sdef.span,
+                    )
+                col_infos: List[TableColumnInfo] = []
+                col_map: Dict[str, TableColumnInfo] = {}
+                for c_idx, cdef in enumerate(sdef.columns):
+                    if cdef.name in col_map:
+                        raise ZcError.single(
+                            code="E2004",
+                            message=f"duplicate column `{cdef.name}` in `{item.name}.{sdef.name}`",
+                            span=cdef.span,
+                        )
+                    cty = self._resolve_te(cdef.type_expr, allow_void=False)
+                    if contains_slice_type(cty, self.structs, self.enums) or contains_ptr_type(
+                        cty, self.structs, self.enums
+                    ):
+                        raise ZcError.single(
+                            code="E2006",
+                            message=f"table column `{item.name}.{sdef.name}.{cdef.name}` cannot store raw pointer or borrowed slice `{cty.pretty()}`",
+                            span=cdef.span,
+                        )
+                    cinfo = TableColumnInfo(
+                        name=cdef.name,
+                        ty=cty,
+                        col_idx=c_idx,
+                        attrs=cdef.attrs,
+                        invariants=cdef.invariants,
+                        span=cdef.span,
+                    )
+                    col_infos.append(cinfo)
+                    col_map[cdef.name] = cinfo
+                # Typecheck column & state invariants in column scope
+                all_invs: List[Expr] = list(sdef.invariants)
+                for ci in col_infos:
+                    all_invs.extend(ci.invariants)
+                if all_invs:
+                    self._push_scope()
+                    try:
+                        for ci in col_infos:
+                            self._bind(
+                                ci.name,
+                                ci.ty,
+                                is_mut=False,
+                                mult=Mult.MANY,
+                                span=ci.span,
+                                initialized=True,
+                            )
+                        for inv_e in all_invs:
+                            self._check_expr(inv_e, BOOL_TY)
+                    finally:
+                        self._pop_scope()
+                st_info = TableStateInfo(
+                    name=sdef.name,
+                    state_id=st_idx,
+                    columns=tuple(col_infos),
+                    col_map=col_map,
+                    invariants=tuple(all_invs),
+                    span=sdef.span,
+                )
+                state_infos.append(st_info)
+                state_map[sdef.name] = st_info
+
+            self.tables[item.name] = TableDefInfo(
+                name=item.name,
+                capacity=cap,
+                is_partitioned=is_part,
+                states=tuple(state_infos),
+                state_map=state_map,
+                ast_node=item,
+                is_pub=item.is_pub,
+            )
+
+        # 2. Collect `incremental view` declarations
+        for item in self.prog.items:
+            if not isinstance(item, IncrementalViewDef):
+                continue
+            if (
+                item.name in self.incremental_views
+                or item.name in self.tables
+                or item.name in self.fns
+                or item.name in self.consts
+            ):
+                raise ZcError.single(
+                    code="E2004",
+                    message=f"duplicate top-level definition `{item.name}`",
+                    span=item.span,
+                )
+            src_t, src_s = self._resolve_table_ref(item.source, f"incremental view `{item.name}`")
+            join_t_name: Optional[str] = None
+            join_s_name: Optional[str] = None
+            on_l_col: Optional[str] = None
+            on_r_col: Optional[str] = None
+            via_t_name: Optional[str] = None
+            via_s_name: Optional[str] = None
+            grp_col: Optional[str] = None
+            grp_ty: Optional[Type] = None
+            agg_val_ty: Optional[Type] = I64_TY
+
+            if item.query_kind == "fixpoint":
+                if item.via_source is None:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"incremental view `{item.name}` `fixpoint reach` requires a `via <EdgeTable>` clause",
+                        span=item.span,
+                    )
+                via_t, via_s = self._resolve_table_ref(item.via_source, f"incremental view `{item.name}`")
+                if len(src_s.columns) < 1 or not is_int_type(src_s.columns[0].ty):
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"fixpoint seed table `{src_t.name}.{src_s.name}` must have an integer node ID column",
+                        span=item.source.span,
+                    )
+                if len(via_s.columns) < 2 or not (
+                    is_int_type(via_s.columns[0].ty) and is_int_type(via_s.columns[1].ty)
+                ):
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"fixpoint edge table `{via_t.name}.{via_s.name}` must have at least two integer endpoint columns `(src, dst)`",
+                        span=item.via_source.span,
+                    )
+                via_t_name = via_t.name
+                via_s_name = via_s.name
+                agg_val_ty = I64_TY
+
+            elif item.query_kind == "join":
+                if item.join_source is None or item.on_expr is None:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"incremental view `{item.name}` `join` requires two tables and an `on a.k == b.k` clause",
+                        span=item.span,
+                    )
+                jt, js = self._resolve_table_ref(item.join_source, f"incremental view `{item.name}`")
+                join_t_name = jt.name
+                join_s_name = js.name
+                l_alias = item.source_alias or src_t.name
+                r_alias = item.join_alias or jt.name
+
+                # Parse equi-join `on a.k1 == b.k2`
+                if not (
+                    isinstance(item.on_expr, BinExpr)
+                    and item.on_expr.op == "=="
+                    and isinstance(item.on_expr.left, FieldExpr)
+                    and isinstance(item.on_expr.right, FieldExpr)
+                    and isinstance(item.on_expr.left.target, IdentExpr)
+                    and isinstance(item.on_expr.right.target, IdentExpr)
+                ):
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"incremental view `{item.name}` `on` clause must be an equi-join `{l_alias}.col == {r_alias}.col`",
+                        span=item.on_expr.span,
+                    )
+                lt_name = item.on_expr.left.target.name
+                rt_name = item.on_expr.right.target.name
+                if lt_name == l_alias and rt_name == r_alias:
+                    on_l_col = item.on_expr.left.field
+                    on_r_col = item.on_expr.right.field
+                elif lt_name == r_alias and rt_name == l_alias:
+                    on_l_col = item.on_expr.right.field
+                    on_r_col = item.on_expr.left.field
+                else:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"incremental view `{item.name}` `on` aliases must reference `{l_alias}` and `{r_alias}`",
+                        span=item.on_expr.span,
+                    )
+                if on_l_col not in src_s.col_map:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"table `{src_t.name}.{src_s.name}` has no join key column `{on_l_col}`",
+                        span=item.on_expr.span,
+                    )
+                if on_r_col not in js.col_map:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"table `{jt.name}.{js.name}` has no join key column `{on_r_col}`",
+                        span=item.on_expr.span,
+                    )
+                if not (is_int_type(src_s.col_map[on_l_col].ty) and is_int_type(js.col_map[on_r_col].ty)):
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"equi-join key columns `{on_l_col}` and `{on_r_col}` must have integer types",
+                        span=item.on_expr.span,
+                    )
+
+                # Typecheck optional `where`, `group_by`, `agg_expr` with alias RowViews
+                self._push_scope()
+                try:
+                    self._bind(l_alias, RowViewTy(src_t.name, src_s.name), is_mut=False, mult=Mult.MANY, span=item.source.span, initialized=True)
+                    self._bind(r_alias, RowViewTy(jt.name, js.name), is_mut=False, mult=Mult.MANY, span=item.join_source.span, initialized=True)
+                    if item.where_expr is not None:
+                        self._check_expr(item.where_expr, BOOL_TY)
+                    if item.group_by_expr is not None:
+                        grp_ty = self._synth_expr(item.group_by_expr)
+                        if isinstance(item.group_by_expr, FieldExpr):
+                            grp_col = item.group_by_expr.field
+                    if item.agg_expr is not None:
+                        agg_val_ty = self._synth_expr(item.agg_expr)
+                finally:
+                    self._pop_scope()
+
+            else:
+                # query_kind == "from"
+                self._push_scope()
+                try:
+                    if item.source_alias is not None:
+                        self._bind(
+                            item.source_alias,
+                            RowViewTy(src_t.name, src_s.name),
+                            is_mut=False,
+                            mult=Mult.MANY,
+                            span=item.source.span,
+                            initialized=True,
+                        )
+                    for ci in src_s.columns:
+                        self._bind(ci.name, ci.ty, is_mut=False, mult=Mult.MANY, span=ci.span, initialized=True)
+                    if item.where_expr is not None:
+                        self._check_expr(item.where_expr, BOOL_TY)
+                    if item.group_by_expr is not None:
+                        grp_ty = self._synth_expr(item.group_by_expr)
+                        if isinstance(item.group_by_expr, IdentExpr):
+                            grp_col = item.group_by_expr.name
+                        elif isinstance(item.group_by_expr, FieldExpr):
+                            grp_col = item.group_by_expr.field
+                    if item.select_expr is not None:
+                        self._synth_expr(item.select_expr)
+                    if item.agg_expr is not None:
+                        agg_val_ty = self._synth_expr(item.agg_expr)
+                    else:
+                        agg_val_ty = I64_TY
+                finally:
+                    self._pop_scope()
+
+            self.incremental_views[item.name] = IncrementalViewInfo(
+                name=item.name,
+                query_kind=item.query_kind,
+                source_table=src_t.name,
+                source_state=src_s.name,
+                source_alias=item.source_alias,
+                join_table=join_t_name,
+                join_state=join_s_name,
+                join_alias=item.join_alias,
+                on_left_col=on_l_col,
+                on_right_col=on_r_col,
+                via_table=via_t_name,
+                via_state=via_s_name,
+                group_key_col=grp_col,
+                group_key_ty=grp_ty,
+                agg_op=item.agg_op,
+                agg_val_ty=agg_val_ty,
+                ast_node=item,
+                is_pub=item.is_pub,
+            )
+
+        # 3. Collect `phase` declarations
+        for item in self.prog.items:
+            if not isinstance(item, PhaseDef):
+                continue
+            if (
+                item.name in self.phases
+                or item.name in self.tables
+                or item.name in self.incremental_views
+                or item.name in self.fns
+            ):
+                raise ZcError.single(
+                    code="E2004",
+                    message=f"duplicate top-level definition `{item.name}`",
+                    span=item.span,
+                )
+            pinfos: List[ParamInfo] = []
+            for p in item.params:
+                pty = self._resolve_te(p.type_expr, allow_void=False, allow_ref=True)
+                pinfos.append(
+                    ParamInfo(
+                        name=p.name,
+                        ty=pty,
+                        mult=mult_from_qual(p.mult),
+                        is_mut=p.is_mut or p.by_ref,
+                        ast_node=p,
+                        by_ref=p.by_ref,
+                    )
+                )
+            exp_reads = self._expand_phase_col_refs(item.reads, item.name, "reads")
+            exp_writes = self._expand_phase_col_refs(item.writes, item.name, "writes")
+            exp_trans: List[Tuple[str, str, str]] = []
+            for tr in item.transitions:
+                if tr.table not in self.tables:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"unknown table `{tr.table}` in `transitions(...)` of phase `{item.name}`",
+                        span=tr.span,
+                    )
+                tinfo = self.tables[tr.table]
+                for st_nm in (tr.from_state, tr.to_state):
+                    if st_nm not in tinfo.state_map:
+                        raise ZcError.single(
+                            code="E5404",
+                            message=f"table `{tinfo.name}` has no state `{st_nm}` in `transitions(...)` of phase `{item.name}`",
+                            span=tr.span,
+                        )
+                exp_trans.append((tr.table, tr.from_state, tr.to_state))
+            self.phases[item.name] = PhaseInfo(
+                name=item.name,
+                params=tuple(pinfos),
+                reads=tuple(exp_reads),
+                writes=tuple(exp_writes),
+                transitions=tuple(exp_trans),
+                exec_space=item.exec_space,
+                ast_node=item,
+                is_pub=item.is_pub,
+            )
+
+    def _expand_phase_col_refs(
+        self, refs: Tuple[ColumnRef, ...], phase_name: str, clause: str
+    ) -> List[Tuple[str, str, str]]:
+        out: List[Tuple[str, str, str]] = []
+        seen: Set[Tuple[str, str, str]] = set()
+        for ref in refs:
+            if ref.table not in self.tables:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"unknown table `{ref.table}` in `{clause}(...)` of phase `{phase_name}`",
+                    span=ref.span,
+                )
+            tinfo = self.tables[ref.table]
+            if ref.state is None and ref.column is None:
+                # Entire table `T`
+                for st in tinfo.states:
+                    for c in st.columns:
+                        k = (tinfo.name, st.name, c.name)
+                        if k not in seen:
+                            seen.add(k)
+                            out.append(k)
+            elif ref.state is None and ref.column is not None:
+                # Could be `T.State` (all columns in State) or `T.col` on flat table
+                if ref.column in tinfo.state_map:
+                    st = tinfo.state_map[ref.column]
+                    for c in st.columns:
+                        k = (tinfo.name, st.name, c.name)
+                        if k not in seen:
+                            seen.add(k)
+                            out.append(k)
+                elif not tinfo.is_partitioned and (
+                    ref.column == "*" or ref.column in tinfo.states[0].col_map
+                ):
+                    st = tinfo.states[0]
+                    cols = st.columns if ref.column == "*" else (st.col_map[ref.column],)
+                    for c in cols:
+                        k = (tinfo.name, st.name, c.name)
+                        if k not in seen:
+                            seen.add(k)
+                            out.append(k)
+                else:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"unknown state or column `{ref.column}` on table `{tinfo.name}` in `{clause}(...)` of phase `{phase_name}`",
+                        span=ref.span,
+                    )
+            else:
+                assert ref.state is not None
+                if ref.state not in tinfo.state_map:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"table `{tinfo.name}` has no state `{ref.state}` in `{clause}(...)` of phase `{phase_name}`",
+                        span=ref.span,
+                    )
+                st = tinfo.state_map[ref.state]
+                if ref.column is None or ref.column == "*":
+                    for c in st.columns:
+                        k = (tinfo.name, st.name, c.name)
+                        if k not in seen:
+                            seen.add(k)
+                            out.append(k)
+                elif ref.column in st.col_map:
+                    k = (tinfo.name, st.name, ref.column)
+                    if k not in seen:
+                        seen.add(k)
+                        out.append(k)
+                else:
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"table state `{tinfo.name}.{st.name}` has no column `{ref.column}` in `{clause}(...)` of phase `{phase_name}`",
+                        span=ref.span,
+                    )
+        return out
+
+    def _check_phase_def(self, pdef: PhaseDef) -> None:
+        pinfo = self.phases[pdef.name]
+        prev_phase = self._active_phase
+        prev_reads = self._active_phase_reads
+        prev_writes = self._active_phase_writes
+        prev_trans = self._active_phase_transitions
+        prev_ret = self._current_return_type
+        prev_fn = self._current_fn_name
+        prev_assigned = set(self._assigned)
+        prev_guards = self._branch_guards.copy()
+
+        self._active_phase = pinfo
+        self._active_phase_reads = set(pinfo.reads)
+        self._active_phase_writes = set(pinfo.writes)
+        self._active_phase_transitions = set(pinfo.transitions)
+        self._current_return_type = UNIT_TY
+        self._current_fn_name = f"phase:{pdef.name}"
+        self._assigned = set()
+        self._branch_guards = _BranchGuardState()
+        self._push_scope()
+        try:
+            for p in pinfo.params:
+                self._bind(
+                    p.name,
+                    p.ty,
+                    is_mut=p.is_mut,
+                    mult=p.mult or Mult.MANY,
+                    span=p.ast_node.span,
+                    initialized=True,
+                )
+            self._check_block(pdef.body, expected=None)
+        finally:
+            self._pop_scope()
+            self._active_phase = prev_phase
+            self._active_phase_reads = prev_reads
+            self._active_phase_writes = prev_writes
+            self._active_phase_transitions = prev_trans
+            self._current_return_type = prev_ret
+            self._current_fn_name = prev_fn
+            self._assigned = prev_assigned
+            self._branch_guards = prev_guards
+
+    def _make_phase_clause_fix(
+        self, pdef: PhaseDef, clause: str, qual_col: str
+    ) -> DiagnosticFix:
+        existing = pdef.reads if clause == "reads" else pdef.writes
+        if existing:
+            last_sp = existing[-1].span
+            edit = TextEdit(
+                file=last_sp.file,
+                start_line=last_sp.end_line,
+                start_col=last_sp.end_col,
+                end_line=last_sp.end_line,
+                end_col=last_sp.end_col,
+                new_text=f", {qual_col}",
+            )
+        else:
+            bsp = pdef.body.span
+            edit = TextEdit(
+                file=bsp.file,
+                start_line=bsp.start_line,
+                start_col=bsp.start_col,
+                end_line=bsp.start_line,
+                end_col=bsp.start_col,
+                new_text=f"{clause}({qual_col}) ",
+            )
+        return DiagnosticFix(
+            title=f"add `{qual_col}` to `{clause}(...)` of phase `{pdef.name}`",
+            edits=(edit,),
+            confidence="exact",
+        )
+
+    def _format_qual_col(self, table: str, state: str, col: str) -> str:
+        tinfo = self.tables.get(table)
+        if tinfo is not None and not tinfo.is_partitioned:
+            return f"{table}.{col}"
+        return f"{table}.{state}.{col}"
+
+    def _enforce_phase_read(self, table: str, state: str, col: str, span: SourceSpan) -> None:
+        if self._active_phase is None:
+            return
+        if (table, state, col) in self._active_phase_reads or (
+            table,
+            state,
+            col,
+        ) in self._active_phase_writes:
+            return
+        pdef = self._active_phase.ast_node
+        qual = self._format_qual_col(table, state, col)
+        fix = self._make_phase_clause_fix(pdef, "reads", qual)
+        self.errors.error(
+            code="E5401",
+            message=f"phase `{pdef.name}` reads undeclared column `{qual}`",
+            span=span,
+            hint=f"add `{qual}` to `reads(...)` on `phase {pdef.name}`",
+            kind="phase_undeclared_read",
+            related=(
+                RelatedSpan(pdef.span, f"phase `{pdef.name}` declared here", role="definition"),
+            ),
+            facts={
+                "phase": pdef.name,
+                "table": table,
+                "state": state,
+                "column": col,
+                "qualified": qual,
+                "declared_reads": [self._format_qual_col(*c) for c in sorted(self._active_phase_reads)],
+            },
+            fixes=(fix,),
+        )
+
+    def _enforce_phase_write(self, table: str, state: str, col: str, span: SourceSpan) -> None:
+        if self._active_phase is None:
+            return
+        if (table, state, col) in self._active_phase_writes:
+            return
+        pdef = self._active_phase.ast_node
+        qual = self._format_qual_col(table, state, col)
+        fix = self._make_phase_clause_fix(pdef, "writes", qual)
+        self.errors.error(
+            code="E5402",
+            message=f"phase `{pdef.name}` writes undeclared column `{qual}`",
+            span=span,
+            hint=f"add `{qual}` to `writes(...)` on `phase {pdef.name}`",
+            kind="phase_undeclared_write",
+            related=(
+                RelatedSpan(pdef.span, f"phase `{pdef.name}` declared here", role="definition"),
+            ),
+            facts={
+                "phase": pdef.name,
+                "table": table,
+                "state": state,
+                "column": col,
+                "qualified": qual,
+                "declared_writes": [self._format_qual_col(*c) for c in sorted(self._active_phase_writes)],
+            },
+            fixes=(fix,),
+        )
+
+    def _enforce_phase_transition(
+        self, table: str, src_state: str, dst_state: str, span: SourceSpan
+    ) -> None:
+        if self._active_phase is None:
+            return
+        if (table, src_state, dst_state) in self._active_phase_transitions:
+            return
+        pdef = self._active_phase.ast_node
+        self.errors.error(
+            code="E5404",
+            message=f"phase `{pdef.name}` performs undeclared transition `{table}: {src_state} -> {dst_state}`",
+            span=span,
+            hint=f"add `transitions({table}: {src_state} -> {dst_state})` to `phase {pdef.name}`",
+            kind="phase_undeclared_transition",
+            facts={
+                "phase": pdef.name,
+                "table": table,
+                "from_state": src_state,
+                "to_state": dst_state,
+            },
+        )
+
+    def _verify_table_state_invariants(
+        self,
+        tinfo: TableDefInfo,
+        sinfo: TableStateInfo,
+        col_value_exprs: Dict[str, Tuple[Optional[str], Expr]],
+        span: SourceSpan,
+        *,
+        row_var_name: Optional[str] = None,
+        is_update: bool = False,
+        updated_col: Optional[str] = None,
+    ) -> None:
+        """Verify table state column invariants using Wall 4's exact rational Farkas prover (`E5403`)."""
+        if not sinfo.invariants:
+            return
+        from zclang.contract_verifier import (
+            TIER_VIOLATED,
+            _Aff,
+            _Ineq,
+            _linearize_arith,
+            _linearize_bool_dnf,
+            _prove_implication,
+            format_expr_short,
+        )
+
+        # Build symbolic environment & premises
+        premises: List[_Ineq] = []
+        local_env: Dict[str, _Aff] = {}
+
+        # Include local integer variable constant bounds & unsigned bounds
+        for scope in self._scopes:
+            for vname, vb in scope.items():
+                if is_int_type(vb.ty):
+                    cb = self._branch_guards.const_bounds.get(vb.var_id)
+                    if cb is not None and cb[0] is not None and cb[0] == cb[1]:
+                        local_env[vname] = _Aff.lit(cb[0])
+                    else:
+                        local_env[vname] = _Aff.var(vname)
+                        if cb is not None:
+                            if cb[0] is not None:
+                                premises.append(_Ineq.ge(_Aff.var(vname), _Aff.lit(cb[0])))
+                            if cb[1] is not None:
+                                premises.append(_Ineq.le(_Aff.var(vname), _Aff.lit(cb[1])))
+                        if is_unsigned_int_type(vb.ty):
+                            premises.append(_Ineq.ge(_Aff.var(vname), _Aff.zero()))
+
+        # Map `e.col` expressions inside RHS or guards to old column symbols
+        def _rewrite_row_fields(e: Expr, target_var: Optional[str], old_map: Dict[str, str]) -> Expr:
+            if target_var is None:
+                return e
+            if isinstance(e, FieldExpr) and isinstance(e.target, IdentExpr) and e.target.name == target_var:
+                return IdentExpr(name=old_map.get(e.field, e.field), span=e.span)
+            if isinstance(e, UnaryExpr):
+                return UnaryExpr(op=e.op, operand=_rewrite_row_fields(e.operand, target_var, old_map), span=e.span)
+            if isinstance(e, BinExpr):
+                return BinExpr(
+                    op=e.op,
+                    left=_rewrite_row_fields(e.left, target_var, old_map),
+                    right=_rewrite_row_fields(e.right, target_var, old_map),
+                    span=e.span,
+                )
+            if isinstance(e, ChainedCmpExpr):
+                return ChainedCmpExpr(
+                    operands=tuple(_rewrite_row_fields(opd, target_var, old_map) for opd in e.operands),
+                    ops=e.ops,
+                    span=e.span,
+                )
+            if isinstance(e, CastExpr):
+                return CastExpr(
+                    expr=_rewrite_row_fields(e.expr, target_var, old_map),
+                    target_type=e.target_type,
+                    span=e.span,
+                )
+            return e
+
+        old_sym_map: Dict[str, str] = {}
+        old_env: Dict[str, _Aff] = dict(local_env)
+        if is_update:
+            for ci in sinfo.columns:
+                if is_int_type(ci.ty):
+                    old_nm = f"{ci.name}_old"
+                    old_sym_map[ci.name] = old_nm
+                    old_env[ci.name] = _Aff.var(old_nm)
+                    if is_unsigned_int_type(ci.ty):
+                        premises.append(_Ineq.ge(_Aff.var(old_nm), _Aff.zero()))
+            # Existing invariants of `sinfo` hold on old column values BEFORE the write!
+            for inv_e in sinfo.invariants:
+                dnf = _linearize_bool_dnf(inv_e, old_env, negated=False)
+                if dnf is not None and len(dnf) == 1:
+                    premises.extend(dnf[0])
+            # Active branch guards on `e.col` (e.g. `if e.hp > 10 { e.hp = e.hp - 10 }`)
+            for g_expr in self._row_field_guards:
+                rew_g = _rewrite_row_fields(g_expr, row_var_name, old_sym_map)
+                g_env = dict(local_env)
+                for onm in old_sym_map.values():
+                    g_env[onm] = _Aff.var(onm)
+                dnf_g = _linearize_bool_dnf(rew_g, g_env, negated=False)
+                if dnf_g is not None and len(dnf_g) == 1:
+                    premises.extend(dnf_g[0])
+
+        # Build post-write column env
+        inv_env: Dict[str, _Aff] = dict(local_env)
+        const_vals: Dict[str, int] = {}
+        for ci in sinfo.columns:
+            if not is_int_type(ci.ty):
+                continue
+            if ci.name in col_value_exprs:
+                op, val_expr = col_value_exprs[ci.name]
+                rew_val = _rewrite_row_fields(val_expr, row_var_name, old_sym_map)
+                eval_env = dict(local_env)
+                for onm in old_sym_map.values():
+                    eval_env[onm] = _Aff.var(onm)
+                rhs_aff = _linearize_arith(rew_val, eval_env)
+                if rhs_aff is not None:
+                    if op is None:
+                        aff_new = rhs_aff
+                    elif op == "+" and is_update and ci.name in old_sym_map:
+                        aff_new = _Aff.var(old_sym_map[ci.name]).add(rhs_aff)
+                    elif op == "-" and is_update and ci.name in old_sym_map:
+                        aff_new = _Aff.var(old_sym_map[ci.name]).sub(rhs_aff)
+                    else:
+                        aff_new = _Aff.var(f"_val_{ci.name}")
+                    inv_env[ci.name] = aff_new
+                    if aff_new.is_const():
+                        const_vals[ci.name] = aff_new.const
+                else:
+                    inv_env[ci.name] = _Aff.var(f"_val_{ci.name}")
+            elif is_update and ci.name in old_sym_map:
+                inv_env[ci.name] = _Aff.var(old_sym_map[ci.name])
+            else:
+                inv_env[ci.name] = _Aff.var(ci.name)
+                if is_unsigned_int_type(ci.ty):
+                    premises.append(_Ineq.ge(_Aff.var(ci.name), _Aff.zero()))
+
+        for inv_e in sinfo.invariants:
+            # On single-column update, only check invariants that reference `updated_col`
+            inv_txt = format_expr_short(inv_e)
+            if is_update and updated_col is not None and updated_col not in inv_txt:
+                continue
+            status, _certs, cex, _cg, _reason = _prove_implication(
+                premises,
+                inv_e,
+                inv_env,
+                fn_name=self._current_fn_name or "<top>",
+                kind="table_invariant",
+                obligation_text=inv_txt,
+            )
+            if status == TIER_VIOLATED:
+                clean_cex: Dict[str, int] = {}
+                if cex:
+                    for k, v in cex.items():
+                        if not k.startswith("_"):
+                            clean_cex[k] = int(v)
+                for cname, cval in const_vals.items():
+                    clean_cex.setdefault(cname, int(cval))
+                if not clean_cex and cex:
+                    clean_cex = {k: int(v) for k, v in cex.items()}
+                pairs = ", ".join(f"{k}={v}" for k, v in sorted(clean_cex.items()))
+                cex_str = f" (counterexample: {pairs})" if pairs else ""
+                qual_st = f"{tinfo.name}.{sinfo.name}" if tinfo.is_partitioned else tinfo.name
+                self.errors.error(
+                    code="E5403",
+                    message=f"table state invariant `{inv_txt}` on `{qual_st}` violated{cex_str}",
+                    span=span,
+                    hint="supply a value satisfying the invariant, guard with `if`, or transition via `move_state`",
+                    kind="table_invariant_violated",
+                    related=(
+                        RelatedSpan(inv_e.span, f"invariant `{inv_txt}` declared here", role="definition"),
+                    ),
+                    facts={
+                        "table": tinfo.name,
+                        "state": sinfo.name,
+                        "column": updated_col or "",
+                        "invariant": inv_txt,
+                        "counterexample": clean_cex,
+                        "exact_int": True,
+                    },
+                )
+
+    def _try_synth_row_view_target(self, expr: Expr) -> Optional[Type]:
+        if isinstance(expr, IdentExpr):
+            b = self._lookup(expr.name)
+            if b is not None and isinstance(b.ty, RowViewTy):
+                return b.ty
+        return None
+
+    def _check_row_col_assign(
+        self, stmt: AssignStmt, target: FieldExpr, rty: RowViewTy
+    ) -> None:
+        self._synth_expr(target.target)
+        tinfo = self.tables[rty.table_name]
+        sinfo = tinfo.state_map[rty.state_name]
+        col_name = target.field
+        if col_name not in sinfo.col_map:
+            raise ZcError.single(
+                code="E2001",
+                message=f"table state `{tinfo.name}.{sinfo.name}` has no column `{col_name}`",
+                span=target.span,
+                hint=f"available columns: {', '.join(c.name for c in sinfo.columns)}",
+            )
+        col_ty = sinfo.col_map[col_name].ty
+        self._record_expr(target, col_ty)
+        self._enforce_phase_write(tinfo.name, sinfo.name, col_name, stmt.span)
+        if stmt.op is None:
+            self._check_expr(stmt.value, col_ty)
+        elif stmt.op in ("+", "-", "*", "/"):
+            if not is_numeric_type(col_ty):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"compound assignment `{stmt.op}=` requires numeric column, found `{col_ty.pretty()}`",
+                    span=stmt.span,
+                )
+            self._check_expr(stmt.value, col_ty)
+        elif stmt.op in ("%", "&", "|", "^"):
+            if not is_int_type(col_ty):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"compound assignment `{stmt.op}=` requires integer column, found `{col_ty.pretty()}`",
+                    span=stmt.span,
+                )
+            self._check_expr(stmt.value, col_ty)
+        else:
+            raise ZcError.single(
+                code="E2001",
+                message=f"unsupported compound assignment operator `{stmt.op}=` on table column",
+                span=stmt.span,
+            )
+        row_var = target.target.name if isinstance(target.target, IdentExpr) else None
+        self._verify_table_state_invariants(
+            tinfo,
+            sinfo,
+            {col_name: (stmt.op, stmt.value)},
+            stmt.span,
+            row_var_name=row_var,
+            is_update=True,
+            updated_col=col_name,
+        )
+
+    def _check_for_each_stmt(self, stmt: ForEachStmt) -> None:
+        if stmt.label is not None and stmt.label in self._loop_labels:
+            raise ZcError.single(
+                code="E2004",
+                message=f"duplicate nested loop label `{stmt.label}`",
+                span=stmt.span,
+            )
+        iter_ty = self._synth_expr(stmt.iterable)
+        if is_error_type(iter_ty):
+            return
+        if not isinstance(iter_ty, TableRefTy):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`for {stmt.var} in ...` requires a table or table state partition, found `{iter_ty.pretty()}`",
+                span=stmt.iterable.span,
+            )
+        tinfo = self.tables[iter_ty.table_name]
+        st_name = iter_ty.state_name
+        if st_name is None:
+            if tinfo.is_partitioned:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"partitioned table `{tinfo.name}` requires explicit state in `for` loop (e.g. `for {stmt.var} in {tinfo.name}.{tinfo.states[0].name}`)",
+                    span=stmt.iterable.span,
+                )
+            st_name = tinfo.states[0].name
+        self.for_each_info[id(stmt)] = ForEachInfo(
+            table_name=tinfo.name,
+            state_name=st_name,
+            is_instance=iter_ty.is_instance,
+        )
+        self._push_scope()
+        before_assigned = set(self._assigned)
+        before_guards = self._branch_guards.copy()
+        self._bind(
+            stmt.var,
+            RowViewTy(tinfo.name, st_name, is_instance=iter_ty.is_instance),
+            is_mut=True,
+            mult=Mult.MANY,
+            span=stmt.span,
+            initialized=True,
+        )
+        self._loop_labels.append(stmt.label)
+        try:
+            for inv_e in stmt.invariants:
+                self._check_expr(inv_e, BOOL_TY)
+            self._check_block(stmt.body, expected=None)
+        finally:
+            self._assigned = before_assigned
+            self._cf_diverged = False
+            self._cf_escaped_targets = set()
+            self._branch_guards = before_guards
+            self._loop_labels.pop()
+            self._pop_scope()
+
+    def _check_table_method_call(
+        self, expr: CallExpr, callee: FieldExpr, recv_ty: TableRefTy
+    ) -> Type:
+        tinfo = self.tables[recv_ty.table_name]
+        m = callee.field
+        st_name = recv_ty.state_name
+
+        # 1. `Table.spawn_<State>(...)` or `Table.State.spawn(...)` or flat `Table.spawn(...)`
+        spawn_state: Optional[str] = None
+        if m == "spawn":
+            if st_name is not None:
+                spawn_state = st_name
+            elif not tinfo.is_partitioned:
+                spawn_state = tinfo.states[0].name
+            else:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"partitioned table `{tinfo.name}` requires `spawn_<State>(...)` or `{tinfo.name}.<State>.spawn(...)`",
+                    span=callee.span,
+                )
+        elif st_name is None and m.startswith("spawn_"):
+            cand_st = m[len("spawn_") :]
+            if cand_st not in tinfo.state_map:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"table `{tinfo.name}` has no state `{cand_st}` for `{m}`",
+                    span=callee.span,
+                )
+            spawn_state = cand_st
+
+        if spawn_state is not None:
+            sinfo = tinfo.state_map[spawn_state]
+            if len(expr.args) != len(sinfo.columns):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.{m}` expects {len(sinfo.columns)} column argument(s) ({', '.join(c.name for c in sinfo.columns)}), found {len(expr.args)}",
+                    span=expr.span,
+                )
+            col_exprs: Dict[str, Tuple[Optional[str], Expr]] = {}
+            for ci, arg in zip(sinfo.columns, expr.args):
+                self._with_extern_arg(False, lambda a=arg, t=ci.ty: self._check_expr(a, t))
+                col_exprs[ci.name] = (None, arg)
+                self._enforce_phase_write(tinfo.name, sinfo.name, ci.name, expr.span)
+            self._verify_table_state_invariants(tinfo, sinfo, col_exprs, expr.span)
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method",
+                name=f"spawn:{sinfo.name}",
+                enum_name=tinfo.name,
+            )
+            return self._record_expr(expr, RowHandleTy(tinfo.name))
+
+        # 2. `count` / `count_<State>`
+        count_state: Optional[str] = None
+        if m == "count":
+            count_state = st_name if st_name is not None else (tinfo.states[0].name if not tinfo.is_partitioned else "*")
+        elif st_name is None and m.startswith("count_"):
+            cand_st = m[len("count_") :]
+            if cand_st not in tinfo.state_map:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"table `{tinfo.name}` has no state `{cand_st}` for `{m}`",
+                    span=callee.span,
+                )
+            count_state = cand_st
+        if count_state is not None:
+            if len(expr.args) != 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{recv_ty.pretty()}.{m}()` expects 0 arguments, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method",
+                name=f"count:{count_state}",
+                enum_name=tinfo.name,
+            )
+            return self._record_expr(expr, I64_TY)
+
+        # 3. `get` / `get_<State>`
+        get_state: Optional[str] = None
+        if m == "get":
+            if st_name is not None:
+                get_state = st_name
+            elif not tinfo.is_partitioned:
+                get_state = tinfo.states[0].name
+            else:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"partitioned table `{tinfo.name}` requires `{tinfo.name}.<State>.get(h)` or `{tinfo.name}.get_<State>(h)`",
+                    span=callee.span,
+                )
+        elif st_name is None and m.startswith("get_"):
+            cand_st = m[len("get_") :]
+            if cand_st not in tinfo.state_map:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"table `{tinfo.name}` has no state `{cand_st}` for `{m}`",
+                    span=callee.span,
+                )
+            get_state = cand_st
+        if get_state is not None:
+            if len(expr.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{recv_ty.pretty()}.{m}` expects 1 handle argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], RowHandleTy(tinfo.name)))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method",
+                name=f"get:{get_state}",
+                enum_name=tinfo.name,
+            )
+            return self._record_expr(
+                expr, RowViewTy(tinfo.name, get_state, is_instance=recv_ty.is_instance)
+            )
+
+        # 4. `delete(h)` / `remove(h)`
+        if m in ("delete", "remove"):
+            if len(expr.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{recv_ty.pretty()}.{m}` expects 1 handle argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], RowHandleTy(tinfo.name)))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method",
+                name=f"delete:{st_name or '*'}",
+                enum_name=tinfo.name,
+            )
+            return self._record_expr(expr, UNIT_TY)
+
+        # 5. `is_valid(h)`
+        if m == "is_valid":
+            if len(expr.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{recv_ty.pretty()}.is_valid` expects 1 handle argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], RowHandleTy(tinfo.name)))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method",
+                name=f"is_valid:{st_name or '*'}",
+                enum_name=tinfo.name,
+            )
+            return self._record_expr(expr, BOOL_TY)
+
+        # 6. `move_state(h, Src -> Dst, args...)`
+        if m == "move_state":
+            if len(expr.args) < 2 or not isinstance(expr.args[1], StateTransitionExpr):
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"`{tinfo.name}.move_state` expects `(handle, FromState -> ToState, ...)`",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], RowHandleTy(tinfo.name)))
+            tr = expr.args[1]
+            self._record_expr(tr, StateTransitionTy(tr.from_state, tr.to_state))
+            if tr.from_state not in tinfo.state_map:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"table `{tinfo.name}` has no source state `{tr.from_state}`",
+                    span=tr.span,
+                )
+            if tr.to_state not in tinfo.state_map:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"table `{tinfo.name}` has no destination state `{tr.to_state}`",
+                    span=tr.span,
+                )
+            src_s = tinfo.state_map[tr.from_state]
+            dst_s = tinfo.state_map[tr.to_state]
+            self._enforce_phase_transition(tinfo.name, src_s.name, dst_s.name, expr.span)
+            extra = expr.args[2:]
+            new_only_cols = [
+                c for c in dst_s.columns if not (c.name in src_s.col_map and src_s.col_map[c.name].ty == c.ty)
+            ]
+            if len(extra) == len(dst_s.columns):
+                provided_cols = list(dst_s.columns)
+            elif len(extra) == len(new_only_cols):
+                provided_cols = new_only_cols
+            else:
+                raise ZcError.single(
+                    code="E2001",
+                    message=(
+                        f"`{tinfo.name}.move_state(..., {src_s.name} -> {dst_s.name}, ...)` expects "
+                        f"{len(new_only_cols)} new-column arg(s) ({', '.join(c.name for c in new_only_cols)}) "
+                        f"or all {len(dst_s.columns)} `{dst_s.name}` column arg(s), found {len(extra)}"
+                    ),
+                    span=expr.span,
+                )
+            col_exprs_m: Dict[str, Tuple[Optional[str], Expr]] = {}
+            for ci, arg in zip(provided_cols, extra):
+                self._with_extern_arg(False, lambda a=arg, t=ci.ty: self._check_expr(a, t))
+                col_exprs_m[ci.name] = (None, arg)
+            self._verify_table_state_invariants(tinfo, dst_s, col_exprs_m, expr.span)
+            self.table_move_state_calls[id(expr)] = (
+                tinfo.name,
+                src_s.name,
+                dst_s.name,
+                tuple(c.name for c in provided_cols),
+            )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method",
+                name="move_state",
+                enum_name=tinfo.name,
+            )
+            return self._record_expr(expr, UNIT_TY)
+
+        # 7. Auto-lifted `Table.State.apply(fn_name, extra_args...)`
+        if m == "apply":
+            eff_st = st_name if st_name is not None else (tinfo.states[0].name if not tinfo.is_partitioned else None)
+            if eff_st is None:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"partitioned table `{tinfo.name}` requires `{tinfo.name}.<State>.apply(fn, ...)`",
+                    span=callee.span,
+                )
+            if not expr.args or not isinstance(expr.args[0], IdentExpr) or expr.args[0].name not in self.fns:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.{eff_st}.apply` first argument must be a scalar function name",
+                    span=expr.span,
+                )
+            fn_ident = expr.args[0]
+            finfo = self.fns[fn_ident.name]
+            self._record_expr(fn_ident, finfo.fn_type)
+            sinfo = tinfo.state_map[eff_st]
+            extra_args = expr.args[1:]
+            bindings: List[Tuple[str, str, Optional[str], Optional[int], bool]] = []
+            extra_idx = 0
+            for p in finfo.params:
+                if p.name in sinfo.col_map:
+                    cinfo = sinfo.col_map[p.name]
+                    if p.ty != cinfo.ty:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`apply({finfo.name})`: parameter `{p.name}: {p.ty.pretty()}` does not match column `{tinfo.name}.{eff_st}.{cinfo.name}: {cinfo.ty.pretty()}`",
+                            span=expr.span,
+                        )
+                    if p.by_ref or p.is_mut:
+                        self._enforce_phase_write(tinfo.name, eff_st, cinfo.name, expr.span)
+                    else:
+                        self._enforce_phase_read(tinfo.name, eff_st, cinfo.name, expr.span)
+                    bindings.append((p.name, "col", cinfo.name, None, p.by_ref or p.is_mut))
+                else:
+                    if extra_idx >= len(extra_args):
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`{tinfo.name}.{eff_st}.apply({finfo.name}, ...)`: missing extra argument for parameter `{p.name}: {p.ty.pretty()}`",
+                            span=expr.span,
+                        )
+                    earg = extra_args[extra_idx]
+                    self._with_extern_arg(False, lambda a=earg, t=p.ty: self._check_expr(a, t))
+                    bindings.append((p.name, "extra", None, extra_idx, p.by_ref))
+                    extra_idx += 1
+            if extra_idx != len(extra_args):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.{eff_st}.apply({finfo.name}, ...)`: too many extra arguments (expected {extra_idx}, found {len(extra_args)})",
+                    span=expr.span,
+                )
+            self.table_apply_calls[id(expr)] = TableApplyInfo(
+                table_name=tinfo.name,
+                state_name=eff_st,
+                fn_name=finfo.name,
+                param_bindings=tuple(bindings),
+                is_instance=recv_ty.is_instance,
+            )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method",
+                name="apply",
+                enum_name=tinfo.name,
+            )
+            return self._record_expr(expr, UNIT_TY)
+
+        # 8. First-class Time: `snapshot()`, `restore(snap)`, `diff(snap)`, `apply_patch(patch)`, `fork()`
+        if m == "snapshot":
+            if len(expr.args) != 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.snapshot()` expects 0 arguments, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method", name="snapshot", enum_name=tinfo.name
+            )
+            return self._record_expr(expr, TableSnapshotTy(tinfo.name))
+
+        if m == "restore":
+            if len(expr.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.restore(snap)` expects 1 snapshot argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], TableSnapshotTy(tinfo.name)))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method", name="restore", enum_name=tinfo.name
+            )
+            return self._record_expr(expr, UNIT_TY)
+
+        if m == "diff":
+            if len(expr.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.diff(snap)` expects 1 base snapshot argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], TableSnapshotTy(tinfo.name)))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method", name="diff", enum_name=tinfo.name
+            )
+            return self._record_expr(expr, TablePatchTy(tinfo.name))
+
+        if m == "apply_patch":
+            if len(expr.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.apply_patch(patch)` expects 1 patch argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], TablePatchTy(tinfo.name)))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method", name="apply_patch", enum_name=tinfo.name
+            )
+            return self._record_expr(expr, UNIT_TY)
+
+        if m == "fork":
+            if len(expr.args) != 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{tinfo.name}.fork()` expects 0 arguments, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="table_method", name="fork", enum_name=tinfo.name
+            )
+            return self._record_expr(expr, TableRefTy(tinfo.name, None, is_instance=True))
+
+        raise ZcError.single(
+            code="E2001",
+            message=f"table `{recv_ty.pretty()}` has no method `{m}`",
+            span=callee.span,
+        )
+
+    def _check_view_method_call(
+        self, expr: CallExpr, callee: FieldExpr, recv_ty: ViewRefTy
+    ) -> Type:
+        vinfo = self.incremental_views[recv_ty.view_name]
+        m = callee.field
+        if m == "sync":
+            if len(expr.args) != 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{vinfo.name}.sync()` expects 0 arguments, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="view_method", name="sync", enum_name=vinfo.name
+            )
+            return self._record_expr(expr, UNIT_TY)
+
+        if m in ("count", "delta_count"):
+            if len(expr.args) != 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{vinfo.name}.{m}()` expects 0 arguments, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="view_method", name=m, enum_name=vinfo.name
+            )
+            return self._record_expr(expr, I64_TY)
+
+        if m in ("min", "max"):
+            if len(expr.args) != 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{vinfo.name}.{m}()` expects 0 arguments, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="view_method", name=m, enum_name=vinfo.name
+            )
+            return self._record_expr(expr, I64_TY)
+
+        if m == "get":
+            if len(expr.args) not in (0, 1):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{vinfo.name}.get` expects 0 or 1 key argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            if len(expr.args) == 1:
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], I64_TY))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="view_method", name="get", enum_name=vinfo.name
+            )
+            return self._record_expr(expr, I64_TY)
+
+        if m == "contains":
+            if len(expr.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{vinfo.name}.contains(node)` expects 1 integer argument, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], I64_TY))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="view_method", name="contains", enum_name=vinfo.name
+            )
+            return self._record_expr(expr, BOOL_TY)
+
+        if m == "has_pair":
+            if len(expr.args) != 2:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{vinfo.name}.has_pair(a, b)` expects 2 integer arguments, found {len(expr.args)}",
+                    span=expr.span,
+                )
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], I64_TY))
+            self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], I64_TY))
+            self.call_targets[id(expr)] = CallTargetInfo(
+                kind="view_method", name="has_pair", enum_name=vinfo.name
+            )
+            return self._record_expr(expr, BOOL_TY)
+
+        raise ZcError.single(
+            code="E2001",
+            message=f"incremental view `{vinfo.name}` has no method `{m}`",
+            span=callee.span,
+            hint="available view methods: `sync()`, `get(key)`, `count()`, `delta_count()`, `min()`, `max()`, `contains(id)`, `has_pair(a, b)`",
+        )
+
+    def _check_run_phases_call(self, expr: CallExpr) -> Type:
+        if not expr.args:
+            raise ZcError.single(
+                code="E5404",
+                message="`run_phases(...)` requires at least one declared `phase` argument",
+                span=expr.span,
+            )
+        pnames: List[str] = []
+        for arg in expr.args:
+            if not isinstance(arg, IdentExpr) or arg.name not in self.phases:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"`run_phases(...)` argument must name a declared `phase`",
+                    span=arg.span,
+                    kind="unknown_phase",
+                )
+            pinfo = self.phases[arg.name]
+            if pinfo.params:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"phase `{pinfo.name}` takes {len(pinfo.params)} parameter(s) and cannot be scheduled without arguments in `run_phases`",
+                    span=arg.span,
+                )
+            self._record_expr(arg, PhaseRefTy(pinfo.name))
+            pnames.append(pinfo.name)
+        self.run_phases_calls[id(expr)] = RunPhasesInfo(phase_names=tuple(pnames))
+        self.call_targets[id(expr)] = CallTargetInfo(kind="run_phases", name="run_phases")
+        return self._record_expr(expr, UNIT_TY)
 
 
 def check_program(prog: Program) -> TypeCheckResult:

@@ -46,12 +46,14 @@ from zclang.ast import (
     FlagsDef,
     FnDef,
     FnType,
+    ForEachStmt,
     ForStmt,
     GenericParam,
     IdentBind,
     IdentExpr,
     IfExpr,
     ImplBlock,
+    IncrementalViewDef,
     IndexExpr,
     LetBind,
     LetStmt,
@@ -68,6 +70,7 @@ from zclang.ast import (
     Param,
     PathExpr,
     Pattern,
+    PhaseDef,
     PrimType,
     Program,
     PtrType,
@@ -80,10 +83,12 @@ from zclang.ast import (
     ReturnStmt,
     SizeofExpr,
     SliceType,
+    StateTransitionExpr,
     Stmt,
     StructDef,
     StructLitExpr,
     SubSliceExpr,
+    TableDef,
     TernaryExpr,
     TopItem,
     TryExpr,
@@ -128,11 +133,14 @@ from zclang.typesys import (
     PtrTy,
     RangeTy,
     ResultTy,
+    RowViewTy,
     SliceTy,
     StructTy,
+    TableRefTy,
     TupleTy,
     Type,
     VarArrayTy,
+    ViewRefTy,
     is_float_type,
     is_int_type,
     parse_int_prim_name,
@@ -904,6 +912,18 @@ def _subst_stmt(
             invariants=tuple(_subst_expr(inv, type_subst, const_subst, self_target, w_shadow) for inv in stmt.invariants),
             decreases=_subst_expr(stmt.decreases, type_subst, const_subst, self_target, w_shadow) if stmt.decreases is not None else None,
         )
+    if isinstance(stmt, ForEachStmt):
+        new_it = _subst_expr(stmt.iterable, type_subst, const_subst, self_target, shadowed)
+        f_shadow = shadowed | {stmt.var}
+        return ForEachStmt(
+            var=stmt.var,
+            iterable=new_it,
+            body=_subst_block(stmt.body, type_subst, const_subst, self_target, f_shadow),
+            span=stmt.span,
+            label=stmt.label,
+            attrs=stmt.attrs,
+            invariants=tuple(_subst_expr(inv, type_subst, const_subst, self_target, f_shadow) for inv in stmt.invariants),
+        )
     if isinstance(stmt, ForStmt):
         new_s = _subst_expr(stmt.start, type_subst, const_subst, self_target, shadowed)
         new_e = _subst_expr(stmt.end, type_subst, const_subst, self_target, shadowed)
@@ -1167,6 +1187,12 @@ class _Monomorphizer:
         self._emitted_struct_specs: List[StructDef] = []
         self._inst_depth: int = 0
         self._strict_pub_modules: Set[str] = set()
+        self.table_names: Set[str] = {
+            item.name for item in prog.items if isinstance(item, TableDef)
+        }
+        self.view_names: Set[str] = {
+            item.name for item in prog.items if isinstance(item, IncrementalViewDef)
+        }
 
     def _check_const_visibility(self, name: str, use_span: SourceSpan) -> None:
         cdef = self.consts.get(name)
@@ -2160,6 +2186,25 @@ class _Monomorphizer:
                     continue
                 eff_fn = ufcs_overload_replacements.get(id(item), item)
                 fn_items.append(self._rewrite_fndef(eff_fn))
+            elif isinstance(item, PhaseDef):
+                env_p: List[Dict[str, Type]] = [{}]
+                for p in item.params:
+                    env_p[0][p.name] = self._resolve_te(p.type_expr)
+                new_body_p, _ = self._rewrite_block(item.body, env_p, UNIT_TY)
+                non_fn_items.append(
+                    PhaseDef(
+                        attrs=item.attrs,
+                        name=item.name,
+                        params=item.params,
+                        reads=item.reads,
+                        writes=item.writes,
+                        transitions=item.transitions,
+                        body=new_body_p,
+                        span=item.span,
+                        is_pub=item.is_pub,
+                        exec_space=item.exec_space,
+                    )
+                )
             else:
                 non_fn_items.append(item)
 
@@ -2348,6 +2393,21 @@ class _Monomorphizer:
                 attrs=stmt.attrs,
                 invariants=new_invs,
                 decreases=new_dec,
+            )
+        if isinstance(stmt, ForEachStmt):
+            new_it, _ = self._rewrite_expr(stmt.iterable, env, fn_ret)
+            env.append({stmt.var: UNKNOWN_TY})
+            new_invs = tuple(self._rewrite_expr(inv, env, fn_ret, expected=BOOL_TY)[0] for inv in stmt.invariants)
+            new_b, _ = self._rewrite_block(stmt.body, env, fn_ret)
+            env.pop()
+            return ForEachStmt(
+                var=stmt.var,
+                iterable=new_it,
+                body=new_b,
+                span=stmt.span,
+                label=stmt.label,
+                attrs=stmt.attrs,
+                invariants=new_invs,
             )
         if isinstance(stmt, ForStmt):
             new_s, s_ty = self._rewrite_expr(stmt.start, env, fn_ret)
@@ -3280,6 +3340,41 @@ class _Monomorphizer:
                     ),
                     self.fn_ret_types.get(mangled_ov, UNKNOWN_TY),
                 )
+            # ZC 2.0: preserve method calls on `table`, `table.State`, forked table, row view, and `incremental view` (never UFCS-rewrite `.get` / `.count` / etc.!)
+            is_zc20_recv = isinstance(recv_ty, (TableRefTy, ViewRefTy, RowViewTy))
+            if not is_zc20_recv:
+                root_e: Expr = callee.target
+                if isinstance(root_e, FieldExpr):
+                    root_e = root_e.target
+                if isinstance(root_e, IdentExpr) and self._lookup_env(env, root_e.name) is None:
+                    if root_e.name in self.table_names or root_e.name in self.view_names:
+                        is_zc20_recv = True
+                elif isinstance(root_e, IdentExpr):
+                    lt_r = self._lookup_env(env, root_e.name)
+                    if isinstance(lt_r, (TableRefTy, ViewRefTy, RowViewTy)):
+                        is_zc20_recv = True
+            if is_zc20_recv:
+                new_args = [self._rewrite_expr(a, env, fn_ret)[0] for a in expr.args]
+                new_callee = FieldExpr(target=new_recv, field=callee.field, span=callee.span)
+                ret_t: Type = UNKNOWN_TY
+                if callee.field == "fork":
+                    t_nm = recv_ty.table_name if isinstance(recv_ty, TableRefTy) else (
+                        callee.target.name if isinstance(callee.target, IdentExpr) else ""
+                    )
+                    ret_t = TableRefTy(t_nm, None, is_instance=True)
+                elif callee.field == "get" or callee.field.startswith("get_"):
+                    t_nm = recv_ty.table_name if isinstance(recv_ty, TableRefTy) else ""
+                    ret_t = RowViewTy(t_nm, "")
+                return (
+                    CallExpr(
+                        callee=new_callee,
+                        args=tuple(new_args),
+                        span=expr.span,
+                        turbofish_args=expr.turbofish_args,
+                    ),
+                    ret_t,
+                )
+
             # 2b. UFCS (`x.f(a, b)` -> `f(x, a, b)`) for free functions & container/channel builtins!
             if (
                 callee.field in self.generic_fns

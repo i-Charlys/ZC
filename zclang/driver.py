@@ -28,7 +28,9 @@ from zclang.contract_verifier import (
     verify_contract_cert_bundle,
     verify_contracts,
 )
+from zclang.dbsp_compiler import DbspPlanReport, analyze_dbsp_views
 from zclang.loop_fusion import LoopFusionReport, analyze_loop_fusion
+from zclang.phase_scheduler import PhaseScheduleReport, analyze_phase_schedules
 from zclang.diag_explain import (
     format_explanation_ai,
     format_explanation_human,
@@ -1743,6 +1745,8 @@ def compile_source(
     defines: Sequence[str] = (),
     dump_fusion: bool = False,
     no_fusion: bool = False,
+    dump_dbsp: bool = False,
+    dump_phases: bool = False,
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
@@ -1784,6 +1788,12 @@ def compile_source(
         if no_fusion
         else analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
     )
+    dbsp_rep: Optional[DbspPlanReport] = (
+        analyze_dbsp_views(prog, tc) if tc.incremental_views else None
+    )
+    phase_rep: Optional[PhaseScheduleReport] = (
+        analyze_phase_schedules(prog, tc) if tc.phases else None
+    )
 
     warnings: List[Diagnostic] = (
         list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
@@ -1794,9 +1804,21 @@ def compile_source(
         if fusion_rep is not None:
             analysis_dict["loop_fusion"] = fusion_rep.to_dict()
         analysis_dict["contracts"] = contract_rep.to_dict()
+        if dbsp_rep is not None:
+            analysis_dict["dbsp"] = dbsp_rep.to_dict()
+        if phase_rep is not None:
+            analysis_dict["phases"] = phase_rep.to_dict()
 
     if dump_fusion and fusion_rep is not None:
         print(json.dumps(fusion_rep.to_dict(), indent=2))
+
+    if dump_dbsp:
+        rep_d = dbsp_rep if dbsp_rep is not None else analyze_dbsp_views(prog, tc)
+        print(rep_d.format_human())
+
+    if dump_phases:
+        rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
+        print(rep_p.format_human())
 
     if check_only and emit_proof_cert_path is None and emit_gpu is None:
         return EXIT_OK, None, analysis_dict, warnings
@@ -1818,6 +1840,8 @@ def compile_source(
         contracts_mode=contracts_mode,
         emit_gpu=emit_gpu,
         gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
+        dbsp_report=dbsp_rep,
+        phase_report=phase_rep,
     )
 
     if emit_gpu is not None:
@@ -2247,6 +2271,18 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="dump_fusion",
         action="store_true",
         help="Print Wall 1A inter-loop fusion & dead-temp array contraction JSON report",
+    )
+    parser.add_argument(
+        "--dump-dbsp",
+        dest="dump_dbsp",
+        action="store_true",
+        help="Print ZC 2.0 DBSP algebraic auto-differentiation plan (operators, complexity, invertibility)",
+    )
+    parser.add_argument(
+        "--dump-phases",
+        dest="dump_phases",
+        action="store_true",
+        help="Print ZC 2.0 effect-phase conflict DAG and minimal parallel wave schedule",
     )
     parser.add_argument(
         "--no-fusion",
@@ -2875,6 +2911,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
         and not ns.check_only
         and not ns.dump_analysis
         and not ns.dump_fusion
+        and not ns.dump_dbsp
+        and not ns.dump_phases
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
@@ -2946,6 +2984,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 defines=ns.defines,
                 dump_fusion=ns.dump_fusion,
                 no_fusion=ns.no_fusion,
+                dump_dbsp=ns.dump_dbsp,
+                dump_phases=ns.dump_phases,
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
