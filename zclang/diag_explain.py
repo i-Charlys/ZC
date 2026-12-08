@@ -257,6 +257,24 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="fn f(cond: bool) -> i64 {\n  x: i64\n  if cond { x = 1 } else { x = 0 }\n  return x\n}",
         fix="Assign the variable on every branch (including `else`), give it a default (`x := 0`), or explicitly opt out for I/O buffers with `x: T := uninit`.",
     ),
+    ErrorExplanation(
+        code="E2090",
+        title="Typed hole or synthesis placeholder requires an expression",
+        category="Types & Exclusivity",
+        cause="A typed hole (`_?`, `hole(\"name\")`) or synthesis placeholder (`synth()`) was left in the source; the compiler recorded its expected type, in-scope bindings with exact Farkas integer bounds, and enclosing `ensures(...)` obligations.",
+        bad="fn inc(x: i64) -> i64 requires(x >= 0) ensures(result == x + 1) => synth()",
+        good="fn inc(x: i64) -> i64 requires(x >= 0) ensures(result == x + 1) => x + 1",
+        fix="Run `zc holes <file.zc>` to inspect expected types, bounds, and candidates, or run `zc synth <file.zc> --apply` to synthesize and formally prove a verified replacement.",
+    ),
+    ErrorExplanation(
+        code="E2091",
+        title="Contract specification unsatisfiable or synthesis failed",
+        category="Types & Exclusivity",
+        cause="The exact Farkas CEGIS synthesizer (`zc synth`) proved that no integer expression can satisfy the function's `requires(...)` and `ensures(...)` clauses (contradictory specification), or no candidate within the structured synthesis templates satisfied all obligations.",
+        bad="fn impossible(x: i64) -> i64 requires(x > 0) ensures(result > x and result < x) => synth()",
+        good="fn next_val(x: i64) -> i64 requires(x >= 0) ensures(result == x + 1) => synth()",
+        fix="Resolve contradictory `requires(...)`/`ensures(...)` constraints, inspect bounds with `zc holes <file.zc> --diag=ai`, or write the expression manually.",
+    ),
     # ------------------------------------------------------------------
     # E3xxx: QTT Linearity, Regions, Escaping Slices, Concurrency
     # ------------------------------------------------------------------

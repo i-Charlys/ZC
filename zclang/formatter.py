@@ -405,6 +405,12 @@ def _tokenize_source(src: str) -> List[List[_FmtTok]]:
             cur_line.append(_FmtTok("NUMBER", src[start:i]))
             continue
 
+        # Typed hole `_?` (must stay contiguous with no space)
+        if ch == "_" and i + 1 < n and src[i + 1] == "?":
+            cur_line.append(_FmtTok("WORD", "_?"))
+            i += 2
+            continue
+
         # Identifier or keyword
         if _is_ident_start(ch):
             start = i

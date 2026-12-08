@@ -1,0 +1,249 @@
+// std/ai_infer.zc — ZC AI Revolution #2 Zero-Malloc u4 Quantized Transformer,
+// MoE Router & Copy-on-Write Forkable Paged KV-Cache Runtime.
+// Canonical zero-mut wrapper over `csrc/zcvid_ai_infer.h`.
+
+cimport "zcvid_ai_infer.h"
+
+pub const AI_U4_GROUP_SIZE: u32 := 32u32
+pub const AI_U4_BYTES_PER_GROUP: u32 := 16u32
+pub const AI_MAX_EXPERTS: u32 := 64u32
+
+pub const KV_PAGE_TOKENS: u32 := 16u32
+pub const KV_MAX_PAGES_PER_SEQ: u32 := 256u32
+
+pub const AI_OK: i32 := 0i32
+pub const AI_ERR_ARG: i32 := -1i32
+pub const AI_ERR_OOM: i32 := -2i32
+pub const AI_ERR_BOUNDS: i32 := -3i32
+pub const AI_ERR_OVERFLOW: i32 := -4i32
+pub const AI_ERR_STATE: i32 := -5i32
+
+pub fn ai_u4_num_groups(cols: u32) -> u32 {
+    zc_ai_u4_num_groups(cols)
+}
+
+pub fn ai_u4_row_bytes(cols: u32) -> u32 {
+    zc_ai_u4_row_bytes(cols)
+}
+
+pub fn ai_u4_pack_pair(lo: u8, hi: u8) -> u8 {
+    zc_ai_u4_pack_pair(lo, hi)
+}
+
+pub fn ai_u4_unpack_lo(packed: u8) -> u8 {
+    zc_ai_u4_unpack_lo(packed)
+}
+
+pub fn ai_u4_unpack_hi(packed: u8) -> u8 {
+    zc_ai_u4_unpack_hi(packed)
+}
+
+pub fn ai_u4_quantize_row(
+    const src: f32[],
+    dst_q4: u8[],
+    dst_scales: f32[],
+    dst_zeros: f32[],
+) {
+    zc_ai_u4_quantize_row(
+        as_ptr(src),
+        u32(src.len),
+        as_mut_bytes_ptr(dst_q4),
+        as_ptr(dst_scales),
+        as_ptr(dst_zeros),
+    )
+}
+
+pub fn ai_u4_quantize_matrix(
+    const src: f32[],
+    rows: u32,
+    cols: u32,
+    dst_q4: u8[],
+    dst_scales: f32[],
+    dst_zeros: f32[],
+) {
+    zc_ai_u4_quantize_matrix(
+        as_ptr(src),
+        rows,
+        cols,
+        as_mut_bytes_ptr(dst_q4),
+        as_ptr(dst_scales),
+        as_ptr(dst_zeros),
+    )
+}
+
+pub fn ai_u4_dequantize_row(
+    const src_q4: u8[],
+    const scales: f32[],
+    const zeros: f32[],
+    dst: f32[],
+) {
+    zc_ai_u4_dequantize_row(
+        as_bytes_ptr(src_q4),
+        as_ptr(scales),
+        as_ptr(zeros),
+        u32(dst.len),
+        as_ptr(dst),
+    )
+}
+
+pub fn ai_u4_gemv(
+    const w_q4: u8[],
+    const scales: f32[],
+    const zeros: f32[],
+    const x: f32[],
+    y: f32[],
+    rows: u32,
+    cols: u32,
+) {
+    zc_ai_u4_gemv(
+        as_bytes_ptr(w_q4),
+        as_ptr(scales),
+        as_ptr(zeros),
+        as_ptr(x),
+        as_ptr(y),
+        rows,
+        cols,
+    )
+}
+
+pub fn ai_u4_gemv_par(
+    const w_q4: u8[],
+    const scales: f32[],
+    const zeros: f32[],
+    const x: f32[],
+    y: f32[],
+    rows: u32,
+    cols: u32,
+    max_threads: u32,
+) {
+    zc_ai_u4_gemv_par(
+        as_bytes_ptr(w_q4),
+        as_ptr(scales),
+        as_ptr(zeros),
+        as_ptr(x),
+        as_ptr(y),
+        rows,
+        cols,
+        max_threads,
+    )
+}
+
+pub fn ai_moe_top2_route(const router_logits: f32[]) -> ZcAiMoeRouteInfo ! i32 {
+    e0_buf := [0u32; 1]
+    e1_buf := [0u32; 1]
+    w0_buf := [0.0f32; 1]
+    w1_buf := [0.0f32; 1]
+    rc := zc_ai_moe_top2_route(
+        as_ptr(router_logits),
+        u32(router_logits.len),
+        as_ptr(e0_buf),
+        as_ptr(e1_buf),
+        as_ptr(w0_buf),
+        as_ptr(w1_buf),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(ZcAiMoeRouteInfo {
+        expert0: e0_buf[0],
+        expert1: e1_buf[0],
+        weight0: w0_buf[0],
+        weight1: w1_buf[0],
+    })
+}
+
+pub fn ai_kv_pool_required_bytes(max_pages: u32, kv_dim: u32) -> u64 {
+    u64(zc_kv_pool_required_bytes(max_pages, kv_dim))
+}
+
+pub fn ai_kv_pool_init(
+    pool: &ZcKvPool,
+    max_pages: u32,
+    kv_dim: u32,
+    backing: u8[],
+) -> i32 ! i32 {
+    rc := zc_kv_pool_init(
+        as_ptr(pool),
+        max_pages,
+        kv_dim,
+        as_mut_bytes_ptr(backing),
+        u64(backing.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn ai_kv_seq_init(seq: &ZcKvSeq) {
+    zc_kv_seq_init(as_ptr(seq))
+}
+
+pub fn ai_kv_fork(pool: &ZcKvPool, src_seq: &ZcKvSeq, dst_seq: &ZcKvSeq) -> i32 ! i32 {
+    rc := zc_kv_fork(as_ptr(pool), as_ptr(src_seq), as_ptr(dst_seq))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn ai_kv_append(
+    pool: &ZcKvPool,
+    seq: &ZcKvSeq,
+    const k_vec: f32[],
+    const v_vec: f32[],
+) -> i32 ! i32 {
+    rc := zc_kv_append(as_ptr(pool), as_ptr(seq), as_ptr(k_vec), as_ptr(v_vec))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn ai_kv_release(pool: &ZcKvPool, seq: &ZcKvSeq) -> i32 ! i32 {
+    rc := zc_kv_release(as_ptr(pool), as_ptr(seq))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn ai_kv_pool_used_pages(pool: &ZcKvPool) -> u32 {
+    zc_kv_pool_used_pages(as_ptr(pool))
+}
+
+pub fn ai_kv_seq_token_len(seq: &ZcKvSeq) -> u32 {
+    zc_kv_seq_token_len(as_ptr(seq))
+}
+
+pub fn ai_kv_seq_refcnt(pool: &ZcKvPool, seq: &ZcKvSeq, logical_page: u32) -> u32 {
+    zc_kv_seq_refcnt(as_ptr(pool), as_ptr(seq), logical_page)
+}
+
+pub fn ai_rmsnorm(const x: f32[], const weight: f32[], out: f32[], eps: f32) {
+    zc_ai_rmsnorm(as_ptr(x), as_ptr(weight), as_ptr(out), u32(x.len), eps)
+}
+
+pub fn ai_rope_apply(vec: f32[], num_heads: u32, head_dim: u32, pos: u32, theta_base: f32) {
+    zc_ai_rope_apply(as_ptr(vec), num_heads, head_dim, pos, theta_base)
+}
+
+pub fn ai_gqa_attention_step(
+    pool: &ZcKvPool,
+    kv_seq: &ZcKvSeq,
+    const q: f32[],
+    const k_cur: f32[],
+    const v_cur: f32[],
+    attn_out: f32[],
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+) -> i32 ! i32 {
+    rc := zc_ai_gqa_attention_step(
+        as_ptr(pool),
+        as_ptr(kv_seq),
+        as_ptr(q),
+        as_ptr(k_cur),
+        as_ptr(v_cur),
+        as_ptr(attn_out),
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn ai_argmax(const logits: f32[]) -> u32 {
+    zc_ai_argmax(as_ptr(logits), u32(logits.len))
+}

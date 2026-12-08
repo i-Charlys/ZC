@@ -1,0 +1,206 @@
+// std/codec.zc — ZC Generalized Sub-1-Bit & Algebraic Operator Codec Engine.
+// Canonical zero-mut wrapper over `csrc/zcvid_subbit_codec.h`.
+// Supports BitNet 1.58-bit, FP4 E2M1, Sub-Bit 0.5-bit VQ, NanoQuant / LittleBit-2
+// factorized binary low-rank (f32 + XNOR/popcount), and Composable ZcLinearOp.
+
+cimport "zcvid_subbit_codec.h"
+
+pub const SUBBIT_OK: i32 := 0i32
+pub const SUBBIT_ERR_ARG: i32 := -1i32
+pub const SUBBIT_ERR_BOUNDS: i32 := -2i32
+pub const SUBBIT_ERR_SCRATCH: i32 := -3i32
+pub const SUBBIT_ERR_MODE: i32 := -4i32
+
+pub const BITNET158_GROUP_SIZE: u32 := 5u32
+pub const BITNET158_LUT_VALID: u32 := 243u32
+pub const FP4_BLOCK_SIZE: u32 := 32u32
+pub const VQ05_GROUP_SIZE: u32 := 16u32
+pub const VQ05_CODEBOOK_SIZE: u32 := 256u32
+
+pub const OP_BITNET158: i32 := 0i32
+pub const OP_FP4_E2M1: i32 := 1i32
+pub const OP_VQ05: i32 := 2i32
+pub const OP_LITTLEBIT: i32 := 3i32
+
+pub fn subbit_popcnt64(x: u64) -> u32 {
+    zc_subbit_popcnt64(x)
+}
+
+pub fn subbit_popcnt64_swar(x: u64) -> u32 {
+    zc_subbit_popcnt64_swar(x)
+}
+
+pub fn bitnet158_row_bytes(cols: u32) -> u32 {
+    zc_bitnet158_row_bytes(cols)
+}
+
+pub fn bitnet158_pack_ternary5(
+    w0: i8,
+    w1: i8,
+    w2: i8,
+    w3: i8,
+    w4: i8,
+) -> u8 {
+    zc_bitnet158_pack_ternary5(w0, w1, w2, w3, w4)
+}
+
+pub fn bitnet158_quantize_matrix(
+    const w_f32: f32[],
+    rows: u32,
+    cols: u32,
+    out_packed: u8[],
+    out_row_scale: f32[],
+) -> i32 ! i32 {
+    rc := zc_bitnet158_quantize_matrix(
+        as_ptr(w_f32),
+        rows,
+        cols,
+        as_mut_bytes_ptr(out_packed),
+        as_ptr(out_row_scale),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet158_gemv(
+    mat: &ZcBitNet158Matrix,
+    const x: f32[],
+    y: f32[],
+) -> i32 ! i32 {
+    rc := zc_bitnet158_gemv(as_ptr(mat), as_ptr(x), as_ptr(y))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn fp4_row_bytes(cols: u32) -> u32 {
+    zc_fp4_row_bytes(cols)
+}
+
+pub fn fp4_num_blocks(cols: u32) -> u32 {
+    zc_fp4_num_blocks(cols)
+}
+
+pub fn fp4_pack_pair(lo: u8, hi: u8) -> u8 {
+    zc_fp4_pack_pair(lo, hi)
+}
+
+pub fn fp4_unpack_lo(packed: u8) -> u8 {
+    zc_fp4_unpack_lo(packed)
+}
+
+pub fn fp4_unpack_hi(packed: u8) -> u8 {
+    zc_fp4_unpack_hi(packed)
+}
+
+pub fn fp4_decode_nibble(nibble: u8) -> f32 {
+    zc_fp4_decode_nibble(nibble)
+}
+
+pub fn fp4_quantize_matrix(
+    const w_f32: f32[],
+    rows: u32,
+    cols: u32,
+    out_packed: u8[],
+    out_block_scales: f32[],
+) -> i32 ! i32 {
+    rc := zc_fp4_quantize_matrix(
+        as_ptr(w_f32),
+        rows,
+        cols,
+        as_mut_bytes_ptr(out_packed),
+        as_ptr(out_block_scales),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn fp4_gemv(
+    mat: &ZcFp4E2M1Matrix,
+    const x: f32[],
+    y: f32[],
+) -> i32 ! i32 {
+    rc := zc_fp4_gemv(as_ptr(mat), as_ptr(x), as_ptr(y))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn vq05_row_bytes(cols: u32) -> u32 {
+    zc_vq05_row_bytes(cols)
+}
+
+pub fn vq05_gemv(
+    mat: &ZcVq05Matrix,
+    const x: f32[],
+    y: f32[],
+) -> i32 ! i32 {
+    rc := zc_vq05_gemv(as_ptr(mat), as_ptr(x), as_ptr(y))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn littlebit_words(len: u32) -> u32 {
+    zc_littlebit_words(len)
+}
+
+pub fn littlebit_scratch_floats(mat: &ZcLittleBitMatrix) -> u64 {
+    u64(zc_littlebit_scratch_floats(as_ptr(mat)))
+}
+
+pub fn littlebit_storage_bytes(mat: &ZcLittleBitMatrix) -> u64 {
+    u64(zc_littlebit_storage_bytes(as_ptr(mat)))
+}
+
+pub fn littlebit_gemv_f32(
+    mat: &ZcLittleBitMatrix,
+    const x: f32[],
+    y: f32[],
+    scratch: f32[],
+) -> i32 ! i32 {
+    rc := zc_littlebit_gemv_f32(
+        as_ptr(mat),
+        as_ptr(x),
+        as_ptr(y),
+        as_ptr(scratch),
+        u64(scratch.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn littlebit_gemv_xnor_popcnt(
+    mat: &ZcLittleBitMatrix,
+    x_bits: &ZcBitSlicedVec,
+    y: f32[],
+    scratch: f32[],
+) -> i32 ! i32 {
+    rc := zc_littlebit_gemv_xnor_popcnt(
+        as_ptr(mat),
+        as_ptr(x_bits),
+        as_ptr(y),
+        as_ptr(scratch),
+        u64(scratch.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn linear_op_scratch_floats(op: ZcLinearOp) -> u64 {
+    u64(zc_linear_op_scratch_floats(op))
+}
+
+pub fn linear_op_apply(
+    op: ZcLinearOp,
+    const x: f32[],
+    y: f32[],
+    scratch: f32[],
+) -> i32 ! i32 {
+    rc := zc_linear_op_apply(
+        op,
+        as_ptr(x),
+        as_ptr(y),
+        as_ptr(scratch),
+        u64(scratch.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}

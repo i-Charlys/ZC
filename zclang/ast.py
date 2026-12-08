@@ -1169,6 +1169,15 @@ class IdentExpr(Expr):
     span: SourceSpan
 
 
+@dataclass(frozen=True)
+class HoleExpr(Expr):
+    """Typed hole (`_?`, `hole(["name"])`) or synthesis placeholder (`synth(["hint"])`)."""
+
+    name: Optional[str]
+    is_synth: bool
+    span: SourceSpan
+
+
 LValue = Union[IdentExpr, FieldExpr, IndexExpr]
 
 
@@ -1299,4 +1308,5 @@ __all__ = [
     "LitExpr",
     "StateTransitionExpr",
     "IdentExpr",
+    "HoleExpr",
 ]

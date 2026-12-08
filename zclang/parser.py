@@ -51,6 +51,7 @@ from zclang.ast import (
     ForEachStmt,
     ForStmt,
     GenericParam,
+    HoleExpr,
     IdentBind,
     IdentExpr,
     IfExpr,
@@ -1819,7 +1820,12 @@ class Parser:
                 requires_list.append(clause_expr)
             else:
                 ensures_list.append(clause_expr)
-        body = self._parse_block()
+        if self._at(TokenKind.FAT_ARROW):
+            arrow_tok = self._advance()
+            expr_body = self._parse_expr()
+            body = Block(stmts=(), tail_expr=expr_body, span=arrow_tok.span.merge(expr_body.span))
+        else:
+            body = self._parse_block()
         return FnDef(
             attrs=attrs,
             name=name_tok.lexeme,
@@ -3385,7 +3391,9 @@ class Parser:
         kw = self._expect(TokenKind.KW_IF)
         start_span = start_span_override or kw.span
         cond_inits, cond, is_bare = self._parse_cond_with_inits()
+        then_used_arrow = False
         if self._at(TokenKind.FAT_ARROW):
+            then_used_arrow = True
             arrow_tok = self._advance()
             st, is_expr = self._parse_single_inline_stmt(require_same_line_as=arrow_tok)
             if is_expr and self._at(TokenKind.KW_ELSE):
@@ -3398,7 +3406,7 @@ class Parser:
         else_branch: Optional[Union[IfExpr, Block]] = None
         end_span = then_block.span
         if self._at(TokenKind.KW_ELSE):
-            self._advance()
+            else_tok = self._advance()
             if self._at(TokenKind.KW_COLD) and self._peek(1).kind == TokenKind.KW_IF:
                 ckw = self._advance()
                 else_branch = self._parse_if_expr(branch_hint="cold", start_span_override=ckw.span)
@@ -3410,6 +3418,13 @@ class Parser:
             elif self._at(TokenKind.FAT_ARROW):
                 earrow = self._advance()
                 est, is_eexpr = self._parse_single_inline_stmt(require_same_line_as=earrow)
+                if is_eexpr:
+                    assert isinstance(est, ExprStmt)
+                    else_branch = Block(stmts=(), tail_expr=est.expr, span=est.span)
+                else:
+                    else_branch = Block(stmts=(est,), tail_expr=None, span=est.span)
+            elif then_used_arrow and not self._at(TokenKind.LBRACE):
+                est, is_eexpr = self._parse_single_inline_stmt(require_same_line_as=else_tok)
                 if is_eexpr:
                     assert isinstance(est, ExprStmt)
                     else_branch = Block(stmts=(), tail_expr=est.expr, span=est.span)
@@ -4366,6 +4381,48 @@ class Parser:
             )
 
         if self._is_ident_like(tok):
+            # Typed hole `_?` (exact adjacent `_` + `?` with no intervening whitespace)
+            if (
+                tok.kind == TokenKind.IDENT
+                and tok.lexeme == "_"
+                and self._peek(1).kind == TokenKind.QUESTION
+                and self._peek(1).span.start_offset == tok.span.end_offset
+            ):
+                u_tok = self._advance()
+                q_tok = self._advance()
+                return HoleExpr(
+                    name=None,
+                    is_synth=False,
+                    span=u_tok.span.merge(q_tok.span),
+                )
+
+            # Contextual typed hole `hole()` / `hole("name")` and synthesis hole `synth()` / `synth("hint")`
+            if (
+                tok.kind == TokenKind.IDENT
+                and tok.lexeme in ("synth", "hole")
+                and self._peek(1).kind == TokenKind.LPAREN
+            ):
+                p2 = self._peek(2)
+                if p2.kind == TokenKind.RPAREN:
+                    h_tok = self._advance()
+                    self._advance()  # '('
+                    rp = self._advance()  # ')'
+                    return HoleExpr(
+                        name=None,
+                        is_synth=(h_tok.lexeme == "synth"),
+                        span=h_tok.span.merge(rp.span),
+                    )
+                if p2.kind == TokenKind.STR_LIT and self._peek(3).kind == TokenKind.RPAREN:
+                    h_tok = self._advance()
+                    self._advance()  # '('
+                    s_tok = self._advance()
+                    rp = self._advance()  # ')'
+                    return HoleExpr(
+                        name=s_tok.str_value,
+                        is_synth=(h_tok.lexeme == "synth"),
+                        span=h_tok.span.merge(rp.span),
+                    )
+
             if self._is_par_reduce_start():
                 return self._parse_par_reduce_expr()
             # `sizeof(Type)` compile-time byte size

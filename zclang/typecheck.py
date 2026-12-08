@@ -39,6 +39,7 @@ from zclang.ast import (
     FnDef,
     ForEachStmt,
     ForStmt,
+    HoleExpr,
     IdentBind,
     IdentExpr,
     IfExpr,
@@ -380,6 +381,26 @@ _RESERVED_BUILTIN_NAMES = frozenset(
     | set(_WIRE_READ_BUILTINS.keys())
     | set(_WIRE_WRITE_BUILTINS.keys())
 )
+
+
+@dataclass(frozen=True)
+class HoleInfo:
+    """Rich context captured at a typed hole (`_?`, `hole()`, `synth()`)."""
+
+    hole_expr: HoleExpr
+    name: Optional[str]
+    is_synth: bool
+    span: SourceSpan
+    expected_type: Optional[Type]
+    enclosing_fn: str
+    enclosing_fn_node: Optional[FnDef]
+    in_scope: Tuple[Tuple[str, Type, bool], ...]
+    path_guards: Tuple[Tuple[Expr, bool], ...]
+    requires: Tuple[Expr, ...]
+    ensures: Tuple[Expr, ...]
+    invariants: Tuple[Expr, ...]
+    for_bounds: Tuple[Tuple[str, Expr, Expr, bool], ...]
+    const_bounds: Tuple[Tuple[str, Optional[int], Optional[int]], ...]
 
 
 @dataclass(frozen=True)
@@ -876,11 +897,16 @@ class TypeChecker:
         self.table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = {}
         self.warnings: List[Diagnostic] = []
         self.errors: ErrorCollector = ErrorCollector(max_errors=50)
+        self.holes: List[HoleInfo] = []
 
         self._scopes: List[Dict[str, _VarBinding]] = []
         self._current_return_type: Type = UNIT_TY
         self._current_fn_name: str = ""
+        self._current_fn_node: Optional[FnDef] = None
         self._current_fn_ret_span: Optional[SourceSpan] = None
+        self._active_path_guards: List[Tuple[Expr, bool]] = []
+        self._active_invariants: List[Expr] = []
+        self._active_for_bounds: List[Tuple[str, Expr, Expr, bool]] = []
         self._in_extern_arg: bool = False
         self._loop_labels: List[Optional[str]] = []
         self._block_frames: List[_BlockYieldFrame] = []
@@ -2505,7 +2531,11 @@ class TypeChecker:
         self._scopes = [{}]
         saved_ret = self._current_return_type
         saved_fn_name = self._current_fn_name
+        saved_fn_node = self._current_fn_node
         saved_fn_ret_span = self._current_fn_ret_span
+        saved_path_guards = self._active_path_guards
+        saved_invariants = self._active_invariants
+        saved_for_bounds = self._active_for_bounds
         saved_loop_labels = self._loop_labels
         saved_block_frames = self._block_frames
         saved_raw_depth = self._raw_depth
@@ -2524,13 +2554,18 @@ class TypeChecker:
             self._bind(p.name, p.ty, p.is_mut, p.explicit_mult, p.ast_node.span, initialized=True)
         self._current_return_type = finfo.return_type
         self._current_fn_name = fdef.name
+        self._current_fn_node = fdef
         self._current_fn_ret_span = fdef.return_type.span if fdef.return_type is not None else fdef.span
+        self._active_path_guards = []
+        self._active_invariants = []
+        self._active_for_bounds = []
         self._loop_labels = []
         self._block_frames = []
         self._raw_depth = 0
         try:
             for req_e in fdef.requires:
                 self._check_expr(req_e, BOOL_TY)
+                self._extract_branch_facts(req_e, True, self._branch_guards)
             if fdef.ensures:
                 self._push_scope()
                 try:
@@ -2543,7 +2578,11 @@ class TypeChecker:
         finally:
             self._current_return_type = saved_ret
             self._current_fn_name = saved_fn_name
+            self._current_fn_node = saved_fn_node
             self._current_fn_ret_span = saved_fn_ret_span
+            self._active_path_guards = saved_path_guards
+            self._active_invariants = saved_invariants
+            self._active_for_bounds = saved_for_bounds
             self._loop_labels = saved_loop_labels
             self._block_frames = saved_block_frames
             self._raw_depth = saved_raw_depth
@@ -3180,7 +3219,15 @@ class TypeChecker:
                             span=stmt.decreases.span,
                         )
                 self._extract_branch_facts(stmt.cond, True, self._branch_guards)
-                self._check_block(stmt.body, expected=None)
+                saved_pg = list(self._active_path_guards)
+                saved_inv = list(self._active_invariants)
+                self._active_path_guards.append((stmt.cond, True))
+                self._active_invariants.extend(stmt.invariants)
+                try:
+                    self._check_block(stmt.body, expected=None)
+                finally:
+                    self._active_path_guards = saved_pg
+                    self._active_invariants = saved_inv
                 for vid in self._assigned - before_assigned:
                     self._missing_branch_spans.setdefault(vid, stmt.span)
             finally:
@@ -3232,7 +3279,15 @@ class TypeChecker:
                             message=f"`decreases(...)` variant expression must have an integer type, found `{dec_ty.pretty()}`",
                             span=stmt.decreases.span,
                         )
-                self._check_block(stmt.body, expected=None)
+                saved_fb = list(self._active_for_bounds)
+                saved_inv = list(self._active_invariants)
+                self._active_for_bounds.append((stmt.var, stmt.start, stmt.end, stmt.inclusive))
+                self._active_invariants.extend(stmt.invariants)
+                try:
+                    self._check_block(stmt.body, expected=None)
+                finally:
+                    self._active_for_bounds = saved_fb
+                    self._active_invariants = saved_inv
                 for vid in self._assigned - before_assigned:
                     self._missing_branch_spans.setdefault(vid, stmt.span)
             finally:
@@ -3463,6 +3518,81 @@ class TypeChecker:
             return self._is_unsuffixed_float_lit(expr.operand)
         return False
 
+    def _handle_hole_expr(self, expr: HoleExpr, expected: Optional[Type]) -> Type:
+        """Record a typed/synthesis hole (`_?`, `hole(...)`, `synth(...)`) and emit non-fatal `E2090`."""
+        eff_expected: Optional[Type] = (
+            expected
+            if (expected is not None and not is_error_type(expected))
+            else (
+                self._expected_hint_ty
+                if (self._expected_hint_ty is not None and not is_error_type(self._expected_hint_ty))
+                else None
+            )
+        )
+        seen_names: Set[str] = set()
+        in_scope_list: List[Tuple[str, Type, bool]] = []
+        const_bounds_list: List[Tuple[str, Optional[int], Optional[int]]] = []
+        for scope in reversed(self._scopes):
+            for b in scope.values():
+                if b.name in seen_names:
+                    continue
+                if b.var_id not in self._assigned:
+                    continue
+                seen_names.add(b.name)
+                in_scope_list.append((b.name, b.ty, b.is_mut))
+                if b.var_id in self._branch_guards.const_bounds:
+                    lo, hi = self._branch_guards.const_bounds[b.var_id]
+                    const_bounds_list.append((b.name, lo, hi))
+        for cname, cinfo in self.consts.items():
+            if cname not in seen_names:
+                seen_names.add(cname)
+                in_scope_list.append((cname, cinfo.ty, False))
+
+        reqs = self._current_fn_node.requires if self._current_fn_node is not None else ()
+        enss = self._current_fn_node.ensures if self._current_fn_node is not None else ()
+        hinfo = HoleInfo(
+            hole_expr=expr,
+            name=expr.name,
+            is_synth=expr.is_synth,
+            span=expr.span,
+            expected_type=eff_expected,
+            enclosing_fn=self._current_fn_name,
+            enclosing_fn_node=self._current_fn_node,
+            in_scope=tuple(in_scope_list),
+            path_guards=tuple(self._active_path_guards),
+            requires=reqs,
+            ensures=enss,
+            invariants=tuple(self._active_invariants),
+            for_bounds=tuple(self._active_for_bounds),
+            const_bounds=tuple(const_bounds_list),
+        )
+        self.holes.append(hinfo)
+
+        exp_str = eff_expected.pretty() if eff_expected is not None else "<unknown>"
+        if expr.is_synth:
+            label = f'synth("{expr.name}")' if expr.name else "synth()"
+            msg = f"synthesis hole `{label}` requires type `{exp_str}` in `{self._current_fn_name or '<top>'}`"
+        else:
+            label = f'hole("{expr.name}")' if expr.name else "_?"
+            msg = f"typed hole `{label}` requires type `{exp_str}` in `{self._current_fn_name or '<top>'}`"
+        self.errors.error(
+            code="E2090",
+            message=msg,
+            span=expr.span,
+            hint="run `zc holes <file.zc>` to inspect bounds/candidates or `zc synth <file.zc> --apply` to synthesize a verified replacement",
+            kind="typed_hole",
+            facts={
+                "hole_name": expr.name,
+                "is_synth": expr.is_synth,
+                "expected_type": exp_str,
+                "enclosing_fn": self._current_fn_name,
+                "in_scope": {n: t.pretty() for n, t, _ in in_scope_list},
+            },
+        )
+        if expected is not None and not is_error_type(expected):
+            return self._record_expr(expr, expected)
+        return self._record_expr(expr, ERROR_TY)
+
     def _unify_numeric_pair(
         self,
         left: Expr,
@@ -3474,6 +3604,30 @@ class TypeChecker:
         """Synthesize/check a pair of expressions expecting matching numeric types."""
         pred = is_numeric_type if allow_float else is_int_type
         kind_desc = "numeric" if allow_float else "integer"
+
+        if isinstance(left, HoleExpr) and isinstance(right, HoleExpr):
+            target = preferred if (preferred is not None and pred(preferred)) else None
+            self._handle_hole_expr(left, target)
+            self._handle_hole_expr(right, target)
+            return target if target is not None else ERROR_TY
+        if isinstance(left, HoleExpr):
+            rt = (
+                self._check_expr(right, preferred)
+                if (preferred is not None and pred(preferred) and self._is_unsuffixed_int_lit(right))
+                else self._synth_expr(right)
+            )
+            target = rt if (not is_error_type(rt) and pred(rt)) else preferred
+            self._handle_hole_expr(left, target)
+            return target if target is not None else ERROR_TY
+        if isinstance(right, HoleExpr):
+            lt = (
+                self._check_expr(left, preferred)
+                if (preferred is not None and pred(preferred) and self._is_unsuffixed_int_lit(left))
+                else self._synth_expr(left)
+            )
+            target = lt if (not is_error_type(lt) and pred(lt)) else preferred
+            self._handle_hole_expr(right, target)
+            return target if target is not None else ERROR_TY
 
         l_unint = self._is_unsuffixed_int_lit(left)
         r_unint = self._is_unsuffixed_int_lit(right)
@@ -3909,9 +4063,14 @@ class TypeChecker:
 
     def _check_expr(self, expr: Expr, expected: Type) -> Type:
         if is_error_type(expected):
+            if isinstance(expr, HoleExpr):
+                return self._handle_hole_expr(expr, None)
             return self._record_expr(expr, ERROR_TY)
         if is_unit_or_void(expected):
             expected = UNIT_TY
+
+        if isinstance(expr, HoleExpr):
+            return self._handle_hole_expr(expr, expected)
 
         if isinstance(expr, UninitExpr):
             raise ZcError.single(
@@ -4403,6 +4562,9 @@ class TypeChecker:
         return actual
 
     def _synth_expr(self, expr: Expr) -> Type:
+        if isinstance(expr, HoleExpr):
+            return self._handle_hole_expr(expr, None)
+
         if isinstance(expr, UninitExpr):
             raise ZcError.single(
                 code="E2001",
@@ -5275,10 +5437,13 @@ class TypeChecker:
                 self._branch_guards = before_guards.copy()
                 self._extract_branch_facts(expr.cond, True, self._branch_guards)
                 self._row_field_guards.append(expr.cond)
+                saved_pg_if = list(self._active_path_guards)
+                self._active_path_guards.append((expr.cond, True))
                 try:
                     self._check_block(expr.then_block, expected=None)
                 finally:
                     self._row_field_guards.pop()
+                    self._active_path_guards = saved_pg_if
                 then_assigned = set(self._assigned)
                 then_div = self._cf_diverged
                 self._assigned = before_assigned
@@ -5288,6 +5453,7 @@ class TypeChecker:
                 if then_div:
                     # Early-exit guard (`if i == j { return; }`): negated cond holds afterwards!
                     self._extract_branch_facts(expr.cond, False, self._branch_guards)
+                    self._active_path_guards.append((expr.cond, False))
                 else:
                     for vid in then_muts:
                         self._branch_guards.invalidate_var(vid)
@@ -5344,7 +5510,12 @@ class TypeChecker:
                 self._assigned = set(before_assigned)
                 self._branch_guards = before_guards.copy()
                 self._extract_branch_facts(expr.cond, True, self._branch_guards)
-                self._check_block(expr.then_block, expected=expected)
+                saved_pg_exp = list(self._active_path_guards)
+                self._active_path_guards = saved_pg_exp + [(expr.cond, True)]
+                try:
+                    self._check_block(expr.then_block, expected=expected)
+                finally:
+                    self._active_path_guards = saved_pg_exp
                 then_a, then_d, then_t = (
                     set(self._assigned),
                     self._cf_diverged,
@@ -5357,10 +5528,14 @@ class TypeChecker:
                 self._cf_escaped_targets = set()
                 self._branch_guards = before_guards.copy()
                 self._extract_branch_facts(expr.cond, False, self._branch_guards)
-                if isinstance(expr.else_branch, Block):
-                    self._check_block(expr.else_branch, expected=expected)
-                else:
-                    self._check_if_expr(expr.else_branch, expected=expected)
+                self._active_path_guards = saved_pg_exp + [(expr.cond, False)]
+                try:
+                    if isinstance(expr.else_branch, Block):
+                        self._check_block(expr.else_branch, expected=expected)
+                    else:
+                        self._check_if_expr(expr.else_branch, expected=expected)
+                finally:
+                    self._active_path_guards = saved_pg_exp
                 else_a, else_d, else_t = (
                     set(self._assigned),
                     self._cf_diverged,
@@ -5431,7 +5606,12 @@ class TypeChecker:
             self._assigned = set(before_assigned)
             self._branch_guards = before_guards.copy()
             self._extract_branch_facts(expr.cond, True, self._branch_guards)
-            then_ty = self._check_block(expr.then_block, expected=None)
+            saved_pg_syn = list(self._active_path_guards)
+            self._active_path_guards = saved_pg_syn + [(expr.cond, True)]
+            try:
+                then_ty = self._check_block(expr.then_block, expected=None)
+            finally:
+                self._active_path_guards = saved_pg_syn
             then_a, then_d, then_t = (
                 set(self._assigned),
                 self._cf_diverged,
@@ -5446,11 +5626,15 @@ class TypeChecker:
             self._extract_branch_facts(expr.cond, False, self._branch_guards)
 
             if then_d and expr.then_block.tail_expr is None:
-                else_ty = (
-                    self._check_block(expr.else_branch, expected=None)
-                    if isinstance(expr.else_branch, Block)
-                    else self._check_if_expr(expr.else_branch, expected=None)
-                )
+                self._active_path_guards = saved_pg_syn + [(expr.cond, False)]
+                try:
+                    else_ty = (
+                        self._check_block(expr.else_branch, expected=None)
+                        if isinstance(expr.else_branch, Block)
+                        else self._check_if_expr(expr.else_branch, expected=None)
+                    )
+                finally:
+                    self._active_path_guards = saved_pg_syn
                 else_a, else_d, else_t = (
                     set(self._assigned),
                     self._cf_diverged,
@@ -5462,10 +5646,14 @@ class TypeChecker:
                 return self._record_expr(expr, else_ty)
 
             exp_else: Optional[Type] = None if is_error_type(then_ty) else then_ty
-            if isinstance(expr.else_branch, Block):
-                else_ty = self._check_block(expr.else_branch, expected=exp_else)
-            else:
-                else_ty = self._check_if_expr(expr.else_branch, expected=exp_else)
+            self._active_path_guards = saved_pg_syn + [(expr.cond, False)]
+            try:
+                if isinstance(expr.else_branch, Block):
+                    else_ty = self._check_block(expr.else_branch, expected=exp_else)
+                else:
+                    else_ty = self._check_if_expr(expr.else_branch, expected=exp_else)
+            finally:
+                self._active_path_guards = saved_pg_syn
             else_a, else_d, else_t = (
                 set(self._assigned),
                 self._cf_diverged,
@@ -10880,4 +11068,16 @@ def check_program(prog: Program) -> TypeCheckResult:
     return TypeChecker(prog).check()
 
 
-__all__ = ["TypeChecker", "check_program"]
+def inspect_program_holes(
+    prog: Program,
+) -> Tuple[List[HoleInfo], List[Diagnostic], Optional[TypeCheckResult]]:
+    """Run Pass 1 collecting all typed/synthesis holes (`_?`, `hole()`, `synth()`) in one pass."""
+    checker = TypeChecker(prog)
+    try:
+        tc = checker.check()
+        return list(checker.holes), list(checker.warnings), tc
+    except ZcError as err:
+        return list(checker.holes), list(err.diagnostics) + list(checker.warnings), None
+
+
+__all__ = ["HoleInfo", "TypeChecker", "check_program", "inspect_program_holes"]

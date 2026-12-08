@@ -2231,7 +2231,7 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
         "`zc test`, `zc clean`, `zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
-        "`zc fix <file.zc> [--dry-run]`, `zc lsp`, "
+        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, `zc lsp`, "
         "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
         if prog == "zc"
         else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
@@ -3012,6 +3012,224 @@ def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def cmd_holes(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc holes <file.zc> [--diag=ai|human|json]`."""
+    from zclang.neurosym import inspect_holes
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} holes",
+        description="Inspect typed holes (`_?`, `hole()`, `synth()`) with exact expected types, Farkas bounds, and obligations.",
+    )
+    parser.add_argument("file", help="Path to `.zc` file to inspect")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    zc_path = Path(ns.file)
+    try:
+        source = zc_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} holes: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    try:
+        report = inspect_holes(source, filename=str(zc_path))
+    except ZcError as err:
+        print(
+            _format_diagnostics_for_mode(
+                err.diagnostics,
+                diag_mode=ns.diag,
+                primary_file=str(zc_path),
+                source=source,
+                exit_code=err.exit_code,
+            ),
+            file=sys.stderr,
+        )
+        return err.exit_code
+
+    payload = report.to_dict()
+    if ns.diag == "ai":
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    elif ns.diag == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        if not report.holes:
+            print(f"{zc_path}: 0 holes ({report.elapsed_ms} ms)")
+        else:
+            print(f"{zc_path}: {len(report.holes)} hole(s) ({report.elapsed_ms} ms)")
+            for h in report.holes:
+                tag = "synth" if h.is_synth else "hole"
+                name_part = f' "{h.name}"' if h.name else ""
+                print(f"  [{h.index}] {h.loc} ({tag}{name_part}) in `{h.enclosing_fn}`: expected `{h.expected_type}`")
+                if h.in_scope:
+                    scope_parts = []
+                    for b in h.in_scope:
+                        if b.bounds is not None:
+                            scope_parts.append(f"{b.name}: {b.type_name} [{b.bounds['min']}..{b.bounds['max']}]")
+                        else:
+                            scope_parts.append(f"{b.name}: {b.type_name}")
+                    print(f"      in_scope: {', '.join(scope_parts)}")
+                if h.obligations:
+                    print(f"      ensures: {'; '.join(h.obligations)}")
+                if h.candidates:
+                    print(f"      candidates: {', '.join(h.candidates[:5])}")
+    return EXIT_OK
+
+
+def cmd_synth(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc synth <file.zc> [--apply] [--dry-run] [--diag=ai|human|json]`."""
+    from zclang.errors import EXIT_TYPE
+    from zclang.neurosym import synthesize_source
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} synth",
+        description="Synthesize and formally prove (Farkas CEGIS) replacements for `synth()` / `_?` holes.",
+    )
+    parser.add_argument("file", help="Path to `.zc` file containing holes")
+    parser.add_argument("--apply", action="store_true", help="Write verified synthesized replacements directly to `<file.zc>`")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview synthesized diff without modifying `<file.zc>`")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    zc_path = Path(ns.file)
+    try:
+        source = zc_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} synth: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    try:
+        solutions, diags, patched, elapsed_ms = synthesize_source(source, filename=str(zc_path))
+    except ZcError as err:
+        print(
+            _format_diagnostics_for_mode(
+                err.diagnostics,
+                diag_mode=ns.diag,
+                primary_file=str(zc_path),
+                source=source,
+                exit_code=err.exit_code,
+            ),
+            file=sys.stderr,
+        )
+        return err.exit_code
+
+    applied = False
+    diff_text = format_unified_diff(source, patched, str(zc_path)) if patched != source else ""
+    if ns.apply and not ns.dry_run and patched != source:
+        try:
+            zc_path.write_text(patched, encoding="utf-8")
+            applied = True
+        except OSError as exc:
+            print(f"{prog} synth: error[E0002]: cannot write `{zc_path}`: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+
+    has_unsat = any(d.code == "E2091" for d in diags)
+    rc = EXIT_TYPE if has_unsat else EXIT_OK
+
+    if ns.diag in ("ai", "json"):
+        payload: Dict[str, Any] = {
+            "status": "unsatisfiable" if has_unsat else "synthesized",
+            "file": str(zc_path),
+            "exit_code": rc,
+            "applied": applied,
+            "dry_run": bool(ns.dry_run),
+            "elapsed_ms": elapsed_ms,
+            "solutions": [s.to_dict() for s in solutions],
+            "diagnostics": [d.to_dict() for d in diags],
+            "diff": diff_text,
+        }
+        if ns.diag == "ai":
+            print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+        else:
+            print(json.dumps(payload, indent=2))
+    else:
+        for sol in solutions:
+            if sol.verified:
+                print(
+                    f"synthesized `{sol.enclosing_fn}` ({sol.hole_loc}): `{sol.code}` "
+                    f"[{sol.proof_kind}, iters={sol.cegis_iters}, pruned={sol.counterexamples_pruned}, {sol.elapsed_ms} ms]"
+                )
+            else:
+                print(
+                    f"{sol.hole_loc}: error[{sol.error_code or 'E2091'}]: "
+                    f"synthesis failed in `{sol.enclosing_fn}` ({sol.proof_kind}): {sol.reason}",
+                    file=sys.stderr,
+                )
+        if applied:
+            print(f"applied verified synthesis edits to `{zc_path}`")
+        elif ns.dry_run and diff_text:
+            print(diff_text, end="" if diff_text.endswith("\n") else "\n")
+    return rc
+
+
+def cmd_agent_loop(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc agent-loop <file.zc> [--diag=ai|json|human]` single-call sub-50ms oracle."""
+    from zclang.neurosym import run_agent_loop
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} agent-loop",
+        description="Single-call sub-50ms JSON oracle combining diagnostics, holes, synthesized fixes, and contract verification.",
+    )
+    parser.add_argument("file", help="Path to `.zc` file to analyze")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["ai", "json", "human"],
+        default="ai",
+        help="Output format (`ai` default, `json`, or `human`)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Reject Tier-3 non-linear contracts with E5205",
+    )
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    zc_path = Path(ns.file)
+    try:
+        source = zc_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} agent-loop: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    payload = run_agent_loop(source, filename=str(zc_path), strict_contracts=bool(ns.strict))
+    if ns.diag == "ai":
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    elif ns.diag == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"agent-loop `{zc_path}`: status={payload['status']} "
+            f"diags={len(payload['diagnostics'])} holes={len(payload['holes'])} "
+            f"synth={len(payload['synthesized_fixes'])} "
+            f"proof_cert_ready={payload['proof_cert_ready']} ({payload['elapsed_ms']} ms)"
+        )
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -3033,6 +3251,12 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_verify(raw_argv[1:], prog=cli_prog)
         if sub == "bridge":
             return cmd_bridge(raw_argv[1:], prog=cli_prog)
+        if sub == "holes":
+            return cmd_holes(raw_argv[1:], prog=cli_prog)
+        if sub == "synth":
+            return cmd_synth(raw_argv[1:], prog=cli_prog)
+        if sub == "agent-loop":
+            return cmd_agent_loop(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -3245,5 +3469,8 @@ __all__ = [
     "cmd_fix",
     "cmd_verify",
     "cmd_bridge",
+    "cmd_holes",
+    "cmd_synth",
+    "cmd_agent_loop",
     "main",
 ]
