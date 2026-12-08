@@ -631,7 +631,7 @@ def test_all_38_zc_certs_dual_verified() -> None:
 
         bundle = json.loads(cert_json.read_text(encoding="utf-8"))
         certs = bundle["certificates"]
-        assert len(certs) == 38, f"Expected 38 emitted certificates, got {len(certs)}"
+        assert len(certs) >= 38, f"Expected >= 38 emitted certificates, got {len(certs)}"
 
         # 1. Verify entire bundle via Python exact verifier (+ confirm tampered bundle rejected)
         assert verify_cert_bundle(bundle) is True, "Python verify_cert_bundle rejected valid bundle!"

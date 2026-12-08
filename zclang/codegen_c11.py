@@ -14462,9 +14462,11 @@ class _C11Codegen:
             "#ifdef ZC_PAR_FORCE_THREADS",
             "    uint32_t nt = (uint32_t)(ZC_PAR_FORCE_THREADS);",
             "    if (nt < 1u) { nt = 1u; }",
-            "#else",
+            "#elif defined(_SC_NPROCESSORS_ONLN)",
             "    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);",
             "    uint32_t nt = (ncpu > 1L) ? (uint32_t)ncpu : 1u;",
+            "#else",
+            "    uint32_t nt = 4u;",
             "#endif",
             "    if (nt > ZC_PAR_MAX_WORKERS) { nt = ZC_PAR_MAX_WORKERS; }",
             "    p->nthreads = nt;",
@@ -14599,7 +14601,7 @@ class _C11Codegen:
             "    SYSTEM_INFO si;",
             "    GetSystemInfo(&si);",
             "    if (si.dwNumberOfProcessors > 1u) { nt = (uint32_t)si.dwNumberOfProcessors; }",
-            "#else",
+            "#elif defined(_SC_NPROCESSORS_ONLN)",
             "    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);",
             "    if (ncpu > 1L) { nt = (uint32_t)ncpu; }",
             "#endif",
@@ -15348,7 +15350,7 @@ class _C11Codegen:
             f"}} {slot_struct_name};"
         )
         self._par_loop_defs.append(
-            f"static inline void {push_fn_name}({slot_struct_name} *slot, {c_ty} v, uint8_t ch, uint64_t end_b) {{\n"
+            f"static ZC_RT_UNUSED inline void {push_fn_name}({slot_struct_name} *slot, {c_ty} v, uint8_t ch, uint64_t end_b) {{\n"
             f"    while (slot->len > 0u && slot->h[slot->len - 1u] == ch && ch < 62u &&\n"
             f"           (end_b & ((UINT64_C(1) << (ch + 1u)) - UINT64_C(1))) == UINT64_C(0)) {{\n"
             f"        slot->len--;\n"
