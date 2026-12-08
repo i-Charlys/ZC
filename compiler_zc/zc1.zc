@@ -1,0 +1,4750 @@
+// compiler_zc/zc1.zc — ZC Stage-1 Native Self-Hosted Incremental Compiler
+//
+// 100% pure canonical zero-`mut` ZC:
+//   - Zero `malloc` (flat `uninit` arenas & slices)
+//   - Native single-pass Lexer with exact line/col tracking
+//   - Native Recursive-Descent / Pratt Parser -> Flat Arena AST (reused per fn)
+//   - Native DBSP-style 64-bit FNV-1a Function-Level Incremental Dependency Cache
+//   - Native ISO C11 Code Emitter (-std=c11 -O3 -Wall -Wextra -Werror clean)
+//
+// CLI:
+//   zc1 <input.zc> <output.c> [--cache <cache_file>] [--incremental <edited.zc>] [--bench-iters N]
+
+import "std/io"
+import "std/env"
+import "std/mmap"
+import "std/time"
+
+// =========================================================================
+// 1. Arena Capacities & Constants
+// =========================================================================
+
+const MAX_SRC: i64 := 65536
+const MAX_OUT: i64 := 131072
+const MAX_CACHE_BYTES: i64 := 131072
+const MAX_TOKS: i64 := 12288
+const MAX_NODES: i64 := 2048
+const MAX_STRUCTS: i64 := 64
+const MAX_FIELDS: i64 := 512
+const MAX_ENUMS: i64 := 64
+const MAX_FLAGS: i64 := 64
+const MAX_VARIANTS: i64 := 512
+const MAX_CONSTS: i64 := 128
+const MAX_FNS: i64 := 256
+const MAX_PARAMS: i64 := 1024
+const MAX_LOCALS: i64 := 128
+const MAX_CACHE_ENTRIES: i64 := 256
+const CACHE_SLOTS: i64 := 512
+const SYM_DEP_SLOTS: i64 := 1024
+const MAX_PARSE_DEPTH: i32 := 64
+
+const FNV_OFFSET: u64 := 14695981039346656037u64
+const FNV_PRIME: u64 := 1099511628211u64
+const CACHE_MAGIC: u64 := 0x5A43_3143_4143_4845u64
+
+// =========================================================================
+// 2. Core Enums, Flags, and Flat Arena Structs
+// =========================================================================
+
+enum TokKind: u8 {
+    Eof = 0
+    Ident = 1
+    IntLit = 2
+    CharLit = 3
+    ByteStrLit = 4
+    StrLit = 5
+
+    KwFn = 10
+    KwStruct = 11
+    KwEnum = 12
+    KwFlags = 13
+    KwConst = 14
+    KwPub = 15
+    KwIf = 16
+    KwElse = 17
+    KwWhile = 18
+    KwFor = 19
+    KwIn = 20
+    KwSwitch = 21
+    KwReturn = 22
+    KwStop = 23
+    KwNext = 24
+    KwAnd = 25
+    KwOr = 26
+    KwNot = 27
+    KwTrue = 28
+    KwFalse = 29
+    KwAs = 30
+    KwUninit = 31
+    KwCold = 32
+    KwHot = 33
+
+    LParen = 40
+    RParen = 41
+    LBrace = 42
+    RBrace = 43
+    LBracket = 44
+    RBracket = 45
+    Comma = 46
+    Colon = 47
+    Semi = 48
+    Dot = 49
+    DotDot = 50
+    DotDotEq = 51
+    ColonEq = 52
+    Arrow = 53
+    FatArrow = 54
+    Eq = 55
+    EqEq = 56
+    BangEq = 57
+    Lt = 58
+    LtEq = 59
+    Gt = 60
+    GtEq = 61
+    Plus = 62
+    Minus = 63
+    Star = 64
+    Slash = 65
+    Percent = 66
+    PlusWrap = 67
+    MinusWrap = 68
+    StarWrap = 69
+    PlusEq = 70
+    MinusEq = 71
+    StarEq = 72
+    SlashEq = 73
+    PercentEq = 74
+    Amp = 75
+    Pipe = 76
+    Caret = 77
+    Tilde = 78
+    Bang = 79
+    AmpAmp = 80
+    PipePipe = 81
+    Shl = 82
+    Shr = 83
+    AmpEq = 84
+    PipeEq = 85
+    CaretEq = 86
+    ShlEq = 87
+    ShrEq = 88
+    Question = 89
+    Error = 99
+}
+
+enum BaseType: u8 {
+    Void = 0
+    Bool = 1
+    U8 = 2
+    U16 = 3
+    U32 = 4
+    U64 = 5
+    I8 = 6
+    I16 = 7
+    I32 = 8
+    I64 = 9
+    Usize = 10
+    Isize = 11
+    F32 = 12
+    F64 = 13
+    CStr = 14
+    Struct = 15
+    Enum = 16
+    Flags = 17
+}
+
+flags TypeFlags: u8 {
+    None = 0
+    IsRef = 1
+    IsSlice = 2
+    IsConst = 4
+    IsArray = 8
+}
+
+flags CompileFlags: u8 {
+    None = 0
+    HasCacheFile = 1
+    IncrementalMem = 2
+    BenchMode = 4
+}
+
+enum NodeKind: u8 {
+    IntLit = 1
+    CharLit = 2
+    BoolLit = 3
+    StrLit = 4
+    ByteStrLit = 5
+    Ident = 6
+    Unary = 7
+    Binary = 8
+    Cast = 9
+    Call = 10
+    Index = 11
+    SubSlice = 12
+    Field = 13
+    StructLit = 14
+    FieldInit = 15
+    ArrayLit = 16
+    ArrayFill = 17
+    SwitchExpr = 18
+    SwitchArm = 19
+    PatRange = 20
+    Uninit = 21
+
+    Block = 30
+    VarDecl = 31
+    Assign = 32
+    IfStmt = 33
+    WhileStmt = 34
+    ForStmt = 35
+    ReturnStmt = 36
+    StopStmt = 37
+    NextStmt = 38
+    ExprStmt = 39
+}
+
+enum ParseMode: u8 {
+    Expr = 0
+    Unary = 1
+    Postfix = 2
+    Primary = 3
+    Switch = 4
+    Block = 5
+    If = 6
+    Stmt = 7
+}
+
+enum EmitExprMode: u8 {
+    Expr = 0
+    Arg = 1
+}
+
+enum EmitStmtMode: u8 {
+    Stmt = 0
+    Block = 1
+    Switch = 2
+}
+
+struct Tok {
+    start: u32
+    line: u32
+    col: u32
+    len: u16
+    kind: TokKind
+    flags: u8
+}
+
+struct LexBuf {
+    toks: Tok[12288]
+    count: i64
+    err_count: i32
+}
+
+struct TypeRef {
+    base: BaseType
+    tflags: TypeFlags
+    sym_idx: i16
+    arr_len: u32
+}
+
+struct FieldDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    ty: TypeRef
+}
+
+struct StructDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    sig_hash: u64
+    field_start: i32
+    field_count: i32
+}
+
+struct VariantDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    val: i64
+}
+
+struct EnumDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    sig_hash: u64
+    underlying: BaseType
+    var_start: i32
+    var_count: i32
+}
+
+struct FlagsDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    sig_hash: u64
+    underlying: BaseType
+    var_start: i32
+    var_count: i32
+}
+
+struct ConstDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    sig_hash: u64
+    ty: TypeRef
+    val_tok_start: i32
+    val_tok_end: i32
+    has_type: bool
+}
+
+struct ParamDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    ty: TypeRef
+}
+
+struct FnDef {
+    name_start: u32
+    name_len: u32
+    name_hash: u64
+    sig_hash: u64
+    body_hash: u64
+    dep_hash: u64
+    ret_ty: TypeRef
+    param_start: i32
+    param_count: i32
+    body_tok_start: i32
+    body_tok_end: i32
+    emit_off: u32
+    emit_len: u32
+    is_pub: bool
+}
+
+struct SymTab {
+    structs: StructDef[64]
+    struct_count: i32
+    fields: FieldDef[512]
+    field_count: i32
+    enums: EnumDef[64]
+    enum_count: i32
+    flags_defs: FlagsDef[64]
+    flags_count: i32
+    variants: VariantDef[512]
+    variant_count: i32
+    consts: ConstDef[128]
+    const_count: i32
+    fns: FnDef[256]
+    fn_count: i32
+    params: ParamDef[1024]
+    param_count: i32
+    err_count: i32
+    global_sig_hash: u64
+    dep_keys: u64[1024]
+    dep_sigs: u64[1024]
+}
+
+struct AstNode {
+    kind: NodeKind
+    op: TokKind
+    ty: TypeRef
+    tok: i32
+    a: i32
+    b: i32
+    c: i32
+    next_sib: i32
+    aux: i32
+}
+
+struct AstArena {
+    nodes: AstNode[2048]
+    count: i32
+    pos: i32
+    end_pos: i32
+    depth: i32
+    err_count: i32
+}
+
+struct LocalVar {
+    name_hash: u64
+    ty: TypeRef
+}
+
+struct LocalScope {
+    vars: LocalVar[128]
+    count: i32
+    tmp_id: i32
+    cur_ret_ty: TypeRef
+}
+
+struct OutBuf {
+    data: u8[131072]
+    len: i64
+    overflow: bool
+}
+
+struct CacheEntry {
+    name_hash: u64
+    sig_hash: u64
+    body_hash: u64
+    dep_hash: u64
+    c_off: u32
+    c_len: u32
+}
+
+struct IncCache {
+    entries: CacheEntry[256]
+    entry_count: i32
+    slots: i16[512]
+    c_buf: u8[131072]
+    c_len: i64
+    global_sig_hash: u64
+}
+
+struct CompileStats {
+    tokens: i64
+    fns_total: i64
+    fns_recompiled: i64
+    fns_cached: i64
+    out_bytes: i64
+    compile_us: i64
+    err_count: i32
+}
+
+// =========================================================================
+// 3. Low-Level Hashing, Byte Slices, LE Codec, and Output Buffer Helpers
+// =========================================================================
+
+fn fnv1a_bytes(s: const u8[]) -> u64 {
+    h: u64 := FNV_OFFSET
+    for i in 0..s.len {
+        h = (h ^ u64(s[i])) *% FNV_PRIME
+    }
+    h
+}
+
+fn fnv1a_span(src: const u8[], start: i64, length: i64) -> u64 {
+    h: u64 := FNV_OFFSET
+    end := start + length
+    for i in start..end {
+        h = (h ^ u64(src[i])) *% FNV_PRIME
+    }
+    h
+}
+
+fn fnv1a_mix_u64(h: u64, v: u64) -> u64 {
+    acc := h
+    acc = (acc ^ (v & 0xFFu64)) *% FNV_PRIME
+    acc = (acc ^ ((v >> 8u64) & 0xFFu64)) *% FNV_PRIME
+    acc = (acc ^ ((v >> 16u64) & 0xFFu64)) *% FNV_PRIME
+    acc = (acc ^ ((v >> 24u64) & 0xFFu64)) *% FNV_PRIME
+    acc = (acc ^ ((v >> 32u64) & 0xFFu64)) *% FNV_PRIME
+    acc = (acc ^ ((v >> 40u64) & 0xFFu64)) *% FNV_PRIME
+    acc = (acc ^ ((v >> 48u64) & 0xFFu64)) *% FNV_PRIME
+    acc = (acc ^ ((v >> 56u64) & 0xFFu64)) *% FNV_PRIME
+    acc
+}
+
+fn bytes_eq(a: const u8[], b: const u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn span_eq_lit(src: const u8[], start: i64, length: i64, lit: const u8[]) -> bool {
+    if length != lit.len {
+        return false
+    }
+    for i in 0..length {
+        if src[start + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn put_u32_le(dst: u8[], off: i64, v: u32) {
+    dst[off] = u8(v & 0xFFu32)
+    dst[off + 1] = u8((v >> 8u32) & 0xFFu32)
+    dst[off + 2] = u8((v >> 16u32) & 0xFFu32)
+    dst[off + 3] = u8((v >> 24u32) & 0xFFu32)
+}
+
+fn get_u32_le(src: const u8[], off: i64) -> u32 {
+    u32(src[off]) | (u32(src[off + 1]) << 8u32) | (u32(src[off + 2]) << 16u32) | (u32(src[off + 3]) << 24u32)
+}
+
+fn put_u64_le(dst: u8[], off: i64, v: u64) {
+    for k in 0..=7 {
+        dst[off + k] = u8((v >> u64(k * 8)) & 0xFFu64)
+    }
+}
+
+fn get_u64_le(src: const u8[], off: i64) -> u64 {
+    v: u64 := 0u64
+    for k in 0..=7 {
+        v |= u64(src[off + k]) << u64(k * 8)
+    }
+    v
+}
+
+fn out_byte(out: &OutBuf, b: u8) {
+    if out.len < MAX_OUT {
+        out.data[out.len] = b
+        out.len += 1
+    } else {
+        out.overflow = true
+    }
+}
+
+fn out_bytes(out: &OutBuf, s: const u8[]) {
+    n := s.len
+    if out.len + n <= MAX_OUT {
+        base := out.len
+        for i in 0..n {
+            out.data[base + i] = s[i]
+        }
+        out.len = base + n
+    } else {
+        out.overflow = true
+    }
+}
+
+fn out_span(out: &OutBuf, src: const u8[], start: i64, length: i64) {
+    if length <= 0 {
+        return
+    }
+    if out.len + length <= MAX_OUT {
+        base := out.len
+        for i in 0..length {
+            out.data[base + i] = src[start + i]
+        }
+        out.len = base + length
+    } else {
+        out.overflow = true
+    }
+}
+
+fn out_u64(out: &OutBuf, val: u64) {
+    if val == 0u64 {
+        out_byte(&out, '0')
+        return
+    }
+    digits: u8[24] := uninit
+    n := 0
+    v := val
+    for _d in 0..24 {
+        if v == 0u64 {
+            stop
+        }
+        digits[n] = '0' + u8(v % 10u64)
+        v = v / 10u64
+        n += 1
+    }
+    i := n - 1
+    for _k in 0..24 {
+        if i < 0 {
+            stop
+        }
+        out_byte(&out, digits[i])
+        i -= 1
+    }
+}
+
+fn out_i64(out: &OutBuf, val: i64) {
+    if val < 0 {
+        out_byte(&out, '-')
+        // Safe negation without UB on i64::MIN
+        uv := (0u64 -% u64(val))
+        out_u64(&out, uv)
+    } else {
+        out_u64(&out, u64(val))
+    }
+}
+
+fn out_indent(out: &OutBuf, level: i32) {
+    for _i in 0..i64(level) {
+        out_bytes(&out, b"    ")
+    }
+}
+
+fn parse_i64_slice(s: const u8[]) -> i64 {
+    acc := 0
+    for i in 0..s.len {
+        c := s[i]
+        if c >= '0' && c <= '9' {
+            acc = acc * 10 + i64(c - '0')
+        }
+    }
+    acc
+}
+
+fn hex_val(c: u8) -> i32 {
+    switch c {
+        '0'..='9' => i32(c - '0')
+        'a'..='f' => i32(c - 'a') + 10i32
+        'A'..='F' => i32(c - 'A') + 10i32
+        _ => -1i32
+    }
+}
+
+fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+fn decode_char_lit(src: const u8[], tok: Tok) -> u8 {
+    s := i64(tok.start)
+    length := i64(tok.len)
+    if length < 3 {
+        return 0u8
+    }
+    if src[s + 1] != '\\' {
+        return src[s + 1]
+    }
+    if length < 4 {
+        return 0u8
+    }
+    esc := src[s + 2]
+    switch esc {
+        'n' => '\n'
+        'r' => '\r'
+        't' => '\t'
+        '0' => '\0'
+        '\\' => '\\'
+        '\'' => '\''
+        '\"' => '\"'
+        'x' => {
+            if length >= 6 {
+                hi := hex_val(src[s + 3])
+                lo := hex_val(src[s + 4])
+                if hi >= 0i32 && lo >= 0i32 {
+                    return u8((hi << 4i32) | lo)
+                }
+            }
+            0u8
+        }
+        _ => esc
+    }
+}
+
+fn parse_int_tok_val(src: const u8[], tok: Tok) -> u64 {
+    s := i64(tok.start)
+    e := s + i64(tok.len)
+    i := s
+    base: u64 := 10u64
+    if i + 2 <= e && src[i] == '0' {
+        if src[i + 1] == 'x' || src[i + 1] == 'X' {
+            base = 16u64
+            i += 2
+        } else if src[i + 1] == 'b' || src[i + 1] == 'B' {
+            base = 2u64
+            i += 2
+        } else if src[i + 1] == 'o' || src[i + 1] == 'O' {
+            base = 8u64
+            i += 2
+        }
+    }
+    acc: u64 := 0u64
+    for _step in 0..128 {
+        if i >= e {
+            stop
+        }
+        c := src[i]
+        if c == '_' {
+            i += 1
+            next
+        }
+        if base == 16u64 {
+            hv := hex_val(c)
+            if hv < 0i32 {
+                stop
+            }
+            acc = acc *% 16u64 +% u64(hv)
+        } else {
+            if c < '0' || c > '9' {
+                stop
+            }
+            acc = acc *% base +% u64(c - '0')
+        }
+        i += 1
+    }
+    acc
+}
+
+fn int_tok_suffix_type(src: const u8[], tok: Tok) -> BaseType {
+    s := i64(tok.start)
+    e := s + i64(tok.len)
+    // Scan from start past prefix + digits/underscores
+    i := s
+    is_hex := false
+    if i + 2 <= e && src[i] == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X') {
+        is_hex = true
+        i += 2
+    } else if i + 2 <= e && src[i] == '0' && (src[i + 1] == 'b' || src[i + 1] == 'B' || src[i + 1] == 'o' || src[i + 1] == 'O') {
+        i += 2
+    }
+    // Check if suffix starts at 'u' or 'i' near end
+    // For hex literals, 'u' and 'i' are NOT hex digits so scanning forward finds exact suffix start!
+    for _step in 0..128 {
+        if i >= e {
+            stop
+        }
+        c := src[i]
+        if c == 'u' || c == 'i' {
+            stop
+        }
+        if is_hex {
+            if c != '_' && hex_val(c) < 0i32 {
+                stop
+            }
+        } else {
+            if c != '_' && (c < '0' || c > '9') {
+                stop
+            }
+        }
+        i += 1
+    }
+    if i >= e {
+        return BaseType.I64
+    }
+    slen := e - i
+    if span_eq_lit(src, i, slen, b"u8") {
+        return BaseType.U8
+    }
+    if span_eq_lit(src, i, slen, b"u16") {
+        return BaseType.U16
+    }
+    if span_eq_lit(src, i, slen, b"u32") {
+        return BaseType.U32
+    }
+    if span_eq_lit(src, i, slen, b"u64") {
+        return BaseType.U64
+    }
+    if span_eq_lit(src, i, slen, b"i8") {
+        return BaseType.I8
+    }
+    if span_eq_lit(src, i, slen, b"i16") {
+        return BaseType.I16
+    }
+    if span_eq_lit(src, i, slen, b"i32") {
+        return BaseType.I32
+    }
+    if span_eq_lit(src, i, slen, b"i64") {
+        return BaseType.I64
+    }
+    if span_eq_lit(src, i, slen, b"usize") {
+        return BaseType.Usize
+    }
+    if span_eq_lit(src, i, slen, b"isize") {
+        return BaseType.Isize
+    }
+    BaseType.I64
+}
+
+// =========================================================================
+// 4. Native Single-Pass Lexer (Zero Malloc, Exact Line/Col Tracking)
+// =========================================================================
+
+fn classify_keyword(src: const u8[], start: i64, length: i64) -> TokKind {
+    switch length {
+        2 => {
+            if span_eq_lit(src, start, length, b"fn") {
+                return TokKind.KwFn
+            }
+            if span_eq_lit(src, start, length, b"if") {
+                return TokKind.KwIf
+            }
+            if span_eq_lit(src, start, length, b"in") {
+                return TokKind.KwIn
+            }
+            if span_eq_lit(src, start, length, b"or") {
+                return TokKind.KwOr
+            }
+            if span_eq_lit(src, start, length, b"as") {
+                return TokKind.KwAs
+            }
+            TokKind.Ident
+        }
+        3 => {
+            if span_eq_lit(src, start, length, b"pub") {
+                return TokKind.KwPub
+            }
+            if span_eq_lit(src, start, length, b"for") {
+                return TokKind.KwFor
+            }
+            if span_eq_lit(src, start, length, b"and") {
+                return TokKind.KwAnd
+            }
+            if span_eq_lit(src, start, length, b"not") {
+                return TokKind.KwNot
+            }
+            if span_eq_lit(src, start, length, b"hot") {
+                return TokKind.KwHot
+            }
+            TokKind.Ident
+        }
+        4 => {
+            if span_eq_lit(src, start, length, b"enum") {
+                return TokKind.KwEnum
+            }
+            if span_eq_lit(src, start, length, b"else") {
+                return TokKind.KwElse
+            }
+            if span_eq_lit(src, start, length, b"stop") {
+                return TokKind.KwStop
+            }
+            if span_eq_lit(src, start, length, b"next") {
+                return TokKind.KwNext
+            }
+            if span_eq_lit(src, start, length, b"true") {
+                return TokKind.KwTrue
+            }
+            if span_eq_lit(src, start, length, b"cold") {
+                return TokKind.KwCold
+            }
+            TokKind.Ident
+        }
+        5 => {
+            if span_eq_lit(src, start, length, b"const") {
+                return TokKind.KwConst
+            }
+            if span_eq_lit(src, start, length, b"flags") {
+                return TokKind.KwFlags
+            }
+            if span_eq_lit(src, start, length, b"while") {
+                return TokKind.KwWhile
+            }
+            if span_eq_lit(src, start, length, b"false") {
+                return TokKind.KwFalse
+            }
+            TokKind.Ident
+        }
+        6 => {
+            if span_eq_lit(src, start, length, b"struct") {
+                return TokKind.KwStruct
+            }
+            if span_eq_lit(src, start, length, b"switch") {
+                return TokKind.KwSwitch
+            }
+            if span_eq_lit(src, start, length, b"return") {
+                return TokKind.KwReturn
+            }
+            if span_eq_lit(src, start, length, b"uninit") {
+                return TokKind.KwUninit
+            }
+            TokKind.Ident
+        }
+        _ => TokKind.Ident
+    }
+}
+
+fn push_tok(lex: &LexBuf, kind: TokKind, start: i64, length: i64, line: u32, col: u32) {
+    if lex.count < MAX_TOKS - 1 {
+        lex.toks[lex.count] = Tok {
+            start: u32(start),
+            line: line,
+            col: col,
+            len: u16(length),
+            kind: kind,
+            flags: 0u8,
+        }
+        lex.count += 1
+    } else {
+        lex.err_count += 1i32
+    }
+}
+
+fn lex_source(src: const u8[], lex: &LexBuf) {
+    lex.count = 0
+    lex.err_count = 0i32
+    n := src.len
+    i := 0
+    line: u32 := 1u32
+    col: u32 := 1u32
+
+    for _lex_step in 0..MAX_SRC {
+        if i >= n {
+            stop
+        }
+        c := src[i]
+        // Whitespace
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            col += 1u32
+            next
+        }
+        if c == '\n' {
+            i += 1
+            line += 1u32
+            col = 1u32
+            next
+        }
+        // Line comment //
+        if c == '/' && i + 1 < n && src[i + 1] == '/' {
+            i += 2
+            col += 2u32
+            for _lc in 0..MAX_SRC {
+                if i >= n || src[i] == '\n' {
+                    stop
+                }
+                i += 1
+                col += 1u32
+            }
+            next
+        }
+        // Block comment /* ... */
+        if c == '/' && i + 1 < n && src[i + 1] == '*' {
+            i += 2
+            col += 2u32
+            for _bc in 0..MAX_SRC {
+                if i + 1 >= n || (src[i] == '*' && src[i + 1] == '/') {
+                    stop
+                }
+                if src[i] == '\n' {
+                    line += 1u32
+                    col = 1u32
+                } else {
+                    col += 1u32
+                }
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+                col += 2u32
+            }
+            next
+        }
+
+        tok_start := i
+        tok_line := line
+        tok_col := col
+
+        // Byte string literal b"..."
+        if c == 'b' && i + 1 < n && src[i + 1] == '\"' {
+            i += 2
+            col += 2u32
+            for _bs in 0..4096 {
+                if i >= n || src[i] == '\"' {
+                    stop
+                }
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2u32
+                } else {
+                    if src[i] == '\n' {
+                        line += 1u32
+                        col = 1u32
+                    } else {
+                        col += 1u32
+                    }
+                    i += 1
+                }
+            }
+            if i < n {
+                i += 1
+                col += 1u32
+            }
+            push_tok(&lex, TokKind.ByteStrLit, tok_start, i - tok_start, tok_line, tok_col)
+            next
+        }
+
+        // String literal "..."
+        if c == '\"' {
+            i += 1
+            col += 1u32
+            for _ss in 0..4096 {
+                if i >= n || src[i] == '\"' {
+                    stop
+                }
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2u32
+                } else {
+                    if src[i] == '\n' {
+                        line += 1u32
+                        col = 1u32
+                    } else {
+                        col += 1u32
+                    }
+                    i += 1
+                }
+            }
+            if i < n {
+                i += 1
+                col += 1u32
+            }
+            push_tok(&lex, TokKind.StrLit, tok_start, i - tok_start, tok_line, tok_col)
+            next
+        }
+
+        // Char literal 'G', '\n', '\x41'
+        if c == '\'' {
+            i += 1
+            col += 1u32
+            for _cs in 0..16 {
+                if i >= n || src[i] == '\'' {
+                    stop
+                }
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2u32
+                } else {
+                    i += 1
+                    col += 1u32
+                }
+            }
+            if i < n {
+                i += 1
+                col += 1u32
+            }
+            push_tok(&lex, TokKind.CharLit, tok_start, i - tok_start, tok_line, tok_col)
+            next
+        }
+
+        // Identifier or Keyword
+        if is_ident_start(c) {
+            i += 1
+            col += 1u32
+            for _is in 0..256 {
+                if i >= n || !is_ident_cont(src[i]) {
+                    stop
+                }
+                i += 1
+                col += 1u32
+            }
+            length := i - tok_start
+            kind := classify_keyword(src, tok_start, length)
+            push_tok(&lex, kind, tok_start, length, tok_line, tok_col)
+            next
+        }
+
+        // Integer literal (decimal, 0x hex, 0b bin, 0o oct, underscores, type suffix)
+        if c >= '0' && c <= '9' {
+            i += 1
+            col += 1u32
+            if c == '0' && i < n && (src[i] == 'x' || src[i] == 'X' || src[i] == 'b' || src[i] == 'B' || src[i] == 'o' || src[i] == 'O') {
+                i += 1
+                col += 1u32
+            }
+            for _ns in 0..128 {
+                if i >= n || !is_ident_cont(src[i]) {
+                    stop
+                }
+                i += 1
+                col += 1u32
+            }
+            push_tok(&lex, TokKind.IntLit, tok_start, i - tok_start, tok_line, tok_col)
+            next
+        }
+
+        // 3-char operators: ..=, <<=, >>=
+        if i + 2 < n {
+            c1 := src[i + 1]
+            c2 := src[i + 2]
+            if c == '.' && c1 == '.' && c2 == '=' {
+                push_tok(&lex, TokKind.DotDotEq, i, 3, tok_line, tok_col)
+                i += 3
+                col += 3u32
+                next
+            }
+            if c == '<' && c1 == '<' && c2 == '=' {
+                push_tok(&lex, TokKind.ShlEq, i, 3, tok_line, tok_col)
+                i += 3
+                col += 3u32
+                next
+            }
+            if c == '>' && c1 == '>' && c2 == '=' {
+                push_tok(&lex, TokKind.ShrEq, i, 3, tok_line, tok_col)
+                i += 3
+                col += 3u32
+                next
+            }
+        }
+
+        // 2-char operators
+        if i + 1 < n {
+            c1 := src[i + 1]
+            k2 := TokKind.Error
+            if c == ':' && c1 == '=' {
+                k2 = TokKind.ColonEq
+            } else if c == '.' && c1 == '.' {
+                k2 = TokKind.DotDot
+            } else if c == '-' && c1 == '>' {
+                k2 = TokKind.Arrow
+            } else if c == '=' && c1 == '>' {
+                k2 = TokKind.FatArrow
+            } else if c == '=' && c1 == '=' {
+                k2 = TokKind.EqEq
+            } else if c == '!' && c1 == '=' {
+                k2 = TokKind.BangEq
+            } else if c == '<' && c1 == '=' {
+                k2 = TokKind.LtEq
+            } else if c == '>' && c1 == '=' {
+                k2 = TokKind.GtEq
+            } else if c == '+' && c1 == '%' {
+                k2 = TokKind.PlusWrap
+            } else if c == '-' && c1 == '%' {
+                k2 = TokKind.MinusWrap
+            } else if c == '*' && c1 == '%' {
+                k2 = TokKind.StarWrap
+            } else if c == '+' && c1 == '=' {
+                k2 = TokKind.PlusEq
+            } else if c == '-' && c1 == '=' {
+                k2 = TokKind.MinusEq
+            } else if c == '*' && c1 == '=' {
+                k2 = TokKind.StarEq
+            } else if c == '/' && c1 == '=' {
+                k2 = TokKind.SlashEq
+            } else if c == '%' && c1 == '=' {
+                k2 = TokKind.PercentEq
+            } else if c == '&' && c1 == '&' {
+                k2 = TokKind.AmpAmp
+            } else if c == '|' && c1 == '|' {
+                k2 = TokKind.PipePipe
+            } else if c == '<' && c1 == '<' {
+                k2 = TokKind.Shl
+            } else if c == '>' && c1 == '>' {
+                k2 = TokKind.Shr
+            } else if c == '&' && c1 == '=' {
+                k2 = TokKind.AmpEq
+            } else if c == '|' && c1 == '=' {
+                k2 = TokKind.PipeEq
+            } else if c == '^' && c1 == '=' {
+                k2 = TokKind.CaretEq
+            }
+            if k2 != TokKind.Error {
+                push_tok(&lex, k2, i, 2, tok_line, tok_col)
+                i += 2
+                col += 2u32
+                next
+            }
+        }
+
+        // Single-char punctuation & operators
+        k1 := switch c {
+            '(' => TokKind.LParen
+            ')' => TokKind.RParen
+            '{' => TokKind.LBrace
+            '}' => TokKind.RBrace
+            '[' => TokKind.LBracket
+            ']' => TokKind.RBracket
+            ',' => TokKind.Comma
+            ':' => TokKind.Colon
+            ';' => TokKind.Semi
+            '.' => TokKind.Dot
+            '=' => TokKind.Eq
+            '<' => TokKind.Lt
+            '>' => TokKind.Gt
+            '+' => TokKind.Plus
+            '-' => TokKind.Minus
+            '*' => TokKind.Star
+            '/' => TokKind.Slash
+            '%' => TokKind.Percent
+            '&' => TokKind.Amp
+            '|' => TokKind.Pipe
+            '^' => TokKind.Caret
+            '~' => TokKind.Tilde
+            '!' => TokKind.Bang
+            '?' => TokKind.Question
+            _ => TokKind.Error
+        }
+        if k1 == TokKind.Error {
+            lex.err_count += 1i32
+        }
+        push_tok(&lex, k1, i, 1, tok_line, tok_col)
+        i += 1
+        col += 1u32
+    }
+
+    // Sentinel Eof token
+    lex.toks[lex.count] = Tok {
+        start: u32(n),
+        line: line,
+        col: col,
+        len: 0u16,
+        kind: TokKind.Eof,
+        flags: 0u8,
+    }
+}
+
+// =========================================================================
+// 5. Symbol Lookup, Type Parsing, and Top-Level Signature/Dependency Indexing
+// =========================================================================
+
+fn make_type(base: BaseType) -> TypeRef {
+    TypeRef {
+        base: base,
+        tflags: TypeFlags.None,
+        sym_idx: -1i16,
+        arr_len: 0u32,
+    }
+}
+
+fn find_struct(syms: &SymTab, name_hash: u64) -> i32 {
+    for i in 0..i64(syms.struct_count) {
+        if syms.structs[i].name_hash == name_hash {
+            return i32(i)
+        }
+    }
+    -1i32
+}
+
+fn find_enum(syms: &SymTab, name_hash: u64) -> i32 {
+    for i in 0..i64(syms.enum_count) {
+        if syms.enums[i].name_hash == name_hash {
+            return i32(i)
+        }
+    }
+    -1i32
+}
+
+fn find_flags(syms: &SymTab, name_hash: u64) -> i32 {
+    for i in 0..i64(syms.flags_count) {
+        if syms.flags_defs[i].name_hash == name_hash {
+            return i32(i)
+        }
+    }
+    -1i32
+}
+
+fn find_const(syms: &SymTab, name_hash: u64) -> i32 {
+    for i in 0..i64(syms.const_count) {
+        if syms.consts[i].name_hash == name_hash {
+            return i32(i)
+        }
+    }
+    -1i32
+}
+
+fn find_fn(syms: &SymTab, name_hash: u64) -> i32 {
+    for i in 0..i64(syms.fn_count) {
+        if syms.fns[i].name_hash == name_hash {
+            return i32(i)
+        }
+    }
+    -1i32
+}
+
+fn find_struct_field(syms: &SymTab, s_idx: i32, field_hash: u64) -> i32 {
+    if s_idx < 0i32 || s_idx >= syms.struct_count {
+        return -1i32
+    }
+    st := syms.structs[s_idx]
+    start := i64(st.field_start)
+    end := start + i64(st.field_count)
+    for i in start..end {
+        if syms.fields[i].name_hash == field_hash {
+            return i32(i)
+        }
+    }
+    -1i32
+}
+
+fn resolve_prim_base(src: const u8[], start: i64, length: i64) -> BaseType {
+    if span_eq_lit(src, start, length, b"u8") {
+        return BaseType.U8
+    }
+    if span_eq_lit(src, start, length, b"u16") {
+        return BaseType.U16
+    }
+    if span_eq_lit(src, start, length, b"u32") {
+        return BaseType.U32
+    }
+    if span_eq_lit(src, start, length, b"u64") {
+        return BaseType.U64
+    }
+    if span_eq_lit(src, start, length, b"i8") {
+        return BaseType.I8
+    }
+    if span_eq_lit(src, start, length, b"i16") {
+        return BaseType.I16
+    }
+    if span_eq_lit(src, start, length, b"i32") {
+        return BaseType.I32
+    }
+    if span_eq_lit(src, start, length, b"i64") {
+        return BaseType.I64
+    }
+    if span_eq_lit(src, start, length, b"usize") {
+        return BaseType.Usize
+    }
+    if span_eq_lit(src, start, length, b"isize") {
+        return BaseType.Isize
+    }
+    if span_eq_lit(src, start, length, b"bool") {
+        return BaseType.Bool
+    }
+    if span_eq_lit(src, start, length, b"f32") {
+        return BaseType.F32
+    }
+    if span_eq_lit(src, start, length, b"f64") {
+        return BaseType.F64
+    }
+    if span_eq_lit(src, start, length, b"cstr") {
+        return BaseType.CStr
+    }
+    BaseType.Void
+}
+
+fn parse_type_at(src: const u8[], lex: &LexBuf, syms: &SymTab, pos: &i32) -> TypeRef {
+    ty := make_type(BaseType.I64)
+    if lex.toks[pos].kind == TokKind.KwConst {
+        ty.tflags |= TypeFlags.IsConst
+        pos += 1i32
+    }
+    if lex.toks[pos].kind == TokKind.Amp {
+        ty.tflags |= TypeFlags.IsRef
+        pos += 1i32
+    }
+    if lex.toks[pos].kind == TokKind.KwConst {
+        ty.tflags |= TypeFlags.IsConst
+        pos += 1i32
+    }
+    tok := lex.toks[pos]
+    if tok.kind == TokKind.Ident {
+        s := i64(tok.start)
+        length := i64(tok.len)
+        pb := resolve_prim_base(src, s, length)
+        if pb != BaseType.Void {
+            ty.base = pb
+        } else {
+            h := fnv1a_span(src, s, length)
+            si := find_struct(&syms, h)
+            if si >= 0i32 {
+                ty.base = BaseType.Struct
+                ty.sym_idx = i16(si)
+            } else {
+                ei := find_enum(&syms, h)
+                if ei >= 0i32 {
+                    ty.base = BaseType.Enum
+                    ty.sym_idx = i16(ei)
+                } else {
+                    fi := find_flags(&syms, h)
+                    if fi >= 0i32 {
+                        ty.base = BaseType.Flags
+                        ty.sym_idx = i16(fi)
+                    } else {
+                        ty.base = BaseType.I64
+                    }
+                }
+            }
+        }
+        pos += 1i32
+    }
+    // Check for slice `[]` or fixed array `[N]`
+    if lex.toks[pos].kind == TokKind.LBracket {
+        pos += 1i32
+        if lex.toks[pos].kind == TokKind.RBracket {
+            ty.tflags |= TypeFlags.IsSlice
+            pos += 1i32
+        } else {
+            ty.tflags |= TypeFlags.IsArray
+            if lex.toks[pos].kind == TokKind.IntLit {
+                ty.arr_len = u32(parse_int_tok_val(src, lex.toks[pos]))
+                pos += 1i32
+            } else if lex.toks[pos].kind == TokKind.Ident {
+                // Const array size lookup
+                ctok := lex.toks[pos]
+                ch := fnv1a_span(src, i64(ctok.start), i64(ctok.len))
+                ci := find_const(&syms, ch)
+                if ci >= 0i32 {
+                    vs := syms.consts[ci].val_tok_start
+                    if lex.toks[vs].kind == TokKind.IntLit {
+                        ty.arr_len = u32(parse_int_tok_val(src, lex.toks[vs]))
+                    }
+                }
+                pos += 1i32
+            }
+            if lex.toks[pos].kind == TokKind.RBracket {
+                pos += 1i32
+            }
+        }
+    }
+    ty
+}
+
+fn hash_tok_range(src: const u8[], lex: &LexBuf, t_start: i32, t_end: i32) -> u64 {
+    h: u64 := FNV_OFFSET
+    for t in i64(t_start)..i64(t_end) {
+        tok := lex.toks[t]
+        h = (h ^ u64(u8(tok.kind))) *% FNV_PRIME
+        s := i64(tok.start)
+        e := s + i64(tok.len)
+        for k in s..e {
+            h = (h ^ u64(src[k])) *% FNV_PRIME
+        }
+        h = (h ^ 0xFFu64) *% FNV_PRIME
+    }
+    h
+}
+
+fn skip_balanced_braces(lex: &LexBuf, open_pos: i32) -> i32 {
+    if lex.toks[open_pos].kind != TokKind.LBrace {
+        return open_pos
+    }
+    depth := 0i32
+    p := open_pos
+    for _sb in 0..MAX_TOKS {
+        if lex.toks[p].kind == TokKind.Eof {
+            stop
+        }
+        k := lex.toks[p].kind
+        if k == TokKind.LBrace {
+            depth += 1i32
+        } else if k == TokKind.RBrace {
+            depth -= 1i32
+            if depth == 0i32 {
+                return p
+            }
+        }
+        p += 1i32
+    }
+    p
+}
+
+fn eval_flags_const_expr(src: const u8[], lex: &LexBuf, syms: &SymTab, v_start: i32, v_count: i32, pos: &i32) -> i64 {
+    acc := 0
+    for _ef in 0..64 {
+        tok := lex.toks[pos]
+        term := 0
+        if tok.kind == TokKind.IntLit {
+            term = i64(parse_int_tok_val(src, tok))
+            pos += 1i32
+        } else if tok.kind == TokKind.Minus && lex.toks[pos + 1i32].kind == TokKind.IntLit {
+            term = 0 - i64(parse_int_tok_val(src, lex.toks[pos + 1i32]))
+            pos += 2i32
+        } else if tok.kind == TokKind.Ident {
+            nh := fnv1a_span(src, i64(tok.start), i64(tok.len))
+            for k in i64(v_start)..i64(v_start + v_count) {
+                if syms.variants[k].name_hash == nh {
+                    term = syms.variants[k].val
+                    stop
+                }
+            }
+            pos += 1i32
+        } else {
+            stop
+        }
+        acc = acc | term
+        if lex.toks[pos].kind == TokKind.Pipe {
+            pos += 1i32
+        } else {
+            stop
+        }
+    }
+    acc
+}
+
+// Pass 2a: Pre-register all struct/enum/flags/const names so types can reference each other in any order.
+fn preregister_types(src: const u8[], lex: &LexBuf, syms: &SymTab) {
+    syms.struct_count = 0i32
+    syms.field_count = 0i32
+    syms.enum_count = 0i32
+    syms.flags_count = 0i32
+    syms.variant_count = 0i32
+    syms.const_count = 0i32
+    syms.fn_count = 0i32
+    syms.param_count = 0i32
+    syms.err_count = 0i32
+
+    p := 0i32
+    for _pr in 0..MAX_TOKS {
+        if lex.toks[p].kind == TokKind.Eof {
+            stop
+        }
+        if lex.toks[p].kind == TokKind.KwPub {
+            p += 1i32
+            next
+        }
+        k := lex.toks[p].kind
+        if k == TokKind.KwStruct {
+            t_start := p
+            p += 1i32
+            if lex.toks[p].kind == TokKind.Ident && i64(syms.struct_count) < MAX_STRUCTS {
+                nt := lex.toks[p]
+                nh := fnv1a_span(src, i64(nt.start), i64(nt.len))
+                p += 1i32
+                close := skip_balanced_braces(&lex, p)
+                sh := hash_tok_range(src, &lex, t_start, close + 1i32)
+                syms.structs[syms.struct_count] = StructDef {
+                    name_start: nt.start,
+                    name_len: u32(nt.len),
+                    name_hash: nh,
+                    sig_hash: sh,
+                    field_start: 0i32,
+                    field_count: 0i32,
+                }
+                syms.struct_count += 1i32
+                p = close + 1i32
+                next
+            }
+        } else if k == TokKind.KwEnum {
+            t_start := p
+            p += 1i32
+            if lex.toks[p].kind == TokKind.Ident && i64(syms.enum_count) < MAX_ENUMS {
+                nt := lex.toks[p]
+                nh := fnv1a_span(src, i64(nt.start), i64(nt.len))
+                p += 1i32
+                und := BaseType.I32
+                if lex.toks[p].kind == TokKind.Colon {
+                    p += 1i32
+                    ut := lex.toks[p]
+                    pb := resolve_prim_base(src, i64(ut.start), i64(ut.len))
+                    if pb != BaseType.Void {
+                        und = pb
+                    }
+                    p += 1i32
+                }
+                close := skip_balanced_braces(&lex, p)
+                sh := hash_tok_range(src, &lex, t_start, close + 1i32)
+                syms.enums[syms.enum_count] = EnumDef {
+                    name_start: nt.start,
+                    name_len: u32(nt.len),
+                    name_hash: nh,
+                    sig_hash: sh,
+                    underlying: und,
+                    var_start: 0i32,
+                    var_count: 0i32,
+                }
+                syms.enum_count += 1i32
+                p = close + 1i32
+                next
+            }
+        } else if k == TokKind.KwFlags {
+            t_start := p
+            p += 1i32
+            if lex.toks[p].kind == TokKind.Ident && i64(syms.flags_count) < MAX_FLAGS {
+                nt := lex.toks[p]
+                nh := fnv1a_span(src, i64(nt.start), i64(nt.len))
+                p += 1i32
+                und := BaseType.U32
+                if lex.toks[p].kind == TokKind.Colon {
+                    p += 1i32
+                    ut := lex.toks[p]
+                    pb := resolve_prim_base(src, i64(ut.start), i64(ut.len))
+                    if pb != BaseType.Void {
+                        und = pb
+                    }
+                    p += 1i32
+                }
+                close := skip_balanced_braces(&lex, p)
+                sh := hash_tok_range(src, &lex, t_start, close + 1i32)
+                syms.flags_defs[syms.flags_count] = FlagsDef {
+                    name_start: nt.start,
+                    name_len: u32(nt.len),
+                    name_hash: nh,
+                    sig_hash: sh,
+                    underlying: und,
+                    var_start: 0i32,
+                    var_count: 0i32,
+                }
+                syms.flags_count += 1i32
+                p = close + 1i32
+                next
+            }
+        } else if k == TokKind.KwFn {
+            p += 1i32
+            for _fs in 0..MAX_TOKS {
+                if lex.toks[p].kind == TokKind.Eof || lex.toks[p].kind == TokKind.LBrace {
+                    stop
+                }
+                p += 1i32
+            }
+            if lex.toks[p].kind == TokKind.LBrace {
+                p = skip_balanced_braces(&lex, p) + 1i32
+            }
+            next
+        }
+        p += 1i32
+    }
+}
+
+// Pass 2b: Parse all top-level item declarations & function signatures (skipping fn bodies!).
+fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
+    preregister_types(src, &lex, &syms)
+    p := 0i32
+    cur_struct := 0i32
+    cur_enum := 0i32
+    cur_flags := 0i32
+
+    for _tl in 0..MAX_TOKS {
+        if lex.toks[p].kind == TokKind.Eof {
+            stop
+        }
+        is_pub := false
+        if lex.toks[p].kind == TokKind.KwPub {
+            is_pub = true
+            p += 1i32
+        }
+        k := lex.toks[p].kind
+
+        if k == TokKind.KwConst {
+            t_start := p
+            p += 1i32
+            if lex.toks[p].kind == TokKind.Ident && i64(syms.const_count) < MAX_CONSTS {
+                nt := lex.toks[p]
+                nh := fnv1a_span(src, i64(nt.start), i64(nt.len))
+                p += 1i32
+                ty := make_type(BaseType.I64)
+                has_type := false
+                if lex.toks[p].kind == TokKind.Colon {
+                    p += 1i32
+                    ty = parse_type_at(src, &lex, &syms, &p)
+                    has_type = true
+                }
+                if lex.toks[p].kind == TokKind.ColonEq || lex.toks[p].kind == TokKind.Eq {
+                    p += 1i32
+                }
+                v_start := p
+                // Advance to end of const expression (same line or before next top-level keyword)
+                start_line := lex.toks[v_start].line
+                for _ce in 0..256 {
+                    if lex.toks[p].kind == TokKind.Eof {
+                        stop
+                    }
+                    lk := lex.toks[p].kind
+                    if lex.toks[p].line != start_line && (lk == TokKind.KwFn || lk == TokKind.KwPub || lk == TokKind.KwStruct || lk == TokKind.KwEnum || lk == TokKind.KwFlags || lk == TokKind.KwConst) {
+                        stop
+                    }
+                    if lex.toks[p].line != start_line && lk != TokKind.Eof {
+                        stop
+                    }
+                    p += 1i32
+                }
+                v_end := p
+                if !has_type && v_start < v_end {
+                    vk := lex.toks[v_start].kind
+                    if vk == TokKind.IntLit {
+                        ty = make_type(int_tok_suffix_type(src, lex.toks[v_start]))
+                    } else if vk == TokKind.CharLit {
+                        ty = make_type(BaseType.U8)
+                    } else if vk == TokKind.KwTrue || vk == TokKind.KwFalse {
+                        ty = make_type(BaseType.Bool)
+                    } else if vk == TokKind.ByteStrLit {
+                        ty = make_type(BaseType.U8)
+                        ty.tflags = TypeFlags.IsSlice | TypeFlags.IsConst
+                    }
+                }
+                sh := hash_tok_range(src, &lex, t_start, v_end)
+                syms.consts[syms.const_count] = ConstDef {
+                    name_start: nt.start,
+                    name_len: u32(nt.len),
+                    name_hash: nh,
+                    sig_hash: sh,
+                    ty: ty,
+                    val_tok_start: v_start,
+                    val_tok_end: v_end,
+                    has_type: has_type,
+                }
+                syms.const_count += 1i32
+                next
+            }
+        } else if k == TokKind.KwStruct {
+            p += 2i32
+            if lex.toks[p].kind == TokKind.LBrace {
+                p += 1i32
+                f_start := syms.field_count
+                f_cnt := 0i32
+                for _sf in 0..MAX_FIELDS {
+                    if lex.toks[p].kind == TokKind.Eof || lex.toks[p].kind == TokKind.RBrace {
+                        stop
+                    }
+                    if lex.toks[p].kind == TokKind.Comma || lex.toks[p].kind == TokKind.Semi {
+                        p += 1i32
+                        next
+                    }
+                    if lex.toks[p].kind == TokKind.Ident {
+                        ft := lex.toks[p]
+                        fh := fnv1a_span(src, i64(ft.start), i64(ft.len))
+                        p += 1i32
+                        if lex.toks[p].kind == TokKind.Colon {
+                            p += 1i32
+                        }
+                        fty := parse_type_at(src, &lex, &syms, &p)
+                        if i64(syms.field_count) < MAX_FIELDS {
+                            syms.fields[syms.field_count] = FieldDef {
+                                name_start: ft.start,
+                                name_len: u32(ft.len),
+                                name_hash: fh,
+                                ty: fty,
+                            }
+                            syms.field_count += 1i32
+                            f_cnt += 1i32
+                        }
+                    } else {
+                        p += 1i32
+                    }
+                }
+                if cur_struct < syms.struct_count {
+                    syms.structs[cur_struct].field_start = f_start
+                    syms.structs[cur_struct].field_count = f_cnt
+                    cur_struct += 1i32
+                }
+                if lex.toks[p].kind == TokKind.RBrace {
+                    p += 1i32
+                }
+                next
+            }
+        } else if k == TokKind.KwEnum {
+            p += 2i32
+            if lex.toks[p].kind == TokKind.Colon {
+                p += 2i32
+            }
+            if lex.toks[p].kind == TokKind.LBrace {
+                p += 1i32
+                v_start := syms.variant_count
+                v_cnt := 0i32
+                next_val := 0
+                for _ev in 0..MAX_VARIANTS {
+                    if lex.toks[p].kind == TokKind.Eof || lex.toks[p].kind == TokKind.RBrace {
+                        stop
+                    }
+                    if lex.toks[p].kind == TokKind.Comma || lex.toks[p].kind == TokKind.Semi {
+                        p += 1i32
+                        next
+                    }
+                    if lex.toks[p].kind == TokKind.Ident {
+                        vt := lex.toks[p]
+                        vh := fnv1a_span(src, i64(vt.start), i64(vt.len))
+                        p += 1i32
+                        cur_val := next_val
+                        if lex.toks[p].kind == TokKind.Eq {
+                            p += 1i32
+                            if lex.toks[p].kind == TokKind.Minus && lex.toks[p + 1i32].kind == TokKind.IntLit {
+                                cur_val = 0 - i64(parse_int_tok_val(src, lex.toks[p + 1i32]))
+                                p += 2i32
+                            } else if lex.toks[p].kind == TokKind.IntLit {
+                                cur_val = i64(parse_int_tok_val(src, lex.toks[p]))
+                                p += 1i32
+                            }
+                        }
+                        next_val = cur_val + 1
+                        if i64(syms.variant_count) < MAX_VARIANTS {
+                            syms.variants[syms.variant_count] = VariantDef {
+                                name_start: vt.start,
+                                name_len: u32(vt.len),
+                                name_hash: vh,
+                                val: cur_val,
+                            }
+                            syms.variant_count += 1i32
+                            v_cnt += 1i32
+                        }
+                    } else {
+                        p += 1i32
+                    }
+                }
+                if cur_enum < syms.enum_count {
+                    syms.enums[cur_enum].var_start = v_start
+                    syms.enums[cur_enum].var_count = v_cnt
+                    cur_enum += 1i32
+                }
+                if lex.toks[p].kind == TokKind.RBrace {
+                    p += 1i32
+                }
+                next
+            }
+        } else if k == TokKind.KwFlags {
+            p += 2i32
+            if lex.toks[p].kind == TokKind.Colon {
+                p += 2i32
+            }
+            if lex.toks[p].kind == TokKind.LBrace {
+                p += 1i32
+                v_start := syms.variant_count
+                v_cnt := 0i32
+                bit_pos := 0u64
+                for _fv in 0..MAX_VARIANTS {
+                    if lex.toks[p].kind == TokKind.Eof || lex.toks[p].kind == TokKind.RBrace {
+                        stop
+                    }
+                    if lex.toks[p].kind == TokKind.Comma || lex.toks[p].kind == TokKind.Semi {
+                        p += 1i32
+                        next
+                    }
+                    if lex.toks[p].kind == TokKind.Ident {
+                        vt := lex.toks[p]
+                        vh := fnv1a_span(src, i64(vt.start), i64(vt.len))
+                        p += 1i32
+                        cur_val := 0
+                        if lex.toks[p].kind == TokKind.Eq {
+                            p += 1i32
+                            cur_val = eval_flags_const_expr(src, &lex, &syms, v_start, v_cnt, &p)
+                        } else {
+                            cur_val = i64(1u64 << bit_pos)
+                            bit_pos += 1u64
+                        }
+                        if i64(syms.variant_count) < MAX_VARIANTS {
+                            syms.variants[syms.variant_count] = VariantDef {
+                                name_start: vt.start,
+                                name_len: u32(vt.len),
+                                name_hash: vh,
+                                val: cur_val,
+                            }
+                            syms.variant_count += 1i32
+                            v_cnt += 1i32
+                        }
+                    } else {
+                        p += 1i32
+                    }
+                }
+                if cur_flags < syms.flags_count {
+                    syms.flags_defs[cur_flags].var_start = v_start
+                    syms.flags_defs[cur_flags].var_count = v_cnt
+                    cur_flags += 1i32
+                }
+                if lex.toks[p].kind == TokKind.RBrace {
+                    p += 1i32
+                }
+                next
+            }
+        } else if k == TokKind.KwFn {
+            sig_start := p
+            p += 1i32
+            if lex.toks[p].kind == TokKind.Ident && i64(syms.fn_count) < MAX_FNS {
+                nt := lex.toks[p]
+                nh := fnv1a_span(src, i64(nt.start), i64(nt.len))
+                p += 1i32
+                p_start := syms.param_count
+                p_cnt := 0i32
+                if lex.toks[p].kind == TokKind.LParen {
+                    p += 1i32
+                    for _fp in 0..64 {
+                        if lex.toks[p].kind == TokKind.Eof || lex.toks[p].kind == TokKind.RParen {
+                            stop
+                        }
+                        if lex.toks[p].kind == TokKind.Comma {
+                            p += 1i32
+                            next
+                        }
+                        is_const_prefix := false
+                        if lex.toks[p].kind == TokKind.KwConst {
+                            is_const_prefix = true
+                            p += 1i32
+                        }
+                        if lex.toks[p].kind == TokKind.Ident {
+                            pt := lex.toks[p]
+                            ph := fnv1a_span(src, i64(pt.start), i64(pt.len))
+                            p += 1i32
+                            if lex.toks[p].kind == TokKind.Colon {
+                                p += 1i32
+                            }
+                            pty := parse_type_at(src, &lex, &syms, &p)
+                            if is_const_prefix {
+                                pty.tflags |= TypeFlags.IsConst
+                            }
+                            if i64(syms.param_count) < MAX_PARAMS {
+                                syms.params[syms.param_count] = ParamDef {
+                                    name_start: pt.start,
+                                    name_len: u32(pt.len),
+                                    name_hash: ph,
+                                    ty: pty,
+                                }
+                                syms.param_count += 1i32
+                                p_cnt += 1i32
+                            }
+                        } else {
+                            p += 1i32
+                        }
+                    }
+                    if lex.toks[p].kind == TokKind.RParen {
+                        p += 1i32
+                    }
+                }
+                ret_ty := make_type(BaseType.Void)
+                if lex.toks[p].kind == TokKind.Arrow {
+                    p += 1i32
+                    ret_ty = parse_type_at(src, &lex, &syms, &p)
+                }
+                body_start := p
+                body_end := skip_balanced_braces(&lex, body_start)
+                sig_h := hash_tok_range(src, &lex, sig_start, body_start)
+                body_h := hash_tok_range(src, &lex, body_start, body_end + 1i32)
+                syms.fns[syms.fn_count] = FnDef {
+                    name_start: nt.start,
+                    name_len: u32(nt.len),
+                    name_hash: nh,
+                    sig_hash: sig_h,
+                    body_hash: body_h,
+                    dep_hash: FNV_OFFSET,
+                    ret_ty: ret_ty,
+                    param_start: p_start,
+                    param_count: p_cnt,
+                    body_tok_start: body_start,
+                    body_tok_end: body_end,
+                    emit_off: 0u32,
+                    emit_len: 0u32,
+                    is_pub: is_pub,
+                }
+                syms.fn_count += 1i32
+                p = body_end + 1i32
+                next
+            }
+        }
+
+        p += 1i32
+    }
+}
+
+fn dep_table_insert(syms: &SymTab, name_hash: u64, sig_hash: u64) {
+    mask := u64(SYM_DEP_SLOTS - 1)
+    slot := i64(name_hash & mask)
+    for _step in 0..SYM_DEP_SLOTS {
+        if syms.dep_keys[slot] == 0u64 || syms.dep_keys[slot] == name_hash {
+            syms.dep_keys[slot] = name_hash
+            syms.dep_sigs[slot] = sig_hash
+            stop
+        }
+        slot = (slot + 1) & i64(mask)
+    }
+}
+
+fn dep_table_build(syms: &SymTab) {
+    for i in 0..SYM_DEP_SLOTS {
+        syms.dep_keys[i] = 0u64
+        syms.dep_sigs[i] = 0u64
+    }
+    for i in 0..min(i64(syms.fn_count), MAX_FNS) {
+        dep_table_insert(&syms, syms.fns[i].name_hash, syms.fns[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.struct_count), MAX_STRUCTS) {
+        dep_table_insert(&syms, syms.structs[i].name_hash, syms.structs[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.enum_count), MAX_ENUMS) {
+        dep_table_insert(&syms, syms.enums[i].name_hash, syms.enums[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.flags_count), MAX_FLAGS) {
+        dep_table_insert(&syms, syms.flags_defs[i].name_hash, syms.flags_defs[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.const_count), MAX_CONSTS) {
+        dep_table_insert(&syms, syms.consts[i].name_hash, syms.consts[i].sig_hash)
+    }
+}
+
+fn compute_global_sig_hash(syms: &SymTab) -> u64 {
+    gh: u64 := FNV_OFFSET
+    for i in 0..min(i64(syms.struct_count), MAX_STRUCTS) {
+        gh = fnv1a_mix_u64(gh, syms.structs[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.enum_count), MAX_ENUMS) {
+        gh = fnv1a_mix_u64(gh, syms.enums[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.flags_count), MAX_FLAGS) {
+        gh = fnv1a_mix_u64(gh, syms.flags_defs[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.const_count), MAX_CONSTS) {
+        gh = fnv1a_mix_u64(gh, syms.consts[i].sig_hash)
+    }
+    for i in 0..min(i64(syms.fn_count), MAX_FNS) {
+        gh = fnv1a_mix_u64(gh, syms.fns[i].sig_hash)
+    }
+    gh
+}
+
+fn compute_fn_dep_hash(src: const u8[], lex: &LexBuf, syms: &SymTab, fi: i64) -> u64 {
+    dep_h: u64 := FNV_OFFSET
+    // Hash parameter & return type dependencies
+    ps := i64(syms.fns[fi].param_start)
+    pcnt := min(i64(syms.fns[fi].param_count), 64)
+    for pk in 0..pcnt {
+        pi := ps + pk
+        pty := syms.params[pi].ty
+        if pty.base == BaseType.Struct && pty.sym_idx >= 0i16 {
+            dep_h = fnv1a_mix_u64(dep_h, syms.structs[pty.sym_idx].sig_hash)
+        } else if pty.base == BaseType.Enum && pty.sym_idx >= 0i16 {
+            dep_h = fnv1a_mix_u64(dep_h, syms.enums[pty.sym_idx].sig_hash)
+        } else if pty.base == BaseType.Flags && pty.sym_idx >= 0i16 {
+            dep_h = fnv1a_mix_u64(dep_h, syms.flags_defs[pty.sym_idx].sig_hash)
+        }
+    }
+    rty := syms.fns[fi].ret_ty
+    if rty.base == BaseType.Struct && rty.sym_idx >= 0i16 {
+        dep_h = fnv1a_mix_u64(dep_h, syms.structs[rty.sym_idx].sig_hash)
+    } else if rty.base == BaseType.Enum && rty.sym_idx >= 0i16 {
+        dep_h = fnv1a_mix_u64(dep_h, syms.enums[rty.sym_idx].sig_hash)
+    } else if rty.base == BaseType.Flags && rty.sym_idx >= 0i16 {
+        dep_h = fnv1a_mix_u64(dep_h, syms.flags_defs[rty.sym_idx].sig_hash)
+    }
+    // Scan body tokens via O(1) L1-resident symbol signature table
+    mask := u64(SYM_DEP_SLOTS - 1)
+    bs := i64(syms.fns[fi].body_tok_start)
+    be := i64(syms.fns[fi].body_tok_end)
+    blen := min(be - bs + 1, MAX_TOKS)
+    for tk in 0..blen {
+        ti := bs + tk
+        tok := lex.toks[ti]
+        if tok.kind != TokKind.Ident {
+            next
+        }
+        ih := fnv1a_span(src, i64(tok.start), i64(tok.len))
+        slot := i64(ih & mask)
+        for _pr in 0..16 {
+            k := syms.dep_keys[slot]
+            if k == 0u64 {
+                stop
+            }
+            if k == ih {
+                dep_h = fnv1a_mix_u64(dep_h, syms.dep_sigs[slot])
+                stop
+            }
+            slot = (slot + 1) & i64(mask)
+        }
+    }
+    dep_h
+}
+
+// Pass 2c: Compute exact DBSP-style per-function dependency signature hash.
+fn compute_dep_hashes(src: const u8[], lex: &LexBuf, syms: &SymTab) {
+    dep_table_build(&syms)
+    for fi in 0..min(i64(syms.fn_count), MAX_FNS) {
+        syms.fns[fi].dep_hash = compute_fn_dep_hash(src, &lex, &syms, fi)
+    }
+}
+
+// =========================================================================
+// 6. Native Recursive-Descent / Pratt Parser -> Flat Arena AST
+// =========================================================================
+
+fn ast_alloc(ast: &AstArena, kind: NodeKind, tok: i32) -> i32 {
+    if ast.count >= i32(MAX_NODES) {
+        ast.err_count += 1i32
+        return 0i32
+    }
+    idx := ast.count
+    ast.nodes[idx] = AstNode {
+        kind: kind,
+        op: TokKind.Eof,
+        ty: make_type(BaseType.Void),
+        tok: tok,
+        a: -1i32,
+        b: -1i32,
+        c: -1i32,
+        next_sib: -1i32,
+        aux: 0i32,
+    }
+    ast.count += 1i32
+    idx
+}
+
+fn p_kind(lex: &LexBuf, ast: &AstArena) -> TokKind {
+    if ast.pos > ast.end_pos {
+        return TokKind.Eof
+    }
+    lex.toks[ast.pos].kind
+}
+
+fn p_peek_kind(lex: &LexBuf, ast: &AstArena, off: i32) -> TokKind {
+    idx := ast.pos + off
+    if idx > ast.end_pos {
+        return TokKind.Eof
+    }
+    lex.toks[idx].kind
+}
+
+fn bin_prec(k: TokKind) -> i32 {
+    switch k {
+        TokKind.PipePipe => 1i32
+        TokKind.KwOr => 1i32
+        TokKind.AmpAmp => 2i32
+        TokKind.KwAnd => 2i32
+        TokKind.Pipe => 3i32
+        TokKind.Caret => 4i32
+        TokKind.Amp => 5i32
+        TokKind.EqEq => 6i32
+        TokKind.BangEq => 6i32
+        TokKind.Lt => 7i32
+        TokKind.LtEq => 7i32
+        TokKind.Gt => 7i32
+        TokKind.GtEq => 7i32
+        TokKind.Shl => 8i32
+        TokKind.Shr => 8i32
+        TokKind.Plus => 9i32
+        TokKind.Minus => 9i32
+        TokKind.PlusWrap => 9i32
+        TokKind.MinusWrap => 9i32
+        TokKind.Star => 10i32
+        TokKind.Slash => 10i32
+        TokKind.Percent => 10i32
+        TokKind.StarWrap => 10i32
+        _ => 0i32
+    }
+}
+
+fn is_assign_op(k: TokKind) -> bool {
+    switch k {
+        TokKind.Eq => true
+        TokKind.PlusEq => true
+        TokKind.MinusEq => true
+        TokKind.StarEq => true
+        TokKind.SlashEq => true
+        TokKind.PercentEq => true
+        TokKind.AmpEq => true
+        TokKind.PipeEq => true
+        TokKind.CaretEq => true
+        TokKind.ShlEq => true
+        TokKind.ShrEq => true
+        _ => false
+    }
+}
+
+// Direct fuel-bounded recursive dispatcher (AARA-certified static stack bound!)
+#[aara(n = fuel)]
+fn parse_dispatch(
+    src: const u8[],
+    lex: &LexBuf,
+    syms: &SymTab,
+    ast: &AstArena,
+    mode: ParseMode,
+    min_prec: i32,
+    fuel: i64,
+) -> i32 {
+    if fuel <= 0 {
+        ast.err_count += 1i32
+        return ast_alloc(&ast, NodeKind.IntLit, ast.pos)
+    }
+
+    if mode == ParseMode.Switch {
+        sw_tok := ast.pos
+        ast.pos += 1i32
+        scrut := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        sw := ast_alloc(&ast, NodeKind.SwitchExpr, sw_tok)
+        ast.nodes[sw].a = scrut
+
+        if p_kind(&lex, &ast) == TokKind.LBrace {
+            ast.pos += 1i32
+        }
+        first_arm := -1i32
+        last_arm := -1i32
+        for _sa in 0..256 {
+            if p_kind(&lex, &ast) == TokKind.Eof || p_kind(&lex, &ast) == TokKind.RBrace {
+                stop
+            }
+            if p_kind(&lex, &ast) == TokKind.Comma || p_kind(&lex, &ast) == TokKind.Semi {
+                ast.pos += 1i32
+                next
+            }
+            arm := ast_alloc(&ast, NodeKind.SwitchArm, ast.pos)
+            first_pat := -1i32
+            last_pat := -1i32
+            is_wild := 0i32
+            for _sp in 0..64 {
+                if p_kind(&lex, &ast) == TokKind.Eof || p_kind(&lex, &ast) == TokKind.FatArrow || p_kind(&lex, &ast) == TokKind.RBrace {
+                    stop
+                }
+                if p_kind(&lex, &ast) == TokKind.Comma {
+                    ast.pos += 1i32
+                    next
+                }
+                ptok := lex.toks[ast.pos]
+                if ptok.kind == TokKind.Ident && span_eq_lit(src, i64(ptok.start), i64(ptok.len), b"_") {
+                    is_wild = 1i32
+                    ast.pos += 1i32
+                    next
+                }
+                p_lo := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 9i32, fuel - 1)
+                pat_node := p_lo
+                if p_kind(&lex, &ast) == TokKind.DotDotEq || p_kind(&lex, &ast) == TokKind.DotDot {
+                    incl := 0i32
+                    if p_kind(&lex, &ast) == TokKind.DotDotEq {
+                        incl = 1i32
+                    }
+                    rtok := ast.pos
+                    ast.pos += 1i32
+                    p_hi := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 9i32, fuel - 1)
+                    pat_node = ast_alloc(&ast, NodeKind.PatRange, rtok)
+                    ast.nodes[pat_node].a = p_lo
+                    ast.nodes[pat_node].b = p_hi
+                    ast.nodes[pat_node].aux = incl
+                }
+                if first_pat < 0i32 {
+                    first_pat = pat_node
+                } else {
+                    ast.nodes[last_pat].next_sib = pat_node
+                }
+                last_pat = pat_node
+                if p_kind(&lex, &ast) == TokKind.Pipe {
+                    ast.pos += 1i32
+                }
+            }
+            ast.nodes[arm].a = first_pat
+            ast.nodes[arm].aux = is_wild
+            if p_kind(&lex, &ast) == TokKind.FatArrow {
+                ast.pos += 1i32
+            }
+            if p_kind(&lex, &ast) == TokKind.LBrace {
+                ast.nodes[arm].b = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
+            } else {
+                ast.nodes[arm].b = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Stmt, 0i32, fuel - 1)
+            }
+            if first_arm < 0i32 {
+                first_arm = arm
+            } else {
+                ast.nodes[last_arm].next_sib = arm
+            }
+            last_arm = arm
+            if p_kind(&lex, &ast) == TokKind.Comma {
+                ast.pos += 1i32
+            }
+        }
+        if p_kind(&lex, &ast) == TokKind.RBrace {
+            ast.pos += 1i32
+        }
+        ast.nodes[sw].b = first_arm
+        return sw
+    }
+
+    if mode == ParseMode.Primary {
+        k := p_kind(&lex, &ast)
+        res := -1i32
+
+        if k == TokKind.IntLit {
+            res = ast_alloc(&ast, NodeKind.IntLit, ast.pos)
+            ast.pos += 1i32
+        } else if k == TokKind.CharLit {
+            res = ast_alloc(&ast, NodeKind.CharLit, ast.pos)
+            ast.pos += 1i32
+        } else if k == TokKind.KwTrue || k == TokKind.KwFalse {
+            res = ast_alloc(&ast, NodeKind.BoolLit, ast.pos)
+            ast.nodes[res].aux = (k == TokKind.KwTrue) ? 1i32 : 0i32
+            ast.pos += 1i32
+        } else if k == TokKind.StrLit {
+            res = ast_alloc(&ast, NodeKind.StrLit, ast.pos)
+            ast.pos += 1i32
+        } else if k == TokKind.ByteStrLit {
+            res = ast_alloc(&ast, NodeKind.ByteStrLit, ast.pos)
+            ast.pos += 1i32
+        } else if k == TokKind.KwUninit {
+            res = ast_alloc(&ast, NodeKind.Uninit, ast.pos)
+            ast.pos += 1i32
+        } else if k == TokKind.KwSwitch {
+            res = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Switch, 0i32, fuel - 1)
+        } else if k == TokKind.LParen {
+            ast.pos += 1i32
+            res = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+            if p_kind(&lex, &ast) == TokKind.RParen {
+                ast.pos += 1i32
+            }
+        } else if k == TokKind.LBracket {
+            btok := ast.pos
+            ast.pos += 1i32
+            if p_kind(&lex, &ast) == TokKind.DotDot {
+                ast.pos += 1i32
+                val := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+                if p_kind(&lex, &ast) == TokKind.RBracket {
+                    ast.pos += 1i32
+                }
+                res = ast_alloc(&ast, NodeKind.ArrayFill, btok)
+                ast.nodes[res].a = val
+                ast.nodes[res].aux = 0i32
+            } else if p_kind(&lex, &ast) == TokKind.RBracket {
+                ast.pos += 1i32
+                res = ast_alloc(&ast, NodeKind.ArrayLit, btok)
+                ast.nodes[res].aux = 0i32
+            } else {
+                first_e := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+                if p_kind(&lex, &ast) == TokKind.Semi {
+                    ast.pos += 1i32
+                    cnt := 0i32
+                    if p_kind(&lex, &ast) == TokKind.DotDot {
+                        ast.pos += 1i32
+                        cnt = 0i32
+                    } else if p_kind(&lex, &ast) == TokKind.IntLit {
+                        cnt = i32(parse_int_tok_val(src, lex.toks[ast.pos]))
+                        ast.pos += 1i32
+                    } else if p_kind(&lex, &ast) == TokKind.Ident {
+                        ctok := lex.toks[ast.pos]
+                        ch := fnv1a_span(src, i64(ctok.start), i64(ctok.len))
+                        ci := find_const(&syms, ch)
+                        if ci >= 0i32 {
+                            vs := syms.consts[ci].val_tok_start
+                            if lex.toks[vs].kind == TokKind.IntLit {
+                                cnt = i32(parse_int_tok_val(src, lex.toks[vs]))
+                            }
+                        }
+                        ast.pos += 1i32
+                    }
+                    if p_kind(&lex, &ast) == TokKind.RBracket {
+                        ast.pos += 1i32
+                    }
+                    res = ast_alloc(&ast, NodeKind.ArrayFill, btok)
+                    ast.nodes[res].a = first_e
+                    ast.nodes[res].aux = cnt
+                } else {
+                    res = ast_alloc(&ast, NodeKind.ArrayLit, btok)
+                    ast.nodes[res].a = first_e
+                    last_e := first_e
+                    ecnt := 1i32
+                    for _ae in 0..512 {
+                        if p_kind(&lex, &ast) != TokKind.Comma {
+                            stop
+                        }
+                        ast.pos += 1i32
+                        if p_kind(&lex, &ast) == TokKind.RBracket {
+                            stop
+                        }
+                        ne := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+                        ast.nodes[last_e].next_sib = ne
+                        last_e = ne
+                        ecnt += 1i32
+                    }
+                    if p_kind(&lex, &ast) == TokKind.RBracket {
+                        ast.pos += 1i32
+                    }
+                    ast.nodes[res].aux = ecnt
+                }
+            }
+        } else if k == TokKind.Ident {
+            id_tok := ast.pos
+            tok := lex.toks[id_tok]
+            id_h := fnv1a_span(src, i64(tok.start), i64(tok.len))
+            si := find_struct(&syms, id_h)
+            if si >= 0i32 && p_peek_kind(&lex, &ast, 1i32) == TokKind.LBrace {
+                ast.pos += 2i32
+                res = ast_alloc(&ast, NodeKind.StructLit, id_tok)
+                ast.nodes[res].aux = si
+                first_fi := -1i32
+                last_fi := -1i32
+                for _sfi in 0..128 {
+                    if p_kind(&lex, &ast) == TokKind.Eof || p_kind(&lex, &ast) == TokKind.RBrace {
+                        stop
+                    }
+                    if p_kind(&lex, &ast) == TokKind.Comma {
+                        ast.pos += 1i32
+                        next
+                    }
+                    if p_kind(&lex, &ast) == TokKind.Ident {
+                        ftok := ast.pos
+                        ast.pos += 1i32
+                        if p_kind(&lex, &ast) == TokKind.Colon {
+                            ast.pos += 1i32
+                        }
+                        fval := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+                        fin := ast_alloc(&ast, NodeKind.FieldInit, ftok)
+                        ast.nodes[fin].a = fval
+                        if first_fi < 0i32 {
+                            first_fi = fin
+                        } else {
+                            ast.nodes[last_fi].next_sib = fin
+                        }
+                        last_fi = fin
+                    } else {
+                        ast.pos += 1i32
+                    }
+                }
+                if p_kind(&lex, &ast) == TokKind.RBrace {
+                    ast.pos += 1i32
+                }
+                ast.nodes[res].a = first_fi
+            } else {
+                res = ast_alloc(&ast, NodeKind.Ident, id_tok)
+                ast.pos += 1i32
+            }
+        } else {
+            res = ast_alloc(&ast, NodeKind.IntLit, ast.pos)
+            if p_kind(&lex, &ast) != TokKind.Eof {
+                ast.pos += 1i32
+            }
+            ast.err_count += 1i32
+        }
+        return res
+    }
+
+    if mode == ParseMode.Postfix {
+        expr := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Primary, 0i32, fuel - 1)
+        for _pf in 0..64 {
+            k := p_kind(&lex, &ast)
+            if k == TokKind.LParen {
+                ctok := ast.pos
+                ast.pos += 1i32
+                call := ast_alloc(&ast, NodeKind.Call, ctok)
+                ast.nodes[call].a = expr
+                first_arg := -1i32
+                last_arg := -1i32
+                acnt := 0i32
+                for _ca in 0..64 {
+                    if p_kind(&lex, &ast) == TokKind.Eof || p_kind(&lex, &ast) == TokKind.RParen {
+                        stop
+                    }
+                    if p_kind(&lex, &ast) == TokKind.Comma {
+                        ast.pos += 1i32
+                        next
+                    }
+                    arg := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+                    if first_arg < 0i32 {
+                        first_arg = arg
+                    } else {
+                        ast.nodes[last_arg].next_sib = arg
+                    }
+                    last_arg = arg
+                    acnt += 1i32
+                    if p_kind(&lex, &ast) == TokKind.Comma {
+                        ast.pos += 1i32
+                    }
+                }
+                if p_kind(&lex, &ast) == TokKind.RParen {
+                    ast.pos += 1i32
+                }
+                ast.nodes[call].b = first_arg
+                ast.nodes[call].aux = acnt
+                expr = call
+            } else if k == TokKind.Dot {
+                ast.pos += 1i32
+                ftok := ast.pos
+                if p_kind(&lex, &ast) != TokKind.Eof {
+                    ast.pos += 1i32
+                }
+                fld := ast_alloc(&ast, NodeKind.Field, ftok)
+                ast.nodes[fld].a = expr
+                expr = fld
+            } else if k == TokKind.LBracket {
+                btok := ast.pos
+                ast.pos += 1i32
+                idx_e := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+                if p_kind(&lex, &ast) == TokKind.DotDot {
+                    ast.pos += 1i32
+                    hi_e := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+                    if p_kind(&lex, &ast) == TokKind.RBracket {
+                        ast.pos += 1i32
+                    }
+                    sub := ast_alloc(&ast, NodeKind.SubSlice, btok)
+                    ast.nodes[sub].a = expr
+                    ast.nodes[sub].b = idx_e
+                    ast.nodes[sub].c = hi_e
+                    expr = sub
+                } else {
+                    if p_kind(&lex, &ast) == TokKind.RBracket {
+                        ast.pos += 1i32
+                    }
+                    ind := ast_alloc(&ast, NodeKind.Index, btok)
+                    ast.nodes[ind].a = expr
+                    ast.nodes[ind].b = idx_e
+                    expr = ind
+                }
+            } else {
+                stop
+            }
+        }
+        return expr
+    }
+
+    if mode == ParseMode.Unary {
+        k := p_kind(&lex, &ast)
+        if k == TokKind.Minus || k == TokKind.Bang || k == TokKind.KwNot || k == TokKind.Tilde || k == TokKind.Amp {
+            utok := ast.pos
+            ast.pos += 1i32
+            sub := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Unary, 0i32, fuel - 1)
+            un := ast_alloc(&ast, NodeKind.Unary, utok)
+            ast.nodes[un].op = k
+            ast.nodes[un].a = sub
+            return un
+        }
+        expr := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Postfix, 0i32, fuel - 1)
+        for _as in 0..16 {
+            if p_kind(&lex, &ast) != TokKind.KwAs {
+                stop
+            }
+            ctok := ast.pos
+            ast.pos += 1i32
+            pos_tmp := ast.pos
+            target_ty := parse_type_at(src, &lex, &syms, &pos_tmp)
+            ast.pos = pos_tmp
+            cn := ast_alloc(&ast, NodeKind.Cast, ctok)
+            ast.nodes[cn].a = expr
+            ast.nodes[cn].ty = target_ty
+            expr = cn
+        }
+        return expr
+    }
+
+    if mode == ParseMode.Expr {
+        lhs := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Unary, 0i32, fuel - 1)
+        for _bin in 0..128 {
+            op := p_kind(&lex, &ast)
+            prec := bin_prec(op)
+            if prec < min_prec {
+                stop
+            }
+            otok := ast.pos
+            ast.pos += 1i32
+            rhs := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, prec + 1i32, fuel - 1)
+            bn := ast_alloc(&ast, NodeKind.Binary, otok)
+            ast.nodes[bn].op = op
+            ast.nodes[bn].a = lhs
+            ast.nodes[bn].b = rhs
+            lhs = bn
+        }
+        return lhs
+    }
+
+    if mode == ParseMode.Block {
+        btok := ast.pos
+        if p_kind(&lex, &ast) == TokKind.LBrace {
+            ast.pos += 1i32
+        }
+        blk := ast_alloc(&ast, NodeKind.Block, btok)
+        first_st := -1i32
+        last_st := -1i32
+        for _bs in 0..MAX_NODES {
+            if p_kind(&lex, &ast) == TokKind.Eof || p_kind(&lex, &ast) == TokKind.RBrace {
+                stop
+            }
+            if p_kind(&lex, &ast) == TokKind.Semi {
+                ast.pos += 1i32
+                next
+            }
+            st := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Stmt, 0i32, fuel - 1)
+            if first_st < 0i32 {
+                first_st = st
+            } else {
+                ast.nodes[last_st].next_sib = st
+            }
+            last_st = st
+        }
+        if p_kind(&lex, &ast) == TokKind.RBrace {
+            ast.pos += 1i32
+        }
+        ast.nodes[blk].a = first_st
+        return blk
+    }
+
+    if mode == ParseMode.If {
+        itok := ast.pos
+        ast.pos += 1i32
+        cond := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        n := ast_alloc(&ast, NodeKind.IfStmt, itok)
+        ast.nodes[n].a = cond
+        if p_kind(&lex, &ast) == TokKind.FatArrow {
+            ast.pos += 1i32
+            ast.nodes[n].b = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Stmt, 0i32, fuel - 1)
+            return n
+        }
+        ast.nodes[n].b = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
+        if p_kind(&lex, &ast) == TokKind.KwElse {
+            ast.pos += 1i32
+            if p_kind(&lex, &ast) == TokKind.KwCold || p_kind(&lex, &ast) == TokKind.KwHot {
+                ast.pos += 1i32
+            }
+            if p_kind(&lex, &ast) == TokKind.KwIf {
+                ast.nodes[n].c = parse_dispatch(src, &lex, &syms, &ast, ParseMode.If, 0i32, fuel - 1)
+            } else {
+                ast.nodes[n].c = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
+            }
+        }
+        return n
+    }
+
+    // ParseMode.Stmt
+    k := p_kind(&lex, &ast)
+
+    if k == TokKind.KwCold || k == TokKind.KwHot {
+        if p_peek_kind(&lex, &ast, 1i32) == TokKind.KwIf {
+            ast.pos += 1i32
+            return parse_dispatch(src, &lex, &syms, &ast, ParseMode.If, 0i32, fuel - 1)
+        }
+    }
+
+    if k == TokKind.KwIf {
+        return parse_dispatch(src, &lex, &syms, &ast, ParseMode.If, 0i32, fuel - 1)
+    }
+
+    if k == TokKind.KwWhile {
+        wtok := ast.pos
+        ast.pos += 1i32
+        cond := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        body := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
+        wn := ast_alloc(&ast, NodeKind.WhileStmt, wtok)
+        ast.nodes[wn].a = cond
+        ast.nodes[wn].b = body
+        return wn
+    }
+
+    if k == TokKind.KwFor {
+        ast.pos += 1i32
+        vtok := ast.pos
+        if p_kind(&lex, &ast) == TokKind.Ident {
+            ast.pos += 1i32
+        }
+        if p_kind(&lex, &ast) == TokKind.KwIn {
+            ast.pos += 1i32
+        }
+        lo := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        incl := 0i32
+        if p_kind(&lex, &ast) == TokKind.DotDotEq {
+            incl = 1i32
+            ast.pos += 1i32
+        } else if p_kind(&lex, &ast) == TokKind.DotDot {
+            ast.pos += 1i32
+        }
+        hi := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        body := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
+        fn_node := ast_alloc(&ast, NodeKind.ForStmt, vtok)
+        ast.nodes[fn_node].a = lo
+        ast.nodes[fn_node].b = hi
+        ast.nodes[fn_node].c = body
+        ast.nodes[fn_node].aux = incl
+        return fn_node
+    }
+
+    if k == TokKind.KwReturn {
+        rtok := ast.pos
+        rline := lex.toks[rtok].line
+        ast.pos += 1i32
+        rn := ast_alloc(&ast, NodeKind.ReturnStmt, rtok)
+        nk := p_kind(&lex, &ast)
+        if nk != TokKind.Eof && nk != TokKind.RBrace && nk != TokKind.Semi && lex.toks[ast.pos].line == rline {
+            ast.nodes[rn].a = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        }
+        return rn
+    }
+
+    if k == TokKind.KwStop {
+        st := ast_alloc(&ast, NodeKind.StopStmt, ast.pos)
+        ast.pos += 1i32
+        return st
+    }
+
+    if k == TokKind.KwNext {
+        nx := ast_alloc(&ast, NodeKind.NextStmt, ast.pos)
+        ast.pos += 1i32
+        return nx
+    }
+
+    if k == TokKind.LBrace {
+        return parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
+    }
+
+    if k == TokKind.KwConst && p_peek_kind(&lex, &ast, 1i32) == TokKind.Ident {
+        ast.pos += 1i32
+        ntok := ast.pos
+        ast.pos += 1i32
+        ty := make_type(BaseType.I64)
+        has_type := 0i32
+        if p_kind(&lex, &ast) == TokKind.Colon {
+            ast.pos += 1i32
+            pos_tmp := ast.pos
+            ty = parse_type_at(src, &lex, &syms, &pos_tmp)
+            ast.pos = pos_tmp
+            has_type = 2i32
+        }
+        init_e := -1i32
+        if p_kind(&lex, &ast) == TokKind.ColonEq || p_kind(&lex, &ast) == TokKind.Eq {
+            ast.pos += 1i32
+            init_e = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        }
+        vd := ast_alloc(&ast, NodeKind.VarDecl, ntok)
+        ast.nodes[vd].ty = ty
+        ast.nodes[vd].a = init_e
+        ast.nodes[vd].aux = 1i32 | has_type
+        return vd
+    }
+
+    if k == TokKind.Ident {
+        k1 := p_peek_kind(&lex, &ast, 1i32)
+        if k1 == TokKind.ColonEq {
+            ntok := ast.pos
+            ast.pos += 2i32
+            init_e := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+            vd := ast_alloc(&ast, NodeKind.VarDecl, ntok)
+            ast.nodes[vd].a = init_e
+            ast.nodes[vd].aux = 0i32
+            return vd
+        }
+        if k1 == TokKind.Colon {
+            ntok := ast.pos
+            ast.pos += 2i32
+            pos_tmp := ast.pos
+            ty := parse_type_at(src, &lex, &syms, &pos_tmp)
+            ast.pos = pos_tmp
+            init_e := -1i32
+            if p_kind(&lex, &ast) == TokKind.ColonEq || p_kind(&lex, &ast) == TokKind.Eq {
+                ast.pos += 1i32
+                init_e = parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+            }
+            vd := ast_alloc(&ast, NodeKind.VarDecl, ntok)
+            ast.nodes[vd].ty = ty
+            ast.nodes[vd].a = init_e
+            ast.nodes[vd].aux = 2i32
+            return vd
+        }
+    }
+
+    lhs := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+    op := p_kind(&lex, &ast)
+    if is_assign_op(op) {
+        otok := ast.pos
+        ast.pos += 1i32
+        rhs := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        asn := ast_alloc(&ast, NodeKind.Assign, otok)
+        ast.nodes[asn].op = op
+        ast.nodes[asn].a = lhs
+        ast.nodes[asn].b = rhs
+        return asn
+    }
+    es := ast_alloc(&ast, NodeKind.ExprStmt, ast.nodes[lhs].tok)
+    ast.nodes[es].a = lhs
+    es
+}
+
+// =========================================================================
+// 7. Type Inference & Native ISO C11 Code Emitter
+// =========================================================================
+
+fn scope_find(scope: &LocalScope, name_hash: u64) -> i32 {
+    i := scope.count - 1i32
+    for _sf in 0..MAX_LOCALS {
+        if i < 0i32 {
+            stop
+        }
+        if scope.vars[i].name_hash == name_hash {
+            return i
+        }
+        i -= 1i32
+    }
+    -1i32
+}
+
+fn scope_push(scope: &LocalScope, name_hash: u64, ty: TypeRef) {
+    if i64(scope.count) < MAX_LOCALS {
+        scope.vars[scope.count] = LocalVar {
+            name_hash: name_hash,
+            ty: ty,
+        }
+        scope.count += 1i32
+    }
+}
+
+fn emit_base_c_type(src: const u8[], syms: &SymTab, out: &OutBuf, ty: TypeRef) {
+    switch ty.base {
+        BaseType.Void => out_bytes(&out, b"void")
+        BaseType.Bool => out_bytes(&out, b"bool")
+        BaseType.U8 => out_bytes(&out, b"uint8_t")
+        BaseType.U16 => out_bytes(&out, b"uint16_t")
+        BaseType.U32 => out_bytes(&out, b"uint32_t")
+        BaseType.U64 => out_bytes(&out, b"uint64_t")
+        BaseType.I8 => out_bytes(&out, b"int8_t")
+        BaseType.I16 => out_bytes(&out, b"int16_t")
+        BaseType.I32 => out_bytes(&out, b"int32_t")
+        BaseType.I64 => out_bytes(&out, b"int64_t")
+        BaseType.Usize => out_bytes(&out, b"size_t")
+        BaseType.Isize => out_bytes(&out, b"ptrdiff_t")
+        BaseType.F32 => out_bytes(&out, b"float")
+        BaseType.F64 => out_bytes(&out, b"double")
+        BaseType.CStr => out_bytes(&out, b"const char *")
+        BaseType.Struct => {
+            if ty.sym_idx >= 0i16 {
+                st := syms.structs[ty.sym_idx]
+                out_bytes(&out, b"Zt_")
+                out_span(&out, src, i64(st.name_start), i64(st.name_len))
+            } else {
+                out_bytes(&out, b"int64_t")
+            }
+        }
+        BaseType.Enum => {
+            if ty.sym_idx >= 0i16 {
+                en := syms.enums[ty.sym_idx]
+                out_bytes(&out, b"Zt_")
+                out_span(&out, src, i64(en.name_start), i64(en.name_len))
+            } else {
+                out_bytes(&out, b"int32_t")
+            }
+        }
+        BaseType.Flags => {
+            if ty.sym_idx >= 0i16 {
+                fl := syms.flags_defs[ty.sym_idx]
+                out_bytes(&out, b"Zt_")
+                out_span(&out, src, i64(fl.name_start), i64(fl.name_len))
+            } else {
+                out_bytes(&out, b"uint32_t")
+            }
+        }
+    }
+}
+
+fn emit_unsigned_c_type(out: &OutBuf, base: BaseType) {
+    switch base {
+        BaseType.U8 => out_bytes(&out, b"uint8_t")
+        BaseType.I8 => out_bytes(&out, b"uint8_t")
+        BaseType.U16 => out_bytes(&out, b"uint16_t")
+        BaseType.I16 => out_bytes(&out, b"uint16_t")
+        BaseType.U32 => out_bytes(&out, b"uint32_t")
+        BaseType.I32 => out_bytes(&out, b"uint32_t")
+        BaseType.Usize => out_bytes(&out, b"size_t")
+        BaseType.Isize => out_bytes(&out, b"size_t")
+        _ => out_bytes(&out, b"uint64_t")
+    }
+}
+
+fn emit_slice_c_type(out: &OutBuf, ty: TypeRef) {
+    if ty.tflags.has(TypeFlags.IsConst) {
+        out_bytes(&out, b"ZcConstSlice_")
+    } else {
+        out_bytes(&out, b"ZcSlice_")
+    }
+    switch ty.base {
+        BaseType.U8 => out_bytes(&out, b"u8")
+        BaseType.I32 => out_bytes(&out, b"i32")
+        BaseType.U32 => out_bytes(&out, b"u32")
+        BaseType.U64 => out_bytes(&out, b"u64")
+        _ => out_bytes(&out, b"i64")
+    }
+}
+
+fn emit_c_type(src: const u8[], syms: &SymTab, out: &OutBuf, ty: TypeRef) {
+    if ty.tflags.has(TypeFlags.IsSlice) {
+        emit_slice_c_type(&out, ty)
+        if ty.tflags.has(TypeFlags.IsRef) {
+            out_bytes(&out, b" *")
+        }
+        return
+    }
+    emit_base_c_type(src, &syms, &out, ty)
+    if ty.tflags.has(TypeFlags.IsRef) {
+        out_bytes(&out, b" *")
+    }
+}
+
+fn emit_c_param(src: const u8[], syms: &SymTab, out: &OutBuf, p: ParamDef) {
+    if p.ty.tflags.has(TypeFlags.IsArray) {
+        if p.ty.tflags.has(TypeFlags.IsConst) {
+            out_bytes(&out, b"const ")
+        }
+        emit_base_c_type(src, &syms, &out, p.ty)
+        out_bytes(&out, b" *zv_")
+        out_span(&out, src, i64(p.name_start), i64(p.name_len))
+        return
+    }
+    emit_c_type(src, &syms, &out, p.ty)
+    out_bytes(&out, b" zv_")
+    out_span(&out, src, i64(p.name_start), i64(p.name_len))
+}
+
+fn emit_byte_str_elems(src: const u8[], tok: Tok, out: &OutBuf) -> i64 {
+    // Token is b"..." so content is [start+2 .. start+len-1)
+    s := i64(tok.start) + 2
+    e := i64(tok.start) + i64(tok.len) - 1
+    cnt := 0
+    i := s
+    for _be in 0..4096 {
+        if i >= e {
+            stop
+        }
+        b: u8 := src[i]
+        if b == '\\' && i + 1 < e {
+            esc := src[i + 1]
+            switch esc {
+                'n' => {
+                    b = '\n'
+                    i += 2
+                }
+                'r' => {
+                    b = '\r'
+                    i += 2
+                }
+                't' => {
+                    b = '\t'
+                    i += 2
+                }
+                '0' => {
+                    b = '\0'
+                    i += 2
+                }
+                '\\' => {
+                    b = '\\'
+                    i += 2
+                }
+                '\"' => {
+                    b = '\"'
+                    i += 2
+                }
+                '\'' => {
+                    b = '\''
+                    i += 2
+                }
+                'x' => {
+                    if i + 3 < e {
+                        hi := hex_val(src[i + 2])
+                        lo := hex_val(src[i + 3])
+                        if hi >= 0i32 && lo >= 0i32 {
+                            b = u8((hi << 4i32) | lo)
+                        }
+                        i += 4
+                    } else {
+                        i += 2
+                    }
+                }
+                _ => {
+                    b = esc
+                    i += 2
+                }
+            }
+        } else {
+            i += 1
+        }
+        if cnt > 0 {
+            out_bytes(&out, b", ")
+        }
+        out_u64(&out, u64(b))
+        out_byte(&out, 'u')
+        cnt += 1
+    }
+    if cnt == 0 {
+        out_bytes(&out, b"0u")
+    }
+    cnt
+}
+
+fn emit_byte_str_slice_expr(src: const u8[], tok: Tok, out: &OutBuf) {
+    out_bytes(&out, b"((ZcConstSlice_u8){ (const uint8_t[]){ ")
+    cnt := emit_byte_str_elems(src, tok, &out)
+    out_bytes(&out, b" }, ")
+    out_i64(&out, cnt)
+    out_bytes(&out, b" })")
+}
+
+#[aara(n = fuel)]
+fn infer_expr_type(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, scope: &LocalScope, nid: i32, fuel: i64) -> TypeRef {
+    if nid < 0i32 || fuel <= 0 {
+        return make_type(BaseType.Void)
+    }
+    nd := ast.nodes[nid]
+    switch nd.kind {
+        NodeKind.IntLit => make_type(int_tok_suffix_type(src, lex.toks[nd.tok]))
+        NodeKind.CharLit => make_type(BaseType.U8)
+        NodeKind.BoolLit => make_type(BaseType.Bool)
+        NodeKind.StrLit => make_type(BaseType.CStr)
+        NodeKind.ByteStrLit => {
+            t := make_type(BaseType.U8)
+            t.tflags = TypeFlags.IsSlice | TypeFlags.IsConst
+            t
+        }
+        NodeKind.Ident => {
+            tok := lex.toks[nd.tok]
+            h := fnv1a_span(src, i64(tok.start), i64(tok.len))
+            li := scope_find(&scope, h)
+            if li >= 0i32 {
+                return scope.vars[li].ty
+            }
+            ci := find_const(&syms, h)
+            if ci >= 0i32 {
+                return syms.consts[ci].ty
+            }
+            ei := find_enum(&syms, h)
+            if ei >= 0i32 {
+                t := make_type(BaseType.Enum)
+                t.sym_idx = i16(ei)
+                return t
+            }
+            fi := find_flags(&syms, h)
+            if fi >= 0i32 {
+                t := make_type(BaseType.Flags)
+                t.sym_idx = i16(fi)
+                return t
+            }
+            make_type(BaseType.I64)
+        }
+        NodeKind.Unary => {
+            if nd.op == TokKind.Bang || nd.op == TokKind.KwNot {
+                return make_type(BaseType.Bool)
+            }
+            sub_t := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
+            sub_t.tflags &= ~TypeFlags.IsRef
+            sub_t
+        }
+        NodeKind.Binary => {
+            if nd.op == TokKind.EqEq || nd.op == TokKind.BangEq || nd.op == TokKind.Lt || nd.op == TokKind.LtEq || nd.op == TokKind.Gt || nd.op == TokKind.GtEq || nd.op == TokKind.AmpAmp || nd.op == TokKind.PipePipe || nd.op == TokKind.KwAnd || nd.op == TokKind.KwOr {
+                return make_type(BaseType.Bool)
+            }
+            lt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
+            lt.tflags &= ~TypeFlags.IsRef
+            lt
+        }
+        NodeKind.Cast => nd.ty
+        NodeKind.StructLit => {
+            t := make_type(BaseType.Struct)
+            t.sym_idx = i16(nd.aux)
+            t
+        }
+        NodeKind.ArrayLit => {
+            et := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
+            et.tflags = TypeFlags.IsArray
+            et.arr_len = u32(nd.aux)
+            et
+        }
+        NodeKind.ArrayFill => {
+            et := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
+            et.tflags = TypeFlags.IsArray
+            et.arr_len = u32(nd.aux)
+            et
+        }
+        NodeKind.Index => {
+            bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
+            bt.tflags = TypeFlags.None
+            bt.arr_len = 0u32
+            bt
+        }
+        NodeKind.SubSlice => {
+            bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
+            st := make_type(bt.base)
+            st.sym_idx = bt.sym_idx
+            st.tflags = TypeFlags.IsSlice
+            if bt.tflags.has(TypeFlags.IsConst) {
+                st.tflags |= TypeFlags.IsConst
+            }
+            st
+        }
+        NodeKind.Field => {
+            ftok := lex.toks[nd.tok]
+            if span_eq_lit(src, i64(ftok.start), i64(ftok.len), b"len") {
+                return make_type(BaseType.I64)
+            }
+            bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
+            if bt.base == BaseType.Enum {
+                bt.tflags = TypeFlags.None
+                return bt
+            }
+            if bt.base == BaseType.Flags {
+                bt.tflags = TypeFlags.None
+                return bt
+            }
+            if bt.base == BaseType.Struct && bt.sym_idx >= 0i16 {
+                fh := fnv1a_span(src, i64(ftok.start), i64(ftok.len))
+                fidx := find_struct_field(&syms, i32(bt.sym_idx), fh)
+                if fidx >= 0i32 {
+                    return syms.fields[fidx].ty
+                }
+            }
+            make_type(BaseType.I64)
+        }
+        NodeKind.Call => {
+            callee := ast.nodes[nd.a]
+            if callee.kind == NodeKind.Ident {
+                ctok := lex.toks[callee.tok]
+                pb := resolve_prim_base(src, i64(ctok.start), i64(ctok.len))
+                if pb != BaseType.Void {
+                    return make_type(pb)
+                }
+                ch := fnv1a_span(src, i64(ctok.start), i64(ctok.len))
+                fi := find_fn(&syms, ch)
+                if fi >= 0i32 {
+                    return syms.fns[fi].ret_ty
+                }
+            } else if callee.kind == NodeKind.Field {
+                mtok := lex.toks[callee.tok]
+                if span_eq_lit(src, i64(mtok.start), i64(mtok.len), b"has") || span_eq_lit(src, i64(mtok.start), i64(mtok.len), b"any") {
+                    return make_type(BaseType.Bool)
+                }
+                if span_eq_lit(src, i64(mtok.start), i64(mtok.len), b"bits") {
+                    bt := infer_expr_type(src, &lex, &syms, &ast, &scope, callee.a, fuel - 1)
+                    if bt.base == BaseType.Flags && bt.sym_idx >= 0i16 {
+                        return make_type(syms.flags_defs[bt.sym_idx].underlying)
+                    }
+                    return make_type(BaseType.U64)
+                }
+                if span_eq_lit(src, i64(mtok.start), i64(mtok.len), b"from_bits") {
+                    bt := infer_expr_type(src, &lex, &syms, &ast, &scope, callee.a, fuel - 1)
+                    bt.tflags = TypeFlags.None
+                    return bt
+                }
+                mh := fnv1a_span(src, i64(mtok.start), i64(mtok.len))
+                fi := find_fn(&syms, mh)
+                if fi >= 0i32 {
+                    return syms.fns[fi].ret_ty
+                }
+            }
+            make_type(BaseType.I64)
+        }
+        NodeKind.SwitchExpr => {
+            arm := nd.b
+            for _ia in 0..256 {
+                if arm < 0i32 {
+                    stop
+                }
+                body := ast.nodes[arm].b
+                if body >= 0i32 {
+                    bk := ast.nodes[body].kind
+                    if bk == NodeKind.ExprStmt {
+                        return infer_expr_type(src, &lex, &syms, &ast, &scope, ast.nodes[body].a, fuel - 1)
+                    }
+                    if bk == NodeKind.Block {
+                        st := ast.nodes[body].a
+                        last := -1i32
+                        for _ib in 0..MAX_NODES {
+                            if st < 0i32 {
+                                stop
+                            }
+                            last = st
+                            st = ast.nodes[st].next_sib
+                        }
+                        if last >= 0i32 && ast.nodes[last].kind == NodeKind.ExprStmt {
+                            return infer_expr_type(src, &lex, &syms, &ast, &scope, ast.nodes[last].a, fuel - 1)
+                        }
+                    }
+                }
+                arm = ast.nodes[arm].next_sib
+            }
+            make_type(BaseType.I64)
+        }
+        _ => make_type(BaseType.I64)
+    }
+}
+
+fn emit_ident_raw(src: const u8[], lex: &LexBuf, out: &OutBuf, tok_idx: i32) {
+    tok := lex.toks[tok_idx]
+    out_bytes(&out, b"zv_")
+    out_span(&out, src, i64(tok.start), i64(tok.len))
+}
+
+#[aara(n = fuel)]
+fn emit_expr_dispatch(
+    src: const u8[],
+    lex: &LexBuf,
+    syms: &SymTab,
+    ast: &AstArena,
+    scope: &LocalScope,
+    out: &OutBuf,
+    nid: i32,
+    mode: EmitExprMode,
+    pty: TypeRef,
+    fuel: i64,
+) {
+    if nid < 0i32 || fuel <= 0 {
+        out_bytes(&out, b"0")
+        return
+    }
+    void_ty := make_type(BaseType.Void)
+
+    if mode == EmitExprMode.Arg {
+        // 1. &T parameter: pass single-level pointer (auto-ref bare lvalue, forward &T directly)
+        if pty.tflags.has(TypeFlags.IsRef) && !pty.tflags.has(TypeFlags.IsArray) {
+            an := ast.nodes[nid]
+            if an.kind == NodeKind.Unary && an.op == TokKind.Amp {
+                inner_t := infer_expr_type(src, &lex, &syms, &ast, &scope, an.a, 48)
+                if inner_t.tflags.has(TypeFlags.IsRef) && ast.nodes[an.a].kind == NodeKind.Ident {
+                    emit_ident_raw(src, &lex, &out, ast.nodes[an.a].tok)
+                } else {
+                    out_bytes(&out, b"(&(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, an.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b"))")
+                }
+                return
+            }
+            at := infer_expr_type(src, &lex, &syms, &ast, &scope, nid, 48)
+            if at.tflags.has(TypeFlags.IsRef) && an.kind == NodeKind.Ident {
+                emit_ident_raw(src, &lex, &out, an.tok)
+            } else {
+                out_bytes(&out, b"(&(")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b"))")
+            }
+            return
+        }
+        // 2. Slice parameter (T[] or const T[]): auto-coerce fixed array T[N] or T[] -> const T[]
+        if pty.tflags.has(TypeFlags.IsSlice) {
+            at := infer_expr_type(src, &lex, &syms, &ast, &scope, nid, 48)
+            if at.tflags.has(TypeFlags.IsArray) {
+                out_bytes(&out, b"((")
+                emit_slice_c_type(&out, pty)
+                out_bytes(&out, b"){ ")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b", ")
+                out_u64(&out, u64(at.arr_len))
+                out_bytes(&out, b" })")
+                return
+            }
+            if at.tflags.has(TypeFlags.IsSlice) && pty.tflags.has(TypeFlags.IsConst) && !at.tflags.has(TypeFlags.IsConst) {
+                out_bytes(&out, b"((")
+                emit_slice_c_type(&out, pty)
+                out_bytes(&out, b"){ (")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b").ptr, (")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b").len })")
+                return
+            }
+        }
+        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, void_ty, fuel - 1)
+        return
+    }
+
+    nd := ast.nodes[nid]
+    switch nd.kind {
+        NodeKind.IntLit => {
+            tok := lex.toks[nd.tok]
+            val := parse_int_tok_val(src, tok)
+            bt := int_tok_suffix_type(src, tok)
+            out_bytes(&out, b"((")
+            emit_base_c_type(src, &syms, &out, make_type(bt))
+            out_bytes(&out, b")")
+            out_u64(&out, val)
+            out_bytes(&out, b"ULL)")
+        }
+        NodeKind.CharLit => {
+            ch := decode_char_lit(src, lex.toks[nd.tok])
+            out_bytes(&out, b"((uint8_t)")
+            out_u64(&out, u64(ch))
+            out_bytes(&out, b"u)")
+        }
+        NodeKind.BoolLit => {
+            if nd.aux != 0i32 {
+                out_bytes(&out, b"true")
+            } else {
+                out_bytes(&out, b"false")
+            }
+        }
+        NodeKind.StrLit => {
+            tok := lex.toks[nd.tok]
+            out_span(&out, src, i64(tok.start), i64(tok.len))
+        }
+        NodeKind.ByteStrLit => {
+            emit_byte_str_slice_expr(src, lex.toks[nd.tok], &out)
+        }
+        NodeKind.Ident => {
+            tok := lex.toks[nd.tok]
+            h := fnv1a_span(src, i64(tok.start), i64(tok.len))
+            li := scope_find(&scope, h)
+            if li >= 0i32 {
+                lty := scope.vars[li].ty
+                if lty.tflags.has(TypeFlags.IsRef) && !lty.tflags.has(TypeFlags.IsArray) {
+                    out_bytes(&out, b"(*zv_")
+                    out_span(&out, src, i64(tok.start), i64(tok.len))
+                    out_byte(&out, ')')
+                } else {
+                    out_bytes(&out, b"zv_")
+                    out_span(&out, src, i64(tok.start), i64(tok.len))
+                }
+                return
+            }
+            ci := find_const(&syms, h)
+            if ci >= 0i32 {
+                out_bytes(&out, b"Zc_")
+                out_span(&out, src, i64(tok.start), i64(tok.len))
+                return
+            }
+            out_bytes(&out, b"zv_")
+            out_span(&out, src, i64(tok.start), i64(tok.len))
+        }
+        NodeKind.Unary => {
+            if nd.op == TokKind.Minus {
+                out_bytes(&out, b"(-(")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b"))")
+            } else if nd.op == TokKind.Bang || nd.op == TokKind.KwNot {
+                out_bytes(&out, b"(!(")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b"))")
+            } else if nd.op == TokKind.Tilde {
+                st := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
+                st.tflags &= ~TypeFlags.IsRef
+                out_bytes(&out, b"((")
+                emit_base_c_type(src, &syms, &out, st)
+                out_bytes(&out, b")(~(")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b")))")
+            } else if nd.op == TokKind.Amp {
+                out_bytes(&out, b"(&(")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b"))")
+            }
+        }
+        NodeKind.Binary => {
+            if nd.op == TokKind.PlusWrap || nd.op == TokKind.MinusWrap || nd.op == TokKind.StarWrap {
+                lt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
+                lt.tflags &= ~TypeFlags.IsRef
+                out_bytes(&out, b"((")
+                emit_base_c_type(src, &syms, &out, lt)
+                out_bytes(&out, b")((")
+                emit_unsigned_c_type(&out, lt.base)
+                out_bytes(&out, b")(")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b") ")
+                if nd.op == TokKind.PlusWrap {
+                    out_byte(&out, '+')
+                } else if nd.op == TokKind.MinusWrap {
+                    out_byte(&out, '-')
+                } else {
+                    out_byte(&out, '*')
+                }
+                out_bytes(&out, b" (")
+                emit_unsigned_c_type(&out, lt.base)
+                out_bytes(&out, b")(")
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b")))")
+                return
+            }
+            out_byte(&out, '(')
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+            switch nd.op {
+                TokKind.Plus => out_bytes(&out, b" + ")
+                TokKind.Minus => out_bytes(&out, b" - ")
+                TokKind.Star => out_bytes(&out, b" * ")
+                TokKind.Slash => out_bytes(&out, b" / ")
+                TokKind.Percent => out_bytes(&out, b" % ")
+                TokKind.Amp => out_bytes(&out, b" & ")
+                TokKind.Pipe => out_bytes(&out, b" | ")
+                TokKind.Caret => out_bytes(&out, b" ^ ")
+                TokKind.Shl => out_bytes(&out, b" << ")
+                TokKind.Shr => out_bytes(&out, b" >> ")
+                TokKind.EqEq => out_bytes(&out, b" == ")
+                TokKind.BangEq => out_bytes(&out, b" != ")
+                TokKind.Lt => out_bytes(&out, b" < ")
+                TokKind.LtEq => out_bytes(&out, b" <= ")
+                TokKind.Gt => out_bytes(&out, b" > ")
+                TokKind.GtEq => out_bytes(&out, b" >= ")
+                TokKind.AmpAmp => out_bytes(&out, b" && ")
+                TokKind.KwAnd => out_bytes(&out, b" && ")
+                TokKind.PipePipe => out_bytes(&out, b" || ")
+                TokKind.KwOr => out_bytes(&out, b" || ")
+                _ => out_bytes(&out, b" + ")
+            }
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_byte(&out, ')')
+        }
+        NodeKind.Cast => {
+            out_bytes(&out, b"((")
+            emit_c_type(src, &syms, &out, nd.ty)
+            out_bytes(&out, b")(")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b"))")
+        }
+        NodeKind.Field => {
+            ftok := lex.toks[nd.tok]
+            base_nd := ast.nodes[nd.a]
+            if base_nd.kind == NodeKind.Ident {
+                btok := lex.toks[base_nd.tok]
+                bh := fnv1a_span(src, i64(btok.start), i64(btok.len))
+                if find_enum(&syms, bh) >= 0i32 || find_flags(&syms, bh) >= 0i32 {
+                    out_bytes(&out, b"Zc_")
+                    out_span(&out, src, i64(btok.start), i64(btok.len))
+                    out_byte(&out, '_')
+                    out_span(&out, src, i64(ftok.start), i64(ftok.len))
+                    return
+                }
+            }
+            bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
+            if span_eq_lit(src, i64(ftok.start), i64(ftok.len), b"len") && bt.tflags.has(TypeFlags.IsArray) {
+                out_bytes(&out, b"((int64_t)")
+                out_u64(&out, u64(bt.arr_len))
+                out_byte(&out, ')')
+                return
+            }
+            if bt.tflags.has(TypeFlags.IsRef) && base_nd.kind == NodeKind.Ident {
+                emit_ident_raw(src, &lex, &out, base_nd.tok)
+                out_bytes(&out, b"->")
+                out_span(&out, src, i64(ftok.start), i64(ftok.len))
+                return
+            }
+            out_byte(&out, '(')
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b").")
+            out_span(&out, src, i64(ftok.start), i64(ftok.len))
+        }
+        NodeKind.Index => {
+            bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
+            if bt.tflags.has(TypeFlags.IsSlice) {
+                base_nd := ast.nodes[nd.a]
+                if bt.tflags.has(TypeFlags.IsRef) && base_nd.kind == NodeKind.Ident {
+                    emit_ident_raw(src, &lex, &out, base_nd.tok)
+                    out_bytes(&out, b"->ptr[")
+                } else {
+                    out_byte(&out, '(')
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b").ptr[")
+                }
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_byte(&out, ']')
+                return
+            }
+            out_byte(&out, '(')
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b")[")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_byte(&out, ']')
+        }
+        NodeKind.SubSlice => {
+            bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
+            st := make_type(bt.base)
+            st.tflags = TypeFlags.IsSlice
+            if bt.tflags.has(TypeFlags.IsConst) {
+                st.tflags |= TypeFlags.IsConst
+            }
+            out_bytes(&out, b"((")
+            emit_slice_c_type(&out, st)
+            out_bytes(&out, b"){ (")
+            if bt.tflags.has(TypeFlags.IsSlice) {
+                out_byte(&out, '(')
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                out_bytes(&out, b").ptr")
+            } else {
+                emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+            }
+            out_bytes(&out, b") + (")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b"), (int64_t)(")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.c, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b") - (int64_t)(")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b") })")
+        }
+        NodeKind.StructLit => {
+            st := syms.structs[nd.aux]
+            out_bytes(&out, b"((Zt_")
+            out_span(&out, src, i64(st.name_start), i64(st.name_len))
+            out_bytes(&out, b"){ ")
+            fi := nd.a
+            first := true
+            for _sli in 0..128 {
+                if fi < 0i32 {
+                    stop
+                }
+                if !first {
+                    out_bytes(&out, b", ")
+                }
+                first = false
+                ftok := lex.toks[ast.nodes[fi].tok]
+                out_byte(&out, '.')
+                out_span(&out, src, i64(ftok.start), i64(ftok.len))
+                out_bytes(&out, b" = ")
+                val_nid := ast.nodes[fi].a
+                if ast.nodes[val_nid].kind == NodeKind.ArrayFill {
+                    out_bytes(&out, b"{0}")
+                } else {
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, val_nid, EmitExprMode.Expr, void_ty, fuel - 1)
+                }
+                fi = ast.nodes[fi].next_sib
+            }
+            out_bytes(&out, b" })")
+        }
+        NodeKind.Call => {
+            callee := ast.nodes[nd.a]
+            if callee.kind == NodeKind.Ident {
+                ctok := lex.toks[callee.tok]
+                cs := i64(ctok.start)
+                cl := i64(ctok.len)
+                pb := resolve_prim_base(src, cs, cl)
+                if pb != BaseType.Void && nd.b >= 0i32 {
+                    out_bytes(&out, b"((")
+                    emit_base_c_type(src, &syms, &out, make_type(pb))
+                    out_bytes(&out, b")(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b"))")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"print_i64") {
+                    out_bytes(&out, b"zc_print_i64(")
+                    a0 := nd.b
+                    if a0 >= 0i32 {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a0, EmitExprMode.Expr, void_ty, fuel - 1)
+                        a1 := ast.nodes[a0].next_sib
+                        if a1 >= 0i32 {
+                            out_bytes(&out, b", (int64_t)(")
+                            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a1, EmitExprMode.Expr, void_ty, fuel - 1)
+                            out_byte(&out, ')')
+                        }
+                    }
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"assert") {
+                    out_bytes(&out, b"zc_assert((bool)(")
+                    if nd.b >= 0i32 {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    }
+                    out_bytes(&out, b"))")
+                    return
+                }
+                ch := fnv1a_span(src, cs, cl)
+                fi := find_fn(&syms, ch)
+                out_bytes(&out, b"zf_")
+                out_span(&out, src, cs, cl)
+                out_byte(&out, '(')
+                arg := nd.b
+                ai := 0i32
+                for _ca1 in 0..64 {
+                    if arg < 0i32 {
+                        stop
+                    }
+                    if ai > 0i32 {
+                        out_bytes(&out, b", ")
+                    }
+                    if fi >= 0i32 && ai < syms.fns[fi].param_count {
+                        param_ty := syms.params[syms.fns[fi].param_start + ai].ty
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, arg, EmitExprMode.Arg, param_ty, fuel - 1)
+                    } else {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, arg, EmitExprMode.Expr, void_ty, fuel - 1)
+                    }
+                    arg = ast.nodes[arg].next_sib
+                    ai += 1i32
+                }
+                out_byte(&out, ')')
+                return
+            }
+            if callee.kind == NodeKind.Field {
+                mtok := lex.toks[callee.tok]
+                ms := i64(mtok.start)
+                ml := i64(mtok.len)
+                if span_eq_lit(src, ms, ml, b"has") && nd.b >= 0i32 {
+                    out_bytes(&out, b"(((")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, callee.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b") & (")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b")) == (")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b"))")
+                    return
+                }
+                if span_eq_lit(src, ms, ml, b"any") && nd.b >= 0i32 {
+                    out_bytes(&out, b"(((")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, callee.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b") & (")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b")) != 0)")
+                    return
+                }
+                if span_eq_lit(src, ms, ml, b"bits") {
+                    out_byte(&out, '(')
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, callee.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, ms, ml, b"from_bits") && nd.b >= 0i32 {
+                    bt := infer_expr_type(src, &lex, &syms, &ast, &scope, callee.a, 48)
+                    out_bytes(&out, b"((")
+                    emit_base_c_type(src, &syms, &out, bt)
+                    out_bytes(&out, b")(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b"))")
+                    return
+                }
+                mh := fnv1a_span(src, ms, ml)
+                fi := find_fn(&syms, mh)
+                out_bytes(&out, b"zf_")
+                out_span(&out, src, ms, ml)
+                out_byte(&out, '(')
+                if fi >= 0i32 && syms.fns[fi].param_count > 0i32 {
+                    p0ty := syms.params[syms.fns[fi].param_start].ty
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, callee.a, EmitExprMode.Arg, p0ty, fuel - 1)
+                } else {
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, callee.a, EmitExprMode.Expr, void_ty, fuel - 1)
+                }
+                arg := nd.b
+                ai := 1i32
+                for _ca2 in 0..64 {
+                    if arg < 0i32 {
+                        stop
+                    }
+                    out_bytes(&out, b", ")
+                    if fi >= 0i32 && ai < syms.fns[fi].param_count {
+                        param_ty := syms.params[syms.fns[fi].param_start + ai].ty
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, arg, EmitExprMode.Arg, param_ty, fuel - 1)
+                    } else {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, arg, EmitExprMode.Expr, void_ty, fuel - 1)
+                    }
+                    arg = ast.nodes[arg].next_sib
+                    ai += 1i32
+                }
+                out_byte(&out, ')')
+                return
+            }
+        }
+        _ => out_bytes(&out, b"0")
+    }
+}
+
+fn emit_expr(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, scope: &LocalScope, out: &OutBuf, nid: i32) {
+    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, make_type(BaseType.Void), 48)
+}
+
+fn is_zero_literal_node(src: const u8[], lex: &LexBuf, ast: &AstArena, nid: i32) -> bool {
+    if nid < 0i32 {
+        return true
+    }
+    nd := ast.nodes[nid]
+    if nd.kind == NodeKind.IntLit {
+        return parse_int_tok_val(src, lex.toks[nd.tok]) == 0u64
+    }
+    if nd.kind == NodeKind.BoolLit {
+        return nd.aux == 0i32
+    }
+    if nd.kind == NodeKind.CharLit {
+        return decode_char_lit(src, lex.toks[nd.tok]) == 0u8
+    }
+    false
+}
+
+#[aara(n = fuel)]
+fn emit_stmt_dispatch(
+    src: const u8[],
+    lex: &LexBuf,
+    syms: &SymTab,
+    ast: &AstArena,
+    scope: &LocalScope,
+    out: &OutBuf,
+    nid: i32,
+    indent: i32,
+    assign_tok: i32,
+    is_tail_ret: bool,
+    is_main: bool,
+    mode: EmitStmtMode,
+    fuel: i64,
+) {
+    if nid < 0i32 || fuel <= 0 {
+        return
+    }
+
+    if mode == EmitStmtMode.Switch {
+        sw := ast.nodes[nid]
+        st := infer_expr_type(src, &lex, &syms, &ast, &scope, sw.a, 48)
+        st.tflags &= ~TypeFlags.IsRef
+        sid := scope.tmp_id
+        scope.tmp_id += 1i32
+
+        out_indent(&out, indent)
+        out_bytes(&out, b"const ")
+        emit_c_type(src, &syms, &out, st)
+        out_bytes(&out, b" __zc_sw_")
+        out_i64(&out, i64(sid))
+        out_bytes(&out, b" = (")
+        emit_expr(src, &lex, &syms, &ast, &scope, &out, sw.a)
+        out_bytes(&out, b");\n")
+
+        arm := sw.b
+        first_arm := true
+        has_wild := false
+        for _ea in 0..256 {
+            if arm < 0i32 {
+                stop
+            }
+            an := ast.nodes[arm]
+            out_indent(&out, indent)
+            if an.aux != 0i32 {
+                has_wild = true
+                if first_arm {
+                    out_bytes(&out, b"if (true) {\n")
+                } else {
+                    out_bytes(&out, b"else {\n")
+                }
+            } else {
+                if first_arm {
+                    out_bytes(&out, b"if (")
+                } else {
+                    out_bytes(&out, b"else if (")
+                }
+                pat := an.a
+                first_p := true
+                for _ep in 0..64 {
+                    if pat < 0i32 {
+                        stop
+                    }
+                    if !first_p {
+                        out_bytes(&out, b" || ")
+                    }
+                    first_p = false
+                    pn := ast.nodes[pat]
+                    if pn.kind == NodeKind.PatRange {
+                        out_bytes(&out, b"(__zc_sw_")
+                        out_i64(&out, i64(sid))
+                        out_bytes(&out, b" >= (")
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, pn.a)
+                        out_bytes(&out, b") && __zc_sw_")
+                        out_i64(&out, i64(sid))
+                        if pn.aux != 0i32 {
+                            out_bytes(&out, b" <= (")
+                        } else {
+                            out_bytes(&out, b" < (")
+                        }
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, pn.b)
+                        out_bytes(&out, b"))")
+                    } else {
+                        out_bytes(&out, b"(__zc_sw_")
+                        out_i64(&out, i64(sid))
+                        out_bytes(&out, b" == (")
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, pat)
+                        out_bytes(&out, b"))")
+                    }
+                    pat = ast.nodes[pat].next_sib
+                }
+                out_bytes(&out, b") {\n")
+            }
+            first_arm = false
+
+            body := an.b
+            if body >= 0i32 {
+                bk := ast.nodes[body].kind
+                if bk == NodeKind.Block {
+                    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, body, indent + 1i32, assign_tok, is_tail_ret, is_main, EmitStmtMode.Block, fuel - 1)
+                } else if bk == NodeKind.ExprStmt && assign_tok >= 0i32 {
+                    atok := lex.toks[assign_tok]
+                    out_indent(&out, indent + 1i32)
+                    out_bytes(&out, b"zv_")
+                    out_span(&out, src, i64(atok.start), i64(atok.len))
+                    out_bytes(&out, b" = ")
+                    emit_expr(src, &lex, &syms, &ast, &scope, &out, ast.nodes[body].a)
+                    out_bytes(&out, b";\n")
+                } else if bk == NodeKind.ExprStmt && is_tail_ret {
+                    out_indent(&out, indent + 1i32)
+                    if is_main {
+                        out_bytes(&out, b"return (int)(")
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, ast.nodes[body].a)
+                        out_bytes(&out, b");\n")
+                    } else {
+                        out_bytes(&out, b"return ")
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, ast.nodes[body].a)
+                        out_bytes(&out, b";\n")
+                    }
+                } else {
+                    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, body, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Stmt, fuel - 1)
+                }
+            }
+            out_indent(&out, indent)
+            out_bytes(&out, b"}\n")
+            arm = ast.nodes[arm].next_sib
+        }
+        if is_tail_ret && !has_wild {
+            out_indent(&out, indent)
+            out_bytes(&out, b"else { exit(98); }\n")
+        }
+        return
+    }
+
+    if mode == EmitStmtMode.Block {
+        saved_cnt := scope.count
+        st := ast.nodes[nid].a
+        for _eb in 0..MAX_NODES {
+            if st < 0i32 {
+                stop
+            }
+            nxt := ast.nodes[st].next_sib
+            is_last := (nxt < 0i32)
+            if is_last && assign_tok >= 0i32 && ast.nodes[st].kind == NodeKind.ExprStmt {
+                atok := lex.toks[assign_tok]
+                out_indent(&out, indent)
+                out_bytes(&out, b"zv_")
+                out_span(&out, src, i64(atok.start), i64(atok.len))
+                out_bytes(&out, b" = ")
+                emit_expr(src, &lex, &syms, &ast, &scope, &out, ast.nodes[st].a)
+                out_bytes(&out, b";\n")
+            } else {
+                emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, st, indent, -1i32, is_last && is_tail_ret, is_main, EmitStmtMode.Stmt, fuel - 1)
+            }
+            st = nxt
+        }
+        scope.count = saved_cnt
+        return
+    }
+
+    // EmitStmtMode.Stmt
+    nd := ast.nodes[nid]
+    switch nd.kind {
+        NodeKind.Block => {
+            out_indent(&out, indent)
+            out_bytes(&out, b"{\n")
+            emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Block, fuel - 1)
+            out_indent(&out, indent)
+            out_bytes(&out, b"}\n")
+        }
+        NodeKind.VarDecl => {
+            ntok := lex.toks[nd.tok]
+            ns := i64(ntok.start)
+            nl := i64(ntok.len)
+            if span_eq_lit(src, ns, nl, b"_") {
+                if nd.a >= 0i32 {
+                    out_indent(&out, indent)
+                    out_bytes(&out, b"(void)(")
+                    emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                    out_bytes(&out, b");\n")
+                }
+                return
+            }
+            has_type := (nd.aux & 2i32) != 0i32
+            vty := nd.ty
+            if !has_type && nd.a >= 0i32 {
+                vty = infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
+                vty.tflags &= ~TypeFlags.IsRef
+            }
+            if (nd.aux & 1i32) != 0i32 {
+                vty.tflags |= TypeFlags.IsConst
+            }
+            nh := fnv1a_span(src, ns, nl)
+            scope_push(&scope, nh, vty)
+
+            if nd.a >= 0i32 && ast.nodes[nd.a].kind == NodeKind.SwitchExpr {
+                out_indent(&out, indent)
+                emit_c_type(src, &syms, &out, vty)
+                out_bytes(&out, b" zv_")
+                out_span(&out, src, ns, nl)
+                out_bytes(&out, b" = 0;\n")
+                emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, indent, nd.tok, false, is_main, EmitStmtMode.Switch, fuel - 1)
+                return
+            }
+
+            if vty.tflags.has(TypeFlags.IsArray) {
+                arr_n := i64(vty.arr_len)
+                if arr_n == 0 && nd.a >= 0i32 {
+                    arr_n = i64(ast.nodes[nd.a].aux)
+                }
+                out_indent(&out, indent)
+                emit_base_c_type(src, &syms, &out, vty)
+                out_bytes(&out, b" zv_")
+                out_span(&out, src, ns, nl)
+                out_byte(&out, '[')
+                out_i64(&out, arr_n)
+                out_byte(&out, ']')
+                if nd.a < 0i32 || ast.nodes[nd.a].kind == NodeKind.Uninit {
+                    out_bytes(&out, b";\n")
+                    return
+                }
+                ik := ast.nodes[nd.a].kind
+                if ik == NodeKind.ByteStrLit {
+                    out_bytes(&out, b" = { ")
+                    _ := emit_byte_str_elems(src, lex.toks[ast.nodes[nd.a].tok], &out)
+                    out_bytes(&out, b" };\n")
+                    return
+                }
+                if ik == NodeKind.ArrayLit {
+                    out_bytes(&out, b" = { ")
+                    el := ast.nodes[nd.a].a
+                    first_el := true
+                    for _el in 0..512 {
+                        if el < 0i32 {
+                            stop
+                        }
+                        if !first_el {
+                            out_bytes(&out, b", ")
+                        }
+                        first_el = false
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, el)
+                        el = ast.nodes[el].next_sib
+                    }
+                    out_bytes(&out, b" };\n")
+                    return
+                }
+                if ik == NodeKind.ArrayFill {
+                    fill_v := ast.nodes[nd.a].a
+                    if is_zero_literal_node(src, &lex, &ast, fill_v) {
+                        out_bytes(&out, b" = {0};\n")
+                    } else {
+                        fid := scope.tmp_id
+                        scope.tmp_id += 1i32
+                        out_bytes(&out, b";\n")
+                        out_indent(&out, indent)
+                        out_bytes(&out, b"for (int64_t __zc_f_")
+                        out_i64(&out, i64(fid))
+                        out_bytes(&out, b" = 0; __zc_f_")
+                        out_i64(&out, i64(fid))
+                        out_bytes(&out, b" < ")
+                        out_i64(&out, arr_n)
+                        out_bytes(&out, b"; ++__zc_f_")
+                        out_i64(&out, i64(fid))
+                        out_bytes(&out, b") { zv_")
+                        out_span(&out, src, ns, nl)
+                        out_bytes(&out, b"[__zc_f_")
+                        out_i64(&out, i64(fid))
+                        out_bytes(&out, b"] = ")
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, fill_v)
+                        out_bytes(&out, b"; }\n")
+                    }
+                    return
+                }
+                out_bytes(&out, b" = {0};\n")
+                return
+            }
+
+            out_indent(&out, indent)
+            emit_c_type(src, &syms, &out, vty)
+            out_bytes(&out, b" zv_")
+            out_span(&out, src, ns, nl)
+            if nd.a < 0i32 || ast.nodes[nd.a].kind == NodeKind.Uninit {
+                out_bytes(&out, b";\n")
+            } else {
+                out_bytes(&out, b" = ")
+                emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                out_bytes(&out, b";\n")
+            }
+        }
+        NodeKind.Assign => {
+            out_indent(&out, indent)
+            emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+            switch nd.op {
+                TokKind.Eq => out_bytes(&out, b" = ")
+                TokKind.PlusEq => out_bytes(&out, b" += ")
+                TokKind.MinusEq => out_bytes(&out, b" -= ")
+                TokKind.StarEq => out_bytes(&out, b" *= ")
+                TokKind.SlashEq => out_bytes(&out, b" /= ")
+                TokKind.PercentEq => out_bytes(&out, b" %= ")
+                TokKind.AmpEq => out_bytes(&out, b" &= ")
+                TokKind.PipeEq => out_bytes(&out, b" |= ")
+                TokKind.CaretEq => out_bytes(&out, b" ^= ")
+                TokKind.ShlEq => out_bytes(&out, b" <<= ")
+                TokKind.ShrEq => out_bytes(&out, b" >>= ")
+                _ => out_bytes(&out, b" = ")
+            }
+            emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.b)
+            out_bytes(&out, b";\n")
+        }
+        NodeKind.IfStmt => {
+            out_indent(&out, indent)
+            out_bytes(&out, b"if (")
+            emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+            out_bytes(&out, b") {\n")
+            if nd.b >= 0i32 {
+                if ast.nodes[nd.b].kind == NodeKind.Block {
+                    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Block, fuel - 1)
+                } else {
+                    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Stmt, fuel - 1)
+                }
+            }
+            out_indent(&out, indent)
+            out_bytes(&out, b"}")
+            if nd.c >= 0i32 {
+                out_bytes(&out, b" else {\n")
+                if ast.nodes[nd.c].kind == NodeKind.Block {
+                    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.c, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Block, fuel - 1)
+                } else {
+                    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.c, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Stmt, fuel - 1)
+                }
+                out_indent(&out, indent)
+                out_bytes(&out, b"}\n")
+            } else {
+                out_byte(&out, '\n')
+            }
+        }
+        NodeKind.WhileStmt => {
+            out_indent(&out, indent)
+            out_bytes(&out, b"while (")
+            emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+            out_bytes(&out, b") {\n")
+            if nd.b >= 0i32 {
+                emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, indent + 1i32, -1i32, false, is_main, EmitStmtMode.Block, fuel - 1)
+            }
+            out_indent(&out, indent)
+            out_bytes(&out, b"}\n")
+        }
+        NodeKind.ForStmt => {
+            vtok := lex.toks[nd.tok]
+            vs := i64(vtok.start)
+            vl := i64(vtok.len)
+            vh := fnv1a_span(src, vs, vl)
+            lid := scope.tmp_id
+            scope.tmp_id += 1i32
+
+            saved_cnt := scope.count
+            scope_push(&scope, vh, make_type(BaseType.I64))
+            out_indent(&out, indent)
+            out_bytes(&out, b"for (int64_t zv_")
+            out_span(&out, src, vs, vl)
+            out_bytes(&out, b" = (int64_t)(")
+            emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+            out_bytes(&out, b"), __zc_hi_")
+            out_i64(&out, i64(lid))
+            out_bytes(&out, b" = (int64_t)(")
+            emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.b)
+            out_bytes(&out, b"); zv_")
+            out_span(&out, src, vs, vl)
+            if nd.aux != 0i32 {
+                out_bytes(&out, b" <= __zc_hi_")
+            } else {
+                out_bytes(&out, b" < __zc_hi_")
+            }
+            out_i64(&out, i64(lid))
+            out_bytes(&out, b"; ++zv_")
+            out_span(&out, src, vs, vl)
+            out_bytes(&out, b") {\n")
+            if nd.c >= 0i32 {
+                emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.c, indent + 1i32, -1i32, false, is_main, EmitStmtMode.Block, fuel - 1)
+            }
+            out_indent(&out, indent)
+            out_bytes(&out, b"}\n")
+            scope.count = saved_cnt
+        }
+        NodeKind.ReturnStmt => {
+            out_indent(&out, indent)
+            if nd.a >= 0i32 {
+                if is_main {
+                    out_bytes(&out, b"return (int)(")
+                    emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                    out_bytes(&out, b");\n")
+                } else {
+                    out_bytes(&out, b"return ")
+                    emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                    out_bytes(&out, b";\n")
+                }
+            } else {
+                out_bytes(&out, b"return;\n")
+            }
+        }
+        NodeKind.StopStmt => {
+            out_indent(&out, indent)
+            out_bytes(&out, b"break;\n")
+        }
+        NodeKind.NextStmt => {
+            out_indent(&out, indent)
+            out_bytes(&out, b"continue;\n")
+        }
+        NodeKind.ExprStmt => {
+            if nd.a >= 0i32 && ast.nodes[nd.a].kind == NodeKind.SwitchExpr {
+                emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, indent, -1i32, is_tail_ret, is_main, EmitStmtMode.Switch, fuel - 1)
+                return
+            }
+            out_indent(&out, indent)
+            if is_tail_ret && scope.cur_ret_ty.base != BaseType.Void {
+                if is_main {
+                    out_bytes(&out, b"return (int)(")
+                    emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                    out_bytes(&out, b");\n")
+                } else {
+                    out_bytes(&out, b"return ")
+                    emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                    out_bytes(&out, b";\n")
+                }
+            } else {
+                emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                out_bytes(&out, b";\n")
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_preamble(out: &OutBuf) {
+    out_bytes(&out, b"/* Generated by ZC Stage-1 Native Incremental Compiler (compiler_zc/zc1.zc) */\n")
+    out_bytes(&out, b"#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n")
+    out_bytes(&out, b"#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n")
+    out_bytes(&out, b"#if defined(__GNUC__) || defined(__clang__)\n#define ZC1_UNUSED __attribute__((unused))\n#else\n#define ZC1_UNUSED\n#endif\n\n")
+    out_bytes(&out, b"typedef struct { uint8_t *ptr; int64_t len; } ZcSlice_u8;\n")
+    out_bytes(&out, b"typedef struct { const uint8_t *ptr; int64_t len; } ZcConstSlice_u8;\n")
+    out_bytes(&out, b"typedef struct { int32_t *ptr; int64_t len; } ZcSlice_i32;\n")
+    out_bytes(&out, b"typedef struct { const int32_t *ptr; int64_t len; } ZcConstSlice_i32;\n")
+    out_bytes(&out, b"typedef struct { uint32_t *ptr; int64_t len; } ZcSlice_u32;\n")
+    out_bytes(&out, b"typedef struct { const uint32_t *ptr; int64_t len; } ZcConstSlice_u32;\n")
+    out_bytes(&out, b"typedef struct { int64_t *ptr; int64_t len; } ZcSlice_i64;\n")
+    out_bytes(&out, b"typedef struct { const int64_t *ptr; int64_t len; } ZcConstSlice_i64;\n")
+    out_bytes(&out, b"typedef struct { uint64_t *ptr; int64_t len; } ZcSlice_u64;\n")
+    out_bytes(&out, b"typedef struct { const uint64_t *ptr; int64_t len; } ZcConstSlice_u64;\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED void zc_print_i64(const char *label, int64_t val) {\n")
+    out_bytes(&out, b"    printf(\"%s: %\" PRId64 \"\\n\", label, val);\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED void zc_assert(bool cond) {\n")
+    out_bytes(&out, b"    if (!cond) { exit(99); }\n}\n\n")
+}
+
+fn emit_top_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, out: &OutBuf) {
+    // 1. Enums
+    for i in 0..min(i64(syms.enum_count), MAX_ENUMS) {
+        en := syms.enums[i]
+        out_bytes(&out, b"typedef ")
+        emit_base_c_type(src, &syms, &out, make_type(en.underlying))
+        out_bytes(&out, b" Zt_")
+        out_span(&out, src, i64(en.name_start), i64(en.name_len))
+        out_bytes(&out, b";\n")
+        vs := i64(en.var_start)
+        vcnt := min(i64(en.var_count), MAX_VARIANTS)
+        for vk in 0..vcnt {
+            vi := vs + vk
+            vd := syms.variants[vi]
+            out_bytes(&out, b"#define Zc_")
+            out_span(&out, src, i64(en.name_start), i64(en.name_len))
+            out_byte(&out, '_')
+            out_span(&out, src, i64(vd.name_start), i64(vd.name_len))
+            out_bytes(&out, b" ((Zt_")
+            out_span(&out, src, i64(en.name_start), i64(en.name_len))
+            out_bytes(&out, b")")
+            out_i64(&out, vd.val)
+            out_bytes(&out, b")\n")
+        }
+        out_byte(&out, '\n')
+    }
+
+    // 2. Flags
+    for i in 0..min(i64(syms.flags_count), MAX_FLAGS) {
+        fl := syms.flags_defs[i]
+        out_bytes(&out, b"typedef ")
+        emit_base_c_type(src, &syms, &out, make_type(fl.underlying))
+        out_bytes(&out, b" Zt_")
+        out_span(&out, src, i64(fl.name_start), i64(fl.name_len))
+        out_bytes(&out, b";\n")
+        vs := i64(fl.var_start)
+        vcnt := min(i64(fl.var_count), MAX_VARIANTS)
+        for vk in 0..vcnt {
+            vi := vs + vk
+            vd := syms.variants[vi]
+            out_bytes(&out, b"#define Zc_")
+            out_span(&out, src, i64(fl.name_start), i64(fl.name_len))
+            out_byte(&out, '_')
+            out_span(&out, src, i64(vd.name_start), i64(vd.name_len))
+            out_bytes(&out, b" ((Zt_")
+            out_span(&out, src, i64(fl.name_start), i64(fl.name_len))
+            out_bytes(&out, b")")
+            out_u64(&out, u64(vd.val))
+            out_bytes(&out, b"ULL)\n")
+        }
+        out_byte(&out, '\n')
+    }
+
+    // 3. Structs
+    for i in 0..min(i64(syms.struct_count), MAX_STRUCTS) {
+        st := syms.structs[i]
+        out_bytes(&out, b"typedef struct Zt_")
+        out_span(&out, src, i64(st.name_start), i64(st.name_len))
+        out_bytes(&out, b" {\n")
+        fs := i64(st.field_start)
+        fcnt := min(i64(st.field_count), MAX_FIELDS)
+        for fk in 0..fcnt {
+            fi := fs + fk
+            fd := syms.fields[fi]
+            out_bytes(&out, b"    ")
+            if fd.ty.tflags.has(TypeFlags.IsArray) {
+                emit_base_c_type(src, &syms, &out, fd.ty)
+                out_byte(&out, ' ')
+                out_span(&out, src, i64(fd.name_start), i64(fd.name_len))
+                out_byte(&out, '[')
+                out_u64(&out, u64(fd.ty.arr_len))
+                out_bytes(&out, b"];\n")
+            } else {
+                emit_c_type(src, &syms, &out, fd.ty)
+                out_byte(&out, ' ')
+                out_span(&out, src, i64(fd.name_start), i64(fd.name_len))
+                out_bytes(&out, b";\n")
+            }
+        }
+        out_bytes(&out, b"} Zt_")
+        out_span(&out, src, i64(st.name_start), i64(st.name_len))
+        out_bytes(&out, b";\n\n")
+    }
+
+    // 4. Top-level Consts
+    for i in 0..min(i64(syms.const_count), MAX_CONSTS) {
+        cd := syms.consts[i]
+        vs := cd.val_tok_start
+        if vs < cd.val_tok_end {
+            vt := lex.toks[vs]
+            if vt.kind == TokKind.ByteStrLit {
+                if cd.ty.tflags.has(TypeFlags.IsArray) {
+                    out_bytes(&out, b"static ZC1_UNUSED const uint8_t Zc_")
+                    out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+                    out_byte(&out, '[')
+                    out_u64(&out, u64(cd.ty.arr_len))
+                    out_bytes(&out, b"] = { ")
+                    _ := emit_byte_str_elems(src, vt, &out)
+                    out_bytes(&out, b" };\n")
+                } else {
+                    out_bytes(&out, b"static ZC1_UNUSED const uint8_t Zc_")
+                    out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+                    out_bytes(&out, b"_buf[] = { ")
+                    cnt := emit_byte_str_elems(src, vt, &out)
+                    out_bytes(&out, b" };\nstatic ZC1_UNUSED const ZcConstSlice_u8 Zc_")
+                    out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+                    out_bytes(&out, b" = { Zc_")
+                    out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+                    out_bytes(&out, b"_buf, ")
+                    out_i64(&out, cnt)
+                    out_bytes(&out, b" };\n")
+                }
+                next
+            }
+            out_bytes(&out, b"#define Zc_")
+            out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+            out_bytes(&out, b" ((")
+            emit_base_c_type(src, &syms, &out, cd.ty)
+            out_bytes(&out, b")")
+            if vt.kind == TokKind.CharLit {
+                out_u64(&out, u64(decode_char_lit(src, vt)))
+                out_byte(&out, 'u')
+            } else if vt.kind == TokKind.IntLit {
+                out_u64(&out, parse_int_tok_val(src, vt))
+                out_bytes(&out, b"ULL")
+            } else if vt.kind == TokKind.Minus && vs + 1i32 < cd.val_tok_end && lex.toks[vs + 1i32].kind == TokKind.IntLit {
+                out_byte(&out, '-')
+                out_u64(&out, parse_int_tok_val(src, lex.toks[vs + 1i32]))
+                out_bytes(&out, b"LL")
+            } else if vt.kind == TokKind.KwTrue {
+                out_bytes(&out, b"true")
+            } else if vt.kind == TokKind.KwFalse {
+                out_bytes(&out, b"false")
+            } else {
+                out_byte(&out, '0')
+            }
+            out_bytes(&out, b")\n")
+        }
+    }
+    if syms.const_count > 0i32 {
+        out_byte(&out, '\n')
+    }
+
+    // 5. Function Forward Declarations
+    for i in 0..min(i64(syms.fn_count), MAX_FNS) {
+        fd := syms.fns[i]
+        is_main := span_eq_lit(src, i64(fd.name_start), i64(fd.name_len), b"main")
+        if is_main {
+            out_bytes(&out, b"int main(void);\n")
+        } else {
+            out_bytes(&out, b"static ZC1_UNUSED ")
+            emit_c_type(src, &syms, &out, fd.ret_ty)
+            out_bytes(&out, b" zf_")
+            out_span(&out, src, i64(fd.name_start), i64(fd.name_len))
+            out_byte(&out, '(')
+            if fd.param_count == 0i32 {
+                out_bytes(&out, b"void")
+            } else {
+                for pi in 0..min(i64(fd.param_count), 64) {
+                    if pi > 0 {
+                        out_bytes(&out, b", ")
+                    }
+                    emit_c_param(src, &syms, &out, syms.params[i64(fd.param_start) + pi])
+                }
+            }
+            out_bytes(&out, b");\n")
+        }
+    }
+    out_byte(&out, '\n')
+}
+
+fn emit_fn_body(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, out: &OutBuf, fn_idx: i32) {
+    fd := syms.fns[fn_idx]
+    is_main := span_eq_lit(src, i64(fd.name_start), i64(fd.name_len), b"main")
+
+    // Reset per-function AST arena & parse ONLY this function's body!
+    ast.count = 0i32
+    ast.pos = fd.body_tok_start
+    ast.end_pos = fd.body_tok_end
+    ast.depth = 0i32
+    body_nid := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, 64)
+
+    scope: LocalScope := uninit
+    scope.count = 0i32
+    scope.tmp_id = 0i32
+    scope.cur_ret_ty = fd.ret_ty
+
+    if is_main {
+        out_bytes(&out, b"int main(void) {\n")
+    } else {
+        out_bytes(&out, b"static ZC1_UNUSED ")
+        emit_c_type(src, &syms, &out, fd.ret_ty)
+        out_bytes(&out, b" zf_")
+        out_span(&out, src, i64(fd.name_start), i64(fd.name_len))
+        out_byte(&out, '(')
+        if fd.param_count == 0i32 {
+            out_bytes(&out, b"void")
+        } else {
+            for pi in 0..min(i64(fd.param_count), 64) {
+                if pi > 0 {
+                    out_bytes(&out, b", ")
+                }
+                p := syms.params[i64(fd.param_start) + pi]
+                emit_c_param(src, &syms, &out, p)
+                scope_push(&scope, p.name_hash, p.ty)
+            }
+        }
+        out_bytes(&out, b") {\n")
+    }
+
+    has_ret := fd.ret_ty.base != BaseType.Void
+    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, body_nid, 1i32, -1i32, has_ret, is_main, EmitStmtMode.Block, 64)
+    out_bytes(&out, b"}\n\n")
+}
+
+// =========================================================================
+// 8. DBSP-Style Content-Addressed Incremental Cache (O(1) Hash Lookup)
+// =========================================================================
+
+fn cache_clear(cache: &IncCache) {
+    cache.entry_count = 0i32
+    cache.c_len = 0
+    cache.global_sig_hash = 0u64
+    for i in 0..CACHE_SLOTS {
+        cache.slots[i] = -1i16
+    }
+}
+
+fn cache_rebuild_index(cache: &IncCache) {
+    for i in 0..CACHE_SLOTS {
+        cache.slots[i] = -1i16
+    }
+    mask := u64(CACHE_SLOTS - 1)
+    for idx in 0..i64(cache.entry_count) {
+        nh := cache.entries[idx].name_hash
+        slot := i64(nh & mask)
+        for _step in 0..CACHE_SLOTS {
+            if cache.slots[slot] < 0i16 {
+                cache.slots[slot] = i16(idx)
+                stop
+            }
+            slot = (slot + 1) & i64(mask)
+        }
+    }
+}
+
+fn cache_lookup(cache: &IncCache, fd: FnDef, skip_dep_check: bool) -> i32 {
+    if cache.entry_count <= 0i32 {
+        return -1i32
+    }
+    mask := u64(CACHE_SLOTS - 1)
+    slot := i64(fd.name_hash & mask)
+    for _step in 0..CACHE_SLOTS {
+        idx := i32(cache.slots[slot])
+        if idx < 0i32 {
+            return -1i32
+        }
+        e := cache.entries[idx]
+        if e.name_hash == fd.name_hash {
+            if e.sig_hash == fd.sig_hash && e.body_hash == fd.body_hash && (skip_dep_check || e.dep_hash == fd.dep_hash) {
+                return idx
+            }
+            return -1i32
+        }
+        slot = (slot + 1) & i64(mask)
+    }
+    -1i32
+}
+
+fn cache_commit(cache: &IncCache, syms: &SymTab, out: &OutBuf) {
+    cache.entry_count = 0i32
+    cache.c_len = 0
+    cache.global_sig_hash = syms.global_sig_hash
+    for i in 0..min(i64(syms.fn_count), MAX_FNS) {
+        if i64(cache.entry_count) >= MAX_CACHE_ENTRIES {
+            stop
+        }
+        fd := syms.fns[i]
+        clen := i64(fd.emit_len)
+        if cache.c_len + clen > MAX_CACHE_BYTES {
+            stop
+        }
+        coff := cache.c_len
+        src_off := i64(fd.emit_off)
+        for k in 0..clen {
+            cache.c_buf[coff + k] = out.data[src_off + k]
+        }
+        cache.entries[cache.entry_count] = CacheEntry {
+            name_hash: fd.name_hash,
+            sig_hash: fd.sig_hash,
+            body_hash: fd.body_hash,
+            dep_hash: fd.dep_hash,
+            c_off: u32(coff),
+            c_len: u32(clen),
+        }
+        cache.entry_count += 1i32
+        cache.c_len = coff + clen
+    }
+    cache_rebuild_index(&cache)
+}
+
+fn cache_load_file(path: const u8[], cache: &IncCache) -> bool {
+    cache_clear(&cache)
+    mf := switch mmap_open_ro(path) {
+        Ok(h) => h
+        Err(_) => return false
+    }
+    flen := i64(mmap_len(mf))
+    if flen < 32 {
+        mmap_close(mf)
+        return false
+    }
+    hdr: u8[10272] := uninit
+    _ := switch mmap_read(mf, 0u64, hdr[0..32]) {
+        Ok(n) => n
+        Err(_) => {
+            mmap_close(mf)
+            return false
+        }
+    }
+    magic := get_u64_le(hdr[0..32], 0)
+    ecnt := i64(get_u64_le(hdr[0..32], 8))
+    clen := i64(get_u64_le(hdr[0..32], 16))
+    gsig := get_u64_le(hdr[0..32], 24)
+    if magic != CACHE_MAGIC || ecnt < 0 || ecnt > MAX_CACHE_ENTRIES || clen < 0 || clen > MAX_CACHE_BYTES {
+        mmap_close(mf)
+        return false
+    }
+    ebytes := ecnt * 40
+    if 32 + ebytes + clen > flen {
+        mmap_close(mf)
+        return false
+    }
+    if ebytes > 0 {
+        _ := switch mmap_read(mf, 32u64, hdr[0..ebytes]) {
+            Ok(n) => n
+            Err(_) => {
+                mmap_close(mf)
+                return false
+            }
+        }
+        for i in 0..ecnt {
+            off := i * 40
+            cache.entries[i] = CacheEntry {
+                name_hash: get_u64_le(hdr[0..ebytes], off),
+                sig_hash: get_u64_le(hdr[0..ebytes], off + 8),
+                body_hash: get_u64_le(hdr[0..ebytes], off + 16),
+                dep_hash: get_u64_le(hdr[0..ebytes], off + 24),
+                c_off: get_u32_le(hdr[0..ebytes], off + 32),
+                c_len: get_u32_le(hdr[0..ebytes], off + 36),
+            }
+        }
+    }
+    if clen > 0 {
+        _ := switch mmap_read(mf, u64(32 + ebytes), cache.c_buf[0..clen]) {
+            Ok(n) => n
+            Err(_) => {
+                mmap_close(mf)
+                return false
+            }
+        }
+    }
+    mmap_close(mf)
+    cache.entry_count = i32(ecnt)
+    cache.c_len = clen
+    cache.global_sig_hash = gsig
+    cache_rebuild_index(&cache)
+    true
+}
+
+fn cache_save_file(path: const u8[], cache: &IncCache) -> bool {
+    ecnt := i64(cache.entry_count)
+    ebytes := ecnt * 40
+    hdr_total := 32 + ebytes
+    total_sz := hdr_total + cache.c_len
+    if total_sz <= 0 {
+        return false
+    }
+    hdr: u8[10272] := uninit
+    put_u64_le(hdr[0..hdr_total], 0, CACHE_MAGIC)
+    put_u64_le(hdr[0..hdr_total], 8, u64(ecnt))
+    put_u64_le(hdr[0..hdr_total], 16, u64(cache.c_len))
+    put_u64_le(hdr[0..hdr_total], 24, cache.global_sig_hash)
+    for i in 0..ecnt {
+        off := 32 + i * 40
+        e := cache.entries[i]
+        put_u64_le(hdr[0..hdr_total], off, e.name_hash)
+        put_u64_le(hdr[0..hdr_total], off + 8, e.sig_hash)
+        put_u64_le(hdr[0..hdr_total], off + 16, e.body_hash)
+        put_u64_le(hdr[0..hdr_total], off + 24, e.dep_hash)
+        put_u32_le(hdr[0..hdr_total], off + 32, e.c_off)
+        put_u32_le(hdr[0..hdr_total], off + 36, e.c_len)
+    }
+    mf := switch mmap_open_rw(path, u64(total_sz)) {
+        Ok(h) => h
+        Err(_) => return false
+    }
+    _ := switch mmap_write(mf, 0u64, hdr[0..hdr_total]) {
+        Ok(n) => n
+        Err(_) => {
+            mmap_close(mf)
+            return false
+        }
+    }
+    if cache.c_len > 0 {
+        _ := switch mmap_write(mf, u64(hdr_total), cache.c_buf[0..cache.c_len]) {
+            Ok(n) => n
+            Err(_) => {
+                mmap_close(mf)
+                return false
+            }
+        }
+    }
+    _ := mmap_sync(mf)
+    mmap_close(mf)
+    true
+}
+
+// =========================================================================
+// 9. Compilation Pipeline & CLI Entrypoint
+// =========================================================================
+
+fn compile_module(
+    src: const u8[],
+    lex: &LexBuf,
+    syms: &SymTab,
+    ast: &AstArena,
+    out: &OutBuf,
+    cache: &IncCache,
+    use_cache: bool,
+    need_dep_hashes: bool,
+) -> CompileStats {
+    out.len = 0
+    out.overflow = false
+    ast.err_count = 0i32
+
+    // Pass 1: Single-pass Lexer
+    lex_source(src, &lex)
+
+    // Pass 2: Top-level declarations, signatures & early-cutoff signature hash
+    scan_top_level(src, &lex, &syms)
+    syms.global_sig_hash = compute_global_sig_hash(&syms)
+    sigs_unchanged := use_cache && cache.entry_count > 0i32 && syms.global_sig_hash == cache.global_sig_hash
+    dep_built := false
+    if !sigs_unchanged && (use_cache || need_dep_hashes) {
+        compute_dep_hashes(src, &lex, &syms)
+        dep_built = true
+    }
+
+    // Pass 3: C11 Preamble + Top-level types & forward declarations
+    emit_preamble(&out)
+    emit_top_decls(src, &lex, &syms, &out)
+
+    // Pass 4: Selective per-function AST parse & C11 emit (O(1) cache hits!)
+    fns_recompiled := 0
+    fns_cached := 0
+    for fi in 0..min(i64(syms.fn_count), MAX_FNS) {
+        emit_start := out.len
+        hit := -1i32
+        if use_cache {
+            hit = cache_lookup(&cache, syms.fns[fi], sigs_unchanged)
+        }
+        if hit >= 0i32 {
+            ce := cache.entries[hit]
+            syms.fns[fi].dep_hash = ce.dep_hash
+            coff := i64(ce.c_off)
+            clen := i64(ce.c_len)
+            out_span(&out, cache.c_buf[0..cache.c_len], coff, clen)
+            fns_cached += 1
+        } else {
+            if sigs_unchanged && need_dep_hashes {
+                if !dep_built {
+                    dep_table_build(&syms)
+                    dep_built = true
+                }
+                syms.fns[fi].dep_hash = compute_fn_dep_hash(src, &lex, &syms, fi)
+            }
+            emit_fn_body(src, &lex, &syms, &ast, &out, i32(fi))
+            fns_recompiled += 1
+        }
+        syms.fns[fi].emit_off = u32(emit_start)
+        syms.fns[fi].emit_len = u32(out.len - emit_start)
+    }
+
+    CompileStats {
+        tokens: lex.count,
+        fns_total: i64(syms.fn_count),
+        fns_recompiled: fns_recompiled,
+        fns_cached: fns_cached,
+        out_bytes: out.len,
+        compile_us: 0,
+        err_count: lex.err_count + syms.err_count + ast.err_count,
+    }
+}
+
+fn read_file_to_buf(path: const u8[], dst: u8[]) -> i64 {
+    mf := switch mmap_open_ro(path) {
+        Ok(h) => h
+        Err(_) => return -1
+    }
+    flen := i64(mmap_len(mf))
+    if flen < 0 || flen > dst.len {
+        mmap_close(mf)
+        return -2
+    }
+    if flen > 0 {
+        _ := switch mmap_read(mf, 0u64, dst[0..flen]) {
+            Ok(n) => n
+            Err(_) => {
+                mmap_close(mf)
+                return -3
+            }
+        }
+    }
+    mmap_close(mf)
+    flen
+}
+
+fn write_buf_to_file(path: const u8[], data: const u8[]) -> bool {
+    if data.len <= 0 {
+        return false
+    }
+    mf := switch mmap_open_rw(path, u64(data.len)) {
+        Ok(h) => h
+        Err(_) => return false
+    }
+    _ := switch mmap_write(mf, 0u64, data) {
+        Ok(n) => n
+        Err(_) => {
+            mmap_close(mf)
+            return false
+        }
+    }
+    _ := mmap_sync(mf)
+    mmap_close(mf)
+    true
+}
+
+fn print_stats_line(out: &OutBuf, st: CompileStats, avg_ns: i64) {
+    out.len = 0
+    out.overflow = false
+    out_bytes(&out, b"tokens=")
+    out_i64(&out, st.tokens)
+    out_bytes(&out, b" fns_total=")
+    out_i64(&out, st.fns_total)
+    out_bytes(&out, b" fns_recompiled=")
+    out_i64(&out, st.fns_recompiled)
+    out_bytes(&out, b" fns_cached=")
+    out_i64(&out, st.fns_cached)
+    out_bytes(&out, b" out_bytes=")
+    out_i64(&out, st.out_bytes)
+    out_bytes(&out, b" compile_us=")
+    out_i64(&out, st.compile_us)
+    out_bytes(&out, b" compile_ns=")
+    out_i64(&out, avg_ns)
+    out_byte(&out, '\n')
+    _ := stdout_write(out.data[0..out.len])
+}
+
+fn main() -> i32 {
+    argc := args_count()
+    if argc < 3i32 {
+        _ := stdout_write(b"usage: zc1 <input.zc> <output.c> [--cache <file>] [--incremental <edited.zc>] [--bench-iters N]\n")
+        return 2i32
+    }
+
+    in_path: u8[512] := uninit
+    out_path: u8[512] := uninit
+    cache_path: u8[512] := uninit
+    inc_path: u8[512] := uninit
+    arg_tmp: u8[512] := uninit
+
+    in_len := switch arg_copy(1i32, in_path[0..512]) {
+        Ok(n) => i64(n)
+        Err(_) => return 3i32
+    }
+    out_len := switch arg_copy(2i32, out_path[0..512]) {
+        Ok(n) => i64(n)
+        Err(_) => return 4i32
+    }
+
+    cflags: CompileFlags := CompileFlags.None
+    cache_plen := 0
+    inc_plen := 0
+    bench_iters := 1
+
+    ai := 3i32
+    for _arg in 0..64 {
+        if ai >= argc {
+            stop
+        }
+        alen := switch arg_copy(ai, arg_tmp[0..512]) {
+            Ok(n) => i64(n)
+            Err(_) => return 5i32
+        }
+        if bytes_eq(arg_tmp[0..alen], b"--cache") && ai + 1i32 < argc {
+            ai += 1i32
+            cache_plen = switch arg_copy(ai, cache_path[0..512]) {
+                Ok(n) => i64(n)
+                Err(_) => return 6i32
+            }
+            cflags |= CompileFlags.HasCacheFile
+        } else if bytes_eq(arg_tmp[0..alen], b"--incremental") && ai + 1i32 < argc {
+            ai += 1i32
+            inc_plen = switch arg_copy(ai, inc_path[0..512]) {
+                Ok(n) => i64(n)
+                Err(_) => return 7i32
+            }
+            cflags |= CompileFlags.IncrementalMem
+        } else if bytes_eq(arg_tmp[0..alen], b"--bench-iters") && ai + 1i32 < argc {
+            ai += 1i32
+            blen := switch arg_copy(ai, arg_tmp[0..512]) {
+                Ok(n) => i64(n)
+                Err(_) => return 8i32
+            }
+            bench_iters = parse_i64_slice(arg_tmp[0..blen])
+            if bench_iters < 1 {
+                bench_iters = 1
+            }
+            cflags |= CompileFlags.BenchMode
+        }
+        ai += 1i32
+    }
+
+    // Zero-malloc flat `uninit` compiler arenas (~650 KiB total stack footprint)!
+    src_buf: u8[65536] := uninit
+    lex: LexBuf := uninit
+    syms: SymTab := uninit
+    ast: AstArena := uninit
+    out: OutBuf := uninit
+    cache: IncCache := uninit
+
+    cache_clear(&cache)
+
+    src_len := read_file_to_buf(in_path[0..in_len], src_buf[0..MAX_SRC])
+    if src_len < 0 {
+        _ := stdout_write(b"zc1 error: failed to read input file\n")
+        return 10i32
+    }
+
+    if cflags.has(CompileFlags.HasCacheFile) {
+        _ := cache_load_file(cache_path[0..cache_plen], &cache)
+    }
+
+    stats := CompileStats {
+        tokens: 0,
+        fns_total: 0,
+        fns_recompiled: 0,
+        fns_cached: 0,
+        out_bytes: 0,
+        compile_us: 0,
+        err_count: 0i32,
+    }
+    avg_ns := 0
+
+    if cflags.has(CompileFlags.IncrementalMem) {
+        // Step 1: Cold compile base input & commit cache
+        _ := compile_module(src_buf[0..src_len], &lex, &syms, &ast, &out, &cache, false, true)
+        cache_commit(&cache, &syms, &out)
+
+        // Step 2: Load edited file into src_buf and run incremental compile (timed)
+        edit_len := read_file_to_buf(inc_path[0..inc_plen], src_buf[0..MAX_SRC])
+        if edit_len < 0 {
+            _ := stdout_write(b"zc1 error: failed to read incremental file\n")
+            return 11i32
+        }
+        t0 := now_ns()
+        for _iter in 0..min(bench_iters, 100000) {
+            stats = compile_module(src_buf[0..edit_len], &lex, &syms, &ast, &out, &cache, true, true)
+        }
+        t1 := now_ns()
+        elapsed_ns := i64(t1 - t0)
+        avg_ns = elapsed_ns / bench_iters
+        stats.compile_us = avg_ns / 1000
+    } else if cflags.has(CompileFlags.BenchMode) && !cflags.has(CompileFlags.HasCacheFile) {
+        t0 := now_ns()
+        for _iter in 0..min(bench_iters, 100000) {
+            stats = compile_module(src_buf[0..src_len], &lex, &syms, &ast, &out, &cache, false, true)
+        }
+        t1 := now_ns()
+        elapsed_ns := i64(t1 - t0)
+        avg_ns = elapsed_ns / bench_iters
+        stats.compile_us = avg_ns / 1000
+    } else {
+        use_c := cflags.has(CompileFlags.HasCacheFile)
+        t0 := now_ns()
+        stats = compile_module(src_buf[0..src_len], &lex, &syms, &ast, &out, &cache, use_c, use_c)
+        t1 := now_ns()
+        avg_ns = i64(t1 - t0)
+        stats.compile_us = avg_ns / 1000
+        if use_c {
+            cache_commit(&cache, &syms, &out)
+            _ := cache_save_file(cache_path[0..cache_plen], &cache)
+        }
+    }
+
+    if out.overflow || stats.err_count > 0i32 {
+        _ := stdout_write(b"zc1 error: compilation failed or buffer overflow\n")
+        return 12i32
+    }
+
+    if !write_buf_to_file(out_path[0..out_len], out.data[0..out.len]) {
+        _ := stdout_write(b"zc1 error: failed to write output C11 file\n")
+        return 13i32
+    }
+
+    print_stats_line(&out, stats, avg_ns)
+    0i32
+}

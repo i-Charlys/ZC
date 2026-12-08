@@ -2822,6 +2822,196 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc bridge <input> [--mode ...] [--emit-rust ...] [--emit-header ...] [--emit-rust-shim ...] [--emit-c-shim ...] [--emit-cert ...] [--print-lto-cmd]`."""
+    from zclang.bridge import (
+        VALID_BRIDGE_MODES,
+        emit_c_bridge_header,
+        emit_c_bridge_shim,
+        emit_rust_bindings,
+        emit_rust_c_shim,
+        format_lto_pipeline_cmd,
+        parse_bridge_input,
+        verify_bridge_boundary,
+    )
+    from zclang.errors import EXIT_AARA
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} bridge",
+        description="Bidirectional Polyglot Verified ABI Bus (`C <-> Rust <-> ZC`).",
+    )
+    parser.add_argument("input", help="Path to `.zc`, `.h`, or `.rs` interface file")
+    parser.add_argument(
+        "--mode",
+        choices=list(VALID_BRIDGE_MODES),
+        default="inproc",
+        help="Transport/isolation mode (`inproc`, `shm-trusted`, or `shm-untrusted`)",
+    )
+    parser.add_argument("--emit-rust", dest="emit_rust", default=None, help="Emit safe Rust module (`.rs`)")
+    parser.add_argument("--emit-header", dest="emit_header", default=None, help="Emit ISO C11 public header (`.h`)")
+    parser.add_argument(
+        "--emit-rust-shim",
+        dest="emit_rust_shim",
+        default=None,
+        help="Emit zero-cbindgen Rust `#[no_mangle] extern \"C\"` shim (`.rs`)",
+    )
+    parser.add_argument(
+        "--emit-c-shim",
+        dest="emit_c_shim",
+        default=None,
+        help="Emit ISO C11 SHM/inproc helper wrapper (`.c`)",
+    )
+    parser.add_argument(
+        "--emit-cert",
+        dest="emit_cert",
+        default=None,
+        help="Write FFI Boundary Verification Certificate JSON",
+    )
+    parser.add_argument(
+        "--print-lto-cmd",
+        dest="print_lto_cmd",
+        action="store_true",
+        help="Print exact Clang + Rustc ThinLTO 0-ns cross-language inlining build pipeline",
+    )
+    parser.add_argument(
+        "--allow-unchecked-c",
+        dest="allow_unchecked_c",
+        action="store_true",
+        help="Allow C functions missing `restrict` or paired length params (overrides E5502/E5503)",
+    )
+    parser.add_argument(
+        "--cimport-preprocess",
+        dest="cimport_preprocess",
+        action="store_true",
+        help="Run C preprocessor (`cc -E -dD`) before parsing `.h` input",
+    )
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory")
+    parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition")
+
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    in_path = Path(ns.input)
+    try:
+        source = in_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} bridge: error[E0002]: cannot read `{in_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    try:
+        mod = parse_bridge_input(
+            in_path,
+            include_dirs=ns.include_dirs,
+            defines=ns.defines,
+            cimport_preprocess=bool(ns.cimport_preprocess),
+        )
+    except ZcError as err:
+        print(
+            _format_diagnostics_for_mode(
+                err.diagnostics,
+                diag_mode=ns.diag,
+                primary_file=str(in_path),
+                source=source,
+                exit_code=err.exit_code,
+            ),
+            file=sys.stderr,
+        )
+        return err.exit_code
+
+    report = verify_bridge_boundary(
+        mod,
+        mode=ns.mode,
+        allow_unchecked_c=bool(ns.allow_unchecked_c),
+    )
+    cert_dict = report.to_cert_dict()
+
+    if ns.emit_cert is not None:
+        cp = Path(ns.emit_cert)
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(json.dumps(cert_dict, indent=2) + "\n", encoding="utf-8")
+
+    if not report.is_ok():
+        errs = report.errors()
+        print(
+            _format_diagnostics_for_mode(
+                errs,
+                diag_mode=ns.diag,
+                primary_file=str(in_path),
+                source=source,
+                exit_code=EXIT_AARA,
+            ),
+            file=sys.stderr,
+        )
+        return EXIT_AARA
+
+    emitted: Dict[str, str] = {}
+    if ns.emit_rust is not None:
+        out_rs = Path(ns.emit_rust)
+        out_rs.parent.mkdir(parents=True, exist_ok=True)
+        out_rs.write_text(emit_rust_bindings(mod, mode=ns.mode), encoding="utf-8")
+        emitted["rust"] = str(out_rs)
+
+    if ns.emit_header is not None:
+        out_h = Path(ns.emit_header)
+        out_h.parent.mkdir(parents=True, exist_ok=True)
+        out_h.write_text(
+            emit_c_bridge_header(mod, mode=ns.mode, header_guard=f"ZC_BRIDGE_{out_h.stem.upper()}_H"),
+            encoding="utf-8",
+        )
+        emitted["header"] = str(out_h)
+
+    if ns.emit_rust_shim is not None:
+        out_shim = Path(ns.emit_rust_shim)
+        out_shim.parent.mkdir(parents=True, exist_ok=True)
+        out_shim.write_text(emit_rust_c_shim(mod), encoding="utf-8")
+        emitted["rust_shim"] = str(out_shim)
+
+    if ns.emit_c_shim is not None:
+        out_c = Path(ns.emit_c_shim)
+        out_c.parent.mkdir(parents=True, exist_ok=True)
+        hdr_inc = Path(ns.emit_header).name if ns.emit_header is not None else f"{mod.module_name}_bridge.h"
+        out_c.write_text(
+            emit_c_bridge_shim(mod, mode=ns.mode, header_include=hdr_inc),
+            encoding="utf-8",
+        )
+        emitted["c_shim"] = str(out_c)
+
+    lto_cmd = format_lto_pipeline_cmd(mod, mode=ns.mode) if ns.print_lto_cmd else None
+
+    if ns.diag in ("ai", "json"):
+        payload: Dict[str, Any] = {
+            "certificate": cert_dict,
+            "emitted": emitted,
+        }
+        if lto_cmd is not None:
+            payload["lto_cmd"] = lto_cmd
+        if ns.diag == "ai":
+            print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+        else:
+            print(json.dumps(payload, indent=2))
+    else:
+        if lto_cmd is not None:
+            print(lto_cmd)
+        else:
+            s = cert_dict["summary"]
+            out_desc = ", ".join(f"{k}={v}" for k, v in emitted.items()) if emitted else "audit-only"
+            print(
+                f"zc bridge [{mod.source_lang} | {ns.mode}]: VERIFIED "
+                f"(fns={s['verified']}/{s['total']}, {out_desc})"
+            )
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -2841,6 +3031,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_fix(raw_argv[1:], prog=cli_prog)
         if sub == "verify":
             return cmd_verify(raw_argv[1:], prog=cli_prog)
+        if sub == "bridge":
+            return cmd_bridge(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -3052,5 +3244,6 @@ __all__ = [
     "cmd_explain",
     "cmd_fix",
     "cmd_verify",
+    "cmd_bridge",
     "main",
 ]

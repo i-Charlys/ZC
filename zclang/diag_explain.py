@@ -546,6 +546,36 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         fix="Declare `transitions(Table: Src -> Dst)` on the phase, verify all table/state/column names in `incremental view`, and check `run_phases(...)` arguments.",
     ),
     # ------------------------------------------------------------------
+    # E55xx: Polyglot Verified ABI Bridge (`zc bridge`)
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E5501",
+        title="Non-C-ABI type crossing `zc bridge` FFI boundary",
+        category="FFI Bridge",
+        cause="A function exported or imported across the `zc bridge` ABI boundary uses a type with no stable C ABI representation (such as a non-`#[repr(C)]` Rust struct, Rust `String`/`Vec`/`Box`, double-reference `&&T`, `T **`, or a non-`extern` ZC struct with hidden padding or field reordering).",
+        bad="pub struct BadMsg { name: String, data: Vec<u8> }\npub fn send_bad(m: BadMsg) -> i32 { 0 }",
+        good="#[repr(C)]\npub struct GoodMsg { id: u64, count: u32, flags: u32 }\npub fn send_good(m: GoodMsg) -> i32 { 0 }",
+        fix="Annotate cross-ABI structs with `#[repr(C)]` (Rust) or `pub extern struct` / `pub packed struct` (ZC), and replace owned heap containers (`String`/`Vec`) with borrowed slices (`&[u8]` / `const u8[]`).",
+    ),
+    ErrorExplanation(
+        code="E5502",
+        title="C FFI aliasing risk (`restrict` missing on mutable pointer parameters)",
+        category="FFI Bridge",
+        cause="A C function takes multiple mutable pointer parameters (or a mutable and immutable pointer of the same element type) without C11 `restrict`, so generating a safe Rust `&mut [T]` wrapper could violate Rust's no-alias exclusivity rule and trigger undefined behavior.",
+        bad="int32_t mix_bufs(uint8_t *dst, size_t dst_len, uint8_t *src, size_t src_len);",
+        good="int32_t mix_bufs(uint8_t * restrict dst, size_t dst_len, const uint8_t * restrict src, size_t src_len);",
+        fix="Add C11 `restrict` qualifiers to disjoint pointer parameters in the C header, or pass `--allow-unchecked-c` only if aliasing exclusivity is enforced externally.",
+    ),
+    ErrorExplanation(
+        code="E5503",
+        title="Unbounded raw C pointer without paired length parameter",
+        category="FFI Bridge",
+        cause="A C function accepts a raw data pointer (`T *` / `const T *` / `void *`) without an immediately paired length parameter (`size_t` / `uint32_t` / `uint64_t`), preventing safe Rust slice (`&[T]` / `&mut [T]`) wrapper synthesis.",
+        bad="int32_t hash_raw(const uint8_t *data);",
+        good="int32_t hash_raw(const uint8_t * restrict data, size_t data_len);",
+        fix="Pair every C buffer pointer with an explicit length parameter (`const T * restrict ptr, size_t len`), or pass `--allow-unchecked-c` to opt out of safe slice checking.",
+    ),
+    # ------------------------------------------------------------------
     # E6xxx: C11 Backend & Codegen
     # ------------------------------------------------------------------
     ErrorExplanation(

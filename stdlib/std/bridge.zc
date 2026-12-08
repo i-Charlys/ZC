@@ -1,0 +1,138 @@
+// std/bridge.zc — ZC Milestone 2 Hardened Cross-Process Polyglot Bridge Runtime
+// Zero-malloc, zero-mut canonical ZC wrapper over `csrc/zcvid_bridge_shm.h`.
+
+cimport "zcvid_bridge_shm.h"
+
+pub const BRIDGE_MODE_INPROC: i32 := 0i32
+pub const BRIDGE_MODE_SHM_TRUSTED: i32 := 1i32
+pub const BRIDGE_MODE_SHM_UNTRUSTED: i32 := 2i32
+
+pub const BRIDGE_HDR_MAGIC: u32 := 0x5A434252u32
+pub const BRIDGE_SCHEMA_V1: u16 := 1u16
+
+pub const BRIDGE_FLAG_NONE: u16 := 0u16
+pub const BRIDGE_FLAG_SEALED_FD: u16 := 1u16
+pub const BRIDGE_FLAG_FNV1A_TAG: u16 := 2u16
+
+pub const BRIDGE_OK: i32 := 0i32
+pub const BRIDGE_ERR_ARG: i32 := -1i32
+pub const BRIDGE_ERR_FULL: i32 := -2i32
+pub const BRIDGE_ERR_EMPTY: i32 := -3i32
+pub const BRIDGE_ERR_TOO_LARGE: i32 := -4i32
+pub const BRIDGE_ERR_MAGIC: i32 := -5i32
+pub const BRIDGE_ERR_SCHEMA: i32 := -6i32
+pub const BRIDGE_ERR_TAG: i32 := -7i32
+pub const BRIDGE_ERR_LEN: i32 := -8i32
+pub const BRIDGE_ERR_SYS: i32 := -9i32
+pub const BRIDGE_ERR_UNSEALED: i32 := -10i32
+
+pub fn bridge_page_size() -> u64 {
+    u64(zc_bridge_page_size())
+}
+
+pub fn bridge_compute_tag(hdr: &ZcBridgeMsgHdr, const payload: u8[]) -> u64 {
+    zc_bridge_compute_tag(as_ptr(hdr), as_bytes_ptr(payload), u32(payload.len))
+}
+
+pub fn bridge_hdr_validate(
+    hdr: &ZcBridgeMsgHdr,
+    expected_schema: u16,
+    max_payload: u32,
+    const payload: u8[],
+) -> i32 ! i32 {
+    rc := zc_bridge_hdr_validate(
+        as_ptr(hdr),
+        expected_schema,
+        max_payload,
+        as_bytes_ptr(payload),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_open(
+    ch: &ZcBridgeChannel,
+    mode: i32,
+    slot_count: u32,
+    max_payload: u32,
+    schema_version: u16,
+) -> i32 ! i32 {
+    rc := zc_bridge_channel_open(
+        as_ptr(ch),
+        mode,
+        slot_count,
+        max_payload,
+        schema_version,
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_close(ch: &ZcBridgeChannel) {
+    zc_bridge_channel_close(as_ptr(ch))
+}
+
+pub fn bridge_send(
+    ch: &ZcBridgeChannel,
+    msg_type: u32,
+    flags: u16,
+    const payload: u8[],
+) -> i32 ! i32 {
+    rc := zc_bridge_send(
+        as_ptr(ch),
+        msg_type,
+        flags,
+        as_bytes_ptr(payload),
+        u32(payload.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_recv_trusted_copy(
+    ch: &ZcBridgeChannel,
+    dst: u8[],
+    out_hdr: &ZcBridgeMsgHdr,
+) -> i32 ! i32 {
+    rc := zc_bridge_recv_trusted_copy(
+        as_ptr(ch),
+        as_mut_bytes_ptr(dst),
+        u32(dst.len),
+        as_ptr(out_hdr),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_recv_untrusted(
+    ch: &ZcBridgeChannel,
+    private_buf: u8[],
+    out_hdr: &ZcBridgeMsgHdr,
+) -> i32 ! i32 {
+    rc := zc_bridge_recv_untrusted(
+        as_ptr(ch),
+        as_mut_bytes_ptr(private_buf),
+        u32(private_buf.len),
+        as_ptr(out_hdr),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_accepted_count(ch: &ZcBridgeChannel) -> u64 {
+    zc_bridge_channel_accepted_count(as_ptr(ch))
+}
+
+pub fn bridge_rejected_count(ch: &ZcBridgeChannel) -> u64 {
+    zc_bridge_channel_rejected_count(as_ptr(ch))
+}
+
+pub fn bridge_seal_payload_fd(const payload: u8[], out_fd: &i32) -> i32 ! i32 {
+    rc := zc_bridge_seal_payload_fd(
+        as_bytes_ptr(payload),
+        u64(payload.len),
+        as_ptr(out_fd),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}

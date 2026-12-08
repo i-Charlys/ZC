@@ -2364,6 +2364,29 @@ def run_benchmark(cc_pref: str = "auto", rounds: int = 3) -> int:
                     f"Redundant `zc_rt_check_idx` remained inside hot BCE kernel `{bce_fn}`!\n"
                     + "\n".join(fn_lines)
                 )
+        # Verify nibble-proven Cauchy SIMD kernels emit pure 1-op `*_tbl_nibble` (zero slow `*_tbl(`)
+        for tbl_fn, fast_sym, slow_sym in (
+            ("zc_fn_cauchy_fec_simd_fixed", "zc_rt_u8x16_tbl_nibble(", "zc_rt_u8x16_tbl("),
+            ("zc_fn_cauchy_fec_simd_va", "zc_rt_u8x16_tbl_nibble(", "zc_rt_u8x16_tbl("),
+            ("zc_fn_cauchy_fec_simd_slice", "zc_rt_u8x16_tbl_nibble(", "zc_rt_u8x16_tbl("),
+            ("zc_fn_cauchy_fec_simd256_slice", "zc_rt_u8x32_tbl_nibble(", "zc_rt_u8x32_tbl("),
+        ):
+            in_fn = False
+            fn_lines = []
+            for ln in lines:
+                if f"{tbl_fn}(" in ln and ln.rstrip().endswith("{"):
+                    in_fn = True
+                if in_fn:
+                    fn_lines.append(ln)
+                    if ln == "}":
+                        break
+            if not fn_lines:
+                raise AssertionError(f"Could not find `{tbl_fn}` in benchmark C11 output!")
+            body = "\n".join(fn_lines)
+            if slow_sym in body or body.count(fast_sym) < 2:
+                raise AssertionError(
+                    f"Expected pure `{fast_sym}` (x2) and zero `{slow_sym}` in `{tbl_fn}`!\n{body}"
+                )
 
         # Compile C11 benchmark with identical flags
         c11_cmd = [

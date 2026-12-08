@@ -537,6 +537,7 @@ class _VarBinding:
     unboxed_view_c_type: Optional[str] = None
     slice_c_type: Optional[str] = None
     fn_param_idx: Optional[int] = None
+    nibble_proven: bool = False
 
 
 @dataclass
@@ -739,6 +740,7 @@ class _C11Codegen:
         self._dynamic_hoist_depth: int = 0
         self._guard_state: _GuardState = _GuardState()
         self._mutated_c_names_stack: List[Set[str]] = []
+        self._fn_mutated_var_names: Set[str] = set()
         self._loop_frames: List[_LoopFrame] = []
         self._block_frames: List[_BlockFrame] = []
 
@@ -4120,6 +4122,7 @@ class _C11Codegen:
         self._mutated_c_names_stack = []
         self._loop_frames = []
         self._block_frames = []
+        self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
 
         self._var_dec_by_var_id = {d.var_id: d for d in fn_sc.decisions.values()}
         self._var_dec_by_ast_id = {}
@@ -4982,6 +4985,12 @@ class _C11Codegen:
                 if isinstance(stmt.init, IdentExpr):
                     self._emit_line(f"zc_rt_fbip_inc_rc(zc_env->fbip_slab, {c_name});")
 
+            nibble_proven = (
+                (not stmt.bind.is_mut or stmt.bind.name not in self._fn_mutated_var_names)
+                and isinstance(ty, PrimTy)
+                and ty.name in ("u8x16", "u8x32")
+                and self._is_nibble_proven_simd(stmt.init)
+            )
             self._bind_var(
                 _VarBinding(
                     zc_name=stmt.bind.name,
@@ -4992,6 +5001,7 @@ class _C11Codegen:
                     is_any_array=is_any,
                     is_mut=stmt.bind.is_mut,
                     slice_c_type=(c_ty if isinstance(ty, SliceTy) else None),
+                    nibble_proven=nibble_proven,
                 )
             )
             # Record guard facts for newly bound integer / length-alias / slice bindings
@@ -13331,6 +13341,66 @@ class _C11Codegen:
         _ = val_c
         return "0u"
 
+    def _collect_mutated_var_names(self, node: object) -> Set[str]:
+        """Conservatively collect all local variable names that may be mutated inside a function body."""
+        out: Set[str] = set()
+
+        def _walk(n: object) -> None:
+            if n is None:
+                return
+            if isinstance(n, AssignStmt):
+                if isinstance(n.target, IdentExpr):
+                    out.add(n.target.name)
+                _walk(n.target)
+                _walk(n.value)
+                return
+            if isinstance(n, UnaryExpr) and n.op == "&" and isinstance(n.operand, IdentExpr):
+                out.add(n.operand.name)
+            if isinstance(n, CallExpr):
+                ct = self.tc.call_targets.get(id(n))
+                if ct is not None and ct.kind == "fn" and ct.name in self.tc.fns:
+                    finfo = self.tc.fns[ct.name]
+                    for pidx, arg in enumerate(n.args):
+                        if pidx < len(finfo.params) and (finfo.params[pidx].is_mut or finfo.params[pidx].by_ref):
+                            if isinstance(arg, IdentExpr):
+                                out.add(arg.name)
+            if isinstance(n, (WhileStmt, IfExpr)):
+                for ci in n.cond_inits:
+                    if not ci.is_decl:
+                        out.add(ci.name)
+            if hasattr(n, "__dict__"):
+                for v in vars(n).values():
+                    if isinstance(v, (list, tuple)):
+                        for el in v:
+                            _walk(el)
+                    elif hasattr(v, "__dict__"):
+                        _walk(v)
+
+        _walk(node)
+        return out
+
+    def _is_nibble_proven_simd(self, expr: Expr) -> bool:
+        """Return True iff every byte lane of `expr` (u8x16/u8x32) is statically proven in [0..15]."""
+        if isinstance(expr, IdentExpr):
+            vb = self._lookup_var(expr.name)
+            return vb is not None and vb.nibble_proven
+        if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is None or ct.kind != "builtin":
+                return False
+            if ct.name in ("u8x16_shr4", "u8x32_shr4"):
+                return True
+            if ct.name in ("u8x16_splat", "u8x32_splat") and len(expr.args) == 1:
+                mv = self._const_int_expr(expr.args[0])
+                return mv is not None and 0 <= mv <= 15
+            if ct.name in ("u8x16_and", "u8x32_and") and len(expr.args) == 2:
+                return self._is_nibble_proven_simd(expr.args[0]) or self._is_nibble_proven_simd(expr.args[1])
+            if ct.name in ("u8x16_or", "u8x32_or") and len(expr.args) == 2:
+                return self._is_nibble_proven_simd(expr.args[0]) and self._is_nibble_proven_simd(expr.args[1])
+            if ct.name == "u8x16_select" and len(expr.args) == 3:
+                return self._is_nibble_proven_simd(expr.args[1]) and self._is_nibble_proven_simd(expr.args[2])
+        return False
+
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
         if bname in ("magic_div_u32_buf", "magic_mod_u32_buf"):
             dst_e, src_e, d_e = expr.args[0], expr.args[1], expr.args[2]
@@ -13466,27 +13536,8 @@ class _C11Codegen:
         if bname in _SIMD_PURE_C_FN:
             arg_vals = [self._emit_expr(a) for a in expr.args]
             c_fn = _SIMD_PURE_C_FN[bname]
-            if bname in ("u8x16_tbl", "u8x32_tbl") and len(expr.args) == 2:
-                idx_a = expr.args[1]
-                nibble_safe = False
-                if isinstance(idx_a, CallExpr):
-                    ct_i = self.tc.call_targets.get(id(idx_a))
-                    if ct_i is not None and ct_i.kind == "builtin":
-                        if ct_i.name in ("u8x16_shr4", "u8x32_shr4"):
-                            nibble_safe = True
-                        elif ct_i.name in ("u8x16_and", "u8x32_and") and len(idx_a.args) == 2:
-                            for ma in idx_a.args:
-                                if isinstance(ma, CallExpr):
-                                    ct_m = self.tc.call_targets.get(id(ma))
-                                    if ct_m is not None and ct_m.kind == "builtin" and ct_m.name in ("u8x16_splat", "u8x32_splat") and len(ma.args) == 1:
-                                        mv = self._const_int_expr(ma.args[0])
-                                        if mv is not None and 0 <= mv <= 15:
-                                            nibble_safe = True
-                                elif isinstance(ma, IdentExpr):
-                                    # Also recognize `mask0f := u8x16_splat(0x0fu8)` local const
-                                    if ma.name in ("mask0f", "mask", "nibble_mask"):
-                                        pass
-                if nibble_safe:
+            if bname in ("u8x16_tbl", "u8x32_tbl", "u8x32_tbl32") and len(expr.args) == 2:
+                if self._is_nibble_proven_simd(expr.args[1]):
                     c_fn = f"{c_fn}_nibble"
             return f"{c_fn}(" + ", ".join(arg_vals) + ")"
 

@@ -2717,8 +2717,10 @@ static inline zc_u8x16 zc_rt_u8x16_shr4(zc_u8x16 a) {
 static inline zc_u8x16 zc_rt_u8x16_tbl(zc_u8x16 lut, zc_u8x16 idx) {
 #  if defined(__SSSE3__) || defined(__AVX2__)
     zc_u8x16 r;
-    __m128i in_range = _mm_cmpeq_epi8(_mm_and_si128(idx.v, _mm_set1_epi8((char)0xF0)), _mm_setzero_si128());
-    r.v = _mm_and_si128(_mm_shuffle_epi8(lut.v, idx.v), in_range);
+    /* Saturating add 0x70: lanes in [0..15] -> [0x70..0x7F] (bit7=0, low nibble preserved);
+     * lanes in [16..255] -> [0x80..0xFF] (bit7=1 -> pshufb zeroes lane). */
+    __m128i clamped = _mm_adds_epu8(idx.v, _mm_set1_epi8((char)0x70));
+    r.v = _mm_shuffle_epi8(lut.v, clamped);
     return r;
 #  else
     uint8_t lb[16], ib[16], ob[16];
@@ -2992,6 +2994,46 @@ _Static_assert(sizeof(zc_f32x4) == 16u, "zc_f32x4 must be 16 bytes");
 
 /* Strict-aliasing-safe, alignment-safe 16-byte SIMD load/store primitives (compile to LD1/LDR Q or MOVDQU) */
 
+#if defined(ZC_RT_SIMD_NEON)
+
+static inline zc_u8x16 zc_rt_u8x16_load_u(const void *p) {
+    zc_u8x16 r;
+    r.v = vld1q_u8((const uint8_t *)p);
+    return r;
+}
+static inline void zc_rt_u8x16_store_u(void *p, zc_u8x16 v) {
+    vst1q_u8((uint8_t *)p, v.v);
+}
+
+static inline zc_i32x4 zc_rt_i32x4_load_u(const void *p) {
+    zc_i32x4 r;
+    r.v = vreinterpretq_s32_u8(vld1q_u8((const uint8_t *)p));
+    return r;
+}
+static inline void zc_rt_i32x4_store_u(void *p, zc_i32x4 v) {
+    vst1q_u8((uint8_t *)p, vreinterpretq_u8_s32(v.v));
+}
+
+static inline zc_u32x4 zc_rt_u32x4_load_u(const void *p) {
+    zc_u32x4 r;
+    r.v = vreinterpretq_u32_u8(vld1q_u8((const uint8_t *)p));
+    return r;
+}
+static inline void zc_rt_u32x4_store_u(void *p, zc_u32x4 v) {
+    vst1q_u8((uint8_t *)p, vreinterpretq_u8_u32(v.v));
+}
+
+static inline zc_f32x4 zc_rt_f32x4_load_u(const void *p) {
+    zc_f32x4 r;
+    r.v = vreinterpretq_f32_u8(vld1q_u8((const uint8_t *)p));
+    return r;
+}
+static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
+    vst1q_u8((uint8_t *)p, vreinterpretq_u8_f32(v.v));
+}
+
+#else
+
 static inline zc_u8x16 zc_rt_u8x16_load_u(const void *p) {
     zc_u8x16 r;
     memcpy(&r, p, 16u);
@@ -3028,6 +3070,8 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
     memcpy(p, &v, 16u);
 }
 
+#endif
+
 /* =========================================================================
  * 9B. Portable First-Class 256-Bit SIMD Value Types (AVX2 / Dual-NEON / C11)
  * ========================================================================= */
@@ -3063,10 +3107,10 @@ static inline zc_u8x32 zc_rt_u8x32_shr4(zc_u8x32 a) {
 static inline zc_u8x32 zc_rt_u8x32_tbl(zc_u8x16 lut, zc_u8x32 idx) {
     zc_u8x32 r;
     __m256i lut256 = _mm256_broadcastsi128_si256(lut.v);
-    __m256i in_range = _mm256_cmpeq_epi8(
-        _mm256_and_si256(idx.v, _mm256_set1_epi8((char)0xF0)),
-        _mm256_setzero_si256());
-    r.v = _mm256_and_si256(_mm256_shuffle_epi8(lut256, idx.v), in_range);
+    /* Saturating add 0x70: lanes in [0..15] -> [0x70..0x7F] (bit7=0, low nibble preserved);
+     * lanes in [16..255] -> [0x80..0xFF] (bit7=1 -> vpshufb zeroes lane). */
+    __m256i clamped = _mm256_adds_epu8(idx.v, _mm256_set1_epi8((char)0x70));
+    r.v = _mm256_shuffle_epi8(lut256, clamped);
     return r;
 }
 /* Precondition: every lane of idx is in [0..15] (statically guaranteed by codegen). */
@@ -3078,10 +3122,14 @@ static inline zc_u8x32 zc_rt_u8x32_tbl_nibble(zc_u8x16 lut, zc_u8x32 idx) {
 }
 static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
     zc_u8x32 r;
-    __m256i in_range = _mm256_cmpeq_epi8(
-        _mm256_and_si256(idx.v, _mm256_set1_epi8((char)0xF0)),
-        _mm256_setzero_si256());
-    r.v = _mm256_and_si256(_mm256_shuffle_epi8(lut.v, idx.v), in_range);
+    __m256i clamped = _mm256_adds_epu8(idx.v, _mm256_set1_epi8((char)0x70));
+    r.v = _mm256_shuffle_epi8(lut.v, clamped);
+    return r;
+}
+/* Precondition: every lane of idx is in [0..15] (statically guaranteed by codegen). */
+static inline zc_u8x32 zc_rt_u8x32_tbl32_nibble(zc_u8x32 lut, zc_u8x32 idx) {
+    zc_u8x32 r;
+    r.v = _mm256_shuffle_epi8(lut.v, idx.v);
     return r;
 }
 
@@ -3201,6 +3249,9 @@ static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
     r.hi = zc_rt_neon_tbl16(lut.hi, idx.hi);
     return r;
 }
+static inline zc_u8x32 zc_rt_u8x32_tbl32_nibble(zc_u8x32 lut, zc_u8x32 idx) {
+    return zc_rt_u8x32_tbl32(lut, idx);
+}
 
 static inline zc_f32x8 zc_rt_f32x8_splat(float x) {
     zc_f32x8 r; r.lo = vdupq_n_f32(x); r.hi = vdupq_n_f32(x); return r;
@@ -3293,6 +3344,9 @@ static inline zc_u8x32 zc_rt_u8x32_tbl_nibble(zc_u8x16 lut, zc_u8x32 idx) {
 }
 static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
     zc_u8x32 r; r.lo = zc_rt_u8x16_tbl(lut.lo, idx.lo); r.hi = zc_rt_u8x16_tbl(lut.hi, idx.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_tbl32_nibble(zc_u8x32 lut, zc_u8x32 idx) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_tbl_nibble(lut.lo, idx.lo); r.hi = zc_rt_u8x16_tbl_nibble(lut.hi, idx.hi); return r;
 }
 static inline zc_f32x8 zc_rt_f32x8_splat(float x) {
     zc_f32x8 r; r.lo = zc_rt_f32x4_splat(x); r.hi = r.lo; return r;
@@ -3408,6 +3462,9 @@ static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
         r.lanes[16u + k] = (idx.lanes[16u + k] < 16u) ? lut.lanes[16u + idx.lanes[16u + k]] : 0u;
     }
     return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_tbl32_nibble(zc_u8x32 lut, zc_u8x32 idx) {
+    return zc_rt_u8x32_tbl32(lut, idx);
 }
 
 static inline zc_f32x8 zc_rt_f32x8_splat(float x) {
@@ -3527,40 +3584,40 @@ static inline void zc_rt_u8x32_store_u(void *p, zc_u8x32 v) {
 static inline zc_i32x8 zc_rt_i32x8_load_u(const void *p) {
     const uint8_t *bp = (const uint8_t *)p;
     zc_i32x8 r;
-    memcpy(&r.lo, bp, 16u);
-    memcpy(&r.hi, bp + 16u, 16u);
+    r.lo = vreinterpretq_s32_u8(vld1q_u8(bp));
+    r.hi = vreinterpretq_s32_u8(vld1q_u8(bp + 16u));
     return r;
 }
 static inline void zc_rt_i32x8_store_u(void *p, zc_i32x8 v) {
     uint8_t *bp = (uint8_t *)p;
-    memcpy(bp, &v.lo, 16u);
-    memcpy(bp + 16u, &v.hi, 16u);
+    vst1q_u8(bp, vreinterpretq_u8_s32(v.lo));
+    vst1q_u8(bp + 16u, vreinterpretq_u8_s32(v.hi));
 }
 
 static inline zc_u32x8 zc_rt_u32x8_load_u(const void *p) {
     const uint8_t *bp = (const uint8_t *)p;
     zc_u32x8 r;
-    memcpy(&r.lo, bp, 16u);
-    memcpy(&r.hi, bp + 16u, 16u);
+    r.lo = vreinterpretq_u32_u8(vld1q_u8(bp));
+    r.hi = vreinterpretq_u32_u8(vld1q_u8(bp + 16u));
     return r;
 }
 static inline void zc_rt_u32x8_store_u(void *p, zc_u32x8 v) {
     uint8_t *bp = (uint8_t *)p;
-    memcpy(bp, &v.lo, 16u);
-    memcpy(bp + 16u, &v.hi, 16u);
+    vst1q_u8(bp, vreinterpretq_u8_u32(v.lo));
+    vst1q_u8(bp + 16u, vreinterpretq_u8_u32(v.hi));
 }
 
 static inline zc_f32x8 zc_rt_f32x8_load_u(const void *p) {
     const uint8_t *bp = (const uint8_t *)p;
     zc_f32x8 r;
-    memcpy(&r.lo, bp, 16u);
-    memcpy(&r.hi, bp + 16u, 16u);
+    r.lo = vreinterpretq_f32_u8(vld1q_u8(bp));
+    r.hi = vreinterpretq_f32_u8(vld1q_u8(bp + 16u));
     return r;
 }
 static inline void zc_rt_f32x8_store_u(void *p, zc_f32x8 v) {
     uint8_t *bp = (uint8_t *)p;
-    memcpy(bp, &v.lo, 16u);
-    memcpy(bp + 16u, &v.hi, 16u);
+    vst1q_u8(bp, vreinterpretq_u8_f32(v.lo));
+    vst1q_u8(bp + 16u, vreinterpretq_u8_f32(v.hi));
 }
 
 #else
