@@ -158,10 +158,32 @@ static inline uint32_t zc_rt_idx_u32(uint64_t idx) {
     return (uint32_t)idx;
 }
 
+static inline void zc_rt_cpu_relax(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    /* MSVC fallback without forcing <windows.h> */
+#  if defined(_M_X64) || defined(_M_IX86)
+    _mm_pause();
+#  endif
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#endif
+}
+
 static inline void zc_rt_yield(void) {
 #if !defined(_WIN32) && ZC_RT_HAVE_STRUCTURED_CONCURRENCY
     (void)sched_yield();
 #endif
+}
+
+static inline void zc_rt_backoff(uint32_t *spins) {
+    uint32_t s = (*spins)++;
+    if (s < 32u) {
+        zc_rt_cpu_relax();
+    } else {
+        zc_rt_yield();
+    }
 }
 
 static inline uint64_t zc_rt_align16_u64(uint64_t n) {
@@ -1603,9 +1625,13 @@ static inline bool zc_rt_i64_sub_ovf(int64_t a, int64_t b, int64_t *out) {
 
 static inline bool zc_rt_i64_mul_pos_ovf(int64_t a, int64_t k, int64_t *out) {
     if (k <= 0) return true;
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, k, out);
+#else
     if (a > INT64_MAX / k || a < INT64_MIN / k) return true;
     *out = a * k;
     return false;
+#endif
 }
 
 static inline ZcRtIdxRange zc_rt_irange_add(ZcRtIdxRange a, ZcRtIdxRange b) {
@@ -1625,6 +1651,9 @@ static inline ZcRtIdxRange zc_rt_irange_sub(ZcRtIdxRange a, ZcRtIdxRange b) {
 }
 
 static inline bool zc_rt_i64_mul_ovf(int64_t a, int64_t b, int64_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, out);
+#else
     if (a == 0 || b == 0) {
         *out = 0;
         return false;
@@ -1644,6 +1673,7 @@ static inline bool zc_rt_i64_mul_ovf(int64_t a, int64_t b, int64_t *out) {
     }
     *out = a * b;
     return false;
+#endif
 }
 
 static inline ZcRtIdxRange zc_rt_irange_mul_pos(ZcRtIdxRange a, int64_t k) {
@@ -1684,7 +1714,41 @@ static inline bool zc_rt_irange_in_bounds(ZcRtIdxRange r, uint64_t len) {
 
 /* =========================================================================
  * 6. FBIP Enum Cell Helpers (`ZcFbipSlab` + `ZcReuseTok`) & Aux Tuples
+ *    Wave 2 (#27a): Immediate Nullary Tagged Sentinels (0 slab alloc, 0 RC)
  * ========================================================================= */
+
+#define ZC_FBIP_SENTINEL_BIT   0x80000000u
+#define ZC_FBIP_SENTINEL_MASK  0x0000FFFFu
+
+static inline uint32_t zc_rt_fbip_sentinel(uint16_t tag) {
+    return ZC_FBIP_SENTINEL_BIT | (uint32_t)tag;
+}
+
+/* Excludes ZC_IM_NONE (0xFFFFFFFFu), which denotes absent child rather than a tagged sentinel. */
+static inline bool zc_rt_fbip_is_sentinel(uint32_t h) {
+    return ((h & ZC_FBIP_SENTINEL_BIT) != 0u) && (h != ZC_IM_NONE);
+}
+
+static inline uint16_t zc_rt_fbip_sentinel_tag(uint32_t h) {
+    return (uint16_t)(h & ZC_FBIP_SENTINEL_MASK);
+}
+
+static inline uint16_t zc_rt_fbip_tag(const ZcFbipSlab *s, uint32_t h) {
+    if (zc_rt_fbip_is_sentinel(h)) {
+        return zc_rt_fbip_sentinel_tag(h);
+    }
+    return zc_slab_tag(s, h);
+}
+
+static inline bool zc_rt_fbip_is_unique(const ZcFbipSlab *s, uint32_t h) {
+    if ((h & ZC_FBIP_SENTINEL_BIT) != 0u) {
+        return false;
+    }
+    if (s == NULL || s->buf == NULL || h >= s->capacity) {
+        return false;
+    }
+    return zc_slab_rc(s, h) == 1u;
+}
 
 static inline uint32_t zc_rt_fbip_alloc(
     ZcFbipSlab *s,
@@ -1694,19 +1758,35 @@ static inline uint32_t zc_rt_fbip_alloc(
     uint32_t right
 ) {
     uint32_t idx = ZC_IM_NONE;
-    ZcImStatus st = zc_fbip_alloc_cell(s, (uint16_t)ZC_IM_CELL_BYTES, tag, val, left, right, &idx);
+    bool left_sent  = zc_rt_fbip_is_sentinel(left);
+    bool right_sent = zc_rt_fbip_is_sentinel(right);
+    uint32_t alloc_left  = left_sent  ? ZC_IM_NONE : left;
+    uint32_t alloc_right = right_sent ? ZC_IM_NONE : right;
+    ZcImStatus st = zc_fbip_alloc_cell(s, (uint16_t)ZC_IM_CELL_BYTES, tag, val, alloc_left, alloc_right, &idx);
     if (st != ZC_IM_OK) {
         zc_rt_trap("fbip_alloc failed", (uint64_t)st, (uint64_t)tag);
+    }
+    if (left_sent) {
+        zc_im_store_u32(s->buf, (size_t)idx * ZC_IM_CELL_BYTES + 8u, left);
+    }
+    if (right_sent) {
+        zc_im_store_u32(s->buf, (size_t)idx * ZC_IM_CELL_BYTES + 12u, right);
     }
     return idx;
 }
 
 static inline void zc_rt_fbip_inc_rc(ZcFbipSlab *s, uint32_t idx) {
-    if (idx == ZC_IM_NONE) return;
+    /* 1-branch fast path for both nullary sentinels and ZC_IM_NONE: 0 slab traffic. */
+    if ((idx & ZC_FBIP_SENTINEL_BIT) != 0u) return;
     ZcImStatus st = zc_fbip_inc_rc(s, idx);
     if (st != ZC_IM_OK) {
         zc_rt_trap("fbip_inc_rc failed", (uint64_t)st, (uint64_t)idx);
     }
+}
+
+static inline void zc_rt_fbip_retain(ZcFbipSlab *s, uint32_t h) {
+    if ((h & ZC_FBIP_SENTINEL_BIT) != 0u) return;
+    zc_rt_fbip_inc_rc(s, h);
 }
 
 static inline bool zc_rt_fbip_drop_or_reuse(
@@ -1714,6 +1794,14 @@ static inline bool zc_rt_fbip_drop_or_reuse(
     uint32_t idx,
     ZcReuseTok *out_tok
 ) {
+    if (zc_rt_fbip_is_sentinel(idx)) {
+        if (out_tok != NULL) {
+            out_tok->addr = ZC_IM_NONE;
+            out_tok->tok_size = 0u;
+            out_tok->valid = false;
+        }
+        return false;
+    }
     ZcImStatus st = zc_fbip_try_drop_reuse(s, idx, out_tok);
     if (st == ZC_IM_OK) {
         return true;
@@ -1725,9 +1813,15 @@ static inline bool zc_rt_fbip_drop_or_reuse(
 }
 
 static inline void zc_rt_fbip_drop(ZcFbipSlab *s, uint32_t idx) {
-    if (idx == ZC_IM_NONE) return;
+    /* 1-branch fast path for both nullary sentinels and ZC_IM_NONE: 0 slab traffic. */
+    if ((idx & ZC_FBIP_SENTINEL_BIT) != 0u) return;
     ZcReuseTok tok = {0};
     (void)zc_rt_fbip_drop_or_reuse(s, idx, &tok);
+}
+
+static inline void zc_rt_fbip_release(ZcFbipSlab *s, uint32_t h) {
+    if ((h & ZC_FBIP_SENTINEL_BIT) != 0u) return;
+    zc_rt_fbip_drop(s, h);
 }
 
 static inline uint32_t zc_rt_fbip_reuse_write(
@@ -1740,10 +1834,20 @@ static inline uint32_t zc_rt_fbip_reuse_write(
 ) {
     if (tok != NULL && tok->valid) {
         uint32_t addr = tok->addr;
+        bool left_sent  = zc_rt_fbip_is_sentinel(left);
+        bool right_sent = zc_rt_fbip_is_sentinel(right);
+        uint32_t wr_left  = left_sent  ? ZC_IM_NONE : left;
+        uint32_t wr_right = right_sent ? ZC_IM_NONE : right;
         ZcImStatus st = zc_fbip_reuse_overwrite(
-            s, tok, (uint16_t)ZC_IM_CELL_BYTES, tag, val, left, right);
+            s, tok, (uint16_t)ZC_IM_CELL_BYTES, tag, val, wr_left, wr_right);
         if (st != ZC_IM_OK) {
             zc_rt_trap("fbip_reuse_write overwrite failed", (uint64_t)st, (uint64_t)addr);
+        }
+        if (left_sent) {
+            zc_im_store_u32(s->buf, (size_t)addr * ZC_IM_CELL_BYTES + 8u, left);
+        }
+        if (right_sent) {
+            zc_im_store_u32(s->buf, (size_t)addr * ZC_IM_CELL_BYTES + 12u, right);
         }
         return addr;
     }
@@ -2515,6 +2619,9 @@ static inline float32x4_t zc_rt_neon_fma_f32(float32x4_t c, float32x4_t a, float
 static inline zc_u8x16 zc_rt_u8x16_tbl(zc_u8x16 lut, zc_u8x16 idx) {
     zc_u8x16 r; r.v = zc_rt_neon_tbl16(lut.v, idx.v); return r;
 }
+static inline zc_u8x16 zc_rt_u8x16_tbl_nibble(zc_u8x16 lut, zc_u8x16 idx) {
+    zc_u8x16 r; r.v = zc_rt_neon_tbl16(lut.v, idx.v); return r;
+}
 static inline zc_u8x16 zc_rt_u8x16_select(zc_u8x16 mask, zc_u8x16 a, zc_u8x16 b) {
     zc_u8x16 r;
     uint8x16_t lm = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(mask.v), 7));
@@ -2623,6 +2730,16 @@ static inline zc_u8x16 zc_rt_u8x16_tbl(zc_u8x16 lut, zc_u8x16 idx) {
     zc_u8x16 r;
     memcpy(&r, ob, 16u);
     return r;
+#  endif
+}
+/* Precondition: every lane of idx is in [0..15] (statically guaranteed by codegen). */
+static inline zc_u8x16 zc_rt_u8x16_tbl_nibble(zc_u8x16 lut, zc_u8x16 idx) {
+#  if defined(__SSSE3__) || defined(__AVX2__)
+    zc_u8x16 r;
+    r.v = _mm_shuffle_epi8(lut.v, idx.v);
+    return r;
+#  else
+    return zc_rt_u8x16_tbl(lut, idx);
 #  endif
 }
 static inline zc_u8x16 zc_rt_u8x16_select(zc_u8x16 mask, zc_u8x16 a, zc_u8x16 b) {
@@ -2762,6 +2879,9 @@ static inline zc_u8x16 zc_rt_u8x16_tbl(zc_u8x16 lut, zc_u8x16 idx) {
         r.lanes[k] = (idx.lanes[k] < 16u) ? lut.lanes[idx.lanes[k]] : 0u;
     }
     return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_tbl_nibble(zc_u8x16 lut, zc_u8x16 idx) {
+    return zc_rt_u8x16_tbl(lut, idx);
 }
 static inline zc_u8x16 zc_rt_u8x16_select(zc_u8x16 mask, zc_u8x16 a, zc_u8x16 b) {
     zc_u8x16 r;
@@ -2949,6 +3069,13 @@ static inline zc_u8x32 zc_rt_u8x32_tbl(zc_u8x16 lut, zc_u8x32 idx) {
     r.v = _mm256_and_si256(_mm256_shuffle_epi8(lut256, idx.v), in_range);
     return r;
 }
+/* Precondition: every lane of idx is in [0..15] (statically guaranteed by codegen). */
+static inline zc_u8x32 zc_rt_u8x32_tbl_nibble(zc_u8x16 lut, zc_u8x32 idx) {
+    zc_u8x32 r;
+    __m256i lut256 = _mm256_broadcastsi128_si256(lut.v);
+    r.v = _mm256_shuffle_epi8(lut256, idx.v);
+    return r;
+}
 static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
     zc_u8x32 r;
     __m256i in_range = _mm256_cmpeq_epi8(
@@ -2975,12 +3102,7 @@ static inline zc_f32x8 zc_rt_f32x8_fma(zc_f32x8 a, zc_f32x8 b, zc_f32x8 c) {
 #  if defined(__FMA__)
     r.v = _mm256_fmadd_ps(a.v, b.v, c.v);
 #  else
-    float af[8], bf[8], cf[8], rf[8];
-    memcpy(af, &a, sizeof(af));
-    memcpy(bf, &b, sizeof(bf));
-    memcpy(cf, &c, sizeof(cf));
-    for (unsigned k = 0u; k < 8u; ++k) rf[k] = fmaf(af[k], bf[k], cf[k]);
-    memcpy(&r, rf, sizeof(rf));
+    r.v = _mm256_add_ps(_mm256_mul_ps(a.v, b.v), c.v);
 #  endif
     return r;
 }
@@ -3070,6 +3192,9 @@ static inline zc_u8x32 zc_rt_u8x32_tbl(zc_u8x16 lut, zc_u8x32 idx) {
     r.hi = zc_rt_neon_tbl16(lut.v, idx.hi);
     return r;
 }
+static inline zc_u8x32 zc_rt_u8x32_tbl_nibble(zc_u8x16 lut, zc_u8x32 idx) {
+    return zc_rt_u8x32_tbl(lut, idx);
+}
 static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
     zc_u8x32 r;
     r.lo = zc_rt_neon_tbl16(lut.lo, idx.lo);
@@ -3134,6 +3259,96 @@ static inline uint32_t zc_rt_u32x8_hsum(zc_u32x8 a) {
     return zc_rt_neon_hsum_u32(vaddq_u32(a.lo, a.hi));
 }
 
+#elif defined(ZC_RT_SIMD_SSE) /* Dual-128-bit SSE2/SSSE3/SSE4.1 256-bit SIMD */
+#  define ZC_RT_SIMD256_SSE 1
+
+typedef struct { _Alignas(32) zc_u8x16 lo; zc_u8x16 hi; } zc_u8x32;
+typedef struct { _Alignas(32) zc_i32x4 lo; zc_i32x4 hi; } zc_i32x8;
+typedef struct { _Alignas(32) zc_u32x4 lo; zc_u32x4 hi; } zc_u32x8;
+typedef struct { _Alignas(32) zc_f32x4 lo; zc_f32x4 hi; } zc_f32x8;
+
+static inline zc_u8x32 zc_rt_u8x32_splat(uint8_t b) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_splat(b); r.hi = r.lo; return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_and(zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_and(a.lo, b.lo); r.hi = zc_rt_u8x16_and(a.hi, b.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_or(zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_or(a.lo, b.lo); r.hi = zc_rt_u8x16_or(a.hi, b.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_xor(zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_xor(a.lo, b.lo); r.hi = zc_rt_u8x16_xor(a.hi, b.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_add(zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_add(a.lo, b.lo); r.hi = zc_rt_u8x16_add(a.hi, b.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_shr4(zc_u8x32 a) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_shr4(a.lo); r.hi = zc_rt_u8x16_shr4(a.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_tbl(zc_u8x16 lut, zc_u8x32 idx) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_tbl(lut, idx.lo); r.hi = zc_rt_u8x16_tbl(lut, idx.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_tbl_nibble(zc_u8x16 lut, zc_u8x32 idx) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_tbl_nibble(lut, idx.lo); r.hi = zc_rt_u8x16_tbl_nibble(lut, idx.hi); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
+    zc_u8x32 r; r.lo = zc_rt_u8x16_tbl(lut.lo, idx.lo); r.hi = zc_rt_u8x16_tbl(lut.hi, idx.hi); return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_splat(float x) {
+    zc_f32x8 r; r.lo = zc_rt_f32x4_splat(x); r.hi = r.lo; return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_add(zc_f32x8 a, zc_f32x8 b) {
+    zc_f32x8 r; r.lo = zc_rt_f32x4_add(a.lo, b.lo); r.hi = zc_rt_f32x4_add(a.hi, b.hi); return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_sub(zc_f32x8 a, zc_f32x8 b) {
+    zc_f32x8 r; r.lo = zc_rt_f32x4_sub(a.lo, b.lo); r.hi = zc_rt_f32x4_sub(a.hi, b.hi); return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_mul(zc_f32x8 a, zc_f32x8 b) {
+    zc_f32x8 r; r.lo = zc_rt_f32x4_mul(a.lo, b.lo); r.hi = zc_rt_f32x4_mul(a.hi, b.hi); return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_fma(zc_f32x8 a, zc_f32x8 b, zc_f32x8 c) {
+    zc_f32x8 r; r.lo = zc_rt_f32x4_fma(a.lo, b.lo, c.lo); r.hi = zc_rt_f32x4_fma(a.hi, b.hi, c.hi); return r;
+}
+static inline float zc_rt_f32x8_hsum(zc_f32x8 a) {
+    return zc_rt_f32x4_hsum(zc_rt_f32x4_add(a.lo, a.hi));
+}
+static inline zc_i32x8 zc_rt_i32x8_splat(int32_t x) {
+    zc_i32x8 r; r.lo = zc_rt_i32x4_splat(x); r.hi = r.lo; return r;
+}
+static inline zc_i32x8 zc_rt_i32x8_add(zc_i32x8 a, zc_i32x8 b) {
+    zc_i32x8 r; r.lo = zc_rt_i32x4_add(a.lo, b.lo); r.hi = zc_rt_i32x4_add(a.hi, b.hi); return r;
+}
+static inline zc_i32x8 zc_rt_i32x8_sub(zc_i32x8 a, zc_i32x8 b) {
+    zc_i32x8 r; r.lo = zc_rt_i32x4_sub(a.lo, b.lo); r.hi = zc_rt_i32x4_sub(a.hi, b.hi); return r;
+}
+static inline zc_i32x8 zc_rt_i32x8_mul(zc_i32x8 a, zc_i32x8 b) {
+    zc_i32x8 r; r.lo = zc_rt_i32x4_mul(a.lo, b.lo); r.hi = zc_rt_i32x4_mul(a.hi, b.hi); return r;
+}
+static inline int32_t zc_rt_i32x8_hsum(zc_i32x8 a) {
+    return zc_rt_i32x4_hsum(zc_rt_i32x4_add(a.lo, a.hi));
+}
+static inline zc_u32x8 zc_rt_u32x8_splat(uint32_t x) {
+    zc_u32x8 r; r.lo = zc_rt_u32x4_splat(x); r.hi = r.lo; return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_add(zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r; r.lo = zc_rt_u32x4_add(a.lo, b.lo); r.hi = zc_rt_u32x4_add(a.hi, b.hi); return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_and(zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r; r.lo = zc_rt_u32x4_and(a.lo, b.lo); r.hi = zc_rt_u32x4_and(a.hi, b.hi); return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_or(zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r;
+    r.lo.v = _mm_or_si128(a.lo.v, b.lo.v);
+    r.hi.v = _mm_or_si128(a.hi.v, b.hi.v);
+    return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_xor(zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r; r.lo = zc_rt_u32x4_xor(a.lo, b.lo); r.hi = zc_rt_u32x4_xor(a.hi, b.hi); return r;
+}
+static inline uint32_t zc_rt_u32x8_hsum(zc_u32x8 a) {
+    return zc_rt_u32x4_hsum(zc_rt_u32x4_add(a.lo, a.hi));
+}
+
 #else /* 100% Portable ISO C11 256-Bit Scalar Fallback */
 #  define ZC_RT_SIMD256_SCALAR 1
 
@@ -3180,6 +3395,9 @@ static inline zc_u8x32 zc_rt_u8x32_tbl(zc_u8x16 lut, zc_u8x32 idx) {
         r.lanes[k] = (idx.lanes[k] < 16u) ? lb[idx.lanes[k]] : 0u;
     }
     return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_tbl_nibble(zc_u8x16 lut, zc_u8x32 idx) {
+    return zc_rt_u8x32_tbl(lut, idx);
 }
 static inline zc_u8x32 zc_rt_u8x32_tbl32(zc_u8x32 lut, zc_u8x32 idx) {
     zc_u8x32 r;
@@ -3386,6 +3604,2242 @@ static inline void zc_rt_f32x8_store_u(void *p, zc_f32x8 v) {
 #endif
 
 /* =========================================================================
+ * 9C. Wave 2 Portable SIMD Algebra Expansion (#23)
+ *     - New 128-bit types: zc_f64x2, zc_i64x2, zc_u64x2, zc_i16x8
+ *     - New 256-bit types: zc_f64x4, zc_i64x4, zc_u64x4, zc_i16x16
+ *     - Comparisons & predicates: *_cmpeq, *_cmplt, *_cmpgt, *_movemask
+ *     - Math: *_min, *_max, *_abs, *_sqrt (floats)
+ *     - Aligned loads/stores (*_load_aligned, *_store_aligned) & streaming
+ *       stores (*_stream_store) across all 128-bit and 256-bit types
+ *     - Backends: ARM64 NEON, x86-64 SSE2/AVX2, strict ISO C11 scalar
+ * ========================================================================= */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define ZC_RT_ASSUME_ALIGNED(p, a) __builtin_assume_aligned((p), (a))
+#else
+#  define ZC_RT_ASSUME_ALIGNED(p, a) (p)
+#endif
+
+/* ----- 9C.1: 128-Bit Expanded Types, Predicates & Math ----- */
+
+#if defined(ZC_RT_SIMD_NEON)
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+typedef struct { _Alignas(16) float64x2_t v; } zc_f64x2;
+#else
+typedef struct { _Alignas(16) double lanes[2]; } zc_f64x2;
+#endif
+typedef struct { _Alignas(16) int64x2_t  v; } zc_i64x2;
+typedef struct { _Alignas(16) uint64x2_t v; } zc_u64x2;
+typedef struct { _Alignas(16) int16x8_t  v; } zc_i16x8;
+
+/* Expanded u8x16 predicates & math (NEON) */
+static inline zc_u8x16 zc_rt_u8x16_min(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = vminq_u8(a.v, b.v); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_max(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = vmaxq_u8(a.v, b.v); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmpeq(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = vceqq_u8(a.v, b.v); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmplt(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = vcltq_u8(a.v, b.v); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmpgt(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = vcgtq_u8(a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_u8x16_movemask(zc_u8x16 a) {
+    static const uint8_t weights[16] = {
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u
+    };
+    uint8x16_t msb = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(a.v), 7));
+    uint8x16_t w   = vandq_u8(msb, vld1q_u8(weights));
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint32_t lo = (uint32_t)vaddv_u8(vget_low_u8(w));
+    uint32_t hi = (uint32_t)vaddv_u8(vget_high_u8(w));
+    return lo | (hi << 8u);
+#else
+    uint8x8_t p0 = vpadd_u8(vget_low_u8(w), vget_high_u8(w));
+    uint8x8_t p1 = vpadd_u8(p0, p0);
+    uint8x8_t p2 = vpadd_u8(p1, p1);
+    return (uint32_t)vget_lane_u8(p2, 0) | ((uint32_t)vget_lane_u8(p2, 1) << 8u);
+#endif
+}
+
+/* Expanded i32x4 / u32x4 / f32x4 predicates & math (NEON) */
+static inline zc_i32x4 zc_rt_i32x4_min(zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r; r.v = vminq_s32(a.v, b.v); return r;
+}
+static inline zc_i32x4 zc_rt_i32x4_max(zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r; r.v = vmaxq_s32(a.v, b.v); return r;
+}
+static inline zc_i32x4 zc_rt_i32x4_abs(zc_i32x4 a) {
+    zc_i32x4 r; r.v = vabsq_s32(a.v); return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmpeq(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; r.v = vceqq_s32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmplt(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; r.v = vcltq_s32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmpgt(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; r.v = vcgtq_s32(a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_neon_movemask_u32x4(uint32x4_t u) {
+    static const uint32_t weights[4] = { 1u, 2u, 4u, 8u };
+    uint32x4_t msb = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(u), 31));
+    uint32x4_t w   = vandq_u32(msb, vld1q_u32(weights));
+    return zc_rt_neon_hsum_u32(w);
+}
+static inline uint32_t zc_rt_i32x4_movemask(zc_i32x4 a) {
+    return zc_rt_neon_movemask_u32x4(vreinterpretq_u32_s32(a.v));
+}
+static inline zc_i32x4 zc_rt_i32x4_select(zc_u32x4 mask, zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r;
+    uint32x4_t lm = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(mask.v), 31));
+    r.v = vbslq_s32(lm, a.v, b.v);
+    return r;
+}
+
+static inline zc_u32x4 zc_rt_u32x4_min(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; r.v = vminq_u32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_max(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; r.v = vmaxq_u32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmpeq(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; r.v = vceqq_u32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmplt(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; r.v = vcltq_u32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmpgt(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; r.v = vcgtq_u32(a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_u32x4_movemask(zc_u32x4 a) {
+    return zc_rt_neon_movemask_u32x4(a.v);
+}
+static inline zc_u32x4 zc_rt_u32x4_select(zc_u32x4 mask, zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r;
+    uint32x4_t lm = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(mask.v), 31));
+    r.v = vbslq_u32(lm, a.v, b.v);
+    return r;
+}
+
+static inline zc_f32x4 zc_rt_f32x4_min(zc_f32x4 a, zc_f32x4 b) {
+    zc_f32x4 r; r.v = vminq_f32(a.v, b.v); return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_max(zc_f32x4 a, zc_f32x4 b) {
+    zc_f32x4 r; r.v = vmaxq_f32(a.v, b.v); return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_abs(zc_f32x4 a) {
+    zc_f32x4 r; r.v = vabsq_f32(a.v); return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_sqrt(zc_f32x4 a) {
+    zc_f32x4 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vsqrtq_f32(a.v);
+#else
+    float f[4];
+    memcpy(f, &a, 16u);
+    for (unsigned k = 0u; k < 4u; ++k) f[k] = sqrtf(f[k]);
+    memcpy(&r, f, 16u);
+#endif
+    return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmpeq(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; r.v = vceqq_f32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmplt(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; r.v = vcltq_f32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmpgt(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; r.v = vcgtq_f32(a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_f32x4_movemask(zc_f32x4 a) {
+    return zc_rt_neon_movemask_u32x4(vreinterpretq_u32_f32(a.v));
+}
+
+/* i16x8 (NEON) */
+static inline zc_i16x8 zc_rt_i16x8_splat(int16_t x) {
+    zc_i16x8 r; r.v = vdupq_n_s16(x); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_add(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vaddq_s16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_sub(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vsubq_s16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_mul(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vmulq_s16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_and(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vandq_s16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_or(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vorrq_s16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_xor(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = veorq_s16(a.v, b.v); return r;
+}
+static inline int16_t zc_rt_i16x8_hsum(zc_i16x8 a) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vaddvq_s16(a.v);
+#else
+    int16x4_t s = vadd_s16(vget_low_s16(a.v), vget_high_s16(a.v));
+    s = vpadd_s16(s, s);
+    s = vpadd_s16(s, s);
+    return vget_lane_s16(s, 0);
+#endif
+}
+static inline zc_i16x8 zc_rt_i16x8_min(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vminq_s16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_max(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vmaxq_s16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_abs(zc_i16x8 a) {
+    zc_i16x8 r; r.v = vabsq_s16(a.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmpeq(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vreinterpretq_s16_u16(vceqq_s16(a.v, b.v)); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmplt(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vreinterpretq_s16_u16(vcltq_s16(a.v, b.v)); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmpgt(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = vreinterpretq_s16_u16(vcgtq_s16(a.v, b.v)); return r;
+}
+static inline uint32_t zc_rt_i16x8_movemask(zc_i16x8 a) {
+    static const uint16_t weights[8] = { 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u };
+    uint16x8_t msb = vreinterpretq_u16_s16(vshrq_n_s16(a.v, 15));
+    uint16x8_t w   = vandq_u16(msb, vld1q_u16(weights));
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return (uint32_t)vaddvq_u16(w);
+#else
+    uint16x4_t s = vadd_u16(vget_low_u16(w), vget_high_u16(w));
+    s = vpadd_u16(s, s);
+    s = vpadd_u16(s, s);
+    return (uint32_t)vget_lane_u16(s, 0);
+#endif
+}
+static inline zc_i16x8 zc_rt_i16x8_select(zc_i16x8 mask, zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r;
+    uint16x8_t lm = vreinterpretq_u16_s16(vshrq_n_s16(mask.v, 15));
+    r.v = vbslq_s16(lm, a.v, b.v);
+    return r;
+}
+
+/* i64x2 & u64x2 (NEON) */
+static inline zc_i64x2 zc_rt_i64x2_splat(int64_t x) {
+    zc_i64x2 r; r.v = vdupq_n_s64(x); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_add(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = vaddq_s64(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_sub(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = vsubq_s64(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_mul(zc_i64x2 a, zc_i64x2 b) {
+    uint64_t a0 = (uint64_t)vgetq_lane_s64(a.v, 0), a1 = (uint64_t)vgetq_lane_s64(a.v, 1);
+    uint64_t b0 = (uint64_t)vgetq_lane_s64(b.v, 0), b1 = (uint64_t)vgetq_lane_s64(b.v, 1);
+    int64_t lanes[2];
+    lanes[0] = (int64_t)(a0 * b0);
+    lanes[1] = (int64_t)(a1 * b1);
+    zc_i64x2 r; r.v = vld1q_s64(lanes); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_and(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = vandq_s64(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_or(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = vorrq_s64(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_xor(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = veorq_s64(a.v, b.v); return r;
+}
+static inline int64_t zc_rt_i64x2_hsum(zc_i64x2 a) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vaddvq_s64(a.v);
+#else
+    return (int64_t)((uint64_t)vgetq_lane_s64(a.v, 0) + (uint64_t)vgetq_lane_s64(a.v, 1));
+#endif
+}
+static inline zc_u64x2 zc_rt_i64x2_cmpeq(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vceqq_s64(a.v, b.v);
+#else
+    uint64_t m[2];
+    m[0] = (vgetq_lane_s64(a.v, 0) == vgetq_lane_s64(b.v, 0)) ? UINT64_MAX : 0u;
+    m[1] = (vgetq_lane_s64(a.v, 1) == vgetq_lane_s64(b.v, 1)) ? UINT64_MAX : 0u;
+    r.v = vld1q_u64(m);
+#endif
+    return r;
+}
+static inline zc_u64x2 zc_rt_i64x2_cmplt(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vcltq_s64(a.v, b.v);
+#else
+    uint64_t m[2];
+    m[0] = (vgetq_lane_s64(a.v, 0) < vgetq_lane_s64(b.v, 0)) ? UINT64_MAX : 0u;
+    m[1] = (vgetq_lane_s64(a.v, 1) < vgetq_lane_s64(b.v, 1)) ? UINT64_MAX : 0u;
+    r.v = vld1q_u64(m);
+#endif
+    return r;
+}
+static inline zc_u64x2 zc_rt_i64x2_cmpgt(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vcgtq_s64(a.v, b.v);
+#else
+    uint64_t m[2];
+    m[0] = (vgetq_lane_s64(a.v, 0) > vgetq_lane_s64(b.v, 0)) ? UINT64_MAX : 0u;
+    m[1] = (vgetq_lane_s64(a.v, 1) > vgetq_lane_s64(b.v, 1)) ? UINT64_MAX : 0u;
+    r.v = vld1q_u64(m);
+#endif
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_min(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = vbslq_s64(zc_rt_i64x2_cmplt(a, b).v, a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_max(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = vbslq_s64(zc_rt_i64x2_cmpgt(a, b).v, a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_abs(zc_i64x2 a) {
+    zc_i64x2 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vabsq_s64(a.v);
+#else
+    int64_t s0 = vgetq_lane_s64(a.v, 0), s1 = vgetq_lane_s64(a.v, 1);
+    int64_t lanes[2];
+    lanes[0] = (s0 < 0) ? (int64_t)(UINT64_C(0) - (uint64_t)s0) : s0;
+    lanes[1] = (s1 < 0) ? (int64_t)(UINT64_C(0) - (uint64_t)s1) : s1;
+    r.v = vld1q_s64(lanes);
+#endif
+    return r;
+}
+static inline uint32_t zc_rt_neon_movemask_u64x2(uint64x2_t u) {
+    uint64_t b0 = vgetq_lane_u64(u, 0) >> 63u;
+    uint64_t b1 = vgetq_lane_u64(u, 1) >> 63u;
+    return (uint32_t)(b0 | (b1 << 1u));
+}
+static inline uint32_t zc_rt_i64x2_movemask(zc_i64x2 a) {
+    return zc_rt_neon_movemask_u64x2(vreinterpretq_u64_s64(a.v));
+}
+static inline zc_i64x2 zc_rt_i64x2_select(zc_u64x2 mask, zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    uint64x2_t lm = vreinterpretq_u64_s64(vshrq_n_s64(vreinterpretq_s64_u64(mask.v), 63));
+    r.v = vbslq_s64(lm, a.v, b.v);
+    return r;
+}
+
+static inline zc_u64x2 zc_rt_u64x2_splat(uint64_t x) {
+    zc_u64x2 r; r.v = vdupq_n_u64(x); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_add(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = vaddq_u64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_sub(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = vsubq_u64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_mul(zc_u64x2 a, zc_u64x2 b) {
+    uint64_t lanes[2];
+    lanes[0] = vgetq_lane_u64(a.v, 0) * vgetq_lane_u64(b.v, 0);
+    lanes[1] = vgetq_lane_u64(a.v, 1) * vgetq_lane_u64(b.v, 1);
+    zc_u64x2 r; r.v = vld1q_u64(lanes); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_and(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = vandq_u64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_or(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = vorrq_u64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_xor(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = veorq_u64(a.v, b.v); return r;
+}
+static inline uint64_t zc_rt_u64x2_hsum(zc_u64x2 a) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return vaddvq_u64(a.v);
+#else
+    return vgetq_lane_u64(a.v, 0) + vgetq_lane_u64(a.v, 1);
+#endif
+}
+static inline zc_u64x2 zc_rt_u64x2_cmpeq(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vceqq_u64(a.v, b.v);
+#else
+    uint64_t m[2];
+    m[0] = (vgetq_lane_u64(a.v, 0) == vgetq_lane_u64(b.v, 0)) ? UINT64_MAX : 0u;
+    m[1] = (vgetq_lane_u64(a.v, 1) == vgetq_lane_u64(b.v, 1)) ? UINT64_MAX : 0u;
+    r.v = vld1q_u64(m);
+#endif
+    return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_cmplt(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vcltq_u64(a.v, b.v);
+#else
+    uint64_t m[2];
+    m[0] = (vgetq_lane_u64(a.v, 0) < vgetq_lane_u64(b.v, 0)) ? UINT64_MAX : 0u;
+    m[1] = (vgetq_lane_u64(a.v, 1) < vgetq_lane_u64(b.v, 1)) ? UINT64_MAX : 0u;
+    r.v = vld1q_u64(m);
+#endif
+    return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_cmpgt(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    r.v = vcgtq_u64(a.v, b.v);
+#else
+    uint64_t m[2];
+    m[0] = (vgetq_lane_u64(a.v, 0) > vgetq_lane_u64(b.v, 0)) ? UINT64_MAX : 0u;
+    m[1] = (vgetq_lane_u64(a.v, 1) > vgetq_lane_u64(b.v, 1)) ? UINT64_MAX : 0u;
+    r.v = vld1q_u64(m);
+#endif
+    return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_min(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = vbslq_u64(zc_rt_u64x2_cmplt(a, b).v, a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_max(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = vbslq_u64(zc_rt_u64x2_cmpgt(a, b).v, a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_u64x2_movemask(zc_u64x2 a) {
+    return zc_rt_neon_movemask_u64x2(a.v);
+}
+static inline zc_u64x2 zc_rt_u64x2_select(zc_u64x2 mask, zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+    uint64x2_t lm = vreinterpretq_u64_s64(vshrq_n_s64(vreinterpretq_s64_u64(mask.v), 63));
+    r.v = vbslq_u64(lm, a.v, b.v);
+    return r;
+}
+
+/* f64x2 (AArch64 NEON / ARMv7 scalar) */
+#if defined(__aarch64__) || defined(_M_ARM64)
+static inline zc_f64x2 zc_rt_f64x2_splat(double x) {
+    zc_f64x2 r; r.v = vdupq_n_f64(x); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_add(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = vaddq_f64(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sub(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = vsubq_f64(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_mul(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = vmulq_f64(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_fma(zc_f64x2 a, zc_f64x2 b, zc_f64x2 c) {
+    zc_f64x2 r; r.v = vfmaq_f64(c.v, a.v, b.v); return r;
+}
+static inline double zc_rt_f64x2_hsum(zc_f64x2 a) {
+    return vaddvq_f64(a.v);
+}
+static inline zc_f64x2 zc_rt_f64x2_min(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = vminq_f64(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_max(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = vmaxq_f64(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_abs(zc_f64x2 a) {
+    zc_f64x2 r; r.v = vabsq_f64(a.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sqrt(zc_f64x2 a) {
+    zc_f64x2 r; r.v = vsqrtq_f64(a.v); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpeq(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r; r.v = vceqq_f64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmplt(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r; r.v = vcltq_f64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpgt(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r; r.v = vcgtq_f64(a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_f64x2_movemask(zc_f64x2 a) {
+    return zc_rt_neon_movemask_u64x2(vreinterpretq_u64_f64(a.v));
+}
+static inline zc_f64x2 zc_rt_f64x2_select(zc_u64x2 mask, zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+    uint64x2_t lm = vreinterpretq_u64_s64(vshrq_n_s64(vreinterpretq_s64_u64(mask.v), 63));
+    r.v = vbslq_f64(lm, a.v, b.v);
+    return r;
+}
+#else
+static inline zc_f64x2 zc_rt_f64x2_splat(double x) {
+    zc_f64x2 r; r.lanes[0] = x; r.lanes[1] = x; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_add(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.lanes[0] = a.lanes[0] + b.lanes[0]; r.lanes[1] = a.lanes[1] + b.lanes[1]; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sub(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.lanes[0] = a.lanes[0] - b.lanes[0]; r.lanes[1] = a.lanes[1] - b.lanes[1]; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_mul(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.lanes[0] = a.lanes[0] * b.lanes[0]; r.lanes[1] = a.lanes[1] * b.lanes[1]; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_fma(zc_f64x2 a, zc_f64x2 b, zc_f64x2 c) {
+    zc_f64x2 r;
+    r.lanes[0] = fma(a.lanes[0], b.lanes[0], c.lanes[0]);
+    r.lanes[1] = fma(a.lanes[1], b.lanes[1], c.lanes[1]);
+    return r;
+}
+static inline double zc_rt_f64x2_hsum(zc_f64x2 a) {
+    return a.lanes[0] + a.lanes[1];
+}
+static inline zc_f64x2 zc_rt_f64x2_min(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+    r.lanes[0] = (a.lanes[0] < b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] < b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_max(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+    r.lanes[0] = (a.lanes[0] > b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] > b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_abs(zc_f64x2 a) {
+    zc_f64x2 r; r.lanes[0] = fabs(a.lanes[0]); r.lanes[1] = fabs(a.lanes[1]); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sqrt(zc_f64x2 a) {
+    zc_f64x2 r; r.lanes[0] = sqrt(a.lanes[0]); r.lanes[1] = sqrt(a.lanes[1]); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpeq(zc_f64x2 a, zc_f64x2 b) {
+    uint64_t m[2];
+    m[0] = (a.lanes[0] == b.lanes[0]) ? UINT64_MAX : 0u;
+    m[1] = (a.lanes[1] == b.lanes[1]) ? UINT64_MAX : 0u;
+    zc_u64x2 r; r.v = vld1q_u64(m); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmplt(zc_f64x2 a, zc_f64x2 b) {
+    uint64_t m[2];
+    m[0] = (a.lanes[0] < b.lanes[0]) ? UINT64_MAX : 0u;
+    m[1] = (a.lanes[1] < b.lanes[1]) ? UINT64_MAX : 0u;
+    zc_u64x2 r; r.v = vld1q_u64(m); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpgt(zc_f64x2 a, zc_f64x2 b) {
+    uint64_t m[2];
+    m[0] = (a.lanes[0] > b.lanes[0]) ? UINT64_MAX : 0u;
+    m[1] = (a.lanes[1] > b.lanes[1]) ? UINT64_MAX : 0u;
+    zc_u64x2 r; r.v = vld1q_u64(m); return r;
+}
+static inline uint32_t zc_rt_f64x2_movemask(zc_f64x2 a) {
+    uint64_t u0 = 0u, u1 = 0u;
+    memcpy(&u0, &a.lanes[0], 8u);
+    memcpy(&u1, &a.lanes[1], 8u);
+    return (uint32_t)((u0 >> 63u) | ((u1 >> 63u) << 1u));
+}
+static inline zc_f64x2 zc_rt_f64x2_select(zc_u64x2 mask, zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+    uint64_t m0 = vgetq_lane_u64(mask.v, 0) >> 63u;
+    uint64_t m1 = vgetq_lane_u64(mask.v, 1) >> 63u;
+    r.lanes[0] = m0 ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = m1 ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+#endif
+
+#elif defined(ZC_RT_SIMD_SSE)
+
+typedef struct { _Alignas(16) __m128d v; } zc_f64x2;
+typedef struct { _Alignas(16) __m128i v; } zc_i64x2;
+typedef struct { _Alignas(16) __m128i v; } zc_u64x2;
+typedef struct { _Alignas(16) __m128i v; } zc_i16x8;
+
+/* Expanded u8x16 predicates & math (SSE2+) */
+static inline zc_u8x16 zc_rt_u8x16_min(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = _mm_min_epu8(a.v, b.v); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_max(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = _mm_max_epu8(a.v, b.v); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmpeq(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; r.v = _mm_cmpeq_epi8(a.v, b.v); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmplt(zc_u8x16 a, zc_u8x16 b) {
+    __m128i bias = _mm_set1_epi8((char)0x80);
+    zc_u8x16 r; r.v = _mm_cmplt_epi8(_mm_xor_si128(a.v, bias), _mm_xor_si128(b.v, bias)); return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmpgt(zc_u8x16 a, zc_u8x16 b) {
+    __m128i bias = _mm_set1_epi8((char)0x80);
+    zc_u8x16 r; r.v = _mm_cmpgt_epi8(_mm_xor_si128(a.v, bias), _mm_xor_si128(b.v, bias)); return r;
+}
+static inline uint32_t zc_rt_u8x16_movemask(zc_u8x16 a) {
+    return (uint32_t)_mm_movemask_epi8(a.v) & 0xFFFFu;
+}
+
+/* Expanded i32x4 / u32x4 / f32x4 predicates & math (SSE2+) */
+static inline zc_i32x4 zc_rt_i32x4_min(zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r;
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    r.v = _mm_min_epi32(a.v, b.v);
+#else
+    __m128i m = _mm_cmplt_epi32(a.v, b.v);
+    r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v));
+#endif
+    return r;
+}
+static inline zc_i32x4 zc_rt_i32x4_max(zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r;
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    r.v = _mm_max_epi32(a.v, b.v);
+#else
+    __m128i m = _mm_cmpgt_epi32(a.v, b.v);
+    r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v));
+#endif
+    return r;
+}
+static inline zc_i32x4 zc_rt_i32x4_abs(zc_i32x4 a) {
+    zc_i32x4 r;
+#if defined(__SSSE3__) || defined(__AVX2__)
+    r.v = _mm_abs_epi32(a.v);
+#else
+    __m128i s = _mm_srai_epi32(a.v, 31);
+    r.v = _mm_sub_epi32(_mm_xor_si128(a.v, s), s);
+#endif
+    return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmpeq(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; r.v = _mm_cmpeq_epi32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmplt(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; r.v = _mm_cmplt_epi32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmpgt(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; r.v = _mm_cmpgt_epi32(a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_i32x4_movemask(zc_i32x4 a) {
+    return (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(a.v)) & 0xFu;
+}
+static inline zc_i32x4 zc_rt_i32x4_select(zc_u32x4 mask, zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r;
+    __m128i lm = _mm_srai_epi32(mask.v, 31);
+    r.v = _mm_or_si128(_mm_and_si128(lm, a.v), _mm_andnot_si128(lm, b.v));
+    return r;
+}
+
+static inline zc_u32x4 zc_rt_u32x4_cmpeq(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; r.v = _mm_cmpeq_epi32(a.v, b.v); return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmplt(zc_u32x4 a, zc_u32x4 b) {
+    __m128i bias = _mm_set1_epi32((int32_t)0x80000000u);
+    zc_u32x4 r; r.v = _mm_cmplt_epi32(_mm_xor_si128(a.v, bias), _mm_xor_si128(b.v, bias)); return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmpgt(zc_u32x4 a, zc_u32x4 b) {
+    __m128i bias = _mm_set1_epi32((int32_t)0x80000000u);
+    zc_u32x4 r; r.v = _mm_cmpgt_epi32(_mm_xor_si128(a.v, bias), _mm_xor_si128(b.v, bias)); return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_min(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r;
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    r.v = _mm_min_epu32(a.v, b.v);
+#else
+    __m128i m = zc_rt_u32x4_cmplt(a, b).v;
+    r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v));
+#endif
+    return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_max(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r;
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    r.v = _mm_max_epu32(a.v, b.v);
+#else
+    __m128i m = zc_rt_u32x4_cmpgt(a, b).v;
+    r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v));
+#endif
+    return r;
+}
+static inline uint32_t zc_rt_u32x4_movemask(zc_u32x4 a) {
+    return (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(a.v)) & 0xFu;
+}
+static inline zc_u32x4 zc_rt_u32x4_select(zc_u32x4 mask, zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r;
+    __m128i lm = _mm_srai_epi32(mask.v, 31);
+    r.v = _mm_or_si128(_mm_and_si128(lm, a.v), _mm_andnot_si128(lm, b.v));
+    return r;
+}
+
+static inline zc_f32x4 zc_rt_f32x4_min(zc_f32x4 a, zc_f32x4 b) {
+    zc_f32x4 r; r.v = _mm_min_ps(a.v, b.v); return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_max(zc_f32x4 a, zc_f32x4 b) {
+    zc_f32x4 r; r.v = _mm_max_ps(a.v, b.v); return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_abs(zc_f32x4 a) {
+    zc_f32x4 r; r.v = _mm_andnot_ps(_mm_set1_ps(-0.0f), a.v); return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_sqrt(zc_f32x4 a) {
+    zc_f32x4 r; r.v = _mm_sqrt_ps(a.v); return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmpeq(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; r.v = _mm_castps_si128(_mm_cmpeq_ps(a.v, b.v)); return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmplt(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; r.v = _mm_castps_si128(_mm_cmplt_ps(a.v, b.v)); return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmpgt(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; r.v = _mm_castps_si128(_mm_cmpgt_ps(a.v, b.v)); return r;
+}
+static inline uint32_t zc_rt_f32x4_movemask(zc_f32x4 a) {
+    return (uint32_t)_mm_movemask_ps(a.v) & 0xFu;
+}
+
+/* i16x8 (SSE2+) */
+static inline zc_i16x8 zc_rt_i16x8_splat(int16_t x) {
+    zc_i16x8 r; r.v = _mm_set1_epi16(x); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_add(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_add_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_sub(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_sub_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_mul(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_mullo_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_and(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_and_si128(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_or(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_or_si128(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_xor(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_xor_si128(a.v, b.v); return r;
+}
+static inline int16_t zc_rt_i16x8_hsum(zc_i16x8 a) {
+    __m128i s1 = _mm_add_epi16(a.v, _mm_srli_si128(a.v, 8));
+    __m128i s2 = _mm_add_epi16(s1, _mm_srli_si128(s1, 4));
+    __m128i s3 = _mm_add_epi16(s2, _mm_srli_si128(s2, 2));
+    return (int16_t)_mm_cvtsi128_si32(s3);
+}
+static inline zc_i16x8 zc_rt_i16x8_min(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_min_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_max(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_max_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_abs(zc_i16x8 a) {
+    zc_i16x8 r;
+#if defined(__SSSE3__) || defined(__AVX2__)
+    r.v = _mm_abs_epi16(a.v);
+#else
+    __m128i s = _mm_srai_epi16(a.v, 15);
+    r.v = _mm_sub_epi16(_mm_xor_si128(a.v, s), s);
+#endif
+    return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmpeq(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_cmpeq_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmplt(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_cmplt_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmpgt(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; r.v = _mm_cmpgt_epi16(a.v, b.v); return r;
+}
+static inline uint32_t zc_rt_i16x8_movemask(zc_i16x8 a) {
+    __m128i s = _mm_srai_epi16(a.v, 15);
+    __m128i p = _mm_packs_epi16(s, _mm_setzero_si128());
+    return (uint32_t)_mm_movemask_epi8(p) & 0xFFu;
+}
+static inline zc_i16x8 zc_rt_i16x8_select(zc_i16x8 mask, zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r;
+    __m128i lm = _mm_srai_epi16(mask.v, 15);
+    r.v = _mm_or_si128(_mm_and_si128(lm, a.v), _mm_andnot_si128(lm, b.v));
+    return r;
+}
+
+/* i64x2 & u64x2 (SSE2+) */
+static inline __m128i zc_rt_sse_mul_epi64(__m128i a, __m128i b) {
+    __m128i a_hi = _mm_srli_epi64(a, 32);
+    __m128i b_hi = _mm_srli_epi64(b, 32);
+    __m128i lo   = _mm_mul_epu32(a, b);
+    __m128i mid  = _mm_add_epi64(_mm_mul_epu32(a, b_hi), _mm_mul_epu32(a_hi, b));
+    return _mm_add_epi64(lo, _mm_slli_epi64(mid, 32));
+}
+static inline zc_i64x2 zc_rt_i64x2_splat(int64_t x) {
+    zc_i64x2 r; r.v = _mm_set1_epi64x(x); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_add(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = _mm_add_epi64(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_sub(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = _mm_sub_epi64(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_mul(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = zc_rt_sse_mul_epi64(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_and(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = _mm_and_si128(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_or(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = _mm_or_si128(a.v, b.v); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_xor(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r; r.v = _mm_xor_si128(a.v, b.v); return r;
+}
+static inline int64_t zc_rt_i64x2_hsum(zc_i64x2 a) {
+    int64_t lanes[2];
+    memcpy(lanes, &a, 16u);
+    return (int64_t)((uint64_t)lanes[0] + (uint64_t)lanes[1]);
+}
+static inline zc_u64x2 zc_rt_i64x2_cmpeq(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    r.v = _mm_cmpeq_epi64(a.v, b.v);
+#else
+    __m128i eq32 = _mm_cmpeq_epi32(a.v, b.v);
+    r.v = _mm_and_si128(eq32, _mm_shuffle_epi32(eq32, _MM_SHUFFLE(2, 3, 0, 1)));
+#endif
+    return r;
+}
+static inline zc_u64x2 zc_rt_i64x2_cmpgt(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+#if defined(__SSE4_2__) || defined(__AVX2__)
+    r.v = _mm_cmpgt_epi64(a.v, b.v);
+#else
+    int64_t la[2], lb[2];
+    uint64_t m[2];
+    memcpy(la, &a, 16u);
+    memcpy(lb, &b, 16u);
+    m[0] = (la[0] > lb[0]) ? UINT64_MAX : 0u;
+    m[1] = (la[1] > lb[1]) ? UINT64_MAX : 0u;
+    memcpy(&r, m, 16u);
+#endif
+    return r;
+}
+static inline zc_u64x2 zc_rt_i64x2_cmplt(zc_i64x2 a, zc_i64x2 b) {
+    return zc_rt_i64x2_cmpgt(b, a);
+}
+static inline zc_i64x2 zc_rt_i64x2_min(zc_i64x2 a, zc_i64x2 b) {
+    __m128i m = zc_rt_i64x2_cmplt(a, b).v;
+    zc_i64x2 r; r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v)); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_max(zc_i64x2 a, zc_i64x2 b) {
+    __m128i m = zc_rt_i64x2_cmpgt(a, b).v;
+    zc_i64x2 r; r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v)); return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_abs(zc_i64x2 a) {
+    __m128i s = _mm_shuffle_epi32(_mm_srai_epi32(a.v, 31), _MM_SHUFFLE(3, 3, 1, 1));
+    zc_i64x2 r; r.v = _mm_sub_epi64(_mm_xor_si128(a.v, s), s); return r;
+}
+static inline uint32_t zc_rt_i64x2_movemask(zc_i64x2 a) {
+    return (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(a.v)) & 0x3u;
+}
+static inline zc_i64x2 zc_rt_i64x2_select(zc_u64x2 mask, zc_i64x2 a, zc_i64x2 b) {
+    __m128i lm = _mm_shuffle_epi32(_mm_srai_epi32(mask.v, 31), _MM_SHUFFLE(3, 3, 1, 1));
+    zc_i64x2 r; r.v = _mm_or_si128(_mm_and_si128(lm, a.v), _mm_andnot_si128(lm, b.v)); return r;
+}
+
+static inline zc_u64x2 zc_rt_u64x2_splat(uint64_t x) {
+    zc_u64x2 r; r.v = _mm_set1_epi64x((int64_t)x); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_add(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = _mm_add_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_sub(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = _mm_sub_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_mul(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = zc_rt_sse_mul_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_and(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = _mm_and_si128(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_or(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = _mm_or_si128(a.v, b.v); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_xor(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.v = _mm_xor_si128(a.v, b.v); return r;
+}
+static inline uint64_t zc_rt_u64x2_hsum(zc_u64x2 a) {
+    uint64_t lanes[2];
+    memcpy(lanes, &a, 16u);
+    return lanes[0] + lanes[1];
+}
+static inline zc_u64x2 zc_rt_u64x2_cmpeq(zc_u64x2 a, zc_u64x2 b) {
+    zc_i64x2 ia, ib; ia.v = a.v; ib.v = b.v;
+    return zc_rt_i64x2_cmpeq(ia, ib);
+}
+static inline zc_u64x2 zc_rt_u64x2_cmpgt(zc_u64x2 a, zc_u64x2 b) {
+    __m128i bias = _mm_set1_epi64x((int64_t)UINT64_C(0x8000000000000000));
+    zc_i64x2 ia, ib;
+    ia.v = _mm_xor_si128(a.v, bias);
+    ib.v = _mm_xor_si128(b.v, bias);
+    return zc_rt_i64x2_cmpgt(ia, ib);
+}
+static inline zc_u64x2 zc_rt_u64x2_cmplt(zc_u64x2 a, zc_u64x2 b) {
+    return zc_rt_u64x2_cmpgt(b, a);
+}
+static inline zc_u64x2 zc_rt_u64x2_min(zc_u64x2 a, zc_u64x2 b) {
+    __m128i m = zc_rt_u64x2_cmplt(a, b).v;
+    zc_u64x2 r; r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v)); return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_max(zc_u64x2 a, zc_u64x2 b) {
+    __m128i m = zc_rt_u64x2_cmpgt(a, b).v;
+    zc_u64x2 r; r.v = _mm_or_si128(_mm_and_si128(m, a.v), _mm_andnot_si128(m, b.v)); return r;
+}
+static inline uint32_t zc_rt_u64x2_movemask(zc_u64x2 a) {
+    return (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(a.v)) & 0x3u;
+}
+static inline zc_u64x2 zc_rt_u64x2_select(zc_u64x2 mask, zc_u64x2 a, zc_u64x2 b) {
+    __m128i lm = _mm_shuffle_epi32(_mm_srai_epi32(mask.v, 31), _MM_SHUFFLE(3, 3, 1, 1));
+    zc_u64x2 r; r.v = _mm_or_si128(_mm_and_si128(lm, a.v), _mm_andnot_si128(lm, b.v)); return r;
+}
+
+/* f64x2 (SSE2+) */
+static inline zc_f64x2 zc_rt_f64x2_splat(double x) {
+    zc_f64x2 r; r.v = _mm_set1_pd(x); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_add(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = _mm_add_pd(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sub(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = _mm_sub_pd(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_mul(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = _mm_mul_pd(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_fma(zc_f64x2 a, zc_f64x2 b, zc_f64x2 c) {
+    zc_f64x2 r;
+#if defined(__FMA__)
+    r.v = _mm_fmadd_pd(a.v, b.v, c.v);
+#else
+    r.v = _mm_add_pd(_mm_mul_pd(a.v, b.v), c.v);
+#endif
+    return r;
+}
+static inline double zc_rt_f64x2_hsum(zc_f64x2 a) {
+    __m128d hi = _mm_unpackhi_pd(a.v, a.v);
+    return _mm_cvtsd_f64(_mm_add_sd(a.v, hi));
+}
+static inline zc_f64x2 zc_rt_f64x2_min(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = _mm_min_pd(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_max(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.v = _mm_max_pd(a.v, b.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_abs(zc_f64x2 a) {
+    zc_f64x2 r; r.v = _mm_andnot_pd(_mm_set1_pd(-0.0), a.v); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sqrt(zc_f64x2 a) {
+    zc_f64x2 r; r.v = _mm_sqrt_pd(a.v); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpeq(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r; r.v = _mm_castpd_si128(_mm_cmpeq_pd(a.v, b.v)); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmplt(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r; r.v = _mm_castpd_si128(_mm_cmplt_pd(a.v, b.v)); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpgt(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r; r.v = _mm_castpd_si128(_mm_cmpgt_pd(a.v, b.v)); return r;
+}
+static inline uint32_t zc_rt_f64x2_movemask(zc_f64x2 a) {
+    return (uint32_t)_mm_movemask_pd(a.v) & 0x3u;
+}
+static inline zc_f64x2 zc_rt_f64x2_select(zc_u64x2 mask, zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    r.v = _mm_blendv_pd(b.v, a.v, _mm_castsi128_pd(mask.v));
+#else
+    __m128d fm = _mm_castsi128_pd(_mm_shuffle_epi32(_mm_srai_epi32(mask.v, 31), _MM_SHUFFLE(3, 3, 1, 1)));
+    r.v = _mm_or_pd(_mm_and_pd(fm, a.v), _mm_andnot_pd(fm, b.v));
+#endif
+    return r;
+}
+
+#else /* 100% Portable ISO C11 128-Bit Scalar Fallback */
+
+typedef struct { _Alignas(16) double   lanes[2]; } zc_f64x2;
+typedef struct { _Alignas(16) int64_t  lanes[2]; } zc_i64x2;
+typedef struct { _Alignas(16) uint64_t lanes[2]; } zc_u64x2;
+typedef struct { _Alignas(16) int16_t  lanes[8]; } zc_i16x8;
+
+/* Expanded u8x16 predicates & math (Scalar) */
+static inline zc_u8x16 zc_rt_u8x16_min(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_max(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmpeq(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? 0xFFu : 0u; return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmplt(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? 0xFFu : 0u; return r;
+}
+static inline zc_u8x16 zc_rt_u8x16_cmpgt(zc_u8x16 a, zc_u8x16 b) {
+    zc_u8x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? 0xFFu : 0u; return r;
+}
+static inline uint32_t zc_rt_u8x16_movemask(zc_u8x16 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 16u; ++k) m |= ((uint32_t)(a.lanes[k] >> 7u)) << k;
+    return m;
+}
+
+/* Expanded i32x4 / u32x4 / f32x4 predicates & math (Scalar) */
+static inline zc_i32x4 zc_rt_i32x4_min(zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_i32x4 zc_rt_i32x4_max(zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_i32x4 zc_rt_i32x4_abs(zc_i32x4 a) {
+    zc_i32x4 r;
+    for (unsigned k = 0u; k < 4u; ++k) {
+        r.lanes[k] = (a.lanes[k] < 0) ? (int32_t)(0u - (uint32_t)a.lanes[k]) : a.lanes[k];
+    }
+    return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmpeq(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmplt(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline zc_u32x4 zc_rt_i32x4_cmpgt(zc_i32x4 a, zc_i32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline uint32_t zc_rt_i32x4_movemask(zc_i32x4 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 4u; ++k) m |= (((uint32_t)a.lanes[k]) >> 31u) << k;
+    return m;
+}
+static inline zc_i32x4 zc_rt_i32x4_select(zc_u32x4 mask, zc_i32x4 a, zc_i32x4 b) {
+    zc_i32x4 r;
+    for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = ((mask.lanes[k] >> 31u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+static inline zc_u32x4 zc_rt_u32x4_min(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_max(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmpeq(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmplt(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline zc_u32x4 zc_rt_u32x4_cmpgt(zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline uint32_t zc_rt_u32x4_movemask(zc_u32x4 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 4u; ++k) m |= (a.lanes[k] >> 31u) << k;
+    return m;
+}
+static inline zc_u32x4 zc_rt_u32x4_select(zc_u32x4 mask, zc_u32x4 a, zc_u32x4 b) {
+    zc_u32x4 r;
+    for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = ((mask.lanes[k] >> 31u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+static inline zc_f32x4 zc_rt_f32x4_min(zc_f32x4 a, zc_f32x4 b) {
+    zc_f32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_max(zc_f32x4 a, zc_f32x4 b) {
+    zc_f32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_abs(zc_f32x4 a) {
+    zc_f32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = fabsf(a.lanes[k]); return r;
+}
+static inline zc_f32x4 zc_rt_f32x4_sqrt(zc_f32x4 a) {
+    zc_f32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = sqrtf(a.lanes[k]); return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmpeq(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmplt(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline zc_u32x4 zc_rt_f32x4_cmpgt(zc_f32x4 a, zc_f32x4 b) {
+    zc_u32x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT32_MAX : 0u; return r;
+}
+static inline uint32_t zc_rt_f32x4_movemask(zc_f32x4 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 4u; ++k) {
+        uint32_t u = 0u;
+        memcpy(&u, &a.lanes[k], 4u);
+        m |= (u >> 31u) << k;
+    }
+    return m;
+}
+
+/* i16x8 (Scalar) */
+static inline zc_i16x8 zc_rt_i16x8_splat(int16_t x) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = x; return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_add(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] + (uint16_t)b.lanes[k]); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_sub(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] - (uint16_t)b.lanes[k]); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_mul(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (int16_t)(uint16_t)((uint32_t)(uint16_t)a.lanes[k] * (uint32_t)(uint16_t)b.lanes[k]); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_and(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] & (uint16_t)b.lanes[k]); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_or(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] | (uint16_t)b.lanes[k]); return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_xor(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] ^ (uint16_t)b.lanes[k]); return r;
+}
+static inline int16_t zc_rt_i16x8_hsum(zc_i16x8 a) {
+    uint16_t s = 0u;
+    for (unsigned k = 0u; k < 8u; ++k) s = (uint16_t)(s + (uint16_t)a.lanes[k]);
+    return (int16_t)s;
+}
+static inline zc_i16x8 zc_rt_i16x8_min(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_max(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_abs(zc_i16x8 a) {
+    zc_i16x8 r;
+    for (unsigned k = 0u; k < 8u; ++k) {
+        r.lanes[k] = (a.lanes[k] < 0) ? (int16_t)(uint16_t)(0u - (uint16_t)a.lanes[k]) : a.lanes[k];
+    }
+    return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmpeq(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? (int16_t)-1 : (int16_t)0; return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmplt(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? (int16_t)-1 : (int16_t)0; return r;
+}
+static inline zc_i16x8 zc_rt_i16x8_cmpgt(zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? (int16_t)-1 : (int16_t)0; return r;
+}
+static inline uint32_t zc_rt_i16x8_movemask(zc_i16x8 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 8u; ++k) m |= ((uint32_t)((uint16_t)a.lanes[k] >> 15u)) << k;
+    return m;
+}
+static inline zc_i16x8 zc_rt_i16x8_select(zc_i16x8 mask, zc_i16x8 a, zc_i16x8 b) {
+    zc_i16x8 r;
+    for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (((uint16_t)mask.lanes[k] >> 15u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+/* i64x2 / u64x2 / f64x2 (Scalar) */
+static inline zc_i64x2 zc_rt_i64x2_splat(int64_t x) {
+    zc_i64x2 r; r.lanes[0] = x; r.lanes[1] = x; return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_add(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (int64_t)((uint64_t)a.lanes[0] + (uint64_t)b.lanes[0]);
+    r.lanes[1] = (int64_t)((uint64_t)a.lanes[1] + (uint64_t)b.lanes[1]);
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_sub(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (int64_t)((uint64_t)a.lanes[0] - (uint64_t)b.lanes[0]);
+    r.lanes[1] = (int64_t)((uint64_t)a.lanes[1] - (uint64_t)b.lanes[1]);
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_mul(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (int64_t)((uint64_t)a.lanes[0] * (uint64_t)b.lanes[0]);
+    r.lanes[1] = (int64_t)((uint64_t)a.lanes[1] * (uint64_t)b.lanes[1]);
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_and(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (int64_t)((uint64_t)a.lanes[0] & (uint64_t)b.lanes[0]);
+    r.lanes[1] = (int64_t)((uint64_t)a.lanes[1] & (uint64_t)b.lanes[1]);
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_or(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (int64_t)((uint64_t)a.lanes[0] | (uint64_t)b.lanes[0]);
+    r.lanes[1] = (int64_t)((uint64_t)a.lanes[1] | (uint64_t)b.lanes[1]);
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_xor(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (int64_t)((uint64_t)a.lanes[0] ^ (uint64_t)b.lanes[0]);
+    r.lanes[1] = (int64_t)((uint64_t)a.lanes[1] ^ (uint64_t)b.lanes[1]);
+    return r;
+}
+static inline int64_t zc_rt_i64x2_hsum(zc_i64x2 a) {
+    return (int64_t)((uint64_t)a.lanes[0] + (uint64_t)a.lanes[1]);
+}
+static inline zc_i64x2 zc_rt_i64x2_min(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (a.lanes[0] < b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] < b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_max(zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = (a.lanes[0] > b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] > b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_i64x2 zc_rt_i64x2_abs(zc_i64x2 a) {
+    zc_i64x2 r;
+    r.lanes[0] = (a.lanes[0] < 0) ? (int64_t)(UINT64_C(0) - (uint64_t)a.lanes[0]) : a.lanes[0];
+    r.lanes[1] = (a.lanes[1] < 0) ? (int64_t)(UINT64_C(0) - (uint64_t)a.lanes[1]) : a.lanes[1];
+    return r;
+}
+static inline zc_u64x2 zc_rt_i64x2_cmpeq(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] == b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] == b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline zc_u64x2 zc_rt_i64x2_cmplt(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] < b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] < b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline zc_u64x2 zc_rt_i64x2_cmpgt(zc_i64x2 a, zc_i64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] > b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] > b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline uint32_t zc_rt_i64x2_movemask(zc_i64x2 a) {
+    return (uint32_t)((((uint64_t)a.lanes[0]) >> 63u) | ((((uint64_t)a.lanes[1]) >> 63u) << 1u));
+}
+static inline zc_i64x2 zc_rt_i64x2_select(zc_u64x2 mask, zc_i64x2 a, zc_i64x2 b) {
+    zc_i64x2 r;
+    r.lanes[0] = ((mask.lanes[0] >> 63u) != 0u) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = ((mask.lanes[1] >> 63u) != 0u) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+
+static inline zc_u64x2 zc_rt_u64x2_splat(uint64_t x) {
+    zc_u64x2 r; r.lanes[0] = x; r.lanes[1] = x; return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_add(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.lanes[0] = a.lanes[0] + b.lanes[0]; r.lanes[1] = a.lanes[1] + b.lanes[1]; return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_sub(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.lanes[0] = a.lanes[0] - b.lanes[0]; r.lanes[1] = a.lanes[1] - b.lanes[1]; return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_mul(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.lanes[0] = a.lanes[0] * b.lanes[0]; r.lanes[1] = a.lanes[1] * b.lanes[1]; return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_and(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.lanes[0] = a.lanes[0] & b.lanes[0]; r.lanes[1] = a.lanes[1] & b.lanes[1]; return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_or(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.lanes[0] = a.lanes[0] | b.lanes[0]; r.lanes[1] = a.lanes[1] | b.lanes[1]; return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_xor(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r; r.lanes[0] = a.lanes[0] ^ b.lanes[0]; r.lanes[1] = a.lanes[1] ^ b.lanes[1]; return r;
+}
+static inline uint64_t zc_rt_u64x2_hsum(zc_u64x2 a) {
+    return a.lanes[0] + a.lanes[1];
+}
+static inline zc_u64x2 zc_rt_u64x2_min(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] < b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] < b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_max(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] > b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] > b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_cmpeq(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] == b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] == b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_cmplt(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] < b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] < b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline zc_u64x2 zc_rt_u64x2_cmpgt(zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] > b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] > b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline uint32_t zc_rt_u64x2_movemask(zc_u64x2 a) {
+    return (uint32_t)((a.lanes[0] >> 63u) | ((a.lanes[1] >> 63u) << 1u));
+}
+static inline zc_u64x2 zc_rt_u64x2_select(zc_u64x2 mask, zc_u64x2 a, zc_u64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = ((mask.lanes[0] >> 63u) != 0u) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = ((mask.lanes[1] >> 63u) != 0u) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+
+static inline zc_f64x2 zc_rt_f64x2_splat(double x) {
+    zc_f64x2 r; r.lanes[0] = x; r.lanes[1] = x; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_add(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.lanes[0] = a.lanes[0] + b.lanes[0]; r.lanes[1] = a.lanes[1] + b.lanes[1]; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sub(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.lanes[0] = a.lanes[0] - b.lanes[0]; r.lanes[1] = a.lanes[1] - b.lanes[1]; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_mul(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r; r.lanes[0] = a.lanes[0] * b.lanes[0]; r.lanes[1] = a.lanes[1] * b.lanes[1]; return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_fma(zc_f64x2 a, zc_f64x2 b, zc_f64x2 c) {
+    zc_f64x2 r;
+    r.lanes[0] = fma(a.lanes[0], b.lanes[0], c.lanes[0]);
+    r.lanes[1] = fma(a.lanes[1], b.lanes[1], c.lanes[1]);
+    return r;
+}
+static inline double zc_rt_f64x2_hsum(zc_f64x2 a) {
+    return a.lanes[0] + a.lanes[1];
+}
+static inline zc_f64x2 zc_rt_f64x2_min(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+    r.lanes[0] = (a.lanes[0] < b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] < b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_max(zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+    r.lanes[0] = (a.lanes[0] > b.lanes[0]) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = (a.lanes[1] > b.lanes[1]) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_abs(zc_f64x2 a) {
+    zc_f64x2 r; r.lanes[0] = fabs(a.lanes[0]); r.lanes[1] = fabs(a.lanes[1]); return r;
+}
+static inline zc_f64x2 zc_rt_f64x2_sqrt(zc_f64x2 a) {
+    zc_f64x2 r; r.lanes[0] = sqrt(a.lanes[0]); r.lanes[1] = sqrt(a.lanes[1]); return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpeq(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] == b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] == b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmplt(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] < b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] < b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline zc_u64x2 zc_rt_f64x2_cmpgt(zc_f64x2 a, zc_f64x2 b) {
+    zc_u64x2 r;
+    r.lanes[0] = (a.lanes[0] > b.lanes[0]) ? UINT64_MAX : 0u;
+    r.lanes[1] = (a.lanes[1] > b.lanes[1]) ? UINT64_MAX : 0u;
+    return r;
+}
+static inline uint32_t zc_rt_f64x2_movemask(zc_f64x2 a) {
+    uint64_t u0 = 0u, u1 = 0u;
+    memcpy(&u0, &a.lanes[0], 8u);
+    memcpy(&u1, &a.lanes[1], 8u);
+    return (uint32_t)((u0 >> 63u) | ((u1 >> 63u) << 1u));
+}
+static inline zc_f64x2 zc_rt_f64x2_select(zc_u64x2 mask, zc_f64x2 a, zc_f64x2 b) {
+    zc_f64x2 r;
+    r.lanes[0] = ((mask.lanes[0] >> 63u) != 0u) ? a.lanes[0] : b.lanes[0];
+    r.lanes[1] = ((mask.lanes[1] >> 63u) != 0u) ? a.lanes[1] : b.lanes[1];
+    return r;
+}
+
+#endif /* 128-bit expanded backends */
+
+_Static_assert(sizeof(zc_f64x2) == 16u, "zc_f64x2 must be 16 bytes");
+_Static_assert(sizeof(zc_i64x2) == 16u, "zc_i64x2 must be 16 bytes");
+_Static_assert(sizeof(zc_u64x2) == 16u, "zc_u64x2 must be 16 bytes");
+_Static_assert(sizeof(zc_i16x8) == 16u, "zc_i16x8 must be 16 bytes");
+
+/* 128-bit unaligned load/store for new types */
+static inline zc_f64x2 zc_rt_f64x2_load_u(const void *p) { zc_f64x2 r; memcpy(&r, p, 16u); return r; }
+static inline void     zc_rt_f64x2_store_u(void *p, zc_f64x2 v) { memcpy(p, &v, 16u); }
+static inline zc_i64x2 zc_rt_i64x2_load_u(const void *p) { zc_i64x2 r; memcpy(&r, p, 16u); return r; }
+static inline void     zc_rt_i64x2_store_u(void *p, zc_i64x2 v) { memcpy(p, &v, 16u); }
+static inline zc_u64x2 zc_rt_u64x2_load_u(const void *p) { zc_u64x2 r; memcpy(&r, p, 16u); return r; }
+static inline void     zc_rt_u64x2_store_u(void *p, zc_u64x2 v) { memcpy(p, &v, 16u); }
+static inline zc_i16x8 zc_rt_i16x8_load_u(const void *p) { zc_i16x8 r; memcpy(&r, p, 16u); return r; }
+static inline void     zc_rt_i16x8_store_u(void *p, zc_i16x8 v) { memcpy(p, &v, 16u); }
+
+/* 128-bit aligned load/store & non-temporal streaming store (all 8 types) */
+#define ZC_RT_DEF_SIMD128_ALIGNED_IO(TNAME, PFX) \
+    static inline TNAME zc_rt_##PFX##_load_aligned(const void *p) { \
+        TNAME r; memcpy(&r, ZC_RT_ASSUME_ALIGNED(p, 16), 16u); return r; \
+    } \
+    static inline void zc_rt_##PFX##_store_aligned(void *p, TNAME v) { \
+        memcpy(ZC_RT_ASSUME_ALIGNED(p, 16), &v, 16u); \
+    }
+
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_u8x16, u8x16)
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_i16x8, i16x8)
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_i32x4, i32x4)
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_u32x4, u32x4)
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_f32x4, f32x4)
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_i64x2, i64x2)
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_u64x2, u64x2)
+ZC_RT_DEF_SIMD128_ALIGNED_IO(zc_f64x2, f64x2)
+#undef ZC_RT_DEF_SIMD128_ALIGNED_IO
+
+#if defined(ZC_RT_SIMD_SSE)
+static inline void zc_rt_u8x16_stream_store(void *p, zc_u8x16 v) { _mm_stream_si128((__m128i *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+static inline void zc_rt_i16x8_stream_store(void *p, zc_i16x8 v) { _mm_stream_si128((__m128i *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+static inline void zc_rt_i32x4_stream_store(void *p, zc_i32x4 v) { _mm_stream_si128((__m128i *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+static inline void zc_rt_u32x4_stream_store(void *p, zc_u32x4 v) { _mm_stream_si128((__m128i *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+static inline void zc_rt_f32x4_stream_store(void *p, zc_f32x4 v) { _mm_stream_ps((float *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+static inline void zc_rt_i64x2_stream_store(void *p, zc_i64x2 v) { _mm_stream_si128((__m128i *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+static inline void zc_rt_u64x2_stream_store(void *p, zc_u64x2 v) { _mm_stream_si128((__m128i *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+static inline void zc_rt_f64x2_stream_store(void *p, zc_f64x2 v) { _mm_stream_pd((double *)ZC_RT_ASSUME_ALIGNED(p, 16), v.v); }
+#else
+static inline void zc_rt_u8x16_stream_store(void *p, zc_u8x16 v) { zc_rt_u8x16_store_aligned(p, v); }
+static inline void zc_rt_i16x8_stream_store(void *p, zc_i16x8 v) { zc_rt_i16x8_store_aligned(p, v); }
+static inline void zc_rt_i32x4_stream_store(void *p, zc_i32x4 v) { zc_rt_i32x4_store_aligned(p, v); }
+static inline void zc_rt_u32x4_stream_store(void *p, zc_u32x4 v) { zc_rt_u32x4_store_aligned(p, v); }
+static inline void zc_rt_f32x4_stream_store(void *p, zc_f32x4 v) { zc_rt_f32x4_store_aligned(p, v); }
+static inline void zc_rt_i64x2_stream_store(void *p, zc_i64x2 v) { zc_rt_i64x2_store_aligned(p, v); }
+static inline void zc_rt_u64x2_stream_store(void *p, zc_u64x2 v) { zc_rt_u64x2_store_aligned(p, v); }
+static inline void zc_rt_f64x2_stream_store(void *p, zc_f64x2 v) { zc_rt_f64x2_store_aligned(p, v); }
+#endif
+
+/* ----- 9C.2: 256-Bit Expanded Types, Predicates & Math ----- */
+
+#if defined(ZC_RT_SIMD256_AVX2)
+
+typedef struct { _Alignas(32) __m256d v; } zc_f64x4;
+typedef struct { _Alignas(32) __m256i v; } zc_i64x4;
+typedef struct { _Alignas(32) __m256i v; } zc_u64x4;
+typedef struct { _Alignas(32) __m256i v; } zc_i16x16;
+
+/* Expanded u8x32 / i32x8 / u32x8 / f32x8 predicates & math (AVX2) */
+static inline zc_u8x32 zc_rt_u8x32_min(zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.v = _mm256_min_epu8(a.v, b.v); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_max(zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.v = _mm256_max_epu8(a.v, b.v); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_cmpeq(zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.v = _mm256_cmpeq_epi8(a.v, b.v); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_cmpgt(zc_u8x32 a, zc_u8x32 b) {
+    __m256i bias = _mm256_set1_epi8((char)0x80);
+    zc_u8x32 r; r.v = _mm256_cmpgt_epi8(_mm256_xor_si256(a.v, bias), _mm256_xor_si256(b.v, bias)); return r;
+}
+static inline zc_u8x32 zc_rt_u8x32_cmplt(zc_u8x32 a, zc_u8x32 b) {
+    return zc_rt_u8x32_cmpgt(b, a);
+}
+static inline uint32_t zc_rt_u8x32_movemask(zc_u8x32 a) {
+    return (uint32_t)_mm256_movemask_epi8(a.v);
+}
+static inline zc_u8x32 zc_rt_u8x32_select(zc_u8x32 mask, zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r; r.v = _mm256_blendv_epi8(b.v, a.v, mask.v); return r;
+}
+
+static inline zc_i32x8 zc_rt_i32x8_min(zc_i32x8 a, zc_i32x8 b) {
+    zc_i32x8 r; r.v = _mm256_min_epi32(a.v, b.v); return r;
+}
+static inline zc_i32x8 zc_rt_i32x8_max(zc_i32x8 a, zc_i32x8 b) {
+    zc_i32x8 r; r.v = _mm256_max_epi32(a.v, b.v); return r;
+}
+static inline zc_i32x8 zc_rt_i32x8_abs(zc_i32x8 a) {
+    zc_i32x8 r; r.v = _mm256_abs_epi32(a.v); return r;
+}
+static inline zc_u32x8 zc_rt_i32x8_cmpeq(zc_i32x8 a, zc_i32x8 b) {
+    zc_u32x8 r; r.v = _mm256_cmpeq_epi32(a.v, b.v); return r;
+}
+static inline zc_u32x8 zc_rt_i32x8_cmpgt(zc_i32x8 a, zc_i32x8 b) {
+    zc_u32x8 r; r.v = _mm256_cmpgt_epi32(a.v, b.v); return r;
+}
+static inline zc_u32x8 zc_rt_i32x8_cmplt(zc_i32x8 a, zc_i32x8 b) {
+    zc_u32x8 r; r.v = _mm256_cmpgt_epi32(b.v, a.v); return r;
+}
+static inline uint32_t zc_rt_i32x8_movemask(zc_i32x8 a) {
+    return (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(a.v)) & 0xFFu;
+}
+static inline zc_i32x8 zc_rt_i32x8_select(zc_u32x8 mask, zc_i32x8 a, zc_i32x8 b) {
+    zc_i32x8 r;
+    r.v = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(b.v), _mm256_castsi256_ps(a.v), _mm256_castsi256_ps(mask.v)));
+    return r;
+}
+
+static inline zc_u32x8 zc_rt_u32x8_min(zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r; r.v = _mm256_min_epu32(a.v, b.v); return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_max(zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r; r.v = _mm256_max_epu32(a.v, b.v); return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_cmpeq(zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r; r.v = _mm256_cmpeq_epi32(a.v, b.v); return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_cmpgt(zc_u32x8 a, zc_u32x8 b) {
+    __m256i bias = _mm256_set1_epi32((int32_t)0x80000000u);
+    zc_u32x8 r; r.v = _mm256_cmpgt_epi32(_mm256_xor_si256(a.v, bias), _mm256_xor_si256(b.v, bias)); return r;
+}
+static inline zc_u32x8 zc_rt_u32x8_cmplt(zc_u32x8 a, zc_u32x8 b) {
+    return zc_rt_u32x8_cmpgt(b, a);
+}
+static inline uint32_t zc_rt_u32x8_movemask(zc_u32x8 a) {
+    return (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(a.v)) & 0xFFu;
+}
+static inline zc_u32x8 zc_rt_u32x8_select(zc_u32x8 mask, zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r;
+    r.v = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(b.v), _mm256_castsi256_ps(a.v), _mm256_castsi256_ps(mask.v)));
+    return r;
+}
+
+static inline zc_f32x8 zc_rt_f32x8_min(zc_f32x8 a, zc_f32x8 b) {
+    zc_f32x8 r; r.v = _mm256_min_ps(a.v, b.v); return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_max(zc_f32x8 a, zc_f32x8 b) {
+    zc_f32x8 r; r.v = _mm256_max_ps(a.v, b.v); return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_abs(zc_f32x8 a) {
+    zc_f32x8 r; r.v = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), a.v); return r;
+}
+static inline zc_f32x8 zc_rt_f32x8_sqrt(zc_f32x8 a) {
+    zc_f32x8 r; r.v = _mm256_sqrt_ps(a.v); return r;
+}
+static inline zc_u32x8 zc_rt_f32x8_cmpeq(zc_f32x8 a, zc_f32x8 b) {
+    zc_u32x8 r; r.v = _mm256_castps_si256(_mm256_cmp_ps(a.v, b.v, _CMP_EQ_OQ)); return r;
+}
+static inline zc_u32x8 zc_rt_f32x8_cmplt(zc_f32x8 a, zc_f32x8 b) {
+    zc_u32x8 r; r.v = _mm256_castps_si256(_mm256_cmp_ps(a.v, b.v, _CMP_LT_OQ)); return r;
+}
+static inline zc_u32x8 zc_rt_f32x8_cmpgt(zc_f32x8 a, zc_f32x8 b) {
+    zc_u32x8 r; r.v = _mm256_castps_si256(_mm256_cmp_ps(a.v, b.v, _CMP_GT_OQ)); return r;
+}
+static inline uint32_t zc_rt_f32x8_movemask(zc_f32x8 a) {
+    return (uint32_t)_mm256_movemask_ps(a.v) & 0xFFu;
+}
+static inline zc_f32x8 zc_rt_f32x8_select(zc_u32x8 mask, zc_f32x8 a, zc_f32x8 b) {
+    zc_f32x8 r; r.v = _mm256_blendv_ps(b.v, a.v, _mm256_castsi256_ps(mask.v)); return r;
+}
+
+/* i16x16 (AVX2) */
+static inline zc_i16x16 zc_rt_i16x16_splat(int16_t x) {
+    zc_i16x16 r; r.v = _mm256_set1_epi16(x); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_add(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_add_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_sub(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_sub_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_mul(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_mullo_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_and(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_and_si256(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_or(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_or_si256(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_xor(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_xor_si256(a.v, b.v); return r;
+}
+static inline int16_t zc_rt_i16x16_hsum(zc_i16x16 a) {
+    zc_i16x8 lo, hi;
+    lo.v = _mm256_castsi256_si128(a.v);
+    hi.v = _mm256_extracti128_si256(a.v, 1);
+    return zc_rt_i16x8_hsum(zc_rt_i16x8_add(lo, hi));
+}
+static inline zc_i16x16 zc_rt_i16x16_min(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_min_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_max(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_max_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_abs(zc_i16x16 a) {
+    zc_i16x16 r; r.v = _mm256_abs_epi16(a.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_cmpeq(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_cmpeq_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_cmpgt(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_cmpgt_epi16(a.v, b.v); return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_cmplt(zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r; r.v = _mm256_cmpgt_epi16(b.v, a.v); return r;
+}
+static inline uint32_t zc_rt_i16x16_movemask(zc_i16x16 a) {
+    __m128i lo = _mm_srai_epi16(_mm256_castsi256_si128(a.v), 15);
+    __m128i hi = _mm_srai_epi16(_mm256_extracti128_si256(a.v, 1), 15);
+    return (uint32_t)_mm_movemask_epi8(_mm_packs_epi16(lo, hi)) & 0xFFFFu;
+}
+static inline zc_i16x16 zc_rt_i16x16_select(zc_i16x16 mask, zc_i16x16 a, zc_i16x16 b) {
+    __m256i lm = _mm256_srai_epi16(mask.v, 15);
+    zc_i16x16 r; r.v = _mm256_blendv_epi8(b.v, a.v, lm); return r;
+}
+
+/* i64x4 & u64x4 (AVX2) */
+static inline __m256i zc_rt_avx2_mul_epi64(__m256i a, __m256i b) {
+    __m256i a_hi = _mm256_srli_epi64(a, 32);
+    __m256i b_hi = _mm256_srli_epi64(b, 32);
+    __m256i lo   = _mm256_mul_epu32(a, b);
+    __m256i mid  = _mm256_add_epi64(_mm256_mul_epu32(a, b_hi), _mm256_mul_epu32(a_hi, b));
+    return _mm256_add_epi64(lo, _mm256_slli_epi64(mid, 32));
+}
+static inline zc_i64x4 zc_rt_i64x4_splat(int64_t x) {
+    zc_i64x4 r; r.v = _mm256_set1_epi64x(x); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_add(zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r; r.v = _mm256_add_epi64(a.v, b.v); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_sub(zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r; r.v = _mm256_sub_epi64(a.v, b.v); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_mul(zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r; r.v = zc_rt_avx2_mul_epi64(a.v, b.v); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_and(zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r; r.v = _mm256_and_si256(a.v, b.v); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_or(zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r; r.v = _mm256_or_si256(a.v, b.v); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_xor(zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r; r.v = _mm256_xor_si256(a.v, b.v); return r;
+}
+static inline int64_t zc_rt_i64x4_hsum(zc_i64x4 a) {
+    zc_i64x2 lo, hi;
+    lo.v = _mm256_castsi256_si128(a.v);
+    hi.v = _mm256_extracti128_si256(a.v, 1);
+    return zc_rt_i64x2_hsum(zc_rt_i64x2_add(lo, hi));
+}
+static inline zc_u64x4 zc_rt_i64x4_cmpeq(zc_i64x4 a, zc_i64x4 b) {
+    zc_u64x4 r; r.v = _mm256_cmpeq_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_i64x4_cmpgt(zc_i64x4 a, zc_i64x4 b) {
+    zc_u64x4 r; r.v = _mm256_cmpgt_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_i64x4_cmplt(zc_i64x4 a, zc_i64x4 b) {
+    zc_u64x4 r; r.v = _mm256_cmpgt_epi64(b.v, a.v); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_min(zc_i64x4 a, zc_i64x4 b) {
+    __m256i m = _mm256_cmpgt_epi64(b.v, a.v);
+    zc_i64x4 r; r.v = _mm256_blendv_epi8(b.v, a.v, m); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_max(zc_i64x4 a, zc_i64x4 b) {
+    __m256i m = _mm256_cmpgt_epi64(a.v, b.v);
+    zc_i64x4 r; r.v = _mm256_blendv_epi8(b.v, a.v, m); return r;
+}
+static inline zc_i64x4 zc_rt_i64x4_abs(zc_i64x4 a) {
+    __m256i s = _mm256_cmpgt_epi64(_mm256_setzero_si256(), a.v);
+    zc_i64x4 r; r.v = _mm256_sub_epi64(_mm256_xor_si256(a.v, s), s); return r;
+}
+static inline uint32_t zc_rt_i64x4_movemask(zc_i64x4 a) {
+    return (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(a.v)) & 0xFu;
+}
+static inline zc_i64x4 zc_rt_i64x4_select(zc_u64x4 mask, zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r;
+    r.v = _mm256_castpd_si256(_mm256_blendv_pd(_mm256_castsi256_pd(b.v), _mm256_castsi256_pd(a.v), _mm256_castsi256_pd(mask.v)));
+    return r;
+}
+
+static inline zc_u64x4 zc_rt_u64x4_splat(uint64_t x) {
+    zc_u64x4 r; r.v = _mm256_set1_epi64x((int64_t)x); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_add(zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r; r.v = _mm256_add_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_sub(zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r; r.v = _mm256_sub_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_mul(zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r; r.v = zc_rt_avx2_mul_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_and(zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r; r.v = _mm256_and_si256(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_or(zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r; r.v = _mm256_or_si256(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_xor(zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r; r.v = _mm256_xor_si256(a.v, b.v); return r;
+}
+static inline uint64_t zc_rt_u64x4_hsum(zc_u64x4 a) {
+    zc_u64x2 lo, hi;
+    lo.v = _mm256_castsi256_si128(a.v);
+    hi.v = _mm256_extracti128_si256(a.v, 1);
+    return zc_rt_u64x2_hsum(zc_rt_u64x2_add(lo, hi));
+}
+static inline zc_u64x4 zc_rt_u64x4_cmpeq(zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r; r.v = _mm256_cmpeq_epi64(a.v, b.v); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_cmpgt(zc_u64x4 a, zc_u64x4 b) {
+    __m256i bias = _mm256_set1_epi64x((int64_t)UINT64_C(0x8000000000000000));
+    zc_u64x4 r; r.v = _mm256_cmpgt_epi64(_mm256_xor_si256(a.v, bias), _mm256_xor_si256(b.v, bias)); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_cmplt(zc_u64x4 a, zc_u64x4 b) {
+    return zc_rt_u64x4_cmpgt(b, a);
+}
+static inline zc_u64x4 zc_rt_u64x4_min(zc_u64x4 a, zc_u64x4 b) {
+    __m256i m = zc_rt_u64x4_cmplt(a, b).v;
+    zc_u64x4 r; r.v = _mm256_blendv_epi8(b.v, a.v, m); return r;
+}
+static inline zc_u64x4 zc_rt_u64x4_max(zc_u64x4 a, zc_u64x4 b) {
+    __m256i m = zc_rt_u64x4_cmpgt(a, b).v;
+    zc_u64x4 r; r.v = _mm256_blendv_epi8(b.v, a.v, m); return r;
+}
+static inline uint32_t zc_rt_u64x4_movemask(zc_u64x4 a) {
+    return (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(a.v)) & 0xFu;
+}
+static inline zc_u64x4 zc_rt_u64x4_select(zc_u64x4 mask, zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r;
+    r.v = _mm256_castpd_si256(_mm256_blendv_pd(_mm256_castsi256_pd(b.v), _mm256_castsi256_pd(a.v), _mm256_castsi256_pd(mask.v)));
+    return r;
+}
+
+/* f64x4 (AVX2) */
+static inline zc_f64x4 zc_rt_f64x4_splat(double x) {
+    zc_f64x4 r; r.v = _mm256_set1_pd(x); return r;
+}
+static inline zc_f64x4 zc_rt_f64x4_add(zc_f64x4 a, zc_f64x4 b) {
+    zc_f64x4 r; r.v = _mm256_add_pd(a.v, b.v); return r;
+}
+static inline zc_f64x4 zc_rt_f64x4_sub(zc_f64x4 a, zc_f64x4 b) {
+    zc_f64x4 r; r.v = _mm256_sub_pd(a.v, b.v); return r;
+}
+static inline zc_f64x4 zc_rt_f64x4_mul(zc_f64x4 a, zc_f64x4 b) {
+    zc_f64x4 r; r.v = _mm256_mul_pd(a.v, b.v); return r;
+}
+static inline zc_f64x4 zc_rt_f64x4_fma(zc_f64x4 a, zc_f64x4 b, zc_f64x4 c) {
+    zc_f64x4 r;
+#if defined(__FMA__)
+    r.v = _mm256_fmadd_pd(a.v, b.v, c.v);
+#else
+    r.v = _mm256_add_pd(_mm256_mul_pd(a.v, b.v), c.v);
+#endif
+    return r;
+}
+static inline double zc_rt_f64x4_hsum(zc_f64x4 a) {
+    __m128d lo = _mm256_castpd256_pd128(a.v);
+    __m128d hi = _mm256_extractf128_pd(a.v, 1);
+    __m128d s0 = _mm_add_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_add_sd(s0, _mm_unpackhi_pd(s0, s0)));
+}
+static inline zc_f64x4 zc_rt_f64x4_min(zc_f64x4 a, zc_f64x4 b) {
+    zc_f64x4 r; r.v = _mm256_min_pd(a.v, b.v); return r;
+}
+static inline zc_f64x4 zc_rt_f64x4_max(zc_f64x4 a, zc_f64x4 b) {
+    zc_f64x4 r; r.v = _mm256_max_pd(a.v, b.v); return r;
+}
+static inline zc_f64x4 zc_rt_f64x4_abs(zc_f64x4 a) {
+    zc_f64x4 r; r.v = _mm256_andnot_pd(_mm256_set1_pd(-0.0), a.v); return r;
+}
+static inline zc_f64x4 zc_rt_f64x4_sqrt(zc_f64x4 a) {
+    zc_f64x4 r; r.v = _mm256_sqrt_pd(a.v); return r;
+}
+static inline zc_u64x4 zc_rt_f64x4_cmpeq(zc_f64x4 a, zc_f64x4 b) {
+    zc_u64x4 r; r.v = _mm256_castpd_si256(_mm256_cmp_pd(a.v, b.v, _CMP_EQ_OQ)); return r;
+}
+static inline zc_u64x4 zc_rt_f64x4_cmplt(zc_f64x4 a, zc_f64x4 b) {
+    zc_u64x4 r; r.v = _mm256_castpd_si256(_mm256_cmp_pd(a.v, b.v, _CMP_LT_OQ)); return r;
+}
+static inline zc_u64x4 zc_rt_f64x4_cmpgt(zc_f64x4 a, zc_f64x4 b) {
+    zc_u64x4 r; r.v = _mm256_castpd_si256(_mm256_cmp_pd(a.v, b.v, _CMP_GT_OQ)); return r;
+}
+static inline uint32_t zc_rt_f64x4_movemask(zc_f64x4 a) {
+    return (uint32_t)_mm256_movemask_pd(a.v) & 0xFu;
+}
+static inline zc_f64x4 zc_rt_f64x4_select(zc_u64x4 mask, zc_f64x4 a, zc_f64x4 b) {
+    zc_f64x4 r; r.v = _mm256_blendv_pd(b.v, a.v, _mm256_castsi256_pd(mask.v)); return r;
+}
+
+#elif defined(ZC_RT_SIMD256_NEON) || defined(ZC_RT_SIMD256_SSE) /* Dual-128-bit NEON / SSE */
+
+typedef struct { _Alignas(32) zc_f64x2 lo; zc_f64x2 hi; } zc_f64x4;
+typedef struct { _Alignas(32) zc_i64x2 lo; zc_i64x2 hi; } zc_i64x4;
+typedef struct { _Alignas(32) zc_u64x2 lo; zc_u64x2 hi; } zc_u64x4;
+typedef struct { _Alignas(32) zc_i16x8 lo; zc_i16x8 hi; } zc_i16x16;
+
+#if defined(ZC_RT_SIMD256_NEON)
+#  define ZC_RT_LO128(T128, x) ((T128){ (x).lo })
+#  define ZC_RT_HI128(T128, x) ((T128){ (x).hi })
+#  define ZC_RT_PACK256(T256, a128, b128) ((T256){ (a128).v, (b128).v })
+#else
+#  define ZC_RT_LO128(T128, x) ((x).lo)
+#  define ZC_RT_HI128(T128, x) ((x).hi)
+#  define ZC_RT_PACK256(T256, a128, b128) ((T256){ (a128), (b128) })
+#endif
+
+/* Expanded u8x32 / i32x8 / u32x8 / f32x8 predicates & math (Dual-128) */
+static inline zc_u8x32 zc_rt_u8x32_min(zc_u8x32 a, zc_u8x32 b) {
+    return ZC_RT_PACK256(zc_u8x32, zc_rt_u8x16_min(ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
+                                   zc_rt_u8x16_min(ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
+}
+static inline zc_u8x32 zc_rt_u8x32_max(zc_u8x32 a, zc_u8x32 b) {
+    return ZC_RT_PACK256(zc_u8x32, zc_rt_u8x16_max(ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
+                                   zc_rt_u8x16_max(ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
+}
+static inline zc_u8x32 zc_rt_u8x32_cmpeq(zc_u8x32 a, zc_u8x32 b) {
+    return ZC_RT_PACK256(zc_u8x32, zc_rt_u8x16_cmpeq(ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
+                                   zc_rt_u8x16_cmpeq(ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
+}
+static inline zc_u8x32 zc_rt_u8x32_cmplt(zc_u8x32 a, zc_u8x32 b) {
+    return ZC_RT_PACK256(zc_u8x32, zc_rt_u8x16_cmplt(ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
+                                   zc_rt_u8x16_cmplt(ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
+}
+static inline zc_u8x32 zc_rt_u8x32_cmpgt(zc_u8x32 a, zc_u8x32 b) {
+    return ZC_RT_PACK256(zc_u8x32, zc_rt_u8x16_cmpgt(ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
+                                   zc_rt_u8x16_cmpgt(ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
+}
+static inline uint32_t zc_rt_u8x32_movemask(zc_u8x32 a) {
+    return zc_rt_u8x16_movemask(ZC_RT_LO128(zc_u8x16, a)) |
+           (zc_rt_u8x16_movemask(ZC_RT_HI128(zc_u8x16, a)) << 16u);
+}
+static inline zc_u8x32 zc_rt_u8x32_select(zc_u8x32 mask, zc_u8x32 a, zc_u8x32 b) {
+    return ZC_RT_PACK256(zc_u8x32,
+                         zc_rt_u8x16_select(ZC_RT_LO128(zc_u8x16, mask), ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
+                         zc_rt_u8x16_select(ZC_RT_HI128(zc_u8x16, mask), ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
+}
+
+static inline zc_i32x8 zc_rt_i32x8_min(zc_i32x8 a, zc_i32x8 b) {
+    return ZC_RT_PACK256(zc_i32x8, zc_rt_i32x4_min(ZC_RT_LO128(zc_i32x4, a), ZC_RT_LO128(zc_i32x4, b)),
+                                   zc_rt_i32x4_min(ZC_RT_HI128(zc_i32x4, a), ZC_RT_HI128(zc_i32x4, b)));
+}
+static inline zc_i32x8 zc_rt_i32x8_max(zc_i32x8 a, zc_i32x8 b) {
+    return ZC_RT_PACK256(zc_i32x8, zc_rt_i32x4_max(ZC_RT_LO128(zc_i32x4, a), ZC_RT_LO128(zc_i32x4, b)),
+                                   zc_rt_i32x4_max(ZC_RT_HI128(zc_i32x4, a), ZC_RT_HI128(zc_i32x4, b)));
+}
+static inline zc_i32x8 zc_rt_i32x8_abs(zc_i32x8 a) {
+    return ZC_RT_PACK256(zc_i32x8, zc_rt_i32x4_abs(ZC_RT_LO128(zc_i32x4, a)),
+                                   zc_rt_i32x4_abs(ZC_RT_HI128(zc_i32x4, a)));
+}
+static inline zc_u32x8 zc_rt_i32x8_cmpeq(zc_i32x8 a, zc_i32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_i32x4_cmpeq(ZC_RT_LO128(zc_i32x4, a), ZC_RT_LO128(zc_i32x4, b)),
+                                   zc_rt_i32x4_cmpeq(ZC_RT_HI128(zc_i32x4, a), ZC_RT_HI128(zc_i32x4, b)));
+}
+static inline zc_u32x8 zc_rt_i32x8_cmplt(zc_i32x8 a, zc_i32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_i32x4_cmplt(ZC_RT_LO128(zc_i32x4, a), ZC_RT_LO128(zc_i32x4, b)),
+                                   zc_rt_i32x4_cmplt(ZC_RT_HI128(zc_i32x4, a), ZC_RT_HI128(zc_i32x4, b)));
+}
+static inline zc_u32x8 zc_rt_i32x8_cmpgt(zc_i32x8 a, zc_i32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_i32x4_cmpgt(ZC_RT_LO128(zc_i32x4, a), ZC_RT_LO128(zc_i32x4, b)),
+                                   zc_rt_i32x4_cmpgt(ZC_RT_HI128(zc_i32x4, a), ZC_RT_HI128(zc_i32x4, b)));
+}
+static inline uint32_t zc_rt_i32x8_movemask(zc_i32x8 a) {
+    return zc_rt_i32x4_movemask(ZC_RT_LO128(zc_i32x4, a)) |
+           (zc_rt_i32x4_movemask(ZC_RT_HI128(zc_i32x4, a)) << 4u);
+}
+static inline zc_i32x8 zc_rt_i32x8_select(zc_u32x8 mask, zc_i32x8 a, zc_i32x8 b) {
+    return ZC_RT_PACK256(zc_i32x8,
+                         zc_rt_i32x4_select(ZC_RT_LO128(zc_u32x4, mask), ZC_RT_LO128(zc_i32x4, a), ZC_RT_LO128(zc_i32x4, b)),
+                         zc_rt_i32x4_select(ZC_RT_HI128(zc_u32x4, mask), ZC_RT_HI128(zc_i32x4, a), ZC_RT_HI128(zc_i32x4, b)));
+}
+
+static inline zc_u32x8 zc_rt_u32x8_min(zc_u32x8 a, zc_u32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_u32x4_min(ZC_RT_LO128(zc_u32x4, a), ZC_RT_LO128(zc_u32x4, b)),
+                                   zc_rt_u32x4_min(ZC_RT_HI128(zc_u32x4, a), ZC_RT_HI128(zc_u32x4, b)));
+}
+static inline zc_u32x8 zc_rt_u32x8_max(zc_u32x8 a, zc_u32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_u32x4_max(ZC_RT_LO128(zc_u32x4, a), ZC_RT_LO128(zc_u32x4, b)),
+                                   zc_rt_u32x4_max(ZC_RT_HI128(zc_u32x4, a), ZC_RT_HI128(zc_u32x4, b)));
+}
+static inline zc_u32x8 zc_rt_u32x8_cmpeq(zc_u32x8 a, zc_u32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_u32x4_cmpeq(ZC_RT_LO128(zc_u32x4, a), ZC_RT_LO128(zc_u32x4, b)),
+                                   zc_rt_u32x4_cmpeq(ZC_RT_HI128(zc_u32x4, a), ZC_RT_HI128(zc_u32x4, b)));
+}
+static inline zc_u32x8 zc_rt_u32x8_cmplt(zc_u32x8 a, zc_u32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_u32x4_cmplt(ZC_RT_LO128(zc_u32x4, a), ZC_RT_LO128(zc_u32x4, b)),
+                                   zc_rt_u32x4_cmplt(ZC_RT_HI128(zc_u32x4, a), ZC_RT_HI128(zc_u32x4, b)));
+}
+static inline zc_u32x8 zc_rt_u32x8_cmpgt(zc_u32x8 a, zc_u32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_u32x4_cmpgt(ZC_RT_LO128(zc_u32x4, a), ZC_RT_LO128(zc_u32x4, b)),
+                                   zc_rt_u32x4_cmpgt(ZC_RT_HI128(zc_u32x4, a), ZC_RT_HI128(zc_u32x4, b)));
+}
+static inline uint32_t zc_rt_u32x8_movemask(zc_u32x8 a) {
+    return zc_rt_u32x4_movemask(ZC_RT_LO128(zc_u32x4, a)) |
+           (zc_rt_u32x4_movemask(ZC_RT_HI128(zc_u32x4, a)) << 4u);
+}
+static inline zc_u32x8 zc_rt_u32x8_select(zc_u32x8 mask, zc_u32x8 a, zc_u32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8,
+                         zc_rt_u32x4_select(ZC_RT_LO128(zc_u32x4, mask), ZC_RT_LO128(zc_u32x4, a), ZC_RT_LO128(zc_u32x4, b)),
+                         zc_rt_u32x4_select(ZC_RT_HI128(zc_u32x4, mask), ZC_RT_HI128(zc_u32x4, a), ZC_RT_HI128(zc_u32x4, b)));
+}
+
+static inline zc_f32x8 zc_rt_f32x8_min(zc_f32x8 a, zc_f32x8 b) {
+    return ZC_RT_PACK256(zc_f32x8, zc_rt_f32x4_min(ZC_RT_LO128(zc_f32x4, a), ZC_RT_LO128(zc_f32x4, b)),
+                                   zc_rt_f32x4_min(ZC_RT_HI128(zc_f32x4, a), ZC_RT_HI128(zc_f32x4, b)));
+}
+static inline zc_f32x8 zc_rt_f32x8_max(zc_f32x8 a, zc_f32x8 b) {
+    return ZC_RT_PACK256(zc_f32x8, zc_rt_f32x4_max(ZC_RT_LO128(zc_f32x4, a), ZC_RT_LO128(zc_f32x4, b)),
+                                   zc_rt_f32x4_max(ZC_RT_HI128(zc_f32x4, a), ZC_RT_HI128(zc_f32x4, b)));
+}
+static inline zc_f32x8 zc_rt_f32x8_abs(zc_f32x8 a) {
+    return ZC_RT_PACK256(zc_f32x8, zc_rt_f32x4_abs(ZC_RT_LO128(zc_f32x4, a)),
+                                   zc_rt_f32x4_abs(ZC_RT_HI128(zc_f32x4, a)));
+}
+static inline zc_f32x8 zc_rt_f32x8_sqrt(zc_f32x8 a) {
+    return ZC_RT_PACK256(zc_f32x8, zc_rt_f32x4_sqrt(ZC_RT_LO128(zc_f32x4, a)),
+                                   zc_rt_f32x4_sqrt(ZC_RT_HI128(zc_f32x4, a)));
+}
+static inline zc_u32x8 zc_rt_f32x8_cmpeq(zc_f32x8 a, zc_f32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_f32x4_cmpeq(ZC_RT_LO128(zc_f32x4, a), ZC_RT_LO128(zc_f32x4, b)),
+                                   zc_rt_f32x4_cmpeq(ZC_RT_HI128(zc_f32x4, a), ZC_RT_HI128(zc_f32x4, b)));
+}
+static inline zc_u32x8 zc_rt_f32x8_cmplt(zc_f32x8 a, zc_f32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_f32x4_cmplt(ZC_RT_LO128(zc_f32x4, a), ZC_RT_LO128(zc_f32x4, b)),
+                                   zc_rt_f32x4_cmplt(ZC_RT_HI128(zc_f32x4, a), ZC_RT_HI128(zc_f32x4, b)));
+}
+static inline zc_u32x8 zc_rt_f32x8_cmpgt(zc_f32x8 a, zc_f32x8 b) {
+    return ZC_RT_PACK256(zc_u32x8, zc_rt_f32x4_cmpgt(ZC_RT_LO128(zc_f32x4, a), ZC_RT_LO128(zc_f32x4, b)),
+                                   zc_rt_f32x4_cmpgt(ZC_RT_HI128(zc_f32x4, a), ZC_RT_HI128(zc_f32x4, b)));
+}
+static inline uint32_t zc_rt_f32x8_movemask(zc_f32x8 a) {
+    return zc_rt_f32x4_movemask(ZC_RT_LO128(zc_f32x4, a)) |
+           (zc_rt_f32x4_movemask(ZC_RT_HI128(zc_f32x4, a)) << 4u);
+}
+static inline zc_f32x8 zc_rt_f32x8_select(zc_u32x8 mask, zc_f32x8 a, zc_f32x8 b) {
+    return ZC_RT_PACK256(zc_f32x8,
+                         zc_rt_f32x4_select(ZC_RT_LO128(zc_u32x4, mask), ZC_RT_LO128(zc_f32x4, a), ZC_RT_LO128(zc_f32x4, b)),
+                         zc_rt_f32x4_select(ZC_RT_HI128(zc_u32x4, mask), ZC_RT_HI128(zc_f32x4, a), ZC_RT_HI128(zc_f32x4, b)));
+}
+
+#undef ZC_RT_LO128
+#undef ZC_RT_HI128
+#undef ZC_RT_PACK256
+
+/* i16x16 (Dual-128) */
+static inline zc_i16x16 zc_rt_i16x16_splat(int16_t x) { zc_i16x16 r; r.lo = zc_rt_i16x8_splat(x); r.hi = r.lo; return r; }
+static inline zc_i16x16 zc_rt_i16x16_add(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_add(a.lo, b.lo); r.hi = zc_rt_i16x8_add(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_sub(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_sub(a.lo, b.lo); r.hi = zc_rt_i16x8_sub(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_mul(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_mul(a.lo, b.lo); r.hi = zc_rt_i16x8_mul(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_and(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_and(a.lo, b.lo); r.hi = zc_rt_i16x8_and(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_or(zc_i16x16 a, zc_i16x16 b)  { zc_i16x16 r; r.lo = zc_rt_i16x8_or(a.lo, b.lo);  r.hi = zc_rt_i16x8_or(a.hi, b.hi);  return r; }
+static inline zc_i16x16 zc_rt_i16x16_xor(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_xor(a.lo, b.lo); r.hi = zc_rt_i16x8_xor(a.hi, b.hi); return r; }
+static inline int16_t   zc_rt_i16x16_hsum(zc_i16x16 a) { return zc_rt_i16x8_hsum(zc_rt_i16x8_add(a.lo, a.hi)); }
+static inline zc_i16x16 zc_rt_i16x16_min(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_min(a.lo, b.lo); r.hi = zc_rt_i16x8_min(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_max(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_max(a.lo, b.lo); r.hi = zc_rt_i16x8_max(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_abs(zc_i16x16 a) { zc_i16x16 r; r.lo = zc_rt_i16x8_abs(a.lo); r.hi = zc_rt_i16x8_abs(a.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_cmpeq(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_cmpeq(a.lo, b.lo); r.hi = zc_rt_i16x8_cmpeq(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_cmplt(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_cmplt(a.lo, b.lo); r.hi = zc_rt_i16x8_cmplt(a.hi, b.hi); return r; }
+static inline zc_i16x16 zc_rt_i16x16_cmpgt(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_cmpgt(a.lo, b.lo); r.hi = zc_rt_i16x8_cmpgt(a.hi, b.hi); return r; }
+static inline uint32_t  zc_rt_i16x16_movemask(zc_i16x16 a) { return zc_rt_i16x8_movemask(a.lo) | (zc_rt_i16x8_movemask(a.hi) << 8u); }
+static inline zc_i16x16 zc_rt_i16x16_select(zc_i16x16 mask, zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; r.lo = zc_rt_i16x8_select(mask.lo, a.lo, b.lo); r.hi = zc_rt_i16x8_select(mask.hi, a.hi, b.hi); return r; }
+
+/* i64x4 (Dual-128) */
+static inline zc_i64x4 zc_rt_i64x4_splat(int64_t x) { zc_i64x4 r; r.lo = zc_rt_i64x2_splat(x); r.hi = r.lo; return r; }
+static inline zc_i64x4 zc_rt_i64x4_add(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_add(a.lo, b.lo); r.hi = zc_rt_i64x2_add(a.hi, b.hi); return r; }
+static inline zc_i64x4 zc_rt_i64x4_sub(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_sub(a.lo, b.lo); r.hi = zc_rt_i64x2_sub(a.hi, b.hi); return r; }
+static inline zc_i64x4 zc_rt_i64x4_mul(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_mul(a.lo, b.lo); r.hi = zc_rt_i64x2_mul(a.hi, b.hi); return r; }
+static inline zc_i64x4 zc_rt_i64x4_and(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_and(a.lo, b.lo); r.hi = zc_rt_i64x2_and(a.hi, b.hi); return r; }
+static inline zc_i64x4 zc_rt_i64x4_or(zc_i64x4 a, zc_i64x4 b)  { zc_i64x4 r; r.lo = zc_rt_i64x2_or(a.lo, b.lo);  r.hi = zc_rt_i64x2_or(a.hi, b.hi);  return r; }
+static inline zc_i64x4 zc_rt_i64x4_xor(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_xor(a.lo, b.lo); r.hi = zc_rt_i64x2_xor(a.hi, b.hi); return r; }
+static inline int64_t  zc_rt_i64x4_hsum(zc_i64x4 a) { return zc_rt_i64x2_hsum(zc_rt_i64x2_add(a.lo, a.hi)); }
+static inline zc_i64x4 zc_rt_i64x4_min(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_min(a.lo, b.lo); r.hi = zc_rt_i64x2_min(a.hi, b.hi); return r; }
+static inline zc_i64x4 zc_rt_i64x4_max(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_max(a.lo, b.lo); r.hi = zc_rt_i64x2_max(a.hi, b.hi); return r; }
+static inline zc_i64x4 zc_rt_i64x4_abs(zc_i64x4 a) { zc_i64x4 r; r.lo = zc_rt_i64x2_abs(a.lo); r.hi = zc_rt_i64x2_abs(a.hi); return r; }
+static inline zc_u64x4 zc_rt_i64x4_cmpeq(zc_i64x4 a, zc_i64x4 b) { zc_u64x4 r; r.lo = zc_rt_i64x2_cmpeq(a.lo, b.lo); r.hi = zc_rt_i64x2_cmpeq(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_i64x4_cmplt(zc_i64x4 a, zc_i64x4 b) { zc_u64x4 r; r.lo = zc_rt_i64x2_cmplt(a.lo, b.lo); r.hi = zc_rt_i64x2_cmplt(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_i64x4_cmpgt(zc_i64x4 a, zc_i64x4 b) { zc_u64x4 r; r.lo = zc_rt_i64x2_cmpgt(a.lo, b.lo); r.hi = zc_rt_i64x2_cmpgt(a.hi, b.hi); return r; }
+static inline uint32_t zc_rt_i64x4_movemask(zc_i64x4 a) { return zc_rt_i64x2_movemask(a.lo) | (zc_rt_i64x2_movemask(a.hi) << 2u); }
+static inline zc_i64x4 zc_rt_i64x4_select(zc_u64x4 mask, zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; r.lo = zc_rt_i64x2_select(mask.lo, a.lo, b.lo); r.hi = zc_rt_i64x2_select(mask.hi, a.hi, b.hi); return r; }
+
+/* u64x4 (Dual-128) */
+static inline zc_u64x4 zc_rt_u64x4_splat(uint64_t x) { zc_u64x4 r; r.lo = zc_rt_u64x2_splat(x); r.hi = r.lo; return r; }
+static inline zc_u64x4 zc_rt_u64x4_add(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_add(a.lo, b.lo); r.hi = zc_rt_u64x2_add(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_sub(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_sub(a.lo, b.lo); r.hi = zc_rt_u64x2_sub(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_mul(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_mul(a.lo, b.lo); r.hi = zc_rt_u64x2_mul(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_and(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_and(a.lo, b.lo); r.hi = zc_rt_u64x2_and(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_or(zc_u64x4 a, zc_u64x4 b)  { zc_u64x4 r; r.lo = zc_rt_u64x2_or(a.lo, b.lo);  r.hi = zc_rt_u64x2_or(a.hi, b.hi);  return r; }
+static inline zc_u64x4 zc_rt_u64x4_xor(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_xor(a.lo, b.lo); r.hi = zc_rt_u64x2_xor(a.hi, b.hi); return r; }
+static inline uint64_t zc_rt_u64x4_hsum(zc_u64x4 a) { return zc_rt_u64x2_hsum(zc_rt_u64x2_add(a.lo, a.hi)); }
+static inline zc_u64x4 zc_rt_u64x4_min(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_min(a.lo, b.lo); r.hi = zc_rt_u64x2_min(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_max(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_max(a.lo, b.lo); r.hi = zc_rt_u64x2_max(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_cmpeq(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_cmpeq(a.lo, b.lo); r.hi = zc_rt_u64x2_cmpeq(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_cmplt(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_cmplt(a.lo, b.lo); r.hi = zc_rt_u64x2_cmplt(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_u64x4_cmpgt(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_cmpgt(a.lo, b.lo); r.hi = zc_rt_u64x2_cmpgt(a.hi, b.hi); return r; }
+static inline uint32_t zc_rt_u64x4_movemask(zc_u64x4 a) { return zc_rt_u64x2_movemask(a.lo) | (zc_rt_u64x2_movemask(a.hi) << 2u); }
+static inline zc_u64x4 zc_rt_u64x4_select(zc_u64x4 mask, zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; r.lo = zc_rt_u64x2_select(mask.lo, a.lo, b.lo); r.hi = zc_rt_u64x2_select(mask.hi, a.hi, b.hi); return r; }
+
+/* f64x4 (Dual-128) */
+static inline zc_f64x4 zc_rt_f64x4_splat(double x) { zc_f64x4 r; r.lo = zc_rt_f64x2_splat(x); r.hi = r.lo; return r; }
+static inline zc_f64x4 zc_rt_f64x4_add(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; r.lo = zc_rt_f64x2_add(a.lo, b.lo); r.hi = zc_rt_f64x2_add(a.hi, b.hi); return r; }
+static inline zc_f64x4 zc_rt_f64x4_sub(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; r.lo = zc_rt_f64x2_sub(a.lo, b.lo); r.hi = zc_rt_f64x2_sub(a.hi, b.hi); return r; }
+static inline zc_f64x4 zc_rt_f64x4_mul(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; r.lo = zc_rt_f64x2_mul(a.lo, b.lo); r.hi = zc_rt_f64x2_mul(a.hi, b.hi); return r; }
+static inline zc_f64x4 zc_rt_f64x4_fma(zc_f64x4 a, zc_f64x4 b, zc_f64x4 c) { zc_f64x4 r; r.lo = zc_rt_f64x2_fma(a.lo, b.lo, c.lo); r.hi = zc_rt_f64x2_fma(a.hi, b.hi, c.hi); return r; }
+static inline double   zc_rt_f64x4_hsum(zc_f64x4 a) { return zc_rt_f64x2_hsum(zc_rt_f64x2_add(a.lo, a.hi)); }
+static inline zc_f64x4 zc_rt_f64x4_min(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; r.lo = zc_rt_f64x2_min(a.lo, b.lo); r.hi = zc_rt_f64x2_min(a.hi, b.hi); return r; }
+static inline zc_f64x4 zc_rt_f64x4_max(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; r.lo = zc_rt_f64x2_max(a.lo, b.lo); r.hi = zc_rt_f64x2_max(a.hi, b.hi); return r; }
+static inline zc_f64x4 zc_rt_f64x4_abs(zc_f64x4 a) { zc_f64x4 r; r.lo = zc_rt_f64x2_abs(a.lo); r.hi = zc_rt_f64x2_abs(a.hi); return r; }
+static inline zc_f64x4 zc_rt_f64x4_sqrt(zc_f64x4 a) { zc_f64x4 r; r.lo = zc_rt_f64x2_sqrt(a.lo); r.hi = zc_rt_f64x2_sqrt(a.hi); return r; }
+static inline zc_u64x4 zc_rt_f64x4_cmpeq(zc_f64x4 a, zc_f64x4 b) { zc_u64x4 r; r.lo = zc_rt_f64x2_cmpeq(a.lo, b.lo); r.hi = zc_rt_f64x2_cmpeq(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_f64x4_cmplt(zc_f64x4 a, zc_f64x4 b) { zc_u64x4 r; r.lo = zc_rt_f64x2_cmplt(a.lo, b.lo); r.hi = zc_rt_f64x2_cmplt(a.hi, b.hi); return r; }
+static inline zc_u64x4 zc_rt_f64x4_cmpgt(zc_f64x4 a, zc_f64x4 b) { zc_u64x4 r; r.lo = zc_rt_f64x2_cmpgt(a.lo, b.lo); r.hi = zc_rt_f64x2_cmpgt(a.hi, b.hi); return r; }
+static inline uint32_t zc_rt_f64x4_movemask(zc_f64x4 a) { return zc_rt_f64x2_movemask(a.lo) | (zc_rt_f64x2_movemask(a.hi) << 2u); }
+static inline zc_f64x4 zc_rt_f64x4_select(zc_u64x4 mask, zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; r.lo = zc_rt_f64x2_select(mask.lo, a.lo, b.lo); r.hi = zc_rt_f64x2_select(mask.hi, a.hi, b.hi); return r; }
+
+#else /* 100% Portable ISO C11 256-Bit Scalar Fallback */
+
+typedef struct { _Alignas(32) double   lanes[4];  } zc_f64x4;
+typedef struct { _Alignas(32) int64_t  lanes[4];  } zc_i64x4;
+typedef struct { _Alignas(32) uint64_t lanes[4];  } zc_u64x4;
+typedef struct { _Alignas(32) int16_t  lanes[16]; } zc_i16x16;
+
+/* Expanded u8x32 / i32x8 / u32x8 / f32x8 predicates & math (Scalar) */
+static inline zc_u8x32 zc_rt_u8x32_min(zc_u8x32 a, zc_u8x32 b) { zc_u8x32 r; for (unsigned k = 0u; k < 32u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_u8x32 zc_rt_u8x32_max(zc_u8x32 a, zc_u8x32 b) { zc_u8x32 r; for (unsigned k = 0u; k < 32u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_u8x32 zc_rt_u8x32_cmpeq(zc_u8x32 a, zc_u8x32 b) { zc_u8x32 r; for (unsigned k = 0u; k < 32u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? 0xFFu : 0u; return r; }
+static inline zc_u8x32 zc_rt_u8x32_cmplt(zc_u8x32 a, zc_u8x32 b) { zc_u8x32 r; for (unsigned k = 0u; k < 32u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? 0xFFu : 0u; return r; }
+static inline zc_u8x32 zc_rt_u8x32_cmpgt(zc_u8x32 a, zc_u8x32 b) { zc_u8x32 r; for (unsigned k = 0u; k < 32u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? 0xFFu : 0u; return r; }
+static inline uint32_t zc_rt_u8x32_movemask(zc_u8x32 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 32u; ++k) m |= ((uint32_t)(a.lanes[k] >> 7u)) << k;
+    return m;
+}
+static inline zc_u8x32 zc_rt_u8x32_select(zc_u8x32 mask, zc_u8x32 a, zc_u8x32 b) {
+    zc_u8x32 r;
+    for (unsigned k = 0u; k < 32u; ++k) r.lanes[k] = ((mask.lanes[k] >> 7u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+static inline zc_i32x8 zc_rt_i32x8_min(zc_i32x8 a, zc_i32x8 b) { zc_i32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_i32x8 zc_rt_i32x8_max(zc_i32x8 a, zc_i32x8 b) { zc_i32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_i32x8 zc_rt_i32x8_abs(zc_i32x8 a) {
+    zc_i32x8 r;
+    for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < 0) ? (int32_t)(0u - (uint32_t)a.lanes[k]) : a.lanes[k];
+    return r;
+}
+static inline zc_u32x8 zc_rt_i32x8_cmpeq(zc_i32x8 a, zc_i32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline zc_u32x8 zc_rt_i32x8_cmplt(zc_i32x8 a, zc_i32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline zc_u32x8 zc_rt_i32x8_cmpgt(zc_i32x8 a, zc_i32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline uint32_t zc_rt_i32x8_movemask(zc_i32x8 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 8u; ++k) m |= (((uint32_t)a.lanes[k]) >> 31u) << k;
+    return m;
+}
+static inline zc_i32x8 zc_rt_i32x8_select(zc_u32x8 mask, zc_i32x8 a, zc_i32x8 b) {
+    zc_i32x8 r;
+    for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = ((mask.lanes[k] >> 31u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+static inline zc_u32x8 zc_rt_u32x8_min(zc_u32x8 a, zc_u32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_u32x8 zc_rt_u32x8_max(zc_u32x8 a, zc_u32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_u32x8 zc_rt_u32x8_cmpeq(zc_u32x8 a, zc_u32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline zc_u32x8 zc_rt_u32x8_cmplt(zc_u32x8 a, zc_u32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline zc_u32x8 zc_rt_u32x8_cmpgt(zc_u32x8 a, zc_u32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline uint32_t zc_rt_u32x8_movemask(zc_u32x8 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 8u; ++k) m |= (a.lanes[k] >> 31u) << k;
+    return m;
+}
+static inline zc_u32x8 zc_rt_u32x8_select(zc_u32x8 mask, zc_u32x8 a, zc_u32x8 b) {
+    zc_u32x8 r;
+    for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = ((mask.lanes[k] >> 31u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+static inline zc_f32x8 zc_rt_f32x8_min(zc_f32x8 a, zc_f32x8 b) { zc_f32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_f32x8 zc_rt_f32x8_max(zc_f32x8 a, zc_f32x8 b) { zc_f32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_f32x8 zc_rt_f32x8_abs(zc_f32x8 a) { zc_f32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = fabsf(a.lanes[k]); return r; }
+static inline zc_f32x8 zc_rt_f32x8_sqrt(zc_f32x8 a) { zc_f32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = sqrtf(a.lanes[k]); return r; }
+static inline zc_u32x8 zc_rt_f32x8_cmpeq(zc_f32x8 a, zc_f32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline zc_u32x8 zc_rt_f32x8_cmplt(zc_f32x8 a, zc_f32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline zc_u32x8 zc_rt_f32x8_cmpgt(zc_f32x8 a, zc_f32x8 b) { zc_u32x8 r; for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT32_MAX : 0u; return r; }
+static inline uint32_t zc_rt_f32x8_movemask(zc_f32x8 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 8u; ++k) {
+        uint32_t u = 0u;
+        memcpy(&u, &a.lanes[k], 4u);
+        m |= (u >> 31u) << k;
+    }
+    return m;
+}
+static inline zc_f32x8 zc_rt_f32x8_select(zc_u32x8 mask, zc_f32x8 a, zc_f32x8 b) {
+    zc_f32x8 r;
+    for (unsigned k = 0u; k < 8u; ++k) r.lanes[k] = ((mask.lanes[k] >> 31u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+/* i16x16 (Scalar) */
+static inline zc_i16x16 zc_rt_i16x16_splat(int16_t x) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = x; return r; }
+static inline zc_i16x16 zc_rt_i16x16_add(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] + (uint16_t)b.lanes[k]); return r; }
+static inline zc_i16x16 zc_rt_i16x16_sub(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] - (uint16_t)b.lanes[k]); return r; }
+static inline zc_i16x16 zc_rt_i16x16_mul(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (int16_t)(uint16_t)((uint32_t)(uint16_t)a.lanes[k] * (uint32_t)(uint16_t)b.lanes[k]); return r; }
+static inline zc_i16x16 zc_rt_i16x16_and(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] & (uint16_t)b.lanes[k]); return r; }
+static inline zc_i16x16 zc_rt_i16x16_or(zc_i16x16 a, zc_i16x16 b)  { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] | (uint16_t)b.lanes[k]); return r; }
+static inline zc_i16x16 zc_rt_i16x16_xor(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (int16_t)((uint16_t)a.lanes[k] ^ (uint16_t)b.lanes[k]); return r; }
+static inline int16_t   zc_rt_i16x16_hsum(zc_i16x16 a) { uint16_t s = 0u; for (unsigned k = 0u; k < 16u; ++k) s = (uint16_t)(s + (uint16_t)a.lanes[k]); return (int16_t)s; }
+static inline zc_i16x16 zc_rt_i16x16_min(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_i16x16 zc_rt_i16x16_max(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_i16x16 zc_rt_i16x16_abs(zc_i16x16 a) {
+    zc_i16x16 r;
+    for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] < 0) ? (int16_t)(uint16_t)(0u - (uint16_t)a.lanes[k]) : a.lanes[k];
+    return r;
+}
+static inline zc_i16x16 zc_rt_i16x16_cmpeq(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? (int16_t)-1 : (int16_t)0; return r; }
+static inline zc_i16x16 zc_rt_i16x16_cmplt(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? (int16_t)-1 : (int16_t)0; return r; }
+static inline zc_i16x16 zc_rt_i16x16_cmpgt(zc_i16x16 a, zc_i16x16 b) { zc_i16x16 r; for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? (int16_t)-1 : (int16_t)0; return r; }
+static inline uint32_t  zc_rt_i16x16_movemask(zc_i16x16 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 16u; ++k) m |= ((uint32_t)((uint16_t)a.lanes[k] >> 15u)) << k;
+    return m;
+}
+static inline zc_i16x16 zc_rt_i16x16_select(zc_i16x16 mask, zc_i16x16 a, zc_i16x16 b) {
+    zc_i16x16 r;
+    for (unsigned k = 0u; k < 16u; ++k) r.lanes[k] = (((uint16_t)mask.lanes[k] >> 15u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+/* i64x4 / u64x4 / f64x4 (Scalar) */
+static inline zc_i64x4 zc_rt_i64x4_splat(int64_t x) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = x; return r; }
+static inline zc_i64x4 zc_rt_i64x4_add(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (int64_t)((uint64_t)a.lanes[k] + (uint64_t)b.lanes[k]); return r; }
+static inline zc_i64x4 zc_rt_i64x4_sub(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (int64_t)((uint64_t)a.lanes[k] - (uint64_t)b.lanes[k]); return r; }
+static inline zc_i64x4 zc_rt_i64x4_mul(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (int64_t)((uint64_t)a.lanes[k] * (uint64_t)b.lanes[k]); return r; }
+static inline zc_i64x4 zc_rt_i64x4_and(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (int64_t)((uint64_t)a.lanes[k] & (uint64_t)b.lanes[k]); return r; }
+static inline zc_i64x4 zc_rt_i64x4_or(zc_i64x4 a, zc_i64x4 b)  { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (int64_t)((uint64_t)a.lanes[k] | (uint64_t)b.lanes[k]); return r; }
+static inline zc_i64x4 zc_rt_i64x4_xor(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (int64_t)((uint64_t)a.lanes[k] ^ (uint64_t)b.lanes[k]); return r; }
+static inline int64_t  zc_rt_i64x4_hsum(zc_i64x4 a) { uint64_t s = 0u; for (unsigned k = 0u; k < 4u; ++k) s += (uint64_t)a.lanes[k]; return (int64_t)s; }
+static inline zc_i64x4 zc_rt_i64x4_min(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_i64x4 zc_rt_i64x4_max(zc_i64x4 a, zc_i64x4 b) { zc_i64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_i64x4 zc_rt_i64x4_abs(zc_i64x4 a) {
+    zc_i64x4 r;
+    for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < 0) ? (int64_t)(UINT64_C(0) - (uint64_t)a.lanes[k]) : a.lanes[k];
+    return r;
+}
+static inline zc_u64x4 zc_rt_i64x4_cmpeq(zc_i64x4 a, zc_i64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline zc_u64x4 zc_rt_i64x4_cmplt(zc_i64x4 a, zc_i64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline zc_u64x4 zc_rt_i64x4_cmpgt(zc_i64x4 a, zc_i64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline uint32_t zc_rt_i64x4_movemask(zc_i64x4 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 4u; ++k) m |= (uint32_t)((((uint64_t)a.lanes[k]) >> 63u) << k);
+    return m;
+}
+static inline zc_i64x4 zc_rt_i64x4_select(zc_u64x4 mask, zc_i64x4 a, zc_i64x4 b) {
+    zc_i64x4 r;
+    for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = ((mask.lanes[k] >> 63u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+static inline zc_u64x4 zc_rt_u64x4_splat(uint64_t x) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = x; return r; }
+static inline zc_u64x4 zc_rt_u64x4_add(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] + b.lanes[k]; return r; }
+static inline zc_u64x4 zc_rt_u64x4_sub(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] - b.lanes[k]; return r; }
+static inline zc_u64x4 zc_rt_u64x4_mul(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] * b.lanes[k]; return r; }
+static inline zc_u64x4 zc_rt_u64x4_and(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] & b.lanes[k]; return r; }
+static inline zc_u64x4 zc_rt_u64x4_or(zc_u64x4 a, zc_u64x4 b)  { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] | b.lanes[k]; return r; }
+static inline zc_u64x4 zc_rt_u64x4_xor(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] ^ b.lanes[k]; return r; }
+static inline uint64_t zc_rt_u64x4_hsum(zc_u64x4 a) { uint64_t s = 0u; for (unsigned k = 0u; k < 4u; ++k) s += a.lanes[k]; return s; }
+static inline zc_u64x4 zc_rt_u64x4_min(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_u64x4 zc_rt_u64x4_max(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_u64x4 zc_rt_u64x4_cmpeq(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline zc_u64x4 zc_rt_u64x4_cmplt(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline zc_u64x4 zc_rt_u64x4_cmpgt(zc_u64x4 a, zc_u64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline uint32_t zc_rt_u64x4_movemask(zc_u64x4 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 4u; ++k) m |= (uint32_t)((a.lanes[k] >> 63u) << k);
+    return m;
+}
+static inline zc_u64x4 zc_rt_u64x4_select(zc_u64x4 mask, zc_u64x4 a, zc_u64x4 b) {
+    zc_u64x4 r;
+    for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = ((mask.lanes[k] >> 63u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+static inline zc_f64x4 zc_rt_f64x4_splat(double x) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = x; return r; }
+static inline zc_f64x4 zc_rt_f64x4_add(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] + b.lanes[k]; return r; }
+static inline zc_f64x4 zc_rt_f64x4_sub(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] - b.lanes[k]; return r; }
+static inline zc_f64x4 zc_rt_f64x4_mul(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = a.lanes[k] * b.lanes[k]; return r; }
+static inline zc_f64x4 zc_rt_f64x4_fma(zc_f64x4 a, zc_f64x4 b, zc_f64x4 c) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = fma(a.lanes[k], b.lanes[k], c.lanes[k]); return r; }
+static inline double   zc_rt_f64x4_hsum(zc_f64x4 a) { return (a.lanes[0] + a.lanes[2]) + (a.lanes[1] + a.lanes[3]); }
+static inline zc_f64x4 zc_rt_f64x4_min(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_f64x4 zc_rt_f64x4_max(zc_f64x4 a, zc_f64x4 b) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? a.lanes[k] : b.lanes[k]; return r; }
+static inline zc_f64x4 zc_rt_f64x4_abs(zc_f64x4 a) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = fabs(a.lanes[k]); return r; }
+static inline zc_f64x4 zc_rt_f64x4_sqrt(zc_f64x4 a) { zc_f64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = sqrt(a.lanes[k]); return r; }
+static inline zc_u64x4 zc_rt_f64x4_cmpeq(zc_f64x4 a, zc_f64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] == b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline zc_u64x4 zc_rt_f64x4_cmplt(zc_f64x4 a, zc_f64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] < b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline zc_u64x4 zc_rt_f64x4_cmpgt(zc_f64x4 a, zc_f64x4 b) { zc_u64x4 r; for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = (a.lanes[k] > b.lanes[k]) ? UINT64_MAX : 0u; return r; }
+static inline uint32_t zc_rt_f64x4_movemask(zc_f64x4 a) {
+    uint32_t m = 0u;
+    for (unsigned k = 0u; k < 4u; ++k) {
+        uint64_t u = 0u;
+        memcpy(&u, &a.lanes[k], 8u);
+        m |= (uint32_t)((u >> 63u) << k);
+    }
+    return m;
+}
+static inline zc_f64x4 zc_rt_f64x4_select(zc_u64x4 mask, zc_f64x4 a, zc_f64x4 b) {
+    zc_f64x4 r;
+    for (unsigned k = 0u; k < 4u; ++k) r.lanes[k] = ((mask.lanes[k] >> 63u) != 0u) ? a.lanes[k] : b.lanes[k];
+    return r;
+}
+
+#endif /* 256-bit expanded backends */
+
+_Static_assert(sizeof(zc_f64x4) == 32u, "zc_f64x4 must be 32 bytes");
+_Static_assert(sizeof(zc_i64x4) == 32u, "zc_i64x4 must be 32 bytes");
+_Static_assert(sizeof(zc_u64x4) == 32u, "zc_u64x4 must be 32 bytes");
+_Static_assert(sizeof(zc_i16x16) == 32u, "zc_i16x16 must be 32 bytes");
+
+/* 256-bit unaligned load/store for new types */
+static inline zc_f64x4  zc_rt_f64x4_load_u(const void *p)  { zc_f64x4 r;  memcpy(&r, p, 32u); return r; }
+static inline void      zc_rt_f64x4_store_u(void *p, zc_f64x4 v)  { memcpy(p, &v, 32u); }
+static inline zc_i64x4  zc_rt_i64x4_load_u(const void *p)  { zc_i64x4 r;  memcpy(&r, p, 32u); return r; }
+static inline void      zc_rt_i64x4_store_u(void *p, zc_i64x4 v)  { memcpy(p, &v, 32u); }
+static inline zc_u64x4  zc_rt_u64x4_load_u(const void *p)  { zc_u64x4 r;  memcpy(&r, p, 32u); return r; }
+static inline void      zc_rt_u64x4_store_u(void *p, zc_u64x4 v)  { memcpy(p, &v, 32u); }
+static inline zc_i16x16 zc_rt_i16x16_load_u(const void *p) { zc_i16x16 r; memcpy(&r, p, 32u); return r; }
+static inline void      zc_rt_i16x16_store_u(void *p, zc_i16x16 v) { memcpy(p, &v, 32u); }
+
+/* 256-bit aligned load/store & non-temporal streaming store (all 8 types) */
+#define ZC_RT_DEF_SIMD256_ALIGNED_IO(TNAME, PFX) \
+    static inline TNAME zc_rt_##PFX##_load_aligned(const void *p) { \
+        TNAME r; memcpy(&r, ZC_RT_ASSUME_ALIGNED(p, 32), 32u); return r; \
+    } \
+    static inline void zc_rt_##PFX##_store_aligned(void *p, TNAME v) { \
+        memcpy(ZC_RT_ASSUME_ALIGNED(p, 32), &v, 32u); \
+    }
+
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_u8x32,  u8x32)
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_i16x16, i16x16)
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_i32x8,  i32x8)
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_u32x8,  u32x8)
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_f32x8,  f32x8)
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_i64x4,  i64x4)
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_u64x4,  u64x4)
+ZC_RT_DEF_SIMD256_ALIGNED_IO(zc_f64x4,  f64x4)
+#undef ZC_RT_DEF_SIMD256_ALIGNED_IO
+
+#if defined(ZC_RT_SIMD256_AVX2)
+static inline void zc_rt_u8x32_stream_store(void *p, zc_u8x32 v)   { _mm256_stream_si256((__m256i *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+static inline void zc_rt_i16x16_stream_store(void *p, zc_i16x16 v) { _mm256_stream_si256((__m256i *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+static inline void zc_rt_i32x8_stream_store(void *p, zc_i32x8 v)   { _mm256_stream_si256((__m256i *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+static inline void zc_rt_u32x8_stream_store(void *p, zc_u32x8 v)   { _mm256_stream_si256((__m256i *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+static inline void zc_rt_f32x8_stream_store(void *p, zc_f32x8 v)   { _mm256_stream_ps((float *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+static inline void zc_rt_i64x4_stream_store(void *p, zc_i64x4 v)   { _mm256_stream_si256((__m256i *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+static inline void zc_rt_u64x4_stream_store(void *p, zc_u64x4 v)   { _mm256_stream_si256((__m256i *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+static inline void zc_rt_f64x4_stream_store(void *p, zc_f64x4 v)   { _mm256_stream_pd((double *)ZC_RT_ASSUME_ALIGNED(p, 32), v.v); }
+#elif defined(ZC_RT_SIMD256_SSE)
+static inline void zc_rt_u8x32_stream_store(void *p, zc_u8x32 v)   { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_u8x16_stream_store(bp, v.lo); zc_rt_u8x16_stream_store(bp + 16u, v.hi); }
+static inline void zc_rt_i16x16_stream_store(void *p, zc_i16x16 v) { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_i16x8_stream_store(bp, v.lo); zc_rt_i16x8_stream_store(bp + 16u, v.hi); }
+static inline void zc_rt_i32x8_stream_store(void *p, zc_i32x8 v)   { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_i32x4_stream_store(bp, v.lo); zc_rt_i32x4_stream_store(bp + 16u, v.hi); }
+static inline void zc_rt_u32x8_stream_store(void *p, zc_u32x8 v)   { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_u32x4_stream_store(bp, v.lo); zc_rt_u32x4_stream_store(bp + 16u, v.hi); }
+static inline void zc_rt_f32x8_stream_store(void *p, zc_f32x8 v)   { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_f32x4_stream_store(bp, v.lo); zc_rt_f32x4_stream_store(bp + 16u, v.hi); }
+static inline void zc_rt_i64x4_stream_store(void *p, zc_i64x4 v)   { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_i64x2_stream_store(bp, v.lo); zc_rt_i64x2_stream_store(bp + 16u, v.hi); }
+static inline void zc_rt_u64x4_stream_store(void *p, zc_u64x4 v)   { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_u64x2_stream_store(bp, v.lo); zc_rt_u64x2_stream_store(bp + 16u, v.hi); }
+static inline void zc_rt_f64x4_stream_store(void *p, zc_f64x4 v)   { uint8_t *bp = (uint8_t *)ZC_RT_ASSUME_ALIGNED(p, 32); zc_rt_f64x2_stream_store(bp, v.lo); zc_rt_f64x2_stream_store(bp + 16u, v.hi); }
+#else
+static inline void zc_rt_u8x32_stream_store(void *p, zc_u8x32 v)   { zc_rt_u8x32_store_aligned(p, v); }
+static inline void zc_rt_i16x16_stream_store(void *p, zc_i16x16 v) { zc_rt_i16x16_store_aligned(p, v); }
+static inline void zc_rt_i32x8_stream_store(void *p, zc_i32x8 v)   { zc_rt_i32x8_store_aligned(p, v); }
+static inline void zc_rt_u32x8_stream_store(void *p, zc_u32x8 v)   { zc_rt_u32x8_store_aligned(p, v); }
+static inline void zc_rt_f32x8_stream_store(void *p, zc_f32x8 v)   { zc_rt_f32x8_store_aligned(p, v); }
+static inline void zc_rt_i64x4_stream_store(void *p, zc_i64x4 v)   { zc_rt_i64x4_store_aligned(p, v); }
+static inline void zc_rt_u64x4_stream_store(void *p, zc_u64x4 v)   { zc_rt_u64x4_store_aligned(p, v); }
+static inline void zc_rt_f64x4_stream_store(void *p, zc_f64x4 v)   { zc_rt_f64x4_store_aligned(p, v); }
+#endif
+
+/* =========================================================================
  * 10. Zero-Copy Endian-Safe Wire I/O & Multi-Element Slice Helpers
  * ========================================================================= */
 
@@ -3504,6 +5958,8 @@ static inline void zc_rt_write_u64_le_u(uint8_t *p, uint64_t v) {
 static inline uint16_t zc_rt_bswap16(uint16_t v) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_bswap16(v);
+#elif defined(_MSC_VER)
+    return _byteswap_ushort(v);
 #else
     return (uint16_t)((v >> 8u) | (v << 8u));
 #endif
@@ -3512,6 +5968,8 @@ static inline uint16_t zc_rt_bswap16(uint16_t v) {
 static inline uint32_t zc_rt_bswap32(uint32_t v) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    return (uint32_t)_byteswap_ulong((unsigned long)v);
 #else
     return ((v & 0x000000FFu) << 24u) |
            ((v & 0x0000FF00u) << 8u)  |
@@ -3523,6 +5981,8 @@ static inline uint32_t zc_rt_bswap32(uint32_t v) {
 static inline uint64_t zc_rt_bswap64(uint64_t v) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_bswap64(v);
+#elif defined(_MSC_VER)
+    return (uint64_t)_byteswap_uint64((unsigned __int64)v);
 #else
     return ((v & 0x00000000000000FFULL) << 56u) |
            ((v & 0x000000000000FF00ULL) << 40u) |
@@ -3536,12 +5996,23 @@ static inline uint64_t zc_rt_bswap64(uint64_t v) {
 }
 
 static inline uint16_t zc_rt_read_u16_be_u(const uint8_t *p) {
+#if ZC_RT_LITTLE_ENDIAN
+    uint16_t v = 0u;
+    memcpy(&v, p, 2u);
+    return zc_rt_bswap16(v);
+#else
     return (uint16_t)(((uint16_t)p[0] << 8u) | (uint16_t)p[1]);
+#endif
 }
 
 static inline void zc_rt_write_u16_be_u(uint8_t *p, uint16_t v) {
+#if ZC_RT_LITTLE_ENDIAN
+    uint16_t sw = zc_rt_bswap16(v);
+    memcpy(p, &sw, 2u);
+#else
     p[0] = (uint8_t)((v >> 8u) & 0xffu);
     p[1] = (uint8_t)(v & 0xffu);
+#endif
 }
 
 static inline uint32_t zc_rt_read_u32_be_u(const uint8_t *p) {
@@ -3623,12 +6094,24 @@ static inline void zc_rt_ring_read_elems(
     uint64_t count,
     uint8_t *out_bytes
 ) {
-    if (!arr || !out_bytes || arr->rb.elem_size == 0u) {
+    if (!arr || !out_bytes || !arr->rb.buf || arr->rb.elem_size == 0u || arr->rb.cap == 0u) {
         zc_rt_trap("ring_read_elems invalid arg", off, count);
     }
     zc_rt_check_slice(off, count, (uint64_t)arr->rb.len, "ring slice read OOB");
-    for (uint64_t k = 0u; k < count; ++k) {
-        zc_rt_ring_peek_at(arr, (uint32_t)(off + k), out_bytes + (size_t)k * (size_t)arr->rb.elem_size);
+    if (count == 0u) {
+        return;
+    }
+    uint32_t start = zc_ring_slot_add(arr->rb.head, (uint32_t)off, arr->rb.cap);
+    uint32_t first = arr->rb.cap - start;
+    uint32_t n = (uint32_t)count;
+    size_t esz = (size_t)arr->rb.elem_size;
+    if (first >= n) {
+        memcpy(out_bytes, arr->rb.buf + (size_t)start * esz, (size_t)n * esz);
+    } else {
+        size_t b1 = (size_t)first * esz;
+        size_t b2 = (size_t)(n - first) * esz;
+        memcpy(out_bytes, arr->rb.buf + (size_t)start * esz, b1);
+        memcpy(out_bytes + b1, arr->rb.buf, b2);
     }
 }
 
@@ -3638,12 +6121,24 @@ static inline void zc_rt_ring_write_elems(
     uint64_t count,
     const uint8_t *in_bytes
 ) {
-    if (!arr || !in_bytes || arr->rb.elem_size == 0u) {
+    if (!arr || !in_bytes || !arr->rb.buf || arr->rb.elem_size == 0u || arr->rb.cap == 0u) {
         zc_rt_trap("ring_write_elems invalid arg", off, count);
     }
     zc_rt_check_slice(off, count, (uint64_t)arr->rb.len, "ring slice write OOB");
-    for (uint64_t k = 0u; k < count; ++k) {
-        zc_rt_ring_set_at(arr, (uint32_t)(off + k), in_bytes + (size_t)k * (size_t)arr->rb.elem_size);
+    if (count == 0u) {
+        return;
+    }
+    uint32_t start = zc_ring_slot_add(arr->rb.head, (uint32_t)off, arr->rb.cap);
+    uint32_t first = arr->rb.cap - start;
+    uint32_t n = (uint32_t)count;
+    size_t esz = (size_t)arr->rb.elem_size;
+    if (first >= n) {
+        memcpy(arr->rb.buf + (size_t)start * esz, in_bytes, (size_t)n * esz);
+    } else {
+        size_t b1 = (size_t)first * esz;
+        size_t b2 = (size_t)(n - first) * esz;
+        memcpy(arr->rb.buf + (size_t)start * esz, in_bytes, b1);
+        memcpy(arr->rb.buf, in_bytes + b1, b2);
     }
 }
 
@@ -3707,46 +6202,119 @@ static inline uint64_t zc_rt_mask_u64(uint64_t v, unsigned bits) {
 }
 
 static inline int64_t zc_rt_sext_i64(uint64_t v, unsigned bits) {
-    int64_t r = 0;
-    if (bits >= 64u) {
-        memcpy(&r, &v, 8u);
-        return r;
-    }
     if (bits == 0u) {
         return 0;
     }
-    unsigned shift = 64u - bits;
-    uint64_t shifted = v << shift;
-    if (shifted & (1ULL << 63u)) {
-        uint64_t neg = (shifted >> shift) | (~0ULL << bits);
-        memcpy(&r, &neg, 8u);
-        return r;
+    if (bits >= 64u) {
+        return (int64_t)v;
     }
-    uint64_t pos = shifted >> shift;
-    memcpy(&r, &pos, 8u);
-    return r;
+    uint64_t sign_bit = UINT64_C(1) << (bits - 1u);
+    uint64_t mask = (sign_bit << 1u) - UINT64_C(1);
+    uint64_t u = ((v & mask) ^ sign_bit) - sign_bit;
+    return (int64_t)u;
 }
 
-static inline uint64_t zc_rt_bits_get_u64(const uint8_t *bytes, uint32_t bit_off, uint32_t bit_width) {
+/* Word-level strict-aliasing-safe little-endian bitfield extract/insert.
+ * Touches ONLY the exact ceil((shift + bit_width) / 8) bytes (<= 9 bytes) so it
+ * never reads or writes past the end of a packed struct buffer. */
+static inline uint64_t zc_rt_bits_load_le_n(const uint8_t *p, uint32_t n) {
+#if ZC_RT_LITTLE_ENDIAN
+    if (n == 1u) {
+        return (uint64_t)p[0];
+    }
+    if (n == 2u) {
+        uint16_t v = 0u;
+        memcpy(&v, p, 2u);
+        return (uint64_t)v;
+    }
+    if (n == 4u) {
+        uint32_t v = 0u;
+        memcpy(&v, p, 4u);
+        return (uint64_t)v;
+    }
+    if (n == 8u) {
+        uint64_t v = 0u;
+        memcpy(&v, p, 8u);
+        return v;
+    }
+#endif
     uint64_t acc = 0ULL;
-    for (uint32_t k = 0u; k < bit_width; ++k) {
-        uint32_t b = bit_off + k;
-        uint64_t bit = (uint64_t)((bytes[b >> 3u] >> (b & 7u)) & 1u);
-        acc |= (bit << k);
+    for (uint32_t i = 0u; i < n; ++i) {
+        acc |= ((uint64_t)p[i]) << (i * 8u);
     }
     return acc;
 }
 
-static inline void zc_rt_bits_set_u64(uint8_t *bytes, uint32_t bit_off, uint32_t bit_width, uint64_t val) {
-    for (uint32_t k = 0u; k < bit_width; ++k) {
-        uint32_t b = bit_off + k;
-        uint8_t mask = (uint8_t)(1u << (b & 7u));
-        if ((val >> k) & 1ULL) {
-            bytes[b >> 3u] |= mask;
-        } else {
-            bytes[b >> 3u] &= (uint8_t)(~mask);
-        }
+static inline void zc_rt_bits_store_le_n(uint8_t *p, uint32_t n, uint64_t val) {
+#if ZC_RT_LITTLE_ENDIAN
+    if (n == 1u) {
+        p[0] = (uint8_t)val;
+        return;
     }
+    if (n == 2u) {
+        uint16_t v = (uint16_t)val;
+        memcpy(p, &v, 2u);
+        return;
+    }
+    if (n == 4u) {
+        uint32_t v = (uint32_t)val;
+        memcpy(p, &v, 4u);
+        return;
+    }
+    if (n == 8u) {
+        memcpy(p, &val, 8u);
+        return;
+    }
+#endif
+    for (uint32_t i = 0u; i < n; ++i) {
+        p[i] = (uint8_t)(val >> (i * 8u));
+    }
+}
+
+static inline uint64_t zc_rt_bits_get_u64(const uint8_t *bytes, uint32_t bit_off, uint32_t bit_width) {
+    if (bit_width == 0u) {
+        return 0ULL;
+    }
+    uint32_t byte_off = bit_off >> 3u;
+    uint32_t shift = bit_off & 7u;
+    uint32_t n_bytes = (shift + bit_width + 7u) >> 3u;
+    uint64_t val_mask = (bit_width >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bit_width) - UINT64_C(1));
+    if (ZC_RT_LIKELY(n_bytes <= 8u)) {
+        uint64_t raw = zc_rt_bits_load_le_n(bytes + byte_off, n_bytes);
+        return (raw >> shift) & val_mask;
+    }
+    /* 9-byte span (shift > 0 and shift + bit_width > 64) */
+    uint64_t lo = zc_rt_bits_load_le_n(bytes + byte_off, 8u);
+    uint64_t hi = (uint64_t)bytes[byte_off + 8u];
+    return ((lo >> shift) | (hi << (64u - shift))) & val_mask;
+}
+
+static inline void zc_rt_bits_set_u64(uint8_t *bytes, uint32_t bit_off, uint32_t bit_width, uint64_t val) {
+    if (bit_width == 0u) {
+        return;
+    }
+    uint32_t byte_off = bit_off >> 3u;
+    uint32_t shift = bit_off & 7u;
+    uint32_t n_bytes = (shift + bit_width + 7u) >> 3u;
+    uint64_t val_mask = (bit_width >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bit_width) - UINT64_C(1));
+    uint64_t v = val & val_mask;
+    if (ZC_RT_LIKELY(n_bytes <= 8u)) {
+        uint64_t raw = zc_rt_bits_load_le_n(bytes + byte_off, n_bytes);
+        uint64_t shifted_mask = val_mask << shift;
+        raw = (raw & ~shifted_mask) | (v << shift);
+        zc_rt_bits_store_le_n(bytes + byte_off, n_bytes, raw);
+        return;
+    }
+    /* 9-byte span */
+    uint32_t lo_bits = 64u - shift;
+    uint32_t hi_bits = bit_width - lo_bits;
+    uint64_t lo = zc_rt_bits_load_le_n(bytes + byte_off, 8u);
+    uint64_t lo_mask = (~UINT64_C(0)) << shift;
+    lo = (lo & ~lo_mask) | (v << shift);
+    zc_rt_bits_store_le_n(bytes + byte_off, 8u, lo);
+    uint8_t hi_mask = (uint8_t)((1u << hi_bits) - 1u);
+    bytes[byte_off + 8u] = (uint8_t)((bytes[byte_off + 8u] & (uint8_t)(~hi_mask)) |
+                                     ((uint8_t)(v >> lo_bits) & hi_mask));
 }
 
 static inline void zc_rt_bits_copy(

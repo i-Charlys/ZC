@@ -7,11 +7,14 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
+    ArrayFillExpr,
+    ArrayInitEntry,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
     BinExpr,
     Block,
+    BlockYieldStmt,
     BreakStmt,
     CallExpr,
     CastExpr,
@@ -29,6 +32,8 @@ from zclang.ast import (
     ExternBlock,
     ExternFn,
     FieldExpr,
+    FlagMember,
+    FlagsDef,
     FnDef,
     ForStmt,
     IdentBind,
@@ -48,6 +53,8 @@ from zclang.ast import (
     PathExpr,
     Pattern,
     Program,
+    RangeExpr,
+    RangePat,
     RawBlockExpr,
     RegionExpr,
     ParallelExpr,
@@ -65,6 +72,7 @@ from zclang.ast import (
     TuplePat,
     TypeExpr,
     UnaryExpr,
+    UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
     VarPat,
@@ -72,10 +80,19 @@ from zclang.ast import (
     WildcardPat,
     is_lvalue,
 )
-from zclang.errors import Diagnostic, SourceSpan, ZcError
+from zclang.errors import (
+    Diagnostic,
+    DiagnosticFix,
+    ErrorCollector,
+    RelatedSpan,
+    SourceSpan,
+    TextEdit,
+    ZcError,
+)
 from zclang.typesys import (
     BOOL_TY,
     CSTR_TY,
+    ERROR_TY,
     F32_TY,
     F64_TY,
     F32X4_TY,
@@ -96,14 +113,20 @@ from zclang.typesys import (
     UNIT_TY,
     UNKNOWN_TY,
     VOID_TY,
+    ArrayInitPlan,
+    ArrayInitRangePlan,
     CallTargetInfo,
     ChanTy,
     ConstDefInfo,
     EnumDefInfo,
     EnumTy,
     EnumVariantInfo,
+    ErrorTy,
     ExternFnInfo,
     FixedArrayTy,
+    FlagMemberInfo,
+    FlagsDefInfo,
+    FlagsTy,
     FnTy,
     FnTypeInfo,
     Mult,
@@ -113,6 +136,7 @@ from zclang.typesys import (
     ParamInfo,
     PrimTy,
     PtrTy,
+    RangeTy,
     ResultTy,
     SOA_ALLOWED_FIELD_TYPES,
     SliceTy,
@@ -132,6 +156,7 @@ from zclang.typesys import (
     int_type_bounds,
     int_type_info,
     is_copyable_value,
+    is_error_type,
     is_exported_c_abi_type,
     is_ffi_allowed_type,
     is_float_type,
@@ -334,6 +359,72 @@ class _VarBinding:
     is_mut: bool
     mult: Optional[Mult]
     span: SourceSpan
+    var_id: int = 0
+    decl_span: Optional[SourceSpan] = None
+
+
+@dataclass
+class _BlockYieldFrame:
+    block_id: int
+    label: Optional[str]
+    expected: Optional[Type]
+    yield_types: List[Tuple[Type, SourceSpan]]
+    block_span: SourceSpan
+
+
+def _edit_distance(a: str, b: str) -> int:
+    """Exact Levenshtein edit distance (stdlib-only, deterministic)."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i] + [0] * lb
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[lb]
+
+
+def _rank_fuzzy_candidates(
+    target: str,
+    candidates: Sequence[Tuple[str, Optional[Type], Optional[SourceSpan]]],
+    *,
+    expected_ty: Optional[Type] = None,
+) -> List[Tuple[str, Optional[Type], Optional[SourceSpan], int]]:
+    """Rank in-scope / member candidates by type compatibility and Levenshtein distance."""
+    if not target:
+        return []
+    max_dist = 1 if len(target) <= 2 else (2 if len(target) <= 5 else 3)
+    scored: List[Tuple[Tuple[int, int, int, str], Tuple[str, Optional[Type], Optional[SourceSpan], int]]] = []
+    seen: Set[str] = set()
+    for cname, cty, cspan in candidates:
+        if cname == target or cname in seen:
+            continue
+        seen.add(cname)
+        d = _edit_distance(target.lower(), cname.lower())
+        if d > max_dist:
+            continue
+        ty_penalty = (
+            0
+            if (
+                expected_ty is not None
+                and not is_error_type(expected_ty)
+                and cty is not None
+                and cty == expected_ty
+            )
+            else 1
+        )
+        scored.append(
+            ((ty_penalty, d, abs(len(cname) - len(target)), cname), (cname, cty, cspan, d))
+        )
+    scored.sort(key=lambda item: item[0])
+    return [item[1] for item in scored]
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +439,7 @@ class _MPatWild:
 
 @dataclass(frozen=True)
 class _MPatCtor:
-    ctor_key: Union[str, bool, int]
+    ctor_key: Union[str, bool, int, Tuple[Any, ...]]
     subpats: Tuple["_MPat", ...]
 
 
@@ -380,6 +471,8 @@ class _MarangetChecker:
             if pat.kind == "bool":
                 return _MPatCtor(bool(pat.value), ())
             return _MPatCtor(int(pat.value), ())
+        if isinstance(pat, RangePat):
+            return _MPatCtor(("range", int(pat.start.value), int(pat.end.value), pat.inclusive), ())
         if isinstance(pat, TuplePat):
             assert isinstance(ty, TupleTy)
             subs = tuple(
@@ -590,6 +683,130 @@ class _MarangetChecker:
 
 
 # ---------------------------------------------------------------------------
+# Guard-Sensitive Exclusivity State (`E2012` Flow-Sensitive Distinctness)
+# ---------------------------------------------------------------------------
+
+
+class _BranchGuardState:
+    """Flow-sensitive exact integer comparison facts for guard-sensitive `E2012`."""
+
+    def __init__(self) -> None:
+        self.neq_pairs: Set[Tuple[int, int]] = set()
+        self.lt_edges: Set[Tuple[int, int]] = set()
+        self.le_edges: Set[Tuple[int, int]] = set()
+        self.const_neq: Set[Tuple[int, int]] = set()
+        self.const_bounds: Dict[int, Tuple[Optional[int], Optional[int]]] = {}
+        self.var_eq_affine: Dict[int, Tuple[int, int]] = {}
+
+    def copy(self) -> _BranchGuardState:
+        g = _BranchGuardState()
+        g.neq_pairs = set(self.neq_pairs)
+        g.lt_edges = set(self.lt_edges)
+        g.le_edges = set(self.le_edges)
+        g.const_neq = set(self.const_neq)
+        g.const_bounds = dict(self.const_bounds)
+        g.var_eq_affine = dict(self.var_eq_affine)
+        return g
+
+    def invalidate_var(self, vid: int) -> None:
+        self.neq_pairs = {p for p in self.neq_pairs if vid not in p}
+        self.lt_edges = {e for e in self.lt_edges if vid not in e}
+        self.le_edges = {e for e in self.le_edges if vid not in e}
+        self.const_neq = {p for p in self.const_neq if p[0] != vid}
+        self.const_bounds.pop(vid, None)
+        self.var_eq_affine.pop(vid, None)
+        for k in [k for k, (base_v, _) in self.var_eq_affine.items() if base_v == vid]:
+            self.var_eq_affine.pop(k, None)
+
+    def add_neq(self, a: int, b: int) -> None:
+        if a != b:
+            self.neq_pairs.add((a, b) if a < b else (b, a))
+
+    def add_lt(self, a: int, b: int) -> None:
+        if a != b:
+            self.lt_edges.add((a, b))
+            self.le_edges.add((a, b))
+            self.add_neq(a, b)
+
+    def add_le(self, a: int, b: int) -> None:
+        if a != b:
+            self.le_edges.add((a, b))
+
+    def add_const_neq(self, v: int, c: int) -> None:
+        self.const_neq.add((v, c))
+
+    def refine_const_bound(self, v: int, lo: Optional[int], hi: Optional[int]) -> None:
+        cur_lo, cur_hi = self.const_bounds.get(v, (None, None))
+        new_lo = lo if cur_lo is None else (cur_lo if lo is None else max(cur_lo, lo))
+        new_hi = hi if cur_hi is None else (cur_hi if hi is None else min(cur_hi, hi))
+        self.const_bounds[v] = (new_lo, new_hi)
+
+    def is_lt(self, a: int, b: int) -> bool:
+        """Return True iff `a < b` is implied by transitive closure of `lt_edges` & `le_edges`."""
+        if a == b:
+            return False
+        if (a, b) in self.lt_edges:
+            return True
+        # BFS over (node, used_strict)
+        visited: Set[Tuple[int, bool]] = {(a, False)}
+        queue: List[Tuple[int, bool]] = [(a, False)]
+        while queue:
+            u, strict = queue.pop(0)
+            for x, y in self.lt_edges:
+                if x == u:
+                    if y == b:
+                        return True
+                    st = (y, True)
+                    if st not in visited:
+                        visited.add(st)
+                        queue.append(st)
+            for x, y in self.le_edges:
+                if x == u:
+                    if y == b and strict:
+                        return True
+                    st = (y, strict)
+                    if st not in visited:
+                        visited.add(st)
+                        queue.append(st)
+        return False
+
+    def is_le(self, a: int, b: int) -> bool:
+        """Return True iff `a <= b` is implied by `lt_edges` / `le_edges`."""
+        if a == b:
+            return True
+        if (a, b) in self.le_edges or (a, b) in self.lt_edges:
+            return True
+        visited: Set[int] = {a}
+        queue: List[int] = [a]
+        while queue:
+            u = queue.pop(0)
+            for x, y in self.le_edges:
+                if x == u and y not in visited:
+                    if y == b:
+                        return True
+                    visited.add(y)
+                    queue.append(y)
+        return False
+
+    def are_vars_distinct(self, a: int, b: int) -> bool:
+        if a == b:
+            return False
+        pair = (a, b) if a < b else (b, a)
+        if pair in self.neq_pairs:
+            return True
+        if self.is_lt(a, b) or self.is_lt(b, a):
+            return True
+        ba = self.const_bounds.get(a)
+        bb = self.const_bounds.get(b)
+        if ba is not None and bb is not None:
+            if ba[1] is not None and bb[0] is not None and ba[1] < bb[0]:
+                return True
+            if bb[1] is not None and ba[0] is not None and bb[1] < ba[0]:
+                return True
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Type Checker Implementation
 # ---------------------------------------------------------------------------
 
@@ -601,6 +818,7 @@ class TypeChecker:
         self.prog = prog
         self.enums: Dict[str, EnumDefInfo] = {}
         self.structs: Dict[str, StructDefInfo] = {}
+        self.flags: Dict[str, FlagsDefInfo] = {}
         self.opaques: Dict[str, OpaqueDefInfo] = {}
         self.consts: Dict[str, ConstDefInfo] = {}
         self.extern_fns: Dict[str, ExternFnInfo] = {}
@@ -613,14 +831,399 @@ class TypeChecker:
         self.call_targets: Dict[int, CallTargetInfo] = {}
         self.cond_opt_unwraps: Dict[int, Type] = {}
         self.sizeof_types: Dict[int, Type] = {}
+        self.flags_member_refs: Dict[int, Tuple[str, str, int]] = {}
+        self.array_init_plans: Dict[int, ArrayInitPlan] = {}
+        self.block_yield_targets: Dict[int, int] = {}
+        self.block_has_yields: Set[int] = set()
         self.warnings: List[Diagnostic] = []
+        self.errors: ErrorCollector = ErrorCollector(max_errors=50)
 
         self._scopes: List[Dict[str, _VarBinding]] = []
         self._current_return_type: Type = UNIT_TY
+        self._current_fn_name: str = ""
+        self._current_fn_ret_span: Optional[SourceSpan] = None
         self._in_extern_arg: bool = False
         self._loop_labels: List[Optional[str]] = []
+        self._block_frames: List[_BlockYieldFrame] = []
         self._raw_depth: int = 0
         self._strict_pub_modules: Set[str] = set()
+        self._next_var_id: int = 1
+        self._assigned: Set[int] = set()
+        self._missing_branch_spans: Dict[int, SourceSpan] = {}
+        self._cf_diverged: bool = False
+        self._cf_escaped_targets: Set[Optional[int]] = set()
+        self._expected_hint_ty: Optional[Type] = None
+        self._branch_guards: _BranchGuardState = _BranchGuardState()
+
+    def _resolve_te(self, texpr: TypeExpr, *, allow_void: bool = False) -> Type:
+        return resolve_type_expr(
+            texpr,
+            self.enums,
+            self.structs,
+            opaques=self.opaques,
+            flags=self.flags,
+            allow_void=allow_void,
+        )
+
+    @staticmethod
+    def _format_struct_def_summary(sinfo: StructDefInfo) -> str:
+        prefix = f"{sinfo.layout} " if sinfo.layout != "auto" else ""
+        fields_s = ", ".join(f"{f.name}: {f.ty.pretty()}" for f in sinfo.fields)
+        return f"{prefix}struct {sinfo.name} {{ {fields_s} }}"
+
+    @staticmethod
+    def _format_flags_def_summary(finfo: FlagsDefInfo) -> str:
+        members_s = ", ".join(f"{m.name} = 0x{m.value:x}" for m in finfo.members)
+        return f"flags {finfo.name}: {finfo.underlying.name} {{ {members_s} }}"
+
+    @staticmethod
+    def _format_fn_sig(fn_name: str, fn_ty: FnTy, params: Optional[Tuple[ParamInfo, ...]] = None) -> str:
+        if params is not None:
+            p_parts = []
+            for p in params:
+                mut_s = "mut " if p.is_mut else ""
+                p_parts.append(f"{mut_s}{p.name}: {p.ty.pretty()}")
+            p_str = ", ".join(p_parts)
+        else:
+            p_str = ", ".join(p.pretty() for p in fn_ty.params)
+        if fn_ty.return_type == UNIT_TY:
+            return f"fn {fn_name}({p_str})"
+        return f"fn {fn_name}({p_str}) -> {fn_ty.return_type.pretty()}"
+
+    @staticmethod
+    def _field_name_span(expr: FieldExpr) -> SourceSpan:
+        end_line = expr.span.end_line
+        end_col = expr.span.end_col
+        start_col = max(1, end_col - len(expr.field))
+        end_off = expr.span.end_offset
+        start_off = max(expr.span.start_offset, end_off - len(expr.field))
+        return SourceSpan(
+            file=expr.span.file,
+            start_line=end_line,
+            start_col=start_col,
+            end_line=end_line,
+            end_col=end_col,
+            start_offset=start_off,
+            end_offset=end_off,
+        )
+
+    def _collect_symbol_candidates(
+        self, *, include_vars: bool = True, include_fns: bool = True
+    ) -> List[Tuple[str, Optional[Type], Optional[SourceSpan]]]:
+        cands: List[Tuple[str, Optional[Type], Optional[SourceSpan]]] = []
+        if include_vars:
+            for scope in reversed(self._scopes):
+                for b in scope.values():
+                    cands.append((b.name, b.ty, b.span))
+            for cname, cinfo in self.consts.items():
+                cands.append((cname, cinfo.ty, cinfo.ast_node.span))
+        if include_fns:
+            for fname, finfo in self.fns.items():
+                cands.append((fname, finfo.fn_type, finfo.ast_node.span))
+            for ename, einfo in self.extern_fns.items():
+                cands.append((ename, einfo.fn_type, einfo.ast_node.span))
+            for sname, sinfo in self.structs.items():
+                cands.append((sname, StructTy(sname), sinfo.ast_node.span))
+            for bname in ("Some", "Ok", "Err", "len", "cap", "push", "pop", "get", "set", "select", "min", "max", "clamp", "abs", "slice", "mut_slice"):
+                cands.append((bname, None, None))
+        return cands
+
+    def _raise_unknown_field(
+        self,
+        sinfo: StructDefInfo,
+        field_name: str,
+        error_span: SourceSpan,
+        replace_span: Optional[SourceSpan] = None,
+        expected_ty: Optional[Type] = None,
+    ) -> None:
+        cands = [(f.name, f.ty, f.ast_node.span) for f in sinfo.fields]
+        ranked = _rank_fuzzy_candidates(field_name, cands, expected_ty=expected_ty)
+        facts: Dict[str, Any] = {
+            "receiver_type": sinfo.name,
+            "field": field_name,
+            "available_fields": {f.name: f.ty.pretty() for f in sinfo.fields},
+            "receiver_def": self._format_struct_def_summary(sinfo),
+        }
+        related: List[RelatedSpan] = [
+            RelatedSpan(
+                sinfo.ast_node.span,
+                f"struct `{sinfo.name}` defined here",
+                role="definition",
+            )
+        ]
+        fixes: List[DiagnosticFix] = []
+        hint: Optional[str] = None
+        if ranked:
+            facts["candidates"] = [r[0] for r in ranked[:3]]
+            best_name, _best_ty, best_span, _best_d = ranked[0]
+            hint = f"did you mean `{best_name}`?"
+            if best_span is not None:
+                related.append(
+                    RelatedSpan(best_span, f"similar field `{best_name}` defined here", role="context")
+                )
+            if replace_span is not None:
+                fixes.append(
+                    DiagnosticFix(
+                        title=f"replace `{field_name}` with `{best_name}`",
+                        edits=(TextEdit.from_span(replace_span, best_name),),
+                        confidence="likely",
+                    )
+                )
+        raise ZcError.single(
+            code="E2001",
+            message=f"struct `{sinfo.name}` has no field `{field_name}`",
+            span=error_span,
+            hint=hint,
+            kind="unknown_field",
+            related=tuple(related),
+            facts=facts,
+            fixes=tuple(fixes),
+        )
+
+    def _raise_unknown_symbol(
+        self,
+        name: str,
+        span: SourceSpan,
+        *,
+        is_call: bool = False,
+        expected_ty: Optional[Type] = None,
+        message: Optional[str] = None,
+    ) -> None:
+        cands = self._collect_symbol_candidates(include_vars=not is_call, include_fns=True)
+        if is_call:
+            # Also include local callable variables
+            for scope in reversed(self._scopes):
+                for b in scope.values():
+                    if isinstance(b.ty, FnTy):
+                        cands.append((b.name, b.ty, b.span))
+        ranked = _rank_fuzzy_candidates(name, cands, expected_ty=expected_ty)
+        facts: Dict[str, Any] = {
+            "symbol": name,
+            "candidates": [r[0] for r in ranked[:5]],
+        }
+        related: List[RelatedSpan] = []
+        fixes: List[DiagnosticFix] = []
+        hint: Optional[str] = None
+        if ranked:
+            best_name, _best_ty, best_span, _best_d = ranked[0]
+            hint = f"did you mean `{best_name}`?"
+            if best_span is not None:
+                related.append(
+                    RelatedSpan(best_span, f"`{best_name}` defined here", role="definition")
+                )
+            fixes.append(
+                DiagnosticFix(
+                    title=f"replace `{name}` with `{best_name}`",
+                    edits=(TextEdit.from_span(span, best_name),),
+                    confidence="likely",
+                )
+            )
+        msg = message or (
+            f"undefined function or constructor `{name}`"
+            if is_call
+            else f"undefined identifier `{name}`"
+        )
+        raise ZcError.single(
+            code="E2001",
+            message=msg,
+            span=span,
+            hint=hint,
+            kind="unknown_function" if is_call else "unknown_symbol",
+            related=tuple(related),
+            facts=facts,
+            fixes=tuple(fixes),
+        )
+
+    def _make_cast_fixes(
+        self, expr_span: SourceSpan, expected: Type, actual: Type
+    ) -> Tuple[Tuple[DiagnosticFix, ...], Optional[str]]:
+        if is_numeric_type(actual) and is_numeric_type(expected) and actual != expected:
+            open_edit = TextEdit(
+                file=expr_span.file,
+                start_line=expr_span.start_line,
+                start_col=expr_span.start_col,
+                end_line=expr_span.start_line,
+                end_col=expr_span.start_col,
+                new_text=f"{expected.pretty()}(",
+            )
+            close_edit = TextEdit(
+                file=expr_span.file,
+                start_line=expr_span.end_line,
+                start_col=expr_span.end_col,
+                end_line=expr_span.end_line,
+                end_col=expr_span.end_col,
+                new_text=")",
+            )
+            return (
+                (
+                    DiagnosticFix(
+                        title=f"cast to `{expected.pretty()}`",
+                        edits=(open_edit, close_edit),
+                        confidence="possible",
+                    ),
+                ),
+                f"add an explicit cast `{expected.pretty()}(...)`",
+            )
+        if isinstance(actual, FlagsTy) and is_int_type(expected):
+            if expected == actual.underlying:
+                dot_edit = TextEdit(
+                    file=expr_span.file,
+                    start_line=expr_span.end_line,
+                    start_col=expr_span.end_col,
+                    end_line=expr_span.end_line,
+                    end_col=expr_span.end_col,
+                    new_text=".bits()",
+                )
+                return (
+                    (
+                        DiagnosticFix(
+                            title=f"extract underlying `{expected.pretty()}` bits with `.bits()`",
+                            edits=(dot_edit,),
+                            confidence="likely",
+                        ),
+                    ),
+                    f"call `.bits()` or cast with `{expected.pretty()}(...)`",
+                )
+        return (), None
+
+    def _raise_type_mismatch(
+        self,
+        expected: Type,
+        actual: Type,
+        span: SourceSpan,
+        *,
+        message: Optional[str] = None,
+        related: Tuple[RelatedSpan, ...] = (),
+        extra_facts: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        facts: Dict[str, Any] = {
+            "expected_type": expected.pretty(),
+            "found_type": actual.pretty(),
+        }
+        if extra_facts:
+            facts.update(extra_facts)
+        fixes, hint = self._make_cast_fixes(span, expected, actual)
+        raise ZcError.single(
+            code="E2001",
+            message=message or f"type mismatch: expected `{expected.pretty()}`, found `{actual.pretty()}`",
+            span=span,
+            hint=hint,
+            kind="type_mismatch",
+            related=related,
+            facts=facts,
+            fixes=fixes,
+        )
+
+    def _raise_arity_mismatch(
+        self,
+        fn_name: str,
+        fn_ty: FnTy,
+        found_count: int,
+        span: SourceSpan,
+        *,
+        def_span: Optional[SourceSpan] = None,
+        params: Optional[Tuple[ParamInfo, ...]] = None,
+    ) -> None:
+        sig = self._format_fn_sig(fn_name, fn_ty, params=params)
+        related: Tuple[RelatedSpan, ...] = ()
+        if def_span is not None:
+            related = (
+                RelatedSpan(
+                    def_span,
+                    f"`{fn_name}` defined here with {len(fn_ty.params)} parameter(s)",
+                    role="definition",
+                ),
+            )
+        raise ZcError.single(
+            code="E2001",
+            message=f"`{fn_name}` expects {len(fn_ty.params)} argument(s), found {found_count}",
+            span=span,
+            hint=f"signature is `{sig}`",
+            kind="arity_mismatch",
+            related=related,
+            facts={
+                "callee": fn_name,
+                "callee_sig": sig,
+                "expected_arity": len(fn_ty.params),
+                "found_arity": found_count,
+            },
+        )
+
+    def _report_uninit_var(self, binding: _VarBinding, use_span: SourceSpan) -> None:
+        related: List[RelatedSpan] = [
+            RelatedSpan(
+                binding.decl_span or binding.span,
+                f"`{binding.name}` declared without initializer here",
+                role="definition",
+            )
+        ]
+        if binding.var_id in self._missing_branch_spans:
+            related.append(
+                RelatedSpan(
+                    self._missing_branch_spans[binding.var_id],
+                    f"`{binding.name}` is not assigned on this branch",
+                    role="branch",
+                )
+            )
+        fixes: List[DiagnosticFix] = []
+        dspan = binding.decl_span or binding.span
+        if dspan is not None:
+            if is_int_type(binding.ty):
+                default_val = "0"
+            elif is_float_type(binding.ty):
+                default_val = "0.0"
+            elif binding.ty == BOOL_TY:
+                default_val = "false"
+            elif isinstance(binding.ty, FixedArrayTy) and is_int_type(binding.ty.elem):
+                default_val = "[..0]"
+            else:
+                default_val = None
+            if default_val is not None:
+                fixes.append(
+                    DiagnosticFix(
+                        title=f"initialize `{binding.name}` with `{default_val}`",
+                        edits=(
+                            TextEdit(
+                                file=dspan.file,
+                                start_line=dspan.end_line,
+                                start_col=dspan.end_col,
+                                end_line=dspan.end_line,
+                                end_col=dspan.end_col,
+                                new_text=f" := {default_val}",
+                            ),
+                        ),
+                        confidence="likely",
+                    )
+                )
+            fixes.append(
+                DiagnosticFix(
+                    title=f"explicitly opt out with `:= uninit`",
+                    edits=(
+                        TextEdit(
+                            file=dspan.file,
+                            start_line=dspan.end_line,
+                            start_col=dspan.end_col,
+                            end_line=dspan.end_line,
+                            end_col=dspan.end_col,
+                            new_text=" := uninit",
+                        ),
+                    ),
+                    confidence="possible",
+                )
+            )
+        self.errors.error(
+            code="E2015",
+            message=f"use of possibly uninitialized variable `{binding.name}`",
+            span=use_span,
+            hint=f"initialize `{binding.name}` at declaration (`:= 0` or `:= uninit`) or assign it on all paths",
+            kind="uninitialized_var",
+            related=tuple(related),
+            facts={
+                "variable": binding.name,
+                "type": binding.ty.pretty(),
+            },
+            fixes=tuple(fixes),
+        )
 
     def _check_visibility(
         self, def_file: str, is_pub: bool, kind: str, name: str, use_span: SourceSpan
@@ -653,7 +1256,12 @@ class TypeChecker:
         self._collect_top_items()
         for item in self.prog.items:
             if isinstance(item, FnDef):
-                self._check_fn_def(item)
+                try:
+                    self._check_fn_def(item)
+                except ZcError as exc:
+                    self.errors.extend(exc.diagnostics)
+
+        self.errors.raise_if_errors()
 
         typed = TypedProgram(
             program=self.prog,
@@ -671,6 +1279,11 @@ class TypeChecker:
             consts=self.consts,
             cond_opt_unwraps=self.cond_opt_unwraps,
             sizeof_types=self.sizeof_types,
+            flags=self.flags,
+            flags_member_refs=self.flags_member_refs,
+            array_init_plans=self.array_init_plans,
+            block_yield_targets=self.block_yield_targets,
+            block_has_yields=self.block_has_yields,
         )
         return TypeCheckResult(typed_program=typed, warnings=tuple(self.warnings))
 
@@ -682,6 +1295,7 @@ class TypeChecker:
         raw_enums: Dict[str, EnumDef] = {}
         raw_structs: Dict[str, StructDef] = {}
         raw_opaques: Dict[str, OpaqueDef] = {}
+        raw_flags: Dict[str, FlagsDef] = {}
         seen_fn_names: Set[str] = set()
 
         # Detect modules that opt into module-level `pub` visibility
@@ -691,6 +1305,8 @@ class TypeChecker:
             elif isinstance(item, StructDef) and (item.is_pub or any(f.is_pub for f in item.fields)):
                 self._strict_pub_modules.add(item.span.file)
             elif isinstance(item, EnumDef) and item.is_pub:
+                self._strict_pub_modules.add(item.span.file)
+            elif isinstance(item, FlagsDef) and item.is_pub:
                 self._strict_pub_modules.add(item.span.file)
             elif isinstance(item, ConstDef) and item.is_pub:
                 self._strict_pub_modules.add(item.span.file)
@@ -706,7 +1322,12 @@ class TypeChecker:
                         message=f"cannot redefine built-in type `{item.name}`",
                         span=item.span,
                     )
-                if item.name in raw_enums or item.name in raw_structs or item.name in raw_opaques:
+                if (
+                    item.name in raw_enums
+                    or item.name in raw_structs
+                    or item.name in raw_opaques
+                    or item.name in raw_flags
+                ):
                     raise ZcError.single(
                         code="E2004",
                         message=f"duplicate type definition `{item.name}`",
@@ -724,6 +1345,51 @@ class TypeChecker:
                     ast_node=item,
                     is_pub=item.is_pub,
                 )
+            elif isinstance(item, FlagsDef):
+                if item.name in _RESERVED_TYPE_NAMES:
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"cannot redefine built-in type `{item.name}`",
+                        span=item.span,
+                    )
+                if (
+                    item.name in raw_enums
+                    or item.name in raw_structs
+                    or item.name in raw_opaques
+                    or item.name in raw_flags
+                ):
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"duplicate type definition `{item.name}`",
+                        span=item.span,
+                    )
+                if item.underlying_type is None:
+                    u_prim = U32_TY
+                    bit_w = 32
+                else:
+                    u_res = self._resolve_te(item.underlying_type, allow_void=False)
+                    u_info = int_type_info(u_res)
+                    if u_info is None or u_info[0]:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`flags {item.name}` underlying type must be an unsigned integer (`u8`, `u16`, `u32`, `u64`, or `u1..u64`), found `{u_res.pretty()}`",
+                            span=item.underlying_type.span,
+                        )
+                    assert isinstance(u_res, PrimTy)
+                    u_prim = u_res
+                    bit_w = u_info[1]
+                raw_flags[item.name] = item
+                self.flags[item.name] = FlagsDefInfo(
+                    name=item.name,
+                    underlying=u_prim,
+                    bit_width=bit_w,
+                    mask_all=(1 << bit_w) - 1,
+                    members=(),
+                    member_map={},
+                    attrs=item.attrs,
+                    ast_node=item,
+                    is_pub=item.is_pub,
+                )
             elif isinstance(item, StructDef):
                 if item.name in _RESERVED_TYPE_NAMES:
                     raise ZcError.single(
@@ -731,7 +1397,12 @@ class TypeChecker:
                         message=f"cannot redefine built-in type `{item.name}`",
                         span=item.span,
                     )
-                if item.name in raw_enums or item.name in raw_structs or item.name in raw_opaques:
+                if (
+                    item.name in raw_enums
+                    or item.name in raw_structs
+                    or item.name in raw_opaques
+                    or item.name in raw_flags
+                ):
                     raise ZcError.single(
                         code="E2004",
                         message=f"duplicate type definition `{item.name}`",
@@ -757,7 +1428,12 @@ class TypeChecker:
                         message=f"cannot redefine built-in type `{item.name}`",
                         span=item.span,
                     )
-                if item.name in raw_enums or item.name in raw_structs or item.name in raw_opaques:
+                if (
+                    item.name in raw_enums
+                    or item.name in raw_structs
+                    or item.name in raw_opaques
+                    or item.name in raw_flags
+                ):
                     raise ZcError.single(
                         code="E2004",
                         message=f"duplicate type definition `{item.name}`",
@@ -771,6 +1447,84 @@ class TypeChecker:
                     cimport_header=item.cimport_header,
                     cimport_is_ptr_typedef=item.cimport_is_ptr_typedef,
                 )
+
+        # Pass 1a-flags: evaluate `flags` member bit values & verify bitwidth/range
+        for name, fdef in raw_flags.items():
+            fplaceholder = self.flags[name]
+            bit_w = fplaceholder.bit_width
+            mask_all = fplaceholder.mask_all
+            u_prim = fplaceholder.underlying
+            next_bit = 0
+            member_vals: Dict[str, int] = {}
+            members_list: List[FlagMemberInfo] = []
+            member_map: Dict[str, FlagMemberInfo] = {}
+            for m in fdef.members:
+                if m.name in member_map:
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"duplicate flag member `{m.name}` in `flags {name}`",
+                        span=m.span,
+                    )
+                if m.value is None:
+                    if next_bit >= bit_w:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=(
+                                f"auto-bit flag `{name}.{m.name}` requires bit {next_bit}, "
+                                f"which exceeds `{u_prim.name}` width ({bit_w} bits)"
+                            ),
+                            span=m.span,
+                            hint=f"widen `{name}` underlying type (e.g. `: u{min(64, max(16, bit_w * 2))}`) or assign an explicit mask value",
+                            kind="flag_overflow",
+                            facts={
+                                "flags": name,
+                                "member": m.name,
+                                "bit_index": next_bit,
+                                "underlying": u_prim.name,
+                                "bit_width": bit_w,
+                            },
+                        )
+                    val = 1 << next_bit
+                    next_bit += 1
+                else:
+                    val = self._eval_flag_expr(m.value, name, member_vals, mask_all)
+                    if val < 0 or val > mask_all:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=(
+                                f"flag value `{val}` (`0x{val:x}`) for `{name}.{m.name}` "
+                                f"exceeds `{u_prim.name}` range (0..={mask_all})"
+                            ),
+                            span=m.span,
+                            kind="flag_overflow",
+                            facts={
+                                "flags": name,
+                                "member": m.name,
+                                "value": val,
+                                "underlying": u_prim.name,
+                                "max_value": mask_all,
+                            },
+                        )
+                member_vals[m.name] = val
+                minfo = FlagMemberInfo(
+                    name=m.name,
+                    value=val,
+                    is_explicit=(m.value is not None),
+                    ast_node=m,
+                )
+                members_list.append(minfo)
+                member_map[m.name] = minfo
+            self.flags[name] = FlagsDefInfo(
+                name=name,
+                underlying=u_prim,
+                bit_width=bit_w,
+                mask_all=mask_all,
+                members=tuple(members_list),
+                member_map=member_map,
+                attrs=fdef.attrs,
+                ast_node=fdef,
+                is_pub=fdef.is_pub,
+            )
 
         # Pass 1b: resolve struct fields & forbid ptr<T> inside structs
         for name, sdef in raw_structs.items():
@@ -786,9 +1540,7 @@ class TypeChecker:
                         span=f.span,
                     )
                 seen_fields.add(f.name)
-                fty = resolve_type_expr(
-                    f.type_expr, self.enums, self.structs, opaques=self.opaques
-                )
+                fty = self._resolve_te(f.type_expr)
                 if sdef.cimport_header is not None:
                     if isinstance(fty, SliceTy) or contains_slice_type(fty):
                         raise ZcError.single(
@@ -825,6 +1577,9 @@ class TypeChecker:
                         bit_w = iinfo[1]
                     elif fty == BOOL_TY:
                         bit_w = 1
+                    elif isinstance(fty, FlagsTy):
+                        fi_info = int_type_info(fty.underlying)
+                        bit_w = fi_info[1] if fi_info is not None else 32
                     elif (
                         isinstance(fty, StructTy)
                         and fty.name in raw_structs
@@ -837,7 +1592,7 @@ class TypeChecker:
                             code="E2001",
                             message=(
                                 f"`packed struct {name}` field `{f.name}` has unsupported type `{fty.pretty()}`; "
-                                "only integer (`u1`..`u64`, `i1`..`i64`), `bool`, and nested `packed struct` fields are allowed"
+                                "only integer (`u1`..`u64`, `i1`..`i64`), `bool`, `flags`, and nested `packed struct` fields are allowed"
                             ),
                             span=f.span,
                         )
@@ -893,6 +1648,9 @@ class TypeChecker:
                     bw = iinfo[1]
                 elif f.ty == BOOL_TY:
                     bw = 1
+                elif isinstance(f.ty, FlagsTy):
+                    fi_info = int_type_info(f.ty.underlying)
+                    bw = fi_info[1] if fi_info is not None else 32
                 else:
                     assert isinstance(f.ty, StructTy)
                     bw = _resolve_packed_bits(f.ty.name)
@@ -930,12 +1688,44 @@ class TypeChecker:
             if sinfo.layout == "packed":
                 _resolve_packed_bits(sname)
 
-        # Pass 1c: resolve enum variants & forbid ptr<T> inside enums
+        # Pass 1c: resolve enum variants, underlying integer types & discriminants, forbid ptr<T> inside enums
         for name, edef in raw_enums.items():
+            underlying_ty: Optional[PrimTy] = None
+            disc_bounds: Optional[Tuple[int, int]] = None
+            if edef.underlying_type is not None:
+                u_res = self._resolve_te(edef.underlying_type, allow_void=False)
+                u_info = int_type_info(u_res)
+                if u_info is None:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`enum {name}` underlying type must be an integer (`u1..u64` / `i8..i64`), found `{u_res.pretty()}`",
+                        span=edef.underlying_type.span,
+                    )
+                assert isinstance(u_res, PrimTy)
+                if any(v.payload_types for v in edef.variants):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`enum {name}: {u_res.name}` with explicit underlying integer type cannot contain payload variants",
+                        span=edef.span,
+                        hint="remove the `: " + u_res.name + "` underlying type for tagged-union enums, or remove variant payloads",
+                    )
+                underlying_ty = u_res
+                disc_bounds = int_type_bounds(u_res)
+            elif any(v.discriminant is not None for v in edef.variants):
+                if any(v.payload_types for v in edef.variants):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"enum `{name}` with explicit discriminants cannot contain payload variants",
+                        span=edef.span,
+                    )
+
             seen_vars: Set[str] = set()
+            seen_discs: Dict[int, str] = {}
+            variant_vals: Dict[str, int] = {}
             vars_list: List[EnumVariantInfo] = []
             var_map: Dict[str, EnumVariantInfo] = {}
-            for tag, v in enumerate(edef.variants):
+            next_disc = 0
+            for v in edef.variants:
                 if v.name in seen_vars:
                     raise ZcError.single(
                         code="E2004",
@@ -945,9 +1735,7 @@ class TypeChecker:
                 seen_vars.add(v.name)
                 ptypes: List[Type] = []
                 for pt_expr in v.payload_types:
-                    pty = resolve_type_expr(
-                        pt_expr, self.enums, self.structs, opaques=self.opaques
-                    )
+                    pty = self._resolve_te(pt_expr)
                     if (
                         isinstance(pty, (PtrTy, OpaqueTy, SliceTy))
                         or contains_ptr_type(pty)
@@ -960,6 +1748,48 @@ class TypeChecker:
                             hint="relocatable enums cannot store raw `ptr<T>`, `opaque` handles, or borrowed slices",
                         )
                     ptypes.append(pty)
+                if v.discriminant is not None:
+                    dval = self._eval_const_int_expr(v.discriminant, extra_consts=variant_vals)
+                    if dval is None:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"discriminant for enum variant `{name}.{v.name}` must be a compile-time constant integer",
+                            span=v.discriminant.span,
+                        )
+                    tag = dval
+                else:
+                    tag = next_disc
+                next_disc = tag + 1
+                if disc_bounds is not None:
+                    lo, hi = disc_bounds
+                    if tag < lo or tag > hi:
+                        assert underlying_ty is not None
+                        raise ZcError.single(
+                            code="E2001",
+                            message=(
+                                f"enum discriminant `{tag}` for `{name}.{v.name}` is out of range "
+                                f"for `{underlying_ty.name}` ({lo}..={hi})"
+                            ),
+                            span=v.span,
+                            kind="enum_discriminant_overflow",
+                            facts={
+                                "enum": name,
+                                "variant": v.name,
+                                "discriminant": tag,
+                                "underlying": underlying_ty.name,
+                                "min_value": lo,
+                                "max_value": hi,
+                            },
+                        )
+                if underlying_ty is not None or any(vv.discriminant is not None for vv in edef.variants):
+                    if tag in seen_discs:
+                        raise ZcError.single(
+                            code="E2004",
+                            message=f"duplicate discriminant value `{tag}` for `{name}.{v.name}` (already assigned to `{name}.{seen_discs[tag]}`)",
+                            span=v.span,
+                        )
+                    seen_discs[tag] = v.name
+                variant_vals[v.name] = tag
                 vinfo = EnumVariantInfo(
                     name=v.name, tag=tag, payload_types=tuple(ptypes), ast_node=v
                 )
@@ -973,6 +1803,8 @@ class TypeChecker:
                 is_flat_value=True,
                 attrs=edef.attrs,
                 ast_node=edef,
+                is_pub=edef.is_pub,
+                underlying_type=underlying_ty,
             )
 
         # Check direct struct cycles (without indirection)
@@ -1009,6 +1841,7 @@ class TypeChecker:
                 attrs=einfo.attrs,
                 ast_node=einfo.ast_node,
                 is_pub=einfo.is_pub,
+                underlying_type=einfo.underlying_type,
             )
 
         # Pass 1d: collect & validate extern "C" and fn signatures first so C-ABI structs are known
@@ -1153,9 +1986,7 @@ class TypeChecker:
                 self._push_scope()
                 try:
                     if item.type_expr is not None:
-                        cty = resolve_type_expr(
-                            item.type_expr, self.enums, self.structs, opaques=self.opaques, allow_void=False
-                        )
+                        cty = self._resolve_te(item.type_expr, allow_void=False)
                         self._check_expr(item.init, cty)
                     else:
                         cty = self._synth_expr(item.init)
@@ -1171,13 +2002,109 @@ class TypeChecker:
                     is_pub=item.is_pub,
                 )
 
-    def _eval_const_int_expr(self, expr: Expr) -> Optional[int]:
+    def _eval_flag_expr(
+        self,
+        expr: Expr,
+        flags_name: str,
+        member_vals: Dict[str, int],
+        mask_all: int,
+    ) -> int:
+        if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
+            return int(expr.value)
+        if isinstance(expr, IdentExpr):
+            if expr.name in member_vals:
+                return member_vals[expr.name]
+            if expr.name in self.consts and self.consts[expr.name].const_int is not None:
+                return int(self.consts[expr.name].const_int)
+            raise ZcError.single(
+                code="E2001",
+                message=f"unknown flag member or constant `{expr.name}` in `flags {flags_name}`",
+                span=expr.span,
+            )
+        if isinstance(expr, PathExpr) and expr.qualifier == flags_name:
+            if expr.member in member_vals:
+                return member_vals[expr.member]
+            raise ZcError.single(
+                code="E2001",
+                message=f"unknown flag member `{expr.member}` in `flags {flags_name}`",
+                span=expr.span,
+            )
+        if (
+            isinstance(expr, FieldExpr)
+            and isinstance(expr.target, IdentExpr)
+            and expr.target.name == flags_name
+        ):
+            if expr.field in member_vals:
+                return member_vals[expr.field]
+            raise ZcError.single(
+                code="E2001",
+                message=f"unknown flag member `{expr.field}` in `flags {flags_name}`",
+                span=expr.span,
+            )
+        if isinstance(expr, UnaryExpr):
+            v = self._eval_flag_expr(expr.operand, flags_name, member_vals, mask_all)
+            if expr.op == "~":
+                return (~v) & mask_all
+            if expr.op == "-":
+                return -v
+            raise ZcError.single(
+                code="E2001",
+                message=f"unsupported unary operator `{expr.op}` in `flags {flags_name}` expression",
+                span=expr.span,
+            )
+        if isinstance(expr, BinExpr):
+            lv = self._eval_flag_expr(expr.left, flags_name, member_vals, mask_all)
+            rv = self._eval_flag_expr(expr.right, flags_name, member_vals, mask_all)
+            if expr.op == "|":
+                return lv | rv
+            if expr.op == "&":
+                return lv & rv
+            if expr.op == "^":
+                return lv ^ rv
+            if expr.op == "<<":
+                if rv < 0 or rv >= 64:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"shift count `{rv}` out of bounds in `flags {flags_name}`",
+                        span=expr.span,
+                    )
+                return lv << rv
+            if expr.op == ">>":
+                if rv < 0 or rv >= 64:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"shift count `{rv}` out of bounds in `flags {flags_name}`",
+                        span=expr.span,
+                    )
+                return lv >> rv
+            if expr.op == "+":
+                return lv + rv
+            if expr.op == "-":
+                return lv - rv
+            raise ZcError.single(
+                code="E2001",
+                message=f"unsupported binary operator `{expr.op}` in `flags {flags_name}` expression",
+                span=expr.span,
+            )
+        raise ZcError.single(
+            code="E2001",
+            message=f"invalid constant expression `{type(expr).__name__}` in `flags {flags_name}`",
+            span=getattr(expr, "span", None),
+        )
+
+    def _eval_const_int_expr(
+        self, expr: Expr, *, extra_consts: Optional[Dict[str, int]] = None
+    ) -> Optional[int]:
         if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
             return expr.value
-        if isinstance(expr, IdentExpr) and expr.name in self.consts:
-            return self.consts[expr.name].const_int
+        if isinstance(expr, IdentExpr):
+            if extra_consts is not None and expr.name in extra_consts:
+                return extra_consts[expr.name]
+            if expr.name in self.consts:
+                return self.consts[expr.name].const_int
+            return None
         if isinstance(expr, UnaryExpr):
-            v = self._eval_const_int_expr(expr.operand)
+            v = self._eval_const_int_expr(expr.operand, extra_consts=extra_consts)
             if v is None:
                 return None
             if expr.op == "-":
@@ -1186,8 +2113,8 @@ class TypeChecker:
                 return ~v
             return None
         if isinstance(expr, BinExpr):
-            lv = self._eval_const_int_expr(expr.left)
-            rv = self._eval_const_int_expr(expr.right)
+            lv = self._eval_const_int_expr(expr.left, extra_consts=extra_consts)
+            rv = self._eval_const_int_expr(expr.right, extra_consts=extra_consts)
             if lv is None or rv is None:
                 return None
             if expr.op == "+":
@@ -1243,9 +2170,7 @@ class TypeChecker:
             self._check_struct_type_cycle(ty.elem, visiting, span)
 
     def _resolve_param(self, p: Param, *, allow_struct_by_ref: bool = False) -> ParamInfo:
-        pty = resolve_type_expr(
-            p.type_expr, self.enums, self.structs, opaques=self.opaques, allow_void=False
-        )
+        pty = self._resolve_te(p.type_expr, allow_void=False)
         exp_mult = mult_from_qual(p.mult)
         if exp_mult is not None:
             mult = exp_mult
@@ -1293,9 +2218,7 @@ class TypeChecker:
         if efn.return_type is None:
             ret_ty: Type = UNIT_TY
         else:
-            ret_ty = resolve_type_expr(
-                efn.return_type, self.enums, self.structs, opaques=self.opaques, allow_void=True
-            )
+            ret_ty = self._resolve_te(efn.return_type, allow_void=True)
             if ret_ty == VOID_TY:
                 ret_ty = UNIT_TY
             err = is_ffi_allowed_type(
@@ -1321,7 +2244,9 @@ class TypeChecker:
     def _is_zeroable_type(self, ty: Type) -> bool:
         if isinstance(ty, PrimTy):
             return ty.name not in ("void", "unit", "cstr")
-        if isinstance(ty, (OpaqueTy, PtrTy)):
+        if isinstance(ty, (OpaqueTy, PtrTy, FlagsTy)):
+            return True
+        if isinstance(ty, EnumTy) and ty.name in self.enums and self.enums[ty.name].underlying_type is not None:
             return True
         if isinstance(ty, FixedArrayTy):
             return self._is_zeroable_type(ty.elem)
@@ -1347,9 +2272,7 @@ class TypeChecker:
         if fdef.return_type is None:
             ret_ty: Type = UNIT_TY
         else:
-            ret_ty = resolve_type_expr(
-                fdef.return_type, self.enums, self.structs, opaques=self.opaques, allow_void=True
-            )
+            ret_ty = self._resolve_te(fdef.return_type, allow_void=True)
             if ret_ty == VOID_TY:
                 ret_ty = UNIT_TY
 
@@ -1403,10 +2326,25 @@ class TypeChecker:
         is_mut: bool,
         mult: Optional[Mult],
         span: SourceSpan,
-    ) -> None:
-        self._scopes[-1][name] = _VarBinding(
-            name=name, ty=ty, is_mut=is_mut, mult=mult, span=span
+        *,
+        initialized: bool = True,
+        decl_span: Optional[SourceSpan] = None,
+    ) -> _VarBinding:
+        vid = self._next_var_id
+        self._next_var_id += 1
+        binding = _VarBinding(
+            name=name,
+            ty=ty,
+            is_mut=is_mut,
+            mult=mult,
+            span=span,
+            var_id=vid,
+            decl_span=decl_span or span,
         )
+        self._scopes[-1][name] = binding
+        if initialized:
+            self._assigned.add(vid)
+        return binding
 
     def _lookup(self, name: str) -> Optional[_VarBinding]:
         for scope in reversed(self._scopes):
@@ -1421,20 +2359,45 @@ class TypeChecker:
     def _check_fn_def(self, fdef: FnDef) -> None:
         finfo = self.fns[fdef.name]
         self._scopes = [{}]
-        for p in finfo.params:
-            self._bind(p.name, p.ty, p.is_mut, p.explicit_mult, p.ast_node.span)
         saved_ret = self._current_return_type
+        saved_fn_name = self._current_fn_name
+        saved_fn_ret_span = self._current_fn_ret_span
         saved_loop_labels = self._loop_labels
+        saved_block_frames = self._block_frames
         saved_raw_depth = self._raw_depth
+        saved_assigned = self._assigned
+        saved_missing = self._missing_branch_spans
+        saved_div = self._cf_diverged
+        saved_targets = self._cf_escaped_targets
+        saved_guards = self._branch_guards
+
+        self._assigned = set()
+        self._missing_branch_spans = {}
+        self._cf_diverged = False
+        self._cf_escaped_targets = set()
+        self._branch_guards = _BranchGuardState()
+        for p in finfo.params:
+            self._bind(p.name, p.ty, p.is_mut, p.explicit_mult, p.ast_node.span, initialized=True)
         self._current_return_type = finfo.return_type
+        self._current_fn_name = fdef.name
+        self._current_fn_ret_span = fdef.return_type.span if fdef.return_type is not None else fdef.span
         self._loop_labels = []
+        self._block_frames = []
         self._raw_depth = 0
         try:
             self._check_block(fdef.body, expected=finfo.return_type)
         finally:
             self._current_return_type = saved_ret
+            self._current_fn_name = saved_fn_name
+            self._current_fn_ret_span = saved_fn_ret_span
             self._loop_labels = saved_loop_labels
+            self._block_frames = saved_block_frames
             self._raw_depth = saved_raw_depth
+            self._assigned = saved_assigned
+            self._missing_branch_spans = saved_missing
+            self._cf_diverged = saved_div
+            self._cf_escaped_targets = saved_targets
+            self._branch_guards = saved_guards
             self._scopes = []
 
     def _record_expr(self, expr: Expr, ty: Type) -> Type:
@@ -1485,7 +2448,7 @@ class TypeChecker:
         return False
 
     def _stmt_diverges(self, stmt: Stmt) -> bool:
-        if isinstance(stmt, (ReturnStmt, BreakStmt, ContinueStmt)):
+        if isinstance(stmt, (ReturnStmt, BreakStmt, ContinueStmt, BlockYieldStmt)):
             return True
         if isinstance(stmt, ExprStmt):
             return self._expr_diverges(stmt.expr)
@@ -1495,6 +2458,8 @@ class TypeChecker:
         if isinstance(expr, Block):
             return self._block_diverges(expr)
         if isinstance(expr, RegionExpr):
+            return self._block_diverges(expr.body)
+        if isinstance(expr, RawBlockExpr):
             return self._block_diverges(expr.body)
         if isinstance(expr, IfExpr):
             if expr.else_branch is None:
@@ -1509,48 +2474,472 @@ class TypeChecker:
             return all(self._expr_diverges(a.body) for a in expr.arms)
         return False
 
+    def _bind_let_pattern_error(self, bind: LetBind, span: SourceSpan, ty: Type = ERROR_TY) -> None:
+        """Bind names from a failed `LetStmt` to `ty` (default `ERROR_TY`) to suppress cascading errors."""
+        if isinstance(bind, IdentBind):
+            self.bind_types[id(bind)] = ty
+            self._bind(
+                bind.name,
+                ty,
+                is_mut=bind.is_mut,
+                mult=mult_from_qual(bind.mult),
+                span=bind.span,
+                initialized=True,
+                decl_span=span,
+            )
+        elif isinstance(bind, TupleBind):
+            self.bind_types[id(bind)] = ty
+            for sub in bind.elems:
+                self._bind_let_pattern_error(sub, span, ERROR_TY)
+
     def _check_block(self, block: Block, expected: Optional[Type]) -> Type:
-        self._push_scope()
-        for st in block.stmts:
-            self._check_stmt(st)
-
-        if block.tail_expr is not None:
-            if expected is not None:
-                res_ty = self._check_expr(block.tail_expr, expected)
-            else:
-                res_ty = self._synth_expr(block.tail_expr)
-        else:
-            if self._block_diverges(block) and expected is not None:
-                res_ty = expected
-            else:
-                res_ty = UNIT_TY
-                if expected is not None and not is_unit_or_void(expected):
-                    self._pop_scope()
+        if block.label is not None:
+            for existing in self._block_frames:
+                if existing.label == block.label:
                     raise ZcError.single(
-                        code="E2001",
-                        message=f"block returns `unit`, expected `{expected.pretty()}`",
+                        code="E2004",
+                        message=f"duplicate nested block label `{block.label}`",
                         span=block.span,
+                        related=(
+                            RelatedSpan(
+                                existing.block_span,
+                                f"outer block label `{block.label}` defined here",
+                                role="definition",
+                            ),
+                        ),
                     )
+        bid = id(block)
+        frame = _BlockYieldFrame(
+            block_id=bid,
+            label=block.label,
+            expected=expected,
+            yield_types=[],
+            block_span=block.span,
+        )
+        self._push_scope()
+        self._block_frames.append(frame)
+        self._cf_diverged = False
+        self._cf_escaped_targets = set()
+        try:
+            for st in block.stmts:
+                try:
+                    self._check_stmt(st)
+                except ZcError as exc:
+                    self.errors.extend(exc.diagnostics)
+                    if isinstance(st, LetStmt):
+                        # Preserve explicit annotation type if resolvable, else poison with ERROR_TY
+                        fallback_ty: Type = ERROR_TY
+                        if st.type_expr is not None:
+                            try:
+                                fallback_ty = self._resolve_te(st.type_expr, allow_void=False)
+                            except ZcError:
+                                fallback_ty = ERROR_TY
+                        self._bind_let_pattern_error(st.bind, st.span, fallback_ty)
 
-        self._pop_scope()
+            non_err_yields = [
+                (yt, ysp) for yt, ysp in frame.yield_types if not is_error_type(yt)
+            ]
+            first_yield: Optional[Tuple[Type, SourceSpan]] = (
+                non_err_yields[0] if non_err_yields else None
+            )
+
+            if block.tail_expr is not None:
+                eff_expected = expected
+                tail_related: Tuple[RelatedSpan, ...] = ()
+                if eff_expected is None and first_yield is not None:
+                    eff_expected = first_yield[0]
+                    tail_related = (
+                        RelatedSpan(
+                            first_yield[1],
+                            f"block first yielded `{first_yield[0].pretty()}` here",
+                            role="expected",
+                        ),
+                    )
+                try:
+                    if eff_expected is not None and not is_error_type(eff_expected):
+                        res_ty = self._check_expr(block.tail_expr, eff_expected)
+                    else:
+                        res_ty = self._synth_expr(block.tail_expr)
+                except ZcError as exc:
+                    if tail_related and exc.diagnostics and not exc.diagnostics[0].related:
+                        d0 = exc.diagnostics[0]
+                        self.errors.add(
+                            Diagnostic(
+                                code=d0.code,
+                                severity=d0.severity,
+                                message=d0.message,
+                                span=d0.span,
+                                hint=d0.hint,
+                                kind=d0.kind,
+                                root=d0.root,
+                                related=tail_related,
+                                facts=dict(d0.facts),
+                                fixes=d0.fixes,
+                            )
+                        )
+                        self.errors.extend(exc.diagnostics[1:])
+                    else:
+                        self.errors.extend(exc.diagnostics)
+                    res_ty = ERROR_TY
+
+                # Re-check yields that may have been emitted INSIDE `block.tail_expr`
+                # (e.g. `lbl: { if c { => :lbl 1i32 } }` or `lbl: { if c { => :lbl 1i32 } else { => :lbl 2i32 } }`)
+                post_non_err_yields = [
+                    (yt, ysp) for yt, ysp in frame.yield_types if not is_error_type(yt)
+                ]
+                if post_non_err_yields:
+                    fy_ty, fy_sp = post_non_err_yields[0]
+                    if self._cf_diverged:
+                        # `tail_expr` unconditionally exited (via `=> :lbl` / `return`); block result is the yield type!
+                        res_ty = expected if (expected is not None and not is_error_type(expected)) else fy_ty
+                    elif not is_error_type(res_ty) and res_ty != fy_ty:
+                        if is_unit_or_void(res_ty) and not is_unit_or_void(fy_ty):
+                            self.errors.error(
+                                code="E2001",
+                                message=f"block may fall through with `unit`, but yields `{fy_ty.pretty()}`",
+                                span=block.span,
+                                kind="type_mismatch",
+                                related=(
+                                    RelatedSpan(
+                                        fy_sp,
+                                        f"block yields `{fy_ty.pretty()}` here",
+                                        role="expected",
+                                    ),
+                                ),
+                                facts={
+                                    "expected_type": fy_ty.pretty(),
+                                    "found_type": "unit",
+                                },
+                            )
+                        else:
+                            self.errors.error(
+                                code="E2001",
+                                message=f"block tail expression has type `{res_ty.pretty()}`, expected `{fy_ty.pretty()}`",
+                                span=block.tail_expr.span,
+                                kind="type_mismatch",
+                                related=(
+                                    RelatedSpan(
+                                        fy_sp,
+                                        f"block yields `{fy_ty.pretty()}` here",
+                                        role="expected",
+                                    ),
+                                ),
+                                facts={
+                                    "expected_type": fy_ty.pretty(),
+                                    "found_type": res_ty.pretty(),
+                                },
+                            )
+                        res_ty = ERROR_TY
+            else:
+                block_terminated = self._cf_diverged
+                if frame.yield_types:
+                    y_ty = (
+                        expected
+                        if (expected is not None and not is_error_type(expected))
+                        else (first_yield[0] if first_yield is not None else ERROR_TY)
+                    )
+                    if not block_terminated and not is_unit_or_void(y_ty) and not is_error_type(y_ty):
+                        rel = (
+                            (
+                                RelatedSpan(
+                                    first_yield[1],
+                                    f"block yields `{first_yield[0].pretty()}` here",
+                                    role="expected",
+                                ),
+                            )
+                            if first_yield is not None
+                            else ()
+                        )
+                        self.errors.error(
+                            code="E2001",
+                            message=f"block may fall through with `unit`, but yields `{y_ty.pretty()}`",
+                            span=block.span,
+                            kind="type_mismatch",
+                            related=rel,
+                            facts={
+                                "expected_type": y_ty.pretty(),
+                                "found_type": "unit",
+                            },
+                        )
+                    res_ty = y_ty
+                elif block_terminated and expected is not None:
+                    res_ty = expected
+                else:
+                    res_ty = UNIT_TY
+                    if (
+                        expected is not None
+                        and not is_error_type(expected)
+                        and not is_unit_or_void(expected)
+                    ):
+                        self.errors.error(
+                            code="E2001",
+                            message=f"block returns `unit`, expected `{expected.pretty()}`",
+                            span=block.span,
+                            kind="type_mismatch",
+                            facts={
+                                "expected_type": expected.pretty(),
+                                "found_type": "unit",
+                            },
+                        )
+                        res_ty = ERROR_TY
+
+            # Update control-flow divergence exiting THIS block:
+            # If any path yielded directly to THIS block (`bid`), this block produces a value
+            # and code after it is reachable (`_cf_diverged = False`).
+            if self._cf_diverged:
+                if bid in self._cf_escaped_targets:
+                    self._cf_diverged = False
+                    self._cf_escaped_targets = set()
+        finally:
+            self._block_frames.pop()
+            self._pop_scope()
         return self._record_expr(block, res_ty)
 
     def _check_stmt(self, stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
             ann_ty: Optional[Type] = None
             if stmt.type_expr is not None:
-                ann_ty = resolve_type_expr(
-                    stmt.type_expr, self.enums, self.structs, opaques=self.opaques, allow_void=False
+                ann_ty = self._resolve_te(stmt.type_expr, allow_void=False)
+
+            # Case 1: uninitialized declaration `x: T` (definite assignment tracked)
+            if stmt.init is None:
+                if stmt.is_const:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="`const` declaration requires an initializer",
+                        span=stmt.span,
+                    )
+                if ann_ty is None:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="variable declaration without initializer requires an explicit type annotation",
+                        span=stmt.span,
+                    )
+                if not isinstance(stmt.bind, IdentBind):
+                    raise ZcError.single(
+                        code="E2001",
+                        message="tuple destructuring declaration requires an initializer",
+                        span=stmt.span,
+                    )
+                self.bind_types[id(stmt.bind)] = ann_ty
+                self._bind(
+                    stmt.bind.name,
+                    ann_ty,
+                    is_mut=stmt.bind.is_mut,
+                    mult=mult_from_qual(stmt.bind.mult),
+                    span=stmt.bind.span,
+                    initialized=False,
+                    decl_span=stmt.span,
                 )
+                return
+
+            # Case 2: explicit `uninit` opt-out `buf: u8[4096] := uninit`
+            if stmt.is_uninit or isinstance(stmt.init, UninitExpr):
+                if stmt.is_const:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="`const` declaration cannot be initialized with `uninit`",
+                        span=stmt.span,
+                    )
+                if ann_ty is None:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="`uninit` requires an explicit type annotation, e.g. `buf: u8[4096] := uninit`",
+                        span=stmt.span,
+                        hint="add `: Type` before `:= uninit`",
+                    )
+                self._record_expr(stmt.init, ann_ty)
+                self._bind_let_pattern(stmt.bind, ann_ty, stmt.span)
+                return
+
+            # Case 3: regular initialized declaration
             if ann_ty is not None:
-                init_ty = self._check_expr(stmt.init, ann_ty)
+                try:
+                    init_ty = self._check_expr(stmt.init, ann_ty)
+                except ZcError as exc:
+                    if stmt.type_expr is not None and exc.diagnostics and not exc.diagnostics[0].related:
+                        d0 = exc.diagnostics[0]
+                        rel = (
+                            RelatedSpan(
+                                stmt.type_expr.span,
+                                f"expected `{ann_ty.pretty()}` due to this type annotation",
+                                role="expected",
+                            ),
+                        )
+                        raise ZcError(
+                            (
+                                Diagnostic(
+                                    code=d0.code,
+                                    severity=d0.severity,
+                                    message=d0.message,
+                                    span=d0.span,
+                                    hint=d0.hint,
+                                    kind=d0.kind,
+                                    root=d0.root,
+                                    related=rel,
+                                    facts=dict(d0.facts),
+                                    fixes=d0.fixes,
+                                ),
+                                *exc.diagnostics[1:],
+                            ),
+                            exit_code=exc.exit_code,
+                        ) from exc
+                    raise
+                if is_error_type(init_ty):
+                    init_ty = ann_ty
             else:
                 init_ty = self._synth_expr(stmt.init)
             self._bind_let_pattern(stmt.bind, init_ty, stmt.span)
+            if isinstance(stmt.bind, IdentBind) and is_int_type(init_ty):
+                nb = self._lookup(stmt.bind.name)
+                if nb is not None:
+                    aff = self._extract_guard_affine(stmt.init)
+                    if aff is not None:
+                        if aff[0] is not None and aff[0] != nb.var_id:
+                            self._branch_guards.var_eq_affine[nb.var_id] = (aff[0], aff[1])
+                        elif aff[0] is None:
+                            self._branch_guards.refine_const_bound(nb.var_id, aff[1], aff[1])
+            return
+
+        if isinstance(stmt, BlockYieldStmt):
+            target_frame: Optional[_BlockYieldFrame] = None
+            if stmt.label is None:
+                if self._block_frames:
+                    target_frame = self._block_frames[-1]
+            else:
+                for fr in reversed(self._block_frames):
+                    if fr.label == stmt.label:
+                        target_frame = fr
+                        break
+            if target_frame is None:
+                if stmt.label is not None:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"unknown block label `:{stmt.label}`",
+                        span=stmt.span,
+                        hint="label must name an enclosing labeled block `lbl: { ... }`",
+                        kind="unknown_label",
+                        facts={"label": stmt.label},
+                    )
+                raise ZcError.single(
+                    code="E2001",
+                    message="block yield `=>` outside of block",
+                    span=stmt.span,
+                )
+
+            self.block_yield_targets[id(stmt)] = target_frame.block_id
+            self.block_has_yields.add(target_frame.block_id)
+
+            prev_non_err = [
+                (yt, ysp) for yt, ysp in target_frame.yield_types if not is_error_type(yt)
+            ]
+            exp_ty: Optional[Type] = target_frame.expected
+            related_exp: Tuple[RelatedSpan, ...] = ()
+            if exp_ty is None and prev_non_err:
+                exp_ty = prev_non_err[0][0]
+                related_exp = (
+                    RelatedSpan(
+                        prev_non_err[0][1],
+                        f"previous block yield had type `{exp_ty.pretty()}` here",
+                        role="expected",
+                    ),
+                )
+
+            if stmt.value is None:
+                y_ty: Type = UNIT_TY
+                if exp_ty is not None and not is_error_type(exp_ty) and not is_unit_or_void(exp_ty):
+                    try:
+                        self._raise_type_mismatch(
+                            exp_ty,
+                            UNIT_TY,
+                            stmt.span,
+                            message=f"block yield returns `unit`, expected `{exp_ty.pretty()}`",
+                            related=related_exp,
+                        )
+                    except ZcError as exc:
+                        self.errors.extend(exc.diagnostics)
+                        y_ty = ERROR_TY
+            else:
+                try:
+                    if exp_ty is not None and not is_error_type(exp_ty):
+                        y_ty = self._check_expr(stmt.value, exp_ty)
+                    else:
+                        y_ty = self._synth_expr(stmt.value)
+                except ZcError as exc:
+                    if related_exp and exc.diagnostics and not exc.diagnostics[0].related:
+                        d0 = exc.diagnostics[0]
+                        self.errors.add(
+                            Diagnostic(
+                                code=d0.code,
+                                severity=d0.severity,
+                                message=d0.message,
+                                span=d0.span,
+                                hint=d0.hint,
+                                kind=d0.kind,
+                                root=d0.root,
+                                related=related_exp,
+                                facts=dict(d0.facts),
+                                fixes=d0.fixes,
+                            )
+                        )
+                        self.errors.extend(exc.diagnostics[1:])
+                    else:
+                        self.errors.extend(exc.diagnostics)
+                    y_ty = ERROR_TY
+
+            target_frame.yield_types.append((y_ty, stmt.span))
+            self._cf_diverged = True
+            self._cf_escaped_targets = {target_frame.block_id}
             return
 
         if isinstance(stmt, AssignStmt):
+            # Simple assignment `x = rhs` to a bare variable initializes `x` without reading `x` first!
+            if isinstance(stmt.target, IdentExpr) and stmt.op is None:
+                binding = self._lookup(stmt.target.name)
+                if binding is None:
+                    self._raise_unknown_symbol(
+                        stmt.target.name,
+                        stmt.target.span,
+                        is_call=False,
+                        message=f"undefined variable `{stmt.target.name}` in assignment",
+                    )
+                assert binding is not None
+                is_first_init = binding.var_id not in self._assigned
+                if not binding.is_mut and not is_first_init:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"cannot assign to immutable binding `{stmt.target.name}` (declare with `mut`)",
+                        span=stmt.span,
+                        related=(
+                            RelatedSpan(
+                                binding.span,
+                                f"`{stmt.target.name}` declared immutable here",
+                                role="definition",
+                            ),
+                        ),
+                    )
+                self._record_expr(stmt.target, binding.ty)
+                if not is_error_type(binding.ty):
+                    self._check_expr(stmt.value, binding.ty)
+                self._assigned.add(binding.var_id)
+                self._missing_branch_spans.pop(binding.var_id, None)
+                self._branch_guards.invalidate_var(binding.var_id)
+                if is_int_type(binding.ty):
+                    aff = self._extract_guard_affine(stmt.value)
+                    if aff is not None:
+                        if aff[0] is not None and aff[0] != binding.var_id:
+                            self._branch_guards.var_eq_affine[binding.var_id] = (aff[0], aff[1])
+                        elif aff[0] is None:
+                            self._branch_guards.refine_const_bound(binding.var_id, aff[1], aff[1])
+                return
+
             lhs_ty = self._check_lvalue(stmt.target, stmt.span)
+            if isinstance(stmt.target, IdentExpr):
+                b_mut = self._lookup(stmt.target.name)
+                if b_mut is not None:
+                    self._branch_guards.invalidate_var(b_mut.var_id)
+            if is_error_type(lhs_ty):
+                return
             if stmt.op is None:
                 self._check_expr(stmt.value, lhs_ty)
             elif stmt.op in ("+", "-", "*", "/"):
@@ -1560,6 +2949,8 @@ class TypeChecker:
                         message=f"compound assignment `{stmt.op}=` requires numeric target, found `{lhs_ty.pretty()}`",
                         span=stmt.span,
                     )
+                self._check_expr(stmt.value, lhs_ty)
+            elif stmt.op in ("&", "|", "^") and isinstance(lhs_ty, FlagsTy):
                 self._check_expr(stmt.value, lhs_ty)
             elif stmt.op in ("%", "&", "|", "^"):
                 if not is_int_type(lhs_ty):
@@ -1580,7 +2971,7 @@ class TypeChecker:
                     self._check_expr(stmt.value, lhs_ty)
                 else:
                     rty = self._synth_expr(stmt.value)
-                    if not is_int_type(rty):
+                    if not is_error_type(rty) and not is_int_type(rty):
                         raise ZcError.single(
                             code="E2001",
                             message=f"compound shift `{stmt.op}=` count must be integer, found `{rty.pretty()}`",
@@ -1603,12 +2994,31 @@ class TypeChecker:
                 )
             self._push_scope()
             self._loop_labels.append(stmt.label)
+            before_assigned = set(self._assigned)
+            before_guards = self._branch_guards.copy()
+            mut_vids = self._collect_mutated_var_ids(stmt.body)
+            for ci in stmt.cond_inits:
+                if not ci.is_decl:
+                    cb = self._lookup(ci.name)
+                    if cb is not None:
+                        mut_vids.add(cb.var_id)
+            for vid in mut_vids:
+                self._branch_guards.invalidate_var(vid)
             try:
                 self._check_cond_inits_and_cond(
                     stmt, stmt.cond_inits, stmt.cond, stmt.is_bare_decl_cond
                 )
+                self._extract_branch_facts(stmt.cond, True, self._branch_guards)
                 self._check_block(stmt.body, expected=None)
+                for vid in self._assigned - before_assigned:
+                    self._missing_branch_spans.setdefault(vid, stmt.span)
             finally:
+                self._assigned = before_assigned
+                self._cf_diverged = False
+                self._cf_escaped_targets = set()
+                self._branch_guards = before_guards
+                for vid in mut_vids:
+                    self._branch_guards.invalidate_var(vid)
                 self._loop_labels.pop()
                 self._pop_scope()
             return
@@ -1622,11 +3032,31 @@ class TypeChecker:
                 )
             idx_ty = self._unify_numeric_pair(stmt.start, stmt.end)
             self._push_scope()
-            self._bind(stmt.var, idx_ty, is_mut=False, mult=Mult.MANY, span=stmt.span)
+            before_assigned = set(self._assigned)
+            before_guards = self._branch_guards.copy()
+            mut_vids = self._collect_mutated_var_ids(stmt.body)
+            for vid in mut_vids:
+                self._branch_guards.invalidate_var(vid)
+            self._bind(stmt.var, idx_ty, is_mut=False, mult=Mult.MANY, span=stmt.span, initialized=True)
+            iv_b = self._lookup(stmt.var)
+            if iv_b is not None:
+                lo_c = self._eval_guard_const_int(stmt.start)
+                hi_c = self._eval_guard_const_int(stmt.end)
+                hi_inc = hi_c if (hi_c is None or stmt.inclusive) else (hi_c - 1)
+                if lo_c is not None or hi_inc is not None:
+                    self._branch_guards.refine_const_bound(iv_b.var_id, lo_c, hi_inc)
             self._loop_labels.append(stmt.label)
             try:
                 self._check_block(stmt.body, expected=None)
+                for vid in self._assigned - before_assigned:
+                    self._missing_branch_spans.setdefault(vid, stmt.span)
             finally:
+                self._assigned = before_assigned
+                self._cf_diverged = False
+                self._cf_escaped_targets = set()
+                self._branch_guards = before_guards
+                for vid in mut_vids:
+                    self._branch_guards.invalidate_var(vid)
                 self._loop_labels.pop()
                 self._pop_scope()
             return
@@ -1650,6 +3080,8 @@ class TypeChecker:
                     span=stmt.span,
                     hint="label must name an enclosing `for` or `while` loop",
                 )
+            self._cf_diverged = True
+            self._cf_escaped_targets = {None}
             return
 
         if isinstance(stmt, ContinueStmt):
@@ -1667,18 +3099,73 @@ class TypeChecker:
                     span=stmt.span,
                     hint="label must name an enclosing `for` or `while` loop",
                 )
+            self._cf_diverged = True
+            self._cf_escaped_targets = {None}
             return
 
         if isinstance(stmt, ReturnStmt):
             if stmt.value is None:
                 if not is_unit_or_void(self._current_return_type):
+                    rel = (
+                        (
+                            RelatedSpan(
+                                self._current_fn_ret_span,
+                                f"function `{self._current_fn_name}` returns `{self._current_return_type.pretty()}`",
+                                role="expected",
+                            ),
+                        )
+                        if self._current_fn_ret_span is not None
+                        else ()
+                    )
                     raise ZcError.single(
                         code="E2001",
                         message=f"`return;` with no value in function returning `{self._current_return_type.pretty()}`",
                         span=stmt.span,
+                        kind="type_mismatch",
+                        related=rel,
+                        facts={
+                            "expected_type": self._current_return_type.pretty(),
+                            "found_type": "unit",
+                        },
                     )
             else:
-                self._check_expr(stmt.value, self._current_return_type)
+                try:
+                    self._check_expr(stmt.value, self._current_return_type)
+                except ZcError as exc:
+                    if (
+                        self._current_fn_ret_span is not None
+                        and exc.diagnostics
+                        and not exc.diagnostics[0].related
+                    ):
+                        d0 = exc.diagnostics[0]
+                        rel = (
+                            RelatedSpan(
+                                self._current_fn_ret_span,
+                                f"function `{self._current_fn_name}` returns `{self._current_return_type.pretty()}`",
+                                role="expected",
+                            ),
+                        )
+                        raise ZcError(
+                            (
+                                Diagnostic(
+                                    code=d0.code,
+                                    severity=d0.severity,
+                                    message=d0.message,
+                                    span=d0.span,
+                                    hint=d0.hint,
+                                    kind=d0.kind,
+                                    root=d0.root,
+                                    related=rel,
+                                    facts=dict(d0.facts),
+                                    fixes=d0.fixes,
+                                ),
+                                *exc.diagnostics[1:],
+                            ),
+                            exit_code=exc.exit_code,
+                        ) from exc
+                    raise
+            self._cf_diverged = True
+            self._cf_escaped_targets = {None}
             return
 
         if isinstance(stmt, ExprStmt):
@@ -1700,9 +3187,15 @@ class TypeChecker:
                 is_mut=bind.is_mut,
                 mult=mult_from_qual(bind.mult),
                 span=bind.span,
+                initialized=True,
+                decl_span=span,
             )
             return
         if isinstance(bind, TupleBind):
+            if is_error_type(ty):
+                for sub_b in bind.elems:
+                    self._bind_let_pattern(sub_b, ERROR_TY, span)
+                return
             if not isinstance(ty, TupleTy):
                 raise ZcError.single(
                     code="E2001",
@@ -1735,11 +3228,15 @@ class TypeChecker:
             )
         binding = self._lookup(cur.name)
         if binding is None:
-            raise ZcError.single(
-                code="E2001",
+            self._raise_unknown_symbol(
+                cur.name,
+                cur.span,
+                is_call=False,
                 message=f"undefined variable `{cur.name}` in assignment",
-                span=cur.span,
             )
+        assert binding is not None
+        if is_error_type(binding.ty):
+            return ERROR_TY
         if not binding.is_mut and not (has_index and binding.mult == Mult.ONE):
             if has_index and isinstance(binding.ty, SliceTy) and binding.ty.is_mut:
                 pass
@@ -1800,6 +3297,8 @@ class TypeChecker:
 
         if l_unint and not r_unint:
             rt = self._synth_expr(right)
+            if is_error_type(rt):
+                return ERROR_TY
             if not is_int_type(rt):
                 raise ZcError.single(
                     code="E2001",
@@ -1810,6 +3309,8 @@ class TypeChecker:
             return rt
         if r_unint and not l_unint:
             lt = self._synth_expr(left)
+            if is_error_type(lt):
+                return ERROR_TY
             if not is_int_type(lt):
                 raise ZcError.single(
                     code="E2001",
@@ -1820,6 +3321,8 @@ class TypeChecker:
             return lt
         if l_unflt and not r_unflt:
             rt = self._synth_expr(right)
+            if is_error_type(rt):
+                return ERROR_TY
             if not is_float_type(rt):
                 raise ZcError.single(
                     code="E2001",
@@ -1830,6 +3333,8 @@ class TypeChecker:
             return rt
         if r_unflt and not l_unflt:
             lt = self._synth_expr(left)
+            if is_error_type(lt):
+                return ERROR_TY
             if not is_float_type(lt):
                 raise ZcError.single(
                     code="E2001",
@@ -1848,6 +3353,8 @@ class TypeChecker:
             return preferred
 
         lt = self._synth_expr(left)
+        if is_error_type(lt):
+            return ERROR_TY
         if not pred(lt):
             raise ZcError.single(
                 code="E2001",
@@ -1855,7 +3362,7 @@ class TypeChecker:
                 span=left.span,
             )
         rt = self._check_expr(right, lt)
-        return rt
+        return ERROR_TY if is_error_type(rt) else rt
 
     def _check_cond_inits_and_cond(
         self,
@@ -1871,24 +3378,26 @@ class TypeChecker:
             if ci.kind == "assign":
                 binding = self._lookup(ci.name)
                 if binding is None:
-                    raise ZcError.single(
-                        code="E2001",
+                    self._raise_unknown_symbol(
+                        ci.name,
+                        ci.span,
+                        is_call=False,
                         message=f"undefined variable `{ci.name}` in condition assignment",
-                        span=ci.span,
                     )
-                if not binding.is_mut:
+                assert binding is not None
+                is_first_init = binding.var_id not in self._assigned
+                if not binding.is_mut and not is_first_init:
                     raise ZcError.single(
                         code="E2001",
                         message=f"cannot assign to immutable binding `{ci.name}` in condition",
                         span=ci.span,
                     )
                 self._check_expr(ci.init, binding.ty)
+                self._assigned.add(binding.var_id)
             else:
                 ann_ty: Optional[Type] = None
                 if ci.type_expr is not None:
-                    ann_ty = resolve_type_expr(
-                        ci.type_expr, self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
+                    ann_ty = self._resolve_te(ci.type_expr, allow_void=False)
                 if ann_ty is not None:
                     init_ty = self._check_expr(ci.init, ann_ty)
                 else:
@@ -1896,11 +3405,11 @@ class TypeChecker:
                 if is_bare_decl_cond and len(cond_inits) == 1 and isinstance(init_ty, OptionTy):
                     self.cond_opt_unwraps[id(owner_node)] = init_ty.elem
                     self.bind_types[id(ci)] = init_ty.elem
-                    self._bind(ci.name, init_ty.elem, is_mut=True, mult=None, span=ci.span)
+                    self._bind(ci.name, init_ty.elem, is_mut=True, mult=None, span=ci.span, initialized=True)
                     self._record_expr(cond, init_ty.elem)
                     return
                 self.bind_types[id(ci)] = init_ty
-                self._bind(ci.name, init_ty, is_mut=True, mult=None, span=ci.span)
+                self._bind(ci.name, init_ty, is_mut=True, mult=None, span=ci.span, initialized=True)
         self._check_expr(cond, BOOL_TY)
 
     def _unsuffixed_int_lit_val(self, expr: Expr) -> Optional[int]:
@@ -1935,6 +3444,8 @@ class TypeChecker:
 
         if l_unint and not r_unint:
             rt = self._synth_expr(right)
+            if is_error_type(rt):
+                return
             if is_int_type(rt):
                 _check_unint_against(left, rt)
                 return
@@ -1942,6 +3453,8 @@ class TypeChecker:
             return
         if r_unint and not l_unint:
             lt = self._synth_expr(left)
+            if is_error_type(lt):
+                return
             if is_int_type(lt):
                 _check_unint_against(right, lt)
                 return
@@ -1949,17 +3462,23 @@ class TypeChecker:
             return
         if l_unflt and not r_unflt:
             rt = self._synth_expr(right)
+            if is_error_type(rt):
+                return
             self._check_expr(left, rt)
             return
         if r_unflt and not l_unflt:
             lt = self._synth_expr(left)
+            if is_error_type(lt):
+                return
             self._check_expr(right, lt)
             return
 
         lt = self._synth_expr(left)
+        if is_error_type(lt):
+            return
         if is_int_type(lt):
             rt = self._synth_expr(right)
-            if is_int_type(rt):
+            if is_error_type(rt) or is_int_type(rt):
                 return
             raise ZcError.single(
                 code="E2001",
@@ -1971,7 +3490,14 @@ class TypeChecker:
             return
         if is_eq:
             rt = self._check_expr(right, lt)
-            if not is_scalar(rt):
+            if is_error_type(rt):
+                return
+            is_unit_enum = (
+                isinstance(rt, EnumTy)
+                and rt.name in self.enums
+                and all(not v.payload_types for v in self.enums[rt.name].variants)
+            )
+            if not is_scalar(rt) and not is_unit_enum:
                 raise ZcError.single(
                     code="E2001",
                     message=f"cannot compare values of type `{rt.pretty()}` with `{op}`",
@@ -1996,20 +3522,225 @@ class TypeChecker:
                     span=span,
                 )
 
+    def _check_array_fill_expr(
+        self, expr: ArrayFillExpr, expected: Optional[FixedArrayTy]
+    ) -> Type:
+        if expected is None:
+            if expr.fill is not None:
+                raise ZcError.single(
+                    code="E2001",
+                    message="cannot infer fixed array length for `[..fill]` initializer; add an explicit `T[N]` type annotation",
+                    span=expr.span,
+                    hint="annotate the variable or target with an explicit fixed array type `T[N]`",
+                )
+            # Infer element type & size from prefix + entries (no `..fill`)
+            elem_ty: Optional[Type] = None
+            all_vals: List[Expr] = [*expr.prefix, *(ent.value for ent in expr.entries)]
+            if not all_vals:
+                raise ZcError.single(
+                    code="E2001",
+                    message="empty array initializer requires an explicit `T[N]` type annotation",
+                    span=expr.span,
+                )
+            for v in all_vals:
+                if not self._is_unsuffixed_int_lit(v) and not self._is_unsuffixed_float_lit(v):
+                    elem_ty = self._synth_expr(v)
+                    break
+            if elem_ty is None:
+                elem_ty = self._synth_expr(all_vals[0])
+            if is_error_type(elem_ty):
+                return self._record_expr(expr, ERROR_TY)
+            if (
+                isinstance(elem_ty, (PtrTy, OpaqueTy, SliceTy))
+                or contains_ptr_type(elem_ty, self.structs, self.enums)
+                or contains_slice_type(elem_ty, self.structs, self.enums)
+            ):
+                raise ZcError.single(
+                    code="E2006",
+                    message=f"raw pointer / opaque / borrowed slice type `{elem_ty.pretty()}` is forbidden inside fixed array",
+                    span=expr.span,
+                )
+            raw_plans: List[ArrayInitRangePlan] = []
+            max_end = len(expr.prefix)
+            for ent in expr.entries:
+                st_ty = self._synth_expr(ent.start)
+                if not is_error_type(st_ty) and not is_int_type(st_ty):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"array initializer index must be integer, found `{st_ty.pretty()}`",
+                        span=ent.start.span,
+                    )
+                lo = self._eval_const_int_expr(ent.start)
+                if lo is None:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="array initializer index must be a compile-time constant integer",
+                        span=ent.start.span,
+                    )
+                if ent.end is None:
+                    hi_excl = lo + 1
+                else:
+                    en_ty = self._synth_expr(ent.end)
+                    if not is_error_type(en_ty) and not is_int_type(en_ty):
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"array initializer range end must be integer, found `{en_ty.pretty()}`",
+                            span=ent.end.span,
+                        )
+                    hi_val = self._eval_const_int_expr(ent.end)
+                    if hi_val is None:
+                        raise ZcError.single(
+                            code="E2001",
+                            message="array initializer range end must be a compile-time constant integer",
+                            span=ent.end.span,
+                        )
+                    hi_excl = (hi_val + 1) if ent.inclusive else hi_val
+                if lo < 0 or hi_excl < lo:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"invalid array initializer range [{lo}, {hi_excl})",
+                        span=ent.span,
+                    )
+                if hi_excl > max_end:
+                    max_end = hi_excl
+                self._check_expr(ent.value, elem_ty)
+                raw_plans.append(ArrayInitRangePlan(start=lo, end=hi_excl, value=ent.value))
+            if max_end <= 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message="fixed array length must be positive",
+                    span=expr.span,
+                )
+            for el in expr.prefix:
+                self._check_expr(el, elem_ty)
+            covered: Set[int] = set(range(len(expr.prefix)))
+            for p in raw_plans:
+                covered.update(range(p.start, p.end))
+            for idx in range(max_end):
+                if idx not in covered:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"array initializer leaves index {idx} uninitialized; add a `..default` fill or cover all {max_end} elements",
+                        span=expr.span,
+                    )
+            self.array_init_plans[id(expr)] = ArrayInitPlan(
+                elem_ty=elem_ty,
+                size=max_end,
+                prefix=expr.prefix,
+                entries=tuple(raw_plans),
+                fill=None,
+            )
+            return self._record_expr(expr, FixedArrayTy(elem_ty, max_end))
+
+        size = expected.size
+        elem_ty = expected.elem
+        if len(expr.prefix) > size:
+            raise ZcError.single(
+                code="E2001",
+                message=f"array initializer has {len(expr.prefix)} prefix element(s), exceeding array length {size}",
+                span=expr.span,
+            )
+        for el in expr.prefix:
+            self._check_expr(el, elem_ty)
+
+        entry_plans: List[ArrayInitRangePlan] = []
+        for ent in expr.entries:
+            st_ty = self._synth_expr(ent.start)
+            if not is_error_type(st_ty) and not is_int_type(st_ty):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"array initializer index must be integer, found `{st_ty.pretty()}`",
+                    span=ent.start.span,
+                )
+            lo = self._eval_const_int_expr(ent.start)
+            if lo is None:
+                raise ZcError.single(
+                    code="E2001",
+                    message="array initializer index must be a compile-time constant integer",
+                    span=ent.start.span,
+                )
+            if ent.end is None:
+                if lo < 0 or lo >= size:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"array initializer index `{lo}` out of bounds for array of length {size} (0..{size})",
+                        span=ent.span,
+                    )
+                hi_excl = lo + 1
+            else:
+                en_ty = self._synth_expr(ent.end)
+                if not is_error_type(en_ty) and not is_int_type(en_ty):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"array initializer range end must be integer, found `{en_ty.pretty()}`",
+                        span=ent.end.span,
+                    )
+                hi_val = self._eval_const_int_expr(ent.end)
+                if hi_val is None:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="array initializer range end must be a compile-time constant integer",
+                        span=ent.end.span,
+                    )
+                hi_excl = (hi_val + 1) if ent.inclusive else hi_val
+                op_s = "..=" if ent.inclusive else ".."
+                if lo < 0 or hi_excl > size:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"array initializer range `{lo}{op_s}{hi_val}` is out of bounds for array of length {size} (0..{size})",
+                        span=ent.span,
+                    )
+                if lo > hi_excl:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"array initializer range `{lo}{op_s}{hi_val}` has start > end",
+                        span=ent.span,
+                    )
+            self._check_expr(ent.value, elem_ty)
+            entry_plans.append(ArrayInitRangePlan(start=lo, end=hi_excl, value=ent.value))
+
+        if expr.fill is not None:
+            self._check_expr(expr.fill, elem_ty)
+        else:
+            covered_e: Set[int] = set(range(len(expr.prefix)))
+            for p in entry_plans:
+                covered_e.update(range(p.start, p.end))
+            for idx in range(size):
+                if idx not in covered_e:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"array initializer leaves index {idx} uninitialized; add a `..default` fill or cover all {size} elements",
+                        span=expr.span,
+                    )
+
+        self.array_init_plans[id(expr)] = ArrayInitPlan(
+            elem_ty=elem_ty,
+            size=size,
+            prefix=expr.prefix,
+            entries=tuple(entry_plans),
+            fill=expr.fill,
+        )
+        return self._record_expr(expr, expected)
+
     def _check_expr(self, expr: Expr, expected: Type) -> Type:
+        if is_error_type(expected):
+            return self._record_expr(expr, ERROR_TY)
         if is_unit_or_void(expected):
             expected = UNIT_TY
+
+        if isinstance(expr, UninitExpr):
+            raise ZcError.single(
+                code="E2001",
+                message="`uninit` may only be used as the initializer of a typed variable declaration (`x: T := uninit`)",
+                span=expr.span,
+            )
 
         if isinstance(expr, LitExpr):
             if expr.kind == "int":
                 if expr.suffix is not None:
                     actual: Type = PrimTy(expr.suffix)
                     if actual != expected:
-                        raise ZcError.single(
-                            code="E2001",
-                            message=f"type mismatch: expected `{expected.pretty()}`, found `{actual.pretty()}`",
-                            span=expr.span,
-                        )
+                        self._raise_type_mismatch(expected, actual, expr.span)
                     if isinstance(expr.value, int):
                         self._check_int_lit_range(expr.value, actual, expr.span)
                     return self._record_expr(expr, actual)
@@ -2023,27 +3754,25 @@ class TypeChecker:
                     if isinstance(expr.value, int):
                         self._check_int_lit_range(expr.value, expected, expr.span)
                     return self._record_expr(expr, expected)
-                raise ZcError.single(
-                    code="E2001",
+                self._raise_type_mismatch(
+                    expected,
+                    I64_TY,
+                    expr.span,
                     message=f"integer literal cannot have type `{expected.pretty()}`",
-                    span=expr.span,
                 )
             if expr.kind == "float":
                 if expr.suffix is not None:
                     actual_f: Type = PrimTy(expr.suffix)
                     if actual_f != expected:
-                        raise ZcError.single(
-                            code="E2001",
-                            message=f"type mismatch: expected `{expected.pretty()}`, found `{actual_f.pretty()}`",
-                            span=expr.span,
-                        )
+                        self._raise_type_mismatch(expected, actual_f, expr.span)
                     return self._record_expr(expr, actual_f)
                 if is_float_type(expected):
                     return self._record_expr(expr, expected)
-                raise ZcError.single(
-                    code="E2001",
+                self._raise_type_mismatch(
+                    expected,
+                    F64_TY,
+                    expr.span,
                     message=f"floating-point literal cannot have type `{expected.pretty()}`",
-                    span=expr.span,
                 )
 
         if isinstance(expr, UnaryExpr) and expr.op == "-" and is_numeric_type(expected):
@@ -2055,18 +3784,14 @@ class TypeChecker:
                 )
             if isinstance(expr.operand, LitExpr) and expr.operand.kind == "int" and isinstance(expr.operand.value, int):
                 if expr.operand.suffix is not None and PrimTy(expr.operand.suffix) != expected:
-                    raise ZcError.single(
-                        code="E2001",
-                        message=f"type mismatch: expected `{expected.pretty()}`, found `{expr.operand.suffix}`",
-                        span=expr.operand.span,
-                    )
+                    self._raise_type_mismatch(expected, PrimTy(expr.operand.suffix), expr.operand.span)
                 self._check_int_lit_range(-expr.operand.value, expected, expr.span)
                 self._record_expr(expr.operand, expected)
                 return self._record_expr(expr, expected)
             self._check_expr(expr.operand, expected)
             return self._record_expr(expr, expected)
 
-        if isinstance(expr, UnaryExpr) and expr.op == "~" and is_int_type(expected):
+        if isinstance(expr, UnaryExpr) and expr.op == "~" and (is_int_type(expected) or isinstance(expected, FlagsTy)):
             self._check_expr(expr.operand, expected)
             return self._record_expr(expr, expected)
 
@@ -2091,8 +3816,32 @@ class TypeChecker:
                 self._check_expr(el, expected.elem)
             return self._record_expr(expr, expected)
 
+        if isinstance(expr, ArrayFillExpr):
+            if not isinstance(expected, FixedArrayTy):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"array initializer expects fixed array type `T[N]`, found `{expected.pretty()}`",
+                    span=expr.span,
+                )
+            return self._check_array_fill_expr(expr, expected)
+
+        if isinstance(expr, RangeExpr):
+            pref = expected.elem if isinstance(expected, RangeTy) else None
+            idx_ty = self._unify_numeric_pair(expr.start, expr.end, preferred=pref, allow_float=False)
+            if is_error_type(idx_ty):
+                return self._record_expr(expr, ERROR_TY)
+            rty = RangeTy(elem=idx_ty, inclusive=expr.inclusive)
+            if rty != expected:
+                self._raise_type_mismatch(expected, rty, expr.span)
+            return self._record_expr(expr, rty)
+
         if isinstance(expr, BinExpr) and expr.op == "??":
             self._check_expr(expr.left, OptionTy(expected))
+            self._check_expr(expr.right, expected)
+            return self._record_expr(expr, expected)
+
+        if isinstance(expr, BinExpr) and isinstance(expected, FlagsTy) and expr.op in ("|", "&", "^"):
+            self._check_expr(expr.left, expected)
             self._check_expr(expr.right, expected)
             return self._record_expr(expr, expected)
 
@@ -2101,23 +3850,19 @@ class TypeChecker:
                 ty = self._unify_numeric_pair(
                     expr.left, expr.right, preferred=expected, allow_float=True
                 )
+                if is_error_type(ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if ty != expected:
-                    raise ZcError.single(
-                        code="E2001",
-                        message=f"type mismatch: expected `{expected.pretty()}`, found `{ty.pretty()}`",
-                        span=expr.span,
-                    )
+                    self._raise_type_mismatch(expected, ty, expr.span)
                 return self._record_expr(expr, ty)
             if expr.op in ("%", "&", "|", "^", "+%", "-%", "*%", "+|", "-|") and is_int_type(expected):
                 ty = self._unify_numeric_pair(
                     expr.left, expr.right, preferred=expected, allow_float=False
                 )
+                if is_error_type(ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if ty != expected:
-                    raise ZcError.single(
-                        code="E2001",
-                        message=f"type mismatch: expected `{expected.pretty()}`, found `{ty.pretty()}`",
-                        span=expr.span,
-                    )
+                    self._raise_type_mismatch(expected, ty, expr.span)
                 return self._record_expr(expr, ty)
             if expr.op in ("<<", ">>") and is_int_type(expected):
                 self._check_expr(expr.left, expected)
@@ -2125,7 +3870,7 @@ class TypeChecker:
                     self._check_expr(expr.right, expected)
                 else:
                     rty = self._synth_expr(expr.right)
-                    if not is_int_type(rty):
+                    if not is_error_type(rty) and not is_int_type(rty):
                         raise ZcError.single(
                             code="E2001",
                             message=f"shift count must be integer, found `{rty.pretty()}`",
@@ -2238,9 +3983,7 @@ class TypeChecker:
                             message="`Some::<T>` expects 1 type argument",
                             span=expr.span,
                         )
-                    tf_elem = resolve_type_expr(
-                        expr.turbofish_args[0], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
+                    tf_elem = self._resolve_te(expr.turbofish_args[0], allow_void=False)
                     if OptionTy(tf_elem) != expected:
                         raise ZcError.single(
                             code="E2001",
@@ -2290,12 +4033,8 @@ class TypeChecker:
                             message=f"`{ctor_nm}::<T, E>` expects 2 type arguments",
                             span=expr.span,
                         )
-                    tf_ok = resolve_type_expr(
-                        expr.turbofish_args[0], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
-                    tf_err = resolve_type_expr(
-                        expr.turbofish_args[1], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
+                    tf_ok = self._resolve_te(expr.turbofish_args[0], allow_void=False)
+                    tf_err = self._resolve_te(expr.turbofish_args[1], allow_void=False)
                     if ResultTy(tf_ok, tf_err) != expected:
                         raise ZcError.single(
                             code="E2001",
@@ -2404,7 +4143,14 @@ class TypeChecker:
                         span=expr.span,
                     )
 
-        actual = self._synth_expr(expr)
+        prev_hint = self._expected_hint_ty
+        self._expected_hint_ty = expected
+        try:
+            actual = self._synth_expr(expr)
+        finally:
+            self._expected_hint_ty = prev_hint
+        if is_error_type(actual):
+            return self._record_expr(expr, ERROR_TY)
         if actual != expected:
             if (
                 isinstance(expected, PtrTy)
@@ -2428,14 +4174,17 @@ class TypeChecker:
                     and not expected.is_mut
                 ):
                     return expected
-            raise ZcError.single(
-                code="E2001",
-                message=f"type mismatch: expected `{expected.pretty()}`, found `{actual.pretty()}`",
-                span=expr.span,
-            )
+            self._raise_type_mismatch(expected, actual, expr.span)
         return actual
 
     def _synth_expr(self, expr: Expr) -> Type:
+        if isinstance(expr, UninitExpr):
+            raise ZcError.single(
+                code="E2001",
+                message="`uninit` may only be used as the initializer of a typed variable declaration (`x: T := uninit`)",
+                span=expr.span,
+            )
+
         if isinstance(expr, LitExpr):
             if expr.kind == "int":
                 ty: Type = PrimTy(expr.suffix) if expr.suffix is not None else I64_TY
@@ -2455,6 +4204,9 @@ class TypeChecker:
         if isinstance(expr, IdentExpr):
             b = self._lookup(expr.name)
             if b is not None:
+                if b.var_id not in self._assigned:
+                    self._report_uninit_var(b, expr.span)
+                    return self._record_expr(expr, ERROR_TY)
                 return self._record_expr(expr, b.ty)
             if expr.name in self.consts:
                 cinfo = self.consts[expr.name]
@@ -2497,10 +4249,11 @@ class TypeChecker:
                     finfo.ast_node.span.file, finfo.is_pub, "function", finfo.name, expr.span
                 )
                 return self._record_expr(expr, finfo.fn_type)
-            raise ZcError.single(
-                code="E2001",
-                message=f"undefined identifier `{expr.name}`",
-                span=expr.span,
+            self._raise_unknown_symbol(
+                expr.name,
+                expr.span,
+                is_call=False,
+                expected_ty=self._expected_hint_ty,
             )
 
         if isinstance(expr, PathExpr):
@@ -2516,6 +4269,39 @@ class TypeChecker:
                     message=f"unknown `Option` member `{expr.member}`",
                     span=expr.span,
                 )
+            if expr.qualifier in self.flags:
+                flinfo = self.flags[expr.qualifier]
+                self._check_visibility(
+                    flinfo.ast_node.span.file, flinfo.is_pub, "flags", flinfo.name, expr.span
+                )
+                if expr.member not in flinfo.member_map:
+                    cands = [(m.name, FlagsTy(flinfo.name, flinfo.underlying), m.ast_node.span) for m in flinfo.members]
+                    ranked = _rank_fuzzy_candidates(expr.member, cands)
+                    hint = f"did you mean `{flinfo.name}.{ranked[0][0]}`?" if ranked else None
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"flags `{expr.qualifier}` has no member `{expr.member}`",
+                        span=expr.span,
+                        hint=hint,
+                        kind="unknown_field",
+                        related=(
+                            RelatedSpan(
+                                flinfo.ast_node.span,
+                                f"flags `{flinfo.name}` defined here",
+                                role="definition",
+                            ),
+                        ),
+                        facts={
+                            "receiver_type": flinfo.name,
+                            "field": expr.member,
+                            "available_fields": {m.name: f"0x{m.value:x}" for m in flinfo.members},
+                            "receiver_def": self._format_flags_def_summary(flinfo),
+                            "candidates": [r[0] for r in ranked[:3]],
+                        },
+                    )
+                minfo = flinfo.member_map[expr.member]
+                self.flags_member_refs[id(expr)] = (flinfo.name, minfo.name, minfo.value)
+                return self._record_expr(expr, FlagsTy(flinfo.name, flinfo.underlying))
             if expr.qualifier not in self.enums:
                 raise ZcError.single(
                     code="E2001",
@@ -2553,10 +4339,12 @@ class TypeChecker:
                 return self._record_expr(expr, BOOL_TY)
             if expr.op == "~":
                 ot = self._synth_expr(expr.operand)
-                if not is_int_type(ot):
+                if is_error_type(ot):
+                    return self._record_expr(expr, ERROR_TY)
+                if not is_int_type(ot) and not isinstance(ot, FlagsTy):
                     raise ZcError.single(
                         code="E2001",
-                        message=f"unary `~` requires integer operand, found `{ot.pretty()}`",
+                        message=f"unary `~` requires integer or `flags` operand, found `{ot.pretty()}`",
                         span=expr.span,
                     )
                 return self._record_expr(expr, ot)
@@ -2573,6 +4361,8 @@ class TypeChecker:
                     self._record_expr(expr.operand, ot)
                     return self._record_expr(expr, ot)
                 ot = self._synth_expr(expr.operand)
+                if is_error_type(ot):
+                    return self._record_expr(expr, ERROR_TY)
                 if not is_numeric_type(ot):
                     raise ZcError.single(
                         code="E2001",
@@ -2592,10 +4382,21 @@ class TypeChecker:
 
         if isinstance(expr, CastExpr):
             src_ty = self._synth_expr(expr.expr)
-            dst_ty = resolve_type_expr(
-                expr.target_type, self.enums, self.structs, opaques=self.opaques, allow_void=False
-            )
+            dst_ty = self._resolve_te(expr.target_type, allow_void=False)
+            if is_error_type(src_ty):
+                return self._record_expr(expr, dst_ty)
             if is_numeric_type(src_ty) and is_numeric_type(dst_ty):
+                return self._record_expr(expr, dst_ty)
+            if isinstance(src_ty, FlagsTy) and is_int_type(dst_ty):
+                return self._record_expr(expr, dst_ty)
+            if is_int_type(src_ty) and isinstance(dst_ty, FlagsTy):
+                return self._record_expr(expr, dst_ty)
+            if (
+                isinstance(src_ty, EnumTy)
+                and src_ty.name in self.enums
+                and all(not v.payload_types for v in self.enums[src_ty.name].variants)
+                and is_int_type(dst_ty)
+            ):
                 return self._record_expr(expr, dst_ty)
             if src_ty == BOOL_TY and is_int_type(dst_ty):
                 return self._record_expr(expr, dst_ty)
@@ -2630,6 +4431,8 @@ class TypeChecker:
 
         if isinstance(expr, TupleIndexExpr):
             target_ty = self._synth_expr(expr.target)
+            if is_error_type(target_ty):
+                return self._record_expr(expr, ERROR_TY)
             if not isinstance(target_ty, TupleTy):
                 raise ZcError.single(
                     code="E2001",
@@ -2645,7 +4448,79 @@ class TypeChecker:
             return self._record_expr(expr, target_ty.elems[expr.index])
 
         if isinstance(expr, FieldExpr):
+            # Dot-qualified `Flags.Member` or `Enum.Variant` when not shadowed by a local
+            if isinstance(expr.target, IdentExpr) and self._lookup(expr.target.name) is None:
+                if expr.target.name in self.flags:
+                    flinfo = self.flags[expr.target.name]
+                    self._check_visibility(
+                        flinfo.ast_node.span.file, flinfo.is_pub, "flags", flinfo.name, expr.span
+                    )
+                    if expr.field not in flinfo.member_map:
+                        cands = [(m.name, FlagsTy(flinfo.name, flinfo.underlying), m.ast_node.span) for m in flinfo.members]
+                        ranked = _rank_fuzzy_candidates(expr.field, cands)
+                        fixes: Tuple[DiagnosticFix, ...] = ()
+                        hint: Optional[str] = None
+                        if ranked:
+                            best_m = ranked[0][0]
+                            hint = f"did you mean `{flinfo.name}.{best_m}`?"
+                            fixes = (
+                                DiagnosticFix(
+                                    title=f"replace `{expr.field}` with `{best_m}`",
+                                    edits=(TextEdit.from_span(self._field_name_span(expr), best_m),),
+                                    confidence="likely",
+                                ),
+                            )
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"flags `{flinfo.name}` has no member `{expr.field}`",
+                            span=expr.span,
+                            hint=hint,
+                            kind="unknown_field",
+                            related=(
+                                RelatedSpan(
+                                    flinfo.ast_node.span,
+                                    f"flags `{flinfo.name}` defined here",
+                                    role="definition",
+                                ),
+                            ),
+                            facts={
+                                "receiver_type": flinfo.name,
+                                "field": expr.field,
+                                "available_fields": {m.name: f"0x{m.value:x}" for m in flinfo.members},
+                                "receiver_def": self._format_flags_def_summary(flinfo),
+                                "candidates": [r[0] for r in ranked[:3]],
+                            },
+                            fixes=fixes,
+                        )
+                    minfo = flinfo.member_map[expr.field]
+                    self.flags_member_refs[id(expr)] = (flinfo.name, minfo.name, minfo.value)
+                    return self._record_expr(expr, FlagsTy(flinfo.name, flinfo.underlying))
+                if expr.target.name in self.enums:
+                    einfo = self.enums[expr.target.name]
+                    self._check_visibility(
+                        einfo.ast_node.span.file, einfo.is_pub, "enum", einfo.name, expr.span
+                    )
+                    if expr.field not in einfo.variant_map:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"enum `{einfo.name}` has no variant `{expr.field}`",
+                            span=expr.span,
+                        )
+                    vinfo = einfo.variant_map[expr.field]
+                    if vinfo.payload_types:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"enum variant `{einfo.name}.{expr.field}` requires {len(vinfo.payload_types)} argument(s)",
+                            span=expr.span,
+                        )
+                    self.ident_ctors[id(expr)] = VarPatCtorInfo(
+                        enum_name=einfo.name, ctor_name=vinfo.name, tag=vinfo.tag, is_option=False
+                    )
+                    return self._record_expr(expr, EnumTy(einfo.name))
+
             target_ty = self._synth_expr(expr.target)
+            if is_error_type(target_ty):
+                return self._record_expr(expr, ERROR_TY)
             if expr.field == "len" and isinstance(target_ty, (FixedArrayTy, SliceTy, VarArrayTy)):
                 return self._record_expr(expr, I64_TY)
             if not isinstance(target_ty, StructTy):
@@ -2653,13 +4528,17 @@ class TypeChecker:
                     code="E2001",
                     message=f"field `.{expr.field}` accessed on non-struct type `{target_ty.pretty()}`",
                     span=expr.span,
+                    kind="unknown_field",
+                    facts={"receiver_type": target_ty.pretty(), "field": expr.field},
                 )
             sinfo = self.structs[target_ty.name]
             if expr.field not in sinfo.field_map:
-                raise ZcError.single(
-                    code="E2001",
-                    message=f"struct `{target_ty.name}` has no field `{expr.field}`",
-                    span=expr.span,
+                self._raise_unknown_field(
+                    sinfo,
+                    expr.field,
+                    error_span=expr.span,
+                    replace_span=self._field_name_span(expr),
+                    expected_ty=self._expected_hint_ty,
                 )
             fld = sinfo.field_map[expr.field]
             self._check_field_visibility(sinfo, fld, expr.span)
@@ -2667,6 +4546,8 @@ class TypeChecker:
 
         if isinstance(expr, IndexExpr):
             target_ty = self._synth_expr(expr.target)
+            if is_error_type(target_ty):
+                return self._record_expr(expr, ERROR_TY)
             if not isinstance(target_ty, (VarArrayTy, FixedArrayTy, SliceTy)):
                 raise ZcError.single(
                     code="E2001",
@@ -2674,7 +4555,7 @@ class TypeChecker:
                     span=expr.span,
                 )
             idx_ty = self._synth_expr(expr.index)
-            if not is_int_type(idx_ty):
+            if not is_error_type(idx_ty) and not is_int_type(idx_ty):
                 raise ZcError.single(
                     code="E2001",
                     message=f"array index must be integer, found `{idx_ty.pretty()}`",
@@ -2684,6 +4565,8 @@ class TypeChecker:
 
         if isinstance(expr, SubSliceExpr):
             buf_ty = self._with_extern_arg(False, lambda: self._synth_expr(expr.target))
+            if is_error_type(buf_ty):
+                return self._record_expr(expr, ERROR_TY)
             if not isinstance(buf_ty, (FixedArrayTy, VarArrayTy, SliceTy)):
                 raise ZcError.single(
                     code="E2001",
@@ -2704,14 +4587,14 @@ class TypeChecker:
             if expr.is_mut:
                 self._check_buf_mut_target(expr.target, buf_ty, "mut_slice")
             start_ty = self._with_extern_arg(False, lambda: self._synth_expr(expr.start))
-            if not is_int_type(start_ty):
+            if not is_error_type(start_ty) and not is_int_type(start_ty):
                 raise ZcError.single(
                     code="E2001",
                     message=f"sub-slice start index must be integer, found `{start_ty.pretty()}`",
                     span=expr.start.span,
                 )
             end_ty = self._with_extern_arg(False, lambda: self._synth_expr(expr.end))
-            if not is_int_type(end_ty):
+            if not is_error_type(end_ty) and not is_int_type(end_ty):
                 raise ZcError.single(
                     code="E2001",
                     message=f"sub-slice end index must be integer, found `{end_ty.pretty()}`",
@@ -2721,6 +4604,8 @@ class TypeChecker:
 
         if isinstance(expr, ArrayRepeatExpr):
             elem_ty = self._synth_expr(expr.value)
+            if is_error_type(elem_ty):
+                return self._record_expr(expr, ERROR_TY)
             if (
                 isinstance(elem_ty, (PtrTy, OpaqueTy, SliceTy))
                 or contains_ptr_type(elem_ty, self.structs, self.enums)
@@ -2741,6 +4626,8 @@ class TypeChecker:
                     break
             if elem_ty is None:
                 elem_ty = self._synth_expr(expr.elems[0])
+            if is_error_type(elem_ty):
+                return self._record_expr(expr, ERROR_TY)
             if (
                 isinstance(elem_ty, (PtrTy, OpaqueTy, SliceTy))
                 or contains_ptr_type(elem_ty, self.structs, self.enums)
@@ -2755,10 +4642,17 @@ class TypeChecker:
                 self._check_expr(el, elem_ty)
             return self._record_expr(expr, FixedArrayTy(elem_ty, len(expr.elems)))
 
+        if isinstance(expr, ArrayFillExpr):
+            return self._check_array_fill_expr(expr, expected=None)
+
+        if isinstance(expr, RangeExpr):
+            idx_ty = self._unify_numeric_pair(expr.start, expr.end, allow_float=False)
+            if is_error_type(idx_ty):
+                return self._record_expr(expr, ERROR_TY)
+            return self._record_expr(expr, RangeTy(elem=idx_ty, inclusive=expr.inclusive))
+
         if isinstance(expr, VarArrayNewExpr):
-            elem_ty = resolve_type_expr(
-                expr.elem_type, self.enums, self.structs, opaques=self.opaques, allow_void=False
-            )
+            elem_ty = self._resolve_te(expr.elem_type, allow_void=False)
             if isinstance(elem_ty, PtrTy) or contains_ptr_type(
                 elem_ty, self.structs, self.enums
             ):
@@ -2768,7 +4662,7 @@ class TypeChecker:
                     span=expr.span,
                 )
             cap_ty = self._synth_expr(expr.cap)
-            if not is_int_type(cap_ty):
+            if not is_error_type(cap_ty) and not is_int_type(cap_ty):
                 raise ZcError.single(
                     code="E2001",
                     message=f"`vararray` capacity must be integer, found `{cap_ty.pretty()}`",
@@ -2777,9 +4671,7 @@ class TypeChecker:
             return self._record_expr(expr, VarArrayTy(elem_ty))
 
         if isinstance(expr, VarArrayLitExpr):
-            elem_ty = resolve_type_expr(
-                expr.elem_type, self.enums, self.structs, opaques=self.opaques, allow_void=False
-            )
+            elem_ty = self._resolve_te(expr.elem_type, allow_void=False)
             if isinstance(elem_ty, PtrTy) or contains_ptr_type(
                 elem_ty, self.structs, self.enums
             ):
@@ -2793,9 +4685,7 @@ class TypeChecker:
             return self._record_expr(expr, VarArrayTy(elem_ty))
 
         if isinstance(expr, ChanNewExpr):
-            elem_ty = resolve_type_expr(
-                expr.elem_type, self.enums, self.structs, opaques=self.opaques, allow_void=False
-            )
+            elem_ty = self._resolve_te(expr.elem_type, allow_void=False)
             if isinstance(elem_ty, PtrTy) or contains_ptr_type(
                 elem_ty, self.structs, self.enums
             ):
@@ -2806,14 +4696,14 @@ class TypeChecker:
                 )
             if expr.producers is not None:
                 prod_ty = self._synth_expr(expr.producers)
-                if not is_int_type(prod_ty):
+                if not is_error_type(prod_ty) and not is_int_type(prod_ty):
                     raise ZcError.single(
                         code="E2001",
                         message=f"`chan` producer count must be integer, found `{prod_ty.pretty()}`",
                         span=expr.producers.span,
                     )
             cap_ty = self._synth_expr(expr.cap)
-            if not is_int_type(cap_ty):
+            if not is_error_type(cap_ty) and not is_int_type(cap_ty):
                 raise ZcError.single(
                     code="E2001",
                     message=f"`chan` capacity must be integer, found `{cap_ty.pretty()}`",
@@ -2858,9 +4748,7 @@ class TypeChecker:
             return self._record_expr(expr, tty)
 
         if isinstance(expr, SizeofExpr):
-            rty = resolve_type_expr(
-                expr.target_type, self.enums, self.structs, opaques=self.opaques, allow_void=False
-            )
+            rty = self._resolve_te(expr.target_type, allow_void=False)
             self.sizeof_types[id(expr)] = rty
             return self._record_expr(expr, U64_TY)
 
@@ -2902,10 +4790,11 @@ class TypeChecker:
                         span=fexpr.span,
                     )
                 if fname not in sinfo.field_map:
-                    raise ZcError.single(
-                        code="E2001",
-                        message=f"struct `{expr.name}` has no field `{fname}`",
-                        span=fexpr.span,
+                    self._raise_unknown_field(
+                        sinfo,
+                        fname,
+                        error_span=fexpr.span,
+                        replace_span=None,
                     )
                 self._check_field_visibility(sinfo, sinfo.field_map[fname], fexpr.span)
                 seen_f.add(fname)
@@ -2917,6 +4806,18 @@ class TypeChecker:
                     code="E2001",
                     message=f"missing field(s) {m_str} in struct literal `{expr.name}`",
                     span=expr.span,
+                    related=(
+                        RelatedSpan(
+                            sinfo.ast_node.span,
+                            f"struct `{sinfo.name}` defined here",
+                            role="definition",
+                        ),
+                    ),
+                    facts={
+                        "receiver_type": sinfo.name,
+                        "missing_fields": missing_f,
+                        "receiver_def": self._format_struct_def_summary(sinfo),
+                    },
                 )
             return self._record_expr(expr, StructTy(expr.name))
 
@@ -2936,6 +4837,8 @@ class TypeChecker:
         op = expr.op
         if op == "??":
             lt = self._synth_expr(expr.left)
+            if is_error_type(lt):
+                return self._record_expr(expr, ERROR_TY)
             if not isinstance(lt, OptionTy):
                 raise ZcError.single(
                     code="E2001",
@@ -2954,12 +4857,33 @@ class TypeChecker:
             ty = self._unify_numeric_pair(expr.left, expr.right, allow_float=True)
             return self._record_expr(expr, ty)
 
-        if op in ("%", "&", "|", "^", "+%", "-%", "*%", "+|", "-|"):
+        if op in ("&", "|", "^"):
+            if not self._is_unsuffixed_int_lit(expr.left):
+                lt = self._synth_expr(expr.left)
+                if is_error_type(lt):
+                    return self._record_expr(expr, ERROR_TY)
+                if isinstance(lt, FlagsTy):
+                    self._check_expr(expr.right, lt)
+                    return self._record_expr(expr, lt)
+                if not is_int_type(lt):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"bitwise `{op}` requires integer or `flags` operand, found `{lt.pretty()}`",
+                        span=expr.left.span,
+                    )
+                rt = self._check_expr(expr.right, lt)
+                return self._record_expr(expr, ERROR_TY if is_error_type(rt) else lt)
+            ty = self._unify_numeric_pair(expr.left, expr.right, allow_float=False)
+            return self._record_expr(expr, ty)
+
+        if op in ("%", "+%", "-%", "*%", "+|", "-|"):
             ty = self._unify_numeric_pair(expr.left, expr.right, allow_float=False)
             return self._record_expr(expr, ty)
 
         if op in ("<<", ">>"):
             lt = self._synth_expr(expr.left)
+            if is_error_type(lt):
+                return self._record_expr(expr, ERROR_TY)
             if not is_int_type(lt):
                 raise ZcError.single(
                     code="E2001",
@@ -2970,7 +4894,7 @@ class TypeChecker:
                 self._check_expr(expr.right, lt)
             else:
                 rt = self._synth_expr(expr.right)
-                if not is_int_type(rt):
+                if not is_error_type(rt) and not is_int_type(rt):
                     raise ZcError.single(
                         code="E2001",
                         message=f"shift `{op}` count must be integer, found `{rt.pretty()}`",
@@ -3079,24 +5003,109 @@ class TypeChecker:
             self._check_cond_inits_and_cond(
                 expr, expr.cond_inits, expr.cond, expr.is_bare_decl_cond
             )
+            before_assigned = set(self._assigned)
+            before_guards = self._branch_guards.copy()
+            then_muts = self._collect_mutated_var_ids(expr.then_block)
+            else_muts = (
+                self._collect_mutated_var_ids(expr.else_branch)
+                if expr.else_branch is not None
+                else set()
+            )
+
             if expr.else_branch is None:
+                self._branch_guards = before_guards.copy()
+                self._extract_branch_facts(expr.cond, True, self._branch_guards)
                 self._check_block(expr.then_block, expected=None)
-                if expected is not None and not is_unit_or_void(expected):
-                    raise ZcError.single(
-                        code="E2001",
+                then_assigned = set(self._assigned)
+                then_div = self._cf_diverged
+                self._assigned = before_assigned
+                self._cf_diverged = False
+                self._cf_escaped_targets = set()
+                self._branch_guards = before_guards.copy()
+                if then_div:
+                    # Early-exit guard (`if i == j { return; }`): negated cond holds afterwards!
+                    self._extract_branch_facts(expr.cond, False, self._branch_guards)
+                else:
+                    for vid in then_muts:
+                        self._branch_guards.invalidate_var(vid)
+                for vid in then_assigned - before_assigned:
+                    self._missing_branch_spans[vid] = expr.span
+                if expected is not None and not is_error_type(expected) and not is_unit_or_void(expected):
+                    self._raise_type_mismatch(
+                        expected,
+                        UNIT_TY,
+                        expr.span,
                         message=f"`if` without `else` returns `unit`, expected `{expected.pretty()}`",
-                        span=expr.span,
                     )
                 return self._record_expr(expr, UNIT_TY)
 
+            def _join_branches(
+                then_a: Set[int],
+                then_d: bool,
+                then_t: Set[Optional[int]],
+                else_a: Set[int],
+                else_d: bool,
+                else_t: Set[Optional[int]],
+                then_g: Optional[_BranchGuardState] = None,
+                else_g: Optional[_BranchGuardState] = None,
+            ) -> None:
+                assert expr.else_branch is not None
+                if then_d and else_d:
+                    self._assigned = set(before_assigned)
+                    self._cf_diverged = True
+                    self._cf_escaped_targets = then_t | else_t
+                    self._branch_guards = before_guards.copy()
+                elif then_d:
+                    self._assigned = else_a
+                    self._cf_diverged = False
+                    self._cf_escaped_targets = set()
+                    self._branch_guards = else_g.copy() if else_g is not None else before_guards.copy()
+                elif else_d:
+                    self._assigned = then_a
+                    self._cf_diverged = False
+                    self._cf_escaped_targets = set()
+                    self._branch_guards = then_g.copy() if then_g is not None else before_guards.copy()
+                else:
+                    self._assigned = then_a & else_a
+                    self._cf_diverged = False
+                    self._cf_escaped_targets = set()
+                    self._branch_guards = before_guards.copy()
+                    for vid in then_muts | else_muts:
+                        self._branch_guards.invalidate_var(vid)
+                    for vid in then_a - else_a:
+                        self._missing_branch_spans[vid] = expr.else_branch.span
+                    for vid in else_a - then_a:
+                        self._missing_branch_spans[vid] = expr.then_block.span
+
             if expected is not None:
+                self._assigned = set(before_assigned)
+                self._branch_guards = before_guards.copy()
+                self._extract_branch_facts(expr.cond, True, self._branch_guards)
                 self._check_block(expr.then_block, expected=expected)
+                then_a, then_d, then_t = (
+                    set(self._assigned),
+                    self._cf_diverged,
+                    set(self._cf_escaped_targets),
+                )
+                then_g = self._branch_guards.copy()
                 self._pop_scope()
+                self._assigned = set(before_assigned)
+                self._cf_diverged = False
+                self._cf_escaped_targets = set()
+                self._branch_guards = before_guards.copy()
+                self._extract_branch_facts(expr.cond, False, self._branch_guards)
                 if isinstance(expr.else_branch, Block):
                     self._check_block(expr.else_branch, expected=expected)
                 else:
                     self._check_if_expr(expr.else_branch, expected=expected)
+                else_a, else_d, else_t = (
+                    set(self._assigned),
+                    self._cf_diverged,
+                    set(self._cf_escaped_targets),
+                )
+                else_g = self._branch_guards.copy()
                 self._push_scope()
+                _join_branches(then_a, then_d, then_t, else_a, else_d, else_t, then_g, else_g)
                 return self._record_expr(expr, expected)
 
             # Cross-branch inference for `if c { Ok(v) } else { Err(e) }` and `if c { Some(v) } else { None }`
@@ -3115,67 +5124,95 @@ class TypeChecker:
                     ok_ty = self._synth_expr(ok_call.args[0])
                     err_ty = self._synth_expr(err_call.args[0])
                     inferred_res = ResultTy(ok_ty, err_ty)
+                    self._assigned = set(before_assigned)
                     self._check_block(expr.then_block, expected=inferred_res)
+                    then_a, then_d, then_t = set(self._assigned), self._cf_diverged, set(self._cf_escaped_targets)
                     self._pop_scope()
+                    self._assigned = set(before_assigned)
                     self._check_block(expr.else_branch, expected=inferred_res)
+                    else_a, else_d, else_t = set(self._assigned), self._cf_diverged, set(self._cf_escaped_targets)
                     self._push_scope()
+                    _join_branches(then_a, then_d, then_t, else_a, else_d, else_t)
                     return self._record_expr(expr, inferred_res)
                 if self._is_bare_none(expr.then_block) and not expr.then_block.stmts:
                     s_el = self._is_bare_some(expr.else_branch)
                     if s_el is not None and not expr.else_branch.stmts:
                         self._pop_scope()
+                        self._assigned = set(before_assigned)
                         el_ty = self._synth_expr(s_el.args[0])
                         inferred_opt = OptionTy(el_ty)
                         self._check_block(expr.else_branch, expected=inferred_opt)
+                        else_a, else_d, else_t = set(self._assigned), self._cf_diverged, set(self._cf_escaped_targets)
                         self._push_scope()
+                        self._assigned = set(before_assigned)
                         self._check_block(expr.then_block, expected=inferred_opt)
+                        then_a, then_d, then_t = set(self._assigned), self._cf_diverged, set(self._cf_escaped_targets)
+                        _join_branches(then_a, then_d, then_t, else_a, else_d, else_t)
                         return self._record_expr(expr, inferred_opt)
                 if self._is_bare_none(expr.else_branch) and not expr.else_branch.stmts:
                     s_th = self._is_bare_some(expr.then_block)
                     if s_th is not None and not expr.then_block.stmts:
+                        self._assigned = set(before_assigned)
                         el_ty = self._synth_expr(s_th.args[0])
                         inferred_opt = OptionTy(el_ty)
                         self._check_block(expr.then_block, expected=inferred_opt)
+                        then_a, then_d, then_t = set(self._assigned), self._cf_diverged, set(self._cf_escaped_targets)
                         self._pop_scope()
+                        self._assigned = set(before_assigned)
                         self._check_block(expr.else_branch, expected=inferred_opt)
+                        else_a, else_d, else_t = set(self._assigned), self._cf_diverged, set(self._cf_escaped_targets)
                         self._push_scope()
+                        _join_branches(then_a, then_d, then_t, else_a, else_d, else_t)
                         return self._record_expr(expr, inferred_opt)
 
-            then_ret = self._block_diverges(expr.then_block)
-            else_ret = (
-                self._block_diverges(expr.else_branch)
-                if isinstance(expr.else_branch, Block)
-                else self._expr_diverges(expr.else_branch)
+            self._assigned = set(before_assigned)
+            self._branch_guards = before_guards.copy()
+            self._extract_branch_facts(expr.cond, True, self._branch_guards)
+            then_ty = self._check_block(expr.then_block, expected=None)
+            then_a, then_d, then_t = (
+                set(self._assigned),
+                self._cf_diverged,
+                set(self._cf_escaped_targets),
             )
+            then_g = self._branch_guards.copy()
+            self._pop_scope()
+            self._assigned = set(before_assigned)
+            self._cf_diverged = False
+            self._cf_escaped_targets = set()
+            self._branch_guards = before_guards.copy()
+            self._extract_branch_facts(expr.cond, False, self._branch_guards)
 
-            if then_ret and expr.then_block.tail_expr is None and not else_ret:
-                self._check_block(expr.then_block, expected=None)
-                self._pop_scope()
+            if then_d and expr.then_block.tail_expr is None:
                 else_ty = (
                     self._check_block(expr.else_branch, expected=None)
                     if isinstance(expr.else_branch, Block)
                     else self._check_if_expr(expr.else_branch, expected=None)
                 )
+                else_a, else_d, else_t = (
+                    set(self._assigned),
+                    self._cf_diverged,
+                    set(self._cf_escaped_targets),
+                )
+                else_g = self._branch_guards.copy()
                 self._push_scope()
+                _join_branches(then_a, then_d, then_t, else_a, else_d, else_t, then_g, else_g)
                 return self._record_expr(expr, else_ty)
 
-            if else_ret and (
-                isinstance(expr.else_branch, Block) and expr.else_branch.tail_expr is None
-            ) and not then_ret:
-                then_ty = self._check_block(expr.then_block, expected=None)
-                self._pop_scope()
-                self._check_block(expr.else_branch, expected=then_ty)
-                self._push_scope()
-                return self._record_expr(expr, then_ty)
-
-            then_ty = self._check_block(expr.then_block, expected=None)
-            self._pop_scope()
+            exp_else: Optional[Type] = None if is_error_type(then_ty) else then_ty
             if isinstance(expr.else_branch, Block):
-                else_ty = self._check_block(expr.else_branch, expected=then_ty)
+                else_ty = self._check_block(expr.else_branch, expected=exp_else)
             else:
-                else_ty = self._check_if_expr(expr.else_branch, expected=then_ty)
+                else_ty = self._check_if_expr(expr.else_branch, expected=exp_else)
+            else_a, else_d, else_t = (
+                set(self._assigned),
+                self._cf_diverged,
+                set(self._cf_escaped_targets),
+            )
+            else_g = self._branch_guards.copy()
             self._push_scope()
-            return self._record_expr(expr, else_ty)
+            _join_branches(then_a, then_d, then_t, else_a, else_d, else_t, then_g, else_g)
+            final_ty = else_ty if not is_error_type(else_ty) else then_ty
+            return self._record_expr(expr, final_ty)
         finally:
             self._pop_scope()
 
@@ -3209,9 +5246,7 @@ class TypeChecker:
                 )
             seen_p.add(cp.name)
             if cp.type_expr is not None:
-                pty = resolve_type_expr(
-                    cp.type_expr, self.enums, self.structs, opaques=self.opaques, allow_void=False
-                )
+                pty = self._resolve_te(cp.type_expr, allow_void=False)
                 if exp_fn is not None and pty != exp_fn.params[idx]:
                     raise ZcError.single(
                         code="E2001",
@@ -3230,9 +5265,7 @@ class TypeChecker:
 
         ann_ret: Optional[Type] = None
         if expr.return_type is not None:
-            ann_ret = resolve_type_expr(
-                expr.return_type, self.enums, self.structs, opaques=self.opaques, allow_void=True
-            )
+            ann_ret = self._resolve_te(expr.return_type, allow_void=True)
             if ann_ret == VOID_TY:
                 ann_ret = UNIT_TY
             if exp_fn is not None and ann_ret != exp_fn.return_type:
@@ -3251,10 +5284,16 @@ class TypeChecker:
 
         saved_ret = self._current_return_type
         saved_loop_labels = self._loop_labels
+        saved_block_frames = self._block_frames
         saved_raw_depth = self._raw_depth
+        saved_div = self._cf_diverged
+        saved_targets = self._cf_escaped_targets
         self._current_return_type = ann_ret if ann_ret is not None else UNIT_TY
         self._loop_labels = []
+        self._block_frames = []
         self._raw_depth = 0
+        self._cf_diverged = False
+        self._cf_escaped_targets = set()
         try:
             if ann_ret is not None:
                 body_ty = self._check_expr(expr.body, ann_ret)
@@ -3263,7 +5302,10 @@ class TypeChecker:
         finally:
             self._current_return_type = saved_ret
             self._loop_labels = saved_loop_labels
+            self._block_frames = saved_block_frames
             self._raw_depth = saved_raw_depth
+            self._cf_diverged = saved_div
+            self._cf_escaped_targets = saved_targets
             self._pop_scope()
 
         fn_ty = FnTy(params=tuple(param_types), return_type=body_ty)
@@ -3289,9 +5331,7 @@ class TypeChecker:
                             message="`Option::Some::<T>` expects 1 type argument",
                             span=expr.span,
                         )
-                    t = resolve_type_expr(
-                        expr.turbofish_args[0], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
+                    t = self._resolve_te(expr.turbofish_args[0], allow_void=False)
                     self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], t))
                 else:
                     t = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
@@ -3318,12 +5358,8 @@ class TypeChecker:
                             message=f"`Result::{callee.member}::<T, E>` expects 2 type arguments",
                             span=expr.span,
                         )
-                    ok_t = resolve_type_expr(
-                        expr.turbofish_args[0], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
-                    err_t = resolve_type_expr(
-                        expr.turbofish_args[1], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
+                    ok_t = self._resolve_te(expr.turbofish_args[0], allow_void=False)
+                    err_t = self._resolve_te(expr.turbofish_args[1], allow_void=False)
                     if callee.member == "Ok":
                         self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], ok_t))
                         self.call_targets[id(expr)] = CallTargetInfo(
@@ -3339,6 +5375,37 @@ class TypeChecker:
                     code="E2001",
                     message=f"cannot infer full type `Result<T, E>` for `Result::{callee.member}(...)`; add a `Result<T, E>` type annotation or use `Result::{callee.member}::<T, E>(...)`",
                     span=expr.span,
+                )
+
+            if callee.qualifier in self.flags:
+                flinfo = self.flags[callee.qualifier]
+                self._check_visibility(
+                    flinfo.ast_node.span.file, flinfo.is_pub, "flags", flinfo.name, callee.span
+                )
+                if callee.member == "from_bits":
+                    if len(expr.args) != 1:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`{flinfo.name}.from_bits` expects 1 argument (`{flinfo.underlying.name}`), found {len(expr.args)}",
+                            span=expr.span,
+                            kind="arity_mismatch",
+                            facts={
+                                "callee": f"{flinfo.name}.from_bits",
+                                "callee_sig": f"fn {flinfo.name}.from_bits(bits: {flinfo.underlying.name}) -> {flinfo.name}",
+                                "expected_arity": 1,
+                                "found_arity": len(expr.args),
+                            },
+                        )
+                    self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], flinfo.underlying))
+                    self.call_targets[id(expr)] = CallTargetInfo(
+                        kind="flags_ctor", name="from_bits", enum_name=flinfo.name
+                    )
+                    return self._record_expr(expr, FlagsTy(flinfo.name, flinfo.underlying))
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"flags `{flinfo.name}` has no associated function `{callee.member}`",
+                    span=callee.span,
+                    hint=f"use `{flinfo.name}.from_bits(x)` to construct from `{flinfo.underlying.name}`",
                 )
 
             if callee.qualifier not in self.enums:
@@ -3374,9 +5441,97 @@ class TypeChecker:
             )
             return self._record_expr(expr, EnumTy(einfo.name))
 
-        # 1B. Method calls on arrays & slices (`arr.len()`, `arr.cap()`, `s.len()`)
+        # 1B. Method calls on flags, arrays, slices, and callable struct fields
         if isinstance(callee, FieldExpr):
+            # Associated call `Flags.from_bits(x)`
+            if (
+                isinstance(callee.target, IdentExpr)
+                and self._lookup(callee.target.name) is None
+                and callee.target.name in self.flags
+            ):
+                flinfo = self.flags[callee.target.name]
+                self._check_visibility(
+                    flinfo.ast_node.span.file, flinfo.is_pub, "flags", flinfo.name, callee.span
+                )
+                if callee.field == "from_bits":
+                    if len(expr.args) != 1:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`{flinfo.name}.from_bits` expects 1 argument (`{flinfo.underlying.name}`), found {len(expr.args)}",
+                            span=expr.span,
+                            kind="arity_mismatch",
+                            facts={
+                                "callee": f"{flinfo.name}.from_bits",
+                                "callee_sig": f"fn {flinfo.name}.from_bits(bits: {flinfo.underlying.name}) -> {flinfo.name}",
+                                "expected_arity": 1,
+                                "found_arity": len(expr.args),
+                            },
+                        )
+                    self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], flinfo.underlying))
+                    self.call_targets[id(expr)] = CallTargetInfo(
+                        kind="flags_ctor", name="from_bits", enum_name=flinfo.name
+                    )
+                    return self._record_expr(expr, FlagsTy(flinfo.name, flinfo.underlying))
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"flags `{flinfo.name}` has no associated function `{callee.field}`",
+                    span=callee.span,
+                    hint=f"use `{flinfo.name}.from_bits(x)` to construct from `{flinfo.underlying.name}`",
+                )
+
             recv_ty = self._with_extern_arg(False, lambda: self._synth_expr(callee.target))
+            if is_error_type(recv_ty):
+                return self._record_expr(expr, ERROR_TY)
+            if isinstance(recv_ty, FlagsTy):
+                if callee.field in ("has", "any"):
+                    if len(expr.args) != 1:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`.{callee.field}()` expects 1 `{recv_ty.name}` argument, found {len(expr.args)}",
+                            span=expr.span,
+                            kind="arity_mismatch",
+                            facts={
+                                "callee": f"{recv_ty.name}.{callee.field}",
+                                "callee_sig": f"fn {callee.field}(self: {recv_ty.name}, mask: {recv_ty.name}) -> bool",
+                                "expected_arity": 1,
+                                "found_arity": len(expr.args),
+                            },
+                        )
+                    self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], recv_ty))
+                    self.call_targets[id(expr)] = CallTargetInfo(
+                        kind="flags_method", name=callee.field, enum_name=recv_ty.name
+                    )
+                    return self._record_expr(expr, BOOL_TY)
+                if callee.field == "bits":
+                    if len(expr.args) != 0:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"`.bits()` expects 0 arguments, found {len(expr.args)}",
+                            span=expr.span,
+                            kind="arity_mismatch",
+                            facts={
+                                "callee": f"{recv_ty.name}.bits",
+                                "callee_sig": f"fn bits(self: {recv_ty.name}) -> {recv_ty.underlying.name}",
+                                "expected_arity": 0,
+                                "found_arity": len(expr.args),
+                            },
+                        )
+                    self.call_targets[id(expr)] = CallTargetInfo(
+                        kind="flags_method", name="bits", enum_name=recv_ty.name
+                    )
+                    return self._record_expr(expr, recv_ty.underlying)
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"flags type `{recv_ty.name}` has no method `{callee.field}`",
+                    span=callee.span,
+                    hint="available flags methods: `.has(flag)`, `.any(mask)`, `.bits()`",
+                    kind="unknown_method",
+                    facts={
+                        "receiver_type": recv_ty.name,
+                        "method": callee.field,
+                        "available_methods": ["has", "any", "bits"],
+                    },
+                )
             if (
                 (callee.field in ("len", "cap") and isinstance(recv_ty, (FixedArrayTy, VarArrayTy)))
                 or (callee.field == "len" and isinstance(recv_ty, SliceTy))
@@ -3409,12 +5564,19 @@ class TypeChecker:
                 code="E2001",
                 message=f"type `{recv_ty.pretty()}` has no method `{callee.field}`",
                 span=callee.span,
+                kind="unknown_method",
+                facts={"receiver_type": recv_ty.pretty(), "method": callee.field},
             )
 
         # 2. IdentExpr: check local variable first (shadowing), then built-ins, externs, fns, ctors
         if isinstance(callee, IdentExpr):
             b = self._lookup(callee.name)
             if b is not None:
+                if b.var_id not in self._assigned:
+                    self._report_uninit_var(b, callee.span)
+                    return self._record_expr(expr, ERROR_TY)
+                if is_error_type(b.ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if not isinstance(b.ty, FnTy):
                     raise ZcError.single(
                         code="E2001",
@@ -3422,7 +5584,9 @@ class TypeChecker:
                         span=callee.span,
                     )
                 self._record_expr(callee, b.ty)
-                self._check_fn_call_args(callee.name, b.ty, expr.args, expr.span, is_extern=False)
+                self._check_fn_call_args(
+                    callee.name, b.ty, expr.args, expr.span, is_extern=False, def_span=b.span
+                )
                 self.call_targets[id(expr)] = CallTargetInfo(kind="local", name=callee.name)
                 return self._record_expr(expr, b.ty.return_type)
 
@@ -3440,9 +5604,7 @@ class TypeChecker:
                         message="`zeroed[T]()` requires exactly one type argument `T`",
                         span=expr.span,
                     )
-                zty = resolve_type_expr(
-                    expr.turbofish_args[0], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                )
+                zty = self._resolve_te(expr.turbofish_args[0], allow_void=False)
                 if not self._is_zeroable_type(zty):
                     raise ZcError.single(
                         code="E2001",
@@ -3468,6 +5630,8 @@ class TypeChecker:
                     )
                 arg_expr = expr.args[0]
                 arg_ty = self._with_extern_arg(False, lambda: self._synth_expr(arg_expr))
+                if is_error_type(arg_ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if isinstance(arg_ty, (VarArrayTy, FixedArrayTy, SliceTy)):
                     if (
                         isinstance(arg_ty, FixedArrayTy)
@@ -3545,6 +5709,8 @@ class TypeChecker:
                         span=expr.span,
                     )
                 buf_ty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if is_error_type(buf_ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if not isinstance(buf_ty, (FixedArrayTy, VarArrayTy, SliceTy)):
                     raise ZcError.single(
                         code="E2001",
@@ -3738,9 +5904,7 @@ class TypeChecker:
                             message="`Some::<T>` expects 1 type argument",
                             span=expr.span,
                         )
-                    t = resolve_type_expr(
-                        expr.turbofish_args[0], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
+                    t = self._resolve_te(expr.turbofish_args[0], allow_void=False)
                     self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], t))
                 else:
                     t = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
@@ -3757,6 +5921,8 @@ class TypeChecker:
                         span=expr.span,
                     )
                 arg_ty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if is_error_type(arg_ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if (
                     (name == "len" and not isinstance(arg_ty, (VarArrayTy, FixedArrayTy, SliceTy)))
                     or (name == "cap" and not isinstance(arg_ty, (VarArrayTy, FixedArrayTy)))
@@ -3779,6 +5945,8 @@ class TypeChecker:
                     )
                 self._check_vararray_mut_target(expr.args[0], "push")
                 arr_ty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if is_error_type(arr_ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if not isinstance(arr_ty, VarArrayTy):
                     raise ZcError.single(
                         code="E2001",
@@ -3798,6 +5966,8 @@ class TypeChecker:
                     )
                 self._check_vararray_mut_target(expr.args[0], "pop")
                 arr_ty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if is_error_type(arr_ty):
+                    return self._record_expr(expr, ERROR_TY)
                 if not isinstance(arr_ty, VarArrayTy):
                     raise ZcError.single(
                         code="E2001",
@@ -3921,12 +6091,8 @@ class TypeChecker:
                             message=f"`{name}::<T, E>` expects 2 type arguments",
                             span=expr.span,
                         )
-                    ok_t = resolve_type_expr(
-                        expr.turbofish_args[0], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
-                    err_t = resolve_type_expr(
-                        expr.turbofish_args[1], self.enums, self.structs, opaques=self.opaques, allow_void=False
-                    )
+                    ok_t = self._resolve_te(expr.turbofish_args[0], allow_void=False)
+                    err_t = self._resolve_te(expr.turbofish_args[1], allow_void=False)
                     if name == "Ok":
                         self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], ok_t))
                         self.call_targets[id(expr)] = CallTargetInfo(
@@ -3953,7 +6119,15 @@ class TypeChecker:
                     )
                 efn = self.extern_fns[name]
                 self._record_expr(callee, efn.fn_type)
-                self._check_fn_call_args(name, efn.fn_type, expr.args, expr.span, is_extern=True)
+                self._check_fn_call_args(
+                    name,
+                    efn.fn_type,
+                    expr.args,
+                    expr.span,
+                    is_extern=True,
+                    def_span=efn.ast_node.span,
+                    params=efn.params,
+                )
                 self.call_targets[id(expr)] = CallTargetInfo(kind="extern", name=name)
                 return self._record_expr(expr, efn.return_type)
 
@@ -4015,6 +6189,8 @@ class TypeChecker:
                         span=expr.span,
                     )
                 rty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if is_error_type(rty):
+                    return self._record_expr(expr, ERROR_TY)
                 if not (is_signed_int_type(rty) or is_float_type(rty)):
                     raise ZcError.single(
                         code="E2001",
@@ -4107,8 +6283,16 @@ class TypeChecker:
                     finfo.ast_node.span.file, finfo.is_pub, "function", finfo.name, callee.span
                 )
                 self._record_expr(callee, finfo.fn_type)
-                self._check_fn_call_args(name, finfo.fn_type, expr.args, expr.span, is_extern=False)
-                by_ref_lvalues: List[Tuple[ParamInfo, Optional[Tuple[Any, ...]]]] = []
+                self._check_fn_call_args(
+                    name,
+                    finfo.fn_type,
+                    expr.args,
+                    expr.span,
+                    is_extern=False,
+                    def_span=finfo.ast_node.span,
+                    params=finfo.params,
+                )
+                by_ref_lvalues: List[Tuple[ParamInfo, Optional[Tuple[Any, ...]], SourceSpan]] = []
                 for arg, pinfo in zip(expr.args, finfo.params):
                     if pinfo.by_ref:
                         if not is_lvalue(arg):
@@ -4119,9 +6303,10 @@ class TypeChecker:
                             )
                         self._check_lvalue(arg, expr.span)
                         lpath = self._extract_lvalue_path(arg)
-                        for prev_pinfo, prev_path in by_ref_lvalues:
+                        for prev_pinfo, prev_path, prev_span in by_ref_lvalues:
                             if self._lvalue_paths_may_alias(prev_path, lpath):
                                 root = str(lpath[0]) if lpath else "<expr>"
+                                dyn_hint = self._exclusivity_guard_hint(prev_path, lpath)
                                 raise ZcError.single(
                                     code="E2012",
                                     message=(
@@ -4130,9 +6315,34 @@ class TypeChecker:
                                         f"`{prev_pinfo.name}` and `{pinfo.name}` of `{name}`"
                                     ),
                                     span=arg.span,
-                                    hint="pass distinct non-overlapping mutable lvalues to each `mut` parameter",
+                                    hint=dyn_hint,
+                                    kind="exclusivity_violation",
+                                    related=(
+                                        RelatedSpan(
+                                            prev_span,
+                                            f"first mutable borrow of `{root}` passed to `{prev_pinfo.name}` here",
+                                            role="conflict",
+                                        ),
+                                        RelatedSpan(
+                                            finfo.ast_node.span,
+                                            f"`{name}` defined here",
+                                            role="definition",
+                                        ),
+                                    ),
+                                    facts={
+                                        "root": root,
+                                        "callee": name,
+                                        "callee_sig": self._format_fn_sig(name, finfo.fn_type, params=finfo.params),
+                                        "first_param": prev_pinfo.name,
+                                        "second_param": pinfo.name,
+                                    },
                                 )
-                        by_ref_lvalues.append((pinfo, lpath))
+                        by_ref_lvalues.append((pinfo, lpath, arg.span))
+                for arg, pinfo in zip(expr.args, finfo.params):
+                    if pinfo.by_ref and isinstance(arg, IdentExpr):
+                        ab = self._lookup(arg.name)
+                        if ab is not None:
+                            self._branch_guards.invalidate_var(ab.var_id)
                 self.call_targets[id(expr)] = CallTargetInfo(kind="fn", name=name)
                 return self._record_expr(expr, finfo.return_type)
 
@@ -4184,14 +6394,17 @@ class TypeChecker:
                     span=expr.span,
                 )
 
-            raise ZcError.single(
-                code="E2001",
-                message=f"undefined function or constructor `{name}`",
-                span=callee.span,
+            self._raise_unknown_symbol(
+                name,
+                callee.span,
+                is_call=True,
+                expected_ty=self._expected_hint_ty,
             )
 
         # 3. General callable expression (e.g. inline closure call)
         callee_ty = self._with_extern_arg(False, lambda: self._synth_expr(callee))
+        if is_error_type(callee_ty):
+            return self._record_expr(expr, ERROR_TY)
         if not isinstance(callee_ty, FnTy):
             raise ZcError.single(
                 code="E2001",
@@ -4218,15 +6431,58 @@ class TypeChecker:
         span: SourceSpan,
         *,
         is_extern: bool,
+        def_span: Optional[SourceSpan] = None,
+        params: Optional[Tuple[ParamInfo, ...]] = None,
     ) -> None:
         if len(args) != len(fn_ty.params):
-            raise ZcError.single(
-                code="E2001",
-                message=f"`{fn_name}` expects {len(fn_ty.params)} argument(s), found {len(args)}",
-                span=span,
+            self._raise_arity_mismatch(
+                fn_name,
+                fn_ty,
+                len(args),
+                span,
+                def_span=def_span,
+                params=params,
             )
-        for arg, pty in zip(args, fn_ty.params):
-            self._with_extern_arg(is_extern, lambda a=arg, t=pty: self._check_expr(a, t))
+        sig_str = self._format_fn_sig(fn_name, fn_ty, params=params)
+        for idx, (arg, pty) in enumerate(zip(args, fn_ty.params)):
+            try:
+                self._with_extern_arg(is_extern, lambda a=arg, t=pty: self._check_expr(a, t))
+            except ZcError as exc:
+                pinfo = params[idx] if (params is not None and idx < len(params)) else None
+                pspan = pinfo.ast_node.span if pinfo is not None else def_span
+                pname = pinfo.name if pinfo is not None else f"arg{idx}"
+                for d_i, d in enumerate(exc.diagnostics):
+                    if d_i == 0:
+                        new_facts = dict(d.facts)
+                        new_facts.setdefault("callee", fn_name)
+                        new_facts.setdefault("callee_sig", sig_str)
+                        new_facts.setdefault("param_index", idx)
+                        new_facts.setdefault("param_name", pname)
+                        new_related = list(d.related)
+                        if pspan is not None:
+                            new_related.append(
+                                RelatedSpan(
+                                    pspan,
+                                    f"parameter `{pname}` of `{fn_name}` expects `{pty.pretty()}`",
+                                    role="expected",
+                                )
+                            )
+                        self.errors.add(
+                            Diagnostic(
+                                code=d.code,
+                                severity=d.severity,
+                                message=d.message,
+                                span=d.span,
+                                hint=d.hint,
+                                kind=d.kind,
+                                root=d.root,
+                                related=tuple(new_related),
+                                facts=new_facts,
+                                fixes=d.fixes,
+                            )
+                        )
+                    else:
+                        self.errors.add(d)
 
     @classmethod
     def _extract_lvalue_path(cls, expr: Expr) -> Optional[Tuple[Any, ...]]:
@@ -4249,12 +6505,338 @@ class TypeChecker:
                 return None
             if isinstance(expr.index, LitExpr) and expr.index.kind == "int":
                 return base + (("ic", expr.index.value),)
-            return base + (("idyn", None),)
+            return base + (("idyn", expr.index),)
         return None
 
-    @staticmethod
+    def _collect_mutated_var_ids(self, node: object) -> Set[int]:
+        """Collect `var_id`s of outer bindings mutated inside `node` (soundness for branch guards)."""
+        out: Set[int] = set()
+
+        def _walk(n: object) -> None:
+            if isinstance(n, Block):
+                for st in n.stmts:
+                    _walk(st)
+                if n.tail_expr is not None:
+                    _walk(n.tail_expr)
+            elif isinstance(n, AssignStmt):
+                if isinstance(n.target, IdentExpr):
+                    b = self._lookup(n.target.name)
+                    if b is not None:
+                        out.add(b.var_id)
+                _walk(n.target)
+                _walk(n.value)
+            elif isinstance(n, LetStmt):
+                if n.init is not None:
+                    _walk(n.init)
+            elif isinstance(n, ExprStmt):
+                _walk(n.expr)
+            elif isinstance(n, ReturnStmt) and n.value is not None:
+                _walk(n.value)
+            elif isinstance(n, BlockYieldStmt) and n.value is not None:
+                _walk(n.value)
+            elif isinstance(n, IfExpr):
+                for ci in n.cond_inits:
+                    _walk(ci.init)
+                    if not ci.is_decl:
+                        b = self._lookup(ci.name)
+                        if b is not None:
+                            out.add(b.var_id)
+                _walk(n.cond)
+                _walk(n.then_block)
+                if n.else_branch is not None:
+                    _walk(n.else_branch)
+            elif isinstance(n, WhileStmt):
+                for ci in n.cond_inits:
+                    _walk(ci.init)
+                    if not ci.is_decl:
+                        b = self._lookup(ci.name)
+                        if b is not None:
+                            out.add(b.var_id)
+                _walk(n.cond)
+                _walk(n.body)
+            elif isinstance(n, (ForStmt, ParForStmt)):
+                _walk(n.start)
+                _walk(n.end)
+                _walk(n.body)
+            elif isinstance(n, (RegionExpr, RawBlockExpr)):
+                _walk(n.body)
+            elif isinstance(n, MatchExpr):
+                _walk(n.scrutinee)
+                for arm in n.arms:
+                    _walk(arm.body)
+            elif isinstance(n, CallExpr):
+                if isinstance(n.callee, IdentExpr) and n.callee.name in self.fns:
+                    finfo = self.fns[n.callee.name]
+                    for arg, p in zip(n.args, finfo.params):
+                        if p.by_ref and isinstance(arg, IdentExpr):
+                            b = self._lookup(arg.name)
+                            if b is not None:
+                                out.add(b.var_id)
+                for a in n.args:
+                    _walk(a)
+
+        _walk(node)
+        return out
+
+    def _eval_guard_const_int(self, expr: Expr) -> Optional[int]:
+        if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
+            return int(expr.value)
+        if isinstance(expr, IdentExpr) and self._lookup(expr.name) is None:
+            cinfo = self.consts.get(expr.name)
+            if cinfo is not None and cinfo.const_int is not None:
+                return int(cinfo.const_int)
+        if isinstance(expr, UnaryExpr) and expr.op == "-":
+            sub = self._eval_guard_const_int(expr.operand)
+            return None if sub is None else -sub
+        if isinstance(expr, CastExpr):
+            return self._eval_guard_const_int(expr.expr)
+        if isinstance(expr, BinExpr):
+            l = self._eval_guard_const_int(expr.left)
+            r = self._eval_guard_const_int(expr.right)
+            if l is not None and r is not None:
+                if expr.op in ("+", "+%"):
+                    return l + r
+                if expr.op in ("-", "-%"):
+                    return l - r
+                if expr.op in ("*", "*%"):
+                    return l * r
+        return None
+
+    def _extract_guard_affine(
+        self, expr: Expr, *, _depth: int = 0
+    ) -> Optional[Tuple[Optional[int], int]]:
+        """Extract exact `(var_id_or_None, const_offset)` for `v + c` (or pure constant `(None, c)`)."""
+        if _depth > 8:
+            return None
+        c = self._eval_guard_const_int(expr)
+        if c is not None:
+            return (None, c)
+        if isinstance(expr, IdentExpr):
+            b = self._lookup(expr.name)
+            if b is None:
+                return None
+            vid = b.var_id
+            off = 0
+            seen: Set[int] = {vid}
+            while vid in self._branch_guards.var_eq_affine:
+                base_v, d = self._branch_guards.var_eq_affine[vid]
+                if base_v in seen:
+                    break
+                seen.add(base_v)
+                vid = base_v
+                off += d
+            return (vid, off)
+        if isinstance(expr, CastExpr):
+            ty = self.expr_types.get(id(expr))
+            if ty is None or is_int_type(ty):
+                return self._extract_guard_affine(expr.expr, _depth=_depth + 1)
+            return None
+        if isinstance(expr, BinExpr) and expr.op in ("+", "-", "+%", "-%"):
+            la = self._extract_guard_affine(expr.left, _depth=_depth + 1)
+            ra = self._extract_guard_affine(expr.right, _depth=_depth + 1)
+            if la is None or ra is None:
+                return None
+            sign = 1 if expr.op in ("+", "+%") else -1
+            if la[0] is None:
+                if sign == 1:
+                    return (ra[0], la[1] + ra[1])
+                return None if ra[0] is not None else (None, la[1] - ra[1])
+            if ra[0] is None:
+                return (la[0], la[1] + sign * ra[1])
+        return None
+
+    def _record_cmp_fact(
+        self, op: str, left: Expr, right: Expr, gs: _BranchGuardState
+    ) -> None:
+        if op == ">":
+            op, left, right = "<", right, left
+        elif op == ">=":
+            op, left, right = "<=", right, left
+        al = self._extract_guard_affine(left)
+        ar = self._extract_guard_affine(right)
+        if al is None or ar is None:
+            return
+        v1, o1 = al
+        v2, o2 = ar
+        if v1 is not None and v2 is not None:
+            if v1 == v2:
+                return
+            if op == "!=" and o1 == o2:
+                gs.add_neq(v1, v2)
+            elif op == "<":
+                if o1 >= o2:
+                    gs.add_lt(v1, v2)
+            elif op == "<=":
+                if o1 > o2:
+                    gs.add_lt(v1, v2)
+                elif o1 == o2:
+                    gs.add_le(v1, v2)
+            elif op == "==" and o1 == o2:
+                gs.add_le(v1, v2)
+                gs.add_le(v2, v1)
+            return
+        if v1 is not None and v2 is None:
+            c_adj = o2 - o1
+            if op == "!=":
+                gs.add_const_neq(v1, c_adj)
+            elif op == "==":
+                gs.refine_const_bound(v1, c_adj, c_adj)
+            elif op == "<":
+                gs.refine_const_bound(v1, None, c_adj - 1)
+            elif op == "<=":
+                gs.refine_const_bound(v1, None, c_adj)
+            return
+        if v1 is None and v2 is not None:
+            # o1 op (v2 + o2)  =>  v2 inv_op (o1 - o2)
+            c_adj = o1 - o2
+            if op == "!=":
+                gs.add_const_neq(v2, c_adj)
+            elif op == "==":
+                gs.refine_const_bound(v2, c_adj, c_adj)
+            elif op == "<":
+                gs.refine_const_bound(v2, c_adj + 1, None)
+            elif op == "<=":
+                gs.refine_const_bound(v2, c_adj, None)
+
+    def _extract_branch_facts(
+        self, cond: Expr, truth: bool, gs: _BranchGuardState
+    ) -> None:
+        if isinstance(cond, UnaryExpr) and cond.op == "!":
+            self._extract_branch_facts(cond.operand, not truth, gs)
+            return
+        if isinstance(cond, BinExpr):
+            if cond.op == "&&" and truth:
+                self._extract_branch_facts(cond.left, True, gs)
+                self._extract_branch_facts(cond.right, True, gs)
+                return
+            if cond.op == "||" and not truth:
+                self._extract_branch_facts(cond.left, False, gs)
+                self._extract_branch_facts(cond.right, False, gs)
+                return
+            if cond.op in ("==", "!=", "<", "<=", ">", ">="):
+                eff_op = cond.op
+                if not truth:
+                    eff_op = {
+                        "==": "!=",
+                        "!=": "==",
+                        "<": ">=",
+                        "<=": ">",
+                        ">": "<=",
+                        ">=": "<",
+                    }[cond.op]
+                self._record_cmp_fact(eff_op, cond.left, cond.right, gs)
+                return
+        if isinstance(cond, ChainedCmpExpr) and truth:
+            for lhs_e, op, rhs_e in zip(cond.operands, cond.ops, cond.operands[1:]):
+                self._record_cmp_fact(op, lhs_e, rhs_e, gs)
+
+    def _extract_linear_stride(
+        self, expr: Expr
+    ) -> Optional[Tuple[Optional[int], int, int]]:
+        """Extract `(var_id_or_None, stride, offset)` for `stride * v + offset`."""
+        aff = self._extract_guard_affine(expr)
+        if aff is not None:
+            return (aff[0], 1 if aff[0] is not None else 0, aff[1])
+        if isinstance(expr, CastExpr):
+            return self._extract_linear_stride(expr.expr)
+        if isinstance(expr, BinExpr):
+            if expr.op in ("+", "-", "+%", "-%"):
+                ls = self._extract_linear_stride(expr.left)
+                rs = self._extract_linear_stride(expr.right)
+                if ls is None or rs is None:
+                    return None
+                sgn = 1 if expr.op in ("+", "+%") else -1
+                if ls[0] is None:
+                    return (rs[0], sgn * rs[1], ls[2] + sgn * rs[2])
+                if rs[0] is None:
+                    return (ls[0], ls[1], ls[2] + sgn * rs[2])
+                if ls[0] == rs[0]:
+                    return (ls[0], ls[1] + sgn * rs[1], ls[2] + sgn * rs[2])
+                return None
+            if expr.op in ("*", "*%"):
+                lc = self._eval_guard_const_int(expr.left)
+                rc = self._eval_guard_const_int(expr.right)
+                if lc is not None:
+                    rs = self._extract_linear_stride(expr.right)
+                    if rs is not None:
+                        return (rs[0], lc * rs[1], lc * rs[2])
+                if rc is not None:
+                    ls = self._extract_linear_stride(expr.left)
+                    if ls is not None:
+                        return (ls[0], ls[1] * rc, ls[2] * rc)
+        return None
+
+    def _index_steps_provably_distinct(
+        self, s1: Tuple[Any, Any], s2: Tuple[Any, Any]
+    ) -> bool:
+        """Return True iff two index path steps `('ic', c)` / `('idyn', expr)` are provably distinct."""
+        if s1[0] == "ic" and s2[0] == "ic":
+            return s1[1] != s2[1]
+        a1: Optional[Tuple[Optional[int], int]] = (
+            (None, int(s1[1])) if s1[0] == "ic" else (self._extract_guard_affine(s1[1]) if s1[1] is not None else None)
+        )
+        a2: Optional[Tuple[Optional[int], int]] = (
+            (None, int(s2[1])) if s2[0] == "ic" else (self._extract_guard_affine(s2[1]) if s2[1] is not None else None)
+        )
+        gs = self._branch_guards
+        if a1 is not None and a2 is not None:
+            v1, o1 = a1
+            v2, o2 = a2
+            if v1 is None and v2 is None:
+                return o1 != o2
+            if v1 == v2:
+                return o1 != o2
+            if v1 is not None and v2 is None:
+                target_c = o2 - o1
+                if (v1, target_c) in gs.const_neq:
+                    return True
+                b1 = gs.const_bounds.get(v1)
+                if b1 is not None:
+                    if b1[0] is not None and target_c < b1[0]:
+                        return True
+                    if b1[1] is not None and target_c > b1[1]:
+                        return True
+                return False
+            if v1 is None and v2 is not None:
+                target_c = o1 - o2
+                if (v2, target_c) in gs.const_neq:
+                    return True
+                b2 = gs.const_bounds.get(v2)
+                if b2 is not None:
+                    if b2[0] is not None and target_c < b2[0]:
+                        return True
+                    if b2[1] is not None and target_c > b2[1]:
+                        return True
+                return False
+            assert v1 is not None and v2 is not None
+            if o1 == o2 and gs.are_vars_distinct(v1, v2):
+                return True
+            if o1 < o2 and gs.is_le(v1, v2):
+                return True
+            if o2 < o1 and gs.is_le(v2, v1):
+                return True
+            b1 = gs.const_bounds.get(v1)
+            b2 = gs.const_bounds.get(v2)
+            if b1 is not None and b2 is not None:
+                if b1[1] is not None and b2[0] is not None and (b1[1] + o1) < (b2[0] + o2):
+                    return True
+                if b2[1] is not None and b1[0] is not None and (b2[1] + o2) < (b1[0] + o1):
+                    return True
+        # Parity / GCD distinctness for strided indices (e.g. `a[2*i]` vs `a[2*j + 1]`)
+        ls1 = (None, 0, int(s1[1])) if s1[0] == "ic" else (self._extract_linear_stride(s1[1]) if s1[1] is not None else None)
+        ls2 = (None, 0, int(s2[1])) if s2[0] == "ic" else (self._extract_linear_stride(s2[1]) if s2[1] is not None else None)
+        if ls1 is not None and ls2 is not None:
+            v1, st1, off1 = ls1
+            v2, st2, off2 = ls2
+            if v1 == v2 and st1 == st2 and off1 != off2:
+                return True
+            g = math.gcd(abs(st1), abs(st2))
+            if g > 1 and (off1 - off2) % g != 0:
+                return True
+        return False
+
     def _lvalue_paths_may_alias(
-        p1: Optional[Tuple[Any, ...]], p2: Optional[Tuple[Any, ...]]
+        self, p1: Optional[Tuple[Any, ...]], p2: Optional[Tuple[Any, ...]]
     ) -> bool:
         """Return True iff two lvalue paths may refer to overlapping memory locations."""
         if p1 is None or p2 is None or not p1 or not p2:
@@ -4262,12 +6844,36 @@ class TypeChecker:
         if p1[0] != p2[0]:
             return False
         for s1, s2 in zip(p1[1:], p2[1:]):
+            if s1[0] in ("ic", "idyn") and s2[0] in ("ic", "idyn"):
+                if self._index_steps_provably_distinct(s1, s2):
+                    return False
+                return True
             if s1 == s2:
                 continue
-            if s1[0] == "idyn" or s2[0] == "idyn":
-                return True
             return False
         return True
+
+    @staticmethod
+    def _exclusivity_guard_hint(
+        p1: Optional[Tuple[Any, ...]], p2: Optional[Tuple[Any, ...]]
+    ) -> str:
+        if p1 is not None and p2 is not None and p1 and p2 and p1[0] == p2[0]:
+            for s1, s2 in zip(p1[1:], p2[1:]):
+                if s1[0] in ("ic", "idyn") and s2[0] in ("ic", "idyn"):
+                    def _fmt(s: Tuple[Any, Any]) -> Optional[str]:
+                        if s[0] == "ic":
+                            return str(s[1])
+                        if isinstance(s[1], IdentExpr):
+                            return s[1].name
+                        return None
+                    n1, n2 = _fmt(s1), _fmt(s2)
+                    if n1 is not None and n2 is not None and n1 != n2:
+                        return (
+                            f"guard with `if {n1} != {n2} {{ ... }}` to prove distinct indices, "
+                            "or pass non-overlapping mutable lvalues"
+                        )
+                    return "guard with `if i != j { ... }` to prove distinct indices, or pass non-overlapping mutable lvalues"
+        return "pass distinct non-overlapping mutable lvalues to each `mut` parameter"
 
     def _check_vararray_mut_target(self, target: Expr, op_name: str) -> None:
         if isinstance(target, IdentExpr):
@@ -4325,6 +6931,8 @@ class TypeChecker:
         self, expr: MatchExpr, expected: Optional[Type]
     ) -> Type:
         scrut_ty = self._synth_expr(expr.scrutinee)
+        if is_error_type(scrut_ty):
+            return self._record_expr(expr, ERROR_TY)
         if not (
             isinstance(scrut_ty, (EnumTy, OptionTy, ResultTy, TupleTy))
             or scrut_ty == BOOL_TY
@@ -4336,8 +6944,10 @@ class TypeChecker:
                 span=expr.scrutinee.span,
             )
 
+        before_assigned = set(self._assigned)
         arm_types: List[Optional[Type]] = []
         arm_diverges: List[bool] = []
+        arm_cf_info: List[Tuple[Set[int], bool, Set[Optional[int]], SourceSpan]] = []
         expected_arm = expected
 
         # Cross-arm inference for `match x { ... => Ok(v), ... => Err(e) }` and `Some(v)` / `None`
@@ -4380,31 +6990,62 @@ class TypeChecker:
 
         for arm in expr.arms:
             self._push_scope()
+            self._assigned = set(before_assigned)
+            self._cf_diverged = False
+            self._cf_escaped_targets = set()
             self._check_pattern(arm.pattern, scrut_ty)
-            diverges = self._expr_diverges(arm.body)
-            if expected_arm is not None:
-                aty = self._check_expr(arm.body, expected_arm)
-            elif diverges and isinstance(arm.body, Block) and arm.body.tail_expr is None:
+            diverges_static = self._expr_diverges(arm.body)
+            if expected_arm is not None and not is_error_type(expected_arm):
+                aty: Optional[Type] = self._check_expr(arm.body, expected_arm)
+            elif diverges_static and isinstance(arm.body, Block) and arm.body.tail_expr is None:
                 self._check_block(arm.body, expected=None)
                 aty = None
             else:
                 aty = self._synth_expr(arm.body)
-                if not diverges:
+                if not self._cf_diverged and not is_error_type(aty):
                     expected_arm = aty
+            arm_a = set(self._assigned)
+            arm_d = self._cf_diverged
+            arm_t = set(self._cf_escaped_targets)
             self._pop_scope()
             arm_types.append(aty)
-            arm_diverges.append(diverges)
+            arm_diverges.append(arm_d)
+            arm_cf_info.append((arm_a, arm_d, arm_t, arm.span))
+
+        # Join definite-assignment state across all non-diverging match arms
+        live_arms = [(a_s, a_sp) for a_s, a_d, _a_t, a_sp in arm_cf_info if not a_d]
+        if not live_arms and arm_cf_info:
+            self._assigned = set(before_assigned)
+            self._cf_diverged = True
+            self._cf_escaped_targets = set().union(*(a_t for _, _, a_t, _ in arm_cf_info))
+        elif live_arms:
+            joined_assigned = set(live_arms[0][0])
+            for a_s, _ in live_arms[1:]:
+                joined_assigned &= a_s
+            union_assigned = set().union(*(a_s for a_s, _ in live_arms))
+            for vid in union_assigned - joined_assigned:
+                for a_s, a_sp in live_arms:
+                    if vid not in a_s:
+                        self._missing_branch_spans[vid] = a_sp
+                        break
+            self._assigned = joined_assigned
+            self._cf_diverged = False
+            self._cf_escaped_targets = set()
+        else:
+            self._assigned = set(before_assigned)
+            self._cf_diverged = False
+            self._cf_escaped_targets = set()
 
         # Resolve final match expression type
         res_ty: Optional[Type] = expected
         if res_ty is None:
             for aty, div in zip(arm_types, arm_diverges):
-                if aty is not None and not div:
+                if aty is not None and not is_error_type(aty) and not div:
                     res_ty = aty
                     break
             if res_ty is None:
                 for aty in arm_types:
-                    if aty is not None:
+                    if aty is not None and not is_error_type(aty):
                         res_ty = aty
                         break
             if res_ty is None:
@@ -4412,13 +7053,18 @@ class TypeChecker:
 
         # Re-verify all non-diverging arms match res_ty
         for arm, aty, div in zip(expr.arms, arm_types, arm_diverges):
-            if aty is not None and aty != res_ty and not (
-                div and isinstance(arm.body, Block) and arm.body.tail_expr is None
+            if (
+                aty is not None
+                and not is_error_type(aty)
+                and not is_error_type(res_ty)
+                and aty != res_ty
+                and not (div and isinstance(arm.body, Block) and arm.body.tail_expr is None)
             ):
-                raise ZcError.single(
-                    code="E2001",
+                self._raise_type_mismatch(
+                    res_ty,
+                    aty,
+                    arm.body.span,
                     message=f"match arm returns `{aty.pretty()}`, expected `{res_ty.pretty()}`",
-                    span=arm.body.span,
                 )
 
         # Maranget reachability (`W2001`) & exhaustiveness (`E2003`)
@@ -4532,6 +7178,32 @@ class TypeChecker:
                         span=pat.span,
                     )
                 return
+
+        if isinstance(pat, RangePat):
+            if not is_int_type(ty):
+                raise ZcError.single(
+                    code="E2002",
+                    message=f"range pattern cannot match non-integer type `{ty.pretty()}`",
+                    span=pat.span,
+                )
+            self._check_pattern(pat.start, ty)
+            self._check_pattern(pat.end, ty)
+            if isinstance(pat.start.value, int) and isinstance(pat.end.value, int):
+                self._check_int_lit_range(pat.start.value, ty, pat.start.span)
+                self._check_int_lit_range(pat.end.value, ty, pat.end.span)
+                empty = (
+                    pat.start.value > pat.end.value
+                    if pat.inclusive
+                    else pat.start.value >= pat.end.value
+                )
+                if empty:
+                    op_s = "..=" if pat.inclusive else ".."
+                    raise ZcError.single(
+                        code="E2002",
+                        message=f"empty range pattern `{pat.start.value}{op_s}{pat.end.value}`",
+                        span=pat.span,
+                    )
+            return
 
         if isinstance(pat, TuplePat):
             if not isinstance(ty, TupleTy):
@@ -4712,7 +7384,11 @@ class TypeChecker:
                     )
                 return
             if isinstance(st, LetStmt):
-                _walk_expr(st.init, inner_depth, inner_labels)
+                if st.init is not None:
+                    _walk_expr(st.init, inner_depth, inner_labels)
+            elif isinstance(st, BlockYieldStmt):
+                if st.value is not None:
+                    _walk_expr(st.value, inner_depth, inner_labels)
             elif isinstance(st, AssignStmt):
                 _walk_expr(st.target, inner_depth, inner_labels)
                 _walk_expr(st.value, inner_depth, inner_labels)
@@ -4786,6 +7462,19 @@ class TypeChecker:
             elif isinstance(e, ArrayLitExpr):
                 for el in e.elems:
                     _walk_expr(el, inner_depth, inner_labels)
+            elif isinstance(e, ArrayFillExpr):
+                for el in e.prefix:
+                    _walk_expr(el, inner_depth, inner_labels)
+                for ent in e.entries:
+                    _walk_expr(ent.start, inner_depth, inner_labels)
+                    if ent.end is not None:
+                        _walk_expr(ent.end, inner_depth, inner_labels)
+                    _walk_expr(ent.value, inner_depth, inner_labels)
+                if e.fill is not None:
+                    _walk_expr(e.fill, inner_depth, inner_labels)
+            elif isinstance(e, RangeExpr):
+                _walk_expr(e.start, inner_depth, inner_labels)
+                _walk_expr(e.end, inner_depth, inner_labels)
             elif isinstance(e, StructLitExpr):
                 for _, fe in e.fields:
                     _walk_expr(fe, inner_depth, inner_labels)
@@ -4960,6 +7649,225 @@ class TypeChecker:
         assert best is not None
         return best[1]
 
+    def _extract_par_index_desc(
+        self,
+        expr: Expr,
+        loop_var: str,
+        local_affine: Dict[str, Optional[Tuple[int, int]]],
+        local_exprs: Dict[str, Optional[Expr]],
+        local_for_bounds: Dict[str, Tuple[Optional[int], Optional[Union[int, str]]]],
+        local_guard_bounds: Dict[str, Set[Tuple[str, Union[int, str]]]],
+        outer_names: Set[str],
+        local_names: Set[str],
+        start_nonneg: bool,
+    ) -> Optional[Tuple[Any, ...]]:
+        """Classify a `par for` index as:
+        - `('affine', a, b)` for `a * i + b`
+        - `('bilinear', base_key, stride_key, scale_i)` for `base + (scale_i * i) * stride + j` with `0 <= j < |scale_i|*stride`
+        - `('tiled', base_key, B, S, extra_off)` for `base + (i / B) * S + (i % B) + extra_off` with `i >= 0, 0 < B <= S`
+        """
+        aff = self._extract_par_affine(expr, loop_var, local_affine)
+        if aff is not None:
+            return ("affine", aff[0], aff[1])
+
+        def _expand(e: Expr, depth: int = 0) -> Expr:
+            if depth > 8:
+                return e
+            if isinstance(e, CastExpr):
+                ty = self.expr_types.get(id(e))
+                if ty is None or is_int_type(ty):
+                    return _expand(e.expr, depth + 1)
+            if isinstance(e, IdentExpr) and e.name in local_exprs and local_exprs[e.name] is not None:
+                return _expand(local_exprs[e.name], depth + 1)  # type: ignore[arg-type]
+            return e
+
+        def _flatten_sum(e: Expr, sign: int = 1, depth: int = 0) -> List[Tuple[int, Expr]]:
+            e = _expand(e, depth)
+            if depth > 12:
+                return [(sign, e)]
+            if isinstance(e, BinExpr) and e.op in ("+", "+%"):
+                return _flatten_sum(e.left, sign, depth + 1) + _flatten_sum(e.right, sign, depth + 1)
+            if isinstance(e, BinExpr) and e.op in ("-", "-%"):
+                return _flatten_sum(e.left, sign, depth + 1) + _flatten_sum(e.right, -sign, depth + 1)
+            if isinstance(e, UnaryExpr) and e.op == "-":
+                return _flatten_sum(e.operand, -sign, depth + 1)
+            return [(sign, e)]
+
+        def _const_val(e: Expr) -> Optional[int]:
+            e = _expand(e)
+            return self._eval_guard_const_int(e)
+
+        def _is_invariant_sym(e: Expr) -> Optional[Union[int, str]]:
+            e = _expand(e)
+            c = self._eval_guard_const_int(e)
+            if c is not None:
+                return c
+            if isinstance(e, IdentExpr) and e.name != loop_var and e.name not in local_names and e.name in outer_names:
+                return e.name
+            return None
+
+        def _is_nonneg_lt_stride(j_expr: Expr, stride_sym: Union[int, str]) -> bool:
+            je = _expand(j_expr)
+            jc = self._eval_guard_const_int(je)
+            if jc is not None:
+                if jc < 0:
+                    return False
+                if isinstance(stride_sym, int):
+                    return jc < stride_sym
+                if isinstance(stride_sym, str):
+                    # Check if guarded `stride > jc` or `stride >= jc + 1`
+                    sb = self._lookup(stride_sym)
+                    if sb is not None:
+                        cb = self._branch_guards.const_bounds.get(sb.var_id)
+                        if cb is not None and cb[0] is not None and cb[0] > jc:
+                            return True
+                    for op_g, rhs_g in local_guard_bounds.get(stride_sym, ()):
+                        if isinstance(rhs_g, int):
+                            if op_g == ">" and rhs_g >= jc:
+                                return True
+                            if op_g == ">=" and rhs_g > jc:
+                                return True
+                    return False
+            if isinstance(je, IdentExpr):
+                jname = je.name
+                # Check inner `for j in 0..stride` bounds
+                fb = local_for_bounds.get(jname)
+                if fb is not None:
+                    lo_v, hi_v = fb
+                    if lo_v is not None and lo_v >= 0:
+                        if hi_v == stride_sym:
+                            return True
+                        if isinstance(hi_v, int) and isinstance(stride_sym, int) and hi_v <= stride_sym:
+                            return True
+                # Check guard bounds `0 <= j && j < stride` (or unsigned `j` + `j < stride`)
+                j_bind = self._lookup(jname)
+                j_nonneg = (
+                    j_bind is not None
+                    and isinstance(j_bind.ty, PrimTy)
+                    and j_bind.ty.name.startswith("u")
+                )
+                j_lt_stride = False
+                for op_g, rhs_g in local_guard_bounds.get(jname, ()):
+                    if op_g == ">=" and isinstance(rhs_g, int) and rhs_g >= 0:
+                        j_nonneg = True
+                    elif op_g == ">" and isinstance(rhs_g, int) and rhs_g >= -1:
+                        j_nonneg = True
+                    elif op_g == "<" and rhs_g == stride_sym:
+                        j_lt_stride = True
+                    elif op_g == "<" and isinstance(rhs_g, int) and isinstance(stride_sym, int) and rhs_g <= stride_sym:
+                        j_lt_stride = True
+                    elif op_g == "<=" and isinstance(rhs_g, int) and isinstance(stride_sym, int) and rhs_g < stride_sym:
+                        j_lt_stride = True
+                if j_nonneg and j_lt_stride:
+                    return True
+            return False
+
+        terms = _flatten_sum(expr)
+
+        # Pattern 1: Tiled `(i / B) * S + (i % B) + base + c` (`start_nonneg` and `0 < B <= S`)
+        if start_nonneg:
+            tile_q: Optional[Tuple[int, int]] = None  # (B, S)
+            tile_r: Optional[int] = None  # B
+            const_off = 0
+            base_syms: List[str] = []
+            tiled_ok = True
+            for sgn, t in terms:
+                c = _const_val(t)
+                if c is not None:
+                    const_off += sgn * c
+                    continue
+                if sgn == 1 and isinstance(t, BinExpr) and t.op in ("*", "*%"):
+                    tl = _expand(t.left)
+                    tr = _expand(t.right)
+                    q_side, s_side = None, None
+                    if isinstance(tl, BinExpr) and tl.op == "/":
+                        q_side, s_side = tl, tr
+                    elif isinstance(tr, BinExpr) and tr.op == "/":
+                        q_side, s_side = tr, tl
+                    if q_side is not None and s_side is not None:
+                        ql = _expand(q_side.left)
+                        qb = _const_val(q_side.right)
+                        sv = _const_val(s_side)
+                        if isinstance(ql, IdentExpr) and ql.name == loop_var and qb is not None and sv is not None and qb > 0 and sv >= qb:
+                            if tile_q is None:
+                                tile_q = (qb, sv)
+                                continue
+                if sgn == 1 and isinstance(t, BinExpr) and t.op == "%":
+                    rl = _expand(t.left)
+                    rb = _const_val(t.right)
+                    if isinstance(rl, IdentExpr) and rl.name == loop_var and rb is not None and rb > 0:
+                        if tile_r is None:
+                            tile_r = rb
+                            continue
+                inv = _is_invariant_sym(t)
+                if isinstance(inv, str):
+                    base_syms.append(f"{'+' if sgn > 0 else '-'}{inv}")
+                    continue
+                tiled_ok = False
+                break
+            if tiled_ok and tile_q is not None and tile_r is not None and tile_q[0] == tile_r:
+                base_key = "|".join(sorted(base_syms))
+                return ("tiled", base_key, tile_q[0], tile_q[1], const_off)
+
+        # Pattern 2: Bilinear `base + (scale_i * i) * stride + j` with `0 <= j < stride`
+        mul_stride: Optional[Tuple[Union[int, str], int]] = None  # (stride_sym, scale_i)
+        rem_terms: List[Tuple[int, Expr]] = []
+        for sgn, t in terms:
+            matched_mul = False
+            if isinstance(t, BinExpr) and t.op in ("*", "*%"):
+                tl = _expand(t.left)
+                tr = _expand(t.right)
+                la = self._extract_par_affine(tl, loop_var, local_affine)
+                ra = self._extract_par_affine(tr, loop_var, local_affine)
+                if la is not None and la[0] != 0 and la[1] == 0:
+                    s_sym = _is_invariant_sym(tr)
+                    if s_sym is not None and (not isinstance(s_sym, int) or s_sym > 0):
+                        if mul_stride is None:
+                            mul_stride = (s_sym, sgn * la[0])
+                            matched_mul = True
+                elif ra is not None and ra[0] != 0 and ra[1] == 0:
+                    s_sym = _is_invariant_sym(tl)
+                    if s_sym is not None and (not isinstance(s_sym, int) or s_sym > 0):
+                        if mul_stride is None:
+                            mul_stride = (s_sym, sgn * ra[0])
+                            matched_mul = True
+            if not matched_mul:
+                rem_terms.append((sgn, t))
+
+        if mul_stride is not None:
+            stride_sym, scale_i = mul_stride
+            if abs(scale_i) == 1:
+                if not rem_terms:
+                    # `i * stride` alone (j == 0): valid if stride > 0 (or guarded)
+                    if isinstance(stride_sym, int) and stride_sym > 0:
+                        return ("bilinear", "", stride_sym, scale_i)
+                    if _is_nonneg_lt_stride(LitExpr(kind="int", value=0, suffix=None, span=expr.span), stride_sym):
+                        return ("bilinear", "", stride_sym, scale_i)
+                elif len(rem_terms) == 1 and rem_terms[0][0] == 1:
+                    if _is_nonneg_lt_stride(rem_terms[0][1], stride_sym):
+                        return ("bilinear", "", stride_sym, scale_i)
+                else:
+                    # Try splitting `base_invariants + j` where exactly one term is `j` with `0 <= j < stride`
+                    j_candidates = [
+                        idx_k for idx_k, (sg, tm) in enumerate(rem_terms)
+                        if sg == 1 and _is_nonneg_lt_stride(tm, stride_sym)
+                    ]
+                    for jk in j_candidates:
+                        other_syms: List[str] = []
+                        all_inv = True
+                        for idx_k, (sg, tm) in enumerate(rem_terms):
+                            if idx_k == jk:
+                                continue
+                            inv = _is_invariant_sym(tm)
+                            if inv is None:
+                                all_inv = False
+                                break
+                            other_syms.append(f"{'+' if sg > 0 else '-'}{inv}")
+                        if all_inv:
+                            return ("bilinear", "|".join(sorted(other_syms)), stride_sym, scale_i)
+
+        return None
+
     def _verify_par_body_accesses(
         self,
         body: Block,
@@ -4968,39 +7876,91 @@ class TypeChecker:
         outer_names: Set[str],
         allow_array_writes: bool,
         construct: str,
+        start_nonneg: bool = False,
     ) -> None:
-        """Verify data-race freedom of `par for` (Farkas exact integer test) or `par reduce` (strict purity)."""
-        # Access entries: (arr_name, is_write, affine_or_none, span)
-        accesses: List[Tuple[str, bool, Optional[Tuple[int, int]], SourceSpan]] = []
+        """Verify data-race freedom of `par for` (exact Farkas/Bilinear/Tiled test) or `par reduce` (strict purity)."""
+        # Access entries: (arr_name, is_write, desc_or_none, span)
+        accesses: List[Tuple[str, bool, Optional[Tuple[Any, ...]], SourceSpan]] = []
         write_index_ids: Set[int] = set()
+
+        def _extract_local_guards(
+            cond: Expr,
+            gb: Dict[str, Set[Tuple[str, Union[int, str]]]],
+        ) -> None:
+            def _rec(op: str, l: Expr, r: Expr) -> None:
+                if op == ">":
+                    op, l, r = "<", r, l
+                elif op == ">=":
+                    op, l, r = "<=", r, l
+                lc = self._eval_guard_const_int(l)
+                rc = self._eval_guard_const_int(r)
+                if isinstance(l, IdentExpr):
+                    if rc is not None:
+                        gb.setdefault(l.name, set()).add((op, rc))
+                    elif isinstance(r, IdentExpr):
+                        gb.setdefault(l.name, set()).add((op, r.name))
+                if isinstance(r, IdentExpr):
+                    inv_op = {"<": ">", "<=": ">=", "==": "==", "!=": "!="}.get(op)
+                    if inv_op is not None:
+                        if lc is not None:
+                            gb.setdefault(r.name, set()).add((inv_op, lc))
+                        elif isinstance(l, IdentExpr):
+                            gb.setdefault(r.name, set()).add((inv_op, l.name))
+
+            if isinstance(cond, BinExpr):
+                if cond.op == "&&":
+                    _extract_local_guards(cond.left, gb)
+                    _extract_local_guards(cond.right, gb)
+                elif cond.op in ("<", "<=", ">", ">=", "==", "!="):
+                    _rec(cond.op, cond.left, cond.right)
+            elif isinstance(cond, ChainedCmpExpr):
+                for lhs_e, op, rhs_e in zip(cond.operands, cond.ops, cond.operands[1:]):
+                    _rec(op, lhs_e, rhs_e)
 
         def _walk_block(
             blk: Block,
             local_names: Set[str],
             local_affine: Dict[str, Optional[Tuple[int, int]]],
+            local_exprs: Dict[str, Optional[Expr]],
+            local_for_bounds: Dict[str, Tuple[Optional[int], Optional[Union[int, str]]]],
+            local_guard_bounds: Dict[str, Set[Tuple[str, Union[int, str]]]],
         ) -> None:
             cur_locals = set(local_names)
             cur_aff = dict(local_affine)
+            cur_exprs = dict(local_exprs)
+            cur_fb = dict(local_for_bounds)
+            cur_gb = {k: set(v) for k, v in local_guard_bounds.items()}
             for st in blk.stmts:
-                _walk_stmt(st, cur_locals, cur_aff)
+                _walk_stmt(st, cur_locals, cur_aff, cur_exprs, cur_fb, cur_gb)
             if blk.tail_expr is not None:
-                _walk_expr(blk.tail_expr, cur_locals, cur_aff)
+                _walk_expr(blk.tail_expr, cur_locals, cur_aff, cur_exprs, cur_fb, cur_gb)
 
         def _walk_stmt(
             st: Stmt,
             local_names: Set[str],
             local_affine: Dict[str, Optional[Tuple[int, int]]],
+            local_exprs: Dict[str, Optional[Expr]],
+            local_for_bounds: Dict[str, Tuple[Optional[int], Optional[Union[int, str]]]],
+            local_guard_bounds: Dict[str, Set[Tuple[str, Union[int, str]]]],
         ) -> None:
             if isinstance(st, LetStmt):
-                _walk_expr(st.init, local_names, local_affine)
+                if st.init is not None:
+                    _walk_expr(st.init, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 bnames = self._collect_bind_names(st.bind)
-                if isinstance(st.bind, IdentBind):
+                if isinstance(st.bind, IdentBind) and st.init is not None:
                     aff = self._extract_par_affine(st.init, loop_var, local_affine)
                     local_affine[st.bind.name] = aff
+                    local_exprs[st.bind.name] = st.init
                 else:
                     for bn in bnames:
                         local_affine[bn] = None
+                        local_exprs[bn] = None
                 local_names.update(bnames)
+                return
+
+            if isinstance(st, BlockYieldStmt):
+                if st.value is not None:
+                    _walk_expr(st.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 return
 
             if isinstance(st, AssignStmt):
@@ -5028,77 +7988,132 @@ class TypeChecker:
                             hint=f"use `par reduce({op_hint}) {loop_var} in ... {{ ... }}` for deterministic parallel reduction",
                         )
                     # Array/slice element write on outer buffer `root[idx]`
-                    aff = self._extract_par_affine(first_idx.index, loop_var, local_affine)
-                    accesses.append((root, True, aff, st.span))
+                    desc = self._extract_par_index_desc(
+                        first_idx.index,
+                        loop_var,
+                        local_affine,
+                        local_exprs,
+                        local_for_bounds,
+                        local_guard_bounds,
+                        outer_names,
+                        local_names,
+                        start_nonneg,
+                    )
+                    accesses.append((root, True, desc, st.span))
                     write_index_ids.add(id(first_idx))
                     # Walk sub-expressions inside target index (e.g. `idx[i]` in `a[idx[i]] = 1`)
-                    _walk_expr(first_idx.index, local_names, local_affine)
-                    _walk_expr(st.value, local_names, local_affine)
+                    _walk_expr(first_idx.index, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                    _walk_expr(st.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                     return
 
-                # Local variable mutation inside loop body: invalidate its affine alias
+                # Local variable mutation inside loop body: invalidate its affine/expr alias
                 if root is not None and root in local_affine:
                     local_affine[root] = None
-                _walk_expr(st.target, local_names, local_affine)
-                _walk_expr(st.value, local_names, local_affine)
+                if root is not None and root in local_exprs:
+                    local_exprs[root] = None
+                if root is not None and root in local_guard_bounds:
+                    local_guard_bounds.pop(root, None)
+                _walk_expr(st.target, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(st.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 return
 
             if isinstance(st, WhileStmt):
                 wl = set(local_names)
                 wa = dict(local_affine)
+                we = dict(local_exprs)
+                wfb = dict(local_for_bounds)
+                wgb = {k: set(v) for k, v in local_guard_bounds.items()}
                 for ci in st.cond_inits:
-                    _walk_expr(ci.init, wl, wa)
+                    _walk_expr(ci.init, wl, wa, we, wfb, wgb)
                     if ci.is_decl:
                         wl.add(ci.name)
                         wa[ci.name] = None
+                        we[ci.name] = None
                     elif ci.name not in wl and ci.name in outer_names:
                         raise ZcError.single(
                             code="E5101",
                             message=f"data race in `{construct}`: cannot mutate outer variable `{ci.name}`",
                             span=ci.span,
                         )
-                _walk_expr(st.cond, wl, wa)
-                _walk_block(st.body, wl, wa)
+                _walk_expr(st.cond, wl, wa, we, wfb, wgb)
+                _extract_local_guards(st.cond, wgb)
+                _walk_block(st.body, wl, wa, we, wfb, wgb)
                 return
 
             if isinstance(st, ForStmt):
-                _walk_expr(st.start, local_names, local_affine)
-                _walk_expr(st.end, local_names, local_affine)
+                _walk_expr(st.start, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(st.end, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 fl = set(local_names) | {st.var}
                 fa = dict(local_affine)
                 fa[st.var] = None
-                _walk_block(st.body, fl, fa)
+                fe = dict(local_exprs)
+                fe[st.var] = None
+                ffb = dict(local_for_bounds)
+                lo_c = self._eval_guard_const_int(st.start)
+                hi_sym: Optional[Union[int, str]] = self._eval_guard_const_int(st.end)
+                if hi_sym is not None and st.inclusive:
+                    hi_sym = hi_sym + 1
+                elif hi_sym is None and not st.inclusive and isinstance(st.end, IdentExpr) and st.end.name in outer_names and st.end.name not in local_names:
+                    hi_sym = st.end.name
+                elif (
+                    hi_sym is None
+                    and st.inclusive
+                    and isinstance(st.end, BinExpr)
+                    and st.end.op in ("-", "-%")
+                    and isinstance(st.end.left, IdentExpr)
+                    and st.end.left.name in outer_names
+                    and st.end.left.name not in local_names
+                    and self._eval_guard_const_int(st.end.right) == 1
+                ):
+                    hi_sym = st.end.left.name
+                ffb[st.var] = (lo_c, hi_sym)
+                _walk_block(st.body, fl, fa, fe, ffb, local_guard_bounds)
                 return
 
             if isinstance(st, ParForStmt):
-                _walk_expr(st.start, local_names, local_affine)
-                _walk_expr(st.end, local_names, local_affine)
+                _walk_expr(st.start, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(st.end, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 fl = set(local_names) | {st.var}
                 fa = dict(local_affine)
                 fa[st.var] = None
-                _walk_block(st.body, fl, fa)
+                fe = dict(local_exprs)
+                fe[st.var] = None
+                _walk_block(st.body, fl, fa, fe, local_for_bounds, local_guard_bounds)
                 return
 
             if isinstance(st, ExprStmt):
-                _walk_expr(st.expr, local_names, local_affine)
+                _walk_expr(st.expr, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 return
 
             if isinstance(st, ReturnStmt) and st.value is not None:
-                _walk_expr(st.value, local_names, local_affine)
+                _walk_expr(st.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
 
         def _walk_expr(
             e: Expr,
             local_names: Set[str],
             local_affine: Dict[str, Optional[Tuple[int, int]]],
+            local_exprs: Dict[str, Optional[Expr]],
+            local_for_bounds: Dict[str, Tuple[Optional[int], Optional[Union[int, str]]]],
+            local_guard_bounds: Dict[str, Set[Tuple[str, Union[int, str]]]],
         ) -> None:
             if isinstance(e, IndexExpr):
                 if id(e) not in write_index_ids:
                     root, _ = self._lvalue_root_and_first_index(e.target)
                     if root is not None and root not in local_names and root in outer_names:
-                        aff = self._extract_par_affine(e.index, loop_var, local_affine)
-                        accesses.append((root, False, aff, e.span))
-                _walk_expr(e.target, local_names, local_affine)
-                _walk_expr(e.index, local_names, local_affine)
+                        desc = self._extract_par_index_desc(
+                            e.index,
+                            loop_var,
+                            local_affine,
+                            local_exprs,
+                            local_for_bounds,
+                            local_guard_bounds,
+                            outer_names,
+                            local_names,
+                            start_nonneg,
+                        )
+                        accesses.append((root, False, desc, e.span))
+                _walk_expr(e.target, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.index, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 return
             if isinstance(e, CallExpr):
                 ct = self.call_targets.get(id(e))
@@ -5130,115 +8145,139 @@ class TypeChecker:
                                     ),
                                     span=aexpr.span,
                                 )
-                _walk_expr(e.callee, local_names, local_affine)
+                _walk_expr(e.callee, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 for a in e.args:
-                    _walk_expr(a, local_names, local_affine)
+                    _walk_expr(a, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 return
             if isinstance(e, Block):
-                _walk_block(e, local_names, local_affine)
+                _walk_block(e, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, (RegionExpr, RawBlockExpr)):
-                _walk_block(e.body, local_names, local_affine)
+                _walk_block(e.body, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, IfExpr):
                 il = set(local_names)
                 ia = dict(local_affine)
+                ie = dict(local_exprs)
+                ifb = dict(local_for_bounds)
+                igb = {k: set(v) for k, v in local_guard_bounds.items()}
                 for ci in e.cond_inits:
-                    _walk_expr(ci.init, il, ia)
+                    _walk_expr(ci.init, il, ia, ie, ifb, igb)
                     if ci.is_decl:
                         il.add(ci.name)
                         ia[ci.name] = None
+                        ie[ci.name] = None
                     elif ci.name not in il and ci.name in outer_names:
                         raise ZcError.single(
                             code="E5101",
                             message=f"data race in `{construct}`: cannot mutate outer variable `{ci.name}`",
                             span=ci.span,
                         )
-                _walk_expr(e.cond, il, ia)
-                _walk_block(e.then_block, il, ia)
+                _walk_expr(e.cond, il, ia, ie, ifb, igb)
+                _extract_local_guards(e.cond, igb)
+                _walk_block(e.then_block, il, ia, ie, ifb, igb)
                 if e.else_branch is not None:
-                    _walk_expr(e.else_branch, local_names, local_affine)
+                    _walk_expr(e.else_branch, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, MatchExpr):
-                _walk_expr(e.scrutinee, local_names, local_affine)
+                _walk_expr(e.scrutinee, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 for arm in e.arms:
                     al = set(local_names) | self._collect_pat_names(arm.pattern)
                     aa = dict(local_affine)
+                    ae = dict(local_exprs)
                     for pn in al - local_names:
                         aa[pn] = None
-                    _walk_expr(arm.body, al, aa)
+                        ae[pn] = None
+                    _walk_expr(arm.body, al, aa, ae, local_for_bounds, local_guard_bounds)
             elif isinstance(e, ParReduceExpr):
-                _walk_expr(e.start, local_names, local_affine)
-                _walk_expr(e.end, local_names, local_affine)
+                _walk_expr(e.start, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.end, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 rl = set(local_names) | {e.var}
                 ra = dict(local_affine)
                 ra[e.var] = None
-                _walk_block(e.body, rl, ra)
+                re_m = dict(local_exprs)
+                re_m[e.var] = None
+                _walk_block(e.body, rl, ra, re_m, local_for_bounds, local_guard_bounds)
             elif isinstance(e, BinExpr):
-                _walk_expr(e.left, local_names, local_affine)
-                _walk_expr(e.right, local_names, local_affine)
+                _walk_expr(e.left, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.right, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, UnaryExpr):
-                _walk_expr(e.operand, local_names, local_affine)
+                _walk_expr(e.operand, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, TernaryExpr):
-                _walk_expr(e.cond, local_names, local_affine)
-                _walk_expr(e.then_expr, local_names, local_affine)
-                _walk_expr(e.else_expr, local_names, local_affine)
+                _walk_expr(e.cond, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.then_expr, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.else_expr, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, ChainedCmpExpr):
                 for opnd in e.operands:
-                    _walk_expr(opnd, local_names, local_affine)
+                    _walk_expr(opnd, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, FieldExpr):
-                _walk_expr(e.target, local_names, local_affine)
+                _walk_expr(e.target, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, TupleIndexExpr):
-                _walk_expr(e.target, local_names, local_affine)
+                _walk_expr(e.target, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, CastExpr):
-                _walk_expr(e.expr, local_names, local_affine)
+                _walk_expr(e.expr, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, SubSliceExpr):
-                _walk_expr(e.target, local_names, local_affine)
-                _walk_expr(e.start, local_names, local_affine)
-                _walk_expr(e.end, local_names, local_affine)
+                _walk_expr(e.target, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.start, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.end, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, TupleExpr):
                 for el in e.elems:
-                    _walk_expr(el, local_names, local_affine)
+                    _walk_expr(el, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, ArrayLitExpr):
                 for el in e.elems:
-                    _walk_expr(el, local_names, local_affine)
+                    _walk_expr(el, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, ArrayRepeatExpr):
-                _walk_expr(e.value, local_names, local_affine)
+                _walk_expr(e.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+            elif isinstance(e, ArrayFillExpr):
+                for el in e.prefix:
+                    _walk_expr(el, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                for ent in e.entries:
+                    _walk_expr(ent.start, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                    if ent.end is not None:
+                        _walk_expr(ent.end, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                    _walk_expr(ent.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                if e.fill is not None:
+                    _walk_expr(e.fill, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+            elif isinstance(e, RangeExpr):
+                _walk_expr(e.start, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.end, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, StructLitExpr):
                 for _, fe in e.fields:
-                    _walk_expr(fe, local_names, local_affine)
+                    _walk_expr(fe, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, TryExpr):
-                _walk_expr(e.expr, local_names, local_affine)
+                _walk_expr(e.expr, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, VarArrayNewExpr):
-                _walk_expr(e.cap, local_names, local_affine)
+                _walk_expr(e.cap, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, VarArrayLitExpr):
                 for el in e.elems:
-                    _walk_expr(el, local_names, local_affine)
+                    _walk_expr(el, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, ParallelExpr):
-                _walk_expr(e.shared, local_names, local_affine)
-                _walk_expr(e.left, local_names, local_affine)
-                _walk_expr(e.right, local_names, local_affine)
+                _walk_expr(e.shared, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.left, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                _walk_expr(e.right, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, ClosureExpr):
                 cl = set(local_names) | {cp.name for cp in e.params}
                 ca = dict(local_affine)
+                ce = dict(local_exprs)
                 for cp in e.params:
                     ca[cp.name] = None
-                _walk_expr(e.body, cl, ca)
+                    ce[cp.name] = None
+                _walk_expr(e.body, cl, ca, ce, local_for_bounds, local_guard_bounds)
 
-        _walk_block(body, {loop_var}, {})
+        _walk_block(body, {loop_var}, {}, {}, {}, {})
 
         if not allow_array_writes:
             return
 
-        # Group accesses by array name and run exact integer Farkas / GCD check on every written array
-        by_arr: Dict[str, List[Tuple[bool, Optional[Tuple[int, int]], SourceSpan]]] = {}
-        for arr_name, is_write, aff, sp in accesses:
-            by_arr.setdefault(arr_name, []).append((is_write, aff, sp))
+        # Group accesses by array name and run exact integer Farkas / Bilinear / Tiled check
+        by_arr: Dict[str, List[Tuple[bool, Optional[Tuple[Any, ...]], SourceSpan]]] = {}
+        for arr_name, is_write, desc, sp in accesses:
+            by_arr.setdefault(arr_name, []).append((is_write, desc, sp))
 
         for arr_name, accs in by_arr.items():
             writes = [a for a in accs if a[0]]
             if not writes:
                 continue  # Read-only array: always race-free!
 
-            for is_write, aff, sp in accs:
-                if aff is None:
+            for is_write, desc, sp in accs:
+                if desc is None:
                     kind_s = "write" if is_write else "read"
                     raise ZcError.single(
                         code="E5101",
@@ -5247,46 +8286,108 @@ class TypeChecker:
                             f"`{arr_name}[...]` in `par for`"
                         ),
                         span=sp,
-                        hint=f"index `{arr_name}` with an affine expression `a * {loop_var} + b`",
+                        hint=(
+                            f"index `{arr_name}` with affine `a * {loop_var} + b`, "
+                            f"bilinear `{loop_var} * stride + j` (`0 <= j < stride`), "
+                            f"or tiled `({loop_var} / B) * S + ({loop_var} % B)` (`0 < B <= S`)"
+                        ),
+                        kind="farkas_disjoint_write",
+                        facts={"array": arr_name, "loop_var": loop_var, "access": kind_s},
                     )
-                if is_write and aff[0] == 0:
+                if desc[0] == "affine" and is_write and desc[1] == 0:
                     raise ZcError.single(
                         code="E5101",
                         message=(
                             f"Farkas loop-carried dependency on `{arr_name}`: "
-                            f"iteration {loop_var}=0 and {loop_var}=1 both write `{arr_name}[{aff[1]}]`"
+                            f"iteration {loop_var}=0 and {loop_var}=1 both write `{arr_name}[{desc[2]}]`"
                         ),
                         span=sp,
                         hint=f"index `{arr_name}` with a non-zero stride in `{loop_var}` or use `par reduce`",
+                        kind="farkas_disjoint_write",
+                        facts={
+                            "array": arr_name,
+                            "loop_var": loop_var,
+                            "counterexample": {
+                                loop_var: 0,
+                                f"{loop_var}_other": 1,
+                                "index": desc[2],
+                            },
+                        },
                     )
 
-            # Pairwise Farkas / Diophantine check: every write `w` vs every access `other` on `arr_name`
-            for w_idx, (w_is_write, w_aff, w_sp) in enumerate(accs):
+            # Pairwise Farkas / Bilinear / Tiled check: every write `w` vs every access `other` on `arr_name`
+            for w_idx, (w_is_write, w_desc, w_sp) in enumerate(accs):
                 if not w_is_write:
                     continue
-                assert w_aff is not None
-                a1, b1 = w_aff
-                for o_idx, (o_is_write, o_aff, o_sp) in enumerate(accs):
+                assert w_desc is not None
+                for o_idx, (o_is_write, o_desc, o_sp) in enumerate(accs):
                     if o_idx == w_idx:
-                        continue  # Injective because a1 != 0
-                    assert o_aff is not None
-                    a2, b2 = o_aff
-                    if a1 == a2 and b1 == b2:
-                        continue  # Same index iff i == j because a1 != 0
-                    witness = self._find_diophantine_witness(a1, b1, a2, b2)
-                    if witness is not None:
-                        i_w, i_o, idx_val = witness
-                        other_act = "writes" if o_is_write else "reads"
-                        raise ZcError.single(
-                            code="E5101",
-                            message=(
-                                f"Farkas loop-carried dependency on `{arr_name}`: "
-                                f"iteration {loop_var}={i_w} writes `{arr_name}[{idx_val}]` while "
-                                f"iteration {loop_var}={i_o} {other_act} `{arr_name}[{idx_val}]`"
+                        continue  # Injective in loop_var by construction
+                    assert o_desc is not None
+                    if w_desc[0] == "affine" and o_desc[0] == "affine":
+                        a1, b1 = w_desc[1], w_desc[2]
+                        a2, b2 = o_desc[1], o_desc[2]
+                        if a1 == a2 and b1 == b2:
+                            continue  # Same index iff i == j because a1 != 0
+                        witness = self._find_diophantine_witness(a1, b1, a2, b2)
+                        if witness is not None:
+                            i_w, i_o, idx_val = witness
+                            other_act = "writes" if o_is_write else "reads"
+                            raise ZcError.single(
+                                code="E5101",
+                                message=(
+                                    f"Farkas loop-carried dependency on `{arr_name}`: "
+                                    f"iteration {loop_var}={i_w} writes `{arr_name}[{idx_val}]` while "
+                                    f"iteration {loop_var}={i_o} {other_act} `{arr_name}[{idx_val}]`"
+                                ),
+                                span=w_sp,
+                                hint="use disjoint affine index sets or sequential `for` for loop-carried recurrences",
+                                kind="farkas_disjoint_write",
+                                related=(
+                                    RelatedSpan(
+                                        o_sp,
+                                        f"conflicting {other_act} at `{arr_name}[{idx_val}]`",
+                                        role="conflict",
+                                    ),
+                                ),
+                                facts={
+                                    "array": arr_name,
+                                    "loop_var": loop_var,
+                                    "counterexample": {
+                                        loop_var: i_w,
+                                        f"{loop_var}_other": i_o,
+                                        "index": idx_val,
+                                    },
+                                },
+                            )
+                        continue
+                    if w_desc[0] == "bilinear" and o_desc[0] == "bilinear":
+                        # Both belong to disjoint rows `[base + i*stride, base + (i+1)*stride)` iff same (base, stride, scale_i)
+                        if w_desc == o_desc:
+                            continue
+                    if w_desc[0] == "tiled" and o_desc[0] == "tiled":
+                        # Same injective tiling `(i / B) * S + (i % B) + c` touches the exact same slot iff i1 == i2
+                        if w_desc == o_desc:
+                            continue
+                    other_act = "writes" if o_is_write else "reads"
+                    raise ZcError.single(
+                        code="E5101",
+                        message=(
+                            f"cannot prove disjointness between parallel write and {other_act} "
+                            f"on `{arr_name}` with incompatible indexing schemes in `par for`"
+                        ),
+                        span=w_sp,
+                        hint="use a consistent affine, bilinear (`i * stride + j` with `0 <= j < stride`), or tiled index per written array",
+                        kind="farkas_disjoint_write",
+                        related=(
+                            RelatedSpan(
+                                o_sp,
+                                f"conflicting {other_act} on `{arr_name}`",
+                                role="conflict",
                             ),
-                            span=w_sp,
-                            hint="use disjoint affine index sets or sequential `for` for loop-carried recurrences",
-                        )
+                        ),
+                        facts={"array": arr_name, "loop_var": loop_var},
+                    )
 
     def _current_outer_var_names(self) -> Set[str]:
         names: Set[str] = set()
@@ -5298,6 +8399,17 @@ class TypeChecker:
         idx_ty = self._unify_numeric_pair(stmt.start, stmt.end)
         self._check_par_control_flow(stmt.body, construct="par for")
         outer_names = self._current_outer_var_names()
+        start_c = self._eval_guard_const_int(stmt.start)
+        start_nonneg = (
+            (isinstance(idx_ty, PrimTy) and idx_ty.name.startswith("u"))
+            or (start_c is not None and start_c >= 0)
+        )
+        if not start_nonneg and isinstance(stmt.start, IdentExpr):
+            sb = self._lookup(stmt.start.name)
+            if sb is not None:
+                cb = self._branch_guards.const_bounds.get(sb.var_id)
+                if cb is not None and cb[0] is not None and cb[0] >= 0:
+                    start_nonneg = True
         saved_labels = self._loop_labels
         self._loop_labels = []
         self._push_scope()
@@ -5313,6 +8425,7 @@ class TypeChecker:
             outer_names=outer_names,
             allow_array_writes=True,
             construct="par for",
+            start_nonneg=start_nonneg,
         )
 
     def _check_par_reduce_expr(
@@ -5325,7 +8438,14 @@ class TypeChecker:
         self._loop_labels = []
         self._push_scope()
         self._bind(expr.var, idx_ty, is_mut=False, mult=Mult.MANY, span=expr.span)
-        body_exp = expected if (expected is not None and expected in INT_TYPES) else None
+        body_exp = (
+            expected
+            if (
+                expected is not None
+                and (expected in INT_TYPES or (expr.op == "+" and is_float_type(expected)))
+            )
+            else None
+        )
         try:
             res_ty = self._check_block(expr.body, expected=body_exp)
         finally:
@@ -5341,24 +8461,36 @@ class TypeChecker:
         )
 
         if is_float_type(res_ty):
+            if expr.op == "+":
+                if expected is not None and res_ty != expected:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"type mismatch: expected `{expected.pretty()}`, found `{res_ty.pretty()}`",
+                        span=expr.span,
+                    )
+                return self._record_expr(expr, res_ty)
             raise ZcError.single(
                 code="E5102",
                 message=(
                     f"non-associative floating-point `par reduce({expr.op})` on `{res_ty.pretty()}` "
-                    "breaks bit-exact determinism across thread counts; use exact integer/fixed-point "
-                    "arithmetic or `min`/`max`"
+                    "breaks bit-exact determinism across thread counts; use `par reduce(+)` (canonical tree) "
+                    "or exact integer/fixed-point arithmetic"
                 ),
                 span=expr.span,
-                hint="convert values to exact integer/fixed-point (`i8..i64` / `u8..u64`) for bit-exact `par reduce`",
+                hint="use `par reduce(+)` for deterministic canonical-tree float sums, or exact integer/fixed-point types (`i8..i64` / `u8..u64`)",
+                kind="par_reduce_nondeterministic",
+                facts={"op": expr.op, "found_type": res_ty.pretty()},
             )
         if res_ty not in INT_TYPES:
             raise ZcError.single(
                 code="E5102",
                 message=(
-                    f"`par reduce({expr.op})` requires an exact integer type (`i8..i64` / `u8..u64`), "
-                    f"found `{res_ty.pretty()}`"
+                    f"`par reduce({expr.op})` requires an exact integer type (`i8..i64` / `u8..u64`) "
+                    f"or `f32`/`f64` with `+`, found `{res_ty.pretty()}`"
                 ),
                 span=expr.span,
+                kind="par_reduce_nondeterministic",
+                facts={"op": expr.op, "found_type": res_ty.pretty()},
             )
         if expected is not None and res_ty != expected:
             raise ZcError.single(

@@ -85,6 +85,14 @@
 #  endif
 #endif
 
+#if !defined(ZC_VMEM_FORCE_SCALAR) && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
+#  include <arm_neon.h>
+#  define ZC_VMEM_SIMD_NEON 1
+#elif !defined(ZC_VMEM_FORCE_SCALAR) && (defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64))
+#  include <emmintrin.h>
+#  define ZC_VMEM_SIMD_SSE2 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -131,7 +139,11 @@ static inline bool zc_vmem_ceil_align(size_t need, size_t page, size_t *out) {
     if (need > SIZE_MAX - add) {
         return false;
     }
-    *out = ((need + add) / page) * page;
+    if ((page & add) == 0u) {
+        *out = (need + add) & ~add;
+    } else {
+        *out = ((need + add) / page) * page;
+    }
     return true;
 }
 
@@ -920,6 +932,61 @@ static inline ZcVmemStatus zc_smap_init(ZcSwissMap *m, size_t initial_capacity) 
     return ZC_VMEM_OK;
 }
 
+/* Hardware-accelerated 16-lane SwissTable control-byte group matcher.
+ * Returns a 16-bit mask with bit k == 1 iff cg[k] == tag. */
+ZC_VMEM_FORCE_INLINE uint32_t zc_smap_ctz16(uint32_t mask) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctz(mask);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0u;
+    (void)_BitScanForward(&idx, (unsigned long)mask);
+    return (uint32_t)idx;
+#else
+    uint32_t idx = 0u;
+    while ((mask & 1u) == 0u) {
+        mask >>= 1u;
+        idx += 1u;
+    }
+    return idx;
+#endif
+}
+
+ZC_VMEM_FORCE_INLINE uint32_t zc_smap_match_byte16(const uint8_t *cg, uint8_t tag) {
+#if defined(ZC_VMEM_SIMD_SSE2)
+    __m128i grp = _mm_loadu_si128((const __m128i *)cg);
+    __m128i cmp = _mm_cmpeq_epi8(grp, _mm_set1_epi8((char)tag));
+    return (uint32_t)_mm_movemask_epi8(cmp);
+#elif defined(ZC_VMEM_SIMD_NEON)
+    static const uint8_t kBitWeights[16] = {
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u
+    };
+    uint8x16_t grp = vld1q_u8(cg);
+    uint8x16_t eq  = vceqq_u8(grp, vdupq_n_u8(tag));
+    uint8x16_t bits = vandq_u8(eq, vld1q_u8(kBitWeights));
+#  if defined(__aarch64__) || defined(_M_ARM64)
+    uint8_t lo = vaddv_u8(vget_low_u8(bits));
+    uint8_t hi = vaddv_u8(vget_high_u8(bits));
+    return (uint32_t)lo | ((uint32_t)hi << 8u);
+#  else
+    uint8x8_t lo8 = vpadd_u8(vget_low_u8(bits), vget_high_u8(bits));
+    uint8x8_t lo4 = vpadd_u8(lo8, lo8);
+    uint8x8_t lo2 = vpadd_u8(lo4, lo4);
+    uint16_t res = 0u;
+    vst1_lane_u16(&res, vreinterpret_u16_u8(lo2), 0);
+    return (uint32_t)res;
+#  endif
+#else
+    uint32_t mask = 0u;
+    for (uint32_t lane = 0u; lane < ZC_SWISS_GROUP_WIDTH; ++lane) {
+        if (cg[lane] == tag) {
+            mask |= (UINT32_C(1) << lane);
+        }
+    }
+    return mask;
+#endif
+}
+
 static inline void zc_smap_insert_no_rehash(ZcSwissMap *m, uint64_t key, uint64_t val) {
     uint64_t h  = zc_vmem_hash64(key);
     uint8_t  h2 = (uint8_t)(h & UINT64_C(0x7F));
@@ -934,34 +1001,31 @@ static inline void zc_smap_insert_no_rehash(ZcSwissMap *m, uint64_t key, uint64_
         size_t base_slot = g * ZC_SWISS_GROUP_WIDTH;
         const uint8_t *cg = m->ctrl.base + base_slot;
 
-        bool   has_empty   = false;
-        size_t first_empty = 0u;
-
-        for (size_t lane = 0u; lane < ZC_SWISS_GROUP_WIDTH; ++lane) {
-            uint8_t c = cg[lane];
-            if (c == h2) {
-                size_t idx = base_slot + lane;
-                ZcSwissSlot s;
-                memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
-                if (s.key == key) {
-                    s.val = val;
-                    memcpy(m->slots.base + idx * sizeof(ZcSwissSlot), &s, sizeof(ZcSwissSlot));
-                    return;
-                }
-            } else if (c == ZC_SWISS_CTRL_EMPTY) {
-                if (!has_empty) {
-                    has_empty   = true;
-                    first_empty = base_slot + lane;
-                }
-            } else if (c == ZC_SWISS_CTRL_DEL) {
-                if (!has_deleted) {
-                    has_deleted   = true;
-                    first_deleted = base_slot + lane;
-                }
+        uint32_t h2_mask = zc_smap_match_byte16(cg, h2);
+        while (h2_mask != 0u) {
+            uint32_t lane = zc_smap_ctz16(h2_mask);
+            h2_mask &= (h2_mask - 1u);
+            size_t idx = base_slot + (size_t)lane;
+            ZcSwissSlot s;
+            memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
+            if (s.key == key) {
+                s.val = val;
+                memcpy(m->slots.base + idx * sizeof(ZcSwissSlot), &s, sizeof(ZcSwissSlot));
+                return;
             }
         }
 
-        if (has_empty) {
+        if (!has_deleted) {
+            uint32_t del_mask = zc_smap_match_byte16(cg, ZC_SWISS_CTRL_DEL);
+            if (del_mask != 0u) {
+                has_deleted   = true;
+                first_deleted = base_slot + (size_t)zc_smap_ctz16(del_mask);
+            }
+        }
+
+        uint32_t empty_mask = zc_smap_match_byte16(cg, ZC_SWISS_CTRL_EMPTY);
+        if (empty_mask != 0u) {
+            size_t first_empty = base_slot + (size_t)zc_smap_ctz16(empty_mask);
             size_t target = has_deleted ? first_deleted : first_empty;
             if (has_deleted) {
                 m->tombstones        -= 1u;
@@ -1051,25 +1115,22 @@ static inline ZcVmemStatus zc_smap_get(const ZcSwissMap *m,
     for (size_t step = 0u; step < num_groups; ++step) {
         size_t base_slot = g * ZC_SWISS_GROUP_WIDTH;
         const uint8_t *cg = m->ctrl.base + base_slot;
-        bool has_empty = false;
 
-        for (size_t lane = 0u; lane < ZC_SWISS_GROUP_WIDTH; ++lane) {
-            uint8_t c = cg[lane];
-            if (c == h2) {
-                size_t idx = base_slot + lane;
-                ZcSwissSlot s;
-                memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
-                if (s.key == key) {
-                    if (out_val != NULL) {
-                        *out_val = s.val;
-                    }
-                    return ZC_VMEM_OK;
+        uint32_t h2_mask = zc_smap_match_byte16(cg, h2);
+        while (h2_mask != 0u) {
+            uint32_t lane = zc_smap_ctz16(h2_mask);
+            h2_mask &= (h2_mask - 1u);
+            size_t idx = base_slot + (size_t)lane;
+            ZcSwissSlot s;
+            memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
+            if (s.key == key) {
+                if (out_val != NULL) {
+                    *out_val = s.val;
                 }
-            } else if (c == ZC_SWISS_CTRL_EMPTY) {
-                has_empty = true;
+                return ZC_VMEM_OK;
             }
         }
-        if (has_empty) {
+        if (zc_smap_match_byte16(cg, ZC_SWISS_CTRL_EMPTY) != 0u) {
             return ZC_VMEM_ERR_NOT_FOUND;
         }
         g = (g + step + 1u) & group_mask;
@@ -1090,25 +1151,22 @@ static inline ZcVmemStatus zc_smap_del(ZcSwissMap *m, uint64_t key) {
     for (size_t step = 0u; step < num_groups; ++step) {
         size_t base_slot = g * ZC_SWISS_GROUP_WIDTH;
         uint8_t *cg = m->ctrl.base + base_slot;
-        bool has_empty = false;
 
-        for (size_t lane = 0u; lane < ZC_SWISS_GROUP_WIDTH; ++lane) {
-            uint8_t c = cg[lane];
-            if (c == h2) {
-                size_t idx = base_slot + lane;
-                ZcSwissSlot s;
-                memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
-                if (s.key == key) {
-                    cg[lane]       = ZC_SWISS_CTRL_DEL;
-                    m->len        -= 1u;
-                    m->tombstones += 1u;
-                    return ZC_VMEM_OK;
-                }
-            } else if (c == ZC_SWISS_CTRL_EMPTY) {
-                has_empty = true;
+        uint32_t h2_mask = zc_smap_match_byte16(cg, h2);
+        while (h2_mask != 0u) {
+            uint32_t lane = zc_smap_ctz16(h2_mask);
+            h2_mask &= (h2_mask - 1u);
+            size_t idx = base_slot + (size_t)lane;
+            ZcSwissSlot s;
+            memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
+            if (s.key == key) {
+                cg[lane]       = ZC_SWISS_CTRL_DEL;
+                m->len        -= 1u;
+                m->tombstones += 1u;
+                return ZC_VMEM_OK;
             }
         }
-        if (has_empty) {
+        if (zc_smap_match_byte16(cg, ZC_SWISS_CTRL_EMPTY) != 0u) {
             return ZC_VMEM_ERR_NOT_FOUND;
         }
         g = (g + step + 1u) & group_mask;

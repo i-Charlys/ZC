@@ -75,6 +75,8 @@ class TokenKind(str, Enum):
     KW_CSOURCE = "csource"
     KW_LINK = "link"
     KW_CONTRACT = "contract"
+    KW_FLAGS = "flags"
+    KW_UNINIT = "uninit"
 
     # Multi-character operators / delimiters
     HASH_LBRACKET = "#["
@@ -82,6 +84,7 @@ class TokenKind(str, Enum):
     COLON_EQ = ":="
     FAT_ARROW = "=>"
     ARROW = "->"
+    DOT_DOT_EQ = "..="
     DOT_DOT = ".."
     EQ_EQ = "=="
     BANG_EQ = "!="
@@ -194,6 +197,8 @@ KEYWORDS: Dict[str, TokenKind] = {
     "csource": TokenKind.KW_CSOURCE,
     "link": TokenKind.KW_LINK,
     "contract": TokenKind.KW_CONTRACT,
+    "flags": TokenKind.KW_FLAGS,
+    "uninit": TokenKind.KW_UNINIT,
 }
 
 
@@ -220,6 +225,7 @@ _OCT_DIGITS = frozenset("01234567")
 _THREE_CHAR_TOKENS: Dict[str, TokenKind] = {
     "<<=": TokenKind.SHL_EQ,
     ">>=": TokenKind.SHR_EQ,
+    "..=": TokenKind.DOT_DOT_EQ,
 }
 
 _TWO_CHAR_TOKENS: Dict[str, TokenKind] = {

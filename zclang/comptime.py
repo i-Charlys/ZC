@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import platform
+import struct
 import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
+    ArrayFillExpr,
+    ArrayInitEntry,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
     BinExpr,
     Block,
+    BlockYieldStmt,
     BreakStmt,
     CImportDecl,
     CSourceDecl,
@@ -33,6 +38,7 @@ from zclang.ast import (
     ExprStmt,
     FieldExpr,
     FixedArrayType,
+    FlagsDef,
     FnDef,
     ForStmt,
     IdentBind,
@@ -47,10 +53,14 @@ from zclang.ast import (
     LitPat,
     MatchArm,
     MatchExpr,
+    ParForStmt,
+    ParReduceExpr,
     ParallelExpr,
     Pattern,
     PrimType,
     Program,
+    RangeExpr,
+    RangePat,
     RawBlockExpr,
     RegionExpr,
     ReturnStmt,
@@ -67,6 +77,7 @@ from zclang.ast import (
     TuplePat,
     TypeExpr,
     UnaryExpr,
+    UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
     VarPat,
@@ -159,6 +170,13 @@ class _ReturnSignal(Exception):
         self.value = value
 
 
+class _YieldSignal(Exception):
+    def __init__(self, value: _CtVal, label: Optional[str]) -> None:
+        super().__init__()
+        self.value = value
+        self.label = label
+
+
 def _int_bounds(ty_name: str) -> Optional[Tuple[int, int, bool, int]]:
     """Return `(lo, hi, is_signed, bits)` for `u1..u64` / `i1..i64`."""
     parsed = parse_int_prim_name(ty_name)
@@ -205,6 +223,33 @@ def _trunc_rem(a: int, b: int) -> int:
     return a - _trunc_div(a, b) * b
 
 
+def _round_ieee754(val: float, ty_name: Optional[str]) -> float:
+    """Exact IEEE-754 binary32 (`f32`) or binary64 (`f64`) round-to-nearest-even."""
+    if ty_name == "f32":
+        try:
+            return struct.unpack("<f", struct.pack("<f", float(val)))[0]
+        except OverflowError:
+            return math.copysign(math.inf, val)
+    return struct.unpack("<d", struct.pack("<d", float(val)))[0]
+
+
+def _float_to_lit_str(val: float, ty_name: Optional[str]) -> str:
+    """Format a non-negative finite IEEE-754 float with exact round-trip precision."""
+    av = abs(val)
+    if ty_name == "f32":
+        s = f"{av:.9g}"
+        try:
+            if struct.unpack("<f", struct.pack("<f", float(s)))[0] != av:
+                s = repr(av)
+        except OverflowError:
+            s = repr(av)
+    else:
+        s = repr(av)
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s
+
+
 def _clone_ct(cv: _CtVal) -> _CtVal:
     if isinstance(cv.val, list):
         return _CtVal([_clone_ct(el) for el in cv.val], cv.ty_name)
@@ -245,6 +290,25 @@ def _ct_val_to_ast(
                 span=span,
             )
         return LitExpr(kind="int", value=v, suffix=suf, span=span)
+    if isinstance(v, float):
+        suf_f: Optional[str] = cv.ty_name
+        if isinstance(expected_type, PrimType) and expected_type.name in ("f32", "f64"):
+            suf_f = expected_type.name
+        rv = _round_ieee754(v, suf_f)
+        if not math.isfinite(rv):
+            raise ZcError.single(
+                code="E2010",
+                message=f"non-finite comptime floating-point result `{rv}`",
+                span=span,
+            )
+        lit_s = _float_to_lit_str(rv, suf_f)
+        if math.copysign(1.0, rv) < 0.0:
+            return UnaryExpr(
+                op="-",
+                operand=LitExpr(kind="float", value=lit_s, suffix=suf_f, span=span),
+                span=span,
+            )
+        return LitExpr(kind="float", value=lit_s, suffix=suf_f, span=span)
     if isinstance(v, str):
         return LitExpr(kind="str", value=v, suffix=None, span=span)
     if isinstance(v, list):
@@ -352,6 +416,14 @@ class ComptimeEvaluator:
                         span=span,
                     )
                 return _CtVal(cv.val, "bool")
+            if ty_expr.name in ("f32", "f64"):
+                if not isinstance(cv.val, float):
+                    raise ZcError.single(
+                        code="E2010",
+                        message=f"comptime expected `{ty_expr.name}`, found `{type(cv.val).__name__}`",
+                        span=span,
+                    )
+                return _CtVal(_round_ieee754(cv.val, ty_expr.name), ty_expr.name)
             bounds = _int_bounds(ty_expr.name)
             if bounds is not None:
                 if isinstance(cv.val, bool) or not isinstance(cv.val, int):
@@ -421,6 +493,10 @@ class ComptimeEvaluator:
             if block.tail_expr is not None:
                 return self.eval_expr(block.tail_expr)
             return _CtVal(None, None)
+        except _YieldSignal as ys:
+            if ys.label is None or ys.label == block.label:
+                return ys.value
+            raise
         finally:
             if create_scope:
                 self._pop_scope()
@@ -429,10 +505,17 @@ class ComptimeEvaluator:
         self._tick(stmt.span)
 
         if isinstance(stmt, LetStmt):
+            if stmt.init is None or stmt.is_uninit or isinstance(stmt.init, UninitExpr):
+                self._bind_let(stmt.bind, _CtVal(0, None), stmt.span, is_const=stmt.is_const)
+                return
             val = _clone_ct(self.eval_expr(stmt.init))
             val = self._coerce_for_type_expr(val, stmt.type_expr, stmt.span)
             self._bind_let(stmt.bind, val, stmt.span, is_const=stmt.is_const)
             return
+
+        if isinstance(stmt, BlockYieldStmt):
+            yval = self.eval_expr(stmt.value) if stmt.value is not None else _CtVal(None, None)
+            raise _YieldSignal(_clone_ct(yval), stmt.label)
 
         if isinstance(stmt, AssignStmt):
             rhs = self.eval_expr(stmt.value)
@@ -457,7 +540,7 @@ class ComptimeEvaluator:
             start_v = self._expect_int(self.eval_expr(stmt.start), stmt.start.span)
             end_v = self._expect_int(self.eval_expr(stmt.end), stmt.end.span)
             cur = start_v
-            while cur < end_v:
+            while (cur <= end_v) if stmt.inclusive else (cur < end_v):
                 self._tick(stmt.span)
                 self._push_scope()
                 self.scopes[-1][stmt.var] = _CtVal(cur, "i64")
@@ -565,6 +648,8 @@ class ComptimeEvaluator:
                         message=f"comptime value {new_val.val} out of range for `{new_val.ty_name}`",
                         span=span,
                     )
+            elif new_val.ty_name in ("f32", "f64") and isinstance(new_val.val, float):
+                new_val = _CtVal(_round_ieee754(new_val.val, new_val.ty_name), new_val.ty_name)
             self._assign_var(target.name, new_val, span)
             return
 
@@ -597,6 +682,8 @@ class ComptimeEvaluator:
                         message=f"comptime value {new_el.val} out of range for `{new_el.ty_name}`",
                         span=span,
                     )
+            elif new_el.ty_name in ("f32", "f64") and isinstance(new_el.val, float):
+                new_el = _CtVal(_round_ieee754(new_el.val, new_el.ty_name), new_el.ty_name)
             container.val[idx] = new_el
             return
 
@@ -648,6 +735,54 @@ class ComptimeEvaluator:
         return cv.val
 
     def _apply_binop(self, op: str, lv: _CtVal, rv: _CtVal, span: SourceSpan) -> _CtVal:
+        if isinstance(lv.val, float) or isinstance(rv.val, float):
+            if not (isinstance(lv.val, float) and isinstance(rv.val, float)):
+                raise ZcError.single(
+                    code="E2010",
+                    message="cannot mix integer and floating-point operands in comptime without explicit cast",
+                    span=span,
+                )
+            if lv.ty_name is not None and rv.ty_name is not None and lv.ty_name != rv.ty_name:
+                raise ZcError.single(
+                    code="E2010",
+                    message=f"comptime float type mismatch: `{lv.ty_name}` vs `{rv.ty_name}`",
+                    span=span,
+                )
+            fty = lv.ty_name or rv.ty_name
+            lf = _round_ieee754(lv.val, fty)
+            rf = _round_ieee754(rv.val, fty)
+            if op == "==":
+                return _CtVal(lf == rf, "bool")
+            if op == "!=":
+                return _CtVal(lf != rf, "bool")
+            if op == "<":
+                return _CtVal(lf < rf, "bool")
+            if op == "<=":
+                return _CtVal(lf <= rf, "bool")
+            if op == ">":
+                return _CtVal(lf > rf, "bool")
+            if op == ">=":
+                return _CtVal(lf >= rf, "bool")
+            if op == "+":
+                return _CtVal(_round_ieee754(lf + rf, fty), fty)
+            if op == "-":
+                return _CtVal(_round_ieee754(lf - rf, fty), fty)
+            if op == "*":
+                return _CtVal(_round_ieee754(lf * rf, fty), fty)
+            if op == "/":
+                if rf == 0.0:
+                    raise ZcError.single(
+                        code="E2010",
+                        message="floating-point division by zero in comptime expression",
+                        span=span,
+                    )
+                return _CtVal(_round_ieee754(lf / rf, fty), fty)
+            raise ZcError.single(
+                code="E2010",
+                message=f"unsupported floating-point binary operator `{op}` in comptime expression",
+                span=span,
+            )
+
         if op in ("==", "!="):
             eq = (lv.val == rv.val) and (type(lv.val) is type(rv.val))
             return _CtVal(eq if op == "==" else not eq, "bool")
@@ -737,6 +872,9 @@ class ComptimeEvaluator:
         if isinstance(expr, LitExpr):
             if expr.kind == "int":
                 return _CtVal(expr.value, expr.suffix)
+            if expr.kind == "float":
+                fv = float(str(expr.value).replace("_", ""))
+                return _CtVal(_round_ieee754(fv, expr.suffix), expr.suffix)
             if expr.kind == "bool":
                 return _CtVal(expr.value, "bool")
             if expr.kind == "str":
@@ -786,6 +924,8 @@ class ComptimeEvaluator:
         if isinstance(expr, UnaryExpr):
             opv = self.eval_expr(expr.operand)
             if expr.op == "-":
+                if isinstance(opv.val, float):
+                    return _CtVal(_round_ieee754(-opv.val, opv.ty_name), opv.ty_name)
                 iv = self._expect_int(opv, expr.operand.span)
                 return _CtVal(-iv, opv.ty_name)
             if expr.op == "~":
@@ -874,9 +1014,27 @@ class ComptimeEvaluator:
                 tname = expr.target_type.name
                 if tname == "bool":
                     return _CtVal(bool(sv.val), "bool")
+                if tname in ("f32", "f64"):
+                    if isinstance(sv.val, float):
+                        return _CtVal(_round_ieee754(sv.val, tname), tname)
+                    if not isinstance(sv.val, bool) and isinstance(sv.val, int):
+                        return _CtVal(_round_ieee754(float(sv.val), tname), tname)
+                    raise ZcError.single(
+                        code="E2010",
+                        message=f"cannot cast `{type(sv.val).__name__}` to `{tname}` in comptime",
+                        span=expr.span,
+                    )
                 if parse_int_prim_name(tname) is not None:
                     if isinstance(sv.val, bool):
                         iv = 1 if sv.val else 0
+                    elif isinstance(sv.val, float):
+                        if not math.isfinite(sv.val):
+                            raise ZcError.single(
+                                code="E2010",
+                                message="cannot cast non-finite float to integer in comptime",
+                                span=expr.span,
+                            )
+                        iv = int(sv.val)
                     else:
                         iv = self._expect_int(sv, expr.expr.span)
                     return _CtVal(_wrap_int(iv, tname), tname)
@@ -1005,6 +1163,12 @@ class ComptimeEvaluator:
             return True
         if isinstance(pat, LitPat):
             return (val.val == pat.value) and (type(val.val) is type(pat.value))
+        if isinstance(pat, RangePat):
+            if isinstance(val.val, bool) or not isinstance(val.val, int):
+                return False
+            lo = int(pat.start.value)
+            hi = int(pat.end.value)
+            return (lo <= val.val <= hi) if pat.inclusive else (lo <= val.val < hi)
         if isinstance(pat, VarPat):
             binds[pat.name] = _clone_ct(val)
             return True
@@ -1020,11 +1184,30 @@ class ComptimeEvaluator:
     def _eval_call(self, expr: CallExpr) -> _CtVal:
         if isinstance(expr.callee, IdentExpr):
             name = expr.callee.name
-            # Functional integer/bool casts (`u8(x)`, `i32(x)`, `u6(x)`, etc.)
+            # Functional integer/float/bool casts (`u8(x)`, `i32(x)`, `f32(x)`, `f64(x)`, etc.)
+            if name in ("f32", "f64") and len(expr.args) == 1:
+                av = self.eval_expr(expr.args[0])
+                if isinstance(av.val, float):
+                    return _CtVal(_round_ieee754(av.val, name), name)
+                if not isinstance(av.val, bool) and isinstance(av.val, int):
+                    return _CtVal(_round_ieee754(float(av.val), name), name)
+                raise ZcError.single(
+                    code="E2010",
+                    message=f"cannot cast `{type(av.val).__name__}` to `{name}` in comptime",
+                    span=expr.span,
+                )
             if parse_int_prim_name(name) is not None and len(expr.args) == 1:
                 av = self.eval_expr(expr.args[0])
                 if isinstance(av.val, bool):
                     iv = 1 if av.val else 0
+                elif isinstance(av.val, float):
+                    if not math.isfinite(av.val):
+                        raise ZcError.single(
+                            code="E2010",
+                            message="cannot cast non-finite float to integer in comptime",
+                            span=expr.span,
+                        )
+                    iv = int(av.val)
                 else:
                     iv = self._expect_int(av, expr.args[0].span)
                 return _CtVal(_wrap_int(iv, name), name)
@@ -1032,16 +1215,24 @@ class ComptimeEvaluator:
                 av = self.eval_expr(expr.args[0])
                 return _CtVal(bool(av.val), "bool")
 
-            # Pure math builtins
+            # Pure math builtins (exact integer and exact IEEE-754 float)
             if name == "min" and len(expr.args) == 2:
                 a = self.eval_expr(expr.args[0])
                 b = self.eval_expr(expr.args[1])
+                if isinstance(a.val, float) and isinstance(b.val, float):
+                    fty = a.ty_name or b.ty_name
+                    af, bf = _round_ieee754(a.val, fty), _round_ieee754(b.val, fty)
+                    return _CtVal(af if af <= bf else bf, fty)
                 ai = self._expect_int(a, expr.args[0].span)
                 bi = self._expect_int(b, expr.args[1].span)
                 return _CtVal(ai if ai <= bi else bi, a.ty_name or b.ty_name)
             if name == "max" and len(expr.args) == 2:
                 a = self.eval_expr(expr.args[0])
                 b = self.eval_expr(expr.args[1])
+                if isinstance(a.val, float) and isinstance(b.val, float):
+                    fty = a.ty_name or b.ty_name
+                    af, bf = _round_ieee754(a.val, fty), _round_ieee754(b.val, fty)
+                    return _CtVal(af if af >= bf else bf, fty)
                 ai = self._expect_int(a, expr.args[0].span)
                 bi = self._expect_int(b, expr.args[1].span)
                 return _CtVal(ai if ai >= bi else bi, a.ty_name or b.ty_name)
@@ -1049,15 +1240,48 @@ class ComptimeEvaluator:
                 x = self.eval_expr(expr.args[0])
                 lo = self.eval_expr(expr.args[1])
                 hi = self.eval_expr(expr.args[2])
+                if isinstance(x.val, float) and isinstance(lo.val, float) and isinstance(hi.val, float):
+                    fty = x.ty_name or lo.ty_name or hi.ty_name
+                    xf, lof, hif = _round_ieee754(x.val, fty), _round_ieee754(lo.val, fty), _round_ieee754(hi.val, fty)
+                    res_f = lof if xf < lof else (hif if xf > hif else xf)
+                    return _CtVal(res_f, fty)
                 xi = self._expect_int(x, expr.args[0].span)
                 loi = self._expect_int(lo, expr.args[1].span)
                 hii = self._expect_int(hi, expr.args[2].span)
                 res = loi if xi < loi else (hii if xi > hii else xi)
                 return _CtVal(res, x.ty_name or lo.ty_name or hi.ty_name)
-            if name == "abs" and len(expr.args) == 1:
+            if name in ("abs", "fabs", "fabsf") and len(expr.args) == 1:
                 x = self.eval_expr(expr.args[0])
+                if isinstance(x.val, float):
+                    fty = "f32" if name == "fabsf" else x.ty_name
+                    return _CtVal(_round_ieee754(abs(x.val), fty), fty)
                 xi = self._expect_int(x, expr.args[0].span)
                 return _CtVal(-xi if xi < 0 else xi, x.ty_name)
+            if name in ("sqrt", "sqrtf", "floor", "ceil", "sin", "cos") and len(expr.args) == 1:
+                x = self.eval_expr(expr.args[0])
+                if not isinstance(x.val, float):
+                    raise ZcError.single(
+                        code="E2010",
+                        message=f"`{name}` in comptime expects a floating-point argument",
+                        span=expr.args[0].span,
+                    )
+                fty = "f32" if name == "sqrtf" else x.ty_name
+                xf = _round_ieee754(x.val, fty)
+                if name in ("sqrt", "sqrtf"):
+                    if xf < 0.0:
+                        raise ZcError.single(
+                            code="E2010",
+                            message=f"`{name}` domain error on negative value in comptime",
+                            span=expr.args[0].span,
+                        )
+                    return _CtVal(_round_ieee754(math.sqrt(xf), fty), fty)
+                if name == "floor":
+                    return _CtVal(_round_ieee754(float(math.floor(xf)), fty), fty)
+                if name == "ceil":
+                    return _CtVal(_round_ieee754(float(math.ceil(xf)), fty), fty)
+                if name == "sin":
+                    return _CtVal(_round_ieee754(math.sin(xf), fty), fty)
+                return _CtVal(_round_ieee754(math.cos(xf), fty), fty)
             if name == "select" and len(expr.args) == 3:
                 c = self.eval_expr(expr.args[0])
                 if not isinstance(c.val, bool):
@@ -1212,7 +1436,9 @@ def _expr_has_comptime(expr: Expr, comptime_fn_names: Set[str]) -> bool:
 
 def _block_has_comptime(block: Block, comptime_fn_names: Set[str]) -> bool:
     for st in block.stmts:
-        if isinstance(st, LetStmt) and _expr_has_comptime(st.init, comptime_fn_names):
+        if isinstance(st, LetStmt) and st.init is not None and _expr_has_comptime(st.init, comptime_fn_names):
+            return True
+        if isinstance(st, BlockYieldStmt) and st.value is not None and _expr_has_comptime(st.value, comptime_fn_names):
             return True
         if isinstance(st, ExprStmt) and _expr_has_comptime(st.expr, comptime_fn_names):
             return True
@@ -1354,12 +1580,12 @@ class _ComptimeLowerer:
             new_tail: Optional[Expr] = None
             if block.tail_expr is not None:
                 new_tail = self._lower_expr(block.tail_expr)
-            return Block(stmts=tuple(new_stmts), tail_expr=new_tail, span=block.span)
+            return Block(stmts=tuple(new_stmts), tail_expr=new_tail, span=block.span, label=block.label)
         finally:
             self.ev._pop_scope()
 
     def _record_let_in_lower_scope(self, stmt: LetStmt) -> None:
-        if stmt.is_const and isinstance(stmt.bind, IdentBind):
+        if stmt.is_const and stmt.init is not None and isinstance(stmt.bind, IdentBind):
             try:
                 self.ev.reset_budget()
                 cv = self.ev.eval_expr(stmt.init)
@@ -1399,9 +1625,20 @@ class _ComptimeLowerer:
                 attrs=stmt.attrs,
                 bind=stmt.bind,
                 type_expr=stmt.type_expr,
-                init=self._lower_expr(stmt.init, expected_type=stmt.type_expr),
+                init=(
+                    self._lower_expr(stmt.init, expected_type=stmt.type_expr)
+                    if stmt.init is not None
+                    else None
+                ),
                 span=stmt.span,
                 is_const=stmt.is_const,
+                is_uninit=stmt.is_uninit,
+            )
+        if isinstance(stmt, BlockYieldStmt):
+            return BlockYieldStmt(
+                value=self._lower_expr(stmt.value) if stmt.value is not None else None,
+                span=stmt.span,
+                label=stmt.label,
             )
         if isinstance(stmt, AssignStmt):
             return AssignStmt(
@@ -1455,6 +1692,24 @@ class _ComptimeLowerer:
                 body=new_body,
                 span=stmt.span,
                 label=stmt.label,
+                inclusive=stmt.inclusive,
+            )
+        if isinstance(stmt, ParForStmt):
+            new_start = self._lower_expr(stmt.start)
+            new_end = self._lower_expr(stmt.end)
+            self.ev._push_scope()
+            self.ev.scopes[-1][stmt.var] = _CtVal(_NON_CONST_SENTINEL, None)
+            try:
+                new_body = self._lower_block(stmt.body)
+            finally:
+                self.ev._pop_scope()
+            return ParForStmt(
+                var=stmt.var,
+                start=new_start,
+                end=new_end,
+                body=new_body,
+                span=stmt.span,
+                inclusive=stmt.inclusive,
             )
         if isinstance(stmt, ReturnStmt):
             return ReturnStmt(
@@ -1632,6 +1887,7 @@ class _ComptimeLowerer:
                 end=self._lower_expr(expr.end),
                 is_mut=expr.is_mut,
                 span=expr.span,
+                inclusive=expr.inclusive,
             )
         if isinstance(expr, FieldExpr):
             return FieldExpr(
@@ -1673,6 +1929,47 @@ class _ComptimeLowerer:
             return ArrayLitExpr(
                 elems=tuple(self._lower_expr(e) for e in expr.elems),
                 span=expr.span,
+            )
+        if isinstance(expr, ArrayFillExpr):
+            return ArrayFillExpr(
+                prefix=tuple(self._lower_expr(e) for e in expr.prefix),
+                entries=tuple(
+                    ArrayInitEntry(
+                        start=self._lower_expr(ent.start),
+                        end=self._lower_expr(ent.end) if ent.end is not None else None,
+                        inclusive=ent.inclusive,
+                        value=self._lower_expr(ent.value),
+                        span=ent.span,
+                    )
+                    for ent in expr.entries
+                ),
+                fill=self._lower_expr(expr.fill) if expr.fill is not None else None,
+                span=expr.span,
+            )
+        if isinstance(expr, RangeExpr):
+            return RangeExpr(
+                start=self._lower_expr(expr.start),
+                end=self._lower_expr(expr.end),
+                span=expr.span,
+                inclusive=expr.inclusive,
+            )
+        if isinstance(expr, ParReduceExpr):
+            new_s = self._lower_expr(expr.start)
+            new_e = self._lower_expr(expr.end)
+            self.ev._push_scope()
+            self.ev.scopes[-1][expr.var] = _CtVal(_NON_CONST_SENTINEL, None)
+            try:
+                new_b = self._lower_block(expr.body)
+            finally:
+                self.ev._pop_scope()
+            return ParReduceExpr(
+                op=expr.op,
+                var=expr.var,
+                start=new_s,
+                end=new_e,
+                body=new_b,
+                span=expr.span,
+                inclusive=expr.inclusive,
             )
         if isinstance(expr, ChanNewExpr):
             return ChanNewExpr(

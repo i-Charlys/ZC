@@ -1,0 +1,556 @@
+"""Built-in concise explanations (`zc explain <CODE>`) for ZC diagnostic codes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from typing import Any, Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class ErrorExplanation:
+    """Structured explanation for a single ZC diagnostic code."""
+
+    code: str
+    title: str
+    category: str
+    cause: str
+    bad: str
+    good: str
+    fix: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "title": self.title,
+            "category": self.category,
+            "cause": self.cause,
+            "bad": self.bad,
+            "good": self.good,
+            "fix": self.fix,
+        }
+
+
+_RAW_EXPLANATIONS: List[ErrorExplanation] = [
+    # ------------------------------------------------------------------
+    # E0xxx: CLI / Manifest / IO
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E0001",
+        title="Invalid CLI flag or invocation",
+        category="CLI / IO",
+        cause="An unsupported CLI flag, conflicting backend/target option, or invalid input file count was passed to `zc`.",
+        bad="zc --backend compcert --target x86_64-windows-gnu main.zc",
+        good="zc --cc zig --target x86_64-windows-gnu main.zc -o app.exe",
+        fix="Check `zc --help` and supply compatible `--cc`, `--backend`, `--target`, and input file arguments.",
+    ),
+    ErrorExplanation(
+        code="E0002",
+        title="File, module, or manifest not found",
+        category="CLI / IO",
+        cause="The requested `.zc` source, imported module, C header, or `zc.toml` manifest could not be found or read.",
+        bad='import "missing_mod.zc";',
+        good='import "existing_mod.zc";',
+        fix="Verify the relative path, pass `-I <dir>` for extra search paths, or check file permissions.",
+    ),
+    ErrorExplanation(
+        code="E0003",
+        title="Invalid zc.toml manifest configuration",
+        category="CLI / IO",
+        cause="A field in `zc.toml` has an invalid format (for example, a linker flag instead of a bare library name).",
+        bad='libs = ["-lm"]',
+        good='libs = ["m"]',
+        fix="Use bare library names in `zc.toml` and valid manifest schema entries.",
+    ),
+    # ------------------------------------------------------------------
+    # E1xxx: Lexing, Parsing, Imports
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E1001",
+        title="Unexpected character in source",
+        category="Syntax",
+        cause="The lexer encountered a character that is not valid in ZC source code outside strings or comments.",
+        bad="fn main() -> i64 { x := 1 @ 2; return x }",
+        good="fn main() -> i64 { x := 1 + 2; return x }",
+        fix="Remove or replace the invalid character with a valid ZC operator or token.",
+    ),
+    ErrorExplanation(
+        code="E1002",
+        title="Unterminated block comment",
+        category="Syntax",
+        cause="A `/*` block comment reached end-of-file without a matching `*/` delimiter.",
+        bad="/* TODO: finish parser\nfn main() -> i64 { return 0 }",
+        good="/* TODO: finish parser */\nfn main() -> i64 { return 0 }",
+        fix="Add a closing `*/` to terminate the block comment.",
+    ),
+    ErrorExplanation(
+        code="E1003",
+        title="Malformed numeric literal",
+        category="Syntax",
+        cause="A hexadecimal (`0x`), binary (`0b`), or numeric literal is missing digits or has an invalid suffix.",
+        bad="x := 0x;",
+        good="x := 0xFF;",
+        fix="Provide at least one valid digit in the literal's base and a valid integer/float suffix.",
+    ),
+    ErrorExplanation(
+        code="E1004",
+        title="Unterminated string or character literal",
+        category="Syntax",
+        cause="A string or character literal was not closed with its matching quote before the end of line or file.",
+        bad='s := "hello;',
+        good='s := "hello";',
+        fix='Close the literal with `"` (or escape embedded quotes with `\\"`).',
+    ),
+    ErrorExplanation(
+        code="E1005",
+        title="Syntax error (unexpected token)",
+        category="Syntax",
+        cause="The parser encountered a token that does not match ZC grammar at this position.",
+        bad="fn add(a: i64, b: i64) -> i64 { return a + }",
+        good="fn add(a: i64, b: i64) -> i64 { return a + b }",
+        fix="Check missing delimiters, expression operands, or canonical ZC declaration syntax (`x := expr`, `switch`, `stop`/`next`).",
+    ),
+    ErrorExplanation(
+        code="E1006",
+        title="Invalid assignment target",
+        category="Syntax",
+        cause="The left-hand side of an assignment is not an assignable lvalue (variable, field, or index expression).",
+        bad="fn f() { (1 + 2) = 3 }",
+        good="fn f() { x := 1; x = 3 }",
+        fix="Assign only to a mutable variable, struct field, or mutable array/slice element.",
+    ),
+    ErrorExplanation(
+        code="E1007",
+        title="Invalid attribute argument",
+        category="Syntax",
+        cause="An attribute such as `#[aara(...)]` or `#[storage(...)]` received an unexpected or typed argument.",
+        bad="#[aara(deg = 2i64)] fn f(n: i64) -> i64 { return n }",
+        good="#[aara(deg = 2)] fn f(n: i64) -> i64 { return n }",
+        fix="Use an unsuffixed integer or valid identifier/string argument required by the attribute.",
+    ),
+    ErrorExplanation(
+        code="E1008",
+        title="Unsupported extern ABI",
+        category="Syntax",
+        cause="An `extern` block specified an ABI other than `\"C\"`.",
+        bad='extern "stdcall" { fn foo() -> i64 }',
+        good='extern "C" { fn foo() -> i64 }',
+        fix='Use `extern "C"` for C11 FFI declarations.',
+    ),
+    ErrorExplanation(
+        code="E1009",
+        title="Circular module import",
+        category="Syntax",
+        cause="Two or more `.zc` files import each other in a cycle.",
+        bad='// a.zc: import "b.zc";  // b.zc: import "a.zc";',
+        good='// common.zc imported by both a.zc and b.zc',
+        fix="Extract shared types/functions into a leaf module to break the import cycle.",
+    ),
+    # ------------------------------------------------------------------
+    # E2xxx: Typechecking, Contracts, Law of Exclusivity, Definite Assign
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E2001",
+        title="Type error, unknown symbol/field, or arity mismatch",
+        category="Types & Exclusivity",
+        cause="An expression's type does not match what is expected, a referenced variable/function/field does not exist, or a call passes the wrong number of arguments.",
+        bad="fn add(a: i64, b: i64) -> i64 { return a + b }\nfn main() -> i64 { return add(1) }",
+        good="fn add(a: i64, b: i64) -> i64 { return a + b }\nfn main() -> i64 { return add(1, 2) }",
+        fix="Match the expected type (use explicit casts like `i64(x)` when converting), fix typos in identifiers/fields, or pass the required arguments.",
+    ),
+    ErrorExplanation(
+        code="E2002",
+        title="Invalid switch scrutinee type",
+        category="Types & Exclusivity",
+        cause="A `switch` expression attempted to match on a type that does not support pattern matching.",
+        bad="fn f(x: f64) -> i64 { return switch x { _ => 0 } }",
+        good="fn f(x: i64) -> i64 { return switch x { 0 => 1, _ => 0 } }",
+        fix="Use `if`/`else` for floating-point values or `switch` on integers, bools, enums, options, or results.",
+    ),
+    ErrorExplanation(
+        code="E2003",
+        title="Non-exhaustive switch expression",
+        category="Types & Exclusivity",
+        cause="One or more enum variants or domain values are not covered by any `switch` arm.",
+        bad="enum Color { Red, Blue }\nfn f(c: Color) -> i64 { return switch c { Color.Red => 1 } }",
+        good="enum Color { Red, Blue }\nfn f(c: Color) -> i64 { return switch c { Color.Red => 1, Color.Blue => 2 } }",
+        fix="Add arms for every missing variant or a catch-all `_ => ...` arm.",
+    ),
+    ErrorExplanation(
+        code="E2004",
+        title="Duplicate definition",
+        category="Types & Exclusivity",
+        cause="Two items (functions, structs, enums, flags, contracts, fields, or variants) share the same name in the same scope.",
+        bad="struct Pt { x: i64, x: i64 }",
+        good="struct Pt { x: i64, y: i64 }",
+        fix="Rename or remove the duplicate declaration.",
+    ),
+    ErrorExplanation(
+        code="E2005",
+        title="Non-C-ABI type in extern \"C\" signature",
+        category="Types & Exclusivity",
+        cause="An `extern \"C\"` function used a ZC-only type (such as a closure, managed slice, or non-extern struct) that has no stable C ABI representation.",
+        bad='extern "C" { fn bad(s: const i64[]) -> i64 }',
+        good='extern "C" { fn ok(p: *i64, len: usize) -> i64 }',
+        fix="Use C-ABI-compatible primitives, `*T` pointers, or `extern struct` types at the FFI boundary.",
+    ),
+    ErrorExplanation(
+        code="E2006",
+        title="Invalid contiguous slice of ring buffer",
+        category="Types & Exclusivity",
+        cause="A `#[storage(ring)]` buffer wraps around circularly in memory and cannot be borrowed as a single contiguous slice.",
+        bad="q := i64[..16] #[storage(ring)]; s := q[0..4]",
+        good="q := i64[..16]; s := q[0..4]",
+        fix="Access ring elements by index/push/pop, or remove `#[storage(ring)]` if contiguous slicing is required.",
+    ),
+    ErrorExplanation(
+        code="E2008",
+        title="Monomorphization recursion limit exceeded",
+        category="Types & Exclusivity",
+        cause="Recursive generic instantiation produced unbounded distinct type instantiations.",
+        bad="fn boom<T>(x: T) -> i64 { return boom([x; 2]) }",
+        good="fn ok<T>(x: T, n: i64) -> i64 { if n <= 0 { return 0 } return ok(x, n - 1) }",
+        fix="Ensure generic recursion reuses the same type parameters instead of constructing ever-larger nested types.",
+    ),
+    ErrorExplanation(
+        code="E2009",
+        title="Private symbol accessed from another module",
+        category="Types & Exclusivity",
+        cause="A function, type, or constant defined without `pub` was referenced from a different `.zc` module.",
+        bad="// mod.zc: fn helper() -> i64 { return 1 }\n// main.zc: helper()",
+        good="// mod.zc: pub fn helper() -> i64 { return 1 }\n// main.zc: helper()",
+        fix="Mark the symbol `pub` in its defining module if it is part of the module's public API.",
+    ),
+    ErrorExplanation(
+        code="E2010",
+        title="Compile-time constant evaluation or range error",
+        category="Types & Exclusivity",
+        cause="A `comptime` expression overflowed its target integer type or failed constant evaluation.",
+        bad="const X: u8 := 300;",
+        good="const X: u16 := 300;",
+        fix="Widen the integer type or keep the compile-time value within `[min, max]` of the target type.",
+    ),
+    ErrorExplanation(
+        code="E2011",
+        title="Unsatisfied or unknown contract bound",
+        category="Types & Exclusivity",
+        cause="A generic type argument does not implement a required `contract` method or names an undefined contract.",
+        bad="contract Hashable { fn hash(self) -> u64 }\nfn f<T: Hashable>(x: T) -> u64 { return x.hash() }",
+        good="struct Key { id: u64 }\nfn hash(k: Key) -> u64 { return k.id }",
+        fix="Implement the missing contract function(s) for the concrete type or fix the contract name.",
+    ),
+    ErrorExplanation(
+        code="E2012",
+        title="Law of Exclusivity violation (aliased mutable borrow)",
+        category="Types & Exclusivity",
+        cause="The same variable or slice root was passed mutably more than once, or both mutably and immutably in the same call, violating ZC's zero-borrow-checker aliasing guarantee.",
+        bad="fn swap_add(mut a: i64[], b: const i64[]) { a[0] = a[0] + b[0] }\n// swap_add(buf, buf)",
+        good="swap_add(buf[0..mid], buf[mid..n])",
+        fix="Split into disjoint sub-slices, pass separate buffers, or copy scalar values before calling.",
+    ),
+    ErrorExplanation(
+        code="E2015",
+        title="Use of possibly uninitialized variable (definite assignment)",
+        category="Types & Exclusivity",
+        cause="A variable declared without an initializer (`x: T`) was read along a control-flow path where it was not definitely assigned.",
+        bad="fn f(cond: bool) -> i64 {\n  x: i64\n  if cond { x = 1 }\n  return x\n}",
+        good="fn f(cond: bool) -> i64 {\n  x: i64\n  if cond { x = 1 } else { x = 0 }\n  return x\n}",
+        fix="Assign the variable on every branch (including `else`), give it a default (`x := 0`), or explicitly opt out for I/O buffers with `x: T := uninit`.",
+    ),
+    # ------------------------------------------------------------------
+    # E3xxx: QTT Linearity, Regions, Escaping Slices, Concurrency
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E3001",
+        title="Linear or region resource consumed more than once (or in loop)",
+        category="QTT & Regions",
+        cause="A linear (`own`) variable was used after being moved/consumed, or moved inside a loop body where multiple iterations would reuse it.",
+        bad="fn f(own x: Buf) { drop(x); drop(x) }",
+        good="fn f(own x: Buf) { drop(x) }",
+        fix="Consume linear resources exactly once, or pass a borrowed view (`const T[]`/`mut T[]`) instead of moving.",
+    ),
+    ErrorExplanation(
+        code="E3002",
+        title="Linear resource or channel dropped without consumption",
+        category="QTT & Regions",
+        cause="A linear (`own`) variable or channel went out of scope without being consumed or used.",
+        bad="fn f(own x: Buf) -> i64 { return 0 }",
+        good="fn f(own x: Buf) -> i64 { consume(x); return 0 }",
+        fix="Explicitly consume, return, or close the linear resource before scope exit or early `return`.",
+    ),
+    ErrorExplanation(
+        code="E3003",
+        title="Invalid QTT multiplicity conversion",
+        category="QTT & Regions",
+        cause="A linear (`own`, multiplicity 1) resource was discarded into an `erased` (0) binding or promoted to a `shared` (omega) binding.",
+        bad="fn f(own x: Buf) { shared y := x }",
+        good="fn f(own x: Buf) { own y := x; consume(y) }",
+        fix="Keep linear ownership (`own`) when binding or forwarding linear resources.",
+    ),
+    ErrorExplanation(
+        code="E3004",
+        title="Runtime use or mutation of erased (0-multiplicity) binding",
+        category="QTT & Regions",
+        cause="A binding marked `erased` exists only for static verification/types and cannot be read or mutated at runtime.",
+        bad="fn f(erased n: i64) -> i64 { return n }",
+        good="fn f(n: i64) -> i64 { return n }",
+        fix="Remove the `erased` qualifier if the value is needed at runtime.",
+    ),
+    ErrorExplanation(
+        code="E3005",
+        title="Inconsistent linear consumption across branches",
+        category="QTT & Regions",
+        cause="A linear (`own`) resource was consumed in one branch of an `if`/`switch` but left unconsumed in another.",
+        bad="fn f(cond: bool, own x: Buf) { if cond { consume(x) } }",
+        good="fn f(cond: bool, own x: Buf) { if cond { consume(x) } else { consume(x) } }",
+        fix="Ensure every branch either consumes the linear resource or leaves it live uniformly.",
+    ),
+    ErrorExplanation(
+        code="E3006",
+        title="Region nesting depth exceeded",
+        category="QTT & Regions",
+        cause="Nested `region { ... }` blocks exceeded the certified static depth limit `ZC_RD_MAX_DEPTH`.",
+        bad="region { region { ... /* > max depth */ } }",
+        good="region { /* flatten nested arenas */ }",
+        fix="Flatten unnecessary nested `region` blocks or extract inner work into a helper function.",
+    ),
+    ErrorExplanation(
+        code="E3007",
+        title="Escaping slice / region lifetime violation",
+        category="QTT & Regions",
+        cause="A non-owning slice (`const T[]`/`mut T[]`) or inner-region reference attempted to escape its declaring scope/region, outlive its backing buffer, or be used after `pop(...)` shrank the backing `VarArray`.",
+        bad="fn bad() -> const i64[] {\n  a: i64[4] := [1, 2, 3, 4]\n  return a[0..4]\n}",
+        good="fn good(out: mut i64[]) -> i64 {\n  out[0] = 1\n  return 1\n}",
+        fix="Never return slices to local/inner-region buffers; pass a caller-owned `mut T[]` output slice (destination-passing style) or return an owned value.",
+    ),
+    ErrorExplanation(
+        code="E3008",
+        title="Illegal mutation or consumption of outer variable in parallel block",
+        category="QTT & Regions",
+        cause="A `parallel` branch mutated or consumed a variable declared outside the read-only barrier (`d_ro`).",
+        bad="x := 0; parallel({ x = 1 }, { x = 2 })",
+        good="r := parallel({ 1 }, { 2 }); x := r.0 + r.1",
+        fix="Return values from `parallel` branches or communicate through typed SPSC/MPSC channels.",
+    ),
+    ErrorExplanation(
+        code="E3009",
+        title="Invalid shared variable in parallel block",
+        category="QTT & Regions",
+        cause="The `shared` argument of `parallel(...)` referenced an unknown or invalid variable.",
+        bad="parallel({ 1 }, { 2 }, missing_var)",
+        good="cfg := 42; parallel({ cfg + 1 }, { cfg + 2 }, cfg)",
+        fix="Pass an in-scope immutable variable or channel as the `shared` argument.",
+    ),
+    ErrorExplanation(
+        code="E3010",
+        title="Unsafe concurrent channel access",
+        category="QTT & Regions",
+        cause="Multiple concurrent receivers or conflicting send/recv capabilities were used on the same SPSC/MPSC channel.",
+        bad="parallel({ recv(ch) }, { recv(ch) }, ch)",
+        good="parallel({ send(ch, 1) }, { recv(ch) }, ch)",
+        fix="Use exactly one consumer branch per channel (SPSC: 1 producer/1 consumer; MPSC: N producers/1 consumer).",
+    ),
+    ErrorExplanation(
+        code="E3011",
+        title="Channel payload exceeds page size",
+        category="QTT & Regions",
+        cause="A zero-copy channel's element type exceeds `ZCRUDP_PAGE_SIZE` (4096 bytes).",
+        bad="ch := chan<u8[8192]>(16)",
+        good="ch := chan<u8[256]>(16)",
+        fix="Keep channel message payloads <= 4096 bytes or pass compact descriptors/handles.",
+    ),
+    ErrorExplanation(
+        code="E3012",
+        title="Potential channel deadlock under nested parallel fallback",
+        category="QTT & Regions",
+        cause="A blocking `recv(...)` inside a nested `parallel` could deadlock when executed sequentially.",
+        bad="parallel({ parallel({ recv(ch) }, { 0 }, ch) }, { send(ch, 1) }, ch)",
+        good="parallel({ recv(ch) }, { send(ch, 1) }, ch)",
+        fix="Avoid blocking `recv` inside nested `parallel` blocks or use `try_recv`.",
+    ),
+    # ------------------------------------------------------------------
+    # E4xxx: Storage Coloring & Strict Canonical Syntax
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E4001",
+        title="Storage class constraint violation",
+        category="Storage & Strict Syntax",
+        cause="An explicit `#[storage(...)]` annotation conflicts with the variable's lifetime overlap graph (for example, non-laminar intervals forced to `lifo`).",
+        bad="a := ... #[storage(lifo)]; b := ... #[storage(lifo)] // interleaved death",
+        good="a := ...; b := ... // let storage coloring select bipolar/lane automatically",
+        fix="Remove the conflicting `#[storage(...)]` hint or reorder scopes so lifetimes nest cleanly.",
+    ),
+    ErrorExplanation(
+        code="E4002",
+        title="Deprecated legacy syntax rejected under --strict-syntax (or unknown storage hint)",
+        category="Storage & Strict Syntax",
+        cause="Legacy pre-canonical syntax (`let`, `Slice<T>`, `MutSlice<T>`, `Result<T, E>`, `ptr<T>`, `match`, `break`, `continue`, `::`) was used under `--strict-syntax`, or an unknown `#[storage(...)]` hint was written.",
+        bad="let x: Slice<i64> = arr[0..4]; match v { 0 => break, _ => continue }",
+        good="x: const i64[] := arr[0..4]; switch v { 0 => stop, _ => next }",
+        fix="Run `zc fix <file.zc>` or `zc fmt` to migrate to ZC's canonical syntax (`:=`, `const T[]`, `mut T[]`, `T ! E`, `?T`, `*T`, `switch`, `stop`, `next`, `.`).",
+    ),
+    # ------------------------------------------------------------------
+    # E5xxx: AARA Stack Bounds & Farkas Disjoint-Write Verification
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E5001",
+        title="AARA stack-bound verification failed (infeasible LP or exceeded budget)",
+        category="AARA & Farkas",
+        cause="The exact rational AARA LP solver could not synthesize a valid stack/region potential within the requested degree or `#[aara(budget = ...)]` byte limit (for example, dynamic allocation inside an unbounded loop).",
+        bad="#[aara(budget = 64)] fn f(n: i64) -> i64 { /* allocates > 64 B */ return 0 }",
+        good="#[aara(budget = 4096)] fn f(n: i64) -> i64 { return 0 }",
+        fix="Hoist allocations out of loops, wrap per-iteration scratch buffers in `region { ... }`, or increase `#[aara(deg = ...)]` / `budget`.",
+    ),
+    ErrorExplanation(
+        code="E5002",
+        title="AARA LP unbounded",
+        category="AARA & Farkas",
+        cause="The AARA linear program admitted a recession ray with unboundedly negative objective.",
+        bad="// malformed negative cost constraint in AARA LP",
+        good="// non-negative stack frame and allocation costs",
+        fix="Check function recursion/loop bounds and ensure all dynamic size expressions are non-negative.",
+    ),
+    ErrorExplanation(
+        code="E5003",
+        title="AARA degree out of bounds or int64_t certificate overflow",
+        category="AARA & Farkas",
+        cause="The requested `#[aara(deg = ...)]` exceeds `ZC_AARA_MAX_DEG` (8) or cleared-denominator integer certificates overflow signed 64-bit `int64_t`.",
+        bad="#[aara(deg = 12)] fn f(n: i64) -> i64 { return n }",
+        good="#[aara(deg = 2)] fn f(n: i64) -> i64 { return n }",
+        fix="Use an AARA polynomial degree in `0..8` and keep static byte sizes within 64-bit integer range.",
+    ),
+    ErrorExplanation(
+        code="E5101",
+        title="Farkas parallel disjoint-write verification failed (data race / colliding affine indices)",
+        category="AARA & Farkas",
+        cause="Inside `par for`, the exact rational Farkas solver could not prove that write indices across distinct iterations `i != j` are disjoint (or an illegal control-flow jump/aliasing occurred). When possible, the compiler reports a concrete colliding `(i, j)` counterexample.",
+        bad="par for i in 0..n {\n  out[i] = a[i]\n  out[i + 1] = b[i] // collides: iter i=0 writes out[1], iter j=1 writes out[1]\n}",
+        good="par for i in 0..n {\n  out[2 * i] = a[i]\n  out[2 * i + 1] = b[i]\n}",
+        fix="Make write index expressions provably injective and pairwise disjoint across iterations (e.g. `2*i` and `2*i+1`, or write only `out[i]`), or use a sequential `for` loop.",
+    ),
+    ErrorExplanation(
+        code="E5102",
+        title="Parallel reduction determinism or Farkas injectivity violation",
+        category="AARA & Farkas",
+        cause="A `par reduce` used a non-associative floating-point operation (breaking bit-exact determinism) or a `par for` write index could not be proven injective across iterations (e.g. stride `0` or non-affine index).",
+        bad="par for i in 0..n { out[0] = i } // all iterations collide at index 0",
+        good="par for i in 0..n { out[i] = i }",
+        fix="Use an injective affine index `a*i + b` with `a != 0` for `par for` writes, and integer/associative ops (or explicit `#[fast_math]`) for `par reduce`.",
+    ),
+    # ------------------------------------------------------------------
+    # E6xxx: C11 Backend & Codegen
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E6001",
+        title="Unsupported C11 codegen construct",
+        category="C11 Backend",
+        cause="The C11 backend encountered an unsupported storage class or type layout during code emission.",
+        bad="// unsupported backend combination",
+        good="// standard ISO C11 supported construct",
+        fix="Check storage hints and target backend flags (`--backend c11` vs `--backend compcert`).",
+    ),
+    ErrorExplanation(
+        code="E6002",
+        title="C11 compiler or toolchain binary not found",
+        category="C11 Backend",
+        cause="The requested backend compiler (`gcc`, `clang`, `zig`, `ccomp`, `ar`) or sanitizer runtime was not found in `PATH`.",
+        bad="zc --cc clang main.zc # when clang is not installed",
+        good="zc --cc auto main.zc",
+        fix="Install the requested compiler, adjust `PATH`, or use `--cc auto` (run `zc doctor` to inspect toolchains).",
+    ),
+    ErrorExplanation(
+        code="E6003",
+        title="C11 backend compilation or link failure",
+        category="C11 Backend",
+        cause="The underlying C compiler (`gcc`/`clang`/`zig cc`/`ccomp`) or linker returned a non-zero exit code.",
+        bad="zc main.zc -lmissing_lib",
+        good="zc main.zc -lm",
+        fix="Inspect the reported C compiler/linker message, check `-I`/`-L`/`-l` flags, or inspect `--emit-c` output.",
+    ),
+    # ------------------------------------------------------------------
+    # Warnings
+    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="W2001",
+        title="Unreachable switch arm",
+        category="Warnings",
+        cause="A `switch` arm is completely shadowed by earlier patterns and can never execute.",
+        bad="switch x { _ => 0, 1 => 1 }",
+        good="switch x { 1 => 1, _ => 0 }",
+        fix="Move specific patterns before catch-all `_` patterns or remove the dead arm.",
+    ),
+    ErrorExplanation(
+        code="W4001",
+        title="Dynamic array fell back to relocatable PackedCompact storage",
+        category="Warnings",
+        cause="Because lifetimes overlapped non-laminarly beyond bipolar lanes, storage coloring placed the `VarArray` in `PackedCompact` (which may compact/relocate on growth).",
+        bad="// >2 mutually interleaved dynamic arrays in one region",
+        good="// scope temporary VarArrays in inner `region { ... }` blocks",
+        fix="Nest temporary allocations inside `region { ... }` or annotate `#[storage(packed)]` explicitly if compaction is intended.",
+    ),
+    ErrorExplanation(
+        code="W4002",
+        title="Legacy syntax hint (auto-fixable to canonical ZC)",
+        category="Warnings",
+        cause="A deprecated pre-canonical syntax form was detected (`let`, `Slice<T>`, `match`, `break`, `continue`, `::`, etc.).",
+        bad="let x := 1; match x { 1 => break, _ => continue }",
+        good="x := 1; switch x { 1 => stop, _ => next }",
+        fix="Run `zc fix <file.zc>` or `zc fmt` to rewrite to canonical ZC syntax.",
+    ),
+]
+
+
+EXPLANATIONS: Dict[str, ErrorExplanation] = {e.code: e for e in _RAW_EXPLANATIONS}
+
+
+def get_explanation(code: str) -> Optional[ErrorExplanation]:
+    """Look up a diagnostic explanation by code (case-insensitive)."""
+    key = code.strip().upper()
+    return EXPLANATIONS.get(key)
+
+
+def list_explanations() -> List[ErrorExplanation]:
+    """Return all built-in explanations ordered by diagnostic code."""
+    return [EXPLANATIONS[k] for k in sorted(EXPLANATIONS.keys())]
+
+
+def format_explanation_human(exp: ErrorExplanation) -> str:
+    """Format a concise human-readable explanation for `zc explain <CODE>`."""
+    lines = [
+        f"{exp.code}: {exp.title} [{exp.category}]",
+        "",
+        f"Cause: {exp.cause}",
+        "",
+        "Bad:",
+    ]
+    for bl in exp.bad.splitlines():
+        lines.append(f"  {bl}")
+    lines.append("")
+    lines.append("Good:")
+    for gl in exp.good.splitlines():
+        lines.append(f"  {gl}")
+    lines.append("")
+    lines.append(f"Fix: {exp.fix}")
+    return "\n".join(lines)
+
+
+def format_explanation_ai(exp: ErrorExplanation) -> str:
+    """Format a compact JSON explanation for `zc explain <CODE> --diag=ai`."""
+    return json.dumps(exp.to_dict(), separators=(",", ":"), ensure_ascii=False)
+
+
+def format_explanation_list_human() -> str:
+    """Format a compact index of all diagnostic codes for `zc explain --list`."""
+    lines: List[str] = []
+    for exp in list_explanations():
+        lines.append(f"{exp.code}  [{exp.category}] {exp.title}")
+    return "\n".join(lines)
+
+
+def format_explanation_list_ai() -> str:
+    """Format a compact JSON index of all diagnostic codes for `zc explain --list --diag=ai`."""
+    payload = [
+        {"code": e.code, "category": e.category, "title": e.title}
+        for e in list_explanations()
+    ]
+    return json.dumps({"codes": payload}, separators=(",", ":"), ensure_ascii=False)

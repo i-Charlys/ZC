@@ -6,12 +6,14 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
 from zclang.ast import (
+    ArrayFillExpr,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
     Attr,
     BinExpr,
     Block,
+    BlockYieldStmt,
     BreakStmt,
     CallExpr,
     CastExpr,
@@ -38,6 +40,7 @@ from zclang.ast import (
     PathExpr,
     Pattern,
     Program,
+    RangeExpr,
     RawBlockExpr,
     RegionExpr,
     ReturnStmt,
@@ -52,13 +55,14 @@ from zclang.ast import (
     TupleIndexExpr,
     TuplePat,
     UnaryExpr,
+    UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
     VarPat,
     WhileStmt,
     WildcardPat,
 )
-from zclang.errors import Diagnostic, SourceSpan, ZcError
+from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
 from zclang.typesys import (
     ZC_RD_MAX_DEPTH,
     ZCRUDP_PAGE_SIZE,
@@ -200,7 +204,10 @@ class _BindingState:
     elem_results: Optional[Tuple["_ExprResult", ...]] = None
     borrow_scope_depth: int = 0
     borrowed_var_ids: Set[int] = field(default_factory=set)
+    origin_var_ids: Set[int] = field(default_factory=set)
     shrunk_by_var: Optional[str] = None
+    shrunk_by_span: Optional[SourceSpan] = None
+    consumed_span: Optional[SourceSpan] = None
 
 
 @dataclass
@@ -221,6 +228,7 @@ class _ExprResult:
     chan_is_mpsc: bool = False
     chan_producers: Optional[int] = None
     borrowed_var_ids: Tuple[int, ...] = ()
+    origin_var_ids: Tuple[int, ...] = ()
     shrunk_by_var: Optional[str] = None
 
 
@@ -367,10 +375,39 @@ class _QttRegionAnalyzer:
                 st.borrowed_var_ids = merged_ids
                 st.shrunk_by_var = merged_shrunk
 
-    def _mark_vararray_popped(self, arr_st: _BindingState) -> None:
+    def _mark_vararray_popped(
+        self, arr_st: _BindingState, pop_span: Optional[SourceSpan] = None
+    ) -> None:
         for st in self._all_vars.values():
             if arr_st.var_id in st.borrowed_var_ids and st.shrunk_by_var is None:
                 st.shrunk_by_var = arr_st.name
+                st.shrunk_by_span = pop_span
+
+    def _related_for_result(
+        self, res: _ExprResult, *, role: str = "origin", label_prefix: str = "buffer"
+    ) -> List[RelatedSpan]:
+        rels: List[RelatedSpan] = []
+        seen: Set[int] = set()
+        cand_ids: List[int] = []
+        if res.source_var_id is not None:
+            cand_ids.append(res.source_var_id)
+        cand_ids.extend(res.source_var_ids)
+        cand_ids.extend(res.borrowed_var_ids)
+        cand_ids.extend(res.origin_var_ids)
+        for vid in cand_ids:
+            if vid in seen:
+                continue
+            seen.add(vid)
+            src_st = self._all_vars.get(vid)
+            if src_st is not None:
+                rels.append(
+                    RelatedSpan(
+                        src_st.span,
+                        f"{label_prefix} `{src_st.name}` declared here (region {src_st.reg}, scope {src_st.scope_depth})",
+                        role=role,
+                    )
+                )
+        return rels
 
     def _collect_slice_borrowed_var_ids(
         self, buf_expr: Expr, buf_res: _ExprResult
@@ -387,6 +424,17 @@ class _QttRegionAnalyzer:
 
     def _check_slice_not_shrunk(self, st: _BindingState, span: SourceSpan) -> None:
         if st.shrunk_by_var is not None:
+            rels: List[RelatedSpan] = [
+                RelatedSpan(st.span, f"slice `{st.name}` declared here", role="definition")
+            ]
+            if st.shrunk_by_span is not None:
+                rels.append(
+                    RelatedSpan(
+                        st.shrunk_by_span,
+                        f"`{st.shrunk_by_var}` shrunk by `pop(...)` here",
+                        role="conflict",
+                    )
+                )
             raise ZcError.single(
                 code="E3007",
                 message=(
@@ -394,7 +442,14 @@ class _QttRegionAnalyzer:
                     f"which was shrunk by `pop({st.shrunk_by_var})`"
                 ),
                 span=span,
-                hint="finish using the borrowed `Slice`/`MutSlice` before calling `pop(...)`, or re-slice after `pop(...)`",
+                hint="finish using the borrowed `const T[]`/`mut T[]` slice before calling `pop(...)`, or re-slice after `pop(...)`",
+                kind="slice_shrink_violation",
+                related=rels,
+                facts={
+                    "slice": st.name,
+                    "backing_array": st.shrunk_by_var,
+                    "function": self._fn_name,
+                },
             )
 
     def _check_loop_slice_pops(
@@ -554,6 +609,7 @@ class _QttRegionAnalyzer:
             elem_results=(init_res.elem_results if init_res is not None else None),
             borrow_scope_depth=borrow_scope_d,
             borrowed_var_ids=(set(init_res.borrowed_var_ids) if init_res is not None else set()),
+            origin_var_ids=(set(init_res.origin_var_ids) if init_res is not None else set()),
             shrunk_by_var=(init_res.shrunk_by_var if init_res is not None else None),
         )
         self._all_vars[st.var_id] = st
@@ -693,6 +749,8 @@ class _QttRegionAnalyzer:
                     code="E3002",
                     message=f"linear (`own`) variable `{st.name}` dropped at end of scope without consumption",
                     span=st.span,
+                    kind="linear_unconsumed",
+                    facts={"variable": st.name, "multiplicity": st.mult.value, "function": self._fn_name},
                 )
             if (
                 st.is_chan
@@ -705,6 +763,8 @@ class _QttRegionAnalyzer:
                     code="E3002",
                     message=f"channel `{st.name}` created and dropped without use",
                     span=st.span,
+                    kind="channel_unused",
+                    facts={"variable": st.name, "function": self._fn_name},
                 )
 
     def _check_all_live_before_return(
@@ -726,6 +786,11 @@ class _QttRegionAnalyzer:
                         code="E3002",
                         message=f"linear (`own`) variable `{st.name}` dropped unconsumed before early `return`",
                         span=span,
+                        kind="linear_unconsumed",
+                        related=(
+                            RelatedSpan(st.span, f"linear variable `{st.name}` declared here", role="definition"),
+                        ),
+                        facts={"variable": st.name, "multiplicity": st.mult.value, "function": self._fn_name},
                     )
                 if (
                     st.is_chan
@@ -831,10 +896,19 @@ class _QttRegionAnalyzer:
                 tail_ty, self.tc.enums, self.tc.structs
             ):
                 if tail_res.reg >= cur_reg or tail_res.captures_inner_reg >= cur_reg:
+                    rels = self._related_for_result(tail_res, role="origin", label_prefix="resource")
+                    rels.append(RelatedSpan(block.span, f"`region` scope (depth {cur_reg}) ends here", role="context"))
                     raise ZcError.single(
                         code="E3006",
                         message="region escape: value allocated inside `region` block cannot outlive its scope",
                         span=block.tail_expr.span,
+                        kind="region_escape",
+                        related=rels,
+                        facts={
+                            "region_depth": cur_reg,
+                            "value_region": max(tail_res.reg, tail_res.captures_inner_reg),
+                            "function": self._fn_name,
+                        },
                     )
             if (
                 contains_slice_type(tail_ty, self.tc.structs, self.tc.enums)
@@ -844,10 +918,18 @@ class _QttRegionAnalyzer:
                     tail_res.borrow_scope_depth >= cur_scope_d
                     or tail_res.captures_inner_scope >= cur_scope_d
                 ):
+                    rels = self._related_for_result(tail_res, role="origin", label_prefix="borrowed buffer")
                     raise ZcError.single(
                         code="E3006",
                         message="region escape: borrowed `Slice`/`MutSlice` cannot outlive the buffer scope it borrows from",
                         span=block.tail_expr.span,
+                        kind="escaping_slice",
+                        related=rels,
+                        facts={
+                            "borrow_scope_depth": max(tail_res.borrow_scope_depth, tail_res.captures_inner_scope),
+                            "block_scope_depth": cur_scope_d,
+                            "function": self._fn_name,
+                        },
                     )
 
         # Check scope exit for variables bound in this block
@@ -872,6 +954,22 @@ class _QttRegionAnalyzer:
 
     def _analyze_stmt(self, stmt: Stmt, *, cur_reg: int) -> None:
         if isinstance(stmt, LetStmt):
+            if stmt.init is None or isinstance(stmt.init, UninitExpr):
+                ty = self.tc.bind_types.get(id(stmt.bind), UNKNOWN_TY)
+                self._check_chan_payload_size(ty, stmt.span)
+                birth = self._tick()
+                hint = self._extract_storage_hint(stmt.attrs)
+                self._bind_let(
+                    stmt.bind,
+                    ty=ty,
+                    reg=cur_reg,
+                    birth=birth,
+                    storage_hint=hint,
+                    ast_node_id=id(stmt),
+                    init_expr_id=(id(stmt.init) if stmt.init is not None else None),
+                    init_res=None,
+                )
+                return
             ty = self.tc.bind_types.get(id(stmt.bind), self.tc.type_of(stmt.init))
             raw_init_ty = self.tc.type_of(stmt.init)
             is_slice_coerce = isinstance(ty, SliceTy) and raw_init_ty != ty
@@ -1027,10 +1125,27 @@ class _QttRegionAnalyzer:
                         not is_copyable_value(eff_rhs_ty, self.tc.enums, self.tc.structs)
                         and (rhs_res.reg > st.reg or rhs_res.captures_inner_reg > st.reg)
                     ):
+                        inner_r = max(rhs_res.reg, rhs_res.captures_inner_reg)
+                        rels = [
+                            RelatedSpan(
+                                st.span,
+                                f"outer binding `{st.name}` declared here (region {st.reg})",
+                                role="definition",
+                            )
+                        ]
+                        rels.extend(self._related_for_result(rhs_res, role="origin", label_prefix="inner value"))
                         raise ZcError.single(
                             code="E3007",
-                            message=f"outlives violation: outer `{st.name}` (region {st.reg}) cannot store shorter-lived value from region {max(rhs_res.reg, rhs_res.captures_inner_reg)}",
+                            message=f"outlives violation: outer `{st.name}` (region {st.reg}) cannot store shorter-lived value from region {inner_r}",
                             span=stmt.span,
+                            kind="outlives_violation",
+                            related=rels,
+                            facts={
+                                "target": st.name,
+                                "outer_region": st.reg,
+                                "inner_region": inner_r,
+                                "function": self._fn_name,
+                            },
                         )
                     if (
                         contains_slice_type(eff_rhs_ty, self.tc.structs, self.tc.enums)
@@ -1039,10 +1154,27 @@ class _QttRegionAnalyzer:
                         rhs_res.borrow_scope_depth > st.scope_depth
                         or rhs_res.captures_inner_scope > st.scope_depth
                     ):
+                        inner_sd = max(rhs_res.borrow_scope_depth, rhs_res.captures_inner_scope)
+                        rels = [
+                            RelatedSpan(
+                                st.span,
+                                f"outer slice binding `{st.name}` declared here (scope {st.scope_depth})",
+                                role="definition",
+                            )
+                        ]
+                        rels.extend(self._related_for_result(rhs_res, role="origin", label_prefix="borrowed buffer"))
                         raise ZcError.single(
                             code="E3007",
                             message=f"outlives violation: outer `{st.name}` cannot store borrowed `Slice`/`MutSlice` referencing shorter-lived inner scope",
                             span=stmt.span,
+                            kind="escaping_slice",
+                            related=rels,
+                            facts={
+                                "target": st.name,
+                                "outer_scope": st.scope_depth,
+                                "inner_scope": inner_sd,
+                                "function": self._fn_name,
+                            },
                         )
                     # Monotonically widen binding's tracked borrow scope/region so a later return/escape
                     # cannot smuggle a shorter-lived same-scope buffer through a `let mut s = param;` variable.
@@ -1153,23 +1285,42 @@ class _QttRegionAnalyzer:
                 ret_ty = fn_ret_ty if is_ret_slice_coerce else raw_ret_ty
                 if not is_copyable_value(ret_ty, self.tc.enums, self.tc.structs):
                     if res.reg > 0 or res.captures_inner_reg > 0:
+                        rels = self._related_for_result(res, role="origin", label_prefix="inner resource")
                         raise ZcError.single(
                             code="E3006",
                             message="region escape: cannot `return` value referencing inner `region` scope",
                             span=stmt.span,
+                            kind="region_escape",
+                            related=rels,
+                            facts={
+                                "value_region": max(res.reg, res.captures_inner_reg),
+                                "function": self._fn_name,
+                            },
                         )
                 if (
                     contains_slice_type(ret_ty, self.tc.structs, self.tc.enums)
                     or res.captures_inner_scope > 0
                 ):
                     if res.borrow_scope_depth > 0 or res.captures_inner_scope > 0:
+                        rels = self._related_for_result(res, role="origin", label_prefix="local buffer")
                         raise ZcError.single(
                             code="E3006",
                             message="region escape: cannot `return` borrowed `Slice`/`MutSlice` referencing local buffer",
                             span=stmt.span,
+                            kind="escaping_slice",
+                            related=rels,
+                            facts={
+                                "borrow_scope_depth": max(res.borrow_scope_depth, res.captures_inner_scope),
+                                "function": self._fn_name,
+                            },
                         )
                 self._hoist_returned_vars(res)
             self._check_all_live_before_return(stmt.span, exclude_var_ids=excluded_ret)
+            return
+
+        if isinstance(stmt, BlockYieldStmt):
+            if stmt.value is not None:
+                self._analyze_expr(stmt.value, cur_reg=cur_reg, consume=True, allow_hoist=False)
             return
 
         if isinstance(stmt, ExprStmt):
@@ -1369,15 +1520,30 @@ class _QttRegionAnalyzer:
             self._check_slice_not_shrunk(st, expr.span)
             st.chan_used = True
             if st.rem_mult == Mult.ZERO and (st.is_strict_linear or st.is_region_resource):
+                rels: List[RelatedSpan] = [
+                    RelatedSpan(st.span, f"linear variable `{st.name}` declared here", role="definition")
+                ]
+                if st.consumed_span is not None:
+                    rels.append(
+                        RelatedSpan(
+                            st.consumed_span,
+                            f"`{st.name}` was already moved/consumed here",
+                            role="conflict",
+                        )
+                    )
                 raise ZcError.single(
                     code="E3001",
                     message=f"linear variable `{st.name}` used more than once (already moved/consumed)",
                     span=expr.span,
+                    kind="linear_use_after_move",
+                    related=rels,
+                    facts={"variable": st.name, "multiplicity": st.mult.value, "function": self._fn_name},
                 )
 
             did_consume = False
             if consume and (st.is_strict_linear or st.is_region_resource):
                 st.rem_mult = Mult.ZERO
+                st.consumed_span = expr.span
                 did_consume = True
 
             self._record_outer_access(st, is_mut=False, is_consume=did_consume)
@@ -1406,6 +1572,7 @@ class _QttRegionAnalyzer:
                 chan_is_mpsc=st.chan_is_mpsc,
                 chan_producers=st.chan_producers,
                 borrowed_var_ids=tuple(sorted(st.borrowed_var_ids)),
+                origin_var_ids=tuple(sorted(st.origin_var_ids)),
                 shrunk_by_var=st.shrunk_by_var,
             )
 
@@ -1539,6 +1706,13 @@ class _QttRegionAnalyzer:
             buf_scope_d = buf_res.borrow_scope_depth
             if buf_res.source_var_id is None and not isinstance(self.tc.type_of(expr.target), SliceTy):
                 buf_scope_d = len(self._scopes) - 1
+            orig_ids: Set[int] = set(buf_res.origin_var_ids)
+            if buf_res.source_var_id is not None:
+                orig_ids.add(buf_res.source_var_id)
+            elif isinstance(expr.target, IdentExpr):
+                t_st = self._lookup(expr.target.name)
+                if t_st is not None:
+                    orig_ids.add(t_st.var_id)
             return _ExprResult(
                 reg=buf_res.reg,
                 mult=Mult.MANY,
@@ -1548,6 +1722,7 @@ class _QttRegionAnalyzer:
                 borrow_scope_depth=buf_scope_d,
                 captures_inner_scope=buf_scope_d,
                 borrowed_var_ids=self._collect_slice_borrowed_var_ids(expr.target, buf_res),
+                origin_var_ids=tuple(sorted(orig_ids)),
                 shrunk_by_var=buf_res.shrunk_by_var,
             )
 
@@ -1587,6 +1762,55 @@ class _QttRegionAnalyzer:
                 mult=Mult.MANY,
                 is_strict_linear=False,
                 is_region_resource=not is_copy,
+            )
+
+        if isinstance(expr, ArrayFillExpr):
+            max_r = cur_reg
+            any_res = False
+            for pe in expr.prefix:
+                r = self._analyze_expr(pe, cur_reg=cur_reg, consume=True)
+                el_ty = self.tc.type_of(pe)
+                if not is_copyable_value(el_ty, self.tc.enums, self.tc.structs):
+                    any_res = True
+                    max_r = max(max_r, r.reg)
+            for ent in expr.entries:
+                self._analyze_expr(ent.start, cur_reg=cur_reg, consume=False)
+                if ent.end is not None:
+                    self._analyze_expr(ent.end, cur_reg=cur_reg, consume=False)
+                r = self._analyze_expr(ent.value, cur_reg=cur_reg, consume=True)
+                el_ty = self.tc.type_of(ent.value)
+                if not is_copyable_value(el_ty, self.tc.enums, self.tc.structs):
+                    any_res = True
+                    max_r = max(max_r, r.reg)
+            if expr.fill is not None:
+                r = self._analyze_expr(expr.fill, cur_reg=cur_reg, consume=True)
+                el_ty = self.tc.type_of(expr.fill)
+                if not is_copyable_value(el_ty, self.tc.enums, self.tc.structs):
+                    any_res = True
+                    max_r = max(max_r, r.reg)
+            return _ExprResult(
+                reg=max_r,
+                mult=Mult.MANY,
+                is_strict_linear=False,
+                is_region_resource=any_res,
+            )
+
+        if isinstance(expr, RangeExpr):
+            self._analyze_expr(expr.start, cur_reg=cur_reg, consume=False)
+            self._analyze_expr(expr.end, cur_reg=cur_reg, consume=False)
+            return _ExprResult(
+                reg=cur_reg,
+                mult=Mult.MANY,
+                is_strict_linear=False,
+                is_region_resource=False,
+            )
+
+        if isinstance(expr, UninitExpr):
+            return _ExprResult(
+                reg=cur_reg,
+                mult=Mult.MANY,
+                is_strict_linear=False,
+                is_region_resource=False,
             )
 
         if isinstance(expr, ArrayLitExpr):
@@ -1891,6 +2115,11 @@ class _QttRegionAnalyzer:
                                 code="E3005",
                                 message=f"inconsistent linear consumption of `{st.name}` across `if`/`else` branches",
                                 span=expr.span,
+                                kind="linear_branch_mismatch",
+                                related=(
+                                    RelatedSpan(st.span, f"linear resource `{st.name}` declared here", role="definition"),
+                                ),
+                                facts={"variable": st.name, "function": self._fn_name},
                             )
                 self._restore_rem(then_after)
                 self._merge_slice_borrows((then_borrows, else_borrows))
@@ -2038,6 +2267,11 @@ class _QttRegionAnalyzer:
                                 code="E3005",
                                 message=f"inconsistent linear consumption of `{st.name}` across `match` arms",
                                 span=expr.span,
+                                kind="linear_branch_mismatch",
+                                related=(
+                                    RelatedSpan(st.span, f"linear resource `{st.name}` declared here", role="definition"),
+                                ),
+                                facts={"variable": st.name, "function": self._fn_name},
                             )
             self._restore_rem(ref)
             self._merge_slice_borrows(non_ret_borrows)
@@ -2266,6 +2500,21 @@ class _QttRegionAnalyzer:
                     _walk_expr(el, cur_bound)
             elif isinstance(e, ArrayRepeatExpr):
                 _walk_expr(e.value, cur_bound)
+            elif isinstance(e, ArrayFillExpr):
+                for pe in e.prefix:
+                    _walk_expr(pe, cur_bound)
+                for ent in e.entries:
+                    _walk_expr(ent.start, cur_bound)
+                    if ent.end is not None:
+                        _walk_expr(ent.end, cur_bound)
+                    _walk_expr(ent.value, cur_bound)
+                if e.fill is not None:
+                    _walk_expr(e.fill, cur_bound)
+            elif isinstance(e, RangeExpr):
+                _walk_expr(e.start, cur_bound)
+                _walk_expr(e.end, cur_bound)
+            elif isinstance(e, UninitExpr):
+                pass
             elif isinstance(e, ArrayLitExpr):
                 for el in e.elems:
                     _walk_expr(el, cur_bound)
@@ -2327,8 +2576,12 @@ class _QttRegionAnalyzer:
                 nb = set(cur_bound)
                 for st in e.stmts:
                     if isinstance(st, LetStmt):
-                        _walk_expr(st.init, nb)
+                        if st.init is not None:
+                            _walk_expr(st.init, nb)
                         _walk_bind(st.bind, nb)
+                    elif isinstance(st, BlockYieldStmt):
+                        if st.value is not None:
+                            _walk_expr(st.value, nb)
                     elif isinstance(st, AssignStmt):
                         _walk_expr(st.target, nb)
                         _walk_expr(st.value, nb)
@@ -2383,12 +2636,19 @@ class _QttRegionAnalyzer:
             st.chan_used = True
             if st.is_strict_linear or st.is_region_resource:
                 if st.rem_mult == Mult.ZERO:
+                    rels = [RelatedSpan(st.span, f"linear variable `{cname}` declared here", role="definition")]
+                    if st.consumed_span is not None:
+                        rels.append(RelatedSpan(st.consumed_span, f"`{cname}` already consumed here", role="conflict"))
                     raise ZcError.single(
                         code="E3001",
                         message=f"linear variable `{cname}` already consumed before closure capture",
                         span=cspan,
+                        kind="linear_use_after_move",
+                        related=rels,
+                        facts={"variable": cname, "function": self._fn_name},
                     )
                 st.rem_mult = Mult.ZERO
+                st.consumed_span = cspan
                 captures_linear = True
                 self._record_outer_access(st, is_mut=False, is_consume=True)
             else:
@@ -2881,7 +3141,7 @@ class _QttRegionAnalyzer:
                                     hint="ring buffers are non-contiguous and cannot yield a flat C pointer",
                                 )
                             st.is_fifo = True
-                        self._mark_vararray_popped(st)
+                        self._mark_vararray_popped(st, expr.span)
                         self._check_parallel_mut(st, expr.span)
                 _ = arr_res
                 elem_ty = self.tc.type_of(expr)
@@ -3276,19 +3536,37 @@ class _QttRegionAnalyzer:
                     not is_copyable_value(val_ty, self.tc.enums, self.tc.structs)
                     and (val_res.reg > st.reg or val_res.captures_inner_reg > st.reg)
                 ):
+                    inner_r = max(val_res.reg, val_res.captures_inner_reg)
+                    rels = [
+                        RelatedSpan(st.span, f"outer `{st.name}` declared here (region {st.reg})", role="definition")
+                    ]
+                    rels.extend(self._related_for_result(val_res, role="origin", label_prefix="inner value"))
                     raise ZcError.single(
                         code="E3007",
-                        message=f"outlives violation: outer `{st.name}` (region {st.reg}) cannot store value from inner region {max(val_res.reg, val_res.captures_inner_reg)}",
+                        message=f"outlives violation: outer `{st.name}` (region {st.reg}) cannot store value from inner region {inner_r}",
                         span=span,
+                        kind="outlives_violation",
+                        related=rels,
+                        facts={
+                            "target": st.name,
+                            "outer_region": st.reg,
+                            "inner_region": inner_r,
+                            "function": self._fn_name,
+                        },
                     )
         elif (
             not is_copyable_value(val_ty, self.tc.enums, self.tc.structs)
             and (val_res.reg > arr_res.reg or val_res.captures_inner_reg > arr_res.reg)
         ):
+            inner_r = max(val_res.reg, val_res.captures_inner_reg)
+            rels = self._related_for_result(val_res, role="origin", label_prefix="inner value")
             raise ZcError.single(
                 code="E3007",
                 message="outlives violation: outer container cannot store value from shorter-lived inner region",
                 span=span,
+                kind="outlives_violation",
+                related=rels,
+                facts={"outer_region": arr_res.reg, "inner_region": inner_r, "function": self._fn_name},
             )
 
 

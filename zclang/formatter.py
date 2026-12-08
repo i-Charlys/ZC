@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 # Lossless Formatting Tokenizer
 # ---------------------------------------------------------------------------
 
-_THREE_CHAR_OPS = frozenset({"<<=", ">>="})
+_THREE_CHAR_OPS = frozenset({"<<=", ">>=", "..="})
 _TWO_CHAR_OPS = frozenset(
     {
         "#[",
@@ -98,7 +98,7 @@ _ALWAYS_BINARY_SPACE_OPS = frozenset(
     }
 )
 
-_NO_SPACE_AROUND_OPS = frozenset({".", "::", ".."})
+_NO_SPACE_AROUND_OPS = frozenset({".", "::", "..", "..="})
 
 _SPACE_BEFORE_LPAREN_WORDS = frozenset(
     {
@@ -168,6 +168,7 @@ _UNARY_PRECEDING_OPS = frozenset(
         "=>",
         "->",
         "..",
+        "..=",
         "?",
         "??",
         "+",
@@ -231,7 +232,7 @@ _GENERIC_HEAD_NAMES = frozenset(
     }
 )
 
-_VALUE_KEYWORDS = frozenset({"true", "false", "none", "self"})
+_VALUE_KEYWORDS = frozenset({"true", "false", "none", "self", "uninit"})
 _TYPE_KEYWORDS = frozenset(
     {"i32", "i64", "u64", "bool", "unit", "void", "cstr", "Option", "Result"}
 )
@@ -702,6 +703,13 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
 
     # Pre-classify roles for ambiguous 1-char ops: `-`, `!`, `?`, `*`, `&`, `|`, `<`, `>`, `:`
     roles: Dict[int, str] = {}
+
+    def _is_label_target_word(idx_word: Optional[int]) -> bool:
+        if idx_word is None or tokens[idx_word].kind != "WORD":
+            return False
+        pp = _prev_code_index(tokens, idx_word)
+        return pp is not None and roles.get(pp) == "LABEL_COLON"
+
     for idx, tok in enumerate(tokens):
         p_idx = _prev_code_index(tokens, idx)
         prev = tokens[p_idx] if p_idx is not None else None
@@ -709,10 +717,10 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
             continue
         t = tok.text
         if t == "-":
-            roles[idx] = "UNARY" if _is_unary_context(prev) else "BINARY"
+            roles[idx] = "UNARY" if (_is_unary_context(prev) or _is_label_target_word(p_idx)) else "BINARY"
         elif t == "!":
             # `T ! E` result type vs `!cond` unary not
-            if prev is not None and _is_value_or_type_token(prev):
+            if prev is not None and _is_value_or_type_token(prev) and not _is_label_target_word(p_idx):
                 roles[idx] = "BINARY"
             else:
                 roles[idx] = "UNARY"
@@ -724,14 +732,19 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
             else:
                 roles[idx] = "POSTFIX"
         elif t == ":":
-            roles[idx] = "TERNARY_COLON" if idx in ternary_colon else "COLON"
+            if idx in ternary_colon:
+                roles[idx] = "TERNARY_COLON"
+            elif prev is not None and prev.kind == "OP" and prev.text == "=>":
+                roles[idx] = "LABEL_COLON"
+            else:
+                roles[idx] = "COLON"
         elif t == "*":
-            if _is_type_prefix_context(prev) or _is_unary_context(prev):
+            if _is_type_prefix_context(prev) or _is_unary_context(prev) or _is_label_target_word(p_idx):
                 roles[idx] = "UNARY"
             else:
                 roles[idx] = "BINARY"
         elif t == "&":
-            if _is_unary_context(prev):
+            if _is_unary_context(prev) or _is_label_target_word(p_idx):
                 roles[idx] = "UNARY"
             else:
                 roles[idx] = "BINARY"
@@ -787,17 +800,26 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
             if (prev.text, cur.text) in (("{", "}"), ("(", ")"), ("[", "]")):
                 return False
 
-        # Never space around `.`, `::`, `..`
+        # Space after `,` or `;` before `..` (e.g. `[1, 2, ..0]`, `[0; ..]`, `[0..4 = 0xFF, ..0]`)
+        if (
+            prev.kind == "OP"
+            and prev.text in (",", ";")
+            and cur.kind == "OP"
+            and cur.text == ".."
+        ):
+            return True
+
+        # Never space around `.`, `::`, `..`, `..=`
         if prev.kind == "OP" and prev.text in _NO_SPACE_AROUND_OPS:
             return False
         if cur.kind == "OP" and cur.text in _NO_SPACE_AROUND_OPS:
             return False
 
-        # Never space after opening `(`, `[`, `#[`, `<`(generic), unary ops, or closure open `|`
+        # Never space after opening `(`, `[`, `#[`, `<`(generic), unary ops, closure open `|`, or label `:`
         if prev.kind == "OP":
             if prev.text in ("(", "[", "#["):
                 return False
-            if r_prev in ("UNARY", "GEN_OPEN", "CLOSURE_OPEN"):
+            if r_prev in ("UNARY", "GEN_OPEN", "CLOSURE_OPEN", "LABEL_COLON"):
                 return False
 
         # Never space before `,`, `;`, `)`, `]`, generic `>`, postfix `?`, closure close `|`, non-ternary `:`

@@ -311,13 +311,30 @@ def _diag_to_lsp(diag: Diagnostic, doc_filename: str, lines: Sequence[str]) -> D
             msg = f"[{Path(diag.span.file).name}:{diag.span.start_line}] {msg}"
         rng = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
 
-    return {
+    out: Dict[str, Any] = {
         "range": rng,
         "severity": severity,
         "code": diag.code,
         "source": "zc",
         "message": msg,
     }
+    if diag.related:
+        rel_info: List[Dict[str, Any]] = []
+        for rel in diag.related:
+            rel_uri = path_to_uri(rel.span.file) if rel.span.file else path_to_uri(doc_filename)
+            rel_rng = (
+                _span_to_lsp_range(rel.span, lines)
+                if _same_file(rel.span.file, doc_filename)
+                else _span_to_raw_lsp_range(rel.span)
+            )
+            rel_info.append(
+                {
+                    "location": {"uri": rel_uri, "range": rel_rng},
+                    "message": rel.label,
+                }
+            )
+        out["relatedInformation"] = rel_info
+    return out
 
 
 def _mangle_ident(text: str) -> str:
@@ -854,8 +871,11 @@ def _collect_fn_locals(
 
     def _walk_stmt(stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
-            _walk_expr(stmt.init)
-            init_ty = tc.expr_types.get(id(stmt.init), UNKNOWN_TY) if tc is not None else UNKNOWN_TY
+            if stmt.init is not None:
+                _walk_expr(stmt.init)
+                init_ty = tc.expr_types.get(id(stmt.init), UNKNOWN_TY) if tc is not None else UNKNOWN_TY
+            else:
+                init_ty = tc.bind_types.get(id(stmt.bind), UNKNOWN_TY) if tc is not None else UNKNOWN_TY
             _bind_let(stmt.bind, init_ty, id(stmt))
         elif isinstance(stmt, WhileStmt):
             _walk_cond_inits(stmt.cond_inits)
@@ -1374,7 +1394,8 @@ def compute_inlay_hints(
                 _visit_par_expr(st.end)
                 _visit_par_expr(st.body)
             elif isinstance(st, LetStmt):
-                _visit_par_expr(st.init)
+                if st.init is not None:
+                    _visit_par_expr(st.init)
             elif isinstance(st, WhileStmt):
                 for ci in st.cond_inits:
                     _visit_par_expr(ci.init)
@@ -2384,6 +2405,53 @@ def compute_code_actions(
             if key not in seen_diag_keys:
                 seen_diag_keys.add(key)
                 all_diags.append(cd)
+
+    # 0. Structured `DiagnosticFix` quick-fixes attached directly to compiler diagnostics
+    seen_fix_titles: Set[Tuple[str, str]] = set()
+    for cdiag in analysis.diagnostics:
+        if not cdiag.fixes:
+            continue
+        diag_rng = (
+            _span_to_lsp_range(cdiag.span, lines)
+            if (cdiag.span is not None and _same_file(cdiag.span.file, analysis.filename))
+            else {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+        )
+        if not _ranges_overlap(diag_rng, req_range):
+            continue
+        lsp_diag = _diag_to_lsp(cdiag, analysis.filename, lines)
+        for fx in cdiag.fixes:
+            if not fx.edits:
+                continue
+            dedup_key = (cdiag.code, fx.title)
+            if dedup_key in seen_fix_titles:
+                continue
+            seen_fix_titles.add(dedup_key)
+            changes: Dict[str, List[Dict[str, Any]]] = {}
+            for ed in fx.edits:
+                ed_span = SourceSpan(
+                    file=ed.file or analysis.filename,
+                    start_line=ed.start_line,
+                    start_col=ed.start_col,
+                    end_line=ed.end_line,
+                    end_col=ed.end_col,
+                )
+                if not ed.file or _same_file(ed.file, analysis.filename):
+                    ed_uri = analysis.uri
+                    ed_rng = _span_to_lsp_range(ed_span, lines)
+                else:
+                    ed_uri = path_to_uri(ed.file)
+                    ed_rng = _span_to_raw_lsp_range(ed_span)
+                changes.setdefault(ed_uri, []).append(
+                    {"range": ed_rng, "newText": ed.new_text}
+                )
+            actions.append(
+                {
+                    "title": fx.title,
+                    "kind": "quickfix",
+                    "diagnostics": [lsp_diag],
+                    "edit": {"changes": changes},
+                }
+            )
 
     # 1. `E4002` / `W4002`: Canonical syntax 1-click replacements
     for fix in analysis.strict_fixes:

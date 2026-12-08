@@ -168,12 +168,68 @@ static inline bool zc_dp_is_pow2_u32(uint32_t x) {
 }
 
 static inline uint32_t zc_dp_ctz_pow2_u32(uint32_t x) {
+    if (x == 0u) {
+        return 0u;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctz(x);
+#else
     uint32_t s = 0u;
     while (x > 1u) {
         x >>= 1u;
         s++;
     }
     return s;
+#endif
+}
+
+/* Self-contained Granlund-Montgomery exact uint32 magic-division init
+ * (mirrors Lean-4-certified `ZcvidMagicDivSimd.magicInit`, 0 heap/deps). */
+static inline uint32_t zc_dp_floor_log2_u32(uint32_t d) {
+    uint32_t l = 0u;
+    if (d >= 0x10000u) { d >>= 16u; l += 16u; }
+    if (d >= 0x100u)   { d >>= 8u;  l += 8u;  }
+    if (d >= 0x10u)    { d >>= 4u;  l += 4u;  }
+    if (d >= 0x4u)     { d >>= 2u;  l += 2u;  }
+    if (d >= 0x2u)     { l += 1u; }
+    return l;
+}
+
+static inline void zc_dp_magic_u32_init(
+    uint32_t  d,
+    uint32_t *out_mult,
+    uint32_t *out_shift,
+    uint32_t *out_add
+) {
+    if (d <= 1u) {
+        *out_mult  = 0u;
+        *out_shift = 0u;
+        *out_add   = 0u;
+        return;
+    }
+    uint32_t l = zc_dp_floor_log2_u32(d);
+    if ((d & (d - 1u)) == 0u) {
+        *out_mult  = 0x80000000u;
+        *out_shift = l - 1u;
+        *out_add   = 0u;
+        return;
+    }
+    uint64_t b_lo    = UINT64_C(1) << (32u + l);
+    uint64_t b_lo_m1 = b_lo - UINT64_C(1);
+    uint64_t m_lo    = (b_lo_m1 / (uint64_t)d) + UINT64_C(1);
+    uint64_t e_lo    = (uint64_t)(d - 1u) - (b_lo_m1 % (uint64_t)d);
+    if (e_lo * UINT64_C(0xFFFFFFFF) < b_lo) {
+        *out_mult  = (uint32_t)m_lo;
+        *out_shift = l;
+        *out_add   = 0u;
+        return;
+    }
+    uint32_t s       = l + 1u;
+    uint64_t b_hi_m1 = (s == 32u) ? UINT64_MAX : ((UINT64_C(1) << (32u + s)) - UINT64_C(1));
+    uint64_t m_hi    = (b_hi_m1 / (uint64_t)d) + UINT64_C(1);
+    *out_mult  = (uint32_t)(m_hi - (UINT64_C(1) << 32u));
+    *out_shift = s;
+    *out_add   = 1u;
 }
 
 static inline bool zc_dp_align_up(size_t val, size_t align, size_t *out) {
@@ -770,6 +826,12 @@ typedef struct ZcUmemSharedRegion {
     uint32_t                   frame_size;
     uint32_t                   frame_stride;
     uint32_t                   frame_shift;
+    uint32_t                   frame_stride_shift;
+    uint32_t                   frame_stride_is_pow2;
+    uint32_t                   stride_magic_d;
+    uint32_t                   stride_magic_mult;
+    uint32_t                   stride_magic_shift;
+    uint32_t                   stride_magic_add;
     uint32_t                   ring_mask;
     size_t                     off_fill_ring;
     size_t                     off_comp_ring;
@@ -791,7 +853,18 @@ typedef struct ZcUmemChannel {
     uint32_t            ring_mask;
     bool                owns_mapping;
     uint64_t            hot_path_syscalls; /* Strictly 0 */
+
+    /* TX-owned local cached remote indices (isolated cache line, zero false sharing) */
+    ZC_DP_ALIGNAS(64) uint32_t cached_cons;      /* Cached shm->tx.cons */
+    uint32_t                   cached_comp_prod; /* Cached shm->comp.prod */
+
+    /* RX-owned local cached remote index (isolated cache line, zero false sharing) */
+    ZC_DP_ALIGNAS(64) uint32_t cached_prod;      /* Cached shm->tx.prod */
 } ZcUmemChannel;
+
+ZC_DP_STATIC_ASSERT(offsetof(ZcUmemChannel, cached_prod) >=
+                    offsetof(ZcUmemChannel, cached_cons) + 64u,
+                    "TX cached_cons and RX cached_prod must occupy distinct cache lines");
 
 typedef struct ZcUmemLayout {
     size_t off_fill_ring;
@@ -829,15 +902,30 @@ static inline uint32_t zc_umem_coprime_frame_stride(uint32_t frame_size) {
 }
 
 static inline uint64_t zc_umem_idx_to_addr(const ZcUmemSharedRegion *shm, uint32_t idx) {
-    if (shm->frame_stride == shm->frame_size) {
-        return ((uint64_t)idx) << shm->frame_shift;
+    if (shm->frame_stride_is_pow2 != 0u) {
+        return ((uint64_t)idx) << shm->frame_stride_shift;
     }
     return (uint64_t)idx * (uint64_t)shm->frame_stride;
 }
 
 static inline uint32_t zc_umem_addr_to_idx(const ZcUmemSharedRegion *shm, uint64_t addr) {
-    if (shm->frame_stride == shm->frame_size) {
-        return (uint32_t)(addr >> shm->frame_shift);
+    if (shm->frame_stride_is_pow2 != 0u) {
+        return (uint32_t)(addr >> shm->frame_stride_shift);
+    }
+    /* Exact O(1) Granlund-Montgomery shift/mul (frame_stride is always a multiple of 64 B):
+     * floor(addr / (64 * d)) == floor(floor(addr / 64) / d) for all addr >= 0, d >= 1. */
+    uint64_t cl = addr >> 6u;
+    if (cl <= (uint64_t)UINT32_MAX && shm->stride_magic_d > 1u) {
+        uint32_t x  = (uint32_t)cl;
+        uint32_t q0 = (uint32_t)(((uint64_t)x * (uint64_t)shm->stride_magic_mult) >> 32u);
+        if (shm->stride_magic_add != 0u) {
+            uint32_t t = q0 + ((x - q0) >> 1u);
+            return t >> (shm->stride_magic_shift - 1u);
+        }
+        return q0 >> shm->stride_magic_shift;
+    }
+    if (shm->stride_magic_d == 1u && cl <= (uint64_t)UINT32_MAX) {
+        return (uint32_t)cl;
     }
     return (uint32_t)(addr / (uint64_t)shm->frame_stride);
 }
@@ -1038,11 +1126,28 @@ static inline void zc_umem_init_shared_region(
     atomic_init(&shm->rx_in_flight, 0u);
     atomic_init(&shm->rx_packets, 0u);
 
-    shm->frame_count       = frame_count;
-    shm->frame_size        = frame_size;
-    shm->frame_stride      = frame_stride;
-    shm->frame_shift       = zc_dp_ctz_pow2_u32(frame_size);
-    shm->ring_mask         = frame_count - 1u;
+    shm->frame_count          = frame_count;
+    shm->frame_size           = frame_size;
+    shm->frame_stride         = frame_stride;
+    shm->frame_shift          = zc_dp_ctz_pow2_u32(frame_size);
+    if (zc_dp_is_pow2_u32(frame_stride)) {
+        shm->frame_stride_is_pow2 = 1u;
+        shm->frame_stride_shift   = zc_dp_ctz_pow2_u32(frame_stride);
+        shm->stride_magic_d       = 0u;
+        shm->stride_magic_mult    = 0u;
+        shm->stride_magic_shift   = 0u;
+        shm->stride_magic_add     = 0u;
+    } else {
+        uint32_t stride_cl = frame_stride >> 6u;
+        shm->frame_stride_is_pow2 = 0u;
+        shm->frame_stride_shift   = 0u;
+        shm->stride_magic_d       = stride_cl;
+        zc_dp_magic_u32_init(stride_cl,
+                             &shm->stride_magic_mult,
+                             &shm->stride_magic_shift,
+                             &shm->stride_magic_add);
+    }
+    shm->ring_mask            = frame_count - 1u;
     shm->off_fill_ring     = lay->off_fill_ring;
     shm->off_comp_ring     = lay->off_comp_ring;
     shm->off_tx_ring       = lay->off_tx_ring;
@@ -1100,6 +1205,9 @@ static inline int zc_umem_channel_init_from_slab(
     ch->ring_mask         = frame_count - 1u;
     ch->owns_mapping      = false;
     ch->hot_path_syscalls = 0u;
+    ch->cached_cons       = 0u;
+    ch->cached_comp_prod  = 0u;
+    ch->cached_prod       = 0u;
     return 0;
 }
 
@@ -1155,6 +1263,9 @@ static inline int zc_umem_channel_open_strided(
     ch->ring_mask         = frame_count - 1u;
     ch->owns_mapping      = true;
     ch->hot_path_syscalls = 0u;
+    ch->cached_cons       = 0u;
+    ch->cached_comp_prod  = 0u;
+    ch->cached_prod       = 0u;
     return 0;
 }
 
@@ -1237,10 +1348,13 @@ static inline uint32_t zc_umem_tx_reclaim(ZcUmemChannel *ch) {
     }
     ZcUmemSharedRegion *shm = ch->shm;
     uint32_t comp_cons = atomic_load_explicit(&shm->comp.cons, memory_order_relaxed);
-    uint32_t comp_prod = atomic_load_explicit(&shm->comp.prod, memory_order_acquire);
-    uint32_t avail     = (uint32_t)(comp_prod - comp_cons);
+    uint32_t avail     = (uint32_t)(ch->cached_comp_prod - comp_cons);
     if (avail == 0u) {
-        return 0u;
+        ch->cached_comp_prod = atomic_load_explicit(&shm->comp.prod, memory_order_acquire);
+        avail = (uint32_t)(ch->cached_comp_prod - comp_cons);
+        if (avail == 0u) {
+            return 0u;
+        }
     }
     if (avail > shm->frame_count) {
         avail = shm->frame_count;
@@ -1321,9 +1435,11 @@ static inline int zc_umem_tx_submit(ZcUmemChannel *ch, uint32_t frame_idx, uint3
     }
 
     uint32_t tx_prod = atomic_load_explicit(&shm->tx.prod, memory_order_relaxed);
-    uint32_t tx_cons = atomic_load_explicit(&shm->tx.cons, memory_order_acquire);
-    if ((uint32_t)(tx_prod - tx_cons) >= shm->frame_count) {
-        return -EAGAIN;
+    if ((uint32_t)(tx_prod - ch->cached_cons) >= shm->frame_count) {
+        ch->cached_cons = atomic_load_explicit(&shm->tx.cons, memory_order_acquire);
+        if ((uint32_t)(tx_prod - ch->cached_cons) >= shm->frame_count) {
+            return -EAGAIN;
+        }
     }
 
     ZcUmemDesc desc;
@@ -1364,9 +1480,11 @@ static inline int zc_umem_rx_poll(
     }
     ZcUmemSharedRegion *shm = ch->shm;
     uint32_t tx_cons = atomic_load_explicit(&shm->tx.cons, memory_order_relaxed);
-    uint32_t tx_prod = atomic_load_explicit(&shm->tx.prod, memory_order_acquire);
-    if (tx_prod == tx_cons) {
-        return -EAGAIN;
+    if (ch->cached_prod == tx_cons) {
+        ch->cached_prod = atomic_load_explicit(&shm->tx.prod, memory_order_acquire);
+        if (ch->cached_prod == tx_cons) {
+            return -EAGAIN;
+        }
     }
 
     ZcUmemDesc desc;
@@ -1483,10 +1601,13 @@ static inline int zc_umem_tx_submit_batch(
     }
     ZcUmemSharedRegion *shm = ch->shm;
     uint32_t tx_prod = atomic_load_explicit(&shm->tx.prod, memory_order_relaxed);
-    uint32_t tx_cons = atomic_load_explicit(&shm->tx.cons, memory_order_acquire);
-    uint32_t free_sp = shm->frame_count - (uint32_t)(tx_prod - tx_cons);
+    uint32_t free_sp = shm->frame_count - (uint32_t)(tx_prod - ch->cached_cons);
     if (count > free_sp) {
-        return -EAGAIN;
+        ch->cached_cons = atomic_load_explicit(&shm->tx.cons, memory_order_acquire);
+        free_sp = shm->frame_count - (uint32_t)(tx_prod - ch->cached_cons);
+        if (count > free_sp) {
+            return -EAGAIN;
+        }
     }
 
     for (uint32_t k = 0u; k < count; ++k) {
@@ -1544,8 +1665,11 @@ static inline int zc_umem_rx_poll_batch(
     }
     ZcUmemSharedRegion *shm = ch->shm;
     uint32_t tx_cons = atomic_load_explicit(&shm->tx.cons, memory_order_relaxed);
-    uint32_t tx_prod = atomic_load_explicit(&shm->tx.prod, memory_order_acquire);
-    uint32_t avail   = (uint32_t)(tx_prod - tx_cons);
+    uint32_t avail   = (uint32_t)(ch->cached_prod - tx_cons);
+    if (avail < max_count) {
+        ch->cached_prod = atomic_load_explicit(&shm->tx.prod, memory_order_acquire);
+        avail = (uint32_t)(ch->cached_prod - tx_cons);
+    }
     uint32_t n       = (avail < max_count) ? avail : max_count;
     if (n == 0u) {
         return 0;
@@ -1705,8 +1829,11 @@ static inline int zc_umem_recv_batch(
 
     ZcUmemSharedRegion *shm = ch->shm;
     uint32_t tx_cons = atomic_load_explicit(&shm->tx.cons, memory_order_relaxed);
-    uint32_t tx_prod = atomic_load_explicit(&shm->tx.prod, memory_order_acquire);
-    uint32_t avail   = (uint32_t)(tx_prod - tx_cons);
+    uint32_t avail   = (uint32_t)(ch->cached_prod - tx_cons);
+    if (avail < max_count) {
+        ch->cached_prod = atomic_load_explicit(&shm->tx.prod, memory_order_acquire);
+        avail = (uint32_t)(ch->cached_prod - tx_cons);
+    }
     uint32_t to_recv = (avail < max_count) ? avail : max_count;
     if (to_recv == 0u) {
         return 0;

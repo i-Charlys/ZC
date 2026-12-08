@@ -22,14 +22,32 @@ from zclang.comptime import (
     expand_imports_cimports_and_comptime,
     resolve_target_info,
 )
+from zclang.diag_explain import (
+    format_explanation_ai,
+    format_explanation_human,
+    format_explanation_list_ai,
+    format_explanation_list_human,
+    get_explanation,
+)
+from zclang.diag_fix import (
+    apply_verified_fixes,
+    format_unified_diff,
+    verify_diagnostic_fixes,
+)
 from zclang.errors import (
     EXIT_C11_BACKEND,
     EXIT_CLI_IO,
     EXIT_OK,
     Diagnostic,
+    DiagnosticFix,
+    SourceSpan,
+    TextEdit,
     ZcError,
     format_diagnostic_human,
+    format_diagnostics_ai,
     format_diagnostics_human,
+    format_diagnostics_json,
+    format_diagnostics_sarif,
 )
 from zclang.monomorphize import monomorphize_program
 from zclang.parser import parse_source
@@ -654,6 +672,9 @@ def simd_and_march_flags(
     if simd == "avx2":
         flags.extend(["-mavx2", "-mfma"])
         return flags
+    if simd == "avx512":
+        flags.extend(["-mavx512f", "-mavx512bw", "-mavx512vl", "-mfma"])
+        return flags
     if simd == "neon":
         cur_arch = (arch if arch is not None else platform.machine()).lower()
         if cur_arch.startswith("arm") and "64" not in cur_arch:
@@ -713,6 +734,8 @@ def build_cc_compile_flags(
     opt: str = "O3",
     debug_lines: bool = False,
     flto: bool = False,
+    fast_math: bool = False,
+    extra_cflags: Sequence[str] = (),
     march: Optional[str] = None,
     simd: str = "auto",
     sanitize: str = "none",
@@ -790,6 +813,17 @@ def build_cc_compile_flags(
             flags.append("-g")
         if flto:
             flags.append("-flto")
+        if fast_math:
+            flags.extend(["-ffast-math", "-fno-math-errno"])
+        for cf in extra_cflags:
+            cf_s = str(cf).strip()
+            if not cf_s or any(ch.isspace() for ch in cf_s) or not cf_s.startswith("-"):
+                raise ZcError.single(
+                    code="E0001",
+                    message=f"invalid `--cflag` value `{cf}` (must be a single `-flag` token without whitespace)",
+                    exit_code=EXIT_CLI_IO,
+                )
+            flags.append(cf_s)
         # Strip incompatible host `-march=native` when cross-compiling with `--target`
         eff_march = None if (eff_target is not None and march is not None and march.strip() == "native") else march
         flags.extend(simd_and_march_flags(march=eff_march, simd=simd))
@@ -815,6 +849,8 @@ def build_cc_command(
     opt: str = "O3",
     debug_lines: bool = False,
     flto: bool = False,
+    fast_math: bool = False,
+    extra_cflags: Sequence[str] = (),
     march: Optional[str] = None,
     simd: str = "auto",
     sanitize: str = "none",
@@ -837,6 +873,8 @@ def build_cc_command(
         opt=opt,
         debug_lines=debug_lines,
         flto=flto,
+        fast_math=fast_math,
+        extra_cflags=extra_cflags,
         march=march,
         simd=simd,
         sanitize=sanitize,
@@ -891,6 +929,8 @@ def compile_source(
     debug_lines: bool = False,
     print_cc_cmd: bool = False,
     flto: bool = False,
+    fast_math: bool = False,
+    extra_cflags: Sequence[str] = (),
     march: Optional[str] = None,
     simd: str = "auto",
     sanitize: str = "none",
@@ -1039,6 +1079,8 @@ def compile_source(
             opt=opt,
             debug_lines=debug_lines,
             flto=flto,
+            fast_math=fast_math,
+            extra_cflags=extra_cflags,
             march=march,
             simd=simd,
             sanitize=sanitize,
@@ -1070,6 +1112,8 @@ def compile_source(
             opt=opt,
             debug_lines=debug_lines,
             flto=flto,
+            fast_math=fast_math,
+            extra_cflags=extra_cflags,
             march=march,
             simd=simd,
             sanitize=sanitize,
@@ -1150,6 +1194,8 @@ def compile_source(
                 opt=opt,
                 debug_lines=debug_lines,
                 flto=flto,
+                fast_math=fast_math,
+                extra_cflags=extra_cflags,
                 march=march,
                 simd=simd,
                 sanitize=sanitize,
@@ -1198,9 +1244,12 @@ _OPTIONS_WITH_VALUE = frozenset(
         "--opt",
         "--march",
         "--simd",
+        "--cflag",
         "--sanitize",
         "--target-os",
         "--target-arch",
+        "--diag",
+        "--error-format",
         "-I",
         "-D",
         "-L",
@@ -1257,8 +1306,9 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     desc = (
         "ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
-        "`zc test`, `zc clean`, `zc fmt [--check] [--stdout] <files...>`, `zc lsp`, "
-        "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>]`)"
+        "`zc test`, `zc clean`, `zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
+        "`zc fix <file.zc> [--dry-run]`, `zc lsp`, "
+        "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
         if prog == "zc"
         else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
     )
@@ -1314,10 +1364,23 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print exact C compiler command argv and exit without invoking the backend compiler",
     )
     parser.add_argument("--flto", action="store_true", help="Enable -flto")
+    parser.add_argument(
+        "--fast-math",
+        dest="fast_math",
+        action="store_true",
+        help="Enable -ffast-math -fno-math-errno on the C11 backend (relaxes strict IEEE-754 ordering)",
+    )
+    parser.add_argument(
+        "--cflag",
+        dest="extra_cflags",
+        action="append",
+        default=[],
+        help="Pass an extra single-token flag (e.g. --cflag=-funroll-loops) to the C11 backend",
+    )
     parser.add_argument("--march", default=None, help="Target CPU microarchitecture (e.g. native, x86-64-v3, armv8-a)")
     parser.add_argument(
         "--simd",
-        choices=["auto", "scalar", "sse2", "ssse3", "avx2", "neon"],
+        choices=["auto", "scalar", "sse2", "ssse3", "avx2", "avx512", "neon"],
         default="auto",
         help="SIMD codegen mode (default: auto)",
     )
@@ -1352,6 +1415,14 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="strict_syntax",
         action="store_true",
         help="Enforce canonical ZC syntax (reject deprecated legacy syntax with E4002)",
+    )
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json", "sarif"],
+        default="human",
+        help="Diagnostic output format (`human`, `ai`, `json`, or `sarif`; default: human)",
     )
     parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory")
     parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition (e.g. -DFOO or -DFOO=1)")
@@ -1390,6 +1461,242 @@ def _run_subcmd_has_zc_file(rest: Sequence[str]) -> bool:
     return False
 
 
+def _format_diagnostics_for_mode(
+    diags: Sequence[Diagnostic],
+    *,
+    diag_mode: str,
+    primary_file: str,
+    source: str,
+    exit_code: Optional[int] = None,
+) -> str:
+    sources_map = {primary_file: source}
+    if diag_mode == "ai":
+        return format_diagnostics_ai(
+            diags, source=source, sources=sources_map, exit_code=exit_code
+        )
+    if diag_mode == "json":
+        return format_diagnostics_json(diags, exit_code=exit_code)
+    if diag_mode == "sarif":
+        return format_diagnostics_sarif(diags, tool_version=ZC_VERSION)
+    return format_diagnostics_human(diags, source=source, sources=sources_map)
+
+
+def _frontend_check_diags(
+    src: str,
+    filename: str,
+    *,
+    include_dirs: Sequence[str] = (),
+    target_os: str = "auto",
+    target_arch: str = "auto",
+    defines: Sequence[str] = (),
+    strict_syntax: bool = False,
+) -> List[Diagnostic]:
+    """Run fast in-memory frontend check returning diagnostics (never invokes C compiler)."""
+    try:
+        _, _, _, warnings = compile_source(
+            src,
+            filename=filename,
+            check_only=True,
+            include_dirs=include_dirs,
+            target_os=target_os,
+            target_arch=target_arch,
+            defines=defines,
+            strict_syntax=strict_syntax,
+        )
+        return list(warnings)
+    except ZcError as exc:
+        return list(exc.diagnostics)
+
+
+def cmd_explain(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc explain <CODE>` and `zc explain --list`."""
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} explain",
+        description="Explain a ZC diagnostic code (e.g. `zc explain E2012` or `zc explain --list`).",
+    )
+    parser.add_argument("code", nargs="?", default=None, help="Diagnostic code (e.g. E2012, E5101)")
+    parser.add_argument("--list", dest="list_all", action="store_true", help="List all diagnostic codes")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    ai_mode = ns.diag in ("ai", "json")
+    if ns.list_all:
+        print(format_explanation_list_ai() if ai_mode else format_explanation_list_human())
+        return EXIT_OK
+
+    if not ns.code:
+        print(
+            f"{prog} explain: error[E0001]: expected a diagnostic code (e.g. `E2012`) or `--list`",
+            file=sys.stderr,
+        )
+        return EXIT_CLI_IO
+
+    exp = get_explanation(ns.code)
+    if exp is None:
+        if ai_mode:
+            print(
+                json.dumps(
+                    {
+                        "exit_code": EXIT_CLI_IO,
+                        "error": f"unknown diagnostic code `{ns.code}`",
+                    },
+                    separators=(",", ":"),
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"{prog} explain: error[E0001]: unknown diagnostic code `{ns.code}` (run `{prog} explain --list`)",
+                file=sys.stderr,
+            )
+        return EXIT_CLI_IO
+
+    if ns.diag == "ai":
+        print(format_explanation_ai(exp))
+    elif ns.diag == "json":
+        print(json.dumps(exp.to_dict(), indent=2))
+    else:
+        print(format_explanation_human(exp))
+    return EXIT_OK
+
+
+def _collect_legacy_fix_diags(source: str, filename: str) -> List[Diagnostic]:
+    """Collect auto-fixable legacy syntax diagnostics (`W4002`) as fallback for `zc fix`."""
+    try:
+        from zclang.strict_syntax import find_legacy_syntax
+    except ImportError:
+        return []
+    out: List[Diagnostic] = []
+    for sf in find_legacy_syntax(source, filename=filename):
+        if sf.replacement is None:
+            continue
+        sp = SourceSpan(
+            file=filename,
+            start_line=sf.line,
+            start_col=sf.col,
+            end_line=sf.end_line,
+            end_col=sf.end_col,
+        )
+        out.append(
+            Diagnostic(
+                code="W4002",
+                severity="warning",
+                message=sf.message,
+                span=sp,
+                hint=sf.hint,
+                kind="legacy_syntax",
+                fixes=(
+                    DiagnosticFix(
+                        title=sf.title,
+                        edits=(TextEdit.from_span(sp, sf.replacement),),
+                        confidence="exact",
+                    ),
+                ),
+            )
+        )
+    return out
+
+
+def cmd_fix(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc fix <file.zc> [--dry-run]` by applying speculatively verified fixes."""
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} fix",
+        description="Apply speculatively verified compiler fixes to a `.zc` file.",
+    )
+    parser.add_argument("file", help="Path to `.zc` file to fix")
+    parser.add_argument("--dry-run", action="store_true", help="Preview verified fixes without writing to disk")
+    parser.add_argument("--strict-syntax", action="store_true", help="Include strict-syntax (E4002) fixes")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory")
+    parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition")
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    zc_path = Path(ns.file)
+    try:
+        source = zc_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} fix: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    fname = str(zc_path)
+    check_fn = lambda s, fn: _frontend_check_diags(
+        s,
+        fn,
+        include_dirs=ns.include_dirs,
+        defines=ns.defines,
+        strict_syntax=ns.strict_syntax,
+    )
+    diags = check_fn(source, fname)
+    if not any(d.fixes for d in diags):
+        # Also offer verified canonical-syntax migration fixes if legacy syntax is present
+        legacy_diags = _collect_legacy_fix_diags(source, fname)
+        if legacy_diags:
+            diags = list(diags) + legacy_diags
+            check_fn = lambda s, fn: _frontend_check_diags(
+                s,
+                fn,
+                include_dirs=ns.include_dirs,
+                defines=ns.defines,
+                strict_syntax=True,
+            )
+
+    verified_diags = verify_diagnostic_fixes(source, fname, diags, check_fn)
+    updated, applied = apply_verified_fixes(source, verified_diags, filename=fname)
+
+    diff_text = format_unified_diff(source, updated, fname) if applied else ""
+    if not ns.dry_run and applied and updated != source:
+        try:
+            zc_path.write_text(updated, encoding="utf-8")
+        except OSError as exc:
+            print(f"{prog} fix: error[E0002]: cannot write `{zc_path}`: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+
+    if ns.diag in ("ai", "json"):
+        payload = {
+            "file": fname,
+            "dry_run": bool(ns.dry_run),
+            "applied_count": len(applied),
+            "fixes": [fx.to_dict() for fx in applied],
+            "diff": diff_text,
+        }
+        if ns.diag == "ai":
+            print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+        else:
+            print(json.dumps(payload, indent=2))
+    else:
+        if not applied:
+            print(f"{fname}: no verified fixes to apply")
+        else:
+            verb = "would apply" if ns.dry_run else "applied"
+            print(f"{fname}: {verb} {len(applied)} verified fix(es):")
+            for fx in applied:
+                print(f"  - {fx.title}")
+            if ns.dry_run and diff_text:
+                print(diff_text, end="" if diff_text.endswith("\n") else "\n")
+
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1403,6 +1710,10 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             from zclang.doctor import run_doctor
 
             return run_doctor(raw_argv[1:])
+        if sub == "explain":
+            return cmd_explain(raw_argv[1:], prog=cli_prog)
+        if sub == "fix":
+            return cmd_fix(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -1479,22 +1790,25 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
     ):
         out_bin = f"{zc_path.stem}.o" if ns.emit_lib else "a.out"
 
-    def _fmt_diags(diags: Sequence[Diagnostic]) -> str:
-        formatted: List[str] = []
-        for diag in diags:
-            diag_src: Optional[str] = None
-            if diag.span is not None:
-                if diag.span.file == str(zc_path):
-                    diag_src = source
-                else:
-                    try:
-                        p = Path(diag.span.file)
-                        if p.is_file():
-                            diag_src = p.read_text(encoding="utf-8")
-                    except OSError:
-                        diag_src = None
-            formatted.append(format_diagnostic_human(diag, source=diag_src))
-        return "\n".join(formatted)
+    def _fmt_diags(diags: Sequence[Diagnostic], exit_code: Optional[int] = None) -> str:
+        return _format_diagnostics_for_mode(
+            diags,
+            diag_mode=ns.diag,
+            primary_file=str(zc_path),
+            source=source,
+            exit_code=exit_code,
+        )
+
+    def _speculative_check(patched_src: str, fname: str) -> List[Diagnostic]:
+        return _frontend_check_diags(
+            patched_src,
+            fname,
+            include_dirs=ns.include_dirs,
+            target_os=ns.target_os,
+            target_arch=ns.target_arch,
+            defines=ns.defines,
+            strict_syntax=ns.strict_syntax,
+        )
 
     try:
         try:
@@ -1516,6 +1830,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 debug_lines=ns.debug_lines,
                 print_cc_cmd=ns.print_cc_cmd,
                 flto=ns.flto,
+                fast_math=ns.fast_math,
+                extra_cflags=ns.extra_cflags,
                 march=ns.march,
                 simd=ns.simd,
                 sanitize=ns.sanitize,
@@ -1530,11 +1846,18 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 defines=ns.defines,
             )
         except ZcError as err:
-            print(_fmt_diags(err.diagnostics), file=sys.stderr)
+            final_diags: Sequence[Diagnostic] = err.diagnostics
+            if any(
+                any(fx.verified is None for fx in d.fixes) for d in final_diags
+            ):
+                final_diags = verify_diagnostic_fixes(
+                    source, str(zc_path), final_diags, _speculative_check
+                )
+            print(_fmt_diags(final_diags, exit_code=err.exit_code), file=sys.stderr)
             return err.exit_code
 
         if warnings:
-            print(_fmt_diags(warnings), file=sys.stderr)
+            print(_fmt_diags(warnings, exit_code=EXIT_OK), file=sys.stderr)
 
         if analysis is not None:
             print(json.dumps(analysis, indent=2, sort_keys=True))
@@ -1571,5 +1894,7 @@ __all__ = [
     "resolve_imports",
     "build_analysis_json",
     "compile_source",
+    "cmd_explain",
+    "cmd_fix",
     "main",
 ]

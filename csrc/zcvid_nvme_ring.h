@@ -37,6 +37,14 @@
 #include <stdint.h>
 #include <string.h>
 
+#if !defined(ZC_NVME_FORCE_SCALAR_SIMD) && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
+#  include <arm_neon.h>
+#  define ZC_NVME_SIMD_NEON 1
+#elif !defined(ZC_NVME_FORCE_SCALAR_SIMD) && defined(__AVX2__)
+#  include <immintrin.h>
+#  define ZC_NVME_SIMD_AVX2 1
+#endif
+
 #ifndef EBUSY
 #  define EBUSY 16
 #endif
@@ -163,7 +171,11 @@ static inline bool zc_nvme_ceil_align_size(size_t val, size_t align, size_t *out
     if (val > SIZE_MAX - add) {
         return false;
     }
-    *out = ((val + add) / align) * align;
+    if ((align & add) == 0u) {
+        *out = (val + add) & ~add;
+    } else {
+        *out = ((val + add) / align) * align;
+    }
     return true;
 }
 
@@ -1578,14 +1590,101 @@ static inline uint64_t zc_u4_unpack_dot_chunk(
     uint64_t        chunk_weights,
     const uint32_t *activations
 ) {
+    uint64_t pairs = chunk_weights / UINT64_C(2);
+    const uint32_t *act = activations + weight_start;
+    uint64_t i = 0u;
+    uint64_t acc = 0u;
+
+#if defined(ZC_NVME_SIMD_NEON) && defined(__ARM_FEATURE_DOTPROD) && \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+    /* Top-0.01% byte-radix dot-product decomposition:
+     *   a_k = b0 + (b1 << 8) + (b2 << 16) + (b3 << 24)
+     *   sum(w_k * a_k) = sum(w_k*b0) + (sum(w_k*b1)<<8) + (sum(w_k*b2)<<16) + (sum(w_k*b3)<<24)
+     * Hardware ld4 deinterleaves 16 u32 activations into (b0,b1,b2,b3) in 1 op,
+     * and 4x udot computes all 16 products in parallel! Flush every 4096 iters
+     * (max lane sum <= 4096 * 4 * 15 * 255 = 62.6M << UINT32_MAX: zero overflow). */
+    const uint8x8_t mask0f = vdup_n_u8(0x0Fu);
+    uint64_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+    while (i + UINT64_C(8) <= pairs) {
+        uint64_t blk_end = i + UINT64_C(32768); /* 4096 iters * 8 pairs */
+        if (blk_end > pairs) {
+            blk_end = pairs;
+        }
+        uint32x4_t acc_b0a = vdupq_n_u32(0u), acc_b0b = vdupq_n_u32(0u);
+        uint32x4_t acc_b1a = vdupq_n_u32(0u), acc_b1b = vdupq_n_u32(0u);
+        uint32x4_t acc_b2a = vdupq_n_u32(0u), acc_b2b = vdupq_n_u32(0u);
+        uint32x4_t acc_b3a = vdupq_n_u32(0u), acc_b3b = vdupq_n_u32(0u);
+        const uint8x16_t mask0f16 = vdupq_n_u8(0x0Fu);
+        for (; i + UINT64_C(16) <= blk_end; i += UINT64_C(16)) {
+            uint8x16_t p16 = vld1q_u8(packed + i);
+            uint8x16_t lo16 = vandq_u8(p16, mask0f16);
+            uint8x16_t hi16 = vshrq_n_u8(p16, 4);
+            uint8x16_t w_lo = vzip1q_u8(lo16, hi16);
+            uint8x16_t w_hi = vzip2q_u8(lo16, hi16);
+            const uint8_t *ap = (const uint8_t *)(act + i * UINT64_C(2));
+            uint8x16x4_t ab0 = vld4q_u8(ap);
+            uint8x16x4_t ab1 = vld4q_u8(ap + 64u);
+            acc_b0a = vdotq_u32(acc_b0a, w_lo, ab0.val[0]);
+            acc_b1a = vdotq_u32(acc_b1a, w_lo, ab0.val[1]);
+            acc_b2a = vdotq_u32(acc_b2a, w_lo, ab0.val[2]);
+            acc_b3a = vdotq_u32(acc_b3a, w_lo, ab0.val[3]);
+            acc_b0b = vdotq_u32(acc_b0b, w_hi, ab1.val[0]);
+            acc_b1b = vdotq_u32(acc_b1b, w_hi, ab1.val[1]);
+            acc_b2b = vdotq_u32(acc_b2b, w_hi, ab1.val[2]);
+            acc_b3b = vdotq_u32(acc_b3b, w_hi, ab1.val[3]);
+        }
+        uint32x4_t acc_b0 = vaddq_u32(acc_b0a, acc_b0b);
+        uint32x4_t acc_b1 = vaddq_u32(acc_b1a, acc_b1b);
+        uint32x4_t acc_b2 = vaddq_u32(acc_b2a, acc_b2b);
+        uint32x4_t acc_b3 = vaddq_u32(acc_b3a, acc_b3b);
+        for (; i + UINT64_C(8) <= blk_end; i += UINT64_C(8)) {
+            uint8x8_t p8 = vld1_u8(packed + i);
+            uint8x8_t lo = vand_u8(p8, mask0f);
+            uint8x8_t hi = vshr_n_u8(p8, 4);
+            uint8x16_t w16 = vcombine_u8(vzip1_u8(lo, hi), vzip2_u8(lo, hi));
+            uint8x16x4_t ab = vld4q_u8((const uint8_t *)(act + i * UINT64_C(2)));
+            acc_b0 = vdotq_u32(acc_b0, w16, ab.val[0]);
+            acc_b1 = vdotq_u32(acc_b1, w16, ab.val[1]);
+            acc_b2 = vdotq_u32(acc_b2, w16, ab.val[2]);
+            acc_b3 = vdotq_u32(acc_b3, w16, ab.val[3]);
+        }
+        s0 += (uint64_t)vaddvq_u32(acc_b0);
+        s1 += (uint64_t)vaddvq_u32(acc_b1);
+        s2 += (uint64_t)vaddvq_u32(acc_b2);
+        s3 += (uint64_t)vaddvq_u32(acc_b3);
+    }
+    acc = s0 + (s1 << 8u) + (s2 << 16u) + (s3 << 24u);
+#elif defined(ZC_NVME_SIMD_AVX2)
+    __m256i vacc0 = _mm256_setzero_si256();
+    __m256i vacc1 = _mm256_setzero_si256();
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    for (; i + UINT64_C(8) <= pairs; i += UINT64_C(8)) {
+        uint64_t raw8 = 0u;
+        memcpy(&raw8, packed + i, 8u);
+        __m128i p8 = _mm_cvtsi64_si128((long long)raw8);
+        __m128i lo = _mm_and_si128(p8, mask0f);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(p8, 4), mask0f);
+        __m128i w16 = _mm_unpacklo_epi8(lo, hi);
+        __m256i w_lo = _mm256_cvtepu8_epi32(w16);
+        __m256i w_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(w16, 8));
+        const uint32_t *a = act + i * UINT64_C(2);
+        __m256i a_lo = _mm256_loadu_si256((const __m256i *)a);
+        __m256i a_hi = _mm256_loadu_si256((const __m256i *)(a + 8u));
+        /* Exact 32x32->64 unsigned multiply for even and odd lanes */
+        vacc0 = _mm256_add_epi64(vacc0, _mm256_mul_epu32(w_lo, a_lo));
+        vacc1 = _mm256_add_epi64(vacc1, _mm256_mul_epu32(_mm256_srli_epi64(w_lo, 32), _mm256_srli_epi64(a_lo, 32)));
+        vacc0 = _mm256_add_epi64(vacc0, _mm256_mul_epu32(w_hi, a_hi));
+        vacc1 = _mm256_add_epi64(vacc1, _mm256_mul_epu32(_mm256_srli_epi64(w_hi, 32), _mm256_srli_epi64(a_hi, 32)));
+    }
+    __m256i vsum = _mm256_add_epi64(vacc0, vacc1);
+    uint64_t lanes[4];
+    _mm256_storeu_si256((__m256i *)lanes, vsum);
+    acc = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#else
     uint64_t acc0  = 0u;
     uint64_t acc1  = 0u;
     uint64_t acc2  = 0u;
     uint64_t acc3  = 0u;
-    uint64_t pairs = chunk_weights / UINT64_C(2);
-    const uint32_t *act = activations + weight_start;
-
-    uint64_t i = 0u;
     for (; i + UINT64_C(4) <= pairs; i += UINT64_C(4)) {
         uint8_t b0 = packed[i];
         uint8_t b1 = packed[i + 1u];
@@ -1597,7 +1696,8 @@ static inline uint64_t zc_u4_unpack_dot_chunk(
         acc2 += (uint64_t)(b2 & 0x0Fu) * (uint64_t)a[4] + (uint64_t)(b2 >> 4u) * (uint64_t)a[5];
         acc3 += (uint64_t)(b3 & 0x0Fu) * (uint64_t)a[6] + (uint64_t)(b3 >> 4u) * (uint64_t)a[7];
     }
-    uint64_t acc = (acc0 + acc1) + (acc2 + acc3);
+    acc = (acc0 + acc1) + (acc2 + acc3);
+#endif
     for (; i < pairs; ++i) {
         uint8_t  b  = packed[i];
         uint64_t w0 = (uint64_t)(b & 0x0Fu);

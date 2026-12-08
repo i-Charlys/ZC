@@ -91,6 +91,18 @@ struct msghdr {
 #define ZC_URING_COMPILE_NATIVE 0
 #endif
 
+#if ZC_URING_COMPILE_NATIVE && defined(SYS_io_uring_register)
+#define ZC_URING_HAVE_REGISTER 1
+#else
+#define ZC_URING_HAVE_REGISTER 0
+#endif
+
+#if ZC_URING_HAVE_REGISTER && defined(IOSQE_FIXED_FILE)
+#define ZC_URING_HAVE_FIXED_FILES 1
+#else
+#define ZC_URING_HAVE_FIXED_FILES 0
+#endif
+
 /* Fallback vectorized sendmmsg/recvmmsg availability on Linux. */
 #if defined(__linux__) && !defined(ZC_URING_FORCE_POSIX_FALLBACK) && \
     (!defined(__GLIBC__) || defined(__USE_GNU))
@@ -109,6 +121,7 @@ struct msghdr {
 
 #define ZC_URING_MAX_BATCH     64u
 #define ZC_URING_MAX_PKT_BYTES 1500u
+#define ZC_URING_MAX_REG_FILES 16u
 
 /* User-data operation tags (high 32 bits of sqe->user_data). */
 #define ZC_URING_TAG_TX        1u
@@ -193,6 +206,14 @@ typedef struct ZcIoUring {
     uint32_t                     cq_off_tail;
     uint32_t                     cq_off_overflow;
     uint32_t                     cq_off_cqes;
+
+    /* Control-plane fixed buffer & fixed file registration state (0 malloc) */
+    bool                         buffers_registered;
+    int                          buffers_reg_errno;
+    bool                         files_registered;
+    int                          files_reg_errno;
+    uint32_t                     reg_files_count;
+    int                          reg_files[ZC_URING_MAX_REG_FILES];
 
 #if ZC_URING_HAVE_MMSG
     /* Zero-malloc fallback vectorized headers for sendmmsg/recvmmsg */
@@ -322,6 +343,23 @@ static inline int zc_uring_sys_enter(
     );
 }
 
+#if ZC_URING_HAVE_REGISTER
+static inline int zc_uring_sys_register(
+    int          ring_fd,
+    unsigned int opcode,
+    const void  *arg,
+    unsigned int nr_args
+) {
+    return (int)syscall(
+        SYS_io_uring_register,
+        (unsigned int)ring_fd,
+        opcode,
+        (const void *)arg,
+        nr_args
+    );
+}
+#endif
+
 static inline _Atomic uint32_t *zc_uring_atomic_u32_at(void *base, uint32_t byte_off) {
     return (_Atomic uint32_t *)(void *)((uint8_t *)base + byte_off);
 }
@@ -360,6 +398,16 @@ static inline bool zc_uring_offset_valid_u32(uint32_t off, size_t ring_sz) {
 }
 
 static inline void zc_uring_unmap_kernel_resources(ZcIoUring *u) {
+#if ZC_URING_HAVE_REGISTER
+    if (u->ring_fd >= 0) {
+        if (u->files_registered) {
+            (void)zc_uring_sys_register(u->ring_fd, IORING_UNREGISTER_FILES, NULL, 0u);
+        }
+        if (u->buffers_registered) {
+            (void)zc_uring_sys_register(u->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0u);
+        }
+    }
+#endif
     if (u->sqes != NULL && u->sqes != MAP_FAILED && u->sqes_sz > 0u) {
         (void)munmap(u->sqes, u->sqes_sz);
     }
@@ -373,21 +421,29 @@ static inline void zc_uring_unmap_kernel_resources(ZcIoUring *u) {
     if (u->ring_fd >= 0) {
         (void)close(u->ring_fd);
     }
-    u->ring_fd        = -1;
-    u->sq_ring        = NULL;
-    u->cq_ring        = NULL;
-    u->sqes           = NULL;
-    u->sq_ring_sz     = 0u;
-    u->cq_ring_sz     = 0u;
-    u->sqes_sz        = 0u;
-    u->sq_entries     = 0u;
-    u->cq_entries     = 0u;
-    u->sq_mask        = 0u;
-    u->cq_mask        = 0u;
-    u->features       = 0u;
-    u->using_io_uring = false;
-    u->sqpoll_active  = false;
-    u->single_mmap    = false;
+    u->ring_fd            = -1;
+    u->sq_ring            = NULL;
+    u->cq_ring            = NULL;
+    u->sqes               = NULL;
+    u->sq_ring_sz         = 0u;
+    u->cq_ring_sz         = 0u;
+    u->sqes_sz            = 0u;
+    u->sq_entries         = 0u;
+    u->cq_entries         = 0u;
+    u->sq_mask            = 0u;
+    u->cq_mask            = 0u;
+    u->features           = 0u;
+    u->using_io_uring     = false;
+    u->sqpoll_active      = false;
+    u->single_mmap        = false;
+    u->buffers_registered = false;
+    u->buffers_reg_errno  = 0;
+    u->files_registered   = false;
+    u->files_reg_errno    = 0;
+    u->reg_files_count    = 0u;
+    for (uint32_t i = 0u; i < ZC_URING_MAX_REG_FILES; ++i) {
+        u->reg_files[i] = -1;
+    }
 }
 
 #endif /* ZC_URING_COMPILE_NATIVE */
@@ -448,8 +504,16 @@ static inline ZcUringStatus zc_uring_init(ZcIoUring *u, uint32_t entries, bool t
     u->sq_off_array     = 0u;
     u->cq_off_head      = 0u;
     u->cq_off_tail      = 0u;
-    u->cq_off_overflow  = 0u;
-    u->cq_off_cqes      = 0u;
+    u->cq_off_overflow    = 0u;
+    u->cq_off_cqes        = 0u;
+    u->buffers_registered = false;
+    u->buffers_reg_errno  = 0;
+    u->files_registered   = false;
+    u->files_reg_errno    = 0;
+    u->reg_files_count    = 0u;
+    for (uint32_t i = 0u; i < ZC_URING_MAX_REG_FILES; ++i) {
+        u->reg_files[i] = -1;
+    }
 
 #if ZC_URING_COMPILE_NATIVE
     struct io_uring_params p;
@@ -489,8 +553,8 @@ static inline ZcUringStatus zc_uring_init(ZcIoUring *u, uint32_t entries, bool t
         if (fd < 0) {
             int err = errno;
             u->last_setup_errno = err;
-            if (err == ENOSYS || err == EPERM || err == EACCES) {
-                /* Graceful runtime fallback to sendmmsg/recvmmsg / POSIX. */
+            if (err == ENOSYS || err == EPERM || err == EACCES || err == ENOMEM) {
+                /* Graceful runtime fallback to sendmmsg/recvmmsg / POSIX (e.g. seccomp or RLIMIT_MEMLOCK). */
                 u->open           = true;
                 u->using_io_uring = false;
                 return ZC_URING_OK;
@@ -616,6 +680,31 @@ static inline ZcUringStatus zc_uring_init(ZcIoUring *u, uint32_t entries, bool t
     u->using_io_uring  = true;
     u->sqpoll_active   = sqpoll_enabled;
     u->open            = true;
+
+    /* Control Plane best-effort fixed-buffer registration (IORING_REGISTER_BUFFERS).
+     * Register `u->pkts` as ONE contiguous iovec (96 KiB = ~6-7 16 KiB pages instead
+     * of 64 per-slot iovecs) to avoid exhausting RLIMIT_MEMLOCK on 16 KiB ARM64 pages.
+     * Transparently falls back to unregistered buffers if ENOMEM / RLIMIT_MEMLOCK
+     * or kernel policy denies buffer pinning. */
+#if ZC_URING_HAVE_REGISTER
+    {
+        struct iovec reg_iov;
+        reg_iov.iov_base = (void *)u->pkts;
+        reg_iov.iov_len  = sizeof(u->pkts);
+        int rrc;
+        do {
+            rrc = zc_uring_sys_register(u->ring_fd, IORING_REGISTER_BUFFERS,
+                                        &reg_iov, 1u);
+        } while (rrc < 0 && errno == EINTR);
+        if (rrc == 0) {
+            u->buffers_registered = true;
+            u->buffers_reg_errno  = 0;
+        } else {
+            u->buffers_registered = false;
+            u->buffers_reg_errno  = errno;
+        }
+    }
+#endif
     return ZC_URING_OK;
 #else
     (void)try_sqpoll;
@@ -624,6 +713,191 @@ static inline ZcUringStatus zc_uring_init(ZcIoUring *u, uint32_t entries, bool t
     u->sqpoll_active  = false;
     return ZC_URING_OK;
 #endif
+}
+
+/**
+ * Control Plane: explicitly register `u->pkts[0..63]` with `IORING_REGISTER_BUFFERS`.
+ * Transparently falls back (`u->buffers_registered == false`, returns `ZC_URING_OK`)
+ * if running in fallback mode or if kernel/RLIMIT_MEMLOCK rejects registration.
+ */
+static inline ZcUringStatus zc_uring_register_buffers(ZcIoUring *u) {
+    if (u == NULL) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    if (!u->open) {
+        return ZC_URING_ERR_CLOSED;
+    }
+    if (u->in_flight != 0u || u->async_tx_inflight_mask != 0u) {
+        return ZC_URING_ERR_IN_FLIGHT;
+    }
+    if (u->buffers_registered) {
+        return ZC_URING_OK;
+    }
+#if ZC_URING_HAVE_REGISTER
+    if (!u->using_io_uring || u->ring_fd < 0) {
+        return ZC_URING_OK;
+    }
+    struct iovec reg_iov;
+    reg_iov.iov_base = (void *)u->pkts;
+    reg_iov.iov_len  = sizeof(u->pkts);
+    int rrc;
+    do {
+        rrc = zc_uring_sys_register(u->ring_fd, IORING_REGISTER_BUFFERS,
+                                    &reg_iov, 1u);
+    } while (rrc < 0 && errno == EINTR);
+    if (rrc == 0) {
+        u->buffers_registered = true;
+        u->buffers_reg_errno  = 0;
+    } else {
+        u->buffers_registered = false;
+        u->buffers_reg_errno  = errno;
+    }
+#endif
+    return ZC_URING_OK;
+}
+
+/** Control Plane: unregister fixed buffers if currently registered (refuses if in_flight != 0). */
+static inline ZcUringStatus zc_uring_unregister_buffers(ZcIoUring *u) {
+    if (u == NULL) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    if (!u->open) {
+        return ZC_URING_ERR_CLOSED;
+    }
+    if (u->in_flight != 0u || u->async_tx_inflight_mask != 0u) {
+        return ZC_URING_ERR_IN_FLIGHT;
+    }
+#if ZC_URING_HAVE_REGISTER
+    if (u->using_io_uring && u->ring_fd >= 0 && u->buffers_registered) {
+        int rrc;
+        do {
+            rrc = zc_uring_sys_register(u->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0u);
+        } while (rrc < 0 && errno == EINTR);
+        u->buffers_registered = false;
+        u->buffers_reg_errno  = (rrc == 0) ? 0 : errno;
+    }
+#endif
+    return ZC_URING_OK;
+}
+
+/**
+ * Control Plane: register up to `ZC_URING_MAX_REG_FILES` socket fds via
+ * `IORING_REGISTER_FILES` so hot-path TX/RX SQEs automatically use `IOSQE_FIXED_FILE`
+ * (zero per-packet kernel fd-table refcount overhead). Transparently falls back to
+ * unregistered fds (`u->files_registered == false`, returns `ZC_URING_OK`) if the
+ * kernel, RLIMIT_MEMLOCK, or fallback mode rejects registration.
+ */
+static inline ZcUringStatus zc_uring_register_files(
+    ZcIoUring *u,
+    const int *fds,
+    uint32_t   count
+) {
+    if (u == NULL || fds == NULL || count == 0u || count > ZC_URING_MAX_REG_FILES) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    if (!u->open) {
+        return ZC_URING_ERR_CLOSED;
+    }
+    if (u->in_flight != 0u || u->async_tx_inflight_mask != 0u) {
+        return ZC_URING_ERR_IN_FLIGHT;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (fds[i] < 0) {
+            return ZC_URING_ERR_INVALID_ARG;
+        }
+    }
+#if ZC_URING_HAVE_FIXED_FILES
+    if (!u->using_io_uring || u->ring_fd < 0) {
+        return ZC_URING_OK;
+    }
+    if (u->files_registered) {
+        (void)zc_uring_sys_register(u->ring_fd, IORING_UNREGISTER_FILES, NULL, 0u);
+        u->files_registered = false;
+        u->reg_files_count  = 0u;
+    }
+    int rrc;
+    do {
+        rrc = zc_uring_sys_register(u->ring_fd, IORING_REGISTER_FILES,
+                                    fds, (unsigned int)count);
+    } while (rrc < 0 && errno == EINTR);
+    if (rrc == 0) {
+        u->files_registered = true;
+        u->files_reg_errno  = 0;
+        u->reg_files_count  = count;
+        for (uint32_t i = 0u; i < count; ++i) {
+            u->reg_files[i] = fds[i];
+        }
+        for (uint32_t i = count; i < ZC_URING_MAX_REG_FILES; ++i) {
+            u->reg_files[i] = -1;
+        }
+    } else {
+        u->files_registered = false;
+        u->files_reg_errno  = errno;
+        u->reg_files_count  = 0u;
+        for (uint32_t i = 0u; i < ZC_URING_MAX_REG_FILES; ++i) {
+            u->reg_files[i] = -1;
+        }
+    }
+#else
+    (void)fds;
+    (void)count;
+#endif
+    return ZC_URING_OK;
+}
+
+/** Control Plane: unregister fixed files if currently registered (refuses if in_flight != 0). */
+static inline ZcUringStatus zc_uring_unregister_files(ZcIoUring *u) {
+    if (u == NULL) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    if (!u->open) {
+        return ZC_URING_ERR_CLOSED;
+    }
+    if (u->in_flight != 0u || u->async_tx_inflight_mask != 0u) {
+        return ZC_URING_ERR_IN_FLIGHT;
+    }
+#if ZC_URING_HAVE_FIXED_FILES
+    if (u->using_io_uring && u->ring_fd >= 0 && u->files_registered) {
+        int rrc;
+        do {
+            rrc = zc_uring_sys_register(u->ring_fd, IORING_UNREGISTER_FILES, NULL, 0u);
+        } while (rrc < 0 && errno == EINTR);
+        u->files_registered = false;
+        u->files_reg_errno  = (rrc == 0) ? 0 : errno;
+        u->reg_files_count  = 0u;
+        for (uint32_t i = 0u; i < ZC_URING_MAX_REG_FILES; ++i) {
+            u->reg_files[i] = -1;
+        }
+    }
+#endif
+    return ZC_URING_OK;
+}
+
+/** Data Plane (0 syscalls): resolve registered fixed-file table index for `sock_fd`, or -1. */
+static inline int zc_uring_find_registered_file(const ZcIoUring *u, int sock_fd) {
+    if (u == NULL || !u->files_registered || sock_fd < 0) {
+        return -1;
+    }
+    uint32_t n = u->reg_files_count;
+    if (n > ZC_URING_MAX_REG_FILES) {
+        n = ZC_URING_MAX_REG_FILES;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (u->reg_files[i] == sock_fd) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/** Query whether `IORING_REGISTER_BUFFERS` is active on `u`. */
+static inline bool zc_uring_buffers_registered(const ZcIoUring *u) {
+    return (u != NULL) && u->open && u->buffers_registered;
+}
+
+/** Query whether `IORING_REGISTER_FILES` is active on `u`. */
+static inline bool zc_uring_files_registered(const ZcIoUring *u) {
+    return (u != NULL) && u->open && u->files_registered;
 }
 
 /**
@@ -831,6 +1105,14 @@ static inline ZcUringStatus zc_uring_close(ZcIoUring *u) {
     u->open                    = false;
     u->using_io_uring          = false;
     u->sqpoll_active           = false;
+    u->buffers_registered      = false;
+    u->buffers_reg_errno       = 0;
+    u->files_registered        = false;
+    u->files_reg_errno         = 0;
+    u->reg_files_count         = 0u;
+    for (uint32_t i = 0u; i < ZC_URING_MAX_REG_FILES; ++i) {
+        u->reg_files[i] = -1;
+    }
     u->async_tx_inflight_mask  = 0u;
     u->async_tx_early_ok_mask  = 0u;
     u->async_tx_early_err_mask = 0u;
@@ -838,6 +1120,28 @@ static inline ZcUringStatus zc_uring_close(ZcIoUring *u) {
     u->sq_ring                 = NULL;
     u->cq_ring                 = NULL;
     u->sqes                    = NULL;
+    return ZC_URING_OK;
+}
+
+/** Control Plane convenience: initialize ring and best-effort register `fds[0..num_fds-1]`. */
+static inline ZcUringStatus zc_uring_init_with_files(
+    ZcIoUring *u,
+    uint32_t   entries,
+    bool       try_sqpoll,
+    const int *fds,
+    uint32_t   num_fds
+) {
+    ZcUringStatus st = zc_uring_init(u, entries, try_sqpoll);
+    if (st != ZC_URING_OK) {
+        return st;
+    }
+    if (fds != NULL && num_fds > 0u) {
+        st = zc_uring_register_files(u, fds, num_fds);
+        if (st != ZC_URING_OK) {
+            (void)zc_uring_close(u);
+            return st;
+        }
+    }
     return ZC_URING_OK;
 }
 
@@ -1067,6 +1371,7 @@ static inline ZcUringStatus zc_uring_submit_tx_batch(
             }
             uint32_t sq_tail_before = sq_tail;
 
+            int fixed_fd_idx = zc_uring_find_registered_file(u, sock_fd);
             for (uint32_t k = 0u; k < chunk; ++k) {
                 uint32_t slot   = staged_slots[offset + k];
                 uint32_t sq_idx = zc_uring_ring_index(sq_tail, u->sq_mask);
@@ -1074,7 +1379,17 @@ static inline ZcUringStatus zc_uring_submit_tx_batch(
                 struct io_uring_sqe sqe;
                 memset(&sqe, 0, sizeof(sqe));
                 sqe.opcode    = IORING_OP_SENDMSG;
+#if ZC_URING_HAVE_FIXED_FILES
+                if (fixed_fd_idx >= 0) {
+                    sqe.flags |= IOSQE_FIXED_FILE;
+                    sqe.fd     = fixed_fd_idx;
+                } else {
+                    sqe.fd     = sock_fd;
+                }
+#else
+                (void)fixed_fd_idx;
                 sqe.fd        = sock_fd;
+#endif
                 sqe.addr      = (__u64)(uintptr_t)&u->msgs[slot];
                 sqe.len       = 1u;
                 sqe.msg_flags = 0u;
@@ -1386,6 +1701,7 @@ static inline ZcUringStatus zc_uring_recv_batch(
             }
             uint32_t sq_tail_before = sq_tail;
 
+            int fixed_fd_idx = zc_uring_find_registered_file(u, sock_fd);
             for (uint32_t k = 0u; k < chunk; ++k) {
                 uint32_t slot   = chosen_slots[offset + k];
                 uint32_t sq_idx = zc_uring_ring_index(sq_tail, u->sq_mask);
@@ -1393,7 +1709,17 @@ static inline ZcUringStatus zc_uring_recv_batch(
                 struct io_uring_sqe sqe;
                 memset(&sqe, 0, sizeof(sqe));
                 sqe.opcode    = IORING_OP_RECVMSG;
+#if ZC_URING_HAVE_FIXED_FILES
+                if (fixed_fd_idx >= 0) {
+                    sqe.flags |= IOSQE_FIXED_FILE;
+                    sqe.fd     = fixed_fd_idx;
+                } else {
+                    sqe.fd     = sock_fd;
+                }
+#else
+                (void)fixed_fd_idx;
                 sqe.fd        = sock_fd;
+#endif
                 sqe.addr      = (__u64)(uintptr_t)&u->msgs[slot];
                 sqe.len       = 1u;
                 sqe.msg_flags = MSG_DONTWAIT;
@@ -1714,6 +2040,7 @@ static inline ZcUringStatus zc_uring_submit_tx_async(
     }
 
     uint32_t sq_tail_before = sq_tail;
+    int fixed_fd_idx = zc_uring_find_registered_file(u, sock_fd);
     for (uint32_t k = 0u; k < n_staged; ++k) {
         uint32_t slot   = staged_slots[k];
         uint32_t sq_idx = zc_uring_ring_index(sq_tail, u->sq_mask);
@@ -1729,7 +2056,17 @@ static inline ZcUringStatus zc_uring_submit_tx_async(
         struct io_uring_sqe sqe;
         memset(&sqe, 0, sizeof(sqe));
         sqe.opcode    = IORING_OP_SENDMSG;
+#if ZC_URING_HAVE_FIXED_FILES
+        if (fixed_fd_idx >= 0) {
+            sqe.flags |= IOSQE_FIXED_FILE;
+            sqe.fd     = fixed_fd_idx;
+        } else {
+            sqe.fd     = sock_fd;
+        }
+#else
+        (void)fixed_fd_idx;
         sqe.fd        = sock_fd;
+#endif
         sqe.addr      = (__u64)(uintptr_t)&u->msgs[slot];
         sqe.len       = 1u;
         sqe.msg_flags = 0u;

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     ConstDef,
@@ -37,6 +37,17 @@ class CImportResult:
     resolved_path: Path
     items: Tuple[TopItem, ...]
     const_values: Dict[str, int]
+    inline_fns: FrozenSet[str] = field(default_factory=frozenset)
+    param_qualifiers: Dict[str, Tuple[FrozenSet[str], ...]] = field(default_factory=dict)
+    field_qualifiers: Dict[Tuple[str, str], FrozenSet[str]] = field(default_factory=dict)
+
+
+_CIMPORT_META_BY_HEADER: Dict[str, CImportResult] = {}
+
+
+def lookup_cimport_metadata(include_name: str) -> Optional[CImportResult]:
+    """Return the most recent `CImportResult` (inline fns & restrict/volatile qualifiers) for `include_name`."""
+    return _CIMPORT_META_BY_HEADER.get(include_name)
 
 
 def find_cimport_header_with_root(
@@ -555,6 +566,10 @@ class _CHeaderParser:
         self.typedef_map: Dict[str, TypeExpr] = {}
         self.extern_fns: List[ExternFn] = []
         self.seen_fn_names: Set[str] = set()
+        self.inline_fns: Set[str] = set()
+        self.param_qualifiers: Dict[str, Tuple[FrozenSet[str], ...]] = {}
+        self.field_qualifiers: Dict[Tuple[str, str], FrozenSet[str]] = {}
+        self._pending_struct_field_quals: Dict[str, FrozenSet[str]] = {}
 
         cleaned = _strip_comments_and_join_continuations(source)
         cleaned = _strip_inactive_pp_blocks(cleaned)
@@ -746,6 +761,9 @@ class _CHeaderParser:
             resolved_path=self.resolved_path,
             items=tuple(items),
             const_values=dict(self.macro_ints),
+            inline_fns=frozenset(self.inline_fns),
+            param_qualifiers=dict(self.param_qualifiers),
+            field_qualifiers=dict(self.field_qualifiers),
         )
 
     def _looks_like_standalone_struct_def(self) -> bool:
@@ -818,6 +836,7 @@ class _CHeaderParser:
             return None
         self._adv()
         fields: List[Field] = []
+        self._pending_struct_field_quals = {}
         ok = True
         while not self._at_end() and self._peek_val() != "}":
             self._skip_attributes()
@@ -825,18 +844,28 @@ class _CHeaderParser:
                 if self._peek_val() == ";":
                     self._adv()
                 continue
-            base_ty = self._parse_c_base_type()
+            base_ty = self._parse_c_base_type_ext()
             if base_ty is None:
                 ok = False
                 self._skip_to_semi_or_block_end()
                 continue
-            base_t, base_is_const, base_is_char = base_ty
+            base_t, base_is_const, base_is_char, base_quals = base_ty
             # May have comma-separated declarators `uint32_t a, b;`
             while not self._at_end() and self._peek_val() not in (";", "}"):
                 ptr_depth = 0
-                while self._peek_val() in ("*", "const", "volatile", "restrict", "__restrict"):
-                    if self._adv()[1] == "*":
+                f_quals: Set[str] = set(base_quals)
+                if base_is_const:
+                    f_quals.add("const")
+                while self._peek_val() in ("*", "const", "volatile", "restrict", "__restrict", "__restrict__"):
+                    qtok = self._adv()[1]
+                    if qtok == "*":
                         ptr_depth += 1
+                    elif qtok == "volatile":
+                        f_quals.add("volatile")
+                    elif qtok in ("restrict", "__restrict", "__restrict__"):
+                        f_quals.add("restrict")
+                    elif qtok == "const":
+                        f_quals.add("const")
                 nt = self._peek()
                 if nt is None or nt[0] != "IDENT":
                     ok = False
@@ -869,6 +898,9 @@ class _CHeaderParser:
                     ok = False
                 else:
                     fields.append(Field(name=fname, type_expr=fty, span=self.span, is_pub=True))
+                    kept_fq = frozenset(q for q in f_quals if q in ("volatile", "restrict", "const"))
+                    if kept_fq:
+                        self._pending_struct_field_quals[fname] = kept_fq
                 if self._peek_val() == ",":
                     self._adv()
                 else:
@@ -892,6 +924,9 @@ class _CHeaderParser:
         if name not in self.struct_defs:
             self.struct_order.append(name)
         self.struct_defs[name] = sdef
+        for fname, fquals in self._pending_struct_field_quals.items():
+            self.field_qualifiers[(name, fname)] = fquals
+        self._pending_struct_field_quals = {}
         if tag:
             self.struct_tag_to_name[tag] = name
         # If previously forward-declared as opaque, promote to concrete struct
@@ -1044,15 +1079,32 @@ class _CHeaderParser:
 
     def _parse_c_base_type(self) -> Optional[Tuple[TypeExpr, bool, bool]]:
         """Parse a C base type (excluding trailing `*`). Return `(TypeExpr, is_const, is_char)`."""
+        res = self._parse_c_base_type_ext()
+        if res is None:
+            return None
+        return res[0], res[1], res[2]
+
+    def _parse_c_base_type_ext(self) -> Optional[Tuple[TypeExpr, bool, bool, FrozenSet[str]]]:
+        """Parse a C base type preserving qualifiers (`volatile`, `restrict`, `static`, `inline`)."""
         is_const = False
+        quals: Set[str] = set()
         while True:
             self._skip_attributes()
             v = self._peek_val()
             if v == "const":
                 is_const = True
+                quals.add("const")
                 self._adv()
             elif v in _C_STORAGE_AND_QUAL:
-                self._adv()
+                tok = self._adv()[1]
+                if tok == "volatile":
+                    quals.add("volatile")
+                elif tok in ("restrict", "__restrict", "__restrict__"):
+                    quals.add("restrict")
+                elif tok == "static":
+                    quals.add("static")
+                elif tok in ("inline", "__inline", "__inline__", "__forceinline"):
+                    quals.add("inline")
             else:
                 break
 
@@ -1068,8 +1120,12 @@ class _CHeaderParser:
             tag = self._adv()[1]
             # Consume trailing `const`/`volatile` (`struct Box const *b`)
             while self._peek_val() in ("const", "volatile"):
-                if self._adv()[1] == "const":
+                qt = self._adv()[1]
+                if qt == "const":
                     is_const = True
+                    quals.add("const")
+                elif qt == "volatile":
+                    quals.add("volatile")
             name = self.struct_tag_to_name.get(tag, tag)
             if (
                 name not in self.struct_defs
@@ -1081,30 +1137,37 @@ class _CHeaderParser:
                     self.opaque_structs[name] = (tag, False)
                 else:
                     return None
-            return NamedType(name=name, span=self.span), is_const, False
+            return NamedType(name=name, span=self.span), is_const, False, frozenset(quals)
 
         if v == "enum":
             self._adv()
             if self._peek() is not None and self._peek()[0] == "IDENT":
                 self._adv()
             while self._peek_val() in ("const", "volatile"):
-                if self._adv()[1] == "const":
+                qt = self._adv()[1]
+                if qt == "const":
                     is_const = True
-            return PrimType(name="i32", span=self.span), is_const, False
+                    quals.add("const")
+                elif qt == "volatile":
+                    quals.add("volatile")
+            return PrimType(name="i32", span=self.span), is_const, False, frozenset(quals)
 
         # Multi-word C integer specifiers (`unsigned long long`, `signed char`, etc.)
         if v in _C_INT_MOD_WORDS:
             words: List[str] = []
-            while self._peek_val() in _C_INT_MOD_WORDS or self._peek_val() == "const":
+            while self._peek_val() in _C_INT_MOD_WORDS or self._peek_val() in ("const", "volatile"):
                 w = self._adv()[1]
                 if w == "const":
                     is_const = True
+                    quals.add("const")
+                elif w == "volatile":
+                    quals.add("volatile")
                 else:
                     words.append(w)
             key = tuple(words)
             if key in _C_SCALAR_MAP:
                 is_char = key == ("char",)
-                return PrimType(name=_C_SCALAR_MAP[key], span=self.span), is_const, is_char
+                return PrimType(name=_C_SCALAR_MAP[key], span=self.span), is_const, is_char, frozenset(quals)
             return None
 
         # Single-word primitive or typedef/struct/opaque name
@@ -1112,17 +1175,21 @@ class _CHeaderParser:
         if t is None or t[0] != "IDENT":
             return None
         ident = self._adv()[1]
-        # Trailing `const` (`uint8_t const *`)
+        # Trailing `const`/`volatile` (`uint8_t const *`, `uint32_t volatile *`)
         while self._peek_val() in ("const", "volatile"):
-            if self._adv()[1] == "const":
+            qt = self._adv()[1]
+            if qt == "const":
                 is_const = True
+                quals.add("const")
+            elif qt == "volatile":
+                quals.add("volatile")
 
         if (ident,) in _C_SCALAR_MAP:
-            return PrimType(name=_C_SCALAR_MAP[(ident,)], span=self.span), is_const, False
+            return PrimType(name=_C_SCALAR_MAP[(ident,)], span=self.span), is_const, False, frozenset(quals)
         if ident in self.typedef_map:
-            return self.typedef_map[ident], is_const, False
+            return self.typedef_map[ident], is_const, False, frozenset(quals)
         if ident in self.struct_defs or ident in self.opaque_structs:
-            return NamedType(name=ident, span=self.span), is_const, False
+            return NamedType(name=ident, span=self.span), is_const, False, frozenset(quals)
         return None
 
     def _apply_pointers(
@@ -1150,13 +1217,13 @@ class _CHeaderParser:
         return cur
 
     def _parse_decl_or_fn(self) -> None:
-        base = self._parse_c_base_type()
+        base = self._parse_c_base_type_ext()
         if base is None:
             self._skip_to_semi_or_block_end()
             return
-        base_t, base_is_const, base_is_char = base
+        base_t, base_is_const, base_is_char, base_quals = base
         ptr_depth = 0
-        while self._peek_val() in ("*", "const", "volatile", "restrict", "__restrict"):
+        while self._peek_val() in ("*", "const", "volatile", "restrict", "__restrict", "__restrict__"):
             if self._adv()[1] == "*":
                 ptr_depth += 1
         nt = self._peek()
@@ -1170,11 +1237,13 @@ class _CHeaderParser:
             return
 
         ret_ty = self._apply_pointers(base_t, ptr_depth, base_is_const, base_is_char)
-        params = self._parse_fn_params()
+        params_res = self._parse_fn_params()
 
         # Trailing attributes before `;` or `{`
         self._skip_attributes()
+        has_inline_body = False
         if self._peek_val() == "{":
+            has_inline_body = True
             self._skip_balanced("{", "}")
         elif self._peek_val() == ";":
             self._adv()
@@ -1182,8 +1251,9 @@ class _CHeaderParser:
             self._skip_to_semi_or_block_end()
             return
 
-        if params is None or ret_ty is None:
+        if params_res is None or ret_ty is None:
             return
+        params, param_quals = params_res
         if fn_name in self.seen_fn_names:
             return
         # `void` return maps to None (unit) in ZC AST
@@ -1193,6 +1263,10 @@ class _CHeaderParser:
         else:
             final_ret = ret_ty
         self.seen_fn_names.add(fn_name)
+        if has_inline_body and ("inline" in base_quals or "static" in base_quals):
+            self.inline_fns.add(fn_name)
+        if any(q for q in param_quals):
+            self.param_qualifiers[fn_name] = param_quals
         self.extern_fns.append(
             ExternFn(
                 name=fn_name,
@@ -1202,19 +1276,20 @@ class _CHeaderParser:
             )
         )
 
-    def _parse_fn_params(self) -> Optional[Tuple[Param, ...]]:
+    def _parse_fn_params(self) -> Optional[Tuple[Tuple[Param, ...], Tuple[FrozenSet[str], ...]]]:
         if self._peek_val() != "(":
             return None
         self._adv()  # '('
         if self._peek_val() == ")":
             self._adv()
-            return ()
+            return (), ()
         if self._peek_val() == "void" and self._peek_val(1) == ")":
             self._adv()
             self._adv()
-            return ()
+            return (), ()
 
         params: List[Param] = []
+        param_quals: List[FrozenSet[str]] = []
         valid = True
         pidx = 0
         while not self._at_end() and self._peek_val() != ")":
@@ -1222,15 +1297,23 @@ class _CHeaderParser:
                 valid = False
                 self._adv()
                 break
-            p_base = self._parse_c_base_type()
+            p_base = self._parse_c_base_type_ext()
             if p_base is None:
                 valid = False
                 break
-            pb_ty, pb_const, pb_char = p_base
+            pb_ty, pb_const, pb_char, pb_quals = p_base
+            p_quals: Set[str] = {q for q in pb_quals if q in ("const", "volatile", "restrict")}
             ptr_depth = 0
-            while self._peek_val() in ("*", "const", "volatile", "restrict", "__restrict"):
-                if self._adv()[1] == "*":
+            while self._peek_val() in ("*", "const", "volatile", "restrict", "__restrict", "__restrict__"):
+                qt = self._adv()[1]
+                if qt == "*":
                     ptr_depth += 1
+                elif qt == "volatile":
+                    p_quals.add("volatile")
+                elif qt in ("restrict", "__restrict", "__restrict__"):
+                    p_quals.add("restrict")
+                elif qt == "const":
+                    p_quals.add("const")
             # Reject function-pointer parameters `void (*cb)(int)` gracefully
             if self._peek_val() == "(":
                 valid = False
@@ -1238,11 +1321,24 @@ class _CHeaderParser:
             pname = f"_arg{pidx}"
             if self._peek() is not None and self._peek()[0] == "IDENT":
                 pname = self._adv()[1]
-            # C array parameter decay: `const uint8_t buf[8]` -> `const *u8`
+            # C array parameter decay: `const uint8_t buf[8]` or `float a[restrict 8]` -> `const *u8`
             is_array_param = False
             while self._peek_val() == "[":
                 is_array_param = True
-                self._skip_balanced("[", "]")
+                self._adv()  # '['
+                arr_depth = 1
+                while not self._at_end() and arr_depth > 0:
+                    av = self._adv()[1]
+                    if av == "[":
+                        arr_depth += 1
+                    elif av == "]":
+                        arr_depth -= 1
+                    elif av in ("restrict", "__restrict", "__restrict__"):
+                        p_quals.add("restrict")
+                    elif av == "volatile":
+                        p_quals.add("volatile")
+                    elif av == "const":
+                        p_quals.add("const")
             if is_array_param:
                 ptr_depth += 1
             pty = self._apply_pointers(pb_ty, ptr_depth, pb_const, pb_char)
@@ -1258,6 +1354,7 @@ class _CHeaderParser:
                     span=self.span,
                 )
             )
+            param_quals.append(frozenset(p_quals))
             pidx += 1
             if self._peek_val() == ",":
                 self._adv()
@@ -1273,7 +1370,7 @@ class _CHeaderParser:
             elif v == ")":
                 depth -= 1
 
-        return tuple(params) if valid else None
+        return (tuple(params), tuple(param_quals)) if valid else None
 
 
 def _preprocess_c_header(
@@ -1376,12 +1473,15 @@ def parse_c_header(
         resolved_path=header_path.resolve(),
         span=span,
     )
-    return parser.parse()
+    res = parser.parse()
+    _CIMPORT_META_BY_HEADER[include_name] = res
+    return res
 
 
 __all__ = [
     "CImportResult",
     "find_cimport_header",
     "find_cimport_header_with_root",
+    "lookup_cimport_metadata",
     "parse_c_header",
 ]

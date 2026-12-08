@@ -2702,18 +2702,18 @@ fn main() -> i32 {
         f"guarded par for should pass AARA: {an_ok_par_aara.diagnostics}"
     )
 
-    # 4. Negative Monoid `E5102` test on floating-point `par reduce(+)`
+    # 4. Negative Monoid `E5102` test on non-canonical floating-point `par reduce(*)`
     bad_float_reduce = (
         "fn bad_f64() -> f64 {\n"
         "    vals := [1.0f64; 64]\n"
-        "    par reduce(+) i in 0..64 {\n"
+        "    par reduce(*) i in 0..64 {\n"
         "        vals[i]\n"
         "    }\n"
         "}\n"
     )
     an_f64 = analyze_document("file:///tmp/bad_f64.zc", bad_float_reduce)
     e5102 = [d for d in an_f64.diagnostics if d.code == "E5102"]
-    assert len(e5102) >= 1, f"expected E5102 on f64 par reduce(+), got {an_f64.diagnostics}"
+    assert len(e5102) >= 1, f"expected E5102 on f64 par reduce(*), got {an_f64.diagnostics}"
     assert "f64" in e5102[0].message and "non-associative" in e5102[0].message, (
         f"unexpected E5102 message: {e5102[0].message}"
     )

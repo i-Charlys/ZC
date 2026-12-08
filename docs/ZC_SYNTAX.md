@@ -12,11 +12,25 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
 - **CLI Compiler:** `zc` (legacy alias `zclang` preserved for compatibility)
 - **Zero Heap Guarantee:** `0` calls to `malloc` / `calloc` / `realloc` / `free` in the runtime and emitted C11.
 
-## 2. Declarations, Constants & Punctuation
+## 2. Declarations, Constants, Definite Assignment & `uninit`
 - **Variable declaration (mutable, type inferred or explicit):**
   ```zc
   x := 0
   seq: u32 := 1
+  ```
+- **Definite assignment (uninitialized until assigned on all paths):**
+  ```zc
+  val: i32
+  if cond {
+      val = 10
+  } else {
+      val = 20
+  }
+  use(val) // statically proven initialized; reading before init is E2015
+  ```
+- **Explicit uninitialized opt-out (`uninit` — zero `memset` for DMA/I/O buffers):**
+  ```zc
+  buf: u8[4096] := uninit // requires explicit type; emits bare `uint8_t buf[4096];`
   ```
 - **Reassignment:** `x = 1`
 - **Compile-time / immutable constant:**
@@ -64,9 +78,22 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
       _ => return Err(-74)
   }
   ```
-- **Unambiguous loop control:**
+- **Unambiguous loop control & inclusive ranges (`..` and `..=`):**
+  - `for i in 0..n { ... }` (half-open `[0, n)`) and `for i in 0..=255 { ... }` (closed `[0, 255]`, overflow-safe even at `u8`/`u64` max!).
   - `stop` (exits the loop; replaces `break`) and `next` (skips to next iteration; replaces `continue`).
   - Labeled loops for structured multi-level exits without spaghetti `goto`: `outer: for ... { stop outer }`.
+- **Explicit block return (`=> val`) & labeled block early return (`=> :lbl val`):**
+  ```zc
+  found := search: {
+      for i in 0..n {
+          if arr[i] == target {
+              => :search i
+          }
+      }
+      => -1
+  }
+  ```
+  - Implicit tail expressions (`{ a := 1; a + 2 }`) remain supported alongside explicit `=> expr` and unit `=> :lbl`.
 
 ## 5. Operators, Precedence & Numeric Safety
 - **Word boolean operators:** `and`, `or`, `not`.
@@ -95,12 +122,52 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
 | Raw pointer (FFI / `raw {}`) | `*u8`, `const *u8`, `*void` | Raw C pointer (`uint8_t *`), dereferenceable inside `raw { ... }` |
 | Generics (monomorphized) | `fn copy[const N: usize](...)` | Zero-cost static specialization (zero `::<T>` turbofish) |
 
-## 8. Three Explicit `struct` Layouts (Zero Wasted Padding)
-1. **`struct S { ... }` (default — L1 cache optimal):** Compiler automatically reorders fields by descending alignment to minimize padding.
-2. **`packed struct H { ... }` (network / bitfields):** Zero padding, exact bit-packed layout supporting `u1`..`u64` fields via portable shift/mask + `memcpy` (zero alignment UB).
-3. **`extern struct C { ... }` (C-ABI FFI):** Exact C declaration order and ABI layout for direct `.h` interop.
+## 8. Structs, Typed `enum`, Bitflags (`flags`) & Fixed Array Initializers
+- **Three explicit `struct` layouts (zero wasted padding):**
+  1. **`struct S { ... }` (default — L1 cache optimal):** Compiler automatically reorders fields by descending alignment to minimize padding.
+  2. **`packed struct H { ... }` (network / bitfields):** Zero padding, exact bit-packed layout supporting `u1`..`u64` fields via portable shift/mask + `memcpy` (zero alignment UB).
+  3. **`extern struct C { ... }` (C-ABI FFI):** Exact C declaration order and ABI layout for direct `.h` interop.
+- **Typed `enum` with explicit underlying integer representation & optional newline commas:**
+  ```zc
+  pub enum Status: u8 {
+      Ok = 0
+      Busy = 1
+      Err = 255
+  }
+  ```
+  Compiles to exact `uint8_t` ABI (`sizeof(Status) == 1`) with compile-time discriminant range checks.
+- **Bitflags (`flags`, contextual top-level declaration):**
+  ```zc
+  pub flags Perms: u8 {
+      Read                    // auto 1 << 0
+      Write                   // auto 1 << 1
+      Exec                    // auto 1 << 2
+      None = 0                // explicit value (does NOT advance auto-bit)
+      RW   = Read | Write     // composite mask expression
+      All  = 0x07             // user-defined hex/int pattern
+  }
+  ```
+  Defaults to `u32` if `: uN` is omitted; supports `|`, `&`, `^`, `~`, `.has(f)`, `.any(m)`, `.bits()`, `Perms.from_bits(x)`, and `u8(p)`. (`flags` remains usable as a normal variable/field identifier.)
+- **Ergonomic fixed-size array initializers (`T[N]`):**
+  ```zc
+  zeros: u8[64]  := [..0]                   // or [0; ..] — length inferred from type
+  hdr:   u8[16]  := [0x5A, 0x43, ..0]       // prefix + default fill
+  lut:   u8[256] := [0..4 = 0xFF, 4..=7 = 0xAA, 10 = 1, ..0]  // range & indexed fills
+  ```
 
 ## 9. `comptime`, `cimport` & Zero-Overhead C/Zig Interop
 - **`comptime if`:** Type-checked conditional compilation (`comptime if target.os == "windows" { ... }`) and compile-time constants replacing C `#ifdef`/`#define`.
 - **`cimport "header.h"`:** Automatically reads C/Zig-exported `.h` prototypes, structs, enums, and `#define` constants with 0 ns FFI overhead (and full `-flto` cross-language inlining).
 - **First-party network stdlib:** `std/net` (raw OS UDP sockets) + `std/zcrudp` (wired directly to `zcrudp` zero-malloc C headers, ready for a 1-to-1 pure `.zc` implementation later).
+
+## 10. AI-First Diagnostics & Tooling CLI
+- **Diagnostic output formats (`--diag=human|ai|json|sarif`):**
+  - `--diag=human` (default): Concise multi-span source diagnostics with cross-file `:::` related spans and verified quick-fix previews.
+  - `--diag=ai`: Token-dense, zero-ANSI JSON (`{exit_code, diagnostics: [{code, severity, kind, root, loc, src, message, related, facts, fixes}]}`) with zero-roundtrip receiver/callee context and speculatively verified edits (`verified: true`).
+  - `--diag=sarif`: SARIF 2.1.0 output for CI/IDE code-scanning integration.
+- **Built-in error reference (`zc explain`):**
+  - `zc explain E2012` / `zc explain E2015` / `zc explain E5101` — prints cause, minimal bad/good examples, and fix guidance (`--diag=ai` emits JSON).
+  - `zc explain --list` — lists all documented diagnostic codes.
+- **Automated verified fixes (`zc fix`):**
+  - `zc fix file.zc --dry-run` — previews speculatively verified edits without writing.
+  - `zc fix file.zc` — applies verified fixes in-place.

@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
-from zclang.errors import SourceSpan, ZcError
+from zclang.errors import DiagnosticFix, SourceSpan, TextEdit, ZcError
 from zclang.lexer import Token, TokenKind, tokenize
 
 
@@ -119,7 +119,7 @@ def _find_matching_angle(
                     commas,
                 )
             angle_depth -= 2
-        elif k in (TokenKind.SEMI, TokenKind.LBRACE, TokenKind.RBRACE) and bracket_d == 0 and paren_d == 0:
+        elif k in (TokenKind.SEMI, TokenKind.LBRACE, TokenKind.RBRACE) and bracket_depth == 0 and paren_depth == 0:
             return None
         idx += 1
     return None
@@ -387,7 +387,7 @@ def find_legacy_syntax(src: str, filename: str = "<input>") -> List[StrictFix]:
                 if (
                     i >= 2
                     and tokens[i - 1].kind == TokenKind.COLON
-                    and tokens[i - 2].kind == TokenKind.IDENT
+                    and tokens[i - 2].kind in (TokenKind.IDENT, TokenKind.KW_FLAGS)
                     and (i < 3 or tokens[i - 3].kind in (TokenKind.LPAREN, TokenKind.COMMA))
                 ):
                     pname_tok = tokens[i - 2]
@@ -582,6 +582,25 @@ def find_legacy_syntax(src: str, filename: str = "<input>") -> List[StrictFix]:
             i += 1
             continue
 
+        # 11. `flags enum` -> canonical `flags`
+        if kind == TokenKind.KW_FLAGS and i + 1 < n and tokens[i + 1].kind == TokenKind.KW_ENUM:
+            enum_tok = tokens[i + 1]
+            fixes.append(
+                StrictFix(
+                    code="E4002",
+                    message="non-canonical `flags enum`; ZC uses `flags Name[: uN] { ... }` directly",
+                    hint="replace `flags enum` with `flags`",
+                    line=tok.span.start_line,
+                    col=tok.span.start_col,
+                    end_line=enum_tok.span.end_line,
+                    end_col=enum_tok.span.end_col,
+                    replacement="flags",
+                    title="Replace `flags enum` with `flags`",
+                )
+            )
+            i += 2
+            continue
+
         i += 1
 
     return fixes
@@ -599,12 +618,23 @@ def check_strict_syntax(src: str, filename: str = "<input>") -> List[ZcError]:
             end_line=fix.end_line,
             end_col=fix.end_col,
         )
+        diag_fixes: Tuple[DiagnosticFix, ...] = ()
+        if fix.replacement is not None:
+            diag_fixes = (
+                DiagnosticFix(
+                    title=fix.title,
+                    edits=(TextEdit.from_span(span, fix.replacement),),
+                    confidence="exact",
+                ),
+            )
         errors.append(
             ZcError.single(
                 code="E4002",
                 message=fix.message,
                 span=span,
                 hint=fix.hint,
+                kind="legacy_syntax",
+                fixes=diag_fixes,
             )
         )
     return errors

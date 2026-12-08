@@ -12,11 +12,14 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
+    ArrayFillExpr,
+    ArrayInitEntry,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
     BinExpr,
     Block,
+    BlockYieldStmt,
     BreakStmt,
     CallExpr,
     CastExpr,
@@ -39,6 +42,7 @@ from zclang.ast import (
     Field,
     FieldExpr,
     FixedArrayType,
+    FlagsDef,
     FnDef,
     FnType,
     ForStmt,
@@ -66,6 +70,8 @@ from zclang.ast import (
     PrimType,
     Program,
     PtrType,
+    RangeExpr,
+    RangePat,
     RawBlockExpr,
     RegionExpr,
     ResultType,
@@ -86,6 +92,7 @@ from zclang.ast import (
     TupleType,
     TypeExpr,
     UnaryExpr,
+    UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
     VarArrayType,
@@ -111,11 +118,13 @@ from zclang.typesys import (
     ChanTy,
     EnumTy,
     FixedArrayTy,
+    FlagsTy,
     FnTy,
     OpaqueTy,
     OptionTy,
     PrimTy,
     PtrTy,
+    RangeTy,
     ResultTy,
     SliceTy,
     StructTy,
@@ -136,9 +145,9 @@ MAX_MONO_INSTANCES_PER_TEMPLATE = 64
 
 def _type_node_count(ty: Type, limit: int = MAX_MONO_TYPE_NODES + 1) -> int:
     """Count structural AST nodes in `ty` (short-circuiting at `limit`) to catch exponential tuple/nested growth."""
-    if isinstance(ty, (PrimTy, StructTy, EnumTy, OpaqueTy)):
+    if isinstance(ty, (PrimTy, StructTy, EnumTy, FlagsTy, OpaqueTy)):
         return 1
-    if isinstance(ty, (FixedArrayTy, VarArrayTy, SliceTy, ChanTy, OptionTy, PtrTy)):
+    if isinstance(ty, (FixedArrayTy, VarArrayTy, SliceTy, ChanTy, OptionTy, PtrTy, RangeTy)):
         return 1 + _type_node_count(ty.elem, limit - 1)
     if isinstance(ty, ResultTy):
         c1 = 1 + _type_node_count(ty.ok, limit - 1)
@@ -171,6 +180,8 @@ def _mangle_type_key(ty: Type) -> str:
         return f"S_{ty.name}"
     if isinstance(ty, EnumTy):
         return f"E_{ty.name}"
+    if isinstance(ty, FlagsTy):
+        return f"F_{ty.name}"
     if isinstance(ty, OpaqueTy):
         return f"O_{ty.name}"
     if isinstance(ty, FixedArrayTy):
@@ -199,7 +210,7 @@ def _mangle_type_key(ty: Type) -> str:
 def _type_to_ast(ty: Type, span: SourceSpan) -> TypeExpr:
     if isinstance(ty, PrimTy):
         return PrimType(name=ty.name, span=span)
-    if isinstance(ty, (StructTy, EnumTy, OpaqueTy)):
+    if isinstance(ty, (StructTy, EnumTy, FlagsTy, OpaqueTy)):
         return NamedType(name=ty.name, span=span)
     if isinstance(ty, FixedArrayTy):
         return FixedArrayType(elem=_type_to_ast(ty.elem, span), size=ty.size, span=span)
@@ -415,6 +426,11 @@ def _clone_pattern(pat: Pattern) -> Tuple[Pattern, Set[str]]:
             ),
             set(),
         )
+    if isinstance(pat, RangePat):
+        cs, _ = _clone_pattern(pat.start)
+        ce, _ = _clone_pattern(pat.end)
+        assert isinstance(cs, LitPat) and isinstance(ce, LitPat)
+        return RangePat(start=cs, end=ce, span=pat.span, inclusive=pat.inclusive), set()
     if isinstance(pat, VarPat):
         return VarPat(name=pat.name, span=pat.span), {pat.name}
     if isinstance(pat, TuplePat):
@@ -598,6 +614,7 @@ def _subst_expr(
             end=new_e,
             body=_subst_block(expr.body, type_subst, const_subst, self_target, r_shadow),
             span=expr.span,
+            inclusive=expr.inclusive,
         )
     if isinstance(expr, ClosureExpr):
         new_params: List[ClosureParam] = []
@@ -679,6 +696,7 @@ def _subst_expr(
             end=_subst_expr(expr.end, type_subst, const_subst, self_target, shadowed),
             is_mut=expr.is_mut,
             span=expr.span,
+            inclusive=expr.inclusive,
         )
     if isinstance(expr, FieldExpr):
         return FieldExpr(
@@ -736,6 +754,42 @@ def _subst_expr(
             ),
             span=expr.span,
         )
+    if isinstance(expr, ArrayFillExpr):
+        return ArrayFillExpr(
+            prefix=tuple(
+                _subst_expr(e, type_subst, const_subst, self_target, shadowed)
+                for e in expr.prefix
+            ),
+            entries=tuple(
+                ArrayInitEntry(
+                    start=_subst_expr(ent.start, type_subst, const_subst, self_target, shadowed),
+                    end=(
+                        _subst_expr(ent.end, type_subst, const_subst, self_target, shadowed)
+                        if ent.end is not None
+                        else None
+                    ),
+                    inclusive=ent.inclusive,
+                    value=_subst_expr(ent.value, type_subst, const_subst, self_target, shadowed),
+                    span=ent.span,
+                )
+                for ent in expr.entries
+            ),
+            fill=(
+                _subst_expr(expr.fill, type_subst, const_subst, self_target, shadowed)
+                if expr.fill is not None
+                else None
+            ),
+            span=expr.span,
+        )
+    if isinstance(expr, RangeExpr):
+        return RangeExpr(
+            start=_subst_expr(expr.start, type_subst, const_subst, self_target, shadowed),
+            end=_subst_expr(expr.end, type_subst, const_subst, self_target, shadowed),
+            span=expr.span,
+            inclusive=expr.inclusive,
+        )
+    if isinstance(expr, UninitExpr):
+        return UninitExpr(span=expr.span)
     if isinstance(expr, ChanNewExpr):
         return ChanNewExpr(
             elem_type=_subst_type_expr(
@@ -770,7 +824,11 @@ def _subst_stmt(
     shadowed: Set[str],
 ) -> Stmt:
     if isinstance(stmt, LetStmt):
-        new_init = _subst_expr(stmt.init, type_subst, const_subst, self_target, shadowed)
+        new_init = (
+            _subst_expr(stmt.init, type_subst, const_subst, self_target, shadowed)
+            if stmt.init is not None
+            else None
+        )
         new_ty = (
             _subst_type_expr(stmt.type_expr, type_subst, const_subst, self_target)
             if stmt.type_expr is not None
@@ -785,6 +843,17 @@ def _subst_stmt(
             init=new_init,
             span=stmt.span,
             is_const=stmt.is_const,
+            is_uninit=stmt.is_uninit,
+        )
+    if isinstance(stmt, BlockYieldStmt):
+        return BlockYieldStmt(
+            value=(
+                _subst_expr(stmt.value, type_subst, const_subst, self_target, shadowed)
+                if stmt.value is not None
+                else None
+            ),
+            span=stmt.span,
+            label=stmt.label,
         )
     if isinstance(stmt, AssignStmt):
         new_tgt = _subst_expr(stmt.target, type_subst, const_subst, self_target, shadowed)
@@ -829,6 +898,7 @@ def _subst_stmt(
             body=_subst_block(stmt.body, type_subst, const_subst, self_target, f_shadow),
             span=stmt.span,
             label=stmt.label,
+            inclusive=stmt.inclusive,
         )
     if isinstance(stmt, ParForStmt):
         new_s = _subst_expr(stmt.start, type_subst, const_subst, self_target, shadowed)
@@ -840,6 +910,7 @@ def _subst_stmt(
             end=new_e,
             body=_subst_block(stmt.body, type_subst, const_subst, self_target, f_shadow),
             span=stmt.span,
+            inclusive=stmt.inclusive,
         )
     if isinstance(stmt, ReturnStmt):
         return ReturnStmt(
@@ -879,7 +950,7 @@ def _subst_block(
         if block.tail_expr is not None
         else None
     )
-    return Block(stmts=new_stmts, tail_expr=new_tail, span=block.span)
+    return Block(stmts=new_stmts, tail_expr=new_tail, span=block.span, label=block.label)
 
 
 def _subst_fndef(
@@ -1037,6 +1108,7 @@ class _Monomorphizer:
     def __init__(self, prog: Program) -> None:
         self.prog = prog
         self.enums: Dict[str, EnumDef] = {}
+        self.flags: Dict[str, FlagsDef] = {}
         self.structs: Dict[str, StructDef] = {}
         self.generic_structs: Dict[str, StructDef] = {}
         self.contracts: Dict[str, ContractDecl] = {}
@@ -1283,6 +1355,7 @@ class _Monomorphizer:
                                 self.enums,
                                 self.structs,
                                 opaques=self.opaques,
+                                flags=self.flags,
                                 allow_void=False,
                             )
                         except ZcError as exc:
@@ -1307,6 +1380,7 @@ class _Monomorphizer:
                                 self.enums,
                                 self.structs,
                                 opaques=self.opaques,
+                                flags=self.flags,
                                 allow_void=True,
                             )
                         except ZcError as exc:
@@ -1470,6 +1544,7 @@ class _Monomorphizer:
                     self.enums,
                     self.structs,
                     opaques=self.opaques,
+                    flags=self.flags,
                     allow_void=False,
                 )
                 type_map[gp.name] = resolved
@@ -1632,6 +1707,7 @@ class _Monomorphizer:
                 self.enums,
                 self.structs,
                 opaques=self.opaques,
+                flags=self.flags,
                 allow_void=allow_void,
             )
         except ZcError:
@@ -1656,6 +1732,8 @@ class _Monomorphizer:
             elif isinstance(item, StructDef) and (item.is_pub or any(f.is_pub for f in item.fields)):
                 self._strict_pub_modules.add(item.span.file)
             elif isinstance(item, EnumDef) and item.is_pub:
+                self._strict_pub_modules.add(item.span.file)
+            elif isinstance(item, FlagsDef) and item.is_pub:
                 self._strict_pub_modules.add(item.span.file)
             elif isinstance(item, ContractDecl) and item.is_pub:
                 self._strict_pub_modules.add(item.span.file)
@@ -1740,6 +1818,8 @@ class _Monomorphizer:
                 self.contracts[item.name] = item
             elif isinstance(item, EnumDef):
                 self.enums[item.name] = item
+            elif isinstance(item, FlagsDef):
+                self.flags[item.name] = item
             elif isinstance(item, StructDef):
                 self._used_struct_names.add(item.name)
                 if item.generic_params:
@@ -2116,7 +2196,7 @@ class _Monomorphizer:
                 block.tail_expr, env, fn_ret, expected=expected
             )
         env.pop()
-        return Block(stmts=tuple(new_stmts), tail_expr=new_tail, span=block.span), tail_ty
+        return Block(stmts=tuple(new_stmts), tail_expr=new_tail, span=block.span, label=block.label), tail_ty
 
     def _rewrite_stmt(
         self, stmt: Stmt, env: List[Dict[str, Type]], fn_ret: Type
@@ -2128,9 +2208,13 @@ class _Monomorphizer:
                 else None
             )
             ann_ty = self._resolve_te(te) if te is not None else None
-            new_init, init_ty = self._rewrite_expr(
-                stmt.init, env, fn_ret, expected=ann_ty
-            )
+            if stmt.init is None:
+                new_init: Optional[Expr] = None
+                init_ty: Type = UNKNOWN_TY
+            else:
+                new_init, init_ty = self._rewrite_expr(
+                    stmt.init, env, fn_ret, expected=ann_ty
+                )
             eff_ty = ann_ty if (ann_ty is not None and ann_ty != UNKNOWN_TY) else init_ty
             self._bind_let_env(stmt.bind, eff_ty, env)
             return LetStmt(
@@ -2140,7 +2224,15 @@ class _Monomorphizer:
                 init=new_init,
                 span=stmt.span,
                 is_const=stmt.is_const,
+                is_uninit=stmt.is_uninit,
             )
+        if isinstance(stmt, BlockYieldStmt):
+            new_yv = (
+                self._rewrite_expr(stmt.value, env, fn_ret)[0]
+                if stmt.value is not None
+                else None
+            )
+            return BlockYieldStmt(value=new_yv, span=stmt.span, label=stmt.label)
         if isinstance(stmt, AssignStmt):
             new_tgt, tgt_ty = self._rewrite_expr(stmt.target, env, fn_ret)
             exp_rhs = tgt_ty if (tgt_ty != UNKNOWN_TY and stmt.op not in ("<<", ">>")) else None
@@ -2198,6 +2290,7 @@ class _Monomorphizer:
                 body=new_b,
                 span=stmt.span,
                 label=stmt.label,
+                inclusive=stmt.inclusive,
             )
         if isinstance(stmt, ParForStmt):
             new_s, s_ty = self._rewrite_expr(stmt.start, env, fn_ret)
@@ -2214,6 +2307,7 @@ class _Monomorphizer:
                 end=new_e,
                 body=new_b,
                 span=stmt.span,
+                inclusive=stmt.inclusive,
             )
         if isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
@@ -2483,6 +2577,7 @@ class _Monomorphizer:
                     end=new_e,
                     body=new_b,
                     span=expr.span,
+                    inclusive=expr.inclusive,
                 ),
                 b_ty,
             )
@@ -2587,16 +2682,24 @@ class _Monomorphizer:
             return TupleIndexExpr(target=nt, index=expr.index, span=expr.span), et
 
         if isinstance(expr, FieldExpr):
-            # Dot-qualified 0-ary enum variant `Enum.Variant`
+            # Dot-qualified 0-ary enum variant `Enum.Variant` or flags member `Flags.Member`
             if (
                 isinstance(expr.target, IdentExpr)
                 and self._lookup_env(env, expr.target.name) is None
-                and expr.target.name in self.enums
             ):
-                return (
-                    PathExpr(qualifier=expr.target.name, member=expr.field, span=expr.span),
-                    EnumTy(expr.target.name),
-                )
+                if expr.target.name in self.enums:
+                    return (
+                        PathExpr(qualifier=expr.target.name, member=expr.field, span=expr.span),
+                        EnumTy(expr.target.name),
+                    )
+                if expr.target.name in self.flags:
+                    fdef = self.flags[expr.target.name]
+                    u_ty = (
+                        PrimTy(fdef.underlying_type.name)
+                        if isinstance(fdef.underlying_type, PrimType)
+                        else U32_TY
+                    )
+                    return expr, FlagsTy(expr.target.name, u_ty)
             nt, tt = self._rewrite_expr(expr.target, env, fn_ret)
             ft = UNKNOWN_TY
             if isinstance(tt, StructTy) and tt.name in self.struct_fields:
@@ -2619,7 +2722,14 @@ class _Monomorphizer:
                 else UNKNOWN_TY
             )
             return (
-                SubSliceExpr(target=nt, start=ns, end=ne, is_mut=expr.is_mut, span=expr.span),
+                SubSliceExpr(
+                    target=nt,
+                    start=ns,
+                    end=ne,
+                    is_mut=expr.is_mut,
+                    span=expr.span,
+                    inclusive=expr.inclusive,
+                ),
                 rt,
             )
 
@@ -2655,6 +2765,53 @@ class _Monomorphizer:
                 eff_el = el_tys[0]
             rt = FixedArrayTy(eff_el, len(new_els)) if eff_el != UNKNOWN_TY else UNKNOWN_TY
             return ArrayLitExpr(elems=tuple(new_els), span=expr.span), rt
+
+        if isinstance(expr, ArrayFillExpr):
+            exp_el = expected.elem if isinstance(expected, FixedArrayTy) else None
+            new_prefix = tuple(
+                self._rewrite_expr(el, env, fn_ret, expected=exp_el)[0]
+                for el in expr.prefix
+            )
+            new_entries = tuple(
+                ArrayInitEntry(
+                    start=self._rewrite_expr(ent.start, env, fn_ret)[0],
+                    end=(
+                        self._rewrite_expr(ent.end, env, fn_ret)[0]
+                        if ent.end is not None
+                        else None
+                    ),
+                    inclusive=ent.inclusive,
+                    value=self._rewrite_expr(ent.value, env, fn_ret, expected=exp_el)[0],
+                    span=ent.span,
+                )
+                for ent in expr.entries
+            )
+            new_fill = (
+                self._rewrite_expr(expr.fill, env, fn_ret, expected=exp_el)[0]
+                if expr.fill is not None
+                else None
+            )
+            return (
+                ArrayFillExpr(
+                    prefix=new_prefix,
+                    entries=new_entries,
+                    fill=new_fill,
+                    span=expr.span,
+                ),
+                expected if isinstance(expected, FixedArrayTy) else UNKNOWN_TY,
+            )
+
+        if isinstance(expr, RangeExpr):
+            ns, st = self._rewrite_expr(expr.start, env, fn_ret)
+            ne, et = self._rewrite_expr(expr.end, env, fn_ret)
+            el_t = st if st != UNKNOWN_TY else et
+            return (
+                RangeExpr(start=ns, end=ne, span=expr.span, inclusive=expr.inclusive),
+                RangeTy(el_t, inclusive=expr.inclusive) if el_t != UNKNOWN_TY else UNKNOWN_TY,
+            )
+
+        if isinstance(expr, UninitExpr):
+            return expr, (expected if expected is not None else UNKNOWN_TY)
 
         if isinstance(expr, VarArrayNewExpr):
             nc, _ = self._rewrite_expr(expr.cap, env, fn_ret)
@@ -2802,8 +2959,33 @@ class _Monomorphizer:
                 rty,
             )
 
-        # 2. Method call `recv.method(args...)`, dot-qualified `Enum.Variant(...)`, or UFCS `x.f(args...)`
+        # 2. Method call `recv.method(args...)`, dot-qualified `Enum.Variant(...)`, `Flags.from_bits(...)`, or UFCS `x.f(args...)`
         if isinstance(callee, FieldExpr):
+            # 2a-0. Associated flags call `Flags.from_bits(x)`
+            if (
+                isinstance(callee.target, IdentExpr)
+                and self._lookup_env(env, callee.target.name) is None
+                and callee.target.name in self.flags
+            ):
+                fdef = self.flags[callee.target.name]
+                u_ty = (
+                    PrimTy(fdef.underlying_type.name)
+                    if isinstance(fdef.underlying_type, PrimType)
+                    else U32_TY
+                )
+                new_args = [
+                    self._rewrite_expr(a, env, fn_ret, expected=u_ty if callee.field == "from_bits" else None)[0]
+                    for a in expr.args
+                ]
+                return (
+                    CallExpr(
+                        callee=callee,
+                        args=tuple(new_args),
+                        span=expr.span,
+                        turbofish_args=expr.turbofish_args,
+                    ),
+                    FlagsTy(callee.target.name, u_ty),
+                )
             # 2a. Dot-qualified enum variant or associated function `Type.member(...)`
             if (
                 isinstance(callee.target, IdentExpr)
@@ -2893,6 +3075,20 @@ class _Monomorphizer:
                         ),
                         self.fn_ret_types.get(spec_name, UNKNOWN_TY),
                     )
+            # Built-in `.has(f)` / `.any(m)` / `.bits()` on `flags`
+            if isinstance(recv_ty, FlagsTy) and callee.field in ("has", "any", "bits"):
+                new_args = [
+                    self._rewrite_expr(
+                        a, env, fn_ret, expected=(recv_ty if callee.field in ("has", "any") else None)
+                    )[0]
+                    for a in expr.args
+                ]
+                new_callee = FieldExpr(target=new_recv, field=callee.field, span=callee.span)
+                ret_fl = recv_ty.underlying if callee.field == "bits" else BOOL_TY
+                return (
+                    CallExpr(callee=new_callee, args=tuple(new_args), span=expr.span),
+                    ret_fl,
+                )
             # Built-in `.len()` / `.cap()` on arrays/slices
             if callee.field in ("len", "cap") and isinstance(
                 recv_ty, (FixedArrayTy, VarArrayTy, SliceTy)

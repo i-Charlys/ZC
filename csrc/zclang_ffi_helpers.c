@@ -26,7 +26,13 @@ void zc_ffi_scale_i64(int64_t *arr, int64_t len, int64_t k) {
     }
 }
 
-int64_t zc_ffi_dot_i32(const int32_t *a, const int32_t *b, int64_t len) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#  define ZC_FFI_RESTRICT __restrict
+#else
+#  define ZC_FFI_RESTRICT restrict
+#endif
+
+int64_t zc_ffi_dot_i32(const int32_t * ZC_FFI_RESTRICT a, const int32_t * ZC_FFI_RESTRICT b, int64_t len) {
     if (a == NULL || b == NULL || len <= 0) {
         return 0;
     }
@@ -54,12 +60,18 @@ static int zc_ffi_ge_slot_of(void *handle) {
     if (handle == NULL) {
         return -1;
     }
-    for (unsigned i = 0u; i < ZC_FFI_GE_MAX_SESSIONS; ++i) {
-        if (zc_ffi_ge_in_use[i] && handle == (void *)&zc_ffi_ge_pool[i]) {
-            return (int)i;
-        }
+    uintptr_t h = (uintptr_t)handle;
+    uintptr_t base = (uintptr_t)&zc_ffi_ge_pool[0];
+    uintptr_t stride = (uintptr_t)sizeof(zc_ffi_ge_pool[0]);
+    if (h < base || (h - base) >= stride * (uintptr_t)ZC_FFI_GE_MAX_SESSIONS) {
+        return -1;
     }
-    return -1;
+    uintptr_t off = h - base;
+    if ((off % stride) != 0u) {
+        return -1;
+    }
+    unsigned idx = (unsigned)(off / stride);
+    return zc_ffi_ge_in_use[idx] ? (int)idx : -1;
 }
 
 void *zc_ffi_ge_open(uint8_t decay_shift) {

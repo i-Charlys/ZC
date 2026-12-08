@@ -11,9 +11,12 @@ from zclang.ast import (
     ChanType,
     ConstDef,
     EnumDef,
+    Expr,
     ExternFn,
     Field,
     FixedArrayType,
+    FlagMember,
+    FlagsDef,
     FnDef,
     FnType,
     NamedType,
@@ -98,6 +101,28 @@ class EnumTy(Type):
 
     def pretty(self) -> str:
         return self.name
+
+
+@dataclass(frozen=True)
+class FlagsTy(Type):
+    """User-defined bitflags type (`flags Name: uN`)."""
+
+    name: str
+    underlying: PrimTy
+
+    def pretty(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
+class RangeTy(Type):
+    """Range value type (`lo..hi` or `lo..=hi`)."""
+
+    elem: Type
+    inclusive: bool = False
+
+    def pretty(self) -> str:
+        return f"RangeInclusive<{self.elem.pretty()}>" if self.inclusive else f"Range<{self.elem.pretty()}>"
 
 
 @dataclass(frozen=True)
@@ -229,6 +254,22 @@ class UnknownTy(Type):
         return "<unknown>"
 
 
+@dataclass(frozen=True)
+class ErrorTy(Type):
+    """Poisoned type produced after a root type error to suppress cascading diagnostics."""
+
+    def pretty(self) -> str:
+        return "<error>"
+
+
+ERROR_TY = ErrorTy()
+
+
+def is_error_type(ty: Type) -> bool:
+    """Return True if `ty` is the poisoned `ErrorTy` sentinel."""
+    return isinstance(ty, ErrorTy)
+
+
 U1_TY = PrimTy("u1")
 U8_TY = PrimTy("u8")
 U16_TY = PrimTy("u16")
@@ -343,6 +384,52 @@ class EnumDefInfo:
     attrs: Tuple[Attr, ...]
     ast_node: EnumDef
     is_pub: bool = False
+    underlying_type: Optional[PrimTy] = None
+
+
+@dataclass(frozen=True)
+class FlagMemberInfo:
+    """Resolved member of a `flags Name: uN` bitflags declaration."""
+
+    name: str
+    value: int
+    is_explicit: bool
+    ast_node: FlagMember
+
+
+@dataclass(frozen=True)
+class FlagsDefInfo:
+    """Resolved `flags Name: uN` bitflags definition."""
+
+    name: str
+    underlying: PrimTy
+    bit_width: int
+    mask_all: int
+    members: Tuple[FlagMemberInfo, ...]
+    member_map: Mapping[str, FlagMemberInfo]
+    attrs: Tuple[Attr, ...]
+    ast_node: FlagsDef
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
+class ArrayInitRangePlan:
+    """Resolved constant range `[start, end)` -> `value` inside an `ArrayFillExpr`."""
+
+    start: int
+    end: int  # exclusive, normalized from both `lo..hi`, `lo..=hi`, and `idx = val`
+    value: Expr
+
+
+@dataclass(frozen=True)
+class ArrayInitPlan:
+    """Resolved initialization plan for an ergonomic fixed array initializer (`ArrayFillExpr`)."""
+
+    elem_ty: Type
+    size: int
+    prefix: Tuple[Expr, ...]
+    entries: Tuple[ArrayInitRangePlan, ...]
+    fill: Optional[Expr]
 
 
 @dataclass(frozen=True)
@@ -478,6 +565,11 @@ class TypedProgram:
     consts: Dict[str, ConstDefInfo] = field(default_factory=dict)
     cond_opt_unwraps: Dict[int, Type] = field(default_factory=dict)
     sizeof_types: Dict[int, Type] = field(default_factory=dict)
+    flags: Dict[str, FlagsDefInfo] = field(default_factory=dict)
+    flags_member_refs: Dict[int, Tuple[str, str, int]] = field(default_factory=dict)
+    array_init_plans: Dict[int, ArrayInitPlan] = field(default_factory=dict)
+    block_yield_targets: Dict[int, int] = field(default_factory=dict)
+    block_has_yields: Set[int] = field(default_factory=set)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -553,6 +645,26 @@ class TypeCheckResult:
     def sizeof_types(self) -> Dict[int, Type]:
         return self.typed_program.sizeof_types
 
+    @property
+    def flags(self) -> Dict[str, FlagsDefInfo]:
+        return self.typed_program.flags
+
+    @property
+    def flags_member_refs(self) -> Dict[int, Tuple[str, str, int]]:
+        return self.typed_program.flags_member_refs
+
+    @property
+    def array_init_plans(self) -> Dict[int, ArrayInitPlan]:
+        return self.typed_program.array_init_plans
+
+    @property
+    def block_yield_targets(self) -> Dict[int, int]:
+        return self.typed_program.block_yield_targets
+
+    @property
+    def block_has_yields(self) -> Set[int]:
+        return self.typed_program.block_has_yields
+
     def type_of(self, node: object) -> Type:
         return self.typed_program.type_of(node)
 
@@ -593,7 +705,7 @@ def is_unit_or_void(ty: Type) -> bool:
 
 
 def is_scalar(ty: Type) -> bool:
-    """Return True if `ty` is a primitive/pointer scalar value type."""
+    """Return True if `ty` is a primitive/pointer/flags scalar value type."""
     if isinstance(ty, PrimTy):
         if parse_int_prim_name(ty.name) is not None:
             return True
@@ -605,7 +717,7 @@ def is_scalar(ty: Type) -> bool:
             "void",
             "cstr",
         )
-    if isinstance(ty, PtrTy):
+    if isinstance(ty, (PtrTy, FlagsTy)):
         return True
     return False
 
@@ -616,7 +728,7 @@ def is_copyable_value(
     structs: Optional[Mapping[str, StructDefInfo]] = None,
 ) -> bool:
     """Return True if `ty` can be copied implicitly without linear/region ownership."""
-    if is_scalar(ty) or is_simd_type(ty) or isinstance(ty, OpaqueTy):
+    if is_scalar(ty) or is_simd_type(ty) or isinstance(ty, (OpaqueTy, ErrorTy)):
         return True
     if isinstance(ty, FixedArrayTy):
         return is_copyable_value(ty.elem, enums, structs)
@@ -892,8 +1004,12 @@ def c_align_of(
         return max(
             c_align_of(f.ty, enums, structs, seen) for f in sinfo.fields
         )
+    if isinstance(ty, FlagsTy):
+        return c_align_of(ty.underlying, enums, structs, _seen)
     if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
         einfo = enums[ty.name]
+        if einfo.underlying_type is not None:
+            return c_align_of(einfo.underlying_type, enums, structs, _seen)
         if einfo.is_recursive:
             return 8
         key = f"E:{ty.name}"
@@ -999,8 +1115,12 @@ def c_size_estimate(
             max_align = max(max_align, a)
             offset = _align_up(offset, a) + s
         return _align_up(offset, max_align)
+    if isinstance(ty, FlagsTy):
+        return c_size_estimate(ty.underlying, enums, structs, _seen)
     if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
         einfo = enums[ty.name]
+        if einfo.underlying_type is not None:
+            return c_size_estimate(einfo.underlying_type, enums, structs, _seen)
         if einfo.is_recursive:
             return ZC_IM_CELL_BYTES
         key = f"E:{ty.name}"
@@ -1032,6 +1152,7 @@ def resolve_type_expr(
     structs: Mapping[str, object],
     *,
     opaques: Optional[Mapping[str, object]] = None,
+    flags: Optional[Mapping[str, object]] = None,
     allow_void: bool = False,
 ) -> Type:
     """Resolve an AST `TypeExpr` into a semantic `Type`, raising `ZcError(E2001)` if unknown."""
@@ -1049,6 +1170,16 @@ def resolve_type_expr(
             return EnumTy(texpr.name)
         if texpr.name in structs:
             return StructTy(texpr.name)
+        if flags is not None and texpr.name in flags:
+            fentry = flags[texpr.name]
+            if isinstance(fentry, FlagsDefInfo):
+                return FlagsTy(texpr.name, fentry.underlying)
+            if isinstance(fentry, PrimTy):
+                return FlagsTy(texpr.name, fentry)
+            if isinstance(fentry, FlagsDef):
+                u = PrimTy(fentry.underlying_type.name) if isinstance(fentry.underlying_type, PrimType) else U32_TY
+                return FlagsTy(texpr.name, u)
+            return FlagsTy(texpr.name, U32_TY)
         if opaques is not None and texpr.name in opaques:
             return OpaqueTy(texpr.name)
         raise ZcError.single(
@@ -1065,7 +1196,7 @@ def resolve_type_expr(
                 span=texpr.span,
             )
         elem = resolve_type_expr(
-            texpr.elem, enums, structs, opaques=opaques, allow_void=False
+            texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=False
         )
         if isinstance(elem, (PtrTy, OpaqueTy, SliceTy)) or contains_ptr_type(elem) or contains_slice_type(elem):
             raise ZcError.single(
@@ -1078,7 +1209,7 @@ def resolve_type_expr(
 
     if isinstance(texpr, VarArrayType):
         elem = resolve_type_expr(
-            texpr.elem, enums, structs, opaques=opaques, allow_void=False
+            texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=False
         )
         if isinstance(elem, (PtrTy, OpaqueTy, SliceTy)) or contains_ptr_type(elem) or contains_slice_type(elem):
             raise ZcError.single(
@@ -1091,7 +1222,7 @@ def resolve_type_expr(
 
     if isinstance(texpr, SliceType):
         elem = resolve_type_expr(
-            texpr.elem, enums, structs, opaques=opaques, allow_void=False
+            texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=False
         )
         if isinstance(elem, (PtrTy, OpaqueTy, SliceTy)) or contains_ptr_type(elem) or contains_slice_type(elem):
             s_kind = "MutSlice" if texpr.is_mut else "Slice"
@@ -1105,7 +1236,7 @@ def resolve_type_expr(
 
     if isinstance(texpr, ChanType):
         elem = resolve_type_expr(
-            texpr.elem, enums, structs, opaques=opaques, allow_void=False
+            texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=False
         )
         if isinstance(elem, (PtrTy, OpaqueTy, SliceTy)) or contains_ptr_type(elem) or contains_slice_type(elem):
             raise ZcError.single(
@@ -1118,35 +1249,35 @@ def resolve_type_expr(
 
     if isinstance(texpr, OptionType):
         elem = resolve_type_expr(
-            texpr.elem, enums, structs, opaques=opaques, allow_void=False
+            texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=False
         )
         return OptionTy(elem)
 
     if isinstance(texpr, ResultType):
         ok_ty = resolve_type_expr(
-            texpr.ok_type, enums, structs, opaques=opaques, allow_void=False
+            texpr.ok_type, enums, structs, opaques=opaques, flags=flags, allow_void=False
         )
         err_ty = resolve_type_expr(
-            texpr.err_type, enums, structs, opaques=opaques, allow_void=False
+            texpr.err_type, enums, structs, opaques=opaques, flags=flags, allow_void=False
         )
         return ResultTy(ok=ok_ty, err=err_ty)
 
     if isinstance(texpr, PtrType):
         elem = resolve_type_expr(
-            texpr.elem, enums, structs, opaques=opaques, allow_void=True
+            texpr.elem, enums, structs, opaques=opaques, flags=flags, allow_void=True
         )
         return PtrTy(elem, is_const=texpr.is_const)
 
     if isinstance(texpr, FnType):
         params = tuple(
-            resolve_type_expr(p, enums, structs, opaques=opaques, allow_void=False)
+            resolve_type_expr(p, enums, structs, opaques=opaques, flags=flags, allow_void=False)
             for p in texpr.params
         )
         if texpr.return_type is None:
             ret: Type = UNIT_TY
         else:
             ret = resolve_type_expr(
-                texpr.return_type, enums, structs, opaques=opaques, allow_void=True
+                texpr.return_type, enums, structs, opaques=opaques, flags=flags, allow_void=True
             )
             if ret == VOID_TY:
                 ret = UNIT_TY
@@ -1154,7 +1285,7 @@ def resolve_type_expr(
 
     if isinstance(texpr, TupleType):
         elems = tuple(
-            resolve_type_expr(e, enums, structs, opaques=opaques, allow_void=False)
+            resolve_type_expr(e, enums, structs, opaques=opaques, flags=flags, allow_void=False)
             for e in texpr.elems
         )
         return TupleTy(elems=elems)
@@ -1225,7 +1356,11 @@ def is_ffi_allowed_type(
         return f"`{ty.pretty()}` cannot cross `extern \"C\"` FFI boundary directly; pass `ptr<T>` via `as_ptr(arr)`"
     if isinstance(ty, SliceTy):
         return f"`{ty.pretty()}` cannot cross `extern \"C\"` FFI boundary directly; pass `ptr<T>` via `as_ptr(s)` / `as_bytes_ptr(s)` / `as_mut_bytes_ptr(s)` and `s.len()`"
+    if isinstance(ty, FlagsTy):
+        return is_ffi_allowed_type(ty.underlying, enums, structs, is_return=is_return)
     if isinstance(ty, EnumTy):
+        if ty.name in enums and enums[ty.name].underlying_type is not None:
+            return is_ffi_allowed_type(enums[ty.name].underlying_type, enums, structs, is_return=is_return)
         if ty.name in enums and enums[ty.name].is_recursive:
             return f"recursive enum `{ty.name}` cannot cross `extern \"C\"` FFI boundary"
         return f"enum `{ty.name}` cannot cross `extern \"C\"` FFI boundary"
@@ -1330,7 +1465,11 @@ def is_exported_c_abi_type(
         return f"`{ty.pretty()}` cannot cross `pub extern \"C\" fn` boundary"
     if isinstance(ty, ResultTy):
         return f"`{ty.pretty()}` cannot cross `pub extern \"C\" fn` boundary"
+    if isinstance(ty, FlagsTy):
+        return is_exported_c_abi_type(ty.underlying, enums, structs, is_return=is_return, in_struct=in_struct, _seen=_seen)
     if isinstance(ty, EnumTy):
+        if ty.name in enums and enums[ty.name].underlying_type is not None:
+            return is_exported_c_abi_type(enums[ty.name].underlying_type, enums, structs, is_return=is_return, in_struct=in_struct, _seen=_seen)
         return f"enum `{ty.name}` cannot cross `pub extern \"C\" fn` boundary"
     if isinstance(ty, TupleTy):
         return f"tuple type `{ty.pretty()}` cannot cross `pub extern \"C\" fn` boundary"
@@ -1347,6 +1486,8 @@ __all__ = [
     "Type",
     "PrimTy",
     "EnumTy",
+    "FlagsTy",
+    "RangeTy",
     "StructTy",
     "VarArrayTy",
     "SliceTy",
@@ -1359,6 +1500,9 @@ __all__ = [
     "FnTy",
     "TupleTy",
     "UnknownTy",
+    "ErrorTy",
+    "ERROR_TY",
+    "is_error_type",
     "U1_TY",
     "U8_TY",
     "U16_TY",
@@ -1391,6 +1535,10 @@ __all__ = [
     "NUMERIC_TYPES",
     "EnumVariantInfo",
     "EnumDefInfo",
+    "FlagMemberInfo",
+    "FlagsDefInfo",
+    "ArrayInitRangePlan",
+    "ArrayInitPlan",
     "StructFieldInfo",
     "StructDefInfo",
     "ConstDefInfo",

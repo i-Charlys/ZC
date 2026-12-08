@@ -330,12 +330,19 @@ static inline ZcB6Status zc_ring_peek_at(const ZcRingBuf *rb, uint32_t idx, void
 
 /* H(n) = bitlen(n) = ceil(log2(n + 1)): H(0)=0, H(n)=H(n/2)+1 for n>=1. */
 static inline uint32_t zc_logaara_H(uint64_t n) {
+    if (n == 0u) {
+        return 0u;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)(64 - __builtin_clzll(n));
+#else
     uint32_t h = 0u;
     while (n > 0u) {
         n >>= 1u;
         h += 1u;
     }
     return h;
+#endif
 }
 
 /* Exact closed-form O(1) B(n) = sum_{k=1}^n ceil(log2 k) = sum_{j=0}^{n-1} H(j):

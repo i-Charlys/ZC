@@ -32,7 +32,29 @@
 #  include <windows.h>
 #else
 #  include <pthread.h>
+#  if !defined(__STDC_NO_ATOMICS__)
+#    include <stdatomic.h>
+#    define ZC_PAR_USE_PERSISTENT_POOL 1
+#  endif
 #endif
+
+#ifndef ZC_PAR_CACHELINE
+#  if defined(__aarch64__) || defined(_M_ARM64) || defined(__APPLE__)
+#    define ZC_PAR_CACHELINE 128
+#  else
+#    define ZC_PAR_CACHELINE 64
+#  endif
+#endif
+
+static inline void zc_par_cpu_relax(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    YieldProcessor();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#endif
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -91,7 +113,7 @@ static inline int64_t zc_par_chunk_bound(int64_t lo, uint64_t span, uint32_t num
 typedef void (*ZcParRangeFn)(int64_t chunk_lo, int64_t chunk_hi, uint32_t worker_id, void *ctx);
 
 typedef struct {
-    _Alignas(64) ZcParRangeFn fn;
+    _Alignas(ZC_PAR_CACHELINE) ZcParRangeFn fn;
     void *ctx;
     int64_t chunk_lo;
     int64_t chunk_hi;
@@ -99,7 +121,99 @@ typedef struct {
     uint32_t started;
 } ZcParTaskSlot;
 
-#ifdef _WIN32
+#if defined(ZC_PAR_USE_PERSISTENT_POOL)
+
+typedef struct {
+    uint32_t worker_id;
+    uint32_t init_epoch;
+} ZcParPoolWorkerArg;
+
+typedef struct {
+    _Alignas(ZC_PAR_CACHELINE) atomic_uint busy;
+    _Alignas(ZC_PAR_CACHELINE) atomic_uint epoch;
+    _Alignas(ZC_PAR_CACHELINE) atomic_uint done_count;
+    _Alignas(ZC_PAR_CACHELINE) atomic_uint sleeping;
+    _Alignas(ZC_PAR_CACHELINE) atomic_uint shutdown;
+    uint32_t active_threads;
+    uint32_t spawned;
+    pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    pthread_t threads[ZC_PAR_MAX_THREADS];
+    ZcParPoolWorkerArg wargs[ZC_PAR_MAX_THREADS];
+    ZcParTaskSlot slots[ZC_PAR_MAX_THREADS];
+} ZcParPool;
+
+static ZcParPool g_zc_par_pool = {
+    .mtx = PTHREAD_MUTEX_INITIALIZER,
+    .cv  = PTHREAD_COND_INITIALIZER
+};
+
+static void *zc_par_pool_worker_main(void *arg) {
+    ZcParPoolWorkerArg *wa = (ZcParPoolWorkerArg *)arg;
+    uint32_t wid = wa->worker_id;
+    ZcParPool *pool = &g_zc_par_pool;
+    uint32_t seen_epoch = wa->init_epoch;
+
+    for (;;) {
+        uint32_t cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+        uint32_t spins = 0u;
+        while (cur == seen_epoch) {
+            if (atomic_load_explicit(&pool->shutdown, memory_order_acquire) != 0u) {
+                return NULL;
+            }
+            if (spins < 8192u) {
+                zc_par_cpu_relax();
+                spins += 1u;
+                cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+            } else {
+                (void)pthread_mutex_lock(&pool->mtx);
+                (void)atomic_fetch_add_explicit(&pool->sleeping, 1u, memory_order_acq_rel);
+                cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+                while (cur == seen_epoch &&
+                       atomic_load_explicit(&pool->shutdown, memory_order_acquire) == 0u) {
+                    (void)pthread_cond_wait(&pool->cv, &pool->mtx);
+                    cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+                }
+                (void)atomic_fetch_sub_explicit(&pool->sleeping, 1u, memory_order_release);
+                (void)pthread_mutex_unlock(&pool->mtx);
+                spins = 0u;
+            }
+        }
+        seen_epoch = cur;
+        if (atomic_load_explicit(&pool->shutdown, memory_order_acquire) != 0u) {
+            return NULL;
+        }
+        if (wid < pool->active_threads) {
+            ZcParTaskSlot *slot = &pool->slots[wid];
+            if (slot->chunk_lo < slot->chunk_hi && slot->fn != NULL) {
+                slot->fn(slot->chunk_lo, slot->chunk_hi, wid, slot->ctx);
+            }
+            (void)atomic_fetch_add_explicit(&pool->done_count, 1u, memory_order_release);
+        }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+#endif
+static void zc_par_pool_shutdown(void) {
+    ZcParPool *pool = &g_zc_par_pool;
+    if (pool->spawned == 0u) {
+        return;
+    }
+    (void)pthread_mutex_lock(&pool->mtx);
+    atomic_store_explicit(&pool->shutdown, 1u, memory_order_release);
+    (void)pthread_cond_broadcast(&pool->cv);
+    (void)pthread_mutex_unlock(&pool->mtx);
+    for (uint32_t k = 1u; k <= pool->spawned; ++k) {
+        (void)pthread_join(pool->threads[k], NULL);
+    }
+    pool->spawned = 0u;
+    atomic_store_explicit(&pool->shutdown, 0u, memory_order_relaxed);
+    atomic_store_explicit(&pool->epoch, 0u, memory_order_relaxed);
+}
+
+#elif defined(_WIN32)
 static inline DWORD WINAPI zc_par_win32_trampoline(LPVOID arg) {
     ZcParTaskSlot *slot = (ZcParTaskSlot *)arg;
     slot->fn(slot->chunk_lo, slot->chunk_hi, slot->worker_id, slot->ctx);
@@ -158,6 +272,79 @@ static inline void zc_par_for_range(
         return;
     }
 
+#if defined(ZC_PAR_USE_PERSISTENT_POOL)
+    ZcParPool *pool = &g_zc_par_pool;
+    if (atomic_exchange_explicit(&pool->busy, 1u, memory_order_acquire) == 0u) {
+        uint64_t pu = (uint64_t)p;
+        uint64_t q = span / pu;
+        uint64_t r = span % pu;
+        uint64_t lo_u = zc_par_i64_to_u64(lo);
+        uint32_t need_workers = p - 1u;
+
+        /* Lazy-spawn persistent workers up to need_workers (0 malloc, reused across all loops) */
+        if (pool->spawned < need_workers) {
+            uint32_t cur_epoch = atomic_load_explicit(&pool->epoch, memory_order_relaxed);
+            for (uint32_t k = pool->spawned + 1u; k <= need_workers; ++k) {
+                pool->wargs[k].worker_id = k;
+                pool->wargs[k].init_epoch = cur_epoch;
+                if (pthread_create(&pool->threads[k], NULL, zc_par_pool_worker_main, &pool->wargs[k]) == 0) {
+                    pool->spawned = k;
+                } else {
+                    break;
+                }
+            }
+        }
+        uint32_t eff_p = (pool->spawned + 1u < p) ? (pool->spawned + 1u) : p;
+        if (eff_p <= 1u) {
+            atomic_store_explicit(&pool->busy, 0u, memory_order_release);
+            fn(lo, hi, 0u, ctx);
+            return;
+        }
+        if (eff_p != p) {
+            pu = (uint64_t)eff_p;
+            q = span / pu;
+            r = span % pu;
+        }
+        for (uint32_t k = 0u; k < eff_p; ++k) {
+            uint64_t ku = (uint64_t)k;
+            uint64_t ku1 = ku + 1u;
+            uint64_t off0 = ku * q + (ku * r) / pu;
+            uint64_t off1 = ku1 * q + (ku1 * r) / pu;
+            pool->slots[k].fn = fn;
+            pool->slots[k].ctx = ctx;
+            pool->slots[k].chunk_lo = zc_par_u64_to_i64(lo_u + off0);
+            pool->slots[k].chunk_hi = zc_par_u64_to_i64(lo_u + off1);
+            pool->slots[k].worker_id = k;
+            pool->slots[k].started = 1u;
+        }
+        pool->active_threads = eff_p;
+        atomic_store_explicit(&pool->done_count, 0u, memory_order_relaxed);
+        (void)atomic_fetch_add_explicit(&pool->epoch, 1u, memory_order_release);
+        if (atomic_load_explicit(&pool->sleeping, memory_order_acquire) > 0u) {
+            (void)pthread_mutex_lock(&pool->mtx);
+            (void)pthread_cond_broadcast(&pool->cv);
+            (void)pthread_mutex_unlock(&pool->mtx);
+        }
+        if (pool->slots[0].chunk_lo < pool->slots[0].chunk_hi) {
+            fn(pool->slots[0].chunk_lo, pool->slots[0].chunk_hi, 0u, ctx);
+        }
+        uint32_t expected_done = eff_p - 1u;
+        while (atomic_load_explicit(&pool->done_count, memory_order_acquire) < expected_done) {
+            zc_par_cpu_relax();
+        }
+        atomic_store_explicit(&pool->busy, 0u, memory_order_release);
+        return;
+    }
+    /* Nested/re-entrant fallback: execute chunks sequentially with exact partition */
+    for (uint32_t k = 0u; k < p; ++k) {
+        int64_t clo = zc_par_chunk_bound(lo, span, p, k);
+        int64_t chi = zc_par_chunk_bound(lo, span, p, k + 1u);
+        if (clo < chi) {
+            fn(clo, chi, k, ctx);
+        }
+    }
+    return;
+#else
     ZcParTaskSlot slots[ZC_PAR_MAX_THREADS];
     for (uint32_t k = 0u; k < p; ++k) {
         slots[k].fn = fn;
@@ -226,6 +413,7 @@ static inline void zc_par_for_range(
             (void)pthread_join(threads[k], NULL);
         }
     }
+#endif
 #endif
 }
 

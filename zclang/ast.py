@@ -82,20 +82,43 @@ class Program(AstNode):
 
 @dataclass(frozen=True)
 class Variant(AstNode):
-    """Enum variant declaration `Name` or `Name(T1, ...)`."""
+    """Enum variant declaration `Name`, `Name(T1, ...)`, or `Name = Expr`."""
 
     name: str
     payload_types: Tuple[TypeExpr, ...]
     span: SourceSpan
+    discriminant: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
 class EnumDef(TopItem):
-    """Algebraic enum declaration `[pub] enum Name { ... }`."""
+    """Algebraic enum declaration `[pub] enum Name[: UnderlyingType] { ... }`."""
 
     attrs: Tuple[Attr, ...]
     name: str
     variants: Tuple[Variant, ...]
+    span: SourceSpan
+    is_pub: bool = False
+    underlying_type: Optional[TypeExpr] = None
+
+
+@dataclass(frozen=True)
+class FlagMember(AstNode):
+    """Bitflags member declaration `Name` (auto `1 << next_bit`) or `Name = Expr` (explicit mask)."""
+
+    name: str
+    value: Optional[Expr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class FlagsDef(TopItem):
+    """Bitflags declaration `[pub] flags Name[: UnderlyingType] { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    underlying_type: Optional[TypeExpr]
+    members: Tuple[FlagMember, ...]
     span: SourceSpan
     is_pub: bool = False
 
@@ -397,11 +420,21 @@ class TupleType(TypeExpr):
 
 @dataclass(frozen=True)
 class Block(Expr):
-    """Lexical block `{ Stmt* Expr? }`."""
+    """Lexical block `[label:] { Stmt* Expr? }`."""
 
     stmts: Tuple[Stmt, ...]
     tail_expr: Optional[Expr]
     span: SourceSpan
+    label: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BlockYieldStmt(Stmt):
+    """Explicit block yield `=> Expr` or labeled block early return `=> :label [Expr]`."""
+
+    value: Optional[Expr]
+    span: SourceSpan
+    label: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -424,14 +457,15 @@ class TupleBind(LetBind):
 
 @dataclass(frozen=True)
 class LetStmt(Stmt):
-    """`[Attr*] let LetBind [: Type] = Expr;`, `x [: Type] := Expr`, or `const X [: Type] := Expr`."""
+    """`[Attr*] let LetBind [: Type] = Expr;`, `x [: Type] := Expr`, `x: Type`, or `const X [: Type] := Expr`."""
 
     attrs: Tuple[Attr, ...]
     bind: LetBind
     type_expr: Optional[TypeExpr]
-    init: Expr
+    init: Optional[Expr]
     span: SourceSpan
     is_const: bool = False
+    is_uninit: bool = False
 
 
 @dataclass(frozen=True)
@@ -493,7 +527,7 @@ class WhileStmt(Stmt):
 
 @dataclass(frozen=True)
 class ForStmt(Stmt):
-    """`[label:] for Ident in Expr..Expr Block`."""
+    """`[label:] for Ident in Expr..Expr Block` or `Expr..=Expr Block`."""
 
     var: str
     start: Expr
@@ -501,6 +535,7 @@ class ForStmt(Stmt):
     body: Block
     span: SourceSpan
     label: Optional[str] = None
+    inclusive: bool = False
 
 
 @dataclass(frozen=True)
@@ -512,6 +547,7 @@ class ParForStmt(Stmt):
     end: Expr
     body: Block
     span: SourceSpan
+    inclusive: bool = False
 
 
 @dataclass(frozen=True)
@@ -550,6 +586,16 @@ class LitPat(Pattern):
     value: Union[int, bool]
     suffix: Optional[str]
     span: SourceSpan
+
+
+@dataclass(frozen=True)
+class RangePat(Pattern):
+    """Integer range pattern `lo..hi` (`inclusive=False`) or `lo..=hi` (`inclusive=True`)."""
+
+    start: LitPat
+    end: LitPat
+    span: SourceSpan
+    inclusive: bool = False
 
 
 @dataclass(frozen=True)
@@ -695,6 +741,7 @@ class ParReduceExpr(Expr):
     end: Expr
     body: Block
     span: SourceSpan
+    inclusive: bool = False
 
 
 @dataclass(frozen=True)
@@ -774,13 +821,14 @@ class IndexExpr(Expr):
 
 @dataclass(frozen=True)
 class SubSliceExpr(Expr):
-    """Ergonomic sub-slice `target[start..end]` (`is_mut=False`) or `mut target[start..end]` (`is_mut=True`)."""
+    """Ergonomic sub-slice `target[start..end]` / `target[start..=end]` (`is_mut=False`) or `mut ...` (`is_mut=True`)."""
 
     target: Expr
     start: Expr
     end: Expr
     is_mut: bool
     span: SourceSpan
+    inclusive: bool = False
 
 
 @dataclass(frozen=True)
@@ -842,6 +890,53 @@ class ArrayLitExpr(Expr):
     """Fixed-size array list literal `[e0, e1, ...]`."""
 
     elems: Tuple[Expr, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ArrayInitEntry(AstNode):
+    """Single indexed or range initializer entry inside an ergonomic array literal.
+
+    - `idx = val` -> `start=idx, end=None, inclusive=False, value=val`
+    - `lo..hi = val` -> `start=lo, end=hi, inclusive=False, value=val`
+    - `lo..=hi = val` -> `start=lo, end=hi, inclusive=True, value=val`
+    """
+
+    start: Expr
+    end: Optional[Expr]
+    inclusive: bool
+    value: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ArrayFillExpr(Expr):
+    """Ergonomic fixed-size array initializer:
+    - `[..val]` or `[val; ..]` (inferred-length fill)
+    - `[e0, e1, ..val]` (prefix + fill)
+    - `[0..4 = 0xFF, 4..=7 = 0xAA, 8 = 1, ..0]` (indexed/range + optional fill)
+    """
+
+    prefix: Tuple[Expr, ...]
+    entries: Tuple[ArrayInitEntry, ...]
+    fill: Optional[Expr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class RangeExpr(Expr):
+    """Range expression `start..end` (`inclusive=False`) or `start..=end` (`inclusive=True`)."""
+
+    start: Expr
+    end: Expr
+    span: SourceSpan
+    inclusive: bool = False
+
+
+@dataclass(frozen=True)
+class UninitExpr(Expr):
+    """Explicit uninitialized value marker `uninit` (opt-out for I/O / DMA buffers)."""
+
     span: SourceSpan
 
 
@@ -921,6 +1016,8 @@ __all__ = [
     "Program",
     "Variant",
     "EnumDef",
+    "FlagMember",
+    "FlagsDef",
     "Field",
     "StructDef",
     "ConstDef",
@@ -950,6 +1047,7 @@ __all__ = [
     "FnType",
     "TupleType",
     "Block",
+    "BlockYieldStmt",
     "IdentBind",
     "TupleBind",
     "LetStmt",
@@ -964,6 +1062,7 @@ __all__ = [
     "ExprStmt",
     "WildcardPat",
     "LitPat",
+    "RangePat",
     "VarPat",
     "TuplePat",
     "CtorPat",
@@ -995,6 +1094,10 @@ __all__ = [
     "VarArrayLitExpr",
     "ArrayRepeatExpr",
     "ArrayLitExpr",
+    "ArrayInitEntry",
+    "ArrayFillExpr",
+    "RangeExpr",
+    "UninitExpr",
     "ChanNewExpr",
     "PathExpr",
     "TupleExpr",

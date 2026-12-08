@@ -21,12 +21,14 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
+    ArrayFillExpr,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
     Attr,
     BinExpr,
     Block,
+    BlockYieldStmt,
     BreakStmt,
     CallExpr,
     CastExpr,
@@ -56,6 +58,7 @@ from zclang.ast import (
     PathExpr,
     Pattern,
     Program,
+    RangeExpr,
     RawBlockExpr,
     RegionExpr,
     ReturnStmt,
@@ -70,12 +73,13 @@ from zclang.ast import (
     TupleIndexExpr,
     TuplePat,
     UnaryExpr,
+    UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
     VarPat,
     WhileStmt,
 )
-from zclang.errors import SourceSpan, ZcError
+from zclang.errors import RelatedSpan, SourceSpan, ZcError
 from zclang.qtt_regions import QttRegionReport
 from zclang.typesys import (
     ZC_IM_CELL_BYTES,
@@ -176,6 +180,155 @@ def ceil_fraction(val: Fraction) -> int:
     """Exact integer ceiling of a rational Fraction (zero floats)."""
     num, den = val.numerator, val.denominator
     return -((-num) // den) if num >= 0 else (num // den)
+
+
+def _ext_gcd(a: int, b: int) -> Tuple[int, int, int]:
+    """Return `(g, x, y)` with `g >= 0` and `a*x + b*y == g`."""
+    old_r, r = a, b
+    old_s, s = 1, 0
+    old_t, t = 0, 1
+    while r != 0:
+        q = old_r // r
+        old_r, r = r, old_r - q * r
+        old_s, s = s, old_s - q * s
+        old_t, t = t, old_t - q * t
+    if old_r < 0:
+        return (-old_r, -old_s, -old_t)
+    return (old_r, old_s, old_t)
+
+
+def _ceil_div(num: int, den: int) -> int:
+    if den < 0:
+        num, den = -num, -den
+    return -((-num) // den)
+
+
+def _floor_div(num: int, den: int) -> int:
+    if den < 0:
+        num, den = -num, -den
+    return num // den
+
+
+def find_affine_collision_counterexample(
+    a1: int,
+    b1: int,
+    a2: int,
+    b2: int,
+    *,
+    lo: int = 0,
+    hi: Optional[int] = None,
+) -> Optional[Tuple[int, int, int]]:
+    """Find a concrete exact integer counterexample `(i, j, idx)` proving non-disjointness.
+
+    Solves `a1 * i + b1 == a2 * j + b2` with `i != j`, `i >= lo`, `j >= lo`
+    (and `i < hi`, `j < hi` when `hi is not None`) using exact integer Extended-GCD
+    arithmetic (zero floats). Returns `None` iff no colliding pair exists in `[lo, hi)`.
+    """
+    if hi is not None and hi <= lo + 1:
+        return None
+
+    if a1 == 0 and a2 == 0:
+        if b1 != b2:
+            return None
+        return (lo, lo + 1, b1)
+
+    if a1 == 0:
+        diff = b1 - b2
+        if diff % a2 != 0:
+            return None
+        j = diff // a2
+        if j < lo or (hi is not None and j >= hi):
+            return None
+        i = lo if j != lo else lo + 1
+        if hi is not None and i >= hi:
+            return None
+        return (i, j, b1)
+
+    if a2 == 0:
+        diff = b2 - b1
+        if diff % a1 != 0:
+            return None
+        i = diff // a1
+        if i < lo or (hi is not None and i >= hi):
+            return None
+        j = lo if i != lo else lo + 1
+        if hi is not None and j >= hi:
+            return None
+        return (i, j, b2)
+
+    if a1 == a2 and b1 == b2:
+        # Identical injective affine functions only match when i == j.
+        return None
+
+    # Solve a1 * i + (-a2) * j = b2 - b1
+    c = b2 - b1
+    g, x0, y0 = _ext_gcd(a1, -a2)
+    if c % g != 0:
+        return None
+
+    scale = c // g
+    i0 = x0 * scale
+    j0 = y0 * scale
+    step_i = a2 // g
+    step_j = a1 // g
+
+    # Bound parameter t so that i(t) = i0 + step_i * t >= lo (and < hi)
+    # and j(t) = j0 + step_j * t >= lo (and < hi).
+    t_lo: Optional[int] = None
+    t_hi: Optional[int] = None
+
+    def _constrain(base: int, step: int, min_v: int, max_v: Optional[int]) -> bool:
+        nonlocal t_lo, t_hi
+        if step > 0:
+            c_lo = _ceil_div(min_v - base, step)
+            t_lo = c_lo if t_lo is None else max(t_lo, c_lo)
+            if max_v is not None:
+                c_hi = _floor_div(max_v - base, step)
+                t_hi = c_hi if t_hi is None else min(t_hi, c_hi)
+        elif step < 0:
+            c_hi = _floor_div(min_v - base, step)
+            t_hi = c_hi if t_hi is None else min(t_hi, c_hi)
+            if max_v is not None:
+                c_lo = _ceil_div(max_v - base, step)
+                t_lo = c_lo if t_lo is None else max(t_lo, c_lo)
+        else:
+            if base < min_v or (max_v is not None and base > max_v):
+                return False
+        if t_lo is not None and t_hi is not None and t_lo > t_hi:
+            return False
+        return True
+
+    max_v = (hi - 1) if hi is not None else None
+    if not _constrain(i0, step_i, lo, max_v):
+        return None
+    if not _constrain(j0, step_j, lo, max_v):
+        return None
+
+    # Pick smallest non-diagonal candidate t in [t_lo, t_hi]
+    if t_lo is not None:
+        cands = [t_lo, t_lo + 1]
+    elif t_hi is not None:
+        cands = [t_hi, t_hi - 1]
+    else:
+        cands = [0, 1, -1]
+
+    for t in cands:
+        if t_lo is not None and t < t_lo:
+            continue
+        if t_hi is not None and t > t_hi:
+            continue
+        iv = i0 + step_i * t
+        jv = j0 + step_j * t
+        if iv == jv:
+            continue
+        if iv < lo or jv < lo:
+            continue
+        if hi is not None and (iv >= hi or jv >= hi):
+            continue
+        idx_val = a1 * iv + b1
+        if idx_val == a2 * jv + b2:
+            return (iv, jv, idx_val)
+    return None
 
 
 # ============================================================================
@@ -1138,13 +1291,27 @@ def _compute_call_order(
                 _scan_expr(cur_fn, e)
         elif isinstance(expr, ArrayRepeatExpr):
             _scan_expr(cur_fn, expr.value)
+        elif isinstance(expr, ArrayFillExpr):
+            for pe in expr.prefix:
+                _scan_expr(cur_fn, pe)
+            for ent in expr.entries:
+                _scan_expr(cur_fn, ent.start)
+                _scan_expr(cur_fn, ent.end)
+                _scan_expr(cur_fn, ent.value)
+            _scan_expr(cur_fn, expr.fill)
+        elif isinstance(expr, RangeExpr):
+            _scan_expr(cur_fn, expr.start)
+            _scan_expr(cur_fn, expr.end)
         elif isinstance(expr, ChanNewExpr):
             _scan_expr(cur_fn, expr.producers)
             _scan_expr(cur_fn, expr.cap)
 
     def _scan_stmt(cur_fn: str, st: Stmt) -> None:
         if isinstance(st, LetStmt):
-            _scan_expr(cur_fn, st.init)
+            if st.init is not None:
+                _scan_expr(cur_fn, st.init)
+        elif isinstance(st, BlockYieldStmt):
+            _scan_expr(cur_fn, st.value)
         elif isinstance(st, AssignStmt):
             _scan_expr(cur_fn, st.target)
             _scan_expr(cur_fn, st.value)
@@ -1391,7 +1558,10 @@ class _AaraVerifier:
 
         def _scan_stmt(st: Stmt) -> None:
             if isinstance(st, LetStmt):
-                _scan_expr(st.init)
+                if st.init is not None:
+                    _scan_expr(st.init)
+            elif isinstance(st, BlockYieldStmt):
+                _scan_expr(st.value)
             elif isinstance(st, AssignStmt):
                 _scan_expr(st.value)
             elif isinstance(st, WhileStmt):
@@ -1530,11 +1700,14 @@ class _AaraVerifier:
 
             def _scan_s(st: Stmt) -> None:
                 if isinstance(st, LetStmt):
-                    _scan_e(st.init)
-                    if isinstance(st.bind, IdentBind):
-                        sz = _lit_size(st.init)
-                        if sz is not None:
-                            const_env[st.bind.name] = sz
+                    if st.init is not None:
+                        _scan_e(st.init)
+                        if isinstance(st.bind, IdentBind):
+                            sz = _lit_size(st.init)
+                            if sz is not None:
+                                const_env[st.bind.name] = sz
+                elif isinstance(st, BlockYieldStmt):
+                    _scan_e(st.value)
                 elif isinstance(st, AssignStmt):
                     _scan_e(st.value)
                     if isinstance(st.target, IdentExpr) and st.target.name in const_env:
@@ -1748,11 +1921,84 @@ class _AaraVerifier:
                 "(y >= 0, y^T A <= 0, y^T b > 0)"
             )
             full_hint = f"{fix_hint} | {farkas_note}" if fix_hint else farkas_note
+
+            if data.unbounded_loop_reason is not None:
+                err_kind = "aara_unbounded_loop"
+            elif data.negative_vararray_cap_span is not None:
+                err_kind = "aara_negative_cap"
+            elif data.invalid_poly_span is not None:
+                err_kind = "aara_unbounded_cap"
+            elif data.budget_bytes is not None:
+                err_kind = "aara_budget_exceeded"
+            elif exceeded_deg_needed is not None:
+                err_kind = "aara_degree_exceeded"
+            else:
+                err_kind = "aara_infeasible"
+
+            rel_spans: List[RelatedSpan] = []
+            if span != fdef.span:
+                rel_spans.append(
+                    RelatedSpan(
+                        fdef.span,
+                        f"function `{fdef.name}` declared here",
+                        role="definition",
+                    )
+                )
+            for attr in fdef.attrs:
+                if attr.name == "aara":
+                    for arg in attr.args:
+                        if arg.key == "budget" and data.budget_bytes is not None:
+                            rel_spans.append(
+                                RelatedSpan(
+                                    arg.span,
+                                    f"stack budget limit ({data.budget_bytes} B) specified here",
+                                    role="expected",
+                                )
+                            )
+                        elif arg.key == "deg" and exceeded_deg_needed is not None:
+                            rel_spans.append(
+                                RelatedSpan(
+                                    arg.span,
+                                    f"AARA degree limit ({deg}) specified here",
+                                    role="expected",
+                                )
+                            )
+
+            facts: Dict[str, Any] = {
+                "function": fdef.name,
+                "degree": deg,
+                "farkas_y_int": list(res.farkas_y_int),
+            }
+            if data.budget_bytes is not None:
+                facts["budget_bytes"] = data.budget_bytes
+                # Compute concrete integer counterexample showing demand > budget
+                sp_name = data.size_param or "n"
+                for test_n in (0, 1, 2, 4, 8, 16, 32, 64, 128, 256):
+                    max_req = 0
+                    for hv in data.trace.hwm_reqs:
+                        val = hv.c_H * logaara_H(test_n) + hv.c_B * logaara_B(test_n)
+                        for k_idx, ck in enumerate(hv.binom):
+                            val += ck * math.comb(test_n, k_idx)
+                        if val > max_req:
+                            max_req = val
+                    if max_req > data.budget_bytes:
+                        facts["counterexample"] = {
+                            sp_name: test_n,
+                            "required_bytes": max_req,
+                            "budget_bytes": data.budget_bytes,
+                        }
+                        break
+            if exceeded_deg_needed is not None:
+                facts["required_degree"] = exceeded_deg_needed
+
             raise ZcError.single(
                 code="E5001",
                 message=reason,
                 span=span,
                 hint=full_hint,
+                kind=err_kind,
+                related=rel_spans,
+                facts=facts,
             )
 
         if res.status == "UNBOUNDED":
@@ -1767,6 +2013,8 @@ class _AaraVerifier:
                 code="E5002",
                 message=f"AARA LP for function `{fdef.name}` is unbounded (recession ray d = {res.d_int})",
                 span=fdef.span,
+                kind="aara_unbounded",
+                facts={"function": fdef.name, "recession_ray": list(res.d_int)},
             )
 
         # OPTIMAL
@@ -2234,7 +2482,9 @@ class _FnBodyWalker:
 
     def _stmt_has_rec_call(self, st: Stmt) -> bool:
         if isinstance(st, LetStmt):
-            return self._block_has_rec_call(st.init)
+            return self._block_has_rec_call(st.init) if st.init is not None else False
+        if isinstance(st, BlockYieldStmt):
+            return self._block_has_rec_call(st.value) if st.value is not None else False
         if isinstance(st, AssignStmt):
             return self._block_has_rec_call(st.value)
         if isinstance(st, WhileStmt):
@@ -2721,8 +2971,12 @@ class _FnBodyWalker:
 
         def _scan_s(st: Stmt, decls: Set[str]) -> None:
             if isinstance(st, LetStmt):
-                _scan_e(st.init, decls)
+                if st.init is not None:
+                    _scan_e(st.init, decls)
                 decls |= _bind_names(st.bind)
+            elif isinstance(st, BlockYieldStmt):
+                if st.value is not None:
+                    _scan_e(st.value, decls)
             elif isinstance(st, AssignStmt):
                 _scan_e(st.target, decls)
                 _scan_e(st.value, decls)
@@ -2915,6 +3169,12 @@ class _FnBodyWalker:
 
     def _walk_stmt(self, stmt: Stmt) -> Tuple[_SymTrace, bool]:
         if isinstance(stmt, LetStmt):
+            if stmt.init is None or isinstance(stmt.init, UninitExpr):
+                if isinstance(stmt.bind, IdentBind):
+                    for a in stmt.attrs:
+                        if a.name == "storage" and a.args and a.args[0].value == "vm":
+                            self.vm_arrs.add(stmt.bind.name)
+                return _SymTrace.empty(), False
             t_init, ret = self._walk_expr(stmt.init)
             if isinstance(stmt.bind, IdentBind):
                 name = stmt.bind.name
@@ -2942,6 +3202,12 @@ class _FnBodyWalker:
                     if isinstance(stmt.init, IdentExpr) and stmt.init.name in self.subterm_of:
                         self.subterm_of[name] = self.subterm_of[stmt.init.name]
             return t_init, ret
+
+        if isinstance(stmt, BlockYieldStmt):
+            if stmt.value is not None:
+                t_val, _ = self._walk_expr(stmt.value)
+                return t_val, False
+            return _SymTrace.empty(), False
 
         if isinstance(stmt, AssignStmt):
             t_val, ret = self._walk_expr(stmt.value)
@@ -3014,8 +3280,9 @@ class _FnBodyWalker:
             (r_start.kind == "const" and r_start.val >= 0)
             or self._is_expr_nonneg(stmt.start, r_start)
         )
+        inc_extra = 1 if getattr(stmt, "inclusive", False) else 0
         if r_start.kind == "const" and r_end.kind == "const":
-            cnt = max(0, r_end.val - r_start.val)
+            cnt = max(0, r_end.val - r_start.val + inc_extra)
             iters = _SymPoly.const(cnt)
         elif r_start.kind == "const":
             sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
@@ -3023,11 +3290,11 @@ class _FnBodyWalker:
                 if r_start.val >= 0:
                     c_end = sp_end.const_val()
                     if c_end is not None:
-                        iters = _SymPoly.const(max(0, c_end - r_start.val))
+                        iters = _SymPoly.const(max(0, c_end - r_start.val + inc_extra))
                     else:
-                        iters = sp_end
+                        iters = sp_end + (_SymPoly.const(1) if inc_extra else _SymPoly.zero())
                 else:
-                    iters = sp_end + _SymPoly.const(-r_start.val)
+                    iters = sp_end + _SymPoly.const(-r_start.val + inc_extra)
         elif start_is_nonneg:
             sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
             if sp_end is not None:
@@ -3406,8 +3673,12 @@ class _FnBodyWalker:
                 ):
                     return "BAD"
             elif isinstance(st, LetStmt):
-                if self._mentions_assign(st.init, vname) or (
-                    not eff_prog and self._contains_continue(st.init, target_label=loop_label)
+                if st.init is not None and (
+                    self._mentions_assign(st.init, vname)
+                    or (
+                        not eff_prog
+                        and self._contains_continue(st.init, target_label=loop_label)
+                    )
                 ):
                     return "BAD"
             elif isinstance(st, (WhileStmt, ForStmt, ParForStmt)):
@@ -3627,7 +3898,7 @@ class _FnBodyWalker:
                     s.expr, target_label=target_label, in_inner_loop=in_inner_loop
                 ):
                     return True
-                elif isinstance(s, LetStmt) and _FnBodyWalker._contains_continue(
+                elif isinstance(s, LetStmt) and s.init is not None and _FnBodyWalker._contains_continue(
                     s.init, target_label=target_label, in_inner_loop=in_inner_loop
                 ):
                     return True
@@ -3780,7 +4051,7 @@ class _FnBodyWalker:
                         return True
                 elif isinstance(s, ExprStmt) and _FnBodyWalker._mentions_assign(s.expr, vname):
                     return True
-                elif isinstance(s, LetStmt) and _FnBodyWalker._mentions_assign(s.init, vname):
+                elif isinstance(s, LetStmt) and s.init is not None and _FnBodyWalker._mentions_assign(s.init, vname):
                     return True
                 elif isinstance(s, WhileStmt) and (
                     _FnBodyWalker._mentions_assign(s.cond, vname)
@@ -3841,7 +4112,7 @@ class _FnBodyWalker:
                     if not _FnBodyWalker._all_assigns_monotone(s.expr, vname, direction):
                         return False
                 elif isinstance(s, LetStmt):
-                    if not _FnBodyWalker._all_assigns_monotone(s.init, vname, direction):
+                    if s.init is not None and not _FnBodyWalker._all_assigns_monotone(s.init, vname, direction):
                         return False
                 elif isinstance(s, WhileStmt):
                     if not _FnBodyWalker._all_assigns_monotone(
@@ -4089,6 +4360,32 @@ class _FnBodyWalker:
         if isinstance(expr, ArrayRepeatExpr):
             tv, _ = self._walk_expr(expr.value)
             return tv, False
+
+        if isinstance(expr, ArrayFillExpr):
+            acc = _SymTrace.empty()
+            for pe in expr.prefix:
+                tp, _ = self._walk_expr(pe)
+                acc = acc.seq(tp)
+            for ent in expr.entries:
+                ts, _ = self._walk_expr(ent.start)
+                acc = acc.seq(ts)
+                if ent.end is not None:
+                    te, _ = self._walk_expr(ent.end)
+                    acc = acc.seq(te)
+                tv, _ = self._walk_expr(ent.value)
+                acc = acc.seq(tv)
+            if expr.fill is not None:
+                tf, _ = self._walk_expr(expr.fill)
+                acc = acc.seq(tf)
+            return acc, False
+
+        if isinstance(expr, RangeExpr):
+            ts, _ = self._walk_expr(expr.start)
+            te, _ = self._walk_expr(expr.end)
+            return ts.seq(te), False
+
+        if isinstance(expr, UninitExpr):
+            return _SymTrace.empty(), False
 
         if isinstance(expr, ArrayLitExpr):
             acc = _SymTrace.empty()
@@ -4353,6 +4650,7 @@ __all__ = [
     "check_farkas_int",
     "check_unbounded_ray_int",
     "check_c11_lp_i64_fit",
+    "find_affine_collision_counterexample",
     "LpResult",
     "solve_lp_exact_q",
     "FnAaraCertificate",

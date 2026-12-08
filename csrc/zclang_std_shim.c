@@ -82,44 +82,8 @@ typedef int zc_os_sock_t;
 #define ZC_OS_INVALID_SOCK (-1)
 #endif
 
-#if defined(_MSC_VER) && !defined(__clang__)
-typedef volatile LONG zc_spinlock_t;
-#define ZC_SPINLOCK_INIT 0L
-
-static inline int zc_spinlock_try_lock(zc_spinlock_t *lock) {
-    return InterlockedExchange(lock, 1L) == 0L;
-}
-
-static inline void zc_spinlock_lock(zc_spinlock_t *lock) {
-    while (InterlockedExchange(lock, 1L) != 0L) {
-        /* spin */
-    }
-}
-
-static inline void zc_spinlock_unlock(zc_spinlock_t *lock) {
-    InterlockedExchange(lock, 0L);
-}
-#else
-#include <stdatomic.h>
-typedef atomic_flag zc_spinlock_t;
-#define ZC_SPINLOCK_INIT ATOMIC_FLAG_INIT
-
-static inline int zc_spinlock_try_lock(zc_spinlock_t *lock) {
-    return !atomic_flag_test_and_set_explicit(lock, memory_order_acquire);
-}
-
-static inline void zc_spinlock_lock(zc_spinlock_t *lock) {
-    while (atomic_flag_test_and_set_explicit(lock, memory_order_acquire)) {
-#if ZC_SHIM_HAVE_DATAPLANE_HEADER
-        zc_dp_cpu_pause();
-#endif
-    }
-}
-
-static inline void zc_spinlock_unlock(zc_spinlock_t *lock) {
-    atomic_flag_clear_explicit(lock, memory_order_release);
-}
-#endif
+#define ZC_SHIM_IMPL_TU 1
+#include "zclang_std_shim_inline.h"
 
 /* -------------------------------------------------------------------------
  * Forward prototypes matching ZcLang `extern "C"` signatures
@@ -276,28 +240,7 @@ static int32_t zc_std_copy_cpath(const uint8_t *path, int64_t path_len, char out
  * ========================================================================= */
 
 uint64_t zc_std_now_ns(void) {
-#ifdef _WIN32
-    LARGE_INTEGER freq;
-    LARGE_INTEGER cnt;
-    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
-        return 0u;
-    }
-    if (!QueryPerformanceCounter(&cnt) || cnt.QuadPart < 0) {
-        return 0u;
-    }
-    uint64_t ticks = (uint64_t)cnt.QuadPart;
-    uint64_t hz = (uint64_t)freq.QuadPart;
-    uint64_t secs = ticks / hz;
-    uint64_t rem = ticks % hz;
-    return secs * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / hz;
-#else
-    struct timespec ts;
-    memset(&ts, 0, sizeof(ts));
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0u;
-    }
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
-#endif
+    return zc_std_now_ns_inline();
 }
 
 /* =========================================================================
@@ -479,14 +422,12 @@ static int zc_set_nonblock_cloexec(int fd) {
 #endif
 
 static int zc_udp_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_udp_pool, sizeof(g_zc_udp_pool[0]), ZC_STD_MAX_UDP_SOCKETS);
+    if (idx < 0) {
         return -1;
     }
-    for (unsigned i = 0u; i < ZC_STD_MAX_UDP_SOCKETS; ++i) {
-        if (g_zc_udp_pool[i].in_use && !g_zc_udp_pool[i].closing &&
-            handle == (const void *)&g_zc_udp_pool[i]) {
-            return (int)i;
-        }
+    if (g_zc_udp_pool[(unsigned)idx].in_use && !g_zc_udp_pool[(unsigned)idx].closing) {
+        return idx;
     }
     return -1;
 }
@@ -803,6 +744,23 @@ int64_t zc_std_udp_recv(void *sock, uint8_t *buf, int64_t cap) {
         result = (int64_t)got;
     }
 #else
+    /* Hot-path: try non-blocking recvfrom() first (1 syscall, 0 poll/clock_gettime)
+     * before falling back to poll(fd + wake_pipe) for blocking/timeout/close-safety. */
+    if (!zc_udp_is_closing_idx(idx)) {
+        slen = (socklen_t)sizeof(src);
+        ssize_t fast_got = recvfrom(fd, (void *)buf, (size_t)eff_cap, MSG_DONTWAIT,
+                                    (struct sockaddr *)&src, &slen);
+        if (fast_got >= 0) {
+            zc_udp_release_fd(idx);
+            return (int64_t)fast_got;
+        }
+        int fe = errno;
+        if (fe != EAGAIN && fe != EWOULDBLOCK && fe != EINTR) {
+            zc_udp_release_fd(idx);
+            return (fe > 0) ? (int64_t)(-fe) : (int64_t)(-1);
+        }
+    }
+
     uint64_t deadline_ns = 0u;
     if (timeout_ms > 0u) {
         uint64_t now_ns = zc_std_now_ns();
@@ -1136,14 +1094,9 @@ static int32_t zc_arena_status_to_errno(ZcBootArenaStatus st) {
 }
 
 static int zc_arena_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_BOOT_ARENAS; ++i) {
-        if (g_zc_arena_pool[i].in_use &&
-            handle == (const void *)&g_zc_arena_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_arena_pool, sizeof(g_zc_arena_pool[0]), ZC_STD_MAX_BOOT_ARENAS);
+    if (idx >= 0 && g_zc_arena_pool[(unsigned)idx].in_use) {
+        return idx;
     }
     return -1;
 }
@@ -1392,14 +1345,9 @@ static void zc_shim_io_ring_reclaim_all_completed(ZcIoBatchRing *ring) {
 #endif
 
 static int zc_uring_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_URINGS; ++i) {
-        if (g_zc_uring_pool[i].in_use && g_zc_uring_pool[i].ready &&
-            handle == (const void *)&g_zc_uring_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_uring_pool, sizeof(g_zc_uring_pool[0]), ZC_STD_MAX_URINGS);
+    if (idx >= 0 && g_zc_uring_pool[(unsigned)idx].in_use && g_zc_uring_pool[(unsigned)idx].ready) {
+        return idx;
     }
     return -1;
 }
@@ -1879,48 +1827,41 @@ int32_t zc_std_uring_close(void *uh) {
 #if ZC_SHIM_HAVE_DATAPLANE_HEADER
 
 typedef struct {
-    uint8_t       in_use;
-    uint8_t       ready;
-    uint32_t      refcnt;
-    zc_spinlock_t op_lock;
-    ZcUmemChannel ch;
+    uint8_t         in_use;
+    zc_slot_state_t state;
+    zc_spinlock_t   tx_lock;
+    zc_spinlock_t   rx_lock;
+    ZcUmemChannel   ch;
 } ZcStdUmemSlot;
 
 static ZcStdUmemSlot g_zc_umem_pool[ZC_STD_MAX_UMEMS];
 static zc_spinlock_t g_zc_umem_pool_lock = ZC_SPINLOCK_INIT;
 
 static int zc_umem_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_UMEMS; ++i) {
-        if (g_zc_umem_pool[i].in_use && g_zc_umem_pool[i].ready &&
-            handle == (const void *)&g_zc_umem_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_umem_pool, sizeof(g_zc_umem_pool[0]), ZC_STD_MAX_UMEMS);
+    if (idx >= 0 && g_zc_umem_pool[(unsigned)idx].in_use &&
+        zc_slot_state_is_ready(&g_zc_umem_pool[(unsigned)idx].state)) {
+        return idx;
     }
     return -1;
 }
 
-static int zc_umem_acquire_slot(const void *handle) {
-    zc_spinlock_lock(&g_zc_umem_pool_lock);
-    int idx = zc_umem_slot_index_locked(handle);
-    if (idx >= 0) {
-        g_zc_umem_pool[(unsigned)idx].refcnt++;
+static inline int zc_umem_acquire_slot(const void *handle) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_umem_pool, sizeof(g_zc_umem_pool[0]), ZC_STD_MAX_UMEMS);
+    if (idx < 0) {
+        return -1;
     }
-    zc_spinlock_unlock(&g_zc_umem_pool_lock);
+    if (!zc_slot_state_acquire(&g_zc_umem_pool[(unsigned)idx].state)) {
+        return -1;
+    }
     return idx;
 }
 
-static void zc_umem_release_slot(int idx) {
+static inline void zc_umem_release_slot(int idx) {
     if (idx < 0 || (unsigned)idx >= ZC_STD_MAX_UMEMS) {
         return;
     }
-    zc_spinlock_lock(&g_zc_umem_pool_lock);
-    if (g_zc_umem_pool[(unsigned)idx].refcnt > 0u) {
-        g_zc_umem_pool[(unsigned)idx].refcnt--;
-    }
-    zc_spinlock_unlock(&g_zc_umem_pool_lock);
+    zc_slot_state_release(&g_zc_umem_pool[(unsigned)idx].state);
 }
 
 void *zc_std_umem_open(uint32_t frame_count, uint32_t frame_size, bool coprime_stride, int32_t *out_err) {
@@ -1933,9 +1874,9 @@ void *zc_std_umem_open(uint32_t frame_count, uint32_t frame_size, bool coprime_s
     for (unsigned i = 0u; i < ZC_STD_MAX_UMEMS; ++i) {
         if (!g_zc_umem_pool[i].in_use) {
             g_zc_umem_pool[i].in_use = 1u;
-            g_zc_umem_pool[i].ready = 0u;
-            g_zc_umem_pool[i].refcnt = 0u;
-            zc_spinlock_unlock(&g_zc_umem_pool[i].op_lock);
+            zc_slot_state_init(&g_zc_umem_pool[i].state, 0u);
+            zc_spinlock_unlock(&g_zc_umem_pool[i].tx_lock);
+            zc_spinlock_unlock(&g_zc_umem_pool[i].rx_lock);
             slot = (int)i;
             break;
         }
@@ -1954,8 +1895,8 @@ void *zc_std_umem_open(uint32_t frame_count, uint32_t frame_size, bool coprime_s
                  : zc_umem_channel_open(&g_zc_umem_pool[(unsigned)slot].ch, frame_count, frame_size);
     if (rc != 0) {
         zc_spinlock_lock(&g_zc_umem_pool_lock);
+        zc_slot_state_init(&g_zc_umem_pool[(unsigned)slot].state, 0u);
         g_zc_umem_pool[(unsigned)slot].in_use = 0u;
-        g_zc_umem_pool[(unsigned)slot].ready = 0u;
         zc_spinlock_unlock(&g_zc_umem_pool_lock);
         if (out_err != NULL) {
             *out_err = (int32_t)rc;
@@ -1963,18 +1904,17 @@ void *zc_std_umem_open(uint32_t frame_count, uint32_t frame_size, bool coprime_s
         return NULL;
     }
 
-    zc_spinlock_lock(&g_zc_umem_pool_lock);
-    g_zc_umem_pool[(unsigned)slot].ready = 1u;
-    zc_spinlock_unlock(&g_zc_umem_pool_lock);
-
+    zc_slot_state_init(&g_zc_umem_pool[(unsigned)slot].state, ZC_SLOT_READY_BIT);
     return (void *)&g_zc_umem_pool[(unsigned)slot];
 }
 
 bool zc_std_umem_is_valid(void *h) {
-    zc_spinlock_lock(&g_zc_umem_pool_lock);
-    int idx = zc_umem_slot_index_locked(h);
-    bool ok = (idx >= 0) && (g_zc_umem_pool[(unsigned)idx].ch.shm != NULL);
-    zc_spinlock_unlock(&g_zc_umem_pool_lock);
+    int idx = zc_umem_acquire_slot(h);
+    if (idx < 0) {
+        return false;
+    }
+    bool ok = (g_zc_umem_pool[(unsigned)idx].ch.shm != NULL);
+    zc_umem_release_slot(idx);
     return ok;
 }
 
@@ -1984,9 +1924,7 @@ uint32_t zc_std_umem_frame_stride(void *h) {
         return 0u;
     }
     ZcStdUmemSlot *slot = &g_zc_umem_pool[(unsigned)idx];
-    zc_spinlock_lock(&slot->op_lock);
     uint32_t stride = (slot->ch.shm != NULL) ? slot->ch.frame_stride : 0u;
-    zc_spinlock_unlock(&slot->op_lock);
     zc_umem_release_slot(idx);
     return stride;
 }
@@ -1997,9 +1935,7 @@ uint32_t zc_std_umem_in_flight(void *h) {
         return 0u;
     }
     ZcStdUmemSlot *slot = &g_zc_umem_pool[(unsigned)idx];
-    zc_spinlock_lock(&slot->op_lock);
     uint32_t inflight = zc_umem_total_in_flight(&slot->ch);
-    zc_spinlock_unlock(&slot->op_lock);
     zc_umem_release_slot(idx);
     return inflight;
 }
@@ -2010,9 +1946,7 @@ uint64_t zc_std_umem_hot_syscalls(void *h) {
         return 0u;
     }
     ZcStdUmemSlot *slot = &g_zc_umem_pool[(unsigned)idx];
-    zc_spinlock_lock(&slot->op_lock);
     uint64_t sys = (slot->ch.shm != NULL) ? slot->ch.hot_path_syscalls : 0u;
-    zc_spinlock_unlock(&slot->op_lock);
     zc_umem_release_slot(idx);
     return sys;
 }
@@ -2040,9 +1974,9 @@ int64_t zc_std_umem_send_batch(void *h, const uint8_t *flat_buf, int64_t flat_le
     }
 
     ZcStdUmemSlot *slot = &g_zc_umem_pool[(unsigned)idx];
-    zc_spinlock_lock(&slot->op_lock);
+    zc_spinlock_lock(&slot->tx_lock);
     int rc = zc_umem_send_batch(&slot->ch, flat_buf, pkt_len, count);
-    zc_spinlock_unlock(&slot->op_lock);
+    zc_spinlock_unlock(&slot->tx_lock);
     zc_umem_release_slot(idx);
     return (int64_t)rc;
 }
@@ -2072,12 +2006,14 @@ int64_t zc_std_umem_recv_batch(void *h, uint8_t *flat_buf, int64_t flat_len,
     }
 
     ZcStdUmemSlot *slot = &g_zc_umem_pool[(unsigned)idx];
-    zc_spinlock_lock(&slot->op_lock);
+    zc_spinlock_lock(&slot->rx_lock);
     int rc = zc_umem_recv_batch(&slot->ch, flat_buf, pkt_stride, max_count);
+    zc_spinlock_unlock(&slot->rx_lock);
     if (rc > 0) {
+        zc_spinlock_lock(&slot->tx_lock);
         (void)zc_umem_tx_reclaim(&slot->ch);
+        zc_spinlock_unlock(&slot->tx_lock);
     }
-    zc_spinlock_unlock(&slot->op_lock);
     zc_umem_release_slot(idx);
     return (int64_t)rc;
 }
@@ -2090,18 +2026,21 @@ int32_t zc_std_umem_close(void *h) {
         return -9; /* -EBADF */
     }
     ZcStdUmemSlot *slot = &g_zc_umem_pool[(unsigned)idx];
-    if (slot->refcnt > 0u) {
+    if (!zc_slot_state_try_close_idle(&slot->state)) {
         zc_spinlock_unlock(&g_zc_umem_pool_lock);
         return -16; /* -EBUSY */
     }
 
-    zc_spinlock_lock(&slot->op_lock);
+    zc_spinlock_lock(&slot->tx_lock);
+    zc_spinlock_lock(&slot->rx_lock);
     int rc = zc_umem_channel_close(&slot->ch);
-    zc_spinlock_unlock(&slot->op_lock);
+    zc_spinlock_unlock(&slot->rx_lock);
+    zc_spinlock_unlock(&slot->tx_lock);
 
     if (rc == 0) {
-        slot->ready = 0u;
         slot->in_use = 0u;
+    } else {
+        zc_slot_state_init(&slot->state, ZC_SLOT_READY_BIT);
     }
     zc_spinlock_unlock(&g_zc_umem_pool_lock);
     if (rc == -EBUSY) {
@@ -2143,14 +2082,10 @@ static ZcStdMmapSlot g_zc_mmap_pool[ZC_STD_MAX_MMAPS];
 static zc_spinlock_t g_zc_mmap_pool_lock = ZC_SPINLOCK_INIT;
 
 static int zc_mmap_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_MMAPS; ++i) {
-        if (g_zc_mmap_pool[i].in_use && g_zc_mmap_pool[i].ready && !g_zc_mmap_pool[i].closing &&
-            handle == (const void *)&g_zc_mmap_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_mmap_pool, sizeof(g_zc_mmap_pool[0]), ZC_STD_MAX_MMAPS);
+    if (idx >= 0 && g_zc_mmap_pool[(unsigned)idx].in_use &&
+        g_zc_mmap_pool[(unsigned)idx].ready && !g_zc_mmap_pool[(unsigned)idx].closing) {
+        return idx;
     }
     return -1;
 }
@@ -2321,9 +2256,7 @@ uint64_t zc_std_mmap_len(void *h) {
         return 0u;
     }
     ZcStdMmapSlot *slot = &g_zc_mmap_pool[(unsigned)idx];
-    zc_spinlock_lock(&slot->op_lock);
     uint64_t len = (uint64_t)zc_mmap_len(&slot->mf);
-    zc_spinlock_unlock(&slot->op_lock);
     zc_mmap_release_slot(idx);
     return len;
 }
@@ -2338,9 +2271,7 @@ int64_t zc_std_mmap_read(void *h, uint64_t offset, uint8_t *dst, int64_t dst_len
         return -9; /* -EBADF */
     }
     ZcStdMmapSlot *slot = &g_zc_mmap_pool[(unsigned)idx];
-    zc_spinlock_lock(&slot->op_lock);
     int rc = zc_mmap_read_slice(&slot->mf, (size_t)offset, dst, (size_t)dst_len);
-    zc_spinlock_unlock(&slot->op_lock);
     zc_mmap_release_slot(idx);
     return (rc < 0) ? (int64_t)rc : dst_len;
 }
@@ -2485,27 +2416,33 @@ static int32_t zc_vmem_status_to_errno(ZcVmemStatus st) {
 }
 
 /* -------------------------------------------------------------------------
- * 1. VmemVec (`ZcVmemVec`)
+ * 1. VmemVec (`ZcVmemVec`) — shared pool exported for `zclang_std_shim_inline.h`
  * ------------------------------------------------------------------------- */
 
-typedef struct {
-    uint8_t   in_use;
-    ZcVmemVec vec;
-} ZcStdVvecSlot;
-
-static ZcStdVvecSlot g_zc_vvec_pool[ZC_STD_MAX_VMEM_SLOTS];
+ZcStdVvecSlot g_zc_vvec_pool[ZC_STD_MAX_VMEM_SLOTS];
 static zc_spinlock_t g_zc_vvec_lock = ZC_SPINLOCK_INIT;
 
 static int zc_vvec_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_VMEM_SLOTS; ++i) {
-        if (g_zc_vvec_pool[i].in_use && handle == (const void *)&g_zc_vvec_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_vvec_pool, sizeof(g_zc_vvec_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx >= 0 && g_zc_vvec_pool[(unsigned)idx].in_use) {
+        return idx;
     }
     return -1;
+}
+
+static inline int zc_vvec_lock_slot(const void *handle) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_vvec_pool, sizeof(g_zc_vvec_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx < 0) {
+        return -1;
+    }
+    if (!zc_slot_state_lock_excl(&g_zc_vvec_pool[(unsigned)idx].state)) {
+        return -1;
+    }
+    return idx;
+}
+
+static inline void zc_vvec_unlock_slot(int idx) {
+    zc_slot_state_unlock_excl(&g_zc_vvec_pool[(unsigned)idx].state);
 }
 
 void *zc_std_vvec_open(uint64_t reserve_bytes, uint64_t commit_gran, int32_t *out_err) {
@@ -2536,6 +2473,7 @@ void *zc_std_vvec_open(uint64_t reserve_bytes, uint64_t commit_gran, int32_t *ou
         if (!g_zc_vvec_pool[i].in_use) {
             g_zc_vvec_pool[i].in_use = 1u;
             g_zc_vvec_pool[i].vec = tmp;
+            zc_slot_state_init(&g_zc_vvec_pool[i].state, ZC_SLOT_READY_BIT);
             slot = (int)i;
             break;
         }
@@ -2553,80 +2491,44 @@ void *zc_std_vvec_open(uint64_t reserve_bytes, uint64_t commit_gran, int32_t *ou
 }
 
 bool zc_std_vvec_is_valid(void *h) {
-    zc_spinlock_lock(&g_zc_vvec_lock);
-    int idx = zc_vvec_slot_index_locked(h);
-    bool ok = (idx >= 0) && (g_zc_vvec_pool[(unsigned)idx].vec.region.base != NULL);
-    zc_spinlock_unlock(&g_zc_vvec_lock);
+    int idx = zc_vvec_lock_slot(h);
+    if (idx < 0) {
+        return false;
+    }
+    bool ok = (g_zc_vvec_pool[(unsigned)idx].vec.region.base != NULL);
+    zc_vvec_unlock_slot(idx);
     return ok;
 }
 
 int32_t zc_std_vvec_push_u64(void *h, uint64_t v) {
-    zc_spinlock_lock(&g_zc_vvec_lock);
-    int idx = zc_vvec_slot_index_locked(h);
-    int32_t rc = -9; /* -EBADF */
-    if (idx >= 0) {
-        ZcVmemStatus st = zc_vvec_push_u64(&g_zc_vvec_pool[(unsigned)idx].vec, v);
-        rc = zc_vmem_status_to_errno(st);
-    }
-    zc_spinlock_unlock(&g_zc_vvec_lock);
-    return rc;
+    return zc_std_vvec_push_u64_inline(h, v);
 }
 
 uint64_t zc_std_vvec_get_u64(void *h, uint64_t idx, int32_t *out_err) {
-    if (out_err != NULL) {
-        *out_err = 0;
-    }
-    if (idx > (uint64_t)SIZE_MAX) {
-        if (out_err != NULL) {
-            *out_err = -34; /* -ERANGE */
-        }
-        return 0u;
-    }
-
-    uint64_t val = 0u;
-    int32_t err = 0;
-
-    zc_spinlock_lock(&g_zc_vvec_lock);
-    int sidx = zc_vvec_slot_index_locked(h);
-    if (sidx < 0) {
-        err = -9; /* -EBADF */
-    } else {
-        ZcVmemStatus st = zc_vvec_try_at_u64(&g_zc_vvec_pool[(unsigned)sidx].vec, (size_t)idx, &val);
-        err = zc_vmem_status_to_errno(st);
-    }
-    zc_spinlock_unlock(&g_zc_vvec_lock);
-
-    if (out_err != NULL) {
-        *out_err = err;
-    }
-    return (err == 0) ? val : 0u;
+    return zc_std_vvec_get_u64_inline(h, idx, out_err);
 }
 
 uint64_t zc_std_vvec_len_u64(void *h) {
-    zc_spinlock_lock(&g_zc_vvec_lock);
-    int idx = zc_vvec_slot_index_locked(h);
-    uint64_t len = (idx >= 0) ? (uint64_t)zc_vvec_len_u64(&g_zc_vvec_pool[(unsigned)idx].vec) : 0u;
-    zc_spinlock_unlock(&g_zc_vvec_lock);
-    return len;
+    return zc_std_vvec_len_inline(h);
 }
 
 uint64_t zc_std_vvec_base_addr(void *h) {
-    zc_spinlock_lock(&g_zc_vvec_lock);
-    int idx = zc_vvec_slot_index_locked(h);
-    uint64_t addr = (idx >= 0)
-                        ? (uint64_t)(uintptr_t)g_zc_vvec_pool[(unsigned)idx].vec.region.base
-                        : 0u;
-    zc_spinlock_unlock(&g_zc_vvec_lock);
+    int idx = zc_vvec_lock_slot(h);
+    if (idx < 0) {
+        return 0u;
+    }
+    uint64_t addr = (uint64_t)(uintptr_t)g_zc_vvec_pool[(unsigned)idx].vec.region.base;
+    zc_vvec_unlock_slot(idx);
     return addr;
 }
 
 uint64_t zc_std_vvec_committed(void *h) {
-    zc_spinlock_lock(&g_zc_vvec_lock);
-    int idx = zc_vvec_slot_index_locked(h);
-    uint64_t cb = (idx >= 0)
-                      ? (uint64_t)g_zc_vvec_pool[(unsigned)idx].vec.region.committed_bytes
-                      : 0u;
-    zc_spinlock_unlock(&g_zc_vvec_lock);
+    int idx = zc_vvec_lock_slot(h);
+    if (idx < 0) {
+        return 0u;
+    }
+    uint64_t cb = (uint64_t)g_zc_vvec_pool[(unsigned)idx].vec.region.committed_bytes;
+    zc_vvec_unlock_slot(idx);
     return cb;
 }
 
@@ -2634,20 +2536,18 @@ int32_t zc_std_vvec_decommit(void *h, uint64_t keep_bytes) {
     if (keep_bytes > (uint64_t)SIZE_MAX) {
         return -22; /* -EINVAL */
     }
-    zc_spinlock_lock(&g_zc_vvec_lock);
-    int idx = zc_vvec_slot_index_locked(h);
-    int32_t rc = -9; /* -EBADF */
-    if (idx >= 0) {
-        ZcVmemVec *v = &g_zc_vvec_pool[(unsigned)idx].vec;
-        ZcVmemStatus st = zc_vmem_decommit(&v->region, (size_t)keep_bytes);
-        if (st == ZC_VMEM_OK && v->len_bytes > (size_t)keep_bytes) {
-            v->len_bytes = (size_t)keep_bytes;
-            v->region.used_bytes = v->len_bytes;
-        }
-        rc = zc_vmem_status_to_errno(st);
+    int idx = zc_vvec_lock_slot(h);
+    if (idx < 0) {
+        return -9; /* -EBADF */
     }
-    zc_spinlock_unlock(&g_zc_vvec_lock);
-    return rc;
+    ZcVmemVec *v = &g_zc_vvec_pool[(unsigned)idx].vec;
+    ZcVmemStatus st = zc_vmem_decommit(&v->region, (size_t)keep_bytes);
+    if (st == ZC_VMEM_OK && v->len_bytes > (size_t)keep_bytes) {
+        v->len_bytes = (size_t)keep_bytes;
+        v->region.used_bytes = v->len_bytes;
+    }
+    zc_vvec_unlock_slot(idx);
+    return zc_vmem_status_to_errno(st);
 }
 
 void zc_std_vvec_close(void *h) {
@@ -2658,8 +2558,11 @@ void zc_std_vvec_close(void *h) {
     zc_spinlock_lock(&g_zc_vvec_lock);
     int idx = zc_vvec_slot_index_locked(h);
     if (idx >= 0) {
-        tmp = g_zc_vvec_pool[(unsigned)idx].vec;
-        memset(&g_zc_vvec_pool[(unsigned)idx], 0, sizeof(ZcStdVvecSlot));
+        ZcStdVvecSlot *slot = &g_zc_vvec_pool[(unsigned)idx];
+        zc_slot_state_close_drain(&slot->state);
+        tmp = slot->vec;
+        memset(&slot->vec, 0, sizeof(slot->vec));
+        slot->in_use = 0u;
         had_slot = true;
     }
     zc_spinlock_unlock(&g_zc_vvec_lock);
@@ -2682,13 +2585,9 @@ static ZcStdTapeSlot g_zc_tape_pool[ZC_STD_MAX_VMEM_SLOTS];
 static zc_spinlock_t g_zc_tape_lock = ZC_SPINLOCK_INIT;
 
 static int zc_tape_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_VMEM_SLOTS; ++i) {
-        if (g_zc_tape_pool[i].in_use && handle == (const void *)&g_zc_tape_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_tape_pool, sizeof(g_zc_tape_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx >= 0 && g_zc_tape_pool[(unsigned)idx].in_use) {
+        return idx;
     }
     return -1;
 }
@@ -2873,13 +2772,9 @@ static ZcStdSmapSlot g_zc_smap_pool[ZC_STD_MAX_VMEM_SLOTS];
 static zc_spinlock_t g_zc_smap_lock = ZC_SPINLOCK_INIT;
 
 static int zc_smap_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_VMEM_SLOTS; ++i) {
-        if (g_zc_smap_pool[i].in_use && handle == (const void *)&g_zc_smap_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_smap_pool, sizeof(g_zc_smap_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx >= 0 && g_zc_smap_pool[(unsigned)idx].in_use) {
+        return idx;
     }
     return -1;
 }
@@ -3025,13 +2920,9 @@ static ZcStdCsrSlot  g_zc_csr_pool[ZC_STD_MAX_VMEM_SLOTS];
 static zc_spinlock_t g_zc_csr_lock = ZC_SPINLOCK_INIT;
 
 static int zc_csr_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_VMEM_SLOTS; ++i) {
-        if (g_zc_csr_pool[i].in_use && handle == (const void *)&g_zc_csr_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_csr_pool, sizeof(g_zc_csr_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx >= 0 && g_zc_csr_pool[(unsigned)idx].in_use) {
+        return idx;
     }
     return -1;
 }
@@ -3302,14 +3193,9 @@ static ZcStdNvmeSlot g_zc_nvme_pool[ZC_STD_MAX_NVME_RINGS];
 static zc_spinlock_t g_zc_nvme_pool_lock = ZC_SPINLOCK_INIT;
 
 static int zc_nvme_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_NVME_RINGS; ++i) {
-        if (g_zc_nvme_pool[i].in_use && g_zc_nvme_pool[i].ready &&
-            handle == (const void *)&g_zc_nvme_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_nvme_pool, sizeof(g_zc_nvme_pool[0]), ZC_STD_MAX_NVME_RINGS);
+    if (idx >= 0 && g_zc_nvme_pool[(unsigned)idx].in_use && g_zc_nvme_pool[(unsigned)idx].ready) {
+        return idx;
     }
     return -1;
 }
@@ -3800,48 +3686,39 @@ uint64_t zc_std_nvme_stream_dot_u4(void *ring_h, const uint8_t *path, int64_t pa
  * ------------------------------------------------------------------------- */
 
 typedef struct {
-    uint8_t     in_use;
-    uint8_t     ready;
-    uint32_t    refcnt;
-    ZcUmaBuffer buf;
+    uint8_t         in_use;
+    zc_slot_state_t state;
+    ZcUmaBuffer     buf;
 } ZcStdUmaSlot;
 
 static ZcStdUmaSlot  g_zc_uma_pool[ZC_STD_MAX_UMA_SLOTS];
 static zc_spinlock_t g_zc_uma_pool_lock = ZC_SPINLOCK_INIT;
 
 static int zc_uma_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_UMA_SLOTS; ++i) {
-        if (g_zc_uma_pool[i].in_use && g_zc_uma_pool[i].ready &&
-            handle == (const void *)&g_zc_uma_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_uma_pool, sizeof(g_zc_uma_pool[0]), ZC_STD_MAX_UMA_SLOTS);
+    if (idx >= 0 && g_zc_uma_pool[(unsigned)idx].in_use &&
+        zc_slot_state_is_ready(&g_zc_uma_pool[(unsigned)idx].state)) {
+        return idx;
     }
     return -1;
 }
 
-static int zc_uma_acquire_slot(const void *handle) {
-    zc_spinlock_lock(&g_zc_uma_pool_lock);
-    int idx = zc_uma_slot_index_locked(handle);
-    if (idx >= 0) {
-        g_zc_uma_pool[(unsigned)idx].refcnt++;
+static inline int zc_uma_acquire_slot(const void *handle) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_uma_pool, sizeof(g_zc_uma_pool[0]), ZC_STD_MAX_UMA_SLOTS);
+    if (idx < 0) {
+        return -1;
     }
-    zc_spinlock_unlock(&g_zc_uma_pool_lock);
+    if (!zc_slot_state_acquire(&g_zc_uma_pool[(unsigned)idx].state)) {
+        return -1;
+    }
     return idx;
 }
 
-static void zc_uma_release_slot(int idx) {
+static inline void zc_uma_release_slot(int idx) {
     if (idx < 0 || (unsigned)idx >= ZC_STD_MAX_UMA_SLOTS) {
         return;
     }
-    zc_spinlock_lock(&g_zc_uma_pool_lock);
-    ZcStdUmaSlot *slot = &g_zc_uma_pool[(unsigned)idx];
-    if (slot->refcnt > 0u) {
-        slot->refcnt--;
-    }
-    zc_spinlock_unlock(&g_zc_uma_pool_lock);
+    zc_slot_state_release(&g_zc_uma_pool[(unsigned)idx].state);
 }
 
 void *zc_std_uma_open(uint64_t bytes, uint32_t coherency_mode, int32_t *out_err) {
@@ -3862,8 +3739,7 @@ void *zc_std_uma_open(uint64_t bytes, uint32_t coherency_mode, int32_t *out_err)
     for (unsigned i = 0u; i < ZC_STD_MAX_UMA_SLOTS; ++i) {
         if (!g_zc_uma_pool[i].in_use) {
             g_zc_uma_pool[i].in_use = 1u;
-            g_zc_uma_pool[i].ready  = 0u;
-            g_zc_uma_pool[i].refcnt = 0u;
+            zc_slot_state_init(&g_zc_uma_pool[i].state, 0u);
             slot = (int)i;
             break;
         }
@@ -3882,8 +3758,8 @@ void *zc_std_uma_open(uint64_t bytes, uint32_t coherency_mode, int32_t *out_err)
                          (ZcDmaCoherency)coherency_mode);
     if (rc != 0) {
         zc_spinlock_lock(&g_zc_uma_pool_lock);
+        zc_slot_state_init(&g_zc_uma_pool[(unsigned)slot].state, 0u);
         g_zc_uma_pool[(unsigned)slot].in_use = 0u;
-        g_zc_uma_pool[(unsigned)slot].ready  = 0u;
         zc_spinlock_unlock(&g_zc_uma_pool_lock);
         if (out_err != NULL) {
             *out_err = (int32_t)rc;
@@ -3891,17 +3767,17 @@ void *zc_std_uma_open(uint64_t bytes, uint32_t coherency_mode, int32_t *out_err)
         return NULL;
     }
 
-    zc_spinlock_lock(&g_zc_uma_pool_lock);
-    g_zc_uma_pool[(unsigned)slot].ready = 1u;
-    zc_spinlock_unlock(&g_zc_uma_pool_lock);
+    zc_slot_state_init(&g_zc_uma_pool[(unsigned)slot].state, ZC_SLOT_READY_BIT);
     return (void *)&g_zc_uma_pool[(unsigned)slot];
 }
 
 bool zc_std_uma_is_valid(void *h) {
-    zc_spinlock_lock(&g_zc_uma_pool_lock);
-    int idx = zc_uma_slot_index_locked(h);
-    bool ok = (idx >= 0) && (g_zc_uma_pool[(unsigned)idx].buf.base != NULL);
-    zc_spinlock_unlock(&g_zc_uma_pool_lock);
+    int idx = zc_uma_acquire_slot(h);
+    if (idx < 0) {
+        return false;
+    }
+    bool ok = (g_zc_uma_pool[(unsigned)idx].buf.base != NULL);
+    zc_uma_release_slot(idx);
     return ok;
 }
 
@@ -4071,14 +3947,15 @@ int32_t zc_std_uma_close(void *h) {
         return -9; /* -EBADF */
     }
     ZcStdUmaSlot *slot = &g_zc_uma_pool[(unsigned)idx];
-    if (slot->refcnt > 0u) {
+    if (!zc_slot_state_try_close_idle(&slot->state)) {
         zc_spinlock_unlock(&g_zc_uma_pool_lock);
         return -EBUSY;
     }
     int rc = zc_uma_close(&slot->buf);
     if (rc == 0) {
-        slot->ready  = 0u;
         slot->in_use = 0u;
+    } else {
+        zc_slot_state_init(&slot->state, ZC_SLOT_READY_BIT);
     }
     zc_spinlock_unlock(&g_zc_uma_pool_lock);
     return (int32_t)rc;
@@ -4086,52 +3963,37 @@ int32_t zc_std_uma_close(void *h) {
 
 /* -------------------------------------------------------------------------
  * 2. TripleBuf (`ZcTripleBuf` backed by an owned `ZcUmaBuffer`)
+ *    Shared pool exported for `zclang_std_shim_inline.h`
  * ------------------------------------------------------------------------- */
 
-typedef struct {
-    uint8_t     in_use;
-    uint8_t     ready;
-    uint32_t    refcnt;
-    ZcUmaBuffer uma;
-    ZcTripleBuf tb;
-} ZcStdTbufSlot;
-
-static ZcStdTbufSlot g_zc_tbuf_pool[ZC_STD_MAX_UMA_SLOTS];
+ZcStdTbufSlot g_zc_tbuf_pool[ZC_STD_MAX_UMA_SLOTS];
 static zc_spinlock_t g_zc_tbuf_pool_lock = ZC_SPINLOCK_INIT;
 
 static int zc_tbuf_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_UMA_SLOTS; ++i) {
-        if (g_zc_tbuf_pool[i].in_use && g_zc_tbuf_pool[i].ready &&
-            handle == (const void *)&g_zc_tbuf_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_tbuf_pool, sizeof(g_zc_tbuf_pool[0]), ZC_STD_MAX_UMA_SLOTS);
+    if (idx >= 0 && g_zc_tbuf_pool[(unsigned)idx].in_use &&
+        zc_slot_state_is_ready(&g_zc_tbuf_pool[(unsigned)idx].state)) {
+        return idx;
     }
     return -1;
 }
 
-static int zc_tbuf_acquire_slot(const void *handle) {
-    zc_spinlock_lock(&g_zc_tbuf_pool_lock);
-    int idx = zc_tbuf_slot_index_locked(handle);
-    if (idx >= 0) {
-        g_zc_tbuf_pool[(unsigned)idx].refcnt++;
+static inline int zc_tbuf_acquire_slot(const void *handle) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_tbuf_pool, sizeof(g_zc_tbuf_pool[0]), ZC_STD_MAX_UMA_SLOTS);
+    if (idx < 0) {
+        return -1;
     }
-    zc_spinlock_unlock(&g_zc_tbuf_pool_lock);
+    if (!zc_slot_state_acquire(&g_zc_tbuf_pool[(unsigned)idx].state)) {
+        return -1;
+    }
     return idx;
 }
 
-static void zc_tbuf_release_slot(int idx) {
+static inline void zc_tbuf_release_slot(int idx) {
     if (idx < 0 || (unsigned)idx >= ZC_STD_MAX_UMA_SLOTS) {
         return;
     }
-    zc_spinlock_lock(&g_zc_tbuf_pool_lock);
-    ZcStdTbufSlot *slot = &g_zc_tbuf_pool[(unsigned)idx];
-    if (slot->refcnt > 0u) {
-        slot->refcnt--;
-    }
-    zc_spinlock_unlock(&g_zc_tbuf_pool_lock);
+    zc_slot_state_release(&g_zc_tbuf_pool[(unsigned)idx].state);
 }
 
 void *zc_std_tbuf_open(uint64_t slot_bytes, int32_t *out_err) {
@@ -4154,8 +4016,7 @@ void *zc_std_tbuf_open(uint64_t slot_bytes, int32_t *out_err) {
     for (unsigned i = 0u; i < ZC_STD_MAX_UMA_SLOTS; ++i) {
         if (!g_zc_tbuf_pool[i].in_use) {
             g_zc_tbuf_pool[i].in_use = 1u;
-            g_zc_tbuf_pool[i].ready  = 0u;
-            g_zc_tbuf_pool[i].refcnt = 0u;
+            zc_slot_state_init(&g_zc_tbuf_pool[i].state, 0u);
             slot = (int)i;
             break;
         }
@@ -4179,8 +4040,8 @@ void *zc_std_tbuf_open(uint64_t slot_bytes, int32_t *out_err) {
     }
     if (rc != 0) {
         zc_spinlock_lock(&g_zc_tbuf_pool_lock);
+        zc_slot_state_init(&s->state, 0u);
         s->in_use = 0u;
-        s->ready  = 0u;
         zc_spinlock_unlock(&g_zc_tbuf_pool_lock);
         if (out_err != NULL) {
             *out_err = (int32_t)rc;
@@ -4188,73 +4049,26 @@ void *zc_std_tbuf_open(uint64_t slot_bytes, int32_t *out_err) {
         return NULL;
     }
 
-    zc_spinlock_lock(&g_zc_tbuf_pool_lock);
-    s->ready = 1u;
-    zc_spinlock_unlock(&g_zc_tbuf_pool_lock);
+    zc_slot_state_init(&s->state, ZC_SLOT_READY_BIT);
     return (void *)s;
 }
 
 bool zc_std_tbuf_is_valid(void *h) {
-    zc_spinlock_lock(&g_zc_tbuf_pool_lock);
-    int idx = zc_tbuf_slot_index_locked(h);
-    bool ok = (idx >= 0) && (g_zc_tbuf_pool[(unsigned)idx].uma.base != NULL);
-    zc_spinlock_unlock(&g_zc_tbuf_pool_lock);
+    int idx = zc_tbuf_acquire_slot(h);
+    if (idx < 0) {
+        return false;
+    }
+    bool ok = (g_zc_tbuf_pool[(unsigned)idx].uma.base != NULL);
+    zc_tbuf_release_slot(idx);
     return ok;
 }
 
 int32_t zc_std_tbuf_publish(void *h, const uint8_t *src, int64_t src_len) {
-    if (src_len < 0 || (src_len > 0 && src == NULL)) {
-        return -22; /* -EINVAL */
-    }
-    int idx = zc_tbuf_acquire_slot(h);
-    if (idx < 0) {
-        return -9; /* -EBADF */
-    }
-    ZcTripleBuf *tb = &g_zc_tbuf_pool[(unsigned)idx].tb;
-    if ((uint64_t)src_len > (uint64_t)tb->slot_bytes) {
-        zc_tbuf_release_slot(idx);
-        return -34; /* -ERANGE */
-    }
-    uint8_t *wslot = zc_tbuf_writer_slot(tb);
-    if (wslot == NULL) {
-        zc_tbuf_release_slot(idx);
-        return -9; /* -EBADF */
-    }
-    if (src_len > 0) {
-        memcpy(wslot, src, (size_t)src_len);
-    }
-    if ((size_t)src_len < tb->slot_bytes) {
-        memset(wslot + (size_t)src_len, 0, tb->slot_bytes - (size_t)src_len);
-    }
-    (void)zc_tbuf_writer_publish(tb);
-    zc_tbuf_release_slot(idx);
-    return 0;
+    return zc_std_tbuf_publish_inline(h, src, src_len);
 }
 
 int64_t zc_std_tbuf_read_latest(void *h, uint8_t *dst, int64_t dst_len) {
-    if (dst_len < 0 || (dst_len > 0 && dst == NULL)) {
-        return -22; /* -EINVAL */
-    }
-    int idx = zc_tbuf_acquire_slot(h);
-    if (idx < 0) {
-        return -9; /* -EBADF */
-    }
-    ZcTripleBuf *tb = &g_zc_tbuf_pool[(unsigned)idx].tb;
-    (void)zc_tbuf_reader_acquire(tb);
-    const uint8_t *rslot = zc_tbuf_reader_slot(tb);
-    if (rslot == NULL) {
-        zc_tbuf_release_slot(idx);
-        return -9; /* -EBADF */
-    }
-    size_t to_copy = tb->slot_bytes;
-    if ((uint64_t)dst_len < (uint64_t)to_copy) {
-        to_copy = (size_t)dst_len;
-    }
-    if (to_copy > 0u) {
-        memcpy(dst, rslot, to_copy);
-    }
-    zc_tbuf_release_slot(idx);
-    return (int64_t)to_copy;
+    return zc_std_tbuf_read_inline(h, dst, dst_len);
 }
 
 void zc_std_tbuf_close(void *h) {
@@ -4265,16 +4079,7 @@ void zc_std_tbuf_close(void *h) {
         return;
     }
     ZcStdTbufSlot *slot = &g_zc_tbuf_pool[(unsigned)idx];
-    slot->ready = 0u;
-    while (slot->refcnt > 0u) {
-        zc_spinlock_unlock(&g_zc_tbuf_pool_lock);
-#ifdef _WIN32
-        SwitchToThread();
-#else
-        (void)sched_yield();
-#endif
-        zc_spinlock_lock(&g_zc_tbuf_pool_lock);
-    }
+    zc_slot_state_close_drain(&slot->state);
     (void)zc_uma_close(&slot->uma);
     slot->tb.uma = NULL;
     slot->in_use = 0u;
@@ -4282,52 +4087,38 @@ void zc_std_tbuf_close(void *h) {
 }
 
 /* -------------------------------------------------------------------------
- * 3. SeqLock (`ZcSeqLock` 64-byte cache-line payload)
+ * 3. SeqLock (`ZcSeqLock` 64-byte cache-line payload, lock-free hot path)
+ *    Shared pool exported for `zclang_std_shim_inline.h`
  * ------------------------------------------------------------------------- */
 
-typedef struct {
-    uint8_t   in_use;
-    uint8_t   ready;
-    uint32_t  refcnt;
-    ZcSeqLock sl;
-} ZcStdSeqLockSlot;
-
-static ZcStdSeqLockSlot g_zc_seqlock_pool[ZC_STD_MAX_UMA_SLOTS];
+ZcStdSeqLockSlot g_zc_seqlock_pool[ZC_STD_MAX_UMA_SLOTS];
 static zc_spinlock_t    g_zc_seqlock_pool_lock = ZC_SPINLOCK_INIT;
 
 static int zc_seqlock_slot_index_locked(const void *handle) {
-    if (handle == NULL) {
-        return -1;
-    }
-    for (unsigned i = 0u; i < ZC_STD_MAX_UMA_SLOTS; ++i) {
-        if (g_zc_seqlock_pool[i].in_use && g_zc_seqlock_pool[i].ready &&
-            handle == (const void *)&g_zc_seqlock_pool[i]) {
-            return (int)i;
-        }
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_seqlock_pool, sizeof(g_zc_seqlock_pool[0]), ZC_STD_MAX_UMA_SLOTS);
+    if (idx >= 0 && g_zc_seqlock_pool[(unsigned)idx].in_use &&
+        zc_slot_state_is_ready(&g_zc_seqlock_pool[(unsigned)idx].state)) {
+        return idx;
     }
     return -1;
 }
 
-static int zc_seqlock_acquire_slot(const void *handle) {
-    zc_spinlock_lock(&g_zc_seqlock_pool_lock);
-    int idx = zc_seqlock_slot_index_locked(handle);
-    if (idx >= 0) {
-        g_zc_seqlock_pool[(unsigned)idx].refcnt++;
+static inline int zc_seqlock_acquire_slot(const void *handle) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_seqlock_pool, sizeof(g_zc_seqlock_pool[0]), ZC_STD_MAX_UMA_SLOTS);
+    if (idx < 0) {
+        return -1;
     }
-    zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
+    if (!zc_slot_state_acquire(&g_zc_seqlock_pool[(unsigned)idx].state)) {
+        return -1;
+    }
     return idx;
 }
 
-static void zc_seqlock_release_slot(int idx) {
+static inline void zc_seqlock_release_slot(int idx) {
     if (idx < 0 || (unsigned)idx >= ZC_STD_MAX_UMA_SLOTS) {
         return;
     }
-    zc_spinlock_lock(&g_zc_seqlock_pool_lock);
-    ZcStdSeqLockSlot *slot = &g_zc_seqlock_pool[(unsigned)idx];
-    if (slot->refcnt > 0u) {
-        slot->refcnt--;
-    }
-    zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
+    zc_slot_state_release(&g_zc_seqlock_pool[(unsigned)idx].state);
 }
 
 void *zc_std_seqlock_open(int32_t *out_err) {
@@ -4339,8 +4130,7 @@ void *zc_std_seqlock_open(int32_t *out_err) {
     for (unsigned i = 0u; i < ZC_STD_MAX_UMA_SLOTS; ++i) {
         if (!g_zc_seqlock_pool[i].in_use) {
             g_zc_seqlock_pool[i].in_use = 1u;
-            g_zc_seqlock_pool[i].ready  = 0u;
-            g_zc_seqlock_pool[i].refcnt = 0u;
+            zc_slot_state_init(&g_zc_seqlock_pool[i].state, 0u);
             slot = (int)i;
             break;
         }
@@ -4358,8 +4148,8 @@ void *zc_std_seqlock_open(int32_t *out_err) {
     int rc = zc_seqlock_init(&s->sl, 64u);
     if (rc != 0) {
         zc_spinlock_lock(&g_zc_seqlock_pool_lock);
+        zc_slot_state_init(&s->state, 0u);
         s->in_use = 0u;
-        s->ready  = 0u;
         zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
         if (out_err != NULL) {
             *out_err = (int32_t)rc;
@@ -4367,47 +4157,26 @@ void *zc_std_seqlock_open(int32_t *out_err) {
         return NULL;
     }
 
-    zc_spinlock_lock(&g_zc_seqlock_pool_lock);
-    s->ready = 1u;
-    zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
+    zc_slot_state_init(&s->state, ZC_SLOT_READY_BIT);
     return (void *)s;
 }
 
 bool zc_std_seqlock_is_valid(void *h) {
-    zc_spinlock_lock(&g_zc_seqlock_pool_lock);
-    int idx = zc_seqlock_slot_index_locked(h);
-    bool ok = (idx >= 0) && (g_zc_seqlock_pool[(unsigned)idx].sl.payload_size == 64u);
-    zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
+    int idx = zc_seqlock_acquire_slot(h);
+    if (idx < 0) {
+        return false;
+    }
+    bool ok = (g_zc_seqlock_pool[(unsigned)idx].sl.payload_size == 64u);
+    zc_seqlock_release_slot(idx);
     return ok;
 }
 
 int32_t zc_std_seqlock_write_u64x4(void *h, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    int idx = zc_seqlock_acquire_slot(h);
-    if (idx < 0) {
-        return -9; /* -EBADF */
-    }
-    uint64_t payload[8] = { a, b, c, d, 0u, 0u, 0u, 0u };
-    int rc = zc_seqlock_write(&g_zc_seqlock_pool[(unsigned)idx].sl, payload, 64u);
-    zc_seqlock_release_slot(idx);
-    return (int32_t)rc;
+    return zc_std_seqlock_write_u64x4_inline(h, a, b, c, d);
 }
 
 int32_t zc_std_seqlock_read_u64x4(void *h, uint64_t *out4, int64_t out4_len) {
-    if (out4 == NULL || out4_len < 4) {
-        return -22; /* -EINVAL */
-    }
-    int idx = zc_seqlock_acquire_slot(h);
-    if (idx < 0) {
-        return -9; /* -EBADF */
-    }
-    uint64_t payload[8];
-    memset(payload, 0, sizeof(payload));
-    int rc = zc_seqlock_read(&g_zc_seqlock_pool[(unsigned)idx].sl, payload, 64u, NULL);
-    zc_seqlock_release_slot(idx);
-    if (rc == 0) {
-        memcpy(out4, payload, 4u * sizeof(uint64_t));
-    }
-    return (int32_t)rc;
+    return zc_std_seqlock_read_u64x4_inline(h, out4, out4_len);
 }
 
 void zc_std_seqlock_close(void *h) {
@@ -4418,16 +4187,7 @@ void zc_std_seqlock_close(void *h) {
         return;
     }
     ZcStdSeqLockSlot *slot = &g_zc_seqlock_pool[(unsigned)idx];
-    slot->ready = 0u;
-    while (slot->refcnt > 0u) {
-        zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
-#ifdef _WIN32
-        SwitchToThread();
-#else
-        (void)sched_yield();
-#endif
-        zc_spinlock_lock(&g_zc_seqlock_pool_lock);
-    }
+    zc_slot_state_close_drain(&slot->state);
     slot->sl.payload_size = 0u;
     slot->sl.word_count   = 0u;
     slot->in_use          = 0u;

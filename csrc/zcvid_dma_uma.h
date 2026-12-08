@@ -200,22 +200,45 @@ static inline void zc_dma_atomic_init_u64(zc_dma_atomic_u64_t *a, uint64_t v) {
 }
 
 static inline uint64_t zc_dma_atomic_load_u64_rlx(const zc_dma_atomic_u64_t *a) {
+#  if defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64)
+    return (uint64_t)ReadNoFence64((volatile LONG64 *)&a->v);
+#  else
     return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&a->v, 0, 0);
+#  endif
 }
 
 static inline uint64_t zc_dma_atomic_load_u64_acq(const zc_dma_atomic_u64_t *a) {
+#  if defined(_M_ARM64)
+    return (uint64_t)ReadAcquire64((volatile LONG64 *)&a->v);
+#  elif defined(_M_X64) || defined(_M_AMD64)
+    LONG64 res = ReadNoFence64((volatile LONG64 *)&a->v);
+    _ReadWriteBarrier();
+    return (uint64_t)res;
+#  else
     LONG64 res = InterlockedCompareExchange64((volatile LONG64 *)&a->v, 0, 0);
     MemoryBarrier();
     return (uint64_t)res;
+#  endif
 }
 
 static inline void zc_dma_atomic_store_u64_rlx(zc_dma_atomic_u64_t *a, uint64_t v) {
+#  if defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64)
+    WriteNoFence64(&a->v, (LONG64)v);
+#  else
     (void)InterlockedExchange64(&a->v, (LONG64)v);
+#  endif
 }
 
 static inline void zc_dma_atomic_store_u64_rel(zc_dma_atomic_u64_t *a, uint64_t v) {
+#  if defined(_M_ARM64)
+    WriteRelease64(&a->v, (LONG64)v);
+#  elif defined(_M_X64) || defined(_M_AMD64)
+    _ReadWriteBarrier();
+    WriteNoFence64(&a->v, (LONG64)v);
+#  else
     MemoryBarrier();
     (void)InterlockedExchange64(&a->v, (LONG64)v);
+#  endif
 }
 
 static inline bool zc_dma_atomic_cas_u64_acqrel(zc_dma_atomic_u64_t *a,
@@ -354,11 +377,19 @@ typedef enum ZcUmaBackendKind {
     ZC_UMA_BACKEND_WIN32_FILEMAP      = 3
 } ZcUmaBackendKind;
 
+#ifndef ZC_DMA_CACHELINE_BYTES
+#  if defined(__aarch64__) || defined(_M_ARM64) || defined(__APPLE__)
+#    define ZC_DMA_CACHELINE_BYTES 128
+#  else
+#    define ZC_DMA_CACHELINE_BYTES 64
+#  endif
+#endif
+
 /* Multi-Engine Ownership State:
  *   packed = ((uint64_t)readers << 32) | (uint64_t)writer_engine_id
  *   Invariant UmaInv: (writer == 0) || (readers == 0) */
 typedef struct ZcUmaOwnerState {
-    _Alignas(64) zc_dma_atomic_u64_t packed;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) zc_dma_atomic_u64_t packed;
 } ZcUmaOwnerState;
 
 static inline uint32_t zc_uma_unpack_readers(uint64_t packed) {
@@ -388,10 +419,10 @@ typedef struct ZcUmaBuffer {
     ZcUmaBackendKind backend;
     ZcDmaCoherency coherency;
     ZcUmaOwnerState owner;
-    _Alignas(64) zc_dma_atomic_u64_t sync_for_device_count;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) zc_dma_atomic_u64_t sync_for_device_count;
     zc_dma_atomic_u64_t sync_for_cpu_count;
     zc_dma_atomic_u64_t dmabuf_ioctl_sync_count;
-    zc_dma_atomic_u64_t xfer_state;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) zc_dma_atomic_u64_t xfer_state;
 } ZcUmaBuffer;
 
 typedef struct ZcUdmabufProbe {
@@ -900,10 +931,10 @@ static inline int zc_dma_build_sgl(const ZcUmaBuffer *buf,
 #define ZC_SEQLOCK_MAX_PAYLOAD (ZC_SEQLOCK_MAX_WORDS * 8u) /* 256 bytes */
 
 typedef struct ZcSeqLock {
-    _Alignas(64) zc_dma_atomic_u64_t seq;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) zc_dma_atomic_u64_t seq;
     uint32_t payload_size;
     uint32_t word_count;
-    _Alignas(64) zc_dma_atomic_u64_t words[ZC_SEQLOCK_MAX_WORDS];
+    _Alignas(ZC_DMA_CACHELINE_BYTES) zc_dma_atomic_u64_t words[ZC_SEQLOCK_MAX_WORDS];
 } ZcSeqLock;
 
 static inline int zc_seqlock_init(ZcSeqLock *sl, uint32_t payload_size) {
@@ -1011,11 +1042,11 @@ typedef struct ZcTripleBuf {
     ZcUmaBuffer *uma;
     size_t slot_bytes;
     size_t slot_stride;
-    _Alignas(64) uint32_t writer_idx;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) uint32_t writer_idx;
     uint64_t publish_seq;
-    _Alignas(64) uint32_t reader_idx;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) uint32_t reader_idx;
     uint64_t acquire_count;
-    _Alignas(64) zc_dma_atomic_u64_t mid_packed;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) zc_dma_atomic_u64_t mid_packed;
 } ZcTripleBuf;
 
 static inline int zc_tbuf_init(ZcTripleBuf *tb,

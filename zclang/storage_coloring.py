@@ -15,12 +15,14 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from zclang.ast import (
+    ArrayFillExpr,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
     Attr,
     BinExpr,
     Block,
+    BlockYieldStmt,
     CallExpr,
     CastExpr,
     ChainedCmpExpr,
@@ -38,10 +40,13 @@ from zclang.ast import (
     LetStmt,
     LitExpr,
     MatchExpr,
+    ParForStmt,
+    ParReduceExpr,
     ParallelExpr,
     PathExpr,
     Pattern,
     Program,
+    RangeExpr,
     RawBlockExpr,
     RegionExpr,
     ReturnStmt,
@@ -54,6 +59,7 @@ from zclang.ast import (
     TupleExpr,
     TupleIndexExpr,
     UnaryExpr,
+    UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
     VarPat,
@@ -250,7 +256,11 @@ def _index_program_nodes(prog: Program) -> Tuple[Dict[int, Expr], Dict[int, Matc
 
     def _walk_stmt(stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
-            _walk_expr(stmt.init)
+            if stmt.init is not None:
+                _walk_expr(stmt.init)
+        elif isinstance(stmt, BlockYieldStmt):
+            if stmt.value is not None:
+                _walk_expr(stmt.value)
         elif isinstance(stmt, AssignStmt):
             _walk_expr(stmt.target)
             _walk_expr(stmt.value)
@@ -259,7 +269,7 @@ def _index_program_nodes(prog: Program) -> Tuple[Dict[int, Expr], Dict[int, Matc
                 _walk_expr(ci.init)
             _walk_expr(stmt.cond)
             _walk_expr(stmt.body)
-        elif isinstance(stmt, ForStmt):
+        elif isinstance(stmt, (ForStmt, ParForStmt)):
             _walk_expr(stmt.start)
             _walk_expr(stmt.end)
             _walk_expr(stmt.body)
@@ -344,6 +354,25 @@ def _index_program_nodes(prog: Program) -> Tuple[Dict[int, Expr], Dict[int, Matc
         elif isinstance(expr, ArrayLitExpr):
             for el in expr.elems:
                 _walk_expr(el)
+        elif isinstance(expr, ArrayFillExpr):
+            for el in expr.prefix:
+                _walk_expr(el)
+            for ent in expr.entries:
+                _walk_expr(ent.start)
+                if ent.end is not None:
+                    _walk_expr(ent.end)
+                _walk_expr(ent.value)
+            if expr.fill is not None:
+                _walk_expr(expr.fill)
+        elif isinstance(expr, RangeExpr):
+            _walk_expr(expr.start)
+            _walk_expr(expr.end)
+        elif isinstance(expr, UninitExpr):
+            pass
+        elif isinstance(expr, ParReduceExpr):
+            _walk_expr(expr.start)
+            _walk_expr(expr.end)
+            _walk_expr(expr.body)
         elif isinstance(expr, ChanNewExpr):
             if expr.producers is not None:
                 _walk_expr(expr.producers)
@@ -400,8 +429,11 @@ def _arm_constructs_enum(expr: Expr, enum_name: str, tc: TypeCheckResult) -> boo
             return True
         return False
     if isinstance(expr, Block):
-        if expr.tail_expr is not None:
-            return _arm_constructs_enum(expr.tail_expr, enum_name, tc)
+        if expr.tail_expr is not None and _arm_constructs_enum(expr.tail_expr, enum_name, tc):
+            return True
+        for st in expr.stmts:
+            if isinstance(st, BlockYieldStmt) and st.value is not None and _arm_constructs_enum(st.value, enum_name, tc):
+                return True
         return False
     if isinstance(expr, RegionExpr):
         return _arm_constructs_enum(expr.body, enum_name, tc)
@@ -508,6 +540,75 @@ def _intervals_overlap(b_a: int, d_a: int, b_b: int, d_b: int) -> bool:
 
 ZC_MB_MAX_LANES = 8
 ZC_MB_MAX_COLORS = 2 * ZC_MB_MAX_LANES
+
+
+def _kempe_compact_colors(
+    comp_nodes: List[int],
+    adj: List[List[int]],
+    colors: Dict[int, int],
+    num_colors: int,
+    target_max: int,
+) -> Tuple[Dict[int, int], int]:
+    """Try greedy Kempe-chain color compaction when DSATUR exceeds `target_max`."""
+    if num_colors <= target_max:
+        return colors, num_colors
+    comp_set = set(comp_nodes)
+    cur = dict(colors)
+    cur_max = num_colors
+    while cur_max > target_max:
+        top_c = cur_max - 1
+        top_nodes = [u for u in comp_nodes if cur[u] == top_c]
+        moved_all = True
+        for u in top_nodes:
+            used_by_u = {cur[v] for v in adj[u] if v in comp_set}
+            recolored = False
+            # Try direct lower color first
+            for c in range(top_c):
+                if c not in used_by_u:
+                    cur[u] = c
+                    recolored = True
+                    break
+            if recolored:
+                continue
+            # Try 1-step Kempe chain swap between two colors c1, c2 < top_c
+            for c1 in range(top_c):
+                for c2 in range(c1 + 1, top_c):
+                    # Find connected component in G[{c1, c2}] of neighbors of u with color c1
+                    seeds = [v for v in adj[u] if v in comp_set and cur[v] == c1]
+                    if not seeds:
+                        continue
+                    visited: Set[int] = set(seeds)
+                    q: deque[int] = deque(seeds)
+                    touches_c2_nbr = False
+                    while q:
+                        w = q.popleft()
+                        for nb in adj[w]:
+                            if nb not in comp_set or nb == u:
+                                continue
+                            if cur[nb] in (c1, c2) and nb not in visited:
+                                visited.add(nb)
+                                q.append(nb)
+                    for nb in adj[u]:
+                        if nb in visited and cur[nb] == c2:
+                            touches_c2_nbr = True
+                            break
+                    if not touches_c2_nbr:
+                        for w in visited:
+                            cur[w] = c2 if cur[w] == c1 else c1
+                        cur[u] = c1
+                        recolored = True
+                        break
+                if recolored:
+                    break
+            if not recolored:
+                moved_all = False
+                break
+        if not moved_all:
+            break
+        cur_max -= 1
+    if cur_max < num_colors:
+        return cur, cur_max
+    return colors, num_colors
 
 
 def _dsatur_color_component(
@@ -623,7 +724,12 @@ def _analyze_function(
     expr_by_id: Dict[int, Expr],
     match_by_id: Dict[int, MatchExpr],
     fbip_enums: Set[str],
+    *,
+    max_bipolar_lanes: int = ZC_MB_MAX_LANES,
+    spill_to_vm_lane: bool = False,
 ) -> FnStorageReport:
+    eff_max_lanes = max(1, max_bipolar_lanes)
+    eff_max_colors = 2 * eff_max_lanes
     keyed_ivs = _assign_unique_keys(fn_qr.intervals)
     interval_order: List[str] = [k for k, _ in keyed_ivs]
 
@@ -778,6 +884,7 @@ def _analyze_function(
             )
 
         dsatur_colors: Dict[int, int] = {}
+        vm_spill_nodes: Set[int] = set()
         if edge_count == 0:
             if forced_bipolar_members:
                 comp_sc = StorageClass.BIPOLAR
@@ -792,24 +899,42 @@ def _analyze_function(
             chi_bound = 2
         else:
             dsatur_colors, num_colors = _dsatur_color_component(comp_nodes, adj)
+            if num_colors > eff_max_colors:
+                dsatur_colors, num_colors = _kempe_compact_colors(
+                    comp_nodes, adj, dsatur_colors, num_colors, eff_max_colors
+                )
             chi_bound = num_colors
-            if num_colors <= ZC_MB_MAX_COLORS:
+            if num_colors <= eff_max_colors:
                 num_lanes = (num_colors + 1) // 2
                 comp_sc = StorageClass.BIPOLAR_LANE
                 comp_rationale = (
                     f"non-2-colorable overlap component (chi(C) <= {num_colors} via DSATUR); "
                     f"assigned to {num_lanes} zero-relocation Multi-Bipolar lanes (ZcMultiBipolarArena)"
                 )
+            elif spill_to_vm_lane:
+                comp_sc = StorageClass.BIPOLAR_LANE
+                vm_spill_nodes = {u for u in comp_nodes if dsatur_colors[u] >= eff_max_colors}
+                comp_rationale = (
+                    f"overlap component chromatic number {num_colors} exceeds {eff_max_colors} "
+                    f"multi-bipolar colors; colors 0..{eff_max_colors - 1} kept in BIPOLAR_LANE "
+                    "and overflow colors spilled to relocation-free VM_LANE (ZcVmGraph)"
+                )
             else:
                 comp_sc = StorageClass.PACKED_COMPACT
                 comp_rationale = (
-                    f"overlap component chromatic number {num_colors} exceeds {ZC_MB_MAX_COLORS} "
+                    f"overlap component chromatic number {num_colors} exceeds {eff_max_colors} "
                     "multi-bipolar colors; promoted to ZcPackBuffer"
                 )
 
         for u in comp_nodes:
             key_u, iv_u = stackable[u]
-            if comp_sc == StorageClass.PACKED_COMPACT and iv_u.slice_borrow_span is not None:
+            node_sc = StorageClass.VM_LANE if u in vm_spill_nodes else comp_sc
+            node_rationale = (
+                f"overflow color {dsatur_colors[u]} >= {eff_max_colors} spilled to relocation-free VM_LANE (ZcVmGraph)"
+                if u in vm_spill_nodes
+                else comp_rationale
+            )
+            if node_sc == StorageClass.PACKED_COMPACT and iv_u.slice_borrow_span is not None:
                 raise ZcError.single(
                     code="E2006",
                     message=(
@@ -820,7 +945,7 @@ def _analyze_function(
                     hint="`PACKED_COMPACT` buffers can relocate on compaction/resize; nest lifetimes or use `#[storage(vm)]` for slices",
                 )
             if (
-                comp_sc == StorageClass.PACKED_COMPACT
+                node_sc == StorageClass.PACKED_COMPACT
                 and iv_u.storage_hint != "packed"
                 and isinstance(iv_u.ty, VarArrayTy)
             ):
@@ -830,7 +955,7 @@ def _analyze_function(
                         severity="warning",
                         message=(
                             f"in `{fn_qr.fn_name}`: dynamic array `{iv_u.name}` fell back to "
-                            f"relocatable `PACKED_COMPACT` storage (chi(O(I)) = {chi_bound} > {ZC_MB_MAX_COLORS})"
+                            f"relocatable `PACKED_COMPACT` storage (chi(O(I)) = {chi_bound} > {eff_max_colors})"
                         ),
                         span=iv_u.span,
                         hint=(
@@ -841,9 +966,9 @@ def _analyze_function(
                 )
             cap_u = _extract_static_cap(iv_u.init_expr_id, expr_by_id)
             blane: Optional[int] = None
-            if comp_sc == StorageClass.BIPOLAR:
+            if node_sc == StorageClass.BIPOLAR:
                 bside: Optional[int] = color_of[u]
-            elif comp_sc == StorageClass.BIPOLAR_LANE:
+            elif node_sc == StorageClass.BIPOLAR_LANE:
                 cu = dsatur_colors[u]
                 blane = cu // 2
                 bside = cu % 2
@@ -854,17 +979,17 @@ def _analyze_function(
                 var_id=iv_u.var_id,
                 name=iv_u.name,
                 fn_name=fn_qr.fn_name,
-                storage_class=comp_sc,
+                storage_class=node_sc,
                 bipolar_side=bside,
                 bipolar_lane=blane,
                 region_depth=iv_u.region_depth,
                 hoisted_to_caller=iv_u.hoisted_to_caller,
-                elem_c_size=_compute_elem_c_size(iv_u.ty, comp_sc, tc),
+                elem_c_size=_compute_elem_c_size(iv_u.ty, node_sc, tc),
                 static_cap=cap_u,
                 birth=iv_u.birth,
                 death=iv_u.death,
                 component_id=cid,
-                rationale=comp_rationale,
+                rationale=node_rationale,
             )
 
         components_meta.append(
@@ -973,7 +1098,12 @@ def _analyze_function(
 
 
 def analyze_storage_coloring(
-    prog: Program, tc: TypeCheckResult, qr: QttRegionReport
+    prog: Program,
+    tc: TypeCheckResult,
+    qr: QttRegionReport,
+    *,
+    max_bipolar_lanes: int = ZC_MB_MAX_LANES,
+    spill_to_vm_lane: bool = False,
 ) -> StorageColorReport:
     """Run Pass 3: O(I) storage-coloring inference & FBIP reuse analysis."""
     expr_by_id, match_by_id = _index_program_nodes(prog)
@@ -988,6 +1118,8 @@ def analyze_storage_coloring(
             expr_by_id=expr_by_id,
             match_by_id=match_by_id,
             fbip_enums=fbip_enums,
+            max_bipolar_lanes=max_bipolar_lanes,
+            spill_to_vm_lane=spill_to_vm_lane,
         )
         functions[fn_name] = fn_rep
         all_warnings.extend(fn_rep.warnings)
