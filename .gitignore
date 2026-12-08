@@ -1,0 +1,15 @@
+build/
+build_*/
+out/
+.zc-cache/
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.exe
+*.a
+__pycache__/
+*.pyc
+.mathlib4/
+.research-venv/

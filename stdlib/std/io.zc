@@ -1,0 +1,19 @@
+// std/io.zc — Heapless stdout I/O (ZC 3.0)
+
+extern "C" {
+    fn zc_std_print_i64(label: cstr, val: i64)
+    fn zc_std_stdout_write(data: *u8, len: i64) -> i64
+}
+
+pub fn print_i64(label: cstr, val: i64) {
+    zc_std_print_i64(label, val)
+}
+
+pub fn stdout_write(const data: u8[]) -> u32 ! i32 {
+    rc := zc_std_stdout_write(as_bytes_ptr(data), data.len)
+    if rc < 0 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}

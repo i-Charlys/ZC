@@ -1,0 +1,172 @@
+// std/nvme.zc — Amdahl NVMe/SSD Async Ring, Columnar `disk soa` & Zero-Materialization `u4` Streaming (ZC 4.5)
+
+pub opaque NvmeRing
+
+extern "C" {
+    fn zc_std_nvme_open_ring(qd: u32, slot_bytes: u32, out_err: *i32) -> NvmeRing
+    fn zc_std_nvme_is_valid(r: NvmeRing) -> bool
+    fn zc_std_nvme_is_native_uring(r: NvmeRing) -> bool
+    fn zc_std_nvme_in_flight(r: NvmeRing) -> u32
+    fn zc_std_nvme_close_ring(r: NvmeRing) -> i32
+    fn zc_std_nvme_little_law_depth(ssd_lat_ns: u64, calc_ns: u64) -> u32
+    fn zc_std_nvme_gpu_sram_stride(cols: u32) -> u32
+    fn zc_std_nvme_write_disk_soa(
+        path: const *u8,
+        path_len: i64,
+        num_cols: u32,
+        num_rows: u32,
+        flat_cols: const *u64,
+        flat_cols_len: i64,
+    ) -> i32
+    fn zc_std_nvme_read_disk_soa_sum(
+        r: NvmeRing,
+        path: const *u8,
+        path_len: i64,
+        col_mask: u64,
+        out_bytes_read: *u64,
+        out_err: *i32,
+    ) -> u64
+    fn zc_std_nvme_write_u4_file(
+        path: const *u8,
+        path_len: i64,
+        nibbles: const *u8,
+        num_weights: i64,
+    ) -> i32
+    fn zc_std_nvme_stream_dot_u4(
+        r: NvmeRing,
+        path: const *u8,
+        path_len: i64,
+        num_weights: u64,
+        acts: const *u32,
+        acts_len: i64,
+        out_disk_bytes: *u64,
+        out_err: *i32,
+    ) -> u64
+}
+
+pub fn nvme_open_ring(qd: u32, slot_bytes: u32) -> NvmeRing ! i32 {
+    err_buf := [0i32; 1]
+    r := zc_std_nvme_open_ring(qd, slot_bytes, as_ptr(err_buf))
+    if zc_std_nvme_is_valid(r) {
+        Ok(r)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn nvme_is_native_uring(r: NvmeRing) -> bool {
+    zc_std_nvme_is_native_uring(r)
+}
+
+pub fn nvme_in_flight(r: NvmeRing) -> u32 {
+    zc_std_nvme_in_flight(r)
+}
+
+pub fn nvme_close_ring(r: NvmeRing) -> i32 ! i32 {
+    rc := zc_std_nvme_close_ring(r)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn nvme_little_law_depth(ssd_lat_ns: u64, calc_ns: u64) -> u32 {
+    zc_std_nvme_little_law_depth(ssd_lat_ns, calc_ns)
+}
+
+pub fn nvme_gpu_sram_stride(cols: u32) -> u32 {
+    zc_std_nvme_gpu_sram_stride(cols)
+}
+
+pub fn nvme_write_disk_soa(
+    const path: u8[],
+    num_cols: u32,
+    num_rows: u32,
+    const flat_cols: u64[],
+) -> i32 ! i32 {
+    rc := zc_std_nvme_write_disk_soa(
+        as_bytes_ptr(path),
+        path.len,
+        num_cols,
+        num_rows,
+        as_ptr(flat_cols),
+        flat_cols.len,
+    )
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn nvme_read_disk_soa_sum(
+    r: NvmeRing,
+    const path: u8[],
+    col_mask: u64,
+    mut out_bytes_read: u64[],
+) -> u64 ! i32 {
+    if out_bytes_read.len < 1i64 {
+        return Err(-22i32)
+    }
+    err_buf := [0i32; 1]
+    bytes_buf := [0u64; 1]
+    sum := zc_std_nvme_read_disk_soa_sum(
+        r,
+        as_bytes_ptr(path),
+        path.len,
+        col_mask,
+        as_ptr(bytes_buf),
+        as_ptr(err_buf),
+    )
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        out_bytes_read[0] = bytes_buf[0]
+        Ok(sum)
+    }
+}
+
+pub fn nvme_write_u4_file(const path: u8[], const nibbles: u8[]) -> i32 ! i32 {
+    rc := zc_std_nvme_write_u4_file(
+        as_bytes_ptr(path),
+        path.len,
+        as_bytes_ptr(nibbles),
+        nibbles.len,
+    )
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn nvme_stream_dot_u4(
+    r: NvmeRing,
+    const path: u8[],
+    num_weights: u64,
+    const acts: u32[],
+    mut out_disk_bytes: u64[],
+) -> u64 ! i32 {
+    if out_disk_bytes.len < 1i64 {
+        return Err(-22i32)
+    }
+    err_buf := [0i32; 1]
+    bytes_buf := [0u64; 1]
+    dot := zc_std_nvme_stream_dot_u4(
+        r,
+        as_bytes_ptr(path),
+        path.len,
+        num_weights,
+        as_ptr(acts),
+        acts.len,
+        as_ptr(bytes_buf),
+        as_ptr(err_buf),
+    )
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        out_disk_bytes[0] = bytes_buf[0]
+        Ok(dot)
+    }
+}

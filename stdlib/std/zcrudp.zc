@@ -1,0 +1,204 @@
+// std/zcrudp.zc — First-Party Zero-Malloc ZCRUDP Wire, SIMD Cauchy FEC, Gilbert-Elliott & Convex-Hull Pacer (ZC 1.0)
+
+cimport "zcrudp_fec_ge.h"
+cimport "zcrudp_pacer_hull.h"
+
+pub const ZCRUDP_WIRE_HDR_BYTES: u32 := 6u32
+
+// Exact 48-bit (6-byte) bit-packed ZCRUDP wire header (zero padding, zero alignment UB)
+pub packed struct ZcrudpWireHdr {
+    pub version: u2
+    pub flags: u6
+    pub channel: u4
+    pub prio: u4
+    pub seq: u32
+}
+
+// Build GF(2^8) 4-bit low/high nibble LUTs using `zcrudp_gf256_mul` imported directly via `cimport`
+pub fn zcrudp_nibble_luts(coeff: u8, mut lo: u8[16], mut hi: u8[16]) {
+    for i in 0..16 {
+        lo[i] = zcrudp_gf256_mul(coeff, u8(i))
+        hi[i] = zcrudp_gf256_mul(coeff, u8(i << 4))
+    }
+}
+
+// 16B/iter portable SIMD Cauchy GF(2^8) XOR-accumulate (`dst[i] ^= coeff * src[i]`)
+pub fn zcrudp_fec_xor_simd16(
+    mut dst: u8[],
+    const src: u8[],
+    const lo_arr: u8[16],
+    const hi_arr: u8[16],
+) {
+    n := min(dst.len, src.len)
+    n_blks := n / 16
+    lo_lut := u8x16_load(lo_arr, 0)
+    hi_lut := u8x16_load(hi_arr, 0)
+    mask0f := u8x16_splat(0x0Fu8)
+    for blk in 0..n_blks {
+        off := blk * 16
+        s := u8x16_load(src, off)
+        d := u8x16_load(dst, off)
+        lo := u8x16_tbl(lo_lut, u8x16_and(s, mask0f))
+        hi := u8x16_tbl(hi_lut, u8x16_shr4(s))
+        u8x16_store(dst, off, u8x16_xor(d, u8x16_xor(lo, hi)))
+    }
+    tail_start := n_blks * 16
+    for i in tail_start..n {
+        b := src[i]
+        lo_idx := u4(b & 0x0Fu8)
+        hi_idx := u4(b >> 4u8)
+        dst[i] = dst[i] ^ lo_arr[lo_idx] ^ hi_arr[hi_idx]
+    }
+}
+
+// 32B/iter portable 256-bit SIMD Cauchy GF(2^8) XOR-accumulate (`dst[i] ^= coeff * src[i]`)
+pub fn zcrudp_fec_xor_simd32(
+    mut dst: u8[],
+    const src: u8[],
+    const lo_arr: u8[16],
+    const hi_arr: u8[16],
+) {
+    n := min(dst.len, src.len)
+    n_blks := n / 32
+    lo_lut := u8x16_load(lo_arr, 0)
+    hi_lut := u8x16_load(hi_arr, 0)
+    mask0f := u8x32_splat(0x0Fu8)
+    for blk in 0..n_blks {
+        off := blk * 32
+        s := u8x32_load(src, off)
+        d := u8x32_load(dst, off)
+        lo := u8x32_tbl(lo_lut, u8x32_and(s, mask0f))
+        hi := u8x32_tbl(hi_lut, u8x32_shr4(s))
+        u8x32_store(dst, off, u8x32_xor(d, u8x32_xor(lo, hi)))
+    }
+    tail_start := n_blks * 32
+    for i in tail_start..n {
+        b := src[i]
+        lo_idx := u4(b & 0x0Fu8)
+        hi_idx := u4(b >> 4u8)
+        dst[i] = dst[i] ^ lo_arr[lo_idx] ^ hi_arr[hi_idx]
+    }
+}
+
+// Pack `ZcrudpWireHdr` into big-endian network bytes (6 bytes)
+pub fn zcrudp_pack_hdr(hdr: ZcrudpWireHdr, mut wire: u8[]) -> u32 ! i32 {
+    cold if wire.len < 6 => return Err(-22i32)
+    wire[0] = (u8(hdr.version) << 6u8) | u8(hdr.flags)
+    wire[1] = (u8(hdr.channel) << 4u8) | u8(hdr.prio)
+    write_u32_be(wire, 2, hdr.seq)
+    Ok(ZCRUDP_WIRE_HDR_BYTES)
+}
+
+// Unpack big-endian network bytes into `ZcrudpWireHdr`
+pub fn zcrudp_unpack_hdr(const wire: u8[]) -> ZcrudpWireHdr ! i32 {
+    cold if wire.len < 6 => return Err(-22i32)
+    hdr := ZcrudpWireHdr {
+        version: u2(wire[0] >> 6u8),
+        flags: u6(wire[0]),
+        channel: u4(wire[1] >> 4u8),
+        prio: u4(wire[1]),
+        seq: read_u32_be(wire, 2),
+    }
+    Ok(hdr)
+}
+
+// Stack-allocated zero-malloc Gilbert-Elliott loss estimator wrappers (0 ns inlined via cimport)
+pub fn zcrudp_ge_new(decay_shift: u8) -> zcrudp_ge_estimator_s ! i32 {
+    ge := zeroed[zcrudp_ge_estimator_s]()
+    rc := zcrudp_ge_init(as_ptr(ge), decay_shift)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(ge)
+}
+
+pub fn zcrudp_ge_ingest_runs(
+    mut ge: zcrudp_ge_estimator_s,
+    const runs: u8[],
+) -> zcrudp_ackvec_counts_s ! i32 {
+    counts := zeroed[zcrudp_ackvec_counts_s]()
+    rc := zcrudp_ge_ingest_ackvec_runs(as_ptr(ge), as_bytes_ptr(runs), u64(runs.len), as_ptr(counts))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(counts)
+}
+
+pub fn zcrudp_ge_decode_ackvec(
+    mut ge: zcrudp_ge_estimator_s,
+    const wire: u8[],
+) -> zcrudp_ackvec_counts_s ! i32 {
+    cold if wire.len < 8 => return Err(-1i32)
+    counts := zeroed[zcrudp_ackvec_counts_s]()
+    rc := zcrudp_ge_decode_ackvec_record_bytes(as_ptr(ge), as_bytes_ptr(wire), as_ptr(counts))
+    cold if rc != 0i32 => return Err(rc)
+    Ok(counts)
+}
+
+pub fn zcrudp_ge_plan_frame(
+    ge: zcrudp_ge_estimator_s,
+    frame_id: u32,
+    k_src: u16,
+    pkt_wire_bytes: u16,
+    rem_deadline_us: u64,
+    pacer_rate_bps: u32,
+    target_fail_q30: u32,
+    max_r: u16,
+) -> zcrudp_fec_alloc_plan_s ! i32 {
+    plan := zeroed[zcrudp_fec_alloc_plan_s]()
+    rc := zcrudp_fec_allocate_frame(
+        as_ptr(ge),
+        frame_id,
+        k_src,
+        pkt_wire_bytes,
+        rem_deadline_us,
+        pacer_rate_bps,
+        target_fail_q30,
+        max_r,
+        as_ptr(plan),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(plan)
+}
+
+// Stack-allocated zero-malloc Lower Convex Hull Pacer wrappers (0 ns inlined via cimport)
+pub fn zcrudp_pacer_new(
+    init_bps: u32,
+    min_bps: u32,
+    max_bps: u32,
+    target_queue_us: u32,
+    now_us: u64,
+) -> zcrudp_pacer_hull_s ! i32 {
+    pacer := zeroed[zcrudp_pacer_hull_s]()
+    rc := zcrudp_pacer_hull_init(
+        as_ptr(pacer),
+        init_bps,
+        min_bps,
+        max_bps,
+        target_queue_us,
+        now_us,
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(pacer)
+}
+
+pub fn zcrudp_pacer_on_owd(
+    mut pacer: zcrudp_pacer_hull_s,
+    now_us: u64,
+    owd_us: u32,
+    acked_bytes: u32,
+    ce_marked: u8,
+) -> i32 {
+    zcrudp_pacer_hull_on_owd(as_ptr(pacer), now_us, owd_us, acked_bytes, ce_marked)
+}
+
+pub fn zcrudp_pacer_can_send(
+    mut pacer: zcrudp_pacer_hull_s,
+    now_us: u64,
+    packet_bytes: u32,
+) -> bool {
+    zcrudp_pacer_hull_refill_can_send(as_ptr(pacer), now_us, packet_bytes)
+}
+
+pub fn zcrudp_pacer_consume(
+    mut pacer: zcrudp_pacer_hull_s,
+    packet_bytes: u32,
+) -> i32 {
+    zcrudp_pacer_hull_consume(as_ptr(pacer), packet_bytes)
+}

@@ -1,0 +1,200 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "ZC",
+  "scopeName": "source.zc",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#function_defs" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#function_calls" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.zc",
+          "match": "//.*$"
+        },
+        { "include": "#block_comment" }
+      ]
+    },
+    "block_comment": {
+      "name": "comment.block.zc",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block_comment" }
+      ]
+    },
+    "attributes": {
+      "name": "meta.attribute.zc",
+      "begin": "#\\[",
+      "end": "\\]",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.attribute.zc" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.attribute.zc" }
+      },
+      "patterns": [
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        {
+          "name": "entity.name.tag.attribute.zc",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.zc",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.zc",
+          "match": "\\\\([nrt\\\\\"0]|x[0-9a-fA-F]{2})"
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.zc",
+      "match": "b?'(?:\\\\([nrt\\\\'\"0]|x[0-9a-fA-F]{2})|[^'\\\\\\n])'"
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.zc",
+          "match": "\\b(cold|hot|if|else|switch|match|for|in|while|stop|next|break|continue|return|region|parallel|raw|comptime)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.zc",
+          "match": "\\b(and|or|not|as|sizeof)\\b"
+        },
+        {
+          "name": "keyword.other.directive.zc",
+          "match": "\\b(import|cimport|csource|link)\\b"
+        },
+        {
+          "name": "storage.type.zc",
+          "match": "\\b(fn|struct|packed|soa|extern|enum|opaque|impl|pipe|vararray|chan)\\b"
+        },
+        {
+          "name": "storage.modifier.zc",
+          "match": "\\b(pub|const|mut|own|shared|erased|let)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.simd.zc",
+          "match": "\\b(u8x16|i32x4|u32x4|f32x4|u8x32|i32x8|u32x8|f32x8)\\b"
+        },
+        {
+          "name": "storage.type.primitive.integer.zc",
+          "match": "\\b[ui]([1-9]|[1-5][0-9]|6[0-4])\\b"
+        },
+        {
+          "name": "storage.type.primitive.zc",
+          "match": "\\b(f32|f64|bool|unit|void|cstr|usize|ptr|Option|Result|VarArray|Slice|MutSlice)\\b"
+        },
+        {
+          "name": "entity.name.type.zc",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.zc",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.option-result.zc",
+          "match": "\\b(none|Some|None|Ok|Err)\\b"
+        },
+        {
+          "name": "constant.other.caps.zc",
+          "match": "\\b[A-Z][A-Z0-9_]{2,}\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.zc",
+          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4]))?\\b"
+        },
+        {
+          "name": "constant.numeric.binary.zc",
+          "match": "\\b0[bB][01][01_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4]))?\\b"
+        },
+        {
+          "name": "constant.numeric.octal.zc",
+          "match": "\\b0[oO][0-7][0-7_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4]))?\\b"
+        },
+        {
+          "name": "constant.numeric.float.zc",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[eE][+-]?[0-9][0-9_]*)(?:f32|f64)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.zc",
+          "match": "\\b[0-9][0-9_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4])|f32|f64)?\\b"
+        }
+      ]
+    },
+    "function_defs": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.zc" },
+            "2": { "name": "entity.name.function.zc" }
+          }
+        }
+      ]
+    },
+    "function_calls": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\(|\\[[^\\]\\n]*\\]\\s*\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.zc" }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arithmetic.wrapping-saturating.zc",
+          "match": "(\\+%|-%|\\*%|\\+\\||-\\|)"
+        },
+        {
+          "name": "keyword.operator.declaration-arrow.zc",
+          "match": "(:=|=>|->|\\?\\?|\\.\\.|::)"
+        },
+        {
+          "name": "keyword.operator.comparison.zc",
+          "match": "(==|!=|<=|>=|&&|\\|\\|)"
+        },
+        {
+          "name": "keyword.operator.assignment.zc",
+          "match": "(<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|=)"
+        },
+        {
+          "name": "keyword.operator.bitwise-arithmetic.zc",
+          "match": "(<<|>>|[+\\-*/%&|^~!?:<>])"
+        }
+      ]
+    }
+  }
+}

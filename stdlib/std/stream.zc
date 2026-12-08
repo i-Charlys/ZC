@@ -1,0 +1,105 @@
+// std/stream.zc — Ergonomic Zero-Copy Streaming Cursor (ZC 1.0)
+//
+// Zero dynamic allocation, strict bounds-checked wire parsing with UFCS & `?`.
+// Example:
+//   cur := cursor_new(buf)
+//   ver := cur.read_u8(buf)?
+//   port := cur.read_u16_be_cur(buf)?
+//   seq := cur.read_u32_be_cur(buf)?
+//   payload := cur.read_slice(buf, 8)?
+//   cur.skip(4)?
+
+pub const STREAM_ERR_EOF: i32 := -1i32
+pub const STREAM_ERR_INVAL: i32 := -22i32
+
+pub struct StreamCursor {
+    pub pos: i64
+    pub limit: i64
+}
+
+pub fn cursor_new(const buf: u8[]) -> StreamCursor {
+    StreamCursor { pos: 0i64, limit: buf.len }
+}
+
+pub fn remaining(c: StreamCursor) -> i64 {
+    if c.pos < 0i64 or c.pos >= c.limit {
+        return 0i64
+    }
+    c.limit - c.pos
+}
+
+pub fn is_eof(c: StreamCursor) -> bool {
+    c.pos >= c.limit
+}
+
+pub fn skip(mut c: StreamCursor, n: i64) -> i64 ! i32 {
+    cold if n < 0i64 => return Err(STREAM_ERR_INVAL)
+    cold if c.pos < 0i64 or c.pos > c.limit or n > c.limit - c.pos => return Err(STREAM_ERR_EOF)
+    c.pos += n
+    Ok(c.pos)
+}
+
+pub fn read_u8(mut c: StreamCursor, const buf: u8[]) -> u8 ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if c.pos < 0i64 or c.pos >= eff_lim => return Err(STREAM_ERR_EOF)
+    v := buf[c.pos]
+    c.pos += 1i64
+    Ok(v)
+}
+
+pub fn read_u16_be_cur(mut c: StreamCursor, const buf: u8[]) -> u16 ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 2i64 => return Err(STREAM_ERR_EOF)
+    v := read_u16_be(buf, c.pos)
+    c.pos += 2i64
+    Ok(v)
+}
+
+pub fn read_u32_be_cur(mut c: StreamCursor, const buf: u8[]) -> u32 ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 4i64 => return Err(STREAM_ERR_EOF)
+    v := read_u32_be(buf, c.pos)
+    c.pos += 4i64
+    Ok(v)
+}
+
+pub fn read_u64_be_cur(mut c: StreamCursor, const buf: u8[]) -> u64 ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 8i64 => return Err(STREAM_ERR_EOF)
+    v := read_u64_be(buf, c.pos)
+    c.pos += 8i64
+    Ok(v)
+}
+
+pub fn read_u16_le_cur(mut c: StreamCursor, const buf: u8[]) -> u16 ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 2i64 => return Err(STREAM_ERR_EOF)
+    v := read_u16_le(buf, c.pos)
+    c.pos += 2i64
+    Ok(v)
+}
+
+pub fn read_u32_le_cur(mut c: StreamCursor, const buf: u8[]) -> u32 ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 4i64 => return Err(STREAM_ERR_EOF)
+    v := read_u32_le(buf, c.pos)
+    c.pos += 4i64
+    Ok(v)
+}
+
+pub fn read_u64_le_cur(mut c: StreamCursor, const buf: u8[]) -> u64 ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 8i64 => return Err(STREAM_ERR_EOF)
+    v := read_u64_le(buf, c.pos)
+    c.pos += 8i64
+    Ok(v)
+}
+
+pub fn read_slice(mut c: StreamCursor, const buf: u8[], n: i64) -> const u8[] ! i32 {
+    eff_lim := min(c.limit, buf.len)
+    cold if n < 0i64 => return Err(STREAM_ERR_INVAL)
+    cold if c.pos < 0i64 or c.pos > eff_lim or n > eff_lim - c.pos => return Err(STREAM_ERR_EOF)
+    start := c.pos
+    c.pos += n
+    Ok(buf[start..start + n])
+}

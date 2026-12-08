@@ -1,0 +1,63 @@
+// Example 05: Static AARA-verified {1, n, H(n), B(n)} divide-and-conquer recursion
+// and bounded loop + native extern "C" FFI interop via as_ptr(arr).
+
+extern "C" {
+    fn zc_ffi_sum_i64(arr: *i64, len: i64) -> i64
+    fn zc_ffi_scale_i64(arr: *i64, len: i64, k: i64)
+    fn zc_ffi_dot_i32(a: *i32, b: *i32, len: i64) -> i64
+    fn zc_ffi_print_i64(label: cstr, val: i64)
+}
+
+#[aara(deg = 2, n = n, budget = 4096)]
+fn dc_weighted_sum(n: i64) -> i64 {
+    cold if n <= 1 => return n
+    half := n / 2
+    tmp := vararray<i64>[n, half]
+    local_contrib := tmp[0] + tmp[1]
+    left := dc_weighted_sum(half)
+    right := dc_weighted_sum(n - half)
+    local_contrib + left + right
+}
+
+#[aara(deg = 2, n = n, budget = 2048)]
+fn bounded_triangle_loop(n: i64) -> i64 {
+    scratch := i64[..n]
+    for i in 0..n {
+        scratch.push(i + 1)
+    }
+    total := 0
+    for j in 0..n {
+        region {
+            pair := vararray<i64>[scratch[j], j]
+            total = total + pair[0] + pair[1]
+        }
+    }
+    total
+}
+
+fn main() -> i64 {
+    dc_val := dc_weighted_sum(16)
+    loop_val := bounded_triangle_loop(10)
+
+    nums := vararray<i64>[1, 2, 3, 4, 5]
+    sum_before := zc_ffi_sum_i64(as_ptr(nums), nums.len)
+    zc_ffi_scale_i64(as_ptr(nums), nums.len, 3)
+    sum_after := zc_ffi_sum_i64(as_ptr(nums), nums.len)
+
+    va := vararray<i32>[1i32, 2i32, 3i32, 4i32]
+    vb := vararray<i32>[10i32, 20i32, 30i32, 40i32]
+    dot_val := zc_ffi_dot_i32(as_ptr(va), as_ptr(vb), va.len)
+
+    zc_ffi_print_i64("aara_dc_16", dc_val)
+    zc_ffi_print_i64("aara_loop_10", loop_val)
+    zc_ffi_print_i64("ffi_sum_before", sum_before)
+    zc_ffi_print_i64("ffi_sum_after", sum_after)
+    zc_ffi_print_i64("ffi_dot_i32", dot_val)
+
+    cold if dc_val != 112 => return 1
+    cold if loop_val != 100 => return 2
+    cold if sum_before != 15 => return 3
+    cold if sum_after != 45 => return 4
+    cold if dot_val != 300 => return 5
+    0
+}

@@ -1,0 +1,147 @@
+cmake_minimum_required(VERSION 3.16)
+project(zc C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+set(ZC_SIMD "AUTO" CACHE STRING "SIMD mode: AUTO, PORTABLE, AVX2, NEON, SCALAR")
+set_property(CACHE ZC_SIMD PROPERTY STRINGS AUTO PORTABLE AVX2 NEON SCALAR)
+
+set(ZC_SIMD_FLAGS "")
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _zc_arch)
+if(ZC_SIMD STREQUAL "SCALAR" OR ZC_SIMD STREQUAL "PORTABLE")
+  if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    if(_zc_arch MATCHES "^(x86_64|amd64|i[3-6]86)$")
+      list(APPEND ZC_SIMD_FLAGS -mno-avx2)
+    endif()
+  endif()
+elseif(ZC_SIMD STREQUAL "AVX2")
+  if(MSVC)
+    list(APPEND ZC_SIMD_FLAGS /arch:AVX2)
+  else()
+    list(APPEND ZC_SIMD_FLAGS -mavx2 -mfma)
+  endif()
+elseif(ZC_SIMD STREQUAL "NEON")
+  if(_zc_arch MATCHES "^arm" AND NOT _zc_arch MATCHES "64")
+    list(APPEND ZC_SIMD_FLAGS -mfpu=neon)
+  endif()
+else() # AUTO
+  if(_zc_arch MATCHES "^(x86_64|amd64)$")
+    if(MSVC)
+      list(APPEND ZC_SIMD_FLAGS /arch:AVX2)
+    else()
+      list(APPEND ZC_SIMD_FLAGS -mavx2)
+    endif()
+  endif()
+endif()
+
+add_library(zc_runtime_headers INTERFACE)
+target_include_directories(zc_runtime_headers INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/csrc")
+if(MSVC)
+  target_compile_options(zc_runtime_headers INTERFACE /O2 /W4 ${ZC_SIMD_FLAGS})
+else()
+  target_compile_options(zc_runtime_headers INTERFACE -O3 -Wall -Wextra -Werror ${ZC_SIMD_FLAGS})
+endif()
+
+find_package(Threads REQUIRED)
+
+enable_testing()
+
+foreach(t IN ITEMS
+    test_region_dps
+    test_aara_stack
+    test_inplace_mutation
+    test_recursion_closures
+    test_certified_flat_comp
+    test_bipolar_zipper_logaara
+    test_structured_concurrency
+    test_algebraic_layout
+    test_farkas_cert
+    test_farkas_cert_gen
+    test_multi_bipolar
+    test_magic_div_simd
+    test_magic_div_gen
+    test_syscall_batch
+    test_boot_arena
+    test_io_uring
+    test_dataplane
+    test_syscall_math
+    test_vmem
+    test_nvme_ring
+    test_dma_uma
+    test_par_for)
+  add_executable(${t} "csrc/${t}.c")
+  target_link_libraries(${t} PRIVATE zc_runtime_headers)
+  if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
+     OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for")
+    target_link_libraries(${t} PRIVATE Threads::Threads)
+  endif()
+  if(WIN32 AND (t STREQUAL "test_syscall_batch" OR t STREQUAL "test_io_uring" OR t STREQUAL "test_dataplane"))
+    target_link_libraries(${t} PRIVATE ws2_32)
+  endif()
+  if(MSVC)
+    target_compile_options(${t} PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(${t} PRIVATE -UNDEBUG)
+    if(t STREQUAL "test_algebraic_layout" OR t STREQUAL "test_farkas_cert"
+       OR t STREQUAL "test_farkas_cert_gen"
+       OR t STREQUAL "test_multi_bipolar" OR t STREQUAL "test_magic_div_simd"
+       OR t STREQUAL "test_magic_div_gen" OR t STREQUAL "test_syscall_batch"
+       OR t STREQUAL "test_boot_arena" OR t STREQUAL "test_io_uring"
+       OR t STREQUAL "test_dataplane" OR t STREQUAL "test_syscall_math"
+       OR t STREQUAL "test_vmem" OR t STREQUAL "test_nvme_ring"
+       OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for")
+      target_compile_options(${t} PRIVATE -Wpedantic)
+    endif()
+  endif()
+  if(NOT WIN32)
+    target_link_libraries(${t} PRIVATE m)
+  endif()
+  add_test(NAME ${t} COMMAND ${t})
+endforeach()
+
+add_executable(test_zclang_rt
+  csrc/test_zclang_rt.c
+  csrc/zclang_ffi_helpers.c
+  csrc/zclang_std_shim.c)
+target_link_libraries(test_zclang_rt PRIVATE zc_runtime_headers Threads::Threads)
+if(MSVC)
+  target_compile_options(test_zclang_rt PRIVATE /UNDEBUG)
+else()
+  target_compile_options(test_zclang_rt PRIVATE -UNDEBUG)
+endif()
+if(WIN32)
+  target_link_libraries(test_zclang_rt PRIVATE ws2_32)
+else()
+  target_link_libraries(test_zclang_rt PRIVATE m)
+endif()
+add_test(NAME test_zclang_rt COMMAND test_zclang_rt)
+
+add_executable(zc-native native_zc/zc_native.c)
+if(MSVC)
+  target_compile_options(zc-native PRIVATE /O2 /W4 /UNDEBUG)
+else()
+  target_compile_options(zc-native PRIVATE -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG)
+endif()
+
+if(NOT WIN32)
+  add_executable(test_zc_native native_zc/test_zc_native.c)
+  target_compile_options(test_zc_native PRIVATE -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG)
+  add_dependencies(test_zc_native zc-native)
+  add_test(
+    NAME test_zc_native
+    COMMAND test_zc_native
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  set_tests_properties(test_zc_native PROPERTIES
+    ENVIRONMENT "ZC_NATIVE_BIN=$<TARGET_FILE:zc-native>"
+  )
+endif()
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(
+  NAME test_zclang_e2e
+  COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/python/test_zclang_e2e.py"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)

@@ -1,0 +1,44 @@
+// Example 03: Large dynamic array using #[storage(vm)] (VM_LANE / ZcVmGraph)
+// with O(1) random access/mutation and Tier-1 virtual-lane dynamic growth.
+
+extern "C" {
+    fn zc_ffi_print_i64(label: cstr, val: i64)
+}
+
+fn run_vm_lane() -> i64 {
+    #[storage(vm)]
+    big := i64[..16]
+
+    for i in 0..256 {
+        big.push(i * 3)
+    }
+
+    // O(1) random access & in-place mutation after dynamic Tier-1 growth.
+    big[100] = big[100] + 1000
+    first := big[0]
+    mid := big[100]
+    last := big[255]
+    count := big.len
+
+    total := 0
+    for j in 0..256 {
+        total = total + big[j]
+    }
+
+    zc_ffi_print_i64("vm_len", count)
+    zc_ffi_print_i64("vm_first", first)
+    zc_ffi_print_i64("vm_mid", mid)
+    zc_ffi_print_i64("vm_last", last)
+    zc_ffi_print_i64("vm_sum", total)
+
+    cold if count != 256 => return 1
+    cold if first != 0 => return 2
+    cold if mid != 1300 => return 3
+    cold if last != 765 => return 4
+    cold if total != 98920 => return 5
+    0
+}
+
+fn main() -> i64 {
+    run_vm_lane()
+}

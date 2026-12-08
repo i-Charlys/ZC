@@ -1,0 +1,216 @@
+// std/uma.zc — SoC DMA/UMA & Lock-Free Simultaneous Resource Sharing Engine (ZC 4.5)
+
+pub const UMA_COHERENT_HW: u32 := 0u32
+pub const UMA_NONCOHERENT: u32 := 1u32
+
+pub const ENGINE_CPU: u32 := 1u32
+pub const ENGINE_GPU: u32 := 2u32
+pub const ENGINE_NPU: u32 := 3u32
+pub const ENGINE_DMA: u32 := 4u32
+
+pub opaque UmaBuffer
+pub opaque TripleBuf
+pub opaque SeqLock
+
+extern "C" {
+    fn zc_std_uma_open(bytes: u64, coherency_mode: u32, out_err: *i32) -> UmaBuffer
+    fn zc_std_uma_is_valid(b: UmaBuffer) -> bool
+    fn zc_std_uma_is_sealed(b: UmaBuffer) -> bool
+    fn zc_std_uma_len(b: UmaBuffer) -> u64
+    fn zc_std_uma_acquire_read(b: UmaBuffer, engine_id: u32) -> i32
+    fn zc_std_uma_release_read(b: UmaBuffer, engine_id: u32) -> i32
+    fn zc_std_uma_acquire_write(b: UmaBuffer, engine_id: u32) -> i32
+    fn zc_std_uma_release_write(b: UmaBuffer, engine_id: u32) -> i32
+    fn zc_std_uma_write_bytes(b: UmaBuffer, off: u64, src: const *u8, src_len: i64) -> i64
+    fn zc_std_uma_read_bytes(b: UmaBuffer, off: u64, dst: *u8, dst_len: i64) -> i64
+    fn zc_std_uma_sgl_count(
+        b: UmaBuffer,
+        off: u64,
+        len: u64,
+        page_gran: u32,
+        out_err: *i32,
+    ) -> u32
+    fn zc_std_uma_verify_disjoint_slices(
+        b: UmaBuffer,
+        offs: const *u64,
+        offs_len: i64,
+        lens: const *u64,
+        lens_len: i64,
+    ) -> bool
+    fn zc_std_uma_close(b: UmaBuffer) -> i32
+
+    fn zc_std_tbuf_open(slot_bytes: u64, out_err: *i32) -> TripleBuf
+    fn zc_std_tbuf_is_valid(tb: TripleBuf) -> bool
+    fn zc_std_tbuf_publish(tb: TripleBuf, src: const *u8, src_len: i64) -> i32
+    fn zc_std_tbuf_read_latest(tb: TripleBuf, dst: *u8, dst_len: i64) -> i64
+    fn zc_std_tbuf_close(tb: TripleBuf)
+
+    fn zc_std_seqlock_open(out_err: *i32) -> SeqLock
+    fn zc_std_seqlock_is_valid(sl: SeqLock) -> bool
+    fn zc_std_seqlock_write_u64x4(sl: SeqLock, a: u64, b: u64, c: u64, d: u64) -> i32
+    fn zc_std_seqlock_read_u64x4(sl: SeqLock, out4: *u64, out4_len: i64) -> i32
+    fn zc_std_seqlock_close(sl: SeqLock)
+}
+
+pub fn uma_open(bytes: u64, coherency_mode: u32) -> UmaBuffer ! i32 {
+    err_buf := [0i32; 1]
+    b := zc_std_uma_open(bytes, coherency_mode, as_ptr(err_buf))
+    if zc_std_uma_is_valid(b) {
+        Ok(b)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn uma_is_sealed(b: UmaBuffer) -> bool {
+    zc_std_uma_is_sealed(b)
+}
+
+pub fn uma_len(b: UmaBuffer) -> u64 {
+    zc_std_uma_len(b)
+}
+
+pub fn uma_acquire_read(b: UmaBuffer, engine_id: u32) -> i32 ! i32 {
+    rc := zc_std_uma_acquire_read(b, engine_id)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn uma_release_read(b: UmaBuffer, engine_id: u32) -> i32 ! i32 {
+    rc := zc_std_uma_release_read(b, engine_id)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn uma_acquire_write(b: UmaBuffer, engine_id: u32) -> i32 ! i32 {
+    rc := zc_std_uma_acquire_write(b, engine_id)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn uma_release_write(b: UmaBuffer, engine_id: u32) -> i32 ! i32 {
+    rc := zc_std_uma_release_write(b, engine_id)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn uma_write_bytes(b: UmaBuffer, off: u64, const src: u8[]) -> u64 ! i32 {
+    rc := zc_std_uma_write_bytes(b, off, as_bytes_ptr(src), src.len)
+    if rc < 0i64 {
+        Err(i32(rc))
+    } else {
+        Ok(u64(rc))
+    }
+}
+
+pub fn uma_read_bytes(b: UmaBuffer, off: u64, mut dst: u8[]) -> u64 ! i32 {
+    rc := zc_std_uma_read_bytes(b, off, as_mut_bytes_ptr(dst), dst.len)
+    if rc < 0i64 {
+        Err(i32(rc))
+    } else {
+        Ok(u64(rc))
+    }
+}
+
+pub fn uma_sgl_count(b: UmaBuffer, off: u64, len: u64, page_gran: u32) -> u32 ! i32 {
+    err_buf := [0i32; 1]
+    cnt := zc_std_uma_sgl_count(b, off, len, page_gran, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        Ok(cnt)
+    }
+}
+
+pub fn uma_verify_disjoint_slices(
+    b: UmaBuffer,
+    const offs: u64[],
+    const lens: u64[],
+) -> bool {
+    zc_std_uma_verify_disjoint_slices(b, as_ptr(offs), offs.len, as_ptr(lens), lens.len)
+}
+
+pub fn uma_close(b: UmaBuffer) -> i32 ! i32 {
+    rc := zc_std_uma_close(b)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn tbuf_open(slot_bytes: u64) -> TripleBuf ! i32 {
+    err_buf := [0i32; 1]
+    tb := zc_std_tbuf_open(slot_bytes, as_ptr(err_buf))
+    if zc_std_tbuf_is_valid(tb) {
+        Ok(tb)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn tbuf_publish(tb: TripleBuf, const src: u8[]) -> i32 ! i32 {
+    rc := zc_std_tbuf_publish(tb, as_bytes_ptr(src), src.len)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn tbuf_read_latest(tb: TripleBuf, mut dst: u8[]) -> u64 ! i32 {
+    rc := zc_std_tbuf_read_latest(tb, as_mut_bytes_ptr(dst), dst.len)
+    if rc < 0i64 {
+        Err(i32(rc))
+    } else {
+        Ok(u64(rc))
+    }
+}
+
+pub fn tbuf_close(tb: TripleBuf) {
+    zc_std_tbuf_close(tb)
+}
+
+pub fn seqlock_open() -> SeqLock ! i32 {
+    err_buf := [0i32; 1]
+    sl := zc_std_seqlock_open(as_ptr(err_buf))
+    if zc_std_seqlock_is_valid(sl) {
+        Ok(sl)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn seqlock_write_u64x4(sl: SeqLock, a: u64, b: u64, c: u64, d: u64) -> i32 ! i32 {
+    rc := zc_std_seqlock_write_u64x4(sl, a, b, c, d)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn seqlock_read_u64x4(sl: SeqLock, mut out4: u64[]) -> i32 ! i32 {
+    rc := zc_std_seqlock_read_u64x4(sl, as_ptr(out4), out4.len)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn seqlock_close(sl: SeqLock) {
+    zc_std_seqlock_close(sl)
+}

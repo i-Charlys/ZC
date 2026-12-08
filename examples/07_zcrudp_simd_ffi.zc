@@ -1,0 +1,113 @@
+// Example 07: ZcLang v3 — Portable SIMD (u8x16_tbl Cauchy FEC, f32x4_fma, i32x4, u32x4),
+// Zero-Copy Endian-Safe Wire I/O, and Certified C11 FFI (opaque handle + as_bytes_ptr/as_mut_bytes_ptr)
+// calling zcrudp_fec_ge.h and Lean-4-generated zcvid_zerocopy_validator_gen.h.
+
+opaque GeEstimator
+
+extern "C" {
+    fn zc_ffi_print_i64(label: cstr, val: i64)
+    fn zc_ffi_ge_open(decay_shift: u8) -> GeEstimator
+    fn zc_ffi_ge_close(ge: GeEstimator)
+    fn zc_ffi_ge_ingest_ackvec_bytes(ge: GeEstimator, buf: *u8, len: i64) -> i32
+    fn zc_ffi_ge_loss_ppm(ge: GeEstimator) -> u32
+    fn zc_ffi_cauchy_coeff(repair_seq: u16, src_seq: u16) -> u8
+    fn zc_ffi_gf256_nibble_luts(coeff: u8, lo_lut16: *u8, hi_lut16: *u8)
+    fn zc_ffi_zcv_validate_bytes(buf: *u8, len: i64) -> i32
+}
+
+fn cauchy_fec_simd_u8x16(
+    mut dst: u8[256],
+    src: u8[256],
+    lo_lut_arr: u8[16],
+    hi_lut_arr: u8[16],
+) {
+    lo_lut := u8x16_load(lo_lut_arr, 0)
+    hi_lut := u8x16_load(hi_lut_arr, 0)
+    mask0f := u8x16_splat(0x0fu8)
+    for blk in 0..16 {
+        off := blk * 16
+        s := u8x16_load(src, off)
+        d := u8x16_load(dst, off)
+        lo := u8x16_tbl(lo_lut, u8x16_and(s, mask0f))
+        hi := u8x16_tbl(hi_lut, u8x16_shr4(s))
+        u8x16_store(dst, off, u8x16_xor(d, u8x16_xor(lo, hi)))
+    }
+}
+
+fn dot_f32x4(a: f32[16], b: f32[16]) -> f32 {
+    acc := f32x4_splat(0.0f32)
+    for k in 0..4 {
+        off := k * 4
+        acc = f32x4_fma(f32x4_load(a, off), f32x4_load(b, off), acc)
+    }
+    f32x4_hsum(acc)
+}
+
+fn main() -> i64 {
+    // 1. Real zcrudp_fec_ge.h Gilbert-Elliott estimator via opaque handle + wire I/O + as_bytes_ptr
+    ge := zc_ffi_ge_open(4u8)
+    ack_rec := [0u8; 8]
+    // Ack-vector wire header: flags byte[1] = 0x82, runs[0] = 20 RECV (0x00 | 20), runs[1] = 4 LOST (0x80 | 4)
+    write_u16_le(ack_rec, 0, 0x8201u16)
+    write_u16_le(ack_rec, 2, 0x0000u16)
+    write_u32_le(ack_rec, 4, 0x00008414u32)
+    counts_packed := zc_ffi_ge_ingest_ackvec_bytes(ge, as_bytes_ptr(ack_rec), 8)
+    loss_ppm := zc_ffi_ge_loss_ppm(ge)
+    zc_ffi_ge_close(ge)
+    zc_ffi_print_i64("ge_counts", i64(counts_packed))
+    zc_ffi_print_i64("ge_loss_positive", if loss_ppm > 0u32 { 1 } else { 0 })
+
+    // 2. Cauchy GF(2^8) coefficient + nibble LUTs via as_mut_bytes_ptr -> hardware u8x16_tbl SIMD FEC
+    coeff := zc_ffi_cauchy_coeff(3u16, 7u16)
+    lo_lut := [0u8; 16]
+    hi_lut := [0u8; 16]
+    zc_ffi_gf256_nibble_luts(coeff, as_mut_bytes_ptr(lo_lut), as_mut_bytes_ptr(hi_lut))
+
+    dst := [0u8; 256]
+    src := [0u8; 256]
+    for i in 0..256 {
+        dst[i] = u8((i * 5 + 11) & 255)
+        src[i] = u8((i * 19 + 3) & 255)
+    }
+    cauchy_fec_simd_u8x16(dst, src, lo_lut, hi_lut)
+
+    fec_chk := 0
+    for i in 0..256 {
+        fec_chk = fec_chk + i64(dst[i])
+    }
+    zc_ffi_print_i64("simd_fec_sum", fec_chk)
+
+    // 3. Hardware f32x4_fma dot product
+    fa := [0.0f32; 16]
+    fb := [0.0f32; 16]
+    for i in 0..16 {
+        fa[i] = f32(i + 1)
+        fb[i] = 2.0f32
+    }
+    fdot := dot_f32x4(fa, fb)
+    zc_ffi_print_i64("simd_f32_dot", i64(fdot))
+
+    // 4. Lean-4-generated zc_zcv_validate on a ZcLang wire buffer via as_bytes_ptr
+    bad_hdr := [0u8; 48]
+    write_u32_le(bad_hdr, 0, 0x12345678u32)
+    zcv_st := zc_ffi_zcv_validate_bytes(as_bytes_ptr(bad_hdr), 48)
+    // ZC_ZCV_ERR_BAD_MAGIC == 4
+    zc_ffi_print_i64("zcv_bad_magic_status", i64(zcv_st))
+
+    // 5. Wire I/O round-trip (u16, u32, i64) on dynamic u8[..16]
+    wire_va := u8[..16]
+    for _i in 0..16 {
+        wire_va.push(0u8)
+    }
+    write_u16_le(wire_va, 0, 0x1234u16)
+    write_u32_le(wire_va, 2, 0x89abcdefu32)
+    write_i64_le(wire_va, 6, -1234567890123)
+    r16 := read_u16_le(wire_va, 0)
+    r32 := read_u32_le(wire_va, 2)
+    r64 := read_i64_le(wire_va, 6)
+    zc_ffi_print_i64("wire_u16", i64(r16))
+    zc_ffi_print_i64("wire_u32_ok", if r32 == 0x89abcdefu32 { 1 } else { 0 })
+    zc_ffi_print_i64("wire_i64", r64)
+
+    0
+}

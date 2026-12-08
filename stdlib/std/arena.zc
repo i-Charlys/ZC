@@ -1,0 +1,70 @@
+// std/arena.zc — Single-Boot OS-Reserved Static Arena (ZC 3.0)
+
+pub opaque BootArena
+
+extern "C" {
+    fn zc_std_arena_reserve(bytes: u64, out_err: *i32) -> BootArena
+    fn zc_std_arena_is_valid(a: BootArena) -> bool
+    fn zc_std_arena_carve_offset(a: BootArena, bytes: u64, align: u64, out_err: *i32) -> i64
+    fn zc_std_arena_carve_ptr(a: BootArena, bytes: u64, align: u64, out_err: *i32) -> *u8
+    fn zc_std_arena_used(a: BootArena) -> u64
+    fn zc_std_arena_remaining(a: BootArena) -> u64
+    fn zc_std_arena_is_sealed(a: BootArena) -> bool
+    fn zc_std_arena_seal(a: BootArena) -> i32
+    fn zc_std_arena_release(a: BootArena)
+}
+
+pub fn arena_reserve(bytes: u64) -> BootArena ! i32 {
+    err_buf := [0i32; 1]
+    a := zc_std_arena_reserve(bytes, as_ptr(err_buf))
+    if zc_std_arena_is_valid(a) {
+        Ok(a)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn arena_carve_offset(a: BootArena, bytes: u64, align: u64) -> u64 ! i32 {
+    err_buf := [0i32; 1]
+    off := zc_std_arena_carve_offset(a, bytes, align, as_ptr(err_buf))
+    if off < 0i64 {
+        Err(err_buf[0])
+    } else {
+        Ok(off as u64)
+    }
+}
+
+pub fn arena_carve_ptr(a: BootArena, bytes: u64, align: u64) -> *u8 ! i32 {
+    err_buf := [0i32; 1]
+    p := zc_std_arena_carve_ptr(a, bytes, align, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        Ok(p)
+    }
+}
+
+pub fn arena_used(a: BootArena) -> u64 {
+    zc_std_arena_used(a)
+}
+
+pub fn arena_remaining(a: BootArena) -> u64 {
+    zc_std_arena_remaining(a)
+}
+
+pub fn arena_is_sealed(a: BootArena) -> bool {
+    zc_std_arena_is_sealed(a)
+}
+
+pub fn arena_seal(a: BootArena) -> i32 ! i32 {
+    rc := zc_std_arena_seal(a)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn arena_release(a: BootArena) {
+    zc_std_arena_release(a)
+}

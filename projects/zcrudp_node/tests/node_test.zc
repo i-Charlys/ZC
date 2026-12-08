@@ -1,0 +1,296 @@
+// projects/zcrudp_node/tests/node_test.zc — ZC 3.0 Zero-CMake Test Suite for zcrudp_node
+
+import "protocol"
+import "std/net"
+import "std/io_uring"
+import "std/arena"
+import "std/stream"
+
+fn test_packed_hdr_and_stream_framing() -> i32 {
+    cold if sizeof(NodeHdr) != 10u64 => return 1i32
+
+    hdr := NodeHdr {
+        magic: NODE_MAGIC,
+        seq: 0x1234_5678u32,
+        shard_idx: 11u4,
+        flags: NODE_FLAG_DATA | NODE_FLAG_RECOVERED,
+        payload_len: 16u16,
+    }
+    pkt := [0u8; 26]
+    packed_rc := switch node_pack_hdr(hdr, mut pkt[0..10]) {
+        Ok(n) => if n == NODE_HDR_BYTES { 0i32 } else { 2i32 }
+        Err(_) => 3i32
+    }
+    cold if packed_rc != 0i32 => return packed_rc
+
+    for i in 0..16 {
+        pkt[10 + i] = u8((i * 9 + 1) & 0xFF)
+    }
+
+    rx := switch node_unpack_payload_crc(pkt[0..26]) {
+        Ok(pair) => pair
+        Err(_) => return 4i32
+    }
+    got_hdr := rx.0
+    got_crc := rx.1
+    cold if got_hdr.magic != NODE_MAGIC => return 5i32
+    cold if got_hdr.seq != 0x1234_5678u32 => return 6i32
+    cold if got_hdr.shard_idx != 11u4 => return 7i32
+    cold if got_hdr.flags != (NODE_FLAG_DATA | NODE_FLAG_RECOVERED) => return 8i32
+    cold if got_hdr.payload_len != 16u16 => return 9i32
+    cold if got_crc != crc8_digest(pkt[10..26]) => return 10i32
+
+    // Comptime CRC8_LUT spot-check: crc8_step(0) == 0, crc8_step(1) == 0x1D
+    cold if CRC8_LUT[0] != 0u8 or CRC8_LUT[1] != 0x1Du8 => return 11i32
+
+    // Truncated stream MUST return Err(STREAM_ERR_EOF)
+    trunc_err := switch node_unpack_hdr(pkt[0..6]) {
+        Ok(_) => 0i32
+        Err(e) => e
+    }
+    cold if trunc_err != STREAM_ERR_EOF => return 12i32
+    0i32
+}
+
+fn test_peer_metrics_soa() -> i32 {
+    peers := [
+        PeerMetrics {
+            tx_pkts: 0u32,
+            rx_pkts: 0u32,
+            tx_bytes: 0u64,
+            rx_bytes: 0u64,
+            fec_recovered: 0u32,
+            last_seq: 0u32,
+        }; 64
+    ]
+    for p in 0..64 {
+        peers.record_peer_rx(p, u64(NODE_PKT_BYTES), u32(p + 100), (p & 1) == 1)
+    }
+    total_rx := 0u64
+    total_rec := 0u32
+    for p in 0..64 {
+        total_rx += peers[p].rx_bytes
+        total_rec += peers[p].fec_recovered
+    }
+    cold if total_rx != 64u64 * u64(NODE_PKT_BYTES) => return 20i32
+    cold if total_rec != 32u32 => return 21i32
+    cold if peers[63].last_seq != 163u32 => return 22i32
+    0i32
+}
+
+fn test_boot_arena_lifecycle() -> i32 {
+    arena := switch arena_reserve(65536u64) {
+        Ok(a) => a
+        Err(_) => return 30i32
+    }
+    off0 := switch arena_carve_offset(arena, 1000u64, 64u64) {
+        Ok(o) => o
+        Err(_) => {
+            arena_release(arena)
+            return 31i32
+        }
+    }
+    off1 := switch arena_carve_offset(arena, 2048u64, 128u64) {
+        Ok(o) => o
+        Err(_) => {
+            arena_release(arena)
+            return 32i32
+        }
+    }
+    cold if off0 != 0u64 or off1 < 1000u64 or (off1 % 128u64) != 0u64 {
+        arena_release(arena)
+        return 33i32
+    }
+    cold if arena_used(arena) == 0u64 or arena_remaining(arena) >= 65536u64 {
+        arena_release(arena)
+        return 34i32
+    }
+    seal_ok := switch arena_seal(arena) {
+        Ok(_) => true
+        Err(_) => false
+    }
+    cold if not seal_ok or not arena_is_sealed(arena) {
+        arena_release(arena)
+        return 35i32
+    }
+    post_off_err := switch arena_carve_offset(arena, 64u64, 64u64) {
+        Ok(_) => 0i32
+        Err(e) => e
+    }
+    post_ptr_err := switch arena_carve_ptr(arena, 64u64, 64u64) {
+        Ok(_) => 0i32
+        Err(e) => e
+    }
+    arena_release(arena)
+    cold if post_off_err >= 0i32 or post_ptr_err >= 0i32 => return 36i32
+    0i32
+}
+
+fn test_fec_cauchy_simd_recovery() -> i32 {
+    s0 := [0u8; 64]
+    s1 := [0u8; 64]
+    s2 := [0u8; 64]
+    sp := [0u8; 64]
+    for i in 0..64 {
+        s0[i] = u8((i * 3 + 17) & 0xFF)
+        s1[i] = u8((i * 11 + 41) & 0xFF)
+        s2[i] = u8((i * 29 + 7) & 0xFF)
+    }
+    enc_ok := switch fec_encode_parity(s0[0..64], s1[0..64], s2[0..64], mut sp[0..64]) {
+        Ok(_) => true
+        Err(_) => false
+    }
+    cold if not enc_ok => return 40i32
+
+    rec := [0u8; 64]
+    // Recover erased shard 0
+    r0 := switch fec_recover_shard(0u16, s1[0..64], 1u16, s2[0..64], 2u16, sp[0..64], mut rec[0..64]) {
+        Ok(_) => true
+        Err(_) => false
+    }
+    cold if not r0 => return 41i32
+    for i in 0..64 {
+        cold if rec[i] != s0[i] => return 42i32
+    }
+
+    // Recover erased shard 1
+    r1 := switch fec_recover_shard(1u16, s0[0..64], 0u16, s2[0..64], 2u16, sp[0..64], mut rec[0..64]) {
+        Ok(_) => true
+        Err(_) => false
+    }
+    cold if not r1 => return 43i32
+    for i in 0..64 {
+        cold if rec[i] != s1[i] => return 44i32
+    }
+
+    // Recover erased shard 2
+    r2 := switch fec_recover_shard(2u16, s0[0..64], 0u16, s1[0..64], 1u16, sp[0..64], mut rec[0..64]) {
+        Ok(_) => true
+        Err(_) => false
+    }
+    cold if not r2 => return 45i32
+    for i in 0..64 {
+        cold if rec[i] != s2[i] => return 46i32
+    }
+    0i32
+}
+
+fn test_mock_transport_contract() -> i32 {
+    mock := mock_transport_new()
+    tx := [0u8; 296]
+    rx := [0u8; 296]
+    for i in 0..296 {
+        tx[i] = u8((i * 5 + 3) & 0xFF)
+    }
+
+    // Transfer 2 rounds of 4 packets to exercise ring wrap-around (8 slots total)
+    for round in 0..2 {
+        got := switch transfer_burst(mock, u16(5000 + round), tx[0..296], mut rx[0..296], NODE_PKT_BYTES, 4u32) {
+            Ok(n) => n
+            Err(_) => return 50i32
+        }
+        cold if got != 4u32 => return 51i32
+        for i in 0..296 {
+            cold if rx[i] != tx[i] => return 52i32
+        }
+    }
+    cold if mock.tx_total != 8u32 or mock.rx_total != 8u32 or mock.queued != 0u32 => return 53i32
+
+    // Invalid port 0 MUST return Err
+    bad_port := switch mock.send_burst(0u16, tx[0..74], NODE_PKT_BYTES, 1u32) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    cold if not bad_port => return 54i32
+    0i32
+}
+
+fn test_uring_transport_contract_and_relay() -> i32 {
+    uring_link := uring_transport_new(64u32, false, 1000u32)
+    mock := mock_transport_new()
+
+    tx := [0u8; 296]
+    scratch := [0u8; 296]
+    rx := [0u8; 296]
+    for k in 0..4 {
+        off := k * i64(NODE_PKT_BYTES)
+        hdr := NodeHdr {
+            magic: NODE_MAGIC,
+            seq: u32(700 + k),
+            shard_idx: u4(k),
+            flags: NODE_FLAG_DATA,
+            payload_len: u16(NODE_SHARD_BYTES),
+        }
+        _h := switch node_pack_hdr(hdr, mut tx[off..off + i64(NODE_HDR_BYTES)]) {
+            Ok(n) => n
+            Err(_) => return 64i32
+        }
+        for j in 0..64 {
+            tx[off + i64(NODE_HDR_BYTES) + j] = u8((k * 31 + j) & 0xFF)
+        }
+    }
+
+    // 1. Direct UringTransport through generic PacketTransport contract
+    got_direct := switch transfer_burst(uring_link, 9001u16, tx[0..296], mut rx[0..296], NODE_PKT_BYTES, 4u32) {
+        Ok(n) => n
+        Err(_) => 0u32
+    }
+
+    // 2. Multi-transport relay: enqueue into MockTransport -> relay_burst -> UringTransport -> recv
+    enq_ok := switch mock.send_burst(9002u16, tx[0..296], NODE_PKT_BYTES, 4u32) {
+        Ok(n) => n == 4u32
+        Err(_) => false
+    }
+    relayed := switch relay_burst(mock, uring_link, 9002u16, mut scratch[0..296], NODE_PKT_BYTES, 4u32) {
+        Ok(n) => n
+        Err(_) => 0u32
+    }
+    rx_relayed := [0u8; 296]
+    got_relayed := switch uring_link.recv_burst(mut rx_relayed[0..296], NODE_PKT_BYTES, 4u32) {
+        Ok(n) => n
+        Err(_) => 0u32
+    }
+
+    cold if got_direct != 4u32 or not enq_ok or relayed != 4u32 or got_relayed != 4u32 => return 65i32
+    cold if uring_link.last_in_flight != 0u32 or uring_link.tx_total != 8u32 or uring_link.rx_total != 8u32 => return 66i32
+    for i in 0..296 {
+        cold if rx[i] != tx[i] or rx_relayed[i] != tx[i] => return 67i32
+    }
+    0i32
+}
+
+fn test_shm_umem_transport_contract() -> i32 {
+    umem_link := shm_umem_transport_new(64u32, 2048u32, true)
+    tx := [0u8; 296]
+    rx := [0u8; 296]
+    for k in 0..4 {
+        off := k * i64(NODE_PKT_BYTES)
+        hdr := NodeHdr {
+            magic: NODE_MAGIC,
+            seq: u32(900 + k),
+            shard_idx: u4(k),
+            flags: NODE_FLAG_DATA,
+            payload_len: u16(NODE_SHARD_BYTES),
+        }
+        _h := switch node_pack_hdr(hdr, mut tx[off..off + i64(NODE_HDR_BYTES)]) {
+            Ok(n) => n
+            Err(_) => return 70i32
+        }
+        for j in 0..64 {
+            tx[off + i64(NODE_HDR_BYTES) + j] = u8((k * 43 + j * 5 + 9) & 0xFF)
+        }
+    }
+
+    got := switch transfer_burst(umem_link, 9100u16, tx[0..296], mut rx[0..296], NODE_PKT_BYTES, 4u32) {
+        Ok(n) => n
+        Err(_) => return 71i32
+    }
+    cold if got != 4u32 => return 72i32
+    cold if umem_link.frame_stride <= 2048u32 => return 73i32
+    cold if umem_link.hot_syscalls != 0u64 => return 74i32
+    cold if umem_link.last_in_flight != 0u32 => return 75i32
+    for i in 0..296 {
+        cold if rx[i] != tx[i] => return 76i32
+    }
+    0i32
+}

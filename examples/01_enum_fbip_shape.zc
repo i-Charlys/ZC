@@ -1,0 +1,123 @@
+// Example 01: Flat enums (Shape), recursive algebraic enums (List, Tree),
+// exhaustive switch, linear own FBIP in-place reuse vs shared (omega) non-reuse.
+
+extern "C" {
+    fn zc_ffi_print_i64(label: cstr, val: i64)
+}
+
+enum Shape {
+    Circle(i64)
+    Rect(i64, i64)
+    Point
+}
+
+enum List {
+    Nil
+    Cons(i64, List)
+}
+
+enum Tree {
+    Leaf(i64)
+    Node(Tree, Tree, i64)
+}
+
+fn shape_score(s: Shape) -> i64 {
+    switch s {
+        Shape.Circle(r) => 3 * r * r
+        Shape.Rect(w, h) => w * h
+        Shape.Point => 1
+    }
+}
+
+fn list_map_double_fbip(own xs: List) -> List {
+    switch xs {
+        List.Nil => List.Nil
+        List.Cons(h, tail) => {
+            own rest: List := list_map_double_fbip(tail)
+            List.Cons(h * 2, rest)
+        }
+    }
+}
+
+fn list_map_add_shared(shared xs: List, delta: i64) -> List {
+    switch xs {
+        List.Nil => List.Nil
+        List.Cons(h, tail) => {
+            shared rest: List := list_map_add_shared(tail, delta)
+            List.Cons(h + delta, rest)
+        }
+    }
+}
+
+fn list_sum_own(own xs: List) -> i64 {
+    switch xs {
+        List.Nil => 0
+        List.Cons(h, tail) => h + list_sum_own(tail)
+    }
+}
+
+fn list_sum_shared(shared xs: List) -> i64 {
+    switch xs {
+        List.Nil => 0
+        List.Cons(h, tail) => h + list_sum_shared(tail)
+    }
+}
+
+fn tree_transform_fbip(own t: Tree) -> Tree {
+    switch t {
+        Tree.Leaf(v) => Tree.Leaf(v + 1)
+        Tree.Node(l, r, v) => {
+            own nl: Tree := tree_transform_fbip(l)
+            own nr: Tree := tree_transform_fbip(r)
+            Tree.Node(nr, nl, v + 10)
+        }
+    }
+}
+
+fn tree_sum_own(own t: Tree) -> i64 {
+    switch t {
+        Tree.Leaf(v) => v
+        Tree.Node(l, r, v) => tree_sum_own(l) + tree_sum_own(r) + v
+    }
+}
+
+fn main() -> i64 {
+    s1 := Shape.Circle(4)
+    s2 := Shape.Rect(3, 5)
+    s3 := Shape.Point
+    shape_total := shape_score(s1) + shape_score(s2) + shape_score(s3)
+
+    // Linear own FBIP transformation: cells are reused in-place (alloc_count == 0 in transform).
+    own xs_lin: List := List.Cons(1, List.Cons(2, List.Cons(3, List.Cons(4, List.Nil))))
+    own xs_fbip: List := list_map_double_fbip(xs_lin)
+    lin_sum := list_sum_own(xs_fbip)
+
+    // Shared (omega) transformation: rc > 1 prevents in-place reuse, preserving s_orig.
+    shared s_orig: List := List.Cons(10, List.Cons(20, List.Cons(30, List.Nil)))
+    shared s_alias: List := s_orig
+    shared s_mapped: List := list_map_add_shared(s_alias, 5)
+    orig_sum := list_sum_shared(s_orig)
+    mapped_sum := list_sum_shared(s_mapped)
+
+    // Linear own Tree FBIP transform + mirror.
+    own t_lin: Tree := Tree.Node(
+        Tree.Leaf(1),
+        Tree.Node(Tree.Leaf(2), Tree.Leaf(3), 4),
+        5,
+    )
+    own t_fbip: Tree := tree_transform_fbip(t_lin)
+    tree_sum := tree_sum_own(t_fbip)
+
+    zc_ffi_print_i64("shape_total", shape_total)
+    zc_ffi_print_i64("fbip_list_sum", lin_sum)
+    zc_ffi_print_i64("shared_orig_sum", orig_sum)
+    zc_ffi_print_i64("shared_mapped_sum", mapped_sum)
+    zc_ffi_print_i64("fbip_tree_sum", tree_sum)
+
+    cold if shape_total != 64 => return 1
+    cold if lin_sum != 20 => return 2
+    cold if orig_sum != 60 => return 3
+    cold if mapped_sum != 75 => return 4
+    cold if tree_sum != 38 => return 5
+    0
+}

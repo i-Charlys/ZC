@@ -1,0 +1,102 @@
+// std/net.zc — Heapless OS Loopback UDP Sockets (ZC 3.0)
+
+pub opaque UdpSocket
+
+extern "C" {
+    fn zc_std_udp_bind_loopback(port: u16, out_err: *i32) -> UdpSocket
+    fn zc_std_udp_is_valid(sock: UdpSocket) -> bool
+    fn zc_std_udp_local_port(sock: UdpSocket) -> u16
+    fn zc_std_udp_set_recv_timeout_ms(sock: UdpSocket, timeout_ms: u32) -> i32
+    fn zc_std_udp_send_loopback(sock: UdpSocket, port: u16, data: *u8, len: i64) -> i64
+    fn zc_std_udp_recv(sock: UdpSocket, buf: *u8, cap: i64) -> i64
+    fn zc_std_udp_send_batch_loopback(sock: UdpSocket, port: u16, flat_buf: *u8, flat_len: i64, pkt_len: u32, count: u32) -> i64
+    fn zc_std_udp_recv_batch(sock: UdpSocket, flat_buf: *u8, flat_len: i64, pkt_stride: u32, max_count: u32) -> i64
+    fn zc_std_udp_close(sock: UdpSocket)
+}
+
+pub fn udp_bind_loopback(port: u16) -> UdpSocket ! i32 {
+    err_buf := [0i32; 1]
+    sock := zc_std_udp_bind_loopback(port, as_ptr(err_buf))
+    if zc_std_udp_is_valid(sock) {
+        Ok(sock)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn udp_local_port(sock: UdpSocket) -> u16 {
+    zc_std_udp_local_port(sock)
+}
+
+pub fn udp_set_recv_timeout_ms(sock: UdpSocket, timeout_ms: u32) -> i32 ! i32 {
+    rc := zc_std_udp_set_recv_timeout_ms(sock, timeout_ms)
+    if rc < 0 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn udp_send_loopback(sock: UdpSocket, port: u16, const data: u8[]) -> u32 ! i32 {
+    rc := zc_std_udp_send_loopback(sock, port, as_bytes_ptr(data), data.len)
+    if rc < 0 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn udp_recv(sock: UdpSocket, mut buf: u8[]) -> u32 ! i32 {
+    rc := zc_std_udp_recv(sock, as_mut_bytes_ptr(buf), buf.len)
+    if rc < 0 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn udp_send_batch_loopback(
+    sock: UdpSocket,
+    port: u16,
+    const flat_buf: u8[],
+    pkt_len: u32,
+    count: u32,
+) -> u32 ! i32 {
+    rc := zc_std_udp_send_batch_loopback(
+        sock,
+        port,
+        as_bytes_ptr(flat_buf),
+        flat_buf.len,
+        pkt_len,
+        count,
+    )
+    if rc < 0 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn udp_recv_batch(
+    sock: UdpSocket,
+    mut flat_buf: u8[],
+    pkt_stride: u32,
+    max_count: u32,
+) -> u32 ! i32 {
+    rc := zc_std_udp_recv_batch(
+        sock,
+        as_mut_bytes_ptr(flat_buf),
+        flat_buf.len,
+        pkt_stride,
+        max_count,
+    )
+    if rc < 0 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn udp_close(sock: UdpSocket) {
+    zc_std_udp_close(sock)
+}

@@ -1,0 +1,95 @@
+// Example 02: O(1) VarArray indexing & mutation across all 4 storage classes:
+// LIFO (laminar), Bipolar (2-colorable overlap), Ring (FIFO window),
+// and Multi-Bipolar / PackedCompact (K_3 3-way overlapping lifetimes).
+
+extern "C" {
+    fn zc_ffi_print_i64(label: cstr, val: i64)
+}
+
+fn test_lifo_laminar() -> i64 {
+    outer := vararray<i64>[10, 20, 30, 40]
+    sum := 0
+    region {
+        inner := i64[..4]
+        inner.push(outer[0] + 1)
+        inner.push(outer[1] + 2)
+        inner.push(outer[2] + 3)
+        inner.push(outer[3] + 4)
+        sum = inner[0] + inner[1] + inner[2] + inner[3]
+    }
+    sum = sum + outer[0] + outer[3]
+    sum
+}
+
+fn test_bipolar_2color() -> i64 {
+    a := vararray<i64>[2, 4, 6, 8]
+    b := i64[..4]
+    b.push(a[0] * 10)
+    b.push(a[1] * 10)
+    a[2] = 60
+    s_a := a[0] + a[1] + a[2] + a[3]
+    // a dies before b's remaining operations: overlapping 2-colorable component.
+    b.push(100)
+    b.push(200)
+    b[0] = b[0] + 5
+    s_b := b[0] + b[1] + b[2] + b[3]
+    s_a + s_b
+}
+
+fn test_ring_fifo() -> i64 {
+    #[storage(ring)]
+    q := i64[..8]
+    q.push(10)
+    q.push(20)
+    q.push(30)
+    head_val := q[0]
+    acc := head_val
+    for i in 4..7 {
+        q.push(i * 10)
+        if q.len > 3 {
+            acc = acc + q.pop()
+        }
+    }
+    for _j in 0..3 {
+        acc = acc + q.pop()
+    }
+    acc
+}
+
+fn test_packed_compact_k3() -> i64 {
+    x := i64[..4]
+    y := i64[..4]
+    z := i64[..4]
+    x.push(1)
+    x.push(2)
+    y.push(10)
+    y.push(20)
+    z.push(100)
+    z.push(200)
+
+    // K_3 death order: x dies first, then y, then z (all 3 pairwise overlap).
+    sx := x[0] + x[1]
+    y[0] = y[0] + sx
+    sy := y[0] + y[1]
+    z[1] = z[1] + sy
+    sz := z[0] + z[1]
+    sz
+}
+
+fn main() -> i64 {
+    r_lifo := test_lifo_laminar()
+    r_bip := test_bipolar_2color()
+    r_ring := test_ring_fifo()
+    r_pack := test_packed_compact_k3()
+
+    zc_ffi_print_i64("lifo_sum", r_lifo)
+    zc_ffi_print_i64("bipolar_sum", r_bip)
+    zc_ffi_print_i64("ring_sum", r_ring)
+    zc_ffi_print_i64("packed_k3_sum", r_pack)
+
+    cold if r_lifo != 160 => return 1
+    cold if r_bip != 439 => return 2
+    cold if r_ring != 220 => return 3
+    cold if r_pack != 333 => return 4
+    0
+}

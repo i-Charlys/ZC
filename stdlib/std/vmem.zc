@@ -1,0 +1,257 @@
+// std/vmem.zc — MMU 64-bit Virtual-Reservation Memory & Pointerless Structures (ZC 4.0)
+
+pub const TAPE_OBJECT_OPEN: u8 := 1u8
+pub const TAPE_ARRAY_OPEN: u8 := 3u8
+pub const CSR_INF: u64 := 2305843009213693951u64
+
+pub opaque VmemVec
+pub opaque FlatTape
+pub opaque SwissMap
+pub opaque CsrGraph
+
+extern "C" {
+    fn zc_std_vvec_open(reserve_bytes: u64, commit_gran: u64, out_err: *i32) -> VmemVec
+    fn zc_std_vvec_is_valid(v: VmemVec) -> bool
+    fn zc_std_vvec_push_u64(v: VmemVec, val: u64) -> i32
+    fn zc_std_vvec_get_u64(v: VmemVec, idx: u64, out_err: *i32) -> u64
+    fn zc_std_vvec_len_u64(v: VmemVec) -> u64
+    fn zc_std_vvec_base_addr(v: VmemVec) -> u64
+    fn zc_std_vvec_committed(v: VmemVec) -> u64
+    fn zc_std_vvec_decommit(v: VmemVec, keep_bytes: u64) -> i32
+    fn zc_std_vvec_close(v: VmemVec)
+
+    fn zc_std_tape_open(max_nodes: u64, str_reserve: u64, out_err: *i32) -> FlatTape
+    fn zc_std_tape_is_valid(t: FlatTape) -> bool
+    fn zc_std_tape_begin_container(t: FlatTape, kind: u8, out_err: *i32) -> u64
+    fn zc_std_tape_push_i64(t: FlatTape, val: i64, out_err: *i32) -> u64
+    fn zc_std_tape_end_container(t: FlatTape, open_idx: u64) -> i32
+    fn zc_std_tape_skip_subtree(t: FlatTape, idx: u64) -> u64
+    fn zc_std_tape_count_containers_prefix(t: FlatTape, idx: u64) -> u64
+    fn zc_std_tape_len(t: FlatTape) -> u64
+    fn zc_std_tape_close(t: FlatTape)
+
+    fn zc_std_smap_open(initial_cap: u64, out_err: *i32) -> SwissMap
+    fn zc_std_smap_is_valid(m: SwissMap) -> bool
+    fn zc_std_smap_put(m: SwissMap, key: u64, val: u64) -> i32
+    fn zc_std_smap_get(m: SwissMap, key: u64, out_found: *bool) -> u64
+    fn zc_std_smap_del(m: SwissMap, key: u64) -> bool
+    fn zc_std_smap_len(m: SwissMap) -> u64
+    fn zc_std_smap_close(m: SwissMap)
+
+    fn zc_std_csr_open(max_vertices: u32, max_edges: u32, out_err: *i32) -> CsrGraph
+    fn zc_std_csr_is_valid(g: CsrGraph) -> bool
+    fn zc_std_csr_build(
+        g: CsrGraph,
+        num_v: u32,
+        row_off: const *u32,
+        row_off_len: i64,
+        col_tgt: const *u32,
+        col_tgt_len: i64,
+        weights: const *u64,
+        weights_len: i64,
+    ) -> i32
+    fn zc_std_csr_tropical_sssp(
+        g: CsrGraph,
+        src: u32,
+        out_dist: *u64,
+        out_dist_len: i64,
+    ) -> i32
+    fn zc_std_csr_close(g: CsrGraph)
+}
+
+pub fn vvec_open(reserve_bytes: u64, commit_gran: u64) -> VmemVec ! i32 {
+    err_buf := [0i32; 1]
+    v := zc_std_vvec_open(reserve_bytes, commit_gran, as_ptr(err_buf))
+    if zc_std_vvec_is_valid(v) {
+        Ok(v)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn vvec_push_u64(v: VmemVec, val: u64) -> i32 ! i32 {
+    rc := zc_std_vvec_push_u64(v, val)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn vvec_get_u64(v: VmemVec, idx: u64) -> u64 ! i32 {
+    err_buf := [0i32; 1]
+    val := zc_std_vvec_get_u64(v, idx, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        Ok(val)
+    }
+}
+
+pub fn vvec_len_u64(v: VmemVec) -> u64 {
+    zc_std_vvec_len_u64(v)
+}
+
+pub fn vvec_base_addr(v: VmemVec) -> u64 {
+    zc_std_vvec_base_addr(v)
+}
+
+pub fn vvec_committed(v: VmemVec) -> u64 {
+    zc_std_vvec_committed(v)
+}
+
+pub fn vvec_decommit(v: VmemVec, keep_bytes: u64) -> i32 ! i32 {
+    rc := zc_std_vvec_decommit(v, keep_bytes)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn vvec_close(v: VmemVec) {
+    zc_std_vvec_close(v)
+}
+
+pub fn tape_open(max_nodes: u64, str_reserve: u64) -> FlatTape ! i32 {
+    err_buf := [0i32; 1]
+    t := zc_std_tape_open(max_nodes, str_reserve, as_ptr(err_buf))
+    if zc_std_tape_is_valid(t) {
+        Ok(t)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn tape_begin_container(t: FlatTape, kind: u8) -> u64 ! i32 {
+    err_buf := [0i32; 1]
+    idx := zc_std_tape_begin_container(t, kind, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        Ok(idx)
+    }
+}
+
+pub fn tape_push_i64(t: FlatTape, val: i64) -> u64 ! i32 {
+    err_buf := [0i32; 1]
+    idx := zc_std_tape_push_i64(t, val, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        Ok(idx)
+    }
+}
+
+pub fn tape_end_container(t: FlatTape, open_idx: u64) -> i32 ! i32 {
+    rc := zc_std_tape_end_container(t, open_idx)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn tape_skip_subtree(t: FlatTape, idx: u64) -> u64 {
+    zc_std_tape_skip_subtree(t, idx)
+}
+
+pub fn tape_count_containers_prefix(t: FlatTape, idx: u64) -> u64 {
+    zc_std_tape_count_containers_prefix(t, idx)
+}
+
+pub fn tape_len(t: FlatTape) -> u64 {
+    zc_std_tape_len(t)
+}
+
+pub fn tape_close(t: FlatTape) {
+    zc_std_tape_close(t)
+}
+
+pub fn smap_open(initial_cap: u64) -> SwissMap ! i32 {
+    err_buf := [0i32; 1]
+    m := zc_std_smap_open(initial_cap, as_ptr(err_buf))
+    if zc_std_smap_is_valid(m) {
+        Ok(m)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn smap_put(m: SwissMap, key: u64, val: u64) -> i32 ! i32 {
+    rc := zc_std_smap_put(m, key, val)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn smap_get(m: SwissMap, key: u64) -> ?u64 {
+    found_buf := [false; 1]
+    val := zc_std_smap_get(m, key, as_ptr(found_buf))
+    if found_buf[0] {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+pub fn smap_del(m: SwissMap, key: u64) -> bool {
+    zc_std_smap_del(m, key)
+}
+
+pub fn smap_len(m: SwissMap) -> u64 {
+    zc_std_smap_len(m)
+}
+
+pub fn smap_close(m: SwissMap) {
+    zc_std_smap_close(m)
+}
+
+pub fn csr_open(max_vertices: u32, max_edges: u32) -> CsrGraph ! i32 {
+    err_buf := [0i32; 1]
+    g := zc_std_csr_open(max_vertices, max_edges, as_ptr(err_buf))
+    if zc_std_csr_is_valid(g) {
+        Ok(g)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn csr_build(
+    g: CsrGraph,
+    num_v: u32,
+    const row_off: u32[],
+    const col_tgt: u32[],
+    const weights: u64[],
+) -> i32 ! i32 {
+    rc := zc_std_csr_build(
+        g,
+        num_v,
+        as_ptr(row_off),
+        row_off.len,
+        as_ptr(col_tgt),
+        col_tgt.len,
+        as_ptr(weights),
+        weights.len,
+    )
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn csr_tropical_sssp(g: CsrGraph, src: u32, mut out_dist: u64[]) -> i32 ! i32 {
+    rc := zc_std_csr_tropical_sssp(g, src, as_ptr(out_dist), out_dist.len)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn csr_close(g: CsrGraph) {
+    zc_std_csr_close(g)
+}

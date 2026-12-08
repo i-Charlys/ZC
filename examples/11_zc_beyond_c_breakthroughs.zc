@@ -1,0 +1,274 @@
+// Example 11: ZC 2.0 Beyond-C Formal Breakthroughs (Briques 8-11)
+//   1. Brique 8: `soa struct Body` conflict-free odd-128B-cache-line SoA + Auto-SIMD FMA
+//   2. Brique 9: Farkas proof-carrying 1D affine BCE, 2D stencil lifting, & disjoint sub-slices
+//   3. Brique 10: K_4 Multi-Bipolar zero-relocation dynamic arrays with live Slices across push
+//   4. Brique 11: Lean-verified Granlund-Montgomery SIMD magic division & modulo (d = 60, 1200, 1404)
+
+const N_BODIES := 4096
+const IMG_H := 16
+const IMG_W := 16
+
+// =========================================================================
+// 1. Brique 8: Algebraic Conflict-Free SoA Layout + Auto-SIMD FMA
+// =========================================================================
+
+pub soa struct Body {
+    x: f32
+    y: f32
+    z: f32
+    vx: f32
+    vy: f32
+    vz: f32
+}
+
+fn step_bodies_soa(mut bodies: Body[4096], ax: f32, ay: f32, az: f32, dt: f32) {
+    for i in 0..4096 {
+        bodies[i].vx += ax * dt
+        bodies[i].vy += ay * dt
+        bodies[i].vz += az * dt
+        bodies[i].x += bodies[i].vx * dt
+        bodies[i].y += bodies[i].vy * dt
+        bodies[i].z += bodies[i].vz * dt
+    }
+}
+
+fn verify_brique8_soa() -> i32 {
+    // 4096 floats = 16384B (128 * 128B even -> padded to 129 * 128B = 16512B per field = 99072B total)
+    cold if sizeof(Body[4096]) != 99072u64 => return 10
+
+    bodies := [Body { x: 0.0f32, y: 0.0f32, z: 0.0f32, vx: 0.0f32, vy: 0.0f32, vz: 0.0f32 }; 4096]
+    for i in 0..4096 {
+        fi := f32(i)
+        bodies[i].x = fi * 0.25f32
+        bodies[i].y = fi * 0.5f32
+        bodies[i].z = fi * 0.125f32
+        bodies[i].vx = 1.0f32
+        bodies[i].vy = -0.5f32
+        bodies[i].vz = 0.25f32
+    }
+
+    step_bodies_soa(bodies, 0.5f32, -0.25f32, 0.125f32, 0.5f32)
+
+    // Verify exact values for particle 0 and particle 4095:
+    // vx = 1.0 + 0.5*0.5 = 1.25; x[0] = 0.0 + 1.25*0.5 = 0.625
+    // vy = -0.5 + (-0.25)*0.5 = -0.625; y[0] = 0.0 + (-0.625)*0.5 = -0.3125
+    // vz = 0.25 + 0.125*0.5 = 0.3125; z[0] = 0.0 + 0.3125*0.5 = 0.15625
+    cold if bodies[0].vx != 1.25f32 or bodies[0].x != 0.625f32 => return 11
+    cold if bodies[0].vy != -0.625f32 or bodies[0].y != -0.3125f32 => return 12
+    cold if bodies[0].vz != 0.3125f32 or bodies[0].z != 0.15625f32 => return 13
+    cold if bodies[4095].vx != 1.25f32 or bodies[4095].z != (4095.0f32 * 0.125f32 + 0.15625f32) => return 14
+    0i32
+}
+
+// =========================================================================
+// 2. Brique 9: Farkas Proof-Carrying 2D Stencil, Affine BCE, & Split Slices
+// =========================================================================
+
+fn stencil_2d_blur(img: const i64[], H: i64, W: i64) -> i64 {
+    cold if H < 3 or W < 3 or img.len < H * W => return -1
+    acc := 0
+    for y in 1..(H - 1) {
+        for x in 1..(W - 1) {
+            c := img[y * W + x]
+            u := img[(y - 1) * W + x]
+            d := img[(y + 1) * W + x]
+            l := img[y * W + (x - 1)]
+            r := img[y * W + (x + 1)]
+            acc += c + u + d + l + r
+        }
+    }
+    acc
+}
+
+fn affine_strided_sum(arr: const i64[], m: i64) -> i64 {
+    cold if m < 1 or 2 * m > arr.len => return -1
+    acc := 0
+    for i in 0..m {
+        acc += arr[2 * i] + arr[2 * i + 1]
+    }
+    acc
+}
+
+fn split_slice_accumulate(mut buf: i64[], mid: i64, n: i64) -> i64 {
+    cold if mid < 0 or mid > n or n > buf.len => return -1
+    left := mut buf[0..mid]
+    right := mut buf[mid..n]
+    k := min(mid, n - mid)
+    for i in 0..k {
+        left[i] = left[i] + right[i]
+    }
+    sum := 0
+    for i in 0..mid {
+        sum += left[i]
+    }
+    sum
+}
+
+fn verify_brique9_farkas() -> i32 {
+    img := [0i64; 256]
+    for y in 0..IMG_H {
+        for x in 0..IMG_W {
+            img[y * IMG_W + x] = y * 10 + x
+        }
+    }
+    blur := stencil_2d_blur(img, IMG_H, IMG_W)
+    // Interior is 14x14 = 196 cells; each 5-point stencil sums to 5 * (10*y + x)
+    // avg y = 7.5, avg x = 7.5 -> avg center = 82.5 -> total = 196 * 5 * 82.5 = 80850
+    cold if blur != 80850 => return 20
+
+    s_aff := affine_strided_sum(img, 16)
+    // First 32 elements: y=0 (x=0..15 -> sum 120) + y=1 (10+x, x=0..15 -> sum 280) = 400
+    cold if s_aff != 400 => return 21
+
+    buf := [0i64; 32]
+    for i in 0..32 {
+        buf[i] = i + 1
+    }
+    sp_sum := split_slice_accumulate(buf, 16, 32)
+    // left[i] becomes (i+1) + (i+17) = 2i + 18 for i=0..15 -> sum = 16*(18+48)/2 = 528
+    cold if sp_sum != 528 => return 22
+    0i32
+}
+
+// =========================================================================
+// 3. Brique 10: K_4 Multi-Bipolar Zero-Relocation VarArrays + Live Slices
+// =========================================================================
+
+fn sum_u64_slice(s: const u64[]) -> u64 {
+    acc := 0u64
+    for i in 0..s.len {
+        acc += s[i]
+    }
+    acc
+}
+
+fn verify_brique10_k4_multi_bipolar() -> i32 {
+    // K_4 mutually crossing lifetimes -> DSATUR assigns 4 colors -> 2 Multi-Bipolar lanes
+    // ZERO malloc, ZERO relocations, and live Slice<u64> stays valid across pushes on ALL 4 arrays!
+    a := u64[..128]
+    b := u64[..128]
+    c := u64[..128]
+    d := u64[..128]
+
+    for i in 0..8 {
+        u := u64(i)
+        a.push(100u64 + u)
+        b.push(200u64 + u)
+        c.push(300u64 + u)
+        d.push(400u64 + u)
+    }
+
+    // Borrow live contiguous slices BEFORE growing all 4 arrays further!
+    sa := a[0..8]
+    sb := b[0..8]
+    sc := c[0..8]
+    sd := d[0..8]
+
+    // Snapshot raw addresses of element 0 before interleaved growth
+    p_a0 := raw { as_ptr(a) }
+    p_b0 := raw { as_ptr(b) }
+    p_c0 := raw { as_ptr(c) }
+    p_d0 := raw { as_ptr(d) }
+
+    // Push 56 more elements into ALL 4 mutually overlapping arrays (64 total each)
+    for i in 8..64 {
+        u := u64(i)
+        a.push(100u64 + u)
+        b.push(200u64 + u)
+        c.push(300u64 + u)
+        d.push(400u64 + u)
+    }
+
+    // Verify 100% zero-relocation: element 0 pointers did not move for ANY of the 4 arrays!
+    same_ptrs := raw {
+        (as_ptr(a) == p_a0) and (as_ptr(b) == p_b0) and (as_ptr(c) == p_c0) and (as_ptr(d) == p_d0)
+    }
+    cold if not same_ptrs => return 30
+
+    // Verify live slices borrowed BEFORE pushes still read exact original prefixes!
+    // Force K_4 crossing death order: a dies first, then b, then c, then d
+    sum_a := sum_u64_slice(sa) + a[63]
+    sum_b := sum_u64_slice(sb) + b[63]
+    sum_c := sum_u64_slice(sc) + c[63]
+    sum_d := sum_u64_slice(sd) + d[63]
+
+    // Prefix sums: 8*100+28=828, 8*200+28=1628, 8*300+28=2428, 8*400+28=3228
+    // Last elems:  163, 263, 363, 463
+    cold if sum_a != 991u64 => return 31
+    cold if sum_b != 1891u64 => return 32
+    cold if sum_c != 2791u64 => return 33
+    cold if sum_d != 3691u64 => return 34
+    0i32
+}
+
+// =========================================================================
+// 4. Brique 11: Verified Granlund-Montgomery SIMD Magic Division & Modulo
+// =========================================================================
+
+fn verify_brique11_magic_div() -> i32 {
+    src := [0u32; 64]
+    dst_q := [0u32; 64]
+    dst_r := [0u32; 64]
+
+    for i in 0..64 {
+        src[i] = u32(i) * 65537u32 + 1234567u32
+    }
+    src[0] = 0u32
+    src[1] = 1u32
+    src[2] = 0xFFFF_FFFFu32
+    src[3] = 0x8000_0000u32
+
+    // Test d = 60 (mul-shift), d = 1200 (mul-shift), d = 1404 (33-bit add-shift!)
+    divisors := [60u32, 1200u32, 1404u32]
+    for k in 0..3 {
+        d := divisors[k]
+        magic_div_u32_buf(dst_q, src, d)
+        magic_mod_u32_buf(dst_r, src, d)
+        for i in 0..64 {
+            cold if dst_q[i] != src[i] / d => return 40 + i32(k)
+            cold if dst_r[i] != src[i] % d => return 45 + i32(k)
+        }
+    }
+
+    // Also test explicit 8-wide & 4-wide vector builtins: u32x8_div_const / u32x8_mod_const / u32x4_*
+    v8 := u32x8_load(src, 0)
+    vq8 := u32x8_div_const(v8, 1404u32)
+    vr8 := u32x8_mod_const(v8, 1404u32)
+    out_q8 := [0u32; 8]
+    out_r8 := [0u32; 8]
+    u32x8_store(out_q8, 0, vq8)
+    u32x8_store(out_r8, 0, vr8)
+    for i in 0..8 {
+        cold if out_q8[i] != src[i] / 1404u32 => return 50
+        cold if out_r8[i] != src[i] % 1404u32 => return 51
+    }
+
+    v4 := u32x4_load(src, 0)
+    vq4 := u32x4_div_const(v4, 1200u32)
+    vr4 := u32x4_mod_const(v4, 1200u32)
+    out_q4 := [0u32; 4]
+    out_r4 := [0u32; 4]
+    u32x4_store(out_q4, 0, vq4)
+    u32x4_store(out_r4, 0, vr4)
+    for i in 0..4 {
+        cold if out_q4[i] != src[i] / 1200u32 => return 52
+        cold if out_r4[i] != src[i] % 1200u32 => return 53
+    }
+    0i32
+}
+
+fn main() -> i32 {
+    r8 := verify_brique8_soa()
+    cold if r8 != 0i32 => return r8
+
+    r9 := verify_brique9_farkas()
+    cold if r9 != 0i32 => return r9
+
+    r10 := verify_brique10_k4_multi_bipolar()
+    cold if r10 != 0i32 => return r10
+
+    r11 := verify_brique11_magic_div()
+    cold if r11 != 0i32 => return r11
+
+    0i32
+}

@@ -1,0 +1,122 @@
+// std/dataplane.zc — Zero-Syscall Shared-Memory UMEM 4-Ring Data Plane & Hardware-Wall Primitives (ZC 3.0)
+
+pub opaque UmemChannel
+
+extern "C" {
+    fn zc_std_umem_open(
+        frame_count: u32,
+        frame_size: u32,
+        coprime_stride: bool,
+        out_err: *i32,
+    ) -> UmemChannel
+    fn zc_std_umem_is_valid(ch: UmemChannel) -> bool
+    fn zc_std_umem_frame_stride(ch: UmemChannel) -> u32
+    fn zc_std_umem_in_flight(ch: UmemChannel) -> u32
+    fn zc_std_umem_hot_syscalls(ch: UmemChannel) -> u64
+    fn zc_std_umem_send_batch(
+        ch: UmemChannel,
+        flat_buf: const *u8,
+        flat_len: i64,
+        pkt_len: u32,
+        count: u32,
+    ) -> i64
+    fn zc_std_umem_recv_batch(
+        ch: UmemChannel,
+        flat_buf: *u8,
+        flat_len: i64,
+        pkt_stride: u32,
+        max_count: u32,
+    ) -> i64
+    fn zc_std_umem_close(ch: UmemChannel) -> i32
+    fn zc_std_af_xdp_probe_errno() -> i32
+    fn zc_std_pin_core(core_id: u32) -> i32
+}
+
+pub fn umem_open(frame_count: u32, frame_size: u32, coprime_stride: bool) -> UmemChannel ! i32 {
+    err_buf := [0i32; 1]
+    ch := zc_std_umem_open(frame_count, frame_size, coprime_stride, as_ptr(err_buf))
+    if zc_std_umem_is_valid(ch) {
+        Ok(ch)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn umem_frame_stride(ch: UmemChannel) -> u32 {
+    zc_std_umem_frame_stride(ch)
+}
+
+pub fn umem_in_flight(ch: UmemChannel) -> u32 {
+    zc_std_umem_in_flight(ch)
+}
+
+pub fn umem_hot_syscalls(ch: UmemChannel) -> u64 {
+    zc_std_umem_hot_syscalls(ch)
+}
+
+pub fn umem_send_batch(
+    ch: UmemChannel,
+    const flat_buf: u8[],
+    pkt_len: u32,
+    count: u32,
+) -> u32 ! i32 {
+    rc := zc_std_umem_send_batch(
+        ch,
+        as_bytes_ptr(flat_buf),
+        flat_buf.len,
+        pkt_len,
+        count,
+    )
+    if rc < 0i64 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn umem_recv_batch(
+    ch: UmemChannel,
+    mut flat_buf: u8[],
+    pkt_stride: u32,
+    max_count: u32,
+) -> u32 ! i32 {
+    rc := zc_std_umem_recv_batch(
+        ch,
+        as_mut_bytes_ptr(flat_buf),
+        flat_buf.len,
+        pkt_stride,
+        max_count,
+    )
+    if rc < 0i64 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn umem_close(ch: UmemChannel) -> i32 ! i32 {
+    rc := zc_std_umem_close(ch)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn af_xdp_probe() -> i32 ! i32 {
+    rc := zc_std_af_xdp_probe_errno()
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn pin_core(core_id: u32) -> i32 ! i32 {
+    rc := zc_std_pin_core(core_id)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}

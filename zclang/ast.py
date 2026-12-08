@@ -1,0 +1,1003 @@
+"""Immutable AST node definitions for ZcLang."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional, Tuple, Union
+
+from zclang.errors import SourceSpan
+
+
+# ---------------------------------------------------------------------------
+# Marker base classes for clean isinstance() dispatch in M2/M3/M4
+# ---------------------------------------------------------------------------
+
+
+class AstNode:
+    """Marker base class for all ZcLang AST nodes."""
+
+
+class TopItem(AstNode):
+    """Top-level item in a ZcLang program."""
+
+
+class TypeExpr(AstNode):
+    """Syntactic type expression."""
+
+
+class Stmt(AstNode):
+    """Statement node inside a block."""
+
+
+class LetBind(AstNode):
+    """Binding pattern on the LHS of a `let` statement."""
+
+
+class Pattern(AstNode):
+    """Pattern in a `match` arm."""
+
+
+class Expr(AstNode):
+    """Expression node."""
+
+
+# ---------------------------------------------------------------------------
+# Program & Attributes
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AttrArg(AstNode):
+    """Attribute argument: either `key = value` or positional `ident` (key=None)."""
+
+    key: Optional[str]
+    value: Union[int, str]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class Attr(AstNode):
+    """Compile-time attribute `#[name]` or `#[name(arg1, ...)]`."""
+
+    name: str
+    args: Tuple[AttrArg, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class Program(AstNode):
+    """Root AST node for a ZcLang compilation unit."""
+
+    items: Tuple[TopItem, ...]
+    span: SourceSpan
+    cimport_headers: Tuple[str, ...] = ()
+    csource_files: Tuple[str, ...] = ()
+    link_libs: Tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Top-level Definitions
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Variant(AstNode):
+    """Enum variant declaration `Name` or `Name(T1, ...)`."""
+
+    name: str
+    payload_types: Tuple[TypeExpr, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class EnumDef(TopItem):
+    """Algebraic enum declaration `[pub] enum Name { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    variants: Tuple[Variant, ...]
+    span: SourceSpan
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
+class Field(AstNode):
+    """Struct field declaration `[pub] name: Type`."""
+
+    name: str
+    type_expr: TypeExpr
+    span: SourceSpan
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
+class StructDef(TopItem):
+    """Struct declaration `[pub] [packed|extern|soa] struct Name[[T, ...]] { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    fields: Tuple[Field, ...]
+    span: SourceSpan
+    is_pub: bool = False
+    layout: str = "auto"  # "auto" | "packed" | "extern" | "soa"
+    cimport_header: Optional[str] = None
+    generic_params: Tuple[GenericParam, ...] = ()
+
+
+@dataclass(frozen=True)
+class ConstDef(TopItem):
+    """Top-level constant declaration `[pub] const NAME [: Type] := Expr`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    type_expr: Optional[TypeExpr]
+    init: Expr
+    span: SourceSpan
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
+class GenericParam(AstNode):
+    """Generic type parameter `T[: Contract1 [+ Contract2]]` or const parameter `const N: usize`."""
+
+    name: str
+    is_const: bool
+    const_type: Optional[str]  # None for type params; e.g. "usize" for const params
+    span: SourceSpan
+    bounds: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ContractMethod(AstNode):
+    """Required function signature inside `[pub] contract Name[T] { fn ... }`."""
+
+    name: str
+    params: Tuple[Param, ...]
+    return_type: Optional[TypeExpr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ContractDecl(TopItem):
+    """Static zero-cost compile-time interface `[pub] contract Name[T, ...] { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    type_params: Tuple[GenericParam, ...]
+    methods: Tuple[ContractMethod, ...]
+    span: SourceSpan
+    is_pub: bool = False
+
+    @property
+    def type_param(self) -> Optional[GenericParam]:
+        return self.type_params[0] if self.type_params else None
+
+
+@dataclass(frozen=True)
+class Param(AstNode):
+    """Function parameter `[own|erased|shared] [mut] name: Type` (or `self` / `mut self`)."""
+
+    mult: Optional[str]  # None | "own" | "erased" | "shared"
+    is_mut: bool
+    name: str
+    type_expr: TypeExpr
+    span: SourceSpan
+    is_self: bool = False
+    by_ref: bool = False
+
+
+@dataclass(frozen=True)
+class ExternFn(AstNode):
+    """External C function prototype inside `extern "C" { ... }`."""
+
+    name: str
+    params: Tuple[Param, ...]
+    return_type: Optional[TypeExpr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ExternBlock(TopItem):
+    """External FFI block `extern "C" { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    abi: str
+    fns: Tuple[ExternFn, ...]
+    span: SourceSpan
+    cimport_header: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ImportDecl(TopItem):
+    """Top-level module import declaration `import \"relative/path.zc\";`."""
+
+    path: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class CImportDecl(TopItem):
+    """Top-level C11/Zig header import declaration `cimport \"header.h\"`."""
+
+    path: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class CSourceDecl(TopItem):
+    """Top-level C11 implementation source declaration `csource \"path/to/helper.c\"`."""
+
+    path: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class LinkDecl(TopItem):
+    """Top-level linker library declaration `link \"libname\"`."""
+
+    lib: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ComptimeIfTop(TopItem):
+    """Top-level conditional compilation `comptime if cond { ... } else { ... }`."""
+
+    cond: Expr
+    then_items: Tuple[TopItem, ...]
+    else_items: Tuple[TopItem, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class OpaqueDef(TopItem):
+    """Opaque external FFI handle declaration `[pub] opaque Name;`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    span: SourceSpan
+    is_pub: bool = False
+    cimport_header: Optional[str] = None
+    cimport_is_ptr_typedef: bool = False
+
+
+@dataclass(frozen=True)
+class FnDef(TopItem):
+    """Top-level ZcLang function definition `[pub] [comptime] [extern "C"] fn ...`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    params: Tuple[Param, ...]
+    return_type: Optional[TypeExpr]
+    body: Block
+    span: SourceSpan
+    is_pub: bool = False
+    extern_abi: Optional[str] = None
+    generic_params: Tuple[GenericParam, ...] = ()
+    impl_target: Optional[str] = None
+    is_comptime: bool = False
+
+
+@dataclass(frozen=True)
+class ImplBlock(TopItem):
+    """Inherent method / associated function block `impl[<...>] StructName { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    generic_params: Tuple[GenericParam, ...]
+    target_name: str
+    methods: Tuple[FnDef, ...]
+    span: SourceSpan
+
+
+# ---------------------------------------------------------------------------
+# Type Expressions
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PrimType(TypeExpr):
+    """Primitive type: u8, u16, u32, i32, i64, u64, f32, f64, bool, unit, void, cstr."""
+
+    name: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class FixedArrayType(TypeExpr):
+    """Fixed-size static array type `[T; N]` (with concrete `int` or const-param `str` length)."""
+
+    elem: TypeExpr
+    size: Union[int, str]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class NamedType(TypeExpr):
+    """User-defined enum, struct, or generic struct instantiation type name."""
+
+    name: str
+    span: SourceSpan
+    type_args: Tuple[Union[TypeExpr, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class VarArrayType(TypeExpr):
+    """`VarArray<T>` or `T[..]` / `T[..N]` type."""
+
+    elem: TypeExpr
+    span: SourceSpan
+    cap: Optional[Union[int, str]] = None
+
+
+@dataclass(frozen=True)
+class SliceType(TypeExpr):
+    """Borrowed contiguous slice type `Slice<T>` (`is_mut=False`) or `MutSlice<T>` (`is_mut=True`)."""
+
+    elem: TypeExpr
+    is_mut: bool
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ChanType(TypeExpr):
+    """`chan<T>` or `pipe T[N]` channel type."""
+
+    elem: TypeExpr
+    span: SourceSpan
+    cap: Optional[Union[int, str]] = None
+
+
+@dataclass(frozen=True)
+class OptionType(TypeExpr):
+    """`Option<T>` or `?T` optional value type."""
+
+    elem: TypeExpr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ResultType(TypeExpr):
+    """`Result<T, E>` or `T ! E` built-in tagged result type."""
+
+    ok_type: TypeExpr
+    err_type: TypeExpr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class PtrType(TypeExpr):
+    """`ptr<T>` or `*T` / `const *T` FFI/raw pointer type."""
+
+    elem: TypeExpr
+    span: SourceSpan
+    is_const: bool = False
+
+
+@dataclass(frozen=True)
+class FnType(TypeExpr):
+    """Function/closure type `fn(T1, ...) -> R`."""
+
+    params: Tuple[TypeExpr, ...]
+    return_type: Optional[TypeExpr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TupleType(TypeExpr):
+    """Tuple type `(T1, T2, ...)`."""
+
+    elems: Tuple[TypeExpr, ...]
+    span: SourceSpan
+
+
+# ---------------------------------------------------------------------------
+# Blocks & Statements
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Block(Expr):
+    """Lexical block `{ Stmt* Expr? }`."""
+
+    stmts: Tuple[Stmt, ...]
+    tail_expr: Optional[Expr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class IdentBind(LetBind):
+    """Single variable binding `[own|erased|shared] [mut] name`."""
+
+    mult: Optional[str]  # None | "own" | "erased" | "shared"
+    is_mut: bool
+    name: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TupleBind(LetBind):
+    """Tuple destructuring binding `(b1, b2, ...)`."""
+
+    elems: Tuple[LetBind, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class LetStmt(Stmt):
+    """`[Attr*] let LetBind [: Type] = Expr;`, `x [: Type] := Expr`, or `const X [: Type] := Expr`."""
+
+    attrs: Tuple[Attr, ...]
+    bind: LetBind
+    type_expr: Optional[TypeExpr]
+    init: Expr
+    span: SourceSpan
+    is_const: bool = False
+
+
+@dataclass(frozen=True)
+class CondInit(AstNode):
+    """Scoped declaration or reassignment inside an `if` / `while` condition."""
+
+    kind: str  # "decl" (:=) | "assign" (=)
+    name: str
+    type_expr: Optional[TypeExpr]
+    init: Expr
+    span: SourceSpan
+
+    @property
+    def is_decl(self) -> bool:
+        return self.kind == "decl"
+
+    @property
+    def is_mut(self) -> bool:
+        return True
+
+
+@dataclass(frozen=True)
+class AssignStmt(Stmt):
+    """`LValue = Expr;` or compound assignment `LValue op= Expr;`."""
+
+    target: LValue
+    value: Expr
+    span: SourceSpan
+    op: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BreakStmt(Stmt):
+    """`break [label];` or `stop [label]` loop exit statement."""
+
+    span: SourceSpan
+    label: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ContinueStmt(Stmt):
+    """`continue [label];` or `next [label]` loop iteration skip statement."""
+
+    span: SourceSpan
+    label: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class WhileStmt(Stmt):
+    """`[label:] while [CondInit] Expr Block`."""
+
+    cond: Expr
+    body: Block
+    span: SourceSpan
+    label: Optional[str] = None
+    cond_inits: Tuple[CondInit, ...] = ()
+    is_bare_decl_cond: bool = False
+
+
+@dataclass(frozen=True)
+class ForStmt(Stmt):
+    """`[label:] for Ident in Expr..Expr Block`."""
+
+    var: str
+    start: Expr
+    end: Expr
+    body: Block
+    span: SourceSpan
+    label: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ParForStmt(Stmt):
+    """`par for Ident in Expr..Expr Block` (Farkas-certified race-free parallel loop)."""
+
+    var: str
+    start: Expr
+    end: Expr
+    body: Block
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ReturnStmt(Stmt):
+    """`return [Expr];`."""
+
+    value: Optional[Expr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ExprStmt(Stmt):
+    """Expression statement `Expr;` (or block-terminated expression)."""
+
+    expr: Expr
+    span: SourceSpan
+
+
+# ---------------------------------------------------------------------------
+# Patterns & Match Arms
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WildcardPat(Pattern):
+    """Wildcard pattern `_`."""
+
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class LitPat(Pattern):
+    """Literal pattern (`int` or `bool`)."""
+
+    kind: str  # "int" | "bool"
+    value: Union[int, bool]
+    suffix: Optional[str]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class VarPat(Pattern):
+    """Identifier pattern `x` (may resolve in M2 to a 0-ary enum variant such as `None` or `Nil`)."""
+
+    name: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TuplePat(Pattern):
+    """Tuple pattern `(p1, p2, ...)`."""
+
+    elems: Tuple[Pattern, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class CtorPat(Pattern):
+    """Constructor pattern `Ctor(p1, ...)` or `Enum::Ctor(p1, ...)` or `Enum::Ctor`."""
+
+    enum_name: Optional[str]
+    ctor_name: str
+    args: Tuple[Pattern, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class MatchArm(AstNode):
+    """Single arm `Pattern => Expr` inside a `match` expression."""
+
+    pattern: Pattern
+    body: Expr
+    span: SourceSpan
+
+
+# ---------------------------------------------------------------------------
+# Expressions
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MatchExpr(Expr):
+    """`match Expr { arm1, ... }`."""
+
+    scrutinee: Expr
+    arms: Tuple[MatchArm, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class IfExpr(Expr):
+    """`[cold|hot] if [CondInit] Expr (Block | => Stmt) [else (IfExpr | Block)]`."""
+
+    cond: Expr
+    then_block: Block
+    else_branch: Optional[Union[IfExpr, Block]]
+    span: SourceSpan
+    branch_hint: Optional[str] = None  # None | "cold" | "hot"
+    cond_inits: Tuple[CondInit, ...] = ()
+    is_bare_decl_cond: bool = False
+
+
+@dataclass(frozen=True)
+class ComptimeIfExpr(Expr):
+    """Compile-time conditional expression/statement `comptime if cond { ... } else { ... }`."""
+
+    cond: Expr
+    then_block: Block
+    else_branch: Optional[Union[ComptimeIfExpr, Block]]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ComptimeBlockExpr(Expr):
+    """Compile-time evaluated block `comptime { ... }`."""
+
+    body: Block
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class RawBlockExpr(Expr):
+    """`raw Block` gating raw pointer dereference & arithmetic."""
+
+    body: Block
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ChainedCmpExpr(Expr):
+    """Mathematical chained comparison `e0 op0 e1 op1 e2 ...` (single middle evaluation)."""
+
+    operands: Tuple[Expr, ...]
+    ops: Tuple[str, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TernaryExpr(Expr):
+    """Branchless ternary expression `cond ? then_expr : else_expr`."""
+
+    cond: Expr
+    then_expr: Expr
+    else_expr: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class SizeofExpr(Expr):
+    """Compile-time `sizeof(Type)` expression returning `u64`."""
+
+    target_type: TypeExpr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class RegionExpr(Expr):
+    """`region Block`."""
+
+    body: Block
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ParallelExpr(Expr):
+    """`parallel(left, right, shared)`."""
+
+    left: Expr
+    right: Expr
+    shared: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ParReduceExpr(Expr):
+    """`par reduce(op) Ident in Expr..Expr Block` (bit-exact associative monoid reduction)."""
+
+    op: str  # "+" | "*" | "^" | "min" | "max"
+    var: str
+    start: Expr
+    end: Expr
+    body: Block
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ClosureParam(AstNode):
+    """Closure parameter `name[: Type]`."""
+
+    name: str
+    type_expr: Optional[TypeExpr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ClosureExpr(Expr):
+    """`|params| [-> Type] (Block | Expr)`."""
+
+    params: Tuple[ClosureParam, ...]
+    return_type: Optional[TypeExpr]
+    body: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class BinExpr(Expr):
+    """Binary operation `left op right`."""
+
+    op: str
+    left: Expr
+    right: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class UnaryExpr(Expr):
+    """Unary operation `op operand` (`!`, `-`, or `~`)."""
+
+    op: str
+    operand: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class CallExpr(Expr):
+    """Function/constructor call `callee[::<...>](args...)`."""
+
+    callee: Expr
+    args: Tuple[Expr, ...]
+    span: SourceSpan
+    turbofish_args: Tuple[Union[TypeExpr, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class TryExpr(Expr):
+    """Postfix `?` propagation expression `expr?`."""
+
+    expr: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class StructLitExpr(Expr):
+    """Named struct literal `Name[[T, ...]] { field_b: expr1, field_a: expr2 }`."""
+
+    name: str
+    fields: Tuple[Tuple[str, Expr], ...]
+    span: SourceSpan
+    type_args: Tuple[Union[TypeExpr, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class IndexExpr(Expr):
+    """Index access `target[index]`."""
+
+    target: Expr
+    index: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class SubSliceExpr(Expr):
+    """Ergonomic sub-slice `target[start..end]` (`is_mut=False`) or `mut target[start..end]` (`is_mut=True`)."""
+
+    target: Expr
+    start: Expr
+    end: Expr
+    is_mut: bool
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class FieldExpr(Expr):
+    """Struct field access `target.field`."""
+
+    target: Expr
+    field: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TupleIndexExpr(Expr):
+    """Tuple projection `target.0`, `target.1`, ..."""
+
+    target: Expr
+    index: int
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class CastExpr(Expr):
+    """Explicit type cast `expr as Type`."""
+
+    expr: Expr
+    target_type: TypeExpr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class VarArrayNewExpr(Expr):
+    """`vararray<Type>(cap)`."""
+
+    elem_type: TypeExpr
+    cap: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class VarArrayLitExpr(Expr):
+    """`vararray<Type>[e0, e1, ...]`."""
+
+    elem_type: TypeExpr
+    elems: Tuple[Expr, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ArrayRepeatExpr(Expr):
+    """Fixed-size array repeat literal `[val; N]` (with `int` or const-param `str` count)."""
+
+    value: Expr
+    count: Union[int, str]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ArrayLitExpr(Expr):
+    """Fixed-size array list literal `[e0, e1, ...]`."""
+
+    elems: Tuple[Expr, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class ChanNewExpr(Expr):
+    """`chan<Type>(cap)` (producers=None) or `chan<Type>(producers, cap)`."""
+
+    elem_type: TypeExpr
+    producers: Optional[Expr]
+    cap: Expr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class PathExpr(Expr):
+    """Qualified path `Qualifier::Member` (e.g. `Enum::Variant`)."""
+
+    qualifier: str
+    member: str
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class TupleExpr(Expr):
+    """Tuple literal `(e0, e1, ...)`."""
+
+    elems: Tuple[Expr, ...]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class LitExpr(Expr):
+    """Literal expression (`int`, `float`, `bool`, `str`, `unit`)."""
+
+    kind: str  # "int" | "float" | "bool" | "str" | "unit"
+    value: Union[int, bool, str, None]
+    suffix: Optional[str]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class IdentExpr(Expr):
+    """Identifier expression."""
+
+    name: str
+    span: SourceSpan
+
+
+LValue = Union[IdentExpr, FieldExpr, IndexExpr]
+
+
+def is_lvalue(expr: Expr) -> bool:
+    """Return True if `expr` conforms to `LValue := Ident ("." Ident | "[" Expr "]")*`."""
+    cur: Expr = expr
+    while True:
+        if isinstance(cur, IdentExpr):
+            return True
+        if isinstance(cur, (FieldExpr, IndexExpr)):
+            cur = cur.target
+            continue
+        return False
+
+
+__all__ = [
+    "SourceSpan",
+    "AstNode",
+    "TopItem",
+    "TypeExpr",
+    "Stmt",
+    "LetBind",
+    "Pattern",
+    "Expr",
+    "LValue",
+    "is_lvalue",
+    "AttrArg",
+    "Attr",
+    "Program",
+    "Variant",
+    "EnumDef",
+    "Field",
+    "StructDef",
+    "ConstDef",
+    "GenericParam",
+    "ContractMethod",
+    "ContractDecl",
+    "Param",
+    "ExternFn",
+    "ExternBlock",
+    "ImportDecl",
+    "CImportDecl",
+    "CSourceDecl",
+    "LinkDecl",
+    "ComptimeIfTop",
+    "OpaqueDef",
+    "FnDef",
+    "ImplBlock",
+    "PrimType",
+    "FixedArrayType",
+    "NamedType",
+    "VarArrayType",
+    "SliceType",
+    "ChanType",
+    "OptionType",
+    "ResultType",
+    "PtrType",
+    "FnType",
+    "TupleType",
+    "Block",
+    "IdentBind",
+    "TupleBind",
+    "LetStmt",
+    "CondInit",
+    "AssignStmt",
+    "BreakStmt",
+    "ContinueStmt",
+    "WhileStmt",
+    "ForStmt",
+    "ParForStmt",
+    "ReturnStmt",
+    "ExprStmt",
+    "WildcardPat",
+    "LitPat",
+    "VarPat",
+    "TuplePat",
+    "CtorPat",
+    "MatchArm",
+    "MatchExpr",
+    "IfExpr",
+    "ComptimeIfExpr",
+    "ComptimeBlockExpr",
+    "RawBlockExpr",
+    "ChainedCmpExpr",
+    "TernaryExpr",
+    "SizeofExpr",
+    "RegionExpr",
+    "ParallelExpr",
+    "ParReduceExpr",
+    "ClosureParam",
+    "ClosureExpr",
+    "BinExpr",
+    "UnaryExpr",
+    "CallExpr",
+    "TryExpr",
+    "StructLitExpr",
+    "IndexExpr",
+    "SubSliceExpr",
+    "FieldExpr",
+    "TupleIndexExpr",
+    "CastExpr",
+    "VarArrayNewExpr",
+    "VarArrayLitExpr",
+    "ArrayRepeatExpr",
+    "ArrayLitExpr",
+    "ChanNewExpr",
+    "PathExpr",
+    "TupleExpr",
+    "LitExpr",
+    "IdentExpr",
+]

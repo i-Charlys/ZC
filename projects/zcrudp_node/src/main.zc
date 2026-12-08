@@ -1,0 +1,239 @@
+// projects/zcrudp_node/src/main.zc — ZC 3.0 Zero-CMake, Zero-Malloc ZCRUDP Node Demo
+
+import "protocol"
+import "std/net"
+import "std/io_uring"
+import "std/arena"
+import "std/zcrudp"
+import "std/stream"
+import "std/io"
+
+fn fill_shard(mut dst: u8[], seed: u8) {
+    for i in 0..dst.len {
+        dst[i] = u8((i * 13 + i64(seed) * 7 + 5) & 0xFF)
+    }
+}
+
+fn run_node() -> i32 ! i32 {
+    // 1. Reserve single-boot OS arena, carve aligned TX/RX slabs, seal, & verify post-seal rejection
+    arena := arena_reserve(65536u64)?
+    tx_off := arena_carve_offset(arena, 4096u64, 64u64)?
+    rx_off := arena_carve_offset(arena, 4096u64, 64u64)?
+    _scratch_ptr := arena_carve_ptr(arena, 256u64, 64u64)?
+    cold if tx_off != 0u64 or rx_off < 4096u64 or (rx_off % 64u64) != 0u64 {
+        arena_release(arena)
+        return Err(-10i32)
+    }
+    _seal_rc := arena_seal(arena)?
+    cold if not arena_is_sealed(arena) {
+        arena_release(arena)
+        return Err(-11i32)
+    }
+    post_seal_rejected := switch arena_carve_offset(arena, 64u64, 64u64) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    cold if not post_seal_rejected {
+        arena_release(arena)
+        return Err(-12i32)
+    }
+
+    // 2. Build 3 data shards + 1 Cauchy SIMD32 FEC parity shard
+    s0 := [0u8; 64]
+    s1 := [0u8; 64]
+    s2 := [0u8; 64]
+    sp := [0u8; 64]
+    fill_shard(mut s0[0..64], 1u8)
+    fill_shard(mut s1[0..64], 2u8)
+    fill_shard(mut s2[0..64], 3u8)
+    _fec_rc := fec_encode_parity(s0[0..64], s1[0..64], s2[0..64], mut sp[0..64])?
+
+    // Pack 4 framed NodeHdr packets into contiguous TX burst buffer (4 * 74 = 296 bytes)
+    tx_buf := [0u8; 296]
+    rx_buf := [0u8; 296]
+    base_seq := 1000u32
+
+    for k in 0..4 {
+        off := k * i64(NODE_PKT_BYTES)
+        flags := (k == 3) ? NODE_FLAG_PARITY : NODE_FLAG_DATA
+        hdr := NodeHdr {
+            magic: NODE_MAGIC,
+            seq: base_seq + u32(k),
+            shard_idx: u4(k),
+            flags: flags,
+            payload_len: u16(NODE_SHARD_BYTES),
+        }
+        _hlen := node_pack_hdr(hdr, mut tx_buf[off..off + i64(NODE_HDR_BYTES)])?
+        p_off := off + i64(NODE_HDR_BYTES)
+        for j in 0..64 {
+            if k == 0 {
+                tx_buf[p_off + j] = s0[j]
+            } else if k == 1 {
+                tx_buf[p_off + j] = s1[j]
+            } else if k == 2 {
+                tx_buf[p_off + j] = s2[j]
+            } else {
+                tx_buf[p_off + j] = sp[j]
+            }
+        }
+    }
+
+    // 3a. Transfer real 4-packet burst over Zero-Syscall Shared-Memory UMEM (Brique 8 coprime stride)
+    umem_rx_buf := [0u8; 296]
+    umem_link := shm_umem_transport_new(64u32, 2048u32, true)
+    umem_got := transfer_burst(
+        umem_link,
+        9000u16,
+        tx_buf[0..296],
+        mut umem_rx_buf[0..296],
+        NODE_PKT_BYTES,
+        NODE_TOTAL_SHARDS,
+    )?
+    cold if umem_got != NODE_TOTAL_SHARDS or umem_link.hot_syscalls != 0u64 or umem_link.frame_stride <= 2048u32 or umem_link.last_in_flight != 0u32 {
+        arena_release(arena)
+        return Err(-17i32)
+    }
+    for i in 0..296 {
+        cold if umem_rx_buf[i] != tx_buf[i] {
+            arena_release(arena)
+            return Err(-16i32)
+        }
+    }
+
+    // 3b. Transfer exact same 4-packet burst over OS loopback UDP + io_uring via the SAME PacketTransport contract
+    transport := uring_transport_new(64u32, false, 1000u32)
+    got := transfer_burst(
+        transport,
+        9000u16,
+        tx_buf[0..296],
+        mut rx_buf[0..296],
+        NODE_PKT_BYTES,
+        NODE_TOTAL_SHARDS,
+    )?
+
+    cold if got != NODE_TOTAL_SHARDS or transport.last_in_flight != 0u32 {
+        arena_release(arena)
+        return Err(-20i32)
+    }
+
+    // Also exercise persistent loopback UDP sockets + IoUring handle lifecycle directly
+    server := udp_bind_loopback(0u16)?
+    client := udp_bind_loopback(0u16)?
+    _to_rc := udp_set_recv_timeout_ms(server, 1000u32)?
+    srv_port := udp_local_port(server)
+    ring := uring_open(64u32, false)?
+    direct_sent := uring_send_batch_loopback(ring, client, srv_port, tx_buf[0..296], NODE_PKT_BYTES, NODE_TOTAL_SHARDS)?
+    direct_rx := [0u8; 296]
+    direct_got := 0u32
+    for _attempt in 0..4000 {
+        if direct_got == direct_sent => stop
+        off_b := i64(direct_got) * i64(NODE_PKT_BYTES)
+        rem := direct_sent - direct_got
+        n := uring_recv_batch(ring, server, mut direct_rx[off_b..296], NODE_PKT_BYTES, rem)?
+        direct_got = direct_got + n
+    }
+    in_flight_after := uring_in_flight(ring)
+    _close_rc := uring_close(ring)?
+    udp_close(client)
+    udp_close(server)
+
+    cold if direct_got != NODE_TOTAL_SHARDS or in_flight_after != 0u32 {
+        arena_release(arena)
+        return Err(-19i32)
+    }
+    for i in 0..296 {
+        cold if direct_rx[i] != tx_buf[i] {
+            arena_release(arena)
+            return Err(-18i32)
+        }
+    }
+
+    // 4. Verify byte-exact delivery, parse headers via std/stream, & update SoA PeerMetrics
+    peers := [
+        PeerMetrics {
+            tx_pkts: 0u32,
+            rx_pkts: 0u32,
+            tx_bytes: 0u64,
+            rx_bytes: 0u64,
+            fec_recovered: 0u32,
+            last_seq: 0u32,
+        }; 64
+    ]
+    peers[0].tx_pkts = transport.tx_total
+    peers[0].tx_bytes = u64(transport.tx_total) * u64(NODE_PKT_BYTES)
+
+    for k in 0..4 {
+        off := k * i64(NODE_PKT_BYTES)
+        parsed := node_unpack_payload_crc(rx_buf[off..off + i64(NODE_PKT_BYTES)])?
+        rx_hdr := parsed.0
+        rx_crc := parsed.1
+        exp_crc := crc8_digest(tx_buf[off + i64(NODE_HDR_BYTES)..off + i64(NODE_PKT_BYTES)])
+        cold if rx_hdr.seq != base_seq + u32(k) or rx_hdr.shard_idx != u4(k) or rx_crc != exp_crc {
+            arena_release(arena)
+            return Err(-21i32)
+        }
+        peers.record_peer_rx(0, u64(NODE_PKT_BYTES), rx_hdr.seq, false)
+    }
+
+    // 5. Simulate erasure of data shard #1 and recover exact bytes via Cauchy SIMD32 FEC
+    rx_s0 := rx_buf[10..74]
+    rx_s2 := rx_buf[158..222]
+    rx_sp := rx_buf[232..296]
+    recovered_s1 := [0u8; 64]
+    _rec_rc := fec_recover_shard(1u16, rx_s0, 0u16, rx_s2, 2u16, rx_sp, mut recovered_s1[0..64])?
+    for i in 0..64 {
+        cold if recovered_s1[i] != s1[i] {
+            arena_release(arena)
+            return Err(-22i32)
+        }
+    }
+    peers.record_peer_rx(0, 64u64, base_seq + 1u32, true)
+
+    // 6. Structured fork-join parallel + lock-free pipe telemetry aggregation (AARA-verified)
+    ch := pipe u64[16]
+    let (sent_events, agg_bytes): (u64, u64) = parallel(
+        {
+            ev := 0u64
+            for k in 0..4 {
+                send(ch, u64(NODE_PKT_BYTES))
+                ev += 1u64
+            }
+            ev
+        },
+        {
+            tot := 0u64
+            for _k in 0..4 {
+                switch recv(ch) {
+                    Some(b) => {
+                        tot += b
+                    }
+                    None => {}
+                }
+            }
+            tot
+        },
+        ()
+    )
+    cold if sent_events != 4u64 or agg_bytes != 296u64 {
+        arena_release(arena)
+        return Err(-23i32)
+    }
+
+    arena_used_b := arena_used(arena)
+    arena_release(arena)
+
+    print_i64("zcrudp_node_arena_used", i64(arena_used_b))
+    print_i64("zcrudp_node_umem_hot_syscalls", i64(umem_link.hot_syscalls))
+    print_i64("zcrudp_node_umem_rx_pkts", i64(umem_got))
+    print_i64("zcrudp_node_uring_rx_pkts", i64(got))
+    print_i64("zcrudp_node_fec_recovered", i64(peers[0].fec_recovered))
+    print_i64("zcrudp_node_telemetry_bytes", i64(agg_bytes))
+    Ok(0i32)
+}
+
+fn main() -> i32 {
+    switch run_node() {
+        Ok(rc) => rc
+        Err(e) => if e == 0i32 { 1i32 } else { e }
+    }
+}

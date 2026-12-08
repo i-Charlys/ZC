@@ -1,0 +1,108 @@
+// Example 04: Structured fork-join parallel(a, b, shared) with immutable shared view,
+// scalar zero-copy pipe i64[8], composite zero-copy pipe (i64, i64)[8], and send/recv/try_send/try_recv.
+
+extern "C" {
+    fn zc_ffi_print_i64(label: cstr, val: i64)
+}
+
+fn main() -> i64 {
+    const ro_arr := vararray<i64>[10, 20, 30, 40]
+    ch_i64 := pipe i64[8]
+
+    // 1. Structured parallel with immutable shared dynamic array + scalar SPSC pipe i64[8].
+    let (prod_sum, cons_sum): (i64, i64) = parallel(
+        {
+            ps := 0
+            for i in 0..4 {
+                v := ro_arr[i]
+                ps = ps + v
+                ch_i64.send(v * (i + 1))
+            }
+            ps
+        },
+        {
+            base := ro_arr[0]
+            cs := base
+            for _i in 0..4 {
+                switch ch_i64.recv() {
+                    Some(x) => {
+                        cs = cs + x
+                    }
+                    None => {
+                        cs = cs - 10000
+                    }
+                }
+            }
+            cs
+        },
+        ro_arr,
+    )
+
+    // 2. Composite payload pipe (i64, i64)[8] (16 B > 8 B -> ZcPingPongPool + ZcOwnedExtent).
+    ch_pair := pipe(i64, i64)[8]
+    let (sent_cnt, pair_acc): (i64, i64) = parallel(
+        {
+            cnt := 0
+            for i in 1..4 {
+                ch_pair.send((i, i * 100))
+                cnt = cnt + 1
+            }
+            cnt
+        },
+        {
+            acc := 0
+            for _i in 0..3 {
+                switch ch_pair.recv() {
+                    Some(p) => {
+                        acc = acc + p.0 * 1000 + p.1
+                    }
+                    None => {
+                        acc = acc - 10000
+                    }
+                }
+            }
+            acc
+        },
+        (),
+    )
+
+    // 3. Non-blocking try_recv / try_send deterministic check.
+    ch_nb := pipe(i64, i64)[4]
+    empty_ok := 0
+    switch ch_nb.try_recv() {
+        Some(_) => {
+            empty_ok = 0
+        }
+        None => {
+            empty_ok = 1
+        }
+    }
+
+    pushed := try_send(ch_nb, (7, 77))
+    nb_val := 0
+    if pushed {
+        switch ch_nb.try_recv() {
+            Some(p) => {
+                nb_val = p.0 + p.1
+            }
+            None => {
+                nb_val = -1
+            }
+        }
+    }
+
+    zc_ffi_print_i64("par_prod_sum", prod_sum)
+    zc_ffi_print_i64("par_cons_sum", cons_sum)
+    zc_ffi_print_i64("pair_sent_cnt", sent_cnt)
+    zc_ffi_print_i64("pair_acc", pair_acc)
+    zc_ffi_print_i64("nb_empty_ok", empty_ok)
+    zc_ffi_print_i64("nb_val", nb_val)
+
+    cold if prod_sum != 100 => return 1
+    cold if cons_sum != 310 => return 2
+    cold if sent_cnt != 3 => return 3
+    cold if pair_acc != 6600 => return 4
+    cold if empty_ok != 1 => return 5
+    cold if nb_val != 84 => return 6
+    0
+}

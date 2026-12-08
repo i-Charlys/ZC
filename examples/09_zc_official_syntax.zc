@@ -1,0 +1,244 @@
+// ZC 1.0 Official Syntax Showcase (Zero <T>, Zero ::, Zero impl, Zero self, Zero let mut, Zero ;)
+
+const MAX_SLOTS := 64
+const MAGIC: u32 := 0x5A43_4D34
+const PERMS: u32 := 0o755
+const MASK_BITS: u8 := 0b1010_0101
+
+// 1. Three explicit struct layouts:
+// Default `struct`: compiler auto-reorders fields by descending alignment (sizeof == 16)
+struct AutoCompact {
+    tag: u8
+    ts_ns: u64
+    flags: u8
+}
+
+// `extern struct`: exact C-ABI declaration order (sizeof == 24)
+extern struct CAbiLayout {
+    tag: u8
+    ts_ns: u64
+    flags: u8
+}
+
+// `packed struct`: 0 padding, exact bit-packed storage (2+6+4+4+32 = 48 bits -> sizeof == 6)
+packed struct WireHdr {
+    version: u2
+    flags: u6
+    channel: u4
+    prio: u4
+    seq: u32
+}
+
+// Arbitrary-width signed + unsigned packed telemetry (7 + 9 = 16 bits -> sizeof == 2)
+packed struct DeltaSample {
+    delta: i7
+    level: u9
+}
+
+// Ring ARQ with u6 head/tail indexing u32[64] -> 0 runtime bounds checks (automatic static BCE)
+struct RingArq {
+    slots: u32[64]
+    head: u6
+    count: u32
+}
+
+enum PacketKind {
+    Data
+    Ack
+    Control
+}
+
+fn push_slot(mut r: RingArq, seq: u32) {
+    r.slots[r.head] = seq
+    r.head = r.head +% 1u6
+    r.count = r.count +| 1u32
+}
+
+fn read_slot(r: RingArq, idx: u6) -> u32 {
+    r.slots[idx]
+}
+
+fn copy_bytes[const N: usize](mut dst: u8[N], const src: u8[N]) {
+    for i in 0..N {
+        dst[i] = src[i]
+    }
+}
+
+fn read_wire_len(wire: const u8[]) -> i64 {
+    wire.len
+}
+
+fn lookup_slot(r: RingArq, idx: i64) -> ?u32 {
+    if 0 <= idx < MAX_SLOTS {
+        return Some(r.slots[u6(idx)])
+    }
+    none
+}
+
+fn parse_header(wire: const u8[]) -> WireHdr ! i32 {
+    cold if wire.len < 6 => return Err(-22)
+    hot if (wire[0] & 0xC0u8) == 0xC0u8 {
+        h := WireHdr {
+            version: u2(wire[0] >> 6u8),
+            flags: u6(wire[0]),
+            channel: u4(wire[1] >> 4u8),
+            prio: u4(wire[1]),
+            seq: read_u32_be(wire, 2),
+        }
+        return Ok(h)
+    }
+    Err(-74)
+}
+
+fn dispatch_kind(k: i64) -> PacketKind {
+    switch k {
+        0 => PacketKind.Data
+        1 => PacketKind.Ack
+        _ => PacketKind.Control
+    }
+}
+
+fn process_wire(wire: const u8[], mut ring: RingArq) -> u32 ! i32 {
+    hdr := parse_header(wire)?
+    cold if not (hdr.version == 3u2) => return Err(-5)
+    ring.push_slot(hdr.seq)
+    Ok(hdr.seq)
+}
+
+fn main() -> i32 {
+    // Verify all 3 struct layouts at runtime
+    cold if sizeof(AutoCompact) != 16u64 => return 1
+    cold if sizeof(CAbiLayout) != 24u64 => return 2
+    cold if sizeof(WireHdr) != 6u64 => return 3
+    cold if sizeof(DeltaSample) != 2u64 => return 4
+
+    // Digit separators & local const
+    const MILLION := 1_000_000
+    cold if MILLION != 1000000 or MAGIC != 0x5A434D34u32 or PERMS != 493u32 or MASK_BITS != 165u8 => return 5
+
+    // Packed signed/unsigned round-trip
+    ds := DeltaSample { delta: -42i7, level: 300u9 }
+    ds.delta += 2i7
+    cold if ds.delta != -40i7 or ds.level != 300u9 => return 6
+
+    // RingArq + UFCS + u6 zero-BCE indexing + Result ? + cold/hot if
+    ring := RingArq { slots: [0u32; 64], head: 0u6, count: 0u32 }
+    wire := [0xC5u8, 0xA3u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    if (n := read_wire_len(wire)) > 0 {
+        cold if n != 6 => return 7
+    } else {
+        return 8
+    }
+
+    parsed := process_wire(wire, ring)
+    seq_val := switch parsed {
+        Ok(v) => v
+        Err(_) => return 9
+    }
+    cold if seq_val != 0x00010203u32 => return 10
+
+    ring.push_slot(42u32)
+    cold if ring.read_slot(0u6) != 0x00010203u32 or ring.read_slot(1u6) != 42u32 or ring.head != 2u6 => return 11
+
+    // Option ?T, none, ??, and `if (v := opt)`
+    found := ring.lookup_slot(1) ?? 999u32
+    missing := ring.lookup_slot(99) ?? 999u32
+    cold if found != 42u32 or missing != 999u32 => return 12
+    if (v := ring.lookup_slot(0)) {
+        cold if v != 0x00010203u32 => return 13
+    } else {
+        return 14
+    }
+
+    // Enum dot access + exhaustive switch
+    pk := dispatch_kind(1)
+    pk_code := switch pk {
+        PacketKind.Data => 10
+        PacketKind.Ack => 20
+        PacketKind.Control => 30
+    }
+    cold if pk_code != 20 => return 15
+
+    // Chained comparisons & mathematically exact mixed signed/unsigned comparisons
+    x := 17
+    cold if not (0 <= x < MAX_SLOTS) => return 16
+    neg_one := -1
+    cold if not (neg_one < 1u32) => return 17
+
+    // Explicit modular wraparound, RFC 1982 serial comparison, and saturating arithmetic
+    a := 0xFFFF_FFF0u32
+    b := 0x0000_0010u32
+    cold if not (i32(a -% b) < 0) => return 18
+    cold if (250u8 +| 20u8) != 255u8 or (5u8 -| 20u8) != 0u8 => return 19
+
+    // Branchless ternary, select, bool-to-int casts, min/max/clamp/abs, and SIMD select
+    b1 := u1(x > 10)
+    b8 := u8(x == 17)
+    picked := (x > 10) ? 100 : 200
+    picked2 := select(x < 10, 100, 200)
+    clamped := clamp(abs(-50), 0, 32)
+    cold if b1 != 1u1 or b8 != 1u8 or picked != 100 or picked2 != 200 or clamped != 32 => return 20
+    cold if min(7, 3) != 3 or max(7, 3) != 7 => return 21
+
+    mask_v := u8x16_splat(0xFFu8)
+    va := u8x16_splat(0x11u8)
+    vb := u8x16_splat(0x22u8)
+    vsel := u8x16_select(mask_v, va, vb)
+    sel_out := [0u8; 16]
+    u8x16_store(sel_out, 0, vsel)
+    cold if sel_out[0] != 0x11u8 or sel_out[15] != 0x11u8 => return 22
+
+    fmask := u32x4_splat(0xFFFF_FFFFu32)
+    fa := f32x4_splat(3.5f32)
+    fb := f32x4_splat(9.5f32)
+    fsel := f32x4_select(fmask, fa, fb)
+    fout := [0.0f32; 4]
+    f32x4_store(fout, 0, fsel)
+    cold if fout[0] != 3.5f32 or fout[3] != 3.5f32 => return 27
+
+    // Bracket generics + UFCS copy
+    src16 := [7u8; 16]
+    dst16 := [0u8; 16]
+    copy_bytes[16](dst16, src16)
+    cold if dst16[0] != 7u8 or dst16[15] != 7u8 => return 23
+
+    // Lock-free pipe + `while (v := ch.try_recv())`
+    ch := pipe i64[32]
+    ch.send(10)
+    ch.send(20)
+    ch.send(30)
+    pipe_sum := 0
+    while (item := ch.try_recv()) {
+        pipe_sum += item
+    }
+    cold if pipe_sum != 60 => return 24
+
+    // Labeled loops with `stop` / `next` and inner region cleanup
+    found_pair := 0
+    outer: for i in 0..8 {
+        for j in 0..8 {
+            if j == 2 => next
+            region {
+                tmp_arr := u32[..8]
+                tmp_arr.push(u32(i * 10 + j))
+                if i == 3 and j == 5 {
+                    found_pair = i64(tmp_arr[0])
+                    stop outer
+                }
+            }
+        }
+    }
+    cold if found_pair != 35 => return 25
+
+    // Gated `raw { ... }` pointer operations
+    raw_buf := [10u32, 20u32, 30u32, 40u32]
+    raw_val := raw {
+        p := as_ptr(raw_buf)
+        p2 := ptr_add(p, 2)
+        raw_write(p2, 99u32)
+        raw_read(p2)
+    }
+    cold if raw_val != 99u32 or raw_buf[2] != 99u32 => return 26
+
+    0i32
+}

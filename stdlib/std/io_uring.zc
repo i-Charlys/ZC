@@ -1,0 +1,108 @@
+// std/io_uring.zc — Zero-Malloc Linux io_uring Batched UDP I/O (ZC 3.0)
+
+import "std/net"
+
+pub opaque IoUring
+
+extern "C" {
+    fn zc_std_uring_open(entries: u32, try_sqpoll: bool, out_err: *i32) -> IoUring
+    fn zc_std_uring_is_valid(u: IoUring) -> bool
+    fn zc_std_uring_is_native(u: IoUring) -> bool
+    fn zc_std_uring_is_sqpoll(u: IoUring) -> bool
+    fn zc_std_uring_in_flight(u: IoUring) -> u32
+    fn zc_std_uring_send_batch_loopback(
+        u: IoUring,
+        sock: UdpSocket,
+        port: u16,
+        flat_buf: const *u8,
+        flat_len: i64,
+        pkt_len: u32,
+        count: u32,
+    ) -> i64
+    fn zc_std_uring_recv_batch(
+        u: IoUring,
+        sock: UdpSocket,
+        flat_buf: *u8,
+        flat_len: i64,
+        pkt_stride: u32,
+        max_count: u32,
+    ) -> i64
+    fn zc_std_uring_close(u: IoUring) -> i32
+}
+
+pub fn uring_open(entries: u32, try_sqpoll: bool) -> IoUring ! i32 {
+    err_buf := [0i32; 1]
+    u := zc_std_uring_open(entries, try_sqpoll, as_ptr(err_buf))
+    if zc_std_uring_is_valid(u) {
+        Ok(u)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn uring_is_native(u: IoUring) -> bool {
+    zc_std_uring_is_native(u)
+}
+
+pub fn uring_is_sqpoll(u: IoUring) -> bool {
+    zc_std_uring_is_sqpoll(u)
+}
+
+pub fn uring_in_flight(u: IoUring) -> u32 {
+    zc_std_uring_in_flight(u)
+}
+
+pub fn uring_send_batch_loopback(
+    u: IoUring,
+    sock: UdpSocket,
+    port: u16,
+    const flat_buf: u8[],
+    pkt_len: u32,
+    count: u32,
+) -> u32 ! i32 {
+    rc := zc_std_uring_send_batch_loopback(
+        u,
+        sock,
+        port,
+        as_bytes_ptr(flat_buf),
+        flat_buf.len,
+        pkt_len,
+        count,
+    )
+    if rc < 0i64 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn uring_recv_batch(
+    u: IoUring,
+    sock: UdpSocket,
+    mut flat_buf: u8[],
+    pkt_stride: u32,
+    max_count: u32,
+) -> u32 ! i32 {
+    rc := zc_std_uring_recv_batch(
+        u,
+        sock,
+        as_mut_bytes_ptr(flat_buf),
+        flat_buf.len,
+        pkt_stride,
+        max_count,
+    )
+    if rc < 0i64 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+pub fn uring_close(u: IoUring) -> i32 ! i32 {
+    rc := zc_std_uring_close(u)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}

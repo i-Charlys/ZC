@@ -1,0 +1,96 @@
+// Example 06: Lifetime-annotation-free region inference (including valid DPS return hoisting)
+// and closures (ZcCloArena affine i64 -> i64 combinator, general typed closure, and linear own capture).
+
+extern "C" {
+    fn zc_ffi_print_i64(label: cstr, val: i64)
+}
+
+enum BoxVal {
+    Empty
+    Boxed(i64)
+}
+
+enum PairBox {
+    Pair(i64, i64)
+}
+
+fn make_hoisted_array(base: i64) -> i64[..] {
+    adj := 0
+    region {
+        scratch := vararray<i64>[2, 3]
+        adj = scratch[0] + scratch[1]
+    }
+    out := i64[..4]
+    for i in 1..5 {
+        out.push(base + adj + i)
+    }
+    out
+}
+
+fn make_hoisted_pair(a: i64, b: i64) -> PairBox {
+    extra := 0
+    region {
+        tmp := vararray<i64>[a, b]
+        extra = tmp[0] + tmp[1]
+    }
+    PairBox.Pair(extra, a * b)
+}
+
+fn apply_twice(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(f(x))
+}
+
+fn eval_linear_closure() -> i64 {
+    own b: BoxVal := BoxVal.Boxed(42)
+    own once_fn: fn(i64) -> i64 := |k: i64| -> i64 {
+        switch b {
+            BoxVal.Empty => 0
+            BoxVal.Boxed(v) => v + k
+        }
+    }
+    once_fn(8)
+}
+
+fn main() -> i64 {
+    // 1. Valid DPS return hoisting across function boundary (no 'a annotations).
+    arr := make_hoisted_array(10)
+    arr_sum := 0
+    for i in 0..4 {
+        arr_sum = arr_sum + arr[i]
+    }
+
+    p := make_hoisted_pair(6, 7)
+    pair_sum := switch p {
+        PairBox.Pair(x, y) => x + y
+    }
+
+    // 2. Affine i64 -> i64 combinator (ZcCloArena / ZcFcVm eligible).
+    scale := 3
+    bias := 7
+    affine: fn(i64) -> i64 := |x: i64| -> i64 { x * scale + bias }
+    twice_val := apply_twice(affine, 2)
+
+    // 3. General typed closure with multiple arguments and conditional control flow.
+    w1 := 5
+    w2 := 11
+    combine: fn(i64, bool) -> i64 := |x: i64, flag: bool| -> i64 {
+        if flag { x * w1 + w2 } else { x + w2 }
+    }
+    gen_val := combine(4, true) + combine(4, false)
+
+    // 4. Linear (own) closure capturing an own enum resource (single invocation).
+    lin_clo_val := eval_linear_closure()
+
+    zc_ffi_print_i64("hoisted_arr_sum", arr_sum)
+    zc_ffi_print_i64("hoisted_pair_sum", pair_sum)
+    zc_ffi_print_i64("affine_twice", twice_val)
+    zc_ffi_print_i64("general_closure", gen_val)
+    zc_ffi_print_i64("linear_closure", lin_clo_val)
+
+    cold if arr_sum != 70 => return 1
+    cold if pair_sum != 55 => return 2
+    cold if twice_val != 46 => return 3
+    cold if gen_val != 46 => return 4
+    cold if lin_clo_val != 50 => return 5
+    0
+}

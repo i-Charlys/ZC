@@ -1,0 +1,4361 @@
+"""Pass 4: Static AARA Stack-Bound Verification ({1, n, H(n), B(n), C(n,k)} + Exact Rational LP/Farkas).
+
+Implements Milestone M3b (`SPEC.md` §4.4, §5, §6):
+  1. Exact rational Phase-I / Phase-II Simplex solver (`fractions.Fraction`, Bland's rule)
+     synthesizing primal/dual optimality certificates, Farkas infeasibility witnesses,
+     and recession rays with zero floating-point decisions.
+  2. Cleared-denominator integer certificate verifiers (`check_primal_int`,
+     `check_dual_opt_int`, `check_farkas_int`, `check_unbounded_ray_int`) matching
+     `csrc/zcvid_aara_stack.h` (`ZcAaraLp`, `ZcAaraPoly`) plus `int64_t` overflow checks (`E5003`).
+  3. Potential basis `{1, n, H(n), B(n), C(n,2), ..., C(n,d)}`, automatic `n` inference,
+     trace monoid (`seq`, `scoped`, `branch`, `parallel`, `for`, `while`, structural recursion,
+     divide-and-conquer `n -> n/2` with exact `{H, B}` identities), and `E5001`/`E5002`/`E5003`
+     rejection diagnostics (exit code 6).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fractions import Fraction
+import math
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+from zclang.ast import (
+    ArrayLitExpr,
+    ArrayRepeatExpr,
+    AssignStmt,
+    Attr,
+    BinExpr,
+    Block,
+    BreakStmt,
+    CallExpr,
+    CastExpr,
+    ChainedCmpExpr,
+    ChanNewExpr,
+    ClosureExpr,
+    ContinueStmt,
+    CtorPat,
+    Expr,
+    ExprStmt,
+    FieldExpr,
+    FnDef,
+    ForStmt,
+    IdentBind,
+    IdentExpr,
+    IfExpr,
+    IndexExpr,
+    LetBind,
+    LetStmt,
+    LitExpr,
+    LitPat,
+    MatchArm,
+    MatchExpr,
+    ParForStmt,
+    ParReduceExpr,
+    ParallelExpr,
+    PathExpr,
+    Pattern,
+    Program,
+    RawBlockExpr,
+    RegionExpr,
+    ReturnStmt,
+    SizeofExpr,
+    Stmt,
+    StructLitExpr,
+    SubSliceExpr,
+    TernaryExpr,
+    TryExpr,
+    TupleBind,
+    TupleExpr,
+    TupleIndexExpr,
+    TuplePat,
+    UnaryExpr,
+    VarArrayLitExpr,
+    VarArrayNewExpr,
+    VarPat,
+    WhileStmt,
+)
+from zclang.errors import SourceSpan, ZcError
+from zclang.qtt_regions import QttRegionReport
+from zclang.typesys import (
+    ZC_IM_CELL_BYTES,
+    ChanTy,
+    EnumTy,
+    FixedArrayTy,
+    FnTy,
+    OpaqueTy,
+    OptionTy,
+    PrimTy,
+    SliceTy,
+    TupleTy,
+    Type,
+    TypeCheckResult,
+    VarArrayTy,
+    c_size_estimate,
+    is_int_type,
+    is_scalar,
+    is_simd_type,
+    is_unsigned_int_type,
+)
+
+
+# Certified C11 limits from csrc/zcvid_aara_stack.h
+ZC_AARA_MAX_DEG = 8
+ZC_AARA_MAX_ROWS = 32
+ZC_AARA_MAX_COLS = 32
+
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+
+# Conservative byte costs aligned with csrc/zclang_rt.h & csrc/zcvid_*.h
+_FRAME_CALL_BYTES = 32
+_REGION_FRAME_BYTES = 16
+_VARARRAY_HDR_BYTES = 32
+_ALIGN32_PAD_BYTES = 31
+_CLOSURE_MIN_BYTES = 16
+_CHANNEL_HDR_BYTES = 64
+
+_DEFAULT_DEGREE = 2
+_DEFAULT_N_REF = 16
+
+
+# ============================================================================
+# 1. Exact Integer Logarithmic Basis {H(n), B(n)} & Polynomial Helpers
+# ============================================================================
+
+
+def logaara_H(n: int) -> int:
+    """Return H(n) = bitlen(n) = ceil(log2(n + 1)) for n >= 0 (H(0) = 0)."""
+    if n < 0:
+        raise ValueError(f"logaara_H requires n >= 0, got {n}")
+    return n.bit_length()
+
+
+def logaara_B(n: int) -> int:
+    """Return B(n) = sum_{k=1}^n ceil(log2 k) = h*n - 2^h + 1 for n >= 2 (0 for n <= 1)."""
+    if n < 0:
+        raise ValueError(f"logaara_B requires n >= 0, got {n}")
+    if n <= 1:
+        return 0
+    h = (n - 1).bit_length()
+    return h * n - (1 << h) + 1
+
+
+def basis_names_for_degree(degree: int) -> List[str]:
+    """Return canonical ordered basis keys for polynomial degree `degree`."""
+    if degree == 0:
+        return ["1"]
+    names = ["1", "n", "H", "B"]
+    for k in range(2, degree + 1):
+        names.append(f"C{k}")
+    return names
+
+
+def eval_basis_at(degree: int, n: int) -> List[int]:
+    """Evaluate `[1, n, H(n), B(n), C(n,2), ..., C(n,d)]` at integer `n >= 0`."""
+    if n < 0:
+        raise ValueError(f"eval_basis_at requires n >= 0, got {n}")
+    if degree == 0:
+        return [1]
+    vec = [1, n, logaara_H(n), logaara_B(n)]
+    for k in range(2, degree + 1):
+        vec.append(math.comb(n, k))
+    return vec
+
+
+def eval_phi_q(coeffs_q: Sequence[Fraction], degree: int, n: int) -> Fraction:
+    """Evaluate exact rational potential Phi(n) = sum c_j * basis_j(n)."""
+    vals = eval_basis_at(degree, n)
+    acc = Fraction(0)
+    for c, v in zip(coeffs_q, vals):
+        acc += c * v
+    return acc
+
+
+def ceil_fraction(val: Fraction) -> int:
+    """Exact integer ceiling of a rational Fraction (zero floats)."""
+    num, den = val.numerator, val.denominator
+    return -((-num) // den) if num >= 0 else (num // den)
+
+
+# ============================================================================
+# 2. Cleared-Denominator Integer Certificate Checkers & int64_t Guard
+# ============================================================================
+
+
+def _fits_i64(v: int) -> bool:
+    return _I64_MIN <= v <= _I64_MAX
+
+
+def _mul_i64_ok(a: int, b: int) -> bool:
+    return _fits_i64(a) and _fits_i64(b) and _fits_i64(a * b)
+
+
+def _add_i64_ok(a: int, b: int) -> bool:
+    return _fits_i64(a) and _fits_i64(b) and _fits_i64(a + b)
+
+
+def clear_denominators(vec: Sequence[Fraction]) -> Tuple[int, List[int]]:
+    """Return `(D > 0, int_vec)` such that `vec[i] == int_vec[i] / D`."""
+    D = 1
+    for v in vec:
+        D = math.lcm(D, v.denominator)
+    int_vec = [int(v * D) for v in vec]
+    return D, int_vec
+
+
+def check_primal_int(
+    A: Sequence[Sequence[int]], b: Sequence[int], D: int, x: Sequence[int]
+) -> bool:
+    """Verify `D > 0`, `x >= 0`, `A x >= D b` in exact arbitrary-precision `int`."""
+    if D <= 0:
+        return False
+    m, k = len(A), len(x)
+    if len(b) != m:
+        return False
+    if any(xj < 0 for xj in x):
+        return False
+    for i in range(m):
+        if len(A[i]) != k:
+            return False
+        if sum(A[i][j] * x[j] for j in range(k)) < D * b[i]:
+            return False
+    return True
+
+
+def check_farkas_int(
+    A: Sequence[Sequence[int]], b: Sequence[int], y: Sequence[int]
+) -> bool:
+    """Verify Farkas witness: `y >= 0`, `y^T A <= 0`, `y^T b > 0`."""
+    m = len(A)
+    k = len(A[0]) if m > 0 else 0
+    if len(b) != m or len(y) != m:
+        return False
+    if any(yi < 0 for yi in y):
+        return False
+    for j in range(k):
+        if sum(y[i] * A[i][j] for i in range(m)) > 0:
+            return False
+    return sum(y[i] * b[i] for i in range(m)) > 0
+
+
+def check_dual_opt_int(
+    A: Sequence[Sequence[int]],
+    b: Sequence[int],
+    c: Sequence[int],
+    Dp: int,
+    x: Sequence[int],
+    Dd: int,
+    y: Sequence[int],
+) -> bool:
+    """Verify Strong-Duality global optimality certificate:
+    primal feasible `(Dp, x)`, dual feasible `(Dd, y)`, and zero gap `Dp*(y^T b) == Dd*(c^T x)`.
+    """
+    if not check_primal_int(A, b, Dp, x):
+        return False
+    if Dd <= 0 or len(y) != len(A):
+        return False
+    m, k = len(A), len(c)
+    if len(x) != k:
+        return False
+    if any(yi < 0 for yi in y):
+        return False
+    for j in range(k):
+        if sum(y[i] * A[i][j] for i in range(m)) > Dd * c[j]:
+            return False
+    yb = sum(y[i] * b[i] for i in range(m))
+    cx = sum(c[j] * x[j] for j in range(k))
+    return Dp * yb == Dd * cx
+
+
+def check_unbounded_ray_int(
+    A: Sequence[Sequence[int]],
+    b: Sequence[int],
+    c: Sequence[int],
+    Dx: int,
+    x: Sequence[int],
+    Dd: int,
+    d: Sequence[int],
+) -> bool:
+    """Verify LP unboundedness: feasible `x/Dx` and ray `d/Dd >= 0` with `A d >= 0`, `c^T d < 0`."""
+    if not check_primal_int(A, b, Dx, x):
+        return False
+    if Dd <= 0 or len(d) != len(c):
+        return False
+    m, k = len(A), len(c)
+    if any(dj < 0 for dj in d):
+        return False
+    for i in range(m):
+        if sum(A[i][j] * d[j] for j in range(k)) < 0:
+            return False
+    return sum(c[j] * d[j] for j in range(k)) < 0
+
+
+def check_c11_lp_i64_fit(
+    A: Sequence[Sequence[int]],
+    b: Sequence[int],
+    c: Sequence[int],
+    Dp: int,
+    x: Sequence[int],
+    Dd: int,
+    y: Sequence[int],
+) -> Optional[str]:
+    """Verify `ZcAaraLp` and intermediate `zc_aara_check_dual_opt` operations fit `int64_t`.
+    Returns `None` if valid, or a diagnostic reason string if overflow would occur.
+    """
+    m = len(A)
+    k = len(c)
+    if m > ZC_AARA_MAX_ROWS or k > ZC_AARA_MAX_COLS:
+        return None  # Exceeds ZcAaraLp fixed static buffer dims; checked in ZcAaraPoly only
+    if not _fits_i64(Dp) or not _fits_i64(Dd):
+        return "LP denominator exceeds signed 64-bit int64_t range"
+    for row in A:
+        for v in row:
+            if not _fits_i64(v):
+                return "LP matrix entry exceeds signed 64-bit int64_t range"
+    for v in b:
+        if not _fits_i64(v):
+            return "LP RHS entry exceeds signed 64-bit int64_t range"
+    for v in c:
+        if not _fits_i64(v):
+            return "LP objective coefficient exceeds signed 64-bit int64_t range"
+    for v in x:
+        if not _fits_i64(v):
+            return "LP primal certificate entry exceeds signed 64-bit int64_t range"
+    for v in y:
+        if not _fits_i64(v):
+            return "LP dual certificate entry exceeds signed 64-bit int64_t range"
+
+    # Simulate exact intermediate i64 bounds in zc_aara_check_primal / zc_aara_check_dual_opt
+    for i in range(m):
+        lhs = 0
+        for j in range(k):
+            if not _mul_i64_ok(A[i][j], x[j]):
+                return "int64_t overflow in zc_aara_check_primal product A[i][j]*x[j]"
+            prod = A[i][j] * x[j]
+            if not _add_i64_ok(lhs, prod):
+                return "int64_t overflow in zc_aara_check_primal sum"
+            lhs += prod
+        if not _mul_i64_ok(Dp, b[i]):
+            return "int64_t overflow in zc_aara_check_primal Dp*b[i]"
+
+    for j in range(k):
+        yAj = 0
+        for i in range(m):
+            if not _mul_i64_ok(y[i], A[i][j]):
+                return "int64_t overflow in zc_aara_check_dual_opt product y[i]*A[i][j]"
+            prod = y[i] * A[i][j]
+            if not _add_i64_ok(yAj, prod):
+                return "int64_t overflow in zc_aara_check_dual_opt sum"
+            yAj += prod
+        if not _mul_i64_ok(Dd, c[j]):
+            return "int64_t overflow in zc_aara_check_dual_opt Dd*c[j]"
+
+    yb = 0
+    for i in range(m):
+        if not _mul_i64_ok(y[i], b[i]):
+            return "int64_t overflow in zc_aara_check_dual_opt y[i]*b[i]"
+        prod = y[i] * b[i]
+        if not _add_i64_ok(yb, prod):
+            return "int64_t overflow in zc_aara_check_dual_opt yb sum"
+        yb += prod
+
+    cx = 0
+    for j in range(k):
+        if not _mul_i64_ok(c[j], x[j]):
+            return "int64_t overflow in zc_aara_check_dual_opt c[j]*x[j]"
+        prod = c[j] * x[j]
+        if not _add_i64_ok(cx, prod):
+            return "int64_t overflow in zc_aara_check_dual_opt cx sum"
+        cx += prod
+
+    return None
+
+
+# ============================================================================
+# 3. Exact Rational Phase-I / Phase-II Simplex Solver (Bland's Rule)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class LpResult:
+    """Exact rational LP outcome and cleared-denominator integer certificates."""
+
+    status: str  # "OPTIMAL" | "INFEASIBLE" | "UNBOUNDED"
+    x_q: Optional[List[Fraction]] = None
+    y_q: Optional[List[Fraction]] = None
+    d_q: Optional[List[Fraction]] = None
+    Dp: Optional[int] = None
+    x_int: Optional[List[int]] = None
+    Dd: Optional[int] = None
+    y_int: Optional[List[int]] = None
+    farkas_y_int: Optional[List[int]] = None
+    obj_q: Optional[Fraction] = None
+    d_int: Optional[List[int]] = None
+
+
+def _pivot(tab: List[List[Fraction]], basis: List[int], pr: int, pc: int) -> None:
+    piv = tab[pr][pc]
+    if piv == 0:
+        raise ZeroDivisionError("Simplex attempted pivot on zero")
+    cols = len(tab[0])
+    tab[pr] = [v / piv for v in tab[pr]]
+    for r in range(len(tab)):
+        if r == pr:
+            continue
+        fac = tab[r][pc]
+        if fac != 0:
+            tab[r] = [tab[r][j] - fac * tab[pr][j] for j in range(cols)]
+    basis[pr] = pc
+
+
+def _simplex_min(
+    tab: List[List[Fraction]], basis: List[int], num_vars: int
+) -> Tuple[str, int]:
+    """Minimize objective in last row `tab[-1]` using Bland's anti-cycling rule."""
+    m = len(basis)
+    max_iters = 50000
+    for _ in range(max_iters):
+        enter = -1
+        for j in range(num_vars):
+            if tab[m][j] < 0:
+                enter = j
+                break
+        if enter == -1:
+            return ("OPTIMAL", -1)
+
+        leave = -1
+        best_ratio: Optional[Fraction] = None
+        for i in range(m):
+            aij = tab[i][enter]
+            if aij > 0:
+                ratio = tab[i][num_vars] / aij
+                if (
+                    leave == -1
+                    or best_ratio is None
+                    or ratio < best_ratio
+                    or (ratio == best_ratio and basis[i] < basis[leave])
+                ):
+                    best_ratio = ratio
+                    leave = i
+        if leave == -1:
+            return ("UNBOUNDED", enter)
+        _pivot(tab, basis, leave, enter)
+    raise RuntimeError("Exact rational Simplex exceeded iteration limit")
+
+
+def solve_lp_exact_q(
+    A_in: Sequence[Sequence[Union[int, Fraction]]],
+    b_in: Sequence[Union[int, Fraction]],
+    c_in: Sequence[Union[int, Fraction]],
+) -> LpResult:
+    """Solve `min c^T x` subject to `A x >= b, x >= 0` in exact `fractions.Fraction`.
+
+    Uses two-phase Simplex with Bland's anti-cycling rule and returns certified
+    cleared-denominator integer witnesses:
+      - `OPTIMAL`: `(x_q, y_q)` and `(Dp, x_int), (Dd, y_int)`
+      - `INFEASIBLE`: Farkas witness `y_q` and `farkas_y_int`
+      - `UNBOUNDED`: feasible `x_q` (`Dp, x_int`) and recession ray `d_q` (`Dd, d_int`)
+    """
+    m = len(A_in)
+    k = len(c_in)
+    if len(b_in) != m:
+        raise ValueError(f"A has {m} rows but b has {len(b_in)} entries")
+    for row in A_in:
+        if len(row) != k:
+            raise ValueError(f"A row length {len(row)} != c length {k}")
+
+    A = [[Fraction(v) for v in row] for row in A_in]
+    b = [Fraction(v) for v in b_in]
+    c = [Fraction(v) for v in c_in]
+
+    if m == 0:
+        for j, cj in enumerate(c):
+            if cj < 0:
+                x0 = [Fraction(0)] * k
+                d_ray = [Fraction(1) if idx == j else Fraction(0) for idx in range(k)]
+                Dp, xi = clear_denominators(x0)
+                Dd, di = clear_denominators(d_ray)
+                return LpResult(
+                    status="UNBOUNDED",
+                    x_q=x0,
+                    y_q=None,
+                    d_q=d_ray,
+                    Dp=Dp,
+                    x_int=xi,
+                    Dd=Dd,
+                    y_int=None,
+                    farkas_y_int=None,
+                    obj_q=None,
+                    d_int=di,
+                )
+        x0 = [Fraction(0)] * k
+        Dp, xi = clear_denominators(x0)
+        return LpResult(
+            status="OPTIMAL",
+            x_q=x0,
+            y_q=[],
+            d_q=None,
+            Dp=Dp,
+            x_int=xi,
+            Dd=1,
+            y_int=[],
+            farkas_y_int=None,
+            obj_q=Fraction(0),
+            d_int=None,
+        )
+
+    # Phase I tableau:
+    # Columns: x_0..x_{k-1} (0..k-1), surplus s_0..s_{m-1} (k..k+m-1), artificials a_0..a_{p-1}
+    art_rows = [i for i in range(m) if b[i] >= 0]
+    p = len(art_rows)
+    art_col_of_row: Dict[int, int] = {
+        row_i: k + m + idx for idx, row_i in enumerate(art_rows)
+    }
+    nvars_p1 = k + m + p
+
+    tab: List[List[Fraction]] = [[Fraction(0)] * (nvars_p1 + 1) for _ in range(m + 1)]
+    basis: List[int] = [0] * m
+    for i in range(m):
+        if b[i] >= 0:
+            for j in range(k):
+                tab[i][j] = A[i][j]
+            tab[i][k + i] = Fraction(-1)
+            ac = art_col_of_row[i]
+            tab[i][ac] = Fraction(1)
+            tab[i][nvars_p1] = b[i]
+            basis[i] = ac
+        else:
+            for j in range(k):
+                tab[i][j] = -A[i][j]
+            tab[i][k + i] = Fraction(1)
+            tab[i][nvars_p1] = -b[i]
+            basis[i] = k + i
+
+    for idx in range(p):
+        tab[m][k + m + idx] = Fraction(1)
+    for i in art_rows:
+        for j in range(nvars_p1 + 1):
+            tab[m][j] -= tab[i][j]
+
+    st1, _ = _simplex_min(tab, basis, nvars_p1)
+    assert st1 == "OPTIMAL"
+    w_opt = -tab[m][nvars_p1]
+
+    if w_opt > 0:
+        y_farkas = [tab[m][k + i] for i in range(m)]
+        Dd, y_fk_int = clear_denominators(y_farkas)
+        return LpResult(
+            status="INFEASIBLE",
+            x_q=None,
+            y_q=y_farkas,
+            d_q=None,
+            Dp=None,
+            x_int=None,
+            Dd=Dd,
+            y_int=None,
+            farkas_y_int=y_fk_int,
+            obj_q=None,
+            d_int=None,
+        )
+
+    # Drive any degenerate artificial variables out of the basis before Phase II
+    for i in range(m):
+        if basis[i] >= k + m:
+            piv_col = -1
+            for j in range(k + m):
+                if tab[i][j] != 0:
+                    piv_col = j
+                    break
+            if piv_col != -1:
+                _pivot(tab, basis, i, piv_col)
+
+    active_rows = [i for i in range(m) if basis[i] < k + m]
+    nvars_p2 = k + m
+    tab2: List[List[Fraction]] = []
+    basis2: List[int] = []
+    for i in active_rows:
+        row = tab[i][:nvars_p2] + [tab[i][nvars_p1]]
+        tab2.append(row)
+        basis2.append(basis[i])
+
+    obj_row = [Fraction(0)] * (nvars_p2 + 1)
+    for j in range(k):
+        obj_row[j] = c[j]
+    for r_idx, bcol in enumerate(basis2):
+        cb = c[bcol] if bcol < k else Fraction(0)
+        if cb != 0:
+            for j in range(nvars_p2 + 1):
+                obj_row[j] -= cb * tab2[r_idx][j]
+    tab2.append(obj_row)
+
+    st2, enter_col = _simplex_min(tab2, basis2, nvars_p2)
+    x_sol = [Fraction(0)] * k
+    for r_idx, bcol in enumerate(basis2):
+        if bcol < k:
+            x_sol[bcol] = tab2[r_idx][nvars_p2]
+
+    if st2 == "UNBOUNDED":
+        d_full = [Fraction(0)] * nvars_p2
+        d_full[enter_col] = Fraction(1)
+        for r_idx, bcol in enumerate(basis2):
+            d_full[bcol] = -tab2[r_idx][enter_col]
+        d_ray = d_full[:k]
+        Dp, xi = clear_denominators(x_sol)
+        Dd, di = clear_denominators(d_ray)
+        return LpResult(
+            status="UNBOUNDED",
+            x_q=x_sol,
+            y_q=None,
+            d_q=d_ray,
+            Dp=Dp,
+            x_int=xi,
+            Dd=Dd,
+            y_int=None,
+            farkas_y_int=None,
+            obj_q=None,
+            d_int=di,
+        )
+
+    y_dual = [tab2[-1][k + i] for i in range(m)]
+    z_opt = -tab2[-1][nvars_p2]
+    Dp, xi = clear_denominators(x_sol)
+    Dd, yi = clear_denominators(y_dual)
+    return LpResult(
+        status="OPTIMAL",
+        x_q=x_sol,
+        y_q=y_dual,
+        d_q=None,
+        Dp=Dp,
+        x_int=xi,
+        Dd=Dd,
+        y_int=yi,
+        farkas_y_int=None,
+        obj_q=z_opt,
+        d_int=None,
+    )
+
+
+# ============================================================================
+# 4. Public AARA Certificate Report Dataclasses
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class FnAaraCertificate:
+    """Static AARA stack/region potential certificate for a single ZcLang function."""
+
+    fn_name: str
+    size_param: Optional[str]
+    degree: int
+    coeffs_q: Dict[str, Fraction]
+    denom: int
+    coeffs_int: Dict[str, int]
+    hwm_bytes_const: int
+    hwm_expr_desc: str
+    budget_bytes: Optional[int]
+    lp_status: str
+    dual_verified: bool
+    aara_lp_rows: int
+    aara_lp_cols: int
+    lp_matrix_int: Optional[Dict[str, Any]]
+
+    def to_json_dict(self) -> Dict[str, Any]:
+        return {
+            "fn_name": self.fn_name,
+            "size_param": self.size_param,
+            "degree": self.degree,
+            "coeffs_q": {k: str(v) for k, v in self.coeffs_q.items()},
+            "denom": self.denom,
+            "coeffs_int": dict(self.coeffs_int),
+            "hwm_bytes_const": self.hwm_bytes_const,
+            "hwm_expr_desc": self.hwm_expr_desc,
+            "budget_bytes": self.budget_bytes,
+            "lp_status": self.lp_status,
+            "dual_verified": self.dual_verified,
+            "aara_lp_rows": self.aara_lp_rows,
+            "aara_lp_cols": self.aara_lp_cols,
+            "lp_matrix_int": self.lp_matrix_int,
+        }
+
+
+@dataclass(frozen=True)
+class AaraCertificateReport:
+    """Program-wide AARA stack-bound verification report consumed by M4 & `--dump-analysis`."""
+
+    functions: Dict[str, FnAaraCertificate]
+
+    def to_json_dict(self) -> Dict[str, Any]:
+        return {
+            "functions": {
+                name: cert.to_json_dict() for name, cert in self.functions.items()
+            }
+        }
+
+
+# ============================================================================
+# 5. Symbolic Polynomial & Trace Monoid Representation
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class _SymPoly:
+    """Exact nonnegative linear combination over `{1, H(n), B(n), C(n,1), C(n,2), ...}`.
+
+    `c_H`, `c_B` track logarithmic basis terms.
+    `binom[k]` tracks coefficient of `C(n, k)` for `k >= 0` (`k=0` is constant `1`, `k=1` is `n`).
+    `is_exact_const` is True iff only `k=0` can be nonzero.
+    """
+
+    binom: Tuple[int, ...] = (0,)
+    c_H: int = 0
+    c_B: int = 0
+
+    @staticmethod
+    def zero() -> "_SymPoly":
+        return _SymPoly((0,), 0, 0)
+
+    @staticmethod
+    def const(v: int) -> "_SymPoly":
+        return _SymPoly((v,), 0, 0)
+
+    @staticmethod
+    def var_n(scale: int = 1) -> "_SymPoly":
+        return _SymPoly((0, scale), 0, 0)
+
+    @staticmethod
+    def term_H(scale: int = 1) -> "_SymPoly":
+        return _SymPoly((0,), scale, 0)
+
+    @staticmethod
+    def term_B(scale: int = 1) -> "_SymPoly":
+        return _SymPoly((0,), 0, scale)
+
+    @staticmethod
+    def from_power_coeffs(power: Sequence[int]) -> "_SymPoly":
+        """Convert `sum_{k=0}^m power[k] * n^k` to exact Newton binomial basis."""
+        m = len(power) - 1
+        while m > 0 and power[m] == 0:
+            m -= 1
+        if m == 0:
+            return _SymPoly.const(power[0] if power else 0)
+        vals = [
+            sum(power[k] * (n ** k) for k in range(m + 1)) for n in range(m + 1)
+        ]
+        binom_c: List[int] = []
+        cur = vals
+        for _ in range(m + 1):
+            binom_c.append(cur[0])
+            cur = [cur[i + 1] - cur[i] for i in range(len(cur) - 1)]
+        while len(binom_c) > 1 and binom_c[-1] == 0:
+            binom_c.pop()
+        return _SymPoly(tuple(binom_c), 0, 0)
+
+    def max_binom_deg(self) -> int:
+        for k in range(len(self.binom) - 1, 0, -1):
+            if self.binom[k] != 0:
+                return k
+        return 0
+
+    def is_zero(self) -> bool:
+        return self.c_H == 0 and self.c_B == 0 and all(v == 0 for v in self.binom)
+
+    def is_const(self) -> bool:
+        return self.c_H == 0 and self.c_B == 0 and self.max_binom_deg() == 0
+
+    def const_val(self) -> Optional[int]:
+        if self.is_const():
+            return self.binom[0] if self.binom else 0
+        return None
+
+    def __add__(self, other: "_SymPoly") -> "_SymPoly":
+        nlen = max(len(self.binom), len(other.binom))
+        b = []
+        for k in range(nlen):
+            v1 = self.binom[k] if k < len(self.binom) else 0
+            v2 = other.binom[k] if k < len(other.binom) else 0
+            b.append(v1 + v2)
+        while len(b) > 1 and b[-1] == 0:
+            b.pop()
+        return _SymPoly(tuple(b), self.c_H + other.c_H, self.c_B + other.c_B)
+
+    def scale(self, factor: int) -> "_SymPoly":
+        if factor == 0:
+            return _SymPoly.zero()
+        b = tuple(v * factor for v in self.binom)
+        return _SymPoly(b, self.c_H * factor, self.c_B * factor)
+
+    def dominates(self, other: "_SymPoly") -> bool:
+        """True if `self >= other` coefficient-wise."""
+        if self.c_H < other.c_H or self.c_B < other.c_B:
+            return False
+        nlen = max(len(self.binom), len(other.binom))
+        for k in range(nlen):
+            v1 = self.binom[k] if k < len(self.binom) else 0
+            v2 = other.binom[k] if k < len(other.binom) else 0
+            if v1 < v2:
+                return False
+        return True
+
+    def upper_bound(self, other: "_SymPoly") -> "_SymPoly":
+        """Coefficient-wise max (sound upper bound since every basis term is >= 0 for n >= 0)."""
+        nlen = max(len(self.binom), len(other.binom))
+        b = []
+        for k in range(nlen):
+            v1 = self.binom[k] if k < len(self.binom) else 0
+            v2 = other.binom[k] if k < len(other.binom) else 0
+            b.append(v1 if v1 >= v2 else v2)
+        while len(b) > 1 and b[-1] == 0:
+            b.pop()
+        return _SymPoly(
+            tuple(b),
+            self.c_H if self.c_H >= other.c_H else other.c_H,
+            self.c_B if self.c_B >= other.c_B else other.c_B,
+        )
+
+    def sum_0_to_n_minus_1(self) -> "_SymPoly":
+        """Exact/sound Hockey-Stick summation `sum_{i=0}^{n-1} self(i)`."""
+        # sum_{i=0}^{n-1} C(i, k) = C(n, k + 1), sum_{i=0}^{n-1} H(i) = B(n),
+        # and B(i) <= C(i, 2) => sum_{i=0}^{n-1} B(i) <= C(n, 3).
+        new_b = [0] + list(self.binom)
+        res = _SymPoly(tuple(new_b), 0, self.c_H)
+        if self.c_B != 0:
+            res = res + _SymPoly((0, 0, 0, self.c_B), 0, 0)
+        return res
+
+    def mul_poly(self, other: "_SymPoly") -> "_SymPoly":
+        """Multiply two polynomial `_SymPoly` values (converts via power basis)."""
+        if self.is_zero() or other.is_zero():
+            return _SymPoly.zero()
+        c1 = self.const_val()
+        if c1 is not None:
+            return other.scale(c1)
+        c2 = other.const_val()
+        if c2 is not None:
+            return self.scale(c2)
+        if self.c_H == 0 and self.c_B == 0 and other.c_H == 0 and other.c_B == 0:
+            d1 = self.max_binom_deg()
+            d2 = other.max_binom_deg()
+            dtot = d1 + d2
+            vals = []
+            for n in range(dtot + 1):
+                v1 = sum(self.binom[k] * math.comb(n, k) for k in range(len(self.binom)))
+                v2 = sum(other.binom[k] * math.comb(n, k) for k in range(len(other.binom)))
+                vals.append(v1 * v2)
+            binom_c: List[int] = []
+            cur = vals
+            for _ in range(dtot + 1):
+                binom_c.append(cur[0])
+                cur = [cur[i + 1] - cur[i] for i in range(len(cur) - 1)]
+            while len(binom_c) > 1 and binom_c[-1] == 0:
+                binom_c.pop()
+            return _SymPoly(tuple(binom_c), 0, 0)
+        # Fallback if log terms multiplied by polynomial
+        # H(n) <= n, B(n) <= n^2 -> convert to dominating polynomial before multiplying
+        p1 = _SymPoly(
+            self.binom, 0, 0
+        ) + _SymPoly((0, self.c_H, 2 * self.c_B), 0, 0)
+        p2 = _SymPoly(
+            other.binom, 0, 0
+        ) + _SymPoly((0, other.c_H, 2 * other.c_B), 0, 0)
+        return p1.mul_poly(p2)
+
+
+def _dedup_polys(polys: Sequence[_SymPoly]) -> Tuple[_SymPoly, ...]:
+    """Prune dominated `_SymPoly` entries to keep constraint sets compact."""
+    kept: List[_SymPoly] = []
+    for p in polys:
+        if any(q.dominates(p) for q in kept):
+            continue
+        kept = [q for q in kept if not p.dominates(q)]
+        kept.append(p)
+    return tuple(kept) if kept else (_SymPoly.zero(),)
+
+
+@dataclass(frozen=True)
+class _SymTrace:
+    """Trace monoid lifted over sets of symbolic HWM & net demand vectors."""
+
+    hwm_reqs: Tuple[_SymPoly, ...]
+    net_vecs: Tuple[_SymPoly, ...]
+
+    @staticmethod
+    def empty() -> "_SymTrace":
+        z = _SymPoly.zero()
+        return _SymTrace((z,), (z,))
+
+    @staticmethod
+    def alloc(p: _SymPoly) -> "_SymTrace":
+        return _SymTrace((p,), (p,))
+
+    @staticmethod
+    def scoped(k: _SymPoly, body: "_SymTrace", *, reclaim_body_net: bool = False) -> "_SymTrace":
+        hwms = _dedup_polys([k + h for h in body.hwm_reqs])
+        if reclaim_body_net:
+            return _SymTrace(hwms, (_SymPoly.zero(),))
+        return _SymTrace(hwms, body.net_vecs)
+
+    def seq(self, other: "_SymTrace") -> "_SymTrace":
+        hwms = list(self.hwm_reqs)
+        for n1 in self.net_vecs:
+            for h2 in other.hwm_reqs:
+                hwms.append(n1 + h2)
+        nets = [n1 + n2 for n1 in self.net_vecs for n2 in other.net_vecs]
+        return _SymTrace(_dedup_polys(hwms), _dedup_polys(nets))
+
+    def branch(self, other: "_SymTrace") -> "_SymTrace":
+        return _SymTrace(
+            _dedup_polys(list(self.hwm_reqs) + list(other.hwm_reqs)),
+            _dedup_polys(list(self.net_vecs) + list(other.net_vecs)),
+        )
+
+    def parallel(self, other: "_SymTrace") -> "_SymTrace":
+        hwms = [h1 + h2 for h1 in self.hwm_reqs for h2 in other.hwm_reqs]
+        nets = [n1 + n2 for n1 in self.net_vecs for n2 in other.net_vecs]
+        return _SymTrace(_dedup_polys(hwms), _dedup_polys(nets))
+
+
+# Symbolic integer value classification for loop/recursion decrease tracking
+@dataclass(frozen=True)
+class _IntRelation:
+    kind: str  # "const" | "upper_bound" | "param_n" | "n_minus_const" | "n_plus_const" | "n_half_floor" | "n_half_ceil" | "poly" | "subterm" | "unknown"
+    val: int = 0
+    poly: Optional[_SymPoly] = None
+    root_param: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _RecCallRecord:
+    callee: str
+    arg_rels: Tuple[_IntRelation, ...]
+    frame_overhead: _SymPoly
+    local_net_before: _SymPoly
+    is_in_halving_guard: bool
+    span: SourceSpan
+
+
+@dataclass
+class _FnAnalysisData:
+    fn_name: str
+    size_param: Optional[str]
+    size_param_idx: Optional[int]
+    size_param_kind: str  # "none" | "int" | "vararray" | "structural"
+    degree: int
+    budget_bytes: Optional[int]
+    trace: _SymTrace
+    rec_calls: List[_RecCallRecord]
+    has_base_case: bool
+    unbounded_loop_span: Optional[SourceSpan]
+    unbounded_loop_cost: _SymPoly
+    unbounded_loop_reason: Optional[str]
+    negative_vararray_cap_span: Optional[SourceSpan]
+    invalid_poly_span: Optional[SourceSpan]
+    unbounded_loop_expr: Optional[str] = None
+    unbounded_loop_fix: Optional[str] = None
+    invalid_poly_expr: Optional[str] = None
+    invalid_poly_kind: Optional[str] = None
+    negative_vararray_cap_expr: Optional[str] = None
+
+
+def _format_expr_short(expr: Expr) -> str:
+    """Render an AST expression into a concise human-readable snippet for diagnostics."""
+    if isinstance(expr, IdentExpr):
+        return expr.name
+    if isinstance(expr, LitExpr):
+        if expr.kind == "bool":
+            return "true" if expr.value else "false"
+        if expr.kind == "str":
+            return f'"{expr.value}"'
+        return str(expr.value)
+    if isinstance(expr, UnaryExpr):
+        op = f"{expr.op} " if expr.op == "not" else expr.op
+        return f"{op}{_format_expr_short(expr.operand)}"
+    if isinstance(expr, BinExpr):
+        return f"{_format_expr_short(expr.left)} {expr.op} {_format_expr_short(expr.right)}"
+    if isinstance(expr, CastExpr):
+        return f"{_format_expr_short(expr.expr)}"
+    if isinstance(expr, FieldExpr):
+        return f"{_format_expr_short(expr.target)}.{expr.field}"
+    if isinstance(expr, TupleIndexExpr):
+        return f"{_format_expr_short(expr.target)}.{expr.index}"
+    if isinstance(expr, IndexExpr):
+        return f"{_format_expr_short(expr.target)}[{_format_expr_short(expr.index)}]"
+    if isinstance(expr, CallExpr):
+        callee_s = _format_expr_short(expr.callee)
+        args_s = ", ".join(_format_expr_short(a) for a in expr.args)
+        return f"{callee_s}({args_s})"
+    if isinstance(expr, PathExpr):
+        return f"{expr.enum_name}::{expr.variant}"
+    if isinstance(expr, ChainedCmpExpr):
+        parts = [_format_expr_short(expr.operands[0])]
+        for op, opnd in zip(expr.ops, expr.operands[1:]):
+            parts.append(f"{op} {_format_expr_short(opnd)}")
+        return " ".join(parts)
+    return "<expr>"
+
+
+# ============================================================================
+# 6. Attribute & Static Call-Graph Helpers
+# ============================================================================
+
+
+def _parse_aara_attrs(
+    fdef: FnDef, param_names: Set[str]
+) -> Tuple[int, Optional[str], Optional[int]]:
+    """Parse `#[aara(deg = <int>, n = <ident>, budget = <int>)]` attributes."""
+    deg = _DEFAULT_DEGREE
+    size_param: Optional[str] = None
+    budget: Optional[int] = None
+
+    for attr in fdef.attrs:
+        if attr.name != "aara":
+            continue
+        for arg in attr.args:
+            if arg.key == "deg":
+                if not isinstance(arg.value, int):
+                    raise ZcError.single(
+                        code="E5001",
+                        message=f"#[aara(deg = ...)] in `{fdef.name}` requires an integer degree",
+                        span=arg.span,
+                    )
+                if arg.value < 0 or arg.value > ZC_AARA_MAX_DEG:
+                    raise ZcError.single(
+                        code="E5003",
+                        message=f"#[aara(deg = {arg.value})] in `{fdef.name}` outside supported range 0..{ZC_AARA_MAX_DEG}",
+                        span=arg.span,
+                    )
+                deg = arg.value
+            elif arg.key == "n":
+                if not isinstance(arg.value, str):
+                    raise ZcError.single(
+                        code="E5001",
+                        message=f"#[aara(n = ...)] in `{fdef.name}` requires a parameter identifier",
+                        span=arg.span,
+                    )
+                if arg.value not in param_names:
+                    raise ZcError.single(
+                        code="E5001",
+                        message=f"#[aara(n = {arg.value})] references unknown parameter `{arg.value}` in `{fdef.name}`",
+                        span=arg.span,
+                    )
+                size_param = arg.value
+            elif arg.key == "budget":
+                if not isinstance(arg.value, int):
+                    raise ZcError.single(
+                        code="E5001",
+                        message=f"#[aara(budget = ...)] in `{fdef.name}` requires an integer byte budget",
+                        span=arg.span,
+                    )
+                if arg.value < 0:
+                    raise ZcError.single(
+                        code="E5001",
+                        message=f"#[aara(budget = {arg.value})] in `{fdef.name}` cannot be negative",
+                        span=arg.span,
+                    )
+                if not _fits_i64(arg.value):
+                    raise ZcError.single(
+                        code="E5003",
+                        message=f"#[aara(budget = {arg.value})] in `{fdef.name}` overflows signed 64-bit integer",
+                        span=arg.span,
+                    )
+                budget = arg.value
+            else:
+                raise ZcError.single(
+                    code="E5001",
+                    message=f"unknown #[aara(...)] attribute key `{arg.key or arg.value}` on `{fdef.name}`",
+                    span=arg.span,
+                )
+    return deg, size_param, budget
+
+
+def _compute_call_order(
+    prog: Program, tc: TypeCheckResult
+) -> Tuple[List[str], Dict[str, Set[str]], List[Set[str]]]:
+    """Compute bottom-up topological order of functions and Tarjan SCCs."""
+    fn_names = [item.name for item in prog.items if isinstance(item, FnDef)]
+    fn_set = set(fn_names)
+    adj: Dict[str, Set[str]] = {n: set() for n in fn_names}
+
+    def _scan_expr(cur_fn: str, expr: Optional[Expr]) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, CallExpr):
+            ct = tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind == "fn" and ct.name in fn_set:
+                adj[cur_fn].add(ct.name)
+            elif isinstance(expr.callee, IdentExpr) and expr.callee.name in fn_set:
+                adj[cur_fn].add(expr.callee.name)
+            _scan_expr(cur_fn, expr.callee)
+            for a in expr.args:
+                _scan_expr(cur_fn, a)
+        elif isinstance(expr, StructLitExpr):
+            for _, fe in expr.fields:
+                _scan_expr(cur_fn, fe)
+        elif isinstance(expr, TryExpr):
+            _scan_expr(cur_fn, expr.expr)
+        elif isinstance(expr, Block):
+            for st in expr.stmts:
+                _scan_stmt(cur_fn, st)
+            _scan_expr(cur_fn, expr.tail_expr)
+        elif isinstance(expr, RegionExpr):
+            _scan_expr(cur_fn, expr.body)
+        elif isinstance(expr, IfExpr):
+            _scan_expr(cur_fn, expr.cond)
+            _scan_expr(cur_fn, expr.then_block)
+            _scan_expr(cur_fn, expr.else_branch)
+        elif isinstance(expr, MatchExpr):
+            _scan_expr(cur_fn, expr.scrutinee)
+            for arm in expr.arms:
+                _scan_expr(cur_fn, arm.body)
+        elif isinstance(expr, ParallelExpr):
+            _scan_expr(cur_fn, expr.left)
+            _scan_expr(cur_fn, expr.right)
+            _scan_expr(cur_fn, expr.shared)
+        elif isinstance(expr, ParReduceExpr):
+            _scan_expr(cur_fn, expr.start)
+            _scan_expr(cur_fn, expr.end)
+            _scan_expr(cur_fn, expr.body)
+        elif isinstance(expr, ClosureExpr):
+            _scan_expr(cur_fn, expr.body)
+        elif isinstance(expr, BinExpr):
+            _scan_expr(cur_fn, expr.left)
+            _scan_expr(cur_fn, expr.right)
+        elif isinstance(expr, UnaryExpr):
+            _scan_expr(cur_fn, expr.operand)
+        elif isinstance(expr, IndexExpr):
+            _scan_expr(cur_fn, expr.target)
+            _scan_expr(cur_fn, expr.index)
+        elif isinstance(expr, SubSliceExpr):
+            _scan_expr(cur_fn, expr.target)
+            _scan_expr(cur_fn, expr.start)
+            _scan_expr(cur_fn, expr.end)
+        elif isinstance(expr, (FieldExpr, TupleIndexExpr, CastExpr)):
+            _scan_expr(cur_fn, getattr(expr, "target", getattr(expr, "expr", None)))
+        elif isinstance(expr, VarArrayNewExpr):
+            _scan_expr(cur_fn, expr.cap)
+        elif isinstance(expr, (VarArrayLitExpr, ArrayLitExpr, TupleExpr)):
+            for e in expr.elems:
+                _scan_expr(cur_fn, e)
+        elif isinstance(expr, ArrayRepeatExpr):
+            _scan_expr(cur_fn, expr.value)
+        elif isinstance(expr, ChanNewExpr):
+            _scan_expr(cur_fn, expr.producers)
+            _scan_expr(cur_fn, expr.cap)
+
+    def _scan_stmt(cur_fn: str, st: Stmt) -> None:
+        if isinstance(st, LetStmt):
+            _scan_expr(cur_fn, st.init)
+        elif isinstance(st, AssignStmt):
+            _scan_expr(cur_fn, st.target)
+            _scan_expr(cur_fn, st.value)
+        elif isinstance(st, WhileStmt):
+            _scan_expr(cur_fn, st.cond)
+            _scan_expr(cur_fn, st.body)
+        elif isinstance(st, (ForStmt, ParForStmt)):
+            _scan_expr(cur_fn, st.start)
+            _scan_expr(cur_fn, st.end)
+            _scan_expr(cur_fn, st.body)
+        elif isinstance(st, ReturnStmt):
+            _scan_expr(cur_fn, st.value)
+        elif isinstance(st, ExprStmt):
+            _scan_expr(cur_fn, st.expr)
+
+    for item in prog.items:
+        if isinstance(item, FnDef):
+            _scan_expr(item.name, item.body)
+
+    # Tarjan SCCs in topological order (callees first)
+    index_counter = 0
+    indices: Dict[str, int] = {}
+    lowlink: Dict[str, int] = {}
+    stack: List[str] = []
+    on_stack: Set[str] = set()
+    sccs: List[Set[str]] = []
+
+    def strongconnect(v: str) -> None:
+        nonlocal index_counter
+        indices[v] = index_counter
+        lowlink[v] = index_counter
+        index_counter += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(adj[v]):
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            scc: Set[str] = set()
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                scc.add(w)
+                if w == v:
+                    break
+            sccs.append(scc)
+
+    for fn in fn_names:
+        if fn not in indices:
+            strongconnect(fn)
+
+    ordered: List[str] = []
+    for scc in sccs:
+        ordered.extend(sorted(scc))
+    return ordered, adj, sccs
+
+
+# ============================================================================
+# 7. Per-Function Static Analyzer & LP Constraint Generator
+# ============================================================================
+
+
+class _AaraVerifier:
+    """Analyzes functions bottom-up, synthesizes exact rational bounds, or proves infeasibility."""
+
+    def __init__(
+        self, prog: Program, tc: TypeCheckResult, qr: QttRegionReport
+    ) -> None:
+        self.prog = prog
+        self.tc = tc
+        self.qr = qr
+        self.fn_defs: Dict[str, FnDef] = {
+            item.name: item for item in prog.items if isinstance(item, FnDef)
+        }
+        self.certs: Dict[str, FnAaraCertificate] = {}
+        self.call_const_max: Dict[str, int] = {}
+        self.fn_return_net_bytes: Dict[str, _SymPoly] = {}
+        self.fn_size_params: Dict[str, Tuple[Optional[str], Optional[int], str]] = {}
+
+    def verify_all(self) -> AaraCertificateReport:
+        ordered, adj, sccs = _compute_call_order(self.prog, self.tc)
+
+        # Detect mutual recursion SCCs of size >= 2
+        for scc in sccs:
+            if len(scc) >= 2:
+                names = ", ".join(sorted(scc))
+                first_fn = self.fn_defs[sorted(scc)[0]]
+                raise ZcError.single(
+                    code="E5001",
+                    message=(
+                        f"mutually recursive function group {{{names}}} cannot be statically "
+                        f"stack-bounded (Farkas witness: [1] for cycle frame growth >= {_FRAME_CALL_BYTES})"
+                    ),
+                    span=first_fn.span,
+                    hint="refactor mutual recursion into direct decreasing recursion or bounded loops",
+                )
+
+        # Infer/parse size params and record constant call-site arguments
+        for fn_name, fdef in self.fn_defs.items():
+            self.fn_size_params[fn_name] = self._infer_size_param(fdef)
+        self._collect_call_site_sizes()
+
+        # Analyze in bottom-up order (callees before callers)
+        for fn_name in ordered:
+            cert = self._analyze_and_solve_fn(self.fn_defs[fn_name])
+            self.certs[fn_name] = cert
+
+        # Preserve original program declaration order in final dict
+        in_order: Dict[str, FnAaraCertificate] = {}
+        for item in self.prog.items:
+            if isinstance(item, FnDef):
+                in_order[item.name] = self.certs[item.name]
+        return AaraCertificateReport(functions=in_order)
+
+    def _infer_size_param(
+        self, fdef: FnDef
+    ) -> Tuple[Optional[str], Optional[int], str]:
+        finfo = self.tc.fns[fdef.name]
+        param_names = {p.name for p in finfo.params}
+        _, explicit_n, _ = _parse_aara_attrs(fdef, param_names)
+
+        if explicit_n is not None:
+            for idx, p in enumerate(finfo.params):
+                if p.name == explicit_n:
+                    if is_int_type(p.ty):
+                        return explicit_n, idx, "int"
+                    if isinstance(p.ty, (VarArrayTy, SliceTy)):
+                        return explicit_n, idx, "vararray"
+                    return explicit_n, idx, "structural"
+
+        # Score candidate parameters automatically
+        int_scores: Dict[str, int] = {
+            p.name: 0 for p in finfo.params if is_int_type(p.ty)
+        }
+        arr_scores: Dict[str, int] = {
+            p.name: 0 for p in finfo.params if isinstance(p.ty, (VarArrayTy, SliceTy))
+        }
+        struct_scores: Dict[str, int] = {
+            p.name: 0
+            for p in finfo.params
+            if (
+                (isinstance(p.ty, EnumTy) and self.tc.enums[p.ty.name].is_recursive)
+                or isinstance(p.ty, OptionTy)
+            )
+        }
+
+        def _expr_mentions(e: Optional[Expr], name: str) -> bool:
+            if e is None:
+                return False
+            if isinstance(e, IdentExpr):
+                return e.name == name
+            if isinstance(e, BinExpr):
+                return _expr_mentions(e.left, name) or _expr_mentions(e.right, name)
+            if isinstance(e, UnaryExpr):
+                return _expr_mentions(e.operand, name)
+            if isinstance(e, CastExpr):
+                return _expr_mentions(e.expr, name)
+            if isinstance(e, CallExpr):
+                return any(_expr_mentions(a, name) for a in e.args)
+            return False
+
+        def _scan_expr(e: Optional[Expr]) -> None:
+            if e is None:
+                return
+            if isinstance(e, VarArrayNewExpr):
+                for pn in int_scores:
+                    if _expr_mentions(e.cap, pn):
+                        int_scores[pn] += 10
+            elif isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind == "fn" and ct.name == fdef.name:
+                    for idx, arg in enumerate(e.args):
+                        if idx < len(finfo.params):
+                            pname = finfo.params[idx].name
+                            if pname in int_scores:
+                                # Only score integer param if argument transforms it (or is a derived local),
+                                # not when a scalar loop-invariant parameter like `delta` is passed verbatim.
+                                if not (isinstance(arg, IdentExpr) and arg.name == pname):
+                                    int_scores[pname] += 8
+                                else:
+                                    int_scores[pname] += 1
+                            elif pname in struct_scores:
+                                struct_scores[pname] += 8
+                if ct is not None and ct.kind == "builtin" and ct.name in ("len", "cap") and e.args:
+                    if isinstance(e.args[0], IdentExpr) and e.args[0].name in arr_scores:
+                        arr_scores[e.args[0].name] += 6
+                for a in e.args:
+                    _scan_expr(a)
+            elif isinstance(e, Block):
+                for st in e.stmts:
+                    _scan_stmt(st)
+                _scan_expr(e.tail_expr)
+            elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                _scan_expr(e.body)
+            elif isinstance(e, IfExpr):
+                for ci in e.cond_inits:
+                    _scan_expr(ci.init)
+                for pn in int_scores:
+                    if _expr_mentions(e.cond, pn):
+                        int_scores[pn] += 2
+                _scan_expr(e.cond)
+                _scan_expr(e.then_block)
+                _scan_expr(e.else_branch)
+            elif isinstance(e, ChainedCmpExpr):
+                for opnd in e.operands:
+                    _scan_expr(opnd)
+            elif isinstance(e, TernaryExpr):
+                _scan_expr(e.cond)
+                _scan_expr(e.then_expr)
+                _scan_expr(e.else_expr)
+            elif isinstance(e, MatchExpr):
+                if isinstance(e.scrutinee, IdentExpr) and e.scrutinee.name in struct_scores:
+                    struct_scores[e.scrutinee.name] += 6
+                _scan_expr(e.scrutinee)
+                for arm in e.arms:
+                    _scan_expr(arm.body)
+            elif isinstance(e, ParallelExpr):
+                _scan_expr(e.left)
+                _scan_expr(e.right)
+                _scan_expr(e.shared)
+            elif isinstance(e, ParReduceExpr):
+                for pn in int_scores:
+                    if _expr_mentions(e.end, pn) or _expr_mentions(e.start, pn):
+                        int_scores[pn] += 8
+                for ap in arr_scores:
+                    if _expr_mentions(e.end, ap):
+                        arr_scores[ap] += 6
+                _scan_expr(e.body)
+            elif isinstance(e, BinExpr):
+                _scan_expr(e.left)
+                _scan_expr(e.right)
+            elif isinstance(e, UnaryExpr):
+                _scan_expr(e.operand)
+            elif isinstance(e, ClosureExpr):
+                _scan_expr(e.body)
+            elif isinstance(e, StructLitExpr):
+                for _, fe in e.fields:
+                    _scan_expr(fe)
+            elif isinstance(e, TryExpr):
+                _scan_expr(e.expr)
+
+        def _scan_stmt(st: Stmt) -> None:
+            if isinstance(st, LetStmt):
+                _scan_expr(st.init)
+            elif isinstance(st, AssignStmt):
+                _scan_expr(st.value)
+            elif isinstance(st, WhileStmt):
+                for ci in st.cond_inits:
+                    _scan_expr(ci.init)
+                for pn in int_scores:
+                    if _expr_mentions(st.cond, pn):
+                        int_scores[pn] += 5
+                _scan_expr(st.body)
+            elif isinstance(st, (ForStmt, ParForStmt)):
+                for pn in int_scores:
+                    if _expr_mentions(st.end, pn) or _expr_mentions(st.start, pn):
+                        int_scores[pn] += 8
+                for ap in arr_scores:
+                    if _expr_mentions(st.end, ap):
+                        arr_scores[ap] += 6
+                _scan_expr(st.body)
+            elif isinstance(st, ReturnStmt):
+                _scan_expr(st.value)
+            elif isinstance(st, ExprStmt):
+                _scan_expr(st.expr)
+
+        _scan_expr(fdef.body)
+
+        best_name: Optional[str] = None
+        best_idx: Optional[int] = None
+        best_kind = "none"
+        best_score = 0
+
+        for idx, p in enumerate(finfo.params):
+            sc = 0
+            kind = "none"
+            if p.name in int_scores:
+                sc = int_scores[p.name]
+                kind = "int"
+            elif p.name in arr_scores:
+                sc = arr_scores[p.name]
+                kind = "vararray"
+            elif p.name in struct_scores:
+                sc = struct_scores[p.name]
+                kind = "structural"
+            if sc > best_score:
+                best_score = sc
+                best_name = p.name
+                best_idx = idx
+                best_kind = kind
+
+        if best_name is not None:
+            return best_name, best_idx, best_kind
+
+        # Fallback if function has VarArray or structural param without explicit match/len
+        for idx, p in enumerate(finfo.params):
+            if p.name in arr_scores:
+                return p.name, idx, "vararray"
+        for idx, p in enumerate(finfo.params):
+            if p.name in struct_scores:
+                return p.name, idx, "structural"
+
+        return None, None, "none"
+
+    def _collect_call_site_sizes(self) -> None:
+        """Scan all non-self calls to gather known literal argument bounds for `budget` checks."""
+        for caller_name, fdef in self.fn_defs.items():
+            # Simple local literal bindings per function
+            const_env: Dict[str, int] = {}
+
+            def _lit_size(e: Expr) -> Optional[int]:
+                if isinstance(e, LitExpr) and e.kind == "int" and isinstance(e.value, int):
+                    return max(0, e.value)
+                if isinstance(e, IdentExpr) and e.name in const_env:
+                    return const_env[e.name]
+                if isinstance(e, VarArrayNewExpr) and isinstance(e.cap, LitExpr) and isinstance(e.cap.value, int):
+                    return max(0, e.cap.value)
+                if isinstance(e, VarArrayLitExpr):
+                    return len(e.elems)
+                if isinstance(e, CallExpr):
+                    ct = self.tc.call_targets.get(id(e))
+                    if ct is not None and ct.kind == "ctor":
+                        sub_szs = [_lit_size(a) for a in e.args]
+                        if all(s is not None for s in sub_szs):
+                            return 1 + sum(s for s in sub_szs if s is not None)
+                return None
+
+            def _scan_e(e: Optional[Expr]) -> None:
+                if e is None:
+                    return
+                if isinstance(e, CallExpr):
+                    ct = self.tc.call_targets.get(id(e))
+                    if ct is not None and ct.kind == "fn" and ct.name != caller_name and ct.name in self.fn_size_params:
+                        _, p_idx, _ = self.fn_size_params[ct.name]
+                        if p_idx is not None and p_idx < len(e.args):
+                            sz = _lit_size(e.args[p_idx])
+                            if sz is not None:
+                                prev = self.call_const_max.get(ct.name)
+                                self.call_const_max[ct.name] = sz if prev is None else max(prev, sz)
+                    for a in e.args:
+                        _scan_e(a)
+                elif isinstance(e, Block):
+                    for st in e.stmts:
+                        _scan_s(st)
+                    _scan_e(e.tail_expr)
+                elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                    _scan_e(e.body)
+                elif isinstance(e, IfExpr):
+                    for ci in e.cond_inits:
+                        _scan_e(ci.init)
+                    _scan_e(e.cond)
+                    _scan_e(e.then_block)
+                    _scan_e(e.else_branch)
+                elif isinstance(e, ChainedCmpExpr):
+                    for opnd in e.operands:
+                        _scan_e(opnd)
+                elif isinstance(e, TernaryExpr):
+                    _scan_e(e.cond)
+                    _scan_e(e.then_expr)
+                    _scan_e(e.else_expr)
+                elif isinstance(e, MatchExpr):
+                    _scan_e(e.scrutinee)
+                    for arm in e.arms:
+                        _scan_e(arm.body)
+                elif isinstance(e, ParallelExpr):
+                    _scan_e(e.left)
+                    _scan_e(e.right)
+                    _scan_e(e.shared)
+                elif isinstance(e, ParReduceExpr):
+                    _scan_e(e.start)
+                    _scan_e(e.end)
+                    _scan_e(e.body)
+                elif isinstance(e, ClosureExpr):
+                    _scan_e(e.body)
+                elif isinstance(e, BinExpr):
+                    _scan_e(e.left)
+                    _scan_e(e.right)
+                elif isinstance(e, UnaryExpr):
+                    _scan_e(e.operand)
+
+            def _scan_s(st: Stmt) -> None:
+                if isinstance(st, LetStmt):
+                    _scan_e(st.init)
+                    if isinstance(st.bind, IdentBind):
+                        sz = _lit_size(st.init)
+                        if sz is not None:
+                            const_env[st.bind.name] = sz
+                elif isinstance(st, AssignStmt):
+                    _scan_e(st.value)
+                    if isinstance(st.target, IdentExpr) and st.target.name in const_env:
+                        const_env.pop(st.target.name, None)
+                elif isinstance(st, WhileStmt):
+                    _scan_e(st.cond)
+                    _scan_e(st.body)
+                elif isinstance(st, (ForStmt, ParForStmt)):
+                    _scan_e(st.start)
+                    _scan_e(st.end)
+                    _scan_e(st.body)
+                elif isinstance(st, ReturnStmt):
+                    _scan_e(st.value)
+                elif isinstance(st, ExprStmt):
+                    _scan_e(st.expr)
+
+            _scan_e(fdef.body)
+
+    # ------------------------------------------------------------------
+    # Symbolic Function Body Walk
+    # ------------------------------------------------------------------
+
+    def _analyze_and_solve_fn(self, fdef: FnDef) -> FnAaraCertificate:
+        finfo = self.tc.fns[fdef.name]
+        param_names = {p.name for p in finfo.params}
+        degree, _, budget_bytes = _parse_aara_attrs(fdef, param_names)
+        size_param, size_param_idx, size_param_kind = self.fn_size_params[fdef.name]
+
+        walker = _FnBodyWalker(
+            verifier=self,
+            fdef=fdef,
+            size_param=size_param,
+            size_param_idx=size_param_idx,
+            size_param_kind=size_param_kind,
+            degree=degree,
+            budget_bytes=budget_bytes,
+        )
+        data = walker.analyze()
+
+        # Record net return bytes if function returns a region-allocated value
+        ret_ty = finfo.return_type
+        if is_scalar(ret_ty) or is_simd_type(ret_ty) or isinstance(ret_ty, OpaqueTy):
+            self.fn_return_net_bytes[fdef.name] = _SymPoly.zero()
+        else:
+            # Conservative max net over non-recursive return paths
+            max_net = data.trace.net_vecs[0]
+            for nv in data.trace.net_vecs[1:]:
+                if nv.dominates(max_net):
+                    max_net = nv
+            self.fn_return_net_bytes[fdef.name] = max_net
+
+        return self._build_and_solve_lp(fdef, data)
+
+    # ------------------------------------------------------------------
+    # LP Construction, Simplex Solving & Certificate Verification
+    # ------------------------------------------------------------------
+
+    def _build_and_solve_lp(
+        self, fdef: FnDef, data: _FnAnalysisData
+    ) -> FnAaraCertificate:
+        deg = data.degree
+        bnames = basis_names_for_degree(deg)
+        num_cols = len(bnames)
+
+        # Target n for objective minimization and budget evaluation
+        if data.size_param is None:
+            n_eval = 0
+        else:
+            n_eval = self.call_const_max.get(fdef.name, _DEFAULT_N_REF)
+            if n_eval < 1:
+                n_eval = 1
+
+        c_vec = eval_basis_at(deg, n_eval)
+        if (
+            data.budget_bytes is None
+            and not data.rec_calls
+            and all(h.is_const() for h in data.trace.hwm_reqs)
+            and any(not _fits_i64(v) for v in c_vec)
+        ):
+            # Constant-stack function (Phi(n) = q_0 independent of n): keep objective
+            # weights within signed 64-bit int64_t even if callers pass INT64_MAX.
+            n_eval = _DEFAULT_N_REF
+            c_vec = eval_basis_at(deg, n_eval)
+
+        A_rows: List[List[int]] = []
+        b_rhs: List[int] = []
+        exceeded_deg_needed: Optional[int] = None
+
+        def add_row(row: List[int], rhs: int) -> None:
+            A_rows.append(row)
+            b_rhs.append(rhs)
+
+        def add_poly_dominance(demand: _SymPoly) -> None:
+            """Emit LP rows guaranteeing `Phi(n) >= demand(n)` for ALL `n >= 0`."""
+            nonlocal exceeded_deg_needed
+            # 1. Constant term c_0 -> q_0 >= c_0
+            c0 = demand.binom[0] if len(demand.binom) > 0 else 0
+            if c0 > 0:
+                row = [0] * num_cols
+                row[0] = 1
+                add_row(row, c0)
+
+            # 2. Linear term c_1 * n -> q_1 >= c_1
+            c1 = demand.binom[1] if len(demand.binom) > 1 else 0
+            if c1 > 0:
+                if deg == 0:
+                    exceeded_deg_needed = max(exceeded_deg_needed or 0, 1)
+                    add_row([0] * num_cols, c1)  # Impossible in deg 0 -> Farkas!
+                else:
+                    row = [0] * num_cols
+                    row[1] = 1
+                    add_row(row, c1)
+
+            # 3. Log term c_H * H(n) -> q_1 + q_H >= c_H (since H(n) <= n for all n >= 0)
+            if demand.c_H > 0:
+                if deg == 0:
+                    exceeded_deg_needed = max(exceeded_deg_needed or 0, 1)
+                    add_row([0] * num_cols, demand.c_H)
+                else:
+                    row = [0] * num_cols
+                    row[1] = 1
+                    row[2] = 1
+                    add_row(row, demand.c_H)
+
+            # 4. Log-linear term c_B * B(n) -> q_B + p_2 >= c_B (since B(n) <= C(n,2))
+            if demand.c_B > 0:
+                if deg == 0:
+                    exceeded_deg_needed = max(exceeded_deg_needed or 0, 1)
+                    add_row([0] * num_cols, demand.c_B)
+                else:
+                    row = [0] * num_cols
+                    row[3] = 1
+                    if deg >= 2:
+                        row[4] = 1
+                    add_row(row, demand.c_B)
+
+            # 5. Higher binomial terms C(n, k) for k >= 2
+            for k in range(2, len(demand.binom)):
+                ck = demand.binom[k]
+                if ck <= 0:
+                    continue
+                if deg == 0 or k > deg:
+                    exceeded_deg_needed = max(exceeded_deg_needed or 0, k)
+                    # Missing degree-k basis column -> impossible row 0 >= ck -> Farkas witness!
+                    add_row([0] * num_cols, ck)
+                else:
+                    row = [0] * num_cols
+                    row[2 + k] = 1
+                    add_row(row, ck)
+
+        # Check early static defects (negative VarArray capacity or non-linear symbolic poly)
+        if data.negative_vararray_cap_span is not None:
+            add_row([0] * num_cols, 1)
+        if data.invalid_poly_span is not None:
+            add_row([0] * num_cols, 1)
+
+        # Check unbounded while loop defect
+        if data.unbounded_loop_span is not None:
+            step_c = data.unbounded_loop_cost.const_val()
+            if step_c is None or step_c <= 0:
+                step_c = _FRAME_CALL_BYTES
+            add_row([0] * num_cols, step_c)
+
+        # Add direct HWM demand inequalities from trace monoid
+        for hwm_req in data.trace.hwm_reqs:
+            add_poly_dominance(hwm_req)
+
+        # Handle recursive call constraints
+        if data.rec_calls:
+            if not data.has_base_case:
+                # Infinite recursion without base case
+                add_row([0] * num_cols, _FRAME_CALL_BYTES)
+            elif data.size_param is None or data.size_param_idx is None:
+                # Recursion with no inferred size parameter
+                add_row([0] * num_cols, _FRAME_CALL_BYTES)
+            else:
+                self._emit_recursion_constraints(
+                    data, deg, num_cols, add_row, add_poly_dominance
+                )
+
+        # If budget K is specified, add Phi(n_eval) <= K  <=>  -c^T x >= -K
+        if data.budget_bytes is not None:
+            add_row([-v for v in c_vec], -data.budget_bytes)
+
+        # Ensure at least one constraint if empty (pure scalar function -> 0 bytes)
+        if not A_rows:
+            row0 = [0] * num_cols
+            row0[0] = 1
+            add_row(row0, 0)
+
+        # Solve exact rational LP
+        res = solve_lp_exact_q(A_rows, b_rhs, c_vec)
+
+        if res.status == "INFEASIBLE":
+            assert res.y_q is not None and res.farkas_y_int is not None
+            if not check_farkas_int(A_rows, b_rhs, res.farkas_y_int):
+                raise RuntimeError("Internal error: synthesized Farkas witness failed check")
+
+            span = (
+                data.unbounded_loop_span
+                or data.negative_vararray_cap_span
+                or data.invalid_poly_span
+                or (data.rec_calls[0].span if data.rec_calls else None)
+                or fdef.span
+            )
+            reason, fix_hint = self._explain_infeasible(
+                fdef, data, res.farkas_y_int, exceeded_deg_needed
+            )
+            farkas_note = (
+                f"certified Farkas infeasibility witness y = {res.farkas_y_int} "
+                "(y >= 0, y^T A <= 0, y^T b > 0)"
+            )
+            full_hint = f"{fix_hint} | {farkas_note}" if fix_hint else farkas_note
+            raise ZcError.single(
+                code="E5001",
+                message=reason,
+                span=span,
+                hint=full_hint,
+            )
+
+        if res.status == "UNBOUNDED":
+            assert res.x_q is not None and res.d_q is not None
+            assert res.Dp is not None and res.x_int is not None
+            assert res.Dd is not None and res.d_int is not None
+            if not check_unbounded_ray_int(
+                A_rows, b_rhs, c_vec, res.Dp, res.x_int, res.Dd, res.d_int
+            ):
+                raise RuntimeError("Internal error: synthesized unbounded ray failed check")
+            raise ZcError.single(
+                code="E5002",
+                message=f"AARA LP for function `{fdef.name}` is unbounded (recession ray d = {res.d_int})",
+                span=fdef.span,
+            )
+
+        # OPTIMAL
+        assert res.x_q is not None and res.y_q is not None
+        assert res.Dp is not None and res.x_int is not None
+        assert res.Dd is not None and res.y_int is not None
+        if not check_dual_opt_int(
+            A_rows, b_rhs, c_vec, res.Dp, res.x_int, res.Dd, res.y_int
+        ):
+            raise RuntimeError("Internal error: synthesized dual optimality cert failed check")
+
+        # Check int64_t overflow for ZcAaraPoly and ZcAaraLp
+        if not _fits_i64(res.Dp):
+            raise ZcError.single(
+                code="E5003",
+                message=f"AARA potential denominator D={res.Dp} in `{fdef.name}` overflows signed 64-bit integer",
+                span=fdef.span,
+            )
+        for v in res.x_int:
+            if not _fits_i64(v):
+                raise ZcError.single(
+                    code="E5003",
+                    message=f"AARA potential numerator {v} in `{fdef.name}` overflows signed 64-bit integer",
+                    span=fdef.span,
+                )
+
+        fit_err = check_c11_lp_i64_fit(
+            A_rows, b_rhs, c_vec, res.Dp, res.x_int, res.Dd, res.y_int
+        )
+        if fit_err is not None:
+            raise ZcError.single(
+                code="E5003",
+                message=f"AARA certificate for `{fdef.name}` cannot fit C11 int64_t: {fit_err}",
+                span=fdef.span,
+            )
+
+        coeffs_q = {name: val for name, val in zip(bnames, res.x_q)}
+        coeffs_int = {name: val for name, val in zip(bnames, res.x_int)}
+        hwm_eval_q = eval_phi_q(res.x_q, deg, n_eval)
+        hwm_bytes_const = ceil_fraction(hwm_eval_q)
+        hwm_expr_desc = self._format_potential_desc(
+            bnames, res.x_q, data.size_param or "n"
+        )
+
+        lp_matrix_int: Optional[Dict[str, Any]] = None
+        if len(A_rows) <= ZC_AARA_MAX_ROWS and num_cols <= ZC_AARA_MAX_COLS:
+            lp_matrix_int = {
+                "rows": len(A_rows),
+                "cols": num_cols,
+                "A": A_rows,
+                "b": b_rhs,
+                "c": c_vec,
+                "Dp": res.Dp,
+                "x": res.x_int,
+                "Dd": res.Dd,
+                "y": res.y_int,
+            }
+
+        return FnAaraCertificate(
+            fn_name=fdef.name,
+            size_param=data.size_param,
+            degree=deg,
+            coeffs_q=coeffs_q,
+            denom=res.Dp,
+            coeffs_int=coeffs_int,
+            hwm_bytes_const=hwm_bytes_const,
+            hwm_expr_desc=hwm_expr_desc,
+            budget_bytes=data.budget_bytes,
+            lp_status="OPTIMAL",
+            dual_verified=True,
+            aara_lp_rows=len(A_rows),
+            aara_lp_cols=num_cols,
+            lp_matrix_int=lp_matrix_int,
+        )
+
+    def _emit_recursion_constraints(
+        self,
+        data: _FnAnalysisData,
+        deg: int,
+        num_cols: int,
+        add_row: Any,
+        add_poly_dominance: Any,
+    ) -> None:
+        assert data.size_param_idx is not None
+        p_idx = data.size_param_idx
+
+        # Group/inspect all recursive call records
+        halving_calls: List[_RecCallRecord] = []
+        linear_dec_calls: List[_RecCallRecord] = []
+        structural_calls: List[_RecCallRecord] = []
+        bad_calls: List[_RecCallRecord] = []
+
+        for rc in data.rec_calls:
+            if p_idx >= len(rc.arg_rels):
+                bad_calls.append(rc)
+                continue
+            rel = rc.arg_rels[p_idx]
+            if rel.kind in ("n_half_floor", "n_half_ceil"):
+                halving_calls.append(rc)
+            elif rel.kind == "n_minus_const" and rel.val >= 1:
+                linear_dec_calls.append(rc)
+            elif rel.kind == "subterm" and rel.root_param == data.size_param:
+                structural_calls.append(rc)
+            else:
+                bad_calls.append(rc)
+
+        # Any non-decreasing or unknown recursive call -> immediate infeasibility row
+        for rc in bad_calls:
+            rel = rc.arg_rels[p_idx] if p_idx < len(rc.arg_rels) else _IntRelation("unknown")
+            step_cost = _FRAME_CALL_BYTES + (rc.frame_overhead.const_val() or 0)
+            if rel.kind == "n_plus_const" and rel.val >= 1 and deg >= 1:
+                # Phi(0) - Phi(c) >= step_cost -> all coefficients <= 0, RHS > 0 -> Farkas!
+                b0 = eval_basis_at(deg, 0)
+                bc = eval_basis_at(deg, rel.val)
+                add_row([b0[j] - bc[j] for j in range(num_cols)], step_cost)
+            else:
+                # f(n) -> f(n) or unprovable decrease -> Phi(n) - Phi(n) >= step_cost -> Farkas!
+                add_row([0] * num_cols, step_cost)
+
+        # Structural or linear decreasing recursion
+        if linear_dec_calls or structural_calls:
+            calls = linear_dec_calls + structural_calls
+            if len(calls) == 1:
+                rc = calls[0]
+                # Phi(n) - Phi(n - 1) >= frame_overhead + local_net
+                frame_c = rc.frame_overhead.const_val()
+                if frame_c is None:
+                    # Non-constant overhead in recursive step
+                    frame_c = 0
+                step_const = _FRAME_CALL_BYTES + frame_c
+                if deg == 0:
+                    add_row([0] * num_cols, step_const)
+                else:
+                    # Linear potential q_1 pays for constant step per level
+                    row = [0] * num_cols
+                    row[1] = 1
+                    add_row(row, step_const)
+                    # Any n-dependent overhead in the recursive step shifts up by 1 degree
+                    shifted = _SymPoly(
+                        (0,) + rc.frame_overhead.binom[1:],
+                        0,
+                        0,
+                    )
+                    if not shifted.is_zero():
+                        add_poly_dominance(shifted)
+            else:
+                # Multiple recursive subcalls (e.g. Tree::Node(l, r, v) -> f(l); f(r))
+                # Phi(1 + l + r) - Phi(l) - Phi(r) >= step_cost
+                # Enforce at (l, r) = (0, 0) [n=1] and balanced splits (1,1),(3,3),(7,7)
+                step_const = _FRAME_CALL_BYTES
+                for rc in calls:
+                    fc = rc.frame_overhead.const_val() or 0
+                    step_const += fc
+                if deg == 0:
+                    add_row([0] * num_cols, step_const)
+                else:
+                    # At (l=0, r=n-1): Phi(n) - Phi(n-1) - Phi(0) = -q_0 + q_1 + ... >= step_const
+                    row_unbal = [0] * num_cols
+                    row_unbal[0] = -1
+                    row_unbal[1] = 1
+                    add_row(row_unbal, step_const)
+                    # At balanced (l, r) = (m, m) for m in (1, 3, 7):
+                    for m_sz in (1, 3, 7):
+                        bn = eval_basis_at(deg, 1 + 2 * m_sz)
+                        bm = eval_basis_at(deg, m_sz)
+                        add_row(
+                            [bn[j] - 2 * bm[j] for j in range(num_cols)],
+                            step_const,
+                        )
+
+        # Divide-and-conquer halving recursion (n -> floor(n/2) / ceil(n/2))
+        if halving_calls:
+            # Determine frame cost per recursion level and any net split cost
+            level_frame = _FRAME_CALL_BYTES
+            for rc in halving_calls:
+                fc = rc.frame_overhead.const_val()
+                if fc is not None:
+                    level_frame = max(level_frame, _FRAME_CALL_BYTES + fc)
+            # Check if return type is non-scalar (net allocation across split)
+            ret_net = self.fn_return_net_bytes.get(data.fn_name, _SymPoly.zero())
+            net_per_elem = 0
+            if len(ret_net.binom) > 1 and ret_net.binom[1] > 0:
+                net_per_elem = ret_net.binom[1]
+
+            if deg == 0:
+                add_row([0] * num_cols, level_frame)
+            elif len(halving_calls) >= 2 and net_per_elem > 0:
+                # 2-branch divide-and-conquer with linear/merge net allocation:
+                # Use exact {1, n, H(n), B(n)} identity B(n) - B(floor(n/2)) - B(ceil(n/2)) = n - 1
+                row_elem = [0] * num_cols
+                row_elem[1] = 1
+                add_row(row_elem, net_per_elem)
+                for n_k in (2, 4, 8, 16):
+                    bn = eval_basis_at(deg, n_k)
+                    bh = eval_basis_at(deg, n_k // 2)
+                    add_row(
+                        [bn[j] - 2 * bh[j] for j in range(num_cols)],
+                        level_frame + net_per_elem * (n_k - 1),
+                    )
+            else:
+                # Scoped / net-zero halving recursion (e.g. dc_weighted_sum or binary search):
+                # Phi(n) - Phi(ceil(n/2)) >= level_frame -> H(n) pays O(log n)!
+                # Step n=1 -> 0: q_1 + q_H >= level_frame (rules out B(n) paying for n=1)
+                row_1 = [0] * num_cols
+                row_1[1] = 1
+                row_1[2] = 1
+                add_row(row_1, level_frame)
+                for n_k in (2, 4, 8, 16):
+                    bn = eval_basis_at(deg, n_k)
+                    bh = eval_basis_at(deg, n_k // 2)
+                    add_row(
+                        [bn[j] - bh[j] for j in range(num_cols)],
+                        level_frame,
+                    )
+
+    def _explain_infeasible(
+        self,
+        fdef: FnDef,
+        data: _FnAnalysisData,
+        farkas_y: List[int],
+        exceeded_deg_needed: Optional[int] = None,
+    ) -> Tuple[str, str]:
+        if data.unbounded_loop_reason is not None:
+            fix = data.unbounded_loop_fix or (
+                "Fix: clamp the loop bound with '0..min(count, MAX_CAP)' "
+                "or add a guard 'if count <= MAX_CAP { ... }'"
+            )
+            return (
+                f"AARA verification failed in `{fdef.name}`: {data.unbounded_loop_reason}; "
+                f"Farkas witness y={farkas_y}",
+                fix,
+            )
+        if data.negative_vararray_cap_span is not None:
+            cap_label = (
+                f"`{data.negative_vararray_cap_expr}` "
+                if data.negative_vararray_cap_expr
+                else ""
+            )
+            return (
+                f"AARA verification failed in `{fdef.name}`: VarArray capacity {cap_label}may be negative; "
+                f"Farkas witness y={farkas_y}",
+                "Fix: ensure the VarArray capacity is a non-negative constant or guarded non-negative bound",
+            )
+        if data.invalid_poly_span is not None:
+            cap_expr = data.invalid_poly_expr or "count"
+            kind_label = data.invalid_poly_kind or "dynamic allocation"
+            return (
+                f"AARA verification failed in `{fdef.name}`: {kind_label} capacity `{cap_expr}` "
+                "depends on runtime/unbounded value with no static upper cap; "
+                f"Farkas witness y={farkas_y}",
+                f"Fix: clamp the bound with 'min({cap_expr}, MAX_CAP)' or add a guard 'if {cap_expr} <= MAX_CAP {{ ... }}'",
+            )
+        if data.rec_calls:
+            if not data.has_base_case:
+                return (
+                    f"AARA verification failed in `{fdef.name}`: recursive function lacks a terminating base case; "
+                    f"Farkas witness y={farkas_y}",
+                    "Fix: add a non-recursive base case (e.g. 'if n <= 0 { return ... }') before the recursive call",
+                )
+            p_idx = data.size_param_idx
+            for rc in data.rec_calls:
+                if p_idx is None or p_idx >= len(rc.arg_rels):
+                    return (
+                        f"AARA verification failed in `{fdef.name}`: recursion without decreasing size parameter; "
+                        f"Farkas witness y={farkas_y}",
+                        "Fix: pass a strictly decreasing integer/structural size parameter or annotate #[aara(n = <param>)]",
+                    )
+                rel = rc.arg_rels[p_idx]
+                if rel.kind not in (
+                    "n_minus_const",
+                    "n_half_floor",
+                    "n_half_ceil",
+                    "subterm",
+                ):
+                    sp = data.size_param or "n"
+                    return (
+                        f"AARA verification failed in `{fdef.name}`: non-decreasing self-recursion on `{sp}` "
+                        f"(relation={rel.kind}); Farkas witness y={farkas_y}",
+                        f"Fix: pass a strictly smaller argument on recursive calls (e.g. '{sp} - 1' or '{sp} / 2')",
+                    )
+        if data.budget_bytes is not None:
+            return (
+                f"AARA stack budget {data.budget_bytes} B in `{fdef.name}` is strictly below LP minimum; "
+                f"Farkas witness y={farkas_y}",
+                "Fix: increase #[aara(budget = ...)] or move temporary allocations into a nested 'region { ... }' block",
+            )
+        if exceeded_deg_needed is not None:
+            return (
+                f"AARA degree-{data.degree} LP infeasible for `{fdef.name}`: "
+                f"required potential degree {exceeded_deg_needed} exceeds #[aara(deg = {data.degree})]; "
+                f"Farkas witness y={farkas_y}",
+                f"Fix: raise #[aara(deg = {exceeded_deg_needed})] or cap allocations inside 'region {{ ... }}' with 'min(..., MAX_CAP)'",
+            )
+        return (
+            f"AARA degree-{data.degree} LP infeasible for `{fdef.name}`; "
+            f"Farkas witness y={farkas_y}",
+            "Fix: cap loop bounds with '0..min(count, MAX_CAP)', add a guard 'if count <= MAX_CAP { ... }', or scope temporaries in 'region { ... }'",
+        )
+
+    @staticmethod
+    def _format_potential_desc(
+        bnames: List[str], coeffs: List[Fraction], var_name: str
+    ) -> str:
+        terms: List[str] = []
+        for bname, c in zip(bnames, coeffs):
+            if c == 0:
+                continue
+            c_str = str(c) if c.denominator == 1 else f"({c.numerator}/{c.denominator})"
+            if bname == "1":
+                terms.append(c_str)
+            elif bname == "n":
+                terms.append(f"{var_name}" if c == 1 else f"{c_str}*{var_name}")
+            elif bname == "H":
+                terms.append(f"H({var_name})" if c == 1 else f"{c_str}*H({var_name})")
+            elif bname == "B":
+                terms.append(f"B({var_name})" if c == 1 else f"{c_str}*B({var_name})")
+            else:
+                k = bname[1:]
+                terms.append(
+                    f"C({var_name},{k})" if c == 1 else f"{c_str}*C({var_name},{k})"
+                )
+        return " + ".join(terms) if terms else "0"
+
+
+# ============================================================================
+# 8. AST Body Walker (Trace Extraction, While-Variant & Recursion Analysis)
+# ============================================================================
+
+
+class _FnBodyWalker:
+    """Walks a function body to extract symbolic stack traces, loop bounds, and recursive calls."""
+
+    def __init__(
+        self,
+        *,
+        verifier: _AaraVerifier,
+        fdef: FnDef,
+        size_param: Optional[str],
+        size_param_idx: Optional[int],
+        size_param_kind: str,
+        degree: int,
+        budget_bytes: Optional[int],
+    ) -> None:
+        self.v = verifier
+        self.tc = verifier.tc
+        self.fdef = fdef
+        self.size_param = size_param
+        self.size_param_idx = size_param_idx
+        self.size_param_kind = size_param_kind
+        self.degree = degree
+        self.budget_bytes = budget_bytes
+
+        self.int_rels: Dict[str, _IntRelation] = {}
+        self.nonneg_vars: Set[str] = set()
+        self.arr_caps: Dict[str, _SymPoly] = {}
+        self.struct_sizes: Dict[str, _SymPoly] = {}
+        self.vm_arrs: Set[str] = set()
+        self.subterm_of: Dict[str, str] = {}
+        self.rec_calls: List[_RecCallRecord] = []
+        self.has_base_case: bool = False
+        self.unbounded_loop_span: Optional[SourceSpan] = None
+        self.unbounded_loop_cost: _SymPoly = _SymPoly.zero()
+        self.unbounded_loop_reason: Optional[str] = None
+        self.unbounded_loop_expr: Optional[str] = None
+        self.unbounded_loop_fix: Optional[str] = None
+        self.negative_vararray_cap_span: Optional[SourceSpan] = None
+        self.negative_vararray_cap_expr: Optional[str] = None
+        self.invalid_poly_span: Optional[SourceSpan] = None
+        self.invalid_poly_expr: Optional[str] = None
+        self.invalid_poly_kind: Optional[str] = None
+        self._in_halving_guard: bool = False
+        self._in_base_guard: bool = False
+        self._live_net: _SymPoly = _SymPoly.zero()
+
+        finfo = self.tc.fns.get(fdef.name)
+        if finfo is not None:
+            for p in finfo.params:
+                if is_unsigned_int_type(p.ty):
+                    self.nonneg_vars.add(p.name)
+
+        if size_param is not None:
+            if size_param_kind == "int":
+                self.int_rels[size_param] = _IntRelation(
+                    "param_n", poly=_SymPoly.var_n(1)
+                )
+            elif size_param_kind == "vararray":
+                self.arr_caps[size_param] = _SymPoly.var_n(1)
+            elif size_param_kind == "structural":
+                self.struct_sizes[size_param] = _SymPoly.var_n(1)
+
+    def analyze(self) -> _FnAnalysisData:
+        trace, always_ret = self._walk_block(self.fdef.body, is_region=False)
+        if not self.rec_calls:
+            self.has_base_case = True
+        elif not always_ret and not self._block_has_rec_call(self.fdef.body):
+            self.has_base_case = True
+        return _FnAnalysisData(
+            fn_name=self.fdef.name,
+            size_param=self.size_param,
+            size_param_idx=self.size_param_idx,
+            size_param_kind=self.size_param_kind,
+            degree=self.degree,
+            budget_bytes=self.budget_bytes,
+            trace=trace,
+            rec_calls=self.rec_calls,
+            has_base_case=self.has_base_case,
+            unbounded_loop_span=self.unbounded_loop_span,
+            unbounded_loop_cost=self.unbounded_loop_cost,
+            unbounded_loop_reason=self.unbounded_loop_reason,
+            negative_vararray_cap_span=self.negative_vararray_cap_span,
+            invalid_poly_span=self.invalid_poly_span,
+            unbounded_loop_expr=self.unbounded_loop_expr,
+            unbounded_loop_fix=self.unbounded_loop_fix,
+            invalid_poly_expr=self.invalid_poly_expr,
+            invalid_poly_kind=self.invalid_poly_kind,
+            negative_vararray_cap_expr=self.negative_vararray_cap_expr,
+        )
+
+    def _block_has_rec_call(self, expr: Optional[Expr]) -> bool:
+        if expr is None:
+            return False
+        if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind == "fn" and ct.name == self.fdef.name:
+                return True
+            return any(self._block_has_rec_call(a) for a in expr.args)
+        if isinstance(expr, Block):
+            return any(self._stmt_has_rec_call(s) for s in expr.stmts) or self._block_has_rec_call(expr.tail_expr)
+        if isinstance(expr, (RegionExpr, RawBlockExpr)):
+            return self._block_has_rec_call(expr.body)
+        if isinstance(expr, IfExpr):
+            return (
+                any(self._block_has_rec_call(ci.init) for ci in expr.cond_inits)
+                or self._block_has_rec_call(expr.cond)
+                or self._block_has_rec_call(expr.then_block)
+                or self._block_has_rec_call(expr.else_branch)
+            )
+        if isinstance(expr, ChainedCmpExpr):
+            return any(self._block_has_rec_call(opnd) for opnd in expr.operands)
+        if isinstance(expr, TernaryExpr):
+            return (
+                self._block_has_rec_call(expr.cond)
+                or self._block_has_rec_call(expr.then_expr)
+                or self._block_has_rec_call(expr.else_expr)
+            )
+        if isinstance(expr, MatchExpr):
+            return any(self._block_has_rec_call(a.body) for a in expr.arms)
+        if isinstance(expr, ParallelExpr):
+            return (
+                self._block_has_rec_call(expr.left)
+                or self._block_has_rec_call(expr.right)
+                or self._block_has_rec_call(expr.shared)
+            )
+        if isinstance(expr, ParReduceExpr):
+            return (
+                self._block_has_rec_call(expr.start)
+                or self._block_has_rec_call(expr.end)
+                or self._block_has_rec_call(expr.body)
+            )
+        if isinstance(expr, BinExpr):
+            return self._block_has_rec_call(expr.left) or self._block_has_rec_call(expr.right)
+        if isinstance(expr, UnaryExpr):
+            return self._block_has_rec_call(expr.operand)
+        return False
+
+    def _stmt_has_rec_call(self, st: Stmt) -> bool:
+        if isinstance(st, LetStmt):
+            return self._block_has_rec_call(st.init)
+        if isinstance(st, AssignStmt):
+            return self._block_has_rec_call(st.value)
+        if isinstance(st, WhileStmt):
+            return (
+                any(self._block_has_rec_call(ci.init) for ci in st.cond_inits)
+                or self._block_has_rec_call(st.cond)
+                or self._block_has_rec_call(st.body)
+            )
+        if isinstance(st, (ForStmt, ParForStmt)):
+            return self._block_has_rec_call(st.body)
+        if isinstance(st, ReturnStmt):
+            return self._block_has_rec_call(st.value)
+        if isinstance(st, ExprStmt):
+            return self._block_has_rec_call(st.expr)
+        return False
+
+    def _eval_int_rel(self, expr: Expr) -> _IntRelation:
+        if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
+            return _IntRelation("const", val=expr.value, poly=_SymPoly.const(expr.value))
+        if isinstance(expr, IdentExpr):
+            if expr.name in self.int_rels:
+                return self.int_rels[expr.name]
+            if expr.name in self.subterm_of:
+                return _IntRelation("subterm", root_param=self.subterm_of[expr.name])
+            cinfo = self.tc.consts.get(expr.name)
+            if cinfo is not None and cinfo.const_int is not None:
+                return _IntRelation("const", val=cinfo.const_int, poly=_SymPoly.const(cinfo.const_int))
+            return _IntRelation("unknown")
+        if isinstance(expr, FieldExpr) and expr.field == "len":
+            recv = expr.target
+            recv_ty = self.tc.type_of(recv)
+            if isinstance(recv_ty, FixedArrayTy):
+                return _IntRelation("const", val=recv_ty.size, poly=_SymPoly.const(recv_ty.size))
+            if isinstance(recv, IdentExpr) and recv.name in self.arr_caps:
+                p = self.arr_caps[recv.name]
+                if p == _SymPoly.var_n(1):
+                    return _IntRelation("param_n", poly=p)
+                return _IntRelation("poly", poly=p)
+        if isinstance(expr, CastExpr):
+            return self._eval_int_rel(expr.expr)
+        if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind == "builtin" and ct.name == "min" and len(expr.args) == 2:
+                rl = self._eval_int_rel(expr.args[0])
+                rr = self._eval_int_rel(expr.args[1])
+                if rl.kind == "const" and rr.kind == "const":
+                    mval = min(rl.val, rr.val)
+                    return _IntRelation("const", val=mval, poly=_SymPoly.const(mval))
+                pl = self._try_rel_to_nonneg_sympoly(rl)
+                pr = self._try_rel_to_nonneg_sympoly(rr)
+                if pl is not None and pr is not None:
+                    cl = pl.const_val()
+                    cr = pr.const_val()
+                    if cl is not None and cr is not None:
+                        return _IntRelation("upper_bound", poly=_SymPoly.const(min(cl, cr)))
+                    if cl is not None:
+                        return _IntRelation("upper_bound", poly=pl)
+                    if cr is not None:
+                        return _IntRelation("upper_bound", poly=pr)
+                    return _IntRelation("upper_bound", poly=pl)
+                known = pl if pl is not None else pr
+                if known is not None:
+                    return _IntRelation("upper_bound", poly=known)
+            if ct is not None and ct.kind == "builtin" and ct.name in ("len", "cap") and expr.args:
+                arg0 = expr.args[0]
+                arg0_ty = self.tc.type_of(arg0)
+                if isinstance(arg0_ty, FixedArrayTy):
+                    return _IntRelation("const", val=arg0_ty.size, poly=_SymPoly.const(arg0_ty.size))
+                if isinstance(arg0, IdentExpr) and arg0.name in self.arr_caps:
+                    p = self.arr_caps[arg0.name]
+                    if p == _SymPoly.var_n(1):
+                        return _IntRelation("param_n", poly=p)
+                    return _IntRelation("poly", poly=p)
+            if ct is not None and ct.kind == "method" and ct.name in ("len", "cap"):
+                if isinstance(expr.callee, FieldExpr):
+                    recv = expr.callee.target
+                    recv_ty = self.tc.type_of(recv)
+                    if isinstance(recv_ty, FixedArrayTy):
+                        return _IntRelation("const", val=recv_ty.size, poly=_SymPoly.const(recv_ty.size))
+                    if isinstance(recv, IdentExpr) and recv.name in self.arr_caps:
+                        p = self.arr_caps[recv.name]
+                        if p == _SymPoly.var_n(1):
+                            return _IntRelation("param_n", poly=p)
+                        return _IntRelation("poly", poly=p)
+        if isinstance(expr, UnaryExpr) and expr.op == "-":
+            r = self._eval_int_rel(expr.operand)
+            if r.kind == "const":
+                return _IntRelation("const", val=-r.val, poly=_SymPoly.const(-r.val))
+            return _IntRelation("unknown")
+        if (
+            isinstance(expr, IfExpr)
+            and not expr.then_block.stmts
+            and expr.then_block.tail_expr is not None
+            and expr.else_branch is not None
+            and (not isinstance(expr.else_branch, Block) or not expr.else_branch.stmts)
+        ):
+            else_e: Optional[Expr] = (
+                expr.else_branch.tail_expr
+                if isinstance(expr.else_branch, Block)
+                else expr.else_branch
+            )
+            if else_e is not None:
+                rt = self._eval_int_rel(expr.then_block.tail_expr)
+                re = self._eval_int_rel(else_e)
+                pt = self._rel_to_nonneg_sympoly(rt, expr.then_block.tail_expr.span)
+                pe = self._rel_to_nonneg_sympoly(re, else_e.span)
+                if pt is not None and pe is not None:
+                    return _IntRelation("poly", poly=pt.upper_bound(pe))
+                # Sound `min(L, R)` bound: `if L < R { L } else { R }` <= L and <= R
+                if isinstance(expr.cond, BinExpr):
+                    def _same_simple(a: Expr, b: Expr) -> bool:
+                        if isinstance(a, IdentExpr) and isinstance(b, IdentExpr):
+                            return a.name == b.name
+                        if (
+                            isinstance(a, CallExpr)
+                            and isinstance(b, CallExpr)
+                            and isinstance(a.callee, FieldExpr)
+                            and isinstance(b.callee, FieldExpr)
+                            and a.callee.field == b.callee.field
+                            and not a.args
+                            and not b.args
+                        ):
+                            return _same_simple(a.callee.target, b.callee.target)
+                        return False
+
+                    is_min = (
+                        expr.cond.op in ("<", "<=")
+                        and _same_simple(expr.cond.left, expr.then_block.tail_expr)
+                        and _same_simple(expr.cond.right, else_e)
+                    ) or (
+                        expr.cond.op in (">", ">=")
+                        and _same_simple(expr.cond.right, expr.then_block.tail_expr)
+                        and _same_simple(expr.cond.left, else_e)
+                    )
+                    if is_min:
+                        known = pt if pt is not None else pe
+                        if known is not None:
+                            return _IntRelation("upper_bound", poly=known)
+            return _IntRelation("unknown")
+        if isinstance(expr, BinExpr):
+            rl = self._eval_int_rel(expr.left)
+            rr = self._eval_int_rel(expr.right)
+            if rl.kind == "const" and rr.kind == "const":
+                if expr.op == "+":
+                    v = rl.val + rr.val
+                    return _IntRelation("const", val=v, poly=_SymPoly.const(v))
+                if expr.op == "-":
+                    v = rl.val - rr.val
+                    return _IntRelation("const", val=v, poly=_SymPoly.const(v))
+                if expr.op == "*":
+                    v = rl.val * rr.val
+                    return _IntRelation("const", val=v, poly=_SymPoly.const(v))
+                if expr.op == "/" and rr.val != 0:
+                    v = rl.val // rr.val
+                    return _IntRelation("const", val=v, poly=_SymPoly.const(v))
+            if expr.op == "+":
+                if rl.kind == "param_n" and rr.kind == "const":
+                    if rr.val == 0:
+                        return rl
+                    if rr.val > 0:
+                        return _IntRelation("n_plus_const", val=rr.val)
+                    return _IntRelation("n_minus_const", val=-rr.val)
+                if rr.kind == "param_n" and rl.kind == "const":
+                    if rl.val == 0:
+                        return rr
+                    if rl.val > 0:
+                        return _IntRelation("n_plus_const", val=rl.val)
+                    return _IntRelation("n_minus_const", val=-rl.val)
+                if rl.poly is not None and rr.poly is not None:
+                    if (rl.kind != "const" or rl.val >= 0) and (rr.kind != "const" or rr.val >= 0):
+                        if rl.kind == "upper_bound" or rr.kind == "upper_bound":
+                            return _IntRelation("upper_bound", poly=rl.poly + rr.poly)
+                        return _IntRelation("poly", poly=rl.poly + rr.poly)
+            if expr.op == "-":
+                if rl.kind == "param_n" and rr.kind == "const":
+                    if rr.val == 0:
+                        return rl
+                    if rr.val > 0:
+                        return _IntRelation("n_minus_const", val=rr.val)
+                    return _IntRelation("n_plus_const", val=-rr.val)
+                if rl.kind == "param_n" and rr.kind == "n_half_floor":
+                    return _IntRelation("n_half_ceil")
+                if rl.kind == "n_minus_const" and rr.kind == "const" and rr.val >= 0:
+                    return _IntRelation("n_minus_const", val=rl.val + rr.val)
+                if rl.kind == "upper_bound" and rl.poly is not None and rr.kind == "const" and rr.val >= 0:
+                    c_u = rl.poly.const_val()
+                    if c_u is not None:
+                        return _IntRelation("upper_bound", poly=_SymPoly.const(max(0, c_u - rr.val)))
+                    return rl
+            if expr.op == "*":
+                if rl.poly is not None and rr.poly is not None:
+                    l_nonneg_poly = rl.poly.binom[0] >= 0 if rl.poly.is_const() else True
+                    r_nonneg_poly = rr.poly.binom[0] >= 0 if rr.poly.is_const() else True
+                    if l_nonneg_poly and r_nonneg_poly:
+                        if rl.kind == "upper_bound" or rr.kind == "upper_bound":
+                            # Multiplying an upper bound is sound iff at least one factor is proven >= 0:
+                            # a >= 0 and b <= U_b (U_b >= 0) => a * b <= U_a * U_b even if b < 0.
+                            if self._is_expr_nonneg(expr.left, rl) or self._is_expr_nonneg(expr.right, rr):
+                                return _IntRelation("upper_bound", poly=rl.poly.mul_poly(rr.poly))
+                        else:
+                            return _IntRelation("poly", poly=rl.poly.mul_poly(rr.poly))
+            if expr.op == "/" and rr.kind == "const" and rr.val >= 2:
+                if rl.kind == "param_n":
+                    return _IntRelation("n_half_floor")
+                if rl.kind == "n_minus_const" and rl.val >= 0:
+                    return _IntRelation("n_half_floor")
+            if expr.op == ">>" and rr.kind == "const" and rr.val >= 1:
+                if rl.kind == "param_n":
+                    return _IntRelation("n_half_floor")
+        return _IntRelation("unknown")
+
+    def _is_expr_nonneg(
+        self, expr: Expr, rel: Optional[_IntRelation] = None
+    ) -> bool:
+        """Return True iff `expr` is statically guaranteed to evaluate to >= 0."""
+        ty = self.tc.type_of(expr)
+        if is_unsigned_int_type(ty):
+            return True
+        r = rel if rel is not None else self._eval_int_rel(expr)
+        if r.kind == "const" and r.val >= 0:
+            return True
+        if isinstance(expr, IdentExpr) and expr.name in self.nonneg_vars:
+            return True
+        if isinstance(expr, CastExpr):
+            if is_unsigned_int_type(self.tc.type_of(expr.expr)):
+                return True
+            return self._is_expr_nonneg(expr.expr)
+        if isinstance(expr, FieldExpr) and expr.field == "len":
+            return True
+        if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind in ("builtin", "method") and ct.name in ("len", "cap"):
+                return True
+            if ct is not None and ct.kind == "builtin" and ct.name == "min" and len(expr.args) == 2:
+                return self._is_expr_nonneg(expr.args[0]) and self._is_expr_nonneg(expr.args[1])
+        if isinstance(expr, BinExpr) and expr.op in ("+", "*"):
+            return self._is_expr_nonneg(expr.left) and self._is_expr_nonneg(expr.right)
+        return False
+
+    def _try_rel_to_nonneg_sympoly(self, rel: _IntRelation) -> Optional[_SymPoly]:
+        if rel.kind == "const":
+            if rel.val < 0:
+                return None
+            return _SymPoly.const(rel.val)
+        if rel.kind in ("param_n", "n_minus_const", "n_half_floor", "n_half_ceil"):
+            return _SymPoly.var_n(1)
+        if rel.kind == "n_plus_const":
+            return _SymPoly.const(rel.val) + _SymPoly.var_n(1)
+        if rel.kind in ("poly", "upper_bound") and rel.poly is not None:
+            return rel.poly
+        return None
+
+    def _extract_upper_bounds(
+        self, cond: Expr, *, negate: bool = False
+    ) -> List[Tuple[str, _IntRelation]]:
+        """Extract sound static upper bounds on variables from branch conditions like `count <= MAX_CAP`."""
+        out: List[Tuple[str, _IntRelation]] = []
+
+        def _ub_rel(rhs: Expr, strict: bool) -> Optional[_IntRelation]:
+            rr = self._eval_int_rel(rhs)
+            sp = self._try_rel_to_nonneg_sympoly(rr)
+            if sp is None:
+                return None
+            cval = sp.const_val()
+            if cval is not None:
+                v = max(0, cval - 1) if strict else cval
+                return _IntRelation("upper_bound", poly=_SymPoly.const(v))
+            return _IntRelation("upper_bound", poly=sp)
+
+        def _check_cmp(left: Expr, op: str, right: Expr) -> None:
+            if not negate:
+                if op in ("<=", "<") and isinstance(left, IdentExpr):
+                    ub = _ub_rel(right, strict=(op == "<"))
+                    if ub is not None:
+                        out.append((left.name, ub))
+                elif op in (">=", ">") and isinstance(right, IdentExpr):
+                    ub = _ub_rel(left, strict=(op == ">"))
+                    if ub is not None:
+                        out.append((right.name, ub))
+                elif op == "==":
+                    if isinstance(left, IdentExpr):
+                        ub = _ub_rel(right, strict=False)
+                        if ub is not None:
+                            out.append((left.name, ub))
+                    if isinstance(right, IdentExpr):
+                        ub = _ub_rel(left, strict=False)
+                        if ub is not None:
+                            out.append((right.name, ub))
+            else:
+                if op in (">", ">=") and isinstance(left, IdentExpr):
+                    ub = _ub_rel(right, strict=(op == ">="))
+                    if ub is not None:
+                        out.append((left.name, ub))
+                elif op in ("<", "<=") and isinstance(right, IdentExpr):
+                    ub = _ub_rel(left, strict=(op == "<="))
+                    if ub is not None:
+                        out.append((right.name, ub))
+
+        if isinstance(cond, UnaryExpr) and cond.op in ("!", "not"):
+            return self._extract_upper_bounds(cond.operand, negate=not negate)
+        if isinstance(cond, BinExpr):
+            if not negate and cond.op in ("&&", "and"):
+                out.extend(self._extract_upper_bounds(cond.left, negate=False))
+                out.extend(self._extract_upper_bounds(cond.right, negate=False))
+                return out
+            if negate and cond.op in ("||", "or"):
+                out.extend(self._extract_upper_bounds(cond.left, negate=True))
+                out.extend(self._extract_upper_bounds(cond.right, negate=True))
+                return out
+            _check_cmp(cond.left, cond.op, cond.right)
+        elif isinstance(cond, ChainedCmpExpr) and not negate:
+            for idx_op, op in enumerate(cond.ops):
+                _check_cmp(cond.operands[idx_op], op, cond.operands[idx_op + 1])
+        return out
+
+    def _extract_nonneg_vars(
+        self, cond: Expr, *, negate: bool = False
+    ) -> Set[str]:
+        """Extract variables statically proven `>= 0` under `cond` (or `not cond` if `negate`)."""
+        out: Set[str] = set()
+
+        def _rhs_is_nonneg_lb(e: Expr, strict: bool) -> bool:
+            r = self._eval_int_rel(e)
+            if r.kind == "const":
+                return r.val >= (-1 if strict else 0)
+            return self._is_expr_nonneg(e, r)
+
+        def _check_cmp(left: Expr, op: str, right: Expr) -> None:
+            if not negate:
+                if op in (">=", ">") and isinstance(left, IdentExpr) and _rhs_is_nonneg_lb(right, op == ">"):
+                    out.add(left.name)
+                elif op in ("<=", "<") and isinstance(right, IdentExpr) and _rhs_is_nonneg_lb(left, op == "<"):
+                    out.add(right.name)
+                elif op == "==":
+                    if isinstance(left, IdentExpr) and _rhs_is_nonneg_lb(right, False):
+                        out.add(left.name)
+                    if isinstance(right, IdentExpr) and _rhs_is_nonneg_lb(left, False):
+                        out.add(right.name)
+            else:
+                if op in ("<", "<=") and isinstance(left, IdentExpr) and _rhs_is_nonneg_lb(right, op == "<="):
+                    out.add(left.name)
+                elif op in (">", ">=") and isinstance(right, IdentExpr) and _rhs_is_nonneg_lb(left, op == ">="):
+                    out.add(right.name)
+
+        if isinstance(cond, UnaryExpr) and cond.op in ("!", "not"):
+            return self._extract_nonneg_vars(cond.operand, negate=not negate)
+        if isinstance(cond, BinExpr):
+            if not negate and cond.op in ("&&", "and"):
+                out |= self._extract_nonneg_vars(cond.left, negate=False)
+                out |= self._extract_nonneg_vars(cond.right, negate=False)
+                return out
+            if negate and cond.op in ("||", "or"):
+                out |= self._extract_nonneg_vars(cond.left, negate=True)
+                out |= self._extract_nonneg_vars(cond.right, negate=True)
+                return out
+            _check_cmp(cond.left, cond.op, cond.right)
+        elif isinstance(cond, ChainedCmpExpr) and not negate:
+            for idx_op, op in enumerate(cond.ops):
+                _check_cmp(cond.operands[idx_op], op, cond.operands[idx_op + 1])
+        return out
+
+    def _apply_upper_bounds(self, cond: Expr, *, negate: bool = False) -> None:
+        for vname, ub_rel in self._extract_upper_bounds(cond, negate=negate):
+            cur = self.int_rels.get(vname)
+            if cur is None or cur.kind == "unknown":
+                self.int_rels[vname] = ub_rel
+            elif (
+                cur.kind == "upper_bound"
+                and cur.poly is not None
+                and ub_rel.poly is not None
+            ):
+                c_cur = cur.poly.const_val()
+                c_new = ub_rel.poly.const_val()
+                if c_cur is not None and c_new is not None and c_new < c_cur:
+                    self.int_rels[vname] = ub_rel
+        for vname in self._extract_nonneg_vars(cond, negate=negate):
+            self.nonneg_vars.add(vname)
+
+    def _rel_to_nonneg_sympoly(self, rel: _IntRelation, span: SourceSpan) -> Optional[_SymPoly]:
+        if rel.kind == "const":
+            if rel.val < 0:
+                if self.negative_vararray_cap_span is None:
+                    self.negative_vararray_cap_span = span
+                return None
+            return _SymPoly.const(rel.val)
+        if rel.kind == "param_n":
+            return _SymPoly.var_n(1)
+        if rel.kind == "n_minus_const":
+            return _SymPoly.var_n(1)
+        if rel.kind == "n_plus_const":
+            return _SymPoly.const(rel.val) + _SymPoly.var_n(1)
+        if rel.kind in ("n_half_floor", "n_half_ceil"):
+            return _SymPoly.var_n(1)
+        if rel.kind in ("poly", "upper_bound") and rel.poly is not None:
+            return rel.poly
+        return None
+
+    def _cond_guards_gt_one(self, cond: Expr) -> bool:
+        """True if `cond` is a base-case check like `n <= 1` or `n <= 0` or `n < 2`."""
+        if self.size_param is None or not isinstance(cond, BinExpr):
+            return False
+        if isinstance(cond.left, IdentExpr) and cond.left.name == self.size_param:
+            r = self._eval_int_rel(cond.right)
+            if r.kind == "const":
+                if cond.op == "<=" and r.val >= 0:
+                    return True
+                if cond.op == "<" and r.val >= 1:
+                    return True
+                if cond.op == "==" and r.val >= 0:
+                    return True
+        return False
+
+    def _block_always_returns(self, b: Block) -> bool:
+        for st in b.stmts:
+            if isinstance(st, ReturnStmt):
+                return True
+            if isinstance(st, ExprStmt) and self._expr_always_returns(st.expr):
+                return True
+        if b.tail_expr is not None:
+            return self._expr_always_returns(b.tail_expr)
+        return False
+
+    def _expr_always_returns(self, e: Expr) -> bool:
+        if isinstance(e, Block):
+            return self._block_always_returns(e)
+        if isinstance(e, (RegionExpr, RawBlockExpr)):
+            return self._block_always_returns(e.body)
+        if isinstance(e, IfExpr) and e.else_branch is not None:
+            tb = self._block_always_returns(e.then_block)
+            eb = (
+                self._block_always_returns(e.else_branch)
+                if isinstance(e.else_branch, Block)
+                else self._expr_always_returns(e.else_branch)
+            )
+            return tb and eb
+        if isinstance(e, MatchExpr):
+            return all(self._expr_always_returns(a.body) for a in e.arms)
+        return False
+
+    def _invalidate_vars(self, names: Set[str]) -> None:
+        for mv in names:
+            self.int_rels.pop(mv, None)
+            self.nonneg_vars.discard(mv)
+            self.arr_caps.pop(mv, None)
+            self.struct_sizes.pop(mv, None)
+
+    def _collect_mutated_outer_vars(
+        self, node: Union[Block, Expr, Stmt], *, local_decls: Optional[Set[str]] = None
+    ) -> Set[str]:
+        """Collect all variable names assigned inside `node` that are not locally shadowed there."""
+        mutated: Set[str] = set()
+
+        def _bind_names(bind: LetBind) -> Set[str]:
+            if isinstance(bind, IdentBind):
+                return {bind.name}
+            if isinstance(bind, TupleBind):
+                res: Set[str] = set()
+                for el in bind.elems:
+                    res |= _bind_names(el)
+                return res
+            return set()
+
+        def _pat_names(pat: Pattern) -> Set[str]:
+            if isinstance(pat, VarPat):
+                return {pat.name} if id(pat) not in self.tc.varpat_ctors else set()
+            if isinstance(pat, CtorPat):
+                res: Set[str] = set()
+                for a in pat.args:
+                    res |= _pat_names(a)
+                return res
+            if isinstance(pat, TuplePat):
+                res = set()
+                for el in pat.elems:
+                    res |= _pat_names(el)
+                return res
+            return set()
+
+        def _scan_b(b: Block, decls: Set[str]) -> None:
+            bdecls = set(decls)
+            for st in b.stmts:
+                _scan_s(st, bdecls)
+            if b.tail_expr is not None:
+                _scan_e(b.tail_expr, bdecls)
+
+        def _scan_s(st: Stmt, decls: Set[str]) -> None:
+            if isinstance(st, LetStmt):
+                _scan_e(st.init, decls)
+                decls |= _bind_names(st.bind)
+            elif isinstance(st, AssignStmt):
+                _scan_e(st.target, decls)
+                _scan_e(st.value, decls)
+                if isinstance(st.target, IdentExpr) and st.target.name not in decls:
+                    mutated.add(st.target.name)
+            elif isinstance(st, (ForStmt, ParForStmt)):
+                _scan_e(st.start, decls)
+                _scan_e(st.end, decls)
+                _scan_b(st.body, decls | {st.var})
+            elif isinstance(st, WhileStmt):
+                wdecls = set(decls)
+                for ci in st.cond_inits:
+                    _scan_e(ci.init, wdecls)
+                    if ci.is_decl:
+                        wdecls.add(ci.name)
+                    elif ci.name not in wdecls:
+                        mutated.add(ci.name)
+                _scan_e(st.cond, wdecls)
+                _scan_b(st.body, wdecls)
+            elif isinstance(st, ReturnStmt):
+                if st.value is not None:
+                    _scan_e(st.value, decls)
+            elif isinstance(st, ExprStmt):
+                _scan_e(st.expr, decls)
+
+        def _scan_e(e: Expr, decls: Set[str]) -> None:
+            if isinstance(e, Block):
+                _scan_b(e, decls)
+            elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                _scan_b(e.body, decls)
+            elif isinstance(e, IfExpr):
+                idecls = set(decls)
+                for ci in e.cond_inits:
+                    _scan_e(ci.init, idecls)
+                    if ci.is_decl:
+                        idecls.add(ci.name)
+                    elif ci.name not in idecls:
+                        mutated.add(ci.name)
+                _scan_e(e.cond, idecls)
+                _scan_b(e.then_block, idecls)
+                if isinstance(e.else_branch, Block):
+                    _scan_b(e.else_branch, decls)
+                elif e.else_branch is not None:
+                    _scan_e(e.else_branch, decls)
+            elif isinstance(e, MatchExpr):
+                _scan_e(e.scrutinee, decls)
+                for a in e.arms:
+                    _scan_e(a.body, decls | _pat_names(a.pattern))
+            elif isinstance(e, ParallelExpr):
+                _scan_e(e.shared, decls)
+                _scan_e(e.left, decls)
+                _scan_e(e.right, decls)
+            elif isinstance(e, ParReduceExpr):
+                _scan_e(e.start, decls)
+                _scan_e(e.end, decls)
+                _scan_b(e.body, decls | {e.var})
+            elif isinstance(e, BinExpr):
+                _scan_e(e.left, decls)
+                _scan_e(e.right, decls)
+            elif isinstance(e, UnaryExpr):
+                _scan_e(e.operand, decls)
+            elif isinstance(e, TernaryExpr):
+                _scan_e(e.cond, decls)
+                _scan_e(e.then_expr, decls)
+                _scan_e(e.else_expr, decls)
+            elif isinstance(e, ChainedCmpExpr):
+                for opnd in e.operands:
+                    _scan_e(opnd, decls)
+            elif isinstance(e, CallExpr):
+                _scan_e(e.callee, decls)
+                for a in e.args:
+                    _scan_e(a, decls)
+            elif isinstance(e, IndexExpr):
+                _scan_e(e.target, decls)
+                _scan_e(e.index, decls)
+            elif isinstance(e, SubSliceExpr):
+                _scan_e(e.target, decls)
+                _scan_e(e.start, decls)
+                _scan_e(e.end, decls)
+            elif isinstance(e, (FieldExpr, TupleIndexExpr)):
+                _scan_e(e.target, decls)
+            elif isinstance(e, CastExpr):
+                _scan_e(e.expr, decls)
+            elif isinstance(e, TryExpr):
+                _scan_e(e.expr, decls)
+            elif isinstance(e, StructLitExpr):
+                for _, fe in e.fields:
+                    _scan_e(fe, decls)
+            elif isinstance(e, (TupleExpr, ArrayLitExpr, VarArrayLitExpr)):
+                for el in e.elems:
+                    _scan_e(el, decls)
+            elif isinstance(e, ArrayRepeatExpr):
+                _scan_e(e.value, decls)
+            elif isinstance(e, VarArrayNewExpr):
+                _scan_e(e.cap, decls)
+            elif isinstance(e, ChanNewExpr):
+                if e.producers is not None:
+                    _scan_e(e.producers, decls)
+                _scan_e(e.cap, decls)
+
+        init_decls = set(local_decls) if local_decls is not None else set()
+        if isinstance(node, Block):
+            _scan_b(node, init_decls)
+        elif isinstance(node, Stmt):
+            _scan_s(node, init_decls)
+        else:
+            _scan_e(node, init_decls)
+        return mutated
+
+    def _walk_block(
+        self, block: Block, *, is_region: bool
+    ) -> Tuple[_SymTrace, bool]:
+        saved_int = dict(self.int_rels)
+        saved_nonneg = set(self.nonneg_vars)
+        saved_arr = dict(self.arr_caps)
+        saved_struct = dict(self.struct_sizes)
+        saved_sub = dict(self.subterm_of)
+        saved_guard = self._in_halving_guard
+        saved_live = self._live_net
+
+        acc = _SymTrace.empty()
+        always_ret = False
+
+        for st in block.stmts:
+            rec_before = len(self.rec_calls)
+            st_trace, st_ret = self._walk_stmt(st)
+            acc = acc.seq(st_trace)
+            # Update live net for subsequent statements in same block
+            max_st_net = st_trace.net_vecs[0]
+            for nv in st_trace.net_vecs[1:]:
+                if nv.dominates(max_st_net):
+                    max_st_net = nv
+            self._live_net = self._live_net + max_st_net
+            # If recursive calls happened in this statement and net was produced after them, charge it
+            if len(self.rec_calls) > rec_before and not max_st_net.is_zero():
+                for idx_rc in range(rec_before, len(self.rec_calls)):
+                    rc = self.rec_calls[idx_rc]
+                    if rc.frame_overhead == saved_live:
+                        self.rec_calls[idx_rc] = _RecCallRecord(
+                            callee=rc.callee,
+                            arg_rels=rc.arg_rels,
+                            frame_overhead=rc.frame_overhead + max_st_net,
+                            local_net_before=rc.local_net_before,
+                            is_in_halving_guard=rc.is_in_halving_guard,
+                            span=rc.span,
+                        )
+            if st_ret:
+                always_ret = True
+                break
+
+        if not always_ret and block.tail_expr is not None:
+            rec_before = len(self.rec_calls)
+            t_tail, tail_ret = self._walk_expr(block.tail_expr)
+            acc = acc.seq(t_tail)
+            always_ret = tail_ret
+            if len(self.rec_calls) > rec_before:
+                max_tail_net = t_tail.net_vecs[0]
+                for nv in t_tail.net_vecs[1:]:
+                    if nv.dominates(max_tail_net):
+                        max_tail_net = nv
+                if not max_tail_net.is_zero():
+                    for idx_rc in range(rec_before, len(self.rec_calls)):
+                        rc = self.rec_calls[idx_rc]
+                        if rc.frame_overhead.is_zero():
+                            self.rec_calls[idx_rc] = _RecCallRecord(
+                                callee=rc.callee,
+                                arg_rels=rc.arg_rels,
+                                frame_overhead=rc.frame_overhead + max_tail_net,
+                                local_net_before=rc.local_net_before,
+                                is_in_halving_guard=rc.is_in_halving_guard,
+                                span=rc.span,
+                            )
+
+        mutated_outer = self._collect_mutated_outer_vars(block)
+        self.int_rels = saved_int
+        self.nonneg_vars = saved_nonneg
+        self.arr_caps = saved_arr
+        self.struct_sizes = saved_struct
+        self.subterm_of = saved_sub
+        self._in_halving_guard = saved_guard
+        self._live_net = saved_live
+        if not always_ret and mutated_outer:
+            self._invalidate_vars(mutated_outer)
+
+        if is_region:
+            return _SymTrace.scoped(
+                _SymPoly.const(_REGION_FRAME_BYTES), acc, reclaim_body_net=True
+            ), always_ret
+        return acc, always_ret
+
+    def _walk_stmt(self, stmt: Stmt) -> Tuple[_SymTrace, bool]:
+        if isinstance(stmt, LetStmt):
+            t_init, ret = self._walk_expr(stmt.init)
+            if isinstance(stmt.bind, IdentBind):
+                name = stmt.bind.name
+                # Check VM storage hint
+                for a in stmt.attrs:
+                    if a.name == "storage" and a.args and a.args[0].value == "vm":
+                        self.vm_arrs.add(name)
+                if isinstance(stmt.init, VarArrayNewExpr):
+                    rel = self._eval_int_rel(stmt.init.cap)
+                    sp = self._rel_to_nonneg_sympoly(rel, stmt.init.span)
+                    if sp is not None:
+                        self.arr_caps[name] = sp
+                elif isinstance(stmt.init, VarArrayLitExpr):
+                    self.arr_caps[name] = _SymPoly.const(len(stmt.init.elems))
+                else:
+                    rel = self._eval_int_rel(stmt.init)
+                    self.int_rels[name] = rel
+                    if self._is_expr_nonneg(stmt.init, rel):
+                        self.nonneg_vars.add(name)
+                    else:
+                        self.nonneg_vars.discard(name)
+                    ssz = self._eval_struct_size(stmt.init)
+                    if ssz is not None:
+                        self.struct_sizes[name] = ssz
+                    if isinstance(stmt.init, IdentExpr) and stmt.init.name in self.subterm_of:
+                        self.subterm_of[name] = self.subterm_of[stmt.init.name]
+            return t_init, ret
+
+        if isinstance(stmt, AssignStmt):
+            t_val, ret = self._walk_expr(stmt.value)
+            if isinstance(stmt.target, IdentExpr):
+                self._invalidate_vars({stmt.target.name})
+            return t_val, ret
+
+        if isinstance(stmt, ReturnStmt):
+            if stmt.value is not None:
+                t_val, _ = self._walk_expr(stmt.value)
+                return t_val, True
+            return _SymTrace.empty(), True
+
+        if isinstance(stmt, ExprStmt):
+            # Detect early-return guard `if n <= 1 { return ...; };` or `if count <= MAX_CAP { ... }`
+            if isinstance(stmt.expr, IfExpr) and stmt.expr.else_branch is None:
+                t_init = _SymTrace.empty()
+                cond_init_mut: Set[str] = set()
+                cond_init_decls: Set[str] = set()
+                for ci in stmt.expr.cond_inits:
+                    ti, _ = self._walk_expr(ci.init)
+                    t_init = t_init.seq(ti)
+                    if ci.is_decl:
+                        cond_init_decls.add(ci.name)
+                    else:
+                        cond_init_mut.add(ci.name)
+                if cond_init_mut:
+                    self._invalidate_vars(cond_init_mut)
+                t_cond, _ = self._walk_expr(stmt.expr.cond)
+                t_cond = t_init.seq(t_cond)
+                saved_int_if = dict(self.int_rels)
+                saved_nonneg_if = set(self.nonneg_vars)
+                self._apply_upper_bounds(stmt.expr.cond, negate=False)
+                t_then, then_ret = self._walk_block(stmt.expr.then_block, is_region=False)
+                self.int_rels = saved_int_if
+                self.nonneg_vars = saved_nonneg_if
+                if then_ret:
+                    if self._cond_guards_gt_one(stmt.expr.cond):
+                        self._in_halving_guard = True
+                    if not self._block_has_rec_call(stmt.expr.then_block):
+                        self.has_base_case = True
+                    self._apply_upper_bounds(stmt.expr.cond, negate=True)
+                else:
+                    mut_then = self._collect_mutated_outer_vars(
+                        stmt.expr.then_block, local_decls=cond_init_decls
+                    )
+                    if mut_then:
+                        self._invalidate_vars(mut_then)
+                return t_cond.seq(t_then.branch(_SymTrace.empty())), False
+            return self._walk_expr(stmt.expr)
+
+        if isinstance(stmt, (ForStmt, ParForStmt)):
+            return self._walk_for(stmt), False
+
+        if isinstance(stmt, WhileStmt):
+            return self._walk_while(stmt), False
+
+        return _SymTrace.empty(), False
+
+    def _walk_for(self, stmt: Union[ForStmt, ParForStmt, ParReduceExpr]) -> _SymTrace:
+        t_start, _ = self._walk_expr(stmt.start)
+        t_end, _ = self._walk_expr(stmt.end)
+        r_start = self._eval_int_rel(stmt.start)
+        r_end = self._eval_int_rel(stmt.end)
+
+        # Determine iteration count symbolically
+        iters: Optional[_SymPoly] = None
+        start_unbounded_low = False
+        start_is_nonneg = (
+            (r_start.kind == "const" and r_start.val >= 0)
+            or self._is_expr_nonneg(stmt.start, r_start)
+        )
+        if r_start.kind == "const" and r_end.kind == "const":
+            cnt = max(0, r_end.val - r_start.val)
+            iters = _SymPoly.const(cnt)
+        elif r_start.kind == "const":
+            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
+            if sp_end is not None:
+                if r_start.val >= 0:
+                    c_end = sp_end.const_val()
+                    if c_end is not None:
+                        iters = _SymPoly.const(max(0, c_end - r_start.val))
+                    else:
+                        iters = sp_end
+                else:
+                    iters = sp_end + _SymPoly.const(-r_start.val)
+        elif start_is_nonneg:
+            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
+            if sp_end is not None:
+                iters = sp_end
+        else:
+            if self._try_rel_to_nonneg_sympoly(r_end) is not None:
+                start_unbounded_low = True
+
+        saved_int = dict(self.int_rels)
+        saved_nonneg = set(self.nonneg_vars)
+        # Invalidate outer vars mutated inside loop body before walking body
+        mut_body = self._collect_mutated_outer_vars(stmt.body, local_decls={stmt.var})
+        if mut_body:
+            self._invalidate_vars(mut_body)
+        # Inside `for i in start..end`, `i` is bounded by `iters` (or `n`) and >= 0 if `start >= 0`
+        if iters is not None and not iters.is_const():
+            self.int_rels[stmt.var] = _IntRelation("poly", poly=iters)
+        else:
+            self.int_rels[stmt.var] = _IntRelation("unknown")
+        if start_is_nonneg:
+            self.nonneg_vars.add(stmt.var)
+        else:
+            self.nonneg_vars.discard(stmt.var)
+
+        t_body, _ = self._walk_block(stmt.body, is_region=False)
+        self.int_rels = saved_int
+        self.nonneg_vars = saved_nonneg
+        if mut_body:
+            self._invalidate_vars(mut_body)
+
+        if iters is None:
+            has_nonzero_net = any(not nv.is_zero() for nv in t_body.net_vecs)
+            if has_nonzero_net and self.unbounded_loop_span is None:
+                start_str = _format_expr_short(stmt.start)
+                end_str = _format_expr_short(stmt.end)
+                self.unbounded_loop_span = stmt.span
+                if start_unbounded_low:
+                    self.unbounded_loop_expr = start_str
+                    self.unbounded_loop_reason = (
+                        f"loop start `{start_str}` in `for {stmt.var} in {start_str}..{end_str}` "
+                        "has no static lower bound >= 0"
+                    )
+                    self.unbounded_loop_fix = (
+                        f"Fix: add a lower-bound guard 'if {start_str} >= 0 {{ ... }}' "
+                        f"or start from '0..{end_str}'"
+                    )
+                else:
+                    self.unbounded_loop_expr = end_str
+                    self.unbounded_loop_reason = (
+                        f"loop bound `{end_str}` in `for {stmt.var} in {start_str}..{end_str}` "
+                        "depends on runtime/unbounded value with no static upper cap"
+                    )
+                    self.unbounded_loop_fix = (
+                        f"Fix: clamp the bound with '{start_str}..min({end_str}, MAX_CAP)' "
+                        f"or add a guard 'if {end_str} <= MAX_CAP {{ ... }}'"
+                    )
+                step_cost = _SymPoly.const(_FRAME_CALL_BYTES)
+                for nv in t_body.net_vecs:
+                    if not nv.is_zero() and nv.dominates(step_cost):
+                        step_cost = nv
+                self.unbounded_loop_cost = step_cost
+            loop_trace = t_body
+        else:
+            c_iters = iters.const_val()
+            if c_iters is not None:
+                if c_iters == 0:
+                    loop_trace = _SymTrace.empty()
+                else:
+                    hwms: List[_SymPoly] = []
+                    nets: List[_SymPoly] = []
+                    for h in t_body.hwm_reqs:
+                        for n_vec in t_body.net_vecs:
+                            hwms.append(n_vec.scale(c_iters - 1) + h)
+                    for n_vec in t_body.net_vecs:
+                        nets.append(n_vec.scale(c_iters))
+                    loop_trace = _SymTrace(_dedup_polys(hwms), _dedup_polys(nets))
+            else:
+                # Symbolic iteration count `iters` (e.g. `0..n`)
+                # Check if `t_body` depends on loop var `i` (triangular loop sum_{i=0}^{n-1} ...)
+                hwms = []
+                nets = []
+                for h in t_body.hwm_reqs:
+                    hwms.append(h)
+                for n_vec in t_body.net_vecs:
+                    if n_vec.is_zero():
+                        continue
+                    # Sum over i in 0..iters: if n_vec depends on n, multiply conservatively by iters
+                    # or if constant c, sum is c * iters; if linear in i (c * n), triangular sum is c * C(n, 2)
+                    if n_vec.max_binom_deg() >= 1 and iters == _SymPoly.var_n(1):
+                        # Triangular/higher sum over 0..n: sum_{i=0}^{n-1} P(i) <= sum_0_to_n_minus_1
+                        summed = n_vec.sum_0_to_n_minus_1()
+                        hwms.append(summed)
+                        nets.append(summed)
+                    else:
+                        total_n = n_vec.mul_poly(iters)
+                        hwms.append(total_n)
+                        nets.append(total_n)
+                for h in t_body.hwm_reqs:
+                    for n_vec in nets:
+                        hwms.append(n_vec + h)
+                if not nets:
+                    nets = [_SymPoly.zero()]
+                loop_trace = _SymTrace(_dedup_polys(hwms), _dedup_polys(nets))
+
+        return t_start.seq(t_end).seq(loop_trace)
+
+    def _walk_while(self, stmt: WhileStmt) -> _SymTrace:
+        t_init = _SymTrace.empty()
+        w_decls: Set[str] = set()
+        w_init_mut: Set[str] = set()
+        for ci in stmt.cond_inits:
+            ti, _ = self._walk_expr(ci.init)
+            t_init = t_init.seq(ti)
+            if ci.is_decl:
+                w_decls.add(ci.name)
+            else:
+                w_init_mut.add(ci.name)
+        t_cond, _ = self._walk_expr(stmt.cond)
+        t_cond = t_init.seq(t_cond)
+        saved_int = dict(self.int_rels)
+        saved_nonneg = set(self.nonneg_vars)
+        # Invalidate loop-modified vars when walking body
+        mut_outer = self._collect_mutated_outer_vars(stmt.body, local_decls=w_decls) | w_init_mut
+        assigned = self._collect_assigned_vars(stmt.body) | mut_outer
+        for ci in stmt.cond_inits:
+            assigned.add(ci.name)
+        self._invalidate_vars(assigned)
+        t_body, _ = self._walk_block(stmt.body, is_region=False)
+        self.int_rels = saved_int
+        self.nonneg_vars = saved_nonneg
+
+        zero_net_body = (
+            all(nv.is_zero() for nv in t_body.net_vecs)
+            and not self._block_has_rec_call(stmt.body)
+        )
+        variant = self._check_while_variant(
+            stmt.cond,
+            stmt.body,
+            loop_label=stmt.label,
+            allow_untracked_slice_len=zero_net_body,
+            mutated_in_body=assigned,
+        )
+        if mut_outer:
+            self._invalidate_vars(mut_outer)
+        if variant is None:
+            if (
+                stmt.cond_inits
+                and all(nv.is_zero() for nv in t_body.net_vecs)
+                and all(nv.is_zero() for nv in t_cond.net_vecs)
+                and not self._block_has_rec_call(stmt.body)
+            ):
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+            if self.unbounded_loop_span is None:
+                cond_str = _format_expr_short(stmt.cond)
+                self.unbounded_loop_span = stmt.span
+                self.unbounded_loop_expr = cond_str
+                self.unbounded_loop_reason = (
+                    f"unbounded `while {cond_str}` loop without provably decreasing variant"
+                )
+                self.unbounded_loop_fix = (
+                    "Fix: rewrite as a statically bounded 'for i in 0..min(count, MAX_CAP)' "
+                    "or ensure the loop counter strictly progresses toward a static upper cap"
+                )
+                step_cost = _SymPoly.const(_FRAME_CALL_BYTES)
+                for h in t_body.hwm_reqs:
+                    if h.dominates(step_cost):
+                        step_cost = h
+                self.unbounded_loop_cost = step_cost
+            return t_cond.seq(t_body)
+
+        var_name, dec_kind, bound_poly = variant
+        if dec_kind == "halving":
+            iters_poly = _SymPoly.term_H(1)
+        else:
+            iters_poly = bound_poly if bound_poly is not None else _SymPoly.var_n(1)
+
+        hwms = list(t_body.hwm_reqs)
+        nets: List[_SymPoly] = []
+        for n_vec in t_body.net_vecs:
+            if not n_vec.is_zero():
+                total_n = n_vec.mul_poly(iters_poly)
+                hwms.append(total_n)
+                nets.append(total_n)
+        for h in t_body.hwm_reqs:
+            for nv in nets:
+                hwms.append(nv + h)
+        if not nets:
+            nets = [_SymPoly.zero()]
+        return t_cond.seq(_SymTrace(_dedup_polys(hwms), _dedup_polys(nets)))
+
+    @staticmethod
+    def _collect_assigned_vars(block: Block) -> Set[str]:
+        out: Set[str] = set()
+
+        def _scan_b(b: Block) -> None:
+            for st in b.stmts:
+                if isinstance(st, AssignStmt) and isinstance(st.target, IdentExpr):
+                    out.add(st.target.name)
+                elif isinstance(st, WhileStmt):
+                    _scan_b(st.body)
+                elif isinstance(st, (ForStmt, ParForStmt)):
+                    _scan_b(st.body)
+                elif isinstance(st, ExprStmt):
+                    _scan_e(st.expr)
+            if b.tail_expr is not None:
+                _scan_e(b.tail_expr)
+
+        def _scan_e(e: Expr) -> None:
+            if isinstance(e, Block):
+                _scan_b(e)
+            elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                _scan_b(e.body)
+            elif isinstance(e, IfExpr):
+                for ci in e.cond_inits:
+                    if not ci.is_decl:
+                        out.add(ci.name)
+                _scan_b(e.then_block)
+                if isinstance(e.else_branch, Block):
+                    _scan_b(e.else_branch)
+                elif e.else_branch is not None:
+                    _scan_e(e.else_branch)
+            elif isinstance(e, MatchExpr):
+                for a in e.arms:
+                    _scan_e(a.body)
+
+        _scan_b(block)
+        return out
+
+    def _check_while_variant(
+        self,
+        cond: Expr,
+        body: Block,
+        *,
+        loop_label: Optional[str] = None,
+        allow_untracked_slice_len: bool = False,
+        mutated_in_body: Optional[Set[str]] = None,
+    ) -> Optional[Tuple[str, str, Optional[_SymPoly]]]:
+        """Return `(var_name, 'linear'|'halving', bound_poly)` iff `while` strictly decreases."""
+        # Extract candidate `(var, direction, bound)` from `cond`
+        candidates: List[Tuple[str, str, Optional[_SymPoly]]] = []
+        mut_set = mutated_in_body or set()
+
+        def _is_invariant_slice_len(e: Expr) -> bool:
+            if not allow_untracked_slice_len:
+                return False
+            recv: Optional[Expr] = None
+            if isinstance(e, FieldExpr) and e.field == "len":
+                recv = e.target
+            elif isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind == "method" and ct.name in ("len", "cap") and isinstance(e.callee, FieldExpr):
+                    recv = e.callee.target
+                elif ct is not None and ct.kind == "builtin" and ct.name in ("len", "cap") and e.args:
+                    recv = e.args[0]
+            if recv is None:
+                return False
+            if isinstance(recv, IdentExpr) and recv.name in mut_set:
+                return False
+            rty = self.tc.type_of(recv)
+            return isinstance(rty, (SliceTy, FixedArrayTy))
+
+        def _extract_cmp(op: str, lhs: Expr, rhs: Expr) -> None:
+            if isinstance(lhs, IdentExpr):
+                vname = lhs.name
+                if op in (">", ">="):
+                    r = self._eval_int_rel(rhs)
+                    if r.kind == "const" and r.val >= 0:
+                        bp = self.int_rels.get(vname)
+                        bpoly = bp.poly if bp is not None else None
+                        candidates.append((vname, "down", bpoly))
+                elif op in ("<", "<="):
+                    r = self._eval_int_rel(rhs)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
+                    if bpoly is not None:
+                        candidates.append((vname, "up", bpoly))
+                    elif _is_invariant_slice_len(rhs):
+                        candidates.append((vname, "up", None))
+            elif (
+                op in ("<", "<=")
+                and isinstance(lhs, BinExpr)
+                and lhs.op == "+"
+                and not is_unsigned_int_type(self.tc.type_of(lhs))
+            ):
+                lhs_v: Optional[str] = None
+                lhs_k: Optional[int] = None
+                if isinstance(lhs.left, IdentExpr):
+                    rk = self._eval_int_rel(lhs.right)
+                    if rk.kind == "const" and rk.val >= 0:
+                        lhs_v = lhs.left.name
+                        lhs_k = rk.val
+                elif isinstance(lhs.right, IdentExpr):
+                    rk = self._eval_int_rel(lhs.left)
+                    if rk.kind == "const" and rk.val >= 0:
+                        lhs_v = lhs.right.name
+                        lhs_k = rk.val
+                if lhs_v is not None and lhs_k is not None:
+                    r = self._eval_int_rel(rhs)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
+                    if bpoly is not None:
+                        candidates.append((lhs_v, "up", bpoly))
+                    elif _is_invariant_slice_len(rhs):
+                        candidates.append((lhs_v, "up", None))
+
+        def _extract_cond(c: Expr) -> None:
+            if isinstance(c, ChainedCmpExpr):
+                for k, op in enumerate(c.ops):
+                    _extract_cmp(op, c.operands[k], c.operands[k + 1])
+                return
+            if isinstance(c, BinExpr):
+                if c.op == "&&":
+                    _extract_cond(c.left)
+                    _extract_cond(c.right)
+                    return
+                _extract_cmp(c.op, c.left, c.right)
+
+        _extract_cond(cond)
+        if not candidates:
+            return None
+
+        for vname, direction, bpoly in candidates:
+            # Verify `vname` is strictly moved in `direction` on ALL non-returning paths of `body`
+            res = self._verify_var_progress_block(
+                body, vname, direction, loop_label=loop_label
+            )
+            if res is not None and res != "BAD":
+                return (vname, res, bpoly)
+        return None
+
+    def _verify_var_progress_block(
+        self,
+        block: Block,
+        vname: str,
+        direction: str,
+        *,
+        already_progressed: bool = False,
+        loop_label: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return `'linear'`, `'halving'`, `'BAD'`, or `None`.
+
+        Returns `'linear'` / `'halving'` iff `vname` strictly progresses on every
+        non-exiting path; `'BAD'` if any path resets `vname` or executes `continue`
+        before `vname` has progressed; `None` if `vname` is untouched on some path.
+        """
+        progress: Optional[str] = None
+        for st in block.stmts:
+            eff_prog = already_progressed or (progress is not None)
+            if isinstance(st, (ReturnStmt, BreakStmt)):
+                return "linear"  # Early return/break exits loop
+            if isinstance(st, ContinueStmt):
+                if st.label is not None and st.label != loop_label:
+                    # Continues an outer loop, exiting this loop iteration
+                    return "linear"
+                if progress is not None:
+                    return progress
+                return "linear" if already_progressed else "BAD"
+            if isinstance(st, AssignStmt) and isinstance(st.target, IdentExpr) and st.target.name == vname:
+                if self._mentions_assign(st.value, vname) or (
+                    not eff_prog and self._contains_continue(st.value, target_label=loop_label)
+                ):
+                    return "BAD"
+                kind = self._classify_assign_progress(st.value, vname, direction, op=st.op)
+                if kind is None:
+                    return "BAD"
+                progress = kind
+            elif isinstance(st, AssignStmt):
+                if (
+                    self._mentions_assign(st.target, vname)
+                    or self._mentions_assign(st.value, vname)
+                    or (
+                        not eff_prog
+                        and (
+                            self._contains_continue(st.target, target_label=loop_label)
+                            or self._contains_continue(st.value, target_label=loop_label)
+                        )
+                    )
+                ):
+                    return "BAD"
+            elif isinstance(st, LetStmt):
+                if self._mentions_assign(st.init, vname) or (
+                    not eff_prog and self._contains_continue(st.init, target_label=loop_label)
+                ):
+                    return "BAD"
+            elif isinstance(st, (WhileStmt, ForStmt, ParForStmt)):
+                # Inner loop mutating the outer variant variable is only sound if every assignment
+                # to `vname` inside it moves monotonically in `direction` (never resets/reverses it).
+                if self._mentions_assign(st.body, vname) and not self._all_assigns_monotone(
+                    st.body, vname, direction
+                ):
+                    return "BAD"
+                if isinstance(st, WhileStmt) and self._mentions_assign(st.cond, vname):
+                    return "BAD"
+                if (
+                    not eff_prog
+                    and loop_label is not None
+                    and self._contains_continue(
+                        st.body, target_label=loop_label, in_inner_loop=True
+                    )
+                ):
+                    return "BAD"
+            elif isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
+                p_if = self._verify_if_progress(
+                    st.expr,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_if == "BAD":
+                    return "BAD"
+                if p_if is not None and progress is None:
+                    progress = p_if
+            elif isinstance(st, ExprStmt) and isinstance(st.expr, MatchExpr):
+                p_m = self._verify_match_progress(
+                    st.expr,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_m == "BAD":
+                    return "BAD"
+                if p_m is not None and progress is None:
+                    progress = p_m
+            elif isinstance(st, ExprStmt) and isinstance(st.expr, (RegionExpr, RawBlockExpr)):
+                p_r = self._verify_var_progress_block(
+                    st.expr.body,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_r == "BAD":
+                    return "BAD"
+                if p_r is not None and progress is None:
+                    progress = p_r
+            elif isinstance(st, ExprStmt) and isinstance(st.expr, Block):
+                p_b = self._verify_var_progress_block(
+                    st.expr,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_b == "BAD":
+                    return "BAD"
+                if p_b is not None and progress is None:
+                    progress = p_b
+            elif isinstance(st, ExprStmt):
+                if self._mentions_assign(st.expr, vname) or (
+                    not eff_prog and self._contains_continue(st.expr, target_label=loop_label)
+                ):
+                    return "BAD"
+        if block.tail_expr is not None:
+            te = block.tail_expr
+            eff_prog = already_progressed or (progress is not None)
+            if isinstance(te, IfExpr):
+                p_if = self._verify_if_progress(
+                    te,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_if == "BAD":
+                    return "BAD"
+                if p_if is not None and progress is None:
+                    progress = p_if
+            elif isinstance(te, MatchExpr):
+                p_m = self._verify_match_progress(
+                    te,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_m == "BAD":
+                    return "BAD"
+                if p_m is not None and progress is None:
+                    progress = p_m
+            elif isinstance(te, (RegionExpr, RawBlockExpr)):
+                p_r = self._verify_var_progress_block(
+                    te.body,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_r == "BAD":
+                    return "BAD"
+                if p_r is not None and progress is None:
+                    progress = p_r
+            elif isinstance(te, Block):
+                p_b = self._verify_var_progress_block(
+                    te,
+                    vname,
+                    direction,
+                    already_progressed=eff_prog,
+                    loop_label=loop_label,
+                )
+                if p_b == "BAD":
+                    return "BAD"
+                if p_b is not None and progress is None:
+                    progress = p_b
+            elif self._mentions_assign(te, vname) or (
+                not eff_prog and self._contains_continue(te, target_label=loop_label)
+            ):
+                return "BAD"
+        return progress
+
+    def _verify_match_progress(
+        self,
+        me: MatchExpr,
+        vname: str,
+        direction: str,
+        *,
+        already_progressed: bool = False,
+        loop_label: Optional[str] = None,
+    ) -> Optional[str]:
+        if self._mentions_assign(me.scrutinee, vname) or (
+            not already_progressed
+            and self._contains_continue(me.scrutinee, target_label=loop_label)
+        ):
+            return "BAD"
+        arm_progs: List[Optional[str]] = []
+        for arm in me.arms:
+            if isinstance(arm.body, Block):
+                p = self._verify_var_progress_block(
+                    arm.body,
+                    vname,
+                    direction,
+                    already_progressed=already_progressed,
+                    loop_label=loop_label,
+                )
+            elif isinstance(arm.body, (RegionExpr, RawBlockExpr)):
+                p = self._verify_var_progress_block(
+                    arm.body.body,
+                    vname,
+                    direction,
+                    already_progressed=already_progressed,
+                    loop_label=loop_label,
+                )
+            elif isinstance(arm.body, IfExpr):
+                p = self._verify_if_progress(
+                    arm.body,
+                    vname,
+                    direction,
+                    already_progressed=already_progressed,
+                    loop_label=loop_label,
+                )
+            elif isinstance(arm.body, MatchExpr):
+                p = self._verify_match_progress(
+                    arm.body,
+                    vname,
+                    direction,
+                    already_progressed=already_progressed,
+                    loop_label=loop_label,
+                )
+            else:
+                p = None
+            if p == "BAD":
+                return "BAD"
+            if p is None and (
+                self._mentions_assign(arm.body, vname)
+                or (
+                    not already_progressed
+                    and self._contains_continue(arm.body, target_label=loop_label)
+                )
+            ):
+                return "BAD"
+            arm_progs.append(p)
+        if arm_progs and all(p is not None for p in arm_progs):
+            return arm_progs[0]
+        return None
+
+    @staticmethod
+    def _contains_continue(
+        node: Expr,
+        *,
+        target_label: Optional[str] = None,
+        in_inner_loop: bool = False,
+    ) -> bool:
+        if isinstance(node, Block):
+            for s in node.stmts:
+                if isinstance(s, ContinueStmt):
+                    if not in_inner_loop:
+                        if s.label is None or (target_label is not None and s.label == target_label):
+                            return True
+                    else:
+                        if target_label is not None and s.label == target_label:
+                            return True
+                elif isinstance(s, (WhileStmt, ForStmt, ParForStmt)):
+                    if target_label is not None and _FnBodyWalker._contains_continue(
+                        s.body, target_label=target_label, in_inner_loop=True
+                    ):
+                        return True
+                elif isinstance(s, ExprStmt) and _FnBodyWalker._contains_continue(
+                    s.expr, target_label=target_label, in_inner_loop=in_inner_loop
+                ):
+                    return True
+                elif isinstance(s, LetStmt) and _FnBodyWalker._contains_continue(
+                    s.init, target_label=target_label, in_inner_loop=in_inner_loop
+                ):
+                    return True
+                elif isinstance(s, AssignStmt) and (
+                    _FnBodyWalker._contains_continue(
+                        s.target, target_label=target_label, in_inner_loop=in_inner_loop
+                    )
+                    or _FnBodyWalker._contains_continue(
+                        s.value, target_label=target_label, in_inner_loop=in_inner_loop
+                    )
+                ):
+                    return True
+            if node.tail_expr is not None:
+                return _FnBodyWalker._contains_continue(
+                    node.tail_expr, target_label=target_label, in_inner_loop=in_inner_loop
+                )
+            return False
+        if isinstance(node, IfExpr):
+            return (
+                any(
+                    _FnBodyWalker._contains_continue(
+                        ci.init, target_label=target_label, in_inner_loop=in_inner_loop
+                    )
+                    for ci in node.cond_inits
+                )
+                or _FnBodyWalker._contains_continue(
+                    node.cond, target_label=target_label, in_inner_loop=in_inner_loop
+                )
+                or _FnBodyWalker._contains_continue(
+                    node.then_block, target_label=target_label, in_inner_loop=in_inner_loop
+                )
+                or (
+                    node.else_branch is not None
+                    and _FnBodyWalker._contains_continue(
+                        node.else_branch, target_label=target_label, in_inner_loop=in_inner_loop
+                    )
+                )
+            )
+        if isinstance(node, (RegionExpr, RawBlockExpr)):
+            return _FnBodyWalker._contains_continue(
+                node.body, target_label=target_label, in_inner_loop=in_inner_loop
+            )
+        if isinstance(node, MatchExpr):
+            return _FnBodyWalker._contains_continue(
+                node.scrutinee, target_label=target_label, in_inner_loop=in_inner_loop
+            ) or any(
+                _FnBodyWalker._contains_continue(
+                    a.body, target_label=target_label, in_inner_loop=in_inner_loop
+                )
+                for a in node.arms
+            )
+        return False
+
+    def _verify_if_progress(
+        self,
+        ife: IfExpr,
+        vname: str,
+        direction: str,
+        *,
+        already_progressed: bool = False,
+        loop_label: Optional[str] = None,
+    ) -> Optional[str]:
+        if (
+            any(
+                (not ci.is_decl and ci.name == vname)
+                or self._mentions_assign(ci.init, vname)
+                for ci in ife.cond_inits
+            )
+            or self._mentions_assign(ife.cond, vname)
+            or (
+                not already_progressed
+                and self._contains_continue(ife.cond, target_label=loop_label)
+            )
+        ):
+            return "BAD"
+        p_then = self._verify_var_progress_block(
+            ife.then_block,
+            vname,
+            direction,
+            already_progressed=already_progressed,
+            loop_label=loop_label,
+        )
+        if p_then == "BAD":
+            return "BAD"
+        if ife.else_branch is None:
+            # One-armed if: if it modifies vname negatively or continues without progressing, reject
+            if p_then is None and (
+                self._mentions_assign(ife.then_block, vname)
+                or (
+                    not already_progressed
+                    and self._contains_continue(ife.then_block, target_label=loop_label)
+                )
+            ):
+                return "BAD"
+            return None
+        if isinstance(ife.else_branch, Block):
+            p_else = self._verify_var_progress_block(
+                ife.else_branch,
+                vname,
+                direction,
+                already_progressed=already_progressed,
+                loop_label=loop_label,
+            )
+        elif isinstance(ife.else_branch, IfExpr):
+            p_else = self._verify_if_progress(
+                ife.else_branch,
+                vname,
+                direction,
+                already_progressed=already_progressed,
+                loop_label=loop_label,
+            )
+        else:
+            p_else = None
+        if p_else == "BAD":
+            return "BAD"
+        if p_then is not None and p_else is not None:
+            return p_then
+        if (
+            p_then is None
+            and (
+                self._mentions_assign(ife.then_block, vname)
+                or (
+                    not already_progressed
+                    and self._contains_continue(ife.then_block, target_label=loop_label)
+                )
+            )
+        ) or (
+            p_else is None
+            and (
+                self._mentions_assign(ife.else_branch, vname)
+                or (
+                    not already_progressed
+                    and self._contains_continue(ife.else_branch, target_label=loop_label)
+                )
+            )
+        ):
+            return "BAD"
+        return None
+
+    @staticmethod
+    def _mentions_assign(node: Expr, vname: str) -> bool:
+        if isinstance(node, Block):
+            for s in node.stmts:
+                if isinstance(s, AssignStmt):
+                    if isinstance(s.target, IdentExpr) and s.target.name == vname:
+                        return True
+                    if _FnBodyWalker._mentions_assign(s.target, vname) or _FnBodyWalker._mentions_assign(
+                        s.value, vname
+                    ):
+                        return True
+                elif isinstance(s, ExprStmt) and _FnBodyWalker._mentions_assign(s.expr, vname):
+                    return True
+                elif isinstance(s, LetStmt) and _FnBodyWalker._mentions_assign(s.init, vname):
+                    return True
+                elif isinstance(s, WhileStmt) and (
+                    _FnBodyWalker._mentions_assign(s.cond, vname)
+                    or _FnBodyWalker._mentions_assign(s.body, vname)
+                ):
+                    return True
+                elif isinstance(s, (ForStmt, ParForStmt)) and (
+                    _FnBodyWalker._mentions_assign(s.start, vname)
+                    or _FnBodyWalker._mentions_assign(s.end, vname)
+                    or _FnBodyWalker._mentions_assign(s.body, vname)
+                ):
+                    return True
+            if node.tail_expr is not None:
+                return _FnBodyWalker._mentions_assign(node.tail_expr, vname)
+            return False
+        if isinstance(node, (RegionExpr, RawBlockExpr)):
+            return _FnBodyWalker._mentions_assign(node.body, vname)
+        if isinstance(node, IfExpr):
+            return (
+                any(
+                    (not ci.is_decl and ci.name == vname)
+                    or _FnBodyWalker._mentions_assign(ci.init, vname)
+                    for ci in node.cond_inits
+                )
+                or _FnBodyWalker._mentions_assign(node.cond, vname)
+                or _FnBodyWalker._mentions_assign(node.then_block, vname)
+                or (
+                    node.else_branch is not None
+                    and _FnBodyWalker._mentions_assign(node.else_branch, vname)
+                )
+            )
+        if isinstance(node, MatchExpr):
+            return _FnBodyWalker._mentions_assign(node.scrutinee, vname) or any(
+                _FnBodyWalker._mentions_assign(a.body, vname) for a in node.arms
+            )
+        return False
+
+    @staticmethod
+    def _all_assigns_monotone(node: Expr, vname: str, direction: str) -> bool:
+        if isinstance(node, Block):
+            for s in node.stmts:
+                if isinstance(s, AssignStmt):
+                    if isinstance(s.target, IdentExpr) and s.target.name == vname:
+                        if (
+                            _FnBodyWalker._classify_assign_progress(
+                                s.value, vname, direction, op=s.op
+                            )
+                            is None
+                        ):
+                            return False
+                    if not _FnBodyWalker._all_assigns_monotone(
+                        s.target, vname, direction
+                    ) or not _FnBodyWalker._all_assigns_monotone(
+                        s.value, vname, direction
+                    ):
+                        return False
+                elif isinstance(s, ExprStmt):
+                    if not _FnBodyWalker._all_assigns_monotone(s.expr, vname, direction):
+                        return False
+                elif isinstance(s, LetStmt):
+                    if not _FnBodyWalker._all_assigns_monotone(s.init, vname, direction):
+                        return False
+                elif isinstance(s, WhileStmt):
+                    if not _FnBodyWalker._all_assigns_monotone(
+                        s.cond, vname, direction
+                    ) or not _FnBodyWalker._all_assigns_monotone(
+                        s.body, vname, direction
+                    ):
+                        return False
+                elif isinstance(s, (ForStmt, ParForStmt)):
+                    if (
+                        not _FnBodyWalker._all_assigns_monotone(s.start, vname, direction)
+                        or not _FnBodyWalker._all_assigns_monotone(s.end, vname, direction)
+                        or not _FnBodyWalker._all_assigns_monotone(s.body, vname, direction)
+                    ):
+                        return False
+            if node.tail_expr is not None:
+                return _FnBodyWalker._all_assigns_monotone(node.tail_expr, vname, direction)
+            return True
+        if isinstance(node, (RegionExpr, RawBlockExpr)):
+            return _FnBodyWalker._all_assigns_monotone(node.body, vname, direction)
+        if isinstance(node, IfExpr):
+            return (
+                all(
+                    (ci.is_decl or ci.name != vname)
+                    and _FnBodyWalker._all_assigns_monotone(ci.init, vname, direction)
+                    for ci in node.cond_inits
+                )
+                and _FnBodyWalker._all_assigns_monotone(node.cond, vname, direction)
+                and _FnBodyWalker._all_assigns_monotone(node.then_block, vname, direction)
+                and (
+                    node.else_branch is None
+                    or _FnBodyWalker._all_assigns_monotone(node.else_branch, vname, direction)
+                )
+            )
+        if isinstance(node, MatchExpr):
+            return _FnBodyWalker._all_assigns_monotone(node.scrutinee, vname, direction) and all(
+                _FnBodyWalker._all_assigns_monotone(a.body, vname, direction) for a in node.arms
+            )
+        return True
+
+    @staticmethod
+    def _classify_assign_progress(
+        rhs: Expr, vname: str, direction: str, *, op: Optional[str] = None
+    ) -> Optional[str]:
+        if op is not None:
+            if isinstance(rhs, LitExpr) and rhs.kind == "int" and isinstance(rhs.value, int):
+                k = rhs.value
+                if direction == "down":
+                    if op == "-" and k >= 1:
+                        return "linear"
+                    if op == "/" and k >= 2:
+                        return "halving"
+                    if op == ">>" and k >= 1:
+                        return "halving"
+                elif direction == "up":
+                    if op == "+" and k >= 1:
+                        return "linear"
+            return None
+        if isinstance(rhs, BinExpr) and isinstance(rhs.left, IdentExpr) and rhs.left.name == vname:
+            if isinstance(rhs.right, LitExpr) and rhs.right.kind == "int" and isinstance(rhs.right.value, int):
+                k = rhs.right.value
+                if direction == "down":
+                    if rhs.op == "-" and k >= 1:
+                        return "linear"
+                    if rhs.op == "/" and k >= 2:
+                        return "halving"
+                    if rhs.op == ">>" and k >= 1:
+                        return "halving"
+                elif direction == "up":
+                    if rhs.op == "+" and k >= 1:
+                        return "linear"
+        return None
+
+    def _walk_expr(self, expr: Expr) -> Tuple[_SymTrace, bool]:
+        if isinstance(expr, LitExpr):
+            return _SymTrace.empty(), False
+
+        if isinstance(expr, IdentExpr):
+            return _SymTrace.empty(), False
+
+        if isinstance(expr, PathExpr):
+            # 0-ary enum constructor
+            return self._ctor_alloc_trace(self.tc.type_of(expr), expr.span), False
+
+        if isinstance(expr, Block):
+            return self._walk_block(expr, is_region=False)
+
+        if isinstance(expr, RegionExpr):
+            return self._walk_block(expr.body, is_region=True)
+
+        if isinstance(expr, RawBlockExpr):
+            return self._walk_block(expr.body, is_region=False)
+
+        if isinstance(expr, SizeofExpr):
+            return _SymTrace.empty(), False
+
+        if isinstance(expr, ChainedCmpExpr):
+            acc = _SymTrace.empty()
+            for opnd in expr.operands:
+                to, _ = self._walk_expr(opnd)
+                acc = acc.seq(to)
+            return acc, False
+
+        if isinstance(expr, TernaryExpr):
+            tc, _ = self._walk_expr(expr.cond)
+            tt, _ = self._walk_expr(expr.then_expr)
+            te, _ = self._walk_expr(expr.else_expr)
+            return tc.seq(tt).seq(te), False
+
+        if isinstance(expr, IfExpr):
+            t_init = _SymTrace.empty()
+            cond_init_mut: Set[str] = set()
+            cond_init_decls: Set[str] = set()
+            for ci in expr.cond_inits:
+                ti, _ = self._walk_expr(ci.init)
+                t_init = t_init.seq(ti)
+                if ci.is_decl:
+                    cond_init_decls.add(ci.name)
+                else:
+                    cond_init_mut.add(ci.name)
+            if cond_init_mut:
+                self._invalidate_vars(cond_init_mut)
+            t_cond, _ = self._walk_expr(expr.cond)
+            t_cond = t_init.seq(t_cond)
+            saved_guard = self._in_halving_guard
+            # Inside then-branch: refine any static upper-bound guard `if count <= MAX_CAP { ... }`
+            saved_int_if = dict(self.int_rels)
+            saved_nonneg_if = set(self.nonneg_vars)
+            self._apply_upper_bounds(expr.cond, negate=False)
+            t_then, then_ret = self._walk_block(expr.then_block, is_region=False)
+            self.int_rels = saved_int_if
+            self.nonneg_vars = saved_nonneg_if
+            mut_then = (
+                set()
+                if then_ret
+                else self._collect_mutated_outer_vars(expr.then_block, local_decls=cond_init_decls)
+            )
+            if expr.else_branch is None:
+                if then_ret and not self._block_has_rec_call(expr.then_block):
+                    self.has_base_case = True
+                if mut_then:
+                    self._invalidate_vars(mut_then)
+                return t_cond.seq(t_then.branch(_SymTrace.empty())), False
+            if not self._block_has_rec_call(expr.then_block):
+                self.has_base_case = True
+            if self._cond_guards_gt_one(expr.cond):
+                self._in_halving_guard = True
+            saved_int_else = dict(self.int_rels)
+            saved_nonneg_else = set(self.nonneg_vars)
+            self._apply_upper_bounds(expr.cond, negate=True)
+            if isinstance(expr.else_branch, Block):
+                t_else, else_ret = self._walk_block(expr.else_branch, is_region=False)
+            else:
+                t_else, else_ret = self._walk_expr(expr.else_branch)
+            self.int_rels = saved_int_else
+            self.nonneg_vars = saved_nonneg_else
+            self._in_halving_guard = saved_guard
+            mut_else = (
+                set()
+                if else_ret
+                else self._collect_mutated_outer_vars(expr.else_branch)
+            )
+            if mut_then or mut_else:
+                self._invalidate_vars(mut_then | mut_else)
+            if not self._block_has_rec_call(expr.else_branch):
+                self.has_base_case = True
+            return t_cond.seq(t_then.branch(t_else)), (then_ret and else_ret)
+
+        if isinstance(expr, MatchExpr):
+            t_scrut, _ = self._walk_expr(expr.scrutinee)
+            scrut_root: Optional[str] = None
+            if isinstance(expr.scrutinee, IdentExpr):
+                sname = expr.scrutinee.name
+                scrut_root = self.subterm_of.get(sname, sname)
+
+            arm_traces: List[_SymTrace] = []
+            all_ret = True
+            mut_arms: Set[str] = set()
+            for arm in expr.arms:
+                saved_sub = dict(self.subterm_of)
+                saved_int = dict(self.int_rels)
+                saved_nonneg = set(self.nonneg_vars)
+                if scrut_root is not None:
+                    self._bind_pattern_subterms(arm.pattern, scrut_root)
+                t_arm, arm_ret = self._walk_expr(arm.body)
+                if not self._block_has_rec_call(arm.body):
+                    self.has_base_case = True
+                if not arm_ret:
+                    mut_arms |= self._collect_mutated_outer_vars(arm.body)
+                arm_traces.append(t_arm)
+                all_ret = all_ret and arm_ret
+                self.subterm_of = saved_sub
+                self.int_rels = saved_int
+                self.nonneg_vars = saved_nonneg
+
+            if mut_arms:
+                self._invalidate_vars(mut_arms)
+            if not arm_traces:
+                return t_scrut, False
+            merged = arm_traces[0]
+            for at in arm_traces[1:]:
+                merged = merged.branch(at)
+            return t_scrut.seq(merged), all_ret
+
+        if isinstance(expr, ParallelExpr):
+            t_sh, _ = self._walk_expr(expr.shared)
+            t_l, _ = self._walk_expr(expr.left)
+            t_r, _ = self._walk_expr(expr.right)
+            return t_sh.seq(t_l.parallel(t_r)), False
+
+        if isinstance(expr, ParReduceExpr):
+            return self._walk_for(expr), False
+
+        if isinstance(expr, ClosureExpr):
+            # Allocation of closure environment; body executes on call
+            ty = self.tc.type_of(expr)
+            c_sz = max(_CLOSURE_MIN_BYTES, c_size_estimate(ty, self.tc.enums, self.tc.structs))
+            return _SymTrace.alloc(_SymPoly.const(c_sz)), False
+
+        if isinstance(expr, VarArrayNewExpr):
+            t_cap, _ = self._walk_expr(expr.cap)
+            ty = self.tc.type_of(expr)
+            elem_sz = 8
+            if isinstance(ty, VarArrayTy):
+                elem_sz = max(1, c_size_estimate(ty.elem, self.tc.enums, self.tc.structs))
+            rel = self._eval_int_rel(expr.cap)
+            sp = self._rel_to_nonneg_sympoly(rel, expr.span)
+            if sp is None:
+                if self.negative_vararray_cap_span is not None:
+                    if self.negative_vararray_cap_expr is None:
+                        self.negative_vararray_cap_expr = _format_expr_short(expr.cap)
+                elif self.invalid_poly_span is None:
+                    self.invalid_poly_span = expr.span
+                    self.invalid_poly_expr = _format_expr_short(expr.cap)
+                    self.invalid_poly_kind = "VarArray"
+                return t_cap, False
+            if sp.c_H == 0 and sp.c_B == 0 and sp.max_binom_deg() == 0:
+                raw_b = sp.binom[0] * elem_sz
+                aligned_b = ((raw_b + 31) // 32) * 32
+                alloc_bytes = _SymPoly.const(_VARARRAY_HDR_BYTES + aligned_b)
+            else:
+                alloc_bytes = _SymPoly.const(_VARARRAY_HDR_BYTES + _ALIGN32_PAD_BYTES) + sp.scale(elem_sz)
+            return t_cap.seq(_SymTrace.alloc(alloc_bytes)), False
+
+        if isinstance(expr, ArrayRepeatExpr):
+            tv, _ = self._walk_expr(expr.value)
+            return tv, False
+
+        if isinstance(expr, ArrayLitExpr):
+            acc = _SymTrace.empty()
+            for el in expr.elems:
+                te, _ = self._walk_expr(el)
+                acc = acc.seq(te)
+            return acc, False
+
+        if isinstance(expr, VarArrayLitExpr):
+            acc = _SymTrace.empty()
+            for el in expr.elems:
+                te, _ = self._walk_expr(el)
+                acc = acc.seq(te)
+            ty = self.tc.type_of(expr)
+            elem_sz = 8
+            if isinstance(ty, VarArrayTy):
+                elem_sz = max(1, c_size_estimate(ty.elem, self.tc.enums, self.tc.structs))
+            raw_b = len(expr.elems) * elem_sz
+            aligned_b = ((raw_b + 31) // 32) * 32
+            alloc_bytes = _SymPoly.const(_VARARRAY_HDR_BYTES + aligned_b)
+            return acc.seq(_SymTrace.alloc(alloc_bytes)), False
+
+        if isinstance(expr, ChanNewExpr):
+            acc = _SymTrace.empty()
+            if expr.producers is not None:
+                tp, _ = self._walk_expr(expr.producers)
+                acc = acc.seq(tp)
+            tc_e, _ = self._walk_expr(expr.cap)
+            acc = acc.seq(tc_e)
+            ty = self.tc.type_of(expr)
+            elem_sz = 8
+            if isinstance(ty, ChanTy):
+                elem_sz = max(8, c_size_estimate(ty.elem, self.tc.enums, self.tc.structs))
+            rel = self._eval_int_rel(expr.cap)
+            sp = self._rel_to_nonneg_sympoly(rel, expr.span)
+            if sp is None:
+                if self.invalid_poly_span is None:
+                    self.invalid_poly_span = expr.span
+                    self.invalid_poly_expr = _format_expr_short(expr.cap)
+                    self.invalid_poly_kind = "chan"
+                return acc, False
+            alloc_bytes = _SymPoly.const(_CHANNEL_HDR_BYTES) + sp.scale(elem_sz)
+            return acc.seq(_SymTrace.alloc(alloc_bytes)), False
+
+        if isinstance(expr, CallExpr):
+            return self._walk_call(expr), False
+
+        if isinstance(expr, (BinExpr, IndexExpr)):
+            l = expr.left if isinstance(expr, BinExpr) else expr.target
+            r = expr.right if isinstance(expr, BinExpr) else expr.index
+            tl, _ = self._walk_expr(l)
+            tr, _ = self._walk_expr(r)
+            return tl.seq(tr), False
+
+        if isinstance(expr, SubSliceExpr):
+            tt, _ = self._walk_expr(expr.target)
+            ts, _ = self._walk_expr(expr.start)
+            te, _ = self._walk_expr(expr.end)
+            return tt.seq(ts).seq(te), False
+
+        if isinstance(expr, (UnaryExpr, FieldExpr, TupleIndexExpr, CastExpr)):
+            sub = (
+                expr.operand
+                if isinstance(expr, UnaryExpr)
+                else (expr.expr if isinstance(expr, CastExpr) else expr.target)
+            )
+            ts, _ = self._walk_expr(sub)
+            return ts, False
+
+        if isinstance(expr, TupleExpr):
+            acc = _SymTrace.empty()
+            for el in expr.elems:
+                te, _ = self._walk_expr(el)
+                acc = acc.seq(te)
+            return acc, False
+
+        if isinstance(expr, StructLitExpr):
+            acc = _SymTrace.empty()
+            for _, fe in expr.fields:
+                te, _ = self._walk_expr(fe)
+                acc = acc.seq(te)
+            return acc, False
+
+        if isinstance(expr, TryExpr):
+            te, _ = self._walk_expr(expr.expr)
+            return te, False
+
+        return _SymTrace.empty(), False
+
+    def _walk_call(self, expr: CallExpr) -> _SymTrace:
+        acc = _SymTrace.empty()
+        for a in expr.args:
+            ta, _ = self._walk_expr(a)
+            acc = acc.seq(ta)
+
+        ct = self.tc.call_targets.get(id(expr))
+        if ct is None:
+            return acc
+
+        if ct.kind == "ctor" or ct.kind == "option_some":
+            ty = self.tc.type_of(expr)
+            return acc.seq(self._ctor_alloc_trace(ty, expr.span))
+
+        if ct.kind == "builtin":
+            if ct.name == "push" and len(expr.args) >= 1 and isinstance(expr.args[0], IdentExpr):
+                arr_name = expr.args[0].name
+                if arr_name in self.vm_arrs:
+                    arr_ty = self.tc.type_of(expr.args[0])
+                    esz = 8
+                    if isinstance(arr_ty, VarArrayTy):
+                        esz = max(1, c_size_estimate(arr_ty.elem, self.tc.enums, self.tc.structs))
+                    return acc.seq(_SymTrace.alloc(_SymPoly.const(esz)))
+            return acc
+
+        if ct.kind == "extern":
+            return acc
+
+        if ct.kind == "fn":
+            if ct.name == self.fdef.name:
+                # Self-recursive call: record for recurrence constraint emission
+                arg_rels = tuple(self._eval_int_rel(a) for a in expr.args)
+                # Overhead held across call is live net in enclosing scope + arg net
+                max_ov = self._live_net + acc.net_vecs[0]
+                for nv in acc.net_vecs[1:]:
+                    cand = self._live_net + nv
+                    if cand.dominates(max_ov):
+                        max_ov = cand
+                self.rec_calls.append(
+                    _RecCallRecord(
+                        callee=ct.name,
+                        arg_rels=arg_rels,
+                        frame_overhead=max_ov,
+                        local_net_before=max_ov,
+                        is_in_halving_guard=self._in_halving_guard,
+                        span=expr.span,
+                    )
+                )
+                return acc
+
+            # Non-recursive call to verified callee
+            callee_cert = self.v.certs.get(ct.name)
+            if callee_cert is not None:
+                c_hwm = self._eval_callee_hwm(callee_cert, expr)
+                c_net = self.v.fn_return_net_bytes.get(ct.name, _SymPoly.zero())
+                call_tr = _SymTrace((c_hwm,), (c_net,))
+                return acc.seq(call_tr)
+
+        if ct.kind in ("closure", "local"):
+            return acc.seq(
+                _SymTrace.scoped(_SymPoly.const(_FRAME_CALL_BYTES), _SymTrace.empty(), reclaim_body_net=True)
+            )
+
+        return acc
+
+    def _eval_struct_size(self, expr: Expr) -> Optional[_SymPoly]:
+        """Estimate structural size of an algebraic enum/VarArray expression if statically known."""
+        if isinstance(expr, PathExpr):
+            # 0-ary constructor (e.g. Nil)
+            return _SymPoly.const(0)
+        if isinstance(expr, IdentExpr):
+            if expr.name in self.struct_sizes:
+                return self.struct_sizes[expr.name]
+            if expr.name in self.arr_caps:
+                return self.arr_caps[expr.name]
+            return None
+        if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind == "ctor":
+                total = _SymPoly.const(1)
+                for a in expr.args:
+                    aty = self.tc.type_of(a)
+                    if isinstance(aty, EnumTy) and aty.name in self.tc.enums and self.tc.enums[aty.name].is_recursive:
+                        sub = self._eval_struct_size(a)
+                        if sub is None:
+                            return None
+                        total = total + sub
+                return total
+            if ct is not None and ct.kind == "fn" and ct.name in self.v.fn_size_params:
+                _, p_idx, p_kind = self.v.fn_size_params[ct.name]
+                if p_idx is not None and p_idx < len(expr.args) and p_kind == "structural":
+                    return self._eval_struct_size(expr.args[p_idx])
+        return None
+
+    def _eval_callee_hwm(self, cert: FnAaraCertificate, call: CallExpr) -> _SymPoly:
+        if cert.size_param is None:
+            return _SymPoly.const(cert.hwm_bytes_const)
+        _, p_idx, _ = self.v.fn_size_params[cert.fn_name]
+        if p_idx is not None and p_idx < len(call.args):
+            arg = call.args[p_idx]
+            rel = self._eval_int_rel(arg)
+            if rel.kind == "const" and rel.val >= 0:
+                q_vals = [cert.coeffs_q[k] for k in basis_names_for_degree(cert.degree)]
+                val_q = eval_phi_q(q_vals, cert.degree, rel.val)
+                return _SymPoly.const(ceil_fraction(val_q))
+            ssz = self._eval_struct_size(arg)
+            if ssz is not None:
+                c_val = ssz.const_val()
+                if c_val is not None and c_val >= 0:
+                    q_vals = [cert.coeffs_q[k] for k in basis_names_for_degree(cert.degree)]
+                    val_q = eval_phi_q(q_vals, cert.degree, c_val)
+                    return _SymPoly.const(ceil_fraction(val_q))
+        if self.size_param is None:
+            # Caller has no size parameter; use call-site constant bound or certified constant HWM
+            return _SymPoly.const(cert.hwm_bytes_const)
+        # Symbolic argument bound
+        c0 = ceil_fraction(cert.coeffs_q.get("1", Fraction(0)))
+        c1 = ceil_fraction(cert.coeffs_q.get("n", Fraction(0)))
+        cH = ceil_fraction(cert.coeffs_q.get("H", Fraction(0)))
+        cB = ceil_fraction(cert.coeffs_q.get("B", Fraction(0)))
+        b_list = [c0, c1]
+        for k in range(2, cert.degree + 1):
+            b_list.append(ceil_fraction(cert.coeffs_q.get(f"C{k}", Fraction(0))))
+        return _SymPoly(tuple(b_list), cH, cB)
+
+    def _ctor_alloc_trace(self, ty: Type, span: SourceSpan) -> _SymTrace:
+        if isinstance(ty, EnumTy) and ty.name in self.tc.enums:
+            einfo = self.tc.enums[ty.name]
+            if einfo.is_recursive:
+                return _SymTrace.alloc(_SymPoly.const(ZC_IM_CELL_BYTES))
+            return _SymTrace.alloc(
+                _SymPoly.const(c_size_estimate(ty, self.tc.enums, self.tc.structs))
+            )
+        return _SymTrace.empty()
+
+    def _bind_pattern_subterms(self, pat: Pattern, root_param: str) -> None:
+        if isinstance(pat, CtorPat):
+            for sub in pat.args:
+                if isinstance(sub, VarPat) and id(sub) not in self.tc.varpat_ctors:
+                    self.subterm_of[sub.name] = root_param
+                else:
+                    self._bind_pattern_subterms(sub, root_param)
+        elif isinstance(pat, TuplePat):
+            for sub in pat.elems:
+                self._bind_pattern_subterms(sub, root_param)
+
+
+# ============================================================================
+# 9. Public Entrypoint
+# ============================================================================
+
+
+def verify_aara_bounds(
+    prog: Program, tc: TypeCheckResult, qr: QttRegionReport
+) -> AaraCertificateReport:
+    """Pass 4 entrypoint: verify static AARA `{1, n, H, B, C(n,k)}` stack/region bounds."""
+    verifier = _AaraVerifier(prog, tc, qr)
+    return verifier.verify_all()
+
+
+__all__ = [
+    "ZC_AARA_MAX_DEG",
+    "ZC_AARA_MAX_ROWS",
+    "ZC_AARA_MAX_COLS",
+    "logaara_H",
+    "logaara_B",
+    "basis_names_for_degree",
+    "eval_basis_at",
+    "eval_phi_q",
+    "clear_denominators",
+    "check_primal_int",
+    "check_dual_opt_int",
+    "check_farkas_int",
+    "check_unbounded_ray_int",
+    "check_c11_lp_i64_fit",
+    "LpResult",
+    "solve_lp_exact_q",
+    "FnAaraCertificate",
+    "AaraCertificateReport",
+    "verify_aara_bounds",
+]

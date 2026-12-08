@@ -1,0 +1,179 @@
+// Example 10: ZC 1.0 Showcase — `comptime`, `cimport`, `std/zcrudp`, `std/net`
+// Zero manual `extern "C"` boilerplate, zero `malloc`, 0 ns C header inlining, static-const comptime LUTs.
+
+import "std/net"
+import "std/zcrudp"
+cimport "zcrudp_fec_ge.h"
+
+// Top-level `comptime if` platform selection (untaken branches pruned before typechecking)
+comptime if target.os == "windows" {
+    const PLATFORM_TAG: u32 := 1u32
+    const DEFAULT_MTU: u32 := 1380u32
+} else comptime if target.os == "macos" {
+    const PLATFORM_TAG: u32 := 2u32
+    const DEFAULT_MTU: u32 := 1400u32
+} else {
+    const PLATFORM_TAG: u32 := 3u32
+    const DEFAULT_MTU: u32 := 1404u32
+}
+
+// Pure `comptime fn`: GF(2^8) multiplication modulo x^8 + x^4 + x^3 + x^2 + 1 (0x1D)
+comptime fn ct_gf256_mul(a_in: u8, b_in: u8) -> u8 {
+    a := u32(a_in)
+    b := u32(b_in)
+    p := 0u32
+    for _i in 0..8 {
+        if (b & 1u32) != 0u32 {
+            p = p ^ a
+        }
+        hi := a & 0x80u32
+        a = (a << 1u32) & 0xFFu32
+        if hi != 0u32 {
+            a = a ^ 0x1Du32
+        }
+        b = b >> 1u32
+    }
+    u8(p)
+}
+
+// Precomputed GF(2^8) powers of generator 2: lowered directly to `static const` in C11 (0 ns runtime init!)
+const GF_EXP: u8[16] := comptime {
+    tbl: u8[16] := [0u8; 16]
+    cur := 1u8
+    for i in 0..16 {
+        tbl[i] = cur
+        cur = ct_gf256_mul(cur, 2u8)
+    }
+    tbl
+}
+
+fn send_recv_framed_udp(seq_no: u32) -> u32 ! i32 {
+    rx_sock := udp_bind_loopback(0u16)?
+    tx_sock := udp_bind_loopback(0u16)?
+    rx_port := udp_local_port(rx_sock)
+
+    hdr := ZcrudpWireHdr {
+        version: 2u2,
+        flags: 0x15u6,
+        channel: 3u4,
+        prio: 9u4,
+        seq: seq_no,
+    }
+    tx_pkt := [0u8; 38]
+    hdr_len := zcrudp_pack_hdr(hdr, mut tx_pkt[0..6])?
+    cold if hdr_len != ZCRUDP_WIRE_HDR_BYTES {
+        udp_close(tx_sock)
+        udp_close(rx_sock)
+        return Err(-10i32)
+    }
+    for i in 0..32 {
+        tx_pkt[6 + i] = u8((i * 7 + 3) & 0xFF)
+    }
+
+    sent := udp_send_loopback(tx_sock, rx_port, tx_pkt[0..38])?
+    rx_pkt := [0u8; 64]
+    got := udp_recv(rx_sock, mut rx_pkt[0..64])?
+    udp_close(tx_sock)
+    udp_close(rx_sock)
+
+    cold if sent != 38u32 or got != 38u32 => return Err(-11i32)
+    rx_hdr := zcrudp_unpack_hdr(rx_pkt[0..6])?
+    cold if rx_hdr.version != 2u2 or rx_hdr.flags != 0x15u6 => return Err(-12i32)
+    cold if rx_hdr.channel != 3u4 or rx_hdr.prio != 9u4 => return Err(-13i32)
+    cold if rx_hdr.seq != seq_no => return Err(-14i32)
+    cold if rx_pkt[6] != 3u8 or rx_pkt[37] != u8((31 * 7 + 3) & 0xFF) => return Err(-15i32)
+    Ok(rx_hdr.seq)
+}
+
+fn main() -> i32 {
+    // 1. Verify `comptime if` target metadata (top-level + in-function)
+    arch_bits := comptime if target.ptr_bits == 64 { 64u32 } else { 32u32 }
+    cold if arch_bits != 64u32 => return 1i32
+    cold if PLATFORM_TAG == 0u32 or DEFAULT_MTU < 1380u32 => return 2i32
+    comptime if target.os == "windows" {
+        os_ok := PLATFORM_TAG == 1u32
+    } else comptime if target.os == "macos" {
+        os_ok := PLATFORM_TAG == 2u32
+    } else {
+        os_ok := PLATFORM_TAG == 3u32
+    }
+    cold if not os_ok => return 3i32
+
+    // 2. Verify `comptime` GF_EXP static-const LUT matches `cimport`ed C `zcrudp_gf256_mul`
+    cold if GF_EXP[0] != 1u8 or GF_EXP[1] != 2u8 or GF_EXP[8] != 0x1Du8 => return 4i32
+    for i in 1..16 {
+        expected := zcrudp_gf256_mul(GF_EXP[i - 1], 2u8)
+        cold if GF_EXP[i] != expected => return 5i32
+    }
+
+    // 3. Real loopback UDP send/recv of `ZcrudpWireHdr`-framed packet
+    udp_res := send_recv_framed_udp(0x000A_BCDEu32)
+    rx_seq := switch udp_res {
+        Ok(s) => s
+        Err(_) => return 6i32
+    }
+    cold if rx_seq != 0x000A_BCDEu32 => return 7i32
+
+    // 4. Cauchy GF(2^8) SIMD16 & SIMD32 repair parity (zero malloc, bit-exact vs scalar)
+    coeff := zcrudp_cauchy_coeff(3u16, 7u16)
+    lo_lut := [0u8; 16]
+    hi_lut := [0u8; 16]
+    zcrudp_nibble_luts(coeff, lo_lut, hi_lut)
+
+    src := [0u8; 96]
+    dst16 := [0u8; 96]
+    dst32 := [0u8; 96]
+    for i in 0..96 {
+        src[i] = u8((i * 19 + 5) & 0xFF)
+        init_b := u8((i * 11 + 13) & 0xFF)
+        dst16[i] = init_b
+        dst32[i] = init_b
+    }
+    zcrudp_fec_xor_simd16(mut dst16[0..96], src[0..96], lo_lut, hi_lut)
+    zcrudp_fec_xor_simd32(mut dst32[0..96], src[0..96], lo_lut, hi_lut)
+
+    for i in 0..96 {
+        init_b := u8((i * 11 + 13) & 0xFF)
+        ref_b := init_b ^ zcrudp_gf256_mul(coeff, src[i])
+        cold if dst16[i] != ref_b or dst32[i] != ref_b => return 8i32
+    }
+
+    // 5. Stack-allocated Gilbert-Elliott loss estimator + FEC frame allocator via `std/zcrudp`
+    ge_res := zcrudp_ge_new(4u8)
+    ge := switch ge_res {
+        Ok(g) => g
+        Err(_) => return 9i32
+    }
+    ack_wire := [0u8; 8]
+    write_u16_le(ack_wire, 0, 0x8201u16)
+    write_u16_le(ack_wire, 2, 0x0000u16)
+    // 20 RECV (0x14), 4 LOST (0x84)
+    write_u32_le(ack_wire, 4, 0x0000_8414u32)
+    cnt_res := ge.zcrudp_ge_decode_ackvec(ack_wire[0..8])
+    counts := switch cnt_res {
+        Ok(c) => c
+        Err(_) => return 10i32
+    }
+    cold if counts.acked_count != 20u16 or counts.lost_count != 4u16 => return 11i32
+    cold if ge.p_loss_ppm == 0u32 => return 12i32
+
+    plan_res := ge.zcrudp_ge_plan_frame(1u32, 12u16, 1200u16, 20000u64, 5_000_000u32, 10_737_418u32, 12u16)
+    plan := switch plan_res {
+        Ok(p) => p
+        Err(_) => return 13i32
+    }
+    cold if plan.k_src != 12u16 or plan.r_parity == 0u16 => return 14i32
+
+    // 6. Stack-allocated Lower Convex Hull Pacer via `std/zcrudp`
+    pacer_res := zcrudp_pacer_new(2_000_000u32, 100_000u32, 10_000_000u32, 8_000u32, 1_000_000u64)
+    pacer := switch pacer_res {
+        Ok(p) => p
+        Err(_) => return 15i32
+    }
+    cold if not pacer.zcrudp_pacer_can_send(1_001_000u64, 1200u32) => return 16i32
+    cold if pacer.zcrudp_pacer_consume(1200u32) != ZCRUDP_OK => return 17i32
+    cold if pacer.zcrudp_pacer_on_owd(1_010_000u64, 12_000u32, 1200u32, 0u8) != ZCRUDP_OK => return 18i32
+    cold if pacer.base.inflight_bytes != 0u32 or pacer.hull.count == 0u8 => return 19i32
+
+    0i32
+}

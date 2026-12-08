@@ -1,0 +1,612 @@
+// projects/zcrudp_node/src/protocol.zc — ZC 3.0 Zero-Malloc ZCRUDP Node Protocol & Transports
+
+import "std/net"
+import "std/io_uring"
+import "std/dataplane"
+import "std/stream"
+import "std/zcrudp"
+cimport "zcrudp_fec_ge.h"
+
+pub const NODE_MAGIC: u16 := 0x5A43u16
+pub const NODE_HDR_BYTES: u32 := 10u32
+pub const NODE_SHARD_BYTES: u32 := 64u32
+pub const NODE_PKT_BYTES: u32 := 74u32
+pub const NODE_DATA_SHARDS: u32 := 3u32
+pub const NODE_TOTAL_SHARDS: u32 := 4u32
+
+pub const NODE_FLAG_DATA: u12 := 0x001u12
+pub const NODE_FLAG_PARITY: u12 := 0x002u12
+pub const NODE_FLAG_RECOVERED: u12 := 0x004u12
+
+pub const MOCK_CAP_SLOTS: u32 := 8u32
+pub const MOCK_SLOT_BYTES: u32 := 128u32
+pub const MOCK_BUF_BYTES: i64 := 1024i64
+
+// Compact 80-bit (10-byte) bit-packed wire header (zero padding, zero alignment UB)
+pub packed struct NodeHdr {
+    pub magic: u16
+    pub seq: u32
+    pub shard_idx: u4
+    pub flags: u12
+    pub payload_len: u16
+}
+
+// Cache-friendly Structure-of-Arrays peer telemetry
+pub soa struct PeerMetrics {
+    pub tx_pkts: u32
+    pub rx_pkts: u32
+    pub tx_bytes: u64
+    pub rx_bytes: u64
+    pub fec_recovered: u32
+    pub last_seq: u32
+}
+
+// Compile-time CRC-8 (poly 0x1D) mix function + static const lookup table (0 ns runtime init)
+comptime fn ct_crc8_step(b_in: u8) -> u8 {
+    crc := u32(b_in)
+    for _bit in 0..8 {
+        if (crc & 0x80u32) != 0u32 {
+            crc = ((crc << 1u32) ^ 0x1Du32) & 0xFFu32
+        } else {
+            crc = (crc << 1u32) & 0xFFu32
+        }
+    }
+    u8(crc)
+}
+
+pub const CRC8_LUT: u8[256] := comptime {
+    tbl: u8[256] := [0u8; 256]
+    for i in 0..256 {
+        tbl[i] = ct_crc8_step(u8(i))
+    }
+    tbl
+}
+
+// Static zero-cost compile-time interface for batched packet transports (ZERO vtable!)
+pub contract PacketTransport[T] {
+    fn send_burst(mut t: T, port: u16, const buf: u8[], pkt_len: u32, count: u32) -> u32 ! i32
+    fn recv_burst(mut t: T, mut buf: u8[], pkt_stride: u32, max_count: u32) -> u32 ! i32
+}
+
+// Transport #1: Real OS loopback UDP + Linux io_uring batched I/O
+// (ZC E2006 enforces zero raw pointers / opaque handles inside relocatable structs, so
+// UringTransport manages scoped OS UdpSocket + IoUring handles per burst with 0 leaked FDs.)
+pub struct UringTransport {
+    pub entries: u32
+    pub try_sqpoll: bool
+    pub timeout_ms: u32
+    pub native_uring: bool
+    pub last_in_flight: u32
+    pub tx_total: u32
+    pub rx_total: u32
+    pub last_port: u16
+    pub slots: u8[1024]
+    pub lens: u32[8]
+    pub head: u32
+    pub tail: u32
+    pub queued: u32
+}
+
+pub fn uring_transport_new(entries: u32, try_sqpoll: bool, timeout_ms: u32) -> UringTransport {
+    UringTransport {
+        entries: entries,
+        try_sqpoll: try_sqpoll,
+        timeout_ms: timeout_ms,
+        native_uring: false,
+        last_in_flight: 0u32,
+        tx_total: 0u32,
+        rx_total: 0u32,
+        last_port: 0u16,
+        slots: [0u8; 1024],
+        lens: [0u32; 8],
+        head: 0u32,
+        tail: 0u32,
+        queued: 0u32,
+    }
+}
+
+pub fn send_burst(
+    mut t: UringTransport,
+    port: u16,
+    const buf: u8[],
+    pkt_len: u32,
+    count: u32,
+) -> u32 ! i32 {
+    cold if port == 0u16 or pkt_len > MOCK_SLOT_BYTES => return Err(-22i32)
+    need := i64(pkt_len) * i64(count)
+    cold if need > buf.len => return Err(-22i32)
+    cold if t.queued + count > MOCK_CAP_SLOTS => return Err(-105i32)
+    cold if count == 0u32 => return Ok(0u32)
+
+    server := udp_bind_loopback(0u16)?
+    client := switch udp_bind_loopback(0u16) {
+        Ok(s) => s
+        Err(e) => {
+            udp_close(server)
+            return Err(e)
+        }
+    }
+    to_res := udp_set_recv_timeout_ms(server, t.timeout_ms)
+    switch to_res {
+        Ok(_) => {}
+        Err(e) => {
+            udp_close(client)
+            udp_close(server)
+            return Err(e)
+        }
+    }
+    ring := switch uring_open(t.entries, t.try_sqpoll) {
+        Ok(r) => r
+        Err(e) => {
+            udp_close(client)
+            udp_close(server)
+            return Err(e)
+        }
+    }
+
+    srv_port := udp_local_port(server)
+    t.native_uring = uring_is_native(ring)
+
+    sent := switch uring_send_batch_loopback(ring, client, srv_port, buf, pkt_len, count) {
+        Ok(n) => n
+        Err(e) => {
+            _cl := uring_close(ring)
+            udp_close(client)
+            udp_close(server)
+            return Err(e)
+        }
+    }
+
+    stage := [0u8; 1024]
+    stage_need := i64(pkt_len) * i64(sent)
+    got := 0u32
+    for _attempt in 0..4000 {
+        if got == sent => stop
+        off_b := i64(got) * i64(pkt_len)
+        rem := sent - got
+        n := switch uring_recv_batch(ring, server, mut stage[off_b..stage_need], pkt_len, rem) {
+            Ok(v) => v
+            Err(e) => {
+                _cl := uring_close(ring)
+                udp_close(client)
+                udp_close(server)
+                return Err(e)
+            }
+        }
+        got = got + n
+    }
+
+    t.last_in_flight = uring_in_flight(ring)
+    close_res := uring_close(ring)
+    udp_close(client)
+    udp_close(server)
+    _cl_ok := close_res?
+
+    for k in 0..i64(got) {
+        slot_idx := i64(t.tail)
+        dst_base := slot_idx * i64(MOCK_SLOT_BYTES)
+        src_base := k * i64(pkt_len)
+        for j in 0..i64(pkt_len) {
+            t.slots[dst_base + j] = stage[src_base + j]
+        }
+        t.lens[slot_idx] = pkt_len
+        t.tail = (t.tail + 1u32) % MOCK_CAP_SLOTS
+        t.queued += 1u32
+    }
+    t.tx_total += sent
+    t.last_port = port
+    Ok(sent)
+}
+
+pub fn recv_burst(
+    mut t: UringTransport,
+    mut buf: u8[],
+    pkt_stride: u32,
+    max_count: u32,
+) -> u32 ! i32 {
+    cold if max_count > 0u32 and pkt_stride == 0u32 => return Err(-22i32)
+    cap_need := i64(pkt_stride) * i64(max_count)
+    cold if cap_need > buf.len => return Err(-22i32)
+
+    to_pop := min(t.queued, max_count)
+    for k in 0..i64(to_pop) {
+        slot_idx := i64(t.head)
+        src_base := slot_idx * i64(MOCK_SLOT_BYTES)
+        dst_base := k * i64(pkt_stride)
+        plen := t.lens[slot_idx]
+        copy_n := min(i64(plen), i64(pkt_stride))
+        for j in 0..copy_n {
+            buf[dst_base + j] = t.slots[src_base + j]
+        }
+        for j in copy_n..i64(pkt_stride) {
+            buf[dst_base + j] = 0u8
+        }
+        t.head = (t.head + 1u32) % MOCK_CAP_SLOTS
+        t.queued -= 1u32
+    }
+    t.rx_total += to_pop
+    Ok(to_pop)
+}
+
+// Transport #2: Zero-Syscall Shared-Memory UMEM 4-Ring Data Plane (Brique 8 Coprime Stride)
+// (ZC E2006 enforces zero opaque handles inside relocatable structs, so ShmUmemTransport
+// runs a scoped UmemChannel per burst with 0 hot-path syscalls and 0 leaked mappings.)
+pub struct ShmUmemTransport {
+    pub frame_count: u32
+    pub frame_size: u32
+    pub coprime_stride: bool
+    pub frame_stride: u32
+    pub hot_syscalls: u64
+    pub last_in_flight: u32
+    pub tx_total: u32
+    pub rx_total: u32
+    pub last_port: u16
+    pub slots: u8[1024]
+    pub lens: u32[8]
+    pub head: u32
+    pub tail: u32
+    pub queued: u32
+}
+
+pub fn shm_umem_transport_new(
+    frame_count: u32,
+    frame_size: u32,
+    coprime_stride: bool,
+) -> ShmUmemTransport {
+    ShmUmemTransport {
+        frame_count: frame_count,
+        frame_size: frame_size,
+        coprime_stride: coprime_stride,
+        frame_stride: 0u32,
+        hot_syscalls: 0u64,
+        last_in_flight: 0u32,
+        tx_total: 0u32,
+        rx_total: 0u32,
+        last_port: 0u16,
+        slots: [0u8; 1024],
+        lens: [0u32; 8],
+        head: 0u32,
+        tail: 0u32,
+        queued: 0u32,
+    }
+}
+
+pub fn send_burst(
+    mut t: ShmUmemTransport,
+    port: u16,
+    const buf: u8[],
+    pkt_len: u32,
+    count: u32,
+) -> u32 ! i32 {
+    cold if port == 0u16 or pkt_len > MOCK_SLOT_BYTES => return Err(-22i32)
+    need := i64(pkt_len) * i64(count)
+    cold if need > buf.len => return Err(-22i32)
+    cold if t.queued + count > MOCK_CAP_SLOTS => return Err(-105i32)
+    cold if count == 0u32 => return Ok(0u32)
+
+    ch := umem_open(t.frame_count, t.frame_size, t.coprime_stride)?
+    t.frame_stride = umem_frame_stride(ch)
+
+    sent := switch umem_send_batch(ch, buf, pkt_len, count) {
+        Ok(n) => n
+        Err(e) => {
+            _cl := umem_close(ch)
+            return Err(e)
+        }
+    }
+
+    stage := [0u8; 1024]
+    stage_need := i64(pkt_len) * i64(sent)
+    got := switch umem_recv_batch(ch, mut stage[0..stage_need], pkt_len, sent) {
+        Ok(n) => n
+        Err(e) => {
+            _cl := umem_close(ch)
+            return Err(e)
+        }
+    }
+
+    t.hot_syscalls += umem_hot_syscalls(ch)
+    t.last_in_flight = umem_in_flight(ch)
+    _cl_ok := umem_close(ch)?
+
+    for k in 0..i64(got) {
+        slot_idx := i64(t.tail)
+        dst_base := slot_idx * i64(MOCK_SLOT_BYTES)
+        src_base := k * i64(pkt_len)
+        for j in 0..i64(pkt_len) {
+            t.slots[dst_base + j] = stage[src_base + j]
+        }
+        t.lens[slot_idx] = pkt_len
+        t.tail = (t.tail + 1u32) % MOCK_CAP_SLOTS
+        t.queued += 1u32
+    }
+    t.tx_total += sent
+    t.last_port = port
+    Ok(sent)
+}
+
+pub fn recv_burst(
+    mut t: ShmUmemTransport,
+    mut buf: u8[],
+    pkt_stride: u32,
+    max_count: u32,
+) -> u32 ! i32 {
+    cold if max_count > 0u32 and pkt_stride == 0u32 => return Err(-22i32)
+    cap_need := i64(pkt_stride) * i64(max_count)
+    cold if cap_need > buf.len => return Err(-22i32)
+
+    to_pop := min(t.queued, max_count)
+    for k in 0..i64(to_pop) {
+        slot_idx := i64(t.head)
+        src_base := slot_idx * i64(MOCK_SLOT_BYTES)
+        dst_base := k * i64(pkt_stride)
+        plen := t.lens[slot_idx]
+        copy_n := min(i64(plen), i64(pkt_stride))
+        for j in 0..copy_n {
+            buf[dst_base + j] = t.slots[src_base + j]
+        }
+        for j in copy_n..i64(pkt_stride) {
+            buf[dst_base + j] = 0u8
+        }
+        t.head = (t.head + 1u32) % MOCK_CAP_SLOTS
+        t.queued -= 1u32
+    }
+    t.rx_total += to_pop
+    Ok(to_pop)
+}
+
+// Transport #3: Zero-heap deterministic in-memory ring buffer for offline testing
+pub struct MockTransport {
+    pub slots: u8[1024]
+    pub lens: u32[8]
+    pub head: u32
+    pub tail: u32
+    pub queued: u32
+    pub tx_total: u32
+    pub rx_total: u32
+    pub last_port: u16
+}
+
+pub fn mock_transport_new() -> MockTransport {
+    MockTransport {
+        slots: [0u8; 1024],
+        lens: [0u32; 8],
+        head: 0u32,
+        tail: 0u32,
+        queued: 0u32,
+        tx_total: 0u32,
+        rx_total: 0u32,
+        last_port: 0u16,
+    }
+}
+
+pub fn send_burst(
+    mut t: MockTransport,
+    port: u16,
+    const buf: u8[],
+    pkt_len: u32,
+    count: u32,
+) -> u32 ! i32 {
+    cold if port == 0u16 or pkt_len > MOCK_SLOT_BYTES => return Err(-22i32)
+    need := i64(pkt_len) * i64(count)
+    cold if need > buf.len => return Err(-22i32)
+    cold if t.queued + count > MOCK_CAP_SLOTS => return Err(-105i32)
+
+    for k in 0..i64(count) {
+        slot_idx := i64(t.tail)
+        dst_base := slot_idx * i64(MOCK_SLOT_BYTES)
+        src_base := k * i64(pkt_len)
+        for j in 0..i64(pkt_len) {
+            t.slots[dst_base + j] = buf[src_base + j]
+        }
+        t.lens[slot_idx] = pkt_len
+        t.tail = (t.tail + 1u32) % MOCK_CAP_SLOTS
+        t.queued += 1u32
+    }
+    t.tx_total += count
+    t.last_port = port
+    Ok(count)
+}
+
+pub fn recv_burst(
+    mut t: MockTransport,
+    mut buf: u8[],
+    pkt_stride: u32,
+    max_count: u32,
+) -> u32 ! i32 {
+    cold if max_count > 0u32 and pkt_stride == 0u32 => return Err(-22i32)
+    cap_need := i64(pkt_stride) * i64(max_count)
+    cold if cap_need > buf.len => return Err(-22i32)
+
+    to_pop := min(t.queued, max_count)
+    for k in 0..i64(to_pop) {
+        slot_idx := i64(t.head)
+        src_base := slot_idx * i64(MOCK_SLOT_BYTES)
+        dst_base := k * i64(pkt_stride)
+        plen := t.lens[slot_idx]
+        copy_n := min(i64(plen), i64(pkt_stride))
+        for j in 0..copy_n {
+            buf[dst_base + j] = t.slots[src_base + j]
+        }
+        for j in copy_n..i64(pkt_stride) {
+            buf[dst_base + j] = 0u8
+        }
+        t.head = (t.head + 1u32) % MOCK_CAP_SLOTS
+        t.queued -= 1u32
+    }
+    t.rx_total += to_pop
+    Ok(to_pop)
+}
+
+// Contract-bounded generic burst transfer (monomorphized statically, zero vtable!)
+pub fn transfer_burst[T: PacketTransport](
+    mut link: T,
+    dst_port: u16,
+    const tx_buf: u8[],
+    mut rx_buf: u8[],
+    pkt_len: u32,
+    count: u32,
+) -> u32 ! i32 {
+    sent := link.send_burst(dst_port, tx_buf, pkt_len, count)?
+    cold if sent == 0u32 => return Ok(0u32)
+    got := link.recv_burst(rx_buf, pkt_len, sent)?
+    Ok(got)
+}
+
+// Multi-transport contract-bounded relay (bridges any two PacketTransport implementations)
+pub fn relay_burst[A: PacketTransport, B: PacketTransport](
+    mut src: A,
+    mut dst: B,
+    dst_port: u16,
+    mut scratch: u8[],
+    pkt_len: u32,
+    max_count: u32,
+) -> u32 ! i32 {
+    got := src.recv_burst(scratch, pkt_len, max_count)?
+    cold if got == 0u32 => return Ok(0u32)
+    need := i64(pkt_len) * i64(got)
+    cold if need > scratch.len => return Err(-22i32)
+    dst.send_burst(dst_port, scratch[0..need], pkt_len, got)
+}
+
+// Compute CRC-8 payload digest via comptime lookup table
+pub fn crc8_digest(const data: u8[]) -> u8 {
+    crc := 0u8
+    for i in 0..data.len {
+        crc = CRC8_LUT[crc ^ data[i]]
+    }
+    crc
+}
+
+// Pack NodeHdr into 10 big-endian network bytes
+pub fn node_pack_hdr(hdr: NodeHdr, mut wire: u8[]) -> u32 ! i32 {
+    cold if wire.len < i64(NODE_HDR_BYTES) => return Err(-22i32)
+    write_u16_be(wire, 0, hdr.magic)
+    write_u32_be(wire, 2, hdr.seq)
+    meta := (u16(hdr.shard_idx) << 12u16) | u16(hdr.flags)
+    write_u16_be(wire, 6, meta)
+    write_u16_be(wire, 8, hdr.payload_len)
+    Ok(NODE_HDR_BYTES)
+}
+
+// Unpack NodeHdr using std/stream zero-copy cursor
+pub fn node_unpack_hdr(const wire: u8[]) -> NodeHdr ! i32 {
+    cur := cursor_new(wire)
+    magic := cur.read_u16_be_cur(wire)?
+    seq := cur.read_u32_be_cur(wire)?
+    meta := cur.read_u16_be_cur(wire)?
+    plen := cur.read_u16_be_cur(wire)?
+    hdr := NodeHdr {
+        magic: magic,
+        seq: seq,
+        shard_idx: u4(meta >> 12u16),
+        flags: u12(meta & 0x0FFFu16),
+        payload_len: plen,
+    }
+    Ok(hdr)
+}
+
+// Parse full framed packet (header + exact payload slice) via std/stream cursor
+pub fn node_unpack_payload_crc(const wire: u8[]) -> (NodeHdr, u8) ! i32 {
+    cur := cursor_new(wire)
+    magic := cur.read_u16_be_cur(wire)?
+    cold if magic != NODE_MAGIC => return Err(-74i32)
+    seq := cur.read_u32_be_cur(wire)?
+    meta := cur.read_u16_be_cur(wire)?
+    plen := cur.read_u16_be_cur(wire)?
+    payload := cur.read_slice(wire, i64(plen))?
+    hdr := NodeHdr {
+        magic: magic,
+        seq: seq,
+        shard_idx: u4(meta >> 12u16),
+        flags: u12(meta & 0x0FFFu16),
+        payload_len: plen,
+    }
+    Ok((hdr, crc8_digest(payload)))
+}
+
+// Compute Cauchy GF(2^8) SIMD32 parity shard P = sum_{j=0..2} c_j * S_j
+pub fn fec_encode_parity(
+    const s0: u8[],
+    const s1: u8[],
+    const s2: u8[],
+    mut parity: u8[],
+) -> i32 ! i32 {
+    n := parity.len
+    cold if s0.len < n or s1.len < n or s2.len < n => return Err(-22i32)
+    for i in 0..n {
+        parity[i] = 0u8
+    }
+    lo := [0u8; 16]
+    hi := [0u8; 16]
+
+    c0 := zcrudp_cauchy_coeff(0u16, 0u16)
+    zcrudp_nibble_luts(c0, lo, hi)
+    zcrudp_fec_xor_simd32(parity, s0[0..n], lo, hi)
+
+    c1 := zcrudp_cauchy_coeff(0u16, 1u16)
+    zcrudp_nibble_luts(c1, lo, hi)
+    zcrudp_fec_xor_simd32(parity, s1[0..n], lo, hi)
+
+    c2 := zcrudp_cauchy_coeff(0u16, 2u16)
+    zcrudp_nibble_luts(c2, lo, hi)
+    zcrudp_fec_xor_simd32(parity, s2[0..n], lo, hi)
+
+    Ok(0i32)
+}
+
+// Recover one erased data shard `lost_idx` in {0, 1, 2} from the other 2 shards + Cauchy parity
+pub fn fec_recover_shard(
+    lost_idx: u16,
+    const keep_a: u8[],
+    keep_a_idx: u16,
+    const keep_b: u8[],
+    keep_b_idx: u16,
+    const parity: u8[],
+    mut out_shard: u8[],
+) -> i32 ! i32 {
+    n := out_shard.len
+    cold if keep_a.len < n or keep_b.len < n or parity.len < n or n > 64 => return Err(-22i32)
+
+    tmp := [0u8; 64]
+    for i in 0..n {
+        tmp[i] = parity[i]
+    }
+    lo := [0u8; 16]
+    hi := [0u8; 16]
+
+    ca := zcrudp_cauchy_coeff(0u16, keep_a_idx)
+    zcrudp_nibble_luts(ca, lo, hi)
+    zcrudp_fec_xor_simd32(mut tmp[0..n], keep_a[0..n], lo, hi)
+
+    cb := zcrudp_cauchy_coeff(0u16, keep_b_idx)
+    zcrudp_nibble_luts(cb, lo, hi)
+    zcrudp_fec_xor_simd32(mut tmp[0..n], keep_b[0..n], lo, hi)
+
+    cl := zcrudp_cauchy_coeff(0u16, lost_idx)
+    inv_cl := zcrudp_gf256_inv(cl)
+    zcrudp_nibble_luts(inv_cl, lo, hi)
+
+    for i in 0..n {
+        out_shard[i] = 0u8
+    }
+    zcrudp_fec_xor_simd32(out_shard, tmp[0..n], lo, hi)
+    Ok(0i32)
+}
+
+// Record a received packet into the SoA PeerMetrics table
+pub fn record_peer_rx(
+    mut peers: PeerMetrics[64],
+    peer_id: i64,
+    bytes: u64,
+    seq: u32,
+    recovered: bool,
+) {
+    cold if peer_id < 0 or peer_id >= 64 => return
+    peers[peer_id].rx_pkts += 1u32
+    peers[peer_id].rx_bytes += bytes
+    peers[peer_id].last_seq = seq
+    if recovered {
+        peers[peer_id].fec_recovered += 1u32
+    }
+}

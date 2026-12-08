@@ -1,0 +1,9 @@
+// std/time.zc — Heapless Monotonic Nanosecond Clock (ZC 3.0)
+
+extern "C" {
+    fn zc_std_now_ns() -> u64
+}
+
+pub fn now_ns() -> u64 {
+    zc_std_now_ns()
+}

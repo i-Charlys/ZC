@@ -1,0 +1,161 @@
+// Example 08: ZcLang v4.5 Showcase — Ergonomics, Generics, Result/?, Real Loopback UDP & Lock-Free Parallel
+// Zero malloc, zero lifetime annotations, 100% AARA-certified, strict ISO C11.
+
+import "std/net"
+import "std/time"
+import "std/io"
+
+struct FrameHeader {
+    magic: u32
+    seq: u32
+    payload_len: u16
+    flags: u16
+}
+
+impl FrameHeader {
+    fn new(seq: u32, payload_len: u16) -> FrameHeader {
+        FrameHeader {
+            flags: 0x0001u16,
+            payload_len: payload_len,
+            seq: seq,
+            magic: 0x5A434D34u32,
+        }
+    }
+
+    fn bump_seq(mut self, delta: u32) {
+        self.seq += delta
+        self.flags ^= 0x0002u16
+    }
+
+    fn header_checksum(self) -> u32 {
+        self.magic ^ self.seq ^ (u32(self.payload_len) << 16) ^ u32(self.flags)
+    }
+}
+
+fn xor_mask_block[const N: usize](mut dst: u8[N], src: u8[N], mask: u8) -> u8[N] {
+    for i in 0..N {
+        if i == 0 {
+            dst[i] = src[i] ^ mask
+            next
+        }
+        dst[i] = src[i] ^ ((mask + u8(i)) & 0xFFu8)
+    }
+    dst
+}
+
+fn encode_framed_packet[const N: usize](
+    hdr: FrameHeader,
+    payload: u8[N],
+    mut wire: u8[],
+) -> u32 ! i32 {
+    total := 12 + i64(N)
+    cold if wire.len < total => return Err(-28i32)
+    write_u32_be(wire, 0, hdr.magic)
+    write_u32_be(wire, 4, hdr.seq)
+    write_u16_be(wire, 8, hdr.payload_len)
+    write_u16_be(wire, 10, hdr.flags)
+    for i in 0..N {
+        wire[12 + i] = payload[i]
+    }
+    Ok(u32(total))
+}
+
+fn decode_framed_header(wire: const u8[], expected_magic: u32) -> FrameHeader ! i32 {
+    cold if wire.len < 12 => return Err(-22i32)
+    magic := read_u32_be(wire, 0)
+    cold if magic != expected_magic => return Err(-74i32)
+    seq := read_u32_be(wire, 4)
+    plen := read_u16_be(wire, 8)
+    flags := read_u16_be(wire, 10)
+    Ok(FrameHeader {
+        magic: magic,
+        seq: seq,
+        payload_len: plen,
+        flags: flags,
+    })
+}
+
+fn run_loopback_roundtrip() -> i64 ! i32 {
+    tx := udp_bind_loopback(0u16)?
+    rx := udp_bind_loopback(0u16)?
+    rx_port := udp_local_port(rx)
+
+    hdr := FrameHeader.new(40u32, 16u16)
+    hdr.bump_seq(2u32)
+
+    raw_payload := [0u8; 16]
+    for i in 0..16 {
+        raw_payload[i] = u8((i * 7 + 3) & 255)
+    }
+    masked := xor_mask_block([0u8; 16], raw_payload, 0x5Au8)
+
+    tx_wire := [0u8; 64]
+    frame_len := encode_framed_packet(hdr, masked, mut tx_wire[0..64])?
+    sent := udp_send_loopback(tx, rx_port, tx_wire[0..i64(frame_len)])?
+
+    rx_wire := [0u8; 64]
+    recvd := udp_recv(rx, mut rx_wire[0..64])?
+
+    udp_close(tx)
+    udp_close(rx)
+
+    cold if sent != recvd => return Err(-5i32)
+
+    decoded := decode_framed_header(rx_wire[0..i64(recvd)], 0x5A434D34u32)?
+    payload_sum := 0i64
+    for i in 0..16 {
+        b := rx_wire[12 + i]
+        if i >= i64(decoded.payload_len) {
+            stop
+        }
+        payload_sum += i64(b)
+    }
+    Ok(payload_sum + i64(decoded.seq) + i64(decoded.header_checksum()))
+}
+
+fn run_lockfree_stage(seed: i64) -> i64 {
+    ch := pipe i64[16]
+    let (_, acc) = parallel(
+        {
+            for i in 0..8 {
+                v := seed + i * 3
+                ch.send(v)
+            }
+            0
+        },
+        {
+            total := 0
+            got := 0
+            while got < 8 {
+                switch ch.recv() {
+                    Some(v) => {
+                        total += v
+                        got += 1
+                    }
+                    None => {
+                        stop
+                    }
+                }
+            }
+            total
+        },
+        seed,
+    )
+    acc
+}
+
+fn main() -> i64 {
+    t0 := now_ns()
+    rt := run_loopback_roundtrip()
+    udp_val := switch rt {
+        Ok(v) => v
+        Err(e) => i64(e)
+    }
+    par_val := run_lockfree_stage(udp_val & 0xFF)
+    t1 := now_ns()
+    elapsed_ok := if t1 >= t0 { 1 } else { 0 }
+    print_i64("v45_udp_val", udp_val)
+    print_i64("v45_par_val", par_val)
+    print_i64("v45_time_mono", elapsed_ok)
+    0
+}

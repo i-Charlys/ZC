@@ -1,0 +1,62 @@
+{
+  "name": "zc-lang",
+  "displayName": "ZC Language (X-Ray LSP & Formatter)",
+  "description": "Syntax highlighting, live AARA/Storage/BCE X-Ray inlay hints, struct layout hover, UFCS completion, and canonical formatting for ZC.",
+  "version": "1.0.0",
+  "publisher": "zcmath",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:zc"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "zc",
+        "aliases": [
+          "ZC",
+          "ZcLang",
+          "zc"
+        ],
+        "extensions": [
+          ".zc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zc",
+        "scopeName": "source.zc",
+        "path": "./syntaxes/zc.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "ZC Language",
+      "properties": {
+        "zc.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the `zc` executable or the `zcmath` workspace root containing `zclang/lsp_server.py`. Leave empty to auto-detect from the open workspace."
+        },
+        "zc.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Path to the Python 3 interpreter used to run `python3 -B -m zclang.lsp_server`."
+        },
+        "zc.inlayHints.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable live X-Ray AARA stack bound, BCE/Farkas, and VarArray storage-coloring inlay hints."
+        }
+      }
+    }
+  }
+}

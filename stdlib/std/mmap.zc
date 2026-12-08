@@ -1,0 +1,74 @@
+// std/mmap.zc — Persistent Zero-Syscall Memory-Mapped Files (ZC 3.0)
+
+pub opaque MappedFile
+
+extern "C" {
+    fn zc_std_mmap_open_ro(path: const *u8, path_len: i64, out_err: *i32) -> MappedFile
+    fn zc_std_mmap_open_rw(
+        path: const *u8,
+        path_len: i64,
+        size_bytes: u64,
+        out_err: *i32,
+    ) -> MappedFile
+    fn zc_std_mmap_is_valid(mf: MappedFile) -> bool
+    fn zc_std_mmap_len(mf: MappedFile) -> u64
+    fn zc_std_mmap_read(mf: MappedFile, offset: u64, dst: *u8, dst_len: i64) -> i64
+    fn zc_std_mmap_write(mf: MappedFile, offset: u64, src: const *u8, src_len: i64) -> i64
+    fn zc_std_mmap_sync(mf: MappedFile) -> i32
+    fn zc_std_mmap_close(mf: MappedFile)
+}
+
+pub fn mmap_open_ro(const path: u8[]) -> MappedFile ! i32 {
+    err_buf := [0i32; 1]
+    mf := zc_std_mmap_open_ro(as_bytes_ptr(path), path.len, as_ptr(err_buf))
+    if zc_std_mmap_is_valid(mf) {
+        Ok(mf)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn mmap_open_rw(const path: u8[], size_bytes: u64) -> MappedFile ! i32 {
+    err_buf := [0i32; 1]
+    mf := zc_std_mmap_open_rw(as_bytes_ptr(path), path.len, size_bytes, as_ptr(err_buf))
+    if zc_std_mmap_is_valid(mf) {
+        Ok(mf)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn mmap_len(mf: MappedFile) -> u64 {
+    zc_std_mmap_len(mf)
+}
+
+pub fn mmap_read(mf: MappedFile, offset: u64, mut dst: u8[]) -> u64 ! i32 {
+    rc := zc_std_mmap_read(mf, offset, as_mut_bytes_ptr(dst), dst.len)
+    if rc < 0i64 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u64)
+    }
+}
+
+pub fn mmap_write(mf: MappedFile, offset: u64, const src: u8[]) -> u64 ! i32 {
+    rc := zc_std_mmap_write(mf, offset, as_bytes_ptr(src), src.len)
+    if rc < 0i64 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u64)
+    }
+}
+
+pub fn mmap_sync(mf: MappedFile) -> i32 ! i32 {
+    rc := zc_std_mmap_sync(mf)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn mmap_close(mf: MappedFile) {
+    zc_std_mmap_close(mf)
+}
