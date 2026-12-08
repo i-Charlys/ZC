@@ -1,0 +1,132 @@
+// std/quorum.zc — 1-Instruction Quorums, 27-Byte 3-SF Codebook & Exact Spectral Stability.
+// Canonical zero-mut wrapper over `csrc/zcvid_quorum_spectral.h`.
+// Provides L1-resident 121-quorum zero-split-brain masks (H_11 \ {0}),
+// 27-byte Sperner 3-sunflower-free 8-bit signatures (U_8), and exact integer
+// Collatz-Wielandt spectral contraction / lower-bound certification (0 floats, 0 malloc).
+
+cimport "zcvid_quorum_spectral.h"
+
+pub const QUORUM11_COUNT: u64 := 121u64
+pub const QUORUM11_NODES: u32 := 10u32
+pub const QUORUM11_FULL_NODES: u32 := 11u32
+pub const QUORUM11_MASK_MAX: u16 := 1023u16
+pub const QUORUM11_FULL_MASK_MAX: u16 := 2047u16
+
+pub const CODEBOOK_U8_COUNT: u64 := 27u64
+pub const CODEBOOK_U8_BITS: u32 := 8u32
+
+pub const SPECTRAL_MAX_DIM: u64 := 64u64
+
+// --- 1. Quorum11: 121 Pairwise-Intersecting 10-Bit Quorums (242 Bytes in L1) ---
+
+pub fn quorum11_mask(idx: u64) -> u16 {
+    zc_quorum11_mask(idx)
+}
+
+pub fn quorum11_full_mask(idx: u64) -> u16 {
+    zc_quorum11_full_mask(idx)
+}
+
+pub fn quorum11_get(idx: u64) -> ZcQuorum11 {
+    zc_quorum11_get(idx)
+}
+
+pub fn quorum11_intersects(a: u16, b: u16) -> bool {
+    zc_quorum11_intersects(a, b)
+}
+
+pub fn quorum11_overlap(a: u16, b: u16) -> u16 {
+    zc_quorum11_overlap(a, b)
+}
+
+pub fn quorum11_find(mask: u16) -> i32 {
+    zc_quorum11_find(mask)
+}
+
+pub fn quorum11_is_member(mask: u16) -> bool {
+    zc_quorum11_is_member(mask)
+}
+
+pub fn quorum11_full_find(full_mask: u16) -> i32 {
+    zc_quorum11_full_find(full_mask)
+}
+
+pub fn quorum11_full_is_member(full_mask: u16) -> bool {
+    zc_quorum11_full_is_member(full_mask)
+}
+
+pub fn quorum11_size(mask: u16) -> u8 {
+    zc_quorum11_size(mask)
+}
+
+// --- 2. CodebookU8: 27 Sperner 3-Sunflower-Free 8-Bit Signatures (27 Bytes) ---
+
+pub fn codebook_u8_mask(idx: u64) -> u8 {
+    zc_codebook_u8_mask(idx)
+}
+
+pub fn codebook_u8_get(idx: u64) -> ZcCodebookU8 {
+    zc_codebook_u8_get(idx)
+}
+
+pub fn codebook_u8_find(mask: u8) -> i32 {
+    zc_codebook_u8_find(mask)
+}
+
+pub fn codebook_u8_is_member(mask: u8) -> bool {
+    zc_codebook_u8_is_member(mask)
+}
+
+pub fn codebook_u8_is_sperner_pair(a: u8, b: u8) -> bool {
+    zc_codebook_u8_is_sperner_pair(a, b)
+}
+
+pub fn codebook_u8_check_no_3sunflower(a: u8, b: u8, c: u8) -> bool {
+    zc_codebook_u8_check_no_3sunflower(a, b, c)
+}
+
+// --- 3. Exact Integer Collatz-Wielandt Spectral Stability Verifier (0 Floats) ---
+
+pub fn spectral_verify_contraction(
+    n: u64,
+    const matrix: u64[],
+    denom: u64,
+    const witness: u64[],
+) -> bool {
+    cold if n == 0u64 => return false
+    cold if (u64(matrix.len) / n) < n => return false
+    cold if u64(witness.len) < n => return false
+    zc_spectral_verify_contraction_u64(n, as_ptr(matrix), denom, as_ptr(witness))
+}
+
+pub fn spectral_verify_lower_bound(
+    n: u64,
+    const matrix: u64[],
+    r_lb: u64,
+    const witness: u64[],
+) -> bool {
+    cold if n == 0u64 => return false
+    cold if (u64(matrix.len) / n) < n => return false
+    cold if u64(witness.len) < n => return false
+    zc_spectral_verify_lower_bound_u64(n, as_ptr(matrix), r_lb, as_ptr(witness))
+}
+
+pub fn spectral_find_contraction_witness(
+    n: u64,
+    const matrix: u64[],
+    denom: u64,
+    witness_out: u64[],
+    max_iters: u64,
+) -> bool {
+    cold if n == 0u64 => return false
+    cold if n > SPECTRAL_MAX_DIM => return false
+    cold if (u64(matrix.len) / n) < n => return false
+    cold if u64(witness_out.len) < n => return false
+    zc_spectral_find_contraction_witness(
+        n,
+        as_ptr(matrix),
+        denom,
+        as_ptr(witness_out),
+        max_iters,
+    )
+}
