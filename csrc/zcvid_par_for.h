@@ -125,21 +125,19 @@ typedef struct {
 
 typedef struct {
     uint32_t worker_id;
-    uint32_t init_epoch;
 } ZcParPoolWorkerArg;
 
 typedef struct {
     _Alignas(ZC_PAR_CACHELINE) atomic_uint busy;
-    _Alignas(ZC_PAR_CACHELINE) atomic_uint epoch;
     _Alignas(ZC_PAR_CACHELINE) atomic_uint done_count;
     _Alignas(ZC_PAR_CACHELINE) atomic_uint sleeping;
     _Alignas(ZC_PAR_CACHELINE) atomic_uint shutdown;
-    uint32_t active_threads;
     uint32_t spawned;
     pthread_mutex_t mtx;
     pthread_cond_t cv;
     pthread_t threads[ZC_PAR_MAX_THREADS];
     ZcParPoolWorkerArg wargs[ZC_PAR_MAX_THREADS];
+    _Alignas(ZC_PAR_CACHELINE) atomic_uint req_epoch[ZC_PAR_MAX_THREADS];
     ZcParTaskSlot slots[ZC_PAR_MAX_THREADS];
 } ZcParPool;
 
@@ -152,10 +150,10 @@ static void *zc_par_pool_worker_main(void *arg) {
     ZcParPoolWorkerArg *wa = (ZcParPoolWorkerArg *)arg;
     uint32_t wid = wa->worker_id;
     ZcParPool *pool = &g_zc_par_pool;
-    uint32_t seen_epoch = wa->init_epoch;
+    uint32_t seen_epoch = 0u;
 
     for (;;) {
-        uint32_t cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+        uint32_t cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_acquire);
         uint32_t spins = 0u;
         while (cur == seen_epoch) {
             if (atomic_load_explicit(&pool->shutdown, memory_order_acquire) != 0u) {
@@ -164,15 +162,15 @@ static void *zc_par_pool_worker_main(void *arg) {
             if (spins < 8192u) {
                 zc_par_cpu_relax();
                 spins += 1u;
-                cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+                cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_acquire);
             } else {
                 (void)pthread_mutex_lock(&pool->mtx);
-                (void)atomic_fetch_add_explicit(&pool->sleeping, 1u, memory_order_acq_rel);
-                cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+                (void)atomic_fetch_add_explicit(&pool->sleeping, 1u, memory_order_seq_cst);
+                cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_seq_cst);
                 while (cur == seen_epoch &&
-                       atomic_load_explicit(&pool->shutdown, memory_order_acquire) == 0u) {
+                       atomic_load_explicit(&pool->shutdown, memory_order_seq_cst) == 0u) {
                     (void)pthread_cond_wait(&pool->cv, &pool->mtx);
-                    cur = atomic_load_explicit(&pool->epoch, memory_order_acquire);
+                    cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_seq_cst);
                 }
                 (void)atomic_fetch_sub_explicit(&pool->sleeping, 1u, memory_order_release);
                 (void)pthread_mutex_unlock(&pool->mtx);
@@ -183,13 +181,11 @@ static void *zc_par_pool_worker_main(void *arg) {
         if (atomic_load_explicit(&pool->shutdown, memory_order_acquire) != 0u) {
             return NULL;
         }
-        if (wid < pool->active_threads) {
-            ZcParTaskSlot *slot = &pool->slots[wid];
-            if (slot->chunk_lo < slot->chunk_hi && slot->fn != NULL) {
-                slot->fn(slot->chunk_lo, slot->chunk_hi, wid, slot->ctx);
-            }
-            (void)atomic_fetch_add_explicit(&pool->done_count, 1u, memory_order_release);
+        ZcParTaskSlot *slot = &pool->slots[wid];
+        if (slot->chunk_lo < slot->chunk_hi && slot->fn != NULL) {
+            slot->fn(slot->chunk_lo, slot->chunk_hi, wid, slot->ctx);
         }
+        (void)atomic_fetch_add_explicit(&pool->done_count, 1u, memory_order_release);
     }
 }
 
@@ -202,15 +198,15 @@ static void zc_par_pool_shutdown(void) {
         return;
     }
     (void)pthread_mutex_lock(&pool->mtx);
-    atomic_store_explicit(&pool->shutdown, 1u, memory_order_release);
+    atomic_store_explicit(&pool->shutdown, 1u, memory_order_seq_cst);
     (void)pthread_cond_broadcast(&pool->cv);
     (void)pthread_mutex_unlock(&pool->mtx);
     for (uint32_t k = 1u; k <= pool->spawned; ++k) {
         (void)pthread_join(pool->threads[k], NULL);
+        atomic_store_explicit(&pool->req_epoch[k], 0u, memory_order_relaxed);
     }
     pool->spawned = 0u;
     atomic_store_explicit(&pool->shutdown, 0u, memory_order_relaxed);
-    atomic_store_explicit(&pool->epoch, 0u, memory_order_relaxed);
 }
 
 #elif defined(_WIN32)
@@ -283,10 +279,9 @@ static inline void zc_par_for_range(
 
         /* Lazy-spawn persistent workers up to need_workers (0 malloc, reused across all loops) */
         if (pool->spawned < need_workers) {
-            uint32_t cur_epoch = atomic_load_explicit(&pool->epoch, memory_order_relaxed);
             for (uint32_t k = pool->spawned + 1u; k <= need_workers; ++k) {
                 pool->wargs[k].worker_id = k;
-                pool->wargs[k].init_epoch = cur_epoch;
+                atomic_store_explicit(&pool->req_epoch[k], 0u, memory_order_relaxed);
                 if (pthread_create(&pool->threads[k], NULL, zc_par_pool_worker_main, &pool->wargs[k]) == 0) {
                     pool->spawned = k;
                 } else {
@@ -317,10 +312,11 @@ static inline void zc_par_for_range(
             pool->slots[k].worker_id = k;
             pool->slots[k].started = 1u;
         }
-        pool->active_threads = eff_p;
         atomic_store_explicit(&pool->done_count, 0u, memory_order_relaxed);
-        (void)atomic_fetch_add_explicit(&pool->epoch, 1u, memory_order_release);
-        if (atomic_load_explicit(&pool->sleeping, memory_order_acquire) > 0u) {
+        for (uint32_t k = 1u; k < eff_p; ++k) {
+            (void)atomic_fetch_add_explicit(&pool->req_epoch[k], 1u, memory_order_seq_cst);
+        }
+        if (atomic_load_explicit(&pool->sleeping, memory_order_seq_cst) > 0u) {
             (void)pthread_mutex_lock(&pool->mtx);
             (void)pthread_cond_broadcast(&pool->cv);
             (void)pthread_mutex_unlock(&pool->mtx);

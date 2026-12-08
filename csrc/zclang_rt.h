@@ -6643,8 +6643,8 @@ static inline zc_f32x8 zc_rt_f32x8_load_f32(const float *p) {
     return r;
 #elif defined(ZC_RT_SIMD256_SSE)
     zc_f32x8 r;
-    r.lo = _mm_loadu_ps(p);
-    r.hi = _mm_loadu_ps(p + 4u);
+    r.lo.v = _mm_loadu_ps(p);
+    r.hi.v = _mm_loadu_ps(p + 4u);
     return r;
 #else
     zc_f32x8 r;
@@ -6660,8 +6660,8 @@ static inline void zc_rt_f32x8_store_f32(float *p, zc_f32x8 v) {
 #elif defined(ZC_RT_SIMD256_AVX2)
     _mm256_storeu_ps(p, v.v);
 #elif defined(ZC_RT_SIMD256_SSE)
-    _mm_storeu_ps(p, v.lo);
-    _mm_storeu_ps(p + 4u, v.hi);
+    _mm_storeu_ps(p, v.lo.v);
+    _mm_storeu_ps(p + 4u, v.hi.v);
 #else
     memcpy(p, v.lanes, 8u * sizeof(float));
 #endif
@@ -6680,8 +6680,8 @@ static inline zc_f32x8 zc_rt_f32x8_neg(zc_f32x8 a) {
 #elif defined(ZC_RT_SIMD256_SSE)
     zc_f32x8 r;
     __m128 sign = _mm_set1_ps(-0.0f);
-    r.lo = _mm_xor_ps(a.lo, sign);
-    r.hi = _mm_xor_ps(a.hi, sign);
+    r.lo.v = _mm_xor_ps(a.lo.v, sign);
+    r.hi.v = _mm_xor_ps(a.hi.v, sign);
     return r;
 #else
     zc_f32x8 r;
