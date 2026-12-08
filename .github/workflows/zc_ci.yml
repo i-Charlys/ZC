@@ -1,0 +1,262 @@
+name: ZC Multi-OS CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: zc-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-gcc:
+    name: Linux GCC (CMake + CTest + UBSan/ASan + Python + ZC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure & build all C11 targets (GCC)
+        run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=gcc
+          cmake --build build -j
+
+      - name: Run full CTest suite (25 targets)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run strict UBSan + ASan verification
+        run: |
+          set -euo pipefail
+          SAN_FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -UNDEBUG -fsanitize=undefined,address -fno-sanitize-recover=all -Icsrc"
+          gcc $SAN_FLAGS csrc/test_boot_arena.c -lm -o /tmp/san_boot_arena && /tmp/san_boot_arena
+          gcc $SAN_FLAGS csrc/test_syscall_batch.c -lm -o /tmp/san_syscall_batch && /tmp/san_syscall_batch
+          gcc $SAN_FLAGS csrc/test_io_uring.c -lm -o /tmp/san_io_uring && /tmp/san_io_uring
+          gcc $SAN_FLAGS csrc/test_dataplane.c -pthread -lm -o /tmp/san_dataplane && /tmp/san_dataplane
+          gcc $SAN_FLAGS csrc/test_syscall_math.c -lm -o /tmp/san_syscall_math && /tmp/san_syscall_math
+          gcc $SAN_FLAGS csrc/test_vmem.c -lm -o /tmp/san_vmem && /tmp/san_vmem
+          gcc $SAN_FLAGS csrc/test_nvme_ring.c -lm -o /tmp/san_nvme_ring && /tmp/san_nvme_ring
+          gcc $SAN_FLAGS csrc/test_dma_uma.c -pthread -lm -o /tmp/san_dma_uma && /tmp/san_dma_uma
+          gcc $SAN_FLAGS csrc/test_par_for.c -pthread -lm -o /tmp/san_par_for && /tmp/san_par_for
+          gcc -std=c11 -O1 -g -Wall -Wextra -Werror -UNDEBUG -fsanitize=undefined,address -fno-sanitize-recover=all -Icsrc \
+            csrc/test_zclang_rt.c csrc/zclang_ffi_helpers.c csrc/zclang_std_shim.c -lpthread -lm -o /tmp/san_zclang_rt
+          /tmp/san_zclang_rt
+          gcc $SAN_FLAGS native_zc/zc_native.c -o /tmp/san_zc_native
+          gcc $SAN_FLAGS native_zc/test_zc_native.c -o /tmp/san_test_zc_native
+          ZC_NATIVE_BIN=/tmp/san_zc_native /tmp/san_test_zc_native
+
+      - name: Zero-malloc static audit on runtime & compiler sources
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          files = [
+              Path("csrc/zclang_std_shim.c"),
+              Path("csrc/zcvid_io_uring.h"),
+              Path("csrc/zcvid_dataplane.h"),
+              Path("csrc/zcvid_syscall_math.h"),
+              Path("csrc/zcvid_boot_arena.h"),
+              Path("csrc/zcvid_vmem.h"),
+              Path("csrc/zcvid_nvme_ring.h"),
+              Path("csrc/zcvid_dma_uma.h"),
+              Path("csrc/zcvid_par_for.h"),
+              Path("native_zc/zc_native.c"),
+          ]
+          pat = re.compile(r"\b(malloc|calloc|realloc|free)\s*\(")
+          bad = []
+          for f in files:
+              text = re.sub(r"/\*.*?\*/", "", f.read_text(encoding="utf-8"), flags=re.S)
+              text = re.sub(r"//.*", "", text)
+              for m in pat.finditer(text):
+                  bad.append(f"{f}: forbidden heap call `{m.group(0)}`")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print(f"Zero-malloc audit PASSED across all {len(files)} core runtime/compiler files.")
+          PY
+
+      - name: Run Python verification suites
+        run: |
+          set -euo pipefail
+          python3 -B python/test_zc_install_and_doctor.py
+          python3 -B python/test_zc_lsp_and_fmt.py
+          python3 -B python/test_dataplane.py
+          python3 -B python/test_io_uring.py
+          python3 -B python/test_syscall_batch.py
+
+      - name: Check ZC formatting (`zc fmt --check`)
+        run: python3 -B bin/zc fmt --check stdlib examples projects
+
+      - name: Build, run, test, and clean `projects/zcrudp_node`
+        run: |
+          cd projects/zcrudp_node
+          python3 -B ../../bin/zc build --release
+          python3 -B ../../bin/zc run
+          python3 -B ../../bin/zc test
+          python3 -B ../../bin/zc clean
+
+  linux-clang:
+    name: Linux Clang (CMake + CTest + UBSan/ASan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure & build all C11 targets (Clang)
+        env:
+          CC: clang
+        run: |
+          cmake -S . -B build-clang -DCMAKE_C_COMPILER=clang
+          cmake --build build-clang -j
+
+      - name: Run full CTest suite (Clang)
+        run: ctest --test-dir build-clang --output-on-failure
+
+      - name: Run strict UBSan + ASan verification (Clang)
+        run: |
+          set -euo pipefail
+          SAN_FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -UNDEBUG -fsanitize=undefined,address -fno-sanitize-recover=all -Icsrc"
+          clang $SAN_FLAGS csrc/test_boot_arena.c -lm -o /tmp/clang_san_boot_arena && /tmp/clang_san_boot_arena
+          clang $SAN_FLAGS csrc/test_dataplane.c -pthread -lm -o /tmp/clang_san_dataplane && /tmp/clang_san_dataplane
+          clang $SAN_FLAGS csrc/test_par_for.c -pthread -lm -o /tmp/clang_san_par_for && /tmp/clang_san_par_for
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -UNDEBUG -fsanitize=undefined,address -fno-sanitize-recover=all -Icsrc \
+            csrc/test_zclang_rt.c csrc/zclang_ffi_helpers.c csrc/zclang_std_shim.c -lpthread -lm -o /tmp/clang_san_zclang_rt
+          /tmp/clang_san_zclang_rt
+
+  windows-msvc-mingw:
+    name: Windows (MSVC + MinGW GCC + Python)
+    runs-on: windows-latest
+    steps:
+      - name: Prevent CRLF conversion on Lean-generated headers
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build & test core cross-platform targets (MSVC)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-msvc --config Release --target test_boot_arena test_zclang_rt zc-native test_farkas_cert test_farkas_cert_gen test_magic_div_gen test_algebraic_layout test_multi_bipolar test_par_for
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-msvc -C Release --output-on-failure -R "^(test_boot_arena|test_zclang_rt|test_farkas_cert|test_farkas_cert_gen|test_magic_div_gen|test_algebraic_layout|test_multi_bipolar|test_par_for)$"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build & test core cross-platform targets (MinGW GCC) & Python suites
+        shell: pwsh
+        run: |
+          gcc -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG -Icsrc csrc/test_boot_arena.c -o test_boot_arena_mingw.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\test_boot_arena_mingw.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          gcc -std=c11 -O3 -Wall -Wextra -Werror -UNDEBUG -Icsrc csrc/test_zclang_rt.c csrc/zclang_ffi_helpers.c csrc/zclang_std_shim.c -lws2_32 -lpthread -lm -o test_zclang_rt_mingw.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\test_zclang_rt_mingw.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          gcc -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG native_zc/zc_native.c -o zc_native_mingw.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Remove-Item -Force test_boot_arena_mingw.exe, test_zclang_rt_mingw.exe, zc_native_mingw.exe
+
+          python -B python/test_zc_lsp_and_fmt.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B python/test_dataplane.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  macos-clang:
+    name: macOS Clang (CMake + CTest + ZC LSP/Fmt + zcrudp_node)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure & build all C11 targets (macOS Clang)
+        run: |
+          cmake -S . -B build-macos -DCMAKE_C_COMPILER=clang
+          cmake --build build-macos -j
+
+      - name: Run full CTest suite (macOS)
+        run: ctest --test-dir build-macos --output-on-failure
+
+      - name: Run strict UBSan + ASan verification (macOS Clang)
+        run: |
+          set -euo pipefail
+          SAN_FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -UNDEBUG -fsanitize=undefined,address -fno-sanitize-recover=all -Icsrc"
+          clang $SAN_FLAGS csrc/test_dataplane.c -pthread -lm -o /tmp/macos_san_dataplane && /tmp/macos_san_dataplane
+          clang $SAN_FLAGS csrc/test_par_for.c -pthread -lm -o /tmp/macos_san_par_for && /tmp/macos_san_par_for
+
+      - name: Run ZC LSP, formatter, installer & dataplane tests
+        run: |
+          set -euo pipefail
+          python3 -B python/test_zc_install_and_doctor.py
+          python3 -B python/test_zc_lsp_and_fmt.py
+          python3 -B python/test_dataplane.py
+
+      - name: Build, run, test, and clean `projects/zcrudp_node`
+        run: |
+          cd projects/zcrudp_node
+          python3 -B ../../bin/zc build --release
+          python3 -B ../../bin/zc run
+          python3 -B ../../bin/zc test
+          python3 -B ../../bin/zc clean
+
+  lean4-parity:
+    name: Lean 4.36.0 Core Proofs & SHA-256 Generator Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache elan / Lean 4.36.0 toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-leanprover-v4.36.0-${{ runner.os }}
+
+      - name: Install Lean 4.36.0 via elan
+        run: |
+          if ! [ -x "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+            "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0
+          fi
+          "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" --version
+          echo "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify all 24 standalone Lean 4.36.0 Core modules & C11 codegen parity
+        run: |
+          set -euo pipefail
+          for f in lean4/*.lean; do
+            echo "Checking $f..."
+            lean "$f"
+          done
+          lean --run lean4/ZcvidZeroCopyValidatorGen.lean --check csrc/zcvid_zerocopy_validator_gen.h
+          python3 -B python/test_par_for.py
+          python3 -B python/test_syscall_math.py
+          python3 -B python/test_conservation_and_farkas_gen.py
+          python3 -B python/test_magic_div_gen.py
