@@ -411,6 +411,8 @@ def test_2_six_stdlib_modules_e2e(cc: str, has_ubsan: bool) -> None:
 def test_3_true_three_stage_selfhost(cc: str, has_ubsan: bool) -> tuple[str, int]:
     src_zc1 = ZC1_SRC_PATH.read_text(encoding="utf-8")
     clang_bin = shutil.which("clang")
+    if clang_bin and ".elan" in clang_bin:
+        clang_bin = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else None
 
     with tempfile.TemporaryDirectory(prefix="zc_wave3_3stage_") as td:
         tmp = Path(td)
