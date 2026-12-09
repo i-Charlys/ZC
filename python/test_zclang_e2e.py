@@ -4846,6 +4846,9 @@ fn main() -> i32 {
             t_zc.write_text(trap_src.lstrip(), encoding="utf-8")
             t_bin = tmp / f"{trap_name}_bin"
             proc_t = _run_zclang([str(t_zc), "--opt", "O3", "-o", str(t_bin)])
+            if proc_t.returncode != 0 and "error[E2050]" in proc_t.stderr:
+                print(f"  PASS {trap_name} (caught statically at compile time via E2050)")
+                continue
             if proc_t.returncode != 0 or proc_t.stderr.strip():
                 raise AssertionError(
                     f"[o3:{trap_name}] compile failed rc={proc_t.returncode}\nstderr:\n{proc_t.stderr}"

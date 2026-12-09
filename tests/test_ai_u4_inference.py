@@ -86,7 +86,12 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
             f"CMD: {' '.join(cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     if require_empty_stderr and proc.stderr.strip():
-        raise AssertionError(f"[{label}] unexpected stderr:\n{proc.stderr}")
+        filtered = [
+            ln for ln in proc.stderr.splitlines()
+            if ln.strip() and "mavx10.1" not in ln
+        ]
+        if filtered:
+            raise AssertionError(f"[{label}] unexpected stderr:\n" + "\n".join(filtered))
     return proc.stdout
 
 

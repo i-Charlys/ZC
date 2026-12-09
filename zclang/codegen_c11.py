@@ -4669,7 +4669,7 @@ class _C11Codegen:
         if m is None or not self._scopes or id(self._scopes[0]) != m.get("root_scope_id"):
             return
         if m["kind"] == "memo":
-            self._emit_line(f"if ({m['cond_guard']}) {{")
+            self._emit_line(f"if ({_strip_outer_parens(m['cond_guard'])}) {{")
             self._indent += 1
             self._emit_line(f"{m['val_tbl']}[(size_t){m['arg_c']}] = {ret_tmp};")
             self._emit_line(f"{m['vis_tbl']}[(size_t){m['arg_c']}] = 1u;")
@@ -5115,7 +5115,7 @@ class _C11Codegen:
             for ci in expr.cond_inits:
                 self._emit_cond_init(ci)
             cond_c = self._emit_expr(expr.cond)
-            self._emit_line(f"if ({cond_c}) {{")
+            self._emit_line(f"if ({_strip_outer_parens(cond_c)}) {{")
             self._indent += 1
             self._emit_tce_tail_block(expr.then_block, is_root=False)
             self._indent -= 1
@@ -5132,7 +5132,7 @@ class _C11Codegen:
             return
         if isinstance(expr, TernaryExpr):
             cond_c = self._emit_expr(expr.cond)
-            self._emit_line(f"if ({cond_c}) {{")
+            self._emit_line(f"if ({_strip_outer_parens(cond_c)}) {{")
             self._indent += 1
             self._emit_tce_tail_expr(expr.then_expr)
             self._indent -= 1
