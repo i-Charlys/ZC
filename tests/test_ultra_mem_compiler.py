@@ -793,7 +793,11 @@ def test_cli_mem_plan_and_tiny_mode() -> None:
 
         sz_std = bin_std.stat().st_size
         sz_tiny = bin_tiny.stat().st_size
-        assert sz_tiny < sz_std, f"expected --tiny binary ({sz_tiny} B) < standard ({sz_std} B)"
+        if sys.platform == "darwin":
+            # Apple Silicon Mach-O segments are 16 KiB page-quantized (min ~34 KiB)
+            assert sz_tiny <= sz_std, f"expected --tiny binary ({sz_tiny} B) <= standard ({sz_std} B)"
+        else:
+            assert sz_tiny < sz_std, f"expected --tiny binary ({sz_tiny} B) < standard ({sz_std} B)"
         saved = sz_std - sz_tiny
         print(
             f"[PASS] zc mem-plan CLI & --tiny executable mode "

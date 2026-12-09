@@ -442,8 +442,10 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
         assert "ALL BRIDGE SHM RUNTIME TESTS PASSED" in out_nomemfd
         assert "clean -ENOSYS degradation verified" in out_nomemfd
 
-        # 3g. Optional Clang build if clang is present
+        # 3g. Optional Clang build if system clang is present (skip Lean/elan internal clang stub)
         clang = shutil.which("clang")
+        if clang and ".elan" in clang:
+            clang = "/usr/bin/clang" if Path("/usr/bin/clang").is_file() else None
         if clang and clang != cc:
             bin_clang = str(tmp / "test_bridge_clang")
             run_checked(

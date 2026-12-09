@@ -802,8 +802,10 @@ int main(void) {{
             out_san = run_checked([bin_san], "run:halt-ubasan")
             assert "ALL HALT CRYPTO & DMA WRAP C11 TESTS PASSED!" in out_san
 
-        # 4d. Clang if available
+        # 4d. Clang if available (skip Lean/elan internal clang stub lacking system stdbool.h)
         clang = shutil.which("clang")
+        if clang and ".elan" in clang:
+            clang = "/usr/bin/clang" if Path("/usr/bin/clang").is_file() else None
         if clang and clang != cc:
             bin_cl = str(tmp / "test_halt_clang")
             run_checked(

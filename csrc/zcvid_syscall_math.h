@@ -23,6 +23,13 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
+
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -68,7 +75,9 @@ static inline uint64_t zc_mul_u64_shr_(uint64_t a, uint64_t b, uint32_t shift) {
  * Portable hardware spin-wait hint (yield on AArch64, pause on x86).
  */
 static inline void zc_cpu_relax(void) {
-#if defined(__aarch64__)
+#if defined(_MSC_VER) && !defined(__clang__)
+    YieldProcessor();
+#elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
@@ -78,9 +87,21 @@ static inline void zc_cpu_relax(void) {
 }
 
 /**
- * Fallback OS monotonic timestamp in nanoseconds via clock_gettime(CLOCK_MONOTONIC).
+ * Fallback OS monotonic timestamp in nanoseconds (QueryPerformanceCounter on Win32,
+ * clock_gettime(CLOCK_MONOTONIC) on POSIX).
  */
 static inline uint64_t zc_os_monotonic_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq;
+    LARGE_INTEGER cnt;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&cnt) || cnt.QuadPart < 0) {
+        return UINT64_C(0);
+    }
+    const uint64_t f = (uint64_t)freq.QuadPart;
+    const uint64_t c = (uint64_t)cnt.QuadPart;
+    return (c / f) * UINT64_C(1000000000) + ((c % f) * UINT64_C(1000000000)) / f;
+#else
     struct timespec ts;
     ts.tv_sec = 0;
     ts.tv_nsec = 0;
@@ -88,6 +109,7 @@ static inline uint64_t zc_os_monotonic_ns(void) {
         return UINT64_C(0);
     }
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 /**
@@ -206,12 +228,16 @@ static inline bool zc_hwclock_init(ZcHwClock *clk) {
     {
         const uint64_t ns0 = zc_os_monotonic_ns();
         const uint64_t t0 = zc_hwclock_read_ticks();
+#if defined(_WIN32)
+        Sleep(10U);
+#else
         struct timespec req;
         req.tv_sec = 0;
         req.tv_nsec = 10000000L; /* 10 ms one-time Control Plane calibration */
         while (nanosleep(&req, &req) == -1 && errno == EINTR) {
             /* retry remaining interval */
         }
+#endif
         const uint64_t ns1 = zc_os_monotonic_ns();
         const uint64_t t1 = zc_hwclock_read_ticks();
         if (ns1 > ns0 && t1 > t0) {
@@ -302,13 +328,17 @@ static inline void zc_ski_rental_eval(uint64_t c_wake,
 static inline uint64_t zc_adaptive_poller_calibrate_wakeup_ns(const ZcHwClock *clk) {
     uint64_t samples[5];
     for (size_t i = 0U; i < 5U; ++i) {
+        const uint64_t t0 = zc_hwclock_now_ns(clk);
+#if defined(_WIN32)
+        Sleep(1U);
+#else
         struct timespec req;
         req.tv_sec = 0;
         req.tv_nsec = 1L;
-        const uint64_t t0 = zc_hwclock_now_ns(clk);
         while (nanosleep(&req, &req) == -1 && errno == EINTR) {
             /* retry */
         }
+#endif
         const uint64_t t1 = zc_hwclock_now_ns(clk);
         samples[i] = (t1 >= t0) ? (t1 - t0) : ZC_POLL_MIN_WAKEUP_NS;
     }
