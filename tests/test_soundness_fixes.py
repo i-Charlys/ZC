@@ -67,15 +67,17 @@ def _compile_and_run(
     ram_budget: Optional[int] = None,
 ) -> Tuple[int, str, str, str]:
     with tempfile.TemporaryDirectory(prefix="zc_snd_") as td:
-        out_bin = Path(td) / "prog_bin"
+        out_bin = Path(td) / ("prog_bin.exe" if sys.platform == "win32" else "prog_bin")
         emit_c = Path(td) / "prog.c"
+        # MinGW-w64 on Windows CI does not ship libubsan; run strict -O3 -Werror natively.
+        eff_sanitize = "none" if (sys.platform == "win32" and sanitize == "ubsan") else sanitize
         rc, _, _, _ = compile_source(
             source,
             filename=name,
             out_bin=str(out_bin),
             emit_c_path=str(emit_c),
             contracts_mode=contracts_mode,
-            sanitize=sanitize,
+            sanitize=eff_sanitize,
             extra_cflags=extra_cflags,
             ram_budget=ram_budget,
         )

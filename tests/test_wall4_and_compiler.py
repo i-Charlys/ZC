@@ -59,15 +59,17 @@ def _compile_and_run(
 ) -> tuple[int, str, str]:
     """Compile ZC source to native binary (strict C11 -O3 -Werror) and execute it."""
     with tempfile.TemporaryDirectory(prefix="zc_4walls_") as td:
-        out_bin = str(Path(td) / "prog")
+        out_bin = str(Path(td) / ("prog.exe" if sys.platform == "win32" else "prog"))
         c_path = str(Path(td) / "prog.c")
+        # MinGW-w64 on Windows CI does not ship libubsan; compile strict -O3 -Werror natively.
+        eff_sanitize = "none" if (sys.platform == "win32" and sanitize == "ubsan") else sanitize
         rc, c_code, _, _ = compile_source(
             src,
             filename=name,
             out_bin=out_bin,
             emit_c_path=c_path,
             opt="O3",
-            sanitize=sanitize,
+            sanitize=eff_sanitize,
             extra_cflags=extra_cflags,
             contracts_mode=contracts_mode,
             no_fusion=no_fusion,
