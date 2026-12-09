@@ -573,6 +573,371 @@ static inline bool zc_spectral_find_contraction_witness(
     return false;
 }
 
+/* ============================================================================
+ * 4. Wave 2: Exact Integer Byzantine Spectral Stability Verifier (0 floats!)
+ *
+ * Certifies algebraic connectivity (Fiedler value mu_2(G_H)) of an undirected
+ * honest subgraph G_H against Byzantine threshold b:
+ *   - Necessary condition:            2*b < mu_2(G_H)
+ *   - Achievable robust-aggregation:  4*b < mu_2(G_H)
+ *
+ * Method (100% exact integer arithmetic, ZERO floating-point, ZERO __int128):
+ *   Deflated shifted Laplacian:
+ *     S(tau) = n * L - n * tau * I + (tau + 1) * J
+ *   Eigenvalues of S(tau): { n } U { n * (mu_k - tau) : k = 2..n }.
+ *   Therefore S(tau) is strictly positive definite iff mu_2(G_H) > tau!
+ *   Certified via:
+ *     1. O(n^2) strict diagonal dominance check (instant for dense/complete graphs)
+ *     2. Exact Rayleigh indicator-cut upper bound falsification
+ *     3. Exact fraction-free Bareiss Sylvester criterion (leading principal minors > 0)
+ *        with overflow-checked 128-bit signed intermediate arithmetic.
+ * ============================================================================ */
+
+typedef struct ZcI128 {
+    bool   neg;
+    ZcU128 mag;
+} ZcI128;
+
+static inline uint64_t zc_i64_abs_u64(int64_t x) {
+    if (x >= 0) {
+        return (uint64_t)x;
+    }
+    return (uint64_t)(-(x + 1)) + UINT64_C(1);
+}
+
+static inline ZcI128 zc_i128_mul_i64(int64_t a, int64_t b) {
+    ZcI128 r;
+    r.mag = zc_u128_mul_u64(zc_i64_abs_u64(a), zc_i64_abs_u64(b));
+    r.neg = ((a < 0) != (b < 0)) && ((r.mag.hi != 0ULL) || (r.mag.lo != 0ULL));
+    return r;
+}
+
+static inline ZcU128 zc_u128_sub_unchecked(ZcU128 a, ZcU128 b) {
+    ZcU128 r;
+    uint64_t borrow = (a.lo < b.lo) ? 1ULL : 0ULL;
+    r.lo = a.lo - b.lo;
+    r.hi = a.hi - b.hi - borrow;
+    return r;
+}
+
+static inline bool zc_i128_sub_checked(ZcI128 a, ZcI128 b, ZcI128 *out) {
+    ZcI128 nb = b;
+    if ((nb.mag.hi != 0ULL) || (nb.mag.lo != 0ULL)) {
+        nb.neg = !nb.neg;
+    }
+    if (a.neg == nb.neg) {
+        if (!zc_u128_add_checked(a.mag, nb.mag, &out->mag)) {
+            return false;
+        }
+        out->neg = a.neg && ((out->mag.hi != 0ULL) || (out->mag.lo != 0ULL));
+        return true;
+    }
+    if (zc_u128_le(nb.mag, a.mag)) {
+        out->mag = zc_u128_sub_unchecked(a.mag, nb.mag);
+        out->neg = a.neg && ((out->mag.hi != 0ULL) || (out->mag.lo != 0ULL));
+    } else {
+        out->mag = zc_u128_sub_unchecked(nb.mag, a.mag);
+        out->neg = nb.neg && ((out->mag.hi != 0ULL) || (out->mag.lo != 0ULL));
+    }
+    return true;
+}
+
+/* Exact division of signed 128-bit integer by positive int64_t divisor into int64_t. */
+static inline bool zc_i128_div_pos_i64_checked(ZcI128 num, int64_t pos_den, int64_t *out_q) {
+    uint64_t q = 0ULL;
+    if (pos_den <= 0) {
+        return false;
+    }
+    if (!zc_u128_div_u64_checked(num.mag, (uint64_t)pos_den, &q)) {
+        return false;
+    }
+    if (q > (uint64_t)INT64_MAX) {
+        return false;
+    }
+    *out_q = num.neg ? -(int64_t)q : (int64_t)q;
+    return true;
+}
+
+typedef enum ZcByzSpectralDecision {
+    ZC_BYZ_SPEC_CERT_GT    =  1, /* Certified mu_2(G_H) > tau */
+    ZC_BYZ_SPEC_CERT_LE    =  0, /* Certified mu_2(G_H) <= tau */
+    ZC_BYZ_SPEC_UNKNOWN    = -1  /* Overflow or invalid input (fail-closed) */
+} ZcByzSpectralDecision;
+
+/*
+ * Exact integer test: certifies whether mu_2(G_H) > tau for an n x n symmetric
+ * non-negative integer adjacency matrix `adj` (zero diagonal, n in [2..64]).
+ */
+static inline ZcByzSpectralDecision zc_quorum_certify_mu2_gt(
+    size_t          n,
+    const uint64_t *adj,
+    uint64_t        tau
+) {
+    int64_t  mat[ZC_SPECTRAL_MAX_DIM * ZC_SPECTRAL_MAX_DIM];
+    uint64_t deg[ZC_SPECTRAL_MAX_DIM];
+    size_t   i;
+    size_t   j;
+    size_t   k;
+    uint64_t min_deg = UINT64_MAX;
+    bool     all_diag_dom = true;
+
+    if ((n < 2u) || (n > (size_t)ZC_SPECTRAL_MAX_DIM) || (adj == NULL)) {
+        return ZC_BYZ_SPEC_UNKNOWN;
+    }
+
+    /* Validate symmetric 0-diagonal non-negative adjacency & compute degrees. */
+    for (i = 0u; i < n; ++i) {
+        uint64_t d = 0ULL;
+        if (adj[(i * n) + i] != 0ULL) {
+            return ZC_BYZ_SPEC_UNKNOWN;
+        }
+        for (j = 0u; j < n; ++j) {
+            uint64_t a_ij = adj[(i * n) + j];
+            if (a_ij != adj[(j * n) + i]) {
+                return ZC_BYZ_SPEC_UNKNOWN;
+            }
+            if (a_ij > (UINT64_MAX - d)) {
+                return ZC_BYZ_SPEC_UNKNOWN;
+            }
+            d += a_ij;
+        }
+        deg[i] = d;
+        if (d < min_deg) {
+            min_deg = d;
+        }
+    }
+
+    /* Exact Rayleigh cut falsification: for any vertex v, vector x_v = n - 1,
+     * x_u = -1 (u != v) satisfies x perp 1 and Rayleigh quotient = (n / (n - 1)) * deg(v).
+     * Thus if n * min_deg <= (n - 1) * tau, then mu_2 <= tau strictly! */
+    {
+        ZcU128 lhs = zc_u128_mul_u64((uint64_t)n, min_deg);
+        ZcU128 rhs = zc_u128_mul_u64((uint64_t)(n - 1u), tau);
+        if (zc_u128_le(lhs, rhs)) {
+            return ZC_BYZ_SPEC_CERT_LE;
+        }
+    }
+
+    /* Construct exact integer deflated shifted matrix:
+     *   S(tau) = n * L - n * tau * I + (tau + 1) * J
+     * Check range safety before building. */
+    if (tau > (uint64_t)(INT64_MAX / 128)) {
+        return ZC_BYZ_SPEC_UNKNOWN;
+    }
+
+    for (i = 0u; i < n; ++i) {
+        uint64_t off_abs_sum = 0ULL;
+        if (deg[i] > (uint64_t)(INT64_MAX / 128)) {
+            return ZC_BYZ_SPEC_UNKNOWN;
+        }
+        for (j = 0u; j < n; ++j) {
+            int64_t entry;
+            if (i == j) {
+                entry = ((int64_t)n * ((int64_t)deg[i] - (int64_t)tau)) + (int64_t)(tau + 1ULL);
+            } else {
+                entry = -((int64_t)n * (int64_t)adj[(i * n) + j]) + (int64_t)(tau + 1ULL);
+                off_abs_sum += zc_i64_abs_u64(entry);
+            }
+            mat[(i * n) + j] = entry;
+        }
+        if ((mat[(i * n) + i] <= 0) || ((uint64_t)mat[(i * n) + i] <= off_abs_sum)) {
+            all_diag_dom = false;
+        }
+    }
+
+    /* Fast O(n^2) Gershgorin strict diagonal dominance certificate (handles K_n for all n <= 64!). */
+    if (all_diag_dom) {
+        return ZC_BYZ_SPEC_CERT_GT;
+    }
+
+    /* Exact fraction-free Bareiss Sylvester criterion: S(tau) > 0 iff all pivots > 0. */
+    {
+        int64_t prev_pivot = 1;
+        for (k = 0u; k < n; ++k) {
+            int64_t piv = mat[(k * n) + k];
+            if (piv <= 0) {
+                return ZC_BYZ_SPEC_CERT_LE;
+            }
+            for (i = k + 1u; i < n; ++i) {
+                int64_t a_ik = mat[(i * n) + k];
+                for (j = k + 1u; j < n; ++j) {
+                    ZcI128 p1 = zc_i128_mul_i64(piv, mat[(i * n) + j]);
+                    ZcI128 p2 = zc_i128_mul_i64(a_ik, mat[(k * n) + j]);
+                    ZcI128 diff;
+                    int64_t next_val = 0;
+                    if (!zc_i128_sub_checked(p1, p2, &diff)) {
+                        return ZC_BYZ_SPEC_UNKNOWN;
+                    }
+                    if (!zc_i128_div_pos_i64_checked(diff, prev_pivot, &next_val)) {
+                        return ZC_BYZ_SPEC_UNKNOWN;
+                    }
+                    mat[(i * n) + j] = next_val;
+                }
+            }
+            prev_pivot = piv;
+        }
+    }
+    return ZC_BYZ_SPEC_CERT_GT;
+}
+
+/* Exact integer Rayleigh quotient check for any witness vector x perp 1:
+ * returns true iff x != 0, sum(x) == 0, and (x^T L x) <= tau * (x^T x),
+ * proving mu_2(G_H) <= tau. */
+static inline bool zc_quorum_rayleigh_disprove_mu2_gt(
+    size_t          n,
+    const uint64_t *adj,
+    const int64_t  *x,
+    uint64_t        tau
+) {
+    int64_t sum_x = 0;
+    ZcU128  norm2;
+    ZcU128  quad;
+    ZcU128  rhs;
+    size_t  i;
+    size_t  j;
+
+    if ((n < 2u) || (n > (size_t)ZC_SPECTRAL_MAX_DIM) || (adj == NULL) || (x == NULL)) {
+        return false;
+    }
+
+    norm2.hi = 0ULL;
+    norm2.lo = 0ULL;
+    quad.hi  = 0ULL;
+    quad.lo  = 0ULL;
+
+    for (i = 0u; i < n; ++i) {
+        uint64_t ax = zc_i64_abs_u64(x[i]);
+        ZcU128 sq = zc_u128_mul_u64(ax, ax);
+        sum_x += x[i];
+        if (!zc_u128_add_checked(norm2, sq, &norm2)) {
+            return false;
+        }
+    }
+    if ((sum_x != 0) || ((norm2.hi == 0ULL) && (norm2.lo == 0ULL))) {
+        return false;
+    }
+
+    /* x^T L x = sum_{i < j} adj[i, j] * (x[i] - x[j])^2 */
+    for (i = 0u; i < n; ++i) {
+        for (j = i + 1u; j < n; ++j) {
+            uint64_t w = adj[(i * n) + j];
+            if (w != 0ULL) {
+                uint64_t diff = zc_i64_abs_u64(x[i] - x[j]);
+                ZcU128 d2 = zc_u128_mul_u64(diff, diff);
+                ZcU128 term;
+                if (d2.hi != 0ULL) {
+                    return false;
+                }
+                term = zc_u128_mul_u64(w, d2.lo);
+                if (!zc_u128_add_checked(quad, term, &quad)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (norm2.hi != 0ULL) {
+        return false;
+    }
+    rhs = zc_u128_mul_u64(tau, norm2.lo);
+    return zc_u128_le(quad, rhs);
+}
+
+typedef struct ZcByzSpectralResult {
+    bool     graph_valid;
+    bool     necessary_ok;   /* Exact: 2*b < mu_2(G_H) */
+    bool     robust_agg_ok;  /* Exact: 4*b < mu_2(G_H) */
+    bool     exact_certified;
+    uint64_t min_degree;
+    uint64_t mu2_floor_lb;   /* Certified integer lower bound: mu_2(G_H) > mu2_floor_lb - 1 */
+} ZcByzSpectralResult;
+
+/*
+ * Verify Byzantine spectral stability of honest graph `adj` (n x n symmetric)
+ * under up to `b` Byzantine neighbors:
+ *   - Checks necessary condition `2*b < mu_2(G_H)`
+ *   - Checks achievable robust-aggregation bound `4*b < mu_2(G_H)`
+ * Returns true iff `graph_valid && necessary_ok && exact_certified`.
+ */
+static inline bool zc_quorum_verify_spectral_stability(
+    size_t               n,
+    const uint64_t      *adj,
+    uint64_t             b,
+    ZcByzSpectralResult *out_res
+) {
+    ZcByzSpectralResult res;
+    ZcByzSpectralDecision d_nec;
+    ZcByzSpectralDecision d_rob;
+    size_t i;
+    size_t j;
+
+    res.graph_valid     = false;
+    res.necessary_ok    = false;
+    res.robust_agg_ok   = false;
+    res.exact_certified = false;
+    res.min_degree      = 0ULL;
+    res.mu2_floor_lb    = 0ULL;
+
+    if ((n < 2u) || (n > (size_t)ZC_SPECTRAL_MAX_DIM) || (adj == NULL) ||
+        (b > (UINT64_MAX / 4ULL))) {
+        if (out_res != NULL) {
+            *out_res = res;
+        }
+        return false;
+    }
+
+    res.min_degree = UINT64_MAX;
+    for (i = 0u; i < n; ++i) {
+        uint64_t d = 0ULL;
+        if (adj[(i * n) + i] != 0ULL) {
+            if (out_res != NULL) {
+                *out_res = res;
+            }
+            return false;
+        }
+        for (j = 0u; j < n; ++j) {
+            if (adj[(i * n) + j] != adj[(j * n) + i]) {
+                if (out_res != NULL) {
+                    *out_res = res;
+                }
+                return false;
+            }
+            d += adj[(i * n) + j];
+        }
+        if (d < res.min_degree) {
+            res.min_degree = d;
+        }
+    }
+    res.graph_valid = true;
+
+    d_nec = zc_quorum_certify_mu2_gt(n, adj, 2ULL * b);
+    d_rob = zc_quorum_certify_mu2_gt(n, adj, 4ULL * b);
+
+    res.necessary_ok    = (d_nec == ZC_BYZ_SPEC_CERT_GT);
+    res.robust_agg_ok   = (d_rob == ZC_BYZ_SPEC_CERT_GT);
+    res.exact_certified = (d_nec != ZC_BYZ_SPEC_UNKNOWN) && (d_rob != ZC_BYZ_SPEC_UNKNOWN);
+
+    /* Exact binary search for largest integer tau with mu_2 > tau -> floor(mu_2) >= tau. */
+    if (res.exact_certified && (res.min_degree <= 4096ULL)) {
+        uint64_t lo = 0ULL;
+        uint64_t hi = res.min_degree + 2ULL;
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo) >> 1u);
+            ZcByzSpectralDecision dm = zc_quorum_certify_mu2_gt(n, adj, mid);
+            if (dm == ZC_BYZ_SPEC_CERT_GT) {
+                lo = mid + 1ULL;
+            } else {
+                hi = mid;
+            }
+        }
+        res.mu2_floor_lb = lo;
+    }
+
+    if (out_res != NULL) {
+        *out_res = res;
+    }
+    return res.graph_valid && res.necessary_ok && res.exact_certified;
+}
+
 #ifdef __cplusplus
 }
 #endif

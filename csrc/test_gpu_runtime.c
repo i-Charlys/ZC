@@ -511,6 +511,143 @@ static void test_bit_exact_heterogeneous_reductions(void) {
     printf("[PASS] test_bit_exact_heterogeneous_reductions (1CPU == 4CPU == 1GPU == 4GPU == CPU+2GPU == CPU+4GPU)\n");
 }
 
+/* =========================================================================
+ * Test 7: Wave 2 ExBLAS TwoSum FPE, ReproBLAS 6-Word Accumulator & SimDst #0
+ * ========================================================================= */
+typedef struct ReproDataCtx {
+    const double *vals;
+    size_t        len;
+} ReproDataCtx;
+
+static double eval_repro_fwd(int64_t idx, void *uctx) {
+    const ReproDataCtx *c = (const ReproDataCtx *)uctx;
+    return c->vals[(size_t)idx];
+}
+
+static double eval_repro_rev(int64_t idx, void *uctx) {
+    const ReproDataCtx *c = (const ReproDataCtx *)uctx;
+    return c->vals[c->len - 1u - (size_t)idx];
+}
+
+static void test_exblas_reproblas_and_sim_dst(void) {
+    /* 7a. ExBLAS Knuth TwoSum EFT exact error capture */
+    double err = 0.0;
+    double s = zc_f64_two_sum(1e16, 1.0, &err);
+    assert(s == 1e16);
+    assert(err == 1.0);
+
+    ZcExBlasFpe6 fpe;
+    zc_exblas_fpe6_init(&fpe);
+    zc_exblas_fpe6_add(&fpe, 1e16);
+    zc_exblas_fpe6_add(&fpe, 1.0);
+    zc_exblas_fpe6_add(&fpe, -1e16);
+    zc_exblas_fpe6_add(&fpe, 0.25);
+    assert(f64_bits(zc_exblas_fpe6_sum(&fpe)) == f64_bits(1.25));
+
+    /* 7b. Catastrophic cancellation + arbitrary permutation & tree invariance */
+    static const double tricky[12] = {
+        1e100, 1.0, -1e100, 1e-16, 1e16, -1e16, 0.125, -0.0625,
+        1e-100, 3.5, -1e-100, 0.4375
+    };
+    /* Exact mathematical sum: 1.0 + 1e-16 + 0.125 - 0.0625 + 3.5 + 0.4375 = 5.0 + 1e-16 */
+    ZcReproAccF64 acc_fwd, acc_rev, acc_a, acc_b, acc_c, acc_ab, acc_bc, acc_l, acc_r;
+    zc_repro_acc_init(&acc_fwd);
+    zc_repro_acc_init(&acc_rev);
+    zc_repro_acc_init(&acc_a);
+    zc_repro_acc_init(&acc_b);
+    zc_repro_acc_init(&acc_c);
+
+    for (size_t i = 0u; i < 12u; ++i) {
+        zc_repro_acc_add(&acc_fwd, tricky[i]);
+        zc_repro_acc_add(&acc_rev, tricky[11u - i]);
+        if (i < 4u) {
+            zc_repro_acc_add(&acc_a, tricky[i]);
+        } else if (i < 8u) {
+            zc_repro_acc_add(&acc_b, tricky[i]);
+        } else {
+            zc_repro_acc_add(&acc_c, tricky[i]);
+        }
+    }
+    zc_repro_acc_merge(&acc_ab, &acc_a, &acc_b);
+    zc_repro_acc_merge(&acc_l, &acc_ab, &acc_c);
+    zc_repro_acc_merge(&acc_bc, &acc_b, &acc_c);
+    zc_repro_acc_merge(&acc_r, &acc_a, &acc_bc);
+
+    double res_fwd = zc_repro_acc_finalize(&acc_fwd);
+    double res_rev = zc_repro_acc_finalize(&acc_rev);
+    double res_l   = zc_repro_acc_finalize(&acc_l);
+    double res_r   = zc_repro_acc_finalize(&acc_r);
+    double exact_expect = 5.0 + 1e-16;
+    assert(f64_bits(res_fwd) == f64_bits(exact_expect));
+    assert(f64_bits(res_rev) == f64_bits(res_fwd));
+    assert(f64_bits(res_l)   == f64_bits(res_fwd));
+    assert(f64_bits(res_r)   == f64_bits(res_fwd));
+
+    /* 7c. Topology-independent parallel reduction across 1CPU, 4GPU, uneven CPU+3GPU, and reversed input */
+    static double ill_cond[2048];
+    for (size_t i = 0u; i < 2048u; ++i) {
+        if ((i & 3u) == 0u) {
+            ill_cond[i] = 1e15 + (double)(i % 97u) * 0.0625;
+        } else if ((i & 3u) == 1u) {
+            ill_cond[i] = -1e15;
+        } else if ((i & 3u) == 2u) {
+            ill_cond[i] = ((double)((i * 73u) % 251u) - 125.0) * 1e-6;
+        } else {
+            ill_cond[i] = ((i & 4u) ? 1.0 : -1.0) * 1e-12 * (double)(i + 1u);
+        }
+    }
+    ReproDataCtx rctx = { ill_cond, 2048u };
+
+    ZcGpuTopology t1, t4, thet;
+    const uint32_t w1[1] = {1u};
+    const uint32_t w4[4] = {1u, 1u, 1u, 1u};
+    const uint32_t whet[3] = {7u, 2u, 5u};
+    assert(zc_gpu_topology_init_simulated(&t1, 1u, w1, 1u, ZC_GPU_MEM_UMA_COHERENT) == 0);
+    assert(zc_gpu_topology_init_simulated(&t4, 4u, w4, 1u, ZC_GPU_MEM_UMA_COHERENT) == 0);
+    assert(zc_gpu_topology_init_simulated(&thet, 3u, whet, 3u, ZC_GPU_MEM_DISCRETE_PCIE) == 0);
+
+    double s_1 = 0.0, s_4 = 0.0, s_het = 0.0, s_rev = 0.0;
+    assert(zc_gpu_reduce_f64_repro(&t1, ZC_GPU_EXEC_CPU, 0u, 0, 2048, eval_repro_fwd, &rctx, &s_1) == 0);
+    assert(zc_gpu_reduce_f64_repro(&t4, ZC_GPU_EXEC_GPUS, 0u, 0, 2048, eval_repro_fwd, &rctx, &s_4) == 0);
+    assert(zc_gpu_reduce_f64_repro(&thet, ZC_GPU_EXEC_ALL, 0u, 0, 2048, eval_repro_fwd, &rctx, &s_het) == 0);
+    assert(zc_gpu_reduce_f64_repro(&thet, ZC_GPU_EXEC_ALL, 0u, 0, 2048, eval_repro_rev, &rctx, &s_rev) == 0);
+    assert(f64_bits(s_1) == f64_bits(s_4));
+    assert(f64_bits(s_1) == f64_bits(s_het));
+    assert(f64_bits(s_1) == f64_bits(s_rev));
+
+    /* 7d. ZcSimDst Backend #0 deterministic replay parity */
+    ZcGpuTopology sim_topo;
+    const uint32_t sw[2] = {3u, 5u};
+    assert(zc_gpu_topology_init_sim_dst(&sim_topo, 2u, sw, 1u) == 0);
+    assert(sim_topo.devices[0].backend == ZC_GPU_BACKEND_SIM_DST);
+    assert(sim_topo.devices[1].backend == ZC_GPU_BACKEND_SIM_DST);
+    assert(ZC_GPU_BACKEND_SIM_DST == 0);
+
+    static float sim_in[256], sim_out_a[256], sim_out_b[256];
+    for (int i = 0; i < 256; ++i) {
+        sim_in[i] = (float)(i - 128) * 0.25f;
+        sim_out_a[i] = 0.0f;
+        sim_out_b[i] = 0.0f;
+    }
+    ZcGpuSimDstHook hook_a, hook_b;
+    zc_gpu_sim_dst_init(&hook_a, UINT64_C(0x5EED123456789ABC), false);
+    zc_gpu_sim_dst_init(&hook_b, UINT64_C(0x5EED123456789ABC), true);
+
+    StencilCtx sc_a = { sim_in, sim_out_a };
+    StencilCtx sc_b = { sim_in, sim_out_b };
+    assert(zc_gpu_sim_dst_dispatch_for(&sim_topo, &hook_a, ZC_GPU_EXEC_ALL, 0u,
+                                       1, 255, 1, stencil1d_kernel, &sc_a) == 0);
+    assert(zc_gpu_sim_dst_dispatch_for(&sim_topo, &hook_b, ZC_GPU_EXEC_ALL, 0u,
+                                       1, 255, 1, stencil1d_kernel, &sc_b) == 0);
+    assert(hook_a.trace_digest == hook_b.trace_digest);
+    assert(hook_a.virtual_clock_ns == hook_b.virtual_clock_ns);
+    assert(hook_a.step_count == 3u && hook_b.step_count == 3u);
+    assert(memcmp(sim_out_a, sim_out_b, sizeof(sim_out_a)) == 0);
+
+    printf("[PASS] test_exblas_reproblas_and_sim_dst (repro_sum=%.17g, sim_dst_digest=0x%016llx)\n",
+           s_1, (unsigned long long)hook_a.trace_digest);
+}
+
 int main(void) {
     test_discovery_and_probes();
     test_sharding_1d_and_2d();
@@ -518,6 +655,7 @@ int main(void) {
     test_devbuf_in_flight_and_uma();
     test_three_stage_dma_pipeline();
     test_bit_exact_heterogeneous_reductions();
+    test_exblas_reproblas_and_sim_dst();
     printf("ALL ZC WALL 2 GPU RUNTIME TESTS PASSED.\n");
     return 0;
 }

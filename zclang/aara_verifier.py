@@ -4643,7 +4643,368 @@ class _FnBodyWalker:
 
 
 # ============================================================================
-# 9. Public Entrypoint
+# 9. RaML Polynomial Resource Potential (Degree <= 3) & Non-Monotone RAM HWM
+# ============================================================================
+
+RAML_MAX_POLY_DEGREE = 3
+
+
+def raml_linear_shift(q: Sequence[Union[int, Fraction]]) -> Tuple[Fraction, ...]:
+    """RaML exact linear-shift operator C(q_0, ..., q_m) = (q_0+q_1, ..., q_{m-1}+q_m, q_m).
+
+    Satisfies the exact Pascal binomial identity for every integer n >= 0:
+      Phi_{q}(n + 1) == Phi_{C(q)}(n) == Phi_{q}(n) + Phi_{Delta(q)}(n).
+    """
+    qs = [Fraction(v) for v in q]
+    if not qs:
+        return ()
+    out: List[Fraction] = []
+    for k in range(len(qs) - 1):
+        out.append(qs[k] + qs[k + 1])
+    out.append(qs[-1])
+    return tuple(out)
+
+
+def raml_potential_diff(q: Sequence[Union[int, Fraction]]) -> Tuple[Fraction, ...]:
+    """RaML exact potential release Delta(q_0, ..., q_m) = (q_1, ..., q_m, 0)."""
+    qs = [Fraction(v) for v in q]
+    if not qs:
+        return ()
+    return tuple(qs[1:] + [Fraction(0)])
+
+
+def raml_eval_binom_poly(q: Sequence[Union[int, Fraction]], n: int) -> Fraction:
+    """Evaluate exact binomial polynomial Phi_q(n) = sum_{k=0}^m q_k * C(n, k) (zero floats)."""
+    if n < 0:
+        raise ValueError(f"raml_eval_binom_poly requires n >= 0, got {n}")
+    acc = Fraction(0)
+    for k, qk in enumerate(q):
+        acc += Fraction(qk) * math.comb(n, k)
+    return acc
+
+
+@dataclass(frozen=True)
+class RaMLPolyBound:
+    """Certified RaML polynomial potential bound q_0 + q_1*C(n,1) + ... + q_d*C(n,d)."""
+
+    degree: int
+    coeffs_q: Tuple[Fraction, ...]
+    shifted_q: Tuple[Fraction, ...]
+    diff_q: Tuple[Fraction, ...]
+    lp_status: str
+    dual_verified: bool
+    Dp: int
+    q_int: Tuple[int, ...]
+    Dd: int
+    y_int: Tuple[int, ...]
+
+    def eval_at(self, n: int) -> Fraction:
+        return raml_eval_binom_poly(self.coeffs_q, n)
+
+    def describe(self) -> str:
+        terms: List[str] = []
+        for k, qk in enumerate(self.coeffs_q):
+            if qk == 0:
+                continue
+            c_str = str(qk.numerator) if qk.denominator == 1 else f"({qk.numerator}/{qk.denominator})"
+            if k == 0:
+                terms.append(c_str)
+            elif k == 1:
+                terms.append(f"{c_str}*n")
+            else:
+                terms.append(f"{c_str}*C(n,{k})")
+        return " + ".join(terms) if terms else "0"
+
+
+def solve_raml_polynomial_bound(
+    step_costs_binom: Sequence[Union[int, Fraction]],
+    *,
+    base_cost: Union[int, Fraction] = 0,
+    extra_point_bounds: Sequence[Tuple[int, Union[int, Fraction]]] = (),
+    degree: int = RAML_MAX_POLY_DEGREE,
+    n_ref: int = _DEFAULT_N_REF,
+) -> RaMLPolyBound:
+    """Synthesize a certified degree <= 3 RaML polynomial bound via pure linear Fraction LP.
+
+    Using the linear-shift operator C(q) = q + Delta(q), requiring:
+      - Phi_q(0) = q_0 >= base_cost
+      - Delta(q)_k = q_{k+1} >= step_costs_binom[k]  (for 0 <= k < degree)
+      - Phi_q(n_i) >= req_i  for any extra sample constraints `(n_i, req_i)`
+    minimizes Phi_q(n_ref) in exact rational Simplex (`solve_lp_exact_q`) and verifies
+    global optimality via cleared-denominator Strong Duality (`check_dual_opt_int`).
+    """
+    if degree < 0 or degree > RAML_MAX_POLY_DEGREE:
+        raise ValueError(f"RaML polynomial degree must be in [0, {RAML_MAX_POLY_DEGREE}], got {degree}")
+    if len(step_costs_binom) > degree:
+        raise ValueError(
+            f"step_costs_binom length {len(step_costs_binom)} exceeds degree {degree}"
+        )
+    if n_ref < 0:
+        raise ValueError(f"n_ref must be >= 0, got {n_ref}")
+
+    ncols = degree + 1
+    A_rows: List[List[Fraction]] = []
+    b_vals: List[Fraction] = []
+
+    # Base constraint: q_0 >= base_cost
+    row_base = [Fraction(0)] * ncols
+    row_base[0] = Fraction(1)
+    A_rows.append(row_base)
+    b_vals.append(Fraction(base_cost))
+
+    # Linear-shift step constraints: (C(q) - q)_k = q_{k+1} >= step_costs_binom[k]
+    for k, cost_k in enumerate(step_costs_binom):
+        row_s = [Fraction(0)] * ncols
+        row_s[k + 1] = Fraction(1)
+        A_rows.append(row_s)
+        b_vals.append(Fraction(cost_k))
+
+    # Optional concrete point lower bounds: sum_j C(n_i, j) * q_j >= req_i
+    for n_pt, req_pt in extra_point_bounds:
+        if n_pt < 0:
+            raise ValueError(f"extra_point_bounds requires n >= 0, got {n_pt}")
+        A_rows.append([Fraction(math.comb(n_pt, j)) for j in range(ncols)])
+        b_vals.append(Fraction(req_pt))
+
+    # Objective: minimize Phi_q(n_ref) + slight tie-breaker on higher terms so unused terms = 0
+    c_obj = [Fraction(math.comb(n_ref, j)) + Fraction(1) for j in range(ncols)]
+
+    # Clear denominators across A, b, c to run cleared-denominator Strong Duality checker
+    row_den_lcm = 1
+    for row, bv in zip(A_rows, b_vals):
+        row_den_lcm = math.lcm(row_den_lcm, bv.denominator)
+        for v in row:
+            row_den_lcm = math.lcm(row_den_lcm, v.denominator)
+    A_int = [[int(v * row_den_lcm) for v in row] for row in A_rows]
+    b_int = [int(bv * row_den_lcm) for bv in b_vals]
+    c_int = [int(cv) for cv in c_obj]
+
+    lp_res = solve_lp_exact_q(A_int, b_int, c_int)
+    if lp_res.status != "OPTIMAL" or lp_res.x_q is None or lp_res.Dp is None or lp_res.x_int is None:
+        raise RuntimeError(f"RaML polynomial LP failed with status {lp_res.status}")
+    assert lp_res.Dd is not None and lp_res.y_int is not None
+
+    dual_ok = check_dual_opt_int(
+        A_int, b_int, c_int, lp_res.Dp, lp_res.x_int, lp_res.Dd, lp_res.y_int
+    )
+    coeffs = tuple(lp_res.x_q)
+    return RaMLPolyBound(
+        degree=degree,
+        coeffs_q=coeffs,
+        shifted_q=raml_linear_shift(coeffs),
+        diff_q=raml_potential_diff(coeffs),
+        lp_status=lp_res.status,
+        dual_verified=dual_ok,
+        Dp=lp_res.Dp,
+        q_int=tuple(lp_res.x_int),
+        Dd=lp_res.Dd,
+        y_int=tuple(lp_res.y_int),
+    )
+
+
+def solve_raml_nested_loop_bound(
+    loop_depth: int,
+    inner_cost: Union[int, Fraction],
+    *,
+    base_cost: Union[int, Fraction] = 0,
+    triangular: bool = True,
+    n_ref: int = _DEFAULT_N_REF,
+) -> RaMLPolyBound:
+    """Synthesize certified exact RaML polynomial potential for depth 1..3 nested loops.
+
+    - `triangular=True`: loops `0..n`, `0..i`, `0..j` have exact binomial cost `inner * C(n, d)`.
+    - `triangular=False`: rectangular loops `(0..n)^d` have exact binomial step-difference:
+        d=1: (n+1)^1 - n^1 = 1
+        d=2: (n+1)^2 - n^2 = 1 + 2*C(n,1)
+        d=3: (n+1)^3 - n^3 = 1 + 6*C(n,1) + 6*C(n,2)
+    """
+    if loop_depth < 1 or loop_depth > RAML_MAX_POLY_DEGREE:
+        raise ValueError(f"loop_depth must be in [1, {RAML_MAX_POLY_DEGREE}], got {loop_depth}")
+    ic = Fraction(inner_cost)
+    if ic < 0:
+        raise ValueError(f"inner_cost must be >= 0, got {inner_cost}")
+    if triangular:
+        step_costs = [Fraction(0)] * loop_depth
+        step_costs[loop_depth - 1] = ic
+    else:
+        if loop_depth == 1:
+            step_costs = [ic]
+        elif loop_depth == 2:
+            step_costs = [ic, ic * 2]
+        else:
+            step_costs = [ic, ic * 6, ic * 6]
+    return solve_raml_polynomial_bound(
+        step_costs,
+        base_cost=base_cost,
+        degree=loop_depth,
+        n_ref=n_ref,
+    )
+
+
+@dataclass(frozen=True)
+class NonMonotoneRamPotential:
+    """Non-monotone `(q_alloc, q_free)` high-water mark RAM accounting monoid.
+
+    Represents a computation requiring `q_alloc >= 0` peak upfront bytes and returning
+    `q_free >= 0` freed/reclaimed bytes available for subsequent allocations.
+    Conservation invariant: `net_bytes == q_alloc - q_free`.
+    """
+
+    q_alloc: Fraction
+    q_free: Fraction
+
+    def __post_init__(self) -> None:
+        qa = Fraction(self.q_alloc)
+        qf = Fraction(self.q_free)
+        if qa < 0 or qf < 0:
+            raise ValueError(
+                f"NonMonotoneRamPotential requires q_alloc >= 0 and q_free >= 0, got ({qa}, {qf})"
+            )
+        object.__setattr__(self, "q_alloc", qa)
+        object.__setattr__(self, "q_free", qf)
+
+    @property
+    def hwm_bytes(self) -> Fraction:
+        return self.q_alloc
+
+    @property
+    def net_bytes(self) -> Fraction:
+        return self.q_alloc - self.q_free
+
+    @classmethod
+    def zero(cls) -> NonMonotoneRamPotential:
+        return cls(Fraction(0), Fraction(0))
+
+    @classmethod
+    def alloc(cls, amount: Union[int, Fraction]) -> NonMonotoneRamPotential:
+        return cls(Fraction(amount), Fraction(0))
+
+    @classmethod
+    def free(cls, amount: Union[int, Fraction]) -> NonMonotoneRamPotential:
+        return cls(Fraction(0), Fraction(amount))
+
+    @classmethod
+    def scoped_arena(cls, peak_amount: Union[int, Fraction]) -> NonMonotoneRamPotential:
+        """Arena/region that allocates `peak_amount` bytes and releases all on scope exit."""
+        amt = Fraction(peak_amount)
+        return cls(amt, amt)
+
+    def seq(self, other: NonMonotoneRamPotential) -> NonMonotoneRamPotential:
+        """Exact sequential composition `(a1, f1) ; (a2, f2)` reusing freed credit `f1` for `a2`."""
+        extra_peak = other.q_alloc - self.q_free
+        if extra_peak > 0:
+            new_alloc = self.q_alloc + extra_peak
+            new_free = other.q_free
+        else:
+            new_alloc = self.q_alloc
+            new_free = other.q_free + (self.q_free - other.q_alloc)
+        return NonMonotoneRamPotential(new_alloc, new_free)
+
+    def branch(self, other: NonMonotoneRamPotential) -> NonMonotoneRamPotential:
+        """Sound join across `if/else` branches: covers max peak & worst-case net retention."""
+        peak = max(self.q_alloc, other.q_alloc)
+        worst_net = max(self.net_bytes, other.net_bytes)
+        return NonMonotoneRamPotential(peak, peak - worst_net)
+
+    def repeat(self, iters: int) -> NonMonotoneRamPotential:
+        """Exact `iters`-fold sequential repetition of a non-monotone body `(a, f)`."""
+        if iters < 0:
+            raise ValueError(f"repeat requires iters >= 0, got {iters}")
+        if iters == 0:
+            return NonMonotoneRamPotential.zero()
+        if self.q_free >= self.q_alloc:
+            # Arena/region resets each iteration: O(1) peak HWM = q_alloc!
+            return NonMonotoneRamPotential(
+                self.q_alloc,
+                self.q_free + (iters - 1) * (self.q_free - self.q_alloc),
+            )
+        # Net growth per iteration = q_alloc - q_free > 0
+        return NonMonotoneRamPotential(
+            self.q_alloc + (iters - 1) * (self.q_alloc - self.q_free),
+            self.q_free,
+        )
+
+
+def analyze_non_monotone_ram(
+    events: Sequence[Tuple[str, Union[int, Fraction]]],
+) -> NonMonotoneRamPotential:
+    """Fold a trace of `('alloc', k) | ('free', k) | ('arena_scope', k)` into exact `(q_alloc, q_free)`."""
+    acc = NonMonotoneRamPotential.zero()
+    for kind, amount in events:
+        if kind == "alloc":
+            eff = NonMonotoneRamPotential.alloc(amount)
+        elif kind == "free":
+            eff = NonMonotoneRamPotential.free(amount)
+        elif kind == "arena_scope":
+            eff = NonMonotoneRamPotential.scoped_arena(amount)
+        else:
+            raise ValueError(f"unknown non-monotone RAM event kind `{kind}`")
+        acc = acc.seq(eff)
+    return acc
+
+
+def solve_non_monotone_ram_lp(
+    events: Sequence[Tuple[str, Union[int, Fraction]]],
+) -> Tuple[NonMonotoneRamPotential, LpResult, bool]:
+    """Certify minimal `(q_alloc, q_free)` high-water mark via exact rational Simplex + Strong Duality.
+
+    Variables: `[q_alloc, q_free] >= 0`.
+    For every prefix `t` with cumulative live bytes `live_t`:
+      - `q_alloc >= live_t`  (covers high-water mark at step `t`)
+    And at trace end with final net bytes `net_end`:
+      - `q_alloc - q_free >= net_end` and `-q_alloc + q_free >= -net_end` (exact conservation!)
+    Minimizes `q_alloc + q_free` (unique minimum is exact `(hwm, hwm - net_end)`!).
+    """
+    live = Fraction(0)
+    prefix_peaks: List[Fraction] = [Fraction(0)]
+    for kind, amount in events:
+        amt = Fraction(amount)
+        if amt < 0:
+            raise ValueError(f"event amount must be >= 0, got {amt}")
+        if kind == "alloc":
+            live += amt
+            prefix_peaks.append(live)
+        elif kind == "free":
+            live -= amt
+            prefix_peaks.append(live)
+        elif kind == "arena_scope":
+            prefix_peaks.append(live + amt)
+            prefix_peaks.append(live)
+        else:
+            raise ValueError(f"unknown non-monotone RAM event kind `{kind}`")
+
+    net_end = live
+    # Build LP: min 2*q_alloc + q_free s.t. q_alloc >= peak_t, q_alloc - q_free == net_end
+    A_frac: List[List[Fraction]] = []
+    b_frac: List[Fraction] = []
+    for pk in prefix_peaks:
+        A_frac.append([Fraction(1), Fraction(0)])
+        b_frac.append(pk)
+    A_frac.append([Fraction(1), Fraction(-1)])
+    b_frac.append(net_end)
+    A_frac.append([Fraction(-1), Fraction(1)])
+    b_frac.append(-net_end)
+
+    den = 1
+    for bv in b_frac:
+        den = math.lcm(den, bv.denominator)
+    A_int = [[int(v * den) for v in row] for row in A_frac]
+    b_int = [int(bv * den) for bv in b_frac]
+    c_int = [2, 1]
+
+    lp_res = solve_lp_exact_q(A_int, b_int, c_int)
+    if lp_res.status != "OPTIMAL" or lp_res.x_q is None or lp_res.Dp is None or lp_res.x_int is None:
+        raise RuntimeError(f"non-monotone RAM LP failed with status {lp_res.status}")
+    assert lp_res.Dd is not None and lp_res.y_int is not None
+    dual_ok = check_dual_opt_int(
+        A_int, b_int, c_int, lp_res.Dp, lp_res.x_int, lp_res.Dd, lp_res.y_int
+    )
+    pot = NonMonotoneRamPotential(lp_res.x_q[0], lp_res.x_q[1])
+    return pot, lp_res, dual_ok
+
+
+# ============================================================================
+# 10. Public Entrypoint
 # ============================================================================
 
 
@@ -4662,11 +5023,21 @@ __all__ = [
     "ZC_AARA_MAX_DEG",
     "ZC_AARA_MAX_ROWS",
     "ZC_AARA_MAX_COLS",
+    "RAML_MAX_POLY_DEGREE",
     "logaara_H",
     "logaara_B",
     "basis_names_for_degree",
     "eval_basis_at",
     "eval_phi_q",
+    "raml_linear_shift",
+    "raml_potential_diff",
+    "raml_eval_binom_poly",
+    "RaMLPolyBound",
+    "solve_raml_polynomial_bound",
+    "solve_raml_nested_loop_bound",
+    "NonMonotoneRamPotential",
+    "analyze_non_monotone_ram",
+    "solve_non_monotone_ram_lp",
     "clear_denominators",
     "check_primal_int",
     "check_dual_opt_int",

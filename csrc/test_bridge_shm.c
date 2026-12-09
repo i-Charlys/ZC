@@ -1582,6 +1582,303 @@ static void run_4way_benchmark(void) {
         g_bench_sink ^= (acc ^ ctx.acc);
         print_ns_tenths("7. zc bridge inproc (direct)", t1 - t0, inproc_iters);
     }
+
+    /* 8. zc bridge shm(untrusted, ZC-HALT AEAD) — 64B authenticated copy-once */
+    {
+        static const uint8_t hkey[32] = {
+            1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u,
+            17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 32u
+        };
+        ZcBridgeChannel ch;
+        assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 64u, 64u, 1u) ==
+               ZC_BRIDGE_OK);
+        assert(zc_bridge_channel_set_halt_key(&ch, hkey, 31u) == ZC_BRIDGE_OK);
+        ZcBridgeMsgHdr hdr;
+        const uint64_t halt_iters = shm_iters / 4u;
+        uint64_t acc = 0u;
+        uint64_t t0 = now_monotonic_ns();
+        uint64_t k;
+        for (k = 0u; k < halt_iters; ++k) {
+            tx_buf[0] = (uint8_t)(k & 0xFFu);
+            assert(zc_bridge_send(&ch, 1u, ZC_BRIDGE_FLAG_NONE, tx_buf, 64u) == ZC_BRIDGE_OK);
+            assert(zc_bridge_recv_untrusted(&ch, rx_buf, 64u, &hdr) == ZC_BRIDGE_OK);
+            acc += (uint64_t)rx_buf[0];
+        }
+        uint64_t t1 = now_monotonic_ns();
+        g_bench_sink ^= acc;
+        zc_bridge_channel_close(&ch);
+        print_ns_tenths("8. shm(untrusted, ZC-HALT AEAD)", t1 - t0, halt_iters);
+    }
+
+    /* 9. Honest 9-Axis Bridge v3 Summary: 64B vs 64KiB, Lazy vs Eager, Arrow Zero-Copy */
+    {
+        static uint8_t eager_dst[65536];
+        static int64_t arrow_i64[8192]; /* 64 KiB i64 column */
+        uint32_t i;
+        for (i = 0u; i < 65536u; ++i) {
+            g_large_payload[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        }
+        for (i = 0u; i < 8192u; ++i) {
+            arrow_i64[i] = (int64_t)i * 7;
+        }
+        const ZcBridgeLazyFieldDesc fields[4] = {
+            {     0u,    64u, 1u, 0u },
+            {    64u,   256u, 2u, 0u },
+            {   320u, 65024u, 3u, 0u },
+            { 65344u,   192u, 4u, 0u }
+        };
+        const uint64_t large_iters = shm_iters / 20u;
+        uint8_t f0_buf[64];
+        uint8_t f3_buf[192];
+
+        /* 9a. Eager 64 KiB full copy */
+        uint64_t acc_eager = 0u;
+        uint64_t t0_e = now_monotonic_ns();
+        uint64_t k;
+        for (k = 0u; k < large_iters; ++k) {
+            zc_bridge_read_once_bytes(eager_dst, g_large_payload, sizeof(g_large_payload));
+            acc_eager += (uint64_t)eager_dst[0] + (uint64_t)eager_dst[65344];
+        }
+        uint64_t t1_e = now_monotonic_ns();
+
+        /* 9b. Lazy Value Handle (RO attach): lower only 256B of 64KiB (65280B skipped = 0 copies!) */
+        uint64_t acc_lazy = 0u;
+        uint64_t lazy_copied_last = 0u;
+        uint64_t lazy_skipped_last = 0u;
+        uint64_t t0_l = now_monotonic_ns();
+        for (k = 0u; k < large_iters; ++k) {
+            ZcBridgeLazyHandle lh;
+            uint32_t len0 = 0u;
+            uint32_t len3 = 0u;
+            assert(zc_bridge_lazy_attach_ro(g_large_payload, sizeof(g_large_payload),
+                                            fields, 4u, &lh) == ZC_BRIDGE_OK);
+            assert(zc_bridge_lazy_lower_field(&lh, 0u, f0_buf, sizeof(f0_buf), &len0) ==
+                   ZC_BRIDGE_OK);
+            assert(zc_bridge_lazy_lower_field(&lh, 3u, f3_buf, sizeof(f3_buf), &len3) ==
+                   ZC_BRIDGE_OK);
+            acc_lazy += (uint64_t)f0_buf[0] + (uint64_t)f3_buf[0];
+            assert(zc_bridge_lazy_finish(&lh, &lazy_copied_last, &lazy_skipped_last) ==
+                   ZC_BRIDGE_OK);
+        }
+        uint64_t t1_l = now_monotonic_ns();
+
+        /* 9c. Apache Arrow C Device Data 64 KiB zero-copy export + release */
+        uint64_t acc_arrow = 0u;
+        uint64_t t0_a = now_monotonic_ns();
+        for (k = 0u; k < large_iters; ++k) {
+            ZcBridgeArrowI64Owner owner;
+            ZcArrowSchema schema;
+            ZcArrowDeviceArray dev;
+            assert(zc_bridge_arrow_device_export_i64(
+                       arrow_i64, 8192, NULL, 0, ZC_ARROW_DEVICE_CPU, 0, NULL,
+                       &owner, &schema, &dev) == ZC_BRIDGE_OK);
+            const int64_t *ptr = (const int64_t *)dev.array.buffers[1];
+            acc_arrow += (uint64_t)ptr[k & 8191u];
+            zc_bridge_arrow_release(&schema, &dev.array);
+        }
+        uint64_t t1_a = now_monotonic_ns();
+
+        g_bench_sink ^= (acc_eager ^ acc_lazy ^ acc_arrow);
+        printf("\n=== Bridge v3 Honest 9-Axis Benchmark Summary (64B vs 64KiB, Zero Float) ===\n");
+        print_ns_tenths("9a. Eager 64KiB read-once copy", t1_e - t0_e, large_iters);
+        print_ns_tenths("9b. Lazy Handle 64KiB (256B read)", t1_l - t0_l, large_iters);
+        print_ns_tenths("9c. Arrow C Device 64KiB (0-copy)", t1_a - t0_a, large_iters);
+        printf("  9-Axis Summary: payload_64B_vs_64KiB=tested, batching=1_vs_32, "
+               "lazy_copied=%lluB, lazy_skipped=%lluB, eager_copied=65536B, "
+               "arrow_copied=0B, malloc_calls=0, hot_syscalls=0, "
+               "safety_tiers=INPROC|SHM_TRUSTED|LAZY_SEALED|FNV1A|HALT_AEAD\n",
+               (unsigned long long)lazy_copied_last,
+               (unsigned long long)lazy_skipped_last);
+    }
+}
+
+/* =========================================================================
+ * Test 16: Wasm-1.0-Style Lazy Value Handles (0 Bytes Copied for Skipped Fields)
+ * ========================================================================= */
+
+static void test_lazy_value_handles(void) {
+    size_t i;
+    for (i = 0u; i < sizeof(g_large_payload); ++i) {
+        g_large_payload[i] = (uint8_t)((i * 73u + 29u) & 0xFFu);
+    }
+
+    const ZcBridgeLazyFieldDesc fields[4] = {
+        {     0u,    64u, 10u, 0u }, /* header */
+        {    64u,   256u, 11u, 0u }, /* unread metadata */
+        {   320u, 65024u, 12u, 0u }, /* unread 63.5 KiB blob */
+        { 65344u,   192u, 13u, 0u }  /* trailer */
+    };
+
+    ZcBridgeLazyHandle h;
+    assert(zc_bridge_lazy_publish(g_large_payload, sizeof(g_large_payload),
+                                  fields, 4u, &h) == ZC_BRIDGE_OK);
+    assert(h.active);
+    assert(h.table.magic == ZC_BRIDGE_LAZY_MAGIC);
+    assert(h.table.field_count == 4u);
+    assert(h.table.total_payload_bytes == 65536u);
+    assert(h.bytes_copied == 0u);
+
+    /* Lower ONLY field 0 (64B) and field 3 (192B); fields 1 and 2 are NEVER touched! */
+    uint8_t hdr_stack[64];
+    uint8_t trl_stack[192];
+    uint32_t out_len = 0u;
+
+    assert(zc_bridge_lazy_lower_field(&h, 0u, hdr_stack, sizeof(hdr_stack), &out_len) ==
+           ZC_BRIDGE_OK);
+    assert(out_len == 64u);
+    assert(memcmp(hdr_stack, g_large_payload, 64u) == 0);
+
+    /* Too-small destination stack buffer rejected with ZC_BRIDGE_ERR_TOO_LARGE */
+    uint8_t tiny[16];
+    assert(zc_bridge_lazy_lower_field(&h, 3u, tiny, sizeof(tiny), &out_len) ==
+           ZC_BRIDGE_ERR_TOO_LARGE);
+
+    /* OOB field index rejected with ZC_BRIDGE_ERR_LEN */
+    assert(zc_bridge_lazy_lower_field(&h, 4u, trl_stack, sizeof(trl_stack), &out_len) ==
+           ZC_BRIDGE_ERR_LEN);
+    assert(zc_bridge_lazy_lower_field(&h, 0xFFFFFFFFu, trl_stack, sizeof(trl_stack), &out_len) ==
+           ZC_BRIDGE_ERR_LEN);
+
+    /* Lower field 3 cleanly */
+    assert(zc_bridge_lazy_lower_field(&h, 3u, trl_stack, sizeof(trl_stack), &out_len) ==
+           ZC_BRIDGE_OK);
+    assert(out_len == 192u);
+    assert(memcmp(trl_stack, g_large_payload + 65344u, 192u) == 0);
+    assert(h.fields_lowered == 2u);
+
+    uint64_t copied = 0u;
+    uint64_t skipped = 0u;
+    assert(zc_bridge_lazy_finish(&h, &copied, &skipped) == ZC_BRIDGE_OK);
+    assert(copied == 256u);
+    assert(skipped == 65280u);
+    assert(copied + skipped == 65536u);
+    assert(!h.active);
+
+    /* OOB & integer-overflow field descriptors MUST be rejected at publish time */
+    const ZcBridgeLazyFieldDesc bad_oob[1] = { { 65500u, 64u, 1u, 0u } };
+    assert(zc_bridge_lazy_publish(g_large_payload, sizeof(g_large_payload),
+                                  bad_oob, 1u, &h) == ZC_BRIDGE_ERR_LEN);
+    const ZcBridgeLazyFieldDesc bad_ovf[1] = { { 0xFFFFFFF0u, 0x20u, 1u, 0u } };
+    assert(zc_bridge_lazy_publish(g_large_payload, sizeof(g_large_payload),
+                                  bad_ovf, 1u, &h) == ZC_BRIDGE_ERR_LEN);
+
+    printf("[PASS] Test 16: Lazy Value Handles (256B copied, 65280B skipped = 0B unread copy + OOB reject)\n");
+}
+
+/* =========================================================================
+ * Test 17: Apache Arrow C Data & C Device Data Zero-Copy + 24B Reserved==0
+ * ========================================================================= */
+
+static void test_arrow_c_and_device_data(void) {
+    static const int64_t vals[8] = { 10, 20, 0, 40, 50, 0, 70, 80 };
+    static const uint8_t validity[1] = { 0xDBu }; /* bits 2 and 5 are null -> null_count = 2 */
+
+    ZcBridgeArrowI64Owner owner;
+    ZcArrowSchema schema;
+    ZcArrowArray arr;
+
+    /* Missing explicit validity bitmap when null_count > 0 MUST fail closed */
+    assert(zc_bridge_arrow_export_i64(vals, 8, NULL, 2, &owner, &schema, &arr) ==
+           ZC_BRIDGE_ERR_ARG);
+
+    /* Valid zero-copy CPU Arrow C Data export with explicit buffers[0] validity bitmap */
+    assert(zc_bridge_arrow_export_i64(vals, 8, validity, 2, &owner, &schema, &arr) ==
+           ZC_BRIDGE_OK);
+    assert(schema.format != NULL && schema.format[0] == 'l' && schema.format[1] == '\0');
+    assert(arr.length == 8 && arr.null_count == 2 && arr.n_buffers == 2);
+    assert(arr.buffers != NULL);
+    assert(arr.buffers[0] == (const void *)validity);
+    assert(arr.buffers[1] == (const void *)vals); /* strict zero-copy pointer identity */
+    assert(!owner.released && owner.release_count == 0u);
+
+    /* Release callback fires once and is idempotent on repeat call */
+    zc_bridge_arrow_release(&schema, &arr);
+    assert(owner.released && owner.release_count == 1u);
+    assert(schema.release == NULL && arr.release == NULL);
+    zc_bridge_arrow_release(&schema, &arr);
+    assert(owner.release_count == 1u);
+
+    /* Arrow C Device Data export: verify 24B reserved == 0 + validation + tamper reject */
+    ZcArrowDeviceArray dev;
+    assert(zc_bridge_arrow_device_export_i64(
+               vals, 8, validity, 2, ZC_ARROW_DEVICE_METAL, 1, NULL,
+               &owner, &schema, &dev) == ZC_BRIDGE_OK);
+    assert(sizeof(dev.reserved) == 24u);
+    assert(dev.device_type == ZC_ARROW_DEVICE_METAL && dev.device_id == 1);
+    assert(dev.reserved[0] == 0 && dev.reserved[1] == 0 && dev.reserved[2] == 0);
+    assert(zc_bridge_arrow_validate_device_array(&dev) == ZC_BRIDGE_OK);
+
+    /* Non-zero reserved byte MUST fail ABI validation */
+    dev.reserved[1] = 1;
+    assert(zc_bridge_arrow_validate_device_array(&dev) == ZC_BRIDGE_ERR_MAGIC);
+    dev.reserved[1] = 0;
+    assert(zc_bridge_arrow_validate_device_array(&dev) == ZC_BRIDGE_OK);
+
+    zc_bridge_arrow_release(&schema, &dev.array);
+    assert(owner.released && owner.release_count == 1u);
+
+    printf("[PASS] Test 17: Arrow C Data & C Device Data zero-copy (24B reserved==0, explicit buffers[0], release)\n");
+}
+
+/* =========================================================================
+ * Test 18: Linux 5.1+ F_SEAL_FUTURE_WRITE & 6.3+ MFD_NOEXEC_SEAL Graceful Check
+ * ========================================================================= */
+
+static void test_future_write_and_noexec_seal(void) {
+    ZcBridgeZcBuf zcb;
+    int32_t rc = zc_bridge_zc_alloc(&zcb, 4096u);
+#if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+    assert(rc == ZC_BRIDGE_OK);
+    assert(zcb.rw_ptr != NULL && zcb.fd >= 0);
+
+    uint32_t i;
+    for (i = 0u; i < 4096u; ++i) {
+        zcb.rw_ptr[i] = (uint8_t)((i * 19u + 5u) & 0xFFu);
+    }
+
+    int32_t sealed_fd = -1;
+    bool used_fw = false;
+    assert(zc_bridge_zc_seal_future_write(&zcb, &sealed_fd, &used_fw) == ZC_BRIDGE_OK);
+    assert(sealed_fd >= 0 && zcb.frozen && zcb.rw_ptr == NULL && zcb.fd == -1);
+
+    /* Post-seal write() & ftruncate() MUST fail with EPERM */
+    uint8_t poke = 0xAAu;
+    errno = 0;
+    assert(write((int)sealed_fd, &poke, 1u) == -1 && errno == EPERM);
+    errno = 0;
+    assert(ftruncate((int)sealed_fd, 64) == -1 && errno == EPERM);
+
+    /* Consumer verifies future-write/write seal & maps PROT_READ zero-copy */
+    const uint8_t *ro_ptr = NULL;
+    size_t mapped_len = 0u;
+    assert(zc_bridge_verify_future_write_fd(sealed_fd, 4096u, &ro_ptr, &mapped_len) ==
+           ZC_BRIDGE_OK);
+    assert(ro_ptr != NULL && mapped_len == 4096u);
+    for (i = 0u; i < 4096u; ++i) {
+        assert(ro_ptr[i] == (uint8_t)((i * 19u + 5u) & 0xFFu));
+    }
+    assert(zc_bridge_unmap_sealed_fd(ro_ptr, mapped_len) == ZC_BRIDGE_OK);
+    (void)close((int)sealed_fd);
+
+    /* Also probe MFD_NOEXEC_SEAL helper directly (graceful EINVAL fallback on <6.3) */
+    bool noexec_used = false;
+    long probe_fd = zc_bridge_memfd_create_hardened(
+        "zc_noexec_probe", (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING), &noexec_used);
+    assert(probe_fd >= 0);
+    (void)close((int)probe_fd);
+
+    printf("[PASS] Test 18: F_SEAL_FUTURE_WRITE (used=%d) & MFD_NOEXEC_SEAL (used=%d) verified\n",
+           used_fw ? 1 : 0, noexec_used ? 1 : 0);
+#else
+    assert(rc == -ENOSYS);
+    int32_t sealed_fd = -1;
+    bool used_fw = false;
+    assert(zc_bridge_zc_seal_future_write(&zcb, &sealed_fd, &used_fw) == -EINVAL);
+    const uint8_t *ro_ptr = NULL;
+    size_t mapped_len = 0u;
+    assert(zc_bridge_verify_future_write_fd(0, 64u, &ro_ptr, &mapped_len) == -ENOSYS);
+    printf("[PASS] Test 18: F_SEAL_FUTURE_WRITE / MFD_NOEXEC_SEAL clean -ENOSYS degradation verified\n");
+#endif
 }
 
 int main(void) {
@@ -1599,6 +1896,9 @@ int main(void) {
     test_halt_aead_bridge_auth();
     test_cross_process_ipc_attach();
     test_zero_copy_tx_memfd_freeze();
+    test_lazy_value_handles();
+    test_arrow_c_and_device_data();
+    test_future_write_and_noexec_seal();
     run_4way_benchmark();
     printf("\nALL BRIDGE SHM RUNTIME TESTS PASSED (sink=%llu)\n",
            (unsigned long long)g_bench_sink);

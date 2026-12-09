@@ -1323,6 +1323,115 @@ static inline bool zc_cldms_bilinear_dot_fold_verify(
     return lhs == rhs;
 }
 
+/* ============================================================================
+ * PILLAR D (Wave 2) — Signed Plantard Modular Multiplication & NTT Butterfly
+ *
+ * Constant-time 32-bit/RISC-V friendly modular multiplication for signed 16-bit
+ * lattice cryptography (e.g. ML-KEM / Kyber q = 3329) using ONLY 32-bit
+ * multiplies (ZERO 64-bit multiplies, ZERO division, ZERO branches!).
+ *
+ * Certified by `lean4/ZcvidHwFabricV2Cert.lean` (signed Plantard congruence).
+ * ============================================================================ */
+
+#define ZC_CLDMS_KYBER_Q        3329u
+#define ZC_CLDMS_PLANTARD_ALPHA 1u
+
+typedef struct ZcPlantard16Ctx {
+    uint16_t q;       /* Odd modulus in [3 .. 16383] (e.g. Kyber q = 3329) */
+    uint32_t q_inv32; /* q * q_inv32 == 1 (mod 2^32) via 2-adic Hensel */
+    uint32_t alpha;   /* Shift margin alpha = 1 (2^alpha = 2) */
+} ZcPlantard16Ctx;
+
+static inline int zc_plantard16_init(ZcPlantard16Ctx *ctx, uint16_t q) {
+    if (ctx == NULL || q < 3u || (q & 1u) == 0u || q > 16383u) {
+        return ZC_CLDMS_ERR_ARG;
+    }
+    ctx->q       = q;
+    ctx->q_inv32 = zc_odd_inv_u32((uint32_t)q);
+    ctx->alpha   = ZC_CLDMS_PLANTARD_ALPHA;
+    return ZC_CLDMS_OK;
+}
+
+/*
+ * Precompute 32-bit Plantard twiddle factor for signed operand `b`:
+ *   c = centered residue of (-b * 2^32) mod q in [-(q-1)/2, +(q-1)/2]
+ *   b_plant = (uint32_t)(int32_t)c * q_inv32 (mod 2^32)
+ * Cold setup only; hot path `zc_plantard_mul_i16` uses zero 64-bit math.
+ */
+static inline uint32_t zc_plantard16_precompute_factor(
+    const ZcPlantard16Ctx *ctx,
+    int16_t                b
+) {
+    int64_t q64 = (int64_t)ctx->q;
+    int64_t r2_mod_q = (int64_t)((UINT64_C(1) << 32u) % (uint64_t)ctx->q);
+    int64_t prod = -((int64_t)b * r2_mod_q);
+    int64_t rem = prod % q64;
+    if (rem < 0) {
+        rem += q64;
+    }
+    if (rem > (q64 / 2)) {
+        rem -= q64;
+    }
+    return (uint32_t)(int32_t)rem * ctx->q_inv32;
+}
+
+/*
+ * Constant-time Signed Plantard Modular Multiplication (32-bit only!):
+ * Given `a` in [-32768, 32767] and precomputed `b_plant = precompute_factor(ctx, b)`,
+ * returns `r` in [-(q+1)/2, +(q+1)/2] satisfying:
+ *   r == a * b (mod q)
+ * Uses strictly two 32-bit multiplies, zero 64-bit multiplies, zero branches, zero UB.
+ */
+static inline int16_t zc_plantard_mul_i16(
+    const ZcPlantard16Ctx *ctx,
+    int16_t                a,
+    uint32_t               b_plant
+) {
+    uint32_t prod = (uint32_t)(int32_t)a * b_plant;
+    uint16_t hi_u = (uint16_t)(prod >> 16u);
+    int16_t  hi_s = 0;
+    int32_t  h_adj;
+    int32_t  num;
+    int32_t  bias;
+    uint32_t shifted;
+    int32_t  res;
+
+    memcpy(&hi_s, &hi_u, sizeof(hi_s));
+    h_adj   = (int32_t)hi_s + (int32_t)(1u << ctx->alpha);
+    num     = h_adj * (int32_t)ctx->q;
+    /* Exact branchless floor(num / 2^16) using non-negative shift bias q * 2^16 */
+    bias    = (int32_t)ctx->q * 65536;
+    shifted = ((uint32_t)(num + bias)) >> 16u;
+    res     = (int32_t)shifted - (int32_t)ctx->q;
+    return (int16_t)res;
+}
+
+/* Constant-time Cooley-Tukey NTT butterfly using signed Plantard multiplication. */
+static inline void zc_plantard_ntt_butterfly(
+    const ZcPlantard16Ctx *ctx,
+    int16_t               *u,
+    int16_t               *v,
+    uint32_t               twiddle_plant
+) {
+    int16_t u_val = *u;
+    int16_t t     = zc_plantard_mul_i16(ctx, *v, twiddle_plant);
+    *u = (int16_t)(u_val + t);
+    *v = (int16_t)(u_val - t);
+}
+
+/* Constant-time Gentleman-Sande INTT butterfly using signed Plantard multiplication. */
+static inline void zc_plantard_intt_butterfly(
+    const ZcPlantard16Ctx *ctx,
+    int16_t               *u,
+    int16_t               *v,
+    uint32_t               twiddle_plant
+) {
+    int16_t u_val = *u;
+    int16_t v_val = *v;
+    *u = (int16_t)(u_val + v_val);
+    *v = zc_plantard_mul_i16(ctx, (int16_t)(u_val - v_val), twiddle_plant);
+}
+
 #ifdef __cplusplus
 }
 #endif

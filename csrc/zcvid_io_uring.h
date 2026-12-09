@@ -29,10 +29,14 @@
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
+#elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
 #endif
 
 #include <stdalign.h>
+#if !defined(_MSC_VER) && !defined(__STDC_NO_ATOMICS__)
 #include <stdatomic.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -130,6 +134,35 @@ struct msghdr {
 /* Bounded spin count before waking/waiting on an active SQPOLL ring. */
 #define ZC_URING_SQPOLL_SPIN_LIMIT 200000u
 
+/* Wave 2 setup flags for zc_uring_init_ex() (with graceful kernel fallback). */
+#define ZC_URING_FLAG_SQPOLL         (1u << 0)
+#define ZC_URING_FLAG_DEFER_TASKRUN  (1u << 1)
+
+/* Portable IORING_OP_SEND_ZC & 2-CQE notification flags (Linux 6.0+ ABI). */
+#if ZC_URING_COMPILE_NATIVE && defined(IORING_OP_SEND_ZC)
+#define ZC_URING_OP_SEND_ZC          IORING_OP_SEND_ZC
+#else
+#define ZC_URING_OP_SEND_ZC          47u
+#endif
+
+#if ZC_URING_COMPILE_NATIVE && defined(IORING_CQE_F_MORE)
+#define ZC_URING_CQE_F_MORE          IORING_CQE_F_MORE
+#else
+#define ZC_URING_CQE_F_MORE          (1u << 1)
+#endif
+
+#if ZC_URING_COMPILE_NATIVE && defined(IORING_CQE_F_NOTIF)
+#define ZC_URING_CQE_F_NOTIF         IORING_CQE_F_NOTIF
+#else
+#define ZC_URING_CQE_F_NOTIF         (1u << 3)
+#endif
+
+#if ZC_URING_COMPILE_NATIVE && defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_SINGLE_ISSUER)
+#define ZC_URING_HAVE_DEFER_TASKRUN  1
+#else
+#define ZC_URING_HAVE_DEFER_TASKRUN  0
+#endif
+
 typedef enum ZcUringSlotState {
     ZC_URING_IDLE      = 0,
     ZC_URING_STAGED    = 1,
@@ -169,6 +202,7 @@ typedef struct ZcIoUring {
     bool                         open;
     bool                         using_io_uring;
     bool                         sqpoll_active;
+    bool                         defer_taskrun_active;
     bool                         single_mmap;
     int                          last_setup_errno;
 
@@ -227,10 +261,12 @@ ZC_URING_STATIC_ASSERT(ZC_URING_MAX_BATCH == 64u,
                        "ZC_URING_MAX_BATCH must be 64");
 ZC_URING_STATIC_ASSERT(ZC_URING_MAX_PKT_BYTES == 1500u,
                        "ZC_URING_MAX_PKT_BYTES must be 1500");
+#if !defined(_MSC_VER) && !defined(__STDC_NO_ATOMICS__)
 ZC_URING_STATIC_ASSERT(sizeof(_Atomic uint32_t) == sizeof(uint32_t),
                        "_Atomic uint32_t must match 4-byte kernel ABI size");
 ZC_URING_STATIC_ASSERT(ZC_URING_ALIGNOF(_Atomic uint32_t) == ZC_URING_ALIGNOF(uint32_t),
                        "_Atomic uint32_t must match uint32_t alignment");
+#endif
 #if ZC_URING_COMPILE_NATIVE
 ZC_URING_STATIC_ASSERT(sizeof(struct io_uring_sqe) == 64u,
                        "struct io_uring_sqe must be 64 bytes");
@@ -433,9 +469,10 @@ static inline void zc_uring_unmap_kernel_resources(ZcIoUring *u) {
     u->sq_mask            = 0u;
     u->cq_mask            = 0u;
     u->features           = 0u;
-    u->using_io_uring     = false;
-    u->sqpoll_active      = false;
-    u->single_mmap        = false;
+    u->using_io_uring       = false;
+    u->sqpoll_active        = false;
+    u->defer_taskrun_active = false;
+    u->single_mmap          = false;
     u->buffers_registered = false;
     u->buffers_reg_errno  = 0;
     u->files_registered   = false;
@@ -476,6 +513,7 @@ static inline ZcUringStatus zc_uring_init(ZcIoUring *u, uint32_t entries, bool t
     u->open                    = false;
     u->using_io_uring          = false;
     u->sqpoll_active           = false;
+    u->defer_taskrun_active    = false;
     u->single_mmap             = false;
     u->last_setup_errno        = 0;
     u->async_tx_inflight_mask  = 0u;
@@ -2261,5 +2299,377 @@ static inline ZcUringStatus zc_uring_wait_tx_completions(
 }
 
 #endif /* ZC_URING_COMPILE_NATIVE */
+
+/* =========================================================================
+ * 9. Wave 2: IORING_SETUP_DEFER_TASKRUN, SEND_ZC 2-CQE Lifecycle Tracker &
+ *            Fixed Pre-Registered Buffer Pool (Conviva Zero-Alloc Pattern)
+ * ========================================================================= */
+
+/**
+ * Extended zero-malloc ring initializer supporting `ZC_URING_FLAG_SQPOLL` and
+ * `ZC_URING_FLAG_DEFER_TASKRUN` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`).
+ * Transparently falls back to standard `zc_uring_init` when the kernel rejects
+ * `DEFER_TASKRUN` or on non-Linux/fallback targets.
+ */
+static inline ZcUringStatus zc_uring_init_ex(
+    ZcIoUring *u,
+    uint32_t   entries,
+    uint32_t   flags
+) {
+    bool try_sqpoll = ((flags & ZC_URING_FLAG_SQPOLL) != 0u);
+    bool try_defer  = ((flags & ZC_URING_FLAG_DEFER_TASKRUN) != 0u);
+    if (u == NULL || entries == 0u) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+
+#if ZC_URING_COMPILE_NATIVE && ZC_URING_HAVE_DEFER_TASKRUN
+    if (try_defer && !try_sqpoll) {
+        ZcUringStatus base_st = zc_uring_init(u, entries, false);
+        if (base_st != ZC_URING_OK || !u->using_io_uring) {
+            return base_st;
+        }
+        /* Probe kernel support for SINGLE_ISSUER | DEFER_TASKRUN via a lightweight ring. */
+        struct io_uring_params dp;
+        memset(&dp, 0, sizeof(dp));
+        dp.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        int dfd = zc_uring_sys_setup(entries, &dp);
+        if (dfd >= 0) {
+            /* Replace default ring with the DEFER_TASKRUN ring cleanly. */
+            zc_uring_unmap_kernel_resources(u);
+            size_t sring_sz = (size_t)dp.sq_off.array + (size_t)dp.sq_entries * sizeof(uint32_t);
+            size_t cring_sz = (size_t)dp.cq_off.cqes  + (size_t)dp.cq_entries * sizeof(struct io_uring_cqe);
+            bool single_mmap = ((dp.features & IORING_FEAT_SINGLE_MMAP) != 0u);
+            if (single_mmap) {
+                if (cring_sz > sring_sz) {
+                    sring_sz = cring_sz;
+                }
+                cring_sz = sring_sz;
+            }
+            size_t sqes_sz = (size_t)dp.sq_entries * sizeof(struct io_uring_sqe);
+            int map_flags = MAP_SHARED;
+#ifdef MAP_POPULATE
+            map_flags |= MAP_POPULATE;
+#endif
+            void *sq_ptr = mmap(NULL, sring_sz, PROT_READ | PROT_WRITE, map_flags, dfd,
+                                (off_t)IORING_OFF_SQ_RING);
+            void *cq_ptr = single_mmap ? sq_ptr : mmap(NULL, cring_sz, PROT_READ | PROT_WRITE, map_flags, dfd,
+                                                       (off_t)IORING_OFF_CQ_RING);
+            void *sqes_ptr = mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE, map_flags, dfd,
+                                  (off_t)IORING_OFF_SQES);
+            if (sq_ptr != MAP_FAILED && cq_ptr != MAP_FAILED && sqes_ptr != MAP_FAILED) {
+                u->ring_fd              = dfd;
+                u->sq_ring              = sq_ptr;
+                u->cq_ring              = cq_ptr;
+                u->sqes                 = sqes_ptr;
+                u->sq_ring_sz           = sring_sz;
+                u->cq_ring_sz           = cring_sz;
+                u->sqes_sz              = sqes_sz;
+                u->single_mmap          = single_mmap;
+                u->features             = dp.features;
+                u->sq_entries           = zc_uring_read_u32_at(sq_ptr, dp.sq_off.ring_entries);
+                u->cq_entries           = zc_uring_read_u32_at(cq_ptr, dp.cq_off.ring_entries);
+                u->sq_mask              = zc_uring_read_u32_at(sq_ptr, dp.sq_off.ring_mask);
+                u->cq_mask              = zc_uring_read_u32_at(cq_ptr, dp.cq_off.ring_mask);
+                u->sq_off_head          = dp.sq_off.head;
+                u->sq_off_tail          = dp.sq_off.tail;
+                u->sq_off_flags         = dp.sq_off.flags;
+                u->sq_off_dropped       = dp.sq_off.dropped;
+                u->sq_off_array         = dp.sq_off.array;
+                u->cq_off_head          = dp.cq_off.head;
+                u->cq_off_tail          = dp.cq_off.tail;
+                u->cq_off_overflow      = dp.cq_off.overflow;
+                u->cq_off_cqes          = dp.cq_off.cqes;
+                u->using_io_uring       = true;
+                u->sqpoll_active        = false;
+                u->defer_taskrun_active = true;
+                u->open                 = true;
+                (void)zc_uring_register_buffers(u);
+                return ZC_URING_OK;
+            }
+            if (sqes_ptr != MAP_FAILED) (void)munmap(sqes_ptr, sqes_sz);
+            if (!single_mmap && cq_ptr != MAP_FAILED) (void)munmap(cq_ptr, cring_sz);
+            if (sq_ptr != MAP_FAILED) (void)munmap(sq_ptr, sring_sz);
+            (void)close(dfd);
+            return zc_uring_init(u, entries, false);
+        }
+        return ZC_URING_OK;
+    }
+#else
+    (void)try_defer;
+#endif
+    return zc_uring_init(u, entries, try_sqpoll);
+}
+
+/*
+ * IORING_OP_SEND_ZC 2-CQE Lifecycle State Machine (certified in ZcvidHwFabricV2Cert.lean):
+ *   IDLE -> SUBMITTED -> (CQE1 with F_MORE) -> AWAIT_NOTIF -> (CQE2 with F_NOTIF) -> COMPLETE -> IDLE
+ *   IDLE -> SUBMITTED -> (CQE1 without F_MORE) -> COMPLETE -> IDLE
+ *
+ * CRITICAL INVARIANT:
+ *   A buffer in SUBMITTED or AWAIT_NOTIF is strictly IN_FLIGHT (NIC DMA may still read it!).
+ *   Userspace MUST NOT overwrite, release, or close the buffer until COMPLETE.
+ */
+typedef enum ZcSendZcState {
+    ZC_SENDZC_IDLE        = 0,
+    ZC_SENDZC_SUBMITTED   = 1,
+    ZC_SENDZC_AWAIT_NOTIF = 2,
+    ZC_SENDZC_COMPLETE    = 3
+} ZcSendZcState;
+
+typedef struct ZcSendZcSlot {
+    ZcSendZcState state;
+    uint32_t      buf_idx;
+    uint32_t      byte_len;
+    int32_t       tx_res;
+    bool          cqe1_seen;
+    bool          notif_seen;
+    uint64_t      submit_seq;
+} ZcSendZcSlot;
+
+static inline void zc_sendzc_slot_init(ZcSendZcSlot *s, uint32_t buf_idx) {
+    if (s == NULL) {
+        return;
+    }
+    s->state      = ZC_SENDZC_IDLE;
+    s->buf_idx    = buf_idx;
+    s->byte_len   = 0u;
+    s->tx_res     = 0;
+    s->cqe1_seen  = false;
+    s->notif_seen = false;
+    s->submit_seq = 0u;
+}
+
+static inline bool zc_sendzc_slot_is_in_flight(const ZcSendZcSlot *s) {
+    if (s == NULL) {
+        return false;
+    }
+    return (s->state == ZC_SENDZC_SUBMITTED) || (s->state == ZC_SENDZC_AWAIT_NOTIF);
+}
+
+static inline bool zc_sendzc_slot_reusable(const ZcSendZcSlot *s) {
+    if (s == NULL) {
+        return false;
+    }
+    return (s->state == ZC_SENDZC_IDLE) || (s->state == ZC_SENDZC_COMPLETE);
+}
+
+static inline ZcUringStatus zc_sendzc_slot_submit(
+    ZcSendZcSlot *s,
+    uint32_t      byte_len,
+    uint64_t      submit_seq
+) {
+    if (s == NULL || byte_len == 0u || byte_len > ZC_URING_MAX_PKT_BYTES) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    if (!zc_sendzc_slot_reusable(s)) {
+        return ZC_URING_ERR_SLOT_IN_FLIGHT;
+    }
+    s->state      = ZC_SENDZC_SUBMITTED;
+    s->byte_len   = byte_len;
+    s->tx_res     = 0;
+    s->cqe1_seen  = false;
+    s->notif_seen = false;
+    s->submit_seq = submit_seq;
+    return ZC_URING_OK;
+}
+
+/**
+ * Process a CQE belonging to a SEND_ZC slot:
+ *   - CQE1 (in SUBMITTED): if `IORING_CQE_F_MORE` is set, transitions to `AWAIT_NOTIF`
+ *     (buffer remains IN_FLIGHT!). Otherwise transitions directly to `COMPLETE`.
+ *   - CQE2 (in AWAIT_NOTIF): requires `IORING_CQE_F_NOTIF`; transitions to `COMPLETE`.
+ */
+static inline ZcUringStatus zc_sendzc_slot_on_cqe(
+    ZcSendZcSlot *s,
+    int32_t       cqe_res,
+    uint32_t      cqe_flags
+) {
+    if (s == NULL) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    if (s->state == ZC_SENDZC_SUBMITTED) {
+        if ((cqe_flags & ZC_URING_CQE_F_NOTIF) != 0u) {
+            return ZC_URING_ERR_INVALID_ARG;
+        }
+        s->tx_res    = cqe_res;
+        s->cqe1_seen = true;
+        if ((cqe_flags & ZC_URING_CQE_F_MORE) != 0u) {
+            s->state = ZC_SENDZC_AWAIT_NOTIF;
+        } else {
+            s->state = ZC_SENDZC_COMPLETE;
+        }
+        return ZC_URING_OK;
+    }
+    if (s->state == ZC_SENDZC_AWAIT_NOTIF) {
+        if ((cqe_flags & ZC_URING_CQE_F_NOTIF) == 0u) {
+            return ZC_URING_ERR_INVALID_ARG;
+        }
+        s->notif_seen = true;
+        s->state      = ZC_SENDZC_COMPLETE;
+        return ZC_URING_OK;
+    }
+    return ZC_URING_ERR_INVALID_ARG;
+}
+
+/** Reclaim a SEND_ZC slot back to IDLE (refuses with ERR_SLOT_IN_FLIGHT across CQE1!). */
+static inline ZcUringStatus zc_sendzc_slot_reclaim(ZcSendZcSlot *s) {
+    if (s == NULL) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    if (zc_sendzc_slot_is_in_flight(s)) {
+        return ZC_URING_ERR_SLOT_IN_FLIGHT;
+    }
+    s->state    = ZC_SENDZC_IDLE;
+    s->byte_len = 0u;
+    return ZC_URING_OK;
+}
+
+/*
+ * Fixed Pre-Registered Buffer Pool (Conviva Zero-Alloc Pattern):
+ *   Pre-allocates 64 x 1500B cacheline-aligned buffers inline (0 per-read/send malloc),
+ *   tracks leased & IN_FLIGHT bitmasks, and pairs every buffer with a `ZcSendZcSlot`
+ *   so no buffer can be prematurely recycled before CQE2 (`IORING_CQE_F_NOTIF`).
+ */
+typedef struct ZcUringFixedBufPool {
+    ZC_URING_ALIGNAS(64) uint8_t bufs[ZC_URING_MAX_BATCH][ZC_URING_MAX_PKT_BYTES];
+    ZcSendZcSlot                 slots[ZC_URING_MAX_BATCH];
+    uint64_t                     leased_mask;
+    uint64_t                     inflight_mask;
+    uint32_t                     in_flight_count;
+    uint64_t                     next_seq;
+    uint64_t                     total_leases;
+    uint64_t                     premature_reuse_blocks;
+    bool                         registered;
+} ZcUringFixedBufPool;
+
+static inline void zc_uring_pool_init(ZcUringFixedBufPool *pool) {
+    if (pool == NULL) {
+        return;
+    }
+    memset(pool, 0, sizeof(*pool));
+    for (uint32_t i = 0u; i < ZC_URING_MAX_BATCH; ++i) {
+        zc_sendzc_slot_init(&pool->slots[i], i);
+    }
+}
+
+static inline ZcUringStatus zc_uring_pool_acquire(
+    ZcUringFixedBufPool *pool,
+    uint32_t            *out_idx,
+    uint8_t            **out_ptr
+) {
+    if (pool == NULL || out_idx == NULL || out_ptr == NULL) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    uint64_t busy = pool->leased_mask | pool->inflight_mask;
+    for (uint32_t i = 0u; i < ZC_URING_MAX_BATCH; ++i) {
+        uint64_t bit = UINT64_C(1) << i;
+        if ((busy & bit) == 0u && zc_sendzc_slot_reusable(&pool->slots[i])) {
+            pool->leased_mask |= bit;
+            pool->total_leases += 1u;
+            *out_idx = i;
+            *out_ptr = pool->bufs[i];
+            return ZC_URING_OK;
+        }
+    }
+    return ZC_URING_ERR_SLOT_IN_FLIGHT;
+}
+
+static inline ZcUringStatus zc_uring_pool_submit_send_zc(
+    ZcUringFixedBufPool *pool,
+    uint32_t             idx,
+    uint32_t             byte_len
+) {
+    if (pool == NULL || idx >= ZC_URING_MAX_BATCH) {
+        return ZC_URING_ERR_OOB_SLOT;
+    }
+    uint64_t bit = UINT64_C(1) << idx;
+    if ((pool->leased_mask & bit) == 0u) {
+        return ZC_URING_ERR_INVALID_ARG;
+    }
+    pool->next_seq += 1u;
+    ZcUringStatus st = zc_sendzc_slot_submit(&pool->slots[idx], byte_len, pool->next_seq);
+    if (st != ZC_URING_OK) {
+        pool->premature_reuse_blocks += 1u;
+        return st;
+    }
+    pool->inflight_mask |= bit;
+    pool->in_flight_count += 1u;
+    return ZC_URING_OK;
+}
+
+static inline ZcUringStatus zc_uring_pool_on_cqe(
+    ZcUringFixedBufPool *pool,
+    uint32_t             idx,
+    int32_t              cqe_res,
+    uint32_t             cqe_flags
+) {
+    if (pool == NULL || idx >= ZC_URING_MAX_BATCH) {
+        return ZC_URING_ERR_OOB_SLOT;
+    }
+    bool was_in_flight = zc_sendzc_slot_is_in_flight(&pool->slots[idx]);
+    ZcUringStatus st = zc_sendzc_slot_on_cqe(&pool->slots[idx], cqe_res, cqe_flags);
+    if (st != ZC_URING_OK) {
+        return st;
+    }
+    bool now_in_flight = zc_sendzc_slot_is_in_flight(&pool->slots[idx]);
+    if (was_in_flight && !now_in_flight) {
+        uint64_t bit = UINT64_C(1) << idx;
+        pool->inflight_mask &= ~bit;
+        if (pool->in_flight_count > 0u) {
+            pool->in_flight_count -= 1u;
+        }
+    }
+    return ZC_URING_OK;
+}
+
+/**
+ * Release a fixed buffer back to the pool. Strictly refuses (`ZC_URING_ERR_SLOT_IN_FLIGHT`)
+ * if the slot is still SUBMITTED or AWAIT_NOTIF (preventing premature DMA buffer overwrite!).
+ */
+static inline ZcUringStatus zc_uring_pool_release(
+    ZcUringFixedBufPool *pool,
+    uint32_t             idx
+) {
+    if (pool == NULL || idx >= ZC_URING_MAX_BATCH) {
+        return ZC_URING_ERR_OOB_SLOT;
+    }
+    if (zc_sendzc_slot_is_in_flight(&pool->slots[idx])) {
+        pool->premature_reuse_blocks += 1u;
+        return ZC_URING_ERR_SLOT_IN_FLIGHT;
+    }
+    ZcUringStatus st = zc_sendzc_slot_reclaim(&pool->slots[idx]);
+    if (st != ZC_URING_OK) {
+        return st;
+    }
+    uint64_t bit = UINT64_C(1) << idx;
+    pool->leased_mask &= ~bit;
+    return ZC_URING_OK;
+}
+
+static inline bool zc_uring_pool_can_close(const ZcUringFixedBufPool *pool) {
+    if (pool == NULL) {
+        return true;
+    }
+    return (pool->in_flight_count == 0u) && (pool->inflight_mask == 0u);
+}
+
+static inline bool zc_uring_pool_verify_invariant(const ZcUringFixedBufPool *pool) {
+    if (pool == NULL) {
+        return false;
+    }
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < ZC_URING_MAX_BATCH; ++i) {
+        uint64_t bit = UINT64_C(1) << i;
+        bool slot_inf = zc_sendzc_slot_is_in_flight(&pool->slots[i]);
+        bool mask_inf = ((pool->inflight_mask & bit) != 0u);
+        if (slot_inf != mask_inf) {
+            return false;
+        }
+        if (slot_inf) {
+            cnt += 1u;
+        }
+    }
+    return (cnt == pool->in_flight_count) && (cnt == zc_uring_popcount_u64(pool->inflight_mask));
+}
 
 #endif /* ZCVID_IO_URING_H */

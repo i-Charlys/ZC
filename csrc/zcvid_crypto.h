@@ -720,6 +720,166 @@ static inline int32_t zc_halt_cldms_epoch_pad(
     return ZC_CRYPTO_OK;
 }
 
+/* =========================================================================
+ * 6. Wave 2: Constant-Time RFC 8452 POLYVAL over GF(2^128)
+ *
+ * Little-endian Montgomery universal hash over:
+ *   GF(2^128) = GF(2)[x] / (x^128 + x^127 + x^126 + x^121 + 1)
+ *
+ * Avoids GHASH ByteReverse completely: operates directly on native LE 64-bit
+ * words via `dot(A, B) = A * B * x^{-128} mod P(x)` with zero lookup tables,
+ * zero secret-dependent branches, zero __int128, and zero heap allocations.
+ * ========================================================================= */
+
+#define ZC_POLYVAL_BLOCK_BYTES 16u
+/* High 64-bit word of x^{-1} = x^127 + x^126 + x^125 + x^120 mod P(x) */
+#define ZC_POLYVAL_XINV_HI     UINT64_C(0xE100000000000000)
+
+typedef struct ZcPolyvalCtx {
+    uint64_t h_lo;
+    uint64_t h_hi;
+    uint64_t acc_lo;
+    uint64_t acc_hi;
+} ZcPolyvalCtx;
+
+/* Constant-time RFC 8452 dot(A, B) = A * B * x^{-128} mod (x^128 + x^127 + x^126 + x^121 + 1). */
+static inline void zc_polyval_mul_le128(
+    uint64_t  a_lo,
+    uint64_t  a_hi,
+    uint64_t  b_lo,
+    uint64_t  b_hi,
+    uint64_t *out_lo,
+    uint64_t *out_hi
+) {
+    uint64_t acc_lo = UINT64_C(0);
+    uint64_t acc_hi = UINT64_C(0);
+    uint32_t bit_i;
+
+    for (bit_i = 0u; bit_i < 64u; ++bit_i) {
+        uint64_t bbit = (b_lo >> bit_i) & UINT64_C(1);
+        uint64_t mask = UINT64_C(0) - bbit;
+        uint64_t lsb;
+        uint64_t rmask;
+
+        acc_lo ^= (a_lo & mask);
+        acc_hi ^= (a_hi & mask);
+
+        lsb    = acc_lo & UINT64_C(1);
+        rmask  = UINT64_C(0) - lsb;
+        acc_lo = (acc_lo >> 1u) | (acc_hi << 63u);
+        acc_hi = (acc_hi >> 1u) ^ (rmask & ZC_POLYVAL_XINV_HI);
+    }
+
+    for (bit_i = 0u; bit_i < 64u; ++bit_i) {
+        uint64_t bbit = (b_hi >> bit_i) & UINT64_C(1);
+        uint64_t mask = UINT64_C(0) - bbit;
+        uint64_t lsb;
+        uint64_t rmask;
+
+        acc_lo ^= (a_lo & mask);
+        acc_hi ^= (a_hi & mask);
+
+        lsb    = acc_lo & UINT64_C(1);
+        rmask  = UINT64_C(0) - lsb;
+        acc_lo = (acc_lo >> 1u) | (acc_hi << 63u);
+        acc_hi = (acc_hi >> 1u) ^ (rmask & ZC_POLYVAL_XINV_HI);
+    }
+
+    *out_lo = acc_lo;
+    *out_hi = acc_hi;
+}
+
+static inline int32_t zc_polyval_init(ZcPolyvalCtx *ctx, const uint8_t key_h[16]) {
+    if (ctx == NULL || key_h == NULL) {
+        return ZC_CRYPTO_ERR_ARG;
+    }
+    ctx->h_lo   = zc_crypto_load_le64(key_h + 0u);
+    ctx->h_hi   = zc_crypto_load_le64(key_h + 8u);
+    ctx->acc_lo = UINT64_C(0);
+    ctx->acc_hi = UINT64_C(0);
+    return ZC_CRYPTO_OK;
+}
+
+static inline void zc_polyval_clear(ZcPolyvalCtx *ctx) {
+    if (ctx != NULL) {
+        zc_crypto_secure_zero(ctx, sizeof(*ctx));
+    }
+}
+
+/* Absorb arbitrary-length bytes (zero-padding a trailing partial block to 16 bytes). */
+static inline int32_t zc_polyval_update(
+    ZcPolyvalCtx  *ctx,
+    const uint8_t *data,
+    size_t         len
+) {
+    uint8_t blk[16];
+    size_t off = 0u;
+
+    if (ctx == NULL) {
+        return ZC_CRYPTO_ERR_ARG;
+    }
+    if (len > 0u && data == NULL) {
+        return ZC_CRYPTO_ERR_ARG;
+    }
+
+    while (off < len) {
+        size_t chunk = len - off;
+        uint64_t x_lo;
+        uint64_t x_hi;
+        if (chunk >= 16u) {
+            x_lo = zc_crypto_load_le64(data + off + 0u);
+            x_hi = zc_crypto_load_le64(data + off + 8u);
+            off += 16u;
+        } else {
+            memset(blk, 0, sizeof(blk));
+            memcpy(blk, data + off, chunk);
+            x_lo = zc_crypto_load_le64(blk + 0u);
+            x_hi = zc_crypto_load_le64(blk + 8u);
+            off += chunk;
+        }
+        ctx->acc_lo ^= x_lo;
+        ctx->acc_hi ^= x_hi;
+        zc_polyval_mul_le128(
+            ctx->acc_lo, ctx->acc_hi, ctx->h_lo, ctx->h_hi,
+            &ctx->acc_lo, &ctx->acc_hi
+        );
+    }
+    zc_crypto_secure_zero(blk, sizeof(blk));
+    return ZC_CRYPTO_OK;
+}
+
+static inline int32_t zc_polyval_final(
+    const ZcPolyvalCtx *ctx,
+    uint8_t             out_tag16[16]
+) {
+    if (ctx == NULL || out_tag16 == NULL) {
+        return ZC_CRYPTO_ERR_ARG;
+    }
+    zc_crypto_store_le64(out_tag16 + 0u, ctx->acc_lo);
+    zc_crypto_store_le64(out_tag16 + 8u, ctx->acc_hi);
+    return ZC_CRYPTO_OK;
+}
+
+static inline int32_t zc_polyval_oneshot(
+    const uint8_t  key_h[16],
+    const uint8_t *data,
+    size_t         len,
+    uint8_t        out_tag16[16]
+) {
+    ZcPolyvalCtx ctx;
+    int32_t rc;
+    rc = zc_polyval_init(&ctx, key_h);
+    if (rc != ZC_CRYPTO_OK) {
+        return rc;
+    }
+    rc = zc_polyval_update(&ctx, data, len);
+    if (rc == ZC_CRYPTO_OK) {
+        rc = zc_polyval_final(&ctx, out_tag16);
+    }
+    zc_polyval_clear(&ctx);
+    return rc;
+}
+
 #ifdef __cplusplus
 }
 #endif

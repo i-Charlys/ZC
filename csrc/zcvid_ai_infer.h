@@ -1940,6 +1940,249 @@ static inline uint32_t zc_ai_argmax(const float *logits, uint32_t n) {
     return best_idx;
 }
 
+/* ============================================================================
+ * Component 5: Wave 2 AI Inference Upgrades
+ *   5A. Dge Delayed Page-Aligned KV Eviction (`zc_kv_dge_evict_pages`)
+ *   5B. Pre-`lm_head` Sparse Grammar-Masked Projection (`zc_ai_lm_head_sparse_masked`)
+ *   5C. Roofline M_cross Speculative Draft Guard (`zc_ai_roofline_max_draft_tokens`)
+ * ============================================================================ */
+
+/*
+ * 5A. Dge Delayed Page-Aligned KV Eviction (`zc_kv_dge_evict_pages`):
+ *   - Defers eviction strictly until `decode_step >= 2` so attention sinks stabilize.
+ *   - Evicts strictly at whole-page granularity (`ZC_KV_PAGE_TOKENS` = 16 tokens),
+ *     always protecting `sink_pages` prefix pages and `recent_pages` suffix pages
+ *     (plus any partially-filled tail page) -> 0 fragmentation, physical pages truly
+ *     reclaimed when refcount drops to 0, CoW refcount conservation preserved!
+ */
+static inline int32_t zc_kv_dge_evict_pages(
+    ZcKvPool    *pool,
+    ZcKvSeq     *seq,
+    uint32_t     decode_step,
+    const float *page_importance,
+    uint32_t     sink_pages,
+    uint32_t     recent_pages,
+    uint32_t     target_max_pages,
+    uint32_t    *out_evicted_pages,
+    uint32_t    *out_reclaimed_phys
+) {
+    uint32_t eff_recent;
+    uint32_t protected_total;
+    uint32_t evictable_end;
+    uint32_t evictable_cnt;
+    uint32_t need_evict;
+    uint32_t to_evict;
+    uint64_t evict_bits[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+    uint32_t k;
+    uint32_t p;
+    uint32_t write_idx = 0u;
+    uint32_t reclaimed = 0u;
+
+    if (out_evicted_pages != NULL)  { *out_evicted_pages  = 0u; }
+    if (out_reclaimed_phys != NULL) { *out_reclaimed_phys = 0u; }
+
+    if (pool == NULL || seq == NULL || page_importance == NULL) {
+        return ZC_AI_ERR_ARG;
+    }
+    if (seq->num_pages > ZC_KV_MAX_PAGES_PER_SEQ) {
+        return ZC_AI_ERR_BOUNDS;
+    }
+
+    /* Rule 1: Delay eviction until decode_step >= 2! */
+    if (decode_step < 2u || seq->num_pages <= target_max_pages) {
+        return ZC_AI_OK;
+    }
+
+    /* Always protect a partially-filled tail page so token_len % ZC_KV_PAGE_TOKENS is exact. */
+    eff_recent = recent_pages;
+    if ((seq->token_len % ZC_KV_PAGE_TOKENS) != 0u && eff_recent < 1u) {
+        eff_recent = 1u;
+    }
+    protected_total = sink_pages + eff_recent;
+    if (protected_total >= seq->num_pages) {
+        return ZC_AI_OK;
+    }
+
+    evictable_end = seq->num_pages - eff_recent;
+    evictable_cnt = evictable_end - sink_pages;
+    need_evict    = seq->num_pages - target_max_pages;
+    to_evict      = (need_evict < evictable_cnt) ? need_evict : evictable_cnt;
+
+    /* Deterministically select `to_evict` lowest-importance whole pages (tie-break: lowest index). */
+    for (k = 0u; k < to_evict; ++k) {
+        uint32_t best_p   = evictable_end;
+        float    best_imp = FLT_MAX;
+        for (p = sink_pages; p < evictable_end; ++p) {
+            if (((evict_bits[p >> 6u] >> (p & 63u)) & 1ULL) != 0ULL) {
+                continue;
+            }
+            if (best_p == evictable_end || page_importance[p] < best_imp) {
+                best_p   = p;
+                best_imp = page_importance[p];
+            }
+        }
+        if (best_p >= evictable_end) {
+            break;
+        }
+        evict_bits[best_p >> 6u] |= (1ULL << (best_p & 63u));
+    }
+
+    /* Validate & execute whole-page eviction + compaction in a single linear pass. */
+    for (p = 0u; p < seq->num_pages; ++p) {
+        uint32_t pid = seq->page_ids[p];
+        if (((evict_bits[p >> 6u] >> (p & 63u)) & 1ULL) != 0ULL) {
+            if (pid < pool->max_pages && pool->refcnt[pid] > 0u) {
+                pool->refcnt[pid] -= 1u;
+                if (pool->refcnt[pid] == 0u) {
+                    zc_kv_pool_reclaim_page(pool, pid);
+                    reclaimed += 1u;
+                }
+            }
+        } else {
+            seq->page_ids[write_idx] = pid;
+            write_idx += 1u;
+        }
+    }
+
+    {
+        uint32_t evicted = seq->num_pages - write_idx;
+        seq->num_pages  = write_idx;
+        seq->token_len -= evicted * ZC_KV_PAGE_TOKENS;
+        if (out_evicted_pages != NULL)  { *out_evicted_pages  = evicted; }
+        if (out_reclaimed_phys != NULL) { *out_reclaimed_phys = reclaimed; }
+    }
+    return ZC_AI_OK;
+}
+
+/*
+ * 5B. Pre-`lm_head` Sparse Grammar-Masked Projection (`zc_ai_lm_head_sparse_masked`):
+ *   Reads ONLY the legal rows of `w_lm_head` selected by the compact bitmask
+ *   `legal_mask[ceil(vocab_size / 64)]` and scatters IEEE-754 `-inf` to masked logits.
+ *   Mathematically identical argmax to dense `lm_head` + post-masking, saving >90% DRAM!
+ */
+
+typedef struct ZcAiSparseLmHeadStats {
+    uint32_t vocab_size;
+    uint32_t legal_tokens;
+    size_t   dense_dram_bytes;
+    size_t   sparse_dram_bytes;
+    size_t   bytes_saved;
+} ZcAiSparseLmHeadStats;
+
+static inline uint32_t zc_ai_ctz64(uint64_t x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(ZC_AI_FORCE_SCALAR)
+    return (uint32_t)__builtin_ctzll((unsigned long long)x);
+#else
+    uint32_t n = 0u;
+    if ((x & 0x00000000FFFFFFFFULL) == 0ULL) { n += 32u; x >>= 32u; }
+    if ((x & 0x000000000000FFFFULL) == 0ULL) { n += 16u; x >>= 16u; }
+    if ((x & 0x00000000000000FFULL) == 0ULL) { n += 8u;  x >>= 8u;  }
+    if ((x & 0x000000000000000FULL) == 0ULL) { n += 4u;  x >>= 4u;  }
+    if ((x & 0x0000000000000003ULL) == 0ULL) { n += 2u;  x >>= 2u;  }
+    if ((x & 0x0000000000000001ULL) == 0ULL) { n += 1u; }
+    return n;
+#endif
+}
+
+static inline int32_t zc_ai_lm_head_sparse_masked(
+    const float           *w_lm_head,
+    const float           *hidden,
+    const uint64_t        *legal_mask,
+    uint32_t               vocab_size,
+    uint32_t               dim,
+    float                 *out_logits,
+    ZcAiSparseLmHeadStats *out_stats
+) {
+    const float neg_inf = zc_ai_bits_to_f32(0xFF800000u);
+    uint32_t    nwords;
+    uint32_t    legal_cnt = 0u;
+    uint32_t    v;
+    uint32_t    w_idx;
+
+    if (w_lm_head == NULL || hidden == NULL || legal_mask == NULL ||
+        out_logits == NULL || vocab_size == 0u || dim == 0u) {
+        return ZC_AI_ERR_ARG;
+    }
+
+    for (v = 0u; v < vocab_size; ++v) {
+        out_logits[v] = neg_inf;
+    }
+
+    nwords = (vocab_size + 63u) / 64u;
+    for (w_idx = 0u; w_idx < nwords; ++w_idx) {
+        uint64_t word = legal_mask[w_idx];
+        uint32_t base = w_idx * 64u;
+        if (base + 64u > vocab_size) {
+            uint32_t valid_bits = vocab_size - base;
+            word &= ((1ULL << valid_bits) - 1ULL);
+        }
+        while (word != 0ULL) {
+            uint32_t bit = zc_ai_ctz64(word);
+            uint32_t tok = base + bit;
+            out_logits[tok] = zc_ai_dot_f32(w_lm_head + ((size_t)tok * (size_t)dim), hidden, dim);
+            legal_cnt += 1u;
+            word &= (word - 1ULL);
+        }
+    }
+
+    if (out_stats != NULL) {
+        size_t row_bytes    = (size_t)dim * sizeof(float);
+        size_t dense_bytes  = (size_t)vocab_size * row_bytes;
+        size_t sparse_bytes = (size_t)legal_cnt * row_bytes;
+        out_stats->vocab_size        = vocab_size;
+        out_stats->legal_tokens      = legal_cnt;
+        out_stats->dense_dram_bytes  = dense_bytes;
+        out_stats->sparse_dram_bytes = sparse_bytes;
+        out_stats->bytes_saved       = dense_bytes - sparse_bytes;
+    }
+    return ZC_AI_OK;
+}
+
+/*
+ * 5C. Roofline M_cross = floor(I_ridge * bpw / 16) Speculative Draft Guard
+ *     (100% exact integer math — zero floats!):
+ *   - `zc_ai_roofline_m_cross_int`: exact `floor(i_ridge * bpw / 16)` for integer `bpw`.
+ *   - `zc_ai_roofline_max_draft_tokens`: supports milli-bits-per-weight (`bpw_milli`, e.g.
+ *     4000 for 4.0 bpw, 1580 for 1.58 bpw) and MoE bandwidth dilution (`active_experts /
+ *     total_experts`), disabling wide speculative trees (`0` drafts) on low-ridge CPU/UMA
+ *     and MoE configurations!
+ */
+static inline uint64_t zc_ai_roofline_m_cross_int(uint64_t i_ridge, uint64_t bpw) {
+    return (i_ridge * bpw) / 16ULL;
+}
+
+static inline uint32_t zc_ai_roofline_max_draft_tokens(
+    uint64_t ridge_ops_per_byte,
+    uint32_t bpw_milli,
+    uint32_t total_experts,
+    uint32_t active_experts,
+    uint32_t max_tree_cap
+) {
+    uint64_t m_cross;
+    uint64_t draft_budget;
+
+    if (ridge_ops_per_byte == 0ULL || bpw_milli == 0u || max_tree_cap == 0u) {
+        return 0u;
+    }
+    /* Exact integer M_cross = floor((I_ridge * bpw_milli) / 16000) */
+    m_cross = (ridge_ops_per_byte * (uint64_t)bpw_milli) / 16000ULL;
+
+    /* For MoE (total_experts > active_experts), drafting multiple tokens activates
+     * disjoint experts and proportionally lowers the effective batch crossover ridge. */
+    if (total_experts > 1u && active_experts > 0u && active_experts < total_experts) {
+        m_cross = (m_cross * (uint64_t)active_experts) / (uint64_t)total_experts;
+    }
+
+    if (m_cross <= 1ULL) {
+        return 0u;
+    }
+    draft_budget = m_cross - 1ULL;
+    if (draft_budget > (uint64_t)max_tree_cap) {
+        draft_budget = (uint64_t)max_tree_cap;
+    }
+    return (uint32_t)draft_budget;
+}
+
 #ifdef __cplusplus
 }
 #endif

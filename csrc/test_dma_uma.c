@@ -901,6 +901,85 @@ static int bench_lockfree_sharing(void) {
     return 0;
 }
 
+/* =========================================================================
+ * Test 6: Wave 2 ARM64 SGL Single-DSB, Dynamic Page Reclaim & ZcFabricSlab
+ * ========================================================================= */
+
+static int test_sgl_single_dsb_reclaim_and_fabric_slab(void) {
+    ZcUmaBuffer buf;
+    const size_t os_pg = zc_dma_os_page_size();
+    const size_t req_sz = os_pg * 16u;
+    ZC_CHECK(zc_uma_open(&buf, req_sz, ZC_DMA_NONCOHERENT_EXPLICIT) == 0);
+
+    /* 6a. Batched SGL sync amortizes 16 entries -> 1 single trailing DSB! */
+    ZcDmaSgl sgl;
+    ZC_CHECK(zc_dma_build_sgl(&buf, 0u, (uint64_t)req_sz, (uint32_t)os_pg, &sgl) == 0);
+    ZC_CHECK(sgl.count == 16u);
+
+    ZcDmaSglSyncStats st;
+    ZC_CHECK(zc_dma_sgl_sync_batched(&buf, &sgl, ZC_DMA_SYNC_TO_DEVICE, &st) == 0);
+    ZC_CHECK(st.entries_synced == 16u);
+    ZC_CHECK(st.bytes_synced == (uint64_t)req_sz);
+    ZC_CHECK(st.dsb_barriers_issued == 1u);
+    ZC_CHECK(st.dsb_barriers_saved == 15u);
+    ZC_CHECK(st.cachelines_touched >= req_sz / (size_t)ZC_DMA_CACHELINE_BYTES);
+
+    /* Out-of-bounds SGL entry must fail closed with -ERANGE */
+    ZcDmaSgl bad_sgl = sgl;
+    bad_sgl.entries[bad_sgl.count - 1u].len += (uint32_t)os_pg;
+    ZC_CHECK(zc_dma_sgl_sync_batched(&buf, &bad_sgl, ZC_DMA_SYNC_TO_CPU, &st) == -ERANGE);
+
+    /* 6b. Dynamic page_size-aware madvise reclamation threshold (never hardcoded 8 KiB!) */
+    ZC_CHECK(zc_dma_reclaim_threshold_bytes(4096u, 2u) == 8192u);
+    ZC_CHECK(zc_dma_reclaim_threshold_bytes(16384u, 2u) == 32768u); /* Apple Silicon 16 KiB! */
+    ZC_CHECK(zc_dma_reclaim_threshold_bytes(65536u, 2u) == 131072u);
+    ZC_CHECK(zc_dma_reclaim_threshold_bytes(0u, 0u) == os_pg * 2u);
+
+    /* Reclaim must refuse -EBUSY while reader/writer/DMA active */
+    size_t reclaimed = 999u;
+    ZC_CHECK(zc_uma_acquire_read(&buf, ZC_ENGINE_CPU) == 0);
+    ZC_CHECK(zc_dma_try_reclaim_pages(&buf, 0u, (uint64_t)req_sz, 2u, &reclaimed) == -EBUSY);
+    ZC_CHECK(zc_uma_release_read(&buf, ZC_ENGINE_CPU) == 0);
+
+    /* Below threshold (1 page < 2 pages): no-op (reclaimed == 0) */
+    ZC_CHECK(zc_dma_try_reclaim_pages(&buf, 0u, (uint64_t)os_pg, 2u, &reclaimed) == 0);
+    ZC_CHECK(reclaimed == 0u);
+    /* Above threshold (4 pages >= 2 pages): exact page-aligned span reclaimed */
+    ZC_CHECK(zc_dma_try_reclaim_pages(&buf, 0u, (uint64_t)(os_pg * 4u), 2u, &reclaimed) == 0);
+    ZC_CHECK(reclaimed == os_pg * 4u);
+
+    /* 6c. ZcFabricSlab unified cross-engine descriptor (UMA/DMA/NVMe/GPU/SimDst) */
+    ZcFabricSlab slab;
+    ZC_CHECK(zc_fabric_slab_init(&slab, &buf, 0u, (uint64_t)(os_pg * 8u),
+                                 ZC_FABRIC_DOMAIN_UMA, ZC_ENGINE_CPU) == 0);
+    ZC_CHECK(slab.sgl.count == 8u);
+    ZC_CHECK(slab.epoch == 1u);
+
+    /* Begin op -> IN_FLIGHT blocks both domain transfer and release with -EBUSY */
+    ZcDmaSglSyncStats op_st;
+    ZC_CHECK(zc_fabric_slab_begin_op(&slab, ZC_DMA_SYNC_TO_DEVICE, &op_st) == 0);
+    ZC_CHECK(op_st.dsb_barriers_issued == 1u && op_st.dsb_barriers_saved == 7u);
+    ZC_CHECK(zc_fabric_slab_transfer_domain(&slab, ZC_FABRIC_DOMAIN_GPU, ZC_ENGINE_GPU) == -EBUSY);
+    ZC_CHECK(zc_fabric_slab_release(&slab) == -EBUSY);
+
+    /* End op -> transitions across DMA -> NVME -> GPU -> SIMDST cleanly */
+    ZC_CHECK(zc_fabric_slab_end_op(&slab, ZC_DMA_SYNC_TO_CPU, &op_st) == 0);
+    ZC_CHECK(zc_fabric_slab_end_op(&slab, ZC_DMA_SYNC_TO_CPU, &op_st) == -EINVAL);
+    ZC_CHECK(zc_fabric_slab_transfer_domain(&slab, ZC_FABRIC_DOMAIN_DMA, ZC_ENGINE_NIC) == 0);
+    ZC_CHECK(zc_fabric_slab_transfer_domain(&slab, ZC_FABRIC_DOMAIN_NVME, ZC_ENGINE_NVME) == 0);
+    ZC_CHECK(zc_fabric_slab_transfer_domain(&slab, ZC_FABRIC_DOMAIN_GPU, ZC_ENGINE_GPU) == 0);
+    ZC_CHECK(zc_fabric_slab_transfer_domain(&slab, ZC_FABRIC_DOMAIN_SIMDST, ZC_ENGINE_CPU) == 0);
+    ZC_CHECK(slab.epoch == 5u && slab.domain == ZC_FABRIC_DOMAIN_SIMDST);
+    ZC_CHECK(zc_fabric_slab_release(&slab) == 0);
+    ZC_CHECK(zc_uma_close(&buf) == 0);
+
+    printf("[PASS] Test 6 (Wave 2 SGL Single-DSB + Dynamic Reclaim + ZcFabricSlab): "
+           "nents=%u -> 1 DSB (saved=%u), reclaim_thresh(16K)=%zuB, slab_epochs=5\n",
+           st.entries_synced, st.dsb_barriers_saved,
+           zc_dma_reclaim_threshold_bytes(16384u, 2u));
+    return 0;
+}
+
 int main(void) {
     printf("=== ZC 4.5 SoC DMA/UMA & Lock-Free Sharing Test Suite ===\n");
 #if defined(ZC_DMA_ATOMIC_BACKEND_C11)
@@ -924,6 +1003,9 @@ int main(void) {
         return 1;
     }
     if (test_simultaneous_disjoint_parallel_writes() != 0) {
+        return 1;
+    }
+    if (test_sgl_single_dsb_reclaim_and_fabric_slab() != 0) {
         return 1;
     }
     if (bench_lockfree_sharing() != 0) {

@@ -92,7 +92,7 @@ def _get_farkas_mod() -> Any:
     if _FARKAS_MOD is not None:
         return _FARKAS_MOD
     root = Path(__file__).resolve().parent.parent
-    mod_path = root / "python" / "verify_farkas_cert.py"
+    mod_path = root.joinpath("python", "verify_farkas_cert.py")
     spec = importlib.util.spec_from_file_location("_zc_verify_farkas_cert", str(mod_path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load Farkas verifier module at {mod_path}")
@@ -124,6 +124,8 @@ class ContractCheckRecord:
     reason: str = ""
     counterexample: Optional[Dict[str, int]] = None
     cg_cuts_used: int = 0
+    components_count: int = 1
+    pruned_constraints: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -131,6 +133,8 @@ class ContractCheckRecord:
             "kind": self.kind,
             "obligation": self.obligation_text,
             "status": self.status,
+            "components_count": self.components_count,
+            "pruned_constraints": self.pruned_constraints,
         }
         if self.reason:
             d["reason"] = self.reason
@@ -150,6 +154,8 @@ class ContractVerificationReport:
     runtime_expr_ids: Set[int]
     certificates: Tuple[Dict[str, Any], ...]
     warnings: Tuple[Diagnostic, ...] = ()
+    components_count: int = 0
+    pruned_constraints: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -157,6 +163,8 @@ class ContractVerificationReport:
             "proved_count": sum(1 for r in self.records if r.status == TIER_PROVED),
             "runtime_checked_count": sum(1 for r in self.records if r.status == TIER_RUNTIME),
             "certificate_count": len(self.certificates),
+            "components_count": self.components_count,
+            "pruned_constraints": self.pruned_constraints,
             "obligations": [r.to_dict() for r in self.records],
         }
 
@@ -776,6 +784,309 @@ def _prove_system_infeasible_with_cg(
     return "UNKNOWN_INTEGRALITY_GAP", None, None, len(cg_cuts)
 
 
+# ---------------------------------------------------------------------------
+# ELINA-Style Connected-Component Decomposition (POPL 2017)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ComponentDecomposition:
+    """Partition of linear constraints into variable-disjoint connected components."""
+
+    components: Tuple[Tuple[_Ineq, ...], ...]
+    component_vars: Tuple[FrozenSet[str], ...]
+    const_constraints: Tuple[_Ineq, ...]
+    const_contradiction_idx: Optional[int]
+    goal_component_indices: Tuple[int, ...]
+    relevant_constraints: Tuple[_Ineq, ...]
+    components_count: int
+    pruned_constraints: int
+
+
+def decompose_constraints_by_components(
+    constraints: Sequence[_Ineq],
+    goal_vars: Optional[Set[str]] = None,
+) -> ComponentDecomposition:
+    """Partition `constraints` into variable-disjoint connected components (ELINA split).
+
+    Every constraint `c_i` links all variables in `c_i.vars()` via union-find.
+    0-variable constant constraints (`0 <= rhs`) are separated and checked for
+    immediate contradictions (`rhs < 0`).
+    When `goal_vars` is provided, only components intersecting `goal_vars` are
+    selected into `relevant_constraints`, exposing exact `components_count` and
+    `pruned_constraints` statistics.
+    """
+    parent: Dict[str, str] = {}
+
+    def _find(x: str) -> str:
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            nxt = parent[x]
+            parent[x] = root
+            x = nxt
+        return root
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra == rb:
+            return
+        if ra < rb:
+            parent[rb] = ra
+        else:
+            parent[ra] = rb
+
+    const_list: List[_Ineq] = []
+    const_contra_idx: Optional[int] = None
+    var_constraints: List[Tuple[_Ineq, List[str]]] = []
+
+    for inq in constraints:
+        vs = sorted(inq.vars())
+        if not vs:
+            if const_contra_idx is None and inq.rhs < 0:
+                const_contra_idx = len(const_list)
+            const_list.append(inq)
+            continue
+        for v in vs:
+            if v not in parent:
+                parent[v] = v
+        first = vs[0]
+        for v in vs[1:]:
+            _union(first, v)
+        var_constraints.append((inq, vs))
+
+    comp_ineqs_map: Dict[str, List[_Ineq]] = {}
+    comp_vars_map: Dict[str, Set[str]] = {}
+    for inq, vs in var_constraints:
+        root = _find(vs[0])
+        comp_ineqs_map.setdefault(root, []).append(inq)
+        comp_vars_map.setdefault(root, set()).update(vs)
+
+    ordered_roots = sorted(comp_ineqs_map.keys())
+    components = tuple(tuple(comp_ineqs_map[r]) for r in ordered_roots)
+    component_vars = tuple(frozenset(comp_vars_map[r]) for r in ordered_roots)
+    const_tuple = tuple(const_list)
+
+    comp_count = len(components) if components else (1 if const_tuple else 0)
+
+    if const_contra_idx is not None:
+        relevant = (const_tuple[const_contra_idx],)
+        goal_indices: Tuple[int, ...] = ()
+        pruned = max(0, len(constraints) - 1)
+    elif goal_vars is not None:
+        goal_indices = tuple(
+            idx for idx, vs in enumerate(component_vars) if bool(vs & goal_vars)
+        )
+        rel_list: List[_Ineq] = []
+        for idx in goal_indices:
+            rel_list.extend(components[idx])
+        relevant = tuple(rel_list)
+        pruned = max(0, len(constraints) - len(relevant))
+    else:
+        goal_indices = tuple(range(len(components)))
+        rel_list = []
+        for comp in components:
+            rel_list.extend(comp)
+        rel_list.extend(const_tuple)
+        relevant = tuple(rel_list)
+        pruned = 0
+
+    return ComponentDecomposition(
+        components=components,
+        component_vars=component_vars,
+        const_constraints=const_tuple,
+        const_contradiction_idx=const_contra_idx,
+        goal_component_indices=goal_indices,
+        relevant_constraints=relevant,
+        components_count=comp_count,
+        pruned_constraints=pruned,
+    )
+
+
+def _solve_1var_exact(ineqs: Sequence[_Ineq], var_name: str) -> Optional[int]:
+    """O(|C|) exact integer feasibility witness for a single-variable component, or None if UNSAT."""
+    lo: Optional[int] = None
+    hi: Optional[int] = None
+    for inq in ineqs:
+        coef = 0
+        for k, v in inq.coeffs:
+            if k == var_name:
+                coef = v
+                break
+        if coef == 0:
+            if inq.rhs < 0:
+                return None
+            continue
+        if coef > 0:
+            # coef * x <= rhs  <=>  x <= floor(rhs / coef)
+            cand_hi = inq.rhs // coef
+            if hi is None or cand_hi < hi:
+                hi = cand_hi
+        else:
+            # coef * x <= rhs  <=>  (-coef) * x >= -rhs  <=>  x >= ceil((-rhs)/(-coef))
+            cand_lo = -(inq.rhs // (-coef))
+            if lo is None or cand_lo > lo:
+                lo = cand_lo
+    if lo is not None and hi is not None and lo > hi:
+        return None
+    if lo is not None and hi is not None:
+        if lo <= 0 <= hi:
+            return 0
+        return lo
+    if lo is not None:
+        return max(0, lo)
+    if hi is not None:
+        return min(0, hi)
+    return 0
+
+
+def _prove_system_infeasible_elina(
+    premises: Sequence[_Ineq],
+    neg_conj: Sequence[_Ineq],
+    *,
+    max_cg_rounds: int = 8,
+) -> Tuple[str, Optional[Dict[str, Any]], Optional[Dict[str, int]], int, int, int]:
+    """Prove `premises ∧ neg_conj` infeasible using ELINA connected-component decomposition.
+
+    Returns `(status, cert_payload, cex, total_cg, components_count, pruned_constraints)`.
+    Preserves 100% soundness & exact equivalence with monolithic solving:
+      1. Constant contradictions (`0 <= -k`) resolve in O(1).
+      2. Goal-connected components are solved independently first; if ANY goal component
+         is UNSAT, all unrelated premise components are pruned with zero Simplex calls.
+      3. Only when all goal components are satisfiable (or gap-limited) are remaining
+         premise components checked (with O(|C|) fast-path for 1-variable components)
+         to preserve dead-branch soundness and construct complete counterexamples.
+    """
+    system = list(premises) + list(neg_conj)
+    goal_vars: Set[str] = set()
+    for inq in neg_conj:
+        goal_vars.update(inq.vars())
+
+    decomp = decompose_constraints_by_components(
+        system, goal_vars=goal_vars if goal_vars else None
+    )
+
+    if decomp.const_contradiction_idx is not None:
+        bad = decomp.const_constraints[decomp.const_contradiction_idx]
+        cert_payload: Dict[str, Any] = {
+            "vars": [],
+            "A": [[]],
+            "b": [bad.rhs],
+            "cg_cuts": [],
+            "cert": {"p": [1]},
+        }
+        return (
+            "UNSAT",
+            cert_payload,
+            None,
+            0,
+            decomp.components_count,
+            decomp.pruned_constraints,
+        )
+
+    if not decomp.components:
+        return ("SAT_INT", None, {}, 0, decomp.components_count, 0)
+
+    total_cg = 0
+    combined_cex: Dict[str, int] = {}
+    any_unknown = False
+
+    goal_idx_set = set(decomp.goal_component_indices)
+    # 1. Solve goal-connected components first (independent Simplex calls on small blocks)
+    for idx in decomp.goal_component_indices:
+        comp = decomp.components[idx]
+        st, cert_payload, cex, n_cg = _prove_system_infeasible_with_cg(
+            comp, max_cg_rounds=max_cg_rounds
+        )
+        total_cg += n_cg
+        if st == "UNSAT":
+            pruned = max(0, len(system) - len(comp))
+            return (
+                "UNSAT",
+                cert_payload,
+                None,
+                total_cg,
+                decomp.components_count,
+                pruned,
+            )
+        if st == "SAT_INT":
+            assert cex is not None
+            combined_cex.update(cex)
+        else:
+            any_unknown = True
+
+    # 2. Goal components were not UNSAT: verify remaining premise components for dead-branch
+    #    contradictions and collect disjoint integer witnesses for complete counterexamples.
+    for idx, comp in enumerate(decomp.components):
+        if idx in goal_idx_set:
+            continue
+        comp_vars = decomp.component_vars[idx]
+        if len(comp_vars) == 1:
+            vname = next(iter(comp_vars))
+            w_val = _solve_1var_exact(comp, vname)
+            if w_val is not None:
+                combined_cex[vname] = w_val
+                continue
+        st, cert_payload, cex, n_cg = _prove_system_infeasible_with_cg(
+            comp, max_cg_rounds=max_cg_rounds
+        )
+        total_cg += n_cg
+        if st == "UNSAT":
+            pruned = max(0, len(system) - len(comp))
+            return (
+                "UNSAT",
+                cert_payload,
+                None,
+                total_cg,
+                decomp.components_count,
+                pruned,
+            )
+        if st == "SAT_INT":
+            assert cex is not None
+            combined_cex.update(cex)
+        else:
+            any_unknown = True
+
+    if any_unknown:
+        return (
+            "UNKNOWN_INTEGRALITY_GAP",
+            None,
+            None,
+            total_cg,
+            decomp.components_count,
+            decomp.pruned_constraints,
+        )
+    return (
+        "SAT_INT",
+        None,
+        combined_cex,
+        total_cg,
+        decomp.components_count,
+        decomp.pruned_constraints,
+    )
+
+
+def prove_linear_implication_elina(
+    premises: Sequence[_Ineq],
+    neg_goal: Sequence[_Ineq],
+    *,
+    max_cg_rounds: int = 8,
+) -> Dict[str, Any]:
+    """Public exact ELINA-accelerated Farkas/CG infeasibility helper with stats."""
+    st, cert, cex, n_cg, comp_cnt, pruned = _prove_system_infeasible_elina(
+        premises, neg_goal, max_cg_rounds=max_cg_rounds
+    )
+    return {
+        "status": st,
+        "cert": cert,
+        "counterexample": cex,
+        "cg_cuts": n_cg,
+        "components_count": comp_cnt,
+        "pruned_constraints": pruned,
+    }
+
+
 def _prove_implication(
     premises: Sequence[_Ineq],
     goal_expr: Expr,
@@ -787,8 +1098,9 @@ def _prove_implication(
     tc: Optional[TypeCheckResult] = None,
     havoc_syms: FrozenSet[str] = frozenset(),
     result_abstracted: bool = False,
+    elina_stats: Optional[Dict[str, int]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], Optional[Dict[str, int]], int, str]:
-    """Prove `premises => goal_expr` over Z^d.
+    """Prove `premises => goal_expr` over Z^d using ELINA component-split + Farkas/CG.
 
     Returns `(status, certs, counterexample, total_cg_cuts, reason)`.
     """
@@ -800,10 +1112,19 @@ def _prove_implication(
     certs: List[Dict[str, Any]] = []
     total_cg = 0
     for neg_conj in neg_dnf:
-        system = list(premises) + list(neg_conj)
-        st, cert_payload, cex, n_cg = _prove_system_infeasible_with_cg(system)
+        st, cert_payload, cex, n_cg, comp_cnt, pruned = _prove_system_infeasible_elina(
+            premises, neg_conj
+        )
         total_cg += n_cg
+        if elina_stats is not None:
+            elina_stats["components_count"] = max(
+                elina_stats.get("components_count", 0), comp_cnt
+            )
+            elina_stats["pruned_constraints"] = (
+                elina_stats.get("pruned_constraints", 0) + pruned
+            )
         if st == "SAT_INT":
+            system = list(premises) + list(neg_conj)
             sys_vars: Set[str] = set()
             for inq in system:
                 sys_vars.update(inq.vars())
@@ -994,6 +1315,8 @@ class _ContractVerifier:
         self._fn_path_truncated: bool = False
         self._fn_var_types: Dict[str, Type] = {}
         self._fn_addr_taken_vars: Set[str] = set()
+        self._total_components_count: int = 0
+        self._total_pruned_constraints: int = 0
 
     def _fresh_sym(self, base: str) -> str:
         self._havoc_id += 1
@@ -1141,12 +1464,17 @@ class _ContractVerifier:
         err_kind: str,
         err_msg: str,
         related: Sequence[RelatedSpan] = (),
+        components_count: int = 1,
+        pruned_constraints: int = 0,
     ) -> None:
         # Soundness guard (Fix 3): NEVER emit PROVED_FARKAS when any path was truncated!
         if status == TIER_PROVED and self._fn_path_truncated:
             status = TIER_RUNTIME
             certs = []
             reason = "path_limit_exceeded"
+
+        self._total_components_count += components_count
+        self._total_pruned_constraints += pruned_constraints
 
         self.records.append(
             ContractCheckRecord(
@@ -1159,6 +1487,8 @@ class _ContractVerifier:
                 reason=reason,
                 counterexample=cex,
                 cg_cuts_used=cg_cuts,
+                components_count=components_count,
+                pruned_constraints=pruned_constraints,
             )
         )
         if status == TIER_PROVED:
@@ -1243,6 +1573,8 @@ class _ContractVerifier:
             runtime_expr_ids=set(self.runtime_expr_ids),
             certificates=tuple(self.certificates),
             warnings=tuple(self.warnings),
+            components_count=self._total_components_count,
+            pruned_constraints=self._total_pruned_constraints,
         )
 
     def _verify_fn(self, fdef: FnDef) -> None:
@@ -1310,6 +1642,7 @@ class _ContractVerifier:
             any_runtime = False
             runtime_reason = ""
             violated_cex: Optional[Dict[str, int]] = None
+            elina_st: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
 
             for ret_st, ret_expr in return_pairs:
                 # Bind `result` to the return value expression (handling `if`/`match`/`ternary`/`min`/`max`/`abs`)
@@ -1346,6 +1679,7 @@ class _ContractVerifier:
                         tc=self.tc,
                         havoc_syms=b_st.havoc_syms,
                         result_abstracted=(res_aff is None),
+                        elina_stats=elina_st,
                     )
                     total_cg += n_cg
                     if st_code == TIER_VIOLATED:
@@ -1359,6 +1693,8 @@ class _ContractVerifier:
                 if violated_cex is not None:
                     break
 
+            e_comps = max(1, elina_st["components_count"])
+            e_pruned = elina_st["pruned_constraints"]
             if violated_cex is not None:
                 self._record_result(
                     fn_name=fdef.name,
@@ -1374,6 +1710,8 @@ class _ContractVerifier:
                     err_code="E5202",
                     err_kind="contract_ensures_violated",
                     err_msg=f"postcondition `ensures({ob_txt})` violated in `{fdef.name}`",
+                    components_count=e_comps,
+                    pruned_constraints=e_pruned,
                 )
             elif any_runtime or self._fn_path_truncated:
                 eff_reason = "path_limit_exceeded" if (self._fn_path_truncated and not any_runtime) else runtime_reason
@@ -1391,6 +1729,8 @@ class _ContractVerifier:
                     err_code="E5205",
                     err_kind="nonlinear_contract_unproved",
                     err_msg="",
+                    components_count=e_comps,
+                    pruned_constraints=e_pruned,
                 )
             else:
                 self._record_result(
@@ -1407,6 +1747,8 @@ class _ContractVerifier:
                     err_code="E5202",
                     err_kind="contract_ensures_violated",
                     err_msg="",
+                    components_count=e_comps,
+                    pruned_constraints=e_pruned,
                 )
 
     def _fn_has_any_contracts(self, fdef: FnDef) -> bool:
@@ -1649,6 +1991,7 @@ class _ContractVerifier:
                             arg_havocs.add(sym)
                     for req in callee.requires:
                         ob_txt = f"{callee.name}: requires({format_expr_short(req)})"
+                        req_elina: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
                         status, certs, cex, n_cg, reason = _prove_implication(
                             st.premises,
                             req,
@@ -1658,6 +2001,7 @@ class _ContractVerifier:
                             obligation_text=ob_txt,
                             tc=self.tc,
                             havoc_syms=frozenset(arg_havocs),
+                            elina_stats=req_elina,
                         )
                         if status == TIER_RUNTIME or (status == TIER_PROVED and self._fn_path_truncated):
                             # Ensure callee retains its C11 runtime `requires` guard!
@@ -1680,6 +2024,8 @@ class _ContractVerifier:
                             related=(
                                 RelatedSpan(req.span, f"callee `{callee.name}` requires this condition", role="expected"),
                             ),
+                            components_count=max(1, req_elina["components_count"]),
+                            pruned_constraints=req_elina["pruned_constraints"],
                         )
             return
         if isinstance(expr, BinExpr):
@@ -2613,6 +2959,9 @@ __all__ = [
     "TIER_PROVED",
     "TIER_RUNTIME",
     "TIER_VIOLATED",
+    "ComponentDecomposition",
+    "decompose_constraints_by_components",
+    "prove_linear_implication_elina",
     "ContractCheckRecord",
     "ContractVerificationReport",
     "format_expr_short",

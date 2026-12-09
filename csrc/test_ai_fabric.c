@@ -895,6 +895,119 @@ static void bench_engine3_quorum11_dbsp(void) {
            read_ns, 1000.0 / (read_ns > 1e-6 ? read_ns : 1e-6));
 }
 
+/* ============================================================================
+ * TEST 4 (Wave 2): PolarQuant L=4 Recursive Polar KV-Cache (`ZcKvPolarPage`)
+ * ============================================================================ */
+
+static void test_wave2_polarquant_kv_page(void) {
+    /* 1. Verify exact UE4M4 lossless roundtrip across all 256 codes */
+    for (uint32_t u = 0u; u < 256u; ++u) {
+        float val = zc_fabric_ue4m4_to_f32((uint8_t)u);
+        uint8_t enc = zc_fabric_f32_to_ue4m4(val);
+        assert(enc == (uint8_t)u);
+    }
+
+    /* 2. Exact compression ratio vs FP16 (> 4.2x) and FP32 (> 9.4x), 0 per-group min/max metadata */
+    assert(sizeof(ZcKvPolarVec128) == 54u);
+    size_t polar_bytes_128 = sizeof(ZcKvPolarVec128);
+    size_t fp16_bytes_128  = 128u * 2u; /* 256 bytes */
+    size_t fp32_bytes_128  = 128u * 4u; /* 512 bytes */
+    double ratio_vs_fp16   = (double)fp16_bytes_128 / (double)polar_bytes_128;
+    double ratio_vs_fp32   = (double)fp32_bytes_128 / (double)polar_bytes_128;
+    double bpc             = ((double)polar_bytes_128 * 8.0) / 128.0;
+    assert(ratio_vs_fp16 > 4.2);
+    assert(bpc > 3.374 && bpc < 3.376); /* exact 3.375 bits/coord */
+
+    /* 3. Single-vector pack/unpack + dot-product verification across 64 random d=128 keys */
+    float k_orig[128];
+    float k_dec[128];
+    float q_vec[128];
+    float sum_cos = 0.0f;
+    for (uint32_t trial = 0u; trial < 64u; ++trial) {
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            k_orig[i] = rng_f32_sym();
+            q_vec[i]  = rng_f32_sym();
+        }
+        ZcKvPolarVec128 pv;
+        assert(zc_kv_polar_pack_128(k_orig, &pv) == ZC_FABRIC_OK);
+        assert(zc_kv_polar_unpack_128(&pv, k_dec) == ZC_FABRIC_OK);
+        float csim = vec_cosine_sim(k_orig, k_dec, 128u);
+        assert(csim > 0.90f);
+        sum_cos += csim;
+
+        /* Verify exact parity between zc_kv_polar_dot_128 and explicit dot(k_dec, q_vec) */
+        float dot_fused = zc_kv_polar_dot_128(&pv, q_vec);
+        float dot_ref   = zc_ai_dot_f32(k_dec, q_vec, 128u);
+        assert(zc_ai_fabsf(dot_fused - dot_ref) < 1e-5f);
+    }
+    float avg_vec_cos = sum_cos / 64.0f;
+    assert(avg_vec_cos > 0.94f);
+
+    /* 4. Full 16-token ZcKvPolarPage compression from ZcKvPool (kv_dim=256 = 2 heads x 128) */
+    static uint8_t polar_backing[16u * 2u * ZC_KV_POLAR_VEC_BYTES + 32u];
+    ZcKvPool pool;
+    assert(zc_kv_pool_init(&pool, E2_KV_MAX_PAGES, E2_KV_DIM, g_kv_pool_backing,
+                           sizeof(g_kv_pool_backing)) == ZC_AI_OK);
+    ZcKvSeq seq;
+    zc_kv_seq_init(&seq);
+    float k_tok[E2_KV_DIM];
+    float v_tok[E2_KV_DIM];
+    for (uint32_t tok = 0u; tok < ZC_KV_PAGE_TOKENS; ++tok) {
+        for (uint32_t d = 0u; d < E2_KV_DIM; ++d) {
+            k_tok[d] = rng_f32_sym();
+            v_tok[d] = rng_f32_sym();
+        }
+        assert(zc_kv_append(&pool, &seq, k_tok, v_tok) == ZC_AI_OK);
+    }
+
+    ZcKvPolarPage ppage;
+    assert(zc_kv_polar_page_init(&ppage, E2_KV_DIM, polar_backing, sizeof(polar_backing)) == ZC_FABRIC_OK);
+    assert(zc_kv_polar_page_compress_pool(&pool, seq.page_ids[0], ZC_KV_PAGE_TOKENS, &ppage) == ZC_FABRIC_OK);
+    assert(ppage.valid_tokens == ZC_KV_PAGE_TOKENS);
+    assert(ppage.refcnt == 1u);
+
+    const float inv_sqrt_128 = 1.0f / zc_ai_sqrtf(128.0f);
+    float scores_polar[ZC_KV_PAGE_TOKENS];
+    float scores_fp32[ZC_KV_PAGE_TOKENS];
+    float avg_score_cos = 0.0f;
+    for (uint32_t qi = 0u; qi < 16u; ++qi) {
+        uint32_t hblk = qi & 1u;
+        for (uint32_t d = 0u; d < 128u; ++d) { q_vec[d] = rng_f32_sym(); }
+        assert(zc_kv_polar_page_attention_scores(&ppage, q_vec, hblk, inv_sqrt_128, scores_polar) == ZC_FABRIC_OK);
+        for (uint32_t tok = 0u; tok < ZC_KV_PAGE_TOKENS; ++tok) {
+            const float *kp = zc_kv_get_k(&pool, &seq, tok) + ((size_t)hblk * 128u);
+            scores_fp32[tok] = zc_ai_dot_f32(kp, q_vec, 128u) * inv_sqrt_128;
+        }
+        avg_score_cos += vec_cosine_sim(scores_polar, scores_fp32, ZC_KV_PAGE_TOKENS);
+    }
+    avg_score_cos /= 16.0f;
+    assert(avg_score_cos > 0.92f);
+
+    /* Benchmark 16-token PolarQuant attention scoring */
+#ifdef ZC_FABRIC_FAST_SAN
+    const uint32_t p_iters = 200u;
+#else
+    const uint32_t p_iters = 10000u;
+#endif
+    volatile float p_sink = 0.0f;
+    double t0 = now_ns();
+    for (uint32_t it = 0u; it < p_iters; ++it) {
+        (void)zc_kv_polar_page_attention_scores(&ppage, q_vec, 0u, inv_sqrt_128, scores_polar);
+        p_sink += scores_polar[0];
+    }
+    double polar_ns = (now_ns() - t0) / (double)p_iters;
+    (void)p_sink;
+
+    assert(zc_kv_release(&pool, &seq) == ZC_AI_OK);
+    assert(zc_kv_pool_used_pages(&pool) == 0u);
+
+    printf("[PASS] Engine 2C (Wave 2) — PolarQuant L=4 KV-Page: 3.375 b/coord (%.2fx vs FP16, %.2fx vs FP32), "
+           "vec_cos=%.4f, attn_cos=%.4f, 0 min/max meta\n",
+           ratio_vs_fp16, ratio_vs_fp32, (double)avg_vec_cos, (double)avg_score_cos);
+    printf("BENCH_W2|PolarQuant L=4 KV Attn|%.1f ns|%.2fx vs FP16|16-tok d=128, 3.375 b/coord, attn_cos=%.4f\n",
+           polar_ns, ratio_vs_fp16, (double)avg_score_cos);
+}
+
 int main(void) {
     test_engine1_bitnet_trop_dbsp_correctness();
     bench_engine1_bitnet_trop_dbsp();
@@ -904,6 +1017,8 @@ int main(void) {
 
     test_engine3_quorum11_dbsp_exhaustive();
     bench_engine3_quorum11_dbsp();
+
+    test_wave2_polarquant_kv_page();
 
     printf("[ALL PASS] csrc/test_ai_fabric.c: all 3 fused engines passed 100%%.\n");
     return 0;

@@ -96,6 +96,9 @@
 #    ifndef MFD_ALLOW_SEALING
 #      define MFD_ALLOW_SEALING 0x0002U
 #    endif
+#    ifndef MFD_NOEXEC_SEAL
+#      define MFD_NOEXEC_SEAL 0x0008U
+#    endif
 #    ifndef F_ADD_SEALS
 #      define F_ADD_SEALS 1033
 #    endif
@@ -113,6 +116,9 @@
 #    endif
 #    ifndef F_SEAL_WRITE
 #      define F_SEAL_WRITE 0x0008
+#    endif
+#    ifndef F_SEAL_FUTURE_WRITE
+#      define F_SEAL_FUTURE_WRITE 0x0010
 #    endif
 #  endif
 #  if defined(MAP_ANONYMOUS)
@@ -1173,6 +1179,30 @@ static inline void zc_bridge_channel_close(ZcBridgeChannel *ch) {
 }
 
 #if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+/* Linux 6.3+ MFD_NOEXEC_SEAL helper with graceful EINVAL fallback on older kernels. */
+static inline long zc_bridge_memfd_create_hardened(
+    const char *name,
+    unsigned int base_flags,
+    bool *out_noexec_used
+) {
+    errno = 0;
+    long raw_fd = syscall(SYS_memfd_create, name, base_flags | (unsigned int)MFD_NOEXEC_SEAL);
+    if (raw_fd >= 0) {
+        if (out_noexec_used != NULL) {
+            *out_noexec_used = true;
+        }
+        return raw_fd;
+    }
+    if (errno == EINVAL) {
+        errno = 0;
+        raw_fd = syscall(SYS_memfd_create, name, base_flags);
+    }
+    if (out_noexec_used != NULL) {
+        *out_noexec_used = false;
+    }
+    return raw_fd;
+}
+
 static inline int32_t zc_bridge_open_memfd_region(
     const char *name,
     size_t bytes,
@@ -1180,7 +1210,7 @@ static inline int32_t zc_bridge_open_memfd_region(
     uint8_t **out_rw,
     const uint8_t **out_ro
 ) {
-    long raw_fd = syscall(SYS_memfd_create, name, (unsigned int)MFD_CLOEXEC);
+    long raw_fd = zc_bridge_memfd_create_hardened(name, (unsigned int)MFD_CLOEXEC, NULL);
     if (raw_fd < 0) {
         return ZC_BRIDGE_ERR_SYS;
     }
@@ -2214,9 +2244,11 @@ static inline int32_t zc_bridge_seal_payload_fd(
 
 #if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
     {
-        long raw_fd = syscall(SYS_memfd_create,
-                              "zc_bridge",
-                              (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+        long raw_fd = zc_bridge_memfd_create_hardened(
+            "zc_bridge",
+            (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING),
+            NULL
+        );
         if (raw_fd < 0) {
             int err = errno;
             return (err > 0) ? -err : -ENOSYS;
@@ -2363,9 +2395,11 @@ static inline int32_t zc_bridge_zc_alloc(ZcBridgeZcBuf *buf, size_t len) {
 
 #if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
     {
-        long raw_fd = syscall(SYS_memfd_create,
-                              "zc_bridge_zc",
-                              (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+        long raw_fd = zc_bridge_memfd_create_hardened(
+            "zc_bridge_zc",
+            (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING),
+            NULL
+        );
         if (raw_fd < 0) {
             int err = errno;
             return (err > 0) ? -err : -ENOSYS;
@@ -2463,6 +2497,545 @@ static inline int32_t zc_bridge_zc_seal_freeze(ZcBridgeZcBuf *buf, int32_t *out_
 #else
     return -ENOSYS;
 #endif
+}
+
+/*
+ * Linux 5.1+ `F_SEAL_FUTURE_WRITE` freeze helper:
+ * Applies `F_SEAL_FUTURE_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` BEFORE
+ * unmapping the producer's writable view (blocking all future writable mappings/write()s
+ * immediately), then unmaps `buf->rw_ptr` cleanly. Falls back gracefully to
+ * `zc_bridge_zc_seal_freeze` if kernel returns `EINVAL` (pre-5.1).
+ */
+static inline int32_t zc_bridge_zc_seal_future_write(
+    ZcBridgeZcBuf *buf,
+    int32_t *out_fd,
+    bool *out_used_future_write
+) {
+    if (out_used_future_write != NULL) {
+        *out_used_future_write = false;
+    }
+    if (out_fd == NULL) {
+        return -EINVAL;
+    }
+    *out_fd = -1;
+    if (buf == NULL || buf->frozen || buf->fd < 0) {
+        return -EINVAL;
+    }
+
+#if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+    {
+        int fd = (int)buf->fd;
+        const int req_seals = F_SEAL_FUTURE_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        errno = 0;
+        if (fcntl(fd, F_ADD_SEALS, req_seals) != 0) {
+            if (errno == EINVAL) {
+                return zc_bridge_zc_seal_freeze(buf, out_fd);
+            }
+            int err = errno;
+            (void)close(fd);
+            buf->fd = -1;
+            return (err > 0) ? -err : -EPERM;
+        }
+        int got = fcntl(fd, F_GET_SEALS);
+        if (got < 0 || (got & req_seals) != req_seals) {
+            (void)close(fd);
+            buf->fd = -1;
+            return -EPERM;
+        }
+        if (buf->rw_ptr != NULL && buf->mapped_len > 0u) {
+            if (munmap((void *)buf->rw_ptr, buf->mapped_len) != 0) {
+                int err = errno;
+                (void)close(fd);
+                buf->fd = -1;
+                return (err > 0) ? -err : -EIO;
+            }
+            buf->rw_ptr = NULL;
+            buf->mapped_len = 0u;
+        }
+        buf->fd = -1;
+        buf->frozen = true;
+        *out_fd = (int32_t)fd;
+        if (out_used_future_write != NULL) {
+            *out_used_future_write = true;
+        }
+        return ZC_BRIDGE_OK;
+    }
+#else
+    return -ENOSYS;
+#endif
+}
+
+static inline int32_t zc_bridge_verify_future_write_fd(
+    int32_t fd,
+    size_t expected_len,
+    const uint8_t **out_ro_ptr,
+    size_t *out_mapped_len
+) {
+    if (out_ro_ptr == NULL || out_mapped_len == NULL) {
+        return -EINVAL;
+    }
+    *out_ro_ptr = NULL;
+    *out_mapped_len = 0u;
+
+#if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+    if (fd < 0) {
+        return -EINVAL;
+    }
+    {
+        const int base_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        int got = fcntl((int)fd, F_GET_SEALS);
+        if (got < 0 || (got & base_seals) != base_seals) {
+            return ZC_BRIDGE_ERR_UNSEALED;
+        }
+        if ((got & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) == 0) {
+            return ZC_BRIDGE_ERR_UNSEALED;
+        }
+        struct stat st;
+        if (fstat((int)fd, &st) != 0) {
+            int err = errno;
+            return (err > 0) ? -err : -EIO;
+        }
+        if (st.st_size < 0 || (size_t)st.st_size < expected_len) {
+            return ZC_BRIDGE_ERR_LEN;
+        }
+        size_t fsize = (size_t)st.st_size;
+        if (fsize == 0u) {
+            return ZC_BRIDGE_OK;
+        }
+        void *ro = mmap(NULL, fsize, PROT_READ, MAP_SHARED, (int)fd, 0);
+        if (ro == MAP_FAILED) {
+            int err = errno;
+            return (err > 0) ? -err : -ENOMEM;
+        }
+        *out_ro_ptr = (const uint8_t *)ro;
+        *out_mapped_len = fsize;
+        return ZC_BRIDGE_OK;
+    }
+#else
+    (void)fd;
+    (void)expected_len;
+    return -ENOSYS;
+#endif
+}
+
+/* =========================================================================
+ * 6d. Wasm-1.0-Style Lazy Value Handles (0 Bytes Copied for Unread Fields)
+ * ========================================================================= */
+
+#define ZC_BRIDGE_LAZY_MAGIC      0x5A434C5Au /* "ZCLZ" */
+#define ZC_BRIDGE_LAZY_MAX_FIELDS 64u
+
+typedef struct ZcBridgeLazyFieldDesc {
+    uint32_t offset;  /* byte offset within backing RO buffer */
+    uint32_t length;  /* exact byte length of field */
+    uint32_t type_id; /* caller schema / ABI field tag */
+    uint32_t flags;   /* reserved / alignment flags */
+} ZcBridgeLazyFieldDesc;
+
+typedef struct ZcBridgeLazyTable {
+    uint32_t magic;
+    uint32_t field_count;
+    uint64_t total_payload_bytes;
+    ZcBridgeLazyFieldDesc fields[ZC_BRIDGE_LAZY_MAX_FIELDS];
+} ZcBridgeLazyTable;
+
+typedef struct ZcBridgeLazyHandle {
+    const uint8_t *ro_base;   /* read-only backing buffer (sealed memfd mmap or RO slice) */
+    size_t ro_len;            /* exact backing buffer byte length */
+    int32_t backing_fd;       /* >= 0 if backed by owned sealed memfd, -1 otherwise */
+    bool owns_mapping;        /* true when zc_bridge_lazy_finish must munmap(ro_base, ro_len) */
+    bool active;              /* true between publish/attach and finish */
+    uint32_t fields_lowered;  /* count of fields lowered by consumer */
+    uint64_t bytes_copied;    /* exact bytes copied by consumer (0 for unread fields!) */
+    uint64_t bytes_skipped;   /* computed on finish: total_payload_bytes - bytes_copied */
+    ZcBridgeLazyTable table;  /* private validated field descriptor table (anti-TOCTOU) */
+} ZcBridgeLazyHandle;
+
+static inline int32_t zc_bridge_lazy_init_table(
+    ZcBridgeLazyTable *tbl,
+    size_t payload_len,
+    const ZcBridgeLazyFieldDesc *fields,
+    uint32_t field_count
+) {
+    if (tbl == NULL || field_count > ZC_BRIDGE_LAZY_MAX_FIELDS) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (field_count > 0u && fields == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    memset(tbl, 0, sizeof(*tbl));
+    uint32_t i;
+    for (i = 0u; i < field_count; ++i) {
+        size_t off = (size_t)fields[i].offset;
+        size_t len = (size_t)fields[i].length;
+        if (off > payload_len || len > payload_len - off) {
+            return ZC_BRIDGE_ERR_LEN;
+        }
+        tbl->fields[i] = fields[i];
+    }
+    tbl->magic = ZC_BRIDGE_LAZY_MAGIC;
+    tbl->field_count = field_count;
+    tbl->total_payload_bytes = (uint64_t)payload_len;
+    return ZC_BRIDGE_OK;
+}
+
+static inline int32_t zc_bridge_lazy_attach_ro(
+    const uint8_t *ro_buf,
+    size_t ro_len,
+    const ZcBridgeLazyFieldDesc *fields,
+    uint32_t field_count,
+    ZcBridgeLazyHandle *out_handle
+) {
+    if (out_handle == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (ro_len > 0u && ro_buf == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    memset(out_handle, 0, sizeof(*out_handle));
+    out_handle->backing_fd = -1;
+    int32_t rc = zc_bridge_lazy_init_table(&out_handle->table, ro_len, fields, field_count);
+    if (rc != ZC_BRIDGE_OK) {
+        return rc;
+    }
+    out_handle->ro_base = ro_buf;
+    out_handle->ro_len = ro_len;
+    out_handle->owns_mapping = false;
+    out_handle->active = true;
+    return ZC_BRIDGE_OK;
+}
+
+/*
+ * Publish a payload as a Lazy Value Handle:
+ *   - On Linux with memfd enabled and payload_len > 0, seals the payload into a
+ *     kernel-immutable memfd (F_SEAL_WRITE|SHRINK|GROW|SEAL + MFD_NOEXEC_SEAL)
+ *     and maps it PROT_READ so unread pages/fields are never copied to the consumer.
+ *   - On non-Linux or ZC_BRIDGE_DISABLE_MEMFD, attaches directly to the caller's RO buffer.
+ */
+static inline int32_t zc_bridge_lazy_publish(
+    const uint8_t *payload,
+    size_t payload_len,
+    const ZcBridgeLazyFieldDesc *fields,
+    uint32_t field_count,
+    ZcBridgeLazyHandle *out_handle
+) {
+    if (out_handle == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (payload_len > 0u && payload == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    memset(out_handle, 0, sizeof(*out_handle));
+    out_handle->backing_fd = -1;
+
+    int32_t rc = zc_bridge_lazy_init_table(&out_handle->table, payload_len, fields, field_count);
+    if (rc != ZC_BRIDGE_OK) {
+        return rc;
+    }
+
+#if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+    if (payload_len > 0u) {
+        int32_t fd = -1;
+        rc = zc_bridge_seal_payload_fd(payload, payload_len, &fd);
+        if (rc != ZC_BRIDGE_OK) {
+            return rc;
+        }
+        const uint8_t *ro_ptr = NULL;
+        size_t mapped_len = 0u;
+        rc = zc_bridge_verify_sealed_fd(fd, payload_len, &ro_ptr, &mapped_len);
+        if (rc != ZC_BRIDGE_OK) {
+            (void)close((int)fd);
+            return rc;
+        }
+        out_handle->ro_base = ro_ptr;
+        out_handle->ro_len = mapped_len;
+        out_handle->backing_fd = fd;
+        out_handle->owns_mapping = true;
+        out_handle->active = true;
+        return ZC_BRIDGE_OK;
+    }
+#endif
+    out_handle->ro_base = payload;
+    out_handle->ro_len = payload_len;
+    out_handle->backing_fd = -1;
+    out_handle->owns_mapping = false;
+    out_handle->active = true;
+    return ZC_BRIDGE_OK;
+}
+
+/*
+ * Lower ONLY field `field_idx` directly into caller's stack buffer (0 malloc,
+ * 0 bytes copied for unread fields, overflow-safe bounds check, anti-TOCTOU read-once).
+ */
+static inline int32_t zc_bridge_lazy_lower_field(
+    ZcBridgeLazyHandle *h,
+    uint32_t field_idx,
+    uint8_t *dst_stack_buf,
+    uint32_t dst_cap,
+    uint32_t *out_len
+) {
+    if (h == NULL || !h->active || h->table.magic != ZC_BRIDGE_LAZY_MAGIC) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (field_idx >= h->table.field_count) {
+        return ZC_BRIDGE_ERR_LEN;
+    }
+    ZcBridgeLazyFieldDesc f = h->table.fields[field_idx];
+    size_t off = (size_t)f.offset;
+    size_t len = (size_t)f.length;
+    if (off > h->ro_len || len > h->ro_len - off) {
+        return ZC_BRIDGE_ERR_LEN;
+    }
+    if (f.length > dst_cap) {
+        return ZC_BRIDGE_ERR_TOO_LARGE;
+    }
+    if (len > 0u) {
+        if (dst_stack_buf == NULL || h->ro_base == NULL) {
+            return ZC_BRIDGE_ERR_ARG;
+        }
+        zc_bridge_read_once_bytes(dst_stack_buf, h->ro_base + off, len);
+    }
+    h->fields_lowered += 1u;
+    h->bytes_copied += (uint64_t)f.length;
+    if (out_len != NULL) {
+        *out_len = f.length;
+    }
+    return ZC_BRIDGE_OK;
+}
+
+static inline int32_t zc_bridge_lazy_finish(
+    ZcBridgeLazyHandle *h,
+    uint64_t *out_bytes_copied,
+    uint64_t *out_bytes_skipped
+) {
+    if (h == NULL || !h->active) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    uint64_t copied = h->bytes_copied;
+    uint64_t total = h->table.total_payload_bytes;
+    uint64_t skipped = (total > copied) ? (total - copied) : 0u;
+    h->bytes_skipped = skipped;
+
+    if (out_bytes_copied != NULL) {
+        *out_bytes_copied = copied;
+    }
+    if (out_bytes_skipped != NULL) {
+        *out_bytes_skipped = skipped;
+    }
+
+#if !defined(_WIN32)
+    if (h->owns_mapping && h->ro_base != NULL && h->ro_len > 0u) {
+        (void)zc_bridge_unmap_sealed_fd(h->ro_base, h->ro_len);
+    }
+    if (h->backing_fd >= 0) {
+        (void)close((int)h->backing_fd);
+    }
+#endif
+    memset(h, 0, sizeof(*h));
+    h->backing_fd = -1;
+    h->bytes_copied = copied;
+    h->bytes_skipped = skipped;
+    return ZC_BRIDGE_OK;
+}
+
+/* =========================================================================
+ * 6e. Apache Arrow C Data Interface & C Device Data Interface (Zero-Malloc)
+ * ========================================================================= */
+
+#define ZC_ARROW_DEVICE_CPU       1
+#define ZC_ARROW_DEVICE_CUDA      2
+#define ZC_ARROW_DEVICE_CUDA_HOST 3
+#define ZC_ARROW_DEVICE_VULKAN    7
+#define ZC_ARROW_DEVICE_METAL     8
+#define ZC_ARROW_DEVICE_ROCM      10
+
+typedef struct ZcArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ZcArrowSchema **children;
+    struct ZcArrowSchema *dictionary;
+    void (*release)(struct ZcArrowSchema *);
+    void *private_data;
+} ZcArrowSchema;
+
+typedef struct ZcArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ZcArrowArray **children;
+    struct ZcArrowArray *dictionary;
+    void (*release)(struct ZcArrowArray *);
+    void *private_data;
+} ZcArrowArray;
+
+typedef struct ZcArrowDeviceArray {
+    ZcArrowArray array;
+    int64_t device_id;
+    int32_t device_type;
+    void *sync_event;
+    int64_t reserved[3]; /* Exactly 24 bytes strictly zeroed per Arrow C Device Data ABI */
+} ZcArrowDeviceArray;
+
+_Static_assert(sizeof(((ZcArrowDeviceArray *)0)->reserved) == 24u,
+               "ZcArrowDeviceArray.reserved must be exactly 24 bytes");
+
+/* Caller-allocated zero-malloc owner block backing exported i64 Arrow buffers[0..1]. */
+typedef struct ZcBridgeArrowI64Owner {
+    const void *validity_buf; /* buffers[0]: explicit validity bitmap (or NULL) */
+    const void *data_buf;     /* buffers[1]: zero-copy i64 data pointer */
+    uint64_t release_count;
+    bool released;
+} ZcBridgeArrowI64Owner;
+
+_Static_assert(offsetof(ZcBridgeArrowI64Owner, validity_buf) == 0u,
+               "ZcBridgeArrowI64Owner.validity_buf must be at offset 0");
+_Static_assert(offsetof(ZcBridgeArrowI64Owner, data_buf) == sizeof(const void *),
+               "ZcBridgeArrowI64Owner validity_buf/data_buf must be contiguous");
+
+static inline void zc_bridge_arrow_release_schema(ZcArrowSchema *schema) {
+    if (schema == NULL) {
+        return;
+    }
+    schema->release = NULL;
+    schema->private_data = NULL;
+}
+
+static inline void zc_bridge_arrow_release_array(ZcArrowArray *array) {
+    if (array == NULL) {
+        return;
+    }
+    if (array->private_data != NULL) {
+        ZcBridgeArrowI64Owner *owner = (ZcBridgeArrowI64Owner *)array->private_data;
+        owner->released = true;
+        owner->release_count += 1u;
+    }
+    array->buffers = NULL;
+    array->private_data = NULL;
+    array->release = NULL;
+}
+
+static inline void zc_bridge_arrow_release(ZcArrowSchema *schema, ZcArrowArray *array) {
+    if (schema != NULL && schema->release != NULL) {
+        schema->release(schema);
+    }
+    if (array != NULL && array->release != NULL) {
+        array->release(array);
+    }
+}
+
+/*
+ * Zero-copy export of a contiguous `int64_t` buffer into Arrow C Data Interface.
+ * Explicitly populates `n_buffers = 2` with `buffers[0]` = validity bitmap (MUST be
+ * non-NULL whenever `null_count > 0`) and `buffers[1]` = direct zero-copy `data` pointer.
+ */
+static inline int32_t zc_bridge_arrow_export_i64(
+    const int64_t *data,
+    int64_t length,
+    const uint8_t *validity_bitmap,
+    int64_t null_count,
+    ZcBridgeArrowI64Owner *owner,
+    ZcArrowSchema *out_schema,
+    ZcArrowArray *out_array
+) {
+    if (owner == NULL || out_schema == NULL || out_array == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (length < 0 || null_count < 0 || null_count > length) {
+        return ZC_BRIDGE_ERR_LEN;
+    }
+    if (length > 0 && data == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (null_count > 0 && validity_bitmap == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+
+    memset(owner, 0, sizeof(*owner));
+    owner->validity_buf = (const void *)validity_bitmap;
+    owner->data_buf = (const void *)data;
+    owner->released = false;
+    owner->release_count = 0u;
+
+    memset(out_schema, 0, sizeof(*out_schema));
+    out_schema->format = "l";
+    out_schema->name = "zc_i64";
+    out_schema->flags = (null_count > 0) ? 2 : 0; /* ARROW_FLAG_NULLABLE = 2 */
+    out_schema->release = zc_bridge_arrow_release_schema;
+
+    memset(out_array, 0, sizeof(*out_array));
+    out_array->length = length;
+    out_array->null_count = null_count;
+    out_array->offset = 0;
+    out_array->n_buffers = 2;
+    out_array->n_children = 0;
+    out_array->buffers = &owner->validity_buf;
+    out_array->release = zc_bridge_arrow_release_array;
+    out_array->private_data = (void *)owner;
+    return ZC_BRIDGE_OK;
+}
+
+/*
+ * Zero-copy export into Apache Arrow C Device Data Interface (`ZcArrowDeviceArray`).
+ * Strictly zeroes all 24 bytes of `reserved[3]` and preserves explicit `buffers[0]` validity.
+ */
+static inline int32_t zc_bridge_arrow_device_export_i64(
+    const int64_t *data,
+    int64_t length,
+    const uint8_t *validity_bitmap,
+    int64_t null_count,
+    int32_t device_type,
+    int64_t device_id,
+    void *sync_event,
+    ZcBridgeArrowI64Owner *owner,
+    ZcArrowSchema *out_schema,
+    ZcArrowDeviceArray *out_dev_array
+) {
+    if (out_dev_array == NULL || device_type < 1) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    memset(out_dev_array, 0, sizeof(*out_dev_array));
+    int32_t rc = zc_bridge_arrow_export_i64(
+        data, length, validity_bitmap, null_count, owner, out_schema, &out_dev_array->array
+    );
+    if (rc != ZC_BRIDGE_OK) {
+        return rc;
+    }
+    out_dev_array->device_type = device_type;
+    out_dev_array->device_id = device_id;
+    out_dev_array->sync_event = sync_event;
+    out_dev_array->reserved[0] = 0;
+    out_dev_array->reserved[1] = 0;
+    out_dev_array->reserved[2] = 0;
+    return ZC_BRIDGE_OK;
+}
+
+static inline int32_t zc_bridge_arrow_validate_device_array(const ZcArrowDeviceArray *dev) {
+    if (dev == NULL || dev->device_type < 1) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (dev->reserved[0] != 0 || dev->reserved[1] != 0 || dev->reserved[2] != 0) {
+        return ZC_BRIDGE_ERR_MAGIC;
+    }
+    if (dev->array.length < 0 || dev->array.null_count < 0 ||
+        dev->array.null_count > dev->array.length) {
+        return ZC_BRIDGE_ERR_LEN;
+    }
+    if (dev->array.n_buffers < 2 || dev->array.buffers == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (dev->array.null_count > 0 && dev->array.buffers[0] == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (dev->array.length > 0 && dev->array.buffers[1] == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    return ZC_BRIDGE_OK;
 }
 
 /* =========================================================================

@@ -2956,22 +2956,31 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 
 def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Handle `zc bridge <input> [--mode ...] [--emit-rust ...] [--emit-header ...] [--emit-rust-shim ...] [--emit-c-shim ...] [--emit-cert ...] [--print-lto-cmd]`."""
+    """Handle `zc bridge <input> [--mode ...] [--auto-plan] [--emit-rust ...] [--emit-header ...] [--emit-rust-shim ...] [--emit-c-shim ...] [--emit-java ...] [--emit-csharp ...] [--emit-go ...] [--emit-python ...] [--emit-cert ...] [--print-lto-cmd]`."""
     from zclang.bridge import (
         VALID_BRIDGE_MODES,
         emit_c_bridge_header,
         emit_c_bridge_shim,
+        emit_csharp_library_import,
+        emit_go_cgo_binding,
+        emit_java_ffm_binding,
+        emit_python_arrow_capsule,
         emit_rust_bindings,
         emit_rust_c_shim,
         format_lto_pipeline_cmd,
         parse_bridge_input,
         verify_bridge_boundary,
     )
+    from zclang.bridge_planner import (
+        BridgeCallSpec,
+        BridgePlannerError,
+        plan_bridge_strategy,
+    )
     from zclang.errors import EXIT_AARA
 
     parser = argparse.ArgumentParser(
         prog=f"{prog} bridge",
-        description="Bidirectional Polyglot Verified ABI Bus (`C <-> Rust <-> ZC`).",
+        description="Bidirectional Polyglot Verified ABI Bus (`C <-> Rust <-> ZC` + Java/C#/Go/Python).",
     )
     parser.add_argument("input", help="Path to `.zc`, `.h`, or `.rs` interface file")
     parser.add_argument(
@@ -2995,10 +3004,131 @@ def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
         help="Emit ISO C11 SHM/inproc helper wrapper (`.c`)",
     )
     parser.add_argument(
+        "--emit-java",
+        dest="emit_java",
+        default=None,
+        help="Emit contract-carrying Java 22+ FFM bindings (`.java`)",
+    )
+    parser.add_argument(
+        "--emit-csharp",
+        dest="emit_csharp",
+        default=None,
+        help="Emit contract-carrying .NET `[LibraryImport]` bindings (`.cs`)",
+    )
+    parser.add_argument(
+        "--emit-go",
+        dest="emit_go",
+        default=None,
+        help="Emit contract-carrying Go 1.24 cgo bindings (`.go`)",
+    )
+    parser.add_argument(
+        "--emit-python",
+        dest="emit_python",
+        default=None,
+        help="Emit contract-carrying Python 3.13+ PyO3 + Arrow PyCapsule bindings (`.rs`)",
+    )
+    parser.add_argument(
         "--emit-cert",
         dest="emit_cert",
         default=None,
         help="Write FFI Boundary Verification Certificate JSON",
+    )
+    parser.add_argument(
+        "--auto-plan",
+        dest="auto_plan",
+        action="store_true",
+        help="Run Bridge v3 Auto-Strategy FFI Planner (`plan_bridge_strategy`) and print exact JSON plan",
+    )
+    parser.add_argument(
+        "--target-lang",
+        dest="target_lang",
+        choices=["rust", "c", "zc", "java", "csharp", "dotnet", "go", "python"],
+        default=None,
+        help="Target host language for `--auto-plan` (inferred from `--emit-*` if omitted)",
+    )
+    parser.add_argument(
+        "--trust-domain",
+        dest="trust_domain",
+        choices=["same_process", "trusted", "cross_process_trusted", "untrusted", "adversarial"],
+        default=None,
+        help="Trust domain for `--auto-plan` & contract-carrying emitters (inferred from `--mode` if omitted)",
+    )
+    parser.add_argument(
+        "--call-freq-hz",
+        dest="call_freq_hz",
+        type=int,
+        default=100000,
+        help="Call frequency in Hz for `--auto-plan` (default: 100000)",
+    )
+    parser.add_argument(
+        "--payload-bytes",
+        dest="payload_bytes",
+        type=int,
+        default=64,
+        help="Payload size in bytes for `--auto-plan` (default: 64)",
+    )
+    parser.add_argument(
+        "--read-bytes",
+        dest="read_bytes",
+        type=int,
+        default=None,
+        help="Accessed byte subset for sparse lazy memfd handle planning",
+    )
+    parser.add_argument(
+        "--bounded-ns",
+        dest="bounded_ns",
+        type=int,
+        default=10000,
+        help="Statically proved upper bound in ns (default: 10000, fail-closed >= 1000)",
+    )
+    parser.add_argument(
+        "--no-upcall",
+        dest="no_upcall",
+        action="store_true",
+        help="Assert callee performs no upcalls/callbacks into host runtime",
+    )
+    parser.add_argument(
+        "--no-escape",
+        dest="no_escape",
+        action="store_true",
+        help="Assert borrowed pointers do not escape callee lifetime",
+    )
+    parser.add_argument(
+        "--same-llvm-ver",
+        dest="same_llvm_ver",
+        action="store_true",
+        help="Assert Clang and Rustc share exact LLVM bitcode version for ThinLTO",
+    )
+    parser.add_argument(
+        "--target-cpu",
+        dest="target_cpu",
+        default="",
+        help="Target CPU microarchitecture (`-march=` / `-Ctarget-cpu=`) for ThinLTO verification",
+    )
+    parser.add_argument(
+        "--host-cpu",
+        dest="host_cpu",
+        default=None,
+        help="Host CPU microarchitecture for ThinLTO alignment (defaults to `--target-cpu`)",
+    )
+    parser.add_argument(
+        "--columnar",
+        dest="is_columnar",
+        action="store_true",
+        help="Mark payload as columnar Arrow data for zero-copy C Data Interface planning",
+    )
+    parser.add_argument(
+        "--on-device",
+        dest="on_device",
+        action="store_true",
+        help="Mark payload as device-resident (GPU/UMA) for Arrow C Device Data planning",
+    )
+    parser.add_argument(
+        "--batch-size",
+        dest="batch_size",
+        type=int,
+        default=1,
+        help="Amortization batch size for `--auto-plan` (default: 1)",
     )
     parser.add_argument(
         "--print-lto-cmd",
@@ -3087,6 +3217,65 @@ def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
         )
         return EXIT_AARA
 
+    mode_to_trust = {
+        "inproc": "same_process",
+        "shm-trusted": "cross_process_trusted",
+        "shm-untrusted": "untrusted",
+    }
+    eff_trust = ns.trust_domain if ns.trust_domain is not None else mode_to_trust[ns.mode]
+    if ns.target_lang is not None:
+        eff_lang = ns.target_lang
+    elif ns.emit_java is not None:
+        eff_lang = "java"
+    elif ns.emit_csharp is not None:
+        eff_lang = "csharp"
+    elif ns.emit_go is not None:
+        eff_lang = "go"
+    elif ns.emit_python is not None:
+        eff_lang = "python"
+    elif ns.emit_rust is not None:
+        eff_lang = "rust"
+    elif ns.emit_header is not None:
+        eff_lang = "c"
+    else:
+        eff_lang = "rust"
+
+    plan_spec: Optional[BridgeCallSpec] = None
+    auto_plan_dict: Optional[Dict[str, Any]] = None
+    needs_planner = bool(
+        ns.auto_plan
+        or ns.emit_java is not None
+        or ns.emit_csharp is not None
+        or ns.emit_go is not None
+        or ns.emit_python is not None
+    )
+    if needs_planner:
+        plan_spec = BridgeCallSpec(
+            call_freq_hz=ns.call_freq_hz,
+            payload_bytes=ns.payload_bytes,
+            trust_domain=eff_trust,
+            escaping=not bool(ns.no_escape),
+            no_upcall=bool(ns.no_upcall),
+            bounded_ns=ns.bounded_ns,
+            same_llvm_ver=bool(ns.same_llvm_ver),
+            target_lang=eff_lang,
+            target_cpu=ns.target_cpu,
+            host_cpu=ns.host_cpu,
+            is_columnar=bool(ns.is_columnar),
+            on_device=bool(ns.on_device),
+            read_bytes=ns.read_bytes,
+            batch_size=ns.batch_size,
+            requires_isolation=(ns.mode != "inproc"),
+        )
+        try:
+            if ns.auto_plan:
+                auto_plan_dict = plan_bridge_strategy(plan_spec).to_dict()
+            else:
+                plan_spec.validate()
+        except BridgePlannerError as exc:
+            print(f"{prog} bridge: error[E0001]: invalid bridge planner specification: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+
     emitted: Dict[str, str] = {}
     if ns.emit_rust is not None:
         out_rs = Path(ns.emit_rust)
@@ -3119,6 +3308,34 @@ def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
         )
         emitted["c_shim"] = str(out_c)
 
+    if ns.emit_java is not None:
+        out_java = Path(ns.emit_java)
+        out_java.parent.mkdir(parents=True, exist_ok=True)
+        out_java.write_text(emit_java_ffm_binding(mod, spec=plan_spec), encoding="utf-8")
+        emitted["java"] = str(out_java)
+
+    if ns.emit_csharp is not None:
+        out_cs = Path(ns.emit_csharp)
+        out_cs.parent.mkdir(parents=True, exist_ok=True)
+        out_cs.write_text(emit_csharp_library_import(mod, spec=plan_spec), encoding="utf-8")
+        emitted["csharp"] = str(out_cs)
+
+    if ns.emit_go is not None:
+        out_go = Path(ns.emit_go)
+        out_go.parent.mkdir(parents=True, exist_ok=True)
+        hdr_inc = Path(ns.emit_header).name if ns.emit_header is not None else None
+        out_go.write_text(
+            emit_go_cgo_binding(mod, spec=plan_spec, header_name=hdr_inc),
+            encoding="utf-8",
+        )
+        emitted["go"] = str(out_go)
+
+    if ns.emit_python is not None:
+        out_py = Path(ns.emit_python)
+        out_py.parent.mkdir(parents=True, exist_ok=True)
+        out_py.write_text(emit_python_arrow_capsule(mod, spec=plan_spec), encoding="utf-8")
+        emitted["python"] = str(out_py)
+
     lto_cmd = format_lto_pipeline_cmd(mod, mode=ns.mode) if ns.print_lto_cmd else None
 
     if ns.diag in ("ai", "json"):
@@ -3128,12 +3345,16 @@ def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
         }
         if lto_cmd is not None:
             payload["lto_cmd"] = lto_cmd
+        if auto_plan_dict is not None:
+            payload["auto_plan"] = auto_plan_dict
         if ns.diag == "ai":
             print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
         else:
             print(json.dumps(payload, indent=2))
     else:
-        if lto_cmd is not None:
+        if auto_plan_dict is not None:
+            print(json.dumps(auto_plan_dict, indent=2))
+        elif lto_cmd is not None:
             print(lto_cmd)
         else:
             s = cert_dict["summary"]

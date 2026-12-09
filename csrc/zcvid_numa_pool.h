@@ -60,7 +60,9 @@
 #else
 #  include <fcntl.h>
 #  include <pthread.h>
+#  include <sched.h>
 #  include <sys/mman.h>
+#  include <time.h>
 #  include <unistd.h>
 #  if defined(MAP_ANONYMOUS)
 #    define ZC_NUMA_MAP_ANON MAP_ANONYMOUS
@@ -157,6 +159,27 @@ static inline void zc_numa_cpu_relax(void) {
 #  define ZC_NUMA_USE_C11_ATOMICS 1
 typedef atomic_uint_least32_t zc_numa_au32;
 typedef atomic_int_least64_t  zc_numa_ai64;
+typedef _Atomic uintptr_t     zc_numa_auptr;
+
+static inline uintptr_t zc_numa_uptr_load_rlx(const zc_numa_auptr *p) {
+    return atomic_load_explicit((zc_numa_auptr *)p, memory_order_relaxed);
+}
+static inline uintptr_t zc_numa_uptr_load_acq(const zc_numa_auptr *p) {
+    return atomic_load_explicit((zc_numa_auptr *)p, memory_order_acquire);
+}
+static inline void zc_numa_uptr_store_rlx(zc_numa_auptr *p, uintptr_t v) {
+    atomic_store_explicit(p, v, memory_order_relaxed);
+}
+static inline void zc_numa_uptr_store_rel(zc_numa_auptr *p, uintptr_t v) {
+    atomic_store_explicit(p, v, memory_order_release);
+}
+static inline uintptr_t zc_numa_uptr_xchg_acqrel(zc_numa_auptr *p, uintptr_t v) {
+    return atomic_exchange_explicit(p, v, memory_order_acq_rel);
+}
+static inline bool zc_numa_uptr_cas_acqrel(zc_numa_auptr *p, uintptr_t *expected, uintptr_t desired) {
+    return atomic_compare_exchange_strong_explicit(
+        p, expected, desired, memory_order_acq_rel, memory_order_acquire);
+}
 
 static inline uint32_t zc_numa_u32_load_rlx(const zc_numa_au32 *p) {
     return (uint32_t)atomic_load_explicit((zc_numa_au32 *)p, memory_order_relaxed);
@@ -220,6 +243,32 @@ static inline void zc_numa_fence_sc(void) {
 #elif defined(_WIN32)
 typedef volatile LONG    zc_numa_au32;
 typedef volatile LONG64  zc_numa_ai64;
+typedef void *volatile   zc_numa_auptr;
+
+static inline uintptr_t zc_numa_uptr_load_rlx(const zc_numa_auptr *p) {
+    return (uintptr_t)InterlockedCompareExchangePointer((PVOID volatile *)p, NULL, NULL);
+}
+static inline uintptr_t zc_numa_uptr_load_acq(const zc_numa_auptr *p) {
+    return (uintptr_t)InterlockedCompareExchangePointer((PVOID volatile *)p, NULL, NULL);
+}
+static inline void zc_numa_uptr_store_rlx(zc_numa_auptr *p, uintptr_t v) {
+    (void)InterlockedExchangePointer((PVOID volatile *)p, (PVOID)v);
+}
+static inline void zc_numa_uptr_store_rel(zc_numa_auptr *p, uintptr_t v) {
+    (void)InterlockedExchangePointer((PVOID volatile *)p, (PVOID)v);
+}
+static inline uintptr_t zc_numa_uptr_xchg_acqrel(zc_numa_auptr *p, uintptr_t v) {
+    return (uintptr_t)InterlockedExchangePointer((PVOID volatile *)p, (PVOID)v);
+}
+static inline bool zc_numa_uptr_cas_acqrel(zc_numa_auptr *p, uintptr_t *expected, uintptr_t desired) {
+    PVOID exp = (PVOID)(*expected);
+    PVOID prev = InterlockedCompareExchangePointer((PVOID volatile *)p, (PVOID)desired, exp);
+    if (prev == exp) {
+        return true;
+    }
+    *expected = (uintptr_t)prev;
+    return false;
+}
 
 static inline uint32_t zc_numa_u32_load_rlx(const zc_numa_au32 *p) {
     return (uint32_t)InterlockedCompareExchange((volatile LONG *)p, 0, 0);
@@ -279,8 +328,29 @@ static inline void zc_numa_fence_rel(void) { MemoryBarrier(); }
 static inline void zc_numa_fence_sc(void)  { MemoryBarrier(); }
 #else
 /* Compiler __atomic_* fallback when __STDC_NO_ATOMICS__ or ZC_NUMA_FORCE_NO_ATOMICS */
-typedef uint32_t zc_numa_au32;
-typedef int64_t  zc_numa_ai64;
+typedef uint32_t  zc_numa_au32;
+typedef int64_t   zc_numa_ai64;
+typedef uintptr_t zc_numa_auptr;
+
+static inline uintptr_t zc_numa_uptr_load_rlx(const zc_numa_auptr *p) {
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+static inline uintptr_t zc_numa_uptr_load_acq(const zc_numa_auptr *p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static inline void zc_numa_uptr_store_rlx(zc_numa_auptr *p, uintptr_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+}
+static inline void zc_numa_uptr_store_rel(zc_numa_auptr *p, uintptr_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+static inline uintptr_t zc_numa_uptr_xchg_acqrel(zc_numa_auptr *p, uintptr_t v) {
+    return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
+}
+static inline bool zc_numa_uptr_cas_acqrel(zc_numa_auptr *p, uintptr_t *expected, uintptr_t desired) {
+    return __atomic_compare_exchange_n(
+        p, expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 
 static inline uint32_t zc_numa_u32_load_rlx(const zc_numa_au32 *p) {
     return __atomic_load_n(p, __ATOMIC_RELAXED);
@@ -2529,6 +2599,335 @@ static inline void zc_numa_first_touch_par(void *base, size_t len_bytes, uint32_
     ft.len_bytes = len_bytes;
     ft.page_size = (size_t)ps;
     zc_numa_par_for_static(0, (int64_t)num_pages, 1, max_threads, zc_numa_first_touch_worker, &ft);
+}
+
+/* ============================================================================
+ * Component 7: Adaptive Spin-Yield-Suspend Backoff & CNA/ShfL Socket-Local Lock
+ *
+ * Prevents pure-yield collapse under oversubscription (threads > physical cores)
+ * and keeps MCS lock handoffs inside the same NUMA socket with bounded
+ * anti-starvation flushing (Dice & Kogan EuroSys 2019 CNA pattern).
+ * Zero malloc, zero floats, strictly ISO C11 portable across Linux/macOS/Win32.
+ * ============================================================================ */
+
+#define ZC_NUMA_BACKOFF_SPIN           0u
+#define ZC_NUMA_BACKOFF_YIELD          1u
+#define ZC_NUMA_BACKOFF_SUSPEND        2u
+
+#define ZC_NUMA_BACKOFF_DEFAULT_SPIN   64u
+#define ZC_NUMA_BACKOFF_DEFAULT_YIELD  80u
+#define ZC_NUMA_CNA_DEFAULT_STARVE     64u
+
+static inline void zc_numa_thread_yield_os(void) {
+#if defined(_WIN32)
+    (void)SwitchToThread();
+#else
+    (void)sched_yield();
+#endif
+}
+
+static inline void zc_numa_thread_suspend_us(uint32_t usec) {
+#if defined(_WIN32)
+    DWORD ms = (usec >= 1000u) ? (DWORD)(usec / 1000u) : 1u;
+    Sleep(ms);
+#else
+    struct timespec req;
+    req.tv_sec  = (time_t)(usec / 1000000u);
+    req.tv_nsec = (long)((usec % 1000000u) * 1000u);
+    (void)nanosleep(&req, NULL);
+#endif
+}
+
+/*
+ * Adaptive 3-tier Spin -> Yield -> Suspend backoff step.
+ *   - iter < spin_limit  : exponential CPU pause/yield (1..32 relax instructions)
+ *   - iter < yield_limit : OS scheduler yield (sched_yield / SwitchToThread)
+ *   - iter >= yield_limit: bounded micro-sleep (50..1000 us) preventing pure-yield
+ *                          collapse when active threads > physical cores
+ * Returns the executed tier (ZC_NUMA_BACKOFF_SPIN / YIELD / SUSPEND).
+ */
+static inline uint32_t zc_numa_backoff_step(
+    uint32_t *iter,
+    uint32_t spin_limit,
+    uint32_t yield_limit
+) {
+    uint32_t cur = (iter != NULL) ? *iter : 0u;
+    if (spin_limit == 0u) {
+        spin_limit = ZC_NUMA_BACKOFF_DEFAULT_SPIN;
+    }
+    if (yield_limit < spin_limit) {
+        yield_limit = spin_limit;
+    }
+
+    if (iter != NULL && *iter < UINT32_MAX) {
+        *iter = cur + 1u;
+    }
+
+    if (cur < spin_limit) {
+        uint32_t shift = (cur < 5u) ? cur : 5u;
+        uint32_t reps  = 1u << shift;
+        for (uint32_t r = 0u; r < reps; ++r) {
+            zc_numa_cpu_relax();
+        }
+        return ZC_NUMA_BACKOFF_SPIN;
+    }
+    if (cur < yield_limit) {
+        zc_numa_thread_yield_os();
+        return ZC_NUMA_BACKOFF_YIELD;
+    }
+    {
+        uint32_t extra = cur - yield_limit;
+        uint32_t usec  = 50u + ((extra < 19u) ? (extra * 50u) : 950u);
+        zc_numa_thread_suspend_us(usec);
+        return ZC_NUMA_BACKOFF_SUSPEND;
+    }
+}
+
+typedef struct ZcNumaBackoff {
+    uint32_t iter;
+    uint32_t spin_limit;
+    uint32_t yield_limit;
+    uint64_t spin_steps;
+    uint64_t yield_steps;
+    uint64_t suspend_steps;
+} ZcNumaBackoff;
+
+static inline void zc_numa_backoff_init(
+    ZcNumaBackoff *bo,
+    uint32_t spin_limit,
+    uint32_t yield_limit
+) {
+    if (bo == NULL) {
+        return;
+    }
+    bo->iter          = 0u;
+    bo->spin_limit    = (spin_limit > 0u) ? spin_limit : ZC_NUMA_BACKOFF_DEFAULT_SPIN;
+    bo->yield_limit   = (yield_limit >= bo->spin_limit) ? yield_limit : (bo->spin_limit + 16u);
+    bo->spin_steps    = 0u;
+    bo->yield_steps   = 0u;
+    bo->suspend_steps = 0u;
+}
+
+static inline void zc_numa_backoff_reset(ZcNumaBackoff *bo) {
+    if (bo != NULL) {
+        bo->iter = 0u;
+    }
+}
+
+static inline uint32_t zc_numa_backoff_wait(ZcNumaBackoff *bo) {
+    if (bo == NULL) {
+        zc_numa_cpu_relax();
+        return ZC_NUMA_BACKOFF_SPIN;
+    }
+    uint32_t tier = zc_numa_backoff_step(&bo->iter, bo->spin_limit, bo->yield_limit);
+    if (tier == ZC_NUMA_BACKOFF_SPIN) {
+        bo->spin_steps += 1u;
+    } else if (tier == ZC_NUMA_BACKOFF_YIELD) {
+        bo->yield_steps += 1u;
+    } else {
+        bo->suspend_steps += 1u;
+    }
+    return tier;
+}
+
+/*
+ * CNA / ShfL Socket-Local MCS Queue-Shuffling Lock (Zero-Malloc, Stack-Allocated Nodes).
+ *
+ * Each waiter allocates a `ZcNumaCnaNode` on its stack (0 heap). On unlock,
+ * the lock holder scans the primary MCS waiter queue for a waiter on the SAME
+ * NUMA socket, deferring remote-socket waiters into a secondary queue until
+ * either no same-socket waiter exists or `starve_threshold` consecutive local
+ * handoffs occur (guaranteeing starvation freedom).
+ */
+typedef struct ZcNumaCnaNode {
+    ZC_NUMA_ALIGNAS(ZC_NUMA_CACHELINE) zc_numa_auptr next;
+    zc_numa_au32                                     granted;
+    uint32_t                                         socket;
+    uint32_t                                         handoff_streak;
+    struct ZcNumaCnaNode                            *sec_head;
+    struct ZcNumaCnaNode                            *sec_tail;
+} ZcNumaCnaNode;
+
+typedef struct ZcNumaCnaLock {
+    ZC_NUMA_ALIGNAS(ZC_NUMA_CACHELINE) zc_numa_auptr tail;
+    uint32_t                                         starve_threshold;
+    uint32_t                                         pad0;
+    ZC_NUMA_ALIGNAS(ZC_NUMA_CACHELINE) zc_numa_ai64  local_handoffs;
+    zc_numa_ai64                                     remote_handoffs;
+    zc_numa_ai64                                     flush_handoffs;
+} ZcNumaCnaLock;
+
+static inline void zc_numa_cna_init(ZcNumaCnaLock *lock, uint32_t starve_threshold) {
+    if (lock == NULL) {
+        return;
+    }
+    zc_numa_uptr_store_rlx(&lock->tail, (uintptr_t)0u);
+    lock->starve_threshold = (starve_threshold > 0u) ? starve_threshold : ZC_NUMA_CNA_DEFAULT_STARVE;
+    lock->pad0             = 0u;
+    zc_numa_i64_store_rlx(&lock->local_handoffs, 0);
+    zc_numa_i64_store_rlx(&lock->remote_handoffs, 0);
+    zc_numa_i64_store_rlx(&lock->flush_handoffs, 0);
+}
+
+static inline bool zc_numa_cna_trylock(
+    ZcNumaCnaLock *lock,
+    ZcNumaCnaNode *me,
+    uint32_t socket_id
+) {
+    if (lock == NULL || me == NULL) {
+        return false;
+    }
+    zc_numa_uptr_store_rlx(&me->next, (uintptr_t)0u);
+    zc_numa_u32_store_rlx(&me->granted, 0u);
+    me->socket         = socket_id;
+    me->handoff_streak = 0u;
+    me->sec_head       = NULL;
+    me->sec_tail       = NULL;
+
+    uintptr_t expected = (uintptr_t)0u;
+    if (zc_numa_uptr_cas_acqrel(&lock->tail, &expected, (uintptr_t)me)) {
+        zc_numa_u32_store_rlx(&me->granted, 1u);
+        return true;
+    }
+    return false;
+}
+
+static inline void zc_numa_cna_lock(
+    ZcNumaCnaLock *lock,
+    ZcNumaCnaNode *me,
+    uint32_t socket_id
+) {
+    if (lock == NULL || me == NULL) {
+        return;
+    }
+    zc_numa_uptr_store_rlx(&me->next, (uintptr_t)0u);
+    zc_numa_u32_store_rlx(&me->granted, 0u);
+    me->socket         = socket_id;
+    me->handoff_streak = 0u;
+    me->sec_head       = NULL;
+    me->sec_tail       = NULL;
+
+    uintptr_t prev_raw = zc_numa_uptr_xchg_acqrel(&lock->tail, (uintptr_t)me);
+    if (prev_raw == (uintptr_t)0u) {
+        zc_numa_u32_store_rlx(&me->granted, 1u);
+        return;
+    }
+
+    ZcNumaCnaNode *prev = (ZcNumaCnaNode *)prev_raw;
+    zc_numa_uptr_store_rel(&prev->next, (uintptr_t)me);
+
+    uint32_t iter = 0u;
+    while (zc_numa_u32_load_acq(&me->granted) == 0u) {
+        (void)zc_numa_backoff_step(&iter, ZC_NUMA_BACKOFF_DEFAULT_SPIN, ZC_NUMA_BACKOFF_DEFAULT_YIELD);
+    }
+}
+
+static inline ZcNumaCnaNode *zc_numa_cna_wait_next(ZcNumaCnaNode *node) {
+    uint32_t iter = 0u;
+    for (;;) {
+        uintptr_t nxt = zc_numa_uptr_load_acq(&node->next);
+        if (nxt != (uintptr_t)0u) {
+            return (ZcNumaCnaNode *)nxt;
+        }
+        (void)zc_numa_backoff_step(&iter, ZC_NUMA_BACKOFF_DEFAULT_SPIN, ZC_NUMA_BACKOFF_DEFAULT_YIELD);
+    }
+}
+
+static inline void zc_numa_cna_unlock(ZcNumaCnaLock *lock, ZcNumaCnaNode *me) {
+    if (lock == NULL || me == NULL) {
+        return;
+    }
+    ZcNumaCnaNode *sec  = me->sec_head;
+    ZcNumaCnaNode *succ = (ZcNumaCnaNode *)zc_numa_uptr_load_acq(&me->next);
+
+    if (succ == NULL) {
+        if (sec == NULL) {
+            uintptr_t expected = (uintptr_t)me;
+            if (zc_numa_uptr_cas_acqrel(&lock->tail, &expected, (uintptr_t)0u)) {
+                return;
+            }
+            succ = zc_numa_cna_wait_next(me);
+        } else {
+            /* Splice secondary queue back onto lock->tail if nobody arrived after `me`. */
+            ZcNumaCnaNode *sec_tail = sec->sec_tail;
+            uintptr_t expected = (uintptr_t)me;
+            if (zc_numa_uptr_cas_acqrel(&lock->tail, &expected, (uintptr_t)sec_tail)) {
+                sec->sec_head       = NULL;
+                sec->sec_tail       = NULL;
+                sec->handoff_streak = 0u;
+                (void)zc_numa_i64_fadd_rlx(&lock->remote_handoffs, 1);
+                zc_numa_u32_store_rel(&sec->granted, 1u);
+                return;
+            }
+            succ = zc_numa_cna_wait_next(me);
+        }
+    }
+
+    /* Anti-starvation flush: after starve_threshold consecutive local handoffs,
+     * hand off to the oldest deferred remote waiter in `sec`. */
+    if (sec != NULL && me->handoff_streak >= lock->starve_threshold) {
+        ZcNumaCnaNode *sec_tail = sec->sec_tail;
+        zc_numa_uptr_store_rel(&sec_tail->next, (uintptr_t)succ);
+        sec->sec_head       = NULL;
+        sec->sec_tail       = NULL;
+        sec->handoff_streak = 0u;
+        (void)zc_numa_i64_fadd_rlx(&lock->flush_handoffs, 1);
+        (void)zc_numa_i64_fadd_rlx(&lock->remote_handoffs, 1);
+        zc_numa_u32_store_rel(&sec->granted, 1u);
+        return;
+    }
+
+    /* Fast path: immediate primary successor is already on our socket. */
+    if (succ->socket == me->socket) {
+        succ->sec_head       = sec;
+        succ->handoff_streak = me->handoff_streak + 1u;
+        (void)zc_numa_i64_fadd_rlx(&lock->local_handoffs, 1);
+        zc_numa_u32_store_rel(&succ->granted, 1u);
+        return;
+    }
+
+    /* Socket-local queue shuffling: scan primary chain for a waiter on `me->socket`. */
+    ZcNumaCnaNode *cur = succ;
+    for (;;) {
+        ZcNumaCnaNode *nxt = (ZcNumaCnaNode *)zc_numa_uptr_load_acq(&cur->next);
+        if (nxt == NULL) {
+            break;
+        }
+        if (nxt->socket == me->socket) {
+            /* Detach remote prefix [succ .. cur] and append to secondary queue. */
+            zc_numa_uptr_store_rlx(&cur->next, (uintptr_t)0u);
+            if (sec == NULL) {
+                sec           = succ;
+                sec->sec_tail = cur;
+            } else {
+                zc_numa_uptr_store_rel(&sec->sec_tail->next, (uintptr_t)succ);
+                sec->sec_tail = cur;
+            }
+            nxt->sec_head       = sec;
+            nxt->handoff_streak = me->handoff_streak + 1u;
+            (void)zc_numa_i64_fadd_rlx(&lock->local_handoffs, 1);
+            zc_numa_u32_store_rel(&nxt->granted, 1u);
+            return;
+        }
+        cur = nxt;
+    }
+
+    /* No same-socket waiter in primary queue: drain secondary queue first, else wake `succ`. */
+    if (sec != NULL) {
+        ZcNumaCnaNode *sec_tail = sec->sec_tail;
+        zc_numa_uptr_store_rel(&sec_tail->next, (uintptr_t)succ);
+        sec->sec_head       = NULL;
+        sec->sec_tail       = NULL;
+        sec->handoff_streak = 0u;
+        (void)zc_numa_i64_fadd_rlx(&lock->remote_handoffs, 1);
+        zc_numa_u32_store_rel(&sec->granted, 1u);
+        return;
+    }
+
+    succ->sec_head       = NULL;
+    succ->handoff_streak = 0u;
+    (void)zc_numa_i64_fadd_rlx(&lock->remote_handoffs, 1);
+    zc_numa_u32_store_rel(&succ->granted, 1u);
 }
 
 #ifdef __cplusplus

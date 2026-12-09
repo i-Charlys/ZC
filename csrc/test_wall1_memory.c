@@ -1116,6 +1116,97 @@ static int test_vm_pool_lifecycle_and_reuse(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Test 10: Adaptive Spin-Yield-Suspend Backoff & CNA Socket-Local MCS Lock
+ * ============================================================================ */
+
+typedef struct CnaTestCtx {
+    ZcNumaCnaLock lock;
+    uint64_t      shared_counter;
+    uint64_t      active_holders;
+    uint32_t      iters_per_worker;
+    uint32_t      violation_flag;
+} CnaTestCtx;
+
+static void cna_lock_worker(
+    int64_t chunk_lo,
+    int64_t chunk_hi,
+    uint32_t worker_id,
+    uint32_t numa_node,
+    void *ctx
+) {
+    (void)chunk_lo;
+    (void)chunk_hi;
+    (void)numa_node;
+    CnaTestCtx *c = (CnaTestCtx *)ctx;
+    uint32_t fake_socket = worker_id & 1u; /* Exercise 2-socket CNA queue shuffling */
+    for (uint32_t i = 0u; i < c->iters_per_worker; ++i) {
+        ZcNumaCnaNode node;
+        zc_numa_cna_lock(&c->lock, &node, fake_socket);
+        c->active_holders += 1u;
+        if (c->active_holders != 1u) {
+            c->violation_flag = 1u;
+        }
+        c->shared_counter += 1u;
+        /* Brief work inside critical section to encourage realistic queueing */
+        if ((i & 7u) == 0u) {
+            zc_numa_cpu_relax();
+        }
+        c->active_holders -= 1u;
+        zc_numa_cna_unlock(&c->lock, &node);
+    }
+}
+
+static int test_spin_yield_suspend_and_cna_lock(void) {
+    /* 10a. Spin -> Yield -> Suspend 3-tier adaptive backoff transitions */
+    ZcNumaBackoff bo;
+    zc_numa_backoff_init(&bo, 4u, 7u);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        ZC_WALL1_ASSERT(zc_numa_backoff_wait(&bo) == ZC_NUMA_BACKOFF_SPIN, "tier 0 spin");
+    }
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        ZC_WALL1_ASSERT(zc_numa_backoff_wait(&bo) == ZC_NUMA_BACKOFF_YIELD, "tier 1 yield");
+    }
+    ZC_WALL1_ASSERT(zc_numa_backoff_wait(&bo) == ZC_NUMA_BACKOFF_SUSPEND, "tier 2 suspend");
+    ZC_WALL1_ASSERT(bo.spin_steps == 4u && bo.yield_steps == 3u && bo.suspend_steps == 1u,
+                    "backoff exact tier counts");
+    zc_numa_backoff_reset(&bo);
+    ZC_WALL1_ASSERT(bo.iter == 0u, "backoff reset");
+    ZC_WALL1_ASSERT(zc_numa_backoff_wait(&bo) == ZC_NUMA_BACKOFF_SPIN, "backoff spin after reset");
+
+    /* 10b. CNA trylock & single-threaded lock/unlock */
+    ZcNumaCnaLock lock;
+    zc_numa_cna_init(&lock, 8u);
+    ZcNumaCnaNode n0, n1;
+    ZC_WALL1_ASSERT(zc_numa_cna_trylock(&lock, &n0, 0u), "trylock succeeds when free");
+    ZC_WALL1_ASSERT(!zc_numa_cna_trylock(&lock, &n1, 1u), "trylock fails when held");
+    zc_numa_cna_unlock(&lock, &n0);
+    ZC_WALL1_ASSERT(zc_numa_cna_trylock(&lock, &n1, 1u), "trylock succeeds after unlock");
+    zc_numa_cna_unlock(&lock, &n1);
+
+    /* 10c. Multi-thread concurrent CNA mutual exclusion + 2-socket shuffling */
+    CnaTestCtx cctx;
+    memset(&cctx, 0, sizeof(cctx));
+    zc_numa_cna_init(&cctx.lock, 16u);
+    cctx.iters_per_worker = 1500u;
+
+    const uint32_t workers = 8u;
+    zc_numa_par_for_static(0, (int64_t)workers, 1, workers, cna_lock_worker, &cctx);
+
+    uint64_t expected_total = (uint64_t)workers * (uint64_t)cctx.iters_per_worker;
+    ZC_WALL1_ASSERT(cctx.violation_flag == 0u, "CNA mutual exclusion violated");
+    ZC_WALL1_ASSERT(cctx.active_holders == 0u, "CNA active_holders == 0");
+    ZC_WALL1_ASSERT(cctx.shared_counter == expected_total, "CNA shared counter exact");
+
+    int64_t loc_h = zc_numa_i64_load_rlx(&cctx.lock.local_handoffs);
+    int64_t rem_h = zc_numa_i64_load_rlx(&cctx.lock.remote_handoffs);
+    int64_t fls_h = zc_numa_i64_load_rlx(&cctx.lock.flush_handoffs);
+    printf("[PASS] Test 10: Spin-Yield-Suspend backoff & CNA lock "
+           "(ops=%" PRIu64 ", local_handoffs=%" PRId64 ", remote=%" PRId64 ", flushes=%" PRId64 ")\n",
+           cctx.shared_counter, loc_h, rem_h, fls_h);
+    return 0;
+}
+
 int main(void) {
     if (test_topology_and_first_touch() != 0) return 1;
     if (test_chase_lev_deque() != 0) return 1;
@@ -1126,6 +1217,7 @@ int main(void) {
     if (test_morton_and_tiling() != 0) return 1;
     if (test_512_cpu_scalability_and_bitset() != 0) return 1;
     if (test_vm_pool_lifecycle_and_reuse() != 0) return 1;
+    if (test_spin_yield_suspend_and_cna_lock() != 0) return 1;
     printf("[ALL PASS] Wall 1 C11 runtime tests & benchmarks complete.\n");
     return 0;
 }

@@ -677,11 +677,124 @@ static void run_benchmarks(void) {
     g_bench_sink = acc;
 }
 
+/* ============================================================================
+ * TEST 5 (Wave 2) — Exact Integer Byzantine Spectral Stability (2b < mu_2, 4b < mu_2)
+ * ============================================================================ */
+
+static void test_byzantine_spectral_stability(void) {
+    /* 5a. Complete graph K_10: exact mu_2(K_10) = 10 */
+    {
+        uint64_t k10[10u * 10u];
+        size_t i;
+        size_t j;
+        ZcByzSpectralResult res;
+        for (i = 0u; i < 10u; ++i) {
+            for (j = 0u; j < 10u; ++j) {
+                k10[(i * 10u) + j] = (i == j) ? 0ULL : 1ULL;
+            }
+        }
+        /* b = 2: 2b = 4 < 10 (nec OK) AND 4b = 8 < 10 (robust agg OK!) */
+        assert(zc_quorum_verify_spectral_stability(10u, k10, 2ULL, &res));
+        assert(res.graph_valid && res.exact_certified);
+        assert(res.necessary_ok && res.robust_agg_ok);
+        assert(res.mu2_floor_lb == 10ULL);
+
+        /* b = 4: 2b = 8 < 10 (nec OK), 4b = 16 >= 10 (robust agg FALSE!) */
+        assert(zc_quorum_verify_spectral_stability(10u, k10, 4ULL, &res));
+        assert(res.necessary_ok && !res.robust_agg_ok);
+
+        /* b = 5: 2b = 10 >= 10 (nec FALSE!) */
+        assert(!zc_quorum_verify_spectral_stability(10u, k10, 5ULL, &res));
+        assert(!res.necessary_ok && !res.robust_agg_ok);
+    }
+
+    /* 5b. Complete bipartite graph K_{5,5}: exact mu_2 = 5 */
+    {
+        uint64_t k55[10u * 10u];
+        size_t i;
+        size_t j;
+        ZcByzSpectralResult res;
+        for (i = 0u; i < 10u; ++i) {
+            for (j = 0u; j < 10u; ++j) {
+                bool same_side = ((i < 5u) == (j < 5u));
+                k55[(i * 10u) + j] = same_side ? 0ULL : 1ULL;
+            }
+        }
+        /* b = 1: 2b = 2 < 5, 4b = 4 < 5 (BOTH OK!) */
+        assert(zc_quorum_verify_spectral_stability(10u, k55, 1ULL, &res));
+        assert(res.necessary_ok && res.robust_agg_ok && res.mu2_floor_lb == 5ULL);
+
+        /* b = 2: 2b = 4 < 5 (nec OK), 4b = 8 >= 5 (robust FALSE!) */
+        assert(zc_quorum_verify_spectral_stability(10u, k55, 2ULL, &res));
+        assert(res.necessary_ok && !res.robust_agg_ok);
+
+        /* b = 3: 2b = 6 >= 5 (BOTH FALSE!) */
+        assert(!zc_quorum_verify_spectral_stability(10u, k55, 3ULL, &res));
+        assert(!res.necessary_ok && !res.robust_agg_ok);
+    }
+
+    /* 5c. Cycle C_6: exact mu_2(C_6) = 1 */
+    {
+        uint64_t c6[6u * 6u];
+        size_t i;
+        size_t j;
+        ZcByzSpectralResult res;
+        for (i = 0u; i < 6u; ++i) {
+            for (j = 0u; j < 6u; ++j) {
+                c6[(i * 6u) + j] = 0ULL;
+            }
+        }
+        for (i = 0u; i < 6u; ++i) {
+            size_t nxt = (i + 1u) % 6u;
+            c6[(i * 6u) + nxt] = 1ULL;
+            c6[(nxt * 6u) + i] = 1ULL;
+        }
+        /* b = 0: 0 < 1 (OK); b = 1: 2 >= 1 (FAIL) */
+        assert(zc_quorum_verify_spectral_stability(6u, c6, 0ULL, &res));
+        assert(res.necessary_ok && res.robust_agg_ok && res.mu2_floor_lb == 1ULL);
+        assert(!zc_quorum_verify_spectral_stability(6u, c6, 1ULL, &res));
+        assert(!res.necessary_ok);
+
+        /* Rayleigh witness x = [1, 1, 0, -1, -1, 0] gives x^T L x = 4, x^T x = 4 => mu_2 <= 1 */
+        {
+            const int64_t x_fiedler[6] = { 1, 1, 0, -1, -1, 0 };
+            assert(zc_quorum_rayleigh_disprove_mu2_gt(6u, c6, x_fiedler, 1ULL));
+            assert(!zc_quorum_rayleigh_disprove_mu2_gt(6u, c6, x_fiedler, 0ULL));
+        }
+    }
+
+    /* 5d. Disconnected K_4 U K_4: exact mu_2 = 0 (fails even for b = 0!) */
+    {
+        uint64_t disc[8u * 8u];
+        size_t i;
+        size_t j;
+        ZcByzSpectralResult res;
+        for (i = 0u; i < 8u; ++i) {
+            for (j = 0u; j < 8u; ++j) {
+                bool same_comp = ((i < 4u) == (j < 4u));
+                disc[(i * 8u) + j] = (same_comp && i != j) ? 1ULL : 0ULL;
+            }
+        }
+        assert(!zc_quorum_verify_spectral_stability(8u, disc, 0ULL, &res));
+        assert(res.graph_valid && res.exact_certified && !res.necessary_ok && res.mu2_floor_lb == 0ULL);
+
+        /* Rayleigh witness x = [1,1,1,1,-1,-1,-1,-1] gives x^T L x = 0 <= 0 */
+        {
+            const int64_t x_cut[8] = { 1, 1, 1, 1, -1, -1, -1, -1 };
+            assert(zc_quorum_rayleigh_disprove_mu2_gt(8u, disc, x_cut, 0ULL));
+        }
+    }
+
+    printf("[PASS] Test 5 — Exact Integer Byzantine Spectral Stability: "
+           "K_10 (mu2=10), K_{5,5} (mu2=5), C_6 (mu2=1), K_4 U K_4 (mu2=0) verified (0 floats)\n");
+}
+
 int main(void) {
     test_quorum11_exhaustive();
     test_codebook_u8_exhaustive();
     test_u128_arithmetic();
     test_spectral_certificates();
+    test_byzantine_spectral_stability();
     run_benchmarks();
     printf("[PASS] All quorum/codebook/spectral C11 tests completed (sink=%" PRIu64 ").\n",
            (uint64_t)g_bench_sink);

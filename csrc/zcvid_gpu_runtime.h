@@ -69,9 +69,10 @@ extern "C" {
 #define ZC_GPU_NAME_CAP      64u
 
 typedef enum ZcGpuBackend {
-    ZC_GPU_BACKEND_CPU_REF = 0,
-    ZC_GPU_BACKEND_METAL   = 1,
-    ZC_GPU_BACKEND_OPENCL  = 2
+    ZC_GPU_BACKEND_SIM_DST = 0, /* Backend #0: Deterministic Simulation / Replay Engine */
+    ZC_GPU_BACKEND_CPU_REF = 1,
+    ZC_GPU_BACKEND_METAL   = 2,
+    ZC_GPU_BACKEND_OPENCL  = 3
 } ZcGpuBackend;
 
 typedef enum ZcGpuMemModel {
@@ -2018,6 +2019,632 @@ static inline int64_t zc_gpu_reduce_i64_auto(ZcGpuExecSpace exec_space,
 static inline int zc_gpu_validate_kernel_source(const char *src, size_t len) {
     if (src == NULL || len == 0u) {
         return -EINVAL;
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * 7. Wave 2: ExBLAS FPE (TwoSum EFT) + ReproBLAS Indexed Pre-Rounding
+ *            6-Word Accumulator (`ZcReproAccF64`) & `ZcSimDst` Backend #0
+ *
+ * Guarantees 100% topology-independent, permutation-independent, bit-exact
+ * IEEE-754 f64 parallel sums across any thread count or reduction tree,
+ * with ZERO heap allocation, ZERO <math.h>, and ZERO __int128.
+ * ========================================================================= */
+
+#define ZC_REPRO_WORDS         6u
+#define ZC_REPRO_BIN_BITS      40u
+#define ZC_REPRO_EXACT_BINS    54u  /* 54 * 40 = 2160 bits covering [-1080 .. +1080) */
+#define ZC_REPRO_EXP_BIAS      1080
+
+#define ZC_REPRO_FLAG_POS_INF  (1u << 0)
+#define ZC_REPRO_FLAG_NEG_INF  (1u << 1)
+#define ZC_REPRO_FLAG_NAN      (1u << 2)
+
+/* ExBLAS Knuth TwoSum Error-Free Transformation: a + b == s + err exactly! */
+static inline double zc_f64_two_sum(double a, double b, double *out_err) {
+    double s  = a + b;
+    double bb = s - a;
+    double e  = (a - (s - bb)) + (b - bb);
+    if (out_err != NULL) {
+        *out_err = e;
+    }
+    return s;
+}
+
+/* 6-word ExBLAS Floating-Point Expansion (FPE) accumulator via cascaded TwoSum. */
+typedef struct ZcExBlasFpe6 {
+    double limbs[ZC_REPRO_WORDS];
+} ZcExBlasFpe6;
+
+static inline void zc_exblas_fpe6_init(ZcExBlasFpe6 *fpe) {
+    if (fpe != NULL) {
+        for (uint32_t i = 0u; i < ZC_REPRO_WORDS; ++i) {
+            fpe->limbs[i] = 0.0;
+        }
+    }
+}
+
+static inline void zc_exblas_fpe6_add(ZcExBlasFpe6 *fpe, double x) {
+    if (fpe == NULL) {
+        return;
+    }
+    double carry = x;
+    for (uint32_t i = 0u; i < ZC_REPRO_WORDS; ++i) {
+        double err = 0.0;
+        fpe->limbs[i] = zc_f64_two_sum(fpe->limbs[i], carry, &err);
+        carry = err;
+    }
+}
+
+static inline double zc_exblas_fpe6_sum(const ZcExBlasFpe6 *fpe) {
+    if (fpe == NULL) {
+        return 0.0;
+    }
+    double acc = 0.0;
+    for (uint32_t i = ZC_REPRO_WORDS; i > 0u; --i) {
+        acc += fpe->limbs[i - 1u];
+    }
+    return acc;
+}
+
+/*
+ * ReproBLAS + ExBLAS Unified Accumulator (`ZcReproAccF64`):
+ *   - Maintains exact 40-bit radix fixed-point superaccumulator bins covering
+ *     the entire IEEE-754 double exponent range (zero rounding drift, exact
+ *     associativity & commutativity under arbitrary tree merges).
+ *   - Projects the top 6 pre-rounded words (`words[0..5]` anchored at `top_bin`)
+ *     via `zc_repro_acc_sync_words6` for ReproBLAS-compatible 6-word inspection.
+ */
+typedef struct ZcReproAccF64 {
+    double   words[ZC_REPRO_WORDS];
+    int32_t  top_bin;
+    uint32_t flags;
+    uint32_t pending_carries;
+    uint32_t reserved;
+    uint64_t count;
+    int64_t  exact_bins[ZC_REPRO_EXACT_BINS];
+} ZcReproAccF64;
+
+static inline uint64_t zc_repro_f64_to_bits(double x) {
+    uint64_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    return u;
+}
+
+static inline double zc_repro_bits_to_f64(uint64_t u) {
+    double x = 0.0;
+    memcpy(&x, &u, sizeof(x));
+    return x;
+}
+
+static inline void zc_repro_acc_init(ZcReproAccF64 *acc) {
+    if (acc == NULL) {
+        return;
+    }
+    memset(acc, 0, sizeof(*acc));
+    acc->top_bin = 0;
+}
+
+static inline void zc_repro_acc_renorm_bins(int64_t bins[ZC_REPRO_EXACT_BINS]) {
+    const int64_t base = (int64_t)(UINT64_C(1) << ZC_REPRO_BIN_BITS);
+    for (uint32_t i = 0u; i + 1u < ZC_REPRO_EXACT_BINS; ++i) {
+        int64_t v = bins[i];
+        int64_t q = v / base;
+        int64_t r = v % base;
+        if (r < 0) {
+            r += base;
+            q -= 1;
+        }
+        bins[i]      = r;
+        bins[i + 1u] += q;
+    }
+}
+
+/* Synchronize the 6-word ReproBLAS indexed pre-rounding view from exact bins. */
+static inline void zc_repro_acc_sync_words6(ZcReproAccF64 *acc) {
+    if (acc == NULL) {
+        return;
+    }
+    zc_repro_acc_renorm_bins(acc->exact_bins);
+    acc->pending_carries = 0u;
+    for (uint32_t w = 0u; w < ZC_REPRO_WORDS; ++w) {
+        acc->words[w] = 0.0;
+    }
+
+    int32_t hi = -1;
+    for (int32_t i = (int32_t)ZC_REPRO_EXACT_BINS - 1; i >= 0; --i) {
+        if (acc->exact_bins[i] != 0) {
+            hi = i;
+            break;
+        }
+    }
+    if (hi < 0) {
+        acc->top_bin = 0;
+        return;
+    }
+    acc->top_bin = hi;
+    for (uint32_t w = 0u; w < ZC_REPRO_WORDS; ++w) {
+        int32_t idx = hi - (int32_t)w;
+        if (idx < 0) {
+            break;
+        }
+        int64_t bv = acc->exact_bins[idx];
+        if (bv == 0) {
+            acc->words[w] = 0.0;
+            continue;
+        }
+        int32_t exp2 = idx * (int32_t)ZC_REPRO_BIN_BITS - ZC_REPRO_EXP_BIAS;
+        if (exp2 >= -1022 && exp2 <= 1023) {
+            uint64_t scale_bits = ((uint64_t)(uint32_t)(exp2 + 1023)) << 52u;
+            acc->words[w] = (double)bv * zc_repro_bits_to_f64(scale_bits);
+        } else {
+            acc->words[w] = (double)bv;
+        }
+    }
+}
+
+static inline void zc_repro_acc_add(ZcReproAccF64 *acc, double x) {
+    if (acc == NULL) {
+        return;
+    }
+    acc->count += 1u;
+    uint64_t bits = zc_repro_f64_to_bits(x);
+    uint64_t sign = bits >> 63u;
+    uint32_t exp_raw = (uint32_t)((bits >> 52u) & UINT64_C(0x7FF));
+    uint64_t frac = bits & ((UINT64_C(1) << 52u) - UINT64_C(1));
+
+    if (exp_raw == 0x7FFu) {
+        if (frac != 0u) {
+            acc->flags |= ZC_REPRO_FLAG_NAN;
+        } else if (sign != 0u) {
+            acc->flags |= ZC_REPRO_FLAG_NEG_INF;
+        } else {
+            acc->flags |= ZC_REPRO_FLAG_POS_INF;
+        }
+        return;
+    }
+    if (exp_raw == 0u && frac == 0u) {
+        return;
+    }
+
+    uint64_t sig;
+    int32_t exp2;
+    if (exp_raw == 0u) {
+        sig  = frac;
+        exp2 = -1074;
+    } else {
+        sig  = (UINT64_C(1) << 52u) | frac;
+        exp2 = (int32_t)exp_raw - 1075;
+    }
+
+    int32_t bit_pos = exp2 + ZC_REPRO_EXP_BIAS; /* [6 .. 2051] */
+    uint32_t bin_idx = (uint32_t)(bit_pos / (int32_t)ZC_REPRO_BIN_BITS);
+    uint32_t bit_off = (uint32_t)(bit_pos % (int32_t)ZC_REPRO_BIN_BITS);
+    uint32_t lo_bits = ZC_REPRO_BIN_BITS - bit_off; /* [1 .. 40] */
+    const uint64_t mask40 = (UINT64_C(1) << ZC_REPRO_BIN_BITS) - UINT64_C(1);
+
+    uint64_t lo_mask = (lo_bits == 64u) ? UINT64_MAX : ((UINT64_C(1) << lo_bits) - UINT64_C(1));
+    uint64_t w0 = (sig & lo_mask) << bit_off;
+    uint64_t rem1 = sig >> lo_bits;
+    uint64_t w1 = rem1 & mask40;
+    uint64_t w2 = rem1 >> ZC_REPRO_BIN_BITS;
+
+    if (sign == 0u) {
+        if (bin_idx < ZC_REPRO_EXACT_BINS) {
+            acc->exact_bins[bin_idx] += (int64_t)w0;
+        }
+        if (w1 != 0u && (bin_idx + 1u) < ZC_REPRO_EXACT_BINS) {
+            acc->exact_bins[bin_idx + 1u] += (int64_t)w1;
+        }
+        if (w2 != 0u && (bin_idx + 2u) < ZC_REPRO_EXACT_BINS) {
+            acc->exact_bins[bin_idx + 2u] += (int64_t)w2;
+        }
+    } else {
+        if (bin_idx < ZC_REPRO_EXACT_BINS) {
+            acc->exact_bins[bin_idx] -= (int64_t)w0;
+        }
+        if (w1 != 0u && (bin_idx + 1u) < ZC_REPRO_EXACT_BINS) {
+            acc->exact_bins[bin_idx + 1u] -= (int64_t)w1;
+        }
+        if (w2 != 0u && (bin_idx + 2u) < ZC_REPRO_EXACT_BINS) {
+            acc->exact_bins[bin_idx + 2u] -= (int64_t)w2;
+        }
+    }
+
+    if ((int32_t)bin_idx > acc->top_bin) {
+        acc->top_bin = (int32_t)bin_idx;
+    }
+    acc->pending_carries += 1u;
+    if (acc->pending_carries >= 65536u) {
+        zc_repro_acc_renorm_bins(acc->exact_bins);
+        acc->pending_carries = 0u;
+    }
+}
+
+/*
+ * Associative & commutative merge of two `ZcReproAccF64` accumulators:
+ *   merge(merge(A, B), C) == merge(A, merge(B, C)) == merge(B, A)
+ * Aliasing-safe: `dst` may alias `a` or `b`.
+ */
+static inline void zc_repro_acc_merge(
+    ZcReproAccF64       *dst,
+    const ZcReproAccF64 *a,
+    const ZcReproAccF64 *b
+) {
+    if (dst == NULL || a == NULL || b == NULL) {
+        return;
+    }
+    ZcReproAccF64 tmp;
+    zc_repro_acc_init(&tmp);
+    tmp.flags = a->flags | b->flags;
+    tmp.count = a->count + b->count;
+
+    int64_t ba[ZC_REPRO_EXACT_BINS];
+    int64_t bb[ZC_REPRO_EXACT_BINS];
+    memcpy(ba, a->exact_bins, sizeof(ba));
+    memcpy(bb, b->exact_bins, sizeof(bb));
+    zc_repro_acc_renorm_bins(ba);
+    zc_repro_acc_renorm_bins(bb);
+
+    for (uint32_t i = 0u; i < ZC_REPRO_EXACT_BINS; ++i) {
+        tmp.exact_bins[i] = ba[i] + bb[i];
+    }
+    zc_repro_acc_sync_words6(&tmp);
+    *dst = tmp;
+}
+
+static inline uint32_t zc_repro_get_bit_u64(const uint64_t u[ZC_REPRO_EXACT_BINS], int32_t pos) {
+    if (pos < 0) {
+        return 0u;
+    }
+    uint32_t bi = (uint32_t)(pos / (int32_t)ZC_REPRO_BIN_BITS);
+    uint32_t bo = (uint32_t)(pos % (int32_t)ZC_REPRO_BIN_BITS);
+    if (bi >= ZC_REPRO_EXACT_BINS) {
+        return 0u;
+    }
+    return (uint32_t)((u[bi] >> bo) & UINT64_C(1));
+}
+
+static inline bool zc_repro_any_below_u64(const uint64_t u[ZC_REPRO_EXACT_BINS], int32_t pos) {
+    if (pos <= 0) {
+        return false;
+    }
+    uint32_t bi = (uint32_t)(pos / (int32_t)ZC_REPRO_BIN_BITS);
+    uint32_t bo = (uint32_t)(pos % (int32_t)ZC_REPRO_BIN_BITS);
+    if (bi >= ZC_REPRO_EXACT_BINS) {
+        bi = ZC_REPRO_EXACT_BINS - 1u;
+        bo = ZC_REPRO_BIN_BITS;
+    }
+    if (bo > 0u) {
+        uint64_t mask = (bo >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bo) - UINT64_C(1));
+        if ((u[bi] & mask) != 0u) {
+            return true;
+        }
+    }
+    for (uint32_t i = 0u; i < bi; ++i) {
+        if (u[i] != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint32_t zc_repro_msb_index_u64(uint64_t v) {
+    uint32_t msb = 0u;
+    while (v > UINT64_C(1)) {
+        v >>= 1u;
+        msb += 1u;
+    }
+    return msb;
+}
+
+/* Exact IEEE-754 Round-to-Nearest-Even (RNE) finalization of `ZcReproAccF64`. */
+static inline double zc_repro_acc_finalize(const ZcReproAccF64 *acc) {
+    if (acc == NULL) {
+        return 0.0;
+    }
+    if ((acc->flags & ZC_REPRO_FLAG_NAN) != 0u ||
+        ((acc->flags & ZC_REPRO_FLAG_POS_INF) != 0u &&
+         (acc->flags & ZC_REPRO_FLAG_NEG_INF) != 0u)) {
+        return zc_repro_bits_to_f64(UINT64_C(0x7FF8000000000000)); /* canonical qNaN */
+    }
+    if ((acc->flags & ZC_REPRO_FLAG_POS_INF) != 0u) {
+        return zc_repro_bits_to_f64(UINT64_C(0x7FF0000000000000)); /* +Inf */
+    }
+    if ((acc->flags & ZC_REPRO_FLAG_NEG_INF) != 0u) {
+        return zc_repro_bits_to_f64(UINT64_C(0xFFF0000000000000)); /* -Inf */
+    }
+
+    int64_t b[ZC_REPRO_EXACT_BINS];
+    memcpy(b, acc->exact_bins, sizeof(b));
+    zc_repro_acc_renorm_bins(b);
+
+    uint64_t u[ZC_REPRO_EXACT_BINS];
+    uint64_t sign_bit = 0u;
+    const int64_t base = (int64_t)(UINT64_C(1) << ZC_REPRO_BIN_BITS);
+
+    if (b[ZC_REPRO_EXACT_BINS - 1u] < 0) {
+        sign_bit = UINT64_C(1) << 63u;
+        int64_t borrow = 0;
+        for (uint32_t i = 0u; i + 1u < ZC_REPRO_EXACT_BINS; ++i) {
+            int64_t v = -b[i] + borrow;
+            if (v < 0) {
+                v += base;
+                borrow = -1;
+            } else {
+                borrow = 0;
+            }
+            u[i] = (uint64_t)v;
+        }
+        u[ZC_REPRO_EXACT_BINS - 1u] = (uint64_t)(-b[ZC_REPRO_EXACT_BINS - 1u] + borrow);
+    } else {
+        for (uint32_t i = 0u; i < ZC_REPRO_EXACT_BINS; ++i) {
+            u[i] = (uint64_t)b[i];
+        }
+    }
+
+    int32_t hi = -1;
+    for (int32_t i = (int32_t)ZC_REPRO_EXACT_BINS - 1; i >= 0; --i) {
+        if (u[i] != 0u) {
+            hi = i;
+            break;
+        }
+    }
+    if (hi < 0) {
+        return 0.0;
+    }
+
+    uint32_t msb = zc_repro_msb_index_u64(u[hi]);
+    int32_t top_bit_pos = hi * (int32_t)ZC_REPRO_BIN_BITS + (int32_t)msb;
+    int32_t exp2 = top_bit_pos - ZC_REPRO_EXP_BIAS;
+
+    if (exp2 > 1023) {
+        return zc_repro_bits_to_f64(sign_bit | UINT64_C(0x7FF0000000000000));
+    }
+
+    if (exp2 >= -1022) {
+        uint64_t sig = 0u;
+        for (int32_t k = 0; k < 53; ++k) {
+            sig = (sig << 1u) | (uint64_t)zc_repro_get_bit_u64(u, top_bit_pos - k);
+        }
+        uint32_t guard  = zc_repro_get_bit_u64(u, top_bit_pos - 53);
+        bool     sticky = zc_repro_any_below_u64(u, top_bit_pos - 53);
+        if (guard != 0u && (sticky || ((sig & UINT64_C(1)) != 0u))) {
+            sig += UINT64_C(1);
+            if (sig == (UINT64_C(1) << 53u)) {
+                sig >>= 1u;
+                exp2 += 1;
+            }
+        }
+        if (exp2 > 1023) {
+            return zc_repro_bits_to_f64(sign_bit | UINT64_C(0x7FF0000000000000));
+        }
+        uint64_t exp_field = ((uint64_t)(uint32_t)(exp2 + 1023)) << 52u;
+        uint64_t frac_field = sig & ((UINT64_C(1) << 52u) - UINT64_C(1));
+        return zc_repro_bits_to_f64(sign_bit | exp_field | frac_field);
+    }
+
+    /* Subnormal result (exp2 < -1022): bits [57 .. 6], guard at bit 5 */
+    uint64_t sub_sig = 0u;
+    for (int32_t pos = 57; pos >= 6; --pos) {
+        sub_sig = (sub_sig << 1u) | (uint64_t)zc_repro_get_bit_u64(u, pos);
+    }
+    uint32_t guard  = zc_repro_get_bit_u64(u, 5);
+    bool     sticky = zc_repro_any_below_u64(u, 5);
+    if (guard != 0u && (sticky || ((sub_sig & UINT64_C(1)) != 0u))) {
+        sub_sig += UINT64_C(1);
+    }
+    if (sub_sig == (UINT64_C(1) << 52u)) {
+        return zc_repro_bits_to_f64(sign_bit | (UINT64_C(1) << 52u));
+    }
+    return zc_repro_bits_to_f64(sign_bit | sub_sig);
+}
+
+/* Parallel topology-independent ReproBLAS f64 reduction over arbitrary device shards. */
+typedef struct ZcGpuReproReduceCtx {
+    int64_t        base_lo;
+    int64_t        base_hi;
+    ZcGpuEvalF64Fn eval_fn;
+    void          *user_ctx;
+    int64_t        shard_lo[ZC_GPU_MAX_SHARDS];
+    int64_t        shard_hi[ZC_GPU_MAX_SHARDS];
+    ZcReproAccF64  accs[ZC_GPU_MAX_SHARDS];
+} ZcGpuReproReduceCtx;
+
+static inline void zc_gpu_repro_shard_worker(
+    int64_t s_lo,
+    int64_t s_hi,
+    uint32_t worker_id,
+    void *uctx
+) {
+    (void)worker_id;
+    ZcGpuReproReduceCtx *rctx = (ZcGpuReproReduceCtx *)uctx;
+    for (int64_t k = s_lo; k < s_hi; ++k) {
+        uint32_t sk = (uint32_t)k;
+        zc_repro_acc_init(&rctx->accs[sk]);
+        int64_t elo = rctx->shard_lo[sk];
+        int64_t ehi = rctx->shard_hi[sk];
+        for (int64_t i = elo; i < ehi; ++i) {
+            zc_repro_acc_add(&rctx->accs[sk], rctx->eval_fn(i, rctx->user_ctx));
+        }
+        zc_repro_acc_sync_words6(&rctx->accs[sk]);
+    }
+}
+
+static inline int zc_gpu_reduce_f64_repro(
+    const ZcGpuTopology *topo,
+    ZcGpuExecSpace       exec_space,
+    uint32_t             gpu_idx,
+    int64_t              lo,
+    int64_t              hi,
+    ZcGpuEvalF64Fn       eval_fn,
+    void                *ctx,
+    double              *out_res
+) {
+    if (topo == NULL || eval_fn == NULL || out_res == NULL) {
+        return -EINVAL;
+    }
+    if (hi <= lo) {
+        *out_res = 0.0;
+        return 0;
+    }
+
+    uint32_t dev_ids[ZC_GPU_MAX_DEVICES];
+    uint32_t ndev = zc_gpu_select_devices(topo, exec_space, gpu_idx, dev_ids);
+    if (ndev == 0u) {
+        return -EINVAL;
+    }
+
+    uint64_t span = zc_par_i64_to_u64(hi) - zc_par_i64_to_u64(lo);
+    uint64_t total_w = 0u;
+    for (uint32_t k = 0u; k < ndev; ++k) {
+        uint32_t w = topo->devices[dev_ids[k]].weight;
+        total_w += (w > 0u) ? (uint64_t)w : 1u;
+    }
+
+    ZcGpuReproReduceCtx rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.base_lo  = lo;
+    rctx.base_hi  = hi;
+    rctx.eval_fn  = eval_fn;
+    rctx.user_ctx = ctx;
+
+    uint64_t pref = 0u;
+    for (uint32_t k = 0u; k < ndev; ++k) {
+        uint32_t w = (topo->devices[dev_ids[k]].weight > 0u) ? topo->devices[dev_ids[k]].weight : 1u;
+        uint64_t off_lo = zc_gpu_weighted_offset(pref, span, total_w);
+        pref += (uint64_t)w;
+        uint64_t off_hi = zc_gpu_weighted_offset(pref, span, total_w);
+        rctx.shard_lo[k] = zc_par_u64_to_i64(zc_par_i64_to_u64(lo) + off_lo);
+        rctx.shard_hi[k] = zc_par_u64_to_i64(zc_par_i64_to_u64(lo) + off_hi);
+    }
+
+    if (ndev == 1u) {
+        zc_gpu_repro_shard_worker(0, 1, 0u, &rctx);
+    } else {
+        zc_par_for_range(0, (int64_t)ndev, 1, ndev, zc_gpu_repro_shard_worker, &rctx);
+    }
+
+    ZcReproAccF64 total;
+    zc_repro_acc_init(&total);
+    for (uint32_t k = 0u; k < ndev; ++k) {
+        zc_repro_acc_merge(&total, &total, &rctx.accs[k]);
+    }
+    *out_res = zc_repro_acc_finalize(&total);
+    return 0;
+}
+
+/* =========================================================================
+ * 8. ZcSimDst Backend #0: Deterministic Replay & Virtual-Clock Hook
+ * ========================================================================= */
+
+typedef struct ZcGpuSimDstHook {
+    uint64_t seed;
+    uint64_t prng_state;
+    uint64_t virtual_clock_ns;
+    uint64_t step_count;
+    uint64_t trace_digest;
+    bool     replay_mode;
+} ZcGpuSimDstHook;
+
+static inline uint64_t zc_gpu_sim_dst_mix64(uint64_t x) {
+    x ^= x >> 30u;
+    x *= UINT64_C(0xBF58476D1CE4E5B9);
+    x ^= x >> 27u;
+    x *= UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31u);
+}
+
+static inline void zc_gpu_sim_dst_init(ZcGpuSimDstHook *hook, uint64_t seed, bool replay_mode) {
+    if (hook == NULL) {
+        return;
+    }
+    hook->seed             = seed;
+    hook->prng_state       = zc_gpu_sim_dst_mix64(seed ^ UINT64_C(0x514D445354303030));
+    hook->virtual_clock_ns = 0u;
+    hook->step_count       = 0u;
+    hook->trace_digest     = UINT64_C(0xCBF29CE484222325);
+    hook->replay_mode      = replay_mode;
+}
+
+static inline uint64_t zc_gpu_sim_dst_record(
+    ZcGpuSimDstHook *hook,
+    uint64_t         event_tag,
+    uint64_t         payload_bits,
+    uint64_t         dt_ns
+) {
+    if (hook == NULL) {
+        return 0u;
+    }
+    hook->virtual_clock_ns += dt_ns;
+    hook->step_count       += 1u;
+    hook->prng_state        = zc_gpu_sim_dst_mix64(hook->prng_state + UINT64_C(0x9E3779B97F4A7C15));
+    uint64_t h = hook->trace_digest;
+    h ^= event_tag;
+    h *= UINT64_C(0x100000001B3);
+    h ^= payload_bits;
+    h *= UINT64_C(0x100000001B3);
+    h ^= hook->virtual_clock_ns;
+    h *= UINT64_C(0x100000001B3);
+    hook->trace_digest = h;
+    return h;
+}
+
+/* Initialize a ZcSimDst Backend #0 deterministic topology (0 OS nondeterminism). */
+static inline int zc_gpu_topology_init_sim_dst(
+    ZcGpuTopology  *topo,
+    uint32_t        num_gpus,
+    const uint32_t *gpu_weights,
+    uint32_t        cpu_weight
+) {
+    int rc = zc_gpu_topology_init_simulated(
+        topo, num_gpus, gpu_weights, cpu_weight, ZC_GPU_MEM_UMA_COHERENT);
+    if (rc != 0) {
+        return rc;
+    }
+    for (uint32_t i = 0u; i < topo->device_count; ++i) {
+        topo->devices[i].backend = ZC_GPU_BACKEND_SIM_DST;
+        if (!topo->devices[i].is_cpu) {
+            zc_gpu_copy_name(topo->devices[i].name, "ZcSimDst Backend #0 Virtual GPU");
+        } else {
+            zc_gpu_copy_name(topo->devices[i].name, "ZcSimDst Backend #0 Deterministic CPU");
+        }
+    }
+    return 0;
+}
+
+/* Deterministic Backend #0 replay dispatch: executes shards in canonical deterministic order. */
+static inline int zc_gpu_sim_dst_dispatch_for(
+    const ZcGpuTopology *topo,
+    ZcGpuSimDstHook     *hook,
+    ZcGpuExecSpace       exec_space,
+    uint32_t             gpu_idx,
+    int64_t              lo,
+    int64_t              hi,
+    int64_t              halo,
+    ZcGpuRangeKernelFn   kernel_fn,
+    void                *ctx
+) {
+    if (topo == NULL || hook == NULL || kernel_fn == NULL) {
+        return -EINVAL;
+    }
+    if (hi <= lo) {
+        return 0;
+    }
+    ZcGpuShardPlan plan;
+    int rc = zc_gpu_plan_shards_1d(topo, exec_space, gpu_idx,
+                                   lo, hi, halo, lo - halo, hi + halo, 1u, &plan);
+    if (rc != 0) {
+        return rc;
+    }
+    for (uint32_t k = 0u; k < plan.shard_count; ++k) {
+        const ZcGpuShardRange *s = &plan.shards[k];
+        if (s->lo < s->hi) {
+            kernel_fn(s->lo, s->hi, s->device_id, ctx);
+            uint64_t span = (uint64_t)(s->hi - s->lo);
+            (void)zc_gpu_sim_dst_record(hook, (uint64_t)s->device_id, span, span * 10u);
+        }
     }
     return 0;
 }

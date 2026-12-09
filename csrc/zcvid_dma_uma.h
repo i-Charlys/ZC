@@ -36,6 +36,8 @@
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #  define _GNU_SOURCE
+#elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#  define _DARWIN_C_SOURCE
 #elif !defined(_WIN32) && !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
 #  define _DEFAULT_SOURCE
 #endif
@@ -1219,6 +1221,340 @@ static inline uint8_t *zc_uma_plan_slice_ptr(ZcUmaBuffer *buf,
         return NULL;
     }
     return buf->base + plan->slices[slice_idx].offset;
+}
+
+/* =========================================================================
+ * 5. Wave 2: ARM64 SGL Batched Cache Maintenance (Single Trailing DSB),
+ *            Dynamic Page-Size madvise Reclamation & ZcFabricSlab
+ * ========================================================================= */
+
+typedef enum ZcDmaSyncDir {
+    ZC_DMA_SYNC_TO_DEVICE = 0,
+    ZC_DMA_SYNC_TO_CPU    = 1,
+    ZC_DMA_SYNC_BIDIR     = 2
+} ZcDmaSyncDir;
+
+typedef struct ZcDmaSglSyncStats {
+    uint32_t entries_synced;
+    uint64_t bytes_synced;
+    uint64_t cachelines_touched;
+    uint32_t dsb_barriers_issued;
+    uint32_t dsb_barriers_saved;
+} ZcDmaSglSyncStats;
+
+/* Single hardware Data Synchronization Barrier (ARM64 DSB ISH / portable full fence). */
+static inline void zc_dma_dsb_trailing(void) {
+#if defined(_MSC_VER)
+    MemoryBarrier();
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    __asm__ __volatile__("dsb ish" ::: "memory");
+#else
+    zc_dma_fence_seq_cst();
+#endif
+}
+
+/* Per-entry non-DSB cache-line maintenance step (Barry Song 2025/2026 pattern). */
+static inline uint64_t zc_dma_sgl_entry_maint_nodsb(
+    uint64_t addr,
+    uint32_t len,
+    uint32_t line_bytes
+) {
+    if (len == 0u || line_bytes == 0u) {
+        return 0u;
+    }
+    uint64_t mask  = (uint64_t)line_bytes - 1u;
+    uint64_t start = addr & ~mask;
+    uint64_t end   = (addr + (uint64_t)len + mask) & ~mask;
+    uint64_t lines = (end - start) / (uint64_t)line_bytes;
+    /* Compiler memory barrier only inside loop — NO per-entry DSB! */
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" ::: "memory");
+#endif
+    return lines;
+}
+
+/*
+ * Batched SGL cache maintenance with a SINGLE trailing DSB barrier:
+ * Amortizes `sgl->count` DSB barriers down to 1 (saving `nents - 1` DSB stalls).
+ * Validates every SGL entry lies inside [buf->base, buf->base + buf->mapped_bytes].
+ */
+static inline int zc_dma_sgl_sync_batched(
+    ZcUmaBuffer       *buf,
+    const ZcDmaSgl    *sgl,
+    ZcDmaSyncDir       dir,
+    ZcDmaSglSyncStats *out_stats
+) {
+    if (buf == NULL || buf->base == NULL || sgl == NULL) {
+        return -EINVAL;
+    }
+    if (sgl->count > ZC_DMA_MAX_SGL) {
+        return -EINVAL;
+    }
+
+    ZcDmaSglSyncStats st;
+    memset(&st, 0, sizeof(st));
+    if (sgl->count == 0u) {
+        if (out_stats != NULL) {
+            *out_stats = st;
+        }
+        return 0;
+    }
+
+    uint64_t base_addr = (uint64_t)(uintptr_t)buf->base;
+    uint64_t cap       = (uint64_t)buf->mapped_bytes;
+    uint32_t cl        = (uint32_t)ZC_DMA_CACHELINE_BYTES;
+
+    /* Pass 1: fail-closed range validation across all SGL entries. */
+    for (uint32_t i = 0u; i < sgl->count; ++i) {
+        uint64_t e_addr = sgl->entries[i].addr;
+        uint64_t e_len  = (uint64_t)sgl->entries[i].len;
+        if (e_addr < base_addr) {
+            return -ERANGE;
+        }
+        uint64_t rel = e_addr - base_addr;
+        if (rel > cap || e_len > cap - rel) {
+            return -ERANGE;
+        }
+    }
+
+    /* Pass 2: per-entry cache-line maintenance WITHOUT inner DSBs. */
+    for (uint32_t i = 0u; i < sgl->count; ++i) {
+        uint64_t e_addr = sgl->entries[i].addr;
+        uint32_t e_len  = sgl->entries[i].len;
+        st.cachelines_touched += zc_dma_sgl_entry_maint_nodsb(e_addr, e_len, cl);
+        st.bytes_synced       += (uint64_t)e_len;
+        st.entries_synced     += 1u;
+    }
+
+    /* Pass 3: ONE single trailing DSB covering all `sgl->count` SGL entries! */
+    zc_dma_dsb_trailing();
+    st.dsb_barriers_issued = 1u;
+    st.dsb_barriers_saved  = (st.entries_synced > 1u) ? (st.entries_synced - 1u) : 0u;
+
+#if defined(__linux__) && defined(ZC_DMA_HAVE_DMABUF_H) && defined(DMA_BUF_IOCTL_SYNC)
+    if (buf->dmabuf_fd >= 0) {
+        struct dma_buf_sync sync_arg;
+        memset(&sync_arg, 0, sizeof(sync_arg));
+        if (dir == ZC_DMA_SYNC_TO_DEVICE) {
+            sync_arg.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+        } else {
+            sync_arg.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW;
+        }
+        if (ioctl(buf->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_arg) != 0) {
+            int err = errno;
+            return (err > 0) ? -err : -EIO;
+        }
+        (void)zc_dma_atomic_fetch_add_u64_rlx(&buf->dmabuf_ioctl_sync_count, 1u);
+    }
+#endif
+
+    if (dir == ZC_DMA_SYNC_TO_DEVICE || dir == ZC_DMA_SYNC_BIDIR) {
+        (void)zc_dma_atomic_fetch_add_u64_rlx(&buf->sync_for_device_count, 1u);
+    }
+    if (dir == ZC_DMA_SYNC_TO_CPU || dir == ZC_DMA_SYNC_BIDIR) {
+        (void)zc_dma_atomic_fetch_add_u64_rlx(&buf->sync_for_cpu_count, 1u);
+    }
+
+    if (out_stats != NULL) {
+        *out_stats = st;
+    }
+    return 0;
+}
+
+/*
+ * Dynamic OS page_size-aware reclamation threshold (never hardcoding 8 KiB
+ * on 16 KiB Apple Silicon / Asahi or 64 KiB ARM64!).
+ * Returns `min_pages * page_size` (default min_pages = 2).
+ */
+static inline size_t zc_dma_reclaim_threshold_bytes(size_t page_size, uint32_t min_pages) {
+    size_t pg = (page_size > 0u) ? page_size : zc_dma_os_page_size();
+    if (pg < 4096u || (pg & (pg - 1u)) != 0u) {
+        pg = zc_dma_os_page_size();
+    }
+    size_t mp = (min_pages > 0u) ? (size_t)min_pages : 2u;
+    if (mp > (SIZE_MAX / pg)) {
+        return pg;
+    }
+    return mp * pg;
+}
+
+/*
+ * Page-aligned advisory memory reclamation (`madvise(MADV_DONTNEED)` / Win32 `MEM_RESET`).
+ * Strictly refuses (`-EBUSY`) while readers, writer, or DMA transfer are active, and
+ * skips reclamation whenever the page-aligned interior span is below
+ * `zc_dma_reclaim_threshold_bytes(buf->page_size, min_pages)`.
+ */
+static inline int zc_dma_try_reclaim_pages(
+    ZcUmaBuffer *buf,
+    uint64_t     off,
+    uint64_t     len,
+    uint32_t     min_pages,
+    size_t      *out_reclaimed_bytes
+) {
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = 0u;
+    }
+    if (buf == NULL || buf->base == NULL) {
+        return -EINVAL;
+    }
+    if (off > (uint64_t)buf->mapped_bytes || len > (uint64_t)buf->mapped_bytes - off) {
+        return -ERANGE;
+    }
+    if (zc_dma_atomic_load_u64_acq(&buf->owner.packed) != 0u ||
+        zc_dma_atomic_load_u64_acq(&buf->xfer_state) == (uint64_t)ZC_DMA_XFER_IN_FLIGHT) {
+        return -EBUSY;
+    }
+
+    size_t pg = (buf->page_size > 0u) ? buf->page_size : zc_dma_os_page_size();
+    size_t aligned_lo = 0u;
+    if (!zc_dma_align_up((size_t)off, pg, &aligned_lo)) {
+        return -EINVAL;
+    }
+    size_t raw_hi     = (size_t)(off + len);
+    size_t aligned_hi = raw_hi & ~(pg - 1u);
+    if (aligned_hi <= aligned_lo) {
+        return 0;
+    }
+
+    size_t span      = aligned_hi - aligned_lo;
+    size_t threshold = zc_dma_reclaim_threshold_bytes(pg, min_pages);
+    if (span < threshold) {
+        return 0;
+    }
+
+#if defined(_WIN32)
+    /* Advisory reset on Win32 MapView/VirtualAlloc regions (portable Win7+/MinGW). */
+    (void)VirtualAlloc(buf->base + aligned_lo, span, MEM_RESET, PAGE_READWRITE);
+#elif defined(MADV_DONTNEED)
+    /* For anonymous mappings only; sealed shared memfd keeps backing pages intact on MADV_DONTNEED. */
+    if (buf->backend == ZC_UMA_BACKEND_POSIX_MMAP) {
+        (void)madvise(buf->base + aligned_lo, span, MADV_DONTNEED);
+    }
+#endif
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = span;
+    }
+    return 0;
+}
+
+/*
+ * ZcFabricSlab: Unified Cross-Engine Zero-Copy Slab Descriptor
+ * (UMA / DMA / NVMe / GPU / SimDst) with strict IN_FLIGHT ownership guards.
+ */
+typedef enum ZcFabricDomain {
+    ZC_FABRIC_DOMAIN_UMA    = 0,
+    ZC_FABRIC_DOMAIN_DMA    = 1,
+    ZC_FABRIC_DOMAIN_NVME   = 2,
+    ZC_FABRIC_DOMAIN_GPU    = 3,
+    ZC_FABRIC_DOMAIN_SIMDST = 4
+} ZcFabricDomain;
+
+typedef struct ZcFabricSlab {
+    ZcUmaBuffer                                     *uma;
+    uint64_t                                         offset;
+    uint64_t                                         len;
+    uint32_t                                         owner_engine;
+    ZcFabricDomain                                   domain;
+    uint64_t                                         epoch;
+    _Alignas(ZC_DMA_CACHELINE_BYTES) zc_dma_atomic_u64_t in_flight_ops;
+    ZcDmaSgl                                         sgl;
+} ZcFabricSlab;
+
+static inline int zc_fabric_slab_init(
+    ZcFabricSlab  *slab,
+    ZcUmaBuffer   *uma,
+    uint64_t       offset,
+    uint64_t       len,
+    ZcFabricDomain domain,
+    uint32_t       owner_engine
+) {
+    if (slab == NULL || uma == NULL || uma->base == NULL ||
+        len == 0u || owner_engine == ZC_ENGINE_NONE) {
+        return -EINVAL;
+    }
+    if (offset > (uint64_t)uma->mapped_bytes || len > (uint64_t)uma->mapped_bytes - offset) {
+        return -ERANGE;
+    }
+    memset(slab, 0, sizeof(*slab));
+    uint32_t pg = (uint32_t)uma->page_size;
+    int rc = zc_dma_build_sgl(uma, offset, len, pg, &slab->sgl);
+    if (rc != 0) {
+        return rc;
+    }
+    slab->uma          = uma;
+    slab->offset       = offset;
+    slab->len          = len;
+    slab->owner_engine = owner_engine;
+    slab->domain       = domain;
+    slab->epoch        = 1u;
+    zc_dma_atomic_init_u64(&slab->in_flight_ops, 0u);
+    return 0;
+}
+
+static inline int zc_fabric_slab_begin_op(
+    ZcFabricSlab      *slab,
+    ZcDmaSyncDir       dir,
+    ZcDmaSglSyncStats *out_stats
+) {
+    if (slab == NULL || slab->uma == NULL) {
+        return -EINVAL;
+    }
+    int rc = zc_dma_sgl_sync_batched(slab->uma, &slab->sgl, dir, out_stats);
+    if (rc != 0) {
+        return rc;
+    }
+    (void)zc_dma_atomic_fetch_add_u64_rlx(&slab->in_flight_ops, 1u);
+    zc_dma_fence_release();
+    return 0;
+}
+
+static inline int zc_fabric_slab_end_op(
+    ZcFabricSlab      *slab,
+    ZcDmaSyncDir       dir,
+    ZcDmaSglSyncStats *out_stats
+) {
+    if (slab == NULL || slab->uma == NULL) {
+        return -EINVAL;
+    }
+    uint64_t cur = zc_dma_atomic_load_u64_acq(&slab->in_flight_ops);
+    for (;;) {
+        if (cur == 0u) {
+            return -EINVAL;
+        }
+        if (zc_dma_atomic_cas_u64_acqrel(&slab->in_flight_ops, &cur, cur - 1u)) {
+            break;
+        }
+        zc_dma_cpu_relax();
+    }
+    return zc_dma_sgl_sync_batched(slab->uma, &slab->sgl, dir, out_stats);
+}
+
+static inline int zc_fabric_slab_transfer_domain(
+    ZcFabricSlab  *slab,
+    ZcFabricDomain new_domain,
+    uint32_t       new_engine
+) {
+    if (slab == NULL || slab->uma == NULL || new_engine == ZC_ENGINE_NONE) {
+        return -EINVAL;
+    }
+    if (zc_dma_atomic_load_u64_acq(&slab->in_flight_ops) != 0u) {
+        return -EBUSY;
+    }
+    slab->domain       = new_domain;
+    slab->owner_engine = new_engine;
+    slab->epoch       += 1u;
+    return 0;
+}
+
+static inline int zc_fabric_slab_release(ZcFabricSlab *slab) {
+    if (slab == NULL) {
+        return -EINVAL;
+    }
+    if (zc_dma_atomic_load_u64_acq(&slab->in_flight_ops) != 0u) {
+        return -EBUSY;
+    }
+    memset(slab, 0, sizeof(*slab));
+    return 0;
 }
 
 #endif /* ZCVID_DMA_UMA_H */

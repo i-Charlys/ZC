@@ -609,6 +609,212 @@ static void run_16way_fork_equivalence(uint32_t use_moe, uint32_t prompt_len) {
 }
 
 /* ============================================================================
+ * Test 6: Wave 2 — Dge Delayed Page-Aligned KV Eviction, Pre-lm_head Sparse
+ *         Grammar-Masked Projection & Roofline M_cross Speculative Guard
+ * ============================================================================ */
+
+static void test_wave2_dge_delayed_eviction(void) {
+    const uint32_t kv_dim = 16u;
+    const uint32_t max_pages = 24u;
+    static _Alignas(64) uint8_t dge_backing[65536u];
+    assert(zc_kv_pool_required_bytes(max_pages, kv_dim) <= sizeof(dge_backing));
+
+    ZcKvPool pool;
+    assert(zc_kv_pool_init(&pool, max_pages, kv_dim, dge_backing, sizeof(dge_backing)) == ZC_AI_OK);
+
+    ZcKvSeq main_seq, sib_seq;
+    zc_kv_seq_init(&main_seq);
+    zc_kv_seq_init(&sib_seq);
+
+    /* Append 96 tokens (6 full pages: 0..5), fork sibling so pages 0..5 have refcnt == 2 */
+    float k[16], v[16];
+    for (uint32_t t = 0u; t < 96u; ++t) {
+        for (uint32_t d = 0u; d < kv_dim; ++d) {
+            k[d] = (float)(t * 10u + d);
+            v[d] = -(float)(t * 10u + d);
+        }
+        assert(zc_kv_append(&pool, &main_seq, k, v) == ZC_AI_OK);
+    }
+    assert(zc_kv_fork(&pool, &main_seq, &sib_seq) == ZC_AI_OK);
+
+    /* Append 69 more private tokens to main_seq -> 165 tokens total (10 full pages + 5 tail tokens = 11 pages) */
+    for (uint32_t t = 96u; t < 165u; ++t) {
+        for (uint32_t d = 0u; d < kv_dim; ++d) {
+            k[d] = (float)(t * 10u + d);
+            v[d] = -(float)(t * 10u + d);
+        }
+        assert(zc_kv_append(&pool, &main_seq, k, v) == ZC_AI_OK);
+    }
+    assert(main_seq.token_len == 165u && main_seq.num_pages == 11u);
+    assert(zc_kv_pool_used_pages(&pool) == 11u);
+
+    /* Assign page importances: pages 1,2,3,6,7,8 have lowest importance (3 shared + 3 private) */
+    float imp[11] = {
+        10.0f, /* page 0: sink (protected) */
+        0.10f, /* page 1: shared, evict */
+        0.20f, /* page 2: shared, evict */
+        0.30f, /* page 3: shared, evict */
+        5.00f, /* page 4: shared, keep */
+        6.00f, /* page 5: shared, keep */
+        0.15f, /* page 6: private, evict -> physical page reclaimed! */
+        0.25f, /* page 7: private, evict -> physical page reclaimed! */
+        0.35f, /* page 8: private, evict -> physical page reclaimed! */
+        9.00f, /* page 9: recent (protected) */
+        9.50f  /* page 10: partial tail page (protected) */
+    };
+
+    uint32_t evicted = 99u, reclaimed = 99u;
+    /* Rule 1: decode_step < 2 MUST defer eviction completely! */
+    assert(zc_kv_dge_evict_pages(&pool, &main_seq, 0u, imp, 1u, 2u, 5u, &evicted, &reclaimed) == ZC_AI_OK);
+    assert(evicted == 0u && reclaimed == 0u && main_seq.num_pages == 11u && main_seq.token_len == 165u);
+    assert(zc_kv_dge_evict_pages(&pool, &main_seq, 1u, imp, 1u, 2u, 5u, &evicted, &reclaimed) == ZC_AI_OK);
+    assert(evicted == 0u && reclaimed == 0u && main_seq.num_pages == 11u && main_seq.token_len == 165u);
+
+    /* Rule 2: decode_step == 2 evicts 6 whole pages (pages 1,2,3,6,7,8), reclaiming 3 private physical pages! */
+    assert(zc_kv_dge_evict_pages(&pool, &main_seq, 2u, imp, 1u, 2u, 5u, &evicted, &reclaimed) == ZC_AI_OK);
+    assert(evicted == 6u);
+    assert(reclaimed == 3u);
+    assert(main_seq.num_pages == 5u);
+    assert(main_seq.token_len == 165u - (6u * ZC_KV_PAGE_TOKENS)); /* 69 tokens, 0 fragmentation! */
+    assert((main_seq.token_len % ZC_KV_PAGE_TOKENS) == 5u);
+    assert(zc_kv_pool_used_pages(&pool) == 8u); /* 11 - 3 reclaimed private pages */
+
+    /* Surviving pages in main_seq are original pages {0, 4, 5, 9, 10} -> verify exact content! */
+    assert(zc_kv_get_k(&pool, &main_seq, 0u)[0]  == 0.0f);     /* orig tok 0 (page 0) */
+    assert(zc_kv_get_k(&pool, &main_seq, 16u)[0] == 640.0f);   /* orig tok 64 (page 4) */
+    assert(zc_kv_get_k(&pool, &main_seq, 32u)[0] == 800.0f);   /* orig tok 80 (page 5) */
+    assert(zc_kv_get_k(&pool, &main_seq, 48u)[0] == 1440.0f);  /* orig tok 144 (page 9) */
+    assert(zc_kv_get_k(&pool, &main_seq, 68u)[0] == 1640.0f);  /* orig tok 164 (tail page 10) */
+
+    /* Sibling sequence's shared pages 0..5 MUST remain 100% untouched! */
+    for (uint32_t t = 0u; t < 96u; ++t) {
+        assert(zc_kv_get_k(&pool, &sib_seq, t)[0] == (float)(t * 10u));
+    }
+
+    /* Release both -> exact 0-leak physical page conservation! */
+    assert(zc_kv_release(&pool, &main_seq) == ZC_AI_OK);
+    assert(zc_kv_release(&pool, &sib_seq) == ZC_AI_OK);
+    assert(zc_kv_pool_used_pages(&pool) == 0u);
+
+    printf("[PASS] Test 6a: Dge delayed page-aligned KV eviction (k<2 deferred, k>=2 evicted=6 whole pages, reclaimed=3 phys, 0 leaks)\n");
+}
+
+static void test_wave2_pre_lm_head_and_roofline(void) {
+    /* Part 1: Pre-lm_head sparse grammar-masked projection (V=8192, dim=512, 500 legal tokens) */
+    const uint32_t vocab_size = 8192u;
+    const uint32_t dim        = 512u;
+    static float    hidden[512u];
+    static float    logits_sparse[8192u];
+    static float    logits_dense[8192u];
+    static uint64_t legal_mask[8192u / 64u];
+    uint64_t rng = 0x50A25E1234567890ULL;
+
+    /* Reuse g_gemv_fp32 (2048*2048 == 8192*512 floats) -> 0 extra static RAM! */
+    for (size_t i = 0u; i < (size_t)vocab_size * dim; ++i) {
+        g_gemv_fp32[i] = zc_test_rand_gauss(&rng, 0.25f);
+    }
+    for (uint32_t d = 0u; d < dim; ++d) {
+        hidden[d] = zc_test_rand_gauss(&rng, 0.8f);
+    }
+    memset(legal_mask, 0, sizeof(legal_mask));
+    /* Mark exactly 500 deterministic legal tokens scattered across [0, 8192) */
+    uint32_t set_cnt = 0u;
+    for (uint32_t k = 0u; set_cnt < 500u; ++k) {
+        uint32_t tok = (k * 163u + 17u) % vocab_size;
+        if (((legal_mask[tok >> 6u] >> (tok & 63u)) & 1ULL) == 0ULL) {
+            legal_mask[tok >> 6u] |= (1ULL << (tok & 63u));
+            set_cnt += 1u;
+        }
+    }
+
+    ZcAiSparseLmHeadStats stats;
+    assert(zc_ai_lm_head_sparse_masked(g_gemv_fp32, hidden, legal_mask, vocab_size, dim, logits_sparse, &stats) == ZC_AI_OK);
+    assert(stats.vocab_size == vocab_size);
+    assert(stats.legal_tokens == 500u);
+    assert(stats.dense_dram_bytes == (size_t)vocab_size * dim * sizeof(float));
+    assert(stats.sparse_dram_bytes == (size_t)500u * dim * sizeof(float));
+    assert(stats.bytes_saved == (size_t)(vocab_size - 500u) * dim * sizeof(float));
+
+    /* Dense baseline + post-masking to -inf */
+    const float neg_inf = zc_ai_bits_to_f32(0xFF800000u);
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        logits_dense[v] = zc_ai_dot_f32(g_gemv_fp32 + ((size_t)v * dim), hidden, dim);
+        if (((legal_mask[v >> 6u] >> (v & 63u)) & 1ULL) == 0ULL) {
+            logits_dense[v] = neg_inf;
+        }
+    }
+
+    /* 100% BIT-EXACT match on ALL 8,192 logits AND identical argmax! */
+    assert(memcmp(logits_sparse, logits_dense, sizeof(logits_sparse)) == 0);
+    uint32_t tok_sparse = zc_ai_argmax(logits_sparse, vocab_size);
+    uint32_t tok_dense  = zc_ai_argmax(logits_dense, vocab_size);
+    assert(tok_sparse == tok_dense);
+    assert(((legal_mask[tok_sparse >> 6u] >> (tok_sparse & 63u)) & 1ULL) == 1ULL);
+
+    /* Non-multiple-of-64 vocab clipping check (V=131, bits >= 131 set in mask must be ignored!) */
+    {
+        uint64_t odd_mask[3] = { 0x0000000000000005ULL, 0ULL, ~0ULL };
+        float odd_logits[131];
+        ZcAiSparseLmHeadStats odd_stats;
+        assert(zc_ai_lm_head_sparse_masked(g_gemv_fp32, hidden, odd_mask, 131u, dim, odd_logits, &odd_stats) == ZC_AI_OK);
+        /* Word 0 has 2 bits (0, 2); word 2 has only 3 valid bits (128, 129, 130) -> 5 legal tokens total */
+        assert(odd_stats.legal_tokens == 5u);
+    }
+
+    /* Measure sparse vs dense pre-lm_head latency */
+    const uint32_t iters = 20u;
+    volatile float lm_sink = 0.0f;
+    uint64_t t0 = zc_test_now_ns();
+    for (uint32_t it = 0u; it < iters; ++it) {
+        (void)zc_ai_lm_head_sparse_masked(g_gemv_fp32, hidden, legal_mask, vocab_size, dim, logits_sparse, NULL);
+        lm_sink += logits_sparse[tok_sparse];
+    }
+    uint64_t dt_sparse = zc_test_now_ns() - t0;
+
+    t0 = zc_test_now_ns();
+    for (uint32_t it = 0u; it < iters; ++it) {
+        zc_ai_fp32_gemv(g_gemv_fp32, hidden, logits_dense, vocab_size, dim);
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            if (((legal_mask[v >> 6u] >> (v & 63u)) & 1ULL) == 0ULL) {
+                logits_dense[v] = neg_inf;
+            }
+        }
+        lm_sink += logits_dense[tok_dense];
+    }
+    uint64_t dt_dense = zc_test_now_ns() - t0;
+    (void)lm_sink;
+
+    double us_sparse = (double)dt_sparse / (double)iters / 1000.0;
+    double us_dense  = (double)dt_dense  / (double)iters / 1000.0;
+    double dram_ratio = (double)stats.dense_dram_bytes / (double)stats.sparse_dram_bytes;
+    double speedup = us_dense / (us_sparse > 1e-6 ? us_sparse : 1e-6);
+
+    printf("[PASS] Test 6b: Pre-lm_head sparse grammar mask (500/8192 legal, bit-exact argmax=%u, %.1fx less DRAM)\n",
+           tok_sparse, dram_ratio);
+    printf("BENCH_W2|Pre-lm_head Sparse Mask|%.1f us vs %.1f us dense|%.2fx speedup|%.1fx less DRAM (%zu KB saved)\n",
+           us_sparse, us_dense, speedup, dram_ratio, stats.bytes_saved / 1024u);
+
+    /* Part 2: Roofline M_cross = floor(I_ridge * bpw / 16) exact integer speculative guard */
+    assert(zc_ai_roofline_m_cross_int(295u, 16u) == 295u);
+    assert(zc_ai_roofline_m_cross_int(8u, 4u) == 2u);
+    assert(zc_ai_roofline_m_cross_int(8u, 2u) == 1u);
+    /* Monotonicity */
+    assert(zc_ai_roofline_m_cross_int(16u, 4u) <= zc_ai_roofline_m_cross_int(32u, 4u));
+    assert(zc_ai_roofline_m_cross_int(32u, 2u) <= zc_ai_roofline_m_cross_int(32u, 4u));
+    /* Low-ridge CPU/UMA disables wide speculative trees */
+    assert(zc_ai_roofline_max_draft_tokens(8u, 1600u, 1u, 1u, 16u) == 0u);  /* BitNet on CPU/UMA -> disabled */
+    assert(zc_ai_roofline_max_draft_tokens(8u, 4000u, 1u, 1u, 16u) == 1u);  /* u4 on CPU/UMA -> max 1 draft */
+    /* MoE bandwidth dilution tightens/disables draft tree */
+    assert(zc_ai_roofline_max_draft_tokens(48u, 4000u, 1u, 1u, 16u) == 11u); /* Dense -> 11 drafts */
+    assert(zc_ai_roofline_max_draft_tokens(48u, 4000u, 8u, 2u, 16u) == 2u);  /* MoE 2/8 -> 2 drafts */
+    assert(zc_ai_roofline_max_draft_tokens(48u, 4000u, 64u, 2u, 16u) == 0u); /* MoE 2/64 -> disabled */
+    /* High-ridge H100 GPU allows wide speculative trees up to cap */
+    assert(zc_ai_roofline_max_draft_tokens(295u, 16000u, 1u, 1u, 32u) == 32u);
+
+    printf("[PASS] Test 6c: Roofline M_cross exact integer speculative guard (CPU/UMA/MoE/GPU policies verified)\n");
+}
+
+/* ============================================================================
  * Real Honest ARM64 / Native Benchmarks (`--bench`)
  * ============================================================================ */
 
@@ -946,6 +1152,8 @@ int main(int argc, char **argv) {
     test_kv_cow_fork_isolation_and_conservation();
     run_16way_fork_equivalence(0u, 64u);   /* Exact page-boundary prompt, Dense SwiGLU */
     run_16way_fork_equivalence(1u, 53u);   /* Partial tail-page prompt (triggers CoW!), MoE Top-2 */
+    test_wave2_dge_delayed_eviction();
+    test_wave2_pre_lm_head_and_roofline();
 
     if (do_bench) {
         run_benchmarks();

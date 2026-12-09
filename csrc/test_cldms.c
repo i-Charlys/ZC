@@ -826,10 +826,80 @@ static void run_benchmarks(void) {
     }
 }
 
+/* ============================================================================
+ * TEST 4 (Wave 2) — Signed Plantard Modular Multiplication & NTT Butterfly
+ * ============================================================================ */
+
+static int32_t mod_canon_i32(int32_t x, int32_t q) {
+    int32_t r = x % q;
+    return (r < 0) ? (r + q) : r;
+}
+
+static void test_pillar_d_signed_plantard(void) {
+    ZcPlantard16Ctx pctx;
+    int rc = zc_plantard16_init(&pctx, ZC_CLDMS_KYBER_Q);
+    assert(rc == ZC_CLDMS_OK);
+    assert((uint32_t)pctx.q * pctx.q_inv32 == 1u);
+
+    /* Reject invalid moduli */
+    assert(zc_plantard16_init(&pctx, 2u) == ZC_CLDMS_ERR_ARG);
+    assert(zc_plantard16_init(&pctx, 3328u) == ZC_CLDMS_ERR_ARG);
+    assert(zc_plantard16_init(&pctx, 20000u) == ZC_CLDMS_ERR_ARG);
+
+    /* Exhaustive verification over representative full signed int16_t range x Kyber twiddles */
+    {
+        static const int16_t test_bs[10] = {
+            0, 1, -1, 17, -17, 1664, -1664, 1729, -1729, 3328
+        };
+        size_t bi;
+        int32_t a;
+        int32_t q = (int32_t)pctx.q;
+        int32_t half_q = (q + 1) / 2;
+        for (bi = 0u; bi < 10u; ++bi) {
+            int16_t b = test_bs[bi];
+            uint32_t bp = zc_plantard16_precompute_factor(&pctx, b);
+            for (a = -32768; a <= 32767; a += 7) {
+                int16_t r = zc_plantard_mul_i16(&pctx, (int16_t)a, bp);
+                assert((int32_t)r >= -half_q && (int32_t)r <= half_q);
+                assert(mod_canon_i32((int32_t)r, q) ==
+                       mod_canon_i32(a * (int32_t)b, q));
+            }
+        }
+    }
+
+    /* NTT + INTT butterfly round-trip: INTT(NTT(u, v, w), w^{-1}) == (2*u, 2*v) mod q */
+    {
+        int32_t q = (int32_t)pctx.q;
+        int16_t w = 17;         /* primitive root in Kyber Z_3329 */
+        /* 17 * 1175 = 19975 = 6 * 3329 + 1 => w^{-1} = 1175 mod 3329 */
+        int16_t w_inv = 1175;
+        uint32_t w_p     = zc_plantard16_precompute_factor(&pctx, w);
+        uint32_t w_inv_p = zc_plantard16_precompute_factor(&pctx, w_inv);
+        int32_t k;
+        for (k = -1664; k <= 1664; k += 37) {
+            int16_t u0 = (int16_t)k;
+            int16_t v0 = (int16_t)((k * 13) % 1600);
+            int16_t u  = u0;
+            int16_t v  = v0;
+            zc_plantard_ntt_butterfly(&pctx, &u, &v, w_p);
+            assert(mod_canon_i32((int32_t)u, q) ==
+                   mod_canon_i32((int32_t)u0 + (int32_t)v0 * (int32_t)w, q));
+            assert(mod_canon_i32((int32_t)v, q) ==
+                   mod_canon_i32((int32_t)u0 - (int32_t)v0 * (int32_t)w, q));
+            zc_plantard_intt_butterfly(&pctx, &u, &v, w_inv_p);
+            assert(mod_canon_i32((int32_t)u, q) == mod_canon_i32(2 * (int32_t)u0, q));
+            assert(mod_canon_i32((int32_t)v, q) == mod_canon_i32(2 * (int32_t)v0, q));
+        }
+    }
+
+    printf("[PASS] Pillar D: Signed Plantard 16-bit (q=3329, 0 64-bit muls) + NTT/INTT butterfly exact\n");
+}
+
 int main(void) {
     test_pillar_a_tropical_dbsp();
     test_pillar_b_adelic_arithmetic();
     test_pillar_c_polymac_and_folding();
+    test_pillar_d_signed_plantard();
     run_benchmarks();
     printf("[ALL PASS] test_cldms.c completed (sink=0x%016" PRIx64 ")\n", (uint64_t)g_bench_sink);
     return 0;

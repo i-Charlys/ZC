@@ -1124,6 +1124,405 @@ static void run_benchmarks(void) {
     );
 }
 
+/* ============================================================================
+ * Wave 2 Tests & Benchmarks:
+ *   Test 7: BITCOS (2026) sparse ternary format (2 - z bpw, branchless p - 2n)
+ *   Test 8: T-MAC register-tiled K -> N -> M LUT-GEMV (vqtbl1q / pshufb)
+ *   Test 9: LittleBit-2 tri-scale + orthogonal Hadamard / Joint-ITQ rotation
+ * ============================================================================ */
+
+static int8_t      g_w2_tern[BENCH_M * BENCH_N];
+static uint8_t     g_w2_bitcos_p50[BENCH_M * (BENCH_N / 8u)];
+static uint8_t     g_w2_bitcos_s50[BENCH_M * (BENCH_N / 8u)];
+static ZcBitcosRow g_w2_bitcos_rows50[BENCH_M];
+static uint8_t     g_w2_bitcos_p75[BENCH_M * (BENCH_N / 8u)];
+static uint8_t     g_w2_bitcos_s75[BENCH_M * (BENCH_N / 8u)];
+static ZcBitcosRow g_w2_bitcos_rows75[BENCH_M];
+static uint8_t     g_w2_tmac_packed[(BENCH_N / 4u) * BENCH_M];
+static float       g_w2_tmac_scales[BENCH_M];
+
+static float vec_cos_sim_f32(const float *a, const float *b, uint32_t n) {
+    float dot = 0.0f, na = 0.0f, nb = 0.0f;
+    for (uint32_t i = 0u; i < n; ++i) {
+        dot += a[i] * b[i];
+        na  += a[i] * a[i];
+        nb  += b[i] * b[i];
+    }
+    if (na <= 1e-30f || nb <= 1e-30f) {
+        return (na <= 1e-30f && nb <= 1e-30f) ? 1.0f : 0.0f;
+    }
+    return dot / (zc_subbit_sqrtf(na) * zc_subbit_sqrtf(nb));
+}
+
+static void test_wave2_bitcos(void) {
+    const uint32_t test_cols[] = {1u, 5u, 7u, 8u, 9u, 13u, 64u, 129u, 257u};
+    static int8_t  w_in[257u];
+    static int8_t  w_out[257u];
+    static uint8_t p_buf[33u];
+    static uint8_t s_buf[33u];
+    static float   x_vec[257u];
+
+    /* 1. All-zero, all-+1, all--1, and random densities across non-multiple-of-8 widths */
+    for (size_t di = 0u; di < sizeof(test_cols) / sizeof(test_cols[0]); ++di) {
+        uint32_t cols = test_cols[di];
+        for (uint32_t j = 0u; j < cols; ++j) {
+            x_vec[j] = rng_uniform_f32(-2.0f, 2.0f);
+        }
+        for (uint32_t mode = 0u; mode < 5u; ++mode) {
+            uint32_t expected_nnz = 0u;
+            for (uint32_t j = 0u; j < cols; ++j) {
+                if (mode == 0u) {
+                    w_in[j] = 0;
+                } else if (mode == 1u) {
+                    w_in[j] = 1;
+                } else if (mode == 2u) {
+                    w_in[j] = -1;
+                } else if (mode == 3u) {
+                    /* ~50% zeros */
+                    uint64_t r = rng_next_u64() & 3u;
+                    w_in[j] = (r == 0u) ? 1 : ((r == 1u) ? -1 : 0);
+                } else {
+                    /* ~75% zeros */
+                    uint64_t r = rng_next_u64() & 7u;
+                    w_in[j] = (r == 0u) ? 1 : ((r == 1u) ? -1 : 0);
+                }
+                if (w_in[j] != 0) {
+                    expected_nnz += 1u;
+                }
+            }
+
+            ZcBitcosRow row;
+            float sc = (mode == 0u) ? 1.0f : rng_uniform_f32(0.25f, 1.75f);
+            assert(zc_bitcos_pack(w_in, cols, sc, p_buf, s_buf, &row) == ZC_SUBBIT_OK);
+            assert(row.nnz == expected_nnz);
+            assert(zc_bitcos_payload_bits(cols, row.nnz) == ((size_t)2u * (size_t)cols - (size_t)(cols - expected_nnz)));
+
+            memset(w_out, 42, sizeof(w_out));
+            assert(zc_bitcos_unpack(&row, w_out) == ZC_SUBBIT_OK);
+            for (uint32_t j = 0u; j < cols; ++j) {
+                assert(w_out[j] == w_in[j]);
+            }
+
+            float got = zc_bitcos_dot_f32(&row, x_vec);
+            float ref = 0.0f;
+            for (uint32_t j = 0u; j < cols; ++j) {
+                ref += (float)w_in[j] * x_vec[j];
+            }
+            ref *= sc;
+            assert(abs_f32(got - ref) <= (1e-4f + 1e-5f * abs_f32(ref)));
+        }
+    }
+
+    /* 2. Exact integer inputs -> 100% bit-exact GEMV */
+    {
+        const uint32_t rows = 16u;
+        const uint32_t cols = 131u;
+        static uint8_t     p_mat[16u * 17u];
+        static uint8_t     s_mat[16u * 17u];
+        static ZcBitcosRow row_arr[16u];
+        static float       x_int[131u];
+        static float       y_got[16u];
+        static float       y_ref[16u];
+        for (uint32_t j = 0u; j < cols; ++j) {
+            x_int[j] = (float)((int32_t)(rng_next_u64() % 11u) - 5);
+        }
+        for (uint32_t r = 0u; r < rows; ++r) {
+            int8_t wt[131u];
+            float acc = 0.0f;
+            for (uint32_t j = 0u; j < cols; ++j) {
+                uint64_t v = rng_next_u64() % 5u;
+                wt[j] = (v == 0u) ? 1 : ((v == 1u) ? -1 : 0); /* 60% zeros -> 1.40 bpw! */
+                acc += (float)wt[j] * x_int[j];
+            }
+            assert(zc_bitcos_pack(wt, cols, 1.0f, p_mat + r * 17u, s_mat + r * 17u, &row_arr[r]) == ZC_SUBBIT_OK);
+            y_ref[r] = acc;
+        }
+        assert(zc_bitcos_gemv_f32(row_arr, rows, x_int, y_got) == ZC_SUBBIT_OK);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            assert(y_got[r] == y_ref[r]);
+        }
+    }
+
+    /* 3. Verify BITCOS strictly beats 1.625 bpw at z = 0.50 (1.50 bpw) and z = 0.75 (1.25 bpw) */
+    {
+        size_t bits_z50 = zc_bitcos_payload_bits(1024u, 512u);
+        size_t bits_z75 = zc_bitcos_payload_bits(1024u, 256u);
+        assert(bits_z50 * 8u < 13u * 1024u);
+        assert(bits_z50 * 5u < 8u * 1024u);
+        assert(bits_z75 == 1280u); /* exact 1.25 bpw */
+    }
+
+    printf("[PASS] Test 7: BITCOS (2026) sparse ternary (exact pack/unpack, 2-z bpw < 1.625, bit-exact GEMV)\n");
+}
+
+static void test_wave2_tmac(void) {
+    const uint32_t dims[][2] = {
+        {1u, 1u}, {7u, 13u}, {16u, 32u}, {33u, 65u}, {64u, 256u}
+    };
+    static int8_t  w_tern[64u * 256u];
+    static uint8_t packed[64u * 64u];
+    static float   scales[64u];
+    static float   x_batch[4u * 256u];
+    static float   y_got[4u * 64u];
+    static float   y_ref[4u * 64u];
+
+    for (size_t di = 0u; di < sizeof(dims) / sizeof(dims[0]); ++di) {
+        uint32_t rows = dims[di][0];
+        uint32_t cols = dims[di][1];
+        for (uint32_t i = 0u; i < rows * cols; ++i) {
+            int32_t v = (int32_t)(rng_next_u64() % 3u) - 1;
+            w_tern[i] = (int8_t)v;
+        }
+        for (uint32_t r = 0u; r < rows; ++r) {
+            scales[r] = rng_uniform_f32(0.5f, 1.5f);
+        }
+        for (uint32_t i = 0u; i < 4u * cols; ++i) {
+            x_batch[i] = rng_uniform_f32(-1.5f, 1.5f);
+        }
+
+        ZcTmacI2Matrix mat;
+        assert(zc_tmac_i2_pack(w_tern, rows, cols, scales, packed, &mat) == ZC_SUBBIT_OK);
+
+        /* Single-vector GEMV (N = 1) */
+        assert(zc_tmac_gemv_i2_f32(&mat, x_batch, y_got) == ZC_SUBBIT_OK);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            float acc = 0.0f;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                acc += (float)w_tern[(size_t)r * cols + c] * x_batch[c];
+            }
+            y_ref[r] = acc * scales[r];
+        }
+        assert(rel_err_vec(y_got, y_ref, rows) < 0.025f);
+        if (rows >= 16u) {
+            assert(vec_cos_sim_f32(y_got, y_ref, rows) > 0.999f);
+        }
+
+        /* Multi-vector GEMM (K -> N -> M with N = 4) */
+        assert(zc_tmac_gemm_i2_f32(&mat, x_batch, 4u, y_got) == ZC_SUBBIT_OK);
+        for (uint32_t bn = 0u; bn < 4u; ++bn) {
+            const float *xn = x_batch + (size_t)bn * cols;
+            float       *yr = y_ref + (size_t)bn * rows;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                float acc = 0.0f;
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    acc += (float)w_tern[(size_t)r * cols + c] * xn[c];
+                }
+                yr[r] = acc * scales[r];
+            }
+            assert(rel_err_vec(y_got + (size_t)bn * rows, yr, rows) < 0.025f);
+        }
+    }
+
+    printf("[PASS] Test 8: T-MAC register-tiled K->N->M LUT-GEMV/GEMM (cos_sim > 0.999, rel_err < 0.025)\n");
+}
+
+static void test_wave2_littlebit2_hadamard_itq(void) {
+    /* 1. Verify normalized FWHT exact involution & norm preservation */
+    const uint32_t pow2s[] = {1u, 2u, 4u, 8u, 16u, 32u, 64u};
+    float v_orig[64u];
+    float v_work[64u];
+    for (size_t pi = 0u; pi < sizeof(pow2s) / sizeof(pow2s[0]); ++pi) {
+        uint32_t n = pow2s[pi];
+        float norm_before = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            v_orig[i] = rng_uniform_f32(-2.0f, 2.0f);
+            v_work[i] = v_orig[i];
+            norm_before += v_orig[i] * v_orig[i];
+        }
+        assert(zc_littlebit2_fwht_f32(v_work, n) == ZC_SUBBIT_OK);
+        float norm_mid = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            norm_mid += v_work[i] * v_work[i];
+        }
+        assert(abs_f32(norm_mid - norm_before) < (1e-4f + 1e-4f * norm_before));
+        assert(zc_littlebit2_fwht_f32(v_work, n) == ZC_SUBBIT_OK);
+        assert(rel_err_vec(v_work, v_orig, n) < 1e-4f);
+    }
+
+    /* 2. Pack a structured 128x128 matrix with C=1 (0.25 bpw) and C=2 (0.50 bpw), rank=16 */
+    const uint32_t m = 128u;
+    const uint32_t n = 128u;
+    const uint32_t r = 16u;
+    static float    w_true[128u * 128u];
+    static float    u_gt[128u * 8u];
+    static float    v_gt[8u * 128u];
+    static float    x_vec[128u];
+    static float    y_true[128u];
+    static float    y_lb1[128u];
+    static float    y_lb2[128u];
+    static uint64_t b1_buf[2u * 128u * 1u];
+    static uint64_t b2_buf[2u * 16u * 2u];
+    static float    sr_buf[2u * 128u];
+    static float    sz_buf[2u * 16u];
+    static float    sc_buf[2u * 128u];
+    static ZcLittleBitFactor fac_buf[2u];
+    static float    pack_scratch[128u * 128u + 128u * 16u + 16u * 128u + 128u + 128u + 16u];
+    static float    gemv_scratch[128u + 16u];
+
+    for (uint32_t i = 0u; i < m * 8u; ++i) { u_gt[i] = rng_uniform_f32(-1.0f, 1.0f); }
+    for (uint32_t i = 0u; i < 8u * n; ++i) { v_gt[i] = rng_uniform_f32(-1.0f, 1.0f); }
+    for (uint32_t i = 0u; i < m; ++i) {
+        for (uint32_t j = 0u; j < n; ++j) {
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                acc += u_gt[(size_t)i * 8u + k] * v_gt[(size_t)k * n + j];
+            }
+            w_true[(size_t)i * n + j] = acc;
+        }
+    }
+    for (uint32_t j = 0u; j < n; ++j) {
+        x_vec[j] = rng_uniform_f32(-1.0f, 1.0f);
+    }
+    for (uint32_t i = 0u; i < m; ++i) {
+        float acc = 0.0f;
+        for (uint32_t j = 0u; j < n; ++j) {
+            acc += w_true[(size_t)i * n + j] * x_vec[j];
+        }
+        y_true[i] = acc;
+    }
+
+    ZcLittleBitMatrix mat1, mat2;
+    size_t p_scr_len = sizeof(pack_scratch) / sizeof(pack_scratch[0]);
+    assert(p_scr_len >= zc_littlebit2_pack_scratch_floats(m, n, r));
+
+    assert(zc_littlebit2_pack(w_true, m, n, r, 1u, b1_buf, b2_buf, sr_buf, sz_buf, sc_buf,
+                              fac_buf, &mat1, pack_scratch, p_scr_len) == ZC_SUBBIT_OK);
+    assert(zc_littlebit2_gemv_f32(&mat1, x_vec, y_lb1, gemv_scratch, 144u) == ZC_SUBBIT_OK);
+    float cos1 = vec_cos_sim_f32(y_lb1, y_true, m);
+    double bpw1 = (double)zc_littlebit_binary_bits(&mat1) / (double)(m * n);
+
+    assert(zc_littlebit2_pack(w_true, m, n, r, 2u, b1_buf, b2_buf, sr_buf, sz_buf, sc_buf,
+                              fac_buf, &mat2, pack_scratch, p_scr_len) == ZC_SUBBIT_OK);
+    assert(zc_littlebit2_gemv_f32(&mat2, x_vec, y_lb2, gemv_scratch, 144u) == ZC_SUBBIT_OK);
+    float cos2 = vec_cos_sim_f32(y_lb2, y_true, m);
+    double bpw2 = (double)zc_littlebit_binary_bits(&mat2) / (double)(m * n);
+
+    assert(bpw1 > 0.1 && bpw1 <= 0.30);
+    assert(bpw2 > 0.4 && bpw2 <= 0.55);
+    assert(cos1 > 0.72f);
+    assert(cos2 > cos1);
+    assert(cos2 > 0.85f);
+
+    printf("[PASS] Test 9: LittleBit-2 tri-scale + Hadamard/Joint-ITQ (C=1 %.2f bpw cos=%.4f -> C=2 %.2f bpw cos=%.4f, 0 rot overhead)\n",
+           bpw1, (double)cos1, bpw2, (double)cos2);
+}
+
+static void run_wave2_benchmarks(void) {
+#if defined(ZC_SUBBIT_FAST_SAN)
+    const int warmup = 2;
+    const int iters  = 6;
+#else
+    const int warmup = 10;
+    const int iters  = 80;
+#endif
+    /* Build 1024x1024 ternary weights at z=0.50 (50% zeros) and z=0.75 (75% zeros) */
+    size_t total_nnz50 = 0u;
+    size_t total_nnz75 = 0u;
+    for (uint32_t r = 0u; r < BENCH_M; ++r) {
+        g_w2_tmac_scales[r] = 0.25f;
+        int8_t *wrow = g_w2_tern + (size_t)r * BENCH_N;
+        for (uint32_t c = 0u; c < BENCH_N; ++c) {
+            uint64_t v = rng_next_u64() & 3u;
+            wrow[c] = (v == 0u) ? 1 : ((v == 1u) ? -1 : 0); /* 50% zeros */
+        }
+        assert(zc_bitcos_pack(wrow, BENCH_N, 0.25f,
+                              g_w2_bitcos_p50 + (size_t)r * (BENCH_N / 8u),
+                              g_w2_bitcos_s50 + (size_t)r * (BENCH_N / 8u),
+                              &g_w2_bitcos_rows50[r]) == ZC_SUBBIT_OK);
+        total_nnz50 += g_w2_bitcos_rows50[r].nnz;
+    }
+
+    ZcTmacI2Matrix tmac_mat;
+    assert(zc_tmac_i2_pack(g_w2_tern, BENCH_M, BENCH_N, g_w2_tmac_scales, g_w2_tmac_packed, &tmac_mat) == ZC_SUBBIT_OK);
+
+    /* Pack 5-trit BitNet-1.58b on identical z=0.50 ternary matrix for apples-to-apples comparison */
+    for (uint32_t r = 0u; r < BENCH_M; ++r) {
+        const int8_t *wrow = g_w2_tern + (size_t)r * BENCH_N;
+        uint8_t *dst = g_bn_packed + (size_t)r * zc_bitnet158_row_bytes(BENCH_N);
+        g_bn_scales[r] = 0.25f;
+        for (uint32_t b = 0u; b < zc_bitnet158_row_bytes(BENCH_N); ++b) {
+            uint32_t base = b * 5u;
+            int8_t w5[5] = {0, 0, 0, 0, 0};
+            for (uint32_t k = 0u; k < 5u && (base + k) < BENCH_N; ++k) {
+                w5[k] = wrow[base + k];
+            }
+            dst[b] = zc_bitnet158_pack_ternary5(w5[0], w5[1], w5[2], w5[3], w5[4]);
+        }
+    }
+    ZcBitNet158Matrix bn_mat = {
+        g_bn_packed, g_bn_scales, BENCH_M, BENCH_N, zc_bitnet158_row_bytes(BENCH_N)
+    };
+
+    /* z=0.75 sparse ternary matrix */
+    for (uint32_t r = 0u; r < BENCH_M; ++r) {
+        int8_t *wrow = g_w2_tern + (size_t)r * BENCH_N;
+        for (uint32_t c = 0u; c < BENCH_N; ++c) {
+            uint64_t v = rng_next_u64() & 7u;
+            wrow[c] = (v == 0u) ? 1 : ((v == 1u) ? -1 : 0); /* 75% zeros */
+        }
+        assert(zc_bitcos_pack(wrow, BENCH_N, 0.25f,
+                              g_w2_bitcos_p75 + (size_t)r * (BENCH_N / 8u),
+                              g_w2_bitcos_s75 + (size_t)r * (BENCH_N / 8u),
+                              &g_w2_bitcos_rows75[r]) == ZC_SUBBIT_OK);
+        total_nnz75 += g_w2_bitcos_rows75[r].nnz;
+    }
+
+    double t0, t1;
+    for (int i = 0; i < warmup; ++i) { (void)zc_bitnet158_gemv(&bn_mat, g_x, g_y); }
+    t0 = now_sec();
+    for (int i = 0; i < iters; ++i) {
+        (void)zc_bitnet158_gemv(&bn_mat, g_x, g_y);
+        g_bench_sink += g_y[i & 1023];
+    }
+    t1 = now_sec();
+    double bn_us = (t1 - t0) * 1e6 / (double)iters;
+
+    for (int i = 0; i < warmup; ++i) { (void)zc_tmac_gemv_i2_f32(&tmac_mat, g_x, g_y); }
+    t0 = now_sec();
+    for (int i = 0; i < iters; ++i) {
+        (void)zc_tmac_gemv_i2_f32(&tmac_mat, g_x, g_y);
+        g_bench_sink += g_y[i & 1023];
+    }
+    t1 = now_sec();
+    double tmac_us = (t1 - t0) * 1e6 / (double)iters;
+
+    for (int i = 0; i < warmup; ++i) { (void)zc_bitcos_gemv_f32(g_w2_bitcos_rows50, BENCH_M, g_x, g_y); }
+    t0 = now_sec();
+    for (int i = 0; i < iters; ++i) {
+        (void)zc_bitcos_gemv_f32(g_w2_bitcos_rows50, BENCH_M, g_x, g_y);
+        g_bench_sink += g_y[i & 1023];
+    }
+    t1 = now_sec();
+    double bc50_us = (t1 - t0) * 1e6 / (double)iters;
+
+    for (int i = 0; i < warmup; ++i) { (void)zc_bitcos_gemv_f32(g_w2_bitcos_rows75, BENCH_M, g_x, g_y); }
+    t0 = now_sec();
+    for (int i = 0; i < iters; ++i) {
+        (void)zc_bitcos_gemv_f32(g_w2_bitcos_rows75, BENCH_M, g_x, g_y);
+        g_bench_sink += g_y[i & 1023];
+    }
+    t1 = now_sec();
+    double bc75_us = (t1 - t0) * 1e6 / (double)iters;
+
+    double w_cnt     = (double)BENCH_M * (double)BENCH_N;
+    double bn_bpw    = ((double)BENCH_M * (double)zc_bitnet158_row_bytes(BENCH_N) * 8.0) / w_cnt;
+    double tmac_bpw  = ((double)zc_tmac_i2_packed_bytes(BENCH_M, BENCH_N) * 8.0) / w_cnt;
+    double bc50_bpw  = ((double)((size_t)BENCH_M * (size_t)BENCH_N + total_nnz50)) / w_cnt;
+    double bc75_bpw  = ((double)((size_t)BENCH_M * (size_t)BENCH_N + total_nnz75)) / w_cnt;
+
+    assert(bc50_bpw < bn_bpw);
+    assert(bc75_bpw < bc50_bpw);
+
+    printf("BENCH_W2|5-trit BitNet158 (ref)|%.3f bpw|%.2f us|1.00x|1024x1024 z=0.50\n",
+           bn_bpw, bn_us);
+    printf("BENCH_W2|T-MAC I2_S LUT-GEMV|%.3f bpw|%.2f us|%.2fx|K->N->M SIMD reg LUT\n",
+           tmac_bpw, tmac_us, bn_us / (tmac_us > 1e-6 ? tmac_us : 1e-6));
+    printf("BENCH_W2|BITCOS z=0.50|%.3f bpw|%.2f us|%.2fx|beats 5-trit (%.3f < %.3f bpw)\n",
+           bc50_bpw, bc50_us, bn_us / (bc50_us > 1e-6 ? bc50_us : 1e-6), bc50_bpw, bn_bpw);
+    printf("BENCH_W2|BITCOS z=0.75|%.3f bpw|%.2f us|%.2fx|beats 5-trit (%.3f < %.3f bpw)\n",
+           bc75_bpw, bc75_us, bn_us / (bc75_us > 1e-6 ? bc75_us : 1e-6), bc75_bpw, bn_bpw);
+}
+
 int main(void) {
     printf("=== ZC Sub-1-Bit & Algebraic Operator Codec Test & Benchmark Suite ===\n");
     test_popcnt64();
@@ -1132,7 +1531,11 @@ int main(void) {
     test_vq05();
     test_littlebit_and_xnor();
     test_composable_linear_op();
+    test_wave2_bitcos();
+    test_wave2_tmac();
+    test_wave2_littlebit2_hadamard_itq();
     run_benchmarks();
+    run_wave2_benchmarks();
     printf("[ALL PASS] Sub-1-Bit & Algebraic Operator Codec tests & benchmarks passed.\n");
     return 0;
 }

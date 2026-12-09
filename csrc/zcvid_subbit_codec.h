@@ -1556,6 +1556,1027 @@ static inline int zc_linear_op_apply(
     return rc;
 }
 
+/* ============================================================================
+ * Mode 6: BITCOS (2026) Sparse Ternary Codec (`ZcBitcosRow`)
+ *
+ *   1-bit presence bitmap `p_i` + packed sign bit `n_i` ONLY for non-zero weights:
+ *     - Exact payload bit budget: `N + (N - Z) = 2*N - Z` bits = `2 - z` bpw.
+ *     - Strictly beats 1.625 bpw whenever zero-density `z > 0.375` (`8*Z > 3*N`)
+ *       and beats 5-trit 1.60 bpw whenever `z > 0.40` (`5*Z > 2*N`).
+ *     - Branchless reconstruction: `w_i = p_i - 2 * n_i` in {-1, 0, +1} (n_i <= p_i).
+ *     - 0 floating-point multiplications in inner dot-product (AVX2 / NEON / scalar).
+ *   Certified in `lean4/ZcvidAiUltraMemV2Cert.lean`.
+ * ============================================================================ */
+
+typedef struct ZcBitcosRow {
+    const uint8_t *presence; /* ceil(cols / 8) bytes: bit j = 1 iff w_j != 0 */
+    const uint8_t *signs;    /* ceil(nnz / 8) bytes: bit k = 1 iff k-th nz is -1, 0 iff +1 */
+    uint32_t       cols;
+    uint32_t       nnz;      /* non-zero count <= cols */
+    float          scale;    /* per-row float scale */
+} ZcBitcosRow;
+
+static inline uint32_t zc_bitcos_presence_bytes(uint32_t cols) {
+    return (cols + 7u) / 8u;
+}
+
+static inline uint32_t zc_bitcos_sign_bytes(uint32_t nnz) {
+    return (nnz + 7u) / 8u;
+}
+
+static inline size_t zc_bitcos_payload_bits(uint32_t cols, uint32_t nnz) {
+    return (size_t)cols + (size_t)nnz;
+}
+
+static inline uint32_t zc_bitcos_popcnt4(uint32_t nib) {
+    static const uint8_t lut[16] = {
+        0u, 1u, 1u, 2u, 1u, 2u, 2u, 3u,
+        1u, 2u, 2u, 3u, 2u, 3u, 3u, 4u
+    };
+    return (uint32_t)lut[nib & 0x0Fu];
+}
+
+static inline uint32_t zc_bitcos_popcnt8(uint8_t x) {
+    return zc_bitcos_popcnt4((uint32_t)(x & 0x0Fu))
+         + zc_bitcos_popcnt4((uint32_t)((x >> 4u) & 0x0Fu));
+}
+
+/* Extract `count` (0..8) consecutive sign bits starting at `sign_bit_off` without OOB reads. */
+static inline uint32_t zc_bitcos_extract_signs8(
+    const uint8_t *signs,
+    uint32_t       sign_bit_off,
+    uint32_t       count
+) {
+    uint32_t byte_i;
+    uint32_t bit_o;
+    uint32_t v;
+    if (count == 0u) {
+        return 0u;
+    }
+    byte_i = sign_bit_off >> 3u;
+    bit_o  = sign_bit_off & 7u;
+    v = (uint32_t)signs[byte_i] >> bit_o;
+    if ((bit_o + count) > 8u) {
+        v |= ((uint32_t)signs[byte_i + 1u]) << (8u - bit_o);
+    }
+    return v & ((1u << count) - 1u);
+}
+
+/* O(1) branchless 4-bit PDEP LUT: deposits packed sign bits into set bits of 4-bit `p_nib`. */
+static inline uint8_t zc_bitcos_pdep4(uint32_t p_nib, uint32_t s_bits) {
+    static const uint8_t tbl[16][16] = {
+        {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+        {0,1,0,1,0,1,0,1,0,1,0,1,0,1,0,1},
+        {0,2,0,2,0,2,0,2,0,2,0,2,0,2,0,2},
+        {0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3},
+        {0,4,0,4,0,4,0,4,0,4,0,4,0,4,0,4},
+        {0,1,4,5,0,1,4,5,0,1,4,5,0,1,4,5},
+        {0,2,4,6,0,2,4,6,0,2,4,6,0,2,4,6},
+        {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7},
+        {0,8,0,8,0,8,0,8,0,8,0,8,0,8,0,8},
+        {0,1,8,9,0,1,8,9,0,1,8,9,0,1,8,9},
+        {0,2,8,10,0,2,8,10,0,2,8,10,0,2,8,10},
+        {0,1,2,3,8,9,10,11,0,1,2,3,8,9,10,11},
+        {0,4,8,12,0,4,8,12,0,4,8,12,0,4,8,12},
+        {0,1,4,5,8,9,12,13,0,1,4,5,8,9,12,13},
+        {0,2,4,6,8,10,12,14,0,2,4,6,8,10,12,14},
+        {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}
+    };
+    return tbl[p_nib & 0x0Fu][s_bits & 0x0Fu];
+}
+
+/* Deposit packed sign bits into set-bit positions of `p_byte` -> `n_byte` (n_byte & ~p_byte == 0). */
+static inline uint8_t zc_bitcos_scatter_neg8(uint8_t p_byte, uint32_t packed_signs) {
+    uint32_t p_lo = (uint32_t)(p_byte & 0x0Fu);
+    uint32_t p_hi = (uint32_t)((p_byte >> 4u) & 0x0Fu);
+    uint32_t c_lo = zc_bitcos_popcnt4(p_lo);
+    uint8_t  n_lo = zc_bitcos_pdep4(p_lo, packed_signs);
+    uint8_t  n_hi = zc_bitcos_pdep4(p_hi, packed_signs >> c_lo);
+    return (uint8_t)(n_lo | (uint8_t)(n_hi << 4u));
+}
+
+/* 16-entry 4-lane IEEE-754 AND mask LUT for BITCOS presence nibbles (bit=1 -> all 1s, 0 -> 0). */
+static inline const uint32_t *zc_bitcos_and_mask4_lut(uint32_t nibble) {
+    static const uint32_t lut[16][4] = {
+        {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+        {0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0x00000000u},
+        {0x00000000u, 0xFFFFFFFFu, 0x00000000u, 0x00000000u},
+        {0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0x00000000u},
+        {0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0x00000000u},
+        {0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu, 0x00000000u},
+        {0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u},
+        {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u},
+        {0x00000000u, 0x00000000u, 0x00000000u, 0xFFFFFFFFu},
+        {0xFFFFFFFFu, 0x00000000u, 0x00000000u, 0xFFFFFFFFu},
+        {0x00000000u, 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu},
+        {0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu},
+        {0x00000000u, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu},
+        {0xFFFFFFFFu, 0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu},
+        {0x00000000u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu},
+        {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}
+    };
+    return lut[nibble & 0x0Fu];
+}
+
+/* 16-entry 4-lane IEEE-754 XOR sign-flip LUT for BITCOS negative nibbles (bit=1 -> 0x80000000). */
+static inline const uint32_t *zc_bitcos_xor_mask4_lut(uint32_t nibble) {
+    static const uint32_t lut[16][4] = {
+        {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+        {0x80000000u, 0x00000000u, 0x00000000u, 0x00000000u},
+        {0x00000000u, 0x80000000u, 0x00000000u, 0x00000000u},
+        {0x80000000u, 0x80000000u, 0x00000000u, 0x00000000u},
+        {0x00000000u, 0x00000000u, 0x80000000u, 0x00000000u},
+        {0x80000000u, 0x00000000u, 0x80000000u, 0x00000000u},
+        {0x00000000u, 0x80000000u, 0x80000000u, 0x00000000u},
+        {0x80000000u, 0x80000000u, 0x80000000u, 0x00000000u},
+        {0x00000000u, 0x00000000u, 0x00000000u, 0x80000000u},
+        {0x80000000u, 0x00000000u, 0x00000000u, 0x80000000u},
+        {0x00000000u, 0x80000000u, 0x00000000u, 0x80000000u},
+        {0x80000000u, 0x80000000u, 0x00000000u, 0x80000000u},
+        {0x00000000u, 0x00000000u, 0x80000000u, 0x80000000u},
+        {0x80000000u, 0x00000000u, 0x80000000u, 0x80000000u},
+        {0x00000000u, 0x80000000u, 0x80000000u, 0x80000000u},
+        {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u}
+    };
+    return lut[nibble & 0x0Fu];
+}
+
+/* Pack `cols` ternary weights in {-1, 0, +1} into BITCOS presence + packed sign bitstreams. */
+static inline int zc_bitcos_pack(
+    const int8_t *w_ternary,
+    uint32_t      cols,
+    float         scale,
+    uint8_t      *out_presence,
+    uint8_t      *out_signs,
+    ZcBitcosRow  *out_row
+) {
+    uint32_t pbytes;
+    uint32_t nnz = 0u;
+    uint32_t j;
+    if (!w_ternary || !out_presence || !out_row || cols == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    pbytes = zc_bitcos_presence_bytes(cols);
+    memset(out_presence, 0, (size_t)pbytes);
+    for (j = 0u; j < cols; ++j) {
+        int8_t w = w_ternary[j];
+        if (w != 0) {
+            if (!out_signs) {
+                return ZC_SUBBIT_ERR_ARG;
+            }
+            out_presence[j >> 3u] = (uint8_t)(out_presence[j >> 3u] | (uint8_t)(1u << (j & 7u)));
+            if ((nnz & 7u) == 0u) {
+                out_signs[nnz >> 3u] = 0u;
+            }
+            if (w < 0) {
+                out_signs[nnz >> 3u] = (uint8_t)(out_signs[nnz >> 3u] | (uint8_t)(1u << (nnz & 7u)));
+            }
+            nnz += 1u;
+        }
+    }
+    out_row->presence = out_presence;
+    out_row->signs    = out_signs;
+    out_row->cols     = cols;
+    out_row->nnz      = nnz;
+    out_row->scale    = scale;
+    return ZC_SUBBIT_OK;
+}
+
+/* Branchless unpack of a BITCOS row into {-1, 0, +1} using `w_i = p_i - 2 * n_i`. */
+static inline int zc_bitcos_unpack(const ZcBitcosRow *row, int8_t *out_ternary) {
+    uint32_t pbytes;
+    uint32_t sign_off = 0u;
+    uint32_t bi;
+    if (!row || !row->presence || !out_ternary || row->cols == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    if (row->nnz > 0u && !row->signs) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    pbytes = zc_bitcos_presence_bytes(row->cols);
+    for (bi = 0u; bi < pbytes; ++bi) {
+        uint32_t base = bi * 8u;
+        uint32_t lim  = ((base + 8u) <= row->cols) ? 8u : (row->cols - base);
+        uint8_t  valid_mask = (lim == 8u) ? 0xFFu : (uint8_t)((1u << lim) - 1u);
+        uint8_t  p_byte = (uint8_t)(row->presence[bi] & valid_mask);
+        uint32_t cnt    = zc_bitcos_popcnt8(p_byte);
+        uint32_t s_bits = (cnt > 0u) ? zc_bitcos_extract_signs8(row->signs, sign_off, cnt) : 0u;
+        uint8_t  n_byte = zc_bitcos_scatter_neg8(p_byte, s_bits);
+        uint32_t b;
+        sign_off += cnt;
+        for (b = 0u; b < lim; ++b) {
+            int32_t p_i = (int32_t)((p_byte >> b) & 1u);
+            int32_t n_i = (int32_t)((n_byte >> b) & 1u);
+            out_ternary[base + b] = (int8_t)(p_i - (2 * n_i));
+        }
+    }
+    return ZC_SUBBIT_OK;
+}
+
+/* Branchless 0-fmul BITCOS sparse ternary dot product (AVX2 / NEON / scalar fallback). */
+static inline float zc_bitcos_dot_f32(const ZcBitcosRow *row, const float *x) {
+    uint32_t full_bytes;
+    uint32_t rem;
+    uint32_t sign_off = 0u;
+    uint32_t bi;
+    float    total = 0.0f;
+
+    if (!row || !row->presence || !x || row->cols == 0u) {
+        return 0.0f;
+    }
+    if (row->nnz == 0u) {
+        return 0.0f;
+    }
+    if (!row->signs) {
+        return 0.0f;
+    }
+
+    full_bytes = row->cols >> 3u;
+    rem        = row->cols & 7u;
+
+#if ZC_SUBBIT_HAS_AVX2
+    {
+        __m256 vacc = _mm256_setzero_ps();
+        for (bi = 0u; bi < full_bytes; ++bi) {
+            uint8_t p_byte = row->presence[bi];
+            if (p_byte == 0u) {
+                continue;
+            }
+            uint32_t cnt    = zc_bitcos_popcnt8(p_byte);
+            uint32_t s_bits = zc_bitcos_extract_signs8(row->signs, sign_off, cnt);
+            uint8_t  n_byte = zc_bitcos_scatter_neg8(p_byte, s_bits);
+            sign_off += cnt;
+
+            __m128i a_lo = _mm_loadu_si128((const __m128i *)zc_bitcos_and_mask4_lut((uint32_t)(p_byte & 0x0Fu)));
+            __m128i a_hi = _mm_loadu_si128((const __m128i *)zc_bitcos_and_mask4_lut((uint32_t)(p_byte >> 4u)));
+            __m128i x_lo = _mm_loadu_si128((const __m128i *)zc_bitcos_xor_mask4_lut((uint32_t)(n_byte & 0x0Fu)));
+            __m128i x_hi = _mm_loadu_si128((const __m128i *)zc_bitcos_xor_mask4_lut((uint32_t)(n_byte >> 4u)));
+
+            __m256 and_m = _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(a_lo), a_hi, 1));
+            __m256 xor_m = _mm256_castsi256_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(x_lo), x_hi, 1));
+            __m256 vx    = _mm256_loadu_ps(x + ((size_t)bi * 8u));
+            vacc = _mm256_add_ps(vacc, _mm256_xor_ps(_mm256_and_ps(vx, and_m), xor_m));
+        }
+        {
+            __m128 lo = _mm256_castps256_ps128(vacc);
+            __m128 hi = _mm256_extractf128_ps(vacc, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+            total = _mm_cvtss_f32(s4);
+        }
+    }
+#elif ZC_SUBBIT_HAS_NEON
+    {
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        for (bi = 0u; bi < full_bytes; ++bi) {
+            uint8_t p_byte = row->presence[bi];
+            if (p_byte == 0u) {
+                continue;
+            }
+            uint32_t cnt    = zc_bitcos_popcnt8(p_byte);
+            uint32_t s_bits = zc_bitcos_extract_signs8(row->signs, sign_off, cnt);
+            uint8_t  n_byte = zc_bitcos_scatter_neg8(p_byte, s_bits);
+            sign_off += cnt;
+
+            const float *xb = x + ((size_t)bi * 8u);
+            uint32x4_t am0 = vld1q_u32(zc_bitcos_and_mask4_lut((uint32_t)(p_byte & 0x0Fu)));
+            uint32x4_t am1 = vld1q_u32(zc_bitcos_and_mask4_lut((uint32_t)(p_byte >> 4u)));
+            uint32x4_t xm0 = vld1q_u32(zc_bitcos_xor_mask4_lut((uint32_t)(n_byte & 0x0Fu)));
+            uint32x4_t xm1 = vld1q_u32(zc_bitcos_xor_mask4_lut((uint32_t)(n_byte >> 4u)));
+
+            uint32x4_t vx0 = vreinterpretq_u32_f32(vld1q_f32(xb + 0u));
+            uint32x4_t vx1 = vreinterpretq_u32_f32(vld1q_f32(xb + 4u));
+            acc0 = vaddq_f32(acc0, vreinterpretq_f32_u32(veorq_u32(vandq_u32(vx0, am0), xm0)));
+            acc1 = vaddq_f32(acc1, vreinterpretq_f32_u32(veorq_u32(vandq_u32(vx1, am1), xm1)));
+        }
+        total = vaddvq_f32(vaddq_f32(acc0, acc1));
+    }
+#else
+    {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (bi = 0u; bi < full_bytes; ++bi) {
+            uint8_t p_byte = row->presence[bi];
+            if (p_byte == 0u) {
+                continue;
+            }
+            uint32_t cnt    = zc_bitcos_popcnt8(p_byte);
+            uint32_t s_bits = zc_bitcos_extract_signs8(row->signs, sign_off, cnt);
+            uint8_t  n_byte = zc_bitcos_scatter_neg8(p_byte, s_bits);
+            sign_off += cnt;
+
+            const float    *xb  = x + ((size_t)bi * 8u);
+            const uint32_t *am0 = zc_bitcos_and_mask4_lut((uint32_t)(p_byte & 0x0Fu));
+            const uint32_t *am1 = zc_bitcos_and_mask4_lut((uint32_t)(p_byte >> 4u));
+            const uint32_t *xm0 = zc_bitcos_xor_mask4_lut((uint32_t)(n_byte & 0x0Fu));
+            const uint32_t *xm1 = zc_bitcos_xor_mask4_lut((uint32_t)(n_byte >> 4u));
+
+            a0 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[0]) & am0[0]) ^ xm0[0]);
+            a1 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[1]) & am0[1]) ^ xm0[1]);
+            a2 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[2]) & am0[2]) ^ xm0[2]);
+            a3 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[3]) & am0[3]) ^ xm0[3]);
+            a0 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[4]) & am1[0]) ^ xm1[0]);
+            a1 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[5]) & am1[1]) ^ xm1[1]);
+            a2 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[6]) & am1[2]) ^ xm1[2]);
+            a3 += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xb[7]) & am1[3]) ^ xm1[3]);
+        }
+        total = (a0 + a1) + (a2 + a3);
+    }
+#endif
+
+    if (rem != 0u) {
+        uint8_t  valid_mask = (uint8_t)((1u << rem) - 1u);
+        uint8_t  p_byte = (uint8_t)(row->presence[full_bytes] & valid_mask);
+        if (p_byte != 0u) {
+            uint32_t cnt    = zc_bitcos_popcnt8(p_byte);
+            uint32_t s_bits = zc_bitcos_extract_signs8(row->signs, sign_off, cnt);
+            uint8_t  n_byte = zc_bitcos_scatter_neg8(p_byte, s_bits);
+            const float *xt = x + ((size_t)full_bytes * 8u);
+            uint32_t b;
+            for (b = 0u; b < rem; ++b) {
+                uint32_t p_m = 0u - ((uint32_t)((p_byte >> b) & 1u));
+                uint32_t n_m = ((uint32_t)((n_byte >> b) & 1u)) << 31u;
+                total += zc_subbit_u32_to_f32((zc_subbit_f32_to_u32(xt[b]) & p_m) ^ n_m);
+            }
+        }
+    }
+    return row->scale * total;
+}
+
+static inline int zc_bitcos_gemv_f32(
+    const ZcBitcosRow *rows_arr,
+    uint32_t           num_rows,
+    const float       *x,
+    float             *y
+) {
+    uint32_t r;
+    if (!rows_arr || !x || !y || num_rows == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    for (r = 0u; r < num_rows; ++r) {
+        y[r] = zc_bitcos_dot_f32(&rows_arr[r], x);
+    }
+    return ZC_SUBBIT_OK;
+}
+
+/* ============================================================================
+ * Mode 7: T-MAC Register-Tiled `K -> N -> M` LUT-GEMV (`zc_tmac_gemv_i2_f32`)
+ *
+ *   Keeps the 16-entry subset-sum LUT pinned in a 128-bit SIMD register
+ *   (`vqtbl1q_s8` on ARM64 NEON / `_mm256_shuffle_epi8` (`pshufb`) on AVX2 +
+ *   portable scalar fallback) while streaming 2-bit I2_S ternary weight bytes
+ *   along `M` in `K -> N -> M` tile order — zero L1 LUT cache thrashing!
+ *   Byte encoding per 4 weights: `lo_nib = pos_mask (w==+1)`, `hi_nib = neg_mask (w==-1)`.
+ * ============================================================================ */
+
+typedef struct ZcTmacI2Matrix {
+    const uint8_t *packed_k_major; /* k_groups * rows bytes: [kg * rows + m] */
+    const float   *row_scale;      /* rows floats (NULL => 1.0f) */
+    uint32_t       rows;           /* M */
+    uint32_t       cols;           /* K */
+    uint32_t       k_groups;       /* (cols + 3u) / 4u */
+} ZcTmacI2Matrix;
+
+static inline uint32_t zc_tmac_i2_k_groups(uint32_t cols) {
+    return (cols + 3u) / 4u;
+}
+
+static inline size_t zc_tmac_i2_packed_bytes(uint32_t rows, uint32_t cols) {
+    return (size_t)zc_tmac_i2_k_groups(cols) * (size_t)rows;
+}
+
+static inline int zc_tmac_i2_pack(
+    const int8_t   *w_ternary_rm,
+    uint32_t        rows,
+    uint32_t        cols,
+    const float    *row_scale,
+    uint8_t        *out_packed_k_major,
+    ZcTmacI2Matrix *out_mat
+) {
+    uint32_t kg_cnt;
+    uint32_t kg;
+    if (!w_ternary_rm || !out_packed_k_major || !out_mat || rows == 0u || cols == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    kg_cnt = zc_tmac_i2_k_groups(cols);
+    for (kg = 0u; kg < kg_cnt; ++kg) {
+        uint32_t base = kg * 4u;
+        uint32_t lim  = ((base + 4u) <= cols) ? 4u : (cols - base);
+        uint8_t *dst  = out_packed_k_major + ((size_t)kg * (size_t)rows);
+        uint32_t m;
+        for (m = 0u; m < rows; ++m) {
+            const int8_t *wrow = w_ternary_rm + ((size_t)m * (size_t)cols) + base;
+            uint8_t pos_nib = 0u;
+            uint8_t neg_nib = 0u;
+            uint32_t b;
+            for (b = 0u; b < lim; ++b) {
+                if (wrow[b] > 0) {
+                    pos_nib = (uint8_t)(pos_nib | (uint8_t)(1u << b));
+                } else if (wrow[b] < 0) {
+                    neg_nib = (uint8_t)(neg_nib | (uint8_t)(1u << b));
+                }
+            }
+            dst[m] = (uint8_t)(pos_nib | (uint8_t)(neg_nib << 4u));
+        }
+    }
+    out_mat->packed_k_major = out_packed_k_major;
+    out_mat->row_scale      = row_scale;
+    out_mat->rows           = rows;
+    out_mat->cols           = cols;
+    out_mat->k_groups       = kg_cnt;
+    return ZC_SUBBIT_OK;
+}
+
+static inline void zc_tmac_build_lut16_i8(
+    float   x0,
+    float   x1,
+    float   x2,
+    float   x3,
+    int8_t  out_lut[16],
+    float  *out_scale
+) {
+    float f_lut[16];
+    float amax = 0.0f;
+    uint32_t idx;
+    f_lut[0]  = 0.0f;
+    f_lut[1]  = x0;
+    f_lut[2]  = x1;
+    f_lut[3]  = x0 + x1;
+    f_lut[4]  = x2;
+    f_lut[5]  = x0 + x2;
+    f_lut[6]  = x1 + x2;
+    f_lut[7]  = x0 + x1 + x2;
+    f_lut[8]  = x3;
+    f_lut[9]  = x0 + x3;
+    f_lut[10] = x1 + x3;
+    f_lut[11] = x0 + x1 + x3;
+    f_lut[12] = x2 + x3;
+    f_lut[13] = x0 + x2 + x3;
+    f_lut[14] = x1 + x2 + x3;
+    f_lut[15] = x0 + x1 + x2 + x3;
+
+    for (idx = 1u; idx < 16u; ++idx) {
+        float a = zc_subbit_fabsf(f_lut[idx]);
+        if (a > amax) {
+            amax = a;
+        }
+    }
+    if (amax <= 1e-30f) {
+        memset(out_lut, 0, 16u);
+        *out_scale = 0.0f;
+        return;
+    }
+    {
+        float sc  = amax / 127.0f;
+        float inv = 127.0f / amax;
+        *out_scale = sc;
+        out_lut[0] = 0;
+        for (idx = 1u; idx < 16u; ++idx) {
+            float v = f_lut[idx] * inv;
+            int32_t q = (v >= 0.0f) ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f);
+            if (q > 127) {
+                q = 127;
+            } else if (q < -127) {
+                q = -127;
+            }
+            out_lut[idx] = (int8_t)q;
+        }
+    }
+}
+
+/* Register-tiled `K -> N -> M` T-MAC I2_S LUT-GEMM (`x_col_major`: [batch_n x K], `y`: [batch_n x M]). */
+static inline int zc_tmac_gemm_i2_f32(
+    const ZcTmacI2Matrix *mat,
+    const float          *x_col_major,
+    uint32_t              batch_n,
+    float                *y_col_major
+) {
+    uint32_t M;
+    uint32_t K;
+    uint32_t kg_cnt;
+    uint32_t kg;
+    uint32_t bn;
+    uint32_t m;
+
+    if (!mat || !mat->packed_k_major || !x_col_major || !y_col_major ||
+        mat->rows == 0u || mat->cols == 0u || batch_n == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+
+    M      = mat->rows;
+    K      = mat->cols;
+    kg_cnt = mat->k_groups;
+    for (bn = 0u; bn < batch_n; ++bn) {
+        float *yn = y_col_major + ((size_t)bn * (size_t)M);
+        for (m = 0u; m < M; ++m) {
+            yn[m] = 0.0f;
+        }
+    }
+
+    /* K -> N -> M register-tiled loop order: LUT stays pinned in SIMD registers across M! */
+    for (kg = 0u; kg < kg_cnt; ++kg) {
+        const uint32_t kbase = kg * 4u;
+        const uint8_t *w_col = mat->packed_k_major + ((size_t)kg * (size_t)M);
+
+        for (bn = 0u; bn < batch_n; ++bn) {
+            const float *xn = x_col_major + ((size_t)bn * (size_t)K);
+            float       *yn = y_col_major + ((size_t)bn * (size_t)M);
+            float x0 = (kbase + 0u < K) ? xn[kbase + 0u] : 0.0f;
+            float x1 = (kbase + 1u < K) ? xn[kbase + 1u] : 0.0f;
+            float x2 = (kbase + 2u < K) ? xn[kbase + 2u] : 0.0f;
+            float x3 = (kbase + 3u < K) ? xn[kbase + 3u] : 0.0f;
+            int8_t lut_i8[16];
+            float  lscale = 0.0f;
+
+            zc_tmac_build_lut16_i8(x0, x1, x2, x3, lut_i8, &lscale);
+            if (lscale == 0.0f) {
+                continue;
+            }
+
+            m = 0u;
+#if ZC_SUBBIT_HAS_AVX2
+            {
+                const __m128i vtbl128 = _mm_loadu_si128((const __m128i *)lut_i8);
+                const __m256i vtbl    = _mm256_broadcastsi128_si256(vtbl128);
+                const __m256i vmask0f = _mm256_set1_epi8(0x0F);
+                const __m256  vscale  = _mm256_set1_ps(lscale);
+
+                for (; m + 32u <= M; m += 32u) {
+                    __m256i raw  = _mm256_loadu_si256((const __m256i *)(w_col + m));
+                    __m256i pidx = _mm256_and_si256(raw, vmask0f);
+                    __m256i nidx = _mm256_and_si256(_mm256_srli_epi16(raw, 4), vmask0f);
+                    __m256i vp   = _mm256_shuffle_epi8(vtbl, pidx);
+                    __m256i vn   = _mm256_shuffle_epi8(vtbl, nidx);
+
+                    __m128i vp_lo = _mm256_castsi256_si128(vp);
+                    __m128i vp_hi = _mm256_extracti128_si256(vp, 1);
+                    __m128i vn_lo = _mm256_castsi256_si128(vn);
+                    __m128i vn_hi = _mm256_extracti128_si256(vn, 1);
+
+                    __m256i d0 = _mm256_sub_epi32(_mm256_cvtepi8_epi32(vp_lo), _mm256_cvtepi8_epi32(vn_lo));
+                    __m256i d1 = _mm256_sub_epi32(_mm256_cvtepi8_epi32(_mm_srli_si128(vp_lo, 8)),
+                                                  _mm256_cvtepi8_epi32(_mm_srli_si128(vn_lo, 8)));
+                    __m256i d2 = _mm256_sub_epi32(_mm256_cvtepi8_epi32(vp_hi), _mm256_cvtepi8_epi32(vn_hi));
+                    __m256i d3 = _mm256_sub_epi32(_mm256_cvtepi8_epi32(_mm_srli_si128(vp_hi, 8)),
+                                                  _mm256_cvtepi8_epi32(_mm_srli_si128(vn_hi, 8)));
+
+                    _mm256_storeu_ps(yn + m + 0u,  _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), vscale, _mm256_loadu_ps(yn + m + 0u)));
+                    _mm256_storeu_ps(yn + m + 8u,  _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), vscale, _mm256_loadu_ps(yn + m + 8u)));
+                    _mm256_storeu_ps(yn + m + 16u, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d2), vscale, _mm256_loadu_ps(yn + m + 16u)));
+                    _mm256_storeu_ps(yn + m + 24u, _mm256_fmadd_ps(_mm256_cvtepi32_ps(d3), vscale, _mm256_loadu_ps(yn + m + 24u)));
+                }
+            }
+#elif ZC_SUBBIT_HAS_NEON
+            {
+                const int8x16_t   vtbl    = vld1q_s8(lut_i8);
+                const uint8x16_t  vmask0f = vdupq_n_u8(0x0Fu);
+                const float32x4_t vscale  = vdupq_n_f32(lscale);
+
+                for (; m + 16u <= M; m += 16u) {
+                    uint8x16_t raw  = vld1q_u8(w_col + m);
+                    uint8x16_t pidx = vandq_u8(raw, vmask0f);
+                    uint8x16_t nidx = vshrq_n_u8(raw, 4);
+                    int8x16_t  vp   = vqtbl1q_s8(vtbl, pidx);
+                    int8x16_t  vn   = vqtbl1q_s8(vtbl, nidx);
+
+                    int16x8_t d_lo = vsubl_s8(vget_low_s8(vp), vget_low_s8(vn));
+                    int16x8_t d_hi = vsubl_s8(vget_high_s8(vp), vget_high_s8(vn));
+
+                    float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(d_lo)));
+                    float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(d_lo)));
+                    float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(d_hi)));
+                    float32x4_t f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(d_hi)));
+
+                    vst1q_f32(yn + m + 0u,  vfmaq_f32(vld1q_f32(yn + m + 0u),  f0, vscale));
+                    vst1q_f32(yn + m + 4u,  vfmaq_f32(vld1q_f32(yn + m + 4u),  f1, vscale));
+                    vst1q_f32(yn + m + 8u,  vfmaq_f32(vld1q_f32(yn + m + 8u),  f2, vscale));
+                    vst1q_f32(yn + m + 12u, vfmaq_f32(vld1q_f32(yn + m + 12u), f3, vscale));
+                }
+            }
+#endif
+            for (; m < M; ++m) {
+                uint8_t packed_b = w_col[m];
+                int32_t diff = (int32_t)lut_i8[packed_b & 0x0Fu]
+                             - (int32_t)lut_i8[(packed_b >> 4u) & 0x0Fu];
+                yn[m] += lscale * (float)diff;
+            }
+        }
+    }
+
+    if (mat->row_scale != NULL) {
+        for (bn = 0u; bn < batch_n; ++bn) {
+            float *yn = y_col_major + ((size_t)bn * (size_t)M);
+            for (m = 0u; m < M; ++m) {
+                yn[m] *= mat->row_scale[m];
+            }
+        }
+    }
+    return ZC_SUBBIT_OK;
+}
+
+static inline int zc_tmac_gemv_i2_f32(
+    const ZcTmacI2Matrix *mat,
+    const float          *x,
+    float                *y
+) {
+    return zc_tmac_gemm_i2_f32(mat, x, 1u, y);
+}
+
+/* ============================================================================
+ * Mode 8: LittleBit-2 Tri-Scale + Orthogonal Hadamard / Joint-ITQ Packing
+ *         (`zc_littlebit2_pack`, `zc_littlebit2_gemv_f32`)
+ *
+ *   Absorbs orthogonal Hadamard + Joint-ITQ Givens rotation `R` (`R * R^T = I`)
+ *   into latent binary factors `B1, B2` at pack time -> ZERO inference-time
+ *   rotation overhead at `~0.1 - 0.5 bpw`!
+ * ============================================================================ */
+
+static inline float zc_subbit_sqrtf(float x) {
+    uint32_t bits;
+    uint32_t guess_bits;
+    float    y;
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    bits       = zc_subbit_f32_to_u32(x);
+    guess_bits = (bits >> 1u) + 0x1FC00000u;
+    y = zc_subbit_u32_to_f32(guess_bits);
+    y = 0.5f * (y + (x / y));
+    y = 0.5f * (y + (x / y));
+    y = 0.5f * (y + (x / y));
+    y = 0.5f * (y + (x / y));
+    return y;
+}
+
+/* Normalized in-place Fast Walsh-Hadamard Transform (`H * H = I`) for power-of-2 `n_pow2`. */
+static inline int zc_littlebit2_fwht_f32(float *vec, uint32_t n_pow2) {
+    uint32_t h;
+    uint32_t i;
+    float    inv_sqrt;
+    if (!vec || n_pow2 == 0u || (n_pow2 & (n_pow2 - 1u)) != 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    if (n_pow2 == 1u) {
+        return ZC_SUBBIT_OK;
+    }
+    for (h = 1u; h < n_pow2; h <<= 1u) {
+        uint32_t step = h << 1u;
+        for (i = 0u; i < n_pow2; i += step) {
+            uint32_t j;
+            for (j = i; j < i + h; ++j) {
+                float a = vec[j];
+                float b = vec[j + h];
+                vec[j]     = a + b;
+                vec[j + h] = a - b;
+            }
+        }
+    }
+    inv_sqrt = 1.0f / zc_subbit_sqrtf((float)n_pow2);
+    for (i = 0u; i < n_pow2; ++i) {
+        vec[i] *= inv_sqrt;
+    }
+    return ZC_SUBBIT_OK;
+}
+
+static inline size_t zc_littlebit2_pack_scratch_floats(
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t rank
+) {
+    return ((size_t)rows * (size_t)cols)
+         + ((size_t)rows * (size_t)rank)
+         + ((size_t)rank * (size_t)cols)
+         + (size_t)rows + (size_t)cols + (size_t)rank;
+}
+
+/*
+ * Offline LittleBit-2 packer with tri-scale `(s_r, s_z, s_c)` + orthogonal
+ * Hadamard / Joint-ITQ rotation absorbed into `(B1, B2)` (0 malloc!).
+ */
+static inline int zc_littlebit2_pack(
+    const float       *w_f32,
+    uint32_t           rows,
+    uint32_t           cols,
+    uint32_t           rank,
+    uint32_t           num_factors,
+    uint64_t          *out_b1_bits,
+    uint64_t          *out_b2_bits,
+    float             *out_sr,
+    float             *out_sz,
+    float             *out_sc,
+    ZcLittleBitFactor *out_factors,
+    ZcLittleBitMatrix *out_mat,
+    float             *scratch,
+    size_t             scratch_len
+) {
+    size_t   req;
+    uint32_t b1_words;
+    uint32_t b2_words;
+    uint32_t r_pow2;
+    float   *res_mat;
+    float   *u_mat;
+    float   *v_mat;
+    float   *u_vec;
+    float   *v_vec;
+    float   *tmp_r;
+    uint32_t c;
+
+    if (!w_f32 || !out_b1_bits || !out_b2_bits || !out_sr || !out_sz || !out_sc ||
+        !out_factors || !out_mat || !scratch ||
+        rows == 0u || cols == 0u || rank == 0u || num_factors == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    req = zc_littlebit2_pack_scratch_floats(rows, cols, rank);
+    if (scratch_len < req) {
+        return ZC_SUBBIT_ERR_SCRATCH;
+    }
+
+    b1_words = zc_littlebit_words(rank);
+    b2_words = zc_littlebit_words(cols);
+
+    r_pow2 = 1u;
+    while ((r_pow2 << 1u) <= rank) {
+        r_pow2 <<= 1u;
+    }
+
+    res_mat = scratch;
+    u_mat   = res_mat + ((size_t)rows * (size_t)cols);
+    v_mat   = u_mat   + ((size_t)rows * (size_t)rank);
+    u_vec   = v_mat   + ((size_t)rank * (size_t)cols);
+    v_vec   = u_vec   + (size_t)rows;
+    tmp_r   = v_vec   + (size_t)cols;
+
+    memcpy(res_mat, w_f32, (size_t)rows * (size_t)cols * sizeof(float));
+
+    for (c = 0u; c < num_factors; ++c) {
+        uint64_t *b1_c = out_b1_bits + ((size_t)c * (size_t)rows * (size_t)b1_words);
+        uint64_t *b2_c = out_b2_bits + ((size_t)c * (size_t)rank * (size_t)b2_words);
+        float    *sr_c = out_sr + ((size_t)c * (size_t)rows);
+        float    *sz_c = out_sz + ((size_t)c * (size_t)rank);
+        float    *sc_c = out_sc + ((size_t)c * (size_t)cols);
+        uint32_t  i;
+        uint32_t  j;
+        uint32_t  k;
+
+        /* 1. Column scale s_c[j] = absmean(R[:, j]), normalize residual columns. */
+        for (j = 0u; j < cols; ++j) {
+            float asum = 0.0f;
+            for (i = 0u; i < rows; ++i) {
+                asum += zc_subbit_fabsf(res_mat[(size_t)i * (size_t)cols + (size_t)j]);
+            }
+            float sc = asum / (float)rows;
+            sc_c[j] = (sc > 1e-7f) ? sc : 1.0f;
+            {
+                float inv_sc = 1.0f / sc_c[j];
+                for (i = 0u; i < rows; ++i) {
+                    res_mat[(size_t)i * (size_t)cols + (size_t)j] *= inv_sc;
+                }
+            }
+        }
+
+        /* 2. Extract rank-r latent factors U[m x r], V[r x n] via deflated power iteration. */
+        for (k = 0u; k < rank; ++k) {
+            uint32_t it;
+            float    v_norm = 0.0f;
+            for (j = 0u; j < cols; ++j) {
+                /* Deterministic non-degenerate seed per rank component */
+                uint32_t h = ((k + 1u) * 2654435761u) ^ ((j + 1u) * 2246822519u);
+                v_vec[j] = ((h & 1u) != 0u) ? 1.0f : -1.0f;
+            }
+            for (it = 0u; it < 5u; ++it) {
+                float u_norm2 = 0.0f;
+                for (i = 0u; i < rows; ++i) {
+                    const float *rrow = res_mat + ((size_t)i * (size_t)cols);
+                    float acc = 0.0f;
+                    for (j = 0u; j < cols; ++j) {
+                        acc += rrow[j] * v_vec[j];
+                    }
+                    u_vec[i] = acc;
+                    u_norm2 += acc * acc;
+                }
+                if (u_norm2 <= 1e-24f) {
+                    for (i = 0u; i < rows; ++i) { u_vec[i] = 0.0f; }
+                    for (j = 0u; j < cols; ++j) { v_vec[j] = 0.0f; }
+                    break;
+                }
+                {
+                    float inv_u = 1.0f / zc_subbit_sqrtf(u_norm2);
+                    for (i = 0u; i < rows; ++i) { u_vec[i] *= inv_u; }
+                }
+                {
+                    float v_norm2 = 0.0f;
+                    for (j = 0u; j < cols; ++j) {
+                        float acc = 0.0f;
+                        for (i = 0u; i < rows; ++i) {
+                            acc += res_mat[(size_t)i * (size_t)cols + (size_t)j] * u_vec[i];
+                        }
+                        v_vec[j] = acc;
+                        v_norm2 += acc * acc;
+                    }
+                    v_norm = zc_subbit_sqrtf(v_norm2);
+                    if (v_norm <= 1e-12f) {
+                        for (j = 0u; j < cols; ++j) { v_vec[j] = 0.0f; }
+                        break;
+                    }
+                    if (it + 1u < 5u) {
+                        float inv_v = 1.0f / v_norm;
+                        for (j = 0u; j < cols; ++j) { v_vec[j] *= inv_v; }
+                    }
+                }
+            }
+            /* Split singular magnitude symmetrically: U[:, k] = sqrt(sigma)*u, V[k, :] = v/sqrt(sigma). */
+            {
+                float s_half = (v_norm > 1e-12f) ? zc_subbit_sqrtf(v_norm) : 0.0f;
+                float inv_s  = (s_half > 1e-12f) ? (1.0f / s_half) : 0.0f;
+                for (i = 0u; i < rows; ++i) {
+                    float ui = u_vec[i] * s_half;
+                    u_mat[(size_t)i * (size_t)rank + (size_t)k] = ui;
+                }
+                for (j = 0u; j < cols; ++j) {
+                    float vj = v_vec[j] * inv_s;
+                    v_mat[(size_t)k * (size_t)cols + (size_t)j] = vj;
+                }
+                /* Deflate res_mat for next rank component */
+                for (i = 0u; i < rows; ++i) {
+                    float ui = u_vec[i];
+                    float *rrow = res_mat + ((size_t)i * (size_t)cols);
+                    for (j = 0u; j < cols; ++j) {
+                        rrow[j] -= ui * v_vec[j];
+                    }
+                }
+            }
+        }
+
+        /* 3. Orthogonal Walsh-Hadamard + Joint-ITQ Givens rotation in latent rank space:
+         *    U_rot = U * R, V_rot = R^T * V  (R * R^T = I => U_rot * V_rot == U * V!). */
+        if (r_pow2 > 1u) {
+            for (i = 0u; i < rows; ++i) {
+                (void)zc_littlebit2_fwht_f32(u_mat + ((size_t)i * (size_t)rank), r_pow2);
+            }
+            for (j = 0u; j < cols; ++j) {
+                for (k = 0u; k < r_pow2; ++k) {
+                    tmp_r[k] = v_mat[(size_t)k * (size_t)cols + (size_t)j];
+                }
+                (void)zc_littlebit2_fwht_f32(tmp_r, r_pow2);
+                for (k = 0u; k < r_pow2; ++k) {
+                    v_mat[(size_t)k * (size_t)cols + (size_t)j] = tmp_r[k];
+                }
+            }
+
+            /* 2 Joint-ITQ orthogonal Givens sweeps maximizing alignment of (U, V) with {-1, +1}. */
+            for (uint32_t sweep = 0u; sweep < 2u; ++sweep) {
+                uint32_t offset = sweep & 1u;
+                for (k = offset; k + 1u < r_pow2; k += 2u) {
+                    float c_sum = 0.0f;
+                    float s_sum = 0.0f;
+                    for (i = 0u; i < rows; ++i) {
+                        float a = u_mat[(size_t)i * (size_t)rank + (size_t)k];
+                        float b = u_mat[(size_t)i * (size_t)rank + (size_t)(k + 1u)];
+                        float sa = (a >= 0.0f) ? 1.0f : -1.0f;
+                        float sb = (b >= 0.0f) ? 1.0f : -1.0f;
+                        c_sum += (a * sa) + (b * sb);
+                        s_sum += (b * sa) - (a * sb);
+                    }
+                    for (j = 0u; j < cols; ++j) {
+                        float a = v_mat[(size_t)k * (size_t)cols + (size_t)j];
+                        float b = v_mat[(size_t)(k + 1u) * (size_t)cols + (size_t)j];
+                        float sa = (a >= 0.0f) ? 1.0f : -1.0f;
+                        float sb = (b >= 0.0f) ? 1.0f : -1.0f;
+                        c_sum += (a * sa) + (b * sb);
+                        s_sum += (b * sa) - (a * sb);
+                    }
+                    {
+                        float norm = zc_subbit_sqrtf((c_sum * c_sum) + (s_sum * s_sum));
+                        if (norm > 1e-12f) {
+                            float cg = c_sum / norm;
+                            float sg = s_sum / norm;
+                            for (i = 0u; i < rows; ++i) {
+                                float *ur = u_mat + ((size_t)i * (size_t)rank);
+                                float a = ur[k];
+                                float b = ur[k + 1u];
+                                ur[k]      = (cg * a) + (sg * b);
+                                ur[k + 1u] = (-sg * a) + (cg * b);
+                            }
+                            for (j = 0u; j < cols; ++j) {
+                                float a = v_mat[(size_t)k * (size_t)cols + (size_t)j];
+                                float b = v_mat[(size_t)(k + 1u) * (size_t)cols + (size_t)j];
+                                v_mat[(size_t)k * (size_t)cols + (size_t)j]        = (cg * a) + (sg * b);
+                                v_mat[(size_t)(k + 1u) * (size_t)cols + (size_t)j] = (-sg * a) + (cg * b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 4. Pack binary signs (B1, B2) and fit tri-scale (s_r, s_z, s_c). */
+        for (i = 0u; i < rows; ++i) {
+            const float *ur = u_mat + ((size_t)i * (size_t)rank);
+            float asum = 0.0f;
+            for (k = 0u; k < rank; ++k) {
+                asum += zc_subbit_fabsf(ur[k]);
+            }
+            sr_c[i] = asum / (float)rank;
+            zc_littlebit_pack_signs_f32(ur, rank, b1_c + ((size_t)i * (size_t)b1_words));
+        }
+        for (k = 0u; k < rank; ++k) {
+            const float *vr = v_mat + ((size_t)k * (size_t)cols);
+            float asum = 0.0f;
+            for (j = 0u; j < cols; ++j) {
+                asum += zc_subbit_fabsf(vr[j]);
+            }
+            sz_c[k] = asum / (float)cols;
+            zc_littlebit_pack_signs_f32(vr, cols, b2_c + ((size_t)k * (size_t)b2_words));
+        }
+
+        /* Optimal least-squares factor scale alpha_c absorbed into sz_c (guarantees monotone MSE drop). */
+        {
+            float num = 0.0f;
+            float den = 0.0f;
+            for (i = 0u; i < rows; ++i) {
+                const float    *rrow = res_mat + ((size_t)i * (size_t)cols);
+                const float    *ur   = u_mat + ((size_t)i * (size_t)rank);
+                const uint64_t *b1r  = b1_c + ((size_t)i * (size_t)b1_words);
+                float           sr_i = sr_c[i];
+                for (j = 0u; j < cols; ++j) {
+                    float uv_ij = 0.0f;
+                    float q_ij  = 0.0f;
+                    for (k = 0u; k < rank; ++k) {
+                        uv_ij += ur[k] * v_mat[(size_t)k * (size_t)cols + (size_t)j];
+                        {
+                            float b1s = (float)zc_littlebit_get_sign(b1r, k);
+                            float b2s = (float)zc_littlebit_get_sign(b2_c + ((size_t)k * (size_t)b2_words), j);
+                            q_ij += b1s * sz_c[k] * b2s;
+                        }
+                    }
+                    {
+                        float t_ij = rrow[j] + uv_ij;
+                        float fq   = sr_i * q_ij;
+                        num += t_ij * fq;
+                        den += fq * fq;
+                    }
+                }
+            }
+            if (den > 1e-24f) {
+                float alpha_c = num / den;
+                for (k = 0u; k < rank; ++k) {
+                    sz_c[k] *= alpha_c;
+                }
+            }
+        }
+
+        out_factors[c].b1_bits  = b1_c;
+        out_factors[c].b2_bits  = b2_c;
+        out_factors[c].s_r      = sr_c;
+        out_factors[c].s_z      = sz_c;
+        out_factors[c].s_c      = sc_c;
+        out_factors[c].rank     = rank;
+        out_factors[c].b1_words = b1_words;
+        out_factors[c].b2_words = b2_words;
+
+        /* 5. Recompute exact residual for factor c+1: W - sum_{t<=c} Factor_t. */
+        if (c + 1u < num_factors) {
+            for (i = 0u; i < rows; ++i) {
+                float *rrow = res_mat + ((size_t)i * (size_t)cols);
+                const float *ur = u_mat + ((size_t)i * (size_t)rank);
+                const uint64_t *b1r = b1_c + ((size_t)i * (size_t)b1_words);
+                float sr_i = sr_c[i];
+                for (j = 0u; j < cols; ++j) {
+                    float uv_ij = 0.0f;
+                    float q_ij  = 0.0f;
+                    for (k = 0u; k < rank; ++k) {
+                        uv_ij += ur[k] * v_mat[(size_t)k * (size_t)cols + (size_t)j];
+                        {
+                            float b1s = (float)zc_littlebit_get_sign(b1r, k);
+                            float b2s = (float)zc_littlebit_get_sign(b2_c + ((size_t)k * (size_t)b2_words), j);
+                            q_ij += b1s * sz_c[k] * b2s;
+                        }
+                    }
+                    rrow[j] = (rrow[j] + uv_ij - (sr_i * q_ij)) * sc_c[j];
+                }
+            }
+        }
+    }
+
+    out_mat->factors     = out_factors;
+    out_mat->num_factors = num_factors;
+    out_mat->rows        = rows;
+    out_mat->cols        = cols;
+    return ZC_SUBBIT_OK;
+}
+
+/* Zero-rotation-overhead LittleBit-2 inference GEMV (orthogonal R absorbed at pack time). */
+static inline int zc_littlebit2_gemv_f32(
+    const ZcLittleBitMatrix *mat,
+    const float             *x,
+    float                   *y,
+    float                   *scratch,
+    size_t                   scratch_len
+) {
+    return zc_littlebit_gemv_f32(mat, x, y, scratch, scratch_len);
+}
+
 #ifdef __cplusplus
 }
 #endif

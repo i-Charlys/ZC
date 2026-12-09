@@ -914,12 +914,301 @@ static void run_benchmarks(void) {
     g_bench_sink = acc;
 }
 
+/* ============================================================================
+ * WAVE 2 TESTS & BENCHMARKS (Pillars 5, 6, 7):
+ *   - PGM-Index (PVLDB 2020) exact integer Q32.32 PLA index
+ *   - FlatTape contiguous O(1) open <-> close jump array
+ *   - 1-Lipschitz Continuous Proxy SDF (Galin 2025)
+ * ============================================================================ */
+
+#define PGM_TEST_N      65536u
+#define PGM_MAX_SEGS    8192u
+#define TAPE_MAX_NODES  8192u
+#define TAPE_MAX_DEPTH  256u
+
+static uint64_t       g_pgm_keys[PGM_TEST_N];
+static ZcPgmSegment   g_pgm_segs[PGM_MAX_SEGS];
+static ZcFlatTapeNode g_tape_nodes[TAPE_MAX_NODES];
+static uint32_t       g_tape_stack[TAPE_MAX_DEPTH];
+
+static size_t ref_lower_bound_u64(const uint64_t *arr, size_t n, uint64_t key) {
+    size_t lo = 0u;
+    size_t hi = n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1u);
+        if (arr[mid] < key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+static void test_wave2_pgm_index(void) {
+    TestRng rng = { 0xCAFE1234ABCD5678ULL };
+
+    /* 1. Reject unsorted input */
+    {
+        uint64_t bad[3] = { 10ULL, 5ULL, 20ULL };
+        ZcPgmIndex bad_idx = zc_pgm_empty();
+        assert(!zc_pgm_build(&bad_idx, bad, 3u, 4u, g_pgm_segs, PGM_MAX_SEGS));
+    }
+
+    /* 2. Build non-linear clustered 65,536-key sorted array with wide 40-bit gaps */
+    uint64_t cur = 1000ULL;
+    for (size_t i = 0u; i < PGM_TEST_N; ++i) {
+        uint64_t step = 1ULL + (rng_next_u64(&rng) % 17ULL);
+        if ((i & 1023u) == 0u) {
+            step += (1ULL << 20u); /* non-linear regime jump */
+        }
+        if ((i & 8191u) == 4096u) {
+            step += (1ULL << 34u); /* huge 34-bit gap testing overflow-free mul_shr32 */
+        }
+        cur += step;
+        g_pgm_keys[i] = cur;
+    }
+
+    const uint32_t eps_vals[2] = { 16u, 64u };
+    for (size_t ei = 0u; ei < 2u; ++ei) {
+        uint32_t eps = eps_vals[ei];
+        ZcPgmIndex idx = zc_pgm_empty();
+        assert(zc_pgm_build(&idx, g_pgm_keys, PGM_TEST_N, eps, g_pgm_segs, PGM_MAX_SEGS));
+        assert(idx.num_segments > 0u && idx.num_segments < 4096u);
+
+        /* Exhaustive exact [pos - eps, pos + eps] window containment over ALL 65,536 keys! */
+        for (size_t i = 0u; i < PGM_TEST_N; ++i) {
+            size_t w_lo = 0u, w_hi = 0u, pos = 0u;
+            assert(zc_pgm_query(&idx, g_pgm_keys[i], &w_lo, &w_hi, &pos));
+            assert(i >= w_lo && i <= w_hi);
+            assert(w_hi - w_lo <= ((size_t)2u * (size_t)eps));
+            assert(zc_pgm_lower_bound(&idx, g_pgm_keys, g_pgm_keys[i]) == i);
+        }
+
+        /* Absent keys + extreme boundary queries (0, key0-1, key_last+1, UINT64_MAX) */
+        assert(zc_pgm_lower_bound(&idx, g_pgm_keys, 0ULL) == 0u);
+        assert(zc_pgm_lower_bound(&idx, g_pgm_keys, g_pgm_keys[0] - 1ULL) == 0u);
+        assert(zc_pgm_lower_bound(&idx, g_pgm_keys, g_pgm_keys[PGM_TEST_N - 1u] + 1ULL) == PGM_TEST_N);
+        assert(zc_pgm_lower_bound(&idx, g_pgm_keys, UINT64_MAX) == PGM_TEST_N);
+        for (size_t q = 0u; q < 4096u; ++q) {
+            size_t ref_i = (size_t)(rng_next_u64(&rng) % (PGM_TEST_N - 1u));
+            uint64_t mid_k = g_pgm_keys[ref_i] + ((g_pgm_keys[ref_i + 1u] - g_pgm_keys[ref_i]) >> 1u);
+            assert(zc_pgm_lower_bound(&idx, g_pgm_keys, mid_k) ==
+                   ref_lower_bound_u64(g_pgm_keys, PGM_TEST_N, mid_k));
+        }
+
+        if (eps == 32u || eps == 16u) {
+#ifdef ZC_UMEM_FAST_SAN
+            const uint64_t q_iters = 20000ULL;
+#else
+            const uint64_t q_iters = 500000ULL;
+#endif
+            uint64_t q_acc = 0ULL;
+            double t0 = now_sec();
+            for (uint64_t qi = 0u; qi < q_iters; ++qi) {
+                uint64_t k = g_pgm_keys[(qi * 7919ULL) & (PGM_TEST_N - 1u)];
+                q_acc += (uint64_t)zc_pgm_lower_bound(&idx, g_pgm_keys, k);
+            }
+            double dt_pgm = now_sec() - t0;
+
+            t0 = now_sec();
+            for (uint64_t qi = 0u; qi < q_iters; ++qi) {
+                uint64_t k = g_pgm_keys[(qi * 7919ULL) & (PGM_TEST_N - 1u)];
+                q_acc += (uint64_t)ref_lower_bound_u64(g_pgm_keys, PGM_TEST_N, k);
+            }
+            double dt_bs = now_sec() - t0;
+            g_bench_sink ^= q_acc;
+            printf("BENCH_W2|PGM-Index (N=65k, eps=%u)|%zu segs (%zu B)|%.2f ns/q|vs %.2f ns bsearch (0 float, 0 heap)\n",
+                   eps, idx.num_segments, idx.num_segments * sizeof(ZcPgmSegment),
+                   (dt_pgm * 1e9) / (double)q_iters, (dt_bs * 1e9) / (double)q_iters);
+        }
+    }
+
+    printf("[PASS] Test 5 (Wave 2) — PGM-Index (PVLDB 2020): 65,536/65,536 exact [pos-eps, pos+eps] + 4096 absent keys\n");
+}
+
+static void test_wave2_flattape(void) {
+    ZcFlatTape tape;
+    assert(zc_flattape_init(&tape, g_tape_nodes, TAPE_MAX_NODES, g_tape_stack, TAPE_MAX_DEPTH));
+
+    /* Build root object containing:
+     *   child 0: scalar int64(42)
+     *   child 1: huge nested subtree (depth 64 chain + 2048-element array)
+     *   child 2: trailing sentinel scalar int64(9999) */
+    uint32_t root_open = 0u, scalar0 = 0u, sub_open = 0u, sub_close = 0u, sentinel_idx = 0u, root_close = 0u;
+    assert(zc_flattape_open_container(&tape, true, &root_open));
+    assert(zc_flattape_push_scalar(&tape, ZC_TAPE_INT64, 0u, 42ULL, &scalar0));
+
+    assert(zc_flattape_open_container(&tape, true, &sub_open));
+    /* Nest 64 alternating obj/arr containers */
+    for (uint32_t d = 0u; d < 64u; ++d) {
+        assert(zc_flattape_open_container(&tape, (d & 1u) == 0u, NULL));
+    }
+    /* Push 2048 scalars at depth 66 */
+    for (uint32_t k = 0u; k < 2048u; ++k) {
+        assert(zc_flattape_push_scalar(&tape, ZC_TAPE_INT64, k, (uint64_t)k * 3ULL, NULL));
+    }
+    /* Mismatched close must fail cleanly without corrupting depth */
+    assert(!zc_flattape_close_container(&tape, true, NULL)); /* innermost d=63 is ARR! */
+    for (uint32_t d = 64u; d > 0u; --d) {
+        assert(zc_flattape_close_container(&tape, ((d - 1u) & 1u) == 0u, NULL));
+    }
+    assert(zc_flattape_close_container(&tape, true, &sub_close));
+
+    assert(zc_flattape_push_scalar(&tape, ZC_TAPE_INT64, 0u, 9999ULL, &sentinel_idx));
+    assert(zc_flattape_close_container(&tape, true, &root_close));
+
+    assert(zc_flattape_is_balanced(&tape));
+    assert(tape.nodes[root_open].aux == root_close && tape.nodes[root_close].aux == root_open);
+    assert(tape.nodes[sub_open].aux == sub_close && tape.nodes[sub_close].aux == sub_open);
+
+    /* O(1) subtree skip jumps directly over all 2,178 nested nodes straight to sentinel_idx! */
+    uint32_t after_scalar = 0u;
+    uint32_t after_sub    = 0u;
+    uint32_t after_root   = 0u;
+    assert(zc_flattape_skip_subtree(&tape, scalar0, &after_scalar));
+    assert(after_scalar == sub_open);
+    assert(zc_flattape_skip_subtree(&tape, sub_open, &after_sub));
+    assert(after_sub == sentinel_idx);
+    assert(tape.nodes[after_sub].payload == 9999ULL);
+    assert(zc_flattape_skip_subtree(&tape, root_open, &after_root));
+    assert(after_root == tape.len);
+
+    printf("[PASS] Test 6 (Wave 2) — FlatTape (%u nodes, depth=66, O(1) skip_subtree %u -> %u, 100%% balanced)\n",
+           tape.len, sub_open, after_sub);
+}
+
+typedef struct TestCsgCtx {
+    uint64_t subtree_evals;
+} TestCsgCtx;
+
+/* Cheap 1-Lipschitz bounding sphere V: radius = 2.0 centered at origin. */
+static float test_sdf_bounds_sphere(float x, float y, float z, void *ctx) {
+    (void)ctx;
+    return zc_sdf_sphere(x, y, z, 0.0f, 0.0f, 0.0f, 2.0f);
+}
+
+/* Complex 16-sphere CSG union subtree strictly contained inside V (max center+r <= 1.75 <= 2.0). */
+static float test_sdf_complex_csg(float x, float y, float z, void *raw_ctx) {
+    TestCsgCtx *ctx = (TestCsgCtx *)raw_ctx;
+    if (ctx != NULL) {
+        ctx->subtree_evals += 1ULL;
+    }
+    static const float offsets[16][3] = {
+        { 0.9f,  0.0f,  0.0f}, {-0.9f,  0.0f,  0.0f}, { 0.0f,  0.9f,  0.0f}, { 0.0f, -0.9f,  0.0f},
+        { 0.0f,  0.0f,  0.9f}, { 0.0f,  0.0f, -0.9f}, { 0.6f,  0.6f,  0.6f}, {-0.6f,  0.6f,  0.6f},
+        { 0.6f, -0.6f,  0.6f}, {-0.6f, -0.6f,  0.6f}, { 0.6f,  0.6f, -0.6f}, {-0.6f,  0.6f, -0.6f},
+        { 0.6f, -0.6f, -0.6f}, {-0.6f, -0.6f, -0.6f}, { 0.3f, -0.4f,  0.5f}, {-0.3f,  0.4f, -0.5f}
+    };
+    float best = zc_sdf_sphere(x, y, z, offsets[0][0], offsets[0][1], offsets[0][2], 0.55f);
+    for (uint32_t i = 1u; i < 16u; ++i) {
+        float d = zc_sdf_sphere(x, y, z, offsets[i][0], offsets[i][1], offsets[i][2], 0.55f);
+        if (d < best) {
+            best = d;
+        }
+    }
+    return best;
+}
+
+static void test_wave2_sdf_proxy(void) {
+    TestCsgCtx ctx = { 0ULL };
+    ZcSdfProxyNode node;
+    node.bounds_fn  = test_sdf_bounds_sphere;
+    node.proxy_fn   = NULL; /* Use d_V(p) directly as 1-Lipschitz outer proxy */
+    node.subtree_fn = test_sdf_complex_csg;
+    node.delta      = 0.5f;
+    node.ctx        = &ctx;
+
+    /* 1. Points strictly outside d_V >= delta (radius >= 2.5): ZERO subtree evaluations! */
+    TestRng rng = { 0x5DF02025AABBCCDDULL };
+    for (uint32_t i = 0u; i < 1000u; ++i) {
+        float r = 2.6f + (float)(rng_next_u64(&rng) % 1000u) * 0.01f;
+        bool evaluated = true;
+        float d = zc_sdf_proxy_eval(&node, r, 0.0f, 0.0f, &evaluated);
+        assert(!evaluated);
+        float expected = r - 2.0f;
+        float diff = d - expected;
+        if (diff < 0.0f) { diff = -diff; }
+        assert(diff < 1e-5f);
+    }
+    assert(ctx.subtree_evals == 0ULL);
+
+    /* 2. Exact surface & interior match (f_sub <= 0) */
+    {
+        bool evaluated = false;
+        float d_in = zc_sdf_proxy_eval(&node, 0.9f, 0.0f, 0.0f, &evaluated);
+        assert(evaluated);
+        float d_sub = test_sdf_complex_csg(0.9f, 0.0f, 0.0f, NULL);
+        assert(d_in == d_sub);
+        assert(d_in < 0.0f);
+    }
+
+    /* 3. Global 1-Lipschitz verification: |F(p) - F(q)| <= ||p - q|| across 20,000 random pairs! */
+    float max_lip = 0.0f;
+    for (uint32_t i = 0u; i < 20000u; ++i) {
+        float px = ((float)(rng_next_u64(&rng) & 0xFFFFu) / 65535.0f) * 8.0f - 4.0f;
+        float py = ((float)(rng_next_u64(&rng) & 0xFFFFu) / 65535.0f) * 8.0f - 4.0f;
+        float pz = ((float)(rng_next_u64(&rng) & 0xFFFFu) / 65535.0f) * 8.0f - 4.0f;
+        float qx = ((float)(rng_next_u64(&rng) & 0xFFFFu) / 65535.0f) * 8.0f - 4.0f;
+        float qy = ((float)(rng_next_u64(&rng) & 0xFFFFu) / 65535.0f) * 8.0f - 4.0f;
+        float qz = ((float)(rng_next_u64(&rng) & 0xFFFFu) / 65535.0f) * 8.0f - 4.0f;
+        float dist = zc_sdf_sqrtf((px - qx) * (px - qx) + (py - qy) * (py - qy) + (pz - qz) * (pz - qz));
+        if (dist < 1e-4f) {
+            continue;
+        }
+        float fp = zc_sdf_proxy_eval(&node, px, py, pz, NULL);
+        float fq = zc_sdf_proxy_eval(&node, qx, qy, qz, NULL);
+        float df = fp - fq;
+        if (df < 0.0f) { df = -df; }
+        float lip = df / dist;
+        if (lip > max_lip) { max_lip = lip; }
+        assert(df <= dist + 1e-3f);
+    }
+    assert(max_lip <= 1.001f);
+
+    /* 4. Sphere tracing from (10, 0, 0) along (-1, 0, 0) hits exact CSG surface x = 1.45 */
+    {
+        ctx.subtree_evals = 0ULL;
+        float t = 0.0f;
+        uint32_t total_steps = 0u;
+        for (uint32_t step = 0u; step < 64u; ++step) {
+            float x = 10.0f - t;
+            float d = zc_sdf_proxy_eval(&node, x, 0.0f, 0.0f, NULL);
+            total_steps += 1u;
+            if (d < 1e-4f) {
+                break;
+            }
+            t += d;
+        }
+        float hit_x = 10.0f - t;
+        float err = hit_x - 1.45f;
+        if (err < 0.0f) { err = -err; }
+        assert(err < 1e-3f);
+        assert(ctx.subtree_evals < total_steps); /* Outer step skipped CSG subtree! */
+
+        /* Grazing ray at y = 2.75 passing outside shell: 16 steps with ZERO subtree evals! */
+        ctx.subtree_evals = 0ULL;
+        for (uint32_t step = 0u; step < 16u; ++step) {
+            float x = -8.0f + (float)step;
+            float d = zc_sdf_proxy_eval(&node, x, 2.75f, 0.0f, NULL);
+            assert(d >= 0.75f - 1e-4f);
+        }
+        assert(ctx.subtree_evals == 0ULL);
+    }
+
+    printf("[PASS] Test 7 (Wave 2) — 1-Lipschitz Continuous Proxy SDF (Galin 2025: 0 outer evals, max_lip=%.4f <= 1.0)\n",
+           (double)max_lip);
+}
+
 int main(void) {
     test_bitwise_primitives();
     test_pillar1_catalytic();
     test_pillar2_louds();
     test_pillar3_for64();
     test_pillar4_all();
+    test_wave2_pgm_index();
+    test_wave2_flattape();
+    test_wave2_sdf_proxy();
     run_benchmarks();
     printf("[ALL C11 TESTS PASSED] g_bench_sink=%" PRIu64 "\n", (uint64_t)g_bench_sink);
     return 0;

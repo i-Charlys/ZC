@@ -382,6 +382,374 @@ def verify_overlay_disjoint(plan: OverlayPlan) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# 1b. MiniMalloc (ASPLOS 2023) Exact 2D (Space x Time) ST-IR Canonical DFS
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MiniMallocResult:
+    """Result of MiniMalloc (ASPLOS 2023) exact canonical DFS 2D overlay packing."""
+
+    plan: OverlayPlan
+    greedy_overlay_bytes: int
+    minimalloc_overlay_bytes: int
+    lower_bound_bytes: int
+    dfs_nodes_visited: int
+    pruned_by_bound: int
+    pruned_by_dominance: int
+    used_fallback: bool
+    is_provably_optimal: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "greedy_overlay_bytes": self.greedy_overlay_bytes,
+            "minimalloc_overlay_bytes": self.minimalloc_overlay_bytes,
+            "saved_vs_greedy_bytes": max(
+                0, self.greedy_overlay_bytes - self.minimalloc_overlay_bytes
+            ),
+            "lower_bound_bytes": self.lower_bound_bytes,
+            "dfs_nodes_visited": self.dfs_nodes_visited,
+            "pruned_by_bound": self.pruned_by_bound,
+            "pruned_by_dominance": self.pruned_by_dominance,
+            "used_fallback": self.used_fallback,
+            "is_provably_optimal": self.is_provably_optimal,
+            "plan": self.plan.to_dict(),
+        }
+
+
+def _solve_component_minimalloc_dfs(
+    comp: Sequence[BufferSpec],
+    greedy_offsets: Mapping[str, int],
+    remaining_budget: int,
+) -> Tuple[int, Dict[str, int], int, int, int, int, bool]:
+    """Run MiniMalloc canonical gravity DFS on a single interference connected component.
+
+    Returns:
+      `(best_peak, best_offsets, lower_bound, nodes_visited, pruned_bound, pruned_dom, hit_cap)`.
+    """
+    ordered = sorted(
+        comp,
+        key=lambda b: (
+            -b.size_bytes,
+            -(b.death_phase - b.birth_phase + 1),
+            b.birth_phase,
+            b.name,
+        ),
+    )
+    n = len(ordered)
+    if n == 0:
+        return 0, {}, 0, 0, 0, 0, False
+    if n == 1:
+        b0 = ordered[0]
+        return b0.size_bytes, {b0.name: 0}, b0.size_bytes, 0, 0, 0, False
+
+    sizes = [b.size_bytes for b in ordered]
+    aligns = [b.align for b in ordered]
+    births = [b.birth_phase for b in ordered]
+    deaths = [b.death_phase for b in ordered]
+
+    adj_lists: List[List[int]] = [[] for _ in range(n)]
+    adj_masks: List[int] = [0] * n
+    for i in range(n):
+        for j in range(i + 1, n):
+            if _lifetimes_overlap(births[i], deaths[i], births[j], deaths[j]):
+                adj_lists[i].append(j)
+                adj_lists[j].append(i)
+                adj_masks[i] |= 1 << j
+                adj_masks[j] |= 1 << i
+
+    # Critical time-slice spatial lower bound: max simultaneous live bytes at any birth_phase
+    crit_times = sorted(set(births))
+    time_live_indices: List[Tuple[int, ...]] = []
+    time_live_masks: List[int] = []
+    comp_lb = max(sizes)
+    for t in crit_times:
+        idxs = tuple(i for i in range(n) if births[i] <= t <= deaths[i])
+        mask_t = 0
+        vol_t = 0
+        for i in idxs:
+            mask_t |= 1 << i
+            vol_t += sizes[i]
+        time_live_indices.append(idxs)
+        time_live_masks.append(mask_t)
+        if vol_t > comp_lb:
+            comp_lb = vol_t
+
+    # Warm-start from deterministic greedy solution (guarantees peak <= greedy always!)
+    best_off_arr = [greedy_offsets[b.name] for b in ordered]
+    best_peak = max(best_off_arr[i] + sizes[i] for i in range(n))
+    if best_peak <= comp_lb or remaining_budget <= 0:
+        return (
+            best_peak,
+            {ordered[i].name: best_off_arr[i] for i in range(n)},
+            comp_lb,
+            0,
+            0,
+            0,
+            remaining_budget <= 0 and best_peak > comp_lb,
+        )
+
+    full_mask = (1 << n) - 1
+    offsets = [0] * n
+    seen_best_peak: Dict[Tuple[int, Tuple[Tuple[int, int], ...]], int] = {}
+
+    nodes_visited = 0
+    pruned_bound = 0
+    pruned_dom = 0
+    hit_cap = False
+
+    def _dfs(
+        placed_mask: int,
+        cur_peak: int,
+        last_offset: int,
+        last_idx: int,
+    ) -> None:
+        nonlocal best_peak, best_off_arr, nodes_visited, pruned_bound, pruned_dom, hit_cap
+        if hit_cap or best_peak <= comp_lb:
+            return
+        nodes_visited += 1
+        if nodes_visited > remaining_budget:
+            hit_cap = True
+            return
+
+        if placed_mask == full_mask:
+            if cur_peak < best_peak:
+                best_peak = cur_peak
+                best_off_arr = list(offsets)
+            return
+
+        unplaced_mask = full_mask ^ placed_mask
+
+        # Dominated-solution elimination via active frontier memoization
+        frontier: List[Tuple[int, int]] = []
+        pm = placed_mask
+        while pm:
+            lsb = pm & -pm
+            p = lsb.bit_length() - 1
+            if adj_masks[p] & unplaced_mask:
+                frontier.append((p, offsets[p]))
+            pm ^= lsb
+        state_key = (placed_mask, tuple(frontier))
+        prev_seen = seen_best_peak.get(state_key)
+        if prev_seen is not None and cur_peak >= prev_seen:
+            pruned_dom += 1
+            return
+        seen_best_peak[state_key] = cur_peak
+
+        # Compute exact lowest feasible aligned offset for every unplaced buffer
+        lows: Dict[int, int] = {}
+        um = unplaced_mask
+        while um:
+            lsb = um & -um
+            u = lsb.bit_length() - 1
+            occ: List[Tuple[int, int]] = []
+            for nb in adj_lists[u]:
+                if (placed_mask >> nb) & 1:
+                    o_nb = offsets[nb]
+                    occ.append((o_nb, o_nb + sizes[nb]))
+            lu = _find_lowest_aligned_offset(sizes[u], aligns[u], occ)
+            # Single-buffer spatial lower bound
+            if lu + sizes[u] >= best_peak:
+                pruned_bound += 1
+                return
+            # Canonical gravity fixed-point pruning: if u sits strictly below last_offset
+            # with zero overlap against [last_offset, inf), u can never be pushed >= last_offset
+            if lu + sizes[u] <= last_offset:
+                pruned_dom += 1
+                return
+            lows[u] = lu
+            um ^= lsb
+
+        # Multi-buffer time-slice spatial lower-bound pruning
+        for idxs_t, mask_t in zip(time_live_indices, time_live_masks):
+            unp_t = mask_t & unplaced_mask
+            if unp_t == 0:
+                continue
+            min_low_t: Optional[int] = None
+            sum_unp_t = 0
+            for i in idxs_t:
+                if (unp_t >> i) & 1:
+                    li = lows[i]
+                    if min_low_t is None or li < min_low_t:
+                        min_low_t = li
+                    sum_unp_t += sizes[i]
+            assert min_low_t is not None
+            placed_above_t = 0
+            for i in idxs_t:
+                if (placed_mask >> i) & 1:
+                    end_i = offsets[i] + sizes[i]
+                    if end_i > min_low_t:
+                        start_i = offsets[i] if offsets[i] > min_low_t else min_low_t
+                        placed_above_t += end_i - start_i
+            if min_low_t + placed_above_t + sum_unp_t >= best_peak:
+                pruned_bound += 1
+                return
+
+        # Canonical monotonic branching: (low[u], u) > (last_offset, last_idx)
+        cands: List[Tuple[int, int, int]] = []
+        for u, lu in lows.items():
+            if lu > last_offset or (lu == last_offset and u > last_idx):
+                cands.append((lu, -sizes[u], u))
+        cands.sort()
+
+        for lu, _, u in cands:
+            if hit_cap or best_peak <= comp_lb:
+                break
+            if lu + sizes[u] >= best_peak:
+                pruned_bound += 1
+                continue
+            offsets[u] = lu
+            nxt_peak = lu + sizes[u]
+            if cur_peak > nxt_peak:
+                nxt_peak = cur_peak
+            _dfs(placed_mask | (1 << u), nxt_peak, lu, u)
+
+    _dfs(0, 0, 0, -1)
+    return (
+        best_peak,
+        {ordered[i].name: best_off_arr[i] for i in range(n)},
+        comp_lb,
+        nodes_visited,
+        pruned_bound,
+        pruned_dom,
+        hit_cap,
+    )
+
+
+def pack_overlays_minimalloc(
+    buffers: Sequence[BufferSpec],
+    *,
+    max_dfs_nodes: int = 20000,
+) -> MiniMallocResult:
+    """MiniMalloc (ASPLOS 2023) exact 2D (space x time) ST-IR overlay packer.
+
+    Combines:
+      1. Connected-component decomposition of the lifetime interference graph.
+      2. Deterministic multi-heuristic greedy warm-start (strictly guarantees
+         `minimalloc_overlay_bytes <= greedy_overlay_bytes`, even under fallback!).
+      3. Exact canonical gravity DFS with time-slice spatial lower-bound pruning
+         and frontier dominated-solution elimination.
+      4. Deterministic fallback to best-found / greedy solution if `max_dfs_nodes`
+         is reached.
+    """
+    if max_dfs_nodes < 0:
+        raise ValueError(f"max_dfs_nodes must be >= 0, got {max_dfs_nodes}")
+
+    greedy_plan = plan_phase_overlays(buffers)
+    greedy_map = greedy_plan.placement_map()
+    greedy_offsets = {name: pl.offset for name, pl in greedy_map.items()}
+    greedy_peak = greedy_plan.overlay_bytes
+
+    overlay_specs = [b for b in buffers if not b.pinned_global]
+    nonzero_specs = [b for b in overlay_specs if b.size_bytes > 0]
+
+    # Partition non-zero non-pinned buffers into interference connected components
+    n_nz = len(nonzero_specs)
+    visited = [False] * n_nz
+    components: List[List[BufferSpec]] = []
+    for i in range(n_nz):
+        if visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        comp: List[BufferSpec] = []
+        while stack:
+            cur = stack.pop()
+            bc = nonzero_specs[cur]
+            comp.append(bc)
+            for j in range(n_nz):
+                if not visited[j]:
+                    bj = nonzero_specs[j]
+                    if _lifetimes_overlap(
+                        bc.birth_phase, bc.death_phase, bj.birth_phase, bj.death_phase
+                    ):
+                        visited[j] = True
+                        stack.append(j)
+        components.append(comp)
+
+    final_offsets: Dict[str, int] = {b.name: 0 for b in overlay_specs if b.size_bytes == 0}
+    total_nodes = 0
+    total_pruned_bound = 0
+    total_pruned_dom = 0
+    global_lb = 0
+    any_fallback = False
+    final_peak = 0
+
+    for comp in components:
+        rem = max(0, max_dfs_nodes - total_nodes)
+        c_peak, c_offs, c_lb, c_nodes, c_pb, c_pd, c_cap = _solve_component_minimalloc_dfs(
+            comp, greedy_offsets, rem
+        )
+        final_offsets.update(c_offs)
+        total_nodes += c_nodes
+        total_pruned_bound += c_pb
+        total_pruned_dom += c_pd
+        if c_lb > global_lb:
+            global_lb = c_lb
+        if c_peak > final_peak:
+            final_peak = c_peak
+        if c_cap:
+            any_fallback = True
+
+    if not overlay_specs:
+        strategy = "empty"
+    elif any_fallback:
+        strategy = (
+            "minimalloc_bounded"
+            if final_peak < greedy_peak
+            else f"minimalloc_fallback_{greedy_plan.strategy}"
+        )
+    else:
+        strategy = "minimalloc_exact"
+
+    placements: List[BufferPlacement] = []
+    for b in buffers:
+        off = greedy_offsets[b.name] if b.pinned_global else final_offsets[b.name]
+        placements.append(
+            BufferPlacement(
+                name=b.name,
+                size_bytes=b.size_bytes,
+                align=b.align,
+                birth_phase=b.birth_phase,
+                death_phase=b.death_phase,
+                pinned_global=b.pinned_global,
+                offset=off,
+            )
+        )
+
+    plan = OverlayPlan(
+        placements=tuple(placements),
+        overlay_bytes=final_peak,
+        pinned_bytes=greedy_plan.pinned_bytes,
+        naive_overlay_bytes=greedy_plan.naive_overlay_bytes,
+        saved_bytes=max(0, greedy_plan.naive_overlay_bytes - final_peak),
+        max_alignment=greedy_plan.max_alignment,
+        interference_edges=greedy_plan.interference_edges,
+        strategy=strategy,
+    )
+    if not verify_overlay_disjoint(plan):
+        raise RuntimeError(
+            "internal error: MiniMalloc overlay plan failed disjointness verification"
+        )
+    if plan.overlay_bytes > greedy_peak:
+        raise RuntimeError(
+            f"internal error: MiniMalloc peak {plan.overlay_bytes} exceeded greedy {greedy_peak}"
+        )
+
+    return MiniMallocResult(
+        plan=plan,
+        greedy_overlay_bytes=greedy_peak,
+        minimalloc_overlay_bytes=plan.overlay_bytes,
+        lower_bound_bytes=global_lb,
+        dfs_nodes_visited=total_nodes,
+        pruned_by_bound=total_pruned_bound,
+        pruned_by_dominance=total_pruned_dom,
+        used_fallback=any_fallback,
+        is_provably_optimal=(not any_fallback) or (plan.overlay_bytes == global_lb),
+    )
+
+
+# ---------------------------------------------------------------------------
 # 2. Static RAM Budget Enforcer (`#[ram_budget(...)]`, E5601)
 # ---------------------------------------------------------------------------
 
@@ -2011,7 +2379,9 @@ __all__ = [
     "BufferSpec",
     "BufferPlacement",
     "OverlayPlan",
+    "MiniMallocResult",
     "plan_phase_overlays",
+    "pack_overlays_minimalloc",
     "find_overlay_conflicts",
     "verify_overlay_disjoint",
     "RamBudgetReport",

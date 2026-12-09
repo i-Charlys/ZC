@@ -1797,6 +1797,364 @@ static inline uint32_t zc_quorum_dbsp_committed_tag_p2(const ZcQuorumDbspCluster
     return (cluster != NULL) ? cluster->committed_tag.tag_p2 : 0u;
 }
 
+/* ============================================================================
+ * ENGINE 2C (Wave 2): PolarQuant L=4 Recursive Polar KV-Cache Compression
+ *                     (`ZcKvPolarVec128`, `ZcKvPolarPage`)
+ *
+ *   Compresses each d=128 key vector via 4-level recursive pairwise polar
+ *   coordinates with ZERO per-group min/max metadata:
+ *     - Level 1 (128 -> 64): 64 angles in [-pi, pi) quantized to 4 bits (32 B)
+ *     - Level 2 ( 64 -> 32): 32 angles in [0, pi/2] quantized to 2 bits ( 8 B)
+ *     - Level 3 ( 32 -> 16): 16 angles in [0, pi/2] quantized to 2 bits ( 4 B)
+ *     - Level 4 ( 16 ->  8):  8 angles in [0, pi/2] quantized to 2 bits ( 2 B)
+ *     - 8 final non-negative radii stored as unsigned UE4M4 (8 bits each, 8 B)
+ *   Dimension conservation: 8 + 64 + 56 = 128.
+ *   Exact bit budget: 64 + 256 + 112 = 432 bits = 54 B = 3.375 bits/coord!
+ *   Compression vs FP16 (256 B): 4.74x (> 4.2x); vs FP32 (512 B): 9.48x!
+ *   Certified in `lean4/ZcvidAiUltraMemV2Cert.lean`.
+ * ============================================================================ */
+
+#define ZC_KV_POLAR_VEC_DIM      128u
+#define ZC_KV_POLAR_RADII_COUNT  8u
+#define ZC_KV_POLAR_L1_BYTES     32u
+#define ZC_KV_POLAR_L234_BYTES   14u
+#define ZC_KV_POLAR_VEC_BYTES    54u
+
+typedef struct ZcKvPolarVec128 {
+    uint8_t radii_ue4m4[ZC_KV_POLAR_RADII_COUNT]; /* 8 x 8b unsigned float radii (64 bits) */
+    uint8_t angles_l1[ZC_KV_POLAR_L1_BYTES];      /* 64 x 4b L1 angles in [-pi, pi) (256 bits) */
+    uint8_t angles_l234[ZC_KV_POLAR_L234_BYTES];  /* 56 x 2b L2(32)+L3(16)+L4(8) angles (112 bits) */
+} ZcKvPolarVec128;
+
+_Static_assert(sizeof(ZcKvPolarVec128) == ZC_KV_POLAR_VEC_BYTES,
+               "ZcKvPolarVec128 must be strictly 54 bytes (432 bits = 3.375 b/coord)");
+
+typedef struct ZcKvPolarPage {
+    ZcKvPolarVec128 *k_blocks;     /* ZC_KV_PAGE_TOKENS * blocks_per_tok */
+    uint32_t         kv_dim;       /* multiple of 128 */
+    uint32_t         blocks_per_tok; /* kv_dim / 128 */
+    uint32_t         valid_tokens; /* <= ZC_KV_PAGE_TOKENS (16) */
+    uint32_t         refcnt;       /* CoW refcount mirror */
+} ZcKvPolarPage;
+
+/* Unsigned 8-bit float (UE4M4, bias=6) for non-negative PolarQuant radii: 0..992, 0 sign bit wasted. */
+static inline uint8_t zc_fabric_f32_to_ue4m4(float r) {
+    uint32_t bits;
+    int32_t  e;
+    uint32_t mant;
+    if (r <= 0.0f) {
+        return 0u;
+    }
+    bits = zc_ai_f32_to_bits(r) & 0x7FFFFFFFu;
+    e    = (int32_t)((bits >> 23u) & 0xFFu) - 127;
+    mant = bits & 0x007FFFFFu;
+    if (e >= 10) {
+        return 0xFFu;
+    }
+    if (e >= -5) {
+        int32_t  ef = e + 6;
+        uint32_t rm = mant + 0x00040000u;
+        if (rm >= 0x00800000u) {
+            rm = 0u;
+            ef += 1;
+            if (ef > 15) {
+                return 0xFFu;
+            }
+        }
+        return (uint8_t)(((uint32_t)ef << 4u) | (rm >> 19u));
+    }
+    {
+        uint32_t sub = (uint32_t)((r * 512.0f) + 0.5f);
+        if (sub >= 16u) {
+            return 0x10u;
+        }
+        return (uint8_t)sub;
+    }
+}
+
+static inline float zc_fabric_ue4m4_to_f32(uint8_t u) {
+    uint32_t ef = ((uint32_t)u >> 4u) & 0x0Fu;
+    uint32_t m  = (uint32_t)u & 0x0Fu;
+    if (ef == 0u) {
+        return (float)m * (1.0f / 512.0f);
+    }
+    return zc_ai_bits_to_f32(((ef + 121u) << 23u) | (m << 19u));
+}
+
+/* Self-contained zero-<math.h> minimax atan(t) on [0, 1] (max err < 1e-5 rad). */
+static inline float zc_fabric_atan_unit(float t) {
+    float t2 = t * t;
+    float p  = 0.0208351f;
+    p = (p * t2) - 0.0851330f;
+    p = (p * t2) + 0.1801410f;
+    p = (p * t2) - 0.3302995f;
+    p = (p * t2) + 0.9998660f;
+    return t * p;
+}
+
+static inline float zc_fabric_atan2f(float y, float x) {
+    const float pi     = 3.1415926535897932f;
+    const float half_p = 1.5707963267948966f;
+    float ax = zc_ai_fabsf(x);
+    float ay = zc_ai_fabsf(y);
+    float a;
+    if (ax <= 1e-30f && ay <= 1e-30f) {
+        return 0.0f;
+    }
+    if (ax >= ay) {
+        a = zc_fabric_atan_unit(ay / ax);
+    } else {
+        a = half_p - zc_fabric_atan_unit(ax / ay);
+    }
+    if (x < 0.0f) {
+        a = pi - a;
+    }
+    if (y < 0.0f) {
+        a = -a;
+    }
+    return a;
+}
+
+static inline uint8_t zc_kv_polar_quant_l1(float y, float x) {
+    const float pi = 3.1415926535897932f;
+    const float inv_step = 2.5464790894703255f; /* 16 / (2*pi) */
+    float theta = zc_fabric_atan2f(y, x);     /* [-pi, pi] */
+    int32_t q = (int32_t)((theta + pi) * inv_step);
+    if (q < 0)  { q = 0; }
+    if (q > 15) { q = 15; }
+    return (uint8_t)q;
+}
+
+static inline uint8_t zc_kv_polar_quant_pos(float y, float x) {
+    const float inv_step = 2.5464790894703255f; /* 4 / (pi/2) == 8/pi */
+    float phi = zc_fabric_atan2f(y, x);         /* [0, pi/2] */
+    int32_t q = (int32_t)(phi * inv_step);
+    if (q < 0) { q = 0; }
+    if (q > 3) { q = 3; }
+    return (uint8_t)q;
+}
+
+/* Pack one d=128 key vector into L=4 recursive PolarQuant representation (54 bytes = 3.375 b/coord). */
+static inline int zc_kv_polar_pack_128(const float *k128, ZcKvPolarVec128 *out) {
+    float r1[64];
+    float r2[32];
+    float r3[16];
+    uint32_t i;
+
+    if ((k128 == NULL) || (out == NULL)) {
+        return ZC_FABRIC_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+
+    /* Level 1: 128 -> 64 radii + 64 4-bit angles in [-pi, pi) */
+    for (i = 0u; i < 64u; ++i) {
+        float x0 = k128[2u * i];
+        float x1 = k128[(2u * i) + 1u];
+        uint8_t q = zc_kv_polar_quant_l1(x1, x0);
+        r1[i] = zc_ai_sqrtf((x0 * x0) + (x1 * x1));
+        if ((i & 1u) == 0u) {
+            out->angles_l1[i >> 1u] = q;
+        } else {
+            out->angles_l1[i >> 1u] = (uint8_t)(out->angles_l1[i >> 1u] | (uint8_t)(q << 4u));
+        }
+    }
+
+    /* Level 2: 64 -> 32 radii + 32 2-bit angles in [0, pi/2] (bytes 0..7 of angles_l234) */
+    for (i = 0u; i < 32u; ++i) {
+        float a = r1[2u * i];
+        float b = r1[(2u * i) + 1u];
+        uint8_t q = zc_kv_polar_quant_pos(b, a);
+        r2[i] = zc_ai_sqrtf((a * a) + (b * b));
+        out->angles_l234[i >> 2u] = (uint8_t)(out->angles_l234[i >> 2u] | (uint8_t)(q << ((i & 3u) * 2u)));
+    }
+
+    /* Level 3: 32 -> 16 radii + 16 2-bit angles in [0, pi/2] (bytes 8..11 of angles_l234) */
+    for (i = 0u; i < 16u; ++i) {
+        float a = r2[2u * i];
+        float b = r2[(2u * i) + 1u];
+        uint8_t q = zc_kv_polar_quant_pos(b, a);
+        r3[i] = zc_ai_sqrtf((a * a) + (b * b));
+        out->angles_l234[8u + (i >> 2u)] =
+            (uint8_t)(out->angles_l234[8u + (i >> 2u)] | (uint8_t)(q << ((i & 3u) * 2u)));
+    }
+
+    /* Level 4: 16 -> 8 UE4M4 radii + 8 2-bit angles in [0, pi/2] (bytes 12..13 of angles_l234) */
+    for (i = 0u; i < 8u; ++i) {
+        float a = r3[2u * i];
+        float b = r3[(2u * i) + 1u];
+        uint8_t q = zc_kv_polar_quant_pos(b, a);
+        float r4 = zc_ai_sqrtf((a * a) + (b * b));
+        out->radii_ue4m4[i] = zc_fabric_f32_to_ue4m4(r4);
+        out->angles_l234[12u + (i >> 2u)] =
+            (uint8_t)(out->angles_l234[12u + (i >> 2u)] | (uint8_t)(q << ((i & 3u) * 2u)));
+    }
+    return ZC_FABRIC_OK;
+}
+
+/* LUT-only L=4 PolarQuant unpack (ZERO trig calls, pure exact bin-midpoint LUT multiplies!). */
+static inline int zc_kv_polar_unpack_128(const ZcKvPolarVec128 *in, float *out128) {
+    /* Exact bin midpoints for 4 bins over [0, pi/2]: (2q+1)*pi/16 */
+    static const float cos_q2[4] = {
+        0.98078528f, 0.83146961f, 0.55557023f, 0.19509032f
+    };
+    static const float sin_q2[4] = {
+        0.19509032f, 0.55557023f, 0.83146961f, 0.98078528f
+    };
+    /* Exact bin midpoints for 16 bins over [-pi, pi): (2q-15)*pi/16 */
+    static const float cos_q4[16] = {
+        -0.98078528f, -0.83146961f, -0.55557023f, -0.19509032f,
+         0.19509032f,  0.55557023f,  0.83146961f,  0.98078528f,
+         0.98078528f,  0.83146961f,  0.55557023f,  0.19509032f,
+        -0.19509032f, -0.55557023f, -0.83146961f, -0.98078528f
+    };
+    static const float sin_q4[16] = {
+        -0.19509032f, -0.55557023f, -0.83146961f, -0.98078528f,
+        -0.98078528f, -0.83146961f, -0.55557023f, -0.19509032f,
+         0.19509032f,  0.55557023f,  0.83146961f,  0.98078528f,
+         0.98078528f,  0.83146961f,  0.55557023f,  0.19509032f
+    };
+
+    float r3[16];
+    float r2[32];
+    float r1[64];
+    uint32_t i;
+
+    if ((in == NULL) || (out128 == NULL)) {
+        return ZC_FABRIC_ERR_ARG;
+    }
+
+    /* Level 4 -> Level 3 (8 -> 16) */
+    for (i = 0u; i < 8u; ++i) {
+        float   r = zc_fabric_ue4m4_to_f32(in->radii_ue4m4[i]);
+        uint8_t q = (uint8_t)((in->angles_l234[12u + (i >> 2u)] >> ((i & 3u) * 2u)) & 3u);
+        r3[2u * i]        = r * cos_q2[q];
+        r3[(2u * i) + 1u] = r * sin_q2[q];
+    }
+    /* Level 3 -> Level 2 (16 -> 32) */
+    for (i = 0u; i < 16u; ++i) {
+        float   r = r3[i];
+        uint8_t q = (uint8_t)((in->angles_l234[8u + (i >> 2u)] >> ((i & 3u) * 2u)) & 3u);
+        r2[2u * i]        = r * cos_q2[q];
+        r2[(2u * i) + 1u] = r * sin_q2[q];
+    }
+    /* Level 2 -> Level 1 (32 -> 64) */
+    for (i = 0u; i < 32u; ++i) {
+        float   r = r2[i];
+        uint8_t q = (uint8_t)((in->angles_l234[i >> 2u] >> ((i & 3u) * 2u)) & 3u);
+        r1[2u * i]        = r * cos_q2[q];
+        r1[(2u * i) + 1u] = r * sin_q2[q];
+    }
+    /* Level 1 -> d=128 coordinates (64 -> 128) */
+    for (i = 0u; i < 64u; ++i) {
+        float   r = r1[i];
+        uint8_t b = in->angles_l1[i >> 1u];
+        uint8_t q = ((i & 1u) == 0u) ? (uint8_t)(b & 0x0Fu) : (uint8_t)((b >> 4u) & 0x0Fu);
+        out128[2u * i]        = r * cos_q4[q];
+        out128[(2u * i) + 1u] = r * sin_q4[q];
+    }
+    return ZC_FABRIC_OK;
+}
+
+/* Fused zero-malloc PolarQuant dot product <q128, unpack(k_polar)>. */
+static inline float zc_kv_polar_dot_128(const ZcKvPolarVec128 *k_polar, const float *q128) {
+    float k_dec[ZC_KV_POLAR_VEC_DIM];
+    if ((k_polar == NULL) || (q128 == NULL)) {
+        return 0.0f;
+    }
+    (void)zc_kv_polar_unpack_128(k_polar, k_dec);
+    return zc_ai_dot_f32(k_dec, q128, ZC_KV_POLAR_VEC_DIM);
+}
+
+static inline size_t zc_kv_polar_page_data_bytes(uint32_t kv_dim) {
+    if ((kv_dim == 0u) || ((kv_dim % ZC_KV_POLAR_VEC_DIM) != 0u)) {
+        return 0u;
+    }
+    return (size_t)ZC_KV_PAGE_TOKENS * (size_t)(kv_dim / ZC_KV_POLAR_VEC_DIM) * sizeof(ZcKvPolarVec128);
+}
+
+static inline size_t zc_kv_polar_page_required_bytes(uint32_t kv_dim) {
+    size_t db = zc_kv_polar_page_data_bytes(kv_dim);
+    return (db == 0u) ? 0u : (db + 16u);
+}
+
+static inline int zc_kv_polar_page_init(
+    ZcKvPolarPage *page,
+    uint32_t       kv_dim,
+    uint8_t       *backing,
+    size_t         backing_bytes
+) {
+    size_t need;
+    if ((page == NULL) || (backing == NULL) || (kv_dim == 0u) ||
+        ((kv_dim % ZC_KV_POLAR_VEC_DIM) != 0u)) {
+        return ZC_FABRIC_ERR_ARG;
+    }
+    need = zc_kv_polar_page_data_bytes(kv_dim);
+    if (backing_bytes < need) {
+        return ZC_FABRIC_ERR_SCRATCH;
+    }
+    page->k_blocks       = (ZcKvPolarVec128 *)(void *)backing;
+    page->kv_dim         = kv_dim;
+    page->blocks_per_tok = kv_dim / ZC_KV_POLAR_VEC_DIM;
+    page->valid_tokens   = 0u;
+    page->refcnt         = 0u;
+    memset(backing, 0, need);
+    return ZC_FABRIC_OK;
+}
+
+static inline int zc_kv_polar_page_compress_pool(
+    const ZcKvPool *pool,
+    uint32_t        phys_page_id,
+    uint32_t        valid_tokens,
+    ZcKvPolarPage  *dst_page
+) {
+    size_t       page_floats;
+    const float *k_base;
+    uint32_t     tok;
+    if ((pool == NULL) || (dst_page == NULL) || (dst_page->k_blocks == NULL) ||
+        (phys_page_id >= pool->max_pages) || (dst_page->kv_dim != pool->kv_dim) ||
+        (valid_tokens > ZC_KV_PAGE_TOKENS)) {
+        return ZC_FABRIC_ERR_ARG;
+    }
+    page_floats = (size_t)ZC_KV_PAGE_TOKENS * (size_t)pool->kv_dim;
+    k_base      = pool->k_data + ((size_t)phys_page_id * page_floats);
+    for (tok = 0u; tok < valid_tokens; ++tok) {
+        const float *k_tok = k_base + ((size_t)tok * (size_t)pool->kv_dim);
+        uint32_t blk;
+        for (blk = 0u; blk < dst_page->blocks_per_tok; ++blk) {
+            int rc = zc_kv_polar_pack_128(
+                k_tok + ((size_t)blk * ZC_KV_POLAR_VEC_DIM),
+                &dst_page->k_blocks[((size_t)tok * (size_t)dst_page->blocks_per_tok) + (size_t)blk]
+            );
+            if (rc != ZC_FABRIC_OK) {
+                return rc;
+            }
+        }
+    }
+    dst_page->valid_tokens = valid_tokens;
+    dst_page->refcnt       = pool->refcnt[phys_page_id];
+    return ZC_FABRIC_OK;
+}
+
+static inline int zc_kv_polar_page_attention_scores(
+    const ZcKvPolarPage *page,
+    const float         *q_head,
+    uint32_t             head_block_idx,
+    float                inv_sqrt_d,
+    float               *out_scores
+) {
+    uint32_t tok;
+    if ((page == NULL) || (page->k_blocks == NULL) || (q_head == NULL) || (out_scores == NULL) ||
+        (head_block_idx >= page->blocks_per_tok)) {
+        return ZC_FABRIC_ERR_ARG;
+    }
+    for (tok = 0u; tok < page->valid_tokens; ++tok) {
+        const ZcKvPolarVec128 *kv =
+            &page->k_blocks[((size_t)tok * (size_t)page->blocks_per_tok) + (size_t)head_block_idx];
+        out_scores[tok] = zc_kv_polar_dot_128(kv, q_head) * inv_sqrt_d;
+    }
+    return ZC_FABRIC_OK;
+}
+
 #ifdef __cplusplus
 }
 #endif

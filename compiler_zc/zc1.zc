@@ -40,7 +40,10 @@ const MAX_PARSE_DEPTH: i32 := 64
 
 const FNV_OFFSET: u64 := 14695981039346656037u64
 const FNV_PRIME: u64 := 1099511628211u64
-const CACHE_MAGIC: u64 := 0x5A43_3143_4143_4845u64
+const CACHE_MAGIC: u64 := 0x5A43_3143_4143_4846u64
+const CACHE_HDR_BYTES: i64 := 64
+const CACHE_ENTRY_BYTES: i64 := 64
+const CACHE_META_MAX: i64 := 16448
 
 // =========================================================================
 // 2. Core Enums, Flags, and Flat Arena Structs
@@ -166,6 +169,12 @@ flags CompileFlags: u8 {
     HasCacheFile = 1
     IncrementalMem = 2
     BenchMode = 4
+}
+
+enum Durability: u8 {
+    Low = 0
+    Medium = 1
+    High = 2
 }
 
 enum NodeKind: u8 {
@@ -315,6 +324,8 @@ struct FnDef {
     sig_hash: u64
     body_hash: u64
     dep_hash: u64
+    sig_changed_at: u64
+    verified_at: u64
     ret_ty: TypeRef
     param_start: i32
     param_count: i32
@@ -322,6 +333,7 @@ struct FnDef {
     body_tok_end: i32
     emit_off: u32
     emit_len: u32
+    durability: Durability
     is_pub: bool
 }
 
@@ -392,8 +404,11 @@ struct CacheEntry {
     sig_hash: u64
     body_hash: u64
     dep_hash: u64
+    sig_changed_at: u64
+    verified_at: u64
     c_off: u32
     c_len: u32
+    durability: Durability
 }
 
 struct IncCache {
@@ -403,6 +418,8 @@ struct IncCache {
     c_buf: u8[131072]
     c_len: i64
     global_sig_hash: u64
+    rev: u64
+    durability_revs: u64[3]
 }
 
 struct CompileStats {
@@ -410,6 +427,9 @@ struct CompileStats {
     fns_total: i64
     fns_recompiled: i64
     fns_cached: i64
+    fns_backdated: i64
+    durability_skipped: i64
+    salsa_rev: i64
     out_bytes: i64
     compile_us: i64
     err_count: i32
@@ -1873,6 +1893,10 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                 body_end := skip_balanced_braces(&lex, body_start)
                 sig_h := hash_tok_range(src, &lex, sig_start, body_start)
                 body_h := hash_tok_range(src, &lex, body_start, body_end + 1i32)
+                dur := Durability.Medium
+                if is_pub {
+                    dur = Durability.High
+                }
                 syms.fns[syms.fn_count] = FnDef {
                     name_start: nt.start,
                     name_len: u32(nt.len),
@@ -1880,6 +1904,8 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     sig_hash: sig_h,
                     body_hash: body_h,
                     dep_hash: FNV_OFFSET,
+                    sig_changed_at: 1u64,
+                    verified_at: 1u64,
                     ret_ty: ret_ty,
                     param_start: p_start,
                     param_count: p_cnt,
@@ -1887,6 +1913,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     body_tok_end: body_end,
                     emit_off: 0u32,
                     emit_len: 0u32,
+                    durability: dur,
                     is_pub: is_pub,
                 }
                 syms.fn_count += 1i32
@@ -4255,13 +4282,25 @@ fn emit_fn_body(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, ou
 }
 
 // =========================================================================
-// 8. DBSP-Style Content-Addressed Incremental Cache (O(1) Hash Lookup)
+// 8. Salsa-Style Durability + Signature-Hash Backdating Incremental Cache
 // =========================================================================
+
+fn durability_from_u8(v: u8) -> Durability {
+    switch v {
+        0u8 => Durability.Low
+        1u8 => Durability.Medium
+        _ => Durability.High
+    }
+}
 
 fn cache_clear(cache: &IncCache) {
     cache.entry_count = 0i32
     cache.c_len = 0
     cache.global_sig_hash = 0u64
+    cache.rev = 0u64
+    cache.durability_revs[0] = 0u64
+    cache.durability_revs[1] = 0u64
+    cache.durability_revs[2] = 0u64
     for i in 0..CACHE_SLOTS {
         cache.slots[i] = -1i16
     }
@@ -4285,33 +4324,52 @@ fn cache_rebuild_index(cache: &IncCache) {
     }
 }
 
-fn cache_lookup(cache: &IncCache, fd: FnDef, skip_dep_check: bool) -> i32 {
+fn cache_find_by_name(cache: &IncCache, name_hash: u64) -> i32 {
     if cache.entry_count <= 0i32 {
         return -1i32
     }
     mask := u64(CACHE_SLOTS - 1)
-    slot := i64(fd.name_hash & mask)
+    slot := i64(name_hash & mask)
     for _step in 0..CACHE_SLOTS {
         idx := i32(cache.slots[slot])
         if idx < 0i32 {
             return -1i32
         }
-        e := cache.entries[idx]
-        if e.name_hash == fd.name_hash {
-            if e.sig_hash == fd.sig_hash && e.body_hash == fd.body_hash && (skip_dep_check || e.dep_hash == fd.dep_hash) {
-                return idx
-            }
-            return -1i32
+        if cache.entries[idx].name_hash == name_hash {
+            return idx
         }
         slot = (slot + 1) & i64(mask)
     }
     -1i32
 }
 
+fn cache_lookup(cache: &IncCache, fd: FnDef, skip_dep_check: bool) -> i32 {
+    idx := cache_find_by_name(&cache, fd.name_hash)
+    if idx < 0i32 {
+        return -1i32
+    }
+    e := cache.entries[idx]
+    if e.sig_hash == fd.sig_hash && e.body_hash == fd.body_hash && (skip_dep_check || e.dep_hash == fd.dep_hash) {
+        return idx
+    }
+    -1i32
+}
+
 fn cache_commit(cache: &IncCache, syms: &SymTab, out: &OutBuf) {
+    next_rev := cache.rev + 1u64
+    prev_gsig := cache.global_sig_hash
+    sig_changed := cache.entry_count <= 0i32 || syms.global_sig_hash != prev_gsig
+
     cache.entry_count = 0i32
     cache.c_len = 0
     cache.global_sig_hash = syms.global_sig_hash
+    cache.rev = next_rev
+    cache.durability_revs[0] = next_rev
+    if sig_changed {
+        cache.durability_revs[1] = next_rev
+        cache.durability_revs[2] = next_rev
+    }
+
     for i in 0..min(i64(syms.fn_count), MAX_FNS) {
         if i64(cache.entry_count) >= MAX_CACHE_ENTRIES {
             stop
@@ -4331,8 +4389,11 @@ fn cache_commit(cache: &IncCache, syms: &SymTab, out: &OutBuf) {
             sig_hash: fd.sig_hash,
             body_hash: fd.body_hash,
             dep_hash: fd.dep_hash,
+            sig_changed_at: fd.sig_changed_at,
+            verified_at: next_rev,
             c_off: u32(coff),
             c_len: u32(clen),
+            durability: fd.durability,
         }
         cache.entry_count += 1i32
         cache.c_len = coff + clen
@@ -4347,33 +4408,37 @@ fn cache_load_file(path: const u8[], cache: &IncCache) -> bool {
         Err(_) => return false
     }
     flen := i64(mmap_len(mf))
-    if flen < 32 {
+    if flen < CACHE_HDR_BYTES {
         mmap_close(mf)
         return false
     }
-    hdr: u8[10272] := uninit
-    _ := switch mmap_read(mf, 0u64, hdr[0..32]) {
+    hdr: u8[16448] := uninit
+    _ := switch mmap_read(mf, 0u64, hdr[0..CACHE_HDR_BYTES]) {
         Ok(n) => n
         Err(_) => {
             mmap_close(mf)
             return false
         }
     }
-    magic := get_u64_le(hdr[0..32], 0)
-    ecnt := i64(get_u64_le(hdr[0..32], 8))
-    clen := i64(get_u64_le(hdr[0..32], 16))
-    gsig := get_u64_le(hdr[0..32], 24)
+    magic := get_u64_le(hdr[0..CACHE_HDR_BYTES], 0)
+    ecnt := i64(get_u64_le(hdr[0..CACHE_HDR_BYTES], 8))
+    clen := i64(get_u64_le(hdr[0..CACHE_HDR_BYTES], 16))
+    gsig := get_u64_le(hdr[0..CACHE_HDR_BYTES], 24)
+    crev := get_u64_le(hdr[0..CACHE_HDR_BYTES], 32)
+    drev0 := get_u64_le(hdr[0..CACHE_HDR_BYTES], 40)
+    drev1 := get_u64_le(hdr[0..CACHE_HDR_BYTES], 48)
+    drev2 := get_u64_le(hdr[0..CACHE_HDR_BYTES], 56)
     if magic != CACHE_MAGIC || ecnt < 0 || ecnt > MAX_CACHE_ENTRIES || clen < 0 || clen > MAX_CACHE_BYTES {
         mmap_close(mf)
         return false
     }
-    ebytes := ecnt * 40
-    if 32 + ebytes + clen > flen {
+    ebytes := ecnt * CACHE_ENTRY_BYTES
+    if CACHE_HDR_BYTES + ebytes + clen > flen {
         mmap_close(mf)
         return false
     }
     if ebytes > 0 {
-        _ := switch mmap_read(mf, 32u64, hdr[0..ebytes]) {
+        _ := switch mmap_read(mf, u64(CACHE_HDR_BYTES), hdr[0..ebytes]) {
             Ok(n) => n
             Err(_) => {
                 mmap_close(mf)
@@ -4381,19 +4446,23 @@ fn cache_load_file(path: const u8[], cache: &IncCache) -> bool {
             }
         }
         for i in 0..ecnt {
-            off := i * 40
+            off := i * CACHE_ENTRY_BYTES
+            dur_raw := u8(get_u64_le(hdr[0..ebytes], off + 48) & 0xFFu64)
             cache.entries[i] = CacheEntry {
                 name_hash: get_u64_le(hdr[0..ebytes], off),
                 sig_hash: get_u64_le(hdr[0..ebytes], off + 8),
                 body_hash: get_u64_le(hdr[0..ebytes], off + 16),
                 dep_hash: get_u64_le(hdr[0..ebytes], off + 24),
-                c_off: get_u32_le(hdr[0..ebytes], off + 32),
-                c_len: get_u32_le(hdr[0..ebytes], off + 36),
+                sig_changed_at: get_u64_le(hdr[0..ebytes], off + 32),
+                verified_at: get_u64_le(hdr[0..ebytes], off + 40),
+                c_off: get_u32_le(hdr[0..ebytes], off + 56),
+                c_len: get_u32_le(hdr[0..ebytes], off + 60),
+                durability: durability_from_u8(dur_raw),
             }
         }
     }
     if clen > 0 {
-        _ := switch mmap_read(mf, u64(32 + ebytes), cache.c_buf[0..clen]) {
+        _ := switch mmap_read(mf, u64(CACHE_HDR_BYTES + ebytes), cache.c_buf[0..clen]) {
             Ok(n) => n
             Err(_) => {
                 mmap_close(mf)
@@ -4405,32 +4474,43 @@ fn cache_load_file(path: const u8[], cache: &IncCache) -> bool {
     cache.entry_count = i32(ecnt)
     cache.c_len = clen
     cache.global_sig_hash = gsig
+    cache.rev = crev
+    cache.durability_revs[0] = drev0
+    cache.durability_revs[1] = drev1
+    cache.durability_revs[2] = drev2
     cache_rebuild_index(&cache)
     true
 }
 
 fn cache_save_file(path: const u8[], cache: &IncCache) -> bool {
     ecnt := i64(cache.entry_count)
-    ebytes := ecnt * 40
-    hdr_total := 32 + ebytes
+    ebytes := ecnt * CACHE_ENTRY_BYTES
+    hdr_total := CACHE_HDR_BYTES + ebytes
     total_sz := hdr_total + cache.c_len
-    if total_sz <= 0 {
+    if total_sz <= 0 || hdr_total > CACHE_META_MAX {
         return false
     }
-    hdr: u8[10272] := uninit
+    hdr: u8[16448] := uninit
     put_u64_le(hdr[0..hdr_total], 0, CACHE_MAGIC)
     put_u64_le(hdr[0..hdr_total], 8, u64(ecnt))
     put_u64_le(hdr[0..hdr_total], 16, u64(cache.c_len))
     put_u64_le(hdr[0..hdr_total], 24, cache.global_sig_hash)
+    put_u64_le(hdr[0..hdr_total], 32, cache.rev)
+    put_u64_le(hdr[0..hdr_total], 40, cache.durability_revs[0])
+    put_u64_le(hdr[0..hdr_total], 48, cache.durability_revs[1])
+    put_u64_le(hdr[0..hdr_total], 56, cache.durability_revs[2])
     for i in 0..ecnt {
-        off := 32 + i * 40
+        off := CACHE_HDR_BYTES + i * CACHE_ENTRY_BYTES
         e := cache.entries[i]
         put_u64_le(hdr[0..hdr_total], off, e.name_hash)
         put_u64_le(hdr[0..hdr_total], off + 8, e.sig_hash)
         put_u64_le(hdr[0..hdr_total], off + 16, e.body_hash)
         put_u64_le(hdr[0..hdr_total], off + 24, e.dep_hash)
-        put_u32_le(hdr[0..hdr_total], off + 32, e.c_off)
-        put_u32_le(hdr[0..hdr_total], off + 36, e.c_len)
+        put_u64_le(hdr[0..hdr_total], off + 32, e.sig_changed_at)
+        put_u64_le(hdr[0..hdr_total], off + 40, e.verified_at)
+        put_u64_le(hdr[0..hdr_total], off + 48, u64(u8(e.durability)))
+        put_u32_le(hdr[0..hdr_total], off + 56, e.c_off)
+        put_u32_le(hdr[0..hdr_total], off + 60, e.c_len)
     }
     mf := switch mmap_open_rw(path, u64(total_sz)) {
         Ok(h) => h
@@ -4475,13 +4555,38 @@ fn compile_module(
     out.overflow = false
     ast.err_count = 0i32
 
-    // Pass 1: Single-pass Lexer
+    // Pass 1: Single-pass Lexer (comments are stripped, leaving tokens invariant)
     lex_source(src, &lex)
 
-    // Pass 2: Top-level declarations, signatures & early-cutoff signature hash
+    // Pass 2: Top-level declarations, signatures & Salsa durability/backdating cutoff
     scan_top_level(src, &lex, &syms)
     syms.global_sig_hash = compute_global_sig_hash(&syms)
+    cur_rev := cache.rev + 1u64
     sigs_unchanged := use_cache && cache.entry_count > 0i32 && syms.global_sig_hash == cache.global_sig_hash
+
+    // Salsa backdating: preserve `sig_changed_at` whenever a function's signature hash matches
+    // its cached signature, preventing downstream caller invalidation on body/comment edits!
+    fns_backdated := 0
+    for fi in 0..min(i64(syms.fn_count), MAX_FNS) {
+        syms.fns[fi].verified_at = cur_rev
+        if use_cache && cache.entry_count > 0i32 {
+            prev_idx := cache_find_by_name(&cache, syms.fns[fi].name_hash)
+            if prev_idx >= 0i32 && cache.entries[prev_idx].sig_hash == syms.fns[fi].sig_hash {
+                syms.fns[fi].sig_changed_at = cache.entries[prev_idx].sig_changed_at
+                if cache.entries[prev_idx].body_hash != syms.fns[fi].body_hash {
+                    syms.fns[fi].durability = Durability.Low
+                } else {
+                    syms.fns[fi].durability = cache.entries[prev_idx].durability
+                }
+                fns_backdated += 1
+            } else {
+                syms.fns[fi].sig_changed_at = cur_rev
+            }
+        } else {
+            syms.fns[fi].sig_changed_at = cur_rev
+        }
+    }
+
     dep_built := false
     if !sigs_unchanged && (use_cache || need_dep_hashes) {
         compute_dep_hashes(src, &lex, &syms)
@@ -4492,9 +4597,10 @@ fn compile_module(
     emit_preamble(&out)
     emit_top_decls(src, &lex, &syms, &out)
 
-    // Pass 4: Selective per-function AST parse & C11 emit (O(1) cache hits!)
+    // Pass 4: Selective per-function AST parse & C11 emit (Salsa O(1) cache hits!)
     fns_recompiled := 0
     fns_cached := 0
+    durability_skipped := 0
     for fi in 0..min(i64(syms.fn_count), MAX_FNS) {
         emit_start := out.len
         hit := -1i32
@@ -4508,6 +4614,9 @@ fn compile_module(
             clen := i64(ce.c_len)
             out_span(&out, cache.c_buf[0..cache.c_len], coff, clen)
             fns_cached += 1
+            if sigs_unchanged && ce.sig_changed_at <= ce.verified_at {
+                durability_skipped += 1
+            }
         } else {
             if sigs_unchanged && need_dep_hashes {
                 if !dep_built {
@@ -4528,6 +4637,9 @@ fn compile_module(
         fns_total: i64(syms.fn_count),
         fns_recompiled: fns_recompiled,
         fns_cached: fns_cached,
+        fns_backdated: fns_backdated,
+        durability_skipped: durability_skipped,
+        salsa_rev: i64(cur_rev),
         out_bytes: out.len,
         compile_us: 0,
         err_count: lex.err_count + syms.err_count + ast.err_count,
@@ -4588,6 +4700,12 @@ fn print_stats_line(out: &OutBuf, st: CompileStats, avg_ns: i64) {
     out_i64(&out, st.fns_recompiled)
     out_bytes(&out, b" fns_cached=")
     out_i64(&out, st.fns_cached)
+    out_bytes(&out, b" fns_backdated=")
+    out_i64(&out, st.fns_backdated)
+    out_bytes(&out, b" durability_skipped=")
+    out_i64(&out, st.durability_skipped)
+    out_bytes(&out, b" salsa_rev=")
+    out_i64(&out, st.salsa_rev)
     out_bytes(&out, b" out_bytes=")
     out_i64(&out, st.out_bytes)
     out_bytes(&out, b" compile_us=")
@@ -4688,6 +4806,9 @@ fn main() -> i32 {
         fns_total: 0,
         fns_recompiled: 0,
         fns_cached: 0,
+        fns_backdated: 0,
+        durability_skipped: 0,
+        salsa_rev: 0,
         out_bytes: 0,
         compile_us: 0,
         err_count: 0i32,

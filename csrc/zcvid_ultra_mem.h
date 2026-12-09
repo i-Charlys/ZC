@@ -1233,6 +1233,536 @@ static inline int64_t zc_schorr_waite_tree_sum(
     return (int64_t)sum;
 }
 
+/* ============================================================================
+ * 5. PILLAR 5 (Wave 2) — PGM-Index (PVLDB 2020) 1-Pass Optimal PLA Index
+ *    (`ZcPgmIndex`, `zc_pgm_build`, `zc_pgm_query`, `zc_pgm_lower_bound`)
+ *
+ *   Zero heap, zero float, zero `__int128`! Uses exact Q32.32 integer fixed-point
+ *   slopes maintained via exact shrinking-cone interval intersection during a
+ *   single O(n) pass. Guarantees exact window containment `[pos - eps, pos + eps]`
+ *   for every indexed key! Certified in `lean4/ZcvidAiUltraMemV2Cert.lean`.
+ * ============================================================================ */
+
+typedef struct ZcPgmSegment {
+    uint64_t key0;      /* First key covered by this segment */
+    uint64_t slope_fp;  /* Q32.32 unsigned fixed-point slope (scaled by 2^32) */
+    uint32_t intercept; /* Position index at key0 */
+    uint32_t _pad;
+} ZcPgmSegment;
+
+typedef struct ZcPgmIndex {
+    ZcPgmSegment *segments;
+    size_t        num_segments;
+    size_t        cap_segments;
+    size_t        num_keys;
+    uint32_t      eps;
+} ZcPgmIndex;
+
+/* Exact overflow-safe `min(cap, floor((a * b) / 2^32))` without `__int128`. */
+static inline uint64_t zc_pgm_mul_shr32_sat(uint64_t a, uint64_t b, uint64_t cap) {
+    uint64_t a_lo = a & 0xFFFFFFFFULL;
+    uint64_t a_hi = a >> 32u;
+    uint64_t b_lo = b & 0xFFFFFFFFULL;
+    uint64_t b_hi = b >> 32u;
+
+    uint64_t sum = (a_lo * b_lo) >> 32u;
+    uint64_t t1  = a_lo * b_hi;
+    uint64_t t2  = a_hi * b_lo;
+
+    if (t1 > UINT64_MAX - sum) {
+        return cap;
+    }
+    sum += t1;
+    if (t2 > UINT64_MAX - sum) {
+        return cap;
+    }
+    sum += t2;
+
+    if (a_hi != 0ULL && b_hi != 0ULL) {
+        if (a_hi > (UINT64_MAX / b_hi)) {
+            return cap;
+        }
+        uint64_t p3 = a_hi * b_hi;
+        if (p3 > (UINT64_MAX >> 32u)) {
+            return cap;
+        }
+        p3 <<= 32u;
+        if (p3 > UINT64_MAX - sum) {
+            return cap;
+        }
+        sum += p3;
+    }
+    return (sum > cap) ? cap : sum;
+}
+
+static inline ZcPgmIndex zc_pgm_empty(void) {
+    ZcPgmIndex idx;
+    memset(&idx, 0, sizeof(idx));
+    return idx;
+}
+
+/* 1-pass optimal shrinking-cone PLA builder in exact integer Q32.32 arithmetic (0 heap, 0 float). */
+static inline bool zc_pgm_build(
+    ZcPgmIndex     *idx,
+    const uint64_t *sorted_keys,
+    size_t          n,
+    uint32_t        eps,
+    ZcPgmSegment   *seg_buf,
+    size_t          seg_cap
+) {
+    if (idx == NULL || seg_buf == NULL || n == 0u || sorted_keys == NULL || seg_cap == 0u) {
+        return false;
+    }
+    if (n > 0x7FFFFFFFu) {
+        return false;
+    }
+    /* Validate sorted non-decreasing precondition before building. */
+    for (size_t i = 1u; i < n; ++i) {
+        if (sorted_keys[i] < sorted_keys[i - 1u]) {
+            return false;
+        }
+    }
+
+    size_t   seg_cnt = 0u;
+    uint64_t key0    = sorted_keys[0];
+    uint64_t y0      = 0ULL;
+    uint64_t lo_fp   = 0ULL;
+    uint64_t hi_fp   = UINT64_MAX;
+    bool     has_slope = false;
+
+    for (size_t i = 1u; i < n; ++i) {
+        uint64_t k  = sorted_keys[i];
+        uint64_t y  = (uint64_t)i;
+        uint64_t dk = k - key0;
+        bool     fits = false;
+        uint64_t next_lo = lo_fp;
+        uint64_t next_hi = hi_fp;
+
+        if (dk == 0ULL) {
+            fits = ((y - y0) <= (uint64_t)eps);
+        } else {
+            uint64_t dy_lo = (y > (y0 + (uint64_t)eps)) ? (y - y0 - (uint64_t)eps) : 0ULL;
+            uint64_t dy_hi = (y - y0) + (uint64_t)eps;
+            uint64_t new_lo = 0ULL;
+            if (dy_lo > 0ULL) {
+                uint64_t num_lo = dy_lo << 32u;
+                new_lo = (num_lo / dk) + (((num_lo % dk) != 0ULL) ? 1ULL : 0ULL);
+            }
+            uint64_t num_hi = ((dy_hi + 1ULL) << 32u) - 1ULL;
+            uint64_t new_hi = num_hi / dk;
+
+            if (new_lo > next_lo) { next_lo = new_lo; }
+            if (new_hi < next_hi) { next_hi = new_hi; }
+            fits = (next_lo <= next_hi);
+        }
+
+        if (fits) {
+            lo_fp = next_lo;
+            hi_fp = next_hi;
+            if (dk > 0ULL) {
+                has_slope = true;
+            }
+        } else {
+            if (seg_cnt >= seg_cap) {
+                return false;
+            }
+            seg_buf[seg_cnt].key0      = key0;
+            seg_buf[seg_cnt].slope_fp  = has_slope ? (lo_fp + ((hi_fp - lo_fp) >> 1u)) : 0ULL;
+            seg_buf[seg_cnt].intercept = (uint32_t)y0;
+            seg_buf[seg_cnt]._pad      = 0u;
+            seg_cnt += 1u;
+
+            key0      = k;
+            y0        = y;
+            lo_fp     = 0ULL;
+            hi_fp     = UINT64_MAX;
+            has_slope = false;
+        }
+    }
+
+    if (seg_cnt >= seg_cap) {
+        return false;
+    }
+    seg_buf[seg_cnt].key0      = key0;
+    seg_buf[seg_cnt].slope_fp  = has_slope ? (lo_fp + ((hi_fp - lo_fp) >> 1u)) : 0ULL;
+    seg_buf[seg_cnt].intercept = (uint32_t)y0;
+    seg_buf[seg_cnt]._pad      = 0u;
+    seg_cnt += 1u;
+
+    idx->segments     = seg_buf;
+    idx->num_segments = seg_cnt;
+    idx->cap_segments = seg_cap;
+    idx->num_keys     = n;
+    idx->eps          = eps;
+    return true;
+}
+
+/*
+ * Predicts key rank `out_pos` and exact guaranteed search window `[out_lo, out_hi]`
+ * (inclusive) with ZERO float arithmetic and ZERO heap allocation.
+ */
+static inline bool zc_pgm_query(
+    const ZcPgmIndex *idx,
+    uint64_t          key,
+    size_t           *out_lo,
+    size_t           *out_hi,
+    size_t           *out_pos
+) {
+    if (idx == NULL || idx->segments == NULL || idx->num_segments == 0u || idx->num_keys == 0u) {
+        return false;
+    }
+    size_t last_idx = idx->num_keys - 1u;
+    size_t pos;
+
+    if (key <= idx->segments[0].key0) {
+        pos = 0u;
+    } else {
+        /* Binary search for rightmost segment with segments[s].key0 <= key. */
+        size_t lo = 0u;
+        size_t hi = idx->num_segments;
+        while (lo + 1u < hi) {
+            size_t mid = lo + ((hi - lo) >> 1u);
+            if (idx->segments[mid].key0 <= key) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const ZcPgmSegment *seg = &idx->segments[lo];
+        uint64_t dk   = key - seg->key0;
+        uint64_t step = zc_pgm_mul_shr32_sat(dk, seg->slope_fp, (uint64_t)last_idx);
+        uint64_t pred = (uint64_t)seg->intercept + step;
+        pos = (pred > (uint64_t)last_idx) ? last_idx : (size_t)pred;
+    }
+
+    size_t eps_s = (size_t)idx->eps;
+    size_t w_lo  = (pos > eps_s) ? (pos - eps_s) : 0u;
+    size_t w_hi  = ((last_idx - pos) > eps_s) ? (pos + eps_s) : last_idx;
+
+    if (out_lo  != NULL) { *out_lo  = w_lo; }
+    if (out_hi  != NULL) { *out_hi  = w_hi; }
+    if (out_pos != NULL) { *out_pos = pos;  }
+    return true;
+}
+
+/* Exact lower_bound (first index i with sorted_keys[i] >= key, or n) using PGM window. */
+static inline size_t zc_pgm_lower_bound(
+    const ZcPgmIndex *idx,
+    const uint64_t   *sorted_keys,
+    uint64_t          key
+) {
+    size_t w_lo = 0u;
+    size_t w_hi = 0u;
+    if (idx == NULL || sorted_keys == NULL || idx->num_keys == 0u) {
+        return 0u;
+    }
+    if (key > sorted_keys[idx->num_keys - 1u]) {
+        return idx->num_keys;
+    }
+    if (!zc_pgm_query(idx, key, &w_lo, &w_hi, NULL)) {
+        return idx->num_keys;
+    }
+    /* Expand by 1 on upper side for absent keys strictly between two adjacent keys. */
+    size_t hi_excl = (w_hi + 2u <= idx->num_keys) ? (w_hi + 2u) : idx->num_keys;
+    size_t lo = w_lo;
+    /* Guard for duplicate-key runs crossing segment boundaries */
+    while (lo > 0u && sorted_keys[lo] >= key) {
+        lo -= 1u;
+    }
+    if (sorted_keys[lo] < key && lo < hi_excl) {
+        lo += 1u;
+    }
+    while (lo < hi_excl) {
+        size_t mid = lo + ((hi_excl - lo) >> 1u);
+        if (sorted_keys[mid] < key) {
+            lo = mid + 1u;
+        } else {
+            hi_excl = mid;
+        }
+    }
+    return lo;
+}
+
+/* ============================================================================
+ * 6. PILLAR 6 (Wave 2) — FlatTape Contiguous DOM-Free Structural Array
+ *    (`ZcFlatTape`, `zc_flattape_open_container`, `zc_flattape_close_container`,
+ *     `zc_flattape_skip_subtree`)
+ *
+ *   Contiguous array of 16-byte nodes with bidirectional O(1) open <-> close
+ *   integer jump offsets (zero pointers, zero DOM nodes, zero heap!).
+ *   Certified in `lean4/ZcvidAiUltraMemV2Cert.lean`.
+ * ============================================================================ */
+
+typedef enum ZcFlatTapeKind {
+    ZC_TAPE_NULL      = 0u,
+    ZC_TAPE_BOOL      = 1u,
+    ZC_TAPE_INT64     = 2u,
+    ZC_TAPE_STRING    = 3u,
+    ZC_TAPE_OPEN_OBJ  = 4u,
+    ZC_TAPE_CLOSE_OBJ = 5u,
+    ZC_TAPE_OPEN_ARR  = 6u,
+    ZC_TAPE_CLOSE_ARR = 7u
+} ZcFlatTapeKind;
+
+typedef struct ZcFlatTapeNode {
+    uint32_t kind;    /* ZcFlatTapeKind */
+    uint32_t aux;     /* OPEN -> close_idx; CLOSE -> open_idx; scalar -> aux len/tag */
+    uint64_t payload; /* scalar value / string offset / child count */
+} ZcFlatTapeNode;
+
+_Static_assert(sizeof(ZcFlatTapeNode) == 16u, "ZcFlatTapeNode must be strictly 16 bytes");
+
+typedef struct ZcFlatTape {
+    ZcFlatTapeNode *nodes;
+    uint32_t       *open_stack;
+    uint32_t        len;
+    uint32_t        cap;
+    uint32_t        depth;
+    uint32_t        max_depth;
+} ZcFlatTape;
+
+static inline bool zc_flattape_init(
+    ZcFlatTape     *tape,
+    ZcFlatTapeNode *nodes_buf,
+    uint32_t        cap,
+    uint32_t       *open_stack_buf,
+    uint32_t        max_depth
+) {
+    if (tape == NULL || nodes_buf == NULL || open_stack_buf == NULL ||
+        cap == 0u || max_depth == 0u) {
+        return false;
+    }
+    tape->nodes      = nodes_buf;
+    tape->open_stack = open_stack_buf;
+    tape->len        = 0u;
+    tape->cap        = cap;
+    tape->depth      = 0u;
+    tape->max_depth  = max_depth;
+    return true;
+}
+
+static inline bool zc_flattape_push_scalar(
+    ZcFlatTape    *tape,
+    ZcFlatTapeKind kind,
+    uint32_t       aux,
+    uint64_t       payload,
+    uint32_t      *out_idx
+) {
+    if (tape == NULL || tape->nodes == NULL || tape->len >= tape->cap) {
+        return false;
+    }
+    if (kind == ZC_TAPE_OPEN_OBJ || kind == ZC_TAPE_CLOSE_OBJ ||
+        kind == ZC_TAPE_OPEN_ARR || kind == ZC_TAPE_CLOSE_ARR) {
+        return false;
+    }
+    uint32_t idx = tape->len;
+    tape->nodes[idx].kind    = (uint32_t)kind;
+    tape->nodes[idx].aux     = aux;
+    tape->nodes[idx].payload = payload;
+    tape->len += 1u;
+    if (out_idx != NULL) {
+        *out_idx = idx;
+    }
+    return true;
+}
+
+static inline bool zc_flattape_open_container(
+    ZcFlatTape *tape,
+    bool        is_object,
+    uint32_t   *out_open_idx
+) {
+    if (tape == NULL || tape->nodes == NULL || tape->open_stack == NULL) {
+        return false;
+    }
+    if (tape->len >= tape->cap || tape->depth >= tape->max_depth) {
+        return false;
+    }
+    uint32_t open_idx = tape->len;
+    tape->nodes[open_idx].kind    = (uint32_t)(is_object ? ZC_TAPE_OPEN_OBJ : ZC_TAPE_OPEN_ARR);
+    tape->nodes[open_idx].aux     = open_idx; /* Patched on close */
+    tape->nodes[open_idx].payload = 0ULL;
+    tape->open_stack[tape->depth] = open_idx;
+    tape->depth += 1u;
+    tape->len   += 1u;
+    if (out_open_idx != NULL) {
+        *out_open_idx = open_idx;
+    }
+    return true;
+}
+
+static inline bool zc_flattape_close_container(
+    ZcFlatTape *tape,
+    bool        is_object,
+    uint32_t   *out_close_idx
+) {
+    if (tape == NULL || tape->nodes == NULL || tape->open_stack == NULL) {
+        return false;
+    }
+    if (tape->depth == 0u || tape->len >= tape->cap) {
+        return false;
+    }
+    uint32_t open_idx = tape->open_stack[tape->depth - 1u];
+    uint32_t expected_open = (uint32_t)(is_object ? ZC_TAPE_OPEN_OBJ : ZC_TAPE_OPEN_ARR);
+    if (tape->nodes[open_idx].kind != expected_open) {
+        return false;
+    }
+    uint32_t close_idx = tape->len;
+    tape->nodes[close_idx].kind    = (uint32_t)(is_object ? ZC_TAPE_CLOSE_OBJ : ZC_TAPE_CLOSE_ARR);
+    tape->nodes[close_idx].aux     = open_idx;  /* O(1) backward jump close -> open */
+    tape->nodes[close_idx].payload = (uint64_t)(close_idx - open_idx - 1u);
+    tape->nodes[open_idx].aux      = close_idx; /* O(1) forward jump open -> close */
+    tape->nodes[open_idx].payload  = (uint64_t)(close_idx - open_idx - 1u);
+    tape->depth -= 1u;
+    tape->len   += 1u;
+    if (out_close_idx != NULL) {
+        *out_close_idx = close_idx;
+    }
+    return true;
+}
+
+/* O(1) subtree skip: jumps directly from OPEN container to `close_idx + 1`, or `idx + 1` for scalars. */
+static inline bool zc_flattape_skip_subtree(
+    const ZcFlatTape *tape,
+    uint32_t          idx,
+    uint32_t         *out_next_idx
+) {
+    if (tape == NULL || tape->nodes == NULL || out_next_idx == NULL || idx >= tape->len) {
+        return false;
+    }
+    uint32_t k = tape->nodes[idx].kind;
+    if (k == (uint32_t)ZC_TAPE_OPEN_OBJ || k == (uint32_t)ZC_TAPE_OPEN_ARR) {
+        uint32_t close_idx = tape->nodes[idx].aux;
+        if (close_idx <= idx || close_idx >= tape->len) {
+            return false;
+        }
+        *out_next_idx = close_idx + 1u;
+        return true;
+    }
+    *out_next_idx = idx + 1u;
+    return true;
+}
+
+static inline bool zc_flattape_is_balanced(const ZcFlatTape *tape) {
+    if (tape == NULL || tape->nodes == NULL || tape->depth != 0u) {
+        return false;
+    }
+    uint32_t open_cnt = 0u;
+    uint32_t close_cnt = 0u;
+    for (uint32_t i = 0u; i < tape->len; ++i) {
+        uint32_t k = tape->nodes[i].kind;
+        if (k == (uint32_t)ZC_TAPE_OPEN_OBJ || k == (uint32_t)ZC_TAPE_OPEN_ARR) {
+            uint32_t c = tape->nodes[i].aux;
+            uint32_t exp_c = (k == (uint32_t)ZC_TAPE_OPEN_OBJ)
+                ? (uint32_t)ZC_TAPE_CLOSE_OBJ : (uint32_t)ZC_TAPE_CLOSE_ARR;
+            if (c <= i || c >= tape->len || tape->nodes[c].kind != exp_c || tape->nodes[c].aux != i) {
+                return false;
+            }
+            open_cnt += 1u;
+        } else if (k == (uint32_t)ZC_TAPE_CLOSE_OBJ || k == (uint32_t)ZC_TAPE_CLOSE_ARR) {
+            uint32_t o = tape->nodes[i].aux;
+            uint32_t exp_o = (k == (uint32_t)ZC_TAPE_CLOSE_OBJ)
+                ? (uint32_t)ZC_TAPE_OPEN_OBJ : (uint32_t)ZC_TAPE_OPEN_ARR;
+            if (o >= i || tape->nodes[o].kind != exp_o || tape->nodes[o].aux != i) {
+                return false;
+            }
+            close_cnt += 1u;
+        }
+    }
+    return open_cnt == close_cnt;
+}
+
+/* ============================================================================
+ * 7. PILLAR 7 (Wave 2) — 1-Lipschitz Continuous Proxy SDF Node
+ *    (Galin 2025: `zc_sdf_proxy_eval`)
+ *
+ *   Bounds an expensive CSG subtree SDF `f_sub(p)` inside a cheap 1-Lipschitz
+ *   bounding volume `V` (signed distance `d_V(p)`), with transition shell
+ *   thickness `delta > 0` and continuous Lipschitz-safe blend `alpha(p)`:
+ *     - For `d_V(p) >= delta`: skips `f_sub(p)` completely (0 subtree evals!),
+ *       returning `f_proxy(p)`.
+ *     - For `0 < d_V(p) < delta`: continuous 1-Lipschitz blend using
+ *       `alpha(p) = clamp(d_V(p) / delta, 0, 1)` ->
+ *       `max(f_proxy(p), min(f_sub(p), d_V(p) + (1 - alpha(p)) * delta))`.
+ *     - For `d_V(p) <= 0`: `min(f_sub(p), delta - d_V(p))` (exact on surface
+ *       `f_sub <= 0`, C0 continuous across `d_V = 0` & `d_V = delta`, globally
+ *       1-Lipschitz everywhere for safe sphere tracing!).
+ * ============================================================================ */
+
+static inline float zc_sdf_sqrtf(float x) {
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    uint32_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    uint32_t guess = (bits >> 1u) + 0x1FC00000u;
+    float y = 0.0f;
+    memcpy(&y, &guess, sizeof(y));
+    y = 0.5f * (y + (x / y));
+    y = 0.5f * (y + (x / y));
+    y = 0.5f * (y + (x / y));
+    y = 0.5f * (y + (x / y));
+    return y;
+}
+
+static inline float zc_sdf_sphere(float px, float py, float pz,
+                                  float cx, float cy, float cz, float radius) {
+    float dx = px - cx;
+    float dy = py - cy;
+    float dz = pz - cz;
+    return zc_sdf_sqrtf((dx * dx) + (dy * dy) + (dz * dz)) - radius;
+}
+
+typedef float (*zc_sdf_eval_fn)(float x, float y, float z, void *ctx);
+
+typedef struct ZcSdfProxyNode {
+    zc_sdf_eval_fn bounds_fn;  /* Cheap 1-Lipschitz bounding volume SDF d_V(p) */
+    zc_sdf_eval_fn proxy_fn;   /* Optional 1-Lipschitz outer proxy (NULL => d_V(p)) */
+    zc_sdf_eval_fn subtree_fn; /* Expensive CSG subtree SDF f_sub(p) contained in V */
+    float          delta;      /* Transition shell thickness > 0 */
+    void          *ctx;
+} ZcSdfProxyNode;
+
+static inline float zc_sdf_proxy_eval(
+    const ZcSdfProxyNode *node,
+    float                 x,
+    float                 y,
+    float                 z,
+    bool                 *out_subtree_evaluated
+) {
+    if (out_subtree_evaluated != NULL) {
+        *out_subtree_evaluated = false;
+    }
+    if (node == NULL || node->bounds_fn == NULL || node->subtree_fn == NULL || node->delta <= 0.0f) {
+        return 0.0f;
+    }
+    float d_v = node->bounds_fn(x, y, z, node->ctx);
+    float d_p = (node->proxy_fn != NULL) ? node->proxy_fn(x, y, z, node->ctx) : d_v;
+    float alpha = d_v / node->delta;
+    if (alpha < 0.0f) { alpha = 0.0f; }
+    if (alpha > 1.0f) { alpha = 1.0f; }
+
+    /* Strictly outside bounding shell: skip expensive CSG subtree completely! */
+    if (alpha >= 1.0f) {
+        return d_p;
+    }
+
+    if (out_subtree_evaluated != NULL) {
+        *out_subtree_evaluated = true;
+    }
+    float d_sub = node->subtree_fn(x, y, z, node->ctx);
+
+    if (alpha <= 0.0f) {
+        /* Inside bounding volume V: exact zero-isosurface, continuous at d_V == 0, 1-Lipschitz. */
+        float cap = node->delta - d_v;
+        return (d_sub < cap) ? d_sub : cap;
+    }
+
+    /* Transition shell 0 < d_V < delta: continuous 1-Lipschitz Lipschitz-safe blend. */
+    float env   = d_v + ((1.0f - alpha) * node->delta);
+    float inner = (d_sub < env) ? d_sub : env;
+    return (inner > d_p) ? inner : d_p;
+}
+
 #ifdef __cplusplus
 }
 #endif

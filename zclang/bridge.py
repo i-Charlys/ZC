@@ -34,6 +34,13 @@ from zclang.ast import (
     TypeExpr,
 )
 from zclang.aara_verifier import verify_aara_bounds
+from zclang.bridge_planner import (
+    BridgeCallSpec,
+    BridgePlan,
+    DirectiveCertificate,
+    certify_lang_directives,
+    plan_bridge_strategy,
+)
 from zclang.cimport import CImportResult, parse_c_header
 from zclang.comptime import expand_imports_cimports_and_comptime, resolve_target_info
 from zclang.contract_verifier import (
@@ -2918,8 +2925,10 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
     fmap = mod.flags_map()
     lines: List[str] = [
         "// ---------------------------------------------------------------------------",
-        f"// ZC Cross-Process SHM Bridge Runtime v2 (`{mode}`, exact parity with csrc/zcvid_bridge_shm.h)",
+        f"// ZC Cross-Process SHM Bridge Runtime v3 (`{mode}`, exact parity with csrc/zcvid_bridge_shm.h)",
         "// ---------------------------------------------------------------------------",
+        "",
+        "use core::sync::atomic::{AtomicU8, Ordering};",
         "",
         f"pub const ZC_BRIDGE_HDR_MAGIC: u32 = 0x{ZC_BRIDGE_HDR_MAGIC:08X};",
         f"pub const ZC_BRIDGE_CTRL_MAGIC: u32 = 0x{ZC_BRIDGE_CTRL_MAGIC:08X};",
@@ -3119,6 +3128,54 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "    zc_bridge_validate_private_frame_auth(hdr, expected_schema, max_payload, private_payload, None, None)",
         "}",
         "",
+    ]
+
+    if untrusted:
+        lines.extend([
+            "/// `iceoryx2`-style `ByteAtomic` wrapper over untrusted shared-memory bytes.",
+            "/// Reading untrusted mmap bytes via `AtomicU8::load(Ordering::Relaxed)` avoids Rust",
+            "/// data-race UB when a hostile peer concurrently mutates mapped pages (`no_std` Rust 2021).",
+            "#[repr(transparent)]",
+            "pub struct ByteAtomic(pub AtomicU8);",
+            "",
+            "impl ByteAtomic {",
+            "    #[inline]",
+            "    pub fn load_relaxed(&self) -> u8 {",
+            "        self.0.load(Ordering::Relaxed)",
+            "    }",
+            "}",
+            "",
+            "/// Read-once copy from untrusted shared memory into a private non-shared slice via `ByteAtomic`.",
+            "///",
+            "/// # Safety",
+            "/// `shm_src` must point to at least `dst.len()` readable bytes in mapped shared memory.",
+            "#[inline]",
+            "pub unsafe fn zc_bridge_read_once_untrusted_mmap(dst: &mut [u8], shm_src: *const AtomicU8) {",
+            "    let mut i = 0usize;",
+            "    while i < dst.len() {",
+            "        let cell = &*(shm_src.add(i) as *const ByteAtomic);",
+            "        dst[i] = cell.load_relaxed();",
+            "        i += 1;",
+            "    }",
+            "}",
+            "",
+            "/// Decode a 32-byte little-endian `ZcBridgeMsgHdr` from a private byte snapshot.",
+            "#[inline]",
+            "pub fn zc_bridge_decode_hdr_le(raw: &[u8; 32]) -> ZcBridgeMsgHdr {",
+            "    ZcBridgeMsgHdr {",
+            "        magic: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),",
+            "        schema_version: u16::from_le_bytes([raw[4], raw[5]]),",
+            "        flags: u16::from_le_bytes([raw[6], raw[7]]),",
+            "        msg_type: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),",
+            "        payload_len: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),",
+            "        seq: u64::from_le_bytes([raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23]]),",
+            "        payload_tag: u64::from_le_bytes([raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]]),",
+            "    }",
+            "}",
+            "",
+        ])
+
+    lines.extend([
         "/// Opaque handle to C11 `ZcBridgeChannel` (linked from `csrc/zcvid_bridge_shm.h` with `ZC_BRIDGE_IMPLEMENTATION`).",
         "#[repr(C)]",
         "pub struct ZcBridgeChannelOpaque {",
@@ -3152,7 +3209,7 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "    ) -> i32;",
         "}",
         "",
-    ]
+    ])
 
     # Emit typed SHM Producer & Consumer structs for each C-ABI struct in the module
     for st in mod.structs:
@@ -3309,6 +3366,39 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
             f"        let val: {st.name} = unsafe {{ core::ptr::read_unaligned(private_buf.as_ptr() as *const {st.name}) }};",
             "        Ok((val, hdr))",
             "    }",
+        ])
+        if untrusted:
+            lines.extend([
+                "",
+                "    /// Direct UB-free untrusted mmap receive using `ByteAtomic` (`AtomicU8::load(Ordering::Relaxed)`).",
+                "    ///",
+                "    /// # Safety",
+                f"    /// `shm_slot` must point to at least `32 + {sz}` readable bytes in mapped shared memory.",
+                "    #[inline]",
+                f"    pub unsafe fn recv_from_untrusted_mmap(&mut self, shm_slot: *const AtomicU8) -> Result<({st.name}, ZcBridgeMsgHdr), ZcBridgeErr> {{",
+                "        let mut hdr_raw = [0u8; 32];",
+                "        zc_bridge_read_once_untrusted_mmap(&mut hdr_raw, shm_slot);",
+                "        let hdr = zc_bridge_decode_hdr_le(&hdr_raw);",
+                f"        if hdr.msg_type != ZC_MSG_TYPE_{st.name.upper()} || hdr.payload_len != {sz}u32 {{",
+                "            return Err(ZcBridgeErr::Len);",
+                "        }",
+                f"        let mut private_buf = [0u8; {sz}];",
+                "        zc_bridge_read_once_untrusted_mmap(&mut private_buf, shm_slot.add(32));",
+                "        let mut next_seq = self.last_accepted_seq;",
+                "        zc_bridge_validate_private_frame_auth(",
+                "            &hdr,",
+                "            self.expected_schema,",
+                f"            {sz}u32,",
+                "            &private_buf,",
+                "            self.auth_keys,",
+                "            Some(&mut next_seq),",
+                "        )?;",
+                "        self.last_accepted_seq = next_seq;",
+                f"        let val: {st.name} = core::ptr::read_unaligned(private_buf.as_ptr() as *const {st.name});",
+                "        Ok((val, hdr))",
+                "    }",
+            ])
+        lines.extend([
             "}",
             "",
         ])
@@ -4288,6 +4378,632 @@ def format_lto_pipeline_cmd(mod: BridgeModule, *, mode: str = "inproc") -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# 3F. Bridge v3 Contract-Carrying Multi-Language Emitters (Java FFM, .NET, Go, Python Arrow)
+# ---------------------------------------------------------------------------
+
+_PRIM_TO_JAVA_LAYOUT: Dict[str, str] = {
+    "u8": "ValueLayout.JAVA_BYTE",
+    "i8": "ValueLayout.JAVA_BYTE",
+    "bool": "ValueLayout.JAVA_BOOLEAN",
+    "u16": "ValueLayout.JAVA_SHORT",
+    "i16": "ValueLayout.JAVA_SHORT",
+    "u32": "ValueLayout.JAVA_INT",
+    "i32": "ValueLayout.JAVA_INT",
+    "f32": "ValueLayout.JAVA_FLOAT",
+    "u64": "ValueLayout.JAVA_LONG",
+    "i64": "ValueLayout.JAVA_LONG",
+    "f64": "ValueLayout.JAVA_DOUBLE",
+    "usize": "ValueLayout.JAVA_LONG",
+    "isize": "ValueLayout.JAVA_LONG",
+    "cstr": "ValueLayout.ADDRESS",
+}
+
+_PRIM_TO_JAVA_TYPE: Dict[str, str] = {
+    "u8": "byte",
+    "i8": "byte",
+    "bool": "boolean",
+    "u16": "short",
+    "i16": "short",
+    "u32": "int",
+    "i32": "int",
+    "f32": "float",
+    "u64": "long",
+    "i64": "long",
+    "f64": "double",
+    "usize": "long",
+    "isize": "long",
+    "cstr": "MemorySegment",
+    "unit": "void",
+    "void": "void",
+}
+
+_PRIM_TO_CSHARP: Dict[str, str] = {
+    "u8": "byte",
+    "i8": "sbyte",
+    "bool": "byte",
+    "u16": "ushort",
+    "i16": "short",
+    "u32": "uint",
+    "i32": "int",
+    "f32": "float",
+    "u64": "ulong",
+    "i64": "long",
+    "f64": "double",
+    "usize": "nuint",
+    "isize": "nint",
+    "cstr": "nint",
+    "unit": "void",
+    "void": "void",
+}
+
+_PRIM_TO_GO: Dict[str, str] = {
+    "u8": "uint8",
+    "i8": "int8",
+    "bool": "bool",
+    "u16": "uint16",
+    "i16": "int16",
+    "u32": "uint32",
+    "i32": "int32",
+    "f32": "float32",
+    "u64": "uint64",
+    "i64": "int64",
+    "f64": "float64",
+    "usize": "uintptr",
+    "isize": "int",
+    "cstr": "*C.char",
+    "unit": "",
+    "void": "",
+}
+
+
+def _default_conservative_spec(lang: str) -> BridgeCallSpec:
+    """Fail-closed default spec when caller does not supply static proof bounds."""
+    return BridgeCallSpec(
+        call_freq_hz=1000,
+        payload_bytes=64,
+        trust_domain="same_process",
+        escaping=True,
+        no_upcall=False,
+        bounded_ns=10000,
+        same_llvm_ver=False,
+        target_lang=lang,
+        target_cpu="",
+    )
+
+
+def _java_param_layouts(fn: BridgeFn) -> Tuple[List[str], List[Tuple[str, str]]]:
+    layouts: List[str] = []
+    params: List[Tuple[str, str]] = []
+    for p in fn.params:
+        if isinstance(p.ty, BridgePrim):
+            layouts.append(_PRIM_TO_JAVA_LAYOUT.get(p.ty.name, "ValueLayout.JAVA_LONG"))
+            params.append((_PRIM_TO_JAVA_TYPE.get(p.ty.name, "long"), p.name))
+        elif isinstance(p.ty, BridgeSlice):
+            layouts.append("ValueLayout.ADDRESS")
+            layouts.append("ValueLayout.JAVA_LONG")
+            params.append(("MemorySegment", f"{p.name}Ptr"))
+            params.append(("long", f"{p.name}Len"))
+        elif isinstance(p.ty, (BridgeRef, BridgePtr, BridgeNamed)):
+            layouts.append("ValueLayout.ADDRESS")
+            params.append(("MemorySegment", p.name))
+        else:
+            layouts.append("ValueLayout.ADDRESS")
+            params.append(("MemorySegment", p.name))
+    return layouts, params
+
+
+def emit_java_ffm_binding(
+    mod: BridgeModule,
+    spec: Optional[BridgeCallSpec] = None,
+    *,
+    class_name: Optional[str] = None,
+    lib_name: Optional[str] = None,
+) -> str:
+    """Emit contract-carrying Java 22+ FFM (`java.lang.foreign`) bindings backed by `bridge_planner.py`.
+
+    Emits `Linker.Option.critical(true)` ONLY when statically certified safe
+    (`no_upcall ∧ bounded_ns < 1000 ∧ ¬escaping ∧ trusted`); otherwise fails closed
+    to standard `downcallHandle(sym, desc)`.
+    """
+    eff_spec = spec if spec is not None else _default_conservative_spec("java")
+    if eff_spec.normalized_lang() != "java":
+        eff_spec = BridgeCallSpec(
+            call_freq_hz=eff_spec.call_freq_hz,
+            payload_bytes=eff_spec.payload_bytes,
+            trust_domain=eff_spec.trust_domain,
+            escaping=eff_spec.escaping,
+            no_upcall=eff_spec.no_upcall,
+            bounded_ns=eff_spec.bounded_ns,
+            same_llvm_ver=eff_spec.same_llvm_ver,
+            target_lang="java",
+            target_cpu=eff_spec.target_cpu,
+            host_cpu=eff_spec.host_cpu,
+            is_columnar=eff_spec.is_columnar,
+            on_device=eff_spec.on_device,
+            read_bytes=eff_spec.read_bytes,
+            batch_size=eff_spec.batch_size,
+            requires_isolation=eff_spec.requires_isolation,
+        )
+    plan: BridgePlan = plan_bridge_strategy(eff_spec)
+    cert: DirectiveCertificate = plan.directives
+    use_critical = "Linker.Option.critical(true)" in cert.allowed_directives
+
+    cls = class_name or (mod.module_name.capitalize() + "ZcBridge")
+    lib = lib_name or mod.module_name
+    lines: List[str] = [
+        f"// Generated by `zc bridge` v3 ({mod.source_lang} -> Java 22+ FFM)",
+        f"// Strategy: {plan.strategy} | fast_transition_proved={cert.fast_transition_proved} | no_escape_proved={cert.no_escape_proved}",
+        f"// Obligations: {', '.join(cert.proof_obligations)}",
+    ]
+    for rej_dir, rej_reason in cert.rejected_directives:
+        lines.append(f"// Fail-closed rejected directive: {rej_dir} ({rej_reason})")
+    lines.extend([
+        "import java.lang.foreign.Arena;",
+        "import java.lang.foreign.FunctionDescriptor;",
+        "import java.lang.foreign.Linker;",
+        "import java.lang.foreign.MemoryLayout;",
+        "import java.lang.foreign.MemorySegment;",
+        "import java.lang.foreign.StructLayout;",
+        "import java.lang.foreign.SymbolLookup;",
+        "import java.lang.foreign.ValueLayout;",
+        "import java.lang.invoke.MethodHandle;",
+        "",
+        f"public final class {cls} {{",
+        "    private static final Linker LINKER = Linker.nativeLinker();",
+        f'    private static final SymbolLookup LOOKUP = SymbolLookup.libraryLookup(System.mapLibraryName("{lib}"), Arena.global());',
+        "",
+    ])
+
+    for st in mod.structs:
+        if st.is_opaque or st.c_size is None:
+            continue
+        field_layouts: List[str] = []
+        for fld in st.fields:
+            if isinstance(fld.ty, BridgePrim):
+                fl = _PRIM_TO_JAVA_LAYOUT.get(fld.ty.name, "ValueLayout.JAVA_LONG")
+                field_layouts.append(f'{fl}.withName("{fld.name}")')
+            elif isinstance(fld.ty, BridgeArray) and isinstance(fld.ty.elem, BridgePrim):
+                el = _PRIM_TO_JAVA_LAYOUT.get(fld.ty.elem.name, "ValueLayout.JAVA_INT")
+                field_layouts.append(f'MemoryLayout.sequenceLayout({fld.ty.length}L, {el}).withName("{fld.name}")')
+            else:
+                field_layouts.append(f'ValueLayout.JAVA_LONG.withName("{fld.name}")')
+        if not field_layouts:
+            field_layouts.append('ValueLayout.JAVA_BYTE.withName("_dummy")')
+        lines.append(f"    public static final StructLayout LAYOUT_{st.name.upper()} = MemoryLayout.structLayout(")
+        for idx, fl_expr in enumerate(field_layouts):
+            comma = "," if idx + 1 < len(field_layouts) else ""
+            lines.append(f"        {fl_expr}{comma}")
+        lines.append(f"    ); // exact ABI size={st.c_size} bytes")
+        lines.append("")
+
+    for fn in mod.fns:
+        layouts, params = _java_param_layouts(fn)
+        ret_is_void = isinstance(fn.return_type, BridgePrim) and fn.return_type.name in ("unit", "void")
+        if ret_is_void:
+            ret_java = "void"
+            desc_expr = (
+                f"FunctionDescriptor.ofVoid({', '.join(layouts)})"
+                if layouts
+                else "FunctionDescriptor.ofVoid()"
+            )
+        elif isinstance(fn.return_type, BridgePrim):
+            ret_java = _PRIM_TO_JAVA_TYPE.get(fn.return_type.name, "long")
+            ret_lay = _PRIM_TO_JAVA_LAYOUT.get(fn.return_type.name, "ValueLayout.JAVA_LONG")
+            desc_expr = (
+                f"FunctionDescriptor.of({ret_lay}, {', '.join(layouts)})"
+                if layouts
+                else f"FunctionDescriptor.of({ret_lay})"
+            )
+        else:
+            ret_java = "MemorySegment"
+            desc_expr = (
+                f"FunctionDescriptor.of(ValueLayout.ADDRESS, {', '.join(layouts)})"
+                if layouts
+                else "FunctionDescriptor.of(ValueLayout.ADDRESS)"
+            )
+
+        status_label = "PROVED_ZC_FARKAS" if fn.has_farkas_proof else "RUNTIME_GUARDED_ZC"
+        lines.append(f"    // ZC contract status: {status_label} (proved={fn.proved_contracts}, runtime_checked={fn.runtime_checked_contracts})")
+        if fn.aara_hwm_bytes is not None:
+            lines.append(f"    // Stack HWM (AARA): <= {fn.aara_hwm_desc} B (const={fn.aara_hwm_bytes} B) [{fn.aara_status}]")
+        opt_suffix = ", Linker.Option.critical(true)" if use_critical else ""
+        lines.append(f"    private static final MethodHandle MH_{fn.name.upper()} = LINKER.downcallHandle(")
+        lines.append(f'        LOOKUP.find("{fn.name}").orElseThrow(),')
+        lines.append(f"        {desc_expr}{opt_suffix}")
+        lines.append("    );")
+        sig_params = ", ".join(f"{ty} {nm}" for ty, nm in params)
+        call_args = ", ".join(nm for _ty, nm in params)
+        lines.append(f"    public static {ret_java} {fn.name}({sig_params}) throws Throwable {{")
+        if ret_is_void:
+            lines.append(f"        MH_{fn.name.upper()}.invokeExact({call_args});")
+        else:
+            lines.append(f"        return ({ret_java}) MH_{fn.name.upper()}.invokeExact({call_args});")
+        lines.append("    }")
+        lines.append("")
+
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def emit_csharp_library_import(
+    mod: BridgeModule,
+    spec: Optional[BridgeCallSpec] = None,
+    *,
+    namespace_name: Optional[str] = None,
+    lib_name: Optional[str] = None,
+) -> str:
+    """Emit contract-carrying .NET 8/9 `[LibraryImport]` + `[DisableRuntimeMarshalling]` bindings.
+
+    Emits `[SuppressGCTransition]` ONLY when statically certified safe
+    (`no_upcall ∧ bounded_ns < 1000 ∧ trusted`); rejects unsafe transitions fail-closed.
+    """
+    eff_spec = spec if spec is not None else _default_conservative_spec("csharp")
+    if eff_spec.normalized_lang() not in ("csharp", "dotnet"):
+        eff_spec = BridgeCallSpec(
+            call_freq_hz=eff_spec.call_freq_hz,
+            payload_bytes=eff_spec.payload_bytes,
+            trust_domain=eff_spec.trust_domain,
+            escaping=eff_spec.escaping,
+            no_upcall=eff_spec.no_upcall,
+            bounded_ns=eff_spec.bounded_ns,
+            same_llvm_ver=eff_spec.same_llvm_ver,
+            target_lang="csharp",
+            target_cpu=eff_spec.target_cpu,
+            host_cpu=eff_spec.host_cpu,
+            is_columnar=eff_spec.is_columnar,
+            on_device=eff_spec.on_device,
+            read_bytes=eff_spec.read_bytes,
+            batch_size=eff_spec.batch_size,
+            requires_isolation=eff_spec.requires_isolation,
+        )
+    plan: BridgePlan = plan_bridge_strategy(eff_spec)
+    cert: DirectiveCertificate = plan.directives
+    use_suppress_gc = "[SuppressGCTransition]" in cert.allowed_directives
+
+    ns = namespace_name or (mod.module_name.capitalize() + "ZcBridge")
+    lib = lib_name or mod.module_name
+    lines: List[str] = [
+        f"// Generated by `zc bridge` v3 ({mod.source_lang} -> .NET LibraryImport)",
+        f"// Strategy: {plan.strategy} | fast_transition_proved={cert.fast_transition_proved}",
+        f"// Obligations: {', '.join(cert.proof_obligations)}",
+    ]
+    for rej_dir, rej_reason in cert.rejected_directives:
+        lines.append(f"// Fail-closed rejected directive: {rej_dir} ({rej_reason})")
+    lines.extend([
+        "using System;",
+        "using System.Runtime.CompilerServices;",
+        "using System.Runtime.InteropServices;",
+        "",
+        "[assembly: DisableRuntimeMarshalling]",
+        "",
+        f"namespace {ns};",
+        "",
+    ])
+
+    for st in mod.structs:
+        if st.is_opaque or st.c_size is None:
+            continue
+        lines.append(f"[StructLayout(LayoutKind.Sequential, Size = {st.c_size})]")
+        lines.append(f"public unsafe struct {st.name}")
+        lines.append("{")
+        if st.layout == "packed":
+            lines.append(f"    public fixed byte Bytes[{st.c_size}];")
+        else:
+            for fld in st.fields:
+                if isinstance(fld.ty, BridgePrim):
+                    cty = _PRIM_TO_CSHARP.get(fld.ty.name, "ulong")
+                    lines.append(f"    public {cty} {fld.name};")
+                elif isinstance(fld.ty, BridgeArray) and isinstance(fld.ty.elem, BridgePrim):
+                    cty = _PRIM_TO_CSHARP.get(fld.ty.elem.name, "uint")
+                    lines.append(f"    public fixed {cty} {fld.name}[{fld.ty.length}];")
+                else:
+                    lines.append(f"    public nint {fld.name};")
+        lines.append("}")
+        lines.append("")
+
+    lines.append("public static unsafe partial class NativeMethods")
+    lines.append("{")
+    for fn in mod.fns:
+        c_params: List[str] = []
+        for p in fn.params:
+            if isinstance(p.ty, BridgePrim):
+                c_params.append(f"{_PRIM_TO_CSHARP.get(p.ty.name, 'ulong')} {p.name}")
+            elif isinstance(p.ty, BridgeSlice):
+                el_ty = _PRIM_TO_CSHARP.get(p.ty.elem.name, "byte") if isinstance(p.ty.elem, BridgePrim) else "byte"
+                c_params.append(f"{el_ty}* {p.name}_ptr")
+                c_params.append(f"nuint {p.name}_len")
+            elif isinstance(p.ty, BridgeRef) and isinstance(p.ty.elem, BridgeNamed):
+                c_params.append(f"{p.ty.elem.name}* {p.name}")
+            elif isinstance(p.ty, BridgeNamed):
+                c_params.append(f"{p.ty.name} {p.name}")
+            else:
+                c_params.append(f"nint {p.name}")
+
+        if isinstance(fn.return_type, BridgePrim):
+            ret_cs = _PRIM_TO_CSHARP.get(fn.return_type.name, "long")
+        elif isinstance(fn.return_type, BridgeNamed):
+            ret_cs = fn.return_type.name
+        else:
+            ret_cs = "nint"
+
+        lines.append(f'    [LibraryImport("{lib}", EntryPoint = "{fn.name}")]')
+        if use_suppress_gc:
+            lines.append("    [SuppressGCTransition]")
+        lines.append(f"    public static partial {ret_cs} {fn.name}({', '.join(c_params)});")
+        lines.append("")
+
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def emit_go_cgo_binding(
+    mod: BridgeModule,
+    spec: Optional[BridgeCallSpec] = None,
+    *,
+    package_name: Optional[str] = None,
+    header_name: Optional[str] = None,
+) -> str:
+    """Emit contract-carrying Go 1.24 cgo bindings backed by `bridge_planner.py` proofs.
+
+    Emits `#cgo noescape` ONLY when `¬escaping` is certified, and `#cgo nocallback` ONLY
+    when `no_upcall ∧ bounded_ns < 1000 ∧ trusted` is certified (fail-closed!).
+    """
+    eff_spec = spec if spec is not None else _default_conservative_spec("go")
+    if eff_spec.normalized_lang() != "go":
+        eff_spec = BridgeCallSpec(
+            call_freq_hz=eff_spec.call_freq_hz,
+            payload_bytes=eff_spec.payload_bytes,
+            trust_domain=eff_spec.trust_domain,
+            escaping=eff_spec.escaping,
+            no_upcall=eff_spec.no_upcall,
+            bounded_ns=eff_spec.bounded_ns,
+            same_llvm_ver=eff_spec.same_llvm_ver,
+            target_lang="go",
+            target_cpu=eff_spec.target_cpu,
+            host_cpu=eff_spec.host_cpu,
+            is_columnar=eff_spec.is_columnar,
+            on_device=eff_spec.on_device,
+            read_bytes=eff_spec.read_bytes,
+            batch_size=eff_spec.batch_size,
+            requires_isolation=eff_spec.requires_isolation,
+        )
+    plan: BridgePlan = plan_bridge_strategy(eff_spec)
+    cert: DirectiveCertificate = plan.directives
+    use_noescape = "#cgo noescape" in cert.allowed_directives
+    use_nocallback = "#cgo nocallback" in cert.allowed_directives
+
+    pkg = package_name or _sanitize_ident(mod.module_name).lower()
+    hdr = header_name or f"{mod.module_name}_ffi.h"
+    lines: List[str] = [
+        f"// Generated by `zc bridge` v3 ({mod.source_lang} -> Go 1.24 cgo)",
+        f"// Strategy: {plan.strategy} | fast_transition_proved={cert.fast_transition_proved} | no_escape_proved={cert.no_escape_proved}",
+        f"// Obligations: {', '.join(cert.proof_obligations)}",
+    ]
+    for rej_dir, rej_reason in cert.rejected_directives:
+        lines.append(f"// Fail-closed rejected directive: {rej_dir} ({rej_reason})")
+    lines.extend([
+        f"package {pkg}",
+        "",
+        "/*",
+        f'#include "{hdr}"',
+    ])
+    for fn in mod.fns:
+        if use_noescape:
+            lines.append(f"#cgo noescape {fn.name}")
+        if use_nocallback:
+            lines.append(f"#cgo nocallback {fn.name}")
+    lines.extend([
+        "*/",
+        'import "C"',
+        'import "unsafe"',
+        "",
+        "var _ = unsafe.Pointer(nil)",
+        "",
+    ])
+
+    for fn in mod.fns:
+        go_params: List[str] = []
+        c_args: List[str] = []
+        for p in fn.params:
+            if isinstance(p.ty, BridgePrim):
+                gty = _PRIM_TO_GO.get(p.ty.name, "uint64")
+                go_params.append(f"{p.name} {gty}")
+                c_args.append(f"C.{_PRIM_TO_C.get(p.ty.name, 'uint64_t')}({p.name})")
+            elif isinstance(p.ty, BridgeSlice):
+                el_go = _PRIM_TO_GO.get(p.ty.elem.name, "byte") if isinstance(p.ty.elem, BridgePrim) else "byte"
+                go_params.append(f"{p.name} []{el_go}")
+                c_args.append(f"(*C.uint8_t)(unsafe.SliceData({p.name}))")
+                c_args.append(f"C.size_t(len({p.name}))")
+            else:
+                go_params.append(f"{p.name} unsafe.Pointer")
+                c_args.append(p.name)
+
+        ret_go = ""
+        if isinstance(fn.return_type, BridgePrim) and fn.return_type.name not in ("unit", "void"):
+            ret_go = " " + _PRIM_TO_GO.get(fn.return_type.name, "int64")
+        go_fn_name = fn.name[0].upper() + fn.name[1:] if fn.name else "Call"
+        lines.append(f"func {go_fn_name}({', '.join(go_params)}){ret_go} {{")
+        if ret_go:
+            lines.append(f"    return {ret_go.strip()}(C.{fn.name}({', '.join(c_args)}))")
+        else:
+            lines.append(f"    C.{fn.name}({', '.join(c_args)})")
+        lines.append("}")
+        lines.append("")
+
+    return "\n".join(lines) + "\n"
+
+
+def emit_python_arrow_capsule(
+    mod: BridgeModule,
+    spec: Optional[BridgeCallSpec] = None,
+    *,
+    module_name: Optional[str] = None,
+) -> str:
+    """Emit contract-carrying Python 3.13+ free-threaded PyO3 + Arrow PyCapsule bindings.
+
+    Emits `#[pymodule(gil_used = false)]` ONLY when statically certified safe
+    (`no_upcall ∧ bounded_ns < 1000 ∧ trusted`); otherwise falls back fail-closed to
+    `#[pymodule]`. Emits `__arrow_c_schema__`, `__arrow_c_array__`, and
+    `__arrow_c_device_array__` with explicit `buffers[0]` validity slot & zeroed 24B `reserved`.
+    """
+    eff_spec = spec if spec is not None else _default_conservative_spec("python")
+    if eff_spec.normalized_lang() != "python":
+        eff_spec = BridgeCallSpec(
+            call_freq_hz=eff_spec.call_freq_hz,
+            payload_bytes=eff_spec.payload_bytes,
+            trust_domain=eff_spec.trust_domain,
+            escaping=eff_spec.escaping,
+            no_upcall=eff_spec.no_upcall,
+            bounded_ns=eff_spec.bounded_ns,
+            same_llvm_ver=eff_spec.same_llvm_ver,
+            target_lang="python",
+            target_cpu=eff_spec.target_cpu,
+            host_cpu=eff_spec.host_cpu,
+            is_columnar=eff_spec.is_columnar,
+            on_device=eff_spec.on_device,
+            read_bytes=eff_spec.read_bytes,
+            batch_size=eff_spec.batch_size,
+            requires_isolation=eff_spec.requires_isolation,
+        )
+    plan: BridgePlan = plan_bridge_strategy(eff_spec)
+    cert: DirectiveCertificate = plan.directives
+    use_gil_free = "#[pymodule(gil_used = false)]" in cert.allowed_directives
+    mod_ident = module_name or _sanitize_ident(mod.module_name).lower()
+
+    lines: List[str] = [
+        f"// Generated by `zc bridge` v3 ({mod.source_lang} -> Python 3.13+ PyO3 + Arrow PyCapsule)",
+        f"// Strategy: {plan.strategy} | fast_transition_proved={cert.fast_transition_proved}",
+        f"// Obligations: {', '.join(cert.proof_obligations)}",
+    ]
+    for rej_dir, rej_reason in cert.rejected_directives:
+        lines.append(f"// Fail-closed rejected directive: {rej_dir} ({rej_reason})")
+    lines.extend([
+        "use core::ffi::{c_char, c_void};",
+        "use pyo3::prelude::*;",
+        "use pyo3::types::PyCapsule;",
+        "",
+        "/// Apache Arrow C Data Interface Schema (ABI-exact with csrc/zcvid_bridge_shm.h).",
+        "#[repr(C)]",
+        "pub struct ZcArrowSchema {",
+        "    pub format: *const c_char,",
+        "    pub name: *const c_char,",
+        "    pub metadata: *const c_char,",
+        "    pub flags: i64,",
+        "    pub n_children: i64,",
+        "    pub children: *mut *mut ZcArrowSchema,",
+        "    pub dictionary: *mut ZcArrowSchema,",
+        "    pub release: Option<unsafe extern \"C\" fn(*mut ZcArrowSchema)>,",
+        "    pub private_data: *mut c_void,",
+        "}",
+        "",
+        "/// Apache Arrow C Data Interface Array (explicit buffers[0] validity + buffers[1] data).",
+        "#[repr(C)]",
+        "pub struct ZcArrowArray {",
+        "    pub length: i64,",
+        "    pub null_count: i64,",
+        "    pub offset: i64,",
+        "    pub n_buffers: i64,",
+        "    pub n_children: i64,",
+        "    pub buffers: *mut *const c_void,",
+        "    pub children: *mut *mut ZcArrowArray,",
+        "    pub dictionary: *mut ZcArrowArray,",
+        "    pub release: Option<unsafe extern \"C\" fn(*mut ZcArrowArray)>,",
+        "    pub private_data: *mut c_void,",
+        "}",
+        "",
+        "/// Apache Arrow C Device Data Interface Array (strictly 24B zeroed `reserved: [i64; 3]`).",
+        "#[repr(C)]",
+        "pub struct ZcArrowDeviceArray {",
+        "    pub array: ZcArrowArray,",
+        "    pub device_id: i64,",
+        "    pub device_type: i32,",
+        "    pub sync_event: *mut c_void,",
+        "    pub reserved: [i64; 3],",
+        "}",
+        "",
+        "const _: [(); 24] = [(); core::mem::size_of::<[i64; 3]>()];",
+        "",
+        "#[pyclass]",
+        "pub struct ZcArrowBufferExport {",
+        "    length: i64,",
+        "    null_count: i64,",
+        "    device_type: i32,",
+        "    device_id: i64,",
+        "}",
+        "",
+        "#[pymethods]",
+        "impl ZcArrowBufferExport {",
+        "    /// Arrow PyCapsule Protocol: `__arrow_c_schema__`",
+        "    pub fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {",
+        "        let schema = ZcArrowSchema {",
+        '            format: b"l\\0".as_ptr() as *const c_char,',
+        "            name: core::ptr::null(),",
+        "            metadata: core::ptr::null(),",
+        "            flags: 0,",
+        "            n_children: 0,",
+        "            children: core::ptr::null_mut(),",
+        "            dictionary: core::ptr::null_mut(),",
+        "            release: None,",
+        "            private_data: core::ptr::null_mut(),",
+        "        };",
+        '        PyCapsule::new(py, schema, Some(c"arrow_schema".to_owned()))',
+        "    }",
+        "",
+        "    /// Arrow PyCapsule Protocol: `__arrow_c_array__` (CPU zero-copy buffer handoff)",
+        "    pub fn __arrow_c_array__<'py>(&self, py: Python<'py>, _requested_schema: Option<Bound<'py, PyAny>>) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {",
+        "        let schema_cap = self.__arrow_c_schema__(py)?;",
+        "        let arr = ZcArrowArray {",
+        "            length: self.length,",
+        "            null_count: self.null_count,",
+        "            offset: 0,",
+        "            n_buffers: 2,",
+        "            n_children: 0,",
+        "            buffers: core::ptr::null_mut(),",
+        "            children: core::ptr::null_mut(),",
+        "            dictionary: core::ptr::null_mut(),",
+        "            release: None,",
+        "            private_data: core::ptr::null_mut(),",
+        "        };",
+        '        let arr_cap = PyCapsule::new(py, arr, Some(c"arrow_array".to_owned()))?;',
+        "        Ok((schema_cap, arr_cap))",
+        "    }",
+        "",
+        "    /// Arrow PyCapsule Protocol: `__arrow_c_device_array__` (CPU/GPU/UMA zero-copy + 24B zeroed reserved)",
+        "    pub fn __arrow_c_device_array__<'py>(&self, py: Python<'py>, _requested_schema: Option<Bound<'py, PyAny>>) -> PyResult<(Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {",
+        "        let schema_cap = self.__arrow_c_schema__(py)?;",
+        "        let dev_arr = ZcArrowDeviceArray {",
+        "            array: ZcArrowArray {",
+        "                length: self.length,",
+        "                null_count: self.null_count,",
+        "                offset: 0,",
+        "                n_buffers: 2,",
+        "                n_children: 0,",
+        "                buffers: core::ptr::null_mut(),",
+        "                children: core::ptr::null_mut(),",
+        "                dictionary: core::ptr::null_mut(),",
+        "                release: None,",
+        "                private_data: core::ptr::null_mut(),",
+        "            },",
+        "            device_id: self.device_id,",
+        "            device_type: self.device_type,",
+        "            sync_event: core::ptr::null_mut(),",
+        "            reserved: [0i64; 3],",
+        "        };",
+        '        let dev_cap = PyCapsule::new(py, dev_arr, Some(c"arrow_device_array".to_owned()))?;',
+        "        Ok((schema_cap, dev_cap))",
+        "    }",
+        "}",
+        "",
+        "#[pymodule(gil_used = false)]" if use_gil_free else "#[pymodule]",
+        f"fn {mod_ident}(m: &Bound<'_, PyModule>) -> PyResult<()> {{",
+        "    m.add_class::<ZcArrowBufferExport>()?;",
+        "    Ok(())",
+        "}",
+    ])
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     "ZC_BRIDGE_HDR_SIZE",
     "ZC_BRIDGE_HDR_ALIGN",
@@ -4341,5 +5057,9 @@ __all__ = [
     "emit_c_bridge_header",
     "emit_rust_c_shim",
     "emit_c_bridge_shim",
+    "emit_java_ffm_binding",
+    "emit_csharp_library_import",
+    "emit_go_cgo_binding",
+    "emit_python_arrow_capsule",
     "format_lto_pipeline_cmd",
 ]

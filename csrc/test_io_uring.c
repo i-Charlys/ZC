@@ -1343,10 +1343,130 @@ static void suite_3_honest_3way_benchmark(void) {
     printf("[PASS] Suite 3: 3-Way benchmark completed with exact packet/checksum/syscall accounting\n");
 }
 
+/* =========================================================================
+ * Suite 4: Wave 2 DEFER_TASKRUN, SEND_ZC 2-CQE Lifecycle & Fixed Buffer Pool
+ * ========================================================================= */
+
+static void suite_4_send_zc_2cqe_and_fixed_pool(void) {
+    /* 4a. Extended init with ZC_URING_FLAG_DEFER_TASKRUN (graceful fallback safe) */
+    static ZcIoUring defer_ring;
+    assert(zc_uring_init_ex(&defer_ring, 64u, ZC_URING_FLAG_DEFER_TASKRUN) == ZC_URING_OK);
+    assert(defer_ring.open);
+    assert_uring_invariant(&defer_ring);
+    assert(zc_uring_close(&defer_ring) == ZC_URING_OK);
+
+    /* 4b. Single ZcSendZcSlot 2-CQE strict lifetime verification */
+    ZcSendZcSlot slot;
+    zc_sendzc_slot_init(&slot, 7u);
+    assert(slot.state == ZC_SENDZC_IDLE);
+    assert(!zc_sendzc_slot_is_in_flight(&slot));
+    assert(zc_sendzc_slot_reusable(&slot));
+
+    /* Submit SEND_ZC -> SUBMITTED (IN_FLIGHT) */
+    assert(zc_sendzc_slot_submit(&slot, 512u, 1u) == ZC_URING_OK);
+    assert(slot.state == ZC_SENDZC_SUBMITTED);
+    assert(zc_sendzc_slot_is_in_flight(&slot));
+    assert(!zc_sendzc_slot_reusable(&slot));
+    assert(zc_sendzc_slot_reclaim(&slot) == ZC_URING_ERR_SLOT_IN_FLIGHT);
+    assert(zc_sendzc_slot_submit(&slot, 512u, 2u) == ZC_URING_ERR_SLOT_IN_FLIGHT);
+    /* Out-of-order NOTIF before CQE1 must be rejected */
+    assert(zc_sendzc_slot_on_cqe(&slot, 0, ZC_URING_CQE_F_NOTIF) == ZC_URING_ERR_INVALID_ARG);
+
+    /* CQE1 with IORING_CQE_F_MORE -> AWAIT_NOTIF (MUST STAY IN_FLIGHT!) */
+    assert(zc_sendzc_slot_on_cqe(&slot, 512, ZC_URING_CQE_F_MORE) == ZC_URING_OK);
+    assert(slot.state == ZC_SENDZC_AWAIT_NOTIF);
+    assert(slot.cqe1_seen && !slot.notif_seen && slot.tx_res == 512);
+    assert(zc_sendzc_slot_is_in_flight(&slot));
+    assert(!zc_sendzc_slot_reusable(&slot));
+    assert(zc_sendzc_slot_reclaim(&slot) == ZC_URING_ERR_SLOT_IN_FLIGHT);
+    assert(zc_sendzc_slot_submit(&slot, 512u, 3u) == ZC_URING_ERR_SLOT_IN_FLIGHT);
+    /* Non-NOTIF CQE while awaiting NOTIF must be rejected */
+    assert(zc_sendzc_slot_on_cqe(&slot, 512, 0u) == ZC_URING_ERR_INVALID_ARG);
+
+    /* CQE2 with IORING_CQE_F_NOTIF -> COMPLETE (safe to reclaim!) */
+    assert(zc_sendzc_slot_on_cqe(&slot, 0, ZC_URING_CQE_F_NOTIF) == ZC_URING_OK);
+    assert(slot.state == ZC_SENDZC_COMPLETE);
+    assert(slot.notif_seen);
+    assert(!zc_sendzc_slot_is_in_flight(&slot));
+    assert(zc_sendzc_slot_reusable(&slot));
+    assert(zc_sendzc_slot_reclaim(&slot) == ZC_URING_OK);
+    assert(slot.state == ZC_SENDZC_IDLE);
+
+    /* 1-CQE fallback (CQE1 without F_MORE) completes immediately */
+    assert(zc_sendzc_slot_submit(&slot, 256u, 4u) == ZC_URING_OK);
+    assert(zc_sendzc_slot_on_cqe(&slot, 256, 0u) == ZC_URING_OK);
+    assert(slot.state == ZC_SENDZC_COMPLETE);
+    assert(!zc_sendzc_slot_is_in_flight(&slot));
+    assert(zc_sendzc_slot_reclaim(&slot) == ZC_URING_OK);
+
+    /* 4c. Fixed Pre-Registered Buffer Pool (64 slots, 0 malloc, premature reuse blocked) */
+    static ZcUringFixedBufPool pool;
+    zc_uring_pool_init(&pool);
+    assert(zc_uring_pool_verify_invariant(&pool));
+    assert(zc_uring_pool_can_close(&pool));
+
+    uint32_t idxs[ZC_URING_MAX_BATCH];
+    uint8_t *ptrs[ZC_URING_MAX_BATCH];
+    for (uint32_t i = 0u; i < ZC_URING_MAX_BATCH; ++i) {
+        assert(zc_uring_pool_acquire(&pool, &idxs[i], &ptrs[i]) == ZC_URING_OK);
+        assert(idxs[i] == i && ptrs[i] == pool.bufs[i]);
+        memset(ptrs[i], (int)(i & 0xFFu), 128u);
+        assert(zc_uring_pool_submit_send_zc(&pool, idxs[i], 128u) == ZC_URING_OK);
+    }
+    /* Pool exhausted: 65th acquire must fail cleanly without malloc */
+    {
+        uint32_t extra_idx = 0u;
+        uint8_t *extra_ptr = NULL;
+        assert(zc_uring_pool_acquire(&pool, &extra_idx, &extra_ptr) == ZC_URING_ERR_SLOT_IN_FLIGHT);
+    }
+    assert(pool.in_flight_count == ZC_URING_MAX_BATCH);
+    assert(!zc_uring_pool_can_close(&pool));
+    assert(zc_uring_pool_verify_invariant(&pool));
+
+    /* Deliver CQE1 (F_MORE) to all 64 slots: ALL must still block release & close! */
+    for (uint32_t i = 0u; i < ZC_URING_MAX_BATCH; ++i) {
+        assert(zc_uring_pool_on_cqe(&pool, i, 128, ZC_URING_CQE_F_MORE) == ZC_URING_OK);
+        assert(zc_uring_pool_release(&pool, i) == ZC_URING_ERR_SLOT_IN_FLIGHT);
+    }
+    assert(pool.in_flight_count == ZC_URING_MAX_BATCH);
+    assert(pool.premature_reuse_blocks == ZC_URING_MAX_BATCH);
+    assert(!zc_uring_pool_can_close(&pool));
+    assert(zc_uring_pool_verify_invariant(&pool));
+
+    /* Deliver CQE2 (F_NOTIF) to all 64 slots: release & close now succeed */
+    for (uint32_t i = 0u; i < ZC_URING_MAX_BATCH; ++i) {
+        assert(zc_uring_pool_on_cqe(&pool, i, 0, ZC_URING_CQE_F_NOTIF) == ZC_URING_OK);
+        assert(zc_uring_pool_release(&pool, i) == ZC_URING_OK);
+    }
+    assert(pool.in_flight_count == 0u);
+    assert(pool.leased_mask == 0u);
+    assert(zc_uring_pool_can_close(&pool));
+    assert(zc_uring_pool_verify_invariant(&pool));
+
+    /* 512 recycling rounds proving 0 leaks and 0 heap allocations */
+    for (uint32_t r = 0u; r < 512u; ++r) {
+        uint32_t idx = 0u;
+        uint8_t *ptr = NULL;
+        assert(zc_uring_pool_acquire(&pool, &idx, &ptr) == ZC_URING_OK);
+        assert(zc_uring_pool_submit_send_zc(&pool, idx, 256u) == ZC_URING_OK);
+        assert(zc_uring_pool_on_cqe(&pool, idx, 256, ZC_URING_CQE_F_MORE) == ZC_URING_OK);
+        assert(zc_uring_pool_on_cqe(&pool, idx, 0, ZC_URING_CQE_F_NOTIF) == ZC_URING_OK);
+        assert(zc_uring_pool_release(&pool, idx) == ZC_URING_OK);
+    }
+    assert(zc_uring_pool_can_close(&pool));
+    assert(zc_uring_pool_verify_invariant(&pool));
+
+    printf("[PASS] Suite 4: DEFER_TASKRUN + SEND_ZC 2-CQE lifecycle + fixed pool "
+           "(leases=%" PRIu64 ", premature_blocks=%" PRIu64 ", defer_active=%d)\n",
+           pool.total_leases, pool.premature_reuse_blocks,
+           defer_ring.defer_taskrun_active ? 1 : 0);
+}
+
 int main(void) {
     suite_1_state_machine_and_safety();
     suite_2_real_io_uring_loopback_correctness();
     suite_3_honest_3way_benchmark();
+    suite_4_send_zc_2cqe_and_fixed_pool();
     printf("ALL C11 IO_URING SUITES PASSED\n");
     return 0;
 }

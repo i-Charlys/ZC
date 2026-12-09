@@ -1390,7 +1390,19 @@ def synthesize_hole(
         )
 
     is_unsigned = is_unsigned_int_type(exp_ty)
-    candidates = _generate_candidates(fdef, raw, int_vars, is_unsigned=is_unsigned)
+    # Stage 0.5: Manthan2-style Unate + FindUniqueDef pre-extraction before CEGIS search
+    m2_extract = manthan2_pre_extract(fdef, set(int_vars), is_unsigned=is_unsigned)
+    base_candidates = _generate_candidates(fdef, raw, int_vars, is_unsigned=is_unsigned)
+    if m2_extract.candidates:
+        seen_codes: Set[str] = set()
+        merged_cands: List[_CandExpr] = []
+        for c in list(m2_extract.candidates) + list(base_candidates):
+            if c.code not in seen_codes:
+                seen_codes.add(c.code)
+                merged_cands.append(c)
+        candidates = merged_cands
+    else:
+        candidates = base_candidates
 
     # Stage 1: Exact Farkas CEGIS Loop
     # Counterexamples are exact primal integer input valuations x* from Bland Simplex.
@@ -1885,7 +1897,751 @@ def run_agent_loop(
     }
 
 
+# ---------------------------------------------------------------------------
+# Bitwuzla-Style >=33-Bit Abstraction-Refinement & Ternary Constant Propagation
+# ---------------------------------------------------------------------------
+
+MASK64 = (1 << 64) - 1
+
+
+@dataclass(frozen=True)
+class TernaryWord64:
+    """Bitwuzla-style 64-bit ternary abstract domain (known-0 / known-1 / unknown masks).
+
+    Invariant: `(zeros & ones) == 0`, and both masks lie in `[0, 2^64 - 1]`.
+    A concrete 64-bit unsigned value `x` belongs to this abstract word iff
+    `(x & zeros) == 0` and `(x & ones) == ones`.
+    """
+
+    zeros: int
+    ones: int
+
+    def __post_init__(self) -> None:
+        z = int(self.zeros) & MASK64
+        o = int(self.ones) & MASK64
+        if (z & o) != 0:
+            raise ValueError(
+                f"inconsistent TernaryWord64: zeros & ones != 0 (0x{z & o:x})"
+            )
+        object.__setattr__(self, "zeros", z)
+        object.__setattr__(self, "ones", o)
+
+    @classmethod
+    def const(cls, val: int) -> TernaryWord64:
+        v = int(val) & MASK64
+        return cls(zeros=(~v) & MASK64, ones=v)
+
+    @classmethod
+    def unknown(cls) -> TernaryWord64:
+        return cls(zeros=0, ones=0)
+
+    @classmethod
+    def from_range(cls, lo: int, hi: int) -> TernaryWord64:
+        """Build tightest sound ternary prefix abstraction covering unsigned `[lo, hi]`."""
+        lo_u = int(lo) & MASK64
+        hi_u = int(hi) & MASK64
+        if lo_u > hi_u:
+            raise ValueError(f"from_range requires lo <= hi, got {lo_u} > {hi_u}")
+        diff = lo_u ^ hi_u
+        if diff == 0:
+            return cls.const(lo_u)
+        vary_mask = (1 << diff.bit_length()) - 1
+        known_mask = MASK64 ^ vary_mask
+        return cls(zeros=(~lo_u) & known_mask, ones=lo_u & known_mask)
+
+    @property
+    def unknown_mask(self) -> int:
+        return MASK64 ^ (self.zeros | self.ones)
+
+    @property
+    def min_val(self) -> int:
+        return self.ones
+
+    @property
+    def max_val(self) -> int:
+        return MASK64 ^ self.zeros
+
+    def is_const(self) -> bool:
+        return (self.zeros | self.ones) == MASK64
+
+    def contains(self, val: int) -> bool:
+        v = int(val) & MASK64
+        return (v & self.zeros) == 0 and (v & self.ones) == self.ones
+
+    def is_disjoint(self, other: TernaryWord64) -> bool:
+        return ((self.ones & other.zeros) | (self.zeros & other.ones)) != 0
+
+    def join(self, other: TernaryWord64) -> TernaryWord64:
+        return TernaryWord64(
+            zeros=self.zeros & other.zeros,
+            ones=self.ones & other.ones,
+        )
+
+    def meet(self, other: TernaryWord64) -> Optional[TernaryWord64]:
+        if self.is_disjoint(other):
+            return None
+        return TernaryWord64(
+            zeros=self.zeros | other.zeros,
+            ones=self.ones | other.ones,
+        )
+
+    def bitnot(self) -> TernaryWord64:
+        return TernaryWord64(zeros=self.ones, ones=self.zeros)
+
+    def bitand(self, other: TernaryWord64) -> TernaryWord64:
+        return TernaryWord64(
+            zeros=self.zeros | other.zeros,
+            ones=self.ones & other.ones,
+        )
+
+    def bitor(self, other: TernaryWord64) -> TernaryWord64:
+        return TernaryWord64(
+            zeros=self.zeros & other.zeros,
+            ones=self.ones | other.ones,
+        )
+
+    def bitxor(self, other: TernaryWord64) -> TernaryWord64:
+        return TernaryWord64(
+            zeros=(self.ones & other.ones) | (self.zeros & other.zeros),
+            ones=(self.ones & other.zeros) | (self.zeros & other.ones),
+        )
+
+    def add(self, other: TernaryWord64) -> TernaryWord64:
+        """Exact O(1) modular 64-bit addition abstract transformer (Bitwuzla / KnownBits)."""
+        a_min = self.ones
+        a_max = self.max_val
+        b_min = other.ones
+        b_max = other.max_val
+        sum_min = (a_min + b_min) & MASK64
+        sum_max = (a_max + b_max) & MASK64
+        carry_min = (sum_min ^ a_min ^ b_min) & MASK64
+        carry_max = (sum_max ^ a_max ^ b_max) & MASK64
+        unk = self.unknown_mask | other.unknown_mask | (carry_min ^ carry_max)
+        known = MASK64 ^ unk
+        return TernaryWord64(
+            zeros=(~sum_min) & known,
+            ones=sum_min & known,
+        )
+
+    def sub(self, other: TernaryWord64) -> TernaryWord64:
+        """Exact O(1) modular 64-bit subtraction `a - b == a + ~b + 1` abstract transformer."""
+        nb = other.bitnot()
+        a_min = self.ones
+        a_max = self.max_val
+        b_min = nb.ones
+        b_max = nb.max_val
+        sum_min = (a_min + b_min + 1) & MASK64
+        sum_max = (a_max + b_max + 1) & MASK64
+        carry_min = (sum_min ^ a_min ^ b_min) & MASK64
+        carry_max = (sum_max ^ a_max ^ b_max) & MASK64
+        unk = self.unknown_mask | nb.unknown_mask | (carry_min ^ carry_max)
+        known = MASK64 ^ unk
+        return TernaryWord64(
+            zeros=(~sum_min) & known,
+            ones=sum_min & known,
+        )
+
+    def shl_const(self, k: int) -> TernaryWord64:
+        if k <= 0:
+            return self
+        if k >= 64:
+            return TernaryWord64.const(0)
+        low_zeros = (1 << k) - 1
+        return TernaryWord64(
+            zeros=((self.zeros << k) | low_zeros) & MASK64,
+            ones=(self.ones << k) & MASK64,
+        )
+
+    def lshr_const(self, k: int) -> TernaryWord64:
+        if k <= 0:
+            return self
+        if k >= 64:
+            return TernaryWord64.const(0)
+        high_zeros = MASK64 ^ ((1 << (64 - k)) - 1)
+        return TernaryWord64(
+            zeros=(self.zeros >> k) | high_zeros,
+            ones=self.ones >> k,
+        )
+
+    def shl(self, other: TernaryWord64) -> TernaryWord64:
+        if other.is_const():
+            return self.shl_const(other.ones)
+        acc: Optional[TernaryWord64] = None
+        for k in range(64):
+            if other.contains(k):
+                cand = self.shl_const(k)
+                acc = cand if acc is None else acc.join(cand)
+        if other.max_val >= 64:
+            z = TernaryWord64.const(0)
+            acc = z if acc is None else acc.join(z)
+        return acc if acc is not None else TernaryWord64.unknown()
+
+    def lshr(self, other: TernaryWord64) -> TernaryWord64:
+        if other.is_const():
+            return self.lshr_const(other.ones)
+        acc: Optional[TernaryWord64] = None
+        for k in range(64):
+            if other.contains(k):
+                cand = self.lshr_const(k)
+                acc = cand if acc is None else acc.join(cand)
+        if other.max_val >= 64:
+            z = TernaryWord64.const(0)
+            acc = z if acc is None else acc.join(z)
+        return acc if acc is not None else TernaryWord64.unknown()
+
+    def mul(self, other: TernaryWord64) -> TernaryWord64:
+        """Sound modular 64-bit multiplication via exact ternary partial-product accumulation."""
+        if self.is_const() and other.is_const():
+            return TernaryWord64.const((self.ones * other.ones) & MASK64)
+        acc = TernaryWord64.const(0)
+        for i in range(64):
+            if (other.zeros >> i) & 1:
+                continue
+            shifted = self.shl_const(i)
+            if (other.ones >> i) & 1:
+                acc = acc.add(shifted)
+            else:
+                # Partial product is either 0 or (self << i)
+                partial = TernaryWord64(zeros=shifted.zeros, ones=0)
+                acc = acc.add(partial)
+        return acc
+
+    def __invert__(self) -> TernaryWord64:
+        return self.bitnot()
+
+    def __and__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.bitand(other)
+
+    def __or__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.bitor(other)
+
+    def __xor__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.bitxor(other)
+
+    def __add__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.add(other)
+
+    def __sub__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.sub(other)
+
+    def __mul__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.mul(other)
+
+    def __lshift__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.shl(other)
+
+    def __rshift__(self, other: TernaryWord64) -> TernaryWord64:
+        return self.lshr(other)
+
+
+def bitwuzla_eval_ternary(
+    expr: Expr,
+    env: Mapping[str, TernaryWord64],
+) -> TernaryWord64:
+    """Evaluate a ZC AST expression abstractly in `TernaryWord64` (mod 2^64)."""
+    if isinstance(expr, LitExpr):
+        if expr.kind in ("int", "byte") and isinstance(expr.value, int):
+            return TernaryWord64.const(expr.value)
+        return TernaryWord64.unknown()
+    if isinstance(expr, IdentExpr):
+        return env.get(expr.name, TernaryWord64.unknown())
+    if isinstance(expr, CastExpr):
+        return bitwuzla_eval_ternary(expr.expr, env)
+    if isinstance(expr, UnaryExpr):
+        sub = bitwuzla_eval_ternary(expr.operand, env)
+        if expr.op == "~":
+            return sub.bitnot()
+        if expr.op == "-":
+            return TernaryWord64.const(0).sub(sub)
+        return TernaryWord64.unknown()
+    if isinstance(expr, BinExpr):
+        l = bitwuzla_eval_ternary(expr.left, env)
+        r = bitwuzla_eval_ternary(expr.right, env)
+        if expr.op in ("+", "+%"):
+            return l.add(r)
+        if expr.op in ("-", "-%"):
+            return l.sub(r)
+        if expr.op in ("*", "*%"):
+            return l.mul(r)
+        if expr.op == "&":
+            return l.bitand(r)
+        if expr.op == "|":
+            return l.bitor(r)
+        if expr.op == "^":
+            return l.bitxor(r)
+        if expr.op == "<<":
+            return l.shl(r)
+        if expr.op == ">>":
+            return l.lshr(r)
+    return TernaryWord64.unknown()
+
+
+def _eval_bv_mod(expr: Expr, env: Mapping[str, int], mask: int, width: int) -> Optional[int]:
+    """Evaluate a BV AST expression exactly modulo `2^width` (zero floats)."""
+    if isinstance(expr, LitExpr):
+        if expr.kind in ("int", "byte") and isinstance(expr.value, int):
+            return int(expr.value) & mask
+        return None
+    if isinstance(expr, IdentExpr):
+        if expr.name in env:
+            return int(env[expr.name]) & mask
+        return None
+    if isinstance(expr, CastExpr):
+        return _eval_bv_mod(expr.expr, env, mask, width)
+    if isinstance(expr, UnaryExpr):
+        v = _eval_bv_mod(expr.operand, env, mask, width)
+        if v is None:
+            return None
+        if expr.op == "~":
+            return (~v) & mask
+        if expr.op == "-":
+            return (-v) & mask
+        return None
+    if isinstance(expr, BinExpr):
+        lv = _eval_bv_mod(expr.left, env, mask, width)
+        rv = _eval_bv_mod(expr.right, env, mask, width)
+        if lv is None or rv is None:
+            return None
+        if expr.op in ("+", "+%"):
+            return (lv + rv) & mask
+        if expr.op in ("-", "-%"):
+            return (lv - rv) & mask
+        if expr.op in ("*", "*%"):
+            return (lv * rv) & mask
+        if expr.op == "&":
+            return lv & rv
+        if expr.op == "|":
+            return lv | rv
+        if expr.op == "^":
+            return lv ^ rv
+        if expr.op == "<<":
+            return ((lv << rv) & mask) if rv < width else 0
+        if expr.op == ">>":
+            return (lv >> rv) if rv < width else 0
+    return None
+
+
+def _collect_expr_vars(expr: Expr, out: Set[str]) -> None:
+    if isinstance(expr, IdentExpr):
+        out.add(expr.name)
+    elif isinstance(expr, UnaryExpr):
+        _collect_expr_vars(expr.operand, out)
+    elif isinstance(expr, CastExpr):
+        _collect_expr_vars(expr.expr, out)
+    elif isinstance(expr, BinExpr):
+        _collect_expr_vars(expr.left, out)
+        _collect_expr_vars(expr.right, out)
+
+
+@dataclass(frozen=True)
+class BitwuzlaCheckResult:
+    """Result of Bitwuzla-style >=33-bit abstraction-refinement + ternary propagation check."""
+
+    status: str  # "PROVED_TERNARY" | "REFUTED_TERNARY" | "COUNTEREXAMPLE" | "CONSISTENT_ABREF"
+    width: int
+    lhs_ternary: TernaryWord64
+    rhs_ternary: TernaryWord64
+    refined_widths: Tuple[int, ...]
+    counterexample: Optional[Dict[str, int]] = None
+    reason: str = ""
+
+
+def _constrain_to_ternary(val: int, tw: TernaryWord64, mask: int) -> int:
+    """Project `val` onto the nearest concrete value inside `tw` masked to `mask`."""
+    return ((val & (~tw.zeros)) | tw.ones) & mask
+
+
+def bitwuzla_abref_check(
+    lhs: Expr,
+    rhs: Expr,
+    env: Mapping[str, TernaryWord64],
+    *,
+    width: int = 64,
+) -> BitwuzlaCheckResult:
+    """Bitwuzla-style >=33-bit abstraction-refinement + ternary constant propagation equivalence check.
+
+    Stage 1: O(1) `TernaryWord64` propagation refutes bitmask-disjoint expressions or
+             proves constant collapses immediately.
+    Stage 2: Progressive width abstraction-refinement (`8 -> 16 -> 33 -> width`) lifts
+             low-width counterexamples to concrete `width`-bit witnesses and checks high-bit
+             (`>= 33`-bit) patterns invisible to 32-bit reasoning.
+    """
+    if width < 33 or width > 64:
+        raise ValueError(f"bitwuzla_abref_check requires width in [33, 64], got {width}")
+    full_mask = (1 << width) - 1
+
+    # Enforce bitwidth upper zeros into ternary environment
+    high_zero_mask = MASK64 ^ full_mask
+    norm_env: Dict[str, TernaryWord64] = {}
+    all_vars: Set[str] = set()
+    _collect_expr_vars(lhs, all_vars)
+    _collect_expr_vars(rhs, all_vars)
+    for v in sorted(all_vars):
+        base = env.get(v, TernaryWord64.unknown())
+        norm_env[v] = TernaryWord64(
+            zeros=(base.zeros | high_zero_mask) & MASK64,
+            ones=base.ones & full_mask,
+        )
+
+    tl = bitwuzla_eval_ternary(lhs, norm_env)
+    tr = bitwuzla_eval_ternary(rhs, norm_env)
+    if width < 64:
+        tl = TernaryWord64(zeros=(tl.zeros | high_zero_mask) & MASK64, ones=tl.ones & full_mask)
+        tr = TernaryWord64(zeros=(tr.zeros | high_zero_mask) & MASK64, ones=tr.ones & full_mask)
+
+    if tl.is_disjoint(tr):
+        return BitwuzlaCheckResult(
+            status="REFUTED_TERNARY",
+            width=width,
+            lhs_ternary=tl,
+            rhs_ternary=tr,
+            refined_widths=(),
+            counterexample=None,
+            reason="ternary_bitmask_disjoint",
+        )
+    if tl.is_const() and tr.is_const() and tl.ones == tr.ones:
+        return BitwuzlaCheckResult(
+            status="PROVED_TERNARY",
+            width=width,
+            lhs_ternary=tl,
+            rhs_ternary=tr,
+            refined_widths=(),
+            counterexample=None,
+            reason="ternary_constant_match",
+        )
+
+    # Progressive abstraction-refinement schedule: 8 -> 16 -> 33 -> width
+    schedule: List[int] = [8, 16, 33]
+    if width not in schedule:
+        schedule.append(width)
+    refined: List[int] = []
+    var_list = sorted(all_vars)
+
+    def _test_concrete_full(assign: Dict[str, int]) -> bool:
+        lv = _eval_bv_mod(lhs, assign, full_mask, width)
+        rv = _eval_bv_mod(rhs, assign, full_mask, width)
+        return lv is not None and rv is not None and lv != rv
+
+    for w_abs in schedule:
+        refined.append(w_abs)
+        w_mask = (1 << w_abs) - 1
+        half_bit = 1 << (w_abs - 1)
+        # Deterministic structured BV corner patterns for width `w_abs`
+        seeds = [
+            0,
+            1,
+            3,
+            w_mask,
+            half_bit,
+            half_bit - 1,
+            half_bit | 1,
+            (1 << (w_abs // 2)) & w_mask,
+            ((1 << (w_abs // 2)) + 1) & w_mask,
+        ]
+        # Single-var sweep + pairwise sweep (capped deterministically for speed)
+        test_pts: List[Dict[str, int]] = []
+        for s in seeds:
+            test_pts.append(
+                {v: _constrain_to_ternary(s, norm_env[v], w_mask) for v in var_list}
+            )
+        if len(var_list) >= 2:
+            v0, v1 = var_list[0], var_list[1]
+            for s0 in seeds[:6]:
+                for s1 in seeds[:6]:
+                    pt = {v: _constrain_to_ternary(0, norm_env[v], w_mask) for v in var_list}
+                    pt[v0] = _constrain_to_ternary(s0, norm_env[v0], w_mask)
+                    pt[v1] = _constrain_to_ternary(s1, norm_env[v1], w_mask)
+                    test_pts.append(pt)
+
+        for pt in test_pts:
+            lv_a = _eval_bv_mod(lhs, pt, w_mask, w_abs)
+            rv_a = _eval_bv_mod(rhs, pt, w_mask, w_abs)
+            if lv_a is not None and rv_a is not None and lv_a != rv_a:
+                # Lift abstract counterexample to concrete `width`-bit assignment
+                lifted_zext = {
+                    v: _constrain_to_ternary(pt[v], norm_env[v], full_mask)
+                    for v in var_list
+                }
+                if _test_concrete_full(lifted_zext):
+                    return BitwuzlaCheckResult(
+                        status="COUNTEREXAMPLE",
+                        width=width,
+                        lhs_ternary=tl,
+                        rhs_ternary=tr,
+                        refined_widths=tuple(refined),
+                        counterexample=lifted_zext,
+                        reason=f"lifted_from_{w_abs}bit_abstraction",
+                    )
+                # Also try high-bit sign-extended lift for >=33-bit boundary cases
+                lifted_hi = {
+                    v: _constrain_to_ternary(
+                        pt[v] | ((full_mask ^ w_mask) if (pt[v] & half_bit) else 0),
+                        norm_env[v],
+                        full_mask,
+                    )
+                    for v in var_list
+                }
+                if _test_concrete_full(lifted_hi):
+                    return BitwuzlaCheckResult(
+                        status="COUNTEREXAMPLE",
+                        width=width,
+                        lhs_ternary=tl,
+                        rhs_ternary=tr,
+                        refined_widths=tuple(refined),
+                        counterexample=lifted_hi,
+                        reason=f"sign_lifted_from_{w_abs}bit_abstraction",
+                    )
+
+    return BitwuzlaCheckResult(
+        status="CONSISTENT_ABREF",
+        width=width,
+        lhs_ternary=tl,
+        rhs_ternary=tr,
+        refined_widths=tuple(refined),
+        counterexample=None,
+        reason="no_counterexample_in_abref_schedule",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Manthan2-Style Unate Variable Detection & `FindUniqueDef` Pre-Extraction
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Manthan2PreExtract:
+    """Manthan2-style pre-CEGIS extraction of unique definitions and unate bounds."""
+
+    unique_defs: Tuple[str, ...]
+    result_polarity: str  # "unique" | "positive_unate" | "negative_unate" | "binate" | "unconstrained"
+    lower_bound_exprs: Tuple[str, ...]
+    upper_bound_exprs: Tuple[str, ...]
+    candidates: Tuple[_CandExpr, ...]
+
+
+def _aff_to_expr(aff: _Aff) -> Expr:
+    """Convert an exact integer affine form `_Aff` into a canonical ZC AST `Expr`."""
+    terms: List[Tuple[int, Optional[str]]] = []
+    for v, c in aff.coeffs:
+        if c != 0:
+            terms.append((c, v))
+    if aff.const != 0 or not terms:
+        terms.append((aff.const, None))
+
+    def _term_ast(coef: int, var: Optional[str]) -> Expr:
+        if var is None:
+            return _lit_int(coef)
+        if coef == 1:
+            return _ident(var)
+        if coef == -1:
+            return _un("-", _ident(var))
+        return _bin("*", _lit_int(coef), _ident(var))
+
+    cur = _term_ast(terms[0][0], terms[0][1])
+    for coef, var in terms[1:]:
+        if coef > 0:
+            cur = _bin("+", cur, _term_ast(coef, var))
+        else:
+            cur = _bin("-", cur, _term_ast(-coef, var))
+    return cur
+
+
+def _solve_result_from_equality(lhs: Expr, rhs: Expr, allowed_vars: Set[str]) -> Optional[Expr]:
+    """Extract unique definition `result = E` from linear equality `lhs == rhs`."""
+    env: Dict[str, _Aff] = {v: _Aff.var(v) for v in allowed_vars}
+    env["result"] = _Aff.var("result")
+    la = _linearize_arith(lhs, env)
+    ra = _linearize_arith(rhs, env)
+    if la is None or ra is None:
+        return None
+    diff = la.sub(ra)  # diff == 0
+    d_map = diff.as_dict()
+    c_res = d_map.pop("result", 0)
+    if c_res == 0:
+        return None
+    # c_res * result + rest == 0  <=>  result == (-rest) / c_res
+    if c_res == 1:
+        rhs_aff = _Aff.from_dict({k: -v for k, v in d_map.items()}, -diff.const)
+        return _aff_to_expr(rhs_aff)
+    if c_res == -1:
+        rhs_aff = _Aff.from_dict(d_map, diff.const)
+        return _aff_to_expr(rhs_aff)
+    # Exact divisibility check (zero floats)
+    if diff.const % c_res == 0 and all(v % c_res == 0 for v in d_map.values()):
+        rhs_aff = _Aff.from_dict(
+            {k: (-v) // c_res for k, v in d_map.items()},
+            (-diff.const) // c_res,
+        )
+        return _aff_to_expr(rhs_aff)
+    return None
+
+
+def manthan2_pre_extract(
+    fdef: FnDef,
+    allowed_vars: Set[str],
+    *,
+    is_unsigned: bool = False,
+) -> Manthan2PreExtract:
+    """Manthan2-style `FindUniqueDef` + unate polarity pre-extraction before CEGIS search.
+
+    1. `FindUniqueDef`: extracts exact linear definitions `result == E` (including shifted
+       forms like `result + c == E`, exact scalar multiples, and tight squeezes
+       `result >= E ∧ result <= E`).
+    2. Unate detection: classifies `result` across `ensures(...)` clauses as
+       `positive_unate` (only lower bounds `result >= L_i`), `negative_unate` (only upper
+       bounds `result <= U_i`), or `binate`, synthesizing dominant boundary candidates
+       (`max(L_i)` / `min(U_i)`) to short-circuit CEGIS on iteration 1.
+    """
+    _ = is_unsigned
+    env: Dict[str, _Aff] = {v: _Aff.var(v) for v in allowed_vars}
+    env["result"] = _Aff.var("result")
+
+    unique_asts: List[Expr] = []
+    unique_strs: List[str] = []
+    seen_u: Set[str] = set()
+
+    lb_affs: List[_Aff] = []
+    ub_affs: List[_Aff] = []
+    lb_strs: List[str] = []
+    ub_strs: List[str] = []
+
+    def _add_unique(e: Expr) -> None:
+        s = _fmt_zc_expr(e)
+        if s not in seen_u:
+            seen_u.add(s)
+            unique_strs.append(s)
+            unique_asts.append(e)
+
+    def _collect_conjuncts(e: Expr, out: List[Expr]) -> None:
+        if isinstance(e, BinExpr) and e.op in ("and", "&&"):
+            _collect_conjuncts(e.left, out)
+            _collect_conjuncts(e.right, out)
+        elif isinstance(e, ChainedCmpExpr):
+            for idx, op in enumerate(e.ops):
+                out.append(
+                    BinExpr(
+                        op=op,
+                        left=e.operands[idx],
+                        right=e.operands[idx + 1],
+                        span=e.span,
+                    )
+                )
+        else:
+            out.append(e)
+
+    atoms: List[Expr] = []
+    for ens_e in fdef.ensures:
+        _collect_conjuncts(ens_e, atoms)
+
+    has_lb = False
+    has_ub = False
+    has_unclassified_result = False
+
+    for atom in atoms:
+        if not _expr_mentions(atom, "result"):
+            continue
+        if isinstance(atom, BinExpr) and atom.op == "==":
+            u_def = _solve_result_from_equality(atom.left, atom.right, allowed_vars)
+            if u_def is not None:
+                _add_unique(u_def)
+                continue
+        if isinstance(atom, BinExpr) and atom.op in ("<", "<=", ">", ">="):
+            la = _linearize_arith(atom.left, env)
+            ra = _linearize_arith(atom.right, env)
+            if la is not None and ra is not None:
+                # Normalize to `lhs <= rhs`
+                if atom.op == "<=":
+                    diff = la.sub(ra)  # diff <= 0
+                elif atom.op == "<":
+                    diff = la.sub(ra).add(_Aff.lit(1))  # la - ra + 1 <= 0
+                elif atom.op == ">=":
+                    diff = ra.sub(la)  # ra - la <= 0
+                else:
+                    diff = ra.sub(la).add(_Aff.lit(1))  # ra - la + 1 <= 0
+                d_map = diff.as_dict()
+                c_res = d_map.pop("result", 0)
+                if c_res == 1:
+                    # result <= -rest
+                    ub = _Aff.from_dict({k: -v for k, v in d_map.items()}, -diff.const)
+                    has_ub = True
+                    ub_affs.append(ub)
+                    ub_strs.append(_fmt_zc_expr(_aff_to_expr(ub)))
+                    continue
+                if c_res == -1:
+                    # -result + rest <= 0 <=> result >= rest
+                    lb = _Aff.from_dict(d_map, diff.const)
+                    has_lb = True
+                    lb_affs.append(lb)
+                    lb_strs.append(_fmt_zc_expr(_aff_to_expr(lb)))
+                    continue
+        has_unclassified_result = True
+
+    # FindUniqueDef squeeze check: if same affine form appears as both LB and UB -> unique def!
+    ub_set = set(ub_affs)
+    for lb in lb_affs:
+        if lb in ub_set:
+            _add_unique(_aff_to_expr(lb))
+
+    # Build prioritized candidate list
+    cands: List[_CandExpr] = []
+    seen_c: Set[str] = set()
+
+    def _emit_cand(e: Expr) -> None:
+        s = _fmt_zc_expr(e)
+        if s not in seen_c:
+            seen_c.add(s)
+            cands.append(_CandExpr(code=s, ast_node=e))
+
+    for ue in unique_asts:
+        _emit_cand(ue)
+
+    polarity = "unconstrained"
+    if unique_asts:
+        polarity = "unique"
+    elif has_lb and not has_ub and not has_unclassified_result:
+        polarity = "positive_unate"
+        lb_exprs = [_aff_to_expr(a) for a in lb_affs]
+        if len(lb_exprs) == 1:
+            _emit_cand(lb_exprs[0])
+        elif len(lb_exprs) == 2:
+            _emit_cand(_make_if2(_bin(">=", lb_exprs[0], lb_exprs[1]), lb_exprs[0], lb_exprs[1]))
+            _emit_cand(lb_exprs[0])
+            _emit_cand(lb_exprs[1])
+        else:
+            for e in lb_exprs[:4]:
+                _emit_cand(e)
+    elif has_ub and not has_lb and not has_unclassified_result:
+        polarity = "negative_unate"
+        ub_exprs = [_aff_to_expr(a) for a in ub_affs]
+        if len(ub_exprs) == 1:
+            _emit_cand(ub_exprs[0])
+        elif len(ub_exprs) == 2:
+            _emit_cand(_make_if2(_bin("<=", ub_exprs[0], ub_exprs[1]), ub_exprs[0], ub_exprs[1]))
+            _emit_cand(ub_exprs[0])
+            _emit_cand(ub_exprs[1])
+        else:
+            for e in ub_exprs[:4]:
+                _emit_cand(e)
+    elif has_lb or has_ub or has_unclassified_result:
+        polarity = "binate"
+
+    return Manthan2PreExtract(
+        unique_defs=tuple(unique_strs),
+        result_polarity=polarity,
+        lower_bound_exprs=tuple(lb_strs),
+        upper_bound_exprs=tuple(ub_strs),
+        candidates=tuple(cands),
+    )
+
+
 __all__ = [
+    "MASK64",
+    "TernaryWord64",
+    "BitwuzlaCheckResult",
+    "bitwuzla_eval_ternary",
+    "bitwuzla_abref_check",
+    "Manthan2PreExtract",
+    "manthan2_pre_extract",
     "ScopedBindingReport",
     "InspectedHole",
     "HoleInspectionReport",

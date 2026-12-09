@@ -77,6 +77,7 @@ foreach(t IN ITEMS
     test_ai_infer
     test_cldms
     test_dbsp_table
+    test_ebpf_gen
     test_gpu_runtime
     test_quorum_spectral
     test_sim_dst
@@ -108,6 +109,7 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_packed_compact" OR t STREQUAL "test_vm_graph"
        OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
        OR t STREQUAL "test_cldms" OR t STREQUAL "test_dbsp_table"
+       OR t STREQUAL "test_ebpf_gen"
        OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_quorum_spectral"
        OR t STREQUAL "test_sim_dst" OR t STREQUAL "test_subbit_codec"
        OR t STREQUAL "test_ultra_mem")
