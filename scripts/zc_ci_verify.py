@@ -69,6 +69,10 @@ WRAP_MALLOC_TARGETS = [
     "test_dbsp_table",
     "test_ebpf_gen",
     "test_gguf_llm",
+    "test_jev_mor",
+    "test_sparse_sdf",
+    "test_spectral_cert",
+    "test_supercore",
 ]
 
 # Tests that require Linux-specific kernel APIs / POSIX fork / ELF tooling.
@@ -304,6 +308,7 @@ def gate_wrap_malloc_test(cc_pref: str | None = None) -> bool:
             out_bin = tdp / name
             cmd = [
                 cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
+                "-pthread",
                 f"-I{CSRC_DIR}", str(src), str(trap_o), *wrap_flags, "-lm", "-o", str(out_bin),
             ]
             rc = subprocess.run(cmd, capture_output=True, text=True)
