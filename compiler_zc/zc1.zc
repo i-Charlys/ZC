@@ -3638,9 +3638,9 @@ fn emit_stmt_dispatch(
                 }
             } else {
                 if first_arm {
-                    out_bytes(&out, b"if (")
+                    out_bytes(&out, b"if ((bool)(")
                 } else {
-                    out_bytes(&out, b"else if (")
+                    out_bytes(&out, b"else if ((bool)(")
                 }
                 pat := an.a
                 first_p := true
@@ -3676,7 +3676,7 @@ fn emit_stmt_dispatch(
                     }
                     pat = ast.nodes[pat].next_sib
                 }
-                out_bytes(&out, b") {\n")
+                out_bytes(&out, b")) {\n")
             }
             first_arm = false
 
@@ -3896,9 +3896,9 @@ fn emit_stmt_dispatch(
         }
         NodeKind.IfStmt => {
             out_indent(&out, indent)
-            out_bytes(&out, b"if (")
+            out_bytes(&out, b"if ((bool)(")
             emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
-            out_bytes(&out, b") {\n")
+            out_bytes(&out, b")) {\n")
             if nd.b >= 0i32 {
                 if ast.nodes[nd.b].kind == NodeKind.Block {
                     emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Block, fuel - 1)
@@ -3923,9 +3923,9 @@ fn emit_stmt_dispatch(
         }
         NodeKind.WhileStmt => {
             out_indent(&out, indent)
-            out_bytes(&out, b"while (")
+            out_bytes(&out, b"while ((bool)(")
             emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
-            out_bytes(&out, b") {\n")
+            out_bytes(&out, b")) {\n")
             if nd.b >= 0i32 {
                 emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, indent + 1i32, -1i32, false, is_main, EmitStmtMode.Block, fuel - 1)
             }

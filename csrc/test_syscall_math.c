@@ -96,12 +96,16 @@ static void test_hwclock(void) {
     /* 1d. Cross-check elapsed time over ~10 ms against clock_gettime(CLOCK_MONOTONIC) */
     const uint64_t os_t0 = zc_os_monotonic_ns();
     const uint64_t hw_t0 = zc_hwclock_now_ns(&clk);
+#if defined(_WIN32)
+    Sleep(10U);
+#else
     struct timespec req;
     req.tv_sec = 0;
     req.tv_nsec = 10000000L; /* 10 ms */
     while (nanosleep(&req, &req) == -1 && errno == EINTR) {
         /* retry */
     }
+#endif
     const uint64_t hw_t1 = zc_hwclock_now_ns(&clk);
     const uint64_t os_t1 = zc_os_monotonic_ns();
 
