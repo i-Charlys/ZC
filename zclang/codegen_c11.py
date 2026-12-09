@@ -7,6 +7,7 @@ import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport
+from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.ast import (
     ArrayFillExpr,
     ArrayInitEntry,
@@ -648,6 +649,11 @@ class _C11Codegen:
             w.schema == "dag" for w in getattr(tc, "wire_structs", {}).values()
         )
         self._wire_helpers_emitted: Set[str] = set()
+        self._apa_helpers_needed: Set[str] = set()
+        self._apa_certs: Dict[str, Dict[str, Any]] = {}
+        self._all_fn_defs_by_name: Dict[str, FnDef] = {
+            item.name: item for item in prog.items if isinstance(item, FnDef)
+        }
         self._last_line_directive: Optional[Tuple[str, int]] = None
         self._farkas_seen_keys: Set[str] = set()
 
@@ -3299,6 +3305,9 @@ class _C11Codegen:
             lines.extend(self._zc20_phase_defs)
             lines.append("")
 
+        if self._apa_helpers_needed:
+            lines.extend(emit_apa_c11_helpers(frozenset(self._apa_helpers_needed)))
+
         lines.extend(self._fn_defs)
         lines.append("")
 
@@ -4603,8 +4612,33 @@ class _C11Codegen:
                     "root_scope_id": id(self._scopes[0]),
                 }
 
+        # Certified Algebraic Recursion Lifting (Wave 6 Pillar 1 APA):
+        # Unipotent O(1), 2-adic & F_p Chebyshev, Standard/Tropical M^n, Carleman, Riccati PGL_2, Rank-1 Monoid
+        apa_plan = None
+        if (
+            memo_info is None
+            and not needs_reg
+            and not fdef.ensures
+            and fdef.name != "main"
+            and not self._block_has_vararray_or_region(fdef.body)
+        ):
+            apa_plan = analyze_fn_apa(
+                fdef=fdef,
+                finfo=finfo,
+                param_c_names=[vb.c_name for vb in param_vbs],
+                param_types=[vb.ty for vb in param_vbs],
+                ret_ty=finfo.return_type,
+                program_fns=self._all_fn_defs_by_name,
+                tce_ctx=tce_ctx,
+            )
+
         # Guaranteed O(1)-stack Tail-Call Elimination (TCE) & Tail-Recursion Modulo Associative Op (TRMC)
-        if tce_ctx is not None:
+        if apa_plan is not None:
+            self._apa_certs[fdef.name] = apa_plan.cert
+            self._apa_helpers_needed.update(apa_plan.required_helpers)
+            for apa_line in apa_plan.c_body_lines:
+                self._emit_line(apa_line)
+        elif tce_ctx is not None:
             tce_ctx["root_scope_id"] = id(self._scopes[0])
             self._cur_tce_ctx = tce_ctx
             if tce_ctx["mode"] == "trmc":

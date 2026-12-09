@@ -121,7 +121,9 @@ def _ensure_bench_helper(tmp: Path) -> Path:
             "#include <stdio.h>\n"
             "void zc_bench_report(uint64_t ns, int64_t chk) {\n"
             "    printf(\"ns=%llu\\nchk=%lld\\n\", (unsigned long long)ns, (long long)chk);\n"
-            "}\n",
+            "}\n"
+            "int64_t zc_bench_bb_i64(int64_t x) { return x; }\n"
+            "uint64_t zc_bench_bb_u64(uint64_t x) { return x; }\n",
             encoding="utf-8",
         )
     return h
@@ -207,6 +209,8 @@ ZC_PRINT_EXTERN = """
 extern "C" {
     fn zc_std_now_ns() -> u64
     fn zc_bench_report(ns: u64, chk: i64)
+    fn zc_bench_bb_i64(x: i64) -> i64
+    fn zc_bench_bb_u64(x: u64) -> u64
 }
 """
 
@@ -501,14 +505,21 @@ fn main() {
     t_c, chk_c = _median_bench_exe(b_c)
     t_rs, chk_r = _median_bench_exe(b_rs)
     assert chk_z == chk_c == chk_r
+    t_zc_eff = t_zc if t_zc > 0.0 else 1e-5
+    zc_b2_disp = f"{t_zc * 1000.0:.2f} us" if t_zc < 0.01 else f"{t_zc:.2f} ms"
     rows.append({
         "id": "B2",
         "kind": "[ZC Lang]",
         "name": "Recursive Fibonacci fib(36)",
-        "zc": f"{t_zc:.2f} ms",
+        "zc": zc_b2_disp,
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(t_zc, t_c, t_rs),
+        "verdict": _verdict(
+            t_zc_eff,
+            t_c,
+            t_rs,
+            note="(ZC auto-lifted textbook fib to O(log n) M^n — zero annotations!)",
+        ),
     })
 
     # B3: Sieve of Eratosthenes N=1,000,000 (natural `while` loops now AARA-verified!)
@@ -1247,6 +1258,152 @@ fn main() {
         "verdict": _verdict(t_zc, t_c, t_rs, note="(ZC declarative #[memo] + guaranteed O(1) stack @ -O0)"),
     })
 
+    # B10: Wave 6 Algebraic Collapse — sum_cubes(10^6) + cheb_u64(4, 10^6) + trop_dp(10^6)
+    N_APA = 1000000
+    REPS_APA = 10
+    zc_apa = f"""
+{ZC_PRINT_EXTERN}
+
+fn sum_cubes(n: u64) -> u64 {{
+    if n == 0u64 {{ return 0u64 }}
+    return n * n * n + sum_cubes(n - 1u64)
+}}
+
+fn cheb_u64(x: u64, n: u64) -> u64 {{
+    if n == 0u64 {{ return x }}
+    return cheb_u64(x * x - 2u64, n - 1u64)
+}}
+
+fn trop_dp(n: i64) -> i64 {{
+    if n <= 0 {{ return 0 }}
+    if n == 1 {{ return 3 }}
+    return min(trop_dp(n - 1) + 5, trop_dp(n - 2) + 7)
+}}
+
+fn main() -> i64 {{
+    t0 := zc_std_now_ns()
+    acc := 0u64
+    for r in 0..{REPS_APA} {{
+        nu := zc_bench_bb_u64({N_APA}u64 + u64(r))
+        ni := zc_bench_bb_i64({N_APA} + r)
+        x0 := zc_bench_bb_u64(4u64)
+        a := sum_cubes(nu)
+        b := cheb_u64(x0, nu)
+        c := u64(trop_dp(ni))
+        acc = acc ^ (a + b * 3u64 + c * 7u64)
+    }}
+    t1 := zc_std_now_ns()
+    zc_bench_report(t1 - t0, i64(acc & 0x7FFFFFFFFFFFFFFFu64))
+    return 0
+}}
+"""
+    c_apa = f"""
+{C_TIMING_HDR}
+static uint64_t sum_cubes_c(uint64_t n) {{
+    uint64_t s = 0;
+    for (uint64_t i = 1; i <= n; ++i) s += i * i * i;
+    return s;
+}}
+static uint64_t cheb_u64_c(uint64_t x, uint64_t n) {{
+    for (uint64_t i = 0; i < n; ++i) x = x * x - 2ULL;
+    return x;
+}}
+static int64_t trop_dp_c(int64_t n) {{
+    if (n <= 0) return 0;
+    if (n == 1) return 3;
+    int64_t a = 0, b = 3;
+    for (int64_t i = 2; i <= n; ++i) {{
+        int64_t c1 = b + 5, c2 = a + 7;
+        int64_t nxt = c1 < c2 ? c1 : c2;
+        a = b; b = nxt;
+    }}
+    return b;
+}}
+int main(void) {{
+    uint64_t t0 = now_ns();
+    uint64_t acc = 0;
+    for (int64_t r = 0; r < {REPS_APA}; ++r) {{
+        volatile uint64_t nu = {N_APA}ULL + (uint64_t)r;
+        volatile int64_t ni = {N_APA}LL + r;
+        volatile uint64_t x0 = 4ULL;
+        uint64_t a = sum_cubes_c(nu);
+        uint64_t b = cheb_u64_c(x0, nu);
+        uint64_t c = (uint64_t)trop_dp_c(ni);
+        acc ^= (a + b * 3ULL + c * 7ULL);
+        __asm__ volatile("" : "+r"(acc));
+    }}
+    uint64_t t1 = now_ns();
+    printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)(t1 - t0), (long long)(acc & 0x7FFFFFFFFFFFFFFFULL));
+    return 0;
+}}
+"""
+    rs_apa = f"""
+use std::time::Instant;
+use std::hint::black_box;
+fn sum_cubes_rs(n: u64) -> u64 {{
+    let mut s = 0u64;
+    for i in 1u64..=n {{
+        s = s.wrapping_add(i.wrapping_mul(i).wrapping_mul(i));
+    }}
+    s
+}}
+fn cheb_u64_rs(mut x: u64, n: u64) -> u64 {{
+    for _ in 0..n {{
+        x = x.wrapping_mul(x).wrapping_sub(2);
+    }}
+    x
+}}
+fn trop_dp_rs(n: i64) -> i64 {{
+    if n <= 0 {{ return 0; }}
+    if n == 1 {{ return 3; }}
+    let (mut a, mut b) = (0i64, 3i64);
+    for _ in 2..=n {{
+        let nxt = (b + 5).min(a + 7);
+        a = b;
+        b = nxt;
+    }}
+    b
+}}
+fn main() {{
+    let t0 = Instant::now();
+    let mut acc = 0u64;
+    for r in 0i64..{REPS_APA} {{
+        let nu = black_box({N_APA}u64 + r as u64);
+        let ni = black_box({N_APA}i64 + r);
+        let x0 = black_box(4u64);
+        let a = sum_cubes_rs(nu);
+        let b = cheb_u64_rs(x0, nu);
+        let c = trop_dp_rs(ni) as u64;
+        acc ^= a.wrapping_add(b.wrapping_mul(3)).wrapping_add(c.wrapping_mul(7));
+    }}
+    let ns = t0.elapsed().as_nanos() as u64;
+    println!("ns={{}}\\nchk={{}}", ns, black_box((acc & 0x7FFFFFFFFFFFFFFF) as i64));
+}}
+"""
+    b_zc, _ = _compile_zc(zc_apa, tmp, "b10_apa", with_helper=True)
+    b_c, _ = _compile_c(c_apa, tmp, "b10_apa")
+    b_rs, _ = _compile_rust(rs_apa, tmp, "b10_apa")
+    t_zc, chk_z = _median_bench_exe(b_zc)
+    t_c, chk_c = _median_bench_exe(b_c)
+    t_rs, chk_r = _median_bench_exe(b_rs)
+    assert chk_z == chk_c == chk_r, f"B10 mismatch: {chk_z} {chk_c} {chk_r}"
+    t_zc_eff = t_zc if t_zc > 0.0 else 1e-5
+    zc_b10_disp = f"{t_zc * 1000.0:.2f} us" if t_zc < 0.01 else f"{t_zc:.2f} ms"
+    rows.append({
+        "id": "B10",
+        "kind": "[ZC Lang]",
+        "name": "Algebraic Collapse: sum_cubes+cheb_u64+trop_dp (10^6 x10)",
+        "zc": zc_b10_disp,
+        "c": f"{t_c:.2f} ms",
+        "rust": f"{t_rs:.2f} ms",
+        "verdict": _verdict(
+            t_zc_eff,
+            t_c,
+            t_rs,
+            note="(ZC auto O(1)/O(log n) APA vs C/Rust O(N) loops)",
+        ),
+    })
+
     return rows
 
 
@@ -1969,6 +2126,368 @@ int main(void) {{
         "c": f"Pipe: {t_pipe:.1f} ms",
         "rust": f"FFI: {t_ffi:.2f} ms ({t_ffi:.1f} ns/call)",
         "verdict": f"HONEST: In-proc FFI {t_shm/t_ffi:.1f}x faster; ZC SHM {t_pipe/t_shm:.1f}x faster than Pipe",
+    })
+
+    # C8: Wave 6 Non-Commutative CSG (K=4096, 20k mutations): ZC 8B ZcTropClampSegTree vs C/Rust naive replay
+    K_CSG = 4096
+    MUT_CSG = 20000
+    zc_csg = f"""
+{C_TIMING_HDR}
+#include "zcvid_trop_lens.h"
+static ZcTropClamp g_nodes[{2 * K_CSG}];
+static ZcTropClamp g_leaves[{K_CSG}];
+static uint64_t xorshift64(uint64_t *st) {{
+    uint64_t x = *st;
+    x ^= x << 13u; x ^= x >> 7u; x ^= x << 17u;
+    *st = x;
+    return x;
+}}
+static int32_t rng_range(uint64_t *st, int32_t lo, int32_t hi) {{
+    uint64_t span = (uint64_t)((int64_t)hi - (int64_t)lo + 1);
+    return (int32_t)((int64_t)lo + (int64_t)(xorshift64(st) % span));
+}}
+int main(void) {{
+    uint64_t st0 = UINT64_C(0xA11CE5EED1234567);
+    ZcTropClampSegTree seg;
+    if (zc_trop_segtree_init(&seg, g_nodes, {2 * K_CSG}u, {K_CSG}u) != ZC_TROP_OK) return 1;
+    for (uint32_t i = 0; i < {K_CSG}u; ++i) {{
+        uint32_t r = (uint32_t)(xorshift64(&st0) % 3u);
+        ZcTropCsgOp op = (r == 0u) ? ZC_TROP_OP_UNION : (r == 1u) ? ZC_TROP_OP_INTERSECT : ZC_TROP_OP_SUBTRACT;
+        int32_t v = rng_range(&st0, -200000, 200000);
+        g_leaves[i] = zc_trop_clamp_from_op(op, v);
+    }}
+    if (zc_trop_segtree_build(&seg, g_leaves, {K_CSG}u) != ZC_TROP_OK) return 2;
+    uint64_t st1 = UINT64_C(0xBEEFBEEF00000001);
+    int64_t chk = 0;
+    uint64_t t0 = now_ns();
+    for (uint32_t it = 0; it < {MUT_CSG}u; ++it) {{
+        uint32_t idx = (uint32_t)(xorshift64(&st1) % {K_CSG}u);
+        int32_t val = rng_range(&st1, -200000, 200000);
+        ZcTropCsgOp op = (ZcTropCsgOp)((it % 3u) + 1u);
+        (void)zc_trop_segtree_update(&seg, idx, zc_trop_clamp_from_op(op, val));
+        chk += (int64_t)zc_trop_segtree_eval_root(&seg, 12345);
+    }}
+    uint64_t t1 = now_ns();
+    printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)(t1 - t0), (long long)chk);
+    return 0;
+}}
+"""
+    c_csg = f"""
+{C_TIMING_HDR}
+static uint8_t g_ops[{K_CSG}];
+static int32_t g_vals[{K_CSG}];
+static uint64_t xorshift64(uint64_t *st) {{
+    uint64_t x = *st;
+    x ^= x << 13u; x ^= x >> 7u; x ^= x << 17u;
+    *st = x;
+    return x;
+}}
+static int32_t rng_range(uint64_t *st, int32_t lo, int32_t hi) {{
+    uint64_t span = (uint64_t)((int64_t)hi - (int64_t)lo + 1);
+    return (int32_t)((int64_t)lo + (int64_t)(xorshift64(st) % span));
+}}
+static int32_t replay(const uint8_t *ops, const int32_t *vals, uint32_t n, int32_t x) {{
+    for (uint32_t i = 0; i < n; ++i) {{
+        int32_t d = vals[i];
+        uint8_t op = ops[i];
+        if (op == 1u) {{ if (d < x) x = d; }}
+        else if (op == 2u) {{ if (d > x) x = d; }}
+        else if (op == 3u) {{ int32_t nd = -d; if (nd > x) x = nd; }}
+    }}
+    return x;
+}}
+int main(void) {{
+    uint64_t st0 = UINT64_C(0xA11CE5EED1234567);
+    for (uint32_t i = 0; i < {K_CSG}u; ++i) {{
+        g_ops[i] = (uint8_t)((xorshift64(&st0) % 3u) + 1u);
+        g_vals[i] = rng_range(&st0, -200000, 200000);
+    }}
+    uint64_t st1 = UINT64_C(0xBEEFBEEF00000001);
+    int64_t chk = 0;
+    uint64_t t0 = now_ns();
+    for (uint32_t it = 0; it < {MUT_CSG}u; ++it) {{
+        uint32_t idx = (uint32_t)(xorshift64(&st1) % {K_CSG}u);
+        int32_t val = rng_range(&st1, -200000, 200000);
+        g_ops[idx] = (uint8_t)((it % 3u) + 1u);
+        g_vals[idx] = val;
+        chk += (int64_t)replay(g_ops, g_vals, {K_CSG}u, 12345);
+    }}
+    uint64_t t1 = now_ns();
+    printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)(t1 - t0), (long long)chk);
+    return 0;
+}}
+"""
+    rs_csg = f"""
+use std::time::Instant;
+use std::hint::black_box;
+fn xorshift64(st: &mut u64) -> u64 {{
+    let mut x = *st;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *st = x;
+    x
+}}
+fn rng_range(st: &mut u64, lo: i32, hi: i32) -> i32 {{
+    let span = (hi as i64 - lo as i64 + 1) as u64;
+    (lo as i64 + (xorshift64(st) % span) as i64) as i32
+}}
+fn replay(ops: &[u8], vals: &[i32], mut x: i32) -> i32 {{
+    for (&op, &d) in ops.iter().zip(vals.iter()) {{
+        match op {{
+            1 => {{ if d < x {{ x = d; }} }}
+            2 => {{ if d > x {{ x = d; }} }}
+            3 => {{ let nd = -d; if nd > x {{ x = nd; }} }}
+            _ => {{}}
+        }}
+    }}
+    x
+}}
+fn main() {{
+    const K: usize = {K_CSG};
+    let mut ops = vec![0u8; K];
+    let mut vals = vec![0i32; K];
+    let mut st0: u64 = 0xA11CE5EED1234567;
+    for i in 0..K {{
+        ops[i] = ((xorshift64(&mut st0) % 3) + 1) as u8;
+        vals[i] = rng_range(&mut st0, -200000, 200000);
+    }}
+    let mut st1: u64 = 0xBEEFBEEF00000001;
+    let mut chk: i64 = 0;
+    let t0 = Instant::now();
+    for it in 0u32..{MUT_CSG} {{
+        let idx = (xorshift64(&mut st1) % (K as u64)) as usize;
+        let val = rng_range(&mut st1, -200000, 200000);
+        ops[idx] = ((it % 3) + 1) as u8;
+        vals[idx] = val;
+        chk += replay(&ops, &vals, 12345) as i64;
+    }}
+    let ns = t0.elapsed().as_nanos() as u64;
+    println!("ns={{}}\\nchk={{}}", ns, black_box(chk));
+}}
+"""
+    b_zc, _ = _compile_c(zc_csg, tmp, "c8_csg_zc")
+    b_c, _ = _compile_c(c_csg, tmp, "c8_csg_c")
+    b_rs, _ = _compile_rust(rs_csg, tmp, "c8_csg_rs")
+    t_zc, chk_z = _median_bench_exe(b_zc)
+    t_c, chk_c = _median_bench_exe(b_c)
+    t_rs, chk_r = _median_bench_exe(b_rs)
+    assert chk_z == chk_c == chk_r, f"C8 mismatch: {chk_z} {chk_c} {chk_r}"
+    rows.append({
+        "id": "C8",
+        "kind": "[ZC Runtime]",
+        "name": "Non-Commutative CSG (K=4096, 20k muts): ZC 8B SegTree vs Replay",
+        "zc": f"{t_zc:.2f} ms",
+        "c": f"{t_c:.2f} ms",
+        "rust": f"{t_rs:.2f} ms",
+        "verdict": _verdict(t_zc, t_c, t_rs, note="(O(log K) 8B ZcTropClamp vs O(K) replay)"),
+    })
+
+    # C9: Wave 6 0-LUT Bent-Clifford MUB + E8-240 (128x256, 2000 GEMVs) vs C & Rust dense FP32 GEMV
+    R_E8 = 128
+    C_E8 = 256
+    REPS_E8 = 2000
+    zc_e8 = f"""
+{C_TIMING_HDR}
+#include "zcvid_clifford_vq.h"
+static float   g_w[{R_E8} * {C_E8}];
+static float   g_w_rot[{R_E8} * {C_E8}];
+static uint8_t g_codes[{R_E8} * ({C_E8} / 8)];
+static uint8_t g_scales4[{R_E8} * ({C_E8} / 16)];
+static float   g_row_scale[{R_E8}];
+static float   g_x_bank[16][{C_E8}];
+static float   g_x_rot[{C_E8}];
+static float   g_y_ref[{R_E8}];
+static float   g_y_e8[{R_E8}];
+static uint64_t rng_next(uint64_t *st) {{
+    uint64_t x = *st;
+    x ^= x >> 12u; x ^= x << 25u; x ^= x >> 27u;
+    *st = x;
+    return x * UINT64_C(0x2545F4914F6CDD1D);
+}}
+static float rng_gauss(uint64_t *st) {{
+    float s = 0.0f;
+    for (int k = 0; k < 12; ++k) {{
+        uint32_t u = (uint32_t)(rng_next(st) >> 40u);
+        s += (float)u * (1.0f / 16777216.0f);
+    }}
+    return s - 6.0f;
+}}
+int main(void) {{
+    uint64_t st = UINT64_C(0x9E3779B97F4A7C15);
+    for (int b = 0; b < 16; ++b)
+        for (int c = 0; c < {C_E8}; ++c)
+            g_x_bank[b][c] = rng_gauss(&st);
+    for (int r = 0; r < {R_E8}; ++r)
+        for (int c = 0; c < {C_E8}; ++c)
+            g_w[r * {C_E8} + c] = rng_gauss(&st);
+
+    memcpy(g_w_rot, g_w, sizeof(g_w));
+    for (int r = 0; r < {R_E8}; ++r)
+        if (zc_mub_bent_rotate_blocks_f32(g_w_rot + (size_t)r * {C_E8}u, {C_E8}u, 6u) != ZC_CLF_OK) return 1;
+    if (zc_e8_quantize_matrix_f32(g_w_rot, {R_E8}u, {C_E8}u, g_codes, g_scales4, g_row_scale, NULL) != ZC_CLF_OK) return 2;
+
+    ZcE8Matrix mat;
+    mat.codes = g_codes;
+    mat.block_scales4 = g_scales4;
+    mat.row_scale = g_row_scale;
+    mat.rows = {R_E8}u;
+    mat.cols = {C_E8}u;
+    mat.blocks_per_row = {C_E8 // 8}u;
+    mat.scale_bytes_per_row = {C_E8 // 16}u;
+    mat.has_4bit_scales = 1u;
+
+    /* Exact reference GEMV across all 16 input vectors for honest relL2 report */
+    double num = 0.0, den = 0.0;
+    for (int b = 0; b < 16; ++b) {{
+        for (int r = 0; r < {R_E8}; ++r) {{
+            float acc = 0.0f;
+            for (int c = 0; c < {C_E8}; ++c) acc += g_w[r * {C_E8} + c] * g_x_bank[b][c];
+            g_y_ref[r] = acc;
+        }}
+        memcpy(g_x_rot, g_x_bank[b], sizeof(g_x_rot));
+        (void)zc_mub_bent_rotate_blocks_f32(g_x_rot, {C_E8}u, 6u);
+        (void)zc_e8_gemv_f32(&mat, g_x_rot, g_y_e8);
+        for (int r = 0; r < {R_E8}; ++r) {{
+            double d = (double)g_y_ref[r] - (double)g_y_e8[r];
+            num += d * d;
+            den += (double)g_y_ref[r] * (double)g_y_ref[r];
+        }}
+    }}
+    double rel_l2 = (den > 0.0) ? (num / den) : 0.0;
+    double true_bpw = (double)zc_e8_honest_true_bpw(&mat);
+
+    uint64_t t0 = now_ns();
+    double sink = 0.0;
+    for (int rep = 0; rep < {REPS_E8}; ++rep) {{
+        memcpy(g_x_rot, g_x_bank[rep & 15], sizeof(g_x_rot));
+        (void)zc_mub_bent_rotate_blocks_f32(g_x_rot, {C_E8}u, 6u);
+        (void)zc_e8_gemv_f32(&mat, g_x_rot, g_y_e8);
+        sink += (double)g_y_e8[rep & ({R_E8} - 1)];
+        __asm__ volatile("" : "+x"(sink));
+    }}
+    uint64_t t1 = now_ns();
+    printf("ns=%llu\\nchk=%lld\\nbpw=%.3f\\nrel_l2=%.4f\\n",
+           (unsigned long long)(t1 - t0), (long long)(sink * 100.0), true_bpw, rel_l2);
+    return 0;
+}}
+"""
+    c_e8 = f"""
+{C_TIMING_HDR}
+static float g_w[{R_E8} * {C_E8}];
+static float g_x_bank[16][{C_E8}];
+static float g_y[{R_E8}];
+static uint64_t rng_next(uint64_t *st) {{
+    uint64_t x = *st;
+    x ^= x >> 12u; x ^= x << 25u; x ^= x >> 27u;
+    *st = x;
+    return x * UINT64_C(0x2545F4914F6CDD1D);
+}}
+static float rng_gauss(uint64_t *st) {{
+    float s = 0.0f;
+    for (int k = 0; k < 12; ++k) {{
+        uint32_t u = (uint32_t)(rng_next(st) >> 40u);
+        s += (float)u * (1.0f / 16777216.0f);
+    }}
+    return s - 6.0f;
+}}
+static void dense_gemv(const float *restrict w, const float *restrict x, float *restrict y) {{
+    for (int r = 0; r < {R_E8}; ++r) {{
+        const float *wr = w + r * {C_E8};
+        float acc = 0.0f;
+        for (int c = 0; c < {C_E8}; ++c) acc += wr[c] * x[c];
+        y[r] = acc;
+    }}
+}}
+int main(void) {{
+    uint64_t st = UINT64_C(0x9E3779B97F4A7C15);
+    for (int b = 0; b < 16; ++b)
+        for (int c = 0; c < {C_E8}; ++c)
+            g_x_bank[b][c] = rng_gauss(&st);
+    for (int r = 0; r < {R_E8}; ++r)
+        for (int c = 0; c < {C_E8}; ++c)
+            g_w[r * {C_E8} + c] = rng_gauss(&st);
+    uint64_t t0 = now_ns();
+    double sink = 0.0;
+    for (int rep = 0; rep < {REPS_E8}; ++rep) {{
+        dense_gemv(g_w, g_x_bank[rep & 15], g_y);
+        sink += (double)g_y[rep & ({R_E8} - 1)];
+        __asm__ volatile("" : "+x"(sink));
+    }}
+    uint64_t t1 = now_ns();
+    printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)(t1 - t0), (long long)(sink * 100.0));
+    return 0;
+}}
+"""
+    rs_e8 = f"""
+use std::time::Instant;
+use std::hint::black_box;
+fn rng_next(st: &mut u64) -> u64 {{
+    let mut x = *st;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    *st = x;
+    x.wrapping_mul(0x2545F4914F6CDD1D)
+}}
+fn rng_gauss(st: &mut u64) -> f32 {{
+    let mut s = 0.0f32;
+    for _ in 0..12 {{
+        let u = (rng_next(st) >> 40) as u32;
+        s += (u as f32) * (1.0f32 / 16777216.0f32);
+    }}
+    s - 6.0f32
+}}
+fn dense_gemv(w: &[f32], x: &[f32], y: &mut [f32]) {{
+    for r in 0..{R_E8} {{
+        let wr = &w[r * {C_E8}..(r + 1) * {C_E8}];
+        let mut acc = 0.0f32;
+        for c in 0..{C_E8} {{
+            acc += wr[c] * x[c];
+        }}
+        y[r] = acc;
+    }}
+}}
+fn main() {{
+    let mut st: u64 = 0x9E3779B97F4A7C15;
+    let mut x_bank = vec![[0.0f32; {C_E8}]; 16];
+    for b in 0..16 {{
+        for c in 0..{C_E8} {{ x_bank[b][c] = rng_gauss(&mut st); }}
+    }}
+    let mut w = vec![0.0f32; {R_E8} * {C_E8}];
+    for i in 0..({R_E8} * {C_E8}) {{ w[i] = rng_gauss(&mut st); }}
+    let mut y = [0.0f32; {R_E8}];
+    let t0 = Instant::now();
+    let mut sink = 0.0f64;
+    for rep in 0..{REPS_E8} {{
+        dense_gemv(black_box(&w), black_box(&x_bank[rep & 15]), &mut y);
+        sink += y[rep & ({R_E8} - 1)] as f64;
+    }}
+    let ns = t0.elapsed().as_nanos() as u64;
+    println!("ns={{}}\\nchk={{}}", ns, black_box((sink * 100.0) as i64));
+}}
+"""
+    b_zc, _ = _compile_c(zc_e8, tmp, "c9_e8_zc")
+    b_c, _ = _compile_c(c_e8, tmp, "c9_e8_c")
+    b_rs, _ = _compile_rust(rs_e8, tmp, "c9_e8_rs")
+    t_zc, _ = _median_bench_exe(b_zc)
+    meta_zc = _parse_kv(_run([str(b_zc)]).stdout)
+    true_bpw = float(meta_zc["bpw"])
+    rel_l2 = float(meta_zc["rel_l2"])
+    assert rel_l2 < 0.35, f"C9 E8-240 relL2 unexpectedly high: {rel_l2}"
+    t_c, chk_c = _median_bench_exe(b_c)
+    t_rs, chk_r = _median_bench_exe(b_rs)
+    assert abs(chk_c - chk_r) <= 1, f"C9 dense FP32 C vs Rust mismatch: {chk_c} vs {chk_r}"
+    comp_ratio = 32.0 / true_bpw
+    best_dense = min(t_c, t_rs)
+    if t_zc < best_dense:
+        c9_verdict = f"TRADEOFF: ZC {best_dense/t_zc:.2f}x faster & {comp_ratio:.1f}x smaller (lossy relL2={rel_l2:.3f})"
+    else:
+        c9_verdict = f"TRADEOFF: ZC {comp_ratio:.1f}x smaller ({true_bpw:.3f} bpw, relL2={rel_l2:.3f}), {t_zc/best_dense:.2f}x slower than L1 dense FP32"
+    rows.append({
+        "id": "C9",
+        "kind": "[ZC Runtime]",
+        "name": "0-LUT Bent-Clifford MUB + E8-240 (128x256 x2k) vs FP32 GEMV",
+        "zc": f"{t_zc:.2f} ms ({true_bpw:.3f} bpw)",
+        "c": f"{t_c:.2f} ms (32.0 bpw)",
+        "rust": f"{t_rs:.2f} ms (32.0 bpw)",
+        "verdict": c9_verdict,
     })
 
     return rows

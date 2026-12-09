@@ -910,3 +910,903 @@ def schedule_3way_slot_u8(actor_a: int, actor_b: int, actor_c: int) -> int | Non
     if ma not in _U8_SET or mb not in _U8_SET or mc not in _U8_SET:
         return None
     return find_ternary_witness_u8(ma, mb, mc)
+
+
+# ============================================================================
+# 5. Multi-Box Overlapping Krawczyk-Newton Analytic Continuation Chain
+#    (Transferred from `Av1324C30aBreakthrough.lean`, 100% zero-float)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class KrawczykChainBox:
+    """Single interval-parameterized box covering `z in [z_lo, z_hi]`."""
+
+    z_lo: Fraction
+    z_hi: Fraction
+    mid: tuple[int, ...]
+    radius: tuple[int, ...]
+    y_mat: tuple[tuple[int, ...], ...]
+    f_mid: tuple[IntInterval, ...]
+    j_box: tuple[tuple[IntInterval, ...], ...]
+
+
+@dataclass(frozen=True)
+class KrawczykJunction:
+    """Pointwise Krawczyk data evaluated at the shared junction `z = b1.z_hi == b2.z_lo`."""
+
+    f_mid: tuple[IntInterval, ...]
+    j_box: tuple[tuple[IntInterval, ...], ...]
+    y_mat: tuple[tuple[int, ...], ...] | None = None
+
+
+@dataclass(frozen=True)
+class KrawczykChainCert:
+    certified: bool
+    num_boxes: int
+    num_junctions: int
+    z_start: Fraction | None
+    z_end: Fraction | None
+    failing_index: int | None
+    max_contraction_num: int
+    scale: int
+    reason: str
+
+
+def compute_krawczyk_overlap(
+    b1: KrawczykChainBox,
+    b2: KrawczykChainBox,
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Compute exact centered sub-box `(sc, sr)` strictly inside `b1 cap b2`."""
+    dim = len(b1.mid)
+    if (
+        dim == 0
+        or len(b2.mid) != dim
+        or len(b1.radius) != dim
+        or len(b2.radius) != dim
+    ):
+        return None
+    sc: list[int] = []
+    sr: list[int] = []
+    for i in range(dim):
+        lo = max(b1.mid[i] - b1.radius[i], b2.mid[i] - b2.radius[i])
+        hi = min(b1.mid[i] + b1.radius[i], b2.mid[i] + b2.radius[i])
+        c_i = fdiv(lo + hi, 2)
+        r_i = min(c_i - lo, hi - c_i)
+        if r_i <= 0:
+            return None
+        sc.append(c_i)
+        sr.append(r_i)
+    return (tuple(sc), tuple(sr))
+
+
+def certify_krawczyk_chain(
+    boxes: Sequence[KrawczykChainBox],
+    junctions: Sequence[KrawczykJunction],
+    z_start: Fraction,
+    z_end: Fraction,
+    initial_point: Sequence[int] | None = None,
+    scale: int = DEFAULT_SCALE,
+) -> KrawczykChainCert:
+    """Certify multi-box overlapping Krawczyk-Newton analytic continuation on `[z_start, z_end]`.
+
+    Checks:
+      1. Boundary coverage: `boxes[0].z_lo == z_start` and `boxes[-1].z_hi == z_end`.
+      2. Optional strict initial-point enclosure inside `boxes[0]`.
+      3. Uniform ND Krawczyk certification on every box `boxes[k]`.
+      4. Exact rational continuity `b1.z_hi == b2.z_lo`, strictly non-empty overlap
+         `O_k = b1 cap b2`, and ND Krawczyk certification on `O_k` at every junction `k`.
+    """
+    n_boxes = len(boxes)
+    n_juncs = len(junctions)
+    if scale <= 0 or n_boxes == 0 or n_juncs != n_boxes - 1 or z_start >= z_end:
+        return KrawczykChainCert(
+            certified=False,
+            num_boxes=n_boxes,
+            num_junctions=n_juncs,
+            z_start=z_start,
+            z_end=z_end,
+            failing_index=None,
+            max_contraction_num=scale,
+            scale=scale,
+            reason="INVALID_CHAIN_ARGS",
+        )
+
+    if boxes[0].z_lo != z_start or boxes[-1].z_hi != z_end:
+        return KrawczykChainCert(
+            certified=False,
+            num_boxes=n_boxes,
+            num_junctions=n_juncs,
+            z_start=boxes[0].z_lo,
+            z_end=boxes[-1].z_hi,
+            failing_index=0 if boxes[0].z_lo != z_start else n_boxes - 1,
+            max_contraction_num=scale,
+            scale=scale,
+            reason="BOUNDARY_MISMATCH",
+        )
+
+    dim = len(boxes[0].mid)
+    if dim == 0:
+        return KrawczykChainCert(
+            certified=False,
+            num_boxes=n_boxes,
+            num_junctions=n_juncs,
+            z_start=z_start,
+            z_end=z_end,
+            failing_index=0,
+            max_contraction_num=scale,
+            scale=scale,
+            reason="EMPTY_DIM",
+        )
+
+    if initial_point is not None:
+        if len(initial_point) != dim:
+            return KrawczykChainCert(
+                certified=False,
+                num_boxes=n_boxes,
+                num_junctions=n_juncs,
+                z_start=z_start,
+                z_end=z_end,
+                failing_index=0,
+                max_contraction_num=scale,
+                scale=scale,
+                reason="INITIAL_DIM_MISMATCH",
+            )
+        b0 = boxes[0]
+        for i in range(dim):
+            if not (b0.mid[i] - b0.radius[i] < initial_point[i] < b0.mid[i] + b0.radius[i]):
+                return KrawczykChainCert(
+                    certified=False,
+                    num_boxes=n_boxes,
+                    num_junctions=n_juncs,
+                    z_start=z_start,
+                    z_end=z_end,
+                    failing_index=0,
+                    max_contraction_num=scale,
+                    scale=scale,
+                    reason="INITIAL_POINT_OUTSIDE_BOX0",
+                )
+
+    max_contraction = 0
+    for idx, box in enumerate(boxes):
+        if len(box.mid) != dim or box.z_lo >= box.z_hi:
+            return KrawczykChainCert(
+                certified=False,
+                num_boxes=n_boxes,
+                num_junctions=n_juncs,
+                z_start=z_start,
+                z_end=z_end,
+                failing_index=idx,
+                max_contraction_num=scale,
+                scale=scale,
+                reason="INVALID_BOX_DOMAIN",
+            )
+        res = verify_krawczyk_nd(
+            box.mid, box.radius, box.y_mat, box.f_mid, box.j_box, scale
+        )
+        if not res.certified:
+            return KrawczykChainCert(
+                certified=False,
+                num_boxes=n_boxes,
+                num_junctions=n_juncs,
+                z_start=z_start,
+                z_end=z_end,
+                failing_index=idx,
+                max_contraction_num=res.max_row_norm,
+                scale=scale,
+                reason=f"BOX_{res.reason}",
+            )
+        if res.max_row_norm > max_contraction:
+            max_contraction = res.max_row_norm
+
+    for idx in range(n_juncs):
+        b1 = boxes[idx]
+        b2 = boxes[idx + 1]
+        junc = junctions[idx]
+        if b1.z_hi != b2.z_lo:
+            return KrawczykChainCert(
+                certified=False,
+                num_boxes=n_boxes,
+                num_junctions=n_juncs,
+                z_start=z_start,
+                z_end=z_end,
+                failing_index=idx,
+                max_contraction_num=scale,
+                scale=scale,
+                reason="Z_GAP_AT_JUNCTION",
+            )
+        overlap = compute_krawczyk_overlap(b1, b2)
+        if overlap is None:
+            return KrawczykChainCert(
+                certified=False,
+                num_boxes=n_boxes,
+                num_junctions=n_juncs,
+                z_start=z_start,
+                z_end=z_end,
+                failing_index=idx,
+                max_contraction_num=scale,
+                scale=scale,
+                reason="DISJOINT_OVERLAP",
+            )
+        sc, sr = overlap
+        j_y = b2.y_mat if junc.y_mat is None else junc.y_mat
+        jres = verify_krawczyk_nd(sc, sr, j_y, junc.f_mid, junc.j_box, scale)
+        if not jres.certified:
+            return KrawczykChainCert(
+                certified=False,
+                num_boxes=n_boxes,
+                num_junctions=n_juncs,
+                z_start=z_start,
+                z_end=z_end,
+                failing_index=idx,
+                max_contraction_num=jres.max_row_norm,
+                scale=scale,
+                reason=f"JUNCTION_{jres.reason}",
+            )
+        if jres.max_row_norm > max_contraction:
+            max_contraction = jres.max_row_norm
+
+    return KrawczykChainCert(
+        certified=True,
+        num_boxes=n_boxes,
+        num_junctions=n_juncs,
+        z_start=z_start,
+        z_end=z_end,
+        failing_index=None,
+        max_contraction_num=max_contraction,
+        scale=scale,
+        reason="CERTIFIED",
+    )
+
+
+# ============================================================================
+# 6. Directed-Rounding 2x2 DP Transfer Contraction & Closed-Walk Sync
+#    (Transferred from `CapSetC4aBreakthrough.lean`, 100% zero-float)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class ClosedWalkSyncCert:
+    certified: bool
+    n_b: int
+    n_a: int
+    walk_len: int
+    c1_sum: int
+    c2_sum: int
+    thresh_s1: int
+    thresh_s2: int
+    blocking_rows: tuple[int, ...]
+    reason: str
+
+
+def verify_closed_walk_sync(
+    n_b: int,
+    n_a: int,
+    thresh_s1: int,
+    thresh_s2: int,
+    gadget_rows: Sequence[int] | None = None,
+    src_bit: int = 0,
+    tgt_bit: int = 1,
+    real_bits: Sequence[int] | None = None,
+) -> ClosedWalkSyncCert:
+    """Exact dual-linear-functional closed-walk bit-witness synchronization verifier.
+
+    Certifies that for a port-transpose closed walk `B^{n_b} A^{n_a}`:
+      1. `3 * thresh_s1 > c1_sum = 1 + (n_b - 1) + 1 + 2 * (n_a - 1)` (kills State 1)
+      2. `3 * thresh_s2 < 2 * c2_sum` where `c2_sum = 1 + 2 * (n_b - 1) + 1 + (n_a - 1)` (kills State 2)
+      3. A non-empty feasible synchronized walk assignment exists.
+      4. Optionally verifies an 8-bit gadget's ternary bit-witness property, injective
+         real projection, and exact blocking set.
+    """
+    if n_b < 1 or n_a < 1:
+        return ClosedWalkSyncCert(
+            certified=False,
+            n_b=n_b,
+            n_a=n_a,
+            walk_len=n_b + n_a,
+            c1_sum=0,
+            c2_sum=0,
+            thresh_s1=thresh_s1,
+            thresh_s2=thresh_s2,
+            blocking_rows=(),
+            reason="INVALID_WALK_LENGTH",
+        )
+
+    c1_sum = 1 + (n_b - 1) + 1 + 2 * (n_a - 1)
+    c2_sum = 1 + 2 * (n_b - 1) + 1 + (n_a - 1)
+    if 3 * thresh_s1 <= c1_sum:
+        return ClosedWalkSyncCert(
+            certified=False,
+            n_b=n_b,
+            n_a=n_a,
+            walk_len=n_b + n_a,
+            c1_sum=c1_sum,
+            c2_sum=c2_sum,
+            thresh_s1=thresh_s1,
+            thresh_s2=thresh_s2,
+            blocking_rows=(),
+            reason="STATE1_SYNC_FAILED",
+        )
+    if 3 * thresh_s2 >= 2 * c2_sum:
+        return ClosedWalkSyncCert(
+            certified=False,
+            n_b=n_b,
+            n_a=n_a,
+            walk_len=n_b + n_a,
+            c1_sum=c1_sum,
+            c2_sum=c2_sum,
+            thresh_s1=thresh_s1,
+            thresh_s2=thresh_s2,
+            blocking_rows=(),
+            reason="STATE2_SYNC_FAILED",
+        )
+
+    feasible = False
+    for i0 in (0, 1):
+        for ij in (0, 1):
+            for m_b in range(n_b):
+                for m_a in range(n_a):
+                    s1 = i0 + m_b + ij + 2 * m_a
+                    s2 = i0 + 2 * m_b + ij + m_a
+                    if s1 >= thresh_s1 and s2 <= thresh_s2:
+                        feasible = True
+                        break
+                if feasible:
+                    break
+            if feasible:
+                break
+        if feasible:
+            break
+
+    if not feasible:
+        return ClosedWalkSyncCert(
+            certified=False,
+            n_b=n_b,
+            n_a=n_a,
+            walk_len=n_b + n_a,
+            c1_sum=c1_sum,
+            c2_sum=c2_sum,
+            thresh_s1=thresh_s1,
+            thresh_s2=thresh_s2,
+            blocking_rows=(),
+            reason="EMPTY_SYNC_REGION",
+        )
+
+    blocking: tuple[int, ...] = ()
+    if gadget_rows is not None:
+        rows = tuple(gadget_rows)
+        n_rows = len(rows)
+        if n_rows == 0 or len(set(rows)) != n_rows or not all(0 <= r < 256 for r in rows):
+            return ClosedWalkSyncCert(
+                certified=False,
+                n_b=n_b,
+                n_a=n_a,
+                walk_len=n_b + n_a,
+                c1_sum=c1_sum,
+                c2_sum=c2_sum,
+                thresh_s1=thresh_s1,
+                thresh_s2=thresh_s2,
+                blocking_rows=(),
+                reason="INVALID_GADGET_ROWS",
+            )
+        ok_tw, _ = verify_ternary_witness_family_u8(rows)
+        if not ok_tw:
+            return ClosedWalkSyncCert(
+                certified=False,
+                n_b=n_b,
+                n_a=n_a,
+                walk_len=n_b + n_a,
+                c1_sum=c1_sum,
+                c2_sum=c2_sum,
+                thresh_s1=thresh_s1,
+                thresh_s2=thresh_s2,
+                blocking_rows=(),
+                reason="TERNARY_WITNESS_FAILED",
+            )
+        rb = (
+            tuple(b for b in range(8) if b != src_bit and b != tgt_bit)
+            if real_bits is None
+            else tuple(real_bits)
+        )
+        all_bits = sorted((src_bit, tgt_bit) + rb)
+        if all_bits != [0, 1, 2, 3, 4, 5, 6, 7]:
+            return ClosedWalkSyncCert(
+                certified=False,
+                n_b=n_b,
+                n_a=n_a,
+                walk_len=n_b + n_a,
+                c1_sum=c1_sum,
+                c2_sum=c2_sum,
+                thresh_s1=thresh_s1,
+                thresh_s2=thresh_s2,
+                blocking_rows=(),
+                reason="INVALID_BIT_PARTITION",
+            )
+        real_mask = 0
+        for b in rb:
+            real_mask |= 1 << b
+        if len({r & real_mask for r in rows}) != n_rows:
+            return ClosedWalkSyncCert(
+                certified=False,
+                n_b=n_b,
+                n_a=n_a,
+                walk_len=n_b + n_a,
+                c1_sum=c1_sum,
+                c2_sum=c2_sum,
+                thresh_s1=thresh_s1,
+                thresh_s2=thresh_s2,
+                blocking_rows=(),
+                reason="NON_INJECTIVE_REAL_PROJ",
+            )
+        live: set[int] = set()
+        for i in range(n_rows):
+            ra = rows[i]
+            for j in range(i, n_rows):
+                rb_row = rows[j]
+                for k in range(j, n_rows):
+                    rc = rows[k]
+                    two = two_ones_mask_u8(ra, rb_row, rc)
+                    if two & real_mask:
+                        continue
+                    s_src = ((ra >> src_bit) & 1) + ((rb_row >> src_bit) & 1) + ((rc >> src_bit) & 1)
+                    s_tgt = (
+                        (1 - ((ra >> tgt_bit) & 1))
+                        + (1 - ((rb_row >> tgt_bit) & 1))
+                        + (1 - ((rc >> tgt_bit) & 1))
+                    )
+                    if s_src in (1, 2) and s_src == s_tgt:
+                        live.add(ra)
+                        live.add(rb_row)
+                        live.add(rc)
+        blocking = tuple(sorted(set(rows) - live))
+
+    return ClosedWalkSyncCert(
+        certified=True,
+        n_b=n_b,
+        n_a=n_a,
+        walk_len=n_b + n_a,
+        c1_sum=c1_sum,
+        c2_sum=c2_sum,
+        thresh_s1=thresh_s1,
+        thresh_s2=thresh_s2,
+        blocking_rows=blocking,
+        reason="CERTIFIED",
+    )
+
+
+@dataclass(frozen=True)
+class DirectedDP2x2Cert:
+    certified: bool
+    round_mode: str
+    scale: int
+    num_steps: int
+    matrix: tuple[tuple[int, int], tuple[int, int]]
+    reason: str
+
+
+def _round_fraction_scaled(val: Fraction, scale: int, round_mode: str) -> int:
+    num = val.numerator * scale
+    den = val.denominator
+    if round_mode == "floor":
+        return fdiv(num, den)
+    return cdiv(num, den)
+
+
+def contract_dp_directed_2x2(
+    step0_by_a: tuple[
+        Sequence[tuple[int, int, bool, Fraction]],
+        Sequence[tuple[int, int, bool, Fraction]],
+    ],
+    middle_steps: Sequence[Sequence[tuple[int, int, bool, Fraction]]],
+    step_last_by_b: tuple[
+        Sequence[tuple[int, int, bool, Fraction]],
+        Sequence[tuple[int, int, bool, Fraction]],
+    ],
+    scale: int = DEFAULT_SCALE,
+    round_mode: str = "floor",
+    sync_weights_1: Sequence[int] | None = None,
+    sync_weights_2: Sequence[int] | None = None,
+    thresh_s1: int | None = None,
+    thresh_s2: int | None = None,
+) -> DirectedDP2x2Cert:
+    """Directed-rounding closed-walk transfer DP contraction into a certified 2x2 integer matrix.
+
+    Each transition entry is `(src_port, dst_port, is_blocking, exact_weight)` with
+    `src_port, dst_port in {0, 1}` and `exact_weight >= 0`.
+    - `round_mode == "floor"`: every per-step scaling and final contraction rounds DOWN (`fdiv`),
+      producing a sound integer lower-bound matrix `P_lo <= S * P_exact`.
+    - `round_mode == "ceil"`: every per-step scaling and final contraction rounds UP (`cdiv`),
+      producing a sound integer upper-bound matrix `P_hi >= S * P_exact`.
+    When `sync_weights_1, sync_weights_2, thresh_s1, thresh_s2` are supplied, closed walks are
+    filtered by `visited_blocking OR (s1 >= thresh_s1 and s2 <= thresh_s2)`.
+    """
+    zero_mat = ((0, 0), (0, 0))
+    num_steps = 2 + len(middle_steps)
+    if scale <= 0 or round_mode not in ("floor", "ceil"):
+        return DirectedDP2x2Cert(
+            certified=False,
+            round_mode=round_mode,
+            scale=scale,
+            num_steps=num_steps,
+            matrix=zero_mat,
+            reason="INVALID_ARGS",
+        )
+
+    use_sync = (
+        sync_weights_1 is not None
+        or sync_weights_2 is not None
+        or thresh_s1 is not None
+        or thresh_s2 is not None
+    )
+    if use_sync:
+        if (
+            sync_weights_1 is None
+            or sync_weights_2 is None
+            or thresh_s1 is None
+            or thresh_s2 is None
+            or len(sync_weights_1) != num_steps
+            or len(sync_weights_2) != num_steps
+        ):
+            return DirectedDP2x2Cert(
+                certified=False,
+                round_mode=round_mode,
+                scale=scale,
+                num_steps=num_steps,
+                matrix=zero_mat,
+                reason="INVALID_SYNC_SPEC",
+            )
+
+    def _compile_table(
+        entries: Sequence[tuple[int, int, bool, Fraction]],
+    ) -> list[tuple[int, int, bool, int]] | None:
+        agg: dict[tuple[int, int, bool], Fraction] = {}
+        for src_p, dst_p, blk, wt in entries:
+            if src_p not in (0, 1) or dst_p not in (0, 1) or wt < 0:
+                return None
+            key = (src_p, dst_p, bool(blk))
+            agg[key] = agg.get(key, Fraction(0, 1)) + wt
+        out_tab: list[tuple[int, int, bool, int]] = []
+        for (src_p, dst_p, blk), w_sum in agg.items():
+            wi = _round_fraction_scaled(w_sum, scale, round_mode)
+            if wi > 0:
+                out_tab.append((src_p, dst_p, blk, wi))
+        return out_tab
+
+    tab0_a0 = _compile_table(step0_by_a[0])
+    tab0_a1 = _compile_table(step0_by_a[1])
+    tab_last_b0 = _compile_table(step_last_by_b[0])
+    tab_last_b1 = _compile_table(step_last_by_b[1])
+    if tab0_a0 is None or tab0_a1 is None or tab_last_b0 is None or tab_last_b1 is None:
+        return DirectedDP2x2Cert(
+            certified=False,
+            round_mode=round_mode,
+            scale=scale,
+            num_steps=num_steps,
+            matrix=zero_mat,
+            reason="BAD_TRANSITION",
+        )
+    mid_tabs: list[list[tuple[int, int, bool, int]]] = []
+    for step_entries in middle_steps:
+        compiled = _compile_table(step_entries)
+        if compiled is None:
+            return DirectedDP2x2Cert(
+                certified=False,
+                round_mode=round_mode,
+                scale=scale,
+                num_steps=num_steps,
+                matrix=zero_mat,
+                reason="BAD_TRANSITION",
+            )
+        mid_tabs.append(compiled)
+
+    tabs0 = (tab0_a0, tab0_a1)
+    tabs_last = (tab_last_b0, tab_last_b1)
+    scale_pow = scale ** (num_steps - 1)
+    rows_out: list[tuple[int, int]] = []
+
+    for a in (0, 1):
+        row_vals: list[int] = []
+        for b in (0, 1):
+            tot = 0
+            for start_p in (0, 1):
+                # State key: (cur_port, is_blk, s1, s2)
+                dp: dict[tuple[int, bool, int, int], int] = {(start_p, False, 0, 0): 1}
+                for t in range(num_steps):
+                    if t == 0:
+                        tab = tabs0[a]
+                    elif t < num_steps - 1:
+                        tab = mid_tabs[t - 1]
+                    else:
+                        tab = tabs_last[b]
+                    w1 = sync_weights_1[t] if (use_sync and sync_weights_1 is not None) else 0
+                    w2 = sync_weights_2[t] if (use_sync and sync_weights_2 is not None) else 0
+                    nxt: dict[tuple[int, bool, int, int], int] = {}
+                    for (cur_p, is_blk, s1, s2), val in dp.items():
+                        for src_p, dst_p, blk, wt in tab:
+                            if src_p != cur_p:
+                                continue
+                            if not use_sync:
+                                nkey = (dst_p, False, 0, 0)
+                            elif is_blk or blk:
+                                nkey = (dst_p, True, 0, 0)
+                            else:
+                                nkey = (dst_p, False, s1 + w1 * src_p, s2 + w2 * src_p)
+                            nxt[nkey] = nxt.get(nkey, 0) + val * wt
+                    dp = nxt
+                for (cur_p, is_blk, s1, s2), val in dp.items():
+                    if cur_p != start_p:
+                        continue
+                    if not use_sync or is_blk or (
+                        thresh_s1 is not None
+                        and thresh_s2 is not None
+                        and s1 >= thresh_s1
+                        and s2 <= thresh_s2
+                    ):
+                        tot += val
+            contracted = (
+                fdiv(tot, scale_pow) if round_mode == "floor" else cdiv(tot, scale_pow)
+            )
+            row_vals.append(contracted)
+        rows_out.append((row_vals[0], row_vals[1]))
+
+    return DirectedDP2x2Cert(
+        certified=True,
+        round_mode=round_mode,
+        scale=scale,
+        num_steps=num_steps,
+        matrix=(rows_out[0], rows_out[1]),
+        reason="CERTIFIED",
+    )
+
+
+# ============================================================================
+# 7. Exact Port-Balanced Sperner & 3-Sunflower-Free Block Gluing
+#    (Transferred from `ErdosSzemerediC49aBreakthrough.lean`, 100% zero-float)
+# ============================================================================
+
+
+def verify_sperner_masks(masks: Sequence[int]) -> tuple[bool, tuple[int, int] | None]:
+    """Exact Sperner antichain verifier for arbitrary-width non-negative bitmasks."""
+    n = len(masks)
+    for i in range(n):
+        a = masks[i]
+        for j in range(i + 1, n):
+            b = masks[j]
+            ab = a & b
+            if ab == a or ab == b:
+                return (False, (i, j))
+    return (True, None)
+
+
+def verify_sunflower3_free_masks(
+    masks: Sequence[int],
+) -> tuple[bool, tuple[int, int, int] | None]:
+    """Exact bucketed 3-sunflower-free verifier for arbitrary-width bitmasks."""
+    n = len(masks)
+    for i in range(n):
+        a = masks[i]
+        buckets: dict[int, list[tuple[int, int]]] = {}
+        for j in range(i + 1, n):
+            b = masks[j]
+            key = a & b
+            prev = buckets.get(key)
+            if prev is not None:
+                for k_idx, c in prev:
+                    if (b & c) == key:
+                        return (False, (i, k_idx, j))
+                prev.append((j, b))
+            else:
+                buckets[key] = [(j, b)]
+    return (True, None)
+
+
+def build_h11_masks() -> tuple[int, ...]:
+    """Build the canonical 121-set 11-bit Sperner & 3-SF family `H_11` (p0=46, p1=75)."""
+    bases = (
+        (0, 1, 2, 3, 4, 5, 6),
+        (0, 1, 2, 3, 4, 6, 7),
+        (0, 1, 2, 6, 9),
+    )
+    out: set[int] = set()
+    for base in bases:
+        for a in (1, 3, 4, 5, 9):
+            for b in range(11):
+                m = 0
+                for s in base:
+                    m |= 1 << ((a * s + b) % 11)
+                out.add(m)
+    return tuple(sorted(out))
+
+
+@dataclass(frozen=True)
+class GluedBlockCert:
+    certified: bool
+    total_bits: int
+    main_count: int
+    extra_count: int
+    total_count: int
+    port_counts: tuple[tuple[int, int], tuple[int, int]]
+    glued_masks: tuple[int, ...]
+    reason: str
+
+
+def _project_drop_bit(mask: int, total_bits: int, drop_bit: int) -> int:
+    res = 0
+    dst = 0
+    for b in range(total_bits):
+        if b == drop_bit:
+            continue
+        if (mask >> b) & 1:
+            res |= 1 << dst
+        dst += 1
+    return res
+
+
+def glue_sperner_sf3_blocks(
+    base_masks: Sequence[int],
+    base_bits: int,
+    base_port: int,
+    aux_masks: Sequence[int],
+    aux_bits: int,
+    aux_port: int = 0,
+    extra_masks: Sequence[int] = (),
+    chain_port0: int = 0,
+    chain_port1: int = 1,
+    verify_glued: bool = True,
+) -> GluedBlockCert:
+    """Exact port-balanced block gluing `(base ⋈_{base_port, aux_port} aux) U extra`.
+
+    Combines every pair `(s, h)` with `bit(s, base_port) != bit(h, aux_port)` after
+    dropping the glued ports, optionally adds lifted-core extra masks (with bit
+    `base_port == 0`), verifies Sperner + 3-SF on inputs and (when `verify_glued=True`)
+    on the glued block, and returns exact port-balance counts on `(chain_port0, chain_port1)`.
+    """
+    zero_pc = ((0, 0), (0, 0))
+    if (
+        base_bits < 3
+        or aux_bits < 2
+        or not (0 <= base_port < base_bits)
+        or not (0 <= aux_port < aux_bits)
+        or not (0 <= chain_port0 < base_bits)
+        or not (0 <= chain_port1 < base_bits)
+        or chain_port0 == chain_port1
+        or base_port == chain_port0
+        or base_port == chain_port1
+    ):
+        return GluedBlockCert(
+            certified=False,
+            total_bits=0,
+            main_count=0,
+            extra_count=0,
+            total_count=0,
+            port_counts=zero_pc,
+            glued_masks=(),
+            reason="INVALID_PORT_CONFIG",
+        )
+
+    base_lim = 1 << base_bits
+    aux_lim = 1 << aux_bits
+    if (
+        len(base_masks) == 0
+        or len(aux_masks) == 0
+        or len(set(base_masks)) != len(base_masks)
+        or len(set(aux_masks)) != len(aux_masks)
+        or not all(0 <= m < base_lim for m in base_masks)
+        or not all(0 <= m < aux_lim for m in aux_masks)
+    ):
+        return GluedBlockCert(
+            certified=False,
+            total_bits=base_bits + aux_bits - 2,
+            main_count=0,
+            extra_count=0,
+            total_count=0,
+            port_counts=zero_pc,
+            glued_masks=(),
+            reason="INVALID_INPUT_MASKS",
+        )
+
+    if not verify_sperner_masks(base_masks)[0] or not verify_sunflower3_free_masks(base_masks)[0]:
+        return GluedBlockCert(
+            certified=False,
+            total_bits=base_bits + aux_bits - 2,
+            main_count=0,
+            extra_count=0,
+            total_count=0,
+            port_counts=zero_pc,
+            glued_masks=(),
+            reason="BASE_NOT_SPERNER_SF3",
+        )
+    if not verify_sperner_masks(aux_masks)[0] or not verify_sunflower3_free_masks(aux_masks)[0]:
+        return GluedBlockCert(
+            certified=False,
+            total_bits=base_bits + aux_bits - 2,
+            main_count=0,
+            extra_count=0,
+            total_count=0,
+            port_counts=zero_pc,
+            glued_masks=(),
+            reason="AUX_NOT_SPERNER_SF3",
+        )
+
+    for c in extra_masks:
+        if not (0 <= c < base_lim) or ((c >> base_port) & 1) != 0:
+            return GluedBlockCert(
+                certified=False,
+                total_bits=base_bits + aux_bits - 2,
+                main_count=0,
+                extra_count=0,
+                total_count=0,
+                port_counts=zero_pc,
+                glued_masks=(),
+                reason="INVALID_EXTRA_MASK",
+            )
+
+    shift_aux = base_bits - 1
+    total_bits = base_bits + aux_bits - 2
+    aux_proj0 = [_project_drop_bit(h, aux_bits, aux_port) for h in aux_masks if ((h >> aux_port) & 1) == 0]
+    aux_proj1 = [_project_drop_bit(h, aux_bits, aux_port) for h in aux_masks if ((h >> aux_port) & 1) == 1]
+
+    glued_main: list[int] = []
+    for s in base_masks:
+        up = _project_drop_bit(s, base_bits, base_port)
+        partners = aux_proj0 if ((s >> base_port) & 1) == 1 else aux_proj1
+        for hp in partners:
+            glued_main.append(up | (hp << shift_aux))
+
+    glued_extra = [_project_drop_bit(c, base_bits, base_port) for c in extra_masks]
+    glued_all = glued_main + glued_extra
+
+    if len(glued_all) != len(set(glued_all)):
+        return GluedBlockCert(
+            certified=False,
+            total_bits=total_bits,
+            main_count=len(glued_main),
+            extra_count=len(glued_extra),
+            total_count=len(glued_all),
+            port_counts=zero_pc,
+            glued_masks=tuple(glued_all),
+            reason="DUPLICATE_GLUED_MASK",
+        )
+
+    if verify_glued:
+        if not verify_sperner_masks(glued_all)[0]:
+            return GluedBlockCert(
+                certified=False,
+                total_bits=total_bits,
+                main_count=len(glued_main),
+                extra_count=len(glued_extra),
+                total_count=len(glued_all),
+                port_counts=zero_pc,
+                glued_masks=tuple(glued_all),
+                reason="GLUED_NOT_SPERNER",
+            )
+        if not verify_sunflower3_free_masks(glued_all)[0]:
+            return GluedBlockCert(
+                certified=False,
+                total_bits=total_bits,
+                main_count=len(glued_main),
+                extra_count=len(glued_extra),
+                total_count=len(glued_all),
+                port_counts=zero_pc,
+                glued_masks=tuple(glued_all),
+                reason="GLUED_NOT_SF3",
+            )
+
+    proj_p0 = chain_port0 - (1 if chain_port0 > base_port else 0)
+    proj_p1 = chain_port1 - (1 if chain_port1 > base_port else 0)
+    cnt = [[0, 0], [0, 0]]
+    for g in glued_all:
+        b0 = (g >> proj_p0) & 1
+        b1 = (g >> proj_p1) & 1
+        cnt[b0][b1] += 1
+
+    return GluedBlockCert(
+        certified=True,
+        total_bits=total_bits,
+        main_count=len(glued_main),
+        extra_count=len(glued_extra),
+        total_count=len(glued_all),
+        port_counts=((cnt[0][0], cnt[0][1]), (cnt[1][0], cnt[1][1])),
+        glued_masks=tuple(glued_all),
+        reason="CERTIFIED",
+    )

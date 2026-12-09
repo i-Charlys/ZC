@@ -2030,6 +2030,35 @@ def run_mem_plan_spec(
         )
         payload["treeverse"] = tv_plan.to_dict()
 
+    raw_ft = spec.get("four_tier")
+    if raw_ft is not None:
+        ft_budget = (
+            int(raw_ft["ram_budget_bytes"])
+            if "ram_budget_bytes" in raw_ft
+            else (eff_budget if eff_budget is not None else 0)
+        )
+        ft_spec = TreeEvalSpec(
+            name=str(raw_ft.get("name", "tree_eval")),
+            tree_nodes=int(raw_ft["tree_nodes"]),
+            tree_depth=int(raw_ft["tree_depth"]),
+            ram_budget_bytes=ft_budget,
+            arity=int(raw_ft.get("arity", 2)),
+            frame_bytes=int(raw_ft.get("frame_bytes", 16)),
+            has_closed_context_monoid=bool(raw_ft.get("has_closed_context_monoid", False)),
+            context_bytes=int(raw_ft.get("context_bytes", 16)),
+            is_linear_chain=bool(raw_ft.get("is_linear_chain", False)),
+            checkpoint_slot_bytes=int(raw_ft.get("checkpoint_slot_bytes", 0)),
+            catalytic_levels=int(raw_ft.get("catalytic_levels", 0)),
+            dirty_available_bytes=int(raw_ft.get("dirty_available_bytes", 0)),
+            dirty_aliases_clean=bool(raw_ft.get("dirty_aliases_clean", False)),
+            is_ring_op=bool(raw_ft.get("is_ring_op", True)),
+            max_catalytic_s=int(raw_ft.get("max_catalytic_s", CATALYTIC_MAX_TOP_LEVELS)),
+            revolve_max_reps=int(raw_ft.get("revolve_max_reps", 8)),
+        )
+        ft_plan = plan_four_tier_tree_budget(ft_spec)
+        payload["four_tier"] = ft_plan.to_dict()
+        all_diags.extend(ft_plan.diagnostics)
+
     payload["status"] = "error" if any(d.is_error() for d in all_diags) else "ok"
     payload["diagnostics"] = [d.to_dict() for d in all_diags]
     return payload, all_diags
@@ -2375,6 +2404,429 @@ def analyze_program_mem_budget(
     return report
 
 
+# ---------------------------------------------------------------------------
+# 8. Wave 6 Pillar 2: 4-Tier Space-Time Solver with Guarded Catalytic Tier 4
+#    Tier 1: Algebraic / Context-Monoid (O(1) chain or O(log N) Heavy-Child-Last)
+#    Tier 2: Flat Slab (16 B/frame, O(H) clean RAM, 1x time)
+#    Tier 3: Binomial Revolve (C(s + r, s) >= t for sequential checkpoint chains)
+#    Tier 4: Guarded Top-s Catalytic (s <= 3; Ben-Or-Cleve 2^s for D=2,
+#            Cook-Mertz (D+1)^s for D>=3) under explicit 4-Lock Guard:
+#              - E5601: clean RAM or dirty capacity budget exceeded
+#              - E5602: catalytic time-blowup guard (s > 3)
+#              - E5603: dirty-memory aliasing conflict with clean output/stack
+#              - E5604: non-ring / non-invertible operation in catalytic region
+# ---------------------------------------------------------------------------
+
+CATALYTIC_MAX_TOP_LEVELS = 3
+
+
+def catalytic_time_multiplier(arity: int, top_s: int) -> Tuple[str, int]:
+    """Return `(algorithm_name, exact_integer_time_multiplier)` for top-`top_s` catalytic eval.
+
+    - `arity <= 2`: exact Ben-Or-Cleve bilinear catalytic evaluator -> `2^s` (8x at s=3, NOT 27x!)
+    - `arity >= 3`: exact Cook-Mertz polynomial interpolation over BabyBear -> `(D + 1)^s`
+      (strictly beats `2^(D * s)` for all `D >= 3, s >= 1`!).
+    """
+    if arity < 1:
+        raise ValueError(f"arity must be >= 1, got {arity}")
+    if top_s < 0:
+        raise ValueError(f"top_s must be >= 0, got {top_s}")
+    if top_s == 0:
+        return ("none", 1)
+    if arity <= 2:
+        return ("ben_or_cleve", 1 << top_s)
+    return ("cook_mertz", (arity + 1) ** top_s)
+
+
+def catalytic_dirty_bytes_required(arity: int, top_s: int) -> int:
+    """Exact dirty scratchpad bytes required for top-`top_s` catalytic evaluation."""
+    if arity < 1:
+        raise ValueError(f"arity must be >= 1, got {arity}")
+    if top_s <= 0:
+        return 0
+    if arity <= 2:
+        # 2 uint64_t dirty registers (dL, dR) per catalytic level
+        return 2 * top_s * 8
+    # D BabyBear uint32_t dirty registers per catalytic level
+    return arity * top_s * 4
+
+
+@dataclass(frozen=True)
+class TreeEvalSpec:
+    """Exact integer specification for the 4-Tier space-time tree evaluation solver."""
+
+    name: str
+    tree_nodes: int
+    tree_depth: int
+    ram_budget_bytes: int
+    arity: int = 2
+    frame_bytes: int = 16
+    has_closed_context_monoid: bool = False
+    context_bytes: int = 16
+    is_linear_chain: bool = False
+    checkpoint_slot_bytes: int = 0
+    catalytic_levels: int = 0
+    dirty_available_bytes: int = 0
+    dirty_aliases_clean: bool = False
+    is_ring_op: bool = True
+    max_catalytic_s: int = CATALYTIC_MAX_TOP_LEVELS
+    revolve_max_reps: int = 8
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("TreeEvalSpec.name must be non-empty")
+        if self.tree_nodes < 1:
+            raise ValueError(f"TreeEvalSpec `{self.name}` tree_nodes must be >= 1")
+        if self.tree_depth < 0:
+            raise ValueError(f"TreeEvalSpec `{self.name}` tree_depth must be >= 0")
+        if self.ram_budget_bytes < 0:
+            raise ValueError(f"TreeEvalSpec `{self.name}` ram_budget_bytes must be >= 0")
+        if self.arity < 1:
+            raise ValueError(f"TreeEvalSpec `{self.name}` arity must be >= 1")
+        if self.frame_bytes < 1:
+            raise ValueError(f"TreeEvalSpec `{self.name}` frame_bytes must be >= 1")
+        if self.context_bytes < 1:
+            raise ValueError(f"TreeEvalSpec `{self.name}` context_bytes must be >= 1")
+        if self.checkpoint_slot_bytes < 0:
+            raise ValueError(f"TreeEvalSpec `{self.name}` checkpoint_slot_bytes must be >= 0")
+        if self.catalytic_levels < 0:
+            raise ValueError(f"TreeEvalSpec `{self.name}` catalytic_levels must be >= 0")
+        if self.dirty_available_bytes < 0:
+            raise ValueError(f"TreeEvalSpec `{self.name}` dirty_available_bytes must be >= 0")
+        if self.max_catalytic_s < 1:
+            raise ValueError(f"TreeEvalSpec `{self.name}` max_catalytic_s must be >= 1")
+        if self.revolve_max_reps < 1:
+            raise ValueError(f"TreeEvalSpec `{self.name}` revolve_max_reps must be >= 1")
+
+
+@dataclass(frozen=True)
+class FourTierPlan:
+    """Exact decision record emitted by the 4-Tier space-time solver."""
+
+    name: str
+    selected_tier: int  # 1 | 2 | 3 | 4 | 0 (rejected)
+    tier_name: str
+    clean_ram_bytes: int
+    dirty_borrowed_bytes: int
+    ram_budget_bytes: int
+    time_multiplier: int
+    catalytic_s: int
+    catalytic_algorithm: str
+    revolve_slots: int
+    revolve_reps: int
+    stack_frames: int
+    reason: str
+    diagnostics: Tuple[Diagnostic, ...]
+
+    @property
+    def is_ok(self) -> bool:
+        return not any(d.is_error() for d in self.diagnostics)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "status": "ok" if self.is_ok else "error",
+            "selected_tier": self.selected_tier,
+            "tier_name": self.tier_name,
+            "clean_ram_bytes": self.clean_ram_bytes,
+            "dirty_borrowed_bytes": self.dirty_borrowed_bytes,
+            "ram_budget_bytes": self.ram_budget_bytes,
+            "time_multiplier": self.time_multiplier,
+            "catalytic_s": self.catalytic_s,
+            "catalytic_algorithm": self.catalytic_algorithm,
+            "revolve_slots": self.revolve_slots,
+            "revolve_reps": self.revolve_reps,
+            "stack_frames": self.stack_frames,
+            "reason": self.reason,
+            "diagnostics": [d.to_dict() for d in self.diagnostics],
+        }
+
+    def format_human(self) -> str:
+        status = f"TIER {self.selected_tier} ({self.tier_name})" if self.is_ok else "REJECTED"
+        return (
+            f"4-Tier Space-Time Plan `{self.name}`: {status} | "
+            f"clean={self.clean_ram_bytes} B (budget={self.ram_budget_bytes} B), "
+            f"dirty={self.dirty_borrowed_bytes} B, frames={self.stack_frames}, "
+            f"time={self.time_multiplier}x, algo={self.catalytic_algorithm}, reason={self.reason}"
+        )
+
+
+def plan_four_tier_tree_budget(spec: TreeEvalSpec) -> FourTierPlan:
+    """Solve exact 4-Tier space-time allocation with Guarded Catalytic Tier 4 (`E5601`-`E5604`).
+
+    Tier selection cascade (when `spec.catalytic_levels == 0`):
+      1. Tier 1 — Algebraic / Context-Monoid (`O(1)` for linear chains, `O(log N)` HCL frames).
+      2. Tier 2 — Flat Slab (`(tree_depth + 1) * frame_bytes`, default 16 B/frame, 1x time).
+      3. Tier 3 — Binomial Revolve (`C(slots + reps, slots) >= tree_nodes`) for linear chains.
+      4. Tier 4 — Guarded Top-`s` Catalytic (`1 <= s <= max_catalytic_s`, default `s <= 3`):
+                  Ben-Or-Cleve `2^s` for `arity <= 2`, Cook-Mertz `(D + 1)^s` for `arity >= 3`.
+
+    When `spec.catalytic_levels > 0`, Tier 4 is explicitly requested and verified directly
+    against all 4 catalytic safety locks (`E5601`-`E5604`).
+    """
+    full_frames = spec.tree_depth + 1
+    tier2_ram = full_frames * spec.frame_bytes
+
+    # Auto-cascade through Tiers 1, 2, 3 when caller did not explicitly pin Tier 4
+    if spec.catalytic_levels == 0:
+        # Tier 1: Algebraic / Context-Monoid (O(1) chain or O(log N) Heavy-Child-Last)
+        if spec.has_closed_context_monoid:
+            if spec.is_linear_chain or spec.arity == 1:
+                t1_frames = 1
+                t1_ram = spec.context_bytes
+                t1_reason = "tier1_context_monoid_o1_chain"
+            else:
+                ceil_log2 = (spec.tree_nodes - 1).bit_length() if spec.tree_nodes > 1 else 0
+                t1_frames = min(full_frames, ceil_log2 + 2)
+                if t1_frames < 1:
+                    t1_frames = 1
+                t1_ram = t1_frames * (spec.context_bytes + 8)
+                t1_reason = "tier1_context_monoid_hcl_log_n"
+            if t1_ram <= spec.ram_budget_bytes:
+                return FourTierPlan(
+                    name=spec.name,
+                    selected_tier=1,
+                    tier_name="tier1_context_monoid",
+                    clean_ram_bytes=t1_ram,
+                    dirty_borrowed_bytes=0,
+                    ram_budget_bytes=spec.ram_budget_bytes,
+                    time_multiplier=1,
+                    catalytic_s=0,
+                    catalytic_algorithm="none",
+                    revolve_slots=0,
+                    revolve_reps=0,
+                    stack_frames=t1_frames,
+                    reason=t1_reason,
+                    diagnostics=(),
+                )
+
+        # Tier 2: Flat Slab (16 B/frame)
+        if tier2_ram <= spec.ram_budget_bytes:
+            return FourTierPlan(
+                name=spec.name,
+                selected_tier=2,
+                tier_name="tier2_flat_slab",
+                clean_ram_bytes=tier2_ram,
+                dirty_borrowed_bytes=0,
+                ram_budget_bytes=spec.ram_budget_bytes,
+                time_multiplier=1,
+                catalytic_s=0,
+                catalytic_algorithm="none",
+                revolve_slots=0,
+                revolve_reps=0,
+                stack_frames=full_frames,
+                reason="tier2_flat_slab_fits_budget",
+                diagnostics=(),
+            )
+
+        # Tier 3: Binomial Revolve (`C(s + r, s) >= t`) for linear checkpointable chains
+        if spec.is_linear_chain:
+            slot_bytes = (
+                spec.checkpoint_slot_bytes
+                if spec.checkpoint_slot_bytes > 0
+                else spec.frame_bytes
+            )
+            avail_slots = spec.ram_budget_bytes // slot_bytes
+            if avail_slots >= 1:
+                reps = treeverse_repetition_count(spec.tree_nodes, avail_slots)
+                if reps <= spec.revolve_max_reps and (
+                    binomial_capacity(avail_slots, reps) >= spec.tree_nodes
+                ):
+                    return FourTierPlan(
+                        name=spec.name,
+                        selected_tier=3,
+                        tier_name="tier3_binomial_revolve",
+                        clean_ram_bytes=avail_slots * slot_bytes,
+                        dirty_borrowed_bytes=0,
+                        ram_budget_bytes=spec.ram_budget_bytes,
+                        time_multiplier=max(1, reps),
+                        catalytic_s=0,
+                        catalytic_algorithm="none",
+                        revolve_slots=avail_slots,
+                        revolve_reps=reps,
+                        stack_frames=avail_slots,
+                        reason="tier3_binomial_revolve_exact",
+                        diagnostics=(),
+                    )
+
+    # Tier 4: Guarded Top-s Catalytic (`s <= 3`) with explicit 4-Lock Guard (E5601-E5604)
+    diags: List[Diagnostic] = []
+    explicit_cat = spec.catalytic_levels > 0
+
+    if explicit_cat:
+        req_s = spec.catalytic_levels
+    else:
+        max_clean_frames = spec.ram_budget_bytes // spec.frame_bytes
+        req_s = full_frames - max_clean_frames
+        if req_s < 1:
+            req_s = 1
+
+    # Lock 4 (`E5604`): Non-ring / non-invertible operation rejected in catalytic region
+    if not spec.is_ring_op and (explicit_cat or spec.dirty_available_bytes > 0):
+        diags.append(
+            Diagnostic(
+                code="E5604",
+                severity="error",
+                kind="catalytic_non_ring_op",
+                message=(
+                    f"Lock 4 rejected catalytic TreeEval for `{spec.name}`: "
+                    "non-ring / non-invertible operator cannot guarantee bit-exact dirty restoration"
+                ),
+                hint=(
+                    "Use an algebraic ring/field operator (+, -, *, BabyBear F_p) for Tier 4 "
+                    "catalytic evaluation, or apply Tier 1 context-monoid compression instead."
+                ),
+                facts={"name": spec.name, "is_ring_op": False, "arity": spec.arity},
+            )
+        )
+
+    # Lock 3 (`E5603`): Dirty-aliasing conflict with clean output / stack
+    if spec.dirty_aliases_clean and (explicit_cat or spec.dirty_available_bytes > 0):
+        diags.append(
+            Diagnostic(
+                code="E5603",
+                severity="error",
+                kind="catalytic_dirty_aliasing",
+                message=(
+                    f"Lock 3 rejected catalytic TreeEval for `{spec.name}`: "
+                    "borrowed dirty scratchpad aliases clean output or active stack memory"
+                ),
+                hint=(
+                    "Borrow a strictly disjoint dirty memory slice that does not overlap the "
+                    "target accumulator or live call-stack frames."
+                ),
+                facts={"name": spec.name, "dirty_aliases_clean": True},
+            )
+        )
+
+    # Lock 2 (`E5602`): Time-blowup guard (`s > max_catalytic_s`, default `s > 3`)
+    if req_s > spec.max_catalytic_s:
+        if explicit_cat or spec.dirty_available_bytes > 0:
+            algo_preview, mult_preview = catalytic_time_multiplier(spec.arity, req_s)
+            diags.append(
+                Diagnostic(
+                    code="E5602",
+                    severity="error",
+                    kind="catalytic_time_blowup",
+                    message=(
+                        f"Lock 2 rejected catalytic TreeEval for `{spec.name}`: "
+                        f"requested top-s={req_s} exceeds hard guard s <= {spec.max_catalytic_s} "
+                        f"({algo_preview} would incur {mult_preview}x time blowup)"
+                    ),
+                    hint=(
+                        "Cap catalytic top levels to s <= 3, increase clean RAM budget, "
+                        "or use Tier 1 context-monoid / Heavy-Child-Last compression."
+                    ),
+                    facts={
+                        "name": spec.name,
+                        "requested_s": req_s,
+                        "max_catalytic_s": spec.max_catalytic_s,
+                        "would_be_multiplier": mult_preview,
+                    },
+                )
+            )
+        else:
+            overflow = tier2_ram - spec.ram_budget_bytes
+            diags.append(
+                Diagnostic(
+                    code="E5601",
+                    severity="error",
+                    kind="ram_budget_exceeded",
+                    message=(
+                        f"TreeEval `{spec.name}` requires {tier2_ram} B clean RAM, exceeding "
+                        f"budget {spec.ram_budget_bytes} B by {overflow} B with 0 B dirty scratchpad"
+                    ),
+                    hint=(
+                        "Enable Tier 1 closed context-monoid compression, expand #[ram_budget], "
+                        "or provide disjoint dirty memory for guarded Tier 4 catalytic offload (s <= 3)."
+                    ),
+                    facts={
+                        "name": spec.name,
+                        "required_bytes": tier2_ram,
+                        "ram_budget_bytes": spec.ram_budget_bytes,
+                        "overflow_bytes": overflow,
+                    },
+                )
+            )
+
+    eff_s = min(req_s, spec.tree_depth) if req_s > 0 else 0
+    algo_name, time_mult = catalytic_time_multiplier(spec.arity, req_s)
+    dirty_needed = catalytic_dirty_bytes_required(spec.arity, req_s)
+    rem_frames = max(0, spec.tree_depth - eff_s) + 1
+    clean_ram_after = rem_frames * spec.frame_bytes
+
+    # Lock 1 (`E5601`): Clean RAM budget OR dirty scratchpad capacity exceeded
+    if not any(d.code in ("E5601", "E5602") for d in diags):
+        if clean_ram_after > spec.ram_budget_bytes or dirty_needed > spec.dirty_available_bytes:
+            clean_over = max(0, clean_ram_after - spec.ram_budget_bytes)
+            dirty_short = max(0, dirty_needed - spec.dirty_available_bytes)
+            diags.append(
+                Diagnostic(
+                    code="E5601",
+                    severity="error",
+                    kind="ram_budget_exceeded",
+                    message=(
+                        f"Lock 1 rejected `{spec.name}`: clean RAM {clean_ram_after} B "
+                        f"(budget {spec.ram_budget_bytes} B, overflow {clean_over} B) or "
+                        f"dirty scratchpad need {dirty_needed} B "
+                        f"(available {spec.dirty_available_bytes} B, shortfall {dirty_short} B)"
+                    ),
+                    hint=(
+                        "Provide enough disjoint dirty bytes for top-s catalytic registers "
+                        "or raise clean RAM budget."
+                    ),
+                    facts={
+                        "name": spec.name,
+                        "clean_ram_bytes": clean_ram_after,
+                        "ram_budget_bytes": spec.ram_budget_bytes,
+                        "dirty_needed_bytes": dirty_needed,
+                        "dirty_available_bytes": spec.dirty_available_bytes,
+                        "catalytic_s": req_s,
+                    },
+                )
+            )
+
+    if diags:
+        return FourTierPlan(
+            name=spec.name,
+            selected_tier=0,
+            tier_name="rejected",
+            clean_ram_bytes=clean_ram_after,
+            dirty_borrowed_bytes=0,
+            ram_budget_bytes=spec.ram_budget_bytes,
+            time_multiplier=time_mult,
+            catalytic_s=req_s,
+            catalytic_algorithm=algo_name,
+            revolve_slots=0,
+            revolve_reps=0,
+            stack_frames=rem_frames,
+            reason=f"rejected_{diags[0].code.lower()}",
+            diagnostics=tuple(diags),
+        )
+
+    tier4_name = (
+        "tier4_guarded_catalytic_boc"
+        if algo_name == "ben_or_cleve"
+        else "tier4_guarded_catalytic_cook_mertz"
+    )
+    return FourTierPlan(
+        name=spec.name,
+        selected_tier=4,
+        tier_name=tier4_name,
+        clean_ram_bytes=clean_ram_after,
+        dirty_borrowed_bytes=dirty_needed,
+        ram_budget_bytes=spec.ram_budget_bytes,
+        time_multiplier=time_mult,
+        catalytic_s=req_s,
+        catalytic_algorithm=algo_name,
+        revolve_slots=0,
+        revolve_reps=0,
+        stack_frames=rem_frames,
+        reason=f"tier4_{algo_name}_s{req_s}_exact",
+        diagnostics=(),
+    )
+
+
 __all__ = [
     "BufferSpec",
     "BufferPlacement",
@@ -2406,4 +2858,10 @@ __all__ = [
     "layout_bitpacked_struct",
     "emit_bitpacked_struct_c11",
     "run_mem_plan_spec",
+    "CATALYTIC_MAX_TOP_LEVELS",
+    "catalytic_time_multiplier",
+    "catalytic_dirty_bytes_required",
+    "TreeEvalSpec",
+    "FourTierPlan",
+    "plan_four_tier_tree_budget",
 ]

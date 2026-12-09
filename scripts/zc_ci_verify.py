@@ -73,6 +73,9 @@ WRAP_MALLOC_TARGETS = [
     "test_sparse_sdf",
     "test_spectral_cert",
     "test_supercore",
+    "test_tree_monoid",
+    "test_trop_lens",
+    "test_clifford_vq",
 ]
 
 # Tests that require Linux-specific kernel APIs / POSIX fork / ELF tooling.
