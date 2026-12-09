@@ -1924,6 +1924,10 @@ static inline void zc_numa_pool_dispatch_and_join(
         zc_numa_u32_store_rel(&pool->slots[k].req_epoch, epoch);
     }
 
+    /* Full Dekker seq_cst fence between req_epoch stores and sleeping load:
+     * prevents x86_64 TSO store-load reordering that can cause lost wakeups. */
+    zc_numa_fence_sc();
+
     /* Wake sleeping workers only when needed */
     if (zc_numa_u32_load_sc(&pool->sleeping) != 0u) {
 #if defined(_WIN32)

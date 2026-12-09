@@ -581,7 +581,7 @@ static void test_live_adversarial_toctou_attack(void) {
 
     zc_bridge_channel_close(&ch);
     printf("[PASS] Test 6: Live TOCTOU attack (%u iters, %llu attack rounds): "
-           "ok=%llu, rejected=%llu (magic=%llu schema=%llu len=%llu tag=%llu replay=%llu), "
+           "ok=%llu, rejected=%llu (magic=%llu schema=%llu len=%llu tag=%llu replay=%llu empty=%llu), "
            "corrupted_accepted=%llu\n",
            (unsigned)TOCTOU_ITERS,
            (unsigned long long)attack_rounds,
@@ -592,6 +592,7 @@ static void test_live_adversarial_toctou_attack(void) {
            (unsigned long long)err_len,
            (unsigned long long)err_tag,
            (unsigned long long)err_replay,
+           (unsigned long long)err_empty,
            (unsigned long long)corrupted_accepted);
 }
 
@@ -1269,9 +1270,16 @@ static void test_cross_process_ipc_attach(void) {
         for (j = 0u; j < 32u; ++j) {
             tx[j] = (uint8_t)((k * 7u + j) & 0xFFu);
         }
+        uint32_t full_spins = 0u;
         for (;;) {
             int32_t rc = zc_bridge_send(&ch, 900u + k, ZC_BRIDGE_FLAG_NONE, tx, 32u);
             if (rc == ZC_BRIDGE_ERR_FULL) {
+                full_spins += 1u;
+                if ((full_spins & 0xFFFFu) == 0u) {
+                    int child_st = 0;
+                    pid_t wp = waitpid(pid, &child_st, WNOHANG);
+                    assert(wp == 0 && "Test 14 child exited prematurely while ring full");
+                }
                 zc_bridge_cpu_relax();
                 continue;
             }
