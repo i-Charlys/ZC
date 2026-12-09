@@ -1381,11 +1381,16 @@ class _AaraVerifier:
     """Analyzes functions bottom-up, synthesizes exact rational bounds, or proves infeasibility."""
 
     def __init__(
-        self, prog: Program, tc: TypeCheckResult, qr: QttRegionReport
+        self,
+        prog: Program,
+        tc: TypeCheckResult,
+        qr: QttRegionReport,
+        elided_let_ids: Optional[Set[int]] = None,
     ) -> None:
         self.prog = prog
         self.tc = tc
         self.qr = qr
+        self.elided_let_ids: Set[int] = set(elided_let_ids) if elided_let_ids else set()
         self.fn_defs: Dict[str, FnDef] = {
             item.name: item for item in prog.items if isinstance(item, FnDef)
         }
@@ -1558,6 +1563,8 @@ class _AaraVerifier:
 
         def _scan_stmt(st: Stmt) -> None:
             if isinstance(st, LetStmt):
+                if id(st) in self.elided_let_ids:
+                    return
                 if st.init is not None:
                     _scan_expr(st.init)
             elif isinstance(st, BlockYieldStmt):
@@ -2405,6 +2412,10 @@ class _FnBodyWalker:
             elif size_param_kind == "structural":
                 self.struct_sizes[size_param] = _SymPoly.var_n(1)
 
+        self._has_rec_call: bool = self._block_has_rec_call(fdef.body)
+        for req in fdef.requires:
+            self._apply_upper_bounds(req, negate=False)
+
     def analyze(self) -> _FnAnalysisData:
         trace, always_ret = self._walk_block(self.fdef.body, is_region=False)
         if not self.rec_calls:
@@ -2852,6 +2863,13 @@ class _FnBodyWalker:
             if cur is None or cur.kind == "unknown":
                 self.int_rels[vname] = ub_rel
             elif (
+                cur.kind == "param_n"
+                and ub_rel.poly is not None
+                and ub_rel.poly.const_val() is not None
+                and not self._has_rec_call
+            ):
+                self.int_rels[vname] = ub_rel
+            elif (
                 cur.kind == "upper_bound"
                 and cur.poly is not None
                 and ub_rel.poly is not None
@@ -3169,6 +3187,8 @@ class _FnBodyWalker:
 
     def _walk_stmt(self, stmt: Stmt) -> Tuple[_SymTrace, bool]:
         if isinstance(stmt, LetStmt):
+            if id(stmt) in self.v.elided_let_ids:
+                return _SymTrace.empty(), False
             if stmt.init is None or isinstance(stmt.init, UninitExpr):
                 if isinstance(stmt.bind, IdentBind):
                     for a in stmt.attrs:
@@ -4628,10 +4648,13 @@ class _FnBodyWalker:
 
 
 def verify_aara_bounds(
-    prog: Program, tc: TypeCheckResult, qr: QttRegionReport
+    prog: Program,
+    tc: TypeCheckResult,
+    qr: QttRegionReport,
+    elided_let_ids: Optional[Set[int]] = None,
 ) -> AaraCertificateReport:
     """Pass 4 entrypoint: verify static AARA `{1, n, H, B, C(n,k)}` stack/region bounds."""
-    verifier = _AaraVerifier(prog, tc, qr)
+    verifier = _AaraVerifier(prog, tc, qr, elided_let_ids=elided_let_ids)
     return verifier.verify_all()
 
 

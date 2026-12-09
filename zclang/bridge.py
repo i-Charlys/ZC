@@ -33,9 +33,16 @@ from zclang.ast import (
     StructDef,
     TypeExpr,
 )
+from zclang.aara_verifier import verify_aara_bounds
 from zclang.cimport import CImportResult, parse_c_header
 from zclang.comptime import expand_imports_cimports_and_comptime, resolve_target_info
-from zclang.contract_verifier import verify_contracts
+from zclang.contract_verifier import (
+    TIER_PROVED,
+    TIER_RUNTIME,
+    format_expr_short,
+    verify_contracts,
+)
+from zclang.mem_budget import layout_bitpacked_struct
 from zclang.errors import (
     EXIT_AARA,
     EXIT_CLI_IO,
@@ -293,6 +300,13 @@ class BridgeFn:
     c_out_param_type: Optional[BridgeType] = None
     has_farkas_proof: bool = False
     raw_c_params: Tuple[BridgeParam, ...] = ()
+    requires_clauses: Tuple[str, ...] = ()
+    ensures_clauses: Tuple[str, ...] = ()
+    proved_contracts: int = 0
+    runtime_checked_contracts: int = 0
+    aara_hwm_bytes: Optional[int] = None
+    aara_hwm_desc: str = ""
+    aara_status: str = ""
 
 
 @dataclass(frozen=True)
@@ -734,9 +748,10 @@ def parse_zc_bridge(
     )
     prog = monomorphize_program(prog)
     tc = check_program(prog)
-    # Run QTT / exclusivity and contract verifier for Farkas proof status
-    _qr = analyze_qtt_regions(prog, tc)
-    _contracts = verify_contracts(prog, tc, strict=False)
+    # Run QTT / exclusivity, Wall 4 contract verifier, and AARA stack-bound verifier
+    qr = analyze_qtt_regions(prog, tc)
+    contracts = verify_contracts(prog, tc, strict=False)
+    aara = verify_aara_bounds(prog, tc, qr)
 
     # Collect public functions (skip uninstantiated generic templates & `main`)
     pub_fns: List[FnTypeInfo] = []
@@ -831,6 +846,16 @@ def parse_zc_bridge(
     flags_map = {f.name: f for f in b_flags}
 
     # Build structs with exact integer layout & padding analysis
+    _c_int_to_zc_prim: Dict[str, str] = {
+        "uint8_t": "u8",
+        "uint16_t": "u16",
+        "uint32_t": "u32",
+        "uint64_t": "u64",
+        "int8_t": "i8",
+        "int16_t": "i16",
+        "int32_t": "i32",
+        "int64_t": "i64",
+    }
     b_structs: List[BridgeStruct] = []
     struct_map: Dict[str, BridgeStruct] = {}
     for sname in needed_structs:
@@ -848,11 +873,41 @@ def parse_zc_bridge(
         emitted_order = [f.name for f in sinfo.emitted_fields] if sinfo.emitted_fields else [f.name for f in sinfo.fields]
         decl_order = [f.name for f in sinfo.fields]
         reordered = emitted_order != decl_order
+        total_bits = sinfo.total_bits
 
         if sinfo.layout == "packed":
-            csz: Optional[int] = max(1, (sinfo.total_bits + 7) // 8)
-            cal: Optional[int] = 1
-            pad = 0
+            bp_layout = None
+            if sinfo.fields:
+                try:
+                    bp_layout = layout_bitpacked_struct(
+                        sinfo.name,
+                        [(f.name, f.ty.pretty()) for f in sinfo.fields],
+                    )
+                except ValueError:
+                    bp_layout = None
+            if bp_layout is not None:
+                csz: Optional[int] = bp_layout.total_bytes
+                cal: Optional[int] = 1
+                pad = 0
+                total_bits = bp_layout.total_bits
+                bfields = tuple(
+                    BridgeField(
+                        name=f.name,
+                        ty=(
+                            BridgePrim(f.ty.name)
+                            if (isinstance(f.ty, PrimTy) and f.ty.name in _PRIM_LAYOUT)
+                            else BridgePrim(_c_int_to_zc_prim.get(rf.c_type, "u8"))
+                        ),
+                        span=f.ast_node.span,
+                        bit_offset=rf.bit_offset,
+                        bit_width=rf.bit_width,
+                    )
+                    for f, rf in zip(sinfo.fields, bp_layout.fields)
+                )
+            else:
+                csz = max(1, (sinfo.total_bits + 7) // 8)
+                cal = 1
+                pad = 0
         else:
             csz, cal, pad = compute_struct_layout_and_padding(bfields, struct_map, enum_map, flags_map)
             bfields = _attach_field_offsets(bfields, struct_map, enum_map, flags_map)
@@ -868,11 +923,16 @@ def parse_zc_bridge(
             c_align=cal,
             padding_bytes=pad,
             fields_reordered=reordered,
-            total_bits=sinfo.total_bits,
+            total_bits=total_bits,
             source_lang="zc",
         )
         b_structs.append(bs)
         struct_map[bs.name] = bs
+
+    # Index Wall 4 contract records per function
+    contract_records_by_fn: Dict[str, List[Any]] = {}
+    for rec in contracts.records:
+        contract_records_by_fn.setdefault(rec.fn_name, []).append(rec)
 
     # Build functions
     b_fns: List[BridgeFn] = []
@@ -893,6 +953,22 @@ def parse_zc_bridge(
         ret_bt = _zc_type_to_bridge(finfo.return_type, tc)
         if finfo.return_type in (UNIT_TY, VOID_TY):
             ret_bt = BridgePrim("unit")
+
+        fn_recs = contract_records_by_fn.get(finfo.name, ())
+        proved_cnt = sum(1 for r in fn_recs if r.status == TIER_PROVED)
+        runtime_cnt = sum(1 for r in fn_recs if r.status == TIER_RUNTIME)
+        req_clauses = tuple(format_expr_short(e) for e in finfo.ast_node.requires)
+        ens_clauses = tuple(format_expr_short(e) for e in finfo.ast_node.ensures)
+        aara_cert = aara.functions.get(finfo.name)
+        if aara_cert is not None:
+            aara_hwm_bytes: Optional[int] = aara_cert.hwm_bytes_const
+            aara_hwm_desc = aara_cert.hwm_expr_desc or str(aara_cert.hwm_bytes_const)
+            aara_status = aara_cert.lp_status
+        else:
+            aara_hwm_bytes = None
+            aara_hwm_desc = ""
+            aara_status = ""
+
         b_fns.append(
             BridgeFn(
                 name=finfo.name,
@@ -901,7 +977,14 @@ def parse_zc_bridge(
                 span=finfo.ast_node.span,
                 source_lang="zc",
                 is_extern_c=(finfo.extern_abi == "C"),
-                has_farkas_proof=True,
+                has_farkas_proof=(runtime_cnt == 0),
+                requires_clauses=req_clauses,
+                ensures_clauses=ens_clauses,
+                proved_contracts=proved_cnt,
+                runtime_checked_contracts=runtime_cnt,
+                aara_hwm_bytes=aara_hwm_bytes,
+                aara_hwm_desc=aara_hwm_desc,
+                aara_status=aara_status,
             )
         )
 
@@ -2060,13 +2143,20 @@ def parse_bridge_input(
 class BridgeFnCert:
     name: str
     source_lang: str
-    status: str  # "PROVED_ZC_FARKAS" | "CHECKED_C_RESTRICT" | "CHECKED_RUST_SAFE" | "UNCHECKED_C_OVERRIDE" | "REJECTED"
+    status: str  # "PROVED_ZC_FARKAS" | "RUNTIME_GUARDED_ZC" | "CHECKED_C_RESTRICT" | "CHECKED_RUST_SAFE" | "UNCHECKED_C_OVERRIDE" | "REJECTED"
     checks: Tuple[str, ...]
     errors: Tuple[str, ...]
     abi_types: Tuple[str, ...]
+    requires_clauses: Tuple[str, ...] = ()
+    ensures_clauses: Tuple[str, ...] = ()
+    proved_contracts: int = 0
+    runtime_checked_contracts: int = 0
+    aara_hwm_bytes: Optional[int] = None
+    aara_hwm_desc: str = ""
+    aara_status: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "name": self.name,
             "source_lang": self.source_lang,
             "status": self.status,
@@ -2074,6 +2164,22 @@ class BridgeFnCert:
             "errors": list(self.errors),
             "abi_types": list(self.abi_types),
         }
+        if (
+            self.source_lang == "zc"
+            or self.requires_clauses
+            or self.ensures_clauses
+            or self.proved_contracts
+            or self.runtime_checked_contracts
+        ):
+            d["requires"] = list(self.requires_clauses)
+            d["ensures"] = list(self.ensures_clauses)
+            d["proved_contracts"] = self.proved_contracts
+            d["runtime_checked_contracts"] = self.runtime_checked_contracts
+        if self.aara_hwm_bytes is not None or self.aara_status:
+            d["aara_hwm_bytes"] = self.aara_hwm_bytes
+            d["aara_hwm_desc"] = self.aara_hwm_desc
+            d["aara_status"] = self.aara_status
+        return d
 
 
 @dataclass(frozen=True)
@@ -2098,17 +2204,18 @@ class BridgeAuditReport:
         rejected = sum(1 for f in self.functions if f.status == "REJECTED")
         types_info: List[Dict[str, Any]] = []
         for s in self.module.structs:
-            types_info.append(
-                {
-                    "name": s.name,
-                    "kind": "struct",
-                    "layout": s.layout,
-                    "is_linear": s.is_linear,
-                    "c_size": s.c_size,
-                    "c_align": s.c_align,
-                    "padding_bytes": s.padding_bytes,
-                }
-            )
+            st_entry: Dict[str, Any] = {
+                "name": s.name,
+                "kind": "struct",
+                "layout": s.layout,
+                "is_linear": s.is_linear,
+                "c_size": s.c_size,
+                "c_align": s.c_align,
+                "padding_bytes": s.padding_bytes,
+            }
+            if s.layout == "packed":
+                st_entry["total_bits"] = s.total_bits
+            types_info.append(st_entry)
         for e in self.module.enums:
             types_info.append(
                 {
@@ -2534,8 +2641,14 @@ def verify_bridge_boundary(
         if err_codes:
             status = "REJECTED"
         elif fn.source_lang == "zc":
-            status = "PROVED_ZC_FARKAS"
-            checks.extend(["zc_exclusivity_E2012", "zc_c_abi_layout", "zc_farkas_contracts"])
+            if fn.has_farkas_proof and fn.runtime_checked_contracts == 0:
+                status = "PROVED_ZC_FARKAS"
+                checks.extend(["zc_exclusivity_E2012", "zc_c_abi_layout", "zc_farkas_contracts"])
+            else:
+                status = "RUNTIME_GUARDED_ZC"
+                checks.extend(["zc_exclusivity_E2012", "zc_c_abi_layout", "zc_runtime_contract_guards"])
+            if fn.aara_status:
+                checks.append(f"zc_aara_{fn.aara_status.lower()}")
         elif fn.source_lang == "c":
             if overrode_c:
                 status = "UNCHECKED_C_OVERRIDE"
@@ -2554,6 +2667,13 @@ def verify_bridge_boundary(
                 checks=tuple(checks),
                 errors=tuple(sorted(set(err_codes))),
                 abi_types=tuple(dict.fromkeys(seen_abi)),
+                requires_clauses=fn.requires_clauses,
+                ensures_clauses=fn.ensures_clauses,
+                proved_contracts=fn.proved_contracts,
+                runtime_checked_contracts=fn.runtime_checked_contracts,
+                aara_hwm_bytes=fn.aara_hwm_bytes,
+                aara_hwm_desc=fn.aara_hwm_desc,
+                aara_status=fn.aara_status,
             )
         )
 
@@ -3422,6 +3542,32 @@ def emit_rust_bindings(mod: BridgeModule, *, mode: str = "inproc") -> str:
     for fn in mod.fns:
         r_params = ", ".join(f"{_safe_rust_ident(p.name)}: {_rust_type_str(p.ty)}" for p in fn.params)
         ret_str = "" if (isinstance(fn.return_type, BridgePrim) and fn.return_type.name in ("unit", "void")) else f" -> {_rust_type_str(fn.return_type)}"
+        if (
+            fn.source_lang == "zc"
+            or fn.aara_hwm_bytes is not None
+            or fn.aara_hwm_desc
+            or fn.requires_clauses
+            or fn.ensures_clauses
+        ):
+            cert_status = (
+                "PROVED_ZC_FARKAS"
+                if (fn.has_farkas_proof and fn.runtime_checked_contracts == 0)
+                else "RUNTIME_GUARDED_ZC"
+            )
+            lines.append(
+                f"/// ZC contract status: {cert_status} "
+                f"(proved={fn.proved_contracts}, runtime_checked={fn.runtime_checked_contracts})"
+            )
+            if fn.aara_hwm_bytes is not None or fn.aara_hwm_desc:
+                hwm_str = fn.aara_hwm_desc if fn.aara_hwm_desc else str(fn.aara_hwm_bytes)
+                status_s = f" [{fn.aara_status}]" if fn.aara_status else ""
+                lines.append(
+                    f"/// Stack HWM (AARA): <= {hwm_str} B (const={fn.aara_hwm_bytes} B){status_s}"
+                )
+            for req in fn.requires_clauses:
+                lines.append(f"/// requires: {req}")
+            for ens in fn.ensures_clauses:
+                lines.append(f"/// ensures: {ens}")
         lines.append("#[inline]")
         lines.append(f"pub fn {fn.name}({r_params}){ret_str} {{")
 
@@ -3698,6 +3844,32 @@ def emit_c_bridge_header(
             else:
                 c_params.append(f"{_c_type_str(p.ty)} {pn}")
         p_str = ", ".join(c_params) if c_params else "void"
+        if (
+            fn.source_lang == "zc"
+            or fn.aara_hwm_bytes is not None
+            or fn.aara_hwm_desc
+            or fn.requires_clauses
+            or fn.ensures_clauses
+        ):
+            cert_status = (
+                "PROVED_ZC_FARKAS"
+                if (fn.has_farkas_proof and fn.runtime_checked_contracts == 0)
+                else "RUNTIME_GUARDED_ZC"
+            )
+            lines.append(
+                f"/* ZC contract status: {cert_status} "
+                f"(proved={fn.proved_contracts}, runtime_checked={fn.runtime_checked_contracts}) */"
+            )
+            if fn.aara_hwm_bytes is not None or fn.aara_hwm_desc:
+                hwm_str = (fn.aara_hwm_desc if fn.aara_hwm_desc else str(fn.aara_hwm_bytes)).replace("*/", "* /")
+                status_s = f" [{fn.aara_status}]" if fn.aara_status else ""
+                lines.append(
+                    f"/* Stack HWM (AARA): <= {hwm_str} B (const={fn.aara_hwm_bytes} B){status_s} */"
+                )
+            for req in fn.requires_clauses:
+                lines.append(f"/* requires: {req.replace('*/', '* /')} */")
+            for ens in fn.ensures_clauses:
+                lines.append(f"/* ensures: {ens.replace('*/', '* /')} */")
         lines.append(f"ZC_BRIDGE_EXPORT {ret_c} {fn.name}({p_str});")
     if mod.fns:
         lines.append("")

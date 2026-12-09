@@ -15,9 +15,38 @@ from dataclasses import dataclass
 from fractions import Fraction
 import math
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from zclang.errors import Diagnostic
+from zclang.aara_verifier import AaraCertificateReport
+from zclang.ast import (
+    Block,
+    Expr,
+    FnDef,
+    ForStmt,
+    IdentBind,
+    IfExpr,
+    ImplBlock,
+    LetStmt,
+    MatchExpr,
+    ParForStmt,
+    Program,
+    RawBlockExpr,
+    RegionExpr,
+    Stmt,
+    WhileStmt,
+)
+from zclang.errors import EXIT_AARA, Diagnostic, SourceSpan, ZcError
+from zclang.loop_fusion import LoopFusionReport
+from zclang.phase_scheduler import PhaseScheduleReport
+from zclang.storage_coloring import StorageClass, StorageColorReport
+from zclang.typesys import (
+    EnumTy,
+    FixedArrayTy,
+    StructTy,
+    TupleTy,
+    TypeCheckResult,
+    c_size_estimate,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1582,6 +1611,324 @@ def run_mem_plan_spec(
     return payload, all_diags
 
 
+# ---------------------------------------------------------------------------
+# 7. Real `.zc` Program Static RAM Budget & Phase Overlay Analysis
+# ---------------------------------------------------------------------------
+
+
+def extract_program_ram_budgets(prog: Program) -> List[Tuple[str, int, SourceSpan]]:
+    """Extract all `#[ram_budget(N)]` / `#[ram_budget(bytes = N)]` attributes from `prog`."""
+    found: List[Tuple[str, int, SourceSpan]] = []
+
+    def _scan_attrs(label: str, attrs: Sequence[Any]) -> None:
+        for attr in attrs:
+            if attr.name != "ram_budget":
+                continue
+            if not attr.args:
+                raise ZcError.single(
+                    code="E1007",
+                    message=f"#[ram_budget(...)] on `{label}` requires an integer byte budget",
+                    span=attr.span,
+                )
+            matched_val: Optional[int] = None
+            matched_span: SourceSpan = attr.span
+            for arg in attr.args:
+                if arg.key in (None, "bytes", "max_bytes"):
+                    if isinstance(arg.value, bool) or not isinstance(arg.value, int):
+                        raise ZcError.single(
+                            code="E1007",
+                            message=f"#[ram_budget(...)] on `{label}` requires a non-negative integer byte limit",
+                            span=arg.span,
+                        )
+                    if arg.value < 0:
+                        raise ZcError.single(
+                            code="E1007",
+                            message=f"#[ram_budget({arg.value})] on `{label}` cannot be negative",
+                            span=arg.span,
+                        )
+                    matched_val = arg.value
+                    matched_span = arg.span
+                else:
+                    raise ZcError.single(
+                        code="E1007",
+                        message=f"unknown #[ram_budget(...)] argument key `{arg.key}` on `{label}`",
+                        span=arg.span,
+                    )
+            if matched_val is None:
+                raise ZcError.single(
+                    code="E1007",
+                    message=f"#[ram_budget(...)] on `{label}` missing integer byte budget",
+                    span=attr.span,
+                )
+            found.append((label, matched_val, matched_span))
+
+    for item in prog.items:
+        item_name = str(getattr(item, "name", type(item).__name__))
+        _scan_attrs(item_name, getattr(item, "attrs", ()))
+        if isinstance(item, ImplBlock):
+            for meth in item.methods:
+                _scan_attrs(f"{item.target_name}.{meth.name}", meth.attrs)
+    return found
+
+
+def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, Set[str]]:
+    """Collect local variable names bound to `FixedArrayTy` per function."""
+    result: Dict[str, Set[str]] = {}
+
+    def _walk_expr(fn_name: str, expr: Optional[Expr]) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, Block):
+            for st in expr.stmts:
+                _walk_stmt(fn_name, st)
+            _walk_expr(fn_name, expr.tail_expr)
+        elif isinstance(expr, (RegionExpr, RawBlockExpr)):
+            _walk_expr(fn_name, expr.body)
+        elif isinstance(expr, IfExpr):
+            _walk_expr(fn_name, expr.then_block)
+            if expr.else_branch is not None:
+                _walk_expr(fn_name, expr.else_branch)
+        elif isinstance(expr, MatchExpr):
+            for arm in expr.arms:
+                _walk_expr(fn_name, arm.body)
+
+    def _walk_stmt(fn_name: str, stmt: Stmt) -> None:
+        if isinstance(stmt, LetStmt):
+            if isinstance(stmt.bind, IdentBind):
+                bty = tc.bind_types.get(id(stmt.bind))
+                if isinstance(bty, FixedArrayTy):
+                    result.setdefault(fn_name, set()).add(stmt.bind.name)
+            if stmt.init is not None:
+                _walk_expr(fn_name, stmt.init)
+        elif isinstance(stmt, (ForStmt, ParForStmt, WhileStmt)):
+            _walk_expr(fn_name, stmt.body)
+
+    for item in prog.items:
+        if isinstance(item, FnDef):
+            _walk_expr(item.name, item.body)
+        elif isinstance(item, ImplBlock):
+            for meth in item.methods:
+                _walk_expr(meth.name, meth.body)
+    return result
+
+
+def analyze_program_mem_budget(
+    prog: Program,
+    tc: TypeCheckResult,
+    sc: StorageColorReport,
+    aara: AaraCertificateReport,
+    phase_rep: Optional[PhaseScheduleReport] = None,
+    fusion_rep: Optional[LoopFusionReport] = None,
+    ram_budget_override: Optional[int] = None,
+    *,
+    enforce: bool = True,
+) -> RamBudgetReport:
+    """Convert real `.zc` program state into `BufferSpec`s, run phase overlay + RAM budget verification.
+
+    Enforces `#[ram_budget(...)]` attributes and/or `ram_budget_override` (`--ram-budget`), raising
+    `ZcError` (`E5601`, `EXIT_AARA`) when `enforce=True` and any byte limit is exceeded.
+    """
+    attr_budgets = extract_program_ram_budgets(prog)
+    eff_budget: Optional[int] = None
+    budget_span: Optional[SourceSpan] = None
+    if ram_budget_override is not None:
+        if ram_budget_override < 0:
+            raise ValueError(f"ram_budget_override must be >= 0, got {ram_budget_override}")
+        eff_budget = ram_budget_override
+    elif attr_budgets:
+        tightest = min(attr_budgets, key=lambda entry: entry[1])
+        eff_budget = tightest[1]
+        budget_span = tightest[2]
+
+    # 1. Static global aggregate constants (`tc.consts`)
+    static_globals_bytes = 0
+    for cname in sorted(tc.consts.keys()):
+        cinfo = tc.consts[cname]
+        if isinstance(cinfo.ty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
+            static_globals_bytes += max(0, c_size_estimate(cinfo.ty, tc.enums, tc.structs))
+
+    # 2. Phase-scheduled table column lifetimes from `phase_rep`
+    col_waves: Dict[Tuple[str, str, str], Set[int]] = {}
+    max_wave = -1
+    if phase_rep is not None and phase_rep.schedules:
+        for sched in phase_rep.schedules:
+            for wave in sched.waves:
+                if wave.wave_index > max_wave:
+                    max_wave = wave.wave_index
+                for pname in wave.phases:
+                    pinfo = tc.phases.get(pname)
+                    if pinfo is None:
+                        continue
+                    for col_key in pinfo.reads:
+                        col_waves.setdefault(col_key, set()).add(wave.wave_index)
+                    for col_key in pinfo.writes:
+                        col_waves.setdefault(col_key, set()).add(wave.wave_index)
+                    for tname, src_st, dst_st in pinfo.transitions:
+                        tinfo = tc.tables.get(tname)
+                        if tinfo is not None:
+                            for st_name in (src_st, dst_st):
+                                st_info = tinfo.state_map.get(st_name)
+                                if st_info is not None:
+                                    for col in st_info.columns:
+                                        col_waves.setdefault(
+                                            (tname, st_name, col.name), set()
+                                        ).add(wave.wave_index)
+    has_phase_waves = max_wave >= 0
+
+    buffers: List[BufferSpec] = []
+    for tname in sorted(tc.tables.keys()):
+        tinfo = tc.tables[tname]
+        for st in tinfo.states:
+            for col in st.columns:
+                col_elem_sz = max(1, c_size_estimate(col.ty, tc.enums, tc.structs))
+                col_size = tinfo.capacity * col_elem_sz
+                col_align = (
+                    64
+                    if col_size >= 64
+                    else (32 if col_size >= 32 else (16 if col_size >= 16 else 8))
+                )
+                waves = col_waves.get((tname, st.name, col.name))
+                if waves:
+                    b_p = min(waves)
+                    d_p = max(waves)
+                    pinned = False
+                else:
+                    b_p = 0
+                    d_p = 0
+                    pinned = True
+                buffers.append(
+                    BufferSpec(
+                        name=f"table.{tname}.{st.name}.{col.name}",
+                        size_bytes=col_size,
+                        align=col_align,
+                        birth_phase=b_p,
+                        death_phase=d_p,
+                        pinned_global=pinned,
+                    )
+                )
+
+    # 3. Non-elided static buffers from `sc` (excluding fused/contracted temps)
+    elided_fn_vars: Set[Tuple[str, str]] = set()
+    if fusion_rep is not None:
+        for grp in fusion_rep.groups:
+            for ct in grp.contracted_temps:
+                elided_fn_vars.add((grp.fn_name, ct.var_name))
+
+    fixed_arr_vars = _collect_fixed_array_vars(prog, tc)
+    _CONTAINER_CLASSES = (
+        StorageClass.LIFO,
+        StorageClass.BIPOLAR,
+        StorageClass.BIPOLAR_LANE,
+        StorageClass.RING,
+        StorageClass.PACKED_COMPACT,
+        StorageClass.VM_LANE,
+        StorageClass.CHANNEL,
+    )
+    fn_aara_bufs: Dict[str, List[BufferSpec]] = {}
+
+    for fn_name in sorted(sc.functions.keys()):
+        fn_sc = sc.functions[fn_name]
+        fn_fixed = fixed_arr_vars.get(fn_name, set())
+        for var_key in sorted(fn_sc.decisions.keys()):
+            dec = fn_sc.decisions[var_key]
+            if (fn_name, dec.name) in elided_fn_vars:
+                continue
+            buf_size = 0
+            is_aara_counted = False
+            if (
+                dec.static_cap is not None
+                and dec.static_cap > 0
+                and dec.storage_class in _CONTAINER_CLASSES
+            ):
+                buf_size = dec.static_cap * max(1, dec.elem_c_size)
+                is_aara_counted = True
+            elif (
+                dec.storage_class == StorageClass.SCALAR
+                and dec.name in fn_fixed
+                and dec.elem_c_size > 0
+            ):
+                buf_size = dec.elem_c_size
+                is_aara_counted = False
+            if buf_size <= 0:
+                continue
+            buf_align = 32 if buf_size >= 32 else (16 if buf_size >= 16 else 8)
+            if has_phase_waves:
+                b_p = 0
+                d_p = max_wave
+            else:
+                b_p = max(0, dec.birth)
+                d_p = max(b_p, dec.death - 1)
+            bspec = BufferSpec(
+                name=f"fn.{fn_name}.{var_key}",
+                size_bytes=buf_size,
+                align=buf_align,
+                birth_phase=b_p,
+                death_phase=d_p,
+                pinned_global=False,
+            )
+            buffers.append(bspec)
+            if is_aara_counted:
+                fn_aara_bufs.setdefault(fn_name, []).append(bspec)
+
+    overlay_plan = plan_phase_overlays(buffers)
+
+    # 4. Worst-case call-stack HWM from `aara` (avoiding double-count of overlaid static VarArrays)
+    worst_call_stack_bytes = 0
+    for fn_name, cert in aara.functions.items():
+        hwm = max(0, cert.hwm_bytes_const)
+        fn_bufs = fn_aara_bufs.get(fn_name)
+        if fn_bufs:
+            fn_ov = plan_phase_overlays(fn_bufs).overlay_bytes
+            hwm = max(0, hwm - fn_ov)
+        if hwm > worst_call_stack_bytes:
+            worst_call_stack_bytes = hwm
+
+    total_actual = (
+        static_globals_bytes
+        + overlay_plan.pinned_bytes
+        + overlay_plan.overlay_bytes
+        + worst_call_stack_bytes
+    )
+    report_budget = eff_budget if eff_budget is not None else total_actual
+    report = verify_ram_budget(
+        overlay_plan,
+        static_globals_bytes=static_globals_bytes,
+        worst_call_stack_bytes=worst_call_stack_bytes,
+        budget_bytes=report_budget,
+    )
+
+    if not report.is_ok and budget_span is not None:
+        spanned_diags = tuple(
+            Diagnostic(
+                code=d.code,
+                severity=d.severity,
+                message=d.message,
+                span=budget_span,
+                hint=d.hint,
+                kind=d.kind,
+                facts=d.facts,
+            )
+            for d in report.diagnostics
+        )
+        report = RamBudgetReport(
+            static_globals_bytes=report.static_globals_bytes,
+            pinned_globals_bytes=report.pinned_globals_bytes,
+            overlay_bytes=report.overlay_bytes,
+            worst_call_stack_bytes=report.worst_call_stack_bytes,
+            total_bytes=report.total_bytes,
+            budget_bytes=report.budget_bytes,
+            headroom_bytes=report.headroom_bytes,
+            overflow_bytes=report.overflow_bytes,
+            overlay_plan=report.overlay_plan,
+            diagnostics=spanned_diags,
+        )
+
+    if enforce and eff_budget is not None and not report.is_ok:
+        raise ZcError(diagnostics=list(report.diagnostics), exit_code=EXIT_AARA)
+
+    return report
+
+
 __all__ = [
     "BufferSpec",
     "BufferPlacement",
@@ -1591,6 +1938,8 @@ __all__ = [
     "verify_overlay_disjoint",
     "RamBudgetReport",
     "verify_ram_budget",
+    "extract_program_ram_budgets",
+    "analyze_program_mem_budget",
     "RematNode",
     "RematDecision",
     "RematPlan",

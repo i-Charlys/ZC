@@ -17,6 +17,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "zcvid_gf256_simd.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -90,13 +92,7 @@ static inline uint8_t zcrudp_gf256_mul(uint8_t a, uint8_t b) {
 }
 
 static inline uint8_t zcrudp_gf256_inv(uint8_t a) {
-  uint8_t acc = 1U;
-  uint8_t p = a;
-  for (unsigned bit = 1U; bit < 8U; ++bit) {
-    p = zcrudp_gf256_mul(p, p);
-    acc = zcrudp_gf256_mul(acc, p);
-  }
-  return (a <= 1U) ? a : acc;
+  return ZC_GF256_INV_0X1D[a];
 }
 
 /**
@@ -110,6 +106,25 @@ static inline uint8_t zcrudp_cauchy_coeff(uint16_t repair_seq, uint16_t src_seq)
   uint8_t x = (uint8_t)(repair_seq & 0x7FU);
   uint8_t y = (uint8_t)(0x80U | (src_seq & 0x7FU));
   return zcrudp_gf256_inv((uint8_t)(x ^ y));
+}
+
+/**
+ * Vectorized Cauchy GF(2^8) parity multiply-accumulate over polynomial 0x1D:
+ *   dst[i] ^= gf256_mul(src[i], zcrudp_cauchy_coeff(repair_seq, src_seq), 0x1D)
+ * Uses AVX2 / ARM64 NEON 4-bit nibble-LUT SIMD via `zcvid_gf256_simd.h`.
+ */
+static inline int zcrudp_cauchy_muladd_buf(uint8_t *dst, const uint8_t *src,
+                                           size_t len, uint16_t repair_seq,
+                                           uint16_t src_seq) {
+  if (len == 0U) {
+    return 0;
+  }
+  if (!dst || !src) {
+    return -1;
+  }
+  uint8_t coeff = zcrudp_cauchy_coeff(repair_seq, src_seq);
+  zc_gf256_muladd_buf(dst, src, len, coeff, ZC_GF256_POLY_0X1D);
+  return 0;
 }
 
 /* =========================================================================

@@ -94,10 +94,25 @@ from zclang.ast import (
 )
 from zclang.codegen_c11 import emit_c11
 from zclang.comptime import expand_imports_cimports_and_comptime, resolve_target_info
+from zclang.contract_verifier import (
+    ContractVerificationReport,
+    TIER_PROVED,
+    verify_contracts,
+)
+from zclang.dbsp_compiler import DbspPlanReport, analyze_dbsp_views
+from zclang.diag_explain import get_explanation
 from zclang.errors import Diagnostic, SourceSpan, ZcError
 from zclang.formatter import format_source
+from zclang.loop_fusion import LoopFusionReport, analyze_loop_fusion
 from zclang.monomorphize import monomorphize_program
+from zclang.neurosym import (
+    HoleInspectionReport,
+    InspectedHole,
+    inspect_holes,
+    synthesize_hole,
+)
 from zclang.parser import parse_source
+from zclang.phase_scheduler import PhaseScheduleReport, analyze_phase_schedules
 from zclang.qtt_regions import IntervalInfo, QttRegionReport, analyze_qtt_regions
 from zclang.storage_coloring import (
     StorageClass,
@@ -302,8 +317,14 @@ def _diag_to_lsp(diag: Diagnostic, doc_filename: str, lines: Sequence[str]) -> D
     severity = sev_map.get(diag.severity, 1)
 
     msg = diag.message
-    if diag.hint:
-        msg = f"{msg}\nhint: {diag.hint}"
+    hint = diag.hint
+    if (not hint or len(hint.strip()) < 16) and diag.code:
+        expl = get_explanation(diag.code)
+        if expl is not None:
+            expl_hint = f"{expl.cause} Fix: {expl.fix}"
+            hint = f"{hint} — {expl_hint}" if hint else expl_hint
+    if hint:
+        msg = f"{msg}\nhint: {hint}"
 
     if diag.span is not None and _same_file(diag.span.file, doc_filename):
         rng = _span_to_lsp_range(diag.span, lines)
@@ -434,6 +455,11 @@ class DocumentAnalysis:
     qr: Optional[QttRegionReport] = None
     sc: Optional[StorageColorReport] = None
     aara: Optional[AaraCertificateReport] = None
+    contract_rep: Optional[ContractVerificationReport] = None
+    fusion_rep: Optional[LoopFusionReport] = None
+    phase_rep: Optional[PhaseScheduleReport] = None
+    dbsp_rep: Optional[DbspPlanReport] = None
+    hole_report: Optional[HoleInspectionReport] = None
     c_code: Optional[str] = None
     farkas_certs: List[Dict[str, Any]] = field(default_factory=list)
     bce_checks_by_fn: Dict[str, int] = field(default_factory=dict)
@@ -524,6 +550,11 @@ def analyze_document(uri: str, text: str) -> DocumentAnalysis:
         res.diagnostics.extend(tc.warnings)
     except ZcError as exc:
         res.diagnostics.extend(exc.diagnostics)
+        if any(d.code == "E2090" for d in exc.diagnostics):
+            try:
+                res.hole_report = inspect_holes(text, filename=filename)
+            except Exception:
+                pass
         return res
     except Exception as exc:
         res.diagnostics.append(
@@ -544,6 +575,34 @@ def analyze_document(uri: str, text: str) -> DocumentAnalysis:
             Diagnostic(code="E3999", severity="error", message=f"QTT/region error: {exc}")
         )
         return res
+
+    # 5b. Wall 4 Static Farkas Contract Verification (live E5201-E5204 diagnostics)
+    try:
+        contract_rep = verify_contracts(mono_prog, tc, strict=False)
+        res.contract_rep = contract_rep
+        res.diagnostics.extend(contract_rep.warnings)
+    except ZcError as exc:
+        res.diagnostics.extend(exc.diagnostics)
+    except Exception:
+        pass
+
+    # 5c. Wall 1A Inter-Loop Fusion & Dead-Temp Contraction
+    try:
+        res.fusion_rep = analyze_loop_fusion(mono_prog, tc, qr)
+    except Exception:
+        pass
+
+    # 5d. ZC 2.0 Effect Phase Schedules & DBSP Incremental Views (when present)
+    if tc.phases or tc.run_phases_calls:
+        try:
+            res.phase_rep = analyze_phase_schedules(mono_prog, tc)
+        except Exception:
+            pass
+    if tc.incremental_views:
+        try:
+            res.dbsp_rep = analyze_dbsp_views(mono_prog, tc)
+        except Exception:
+            pass
 
     # 6. Storage Coloring
     try:
@@ -584,6 +643,10 @@ def analyze_document(uri: str, text: str) -> DocumentAnalysis:
             aara,
             lib_mode=lib_mode,
             cert_sink=farkas_certs,
+            fusion_report=res.fusion_rep,
+            contract_report=res.contract_rep,
+            phase_report=res.phase_rep,
+            dbsp_report=res.dbsp_rep,
         )
         res.c_code = c_code
         res.farkas_certs = farkas_certs
@@ -1480,8 +1543,245 @@ def compute_inlay_hints(
             if isinstance(item, FnDef):
                 _visit_par_expr(item.body)
 
+    # 4. Wall 4 Contract status per function (`/* Contracts: K/N Farkas */`)
+    if analysis.mono_prog is not None:
+        contract_recs_by_fn: Dict[str, List[Any]] = {}
+        if analysis.contract_rep is not None:
+            for rec in analysis.contract_rep.records:
+                contract_recs_by_fn.setdefault(rec.fn_name, []).append(rec)
+
+        seen_contract_lines: Set[int] = set()
+        for item in analysis.mono_prog.items:
+            if not isinstance(item, FnDef):
+                continue
+            if not (item.requires or item.ensures):
+                continue
+            if not _same_file(item.span.file, analysis.filename):
+                continue
+            ln0 = max(0, item.span.start_line - 1)
+            if ln0 in seen_contract_lines or not _in_range(ln0):
+                continue
+            seen_contract_lines.add(ln0)
+            fn_recs = contract_recs_by_fn.get(item.name, ())
+            if fn_recs:
+                k = sum(1 for r in fn_recs if r.status == TIER_PROVED)
+                n = len(fn_recs)
+            elif analysis.contract_rep is not None:
+                n = len(item.requires) + len(item.ensures)
+                k = n
+            else:
+                n = max(1, len(item.ensures) if item.ensures else len(item.requires))
+                fn_errs = sum(
+                    1
+                    for d in analysis.diagnostics
+                    if d.code in ("E5201", "E5202", "E5203", "E5204")
+                    and d.span is not None
+                    and _same_file(d.span.file, analysis.filename)
+                    and item.span.start_line <= d.span.start_line <= item.span.end_line
+                )
+                k = max(0, n - fn_errs)
+            hints.append(
+                {
+                    "position": {"line": ln0, "character": _line_end_char(ln0)},
+                    "label": f" /* Contracts: {k}/{n} Farkas */",
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "tooltip": f"Wall 4 static Farkas contract verification for `{item.name}`: {k}/{n} proved",
+                }
+            )
+
+    # 5. Wall 1A Fused loop groups (`/* FUSED: K loops, T temp(s) elided */`)
+    if analysis.fusion_rep is not None and analysis.fusion_rep.groups:
+        seen_fusion_lines: Set[int] = set()
+        for grp in analysis.fusion_rep.groups:
+            anchor = grp.loop_stmts[0] if grp.loop_stmts else grp.trailing_reduce_stmt
+            if anchor is None or not _same_file(anchor.span.file, analysis.filename):
+                continue
+            ln0 = max(0, anchor.span.start_line - 1)
+            if ln0 in seen_fusion_lines or not _in_range(ln0):
+                continue
+            seen_fusion_lines.add(ln0)
+            k_loops = len(grp.loop_stmts) + (1 if grp.trailing_reduce_expr is not None else 0)
+            t_elided = len(grp.contracted_temps)
+            hints.append(
+                {
+                    "position": {"line": ln0, "character": _line_end_char(ln0)},
+                    "label": f" /* FUSED: {k_loops} loops, {t_elided} temp(s) elided */",
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "tooltip": (
+                        f"Wall 1A loop fusion ({grp.kind}): {k_loops} loops fused, "
+                        f"{t_elided} temp(s) elided ({grp.dram_bytes_before_per_elem} B -> "
+                        f"{grp.dram_bytes_after_per_elem} B/elem)"
+                    ),
+                }
+            )
+
+    # 6. ZC 2.0 `run_phases` wave parallelism (`/* Phases: W waves, 0 mutex */`)
+    if (
+        analysis.phase_rep is not None
+        and analysis.phase_rep.schedule_by_call
+        and analysis.mono_prog is not None
+    ):
+        sched_by_call = analysis.phase_rep.schedule_by_call
+        seen_phase_lines: Set[int] = set()
+
+        def _visit_phase_stmt(st: Stmt) -> None:
+            if isinstance(st, LetStmt):
+                if st.init is not None:
+                    _visit_phase_expr(st.init)
+            elif isinstance(st, WhileStmt):
+                for ci in st.cond_inits:
+                    _visit_phase_expr(ci.init)
+                _visit_phase_expr(st.cond)
+                _visit_phase_expr(st.body)
+            elif isinstance(st, (ForStmt, ParForStmt)):
+                _visit_phase_expr(st.start)
+                _visit_phase_expr(st.end)
+                _visit_phase_expr(st.body)
+            elif isinstance(st, ReturnStmt):
+                if st.value is not None:
+                    _visit_phase_expr(st.value)
+            elif isinstance(st, ExprStmt):
+                _visit_phase_expr(st.expr)
+            elif hasattr(st, "target") and hasattr(st, "value"):
+                _visit_phase_expr(getattr(st, "target"))
+                _visit_phase_expr(getattr(st, "value"))
+
+        def _visit_phase_expr(e: Expr) -> None:
+            plan = sched_by_call.get(id(e))
+            if plan is not None and _same_file(e.span.file, analysis.filename):
+                ln0 = max(0, e.span.start_line - 1)
+                if _in_range(ln0) and ln0 not in seen_phase_lines:
+                    seen_phase_lines.add(ln0)
+                    w_cnt = len(plan.waves)
+                    waves_desc = "; ".join(
+                        f"wave {w.wave_index}: [{', '.join(w.phases)}]" for w in plan.waves
+                    )
+                    hints.append(
+                        {
+                            "position": {"line": ln0, "character": _line_end_char(ln0)},
+                            "label": f" /* Phases: {w_cnt} waves, 0 mutex */",
+                            "kind": 1,
+                            "paddingLeft": True,
+                            "tooltip": (
+                                f"ZC 2.0 parallel phase DAG ({len(plan.edges)} conflicts): "
+                                f"{waves_desc}"
+                            ),
+                        }
+                    )
+            if isinstance(e, Block):
+                for st in e.stmts:
+                    _visit_phase_stmt(st)
+                if e.tail_expr is not None:
+                    _visit_phase_expr(e.tail_expr)
+            elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                _visit_phase_expr(e.body)
+            elif isinstance(e, IfExpr):
+                for ci in e.cond_inits:
+                    _visit_phase_expr(ci.init)
+                _visit_phase_expr(e.cond)
+                _visit_phase_expr(e.then_block)
+                if e.else_branch is not None:
+                    _visit_phase_expr(e.else_branch)
+            elif isinstance(e, MatchExpr):
+                _visit_phase_expr(e.scrutinee)
+                for arm in e.arms:
+                    _visit_phase_expr(arm.body)
+            elif isinstance(e, ClosureExpr):
+                _visit_phase_expr(e.body)
+            else:
+                for attr in ("left", "right", "operand", "expr", "cond", "then_expr", "else_expr", "target", "index", "shared"):
+                    sub = getattr(e, attr, None)
+                    if isinstance(sub, Expr):
+                        _visit_phase_expr(sub)
+                for seq_attr in ("args", "elems", "operands"):
+                    seq = getattr(e, seq_attr, None)
+                    if isinstance(seq, tuple):
+                        for sub in seq:
+                            if isinstance(sub, Expr):
+                                _visit_phase_expr(sub)
+
+        for item in analysis.mono_prog.items:
+            if isinstance(item, FnDef):
+                _visit_phase_expr(item.body)
+
+    # 7. ZC 2.0 `incremental view` DBSP class (`/* DBSP: <class> */`)
+    if analysis.dbsp_rep is not None and analysis.dbsp_rep.views:
+        seen_dbsp_lines: Set[int] = set()
+        for vp in analysis.dbsp_rep.views:
+            vspan = vp.info.ast_node.span
+            if not _same_file(vspan.file, analysis.filename):
+                continue
+            ln0 = max(0, vspan.start_line - 1)
+            if ln0 in seen_dbsp_lines or not _in_range(ln0):
+                continue
+            seen_dbsp_lines.add(ln0)
+            hints.append(
+                {
+                    "position": {"line": ln0, "character": _line_end_char(ln0)},
+                    "label": f" /* DBSP: {vp.algebraic_class} */",
+                    "kind": 1,
+                    "paddingLeft": True,
+                    "tooltip": (
+                        f"DBSP incremental view `{vp.view_name}` -> {vp.backing_struct} "
+                        f"({vp.complexity}): {vp.formula}"
+                    ),
+                }
+            )
+
     hints.sort(key=lambda h: (h["position"]["line"], h["position"]["character"]))
     return hints
+
+
+def _find_hole_at_position(
+    analysis: DocumentAnalysis,
+    line0: int,
+    char0: int,
+) -> Optional[Tuple[InspectedHole, Dict[str, Any]]]:
+    """Return `(InspectedHole, lsp_range)` if `(line0, char0)` lies on a typed/synth hole."""
+    if analysis.hole_report is None or not analysis.hole_report.holes:
+        return None
+    pos = (line0, char0)
+    for ih in analysis.hole_report.holes:
+        if not _same_file(ih.span.file, analysis.filename):
+            continue
+        h_rng = _span_to_lsp_range(ih.span, analysis.lines)
+        start_p = (int(h_rng["start"]["line"]), int(h_rng["start"]["character"]))
+        end_p = (int(h_rng["end"]["line"]), int(h_rng["end"]["character"]))
+        if start_p <= pos <= end_p:
+            return ih, h_rng
+    return None
+
+
+def _build_hole_hover(ih: InspectedHole) -> str:
+    """Build rich hover Markdown for a `_?` / `hole()` / `synth()` typed hole."""
+    if ih.is_synth:
+        hole_label = f'synth("{ih.name}")' if ih.name else "synth()"
+    else:
+        hole_label = f'hole("{ih.name}")' if ih.name else "_?"
+    parts: List[str] = [
+        f"```zc\n{hole_label}: {ih.expected_type}\n```",
+        f"**Typed Hole (`E2090`)** in `fn {ih.enclosing_fn}` — **Expected type:** `{ih.expected_type}`",
+    ]
+    if ih.in_scope:
+        bound_lines: List[str] = []
+        for b in ih.in_scope:
+            if b.bounds is not None:
+                bound_lines.append(
+                    f"- `{b.name}: {b.type_name}` in `[{b.bounds['min']}, {b.bounds['max']}]`"
+                )
+            else:
+                bound_lines.append(f"- `{b.name}: {b.type_name}`")
+        parts.append("**Farkas Variable Bounds (in scope):**\n" + "\n".join(bound_lines))
+    if ih.obligations:
+        ob_lines = [f"- `{ob}`" for ob in ih.obligations]
+        parts.append("**Obligations (`ensures`):**\n" + "\n".join(ob_lines))
+    if ih.candidates:
+        cands = ", ".join(f"`{c}`" for c in ih.candidates[:5])
+        parts.append(f"**Candidates:** {cands}")
+    parts.append("**Quick-Fix:** `Synthesize verified expression (zc synth)`")
+    return "\n\n".join(parts)
 
 
 def compute_hover(
@@ -1489,7 +1789,15 @@ def compute_hover(
     line0: int,
     char0: int,
 ) -> Optional[Dict[str, Any]]:
-    """Compute rich hover Markdown for structs, contracts, functions, enums, consts, fields, and locals."""
+    """Compute rich hover Markdown for typed holes, structs, contracts, functions, enums, consts, fields, and locals."""
+    hole_hit = _find_hole_at_position(analysis, line0, char0)
+    if hole_hit is not None:
+        ih, h_rng = hole_hit
+        return {
+            "contents": {"kind": "markdown", "value": _build_hole_hover(ih)},
+            "range": h_rng,
+        }
+
     word, word_rng, prev_ch, py_start, py_end = _word_at_position(analysis.lines, line0, char0)
     if not word or word_rng is None:
         return None
@@ -2475,6 +2783,54 @@ def compute_code_actions(
                     "edit": {"changes": changes},
                 }
             )
+
+    # 0b. `E2090` Typed/Synthesis Hole 1-click `zc synth` Quick-Fix
+    if analysis.hole_report is not None and analysis.hole_report.holes:
+        seen_hole_idxs: Set[int] = set()
+        for ih in analysis.hole_report.holes:
+            if ih.index in seen_hole_idxs:
+                continue
+            if not _same_file(ih.span.file, analysis.filename):
+                continue
+            h_rng = _span_to_lsp_range(ih.span, lines)
+            if not _ranges_overlap(h_rng, req_range):
+                continue
+            seen_hole_idxs.add(ih.index)
+            try:
+                sol = synthesize_hole(analysis.text, analysis.filename, ih)
+            except Exception:
+                continue
+            if sol.verified and sol.edit is not None:
+                ed = sol.edit
+                ed_span = SourceSpan(
+                    file=ed.file or analysis.filename,
+                    start_line=ed.start_line,
+                    start_col=ed.start_col,
+                    end_line=ed.end_line,
+                    end_col=ed.end_col,
+                )
+                ed_rng = _span_to_lsp_range(ed_span, lines)
+                matched_e2090 = [
+                    d
+                    for d in all_diags
+                    if str(d.get("code", "")) == "E2090"
+                    and _ranges_overlap(d["range"], h_rng)
+                ]
+                synth_action: Dict[str, Any] = {
+                    "title": "Synthesize verified expression (zc synth)",
+                    "kind": "quickfix",
+                    "isPreferred": True,
+                    "edit": {
+                        "changes": {
+                            analysis.uri: [
+                                {"range": ed_rng, "newText": ed.new_text}
+                            ]
+                        }
+                    },
+                }
+                if matched_e2090:
+                    synth_action["diagnostics"] = matched_e2090
+                actions.append(synth_action)
 
     # 1. `E4002` / `W4002`: Canonical syntax 1-click replacements
     for fix in analysis.strict_fixes:

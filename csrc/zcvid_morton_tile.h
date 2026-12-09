@@ -238,6 +238,64 @@ static inline size_t zc_morton_grid_index(const ZcMortonGrid2D *g, uint32_t row,
     return (size_t)macro * tile_area + ((size_t)ly << g->tile_shift) + (size_t)lx;
 }
 
+/*
+ * Zero-padding conflict-free XOR-involution column bank swizzle:
+ *   swz_x = (lx ^ ly) & tile_mask
+ * Self-inverse involution for every (ly, lx) in [0, B-1]^2:
+ *   zc_morton_xor_swizzle_col(ly, zc_morton_xor_swizzle_col(ly, lx, mask), mask) == lx.
+ * Eliminates power-of-two SRAM / shared-memory bank conflicts on both row and
+ * column accesses with strictly 0 bytes of padding overhead.
+ */
+static inline uint32_t zc_morton_xor_swizzle_col(
+    uint32_t ly,
+    uint32_t lx,
+    uint32_t tile_mask
+) {
+    return (lx ^ ly) & tile_mask;
+}
+
+/* Composed Morton Z-order macro-tile + XOR-swizzled micro-tile linear index.
+ * Strictly bijective over all (y, x) coordinates with exact 0-padding area. */
+static inline size_t zc_morton_swizzled_idx(
+    const ZcMortonGrid2D *g,
+    uint32_t y,
+    uint32_t x
+) {
+    uint32_t tx = x >> g->tile_shift;
+    uint32_t ty = y >> g->tile_shift;
+    uint32_t lx = x & g->tile_mask;
+    uint32_t ly = y & g->tile_mask;
+    uint32_t swz_x = zc_morton_xor_swizzle_col(ly, lx, g->tile_mask);
+    uint32_t macro = zc_morton2d_encode((uint16_t)tx, (uint16_t)ty);
+    size_t tile_area = (size_t)g->tile_dim * (size_t)g->tile_dim;
+    return (size_t)macro * tile_area + ((size_t)ly << g->tile_shift) + (size_t)swz_x;
+}
+
+/* Exact inverse of `zc_morton_swizzled_idx` (recovers `(y, x)` via Morton decode + XOR involution). */
+static inline void zc_morton_swizzled_decode(
+    const ZcMortonGrid2D *g,
+    size_t idx,
+    uint32_t *out_y,
+    uint32_t *out_x
+) {
+    uint32_t shift2 = g->tile_shift * 2u;
+    size_t tile_area = (size_t)g->tile_dim * (size_t)g->tile_dim;
+    uint32_t macro = (uint32_t)(idx >> shift2);
+    uint32_t local = (uint32_t)(idx & (tile_area - 1u));
+    uint32_t ly = local >> g->tile_shift;
+    uint32_t swz_x = local & g->tile_mask;
+    uint32_t lx = zc_morton_xor_swizzle_col(ly, swz_x, g->tile_mask);
+    uint16_t tx = 0u;
+    uint16_t ty = 0u;
+    zc_morton2d_decode(macro, &tx, &ty);
+    if (out_y != NULL) {
+        *out_y = ((uint32_t)ty << g->tile_shift) | ly;
+    }
+    if (out_x != NULL) {
+        *out_x = ((uint32_t)tx << g->tile_shift) | lx;
+    }
+}
+
 /* ============================================================================
  * Component 4: L1/L2 Cache-Aware 2D Auto-Tiling Helpers (Transpose & Stencil)
  * ============================================================================ */

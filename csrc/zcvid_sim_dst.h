@@ -226,6 +226,51 @@ static inline uint64_t zc_sim_fnv1a_bytes(uint64_t h, const uint8_t *buf, size_t
 }
 
 /* =========================================================================
+ * Opt-in Keyed Dual-RNS PolyMAC Trace Commitment (BabyBear + KoalaBear)
+ * Zero-DIV 2-adic Montgomery REDC (zero __int128, zero float, zero POSIX)
+ * ========================================================================= */
+
+#define ZC_SIM_PMAC_P1 2013265921U /* BabyBear: 15 * 2^27 + 1 */
+#define ZC_SIM_PMAC_P2 2130706433U /* KoalaBear: 127 * 2^24 + 1 */
+#define ZC_SIM_PMAC_P1_NEG_INV 0x77FFFFFFU
+#define ZC_SIM_PMAC_P2_NEG_INV 0x7EFFFFFFU
+#define ZC_SIM_PMAC_P1_R 268435454U
+#define ZC_SIM_PMAC_P2_R 33554430U
+#define ZC_SIM_PMAC_P1_R2 1172168163U
+#define ZC_SIM_PMAC_P2_R2 402124772U
+
+static inline uint32_t zc_sim_pmac_redc_p1(uint64_t x) {
+  uint32_t q = (uint32_t)x * ZC_SIM_PMAC_P1_NEG_INV;
+  uint32_t t = (uint32_t)((x + (uint64_t)q * (uint64_t)ZC_SIM_PMAC_P1) >> 32U);
+  return (t >= ZC_SIM_PMAC_P1) ? (t - ZC_SIM_PMAC_P1) : t;
+}
+
+static inline uint32_t zc_sim_pmac_redc_p2(uint64_t x) {
+  uint32_t q = (uint32_t)x * ZC_SIM_PMAC_P2_NEG_INV;
+  uint32_t t = (uint32_t)((x + (uint64_t)q * (uint64_t)ZC_SIM_PMAC_P2) >> 32U);
+  return (t >= ZC_SIM_PMAC_P2) ? (t - ZC_SIM_PMAC_P2) : t;
+}
+
+static inline void zc_sim_pmac_mix_bytes_(uint32_t *io_h1, uint32_t *io_h2,
+                                          uint32_t k1_mont, uint32_t k2_mont,
+                                          const uint8_t *buf, size_t len) {
+  if (!buf || len == 0U) {
+    return;
+  }
+  uint64_t h1 = (uint64_t)(*io_h1);
+  uint64_t h2 = (uint64_t)(*io_h2);
+  const uint64_t mk1 = (uint64_t)k1_mont;
+  const uint64_t mk2 = (uint64_t)k2_mont;
+  for (size_t i = 0U; i < len; ++i) {
+    uint64_t b1 = (uint64_t)buf[i] + 1ULL;
+    h1 = (uint64_t)zc_sim_pmac_redc_p1(h1 * mk1 + b1 * (uint64_t)ZC_SIM_PMAC_P1_R);
+    h2 = (uint64_t)zc_sim_pmac_redc_p2(h2 * mk2 + b1 * (uint64_t)ZC_SIM_PMAC_P2_R);
+  }
+  *io_h1 = (uint32_t)h1;
+  *io_h2 = (uint32_t)h2;
+}
+
+/* =========================================================================
  * Core Simulation Data Structures
  * ========================================================================= */
 
@@ -322,6 +367,13 @@ typedef struct {
   uint64_t next_seq_id;
   uint64_t trace_digest;
 
+  /* Opt-in keyed Dual-RNS PolyMAC trace commitment (BabyBear + KoalaBear) */
+  uint32_t polymac_h1;
+  uint32_t polymac_h2;
+  uint32_t polymac_k1_mont;
+  uint32_t polymac_k2_mont;
+  bool polymac_enabled;
+
   /* 5 independent Xoshiro256** streams (probes never perturb fault streams) */
   ZcSimRng net_rng;
   ZcSimRng disk_rng;
@@ -389,10 +441,28 @@ static inline void zc_sim_record(ZcSimWorld *w, uint8_t op, uint64_t seq_id,
   h = zc_sim_fnv1a_byte(h, op);
   h = zc_sim_fnv1a_u64(h, w->now_ns);
   h = zc_sim_fnv1a_u64(h, seq_id);
-  h = zc_sim_fnv1a_u32(h, ((uint32_t)src << 16U) | (uint32_t)dst);
+  uint32_t endpoints = ((uint32_t)src << 16U) | (uint32_t)dst;
+  h = zc_sim_fnv1a_u32(h, endpoints);
   h = zc_sim_fnv1a_u32(h, aux0);
   h = zc_sim_fnv1a_u32(h, aux1);
   w->trace_digest = h;
+
+  if (w->polymac_enabled) {
+    uint8_t rec[29];
+    rec[0] = op;
+    for (uint32_t i = 0U; i < 8U; ++i) {
+      rec[1U + i] = (uint8_t)((w->now_ns >> (i * 8U)) & 0xFFU);
+      rec[9U + i] = (uint8_t)((seq_id >> (i * 8U)) & 0xFFU);
+    }
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      rec[17U + i] = (uint8_t)((endpoints >> (i * 8U)) & 0xFFU);
+      rec[21U + i] = (uint8_t)((aux0 >> (i * 8U)) & 0xFFU);
+      rec[25U + i] = (uint8_t)((aux1 >> (i * 8U)) & 0xFFU);
+    }
+    zc_sim_pmac_mix_bytes_(&w->polymac_h1, &w->polymac_h2,
+                           w->polymac_k1_mont, w->polymac_k2_mont,
+                           rec, sizeof(rec));
+  }
 }
 
 static inline void zc_sim_trace_mix_u64(ZcSimWorld *w, uint64_t val) {
@@ -400,6 +470,15 @@ static inline void zc_sim_trace_mix_u64(ZcSimWorld *w, uint64_t val) {
     return;
   }
   w->trace_digest = zc_sim_fnv1a_u64(w->trace_digest, val);
+  if (w->polymac_enabled) {
+    uint8_t le[8];
+    for (uint32_t i = 0U; i < 8U; ++i) {
+      le[i] = (uint8_t)((val >> (i * 8U)) & 0xFFU);
+    }
+    zc_sim_pmac_mix_bytes_(&w->polymac_h1, &w->polymac_h2,
+                           w->polymac_k1_mont, w->polymac_k2_mont,
+                           le, sizeof(le));
+  }
 }
 
 static inline void zc_sim_trace_mix_bytes(ZcSimWorld *w, const uint8_t *buf, size_t len) {
@@ -407,6 +486,40 @@ static inline void zc_sim_trace_mix_bytes(ZcSimWorld *w, const uint8_t *buf, siz
     return;
   }
   w->trace_digest = zc_sim_fnv1a_bytes(w->trace_digest, buf, len);
+  if (w->polymac_enabled) {
+    zc_sim_pmac_mix_bytes_(&w->polymac_h1, &w->polymac_h2,
+                           w->polymac_k1_mont, w->polymac_k2_mont,
+                           buf, len);
+  }
+}
+
+/* Enable opt-in keyed Dual-RNS PolyMAC trace commitment (BabyBear + KoalaBear).
+ * Preserves legacy FNV-1a `trace_digest` 100% intact and seeds PolyMAC with the
+ * derived keys, nonces, and current `trace_digest` so init state is bound. */
+static inline int zc_sim_enable_polymac_trace(ZcSimWorld *w, uint64_t key1, uint64_t key2) {
+  if (!w) {
+    return ZC_SIM_ERR_ARG;
+  }
+  uint32_t k1 = (uint32_t)((key1 % (uint64_t)(ZC_SIM_PMAC_P1 - 2U)) + 2U);
+  uint32_t k2 = (uint32_t)((key2 % (uint64_t)(ZC_SIM_PMAC_P2 - 2U)) + 2U);
+  uint32_t n1 = (uint32_t)(((key1 ^ 0x9E3779B97F4A7C15ULL) %
+                            (uint64_t)(ZC_SIM_PMAC_P1 - 1U)) + 1U);
+  uint32_t n2 = (uint32_t)(((key2 ^ 0xBF58476D1CE4E5B9ULL) %
+                            (uint64_t)(ZC_SIM_PMAC_P2 - 1U)) + 1U);
+  w->polymac_k1_mont = zc_sim_pmac_redc_p1((uint64_t)k1 * (uint64_t)ZC_SIM_PMAC_P1_R2);
+  w->polymac_k2_mont = zc_sim_pmac_redc_p2((uint64_t)k2 * (uint64_t)ZC_SIM_PMAC_P2_R2);
+  w->polymac_h1 = n1;
+  w->polymac_h2 = n2;
+  w->polymac_enabled = true;
+
+  uint8_t init_le[8];
+  for (uint32_t i = 0U; i < 8U; ++i) {
+    init_le[i] = (uint8_t)((w->trace_digest >> (i * 8U)) & 0xFFU);
+  }
+  zc_sim_pmac_mix_bytes_(&w->polymac_h1, &w->polymac_h2,
+                         w->polymac_k1_mont, w->polymac_k2_mont,
+                         init_le, sizeof(init_le));
+  return ZC_SIM_OK;
 }
 
 /* =========================================================================
@@ -423,6 +536,11 @@ static inline int zc_sim_world_init(ZcSimWorld *w, uint64_t seed, uint16_t num_n
   w->now_ns = 0ULL;
   w->next_seq_id = 1ULL;
   w->trace_digest = ZC_SIM_FNV1A_OFFSET;
+  w->polymac_h1 = 0U;
+  w->polymac_h2 = 0U;
+  w->polymac_k1_mont = 0U;
+  w->polymac_k2_mont = 0U;
+  w->polymac_enabled = false;
 
   uint64_t sm = seed;
   zc_sim_rng_seed(&w->net_rng, &sm);
@@ -1087,6 +1205,13 @@ static inline uint64_t zc_sim_now_ns(const ZcSimWorld *w) {
 
 static inline uint64_t zc_sim_trace_digest(const ZcSimWorld *w) {
   return w ? w->trace_digest : 0ULL;
+}
+
+static inline uint64_t zc_sim_trace_polymac(const ZcSimWorld *w) {
+  if (!w || !w->polymac_enabled) {
+    return 0ULL;
+  }
+  return (((uint64_t)w->polymac_h1) << 31U) | (uint64_t)w->polymac_h2;
 }
 
 static inline uint32_t zc_sim_pending_events(const ZcSimWorld *w) {

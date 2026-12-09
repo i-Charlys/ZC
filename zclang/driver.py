@@ -16,7 +16,19 @@ import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport, verify_aara_bounds
-from zclang.ast import ImportDecl, Program, TopItem
+from zclang.ast import (
+    ArrayFillExpr,
+    ArrayLitExpr,
+    ArrayRepeatExpr,
+    BinExpr,
+    ConstDef,
+    Expr,
+    ImportDecl,
+    LitExpr,
+    Program,
+    TopItem,
+    UnaryExpr,
+)
 from zclang.codegen_c11 import emit_c11, emit_c11_header
 from zclang.comptime import (
     TargetInfo,
@@ -30,6 +42,12 @@ from zclang.contract_verifier import (
 )
 from zclang.dbsp_compiler import DbspPlanReport, analyze_dbsp_views
 from zclang.loop_fusion import LoopFusionReport, analyze_loop_fusion
+from zclang.mem_budget import (
+    RamBudgetReport,
+    analyze_program_mem_budget,
+    extract_program_ram_budgets,
+    verify_overlay_disjoint,
+)
 from zclang.phase_scheduler import PhaseScheduleReport, analyze_phase_schedules
 from zclang.diag_explain import (
     format_explanation_ai,
@@ -1772,6 +1790,7 @@ def compile_source(
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
+    ram_budget: Optional[int] = None,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
@@ -1802,20 +1821,35 @@ def compile_source(
     prog = monomorphize_program(prog)
     tc = check_program(prog)
     qr = analyze_qtt_regions(prog, tc)
-    sc = analyze_storage_coloring(prog, tc, qr)
-    contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
-    aara = verify_aara_bounds(prog, tc, qr)
     fusion_rep: Optional[LoopFusionReport] = (
         None
         if no_fusion
         else analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
     )
+    elided_lets: Optional[Set[int]] = (
+        fusion_rep.elided_let_ids if fusion_rep is not None and fusion_rep.elided_let_ids else None
+    )
+    sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
+    contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
+    aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
     dbsp_rep: Optional[DbspPlanReport] = (
         analyze_dbsp_views(prog, tc) if tc.incremental_views else None
     )
     phase_rep: Optional[PhaseScheduleReport] = (
         analyze_phase_schedules(prog, tc) if tc.phases else None
     )
+    ram_budget_rep: Optional[RamBudgetReport] = None
+    if ram_budget is not None or extract_program_ram_budgets(prog):
+        ram_budget_rep = analyze_program_mem_budget(
+            prog,
+            tc,
+            sc,
+            aara,
+            phase_rep=phase_rep,
+            fusion_rep=fusion_rep,
+            ram_budget_override=ram_budget,
+            enforce=True,
+        )
 
     warnings: List[Diagnostic] = (
         list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
@@ -1830,6 +1864,8 @@ def compile_source(
             analysis_dict["dbsp"] = dbsp_rep.to_dict()
         if phase_rep is not None:
             analysis_dict["phases"] = phase_rep.to_dict()
+        if ram_budget_rep is not None:
+            analysis_dict["ram_budget"] = ram_budget_rep.to_dict()
 
     if dump_fusion and fusion_rep is not None:
         print(json.dumps(fusion_rep.to_dict(), indent=2))
@@ -2188,6 +2224,7 @@ _OPTIONS_WITH_VALUE = frozenset(
         "--emit-gpu",
         "--emit-gpu-dir",
         "--contracts",
+        "--ram-budget",
         "--cc",
         "--backend",
         "--target",
@@ -2258,7 +2295,8 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
         "`zc test`, `zc clean`, `zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
         "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
-        "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json> [--ram-budget <bytes>]`, `zc lsp`, "
+        "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
+        "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, `zc lsp`, "
         "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
         if prog == "zc"
         else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
@@ -2323,6 +2361,13 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         choices=["check", "debug", "assume", "strict"],
         default="check",
         help="Wall 4 contract enforcement mode for Tier-3 unproved contracts (`check`, `debug`, `assume`, `strict`)",
+    )
+    parser.add_argument(
+        "--ram-budget",
+        dest="ram_budget",
+        type=int,
+        default=None,
+        help="Enforce a static RAM footprint budget in bytes (E5601 if exceeded)",
     )
     parser.add_argument("--keep-c", action="store_true", help="Keep emitted C11 source at <out_bin>.c")
     parser.add_argument("--check-only", action="store_true", help="Run static passes without compiling C11")
@@ -2771,7 +2816,7 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
         print(f"{prog} verify: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
         return EXIT_CLI_IO
 
-    t0 = time.perf_counter()
+    t0_ns = time.perf_counter_ns()
     try:
         if ns.strict_syntax:
             _run_strict_syntax_check(source, str(zc_path))
@@ -2789,9 +2834,25 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
         ast_prog = monomorphize_program(ast_prog)
         tc = check_program(ast_prog)
         qr = analyze_qtt_regions(ast_prog, tc)
-        sc = analyze_storage_coloring(ast_prog, tc, qr)
+        fusion_rep = analyze_loop_fusion(ast_prog, tc, qr, target_arch=target_info.arch)
+        elided_lets: Optional[Set[int]] = (
+            fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
+        )
+        sc = analyze_storage_coloring(ast_prog, tc, qr, elided_let_ids=elided_lets)
         contract_rep = verify_contracts(ast_prog, tc, strict=bool(ns.strict))
-        _aara = verify_aara_bounds(ast_prog, tc, qr)
+        aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
+        dbsp_rep = analyze_dbsp_views(ast_prog, tc) if tc.incremental_views else None
+        phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
+        if extract_program_ram_budgets(ast_prog):
+            analyze_program_mem_budget(
+                ast_prog,
+                tc,
+                sc,
+                aara,
+                phase_rep=phase_rep,
+                fusion_rep=fusion_rep,
+                enforce=True,
+            )
     except ZcError as err:
         print(
             _format_diagnostics_for_mode(
@@ -2805,17 +2866,54 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
         )
         return err.exit_code
 
-    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    farkas_certs: List[Dict[str, Any]] = []
     if ns.emit_proof_cert is not None:
+        emit_c11(
+            ast_prog,
+            tc,
+            qr,
+            sc,
+            aara,
+            lib_mode=("main" not in tc.fns),
+            cert_sink=farkas_certs,
+            fusion_report=fusion_rep,
+            contract_report=contract_rep,
+            contracts_mode="strict" if ns.strict else "check",
+            dbsp_report=dbsp_rep,
+            phase_report=phase_rep,
+        )
+        aara_cert_summary = {
+            "function_count": len(aara.functions),
+            "all_dual_verified": all(c.dual_verified for c in aara.functions.values()),
+            "max_hwm_bytes_const": max(
+                (c.hwm_bytes_const for c in aara.functions.values()), default=0
+            ),
+            "functions": {
+                fn_name: {
+                    "hwm_bytes_const": c.hwm_bytes_const,
+                    "hwm_expr_desc": c.hwm_expr_desc,
+                    "lp_status": c.lp_status,
+                    "dual_verified": c.dual_verified,
+                    "budget_bytes": c.budget_bytes,
+                }
+                for fn_name, c in aara.functions.items()
+            },
+        }
+        all_certs = list(farkas_certs) + list(contract_rep.certificates)
         bundle = {
             "kind": "bundle",
             "version": 2,
             "file": str(zc_path),
-            "certificates": list(contract_rep.certificates),
+            "certificates": all_certs,
+            "farkas_bce_par_count": len(farkas_certs),
+            "contract_cert_count": len(contract_rep.certificates),
+            "aara": aara_cert_summary,
         }
         cp = Path(ns.emit_proof_cert)
         cp.parent.mkdir(parents=True, exist_ok=True)
         cp.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+
+    elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
 
     warnings: List[Diagnostic] = (
         list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
@@ -3235,6 +3333,13 @@ def cmd_agent_loop(argv: Sequence[str], *, prog: str = "zc") -> int:
         action="store_true",
         help="Reject Tier-3 non-linear contracts with E5205",
     )
+    parser.add_argument(
+        "--ram-budget",
+        dest="ram_budget",
+        type=int,
+        default=None,
+        help="Optional static RAM budget in bytes to verify alongside contracts/AARA",
+    )
     try:
         ns = parser.parse_args(list(argv))
     except SystemExit as exc:
@@ -3247,7 +3352,12 @@ def cmd_agent_loop(argv: Sequence[str], *, prog: str = "zc") -> int:
         print(f"{prog} agent-loop: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
         return EXIT_CLI_IO
 
-    payload = run_agent_loop(source, filename=str(zc_path), strict_contracts=bool(ns.strict))
+    payload = run_agent_loop(
+        source,
+        filename=str(zc_path),
+        strict_contracts=bool(ns.strict),
+        ram_budget=ns.ram_budget,
+    )
     if ns.diag == "ai":
         print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
     elif ns.diag == "json":
@@ -3371,8 +3481,163 @@ def cmd_pack(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def _eval_const_int_ast(expr: Expr) -> Optional[int]:
+    """Evaluate a pure constant integer AST expression exactly (zero floats)."""
+    if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
+        return int(expr.value)
+    if isinstance(expr, UnaryExpr):
+        v = _eval_const_int_ast(expr.operand)
+        if v is None:
+            return None
+        if expr.op == "-":
+            return -v
+        if expr.op == "+":
+            return v
+        if expr.op == "~":
+            return ~v
+        return None
+    if isinstance(expr, BinExpr):
+        lv = _eval_const_int_ast(expr.left)
+        rv = _eval_const_int_ast(expr.right)
+        if lv is None or rv is None:
+            return None
+        if expr.op in ("+", "+%"):
+            return lv + rv
+        if expr.op in ("-", "-%"):
+            return lv - rv
+        if expr.op in ("*", "*%"):
+            return lv * rv
+        if expr.op == "<<" and 0 <= rv < 64:
+            return lv << rv
+        if expr.op == ">>" and 0 <= rv < 64:
+            return lv >> rv
+        if expr.op == "&":
+            return lv & rv
+        if expr.op == "|":
+            return lv | rv
+        if expr.op == "^":
+            return lv ^ rv
+    return None
+
+
+def _advise_const_luts_kolmogorov(prog: Program, tc: TypeCheckResult) -> Dict[str, Any]:
+    """Scan `const` integer array literals >= 64 elems and report exact Kolmogorov byte savings."""
+    from zclang.pack_kolmogorov import pack_table
+    from zclang.typesys import FixedArrayTy, PrimTy
+
+    _PRIM_BITS: Dict[str, Tuple[int, bool]] = {
+        "i8": (8, True),
+        "u8": (8, False),
+        "i16": (16, True),
+        "u16": (16, False),
+        "i32": (32, True),
+        "u32": (32, False),
+        "i64": (64, True),
+        "u64": (64, False),
+        "isize": (64, True),
+        "usize": (64, False),
+    }
+
+    candidates: List[Dict[str, Any]] = []
+    total_raw = 0
+    total_packed = 0
+
+    for item in prog.items:
+        if not isinstance(item, ConstDef):
+            continue
+        cinfo = tc.consts.get(item.name)
+        if cinfo is None or not isinstance(cinfo.ty, FixedArrayTy):
+            continue
+        elem_ty = cinfo.ty.elem
+        if not isinstance(elem_ty, PrimTy) or elem_ty.name not in _PRIM_BITS:
+            continue
+        elem_bits, signed = _PRIM_BITS[elem_ty.name]
+        arr_len = cinfo.ty.size
+        if arr_len < 64:
+            continue
+
+        values: Optional[List[int]] = None
+        init = item.init
+        if isinstance(init, ArrayLitExpr) and len(init.elems) >= 64:
+            parsed_vals: List[int] = []
+            ok = True
+            for el in init.elems:
+                iv = _eval_const_int_ast(el)
+                if iv is None:
+                    ok = False
+                    break
+                parsed_vals.append(iv)
+            if ok:
+                values = parsed_vals
+        elif isinstance(init, ArrayRepeatExpr) and arr_len >= 64:
+            iv = _eval_const_int_ast(init.value)
+            if iv is not None:
+                values = [iv] * arr_len
+        elif isinstance(init, ArrayFillExpr) and arr_len >= 64:
+            fill_v = _eval_const_int_ast(init.fill) if init.fill is not None else 0
+            if fill_v is not None:
+                arr_vals = [fill_v] * arr_len
+                ok = True
+                for p_idx, pe in enumerate(init.prefix):
+                    if p_idx >= arr_len:
+                        ok = False
+                        break
+                    pv = _eval_const_int_ast(pe)
+                    if pv is None:
+                        ok = False
+                        break
+                    arr_vals[p_idx] = pv
+                if ok:
+                    for ent in init.entries:
+                        sv = _eval_const_int_ast(ent.start)
+                        ev = _eval_const_int_ast(ent.end) if ent.end is not None else sv
+                        vv = _eval_const_int_ast(ent.value)
+                        if sv is None or ev is None or vv is None or sv < 0 or ev >= arr_len or sv > ev:
+                            ok = False
+                            break
+                        for k_idx in range(sv, ev + 1):
+                            arr_vals[k_idx] = vv
+                if ok:
+                    values = arr_vals
+
+        if values is None or len(values) < 64:
+            continue
+
+        try:
+            plan = pack_table(values, elem_bits=elem_bits, signed=signed)
+        except (ValueError, TypeError):
+            continue
+
+        saved = max(0, plan.raw_bytes - plan.total_bytes)
+        total_raw += plan.raw_bytes
+        total_packed += plan.total_bytes
+        candidates.append(
+            {
+                "const_name": item.name,
+                "length": plan.length,
+                "elem_bits": plan.elem_bits,
+                "signed": plan.signed,
+                "family": plan.family,
+                "raw_bytes": plan.raw_bytes,
+                "packed_bytes": plan.total_bytes,
+                "saved_bytes": saved,
+                "compression_ratio_x100": plan.compression_ratio_x100,
+                "exception_count": len(plan.exc_indices),
+                "worth_packing": plan.total_bytes < plan.raw_bytes,
+            }
+        )
+
+    return {
+        "candidate_count": len(candidates),
+        "total_raw_bytes": total_raw,
+        "total_packed_bytes": total_packed,
+        "total_saved_bytes": max(0, total_raw - total_packed),
+        "candidates": candidates,
+    }
+
+
 def cmd_mem_plan(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Handle `zc mem-plan <spec.json> [--ram-budget <bytes>] [--sram <bytes>] [--diag=ai|human|json]`."""
+    """Handle `zc mem-plan <spec.json | file.zc> [--ram-budget <bytes>] [--sram <bytes>] [--diag=ai|human|json]`."""
     from zclang.errors import EXIT_AARA
     from zclang.mem_budget import run_mem_plan_spec
 
@@ -3380,9 +3645,11 @@ def cmd_mem_plan(argv: Sequence[str], *, prog: str = "zc") -> int:
         prog=f"{prog} mem-plan",
         description="Static phase memory overlay planner, #[ram_budget] enforcer (E5601), 4-lock guarded remat (E5602/E5603), and Treeverse checkpoint planner.",
     )
-    parser.add_argument("spec", help="Path to JSON memory plan specification")
+    parser.add_argument("spec", help="Path to JSON memory plan specification or `.zc` source file")
     parser.add_argument("--ram-budget", dest="ram_budget", type=int, default=None, help="Override static RAM budget in bytes")
     parser.add_argument("--sram", dest="sram", type=int, default=None, help="Override L1 SRAM threshold in bytes for Lock 4")
+    parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory (for `.zc` inputs)")
+    parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition (for `.zc` inputs)")
     parser.add_argument(
         "--diag",
         "--error-format",
@@ -3397,6 +3664,91 @@ def cmd_mem_plan(argv: Sequence[str], *, prog: str = "zc") -> int:
         return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
 
     spec_path = Path(ns.spec)
+
+    # Real `.zc` program analysis mode
+    if spec_path.suffix == ".zc":
+        try:
+            source = spec_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"{prog} mem-plan: error[E0002]: cannot read `{spec_path}`: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        try:
+            target_info = resolve_target_info()
+            ast_prog = parse_source(source, filename=str(spec_path))
+            ast_prog, _ = expand_imports_cimports_and_comptime(
+                ast_prog,
+                filename=str(spec_path),
+                include_dirs=ns.include_dirs,
+                stdlib_dir=_repo_stdlib_dir(),
+                csrc_dir=_repo_csrc_dir(),
+                target=target_info,
+                cimport_defines=ns.defines,
+            )
+            ast_prog = monomorphize_program(ast_prog)
+            tc = check_program(ast_prog)
+            qr = analyze_qtt_regions(ast_prog, tc)
+            fusion_rep = analyze_loop_fusion(ast_prog, tc, qr, target_arch=target_info.arch)
+            elided_lets: Optional[Set[int]] = (
+                fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
+            )
+            sc = analyze_storage_coloring(ast_prog, tc, qr, elided_let_ids=elided_lets)
+            aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
+            phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
+            ram_rep = analyze_program_mem_budget(
+                ast_prog,
+                tc,
+                sc,
+                aara,
+                phase_rep=phase_rep,
+                fusion_rep=fusion_rep,
+                ram_budget_override=ns.ram_budget,
+                enforce=False,
+            )
+        except ZcError as err:
+            print(
+                _format_diagnostics_for_mode(
+                    err.diagnostics,
+                    diag_mode=ns.diag,
+                    primary_file=str(spec_path),
+                    source=source,
+                    exit_code=err.exit_code,
+                ),
+                file=sys.stderr,
+            )
+            return err.exit_code
+        except ValueError as exc:
+            print(f"{prog} mem-plan: error[E0001]: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+
+        diags = list(ram_rep.diagnostics)
+        has_err = any(d.is_error() for d in diags)
+        rc = EXIT_AARA if has_err else EXIT_OK
+        payload: Dict[str, Any] = {
+            "status": "error" if has_err else "ok",
+            "file": str(spec_path),
+            "exit_code": rc,
+            "overlay": ram_rep.overlay_plan.to_dict(),
+            "overlay_disjoint_verified": verify_overlay_disjoint(ram_rep.overlay_plan),
+            "ram_budget": ram_rep.to_dict(),
+            "fusion": fusion_rep.to_dict(),
+            "diagnostics": [d.to_dict() for d in diags],
+        }
+        if ns.diag == "ai":
+            print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+        elif ns.diag == "json":
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"zc mem-plan `{spec_path}` (ZC program analysis):")
+            print(ram_rep.format_human())
+            if fusion_rep.elided_let_ids:
+                print(
+                    f"  fusion_elided    : {len(fusion_rep.elided_let_ids)} dead temp(s) contracted to 0 B RAM"
+                )
+            for d in diags:
+                print(f"error[{d.code}]: {d.message}", file=sys.stderr)
+        return rc
+
+    # Existing JSON spec mode
     try:
         spec_obj = json.loads(spec_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -3456,6 +3808,256 @@ def cmd_mem_plan(argv: Sequence[str], *, prog: str = "zc") -> int:
     return rc
 
 
+def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc audit <file.zc> [--ram-budget N] [--emit-cert out.json] [--diag=ai|json|human]`."""
+    import time
+    from zclang.errors import EXIT_AARA
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} audit",
+        description="Unified whole-program verification & memory audit (typecheck, QTT, fusion, storage, contracts, AARA, phases, DBSP, RAM budget, Farkas certs, Kolmogorov LUT advisor).",
+    )
+    parser.add_argument("file", help="Path to `.zc` file to audit")
+    parser.add_argument("--ram-budget", dest="ram_budget", type=int, default=None, help="Enforce static RAM budget in bytes (E5601)")
+    parser.add_argument("--emit-cert", "--emit-proof-cert", dest="emit_cert", default=None, help="Write unified v2 Farkas/contract/AARA proof certificate bundle JSON")
+    parser.add_argument("--strict", action="store_true", help="Reject Tier-3 non-linear/unproved contracts with E5205")
+    parser.add_argument("--strict-syntax", dest="strict_syntax", action="store_true", help="Enforce canonical ZC syntax (E4002)")
+    parser.add_argument(
+        "--diag",
+        "--error-format",
+        dest="diag",
+        choices=["human", "ai", "json"],
+        default="human",
+        help="Output format (`human`, `ai`, or `json`)",
+    )
+    parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory")
+    parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition")
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    zc_path = Path(ns.file)
+    try:
+        source = zc_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} audit: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    t0_ns = time.perf_counter_ns()
+    try:
+        if ns.strict_syntax:
+            _run_strict_syntax_check(source, str(zc_path))
+        target_info = resolve_target_info()
+        ast_prog = parse_source(source, filename=str(zc_path))
+        ast_prog, _ = expand_imports_cimports_and_comptime(
+            ast_prog,
+            filename=str(zc_path),
+            include_dirs=ns.include_dirs,
+            stdlib_dir=_repo_stdlib_dir(),
+            csrc_dir=_repo_csrc_dir(),
+            target=target_info,
+            cimport_defines=ns.defines,
+        )
+        ast_prog = monomorphize_program(ast_prog)
+        tc = check_program(ast_prog)
+        qr = analyze_qtt_regions(ast_prog, tc)
+        fusion_rep = analyze_loop_fusion(ast_prog, tc, qr, target_arch=target_info.arch)
+        elided_lets: Optional[Set[int]] = (
+            fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
+        )
+        sc = analyze_storage_coloring(ast_prog, tc, qr, elided_let_ids=elided_lets)
+        contract_rep = verify_contracts(ast_prog, tc, strict=bool(ns.strict))
+        aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
+        phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
+        dbsp_rep = analyze_dbsp_views(ast_prog, tc) if tc.incremental_views else None
+        mem_rep = analyze_program_mem_budget(
+            ast_prog,
+            tc,
+            sc,
+            aara,
+            phase_rep=phase_rep,
+            fusion_rep=fusion_rep,
+            ram_budget_override=ns.ram_budget,
+            enforce=False,
+        )
+        farkas_certs: List[Dict[str, Any]] = []
+        emit_c11(
+            ast_prog,
+            tc,
+            qr,
+            sc,
+            aara,
+            lib_mode=("main" not in tc.fns),
+            cert_sink=farkas_certs,
+            fusion_report=fusion_rep,
+            contract_report=contract_rep,
+            contracts_mode="strict" if ns.strict else "check",
+            dbsp_report=dbsp_rep,
+            phase_report=phase_rep,
+        )
+        kolmogorov_luts = _advise_const_luts_kolmogorov(ast_prog, tc)
+    except ZcError as err:
+        print(
+            _format_diagnostics_for_mode(
+                err.diagnostics,
+                diag_mode=ns.diag,
+                primary_file=str(zc_path),
+                source=source,
+                exit_code=err.exit_code,
+            ),
+            file=sys.stderr,
+        )
+        return err.exit_code
+    except ValueError as exc:
+        print(f"{prog} audit: error[E0001]: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
+    warnings: List[Diagnostic] = (
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+    )
+    mem_diags = list(mem_rep.diagnostics)
+    all_diags = warnings + mem_diags
+    has_err = any(d.is_error() for d in all_diags)
+    rc = EXIT_AARA if has_err else EXIT_OK
+
+    aara_summary: Dict[str, Any] = {
+        "status": "ok",
+        "function_count": len(aara.functions),
+        "all_dual_verified": all(c.dual_verified for c in aara.functions.values()),
+        "max_hwm_bytes_const": max(
+            (c.hwm_bytes_const for c in aara.functions.values()), default=0
+        ),
+        "functions": {
+            fn_name: {
+                "hwm_bytes_const": c.hwm_bytes_const,
+                "hwm_expr_desc": c.hwm_expr_desc,
+                "lp_status": c.lp_status,
+                "dual_verified": c.dual_verified,
+                "budget_bytes": c.budget_bytes,
+            }
+            for fn_name, c in aara.functions.items()
+        },
+    }
+    storage_summary: Dict[str, Any] = {
+        "function_count": len(sc.functions),
+        "uses_packed_compact": any(fn.uses_packed_compact for fn in sc.functions.values()),
+        "uses_vm_graph": any(fn.uses_vm_graph for fn in sc.functions.values()),
+        "uses_fbip_slab": any(fn.uses_fbip_slab for fn in sc.functions.values()),
+        "uses_multi_bipolar": any(fn.uses_multi_bipolar for fn in sc.functions.values()),
+        "warning_count": len(sc.warnings),
+    }
+    farkas_summary: Dict[str, Any] = {
+        "bce_par_count": len(farkas_certs),
+        "contract_count": len(contract_rep.certificates),
+        "total_count": len(farkas_certs) + len(contract_rep.certificates),
+    }
+
+    if ns.emit_cert is not None:
+        cert_bundle: Dict[str, Any] = {
+            "kind": "bundle",
+            "version": 2,
+            "file": str(zc_path),
+            "certificates": list(farkas_certs) + list(contract_rep.certificates),
+            "farkas_bce_par_count": len(farkas_certs),
+            "contract_cert_count": len(contract_rep.certificates),
+            "aara": aara_summary,
+            "mem_budget": mem_rep.to_dict(),
+            "kolmogorov_luts": kolmogorov_luts,
+        }
+        cert_p = Path(ns.emit_cert)
+        cert_p.parent.mkdir(parents=True, exist_ok=True)
+        cert_p.write_text(json.dumps(cert_bundle, indent=2) + "\n", encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "error" if has_err else "ok",
+        "file": str(zc_path),
+        "exit_code": rc,
+        "elapsed_ms": elapsed_ms,
+        "typecheck": {
+            "fn_count": len(tc.fns),
+            "struct_count": len(tc.structs),
+            "enum_count": len(tc.enums),
+            "table_count": len(tc.tables),
+            "const_count": len(tc.consts),
+            "phase_count": len(tc.phases),
+            "view_count": len(tc.incremental_views),
+        },
+        "loop_fusion": fusion_rep.to_dict(),
+        "storage_coloring": storage_summary,
+        "contracts": contract_rep.to_dict(),
+        "aara": aara_summary,
+        "phases": phase_rep.to_dict() if phase_rep is not None else None,
+        "dbsp": dbsp_rep.to_dict() if dbsp_rep is not None else None,
+        "mem_budget": mem_rep.to_dict(),
+        "farkas_certs": farkas_summary,
+        "kolmogorov_luts": kolmogorov_luts,
+        "warnings": [w.to_dict() for w in warnings],
+        "diagnostics": [d.to_dict() for d in all_diags],
+    }
+
+    if ns.diag == "ai":
+        print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
+    elif ns.diag == "json":
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"=== ZC Unified Audit `{zc_path}` ({'PASS' if not has_err else 'FAIL'}, {elapsed_ms} ms) ===")
+        print(
+            f"  Typecheck & QTT  : {len(tc.fns)} fn(s), {len(tc.tables)} table(s), "
+            f"{len(tc.phases)} phase(s), {len(tc.incremental_views)} view(s), {len(tc.consts)} const(s)"
+        )
+        print(
+            f"  Loop Fusion      : {len(fusion_rep.groups)} fused group(s), "
+            f"{len(fusion_rep.elided_let_ids)} dead temp(s) contracted"
+        )
+        print(
+            f"  Storage Coloring : {len(sc.functions)} fn(s), "
+            f"packed_compact={storage_summary['uses_packed_compact']}, "
+            f"multi_bipolar={storage_summary['uses_multi_bipolar']}"
+        )
+        c_dict = contract_rep.to_dict()
+        print(
+            f"  Contracts        : proved={c_dict['proved_count']}, "
+            f"runtime_checked={c_dict['runtime_checked_count']}, certs={c_dict['certificate_count']}"
+        )
+        print(
+            f"  AARA Stack HWM   : max={aara_summary['max_hwm_bytes_const']} B "
+            f"(all_dual_verified={aara_summary['all_dual_verified']})"
+        )
+        if phase_rep is not None:
+            print(f"  Phase Scheduler  : {len(phase_rep.phase_footprints)} phase(s), {len(phase_rep.schedules)} schedule(s)")
+        if dbsp_rep is not None:
+            print(f"  DBSP Views       : {len(dbsp_rep.views)} incremental view(s)")
+        print(
+            f"  RAM Budget       : {mem_rep.total_bytes} B / {mem_rep.budget_bytes} B "
+            f"(overlay={mem_rep.overlay_bytes} B, saved={mem_rep.overlay_plan.saved_bytes} B, "
+            f"{'PASS' if mem_rep.is_ok else 'FAIL [E5601]'})"
+        )
+        print(
+            f"  Farkas Certs     : {farkas_summary['total_count']} total "
+            f"(bce/par={farkas_summary['bce_par_count']}, contract={farkas_summary['contract_count']})"
+        )
+        if kolmogorov_luts["candidate_count"] > 0:
+            print(
+                f"  Kolmogorov LUTs  : {kolmogorov_luts['candidate_count']} candidate(s), "
+                f"{kolmogorov_luts['total_raw_bytes']} B -> {kolmogorov_luts['total_packed_bytes']} B "
+                f"(save {kolmogorov_luts['total_saved_bytes']} B)"
+            )
+            for cand in kolmogorov_luts["candidates"]:
+                print(
+                    f"    - {cand['const_name']}[{cand['length']}]: family={cand['family']}, "
+                    f"{cand['raw_bytes']} B -> {cand['packed_bytes']} B (save {cand['saved_bytes']} B)"
+                )
+        else:
+            print("  Kolmogorov LUTs  : 0 const integer arrays >= 64 elems")
+        if ns.emit_cert is not None:
+            print(f"  Proof Bundle     : wrote `{ns.emit_cert}`")
+        for d in mem_diags:
+            print(f"error[{d.code}]: {d.message}", file=sys.stderr)
+    return rc
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -3487,6 +4089,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_pack(raw_argv[1:], prog=cli_prog)
         if sub == "mem-plan":
             return cmd_mem_plan(raw_argv[1:], prog=cli_prog)
+        if sub == "audit":
+            return cmd_audit(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -3636,6 +4240,7 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
+                ram_budget=ns.ram_budget,
             )
         except ZcError as err:
             final_diags: Sequence[Diagnostic] = err.diagnostics
@@ -3705,5 +4310,6 @@ __all__ = [
     "cmd_agent_loop",
     "cmd_pack",
     "cmd_mem_plan",
+    "cmd_audit",
     "main",
 ]

@@ -68,8 +68,10 @@ from zclang.contract_verifier import (
     format_expr_short,
     verify_contracts,
 )
+from zclang.diag_explain import get_explanation
 from zclang.diag_fix import apply_text_edits
 from zclang.errors import (
+    EXIT_AARA,
     EXIT_OK,
     EXIT_TYPE,
     Diagnostic,
@@ -79,7 +81,10 @@ from zclang.errors import (
     exit_code_for_diagnostics,
     format_diagnostics_ai,
 )
+from zclang.loop_fusion import analyze_loop_fusion
+from zclang.mem_budget import analyze_program_mem_budget, extract_program_ram_budgets
 from zclang.parser import parse_source
+from zclang.phase_scheduler import analyze_phase_schedules
 from zclang.qtt_regions import analyze_qtt_regions
 from zclang.storage_coloring import analyze_storage_coloring
 from zclang.typecheck import (
@@ -1619,13 +1624,26 @@ def _diag_list_to_ai_dicts(
     return list(parsed.get("diagnostics", []))
 
 
+def _build_diag_explain(diagnostics: Sequence[Diagnostic]) -> Dict[str, Dict[str, Any]]:
+    """Collect structured `diag_explain` entries for active diagnostic error/warning codes."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for d in diagnostics:
+        if d.code in out:
+            continue
+        exp = get_explanation(d.code)
+        if exp is not None:
+            out[d.code] = exp.to_dict()
+    return out
+
+
 def run_agent_loop(
     source: str,
     filename: str = "<input>",
     *,
     strict_contracts: bool = False,
+    ram_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Single-call sub-50ms oracle combining diagnostics, holes, synthesized fixes, and contracts."""
+    """Single-call sub-50ms oracle combining diagnostics, holes, synthesized fixes, contracts, AARA, fusion, RAM budget, and diag_explain."""
     t0_ns = time.perf_counter_ns()
     empty_contracts: Dict[str, Any] = {
         "total_obligations": 0,
@@ -1633,6 +1651,18 @@ def run_agent_loop(
         "runtime_checked_count": 0,
         "certificate_count": 0,
         "obligations": [],
+    }
+    empty_aara: Dict[str, Any] = {
+        "status": "skipped",
+        "function_count": 0,
+        "max_hwm_bytes": 0,
+        "all_dual_verified": False,
+        "functions": {},
+    }
+    empty_fusion: Dict[str, Any] = {
+        "fused_group_count": 0,
+        "elided_temp_count": 0,
+        "contracted_temps": [],
     }
 
     # 1. Parse
@@ -1647,6 +1677,10 @@ def run_agent_loop(
             "holes": [],
             "synthesized_fixes": [],
             "contracts": empty_contracts,
+            "aara": empty_aara,
+            "fusion": empty_fusion,
+            "ram_budget": None,
+            "diag_explain": _build_diag_explain(err.diagnostics),
             "proof_cert_ready": False,
             "elapsed_ms": _elapsed_ms_since(t0_ns),
         }
@@ -1717,6 +1751,10 @@ def run_agent_loop(
             "holes": [h.to_dict() for h in inspected_holes],
             "synthesized_fixes": [s.to_dict() for s in synth_fixes],
             "contracts": empty_contracts,
+            "aara": empty_aara,
+            "fusion": empty_fusion,
+            "ram_budget": None,
+            "diag_explain": _build_diag_explain(all_diags),
             "proof_cert_ready": False,
             "elapsed_ms": _elapsed_ms_since(t0_ns),
         }
@@ -1731,23 +1769,83 @@ def run_agent_loop(
             "holes": [],
             "synthesized_fixes": [],
             "contracts": empty_contracts,
+            "aara": empty_aara,
+            "fusion": empty_fusion,
+            "ram_budget": None,
+            "diag_explain": _build_diag_explain(all_diags),
             "proof_cert_ready": False,
             "elapsed_ms": _elapsed_ms_since(t0_ns),
         }
 
-    # 5. Full static verification passes (QTT/Regions, Storage, Contracts, AARA)
+    # 5. Full static verification passes (QTT/Regions -> Loop Fusion -> Storage -> Contracts -> AARA -> RAM Budget)
     contracts_summary = empty_contracts
+    aara_summary = empty_aara
+    fusion_summary = empty_fusion
+    ram_budget_summary: Optional[Dict[str, Any]] = None
     try:
         qr = analyze_qtt_regions(prog, tc)
         all_diags.extend(qr.warnings)
-        sc = analyze_storage_coloring(prog, tc, qr)
+        fusion_rep = analyze_loop_fusion(prog, tc, qr)
+        fusion_summary = {
+            "fused_group_count": len(fusion_rep.groups),
+            "elided_temp_count": len(fusion_rep.elided_let_ids),
+            "contracted_temps": [
+                ct.var_name for g in fusion_rep.groups for ct in g.contracted_temps
+            ],
+        }
+        elided_lets: Optional[Set[int]] = (
+            fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
+        )
+        sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
         all_diags.extend(sc.warnings)
         contract_rep = verify_contracts(prog, tc, strict=strict_contracts)
         all_diags.extend(contract_rep.warnings)
         contracts_summary = contract_rep.to_dict()
-        _aara = verify_aara_bounds(prog, tc, qr)
+        aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
+        aara_summary = {
+            "status": "ok",
+            "function_count": len(aara.functions),
+            "max_hwm_bytes": max(
+                (c.hwm_bytes_const for c in aara.functions.values()), default=0
+            ),
+            "all_dual_verified": all(c.dual_verified for c in aara.functions.values()),
+            "functions": {
+                fn_name: {
+                    "hwm_bytes_const": c.hwm_bytes_const,
+                    "hwm_expr_desc": c.hwm_expr_desc,
+                    "lp_status": c.lp_status,
+                    "dual_verified": c.dual_verified,
+                }
+                for fn_name, c in aara.functions.items()
+            },
+        }
+        if ram_budget is not None or extract_program_ram_budgets(prog):
+            phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
+            ram_rep = analyze_program_mem_budget(
+                prog,
+                tc,
+                sc,
+                aara,
+                phase_rep=phase_rep,
+                fusion_rep=fusion_rep,
+                ram_budget_override=ram_budget,
+                enforce=False,
+            )
+            ram_budget_summary = ram_rep.to_dict()
+            all_diags.extend(ram_rep.diagnostics)
     except ZcError as err:
         all_diags.extend(err.diagnostics)
+        err_aara = (
+            {
+                "status": "error",
+                "function_count": 0,
+                "max_hwm_bytes": 0,
+                "all_dual_verified": False,
+                "functions": {},
+            }
+            if any(d.code.startswith("E50") for d in err.diagnostics)
+            else aara_summary
+        )
         return {
             "status": "error",
             "file": filename,
@@ -1756,22 +1854,32 @@ def run_agent_loop(
             "holes": [],
             "synthesized_fixes": [],
             "contracts": contracts_summary,
+            "aara": err_aara,
+            "fusion": fusion_summary,
+            "ram_budget": ram_budget_summary,
+            "diag_explain": _build_diag_explain(all_diags),
             "proof_cert_ready": False,
             "elapsed_ms": _elapsed_ms_since(t0_ns),
         }
 
+    has_err = any(d.is_error() for d in all_diags)
+    final_rc = EXIT_AARA if has_err else EXIT_OK
     proof_ready = (
         contracts_summary["runtime_checked_count"] == 0
-        and not any(d.is_error() for d in all_diags)
+        and not has_err
     )
     return {
-        "status": "ok",
+        "status": "error" if has_err else "ok",
         "file": filename,
-        "exit_code": EXIT_OK,
+        "exit_code": final_rc,
         "diagnostics": _diag_list_to_ai_dicts(all_diags, source=source),
         "holes": [],
         "synthesized_fixes": [],
         "contracts": contracts_summary,
+        "aara": aara_summary,
+        "fusion": fusion_summary,
+        "ram_budget": ram_budget_summary,
+        "diag_explain": _build_diag_explain(all_diags),
         "proof_cert_ready": proof_ready,
         "elapsed_ms": _elapsed_ms_since(t0_ns),
     }

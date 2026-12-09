@@ -727,10 +727,16 @@ def _analyze_function(
     *,
     max_bipolar_lanes: int = ZC_MB_MAX_LANES,
     spill_to_vm_lane: bool = False,
+    elided_let_ids: Optional[Set[int]] = None,
 ) -> FnStorageReport:
     eff_max_lanes = max(1, max_bipolar_lanes)
     eff_max_colors = 2 * eff_max_lanes
-    keyed_ivs = _assign_unique_keys(fn_qr.intervals)
+    raw_intervals = (
+        tuple(iv for iv in fn_qr.intervals if iv.ast_node_id not in elided_let_ids)
+        if elided_let_ids
+        else fn_qr.intervals
+    )
+    keyed_ivs = _assign_unique_keys(raw_intervals)
     interval_order: List[str] = [k for k, _ in keyed_ivs]
 
     decisions: Dict[str, VarStorageDecision] = {}
@@ -1104,6 +1110,7 @@ def analyze_storage_coloring(
     *,
     max_bipolar_lanes: int = ZC_MB_MAX_LANES,
     spill_to_vm_lane: bool = False,
+    elided_let_ids: Optional[Set[int]] = None,
 ) -> StorageColorReport:
     """Run Pass 3: O(I) storage-coloring inference & FBIP reuse analysis."""
     expr_by_id, match_by_id = _index_program_nodes(prog)
@@ -1120,6 +1127,7 @@ def analyze_storage_coloring(
             fbip_enums=fbip_enums,
             max_bipolar_lanes=max_bipolar_lanes,
             spill_to_vm_lane=spill_to_vm_lane,
+            elided_let_ids=elided_let_ids,
         )
         functions[fn_name] = fn_rep
         all_warnings.extend(fn_rep.warnings)

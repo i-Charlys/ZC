@@ -40,6 +40,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "zcvid_gf256_simd.h"
+
 #if defined(_MSC_VER) && !defined(ZC_UMEM_FORCE_SWAR)
 #include <intrin.h>
 #endif
@@ -246,6 +248,31 @@ static inline bool zc_cat_gf256_madd_reg(ZcCatalyticBorrow *cat, size_t dst_idx,
     }
     uint8_t prod = zc_cat_gf256_mul(cat->buf[src_idx], coeff);
     cat->buf[dst_idx] = (uint8_t)(cat->buf[dst_idx] ^ prod);
+    return true;
+}
+
+/* 16/32-lane vectorized Catalytic GF(256) shear gate (polynomial 0x1B):
+ *   dirty_dst[i] ^= gf256_mul(src[i], coeff, 0x1B)   for 0 <= i < len.
+ * Rejects overlapping `dirty_dst`/`src` slices to guarantee a strict self-inverse
+ * transvection: applying twice restores 100% of `dirty_dst` verbatim (memcmp == 0). */
+static inline bool zc_cat_gf256_madd_slice(uint8_t *dirty_dst,
+                                           const uint8_t *src,
+                                           size_t len,
+                                           uint8_t coeff) {
+    if (len == 0u) {
+        return true;
+    }
+    if (dirty_dst == NULL || src == NULL) {
+        return false;
+    }
+    uintptr_t d_lo = (uintptr_t)dirty_dst;
+    uintptr_t s_lo = (uintptr_t)src;
+    if (d_lo == s_lo ||
+        (d_lo < s_lo && (s_lo - d_lo) < (uintptr_t)len) ||
+        (s_lo < d_lo && (d_lo - s_lo) < (uintptr_t)len)) {
+        return false;
+    }
+    zc_gf256_muladd_buf(dirty_dst, src, len, coeff, ZC_GF256_POLY_0X1B);
     return true;
 }
 

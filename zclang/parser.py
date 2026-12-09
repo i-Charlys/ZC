@@ -387,7 +387,17 @@ class Parser:
         )
 
     def _parse_attr_arg(self) -> AttrArg:
-        key_tok = self._expect_ident_like("expected identifier in attribute argument")
+        if self._at(TokenKind.INT_LIT):
+            val_tok = self._advance()
+            assert val_tok.int_value is not None
+            if val_tok.int_suffix is not None:
+                raise ZcError.single(
+                    code="E1007",
+                    message="attribute integer argument cannot have a type suffix",
+                    span=val_tok.span,
+                )
+            return AttrArg(key=None, value=val_tok.int_value, span=val_tok.span)
+        key_tok = self._expect_ident_like("expected identifier or integer in attribute argument")
         if self._at(TokenKind.EQ):
             self._advance()
             val_tok = self._cur()

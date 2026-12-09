@@ -310,9 +310,16 @@ static inline void zc_bridge_cpu_relax(void) {
 #define ZC_BRIDGE_FNV1A_OFFSET       0xCBF29CE484222325ULL
 #define ZC_BRIDGE_FNV1A_PRIME        0x00000100000001B3ULL
 
-/* Dual-RNS 31-bit prime moduli (BabyBear & KoalaBear): (P-1)^2 + 256 < 2^62 (zero __int128) */
+/* Dual-RNS 31-bit prime moduli (BabyBear & KoalaBear): (P-1)^2 + 2048*(P-1) + (2^32-1)*P < 2^64 */
 #define ZC_BRIDGE_PMAC_P1            2013265921u /* BabyBear: 15 * 2^27 + 1 */
 #define ZC_BRIDGE_PMAC_P2            2130706433u /* KoalaBear: 127 * 2^24 + 1 */
+/* 2-adic Hensel odd inverses (-P^{-1} mod 2^32) & R mod P, R^2 mod P (R = 2^32) for Zero-DIV REDC */
+#define ZC_BRIDGE_PMAC_P1_NEG_INV    0x77FFFFFFu /* (P1 * 0x77FFFFFF) mod 2^32 == 2^32 - 1 */
+#define ZC_BRIDGE_PMAC_P2_NEG_INV    0x7EFFFFFFu /* (P2 * 0x7EFFFFFF) mod 2^32 == 2^32 - 1 */
+#define ZC_BRIDGE_PMAC_P1_R          268435454u  /* 2^32 mod P1 */
+#define ZC_BRIDGE_PMAC_P2_R          33554430u   /* 2^32 mod P2 */
+#define ZC_BRIDGE_PMAC_P1_R2         1172168163u /* 2^64 mod P1 */
+#define ZC_BRIDGE_PMAC_P2_R2         402124772u  /* 2^64 mod P2 */
 
 #define ZC_BRIDGE_MAX_PAYLOAD_LIMIT  (64u * 1024u * 1024u)
 #define ZC_BRIDGE_DATA_OFFSET        (ZC_BRIDGE_CACHELINE * 2u)
@@ -521,11 +528,58 @@ static inline void zc_bridge_polymac_derive_keys(
 }
 
 typedef struct ZcBridgePolyMacKey {
-    uint32_t k1_pow[8]; /* k1^1 .. k1^8 mod P1 */
-    uint32_t k2_pow[8]; /* k2^1 .. k2^8 mod P2 */
+    uint32_t k1_pow[8];       /* k1^1 .. k1^8 mod P1 */
+    uint32_t k2_pow[8];       /* k2^1 .. k2^8 mod P2 */
+    uint32_t k1_mont_pow[9];  /* (k1^0 * R) .. (k1^8 * R) mod P1 (zero-conversion REDC!) */
+    uint32_t k2_mont_pow[9];  /* (k2^0 * R) .. (k2^8 * R) mod P2 (zero-conversion REDC!) */
     uint32_t nonce1;
     uint32_t nonce2;
 } ZcBridgePolyMacKey;
+
+/* Zero-DIV 2-adic Montgomery reduction (R = 2^32) for BabyBear & KoalaBear.
+ * Precondition: x < 2^31 * P (guaranteed: max 8B Horner sum < (P + 2048) * P < 2^31 * P,
+ * and x + (2^32 - 1) * P < 1.37e19 < UINT64_MAX; zero __int128, zero hardware / or %). */
+static inline uint32_t zc_bridge_mont_redc_p1(uint64_t x) {
+    uint32_t q = (uint32_t)x * ZC_BRIDGE_PMAC_P1_NEG_INV;
+    uint32_t t = (uint32_t)((x + (uint64_t)q * (uint64_t)ZC_BRIDGE_PMAC_P1) >> 32u);
+    return (t >= ZC_BRIDGE_PMAC_P1) ? (t - ZC_BRIDGE_PMAC_P1) : t;
+}
+
+static inline uint32_t zc_bridge_mont_redc_p2(uint64_t x) {
+    uint32_t q = (uint32_t)x * ZC_BRIDGE_PMAC_P2_NEG_INV;
+    uint32_t t = (uint32_t)((x + (uint64_t)q * (uint64_t)ZC_BRIDGE_PMAC_P2) >> 32u);
+    return (t >= ZC_BRIDGE_PMAC_P2) ? (t - ZC_BRIDGE_PMAC_P2) : t;
+}
+
+static inline void zc_bridge_polymac_prepare_from_derived(
+    uint32_t k1,
+    uint32_t k2,
+    uint32_t nonce1,
+    uint32_t nonce2,
+    ZcBridgePolyMacKey *out
+) {
+    out->nonce1 = nonce1;
+    out->nonce2 = nonce2;
+    out->k1_mont_pow[0] = ZC_BRIDGE_PMAC_P1_R;
+    out->k2_mont_pow[0] = ZC_BRIDGE_PMAC_P2_R;
+    uint32_t m1 = zc_bridge_mont_redc_p1((uint64_t)k1 * (uint64_t)ZC_BRIDGE_PMAC_P1_R2);
+    uint32_t m2 = zc_bridge_mont_redc_p2((uint64_t)k2 * (uint64_t)ZC_BRIDGE_PMAC_P2_R2);
+    out->k1_mont_pow[1] = m1;
+    out->k2_mont_pow[1] = m2;
+    out->k1_pow[0] = k1;
+    out->k2_pow[0] = k2;
+    uint32_t cur1 = m1;
+    uint32_t cur2 = m2;
+    uint32_t i;
+    for (i = 2u; i <= 8u; ++i) {
+        cur1 = zc_bridge_mont_redc_p1((uint64_t)cur1 * (uint64_t)m1);
+        cur2 = zc_bridge_mont_redc_p2((uint64_t)cur2 * (uint64_t)m2);
+        out->k1_mont_pow[i] = cur1;
+        out->k2_mont_pow[i] = cur2;
+        out->k1_pow[i - 1u] = zc_bridge_mont_redc_p1((uint64_t)cur1);
+        out->k2_pow[i - 1u] = zc_bridge_mont_redc_p2((uint64_t)cur2);
+    }
+}
 
 static inline void zc_bridge_polymac_prepare_key(
     uint64_t raw_key1,
@@ -534,18 +588,19 @@ static inline void zc_bridge_polymac_prepare_key(
 ) {
     uint32_t k1 = 0u;
     uint32_t k2 = 0u;
-    zc_bridge_polymac_derive_keys(raw_key1, raw_key2, &k1, &k2, &out->nonce1, &out->nonce2);
-    out->k1_pow[0] = k1;
-    out->k2_pow[0] = k2;
-    uint32_t i;
-    for (i = 1u; i < 8u; ++i) {
-        out->k1_pow[i] = (uint32_t)(((uint64_t)out->k1_pow[i - 1u] * (uint64_t)k1) %
-                                    (uint64_t)ZC_BRIDGE_PMAC_P1);
-        out->k2_pow[i] = (uint32_t)(((uint64_t)out->k2_pow[i - 1u] * (uint64_t)k2) %
-                                    (uint64_t)ZC_BRIDGE_PMAC_P2);
-    }
+    uint32_t nonce1 = 0u;
+    uint32_t nonce2 = 0u;
+    zc_bridge_polymac_derive_keys(raw_key1, raw_key2, &k1, &k2, &nonce1, &nonce2);
+    zc_bridge_polymac_prepare_from_derived(k1, k2, nonce1, nonce2, out);
 }
 
+/*
+ * Zero-DIV 2-adic Montgomery PolyMAC Update (8-Byte Horner Blocked):
+ * Because `k_mont_pow[j] = (k^j * R) mod P`, every 8-byte step computes:
+ *   REDC(h * (k^8 * R) + sum_{j=0..7} (b_j + 1) * (k^{7-j} * R))
+ *   == (h * k^8 + sum_{j=0..7} (b_j + 1) * k^{7-j}) mod P
+ * directly in canonical [0, P-1] form with ZERO entry/exit conversions and ZERO / or %.
+ */
 static inline void zc_bridge_polymac_update_prepared(
     const uint8_t *data,
     size_t len,
@@ -555,22 +610,8 @@ static inline void zc_bridge_polymac_update_prepared(
 ) {
     uint64_t h1 = (uint64_t)(*io_h1);
     uint64_t h2 = (uint64_t)(*io_h2);
-    const uint64_t p1_1 = (uint64_t)pmk->k1_pow[0];
-    const uint64_t p1_2 = (uint64_t)pmk->k1_pow[1];
-    const uint64_t p1_3 = (uint64_t)pmk->k1_pow[2];
-    const uint64_t p1_4 = (uint64_t)pmk->k1_pow[3];
-    const uint64_t p1_5 = (uint64_t)pmk->k1_pow[4];
-    const uint64_t p1_6 = (uint64_t)pmk->k1_pow[5];
-    const uint64_t p1_7 = (uint64_t)pmk->k1_pow[6];
-    const uint64_t p1_8 = (uint64_t)pmk->k1_pow[7];
-    const uint64_t p2_1 = (uint64_t)pmk->k2_pow[0];
-    const uint64_t p2_2 = (uint64_t)pmk->k2_pow[1];
-    const uint64_t p2_3 = (uint64_t)pmk->k2_pow[2];
-    const uint64_t p2_4 = (uint64_t)pmk->k2_pow[3];
-    const uint64_t p2_5 = (uint64_t)pmk->k2_pow[4];
-    const uint64_t p2_6 = (uint64_t)pmk->k2_pow[5];
-    const uint64_t p2_7 = (uint64_t)pmk->k2_pow[6];
-    const uint64_t p2_8 = (uint64_t)pmk->k2_pow[7];
+    const uint32_t *m1 = pmk->k1_mont_pow;
+    const uint32_t *m2 = pmk->k2_mont_pow;
     size_t i = 0u;
     while (i + 8u <= len) {
         uint64_t x0 = (uint64_t)data[i + 0u] + 1ULL;
@@ -581,19 +622,22 @@ static inline void zc_bridge_polymac_update_prepared(
         uint64_t x5 = (uint64_t)data[i + 5u] + 1ULL;
         uint64_t x6 = (uint64_t)data[i + 6u] + 1ULL;
         uint64_t x7 = (uint64_t)data[i + 7u] + 1ULL;
-        /* Worst-case sum: (P2-1)^2 + 7*256*(P2-1) + 256 < 2^62.1 < UINT64_MAX (zero overflow) */
-        uint64_t t1 = x0 * p1_7 + x1 * p1_6 + x2 * p1_5 + x3 * p1_4 +
-                      x4 * p1_3 + x5 * p1_2 + x6 * p1_1 + x7;
-        uint64_t t2 = x0 * p2_7 + x1 * p2_6 + x2 * p2_5 + x3 * p2_4 +
-                      x4 * p2_3 + x5 * p2_2 + x6 * p2_1 + x7;
-        h1 = (h1 * p1_8 + t1) % (uint64_t)ZC_BRIDGE_PMAC_P1;
-        h2 = (h2 * p2_8 + t2) % (uint64_t)ZC_BRIDGE_PMAC_P2;
+        uint64_t t1 = x0 * (uint64_t)m1[7] + x1 * (uint64_t)m1[6] +
+                      x2 * (uint64_t)m1[5] + x3 * (uint64_t)m1[4] +
+                      x4 * (uint64_t)m1[3] + x5 * (uint64_t)m1[2] +
+                      x6 * (uint64_t)m1[1] + x7 * (uint64_t)m1[0];
+        uint64_t t2 = x0 * (uint64_t)m2[7] + x1 * (uint64_t)m2[6] +
+                      x2 * (uint64_t)m2[5] + x3 * (uint64_t)m2[4] +
+                      x4 * (uint64_t)m2[3] + x5 * (uint64_t)m2[2] +
+                      x6 * (uint64_t)m2[1] + x7 * (uint64_t)m2[0];
+        h1 = (uint64_t)zc_bridge_mont_redc_p1(h1 * (uint64_t)m1[8] + t1);
+        h2 = (uint64_t)zc_bridge_mont_redc_p2(h2 * (uint64_t)m2[8] + t2);
         i += 8u;
     }
     while (i < len) {
         uint64_t b1 = (uint64_t)data[i] + 1ULL;
-        h1 = (h1 * p1_1 + b1) % (uint64_t)ZC_BRIDGE_PMAC_P1;
-        h2 = (h2 * p2_1 + b1) % (uint64_t)ZC_BRIDGE_PMAC_P2;
+        h1 = (uint64_t)zc_bridge_mont_redc_p1(h1 * (uint64_t)m1[1] + b1 * (uint64_t)m1[0]);
+        h2 = (uint64_t)zc_bridge_mont_redc_p2(h2 * (uint64_t)m2[1] + b1 * (uint64_t)m2[0]);
         ++i;
     }
     *io_h1 = (uint32_t)h1;
@@ -782,10 +826,11 @@ static inline uint64_t zc_bridge_read_once_and_fnv1a(
 }
 
 /*
- * Fused Single-Pass Read-Once + Keyed Dual-RNS PolyMAC (8-Byte Horner Blocked):
+ * Fused Single-Pass Read-Once + Keyed Dual-RNS PolyMAC (8-Byte Zero-DIV Montgomery):
  * Fetches EVERY byte from shared memory EXACTLY ONCE via `volatile`, stores it
- * into `dst`, and reduces both BabyBear/KoalaBear lanes every 8 bytes (zero overflow,
- * bit-for-bit identical to byte-by-byte PolyMAC).
+ * into `dst`, and reduces both BabyBear/KoalaBear lanes directly in canonical
+ * [0, P-1] form via 2-adic Montgomery REDC (ZERO entry/exit conversions, ZERO / or %,
+ * bit-for-bit identical to naive byte-by-byte PolyMAC).
  */
 static inline uint64_t zc_bridge_read_once_and_polymac_prepared(
     uint8_t *dst,
@@ -798,22 +843,8 @@ static inline uint64_t zc_bridge_read_once_and_polymac_prepared(
     volatile const uint8_t *vsrc = (volatile const uint8_t *)shm_src;
     uint64_t h1 = (uint64_t)init_h1;
     uint64_t h2 = (uint64_t)init_h2;
-    const uint64_t p1_1 = (uint64_t)pmk->k1_pow[0];
-    const uint64_t p1_2 = (uint64_t)pmk->k1_pow[1];
-    const uint64_t p1_3 = (uint64_t)pmk->k1_pow[2];
-    const uint64_t p1_4 = (uint64_t)pmk->k1_pow[3];
-    const uint64_t p1_5 = (uint64_t)pmk->k1_pow[4];
-    const uint64_t p1_6 = (uint64_t)pmk->k1_pow[5];
-    const uint64_t p1_7 = (uint64_t)pmk->k1_pow[6];
-    const uint64_t p1_8 = (uint64_t)pmk->k1_pow[7];
-    const uint64_t p2_1 = (uint64_t)pmk->k2_pow[0];
-    const uint64_t p2_2 = (uint64_t)pmk->k2_pow[1];
-    const uint64_t p2_3 = (uint64_t)pmk->k2_pow[2];
-    const uint64_t p2_4 = (uint64_t)pmk->k2_pow[3];
-    const uint64_t p2_5 = (uint64_t)pmk->k2_pow[4];
-    const uint64_t p2_6 = (uint64_t)pmk->k2_pow[5];
-    const uint64_t p2_7 = (uint64_t)pmk->k2_pow[6];
-    const uint64_t p2_8 = (uint64_t)pmk->k2_pow[7];
+    const uint32_t *m1 = pmk->k1_mont_pow;
+    const uint32_t *m2 = pmk->k2_mont_pow;
     size_t i = 0u;
     while (i + 8u <= len) {
         uint8_t b0 = vsrc[i + 0u];
@@ -840,19 +871,24 @@ static inline uint64_t zc_bridge_read_once_and_polymac_prepared(
         uint64_t x5 = (uint64_t)b5 + 1ULL;
         uint64_t x6 = (uint64_t)b6 + 1ULL;
         uint64_t x7 = (uint64_t)b7 + 1ULL;
-        uint64_t t1 = x0 * p1_7 + x1 * p1_6 + x2 * p1_5 + x3 * p1_4 +
-                      x4 * p1_3 + x5 * p1_2 + x6 * p1_1 + x7;
-        uint64_t t2 = x0 * p2_7 + x1 * p2_6 + x2 * p2_5 + x3 * p2_4 +
-                      x4 * p2_3 + x5 * p2_2 + x6 * p2_1 + x7;
-        h1 = (h1 * p1_8 + t1) % (uint64_t)ZC_BRIDGE_PMAC_P1;
-        h2 = (h2 * p2_8 + t2) % (uint64_t)ZC_BRIDGE_PMAC_P2;
+        uint64_t t1 = x0 * (uint64_t)m1[7] + x1 * (uint64_t)m1[6] +
+                      x2 * (uint64_t)m1[5] + x3 * (uint64_t)m1[4] +
+                      x4 * (uint64_t)m1[3] + x5 * (uint64_t)m1[2] +
+                      x6 * (uint64_t)m1[1] + x7 * (uint64_t)m1[0];
+        uint64_t t2 = x0 * (uint64_t)m2[7] + x1 * (uint64_t)m2[6] +
+                      x2 * (uint64_t)m2[5] + x3 * (uint64_t)m2[4] +
+                      x4 * (uint64_t)m2[3] + x5 * (uint64_t)m2[2] +
+                      x6 * (uint64_t)m2[1] + x7 * (uint64_t)m2[0];
+        h1 = (uint64_t)zc_bridge_mont_redc_p1(h1 * (uint64_t)m1[8] + t1);
+        h2 = (uint64_t)zc_bridge_mont_redc_p2(h2 * (uint64_t)m2[8] + t2);
         i += 8u;
     }
     while (i < len) {
         uint8_t b = vsrc[i];
         dst[i] = b;
-        h1 = (h1 * p1_1 + (uint64_t)b + 1ULL) % (uint64_t)ZC_BRIDGE_PMAC_P1;
-        h2 = (h2 * p2_1 + (uint64_t)b + 1ULL) % (uint64_t)ZC_BRIDGE_PMAC_P2;
+        uint64_t b1 = (uint64_t)b + 1ULL;
+        h1 = (uint64_t)zc_bridge_mont_redc_p1(h1 * (uint64_t)m1[1] + b1 * (uint64_t)m1[0]);
+        h2 = (uint64_t)zc_bridge_mont_redc_p2(h2 * (uint64_t)m2[1] + b1 * (uint64_t)m2[0]);
         ++i;
     }
     return (h1 << 31) | h2;
@@ -868,17 +904,7 @@ static inline uint64_t zc_bridge_read_once_and_polymac(
     uint32_t k2
 ) {
     ZcBridgePolyMacKey pmk;
-    pmk.k1_pow[0] = k1;
-    pmk.k2_pow[0] = k2;
-    pmk.nonce1 = init_h1;
-    pmk.nonce2 = init_h2;
-    uint32_t i;
-    for (i = 1u; i < 8u; ++i) {
-        pmk.k1_pow[i] = (uint32_t)(((uint64_t)pmk.k1_pow[i - 1u] * (uint64_t)k1) %
-                                   (uint64_t)ZC_BRIDGE_PMAC_P1);
-        pmk.k2_pow[i] = (uint32_t)(((uint64_t)pmk.k2_pow[i - 1u] * (uint64_t)k2) %
-                                   (uint64_t)ZC_BRIDGE_PMAC_P2);
-    }
+    zc_bridge_polymac_prepare_from_derived(k1, k2, init_h1, init_h2, &pmk);
     return zc_bridge_read_once_and_polymac_prepared(dst, shm_src, len, init_h1, init_h2, &pmk);
 }
 

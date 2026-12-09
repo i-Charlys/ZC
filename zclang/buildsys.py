@@ -29,6 +29,11 @@ from zclang.comptime import (
     expand_imports_cimports_and_comptime,
     resolve_target_info,
 )
+from zclang.contract_verifier import verify_contracts
+from zclang.dbsp_compiler import analyze_dbsp_views
+from zclang.loop_fusion import analyze_loop_fusion
+from zclang.mem_budget import analyze_program_mem_budget, extract_program_ram_budgets
+from zclang.phase_scheduler import analyze_phase_schedules
 from zclang.driver import (
     _platform_name_for_target,
     _raise_backend_compile_error,
@@ -1188,11 +1193,31 @@ def build_project(
     prog = monomorphize_program(prog)
     tc = check_program(prog)
     qr = analyze_qtt_regions(prog, tc)
-    sc = analyze_storage_coloring(prog, tc, qr)
-    aara = verify_aara_bounds(prog, tc, qr)
+    fusion_rep = analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
+    elided_lets: Optional[Set[int]] = (
+        fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
+    )
+    sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
+    contract_rep = verify_contracts(prog, tc, strict=False)
+    aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
+    dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
+    phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
+    if extract_program_ram_budgets(prog):
+        analyze_program_mem_budget(
+            prog,
+            tc,
+            sc,
+            aara,
+            phase_rep=phase_rep,
+            fusion_rep=fusion_rep,
+            enforce=True,
+        )
 
     warnings: Tuple[Diagnostic, ...] = tuple(
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings)
+        list(tc.warnings)
+        + list(qr.warnings)
+        + list(sc.warnings)
+        + list(contract_rep.warnings)
     )
     is_lib = mode == "lib"
     c_code = emit_c11(
@@ -1204,6 +1229,10 @@ def build_project(
         lib_mode=is_lib,
         emit_line_directives=eff_debug,
         backend=eff_backend,
+        fusion_report=fusion_rep,
+        contract_report=contract_rep,
+        dbsp_report=dbsp_rep,
+        phase_report=phase_rep,
     )
 
     # Emit header in library mode (only rewrite if changed)
@@ -1871,8 +1900,25 @@ def _run_single_discovered_test(
         prog = monomorphize_program(prog)
         tc = check_program(prog)
         qr = analyze_qtt_regions(prog, tc)
-        sc = analyze_storage_coloring(prog, tc, qr)
-        aara = verify_aara_bounds(prog, tc, qr)
+        fusion_rep = analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
+        elided_lets: Optional[Set[int]] = (
+            fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
+        )
+        sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
+        contract_rep = verify_contracts(prog, tc, strict=False)
+        aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
+        dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
+        phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
+        if extract_program_ram_budgets(prog):
+            analyze_program_mem_budget(
+                prog,
+                tc,
+                sc,
+                aara,
+                phase_rep=phase_rep,
+                fusion_rep=fusion_rep,
+                enforce=True,
+            )
         aara_status = f"AARA: OK ({len(aara.functions)} fns)"
         c_code = emit_c11(
             prog,
@@ -1883,6 +1929,10 @@ def _run_single_discovered_test(
             lib_mode=False,
             emit_line_directives=debug_info,
             backend=eff_backend,
+            fusion_report=fusion_rep,
+            contract_report=contract_rep,
+            dbsp_report=dbsp_rep,
+            phase_report=phase_rep,
         )
 
         manifest_c_sources: List[str] = []

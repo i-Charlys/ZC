@@ -1,6 +1,6 @@
 // std/cpu.zc — Multi-CPU NUMA Topology, Scheduling, AMAC & Morton 2D Locality (ZC 5.1)
 
-pub const MAX_THREADS: u32 := 64u32
+pub const MAX_THREADS: u32 := 512u32
 pub const MAX_NUMA_NODES: u32 := 16u32
 pub const DEQUE_CAPACITY: u32 := 256u32
 pub const AMAC_DEFAULT_K: u32 := 16u32

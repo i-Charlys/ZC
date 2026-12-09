@@ -1,0 +1,400 @@
+// std/interconnect.zc — ZC Flagship Fused Cross-Subsystem AI Runtime Fabric.
+// Canonical zero-mut wrapper over `csrc/zcvid_ai_fabric.h`.
+// Bridges:
+//   1. BitNet-1.58b x Chamber-Conditioned Tropical-Ring DBSP + Incremental PolyMAC
+//   2. Polymorphic Hybrid Sub-1-Bit MoE FFN + FP4 E2M1 Cold CoW KV-Page Compression
+//   3. Authenticated Incremental DBSP + Quorum11 Replicated State Cluster
+
+cimport "zcvid_quorum_spectral.h"
+cimport "zcvid_ai_fabric.h"
+
+pub const FABRIC_OK: i32 := 0i32
+pub const FABRIC_ERR_ARG: i32 := -1i32
+pub const FABRIC_ERR_BOUNDS: i32 := -2i32
+pub const FABRIC_ERR_SCRATCH: i32 := -3i32
+pub const FABRIC_ERR_MISMATCH: i32 := -4i32
+pub const FABRIC_ERR_STATE: i32 := -5i32
+
+pub const FABRIC_CLUSTER_REPLICAS: u32 := 11u32
+
+// --- Engine 1: BitNet-1.58b x Tropical-Ring DBSP + Incremental PolyMAC ---
+
+pub fn bitnet_trop_col_bytes(m: u32) -> u32 {
+    zc_bitnet_trop_col_bytes(m)
+}
+
+pub fn bitnet_trop_weight_bytes(m: u32, n: u32) -> u64 {
+    u64(zc_bitnet_trop_weight_bytes(m, n))
+}
+
+pub fn bitnet_trop_state_u64s() -> u64 {
+    u64(zc_bitnet_trop_state_u64s())
+}
+
+pub fn bitnet_trop_place(buf: u64[]) -> ZcBitNetTropDbsp {
+    zc_bitnet_trop_place_u64(as_ptr(buf), u64(buf.len))
+}
+
+pub fn bitnet_trop_pack_row_major(
+    const w_i8: i8[],
+    m: u32,
+    n: u32,
+    out_packed: u8[],
+) -> i32 ! i32 {
+    rc := zc_bitnet_trop_pack_row_major(
+        as_ptr(w_i8),
+        m,
+        n,
+        as_mut_bytes_ptr(out_packed),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet_trop_pack_col_major(
+    const w_i8: i8[],
+    m: u32,
+    n: u32,
+    out_col_packed: u8[],
+) -> i32 ! i32 {
+    rc := zc_bitnet_trop_pack_col_major(
+        as_ptr(w_i8),
+        m,
+        n,
+        as_mut_bytes_ptr(out_col_packed),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet_trop_dense_relu_raw(
+    const w_row_packed: u8[],
+    m: u32,
+    n: u32,
+    const x: i64[],
+    y_out: i64[],
+) -> i32 ! i32 {
+    rc := zc_bitnet_trop_dense_relu_raw(
+        as_bytes_ptr(w_row_packed),
+        m,
+        n,
+        as_ptr(x),
+        as_ptr(y_out),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet_trop_init_raw(
+    layer: ZcBitNetTropDbsp,
+    const w_row_packed: u8[],
+    m: u32,
+    n: u32,
+    const x_init: i64[],
+    z_buf: i64[],
+    sigma_buf: u8[],
+    s_buf: i64[],
+    y_buf: i64[],
+    polymac_key1: u32,
+    polymac_key2: u32,
+) -> i32 ! i32 {
+    rc := zc_bitnet_trop_init_raw(
+        layer,
+        as_bytes_ptr(w_row_packed),
+        m,
+        n,
+        as_ptr(x_init),
+        as_ptr(z_buf),
+        as_mut_bytes_ptr(sigma_buf),
+        as_ptr(s_buf),
+        as_ptr(y_buf),
+        polymac_key1,
+        polymac_key2,
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet_trop_attach_col_major(
+    layer: ZcBitNetTropDbsp,
+    const w_col_packed: u8[],
+) -> i32 ! i32 {
+    rc := zc_bitnet_trop_attach_col_major(
+        layer,
+        as_bytes_ptr(w_col_packed),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet_trop_attach_polymac_pows(
+    layer: ZcBitNetTropDbsp,
+    k1_pows: u32[],
+    k2_pows: u32[],
+) -> i32 ! i32 {
+    rc := zc_bitnet_trop_attach_polymac_pows(
+        layer,
+        as_ptr(k1_pows),
+        as_ptr(k2_pows),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet_trop_step_sparse(
+    layer: ZcBitNetTropDbsp,
+    const idx: u32[],
+    const dx: i64[],
+    nnz: u32,
+) -> i32 ! i32 {
+    rc := zc_bitnet_trop_step_sparse(
+        layer,
+        as_ptr(idx),
+        as_ptr(dx),
+        nnz,
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bitnet_trop_verify_polymac(layer: ZcBitNetTropDbsp) -> bool {
+    zc_bitnet_trop_verify_polymac(layer)
+}
+
+pub fn bitnet_trop_tag_p1(layer: ZcBitNetTropDbsp) -> u32 {
+    zc_bitnet_trop_tag_p1(layer)
+}
+
+pub fn bitnet_trop_tag_p2(layer: ZcBitNetTropDbsp) -> u32 {
+    zc_bitnet_trop_tag_p2(layer)
+}
+
+// --- Engine 2: Polymorphic Hybrid Sub-1-Bit MoE + FP4 Cold CoW KV-Pages ---
+
+pub fn hybrid_moe_u4_baseline_bytes(
+    num_experts: u32,
+    dim: u32,
+    hidden_dim: u32,
+) -> u64 {
+    u64(zc_hybrid_moe_u4_baseline_bytes(num_experts, dim, hidden_dim))
+}
+
+pub fn hybrid_moe_fp32_baseline_bytes(
+    num_experts: u32,
+    dim: u32,
+    hidden_dim: u32,
+) -> u64 {
+    u64(zc_hybrid_moe_fp32_baseline_bytes(num_experts, dim, hidden_dim))
+}
+
+pub fn hybrid_moe_total_weight_bytes(moe: &ZcHybridSubBitMoe) -> u64 {
+    u64(zc_hybrid_moe_total_weight_bytes(as_ptr(moe)))
+}
+
+pub fn hybrid_moe_scratch_floats(moe: &ZcHybridSubBitMoe) -> u64 {
+    u64(zc_hybrid_moe_scratch_floats(as_ptr(moe)))
+}
+
+pub fn kv_fp4_page_data_bytes(kv_dim: u32) -> u64 {
+    u64(zc_kv_fp4_page_data_bytes(kv_dim))
+}
+
+pub fn kv_fp32_page_data_bytes(kv_dim: u32) -> u64 {
+    u64(zc_kv_fp32_page_data_bytes(kv_dim))
+}
+
+pub fn kv_fp4_page_required_bytes(kv_dim: u32) -> u64 {
+    u64(zc_kv_fp4_page_required_bytes(kv_dim))
+}
+
+pub fn kv_fp4_page_init(
+    page: &ZcKvFp4Page,
+    kv_dim: u32,
+    backing: u8[],
+) -> i32 ! i32 {
+    rc := zc_kv_fp4_page_init(
+        as_ptr(page),
+        kv_dim,
+        as_mut_bytes_ptr(backing),
+        u64(backing.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn kv_fp4_compress_raw_page(
+    const k_tokens_f32: f32[],
+    const v_tokens_f32: f32[],
+    valid_tokens: u32,
+    refcnt: u32,
+    dst_page: &ZcKvFp4Page,
+) -> i32 ! i32 {
+    rc := zc_kv_fp4_compress_raw_page(
+        as_ptr(k_tokens_f32),
+        as_ptr(v_tokens_f32),
+        valid_tokens,
+        refcnt,
+        as_ptr(dst_page),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn kv_fp4_page_attention_scores(
+    page: &ZcKvFp4Page,
+    const q_head: f32[],
+    head_offset: u32,
+    head_dim: u32,
+    inv_sqrt_d: f32,
+    out_scores: f32[],
+) -> i32 ! i32 {
+    rc := zc_kv_fp4_page_attention_scores(
+        as_ptr(page),
+        as_ptr(q_head),
+        head_offset,
+        head_dim,
+        inv_sqrt_d,
+        as_ptr(out_scores),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn kv_fp4_page_weighted_v_accum(
+    page: &ZcKvFp4Page,
+    const probs: f32[],
+    head_offset: u32,
+    head_dim: u32,
+    out_vec: f32[],
+) -> i32 ! i32 {
+    rc := zc_kv_fp4_page_weighted_v_accum(
+        as_ptr(page),
+        as_ptr(probs),
+        head_offset,
+        head_dim,
+        as_ptr(out_vec),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+// --- Engine 3: Authenticated Incremental DBSP + Quorum11 Replicated Cluster ---
+
+pub fn quorum_dbsp_backing_i64s(state_len: u32) -> u64 {
+    u64(zc_quorum_dbsp_backing_i64s(state_len))
+}
+
+pub fn quorum_dbsp_cluster_u64s() -> u64 {
+    u64(zc_quorum_dbsp_cluster_u64s())
+}
+
+pub fn quorum_dbsp_place(buf: u64[]) -> ZcQuorumDbspCluster {
+    zc_quorum_dbsp_place_u64(as_ptr(buf), u64(buf.len))
+}
+
+pub fn quorum_dbsp_init(
+    cluster: ZcQuorumDbspCluster,
+    state_len: u32,
+    replica_states: i64[],
+    const init_state: i64[],
+    polymac_key1: u32,
+    polymac_key2: u32,
+) -> i32 ! i32 {
+    rc := zc_quorum_dbsp_init(
+        cluster,
+        state_len,
+        as_ptr(replica_states),
+        u64(replica_states.len),
+        as_ptr(init_state),
+        polymac_key1,
+        polymac_key2,
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn quorum_dbsp_attach_polymac_pows(
+    cluster: ZcQuorumDbspCluster,
+    k1_pows: u32[],
+    k2_pows: u32[],
+) -> i32 ! i32 {
+    rc := zc_quorum_dbsp_attach_polymac_pows(
+        cluster,
+        as_ptr(k1_pows),
+        as_ptr(k2_pows),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn quorum_dbsp_write_sparse(
+    cluster: ZcQuorumDbspCluster,
+    write_mask: u16,
+    const idx: u32[],
+    const dx: i64[],
+) -> i32 ! i32 {
+    cold if idx.len != dx.len => return Err(FABRIC_ERR_ARG)
+    rc := zc_quorum_dbsp_write_sparse(
+        cluster,
+        write_mask,
+        as_ptr(idx),
+        as_ptr(dx),
+        u64(idx.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn quorum_dbsp_read_witness(
+    cluster: ZcQuorumDbspCluster,
+    read_mask: u16,
+    out_replica: u32[],
+    out_overlap: u16[],
+    out_epoch: u64[],
+    out_tag_p1: u32[],
+    out_tag_p2: u32[],
+) -> i32 ! i32 {
+    cold if u64(out_replica.len) < 1u64 => return Err(FABRIC_ERR_ARG)
+    cold if u64(out_overlap.len) < 1u64 => return Err(FABRIC_ERR_ARG)
+    cold if u64(out_epoch.len) < 1u64 => return Err(FABRIC_ERR_ARG)
+    cold if u64(out_tag_p1.len) < 1u64 => return Err(FABRIC_ERR_ARG)
+    cold if u64(out_tag_p2.len) < 1u64 => return Err(FABRIC_ERR_ARG)
+    rc := zc_quorum_dbsp_read_witness(
+        cluster,
+        read_mask,
+        as_ptr(out_replica),
+        as_ptr(out_overlap),
+        as_ptr(out_epoch),
+        as_ptr(out_tag_p1),
+        as_ptr(out_tag_p2),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn quorum_dbsp_verify_replica_tag(
+    cluster: ZcQuorumDbspCluster,
+    replica_id: u32,
+) -> bool {
+    zc_quorum_dbsp_verify_replica_tag(cluster, replica_id)
+}
+
+pub fn quorum_dbsp_committed_epoch(cluster: ZcQuorumDbspCluster) -> u64 {
+    zc_quorum_dbsp_committed_epoch(cluster)
+}
+
+pub fn quorum_dbsp_committed_tag_p1(cluster: ZcQuorumDbspCluster) -> u32 {
+    zc_quorum_dbsp_committed_tag_p1(cluster)
+}
+
+pub fn quorum_dbsp_committed_tag_p2(cluster: ZcQuorumDbspCluster) -> u32 {
+    zc_quorum_dbsp_committed_tag_p2(cluster)
+}
+
+pub fn fabric_quorum11_mask(idx: u64) -> u16 {
+    zc_quorum11_mask(idx)
+}
+
+pub fn fabric_quorum11_intersects(a: u16, b: u16) -> bool {
+    zc_quorum11_intersects(a, b)
+}
