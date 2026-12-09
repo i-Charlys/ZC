@@ -789,12 +789,113 @@ static void test_byzantine_spectral_stability(void) {
            "K_10 (mu2=10), K_{5,5} (mu2=5), C_6 (mu2=1), K_4 U K_4 (mu2=0) verified (0 floats)\n");
 }
 
+/* ============================================================================
+ * TEST 6 (Wave 3) — eAVID Verify-Before-Decode Redundancy Planner (4x -> 1.5x)
+ * ============================================================================ */
+
+static void test_eavid_redundancy_planner(void) {
+    /* 6a. Compare all 3 regimes for f = 10:
+     *   - Algebraic-only requires n >= 4f+1 = 41 (n=31 rejected!), k = n - 3f = 11 (~3.73x -> 4x)
+     *   - Verified AVID works at n = 3f+1 = 31: k = n - 2f = f+1 = 11 (~2.82x -> 3x)
+     *   - Optimistic eAVID works at n = 3f+1 = 31: k = 2f+1 = 21 (1.476x <= 1.5x!),
+     *     with automatic fallback k_fallback = f+1 = 11 on adversarial epochs. */
+    {
+        ZcEavidPlan p_alg_31  = zc_eavid_plan_params(31u, 10u, false, false);
+        ZcEavidPlan p_alg_41  = zc_eavid_plan_params(41u, 10u, false, false);
+        ZcEavidPlan p_avid_31 = zc_eavid_plan_params(31u, 10u, true,  false);
+        ZcEavidPlan p_eavid   = zc_eavid_plan_params(31u, 10u, true,  true);
+        ZcEavidPlan p_bad_opt = zc_eavid_plan_params(41u, 10u, false, true);
+        bool use_fb = false;
+
+        /* Algebraic-only cannot sustain BFT quorum at n = 3f+1 = 31 */
+        assert(!p_alg_31.valid);
+        assert(p_alg_31.mode == ZC_EAVID_MODE_INVALID);
+        assert(p_alg_31.min_n_required == 41u);
+        assert(p_alg_31.k_algebraic_max == 1u);
+        assert(p_alg_31.k_verified_max == 11u);
+
+        /* Optimistic mode without pre-decode verification is rejected fail-closed */
+        assert(!p_bad_opt.valid);
+
+        /* Algebraic-only at n = 4f+1 = 41 */
+        assert(p_alg_41.valid && p_alg_41.mode == ZC_EAVID_MODE_ALGEBRAIC_ONLY);
+        assert(p_alg_41.k_active == 11u && p_alg_41.k_fallback == 11u);
+        assert(p_alg_41.quorum_chunks == 31u);
+        assert(p_alg_41.expansion_milli == 3727u); /* 41000 / 11 = 3727 (~3.73x) */
+
+        /* Verified AVID at n = 3f+1 = 31: Singleton jump k = n - 2f = f + 1 = 11 */
+        assert(p_avid_31.valid && p_avid_31.mode == ZC_EAVID_MODE_VERIFIED_AVID);
+        assert(p_avid_31.k_active == 11u && p_avid_31.k_fallback == 11u);
+        assert(p_avid_31.parity_chunks == 20u);
+        assert(p_avid_31.expansion_milli == 2818u); /* 31000 / 11 = 2818 (~2.82x) */
+
+        /* Optimistic eAVID at n = 3f+1 = 31: k = 2f+1 = 21, exact 2*n <= 3*k (<= 1.5x!) */
+        assert(p_eavid.valid && p_eavid.mode == ZC_EAVID_MODE_OPTIMISTIC_EAVID);
+        assert(p_eavid.k_active == 21u && p_eavid.k_fallback == 11u);
+        assert(p_eavid.parity_chunks == 10u);
+        assert(p_eavid.expansion_milli == 1476u); /* 31000 / 21 = 1476 <= 1500 (1.5x!) */
+        assert((2u * p_eavid.n) <= (3u * p_eavid.k_active));
+
+        /* Healthy epoch: 21 verified, 0 rejected -> optimistic decode (no fallback) */
+        assert(zc_eavid_verify_chunk_budget(&p_eavid, 21u, 0u, &use_fb));
+        assert(!use_fb);
+
+        /* Adversarial epoch: 1 Byzantine chunk rejected before decode, 15 verified -> automatic fallback! */
+        assert(zc_eavid_verify_chunk_budget(&p_eavid, 15u, 1u, &use_fb));
+        assert(use_fb);
+
+        /* Insufficient verified chunks (< f+1 = 11) -> fail-closed false! */
+        assert(!zc_eavid_verify_chunk_budget(&p_eavid, 10u, 5u, &use_fb));
+
+        /* Over-count (> n) -> fail-closed false! */
+        assert(!zc_eavid_verify_chunk_budget(&p_eavid, 25u, 10u, &use_fb));
+    }
+
+    /* 6b. Sweep f = 1 .. 64 at n = 3f+1 vs n = 4f+1 verifying exact integer bounds */
+    {
+        uint32_t f;
+        for (f = 1u; f <= 64u; ++f) {
+            uint32_t n3 = (3u * f) + 1u;
+            uint32_t n4 = (4u * f) + 1u;
+            ZcEavidPlan p_alg  = zc_eavid_plan_params(n4, f, false, false);
+            ZcEavidPlan p_avid = zc_eavid_plan_params(n3, f, true,  false);
+            ZcEavidPlan p_opt  = zc_eavid_plan_params(n3, f, true,  true);
+
+            assert(p_alg.valid && p_avid.valid && p_opt.valid);
+            /* Singleton jump at same n = 3f+1: k_verified_max - k_algebraic_max == f */
+            assert((p_avid.k_verified_max - p_avid.k_algebraic_max) == f);
+            /* Optimistic eAVID exact expansion <= 1.5x (2*n <= 3*k) for EVERY f >= 1! */
+            assert((2u * p_opt.n) <= (3u * p_opt.k_active));
+            assert(p_opt.expansion_milli <= 1500u);
+            assert(p_opt.k_active == ((2u * f) + 1u));
+            assert(p_opt.k_fallback == (f + 1u));
+            /* Strictly lower expansion: optimistic < verified AVID < algebraic-only */
+            assert(p_opt.expansion_milli < p_avid.expansion_milli);
+            assert(p_avid.expansion_milli < p_alg.expansion_milli);
+        }
+    }
+
+    /* 6c. Edge cases: f=0, n=0, overflow f */
+    {
+        ZcEavidPlan p_f0   = zc_eavid_plan_params(4u, 0u, true, true);
+        ZcEavidPlan p_n0   = zc_eavid_plan_params(0u, 0u, true, false);
+        ZcEavidPlan p_ov   = zc_eavid_plan_params(100u, UINT32_MAX, true, true);
+        assert(p_f0.valid && p_f0.k_active == 4u && p_f0.expansion_milli == 1000u);
+        assert(!p_n0.valid);
+        assert(!p_ov.valid);
+    }
+
+    printf("[PASS] Test 6 — eAVID Verify-Before-Decode Planner: Algebraic (~4x, n>=4f+1) vs "
+           "Verified AVID (~3x, k=f+1) vs Optimistic eAVID (<=1.5x, k=2f+1 + fallback) exact (0 floats)\n");
+}
+
 int main(void) {
     test_quorum11_exhaustive();
     test_codebook_u8_exhaustive();
     test_u128_arithmetic();
     test_spectral_certificates();
     test_byzantine_spectral_stability();
+    test_eavid_redundancy_planner();
     run_benchmarks();
     printf("[PASS] All quorum/codebook/spectral C11 tests completed (sink=%" PRIu64 ").\n",
            (uint64_t)g_bench_sink);

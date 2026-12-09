@@ -1,0 +1,317 @@
+// std/succinct.zc — Pure-ZC Zero-Malloc Succinct Bitvector & LOUDS Tree
+//
+// Canonical zero-mut pure-ZC implementation (0 malloc, 0 cimport):
+//   - SWAR 64-bit popcount (`popcount64`) & word-level `select1_word` / `select0_word`
+//   - Compact `BitVec` with O(1) `rank1` / `rank0` and O(log W) `select1` / `select0`
+//   - Succinct LOUDS tree (`LoudsTree`) with `louds_build`, `louds_degree`,
+//     `louds_first_child`, `louds_nth_child`, and `louds_parent`
+
+pub const SUCCINCT_MAX_WORDS: i64 := 64
+pub const SUCCINCT_MAX_BITS: i64 := 4096
+pub const SUCCINCT_NONE: i64 := -1
+
+pub struct BitVec {
+    pub words: u64[64]
+    pub prefix: u32[65]
+    pub bit_len: i64
+}
+
+pub struct LoudsTree {
+    pub bv: BitVec
+    pub node_count: i64
+}
+
+pub fn popcount64(x: u64) -> u64 {
+    v := x - ((x >> 1u64) & 0x5555_5555_5555_5555u64)
+    v = (v & 0x3333_3333_3333_3333u64) + ((v >> 2u64) & 0x3333_3333_3333_3333u64)
+    v = (v + (v >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    (v *% 0x0101_0101_0101_0101u64) >> 56u64
+}
+
+pub fn select1_word(w: u64, k: u64) -> i64 {
+    rem := k
+    cur := w
+    for bit in 0..64 {
+        if (cur & 1u64) != 0u64 {
+            if rem == 0u64 {
+                return bit
+            }
+            rem -= 1u64
+        }
+        cur = cur >> 1u64
+        if cur == 0u64 {
+            stop
+        }
+    }
+    SUCCINCT_NONE
+}
+
+pub fn select0_word(w: u64, k: u64) -> i64 {
+    select1_word(~w, k)
+}
+
+pub fn bitvec_new() -> BitVec {
+    BitVec {
+        words: [0u64; 64],
+        prefix: [0u32; 65],
+        bit_len: 0,
+    }
+}
+
+pub fn bitvec_clear(bv: &BitVec) {
+    for i in 0..SUCCINCT_MAX_WORDS {
+        bv.words[i] = 0u64
+        bv.prefix[i] = 0u32
+    }
+    bv.prefix[SUCCINCT_MAX_WORDS] = 0u32
+    bv.bit_len = 0
+}
+
+pub fn bitvec_push(bv: &BitVec, bit: bool) -> bool {
+    if bv.bit_len >= SUCCINCT_MAX_BITS {
+        return false
+    }
+    w_idx := bv.bit_len >> 6
+    b_idx := u64(bv.bit_len & 63)
+    if bit {
+        bv.words[w_idx] |= 1u64 << b_idx
+    } else {
+        bv.words[w_idx] &= ~(1u64 << b_idx)
+    }
+    bv.bit_len += 1
+    true
+}
+
+pub fn bitvec_get(bv: &BitVec, pos: i64) -> bool {
+    if pos < 0 || pos >= bv.bit_len {
+        return false
+    }
+    w_idx := pos >> 6
+    b_idx := u64(pos & 63)
+    ((bv.words[w_idx] >> b_idx) & 1u64) != 0u64
+}
+
+pub fn bitvec_set(bv: &BitVec, pos: i64, val: bool) {
+    if pos < 0 || pos >= bv.bit_len {
+        return
+    }
+    w_idx := pos >> 6
+    b_idx := u64(pos & 63)
+    if val {
+        bv.words[w_idx] |= 1u64 << b_idx
+    } else {
+        bv.words[w_idx] &= ~(1u64 << b_idx)
+    }
+}
+
+pub fn bitvec_build_index(bv: &BitVec) {
+    acc: u32 := 0u32
+    bv.prefix[0] = 0u32
+    n_words := (bv.bit_len + 63) >> 6
+    for w in 0..SUCCINCT_MAX_WORDS {
+        if w < n_words {
+            word := bv.words[w]
+            if (w + 1) * 64 > bv.bit_len {
+                rem := u64(bv.bit_len - w * 64)
+                if rem < 64u64 {
+                    word = word & ((1u64 << rem) - 1u64)
+                }
+            }
+            acc += u32(popcount64(word))
+        }
+        bv.prefix[w + 1] = acc
+    }
+}
+
+// O(1) count of 1-bits in half-open interval [0, pos).
+pub fn rank1(bv: &BitVec, pos: i64) -> i64 {
+    if pos <= 0 {
+        return 0
+    }
+    p := pos
+    if p > bv.bit_len {
+        p = bv.bit_len
+    }
+    w_idx := p >> 6
+    b_idx := u64(p & 63)
+    base := i64(bv.prefix[w_idx])
+    if b_idx == 0u64 {
+        return base
+    }
+    mask := (1u64 << b_idx) - 1u64
+    base + i64(popcount64(bv.words[w_idx] & mask))
+}
+
+// O(1) count of 0-bits in half-open interval [0, pos).
+pub fn rank0(bv: &BitVec, pos: i64) -> i64 {
+    if pos <= 0 {
+        return 0
+    }
+    p := pos
+    if p > bv.bit_len {
+        p = bv.bit_len
+    }
+    p - rank1(&bv, p)
+}
+
+// O(log W) 0-based position of the k-th (1-indexed, k >= 1) 1-bit, or SUCCINCT_NONE.
+pub fn select1(bv: &BitVec, k: i64) -> i64 {
+    if k <= 0 || bv.bit_len <= 0 {
+        return SUCCINCT_NONE
+    }
+    n_words := (bv.bit_len + 63) >> 6
+    total_ones := i64(bv.prefix[n_words])
+    if k > total_ones {
+        return SUCCINCT_NONE
+    }
+    lo := 0
+    hi := n_words
+    for _step in 0..8 {
+        if lo >= hi {
+            stop
+        }
+        mid := lo + ((hi - lo) >> 1)
+        if i64(bv.prefix[mid + 1]) < k {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    rem := u64(k - 1 - i64(bv.prefix[lo]))
+    bit_off := select1_word(bv.words[lo], rem)
+    if bit_off < 0 {
+        return SUCCINCT_NONE
+    }
+    pos := (lo << 6) + bit_off
+    if pos >= bv.bit_len {
+        return SUCCINCT_NONE
+    }
+    pos
+}
+
+// O(log W) 0-based position of the k-th (1-indexed, k >= 1) 0-bit, or SUCCINCT_NONE.
+pub fn select0(bv: &BitVec, k: i64) -> i64 {
+    if k <= 0 || bv.bit_len <= 0 {
+        return SUCCINCT_NONE
+    }
+    n_words := (bv.bit_len + 63) >> 6
+    total_zeros := bv.bit_len - i64(bv.prefix[n_words])
+    if k > total_zeros {
+        return SUCCINCT_NONE
+    }
+    lo := 0
+    hi := n_words
+    for _step in 0..8 {
+        if lo >= hi {
+            stop
+        }
+        mid := lo + ((hi - lo) >> 1)
+        zeros_after := (mid + 1) * 64 - i64(bv.prefix[mid + 1])
+        if (mid + 1) * 64 > bv.bit_len {
+            zeros_after = bv.bit_len - i64(bv.prefix[mid + 1])
+        }
+        if zeros_after < k {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    zeros_before := lo * 64 - i64(bv.prefix[lo])
+    rem := u64(k - 1 - zeros_before)
+    bit_off := select0_word(bv.words[lo], rem)
+    if bit_off < 0 {
+        return SUCCINCT_NONE
+    }
+    pos := (lo << 6) + bit_off
+    if pos >= bv.bit_len {
+        return SUCCINCT_NONE
+    }
+    pos
+}
+
+pub fn louds_new() -> LoudsTree {
+    LoudsTree {
+        bv: bitvec_new(),
+        node_count: 0,
+    }
+}
+
+// Build a LOUDS tree from BFS-order node degrees.
+// Encoding: super-root `10`, then for each node: `deg` 1-bits followed by `0`.
+pub fn louds_build(tree: &LoudsTree, const degrees: u32[]) -> bool {
+    n := degrees.len
+    if n <= 0 || 2 * n + 1 > SUCCINCT_MAX_BITS {
+        return false
+    }
+    bitvec_clear(&tree.bv)
+    tree.node_count = 0
+    // Super-root: `10`
+    if !bitvec_push(&tree.bv, true) || !bitvec_push(&tree.bv, false) {
+        return false
+    }
+    sum_deg := 0
+    for i in 0..n {
+        d := i64(degrees[i])
+        sum_deg += d
+        for _c in 0..d {
+            if !bitvec_push(&tree.bv, true) {
+                return false
+            }
+        }
+        if !bitvec_push(&tree.bv, false) {
+            return false
+        }
+    }
+    if sum_deg != n - 1 {
+        return false
+    }
+    bitvec_build_index(&tree.bv)
+    tree.node_count = n
+    true
+}
+
+pub fn louds_degree(tree: &LoudsTree, node_id: i64) -> i64 {
+    if node_id < 0 || node_id >= tree.node_count {
+        return 0
+    }
+    start_pos := select0(&tree.bv, node_id + 1) + 1
+    end_pos := select0(&tree.bv, node_id + 2)
+    if start_pos < 0 || end_pos < start_pos {
+        return 0
+    }
+    end_pos - start_pos
+}
+
+pub fn louds_first_child(tree: &LoudsTree, node_id: i64) -> i64 {
+    if node_id < 0 || node_id >= tree.node_count {
+        return SUCCINCT_NONE
+    }
+    p := select0(&tree.bv, node_id + 1) + 1
+    if p < 0 || p >= tree.bv.bit_len || !bitvec_get(&tree.bv, p) {
+        return SUCCINCT_NONE
+    }
+    rank1(&tree.bv, p + 1) - 1
+}
+
+pub fn louds_nth_child(tree: &LoudsTree, node_id: i64, idx: i64) -> i64 {
+    deg := louds_degree(&tree, node_id)
+    if idx < 0 || idx >= deg {
+        return SUCCINCT_NONE
+    }
+    fc := louds_first_child(&tree, node_id)
+    if fc < 0 {
+        return SUCCINCT_NONE
+    }
+    fc + idx
+}
+
+pub fn louds_parent(tree: &LoudsTree, node_id: i64) -> i64 {
+    if node_id <= 0 || node_id >= tree.node_count {
+        return SUCCINCT_NONE
+    }
+    pos := select1(&tree.bv, node_id + 1)
+    if pos < 0 {
+        return SUCCINCT_NONE
+    }
+    rank0(&tree.bv, pos) - 1
+}

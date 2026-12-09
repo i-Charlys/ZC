@@ -1135,20 +1135,49 @@ static void cna_lock_worker(
     uint32_t numa_node,
     void *ctx
 ) {
-    (void)chunk_lo;
-    (void)chunk_hi;
     (void)numa_node;
     CnaTestCtx *c = (CnaTestCtx *)ctx;
     uint32_t fake_socket = worker_id & 1u; /* Exercise 2-socket CNA queue shuffling */
+    for (int64_t slot = chunk_lo; slot < chunk_hi; ++slot) {
+        for (uint32_t i = 0u; i < c->iters_per_worker; ++i) {
+            ZcNumaCnaNode node;
+            zc_numa_cna_lock(&c->lock, &node, fake_socket);
+            c->active_holders += 1u;
+            if (c->active_holders != 1u) {
+                c->violation_flag = 1u;
+            }
+            c->shared_counter += 1u;
+            /* Brief work inside critical section to encourage realistic queueing */
+            if ((i & 7u) == 0u) {
+                zc_numa_cpu_relax();
+            }
+            c->active_holders -= 1u;
+            zc_numa_cna_unlock(&c->lock, &node);
+        }
+    }
+}
+
+typedef struct CnaOsThreadArg {
+    CnaTestCtx *ctx;
+    uint32_t    tid;
+} CnaOsThreadArg;
+
+static void cna_os_stress_body(CnaTestCtx *c, uint32_t tid) {
+    uint32_t fake_socket = tid % 3u; /* Exercise 3-socket CNA shuffling & anti-starvation */
     for (uint32_t i = 0u; i < c->iters_per_worker; ++i) {
         ZcNumaCnaNode node;
-        zc_numa_cna_lock(&c->lock, &node, fake_socket);
+        if ((i & 15u) == 0u) {
+            if (!zc_numa_cna_trylock(&c->lock, &node, fake_socket)) {
+                zc_numa_cna_lock(&c->lock, &node, fake_socket);
+            }
+        } else {
+            zc_numa_cna_lock(&c->lock, &node, fake_socket);
+        }
         c->active_holders += 1u;
         if (c->active_holders != 1u) {
             c->violation_flag = 1u;
         }
         c->shared_counter += 1u;
-        /* Brief work inside critical section to encourage realistic queueing */
         if ((i & 7u) == 0u) {
             zc_numa_cpu_relax();
         }
@@ -1156,6 +1185,20 @@ static void cna_lock_worker(
         zc_numa_cna_unlock(&c->lock, &node);
     }
 }
+
+#if defined(_WIN32)
+static DWORD WINAPI cna_os_thread_entry(LPVOID arg) {
+    CnaOsThreadArg *a = (CnaOsThreadArg *)arg;
+    cna_os_stress_body(a->ctx, a->tid);
+    return 0;
+}
+#else
+static void *cna_os_thread_entry(void *arg) {
+    CnaOsThreadArg *a = (CnaOsThreadArg *)arg;
+    cna_os_stress_body(a->ctx, a->tid);
+    return NULL;
+}
+#endif
 
 static int test_spin_yield_suspend_and_cna_lock(void) {
     /* 10a. Spin -> Yield -> Suspend 3-tier adaptive backoff transitions */
@@ -1184,7 +1227,7 @@ static int test_spin_yield_suspend_and_cna_lock(void) {
     ZC_WALL1_ASSERT(zc_numa_cna_trylock(&lock, &n1, 1u), "trylock succeeds after unlock");
     zc_numa_cna_unlock(&lock, &n1);
 
-    /* 10c. Multi-thread concurrent CNA mutual exclusion + 2-socket shuffling */
+    /* 10c. Multi-thread concurrent CNA mutual exclusion + 2-socket shuffling via NUMA pool */
     CnaTestCtx cctx;
     memset(&cctx, 0, sizeof(cctx));
     zc_numa_cna_init(&cctx.lock, 16u);
@@ -1201,9 +1244,51 @@ static int test_spin_yield_suspend_and_cna_lock(void) {
     int64_t loc_h = zc_numa_i64_load_rlx(&cctx.lock.local_handoffs);
     int64_t rem_h = zc_numa_i64_load_rlx(&cctx.lock.remote_handoffs);
     int64_t fls_h = zc_numa_i64_load_rlx(&cctx.lock.flush_handoffs);
+
+    /* 10d. Direct 8-thread OS oversubscription stress (3-socket + mixed trylock + tight flush) */
+    CnaTestCtx octx;
+    memset(&octx, 0, sizeof(octx));
+    zc_numa_cna_init(&octx.lock, 4u);
+    octx.iters_per_worker = 1000u;
+
+    CnaOsThreadArg args[8];
+    ZcNumaOsThread tids[8];
+    uint32_t spawned = 0u;
+    for (uint32_t t = 0u; t < 8u; ++t) {
+        args[t].ctx = &octx;
+        args[t].tid = t;
+#if defined(_WIN32)
+        tids[t] = CreateThread(NULL, 0, cna_os_thread_entry, &args[t], 0, NULL);
+        ZC_WALL1_ASSERT(tids[t] != NULL, "CNA OS thread CreateThread");
+#else
+        ZC_WALL1_ASSERT(pthread_create(&tids[t], NULL, cna_os_thread_entry, &args[t]) == 0,
+                        "CNA OS thread pthread_create");
+#endif
+        spawned += 1u;
+    }
+    for (uint32_t t = 0u; t < spawned; ++t) {
+#if defined(_WIN32)
+        (void)WaitForSingleObject(tids[t], INFINITE);
+        (void)CloseHandle(tids[t]);
+#else
+        (void)pthread_join(tids[t], NULL);
+#endif
+    }
+
+    uint64_t expected_os = (uint64_t)spawned * (uint64_t)octx.iters_per_worker;
+    ZC_WALL1_ASSERT(octx.violation_flag == 0u, "CNA OS-thread mutual exclusion violated");
+    ZC_WALL1_ASSERT(octx.active_holders == 0u, "CNA OS-thread active_holders == 0");
+    ZC_WALL1_ASSERT(octx.shared_counter == expected_os, "CNA OS-thread shared counter exact");
+
+    int64_t oloc_h = zc_numa_i64_load_rlx(&octx.lock.local_handoffs);
+    int64_t orem_h = zc_numa_i64_load_rlx(&octx.lock.remote_handoffs);
+    int64_t ofls_h = zc_numa_i64_load_rlx(&octx.lock.flush_handoffs);
+
     printf("[PASS] Test 10: Spin-Yield-Suspend backoff & CNA lock "
-           "(ops=%" PRIu64 ", local_handoffs=%" PRId64 ", remote=%" PRId64 ", flushes=%" PRId64 ")\n",
-           cctx.shared_counter, loc_h, rem_h, fls_h);
+           "(pool_ops=%" PRIu64 " [loc=%" PRId64 ", rem=%" PRId64 ", fls=%" PRId64 "], "
+           "os8_ops=%" PRIu64 " [loc=%" PRId64 ", rem=%" PRId64 ", fls=%" PRId64 "])\n",
+           cctx.shared_counter, loc_h, rem_h, fls_h,
+           octx.shared_counter, oloc_h, orem_h, ofls_h);
     return 0;
 }
 

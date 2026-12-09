@@ -1,0 +1,151 @@
+// std/fmt.zc — Pure-ZC Zero-Malloc Fixed-Buffer Formatter
+//
+// Canonical zero-mut pure-ZC implementation (0 malloc, 0 cimport):
+//   - `FmtBuf` fixed 4096-byte buffer with sticky overflow tracking
+//   - `fmt_push_byte`, `fmt_push_bytes`, `fmt_push_u64`, `fmt_push_i64`,
+//     `fmt_push_hex`, `fmt_push_bool`
+
+pub const FMT_BUF_CAP: i64 := 4096
+
+pub struct FmtBuf {
+    pub data: u8[4096]
+    pub len: i64
+    pub overflow: bool
+}
+
+pub fn fmt_new() -> FmtBuf {
+    FmtBuf {
+        data: [0u8; 4096],
+        len: 0,
+        overflow: false,
+    }
+}
+
+pub fn fmt_reset(buf: &FmtBuf) {
+    buf.len = 0
+    buf.overflow = false
+}
+
+pub fn fmt_len(buf: &FmtBuf) -> i64 {
+    buf.len
+}
+
+pub fn fmt_is_overflow(buf: &FmtBuf) -> bool {
+    buf.overflow
+}
+
+pub fn fmt_push_byte(buf: &FmtBuf, b: u8) -> bool {
+    if buf.len >= FMT_BUF_CAP {
+        buf.overflow = true
+        return false
+    }
+    buf.data[buf.len] = b
+    buf.len += 1
+    true
+}
+
+pub fn fmt_push_bytes(buf: &FmtBuf, s: const u8[]) -> bool {
+    n := s.len
+    if buf.len + n > FMT_BUF_CAP {
+        buf.overflow = true
+        return false
+    }
+    base := buf.len
+    for i in 0..n {
+        buf.data[base + i] = s[i]
+    }
+    buf.len = base + n
+    true
+}
+
+pub fn fmt_push_u64(buf: &FmtBuf, val: u64) -> bool {
+    if val == 0u64 {
+        return fmt_push_byte(&buf, '0')
+    }
+    digits: u8[24] := uninit
+    n := 0
+    v := val
+    for _d in 0..24 {
+        if v == 0u64 {
+            stop
+        }
+        digits[n] = '0' + u8(v % 10u64)
+        v = v / 10u64
+        n += 1
+    }
+    i := n - 1
+    for _k in 0..24 {
+        if i < 0 {
+            stop
+        }
+        if !fmt_push_byte(&buf, digits[i]) {
+            return false
+        }
+        i -= 1
+    }
+    true
+}
+
+pub fn fmt_push_i64(buf: &FmtBuf, val: i64) -> bool {
+    if val < 0 {
+        if !fmt_push_byte(&buf, '-') {
+            return false
+        }
+        // Unsigned two's-complement negation avoids signed overflow UB on i64::MIN.
+        uv := 0u64 -% u64(val)
+        return fmt_push_u64(&buf, uv)
+    }
+    fmt_push_u64(&buf, u64(val))
+}
+
+fn fmt_hex_digit(nib: u8) -> u8 {
+    if nib < 10u8 {
+        return '0' + nib
+    }
+    'a' + (nib - 10u8)
+}
+
+pub fn fmt_push_hex(buf: &FmtBuf, val: u64, min_digits: i64) -> bool {
+    digits: u8[16] := uninit
+    n := 0
+    v := val
+    if v == 0u64 {
+        digits[0] = '0'
+        n = 1
+    } else {
+        for _h in 0..16 {
+            if v == 0u64 {
+                stop
+            }
+            digits[n] = fmt_hex_digit(u8(v & 0xFu64))
+            v = v >> 4u64
+            n += 1
+        }
+    }
+    pad := min_digits - n
+    if pad > 0 {
+        for _p in 0..pad {
+            if !fmt_push_byte(&buf, '0') {
+                return false
+            }
+        }
+    }
+    i := n - 1
+    for _k in 0..16 {
+        if i < 0 {
+            stop
+        }
+        if !fmt_push_byte(&buf, digits[i]) {
+            return false
+        }
+        i -= 1
+    }
+    true
+}
+
+pub fn fmt_push_bool(buf: &FmtBuf, v: bool) -> bool {
+    if v {
+        return fmt_push_bytes(&buf, b"true")
+    }
+    fmt_push_bytes(&buf, b"false")
+}

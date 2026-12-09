@@ -82,13 +82,14 @@ foreach(t IN ITEMS
     test_quorum_spectral
     test_sim_dst
     test_subbit_codec
-    test_ultra_mem)
+    test_ultra_mem
+    test_gguf_llm)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
      OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for"
      OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
-     OR t STREQUAL "test_gpu_runtime")
+     OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_gguf_llm")
     target_link_libraries(${t} PRIVATE Threads::Threads)
   endif()
   if(WIN32 AND (t STREQUAL "test_syscall_batch" OR t STREQUAL "test_io_uring" OR t STREQUAL "test_dataplane"))
@@ -112,7 +113,7 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_ebpf_gen"
        OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_quorum_spectral"
        OR t STREQUAL "test_sim_dst" OR t STREQUAL "test_subbit_codec"
-       OR t STREQUAL "test_ultra_mem")
+       OR t STREQUAL "test_ultra_mem" OR t STREQUAL "test_gguf_llm")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()

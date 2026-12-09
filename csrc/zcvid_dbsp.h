@@ -2418,6 +2418,900 @@ static inline uint32_t zc_dbsp_minmax_count(
     return (mm != NULL) ? mm->count : 0u;
 }
 
+/* =========================================================================
+ * 7. Wave 3: DBSP + Exact Fixed-Radix Kulisch/ReproBLAS Abelian Integrator
+ *
+ * Self-contained 54-bin exact 40-bit fixed-radix integer superaccumulator
+ * (54 * 40 = 2160 bits covering IEEE 754 binary64 exponents [-1080 .. +1080),
+ * from smallest subnormal 2^-1074 up to DBL_MAX ~ 2^1024, with 24 guard bits
+ * per int64_t bin for deferred carry propagation):
+ *   - 0 heap allocation, 0 <stdlib.h>, 0 <math.h>, 0 __int128
+ *   - 0 hardware FP rounding drift (operates on exact IEEE 754 binary64 bits)
+ *   - Exact Abelian group laws on finite IEEE 754 binary64 values:
+ *       commutativity, associativity, exact inverse (+x insert / -x retract),
+ *       DBSP Fundamental Theorem D(I(s)) == s and I(D(s)) == s BIT-EXACTLY!
+ *   - Canonical normalized `zc_dbsp_kulisch_hash64`: bit-identical across
+ *     arbitrary delta shuffles, merge trees, and BFT replicas.
+ * ========================================================================= */
+
+#define ZC_DBSP_KULISCH_BIN_BITS      40u
+#define ZC_DBSP_KULISCH_BINS          54u
+#define ZC_DBSP_KULISCH_EXP_BIAS      1080
+#define ZC_DBSP_KULISCH_RENORM_LIMIT  4096u
+
+#define ZC_DBSP_KULISCH_FLAG_POS_INF  (1u << 0)
+#define ZC_DBSP_KULISCH_FLAG_NEG_INF  (1u << 1)
+#define ZC_DBSP_KULISCH_FLAG_NAN      (1u << 2)
+
+typedef struct ZcDbspKulischAcc {
+    int64_t  bins[ZC_DBSP_KULISCH_BINS];
+    uint32_t flags;
+    uint32_t pending_carries;
+    uint64_t ops_count;
+} ZcDbspKulischAcc;
+
+static inline void zc_dbsp_kulisch_init(ZcDbspKulischAcc *acc) {
+    if (acc == NULL) {
+        return;
+    }
+    memset(acc, 0, sizeof(*acc));
+}
+
+static inline void zc_dbsp_kulisch_renorm_bins(
+    int64_t bins[ZC_DBSP_KULISCH_BINS]
+) {
+    const int64_t base = (int64_t)(UINT64_C(1) << ZC_DBSP_KULISCH_BIN_BITS);
+    uint32_t i;
+    for (i = 0u; i + 1u < ZC_DBSP_KULISCH_BINS; ++i) {
+        int64_t v = bins[i];
+        int64_t q = v / base;
+        int64_t r = v % base;
+        if (r < 0) {
+            r += base;
+            q -= 1;
+        }
+        bins[i]      = r;
+        bins[i + 1u] += q;
+    }
+}
+
+static inline void zc_dbsp_kulisch_add_u64_shifted(
+    ZcDbspKulischAcc *acc,
+    uint64_t val,
+    int32_t bit_pos,
+    bool neg
+) {
+    const uint64_t mask40 = (UINT64_C(1) << ZC_DBSP_KULISCH_BIN_BITS) - UINT64_C(1);
+    uint32_t bin_idx;
+    uint32_t bit_off;
+    uint32_t lo_bits;
+    uint64_t lo_mask;
+    uint64_t w0;
+    uint64_t rem1;
+    uint64_t w1;
+    uint64_t w2;
+
+    if (val == UINT64_C(0) || bit_pos < 0) {
+        return;
+    }
+
+    bin_idx = (uint32_t)(bit_pos / (int32_t)ZC_DBSP_KULISCH_BIN_BITS);
+    bit_off = (uint32_t)(bit_pos % (int32_t)ZC_DBSP_KULISCH_BIN_BITS);
+    lo_bits = ZC_DBSP_KULISCH_BIN_BITS - bit_off; /* [1 .. 40] */
+    lo_mask = (UINT64_C(1) << lo_bits) - UINT64_C(1);
+
+    w0   = (val & lo_mask) << bit_off;
+    rem1 = val >> lo_bits;
+    w1   = rem1 & mask40;
+    w2   = rem1 >> ZC_DBSP_KULISCH_BIN_BITS;
+
+    if (!neg) {
+        if (bin_idx < ZC_DBSP_KULISCH_BINS) {
+            acc->bins[bin_idx] += (int64_t)w0;
+        }
+        if (w1 != UINT64_C(0) && (bin_idx + 1u) < ZC_DBSP_KULISCH_BINS) {
+            acc->bins[bin_idx + 1u] += (int64_t)w1;
+        }
+        if (w2 != UINT64_C(0) && (bin_idx + 2u) < ZC_DBSP_KULISCH_BINS) {
+            acc->bins[bin_idx + 2u] += (int64_t)w2;
+        }
+    } else {
+        if (bin_idx < ZC_DBSP_KULISCH_BINS) {
+            acc->bins[bin_idx] -= (int64_t)w0;
+        }
+        if (w1 != UINT64_C(0) && (bin_idx + 1u) < ZC_DBSP_KULISCH_BINS) {
+            acc->bins[bin_idx + 1u] -= (int64_t)w1;
+        }
+        if (w2 != UINT64_C(0) && (bin_idx + 2u) < ZC_DBSP_KULISCH_BINS) {
+            acc->bins[bin_idx + 2u] -= (int64_t)w2;
+        }
+    }
+}
+
+/*
+ * Exact weighted delta update: acc += weight * ieee754_f64(f64_bits).
+ * Handles arbitrary int32_t weights (including INT32_MIN) without overflow
+ * or __int128 by splitting the 53-bit significand into 27-bit + 26-bit limbs.
+ */
+static inline void zc_dbsp_kulisch_add_delta(
+    ZcDbspKulischAcc *acc,
+    uint64_t f64_bits,
+    int32_t weight
+) {
+    uint64_t sign;
+    uint32_t exp_raw;
+    uint64_t frac;
+    uint64_t sig;
+    int32_t  exp2;
+    int32_t  bit_pos;
+    bool     neg;
+    uint64_t abs_w;
+
+    if (acc == NULL || weight == 0) {
+        return;
+    }
+
+    acc->ops_count += UINT64_C(1);
+
+    sign    = f64_bits >> 63u;
+    exp_raw = (uint32_t)((f64_bits >> 52u) & UINT64_C(0x7FF));
+    frac    = f64_bits & ((UINT64_C(1) << 52u) - UINT64_C(1));
+    neg     = (sign != UINT64_C(0)) ^ (weight < 0);
+
+    if (exp_raw == 0x7FFu) {
+        if (frac != UINT64_C(0)) {
+            acc->flags |= ZC_DBSP_KULISCH_FLAG_NAN;
+        } else if (neg) {
+            acc->flags |= ZC_DBSP_KULISCH_FLAG_NEG_INF;
+        } else {
+            acc->flags |= ZC_DBSP_KULISCH_FLAG_POS_INF;
+        }
+        return;
+    }
+
+    if (exp_raw == 0u && frac == UINT64_C(0)) {
+        return;
+    }
+
+    if (exp_raw == 0u) {
+        sig  = frac;
+        exp2 = -1074;
+    } else {
+        sig  = (UINT64_C(1) << 52u) | frac;
+        exp2 = (int32_t)exp_raw - 1075;
+    }
+
+    bit_pos = exp2 + ZC_DBSP_KULISCH_EXP_BIAS; /* [6 .. 2051] */
+    abs_w   = (weight >= 0)
+        ? (uint64_t)weight
+        : ((uint64_t)(-(weight + 1)) + UINT64_C(1));
+
+    if (abs_w == UINT64_C(1)) {
+        zc_dbsp_kulisch_add_u64_shifted(acc, sig, bit_pos, neg);
+    } else {
+        uint64_t sig_lo = sig & ((UINT64_C(1) << 27u) - UINT64_C(1));
+        uint64_t sig_hi = sig >> 27u;
+        uint64_t p_lo   = sig_lo * abs_w; /* < 2^27 * 2^31 = 2^58 < 2^64 */
+        uint64_t p_hi   = sig_hi * abs_w; /* < 2^26 * 2^31 = 2^57 < 2^64 */
+        zc_dbsp_kulisch_add_u64_shifted(acc, p_lo, bit_pos, neg);
+        zc_dbsp_kulisch_add_u64_shifted(acc, p_hi, bit_pos + 27, neg);
+    }
+
+    acc->pending_carries += 1u;
+    if (acc->pending_carries >= ZC_DBSP_KULISCH_RENORM_LIMIT) {
+        zc_dbsp_kulisch_renorm_bins(acc->bins);
+        acc->pending_carries = 0u;
+    }
+}
+
+static inline void zc_dbsp_kulisch_insert_f64(
+    ZcDbspKulischAcc *acc,
+    uint64_t f64_bits
+) {
+    zc_dbsp_kulisch_add_delta(acc, f64_bits, 1);
+}
+
+static inline void zc_dbsp_kulisch_retract_f64(
+    ZcDbspKulischAcc *acc,
+    uint64_t f64_bits
+) {
+    zc_dbsp_kulisch_add_delta(acc, f64_bits, -1);
+}
+
+/* Strict-aliasing-safe memcpy entry points for callers holding IEEE 754 binary64 objects. */
+static inline void zc_dbsp_kulisch_add_delta_ptr(
+    ZcDbspKulischAcc *acc,
+    const void *f64_ptr,
+    int32_t weight
+) {
+    uint64_t bits = UINT64_C(0);
+    if (acc == NULL || f64_ptr == NULL) {
+        return;
+    }
+    memcpy(&bits, f64_ptr, sizeof(bits));
+    zc_dbsp_kulisch_add_delta(acc, bits, weight);
+}
+
+static inline void zc_dbsp_kulisch_insert_f64_ptr(
+    ZcDbspKulischAcc *acc,
+    const void *f64_ptr
+) {
+    zc_dbsp_kulisch_add_delta_ptr(acc, f64_ptr, 1);
+}
+
+static inline void zc_dbsp_kulisch_retract_f64_ptr(
+    ZcDbspKulischAcc *acc,
+    const void *f64_ptr
+) {
+    zc_dbsp_kulisch_add_delta_ptr(acc, f64_ptr, -1);
+}
+
+/* Exact associative & commutative merge: dst = a + b (aliasing-safe). */
+static inline void zc_dbsp_kulisch_merge(
+    ZcDbspKulischAcc *dst,
+    const ZcDbspKulischAcc *a,
+    const ZcDbspKulischAcc *b
+) {
+    int64_t ba[ZC_DBSP_KULISCH_BINS];
+    int64_t bb[ZC_DBSP_KULISCH_BINS];
+    ZcDbspKulischAcc tmp;
+    uint32_t i;
+
+    if (dst == NULL || a == NULL || b == NULL) {
+        return;
+    }
+    memcpy(ba, a->bins, sizeof(ba));
+    memcpy(bb, b->bins, sizeof(bb));
+    zc_dbsp_kulisch_renorm_bins(ba);
+    zc_dbsp_kulisch_renorm_bins(bb);
+
+    zc_dbsp_kulisch_init(&tmp);
+    tmp.flags     = a->flags | b->flags;
+    tmp.ops_count = a->ops_count + b->ops_count;
+    for (i = 0u; i < ZC_DBSP_KULISCH_BINS; ++i) {
+        tmp.bins[i] = ba[i] + bb[i];
+    }
+    zc_dbsp_kulisch_renorm_bins(tmp.bins);
+    *dst = tmp;
+}
+
+/* Exact Abelian difference: dst = a - b (aliasing-safe, for DBSP differentiation D). */
+static inline void zc_dbsp_kulisch_sub(
+    ZcDbspKulischAcc *dst,
+    const ZcDbspKulischAcc *a,
+    const ZcDbspKulischAcc *b
+) {
+    int64_t ba[ZC_DBSP_KULISCH_BINS];
+    int64_t bb[ZC_DBSP_KULISCH_BINS];
+    ZcDbspKulischAcc tmp;
+    uint32_t i;
+
+    if (dst == NULL || a == NULL || b == NULL) {
+        return;
+    }
+    memcpy(ba, a->bins, sizeof(ba));
+    memcpy(bb, b->bins, sizeof(bb));
+    zc_dbsp_kulisch_renorm_bins(ba);
+    zc_dbsp_kulisch_renorm_bins(bb);
+
+    zc_dbsp_kulisch_init(&tmp);
+    tmp.flags = a->flags;
+    if ((b->flags & ZC_DBSP_KULISCH_FLAG_NAN) != 0u) {
+        tmp.flags |= ZC_DBSP_KULISCH_FLAG_NAN;
+    }
+    if ((b->flags & ZC_DBSP_KULISCH_FLAG_POS_INF) != 0u) {
+        tmp.flags |= ZC_DBSP_KULISCH_FLAG_NEG_INF;
+    }
+    if ((b->flags & ZC_DBSP_KULISCH_FLAG_NEG_INF) != 0u) {
+        tmp.flags |= ZC_DBSP_KULISCH_FLAG_POS_INF;
+    }
+    tmp.ops_count = a->ops_count + b->ops_count;
+    for (i = 0u; i < ZC_DBSP_KULISCH_BINS; ++i) {
+        tmp.bins[i] = ba[i] - bb[i];
+    }
+    zc_dbsp_kulisch_renorm_bins(tmp.bins);
+    *dst = tmp;
+}
+
+static inline uint32_t zc_dbsp_kulisch_get_bit_u64(
+    const uint64_t u[ZC_DBSP_KULISCH_BINS],
+    int32_t pos
+) {
+    uint32_t bi;
+    uint32_t bo;
+    if (pos < 0) {
+        return 0u;
+    }
+    bi = (uint32_t)(pos / (int32_t)ZC_DBSP_KULISCH_BIN_BITS);
+    bo = (uint32_t)(pos % (int32_t)ZC_DBSP_KULISCH_BIN_BITS);
+    if (bi >= ZC_DBSP_KULISCH_BINS) {
+        return 0u;
+    }
+    return (uint32_t)((u[bi] >> bo) & UINT64_C(1));
+}
+
+static inline bool zc_dbsp_kulisch_any_below_u64(
+    const uint64_t u[ZC_DBSP_KULISCH_BINS],
+    int32_t pos
+) {
+    uint32_t bi;
+    uint32_t bo;
+    uint32_t i;
+    if (pos <= 0) {
+        return false;
+    }
+    bi = (uint32_t)(pos / (int32_t)ZC_DBSP_KULISCH_BIN_BITS);
+    bo = (uint32_t)(pos % (int32_t)ZC_DBSP_KULISCH_BIN_BITS);
+    if (bi >= ZC_DBSP_KULISCH_BINS) {
+        bi = ZC_DBSP_KULISCH_BINS - 1u;
+        bo = ZC_DBSP_KULISCH_BIN_BITS;
+    }
+    if (bo > 0u) {
+        uint64_t mask = (bo >= 64u) ? UINT64_MAX : ((UINT64_C(1) << bo) - UINT64_C(1));
+        if ((u[bi] & mask) != UINT64_C(0)) {
+            return true;
+        }
+    }
+    for (i = 0u; i < bi; ++i) {
+        if (u[i] != UINT64_C(0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint32_t zc_dbsp_kulisch_msb_index_u64(uint64_t v) {
+    uint32_t msb = 0u;
+    while (v > UINT64_C(1)) {
+        v >>= 1u;
+        msb += 1u;
+    }
+    return msb;
+}
+
+/*
+ * Exact single-rounding IEEE 754 binary64 Round-to-Nearest-Even (RNE) finalization.
+ * Returns the exact 64-bit IEEE 754 binary64 representation (0 hardware FP ops!).
+ */
+static inline uint64_t zc_dbsp_kulisch_finalize_f64(
+    const ZcDbspKulischAcc *acc
+) {
+    int64_t  b[ZC_DBSP_KULISCH_BINS];
+    uint64_t u[ZC_DBSP_KULISCH_BINS];
+    uint64_t sign_bit = UINT64_C(0);
+    const int64_t base = (int64_t)(UINT64_C(1) << ZC_DBSP_KULISCH_BIN_BITS);
+    int32_t  hi = -1;
+    int32_t  i;
+    uint32_t msb;
+    int32_t  top_bit_pos;
+    int32_t  exp2;
+
+    if (acc == NULL) {
+        return UINT64_C(0);
+    }
+    if ((acc->flags & ZC_DBSP_KULISCH_FLAG_NAN) != 0u ||
+        ((acc->flags & ZC_DBSP_KULISCH_FLAG_POS_INF) != 0u &&
+         (acc->flags & ZC_DBSP_KULISCH_FLAG_NEG_INF) != 0u)) {
+        return UINT64_C(0x7FF8000000000000); /* canonical qNaN */
+    }
+    if ((acc->flags & ZC_DBSP_KULISCH_FLAG_POS_INF) != 0u) {
+        return UINT64_C(0x7FF0000000000000); /* +Inf */
+    }
+    if ((acc->flags & ZC_DBSP_KULISCH_FLAG_NEG_INF) != 0u) {
+        return UINT64_C(0xFFF0000000000000); /* -Inf */
+    }
+
+    memcpy(b, acc->bins, sizeof(b));
+    zc_dbsp_kulisch_renorm_bins(b);
+
+    if (b[ZC_DBSP_KULISCH_BINS - 1u] < 0) {
+        int64_t borrow = 0;
+        uint32_t ui;
+        sign_bit = UINT64_C(1) << 63u;
+        for (ui = 0u; ui + 1u < ZC_DBSP_KULISCH_BINS; ++ui) {
+            int64_t v = -b[ui] + borrow;
+            if (v < 0) {
+                v += base;
+                borrow = -1;
+            } else {
+                borrow = 0;
+            }
+            u[ui] = (uint64_t)v;
+        }
+        u[ZC_DBSP_KULISCH_BINS - 1u] = (uint64_t)(-b[ZC_DBSP_KULISCH_BINS - 1u] + borrow);
+    } else {
+        uint32_t ui;
+        for (ui = 0u; ui < ZC_DBSP_KULISCH_BINS; ++ui) {
+            u[ui] = (uint64_t)b[ui];
+        }
+    }
+
+    for (i = (int32_t)ZC_DBSP_KULISCH_BINS - 1; i >= 0; --i) {
+        if (u[i] != UINT64_C(0)) {
+            hi = i;
+            break;
+        }
+    }
+    if (hi < 0) {
+        return UINT64_C(0); /* exact +0.0 */
+    }
+
+    msb         = zc_dbsp_kulisch_msb_index_u64(u[hi]);
+    top_bit_pos = hi * (int32_t)ZC_DBSP_KULISCH_BIN_BITS + (int32_t)msb;
+    exp2        = top_bit_pos - ZC_DBSP_KULISCH_EXP_BIAS;
+
+    if (exp2 > 1023) {
+        return sign_bit | UINT64_C(0x7FF0000000000000);
+    }
+
+    if (exp2 >= -1022) {
+        uint64_t sig = UINT64_C(0);
+        int32_t  k;
+        uint32_t guard;
+        bool     sticky;
+        uint64_t exp_field;
+        uint64_t frac_field;
+
+        for (k = 0; k < 53; ++k) {
+            sig = (sig << 1u) | (uint64_t)zc_dbsp_kulisch_get_bit_u64(u, top_bit_pos - k);
+        }
+        guard  = zc_dbsp_kulisch_get_bit_u64(u, top_bit_pos - 53);
+        sticky = zc_dbsp_kulisch_any_below_u64(u, top_bit_pos - 53);
+        if (guard != 0u && (sticky || ((sig & UINT64_C(1)) != UINT64_C(0)))) {
+            sig += UINT64_C(1);
+            if (sig == (UINT64_C(1) << 53u)) {
+                sig >>= 1u;
+                exp2 += 1;
+            }
+        }
+        if (exp2 > 1023) {
+            return sign_bit | UINT64_C(0x7FF0000000000000);
+        }
+        exp_field  = ((uint64_t)(uint32_t)(exp2 + 1023)) << 52u;
+        frac_field = sig & ((UINT64_C(1) << 52u) - UINT64_C(1));
+        return sign_bit | exp_field | frac_field;
+    }
+
+    /* Subnormal result (exp2 < -1022): bits [57 .. 6], guard at bit 5 */
+    {
+        uint64_t sub_sig = UINT64_C(0);
+        int32_t  pos;
+        uint32_t guard;
+        bool     sticky;
+        for (pos = 57; pos >= 6; --pos) {
+            sub_sig = (sub_sig << 1u) | (uint64_t)zc_dbsp_kulisch_get_bit_u64(u, pos);
+        }
+        guard  = zc_dbsp_kulisch_get_bit_u64(u, 5);
+        sticky = zc_dbsp_kulisch_any_below_u64(u, 5);
+        if (guard != 0u && (sticky || ((sub_sig & UINT64_C(1)) != UINT64_C(0)))) {
+            sub_sig += UINT64_C(1);
+        }
+        if (sub_sig == (UINT64_C(1) << 52u)) {
+            return sign_bit | (UINT64_C(1) << 52u);
+        }
+        return sign_bit | sub_sig;
+    }
+}
+
+/* Strict-aliasing-safe memcpy finalization into caller's 8-byte IEEE 754 binary64 storage. */
+static inline void zc_dbsp_kulisch_finalize_f64_ptr(
+    const ZcDbspKulischAcc *acc,
+    void *out_f64_ptr
+) {
+    uint64_t bits;
+    if (out_f64_ptr == NULL) {
+        return;
+    }
+    bits = zc_dbsp_kulisch_finalize_f64(acc);
+    memcpy(out_f64_ptr, &bits, sizeof(bits));
+}
+
+/*
+ * Canonical permutation-invariant 64-bit digest of the exact normalized
+ * superaccumulator state (excludes diagnostic ops_count / pending_carries!).
+ * Any BFT replicas receiving shuffled deltas produce bit-identical hash64.
+ */
+static inline uint64_t zc_dbsp_kulisch_hash64(
+    const ZcDbspKulischAcc *acc
+) {
+    int64_t  b[ZC_DBSP_KULISCH_BINS];
+    uint64_t h = UINT64_C(0x4B554C4953434831); /* "KULISCH1" */
+    uint32_t canon_flags;
+    uint32_t i;
+
+    if (acc == NULL) {
+        return UINT64_C(0);
+    }
+
+    canon_flags = acc->flags;
+    if ((canon_flags & ZC_DBSP_KULISCH_FLAG_POS_INF) != 0u &&
+        (canon_flags & ZC_DBSP_KULISCH_FLAG_NEG_INF) != 0u) {
+        canon_flags |= ZC_DBSP_KULISCH_FLAG_NAN;
+    }
+    if ((canon_flags & ZC_DBSP_KULISCH_FLAG_NAN) != 0u) {
+        return zc_dbsp_hash64(h ^ UINT64_C(0x7FF8000000000000));
+    }
+    if ((canon_flags & ZC_DBSP_KULISCH_FLAG_POS_INF) != 0u) {
+        return zc_dbsp_hash64(h ^ UINT64_C(0x7FF0000000000000));
+    }
+    if ((canon_flags & ZC_DBSP_KULISCH_FLAG_NEG_INF) != 0u) {
+        return zc_dbsp_hash64(h ^ UINT64_C(0xFFF0000000000000));
+    }
+
+    memcpy(b, acc->bins, sizeof(b));
+    zc_dbsp_kulisch_renorm_bins(b);
+
+    h = zc_dbsp_hash64(h ^ (uint64_t)canon_flags);
+    for (i = 0u; i < ZC_DBSP_KULISCH_BINS; ++i) {
+        h = zc_dbsp_hash64(h ^ ((uint64_t)b[i] + ((uint64_t)i * UINT64_C(0x9E3779B97F4A7C15))));
+    }
+    return h;
+}
+
+/* Exact mathematical equality of two Kulisch superaccumulators. */
+static inline bool zc_dbsp_kulisch_equal(
+    const ZcDbspKulischAcc *a,
+    const ZcDbspKulischAcc *b
+) {
+    int64_t ba[ZC_DBSP_KULISCH_BINS];
+    int64_t bb[ZC_DBSP_KULISCH_BINS];
+    uint32_t i;
+
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    if (a->flags != b->flags) {
+        return false;
+    }
+    memcpy(ba, a->bins, sizeof(ba));
+    memcpy(bb, b->bins, sizeof(bb));
+    zc_dbsp_kulisch_renorm_bins(ba);
+    zc_dbsp_kulisch_renorm_bins(bb);
+    for (i = 0u; i < ZC_DBSP_KULISCH_BINS; ++i) {
+        if (ba[i] != bb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* =========================================================================
+ * 8. Wave 3: Static Anti-Run-Away DBSP Recursion Guard
+ *
+ * Zero-malloc, iterative (0 C-stack recursion) Kosaraju SCC + stratification
+ * + DISTINCT cycle-cut verifier for recursive DBSP query graphs (V <= 64, E <= 256):
+ *   1. Decomposes the query dependency graph into Strongly Connected Components.
+ *   2. Rejects any cyclic SCC containing a non-monotone edge (negation/except/agg)
+ *      unless EVERY node in that SCC carries an explicit finite decreasing rank bound.
+ *   3. Rejects any cyclic positive SCC unless removing all `DISTINCT` nodes breaks
+ *      every cycle (preventing unbounded Z-Set multiplicity blowup).
+ *   4. Computes exact minimal topological stratification across the SCC DAG.
+ * ========================================================================= */
+
+#define ZC_DBSP_REC_MAX_NODES 64u
+#define ZC_DBSP_REC_MAX_EDGES 256u
+
+typedef enum ZcDbspRecEdgeKind {
+    ZC_DBSP_EDGE_POSITIVE     = 0,
+    ZC_DBSP_EDGE_NON_MONOTONE = 1
+} ZcDbspRecEdgeKind;
+
+typedef enum ZcDbspRecVerifyStatus {
+    ZC_DBSP_REC_SAFE                 =  0,
+    ZC_DBSP_REC_ERR_INVALID_SPEC     = -1,
+    ZC_DBSP_REC_ERR_MISSING_DISTINCT = -2,
+    ZC_DBSP_REC_ERR_UNSTRATIFIED_NEG = -3
+} ZcDbspRecVerifyStatus;
+
+typedef struct ZcDbspRecEdge {
+    uint32_t          from_node;
+    uint32_t          to_node;
+    ZcDbspRecEdgeKind kind;
+    uint32_t          reserved;
+} ZcDbspRecEdge;
+
+typedef struct ZcDbspRecQuerySpec {
+    uint32_t      num_nodes;
+    uint32_t      num_edges;
+    ZcDbspRecEdge edges[ZC_DBSP_REC_MAX_EDGES];
+    bool          node_has_distinct[ZC_DBSP_REC_MAX_NODES];
+    bool          node_has_finite_rank[ZC_DBSP_REC_MAX_NODES];
+    uint32_t      node_rank_bound[ZC_DBSP_REC_MAX_NODES];
+} ZcDbspRecQuerySpec;
+
+typedef struct ZcDbspRecVerifyReport {
+    ZcDbspRecVerifyStatus status;
+    uint32_t              scc_count;
+    uint32_t              cyclic_scc_count;
+    uint32_t              max_stratum;
+    uint32_t              offending_node;
+    uint32_t              node_scc[ZC_DBSP_REC_MAX_NODES];
+    uint32_t              node_stratum[ZC_DBSP_REC_MAX_NODES];
+} ZcDbspRecVerifyReport;
+
+static inline void zc_dbsp_rec_spec_init(
+    ZcDbspRecQuerySpec *spec,
+    uint32_t num_nodes
+) {
+    if (spec == NULL) {
+        return;
+    }
+    memset(spec, 0, sizeof(*spec));
+    spec->num_nodes = num_nodes;
+}
+
+static inline int zc_dbsp_rec_spec_add_edge(
+    ZcDbspRecQuerySpec *spec,
+    uint32_t from_node,
+    uint32_t to_node,
+    ZcDbspRecEdgeKind kind
+) {
+    uint32_t idx;
+    if (spec == NULL ||
+        spec->num_nodes > ZC_DBSP_REC_MAX_NODES ||
+        spec->num_edges >= ZC_DBSP_REC_MAX_EDGES ||
+        from_node >= spec->num_nodes ||
+        to_node >= spec->num_nodes) {
+        return ZC_DBSP_ERR_ARG;
+    }
+    idx = spec->num_edges;
+    spec->edges[idx].from_node = from_node;
+    spec->edges[idx].to_node   = to_node;
+    spec->edges[idx].kind      = kind;
+    spec->edges[idx].reserved  = 0u;
+    spec->num_edges            = idx + 1u;
+    return ZC_DBSP_OK;
+}
+
+static inline ZcDbspRecVerifyStatus zc_dbsp_verify_recursion_safe(
+    const ZcDbspRecQuerySpec *spec,
+    ZcDbspRecVerifyReport *out_report
+) {
+    ZcDbspRecVerifyReport rep;
+    uint64_t fwd_adj[ZC_DBSP_REC_MAX_NODES];
+    uint64_t rev_adj[ZC_DBSP_REC_MAX_NODES];
+    uint8_t  visited[ZC_DBSP_REC_MAX_NODES];
+    uint32_t order[ZC_DBSP_REC_MAX_NODES];
+    uint32_t order_len = 0u;
+    uint32_t stack_node[ZC_DBSP_REC_MAX_NODES];
+    uint32_t stack_next[ZC_DBSP_REC_MAX_NODES];
+    uint32_t scc_size[ZC_DBSP_REC_MAX_NODES];
+    bool     scc_has_self_loop[ZC_DBSP_REC_MAX_NODES];
+    bool     scc_has_nonmono[ZC_DBSP_REC_MAX_NODES];
+    uint32_t scc_stratum[ZC_DBSP_REC_MAX_NODES];
+    uint32_t n;
+    uint32_t i;
+    uint32_t c;
+
+    memset(&rep, 0, sizeof(rep));
+    rep.status         = ZC_DBSP_REC_ERR_INVALID_SPEC;
+    rep.offending_node = ZC_DBSP_NULL_IDX;
+
+    if (spec == NULL ||
+        spec->num_nodes == 0u ||
+        spec->num_nodes > ZC_DBSP_REC_MAX_NODES ||
+        spec->num_edges > ZC_DBSP_REC_MAX_EDGES) {
+        if (out_report != NULL) {
+            *out_report = rep;
+        }
+        return rep.status;
+    }
+
+    n = spec->num_nodes;
+    memset(fwd_adj, 0, sizeof(fwd_adj));
+    memset(rev_adj, 0, sizeof(rev_adj));
+
+    for (i = 0u; i < spec->num_edges; ++i) {
+        uint32_t u = spec->edges[i].from_node;
+        uint32_t v = spec->edges[i].to_node;
+        if (u >= n || v >= n) {
+            if (out_report != NULL) {
+                *out_report = rep;
+            }
+            return rep.status;
+        }
+        fwd_adj[u] |= (UINT64_C(1) << v);
+        rev_adj[v] |= (UINT64_C(1) << u);
+    }
+
+    /* Kosaraju Pass 1: iterative DFS on forward graph to compute finish order. */
+    memset(visited, 0, sizeof(visited));
+    for (i = 0u; i < n; ++i) {
+        uint32_t sp;
+        if (visited[i] != 0u) {
+            continue;
+        }
+        visited[i]    = 1u;
+        stack_node[0] = i;
+        stack_next[0] = 0u;
+        sp            = 1u;
+        while (sp > 0u) {
+            uint32_t u    = stack_node[sp - 1u];
+            uint32_t scan = stack_next[sp - 1u];
+            bool pushed   = false;
+            while (scan < n) {
+                uint32_t v = scan;
+                scan += 1u;
+                if (((fwd_adj[u] >> v) & UINT64_C(1)) != UINT64_C(0) && visited[v] == 0u) {
+                    stack_next[sp - 1u] = scan;
+                    visited[v]          = 1u;
+                    stack_node[sp]      = v;
+                    stack_next[sp]      = 0u;
+                    sp                 += 1u;
+                    pushed              = true;
+                    break;
+                }
+            }
+            if (!pushed) {
+                order[order_len++] = u;
+                sp -= 1u;
+            }
+        }
+    }
+
+    /* Kosaraju Pass 2: iterative DFS on reverse graph in reverse finish order. */
+    memset(visited, 0, sizeof(visited));
+    memset(scc_size, 0, sizeof(scc_size));
+    memset(scc_has_self_loop, 0, sizeof(scc_has_self_loop));
+    memset(scc_has_nonmono, 0, sizeof(scc_has_nonmono));
+    memset(scc_stratum, 0, sizeof(scc_stratum));
+    rep.scc_count = 0u;
+
+    for (i = order_len; i > 0u; --i) {
+        uint32_t root = order[i - 1u];
+        uint32_t cid;
+        uint32_t sp;
+        if (visited[root] != 0u) {
+            continue;
+        }
+        cid = rep.scc_count;
+        rep.scc_count += 1u;
+        visited[root] = 1u;
+        stack_node[0] = root;
+        sp            = 1u;
+        while (sp > 0u) {
+            uint32_t u = stack_node[--sp];
+            uint32_t v;
+            rep.node_scc[u] = cid;
+            scc_size[cid]  += 1u;
+            for (v = 0u; v < n; ++v) {
+                if (((rev_adj[u] >> v) & UINT64_C(1)) != UINT64_C(0) && visited[v] == 0u) {
+                    visited[v]       = 1u;
+                    stack_node[sp++] = v;
+                }
+            }
+        }
+    }
+
+    /* Inspect intra-SCC edges for self-loops and non-monotone cycles. */
+    for (i = 0u; i < spec->num_edges; ++i) {
+        uint32_t u = spec->edges[i].from_node;
+        uint32_t v = spec->edges[i].to_node;
+        if (rep.node_scc[u] == rep.node_scc[v]) {
+            uint32_t cid = rep.node_scc[u];
+            if (u == v) {
+                scc_has_self_loop[cid] = true;
+            }
+            if (spec->edges[i].kind == ZC_DBSP_EDGE_NON_MONOTONE) {
+                scc_has_nonmono[cid] = true;
+            }
+        }
+    }
+
+    /* Validate every cyclic SCC. */
+    for (c = 0u; c < rep.scc_count; ++c) {
+        bool is_cyclic = (scc_size[c] > 1u) || scc_has_self_loop[c];
+        if (!is_cyclic) {
+            continue;
+        }
+        rep.cyclic_scc_count += 1u;
+
+        /* Rule A: Unstratified non-monotone cycle requires explicit finite rank bound! */
+        if (scc_has_nonmono[c]) {
+            uint32_t u;
+            for (u = 0u; u < n; ++u) {
+                if (rep.node_scc[u] == c) {
+                    if (!spec->node_has_finite_rank[u] || spec->node_rank_bound[u] == 0u) {
+                        rep.status         = ZC_DBSP_REC_ERR_UNSTRATIFIED_NEG;
+                        rep.offending_node = u;
+                        if (out_report != NULL) {
+                            *out_report = rep;
+                        }
+                        return rep.status;
+                    }
+                }
+            }
+        }
+
+        /* Rule B: Cyclic positive recursion must break EVERY simple cycle with DISTINCT
+         * (verified via Kahn's topological sort on the non-DISTINCT subgraph of SCC c). */
+        if (!scc_has_nonmono[c]) {
+            uint32_t indeg[ZC_DBSP_REC_MAX_NODES];
+            uint32_t q[ZC_DBSP_REC_MAX_NODES];
+            uint32_t qh = 0u;
+            uint32_t qt = 0u;
+            uint32_t non_dist_total = 0u;
+            uint32_t u;
+
+            memset(indeg, 0, sizeof(indeg));
+            for (u = 0u; u < n; ++u) {
+                if (rep.node_scc[u] == c && !spec->node_has_distinct[u]) {
+                    non_dist_total += 1u;
+                }
+            }
+            for (i = 0u; i < spec->num_edges; ++i) {
+                uint32_t eu = spec->edges[i].from_node;
+                uint32_t ev = spec->edges[i].to_node;
+                if (rep.node_scc[eu] == c && rep.node_scc[ev] == c &&
+                    !spec->node_has_distinct[eu] && !spec->node_has_distinct[ev]) {
+                    indeg[ev] += 1u;
+                }
+            }
+            for (u = 0u; u < n; ++u) {
+                if (rep.node_scc[u] == c && !spec->node_has_distinct[u] && indeg[u] == 0u) {
+                    q[qt++] = u;
+                }
+            }
+            while (qh < qt) {
+                uint32_t cur = q[qh++];
+                for (i = 0u; i < spec->num_edges; ++i) {
+                    uint32_t eu = spec->edges[i].from_node;
+                    uint32_t ev = spec->edges[i].to_node;
+                    if (eu == cur && rep.node_scc[ev] == c && !spec->node_has_distinct[ev]) {
+                        indeg[ev] -= 1u;
+                        if (indeg[ev] == 0u) {
+                            q[qt++] = ev;
+                        }
+                    }
+                }
+            }
+            if (qt < non_dist_total) {
+                for (u = 0u; u < n; ++u) {
+                    if (rep.node_scc[u] == c && !spec->node_has_distinct[u] && indeg[u] > 0u) {
+                        rep.offending_node = u;
+                        break;
+                    }
+                }
+                rep.status = ZC_DBSP_REC_ERR_MISSING_DISTINCT;
+                if (out_report != NULL) {
+                    *out_report = rep;
+                }
+                return rep.status;
+            }
+        }
+    }
+
+    /* Compute minimal SCC stratification over the topological condensation DAG
+     * (Kosaraju guarantees inter-SCC edges satisfy node_scc[u] < node_scc[v]). */
+    for (c = 0u; c < rep.scc_count; ++c) {
+        for (i = 0u; i < spec->num_edges; ++i) {
+            uint32_t cu = rep.node_scc[spec->edges[i].from_node];
+            uint32_t cv = rep.node_scc[spec->edges[i].to_node];
+            if (cu == c && cu != cv) {
+                uint32_t req = scc_stratum[cu] +
+                    ((spec->edges[i].kind == ZC_DBSP_EDGE_NON_MONOTONE) ? 1u : 0u);
+                if (req > scc_stratum[cv]) {
+                    scc_stratum[cv] = req;
+                }
+            }
+        }
+    }
+
+    rep.max_stratum = 0u;
+    for (i = 0u; i < n; ++i) {
+        rep.node_stratum[i] = scc_stratum[rep.node_scc[i]];
+        if (rep.node_stratum[i] > rep.max_stratum) {
+            rep.max_stratum = rep.node_stratum[i];
+        }
+    }
+
+    rep.status = ZC_DBSP_REC_SAFE;
+    if (out_report != NULL) {
+        *out_report = rep;
+    }
+    return ZC_DBSP_REC_SAFE;
+}
+
 #ifdef __cplusplus
 }
 #endif

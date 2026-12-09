@@ -1,0 +1,192 @@
+// std/delta_state.zc — Pure-ZC Zero-Malloc DBSP Z-Set Delta Table
+//
+// Canonical zero-mut pure-ZC implementation (0 malloc, 0 cimport):
+//   - Exact Abelian group `(Z-Set, +, 0, -)` over `(key: u64, payload: i64)` with `weight: i64`
+//   - `delta_insert`, `delta_retract`, `delta_consolidate`, `delta_distinct`,
+//     `delta_add`, `delta_negate`, `delta_get_weight`, `delta_equal`
+//   - Exact cancellation invariant: `insert(k, p, +w) + retract(k, p, w)` consolidates to `0`
+
+pub const DELTA_MAX_ENTRIES: i64 := 256
+
+pub struct DeltaEntry {
+    pub key: u64
+    pub payload: i64
+    pub weight: i64
+}
+
+pub struct DeltaTable {
+    pub entries: DeltaEntry[256]
+    pub len: i64
+}
+
+pub fn delta_new() -> DeltaTable {
+    DeltaTable {
+        entries: [DeltaEntry { key: 0u64, payload: 0, weight: 0 }; 256],
+        len: 0,
+    }
+}
+
+pub fn delta_clear(t: &DeltaTable) {
+    t.len = 0
+}
+
+fn delta_entry_less(a: DeltaEntry, b: DeltaEntry) -> bool {
+    if a.key != b.key {
+        return a.key < b.key
+    }
+    a.payload < b.payload
+}
+
+// Canonicalize in-place: sort by (key, payload), sum duplicate weights,
+// and drop all entries whose summed weight equals 0 (exact Abelian cancellation).
+pub fn delta_consolidate(t: &DeltaTable) -> i64 {
+    n := t.len
+    if n <= 0 {
+        t.len = 0
+        return 0
+    }
+    // Stable insertion sort by (key, payload)
+    for i in 1..n {
+        cur := t.entries[i]
+        j := i - 1
+        for _shift in 0..DELTA_MAX_ENTRIES {
+            if j < 0 || !delta_entry_less(cur, t.entries[j]) {
+                stop
+            }
+            t.entries[j + 1] = t.entries[j]
+            j -= 1
+        }
+        t.entries[j + 1] = cur
+    }
+    // Merge equal (key, payload) runs and filter weight == 0
+    out_idx := 0
+    i := 0
+    for _run in 0..DELTA_MAX_ENTRIES {
+        if i >= n {
+            stop
+        }
+        k := t.entries[i].key
+        p := t.entries[i].payload
+        w := t.entries[i].weight
+        j := i + 1
+        for _merge in 0..DELTA_MAX_ENTRIES {
+            if j >= n || t.entries[j].key != k || t.entries[j].payload != p {
+                stop
+            }
+            w += t.entries[j].weight
+            j += 1
+        }
+        if w != 0 {
+            t.entries[out_idx] = DeltaEntry {
+                key: k,
+                payload: p,
+                weight: w,
+            }
+            out_idx += 1
+        }
+        i = j
+    }
+    t.len = out_idx
+    out_idx
+}
+
+pub fn delta_insert(t: &DeltaTable, key: u64, payload: i64, weight: i64) -> bool {
+    if weight == 0 {
+        return true
+    }
+    if t.len >= DELTA_MAX_ENTRIES {
+        _ := delta_consolidate(&t)
+        if t.len >= DELTA_MAX_ENTRIES {
+            return false
+        }
+    }
+    t.entries[t.len] = DeltaEntry {
+        key: key,
+        payload: payload,
+        weight: weight,
+    }
+    t.len += 1
+    true
+}
+
+pub fn delta_retract(t: &DeltaTable, key: u64, payload: i64, weight: i64) -> bool {
+    delta_insert(&t, key, payload, 0 - weight)
+}
+
+pub fn delta_get_weight(t: &DeltaTable, key: u64, payload: i64) -> i64 {
+    total := 0
+    for i in 0..t.len {
+        if t.entries[i].key == key && t.entries[i].payload == payload {
+            total += t.entries[i].weight
+        }
+    }
+    total
+}
+
+// DBSP `distinct` operator: maps positive-weight entries to weight +1 and drops <= 0.
+pub fn delta_distinct(src: &DeltaTable, dst: &DeltaTable) -> i64 {
+    dst.len = 0
+    for i in 0..src.len {
+        dst.entries[i] = src.entries[i]
+    }
+    dst.len = src.len
+    _ := delta_consolidate(&dst)
+    out_idx := 0
+    for i in 0..dst.len {
+        if dst.entries[i].weight > 0 {
+            dst.entries[out_idx] = DeltaEntry {
+                key: dst.entries[i].key,
+                payload: dst.entries[i].payload,
+                weight: 1,
+            }
+            out_idx += 1
+        }
+    }
+    dst.len = out_idx
+    out_idx
+}
+
+// Exact Abelian Z-set addition: out = consolidate(a + b).
+pub fn delta_add(a: &DeltaTable, b: &DeltaTable, out: &DeltaTable) -> bool {
+    out.len = 0
+    for i in 0..a.len {
+        if !delta_insert(&out, a.entries[i].key, a.entries[i].payload, a.entries[i].weight) {
+            return false
+        }
+    }
+    for i in 0..b.len {
+        if !delta_insert(&out, b.entries[i].key, b.entries[i].payload, b.entries[i].weight) {
+            return false
+        }
+    }
+    _ := delta_consolidate(&out)
+    true
+}
+
+pub fn delta_negate(src: &DeltaTable, dst: &DeltaTable) {
+    dst.len = 0
+    for i in 0..src.len {
+        dst.entries[i] = DeltaEntry {
+            key: src.entries[i].key,
+            payload: src.entries[i].payload,
+            weight: 0 - src.entries[i].weight,
+        }
+    }
+    dst.len = src.len
+    _ := delta_consolidate(&dst)
+}
+
+pub fn delta_equal(a: &DeltaTable, b: &DeltaTable) -> bool {
+    diff := delta_new()
+    for i in 0..a.len {
+        if !delta_insert(&diff, a.entries[i].key, a.entries[i].payload, a.entries[i].weight) {
+            return false
+        }
+    }
+    for i in 0..b.len {
+        if !delta_retract(&diff, b.entries[i].key, b.entries[i].payload, b.entries[i].weight) {
+            return false
+        }
+    }
+    delta_consolidate(&diff) == 0
+}

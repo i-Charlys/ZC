@@ -938,6 +938,186 @@ static inline bool zc_quorum_verify_spectral_stability(
     return res.graph_valid && res.necessary_ok && res.exact_certified;
 }
 
+/* ============================================================================
+ * 5. Wave 3: eAVID Verify-Before-Decode Redundancy Planner & Verifier (0 floats!)
+ *
+ * Exact MDS Singleton threshold planner comparing three BFT dispersal regimes
+ * over `n` replicas with up to `f` Byzantine faults (100% exact integer math):
+ *   1. Algebraic-only (no pre-decode cryptographic verification):
+ *        - Must correct f erasures + f Byzantine errors algebraically:
+ *          k <= n - 3*f, requires n >= 4*f + 1 (for k >= f + 1; ~4x expansion;
+ *          at n = 3*f + 1 algebraic-only drops to k = 1, expansion = 3*f + 1 >= 4x).
+ *   2. Verified AVID (cryptographic pre-decode verify turns errors into erasures):
+ *        - k <= n - 2*f, requires n >= 3*f + 1 (at n = 3*f + 1: k = f + 1, ~3x).
+ *   3. Optimistic eAVID (pre-decode verified + healthy-epoch optimistic dispersal):
+ *        - Active k = n - f (at n = 3*f + 1: k = 2*f + 1, exact expansion
+ *          2*n <= 3*k, i.e. <= 1.5x storage & bandwidth!)
+ *        - Automatic safe fallback to k_fallback = n - 2*f (= f + 1 at n = 3*f + 1)
+ *          whenever adversarial equivocation or chunk rejection is detected.
+ * ============================================================================ */
+
+typedef enum ZcEavidMode {
+    ZC_EAVID_MODE_INVALID          = 0,
+    ZC_EAVID_MODE_ALGEBRAIC_ONLY   = 1,
+    ZC_EAVID_MODE_VERIFIED_AVID    = 2,
+    ZC_EAVID_MODE_OPTIMISTIC_EAVID = 3
+} ZcEavidMode;
+
+typedef struct ZcEavidPlan {
+    bool        valid;
+    bool        has_predecode_verify;
+    bool        optimistic_mode;
+    ZcEavidMode mode;
+    uint32_t    n;
+    uint32_t    f;
+    uint32_t    min_n_required;
+    uint32_t    k_algebraic_max;
+    uint32_t    k_verified_max;
+    uint32_t    k_active;
+    uint32_t    k_fallback;
+    uint32_t    parity_chunks;
+    uint32_t    quorum_chunks;
+    uint32_t    expansion_num;
+    uint32_t    expansion_den;
+    uint32_t    expansion_milli;
+} ZcEavidPlan;
+
+static inline ZcEavidPlan zc_eavid_plan_params(
+    uint32_t n,
+    uint32_t f,
+    bool     has_predecode_verify,
+    bool     optimistic_mode
+) {
+    ZcEavidPlan plan;
+    uint64_t f3;
+    uint64_t f2;
+    uint64_t min_n;
+
+    plan.valid                = false;
+    plan.has_predecode_verify = has_predecode_verify;
+    plan.optimistic_mode      = optimistic_mode;
+    plan.mode                 = ZC_EAVID_MODE_INVALID;
+    plan.n                    = n;
+    plan.f                    = f;
+    plan.min_n_required       = 0u;
+    plan.k_algebraic_max      = 0u;
+    plan.k_verified_max       = 0u;
+    plan.k_active             = 0u;
+    plan.k_fallback           = 0u;
+    plan.parity_chunks        = 0u;
+    plan.quorum_chunks        = 0u;
+    plan.expansion_num        = 0u;
+    plan.expansion_den        = 0u;
+    plan.expansion_milli      = 0u;
+
+    /* Guard against overflow in 4*f + 1 */
+    if ((n == 0u) || (f > ((UINT32_MAX - 1u) / 4u))) {
+        return plan;
+    }
+
+    f3 = (uint64_t)f * UINT64_C(3);
+    f2 = (uint64_t)f * UINT64_C(2);
+
+    if ((uint64_t)n > f3) {
+        plan.k_algebraic_max = (uint32_t)((uint64_t)n - f3);
+    }
+    if ((uint64_t)n > f2) {
+        plan.k_verified_max = (uint32_t)((uint64_t)n - f2);
+    }
+
+    /* Optimistic eAVID strictly requires pre-decode verification! */
+    if (!has_predecode_verify && optimistic_mode) {
+        plan.min_n_required = (uint32_t)((uint64_t)f * UINT64_C(4) + UINT64_C(1));
+        return plan;
+    }
+
+    if (!has_predecode_verify) {
+        /* Algebraic-only: k <= n - 3f, requires n >= 4f + 1 for BFT quorum safety */
+        min_n = (uint64_t)f * UINT64_C(4) + UINT64_C(1);
+        plan.min_n_required = (uint32_t)min_n;
+        if ((uint64_t)n < min_n) {
+            return plan;
+        }
+        plan.mode          = ZC_EAVID_MODE_ALGEBRAIC_ONLY;
+        plan.k_active      = plan.k_algebraic_max;
+        plan.k_fallback    = plan.k_algebraic_max;
+        plan.quorum_chunks = n - f; /* Must receive n - f to tolerate f errors + f erasures */
+    } else if (!optimistic_mode) {
+        /* Verified AVID: pre-decode verification turns Byzantine corruptions into erasures */
+        min_n = (uint64_t)f * UINT64_C(3) + UINT64_C(1);
+        plan.min_n_required = (uint32_t)min_n;
+        if ((uint64_t)n < min_n) {
+            return plan;
+        }
+        plan.mode          = ZC_EAVID_MODE_VERIFIED_AVID;
+        plan.k_active      = plan.k_verified_max; /* f + 1 at n = 3f + 1 */
+        plan.k_fallback    = plan.k_verified_max;
+        plan.quorum_chunks = plan.k_verified_max; /* Any k verified chunks decode immediately */
+    } else {
+        /* Optimistic eAVID: k = n - f (= 2f + 1 at n = 3f + 1, <= 1.5x), fallback n - 2f (= f + 1) */
+        min_n = (uint64_t)f * UINT64_C(3) + UINT64_C(1);
+        plan.min_n_required = (uint32_t)min_n;
+        if ((uint64_t)n < min_n) {
+            return plan;
+        }
+        plan.mode          = ZC_EAVID_MODE_OPTIMISTIC_EAVID;
+        plan.k_active      = n - f;               /* 2f + 1 at n = 3f + 1 */
+        plan.k_fallback    = plan.k_verified_max; /* f + 1 at n = 3f + 1 */
+        plan.quorum_chunks = plan.k_active;
+    }
+
+    plan.valid           = true;
+    plan.parity_chunks   = n - plan.k_active;
+    plan.expansion_num   = n;
+    plan.expansion_den   = plan.k_active;
+    plan.expansion_milli = (uint32_t)(((uint64_t)n * UINT64_C(1000)) / (uint64_t)plan.k_active);
+    return plan;
+}
+
+/*
+ * Verify whether received pre-decode-verified chunk counts can decode in active mode,
+ * or whether automatic fallback to `k_fallback` is required (exact integer checks).
+ * Returns true iff decoding is guaranteed safe (either active or fallback).
+ */
+static inline bool zc_eavid_verify_chunk_budget(
+    const ZcEavidPlan *plan,
+    uint32_t           verified_chunks,
+    uint32_t           rejected_chunks,
+    bool              *out_use_fallback
+) {
+    if (out_use_fallback != NULL) {
+        *out_use_fallback = false;
+    }
+    if ((plan == NULL) || !plan->valid) {
+        return false;
+    }
+    if (((uint64_t)verified_chunks + (uint64_t)rejected_chunks) > (uint64_t)plan->n) {
+        return false;
+    }
+    if (plan->mode == ZC_EAVID_MODE_OPTIMISTIC_EAVID) {
+        /* Healthy optimistic epoch: zero Byzantine rejections and >= k_active verified chunks */
+        if ((rejected_chunks == 0u) && (verified_chunks >= plan->k_active)) {
+            return true;
+        }
+        /* Adversarial epoch: trigger automatic fallback to verified AVID k_fallback (= f+1) */
+        if (verified_chunks >= plan->k_fallback) {
+            if (out_use_fallback != NULL) {
+                *out_use_fallback = true;
+            }
+            return true;
+        }
+        return false;
+    }
+    if (plan->mode == ZC_EAVID_MODE_VERIFIED_AVID) {
+        return verified_chunks >= plan->k_active;
+    }
+    /* Algebraic-only cannot reject corrupted chunks before decode */
+    if (rejected_chunks != 0u) {
+        return false;
+    }
+    return verified_chunks >= plan->quorum_chunks;
+}
+
 #ifdef __cplusplus
 }
 #endif

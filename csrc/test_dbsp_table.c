@@ -791,6 +791,285 @@ static void test_state_table_and_first_class_time(void) {
 }
 
 /* =========================================================================
+ * Test 7 (Wave 3): DBSP + Exact Fixed-Radix Kulisch/ReproBLAS Abelian Integrator
+ *   - Catastrophic cancellation: (+1e16 + 1.0) - 1e16 == 1.0 (bit-exact!)
+ *   - 64-tick DBSP D(I(d)) == d & I(D(s)) == s over extreme IEEE 754 binary64 bits
+ *   - 3 simulated BFT replicas receiving shuffled deltas -> bit-identical finalize_f64 & hash64
+ * ========================================================================= */
+
+static void test_kulisch_abelian_dbsp_and_bft_consensus(void) {
+    /* Exact IEEE 754 binary64 bit patterns (zero hardware FP ops in this TU) */
+    const uint64_t F64_ZERO       = UINT64_C(0x0000000000000000); /* +0.0 */
+    const uint64_t F64_ONE        = UINT64_C(0x3FF0000000000000); /* +1.0 */
+    const uint64_t F64_NEG_ONE    = UINT64_C(0xBFF0000000000000); /* -1.0 */
+    const uint64_t F64_HALF       = UINT64_C(0x3FE0000000000000); /* +0.5 */
+    const uint64_t F64_POS_1E16   = UINT64_C(0x4341C37937E08000); /* +1e16 */
+    const uint64_t F64_NEG_1E16   = UINT64_C(0xC341C37937E08000); /* -1e16 */
+    const uint64_t F64_POS_1E100  = UINT64_C(0x54B249AD2594C37D); /* +1e100 */
+    const uint64_t F64_NEG_1E100  = UINT64_C(0xD4B249AD2594C37D); /* -1e100 */
+    const uint64_t F64_POS_1EM16  = UINT64_C(0x3C9CD2B297D889BC); /* +1e-16 */
+    const uint64_t F64_MIN_SUBN   = UINT64_C(0x0000000000000001); /* +2^-1074 */
+    const uint64_t F64_POS_INF    = UINT64_C(0x7FF0000000000000);
+    const uint64_t F64_NEG_INF    = UINT64_C(0xFFF0000000000000);
+    const uint64_t F64_QNAN       = UINT64_C(0x7FF8000000000000);
+
+    /* 7a. Catastrophic cancellation: insert(+1e16), insert(+1.0), retract(+1e16) == +1.0 */
+    {
+        ZcDbspKulischAcc acc;
+        ZcDbspKulischAcc acc_ref;
+        uint64_t out_bits = UINT64_C(0);
+
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_POS_1E16);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_ONE);
+        zc_dbsp_kulisch_retract_f64(&acc, F64_POS_1E16);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_ONE);
+
+        /* Also verify insert(+1e16), insert(+1.0), insert(-1e16) via strict-aliasing ptr API */
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_insert_f64_ptr(&acc, &F64_POS_1E16);
+        zc_dbsp_kulisch_insert_f64_ptr(&acc, &F64_ONE);
+        zc_dbsp_kulisch_insert_f64_ptr(&acc, &F64_NEG_1E16);
+        zc_dbsp_kulisch_finalize_f64_ptr(&acc, &out_bits);
+        assert(out_bits == F64_ONE);
+
+        /* Canonical hash must match a direct single insert(+1.0) despite different op count! */
+        zc_dbsp_kulisch_init(&acc_ref);
+        zc_dbsp_kulisch_insert_f64(&acc_ref, F64_ONE);
+        assert(zc_dbsp_kulisch_equal(&acc, &acc_ref));
+        assert(zc_dbsp_kulisch_hash64(&acc) == zc_dbsp_kulisch_hash64(&acc_ref));
+
+        /* Extreme 200-order-of-magnitude span: +1e100 + 2^-1074 - 1e100 == 2^-1074! */
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_POS_1E100);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_MIN_SUBN);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_NEG_1E100);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_MIN_SUBN);
+
+        /* Weighted delta cancellation including INT32_MIN + INT32_MAX + 1 == 0 */
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_add_delta(&acc, F64_HALF, INT32_MIN);
+        zc_dbsp_kulisch_add_delta(&acc, F64_HALF, INT32_MAX);
+        zc_dbsp_kulisch_add_delta(&acc, F64_HALF, 1);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_ZERO);
+    }
+
+    /* 7b. DBSP Stream Laws D(I(d)) == d & I(D(s)) == s BIT-EXACTLY over 64 ticks */
+    {
+        static const uint64_t palette[8] = {
+            UINT64_C(0x4341C37937E08000), /* +1e16 */
+            UINT64_C(0xC341C37937E08000), /* -1e16 */
+            UINT64_C(0x3FF0000000000000), /* +1.0 */
+            UINT64_C(0xBFF0000000000000), /* -1.0 */
+            UINT64_C(0x3FE0000000000000), /* +0.5 */
+            UINT64_C(0x3C9CD2B297D889BC), /* +1e-16 */
+            UINT64_C(0x54B249AD2594C37D), /* +1e100 */
+            UINT64_C(0x0000000000000001)  /* +2^-1074 */
+        };
+        ZcDbspKulischAcc integ;
+        ZcDbspKulischAcc prev_state;
+        ZcDbspKulischAcc diff_out;
+        ZcDbspKulischAcc rec_integ;
+        uint32_t tick;
+
+        zc_dbsp_kulisch_init(&integ);
+        zc_dbsp_kulisch_init(&prev_state);
+        zc_dbsp_kulisch_init(&rec_integ);
+
+        for (tick = 0u; tick < 64u; ++tick) {
+            uint64_t x = palette[tick & 7u];
+            int32_t  w = (int32_t)((tick % 5u) + 1u) * ((tick & 1u) ? -1 : 1);
+            ZcDbspKulischAcc expected_d;
+
+            zc_dbsp_kulisch_init(&expected_d);
+            zc_dbsp_kulisch_add_delta(&expected_d, x, w);
+
+            /* Integrate: I(d)_t = I(d)_{t-1} + d_t */
+            zc_dbsp_kulisch_add_delta(&integ, x, w);
+
+            /* Differentiate: D(I(d))_t = I(d)_t - I(d)_{t-1} == d_t BIT-EXACTLY! */
+            zc_dbsp_kulisch_sub(&diff_out, &integ, &prev_state);
+            assert(zc_dbsp_kulisch_equal(&diff_out, &expected_d));
+            assert(zc_dbsp_kulisch_hash64(&diff_out) == zc_dbsp_kulisch_hash64(&expected_d));
+            assert(zc_dbsp_kulisch_finalize_f64(&diff_out) == zc_dbsp_kulisch_finalize_f64(&expected_d));
+
+            /* Re-integrate: I(D(s))_t == s_t BIT-EXACTLY! */
+            zc_dbsp_kulisch_merge(&rec_integ, &rec_integ, &diff_out);
+            assert(zc_dbsp_kulisch_equal(&rec_integ, &integ));
+            assert(zc_dbsp_kulisch_hash64(&rec_integ) == zc_dbsp_kulisch_hash64(&integ));
+
+            prev_state = integ;
+        }
+    }
+
+    /* 7c. 3 Simulated BFT Replicas Receiving Shuffled Deltas -> Bit-Identical Consensus! */
+    {
+        typedef struct BftDelta {
+            uint64_t bits;
+            int32_t  weight;
+        } BftDelta;
+        static const BftDelta deltas[16] = {
+            { UINT64_C(0x4341C37937E08000),  1 }, /* +1e16 */
+            { UINT64_C(0x3FF0000000000000),  1 }, /* +1.0 */
+            { UINT64_C(0x4341C37937E08000), -1 }, /* -1e16 */
+            { UINT64_C(0x54B249AD2594C37D),  3 }, /* +3 * 1e100 */
+            { UINT64_C(0x3C9CD2B297D889BC),  7 }, /* +7 * 1e-16 */
+            { UINT64_C(0x54B249AD2594C37D), -3 }, /* -3 * 1e100 */
+            { UINT64_C(0x3FE0000000000000),  5 }, /* +2.5 */
+            { UINT64_C(0x3FD0000000000000), -2 }, /* -0.5 */
+            { UINT64_C(0x0000000000000001),  4 }, /* +4 * 2^-1074 */
+            { UINT64_C(0x4341C37937E08000),  2 }, /* +2e16 */
+            { UINT64_C(0xC341C37937E08000),  2 }, /* -2e16 */
+            { UINT64_C(0x3FF0000000000000), -1 }, /* -1.0 */
+            { UINT64_C(0x3C9CD2B297D889BC), -7 }, /* -7 * 1e-16 */
+            { UINT64_C(0x0000000000000001), -4 }, /* -4 * 2^-1074 */
+            { UINT64_C(0xBFF0000000000000),  1 }, /* -1.0 */
+            { UINT64_C(0x3FF0000000000000),  2 }  /* +2.0 -> total = 3.0! */
+        };
+        /* Three distinct permutations for Replica 0, Replica 1, Replica 2 */
+        static const uint32_t perm0[16] = {
+            0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u
+        };
+        static const uint32_t perm1[16] = {
+            15u, 14u, 13u, 12u, 11u, 10u, 9u, 8u, 7u, 6u, 5u, 4u, 3u, 2u, 1u, 0u
+        };
+        static const uint32_t perm2[16] = {
+            3u, 11u, 0u, 8u, 15u, 5u, 2u, 13u, 6u, 1u, 10u, 4u, 14u, 7u, 9u, 12u
+        };
+        ZcDbspKulischAcc rep0, rep1, rep2_a, rep2_b, rep2;
+        uint32_t i;
+        uint64_t f0, f1, f2, h0, h1, h2;
+        const uint64_t F64_THREE = UINT64_C(0x4008000000000000); /* +3.0 */
+
+        zc_dbsp_kulisch_init(&rep0);
+        zc_dbsp_kulisch_init(&rep1);
+        zc_dbsp_kulisch_init(&rep2_a);
+        zc_dbsp_kulisch_init(&rep2_b);
+
+        for (i = 0u; i < 16u; ++i) {
+            zc_dbsp_kulisch_add_delta(&rep0, deltas[perm0[i]].bits, deltas[perm0[i]].weight);
+            zc_dbsp_kulisch_add_delta(&rep1, deltas[perm1[i]].bits, deltas[perm1[i]].weight);
+            if (i < 8u) {
+                zc_dbsp_kulisch_add_delta(&rep2_a, deltas[perm2[i]].bits, deltas[perm2[i]].weight);
+            } else {
+                zc_dbsp_kulisch_add_delta(&rep2_b, deltas[perm2[i]].bits, deltas[perm2[i]].weight);
+            }
+        }
+        /* Replica 2 reduces via parallel tree merge! */
+        zc_dbsp_kulisch_merge(&rep2, &rep2_a, &rep2_b);
+
+        f0 = zc_dbsp_kulisch_finalize_f64(&rep0);
+        f1 = zc_dbsp_kulisch_finalize_f64(&rep1);
+        f2 = zc_dbsp_kulisch_finalize_f64(&rep2);
+        h0 = zc_dbsp_kulisch_hash64(&rep0);
+        h1 = zc_dbsp_kulisch_hash64(&rep1);
+        h2 = zc_dbsp_kulisch_hash64(&rep2);
+
+        assert(f0 == F64_THREE && f1 == F64_THREE && f2 == F64_THREE);
+        assert(h0 == h1 && h1 == h2);
+        assert(zc_dbsp_kulisch_equal(&rep0, &rep1));
+        assert(zc_dbsp_kulisch_equal(&rep1, &rep2));
+    }
+
+    /* 7d. Negative values & IEEE 754 special values (+Inf, -Inf, +Inf + -Inf = qNaN) */
+    {
+        ZcDbspKulischAcc acc;
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_NEG_ONE);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_NEG_ONE);
+
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_POS_INF);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_POS_INF);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_NEG_INF);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_QNAN);
+
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_NEG_INF);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_NEG_INF);
+
+        zc_dbsp_kulisch_init(&acc);
+        zc_dbsp_kulisch_insert_f64(&acc, F64_POS_1EM16);
+        zc_dbsp_kulisch_retract_f64(&acc, F64_POS_1EM16);
+        assert(zc_dbsp_kulisch_finalize_f64(&acc) == F64_ZERO);
+    }
+
+    printf("[PASS] Test 7: DBSP Kulisch 54-Bin Exact Abelian Integrator (+1e16+1-1e16=1, D(I(s))=s, 3-Replica BFT Consensus)\n");
+}
+
+/* =========================================================================
+ * Test 8 (Wave 3): Static Anti-Run-Away DBSP Recursion Guard
+ *   - Stratified acyclic DAG with negation -> SAFE (max_stratum == 1)
+ *   - Cyclic positive recursion WITH DISTINCT -> SAFE
+ *   - Cyclic positive recursion WITHOUT DISTINCT -> REJECTED (MISSING_DISTINCT)
+ *   - Mutual cycle A<->B with extra unguarded self-loop A->A -> REJECTED
+ *   - Unstratified non-monotone cycle without finite rank -> REJECTED (UNSTRATIFIED_NEG)
+ *   - Non-monotone cycle WITH finite decreasing rank bound -> SAFE
+ * ========================================================================= */
+
+static void test_anti_runaway_recursion_guard(void) {
+    ZcDbspRecQuerySpec spec;
+    ZcDbspRecVerifyReport rep;
+
+    /* 8a. Stratified acyclic query: 0 -neg-> 1 -pos-> 2 -neg-> 3 (max_stratum == 2) */
+    zc_dbsp_rec_spec_init(&spec, 4u);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 0u, 1u, ZC_DBSP_EDGE_NON_MONOTONE) == ZC_DBSP_OK);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 1u, 2u, ZC_DBSP_EDGE_POSITIVE) == ZC_DBSP_OK);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 2u, 3u, ZC_DBSP_EDGE_NON_MONOTONE) == ZC_DBSP_OK);
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_SAFE);
+    assert(rep.scc_count == 4u && rep.cyclic_scc_count == 0u && rep.max_stratum == 2u);
+    assert(rep.node_stratum[0] == 0u && rep.node_stratum[1] == 1u &&
+           rep.node_stratum[2] == 1u && rep.node_stratum[3] == 2u);
+
+    /* 8b. Transitive closure Reach -> Reach WITHOUT DISTINCT -> REJECTED! */
+    zc_dbsp_rec_spec_init(&spec, 2u);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 0u, 1u, ZC_DBSP_EDGE_POSITIVE) == ZC_DBSP_OK);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 1u, 1u, ZC_DBSP_EDGE_POSITIVE) == ZC_DBSP_OK);
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_ERR_MISSING_DISTINCT);
+    assert(rep.offending_node == 1u);
+
+    /* 8c. Adding DISTINCT on node 1 makes Reach -> Reach SAFE! */
+    spec.node_has_distinct[1] = true;
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_SAFE);
+    assert(rep.cyclic_scc_count == 1u && rep.max_stratum == 0u);
+
+    /* 8d. Mutual recursion 0 <-> 1: DISTINCT on 1 breaks 0<->1 -> SAFE;
+     *     adding unguarded self-loop 0->0 -> REJECTED on node 0! */
+    zc_dbsp_rec_spec_init(&spec, 2u);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 0u, 1u, ZC_DBSP_EDGE_POSITIVE) == ZC_DBSP_OK);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 1u, 0u, ZC_DBSP_EDGE_POSITIVE) == ZC_DBSP_OK);
+    spec.node_has_distinct[1] = true;
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_SAFE);
+
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 0u, 0u, ZC_DBSP_EDGE_POSITIVE) == ZC_DBSP_OK);
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_ERR_MISSING_DISTINCT);
+    assert(rep.offending_node == 0u);
+
+    /* 8e. Unstratified non-monotone cycle 0 -neg-> 1 -pos-> 0 WITHOUT finite rank -> REJECTED! */
+    zc_dbsp_rec_spec_init(&spec, 2u);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 0u, 1u, ZC_DBSP_EDGE_NON_MONOTONE) == ZC_DBSP_OK);
+    assert(zc_dbsp_rec_spec_add_edge(&spec, 1u, 0u, ZC_DBSP_EDGE_POSITIVE) == ZC_DBSP_OK);
+    spec.node_has_distinct[0] = true;
+    spec.node_has_distinct[1] = true;
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_ERR_UNSTRATIFIED_NEG);
+
+    /* 8f. Same non-monotone cycle WITH explicit finite decreasing rank bound on SCC -> SAFE! */
+    spec.node_has_finite_rank[0] = true;
+    spec.node_rank_bound[0]      = 16u;
+    spec.node_has_finite_rank[1] = true;
+    spec.node_rank_bound[1]      = 16u;
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_SAFE);
+    assert(rep.cyclic_scc_count == 1u);
+
+    /* 8g. Invalid spec fail-closed */
+    assert(zc_dbsp_verify_recursion_safe(NULL, &rep) == ZC_DBSP_REC_ERR_INVALID_SPEC);
+    zc_dbsp_rec_spec_init(&spec, 0u);
+    assert(zc_dbsp_verify_recursion_safe(&spec, &rep) == ZC_DBSP_REC_ERR_INVALID_SPEC);
+
+    printf("[PASS] Test 8: Static Anti-Run-Away DBSP Recursion Guard (SCC Stratification, DISTINCT Cut, Non-Monotone Rank)\n");
+}
+
+/* =========================================================================
  * Real Honest C11 -O3 Benchmarks vs Full From-Scratch Recomputation
  * ========================================================================= */
 
@@ -1182,6 +1461,8 @@ int main(int argc, char **argv) {
     test_recursive_reachability_oracle();
     test_minmax_100tick_oracle();
     test_state_table_and_first_class_time();
+    test_kulisch_abelian_dbsp_and_bft_consensus();
+    test_anti_runaway_recursion_guard();
 
     if (do_bench) {
         run_benchmarks();

@@ -205,6 +205,9 @@ static inline uint32_t zc_numa_u32_xchg_acq(zc_numa_au32 *p, uint32_t v) {
 static inline uint32_t zc_numa_u32_fadd_rel(zc_numa_au32 *p, uint32_t d) {
     return (uint32_t)atomic_fetch_add_explicit(p, d, memory_order_release);
 }
+static inline uint32_t zc_numa_u32_fadd_acqrel(zc_numa_au32 *p, uint32_t d) {
+    return (uint32_t)atomic_fetch_add_explicit(p, d, memory_order_acq_rel);
+}
 static inline uint32_t zc_numa_u32_fadd_sc(zc_numa_au32 *p, uint32_t d) {
     return (uint32_t)atomic_fetch_add_explicit(p, d, memory_order_seq_cst);
 }
@@ -294,6 +297,9 @@ static inline uint32_t zc_numa_u32_xchg_acq(zc_numa_au32 *p, uint32_t v) {
 static inline uint32_t zc_numa_u32_fadd_rel(zc_numa_au32 *p, uint32_t d) {
     return (uint32_t)InterlockedExchangeAdd(p, (LONG)d);
 }
+static inline uint32_t zc_numa_u32_fadd_acqrel(zc_numa_au32 *p, uint32_t d) {
+    return (uint32_t)InterlockedExchangeAdd(p, (LONG)d);
+}
 static inline uint32_t zc_numa_u32_fadd_sc(zc_numa_au32 *p, uint32_t d) {
     return (uint32_t)InterlockedExchangeAdd(p, (LONG)d);
 }
@@ -375,6 +381,9 @@ static inline uint32_t zc_numa_u32_xchg_acq(zc_numa_au32 *p, uint32_t v) {
 }
 static inline uint32_t zc_numa_u32_fadd_rel(zc_numa_au32 *p, uint32_t d) {
     return __atomic_fetch_add(p, d, __ATOMIC_RELEASE);
+}
+static inline uint32_t zc_numa_u32_fadd_acqrel(zc_numa_au32 *p, uint32_t d) {
+    return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL);
 }
 static inline uint32_t zc_numa_u32_fadd_sc(zc_numa_au32 *p, uint32_t d) {
     return __atomic_fetch_add(p, d, __ATOMIC_SEQ_CST);
@@ -1401,9 +1410,11 @@ static inline uint32_t zc_numa_xorshift32(uint32_t *state) {
 
 static inline void zc_numa_pool_signal_node_done(ZcNumaPool *pool, uint32_t node_id) {
     ZcNumaNodeBarrier *nb = &pool->node_barriers[node_id];
-    uint32_t prev = zc_numa_u32_fadd_rel(&nb->done_in_node, 1u);
+    /* acq_rel ensures the last arriving worker on this node acquires all
+     * prior sibling workers' stores before publishing node completion (ARM64!). */
+    uint32_t prev = zc_numa_u32_fadd_acqrel(&nb->done_in_node, 1u);
     if (prev + 1u == nb->expected_in_node) {
-        (void)zc_numa_u32_fadd_rel(&pool->nodes_finished, 1u);
+        (void)zc_numa_u32_fadd_acqrel(&pool->nodes_finished, 1u);
     }
 }
 
@@ -2895,7 +2906,7 @@ static inline void zc_numa_cna_unlock(ZcNumaCnaLock *lock, ZcNumaCnaNode *me) {
         }
         if (nxt->socket == me->socket) {
             /* Detach remote prefix [succ .. cur] and append to secondary queue. */
-            zc_numa_uptr_store_rlx(&cur->next, (uintptr_t)0u);
+            zc_numa_uptr_store_rel(&cur->next, (uintptr_t)0u);
             if (sec == NULL) {
                 sec           = succ;
                 sec->sec_tail = cur;

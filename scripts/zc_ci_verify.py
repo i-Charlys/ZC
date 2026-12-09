@@ -68,6 +68,7 @@ WRAP_MALLOC_TARGETS = [
     "test_sim_dst",
     "test_dbsp_table",
     "test_ebpf_gen",
+    "test_gguf_llm",
 ]
 
 # Tests that require Linux-specific kernel APIs / POSIX fork / ELF tooling.

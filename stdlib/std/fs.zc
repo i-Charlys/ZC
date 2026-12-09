@@ -1,0 +1,75 @@
+// std/fs.zc — Pure-ZC Zero-Malloc Safe File I/O Helpers
+//
+// Canonical zero-mut pure-ZC wrappers over `std/mmap` (0 malloc, cross-platform):
+//   - `fs_write_file`: atomic create/write/sync of byte slice to disk
+//   - `fs_read_file_into`: bounds-checked read into caller-supplied fixed buffer
+//   - `fs_file_exists`: safe existence check without heap allocation
+//   - `fs_file_size`: query exact file byte length
+
+import "std/mmap"
+
+pub const FS_ERR_INVAL: i32 := -22i32
+pub const FS_ERR_RANGE: i32 := -34i32
+
+pub fn fs_file_exists(const path: u8[]) -> bool {
+    switch mmap_open_ro(path) {
+        Ok(mf) => {
+            mmap_close(mf)
+            true
+        }
+        Err(_) => false
+    }
+}
+
+pub fn fs_file_size(const path: u8[]) -> u64 ! i32 {
+    mf := switch mmap_open_ro(path) {
+        Ok(h) => h
+        Err(e) => return Err(e)
+    }
+    sz := mmap_len(mf)
+    mmap_close(mf)
+    Ok(sz)
+}
+
+pub fn fs_read_file_into(const path: u8[], dst: u8[]) -> i64 ! i32 {
+    mf := switch mmap_open_ro(path) {
+        Ok(h) => h
+        Err(e) => return Err(e)
+    }
+    flen := i64(mmap_len(mf))
+    if flen < 0 || flen > dst.len {
+        mmap_close(mf)
+        return Err(FS_ERR_RANGE)
+    }
+    if flen > 0 {
+        _ := switch mmap_read(mf, 0u64, dst[0..flen]) {
+            Ok(n) => n
+            Err(e) => {
+                mmap_close(mf)
+                return Err(e)
+            }
+        }
+    }
+    mmap_close(mf)
+    Ok(flen)
+}
+
+pub fn fs_write_file(const path: u8[], const data: u8[]) -> i64 ! i32 {
+    if data.len <= 0 {
+        return Err(FS_ERR_INVAL)
+    }
+    mf := switch mmap_open_rw(path, u64(data.len)) {
+        Ok(h) => h
+        Err(e) => return Err(e)
+    }
+    _ := switch mmap_write(mf, 0u64, data) {
+        Ok(n) => n
+        Err(e) => {
+            mmap_close(mf)
+            return Err(e)
+        }
+    }
+    _ := mmap_sync(mf)
+    mmap_close(mf)
+    Ok(data.len)
+}

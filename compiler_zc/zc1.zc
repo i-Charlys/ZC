@@ -19,31 +19,31 @@ import "std/time"
 // 1. Arena Capacities & Constants
 // =========================================================================
 
-const MAX_SRC: i64 := 65536
-const MAX_OUT: i64 := 131072
-const MAX_CACHE_BYTES: i64 := 131072
-const MAX_TOKS: i64 := 12288
-const MAX_NODES: i64 := 2048
-const MAX_STRUCTS: i64 := 64
-const MAX_FIELDS: i64 := 512
+const MAX_SRC: i64 := 327680
+const MAX_OUT: i64 := 786432
+const MAX_CACHE_BYTES: i64 := 786432
+const MAX_TOKS: i64 := 65536
+const MAX_NODES: i64 := 8192
+const MAX_STRUCTS: i64 := 128
+const MAX_FIELDS: i64 := 1024
 const MAX_ENUMS: i64 := 64
 const MAX_FLAGS: i64 := 64
 const MAX_VARIANTS: i64 := 512
-const MAX_CONSTS: i64 := 128
-const MAX_FNS: i64 := 256
-const MAX_PARAMS: i64 := 1024
-const MAX_LOCALS: i64 := 128
-const MAX_CACHE_ENTRIES: i64 := 256
-const CACHE_SLOTS: i64 := 512
-const SYM_DEP_SLOTS: i64 := 1024
-const MAX_PARSE_DEPTH: i32 := 64
+const MAX_CONSTS: i64 := 256
+const MAX_FNS: i64 := 384
+const MAX_PARAMS: i64 := 1536
+const MAX_LOCALS: i64 := 256
+const MAX_CACHE_ENTRIES: i64 := 384
+const CACHE_SLOTS: i64 := 1024
+const SYM_DEP_SLOTS: i64 := 2048
+const MAX_PARSE_DEPTH: i32 := 128
 
 const FNV_OFFSET: u64 := 14695981039346656037u64
 const FNV_PRIME: u64 := 1099511628211u64
 const CACHE_MAGIC: u64 := 0x5A43_3143_4143_4846u64
 const CACHE_HDR_BYTES: i64 := 64
 const CACHE_ENTRY_BYTES: i64 := 64
-const CACHE_META_MAX: i64 := 16448
+const CACHE_META_MAX: i64 := 24640
 
 // =========================================================================
 // 2. Core Enums, Flags, and Flat Arena Structs
@@ -81,6 +81,7 @@ enum TokKind: u8 {
     KwUninit = 31
     KwCold = 32
     KwHot = 33
+    KwImport = 34
 
     LParen = 40
     RParen = 41
@@ -132,6 +133,7 @@ enum TokKind: u8 {
     ShlEq = 87
     ShrEq = 88
     Question = 89
+    Hash = 90
     Error = 99
 }
 
@@ -154,6 +156,7 @@ enum BaseType: u8 {
     Struct = 15
     Enum = 16
     Flags = 17
+    OpaquePtr = 18
 }
 
 flags TypeFlags: u8 {
@@ -162,6 +165,7 @@ flags TypeFlags: u8 {
     IsSlice = 2
     IsConst = 4
     IsArray = 8
+    IsResult = 16
 }
 
 flags CompileFlags: u8 {
@@ -169,6 +173,7 @@ flags CompileFlags: u8 {
     HasCacheFile = 1
     IncrementalMem = 2
     BenchMode = 4
+    HasStdlibDir = 8
 }
 
 enum Durability: u8 {
@@ -199,6 +204,7 @@ enum NodeKind: u8 {
     SwitchArm = 19
     PatRange = 20
     Uninit = 21
+    Ternary = 22
 
     Block = 30
     VarDecl = 31
@@ -244,7 +250,7 @@ struct Tok {
 }
 
 struct LexBuf {
-    toks: Tok[12288]
+    toks: Tok[65536]
     count: i64
     err_count: i32
 }
@@ -338,9 +344,9 @@ struct FnDef {
 }
 
 struct SymTab {
-    structs: StructDef[64]
+    structs: StructDef[128]
     struct_count: i32
-    fields: FieldDef[512]
+    fields: FieldDef[1024]
     field_count: i32
     enums: EnumDef[64]
     enum_count: i32
@@ -348,16 +354,16 @@ struct SymTab {
     flags_count: i32
     variants: VariantDef[512]
     variant_count: i32
-    consts: ConstDef[128]
+    consts: ConstDef[256]
     const_count: i32
-    fns: FnDef[256]
+    fns: FnDef[384]
     fn_count: i32
-    params: ParamDef[1024]
+    params: ParamDef[1536]
     param_count: i32
     err_count: i32
     global_sig_hash: u64
-    dep_keys: u64[1024]
-    dep_sigs: u64[1024]
+    dep_keys: u64[2048]
+    dep_sigs: u64[2048]
 }
 
 struct AstNode {
@@ -373,7 +379,7 @@ struct AstNode {
 }
 
 struct AstArena {
-    nodes: AstNode[2048]
+    nodes: AstNode[8192]
     count: i32
     pos: i32
     end_pos: i32
@@ -387,14 +393,14 @@ struct LocalVar {
 }
 
 struct LocalScope {
-    vars: LocalVar[128]
+    vars: LocalVar[256]
     count: i32
     tmp_id: i32
     cur_ret_ty: TypeRef
 }
 
 struct OutBuf {
-    data: u8[131072]
+    data: u8[786432]
     len: i64
     overflow: bool
 }
@@ -412,10 +418,10 @@ struct CacheEntry {
 }
 
 struct IncCache {
-    entries: CacheEntry[256]
+    entries: CacheEntry[384]
     entry_count: i32
-    slots: i16[512]
-    c_buf: u8[131072]
+    slots: i16[1024]
+    c_buf: u8[786432]
     c_len: i64
     global_sig_hash: u64
     rev: u64
@@ -866,6 +872,9 @@ fn classify_keyword(src: const u8[], start: i64, length: i64) -> TokKind {
             if span_eq_lit(src, start, length, b"uninit") {
                 return TokKind.KwUninit
             }
+            if span_eq_lit(src, start, length, b"import") {
+                return TokKind.KwImport
+            }
             TokKind.Ident
         }
         _ => TokKind.Ident
@@ -1180,6 +1189,7 @@ fn lex_source(src: const u8[], lex: &LexBuf) {
             '~' => TokKind.Tilde
             '!' => TokKind.Bang
             '?' => TokKind.Question
+            '#' => TokKind.Hash
             _ => TokKind.Error
         }
         if k1 == TokKind.Error {
@@ -1317,6 +1327,9 @@ fn resolve_prim_base(src: const u8[], start: i64, length: i64) -> BaseType {
     if span_eq_lit(src, start, length, b"cstr") {
         return BaseType.CStr
     }
+    if span_eq_lit(src, start, length, b"MappedFile") {
+        return BaseType.OpaquePtr
+    }
     BaseType.Void
 }
 
@@ -1394,7 +1407,38 @@ fn parse_type_at(src: const u8[], lex: &LexBuf, syms: &SymTab, pos: &i32) -> Typ
             }
         }
     }
+    if lex.toks[pos].kind == TokKind.Bang {
+        ty.tflags |= TypeFlags.IsResult
+        pos += 1i32
+        if lex.toks[pos].kind == TokKind.Ident {
+            pos += 1i32
+        }
+    }
     ty
+}
+
+fn skip_balanced_brackets(lex: &LexBuf, open_pos: i32) -> i32 {
+    if lex.toks[open_pos].kind != TokKind.LBracket {
+        return open_pos
+    }
+    depth := 0i32
+    p := open_pos
+    for _sb in 0..MAX_TOKS {
+        if lex.toks[p].kind == TokKind.Eof {
+            stop
+        }
+        k := lex.toks[p].kind
+        if k == TokKind.LBracket {
+            depth += 1i32
+        } else if k == TokKind.RBracket {
+            depth -= 1i32
+            if depth == 0i32 {
+                return p
+            }
+        }
+        p += 1i32
+    }
+    p
 }
 
 fn hash_tok_range(src: const u8[], lex: &LexBuf, t_start: i32, t_end: i32) -> u64 {
@@ -1485,6 +1529,20 @@ fn preregister_types(src: const u8[], lex: &LexBuf, syms: &SymTab) {
     for _pr in 0..MAX_TOKS {
         if lex.toks[p].kind == TokKind.Eof {
             stop
+        }
+        if lex.toks[p].kind == TokKind.Hash {
+            p += 1i32
+            if lex.toks[p].kind == TokKind.LBracket {
+                p = skip_balanced_brackets(&lex, p) + 1i32
+            }
+            next
+        }
+        if lex.toks[p].kind == TokKind.KwImport {
+            p += 1i32
+            if lex.toks[p].kind == TokKind.StrLit {
+                p += 1i32
+            }
+            next
         }
         if lex.toks[p].kind == TokKind.KwPub {
             p += 1i32
@@ -1605,6 +1663,20 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
         if lex.toks[p].kind == TokKind.Eof {
             stop
         }
+        if lex.toks[p].kind == TokKind.Hash {
+            p += 1i32
+            if lex.toks[p].kind == TokKind.LBracket {
+                p = skip_balanced_brackets(&lex, p) + 1i32
+            }
+            next
+        }
+        if lex.toks[p].kind == TokKind.KwImport {
+            p += 1i32
+            if lex.toks[p].kind == TokKind.StrLit {
+                p += 1i32
+            }
+            next
+        }
         is_pub := false
         if lex.toks[p].kind == TokKind.KwPub {
             is_pub = true
@@ -1687,6 +1759,9 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                         p += 1i32
                         next
                     }
+                    if lex.toks[p].kind == TokKind.KwPub {
+                        p += 1i32
+                    }
                     if lex.toks[p].kind == TokKind.Ident {
                         ft := lex.toks[p]
                         fh := fnv1a_span(src, i64(ft.start), i64(ft.len))
@@ -1736,6 +1811,9 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     if lex.toks[p].kind == TokKind.Comma || lex.toks[p].kind == TokKind.Semi {
                         p += 1i32
                         next
+                    }
+                    if lex.toks[p].kind == TokKind.KwPub {
+                        p += 1i32
                     }
                     if lex.toks[p].kind == TokKind.Ident {
                         vt := lex.toks[p]
@@ -1794,6 +1872,9 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     if lex.toks[p].kind == TokKind.Comma || lex.toks[p].kind == TokKind.Semi {
                         p += 1i32
                         next
+                    }
+                    if lex.toks[p].kind == TokKind.KwPub {
+                        p += 1i32
                     }
                     if lex.toks[p].kind == TokKind.Ident {
                         vt := lex.toks[p]
@@ -2393,7 +2474,8 @@ fn parse_dispatch(
         expr := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Primary, 0i32, fuel - 1)
         for _pf in 0..64 {
             k := p_kind(&lex, &ast)
-            if k == TokKind.LParen {
+            same_line := ast.pos <= 0i32 || lex.toks[ast.pos].line == lex.toks[ast.pos - 1i32].line
+            if k == TokKind.LParen && same_line {
                 ctok := ast.pos
                 ast.pos += 1i32
                 call := ast_alloc(&ast, NodeKind.Call, ctok)
@@ -2436,7 +2518,7 @@ fn parse_dispatch(
                 fld := ast_alloc(&ast, NodeKind.Field, ftok)
                 ast.nodes[fld].a = expr
                 expr = fld
-            } else if k == TokKind.LBracket {
+            } else if k == TokKind.LBracket && same_line {
                 btok := ast.pos
                 ast.pos += 1i32
                 idx_e := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
@@ -2512,6 +2594,20 @@ fn parse_dispatch(
             ast.nodes[bn].a = lhs
             ast.nodes[bn].b = rhs
             lhs = bn
+        }
+        if min_prec <= 1i32 && p_kind(&lex, &ast) == TokKind.Question {
+            qtok := ast.pos
+            ast.pos += 1i32
+            then_e := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+            if p_kind(&lex, &ast) == TokKind.Colon {
+                ast.pos += 1i32
+            }
+            else_e := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+            tn := ast_alloc(&ast, NodeKind.Ternary, qtok)
+            ast.nodes[tn].a = lhs
+            ast.nodes[tn].b = then_e
+            ast.nodes[tn].c = else_e
+            lhs = tn
         }
         return lhs
     }
@@ -2797,6 +2893,18 @@ fn emit_base_c_type(src: const u8[], syms: &SymTab, out: &OutBuf, ty: TypeRef) {
                 out_bytes(&out, b"uint32_t")
             }
         }
+        BaseType.OpaquePtr => out_bytes(&out, b"void *")
+    }
+}
+
+fn emit_result_c_type(out: &OutBuf, ty: TypeRef) {
+    switch ty.base {
+        BaseType.U64 => out_bytes(&out, b"ZcRes_u64")
+        BaseType.U32 => out_bytes(&out, b"ZcRes_u32")
+        BaseType.I32 => out_bytes(&out, b"ZcRes_i32")
+        BaseType.Bool => out_bytes(&out, b"ZcRes_bool")
+        BaseType.OpaquePtr => out_bytes(&out, b"ZcRes_ptr")
+        _ => out_bytes(&out, b"ZcRes_i64")
     }
 }
 
@@ -2830,6 +2938,10 @@ fn emit_slice_c_type(out: &OutBuf, ty: TypeRef) {
 }
 
 fn emit_c_type(src: const u8[], syms: &SymTab, out: &OutBuf, ty: TypeRef) {
+    if ty.tflags.has(TypeFlags.IsResult) {
+        emit_result_c_type(&out, ty)
+        return
+    }
     if ty.tflags.has(TypeFlags.IsSlice) {
         emit_slice_c_type(&out, ty)
         if ty.tflags.has(TypeFlags.IsRef) {
@@ -2999,6 +3111,11 @@ fn infer_expr_type(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena,
             lt
         }
         NodeKind.Cast => nd.ty
+        NodeKind.Ternary => {
+            tt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.b, fuel - 1)
+            tt.tflags &= ~TypeFlags.IsRef
+            tt
+        }
         NodeKind.StructLit => {
             t := make_type(BaseType.Struct)
             t.sym_idx = i16(nd.aux)
@@ -3059,11 +3176,48 @@ fn infer_expr_type(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena,
             callee := ast.nodes[nd.a]
             if callee.kind == NodeKind.Ident {
                 ctok := lex.toks[callee.tok]
-                pb := resolve_prim_base(src, i64(ctok.start), i64(ctok.len))
+                cs := i64(ctok.start)
+                cl := i64(ctok.len)
+                pb := resolve_prim_base(src, cs, cl)
                 if pb != BaseType.Void {
                     return make_type(pb)
                 }
-                ch := fnv1a_span(src, i64(ctok.start), i64(ctok.len))
+                if span_eq_lit(src, cs, cl, b"Ok") || span_eq_lit(src, cs, cl, b"Err") {
+                    return scope.cur_ret_ty
+                }
+                if span_eq_lit(src, cs, cl, b"min") || span_eq_lit(src, cs, cl, b"max") {
+                    return make_type(BaseType.I64)
+                }
+                if span_eq_lit(src, cs, cl, b"args_count") {
+                    return make_type(BaseType.I32)
+                }
+                if span_eq_lit(src, cs, cl, b"arg_copy") || span_eq_lit(src, cs, cl, b"stdout_write") {
+                    rt := make_type(BaseType.U32)
+                    rt.tflags |= TypeFlags.IsResult
+                    return rt
+                }
+                if span_eq_lit(src, cs, cl, b"now_ns") || span_eq_lit(src, cs, cl, b"mmap_len") {
+                    return make_type(BaseType.U64)
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_open_ro") || span_eq_lit(src, cs, cl, b"mmap_open_rw") {
+                    rt := make_type(BaseType.OpaquePtr)
+                    rt.tflags |= TypeFlags.IsResult
+                    return rt
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_read") || span_eq_lit(src, cs, cl, b"mmap_write") {
+                    rt := make_type(BaseType.U64)
+                    rt.tflags |= TypeFlags.IsResult
+                    return rt
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_sync") {
+                    rt := make_type(BaseType.I32)
+                    rt.tflags |= TypeFlags.IsResult
+                    return rt
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_close") {
+                    return make_type(BaseType.Void)
+                }
+                ch := fnv1a_span(src, cs, cl)
                 fi := find_fn(&syms, ch)
                 if fi >= 0i32 {
                     return syms.fns[fi].ret_ty
@@ -3094,16 +3248,41 @@ fn infer_expr_type(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena,
             make_type(BaseType.I64)
         }
         NodeKind.SwitchExpr => {
+            scrut_t := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
             arm := nd.b
             for _ia in 0..256 {
                 if arm < 0i32 {
                     stop
                 }
+                saved_sc := scope.count
+                if scrut_t.tflags.has(TypeFlags.IsResult) {
+                    pat := ast.nodes[arm].a
+                    if pat >= 0i32 && ast.nodes[pat].kind == NodeKind.Call {
+                        pc := ast.nodes[ast.nodes[pat].a]
+                        if pc.kind == NodeKind.Ident {
+                            pct := lex.toks[pc.tok]
+                            bind_n := ast.nodes[pat].b
+                            if bind_n >= 0i32 && ast.nodes[bind_n].kind == NodeKind.Ident {
+                                bt := lex.toks[ast.nodes[bind_n].tok]
+                                bh := fnv1a_span(src, i64(bt.start), i64(bt.len))
+                                if span_eq_lit(src, i64(pct.start), i64(pct.len), b"Ok") {
+                                    ok_t := scrut_t
+                                    ok_t.tflags &= ~TypeFlags.IsResult
+                                    scope_push(&scope, bh, ok_t)
+                                } else if span_eq_lit(src, i64(pct.start), i64(pct.len), b"Err") {
+                                    scope_push(&scope, bh, make_type(BaseType.I32))
+                                }
+                            }
+                        }
+                    }
+                }
                 body := ast.nodes[arm].b
                 if body >= 0i32 {
                     bk := ast.nodes[body].kind
                     if bk == NodeKind.ExprStmt {
-                        return infer_expr_type(src, &lex, &syms, &ast, &scope, ast.nodes[body].a, fuel - 1)
+                        res_t := infer_expr_type(src, &lex, &syms, &ast, &scope, ast.nodes[body].a, fuel - 1)
+                        scope.count = saved_sc
+                        return res_t
                     }
                     if bk == NodeKind.Block {
                         st := ast.nodes[body].a
@@ -3116,10 +3295,13 @@ fn infer_expr_type(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena,
                             st = ast.nodes[st].next_sib
                         }
                         if last >= 0i32 && ast.nodes[last].kind == NodeKind.ExprStmt {
-                            return infer_expr_type(src, &lex, &syms, &ast, &scope, ast.nodes[last].a, fuel - 1)
+                            res_t := infer_expr_type(src, &lex, &syms, &ast, &scope, ast.nodes[last].a, fuel - 1)
+                            scope.count = saved_sc
+                            return res_t
                         }
                     }
                 }
+                scope.count = saved_sc
                 arm = ast.nodes[arm].next_sib
             }
             make_type(BaseType.I64)
@@ -3346,6 +3528,15 @@ fn emit_expr_dispatch(
             emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
             out_bytes(&out, b"))")
         }
+        NodeKind.Ternary => {
+            out_bytes(&out, b"((bool)(")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b") ? (")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b") : (")
+            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.c, EmitExprMode.Expr, void_ty, fuel - 1)
+            out_bytes(&out, b"))")
+        }
         NodeKind.Field => {
             ftok := lex.toks[nd.tok]
             base_nd := ast.nodes[nd.a]
@@ -3446,7 +3637,12 @@ fn emit_expr_dispatch(
                 out_bytes(&out, b" = ")
                 val_nid := ast.nodes[fi].a
                 if ast.nodes[val_nid].kind == NodeKind.ArrayFill {
-                    out_bytes(&out, b"{0}")
+                    fill_inner := ast.nodes[val_nid].a
+                    if fill_inner >= 0i32 && ast.nodes[fill_inner].kind == NodeKind.StructLit {
+                        out_bytes(&out, b"{{0}}")
+                    } else {
+                        out_bytes(&out, b"{0}")
+                    }
                 } else {
                     emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, val_nid, EmitExprMode.Expr, void_ty, fuel - 1)
                 }
@@ -3490,6 +3686,156 @@ fn emit_expr_dispatch(
                         emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
                     }
                     out_bytes(&out, b"))")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"Ok") && nd.b >= 0i32 {
+                    ok_ty := scope.cur_ret_ty
+                    ok_ty.tflags &= ~TypeFlags.IsResult
+                    out_bytes(&out, b"((")
+                    emit_result_c_type(&out, scope.cur_ret_ty)
+                    out_bytes(&out, b"){ true, (")
+                    emit_base_c_type(src, &syms, &out, ok_ty)
+                    out_bytes(&out, b")(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b"), 0 })")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"Err") && nd.b >= 0i32 {
+                    out_bytes(&out, b"((")
+                    emit_result_c_type(&out, scope.cur_ret_ty)
+                    out_bytes(&out, b"){ false, 0, (int32_t)(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b") })")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"min") || span_eq_lit(src, cs, cl, b"max") {
+                    if span_eq_lit(src, cs, cl, b"min") {
+                        out_bytes(&out, b"zc1_min_i64((int64_t)(")
+                    } else {
+                        out_bytes(&out, b"zc1_max_i64((int64_t)(")
+                    }
+                    a0 := nd.b
+                    if a0 >= 0i32 {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a0, EmitExprMode.Expr, void_ty, fuel - 1)
+                        a1 := ast.nodes[a0].next_sib
+                        if a1 >= 0i32 {
+                            out_bytes(&out, b"), (int64_t)(")
+                            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a1, EmitExprMode.Expr, void_ty, fuel - 1)
+                        }
+                    }
+                    out_bytes(&out, b"))")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"args_count") {
+                    out_bytes(&out, b"zc1_args_count()")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"arg_copy") && nd.b >= 0i32 {
+                    mut_u8_sl := make_type(BaseType.U8)
+                    mut_u8_sl.tflags = TypeFlags.IsSlice
+                    out_bytes(&out, b"zc1_arg_copy((int32_t)(")
+                    a0 := nd.b
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a0, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_bytes(&out, b"), ")
+                    a1 := ast.nodes[a0].next_sib
+                    if a1 >= 0i32 {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a1, EmitExprMode.Arg, mut_u8_sl, fuel - 1)
+                    }
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"stdout_write") && nd.b >= 0i32 {
+                    ro_u8_sl := make_type(BaseType.U8)
+                    ro_u8_sl.tflags = TypeFlags.IsSlice | TypeFlags.IsConst
+                    out_bytes(&out, b"zc1_stdout_write(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Arg, ro_u8_sl, fuel - 1)
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"now_ns") {
+                    out_bytes(&out, b"zc1_now_ns()")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_open_ro") && nd.b >= 0i32 {
+                    ro_u8_sl := make_type(BaseType.U8)
+                    ro_u8_sl.tflags = TypeFlags.IsSlice | TypeFlags.IsConst
+                    out_bytes(&out, b"zc1_mmap_open_ro(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Arg, ro_u8_sl, fuel - 1)
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_open_rw") && nd.b >= 0i32 {
+                    ro_u8_sl := make_type(BaseType.U8)
+                    ro_u8_sl.tflags = TypeFlags.IsSlice | TypeFlags.IsConst
+                    out_bytes(&out, b"zc1_mmap_open_rw(")
+                    a0 := nd.b
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a0, EmitExprMode.Arg, ro_u8_sl, fuel - 1)
+                    out_bytes(&out, b", (uint64_t)(")
+                    a1 := ast.nodes[a0].next_sib
+                    if a1 >= 0i32 {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a1, EmitExprMode.Expr, void_ty, fuel - 1)
+                    }
+                    out_bytes(&out, b"))")
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_len") && nd.b >= 0i32 {
+                    out_bytes(&out, b"zc1_mmap_len(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_read") && nd.b >= 0i32 {
+                    mut_u8_sl := make_type(BaseType.U8)
+                    mut_u8_sl.tflags = TypeFlags.IsSlice
+                    out_bytes(&out, b"zc1_mmap_read(")
+                    a0 := nd.b
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a0, EmitExprMode.Expr, void_ty, fuel - 1)
+                    a1 := ast.nodes[a0].next_sib
+                    out_bytes(&out, b", (uint64_t)(")
+                    if a1 >= 0i32 {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a1, EmitExprMode.Expr, void_ty, fuel - 1)
+                        a2 := ast.nodes[a1].next_sib
+                        out_bytes(&out, b"), ")
+                        if a2 >= 0i32 {
+                            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a2, EmitExprMode.Arg, mut_u8_sl, fuel - 1)
+                        }
+                    } else {
+                        out_bytes(&out, b"0), (ZcSlice_u8){ NULL, 0 }")
+                    }
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_write") && nd.b >= 0i32 {
+                    ro_u8_sl := make_type(BaseType.U8)
+                    ro_u8_sl.tflags = TypeFlags.IsSlice | TypeFlags.IsConst
+                    out_bytes(&out, b"zc1_mmap_write(")
+                    a0 := nd.b
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a0, EmitExprMode.Expr, void_ty, fuel - 1)
+                    a1 := ast.nodes[a0].next_sib
+                    out_bytes(&out, b", (uint64_t)(")
+                    if a1 >= 0i32 {
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a1, EmitExprMode.Expr, void_ty, fuel - 1)
+                        a2 := ast.nodes[a1].next_sib
+                        out_bytes(&out, b"), ")
+                        if a2 >= 0i32 {
+                            emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, a2, EmitExprMode.Arg, ro_u8_sl, fuel - 1)
+                        }
+                    } else {
+                        out_bytes(&out, b"0), (ZcConstSlice_u8){ NULL, 0 }")
+                    }
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_sync") && nd.b >= 0i32 {
+                    out_bytes(&out, b"zc1_mmap_sync(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_byte(&out, ')')
+                    return
+                }
+                if span_eq_lit(src, cs, cl, b"mmap_close") && nd.b >= 0i32 {
+                    out_bytes(&out, b"zc1_mmap_close(")
+                    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                    out_byte(&out, ')')
                     return
                 }
                 ch := fnv1a_span(src, cs, cl)
@@ -3591,7 +3937,7 @@ fn emit_expr_dispatch(
 }
 
 fn emit_expr(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, scope: &LocalScope, out: &OutBuf, nid: i32) {
-    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, make_type(BaseType.Void), 48)
+    emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nid, EmitExprMode.Expr, make_type(BaseType.Void), 96)
 }
 
 fn is_zero_literal_node(src: const u8[], lex: &LexBuf, ast: &AstArena, nid: i32) -> bool {
@@ -3633,7 +3979,7 @@ fn emit_stmt_dispatch(
 
     if mode == EmitStmtMode.Switch {
         sw := ast.nodes[nid]
-        st := infer_expr_type(src, &lex, &syms, &ast, &scope, sw.a, 48)
+        st := infer_expr_type(src, &lex, &syms, &ast, &scope, sw.a, 96)
         st.tflags &= ~TypeFlags.IsRef
         sid := scope.tmp_id
         scope.tmp_id += 1i32
@@ -3647,6 +3993,7 @@ fn emit_stmt_dispatch(
         emit_expr(src, &lex, &syms, &ast, &scope, &out, sw.a)
         out_bytes(&out, b");\n")
 
+        is_res_sw := st.tflags.has(TypeFlags.IsResult)
         arm := sw.b
         first_arm := true
         has_wild := false
@@ -3655,8 +4002,66 @@ fn emit_stmt_dispatch(
                 stop
             }
             an := ast.nodes[arm]
+            saved_arm_sc := scope.count
             out_indent(&out, indent)
-            if an.aux != 0i32 {
+            if is_res_sw {
+                pat := an.a
+                is_ok_arm := false
+                bind_nid := -1i32
+                if pat >= 0i32 && ast.nodes[pat].kind == NodeKind.Call {
+                    pc := ast.nodes[ast.nodes[pat].a]
+                    if pc.kind == NodeKind.Ident {
+                        pct := lex.toks[pc.tok]
+                        if span_eq_lit(src, i64(pct.start), i64(pct.len), b"Ok") {
+                            is_ok_arm = true
+                        }
+                    }
+                    bind_nid = ast.nodes[pat].b
+                }
+                if first_arm {
+                    if is_ok_arm {
+                        out_bytes(&out, b"if (__zc_sw_")
+                        out_i64(&out, i64(sid))
+                        out_bytes(&out, b".is_ok) {\n")
+                    } else {
+                        out_bytes(&out, b"if (!__zc_sw_")
+                        out_i64(&out, i64(sid))
+                        out_bytes(&out, b".is_ok) {\n")
+                    }
+                } else {
+                    has_wild = true
+                    out_bytes(&out, b"else {\n")
+                }
+                if bind_nid >= 0i32 && ast.nodes[bind_nid].kind == NodeKind.Ident {
+                    btok := lex.toks[ast.nodes[bind_nid].tok]
+                    bs := i64(btok.start)
+                    bl := i64(btok.len)
+                    if !span_eq_lit(src, bs, bl, b"_") {
+                        bh := fnv1a_span(src, bs, bl)
+                        bty := make_type(BaseType.I32)
+                        if is_ok_arm {
+                            bty = st
+                            bty.tflags &= ~TypeFlags.IsResult
+                        }
+                        scope_push(&scope, bh, bty)
+                        out_indent(&out, indent + 1i32)
+                        emit_c_type(src, &syms, &out, bty)
+                        out_bytes(&out, b" zv_")
+                        out_span(&out, src, bs, bl)
+                        out_bytes(&out, b" = __zc_sw_")
+                        out_i64(&out, i64(sid))
+                        if is_ok_arm {
+                            out_bytes(&out, b".ok;\n")
+                        } else {
+                            out_bytes(&out, b".err;\n")
+                        }
+                        out_indent(&out, indent + 1i32)
+                        out_bytes(&out, b"(void)zv_")
+                        out_span(&out, src, bs, bl)
+                        out_bytes(&out, b";\n")
+                    }
+                }
+            } else if an.aux != 0i32 {
                 has_wild = true
                 if first_arm {
                     out_bytes(&out, b"if (true) {\n")
@@ -3712,6 +4117,11 @@ fn emit_stmt_dispatch(
                 bk := ast.nodes[body].kind
                 if bk == NodeKind.Block {
                     emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, body, indent + 1i32, assign_tok, is_tail_ret, is_main, EmitStmtMode.Block, fuel - 1)
+                } else if bk == NodeKind.ExprStmt && assign_tok == -2i32 {
+                    out_indent(&out, indent + 1i32)
+                    out_bytes(&out, b"(void)(")
+                    emit_expr(src, &lex, &syms, &ast, &scope, &out, ast.nodes[body].a)
+                    out_bytes(&out, b");\n")
                 } else if bk == NodeKind.ExprStmt && assign_tok >= 0i32 {
                     atok := lex.toks[assign_tok]
                     out_indent(&out, indent + 1i32)
@@ -3735,6 +4145,7 @@ fn emit_stmt_dispatch(
                     emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, body, indent + 1i32, -1i32, is_tail_ret, is_main, EmitStmtMode.Stmt, fuel - 1)
                 }
             }
+            scope.count = saved_arm_sc
             out_indent(&out, indent)
             out_bytes(&out, b"}\n")
             arm = ast.nodes[arm].next_sib
@@ -3755,7 +4166,12 @@ fn emit_stmt_dispatch(
             }
             nxt := ast.nodes[st].next_sib
             is_last := (nxt < 0i32)
-            if is_last && assign_tok >= 0i32 && ast.nodes[st].kind == NodeKind.ExprStmt {
+            if is_last && assign_tok == -2i32 && ast.nodes[st].kind == NodeKind.ExprStmt {
+                out_indent(&out, indent)
+                out_bytes(&out, b"(void)(")
+                emit_expr(src, &lex, &syms, &ast, &scope, &out, ast.nodes[st].a)
+                out_bytes(&out, b");\n")
+            } else if is_last && assign_tok >= 0i32 && ast.nodes[st].kind == NodeKind.ExprStmt {
                 atok := lex.toks[assign_tok]
                 out_indent(&out, indent)
                 out_bytes(&out, b"zv_")
@@ -3788,17 +4204,21 @@ fn emit_stmt_dispatch(
             nl := i64(ntok.len)
             if span_eq_lit(src, ns, nl, b"_") {
                 if nd.a >= 0i32 {
-                    out_indent(&out, indent)
-                    out_bytes(&out, b"(void)(")
-                    emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
-                    out_bytes(&out, b");\n")
+                    if ast.nodes[nd.a].kind == NodeKind.SwitchExpr {
+                        emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, indent, -2i32, false, is_main, EmitStmtMode.Switch, fuel - 1)
+                    } else {
+                        out_indent(&out, indent)
+                        out_bytes(&out, b"(void)(")
+                        emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
+                        out_bytes(&out, b");\n")
+                    }
                 }
                 return
             }
             has_type := (nd.aux & 2i32) != 0i32
             vty := nd.ty
             if !has_type && nd.a >= 0i32 {
-                vty = infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
+                vty = infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 96)
                 vty.tflags &= ~TypeFlags.IsRef
             }
             if (nd.aux & 1i32) != 0i32 {
@@ -3812,7 +4232,13 @@ fn emit_stmt_dispatch(
                 emit_c_type(src, &syms, &out, vty)
                 out_bytes(&out, b" zv_")
                 out_span(&out, src, ns, nl)
-                out_bytes(&out, b" = 0;\n")
+                if vty.base == BaseType.Struct || vty.tflags.has(TypeFlags.IsResult) {
+                    out_bytes(&out, b" = {0};\n")
+                } else if vty.base == BaseType.OpaquePtr {
+                    out_bytes(&out, b" = NULL;\n")
+                } else {
+                    out_bytes(&out, b" = 0;\n")
+                }
                 emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.a, indent, nd.tok, false, is_main, EmitStmtMode.Switch, fuel - 1)
                 return
             }
@@ -3823,6 +4249,9 @@ fn emit_stmt_dispatch(
                     arr_n = i64(ast.nodes[nd.a].aux)
                 }
                 out_indent(&out, indent)
+                if is_main && (nd.a < 0i32 || ast.nodes[nd.a].kind == NodeKind.Uninit) {
+                    out_bytes(&out, b"static ")
+                }
                 emit_base_c_type(src, &syms, &out, vty)
                 out_bytes(&out, b" zv_")
                 out_span(&out, src, ns, nl)
@@ -3902,6 +4331,10 @@ fn emit_stmt_dispatch(
             }
         }
         NodeKind.Assign => {
+            if nd.op == TokKind.Eq && nd.b >= 0i32 && ast.nodes[nd.b].kind == NodeKind.SwitchExpr && ast.nodes[nd.a].kind == NodeKind.Ident {
+                emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, indent, ast.nodes[nd.a].tok, false, is_main, EmitStmtMode.Switch, fuel - 1)
+                return
+            }
             out_indent(&out, indent)
             emit_expr(src, &lex, &syms, &ast, &scope, &out, nd.a)
             switch nd.op {
@@ -4047,8 +4480,9 @@ fn emit_stmt_dispatch(
 
 fn emit_preamble(out: &OutBuf) {
     out_bytes(&out, b"/* Generated by ZC Stage-1 Native Incremental Compiler (compiler_zc/zc1.zc) */\n")
+    out_bytes(&out, b"#ifndef _CRT_SECURE_NO_WARNINGS\n#define _CRT_SECURE_NO_WARNINGS 1\n#endif\n")
     out_bytes(&out, b"#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n")
-    out_bytes(&out, b"#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n")
+    out_bytes(&out, b"#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n\n")
     out_bytes(&out, b"#if defined(__GNUC__) || defined(__clang__)\n#define ZC1_UNUSED __attribute__((unused))\n#else\n#define ZC1_UNUSED\n#endif\n\n")
     out_bytes(&out, b"typedef struct { uint8_t *ptr; int64_t len; } ZcSlice_u8;\n")
     out_bytes(&out, b"typedef struct { const uint8_t *ptr; int64_t len; } ZcConstSlice_u8;\n")
@@ -4060,10 +4494,84 @@ fn emit_preamble(out: &OutBuf) {
     out_bytes(&out, b"typedef struct { const int64_t *ptr; int64_t len; } ZcConstSlice_i64;\n")
     out_bytes(&out, b"typedef struct { uint64_t *ptr; int64_t len; } ZcSlice_u64;\n")
     out_bytes(&out, b"typedef struct { const uint64_t *ptr; int64_t len; } ZcConstSlice_u64;\n\n")
+    out_bytes(&out, b"typedef struct { bool is_ok; int64_t ok; int32_t err; } ZcRes_i64;\n")
+    out_bytes(&out, b"typedef struct { bool is_ok; uint64_t ok; int32_t err; } ZcRes_u64;\n")
+    out_bytes(&out, b"typedef struct { bool is_ok; uint32_t ok; int32_t err; } ZcRes_u32;\n")
+    out_bytes(&out, b"typedef struct { bool is_ok; int32_t ok; int32_t err; } ZcRes_i32;\n")
+    out_bytes(&out, b"typedef struct { bool is_ok; bool ok; int32_t err; } ZcRes_bool;\n")
+    out_bytes(&out, b"typedef struct { bool is_ok; void *ok; int32_t err; } ZcRes_ptr;\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED int zc1_argc = 0;\nstatic ZC1_UNUSED char **zc1_argv = NULL;\n\n")
     out_bytes(&out, b"static ZC1_UNUSED void zc_print_i64(const char *label, int64_t val) {\n")
     out_bytes(&out, b"    printf(\"%s: %\" PRId64 \"\\n\", label, val);\n}\n\n")
     out_bytes(&out, b"static ZC1_UNUSED void zc_assert(bool cond) {\n")
     out_bytes(&out, b"    if (!cond) { exit(99); }\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED int64_t zc1_min_i64(int64_t a, int64_t b) { return a < b ? a : b; }\n")
+    out_bytes(&out, b"static ZC1_UNUSED int64_t zc1_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED int32_t zc1_args_count(void) { return (int32_t)zc1_argc; }\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED ZcRes_u32 zc1_arg_copy(int32_t idx, ZcSlice_u8 dst) {\n")
+    out_bytes(&out, b"    if (idx < 0 || idx >= zc1_argc || !zc1_argv || !zc1_argv[idx]) { return (ZcRes_u32){ false, 0u, -2 }; }\n")
+    out_bytes(&out, b"    size_t n = strlen(zc1_argv[idx]);\n")
+    out_bytes(&out, b"    if ((int64_t)n > dst.len) { return (ZcRes_u32){ false, 0u, -34 }; }\n")
+    out_bytes(&out, b"    if (n > 0u) { memcpy(dst.ptr, zc1_argv[idx], n); }\n")
+    out_bytes(&out, b"    return (ZcRes_u32){ true, (uint32_t)n, 0 };\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED ZcRes_u32 zc1_stdout_write(ZcConstSlice_u8 data) {\n")
+    out_bytes(&out, b"    if (data.len <= 0) { return (ZcRes_u32){ true, 0u, 0 }; }\n")
+    out_bytes(&out, b"    size_t w = fwrite(data.ptr, 1u, (size_t)data.len, stdout);\n")
+    out_bytes(&out, b"    fflush(stdout);\n")
+    out_bytes(&out, b"    return (ZcRes_u32){ true, (uint32_t)w, 0 };\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED uint64_t zc1_now_ns(void) {\n")
+    out_bytes(&out, b"    struct timespec ts;\n")
+    out_bytes(&out, b"    if (timespec_get(&ts, TIME_UTC) == TIME_UTC) {\n")
+    out_bytes(&out, b"        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;\n")
+    out_bytes(&out, b"    }\n")
+    out_bytes(&out, b"    return 0ULL;\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED bool zc1_copy_cpath(ZcConstSlice_u8 path, char out_p[1024]) {\n")
+    out_bytes(&out, b"    if (path.len <= 0 || path.len >= 1024 || !path.ptr) { return false; }\n")
+    out_bytes(&out, b"    for (int64_t i = 0; i < path.len; ++i) {\n")
+    out_bytes(&out, b"        if (path.ptr[i] == 0u) { return false; }\n")
+    out_bytes(&out, b"        out_p[i] = (char)path.ptr[i];\n")
+    out_bytes(&out, b"    }\n")
+    out_bytes(&out, b"    out_p[path.len] = '\\0';\n")
+    out_bytes(&out, b"    return true;\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED ZcRes_ptr zc1_mmap_open_ro(ZcConstSlice_u8 path) {\n")
+    out_bytes(&out, b"    char cp[1024];\n")
+    out_bytes(&out, b"    if (!zc1_copy_cpath(path, cp)) { return (ZcRes_ptr){ false, NULL, -22 }; }\n")
+    out_bytes(&out, b"    FILE *fp = fopen(cp, \"rb\");\n")
+    out_bytes(&out, b"    if (!fp) { return (ZcRes_ptr){ false, NULL, -2 }; }\n")
+    out_bytes(&out, b"    return (ZcRes_ptr){ true, (void *)fp, 0 };\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED ZcRes_ptr zc1_mmap_open_rw(ZcConstSlice_u8 path, uint64_t sz) {\n")
+    out_bytes(&out, b"    if (sz == 0u) { return (ZcRes_ptr){ false, NULL, -22 }; }\n")
+    out_bytes(&out, b"    char cp[1024];\n")
+    out_bytes(&out, b"    if (!zc1_copy_cpath(path, cp)) { return (ZcRes_ptr){ false, NULL, -22 }; }\n")
+    out_bytes(&out, b"    FILE *fp = fopen(cp, \"wb+\");\n")
+    out_bytes(&out, b"    if (!fp) { return (ZcRes_ptr){ false, NULL, -13 }; }\n")
+    out_bytes(&out, b"    return (ZcRes_ptr){ true, (void *)fp, 0 };\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED uint64_t zc1_mmap_len(void *h) {\n")
+    out_bytes(&out, b"    if (!h) { return 0u; }\n")
+    out_bytes(&out, b"    FILE *fp = (FILE *)h;\n")
+    out_bytes(&out, b"    if (fseek(fp, 0L, SEEK_END) != 0) { return 0u; }\n")
+    out_bytes(&out, b"    long sz = ftell(fp);\n")
+    out_bytes(&out, b"    return sz > 0L ? (uint64_t)sz : 0u;\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED ZcRes_u64 zc1_mmap_read(void *h, uint64_t off, ZcSlice_u8 dst) {\n")
+    out_bytes(&out, b"    if (!h || dst.len < 0) { return (ZcRes_u64){ false, 0u, -22 }; }\n")
+    out_bytes(&out, b"    if (dst.len == 0) { return (ZcRes_u64){ true, 0u, 0 }; }\n")
+    out_bytes(&out, b"    FILE *fp = (FILE *)h;\n")
+    out_bytes(&out, b"    if (fseek(fp, (long)off, SEEK_SET) != 0) { return (ZcRes_u64){ false, 0u, -5 }; }\n")
+    out_bytes(&out, b"    size_t rd = fread(dst.ptr, 1u, (size_t)dst.len, fp);\n")
+    out_bytes(&out, b"    return (ZcRes_u64){ true, (uint64_t)rd, 0 };\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED ZcRes_u64 zc1_mmap_write(void *h, uint64_t off, ZcConstSlice_u8 src) {\n")
+    out_bytes(&out, b"    if (!h || src.len < 0) { return (ZcRes_u64){ false, 0u, -22 }; }\n")
+    out_bytes(&out, b"    if (src.len == 0) { return (ZcRes_u64){ true, 0u, 0 }; }\n")
+    out_bytes(&out, b"    FILE *fp = (FILE *)h;\n")
+    out_bytes(&out, b"    if (fseek(fp, (long)off, SEEK_SET) != 0) { return (ZcRes_u64){ false, 0u, -5 }; }\n")
+    out_bytes(&out, b"    size_t wr = fwrite(src.ptr, 1u, (size_t)src.len, fp);\n")
+    out_bytes(&out, b"    return (ZcRes_u64){ true, (uint64_t)wr, 0 };\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED ZcRes_i32 zc1_mmap_sync(void *h) {\n")
+    out_bytes(&out, b"    if (!h) { return (ZcRes_i32){ false, 0, -22 }; }\n")
+    out_bytes(&out, b"    fflush((FILE *)h);\n")
+    out_bytes(&out, b"    return (ZcRes_i32){ true, 0, 0 };\n}\n\n")
+    out_bytes(&out, b"static ZC1_UNUSED void zc1_mmap_close(void *h) {\n")
+    out_bytes(&out, b"    if (h) { fclose((FILE *)h); }\n}\n\n")
 }
 
 fn emit_top_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, out: &OutBuf) {
@@ -4214,7 +4722,7 @@ fn emit_top_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, out: &OutBuf) {
         fd := syms.fns[i]
         is_main := span_eq_lit(src, i64(fd.name_start), i64(fd.name_len), b"main")
         if is_main {
-            out_bytes(&out, b"int main(void);\n")
+            out_bytes(&out, b"int main(int argc, char **argv);\n")
         } else {
             out_bytes(&out, b"static ZC1_UNUSED ")
             emit_c_type(src, &syms, &out, fd.ret_ty)
@@ -4246,7 +4754,7 @@ fn emit_fn_body(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, ou
     ast.pos = fd.body_tok_start
     ast.end_pos = fd.body_tok_end
     ast.depth = 0i32
-    body_nid := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, 64)
+    body_nid := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, 128)
 
     scope: LocalScope := uninit
     scope.count = 0i32
@@ -4254,7 +4762,7 @@ fn emit_fn_body(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, ou
     scope.cur_ret_ty = fd.ret_ty
 
     if is_main {
-        out_bytes(&out, b"int main(void) {\n")
+        out_bytes(&out, b"int main(int argc, char **argv) {\n    zc1_argc = argc;\n    zc1_argv = argv;\n")
     } else {
         out_bytes(&out, b"static ZC1_UNUSED ")
         emit_c_type(src, &syms, &out, fd.ret_ty)
@@ -4277,7 +4785,7 @@ fn emit_fn_body(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, ou
     }
 
     has_ret := fd.ret_ty.base != BaseType.Void
-    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, body_nid, 1i32, -1i32, has_ret, is_main, EmitStmtMode.Block, 64)
+    emit_stmt_dispatch(src, &lex, &syms, &ast, &scope, &out, body_nid, 1i32, -1i32, has_ret, is_main, EmitStmtMode.Block, 128)
     out_bytes(&out, b"}\n\n")
 }
 
@@ -4412,7 +4920,7 @@ fn cache_load_file(path: const u8[], cache: &IncCache) -> bool {
         mmap_close(mf)
         return false
     }
-    hdr: u8[16448] := uninit
+    hdr: u8[24640] := uninit
     _ := switch mmap_read(mf, 0u64, hdr[0..CACHE_HDR_BYTES]) {
         Ok(n) => n
         Err(_) => {
@@ -4490,7 +4998,7 @@ fn cache_save_file(path: const u8[], cache: &IncCache) -> bool {
     if total_sz <= 0 || hdr_total > CACHE_META_MAX {
         return false
     }
-    hdr: u8[16448] := uninit
+    hdr: u8[24640] := uninit
     put_u64_le(hdr[0..hdr_total], 0, CACHE_MAGIC)
     put_u64_le(hdr[0..hdr_total], 8, u64(ecnt))
     put_u64_le(hdr[0..hdr_total], 16, u64(cache.c_len))
@@ -4716,10 +5224,194 @@ fn print_stats_line(out: &OutBuf, st: CompileStats, avg_ns: i64) {
     _ := stdout_write(out.data[0..out.len])
 }
 
+fn is_builtin_std_import(mod_name: const u8[]) -> bool {
+    bytes_eq(mod_name, b"std/io") || bytes_eq(mod_name, b"std/env") || bytes_eq(mod_name, b"std/mmap") || bytes_eq(mod_name, b"std/time")
+}
+
+fn expand_std_imports(
+    src_buf: u8[],
+    src_len: i64,
+    scratch: u8[],
+    stdlib_dir: const u8[],
+) -> i64 {
+    // Fast-path scan: check if any non-builtin `import "std/..."` exists.
+    // Zero copy overhead for files without pure-ZC stdlib imports!
+    has_pure_imp := false
+    p := 0
+    for _sc in 0..MAX_SRC {
+        if p >= src_len {
+            stop
+        }
+        // Skip leading spaces/tabs on line
+        for _ws in 0..256 {
+            if p >= src_len || (src_buf[p] != ' ' && src_buf[p] != '\t') {
+                stop
+            }
+            p += 1
+        }
+        if p + 8 < src_len && span_eq_lit(src_buf[0..src_len], p, 8, b"import \"") {
+            q_start := p + 8
+            q_end := q_start
+            for _qe in 0..256 {
+                if q_end >= src_len || src_buf[q_end] == '\"' || src_buf[q_end] == '\n' {
+                    stop
+                }
+                q_end += 1
+            }
+            mlen := q_end - q_start
+            if mlen > 4 && span_eq_lit(src_buf[0..src_len], q_start, 4, b"std/") {
+                if !is_builtin_std_import(src_buf[q_start..q_end]) {
+                    has_pure_imp = true
+                    stop
+                }
+            }
+        }
+        // Advance to next line
+        for _nl in 0..4096 {
+            if p >= src_len {
+                stop
+            }
+            if src_buf[p] == '\n' {
+                p += 1
+                stop
+            }
+            p += 1
+        }
+    }
+    if !has_pure_imp {
+        return src_len
+    }
+
+    // Build expanded source into `scratch`: prepend imported pure-ZC stdlib modules, then append main source.
+    out_len := 0
+    loaded_hashes: u64[32] := [0u64; 32]
+    loaded_cnt := 0
+    path_buf: u8[512] := uninit
+
+    p = 0
+    for _im in 0..MAX_SRC {
+        if p >= src_len {
+            stop
+        }
+        for _ws2 in 0..256 {
+            if p >= src_len || (src_buf[p] != ' ' && src_buf[p] != '\t') {
+                stop
+            }
+            p += 1
+        }
+        if p + 8 < src_len && span_eq_lit(src_buf[0..src_len], p, 8, b"import \"") {
+            q_start := p + 8
+            q_end := q_start
+            for _qe2 in 0..256 {
+                if q_end >= src_len || src_buf[q_end] == '\"' || src_buf[q_end] == '\n' {
+                    stop
+                }
+                q_end += 1
+            }
+            mlen := q_end - q_start
+            if mlen > 4 && span_eq_lit(src_buf[0..src_len], q_start, 4, b"std/") && !is_builtin_std_import(src_buf[q_start..q_end]) {
+                mh := fnv1a_span(src_buf[0..src_len], q_start, mlen)
+                already := false
+                for k in 0..loaded_cnt {
+                    if loaded_hashes[k] == mh {
+                        already = true
+                        stop
+                    }
+                }
+                if !already && loaded_cnt < 32 {
+                    loaded_hashes[loaded_cnt] = mh
+                    loaded_cnt += 1
+                    // Build "<stdlib_dir>/<mod>.zc"
+                    plen := 0
+                    for d in 0..stdlib_dir.len {
+                        if plen < 500 {
+                            path_buf[plen] = stdlib_dir[d]
+                            plen += 1
+                        }
+                    }
+                    if plen > 0 && path_buf[plen - 1] != '/' {
+                        path_buf[plen] = '/'
+                        plen += 1
+                    }
+                    for m in 0..mlen {
+                        if plen < 505 {
+                            path_buf[plen] = src_buf[q_start + m]
+                            plen += 1
+                        }
+                    }
+                    path_buf[plen] = '.'
+                    path_buf[plen + 1] = 'z'
+                    path_buf[plen + 2] = 'c'
+                    plen += 3
+                    rem := MAX_SRC - out_len - 2
+                    if rem > 0 {
+                        rd := read_file_to_buf(path_buf[0..plen], scratch[out_len..out_len + rem])
+                        if rd > 0 {
+                            out_len += rd
+                            scratch[out_len] = '\n'
+                            out_len += 1
+                        }
+                    }
+                }
+            }
+        }
+        for _nl2 in 0..4096 {
+            if p >= src_len {
+                stop
+            }
+            if src_buf[p] == '\n' {
+                p += 1
+                stop
+            }
+            p += 1
+        }
+    }
+
+    if out_len + src_len > MAX_SRC {
+        return -1
+    }
+    for i in 0..src_len {
+        scratch[out_len + i] = src_buf[i]
+    }
+    total := out_len + src_len
+    for i in 0..total {
+        src_buf[i] = scratch[i]
+    }
+    total
+}
+
+fn run_bench_loop(
+    src: const u8[],
+    lex: &LexBuf,
+    syms: &SymTab,
+    ast: &AstArena,
+    out: &OutBuf,
+    cache: &IncCache,
+    use_cache: bool,
+    bench_iters: i64,
+) -> CompileStats {
+    st := CompileStats {
+        tokens: 0,
+        fns_total: 0,
+        fns_recompiled: 0,
+        fns_cached: 0,
+        fns_backdated: 0,
+        durability_skipped: 0,
+        salsa_rev: 0,
+        out_bytes: 0,
+        compile_us: 0,
+        err_count: 0i32,
+    }
+    for _iter in 0..min(bench_iters, 100000) {
+        st = compile_module(src, &lex, &syms, &ast, &out, &cache, use_cache, true)
+    }
+    st
+}
+
 fn main() -> i32 {
     argc := args_count()
     if argc < 3i32 {
-        _ := stdout_write(b"usage: zc1 <input.zc> <output.c> [--cache <file>] [--incremental <edited.zc>] [--bench-iters N]\n")
+        _ := stdout_write(b"usage: zc1 <input.zc> <output.c> [--cache <file>] [--incremental <edited.zc>] [--bench-iters N] [--stdlib-dir <dir>]\n")
         return 2i32
     }
 
@@ -4727,6 +5419,7 @@ fn main() -> i32 {
     out_path: u8[512] := uninit
     cache_path: u8[512] := uninit
     inc_path: u8[512] := uninit
+    stdlib_path: u8[512] := uninit
     arg_tmp: u8[512] := uninit
 
     in_len := switch arg_copy(1i32, in_path[0..512]) {
@@ -4741,6 +5434,7 @@ fn main() -> i32 {
     cflags: CompileFlags := CompileFlags.None
     cache_plen := 0
     inc_plen := 0
+    stdlib_plen := 0
     bench_iters := 1
 
     ai := 3i32
@@ -4777,19 +5471,26 @@ fn main() -> i32 {
                 bench_iters = 1
             }
             cflags |= CompileFlags.BenchMode
+        } else if bytes_eq(arg_tmp[0..alen], b"--stdlib-dir") && ai + 1i32 < argc {
+            ai += 1i32
+            stdlib_plen = switch arg_copy(ai, stdlib_path[0..512]) {
+                Ok(n) => i64(n)
+                Err(_) => return 9i32
+            }
+            cflags |= CompileFlags.HasStdlibDir
         }
         ai += 1i32
     }
 
-    // Zero-malloc flat `uninit` compiler arenas (~650 KiB total stack footprint)!
-    src_buf: u8[65536] := uninit
-    lex: LexBuf := uninit
-    syms: SymTab := uninit
-    ast: AstArena := uninit
-    out: OutBuf := uninit
-    cache: IncCache := uninit
+    // Zero-malloc flat `uninit` compiler arenas (auto-promoted to static BSS -> ~0 stack bytes)!
+    src_buf: u8[327680] := uninit
+    lex: LexBuf[1] := uninit
+    syms: SymTab[1] := uninit
+    ast: AstArena[1] := uninit
+    out: OutBuf[1] := uninit
+    cache: IncCache[1] := uninit
 
-    cache_clear(&cache)
+    cache_clear(&cache[0])
 
     src_len := read_file_to_buf(in_path[0..in_len], src_buf[0..MAX_SRC])
     if src_len < 0 {
@@ -4797,8 +5498,18 @@ fn main() -> i32 {
         return 10i32
     }
 
+    if cflags.has(CompileFlags.HasStdlibDir) {
+        src_len = expand_std_imports(src_buf[0..MAX_SRC], src_len, out[0].data[0..MAX_SRC], stdlib_path[0..stdlib_plen])
+    } else {
+        src_len = expand_std_imports(src_buf[0..MAX_SRC], src_len, out[0].data[0..MAX_SRC], b"stdlib")
+    }
+    if src_len < 0 {
+        _ := stdout_write(b"zc1 error: stdlib import expansion overflow\n")
+        return 10i32
+    }
+
     if cflags.has(CompileFlags.HasCacheFile) {
-        _ := cache_load_file(cache_path[0..cache_plen], &cache)
+        _ := cache_load_file(cache_path[0..cache_plen], &cache[0])
     }
 
     stats := CompileStats {
@@ -4817,8 +5528,8 @@ fn main() -> i32 {
 
     if cflags.has(CompileFlags.IncrementalMem) {
         // Step 1: Cold compile base input & commit cache
-        _ := compile_module(src_buf[0..src_len], &lex, &syms, &ast, &out, &cache, false, true)
-        cache_commit(&cache, &syms, &out)
+        _ := compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], false, true)
+        cache_commit(&cache[0], &syms[0], &out[0])
 
         // Step 2: Load edited file into src_buf and run incremental compile (timed)
         edit_len := read_file_to_buf(inc_path[0..inc_plen], src_buf[0..MAX_SRC])
@@ -4827,18 +5538,14 @@ fn main() -> i32 {
             return 11i32
         }
         t0 := now_ns()
-        for _iter in 0..min(bench_iters, 100000) {
-            stats = compile_module(src_buf[0..edit_len], &lex, &syms, &ast, &out, &cache, true, true)
-        }
+        stats = run_bench_loop(src_buf[0..edit_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], true, bench_iters)
         t1 := now_ns()
         elapsed_ns := i64(t1 - t0)
         avg_ns = elapsed_ns / bench_iters
         stats.compile_us = avg_ns / 1000
     } else if cflags.has(CompileFlags.BenchMode) && !cflags.has(CompileFlags.HasCacheFile) {
         t0 := now_ns()
-        for _iter in 0..min(bench_iters, 100000) {
-            stats = compile_module(src_buf[0..src_len], &lex, &syms, &ast, &out, &cache, false, true)
-        }
+        stats = run_bench_loop(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], false, bench_iters)
         t1 := now_ns()
         elapsed_ns := i64(t1 - t0)
         avg_ns = elapsed_ns / bench_iters
@@ -4846,26 +5553,26 @@ fn main() -> i32 {
     } else {
         use_c := cflags.has(CompileFlags.HasCacheFile)
         t0 := now_ns()
-        stats = compile_module(src_buf[0..src_len], &lex, &syms, &ast, &out, &cache, use_c, use_c)
+        stats = compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], use_c, use_c)
         t1 := now_ns()
         avg_ns = i64(t1 - t0)
         stats.compile_us = avg_ns / 1000
         if use_c {
-            cache_commit(&cache, &syms, &out)
-            _ := cache_save_file(cache_path[0..cache_plen], &cache)
+            cache_commit(&cache[0], &syms[0], &out[0])
+            _ := cache_save_file(cache_path[0..cache_plen], &cache[0])
         }
     }
 
-    if out.overflow || stats.err_count > 0i32 {
+    if out[0].overflow || stats.err_count > 0i32 {
         _ := stdout_write(b"zc1 error: compilation failed or buffer overflow\n")
         return 12i32
     }
 
-    if !write_buf_to_file(out_path[0..out_len], out.data[0..out.len]) {
+    if !write_buf_to_file(out_path[0..out_len], out[0].data[0..out[0].len]) {
         _ := stdout_write(b"zc1 error: failed to write output C11 file\n")
         return 13i32
     }
 
-    print_stats_line(&out, stats, avg_ns)
+    print_stats_line(&out[0], stats, avg_ns)
     0i32
 }
