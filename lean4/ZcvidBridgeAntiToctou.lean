@@ -442,6 +442,369 @@ theorem concrete_payload_bitflip_rejected :
     validateFrame 1 64 orig = true ∧ validateFrame 1 64 tampered = false := by
   decide
 
+/-! ## Section 6: Fused Single-Pass Read-Once + Tag Equivalence -/
+
+/-- Two-pass reference: first copy every byte from shared memory, then fold tag. -/
+def copyOnceBytes (bs : List UInt8) : List UInt8 :=
+  bs.map id
+
+/-- Fused single-pass read-once + fold (reads each byte once, writes private copy & updates tag). -/
+def fusedReadAndFoldAux {α : Type} (step : α → UInt8 → α)
+    (bs : List UInt8) (accPrivRev : List UInt8) (accTag : α) : List UInt8 × α :=
+  match bs with
+  | [] => (accPrivRev.reverse, accTag)
+  | b :: rest => fusedReadAndFoldAux step rest (b :: accPrivRev) (step accTag b)
+
+def fusedReadAndFold {α : Type} (step : α → UInt8 → α) (init : α)
+    (bs : List UInt8) : List UInt8 × α :=
+  fusedReadAndFoldAux step bs [] init
+
+private theorem fusedReadAndFoldAux_spec {α : Type} (step : α → UInt8 → α)
+    (bs accPrivRev : List UInt8) (accTag : α) :
+    fusedReadAndFoldAux step bs accPrivRev accTag =
+      (accPrivRev.reverse ++ bs, bs.foldl step accTag) := by
+  induction bs generalizing accPrivRev accTag with
+  | nil =>
+    simp [fusedReadAndFoldAux]
+  | cons b rest ih =>
+    simp only [fusedReadAndFoldAux, List.foldl]
+    rw [ih (b :: accPrivRev) (step accTag b)]
+    simp [List.reverse_cons, List.append_assoc]
+
+/-- Theorem 6: Fused single-pass read-once + tag computation is bit-for-bit identical
+    to two-pass copy-once followed by separate tag pass (for both FNV-1a and PolyMAC). -/
+theorem fused_read_once_tag_equiv_two_pass {α : Type}
+    (step : α → UInt8 → α) (init : α) (bs : List UInt8) :
+    fusedReadAndFold step init bs =
+      (copyOnceBytes bs, (copyOnceBytes bs).foldl step init) := by
+  unfold fusedReadAndFold copyOnceBytes
+  rw [fusedReadAndFoldAux_spec]
+  simp
+
+/-! ## Section 7: Keyed Dual-RNS PolyMAC Tamper Sensitivity over Prime Modulus -/
+
+/-- Single-lane Horner polynomial MAC evaluation modulo `P` matching C11/Rust `zc_bridge_compute_polymac`. -/
+def polyEvalMod (P k init : Nat) (bs : List Nat) : Nat :=
+  bs.foldl (fun acc b => (acc * k + b + 1) % P) init
+
+/-- Prime zero-divisor property (Euclid's lemma for prime modulus `P > 1`). -/
+def isPrimeMod (P : Nat) : Prop :=
+  P > 1 ∧ ∀ a b : Nat, (a * b) % P = 0 → a % P = 0 ∨ b % P = 0
+
+private theorem mul_sub_mod_zero (P a b k : Nat) (hLe : a ≤ b)
+    (hEq : (a * k) % P = (b * k) % P) :
+    ((b - a) * k) % P = 0 := by
+  have hSplit : b * k = (b - a) * k + a * k := by
+    rw [← Nat.add_mul, Nat.sub_add_cancel hLe]
+  have h1 : ((b - a) * k + a * k) % P = (a * k) % P := by
+    rw [← hSplit, hEq]
+  have h2 : (((b - a) * k) % P + (a * k) % P) % P = (a * k) % P := by
+    rw [← Nat.add_mod, h1]
+  by_cases hP : P = 0
+  · subst hP
+    simp at hEq
+    rw [hSplit] at hEq
+    omega
+  · have hPos : P > 0 := Nat.pos_of_ne_zero hP
+    have hModA : (a * k) % P < P := Nat.mod_lt _ hPos
+    have hModD : ((b - a) * k) % P < P := Nat.mod_lt _ hPos
+    by_cases hSum : ((b - a) * k) % P + (a * k) % P < P
+    · rw [Nat.mod_eq_of_lt hSum] at h2
+      omega
+    · have hGe : P ≤ ((b - a) * k) % P + (a * k) % P := by omega
+      have hSubLt : ((b - a) * k) % P + (a * k) % P - P < P := by omega
+      have hSubEq : (((b - a) * k) % P + (a * k) % P) % P =
+                    ((b - a) * k) % P + (a * k) % P - P := by
+        rw [Nat.mod_eq_sub_mod hGe, Nat.mod_eq_of_lt hSubLt]
+      omega
+
+private theorem polyEvalMod_step_injective (P k h1 h2 b : Nat)
+    (hPrime : isPrimeMod P)
+    (hk : k % P ≠ 0)
+    (hNe : h1 % P ≠ h2 % P) :
+    ((h1 * k + b + 1) % P) % P ≠ ((h2 * k + b + 1) % P) % P := by
+  intro hEq
+  have hPos : P > 0 := by have := hPrime.1; omega
+  rw [Nat.mod_mod, Nat.mod_mod] at hEq
+  have hMulEq : (h1 * k) % P = (h2 * k) % P := by
+    have hAdd1 : (h1 * k + b + 1) % P = ((h1 * k) % P + (b + 1) % P) % P := by
+      rw [Nat.add_assoc, Nat.add_mod]
+    have hAdd2 : (h2 * k + b + 1) % P = ((h2 * k) % P + (b + 1) % P) % P := by
+      rw [Nat.add_assoc, Nat.add_mod]
+    rw [hAdd1, hAdd2] at hEq
+    have hA : (h1 * k) % P < P := Nat.mod_lt _ hPos
+    have hB : (h2 * k) % P < P := Nat.mod_lt _ hPos
+    have hC : (b + 1) % P < P := Nat.mod_lt _ hPos
+    by_cases h1lt : (h1 * k) % P + (b + 1) % P < P <;>
+    by_cases h2lt : (h2 * k) % P + (b + 1) % P < P
+    · rw [Nat.mod_eq_of_lt h1lt, Nat.mod_eq_of_lt h2lt] at hEq
+      omega
+    · have h2ge : P ≤ (h2 * k) % P + (b + 1) % P := by omega
+      have h2sub : (h2 * k) % P + (b + 1) % P - P < P := by omega
+      rw [Nat.mod_eq_of_lt h1lt, Nat.mod_eq_sub_mod h2ge, Nat.mod_eq_of_lt h2sub] at hEq
+      omega
+    · have h1ge : P ≤ (h1 * k) % P + (b + 1) % P := by omega
+      have h1sub : (h1 * k) % P + (b + 1) % P - P < P := by omega
+      rw [Nat.mod_eq_sub_mod h1ge, Nat.mod_eq_of_lt h1sub, Nat.mod_eq_of_lt h2lt] at hEq
+      omega
+    · have h1ge : P ≤ (h1 * k) % P + (b + 1) % P := by omega
+      have h1sub : (h1 * k) % P + (b + 1) % P - P < P := by omega
+      have h2ge : P ≤ (h2 * k) % P + (b + 1) % P := by omega
+      have h2sub : (h2 * k) % P + (b + 1) % P - P < P := by omega
+      rw [Nat.mod_eq_sub_mod h1ge, Nat.mod_eq_of_lt h1sub,
+          Nat.mod_eq_sub_mod h2ge, Nat.mod_eq_of_lt h2sub] at hEq
+      omega
+  have hMod1 : ((h1 % P) * k) % P = (h1 * k) % P := by
+    rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod]
+  have hMod2 : ((h2 % P) * k) % P = (h2 * k) % P := by
+    rw [Nat.mul_mod, Nat.mod_mod, ← Nat.mul_mod]
+  have hMulModEq : ((h1 % P) * k) % P = ((h2 % P) * k) % P := by
+    rw [hMod1, hMod2, hMulEq]
+  have hLt1 : h1 % P < P := Nat.mod_lt _ hPos
+  have hLt2 : h2 % P < P := Nat.mod_lt _ hPos
+  by_cases hLe : h1 % P ≤ h2 % P
+  · have hZero := mul_sub_mod_zero P (h1 % P) (h2 % P) k hLe hMulModEq
+    rcases hPrime.2 (h2 % P - h1 % P) k hZero with hDiff0 | hk0
+    · have hDiffLt : h2 % P - h1 % P < P := by omega
+      rw [Nat.mod_eq_of_lt hDiffLt] at hDiff0
+      exact hNe (by omega)
+    · exact hk hk0
+  · have hLe' : h2 % P ≤ h1 % P := by omega
+    have hZero := mul_sub_mod_zero P (h2 % P) (h1 % P) k hLe' hMulModEq.symm
+    rcases hPrime.2 (h1 % P - h2 % P) k hZero with hDiff0 | hk0
+    · have hDiffLt : h1 % P - h2 % P < P := by omega
+      rw [Nat.mod_eq_of_lt hDiffLt] at hDiff0
+      exact hNe (by omega)
+    · exact hk hk0
+
+private theorem polyEvalMod_suffix_injective (P k h1 h2 : Nat) (suf : List Nat)
+    (hPrime : isPrimeMod P)
+    (hk : k % P ≠ 0)
+    (hNe : h1 % P ≠ h2 % P) :
+    polyEvalMod P k h1 suf % P ≠ polyEvalMod P k h2 suf % P := by
+  induction suf generalizing h1 h2 with
+  | nil =>
+    exact hNe
+  | cons b rest ih =>
+    simp only [polyEvalMod, List.foldl]
+    exact ih _ _ (polyEvalMod_step_injective P k h1 h2 b hPrime hk hNe)
+
+/-- Theorem 7: Changing any byte at any position in `pre ++ [b] ++ suf` by any non-zero
+    `0 < delta < P` strictly changes the keyed PolyMAC polynomial evaluation modulo prime `P`
+    whenever `k % P ≠ 0`. -/
+theorem polymac_keyed_byte_tamper_changes_tag
+    (P k init b delta : Nat)
+    (pre suf : List Nat)
+    (hPrime : isPrimeMod P)
+    (hk : k % P ≠ 0)
+    (hDeltaPos : 0 < delta)
+    (hDeltaLt : delta < P) :
+    polyEvalMod P k init (pre ++ [b] ++ suf) ≠
+    polyEvalMod P k init (pre ++ [b + delta] ++ suf) := by
+  intro hEq
+  have hPos : P > 0 := by have := hPrime.1; omega
+  have hFoldSplit : ∀ (x : Nat),
+      polyEvalMod P k init (pre ++ [x] ++ suf) =
+      polyEvalMod P k (((polyEvalMod P k init pre) * k + x + 1) % P) suf := by
+    intro x
+    simp [polyEvalMod, List.foldl_append]
+  rw [hFoldSplit b, hFoldSplit (b + delta)] at hEq
+  let h0 := polyEvalMod P k init pre
+  have hStepNe : ((h0 * k + b + 1) % P) % P ≠ ((h0 * k + (b + delta) + 1) % P) % P := by
+    intro hSame
+    rw [Nat.mod_mod, Nat.mod_mod] at hSame
+    have hBase : (h0 * k + (b + delta) + 1) % P = ((h0 * k + b + 1) % P + delta) % P := by
+      have hArith : h0 * k + (b + delta) + 1 = (h0 * k + b + 1) + delta := by omega
+      rw [hArith, Nat.add_mod, Nat.mod_eq_of_lt hDeltaLt]
+    rw [hBase] at hSame
+    let r := (h0 * k + b + 1) % P
+    have hrLt : r < P := Nat.mod_lt _ hPos
+    by_cases hSum : r + delta < P
+    · rw [Nat.mod_eq_of_lt hSum] at hSame
+      omega
+    · have hGe : P ≤ r + delta := by omega
+      have hSubLt : r + delta - P < P := by omega
+      rw [Nat.mod_eq_sub_mod hGe, Nat.mod_eq_of_lt hSubLt] at hSame
+      omega
+  have hSufNe := polyEvalMod_suffix_injective P k
+    ((h0 * k + b + 1) % P) ((h0 * k + (b + delta) + 1) % P) suf hPrime hk hStepNe
+  exact hSufNe (congrArg (fun x => x % P) hEq)
+
+/-! ## Section 8: Strict Monotonic Anti-Replay Protection -/
+
+/-- Anti-replay gate matching `zc_bridge_recv_untrusted`: requires `seq > 0` and `seq > lastSeq`. -/
+def antiReplayAccept (lastSeq seq : Nat) : Bool :=
+  decide (seq > 0 ∧ seq > lastSeq)
+
+/-- State transition of `last_accepted_seq` on receiving frame with `seq`. -/
+def antiReplayStep (lastSeq seq : Nat) : Nat :=
+  if antiReplayAccept lastSeq seq then seq else lastSeq
+
+/-- Multi-frame anti-replay trace state transition. -/
+def antiReplayTrace (lastSeq : Nat) (seqs : List Nat) : Nat :=
+  seqs.foldl antiReplayStep lastSeq
+
+private theorem antiReplayStep_ge (lastSeq seq : Nat) :
+    lastSeq ≤ antiReplayStep lastSeq seq := by
+  unfold antiReplayStep antiReplayAccept
+  by_cases h : seq > 0 ∧ seq > lastSeq
+  · simp [h]; omega
+  · simp [h]
+
+private theorem antiReplayTrace_ge (lastSeq : Nat) (seqs : List Nat) :
+    lastSeq ≤ antiReplayTrace lastSeq seqs := by
+  induction seqs generalizing lastSeq with
+  | nil => exact Nat.le_refl lastSeq
+  | cons s rest ih =>
+    simp only [antiReplayTrace, List.foldl]
+    exact Nat.le_trans (antiReplayStep_ge lastSeq s) (ih (antiReplayStep lastSeq s))
+
+/-- Theorem 8: Strict monotonic anti-replay rejects every `seq = 0` or `seq ≤ lastSeq`,
+    advances strictly on acceptance, and preserves monotonicity across arbitrary traces
+    so no previously accepted sequence number can EVER be replayed. -/
+theorem anti_replay_strict_monotonic_rejects_old
+    (lastSeq seq oldSeq : Nat) (trace : List Nat) :
+    ((seq = 0 ∨ seq ≤ lastSeq) →
+      antiReplayAccept lastSeq seq = false ∧ antiReplayStep lastSeq seq = lastSeq) ∧
+    (antiReplayAccept lastSeq seq = true → antiReplayStep lastSeq seq > lastSeq) ∧
+    (oldSeq ≤ lastSeq →
+      antiReplayTrace lastSeq trace ≥ lastSeq ∧
+      antiReplayAccept (antiReplayTrace lastSeq trace) oldSeq = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hOld
+    have hNot : ¬(seq > 0 ∧ seq > lastSeq) := by omega
+    simp [antiReplayAccept, antiReplayStep, hNot]
+  · intro hAcc
+    unfold antiReplayStep
+    simp only [hAcc, ite_true]
+    unfold antiReplayAccept at hAcc
+    have hCond : seq > 0 ∧ seq > lastSeq := of_decide_eq_true hAcc
+    exact hCond.2
+  · intro hOld
+    have hGe : lastSeq ≤ antiReplayTrace lastSeq trace := antiReplayTrace_ge lastSeq trace
+    refine ⟨hGe, ?_⟩
+    have hNot : ¬(oldSeq > 0 ∧ oldSeq > antiReplayTrace lastSeq trace) := by omega
+    simp [antiReplayAccept, hNot]
+
+/-! ## Section 9: Constant-Time 64-Bit Equality Proof -/
+
+/-- Theorem 9: Branchless XOR equality `(a ^^^ b) == 0` holds iff `a = b`. -/
+theorem ct_eq_u64_iff_eq (a b : UInt64) :
+    ((a ^^^ b) == (0 : UInt64)) = true ↔ a = b := by
+  constructor
+  · intro h
+    have hZero : a ^^^ b = 0 := beq_iff_eq.mp h
+    have hBv : a.toBitVec ^^^ b.toBitVec = 0#64 := congrArg UInt64.toBitVec hZero
+    have hEqBv : a.toBitVec = b.toBitVec := BitVec.xor_eq_zero_iff.mp hBv
+    exact UInt64.toBitVec_inj.mp hEqBv
+  · intro h
+    subst h
+    have hBv : a.toBitVec ^^^ a.toBitVec = 0#64 := BitVec.xor_self
+    have hZero : a ^^^ a = (0 : UInt64) := UInt64.toBitVec_inj.mp hBv
+    exact beq_iff_eq.mpr hZero
+
+/-! ## Section 10: Batched SPSC Ring Index Bounds (Zero OOB) -/
+
+/-- Theorem 10: For any batched access of `batchReq` frames on a power-of-two ring `cap`,
+    clamping `avail = min (prodHead - consTail) cap` and `batchCount = min batchReq avail`
+    guarantees `batchCount ≤ avail ≤ cap` and every slot index `k < batchCount` is `< cap`. -/
+theorem batch_ring_indices_no_oob
+    (prodHead consTail cap batchReq : Nat)
+    (hCap : isPow2Cap cap) :
+    let avail := sanitizedAvail prodHead consTail cap
+    let batchCount := min batchReq avail
+    batchCount ≤ avail ∧ avail ≤ cap ∧
+    ∀ k : Nat, k < batchCount → sanitizedSlot consTail k cap < cap := by
+  have hPos : cap > 0 := pow2_cap_pos hCap
+  refine ⟨Nat.min_le_right _ _, Nat.min_le_right _ _, ?_⟩
+  intro k _hk
+  exact Nat.mod_lt (consTail + k) hPos
+
+/-! ## Section 11: Full-Duplex Bidirectional Split-Page Isolation -/
+
+/-- Full-duplex bridge channel pairing two independent split-page rings:
+    - `c2r`: Client (producer) -> Responder (consumer)
+    - `r2c`: Responder (producer) -> Client (consumer) -/
+structure DuplexMem where
+  c2r : SplitPageMem
+  r2c : SplitPageMem
+
+/-- Duplex channel direction selector. -/
+inductive DuplexDir where
+  | c2rDir
+  | r2cDir
+  deriving DecidableEq, Repr
+
+/-- Duplex endpoint identity. -/
+inductive DuplexParty where
+  | client
+  | responder
+  deriving DecidableEq, Repr
+
+/-- Role mapping for each party on each direction ring. -/
+def duplexRole (party : DuplexParty) (dir : DuplexDir) : EndpointRole :=
+  match party, dir with
+  | .client, .c2rDir    => .producer
+  | .client, .r2cDir    => .consumer
+  | .responder, .c2rDir => .consumer
+  | .responder, .r2cDir => .producer
+
+/-- MMU-enforced write by a duplex party targeting either ring and either page. -/
+def duplexWrite (party : DuplexParty) (dir : DuplexDir) (page : PageId)
+    (off : Nat) (val : UInt8) (d : DuplexMem) : DuplexMem :=
+  match dir with
+  | .c2rDir => { d with c2r := mmuWrite (duplexRole party .c2rDir) page off val d.c2r }
+  | .r2cDir => { d with r2c := mmuWrite (duplexRole party .r2cDir) page off val d.r2c }
+
+/-- Multi-step sequence of MMU-enforced duplex writes by a party. -/
+def applyDuplexWrites (party : DuplexParty)
+    (ops : List (DuplexDir × PageId × Nat × UInt8)) (d : DuplexMem) : DuplexMem :=
+  match ops with
+  | [] => d
+  | (dir, page, off, val) :: rest =>
+    applyDuplexWrites party rest (duplexWrite party dir page off val d)
+
+/-- Theorem 11: Full-Duplex Disjoint Isolation.
+    - Arbitrary client writes leave BOTH responder-owned pages (`c2r.consPage`, `r2c.prodPage`) untouched.
+    - Arbitrary responder writes leave BOTH client-owned pages (`c2r.prodPage`, `r2c.consPage`) untouched. -/
+theorem duplex_channels_disjoint_isolation (d : DuplexMem)
+    (clientOps responderOps : List (DuplexDir × PageId × Nat × UInt8)) :
+    ((applyDuplexWrites .client clientOps d).c2r.consPage = d.c2r.consPage ∧
+     (applyDuplexWrites .client clientOps d).r2c.prodPage = d.r2c.prodPage) ∧
+    ((applyDuplexWrites .responder responderOps d).c2r.prodPage = d.c2r.prodPage ∧
+     (applyDuplexWrites .responder responderOps d).r2c.consPage = d.r2c.consPage) := by
+  constructor
+  · induction clientOps generalizing d with
+    | nil => exact ⟨rfl, rfl⟩
+    | cons op rest ih =>
+      rcases op with ⟨dir, page, off, val⟩
+      simp only [applyDuplexWrites]
+      have hStep := ih (duplexWrite .client dir page off val d)
+      cases dir with
+      | c2rDir =>
+        have h1 : (duplexWrite .client .c2rDir page off val d).c2r.consPage = d.c2r.consPage :=
+          producer_mmu_write_preserves_consPage page off val d.c2r
+        exact ⟨hStep.1.trans h1, hStep.2⟩
+      | r2cDir =>
+        have h2 : (duplexWrite .client .r2cDir page off val d).r2c.prodPage = d.r2c.prodPage :=
+          consumer_mmu_write_preserves_prodPage page off val d.r2c
+        exact ⟨hStep.1, hStep.2.trans h2⟩
+  · induction responderOps generalizing d with
+    | nil => exact ⟨rfl, rfl⟩
+    | cons op rest ih =>
+      rcases op with ⟨dir, page, off, val⟩
+      simp only [applyDuplexWrites]
+      have hStep := ih (duplexWrite .responder dir page off val d)
+      cases dir with
+      | c2rDir =>
+        have h1 : (duplexWrite .responder .c2rDir page off val d).c2r.prodPage = d.c2r.prodPage :=
+          consumer_mmu_write_preserves_prodPage page off val d.c2r
+        exact ⟨hStep.1.trans h1, hStep.2⟩
+      | r2cDir =>
+        have h2 : (duplexWrite .responder .r2cDir page off val d).r2c.consPage = d.r2c.consPage :=
+          producer_mmu_write_preserves_consPage page off val d.r2c
+        exact ⟨hStep.1, hStep.2.trans h2⟩
+
 end ZcvidBridgeAntiToctou
 
 -- Axiom audit (every theorem must depend strictly on ⊆ {propext, Classical.choice, Quot.sound})
@@ -456,3 +819,9 @@ end ZcvidBridgeAntiToctou
 #print axioms ZcvidBridgeAntiToctou.frame_encode_validate_roundtrip
 #print axioms ZcvidBridgeAntiToctou.tampered_frame_rejected
 #print axioms ZcvidBridgeAntiToctou.concrete_payload_bitflip_rejected
+#print axioms ZcvidBridgeAntiToctou.fused_read_once_tag_equiv_two_pass
+#print axioms ZcvidBridgeAntiToctou.polymac_keyed_byte_tamper_changes_tag
+#print axioms ZcvidBridgeAntiToctou.anti_replay_strict_monotonic_rejects_old
+#print axioms ZcvidBridgeAntiToctou.ct_eq_u64_iff_eq
+#print axioms ZcvidBridgeAntiToctou.batch_ring_indices_no_oob
+#print axioms ZcvidBridgeAntiToctou.duplex_channels_disjoint_isolation

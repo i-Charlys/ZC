@@ -83,8 +83,15 @@ ZC_BRIDGE_SCHEMA_V1 = 1
 ZC_BRIDGE_FLAG_NONE = 0
 ZC_BRIDGE_FLAG_SEALED_FD = 1
 ZC_BRIDGE_FLAG_FNV1A_TAG = 2
+ZC_BRIDGE_FLAG_POLYMAC_TAG = 4
 ZC_BRIDGE_FNV1A_OFFSET = 0xCBF29CE484222325
 ZC_BRIDGE_FNV1A_PRIME = 0x00000100000001B3
+ZC_BRIDGE_PMAC_P1 = 2013265921  # BabyBear prime (2^31 - 2^27 + 1)
+ZC_BRIDGE_PMAC_P2 = 2130706433  # KoalaBear prime (2^31 - 2^24 + 1)
+ZC_BRIDGE_PMAC_MIX1 = 0x9E3779B97F4A7C15
+ZC_BRIDGE_PMAC_MIX2 = 0xBF58476D1CE4E5B9
+ZC_BRIDGE_ERR_REPLAY = -11
+ZC_BRIDGE_ERR_AUTH = -12
 
 VALID_BRIDGE_MODES = ("inproc", "shm-trusted", "shm-untrusted")
 
@@ -208,6 +215,7 @@ class BridgeField:
     span: SourceSpan
     bit_offset: Optional[int] = None
     bit_width: Optional[int] = None
+    offset: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -517,6 +525,131 @@ def compute_struct_layout_and_padding(
     return (total, max_align, padding)
 
 
+def compute_struct_field_offsets(
+    fields: Sequence[BridgeField],
+    structs: Mapping[str, BridgeStruct],
+    enums: Mapping[str, BridgeEnum],
+    flags: Mapping[str, BridgeFlags],
+    *,
+    _visiting: Optional[Set[str]] = None,
+) -> Optional[List[Tuple[BridgeField, int, int]]]:
+    """Return exact `[(field, byte_offset, byte_size), ...]` in C11 struct layout order."""
+    out: List[Tuple[BridgeField, int, int]] = []
+    off = 0
+    for f in fields:
+        lay = compute_type_layout(f.ty, structs, enums, flags, _visiting=_visiting)
+        if lay is None:
+            return None
+        fsz, fal = lay
+        if fsz == 0:
+            continue
+        off = _align_up(off, fal)
+        out.append((f, off, fsz))
+        off += fsz
+    return out
+
+
+def _attach_field_offsets(
+    fields: Sequence[BridgeField],
+    structs: Mapping[str, BridgeStruct],
+    enums: Mapping[str, BridgeEnum],
+    flags: Mapping[str, BridgeFlags],
+) -> Tuple[BridgeField, ...]:
+    """Attach computed C11 byte offsets to every `BridgeField` when layout is known."""
+    lay_list = compute_struct_field_offsets(fields, structs, enums, flags)
+    if lay_list is None:
+        return tuple(fields)
+    off_map = {id(f): foff for f, foff, _fsz in lay_list}
+    return tuple(
+        BridgeField(
+            name=f.name,
+            ty=f.ty,
+            span=f.span,
+            bit_offset=f.bit_offset,
+            bit_width=f.bit_width,
+            offset=off_map.get(id(f)),
+        )
+        for f in fields
+    )
+
+
+def _type_has_padding(
+    ty: BridgeType,
+    structs: Mapping[str, BridgeStruct],
+    enums: Mapping[str, BridgeEnum],
+    flags: Mapping[str, BridgeFlags],
+    *,
+    _visiting: Optional[Set[str]] = None,
+) -> bool:
+    """Return True if `ty` (or any nested struct/array element) contains internal or trailing padding."""
+    if isinstance(ty, BridgeArray):
+        return _type_has_padding(ty.elem, structs, enums, flags, _visiting=_visiting)
+    if isinstance(ty, BridgeNamed) and ty.name in structs:
+        vis = set() if _visiting is None else set(_visiting)
+        if ty.name in vis:
+            return False
+        vis.add(ty.name)
+        st = structs[ty.name]
+        if st.is_opaque or st.layout == "packed" or not st.fields:
+            return False
+        if st.padding_bytes > 0:
+            return True
+        return any(_type_has_padding(f.ty, structs, enums, flags, _visiting=vis) for f in st.fields)
+    if isinstance(ty, (BridgeOption, BridgeResult)):
+        return True
+    return False
+
+
+def _struct_has_padding(st: BridgeStruct, mod: BridgeModule) -> bool:
+    """Return True if `st` has direct or transitive padding bytes."""
+    if st.is_opaque or st.layout == "packed" or not st.fields:
+        return False
+    if st.padding_bytes > 0:
+        return True
+    smap = mod.struct_map()
+    emap = mod.enum_map()
+    fmap = mod.flags_map()
+    return any(_type_has_padding(f.ty, smap, emap, fmap) for f in st.fields)
+
+
+def compute_polymac_tag(
+    magic: int,
+    schema_version: int,
+    flags: int,
+    msg_type: int,
+    payload_len: int,
+    seq: int,
+    payload: bytes,
+    raw_key1: int,
+    raw_key2: int,
+) -> int:
+    """Exact integer Keyed Dual-RNS PolyMAC (bit-for-bit identical to C11 & Rust)."""
+    u64_mask = 0xFFFFFFFFFFFFFFFF
+    rk1 = raw_key1 & u64_mask
+    rk2 = raw_key2 & u64_mask
+    p1 = ZC_BRIDGE_PMAC_P1
+    p2 = ZC_BRIDGE_PMAC_P2
+    k1 = (rk1 % (p1 - 2)) + 2
+    k2 = (rk2 % (p2 - 2)) + 2
+    h1 = ((rk1 ^ ZC_BRIDGE_PMAC_MIX1) % (p1 - 1)) + 1
+    h2 = ((rk2 ^ ZC_BRIDGE_PMAC_MIX2) % (p2 - 1)) + 1
+    prefix = (
+        (magic & 0xFFFFFFFF).to_bytes(4, "little")
+        + (schema_version & 0xFFFF).to_bytes(2, "little")
+        + (flags & 0xFFFF).to_bytes(2, "little")
+        + (msg_type & 0xFFFFFFFF).to_bytes(4, "little")
+        + (payload_len & 0xFFFFFFFF).to_bytes(4, "little")
+        + (seq & u64_mask).to_bytes(8, "little")
+    )
+    for b in prefix:
+        h1 = (h1 * k1 + b + 1) % p1
+        h2 = (h2 * k2 + b + 1) % p2
+    for b in payload:
+        h1 = (h1 * k1 + b + 1) % p1
+        h2 = (h2 * k2 + b + 1) % p2
+    return (h1 << 31) | h2
+
+
 def _fnv1a_64_str(text: str) -> int:
     """Deterministic 64-bit FNV-1a hash for stable message type IDs."""
     h = ZC_BRIDGE_FNV1A_OFFSET
@@ -722,6 +855,7 @@ def parse_zc_bridge(
             pad = 0
         else:
             csz, cal, pad = compute_struct_layout_and_padding(bfields, struct_map, enum_map, flags_map)
+            bfields = _attach_field_offsets(bfields, struct_map, enum_map, flags_map)
 
         bs = BridgeStruct(
             name=sinfo.name,
@@ -1011,6 +1145,7 @@ def parse_c_bridge(
             for f in sdef.fields
         )
         csz, cal, pad = compute_struct_layout_and_padding(bfields, struct_map, enum_map, {})
+        bfields = _attach_field_offsets(bfields, struct_map, enum_map, {})
         bs = BridgeStruct(
             name=sdef.name,
             fields=bfields,
@@ -1861,9 +1996,10 @@ def parse_rust_bridge(path: Path) -> BridgeModule:
     final_structs: List[BridgeStruct] = []
     for st in parser.structs:
         csz, cal, pad = compute_struct_layout_and_padding(st.fields, struct_map, enum_map, {})
+        off_fields = _attach_field_offsets(st.fields, struct_map, enum_map, {})
         ns = BridgeStruct(
             name=st.name,
-            fields=st.fields,
+            fields=off_fields,
             span=st.span,
             layout=st.layout,
             is_linear=st.is_linear,
@@ -2540,12 +2676,129 @@ def _collect_carriers(mod: BridgeModule) -> Tuple[List[BridgeOption], List[Bridg
 # ---------------------------------------------------------------------------
 
 
+_RUST_SIGNED_INTS: FrozenSet[str] = frozenset({"i8", "i16", "i32", "i64", "isize"})
+_RUST_UNSIGNED_INTS: FrozenSet[str] = frozenset({"u8", "u16", "u32", "u64", "usize"})
+
+
+def _rust_add_offset(base_off: str, delta: int) -> str:
+    if base_off.isdigit():
+        return str(int(base_off) + delta)
+    if delta == 0:
+        return base_off
+    return f"{base_off} + {delta}usize"
+
+
+def _rust_slice_range(off_expr: str, size: int) -> str:
+    if off_expr.isdigit():
+        s = int(off_expr)
+        return f"{s}usize..{s + size}usize"
+    return f"{off_expr}..{off_expr} + {size}usize"
+
+
+def _emit_rust_serialize_value(
+    ty: BridgeType,
+    val_expr: str,
+    is_ref_expr: bool,
+    base_off_expr: str,
+    mod: BridgeModule,
+    indent: str,
+    depth: int,
+) -> List[str]:
+    """Emit padding-safe, zero-UB Rust serialization of `val_expr` into `bytes: [u8; N]`."""
+    smap = mod.struct_map()
+    emap = mod.enum_map()
+    fmap = mod.flags_map()
+    lay = compute_type_layout(ty, smap, emap, fmap)
+    if lay is None or lay[0] == 0:
+        return []
+    sz = lay[0]
+    sl_range = _rust_slice_range(base_off_expr, sz)
+    deref = f"(*{val_expr})" if is_ref_expr else val_expr
+
+    if isinstance(ty, BridgePrim):
+        if ty.name in ("unit", "void"):
+            return []
+        if ty.name == "bool":
+            idx = f"{int(base_off_expr)}usize" if base_off_expr.isdigit() else base_off_expr
+            return [f"{indent}bytes[{idx}] = {deref} as u8;"]
+        if ty.name == "cstr":
+            return [f"{indent}bytes[{sl_range}].copy_from_slice(&({deref} as usize).to_ne_bytes());"]
+        return [f"{indent}bytes[{sl_range}].copy_from_slice(&{val_expr}.to_ne_bytes());"]
+
+    if isinstance(ty, (BridgePtr, BridgeRef)):
+        return [f"{indent}bytes[{sl_range}].copy_from_slice(&({deref} as usize).to_ne_bytes());"]
+
+    if isinstance(ty, BridgeArray):
+        el_lay = compute_type_layout(ty.elem, smap, emap, fmap)
+        if el_lay is None or el_lay[0] == 0:
+            return []
+        el_sz = el_lay[0]
+        idx_v = f"_i{depth}"
+        el_v = f"_el{depth}"
+        off_v = f"_off{depth}"
+        if base_off_expr == "0":
+            off_init = f"{idx_v} * {el_sz}usize"
+        elif base_off_expr.isdigit():
+            off_init = f"{int(base_off_expr)}usize + {idx_v} * {el_sz}usize"
+        else:
+            off_init = f"{base_off_expr} + {idx_v} * {el_sz}usize"
+        inner = _emit_rust_serialize_value(ty.elem, el_v, True, off_v, mod, indent + "    ", depth + 1)
+        return [
+            f"{indent}for ({idx_v}, {el_v}) in {val_expr}.iter().enumerate() {{",
+            f"{indent}    let {off_v} = {off_init};",
+            *inner,
+            f"{indent}}}",
+        ]
+
+    if isinstance(ty, BridgeNamed):
+        if ty.name in emap:
+            en = emap[ty.name]
+            under = en.underlying if en.underlying in _RUST_REPR_INTS else "u32"
+            return [f"{indent}bytes[{sl_range}].copy_from_slice(&({deref} as {under}).to_ne_bytes());"]
+        if ty.name in fmap:
+            return [f"{indent}bytes[{sl_range}].copy_from_slice(&{val_expr}.bits().to_ne_bytes());"]
+        if ty.name in smap:
+            sub_st = smap[ty.name]
+            if sub_st.is_opaque:
+                return [f"{indent}bytes[{sl_range}].copy_from_slice(&({deref} as usize).to_ne_bytes());"]
+            if sub_st.layout == "packed":
+                return [f"{indent}bytes[{sl_range}].copy_from_slice(&{val_expr}.bytes);"]
+            if not sub_st.fields:
+                idx = f"{int(base_off_expr)}usize" if base_off_expr.isdigit() else base_off_expr
+                return [f"{indent}bytes[{idx}] = {val_expr}._dummy;"]
+            lay_list = compute_struct_field_offsets(sub_st.fields, smap, emap, fmap)
+            if lay_list is not None:
+                out_lines: List[str] = []
+                for sf, sfoff, _sfsz in lay_list:
+                    out_lines.extend(
+                        _emit_rust_serialize_value(
+                            sf.ty,
+                            f"{val_expr}.{_safe_rust_ident(sf.name)}",
+                            False,
+                            _rust_add_offset(base_off_expr, sfoff),
+                            mod,
+                            indent,
+                            depth + 1,
+                        )
+                    )
+                return out_lines
+
+    ptr_expr = f"({val_expr} as *const _ as *const u8)" if is_ref_expr else f"(&{val_expr} as *const _ as *const u8)"
+    add_expr = f"{int(base_off_expr)}usize" if base_off_expr.isdigit() else base_off_expr
+    return [
+        f"{indent}unsafe {{ core::ptr::copy_nonoverlapping({ptr_expr}, bytes.as_mut_ptr().add({add_expr}), {sz}usize); }}"
+    ]
+
+
 def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
-    """Emit exact 32-byte `ZcBridgeMsgHdr` + typed Rust SHM producer/consumer channels."""
+    """Emit exact 32-byte `ZcBridgeMsgHdr` + keyed PolyMAC + anti-replay + typed Rust SHM channels."""
     untrusted = (mode == "shm-untrusted")
+    smap = mod.struct_map()
+    emap = mod.enum_map()
+    fmap = mod.flags_map()
     lines: List[str] = [
         "// ---------------------------------------------------------------------------",
-        f"// ZC Cross-Process SHM Bridge Runtime (`{mode}`, exact parity with csrc/zcvid_bridge_shm.h)",
+        f"// ZC Cross-Process SHM Bridge Runtime v2 (`{mode}`, exact parity with csrc/zcvid_bridge_shm.h)",
         "// ---------------------------------------------------------------------------",
         "",
         f"pub const ZC_BRIDGE_HDR_MAGIC: u32 = 0x{ZC_BRIDGE_HDR_MAGIC:08X};",
@@ -2554,8 +2807,13 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         f"pub const ZC_BRIDGE_FLAG_NONE: u16 = {ZC_BRIDGE_FLAG_NONE};",
         f"pub const ZC_BRIDGE_FLAG_SEALED_FD: u16 = {ZC_BRIDGE_FLAG_SEALED_FD};",
         f"pub const ZC_BRIDGE_FLAG_FNV1A_TAG: u16 = {ZC_BRIDGE_FLAG_FNV1A_TAG};",
+        f"pub const ZC_BRIDGE_FLAG_POLYMAC_TAG: u16 = {ZC_BRIDGE_FLAG_POLYMAC_TAG};",
         f"pub const ZC_BRIDGE_FNV1A_OFFSET: u64 = 0x{ZC_BRIDGE_FNV1A_OFFSET:016X};",
         f"pub const ZC_BRIDGE_FNV1A_PRIME: u64 = 0x{ZC_BRIDGE_FNV1A_PRIME:016X};",
+        f"pub const ZC_BRIDGE_PMAC_P1: u32 = {ZC_BRIDGE_PMAC_P1};",
+        f"pub const ZC_BRIDGE_PMAC_P2: u32 = {ZC_BRIDGE_PMAC_P2};",
+        f"pub const ZC_BRIDGE_PMAC_MIX1: u64 = 0x{ZC_BRIDGE_PMAC_MIX1:016X};",
+        f"pub const ZC_BRIDGE_PMAC_MIX2: u64 = 0x{ZC_BRIDGE_PMAC_MIX2:016X};",
         "",
         "#[repr(i32)]",
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
@@ -2578,6 +2836,8 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "    Len = -8,",
         "    Sys = -9,",
         "    Unsealed = -10,",
+        f"    Replay = {ZC_BRIDGE_ERR_REPLAY},",
+        f"    Auth = {ZC_BRIDGE_ERR_AUTH},",
         "}",
         "",
         "impl ZcBridgeErr {",
@@ -2594,6 +2854,8 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "            -7 => Err(Self::Tag),",
         "            -8 => Err(Self::Len),",
         "            -10 => Err(Self::Unsealed),",
+        f"            {ZC_BRIDGE_ERR_REPLAY} => Err(Self::Replay),",
+        f"            {ZC_BRIDGE_ERR_AUTH} => Err(Self::Auth),",
         "            _ => Err(Self::Sys),",
         "        }",
         "    }",
@@ -2614,6 +2876,14 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "",
         f"const _: [(); {ZC_BRIDGE_HDR_SIZE}] = [(); core::mem::size_of::<ZcBridgeMsgHdr>()];",
         f"const _: [(); {ZC_BRIDGE_HDR_ALIGN}] = [(); core::mem::align_of::<ZcBridgeMsgHdr>()];",
+        "",
+        "/// Branchless constant-time 64-bit equality comparison (matches C11 `zc_bridge_ct_eq_u64`).",
+        "#[inline]",
+        "pub fn zc_bridge_ct_eq_u64(a: u64, b: u64) -> bool {",
+        "    let diff = a ^ b;",
+        "    let collapsed = diff | diff.wrapping_neg();",
+        "    ((collapsed >> 63) & 1u64) == 0u64",
+        "}",
         "",
         "/// Exact 64-bit FNV-1a over 24-byte LE header prefix || payload (bit-for-bit identical to C11).",
         "#[inline]",
@@ -2637,13 +2907,49 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "    h",
         "}",
         "",
-        "/// Validate a private (already copied-once) header + payload against magic, schema, length, and FNV-1a tag.",
+        "/// Exact Keyed Dual-RNS PolyMAC (BabyBear P1 x KoalaBear P2) over 24-byte LE header prefix || payload.",
+        "/// Bit-for-bit identical to C11 `zc_bridge_compute_polymac`.",
         "#[inline]",
-        "pub fn zc_bridge_validate_private_frame(",
+        "pub fn zc_bridge_compute_polymac(",
+        "    hdr: &ZcBridgeMsgHdr,",
+        "    payload: &[u8],",
+        "    raw_key1: u64,",
+        "    raw_key2: u64,",
+        ") -> u64 {",
+        "    let p1 = ZC_BRIDGE_PMAC_P1 as u64;",
+        "    let p2 = ZC_BRIDGE_PMAC_P2 as u64;",
+        "    let k1 = ((raw_key1 % (p1 - 2u64)) + 2u64) as u32;",
+        "    let k2 = ((raw_key2 % (p2 - 2u64)) + 2u64) as u32;",
+        "    let mut h1 = (((raw_key1 ^ ZC_BRIDGE_PMAC_MIX1) % (p1 - 1u64)) + 1u64) as u32;",
+        "    let mut h2 = (((raw_key2 ^ ZC_BRIDGE_PMAC_MIX2) % (p2 - 1u64)) + 1u64) as u32;",
+        "    let mut prefix = [0u8; 24];",
+        "    prefix[0..4].copy_from_slice(&hdr.magic.to_le_bytes());",
+        "    prefix[4..6].copy_from_slice(&hdr.schema_version.to_le_bytes());",
+        "    prefix[6..8].copy_from_slice(&hdr.flags.to_le_bytes());",
+        "    prefix[8..12].copy_from_slice(&hdr.msg_type.to_le_bytes());",
+        "    prefix[12..16].copy_from_slice(&hdr.payload_len.to_le_bytes());",
+        "    prefix[16..24].copy_from_slice(&hdr.seq.to_le_bytes());",
+        "    for &b in prefix.iter() {",
+        "        h1 = (((h1 as u64) * (k1 as u64) + (b as u64) + 1u64) % p1) as u32;",
+        "        h2 = (((h2 as u64) * (k2 as u64) + (b as u64) + 1u64) % p2) as u32;",
+        "    }",
+        "    for &b in payload.iter() {",
+        "        h1 = (((h1 as u64) * (k1 as u64) + (b as u64) + 1u64) % p1) as u32;",
+        "        h2 = (((h2 as u64) * (k2 as u64) + (b as u64) + 1u64) % p2) as u32;",
+        "    }",
+        "    ((h1 as u64) << 31) | (h2 as u64)",
+        "}",
+        "",
+        "/// Validate a private (already copied-once) header + payload against magic, schema, length,",
+        "/// strict monotonic anti-replay (`seq > *last_accepted_seq`), and optional keyed PolyMAC or FNV-1a tag.",
+        "#[inline]",
+        "pub fn zc_bridge_validate_private_frame_auth(",
         "    hdr: &ZcBridgeMsgHdr,",
         "    expected_schema: u16,",
         "    max_payload: u32,",
         "    private_payload: &[u8],",
+        "    auth_keys: Option<(u64, u64)>,",
+        "    last_accepted_seq: Option<&mut u64>,",
         ") -> Result<(), ZcBridgeErr> {",
         "    if hdr.magic != ZC_BRIDGE_HDR_MAGIC {",
         "        return Err(ZcBridgeErr::Magic);",
@@ -2654,41 +2960,75 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "    if hdr.payload_len > max_payload || (hdr.payload_len as usize) > private_payload.len() {",
         "        return Err(ZcBridgeErr::Len);",
         "    }",
+        "    if let Some(ref last_seq) = last_accepted_seq {",
+        "        if hdr.seq == 0u64 || hdr.seq <= **last_seq {",
+        "            return Err(ZcBridgeErr::Replay);",
+        "        }",
+        "    }",
         "    let slice = &private_payload[..(hdr.payload_len as usize)];",
-        "    if (hdr.flags & ZC_BRIDGE_FLAG_FNV1A_TAG) != 0 {",
+        "    if let Some((key1, key2)) = auth_keys {",
+        "        if (hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) == 0 {",
+        "            return Err(ZcBridgeErr::Auth);",
+        "        }",
+        "        let expected = zc_bridge_compute_polymac(hdr, slice, key1, key2);",
+        "        if !zc_bridge_ct_eq_u64(expected, hdr.payload_tag) {",
+        "            return Err(ZcBridgeErr::Auth);",
+        "        }",
+        "    } else if (hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0 {",
+        "        return Err(ZcBridgeErr::Auth);",
+        "    } else if (hdr.flags & ZC_BRIDGE_FLAG_FNV1A_TAG) != 0 {",
         "        let expected = zc_bridge_compute_tag(hdr, slice);",
-        "        if expected != hdr.payload_tag {",
+        "        if !zc_bridge_ct_eq_u64(expected, hdr.payload_tag) {",
         "            return Err(ZcBridgeErr::Tag);",
         "        }",
+        "    }",
+        "    if let Some(last_seq) = last_accepted_seq {",
+        "        *last_seq = hdr.seq;",
         "    }",
         "    Ok(())",
         "}",
         "",
-        "/// Opaque handle to C11 `ZcBridgeChannel` (linked from `csrc/zcvid_bridge_shm.h`).",
+        "/// Validate a private (already copied-once) header + payload against magic, schema, length, and FNV-1a tag.",
+        "#[inline]",
+        "pub fn zc_bridge_validate_private_frame(",
+        "    hdr: &ZcBridgeMsgHdr,",
+        "    expected_schema: u16,",
+        "    max_payload: u32,",
+        "    private_payload: &[u8],",
+        ") -> Result<(), ZcBridgeErr> {",
+        "    zc_bridge_validate_private_frame_auth(hdr, expected_schema, max_payload, private_payload, None, None)",
+        "}",
+        "",
+        "/// Opaque handle to C11 `ZcBridgeChannel` (linked from `csrc/zcvid_bridge_shm.h` with `ZC_BRIDGE_IMPLEMENTATION`).",
         "#[repr(C)]",
         "pub struct ZcBridgeChannelOpaque {",
         "    _private: [u8; 0],",
         "}",
         "",
         "extern \"C\" {",
-        "    fn zc_bridge_send(",
+        "    fn zc_bridge_ffi_send(",
         "        ch: *mut ZcBridgeChannelOpaque,",
         "        msg_type: u32,",
         "        flags: u16,",
         "        payload: *const u8,",
         "        payload_len: u32,",
         "    ) -> i32;",
-        "    fn zc_bridge_recv_trusted_copy(",
+        "    fn zc_bridge_ffi_recv_trusted_copy(",
         "        ch: *mut ZcBridgeChannelOpaque,",
         "        dst_buf: *mut u8,",
         "        dst_cap: u32,",
         "        out_hdr: *mut ZcBridgeMsgHdr,",
         "    ) -> i32;",
-        "    fn zc_bridge_recv_untrusted(",
+        "    fn zc_bridge_ffi_recv_untrusted(",
         "        ch: *mut ZcBridgeChannelOpaque,",
         "        private_buf: *mut u8,",
         "        private_cap: u32,",
         "        out_hdr: *mut ZcBridgeMsgHdr,",
+        "    ) -> i32;",
+        "    fn zc_bridge_ffi_set_auth_key(",
+        "        ch: *mut ZcBridgeChannelOpaque,",
+        "        key1: u64,",
+        "        key2: u64,",
         "    ) -> i32;",
         "}",
         "",
@@ -2700,26 +3040,75 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
             continue
         mid = _msg_type_id(st.name)
         sz = st.c_size
-        recv_fn = "zc_bridge_recv_untrusted" if untrusted else "zc_bridge_recv_trusted_copy"
-        send_flags = "ZC_BRIDGE_FLAG_FNV1A_TAG" if untrusted else "ZC_BRIDGE_FLAG_NONE"
+        recv_fn = "zc_bridge_ffi_recv_untrusted" if untrusted else "zc_bridge_ffi_recv_trusted_copy"
+        default_send_flags = "ZC_BRIDGE_FLAG_FNV1A_TAG" if untrusted else "ZC_BRIDGE_FLAG_NONE"
+
+        # Padding-safe deterministic serialization body (ZERO `transmute_copy`, ZERO padding-read UB!)
+        ser_lines: List[str] = []
+        if st.layout == "packed":
+            ser_lines.append("        bytes.copy_from_slice(&msg.bytes);")
+        elif not st.fields:
+            ser_lines.append("        bytes[0usize] = msg._dummy;")
+        else:
+            lay_list = compute_struct_field_offsets(st.fields, smap, emap, fmap)
+            if lay_list is not None:
+                for fld, foff, _fsz in lay_list:
+                    ser_lines.extend(
+                        _emit_rust_serialize_value(
+                            fld.ty,
+                            f"msg.{_safe_rust_ident(fld.name)}",
+                            False,
+                            str(foff),
+                            mod,
+                            "        ",
+                            0,
+                        )
+                    )
+            else:
+                ser_lines.append(
+                    f"        unsafe {{ core::ptr::copy_nonoverlapping((msg as *const {st.name} as *const u8), bytes.as_mut_ptr(), {sz}usize); }}"
+                )
+
         lines.extend([
             f"pub const ZC_MSG_TYPE_{st.name.upper()}: u32 = 0x{mid:08X};",
             "",
             f"pub struct {st.name}ShmProducer {{",
             "    ch: *mut ZcBridgeChannelOpaque,",
+            "    auth_enabled: bool,",
             "}",
             "",
             f"impl {st.name}ShmProducer {{",
             "    #[inline]",
             "    pub unsafe fn from_raw(ch: *mut ZcBridgeChannelOpaque) -> Self {",
-            "        Self { ch }",
+            "        Self { ch, auth_enabled: false }",
+            "    }",
+            "",
+            "    #[inline]",
+            "    pub fn set_auth_key(&mut self, key1: u64, key2: u64) -> Result<(), ZcBridgeErr> {",
+            "        let rc = unsafe { zc_bridge_ffi_set_auth_key(self.ch, key1, key2) };",
+            "        ZcBridgeErr::from_rc(rc)?;",
+            "        self.auth_enabled = true;",
+            "        Ok(())",
+            "    }",
+            "",
+            "    /// Deterministic, padding-safe wire serialization (padding bytes are always zeroed, zero UB).",
+            "    #[inline]",
+            f"    pub fn encode_wire(msg: &{st.name}) -> [u8; {sz}] {{",
+            f"        let mut bytes = [0u8; {sz}];",
+            *ser_lines,
+            "        bytes",
             "    }",
             "",
             "    #[inline]",
             f"    pub fn send(&mut self, msg: &{st.name}) -> Result<(), ZcBridgeErr> {{",
-            f"        let bytes: [u8; {sz}] = unsafe {{ core::mem::transmute_copy(msg) }};",
+            "        let bytes = Self::encode_wire(msg);",
+            "        let flags = if self.auth_enabled {",
+            "            ZC_BRIDGE_FLAG_POLYMAC_TAG",
+            "        } else {",
+            f"            {default_send_flags}",
+            "        };",
             "        let rc = unsafe {",
-            f"            zc_bridge_send(self.ch, ZC_MSG_TYPE_{st.name.upper()}, {send_flags}, bytes.as_ptr(), {sz}u32)",
+            f"            zc_bridge_ffi_send(self.ch, ZC_MSG_TYPE_{st.name.upper()}, flags, bytes.as_ptr(), {sz}u32)",
             "        };",
             "        ZcBridgeErr::from_rc(rc)",
             "    }",
@@ -2728,12 +3117,27 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
             f"pub struct {st.name}ShmConsumer {{",
             "    ch: *mut ZcBridgeChannelOpaque,",
             "    expected_schema: u16,",
+            "    auth_keys: Option<(u64, u64)>,",
+            "    last_accepted_seq: u64,",
             "}",
             "",
             f"impl {st.name}ShmConsumer {{",
             "    #[inline]",
             "    pub unsafe fn from_raw(ch: *mut ZcBridgeChannelOpaque, expected_schema: u16) -> Self {",
-            "        Self { ch, expected_schema }",
+            "        Self {",
+            "            ch,",
+            "            expected_schema,",
+            "            auth_keys: None,",
+            "            last_accepted_seq: 0u64,",
+            "        }",
+            "    }",
+            "",
+            "    #[inline]",
+            "    pub fn set_auth_key(&mut self, key1: u64, key2: u64) -> Result<(), ZcBridgeErr> {",
+            "        let rc = unsafe { zc_bridge_ffi_set_auth_key(self.ch, key1, key2) };",
+            "        ZcBridgeErr::from_rc(rc)?;",
+            "        self.auth_keys = Some((key1, key2));",
+            "        Ok(())",
             "    }",
             "",
             "    #[inline]",
@@ -2747,19 +3151,41 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         ])
         if untrusted:
             lines.extend([
-                "        // Anti-TOCTOU: validate ONLY on the private non-shared copy (never re-read SHM).",
-                f"        zc_bridge_validate_private_frame(&hdr, self.expected_schema, {sz}u32, &private_buf)?;",
+                "        // Anti-TOCTOU + Anti-Replay + Keyed PolyMAC: validate ONLY on the private non-shared copy.",
+                "        let mut next_seq = self.last_accepted_seq;",
+                "        zc_bridge_validate_private_frame_auth(",
+                "            &hdr,",
+                "            self.expected_schema,",
+                f"            {sz}u32,",
+                "            &private_buf,",
+                "            self.auth_keys,",
+                "            Some(&mut next_seq),",
+                "        )?;",
             ])
         else:
             lines.extend([
-                "        if hdr.schema_version != self.expected_schema {",
-                "            return Err(ZcBridgeErr::Schema);",
+                "        let mut next_seq = self.last_accepted_seq;",
+                "        if self.auth_keys.is_some() {",
+                "            zc_bridge_validate_private_frame_auth(",
+                "                &hdr,",
+                "                self.expected_schema,",
+                f"                {sz}u32,",
+                "                &private_buf,",
+                "                self.auth_keys,",
+                "                Some(&mut next_seq),",
+                "            )?;",
+                "        } else {",
+                "            if hdr.schema_version != self.expected_schema {",
+                "                return Err(ZcBridgeErr::Schema);",
+                "            }",
+                "            next_seq = hdr.seq;",
                 "        }",
             ])
         lines.extend([
             f"        if hdr.msg_type != ZC_MSG_TYPE_{st.name.upper()} || hdr.payload_len != {sz}u32 {{",
             "            return Err(ZcBridgeErr::Len);",
             "        }",
+            "        self.last_accepted_seq = next_seq;",
             f"        let val: {st.name} = unsafe {{ core::ptr::read_unaligned(private_buf.as_ptr() as *const {st.name}) }};",
             "        Ok((val, hdr))",
             "    }",
@@ -3291,6 +3717,9 @@ def emit_c_bridge_header(
             lines.append(
                 f"ZC_BRIDGE_EXPORT int32_t zc_bridge_recv_{sn_low}(ZcBridgeChannel *ch, {st.name} *out_msg, ZcBridgeMsgHdr *out_hdr);"
             )
+            lines.append(
+                f"ZC_BRIDGE_EXPORT int32_t zc_bridge_{sn_low}_set_auth_key(ZcBridgeChannel *ch, uint64_t key1, uint64_t key2);"
+            )
         lines.append("")
 
     lines.extend([
@@ -3308,11 +3737,40 @@ def emit_c_bridge_header(
 # ---------------------------------------------------------------------------
 
 
+def _rust_shim_null_return_stmt(ret_ty: BridgeType) -> Optional[str]:
+    """Return a clean zero-panic FFI return statement for null-pointer inputs when return type is fallible."""
+    if isinstance(ret_ty, BridgeOption):
+        oname = f"ZcBridgeOption_{_type_mangle(ret_ty.elem)}"
+        if isinstance(ret_ty.elem, BridgePrim) and ret_ty.elem.name in ("unit", "void"):
+            return f"return {oname} {{ has_value: false }};"
+        return f"return {oname} {{ has_value: false, value: unsafe {{ core::mem::zeroed() }} }};"
+    if isinstance(ret_ty, BridgeResult):
+        rname = f"ZcBridgeResult_{_type_mangle(ret_ty.ok_type)}_{_type_mangle(ret_ty.err_type)}"
+        ok_u = isinstance(ret_ty.ok_type, BridgePrim) and ret_ty.ok_type.name in ("unit", "void")
+        err_u = isinstance(ret_ty.err_type, BridgePrim) and ret_ty.err_type.name in ("unit", "void")
+        if err_u:
+            if ok_u:
+                return f"return {rname} {{ is_ok: false }};"
+            return f"return {rname} {{ is_ok: false, ok: unsafe {{ core::mem::zeroed() }} }};"
+        if isinstance(ret_ty.err_type, BridgePrim):
+            if ret_ty.err_type.name in _RUST_SIGNED_INTS:
+                err_lit = "-1"
+            elif ret_ty.err_type.name in _RUST_UNSIGNED_INTS:
+                err_lit = f"{_rust_type_str(ret_ty.err_type)}::MAX"
+            else:
+                return None
+            if ok_u:
+                return f"return {rname} {{ is_ok: false, err: {err_lit} }};"
+            return f"return {rname} {{ is_ok: false, ok: unsafe {{ core::mem::zeroed() }}, err: {err_lit} }};"
+        return None
+    return None
+
+
 def emit_rust_c_shim(mod: BridgeModule, *, rust_mod_path: Optional[str] = None) -> str:
-    """Emit zero-boilerplate Rust `extern "C"` shim so C calls Rust `pub fn` directly without `cbindgen`."""
+    """Emit zero-boilerplate, zero-panic-across-FFI Rust `extern "C"` shim without `cbindgen`."""
     target_mod = rust_mod_path or mod.module_name
     lines: List[str] = [
-        f"// Generated by `zc bridge --emit-rust-shim` (Rust -> C11 ABI shim, zero `cbindgen`)",
+        f"// Generated by `zc bridge --emit-rust-shim` (Rust -> C11 ABI shim, zero `cbindgen`, zero FFI-unwind UB)",
         f"// Wraps `pub fn` from `{Path(mod.source_path).name}` for exact parity with `--emit-header`.",
         "#![allow(dead_code, non_camel_case_types, unused_imports, clippy::not_unsafe_ptr_arg_deref)]",
         "",
@@ -3353,46 +3811,53 @@ def emit_rust_c_shim(mod: BridgeModule, *, rust_mod_path: Optional[str] = None) 
             lines.append(f"    pub err: {_rust_type_str(rs.err_type)},")
         lines.extend(["}", ""])
 
-    # Exported `#[no_mangle] pub extern "C" fn` wrappers
+    # Exported `#[no_mangle] pub extern "C" fn` wrappers (NEVER panic/unwind across `extern "C"`)
+    needs_abort_helper = False
+    fn_lines: List[str] = []
     for fn in mod.fns:
         c_params: List[str] = []
         prep_lines: List[str] = []
         call_args: List[str] = []
+        null_ret = _rust_shim_null_return_stmt(fn.return_type)
+        if null_ret is None:
+            null_action = "_zc_bridge_ffi_abort();"
+        else:
+            null_action = null_ret
 
         for p in fn.params:
             pn = _safe_rust_ident(p.name)
             if isinstance(p.ty, BridgeSlice):
                 elem_r = _rust_type_str(p.ty.elem)
+                if null_ret is None:
+                    needs_abort_helper = True
                 if p.ty.is_mut:
                     c_params.append(f"{pn}_ptr: *mut {elem_r}")
                     c_params.append(f"{pn}_len: usize")
+                    prep_lines.append(f"    if {pn}_len > 0 && {pn}_ptr.is_null() {{ {null_action} }}")
                     prep_lines.append(
                         f"    let {pn}: &mut [{elem_r}] = if {pn}_len == 0 {{ &mut [] }} else {{ "
-                        f"assert!(!{pn}_ptr.is_null(), \"null mutable slice pointer `{p.name}`\"); "
                         f"unsafe {{ core::slice::from_raw_parts_mut({pn}_ptr, {pn}_len) }} }};"
                     )
                 else:
                     c_params.append(f"{pn}_ptr: *const {elem_r}")
                     c_params.append(f"{pn}_len: usize")
+                    prep_lines.append(f"    if {pn}_len > 0 && {pn}_ptr.is_null() {{ {null_action} }}")
                     prep_lines.append(
                         f"    let {pn}: &[{elem_r}] = if {pn}_len == 0 {{ &[] }} else {{ "
-                        f"assert!(!{pn}_ptr.is_null(), \"null slice pointer `{p.name}`\"); "
                         f"unsafe {{ core::slice::from_raw_parts({pn}_ptr, {pn}_len) }} }};"
                     )
                 call_args.append(pn)
             elif isinstance(p.ty, BridgeRef):
                 elem_r = _rust_type_str(p.ty.elem)
+                if null_ret is None:
+                    needs_abort_helper = True
                 if p.ty.is_mut:
                     c_params.append(f"{pn}: *mut {elem_r}")
-                    prep_lines.append(
-                        f"    assert!(!{pn}.is_null(), \"null mutable ref `{p.name}`\");"
-                    )
+                    prep_lines.append(f"    if {pn}.is_null() {{ {null_action} }}")
                     prep_lines.append(f"    let {pn}_ref: &mut {elem_r} = unsafe {{ &mut *{pn} }};")
                 else:
                     c_params.append(f"{pn}: *const {elem_r}")
-                    prep_lines.append(
-                        f"    assert!(!{pn}.is_null(), \"null ref `{p.name}`\");"
-                    )
+                    prep_lines.append(f"    if {pn}.is_null() {{ {null_action} }}")
                     prep_lines.append(f"    let {pn}_ref: &{elem_r} = unsafe {{ &*{pn} }};")
                 call_args.append(f"{pn}_ref")
             elif isinstance(p.ty, BridgeOption):
@@ -3417,44 +3882,56 @@ def emit_rust_c_shim(mod: BridgeModule, *, rust_mod_path: Optional[str] = None) 
         else:
             ret_sig = f" -> {_rust_type_str(fn.return_type)}"
 
-        lines.append("#[no_mangle]")
-        lines.append(f'pub extern "C" fn {fn.name}({", ".join(c_params)}){ret_sig} {{')
-        lines.extend(prep_lines)
+        fn_lines.append("#[no_mangle]")
+        fn_lines.append(f'pub extern "C" fn {fn.name}({", ".join(c_params)}){ret_sig} {{')
+        fn_lines.extend(prep_lines)
         call_expr = f"crate::{target_mod}::{fn.name}({', '.join(call_args)})"
         if isinstance(fn.return_type, BridgeOption):
             oname = f"ZcBridgeOption_{_type_mangle(fn.return_type.elem)}"
             if isinstance(fn.return_type.elem, BridgePrim) and fn.return_type.elem.name in ("unit", "void"):
-                lines.append(f"    match {call_expr} {{")
-                lines.append(f"        Some(()) => {oname} {{ has_value: true }},")
-                lines.append(f"        None => {oname} {{ has_value: false }},")
-                lines.append("    }")
+                fn_lines.append(f"    match {call_expr} {{")
+                fn_lines.append(f"        Some(()) => {oname} {{ has_value: true }},")
+                fn_lines.append(f"        None => {oname} {{ has_value: false }},")
+                fn_lines.append("    }")
             else:
-                lines.append(f"    match {call_expr} {{")
-                lines.append(f"        Some(v) => {oname} {{ has_value: true, value: v }},")
-                lines.append(f"        None => {oname} {{ has_value: false, value: unsafe {{ core::mem::zeroed() }} }},")
-                lines.append("    }")
+                fn_lines.append(f"    match {call_expr} {{")
+                fn_lines.append(f"        Some(v) => {oname} {{ has_value: true, value: v }},")
+                fn_lines.append(f"        None => {oname} {{ has_value: false, value: unsafe {{ core::mem::zeroed() }} }},")
+                fn_lines.append("    }")
         elif isinstance(fn.return_type, BridgeResult):
             rname = f"ZcBridgeResult_{_type_mangle(fn.return_type.ok_type)}_{_type_mangle(fn.return_type.err_type)}"
             ok_u = isinstance(fn.return_type.ok_type, BridgePrim) and fn.return_type.ok_type.name in ("unit", "void")
             err_u = isinstance(fn.return_type.err_type, BridgePrim) and fn.return_type.err_type.name in ("unit", "void")
-            lines.append(f"    match {call_expr} {{")
+            fn_lines.append(f"    match {call_expr} {{")
             if ok_u and err_u:
-                lines.append(f"        Ok(()) => {rname} {{ is_ok: true }},")
-                lines.append(f"        Err(()) => {rname} {{ is_ok: false }},")
+                fn_lines.append(f"        Ok(()) => {rname} {{ is_ok: true }},")
+                fn_lines.append(f"        Err(()) => {rname} {{ is_ok: false }},")
             elif ok_u:
-                lines.append(f"        Ok(()) => {rname} {{ is_ok: true, err: unsafe {{ core::mem::zeroed() }} }},")
-                lines.append(f"        Err(e) => {rname} {{ is_ok: false, err: e }},")
+                fn_lines.append(f"        Ok(()) => {rname} {{ is_ok: true, err: unsafe {{ core::mem::zeroed() }} }},")
+                fn_lines.append(f"        Err(e) => {rname} {{ is_ok: false, err: e }},")
             elif err_u:
-                lines.append(f"        Ok(v) => {rname} {{ is_ok: true, ok: v }},")
-                lines.append(f"        Err(()) => {rname} {{ is_ok: false, ok: unsafe {{ core::mem::zeroed() }} }},")
+                fn_lines.append(f"        Ok(v) => {rname} {{ is_ok: true, ok: v }},")
+                fn_lines.append(f"        Err(()) => {rname} {{ is_ok: false, ok: unsafe {{ core::mem::zeroed() }} }},")
             else:
-                lines.append(f"        Ok(v) => {rname} {{ is_ok: true, ok: v, err: unsafe {{ core::mem::zeroed() }} }},")
-                lines.append(f"        Err(e) => {rname} {{ is_ok: false, ok: unsafe {{ core::mem::zeroed() }}, err: e }},")
-            lines.append("    }")
+                fn_lines.append(f"        Ok(v) => {rname} {{ is_ok: true, ok: v, err: unsafe {{ core::mem::zeroed() }} }},")
+                fn_lines.append(f"        Err(e) => {rname} {{ is_ok: false, ok: unsafe {{ core::mem::zeroed() }}, err: e }},")
+            fn_lines.append("    }")
         else:
-            lines.append(f"    {call_expr}")
-        lines.append("}")
-        lines.append("")
+            fn_lines.append(f"    {call_expr}")
+        fn_lines.append("}")
+        fn_lines.append("")
+
+    if needs_abort_helper:
+        lines.extend([
+            "/// Deterministic non-unwinding trap for non-fallible `extern \"C\"` entry points (never unwinds across FFI).",
+            "#[cold]",
+            "#[inline(never)]",
+            "fn _zc_bridge_ffi_abort() -> ! {",
+            "    std::process::abort()",
+            "}",
+            "",
+        ])
+    lines.extend(fn_lines)
 
     return "\n".join(lines) + "\n"
 
@@ -3464,27 +3941,96 @@ def emit_rust_c_shim(mod: BridgeModule, *, rust_mod_path: Optional[str] = None) 
 # ---------------------------------------------------------------------------
 
 
+def _emit_c_serialize_struct_fields(
+    st: BridgeStruct,
+    val_expr: str,
+    is_ptr: bool,
+    base_off_expr: str,
+    mod: BridgeModule,
+    indent: str,
+    depth: int,
+) -> List[str]:
+    """Emit deterministic field-by-field `memcpy` at exact `offsetof(...)` leaving padding zeroed."""
+    smap = mod.struct_map()
+    emap = mod.enum_map()
+    fmap = mod.flags_map()
+    op = "->" if is_ptr else "."
+
+    if st.layout == "packed":
+        return [f"{indent}memcpy(&wire_buf[{base_off_expr}], {val_expr}{op}bytes, sizeof({val_expr}{op}bytes));"]
+    if not st.fields:
+        return [f"{indent}wire_buf[{base_off_expr}] = {val_expr}{op}_dummy;"]
+
+    out: List[str] = []
+    for fld in st.fields:
+        cf = _safe_c_ident(fld.name)
+        fld_expr = f"{val_expr}{op}{cf}"
+        off_this = (
+            f"offsetof({st.name}, {cf})"
+            if base_off_expr == "0u"
+            else f"{base_off_expr} + offsetof({st.name}, {cf})"
+        )
+        if not _type_has_padding(fld.ty, smap, emap, fmap):
+            out.append(f"{indent}memcpy(&wire_buf[{off_this}], &{fld_expr}, sizeof({fld_expr}));")
+        elif isinstance(fld.ty, BridgeNamed) and fld.ty.name in smap:
+            out.extend(
+                _emit_c_serialize_struct_fields(
+                    smap[fld.ty.name], fld_expr, False, off_this, mod, indent, depth + 1
+                )
+            )
+        elif isinstance(fld.ty, BridgeArray):
+            idx_v = f"_i{depth}"
+            base_v = f"_base{depth}"
+            out.append(f"{indent}for (size_t {idx_v} = 0u; {idx_v} < {fld.ty.length}u; ++{idx_v}) {{")
+            out.append(
+                f"{indent}    size_t {base_v} = ({off_this}) + ({idx_v} * sizeof({fld_expr}[0]));"
+            )
+            elem_expr = f"{fld_expr}[{idx_v}]"
+            if isinstance(fld.ty.elem, BridgeNamed) and fld.ty.elem.name in smap:
+                out.extend(
+                    _emit_c_serialize_struct_fields(
+                        smap[fld.ty.elem.name], elem_expr, False, base_v, mod, indent + "    ", depth + 1
+                    )
+                )
+            else:
+                out.append(f"{indent}    memcpy(&wire_buf[{base_v}], &{elem_expr}, sizeof({elem_expr}));")
+            out.append(f"{indent}}}")
+        else:
+            out.append(f"{indent}memcpy(&wire_buf[{off_this}], &{fld_expr}, sizeof({fld_expr}));")
+    return out
+
+
 def emit_c_bridge_shim(
     mod: BridgeModule,
     *,
     mode: str = "shm-trusted",
     header_include: Optional[str] = None,
 ) -> str:
-    """Emit strict ISO C11 `-Wall -Wextra -Werror -Wpedantic` typed SHM channel helpers."""
+    """Emit strict ISO C11 `-Wall -Wextra -Werror -Wpedantic` typed SHM channel helpers + C-ABI FFI exports."""
     hdr = header_include or f"{mod.module_name}_bridge.h"
     untrusted = (mode == "shm-untrusted")
     lines: List[str] = [
-        f"/* Generated by `zc bridge --emit-c-shim` (ISO C11 typed channel helpers, mode={mode}) */",
+        f"/* Generated by `zc bridge --emit-c-shim` (ISO C11 typed channel helpers v2, mode={mode}) */",
+    ]
+    if mode in ("shm-trusted", "shm-untrusted"):
+        lines.extend([
+            "/* Export real non-inline C-ABI symbols (`zc_bridge_ffi_*`) for Rust linking. */",
+            "#ifndef ZC_BRIDGE_IMPLEMENTATION",
+            "#  define ZC_BRIDGE_IMPLEMENTATION",
+            "#endif",
+        ])
+    lines.extend([
         f'#include "{hdr}"',
+        "#include <stddef.h>",
         "#include <string.h>",
         "",
-    ]
+    ])
     if mode == "inproc":
         lines.append("/* In-process mode calls exported ABI symbols directly with 0-ns overhead. */")
         lines.append("typedef int zc_bridge_inproc_shim_dummy_t;")
         return "\n".join(lines) + "\n"
 
-    send_flag = "ZC_BRIDGE_FLAG_FNV1A_TAG" if untrusted else "ZC_BRIDGE_FLAG_NONE"
+    default_send_flag = "ZC_BRIDGE_FLAG_FNV1A_TAG" if untrusted else "ZC_BRIDGE_FLAG_NONE"
     emitted_any = False
     for st in mod.structs:
         if st.is_opaque or st.c_size is None:
@@ -3492,14 +4038,25 @@ def emit_c_bridge_shim(
         emitted_any = True
         sn_low = _sanitize_ident(st.name).lower()
         sz = st.c_size
+        has_pad = _struct_has_padding(st, mod)
+        if has_pad:
+            copy_lines = _emit_c_serialize_struct_fields(st, "msg", True, "0u", mod, "    ", 0)
+        else:
+            copy_lines = ["    memcpy(wire_buf, msg, sizeof(wire_buf));"]
         lines.extend([
+            f"int32_t zc_bridge_{sn_low}_set_auth_key(ZcBridgeChannel *ch, uint64_t key1, uint64_t key2) {{",
+            "    return zc_bridge_channel_set_auth_key(ch, key1, key2);",
+            "}",
+            "",
             f"int32_t zc_bridge_send_{sn_low}(ZcBridgeChannel *ch, const {st.name} *msg) {{",
             "    if (ch == NULL || msg == NULL) {",
             "        return ZC_BRIDGE_ERR_ARG;",
             "    }",
             f"    uint8_t wire_buf[{sz}u];",
-            f"    memcpy(wire_buf, msg, sizeof(wire_buf));",
-            f"    return zc_bridge_send(ch, ZC_MSG_TYPE_{st.name.upper()}, {send_flag}, wire_buf, (uint32_t)sizeof(wire_buf));",
+            "    memset(wire_buf, 0, sizeof(wire_buf));",
+            *copy_lines,
+            f"    uint16_t send_flags = ch->auth_enabled ? (uint16_t)ZC_BRIDGE_FLAG_POLYMAC_TAG : (uint16_t){default_send_flag};",
+            f"    return zc_bridge_send(ch, ZC_MSG_TYPE_{st.name.upper()}, send_flags, wire_buf, (uint32_t)sizeof(wire_buf));",
             "}",
             "",
             f"int32_t zc_bridge_recv_{sn_low}(ZcBridgeChannel *ch, {st.name} *out_msg, ZcBridgeMsgHdr *out_hdr) {{",
@@ -3568,8 +4125,15 @@ __all__ = [
     "ZC_BRIDGE_FLAG_NONE",
     "ZC_BRIDGE_FLAG_SEALED_FD",
     "ZC_BRIDGE_FLAG_FNV1A_TAG",
+    "ZC_BRIDGE_FLAG_POLYMAC_TAG",
     "ZC_BRIDGE_FNV1A_OFFSET",
     "ZC_BRIDGE_FNV1A_PRIME",
+    "ZC_BRIDGE_PMAC_P1",
+    "ZC_BRIDGE_PMAC_P2",
+    "ZC_BRIDGE_PMAC_MIX1",
+    "ZC_BRIDGE_PMAC_MIX2",
+    "ZC_BRIDGE_ERR_REPLAY",
+    "ZC_BRIDGE_ERR_AUTH",
     "VALID_BRIDGE_MODES",
     "BridgeType",
     "BridgePrim",
@@ -3594,6 +4158,8 @@ __all__ = [
     "BridgeAuditReport",
     "compute_type_layout",
     "compute_struct_layout_and_padding",
+    "compute_struct_field_offsets",
+    "compute_polymac_tag",
     "parse_zc_bridge",
     "parse_c_bridge",
     "parse_rust_bridge",

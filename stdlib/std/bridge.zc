@@ -13,6 +13,10 @@ pub const BRIDGE_SCHEMA_V1: u16 := 1u16
 pub const BRIDGE_FLAG_NONE: u16 := 0u16
 pub const BRIDGE_FLAG_SEALED_FD: u16 := 1u16
 pub const BRIDGE_FLAG_FNV1A_TAG: u16 := 2u16
+pub const BRIDGE_FLAG_POLYMAC_TAG: u16 := 4u16
+
+pub const BRIDGE_PMAC_P1: u32 := 2013265921u32
+pub const BRIDGE_PMAC_P2: u32 := 2130706433u32
 
 pub const BRIDGE_OK: i32 := 0i32
 pub const BRIDGE_ERR_ARG: i32 := -1i32
@@ -25,6 +29,8 @@ pub const BRIDGE_ERR_TAG: i32 := -7i32
 pub const BRIDGE_ERR_LEN: i32 := -8i32
 pub const BRIDGE_ERR_SYS: i32 := -9i32
 pub const BRIDGE_ERR_UNSEALED: i32 := -10i32
+pub const BRIDGE_ERR_REPLAY: i32 := -11i32
+pub const BRIDGE_ERR_AUTH: i32 := -12i32
 
 pub fn bridge_page_size() -> u64 {
     u64(zc_bridge_page_size())
@@ -32,6 +38,27 @@ pub fn bridge_page_size() -> u64 {
 
 pub fn bridge_compute_tag(hdr: &ZcBridgeMsgHdr, const payload: u8[]) -> u64 {
     zc_bridge_compute_tag(as_ptr(hdr), as_bytes_ptr(payload), u32(payload.len))
+}
+
+pub fn bridge_compute_polymac(
+    hdr: &ZcBridgeMsgHdr,
+    const payload: u8[],
+    key1: u64,
+    key2: u64,
+) -> u64 {
+    zc_bridge_compute_polymac(
+        as_ptr(hdr),
+        as_bytes_ptr(payload),
+        u32(payload.len),
+        key1,
+        key2,
+    )
+}
+
+pub fn bridge_set_auth_key(ch: &ZcBridgeChannel, key1: u64, key2: u64) -> i32 ! i32 {
+    rc := zc_bridge_channel_set_auth_key(as_ptr(ch), key1, key2)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
 }
 
 pub fn bridge_hdr_validate(
@@ -132,6 +159,104 @@ pub fn bridge_seal_payload_fd(const payload: u8[], out_fd: &i32) -> i32 ! i32 {
         as_bytes_ptr(payload),
         u64(payload.len),
         as_ptr(out_fd),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_duplex_init(
+    dup: &ZcBridgeDuplex,
+    mode: i32,
+    slot_count: u32,
+    max_payload: u32,
+    schema_version: u16,
+) -> i32 ! i32 {
+    rc := zc_bridge_duplex_init(
+        as_ptr(dup),
+        mode,
+        slot_count,
+        max_payload,
+        schema_version,
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_duplex_set_auth_key(dup: &ZcBridgeDuplex, key1: u64, key2: u64) -> i32 ! i32 {
+    rc := zc_bridge_duplex_set_auth_key(as_ptr(dup), key1, key2)
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_duplex_close(dup: &ZcBridgeDuplex) {
+    zc_bridge_duplex_close(as_ptr(dup))
+}
+
+pub fn bridge_duplex_send_req(
+    dup: &ZcBridgeDuplex,
+    msg_type: u32,
+    flags: u16,
+    const payload: u8[],
+    out_req_seq: &u64,
+) -> i32 ! i32 {
+    rc := zc_bridge_duplex_send_req(
+        as_ptr(dup),
+        msg_type,
+        flags,
+        as_bytes_ptr(payload),
+        u32(payload.len),
+        as_ptr(out_req_seq),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_duplex_recv_req(
+    dup: &ZcBridgeDuplex,
+    buf: u8[],
+    out_hdr: &ZcBridgeMsgHdr,
+) -> i32 ! i32 {
+    rc := zc_bridge_duplex_recv_req(
+        as_ptr(dup),
+        as_mut_bytes_ptr(buf),
+        u32(buf.len),
+        as_ptr(out_hdr),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_duplex_send_resp(
+    dup: &ZcBridgeDuplex,
+    req_seq: u64,
+    msg_type: u32,
+    flags: u16,
+    const payload: u8[],
+) -> i32 ! i32 {
+    rc := zc_bridge_duplex_send_resp(
+        as_ptr(dup),
+        req_seq,
+        msg_type,
+        flags,
+        as_bytes_ptr(payload),
+        u32(payload.len),
+    )
+    cold if rc != 0i32 => return Err(rc)
+    Ok(0i32)
+}
+
+pub fn bridge_duplex_recv_resp(
+    dup: &ZcBridgeDuplex,
+    expected_req_seq: u64,
+    buf: u8[],
+    out_hdr: &ZcBridgeMsgHdr,
+) -> i32 ! i32 {
+    rc := zc_bridge_duplex_recv_resp(
+        as_ptr(dup),
+        expected_req_seq,
+        as_mut_bytes_ptr(buf),
+        u32(buf.len),
+        as_ptr(out_hdr),
     )
     cold if rc != 0i32 => return Err(rc)
     Ok(0i32)

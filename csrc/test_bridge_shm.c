@@ -523,8 +523,10 @@ static void test_live_adversarial_toctou_attack(void) {
     uint64_t err_schema = 0u;
     uint64_t err_len = 0u;
     uint64_t err_tag = 0u;
+    uint64_t err_replay = 0u;
     uint64_t err_empty = 0u;
     uint64_t corrupted_accepted = 0u;
+    uint64_t prev_accepted_seq = hdr.seq;
 
     uint32_t iter;
     for (iter = 0u; iter < TOCTOU_ITERS; ++iter) {
@@ -532,10 +534,12 @@ static void test_live_adversarial_toctou_attack(void) {
         int32_t rc = zc_bridge_recv_untrusted(&ch, priv_buf, sizeof(priv_buf), &hdr);
         if (rc == ZC_BRIDGE_OK) {
             ok_cnt += 1u;
-            /* Verify EVERY accepted frame is 100% intact on private non-shared buffer */
+            /* Verify EVERY accepted frame is 100% intact & strictly monotonic on private buffer */
             assert(hdr.magic == ZC_BRIDGE_HDR_MAGIC);
             assert(hdr.schema_version == ZC_BRIDGE_SCHEMA_V1);
             assert(hdr.payload_len <= TOCTOU_MAX_PAYLOAD);
+            assert(hdr.seq > prev_accepted_seq);
+            prev_accepted_seq = hdr.seq;
             assert(zc_bridge_compute_tag(&hdr, priv_buf, hdr.payload_len) == hdr.payload_tag);
             for (j = 0u; j < hdr.payload_len; ++j) {
                 if (priv_buf[j] != toctou_expected_byte(hdr.seq, j)) {
@@ -550,6 +554,8 @@ static void test_live_adversarial_toctou_attack(void) {
             err_len += 1u;
         } else if (rc == ZC_BRIDGE_ERR_TAG) {
             err_tag += 1u;
+        } else if (rc == ZC_BRIDGE_ERR_REPLAY) {
+            err_replay += 1u;
         } else if (rc == ZC_BRIDGE_ERR_EMPTY) {
             err_empty += 1u;
             zc_bridge_cpu_relax();
@@ -566,7 +572,7 @@ static void test_live_adversarial_toctou_attack(void) {
     assert(pthread_join(thr, NULL) == 0);
 #endif
 
-    uint64_t total_rejected = err_magic + err_schema + err_len + err_tag;
+    uint64_t total_rejected = err_magic + err_schema + err_len + err_tag + err_replay;
     uint64_t attack_rounds = zc_bridge_u64_load_acq(&actx.attack_rounds);
     assert(corrupted_accepted == 0u);
     assert(total_rejected > 0u);
@@ -574,7 +580,7 @@ static void test_live_adversarial_toctou_attack(void) {
 
     zc_bridge_channel_close(&ch);
     printf("[PASS] Test 6: Live TOCTOU attack (%u iters, %llu attack rounds): "
-           "ok=%llu, rejected=%llu (magic=%llu schema=%llu len=%llu tag=%llu), "
+           "ok=%llu, rejected=%llu (magic=%llu schema=%llu len=%llu tag=%llu replay=%llu), "
            "corrupted_accepted=%llu\n",
            (unsigned)TOCTOU_ITERS,
            (unsigned long long)attack_rounds,
@@ -584,7 +590,456 @@ static void test_live_adversarial_toctou_attack(void) {
            (unsigned long long)err_schema,
            (unsigned long long)err_len,
            (unsigned long long)err_tag,
+           (unsigned long long)err_replay,
            (unsigned long long)corrupted_accepted);
+}
+
+/* =========================================================================
+ * Test 8: Keyed Dual-RNS PolyMAC, Forgery Rejection, CT Compare & Secure Zero
+ * ========================================================================= */
+
+static void inject_raw_slot_frame(
+    ZcBridgeChannel *ch,
+    const ZcBridgeMsgHdr *hdr,
+    const uint8_t *payload,
+    uint32_t payload_len
+) {
+    uint64_t head = ch->local_prod_head;
+    uint32_t slot_idx = (uint32_t)(head & (uint64_t)ch->slot_mask);
+    uint8_t *slot_ptr =
+        ch->prod_rw + (size_t)ch->data_offset + (size_t)slot_idx * (size_t)ch->slot_stride;
+    memcpy(slot_ptr, hdr, sizeof(ZcBridgeMsgHdr));
+    if (payload_len > 0u && payload != NULL) {
+        memcpy(slot_ptr + sizeof(ZcBridgeMsgHdr), payload, (size_t)payload_len);
+    }
+    ch->local_prod_head = head + 1u;
+    ZcBridgeProdCtrl *pctrl = (ZcBridgeProdCtrl *)(void *)ch->prod_rw;
+    zc_bridge_u64_store_rel(&pctrl->prod_head, head + 1u);
+}
+
+static void test_polymac_auth_and_forgery_rejection(void) {
+    /* 1. Constant-time u64 equality */
+    assert(zc_bridge_ct_eq_u64(0ULL, 0ULL));
+    assert(zc_bridge_ct_eq_u64(0xCAFEBABE12345678ULL, 0xCAFEBABE12345678ULL));
+    assert(zc_bridge_ct_eq_u64(UINT64_MAX, UINT64_MAX));
+    assert(!zc_bridge_ct_eq_u64(0ULL, 1ULL));
+    assert(!zc_bridge_ct_eq_u64(0ULL, 1ULL << 63));
+    assert(!zc_bridge_ct_eq_u64(0ULL, UINT64_MAX));
+    assert(!zc_bridge_ct_eq_u64(0x123456789ABCDEF0ULL, 0x123456789ABCDEF1ULL));
+    assert(!zc_bridge_ct_eq_u64(0x123456789ABCDEF0ULL, 0x923456789ABCDEF0ULL));
+
+    /* 2. Volatile secure zero */
+    uint8_t secret_buf[32];
+    uint32_t i;
+    for (i = 0u; i < 32u; ++i) {
+        secret_buf[i] = (uint8_t)(0xA0u + i);
+    }
+    zc_bridge_secure_zero(secret_buf, sizeof(secret_buf));
+    for (i = 0u; i < 32u; ++i) {
+        assert(secret_buf[i] == 0u);
+    }
+
+    /* 3. Deterministic PolyMAC vector for Python/Rust cross-verification */
+    const uint64_t k1 = 0x0123456789ABCDEFULL;
+    const uint64_t k2 = 0xFEDCBA9876543210ULL;
+    uint8_t vec_payload[4] = { 0x41u, 0x42u, 0x43u, 0x44u };
+    ZcBridgeMsgHdr vec_hdr;
+    vec_hdr.magic = ZC_BRIDGE_HDR_MAGIC;
+    vec_hdr.schema_version = 1u;
+    vec_hdr.flags = ZC_BRIDGE_FLAG_POLYMAC_TAG;
+    vec_hdr.msg_type = 42u;
+    vec_hdr.payload_len = 4u;
+    vec_hdr.seq = 7u;
+    vec_hdr.payload_tag = zc_bridge_compute_polymac(&vec_hdr, vec_payload, 4u, k1, k2);
+    assert(zc_bridge_hdr_validate_auth(&vec_hdr, 1u, 64u, vec_payload, true, k1, k2) ==
+           ZC_BRIDGE_OK);
+    assert(zc_bridge_hdr_validate_auth(&vec_hdr, 1u, 64u, vec_payload, true, k1 ^ 1ULL, k2) ==
+           ZC_BRIDGE_ERR_AUTH);
+
+    /* 4. Live untrusted channel with keyed PolyMAC enabled */
+    ZcBridgeChannel ch;
+    assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 16u, 128u, 1u) ==
+           ZC_BRIDGE_OK);
+    assert(zc_bridge_channel_set_auth_key(&ch, k1, k2) == ZC_BRIDGE_OK);
+
+    /* Legitimate send + recv */
+    uint8_t msg[32];
+    for (i = 0u; i < 32u; ++i) {
+        msg[i] = (uint8_t)(i * 7u + 3u);
+    }
+    assert(zc_bridge_send(&ch, 77u, ZC_BRIDGE_FLAG_NONE, msg, 32u) == ZC_BRIDGE_OK);
+    uint8_t priv[32];
+    memset(priv, 0xEE, sizeof(priv));
+    ZcBridgeMsgHdr out_hdr;
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &out_hdr) == ZC_BRIDGE_OK);
+    assert((out_hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u);
+    assert(out_hdr.seq == 1u);
+    assert(memcmp(priv, msg, 32u) == 0);
+
+    /* Attack A: Forged frame with valid FNV-1a tag but NO PolyMAC flag -> ZC_BRIDGE_ERR_AUTH */
+    ZcBridgeMsgHdr forged;
+    forged.magic = ZC_BRIDGE_HDR_MAGIC;
+    forged.schema_version = 1u;
+    forged.flags = ZC_BRIDGE_FLAG_FNV1A_TAG;
+    forged.msg_type = 77u;
+    forged.payload_len = 32u;
+    forged.seq = 2u;
+    forged.payload_tag = zc_bridge_compute_tag(&forged, msg, 32u);
+    inject_raw_slot_frame(&ch, &forged, msg, 32u);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &out_hdr) == ZC_BRIDGE_ERR_AUTH);
+
+    /* Attack B: PolyMAC forged with WRONG key -> ZC_BRIDGE_ERR_AUTH + private_buf scrubbed */
+    memset(priv, 0xDD, sizeof(priv));
+    forged.flags = ZC_BRIDGE_FLAG_POLYMAC_TAG;
+    forged.seq = 3u;
+    forged.payload_tag = zc_bridge_compute_polymac(&forged, msg, 32u, k1 ^ 0xFFULL, k2);
+    inject_raw_slot_frame(&ch, &forged, msg, 32u);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &out_hdr) == ZC_BRIDGE_ERR_AUTH);
+    for (i = 0u; i < 32u; ++i) {
+        assert(priv[i] == 0u);
+    }
+
+    /* Attack C: Single-byte payload tamper on valid PolyMAC -> ZC_BRIDGE_ERR_AUTH + scrub */
+    uint8_t tampered[32];
+    memcpy(tampered, msg, 32u);
+    forged.seq = 4u;
+    forged.payload_tag = zc_bridge_compute_polymac(&forged, msg, 32u, k1, k2);
+    tampered[19] ^= 0x01u;
+    inject_raw_slot_frame(&ch, &forged, tampered, 32u);
+    memset(priv, 0xCC, sizeof(priv));
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &out_hdr) == ZC_BRIDGE_ERR_AUTH);
+    for (i = 0u; i < 32u; ++i) {
+        assert(priv[i] == 0u);
+    }
+
+    /* Next legitimate send still succeeds cleanly (last_accepted_seq was NOT poisoned!) */
+    assert(ch.last_accepted_seq == 1u);
+    assert(zc_bridge_send(&ch, 78u, ZC_BRIDGE_FLAG_NONE, msg, 32u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &out_hdr) == ZC_BRIDGE_OK);
+    assert(out_hdr.seq == 2u);
+    assert(zc_bridge_channel_accepted_count(&ch) == 2u);
+    assert(zc_bridge_channel_rejected_count(&ch) == 3u);
+
+    zc_bridge_channel_close(&ch);
+    printf("[PASS] Test 8: Keyed PolyMAC forgery reject, CT compare, secure zero "
+           "(vec_mac=0x%016llx)\n",
+           (unsigned long long)vec_hdr.payload_tag);
+}
+
+/* =========================================================================
+ * Test 9: Strict Anti-Replay Protection (ZC_BRIDGE_ERR_REPLAY)
+ * ========================================================================= */
+
+static void test_strict_anti_replay(void) {
+    ZcBridgeChannel ch;
+    assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 16u, 64u, 1u) ==
+           ZC_BRIDGE_OK);
+    const uint64_t k1 = 0x1111222233334444ULL;
+    const uint64_t k2 = 0x5555666677778888ULL;
+    assert(zc_bridge_channel_set_auth_key(&ch, k1, k2) == ZC_BRIDGE_OK);
+
+    uint8_t msg[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    uint8_t priv[16];
+    ZcBridgeMsgHdr hdr;
+    ZcBridgeMsgHdr saved_hdr1;
+    ZcBridgeMsgHdr saved_hdr3;
+    memset(&saved_hdr1, 0, sizeof(saved_hdr1));
+    memset(&saved_hdr3, 0, sizeof(saved_hdr3));
+
+    /* Accept seq 1, 2, 3 */
+    uint32_t k;
+    for (k = 1u; k <= 3u; ++k) {
+        assert(zc_bridge_send(&ch, 10u + k, ZC_BRIDGE_FLAG_NONE, msg, 16u) == ZC_BRIDGE_OK);
+        assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &hdr) == ZC_BRIDGE_OK);
+        assert(hdr.seq == (uint64_t)k);
+        if (k == 1u) {
+            saved_hdr1 = hdr;
+        }
+        if (k == 3u) {
+            saved_hdr3 = hdr;
+        }
+    }
+    assert(ch.last_accepted_seq == 3u);
+
+    /* Replay 1: seq == 0 -> ZC_BRIDGE_ERR_REPLAY */
+    ZcBridgeMsgHdr zero_seq = saved_hdr1;
+    zero_seq.seq = 0u;
+    zero_seq.payload_tag = zc_bridge_compute_polymac(&zero_seq, msg, 16u, k1, k2);
+    inject_raw_slot_frame(&ch, &zero_seq, msg, 16u);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &hdr) == ZC_BRIDGE_ERR_REPLAY);
+
+    /* Replay 2: exact captured valid frame seq == 1 -> ZC_BRIDGE_ERR_REPLAY */
+    inject_raw_slot_frame(&ch, &saved_hdr1, msg, 16u);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &hdr) == ZC_BRIDGE_ERR_REPLAY);
+
+    /* Replay 3: exact captured valid frame seq == 3 (duplicate) -> ZC_BRIDGE_ERR_REPLAY */
+    inject_raw_slot_frame(&ch, &saved_hdr3, msg, 16u);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &hdr) == ZC_BRIDGE_ERR_REPLAY);
+
+    /* Poison attempt: huge seq == 999999 with bad tag -> ZC_BRIDGE_ERR_AUTH, must NOT advance seq */
+    ZcBridgeMsgHdr poison = saved_hdr3;
+    poison.seq = 999999ULL;
+    poison.payload_tag ^= 0x1234ULL;
+    inject_raw_slot_frame(&ch, &poison, msg, 16u);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &hdr) == ZC_BRIDGE_ERR_AUTH);
+    assert(ch.last_accepted_seq == 3u);
+
+    /* Legitimate seq == 4 MUST still succeed without stall */
+    assert(zc_bridge_send(&ch, 14u, ZC_BRIDGE_FLAG_NONE, msg, 16u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_recv_untrusted(&ch, priv, sizeof(priv), &hdr) == ZC_BRIDGE_OK);
+    assert(hdr.seq == 4u);
+    assert(ch.last_accepted_seq == 4u);
+    assert(zc_bridge_channel_accepted_count(&ch) == 4u);
+    assert(zc_bridge_channel_rejected_count(&ch) == 4u);
+
+    zc_bridge_channel_close(&ch);
+    printf("[PASS] Test 9: Strict Anti-Replay (seq=0/stale/dup rejected, unpoisoned monotonic seq)\n");
+}
+
+/* =========================================================================
+ * Test 10: Fused Single-Pass Parity & ZC_BRIDGE_ERR_TOO_LARGE UX Retry
+ * ========================================================================= */
+
+static void test_fused_parity_and_too_large_retry(void) {
+    static const uint32_t test_lens[11] = { 0u, 1u, 7u, 8u, 9u, 15u, 16u, 24u, 31u, 64u, 127u };
+    uint8_t src[128];
+    uint8_t dst1[128];
+    uint8_t dst2[128];
+    uint32_t i;
+    for (i = 0u; i < 128u; ++i) {
+        src[i] = (uint8_t)((i * 53u + 19u) & 0xFFu);
+    }
+
+    const uint64_t k1 = 0xDEADBEEF00112233ULL;
+    const uint64_t k2 = 0x445566778899AABBULL;
+    uint32_t idx;
+    for (idx = 0u; idx < 11u; ++idx) {
+        uint32_t len = test_lens[idx];
+        ZcBridgeMsgHdr hdr;
+        hdr.magic = ZC_BRIDGE_HDR_MAGIC;
+        hdr.schema_version = 1u;
+        hdr.flags = ZC_BRIDGE_FLAG_FNV1A_TAG;
+        hdr.msg_type = 500u + len;
+        hdr.payload_len = len;
+        hdr.seq = 100u + (uint64_t)idx;
+        hdr.payload_tag = 0u;
+
+        uint8_t prefix[24];
+        zc_bridge_encode_hdr_prefix(&hdr, len, prefix);
+
+        /* FNV-1a fused vs two-pass */
+        uint64_t ref_fnv = zc_bridge_compute_tag(&hdr, src, len);
+        uint64_t seed_h = zc_bridge_fnv1a_update(ZC_BRIDGE_FNV1A_OFFSET, prefix, sizeof(prefix));
+        memset(dst1, 0, sizeof(dst1));
+        uint64_t fused_fnv = zc_bridge_read_once_and_fnv1a(dst1, src, (size_t)len, seed_h);
+        assert(fused_fnv == ref_fnv);
+        if (len > 0u) {
+            assert(memcmp(dst1, src, (size_t)len) == 0);
+        }
+
+        /* PolyMAC: 8-byte blocked vs naive byte-by-byte vs fused single-pass */
+        hdr.flags = ZC_BRIDGE_FLAG_POLYMAC_TAG;
+        zc_bridge_encode_hdr_prefix(&hdr, len, prefix);
+        uint64_t blocked_mac = zc_bridge_compute_polymac(&hdr, src, len, k1, k2);
+        uint32_t dk1 = 0u, dk2 = 0u, dh1 = 0u, dh2 = 0u;
+        zc_bridge_polymac_derive_keys(k1, k2, &dk1, &dk2, &dh1, &dh2);
+        zc_bridge_polymac_update_bytes(prefix, sizeof(prefix), dk1, dk2, &dh1, &dh2);
+        uint32_t naive_h1 = dh1;
+        uint32_t naive_h2 = dh2;
+        if (len > 0u) {
+            zc_bridge_polymac_update_bytes(src, (size_t)len, dk1, dk2, &naive_h1, &naive_h2);
+        }
+        uint64_t naive_mac = (((uint64_t)naive_h1) << 31) | ((uint64_t)naive_h2);
+        assert(blocked_mac == naive_mac);
+        memset(dst2, 0, sizeof(dst2));
+        uint64_t fused_mac =
+            zc_bridge_read_once_and_polymac(dst2, src, (size_t)len, dh1, dh2, dk1, dk2);
+        assert(fused_mac == naive_mac);
+        if (len > 0u) {
+            assert(memcmp(dst2, src, (size_t)len) == 0);
+        }
+    }
+
+    /* ZC_BRIDGE_ERR_TOO_LARGE populates *out_hdr so caller knows exact payload_len to retry */
+    ZcBridgeChannel ch;
+    assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 8u, 128u, 1u) ==
+           ZC_BRIDGE_OK);
+    assert(zc_bridge_channel_set_auth_key(&ch, k1, k2) == ZC_BRIDGE_OK);
+    assert(zc_bridge_send(&ch, 888u, ZC_BRIDGE_FLAG_NONE, src, 64u) == ZC_BRIDGE_OK);
+
+    uint8_t small_buf[16];
+    ZcBridgeMsgHdr probe_hdr;
+    memset(&probe_hdr, 0, sizeof(probe_hdr));
+    int32_t rc = zc_bridge_recv_untrusted(&ch, small_buf, sizeof(small_buf), &probe_hdr);
+    assert(rc == ZC_BRIDGE_ERR_TOO_LARGE);
+    assert(probe_hdr.magic == ZC_BRIDGE_HDR_MAGIC);
+    assert(probe_hdr.msg_type == 888u);
+    assert(probe_hdr.payload_len == 64u);
+    assert(probe_hdr.seq == 1u);
+
+    /* Retry with exact required capacity -> succeeds */
+    uint8_t right_buf[64];
+    ZcBridgeMsgHdr ok_hdr;
+    memset(&ok_hdr, 0, sizeof(ok_hdr));
+    assert(zc_bridge_recv_untrusted(&ch, right_buf, probe_hdr.payload_len, &ok_hdr) ==
+           ZC_BRIDGE_OK);
+    assert(ok_hdr.payload_len == 64u);
+    assert(memcmp(right_buf, src, 64u) == 0);
+
+    zc_bridge_channel_close(&ch);
+    printf("[PASS] Test 10: Fused single-pass parity (FNV-1a & PolyMAC) + TOO_LARGE retry UX\n");
+}
+
+/* =========================================================================
+ * Test 11: Batched SPSC Send & Zero-Copy Trusted Batch Receive
+ * ========================================================================= */
+
+static void test_batched_spsc(void) {
+    ZcBridgeChannel ch;
+    assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_TRUSTED, 32u, 64u, 1u) ==
+           ZC_BRIDGE_OK);
+
+    uint8_t payloads[32][32];
+    ZcBridgeBatchSendItem tx_items[32];
+    ZcBridgeBatchRecvItem rx_items[32];
+    uint32_t round;
+    for (round = 0u; round < 5u; ++round) {
+        uint32_t i;
+        for (i = 0u; i < 32u; ++i) {
+            memset(payloads[i], (int)((round * 32u + i) & 0xFFu), 32u);
+            tx_items[i].msg_type = round * 100u + i;
+            tx_items[i].flags = ZC_BRIDGE_FLAG_NONE;
+            tx_items[i].reserved = 0u;
+            tx_items[i].payload = payloads[i];
+            tx_items[i].payload_len = 32u;
+        }
+        uint32_t sent = 0u;
+        assert(zc_bridge_send_batch(&ch, tx_items, 32u, &sent) == ZC_BRIDGE_OK);
+        assert(sent == 32u);
+
+        /* Ring is full -> batch send returns ZC_BRIDGE_ERR_FULL */
+        uint32_t extra = 99u;
+        assert(zc_bridge_send_batch(&ch, tx_items, 4u, &extra) == ZC_BRIDGE_ERR_FULL);
+        assert(extra == 0u);
+
+        /* Receive all 32 in one zero-copy batch */
+        uint32_t got = 0u;
+        assert(zc_bridge_recv_trusted_batch(&ch, rx_items, 32u, &got) == ZC_BRIDGE_OK);
+        assert(got == 32u);
+        for (i = 0u; i < 32u; ++i) {
+            assert(rx_items[i].hdr.msg_type == round * 100u + i);
+            assert(rx_items[i].hdr.payload_len == 32u);
+            assert(rx_items[i].payload != NULL);
+            assert(memcmp(rx_items[i].payload, payloads[i], 32u) == 0);
+        }
+        assert(zc_bridge_recv_trusted_batch_release(&ch) == ZC_BRIDGE_OK);
+    }
+
+    assert(zc_bridge_channel_accepted_count(&ch) == 160u);
+    zc_bridge_channel_close(&ch);
+    printf("[PASS] Test 11: Batched SPSC send & zero-copy trusted batch recv (160 frames)\n");
+}
+
+/* =========================================================================
+ * Test 12: Full-Duplex Bidirectional RPC (Trusted & Untrusted + PolyMAC)
+ * ========================================================================= */
+
+static void test_duplex_rpc(void) {
+    /* 12a. Trusted mode duplex RPC */
+    {
+        ZcBridgeDuplex dup;
+        assert(zc_bridge_duplex_init(&dup, ZC_BRIDGE_MODE_SHM_TRUSTED, 16u, 64u, 1u) ==
+               ZC_BRIDGE_OK);
+        uint8_t req[16] = { 10, 20, 30, 40, 50, 60, 70, 80, 1, 2, 3, 4, 5, 6, 7, 8 };
+        uint8_t rx_req[64];
+        uint8_t resp[16];
+        uint8_t rx_resp[64];
+        uint64_t req_seq = 0u;
+        ZcBridgeMsgHdr hdr_req;
+        ZcBridgeMsgHdr hdr_resp;
+
+        assert(zc_bridge_duplex_send_req(&dup, 1u, ZC_BRIDGE_FLAG_NONE, req, 16u, &req_seq) ==
+               ZC_BRIDGE_OK);
+        assert(req_seq == 1u);
+        assert(zc_bridge_duplex_recv_req(&dup, rx_req, sizeof(rx_req), &hdr_req) == ZC_BRIDGE_OK);
+        assert(hdr_req.seq == req_seq);
+        assert(memcmp(rx_req, req, 16u) == 0);
+
+        uint32_t i;
+        for (i = 0u; i < 16u; ++i) {
+            resp[i] = (uint8_t)(rx_req[i] ^ 0xFFu);
+        }
+        assert(zc_bridge_duplex_send_resp(&dup, hdr_req.seq, 2u, ZC_BRIDGE_FLAG_NONE, resp, 16u) ==
+               ZC_BRIDGE_OK);
+        assert(zc_bridge_duplex_recv_resp(&dup, req_seq, rx_resp, sizeof(rx_resp), &hdr_resp) ==
+               ZC_BRIDGE_OK);
+        assert(hdr_resp.seq == req_seq);
+        assert(memcmp(rx_resp, resp, 16u) == 0);
+        zc_bridge_duplex_close(&dup);
+    }
+
+    /* 12b. Untrusted + Keyed PolyMAC duplex RPC + correlation mismatch + reflection attack */
+    {
+        ZcBridgeDuplex dup;
+        assert(zc_bridge_duplex_init(&dup, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 16u, 64u, 1u) ==
+               ZC_BRIDGE_OK);
+        const uint64_t k1 = 0xAA11BB22CC33DD44ULL;
+        const uint64_t k2 = 0x55EE66FF77008899ULL;
+        assert(zc_bridge_duplex_set_auth_key(&dup, k1, k2) == ZC_BRIDGE_OK);
+
+        uint8_t req[24];
+        uint8_t rx_req[64];
+        uint8_t resp[24];
+        uint8_t rx_resp[64];
+        uint32_t i;
+        for (i = 0u; i < 24u; ++i) {
+            req[i] = (uint8_t)(i + 11u);
+        }
+
+        uint64_t req_seq = 0u;
+        ZcBridgeMsgHdr hdr_req;
+        ZcBridgeMsgHdr hdr_resp;
+        assert(zc_bridge_duplex_send_req(&dup, 100u, ZC_BRIDGE_FLAG_NONE, req, 24u, &req_seq) ==
+               ZC_BRIDGE_OK);
+        assert(zc_bridge_duplex_recv_req(&dup, rx_req, sizeof(rx_req), &hdr_req) == ZC_BRIDGE_OK);
+        assert(hdr_req.seq == req_seq);
+        assert(memcmp(rx_req, req, 24u) == 0);
+
+        for (i = 0u; i < 24u; ++i) {
+            resp[i] = (uint8_t)(rx_req[i] + 1u);
+        }
+        assert(zc_bridge_duplex_send_resp(&dup, hdr_req.seq, 200u, ZC_BRIDGE_FLAG_NONE, resp, 24u) ==
+               ZC_BRIDGE_OK);
+        assert(zc_bridge_duplex_recv_resp(&dup, req_seq, rx_resp, sizeof(rx_resp), &hdr_resp) ==
+               ZC_BRIDGE_OK);
+        assert(hdr_resp.seq == req_seq);
+        assert(memcmp(rx_resp, resp, 24u) == 0);
+
+        /* Mismatched seq correlation -> ZC_BRIDGE_ERR_REPLAY + scrub */
+        assert(zc_bridge_duplex_send_req(&dup, 101u, ZC_BRIDGE_FLAG_NONE, req, 24u, &req_seq) ==
+               ZC_BRIDGE_OK);
+        assert(zc_bridge_duplex_recv_req(&dup, rx_req, sizeof(rx_req), &hdr_req) == ZC_BRIDGE_OK);
+        assert(zc_bridge_duplex_send_resp(&dup, hdr_req.seq + 5u, 201u, ZC_BRIDGE_FLAG_NONE,
+                                          resp, 24u) == ZC_BRIDGE_OK);
+        memset(rx_resp, 0xAB, sizeof(rx_resp));
+        assert(zc_bridge_duplex_recv_resp(&dup, req_seq, rx_resp, sizeof(rx_resp), &hdr_resp) ==
+               ZC_BRIDGE_ERR_REPLAY);
+        for (i = 0u; i < 24u; ++i) {
+            assert(rx_resp[i] == 0u);
+        }
+
+        /* Cross-direction reflection attack: inject client c2r frame directly into r2c -> AUTH err */
+        ZcBridgeMsgHdr reflected = hdr_req;
+        reflected.seq = 100u;
+        reflected.payload_tag = zc_bridge_compute_polymac(&reflected, req, 24u, k1, k2);
+        inject_raw_slot_frame(&dup.r2c, &reflected, req, 24u);
+        assert(zc_bridge_duplex_recv_resp(&dup, 100u, rx_resp, sizeof(rx_resp), &hdr_resp) ==
+               ZC_BRIDGE_ERR_AUTH);
+
+        zc_bridge_duplex_close(&dup);
+    }
+
+    printf("[PASS] Test 12: Full-Duplex RPC (trusted + untrusted PolyMAC + seq corr + reflection reject)\n");
 }
 
 /* =========================================================================
@@ -612,7 +1067,7 @@ static void run_4way_benchmark(void) {
     }
     memset(rx_buf, 0, sizeof(rx_buf));
 
-    printf("\n=== 4-Way Bridge Latency Benchmark (64-byte payload, exact integer ns/op) ===\n");
+    printf("\n=== Bridge v2 Latency Benchmark (64-byte payload, exact integer ns/op) ===\n");
 
     /* 1. OS pipe() syscall IPC */
 #if !defined(_WIN32)
@@ -641,7 +1096,7 @@ static void run_4way_benchmark(void) {
     printf("  1. OS pipe() (POSIX only)         : N/A on Win32\n");
 #endif
 
-    /* 2. zc bridge shm(untrusted) — copy-once + FNV-1a-64 validation */
+    /* 2. zc bridge shm(untrusted, FNV-1a fused) */
     {
         ZcBridgeChannel ch;
         assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 64u, 64u, 1u) ==
@@ -661,10 +1116,35 @@ static void run_4way_benchmark(void) {
         uint64_t t1 = now_monotonic_ns();
         g_bench_sink ^= acc;
         zc_bridge_channel_close(&ch);
-        print_ns_tenths("2. zc bridge shm(untrusted)", t1 - t0, shm_iters);
+        print_ns_tenths("2. shm(untrusted, FNV-1a fused)", t1 - t0, shm_iters);
     }
 
-    /* 3. zc bridge shm(trusted) — split-page zero-copy */
+    /* 3. zc bridge shm(untrusted, Keyed PolyMAC fused + anti-replay) */
+    {
+        ZcBridgeChannel ch;
+        assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 64u, 64u, 1u) ==
+               ZC_BRIDGE_OK);
+        assert(zc_bridge_channel_set_auth_key(&ch, 0x0123456789ABCDEFULL,
+                                              0xFEDCBA9876543210ULL) == ZC_BRIDGE_OK);
+        ZcBridgeMsgHdr hdr;
+        uint64_t acc = 0u;
+        uint64_t t0 = now_monotonic_ns();
+        uint64_t k;
+        for (k = 0u; k < shm_iters; ++k) {
+            tx_buf[0] = (uint8_t)(k & 0xFFu);
+            int32_t s = zc_bridge_send(&ch, 1u, ZC_BRIDGE_FLAG_NONE, tx_buf, 64u);
+            assert(s == ZC_BRIDGE_OK);
+            int32_t r = zc_bridge_recv_untrusted(&ch, rx_buf, 64u, &hdr);
+            assert(r == ZC_BRIDGE_OK);
+            acc += (uint64_t)rx_buf[0];
+        }
+        uint64_t t1 = now_monotonic_ns();
+        g_bench_sink ^= acc;
+        zc_bridge_channel_close(&ch);
+        print_ns_tenths("3. shm(untrusted, PolyMAC fused)", t1 - t0, shm_iters);
+    }
+
+    /* 4. zc bridge shm(trusted, 1-frame) — split-page zero-copy */
     {
         ZcBridgeChannel ch;
         assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_TRUSTED, 64u, 64u, 1u) ==
@@ -686,10 +1166,79 @@ static void run_4way_benchmark(void) {
         uint64_t t1 = now_monotonic_ns();
         g_bench_sink ^= acc;
         zc_bridge_channel_close(&ch);
-        print_ns_tenths("3. zc bridge shm(trusted)", t1 - t0, shm_iters);
+        print_ns_tenths("4. shm(trusted, 1-frame)", t1 - t0, shm_iters);
     }
 
-    /* 4. zc bridge inproc — direct call */
+    /* 5. zc bridge shm(trusted, batch-32) — single fence per 32 frames */
+    {
+        ZcBridgeChannel ch;
+        assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_TRUSTED, 64u, 64u, 1u) ==
+               ZC_BRIDGE_OK);
+        ZcBridgeBatchSendItem tx_items[32];
+        ZcBridgeBatchRecvItem rx_items[32];
+        uint32_t bi;
+        for (bi = 0u; bi < 32u; ++bi) {
+            tx_items[bi].msg_type = 1u;
+            tx_items[bi].flags = ZC_BRIDGE_FLAG_NONE;
+            tx_items[bi].reserved = 0u;
+            tx_items[bi].payload = tx_buf;
+            tx_items[bi].payload_len = 64u;
+        }
+        const uint64_t batches = shm_iters / 32u;
+        uint64_t acc = 0u;
+        uint64_t t0 = now_monotonic_ns();
+        uint64_t k;
+        for (k = 0u; k < batches; ++k) {
+            tx_buf[0] = (uint8_t)(k & 0xFFu);
+            uint32_t sent = 0u;
+            uint32_t got = 0u;
+            assert(zc_bridge_send_batch(&ch, tx_items, 32u, &sent) == ZC_BRIDGE_OK);
+            assert(sent == 32u);
+            assert(zc_bridge_recv_trusted_batch(&ch, rx_items, 32u, &got) == ZC_BRIDGE_OK);
+            assert(got == 32u);
+            acc += (uint64_t)rx_items[0].payload[0] + (uint64_t)rx_items[31].payload[0];
+            assert(zc_bridge_recv_trusted_batch_release(&ch) == ZC_BRIDGE_OK);
+        }
+        uint64_t t1 = now_monotonic_ns();
+        g_bench_sink ^= acc;
+        zc_bridge_channel_close(&ch);
+        print_ns_tenths("5. shm(trusted, batch-32)", t1 - t0, batches * 32u);
+    }
+
+    /* 6. zc bridge duplex RPC (untrusted + PolyMAC, full req+resp roundtrip) */
+    {
+        ZcBridgeDuplex dup;
+        assert(zc_bridge_duplex_init(&dup, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 64u, 64u, 1u) ==
+               ZC_BRIDGE_OK);
+        assert(zc_bridge_duplex_set_auth_key(&dup, 0x0123456789ABCDEFULL,
+                                             0xFEDCBA9876543210ULL) == ZC_BRIDGE_OK);
+        uint8_t req_rx[64];
+        uint8_t resp_rx[64];
+        ZcBridgeMsgHdr hdr_req;
+        ZcBridgeMsgHdr hdr_resp;
+        const uint64_t rpc_iters = shm_iters / 2u;
+        uint64_t acc = 0u;
+        uint64_t t0 = now_monotonic_ns();
+        uint64_t k;
+        for (k = 0u; k < rpc_iters; ++k) {
+            uint64_t rseq = 0u;
+            tx_buf[0] = (uint8_t)(k & 0xFFu);
+            assert(zc_bridge_duplex_send_req(&dup, 1u, ZC_BRIDGE_FLAG_NONE, tx_buf, 64u, &rseq) ==
+                   ZC_BRIDGE_OK);
+            assert(zc_bridge_duplex_recv_req(&dup, req_rx, 64u, &hdr_req) == ZC_BRIDGE_OK);
+            assert(zc_bridge_duplex_send_resp(&dup, hdr_req.seq, 2u, ZC_BRIDGE_FLAG_NONE,
+                                              req_rx, 64u) == ZC_BRIDGE_OK);
+            assert(zc_bridge_duplex_recv_resp(&dup, rseq, resp_rx, 64u, &hdr_resp) ==
+                   ZC_BRIDGE_OK);
+            acc += (uint64_t)resp_rx[0];
+        }
+        uint64_t t1 = now_monotonic_ns();
+        g_bench_sink ^= acc;
+        zc_bridge_duplex_close(&dup);
+        print_ns_tenths("6. duplex RPC (untrusted+PolyMAC)", t1 - t0, rpc_iters);
+    }
+
+    /* 7. zc bridge inproc — direct call */
     {
         ZcBridgeInprocChannel ch;
         InprocBenchCtx ctx = { 0u };
@@ -706,7 +1255,7 @@ static void run_4way_benchmark(void) {
         }
         uint64_t t1 = now_monotonic_ns();
         g_bench_sink ^= (acc ^ ctx.acc);
-        print_ns_tenths("4. zc bridge inproc (direct)", t1 - t0, inproc_iters);
+        print_ns_tenths("7. zc bridge inproc (direct)", t1 - t0, inproc_iters);
     }
 }
 
@@ -717,6 +1266,11 @@ int main(void) {
     test_split_page_mmu_ro_enforcement();
     test_sealed_memfd_transfer();
     test_live_adversarial_toctou_attack();
+    test_polymac_auth_and_forgery_rejection();
+    test_strict_anti_replay();
+    test_fused_parity_and_too_large_retry();
+    test_batched_spsc();
+    test_duplex_rpc();
     run_4way_benchmark();
     printf("\nALL BRIDGE SHM RUNTIME TESTS PASSED (sink=%llu)\n",
            (unsigned long long)g_bench_sink);

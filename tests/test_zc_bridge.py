@@ -19,6 +19,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from zclang.bridge import (
+    ZC_BRIDGE_ERR_AUTH,
+    ZC_BRIDGE_ERR_REPLAY,
+    ZC_BRIDGE_FLAG_FNV1A_TAG,
+    ZC_BRIDGE_FLAG_POLYMAC_TAG,
+    ZC_BRIDGE_HDR_MAGIC,
+    ZC_BRIDGE_PMAC_P1,
+    ZC_BRIDGE_PMAC_P2,
+    ZC_BRIDGE_SCHEMA_V1,
+    compute_polymac_tag,
+)
 from zclang.driver import main as driver_main
 from zclang.errors import EXIT_AARA, EXIT_OK
 
@@ -569,19 +580,32 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
             assert cert["mode"] == mode
             assert cert["shm_header_bytes"] == 32
 
-            # Verify Rust SHM parity with 32-byte ZcBridgeMsgHdr & FNV-1a
+            # Verify Rust SHM v2 parity with 32-byte ZcBridgeMsgHdr, PolyMAC, Anti-Replay & FFI symbols
             rs_code = out_rs.read_text(encoding="utf-8")
             assert "pub struct ZcBridgeMsgHdr" in rs_code
             assert "const _: [(); 32] = [(); core::mem::size_of::<ZcBridgeMsgHdr>()];" in rs_code
             assert "pub const ZC_BRIDGE_HDR_MAGIC: u32 = 0x5A434252;" in rs_code
             assert "pub const ZC_BRIDGE_FNV1A_OFFSET: u64 = 0xCBF29CE484222325;" in rs_code
+            assert "pub const ZC_BRIDGE_FLAG_POLYMAC_TAG: u16 = 4;" in rs_code
+            assert f"pub const ZC_BRIDGE_PMAC_P1: u32 = {ZC_BRIDGE_PMAC_P1};" in rs_code
+            assert f"pub const ZC_BRIDGE_PMAC_P2: u32 = {ZC_BRIDGE_PMAC_P2};" in rs_code
+            assert f"Replay = {ZC_BRIDGE_ERR_REPLAY}," in rs_code
+            assert f"Auth = {ZC_BRIDGE_ERR_AUTH}," in rs_code
+            assert "pub fn zc_bridge_ct_eq_u64(" in rs_code
+            assert "pub fn zc_bridge_compute_polymac(" in rs_code
+            assert "pub fn zc_bridge_validate_private_frame_auth(" in rs_code
+            assert "fn zc_bridge_ffi_send(" in rs_code
+            assert "fn zc_bridge_ffi_set_auth_key(" in rs_code
             assert "pub struct OrderMsgShmProducer" in rs_code
             assert "pub struct OrderMsgShmConsumer" in rs_code
+            assert "pub fn set_auth_key(&mut self, key1: u64, key2: u64) -> Result<(), ZcBridgeErr>" in rs_code
+            assert "pub fn encode_wire(msg: &OrderMsg) -> [u8; 24]" in rs_code
+            assert "transmute_copy" not in rs_code, "Generated Rust SHM producer must never use UB transmute_copy"
             if mode == "shm-untrusted":
-                assert "zc_bridge_recv_untrusted" in rs_code
-                assert "zc_bridge_validate_private_frame" in rs_code
+                assert "zc_bridge_ffi_recv_untrusted" in rs_code
+                assert "zc_bridge_validate_private_frame_auth" in rs_code
             else:
-                assert "zc_bridge_recv_trusted_copy" in rs_code
+                assert "zc_bridge_ffi_recv_trusted_copy" in rs_code
 
             # Live C11 execution of generated header + generated C shim + csrc/zcvid_bridge_shm.h!
             driver_c = tmp / "run_shm.c"
@@ -614,6 +638,19 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
                 "        assert(rx.qty == tx.qty);\n"
                 "        assert(rx.side == tx.side);\n"
                 "    }\n"
+                "    /* Upgrade channel to keyed PolyMAC authentication via generated shim helper */\n"
+                "    assert(zc_bridge_ordermsg_set_auth_key(&ch, 0xCAFEBABE12345678ULL, 0xDEADBEEF87654321ULL) == ZC_BRIDGE_OK);\n"
+                "    {\n"
+                "        OrderMsg tx = { 9999u, -12345, 77u, 1u };\n"
+                "        OrderMsg rx;\n"
+                "        ZcBridgeMsgHdr hdr;\n"
+                "        memset(&rx, 0, sizeof(rx));\n"
+                "        memset(&hdr, 0, sizeof(hdr));\n"
+                "        assert(zc_bridge_send_ordermsg(&ch, &tx) == ZC_BRIDGE_OK);\n"
+                "        assert(zc_bridge_recv_ordermsg(&ch, &rx, &hdr) == ZC_BRIDGE_OK);\n"
+                "        assert(hdr.flags == ZC_BRIDGE_FLAG_POLYMAC_TAG);\n"
+                "        assert(rx.order_id == 9999u && rx.price_ticks == -12345 && rx.qty == 77u);\n"
+                "    }\n"
                 "    zc_bridge_channel_close(&ch);\n"
                 "    return 0;\n"
                 "}\n",
@@ -625,6 +662,440 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
     print("[PASS] `shm-trusted` & `shm-untrusted` C11 + Rust channels live E2E (-O3 & UBSan)")
 
 
+def test_rust_shim_zero_panic_across_ffi() -> None:
+    """Verify ZERO `assert!`/`panic!` inside generated `extern \"C\"` shims (Option/Result/abort)."""
+    rs_fallible = """\
+#[repr(C)]
+pub struct Cfg {
+    pub limit: u32,
+}
+
+pub fn opt_scan(buf: &[u8], cfg: &Cfg) -> Option<usize> {
+    let _ = (buf, cfg);
+    None
+}
+
+pub fn opt_unit(buf: &mut [u8]) -> Option<()> {
+    let _ = buf;
+    None
+}
+
+pub fn res_i32(src: &[u8], dst: &mut [u8], cfg: &mut Cfg) -> Result<u64, i32> {
+    let _ = (src, dst, cfg);
+    Ok(0)
+}
+
+pub fn res_unit_i64(cfg: &Cfg) -> Result<(), i64> {
+    let _ = cfg;
+    Ok(())
+}
+
+pub fn res_u32(src: &[u8]) -> Result<u64, u32> {
+    let _ = src;
+    Ok(0)
+}
+"""
+    rs_nonfallible = """\
+#[repr(C)]
+pub struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+pub fn sum_slice(src: &[u8], p: &Pair) -> u64 {
+    let _ = (src, p);
+    0
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_bridge_nopanic_") as td:
+        tmp = Path(td)
+        f_rs = tmp / "fallible.rs"
+        f_shim = tmp / "fallible_shim.rs"
+        f_rs.write_text(rs_fallible, encoding="utf-8")
+        rc, _, err = _run_cli(["bridge", str(f_rs), "--emit-rust-shim", str(f_shim)])
+        assert rc == EXIT_OK, f"fallible.rs failed: {err}"
+        code = f_shim.read_text(encoding="utf-8")
+        assert "assert!" not in code, f"Forbidden panic-across-FFI `assert!` in shim:\n{code}"
+        assert "panic!" not in code, f"Forbidden panic-across-FFI `panic!` in shim:\n{code}"
+        assert "_zc_bridge_ffi_abort" not in code, "Fallible-only shim should never need abort trap"
+        assert "if buf_len > 0 && buf_ptr.is_null() { return ZcBridgeOption_usize { has_value: false, value: unsafe { core::mem::zeroed() } }; }" in code
+        assert "if cfg.is_null() { return ZcBridgeOption_usize { has_value: false, value: unsafe { core::mem::zeroed() } }; }" in code
+        assert "if buf_len > 0 && buf_ptr.is_null() { return ZcBridgeOption_unit { has_value: false }; }" in code
+        assert "if src_len > 0 && src_ptr.is_null() { return ZcBridgeResult_u64_i32 { is_ok: false, ok: unsafe { core::mem::zeroed() }, err: -1 }; }" in code
+        assert "if dst_len > 0 && dst_ptr.is_null() { return ZcBridgeResult_u64_i32 { is_ok: false, ok: unsafe { core::mem::zeroed() }, err: -1 }; }" in code
+        assert "if cfg.is_null() { return ZcBridgeResult_unit_i64 { is_ok: false, err: -1 }; }" in code
+        assert "if src_len > 0 && src_ptr.is_null() { return ZcBridgeResult_u64_u32 { is_ok: false, ok: unsafe { core::mem::zeroed() }, err: u32::MAX }; }" in code
+
+        nf_rs = tmp / "nonfallible.rs"
+        nf_shim = tmp / "nonfallible_shim.rs"
+        nf_rs.write_text(rs_nonfallible, encoding="utf-8")
+        rc2, _, err2 = _run_cli(["bridge", str(nf_rs), "--emit-rust-shim", str(nf_shim)])
+        assert rc2 == EXIT_OK, f"nonfallible.rs failed: {err2}"
+        nf_code = nf_shim.read_text(encoding="utf-8")
+        assert "assert!" not in nf_code, f"Forbidden `assert!` in non-fallible shim:\n{nf_code}"
+        assert "panic!" not in nf_code, f"Forbidden `panic!` in non-fallible shim:\n{nf_code}"
+        assert "fn _zc_bridge_ffi_abort() -> !" in nf_code
+        assert "std::process::abort()" in nf_code
+        assert "if src_len > 0 && src_ptr.is_null() { _zc_bridge_ffi_abort(); }" in nf_code
+        assert "if p.is_null() { _zc_bridge_ffi_abort(); }" in nf_code
+
+    print("[PASS] Zero-panic-across-FFI Rust `extern \"C\"` shim (Option/Result/abort)")
+
+
+def test_polymac_bit_exact_python_c11_rust_parity() -> None:
+    """Verify bit-for-bit identical PolyMAC tags across Python, C11 runtime, and generated Rust code."""
+    csrc_dir = REPO_ROOT / "csrc"
+    vectors: list[tuple[int, int, int, int, int, bytes, int, int]] = [
+        # (magic, schema, flags, msg_type, seq, payload, key1, key2)
+        (ZC_BRIDGE_HDR_MAGIC, ZC_BRIDGE_SCHEMA_V1, ZC_BRIDGE_FLAG_POLYMAC_TAG, 42, 7, b"ABCD", 0x0123456789ABCDEF, 0xFEDCBA9876543210),
+        (ZC_BRIDGE_HDR_MAGIC, ZC_BRIDGE_SCHEMA_V1, ZC_BRIDGE_FLAG_POLYMAC_TAG, 0x11223344, 1, b"", 0, 0),
+        (ZC_BRIDGE_HDR_MAGIC, ZC_BRIDGE_SCHEMA_V1, ZC_BRIDGE_FLAG_POLYMAC_TAG, 0xA1B2C3D4, 2, b"\x00", 1, 1),
+        (
+            ZC_BRIDGE_HDR_MAGIC,
+            ZC_BRIDGE_SCHEMA_V1,
+            ZC_BRIDGE_FLAG_POLYMAC_TAG,
+            0xDEADBEEF,
+            42,
+            b"ZC-Bridge-v2-PolyMAC-BabyBear-KoalaBear!",
+            0x0123456789ABCDEF,
+            0xFEDCBA9876543210,
+        ),
+        (
+            ZC_BRIDGE_HDR_MAGIC,
+            ZC_BRIDGE_SCHEMA_V1,
+            ZC_BRIDGE_FLAG_POLYMAC_TAG,
+            0xFFFFFFFF,
+            0xFFFFFFFFFFFFFFFF,
+            bytes(range(256)),
+            0xFFFFFFFFFFFFFFFF,
+            0x8000000000000001,
+        ),
+        (
+            ZC_BRIDGE_HDR_MAGIC,
+            7,
+            ZC_BRIDGE_FLAG_POLYMAC_TAG | ZC_BRIDGE_FLAG_FNV1A_TAG,
+            0x55AA55AA,
+            123456789,
+            b"\xff\x00\xaa\x55\x7f\x80\x01\xfe",
+            ZC_BRIDGE_PMAC_P1 - 1,
+            ZC_BRIDGE_PMAC_P2 - 1,
+        ),
+    ]
+    assert compute_polymac_tag(
+        ZC_BRIDGE_HDR_MAGIC, ZC_BRIDGE_SCHEMA_V1, ZC_BRIDGE_FLAG_POLYMAC_TAG,
+        42, 4, 7, b"ABCD", 0x0123456789ABCDEF, 0xFEDCBA9876543210,
+    ) == 0x281777F12ACFE74E
+
+    with tempfile.TemporaryDirectory(prefix="zc_bridge_pmac_") as td:
+        tmp = Path(td)
+        # Verify emitted Rust formula has exact constants & exact arithmetic
+        zc_file = tmp / "pmac.zc"
+        out_rs = tmp / "pmac_shm.rs"
+        zc_file.write_text("pub extern struct Ping { seq: u64 }\n", encoding="utf-8")
+        rc, _, err = _run_cli(["bridge", str(zc_file), "--mode", "shm-untrusted", "--emit-rust", str(out_rs)])
+        assert rc == EXIT_OK, f"bridge pmac.zc failed: {err}"
+        rs_code = out_rs.read_text(encoding="utf-8")
+        assert "pub const ZC_BRIDGE_PMAC_P1: u32 = 2013265921;" in rs_code
+        assert "pub const ZC_BRIDGE_PMAC_P2: u32 = 2130706433;" in rs_code
+        assert "pub const ZC_BRIDGE_PMAC_MIX1: u64 = 0x9E3779B97F4A7C15;" in rs_code
+        assert "pub const ZC_BRIDGE_PMAC_MIX2: u64 = 0xBF58476D1CE4E5B9;" in rs_code
+        assert "let k1 = ((raw_key1 % (p1 - 2u64)) + 2u64) as u32;" in rs_code
+        assert "let k2 = ((raw_key2 % (p2 - 2u64)) + 2u64) as u32;" in rs_code
+        assert "let mut h1 = (((raw_key1 ^ ZC_BRIDGE_PMAC_MIX1) % (p1 - 1u64)) + 1u64) as u32;" in rs_code
+        assert "let mut h2 = (((raw_key2 ^ ZC_BRIDGE_PMAC_MIX2) % (p2 - 1u64)) + 1u64) as u32;" in rs_code
+        assert "h1 = (((h1 as u64) * (k1 as u64) + (b as u64) + 1u64) % p1) as u32;" in rs_code
+        assert "h2 = (((h2 as u64) * (k2 as u64) + (b as u64) + 1u64) % p2) as u32;" in rs_code
+        assert "((h1 as u64) << 31) | (h2 as u64)" in rs_code
+
+        # Compile C11 test verifying Python == C11 runtime == exact Rust expression mirror for all vectors!
+        c_lines = [
+            '#include "zcvid_bridge_shm.h"',
+            "#include <assert.h>",
+            "#include <stdint.h>",
+            "#include <string.h>",
+            "",
+            "int main(void) {",
+        ]
+        for idx, (magic, schema, flags, mtype, seq, payload, k1, k2) in enumerate(vectors):
+            py_tag = compute_polymac_tag(magic, schema, flags, mtype, len(payload), seq, payload, k1, k2)
+            assert (py_tag >> 62) == 0, "PolyMAC tag must fit in 62 bits"
+            c_lines.append("    {")
+            c_lines.append(
+                f"        ZcBridgeMsgHdr h = {{ 0x{magic:08X}u, {schema}u, {flags}u, 0x{mtype:08X}u, {len(payload)}u, {seq}ULL, 0ULL }};"
+            )
+            if payload:
+                arr_vals = ", ".join(f"{b}u" for b in payload)
+                c_lines.append(f"        const uint8_t p[{len(payload)}] = {{ {arr_vals} }};")
+                p_arg = "p"
+            else:
+                p_arg = "NULL"
+            c_lines.append(
+                f"        uint64_t c_tag = zc_bridge_compute_polymac(&h, {p_arg}, {len(payload)}u, {k1}ULL, {k2}ULL);"
+            )
+            c_lines.append(f"        assert(c_tag == {py_tag}ULL);")
+            c_lines.append(f"        assert(zc_bridge_ct_eq_u64(c_tag, {py_tag}ULL));")
+            c_lines.append(f"        assert(!zc_bridge_ct_eq_u64(c_tag, {py_tag ^ 1}ULL));")
+            if payload:
+                # Single-bit tamper must strictly alter the PolyMAC tag!
+                c_lines.append(f"        uint8_t bad[{len(payload)}];")
+                c_lines.append(f"        memcpy(bad, p, {len(payload)}u);")
+                c_lines.append("        bad[0] ^= 1u;")
+                c_lines.append(
+                    f"        uint64_t bad_tag = zc_bridge_compute_polymac(&h, bad, {len(payload)}u, {k1}ULL, {k2}ULL);"
+                )
+                c_lines.append("        assert(bad_tag != c_tag);")
+            c_lines.append("    }")
+            # Sanity check idx used
+            assert idx >= 0
+        c_lines.extend(["    return 0;", "}", ""])
+        vec_c = tmp / "check_polymac_vectors.c"
+        vec_c.write_text("\n".join(c_lines), encoding="utf-8")
+        _compile_and_run_c([vec_c], [csrc_dir], tmp / "pmac_o3", ubsan=False)
+        _compile_and_run_c([vec_c], [csrc_dir], tmp / "pmac_ub", ubsan=True)
+
+    print("[PASS] PolyMAC bit-for-bit parity (Python == C11 runtime == Rust formula, 6 vectors)")
+
+
+def test_c_shim_exports_real_ffi_link_symbols() -> None:
+    """Compile generated `--emit-c-shim` and verify real exported `zc_bridge_ffi_*` object symbols + live link!"""
+    csrc_dir = REPO_ROOT / "csrc"
+    zc_src = """\
+pub extern struct Telemetry {
+    ts: u64,
+    val: i64,
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_bridge_link_") as td:
+        tmp = Path(td)
+        zc_file = tmp / "telem.zc"
+        out_h = tmp / "telem_shm.h"
+        out_c = tmp / "telem_shm.c"
+        zc_file.write_text(zc_src, encoding="utf-8")
+
+        rc, _, err = _run_cli([
+            "bridge", str(zc_file),
+            "--mode", "shm-untrusted",
+            "--emit-header", str(out_h),
+            "--emit-c-shim", str(out_c),
+        ])
+        assert rc == EXIT_OK, f"bridge telem.zc failed: {err}"
+        c_code = out_c.read_text(encoding="utf-8")
+        assert "#  define ZC_BRIDGE_IMPLEMENTATION" in c_code
+
+        # Compile generated C shim into an object file (strict -Wvla -Wshadow included!)
+        cc = _require_cc()
+        shim_obj = tmp / "telem_shm.o"
+        comp = subprocess.run(
+            [
+                cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wvla", "-Wshadow",
+                "-I", str(tmp), "-I", str(csrc_dir),
+                "-c", str(out_c), "-o", str(shim_obj),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert comp.returncode == 0, f"Compiling C shim .o failed:\n{comp.stderr}"
+
+        # Verify via `nm` that all 4 `zc_bridge_ffi_*` symbols are REAL defined exported text symbols!
+        nm_bin = shutil.which("nm")
+        if nm_bin:
+            nm_out = subprocess.run([nm_bin, "-g", "--defined-only", str(shim_obj)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            assert nm_out.returncode == 0, f"nm failed: {nm_out.stderr}"
+            for sym in (
+                "zc_bridge_ffi_send",
+                "zc_bridge_ffi_recv_trusted_copy",
+                "zc_bridge_ffi_recv_untrusted",
+                "zc_bridge_ffi_set_auth_key",
+            ):
+                assert sym in nm_out.stdout, f"Missing exported C-ABI symbol `{sym}` in {shim_obj}:\n{nm_out.stdout}"
+
+        # Link a separate caller TU that ONLY calls the `extern` `zc_bridge_ffi_*` symbols (just like Rust!)
+        caller_c = tmp / "rust_like_caller.c"
+        caller_c.write_text(
+            '#include "telem_shm.h"\n'
+            "#include <assert.h>\n"
+            "#include <string.h>\n"
+            "\n"
+            "int main(void) {\n"
+            "    ZcBridgeChannel ch;\n"
+            "    memset(&ch, 0, sizeof(ch));\n"
+            "    assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 8u, 64u, ZC_BRIDGE_SCHEMA_V1) == ZC_BRIDGE_OK);\n"
+            "    assert(zc_bridge_ffi_set_auth_key(&ch, 0x1111222233334444ULL, 0x5555666677778888ULL) == ZC_BRIDGE_OK);\n"
+            "    const uint8_t payload[16] = { 1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16 };\n"
+            "    assert(zc_bridge_ffi_send(&ch, ZC_MSG_TYPE_TELEMETRY, ZC_BRIDGE_FLAG_POLYMAC_TAG, payload, 16u) == ZC_BRIDGE_OK);\n"
+            "    uint8_t priv[16];\n"
+            "    ZcBridgeMsgHdr hdr;\n"
+            "    memset(priv, 0, sizeof(priv));\n"
+            "    memset(&hdr, 0, sizeof(hdr));\n"
+            "    assert(zc_bridge_ffi_recv_untrusted(&ch, priv, 16u, &hdr) == ZC_BRIDGE_OK);\n"
+            "    assert(hdr.flags == ZC_BRIDGE_FLAG_POLYMAC_TAG);\n"
+            "    assert(hdr.seq == 1u);\n"
+            "    assert(memcmp(priv, payload, 16u) == 0);\n"
+            "    /* Verify wrong-key PolyMAC forgery rejection via zc_bridge_ffi_set_auth_key + zc_bridge_ffi_recv_untrusted */\n"
+            "    assert(zc_bridge_ffi_send(&ch, ZC_MSG_TYPE_TELEMETRY, ZC_BRIDGE_FLAG_POLYMAC_TAG, payload, 16u) == ZC_BRIDGE_OK);\n"
+            "    assert(zc_bridge_ffi_set_auth_key(&ch, 0x1111222233334445ULL, 0x5555666677778888ULL) == ZC_BRIDGE_OK);\n"
+            "    assert(zc_bridge_ffi_recv_untrusted(&ch, priv, 16u, &hdr) == ZC_BRIDGE_ERR_AUTH);\n"
+            "    assert(zc_bridge_ffi_set_auth_key(&ch, 0x1111222233334444ULL, 0x5555666677778888ULL) == ZC_BRIDGE_OK);\n"
+            "    /* Verify replay attack rejection (stale seq <= last_accepted_seq) */\n"
+            "    ch.last_accepted_seq = 10u;\n"
+            "    assert(zc_bridge_ffi_send(&ch, ZC_MSG_TYPE_TELEMETRY, ZC_BRIDGE_FLAG_POLYMAC_TAG, payload, 16u) == ZC_BRIDGE_OK);\n"
+            "    assert(zc_bridge_ffi_recv_untrusted(&ch, priv, 16u, &hdr) == ZC_BRIDGE_ERR_REPLAY);\n"
+            "    zc_bridge_channel_close(&ch);\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _compile_and_run_c([out_c, caller_c], [tmp, csrc_dir], tmp / "ffi_link_o3", ubsan=False)
+        _compile_and_run_c([out_c, caller_c], [tmp, csrc_dir], tmp / "ffi_link_ub", ubsan=True)
+
+    print("[PASS] C shim exports real non-inline `zc_bridge_ffi_*` link symbols (`nm` + live link)")
+
+
+def test_padding_safe_deterministic_serialization() -> None:
+    """Verify padding-safe deterministic wire bytes & PolyMAC tags on `#[repr(C)]` struct with padding."""
+    csrc_dir = REPO_ROOT / "csrc"
+    zc_src = """\
+pub extern struct InnerPad {
+    kind: u8,
+    id: u32,
+}
+
+pub extern struct PaddedEvent {
+    tag: u8,
+    val: u64,
+    inner: InnerPad,
+    flag: u8,
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_bridge_pad_") as td:
+        tmp = Path(td)
+        zc_file = tmp / "padded.zc"
+        out_h = tmp / "padded_shm.h"
+        out_c = tmp / "padded_shm.c"
+        out_rs = tmp / "padded_shm.rs"
+        zc_file.write_text(zc_src, encoding="utf-8")
+
+        rc, _, err = _run_cli([
+            "bridge", str(zc_file),
+            "--mode", "shm-untrusted",
+            "--emit-header", str(out_h),
+            "--emit-c-shim", str(out_c),
+            "--emit-rust", str(out_rs),
+        ])
+        assert rc == EXIT_OK, f"bridge padded.zc failed: {err}"
+
+        # PaddedEvent layout: tag@0 (1B), pad 1..8, val@8 (8B), inner.kind@16 (1B), pad 17..20,
+        # inner.id@20 (4B), flag@24 (1B), trailing pad 25..32 -> total 32 bytes!
+        rs_code = out_rs.read_text(encoding="utf-8")
+        assert "transmute_copy" not in rs_code
+        assert "pub fn encode_wire(msg: &PaddedEvent) -> [u8; 32]" in rs_code
+        assert "let mut bytes = [0u8; 32];" in rs_code
+        assert "bytes[0usize..1usize].copy_from_slice(&msg.tag.to_ne_bytes());" in rs_code
+        assert "bytes[8usize..16usize].copy_from_slice(&msg.val.to_ne_bytes());" in rs_code
+        assert "bytes[16usize..17usize].copy_from_slice(&msg.inner.kind.to_ne_bytes());" in rs_code
+        assert "bytes[20usize..24usize].copy_from_slice(&msg.inner.id.to_ne_bytes());" in rs_code
+        assert "bytes[24usize..25usize].copy_from_slice(&msg.flag.to_ne_bytes());" in rs_code
+
+        # C shim must zero `wire_buf` and copy fields at exact `offsetof(...)` (including nested InnerPad)!
+        c_code = out_c.read_text(encoding="utf-8")
+        assert "memset(wire_buf, 0, sizeof(wire_buf));" in c_code
+        assert "offsetof(PaddedEvent, tag)" in c_code
+        assert "offsetof(PaddedEvent, val)" in c_code
+        assert "offsetof(PaddedEvent, inner) + offsetof(InnerPad, kind)" in c_code
+        assert "offsetof(PaddedEvent, inner) + offsetof(InnerPad, id)" in c_code
+        assert "offsetof(PaddedEvent, flag)" in c_code
+
+        # Compute exact expected wire bytes + PolyMAC tag in Python (with deterministic 0x00 padding)
+        expected_wire = (
+            (0x42).to_bytes(1, "little")
+            + (b"\x00" * 7)
+            + (0x1122334455667788).to_bytes(8, "little")
+            + (0x07).to_bytes(1, "little")
+            + (b"\x00" * 3)
+            + (0xAABBCCDD).to_bytes(4, "little")
+            + (0x99).to_bytes(1, "little")
+            + (b"\x00" * 7)
+        )
+        assert len(expected_wire) == 32
+        k1 = 0x123456789ABCDEF0
+        k2 = 0x0FEDCBA987654321
+        # Extract exact ZC_MSG_TYPE_PADDEDEVENT from generated header
+        hdr_text = out_h.read_text(encoding="utf-8")
+        mtype_line = next(ln for ln in hdr_text.splitlines() if "ZC_MSG_TYPE_PADDEDEVENT" in ln)
+        mtype_val = int(mtype_line.split()[-1].rstrip("u"), 16)
+        py_expected_tag = compute_polymac_tag(
+            ZC_BRIDGE_HDR_MAGIC,
+            ZC_BRIDGE_SCHEMA_V1,
+            ZC_BRIDGE_FLAG_POLYMAC_TAG,
+            mtype_val,
+            32,
+            1,
+            expected_wire,
+            k1,
+            k2,
+        )
+        exp_c_arr = ", ".join(f"{b}u" for b in expected_wire)
+
+        # Live C11 test: two stack structs filled with opposite garbage (0xAA vs 0x55) produce
+        # BIT-IDENTICAL wire bytes matching Python's deterministic 0x00-padded wire layout & PolyMAC tag!
+        pad_driver = tmp / "test_padded.c"
+        pad_driver.write_text(
+            '#include "padded_shm.h"\n'
+            "#include <assert.h>\n"
+            "#include <string.h>\n"
+            "\n"
+            "int main(void) {\n"
+            "    PaddedEvent a;\n"
+            "    PaddedEvent b;\n"
+            "    memset(&a, 0xAA, sizeof(a));\n"
+            "    memset(&b, 0x55, sizeof(b));\n"
+            "    a.tag = 0x42u; a.val = 0x1122334455667788ULL; a.inner.kind = 0x07u; a.inner.id = 0xAABBCCDDu; a.flag = 0x99u;\n"
+            "    b.tag = 0x42u; b.val = 0x1122334455667788ULL; b.inner.kind = 0x07u; b.inner.id = 0xAABBCCDDu; b.flag = 0x99u;\n"
+            "    /* Raw stack memory differs in internal & trailing padding bytes! */\n"
+            "    assert(memcmp(&a, &b, sizeof(a)) != 0);\n"
+            "\n"
+            "    ZcBridgeChannel ch_a, ch_b;\n"
+            "    memset(&ch_a, 0, sizeof(ch_a));\n"
+            "    memset(&ch_b, 0, sizeof(ch_b));\n"
+            "    assert(zc_bridge_channel_open(&ch_a, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 8u, 64u, ZC_BRIDGE_SCHEMA_V1) == ZC_BRIDGE_OK);\n"
+            "    assert(zc_bridge_channel_open(&ch_b, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 8u, 64u, ZC_BRIDGE_SCHEMA_V1) == ZC_BRIDGE_OK);\n"
+            f"    assert(zc_bridge_paddedevent_set_auth_key(&ch_a, {k1}ULL, {k2}ULL) == ZC_BRIDGE_OK);\n"
+            f"    assert(zc_bridge_paddedevent_set_auth_key(&ch_b, {k1}ULL, {k2}ULL) == ZC_BRIDGE_OK);\n"
+            "\n"
+            "    assert(zc_bridge_send_paddedevent(&ch_a, &a) == ZC_BRIDGE_OK);\n"
+            "    assert(zc_bridge_send_paddedevent(&ch_b, &b) == ZC_BRIDGE_OK);\n"
+            "\n"
+            "    uint8_t raw_a[32];\n"
+            "    uint8_t raw_b[32];\n"
+            f"    const uint8_t expected_wire[32] = {{ {exp_c_arr} }};\n"
+            "    ZcBridgeMsgHdr hdr_a, hdr_b;\n"
+            "    memset(raw_a, 0xCC, sizeof(raw_a));\n"
+            "    memset(raw_b, 0xDD, sizeof(raw_b));\n"
+            "    memset(&hdr_a, 0, sizeof(hdr_a));\n"
+            "    memset(&hdr_b, 0, sizeof(hdr_b));\n"
+            "    assert(zc_bridge_recv_untrusted(&ch_a, raw_a, 32u, &hdr_a) == ZC_BRIDGE_OK);\n"
+            "    assert(zc_bridge_recv_untrusted(&ch_b, raw_b, 32u, &hdr_b) == ZC_BRIDGE_OK);\n"
+            "\n"
+            "    /* Wire bytes and PolyMAC tags MUST be bit-for-bit identical, with zeroed padding! */\n"
+            "    assert(memcmp(raw_a, raw_b, 32u) == 0);\n"
+            "    assert(memcmp(raw_a, expected_wire, 32u) == 0);\n"
+            "    assert(hdr_a.flags == ZC_BRIDGE_FLAG_POLYMAC_TAG);\n"
+            "    assert(hdr_a.payload_tag == hdr_b.payload_tag);\n"
+            f"    assert(hdr_a.payload_tag == {py_expected_tag}ULL);\n"
+            "\n"
+            "    zc_bridge_channel_close(&ch_a);\n"
+            "    zc_bridge_channel_close(&ch_b);\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _compile_and_run_c([out_c, pad_driver], [tmp, csrc_dir], tmp / "pad_o3", ubsan=False)
+        _compile_and_run_c([out_c, pad_driver], [tmp, csrc_dir], tmp / "pad_ub", ubsan=True)
+
+    print("[PASS] Padding-safe deterministic serialization (nested padding, zero UB, identical PolyMAC tags)")
+
+
 def main() -> int:
     test_zero_float_ast_audit()
     test_explain_e5501_to_e5503()
@@ -632,7 +1103,11 @@ def main() -> int:
     test_c_header_to_safe_rust_and_e5502_e5503()
     test_rust_to_c_header_and_shim_and_e5501()
     test_shm_trusted_and_untrusted_e2e_c11_and_rust()
-    print("\nALL `zc bridge` E2E TESTS PASSED (6/6)!")
+    test_rust_shim_zero_panic_across_ffi()
+    test_polymac_bit_exact_python_c11_rust_parity()
+    test_c_shim_exports_real_ffi_link_symbols()
+    test_padding_safe_deterministic_serialization()
+    print("\nALL `zc bridge` E2E TESTS PASSED (10/10)!")
     return 0
 
 

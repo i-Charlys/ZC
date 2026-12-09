@@ -120,6 +120,12 @@ def suite_1_lean4_anti_toctou() -> dict[str, set[str]]:
         "ZcvidBridgeAntiToctou.frame_encode_validate_roundtrip",
         "ZcvidBridgeAntiToctou.tampered_frame_rejected",
         "ZcvidBridgeAntiToctou.concrete_payload_bitflip_rejected",
+        "ZcvidBridgeAntiToctou.fused_read_once_tag_equiv_two_pass",
+        "ZcvidBridgeAntiToctou.polymac_keyed_byte_tamper_changes_tag",
+        "ZcvidBridgeAntiToctou.anti_replay_strict_monotonic_rejects_old",
+        "ZcvidBridgeAntiToctou.ct_eq_u64_iff_eq",
+        "ZcvidBridgeAntiToctou.batch_ring_indices_no_oob",
+        "ZcvidBridgeAntiToctou.duplex_channels_disjoint_isolation",
     ]
 
     axiom_re = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$")
@@ -215,8 +221,40 @@ def suite_2_static_audits() -> None:
     )
 
 
+def py_reference_polymac(
+    magic: int,
+    schema_version: int,
+    flags: int,
+    msg_type: int,
+    payload: bytes,
+    seq: int,
+    raw_key1: int,
+    raw_key2: int,
+) -> int:
+    """Exact pure-integer Python reference for Bridge v2 Dual-RNS PolyMAC (zero float)."""
+    p1 = 2013265921
+    p2 = 2130706433
+    k1 = (raw_key1 % (p1 - 2)) + 2
+    k2 = (raw_key2 % (p2 - 2)) + 2
+    h1 = ((raw_key1 ^ 0x9E3779B97F4A7C15) % (p1 - 1)) + 1
+    h2 = ((raw_key2 ^ 0xBF58476D1CE4E5B9) % (p2 - 1)) + 1
+
+    prefix = (
+        magic.to_bytes(4, "little")
+        + schema_version.to_bytes(2, "little")
+        + flags.to_bytes(2, "little")
+        + msg_type.to_bytes(4, "little")
+        + len(payload).to_bytes(4, "little")
+        + seq.to_bytes(8, "little")
+    )
+    for b in prefix + payload:
+        h1 = (h1 * k1 + b + 1) % p1
+        h2 = (h2 * k2 + b + 1) % p2
+    return (h1 << 31) | h2
+
+
 # ============================================================================
-# Suite 3: Strict C11 (-O3, UBSan+ASan, Fallbacks) & 4-Way Benchmark
+# Suite 3: Strict C11 (-O3, UBSan+ASan, Fallbacks, FFI Link) & v2 Benchmark
 # ============================================================================
 
 def suite_3_c11_matrix_and_benchmark() -> list[str]:
@@ -230,12 +268,28 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
     with tempfile.TemporaryDirectory(prefix="zc_bridge_rt_") as tmpdir:
         tmp = Path(tmpdir)
 
-        # 3a. Strict ISO C11 -O3 -Wall -Wextra -Werror -Wpedantic -Wcast-qual -Wshadow -UNDEBUG
+        # 3a. Empty-TU header hygiene check (default & -DZC_BRIDGE_IMPLEMENTATION)
+        empty_tu = tmp / "empty_tu.c"
+        empty_tu.write_text('#include "zcvid_bridge_shm.h"\n', encoding="utf-8")
+        for extra_defs, tag in (([], "empty-tu-default"), (["-DZC_BRIDGE_IMPLEMENTATION"], "empty-tu-impl")):
+            run_checked(
+                [
+                    cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+                    "-Wpedantic", "-Wvla", "-Wshadow", "-Wcast-qual",
+                    "-Wstrict-prototypes", "-Wmissing-prototypes",
+                    f"-I{CSRC_DIR}", *extra_defs, "-c", str(empty_tu),
+                    "-o", str(tmp / f"{tag}.o"),
+                ],
+                f"compile:{tag}",
+                require_empty_stderr=True,
+            )
+
+        # 3b. Strict ISO C11 -O3 -Wall -Wextra -Werror -Wpedantic -Wcast-qual -Wshadow -Wvla -UNDEBUG
         bin_o3 = str(tmp / "test_bridge_o3")
         run_checked(
             [
                 cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
-                "-Wpedantic", "-Wcast-qual", "-Wshadow", "-UNDEBUG",
+                "-Wpedantic", "-Wcast-qual", "-Wshadow", "-Wvla", "-UNDEBUG",
                 *pthread_flags, src, "-o", bin_o3,
             ],
             "compile:c11-o3",
@@ -246,12 +300,92 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
         assert "corrupted_accepted=0" in out_o3
         assert "Hardware MMU PROT_READ enforcement" in out_o3 or is_win
         assert "Sealed memfd 64 KiB zero-copy" in out_o3 or sys.platform != "linux"
+        assert "Keyed PolyMAC forgery reject" in out_o3
+        assert "Strict Anti-Replay" in out_o3
+        assert "Fused single-pass parity" in out_o3
+        assert "Batched SPSC send" in out_o3
+        assert "Full-Duplex RPC" in out_o3
+
+        # Verify bit-for-bit Python-vs-C11 PolyMAC parity on Test 8's vector
+        expected_vec_mac = py_reference_polymac(
+            magic=0x5A434252,
+            schema_version=1,
+            flags=4,
+            msg_type=42,
+            payload=bytes([0x41, 0x42, 0x43, 0x44]),
+            seq=7,
+            raw_key1=0x0123456789ABCDEF,
+            raw_key2=0xFEDCBA9876543210,
+        )
+        expected_hex = f"vec_mac=0x{expected_vec_mac:016x}"
+        assert expected_hex in out_o3, (
+            f"Python-vs-C11 PolyMAC mismatch! Expected {expected_hex} in:\n{out_o3}"
+        )
 
         for line in out_o3.splitlines():
-            if "ns/op" in line or "Live TOCTOU attack" in line or "dynamic page_size=" in line:
+            if "ns/op" in line or "Live TOCTOU attack" in line or "dynamic page_size=" in line or "vec_mac=" in line:
                 bench_lines.append(line.strip())
 
-        # 3b. UBSan + ASan (live 50,000-iter hostile TOCTOU attack under sanitizers)
+        # 3c. Separate-TU non-inline C-ABI link check (#define ZC_BRIDGE_IMPLEMENTATION)
+        impl_c = tmp / "bridge_ffi_impl.c"
+        caller_c = tmp / "bridge_ffi_caller.c"
+        impl_c.write_text(
+            '#define ZC_BRIDGE_IMPLEMENTATION\n'
+            '#include "zcvid_bridge_shm.h"\n',
+            encoding="utf-8",
+        )
+        caller_c.write_text(
+            '#include "zcvid_bridge_shm.h"\n'
+            '#include <assert.h>\n'
+            '#include <string.h>\n'
+            'int main(void) {\n'
+            '    ZcBridgeChannel ch_t;\n'
+            '    assert(zc_bridge_channel_open(&ch_t, ZC_BRIDGE_MODE_SHM_TRUSTED, 8u, 64u, 1u) == ZC_BRIDGE_OK);\n'
+            '    uint8_t tx[4] = { 1u, 2u, 3u, 4u };\n'
+            '    uint8_t rx[4] = { 0u, 0u, 0u, 0u };\n'
+            '    ZcBridgeMsgHdr hdr;\n'
+            '    assert(zc_bridge_ffi_send(&ch_t, 5u, ZC_BRIDGE_FLAG_NONE, tx, 4u) == ZC_BRIDGE_OK);\n'
+            '    assert(zc_bridge_ffi_recv_trusted_copy(&ch_t, rx, 4u, &hdr) == ZC_BRIDGE_OK);\n'
+            '    assert(memcmp(tx, rx, 4u) == 0);\n'
+            '    zc_bridge_channel_close(&ch_t);\n'
+            '    ZcBridgeChannel ch_u;\n'
+            '    assert(zc_bridge_channel_open(&ch_u, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 8u, 64u, 1u) == ZC_BRIDGE_OK);\n'
+            '    assert(zc_bridge_ffi_set_auth_key(&ch_u, 0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL) == ZC_BRIDGE_OK);\n'
+            '    assert(zc_bridge_ffi_send(&ch_u, 9u, ZC_BRIDGE_FLAG_NONE, tx, 4u) == ZC_BRIDGE_OK);\n'
+            '    memset(rx, 0, sizeof(rx));\n'
+            '    assert(zc_bridge_ffi_recv_untrusted(&ch_u, rx, 4u, &hdr) == ZC_BRIDGE_OK);\n'
+            '    assert((hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u);\n'
+            '    assert(memcmp(tx, rx, 4u) == 0);\n'
+            '    zc_bridge_channel_close(&ch_u);\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        impl_o = str(tmp / "bridge_ffi_impl.o")
+        caller_o = str(tmp / "bridge_ffi_caller.o")
+        ffi_bin = str(tmp / "test_bridge_ffi_link")
+        run_checked(
+            [
+                cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+                "-Wpedantic", "-Wvla", "-Wshadow", "-UNDEBUG",
+                f"-I{CSRC_DIR}", "-c", str(impl_c), "-o", impl_o,
+            ],
+            "compile:ffi-impl",
+            require_empty_stderr=True,
+        )
+        run_checked(
+            [
+                cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+                "-Wpedantic", "-Wvla", "-Wshadow", "-UNDEBUG",
+                f"-I{CSRC_DIR}", "-c", str(caller_c), "-o", caller_o,
+            ],
+            "compile:ffi-caller",
+            require_empty_stderr=True,
+        )
+        run_checked([cc, *pthread_flags, impl_o, caller_o, "-o", ffi_bin], "link:ffi-symbols")
+        run_checked([ffi_bin], "run:ffi-symbols")
+
+        # 3d. UBSan + ASan (live 50,000-iter hostile TOCTOU attack under sanitizers)
         if not is_win:
             bin_san = str(tmp / "test_bridge_ubasan")
             run_checked(
@@ -268,7 +402,7 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
             assert "ALL BRIDGE SHM RUNTIME TESTS PASSED" in out_san
             assert "corrupted_accepted=0" in out_san
 
-        # 3c. Non-<stdatomic.h> fallback (-DZC_BRIDGE_FORCE_NO_ATOMICS)
+        # 3e. Non-<stdatomic.h> fallback (-DZC_BRIDGE_FORCE_NO_ATOMICS)
         bin_noatom = str(tmp / "test_bridge_noatom")
         run_checked(
             [
@@ -282,7 +416,7 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
         out_noatom = run_checked([bin_noatom], "run:no-stdatomic-fallback")
         assert "ALL BRIDGE SHM RUNTIME TESTS PASSED" in out_noatom
 
-        # 3d. Non-memfd fallback (-DZC_BRIDGE_DISABLE_MEMFD)
+        # 3f. Non-memfd fallback (-DZC_BRIDGE_DISABLE_MEMFD)
         bin_nomemfd = str(tmp / "test_bridge_nomemfd")
         run_checked(
             [
@@ -297,7 +431,7 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
         assert "ALL BRIDGE SHM RUNTIME TESTS PASSED" in out_nomemfd
         assert "clean -ENOSYS degradation verified" in out_nomemfd
 
-        # 3e. Optional Clang build if clang is present
+        # 3g. Optional Clang build if clang is present
         clang = shutil.which("clang")
         if clang and clang != cc:
             bin_clang = str(tmp / "test_bridge_clang")
@@ -312,7 +446,7 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
             out_clang = run_checked([bin_clang], "run:clang-o3")
             assert "ALL BRIDGE SHM RUNTIME TESTS PASSED" in out_clang
 
-    print("[PASS] Suite 3 (C11 Matrix): -O3, UBSan+ASan, NO_ATOMICS fallback, DISABLE_MEMFD fallback ALL PASSED")
+    print("[PASS] Suite 3 (C11 Matrix + FFI Link + Python PolyMAC Parity): ALL PASSED")
     for bl in bench_lines:
         print(f"       {bl}")
     return bench_lines
@@ -379,6 +513,31 @@ fn run_bridge_e2e() -> i32 ! i32 {
         return Ok(13i32)
     }
     bridge_close(ch_u)
+
+    // 3. SHM_UNTRUSTED + Keyed Dual-RNS PolyMAC + Full-Duplex RPC roundtrip
+    dup := zeroed[ZcBridgeDuplex]()
+    _ := bridge_duplex_init(dup, BRIDGE_MODE_SHM_UNTRUSTED, 8u32, 64u32, BRIDGE_SCHEMA_V1) ?
+    _ := bridge_duplex_set_auth_key(dup, 0x0123456789ABCDEFu64, 0xFEDCBA9876543210u64) ?
+    req := [0x51u8, 0x52u8, 0x53u8, 0x54u8]
+    req_seq := 0u64
+    _ := bridge_duplex_send_req(dup, 100u32, BRIDGE_FLAG_NONE, req, req_seq) ?
+    rx_req := [0u8; 4]
+    hdr_req := zeroed[ZcBridgeMsgHdr]()
+    _ := bridge_duplex_recv_req(dup, rx_req, hdr_req) ?
+    if hdr_req.seq != req_seq or rx_req[0] != 0x51u8 or rx_req[3] != 0x54u8 {
+        bridge_duplex_close(dup)
+        return Ok(14i32)
+    }
+    resp := [0x61u8, 0x62u8, 0x63u8, 0x64u8]
+    _ := bridge_duplex_send_resp(dup, hdr_req.seq, 200u32, BRIDGE_FLAG_NONE, resp) ?
+    rx_resp := [0u8; 4]
+    hdr_resp := zeroed[ZcBridgeMsgHdr]()
+    _ := bridge_duplex_recv_resp(dup, req_seq, rx_resp, hdr_resp) ?
+    if hdr_resp.seq != req_seq or rx_resp[0] != 0x61u8 or rx_resp[3] != 0x64u8 {
+        bridge_duplex_close(dup)
+        return Ok(15i32)
+    }
+    bridge_duplex_close(dup)
     Ok(0i32)
 }
 
