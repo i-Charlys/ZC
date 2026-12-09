@@ -1,0 +1,1345 @@
+// std/sort.zc — Pure-ZC Zero-Malloc Pattern-Defeating Quicksort (PDQSort / ipnsort)
+//
+// Canonical zero-mut pure-ZC implementation (0 malloc, 0 cimport, AARA-clean):
+//   - `sort_i64(a: i64[])` and `sort_u64(a: u64[])`
+//   - Non-recursive branchless sorting networks (`sort3`/`sort4`/`sort8` +
+//     branchless bidirectional merge) for subarrays <= 16 elements (0 BCE)
+//   - Median-of-3 / Ninther-9 / Pseudomedian-of-27 pivot selection
+//   - Branchless 8x-Unrolled Cyclic Lomuto Partitioning (ipnsort-style, 0 BCE)
+//   - Already-sorted (`partial_insertion_sort`) & equal-elements O(n) fast paths
+//   - Deterministic pattern-defeating shuffle + O(n log n) Heapsort fallback
+//   - Iterative explicit 64-entry stack (smaller-first => O(log n) stack depth)
+
+const SORT_SMALL_CUTOFF: i64 := 16
+const SORT_NINTHER_THRESHOLD: i64 := 128
+const SORT_MED27_THRESHOLD: i64 := 1024
+const SORT_PARTIAL_INSERTION_LIMIT: i64 := 8
+
+fn floor_log2(n: i64) -> i64 {
+    x := n
+    lg := 0
+    for _b in 0..63 {
+        x = x >> 1
+        if x <= 0 {
+            stop
+        }
+        lg += 1
+    }
+    lg
+}
+
+// =========================================================================
+// Signed 64-bit (`i64`) PDQSort
+// =========================================================================
+
+fn sort_le4_i64(s: i64[]) {
+    n := s.len
+    if n <= 1 {
+        return
+    }
+    if n == 2 {
+        a0 := s[0]
+        a1 := s[1]
+        lt := a0 < a1
+        s[0] = lt ? a0 : a1
+        s[1] = lt ? a1 : a0
+        return
+    }
+    if n == 3 {
+        a0 := s[0]
+        a1 := s[1]
+        a2 := s[2]
+        t := a0 < a1 ? a0 : a1
+        a1 = a0 < a1 ? a1 : a0
+        a0 = t
+        t = a1 < a2 ? a1 : a2
+        a2 = a1 < a2 ? a2 : a1
+        a1 = t
+        t = a0 < a1 ? a0 : a1
+        a1 = a0 < a1 ? a1 : a0
+        a0 = t
+        s[0] = a0
+        s[1] = a1
+        s[2] = a2
+        return
+    }
+    a0 := s[0]
+    a1 := s[1]
+    a2 := s[2]
+    a3 := s[3]
+    t := a0 < a1 ? a0 : a1
+    a1 = a0 < a1 ? a1 : a0
+    a0 = t
+    t = a2 < a3 ? a2 : a3
+    a3 = a2 < a3 ? a3 : a2
+    a2 = t
+    t = a0 < a2 ? a0 : a2
+    a2 = a0 < a2 ? a2 : a0
+    a0 = t
+    t = a1 < a3 ? a1 : a3
+    a3 = a1 < a3 ? a3 : a1
+    a1 = t
+    t = a1 < a2 ? a1 : a2
+    a2 = a1 < a2 ? a2 : a1
+    a1 = t
+    s[0] = a0
+    s[1] = a1
+    s[2] = a2
+    s[3] = a3
+}
+
+fn sort8_i64(s: i64[]) {
+    if s.len < 8 {
+        return
+    }
+    a0 := s[0]
+    a1 := s[1]
+    a2 := s[2]
+    a3 := s[3]
+    a4 := s[4]
+    a5 := s[5]
+    a6 := s[6]
+    a7 := s[7]
+    t := a0 < a1 ? a0 : a1
+    a1 = a0 < a1 ? a1 : a0
+    a0 = t
+    t = a2 < a3 ? a2 : a3
+    a3 = a2 < a3 ? a3 : a2
+    a2 = t
+    t = a4 < a5 ? a4 : a5
+    a5 = a4 < a5 ? a5 : a4
+    a4 = t
+    t = a6 < a7 ? a6 : a7
+    a7 = a6 < a7 ? a7 : a6
+    a6 = t
+
+    t = a0 < a2 ? a0 : a2
+    a2 = a0 < a2 ? a2 : a0
+    a0 = t
+    t = a1 < a3 ? a1 : a3
+    a3 = a1 < a3 ? a3 : a1
+    a1 = t
+    t = a4 < a6 ? a4 : a6
+    a6 = a4 < a6 ? a6 : a4
+    a4 = t
+    t = a5 < a7 ? a5 : a7
+    a7 = a5 < a7 ? a7 : a5
+    a5 = t
+
+    t = a1 < a2 ? a1 : a2
+    a2 = a1 < a2 ? a2 : a1
+    a1 = t
+    t = a5 < a6 ? a5 : a6
+    a6 = a5 < a6 ? a6 : a5
+    a5 = t
+
+    t = a0 < a4 ? a0 : a4
+    a4 = a0 < a4 ? a4 : a0
+    a0 = t
+    t = a3 < a7 ? a3 : a7
+    a7 = a3 < a7 ? a7 : a3
+    a3 = t
+
+    t = a1 < a5 ? a1 : a5
+    a5 = a1 < a5 ? a5 : a1
+    a1 = t
+    t = a2 < a6 ? a2 : a6
+    a6 = a2 < a6 ? a6 : a2
+    a2 = t
+
+    t = a2 < a4 ? a2 : a4
+    a4 = a2 < a4 ? a4 : a2
+    a2 = t
+    t = a3 < a5 ? a3 : a5
+    a5 = a3 < a5 ? a5 : a3
+    a3 = t
+
+    t = a1 < a2 ? a1 : a2
+    a2 = a1 < a2 ? a2 : a1
+    a1 = t
+    t = a3 < a4 ? a3 : a4
+    a4 = a3 < a4 ? a4 : a3
+    a3 = t
+    t = a5 < a6 ? a5 : a6
+    a6 = a5 < a6 ? a6 : a5
+    a5 = t
+
+    s[0] = a0
+    s[1] = a1
+    s[2] = a2
+    s[3] = a3
+    s[4] = a4
+    s[5] = a5
+    s[6] = a6
+    s[7] = a7
+}
+
+fn bidir_merge_i64(s: i64[], mid: i64) {
+    n := s.len
+    if n <= 1 || n > 16 || mid <= 0 || mid >= n {
+        return
+    }
+    buf: i64[16] := uninit
+    for i in 0..n {
+        buf[i & 15] = s[i]
+    }
+    l1 := 0
+    r1 := mid
+    l2 := mid - 1
+    r2 := n - 1
+    half := n >> 1
+    for k in 0..half {
+        x := buf[l1 & 15]
+        y := buf[r1 & 15]
+        tl := x <= y
+        s[k] = tl ? x : y
+        l1 += tl ? 1 : 0
+        r1 += tl ? 0 : 1
+
+        u := buf[l2 & 15]
+        v := buf[r2 & 15]
+        tr := v >= u
+        dst_r := n - 1 - k
+        if dst_r >= 0 && dst_r < s.len {
+            s[dst_r] = tr ? v : u
+        }
+        r2 -= tr ? 1 : 0
+        l2 -= tr ? 0 : 1
+    }
+    if (n & 1) != 0 && half < s.len {
+        s[half] = l1 == l2 ? buf[l1 & 15] : buf[r1 & 15]
+    }
+}
+
+fn sort_le8_i64(s: i64[]) {
+    n := s.len
+    if n <= 4 {
+        sort_le4_i64(s)
+        return
+    }
+    if n == 8 {
+        sort8_i64(s)
+        return
+    }
+    mid := n >> 1
+    sort_le4_i64(s[0..mid])
+    sort_le4_i64(s[mid..n])
+    bidir_merge_i64(s, mid)
+}
+
+fn sort_small_i64(a: i64[], lo: i64, hi: i64) {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return
+    }
+    s := a[lo..hi]
+    n := s.len
+    if n <= 8 {
+        sort_le8_i64(s)
+        return
+    }
+    mid := n >> 1
+    sort_le8_i64(s[0..mid])
+    sort_le8_i64(s[mid..n])
+    bidir_merge_i64(s, mid)
+}
+
+fn partial_insertion_sort_i64(a: i64[], lo: i64, hi: i64) -> bool {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return true
+    }
+    s := a[lo..hi]
+    m := s.len
+    moves := 0
+    for i in 1..m {
+        v := s[i]
+        if v < s[i - 1] {
+            s[i] = s[i - 1]
+            pos := i - 1
+            moves += 1
+            if moves > SORT_PARTIAL_INSERTION_LIMIT {
+                if pos >= 0 && pos < s.len {
+                    s[pos] = v
+                }
+                return false
+            }
+            for k in 0..9 {
+                idx := i - 2 - k
+                if idx < 0 || idx + 1 >= s.len {
+                    stop
+                }
+                cur := s[idx]
+                if cur <= v {
+                    stop
+                }
+                s[idx + 1] = cur
+                pos = idx
+                moves += 1
+                if moves > SORT_PARTIAL_INSERTION_LIMIT {
+                    if pos >= 0 && pos < s.len {
+                        s[pos] = v
+                    }
+                    return false
+                }
+            }
+            if pos >= 0 && pos < s.len {
+                s[pos] = v
+                if pos > 0 && s[pos - 1] > v {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sift_down_i64(a: i64[], base: i64, start: i64, count: i64) {
+    if base < 0 || count <= 1 || base + count > a.len {
+        return
+    }
+    s := a[base..base + count]
+    root := start
+    for _step in 0..64 {
+        child := root * 2 + 1
+        if child >= count {
+            stop
+        }
+        if child + 1 < s.len && child >= 0 {
+            if s[child] < s[child + 1] {
+                child += 1
+            }
+        }
+        if root >= 0 && root < s.len && child >= 0 && child < s.len {
+            if s[root] >= s[child] {
+                stop
+            }
+            tmp := s[root]
+            s[root] = s[child]
+            s[child] = tmp
+        } else {
+            stop
+        }
+        root = child
+    }
+}
+
+fn heapsort_i64(a: i64[], lo: i64, hi: i64) {
+    if lo < 0 || hi > a.len {
+        return
+    }
+    count := hi - lo
+    if count <= 1 {
+        return
+    }
+    half := count >> 1
+    for k in 0..half {
+        idx := half - 1 - k
+        sift_down_i64(a, lo, idx, count)
+    }
+    for k in 0..count - 1 {
+        end := count - 1 - k
+        if lo + end < a.len {
+            tmp := a[lo]
+            a[lo] = a[lo + end]
+            a[lo + end] = tmp
+        }
+        sift_down_i64(a, lo, 0, end)
+    }
+}
+
+fn med3_idx_i64(a: i64[], i: i64, j: i64, k: i64) -> i64 {
+    if i < 0 || i >= a.len || j < 0 || j >= a.len || k < 0 || k >= a.len {
+        return i
+    }
+    vi := a[i]
+    vj := a[j]
+    vk := a[k]
+    ab := vi < vj
+    ac := vi < vk
+    bc := vj < vk
+    r := ab != bc ? j : k
+    ab != ac ? i : r
+}
+
+fn med9_idx_i64(a: i64[], lo: i64, span: i64) -> i64 {
+    s := span >> 3
+    m0 := med3_idx_i64(a, lo, lo + s, lo + s * 2)
+    m1 := med3_idx_i64(a, lo + s * 3, lo + s * 4, lo + s * 5)
+    m2 := med3_idx_i64(a, lo + s * 6, lo + s * 7, lo + span - 1)
+    med3_idx_i64(a, m0, m1, m2)
+}
+
+fn choose_pivot_i64(a: i64[], lo: i64, hi: i64) -> i64 {
+    n := hi - lo
+    if n > SORT_MED27_THRESHOLD {
+        third := n / 3
+        p0 := med9_idx_i64(a, lo, third)
+        p1 := med9_idx_i64(a, lo + third, third)
+        p2 := med9_idx_i64(a, lo + third * 2, hi - (lo + third * 2))
+        return med3_idx_i64(a, p0, p1, p2)
+    }
+    if n > SORT_NINTHER_THRESHOLD {
+        return med9_idx_i64(a, lo, n)
+    }
+    med3_idx_i64(a, lo, lo + (n >> 1), hi - 1)
+}
+
+fn is_sample_sorted_i64(a: i64[], lo: i64, hi: i64) -> bool {
+    n := hi - lo
+    if lo < 0 || hi > a.len || n < 9 {
+        return false
+    }
+    s := n >> 3
+    a[lo] <= a[lo + s] && a[lo + s] <= a[lo + s * 2] && a[lo + s * 2] <= a[lo + s * 3] && a[lo + s * 3] <= a[lo + s * 4] && a[lo + s * 4] <= a[lo + s * 5] && a[lo + s * 5] <= a[lo + s * 6] && a[lo + s * 6] <= a[lo + s * 7] && a[lo + s * 7] <= a[hi - 1]
+}
+
+fn is_sample_rev_sorted_i64(a: i64[], lo: i64, hi: i64) -> bool {
+    n := hi - lo
+    if lo < 0 || hi > a.len || n < 9 {
+        return false
+    }
+    s := n >> 3
+    a[lo] >= a[lo + s] && a[lo + s] >= a[lo + s * 2] && a[lo + s * 2] >= a[lo + s * 3] && a[lo + s * 3] >= a[lo + s * 4] && a[lo + s * 4] >= a[lo + s * 5] && a[lo + s * 5] >= a[lo + s * 6] && a[lo + s * 6] >= a[lo + s * 7] && a[lo + s * 7] >= a[hi - 1]
+}
+
+fn reverse_range_i64(a: i64[], lo: i64, hi: i64) {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return
+    }
+    s := a[lo..hi]
+    n := s.len
+    half := n >> 1
+    for i in 0..half {
+        j := n - 1 - i
+        if j >= 0 && j < s.len {
+            t := s[i]
+            s[i] = s[j]
+            s[j] = t
+        }
+    }
+}
+
+fn partition_equal_i64(a: i64[], lo: i64, hi: i64) -> i64 {
+    if lo < 0 || lo >= hi || hi > a.len {
+        return hi
+    }
+    s := a[lo..hi]
+    m := s.len
+    piv := s[0]
+    l := 0
+    r := m
+    for _step in 0..m + 1 {
+        for _il in 0..m + 1 {
+            if l >= r || l >= s.len {
+                stop
+            }
+            if s[l] != piv {
+                stop
+            }
+            l += 1
+        }
+        for _ir in 0..m + 1 {
+            if r <= l || r <= 0 || r - 1 >= s.len {
+                stop
+            }
+            if s[r - 1] == piv {
+                stop
+            }
+            r -= 1
+        }
+        if l >= r {
+            stop
+        }
+        r -= 1
+        if l >= 0 && l < s.len && r >= 0 && r < s.len {
+            tmp := s[l]
+            s[l] = s[r]
+            s[r] = tmp
+        }
+        l += 1
+    }
+    lo + l
+}
+
+// Branchless 4x-Unrolled Cyclic Lomuto Partition (ipnsort-style, 0 BCE, 0 branches!)
+fn partition_lomuto_i64(a: i64[], lo: i64, hi: i64) -> i64 {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return lo
+    }
+    s := a[lo..hi]
+    m := s.len
+    piv := s[0]
+    gap_val := s[1]
+    left := 1
+    chunks := (m - 2) >> 2
+    r1 := 1
+    for _c in 0..chunks {
+        if r1 >= 0 && r1 + 5 <= s.len && left >= 0 && left + 4 <= s.len {
+            v0 := s[r1 + 1]
+            s[r1] = s[left]
+            s[left] = v0
+            d0 := v0 < piv ? 1 : 0
+
+            v1 := s[r1 + 2]
+            s[r1 + 1] = s[left + (d0 & 1)]
+            s[left + (d0 & 1)] = v1
+            d1 := d0 + (v1 < piv ? 1 : 0)
+
+            v2 := s[r1 + 3]
+            s[r1 + 2] = s[left + (d1 & 3)]
+            s[left + (d1 & 3)] = v2
+            d2 := d1 + (v2 < piv ? 1 : 0)
+
+            v3 := s[r1 + 4]
+            s[r1 + 3] = s[left + (d2 & 3)]
+            s[left + (d2 & 3)] = v3
+            left += d2 + (v3 < piv ? 1 : 0)
+        }
+        r1 += 4
+    }
+    for k in r1 + 1..m {
+        if k > 0 && k < s.len && left >= 0 && left < s.len {
+            v := s[k]
+            s[k - 1] = s[left]
+            s[left] = v
+            left += v < piv ? 1 : 0
+        }
+    }
+    if left >= 0 && left < s.len {
+        s[m - 1] = s[left]
+        s[left] = gap_val
+    }
+    left += gap_val < piv ? 1 : 0
+    p := left - 1
+    if p >= 0 && p < s.len {
+        s[0] = s[p]
+        s[p] = piv
+    }
+    lo + p
+}
+
+pub fn sort_i64(a: i64[]) {
+    total := a.len
+    if total <= 1 {
+        return
+    }
+    if total <= SORT_SMALL_CUTOFF {
+        sort_small_i64(a, 0, total)
+        return
+    }
+    st_lo: i64[64] := uninit
+    st_hi: i64[64] := uninit
+    st_bad: i64[64] := uninit
+    st_left: bool[64] := uninit
+    sp := 0
+    lo := 0
+    hi := total
+    bad_allowed := 2 * floor_log2(total) + 2
+    leftmost := true
+
+    max_iters := total * 2 + 4
+    for _iter in 0..max_iters {
+        n := hi - lo
+        if n <= SORT_SMALL_CUTOFF {
+            sort_small_i64(a, lo, hi)
+            if sp <= 0 {
+                stop
+            }
+            sp -= 1
+            lo = st_lo[sp & 63]
+            hi = st_hi[sp & 63]
+            bad_allowed = st_bad[sp & 63]
+            leftmost = st_left[sp & 63]
+            next
+        }
+        if n > SORT_NINTHER_THRESHOLD && is_sample_sorted_i64(a, lo, hi) {
+            if partial_insertion_sort_i64(a, lo, hi) {
+                if sp <= 0 {
+                    stop
+                }
+                sp -= 1
+                lo = st_lo[sp & 63]
+                hi = st_hi[sp & 63]
+                bad_allowed = st_bad[sp & 63]
+                leftmost = st_left[sp & 63]
+                next
+            }
+        } else if n > SORT_NINTHER_THRESHOLD && is_sample_rev_sorted_i64(a, lo, hi) {
+            reverse_range_i64(a, lo, hi)
+            if partial_insertion_sort_i64(a, lo, hi) {
+                if sp <= 0 {
+                    stop
+                }
+                sp -= 1
+                lo = st_lo[sp & 63]
+                hi = st_hi[sp & 63]
+                bad_allowed = st_bad[sp & 63]
+                leftmost = st_left[sp & 63]
+                next
+            }
+        }
+        piv_idx := choose_pivot_i64(a, lo, hi)
+        if lo >= 0 && lo < a.len && piv_idx >= 0 && piv_idx < a.len {
+            piv_tmp := a[lo]
+            a[lo] = a[piv_idx]
+            a[piv_idx] = piv_tmp
+        }
+
+        if !leftmost && lo > 0 && lo < a.len && a[lo - 1] == a[lo] {
+            eq_end := partition_equal_i64(a, lo, hi)
+            lo = eq_end
+            leftmost = false
+            next
+        }
+
+        p := partition_lomuto_i64(a, lo, hi)
+        l_size := p - lo
+        r_size := hi - (p + 1)
+        highly_unbalanced := l_size < (n >> 3) || r_size < (n >> 3)
+
+        if highly_unbalanced {
+            bad_allowed -= 1
+            if bad_allowed <= 0 {
+                heapsort_i64(a, lo, hi)
+                if sp <= 0 {
+                    stop
+                }
+                sp -= 1
+                lo = st_lo[sp & 63]
+                hi = st_hi[sp & 63]
+                bad_allowed = st_bad[sp & 63]
+                leftmost = st_left[sp & 63]
+                next
+            }
+            if l_size >= SORT_SMALL_CUTOFF {
+                q := l_size >> 2
+                if lo >= 0 && lo + q + 2 < a.len && p - q - 2 >= 0 && p < a.len {
+                    t1 := a[lo]
+                    a[lo] = a[lo + q]
+                    a[lo + q] = t1
+                    t2 := a[p - 1]
+                    a[p - 1] = a[p - q]
+                    a[p - q] = t2
+                    if l_size > SORT_NINTHER_THRESHOLD {
+                        t3 := a[lo + 1]
+                        a[lo + 1] = a[lo + q + 1]
+                        a[lo + q + 1] = t3
+                        t4 := a[lo + 2]
+                        a[lo + 2] = a[lo + q + 2]
+                        a[lo + q + 2] = t4
+                        t5 := a[p - 2]
+                        a[p - 2] = a[p - q - 1]
+                        a[p - q - 1] = t5
+                        t6 := a[p - 3]
+                        a[p - 3] = a[p - q - 2]
+                        a[p - q - 2] = t6
+                    }
+                }
+            }
+            if r_size >= SORT_SMALL_CUTOFF {
+                q := r_size >> 2
+                r0 := p + 1
+                if r0 >= 0 && r0 + q + 2 < a.len && hi - q - 2 >= 0 && hi <= a.len {
+                    t1 := a[r0]
+                    a[r0] = a[r0 + q]
+                    a[r0 + q] = t1
+                    t2 := a[hi - 1]
+                    a[hi - 1] = a[hi - q]
+                    a[hi - q] = t2
+                    if r_size > SORT_NINTHER_THRESHOLD {
+                        t3 := a[r0 + 1]
+                        a[r0 + 1] = a[r0 + q + 1]
+                        a[r0 + q + 1] = t3
+                        t4 := a[r0 + 2]
+                        a[r0 + 2] = a[r0 + q + 2]
+                        a[r0 + q + 2] = t4
+                        t5 := a[hi - 2]
+                        a[hi - 2] = a[hi - q - 1]
+                        a[hi - q - 1] = t5
+                        t6 := a[hi - 3]
+                        a[hi - 3] = a[hi - q - 2]
+                        a[hi - q - 2] = t6
+                    }
+                }
+            }
+        }
+
+        // Push larger partition, continue immediately on smaller partition (stack <= log2(n) + 1)
+        if l_size > r_size {
+            if l_size > 1 && sp < 64 {
+                st_lo[sp & 63] = lo
+                st_hi[sp & 63] = p
+                st_bad[sp & 63] = bad_allowed
+                st_left[sp & 63] = leftmost
+                sp += 1
+            }
+            lo = p + 1
+            leftmost = false
+        } else {
+            if r_size > 1 && sp < 64 {
+                st_lo[sp & 63] = p + 1
+                st_hi[sp & 63] = hi
+                st_bad[sp & 63] = bad_allowed
+                st_left[sp & 63] = false
+                sp += 1
+            }
+            hi = p
+        }
+    }
+}
+
+// =========================================================================
+// Unsigned 64-bit (`u64`) PDQSort
+// =========================================================================
+
+fn sort_le4_u64(s: u64[]) {
+    n := s.len
+    if n <= 1 {
+        return
+    }
+    if n == 2 {
+        a0 := s[0]
+        a1 := s[1]
+        lt := a0 < a1
+        s[0] = lt ? a0 : a1
+        s[1] = lt ? a1 : a0
+        return
+    }
+    if n == 3 {
+        a0 := s[0]
+        a1 := s[1]
+        a2 := s[2]
+        t := a0 < a1 ? a0 : a1
+        a1 = a0 < a1 ? a1 : a0
+        a0 = t
+        t = a1 < a2 ? a1 : a2
+        a2 = a1 < a2 ? a2 : a1
+        a1 = t
+        t = a0 < a1 ? a0 : a1
+        a1 = a0 < a1 ? a1 : a0
+        a0 = t
+        s[0] = a0
+        s[1] = a1
+        s[2] = a2
+        return
+    }
+    a0 := s[0]
+    a1 := s[1]
+    a2 := s[2]
+    a3 := s[3]
+    t := a0 < a1 ? a0 : a1
+    a1 = a0 < a1 ? a1 : a0
+    a0 = t
+    t = a2 < a3 ? a2 : a3
+    a3 = a2 < a3 ? a3 : a2
+    a2 = t
+    t = a0 < a2 ? a0 : a2
+    a2 = a0 < a2 ? a2 : a0
+    a0 = t
+    t = a1 < a3 ? a1 : a3
+    a3 = a1 < a3 ? a3 : a1
+    a1 = t
+    t = a1 < a2 ? a1 : a2
+    a2 = a1 < a2 ? a2 : a1
+    a1 = t
+    s[0] = a0
+    s[1] = a1
+    s[2] = a2
+    s[3] = a3
+}
+
+fn sort8_u64(s: u64[]) {
+    if s.len < 8 {
+        return
+    }
+    a0 := s[0]
+    a1 := s[1]
+    a2 := s[2]
+    a3 := s[3]
+    a4 := s[4]
+    a5 := s[5]
+    a6 := s[6]
+    a7 := s[7]
+    t := a0 < a1 ? a0 : a1
+    a1 = a0 < a1 ? a1 : a0
+    a0 = t
+    t = a2 < a3 ? a2 : a3
+    a3 = a2 < a3 ? a3 : a2
+    a2 = t
+    t = a4 < a5 ? a4 : a5
+    a5 = a4 < a5 ? a5 : a4
+    a4 = t
+    t = a6 < a7 ? a6 : a7
+    a7 = a6 < a7 ? a7 : a6
+    a6 = t
+
+    t = a0 < a2 ? a0 : a2
+    a2 = a0 < a2 ? a2 : a0
+    a0 = t
+    t = a1 < a3 ? a1 : a3
+    a3 = a1 < a3 ? a3 : a1
+    a1 = t
+    t = a4 < a6 ? a4 : a6
+    a6 = a4 < a6 ? a6 : a4
+    a4 = t
+    t = a5 < a7 ? a5 : a7
+    a7 = a5 < a7 ? a7 : a5
+    a5 = t
+
+    t = a1 < a2 ? a1 : a2
+    a2 = a1 < a2 ? a2 : a1
+    a1 = t
+    t = a5 < a6 ? a5 : a6
+    a6 = a5 < a6 ? a6 : a5
+    a5 = t
+
+    t = a0 < a4 ? a0 : a4
+    a4 = a0 < a4 ? a4 : a0
+    a0 = t
+    t = a3 < a7 ? a3 : a7
+    a7 = a3 < a7 ? a7 : a3
+    a3 = t
+
+    t = a1 < a5 ? a1 : a5
+    a5 = a1 < a5 ? a5 : a1
+    a1 = t
+    t = a2 < a6 ? a2 : a6
+    a6 = a2 < a6 ? a6 : a2
+    a2 = t
+
+    t = a2 < a4 ? a2 : a4
+    a4 = a2 < a4 ? a4 : a2
+    a2 = t
+    t = a3 < a5 ? a3 : a5
+    a5 = a3 < a5 ? a5 : a3
+    a3 = t
+
+    t = a1 < a2 ? a1 : a2
+    a2 = a1 < a2 ? a2 : a1
+    a1 = t
+    t = a3 < a4 ? a3 : a4
+    a4 = a3 < a4 ? a4 : a3
+    a3 = t
+    t = a5 < a6 ? a5 : a6
+    a6 = a5 < a6 ? a6 : a5
+    a5 = t
+
+    s[0] = a0
+    s[1] = a1
+    s[2] = a2
+    s[3] = a3
+    s[4] = a4
+    s[5] = a5
+    s[6] = a6
+    s[7] = a7
+}
+
+fn bidir_merge_u64(s: u64[], mid: i64) {
+    n := s.len
+    if n <= 1 || n > 16 || mid <= 0 || mid >= n {
+        return
+    }
+    buf: u64[16] := uninit
+    for i in 0..n {
+        buf[i & 15] = s[i]
+    }
+    l1 := 0
+    r1 := mid
+    l2 := mid - 1
+    r2 := n - 1
+    half := n >> 1
+    for k in 0..half {
+        x := buf[l1 & 15]
+        y := buf[r1 & 15]
+        tl := x <= y
+        s[k] = tl ? x : y
+        l1 += tl ? 1 : 0
+        r1 += tl ? 0 : 1
+
+        u := buf[l2 & 15]
+        v := buf[r2 & 15]
+        tr := v >= u
+        dst_r := n - 1 - k
+        if dst_r >= 0 && dst_r < s.len {
+            s[dst_r] = tr ? v : u
+        }
+        r2 -= tr ? 1 : 0
+        l2 -= tr ? 0 : 1
+    }
+    if (n & 1) != 0 && half < s.len {
+        s[half] = l1 == l2 ? buf[l1 & 15] : buf[r1 & 15]
+    }
+}
+
+fn sort_le8_u64(s: u64[]) {
+    n := s.len
+    if n <= 4 {
+        sort_le4_u64(s)
+        return
+    }
+    if n == 8 {
+        sort8_u64(s)
+        return
+    }
+    mid := n >> 1
+    sort_le4_u64(s[0..mid])
+    sort_le4_u64(s[mid..n])
+    bidir_merge_u64(s, mid)
+}
+
+fn sort_small_u64(a: u64[], lo: i64, hi: i64) {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return
+    }
+    s := a[lo..hi]
+    n := s.len
+    if n <= 8 {
+        sort_le8_u64(s)
+        return
+    }
+    mid := n >> 1
+    sort_le8_u64(s[0..mid])
+    sort_le8_u64(s[mid..n])
+    bidir_merge_u64(s, mid)
+}
+
+fn partial_insertion_sort_u64(a: u64[], lo: i64, hi: i64) -> bool {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return true
+    }
+    s := a[lo..hi]
+    m := s.len
+    moves := 0
+    for i in 1..m {
+        v := s[i]
+        if v < s[i - 1] {
+            s[i] = s[i - 1]
+            pos := i - 1
+            moves += 1
+            if moves > SORT_PARTIAL_INSERTION_LIMIT {
+                if pos >= 0 && pos < s.len {
+                    s[pos] = v
+                }
+                return false
+            }
+            for k in 0..9 {
+                idx := i - 2 - k
+                if idx < 0 || idx + 1 >= s.len {
+                    stop
+                }
+                cur := s[idx]
+                if cur <= v {
+                    stop
+                }
+                s[idx + 1] = cur
+                pos = idx
+                moves += 1
+                if moves > SORT_PARTIAL_INSERTION_LIMIT {
+                    if pos >= 0 && pos < s.len {
+                        s[pos] = v
+                    }
+                    return false
+                }
+            }
+            if pos >= 0 && pos < s.len {
+                s[pos] = v
+                if pos > 0 && s[pos - 1] > v {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sift_down_u64(a: u64[], base: i64, start: i64, count: i64) {
+    if base < 0 || count <= 1 || base + count > a.len {
+        return
+    }
+    s := a[base..base + count]
+    root := start
+    for _step in 0..64 {
+        child := root * 2 + 1
+        if child >= count {
+            stop
+        }
+        if child + 1 < s.len && child >= 0 {
+            if s[child] < s[child + 1] {
+                child += 1
+            }
+        }
+        if root >= 0 && root < s.len && child >= 0 && child < s.len {
+            if s[root] >= s[child] {
+                stop
+            }
+            tmp := s[root]
+            s[root] = s[child]
+            s[child] = tmp
+        } else {
+            stop
+        }
+        root = child
+    }
+}
+
+fn heapsort_u64(a: u64[], lo: i64, hi: i64) {
+    if lo < 0 || hi > a.len {
+        return
+    }
+    count := hi - lo
+    if count <= 1 {
+        return
+    }
+    half := count >> 1
+    for k in 0..half {
+        idx := half - 1 - k
+        sift_down_u64(a, lo, idx, count)
+    }
+    for k in 0..count - 1 {
+        end := count - 1 - k
+        if lo + end < a.len {
+            tmp := a[lo]
+            a[lo] = a[lo + end]
+            a[lo + end] = tmp
+        }
+        sift_down_u64(a, lo, 0, end)
+    }
+}
+
+fn med3_idx_u64(a: u64[], i: i64, j: i64, k: i64) -> i64 {
+    if i < 0 || i >= a.len || j < 0 || j >= a.len || k < 0 || k >= a.len {
+        return i
+    }
+    vi := a[i]
+    vj := a[j]
+    vk := a[k]
+    ab := vi < vj
+    ac := vi < vk
+    bc := vj < vk
+    r := ab != bc ? j : k
+    ab != ac ? i : r
+}
+
+fn med9_idx_u64(a: u64[], lo: i64, span: i64) -> i64 {
+    s := span >> 3
+    m0 := med3_idx_u64(a, lo, lo + s, lo + s * 2)
+    m1 := med3_idx_u64(a, lo + s * 3, lo + s * 4, lo + s * 5)
+    m2 := med3_idx_u64(a, lo + s * 6, lo + s * 7, lo + span - 1)
+    med3_idx_u64(a, m0, m1, m2)
+}
+
+fn choose_pivot_u64(a: u64[], lo: i64, hi: i64) -> i64 {
+    n := hi - lo
+    if n > SORT_MED27_THRESHOLD {
+        third := n / 3
+        p0 := med9_idx_u64(a, lo, third)
+        p1 := med9_idx_u64(a, lo + third, third)
+        p2 := med9_idx_u64(a, lo + third * 2, hi - (lo + third * 2))
+        return med3_idx_u64(a, p0, p1, p2)
+    }
+    if n > SORT_NINTHER_THRESHOLD {
+        return med9_idx_u64(a, lo, n)
+    }
+    med3_idx_u64(a, lo, lo + (n >> 1), hi - 1)
+}
+
+fn is_sample_sorted_u64(a: u64[], lo: i64, hi: i64) -> bool {
+    n := hi - lo
+    if lo < 0 || hi > a.len || n < 9 {
+        return false
+    }
+    s := n >> 3
+    a[lo] <= a[lo + s] && a[lo + s] <= a[lo + s * 2] && a[lo + s * 2] <= a[lo + s * 3] && a[lo + s * 3] <= a[lo + s * 4] && a[lo + s * 4] <= a[lo + s * 5] && a[lo + s * 5] <= a[lo + s * 6] && a[lo + s * 6] <= a[lo + s * 7] && a[lo + s * 7] <= a[hi - 1]
+}
+
+fn is_sample_rev_sorted_u64(a: u64[], lo: i64, hi: i64) -> bool {
+    n := hi - lo
+    if lo < 0 || hi > a.len || n < 9 {
+        return false
+    }
+    s := n >> 3
+    a[lo] >= a[lo + s] && a[lo + s] >= a[lo + s * 2] && a[lo + s * 2] >= a[lo + s * 3] && a[lo + s * 3] >= a[lo + s * 4] && a[lo + s * 4] >= a[lo + s * 5] && a[lo + s * 5] >= a[lo + s * 6] && a[lo + s * 6] >= a[lo + s * 7] && a[lo + s * 7] >= a[hi - 1]
+}
+
+fn reverse_range_u64(a: u64[], lo: i64, hi: i64) {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return
+    }
+    s := a[lo..hi]
+    n := s.len
+    half := n >> 1
+    for i in 0..half {
+        j := n - 1 - i
+        if j >= 0 && j < s.len {
+            t := s[i]
+            s[i] = s[j]
+            s[j] = t
+        }
+    }
+}
+
+fn partition_equal_u64(a: u64[], lo: i64, hi: i64) -> i64 {
+    if lo < 0 || lo >= hi || hi > a.len {
+        return hi
+    }
+    s := a[lo..hi]
+    m := s.len
+    piv := s[0]
+    l := 0
+    r := m
+    for _step in 0..m + 1 {
+        for _il in 0..m + 1 {
+            if l >= r || l >= s.len {
+                stop
+            }
+            if s[l] != piv {
+                stop
+            }
+            l += 1
+        }
+        for _ir in 0..m + 1 {
+            if r <= l || r <= 0 || r - 1 >= s.len {
+                stop
+            }
+            if s[r - 1] == piv {
+                stop
+            }
+            r -= 1
+        }
+        if l >= r {
+            stop
+        }
+        r -= 1
+        if l >= 0 && l < s.len && r >= 0 && r < s.len {
+            tmp := s[l]
+            s[l] = s[r]
+            s[r] = tmp
+        }
+        l += 1
+    }
+    lo + l
+}
+
+fn partition_lomuto_u64(a: u64[], lo: i64, hi: i64) -> i64 {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return lo
+    }
+    s := a[lo..hi]
+    m := s.len
+    piv := s[0]
+    gap_val := s[1]
+    left := 1
+    chunks := (m - 2) >> 2
+    r1 := 1
+    for _c in 0..chunks {
+        if r1 >= 0 && r1 + 5 <= s.len && left >= 0 && left + 4 <= s.len {
+            v0 := s[r1 + 1]
+            s[r1] = s[left]
+            s[left] = v0
+            d0 := v0 < piv ? 1 : 0
+
+            v1 := s[r1 + 2]
+            s[r1 + 1] = s[left + (d0 & 1)]
+            s[left + (d0 & 1)] = v1
+            d1 := d0 + (v1 < piv ? 1 : 0)
+
+            v2 := s[r1 + 3]
+            s[r1 + 2] = s[left + (d1 & 3)]
+            s[left + (d1 & 3)] = v2
+            d2 := d1 + (v2 < piv ? 1 : 0)
+
+            v3 := s[r1 + 4]
+            s[r1 + 3] = s[left + (d2 & 3)]
+            s[left + (d2 & 3)] = v3
+            left += d2 + (v3 < piv ? 1 : 0)
+        }
+        r1 += 4
+    }
+    for k in r1 + 1..m {
+        if k > 0 && k < s.len && left >= 0 && left < s.len {
+            v := s[k]
+            s[k - 1] = s[left]
+            s[left] = v
+            left += v < piv ? 1 : 0
+        }
+    }
+    if left >= 0 && left < s.len {
+        s[m - 1] = s[left]
+        s[left] = gap_val
+    }
+    left += gap_val < piv ? 1 : 0
+    p := left - 1
+    if p >= 0 && p < s.len {
+        s[0] = s[p]
+        s[p] = piv
+    }
+    lo + p
+}
+
+pub fn sort_u64(a: u64[]) {
+    total := a.len
+    if total <= 1 {
+        return
+    }
+    if total <= SORT_SMALL_CUTOFF {
+        sort_small_u64(a, 0, total)
+        return
+    }
+    st_lo: i64[64] := uninit
+    st_hi: i64[64] := uninit
+    st_bad: i64[64] := uninit
+    st_left: bool[64] := uninit
+    sp := 0
+    lo := 0
+    hi := total
+    bad_allowed := 2 * floor_log2(total) + 2
+    leftmost := true
+
+    max_iters := total * 2 + 4
+    for _iter in 0..max_iters {
+        n := hi - lo
+        if n <= SORT_SMALL_CUTOFF {
+            sort_small_u64(a, lo, hi)
+            if sp <= 0 {
+                stop
+            }
+            sp -= 1
+            lo = st_lo[sp & 63]
+            hi = st_hi[sp & 63]
+            bad_allowed = st_bad[sp & 63]
+            leftmost = st_left[sp & 63]
+            next
+        }
+        if n > SORT_NINTHER_THRESHOLD && is_sample_sorted_u64(a, lo, hi) {
+            if partial_insertion_sort_u64(a, lo, hi) {
+                if sp <= 0 {
+                    stop
+                }
+                sp -= 1
+                lo = st_lo[sp & 63]
+                hi = st_hi[sp & 63]
+                bad_allowed = st_bad[sp & 63]
+                leftmost = st_left[sp & 63]
+                next
+            }
+        } else if n > SORT_NINTHER_THRESHOLD && is_sample_rev_sorted_u64(a, lo, hi) {
+            reverse_range_u64(a, lo, hi)
+            if partial_insertion_sort_u64(a, lo, hi) {
+                if sp <= 0 {
+                    stop
+                }
+                sp -= 1
+                lo = st_lo[sp & 63]
+                hi = st_hi[sp & 63]
+                bad_allowed = st_bad[sp & 63]
+                leftmost = st_left[sp & 63]
+                next
+            }
+        }
+        piv_idx := choose_pivot_u64(a, lo, hi)
+        if lo >= 0 && lo < a.len && piv_idx >= 0 && piv_idx < a.len {
+            piv_tmp := a[lo]
+            a[lo] = a[piv_idx]
+            a[piv_idx] = piv_tmp
+        }
+
+        if !leftmost && lo > 0 && lo < a.len && a[lo - 1] == a[lo] {
+            eq_end := partition_equal_u64(a, lo, hi)
+            lo = eq_end
+            leftmost = false
+            next
+        }
+
+        p := partition_lomuto_u64(a, lo, hi)
+        l_size := p - lo
+        r_size := hi - (p + 1)
+        highly_unbalanced := l_size < (n >> 3) || r_size < (n >> 3)
+
+        if highly_unbalanced {
+            bad_allowed -= 1
+            if bad_allowed <= 0 {
+                heapsort_u64(a, lo, hi)
+                if sp <= 0 {
+                    stop
+                }
+                sp -= 1
+                lo = st_lo[sp & 63]
+                hi = st_hi[sp & 63]
+                bad_allowed = st_bad[sp & 63]
+                leftmost = st_left[sp & 63]
+                next
+            }
+            if l_size >= SORT_SMALL_CUTOFF {
+                q := l_size >> 2
+                if lo >= 0 && lo + q + 2 < a.len && p - q - 2 >= 0 && p < a.len {
+                    t1 := a[lo]
+                    a[lo] = a[lo + q]
+                    a[lo + q] = t1
+                    t2 := a[p - 1]
+                    a[p - 1] = a[p - q]
+                    a[p - q] = t2
+                    if l_size > SORT_NINTHER_THRESHOLD {
+                        t3 := a[lo + 1]
+                        a[lo + 1] = a[lo + q + 1]
+                        a[lo + q + 1] = t3
+                        t4 := a[lo + 2]
+                        a[lo + 2] = a[lo + q + 2]
+                        a[lo + q + 2] = t4
+                        t5 := a[p - 2]
+                        a[p - 2] = a[p - q - 1]
+                        a[p - q - 1] = t5
+                        t6 := a[p - 3]
+                        a[p - 3] = a[p - q - 2]
+                        a[p - q - 2] = t6
+                    }
+                }
+            }
+            if r_size >= SORT_SMALL_CUTOFF {
+                q := r_size >> 2
+                r0 := p + 1
+                if r0 >= 0 && r0 + q + 2 < a.len && hi - q - 2 >= 0 && hi <= a.len {
+                    t1 := a[r0]
+                    a[r0] = a[r0 + q]
+                    a[r0 + q] = t1
+                    t2 := a[hi - 1]
+                    a[hi - 1] = a[hi - q]
+                    a[hi - q] = t2
+                    if r_size > SORT_NINTHER_THRESHOLD {
+                        t3 := a[r0 + 1]
+                        a[r0 + 1] = a[r0 + q + 1]
+                        a[r0 + q + 1] = t3
+                        t4 := a[r0 + 2]
+                        a[r0 + 2] = a[r0 + q + 2]
+                        a[r0 + q + 2] = t4
+                        t5 := a[hi - 2]
+                        a[hi - 2] = a[hi - q - 1]
+                        a[hi - q - 1] = t5
+                        t6 := a[hi - 3]
+                        a[hi - 3] = a[hi - q - 2]
+                        a[hi - q - 2] = t6
+                    }
+                }
+            }
+        }
+
+        if l_size > r_size {
+            if l_size > 1 && sp < 64 {
+                st_lo[sp & 63] = lo
+                st_hi[sp & 63] = p
+                st_bad[sp & 63] = bad_allowed
+                st_left[sp & 63] = leftmost
+                sp += 1
+            }
+            lo = p + 1
+            leftmost = false
+        } else {
+            if r_size > 1 && sp < 64 {
+                st_lo[sp & 63] = p + 1
+                st_hi[sp & 63] = hi
+                st_bad[sp & 63] = bad_allowed
+                st_left[sp & 63] = false
+                sp += 1
+            }
+            hi = p
+        }
+    }
+}

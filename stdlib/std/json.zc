@@ -3,6 +3,8 @@
 // Canonical zero-mut pure-ZC implementation (0 malloc, 0 cimport):
 //   - Flat structural tape (`JsonTape`) with O(1) open <-> close container jumps
 //   - `json_parse_tape`, `json_skip_value`, `json_count_tokens`, `json_object_find_key`
+//   - Fused single-pass key-colon-value-comma state machine with zero-BCE scans,
+//     uninit container stack, inline fast-path whitespace/literal checks
 
 pub const JSON_MAX_TOKENS: i64 := 512
 pub const JSON_MAX_DEPTH: i64 := 32
@@ -58,40 +60,41 @@ fn json_is_ws(c: u8) -> bool {
 }
 
 fn json_skip_ws(src: const u8[], pos: i64) -> i64 {
-    p := pos
-    for _w in pos..src.len {
-        if !json_is_ws(src[p]) {
-            stop
-        }
-        p += 1
+    if pos < 0 {
+        return 0
     }
-    p
+    for p in pos..src.len {
+        c := src[p]
+        if c > 32u8 || !json_is_ws(c) {
+            return p
+        }
+    }
+    src.len
 }
 
 fn json_push_tok(tape: &JsonTape, kind: JsonKind, start: i64, length: i64, jump: i32) -> i64 {
-    if tape.count >= JSON_MAX_TOKENS {
+    idx := tape.count
+    if idx < 0 || idx >= JSON_MAX_TOKENS {
         tape.err_pos = start
         return -1
     }
-    idx := tape.count
-    tape.tokens[idx] = JsonToken {
+    tape.tokens[idx & 511] = JsonToken {
         kind: kind,
         start: u32(start),
         len: u32(length),
         jump: jump,
     }
-    tape.count += 1
+    tape.count = idx + 1
     idx
 }
 
-fn json_scan_string(src: const u8[], pos: i64) -> i64 {
-    n := src.len
-    if pos >= n || src[pos] != '\"' {
+fn json_scan_string_escaped(src: const u8[], start_i: i64) -> i64 {
+    if start_i < 0 {
         return -1
     }
-    i := pos + 1
-    for _s in 0..n {
-        if i >= n {
+    i := start_i
+    for _s in start_i..src.len {
+        if i < 0 || i >= src.len {
             stop
         }
         c := src[i]
@@ -102,14 +105,14 @@ fn json_scan_string(src: const u8[], pos: i64) -> i64 {
             return -1
         }
         if c == '\\' {
-            if i + 1 >= n {
+            if i + 1 >= src.len {
                 return -1
             }
             esc := src[i + 1]
             if esc == '\"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
                 i += 2
             } else if esc == 'u' {
-                if i + 5 >= n {
+                if i + 5 >= src.len {
                     return -1
                 }
                 i += 6
@@ -123,68 +126,98 @@ fn json_scan_string(src: const u8[], pos: i64) -> i64 {
     -1
 }
 
-fn json_scan_number(src: const u8[], pos: i64) -> i64 {
-    n := src.len
-    i := pos
-    if i < n && src[i] == '-' {
-        i += 1
-    }
-    if i >= n {
+fn json_scan_string(src: const u8[], pos: i64) -> i64 {
+    if pos < 0 || pos >= src.len || src[pos] != '\"' {
         return -1
     }
-    if src[i] == '0' {
-        i += 1
-    } else if src[i] >= '1' && src[i] <= '9' {
-        i += 1
-        for _d1 in 0..n {
-            if i >= n || src[i] < '0' || src[i] > '9' {
-                stop
-            }
-            i += 1
+    for i in pos + 1..src.len {
+        c := src[i]
+        if c == '\"' {
+            return i + 1
         }
-    } else {
+        if c == '\\' {
+            return json_scan_string_escaped(src, i)
+        }
+        if c < 0x20u8 {
+            return -1
+        }
+    }
+    -1
+}
+
+fn json_scan_number_slow(src: const u8[], start_i: i64) -> i64 {
+    if start_i < 0 {
         return -1
     }
-    if i < n && src[i] == '.' {
+    i := start_i
+    if i < src.len && src[i] == '.' {
         i += 1
-        if i >= n || src[i] < '0' || src[i] > '9' {
+        if i >= src.len || src[i] < '0' || src[i] > '9' {
             return -1
         }
-        for _d2 in 0..n {
-            if i >= n || src[i] < '0' || src[i] > '9' {
-                stop
+        if i >= 0 {
+            for p in i..src.len {
+                d := src[p]
+                if d < '0' || d > '9' {
+                    stop
+                }
+                i = p + 1
             }
-            i += 1
         }
     }
-    if i < n && (src[i] == 'e' || src[i] == 'E') {
+    if i >= 0 && i < src.len && (src[i] == 'e' || src[i] == 'E') {
         i += 1
-        if i < n && (src[i] == '+' || src[i] == '-') {
+        if i < src.len && (src[i] == '+' || src[i] == '-') {
             i += 1
         }
-        if i >= n || src[i] < '0' || src[i] > '9' {
+        if i >= src.len || src[i] < '0' || src[i] > '9' {
             return -1
         }
-        for _d3 in 0..n {
-            if i >= n || src[i] < '0' || src[i] > '9' {
-                stop
+        if i >= 0 {
+            for p in i..src.len {
+                d := src[p]
+                if d < '0' || d > '9' {
+                    stop
+                }
+                i = p + 1
             }
-            i += 1
         }
     }
     i
 }
 
-fn json_match_lit(src: const u8[], pos: i64, lit: const u8[]) -> bool {
-    if pos + lit.len > src.len {
-        return false
+fn json_scan_number(src: const u8[], pos: i64) -> i64 {
+    if pos < 0 || pos >= src.len {
+        return -1
     }
-    for i in 0..lit.len {
-        if src[pos + i] != lit[i] {
-            return false
+    i := pos
+    if src[i] == '-' {
+        i += 1
+        if i >= src.len {
+            return -1
         }
     }
-    true
+    c0 := src[i]
+    if c0 == '0' {
+        i += 1
+    } else if c0 >= '1' && c0 <= '9' {
+        i += 1
+        if i >= 0 {
+            for p in i..src.len {
+                d := src[p]
+                if d < '0' || d > '9' {
+                    stop
+                }
+                i = p + 1
+            }
+        }
+    } else {
+        return -1
+    }
+    if i >= 0 && i < src.len && (src[i] == '.' || src[i] == 'e' || src[i] == 'E') {
+        return json_scan_number_slow(src, i)
+    }
+    i
 }
 
 // Parse JSON document into flat structural tape with O(1) open <-> close container jump offsets.
@@ -197,26 +230,103 @@ pub fn json_parse_tape(src: const u8[], tape: &JsonTape) -> i64 ! i32 {
     tape.count = 0
     tape.err_pos = -1
     n := src.len
-    frame_kind: u8[32] := [0u8; 32]
-    frame_open: i32[32] := [0i32; 32]
-    depth := 0
-    expect := 0
-    pos := json_skip_ws(src, 0)
-    if pos >= n {
-        tape.err_pos = pos
+    if n <= 0 {
+        tape.err_pos = 0
         return Err(JSON_ERR_SYNTAX)
     }
+    frame_kind: u8[32] := uninit
+    frame_open: i32[32] := uninit
+    depth := 0
+    expect := 0
+    pos := 0
+    if src[0] <= 32u8 {
+        pos = json_skip_ws(src, 0)
+        if pos >= src.len {
+            tape.err_pos = pos
+            return Err(JSON_ERR_SYNTAX)
+        }
+    }
 
-    max_steps := n * 2 + 4
+    max_steps := n + 2
     for _step in 0..max_steps {
-        pos = json_skip_ws(src, pos)
+        if pos >= 0 && pos < src.len && src[pos] <= 32u8 {
+            pos = json_skip_ws(src, pos)
+        }
+
+        // Phase A: Object key (or empty object close) — fuses key + ':' straight into Phase B!
+        if expect == 2 || expect == 3 {
+            if pos < 0 || pos >= src.len {
+                tape.err_pos = pos
+                return Err(JSON_ERR_SYNTAX)
+            }
+            if src[pos] == '\"' {
+                end_k := json_scan_string(src, pos)
+                if end_k < 0 {
+                    tape.err_pos = pos
+                    return Err(JSON_ERR_SYNTAX)
+                }
+                if json_push_tok(&tape, JsonKind.Str, pos + 1, end_k - pos - 2, i32(tape.count)) < 0 {
+                    return Err(JSON_ERR_OVERFLOW)
+                }
+                pos = end_k
+                if pos >= 0 && pos < src.len && src[pos] == ':' {
+                    pos += 1
+                    expect = 0
+                    if pos >= 0 && pos < src.len && src[pos] <= 32u8 {
+                        pos = json_skip_ws(src, pos)
+                    }
+                } else {
+                    expect = 4
+                    next
+                }
+            } else if expect == 2 && src[pos] == '}' {
+                depth -= 1
+                oidx := i64(frame_open[depth & 31])
+                cidx := json_push_tok(&tape, JsonKind.ObjEnd, pos, 1, i32(oidx))
+                if cidx < 0 {
+                    return Err(JSON_ERR_OVERFLOW)
+                }
+                tape.tokens[oidx & 511].jump = i32(cidx)
+                pos += 1
+                if depth == 0 {
+                    stop
+                }
+                expect = 1
+                next
+            } else {
+                tape.err_pos = pos
+                return Err(JSON_ERR_SYNTAX)
+            }
+        }
+
+        // Phase B: Value — fuses trailing ',' straight into next key or next array element!
         if expect == 0 {
-            if pos >= n {
+            if pos < 0 || pos >= src.len {
                 tape.err_pos = pos
                 return Err(JSON_ERR_SYNTAX)
             }
             c := src[pos]
-            if c == '{' {
+            if c == '\"' {
+                end_s := json_scan_string(src, pos)
+                if end_s < 0 {
+                    tape.err_pos = pos
+                    return Err(JSON_ERR_SYNTAX)
+                }
+                if json_push_tok(&tape, JsonKind.Str, pos + 1, end_s - pos - 2, i32(tape.count)) < 0 {
+                    return Err(JSON_ERR_OVERFLOW)
+                }
+                pos = end_s
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                end_n := json_scan_number(src, pos)
+                if end_n < 0 {
+                    tape.err_pos = pos
+                    return Err(JSON_ERR_SYNTAX)
+                }
+                if json_push_tok(&tape, JsonKind.Num, pos, end_n - pos, i32(tape.count)) < 0 {
+                    return Err(JSON_ERR_OVERFLOW)
+                }
+                pos = end_n
+            } else if c == '{' {
                 if depth >= JSON_MAX_DEPTH {
                     tape.err_pos = pos
                     return Err(JSON_ERR_DEPTH)
@@ -225,11 +335,12 @@ pub fn json_parse_tape(src: const u8[], tape: &JsonTape) -> i64 ! i32 {
                 if oidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
-                frame_kind[depth] = 1u8
-                frame_open[depth] = i32(oidx)
+                frame_kind[depth & 31] = 1u8
+                frame_open[depth & 31] = i32(oidx)
                 depth += 1
                 pos += 1
                 expect = 2
+                next
             } else if c == '[' {
                 if depth >= JSON_MAX_DEPTH {
                     tape.err_pos = pos
@@ -239,121 +350,77 @@ pub fn json_parse_tape(src: const u8[], tape: &JsonTape) -> i64 ! i32 {
                 if aidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
-                frame_kind[depth] = 2u8
-                frame_open[depth] = i32(aidx)
+                frame_kind[depth & 31] = 2u8
+                frame_open[depth & 31] = i32(aidx)
                 depth += 1
                 pos += 1
-                pos = json_skip_ws(src, pos)
-                if pos < n && src[pos] == ']' {
+                if pos >= 0 && pos < src.len && src[pos] <= 32u8 {
+                    pos = json_skip_ws(src, pos)
+                }
+                if pos >= 0 && pos < src.len && src[pos] == ']' {
                     cidx := json_push_tok(&tape, JsonKind.ArrEnd, pos, 1, i32(aidx))
                     if cidx < 0 {
                         return Err(JSON_ERR_OVERFLOW)
                     }
-                    tape.tokens[aidx].jump = i32(cidx)
+                    tape.tokens[aidx & 511].jump = i32(cidx)
                     depth -= 1
                     pos += 1
+                    if depth == 0 {
+                        stop
+                    }
                     expect = 1
                 } else {
                     expect = 0
                 }
-            } else if c == '\"' {
-                end_s := json_scan_string(src, pos)
-                if end_s < 0 {
-                    tape.err_pos = pos
-                    return Err(JSON_ERR_SYNTAX)
-                }
-                sidx := json_push_tok(&tape, JsonKind.Str, pos + 1, end_s - pos - 2, i32(tape.count))
-                if sidx < 0 {
-                    return Err(JSON_ERR_OVERFLOW)
-                }
-                pos = end_s
-                expect = 1
-            } else if c == '-' || (c >= '0' && c <= '9') {
-                end_n := json_scan_number(src, pos)
-                if end_n < 0 {
-                    tape.err_pos = pos
-                    return Err(JSON_ERR_SYNTAX)
-                }
-                nidx := json_push_tok(&tape, JsonKind.Num, pos, end_n - pos, i32(tape.count))
-                if nidx < 0 {
-                    return Err(JSON_ERR_OVERFLOW)
-                }
-                pos = end_n
-                expect = 1
-            } else if json_match_lit(src, pos, b"true") {
-                tidx := json_push_tok(&tape, JsonKind.BoolTrue, pos, 4, i32(tape.count))
-                if tidx < 0 {
+                next
+            } else if c == 't' && pos + 4 <= src.len && src[pos + 1] == 'r' && src[pos + 2] == 'u' && src[pos + 3] == 'e' {
+                if json_push_tok(&tape, JsonKind.BoolTrue, pos, 4, i32(tape.count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos += 4
-                expect = 1
-            } else if json_match_lit(src, pos, b"false") {
-                fidx := json_push_tok(&tape, JsonKind.BoolFalse, pos, 5, i32(tape.count))
-                if fidx < 0 {
+            } else if c == 'f' && pos + 5 <= src.len && src[pos + 1] == 'a' && src[pos + 2] == 'l' && src[pos + 3] == 's' && src[pos + 4] == 'e' {
+                if json_push_tok(&tape, JsonKind.BoolFalse, pos, 5, i32(tape.count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos += 5
-                expect = 1
-            } else if json_match_lit(src, pos, b"null") {
-                zidx := json_push_tok(&tape, JsonKind.Null, pos, 4, i32(tape.count))
-                if zidx < 0 {
+            } else if c == 'n' && pos + 4 <= src.len && src[pos + 1] == 'u' && src[pos + 2] == 'l' && src[pos + 3] == 'l' {
+                if json_push_tok(&tape, JsonKind.Null, pos, 4, i32(tape.count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos += 4
-                expect = 1
             } else {
                 tape.err_pos = pos
                 return Err(JSON_ERR_SYNTAX)
             }
-        } else if expect == 2 || expect == 3 {
-            if pos >= n {
-                tape.err_pos = pos
-                return Err(JSON_ERR_SYNTAX)
-            }
-            if expect == 2 && src[pos] == '}' {
-                depth -= 1
-                oidx := i64(frame_open[depth])
-                cidx := json_push_tok(&tape, JsonKind.ObjEnd, pos, 1, i32(oidx))
-                if cidx < 0 {
-                    return Err(JSON_ERR_OVERFLOW)
-                }
-                tape.tokens[oidx].jump = i32(cidx)
-                pos += 1
-                expect = 1
-            } else if src[pos] == '\"' {
-                end_k := json_scan_string(src, pos)
-                if end_k < 0 {
-                    tape.err_pos = pos
-                    return Err(JSON_ERR_SYNTAX)
-                }
-                kidx := json_push_tok(&tape, JsonKind.Str, pos + 1, end_k - pos - 2, i32(tape.count))
-                if kidx < 0 {
-                    return Err(JSON_ERR_OVERFLOW)
-                }
-                pos = end_k
-                expect = 4
-            } else {
-                tape.err_pos = pos
-                return Err(JSON_ERR_SYNTAX)
-            }
-        } else if expect == 4 {
-            if pos >= n || src[pos] != ':' {
-                tape.err_pos = pos
-                return Err(JSON_ERR_SYNTAX)
-            }
-            pos += 1
-            expect = 0
-        } else {
-            // expect == 1: after completing a value
+
+            // Scalar value completed: fast-fuse ',' or exit on root completion!
             if depth == 0 {
                 stop
             }
-            if pos >= n {
+            if pos >= 0 && pos < src.len && src[pos] == ',' {
+                pos += 1
+                if frame_kind[(depth - 1) & 31] == 1u8 {
+                    expect = 3
+                } else {
+                    expect = 0
+                }
+            } else {
+                expect = 1
+            }
+            next
+        }
+
+        // Phase C: After value (',' or closing '}' / ']')
+        if expect == 1 {
+            if depth == 0 {
+                stop
+            }
+            if pos < 0 || pos >= src.len {
                 tape.err_pos = pos
                 return Err(JSON_ERR_SYNTAX)
             }
             c := src[pos]
-            top_kind := frame_kind[depth - 1]
+            top_kind := frame_kind[(depth - 1) & 31]
             if c == ',' {
                 pos += 1
                 if top_kind == 1u8 {
@@ -363,32 +430,67 @@ pub fn json_parse_tape(src: const u8[], tape: &JsonTape) -> i64 ! i32 {
                 }
             } else if c == '}' && top_kind == 1u8 {
                 depth -= 1
-                oidx := i64(frame_open[depth])
+                oidx := i64(frame_open[depth & 31])
                 cidx := json_push_tok(&tape, JsonKind.ObjEnd, pos, 1, i32(oidx))
                 if cidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
-                tape.tokens[oidx].jump = i32(cidx)
+                tape.tokens[oidx & 511].jump = i32(cidx)
                 pos += 1
-                expect = 1
+                if depth == 0 {
+                    stop
+                }
+                if pos >= 0 && pos < src.len && src[pos] == ',' {
+                    pos += 1
+                    if frame_kind[(depth - 1) & 31] == 1u8 {
+                        expect = 3
+                    } else {
+                        expect = 0
+                    }
+                } else {
+                    expect = 1
+                }
             } else if c == ']' && top_kind == 2u8 {
                 depth -= 1
-                aidx := i64(frame_open[depth])
+                aidx := i64(frame_open[depth & 31])
                 cidx := json_push_tok(&tape, JsonKind.ArrEnd, pos, 1, i32(aidx))
                 if cidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
-                tape.tokens[aidx].jump = i32(cidx)
+                tape.tokens[aidx & 511].jump = i32(cidx)
                 pos += 1
-                expect = 1
+                if depth == 0 {
+                    stop
+                }
+                if pos >= 0 && pos < src.len && src[pos] == ',' {
+                    pos += 1
+                    if frame_kind[(depth - 1) & 31] == 1u8 {
+                        expect = 3
+                    } else {
+                        expect = 0
+                    }
+                } else {
+                    expect = 1
+                }
             } else {
                 tape.err_pos = pos
                 return Err(JSON_ERR_SYNTAX)
             }
+            next
         }
+
+        // Phase D: Colon after whitespace-separated object key
+        if pos < 0 || pos >= src.len || src[pos] != ':' {
+            tape.err_pos = pos
+            return Err(JSON_ERR_SYNTAX)
+        }
+        pos += 1
+        expect = 0
     }
 
-    pos = json_skip_ws(src, pos)
+    if pos >= 0 && pos < src.len && src[pos] <= 32u8 {
+        pos = json_skip_ws(src, pos)
+    }
     if pos != n {
         tape.err_pos = pos
         return Err(JSON_ERR_TRAILING)

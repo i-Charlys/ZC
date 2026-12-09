@@ -493,8 +493,68 @@ static inline void zc_sc_ghost_sparse_helper(void *raw) {
     ctx->stats.throttle_spins = spins;
 }
 
-/* 1a: Ghost-Core accelerated sparse-gather walk (100% bit-exact vs serial). */
-static inline uint64_t zc_sc_ghost_sparse_walk(
+#ifndef ZC_SC_GHOST_SPAWN_MIN_BYTES
+#  define ZC_SC_GHOST_SPAWN_MIN_BYTES ((size_t)24u * 1024u * 1024u)
+#endif
+
+/* 1a (inline): Single-thread inline software prefetch walk (0 thread-spawn overhead).
+ * Optimal when `table` fits inside L3 / SoC System-Level Cache (<= 24 MiB). */
+static inline uint64_t zc_sc_ghost_sparse_walk_inline(
+    const uint32_t *indices,
+    size_t n_steps,
+    const ZcScGhostNode *table,
+    size_t table_len,
+    uint64_t init_state,
+    size_t lookahead,
+    ZcScGhostStats *out_stats
+) {
+    if (out_stats != NULL) {
+        memset(out_stats, 0, sizeof(*out_stats));
+    }
+    if (indices == NULL || table == NULL || n_steps == 0u || table_len == 0u) {
+        return init_state;
+    }
+
+    size_t pf_dist = (lookahead == 0u) ? 32u : lookahead;
+    if (pf_dist > 32u) {
+        pf_dist = 32u;
+    }
+    size_t pf_limit = (n_steps > pf_dist) ? (n_steps - pf_dist) : 0u;
+    uint64_t state = init_state;
+    size_t i = 0u;
+
+    for (; i < pf_limit; ++i) {
+        size_t pf_idx = (size_t)indices[i + pf_dist];
+        if (pf_idx >= table_len) {
+            pf_idx %= table_len;
+        }
+        zc_sc_prefetch_ro(&table[pf_idx]);
+
+        size_t idx = (size_t)indices[i];
+        if (idx >= table_len) {
+            idx %= table_len;
+        }
+        state = zc_sc_ghost_mix_node(state, &table[idx]);
+    }
+    for (; i < n_steps; ++i) {
+        size_t idx = (size_t)indices[i];
+        if (idx >= table_len) {
+            idx %= table_len;
+        }
+        state = zc_sc_ghost_mix_node(state, &table[idx]);
+    }
+
+    if (out_stats != NULL) {
+        out_stats->prefetches_issued = (uint64_t)pf_limit;
+        out_stats->fast_forwards = 0u;
+        out_stats->throttle_spins = 0u;
+        out_stats->helper_spawned = 0u;
+    }
+    return state;
+}
+
+/* 1a (forced helper): Always spawns helper run-ahead core + main-core inline prefetch. */
+static inline uint64_t zc_sc_ghost_sparse_walk_forced(
     const uint32_t *indices,
     size_t n_steps,
     const ZcScGhostNode *table,
@@ -524,9 +584,28 @@ static inline uint64_t zc_sc_ghost_sparse_walk(
     ZcScThread helper;
     bool spawned = zc_sc_thread_spawn(&helper, zc_sc_ghost_sparse_helper, &ctx);
 
+    const size_t pf_dist = 16u;
+    size_t pf_limit = (n_steps > pf_dist) ? (n_steps - pf_dist) : 0u;
     uint64_t state = init_state;
-    for (size_t i = 0u; i < n_steps; ++i) {
-        if ((i & 15u) == 0u) {
+    size_t i = 0u;
+    for (; i < pf_limit; ++i) {
+        if ((i & 63u) == 0u) {
+            zc_sc_u64_store_rlx(&ctx.main_step, (uint64_t)i);
+        }
+        size_t pf_idx = (size_t)indices[i + pf_dist];
+        if (pf_idx >= table_len) {
+            pf_idx %= table_len;
+        }
+        zc_sc_prefetch_ro(&table[pf_idx]);
+
+        size_t idx = (size_t)indices[i];
+        if (idx >= table_len) {
+            idx %= table_len;
+        }
+        state = zc_sc_ghost_mix_node(state, &table[idx]);
+    }
+    for (; i < n_steps; ++i) {
+        if ((i & 63u) == 0u) {
             zc_sc_u64_store_rlx(&ctx.main_step, (uint64_t)i);
         }
         size_t idx = (size_t)indices[i];
@@ -545,6 +624,44 @@ static inline uint64_t zc_sc_ghost_sparse_walk(
         out_stats->helper_spawned = spawned ? 1u : 0u;
     }
     return state;
+}
+
+/* 1a: Ghost-Core accelerated sparse-gather walk (100% bit-exact vs serial).
+ * Preserves backwards-compatible helper-thread spawn semantics for callers/tests. */
+static inline uint64_t zc_sc_ghost_sparse_walk(
+    const uint32_t *indices,
+    size_t n_steps,
+    const ZcScGhostNode *table,
+    size_t table_len,
+    uint64_t init_state,
+    size_t lookahead,
+    ZcScGhostStats *out_stats
+) {
+    return zc_sc_ghost_sparse_walk_forced(
+        indices, n_steps, table, table_len, init_state, lookahead, out_stats);
+}
+
+/* 1a (auto SLC/L3 guard): Uses zero-spawn inline software prefetch when the table
+ * fits in L3/SLC (<= ZC_SC_GHOST_SPAWN_MIN_BYTES, default 24 MiB), and launches
+ * the Ghost-Core helper thread automatically for DRAM-spilling tables (> 24 MiB). */
+static inline uint64_t zc_sc_ghost_sparse_walk_auto(
+    const uint32_t *indices,
+    size_t n_steps,
+    const ZcScGhostNode *table,
+    size_t table_len,
+    uint64_t init_state,
+    size_t lookahead,
+    ZcScGhostStats *out_stats
+) {
+    size_t ws_bytes = (table_len <= (SIZE_MAX / sizeof(ZcScGhostNode)))
+        ? (table_len * sizeof(ZcScGhostNode))
+        : SIZE_MAX;
+    if (ws_bytes <= (size_t)ZC_SC_GHOST_SPAWN_MIN_BYTES) {
+        return zc_sc_ghost_sparse_walk_inline(
+            indices, n_steps, table, table_len, init_state, lookahead, out_stats);
+    }
+    return zc_sc_ghost_sparse_walk_forced(
+        indices, n_steps, table, table_len, init_state, lookahead, out_stats);
 }
 
 /* 1b: Serial reference for true pointer-chasing linked chain walk. */

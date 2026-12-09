@@ -2467,6 +2467,42 @@ class TypeChecker:
                     span=fdef.return_type.span if fdef.return_type is not None else fdef.span,
                 )
 
+        # Validate `#[memo(N)]` and `#[memo_ring(K)]` static memoization attributes
+        memo_attrs = [a for a in fdef.attrs if a.name in ("memo", "memo_ring")]
+        if len(memo_attrs) > 1:
+            raise ZcError.single(
+                code="E2051",
+                message=f"function `{fdef.name}` cannot have multiple `#[memo]` / `#[memo_ring]` attributes",
+                span=memo_attrs[1].span,
+            )
+        if memo_attrs:
+            ma = memo_attrs[0]
+            if len(ma.args) != 1 or not isinstance(ma.args[0].value, int) or ma.args[0].key not in (None, "cap", "size"):
+                raise ZcError.single(
+                    code="E2051",
+                    message=f"`#[{ma.name}(N)]` on `{fdef.name}` requires a single positive integer capacity `N`",
+                    span=ma.span,
+                )
+            cap_n = ma.args[0].value
+            if cap_n < 1 or cap_n > 1048576:
+                raise ZcError.single(
+                    code="E2051",
+                    message=f"`#[{ma.name}({cap_n})]` on `{fdef.name}` capacity must be in 1..=1048576",
+                    span=ma.args[0].span,
+                )
+            if len(params) != 1 or not is_int_type(params[0].ty) or params[0].by_ref:
+                raise ZcError.single(
+                    code="E2051",
+                    message=f"`#[{ma.name}({cap_n})]` on `{fdef.name}` requires exactly one by-value integer parameter",
+                    span=ma.span,
+                )
+            if not is_scalar(ret_ty) or is_unit_or_void(ret_ty):
+                raise ZcError.single(
+                    code="E2051",
+                    message=f"`#[{ma.name}({cap_n})]` on `{fdef.name}` requires a non-void scalar return type, found `{ret_ty.pretty()}`",
+                    span=ma.span,
+                )
+
         fn_ty = FnTy(params=tuple(p.ty for p in params), return_type=ret_ty)
         return FnTypeInfo(
             name=fdef.name,
@@ -5012,6 +5048,19 @@ class TypeChecker:
                     message=f"array index must be integer, found `{idx_ty.pretty()}`",
                     span=expr.index.span,
                 )
+            if isinstance(target_ty, FixedArrayTy) and not is_error_type(idx_ty):
+                const_idx = self._eval_const_int_expr(expr.index)
+                if const_idx is None and isinstance(expr.index, CastExpr):
+                    const_idx = self._eval_const_int_expr(expr.index.expr)
+                if const_idx is not None and (const_idx < 0 or const_idx >= target_ty.size):
+                    raise ZcError.single(
+                        code="E2050",
+                        message=(
+                            f"static out-of-bounds array index {const_idx} for fixed array "
+                            f"`{target_ty.pretty()}` of length {target_ty.size} (valid range: 0..{target_ty.size})"
+                        ),
+                        span=expr.index.span,
+                    )
             return self._record_expr(expr, target_ty.elem)
 
         if isinstance(expr, SubSliceExpr):

@@ -812,9 +812,10 @@ class FnAaraCertificate:
     aara_lp_rows: int
     aara_lp_cols: int
     lp_matrix_int: Optional[Dict[str, Any]]
+    max_depth_cert: Optional[str] = None
 
     def to_json_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "fn_name": self.fn_name,
             "size_param": self.size_param,
             "degree": self.degree,
@@ -830,6 +831,9 @@ class FnAaraCertificate:
             "aara_lp_cols": self.aara_lp_cols,
             "lp_matrix_int": self.lp_matrix_int,
         }
+        if self.max_depth_cert is not None:
+            out["max_depth_cert"] = self.max_depth_cert
+        return out
 
 
 @dataclass(frozen=True)
@@ -1085,6 +1089,11 @@ class _RecCallRecord:
     local_net_before: _SymPoly
     is_in_halving_guard: bool
     span: SourceSpan
+    arg_exprs: Tuple[Expr, ...] = ()
+    active_guards: Tuple[Tuple[str, str, str], ...] = ()
+    active_midpoints: Tuple[Tuple[str, str, str], ...] = ()
+    active_var_offsets: Tuple[Tuple[str, str, int], ...] = ()
+    active_pos_vars: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -1108,6 +1117,8 @@ class _FnAnalysisData:
     invalid_poly_expr: Optional[str] = None
     invalid_poly_kind: Optional[str] = None
     negative_vararray_cap_expr: Optional[str] = None
+    diff_variant_desc: Optional[str] = None
+    max_depth_cert: Optional[str] = None
 
 
 def _format_expr_short(expr: Expr) -> str:
@@ -1887,12 +1898,9 @@ class _AaraVerifier:
             if not data.has_base_case:
                 # Infinite recursion without base case
                 add_row([0] * num_cols, _FRAME_CALL_BYTES)
-            elif data.size_param is None or data.size_param_idx is None:
-                # Recursion with no inferred size parameter
-                add_row([0] * num_cols, _FRAME_CALL_BYTES)
             else:
                 self._emit_recursion_constraints(
-                    data, deg, num_cols, add_row, add_poly_dominance
+                    fdef, data, deg, num_cols, add_row, add_poly_dominance
                 )
 
         # If budget K is specified, add Phi(n_eval) <= K  <=>  -c^T x >= -K
@@ -2062,8 +2070,9 @@ class _AaraVerifier:
         coeffs_int = {name: val for name, val in zip(bnames, res.x_int)}
         hwm_eval_q = eval_phi_q(res.x_q, deg, n_eval)
         hwm_bytes_const = ceil_fraction(hwm_eval_q)
+        effective_size_param = data.diff_variant_desc or data.size_param
         hwm_expr_desc = self._format_potential_desc(
-            bnames, res.x_q, data.size_param or "n"
+            bnames, res.x_q, effective_size_param or "n"
         )
 
         lp_matrix_int: Optional[Dict[str, Any]] = None
@@ -2082,7 +2091,7 @@ class _AaraVerifier:
 
         return FnAaraCertificate(
             fn_name=fdef.name,
-            size_param=data.size_param,
+            size_param=effective_size_param,
             degree=deg,
             coeffs_q=coeffs_q,
             denom=res.Dp,
@@ -2095,42 +2104,301 @@ class _AaraVerifier:
             aara_lp_rows=len(A_rows),
             aara_lp_cols=num_cols,
             lp_matrix_int=lp_matrix_int,
+            max_depth_cert=data.max_depth_cert,
         )
+
+    @staticmethod
+    def _guards_prove_lt(guards: Sequence[Tuple[str, str, str]], lo: str, hi: str) -> bool:
+        """Return True iff transitive relational closure of `guards` proves `lo < hi`."""
+        # BFS over graph where edges are (u, strict, v) for u < v (strict=True) or u <= v (strict=False)
+        adj: Dict[str, List[Tuple[str, bool]]] = {}
+        for a, op, b in guards:
+            if op == "<":
+                adj.setdefault(a, []).append((b, True))
+            elif op == "<=":
+                adj.setdefault(a, []).append((b, False))
+        # State: (node, seen_strict)
+        visited: Set[Tuple[str, bool]] = {(lo, False)}
+        queue: List[Tuple[str, bool]] = [(lo, False)]
+        while queue:
+            u, st = queue.pop(0)
+            for v, edge_st in adj.get(u, ()):
+                nst = st or edge_st
+                if v == hi and nst:
+                    return True
+                if (v, nst) not in visited:
+                    visited.add((v, nst))
+                    queue.append((v, nst))
+        return False
+
+    @staticmethod
+    def _guards_prove_le(guards: Sequence[Tuple[str, str, str]], a_v: str, b_v: str) -> bool:
+        """Return True iff transitive relational closure of `guards` proves `a_v <= b_v`."""
+        if a_v == b_v:
+            return True
+        adj: Dict[str, List[str]] = {}
+        for a, op, b in guards:
+            if op in ("<", "<="):
+                adj.setdefault(a, []).append(b)
+        visited: Set[str] = {a_v}
+        queue: List[str] = [a_v]
+        while queue:
+            u = queue.pop(0)
+            for v in adj.get(u, ()):
+                if v == b_v:
+                    return True
+                if v not in visited:
+                    visited.add(v)
+                    queue.append(v)
+        return False
+
+    def _resolve_var_offset_expr(
+        self, expr: Expr, var_offsets: Dict[str, Tuple[str, int]]
+    ) -> Optional[Tuple[str, int]]:
+        """Resolve `expr` into `(base_var, const_offset)` if it is `var + c` or `var - c`."""
+        if isinstance(expr, CastExpr):
+            return self._resolve_var_offset_expr(expr.expr, var_offsets)
+        if isinstance(expr, IdentExpr):
+            if expr.name in var_offsets:
+                return var_offsets[expr.name]
+            return (expr.name, 0)
+        if isinstance(expr, BinExpr) and expr.op in ("+", "-"):
+            if isinstance(expr.right, LitExpr) and expr.right.kind == "int" and isinstance(expr.right.value, int):
+                base = self._resolve_var_offset_expr(expr.left, var_offsets)
+                if base is not None:
+                    d = expr.right.value if expr.op == "+" else -expr.right.value
+                    return (base[0], base[1] + d)
+            if expr.op == "+" and isinstance(expr.left, LitExpr) and expr.left.kind == "int" and isinstance(expr.left.value, int):
+                base = self._resolve_var_offset_expr(expr.right, var_offsets)
+                if base is not None:
+                    return (base[0], base[1] + expr.left.value)
+        return None
+
+    def _try_linear_diff_variant(
+        self, fdef: FnDef, data: _FnAnalysisData
+    ) -> Optional[Tuple[str, str, str]]:
+        """Check if a pair of integer parameters `(lo, hi)` forms a strictly decreasing
+        linear difference variant `D = hi - lo` guarded by `lo < hi` on ALL recursive calls.
+
+        Returns `(lo_name, hi_name, 'halving'|'linear')` if proved, else `None`.
+        """
+        finfo = self.tc.fns.get(fdef.name)
+        if finfo is None or not data.rec_calls:
+            return None
+        int_params = [(idx, p.name) for idx, p in enumerate(finfo.params) if is_int_type(p.ty)]
+        if len(int_params) < 2:
+            return None
+
+        for i_lo, lo_name in int_params:
+            for i_hi, hi_name in int_params:
+                if i_lo == i_hi:
+                    continue
+                all_ok = True
+                all_halving = True
+                for rc in data.rec_calls:
+                    if i_lo >= len(rc.arg_exprs) or i_hi >= len(rc.arg_exprs):
+                        all_ok = False
+                        break
+                    guards = rc.active_guards
+                    # Must be guarded by lo < hi (ensuring D = hi - lo >= 1 > 0)
+                    if not self._guards_prove_lt(guards, lo_name, hi_name):
+                        all_ok = False
+                        break
+                    mid_map: Dict[str, Tuple[str, str]] = {
+                        m: (ml, mh) for m, ml, mh in rc.active_midpoints
+                    }
+                    voff_map: Dict[str, Tuple[str, int]] = {
+                        v: (b, d) for v, b, d in rc.active_var_offsets
+                    }
+                    lo_arg = self._resolve_var_offset_expr(rc.arg_exprs[i_lo], voff_map)
+                    hi_arg = self._resolve_var_offset_expr(rc.arg_exprs[i_hi], voff_map)
+                    if lo_arg is None or hi_arg is None:
+                        all_ok = False
+                        break
+                    lb, ld = lo_arg
+                    hb, hd = hi_arg
+
+                    call_kind: Optional[str] = None
+                    # Case 1: Midpoint halving `(lo, mid - c)` with c >= 0 or `(mid + c, hi)` with c >= 1
+                    if lb == lo_name and ld >= 0 and hb in mid_map and mid_map[hb] == (lo_name, hi_name) and hd <= 0:
+                        call_kind = "halving"
+                    elif hb == hi_name and hd <= 0 and lb in mid_map and mid_map[lb] == (lo_name, hi_name) and ld >= 1:
+                        call_kind = "halving"
+                    # Case 2: Exact affine decrease `(lo + d_lo, hi + d_hi)` with d_hi - d_lo <= -1
+                    elif lb == lo_name and hb == hi_name and (hd - ld) <= -1:
+                        call_kind = "linear"
+                    # Case 3: Guarded partition pivot `p`:
+                    #   (lo + ld, p + hd) with ld >= 0 and (p < hi with hd <= 0 OR p <= hi with hd <= -1)
+                    #   (p + ld, hi + hd) with hd <= 0 and (lo < p with ld >= 0 OR lo <= p with ld >= 1)
+                    elif lb == lo_name and ld >= 0:
+                        if (hd <= 0 and self._guards_prove_lt(guards, hb, hi_name)) or (
+                            hd <= -1 and self._guards_prove_le(guards, hb, hi_name)
+                        ):
+                            call_kind = "linear"
+                    elif hb == hi_name and hd <= 0:
+                        if (ld >= 0 and self._guards_prove_lt(guards, lo_name, lb)) or (
+                            ld >= 1 and self._guards_prove_le(guards, lo_name, lb)
+                        ):
+                            call_kind = "linear"
+                    # Case 4: Both endpoints moved inward using guarded intermediates: lo <= lb and hb <= hi
+                    # with at least one strict inequality (lo < lb or hb < hi) or offset tightening
+                    if call_kind is None:
+                        lo_ge = (lb == lo_name and ld >= 0) or (
+                            ld >= 0 and self._guards_prove_le(guards, lo_name, lb)
+                        )
+                        hi_le = (hb == hi_name and hd <= 0) or (
+                            hd <= 0 and self._guards_prove_le(guards, hb, hi_name)
+                        )
+                        lo_gt = (lb == lo_name and ld >= 1) or (
+                            ld >= 0 and self._guards_prove_lt(guards, lo_name, lb)
+                        ) or (ld >= 1 and self._guards_prove_le(guards, lo_name, lb))
+                        hi_lt = (hb == hi_name and hd <= -1) or (
+                            hd <= 0 and self._guards_prove_lt(guards, hb, hi_name)
+                        ) or (hd <= -1 and self._guards_prove_le(guards, hb, hi_name))
+                        if lo_ge and hi_le and (lo_gt or hi_lt):
+                            call_kind = "linear"
+
+                    if call_kind is None:
+                        all_ok = False
+                        break
+                    if call_kind != "halving":
+                        all_halving = False
+
+                if all_ok:
+                    return (lo_name, hi_name, "halving" if all_halving else "linear")
+        return None
 
     def _emit_recursion_constraints(
         self,
+        fdef: FnDef,
         data: _FnAnalysisData,
         deg: int,
         num_cols: int,
         add_row: Any,
         add_poly_dominance: Any,
     ) -> None:
-        assert data.size_param_idx is not None
         p_idx = data.size_param_idx
 
-        # Group/inspect all recursive call records
+        # Check linear difference variant `(hi - lo)` first when pairwise param guard `lo < hi` is present
+        diff_res = self._try_linear_diff_variant(fdef, data)
+        if diff_res is not None:
+            lo_name, hi_name, diff_kind = diff_res
+            diff_label = f"({hi_name} - {lo_name})"
+            data.diff_variant_desc = diff_label
+            level_frame = _FRAME_CALL_BYTES
+            for rc in data.rec_calls:
+                fc = rc.frame_overhead.const_val()
+                if fc is not None:
+                    level_frame = max(level_frame, _FRAME_CALL_BYTES + fc)
+            ret_net = self.fn_return_net_bytes.get(data.fn_name, _SymPoly.zero())
+            net_per_elem = 0
+            if len(ret_net.binom) > 1 and ret_net.binom[1] > 0:
+                net_per_elem = ret_net.binom[1]
+
+            if diff_kind == "halving":
+                data.max_depth_cert = f"O(H({hi_name} - {lo_name})) [diff-variant halving]"
+                if deg == 0:
+                    add_row([0] * num_cols, level_frame)
+                elif len(data.rec_calls) >= 2 and net_per_elem > 0:
+                    row_elem = [0] * num_cols
+                    row_elem[1] = 1
+                    add_row(row_elem, net_per_elem)
+                    for n_k in (2, 4, 8, 16):
+                        bn = eval_basis_at(deg, n_k)
+                        bh = eval_basis_at(deg, n_k // 2)
+                        add_row(
+                            [bn[j] - 2 * bh[j] for j in range(num_cols)],
+                            level_frame + net_per_elem * (n_k - 1),
+                        )
+                else:
+                    row_1 = [0] * num_cols
+                    row_1[1] = 1
+                    row_1[2] = 1
+                    add_row(row_1, level_frame)
+                    for n_k in (2, 4, 8, 16):
+                        bn = eval_basis_at(deg, n_k)
+                        bh = eval_basis_at(deg, n_k // 2)
+                        add_row(
+                            [bn[j] - bh[j] for j in range(num_cols)],
+                            level_frame,
+                        )
+            else:
+                data.max_depth_cert = f"O({hi_name} - {lo_name}) [diff-variant linear]"
+                if deg == 0:
+                    add_row([0] * num_cols, level_frame)
+                else:
+                    row = [0] * num_cols
+                    row[1] = 1
+                    add_row(row, level_frame)
+                    for rc in data.rec_calls:
+                        shifted = _SymPoly(
+                            (0,) + rc.frame_overhead.binom[1:],
+                            0,
+                            0,
+                        )
+                        if not shifted.is_zero():
+                            add_poly_dominance(shifted)
+            return
+
+        # Group/inspect all recursive call records against single size_param
         halving_calls: List[_RecCallRecord] = []
         linear_dec_calls: List[_RecCallRecord] = []
         structural_calls: List[_RecCallRecord] = []
         bad_calls: List[_RecCallRecord] = []
 
-        for rc in data.rec_calls:
-            if p_idx >= len(rc.arg_rels):
-                bad_calls.append(rc)
-                continue
-            rel = rc.arg_rels[p_idx]
-            if rel.kind in ("n_half_floor", "n_half_ceil"):
-                halving_calls.append(rc)
-            elif rel.kind == "n_minus_const" and rel.val >= 1:
-                linear_dec_calls.append(rc)
-            elif rel.kind == "subterm" and rel.root_param == data.size_param:
-                structural_calls.append(rc)
+        finfo = self.tc.fns.get(fdef.name)
+        int_param_names = {p.name for p in finfo.params if is_int_type(p.ty)} if finfo else set()
+
+        if p_idx is not None:
+            for rc in data.rec_calls:
+                if p_idx >= len(rc.arg_rels):
+                    bad_calls.append(rc)
+                    continue
+                rel = rc.arg_rels[p_idx]
+                if rel.kind in ("n_half_floor", "n_half_ceil"):
+                    halving_calls.append(rc)
+                elif rel.kind == "n_minus_const" and rel.val >= 1:
+                    # Soundness guard: if `sp` is only upper-bounded by another param (`sp < other`)
+                    # and NOT lower-bounded (`sp not in active_pos_vars`), decrementing `sp` moves
+                    # AWAY from `other` (non-terminating `if lo < hi { f(lo - 1, hi) }`)!
+                    sp_name = data.size_param
+                    upper_only_against_param = (
+                        sp_name is not None
+                        and sp_name not in rc.active_pos_vars
+                        and any(
+                            a == sp_name and op in ("<", "<=") and b in int_param_names and b != sp_name
+                            for a, op, b in rc.active_guards
+                        )
+                        and not any(
+                            b == sp_name and op in ("<", "<=") and a in int_param_names and a != sp_name
+                            for a, op, b in rc.active_guards
+                        )
+                    )
+                    if upper_only_against_param:
+                        bad_calls.append(rc)
+                    else:
+                        linear_dec_calls.append(rc)
+                elif rel.kind == "subterm" and rel.root_param == data.size_param:
+                    structural_calls.append(rc)
+                else:
+                    bad_calls.append(rc)
+        else:
+            bad_calls = list(data.rec_calls)
+
+        if not bad_calls:
+            sp_lbl = data.size_param or "n"
+            if halving_calls and not linear_dec_calls and not structural_calls:
+                data.max_depth_cert = f"O(H({sp_lbl}))"
             else:
-                bad_calls.append(rc)
+                data.max_depth_cert = f"O({sp_lbl})"
 
         # Any non-decreasing or unknown recursive call -> immediate infeasibility row
         for rc in bad_calls:
-            rel = rc.arg_rels[p_idx] if p_idx < len(rc.arg_rels) else _IntRelation("unknown")
+            rel = (
+                rc.arg_rels[p_idx]
+                if (p_idx is not None and p_idx < len(rc.arg_rels))
+                else _IntRelation("unknown")
+            )
             step_cost = _FRAME_CALL_BYTES + (rc.frame_overhead.const_val() or 0)
             if rel.kind == "n_plus_const" and rel.val >= 1 and deg >= 1:
                 # Phi(0) - Phi(c) >= step_cost -> all coefficients <= 0, RHS > 0 -> Farkas!
@@ -2376,6 +2644,10 @@ class _FnBodyWalker:
 
         self.int_rels: Dict[str, _IntRelation] = {}
         self.nonneg_vars: Set[str] = set()
+        self.pos_vars: Set[str] = set()
+        self.rel_guards: Set[Tuple[str, str, str]] = set()
+        self.midpoints: Dict[str, Tuple[str, str]] = {}
+        self.var_offsets: Dict[str, Tuple[str, int]] = {}
         self.arr_caps: Dict[str, _SymPoly] = {}
         self.struct_sizes: Dict[str, _SymPoly] = {}
         self.vm_arrs: Set[str] = set()
@@ -2422,6 +2694,8 @@ class _FnBodyWalker:
             self.has_base_case = True
         elif not always_ret and not self._block_has_rec_call(self.fdef.body):
             self.has_base_case = True
+        elif not self.has_base_case and self._has_nonrecursive_return_path(self.fdef.body):
+            self.has_base_case = True
         return _FnAnalysisData(
             fn_name=self.fdef.name,
             size_param=self.size_param,
@@ -2443,6 +2717,74 @@ class _FnBodyWalker:
             invalid_poly_kind=self.invalid_poly_kind,
             negative_vararray_cap_expr=self.negative_vararray_cap_expr,
         )
+
+    def _has_nonrecursive_return_path(self, block: Block) -> bool:
+        """Return True iff there exists a control-flow path exiting `block` without self-recursion."""
+        for st in block.stmts:
+            if isinstance(st, ReturnStmt):
+                return not self._block_has_rec_call(st.value)
+            if isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
+                ife = st.expr
+                if self._block_has_rec_call(ife.cond) or any(
+                    self._block_has_rec_call(ci.init) for ci in ife.cond_inits
+                ):
+                    return False
+                then_has_nr_ret = self._block_has_nonrec_early_return(ife.then_block)
+                if then_has_nr_ret:
+                    return True
+                if ife.else_branch is not None:
+                    if isinstance(ife.else_branch, Block):
+                        if self._block_has_nonrec_early_return(ife.else_branch):
+                            return True
+                    elif not self._block_has_rec_call(ife.else_branch) and self._expr_always_returns(ife.else_branch):
+                        return True
+                    # If both branches always return and neither has a non-recursive return, no fallthrough
+                    if self._block_always_returns(ife.then_block) and (
+                        self._block_always_returns(ife.else_branch)
+                        if isinstance(ife.else_branch, Block)
+                        else self._expr_always_returns(ife.else_branch)
+                    ):
+                        return False
+                # Otherwise, at least one branch may fall through without recursing if its condition isn't taken
+                # Check if skipping/falling through skips recursion:
+                if ife.else_branch is None:
+                    continue  # Taking implicit else skips the `if` body and continues!
+                # Two-armed if where at least one arm falls through without recursing:
+                then_fall_nr = (not self._block_always_returns(ife.then_block)) and (
+                    not self._block_has_rec_call(ife.then_block)
+                )
+                else_fall_nr = (
+                    (not self._block_always_returns(ife.else_branch))
+                    if isinstance(ife.else_branch, Block)
+                    else (not self._expr_always_returns(ife.else_branch))
+                ) and (not self._block_has_rec_call(ife.else_branch))
+                if then_fall_nr or else_fall_nr:
+                    continue
+                return False
+            if self._stmt_has_rec_call(st):
+                return False
+        if block.tail_expr is not None:
+            te = block.tail_expr
+            if isinstance(te, IfExpr):
+                if self._block_has_rec_call(te.cond):
+                    return False
+                if self._has_nonrecursive_return_path(te.then_block):
+                    return True
+                if te.else_branch is None:
+                    return True
+                if isinstance(te.else_branch, Block):
+                    return self._has_nonrecursive_return_path(te.else_branch)
+                return not self._block_has_rec_call(te.else_branch)
+            return not self._block_has_rec_call(te)
+        return True
+
+    def _block_has_nonrec_early_return(self, block: Block) -> bool:
+        for st in block.stmts:
+            if isinstance(st, ReturnStmt):
+                return not self._block_has_rec_call(st.value)
+            if self._stmt_has_rec_call(st):
+                return False
+        return False
 
     def _block_has_rec_call(self, expr: Optional[Expr]) -> bool:
         if expr is None:
@@ -2717,7 +3059,7 @@ class _FnBodyWalker:
         r = rel if rel is not None else self._eval_int_rel(expr)
         if r.kind == "const" and r.val >= 0:
             return True
-        if isinstance(expr, IdentExpr) and expr.name in self.nonneg_vars:
+        if isinstance(expr, IdentExpr) and (expr.name in self.nonneg_vars or expr.name in self.pos_vars):
             return True
         if isinstance(expr, CastExpr):
             if is_unsigned_int_type(self.tc.type_of(expr.expr)):
@@ -2734,6 +3076,200 @@ class _FnBodyWalker:
         if isinstance(expr, BinExpr) and expr.op in ("+", "*"):
             return self._is_expr_nonneg(expr.left) and self._is_expr_nonneg(expr.right)
         return False
+
+    def _is_expr_pos(self, expr: Expr, rel: Optional[_IntRelation] = None) -> bool:
+        """Return True iff `expr` is statically provably `>= 1`."""
+        r = rel if rel is not None else self._eval_int_rel(expr)
+        if r.kind == "const" and r.val >= 1:
+            return True
+        if isinstance(expr, IdentExpr) and expr.name in self.pos_vars:
+            return True
+        if isinstance(expr, CastExpr):
+            return self._is_expr_pos(expr.expr)
+        if isinstance(expr, BinExpr):
+            if expr.op == "+":
+                return (
+                    (self._is_expr_pos(expr.left) and self._is_expr_nonneg(expr.right))
+                    or (self._is_expr_nonneg(expr.left) and self._is_expr_pos(expr.right))
+                )
+            if expr.op == "*":
+                return self._is_expr_pos(expr.left) and self._is_expr_pos(expr.right)
+        return False
+
+    def _extract_pos_vars(
+        self, cond: Expr, *, negate: bool = False
+    ) -> Set[str]:
+        """Extract variables statically proven `>= 1` under `cond` (or `not cond` if `negate`)."""
+        out: Set[str] = set()
+
+        def _rhs_is_pos_lb(e: Expr, strict: bool) -> bool:
+            r = self._eval_int_rel(e)
+            if r.kind == "const":
+                return r.val >= (0 if strict else 1)
+            if strict:
+                return self._is_expr_nonneg(e, r)
+            return self._is_expr_pos(e, r)
+
+        def _check_cmp(left: Expr, op: str, right: Expr) -> None:
+            if not negate:
+                if op in (">=", ">") and isinstance(left, IdentExpr) and _rhs_is_pos_lb(right, op == ">"):
+                    out.add(left.name)
+                elif op in ("<=", "<") and isinstance(right, IdentExpr) and _rhs_is_pos_lb(left, op == "<"):
+                    out.add(right.name)
+                elif op == "==":
+                    if isinstance(left, IdentExpr) and _rhs_is_pos_lb(right, False):
+                        out.add(left.name)
+                    if isinstance(right, IdentExpr) and _rhs_is_pos_lb(left, False):
+                        out.add(right.name)
+            else:
+                if op in ("<", "<=") and isinstance(left, IdentExpr) and _rhs_is_pos_lb(right, op == "<="):
+                    out.add(left.name)
+                elif op in (">", ">=") and isinstance(right, IdentExpr) and _rhs_is_pos_lb(left, op == ">="):
+                    out.add(right.name)
+
+        if isinstance(cond, UnaryExpr) and cond.op in ("!", "not"):
+            return self._extract_pos_vars(cond.operand, negate=not negate)
+        if isinstance(cond, BinExpr):
+            if not negate and cond.op in ("&&", "and"):
+                out |= self._extract_pos_vars(cond.left, negate=False)
+                out |= self._extract_pos_vars(cond.right, negate=False)
+                return out
+            if negate and cond.op in ("||", "or"):
+                out |= self._extract_pos_vars(cond.left, negate=True)
+                out |= self._extract_pos_vars(cond.right, negate=True)
+                return out
+            _check_cmp(cond.left, cond.op, cond.right)
+        elif isinstance(cond, ChainedCmpExpr) and not negate:
+            for idx_op, op in enumerate(cond.ops):
+                _check_cmp(cond.operands[idx_op], op, cond.operands[idx_op + 1])
+        return out
+
+    def _extract_rel_guards(
+        self, cond: Expr, *, negate: bool = False
+    ) -> Set[Tuple[str, str, str]]:
+        """Extract simple pairwise integer ordering facts `(a, '<'|'<=', b)` from `cond`."""
+        out: Set[Tuple[str, str, str]] = set()
+
+        def _check_cmp(left: Expr, op: str, right: Expr) -> None:
+            if not (isinstance(left, IdentExpr) and isinstance(right, IdentExpr)):
+                return
+            a, b = left.name, right.name
+            if not negate:
+                if op == "<":
+                    out.add((a, "<", b))
+                elif op == "<=":
+                    out.add((a, "<=", b))
+                elif op == ">":
+                    out.add((b, "<", a))
+                elif op == ">=":
+                    out.add((b, "<=", a))
+                elif op == "==":
+                    out.add((a, "<=", b))
+                    out.add((b, "<=", a))
+            else:
+                if op == ">=":
+                    out.add((a, "<", b))
+                elif op == ">":
+                    out.add((a, "<=", b))
+                elif op == "<=":
+                    out.add((b, "<", a))
+                elif op == "<":
+                    out.add((b, "<=", a))
+
+        if isinstance(cond, UnaryExpr) and cond.op in ("!", "not"):
+            return self._extract_rel_guards(cond.operand, negate=not negate)
+        if isinstance(cond, BinExpr):
+            if not negate and cond.op in ("&&", "and"):
+                out |= self._extract_rel_guards(cond.left, negate=False)
+                out |= self._extract_rel_guards(cond.right, negate=False)
+                return out
+            if negate and cond.op in ("||", "or"):
+                out |= self._extract_rel_guards(cond.left, negate=True)
+                out |= self._extract_rel_guards(cond.right, negate=True)
+                return out
+            _check_cmp(cond.left, cond.op, cond.right)
+        elif isinstance(cond, ChainedCmpExpr) and not negate:
+            for idx_op, op in enumerate(cond.ops):
+                _check_cmp(cond.operands[idx_op], op, cond.operands[idx_op + 1])
+        return out
+
+    def _detect_midpoint(self, expr: Expr) -> Optional[Tuple[str, str]]:
+        """Detect `lo + (hi - lo) / 2`, `lo + ((hi - lo) >> 1)`, `(lo + hi) / 2`, or `(lo + hi) >> 1`."""
+        def _is_half_diff(e: Expr) -> Optional[Tuple[str, str]]:
+            if isinstance(e, BinExpr) and (
+                (e.op == "/" and isinstance(e.right, LitExpr) and e.right.kind == "int" and e.right.value == 2)
+                or (e.op == ">>" and isinstance(e.right, LitExpr) and e.right.kind == "int" and e.right.value == 1)
+            ):
+                if isinstance(e.left, BinExpr) and e.left.op == "-":
+                    if isinstance(e.left.left, IdentExpr) and isinstance(e.left.right, IdentExpr):
+                        return (e.left.right.name, e.left.left.name)  # (lo, hi)
+            return None
+
+        if isinstance(expr, CastExpr):
+            return self._detect_midpoint(expr.expr)
+        if isinstance(expr, BinExpr) and expr.op == "+":
+            if isinstance(expr.left, IdentExpr):
+                hd = _is_half_diff(expr.right)
+                if hd is not None and hd[0] == expr.left.name:
+                    return hd
+            if isinstance(expr.right, IdentExpr):
+                hd = _is_half_diff(expr.left)
+                if hd is not None and hd[0] == expr.right.name:
+                    return hd
+        if isinstance(expr, BinExpr) and (
+            (expr.op == "/" and isinstance(expr.right, LitExpr) and expr.right.kind == "int" and expr.right.value == 2)
+            or (expr.op == ">>" and isinstance(expr.right, LitExpr) and expr.right.kind == "int" and expr.right.value == 1)
+        ):
+            if isinstance(expr.left, BinExpr) and expr.left.op == "+":
+                if isinstance(expr.left.left, IdentExpr) and isinstance(expr.left.right, IdentExpr):
+                    a, b = expr.left.left.name, expr.left.right.name
+                    if _AaraVerifier._guards_prove_lt(list(self.rel_guards), a, b):
+                        return (a, b)
+                    if _AaraVerifier._guards_prove_lt(list(self.rel_guards), b, a):
+                        return (b, a)
+        return None
+
+    def _detect_var_offset(self, expr: Expr) -> Optional[Tuple[str, int]]:
+        """Detect `v`, `v + k`, or `v - k` for tracking derived local variables."""
+        if isinstance(expr, CastExpr):
+            return self._detect_var_offset(expr.expr)
+        if isinstance(expr, IdentExpr):
+            if expr.name in self.var_offsets:
+                return self.var_offsets[expr.name]
+            return (expr.name, 0)
+        if isinstance(expr, BinExpr) and expr.op in ("+", "-"):
+            if isinstance(expr.right, LitExpr) and expr.right.kind == "int" and isinstance(expr.right.value, int):
+                b = self._detect_var_offset(expr.left)
+                if b is not None:
+                    return (b[0], b[1] + (expr.right.value if expr.op == "+" else -expr.right.value))
+            if expr.op == "+" and isinstance(expr.left, LitExpr) and expr.left.kind == "int" and isinstance(expr.left.value, int):
+                b = self._detect_var_offset(expr.right)
+                if b is not None:
+                    return (b[0], b[1] + expr.left.value)
+        return None
+
+    def _apply_callee_ensures_guards(self, var_name: str, call: CallExpr) -> None:
+        """Extract relational guards on `var_name` from `ensures(...)` on the called function."""
+        ct = self.tc.call_targets.get(id(call))
+        if ct is None or ct.kind != "fn":
+            return
+        callee_def = self.v.fn_defs.get(ct.name)
+        callee_info = self.tc.fns.get(ct.name)
+        if callee_def is None or callee_info is None or not callee_def.ensures:
+            return
+        subst: Dict[str, str] = {"result": var_name}
+        for p, arg in zip(callee_info.params, call.args):
+            if isinstance(arg, IdentExpr):
+                subst[p.name] = arg.name
+        for ens in callee_def.ensures:
+            for a, op, b in self._extract_rel_guards(ens, negate=False):
+                if a in subst and b in subst:
+                    self.rel_guards.add((subst[a], op, subst[b]))
+            if "result" in self._extract_pos_vars(ens, negate=False):
+                self.pos_vars.add(var_name)
+                self.nonneg_vars.add(var_name)
+            if "result" in self._extract_nonneg_vars(ens, negate=False):
+                self.nonneg_vars.add(var_name)
 
     def _try_rel_to_nonneg_sympoly(self, rel: _IntRelation) -> Optional[_SymPoly]:
         if rel.kind == "const":
@@ -2880,6 +3416,10 @@ class _FnBodyWalker:
                     self.int_rels[vname] = ub_rel
         for vname in self._extract_nonneg_vars(cond, negate=negate):
             self.nonneg_vars.add(vname)
+        for vname in self._extract_pos_vars(cond, negate=negate):
+            self.pos_vars.add(vname)
+            self.nonneg_vars.add(vname)
+        self.rel_guards |= self._extract_rel_guards(cond, negate=negate)
 
     def _rel_to_nonneg_sympoly(self, rel: _IntRelation, span: SourceSpan) -> Optional[_SymPoly]:
         if rel.kind == "const":
@@ -2946,8 +3486,23 @@ class _FnBodyWalker:
         for mv in names:
             self.int_rels.pop(mv, None)
             self.nonneg_vars.discard(mv)
+            self.pos_vars.discard(mv)
             self.arr_caps.pop(mv, None)
             self.struct_sizes.pop(mv, None)
+            self.midpoints.pop(mv, None)
+            self.var_offsets.pop(mv, None)
+        if names:
+            self.rel_guards = {
+                (a, op, b) for (a, op, b) in self.rel_guards if a not in names and b not in names
+            }
+            self.midpoints = {
+                m: (lo, hi) for m, (lo, hi) in self.midpoints.items()
+                if m not in names and lo not in names and hi not in names
+            }
+            self.var_offsets = {
+                v: (b, d) for v, (b, d) in self.var_offsets.items()
+                if v not in names and b not in names
+            }
 
     def _collect_mutated_outer_vars(
         self, node: Union[Block, Expr, Stmt], *, local_decls: Optional[Set[str]] = None
@@ -3109,6 +3664,10 @@ class _FnBodyWalker:
     ) -> Tuple[_SymTrace, bool]:
         saved_int = dict(self.int_rels)
         saved_nonneg = set(self.nonneg_vars)
+        saved_pos = set(self.pos_vars)
+        saved_rel_guards = set(self.rel_guards)
+        saved_midpoints = dict(self.midpoints)
+        saved_var_offsets = dict(self.var_offsets)
         saved_arr = dict(self.arr_caps)
         saved_struct = dict(self.struct_sizes)
         saved_sub = dict(self.subterm_of)
@@ -3140,6 +3699,11 @@ class _FnBodyWalker:
                             local_net_before=rc.local_net_before,
                             is_in_halving_guard=rc.is_in_halving_guard,
                             span=rc.span,
+                            arg_exprs=rc.arg_exprs,
+                            active_guards=rc.active_guards,
+                            active_midpoints=rc.active_midpoints,
+                            active_var_offsets=rc.active_var_offsets,
+                            active_pos_vars=rc.active_pos_vars,
                         )
             if st_ret:
                 always_ret = True
@@ -3166,11 +3730,20 @@ class _FnBodyWalker:
                                 local_net_before=rc.local_net_before,
                                 is_in_halving_guard=rc.is_in_halving_guard,
                                 span=rc.span,
+                                arg_exprs=rc.arg_exprs,
+                                active_guards=rc.active_guards,
+                                active_midpoints=rc.active_midpoints,
+                                active_var_offsets=rc.active_var_offsets,
+                                active_pos_vars=rc.active_pos_vars,
                             )
 
         mutated_outer = self._collect_mutated_outer_vars(block)
         self.int_rels = saved_int
         self.nonneg_vars = saved_nonneg
+        self.pos_vars = saved_pos
+        self.rel_guards = saved_rel_guards
+        self.midpoints = saved_midpoints
+        self.var_offsets = saved_var_offsets
         self.arr_caps = saved_arr
         self.struct_sizes = saved_struct
         self.subterm_of = saved_sub
@@ -3212,10 +3785,30 @@ class _FnBodyWalker:
                 else:
                     rel = self._eval_int_rel(stmt.init)
                     self.int_rels[name] = rel
-                    if self._is_expr_nonneg(stmt.init, rel):
+                    if self._is_expr_pos(stmt.init, rel):
+                        self.pos_vars.add(name)
+                        self.nonneg_vars.add(name)
+                    elif self._is_expr_nonneg(stmt.init, rel):
+                        self.pos_vars.discard(name)
                         self.nonneg_vars.add(name)
                     else:
+                        self.pos_vars.discard(name)
                         self.nonneg_vars.discard(name)
+                    mp = self._detect_midpoint(stmt.init)
+                    if mp is not None:
+                        self.midpoints[name] = mp
+                        self.rel_guards.add((mp[0], "<=", name))
+                        if _AaraVerifier._guards_prove_lt(list(self.rel_guards), mp[0], mp[1]):
+                            self.rel_guards.add((name, "<", mp[1]))
+                    else:
+                        self.midpoints.pop(name, None)
+                    voff = self._detect_var_offset(stmt.init)
+                    if voff is not None and voff[0] != name:
+                        self.var_offsets[name] = voff
+                    else:
+                        self.var_offsets.pop(name, None)
+                    if isinstance(stmt.init, CallExpr):
+                        self._apply_callee_ensures_guards(name, stmt.init)
                     ssz = self._eval_struct_size(stmt.init)
                     if ssz is not None:
                         self.struct_sizes[name] = ssz
@@ -3232,7 +3825,35 @@ class _FnBodyWalker:
         if isinstance(stmt, AssignStmt):
             t_val, ret = self._walk_expr(stmt.value)
             if isinstance(stmt.target, IdentExpr):
-                self._invalidate_vars({stmt.target.name})
+                tname = stmt.target.name
+                stay_pos = False
+                stay_nonneg = False
+                if stmt.op == "+":
+                    if tname in self.pos_vars and self._is_expr_nonneg(stmt.value):
+                        stay_pos = True
+                        stay_nonneg = True
+                    elif tname in self.nonneg_vars and self._is_expr_pos(stmt.value):
+                        stay_pos = True
+                        stay_nonneg = True
+                    elif tname in self.nonneg_vars and self._is_expr_nonneg(stmt.value):
+                        stay_nonneg = True
+                elif stmt.op == "*":
+                    if tname in self.pos_vars and self._is_expr_pos(stmt.value):
+                        stay_pos = True
+                        stay_nonneg = True
+                    elif tname in self.nonneg_vars and self._is_expr_nonneg(stmt.value):
+                        stay_nonneg = True
+                elif stmt.op is None:
+                    if self._is_expr_pos(stmt.value):
+                        stay_pos = True
+                        stay_nonneg = True
+                    elif self._is_expr_nonneg(stmt.value):
+                        stay_nonneg = True
+                self._invalidate_vars({tname})
+                if stay_pos:
+                    self.pos_vars.add(tname)
+                if stay_nonneg:
+                    self.nonneg_vars.add(tname)
             return t_val, ret
 
         if isinstance(stmt, ReturnStmt):
@@ -3260,10 +3881,14 @@ class _FnBodyWalker:
                 t_cond = t_init.seq(t_cond)
                 saved_int_if = dict(self.int_rels)
                 saved_nonneg_if = set(self.nonneg_vars)
+                saved_pos_if = set(self.pos_vars)
+                saved_rg_if = set(self.rel_guards)
                 self._apply_upper_bounds(stmt.expr.cond, negate=False)
                 t_then, then_ret = self._walk_block(stmt.expr.then_block, is_region=False)
                 self.int_rels = saved_int_if
                 self.nonneg_vars = saved_nonneg_if
+                self.pos_vars = saved_pos_if
+                self.rel_guards = saved_rg_if
                 if then_ret:
                     if self._cond_guards_gt_one(stmt.expr.cond):
                         self._in_halving_guard = True
@@ -3325,25 +3950,46 @@ class _FnBodyWalker:
 
         saved_int = dict(self.int_rels)
         saved_nonneg = set(self.nonneg_vars)
+        saved_pos = set(self.pos_vars)
+        saved_rg = set(self.rel_guards)
         # Invalidate outer vars mutated inside loop body before walking body
         mut_body = self._collect_mutated_outer_vars(stmt.body, local_decls={stmt.var})
+        preserved_pos = {
+            v for v in (self.pos_vars & mut_body)
+            if self._all_assigns_preserve_pos(stmt.body, v, self.pos_vars, self.nonneg_vars)
+        }
+        preserved_nonneg = {
+            v for v in (self.nonneg_vars & mut_body)
+            if self._all_assigns_preserve_pos(stmt.body, v, self.pos_vars, self.nonneg_vars, allow_zero_init=True)
+        }
         if mut_body:
             self._invalidate_vars(mut_body)
+            self.pos_vars |= preserved_pos
+            self.nonneg_vars |= preserved_pos | preserved_nonneg
         # Inside `for i in start..end`, `i` is bounded by `iters` (or `n`) and >= 0 if `start >= 0`
         if iters is not None and not iters.is_const():
             self.int_rels[stmt.var] = _IntRelation("poly", poly=iters)
         else:
             self.int_rels[stmt.var] = _IntRelation("unknown")
-        if start_is_nonneg:
+        if r_start.kind == "const" and r_start.val >= 1:
+            self.pos_vars.add(stmt.var)
+            self.nonneg_vars.add(stmt.var)
+        elif start_is_nonneg:
+            self.pos_vars.discard(stmt.var)
             self.nonneg_vars.add(stmt.var)
         else:
+            self.pos_vars.discard(stmt.var)
             self.nonneg_vars.discard(stmt.var)
 
         t_body, _ = self._walk_block(stmt.body, is_region=False)
         self.int_rels = saved_int
         self.nonneg_vars = saved_nonneg
+        self.pos_vars = saved_pos
+        self.rel_guards = saved_rg
         if mut_body:
             self._invalidate_vars(mut_body)
+            self.pos_vars |= preserved_pos
+            self.nonneg_vars |= preserved_pos | preserved_nonneg
 
         if iters is None:
             has_nonzero_net = any(not nv.is_zero() for nv in t_body.net_vecs)
@@ -3436,15 +4082,34 @@ class _FnBodyWalker:
         t_cond = t_init.seq(t_cond)
         saved_int = dict(self.int_rels)
         saved_nonneg = set(self.nonneg_vars)
-        # Invalidate loop-modified vars when walking body
+        saved_pos = set(self.pos_vars)
+        saved_rg = set(self.rel_guards)
+        # Invalidate loop-modified vars when walking body, preserving provably-positive invariants
         mut_outer = self._collect_mutated_outer_vars(stmt.body, local_decls=w_decls) | w_init_mut
         assigned = self._collect_assigned_vars(stmt.body) | mut_outer
         for ci in stmt.cond_inits:
             assigned.add(ci.name)
+        preserved_pos = {
+            v for v in (self.pos_vars & assigned)
+            if v not in w_init_mut
+            and self._all_assigns_preserve_pos(stmt.body, v, self.pos_vars, self.nonneg_vars)
+        }
+        preserved_nonneg = {
+            v for v in (self.nonneg_vars & assigned)
+            if v not in w_init_mut
+            and self._all_assigns_preserve_pos(stmt.body, v, self.pos_vars, self.nonneg_vars, allow_zero_init=True)
+        }
+        step_pos_vars = {
+            v for v in self.pos_vars if (v not in assigned) or (v in preserved_pos)
+        }
         self._invalidate_vars(assigned)
+        self.pos_vars |= preserved_pos
+        self.nonneg_vars |= preserved_pos | preserved_nonneg
         t_body, _ = self._walk_block(stmt.body, is_region=False)
         self.int_rels = saved_int
         self.nonneg_vars = saved_nonneg
+        self.pos_vars = saved_pos
+        self.rel_guards = saved_rg
 
         zero_net_body = (
             all(nv.is_zero() for nv in t_body.net_vecs)
@@ -3456,9 +4121,12 @@ class _FnBodyWalker:
             loop_label=stmt.label,
             allow_untracked_slice_len=zero_net_body,
             mutated_in_body=assigned,
+            step_pos_vars=step_pos_vars,
         )
         if mut_outer:
             self._invalidate_vars(mut_outer)
+            self.pos_vars |= (preserved_pos & mut_outer)
+            self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
         if variant is None:
             if (
                 stmt.cond_inits
@@ -3551,11 +4219,13 @@ class _FnBodyWalker:
         loop_label: Optional[str] = None,
         allow_untracked_slice_len: bool = False,
         mutated_in_body: Optional[Set[str]] = None,
+        step_pos_vars: Optional[Set[str]] = None,
     ) -> Optional[Tuple[str, str, Optional[_SymPoly]]]:
         """Return `(var_name, 'linear'|'halving', bound_poly)` iff `while` strictly decreases."""
         # Extract candidate `(var, direction, bound)` from `cond`
         candidates: List[Tuple[str, str, Optional[_SymPoly]]] = []
         mut_set = mutated_in_body or set()
+        valid_pos_steps = step_pos_vars if step_pos_vars is not None else set()
 
         def _is_invariant_slice_len(e: Expr) -> bool:
             if not allow_untracked_slice_len:
@@ -3617,6 +4287,40 @@ class _FnBodyWalker:
                         candidates.append((lhs_v, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
                         candidates.append((lhs_v, "up", None))
+            elif (
+                op in ("<", "<=")
+                and isinstance(lhs, BinExpr)
+                and lhs.op == "*"
+                and not is_unsigned_int_type(self.tc.type_of(lhs))
+            ):
+                # Support `while p * p < n` (or `while p * c < n` with const c >= 1) when `p >= 0`
+                lhs_v2: Optional[str] = None
+                if (
+                    isinstance(lhs.left, IdentExpr)
+                    and isinstance(lhs.right, IdentExpr)
+                    and lhs.left.name == lhs.right.name
+                    and (lhs.left.name in self.nonneg_vars or lhs.left.name in self.pos_vars)
+                ):
+                    lhs_v2 = lhs.left.name
+                elif isinstance(lhs.left, IdentExpr) and (
+                    lhs.left.name in self.nonneg_vars or lhs.left.name in self.pos_vars
+                ):
+                    rk = self._eval_int_rel(lhs.right)
+                    if rk.kind == "const" and rk.val >= 1:
+                        lhs_v2 = lhs.left.name
+                elif isinstance(lhs.right, IdentExpr) and (
+                    lhs.right.name in self.nonneg_vars or lhs.right.name in self.pos_vars
+                ):
+                    rk = self._eval_int_rel(lhs.left)
+                    if rk.kind == "const" and rk.val >= 1:
+                        lhs_v2 = lhs.right.name
+                if lhs_v2 is not None:
+                    r = self._eval_int_rel(rhs)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
+                    if bpoly is not None:
+                        candidates.append((lhs_v2, "up", bpoly))
+                    elif _is_invariant_slice_len(rhs):
+                        candidates.append((lhs_v2, "up", None))
 
         def _extract_cond(c: Expr) -> None:
             if isinstance(c, ChainedCmpExpr):
@@ -3637,7 +4341,11 @@ class _FnBodyWalker:
         for vname, direction, bpoly in candidates:
             # Verify `vname` is strictly moved in `direction` on ALL non-returning paths of `body`
             res = self._verify_var_progress_block(
-                body, vname, direction, loop_label=loop_label
+                body,
+                vname,
+                direction,
+                loop_label=loop_label,
+                pos_step_vars=valid_pos_steps,
             )
             if res is not None and res != "BAD":
                 return (vname, res, bpoly)
@@ -3651,6 +4359,7 @@ class _FnBodyWalker:
         *,
         already_progressed: bool = False,
         loop_label: Optional[str] = None,
+        pos_step_vars: Optional[Set[str]] = None,
     ) -> Optional[str]:
         """Return `'linear'`, `'halving'`, `'BAD'`, or `None`.
 
@@ -3675,7 +4384,9 @@ class _FnBodyWalker:
                     not eff_prog and self._contains_continue(st.value, target_label=loop_label)
                 ):
                     return "BAD"
-                kind = self._classify_assign_progress(st.value, vname, direction, op=st.op)
+                kind = self._classify_assign_progress(
+                    st.value, vname, direction, op=st.op, pos_step_vars=pos_step_vars
+                )
                 if kind is None:
                     return "BAD"
                 progress = kind
@@ -3705,7 +4416,7 @@ class _FnBodyWalker:
                 # Inner loop mutating the outer variant variable is only sound if every assignment
                 # to `vname` inside it moves monotonically in `direction` (never resets/reverses it).
                 if self._mentions_assign(st.body, vname) and not self._all_assigns_monotone(
-                    st.body, vname, direction
+                    st.body, vname, direction, pos_step_vars=pos_step_vars
                 ):
                     return "BAD"
                 if isinstance(st, WhileStmt) and self._mentions_assign(st.cond, vname):
@@ -3725,6 +4436,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_if == "BAD":
                     return "BAD"
@@ -3737,6 +4449,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_m == "BAD":
                     return "BAD"
@@ -3749,6 +4462,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_r == "BAD":
                     return "BAD"
@@ -3761,6 +4475,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_b == "BAD":
                     return "BAD"
@@ -3781,6 +4496,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_if == "BAD":
                     return "BAD"
@@ -3793,6 +4509,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_m == "BAD":
                     return "BAD"
@@ -3805,6 +4522,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_r == "BAD":
                     return "BAD"
@@ -3817,6 +4535,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=eff_prog,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
                 if p_b == "BAD":
                     return "BAD"
@@ -3836,6 +4555,7 @@ class _FnBodyWalker:
         *,
         already_progressed: bool = False,
         loop_label: Optional[str] = None,
+        pos_step_vars: Optional[Set[str]] = None,
     ) -> Optional[str]:
         if self._mentions_assign(me.scrutinee, vname) or (
             not already_progressed
@@ -3851,6 +4571,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=already_progressed,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
             elif isinstance(arm.body, (RegionExpr, RawBlockExpr)):
                 p = self._verify_var_progress_block(
@@ -3859,6 +4580,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=already_progressed,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
             elif isinstance(arm.body, IfExpr):
                 p = self._verify_if_progress(
@@ -3867,6 +4589,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=already_progressed,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
             elif isinstance(arm.body, MatchExpr):
                 p = self._verify_match_progress(
@@ -3875,6 +4598,7 @@ class _FnBodyWalker:
                     direction,
                     already_progressed=already_progressed,
                     loop_label=loop_label,
+                    pos_step_vars=pos_step_vars,
                 )
             else:
                 p = None
@@ -3980,6 +4704,7 @@ class _FnBodyWalker:
         *,
         already_progressed: bool = False,
         loop_label: Optional[str] = None,
+        pos_step_vars: Optional[Set[str]] = None,
     ) -> Optional[str]:
         if (
             any(
@@ -4000,6 +4725,7 @@ class _FnBodyWalker:
             direction,
             already_progressed=already_progressed,
             loop_label=loop_label,
+            pos_step_vars=pos_step_vars,
         )
         if p_then == "BAD":
             return "BAD"
@@ -4021,6 +4747,7 @@ class _FnBodyWalker:
                 direction,
                 already_progressed=already_progressed,
                 loop_label=loop_label,
+                pos_step_vars=pos_step_vars,
             )
         elif isinstance(ife.else_branch, IfExpr):
             p_else = self._verify_if_progress(
@@ -4029,6 +4756,7 @@ class _FnBodyWalker:
                 direction,
                 already_progressed=already_progressed,
                 loop_label=loop_label,
+                pos_step_vars=pos_step_vars,
             )
         else:
             p_else = None
@@ -4110,72 +4838,188 @@ class _FnBodyWalker:
         return False
 
     @staticmethod
-    def _all_assigns_monotone(node: Expr, vname: str, direction: str) -> bool:
+    def _all_assigns_monotone(
+        node: Expr,
+        vname: str,
+        direction: str,
+        *,
+        pos_step_vars: Optional[Set[str]] = None,
+    ) -> bool:
         if isinstance(node, Block):
             for s in node.stmts:
                 if isinstance(s, AssignStmt):
                     if isinstance(s.target, IdentExpr) and s.target.name == vname:
                         if (
                             _FnBodyWalker._classify_assign_progress(
-                                s.value, vname, direction, op=s.op
+                                s.value, vname, direction, op=s.op, pos_step_vars=pos_step_vars
                             )
                             is None
                         ):
                             return False
                     if not _FnBodyWalker._all_assigns_monotone(
-                        s.target, vname, direction
+                        s.target, vname, direction, pos_step_vars=pos_step_vars
                     ) or not _FnBodyWalker._all_assigns_monotone(
-                        s.value, vname, direction
+                        s.value, vname, direction, pos_step_vars=pos_step_vars
                     ):
                         return False
                 elif isinstance(s, ExprStmt):
-                    if not _FnBodyWalker._all_assigns_monotone(s.expr, vname, direction):
+                    if not _FnBodyWalker._all_assigns_monotone(s.expr, vname, direction, pos_step_vars=pos_step_vars):
                         return False
                 elif isinstance(s, LetStmt):
-                    if s.init is not None and not _FnBodyWalker._all_assigns_monotone(s.init, vname, direction):
+                    if s.init is not None and not _FnBodyWalker._all_assigns_monotone(s.init, vname, direction, pos_step_vars=pos_step_vars):
                         return False
                 elif isinstance(s, WhileStmt):
                     if not _FnBodyWalker._all_assigns_monotone(
-                        s.cond, vname, direction
+                        s.cond, vname, direction, pos_step_vars=pos_step_vars
                     ) or not _FnBodyWalker._all_assigns_monotone(
-                        s.body, vname, direction
+                        s.body, vname, direction, pos_step_vars=pos_step_vars
                     ):
                         return False
                 elif isinstance(s, (ForStmt, ParForStmt)):
                     if (
-                        not _FnBodyWalker._all_assigns_monotone(s.start, vname, direction)
-                        or not _FnBodyWalker._all_assigns_monotone(s.end, vname, direction)
-                        or not _FnBodyWalker._all_assigns_monotone(s.body, vname, direction)
+                        not _FnBodyWalker._all_assigns_monotone(s.start, vname, direction, pos_step_vars=pos_step_vars)
+                        or not _FnBodyWalker._all_assigns_monotone(s.end, vname, direction, pos_step_vars=pos_step_vars)
+                        or not _FnBodyWalker._all_assigns_monotone(s.body, vname, direction, pos_step_vars=pos_step_vars)
                     ):
                         return False
             if node.tail_expr is not None:
-                return _FnBodyWalker._all_assigns_monotone(node.tail_expr, vname, direction)
+                return _FnBodyWalker._all_assigns_monotone(node.tail_expr, vname, direction, pos_step_vars=pos_step_vars)
             return True
         if isinstance(node, (RegionExpr, RawBlockExpr)):
-            return _FnBodyWalker._all_assigns_monotone(node.body, vname, direction)
+            return _FnBodyWalker._all_assigns_monotone(node.body, vname, direction, pos_step_vars=pos_step_vars)
         if isinstance(node, IfExpr):
             return (
                 all(
                     (ci.is_decl or ci.name != vname)
-                    and _FnBodyWalker._all_assigns_monotone(ci.init, vname, direction)
+                    and _FnBodyWalker._all_assigns_monotone(ci.init, vname, direction, pos_step_vars=pos_step_vars)
                     for ci in node.cond_inits
                 )
-                and _FnBodyWalker._all_assigns_monotone(node.cond, vname, direction)
-                and _FnBodyWalker._all_assigns_monotone(node.then_block, vname, direction)
+                and _FnBodyWalker._all_assigns_monotone(node.cond, vname, direction, pos_step_vars=pos_step_vars)
+                and _FnBodyWalker._all_assigns_monotone(node.then_block, vname, direction, pos_step_vars=pos_step_vars)
                 and (
                     node.else_branch is None
-                    or _FnBodyWalker._all_assigns_monotone(node.else_branch, vname, direction)
+                    or _FnBodyWalker._all_assigns_monotone(node.else_branch, vname, direction, pos_step_vars=pos_step_vars)
                 )
             )
         if isinstance(node, MatchExpr):
-            return _FnBodyWalker._all_assigns_monotone(node.scrutinee, vname, direction) and all(
-                _FnBodyWalker._all_assigns_monotone(a.body, vname, direction) for a in node.arms
+            return _FnBodyWalker._all_assigns_monotone(node.scrutinee, vname, direction, pos_step_vars=pos_step_vars) and all(
+                _FnBodyWalker._all_assigns_monotone(a.body, vname, direction, pos_step_vars=pos_step_vars) for a in node.arms
             )
         return True
 
     @staticmethod
+    def _all_assigns_preserve_pos(
+        node: Expr,
+        vname: str,
+        pos_vars: Set[str],
+        nonneg_vars: Set[str],
+        *,
+        allow_zero_init: bool = False,
+    ) -> bool:
+        """Return True iff every assignment to `vname` in `node` preserves `vname >= 1` (or `>= 0` if `allow_zero_init`)."""
+        def _is_nonneg_lit_or_var(e: Expr) -> bool:
+            if isinstance(e, CastExpr):
+                return _is_nonneg_lit_or_var(e.expr)
+            if isinstance(e, LitExpr) and e.kind == "int" and isinstance(e.value, int):
+                return e.value >= 0
+            if isinstance(e, IdentExpr):
+                return e.name in nonneg_vars or e.name in pos_vars or e.name == vname
+            if isinstance(e, BinExpr) and e.op in ("+", "*"):
+                return _is_nonneg_lit_or_var(e.left) and _is_nonneg_lit_or_var(e.right)
+            return False
+
+        def _is_pos_lit_or_var(e: Expr) -> bool:
+            if isinstance(e, CastExpr):
+                return _is_pos_lit_or_var(e.expr)
+            if isinstance(e, LitExpr) and e.kind == "int" and isinstance(e.value, int):
+                return e.value >= 1
+            if isinstance(e, IdentExpr):
+                return e.name in pos_vars or (not allow_zero_init and e.name == vname)
+            if isinstance(e, BinExpr):
+                if e.op == "+":
+                    return (
+                        (_is_pos_lit_or_var(e.left) and _is_nonneg_lit_or_var(e.right))
+                        or (_is_nonneg_lit_or_var(e.left) and _is_pos_lit_or_var(e.right))
+                    )
+                if e.op == "*":
+                    return _is_pos_lit_or_var(e.left) and _is_pos_lit_or_var(e.right)
+            return False
+
+        def _assign_ok(st: AssignStmt) -> bool:
+            if st.op == "+":
+                return _is_nonneg_lit_or_var(st.value)
+            if st.op == "*":
+                return _is_nonneg_lit_or_var(st.value) if allow_zero_init else _is_pos_lit_or_var(st.value)
+            if st.op is None:
+                return _is_nonneg_lit_or_var(st.value) if allow_zero_init else _is_pos_lit_or_var(st.value)
+            return False
+
+        if isinstance(node, Block):
+            for s in node.stmts:
+                if isinstance(s, AssignStmt):
+                    if isinstance(s.target, IdentExpr) and s.target.name == vname:
+                        if not _assign_ok(s):
+                            return False
+                elif isinstance(s, ExprStmt):
+                    if not _FnBodyWalker._all_assigns_preserve_pos(s.expr, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init):
+                        return False
+                elif isinstance(s, WhileStmt):
+                    if not _FnBodyWalker._all_assigns_preserve_pos(s.body, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init):
+                        return False
+                elif isinstance(s, (ForStmt, ParForStmt)):
+                    if not _FnBodyWalker._all_assigns_preserve_pos(s.body, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init):
+                        return False
+            if node.tail_expr is not None:
+                return _FnBodyWalker._all_assigns_preserve_pos(node.tail_expr, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init)
+            return True
+        if isinstance(node, (RegionExpr, RawBlockExpr)):
+            return _FnBodyWalker._all_assigns_preserve_pos(node.body, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init)
+        if isinstance(node, IfExpr):
+            return (
+                all(ci.is_decl or ci.name != vname for ci in node.cond_inits)
+                and _FnBodyWalker._all_assigns_preserve_pos(node.then_block, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init)
+                and (
+                    node.else_branch is None
+                    or _FnBodyWalker._all_assigns_preserve_pos(node.else_branch, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init)
+                )
+            )
+        if isinstance(node, MatchExpr):
+            return all(
+                _FnBodyWalker._all_assigns_preserve_pos(a.body, vname, pos_vars, nonneg_vars, allow_zero_init=allow_zero_init)
+                for a in node.arms
+            )
+        return True
+
+    @staticmethod
+    def _is_step_expr_pos(e: Expr, pos_step_vars: Optional[Set[str]]) -> bool:
+        if isinstance(e, CastExpr):
+            return _FnBodyWalker._is_step_expr_pos(e.expr, pos_step_vars)
+        if isinstance(e, LitExpr) and e.kind == "int" and isinstance(e.value, int):
+            return e.value >= 1
+        if pos_step_vars and isinstance(e, IdentExpr) and e.name in pos_step_vars:
+            return True
+        if isinstance(e, BinExpr):
+            if e.op == "*":
+                return (
+                    _FnBodyWalker._is_step_expr_pos(e.left, pos_step_vars)
+                    and _FnBodyWalker._is_step_expr_pos(e.right, pos_step_vars)
+                )
+            if e.op == "+":
+                l_pos = _FnBodyWalker._is_step_expr_pos(e.left, pos_step_vars)
+                r_pos = _FnBodyWalker._is_step_expr_pos(e.right, pos_step_vars)
+                l_nn = l_pos or (isinstance(e.left, LitExpr) and e.left.kind == "int" and isinstance(e.left.value, int) and e.left.value >= 0)
+                r_nn = r_pos or (isinstance(e.right, LitExpr) and e.right.kind == "int" and isinstance(e.right.value, int) and e.right.value >= 0)
+                return (l_pos and r_nn) or (l_nn and r_pos)
+        return False
+
+    @staticmethod
     def _classify_assign_progress(
-        rhs: Expr, vname: str, direction: str, *, op: Optional[str] = None
+        rhs: Expr,
+        vname: str,
+        direction: str,
+        *,
+        op: Optional[str] = None,
+        pos_step_vars: Optional[Set[str]] = None,
     ) -> Optional[str]:
         if op is not None:
             if isinstance(rhs, LitExpr) and rhs.kind == "int" and isinstance(rhs.value, int):
@@ -4190,6 +5034,11 @@ class _FnBodyWalker:
                 elif direction == "up":
                     if op == "+" and k >= 1:
                         return "linear"
+            elif _FnBodyWalker._is_step_expr_pos(rhs, pos_step_vars):
+                if direction == "up" and op == "+":
+                    return "linear"
+                if direction == "down" and op == "-":
+                    return "linear"
             return None
         if isinstance(rhs, BinExpr) and isinstance(rhs.left, IdentExpr) and rhs.left.name == vname:
             if isinstance(rhs.right, LitExpr) and rhs.right.kind == "int" and isinstance(rhs.right.value, int):
@@ -4204,6 +5053,20 @@ class _FnBodyWalker:
                 elif direction == "up":
                     if rhs.op == "+" and k >= 1:
                         return "linear"
+            elif _FnBodyWalker._is_step_expr_pos(rhs.right, pos_step_vars):
+                if direction == "up" and rhs.op == "+":
+                    return "linear"
+                if direction == "down" and rhs.op == "-":
+                    return "linear"
+        elif (
+            isinstance(rhs, BinExpr)
+            and rhs.op == "+"
+            and direction == "up"
+            and isinstance(rhs.right, IdentExpr)
+            and rhs.right.name == vname
+            and _FnBodyWalker._is_step_expr_pos(rhs.left, pos_step_vars)
+        ):
+            return "linear"
         return None
 
     def _walk_expr(self, expr: Expr) -> Tuple[_SymTrace, bool]:
@@ -4261,10 +5124,14 @@ class _FnBodyWalker:
             # Inside then-branch: refine any static upper-bound guard `if count <= MAX_CAP { ... }`
             saved_int_if = dict(self.int_rels)
             saved_nonneg_if = set(self.nonneg_vars)
+            saved_pos_if = set(self.pos_vars)
+            saved_rg_if = set(self.rel_guards)
             self._apply_upper_bounds(expr.cond, negate=False)
             t_then, then_ret = self._walk_block(expr.then_block, is_region=False)
             self.int_rels = saved_int_if
             self.nonneg_vars = saved_nonneg_if
+            self.pos_vars = saved_pos_if
+            self.rel_guards = saved_rg_if
             mut_then = (
                 set()
                 if then_ret
@@ -4282,6 +5149,8 @@ class _FnBodyWalker:
                 self._in_halving_guard = True
             saved_int_else = dict(self.int_rels)
             saved_nonneg_else = set(self.nonneg_vars)
+            saved_pos_else = set(self.pos_vars)
+            saved_rg_else = set(self.rel_guards)
             self._apply_upper_bounds(expr.cond, negate=True)
             if isinstance(expr.else_branch, Block):
                 t_else, else_ret = self._walk_block(expr.else_branch, is_region=False)
@@ -4289,6 +5158,8 @@ class _FnBodyWalker:
                 t_else, else_ret = self._walk_expr(expr.else_branch)
             self.int_rels = saved_int_else
             self.nonneg_vars = saved_nonneg_else
+            self.pos_vars = saved_pos_else
+            self.rel_guards = saved_rg_else
             self._in_halving_guard = saved_guard
             mut_else = (
                 set()
@@ -4541,6 +5412,15 @@ class _FnBodyWalker:
                         local_net_before=max_ov,
                         is_in_halving_guard=self._in_halving_guard,
                         span=expr.span,
+                        arg_exprs=tuple(expr.args),
+                        active_guards=tuple(sorted(self.rel_guards)),
+                        active_midpoints=tuple(
+                            (m, lo, hi) for m, (lo, hi) in sorted(self.midpoints.items())
+                        ),
+                        active_var_offsets=tuple(
+                            (v, b, d) for v, (b, d) in sorted(self.var_offsets.items())
+                        ),
+                        active_pos_vars=tuple(sorted(self.pos_vars)),
                     )
                 )
                 return acc

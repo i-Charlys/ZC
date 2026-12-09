@@ -39,6 +39,22 @@
 #include <stdint.h>
 #include <string.h>
 
+#if !defined(ZC_CRYPTO_FORCE_SCALAR)
+#  if (defined(__ARM_NEON) || defined(__aarch64__)) && \
+        (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#    include <arm_neon.h>
+#    define ZC_CRYPTO_SIMD_NEON 1
+#  elif defined(__AVX2__) && \
+        (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#    include <immintrin.h>
+#    define ZC_CRYPTO_SIMD_AVX2 1
+#  elif defined(__SSE2__) && \
+        (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#    include <immintrin.h>
+#    define ZC_CRYPTO_SIMD_SSE2 1
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -138,16 +154,12 @@ static inline void zc_chacha20_quarter_round(
     *c += *d; *b ^= *c; *b = zc_chacha20_rotl32(*b, 7u);
 }
 
-static inline void zc_chacha20_block(
+static inline void zc_chacha20_init_state(
+    uint32_t state[16],
     const uint8_t key[32],
     uint32_t counter,
-    const uint8_t nonce[12],
-    uint8_t out_block[64]
+    const uint8_t nonce[12]
 ) {
-    uint32_t state[16];
-    uint32_t work[16];
-    uint32_t i;
-
     /* RFC 8439 Section 2.3: "expand 32-byte k" */
     state[0]  = 0x61707865u;
     state[1]  = 0x3320646eu;
@@ -167,31 +179,545 @@ static inline void zc_chacha20_block(
     state[13] = zc_crypto_load_le32(nonce + 0u);
     state[14] = zc_crypto_load_le32(nonce + 4u);
     state[15] = zc_crypto_load_le32(nonce + 8u);
+}
 
-    for (i = 0u; i < 16u; ++i) {
-        work[i] = state[i];
-    }
+static inline void zc_chacha20_block_from_state(
+    const uint32_t state[16],
+    uint32_t ctr,
+    uint32_t out_words[16]
+) {
+    uint32_t x0  = state[0];  uint32_t x1  = state[1];
+    uint32_t x2  = state[2];  uint32_t x3  = state[3];
+    uint32_t x4  = state[4];  uint32_t x5  = state[5];
+    uint32_t x6  = state[6];  uint32_t x7  = state[7];
+    uint32_t x8  = state[8];  uint32_t x9  = state[9];
+    uint32_t x10 = state[10]; uint32_t x11 = state[11];
+    uint32_t x12 = ctr;       uint32_t x13 = state[13];
+    uint32_t x14 = state[14]; uint32_t x15 = state[15];
+    uint32_t i;
 
-    /* 20 rounds = 10 double-rounds (column + diagonal) */
     for (i = 0u; i < 10u; ++i) {
-        zc_chacha20_quarter_round(&work[0], &work[4], &work[8],  &work[12]);
-        zc_chacha20_quarter_round(&work[1], &work[5], &work[9],  &work[13]);
-        zc_chacha20_quarter_round(&work[2], &work[6], &work[10], &work[14]);
-        zc_chacha20_quarter_round(&work[3], &work[7], &work[11], &work[15]);
+        zc_chacha20_quarter_round(&x0, &x4, &x8,  &x12);
+        zc_chacha20_quarter_round(&x1, &x5, &x9,  &x13);
+        zc_chacha20_quarter_round(&x2, &x6, &x10, &x14);
+        zc_chacha20_quarter_round(&x3, &x7, &x11, &x15);
 
-        zc_chacha20_quarter_round(&work[0], &work[5], &work[10], &work[15]);
-        zc_chacha20_quarter_round(&work[1], &work[6], &work[11], &work[12]);
-        zc_chacha20_quarter_round(&work[2], &work[7], &work[8],  &work[13]);
-        zc_chacha20_quarter_round(&work[3], &work[4], &work[9],  &work[14]);
+        zc_chacha20_quarter_round(&x0, &x5, &x10, &x15);
+        zc_chacha20_quarter_round(&x1, &x6, &x11, &x12);
+        zc_chacha20_quarter_round(&x2, &x7, &x8,  &x13);
+        zc_chacha20_quarter_round(&x3, &x4, &x9,  &x14);
     }
+
+    out_words[0]  = x0  + state[0];  out_words[1]  = x1  + state[1];
+    out_words[2]  = x2  + state[2];  out_words[3]  = x3  + state[3];
+    out_words[4]  = x4  + state[4];  out_words[5]  = x5  + state[5];
+    out_words[6]  = x6  + state[6];  out_words[7]  = x7  + state[7];
+    out_words[8]  = x8  + state[8];  out_words[9]  = x9  + state[9];
+    out_words[10] = x10 + state[10]; out_words[11] = x11 + state[11];
+    out_words[12] = x12 + ctr;       out_words[13] = x13 + state[13];
+    out_words[14] = x14 + state[14]; out_words[15] = x15 + state[15];
+}
+
+static inline void zc_chacha20_block(
+    const uint8_t key[32],
+    uint32_t counter,
+    const uint8_t nonce[12],
+    uint8_t out_block[64]
+) {
+    uint32_t state[16];
+    uint32_t words[16];
+    uint32_t i;
+
+    zc_chacha20_init_state(state, key, counter, nonce);
+    zc_chacha20_block_from_state(state, counter, words);
 
     for (i = 0u; i < 16u; ++i) {
-        zc_crypto_store_le32(out_block + i * 4u, work[i] + state[i]);
+        zc_crypto_store_le32(out_block + i * 4u, words[i]);
     }
 
-    zc_crypto_secure_zero(work, sizeof(work));
+    zc_crypto_secure_zero(words, sizeof(words));
     zc_crypto_secure_zero(state, sizeof(state));
 }
+
+#if defined(ZC_CRYPTO_SIMD_NEON)
+/* Constant-time 4-block parallel ARM64/ARM NEON ChaCha20 (256 bytes/step).
+ * Zero secret-dependent branches, zero secret-dependent table lookups. */
+static inline void zc_chacha20_neon_qr(
+    uint32x4_t *a,
+    uint32x4_t *b,
+    uint32x4_t *c,
+    uint32x4_t *d
+#if defined(__aarch64__)
+    , uint8x16_t rot8_idx
+#endif
+) {
+    *a = vaddq_u32(*a, *b);
+    *d = veorq_u32(*d, *a);
+    *d = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(*d)));
+
+    *c = vaddq_u32(*c, *d);
+    *b = veorq_u32(*b, *c);
+    *b = vsriq_n_u32(vshlq_n_u32(*b, 12), *b, 20);
+
+    *a = vaddq_u32(*a, *b);
+    *d = veorq_u32(*d, *a);
+#if defined(__aarch64__)
+    *d = vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(*d), rot8_idx));
+#else
+    *d = vsriq_n_u32(vshlq_n_u32(*d, 8), *d, 24);
+#endif
+
+    *c = vaddq_u32(*c, *d);
+    *b = veorq_u32(*b, *c);
+    *b = vsriq_n_u32(vshlq_n_u32(*b, 7), *b, 25);
+}
+
+static inline void zc_chacha20_neon_store_group4(
+    uint32x4_t r0,
+    uint32x4_t r1,
+    uint32x4_t r2,
+    uint32x4_t r3,
+    const uint8_t *in_buf,
+    uint8_t *out_buf,
+    size_t group_byte_off
+) {
+    uint32x4x2_t t01 = vtrnq_u32(r0, r1);
+    uint32x4x2_t t23 = vtrnq_u32(r2, r3);
+    uint8x16_t b0 = vreinterpretq_u8_u32(vcombine_u32(vget_low_u32(t01.val[0]), vget_low_u32(t23.val[0])));
+    uint8x16_t b1 = vreinterpretq_u8_u32(vcombine_u32(vget_low_u32(t01.val[1]), vget_low_u32(t23.val[1])));
+    uint8x16_t b2 = vreinterpretq_u8_u32(vcombine_u32(vget_high_u32(t01.val[0]), vget_high_u32(t23.val[0])));
+    uint8x16_t b3 = vreinterpretq_u8_u32(vcombine_u32(vget_high_u32(t01.val[1]), vget_high_u32(t23.val[1])));
+
+    if (in_buf != NULL) {
+        b0 = veorq_u8(b0, vld1q_u8(in_buf + 0u   + group_byte_off));
+        b1 = veorq_u8(b1, vld1q_u8(in_buf + 64u  + group_byte_off));
+        b2 = veorq_u8(b2, vld1q_u8(in_buf + 128u + group_byte_off));
+        b3 = veorq_u8(b3, vld1q_u8(in_buf + 192u + group_byte_off));
+    }
+    vst1q_u8(out_buf + 0u   + group_byte_off, b0);
+    vst1q_u8(out_buf + 64u  + group_byte_off, b1);
+    vst1q_u8(out_buf + 128u + group_byte_off, b2);
+    vst1q_u8(out_buf + 192u + group_byte_off, b3);
+}
+
+static inline size_t zc_chacha20_neon_loop_xor(
+    const uint32_t base_state[16],
+    uint32_t *io_ctr,
+    const uint8_t *in_buf,
+    uint8_t *out_buf,
+    size_t len
+) {
+    uint32_t ctr = *io_ctr;
+    uint32_t ctrs[4];
+    size_t off = 0u;
+    uint32x4_t s0  = vdupq_n_u32(base_state[0]);
+    uint32x4_t s1  = vdupq_n_u32(base_state[1]);
+    uint32x4_t s2  = vdupq_n_u32(base_state[2]);
+    uint32x4_t s3  = vdupq_n_u32(base_state[3]);
+    uint32x4_t s4  = vdupq_n_u32(base_state[4]);
+    uint32x4_t s5  = vdupq_n_u32(base_state[5]);
+    uint32x4_t s6  = vdupq_n_u32(base_state[6]);
+    uint32x4_t s7  = vdupq_n_u32(base_state[7]);
+    uint32x4_t s8  = vdupq_n_u32(base_state[8]);
+    uint32x4_t s9  = vdupq_n_u32(base_state[9]);
+    uint32x4_t s10 = vdupq_n_u32(base_state[10]);
+    uint32x4_t s11 = vdupq_n_u32(base_state[11]);
+    uint32x4_t s12;
+    uint32x4_t s13 = vdupq_n_u32(base_state[13]);
+    uint32x4_t s14 = vdupq_n_u32(base_state[14]);
+    uint32x4_t s15 = vdupq_n_u32(base_state[15]);
+    uint32x4_t step4 = vdupq_n_u32(4u);
+#if defined(__aarch64__)
+    static const uint8_t k_rot8[16] = {
+        3u, 0u, 1u, 2u,   7u, 4u, 5u, 6u,
+        11u, 8u, 9u, 10u, 15u, 12u, 13u, 14u
+    };
+    uint8x16_t rot8_idx = vld1q_u8(k_rot8);
+#endif
+
+    ctrs[0] = ctr;
+    ctrs[1] = ctr + 1u;
+    ctrs[2] = ctr + 2u;
+    ctrs[3] = ctr + 3u;
+    s12 = vld1q_u32(ctrs);
+
+    while (len - off >= 256u) {
+        uint32x4_t v0  = s0;  uint32x4_t v1  = s1;
+        uint32x4_t v2  = s2;  uint32x4_t v3  = s3;
+        uint32x4_t v4  = s4;  uint32x4_t v5  = s5;
+        uint32x4_t v6  = s6;  uint32x4_t v7  = s7;
+        uint32x4_t v8  = s8;  uint32x4_t v9  = s9;
+        uint32x4_t v10 = s10; uint32x4_t v11 = s11;
+        uint32x4_t v12 = s12; uint32x4_t v13 = s13;
+        uint32x4_t v14 = s14; uint32x4_t v15 = s15;
+        uint32_t r;
+        const uint8_t *in_p = (in_buf != NULL) ? (in_buf + off) : NULL;
+        uint8_t *out_p = out_buf + off;
+
+        for (r = 0u; r < 10u; ++r) {
+#if defined(__aarch64__)
+            zc_chacha20_neon_qr(&v0, &v4, &v8,  &v12, rot8_idx);
+            zc_chacha20_neon_qr(&v1, &v5, &v9,  &v13, rot8_idx);
+            zc_chacha20_neon_qr(&v2, &v6, &v10, &v14, rot8_idx);
+            zc_chacha20_neon_qr(&v3, &v7, &v11, &v15, rot8_idx);
+
+            zc_chacha20_neon_qr(&v0, &v5, &v10, &v15, rot8_idx);
+            zc_chacha20_neon_qr(&v1, &v6, &v11, &v12, rot8_idx);
+            zc_chacha20_neon_qr(&v2, &v7, &v8,  &v13, rot8_idx);
+            zc_chacha20_neon_qr(&v3, &v4, &v9,  &v14, rot8_idx);
+#else
+            zc_chacha20_neon_qr(&v0, &v4, &v8,  &v12);
+            zc_chacha20_neon_qr(&v1, &v5, &v9,  &v13);
+            zc_chacha20_neon_qr(&v2, &v6, &v10, &v14);
+            zc_chacha20_neon_qr(&v3, &v7, &v11, &v15);
+
+            zc_chacha20_neon_qr(&v0, &v5, &v10, &v15);
+            zc_chacha20_neon_qr(&v1, &v6, &v11, &v12);
+            zc_chacha20_neon_qr(&v2, &v7, &v8,  &v13);
+            zc_chacha20_neon_qr(&v3, &v4, &v9,  &v14);
+#endif
+        }
+
+        zc_chacha20_neon_store_group4(
+            vaddq_u32(v0, s0), vaddq_u32(v1, s1), vaddq_u32(v2, s2), vaddq_u32(v3, s3),
+            in_p, out_p, 0u);
+        zc_chacha20_neon_store_group4(
+            vaddq_u32(v4, s4), vaddq_u32(v5, s5), vaddq_u32(v6, s6), vaddq_u32(v7, s7),
+            in_p, out_p, 16u);
+        zc_chacha20_neon_store_group4(
+            vaddq_u32(v8, s8), vaddq_u32(v9, s9), vaddq_u32(v10, s10), vaddq_u32(v11, s11),
+            in_p, out_p, 32u);
+        zc_chacha20_neon_store_group4(
+            vaddq_u32(v12, s12), vaddq_u32(v13, s13), vaddq_u32(v14, s14), vaddq_u32(v15, s15),
+            in_p, out_p, 48u);
+
+        s12 = vaddq_u32(s12, step4);
+        ctr += 4u;
+        off += 256u;
+    }
+
+    *io_ctr = ctr;
+    return off;
+}
+
+static inline void zc_chacha20_neon_block4_xor(
+    const uint32_t base_state[16],
+    uint32_t ctr,
+    const uint8_t *in_buf,
+    uint8_t *out_buf
+) {
+    uint32_t local_ctr = ctr;
+    (void)zc_chacha20_neon_loop_xor(base_state, &local_ctr, in_buf, out_buf, 256u);
+}
+#endif /* ZC_CRYPTO_SIMD_NEON */
+
+#if defined(ZC_CRYPTO_SIMD_SSE2) || defined(ZC_CRYPTO_SIMD_AVX2)
+static inline __m128i zc_cc20_sse2_load128(const uint8_t *p) {
+    __m128i v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void zc_cc20_sse2_store128(uint8_t *p, __m128i v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline __m128i zc_cc20_sse2_splat_u32(uint32_t u) {
+    uint32_t tmp[4];
+    __m128i v;
+    tmp[0] = u; tmp[1] = u; tmp[2] = u; tmp[3] = u;
+    memcpy(&v, tmp, sizeof(v));
+    return v;
+}
+
+static inline void zc_chacha20_sse2_qr(
+    __m128i *a,
+    __m128i *b,
+    __m128i *c,
+    __m128i *d
+) {
+    *a = _mm_add_epi32(*a, *b);
+    *d = _mm_xor_si128(*d, *a);
+    *d = _mm_or_si128(_mm_slli_epi32(*d, 16), _mm_srli_epi32(*d, 16));
+
+    *c = _mm_add_epi32(*c, *d);
+    *b = _mm_xor_si128(*b, *c);
+    *b = _mm_or_si128(_mm_slli_epi32(*b, 12), _mm_srli_epi32(*b, 20));
+
+    *a = _mm_add_epi32(*a, *b);
+    *d = _mm_xor_si128(*d, *a);
+    *d = _mm_or_si128(_mm_slli_epi32(*d, 8), _mm_srli_epi32(*d, 24));
+
+    *c = _mm_add_epi32(*c, *d);
+    *b = _mm_xor_si128(*b, *c);
+    *b = _mm_or_si128(_mm_slli_epi32(*b, 7), _mm_srli_epi32(*b, 25));
+}
+
+static inline void zc_chacha20_sse2_store_group4(
+    __m128i r0,
+    __m128i r1,
+    __m128i r2,
+    __m128i r3,
+    const uint8_t *in_buf,
+    uint8_t *out_buf,
+    size_t group_byte_off
+) {
+    __m128i t0 = _mm_unpacklo_epi32(r0, r1);
+    __m128i t1 = _mm_unpackhi_epi32(r0, r1);
+    __m128i t2 = _mm_unpacklo_epi32(r2, r3);
+    __m128i t3 = _mm_unpackhi_epi32(r2, r3);
+    __m128i b0 = _mm_unpacklo_epi64(t0, t2);
+    __m128i b1 = _mm_unpackhi_epi64(t0, t2);
+    __m128i b2 = _mm_unpacklo_epi64(t1, t3);
+    __m128i b3 = _mm_unpackhi_epi64(t1, t3);
+
+    if (in_buf != NULL) {
+        b0 = _mm_xor_si128(b0, zc_cc20_sse2_load128(in_buf + 0u   + group_byte_off));
+        b1 = _mm_xor_si128(b1, zc_cc20_sse2_load128(in_buf + 64u  + group_byte_off));
+        b2 = _mm_xor_si128(b2, zc_cc20_sse2_load128(in_buf + 128u + group_byte_off));
+        b3 = _mm_xor_si128(b3, zc_cc20_sse2_load128(in_buf + 192u + group_byte_off));
+    }
+    zc_cc20_sse2_store128(out_buf + 0u   + group_byte_off, b0);
+    zc_cc20_sse2_store128(out_buf + 64u  + group_byte_off, b1);
+    zc_cc20_sse2_store128(out_buf + 128u + group_byte_off, b2);
+    zc_cc20_sse2_store128(out_buf + 192u + group_byte_off, b3);
+}
+
+static inline void zc_chacha20_sse2_block4_xor(
+    const uint32_t base_state[16],
+    uint32_t ctr,
+    const uint8_t *in_buf,
+    uint8_t *out_buf
+) {
+    uint32_t ctrs[4];
+    __m128i v0  = zc_cc20_sse2_splat_u32(base_state[0]);
+    __m128i v1  = zc_cc20_sse2_splat_u32(base_state[1]);
+    __m128i v2  = zc_cc20_sse2_splat_u32(base_state[2]);
+    __m128i v3  = zc_cc20_sse2_splat_u32(base_state[3]);
+    __m128i v4  = zc_cc20_sse2_splat_u32(base_state[4]);
+    __m128i v5  = zc_cc20_sse2_splat_u32(base_state[5]);
+    __m128i v6  = zc_cc20_sse2_splat_u32(base_state[6]);
+    __m128i v7  = zc_cc20_sse2_splat_u32(base_state[7]);
+    __m128i v8  = zc_cc20_sse2_splat_u32(base_state[8]);
+    __m128i v9  = zc_cc20_sse2_splat_u32(base_state[9]);
+    __m128i v10 = zc_cc20_sse2_splat_u32(base_state[10]);
+    __m128i v11 = zc_cc20_sse2_splat_u32(base_state[11]);
+    __m128i v12;
+    __m128i v13 = zc_cc20_sse2_splat_u32(base_state[13]);
+    __m128i v14 = zc_cc20_sse2_splat_u32(base_state[14]);
+    __m128i v15 = zc_cc20_sse2_splat_u32(base_state[15]);
+    __m128i s12;
+    uint32_t r;
+
+    ctrs[0] = ctr;
+    ctrs[1] = ctr + 1u;
+    ctrs[2] = ctr + 2u;
+    ctrs[3] = ctr + 3u;
+    memcpy(&v12, ctrs, sizeof(v12));
+
+    for (r = 0u; r < 10u; ++r) {
+        zc_chacha20_sse2_qr(&v0, &v4, &v8,  &v12);
+        zc_chacha20_sse2_qr(&v1, &v5, &v9,  &v13);
+        zc_chacha20_sse2_qr(&v2, &v6, &v10, &v14);
+        zc_chacha20_sse2_qr(&v3, &v7, &v11, &v15);
+
+        zc_chacha20_sse2_qr(&v0, &v5, &v10, &v15);
+        zc_chacha20_sse2_qr(&v1, &v6, &v11, &v12);
+        zc_chacha20_sse2_qr(&v2, &v7, &v8,  &v13);
+        zc_chacha20_sse2_qr(&v3, &v4, &v9,  &v14);
+    }
+
+    memcpy(&s12, ctrs, sizeof(s12));
+    zc_chacha20_sse2_store_group4(
+        _mm_add_epi32(v0, zc_cc20_sse2_splat_u32(base_state[0])),
+        _mm_add_epi32(v1, zc_cc20_sse2_splat_u32(base_state[1])),
+        _mm_add_epi32(v2, zc_cc20_sse2_splat_u32(base_state[2])),
+        _mm_add_epi32(v3, zc_cc20_sse2_splat_u32(base_state[3])),
+        in_buf, out_buf, 0u);
+    zc_chacha20_sse2_store_group4(
+        _mm_add_epi32(v4, zc_cc20_sse2_splat_u32(base_state[4])),
+        _mm_add_epi32(v5, zc_cc20_sse2_splat_u32(base_state[5])),
+        _mm_add_epi32(v6, zc_cc20_sse2_splat_u32(base_state[6])),
+        _mm_add_epi32(v7, zc_cc20_sse2_splat_u32(base_state[7])),
+        in_buf, out_buf, 16u);
+    zc_chacha20_sse2_store_group4(
+        _mm_add_epi32(v8, zc_cc20_sse2_splat_u32(base_state[8])),
+        _mm_add_epi32(v9, zc_cc20_sse2_splat_u32(base_state[9])),
+        _mm_add_epi32(v10, zc_cc20_sse2_splat_u32(base_state[10])),
+        _mm_add_epi32(v11, zc_cc20_sse2_splat_u32(base_state[11])),
+        in_buf, out_buf, 32u);
+    zc_chacha20_sse2_store_group4(
+        _mm_add_epi32(v12, s12),
+        _mm_add_epi32(v13, zc_cc20_sse2_splat_u32(base_state[13])),
+        _mm_add_epi32(v14, zc_cc20_sse2_splat_u32(base_state[14])),
+        _mm_add_epi32(v15, zc_cc20_sse2_splat_u32(base_state[15])),
+        in_buf, out_buf, 48u);
+}
+#endif /* ZC_CRYPTO_SIMD_SSE2 || ZC_CRYPTO_SIMD_AVX2 */
+
+#if defined(ZC_CRYPTO_SIMD_AVX2)
+static inline __m256i zc_cc20_avx2_splat_u32(uint32_t u) {
+    uint32_t tmp[8];
+    __m256i v;
+    tmp[0] = u; tmp[1] = u; tmp[2] = u; tmp[3] = u;
+    tmp[4] = u; tmp[5] = u; tmp[6] = u; tmp[7] = u;
+    memcpy(&v, tmp, sizeof(v));
+    return v;
+}
+
+static inline void zc_chacha20_avx2_qr(
+    __m256i *a,
+    __m256i *b,
+    __m256i *c,
+    __m256i *d,
+    __m256i shuf16,
+    __m256i shuf8
+) {
+    *a = _mm256_add_epi32(*a, *b);
+    *d = _mm256_xor_si256(*d, *a);
+    *d = _mm256_shuffle_epi8(*d, shuf16);
+
+    *c = _mm256_add_epi32(*c, *d);
+    *b = _mm256_xor_si256(*b, *c);
+    *b = _mm256_or_si256(_mm256_slli_epi32(*b, 12), _mm256_srli_epi32(*b, 20));
+
+    *a = _mm256_add_epi32(*a, *b);
+    *d = _mm256_xor_si256(*d, *a);
+    *d = _mm256_shuffle_epi8(*d, shuf8);
+
+    *c = _mm256_add_epi32(*c, *d);
+    *b = _mm256_xor_si256(*b, *c);
+    *b = _mm256_or_si256(_mm256_slli_epi32(*b, 7), _mm256_srli_epi32(*b, 25));
+}
+
+static inline void zc_chacha20_avx2_store_group8(
+    __m256i r0,
+    __m256i r1,
+    __m256i r2,
+    __m256i r3,
+    const uint8_t *in_buf,
+    uint8_t *out_buf,
+    size_t group_byte_off
+) {
+    __m256i t0 = _mm256_unpacklo_epi32(r0, r1);
+    __m256i t1 = _mm256_unpackhi_epi32(r0, r1);
+    __m256i t2 = _mm256_unpacklo_epi32(r2, r3);
+    __m256i t3 = _mm256_unpackhi_epi32(r2, r3);
+    __m256i p0 = _mm256_unpacklo_epi64(t0, t2);
+    __m256i p1 = _mm256_unpackhi_epi64(t0, t2);
+    __m256i p2 = _mm256_unpacklo_epi64(t1, t3);
+    __m256i p3 = _mm256_unpackhi_epi64(t1, t3);
+
+    __m128i b0 = _mm256_castsi256_si128(p0);
+    __m128i b1 = _mm256_castsi256_si128(p1);
+    __m128i b2 = _mm256_castsi256_si128(p2);
+    __m128i b3 = _mm256_castsi256_si128(p3);
+    __m128i b4 = _mm256_extracti128_si256(p0, 1);
+    __m128i b5 = _mm256_extracti128_si256(p1, 1);
+    __m128i b6 = _mm256_extracti128_si256(p2, 1);
+    __m128i b7 = _mm256_extracti128_si256(p3, 1);
+
+    if (in_buf != NULL) {
+        b0 = _mm_xor_si128(b0, zc_cc20_sse2_load128(in_buf + 0u   + group_byte_off));
+        b1 = _mm_xor_si128(b1, zc_cc20_sse2_load128(in_buf + 64u  + group_byte_off));
+        b2 = _mm_xor_si128(b2, zc_cc20_sse2_load128(in_buf + 128u + group_byte_off));
+        b3 = _mm_xor_si128(b3, zc_cc20_sse2_load128(in_buf + 192u + group_byte_off));
+        b4 = _mm_xor_si128(b4, zc_cc20_sse2_load128(in_buf + 256u + group_byte_off));
+        b5 = _mm_xor_si128(b5, zc_cc20_sse2_load128(in_buf + 320u + group_byte_off));
+        b6 = _mm_xor_si128(b6, zc_cc20_sse2_load128(in_buf + 384u + group_byte_off));
+        b7 = _mm_xor_si128(b7, zc_cc20_sse2_load128(in_buf + 448u + group_byte_off));
+    }
+    zc_cc20_sse2_store128(out_buf + 0u   + group_byte_off, b0);
+    zc_cc20_sse2_store128(out_buf + 64u  + group_byte_off, b1);
+    zc_cc20_sse2_store128(out_buf + 128u + group_byte_off, b2);
+    zc_cc20_sse2_store128(out_buf + 192u + group_byte_off, b3);
+    zc_cc20_sse2_store128(out_buf + 256u + group_byte_off, b4);
+    zc_cc20_sse2_store128(out_buf + 320u + group_byte_off, b5);
+    zc_cc20_sse2_store128(out_buf + 384u + group_byte_off, b6);
+    zc_cc20_sse2_store128(out_buf + 448u + group_byte_off, b7);
+}
+
+static inline void zc_chacha20_avx2_block8_xor(
+    const uint32_t base_state[16],
+    uint32_t ctr,
+    const uint8_t *in_buf,
+    uint8_t *out_buf
+) {
+    static const uint8_t k_shuf16[32] = {
+        2u, 3u, 0u, 1u,   6u, 7u, 4u, 5u,   10u, 11u, 8u, 9u,   14u, 15u, 12u, 13u,
+        2u, 3u, 0u, 1u,   6u, 7u, 4u, 5u,   10u, 11u, 8u, 9u,   14u, 15u, 12u, 13u
+    };
+    static const uint8_t k_shuf8[32] = {
+        3u, 0u, 1u, 2u,   7u, 4u, 5u, 6u,   11u, 8u, 9u, 10u,   15u, 12u, 13u, 14u,
+        3u, 0u, 1u, 2u,   7u, 4u, 5u, 6u,   11u, 8u, 9u, 10u,   15u, 12u, 13u, 14u
+    };
+    uint32_t ctrs[8];
+    __m256i shuf16;
+    __m256i shuf8;
+    __m256i v0  = zc_cc20_avx2_splat_u32(base_state[0]);
+    __m256i v1  = zc_cc20_avx2_splat_u32(base_state[1]);
+    __m256i v2  = zc_cc20_avx2_splat_u32(base_state[2]);
+    __m256i v3  = zc_cc20_avx2_splat_u32(base_state[3]);
+    __m256i v4  = zc_cc20_avx2_splat_u32(base_state[4]);
+    __m256i v5  = zc_cc20_avx2_splat_u32(base_state[5]);
+    __m256i v6  = zc_cc20_avx2_splat_u32(base_state[6]);
+    __m256i v7  = zc_cc20_avx2_splat_u32(base_state[7]);
+    __m256i v8  = zc_cc20_avx2_splat_u32(base_state[8]);
+    __m256i v9  = zc_cc20_avx2_splat_u32(base_state[9]);
+    __m256i v10 = zc_cc20_avx2_splat_u32(base_state[10]);
+    __m256i v11 = zc_cc20_avx2_splat_u32(base_state[11]);
+    __m256i v12;
+    __m256i v13 = zc_cc20_avx2_splat_u32(base_state[13]);
+    __m256i v14 = zc_cc20_avx2_splat_u32(base_state[14]);
+    __m256i v15 = zc_cc20_avx2_splat_u32(base_state[15]);
+    __m256i s12;
+    uint32_t r;
+
+    memcpy(&shuf16, k_shuf16, sizeof(shuf16));
+    memcpy(&shuf8,  k_shuf8,  sizeof(shuf8));
+    ctrs[0] = ctr;      ctrs[1] = ctr + 1u; ctrs[2] = ctr + 2u; ctrs[3] = ctr + 3u;
+    ctrs[4] = ctr + 4u; ctrs[5] = ctr + 5u; ctrs[6] = ctr + 6u; ctrs[7] = ctr + 7u;
+    memcpy(&v12, ctrs, sizeof(v12));
+
+    for (r = 0u; r < 10u; ++r) {
+        zc_chacha20_avx2_qr(&v0, &v4, &v8,  &v12, shuf16, shuf8);
+        zc_chacha20_avx2_qr(&v1, &v5, &v9,  &v13, shuf16, shuf8);
+        zc_chacha20_avx2_qr(&v2, &v6, &v10, &v14, shuf16, shuf8);
+        zc_chacha20_avx2_qr(&v3, &v7, &v11, &v15, shuf16, shuf8);
+
+        zc_chacha20_avx2_qr(&v0, &v5, &v10, &v15, shuf16, shuf8);
+        zc_chacha20_avx2_qr(&v1, &v6, &v11, &v12, shuf16, shuf8);
+        zc_chacha20_avx2_qr(&v2, &v7, &v8,  &v13, shuf16, shuf8);
+        zc_chacha20_avx2_qr(&v3, &v4, &v9,  &v14, shuf16, shuf8);
+    }
+
+    memcpy(&s12, ctrs, sizeof(s12));
+    zc_chacha20_avx2_store_group8(
+        _mm256_add_epi32(v0, zc_cc20_avx2_splat_u32(base_state[0])),
+        _mm256_add_epi32(v1, zc_cc20_avx2_splat_u32(base_state[1])),
+        _mm256_add_epi32(v2, zc_cc20_avx2_splat_u32(base_state[2])),
+        _mm256_add_epi32(v3, zc_cc20_avx2_splat_u32(base_state[3])),
+        in_buf, out_buf, 0u);
+    zc_chacha20_avx2_store_group8(
+        _mm256_add_epi32(v4, zc_cc20_avx2_splat_u32(base_state[4])),
+        _mm256_add_epi32(v5, zc_cc20_avx2_splat_u32(base_state[5])),
+        _mm256_add_epi32(v6, zc_cc20_avx2_splat_u32(base_state[6])),
+        _mm256_add_epi32(v7, zc_cc20_avx2_splat_u32(base_state[7])),
+        in_buf, out_buf, 16u);
+    zc_chacha20_avx2_store_group8(
+        _mm256_add_epi32(v8, zc_cc20_avx2_splat_u32(base_state[8])),
+        _mm256_add_epi32(v9, zc_cc20_avx2_splat_u32(base_state[9])),
+        _mm256_add_epi32(v10, zc_cc20_avx2_splat_u32(base_state[10])),
+        _mm256_add_epi32(v11, zc_cc20_avx2_splat_u32(base_state[11])),
+        in_buf, out_buf, 32u);
+    zc_chacha20_avx2_store_group8(
+        _mm256_add_epi32(v12, s12),
+        _mm256_add_epi32(v13, zc_cc20_avx2_splat_u32(base_state[13])),
+        _mm256_add_epi32(v14, zc_cc20_avx2_splat_u32(base_state[14])),
+        _mm256_add_epi32(v15, zc_cc20_avx2_splat_u32(base_state[15])),
+        in_buf, out_buf, 48u);
+}
+#endif /* ZC_CRYPTO_SIMD_AVX2 */
 
 static inline void zc_chacha20_xor(
     const uint8_t key[32],
@@ -201,28 +727,93 @@ static inline void zc_chacha20_xor(
     uint8_t *out_buf,
     size_t len
 ) {
+    uint32_t base_state[16];
+    uint32_t words[16];
     uint8_t ks[64];
     size_t off = 0u;
     uint32_t ctr = counter;
 
-    while (off < len) {
-        size_t chunk = len - off;
-        size_t j;
-        if (chunk > 64u) {
-            chunk = 64u;
-        }
-        zc_chacha20_block(key, ctr, nonce, ks);
+    if (len == 0u || key == NULL || nonce == NULL || out_buf == NULL) {
+        return;
+    }
+
+    zc_chacha20_init_state(base_state, key, counter, nonce);
+
+#if defined(ZC_CRYPTO_SIMD_AVX2)
+    while (len - off >= 512u) {
+        zc_chacha20_avx2_block8_xor(
+            base_state,
+            ctr,
+            (in_buf != NULL) ? (in_buf + off) : NULL,
+            out_buf + off
+        );
+        ctr += 8u;
+        off += 512u;
+    }
+    while (len - off >= 256u) {
+        zc_chacha20_sse2_block4_xor(
+            base_state,
+            ctr,
+            (in_buf != NULL) ? (in_buf + off) : NULL,
+            out_buf + off
+        );
+        ctr += 4u;
+        off += 256u;
+    }
+#elif defined(ZC_CRYPTO_SIMD_NEON)
+    if (len >= 256u) {
+        off = zc_chacha20_neon_loop_xor(base_state, &ctr, in_buf, out_buf, len);
+    }
+#elif defined(ZC_CRYPTO_SIMD_SSE2)
+    while (len - off >= 256u) {
+        zc_chacha20_sse2_block4_xor(
+            base_state,
+            ctr,
+            (in_buf != NULL) ? (in_buf + off) : NULL,
+            out_buf + off
+        );
+        ctr += 4u;
+        off += 256u;
+    }
+#endif
+
+    while (len - off >= 64u) {
+        uint32_t wi;
+        zc_chacha20_block_from_state(base_state, ctr, words);
         ctr += 1u;
         if (in_buf != NULL) {
-            for (j = 0u; j < chunk; ++j) {
+            for (wi = 0u; wi < 16u; ++wi) {
+                uint32_t in_w = zc_crypto_load_le32(in_buf + off + (size_t)wi * 4u);
+                zc_crypto_store_le32(out_buf + off + (size_t)wi * 4u, in_w ^ words[wi]);
+            }
+        } else {
+            for (wi = 0u; wi < 16u; ++wi) {
+                zc_crypto_store_le32(out_buf + off + (size_t)wi * 4u, words[wi]);
+            }
+        }
+        off += 64u;
+    }
+
+    if (off < len) {
+        size_t rem = len - off;
+        uint32_t wi;
+        size_t j;
+        zc_chacha20_block_from_state(base_state, ctr, words);
+        for (wi = 0u; wi < 16u; ++wi) {
+            zc_crypto_store_le32(ks + (size_t)wi * 4u, words[wi]);
+        }
+        if (in_buf != NULL) {
+            for (j = 0u; j < rem; ++j) {
                 out_buf[off + j] = (uint8_t)(in_buf[off + j] ^ ks[j]);
             }
         } else {
-            memcpy(out_buf + off, ks, chunk);
+            memcpy(out_buf + off, ks, rem);
         }
-        off += chunk;
     }
+
     zc_crypto_secure_zero(ks, sizeof(ks));
+    zc_crypto_secure_zero(words, sizeof(words));
+    zc_crypto_secure_zero(base_state, sizeof(base_state));
 }
 
 /* =========================================================================
@@ -924,28 +1515,22 @@ static inline void zc_chacha20_block4(
     const uint8_t nonce[12],
     uint8_t out_blocks[256]
 ) {
+    uint32_t base_state[16];
+    zc_chacha20_init_state(base_state, key, counter, nonce);
+
+#if defined(ZC_CRYPTO_SIMD_NEON)
+    zc_chacha20_neon_block4_xor(base_state, counter, NULL, out_blocks);
+    zc_crypto_secure_zero(base_state, sizeof(base_state));
+    return;
+#elif defined(ZC_CRYPTO_SIMD_SSE2) || defined(ZC_CRYPTO_SIMD_AVX2)
+    zc_chacha20_sse2_block4_xor(base_state, counter, NULL, out_blocks);
+    zc_crypto_secure_zero(base_state, sizeof(base_state));
+    return;
+#else
     uint32_t state[16][4];
     uint32_t work[16][4];
-    uint32_t base_state[16];
     uint32_t i;
     uint32_t lane;
-
-    base_state[0]  = 0x61707865u;
-    base_state[1]  = 0x3320646eu;
-    base_state[2]  = 0x79622d32u;
-    base_state[3]  = 0x6b206574u;
-    base_state[4]  = zc_crypto_load_le32(key + 0u);
-    base_state[5]  = zc_crypto_load_le32(key + 4u);
-    base_state[6]  = zc_crypto_load_le32(key + 8u);
-    base_state[7]  = zc_crypto_load_le32(key + 12u);
-    base_state[8]  = zc_crypto_load_le32(key + 16u);
-    base_state[9]  = zc_crypto_load_le32(key + 20u);
-    base_state[10] = zc_crypto_load_le32(key + 24u);
-    base_state[11] = zc_crypto_load_le32(key + 28u);
-    base_state[12] = counter;
-    base_state[13] = zc_crypto_load_le32(nonce + 0u);
-    base_state[14] = zc_crypto_load_le32(nonce + 4u);
-    base_state[15] = zc_crypto_load_le32(nonce + 8u);
 
     for (i = 0u; i < 16u; ++i) {
         for (lane = 0u; lane < 4u; ++lane) {
@@ -977,6 +1562,7 @@ static inline void zc_chacha20_block4(
     zc_crypto_secure_zero(work, sizeof(work));
     zc_crypto_secure_zero(state, sizeof(state));
     zc_crypto_secure_zero(base_state, sizeof(base_state));
+#endif
 }
 
 /*

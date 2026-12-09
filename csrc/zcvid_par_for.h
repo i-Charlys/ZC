@@ -46,6 +46,12 @@
 #  endif
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define ZC_PAR_UNUSED __attribute__((unused))
+#else
+#  define ZC_PAR_UNUSED
+#endif
+
 static inline void zc_par_cpu_relax(void) {
 #if defined(_MSC_VER) && !defined(__clang__)
     YieldProcessor();
@@ -123,22 +129,35 @@ typedef struct {
 
 #if defined(ZC_PAR_USE_PERSISTENT_POOL)
 
+struct ZcParPoolTag;
+
 typedef struct {
+    struct ZcParPoolTag *pool;
     uint32_t worker_id;
 } ZcParPoolWorkerArg;
 
 typedef struct {
+    _Alignas(ZC_PAR_CACHELINE) atomic_uint req_epoch;
+    atomic_uint done_epoch;
+    ZcParRangeFn fn;
+    void *ctx;
+    int64_t chunk_lo;
+    int64_t chunk_hi;
+    uint32_t worker_id;
+    uint32_t started;
+} ZcParPoolSlot;
+
+typedef struct ZcParPoolTag {
     _Alignas(ZC_PAR_CACHELINE) atomic_uint busy;
-    _Alignas(ZC_PAR_CACHELINE) atomic_uint done_count;
     _Alignas(ZC_PAR_CACHELINE) atomic_uint sleeping;
     _Alignas(ZC_PAR_CACHELINE) atomic_uint shutdown;
     uint32_t spawned;
+    uint32_t target_epoch[ZC_PAR_MAX_THREADS];
     pthread_mutex_t mtx;
     pthread_cond_t cv;
     pthread_t threads[ZC_PAR_MAX_THREADS];
     ZcParPoolWorkerArg wargs[ZC_PAR_MAX_THREADS];
-    _Alignas(ZC_PAR_CACHELINE) atomic_uint req_epoch[ZC_PAR_MAX_THREADS];
-    ZcParTaskSlot slots[ZC_PAR_MAX_THREADS];
+    ZcParPoolSlot slots[ZC_PAR_MAX_THREADS];
 } ZcParPool;
 
 static ZcParPool g_zc_par_pool = {
@@ -146,31 +165,33 @@ static ZcParPool g_zc_par_pool = {
     .cv  = PTHREAD_COND_INITIALIZER
 };
 
+ZC_PAR_UNUSED
 static void *zc_par_pool_worker_main(void *arg) {
     ZcParPoolWorkerArg *wa = (ZcParPoolWorkerArg *)arg;
     uint32_t wid = wa->worker_id;
-    ZcParPool *pool = &g_zc_par_pool;
+    ZcParPool *pool = wa->pool;
+    ZcParPoolSlot *slot = &pool->slots[wid];
     uint32_t seen_epoch = 0u;
 
     for (;;) {
-        uint32_t cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_acquire);
+        uint32_t cur = atomic_load_explicit(&slot->req_epoch, memory_order_acquire);
         uint32_t spins = 0u;
         while (cur == seen_epoch) {
             if (atomic_load_explicit(&pool->shutdown, memory_order_acquire) != 0u) {
                 return NULL;
             }
-            if (spins < 8192u) {
+            if (spins < 65536u) {
                 zc_par_cpu_relax();
                 spins += 1u;
-                cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_acquire);
+                cur = atomic_load_explicit(&slot->req_epoch, memory_order_acquire);
             } else {
                 (void)pthread_mutex_lock(&pool->mtx);
                 (void)atomic_fetch_add_explicit(&pool->sleeping, 1u, memory_order_seq_cst);
-                cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_seq_cst);
+                cur = atomic_load_explicit(&slot->req_epoch, memory_order_seq_cst);
                 while (cur == seen_epoch &&
                        atomic_load_explicit(&pool->shutdown, memory_order_seq_cst) == 0u) {
                     (void)pthread_cond_wait(&pool->cv, &pool->mtx);
-                    cur = atomic_load_explicit(&pool->req_epoch[wid], memory_order_seq_cst);
+                    cur = atomic_load_explicit(&slot->req_epoch, memory_order_seq_cst);
                 }
                 (void)atomic_fetch_sub_explicit(&pool->sleeping, 1u, memory_order_release);
                 (void)pthread_mutex_unlock(&pool->mtx);
@@ -181,20 +202,31 @@ static void *zc_par_pool_worker_main(void *arg) {
         if (atomic_load_explicit(&pool->shutdown, memory_order_acquire) != 0u) {
             return NULL;
         }
-        ZcParTaskSlot *slot = &pool->slots[wid];
         if (slot->chunk_lo < slot->chunk_hi && slot->fn != NULL) {
             slot->fn(slot->chunk_lo, slot->chunk_hi, wid, slot->ctx);
         }
-        (void)atomic_fetch_add_explicit(&pool->done_count, 1u, memory_order_release);
+        atomic_store_explicit(&slot->done_epoch, seen_epoch, memory_order_release);
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((destructor))
-#endif
-static void zc_par_pool_shutdown(void) {
-    ZcParPool *pool = &g_zc_par_pool;
-    if (pool->spawned == 0u) {
+static inline void zc_par_pool_init(ZcParPool *pool) {
+    if (pool == NULL) {
+        return;
+    }
+    memset(pool, 0, sizeof(*pool));
+    atomic_init(&pool->busy, 0u);
+    atomic_init(&pool->sleeping, 0u);
+    atomic_init(&pool->shutdown, 0u);
+    for (uint32_t k = 0u; k < ZC_PAR_MAX_THREADS; ++k) {
+        atomic_init(&pool->slots[k].req_epoch, 0u);
+        atomic_init(&pool->slots[k].done_epoch, 0u);
+    }
+    (void)pthread_mutex_init(&pool->mtx, NULL);
+    (void)pthread_cond_init(&pool->cv, NULL);
+}
+
+static inline void zc_par_pool_stop_workers(ZcParPool *pool) {
+    if (pool == NULL || pool->spawned == 0u) {
         return;
     }
     (void)pthread_mutex_lock(&pool->mtx);
@@ -203,19 +235,74 @@ static void zc_par_pool_shutdown(void) {
     (void)pthread_mutex_unlock(&pool->mtx);
     for (uint32_t k = 1u; k <= pool->spawned; ++k) {
         (void)pthread_join(pool->threads[k], NULL);
-        atomic_store_explicit(&pool->req_epoch[k], 0u, memory_order_relaxed);
+        atomic_store_explicit(&pool->slots[k].req_epoch, 0u, memory_order_relaxed);
+        atomic_store_explicit(&pool->slots[k].done_epoch, 0u, memory_order_relaxed);
+        pool->target_epoch[k] = 0u;
     }
     pool->spawned = 0u;
     atomic_store_explicit(&pool->shutdown, 0u, memory_order_relaxed);
 }
 
+static inline void zc_par_pool_destroy(ZcParPool *pool) {
+    if (pool == NULL) {
+        return;
+    }
+    zc_par_pool_stop_workers(pool);
+    (void)pthread_cond_destroy(&pool->cv);
+    (void)pthread_mutex_destroy(&pool->mtx);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+#endif
+ZC_PAR_UNUSED
+static void zc_par_pool_shutdown(void) {
+    zc_par_pool_stop_workers(&g_zc_par_pool);
+}
+
 #elif defined(_WIN32)
+typedef struct ZcParPoolTag {
+    uint32_t initialized;
+    uint32_t pad0;
+} ZcParPool;
+
+static inline void zc_par_pool_init(ZcParPool *pool) {
+    if (pool != NULL) {
+        pool->initialized = 1u;
+        pool->pad0 = 0u;
+    }
+}
+
+static inline void zc_par_pool_destroy(ZcParPool *pool) {
+    if (pool != NULL) {
+        pool->initialized = 0u;
+    }
+}
+
 static inline DWORD WINAPI zc_par_win32_trampoline(LPVOID arg) {
     ZcParTaskSlot *slot = (ZcParTaskSlot *)arg;
     slot->fn(slot->chunk_lo, slot->chunk_hi, slot->worker_id, slot->ctx);
     return 0;
 }
 #else
+typedef struct ZcParPoolTag {
+    uint32_t initialized;
+    uint32_t pad0;
+} ZcParPool;
+
+static inline void zc_par_pool_init(ZcParPool *pool) {
+    if (pool != NULL) {
+        pool->initialized = 1u;
+        pool->pad0 = 0u;
+    }
+}
+
+static inline void zc_par_pool_destroy(ZcParPool *pool) {
+    if (pool != NULL) {
+        pool->initialized = 0u;
+    }
+}
+
 static inline void *zc_par_pthread_trampoline(void *arg) {
     ZcParTaskSlot *slot = (ZcParTaskSlot *)arg;
     slot->fn(slot->chunk_lo, slot->chunk_hi, slot->worker_id, slot->ctx);
@@ -247,7 +334,8 @@ static inline uint32_t zc_par_effective_threads(uint64_t span, int64_t min_chunk
     return (p < 1u) ? 1u : p;
 }
 
-static inline void zc_par_for_range(
+static inline void zc_par_pool_for_range(
+    ZcParPool *pool,
     int64_t lo,
     int64_t hi,
     int64_t min_chunk,
@@ -269,7 +357,9 @@ static inline void zc_par_for_range(
     }
 
 #if defined(ZC_PAR_USE_PERSISTENT_POOL)
-    ZcParPool *pool = &g_zc_par_pool;
+    if (pool == NULL) {
+        pool = &g_zc_par_pool;
+    }
     if (atomic_exchange_explicit(&pool->busy, 1u, memory_order_acquire) == 0u) {
         uint64_t pu = (uint64_t)p;
         uint64_t q = span / pu;
@@ -280,8 +370,11 @@ static inline void zc_par_for_range(
         /* Lazy-spawn persistent workers up to need_workers (0 malloc, reused across all loops) */
         if (pool->spawned < need_workers) {
             for (uint32_t k = pool->spawned + 1u; k <= need_workers; ++k) {
+                pool->wargs[k].pool = pool;
                 pool->wargs[k].worker_id = k;
-                atomic_store_explicit(&pool->req_epoch[k], 0u, memory_order_relaxed);
+                pool->target_epoch[k] = 0u;
+                atomic_store_explicit(&pool->slots[k].req_epoch, 0u, memory_order_relaxed);
+                atomic_store_explicit(&pool->slots[k].done_epoch, 0u, memory_order_relaxed);
                 if (pthread_create(&pool->threads[k], NULL, zc_par_pool_worker_main, &pool->wargs[k]) == 0) {
                     pool->spawned = k;
                 } else {
@@ -300,33 +393,38 @@ static inline void zc_par_for_range(
             q = span / pu;
             r = span % pu;
         }
-        for (uint32_t k = 0u; k < eff_p; ++k) {
+        int64_t lo0 = zc_par_u64_to_i64(lo_u);
+        int64_t hi0 = zc_par_u64_to_i64(lo_u + q + r / pu);
+        for (uint32_t k = 1u; k < eff_p; ++k) {
             uint64_t ku = (uint64_t)k;
             uint64_t ku1 = ku + 1u;
             uint64_t off0 = ku * q + (ku * r) / pu;
             uint64_t off1 = ku1 * q + (ku1 * r) / pu;
-            pool->slots[k].fn = fn;
-            pool->slots[k].ctx = ctx;
-            pool->slots[k].chunk_lo = zc_par_u64_to_i64(lo_u + off0);
-            pool->slots[k].chunk_hi = zc_par_u64_to_i64(lo_u + off1);
-            pool->slots[k].worker_id = k;
-            pool->slots[k].started = 1u;
+            ZcParPoolSlot *slot = &pool->slots[k];
+            slot->fn = fn;
+            slot->ctx = ctx;
+            slot->chunk_lo = zc_par_u64_to_i64(lo_u + off0);
+            slot->chunk_hi = zc_par_u64_to_i64(lo_u + off1);
+            slot->worker_id = k;
+            slot->started = 1u;
+            uint32_t next_ep = pool->target_epoch[k] + 1u;
+            pool->target_epoch[k] = next_ep;
+            atomic_store_explicit(&slot->req_epoch, next_ep, memory_order_release);
         }
-        atomic_store_explicit(&pool->done_count, 0u, memory_order_relaxed);
-        for (uint32_t k = 1u; k < eff_p; ++k) {
-            (void)atomic_fetch_add_explicit(&pool->req_epoch[k], 1u, memory_order_seq_cst);
-        }
-        if (atomic_load_explicit(&pool->sleeping, memory_order_seq_cst) > 0u) {
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_explicit(&pool->sleeping, memory_order_relaxed) > 0u) {
             (void)pthread_mutex_lock(&pool->mtx);
             (void)pthread_cond_broadcast(&pool->cv);
             (void)pthread_mutex_unlock(&pool->mtx);
         }
-        if (pool->slots[0].chunk_lo < pool->slots[0].chunk_hi) {
-            fn(pool->slots[0].chunk_lo, pool->slots[0].chunk_hi, 0u, ctx);
+        if (lo0 < hi0) {
+            fn(lo0, hi0, 0u, ctx);
         }
-        uint32_t expected_done = eff_p - 1u;
-        while (atomic_load_explicit(&pool->done_count, memory_order_acquire) < expected_done) {
-            zc_par_cpu_relax();
+        for (uint32_t k = 1u; k < eff_p; ++k) {
+            uint32_t target = pool->target_epoch[k];
+            while (atomic_load_explicit(&pool->slots[k].done_epoch, memory_order_acquire) != target) {
+                zc_par_cpu_relax();
+            }
         }
         atomic_store_explicit(&pool->busy, 0u, memory_order_release);
         return;
@@ -341,6 +439,7 @@ static inline void zc_par_for_range(
     }
     return;
 #else
+    (void)pool;
     ZcParTaskSlot slots[ZC_PAR_MAX_THREADS];
     for (uint32_t k = 0u; k < p; ++k) {
         slots[k].fn = fn;
@@ -410,6 +509,21 @@ static inline void zc_par_for_range(
         }
     }
 #endif
+#endif
+}
+
+static inline void zc_par_for_range(
+    int64_t lo,
+    int64_t hi,
+    int64_t min_chunk,
+    uint32_t max_threads,
+    ZcParRangeFn fn,
+    void *ctx
+) {
+#if defined(ZC_PAR_USE_PERSISTENT_POOL)
+    zc_par_pool_for_range(&g_zc_par_pool, lo, hi, min_chunk, max_threads, fn, ctx);
+#else
+    zc_par_pool_for_range(NULL, lo, hi, min_chunk, max_threads, fn, ctx);
 #endif
 }
 
@@ -656,6 +770,164 @@ static inline uint64_t zc_par_reduce_u64(
         total = zc_monoid_combine_u64(op, total, rctx.slots[k].value);
     }
     return total;
+}
+
+/* ============================================================================
+ * Component 2b: Vectorizable Chunked Parallel Monoid Reduction
+ *   Eliminates per-element indirect function calls so GCC/Clang auto-vectorize
+ *   each worker's tight inner loop (`[chunk_lo, chunk_hi)`).
+ *   Certified by `ZcvidRecursionAndPerfCert.par_reduce_range_eq_elementwise`.
+ * ============================================================================ */
+
+typedef int64_t  (*ZcParChunkI64Fn)(int64_t chunk_lo, int64_t chunk_hi, uint32_t worker_id, void *ctx);
+typedef uint64_t (*ZcParChunkU64Fn)(int64_t chunk_lo, int64_t chunk_hi, uint32_t worker_id, void *ctx);
+
+typedef struct {
+    _Alignas(ZC_PAR_CACHELINE) int64_t value;
+    uint8_t pad[ZC_PAR_CACHELINE - sizeof(int64_t)];
+} ZcParRangeAccumI64;
+
+typedef struct {
+    _Alignas(ZC_PAR_CACHELINE) uint64_t value;
+    uint8_t pad[ZC_PAR_CACHELINE - sizeof(uint64_t)];
+} ZcParRangeAccumU64;
+
+typedef struct {
+    ZcParChunkI64Fn chunk_fn;
+    void *user_ctx;
+    ZcParRangeAccumI64 slots[ZC_PAR_MAX_THREADS];
+} ZcParReduceRangeI64Ctx;
+
+static inline void zc_par_reduce_range_i64_worker(
+    int64_t chunk_lo,
+    int64_t chunk_hi,
+    uint32_t worker_id,
+    void *raw_ctx
+) {
+    ZcParReduceRangeI64Ctx *rctx = (ZcParReduceRangeI64Ctx *)raw_ctx;
+    rctx->slots[worker_id].value = rctx->chunk_fn(chunk_lo, chunk_hi, worker_id, rctx->user_ctx);
+}
+
+static inline int64_t zc_par_pool_reduce_range_i64(
+    ZcParPool *pool,
+    int64_t lo,
+    int64_t hi,
+    int64_t min_chunk,
+    uint32_t max_threads,
+    ZcMonoidOp op,
+    ZcParChunkI64Fn chunk_fn,
+    void *ctx
+) {
+    int64_t id = zc_monoid_identity_i64(op);
+    if (chunk_fn == NULL || hi <= lo) {
+        return id;
+    }
+
+    uint64_t span = zc_par_i64_to_u64(hi) - zc_par_i64_to_u64(lo);
+    uint32_t p = zc_par_effective_threads(span, min_chunk, max_threads);
+    if (p <= 1u) {
+        return chunk_fn(lo, hi, 0u, ctx);
+    }
+
+    ZcParReduceRangeI64Ctx rctx;
+    rctx.chunk_fn = chunk_fn;
+    rctx.user_ctx = ctx;
+    for (uint32_t k = 0u; k < p; ++k) {
+        rctx.slots[k].value = id;
+    }
+
+    zc_par_pool_for_range(pool, lo, hi, min_chunk, p, zc_par_reduce_range_i64_worker, &rctx);
+
+    int64_t total = id;
+    for (uint32_t k = 0u; k < p; ++k) {
+        total = zc_monoid_combine_i64(op, total, rctx.slots[k].value);
+    }
+    return total;
+}
+
+static inline int64_t zc_par_reduce_range_i64(
+    int64_t lo,
+    int64_t hi,
+    int64_t min_chunk,
+    uint32_t max_threads,
+    ZcMonoidOp op,
+    ZcParChunkI64Fn chunk_fn,
+    void *ctx
+) {
+#if defined(ZC_PAR_USE_PERSISTENT_POOL)
+    return zc_par_pool_reduce_range_i64(&g_zc_par_pool, lo, hi, min_chunk, max_threads, op, chunk_fn, ctx);
+#else
+    return zc_par_pool_reduce_range_i64(NULL, lo, hi, min_chunk, max_threads, op, chunk_fn, ctx);
+#endif
+}
+
+typedef struct {
+    ZcParChunkU64Fn chunk_fn;
+    void *user_ctx;
+    ZcParRangeAccumU64 slots[ZC_PAR_MAX_THREADS];
+} ZcParReduceRangeU64Ctx;
+
+static inline void zc_par_reduce_range_u64_worker(
+    int64_t chunk_lo,
+    int64_t chunk_hi,
+    uint32_t worker_id,
+    void *raw_ctx
+) {
+    ZcParReduceRangeU64Ctx *rctx = (ZcParReduceRangeU64Ctx *)raw_ctx;
+    rctx->slots[worker_id].value = rctx->chunk_fn(chunk_lo, chunk_hi, worker_id, rctx->user_ctx);
+}
+
+static inline uint64_t zc_par_pool_reduce_range_u64(
+    ZcParPool *pool,
+    int64_t lo,
+    int64_t hi,
+    int64_t min_chunk,
+    uint32_t max_threads,
+    ZcMonoidOp op,
+    ZcParChunkU64Fn chunk_fn,
+    void *ctx
+) {
+    uint64_t id = zc_monoid_identity_u64(op);
+    if (chunk_fn == NULL || hi <= lo) {
+        return id;
+    }
+
+    uint64_t span = zc_par_i64_to_u64(hi) - zc_par_i64_to_u64(lo);
+    uint32_t p = zc_par_effective_threads(span, min_chunk, max_threads);
+    if (p <= 1u) {
+        return chunk_fn(lo, hi, 0u, ctx);
+    }
+
+    ZcParReduceRangeU64Ctx rctx;
+    rctx.chunk_fn = chunk_fn;
+    rctx.user_ctx = ctx;
+    for (uint32_t k = 0u; k < p; ++k) {
+        rctx.slots[k].value = id;
+    }
+
+    zc_par_pool_for_range(pool, lo, hi, min_chunk, p, zc_par_reduce_range_u64_worker, &rctx);
+
+    uint64_t total = id;
+    for (uint32_t k = 0u; k < p; ++k) {
+        total = zc_monoid_combine_u64(op, total, rctx.slots[k].value);
+    }
+    return total;
+}
+
+static inline uint64_t zc_par_reduce_range_u64(
+    int64_t lo,
+    int64_t hi,
+    int64_t min_chunk,
+    uint32_t max_threads,
+    ZcMonoidOp op,
+    ZcParChunkU64Fn chunk_fn,
+    void *ctx
+) {
+#if defined(ZC_PAR_USE_PERSISTENT_POOL)
+    return zc_par_pool_reduce_range_u64(&g_zc_par_pool, lo, hi, min_chunk, max_threads, op, chunk_fn, ctx);
+#else
+    return zc_par_pool_reduce_range_u64(NULL, lo, hi, min_chunk, max_threads, op, chunk_fn, ctx);
+#endif
 }
 
 /* ============================================================================

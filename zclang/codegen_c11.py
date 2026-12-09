@@ -746,6 +746,9 @@ class _C11Codegen:
         self._fn_mutated_var_names: Set[str] = set()
         self._loop_frames: List[_LoopFrame] = []
         self._block_frames: List[_BlockFrame] = []
+        self._cur_memo_ctx: Optional[Dict[str, Any]] = None
+        self._cur_tce_ctx: Optional[Dict[str, Any]] = None
+        self._fn_hoisted_slices: Dict[str, Tuple[str, str, str, bool, int]] = {}
 
         # Call-graph & whole-program unboxed-view / pure-leaf analysis
         self._fns_in_parallel: Set[str] = set()
@@ -763,6 +766,7 @@ class _C11Codegen:
         self._analyze_unboxed_fn_params()
         self._analyze_param_disjointness()
         self._nonstatic_rstack_fixed_tys: Set[FixedArrayTy] = self._collect_nonstatic_rstack_fixed_tys()
+        self._guaranteed_typed_slice_params: Set[Tuple[str, int]] = self._compute_guaranteed_typed_slice_params()
 
     def _compute_closure_env_bytes(self) -> int:
         """Compute a compact upper bound on closure capture size (64B default, up to 512B)."""
@@ -1475,6 +1479,159 @@ class _C11Codegen:
                         if c_size_estimate(iv.ty, self.tc.enums, self.tc.structs) >= _NONSTATIC_RSTACK_THRESHOLD:
                             out.add(iv.ty)
         return out
+
+    def _compute_guaranteed_typed_slice_params(self) -> Set[Tuple[str, int]]:
+        """Whole-program greatest-fixed-point: `(fn_name, pidx)` where `SliceTy` arg is
+        100% statically guaranteed to carry a non-NULL `.typed` TBAA pointer at every call site."""
+        candidates: Set[Tuple[str, int]] = set()
+        call_sites: Dict[str, List[Tuple[str, CallExpr]]] = {}
+
+        for item in self.prog.items:
+            if not isinstance(item, FnDef):
+                continue
+            if item.name in self._exported_fns or item.name in self._first_class_fns:
+                continue
+            finfo = self.tc.fns.get(item.name)
+            if finfo is None:
+                continue
+            for pidx, p in enumerate(finfo.params):
+                if isinstance(p.ty, SliceTy) and self._slice_has_typed_field(p.ty.elem):
+                    candidates.add((item.name, pidx))
+
+        if not candidates:
+            return set()
+
+        def _scan_expr(caller: str, e: Optional[Expr]) -> None:
+            if e is None:
+                return
+            if isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind == "fn":
+                    call_sites.setdefault(ct.name, []).append((caller, e))
+                _scan_expr(caller, e.callee)
+                for a in e.args:
+                    _scan_expr(caller, a)
+            elif isinstance(e, Block):
+                for st in e.stmts:
+                    _scan_stmt(caller, st)
+                _scan_expr(caller, e.tail_expr)
+            elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                _scan_expr(caller, e.body)
+            elif isinstance(e, IfExpr):
+                for ci in e.cond_inits:
+                    _scan_expr(caller, ci.init)
+                _scan_expr(caller, e.cond)
+                _scan_expr(caller, e.then_block)
+                _scan_expr(caller, e.else_branch)
+            elif isinstance(e, TernaryExpr):
+                _scan_expr(caller, e.cond)
+                _scan_expr(caller, e.then_expr)
+                _scan_expr(caller, e.else_expr)
+            elif isinstance(e, MatchExpr):
+                _scan_expr(caller, e.scrutinee)
+                for arm in e.arms:
+                    _scan_expr(caller, arm.body)
+            elif isinstance(e, ParallelExpr):
+                _scan_expr(caller, e.shared)
+                _scan_expr(caller, e.left)
+                _scan_expr(caller, e.right)
+            elif isinstance(e, ParReduceExpr):
+                _scan_expr(caller, e.start)
+                _scan_expr(caller, e.end)
+                _scan_expr(caller, e.body)
+            elif isinstance(e, ClosureExpr):
+                _scan_expr(caller, e.body)
+            elif isinstance(e, BinExpr):
+                _scan_expr(caller, e.left)
+                _scan_expr(caller, e.right)
+            elif isinstance(e, ChainedCmpExpr):
+                for opnd in e.operands:
+                    _scan_expr(caller, opnd)
+            elif isinstance(e, UnaryExpr):
+                _scan_expr(caller, e.operand)
+            elif isinstance(e, CastExpr):
+                _scan_expr(caller, e.expr)
+            elif isinstance(e, IndexExpr):
+                _scan_expr(caller, e.target)
+                _scan_expr(caller, e.index)
+            elif isinstance(e, SubSliceExpr):
+                _scan_expr(caller, e.target)
+                _scan_expr(caller, e.start)
+                _scan_expr(caller, e.end)
+            elif isinstance(e, (FieldExpr, TupleIndexExpr)):
+                _scan_expr(caller, e.target)
+            elif isinstance(e, (TupleExpr, ArrayLitExpr, VarArrayLitExpr)):
+                for el in e.elems:
+                    _scan_expr(caller, el)
+            elif isinstance(e, StructLitExpr):
+                for _, fe in e.fields:
+                    _scan_expr(caller, fe)
+            elif isinstance(e, TryExpr):
+                _scan_expr(caller, e.expr)
+
+        def _scan_stmt(caller: str, st: Stmt) -> None:
+            if isinstance(st, LetStmt):
+                _scan_expr(caller, st.init)
+            elif isinstance(st, AssignStmt):
+                _scan_expr(caller, st.target)
+                _scan_expr(caller, st.value)
+            elif isinstance(st, ReturnStmt):
+                _scan_expr(caller, st.value)
+            elif isinstance(st, BlockYieldStmt):
+                _scan_expr(caller, st.value)
+            elif isinstance(st, ExprStmt):
+                _scan_expr(caller, st.expr)
+            elif isinstance(st, WhileStmt):
+                for ci in st.cond_inits:
+                    _scan_expr(caller, ci.init)
+                _scan_expr(caller, st.cond)
+                _scan_expr(caller, st.body)
+            elif isinstance(st, (ForStmt, ParForStmt)):
+                _scan_expr(caller, st.start)
+                _scan_expr(caller, st.end)
+                _scan_expr(caller, st.body)
+
+        for item in self.prog.items:
+            if isinstance(item, FnDef):
+                _scan_expr(item.name, item.body)
+
+        # Require at least one call site
+        candidates = {k for k in candidates if call_sites.get(k[0])}
+
+        def _arg_is_guaranteed_typed(caller: str, arg: Expr, cur_ok: Set[Tuple[str, int]]) -> bool:
+            aty = self.tc.type_of(arg)
+            if isinstance(aty, FixedArrayTy):
+                if not self._slice_has_typed_field(aty.elem):
+                    return False
+                if aty in self._nonstatic_rstack_fixed_tys:
+                    return False
+                if self._fixed_array_param_uses_byte_ptr(caller, aty):
+                    return False
+                return True
+            if isinstance(arg, SubSliceExpr):
+                return _arg_is_guaranteed_typed(caller, arg.target, cur_ok)
+            if isinstance(arg, IdentExpr) and isinstance(aty, SliceTy):
+                cinfo = self.tc.fns.get(caller)
+                if cinfo is not None:
+                    for cp_idx, cp in enumerate(cinfo.params):
+                        if cp.name == arg.name:
+                            return (caller, cp_idx) in cur_ok
+            return False
+
+        changed = True
+        while changed:
+            changed = False
+            to_drop: Set[Tuple[str, int]] = set()
+            for fn_name, pidx in candidates:
+                for caller, call in call_sites.get(fn_name, ()):
+                    if pidx >= len(call.args) or not _arg_is_guaranteed_typed(caller, call.args[pidx], candidates):
+                        to_drop.add((fn_name, pidx))
+                        break
+            if to_drop:
+                candidates -= to_drop
+                changed = True
+
+        return candidates
 
     @staticmethod
     def _sub_range_bound_le(
@@ -3006,6 +3163,21 @@ class _C11Codegen:
         ]
         if self.backend == "compcert":
             lines.append("#define ZC_BACKEND_COMPCERT 1")
+        lines.extend(
+            [
+                "#if defined(ZC_BACKEND_COMPCERT)",
+                "#  define ZC_ASSUME(cond) ((void)(cond))",
+                "#elif defined(__clang__)",
+                "#  define ZC_ASSUME(cond) __builtin_assume(cond)",
+                "#elif defined(__GNUC__)",
+                "#  define ZC_ASSUME(cond) do { if (!(cond)) __builtin_unreachable(); } while (0)",
+                "#elif defined(_MSC_VER)",
+                "#  define ZC_ASSUME(cond) __assume(cond)",
+                "#else",
+                "#  define ZC_ASSUME(cond) ((void)(cond))",
+                "#endif",
+            ]
+        )
         if self.uses_packed_compact:
             lines.append("#define ZCLANG_USE_PACKED_COMPACT 1")
         if self.uses_vm_graph:
@@ -4132,6 +4304,9 @@ class _C11Codegen:
         self._mutated_c_names_stack = []
         self._loop_frames = []
         self._block_frames = []
+        self._cur_memo_ctx = None
+        self._cur_tce_ctx = None
+        self._fn_hoisted_slices = {}
         self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
 
         self._var_dec_by_var_id = {d.var_id: d for d in fn_sc.decisions.values()}
@@ -4331,28 +4506,675 @@ class _C11Codegen:
                 _ScopeCleanup(kind="region", c_expr=fn_reg_var, extra=caller_var)
             )
 
+        # Detect TCE/TRMC early so function-scope slice hoisting never pins reassigned params
+        tce_ctx = self._analyze_fn_tce_trmc(fdef, finfo, param_vbs, needs_reg)
+
+        # GCC <-> LLVM Gap Killer: hoist non-aliasing SliceTy params (guaranteed by E2012)
+        # into function-scope `T * ZC_RESTRICT` pointer locals & `const int64_t` length locals
+        # so GCC `tree-ssa-structalias` and Clang LLVM AA emit identical vectorized code!
+        if tce_ctx is None:
+            for pidx, vb in enumerate(param_vbs):
+                if (
+                    isinstance(vb.ty, SliceTy)
+                    and vb.zc_name not in self._fn_mutated_var_names
+                    and self._slice_has_typed_field(vb.ty.elem)
+                    and self._param_is_all_disjoint(fdef.name, pidx)
+                ):
+                    elem_c = self._c_val_type(vb.ty.elem)
+                    fp_ptr = self._fresh_tmp(f"sp_{_mangle_ident(vb.zc_name)}")
+                    fl_len = self._fresh_tmp(f"sl_{_mangle_ident(vb.zc_name)}")
+                    if vb.ty.is_mut:
+                        self._emit_line(f"{elem_c} * ZC_RESTRICT {fp_ptr} = {vb.c_name}.typed;")
+                    else:
+                        self._emit_line(f"const {elem_c} * ZC_RESTRICT {fp_ptr} = {vb.c_name}.typed;")
+                    self._emit_line(f"const int64_t {fl_len} = (int64_t){vb.c_name}.len;")
+                    self._emit_line(f"(void){fp_ptr}; (void){fl_len};")
+                    self._fn_hoisted_slices[vb.c_name] = (
+                        fp_ptr,
+                        fl_len,
+                        elem_c,
+                        vb.ty.is_mut,
+                        id(self._scopes[0]),
+                    )
+
         self._emit_fn_requires_contracts(fdef)
 
-        body_val = self._emit_block_expr(
-            fdef.body,
-            expect_unit=is_unit_or_void(finfo.return_type),
-            return_target_ty=finfo.return_type if not is_unit_or_void(finfo.return_type) else None,
-        )
-        if not self._block_definitely_returns(fdef.body):
-            if is_unit_or_void(finfo.return_type):
-                self._emit_fn_ensures_contracts(fdef, None, UNIT_TY)
+        # Static zero-malloc memoization (`#[memo(N)]` / `#[memo_ring(K)]`)
+        memo_info = self._get_fn_memo_attr(fdef)
+        if memo_info is not None and len(param_vbs) == 1:
+            memo_kind, memo_cap = memo_info
+            p0 = param_vbs[0]
+            p0_c_ty = self._c_type(p0.ty)
+            arg_c = self._fresh_tmp("memo_arg")
+            val_tbl = self._fresh_tmp("memo_val")
+            vis_tbl = self._fresh_tmp("memo_vis")
+            p0_unsigned = is_unsigned_int_type(p0.ty)
+            self._emit_line(f"const {p0_c_ty} {arg_c} = {p0.c_name};")
+            if memo_kind == "memo":
+                self._emit_line(f"static {ret_c} {val_tbl}[{memo_cap}];")
+                self._emit_line(f"static uint8_t {vis_tbl}[{memo_cap}];")
+                cond_guard = (
+                    f"((uint64_t){arg_c} < UINT64_C({memo_cap}))"
+                    if p0_unsigned
+                    else f"({arg_c} >= 0 && (uint64_t){arg_c} < UINT64_C({memo_cap}))"
+                )
+                self._emit_line(f"if ({cond_guard} && {vis_tbl}[(size_t){arg_c}]) {{")
+                self._indent += 1
                 self._emit_all_cleanups_to_fn_root()
-                self._emit_line("return;")
+                self._emit_line(f"return {val_tbl}[(size_t){arg_c}];")
+                self._indent -= 1
+                self._emit_line("}")
+                self._cur_memo_ctx = {
+                    "kind": "memo",
+                    "cap": memo_cap,
+                    "arg_c": arg_c,
+                    "cond_guard": cond_guard,
+                    "val_tbl": val_tbl,
+                    "vis_tbl": vis_tbl,
+                    "root_scope_id": id(self._scopes[0]),
+                }
             else:
-                ret_tmp = self._fresh_tmp("ret")
-                self._emit_line(f"{ret_c} {ret_tmp} = {body_val};")
-                self._emit_fn_ensures_contracts(fdef, ret_tmp, finfo.return_type)
+                key_tbl = self._fresh_tmp("memo_key")
+                slot_c = self._fresh_tmp("memo_slot")
+                self._emit_line(f"static {p0_c_ty} {key_tbl}[{memo_cap}];")
+                self._emit_line(f"static {ret_c} {val_tbl}[{memo_cap}];")
+                self._emit_line(f"static uint8_t {vis_tbl}[{memo_cap}];")
+                if (memo_cap & (memo_cap - 1)) == 0:
+                    slot_expr = f"(size_t)((uint64_t){arg_c} & UINT64_C({memo_cap - 1}))"
+                else:
+                    slot_expr = f"(size_t)((uint64_t){arg_c} % UINT64_C({memo_cap}))"
+                self._emit_line(f"size_t {slot_c} = {slot_expr};")
+                self._emit_line(
+                    f"if ({vis_tbl}[{slot_c}] && {key_tbl}[{slot_c}] == {arg_c}) {{"
+                )
+                self._indent += 1
                 self._emit_all_cleanups_to_fn_root()
-                self._emit_line(f"return {ret_tmp};")
+                self._emit_line(f"return {val_tbl}[{slot_c}];")
+                self._indent -= 1
+                self._emit_line("}")
+                self._cur_memo_ctx = {
+                    "kind": "memo_ring",
+                    "cap": memo_cap,
+                    "arg_c": arg_c,
+                    "slot_c": slot_c,
+                    "key_tbl": key_tbl,
+                    "val_tbl": val_tbl,
+                    "vis_tbl": vis_tbl,
+                    "root_scope_id": id(self._scopes[0]),
+                }
 
+        # Guaranteed O(1)-stack Tail-Call Elimination (TCE) & Tail-Recursion Modulo Associative Op (TRMC)
+        if tce_ctx is not None:
+            tce_ctx["root_scope_id"] = id(self._scopes[0])
+            self._cur_tce_ctx = tce_ctx
+            if tce_ctx["mode"] == "trmc":
+                acc_var = tce_ctx["acc_var"]
+                init_val = "0" if tce_ctx["op"] == "+" else "1"
+                self._emit_line(f"{ret_c} {acc_var} = ({ret_c}){init_val};")
+                self._emit_line(f"/* [ZC TRMC] O(1)-stack accumulator loop (op: {tce_ctx['op']}) */")
+            else:
+                self._emit_line("/* [ZC TCE] O(1)-stack tail-call loop */")
+            self._emit_line("for (;;) {")
+            self._indent += 1
+            self._emit_line(f"{tce_ctx['loop_label']}:;")
+            self._emit_tce_tail_block(fdef.body, is_root=True)
+            self._indent -= 1
+            self._emit_line("}")
+            self._cur_tce_ctx = None
+        else:
+            body_val = self._emit_block_expr(
+                fdef.body,
+                expect_unit=is_unit_or_void(finfo.return_type),
+                return_target_ty=finfo.return_type if not is_unit_or_void(finfo.return_type) else None,
+            )
+            if not self._block_definitely_returns(fdef.body):
+                if is_unit_or_void(finfo.return_type):
+                    self._emit_fn_ensures_contracts(fdef, None, UNIT_TY)
+                    self._emit_all_cleanups_to_fn_root()
+                    self._emit_line("return;")
+                else:
+                    ret_tmp = self._fresh_tmp("ret")
+                    self._emit_line(f"{ret_c} {ret_tmp} = {body_val};")
+                    self._emit_fn_ensures_contracts(fdef, ret_tmp, finfo.return_type)
+                    self._emit_memo_store(ret_tmp)
+                    self._emit_all_cleanups_to_fn_root()
+                    self._emit_line(f"return {ret_tmp};")
+
+        self._cur_memo_ctx = None
         self._pop_scope(emit_cleanup=False)
         fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
         self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+
+    @staticmethod
+    def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:
+        for a in fdef.attrs:
+            if a.name in ("memo", "memo_ring") and len(a.args) == 1 and isinstance(a.args[0].value, int):
+                return (a.name, a.args[0].value)
+        return None
+
+    def _get_fn_hoisted_slice(self, c_name: str) -> Optional[Tuple[str, str, str, bool]]:
+        entry = self._fn_hoisted_slices.get(c_name)
+        if entry is None or not self._scopes or id(self._scopes[0]) != entry[4]:
+            return None
+        return (entry[0], entry[1], entry[2], entry[3])
+
+    def _active_tce_ctx(self) -> Optional[Dict[str, Any]]:
+        tce = self._cur_tce_ctx
+        if tce is None or not self._scopes or id(self._scopes[0]) != tce.get("root_scope_id"):
+            return None
+        return tce
+
+    def _emit_memo_store(self, ret_tmp: str) -> None:
+        m = self._cur_memo_ctx
+        if m is None or not self._scopes or id(self._scopes[0]) != m.get("root_scope_id"):
+            return
+        if m["kind"] == "memo":
+            self._emit_line(f"if ({m['cond_guard']}) {{")
+            self._indent += 1
+            self._emit_line(f"{m['val_tbl']}[(size_t){m['arg_c']}] = {ret_tmp};")
+            self._emit_line(f"{m['vis_tbl']}[(size_t){m['arg_c']}] = 1u;")
+            self._indent -= 1
+            self._emit_line("}")
+        else:
+            self._emit_line(f"{m['key_tbl']}[{m['slot_c']}] = {m['arg_c']};")
+            self._emit_line(f"{m['val_tbl']}[{m['slot_c']}] = {ret_tmp};")
+            self._emit_line(f"{m['vis_tbl']}[{m['slot_c']}] = 1u;")
+
+    def _is_self_call_expr(self, expr: Optional[Expr], fn_name: str) -> bool:
+        if not isinstance(expr, CallExpr):
+            return False
+        ct = self.tc.call_targets.get(id(expr))
+        return ct is not None and ct.kind == "fn" and ct.name == fn_name
+
+    def _expr_has_self_call(self, expr: Optional[Expr], fn_name: str) -> bool:
+        if expr is None:
+            return False
+        if self._is_self_call_expr(expr, fn_name):
+            return True
+        if isinstance(expr, CallExpr):
+            return self._expr_has_self_call(expr.callee, fn_name) or any(
+                self._expr_has_self_call(a, fn_name) for a in expr.args
+            )
+        if isinstance(expr, Block):
+            return any(self._stmt_has_self_call(s, fn_name) for s in expr.stmts) or self._expr_has_self_call(
+                expr.tail_expr, fn_name
+            )
+        if isinstance(expr, (RegionExpr, RawBlockExpr)):
+            return self._expr_has_self_call(expr.body, fn_name)
+        if isinstance(expr, IfExpr):
+            return (
+                any(self._expr_has_self_call(ci.init, fn_name) for ci in expr.cond_inits)
+                or self._expr_has_self_call(expr.cond, fn_name)
+                or self._expr_has_self_call(expr.then_block, fn_name)
+                or self._expr_has_self_call(expr.else_branch, fn_name)
+            )
+        if isinstance(expr, TernaryExpr):
+            return (
+                self._expr_has_self_call(expr.cond, fn_name)
+                or self._expr_has_self_call(expr.then_expr, fn_name)
+                or self._expr_has_self_call(expr.else_expr, fn_name)
+            )
+        if isinstance(expr, MatchExpr):
+            return self._expr_has_self_call(expr.scrutinee, fn_name) or any(
+                self._expr_has_self_call(a.body, fn_name) for a in expr.arms
+            )
+        if isinstance(expr, BinExpr):
+            return self._expr_has_self_call(expr.left, fn_name) or self._expr_has_self_call(expr.right, fn_name)
+        if isinstance(expr, ChainedCmpExpr):
+            return any(self._expr_has_self_call(opnd, fn_name) for opnd in expr.operands)
+        if isinstance(expr, UnaryExpr):
+            return self._expr_has_self_call(expr.operand, fn_name)
+        if isinstance(expr, CastExpr):
+            return self._expr_has_self_call(expr.expr, fn_name)
+        if isinstance(expr, IndexExpr):
+            return self._expr_has_self_call(expr.target, fn_name) or self._expr_has_self_call(expr.index, fn_name)
+        if isinstance(expr, SubSliceExpr):
+            return (
+                self._expr_has_self_call(expr.target, fn_name)
+                or self._expr_has_self_call(expr.start, fn_name)
+                or self._expr_has_self_call(expr.end, fn_name)
+            )
+        if isinstance(expr, (FieldExpr, TupleIndexExpr)):
+            return self._expr_has_self_call(expr.target, fn_name)
+        if isinstance(expr, (TupleExpr, ArrayLitExpr, VarArrayLitExpr)):
+            return any(self._expr_has_self_call(el, fn_name) for el in expr.elems)
+        if isinstance(expr, StructLitExpr):
+            return any(self._expr_has_self_call(fe, fn_name) for _, fe in expr.fields)
+        if isinstance(expr, TryExpr):
+            return self._expr_has_self_call(expr.expr, fn_name)
+        return False
+
+    def _stmt_has_self_call(self, st: Stmt, fn_name: str) -> bool:
+        if isinstance(st, LetStmt):
+            return self._expr_has_self_call(st.init, fn_name)
+        if isinstance(st, AssignStmt):
+            return self._expr_has_self_call(st.target, fn_name) or self._expr_has_self_call(st.value, fn_name)
+        if isinstance(st, ReturnStmt):
+            return self._expr_has_self_call(st.value, fn_name)
+        if isinstance(st, BlockYieldStmt):
+            return self._expr_has_self_call(st.value, fn_name)
+        if isinstance(st, ExprStmt):
+            return self._expr_has_self_call(st.expr, fn_name)
+        if isinstance(st, WhileStmt):
+            return (
+                any(self._expr_has_self_call(ci.init, fn_name) for ci in st.cond_inits)
+                or self._expr_has_self_call(st.cond, fn_name)
+                or self._expr_has_self_call(st.body, fn_name)
+            )
+        if isinstance(st, (ForStmt, ParForStmt)):
+            return (
+                self._expr_has_self_call(st.start, fn_name)
+                or self._expr_has_self_call(st.end, fn_name)
+                or self._expr_has_self_call(st.body, fn_name)
+            )
+        return False
+
+    def _expr_is_trmc_pure(self, expr: Expr, fn_name: str) -> bool:
+        """True iff `expr` is side-effect-free and contains no self-call (safe to hoist before recursive step)."""
+        if isinstance(expr, (LitExpr, IdentExpr, SizeofExpr)):
+            return True
+        if isinstance(expr, CastExpr):
+            return self._expr_is_trmc_pure(expr.expr, fn_name)
+        if isinstance(expr, UnaryExpr):
+            return self._expr_is_trmc_pure(expr.operand, fn_name)
+        if isinstance(expr, BinExpr):
+            return self._expr_is_trmc_pure(expr.left, fn_name) and self._expr_is_trmc_pure(expr.right, fn_name)
+        if isinstance(expr, (FieldExpr, TupleIndexExpr)):
+            return self._expr_is_trmc_pure(expr.target, fn_name)
+        if isinstance(expr, IndexExpr):
+            return self._expr_is_trmc_pure(expr.target, fn_name) and self._expr_is_trmc_pure(expr.index, fn_name)
+        if isinstance(expr, TernaryExpr):
+            return (
+                self._expr_is_trmc_pure(expr.cond, fn_name)
+                and self._expr_is_trmc_pure(expr.then_expr, fn_name)
+                and self._expr_is_trmc_pure(expr.else_expr, fn_name)
+            )
+        return False
+
+    def _block_has_vararray_or_region(self, node: object) -> bool:
+        if isinstance(node, (VarArrayNewExpr, VarArrayLitExpr, RegionExpr)):
+            return True
+        if isinstance(node, Block):
+            return any(self._block_has_vararray_or_region(s) for s in node.stmts) or (
+                node.tail_expr is not None and self._block_has_vararray_or_region(node.tail_expr)
+            )
+        if isinstance(node, LetStmt):
+            return node.init is not None and self._block_has_vararray_or_region(node.init)
+        if isinstance(node, AssignStmt):
+            return self._block_has_vararray_or_region(node.value)
+        if isinstance(node, ReturnStmt):
+            return node.value is not None and self._block_has_vararray_or_region(node.value)
+        if isinstance(node, ExprStmt):
+            return self._block_has_vararray_or_region(node.expr)
+        if isinstance(node, IfExpr):
+            return (
+                self._block_has_vararray_or_region(node.then_block)
+                or (node.else_branch is not None and self._block_has_vararray_or_region(node.else_branch))
+            )
+        if isinstance(node, MatchExpr):
+            return any(self._block_has_vararray_or_region(a.body) for a in node.arms)
+        if isinstance(node, (WhileStmt, ForStmt, ParForStmt)):
+            return self._block_has_vararray_or_region(node.body)
+        return False
+
+    def _analyze_fn_tce_trmc(
+        self,
+        fdef: FnDef,
+        finfo: FnTypeInfo,
+        param_vbs: List[_VarBinding],
+        needs_reg: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """Detect guaranteed O(1)-stack TCE or associative-op TRMC eligibility."""
+        if (
+            not self._cur_is_recursive
+            or self._get_fn_memo_attr(fdef) is not None
+            or needs_reg
+            or fdef.ensures
+            or fdef.name == "main"
+            or self._block_has_vararray_or_region(fdef.body)
+        ):
+            return None
+
+        fn_name = fdef.name
+        ret_ty = finfo.return_type
+        ret_is_void = is_unit_or_void(ret_ty)
+        ret_is_int = is_int_type(ret_ty)
+
+        tail_calls: List[CallExpr] = []
+        tail_call_ids: Set[int] = set()
+        tail_stmt_ids: Set[int] = set()
+        trmc_map: Dict[int, Tuple[str, Expr, CallExpr]] = {}
+        trmc_ops: Set[str] = set()
+        has_nontail_self_call = False
+        has_match_in_tail = False
+
+        def _check_tail_expr(e: Expr) -> None:
+            nonlocal has_nontail_self_call, has_match_in_tail
+            if self._is_self_call_expr(e, fn_name):
+                assert isinstance(e, CallExpr)
+                if any(self._expr_has_self_call(a, fn_name) for a in e.args):
+                    has_nontail_self_call = True
+                    return
+                tail_calls.append(e)
+                tail_call_ids.add(id(e))
+                return
+            if ret_is_int and isinstance(e, BinExpr) and e.op in ("+", "*"):
+                if (
+                    self._is_self_call_expr(e.right, fn_name)
+                    and self._expr_is_trmc_pure(e.left, fn_name)
+                    and not any(self._expr_has_self_call(a, fn_name) for a in e.right.args)  # type: ignore[union-attr]
+                ):
+                    trmc_map[id(e)] = (e.op, e.left, e.right)  # type: ignore[assignment]
+                    trmc_ops.add(e.op)
+                    tail_calls.append(e.right)  # type: ignore[arg-type]
+                    return
+                if (
+                    self._is_self_call_expr(e.left, fn_name)
+                    and self._expr_is_trmc_pure(e.right, fn_name)
+                    and not any(self._expr_has_self_call(a, fn_name) for a in e.left.args)  # type: ignore[union-attr]
+                ):
+                    trmc_map[id(e)] = (e.op, e.right, e.left)  # type: ignore[assignment]
+                    trmc_ops.add(e.op)
+                    tail_calls.append(e.left)  # type: ignore[arg-type]
+                    return
+            if isinstance(e, IfExpr):
+                if any(self._expr_has_self_call(ci.init, fn_name) for ci in e.cond_inits) or self._expr_has_self_call(
+                    e.cond, fn_name
+                ):
+                    has_nontail_self_call = True
+                    return
+                _check_block(e.then_block, in_tail=True)
+                if isinstance(e.else_branch, Block):
+                    _check_block(e.else_branch, in_tail=True)
+                elif e.else_branch is not None:
+                    _check_tail_expr(e.else_branch)
+                return
+            if isinstance(e, TernaryExpr):
+                if self._expr_has_self_call(e.cond, fn_name):
+                    has_nontail_self_call = True
+                    return
+                _check_tail_expr(e.then_expr)
+                _check_tail_expr(e.else_expr)
+                return
+            if isinstance(e, Block):
+                _check_block(e, in_tail=True)
+                return
+            if isinstance(e, MatchExpr):
+                has_match_in_tail = True
+                if self._expr_has_self_call(e.scrutinee, fn_name):
+                    has_nontail_self_call = True
+                    return
+                for arm in e.arms:
+                    if isinstance(arm.body, Block):
+                        _check_block(arm.body, in_tail=True)
+                    else:
+                        _check_tail_expr(arm.body)
+                return
+            if self._expr_has_self_call(e, fn_name):
+                has_nontail_self_call = True
+
+        def _check_stmt(st: Stmt, *, is_last_in_tail_block: bool) -> None:
+            nonlocal has_nontail_self_call
+            if isinstance(st, ReturnStmt):
+                if st.value is not None:
+                    _check_tail_expr(st.value)
+                return
+            if isinstance(st, ExprStmt):
+                if is_last_in_tail_block and ret_is_void and self._is_self_call_expr(st.expr, fn_name):
+                    assert isinstance(st.expr, CallExpr)
+                    if any(self._expr_has_self_call(a, fn_name) for a in st.expr.args):
+                        has_nontail_self_call = True
+                        return
+                    tail_calls.append(st.expr)
+                    tail_call_ids.add(id(st.expr))
+                    tail_stmt_ids.add(id(st))
+                    return
+                if isinstance(st.expr, IfExpr):
+                    if any(self._expr_has_self_call(ci.init, fn_name) for ci in st.expr.cond_inits) or self._expr_has_self_call(
+                        st.expr.cond, fn_name
+                    ):
+                        has_nontail_self_call = True
+                        return
+                    branch_tail = is_last_in_tail_block and ret_is_void
+                    _check_block(st.expr.then_block, in_tail=branch_tail)
+                    if isinstance(st.expr.else_branch, Block):
+                        _check_block(st.expr.else_branch, in_tail=branch_tail)
+                    elif st.expr.else_branch is not None:
+                        _check_stmt(ExprStmt(st.expr.else_branch, st.expr.else_branch.span), is_last_in_tail_block=branch_tail)
+                    return
+                if isinstance(st.expr, Block):
+                    _check_block(st.expr, in_tail=(is_last_in_tail_block and ret_is_void))
+                    return
+                if isinstance(st.expr, MatchExpr):
+                    if self._expr_has_self_call(st.expr.scrutinee, fn_name):
+                        has_nontail_self_call = True
+                        return
+                    branch_tail = is_last_in_tail_block and ret_is_void
+                    for arm in st.expr.arms:
+                        if isinstance(arm.body, Block):
+                            _check_block(arm.body, in_tail=branch_tail)
+                        elif branch_tail and self._is_self_call_expr(arm.body, fn_name):
+                            has_nontail_self_call = True
+                        elif self._expr_has_self_call(arm.body, fn_name):
+                            has_nontail_self_call = True
+                    return
+                if self._expr_has_self_call(st.expr, fn_name):
+                    has_nontail_self_call = True
+                return
+            if isinstance(st, (WhileStmt, ForStmt, ParForStmt)):
+                # Return statements inside loops are still in tail position!
+                if isinstance(st, WhileStmt) and (
+                    any(self._expr_has_self_call(ci.init, fn_name) for ci in st.cond_inits)
+                    or self._expr_has_self_call(st.cond, fn_name)
+                ):
+                    has_nontail_self_call = True
+                    return
+                if isinstance(st, (ForStmt, ParForStmt)) and (
+                    self._expr_has_self_call(st.start, fn_name) or self._expr_has_self_call(st.end, fn_name)
+                ):
+                    has_nontail_self_call = True
+                    return
+                _check_block(st.body, in_tail=False)
+                return
+            if self._stmt_has_self_call(st, fn_name):
+                has_nontail_self_call = True
+
+        def _check_block(blk: Block, *, in_tail: bool) -> None:
+            n = len(blk.stmts)
+            for idx, st in enumerate(blk.stmts):
+                is_last = in_tail and blk.tail_expr is None and (idx == n - 1)
+                _check_stmt(st, is_last_in_tail_block=is_last)
+            if blk.tail_expr is not None:
+                if in_tail:
+                    _check_tail_expr(blk.tail_expr)
+                elif isinstance(blk.tail_expr, (IfExpr, Block, MatchExpr)):
+                    _check_stmt(
+                        ExprStmt(blk.tail_expr, blk.tail_expr.span),
+                        is_last_in_tail_block=False,
+                    )
+                elif self._expr_has_self_call(blk.tail_expr, fn_name):
+                    nonlocal has_nontail_self_call
+                    has_nontail_self_call = True
+
+        _check_block(fdef.body, in_tail=True)
+
+        if not tail_calls:
+            return None
+        # Avoid expression-style MatchExpr tail rewriting unless it uses explicit returns
+        if has_match_in_tail and fdef.body.tail_expr is not None:
+            return None
+
+        # Verify every parameter modified across tail calls is safely reassignable in C
+        for tc_call in tail_calls:
+            if len(tc_call.args) != len(param_vbs):
+                return None
+            for vb, arg in zip(param_vbs, tc_call.args):
+                if isinstance(arg, IdentExpr) and arg.name == vb.zc_name:
+                    continue  # Invariant param: zero reassignment needed!
+                if (
+                    vb.is_fixed_array_ptr
+                    or vb.is_pointer_param
+                    or vb.is_any_array
+                    or vb.unboxed_view_mode is not None
+                    or isinstance(vb.ty, (VarArrayTy, FixedArrayTy))
+                    or self._type_contains_vararray(vb.ty)
+                ):
+                    return None
+
+        # Determine mode: pure TCE vs TRMC vs partial TCE
+        if not trmc_map:
+            # Pure TCE or partial TCE (e.g. qsort tail branch) — both sound!
+            return {
+                "mode": "tce",
+                "op": None,
+                "acc_var": None,
+                "loop_label": self._fresh_tmp("zc_tce_loop"),
+                "param_vbs": param_vbs,
+                "tail_call_ids": tail_call_ids,
+                "tail_stmt_ids": tail_stmt_ids,
+                "trmc_map": {},
+            }
+
+        if not has_nontail_self_call and len(trmc_ops) == 1 and ret_is_int:
+            op = next(iter(trmc_ops))
+            return {
+                "mode": "trmc",
+                "op": op,
+                "acc_var": self._fresh_tmp("trmc_acc"),
+                "loop_label": self._fresh_tmp("zc_tce_loop"),
+                "param_vbs": param_vbs,
+                "tail_call_ids": tail_call_ids,
+                "tail_stmt_ids": tail_stmt_ids,
+                "trmc_map": trmc_map,
+            }
+
+        return None
+
+    def _emit_tce_param_update_and_jump(
+        self, call_expr: CallExpr, *, trmc_step: Optional[Tuple[str, Expr]] = None
+    ) -> None:
+        tce = self._cur_tce_ctx
+        assert tce is not None
+        param_vbs: List[_VarBinding] = tce["param_vbs"]
+        ret_c = self._c_type(self._cur_ret_type)
+
+        step_tmp: Optional[str] = None
+        if trmc_step is not None:
+            op, step_expr = trmc_step
+            step_val = self._emit_expr(step_expr)
+            step_tmp = self._fresh_tmp("trmc_step")
+            self._emit_line(f"{ret_c} {step_tmp} = {step_val};")
+
+        # Evaluate all changed arguments into temporaries first (parallel assignment semantics!)
+        updates: List[Tuple[str, str]] = []
+        for vb, arg in zip(param_vbs, call_expr.args):
+            if isinstance(arg, IdentExpr) and arg.name == vb.zc_name:
+                # Ensure `vb.zc_name` isn't shadowed by an inner local
+                cur_vb = self._lookup_var(arg.name)
+                if cur_vb is not None and cur_vb.c_name == vb.c_name:
+                    continue
+            if isinstance(vb.ty, SliceTy):
+                arg_c = self._emit_buf_as_slice(arg, vb.ty, target_c_type=vb.slice_c_type)
+                arg_ty_c = vb.slice_c_type if vb.slice_c_type is not None else self._c_type(vb.ty)
+            else:
+                arg_c = self._emit_expr(arg)
+                arg_ty_c = self._c_val_type(vb.ty)
+            ntmp = self._fresh_tmp("tce_arg")
+            self._emit_line(f"{arg_ty_c} {ntmp} = {arg_c};")
+            updates.append((vb.c_name, ntmp))
+
+        if trmc_step is not None and step_tmp is not None:
+            op, _ = trmc_step
+            acc_var = tce["acc_var"]
+            self._emit_line(f"{acc_var} = ({ret_c})({acc_var} {op} {step_tmp});")
+
+        for p_c_name, ntmp in updates:
+            self._emit_line(f"{p_c_name} = {ntmp};")
+
+        self._emit_cleanups_down_to(1)
+        self._emit_line(f"goto {tce['loop_label']};")
+
+    def _emit_tce_tail_expr(self, expr: Expr) -> None:
+        tce = self._cur_tce_ctx
+        assert tce is not None
+        ret_ty = self._cur_ret_type
+        ret_c = self._c_type(ret_ty)
+        if id(expr) in tce["tail_call_ids"]:
+            assert isinstance(expr, CallExpr)
+            self._emit_tce_param_update_and_jump(expr)
+            return
+        if id(expr) in tce["trmc_map"]:
+            op, step_expr, call_expr = tce["trmc_map"][id(expr)]
+            self._emit_tce_param_update_and_jump(call_expr, trmc_step=(op, step_expr))
+            return
+        if isinstance(expr, Block):
+            self._emit_tce_tail_block(expr, is_root=False)
+            return
+        if isinstance(expr, IfExpr):
+            self._push_scope()
+            for ci in expr.cond_inits:
+                self._emit_cond_init(ci)
+            cond_c = self._emit_expr(expr.cond)
+            self._emit_line(f"if ({cond_c}) {{")
+            self._indent += 1
+            self._emit_tce_tail_block(expr.then_block, is_root=False)
+            self._indent -= 1
+            if expr.else_branch is not None:
+                self._emit_line("} else {")
+                self._indent += 1
+                if isinstance(expr.else_branch, Block):
+                    self._emit_tce_tail_block(expr.else_branch, is_root=False)
+                else:
+                    self._emit_tce_tail_expr(expr.else_branch)
+                self._indent -= 1
+            self._emit_line("}")
+            self._pop_scope(emit_cleanup=True)
+            return
+        if isinstance(expr, TernaryExpr):
+            cond_c = self._emit_expr(expr.cond)
+            self._emit_line(f"if ({cond_c}) {{")
+            self._indent += 1
+            self._emit_tce_tail_expr(expr.then_expr)
+            self._indent -= 1
+            self._emit_line("} else {")
+            self._indent += 1
+            self._emit_tce_tail_expr(expr.else_expr)
+            self._indent -= 1
+            self._emit_line("}")
+            return
+        # Base-case expression return
+        if is_unit_or_void(ret_ty):
+            v = self._emit_expr(expr)
+            if v != "0u":
+                self._emit_line(f"(void)({v});")
+            self._emit_all_cleanups_to_fn_root()
+            self._emit_line("return;")
+            return
+        if isinstance(ret_ty, SliceTy):
+            val = self._emit_buf_as_slice(expr, ret_ty)
+        elif isinstance(ret_ty, FixedArrayTy):
+            val = self._emit_fixed_array_value(expr, ret_ty)
+        else:
+            val = self._emit_expr(expr)
+        ret_tmp = self._fresh_tmp("ret")
+        self._emit_line(f"{ret_c} {ret_tmp} = {val};")
+        if tce["mode"] == "trmc":
+            self._emit_line(f"{ret_tmp} = ({ret_c})({tce['acc_var']} {tce['op']} {ret_tmp});")
+        self._emit_all_cleanups_to_fn_root()
+        self._emit_line(f"return {ret_tmp};")
+
+    def _emit_tce_tail_block(self, block: Block, *, is_root: bool) -> None:
+        self._push_scope()
+        for st in block.stmts:
+            self._emit_stmt(st)
+        if block.tail_expr is not None:
+            self._emit_tce_tail_expr(block.tail_expr)
+            self._pop_scope(emit_cleanup=False)
+        else:
+            self._pop_scope(emit_cleanup=not self._block_exits_beyond(block, set()))
+        if is_root and is_unit_or_void(self._cur_ret_type) and not self._block_definitely_returns(block):
+            self._emit_all_cleanups_to_fn_root()
+            self._emit_line("return;")
 
     @staticmethod
     def _block_definitely_returns(block: Block) -> bool:
@@ -4853,6 +5675,16 @@ class _C11Codegen:
 
         if isinstance(stmt, ReturnStmt):
             ret_ty = self._cur_ret_type
+            tce = self._active_tce_ctx()
+            if tce is not None and stmt.value is not None:
+                if id(stmt.value) in tce["tail_call_ids"]:
+                    assert isinstance(stmt.value, CallExpr)
+                    self._emit_tce_param_update_and_jump(stmt.value)
+                    return
+                if id(stmt.value) in tce["trmc_map"]:
+                    op, step_expr, call_expr = tce["trmc_map"][id(stmt.value)]
+                    self._emit_tce_param_update_and_jump(call_expr, trmc_step=(op, step_expr))
+                    return
             if stmt.value is None or is_unit_or_void(ret_ty):
                 if stmt.value is not None:
                     v = self._emit_expr(stmt.value)
@@ -4872,15 +5704,23 @@ class _C11Codegen:
                 ret_c = self._c_type(ret_ty)
                 ret_tmp = self._fresh_tmp("ret")
                 self._emit_line(f"{ret_c} {ret_tmp} = {val};")
+                if tce is not None and tce["mode"] == "trmc":
+                    self._emit_line(f"{ret_tmp} = ({ret_c})({tce['acc_var']} {tce['op']} {ret_tmp});")
                 if self._cur_fn is not None:
                     self._emit_fn_ensures_contracts(self._cur_fn, ret_tmp, ret_ty)
                 if self._type_contains_vararray(ret_ty) and not isinstance(ret_ty, VarArrayTy):
                     self._emit_invalidate_opt_res_vararray(stmt.value, ret_ty)
+                self._emit_memo_store(ret_tmp)
                 self._emit_all_cleanups_to_fn_root()
                 self._emit_line(f"return {ret_tmp};")
             return
 
         if isinstance(stmt, ExprStmt):
+            tce = self._active_tce_ctx()
+            if tce is not None and id(stmt) in tce["tail_stmt_ids"]:
+                assert isinstance(stmt.expr, CallExpr)
+                self._emit_tce_param_update_and_jump(stmt.expr)
+                return
             expr_ty = self.tc.type_of(stmt.expr)
             v = self._emit_expr(stmt.expr)
             if v != "0u" and not is_unit_or_void(expr_ty):
@@ -7746,7 +8586,12 @@ class _C11Codegen:
                             pl["len_c"] = f"{vtmp}.len"
                             w_fast_conds.append(f"{vtmp}.valid")
                         if pl["is_dual_slice"]:
-                            w_fast_conds.append(f"({pl['vb'].c_name}.typed != NULL)")
+                            fh_w = self._get_fn_hoisted_slice(pl["vb"].c_name)
+                            if fh_w is not None:
+                                pl["len_c"] = fh_w[1]
+                                w_fast_conds.append(f"({fh_w[0]} != NULL)")
+                            else:
+                                w_fast_conds.append(f"({pl['vb'].c_name}.typed != NULL)")
                         for ir_c in pl["dyn_bound_checks"]:
                             w_fast_conds.append(f"zc_rt_irange_in_bounds({ir_c}, (uint64_t){pl['len_c']})")
                     for i_p, j_p in w_disj_pairs:
@@ -7761,18 +8606,22 @@ class _C11Codegen:
                         self._indent += 1
                     saved_h_w = dict(self._hoisted_arrays)
                     for pl in w_plans:
-                        ptr_tmp = self._fresh_tmp("hp")
                         elem_c = pl["elem_c"]
-                        restr = "ZC_RESTRICT " if pl["allow_restrict"] else ""
-                        ptr_base_c = "uint8_t" if pl["is_byte_ptr"] else elem_c
-                        if pl["is_dual_slice"]:
-                            cast_p = f"{pl['vb'].c_name}.typed"
+                        fh_w = self._get_fn_hoisted_slice(pl["vb"].c_name) if pl["is_dual_slice"] else None
+                        if fh_w is not None and not pl["is_byte_ptr"]:
+                            ptr_tmp = fh_w[0]
                         else:
-                            cast_p = pl["raw_ptr_c"]
-                        if pl["needs_write"]:
-                            self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
-                        else:
-                            self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
+                            ptr_tmp = self._fresh_tmp("hp")
+                            restr = "ZC_RESTRICT " if pl["allow_restrict"] else ""
+                            ptr_base_c = "uint8_t" if pl["is_byte_ptr"] else elem_c
+                            if pl["is_dual_slice"]:
+                                cast_p = f"{pl['vb'].c_name}.typed"
+                            else:
+                                cast_p = pl["raw_ptr_c"]
+                            if pl["needs_write"]:
+                                self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
+                            else:
+                                self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
                         self._hoisted_arrays[pl["arr_name"]] = _HoistedArrayInfo(
                             zc_name=pl["arr_name"],
                             var_c_name=pl["vb"].c_name,
@@ -9512,8 +10361,14 @@ class _C11Codegen:
                 and (not is_call_used)
             )
             is_byte_ptr = vb.is_fixed_array_byte_ptr if is_fixed else (not is_dual_slice)
-            needs_align_guard = is_dual_slice
-            if is_dual_slice:
+            slice_param_guaranteed_typed = (
+                is_dual_slice
+                and vb.fn_param_idx is not None
+                and self._cur_fn is not None
+                and (self._cur_fn.name, vb.fn_param_idx) in self._guaranteed_typed_slice_params
+            )
+            needs_align_guard = is_dual_slice and not slice_param_guaranteed_typed
+            if needs_align_guard:
                 needs_runtime_guard = True
 
             unchecked_ids: Set[int] = set()
@@ -9822,6 +10677,19 @@ class _C11Codegen:
                             self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_ptr};")
                         else:
                             self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_ptr};")
+                elif plan["is_dual_slice"] and not plan["is_byte_ptr"]:
+                    fh_static = self._get_fn_hoisted_slice(vb.c_name)
+                    if fh_static is not None:
+                        ptr_tmp = fh_static[0]
+                        len_c = fh_static[1]
+                    else:
+                        len_c = f"{vb.c_name}.len"
+                        ptr_tmp = self._fresh_tmp("hp")
+                        loc_restr = "ZC_RESTRICT " if (already_restr_param or restr) else ""
+                        if plan["needs_write"]:
+                            self._emit_line(f"{elem_c} * {loc_restr}{ptr_tmp} = {vb.c_name}.typed;")
+                        else:
+                            self._emit_line(f"const {elem_c} * {loc_restr}{ptr_tmp} = {vb.c_name}.typed;")
                 else:
                     # Unboxed view / byte slice — hoist into local ZC_RESTRICT pointer (0 raw casts from uint8_t[]!)
                     len_c = f"{vb.c_name}.len"
@@ -9863,7 +10731,8 @@ class _C11Codegen:
                 plan["len_c"] = f"{plan['fixed_n']}u"
             elif vb.unboxed_view_mode is not None or isinstance(vb.ty, SliceTy):
                 plan["raw_ptr_c"] = f"{vb.c_name}.data"
-                plan["len_c"] = f"{vb.c_name}.len"
+                fh = self._get_fn_hoisted_slice(vb.c_name)
+                plan["len_c"] = fh[1] if fh is not None else f"{vb.c_name}.len"
             else:
                 vtmp = self._fresh_tmp("hv")
                 arr_ptr = self._var_ptr_expr(vb)
@@ -9887,7 +10756,11 @@ class _C11Codegen:
                 fast_conds.append(f"{vtmp}.valid")
 
             if plan["needs_align_guard"]:
-                fast_conds.append(f"({vb.c_name}.typed != NULL)")
+                fh_ag = self._get_fn_hoisted_slice(vb.c_name)
+                if fh_ag is not None:
+                    fast_conds.append(f"({fh_ag[0]} != NULL)")
+                else:
+                    fast_conds.append(f"({vb.c_name}.typed != NULL)")
 
             for irange_c in plan["dyn_bound_checks"]:
                 fast_conds.append(
@@ -9918,15 +10791,19 @@ class _C11Codegen:
             saved_hoisted = dict(self._hoisted_arrays)
             saved_soa_hoisted = dict(self._hoisted_soa_fields)
             for plan in cand_plans:
-                ptr_tmp = self._fresh_tmp("hp")
                 elem_c = plan["elem_c"]
-                restr = "ZC_RESTRICT " if plan["allow_restrict"] else ""
-                ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
-                src_p_c = f"{plan['vb'].c_name}.typed" if plan["is_dual_slice"] else plan["raw_ptr_c"]
-                if plan["needs_write"]:
-                    self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                fh_f = self._get_fn_hoisted_slice(plan["vb"].c_name) if plan["is_dual_slice"] else None
+                if fh_f is not None and not plan["is_byte_ptr"]:
+                    ptr_tmp = fh_f[0]
                 else:
-                    self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                    ptr_tmp = self._fresh_tmp("hp")
+                    restr = "ZC_RESTRICT " if plan["allow_restrict"] else ""
+                    ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
+                    src_p_c = f"{plan['vb'].c_name}.typed" if plan["is_dual_slice"] else plan["raw_ptr_c"]
+                    if plan["needs_write"]:
+                        self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                    else:
+                        self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
                 self._hoisted_arrays[plan["arr_name"]] = _HoistedArrayInfo(
                     zc_name=plan["arr_name"],
                     var_c_name=plan["vb"].c_name,
@@ -9952,15 +10829,19 @@ class _C11Codegen:
         saved_hoisted = dict(self._hoisted_arrays)
         saved_soa_hoisted = dict(self._hoisted_soa_fields)
         for plan in cand_plans:
-            ptr_tmp = self._fresh_tmp("hp")
             elem_c = plan["elem_c"]
-            restr = "ZC_RESTRICT " if plan["allow_restrict"] else ""
-            ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
-            src_p_c = f"{plan['vb'].c_name}.typed" if plan["is_dual_slice"] else plan["raw_ptr_c"]
-            if plan["needs_write"]:
-                self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+            fh_f2 = self._get_fn_hoisted_slice(plan["vb"].c_name) if plan["is_dual_slice"] else None
+            if fh_f2 is not None and not plan["is_byte_ptr"]:
+                ptr_tmp = fh_f2[0]
             else:
-                self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                ptr_tmp = self._fresh_tmp("hp")
+                restr = "ZC_RESTRICT " if plan["allow_restrict"] else ""
+                ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
+                src_p_c = f"{plan['vb'].c_name}.typed" if plan["is_dual_slice"] else plan["raw_ptr_c"]
+                if plan["needs_write"]:
+                    self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                else:
+                    self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
             self._hoisted_arrays[plan["arr_name"]] = _HoistedArrayInfo(
                 zc_name=plan["arr_name"],
                 var_c_name=plan["vb"].c_name,
@@ -11614,6 +12495,11 @@ class _C11Codegen:
                 if isinstance(expr.target, BytesLitExpr):
                     return f"INT64_C({len(expr.target.value)})"
                 if isinstance(recv_ty, SliceTy):
+                    if isinstance(expr.target, IdentExpr):
+                        vb_sl = self._lookup_var(expr.target.name)
+                        fh_len = self._get_fn_hoisted_slice(vb_sl.c_name) if vb_sl is not None else None
+                        if fh_len is not None:
+                            return fh_len[1]
                     s_val = self._emit_expr(expr.target)
                     return f"((int64_t)({s_val}).len)"
                 arr_vb = self._resolve_var_binding(expr.target)
@@ -16106,15 +16992,48 @@ class _C11Codegen:
     # Walls 1A, 2, 3B, 4: Fusion, GPU Dispatch, #[wire], Static Contracts
     # ------------------------------------------------------------------
 
+    def _is_pure_assume_expr(self, e: Expr) -> bool:
+        """True iff `e` is strictly side-effect-free and cannot trap (safe for `ZC_ASSUME`)."""
+        if isinstance(e, (LitExpr, IdentExpr, SizeofExpr)):
+            return True
+        if isinstance(e, CastExpr):
+            return self._is_pure_assume_expr(e.expr)
+        if isinstance(e, UnaryExpr):
+            return self._is_pure_assume_expr(e.operand)
+        if isinstance(e, FieldExpr) and e.field == "len":
+            return isinstance(e.target, IdentExpr)
+        if isinstance(e, ChainedCmpExpr):
+            return all(self._is_pure_assume_expr(opnd) for opnd in e.operands)
+        if isinstance(e, BinExpr):
+            if e.op in ("/", "%"):
+                if not (isinstance(e.right, LitExpr) and e.right.kind == "int" and isinstance(e.right.value, int) and e.right.value != 0):
+                    return False
+            return self._is_pure_assume_expr(e.left) and self._is_pure_assume_expr(e.right)
+        return False
+
     def _emit_fn_requires_contracts(self, fdef: FnDef) -> None:
         if not fdef.requires:
             return
         for req_e in fdef.requires:
             if id(req_e) in self._contract_proved_ids:
-                self._emit_line("/* [ZC FARKAS PROVED] requires(...) — 0 ns elided */")
+                if self._is_pure_assume_expr(req_e):
+                    self._emit_line("/* [ZC FARKAS PROVED] requires(...) — 0 ns elided + ZC_ASSUME */")
+                    cond_c = self._emit_expr(req_e)
+                    asm_tmp = self._fresh_tmp("asm")
+                    self._emit_line(f"bool {asm_tmp} = {cond_c};")
+                    self._emit_line(f"ZC_ASSUME({asm_tmp});")
+                else:
+                    self._emit_line("/* [ZC FARKAS PROVED] requires(...) — 0 ns elided */")
                 continue
             if self._contracts_mode == "assume":
-                self._emit_line("/* [ZC CONTRACT ASSUMED] requires(...) */")
+                if self._is_pure_assume_expr(req_e):
+                    self._emit_line("/* [ZC CONTRACT ASSUMED] requires(...) + ZC_ASSUME */")
+                    cond_c = self._emit_expr(req_e)
+                    asm_tmp = self._fresh_tmp("asm")
+                    self._emit_line(f"bool {asm_tmp} = {cond_c};")
+                    self._emit_line(f"ZC_ASSUME({asm_tmp});")
+                else:
+                    self._emit_line("/* [ZC CONTRACT ASSUMED] requires(...) */")
                 continue
             cond_c = self._emit_expr(req_e)
             if self._contracts_mode == "debug":
@@ -16123,6 +17042,7 @@ class _C11Codegen:
                 self._emit_line("#endif")
             else:
                 self._emit_line(f'zc_rt_assert({cond_c}, "requires contract failed in {fdef.name}");')
+                self._emit_line(f"ZC_ASSUME({cond_c});")
 
     def _emit_fn_ensures_contracts(
         self, fdef: FnDef, ret_tmp: Optional[str], ret_ty: Type

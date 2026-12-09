@@ -59,13 +59,69 @@ pub fn str_ends_with(s: const u8[], suffix: const u8[]) -> bool {
     true
 }
 
+pub const STR_SWAR_ONES: u64 := 0x0101_0101_0101_0101u64
+pub const STR_SWAR_LOW7: u64 := 0x7F7F_7F7F_7F7F_7F7Fu64
+pub const STR_SWAR_HIGHS: u64 := 0x8080_8080_8080_8080u64
+
 pub fn str_find_byte(s: const u8[], needle: u8) -> i64 {
-    for i in 0..s.len {
-        if s[i] == needle {
-            return i
+    pat := u64(needle) *% STR_SWAR_ONES
+    i := 0
+    while i + 8 <= s.len {
+        w := u64(s[i]) | (u64(s[i + 1]) << 8u64) | (u64(s[i + 2]) << 16u64) | (u64(s[i + 3]) << 24u64) | (u64(s[i + 4]) << 32u64) | (u64(s[i + 5]) << 40u64) | (u64(s[i + 6]) << 48u64) | (u64(s[i + 7]) << 56u64)
+        v := w ^ pat
+        m := (v -% STR_SWAR_ONES) & ~v & STR_SWAR_HIGHS
+        if m != 0u64 {
+            for k in 0..8 {
+                if ((m >> u64(k * 8)) & 0x80u64) != 0u64 {
+                    return i + k
+                }
+            }
+        }
+        i += 8
+    }
+    for j in i..s.len {
+        if s[j] == needle {
+            return j
         }
     }
     -1
+}
+
+// Fast byte counter: 128-byte u8-lane block accumulation (auto-vectorizes to
+// 128-bit NEON / AVX2 with 0 bounds checks) + borrow-free 64-bit SWAR 8-byte
+// word scan + clean tail loop.
+pub fn str_count_byte(buf: const u8[], needle: u8) -> i64 {
+    n := buf.len
+    cnt: u64 := 0u64
+    blocks := n >> 7
+    for b in 0..blocks {
+        base := b << 7
+        if base >= 0 && base + 128 <= buf.len {
+            blk := buf[base..base + 128]
+            acc: u8 := 0u8
+            for k in 0..128 {
+                if blk[k] == needle {
+                    acc += 1u8
+                }
+            }
+            cnt += u64(acc)
+        }
+    }
+    i := blocks << 7
+    pat := u64(needle) *% STR_SWAR_ONES
+    while i + 8 <= buf.len {
+        w := u64(buf[i]) | (u64(buf[i + 1]) << 8u64) | (u64(buf[i + 2]) << 16u64) | (u64(buf[i + 3]) << 24u64) | (u64(buf[i + 4]) << 32u64) | (u64(buf[i + 5]) << 40u64) | (u64(buf[i + 6]) << 48u64) | (u64(buf[i + 7]) << 56u64)
+        v := w ^ pat
+        m := ~(((v & STR_SWAR_LOW7) +% STR_SWAR_LOW7) | v) & STR_SWAR_HIGHS
+        cnt += ((m >> 7u64) *% STR_SWAR_ONES) >> 56u64
+        i += 8
+    }
+    for j in i..buf.len {
+        if buf[j] == needle {
+            cnt += 1u64
+        }
+    }
+    i64(cnt)
 }
 
 // Returns the trimmed [start, start + len) span inside `s` (E3007-safe zero-copy).
