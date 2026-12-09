@@ -47,7 +47,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -66,6 +65,14 @@ typedef struct {
 #define ZC_PACK_HOLE_SLOT        ((uint32_t)0xFFFFFFFEu)
 #define ZC_PACK_ALIGN            ((uint32_t)8u)
 #define ZC_PACK_REV_NONE         UINT32_MAX
+
+#ifndef ZC_PACK_INLINE_MAX_SLOTS
+#define ZC_PACK_INLINE_MAX_SLOTS 1024u
+#endif
+#ifndef ZC_PACK_INLINE_MAX_EDGES
+#define ZC_PACK_INLINE_MAX_EDGES 1024u
+#endif
+#define ZC_PACK_INLINE_MAX_HOLES (ZC_PACK_INLINE_MAX_SLOTS + 4u)
 
 static inline ZcPackHandle zc_pack_handle_null(void) {
     ZcPackHandle h;
@@ -214,8 +221,8 @@ typedef struct {
 } ZcPackStats;
 
 typedef struct {
-    _Alignas(16) uint8_t *data; /* 16-byte aligned flat packed byte buffer */
-    bool          owns_data;
+    _Alignas(16) uint8_t *data; /* 16-byte aligned flat packed byte buffer (caller-owned) */
+    bool          uses_external_workspace;
     uint32_t      capacity_bytes;
     uint32_t      used_bytes;
     uint32_t      live_bytes;
@@ -251,21 +258,53 @@ typedef struct {
     uint64_t      holes_evaporated;
     uint64_t      holes_reused;
     uint64_t      compact_steps;
+
+    /* Embedded zero-heap metadata workspace (used when no external workspace is passed) */
+    ZcPackSlot    inline_slots[ZC_PACK_INLINE_MAX_SLOTS];
+    ZcPackRevLink inline_rev_links[ZC_PACK_INLINE_MAX_EDGES];
+    uint32_t      inline_hole_offs[ZC_PACK_INLINE_MAX_HOLES];
 } ZcPackBuffer;
 
 static inline ZcPackConfig zc_pack_default_config(void) {
     ZcPackConfig cfg;
     cfg.capacity_bytes   = 256u * 1024u;
-    cfg.max_slots        = 4096u;
-    cfg.max_edges        = 16384u;
+    cfg.max_slots        = ZC_PACK_INLINE_MAX_SLOTS;
+    cfg.max_edges        = ZC_PACK_INLINE_MAX_EDGES;
     cfg.window_bytes     = 512u;
     cfg.hole_probe_limit = 8u;
     return cfg;
 }
 
-static inline bool zc_pack_init(ZcPackBuffer *b, const ZcPackConfig *cfg_in,
-                                uint8_t *external_aligned_buf) {
-    if (!b) return false;
+static inline size_t zc_pack_align_sz(size_t n, size_t align) {
+    return (n + (align - 1u)) & ~(align - 1u);
+}
+
+/*
+ * Exact metadata workspace byte requirement for zc_pack_init_with_workspace().
+ * Includes up to 16-byte alignment padding so any caller-owned scratch/BootArena
+ * buffer suffices with strictly zero heap allocations.
+ */
+static inline size_t zc_pack_workspace_bytes(const ZcPackConfig *cfg_in) {
+    ZcPackConfig cfg = cfg_in ? *cfg_in : zc_pack_default_config();
+    if (cfg.max_slots == 0u || cfg.max_edges == 0u) return 0u;
+    size_t hole_cap   = (size_t)cfg.max_slots + 4u;
+    size_t slots_sz   = zc_pack_align_sz((size_t)cfg.max_slots * sizeof(ZcPackSlot), 16u);
+    size_t revs_sz    = zc_pack_align_sz((size_t)cfg.max_edges * sizeof(ZcPackRevLink), 16u);
+    size_t holes_sz   = zc_pack_align_sz(hole_cap * sizeof(uint32_t), 16u);
+    return 16u + slots_sz + revs_sz + holes_sz;
+}
+
+/*
+ * Initialize a ZcPackBuffer with strictly ZERO heap allocations.
+ *   - external_aligned_buf: required caller-owned flat byte arena (>= cfg.capacity_bytes).
+ *   - meta_workspace: optional caller-owned metadata workspace (>= zc_pack_workspace_bytes(cfg)).
+ *     Pass NULL to use the embedded inline workspace (up to ZC_PACK_INLINE_MAX_SLOTS/EDGES).
+ */
+static inline bool zc_pack_init_with_workspace(ZcPackBuffer *b, const ZcPackConfig *cfg_in,
+                                               uint8_t *external_aligned_buf,
+                                               void *meta_workspace,
+                                               size_t meta_workspace_bytes) {
+    if (!b || !external_aligned_buf) return false;
     memset(b, 0, sizeof(*b));
 
     ZcPackConfig cfg = cfg_in ? *cfg_in : zc_pack_default_config();
@@ -273,32 +312,50 @@ static inline bool zc_pack_init(ZcPackBuffer *b, const ZcPackConfig *cfg_in,
         return false;
     }
     cfg.capacity_bytes = cfg.capacity_bytes & ~(ZC_PACK_ALIGN - 1u);
+    if (cfg.capacity_bytes < 64u) return false;
     if (cfg.window_bytes < (uint32_t)sizeof(ZcPackRecHdr)) {
         cfg.window_bytes = (uint32_t)sizeof(ZcPackRecHdr);
     }
     if (cfg.hole_probe_limit == 0u) cfg.hole_probe_limit = 8u;
 
-    uint8_t *data = external_aligned_buf;
-    bool owns_data = false;
-    if (!data) {
-        data = (uint8_t *)calloc(1u, (size_t)cfg.capacity_bytes);
-        if (!data) return false;
-        owns_data = true;
+    /* Steady-state hole_count <= active_records <= max_slots; transient peak <= max_slots + 1. */
+    uint32_t hole_cap = cfg.max_slots + 4u;
+    if (hole_cap < cfg.max_slots) return false; /* overflow guard */
+
+    ZcPackSlot *slots = NULL;
+    ZcPackRevLink *revs = NULL;
+    uint32_t *holes = NULL;
+    bool uses_ext = false;
+
+    if (meta_workspace != NULL) {
+        size_t slots_sz = zc_pack_align_sz((size_t)cfg.max_slots * sizeof(ZcPackSlot), 16u);
+        size_t revs_sz  = zc_pack_align_sz((size_t)cfg.max_edges * sizeof(ZcPackRevLink), 16u);
+        size_t holes_sz = zc_pack_align_sz((size_t)hole_cap * sizeof(uint32_t), 16u);
+
+        uintptr_t base_addr    = (uintptr_t)meta_workspace;
+        uintptr_t aligned_addr = (base_addr + 15u) & ~(uintptr_t)15u;
+        size_t lead_pad        = (size_t)(aligned_addr - base_addr);
+        size_t total_need      = lead_pad + slots_sz + revs_sz + holes_sz;
+        if (meta_workspace_bytes < total_need) return false;
+
+        uint8_t *ws = (uint8_t *)meta_workspace + lead_pad;
+        memset(ws, 0, slots_sz + revs_sz + holes_sz);
+        slots = (ZcPackSlot *)(void *)ws;
+        revs  = (ZcPackRevLink *)(void *)(ws + slots_sz);
+        holes = (uint32_t *)(void *)(ws + slots_sz + revs_sz);
+        uses_ext = true;
     } else {
-        memset(data, 0, (size_t)cfg.capacity_bytes);
+        if (cfg.max_slots > ZC_PACK_INLINE_MAX_SLOTS ||
+            cfg.max_edges > ZC_PACK_INLINE_MAX_EDGES) {
+            return false;
+        }
+        slots = b->inline_slots;
+        revs  = b->inline_rev_links;
+        holes = b->inline_hole_offs;
+        uses_ext = false;
     }
 
-    ZcPackSlot *slots = (ZcPackSlot *)calloc((size_t)cfg.max_slots, sizeof(ZcPackSlot));
-    ZcPackRevLink *revs = (ZcPackRevLink *)calloc((size_t)cfg.max_edges, sizeof(ZcPackRevLink));
-    uint32_t hole_cap = (cfg.capacity_bytes / (uint32_t)sizeof(ZcPackRecHdr)) + 1u;
-    uint32_t *holes = (uint32_t *)malloc((size_t)hole_cap * sizeof(uint32_t));
-    if (!slots || !revs || !holes) {
-        free(holes);
-        free(revs);
-        free(slots);
-        if (owns_data) free(data);
-        return false;
-    }
+    memset(external_aligned_buf, 0, (size_t)cfg.capacity_bytes);
 
     for (uint32_t i = 0u; i < cfg.max_slots; ++i) {
         slots[i].byte_off  = -1;
@@ -312,28 +369,29 @@ static inline bool zc_pack_init(ZcPackBuffer *b, const ZcPackConfig *cfg_in,
         revs[i].active = 0u;
     }
 
-    b->data             = data;
-    b->owns_data        = owns_data;
-    b->capacity_bytes   = cfg.capacity_bytes;
-    b->slots            = slots;
-    b->max_slots        = cfg.max_slots;
-    b->free_slot_head   = 0u;
-    b->rev_links        = revs;
-    b->max_edges        = cfg.max_edges;
-    b->free_rev_head    = 0u;
-    b->hole_offs        = holes;
-    b->hole_cap         = hole_cap;
-    b->window_bytes     = cfg.window_bytes;
-    b->hole_probe_limit = cfg.hole_probe_limit;
+    b->data                    = external_aligned_buf;
+    b->uses_external_workspace = uses_ext;
+    b->capacity_bytes          = cfg.capacity_bytes;
+    b->slots                   = slots;
+    b->max_slots               = cfg.max_slots;
+    b->free_slot_head          = 0u;
+    b->rev_links               = revs;
+    b->max_edges               = cfg.max_edges;
+    b->free_rev_head           = 0u;
+    b->hole_offs               = holes;
+    b->hole_cap                = hole_cap;
+    b->window_bytes            = cfg.window_bytes;
+    b->hole_probe_limit        = cfg.hole_probe_limit;
     return true;
+}
+
+static inline bool zc_pack_init(ZcPackBuffer *b, const ZcPackConfig *cfg_in,
+                                uint8_t *external_aligned_buf) {
+    return zc_pack_init_with_workspace(b, cfg_in, external_aligned_buf, NULL, 0u);
 }
 
 static inline void zc_pack_destroy(ZcPackBuffer *b) {
     if (!b) return;
-    free(b->hole_offs);
-    free(b->rev_links);
-    free(b->slots);
-    if (b->owns_data) free(b->data);
     memset(b, 0, sizeof(*b));
 }
 

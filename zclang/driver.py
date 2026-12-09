@@ -1900,6 +1900,7 @@ def compile_source(
         gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
+        ram_budget_rep=ram_budget_rep,
     )
 
     if emit_gpu is not None:
@@ -2843,8 +2844,9 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
         aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
         dbsp_rep = analyze_dbsp_views(ast_prog, tc) if tc.incremental_views else None
         phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
+        ram_budget_rep_v: Optional[RamBudgetReport] = None
         if extract_program_ram_budgets(ast_prog):
-            analyze_program_mem_budget(
+            ram_budget_rep_v = analyze_program_mem_budget(
                 ast_prog,
                 tc,
                 sc,
@@ -2881,6 +2883,7 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
             contracts_mode="strict" if ns.strict else "check",
             dbsp_report=dbsp_rep,
             phase_report=phase_rep,
+            ram_budget_rep=ram_budget_rep_v,
         )
         aara_cert_summary = {
             "function_count": len(aara.functions),
@@ -3895,6 +3898,7 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
             contracts_mode="strict" if ns.strict else "check",
             dbsp_report=dbsp_rep,
             phase_report=phase_rep,
+            ram_budget_rep=mem_rep,
         )
         kolmogorov_luts = _advise_const_luts_kolmogorov(ast_prog, tc)
     except ZcError as err:

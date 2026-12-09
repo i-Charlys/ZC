@@ -60,7 +60,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -90,6 +89,10 @@ typedef struct {
 #define ZC_VM_SMALL_CLASSES    4u
 #define ZC_VM_SMALL_MAX_EDGES  32u
 #define ZC_VM_TIER1_NONE       UINT32_MAX
+
+#ifndef ZC_VM_INLINE_TIER1_LANES
+#define ZC_VM_INLINE_TIER1_LANES 1024u
+#endif
 
 static inline ZcVmRef zc_vm_ref_null(void) {
     ZcVmRef r;
@@ -392,8 +395,9 @@ typedef struct {
     size_t   tier1_lane_va_bytes;
     uint32_t max_tier1_lanes;
     uint32_t active_tier1_lanes;
-    uint32_t *tier1_free_lanes;   /* Small flat stack of lane IDs (one-time init) */
+    uint32_t *tier1_free_lanes;   /* Flat stack of lane IDs (inline, caller-owned, or OS-mapped; 0 malloc) */
     uint32_t tier1_free_top;
+    size_t   tier1_free_lanes_os_bytes;
     size_t   tier1_committed_bytes;
 
     /* Telemetry counters */
@@ -407,6 +411,9 @@ typedef struct {
     uint64_t tier0_reclass_copies_bytes;
     uint32_t pim_contiguous_chunks;
     uint32_t pim_decommitted_chunks;
+
+    /* Embedded zero-heap Tier-1 free-lane stack (used when max_tier1_lanes <= ZC_VM_INLINE_TIER1_LANES) */
+    uint32_t tier1_free_lanes_inline[ZC_VM_INLINE_TIER1_LANES];
 } ZcVmGraph;
 
 static inline uint32_t zc_vm_small_class_cap(uint8_t cls) {
@@ -436,7 +443,16 @@ static inline ZcVmGraphConfig zc_vm_graph_default_config(void) {
     return cfg;
 }
 
-static inline bool zc_vm_graph_init(ZcVmGraph *g, const ZcVmGraphConfig *cfg_in) {
+/*
+ * Initialize a ZcVmGraph with strictly ZERO heap allocations.
+ *   - external_lanes: optional caller-provided array of >= cfg.max_tier1_lanes uint32_t entries.
+ *   - When external_lanes == NULL:
+ *       - Uses the embedded inline stack if cfg.max_tier1_lanes <= ZC_VM_INLINE_TIER1_LANES.
+ *       - Otherwise reserves & commits a dedicated OS VM page range (released on destroy).
+ */
+static inline bool zc_vm_graph_init_with_lanes(ZcVmGraph *g, const ZcVmGraphConfig *cfg_in,
+                                               uint32_t *external_lanes,
+                                               uint32_t external_lanes_cap) {
     if (!g) return false;
     memset(g, 0, sizeof(*g));
 
@@ -472,40 +488,64 @@ static inline bool zc_vm_graph_init(ZcVmGraph *g, const ZcVmGraphConfig *cfg_in)
         return false;
     }
 
-    void *mem = zc_vm_os_reserve(total_va);
-    if (!mem) return false;
+    uint32_t *free_lanes = NULL;
+    size_t free_lanes_os_bytes = 0u;
+    if (external_lanes != NULL) {
+        if (external_lanes_cap < cfg.max_tier1_lanes) return false;
+        free_lanes = external_lanes;
+    } else if (cfg.max_tier1_lanes <= ZC_VM_INLINE_TIER1_LANES) {
+        free_lanes = g->tier1_free_lanes_inline;
+    } else {
+        size_t need_bytes = (size_t)cfg.max_tier1_lanes * sizeof(uint32_t);
+        free_lanes_os_bytes = zc_vm_align_up(need_bytes, gran);
+        void *lane_mem = zc_vm_os_reserve(free_lanes_os_bytes);
+        if (!lane_mem) return false;
+        if (!zc_vm_os_commit(lane_mem, free_lanes_os_bytes, false)) {
+            zc_vm_os_release(lane_mem, free_lanes_os_bytes);
+            return false;
+        }
+        free_lanes = (uint32_t *)lane_mem;
+    }
 
-    uint32_t *free_lanes = (uint32_t *)malloc((size_t)cfg.max_tier1_lanes * sizeof(uint32_t));
-    if (!free_lanes) {
-        zc_vm_os_release(mem, total_va);
+    void *mem = zc_vm_os_reserve(total_va);
+    if (!mem) {
+        if (free_lanes_os_bytes > 0u) {
+            zc_vm_os_release(free_lanes, free_lanes_os_bytes);
+        }
         return false;
     }
+
     for (uint32_t i = 0u; i < cfg.max_tier1_lanes; ++i) {
         free_lanes[i] = cfg.max_tier1_lanes - 1u - i;
     }
 
-    g->base               = (uint8_t *)mem;
-    g->total_va_bytes     = total_va;
-    g->os_page_bytes      = os_page;
-    g->pim_block_bytes    = pim_blk;
-    g->hint_hugepage      = cfg.hint_hugepage;
+    g->base                      = (uint8_t *)mem;
+    g->total_va_bytes            = total_va;
+    g->os_page_bytes             = os_page;
+    g->pim_block_bytes           = pim_blk;
+    g->hint_hugepage             = cfg.hint_hugepage;
 
-    g->node_table_off      = 0u;
-    g->node_table_va_bytes = node_va;
-    g->max_nodes           = cfg.max_nodes;
+    g->node_table_off            = 0u;
+    g->node_table_va_bytes       = node_va;
+    g->max_nodes                 = cfg.max_nodes;
 
-    g->tier0_base_off      = node_va;
-    g->tier0_va_bytes      = tier0_va;
+    g->tier0_base_off            = node_va;
+    g->tier0_va_bytes            = tier0_va;
     for (uint32_t c = 0u; c < ZC_VM_SMALL_CLASSES; ++c) {
         g->tier0_free_head[c] = zc_vm_ref_null();
     }
 
-    g->tier1_base_off      = node_va + tier0_va;
-    g->tier1_lane_va_bytes = lane_va;
-    g->max_tier1_lanes     = cfg.max_tier1_lanes;
-    g->tier1_free_lanes    = free_lanes;
-    g->tier1_free_top      = cfg.max_tier1_lanes;
+    g->tier1_base_off            = node_va + tier0_va;
+    g->tier1_lane_va_bytes       = lane_va;
+    g->max_tier1_lanes           = cfg.max_tier1_lanes;
+    g->tier1_free_lanes          = free_lanes;
+    g->tier1_free_top            = cfg.max_tier1_lanes;
+    g->tier1_free_lanes_os_bytes = free_lanes_os_bytes;
     return true;
+}
+
+static inline bool zc_vm_graph_init(ZcVmGraph *g, const ZcVmGraphConfig *cfg_in) {
+    return zc_vm_graph_init_with_lanes(g, cfg_in, NULL, 0u);
 }
 
 static inline void zc_vm_graph_destroy(ZcVmGraph *g) {
@@ -513,7 +553,9 @@ static inline void zc_vm_graph_destroy(ZcVmGraph *g) {
     if (g->base) {
         zc_vm_os_release(g->base, g->total_va_bytes);
     }
-    free(g->tier1_free_lanes);
+    if (g->tier1_free_lanes_os_bytes > 0u && g->tier1_free_lanes) {
+        zc_vm_os_release(g->tier1_free_lanes, g->tier1_free_lanes_os_bytes);
+    }
     memset(g, 0, sizeof(*g));
 }
 

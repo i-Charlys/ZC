@@ -400,6 +400,22 @@ class RamBudgetReport:
     overflow_bytes: int
     overlay_plan: OverlayPlan
     diagnostics: Tuple[Diagnostic, ...]
+    overlays_emitted: bool = True
+    theoretical_overlay_bytes: int = -1
+    emitted_ram_bytes: int = -1
+    actual_emitted_bytes: int = -1
+    overlay_saved_bytes: int = -1
+
+    def __post_init__(self) -> None:
+        if self.theoretical_overlay_bytes < 0:
+            object.__setattr__(self, "theoretical_overlay_bytes", self.overlay_plan.overlay_bytes)
+        if self.emitted_ram_bytes < 0:
+            object.__setattr__(self, "emitted_ram_bytes", self.total_bytes)
+        if self.actual_emitted_bytes < 0:
+            object.__setattr__(self, "actual_emitted_bytes", self.emitted_ram_bytes)
+        if self.overlay_saved_bytes < 0:
+            saved = self.overlay_plan.saved_bytes if self.overlays_emitted else 0
+            object.__setattr__(self, "overlay_saved_bytes", saved)
 
     @property
     def is_ok(self) -> bool:
@@ -430,10 +446,15 @@ class RamBudgetReport:
         overlay_base = cursor
         sections.append(
             {
-                "section": "phase_overlay_scratchpad",
+                "section": (
+                    "phase_overlay_scratchpad"
+                    if self.overlays_emitted
+                    else "unoverlaid_phase_buffers"
+                ),
                 "start_byte": overlay_base,
                 "end_byte": overlay_base + self.overlay_bytes,
                 "size_bytes": self.overlay_bytes,
+                "overlays_emitted": self.overlays_emitted,
                 "buffers": [
                     {
                         "name": p.name,
@@ -466,12 +487,17 @@ class RamBudgetReport:
             "static_globals_bytes": self.static_globals_bytes,
             "pinned_globals_bytes": self.pinned_globals_bytes,
             "overlay_bytes": self.overlay_bytes,
+            "theoretical_overlay_bytes": self.theoretical_overlay_bytes,
+            "naive_overlay_bytes": self.overlay_plan.naive_overlay_bytes,
             "worst_call_stack_bytes": self.worst_call_stack_bytes,
             "total_bytes": self.total_bytes,
+            "emitted_ram_bytes": self.emitted_ram_bytes,
+            "actual_emitted_bytes": self.actual_emitted_bytes,
             "budget_bytes": self.budget_bytes,
             "headroom_bytes": self.headroom_bytes,
             "overflow_bytes": self.overflow_bytes,
-            "overlay_saved_bytes": self.overlay_plan.saved_bytes,
+            "overlays_emitted": self.overlays_emitted,
+            "overlay_saved_bytes": self.overlay_saved_bytes,
             "memory_map": self.memory_map_sections(),
             "diagnostics": [d.to_dict() for d in self.diagnostics],
         }
@@ -483,11 +509,22 @@ class RamBudgetReport:
         ]
         if self.pinned_globals_bytes > 0:
             lines.append(f"  pinned_globals   : {self.pinned_globals_bytes} B")
+        if self.overlays_emitted:
+            ov_note = (
+                f"saved {self.overlay_saved_bytes} B vs naive {self.overlay_plan.naive_overlay_bytes} B; "
+                f"emitted union"
+            )
+        else:
+            ov_note = (
+                f"overlays NOT emitted; saved 0 B vs naive {self.overlay_plan.naive_overlay_bytes} B, "
+                f"theoretical overlay {self.theoretical_overlay_bytes} B"
+            )
         lines.extend(
             [
-                f"  phase_overlay    : {self.overlay_bytes} B (saved {self.overlay_plan.saved_bytes} B vs naive {self.overlay_plan.naive_overlay_bytes} B)",
+                f"  phase_overlay    : {self.overlay_bytes} B ({ov_note})",
                 f"  worst_call_stack : {self.worst_call_stack_bytes} B",
                 f"  ----------------------------------------",
+                f"  actual_emitted   : {self.actual_emitted_bytes} B (overlay_saved: {self.overlay_saved_bytes} B)",
                 f"  total_bytes      : {self.total_bytes} B",
                 f"  budget_bytes     : {self.budget_bytes} B",
             ]
@@ -516,8 +553,14 @@ def verify_ram_budget(
     static_globals_bytes: int,
     worst_call_stack_bytes: int,
     budget_bytes: int,
+    *,
+    overlays_emitted: bool = True,
 ) -> RamBudgetReport:
-    """Verify exact static RAM total against `budget_bytes` (returns E5601 if exceeded even by 1 byte)."""
+    """Verify exact static RAM total against `budget_bytes` (returns E5601 if exceeded even by 1 byte).
+
+    When `overlays_emitted=False`, NO overlay savings are credited: every non-pinned buffer is
+    charged its full un-overlaid (`naive_overlay_bytes`) size so `#[ram_budget]` never falsely passes.
+    """
     if static_globals_bytes < 0:
         raise ValueError(f"static_globals_bytes must be >= 0, got {static_globals_bytes}")
     if worst_call_stack_bytes < 0:
@@ -525,10 +568,12 @@ def verify_ram_budget(
     if budget_bytes < 0:
         raise ValueError(f"budget_bytes must be >= 0, got {budget_bytes}")
 
+    charged_overlay_bytes = plan.overlay_bytes if overlays_emitted else plan.naive_overlay_bytes
+    actual_saved_bytes = plan.saved_bytes if overlays_emitted else 0
     total_bytes = (
         static_globals_bytes
         + plan.pinned_bytes
-        + plan.overlay_bytes
+        + charged_overlay_bytes
         + worst_call_stack_bytes
     )
     headroom = budget_bytes - total_bytes
@@ -552,9 +597,15 @@ def verify_ram_budget(
                 facts={
                     "static_globals_bytes": static_globals_bytes,
                     "pinned_globals_bytes": plan.pinned_bytes,
-                    "overlay_bytes": plan.overlay_bytes,
+                    "overlay_bytes": charged_overlay_bytes,
+                    "theoretical_overlay_bytes": plan.overlay_bytes,
+                    "naive_overlay_bytes": plan.naive_overlay_bytes,
+                    "overlays_emitted": overlays_emitted,
+                    "overlay_saved_bytes": actual_saved_bytes,
                     "worst_call_stack_bytes": worst_call_stack_bytes,
                     "total_bytes": total_bytes,
+                    "emitted_ram_bytes": total_bytes,
+                    "actual_emitted_bytes": total_bytes,
                     "budget_bytes": budget_bytes,
                     "overflow_bytes": overflow,
                 },
@@ -564,7 +615,7 @@ def verify_ram_budget(
     return RamBudgetReport(
         static_globals_bytes=static_globals_bytes,
         pinned_globals_bytes=plan.pinned_bytes,
-        overlay_bytes=plan.overlay_bytes,
+        overlay_bytes=charged_overlay_bytes,
         worst_call_stack_bytes=worst_call_stack_bytes,
         total_bytes=total_bytes,
         budget_bytes=budget_bytes,
@@ -572,6 +623,11 @@ def verify_ram_budget(
         overflow_bytes=overflow,
         overlay_plan=plan,
         diagnostics=tuple(diags),
+        overlays_emitted=overlays_emitted,
+        theoretical_overlay_bytes=plan.overlay_bytes,
+        emitted_ram_bytes=total_bytes,
+        actual_emitted_bytes=total_bytes,
+        overlay_saved_bytes=actual_saved_bytes,
     )
 
 
@@ -1722,11 +1778,19 @@ def analyze_program_mem_budget(
     ram_budget_override: Optional[int] = None,
     *,
     enforce: bool = True,
+    overlays_emitted: bool = True,
 ) -> RamBudgetReport:
     """Convert real `.zc` program state into `BufferSpec`s, run phase overlay + RAM budget verification.
 
     Enforces `#[ram_budget(...)]` attributes and/or `ram_budget_override` (`--ram-budget`), raising
     `ZcError` (`E5601`, `EXIT_AARA`) when `enforce=True` and any byte limit is exceeded.
+
+    Honesty invariant:
+    - Only phase-scheduled buffers physically placed in an emitted C11 `ZcPhaseOverlayArena` union
+      receive overlay credit when `overlays_emitted=True`.
+    - Local function buffers not placed in an emitted overlay union are charged their full size
+      (`pinned_global=True`), and when `overlays_emitted=False`, ALL buffers are charged their full
+      un-overlaid size (`naive_overlay_bytes`).
     """
     attr_budgets = extract_program_ram_budgets(prog)
     eff_budget: Optional[int] = None
@@ -1858,13 +1922,15 @@ def analyze_program_mem_budget(
             else:
                 b_p = max(0, dec.birth)
                 d_p = max(b_p, dec.death - 1)
+            # Local function buffers are emitted as individual C11 locals (not in ZcPhaseOverlayArena),
+            # so charge their full size honestly (`pinned_global=True`, zero phantom overlay credit).
             bspec = BufferSpec(
                 name=f"fn.{fn_name}.{var_key}",
                 size_bytes=buf_size,
                 align=buf_align,
                 birth_phase=b_p,
                 death_phase=d_p,
-                pinned_global=False,
+                pinned_global=True,
             )
             buffers.append(bspec)
             if is_aara_counted:
@@ -1872,21 +1938,27 @@ def analyze_program_mem_budget(
 
     overlay_plan = plan_phase_overlays(buffers)
 
-    # 4. Worst-case call-stack HWM from `aara` (avoiding double-count of overlaid static VarArrays)
+    # 4. Worst-case call-stack HWM from `aara` (avoiding double-count of static VarArrays already charged)
     worst_call_stack_bytes = 0
     for fn_name, cert in aara.functions.items():
         hwm = max(0, cert.hwm_bytes_const)
         fn_bufs = fn_aara_bufs.get(fn_name)
         if fn_bufs:
-            fn_ov = plan_phase_overlays(fn_bufs).overlay_bytes
-            hwm = max(0, hwm - fn_ov)
+            fn_plan = plan_phase_overlays(fn_bufs)
+            fn_charged = fn_plan.pinned_bytes + (
+                fn_plan.overlay_bytes if overlays_emitted else fn_plan.naive_overlay_bytes
+            )
+            hwm = max(0, hwm - fn_charged)
         if hwm > worst_call_stack_bytes:
             worst_call_stack_bytes = hwm
 
+    charged_overlay = (
+        overlay_plan.overlay_bytes if overlays_emitted else overlay_plan.naive_overlay_bytes
+    )
     total_actual = (
         static_globals_bytes
         + overlay_plan.pinned_bytes
-        + overlay_plan.overlay_bytes
+        + charged_overlay
         + worst_call_stack_bytes
     )
     report_budget = eff_budget if eff_budget is not None else total_actual
@@ -1895,6 +1967,7 @@ def analyze_program_mem_budget(
         static_globals_bytes=static_globals_bytes,
         worst_call_stack_bytes=worst_call_stack_bytes,
         budget_bytes=report_budget,
+        overlays_emitted=overlays_emitted,
     )
 
     if not report.is_ok and budget_span is not None:
@@ -1921,6 +1994,11 @@ def analyze_program_mem_budget(
             overflow_bytes=report.overflow_bytes,
             overlay_plan=report.overlay_plan,
             diagnostics=spanned_diags,
+            overlays_emitted=report.overlays_emitted,
+            theoretical_overlay_bytes=report.theoretical_overlay_bytes,
+            emitted_ram_bytes=report.emitted_ram_bytes,
+            actual_emitted_bytes=report.actual_emitted_bytes,
+            overlay_saved_bytes=report.overlay_saved_bytes,
         )
 
     if enforce and eff_budget is not None and not report.is_ok:

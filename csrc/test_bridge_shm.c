@@ -18,6 +18,7 @@
 #else
 #  include <pthread.h>
 #  include <signal.h>
+#  include <sys/socket.h>
 #  include <sys/wait.h>
 #  include <time.h>
 #endif
@@ -1043,6 +1044,312 @@ static void test_duplex_rpc(void) {
 }
 
 /* =========================================================================
+ * Test 13: ZC-HALT AEAD Bridge Auth + U_8 Sperner Cap Domains + OTP Immunity
+ * ========================================================================= */
+
+static void test_halt_aead_bridge_auth(void) {
+    static const uint8_t key32[32] = {
+        0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u,
+        0x18u, 0x19u, 0x1Au, 0x1Bu, 0x1Cu, 0x1Du, 0x1Eu, 0x1Fu,
+        0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x25u, 0x26u, 0x27u,
+        0x28u, 0x29u, 0x2Au, 0x2Bu, 0x2Cu, 0x2Du, 0x2Eu, 0x2Fu
+    };
+    const uint8_t cap_a = 31u;  /* U_8[0] */
+    const uint8_t cap_b = 47u;  /* U_8[1] */
+
+    ZcBridgeChannel ch;
+    assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 16u, 128u, 1u) ==
+           ZC_BRIDGE_OK);
+
+    /* Invalid U_8 capability domains MUST be rejected */
+    assert(zc_bridge_channel_set_halt_key(&ch, key32, 0u) == ZC_BRIDGE_ERR_ARG);
+    assert(zc_bridge_channel_set_halt_key(&ch, key32, 1u) == ZC_BRIDGE_ERR_ARG);
+    assert(zc_bridge_channel_set_halt_key(&ch, key32, 0xFFu) == ZC_BRIDGE_ERR_ARG);
+
+    /* Valid U_8 Sperner domain succeeds */
+    assert(zc_bridge_channel_set_halt_key(&ch, key32, cap_a) == ZC_BRIDGE_OK);
+    assert(ch.halt_aead_enabled);
+    assert(ch.anti_replay_enabled);
+
+    /* Identical payloads with seq=1 and seq=2 MUST produce distinct tags (fresh OTP S_seq) */
+    uint8_t msg[48];
+    uint32_t i;
+    for (i = 0u; i < 48u; ++i) {
+        msg[i] = (uint8_t)(0x30u + i);
+    }
+    uint8_t priv1[48];
+    uint8_t priv2[48];
+    ZcBridgeMsgHdr hdr1;
+    ZcBridgeMsgHdr hdr2;
+    assert(zc_bridge_send(&ch, 501u, ZC_BRIDGE_FLAG_NONE, msg, 48u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_send(&ch, 501u, ZC_BRIDGE_FLAG_NONE, msg, 48u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_recv_untrusted(&ch, priv1, sizeof(priv1), &hdr1) == ZC_BRIDGE_OK);
+    assert(zc_bridge_recv_untrusted(&ch, priv2, sizeof(priv2), &hdr2) == ZC_BRIDGE_OK);
+    assert((hdr1.flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u);
+    assert((hdr2.flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u);
+    assert(hdr1.seq == 1u && hdr2.seq == 2u);
+    assert(hdr1.payload_tag != hdr2.payload_tag);
+    assert(memcmp(priv1, msg, 48u) == 0);
+    assert(memcmp(priv2, msg, 48u) == 0);
+
+    /* Cross-domain U_8 forgery: frame tagged with cap_b MUST fail on cap_a channel + scrub */
+    ZcBridgeMsgHdr cross = hdr2;
+    cross.seq = 3u;
+    cross.payload_tag = zc_bridge_compute_halt_tag64(&cross, msg, 48u, key32, cap_b);
+    inject_raw_slot_frame(&ch, &cross, msg, 48u);
+    memset(priv1, 0xDD, sizeof(priv1));
+    assert(zc_bridge_recv_untrusted(&ch, priv1, sizeof(priv1), &hdr1) == ZC_BRIDGE_ERR_AUTH);
+    for (i = 0u; i < 48u; ++i) {
+        assert(priv1[i] == 0u);
+    }
+
+    /* Single-bit tamper on HALT payload -> ZC_BRIDGE_ERR_AUTH + scrub */
+    uint8_t tampered[48];
+    memcpy(tampered, msg, 48u);
+    ZcBridgeMsgHdr good_hdr = hdr2;
+    good_hdr.seq = 4u;
+    good_hdr.payload_tag = zc_bridge_compute_halt_tag64(&good_hdr, msg, 48u, key32, cap_a);
+    tampered[23] ^= 0x80u;
+    inject_raw_slot_frame(&ch, &good_hdr, tampered, 48u);
+    memset(priv1, 0xCC, sizeof(priv1));
+    assert(zc_bridge_recv_untrusted(&ch, priv1, sizeof(priv1), &hdr1) == ZC_BRIDGE_ERR_AUTH);
+    for (i = 0u; i < 48u; ++i) {
+        assert(priv1[i] == 0u);
+    }
+
+    /* Replay of seq=2 -> ZC_BRIDGE_ERR_REPLAY (and last_accepted_seq stays unpoisoned == 2) */
+    assert(ch.last_accepted_seq == 2u);
+    inject_raw_slot_frame(&ch, &hdr2, msg, 48u);
+    assert(zc_bridge_recv_untrusted(&ch, priv1, sizeof(priv1), &hdr1) == ZC_BRIDGE_ERR_REPLAY);
+
+    /* Next legitimate seq=3 succeeds */
+    assert(zc_bridge_send(&ch, 502u, ZC_BRIDGE_FLAG_NONE, msg, 48u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_recv_untrusted(&ch, priv1, sizeof(priv1), &hdr1) == ZC_BRIDGE_OK);
+    assert(hdr1.seq == 3u);
+    zc_bridge_channel_close(&ch);
+
+    /* Duplex HALT AEAD: identical cap domains rejected, distinct U_8 domains succeed */
+    ZcBridgeDuplex dup;
+    assert(zc_bridge_duplex_init(&dup, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 8u, 64u, 1u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_duplex_set_halt_key(&dup, key32, cap_a, cap_a) == ZC_BRIDGE_ERR_ARG);
+    assert(zc_bridge_duplex_set_halt_key(&dup, key32, cap_a, cap_b) == ZC_BRIDGE_OK);
+    uint64_t rseq = 0u;
+    assert(zc_bridge_duplex_send_req(&dup, 11u, ZC_BRIDGE_FLAG_NONE, msg, 32u, &rseq) == ZC_BRIDGE_OK);
+    assert(zc_bridge_duplex_recv_req(&dup, priv1, 32u, &hdr1) == ZC_BRIDGE_OK);
+    assert((hdr1.flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u);
+    assert(zc_bridge_duplex_send_resp(&dup, hdr1.seq, 22u, ZC_BRIDGE_FLAG_NONE, msg, 32u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_duplex_recv_resp(&dup, rseq, priv2, 32u, &hdr2) == ZC_BRIDGE_OK);
+    assert((hdr2.flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u);
+    assert(memcmp(priv2, msg, 32u) == 0);
+    zc_bridge_duplex_close(&dup);
+
+    printf("[PASS] Test 13: ZC-HALT AEAD bridge auth + U_8 Sperner domain isolation + scrub\n");
+}
+
+/* =========================================================================
+ * Test 14: Real Cross-Process AF_UNIX SCM_RIGHTS FD Attach (POSIX) / Win32 Named
+ * ========================================================================= */
+
+static void test_cross_process_ipc_attach(void) {
+    static const uint8_t key32[32] = {
+        0xA1u, 0xB2u, 0xC3u, 0xD4u, 0xE5u, 0xF6u, 0x07u, 0x18u,
+        0x29u, 0x3Au, 0x4Bu, 0x5Cu, 0x6Du, 0x7Eu, 0x8Fu, 0x90u,
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
+        0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x01u
+    };
+    const uint8_t cap_u8 = 55u; /* U_8[2] */
+
+#if defined(_WIN32)
+    ZcBridgeChannel prod;
+    ZcBridgeChannel cons;
+    assert(zc_bridge_channel_create_named(&prod, "Local\\zc_bridge_test_ipc",
+                                          ZC_BRIDGE_MODE_SHM_UNTRUSTED, 16u, 64u, 1u) ==
+           ZC_BRIDGE_OK);
+    assert(zc_bridge_channel_attach_named(&cons, "Local\\zc_bridge_test_ipc",
+                                          ZC_BRIDGE_ROLE_CONSUMER, 1u) == ZC_BRIDGE_OK);
+    assert(cons.prod_rw == NULL && cons.prod_ro != NULL && cons.cons_rw != NULL);
+    assert(zc_bridge_channel_set_halt_key(&prod, key32, cap_u8) == ZC_BRIDGE_OK);
+    assert(zc_bridge_channel_set_halt_key(&cons, key32, cap_u8) == ZC_BRIDGE_OK);
+    uint8_t tx[32];
+    uint8_t rx[32];
+    uint32_t i;
+    for (i = 0u; i < 32u; ++i) { tx[i] = (uint8_t)(i ^ 0x5Au); }
+    ZcBridgeMsgHdr hdr;
+    assert(zc_bridge_send(&prod, 700u, ZC_BRIDGE_FLAG_NONE, tx, 32u) == ZC_BRIDGE_OK);
+    assert(zc_bridge_recv_untrusted(&cons, rx, 32u, &hdr) == ZC_BRIDGE_OK);
+    assert(memcmp(tx, rx, 32u) == 0);
+    zc_bridge_channel_close(&cons);
+    zc_bridge_channel_close(&prod);
+    printf("[PASS] Test 14: Win32 Named FileMapping role-isolated attach + HALT AEAD\n");
+#else
+    ZcBridgeChannel ch;
+    assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 16u, 64u,
+                                  ZC_BRIDGE_SCHEMA_V1) == ZC_BRIDGE_OK);
+    if (ch.prod_fd < 0 || ch.cons_fd < 0) {
+        /* Fallback build (-DZC_BRIDGE_DISABLE_MEMFD) uses anon mmap without fds */
+        zc_bridge_channel_close(&ch);
+        printf("[PASS] Test 14: Cross-process SCM_RIGHTS skipped (no memfd backend active)\n");
+        return;
+    }
+    assert(zc_bridge_channel_set_halt_key(&ch, key32, cap_u8) == ZC_BRIDGE_OK);
+
+    int sv[2] = { -1, -1 };
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        /* Child process: close parent's channel view and attach FRESH via SCM_RIGHTS! */
+        (void)close(sv[0]);
+        zc_bridge_channel_close(&ch);
+
+        int32_t r_prod_fd = -1;
+        int32_t r_cons_fd = -1;
+        if (zc_bridge_ipc_recv_fds(sv[1], &r_prod_fd, &r_cons_fd) != ZC_BRIDGE_OK) {
+            _exit(10);
+        }
+        (void)close(sv[1]);
+
+        ZcBridgeChannel child_ch;
+        if (zc_bridge_channel_attach_fds(&child_ch, r_prod_fd, r_cons_fd,
+                                         ZC_BRIDGE_ROLE_CONSUMER,
+                                         ZC_BRIDGE_SCHEMA_V1) != ZC_BRIDGE_OK) {
+            _exit(11);
+        }
+        /* Consumer MUST have zero write mapping to producer page */
+        if (child_ch.prod_rw != NULL || child_ch.prod_ro == NULL ||
+            child_ch.cons_rw == NULL || !child_ch.mmu_split_active) {
+            _exit(12);
+        }
+        if (zc_bridge_channel_set_halt_key(&child_ch, key32, cap_u8) != ZC_BRIDGE_OK) {
+            _exit(13);
+        }
+
+        uint8_t rx[64];
+        ZcBridgeMsgHdr hdr;
+        uint32_t received = 0u;
+        while (received < 32u) {
+            int32_t rc = zc_bridge_recv_untrusted(&child_ch, rx, sizeof(rx), &hdr);
+            if (rc == ZC_BRIDGE_ERR_EMPTY) {
+                zc_bridge_cpu_relax();
+                continue;
+            }
+            if (rc != ZC_BRIDGE_OK) {
+                _exit(14);
+            }
+            if ((hdr.flags & ZC_BRIDGE_FLAG_HALT_AEAD) == 0u ||
+                hdr.seq != (uint64_t)(received + 1u) ||
+                hdr.payload_len != 32u) {
+                _exit(15);
+            }
+            uint32_t j;
+            for (j = 0u; j < 32u; ++j) {
+                if (rx[j] != (uint8_t)((received * 7u + j) & 0xFFu)) {
+                    _exit(16);
+                }
+            }
+            received += 1u;
+        }
+        zc_bridge_channel_close(&child_ch);
+        _exit(0);
+    }
+
+    /* Parent process: lock down producer view, pass fds via SCM_RIGHTS, send 32 HALT frames */
+    (void)close(sv[1]);
+    assert(zc_bridge_ipc_send_fds(sv[0], ch.prod_fd, ch.cons_fd) == ZC_BRIDGE_OK);
+    (void)close(sv[0]);
+    assert(zc_bridge_lockdown_producer_view(&ch) == ZC_BRIDGE_OK);
+    assert(ch.cons_rw == NULL && ch.cons_ro != NULL);
+
+    uint8_t tx[32];
+    uint32_t k;
+    for (k = 0u; k < 32u; ++k) {
+        uint32_t j;
+        for (j = 0u; j < 32u; ++j) {
+            tx[j] = (uint8_t)((k * 7u + j) & 0xFFu);
+        }
+        for (;;) {
+            int32_t rc = zc_bridge_send(&ch, 900u + k, ZC_BRIDGE_FLAG_NONE, tx, 32u);
+            if (rc == ZC_BRIDGE_ERR_FULL) {
+                zc_bridge_cpu_relax();
+                continue;
+            }
+            assert(rc == ZC_BRIDGE_OK);
+            break;
+        }
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0);
+    assert(zc_bridge_channel_accepted_count(&ch) == 32u);
+    zc_bridge_channel_close(&ch);
+    printf("[PASS] Test 14: Real cross-process fork() + AF_UNIX SCM_RIGHTS attach + 32 HALT frames\n");
+#endif
+}
+
+/* =========================================================================
+ * Test 15: True 2-Phase Zero-Copy TX `memfd` Freeze (0 write() Syscall Copy)
+ * ========================================================================= */
+
+static void test_zero_copy_tx_memfd_freeze(void) {
+    ZcBridgeZcBuf zcb;
+    int32_t rc = zc_bridge_zc_alloc(&zcb, sizeof(g_large_payload));
+#if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+    assert(rc == ZC_BRIDGE_OK);
+    assert(zcb.rw_ptr != NULL);
+    assert(zcb.fd >= 0);
+    assert(!zcb.frozen);
+
+    /* Producer writes 64 KiB payload directly in-place via mmap RW (0 write() copy!) */
+    size_t i;
+    for (i = 0u; i < sizeof(g_large_payload); ++i) {
+        uint8_t v = (uint8_t)((i * 97u + 41u) & 0xFFu);
+        g_large_payload[i] = v;
+        zcb.rw_ptr[i] = v;
+    }
+
+    /* Phase 2: munmap RW view + F_SEAL_WRITE|SHRINK|GROW|SEAL + F_GET_SEALS verify */
+    int32_t frozen_fd = -1;
+    assert(zc_bridge_zc_seal_freeze(&zcb, &frozen_fd) == ZC_BRIDGE_OK);
+    assert(zcb.rw_ptr == NULL);
+    assert(zcb.fd == -1);
+    assert(zcb.frozen);
+    assert(frozen_fd >= 0);
+
+    /* Post-freeze write() and ftruncate() MUST fail with EPERM */
+    uint8_t poke = 0x5Au;
+    errno = 0;
+    assert(write((int)frozen_fd, &poke, 1u) == -1 && errno == EPERM);
+    errno = 0;
+    assert(ftruncate((int)frozen_fd, 64) == -1 && errno == EPERM);
+
+    /* Consumer maps PROT_READ zero-copy and verifies exact bytes */
+    const uint8_t *ro_ptr = NULL;
+    size_t mapped_len = 0u;
+    assert(zc_bridge_verify_sealed_fd(frozen_fd, sizeof(g_large_payload),
+                                      &ro_ptr, &mapped_len) == ZC_BRIDGE_OK);
+    assert(ro_ptr != NULL && mapped_len == sizeof(g_large_payload));
+    assert(memcmp(ro_ptr, g_large_payload, sizeof(g_large_payload)) == 0);
+    assert(zc_bridge_unmap_sealed_fd(ro_ptr, mapped_len) == ZC_BRIDGE_OK);
+    (void)close((int)frozen_fd);
+
+    /* Also verify abort path cleans up cleanly */
+    ZcBridgeZcBuf aborted;
+    assert(zc_bridge_zc_alloc(&aborted, 4096u) == ZC_BRIDGE_OK);
+    zc_bridge_zc_abort(&aborted);
+    assert(aborted.rw_ptr == NULL && aborted.fd == -1);
+
+    printf("[PASS] Test 15: True 2-phase zero-copy TX memfd freeze (64 KiB, 0 write() copy, EPERM)\n");
+#else
+    assert(rc == -ENOSYS);
+    printf("[PASS] Test 15: Zero-copy TX memfd freeze clean -ENOSYS degradation verified\n");
+#endif
+}
+
+/* =========================================================================
  * Test 7: Honest 4-Way Latency Benchmark (64-Byte Payload, Zero Float)
  * ========================================================================= */
 
@@ -1271,6 +1578,9 @@ int main(void) {
     test_fused_parity_and_too_large_retry();
     test_batched_spsc();
     test_duplex_rpc();
+    test_halt_aead_bridge_auth();
+    test_cross_process_ipc_attach();
+    test_zero_copy_tx_memfd_freeze();
     run_4way_benchmark();
     printf("\nALL BRIDGE SHM RUNTIME TESTS PASSED (sink=%llu)\n",
            (unsigned long long)g_bench_sink);

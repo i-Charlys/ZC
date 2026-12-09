@@ -1202,8 +1202,9 @@ def build_project(
     aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
     dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
     phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
+    ram_budget_rep = None
     if extract_program_ram_budgets(prog):
-        analyze_program_mem_budget(
+        ram_budget_rep = analyze_program_mem_budget(
             prog,
             tc,
             sc,
@@ -1233,6 +1234,7 @@ def build_project(
         contract_report=contract_rep,
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
+        ram_budget_rep=ram_budget_rep,
     )
 
     # Emit header in library mode (only rewrite if changed)
@@ -1909,8 +1911,9 @@ def _run_single_discovered_test(
         aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
         dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
         phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
+        ram_budget_rep_t = None
         if extract_program_ram_budgets(prog):
-            analyze_program_mem_budget(
+            ram_budget_rep_t = analyze_program_mem_budget(
                 prog,
                 tc,
                 sc,
@@ -1933,6 +1936,7 @@ def _run_single_discovered_test(
             contract_report=contract_rep,
             dbsp_report=dbsp_rep,
             phase_report=phase_rep,
+            ram_budget_rep=ram_budget_rep_t,
         )
 
         manifest_c_sources: List[str] = []

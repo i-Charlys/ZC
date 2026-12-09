@@ -36,6 +36,8 @@
 #  define _DEFAULT_SOURCE
 #endif
 
+#include "zcvid_crypto.h"
+
 #include <errno.h>
 #include <limits.h>
 #include <stdalign.h>
@@ -77,6 +79,7 @@
 #else
 #  include <fcntl.h>
 #  include <sys/mman.h>
+#  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
 #  include <unistd.h>
@@ -305,7 +308,8 @@ static inline void zc_bridge_cpu_relax(void) {
 #define ZC_BRIDGE_FLAG_NONE          0u
 #define ZC_BRIDGE_FLAG_SEALED_FD     1u /* (1u << 0): payload backed by sealed memfd */
 #define ZC_BRIDGE_FLAG_FNV1A_TAG     2u /* (1u << 1): payload_tag holds 64-bit FNV-1a */
-#define ZC_BRIDGE_FLAG_POLYMAC_TAG   4u /* (1u << 2): payload_tag holds keyed Dual-RNS PolyMAC */
+#define ZC_BRIDGE_FLAG_POLYMAC_TAG   4u /* (1u << 2): LEGACY internal Dual-RNS PolyMAC fingerprint */
+#define ZC_BRIDGE_FLAG_HALT_AEAD     8u /* (1u << 3): ZC-HALT Tower-Field + ChaCha20 OTP AEAD tag */
 
 #define ZC_BRIDGE_FNV1A_OFFSET       0xCBF29CE484222325ULL
 #define ZC_BRIDGE_FNV1A_PRIME        0x00000100000001B3ULL
@@ -350,6 +354,11 @@ typedef enum ZcBridgeBackendKind {
     ZC_BRIDGE_BACKEND_POSIX_ANON_MMAP = 2,
     ZC_BRIDGE_BACKEND_WIN32_FILEMAP   = 3
 } ZcBridgeBackendKind;
+
+typedef enum ZcBridgeRole {
+    ZC_BRIDGE_ROLE_PRODUCER = 1,
+    ZC_BRIDGE_ROLE_CONSUMER = 2
+} ZcBridgeRole;
 
 /* Exact 32-byte wire frame header shared by C, Rust (#[repr(C)]), and ZC. */
 typedef struct ZcBridgeMsgHdr {
@@ -688,6 +697,13 @@ static inline uint64_t zc_bridge_compute_polymac_prepared(
     return (((uint64_t)h1) << 31) | ((uint64_t)h2);
 }
 
+/*
+ * LEGACY / INTERNAL ALGEBRAIC FINGERPRINT ONLY:
+ * Dual-RNS PolyMAC without per-frame OTP masking is kept strictly for backward
+ * compatibility with existing vector tests (0x281777f12acfe74e). For adversarial
+ * untrusted IPC, ALWAYS use ZC-HALT (`zc_bridge_channel_set_halt_key` /
+ * `ZC_BRIDGE_FLAG_HALT_AEAD`) which adds a fresh per-frame ChaCha20 OTP mask.
+ */
 static inline uint64_t zc_bridge_compute_polymac(
     const ZcBridgeMsgHdr *hdr,
     const uint8_t *payload,
@@ -701,6 +717,87 @@ static inline uint64_t zc_bridge_compute_polymac(
     }
     zc_bridge_polymac_prepare_key(raw_key1, raw_key2, &pmk);
     return zc_bridge_compute_polymac_prepared(hdr, payload, payload_len, &pmk);
+}
+
+/* Canonical 27-element U_8 Sperner, 3-sunflower-free 8-bit capability codebook
+ * (matches csrc/zcvid_quorum_spectral.h ZC_CODEBOOK_U8_MASKS). */
+static inline bool zc_bridge_u8_cap_valid(uint8_t cap_domain) {
+    static const uint8_t u8_masks[27] = {
+         31u,  47u,  55u,  59u,  61u,  62u,  77u,  78u,  83u,
+         85u,  90u,  99u, 102u, 105u, 116u, 120u, 135u, 139u,
+        150u, 153u, 156u, 165u, 170u, 172u, 177u, 178u, 192u
+    };
+    uint8_t hit = 0u;
+    uint32_t i;
+    for (i = 0u; i < 27u; ++i) {
+        uint8_t eq = (uint8_t)(u8_masks[i] ^ cap_domain);
+        uint32_t z = (((uint32_t)eq - 1u) >> 31u) & 1u;
+        hit = (uint8_t)(hit | (uint8_t)z);
+    }
+    return hit != 0u;
+}
+
+static inline void zc_bridge_make_halt_nonce(
+    uint8_t u8_cap_domain,
+    uint16_t schema_version,
+    uint64_t seq,
+    uint8_t out_nonce12[12]
+) {
+    out_nonce12[0] = (uint8_t)'Z';
+    out_nonce12[1] = (uint8_t)'C';
+    out_nonce12[2] = (uint8_t)'B';
+    out_nonce12[3] = (uint8_t)'H';
+    out_nonce12[4] = u8_cap_domain;
+    out_nonce12[5] = (uint8_t)(schema_version & 0xFFu);
+    out_nonce12[6] = (uint8_t)((schema_version >> 8u) & 0xFFu);
+    out_nonce12[7] = 0u;
+    zc_crypto_store_le32(out_nonce12 + 8u, (uint32_t)(seq >> 32u));
+}
+
+/* Compute full 128-bit ZC-HALT cryptographic MAC tag (Tower-Field F_{2^128} +
+ * fresh per-frame ChaCha20 OTP S_{seq} bound to U_8 Sperner capability domain). */
+static inline int32_t zc_bridge_compute_halt_tag128(
+    const ZcBridgeMsgHdr *hdr,
+    const uint8_t *payload,
+    uint32_t payload_len,
+    const uint8_t key32[32],
+    uint8_t u8_cap_domain,
+    uint8_t out_tag16[16]
+) {
+    uint8_t prefix[24];
+    uint8_t nonce12[12];
+    if (hdr == NULL || key32 == NULL || out_tag16 == NULL || !zc_bridge_u8_cap_valid(u8_cap_domain)) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (payload_len > 0u && payload == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    zc_bridge_encode_hdr_prefix(hdr, payload_len, prefix);
+    zc_bridge_make_halt_nonce(u8_cap_domain, hdr->schema_version, hdr->seq, nonce12);
+    if (zc_halt_mac(key32, nonce12, (uint32_t)(hdr->seq & 0xFFFFFFFFULL),
+                    prefix, sizeof(prefix), payload, (size_t)payload_len,
+                    out_tag16) != ZC_CRYPTO_OK) {
+        return ZC_BRIDGE_ERR_AUTH;
+    }
+    return ZC_BRIDGE_OK;
+}
+
+static inline uint64_t zc_bridge_compute_halt_tag64(
+    const ZcBridgeMsgHdr *hdr,
+    const uint8_t *payload,
+    uint32_t payload_len,
+    const uint8_t key32[32],
+    uint8_t u8_cap_domain
+) {
+    uint8_t tag16[16];
+    uint64_t tag64;
+    if (zc_bridge_compute_halt_tag128(hdr, payload, payload_len, key32, u8_cap_domain, tag16) !=
+        ZC_BRIDGE_OK) {
+        return 0u;
+    }
+    tag64 = zc_crypto_load_le64(tag16);
+    zc_crypto_secure_zero(tag16, sizeof(tag16));
+    return tag64;
 }
 
 static inline int32_t zc_bridge_hdr_validate_auth(
@@ -1008,7 +1105,10 @@ typedef struct ZcBridgeChannel {
 
     /* Authentication & Anti-Replay state (zero-initialized by zc_bridge_channel_open) */
     bool auth_enabled;
+    bool halt_aead_enabled;
     bool anti_replay_enabled;
+    uint8_t halt_u8_cap;
+    uint8_t halt_key[32];
     uint64_t auth_key1;
     uint64_t auth_key2;
     uint64_t last_accepted_seq;
@@ -1328,10 +1428,34 @@ static inline int32_t zc_bridge_channel_set_auth_key(
     if (ch == NULL) {
         return ZC_BRIDGE_ERR_ARG;
     }
+    zc_crypto_secure_zero(ch->halt_key, sizeof(ch->halt_key));
+    ch->halt_aead_enabled = false;
+    ch->halt_u8_cap = 0u;
     ch->auth_key1 = key1;
     ch->auth_key2 = key2;
     zc_bridge_polymac_prepare_key(key1, key2, &ch->auth_pmk);
     ch->auth_enabled = true;
+    return ZC_BRIDGE_OK;
+}
+
+/* Enable real ZC-HALT cryptographic authentication (Tower-Field F_{2^128} +
+ * per-frame ChaCha20 OTP S_{seq} + U_8 Sperner capability domain + mandatory anti-replay). */
+static inline int32_t zc_bridge_channel_set_halt_key(
+    ZcBridgeChannel *ch,
+    const uint8_t key32[32],
+    uint8_t u8_cap_domain
+) {
+    if (ch == NULL || key32 == NULL || !zc_bridge_u8_cap_valid(u8_cap_domain)) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    ch->auth_enabled = false;
+    ch->auth_key1 = 0u;
+    ch->auth_key2 = 0u;
+    zc_crypto_secure_zero(&ch->auth_pmk, sizeof(ch->auth_pmk));
+    memcpy(ch->halt_key, key32, 32u);
+    ch->halt_u8_cap = u8_cap_domain;
+    ch->halt_aead_enabled = true;
+    ch->anti_replay_enabled = true;
     return ZC_BRIDGE_OK;
 }
 
@@ -1370,6 +1494,9 @@ static inline int32_t zc_bridge_send_with_seq(
     if ((flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u && !ch->auth_enabled) {
         return ZC_BRIDGE_ERR_AUTH;
     }
+    if ((flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u && !ch->halt_aead_enabled) {
+        return ZC_BRIDGE_ERR_AUTH;
+    }
 
     uint64_t head = ch->local_prod_head;
     if ((head - ch->cached_cons_tail) >= (uint64_t)ch->slot_count) {
@@ -1385,7 +1512,11 @@ static inline int32_t zc_bridge_send_with_seq(
         ch->prod_rw + (size_t)ch->data_offset + (size_t)slot_idx * (size_t)ch->slot_stride;
 
     uint16_t eff_flags = flags;
-    if (ch->auth_enabled) {
+    if (ch->halt_aead_enabled) {
+        eff_flags = (uint16_t)((eff_flags & (uint16_t)(~(ZC_BRIDGE_FLAG_FNV1A_TAG |
+                                                         ZC_BRIDGE_FLAG_POLYMAC_TAG))) |
+                               ZC_BRIDGE_FLAG_HALT_AEAD);
+    } else if (ch->auth_enabled) {
         eff_flags = (uint16_t)((eff_flags & (uint16_t)(~ZC_BRIDGE_FLAG_FNV1A_TAG)) |
                                ZC_BRIDGE_FLAG_POLYMAC_TAG);
     } else if (ch->mode == (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED) {
@@ -1399,7 +1530,10 @@ static inline int32_t zc_bridge_send_with_seq(
     hdr.msg_type = msg_type;
     hdr.payload_len = payload_len;
     hdr.seq = seq;
-    if ((eff_flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u) {
+    if ((eff_flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u) {
+        hdr.payload_tag = zc_bridge_compute_halt_tag64(
+            &hdr, payload, payload_len, ch->halt_key, ch->halt_u8_cap);
+    } else if ((eff_flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u) {
         hdr.payload_tag = zc_bridge_compute_polymac_prepared(
             &hdr, payload, payload_len, &ch->auth_pmk);
     } else if ((eff_flags & ZC_BRIDGE_FLAG_FNV1A_TAG) != 0u) {
@@ -1614,7 +1748,19 @@ static inline int32_t zc_bridge_recv_untrusted(
         zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
         return ZC_BRIDGE_ERR_REPLAY;
     }
-    if (ch->auth_enabled) {
+    if (ch->halt_aead_enabled) {
+        if ((priv_hdr.flags & ZC_BRIDGE_FLAG_HALT_AEAD) == 0u) {
+            ch->local_cons_tail = tail + 1u;
+            cctrl->rejected_frames += 1u;
+            zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
+            return ZC_BRIDGE_ERR_AUTH;
+        }
+    } else if ((priv_hdr.flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u) {
+        ch->local_cons_tail = tail + 1u;
+        cctrl->rejected_frames += 1u;
+        zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
+        return ZC_BRIDGE_ERR_AUTH;
+    } else if (ch->auth_enabled) {
         if ((priv_hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) == 0u) {
             ch->local_cons_tail = tail + 1u;
             cctrl->rejected_frames += 1u;
@@ -1636,7 +1782,23 @@ static inline int32_t zc_bridge_recv_untrusted(
     uint8_t prefix[24];
     zc_bridge_encode_hdr_prefix(&priv_hdr, safe_len, prefix);
 
-    if (ch->auth_enabled) {
+    if (ch->halt_aead_enabled) {
+        if (safe_len > 0u) {
+            zc_bridge_read_once_bytes(private_buf, slot_ptr + sizeof(ZcBridgeMsgHdr),
+                                      (size_t)safe_len);
+        }
+        uint64_t expected_halt = zc_bridge_compute_halt_tag64(
+            &priv_hdr, private_buf, safe_len, ch->halt_key, ch->halt_u8_cap);
+        if (!zc_bridge_ct_eq_u64(expected_halt, priv_hdr.payload_tag)) {
+            if (safe_len > 0u) {
+                zc_crypto_secure_zero(private_buf, (size_t)safe_len);
+            }
+            ch->local_cons_tail = tail + 1u;
+            cctrl->rejected_frames += 1u;
+            zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
+            return ZC_BRIDGE_ERR_AUTH;
+        }
+    } else if (ch->auth_enabled) {
         uint32_t h1 = ch->auth_pmk.nonce1;
         uint32_t h2 = ch->auth_pmk.nonce2;
         zc_bridge_polymac_update_prepared(prefix, sizeof(prefix), &ch->auth_pmk, &h1, &h2);
@@ -1738,6 +1900,9 @@ static inline int32_t zc_bridge_send_batch(
         if ((items[i].flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u && !ch->auth_enabled) {
             return ZC_BRIDGE_ERR_AUTH;
         }
+        if ((items[i].flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u && !ch->halt_aead_enabled) {
+            return ZC_BRIDGE_ERR_AUTH;
+        }
     }
 
     for (i = 0u; i < to_send; ++i) {
@@ -1746,7 +1911,11 @@ static inline int32_t zc_bridge_send_batch(
             ch->prod_rw + (size_t)ch->data_offset + (size_t)slot_idx * (size_t)ch->slot_stride;
 
         uint16_t eff_flags = items[i].flags;
-        if (ch->auth_enabled) {
+        if (ch->halt_aead_enabled) {
+            eff_flags = (uint16_t)((eff_flags & (uint16_t)(~(ZC_BRIDGE_FLAG_FNV1A_TAG |
+                                                             ZC_BRIDGE_FLAG_POLYMAC_TAG))) |
+                                   ZC_BRIDGE_FLAG_HALT_AEAD);
+        } else if (ch->auth_enabled) {
             eff_flags = (uint16_t)((eff_flags & (uint16_t)(~ZC_BRIDGE_FLAG_FNV1A_TAG)) |
                                    ZC_BRIDGE_FLAG_POLYMAC_TAG);
         } else if (ch->mode == (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED) {
@@ -1760,7 +1929,10 @@ static inline int32_t zc_bridge_send_batch(
         hdr.msg_type = items[i].msg_type;
         hdr.payload_len = items[i].payload_len;
         hdr.seq = ch->next_seq + (uint64_t)i;
-        if ((eff_flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u) {
+        if ((eff_flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u) {
+            hdr.payload_tag = zc_bridge_compute_halt_tag64(
+                &hdr, items[i].payload, items[i].payload_len, ch->halt_key, ch->halt_u8_cap);
+        } else if ((eff_flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u) {
             hdr.payload_tag = zc_bridge_compute_polymac_prepared(
                 &hdr, items[i].payload, items[i].payload_len, &ch->auth_pmk);
         } else if ((eff_flags & ZC_BRIDGE_FLAG_FNV1A_TAG) != 0u) {
@@ -1903,6 +2075,22 @@ static inline int32_t zc_bridge_duplex_set_auth_key(
         key1 ^ ZC_BRIDGE_DUPLEX_R2C_DOMAIN1,
         key2 ^ ZC_BRIDGE_DUPLEX_R2C_DOMAIN2
     );
+}
+
+static inline int32_t zc_bridge_duplex_set_halt_key(
+    ZcBridgeDuplex *dup,
+    const uint8_t key32[32],
+    uint8_t u8_cap_c2r,
+    uint8_t u8_cap_r2c
+) {
+    if (dup == NULL || key32 == NULL || u8_cap_c2r == u8_cap_r2c) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    int32_t rc = zc_bridge_channel_set_halt_key(&dup->c2r, key32, u8_cap_c2r);
+    if (rc != ZC_BRIDGE_OK) {
+        return rc;
+    }
+    return zc_bridge_channel_set_halt_key(&dup->r2c, key32, u8_cap_r2c);
 }
 
 static inline void zc_bridge_duplex_close(ZcBridgeDuplex *dup) {
@@ -2155,6 +2343,634 @@ static inline int32_t zc_bridge_unmap_sealed_fd(
 }
 
 /* =========================================================================
+ * 6b. True Zero-Copy TX `memfd` Freeze (2-Phase In-Place Write -> Seal, 0 write())
+ * ========================================================================= */
+
+typedef struct ZcBridgeZcBuf {
+    uint8_t *rw_ptr;     /* Direct mmap(PROT_READ|PROT_WRITE) producer view */
+    size_t len;          /* Exact payload byte length */
+    size_t mapped_len;   /* Active mmap length (0 once unmapped) */
+    int32_t fd;          /* Live memfd while writable, -1 once frozen/aborted */
+    bool frozen;         /* True after munmap + 4-seal verification */
+} ZcBridgeZcBuf;
+
+static inline int32_t zc_bridge_zc_alloc(ZcBridgeZcBuf *buf, size_t len) {
+    if (buf == NULL) {
+        return -EINVAL;
+    }
+    memset(buf, 0, sizeof(*buf));
+    buf->fd = -1;
+
+#if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+    {
+        long raw_fd = syscall(SYS_memfd_create,
+                              "zc_bridge_zc",
+                              (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+        if (raw_fd < 0) {
+            int err = errno;
+            return (err > 0) ? -err : -ENOSYS;
+        }
+        int fd = (int)raw_fd;
+        if (ftruncate(fd, (off_t)len) != 0) {
+            int err = errno;
+            (void)close(fd);
+            return (err > 0) ? -err : -EIO;
+        }
+        if (len > 0u) {
+            void *rw = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (rw == MAP_FAILED) {
+                int err = errno;
+                (void)close(fd);
+                return (err > 0) ? -err : -ENOMEM;
+            }
+            buf->rw_ptr = (uint8_t *)rw;
+            buf->mapped_len = len;
+        }
+        buf->len = len;
+        buf->fd = (int32_t)fd;
+        buf->frozen = false;
+        return ZC_BRIDGE_OK;
+    }
+#else
+    (void)len;
+    return -ENOSYS;
+#endif
+}
+
+static inline void zc_bridge_zc_abort(ZcBridgeZcBuf *buf) {
+    if (buf == NULL) {
+        return;
+    }
+#if !defined(_WIN32)
+    if (buf->rw_ptr != NULL && buf->mapped_len > 0u) {
+        (void)munmap((void *)buf->rw_ptr, buf->mapped_len);
+    }
+    if (buf->fd >= 0) {
+        (void)close((int)buf->fd);
+    }
+#endif
+    memset(buf, 0, sizeof(*buf));
+    buf->fd = -1;
+}
+
+/*
+ * Phase 2 of True Zero-Copy TX:
+ *   1. Unmaps the producer's writable view (required before F_SEAL_WRITE).
+ *   2. Seals the memfd with F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL.
+ *   3. Verifies via F_GET_SEALS that all 4 seals are kernel-enforced.
+ *   4. Transfers the immutable fd to `*out_fd` with ZERO `write()` syscall copy!
+ */
+static inline int32_t zc_bridge_zc_seal_freeze(ZcBridgeZcBuf *buf, int32_t *out_fd) {
+    if (out_fd == NULL) {
+        return -EINVAL;
+    }
+    *out_fd = -1;
+    if (buf == NULL || buf->frozen || buf->fd < 0) {
+        return -EINVAL;
+    }
+
+#if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
+    {
+        int fd = (int)buf->fd;
+        if (buf->rw_ptr != NULL && buf->mapped_len > 0u) {
+            if (munmap((void *)buf->rw_ptr, buf->mapped_len) != 0) {
+                int err = errno;
+                return (err > 0) ? -err : -EIO;
+            }
+            buf->rw_ptr = NULL;
+            buf->mapped_len = 0u;
+        }
+
+        const int req_seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        if (fcntl(fd, F_ADD_SEALS, req_seals) != 0) {
+            int err = errno;
+            (void)close(fd);
+            buf->fd = -1;
+            return (err > 0) ? -err : -EPERM;
+        }
+        int got = fcntl(fd, F_GET_SEALS);
+        if (got < 0 || (got & req_seals) != req_seals) {
+            (void)close(fd);
+            buf->fd = -1;
+            return -EPERM;
+        }
+
+        buf->fd = -1;
+        buf->frozen = true;
+        *out_fd = (int32_t)fd;
+        return ZC_BRIDGE_OK;
+    }
+#else
+    return -ENOSYS;
+#endif
+}
+
+/* =========================================================================
+ * 6c. Real Cross-Process IPC Attach (POSIX AF_UNIX SCM_RIGHTS & Win32 Named SHM)
+ * ========================================================================= */
+
+static inline int32_t zc_bridge_ipc_send_fds(
+    int sock_fd,
+    int32_t prod_fd,
+    int32_t cons_fd
+) {
+#if defined(_WIN32)
+    (void)sock_fd;
+    (void)prod_fd;
+    (void)cons_fd;
+    return -ENOSYS;
+#else
+    if (sock_fd < 0 || prod_fd < 0 || cons_fd < 0) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    uint8_t marker = (uint8_t)'Z';
+    struct iovec iov;
+    iov.iov_base = &marker;
+    iov.iov_len = 1u;
+
+    union {
+        uint8_t buf[64];
+        struct cmsghdr align;
+    } ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    if (CMSG_SPACE(sizeof(int) * 2u) > sizeof(ctrl.buf)) {
+        return ZC_BRIDGE_ERR_SYS;
+    }
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1u;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * 2u);
+
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (cmsg == NULL) {
+        return ZC_BRIDGE_ERR_SYS;
+    }
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = (socklen_t)CMSG_LEN(sizeof(int) * 2u);
+
+    int fds[2];
+    fds[0] = (int)prod_fd;
+    fds[1] = (int)cons_fd;
+    memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
+
+    for (;;) {
+        ssize_t n = sendmsg(sock_fd, &msg, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return ZC_BRIDGE_ERR_SYS;
+        }
+        return (n == 1) ? ZC_BRIDGE_OK : ZC_BRIDGE_ERR_SYS;
+    }
+#endif
+}
+
+static inline int32_t zc_bridge_ipc_recv_fds(
+    int sock_fd,
+    int32_t *out_prod_fd,
+    int32_t *out_cons_fd
+) {
+    if (out_prod_fd == NULL || out_cons_fd == NULL) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    *out_prod_fd = -1;
+    *out_cons_fd = -1;
+#if defined(_WIN32)
+    (void)sock_fd;
+    return -ENOSYS;
+#else
+    if (sock_fd < 0) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    uint8_t marker = 0u;
+    struct iovec iov;
+    iov.iov_base = &marker;
+    iov.iov_len = 1u;
+
+    union {
+        uint8_t buf[64];
+        struct cmsghdr align;
+    } ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    if (CMSG_SPACE(sizeof(int) * 2u) > sizeof(ctrl.buf)) {
+        return ZC_BRIDGE_ERR_SYS;
+    }
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1u;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * 2u);
+
+    int recv_flags = 0;
+#  if defined(MSG_CMSG_CLOEXEC)
+    recv_flags = MSG_CMSG_CLOEXEC;
+#  endif
+
+    ssize_t n;
+    for (;;) {
+        n = recvmsg(sock_fd, &msg, recv_flags);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    if (n <= 0) {
+        return ZC_BRIDGE_ERR_SYS;
+    }
+
+    struct cmsghdr *cmsg;
+    for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+            cmsg->cmsg_len >= (socklen_t)CMSG_LEN(sizeof(int) * 2u)) {
+            int fds[2] = { -1, -1 };
+            memcpy(fds, CMSG_DATA(cmsg), sizeof(fds));
+            if (fds[0] < 0 || fds[1] < 0) {
+                if (fds[0] >= 0) { (void)close(fds[0]); }
+                if (fds[1] >= 0) { (void)close(fds[1]); }
+                return ZC_BRIDGE_ERR_SYS;
+            }
+#  if !defined(MSG_CMSG_CLOEXEC)
+            (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#  endif
+            *out_prod_fd = (int32_t)fds[0];
+            *out_cons_fd = (int32_t)fds[1];
+            return ZC_BRIDGE_OK;
+        }
+    }
+    return ZC_BRIDGE_ERR_SYS;
+#endif
+}
+
+/*
+ * Cross-Process Role-Isolated FD Attach (POSIX):
+ *   - ZC_BRIDGE_ROLE_CONSUMER maps ONLY `prod_ro` (PROT_READ) + `cons_rw` (PROT_READ|PROT_WRITE).
+ *     `prod_rw` is strictly NULL — hardware MMU denies consumer writes to producer pages!
+ *   - ZC_BRIDGE_ROLE_PRODUCER maps ONLY `prod_rw` (PROT_READ|PROT_WRITE) + `cons_ro` (PROT_READ).
+ *     `cons_rw` is strictly NULL — hardware MMU denies producer writes to consumer pages!
+ * On ZC_BRIDGE_OK, `ch` takes ownership of `prod_fd` and `cons_fd` (closed by zc_bridge_channel_close).
+ */
+static inline int32_t zc_bridge_channel_attach_fds(
+    ZcBridgeChannel *ch,
+    int32_t prod_fd,
+    int32_t cons_fd,
+    ZcBridgeRole role,
+    uint16_t expected_schema
+) {
+#if defined(_WIN32)
+    (void)ch;
+    (void)prod_fd;
+    (void)cons_fd;
+    (void)role;
+    (void)expected_schema;
+    return -ENOSYS;
+#else
+    if (ch == NULL || prod_fd < 0 || cons_fd < 0) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (role != ZC_BRIDGE_ROLE_PRODUCER && role != ZC_BRIDGE_ROLE_CONSUMER) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+
+    struct stat st_p;
+    struct stat st_c;
+    if (fstat((int)prod_fd, &st_p) != 0 || fstat((int)cons_fd, &st_c) != 0) {
+        return ZC_BRIDGE_ERR_SYS;
+    }
+    if (st_p.st_size <= 0 || st_c.st_size <= 0) {
+        return ZC_BRIDGE_ERR_LEN;
+    }
+
+    size_t prod_bytes = (size_t)st_p.st_size;
+    size_t cons_bytes = (size_t)st_c.st_size;
+    size_t pg = zc_bridge_page_size();
+    if (prod_bytes < (size_t)ZC_BRIDGE_DATA_OFFSET ||
+        cons_bytes < sizeof(ZcBridgeConsCtrl) ||
+        (prod_bytes % pg) != 0u || (cons_bytes % pg) != 0u) {
+        return ZC_BRIDGE_ERR_LEN;
+    }
+
+    uint8_t *prod_rw = NULL;
+    const uint8_t *prod_ro = NULL;
+    uint8_t *cons_rw = NULL;
+    const uint8_t *cons_ro = NULL;
+
+    if (role == ZC_BRIDGE_ROLE_CONSUMER) {
+        void *pro = mmap(NULL, prod_bytes, PROT_READ, MAP_SHARED, (int)prod_fd, 0);
+        if (pro == MAP_FAILED) {
+            return ZC_BRIDGE_ERR_SYS;
+        }
+        void *crw = mmap(NULL, cons_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, (int)cons_fd, 0);
+        if (crw == MAP_FAILED) {
+            (void)munmap(pro, prod_bytes);
+            return ZC_BRIDGE_ERR_SYS;
+        }
+        prod_ro = (const uint8_t *)pro;
+        cons_rw = (uint8_t *)crw;
+        cons_ro = (const uint8_t *)crw;
+    } else {
+        void *prw = mmap(NULL, prod_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, (int)prod_fd, 0);
+        if (prw == MAP_FAILED) {
+            return ZC_BRIDGE_ERR_SYS;
+        }
+        void *cro = mmap(NULL, cons_bytes, PROT_READ, MAP_SHARED, (int)cons_fd, 0);
+        if (cro == MAP_FAILED) {
+            (void)munmap(prw, prod_bytes);
+            return ZC_BRIDGE_ERR_SYS;
+        }
+        prod_rw = (uint8_t *)prw;
+        prod_ro = (const uint8_t *)prw;
+        cons_ro = (const uint8_t *)cro;
+    }
+
+    ZcBridgeProdCtrl pctrl;
+    memcpy(&pctrl, prod_ro, sizeof(pctrl));
+    if (pctrl.magic != ZC_BRIDGE_CTRL_MAGIC ||
+        (pctrl.mode != (uint32_t)ZC_BRIDGE_MODE_SHM_TRUSTED &&
+         pctrl.mode != (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED) ||
+        !zc_bridge_is_pow2_u32(pctrl.slot_count) ||
+        pctrl.max_payload == 0u || pctrl.max_payload > ZC_BRIDGE_MAX_PAYLOAD_LIMIT ||
+        pctrl.data_offset < (uint32_t)sizeof(ZcBridgeProdCtrl) ||
+        pctrl.slot_stride < (uint32_t)(sizeof(ZcBridgeMsgHdr) + (size_t)pctrl.max_payload) ||
+        (size_t)pctrl.slot_count > (prod_bytes - (size_t)pctrl.data_offset) / (size_t)pctrl.slot_stride ||
+        (expected_schema != 0u && pctrl.version != (uint32_t)expected_schema)) {
+        if (prod_rw != NULL) { (void)munmap((void *)prod_rw, prod_bytes); }
+        else if (prod_ro != NULL) { (void)munmap((void *)(uintptr_t)prod_ro, prod_bytes); }
+        if (cons_rw != NULL) { (void)munmap((void *)cons_rw, cons_bytes); }
+        else if (cons_ro != NULL) { (void)munmap((void *)(uintptr_t)cons_ro, cons_bytes); }
+        return ZC_BRIDGE_ERR_MAGIC;
+    }
+
+    memset(ch, 0, sizeof(*ch));
+    ch->prod_rw = prod_rw;
+    ch->prod_ro = prod_ro;
+    ch->cons_rw = cons_rw;
+    ch->cons_ro = cons_ro;
+    ch->prod_bytes = prod_bytes;
+    ch->cons_bytes = cons_bytes;
+    ch->page_size = pg;
+    ch->prod_fd = prod_fd;
+    ch->cons_fd = cons_fd;
+    ch->mode = pctrl.mode;
+    ch->backend = (uint32_t)ZC_BRIDGE_BACKEND_LINUX_MEMFD;
+    ch->slot_count = pctrl.slot_count;
+    ch->slot_mask = pctrl.slot_count - 1u;
+    ch->slot_stride = pctrl.slot_stride;
+    ch->max_payload = pctrl.max_payload;
+    ch->data_offset = pctrl.data_offset;
+    ch->expected_schema = (uint16_t)pctrl.version;
+    ch->mmu_split_active = true;
+    ch->anti_replay_enabled = (pctrl.mode == (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED);
+    ch->next_seq = 1u;
+    zc_bridge_fence_acq();
+    return ZC_BRIDGE_OK;
+#endif
+}
+
+/* Win32 Cross-Process Named FileMapping Create & Role-Isolated Attach */
+static inline bool zc_bridge_format_shm_name(
+    const char *base_name,
+    const char *suffix,
+    char out_buf[256]
+) {
+    if (base_name == NULL || suffix == NULL) {
+        return false;
+    }
+    size_t blen = strlen(base_name);
+    size_t slen = strlen(suffix);
+    if (blen == 0u || blen + slen + 1u > 256u) {
+        return false;
+    }
+    memcpy(out_buf, base_name, blen);
+    memcpy(out_buf + blen, suffix, slen);
+    out_buf[blen + slen] = '\0';
+    return true;
+}
+
+static inline int32_t zc_bridge_channel_create_named(
+    ZcBridgeChannel *ch,
+    const char *base_name,
+    ZcBridgeMode mode,
+    uint32_t slot_count,
+    uint32_t max_payload,
+    uint16_t schema_version
+) {
+#if !defined(_WIN32)
+    (void)ch;
+    (void)base_name;
+    (void)mode;
+    (void)slot_count;
+    (void)max_payload;
+    (void)schema_version;
+    return -ENOSYS;
+#else
+    char prod_name[256];
+    char cons_name[256];
+    if (ch == NULL || !zc_bridge_format_shm_name(base_name, "_prod", prod_name) ||
+        !zc_bridge_format_shm_name(base_name, "_cons", cons_name)) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (mode != ZC_BRIDGE_MODE_SHM_TRUSTED && mode != ZC_BRIDGE_MODE_SHM_UNTRUSTED) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if (!zc_bridge_is_pow2_u32(slot_count) || max_payload == 0u ||
+        max_payload > ZC_BRIDGE_MAX_PAYLOAD_LIMIT) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+
+    memset(ch, 0, sizeof(*ch));
+    ch->prod_fd = -1;
+    ch->cons_fd = -1;
+
+    size_t pg = zc_bridge_page_size();
+    size_t raw_slot = sizeof(ZcBridgeMsgHdr) + (size_t)max_payload;
+    size_t slot_stride = 0u;
+    if (!zc_bridge_align_up(raw_slot, 8u, &slot_stride) || slot_stride > (size_t)UINT32_MAX) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    if ((size_t)slot_count > (SIZE_MAX - (size_t)ZC_BRIDGE_DATA_OFFSET) / slot_stride) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+    size_t prod_raw = (size_t)ZC_BRIDGE_DATA_OFFSET + (size_t)slot_count * slot_stride;
+    size_t prod_bytes = 0u;
+    size_t cons_bytes = 0u;
+    if (!zc_bridge_align_up(prod_raw, pg, &prod_bytes) ||
+        !zc_bridge_align_up(sizeof(ZcBridgeConsCtrl), pg, &cons_bytes)) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+
+    DWORD p_hi = (DWORD)(((uint64_t)prod_bytes) >> 32);
+    DWORD p_lo = (DWORD)(((uint64_t)prod_bytes) & 0xFFFFFFFFULL);
+    DWORD c_hi = (DWORD)(((uint64_t)cons_bytes) >> 32);
+    DWORD c_lo = (DWORD)(((uint64_t)cons_bytes) & 0xFFFFFFFFULL);
+
+    HANDLE hp = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                   p_hi, p_lo, prod_name);
+    HANDLE hc = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                   c_hi, c_lo, cons_name);
+    if (hp == NULL || hc == NULL) {
+        if (hp != NULL) { (void)CloseHandle(hp); }
+        if (hc != NULL) { (void)CloseHandle(hc); }
+        return ZC_BRIDGE_ERR_SYS;
+    }
+
+    ch->win_prod_map = (void *)hp;
+    ch->win_cons_map = (void *)hc;
+    ch->prod_rw = (uint8_t *)MapViewOfFile(hp, FILE_MAP_ALL_ACCESS, 0u, 0u, prod_bytes);
+    ch->prod_ro = (const uint8_t *)MapViewOfFile(hp, FILE_MAP_READ, 0u, 0u, prod_bytes);
+    ch->cons_rw = (uint8_t *)MapViewOfFile(hc, FILE_MAP_ALL_ACCESS, 0u, 0u, cons_bytes);
+    ch->cons_ro = (const uint8_t *)MapViewOfFile(hc, FILE_MAP_READ, 0u, 0u, cons_bytes);
+    if (ch->prod_rw == NULL || ch->prod_ro == NULL ||
+        ch->cons_rw == NULL || ch->cons_ro == NULL) {
+        zc_bridge_channel_close(ch);
+        return ZC_BRIDGE_ERR_SYS;
+    }
+
+    ch->prod_bytes = prod_bytes;
+    ch->cons_bytes = cons_bytes;
+    ch->page_size = pg;
+    ch->mode = (uint32_t)mode;
+    ch->backend = (uint32_t)ZC_BRIDGE_BACKEND_WIN32_FILEMAP;
+    ch->slot_count = slot_count;
+    ch->slot_mask = slot_count - 1u;
+    ch->slot_stride = (uint32_t)slot_stride;
+    ch->max_payload = max_payload;
+    ch->data_offset = (uint32_t)ZC_BRIDGE_DATA_OFFSET;
+    ch->expected_schema =
+        (schema_version == 0u) ? (uint16_t)ZC_BRIDGE_SCHEMA_V1 : schema_version;
+    ch->mmu_split_active = true;
+    ch->anti_replay_enabled = (mode == ZC_BRIDGE_MODE_SHM_UNTRUSTED);
+    ch->next_seq = 1u;
+
+    {
+        ZcBridgeProdCtrl *pctrl = (ZcBridgeProdCtrl *)(void *)ch->prod_rw;
+        ZcBridgeConsCtrl *cctrl = (ZcBridgeConsCtrl *)(void *)ch->cons_rw;
+        zc_bridge_u64_init(&pctrl->prod_head, 0u);
+        pctrl->magic = ZC_BRIDGE_CTRL_MAGIC;
+        pctrl->version = (uint32_t)ch->expected_schema;
+        pctrl->mode = ch->mode;
+        pctrl->slot_count = ch->slot_count;
+        pctrl->slot_stride = ch->slot_stride;
+        pctrl->max_payload = ch->max_payload;
+        pctrl->data_offset = ch->data_offset;
+        pctrl->reserved = 0u;
+        zc_bridge_u64_init(&cctrl->cons_tail, 0u);
+        cctrl->rejected_frames = 0u;
+        cctrl->accepted_frames = 0u;
+        zc_bridge_fence_rel();
+    }
+    return ZC_BRIDGE_OK;
+#endif
+}
+
+static inline int32_t zc_bridge_channel_attach_named(
+    ZcBridgeChannel *ch,
+    const char *base_name,
+    ZcBridgeRole role,
+    uint16_t expected_schema
+) {
+#if !defined(_WIN32)
+    (void)ch;
+    (void)base_name;
+    (void)role;
+    (void)expected_schema;
+    return -ENOSYS;
+#else
+    char prod_name[256];
+    char cons_name[256];
+    if (ch == NULL ||
+        (role != ZC_BRIDGE_ROLE_PRODUCER && role != ZC_BRIDGE_ROLE_CONSUMER) ||
+        !zc_bridge_format_shm_name(base_name, "_prod", prod_name) ||
+        !zc_bridge_format_shm_name(base_name, "_cons", cons_name)) {
+        return ZC_BRIDGE_ERR_ARG;
+    }
+
+    DWORD prod_access = (role == ZC_BRIDGE_ROLE_PRODUCER) ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ;
+    DWORD cons_access = (role == ZC_BRIDGE_ROLE_CONSUMER) ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ;
+    HANDLE hp = OpenFileMappingA(prod_access, FALSE, prod_name);
+    HANDLE hc = OpenFileMappingA(cons_access, FALSE, cons_name);
+    if (hp == NULL || hc == NULL) {
+        if (hp != NULL) { (void)CloseHandle(hp); }
+        if (hc != NULL) { (void)CloseHandle(hc); }
+        return ZC_BRIDGE_ERR_SYS;
+    }
+
+    void *vp = MapViewOfFile(hp, prod_access, 0u, 0u, 0u);
+    void *vc = MapViewOfFile(hc, cons_access, 0u, 0u, 0u);
+    if (vp == NULL || vc == NULL) {
+        if (vp != NULL) { (void)UnmapViewOfFile(vp); }
+        if (vc != NULL) { (void)UnmapViewOfFile(vc); }
+        (void)CloseHandle(hp);
+        (void)CloseHandle(hc);
+        return ZC_BRIDGE_ERR_SYS;
+    }
+
+    ZcBridgeProdCtrl pctrl;
+    memcpy(&pctrl, vp, sizeof(pctrl));
+    if (pctrl.magic != ZC_BRIDGE_CTRL_MAGIC ||
+        (pctrl.mode != (uint32_t)ZC_BRIDGE_MODE_SHM_TRUSTED &&
+         pctrl.mode != (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED) ||
+        !zc_bridge_is_pow2_u32(pctrl.slot_count) ||
+        pctrl.max_payload == 0u || pctrl.max_payload > ZC_BRIDGE_MAX_PAYLOAD_LIMIT ||
+        (expected_schema != 0u && pctrl.version != (uint32_t)expected_schema)) {
+        (void)UnmapViewOfFile(vp);
+        (void)UnmapViewOfFile(vc);
+        (void)CloseHandle(hp);
+        (void)CloseHandle(hc);
+        return ZC_BRIDGE_ERR_MAGIC;
+    }
+
+    size_t pg = zc_bridge_page_size();
+    size_t prod_bytes = 0u;
+    size_t cons_bytes = 0u;
+    (void)zc_bridge_align_up((size_t)pctrl.data_offset +
+                             (size_t)pctrl.slot_count * (size_t)pctrl.slot_stride,
+                             pg, &prod_bytes);
+    (void)zc_bridge_align_up(sizeof(ZcBridgeConsCtrl), pg, &cons_bytes);
+
+    memset(ch, 0, sizeof(*ch));
+    ch->prod_fd = -1;
+    ch->cons_fd = -1;
+    ch->win_prod_map = (void *)hp;
+    ch->win_cons_map = (void *)hc;
+    if (role == ZC_BRIDGE_ROLE_CONSUMER) {
+        ch->prod_rw = NULL;
+        ch->prod_ro = (const uint8_t *)vp;
+        ch->cons_rw = (uint8_t *)vc;
+        ch->cons_ro = (const uint8_t *)vc;
+    } else {
+        ch->prod_rw = (uint8_t *)vp;
+        ch->prod_ro = (const uint8_t *)vp;
+        ch->cons_rw = NULL;
+        ch->cons_ro = (const uint8_t *)vc;
+    }
+    ch->prod_bytes = prod_bytes;
+    ch->cons_bytes = cons_bytes;
+    ch->page_size = pg;
+    ch->mode = pctrl.mode;
+    ch->backend = (uint32_t)ZC_BRIDGE_BACKEND_WIN32_FILEMAP;
+    ch->slot_count = pctrl.slot_count;
+    ch->slot_mask = pctrl.slot_count - 1u;
+    ch->slot_stride = pctrl.slot_stride;
+    ch->max_payload = pctrl.max_payload;
+    ch->data_offset = pctrl.data_offset;
+    ch->expected_schema = (uint16_t)pctrl.version;
+    ch->mmu_split_active = true;
+    ch->anti_replay_enabled = (pctrl.mode == (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED);
+    ch->next_seq = 1u;
+    zc_bridge_fence_acq();
+    return ZC_BRIDGE_OK;
+#endif
+}
+
+/* =========================================================================
  * 7. Non-Inline C-ABI Export Guard for Rust / Polyglot Linking
  *    Define ZC_BRIDGE_IMPLEMENTATION in exactly ONE C translation unit.
  * ========================================================================= */
@@ -2185,6 +3001,12 @@ extern int32_t zc_bridge_ffi_set_auth_key(
     ZcBridgeChannel *ch,
     uint64_t key1,
     uint64_t key2
+);
+
+extern int32_t zc_bridge_ffi_set_halt_key(
+    ZcBridgeChannel *ch,
+    const uint8_t key32[32],
+    uint8_t u8_cap_domain
 );
 
 #ifdef ZC_BRIDGE_IMPLEMENTATION
@@ -2222,6 +3044,14 @@ int32_t zc_bridge_ffi_set_auth_key(
     uint64_t key2
 ) {
     return zc_bridge_channel_set_auth_key(ch, key1, key2);
+}
+
+int32_t zc_bridge_ffi_set_halt_key(
+    ZcBridgeChannel *ch,
+    const uint8_t key32[32],
+    uint8_t u8_cap_domain
+) {
+    return zc_bridge_channel_set_halt_key(ch, key32, u8_cap_domain);
 }
 #endif /* ZC_BRIDGE_IMPLEMENTATION */
 

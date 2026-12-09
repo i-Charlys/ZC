@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport
@@ -591,6 +592,7 @@ class _C11Codegen:
         gpu_bundles_sink: Optional[List[Any]] = None,
         dbsp_report: Optional[Any] = None,
         phase_report: Optional[Any] = None,
+        ram_budget_rep: Optional[Any] = None,
     ) -> None:
         self.prog = prog
         self.tc = tc
@@ -622,6 +624,7 @@ class _C11Codegen:
         self.uses_zc20_phases = bool(getattr(tc, "phases", None))
         self._dbsp_report = dbsp_report
         self._phase_report = phase_report
+        self._ram_budget_rep = ram_budget_rep
         if self.uses_zc20_dbsp and self._dbsp_report is None:
             from zclang.dbsp_compiler import analyze_dbsp_views
             self._dbsp_report = analyze_dbsp_views(prog, tc)
@@ -3066,6 +3069,10 @@ class _C11Codegen:
             lines.append("")
         if self._const_defs:
             lines.extend(self._const_defs)
+            lines.append("")
+        ram_overlay_lines = self._emit_ram_budget_overlay_c11()
+        if ram_overlay_lines:
+            lines.extend(ram_overlay_lines)
             lines.append("")
         if extern_protos:
             lines.extend(extern_protos)
@@ -17885,6 +17892,98 @@ class _C11Codegen:
         return "0u"
 
 
+    def _emit_ram_budget_overlay_c11(self) -> List[str]:
+        """Emit strict ISO C11 `ZcPhaseOverlayArena` union and compile-time `_Static_assert`s."""
+        rb = self._ram_budget_rep
+        if rb is None:
+            return []
+        plan = rb.overlay_plan
+        overlaid_bufs = [
+            p for p in plan.placements if (not p.pinned_global) and p.size_bytes > 0
+        ]
+        emit_union = bool(rb.overlays_emitted and overlaid_bufs and plan.overlay_bytes > 0)
+        out: List[str] = []
+        if emit_union:
+            out.append(
+                f"/* ZC Static Phase Overlay Arena: {plan.overlay_bytes} B "
+                f"(naive {plan.naive_overlay_bytes} B, saved {rb.overlay_saved_bytes} B, "
+                f"strategy={plan.strategy}) */"
+            )
+            out.append("typedef union ZcPhaseOverlayArena {")
+            out.append(f"    uint8_t raw[{plan.overlay_bytes}u];")
+            slot_entries: List[Tuple[str, Any]] = []
+            for idx_p, p in enumerate(overlaid_bufs):
+                raw_id = re.sub(r"[^A-Za-z0-9_]", "_", p.name)
+                sname = f"slot_{idx_p}_{raw_id}"
+                slot_entries.append((sname, p))
+                out.append("    struct {")
+                if p.offset > 0:
+                    out.append(f"        uint8_t pad[{p.offset}u];")
+                out.append(f"        uint8_t data[{p.size_bytes}u];")
+                out.append(
+                    f"    }} {sname}; /* {p.name} phases={p.birth_phase}..{p.death_phase} "
+                    f"offset={p.offset} align={p.align} */"
+                )
+            out.append("} ZcPhaseOverlayArena;")
+            out.append(
+                f'_Static_assert(sizeof(ZcPhaseOverlayArena) == {plan.overlay_bytes}u, '
+                f'"zc phase overlay arena size mismatch");'
+            )
+            out.append(
+                "static ZC_MAYBE_UNUSED _Alignas(64) ZcPhaseOverlayArena zc_phase_overlay_arena;"
+            )
+            for sname, p in slot_entries:
+                out.append(
+                    f'_Static_assert(sizeof(zc_phase_overlay_arena.{sname}.data) == {p.size_bytes}u, '
+                    f'"zc phase overlay slot size mismatch");'
+                )
+                if p.offset > 0:
+                    out.append(
+                        f'_Static_assert(sizeof(zc_phase_overlay_arena.{sname}.pad) == {p.offset}u, '
+                        f'"zc phase overlay slot offset mismatch");'
+                    )
+                out.append(
+                    f'_Static_assert(sizeof(zc_phase_overlay_arena.{sname}) <= sizeof(ZcPhaseOverlayArena), '
+                    f'"zc phase overlay slot exceeds arena");'
+                )
+                out.append(
+                    f"static inline ZC_MAYBE_UNUSED uint8_t *zc_overlay_ptr_{sname}(void) {{"
+                )
+                out.append(f"    return zc_phase_overlay_arena.{sname}.data;")
+                out.append("}")
+            out.append(
+                "#define ZC_RAM_OVERLAY_BYTES ((size_t)sizeof(ZcPhaseOverlayArena))"
+            )
+        else:
+            out.append(f"#define ZC_RAM_OVERLAY_BYTES ((size_t){rb.overlay_bytes}u)")
+
+        out.append("/* ZC Static #[ram_budget] Compile-Time Verification */")
+        out.append(
+            f"#define ZC_RAM_STATIC_GLOBALS_BYTES ((size_t){rb.static_globals_bytes}u)"
+        )
+        out.append(
+            f"#define ZC_RAM_PINNED_GLOBALS_BYTES ((size_t){rb.pinned_globals_bytes}u)"
+        )
+        out.append(
+            f"#define ZC_RAM_WORST_STACK_BYTES ((size_t){rb.worst_call_stack_bytes}u)"
+        )
+        out.append(
+            "#define ZC_RAM_TOTAL_EMITTED_BYTES ("
+            "ZC_RAM_STATIC_GLOBALS_BYTES + ZC_RAM_PINNED_GLOBALS_BYTES + "
+            "ZC_RAM_OVERLAY_BYTES + ZC_RAM_WORST_STACK_BYTES)"
+        )
+        out.append(f"#define ZC_RAM_BUDGET_BYTES ((size_t){rb.budget_bytes}u)")
+        out.append(
+            f'_Static_assert(ZC_RAM_TOTAL_EMITTED_BYTES == (size_t){rb.actual_emitted_bytes}u, '
+            f'"zc emitted RAM accounting mismatch");'
+        )
+        out.append(
+            '_Static_assert(ZC_RAM_TOTAL_EMITTED_BYTES <= ZC_RAM_BUDGET_BYTES, '
+            '"zc #[ram_budget] exceeded");'
+        )
+        return out
+
+
 def emit_c11(
     prog: Program,
     tc: TypeCheckResult,
@@ -17903,6 +18002,7 @@ def emit_c11(
     gpu_bundles_sink: Optional[List[Any]] = None,
     dbsp_report: Optional[Any] = None,
     phase_report: Optional[Any] = None,
+    ram_budget_rep: Optional[Any] = None,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
     return _C11Codegen(
@@ -17922,6 +18022,7 @@ def emit_c11(
         gpu_bundles_sink=gpu_bundles_sink,
         dbsp_report=dbsp_report,
         phase_report=phase_report,
+        ram_budget_rep=ram_budget_rep,
     ).generate()
 
 

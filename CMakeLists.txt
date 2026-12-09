@@ -70,7 +70,18 @@ foreach(t IN ITEMS
     test_vmem
     test_nvme_ring
     test_dma_uma
-    test_par_for)
+    test_par_for
+    test_packed_compact
+    test_vm_graph
+    test_ai_fabric
+    test_ai_infer
+    test_cldms
+    test_dbsp_table
+    test_gpu_runtime
+    test_quorum_spectral
+    test_sim_dst
+    test_subbit_codec
+    test_ultra_mem)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -91,7 +102,13 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_boot_arena" OR t STREQUAL "test_io_uring"
        OR t STREQUAL "test_dataplane" OR t STREQUAL "test_syscall_math"
        OR t STREQUAL "test_vmem" OR t STREQUAL "test_nvme_ring"
-       OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for")
+       OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for"
+       OR t STREQUAL "test_packed_compact" OR t STREQUAL "test_vm_graph"
+       OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
+       OR t STREQUAL "test_cldms" OR t STREQUAL "test_dbsp_table"
+       OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_quorum_spectral"
+       OR t STREQUAL "test_sim_dst" OR t STREQUAL "test_subbit_codec"
+       OR t STREQUAL "test_ultra_mem")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()
@@ -100,6 +117,17 @@ foreach(t IN ITEMS
   endif()
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+if(NOT WIN32)
+  foreach(t IN ITEMS
+      test_wall1_memory
+      test_bridge_shm)
+    add_executable(${t} "csrc/${t}.c")
+    target_link_libraries(${t} PRIVATE zc_runtime_headers Threads::Threads m)
+    target_compile_options(${t} PRIVATE -UNDEBUG -Wpedantic)
+    add_test(NAME ${t} COMMAND ${t})
+  endforeach()
+endif()
 
 add_executable(test_zclang_rt
   csrc/test_zclang_rt.c

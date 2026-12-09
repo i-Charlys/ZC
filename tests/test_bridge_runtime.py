@@ -176,7 +176,7 @@ def suite_2_static_audits() -> None:
         r"<\s*math\.h\s*>",
     )
 
-    for fname in ("zcvid_bridge_shm.h", "test_bridge_shm.c"):
+    for fname in ("zcvid_crypto.h", "zcvid_bridge_shm.h", "test_bridge_shm.c"):
         fpath = CSRC_DIR / fname
         assert fpath.is_file(), f"Missing C file: {fpath}"
         raw = fpath.read_text(encoding="utf-8")
@@ -305,6 +305,9 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
         assert "Fused single-pass parity" in out_o3
         assert "Batched SPSC send" in out_o3
         assert "Full-Duplex RPC" in out_o3
+        assert "ZC-HALT AEAD bridge auth" in out_o3
+        assert "Real cross-process fork() + AF_UNIX SCM_RIGHTS" in out_o3 or is_win or sys.platform != "linux"
+        assert "True 2-phase zero-copy TX memfd freeze" in out_o3 or sys.platform != "linux"
 
         # Verify bit-for-bit Python-vs-C11 PolyMAC parity on Test 8's vector
         expected_vec_mac = py_reference_polymac(
@@ -355,6 +358,14 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
             '    memset(rx, 0, sizeof(rx));\n'
             '    assert(zc_bridge_ffi_recv_untrusted(&ch_u, rx, 4u, &hdr) == ZC_BRIDGE_OK);\n'
             '    assert((hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u);\n'
+            '    assert(memcmp(tx, rx, 4u) == 0);\n'
+            '    uint8_t hkey[32];\n'
+            '    memset(hkey, 0x42, sizeof(hkey));\n'
+            '    assert(zc_bridge_ffi_set_halt_key(&ch_u, hkey, 31u) == ZC_BRIDGE_OK);\n'
+            '    assert(zc_bridge_ffi_send(&ch_u, 10u, ZC_BRIDGE_FLAG_NONE, tx, 4u) == ZC_BRIDGE_OK);\n'
+            '    memset(rx, 0, sizeof(rx));\n'
+            '    assert(zc_bridge_ffi_recv_untrusted(&ch_u, rx, 4u, &hdr) == ZC_BRIDGE_OK);\n'
+            '    assert((hdr.flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u);\n'
             '    assert(memcmp(tx, rx, 4u) == 0);\n'
             '    zc_bridge_channel_close(&ch_u);\n'
             '    return 0;\n'

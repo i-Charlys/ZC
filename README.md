@@ -1,6 +1,6 @@
 # ZC
 
-ZC is a heapless, zero-GC, zero-borrow-checker-annotation systems language compiling to strict ISO C11 (GCC, Clang, `zig cc`, CompCert `ccomp`), backed by pure Lean 4.36.0 Core proofs for memory conservation, Farkas bounds elimination, proof-carrying parallel loops (`par for` / `par reduce`), cache/SRAM layout, and zero-syscall I/O.
+ZC is a heapless, zero-GC, zero-borrow-checker-annotation systems language compiling to strict ISO C11 (GCC, Clang, `zig cc`, CompCert `ccomp`), backed by pure Lean 4.36.0 Core proofs for memory conservation, Farkas bounds elimination, proof-carrying parallel loops (`par for` / `par reduce`), cryptographic/anti-TOCTOU bridge framing, cache/SRAM layout, and zero-syscall I/O.
 
 ## At a Glance (15 Lines of ZC)
 
@@ -8,10 +8,10 @@ ZC is a heapless, zero-GC, zero-borrow-checker-annotation systems language compi
 import "std/vmem"
 
 contract ByteSink[T] {
-    fn write_bytes(mut s: T, const data: u8[]) -> u32 ! i32
+    fn write_bytes(s: &T, data: const u8[]) -> u32 ! i32
 }
 
-fn ingest_frame(const payload: u8[]) -> u64 ! i32 {
+fn ingest_frame(payload: const u8[]) -> u64 ! i32 {
     vec := vvec_open(1_048_576u64, 65_536u64)?
     for i in 0..payload.len {
         _ := vvec_push_u64(vec, u64(payload[i]))?
@@ -22,9 +22,9 @@ fn ingest_frame(const payload: u8[]) -> u64 ! i32 {
 }
 ```
 
-- **Zero heap:** `0` calls to `malloc` / `calloc` / `realloc` / `free` in emitted C11 and the core runtime; memory comes from stack arenas, automatic storage coloring (`LIFO` / `Bipolar` / `Ring` / `PackedCompact`), single-boot `BootArena`, or OS virtual-memory reservations (`VmemVec`).
+- **Zero heap:** `0` calls to `malloc` / `calloc` / `realloc` / `free` across all `48` header-only C11 runtime headers, C runtime shims, and `native_zc` — enforced both by static CI audit and by a Linux runtime `-Wl,--wrap=malloc,calloc,realloc,free -> abort()` linker trap. Memory comes from stack arenas, automatic storage coloring (`LIFO` / `Bipolar` / `Ring` / `PackedCompact`), single-boot `BootArena`, or OS virtual-memory reservations (`VmemVec` / `ZcVmGraph`).
 - **Proof-carrying parallelism:** `par for` verifies data-race freedom statically via exact Farkas/Diophantine integer checks (`E5101`), and `par reduce` enforces bit-exact associative integer monoids (`E5102`) over a zero-malloc persistent multi-core worker pool.
-- **Modern systems syntax:** `:=` declarations, `u8[]` non-owning slices, `T ! i32` fallible results with `?`, zero-vtable `contract` interfaces, `soa struct` / `packed struct` / `extern struct`, portable SIMD (`u8x16_*`, `u8x32_*`), `comptime`, and zero-overhead `cimport`.
+- **Zero-`mut` modern systems syntax:** `:=` declarations, `&T` single-level non-null mutable references, `T[]` / `const T[]` non-owning slices, `T ! i32` fallible results with `?`, zero-vtable `contract` interfaces, `soa struct` / `packed struct` / `extern struct`, portable SIMD (`u8x16_*`, `u8x32_*`), `comptime`, zero-overhead `cimport`, and bidirectional `zc bridge` (`C <-> Rust <-> ZC`).
 
 ## 30-Second Quickstart
 
@@ -59,12 +59,15 @@ zc run                             # build + execute
 zc test                            # discover & run src/ test_*() + tests/*.zc with AARA checks
 ```
 
-### 3. Formatting, LSP, Cross-Compilation, CompCert & DWARF Debugging
+### 3. Formatting, LSP, Polyglot Bridge, Cross-Compilation, CompCert & DWARF Debugging
 
 ```bash
 # Canonical formatting & Language Server Protocol
 zc fmt src/main.zc                 # format in-place (--check for CI, --stdout to preview)
 zc lsp                             # stdio JSON-RPC 2.0 server for editors/vscode-zc
+
+# Bidirectional verified C <-> Rust <-> ZC ABI bridge (inproc ThinLTO / shm-trusted / shm-untrusted)
+zc bridge api.zc --mode inproc --emit-rust api_ffi.rs --emit-header api_ffi.h --emit-cert cert.json
 
 # Cross-compilation (`--cc auto` automatically picks `zig cc` if installed, else `clang`)
 zc build --cc zig --target aarch64-linux-musl
@@ -78,29 +81,29 @@ zc build --backend compcert
 zc build -g
 ```
 
-## Verification Matrix
+## Verification Matrix (Honest Trust Boundaries)
 
 | Layer | What Is Verified | Status & Scope |
 | :--- | :--- | :--- |
-| **Lean 4.36.0 Core Proofs** | 24 standalone pure Lean 4.36.0 Core modules covering memory conservation (`BootArena`, `VmemVec`, `Bipolar`, `PackedCompact`), Farkas BCE certificates, proof-carrying `par for` / `par reduce` determinism (`ZcvidParForCert.lean`), Granlund–Montgomery SIMD magic division, algebraic SoA/SRAM layout, and zero-syscall `io_uring` / `NVMe` / `DMA-BUF` / `AF_XDP` invariants. | **Formally proved** in pure Lean 4.36.0 Core (zero `sorry` / `sorryAx`, standard axioms `{propext, Classical.choice, Quot.sound}`). |
-| **SHA-256 Generated C11 Headers** | `csrc/zcvid_zerocopy_validator_gen.h`, `csrc/zcvid_farkas_cert_gen.h`, `csrc/zcvid_magic_div_gen.h` emitted directly from Lean 4.36.0 definitions and checked byte-for-byte. | **Machine-verified** parity against Lean 4 output. |
-| **C11 Runtime & Kernels** | 28 header-only C11 runtime engines + 2 C runtime shims compiled with `-std=c11 -O3 -Wall -Wextra -Werror -UNDEBUG` and UBSan/ASan (`-fsanitize=undefined,address -fno-sanitize-recover=all`). | **Tested** via 25 CTest suites in `csrc/` & `native_zc/`. |
-| **ZC Compiler Frontend, Build System, Formatter & LSP** | Lexer, parser, `comptime`/`cimport`, typechecker, QTT/region analysis, storage coloring, AARA checker, Farkas BCE & `par for`/`par reduce` verifier, C11 codegen, `zc` CLI/buildsys, `zc fmt`, `zc lsp`, and `native_zc` bootstrap. | **Rigorously tested** (end-to-end Python + CTest suites), **not formally verified** end-to-end like CompCert. Use `--backend compcert` when formally verified C-to-assembly compilation is required. |
+| **SHA-256 Generated C11 Headers** | 3 SHA-256 verified Lean-generated C11 headers (`csrc/zcvid_zerocopy_validator_gen.h`, `csrc/zcvid_farkas_cert_gen.h`, `csrc/zcvid_magic_div_gen.h`) emitted directly from Lean 4.36.0 definitions and checked byte-for-byte in CI. | **Machine-verified** byte-exact parity against Lean 4.36.0 output. |
+| **Lean 4.36.0 Core Proof Models** | 40 standalone pure Lean 4.36.0 Core modules covering memory conservation (`BootArena`, `VmemVec`, `Bipolar`, `PackedCompact`), Farkas BCE certificates, proof-carrying `par for` / `par reduce` determinism (`ZcvidParForCert.lean`), Granlund–Montgomery SIMD magic division, algebraic SoA/SRAM layout, anti-TOCTOU bridge & crypto invariants, DBSP/CLDMS/quorum algebras, and zero-syscall `io_uring` / `NVMe` / `DMA-BUF` / `AF_XDP` models. | **Formally proved** over the Lean 4 mathematical models with `lean -DwarningAsError=true` (zero `sorry` / `sorryAx`, axioms strictly within `{propext, Classical.choice, Quot.sound}`). |
+| **C11 Runtime & Kernels** | 48 header-only C11 runtime headers + 2 C runtime shims compiled with `-std=c11 -O3 -Wall -Wextra -Werror -UNDEBUG`, UBSan/ASan (`-fsanitize=undefined,address -fno-sanitize-recover=all`), static zero-malloc audit across all 48 headers, and runtime Linux `-Wl,--wrap=malloc,calloc,realloc,free` abort traps. | **CI-tested** via 38 CTest targets on Linux/macOS (36 C11 test binaries + `test_zc_native` + `test_zclang_e2e`) and 26+ portable C11 targets on Windows MSVC. |
+| **ZC Compiler Frontend, Bridge, Build System, Formatter & LSP** | Lexer, parser, `comptime`/`cimport`, typechecker, QTT/region analysis, storage coloring, AARA checker, Farkas BCE & `par for`/`par reduce` verifier, C11 codegen, `zc bridge` (verified with real `rustc --crate-type=lib --edition=2021` in CI), `zc` CLI/buildsys, `zc fmt`, `zc lsp`, and `native_zc` bootstrap. | **Rigorously tested** (all auto-discovered `tests/test_*.py` + `python/test_*.py` + CTest suites), **not formally verified** end-to-end like CompCert. Use `--backend compcert` when formally verified C-to-assembly compilation is required. |
 
 ## Repository Layout
 
 | Path | Description |
 | :--- | :--- |
-| `zclang/` | Canonical ZC compiler frontend & C11 backend (lexer, parser, `comptime`/`cimport`, monomorphizer, typechecker, QTT/regions, storage coloring, AARA verifier, C11 emitter, `buildsys`, `doctor`, `formatter`, `lsp_server`, `strict_syntax`). |
-| `stdlib/std/` | 13 zero-malloc standard library modules (`arena`, `dataplane`, `env`, `io`, `io_uring`, `mmap`, `net`, `nvme`, `stream`, `time`, `uma`, `vmem`, `zcrudp`). |
-| `csrc/` | Header-only C11 runtime engines (`zclang_rt.h`, `zcvid_vmem.h`, `zcvid_par_for.h`, `zcvid_dma_uma.h`, `zcvid_dataplane.h`, `zcvid_nvme_ring.h`, `zcvid_io_uring.h`, etc.), C shims, Lean-generated verified headers, and CTest suites. |
-| `lean4/` | 24 standalone pure Lean 4.36.0 Core proof modules backing the ZC runtime, memory model, Farkas BCE, and `par for`/`par reduce`. |
-| `bin/` & `scripts/` | Local CLI wrappers (`bin/zc`, `bin/zclang`), portable `zipapp` packager (`scripts/package_zc.py`), and 30-second installers (`scripts/install.sh`, `scripts/install.ps1`). |
+| `zclang/` | Canonical ZC compiler frontend & C11 backend (lexer, parser, `comptime`/`cimport`, monomorphizer, typechecker, QTT/regions, storage coloring, AARA verifier, C11 emitter, `bridge_gen`, `buildsys`, `doctor`, `formatter`, `lsp_server`, `strict_syntax`). |
+| `stdlib/std/` | 24 zero-malloc standard library modules (`ai_infer`, `arena`, `bridge`, `codec`, `cpu`, `dataplane`, `dbsp`, `env`, `gpu`, `interconnect`, `io`, `io_uring`, `mmap`, `net`, `nvme`, `quorum`, `ring_algebra`, `sim`, `stream`, `time`, `ultra_mem`, `uma`, `vmem`, `zcrudp`). |
+| `csrc/` | 48 header-only C11 runtime headers (`zclang_rt.h`, `zcvid_vmem.h`, `zcvid_par_for.h`, `zcvid_dma_uma.h`, `zcvid_dataplane.h`, `zcvid_nvme_ring.h`, `zcvid_io_uring.h`, `zcvid_packed_compact.h`, `zcvid_vm_graph.h`, `zcvid_bridge_shm.h`, `zcvid_crypto.h`, etc.), C shims, 3 SHA-256 verified Lean-generated C11 headers, and 36 C11 test suites. |
+| `lean4/` | 40 standalone pure Lean 4.36.0 Core proof modules backing the ZC runtime, memory model, Farkas BCE, `par for`/`par reduce`, bridge/crypto invariants, and zero-syscall I/O. |
+| `bin/` & `scripts/` | Local CLI wrappers (`bin/zc`, `bin/zclang`), unified CI verifier (`scripts/zc_ci_verify.py`), portable `zipapp` packager (`scripts/package_zc.py`), and 30-second installers (`scripts/install.sh`, `scripts/install.ps1`). |
 | `projects/zcrudp_node/` | Reference zero-malloc ZC network project (`zc.toml`, `src/`, `tests/`). |
 | `editors/vscode-zc/` | VS Code extension (TextMate grammar + `zc lsp` client + formatting). |
 | `native_zc/` | Standalone C11 bootstrap compiler implementation (`zc_native.c` + tests). |
 | `examples/` & `docs/` | Progressive canonical `.zc` examples (`01`–`11`) and language specification (`docs/ZC_SYNTAX.md`). |
-| `python/` | Exact Farkas oracle (`verify_farkas_cert.py`), compiler/LSP/installer/runtime E2E test suites, and benchmarks. |
+| `tests/` & `python/` | Auto-discovered compiler/bridge/runtime verification suites (`tests/test_*.py`), exact Farkas oracle (`python/verify_farkas_cert.py`), LSP/installer/E2E suites (`python/test_*.py`), and benchmarks. |
 
 ## Running the Full Verification Suites
 
@@ -110,7 +113,13 @@ cmake -S . -B build -DZC_SIMD=AUTO
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 
-# ZC toolchain, installer, doctor, LSP, formatter, par_for & end-to-end suites
+# Unified auto-discovering CI gatekeeper (zero-malloc audit, runtime --wrap=malloc trap,
+# strict Lean 4.36.0 -DwarningAsError=true, real rustc bridge check, docs truth, tests/)
+python3 -B scripts/zc_ci_verify.py --zero-malloc-audit --wrap-malloc-test --check-rustc-bridge --check-docs-truth
+python3 -B scripts/zc_ci_verify.py --lean-strict
+python3 -B scripts/zc_ci_verify.py --run-tests-dir
+
+# ZC toolchain, installer, doctor, LSP, formatter & end-to-end suites
 python3 -B python/test_zc_install_and_doctor.py
 python3 -B python/test_zc_lsp_and_fmt.py
 python3 -B python/test_par_for.py

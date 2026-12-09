@@ -23,9 +23,10 @@ import importlib.util
 from itertools import product
 from math import floor, gcd
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.ast import (
+    ArrayLitExpr,
     AssignStmt,
     BinExpr,
     Block,
@@ -34,18 +35,29 @@ from zclang.ast import (
     ChainedCmpExpr,
     Expr,
     ExprStmt,
+    FieldExpr,
     FnDef,
     ForStmt,
     IdentBind,
     IdentExpr,
     IfExpr,
+    IndexExpr,
     LetStmt,
     LitExpr,
+    LitPat,
+    MatchExpr,
+    PrimType,
     Program,
+    RangePat,
+    RawBlockExpr,
+    RegionExpr,
     ReturnStmt,
     Stmt,
     TernaryExpr,
+    TupleExpr,
+    TupleIndexExpr,
     UnaryExpr,
+    VarPat,
     WhileStmt,
 )
 from zclang.errors import (
@@ -57,10 +69,14 @@ from zclang.errors import (
     ZcError,
 )
 from zclang.typesys import (
+    PtrTy,
     Type,
     TypeCheckResult,
+    int_type_bounds,
+    int_type_info,
     is_int_type,
     is_unsigned_int_type,
+    parse_int_prim_name,
 )
 
 
@@ -268,8 +284,80 @@ class _Ineq:
 MAX_DNF_BRANCHES = 16
 
 
-def _linearize_arith(expr: Expr, env: Mapping[str, _Aff]) -> Optional[_Aff]:
-    """Linearize an integer expression into `_Aff`, or return None if non-linear."""
+def _int_bounds_of_type(ty: Optional[Type]) -> Optional[Tuple[int, int]]:
+    """Return inclusive `(min_val, max_val)` for an integer `Type`, else `None`."""
+    if ty is None or int_type_info(ty) is None:
+        return None
+    return int_type_bounds(ty)
+
+
+def _cast_target_bounds(
+    expr: CastExpr, tc: Optional[TypeCheckResult]
+) -> Optional[Tuple[int, int]]:
+    """Resolve the inclusive integer `(min_val, max_val)` of a `CastExpr` target type."""
+    if tc is not None:
+        tgt_ty = tc.expr_types.get(id(expr))
+        if tgt_ty is not None:
+            return _int_bounds_of_type(tgt_ty)
+    if isinstance(expr.target_type, PrimType):
+        info = parse_int_prim_name(expr.target_type.name)
+        if info is not None:
+            is_signed, width = info
+            if is_signed:
+                return (-(1 << (width - 1)), (1 << (width - 1)) - 1)
+            return (0, (1 << width) - 1)
+    return None
+
+
+def _wrapping_op_bounds(
+    expr: BinExpr, tc: Optional[TypeCheckResult]
+) -> Optional[Tuple[int, int]]:
+    """Resolve the inclusive integer `(min_val, max_val)` of a wrapping `+%`/`-%`/`*%` expr."""
+    if tc is None:
+        return None
+    for node in (expr, expr.left, expr.right):
+        ty = tc.expr_types.get(id(node))
+        bounds = _int_bounds_of_type(ty)
+        if bounds is not None:
+            return bounds
+    return None
+
+
+def _prove_aff_in_range(
+    premises: Sequence[_Ineq],
+    aff: _Aff,
+    lo: int,
+    hi: int,
+    *,
+    skip_lo: bool = False,
+    skip_hi: bool = False,
+) -> bool:
+    """Return True iff `premises => (lo <= aff <= hi)` is proved over Z via Farkas/CG."""
+    if aff.is_const():
+        return lo <= aff.const <= hi
+    if not skip_lo:
+        st_lo, _, _, _ = _prove_system_infeasible_with_cg(
+            list(premises) + [_Ineq.lt(aff, _Aff.lit(lo))]
+        )
+        if st_lo != "UNSAT":
+            return False
+    if not skip_hi:
+        st_hi, _, _, _ = _prove_system_infeasible_with_cg(
+            list(premises) + [_Ineq.gt(aff, _Aff.lit(hi))]
+        )
+        if st_hi != "UNSAT":
+            return False
+    return True
+
+
+def _linearize_arith(
+    expr: Expr,
+    env: Mapping[str, _Aff],
+    *,
+    tc: Optional[TypeCheckResult] = None,
+    premises: Sequence[_Ineq] = (),
+) -> Optional[_Aff]:
+    """Linearize an integer expression into `_Aff`, or return None if non-linear/unsafe."""
     if isinstance(expr, LitExpr):
         if expr.kind == "int" and isinstance(expr.value, int):
             return _Aff.lit(expr.value)
@@ -279,22 +367,45 @@ def _linearize_arith(expr: Expr, env: Mapping[str, _Aff]) -> Optional[_Aff]:
             return env[expr.name]
         return _Aff.var(expr.name)
     if isinstance(expr, CastExpr):
-        return _linearize_arith(expr.expr, env)
+        sub = _linearize_arith(expr.expr, env, tc=tc, premises=premises)
+        if sub is None:
+            return None
+        tgt_bounds = _cast_target_bounds(expr, tc)
+        if tgt_bounds is None:
+            return None
+        t_min, t_max = tgt_bounds
+        if sub.is_const():
+            return sub if (t_min <= sub.const <= t_max) else None
+        src_bounds: Optional[Tuple[int, int]] = None
+        if tc is not None:
+            src_bounds = _int_bounds_of_type(tc.expr_types.get(id(expr.expr)))
+        if src_bounds is not None:
+            s_min, s_max = src_bounds
+            if t_min <= s_min and s_max <= t_max:
+                return sub
+            skip_lo = s_min >= t_min
+            skip_hi = s_max <= t_max
+        else:
+            skip_lo = False
+            skip_hi = False
+        if _prove_aff_in_range(premises, sub, t_min, t_max, skip_lo=skip_lo, skip_hi=skip_hi):
+            return sub
+        return None
     if isinstance(expr, UnaryExpr) and expr.op == "-":
-        sub = _linearize_arith(expr.operand, env)
+        sub = _linearize_arith(expr.operand, env, tc=tc, premises=premises)
         return sub.neg() if sub is not None else None
     if isinstance(expr, BinExpr):
-        if expr.op in ("+", "+%"):
-            l = _linearize_arith(expr.left, env)
-            r = _linearize_arith(expr.right, env)
+        if expr.op == "+":
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
             return l.add(r) if (l is not None and r is not None) else None
-        if expr.op in ("-", "-%"):
-            l = _linearize_arith(expr.left, env)
-            r = _linearize_arith(expr.right, env)
+        if expr.op == "-":
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
             return l.sub(r) if (l is not None and r is not None) else None
-        if expr.op in ("*", "*%"):
-            l = _linearize_arith(expr.left, env)
-            r = _linearize_arith(expr.right, env)
+        if expr.op == "*":
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
             if l is None or r is None:
                 return None
             if l.is_const():
@@ -302,21 +413,48 @@ def _linearize_arith(expr: Expr, env: Mapping[str, _Aff]) -> Optional[_Aff]:
             if r.is_const():
                 return l.scale(r.const)
             return None  # Non-linear multiplication of two variables!
+        if expr.op in ("+%", "-%", "*%"):
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if l is None or r is None:
+                return None
+            if expr.op == "+%":
+                cand = l.add(r)
+            elif expr.op == "-%":
+                cand = l.sub(r)
+            else:
+                if l.is_const():
+                    cand = r.scale(l.const)
+                elif r.is_const():
+                    cand = l.scale(r.const)
+                else:
+                    return None
+            op_bounds = _wrapping_op_bounds(expr, tc)
+            if op_bounds is None:
+                return None
+            o_min, o_max = op_bounds
+            if _prove_aff_in_range(premises, cand, o_min, o_max):
+                return cand
+            return None
     return None
 
 
 def _linearize_arith_branches(
-    expr: Expr, env: Mapping[str, _Aff]
+    expr: Expr,
+    env: Mapping[str, _Aff],
+    *,
+    tc: Optional[TypeCheckResult] = None,
+    premises: Sequence[_Ineq] = (),
 ) -> Optional[List[Tuple[List[_Ineq], _Aff]]]:
     """Linearize arithmetic expr supporting `min`/`max`/`abs`/ternary via bounded case splits."""
-    direct = _linearize_arith(expr, env)
+    direct = _linearize_arith(expr, env, tc=tc, premises=premises)
     if direct is not None:
         return [([], direct)]
     if isinstance(expr, TernaryExpr):
-        t_br = _linearize_bool_dnf(expr.cond, env, negated=False)
-        f_br = _linearize_bool_dnf(expr.cond, env, negated=True)
-        lv = _linearize_arith_branches(expr.then_expr, env)
-        rv = _linearize_arith_branches(expr.else_expr, env)
+        t_br = _linearize_bool_dnf(expr.cond, env, negated=False, tc=tc, premises=premises)
+        f_br = _linearize_bool_dnf(expr.cond, env, negated=True, tc=tc, premises=premises)
+        lv = _linearize_arith_branches(expr.then_expr, env, tc=tc, premises=premises)
+        rv = _linearize_arith_branches(expr.else_expr, env, tc=tc, premises=premises)
         if t_br is None or f_br is None or lv is None or rv is None:
             return None
         out: List[Tuple[List[_Ineq], _Aff]] = []
@@ -330,15 +468,15 @@ def _linearize_arith_branches(
     if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr):
         cname = expr.callee.name
         if cname == "abs" and len(expr.args) == 1:
-            a = _linearize_arith(expr.args[0], env)
+            a = _linearize_arith(expr.args[0], env, tc=tc, premises=premises)
             if a is not None:
                 return [
                     ([_Ineq.ge(a, _Aff.zero())], a),
                     ([_Ineq.lt(a, _Aff.zero())], a.neg()),
                 ]
         if cname in ("min", "max") and len(expr.args) == 2:
-            a = _linearize_arith(expr.args[0], env)
-            b = _linearize_arith(expr.args[1], env)
+            a = _linearize_arith(expr.args[0], env, tc=tc, premises=premises)
+            b = _linearize_arith(expr.args[1], env, tc=tc, premises=premises)
             if a is not None and b is not None:
                 if cname == "min":
                     return [
@@ -392,7 +530,12 @@ def _cmp_to_dnf(
 
 
 def _linearize_bool_dnf(
-    expr: Expr, env: Mapping[str, _Aff], *, negated: bool = False
+    expr: Expr,
+    env: Mapping[str, _Aff],
+    *,
+    negated: bool = False,
+    tc: Optional[TypeCheckResult] = None,
+    premises: Sequence[_Ineq] = (),
 ) -> Optional[List[List[_Ineq]]]:
     """Convert a boolean predicate into DNF: list of conjunctive inequality systems (<= 16 branches)."""
     if isinstance(expr, LitExpr) and expr.kind == "bool":
@@ -402,7 +545,7 @@ def _linearize_bool_dnf(
         return [[]] if val else []
 
     if isinstance(expr, UnaryExpr) and expr.op in ("!", "not"):
-        return _linearize_bool_dnf(expr.operand, env, negated=not negated)
+        return _linearize_bool_dnf(expr.operand, env, negated=not negated, tc=tc, premises=premises)
 
     if isinstance(expr, ChainedCmpExpr):
         # e0 op0 e1 op1 e2 ...  <=>  (e0 op0 e1) and (e1 op1 e2) and ...
@@ -414,32 +557,32 @@ def _linearize_bool_dnf(
         cur = pairs[0]
         for nxt in pairs[1:]:
             cur = BinExpr(op="and", left=cur, right=nxt, span=expr.span)
-        return _linearize_bool_dnf(cur, env, negated=negated)
+        return _linearize_bool_dnf(cur, env, negated=negated, tc=tc, premises=premises)
 
     if isinstance(expr, BinExpr):
         if expr.op in ("and", "&&"):
             if not negated:
-                l = _linearize_bool_dnf(expr.left, env, negated=False)
-                r = _linearize_bool_dnf(expr.right, env, negated=False)
+                l = _linearize_bool_dnf(expr.left, env, negated=False, tc=tc, premises=premises)
+                r = _linearize_bool_dnf(expr.right, env, negated=False, tc=tc, premises=premises)
                 return _and_dnf(l, r) if (l is not None and r is not None) else None
             # De Morgan: !(A and B) <=> !A or !B
-            l = _linearize_bool_dnf(expr.left, env, negated=True)
-            r = _linearize_bool_dnf(expr.right, env, negated=True)
+            l = _linearize_bool_dnf(expr.left, env, negated=True, tc=tc, premises=premises)
+            r = _linearize_bool_dnf(expr.right, env, negated=True, tc=tc, premises=premises)
             return _or_dnf(l, r) if (l is not None and r is not None) else None
 
         if expr.op in ("or", "||"):
             if not negated:
-                l = _linearize_bool_dnf(expr.left, env, negated=False)
-                r = _linearize_bool_dnf(expr.right, env, negated=False)
+                l = _linearize_bool_dnf(expr.left, env, negated=False, tc=tc, premises=premises)
+                r = _linearize_bool_dnf(expr.right, env, negated=False, tc=tc, premises=premises)
                 return _or_dnf(l, r) if (l is not None and r is not None) else None
             # De Morgan: !(A or B) <=> !A and !B
-            l = _linearize_bool_dnf(expr.left, env, negated=True)
-            r = _linearize_bool_dnf(expr.right, env, negated=True)
+            l = _linearize_bool_dnf(expr.left, env, negated=True, tc=tc, premises=premises)
+            r = _linearize_bool_dnf(expr.right, env, negated=True, tc=tc, premises=premises)
             return _and_dnf(l, r) if (l is not None and r is not None) else None
 
         if expr.op in ("<", "<=", ">", ">=", "==", "!="):
-            l_brs = _linearize_arith_branches(expr.left, env)
-            r_brs = _linearize_arith_branches(expr.right, env)
+            l_brs = _linearize_arith_branches(expr.left, env, tc=tc, premises=premises)
+            r_brs = _linearize_arith_branches(expr.right, env, tc=tc, premises=premises)
             if l_brs is None or r_brs is None:
                 return None
             out: List[List[_Ineq]] = []
@@ -641,13 +784,16 @@ def _prove_implication(
     kind: str,
     fn_name: str,
     obligation_text: str,
+    tc: Optional[TypeCheckResult] = None,
+    havoc_syms: FrozenSet[str] = frozenset(),
+    result_abstracted: bool = False,
 ) -> Tuple[str, List[Dict[str, Any]], Optional[Dict[str, int]], int, str]:
     """Prove `premises => goal_expr` over Z^d.
 
     Returns `(status, certs, counterexample, total_cg_cuts, reason)`.
     """
     # Negate goal into DNF: to prove `premises => goal`, EVERY disjunct of `premises ∧ ¬goal` must be UNSAT!
-    neg_dnf = _linearize_bool_dnf(goal_expr, env, negated=True)
+    neg_dnf = _linearize_bool_dnf(goal_expr, env, negated=True, tc=tc, premises=premises)
     if neg_dnf is None:
         return TIER_RUNTIME, [], None, 0, "nonlinear_or_unsupported_contract"
 
@@ -658,6 +804,14 @@ def _prove_implication(
         st, cert_payload, cex, n_cg = _prove_system_infeasible_with_cg(system)
         total_cg += n_cg
         if st == "SAT_INT":
+            sys_vars: Set[str] = set()
+            for inq in system:
+                sys_vars.update(inq.vars())
+            neg_vars: Set[str] = set()
+            for inq in neg_conj:
+                neg_vars.update(inq.vars())
+            if (sys_vars & havoc_syms) or (result_abstracted and "result" in neg_vars):
+                return TIER_RUNTIME, [], None, total_cg, "overapproximated_or_unlinearized_state"
             return TIER_VIOLATED, [], cex, total_cg, "counterexample_found"
         if st == "UNKNOWN_INTEGRALITY_GAP":
             return TIER_RUNTIME, [], None, total_cg, "unknown_integrality_gap"
@@ -686,6 +840,7 @@ class _PathState:
     premises: Tuple[_Ineq, ...]
     env: Dict[str, _Aff]
     fresh_counter: int = 0
+    havoc_syms: FrozenSet[str] = frozenset()
 
     def clone_with(
         self,
@@ -693,31 +848,122 @@ class _PathState:
         add_premises: Sequence[_Ineq] = (),
         set_var: Optional[Tuple[str, _Aff]] = None,
         fresh_inc: int = 0,
+        add_havoc_syms: Sequence[str] = (),
     ) -> _PathState:
         new_env = dict(self.env)
         if set_var is not None:
             new_env[set_var[0]] = set_var[1]
+        new_havocs = (
+            self.havoc_syms | frozenset(add_havoc_syms)
+            if add_havoc_syms
+            else self.havoc_syms
+        )
         return _PathState(
             premises=self.premises + tuple(add_premises),
             env=new_env,
             fresh_counter=self.fresh_counter + fresh_inc,
+            havoc_syms=new_havocs,
         )
 
 
-def _collect_mutated_vars(blk: Block) -> Set[str]:
+def _extract_lvalue_base_names(expr: Expr) -> Tuple[Set[str], bool]:
+    """Return `(base_var_names, has_ptr_deref)` for an assignment target or `&` operand."""
+    if isinstance(expr, IdentExpr):
+        return ({expr.name}, False)
+    if isinstance(expr, (FieldExpr, TupleIndexExpr, IndexExpr)):
+        return _extract_lvalue_base_names(expr.target)
+    if isinstance(expr, CastExpr):
+        return _extract_lvalue_base_names(expr.expr)
+    if isinstance(expr, UnaryExpr) and expr.op == "*":
+        names, _ = _extract_lvalue_base_names(expr.operand)
+        return (names, True)
+    return (set(), False)
+
+
+def _collect_mutated_vars(blk: Block, tc: Optional[TypeCheckResult] = None) -> Set[str]:
     out: Set[str] = set()
+
+    def _walk_expr(e: Optional[Expr]) -> None:
+        if e is None:
+            return
+        if isinstance(e, Block):
+            _walk_b(e)
+        elif isinstance(e, (RawBlockExpr, RegionExpr)):
+            _walk_b(e.body)
+        elif isinstance(e, IfExpr):
+            _walk_expr(e.cond)
+            _walk_if(e)
+        elif isinstance(e, MatchExpr):
+            _walk_expr(e.scrutinee)
+            for arm in e.arms:
+                _walk_expr(arm.body)
+        elif isinstance(e, CallExpr):
+            _walk_expr(e.callee)
+            params = None
+            if tc is not None:
+                ct = tc.call_targets.get(id(e))
+                if ct is not None:
+                    if ct.name in tc.fns:
+                        params = tc.fns[ct.name].params
+                    elif ct.name in tc.extern_fns:
+                        params = tc.extern_fns[ct.name].params
+                    if ct.kind == "method" and isinstance(e.callee, FieldExpr):
+                        if params and (params[0].is_mut or params[0].by_ref):
+                            names, _ = _extract_lvalue_base_names(e.callee.target)
+                            out.update(names)
+            for idx, arg in enumerate(e.args):
+                _walk_expr(arg)
+                pinfo = params[idx] if (params is not None and idx < len(params)) else None
+                if pinfo is not None and isinstance(pinfo.ty, PtrTy) and pinfo.ty.is_const:
+                    continue
+                if isinstance(arg, UnaryExpr) and arg.op == "&":
+                    names, _ = _extract_lvalue_base_names(arg.operand)
+                    out.update(names)
+                elif pinfo is not None and pinfo.by_ref:
+                    names, _ = _extract_lvalue_base_names(arg)
+                    out.update(names)
+        elif isinstance(e, BinExpr):
+            _walk_expr(e.left)
+            _walk_expr(e.right)
+        elif isinstance(e, UnaryExpr):
+            _walk_expr(e.operand)
+        elif isinstance(e, CastExpr):
+            _walk_expr(e.expr)
+        elif isinstance(e, TernaryExpr):
+            _walk_expr(e.cond)
+            _walk_expr(e.then_expr)
+            _walk_expr(e.else_expr)
+        elif isinstance(e, (FieldExpr, TupleIndexExpr)):
+            _walk_expr(e.target)
+        elif isinstance(e, IndexExpr):
+            _walk_expr(e.target)
+            _walk_expr(e.index)
+        elif isinstance(e, (TupleExpr, ArrayLitExpr)):
+            for el in e.elems:
+                _walk_expr(el)
 
     def _walk_b(b: Block) -> None:
         for st in b.stmts:
-            if isinstance(st, AssignStmt) and isinstance(st.target, IdentExpr):
-                out.add(st.target.name)
+            if isinstance(st, AssignStmt):
+                names, _ = _extract_lvalue_base_names(st.target)
+                out.update(names)
+                _walk_expr(st.target)
+                _walk_expr(st.value)
+            elif isinstance(st, LetStmt):
+                _walk_expr(st.init)
+            elif isinstance(st, ReturnStmt):
+                _walk_expr(st.value)
             elif isinstance(st, WhileStmt):
+                _walk_expr(st.cond)
                 _walk_b(st.body)
             elif isinstance(st, ForStmt):
                 out.add(st.var)
+                _walk_expr(st.start)
+                _walk_expr(st.end)
                 _walk_b(st.body)
-            elif isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
-                _walk_if(st.expr)
+            elif isinstance(st, ExprStmt):
+                _walk_expr(st.expr)
+        _walk_expr(b.tail_expr)
 
     def _walk_if(ie: IfExpr) -> None:
         _walk_b(ie.then_block)
@@ -745,10 +991,138 @@ class _ContractVerifier:
         self.warnings: List[Diagnostic] = []
         self.errors = ErrorCollector(max_errors=50)
         self._havoc_id = 0
+        self._fn_path_truncated: bool = False
+        self._fn_var_types: Dict[str, Type] = {}
+        self._fn_addr_taken_vars: Set[str] = set()
 
     def _fresh_sym(self, base: str) -> str:
         self._havoc_id += 1
         return f"_{base}_{self._havoc_id}"
+
+    def _cap_states(self, states: List[_PathState]) -> List[_PathState]:
+        if len(states) > MAX_DNF_BRANCHES:
+            self._fn_path_truncated = True
+            return states[:MAX_DNF_BRANCHES]
+        return states
+
+    def _havoc_vars(self, ps: _PathState, var_names: Set[str]) -> _PathState:
+        if not var_names:
+            return ps
+        new_env = dict(ps.env)
+        extra_premises: List[_Ineq] = []
+        new_havocs: List[str] = []
+        for v in sorted(var_names):
+            sym = self._fresh_sym(v)
+            new_env[v] = _Aff.var(sym)
+            new_havocs.append(sym)
+            vty = self._fn_var_types.get(v)
+            if vty is not None:
+                self._add_type_bounds(sym, vty, extra_premises)
+        return _PathState(
+            premises=ps.premises + tuple(extra_premises),
+            env=new_env,
+            fresh_counter=ps.fresh_counter,
+            havoc_syms=ps.havoc_syms | frozenset(new_havocs),
+        )
+
+    def _havoc_var_in_state(self, ps: _PathState, var_name: str) -> _PathState:
+        return self._havoc_vars(ps, {var_name})
+
+    def _collect_call_mutated_vars(self, expr: Optional[Expr]) -> Set[str]:
+        """Collect variables potentially mutated via `&x` / `by_ref` args inside `expr`."""
+        mutated: Set[str] = set()
+        if expr is None:
+            return mutated
+
+        def _walk(e: Optional[Expr]) -> None:
+            if e is None:
+                return
+            if isinstance(e, CallExpr):
+                _walk(e.callee)
+                ct = self.tc.call_targets.get(id(e))
+                params = None
+                if ct is not None:
+                    if ct.name in self.tc.fns:
+                        params = self.tc.fns[ct.name].params
+                    elif ct.name in self.tc.extern_fns:
+                        params = self.tc.extern_fns[ct.name].params
+                    if ct.kind == "method" and isinstance(e.callee, FieldExpr):
+                        if params and (params[0].is_mut or params[0].by_ref):
+                            names, _ = _extract_lvalue_base_names(e.callee.target)
+                            mutated.update(names)
+                arg_offset = (
+                    1
+                    if (
+                        ct is not None
+                        and ct.kind == "method"
+                        and params is not None
+                        and len(params) == len(e.args) + 1
+                    )
+                    else 0
+                )
+                for idx, arg in enumerate(e.args):
+                    p_idx = idx + arg_offset
+                    pinfo = params[p_idx] if (params is not None and p_idx < len(params)) else None
+                    is_const_ptr = (
+                        pinfo is not None
+                        and isinstance(pinfo.ty, PtrTy)
+                        and pinfo.ty.is_const
+                    )
+                    if isinstance(arg, UnaryExpr) and arg.op == "&":
+                        names, _ = _extract_lvalue_base_names(arg.operand)
+                        if not is_const_ptr:
+                            mutated.update(names)
+                            self._fn_addr_taken_vars.update(names)
+                        _walk(arg.operand)
+                    else:
+                        if pinfo is not None and pinfo.by_ref and not is_const_ptr:
+                            names, _ = _extract_lvalue_base_names(arg)
+                            mutated.update(names)
+                        _walk(arg)
+                return
+            if isinstance(e, UnaryExpr):
+                if e.op == "&":
+                    names, _ = _extract_lvalue_base_names(e.operand)
+                    self._fn_addr_taken_vars.update(names)
+                _walk(e.operand)
+            elif isinstance(e, BinExpr):
+                _walk(e.left)
+                _walk(e.right)
+            elif isinstance(e, CastExpr):
+                _walk(e.expr)
+            elif isinstance(e, TernaryExpr):
+                _walk(e.cond)
+                _walk(e.then_expr)
+                _walk(e.else_expr)
+            elif isinstance(e, (FieldExpr, TupleIndexExpr)):
+                _walk(e.target)
+            elif isinstance(e, IndexExpr):
+                _walk(e.target)
+                _walk(e.index)
+            elif isinstance(e, (TupleExpr, ArrayLitExpr)):
+                for el in e.elems:
+                    _walk(el)
+            elif isinstance(e, IfExpr):
+                _walk(e.cond)
+                mutated.update(_collect_mutated_vars(e.then_block, self.tc))
+                if isinstance(e.else_branch, Block):
+                    mutated.update(_collect_mutated_vars(e.else_branch, self.tc))
+                elif isinstance(e.else_branch, IfExpr):
+                    _walk(e.else_branch)
+            elif isinstance(e, MatchExpr):
+                _walk(e.scrutinee)
+                for arm in e.arms:
+                    if isinstance(arm.body, Block):
+                        mutated.update(_collect_mutated_vars(arm.body, self.tc))
+                    else:
+                        _walk(arm.body)
+            elif isinstance(e, Block):
+                mutated.update(_collect_mutated_vars(e, self.tc))
+            elif isinstance(e, (RawBlockExpr, RegionExpr)):
+                mutated.update(_collect_mutated_vars(e.body, self.tc))
+
+        _walk(expr)
+        return mutated
 
     def _record_result(
         self,
@@ -768,6 +1142,12 @@ class _ContractVerifier:
         err_msg: str,
         related: Sequence[RelatedSpan] = (),
     ) -> None:
+        # Soundness guard (Fix 3): NEVER emit PROVED_FARKAS when any path was truncated!
+        if status == TIER_PROVED and self._fn_path_truncated:
+            status = TIER_RUNTIME
+            certs = []
+            reason = "path_limit_exceeded"
+
         self.records.append(
             ContractCheckRecord(
                 fn_name=fn_name,
@@ -840,7 +1220,15 @@ class _ContractVerifier:
             )
 
     def _add_type_bounds(self, name: str, ty: Type, premises: List[_Ineq]) -> None:
-        if is_unsigned_int_type(ty):
+        info = int_type_info(ty)
+        if info is None:
+            return
+        is_signed, width = info
+        if width <= 32:
+            lo, hi = int_type_bounds(ty)
+            premises.append(_Ineq.ge(_Aff.var(name), _Aff.lit(lo)))
+            premises.append(_Ineq.le(_Aff.var(name), _Aff.lit(hi)))
+        elif not is_signed:
             premises.append(_Ineq.ge(_Aff.var(name), _Aff.zero()))
 
     def verify_all(self) -> ContractVerificationReport:
@@ -863,9 +1251,14 @@ class _ContractVerifier:
         if not self._fn_has_any_contracts(fdef):
             return
 
+        self._fn_path_truncated = False
+        self._fn_var_types = {}
+        self._fn_addr_taken_vars = set()
+
         init_env: Dict[str, _Aff] = {}
         base_premises: List[_Ineq] = []
         for p in finfo.params:
+            self._fn_var_types[p.name] = p.ty
             if is_int_type(p.ty):
                 init_env[p.name] = _Aff.var(p.name)
                 self._add_type_bounds(p.name, p.ty, base_premises)
@@ -873,21 +1266,30 @@ class _ContractVerifier:
         # Build entry path states from `requires(...)` DNF
         states: List[_PathState] = [_PathState(premises=tuple(base_premises), env=dict(init_env))]
         for req_e in fdef.requires:
-            dnf = _linearize_bool_dnf(req_e, init_env, negated=False)
+            dnf = _linearize_bool_dnf(req_e, init_env, negated=False, tc=self.tc, premises=base_premises)
             if dnf is None:
                 # Non-linear requires: mark as runtime checked at entry
                 self.runtime_expr_ids.add(id(req_e))
                 continue
-            # Linear requires are verified at every call site; record proved on callee entry unless violated by caller
-            self.proved_expr_ids.add(id(req_e))
             new_states: List[_PathState] = []
+            truncated_here = False
             for st in states:
                 for conj in dnf:
                     new_states.append(st.clone_with(add_premises=conj))
                     if len(new_states) > MAX_DNF_BRANCHES:
+                        truncated_here = True
                         break
+                if truncated_here:
+                    break
+            if truncated_here:
+                self._fn_path_truncated = True
+                self.proved_expr_ids.discard(id(req_e))
+                self.runtime_expr_ids.add(id(req_e))
+            elif id(req_e) not in self.runtime_expr_ids:
+                # Linear requires are verified at every call site; record proved on callee entry unless violated by caller
+                self.proved_expr_ids.add(id(req_e))
             if new_states:
-                states = new_states[:MAX_DNF_BRANCHES]
+                states = self._cap_states(new_states)
 
         # Symbolically execute function body, checking call-site requires, loop invariants/decreases, and returns
         return_pairs: List[Tuple[_PathState, Optional[Expr]]] = []
@@ -910,12 +1312,15 @@ class _ContractVerifier:
             violated_cex: Optional[Dict[str, int]] = None
 
             for ret_st, ret_expr in return_pairs:
-                # Bind `result` to the return value expression (handling `if`/`ternary`/`min`/`max`/`abs`)
+                # Bind `result` to the return value expression (handling `if`/`match`/`ternary`/`min`/`max`/`abs`)
                 ret_branches: List[Tuple[_PathState, Optional[_Aff]]] = []
                 if ret_expr is None:
                     ret_branches.append((ret_st, None))
                 else:
                     self._expand_return_expr(ret_expr, ret_st, ret_branches)
+                    if len(ret_branches) > MAX_DNF_BRANCHES:
+                        self._fn_path_truncated = True
+                        ret_branches = ret_branches[:MAX_DNF_BRANCHES]
 
                 for b_st, res_aff in ret_branches:
                     check_env = dict(b_st.env)
@@ -928,6 +1333,8 @@ class _ContractVerifier:
                         check_premises.append(_Ineq.ge(res_v, res_aff))
                     else:
                         check_env["result"] = _Aff.var("result")
+                        if is_int_type(finfo.return_type):
+                            self._add_type_bounds("result", finfo.return_type, check_premises)
 
                     st_code, certs, cex, n_cg, reason = _prove_implication(
                         check_premises,
@@ -936,6 +1343,9 @@ class _ContractVerifier:
                         kind="contract_ensures",
                         fn_name=fdef.name,
                         obligation_text=ob_txt,
+                        tc=self.tc,
+                        havoc_syms=b_st.havoc_syms,
+                        result_abstracted=(res_aff is None),
                     )
                     total_cg += n_cg
                     if st_code == TIER_VIOLATED:
@@ -965,7 +1375,8 @@ class _ContractVerifier:
                     err_kind="contract_ensures_violated",
                     err_msg=f"postcondition `ensures({ob_txt})` violated in `{fdef.name}`",
                 )
-            elif any_runtime:
+            elif any_runtime or self._fn_path_truncated:
+                eff_reason = "path_limit_exceeded" if (self._fn_path_truncated and not any_runtime) else runtime_reason
                 self._record_result(
                     fn_name=fdef.name,
                     kind="contract_ensures",
@@ -976,7 +1387,7 @@ class _ContractVerifier:
                     certs=[],
                     cex=None,
                     cg_cuts=total_cg,
-                    reason=runtime_reason,
+                    reason=eff_reason,
                     err_code="E5205",
                     err_kind="nonlinear_contract_unproved",
                     err_msg="",
@@ -1011,14 +1422,18 @@ class _ContractVerifier:
                 ct = self.tc.call_targets.get(id(nd))
                 if ct is not None and ct.kind == "fn" and ct.name in contracted_fns:
                     return True
+                stack.append(nd.callee)
                 stack.extend(nd.args)
             elif isinstance(nd, Block):
                 stack.extend(nd.stmts)
                 if nd.tail_expr is not None:
                     stack.append(nd.tail_expr)
+            elif isinstance(nd, (RawBlockExpr, RegionExpr)):
+                stack.append(nd.body)
             elif isinstance(nd, LetStmt) and nd.init is not None:
                 stack.append(nd.init)
             elif isinstance(nd, AssignStmt):
+                stack.append(nd.target)
                 stack.append(nd.value)
             elif isinstance(nd, ExprStmt):
                 stack.append(nd.expr)
@@ -1029,6 +1444,10 @@ class _ContractVerifier:
                 stack.append(nd.then_block)
                 if nd.else_branch is not None:
                     stack.append(nd.else_branch)
+            elif isinstance(nd, MatchExpr):
+                stack.append(nd.scrutinee)
+                for arm in nd.arms:
+                    stack.append(arm.body)
             elif isinstance(nd, (WhileStmt, ForStmt)):
                 stack.append(nd.body)
             elif isinstance(nd, BinExpr):
@@ -1036,6 +1455,19 @@ class _ContractVerifier:
                 stack.append(nd.right)
             elif isinstance(nd, UnaryExpr):
                 stack.append(nd.operand)
+            elif isinstance(nd, CastExpr):
+                stack.append(nd.expr)
+            elif isinstance(nd, TernaryExpr):
+                stack.append(nd.cond)
+                stack.append(nd.then_expr)
+                stack.append(nd.else_expr)
+            elif isinstance(nd, (FieldExpr, TupleIndexExpr)):
+                stack.append(nd.target)
+            elif isinstance(nd, IndexExpr):
+                stack.append(nd.target)
+                stack.append(nd.index)
+            elif isinstance(nd, (TupleExpr, ArrayLitExpr)):
+                stack.extend(nd.elems)
         return False
 
     def _expand_return_expr(
@@ -1045,19 +1477,21 @@ class _ContractVerifier:
         out: List[Tuple[_PathState, Optional[_Aff]]],
     ) -> None:
         if isinstance(expr, IfExpr) and expr.else_branch is not None:
-            t_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=False)
-            f_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=True)
+            t_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=False, tc=self.tc, premises=st.premises)
+            f_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=True, tc=self.tc, premises=st.premises)
+            cond_muts = self._collect_call_mutated_vars(expr.cond)
+            base_st = self._havoc_vars(st, cond_muts) if cond_muts else st
             t_states = (
-                [st.clone_with(add_premises=c) for c in t_dnf]
+                [base_st.clone_with(add_premises=c) for c in t_dnf]
                 if t_dnf is not None
-                else [st]
+                else [base_st]
             )
             f_states = (
-                [st.clone_with(add_premises=c) for c in f_dnf]
+                [base_st.clone_with(add_premises=c) for c in f_dnf]
                 if f_dnf is not None
-                else [st]
+                else [base_st]
             )
-            for ts in t_states[:MAX_DNF_BRANCHES]:
+            for ts in self._cap_states(t_states):
                 sub_rets: List[Tuple[_PathState, Optional[Expr]]] = []
                 # Execute then block
                 f_ts = self._exec_block_simple(expr.then_block, [ts], sub_rets)
@@ -1067,7 +1501,7 @@ class _ContractVerifier:
                 if expr.then_block.tail_expr is not None:
                     for ft in f_ts:
                         self._expand_return_expr(expr.then_block.tail_expr, ft, out)
-            for fs in f_states[:MAX_DNF_BRANCHES]:
+            for fs in self._cap_states(f_states):
                 if isinstance(expr.else_branch, Block):
                     sub_rets2: List[Tuple[_PathState, Optional[Expr]]] = []
                     f_fs = self._exec_block_simple(expr.else_branch, [fs], sub_rets2)
@@ -1081,6 +1515,32 @@ class _ContractVerifier:
                     self._expand_return_expr(expr.else_branch, fs, out)
             return
 
+        if isinstance(expr, MatchExpr):
+            scr_aff = _linearize_arith(expr.scrutinee, st.env, tc=self.tc, premises=st.premises)
+            scr_muts = self._collect_call_mutated_vars(expr.scrutinee)
+            base_st = self._havoc_vars(st, scr_muts) if scr_muts else st
+            for arm in expr.arms:
+                arm_st = self._apply_match_pattern(arm.pattern, scr_aff, base_st)
+                if isinstance(arm.body, Block):
+                    sub_rets_m: List[Tuple[_PathState, Optional[Expr]]] = []
+                    f_ms = self._exec_block_simple(arm.body, [arm_st], sub_rets_m)
+                    for sr_st, sr_e in sub_rets_m:
+                        if sr_e is not None:
+                            self._expand_return_expr(sr_e, sr_st, out)
+                    if arm.body.tail_expr is not None:
+                        for fm in f_ms:
+                            self._expand_return_expr(arm.body.tail_expr, fm, out)
+                    elif not sub_rets_m:
+                        for fm in f_ms:
+                            out.append((fm, None))
+                else:
+                    self._expand_return_expr(arm.body, arm_st, out)
+            return
+
+        if isinstance(expr, (RawBlockExpr, RegionExpr)):
+            self._expand_return_expr(expr.body, st, out)
+            return
+
         if isinstance(expr, Block):
             sub_rets3: List[Tuple[_PathState, Optional[Expr]]] = []
             f_bs = self._exec_block_simple(expr, [st], sub_rets3)
@@ -1092,10 +1552,14 @@ class _ContractVerifier:
                     self._expand_return_expr(expr.tail_expr, fb, out)
             return
 
-        brs = _linearize_arith_branches(expr, st.env)
+        call_muts = self._collect_call_mutated_vars(expr)
+        brs = _linearize_arith_branches(expr, st.env, tc=self.tc, premises=st.premises)
         if brs is not None:
             for g, a in brs:
-                out.append((st.clone_with(add_premises=g), a))
+                nst = st.clone_with(add_premises=g)
+                if call_muts:
+                    nst = self._havoc_vars(nst, call_muts)
+                out.append((nst, a))
             return
         # If return expression is a call to a function with `ensures`, attach callee postconditions!
         if isinstance(expr, CallExpr):
@@ -1105,10 +1569,43 @@ class _ContractVerifier:
                 if callee_fd.ensures:
                     sym_r = self._fresh_sym("callres")
                     res_aff = _Aff.var(sym_r)
-                    extra_p = self._instantiate_callee_ensures(callee_fd, expr.args, st.env, res_aff)
-                    out.append((st.clone_with(add_premises=extra_p), res_aff))
+                    extra_p = self._instantiate_callee_ensures(
+                        callee_fd, expr.args, st.env, res_aff, premises=st.premises
+                    )
+                    nst = st.clone_with(add_premises=extra_p)
+                    if call_muts:
+                        nst = self._havoc_vars(nst, call_muts)
+                    out.append((nst, res_aff))
                     return
-        out.append((st, None))
+        nst_end = self._havoc_vars(st, call_muts) if call_muts else st
+        out.append((nst_end, None))
+
+    def _apply_match_pattern(
+        self, pattern: Any, scr_aff: Optional[_Aff], st: _PathState
+    ) -> _PathState:
+        """Refine `_PathState` with guard premises / bindings from a `switch`/`match` arm pattern."""
+        if isinstance(pattern, LitPat) and pattern.kind in ("int", "byte") and isinstance(pattern.value, int):
+            if scr_aff is not None:
+                val = _Aff.lit(pattern.value)
+                return st.clone_with(add_premises=[_Ineq.le(scr_aff, val), _Ineq.ge(scr_aff, val)])
+            return st
+        if isinstance(pattern, RangePat):
+            if (
+                scr_aff is not None
+                and isinstance(pattern.start.value, int)
+                and isinstance(pattern.end.value, int)
+            ):
+                lo = _Aff.lit(pattern.start.value)
+                hi = _Aff.lit(pattern.end.value)
+                hi_inq = _Ineq.le(scr_aff, hi) if pattern.inclusive else _Ineq.lt(scr_aff, hi)
+                return st.clone_with(add_premises=[_Ineq.ge(scr_aff, lo), hi_inq])
+            return st
+        if isinstance(pattern, VarPat) and id(pattern) not in self.tc.varpat_ctors:
+            if scr_aff is not None:
+                return st.clone_with(set_var=(pattern.name, scr_aff))
+            sym = self._fresh_sym(pattern.name)
+            return st.clone_with(set_var=(pattern.name, _Aff.var(sym)), add_havoc_syms=(sym,))
+        return st
 
     def _instantiate_callee_ensures(
         self,
@@ -1116,14 +1613,16 @@ class _ContractVerifier:
         args: Sequence[Expr],
         caller_env: Mapping[str, _Aff],
         res_aff: _Aff,
+        *,
+        premises: Sequence[_Ineq] = (),
     ) -> List[_Ineq]:
         sub_env: Dict[str, _Aff] = {"result": res_aff}
         for p, a in zip(callee.params, args):
-            aa = _linearize_arith(a, caller_env)
+            aa = _linearize_arith(a, caller_env, tc=self.tc, premises=premises)
             sub_env[p.name] = aa if aa is not None else _Aff.var(self._fresh_sym(p.name))
         out: List[_Ineq] = []
         for ens in callee.ensures:
-            dnf = _linearize_bool_dnf(ens, sub_env, negated=False)
+            dnf = _linearize_bool_dnf(ens, sub_env, negated=False, tc=self.tc, premises=premises)
             if dnf is not None and len(dnf) == 1:
                 out.extend(dnf[0])
         return out
@@ -1139,9 +1638,15 @@ class _ContractVerifier:
                 callee = self.fn_defs[ct.name]
                 if callee.requires:
                     call_env = dict(st.env)
+                    arg_havocs: Set[str] = set(st.havoc_syms)
                     for p, a in zip(callee.params, expr.args):
-                        aa = _linearize_arith(a, st.env)
-                        call_env[p.name] = aa if aa is not None else _Aff.var(self._fresh_sym(p.name))
+                        aa = _linearize_arith(a, st.env, tc=self.tc, premises=st.premises)
+                        if aa is not None:
+                            call_env[p.name] = aa
+                        else:
+                            sym = self._fresh_sym(p.name)
+                            call_env[p.name] = _Aff.var(sym)
+                            arg_havocs.add(sym)
                     for req in callee.requires:
                         ob_txt = f"{callee.name}: requires({format_expr_short(req)})"
                         status, certs, cex, n_cg, reason = _prove_implication(
@@ -1151,7 +1656,13 @@ class _ContractVerifier:
                             kind="contract_requires",
                             fn_name=fdef.name,
                             obligation_text=ob_txt,
+                            tc=self.tc,
+                            havoc_syms=frozenset(arg_havocs),
                         )
+                        if status == TIER_RUNTIME or (status == TIER_PROVED and self._fn_path_truncated):
+                            # Ensure callee retains its C11 runtime `requires` guard!
+                            self.proved_expr_ids.discard(id(req))
+                            self.runtime_expr_ids.add(id(req))
                         self._record_result(
                             fn_name=fdef.name,
                             kind="contract_requires",
@@ -1182,10 +1693,31 @@ class _ContractVerifier:
             self._check_expr_calls(fdef, expr.cond, st)
             self._check_expr_calls(fdef, expr.then_expr, st)
             self._check_expr_calls(fdef, expr.else_expr, st)
+        elif isinstance(expr, (FieldExpr, TupleIndexExpr)):
+            self._check_expr_calls(fdef, expr.target, st)
+        elif isinstance(expr, IndexExpr):
+            self._check_expr_calls(fdef, expr.target, st)
+            self._check_expr_calls(fdef, expr.index, st)
+        elif isinstance(expr, (TupleExpr, ArrayLitExpr)):
+            for el in expr.elems:
+                self._check_expr_calls(fdef, el, st)
+        elif isinstance(expr, Block):
+            self._check_block_calls_only(fdef, expr, st)
+        elif isinstance(expr, (RawBlockExpr, RegionExpr)):
+            self._check_block_calls_only(fdef, expr.body, st)
+        elif isinstance(expr, MatchExpr):
+            self._check_expr_calls(fdef, expr.scrutinee, st)
+            scr_aff = _linearize_arith(expr.scrutinee, st.env, tc=self.tc, premises=st.premises)
+            for arm in expr.arms:
+                arm_st = self._apply_match_pattern(arm.pattern, scr_aff, st)
+                if isinstance(arm.body, Block):
+                    self._check_block_calls_only(fdef, arm.body, arm_st)
+                else:
+                    self._check_expr_calls(fdef, arm.body, arm_st)
         elif isinstance(expr, IfExpr):
             self._check_expr_calls(fdef, expr.cond, st)
-            t_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=False)
-            f_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=True)
+            t_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=False, tc=self.tc, premises=st.premises)
+            f_dnf = _linearize_bool_dnf(expr.cond, st.env, negated=True, tc=self.tc, premises=st.premises)
             for g in (t_dnf if t_dnf is not None else [[]]):
                 ts = st.clone_with(add_premises=g)
                 self._check_block_calls_only(fdef, expr.then_block, ts)
@@ -1225,28 +1757,101 @@ class _ContractVerifier:
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
         if isinstance(stmt, LetStmt) and isinstance(stmt.bind, IdentBind) and stmt.init is not None:
+            bty = self.tc.bind_types.get(id(stmt.bind))
+            if bty is not None:
+                self._fn_var_types[stmt.bind.name] = bty
+            call_muts = self._collect_call_mutated_vars(stmt.init)
             nxt: List[_PathState] = []
             for ps in states:
-                brs = _linearize_arith_branches(stmt.init, ps.env)
+                brs = _linearize_arith_branches(stmt.init, ps.env, tc=self.tc, premises=ps.premises)
                 if brs is not None:
                     for g, a in brs:
-                        nxt.append(ps.clone_with(add_premises=g, set_var=(stmt.bind.name, a)))
+                        nst = ps.clone_with(add_premises=g, set_var=(stmt.bind.name, a))
+                        if call_muts:
+                            nst = self._havoc_vars(nst, call_muts)
+                        nxt.append(nst)
                 else:
-                    nxt.append(ps.clone_with(set_var=(stmt.bind.name, _Aff.var(self._fresh_sym(stmt.bind.name)))))
-            return nxt[:MAX_DNF_BRANCHES]
-        if isinstance(stmt, AssignStmt) and isinstance(stmt.target, IdentExpr):
-            nxt = []
+                    nst = self._havoc_var_in_state(ps, stmt.bind.name)
+                    if call_muts:
+                        nst = self._havoc_vars(nst, call_muts)
+                    nxt.append(nst)
+            return self._cap_states(nxt)
+        if isinstance(stmt, AssignStmt):
+            call_muts = self._collect_call_mutated_vars(stmt.value) | self._collect_call_mutated_vars(stmt.target)
+            if isinstance(stmt.target, IdentExpr):
+                nxt = []
+                for ps in states:
+                    rhs_e: Expr = stmt.value
+                    if stmt.op is not None:
+                        rhs_e = BinExpr(op=stmt.op, left=stmt.target, right=stmt.value, span=stmt.span)
+                    brs = _linearize_arith_branches(rhs_e, ps.env, tc=self.tc, premises=ps.premises)
+                    if brs is not None:
+                        for g, a in brs:
+                            nst = ps.clone_with(add_premises=g, set_var=(stmt.target.name, a))
+                            if call_muts:
+                                nst = self._havoc_vars(nst, call_muts)
+                            nxt.append(nst)
+                    else:
+                        nst = self._havoc_var_in_state(ps, stmt.target.name)
+                        if call_muts:
+                            nst = self._havoc_vars(nst, call_muts)
+                        nxt.append(nst)
+                return self._cap_states(nxt)
+            base_names, is_ptr_deref = _extract_lvalue_base_names(stmt.target)
+            affected = set(base_names) | call_muts
+            if is_ptr_deref:
+                affected |= self._fn_addr_taken_vars
+            out_h: List[_PathState] = []
             for ps in states:
-                rhs_e: Expr = stmt.value
-                if stmt.op is not None:
-                    rhs_e = BinExpr(op=stmt.op, left=stmt.target, right=stmt.value, span=stmt.span)
-                brs = _linearize_arith_branches(rhs_e, ps.env)
-                if brs is not None:
-                    for g, a in brs:
-                        nxt.append(ps.clone_with(add_premises=g, set_var=(stmt.target.name, a)))
-                else:
-                    nxt.append(ps.clone_with(set_var=(stmt.target.name, _Aff.var(self._fresh_sym(stmt.target.name)))))
-            return nxt[:MAX_DNF_BRANCHES]
+                eff = affected | (set(ps.env.keys()) if is_ptr_deref else set())
+                out_h.append(self._havoc_vars(ps, eff))
+            return out_h
+        if isinstance(stmt, ExprStmt):
+            if isinstance(stmt.expr, IfExpr):
+                out_i: List[_PathState] = []
+                for ps in states:
+                    cond_muts = self._collect_call_mutated_vars(stmt.expr.cond)
+                    t_dnf = _linearize_bool_dnf(stmt.expr.cond, ps.env, negated=False, tc=self.tc, premises=ps.premises)
+                    f_dnf = _linearize_bool_dnf(stmt.expr.cond, ps.env, negated=True, tc=self.tc, premises=ps.premises)
+                    base_ps = self._havoc_vars(ps, cond_muts) if cond_muts else ps
+                    t_in = [base_ps.clone_with(add_premises=g) for g in t_dnf] if t_dnf is not None else [base_ps]
+                    f_in = [base_ps.clone_with(add_premises=g) for g in f_dnf] if f_dnf is not None else [base_ps]
+                    out_i.extend(self._exec_block_simple(stmt.expr.then_block, self._cap_states(t_in), return_pairs))
+                    if stmt.expr.else_branch is None:
+                        out_i.extend(self._cap_states(f_in))
+                    elif isinstance(stmt.expr.else_branch, Block):
+                        out_i.extend(self._exec_block_simple(stmt.expr.else_branch, self._cap_states(f_in), return_pairs))
+                    else:
+                        out_i.extend(
+                            self._exec_stmt_no_fn(
+                                ExprStmt(expr=stmt.expr.else_branch, span=stmt.expr.else_branch.span),
+                                self._cap_states(f_in),
+                                return_pairs,
+                            )
+                        )
+                return self._cap_states(out_i)
+            if isinstance(stmt.expr, MatchExpr):
+                out_m: List[_PathState] = []
+                for ps in states:
+                    scr_aff = _linearize_arith(stmt.expr.scrutinee, ps.env, tc=self.tc, premises=ps.premises)
+                    scr_muts = self._collect_call_mutated_vars(stmt.expr.scrutinee)
+                    base_ps = self._havoc_vars(ps, scr_muts) if scr_muts else ps
+                    for arm in stmt.expr.arms:
+                        arm_ps = self._apply_match_pattern(arm.pattern, scr_aff, base_ps)
+                        if isinstance(arm.body, Block):
+                            out_m.extend(self._exec_block_simple(arm.body, [arm_ps], return_pairs))
+                        else:
+                            arm_muts = self._collect_call_mutated_vars(arm.body)
+                            out_m.append(self._havoc_vars(arm_ps, arm_muts) if arm_muts else arm_ps)
+                return self._cap_states(out_m)
+            if isinstance(stmt.expr, Block):
+                return self._exec_block_simple(stmt.expr, states, return_pairs)
+            if isinstance(stmt.expr, (RawBlockExpr, RegionExpr)):
+                return self._exec_block_simple(stmt.expr.body, states, return_pairs)
+            call_muts = self._collect_call_mutated_vars(stmt.expr)
+            if call_muts:
+                return [self._havoc_vars(ps, call_muts) for ps in states]
+            return states
         if isinstance(stmt, ReturnStmt):
             for ps in states:
                 return_pairs.append((ps, stmt.value))
@@ -1275,53 +1880,109 @@ class _ContractVerifier:
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
         if isinstance(stmt, LetStmt) and isinstance(stmt.bind, IdentBind):
+            bty = self.tc.bind_types.get(id(stmt.bind))
+            if bty is not None:
+                self._fn_var_types[stmt.bind.name] = bty
             nxt: List[_PathState] = []
             for ps in states:
                 if stmt.init is not None:
                     self._check_expr_calls(fdef, stmt.init, ps)
-                    if isinstance(stmt.init, IfExpr) and stmt.init.else_branch is not None:
+                    call_muts = self._collect_call_mutated_vars(stmt.init)
+                    if (isinstance(stmt.init, IfExpr) and stmt.init.else_branch is not None) or isinstance(
+                        stmt.init, MatchExpr
+                    ):
                         tmp_rets: List[Tuple[_PathState, Optional[_Aff]]] = []
                         self._expand_return_expr(stmt.init, ps, tmp_rets)
                         for b_st, a in tmp_rets:
-                            aff = a if a is not None else _Aff.var(self._fresh_sym(stmt.bind.name))
-                            nxt.append(b_st.clone_with(set_var=(stmt.bind.name, aff)))
+                            if a is not None:
+                                nst = b_st.clone_with(set_var=(stmt.bind.name, a))
+                            else:
+                                nst = self._havoc_var_in_state(b_st, stmt.bind.name)
+                            nxt.append(nst)
                         continue
-                    brs = _linearize_arith_branches(stmt.init, ps.env)
+                    brs = _linearize_arith_branches(stmt.init, ps.env, tc=self.tc, premises=ps.premises)
                     if brs is not None:
                         for g, a in brs:
-                            nxt.append(ps.clone_with(add_premises=g, set_var=(stmt.bind.name, a)))
+                            nst = ps.clone_with(add_premises=g, set_var=(stmt.bind.name, a))
+                            if call_muts:
+                                nst = self._havoc_vars(nst, call_muts)
+                            nxt.append(nst)
                     elif isinstance(stmt.init, CallExpr):
                         ct = self.tc.call_targets.get(id(stmt.init))
-                        sym = _Aff.var(self._fresh_sym(stmt.bind.name))
+                        sym_name = self._fresh_sym(stmt.bind.name)
+                        sym = _Aff.var(sym_name)
                         extra: List[_Ineq] = []
+                        has_callee_ens = False
                         if ct is not None and ct.kind == "fn" and ct.name in self.fn_defs:
-                            extra = self._instantiate_callee_ensures(
-                                self.fn_defs[ct.name], stmt.init.args, ps.env, sym
-                            )
-                        nxt.append(ps.clone_with(add_premises=extra, set_var=(stmt.bind.name, sym)))
+                            if self.fn_defs[ct.name].ensures:
+                                has_callee_ens = True
+                                extra = self._instantiate_callee_ensures(
+                                    self.fn_defs[ct.name], stmt.init.args, ps.env, sym, premises=ps.premises
+                                )
+                        if bty is not None:
+                            self._add_type_bounds(sym_name, bty, extra)
+                        nst = ps.clone_with(
+                            add_premises=extra,
+                            set_var=(stmt.bind.name, sym),
+                            add_havoc_syms=() if has_callee_ens else (sym_name,),
+                        )
+                        if call_muts:
+                            nst = self._havoc_vars(nst, call_muts)
+                        nxt.append(nst)
                     else:
-                        nxt.append(ps.clone_with(set_var=(stmt.bind.name, _Aff.var(self._fresh_sym(stmt.bind.name)))))
+                        nst = self._havoc_var_in_state(ps, stmt.bind.name)
+                        if call_muts:
+                            nst = self._havoc_vars(nst, call_muts)
+                        nxt.append(nst)
                 else:
                     nxt.append(ps)
-            return nxt[:MAX_DNF_BRANCHES]
+            return self._cap_states(nxt)
 
         if isinstance(stmt, AssignStmt):
             for ps in states:
+                self._check_expr_calls(fdef, stmt.target, ps)
                 self._check_expr_calls(fdef, stmt.value, ps)
+            call_muts = self._collect_call_mutated_vars(stmt.value) | self._collect_call_mutated_vars(stmt.target)
             if isinstance(stmt.target, IdentExpr):
                 nxt = []
                 for ps in states:
                     rhs_e: Expr = stmt.value
                     if stmt.op is not None:
                         rhs_e = BinExpr(op=stmt.op, left=stmt.target, right=stmt.value, span=stmt.span)
-                    brs = _linearize_arith_branches(rhs_e, ps.env)
+                    if (isinstance(rhs_e, IfExpr) and rhs_e.else_branch is not None) or isinstance(
+                        rhs_e, MatchExpr
+                    ):
+                        tmp_rets2: List[Tuple[_PathState, Optional[_Aff]]] = []
+                        self._expand_return_expr(rhs_e, ps, tmp_rets2)
+                        for b_st, a in tmp_rets2:
+                            if a is not None:
+                                nxt.append(b_st.clone_with(set_var=(stmt.target.name, a)))
+                            else:
+                                nxt.append(self._havoc_var_in_state(b_st, stmt.target.name))
+                        continue
+                    brs = _linearize_arith_branches(rhs_e, ps.env, tc=self.tc, premises=ps.premises)
                     if brs is not None:
                         for g, a in brs:
-                            nxt.append(ps.clone_with(add_premises=g, set_var=(stmt.target.name, a)))
+                            nst = ps.clone_with(add_premises=g, set_var=(stmt.target.name, a))
+                            if call_muts:
+                                nst = self._havoc_vars(nst, call_muts)
+                            nxt.append(nst)
                     else:
-                        nxt.append(ps.clone_with(set_var=(stmt.target.name, _Aff.var(self._fresh_sym(stmt.target.name)))))
-                return nxt[:MAX_DNF_BRANCHES]
-            return states
+                        nst = self._havoc_var_in_state(ps, stmt.target.name)
+                        if call_muts:
+                            nst = self._havoc_vars(nst, call_muts)
+                        nxt.append(nst)
+                return self._cap_states(nxt)
+            # Non-IdentExpr target (`s.field = ...`, `a[i] = ...`, `*p = ...`): havoc affected base vars!
+            base_names, is_ptr_deref = _extract_lvalue_base_names(stmt.target)
+            affected = set(base_names) | call_muts
+            if is_ptr_deref:
+                affected |= self._fn_addr_taken_vars
+            nxt_non_id: List[_PathState] = []
+            for ps in states:
+                eff = affected | (set(ps.env.keys()) if is_ptr_deref else set())
+                nxt_non_id.append(self._havoc_vars(ps, eff))
+            return nxt_non_id
 
         if isinstance(stmt, ReturnStmt):
             for ps in states:
@@ -1332,8 +1993,31 @@ class _ContractVerifier:
         if isinstance(stmt, ExprStmt):
             if isinstance(stmt.expr, IfExpr):
                 return self._exec_if_stmt(fdef, stmt.expr, states, return_pairs)
+            if isinstance(stmt.expr, MatchExpr):
+                return self._exec_match_stmt(fdef, stmt.expr, states, return_pairs)
+            if isinstance(stmt.expr, Block):
+                cur_b = self._exec_block(fdef, stmt.expr, states, return_pairs)
+                if stmt.expr.tail_expr is not None:
+                    tail_muts = self._collect_call_mutated_vars(stmt.expr.tail_expr)
+                    for ps in cur_b:
+                        self._check_expr_calls(fdef, stmt.expr.tail_expr, ps)
+                    if tail_muts:
+                        cur_b = [self._havoc_vars(ps, tail_muts) for ps in cur_b]
+                return cur_b
+            if isinstance(stmt.expr, (RawBlockExpr, RegionExpr)):
+                cur_r = self._exec_block(fdef, stmt.expr.body, states, return_pairs)
+                if stmt.expr.body.tail_expr is not None:
+                    tail_muts = self._collect_call_mutated_vars(stmt.expr.body.tail_expr)
+                    for ps in cur_r:
+                        self._check_expr_calls(fdef, stmt.expr.body.tail_expr, ps)
+                    if tail_muts:
+                        cur_r = [self._havoc_vars(ps, tail_muts) for ps in cur_r]
+                return cur_r
+            call_muts = self._collect_call_mutated_vars(stmt.expr)
             for ps in states:
                 self._check_expr_calls(fdef, stmt.expr, ps)
+            if call_muts:
+                return [self._havoc_vars(ps, call_muts) for ps in states]
             return states
 
         if isinstance(stmt, WhileStmt):
@@ -1344,6 +2028,41 @@ class _ContractVerifier:
 
         return states
 
+    def _exec_match_stmt(
+        self,
+        fdef: FnDef,
+        expr: MatchExpr,
+        states: List[_PathState],
+        return_pairs: List[Tuple[_PathState, Optional[Expr]]],
+    ) -> List[_PathState]:
+        """Symbolically execute EVERY arm of `switch`/`MatchExpr`, checking calls and merging mutations."""
+        out: List[_PathState] = []
+        scr_muts = self._collect_call_mutated_vars(expr.scrutinee)
+        for ps in states:
+            self._check_expr_calls(fdef, expr.scrutinee, ps)
+            scr_aff = _linearize_arith(expr.scrutinee, ps.env, tc=self.tc, premises=ps.premises)
+            base_ps = self._havoc_vars(ps, scr_muts) if scr_muts else ps
+            for arm in expr.arms:
+                arm_ps = self._apply_match_pattern(arm.pattern, scr_aff, base_ps)
+                if isinstance(arm.body, Block):
+                    arm_out = self._exec_block(fdef, arm.body, [arm_ps], return_pairs)
+                    if arm.body.tail_expr is not None:
+                        tail_muts = self._collect_call_mutated_vars(arm.body.tail_expr)
+                        for ap in arm_out:
+                            self._check_expr_calls(fdef, arm.body.tail_expr, ap)
+                        if tail_muts:
+                            arm_out = [self._havoc_vars(ap, tail_muts) for ap in arm_out]
+                    out.extend(arm_out)
+                elif isinstance(arm.body, IfExpr):
+                    out.extend(self._exec_if_stmt(fdef, arm.body, [arm_ps], return_pairs))
+                elif isinstance(arm.body, MatchExpr):
+                    out.extend(self._exec_match_stmt(fdef, arm.body, [arm_ps], return_pairs))
+                else:
+                    self._check_expr_calls(fdef, arm.body, arm_ps)
+                    arm_muts = self._collect_call_mutated_vars(arm.body)
+                    out.append(self._havoc_vars(arm_ps, arm_muts) if arm_muts else arm_ps)
+        return self._cap_states(out)
+
     def _exec_if_stmt(
         self,
         fdef: FnDef,
@@ -1352,21 +2071,23 @@ class _ContractVerifier:
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
         out: List[_PathState] = []
+        cond_muts = self._collect_call_mutated_vars(expr.cond)
         for ps in states:
             self._check_expr_calls(fdef, expr.cond, ps)
-            t_dnf = _linearize_bool_dnf(expr.cond, ps.env, negated=False)
-            f_dnf = _linearize_bool_dnf(expr.cond, ps.env, negated=True)
-            t_in = [ps.clone_with(add_premises=g) for g in t_dnf] if t_dnf is not None else [ps]
-            f_in = [ps.clone_with(add_premises=g) for g in f_dnf] if f_dnf is not None else [ps]
+            t_dnf = _linearize_bool_dnf(expr.cond, ps.env, negated=False, tc=self.tc, premises=ps.premises)
+            f_dnf = _linearize_bool_dnf(expr.cond, ps.env, negated=True, tc=self.tc, premises=ps.premises)
+            base_ps = self._havoc_vars(ps, cond_muts) if cond_muts else ps
+            t_in = [base_ps.clone_with(add_premises=g) for g in t_dnf] if t_dnf is not None else [base_ps]
+            f_in = [base_ps.clone_with(add_premises=g) for g in f_dnf] if f_dnf is not None else [base_ps]
 
-            out.extend(self._exec_block(fdef, expr.then_block, t_in[:MAX_DNF_BRANCHES], return_pairs))
+            out.extend(self._exec_block(fdef, expr.then_block, self._cap_states(t_in), return_pairs))
             if expr.else_branch is None:
-                out.extend(f_in[:MAX_DNF_BRANCHES])
+                out.extend(self._cap_states(f_in))
             elif isinstance(expr.else_branch, Block):
-                out.extend(self._exec_block(fdef, expr.else_branch, f_in[:MAX_DNF_BRANCHES], return_pairs))
+                out.extend(self._exec_block(fdef, expr.else_branch, self._cap_states(f_in), return_pairs))
             else:
-                out.extend(self._exec_if_stmt(fdef, expr.else_branch, f_in[:MAX_DNF_BRANCHES], return_pairs))
-        return out[:MAX_DNF_BRANCHES]
+                out.extend(self._exec_if_stmt(fdef, expr.else_branch, self._cap_states(f_in), return_pairs))
+        return self._cap_states(out)
 
     def _verify_while_loop(
         self,
@@ -1375,15 +2096,12 @@ class _ContractVerifier:
         entry_states: List[_PathState],
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
-        mut_vars = _collect_mutated_vars(stmt.body)
+        mut_vars = _collect_mutated_vars(stmt.body, self.tc) | self._collect_call_mutated_vars(stmt.cond)
         if not stmt.invariants and stmt.decreases is None:
             # No loop contracts: havoc mutated variables and still check calls inside body
             havoc_states: List[_PathState] = []
             for ps in entry_states:
-                new_env = dict(ps.env)
-                for mv in mut_vars:
-                    new_env[mv] = _Aff.var(self._fresh_sym(mv))
-                hs = _PathState(premises=ps.premises, env=new_env)
+                hs = self._havoc_vars(ps, mut_vars)
                 self._check_block_calls_only(fdef, stmt.body, hs)
                 havoc_states.append(hs)
             return havoc_states
@@ -1404,6 +2122,8 @@ class _ContractVerifier:
                     kind="loop_invariant_init",
                     fn_name=fdef.name,
                     obligation_text=ob_txt,
+                    tc=self.tc,
+                    havoc_syms=ps.havoc_syms,
                 )
                 tot_cg += n_cg
                 if st_c == TIER_VIOLATED:
@@ -1473,27 +2193,31 @@ class _ContractVerifier:
             for inq in entry_states[0].premises:
                 if not (inq.vars() & mut_vars):
                     outer_inv_premises.append(inq)
+        for mv in sorted(mut_vars):
+            vty = self._fn_var_types.get(mv)
+            if vty is not None:
+                self._add_type_bounds(mv, vty, outer_inv_premises)
 
         ind_states: List[_PathState] = [_PathState(premises=tuple(outer_inv_premises), env=dict(base_env))]
         for inv in stmt.invariants:
-            dnf = _linearize_bool_dnf(inv, base_env, negated=False)
+            dnf = _linearize_bool_dnf(inv, base_env, negated=False, tc=self.tc, premises=outer_inv_premises)
             if dnf is not None:
                 nxt_s: List[_PathState] = []
                 for ps in ind_states:
                     for c in dnf:
                         nxt_s.append(ps.clone_with(add_premises=c))
-                ind_states = nxt_s[:MAX_DNF_BRANCHES]
+                ind_states = self._cap_states(nxt_s)
 
         # Enter loop body under `invariant ∧ cond`
         guard_states: List[_PathState] = []
         for ps in ind_states:
-            g_dnf = _linearize_bool_dnf(stmt.cond, ps.env, negated=False)
+            g_dnf = _linearize_bool_dnf(stmt.cond, ps.env, negated=False, tc=self.tc, premises=ps.premises)
             if g_dnf is not None:
                 for c in g_dnf:
                     guard_states.append(ps.clone_with(add_premises=c))
             else:
                 guard_states.append(ps)
-        guard_states = guard_states[:MAX_DNF_BRANCHES]
+        guard_states = self._cap_states(guard_states)
 
         # 2a. Check `decreases >= 0` on pre-state (under `invariant ∧ cond`)
         pre_dec_vals: List[Tuple[_PathState, Optional[_Aff]]] = []
@@ -1507,7 +2231,7 @@ class _ContractVerifier:
                 span=dec_e.span,
             )
             for gs in guard_states:
-                pre_aff = _linearize_arith(dec_e, gs.env)
+                pre_aff = _linearize_arith(dec_e, gs.env, tc=self.tc, premises=gs.premises)
                 pre_dec_vals.append((gs, pre_aff))
                 st_c, certs, cex, n_cg, reason = _prove_implication(
                     gs.premises,
@@ -1516,6 +2240,8 @@ class _ContractVerifier:
                     kind="loop_decreases",
                     fn_name=fdef.name,
                     obligation_text=f"decreases({dec_txt}) >= 0",
+                    tc=self.tc,
+                    havoc_syms=gs.havoc_syms,
                 )
                 if st_c == TIER_VIOLATED:
                     self._record_result(
@@ -1559,6 +2285,8 @@ class _ContractVerifier:
                     kind="loop_invariant_step",
                     fn_name=fdef.name,
                     obligation_text=ob_txt,
+                    tc=self.tc,
+                    havoc_syms=ps_post.havoc_syms,
                 )
                 tot_cg += n_cg
                 if st_c == TIER_VIOLATED:
@@ -1629,18 +2357,22 @@ class _ContractVerifier:
             any_rt = False
             rt_reason = ""
             for ps_post, pre_aff in post_states:
-                post_aff = _linearize_arith(dec_e, ps_post.env)
+                post_aff = _linearize_arith(dec_e, ps_post.env, tc=self.tc, premises=ps_post.premises)
                 if pre_aff is None or post_aff is None:
                     any_rt = True
                     rt_reason = "nonlinear_decreases"
                     continue
                 # Prove post_aff <= pre_aff - 1  <=>  premises ∧ (post_aff >= pre_aff) is UNSAT
                 neg_descent = _Ineq.ge(post_aff, pre_aff)
-                st_s, cert_pl, cex, n_cg = _prove_system_infeasible_with_cg(
-                    list(ps_post.premises) + [neg_descent]
-                )
+                sys_dec = list(ps_post.premises) + [neg_descent]
+                st_s, cert_pl, cex, n_cg = _prove_system_infeasible_with_cg(sys_dec)
                 tot_cg += n_cg
                 if st_s == "SAT_INT":
+                    sys_vars = set().union(*(inq.vars() for inq in sys_dec))
+                    if sys_vars & ps_post.havoc_syms:
+                        any_rt = True
+                        rt_reason = "overapproximated_or_unlinearized_state"
+                        continue
                     viol_cex = cex
                     break
                 if st_s == "UNKNOWN_INTEGRALITY_GAP":
@@ -1712,13 +2444,13 @@ class _ContractVerifier:
         # 3. Post-loop exit states: `invariant ∧ ¬cond`
         exit_states: List[_PathState] = []
         for ps in ind_states:
-            ng_dnf = _linearize_bool_dnf(stmt.cond, ps.env, negated=True)
+            ng_dnf = _linearize_bool_dnf(stmt.cond, ps.env, negated=True, tc=self.tc, premises=ps.premises)
             if ng_dnf is not None:
                 for c in ng_dnf:
                     exit_states.append(ps.clone_with(add_premises=c))
             else:
                 exit_states.append(ps)
-        return exit_states[:MAX_DNF_BRANCHES]
+        return self._cap_states(exit_states)
 
     def _verify_for_loop(
         self,
@@ -1728,14 +2460,11 @@ class _ContractVerifier:
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
         """Desugar `for v in start..end` into equivalent init/step/decreases check."""
-        mut_vars = _collect_mutated_vars(stmt.body) | {stmt.var}
+        mut_vars = _collect_mutated_vars(stmt.body, self.tc) | {stmt.var}
         if not stmt.invariants and stmt.decreases is None:
             havoc_states: List[_PathState] = []
             for ps in entry_states:
-                new_env = dict(ps.env)
-                for mv in mut_vars:
-                    new_env[mv] = _Aff.var(self._fresh_sym(mv))
-                hs = _PathState(premises=ps.premises, env=new_env)
+                hs = self._havoc_vars(ps, mut_vars)
                 self._check_block_calls_only(fdef, stmt.body, hs)
                 havoc_states.append(hs)
             return havoc_states
@@ -1758,7 +2487,7 @@ class _ContractVerifier:
         # Bind loop var `stmt.var = stmt.start` on entry states
         for_entry: List[_PathState] = []
         for ps in entry_states:
-            lo_aff = _linearize_arith(stmt.start, ps.env)
+            lo_aff = _linearize_arith(stmt.start, ps.env, tc=self.tc, premises=ps.premises)
             if lo_aff is not None:
                 for_entry.append(ps.clone_with(set_var=(stmt.var, lo_aff)))
             else:
