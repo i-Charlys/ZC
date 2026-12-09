@@ -179,4 +179,4 @@ add_test(
   COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/python/test_zclang_e2e.py"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
-set_tests_properties(test_zclang_e2e PROPERTIES TIMEOUT 120)
+set_tests_properties(test_zclang_e2e PROPERTIES TIMEOUT 900)

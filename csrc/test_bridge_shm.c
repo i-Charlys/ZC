@@ -519,6 +519,12 @@ static void test_live_adversarial_toctou_attack(void) {
     assert(pthread_create(&thr, NULL, hostile_attacker_thread, &actx) == 0);
 #endif
 
+    /* Wait until attacker thread has actually started mutating shared slots
+     * (prevents 2-core CI VM startup race where receiver finishes before attacker runs). */
+    while (zc_bridge_u64_load_acq(&actx.attack_rounds) < 64u) {
+        zc_bridge_cpu_relax();
+    }
+
     uint64_t ok_cnt = 0u;
     uint64_t err_magic = 0u;
     uint64_t err_schema = 0u;
@@ -530,7 +536,11 @@ static void test_live_adversarial_toctou_attack(void) {
     uint64_t prev_accepted_seq = hdr.seq;
 
     uint32_t iter;
-    for (iter = 0u; iter < TOCTOU_ITERS; ++iter) {
+    for (iter = 0u; iter < TOCTOU_ITERS * 4u; ++iter) {
+        if (iter >= TOCTOU_ITERS &&
+            (err_magic + err_schema + err_len + err_tag + err_replay) > 0u) {
+            break;
+        }
         memset(&hdr, 0, sizeof(hdr));
         int32_t rc = zc_bridge_recv_untrusted(&ch, priv_buf, sizeof(priv_buf), &hdr);
         if (rc == ZC_BRIDGE_OK) {
