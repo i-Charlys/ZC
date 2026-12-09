@@ -85,7 +85,9 @@ foreach(t IN ITEMS
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
-     OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for")
+     OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for"
+     OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
+     OR t STREQUAL "test_gpu_runtime")
     target_link_libraries(${t} PRIVATE Threads::Threads)
   endif()
   if(WIN32 AND (t STREQUAL "test_syscall_batch" OR t STREQUAL "test_io_uring" OR t STREQUAL "test_dataplane"))
@@ -116,6 +118,7 @@ foreach(t IN ITEMS
     target_link_libraries(${t} PRIVATE m)
   endif()
   add_test(NAME ${t} COMMAND ${t})
+  set_tests_properties(${t} PROPERTIES TIMEOUT 60)
 endforeach()
 
 if(NOT WIN32)
@@ -126,6 +129,7 @@ if(NOT WIN32)
     target_link_libraries(${t} PRIVATE zc_runtime_headers Threads::Threads m)
     target_compile_options(${t} PRIVATE -UNDEBUG -Wpedantic)
     add_test(NAME ${t} COMMAND ${t})
+    set_tests_properties(${t} PROPERTIES TIMEOUT 60)
   endforeach()
 endif()
 
@@ -145,6 +149,7 @@ else()
   target_link_libraries(test_zclang_rt PRIVATE m)
 endif()
 add_test(NAME test_zclang_rt COMMAND test_zclang_rt)
+set_tests_properties(test_zclang_rt PROPERTIES TIMEOUT 60)
 
 add_executable(zc-native native_zc/zc_native.c)
 if(MSVC)
@@ -164,6 +169,7 @@ if(NOT WIN32)
   )
   set_tests_properties(test_zc_native PROPERTIES
     ENVIRONMENT "ZC_NATIVE_BIN=$<TARGET_FILE:zc-native>"
+    TIMEOUT 60
   )
 endif()
 
@@ -173,3 +179,4 @@ add_test(
   COMMAND Python3::Interpreter -B "${CMAKE_CURRENT_SOURCE_DIR}/python/test_zclang_e2e.py"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
+set_tests_properties(test_zclang_e2e PROPERTIES TIMEOUT 120)
