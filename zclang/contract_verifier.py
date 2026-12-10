@@ -87,6 +87,10 @@ from zclang.typesys import (
     parse_int_prim_name,
 )
 from zclang.aara_verifier import clear_denominators, solve_lp_exact_q
+from zclang.hybrid_cert import (
+    HybridLdlFarkasCert,
+    prove_hybrid_ldl_farkas,
+)
 from zclang.sos_cert import (
     Poly,
     SosLdlCertificate,
@@ -1176,19 +1180,49 @@ def _prove_poly_in_range(
     if poly.degree() > 2:
         return False
     lin_guards = [_ineq_to_guard_poly(inq) for inq in premises]
+    lo_poly = poly.sub(Poly.const(lo))
     lo_cert = prove_quadratic_nonneg(
-        poly.sub(Poly.const(lo)),
+        lo_poly,
         linear_guards=lin_guards,
         quad_guards=quad_premises,
     )
     if lo_cert is None:
-        return False
+        v_set: Set[str] = set()
+        for inq in premises:
+            v_set.update(inq.vars())
+        v_ord = sorted(v_set)
+        A_p, b_p = _build_matrix(premises, v_ord)
+        if prove_hybrid_ldl_farkas(
+            lo_poly,
+            vars_order=v_ord,
+            A=A_p,
+            b=b_p,
+            quad_guards=quad_premises,
+            allow_int_ceiling=True,
+        ) is None:
+            return False
+    hi_poly = Poly.const(hi).sub(poly)
     hi_cert = prove_quadratic_nonneg(
-        Poly.const(hi).sub(poly),
+        hi_poly,
         linear_guards=lin_guards,
         quad_guards=quad_premises,
     )
-    return hi_cert is not None
+    if hi_cert is None:
+        v_set2: Set[str] = set()
+        for inq in premises:
+            v_set2.update(inq.vars())
+        v_ord2 = sorted(v_set2)
+        A_p2, b_p2 = _build_matrix(premises, v_ord2)
+        if prove_hybrid_ldl_farkas(
+            hi_poly,
+            vars_order=v_ord2,
+            A=A_p2,
+            b=b_p2,
+            quad_guards=quad_premises,
+            allow_int_ceiling=True,
+        ) is None:
+            return False
+    return True
 
 
 def _polynomialize_arith(
@@ -1420,25 +1454,55 @@ def _try_prove_implication_sos(
         return None
 
     lin_guards = [_ineq_to_guard_poly(inq) for inq in premises]
+    var_set: Set[str] = set()
+    for inq in premises:
+        var_set.update(inq.vars())
+    var_order = sorted(var_set)
+    A_prem, b_prem = _build_matrix(premises, var_order)
+
     sos_certs: List[Dict[str, Any]] = []
+    used_hybrid = False
     for tpoly in target_polys:
         cert = prove_quadratic_nonneg(
             tpoly,
             linear_guards=lin_guards,
             quad_guards=quad_premises,
         )
-        if cert is None or not cert.verify() or not verify_int_scaled_cert(cert.to_int_scaled()):
+        if cert is not None and cert.verify() and verify_int_scaled_cert(cert.to_int_scaled()):
+            sos_certs.append(
+                {
+                    "kind": kind,
+                    "fn": fn_name,
+                    "obligation": obligation_text,
+                    "proof_method": "sos_ldl",
+                    "cert": cert.to_json_dict(),
+                }
+            )
+            continue
+
+        # Hybrid LDL^T + Farkas/CG + Integer-Ceiling fallback (Bridge B)
+        hcert = prove_hybrid_ldl_farkas(
+            tpoly,
+            vars_order=var_order,
+            A=A_prem,
+            b=b_prem,
+            quad_guards=quad_premises,
+            allow_int_ceiling=True,
+        )
+        if hcert is None or not hcert.verify():
             return None
+        used_hybrid = True
         sos_certs.append(
             {
                 "kind": kind,
                 "fn": fn_name,
                 "obligation": obligation_text,
-                "proof_method": "sos_ldl",
-                "cert": cert.to_json_dict(),
+                "proof_method": "hybrid_ldl_farkas",
+                "cert": hcert.to_json_dict(),
             }
         )
-    return TIER_PROVED, sos_certs, None, 0, "sos_ldl_proved"
+    reason = "hybrid_ldl_farkas_proved" if used_hybrid else "sos_ldl_proved"
+    return TIER_PROVED, sos_certs, None, 0, reason
 
 
 def _prove_implication(
@@ -4223,6 +4287,11 @@ def verify_contract_cert_bundle(bundle: Dict[str, Any]) -> bool:
                     or not sos_cert.verify()
                     or not verify_int_scaled_cert(sos_cert.to_int_scaled())
                 ):
+                    return False
+                continue
+            if c.get("proof_method") == "hybrid_ldl_farkas":
+                hcert = HybridLdlFarkasCert.from_json_dict(c.get("cert"))
+                if hcert is None or not hcert.verify():
                     return False
                 continue
             A = c.get("A")
