@@ -2684,7 +2684,8 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "`zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
         "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
         "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
-        "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, `zc lsp`, "
+        "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
+        "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, `zc lsp`, "
         "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
         if prog == "zc"
         else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
@@ -4681,6 +4682,85 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
     return rc
 
 
+def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`."""
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} lift",
+        description="Deterministic zero-LLM C11-to-ZC lifter (zero-raw{}, zero-malloc, AARA-verified, auto-formatted).",
+    )
+    parser.add_argument("file", help="Path to C11 `.c` source file to lift")
+    parser.add_argument("-o", "--output", dest="out_zc", default=None, help="Output `.zc` file path (default: stdout)")
+    parser.add_argument("--verify", action="store_true", help="Differentially verify bit-identical stdout, exit code, UBSan, and 0-malloc vs gcc -O3")
+    parser.add_argument("--report", action="store_true", help="Print lifting telemetry report")
+    parser.add_argument("--preprocess", action="store_true", help="Run `gcc -E` preprocessing before C11 parsing")
+    parser.add_argument("--allow-raw", action="store_true", help="Allow `raw {}` blocks for genuinely unliftable constructs")
+
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    c_path = Path(ns.file)
+    if not c_path.is_file():
+        print(f"{prog} lift: error[E0002]: C input file not found: `{c_path}`", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    # Strictly lazy-import `zclang.c_lift` inside `cmd_lift` so `zc --version`/`zc doctor` stay fast!
+    from zclang.c_lift import (
+        CLiftError,
+        format_lift_report,
+        lift_c_file,
+        verify_lifted_equivalence,
+    )
+    from zclang.c_lift_parser import CLiftParseError
+
+    try:
+        res = lift_c_file(
+            c_path,
+            preprocess=bool(ns.preprocess),
+            allow_raw=bool(ns.allow_raw),
+        )
+    except (CLiftParseError, CLiftError, OSError) as exc:
+        print(f"{prog} lift: error[E0001]: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    if ns.out_zc is not None:
+        out_path = Path(ns.out_zc)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(res.zc_source, encoding="utf-8")
+        except OSError as exc:
+            print(f"{prog} lift: error[E0002]: cannot write `{out_path}`: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        if ns.report:
+            print(format_lift_report(res.report))
+    else:
+        sys.stdout.write(res.zc_source)
+        if ns.report:
+            print(format_lift_report(res.report), file=sys.stderr)
+
+    if ns.verify:
+        vres = verify_lifted_equivalence(
+            c_path,
+            res.zc_source,
+            allow_raw=bool(ns.allow_raw),
+        )
+        v_stream = sys.stdout if ns.out_zc is not None else sys.stderr
+        if vres.passed:
+            zm_s = "0-malloc=OK" if vres.zero_malloc_ok else "0-malloc=N/A"
+            print(
+                f"{prog} lift --verify: PASS (`{c_path.name}`: bit-identical rc={vres.zc_rc}, "
+                f"fmt=OK, UBSan=OK, {zm_s})",
+                file=v_stream,
+            )
+            return EXIT_OK
+        for err in vres.errors:
+            print(f"{prog} lift --verify: error: {err}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -4714,6 +4794,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_mem_plan(raw_argv[1:], prog=cli_prog)
         if sub == "audit":
             return cmd_audit(raw_argv[1:], prog=cli_prog)
+        if sub == "lift":
+            return cmd_lift(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
