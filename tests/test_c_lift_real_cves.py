@@ -175,7 +175,7 @@ def _run_c_asan_expect_crash(
         cb = tdp.joinpath(f"{label}_asan{_EXE_EXT}")
         cf.write_text(c_src, encoding="utf-8")
         comp = subprocess.run(
-            [cc, "-std=c11", "-O1", "-g", "-fsanitize=address", str(cf), "-o", str(cb)],
+            [cc, "-std=c11", "-O0", "-g", "-fsanitize=address", str(cf), "-o", str(cb)],
             capture_output=True,
             text=True,
             timeout=120,
@@ -362,7 +362,7 @@ int main(void) {
     };
     uint8_t *dst = (uint8_t *)malloc(8u);
     int32_t n = lz4_decompress_block(attack, 15u, dst, 8u);
-    printf("n=%d\n", n);
+    printf("n=%d d0=%u\n", n, (unsigned)dst[0]);
     free(dst);
     return 0;
 }
@@ -391,7 +391,7 @@ int main(void) {
     };
     uint8_t *dst = (uint8_t *)malloc(16u);
     int32_t n = lz4_decompress_block(attack, 5u, dst, 16u);
-    printf("n=%d\n", n);
+    printf("n=%d d0=%u\n", n, (unsigned)dst[0]);
     free(dst);
     return 0;
 }
