@@ -1,0 +1,452 @@
+// projects/math_cert_hunter/src/perron_graphon.zc
+// Track 2 (C_30a / C_89a Exact Rational Certificate Kernels):
+//   (a) Pure-integer Perron-Frobenius / Collatz-Wielandt spectral lower & upper
+//       bound hunter and certifier:
+//           q * (A v)_i >= p_lb * v_i   and   q * (A v)_i <= p_ub * v_i
+//       with strictly positive integer eigenvector v > 0 (0 floats, 0 malloc).
+//   (b) Pure-integer symmetric step-graphon K_4 and K_5 monochromatic density
+//       evaluator & coordinate-descent optimizer (0 floats, 0 malloc).
+
+pub const PF_MAX_N: i64 := 16
+pub const SG_MAX_M: i64 := 16
+
+pub struct TransferMat {
+    pub a: u64[256]
+    pub n: i64
+}
+
+pub struct PfCert {
+    pub p_lb: u64
+    pub p_ub: u64
+    pub q: u64
+    pub v: u64[16]
+    pub n: i64
+    pub verified: bool
+}
+
+pub struct StepGraphon {
+    pub p: u64[256]
+    pub m: i64
+    pub scale: u64
+}
+
+pub struct SgOptResult {
+    pub init_num: u64
+    pub final_num: u64
+    pub den: u64
+    pub sweeps: i64
+    pub accepted_moves: i64
+    pub verified: bool
+}
+
+// Build an 8x8 nonnegative bounded-depth active-slot transfer matrix
+// (exact Łukasiewicz/insertion-automaton style banded transition structure:
+// h -> h+1 (1), h -> h (3), h -> h-1 (2), h -> h-2 (1), h -> h-3 (1)).
+pub fn pf_build_av1324_slot8(mat: &TransferMat) {
+    mat.n = 8
+    for i in 0..256 {
+        mat.a[i] = 0u64
+    }
+    for i in 0..8 {
+        mat.a[i * 8 + i] = 3u64
+        if i + 1 < 8 {
+            mat.a[i * 8 + (i + 1)] = 1u64
+        }
+        if i >= 1 {
+            mat.a[i * 8 + (i - 1)] = 2u64
+        }
+        if i >= 2 {
+            mat.a[i * 8 + (i - 2)] = 1u64
+        }
+        if i >= 3 {
+            mat.a[i * 8 + (i - 3)] = 1u64
+        }
+    }
+    // Boundary active-slot birth/branch reinforcement on low heights.
+    mat.a[0 * 8 + 1] = 2u64
+    mat.a[1 * 8 + 2] = 2u64
+}
+
+// Build a 16x16 nonnegative banded transfer matrix for benchmarking & exact certification.
+pub fn pf_build_transfer16(mat: &TransferMat) {
+    mat.n = 16
+    for i in 0..256 {
+        mat.a[i] = 0u64
+    }
+    for i in 0..16 {
+        mat.a[i * 16 + i] = 4u64
+        if i + 1 < 16 {
+            mat.a[i * 16 + (i + 1)] = 2u64
+        }
+        if i + 2 < 16 {
+            mat.a[i * 16 + (i + 2)] = 1u64
+        }
+        if i >= 1 {
+            mat.a[i * 16 + (i - 1)] = 2u64
+        }
+        if i >= 2 {
+            mat.a[i * 16 + (i - 2)] = 1u64
+        }
+    }
+}
+
+pub fn pf_matvec(mat: &TransferMat, v: const u64[], out: u64[]) {
+    n := mat.n
+    for i in 0..n {
+        acc := 0u64
+        row := i * n
+        for j in 0..n {
+            acc += mat.a[row + j] * v[j]
+        }
+        out[i] = acc
+    }
+}
+
+// Pure-integer scaled Perron-Frobenius power iteration (zero floats, zero malloc).
+pub fn pf_power_iter_int(mat: &TransferMat, v_out: u64[], vec_scale: u64, iters: i64) {
+    n := mat.n
+    w := [0u64; 16]
+    for i in 0..n {
+        v_out[i] = vec_scale
+    }
+    for _it in 0..iters {
+        pf_matvec(&mat, v_out, w[0..16])
+        max_w := 1u64
+        for i in 0..n {
+            if w[i] > max_w {
+                max_w = w[i]
+            }
+        }
+        for i in 0..n {
+            scaled := (w[i] * vec_scale) / max_w
+            if scaled == 0u64 {
+                v_out[i] = 1u64
+            } else {
+                v_out[i] = scaled
+            }
+        }
+    }
+}
+
+// Exact integer Collatz-Wielandt certificate verifier:
+//   (1) forall i, v[i] > 0
+//   (2) forall i, q * (A v)_i >= p_lb * v_i
+//   (3) forall i, q * (A v)_i <= p_ub * v_i
+pub fn pf_verify_cert(mat: &TransferMat, cert: &PfCert) -> bool {
+    n := mat.n
+    if cert.n != n or cert.q == 0u64 or cert.p_lb > cert.p_ub {
+        return false
+    }
+    w := [0u64; 16]
+    for i in 0..n {
+        if cert.v[i] == 0u64 {
+            return false
+        }
+    }
+    pf_matvec(&mat, cert.v[0..16], w[0..16])
+    for i in 0..n {
+        lhs := cert.q * w[i]
+        rhs_lb := cert.p_lb * cert.v[i]
+        rhs_ub := cert.p_ub * cert.v[i]
+        if lhs < rhs_lb or lhs > rhs_ub {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pf_hunt_and_certify(mat: &TransferMat, vec_scale: u64, q: u64, iters: i64) -> PfCert {
+    cert := PfCert {
+        p_lb: 0u64,
+        p_ub: 0u64,
+        q: q,
+        v: [0u64; 16],
+        n: mat.n,
+        verified: false,
+    }
+    pf_power_iter_int(&mat, cert.v[0..16], vec_scale, iters)
+    w := [0u64; 16]
+    pf_matvec(&mat, cert.v[0..16], w[0..16])
+
+    first_lb := (q * w[0]) / cert.v[0]
+    first_ub := (q * w[0] + cert.v[0] - 1u64) / cert.v[0]
+    min_lb := first_lb
+    max_ub := first_ub
+    for i in 1..mat.n {
+        vi := cert.v[i]
+        lb_i := (q * w[i]) / vi
+        ub_i := (q * w[i] + vi - 1u64) / vi
+        if lb_i < min_lb {
+            min_lb = lb_i
+        }
+        if ub_i > max_ub {
+            max_ub = ub_i
+        }
+    }
+    cert.p_lb = min_lb
+    cert.p_ub = max_ub
+    cert.verified = pf_verify_cert(&mat, &cert)
+    cert
+}
+
+// ============================================================================
+// Part B: Exact Integer Symmetric Step-Graphon K_4 / K_5 Evaluator & Optimizer
+// ============================================================================
+
+pub fn sg_is_valid(g: &StepGraphon) -> bool {
+    m := g.m
+    if m <= 0 or m > SG_MAX_M or g.scale == 0u64 {
+        return false
+    }
+    for i in 0..m {
+        for j in 0..m {
+            pij := g.p[i * m + j]
+            pji := g.p[j * m + i]
+            if pij != pji or pij > g.scale {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn sg_init_const(g: &StepGraphon, m: i64, scale: u64, val: u64) {
+    g.m = m
+    g.scale = scale
+    for i in 0..256 {
+        g.p[i] = 0u64
+    }
+    for i in 0..m {
+        for j in 0..m {
+            g.p[i * m + j] = val
+        }
+    }
+}
+
+pub fn sg_init_pseudo_seed(g: &StepGraphon, m: i64, scale: u64, seed: u64) {
+    g.m = m
+    g.scale = scale
+    for i in 0..256 {
+        g.p[i] = 0u64
+    }
+    rng := seed
+    for i in 0..m {
+        for j in i..m {
+            rng = rng ^ (rng << 13u64)
+            rng = rng ^ (rng >> 7u64)
+            rng = rng ^ (rng << 17u64)
+            v := rng % (scale + 1u64)
+            g.p[i * m + j] = v
+            g.p[j * m + i] = v
+        }
+    }
+}
+
+pub fn sg_eval_k4_den(m: i64, scale: u64) -> u64 {
+    um := u64(m)
+    m4 := um * um * um * um
+    s2 := scale * scale
+    s6 := s2 * s2 * s2
+    m4 * s6
+}
+
+pub fn sg_eval_k5_den(m: i64, scale: u64) -> u64 {
+    um := u64(m)
+    m5 := um * um * um * um * um
+    s2 := scale * scale
+    s5 := s2 * s2 * scale
+    s10 := s5 * s5
+    m5 * s10
+}
+
+// Exact integer numerator of t(K_4, W) + t(K_4, 1 - W) with denominator m^4 * S^6.
+pub fn sg_eval_k4_num(g: &StepGraphon) -> u64 {
+    m := g.m
+    s := g.scale
+    tot := 0u64
+    for a in 0..m {
+        ra := a * m
+        for b in 0..m {
+            pab := g.p[ra + b]
+            qab := s - pab
+            rb := b * m
+            for c in 0..m {
+                pac := g.p[ra + c]
+                pbc := g.p[rb + c]
+                pabc := pab * pac * pbc
+                qabc := qab * (s - pac) * (s - pbc)
+                if pabc == 0u64 and qabc == 0u64 {
+                    next
+                }
+                rc := c * m
+                sp := 0u64
+                sq := 0u64
+                for d in 0..m {
+                    pad := g.p[ra + d]
+                    pbd := g.p[rb + d]
+                    pcd := g.p[rc + d]
+                    sp += pad * pbd * pcd
+                    sq += (s - pad) * (s - pbd) * (s - pcd)
+                }
+                tot += pabc * sp + qabc * sq
+            }
+        }
+    }
+    tot
+}
+
+// Exact integer numerator of t(K_5, W) + t(K_5, 1 - W) with denominator m^5 * S^10.
+pub fn sg_eval_k5_num(g: &StepGraphon) -> u64 {
+    m := g.m
+    s := g.scale
+    tot := 0u64
+    for a in 0..m {
+        ra := a * m
+        for b in 0..m {
+            pab := g.p[ra + b]
+            qab := s - pab
+            rb := b * m
+            for c in 0..m {
+                pac := g.p[ra + c]
+                pbc := g.p[rb + c]
+                pabc := pab * pac * pbc
+                qabc := qab * (s - pac) * (s - pbc)
+                if pabc == 0u64 and qabc == 0u64 {
+                    next
+                }
+                rc := c * m
+                for d in 0..m {
+                    pad := g.p[ra + d]
+                    pbd := g.p[rb + d]
+                    pcd := g.p[rc + d]
+                    pabcd := pabc * pad * pbd * pcd
+                    qabcd := qabc * (s - pad) * (s - pbd) * (s - pcd)
+                    if pabcd == 0u64 and qabcd == 0u64 {
+                        next
+                    }
+                    rd := d * m
+                    sp := 0u64
+                    sq := 0u64
+                    for e in 0..m {
+                        pae := g.p[ra + e]
+                        pbe := g.p[rb + e]
+                        pce := g.p[rc + e]
+                        pde := g.p[rd + e]
+                        sp += pae * pbe * pce * pde
+                        sq += (s - pae) * (s - pbe) * (s - pce) * (s - pde)
+                    }
+                    tot += pabcd * sp + qabcd * sq
+                }
+            }
+        }
+    }
+    tot
+}
+
+// Exact integer coordinate descent for K_4 monochromatic density (0 floats).
+pub fn sg_coord_descent_k4(g: &StepGraphon, max_sweeps: i64) -> SgOptResult {
+    m := g.m
+    s := g.scale
+    init_n := sg_eval_k4_num(&g)
+    cur := init_n
+    sweeps := 0
+    moves := 0
+    for _sw in 0..max_sweeps {
+        sweeps += 1
+        improved := false
+        for i in 0..m {
+            for j in i..m {
+                old_v := g.p[i * m + j]
+                best_v := old_v
+                best_n := cur
+                for v_i in 0..(i64(s) + 1) {
+                    v := u64(v_i)
+                    if v == old_v {
+                        next
+                    }
+                    g.p[i * m + j] = v
+                    g.p[j * m + i] = v
+                    cand := sg_eval_k4_num(&g)
+                    if cand < best_n {
+                        best_n = cand
+                        best_v = v
+                    }
+                }
+                g.p[i * m + j] = best_v
+                g.p[j * m + i] = best_v
+                if best_n < cur {
+                    cur = best_n
+                    moves += 1
+                    improved = true
+                }
+            }
+        }
+        if not improved {
+            stop
+        }
+    }
+    recheck := sg_eval_k4_num(&g)
+    ok := sg_is_valid(&g) and recheck == cur and cur <= init_n
+    SgOptResult {
+        init_num: init_n,
+        final_num: cur,
+        den: sg_eval_k4_den(m, s),
+        sweeps: sweeps,
+        accepted_moves: moves,
+        verified: ok,
+    }
+}
+
+// Exact integer coordinate descent for K_5 monochromatic density (0 floats).
+pub fn sg_coord_descent_k5(g: &StepGraphon, max_sweeps: i64) -> SgOptResult {
+    m := g.m
+    s := g.scale
+    init_n := sg_eval_k5_num(&g)
+    cur := init_n
+    sweeps := 0
+    moves := 0
+    for _sw in 0..max_sweeps {
+        sweeps += 1
+        improved := false
+        for i in 0..m {
+            for j in i..m {
+                old_v := g.p[i * m + j]
+                best_v := old_v
+                best_n := cur
+                for v_i in 0..(i64(s) + 1) {
+                    v := u64(v_i)
+                    if v == old_v {
+                        next
+                    }
+                    g.p[i * m + j] = v
+                    g.p[j * m + i] = v
+                    cand := sg_eval_k5_num(&g)
+                    if cand < best_n {
+                        best_n = cand
+                        best_v = v
+                    }
+                }
+                g.p[i * m + j] = best_v
+                g.p[j * m + i] = best_v
+                if best_n < cur {
+                    cur = best_n
+                    moves += 1
+                    improved = true
+                }
+            }
+        }
+        if not improved {
+            stop
+        }
+    }
+    recheck := sg_eval_k5_num(&g)
+    ok := sg_is_valid(&g) and recheck == cur and cur <= init_n
+    SgOptResult {
+        init_num: init_n,
+        final_num: cur,
+        den: sg_eval_k5_den(m, s),
+        sweeps: sweeps,
+        accepted_moves: moves,
+        verified: ok,
+    }
+}

@@ -1,0 +1,539 @@
+// projects/math_cert_hunter/src/c7_shannon.zc
+// Track 1 (C_9: Shannon capacity of C_7):
+// Zero-malloc, zero-float, bit-packed independent-set hunter in C_7^{\boxtimes k}
+// for k in {2, 3, 4, 5}, with exact branch-and-bound (k=2), modular-lattice
+// wrap-repair + iterated (1,1)/(1,2)-swap local search (k=3,4,5), and exact
+// pairwise non-adjacency certificate verification.
+
+import "std/succinct"
+
+pub const C7_MAX_K: i64 := 5
+pub const C7_MAX_N: i64 := 16807
+pub const C7_MAX_WORDS: i64 := 263
+pub const C7_MAX_SET: i64 := 512
+pub const C7_MAX_NBR: i64 := 243
+
+pub struct C7SearchState {
+    pub in_bits: u64[263]
+    pub deg_in: u8[16807]
+    pub coords: u8[84035]
+    pub nbr_delta: u8[1215]
+    pub cur_list: u16[512]
+    pub best_list: u16[512]
+    pub k: i64
+    pub n: i64
+    pub deg_max: i64
+    pub cur_sz: i64
+    pub best_sz: i64
+}
+
+pub fn c7_pow7(k: i64) -> i64 {
+    res := 1
+    for _i in 0..k {
+        res = res * 7
+    }
+    res
+}
+
+pub fn c7_pow3(k: i64) -> i64 {
+    res := 1
+    for _i in 0..k {
+        res = res * 3
+    }
+    res
+}
+
+fn c7_xorshift64(s: u64) -> u64 {
+    x := s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+pub fn c7_bitset_set(bits: u64[], v: i64) {
+    w := v >> 6
+    b := u64(v & 63)
+    bits[w] = bits[w] | (1u64 << b)
+}
+
+pub fn c7_bitset_clear(bits: u64[], v: i64) {
+    w := v >> 6
+    b := u64(v & 63)
+    bits[w] = bits[w] & (~(1u64 << b))
+}
+
+pub fn c7_bitset_test(bits: const u64[], v: i64) -> bool {
+    w := v >> 6
+    b := u64(v & 63)
+    ((bits[w] >> b) & 1u64) != 0u64
+}
+
+pub fn c7_bitset_count(bits: const u64[], n_words: i64) -> i64 {
+    tot := 0u64
+    for i in 0..n_words {
+        tot += popcount64(bits[i])
+    }
+    i64(tot)
+}
+
+pub fn c7_state_init(st: &C7SearchState, k: i64) {
+    st.k = k
+    st.n = c7_pow7(k)
+    st.deg_max = c7_pow3(k)
+    st.cur_sz = 0
+    st.best_sz = 0
+    for i in 0..C7_MAX_WORDS {
+        st.in_bits[i] = 0u64
+    }
+    for v in 0..st.n {
+        st.deg_in[v] = 0u8
+        x := v
+        base := v * C7_MAX_K
+        for j in 0..k {
+            st.coords[base + j] = u8(x % 7)
+            x = x / 7
+        }
+    }
+    for idx in 0..st.deg_max {
+        x := idx
+        base := idx * C7_MAX_K
+        for j in 0..k {
+            r := x % 3
+            x = x / 3
+            if r == 0 {
+                st.nbr_delta[base + j] = 0u8
+            } else if r == 1 {
+                st.nbr_delta[base + j] = 1u8
+            } else {
+                st.nbr_delta[base + j] = 6u8
+            }
+        }
+    }
+}
+
+pub fn c7_is_adj_raw(k: i64, u: i64, v: i64) -> bool {
+    if u == v {
+        return true
+    }
+    xu := u
+    xv := v
+    for _j in 0..k {
+        cu := xu % 7
+        cv := xv % 7
+        xu = xu / 7
+        xv = xv / 7
+        d := cu - cv
+        if d < 0 {
+            d += 7
+        }
+        if d >= 2 and d <= 5 {
+            return false
+        }
+    }
+    true
+}
+
+fn c7_is_adj_fast(st: &C7SearchState, u: i64, v: i64) -> bool {
+    if u == v {
+        return true
+    }
+    bu := u * C7_MAX_K
+    bv := v * C7_MAX_K
+    for j in 0..st.k {
+        d := i64(st.coords[bu + j]) - i64(st.coords[bv + j])
+        if d < 0 {
+            d += 7
+        }
+        if d >= 2 and d <= 5 {
+            return false
+        }
+    }
+    true
+}
+
+fn c7_get_neighbors(st: &C7SearchState, u: i64, out: u16[]) -> i64 {
+    bu := u * C7_MAX_K
+    cnt := 0
+    k := st.k
+    for idx in 1..st.deg_max {
+        bd := idx * C7_MAX_K
+        v := 0
+        j := k - 1
+        for _step in 0..C7_MAX_K {
+            if j < 0 {
+                stop
+            }
+            c := i64(st.coords[bu + j]) + i64(st.nbr_delta[bd + j])
+            if c >= 7 {
+                c -= 7
+            }
+            v = v * 7 + c
+            j -= 1
+        }
+        out[cnt] = u16(v)
+        cnt += 1
+    }
+    cnt
+}
+
+fn c7_clear_active(st: &C7SearchState) {
+    words := (st.n + 63) >> 6
+    for i in 0..words {
+        st.in_bits[i] = 0u64
+    }
+    for v in 0..st.n {
+        st.deg_in[v] = 0u8
+    }
+    st.cur_sz = 0
+}
+
+fn c7_add_vertex(st: &C7SearchState, u: i64) {
+    nb := [0u16; 243]
+    c7_bitset_set(st.in_bits[0..C7_MAX_WORDS], u)
+    if st.cur_sz < C7_MAX_SET {
+        st.cur_list[st.cur_sz] = u16(u)
+        st.cur_sz += 1
+    }
+    cnt := c7_get_neighbors(&st, u, nb[0..243])
+    for i in 0..cnt {
+        w := i64(nb[i])
+        st.deg_in[w] = st.deg_in[w] + 1u8
+    }
+}
+
+fn c7_rem_vertex(st: &C7SearchState, u: i64) {
+    nb := [0u16; 243]
+    c7_bitset_clear(st.in_bits[0..C7_MAX_WORDS], u)
+    u16_u := u16(u)
+    for i in 0..st.cur_sz {
+        if st.cur_list[i] == u16_u {
+            st.cur_sz -= 1
+            st.cur_list[i] = st.cur_list[st.cur_sz]
+            stop
+        }
+    }
+    cnt := c7_get_neighbors(&st, u, nb[0..243])
+    for i in 0..cnt {
+        w := i64(nb[i])
+        st.deg_in[w] = st.deg_in[w] - 1u8
+    }
+}
+
+fn c7_save_best(st: &C7SearchState) {
+    st.best_sz = st.cur_sz
+    for i in 0..st.cur_sz {
+        st.best_list[i] = st.cur_list[i]
+    }
+}
+
+fn c7_restore_best(st: &C7SearchState) {
+    c7_clear_active(&st)
+    for i in 0..st.best_sz {
+        c7_add_vertex(&st, i64(st.best_list[i]))
+    }
+}
+
+// Insertion-sort best_list in ascending vertex order for canonical certificate output.
+pub fn c7_sort_best(st: &C7SearchState) {
+    for i in 1..st.best_sz {
+        key := st.best_list[i]
+        j := i - 1
+        for _shift in 0..C7_MAX_SET {
+            if j < 0 or st.best_list[j] <= key {
+                stop
+            }
+            st.best_list[j + 1] = st.best_list[j]
+            j -= 1
+        }
+        st.best_list[j + 1] = key
+    }
+}
+
+// Independent exact pairwise certificate verifier (zero floats, O(|I|^2)).
+pub fn c7_verify_indep_cert(k: i64, verts: const u16[], count: i64) -> bool {
+    n := c7_pow7(k)
+    if count <= 0 {
+        return false
+    }
+    for i in 0..count {
+        u := i64(verts[i])
+        if u < 0 or u >= n {
+            return false
+        }
+        for j in (i + 1)..count {
+            v := i64(verts[j])
+            if u == v {
+                return false
+            }
+            if c7_is_adj_raw(k, u, v) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Exact iterative bit-packed branch-and-bound solver for k = 2 (N = 49, fits in 1 u64!).
+// Proves and returns exact alpha(C_7^2) = 10 using single-word bitmask pruning and
+// a fixed 16-level stack (zero recursion, zero malloc, AARA-bounded).
+pub fn c7_solve_k2_exact(st: &C7SearchState) -> i64 {
+    c7_state_init(&st, 2)
+    adj_mask := [0u64; 49]
+    for u in 0..49 {
+        m := 0u64
+        for v in 0..49 {
+            if c7_is_adj_raw(2, u, v) {
+                m = m | (1u64 << u64(v))
+            }
+        }
+        adj_mask[u] = m
+    }
+    // By vertex-transitivity of C_7^2, fix vertex 0 in the independent set!
+    stack_cand := [0u64; 16]
+    cur_verts := [0u16; 16]
+    best_verts := [0u16; 16]
+    cur_verts[0] = 0u16
+    best_verts[0] = 0u16
+    best_depth := 1
+    all49 := (1u64 << 49u64) - 1u64
+    stack_cand[1] = all49 & (~adj_mask[0])
+    depth := 1
+
+    for _nodes in 0..200000 {
+        if depth <= 0 {
+            stop
+        }
+        c := stack_cand[depth]
+        if c == 0u64 or depth + i64(popcount64(c)) <= best_depth {
+            depth -= 1
+            next
+        }
+        lsb := c & (0u64 -% c)
+        v := i64(popcount64(lsb - 1u64))
+        rem_c := c & (~lsb)
+        stack_cand[depth] = rem_c
+        cur_verts[depth] = u16(v)
+        next_depth := depth + 1
+        next_cand := rem_c & (~adj_mask[v])
+        if next_cand == 0u64 {
+            if next_depth > best_depth {
+                best_depth = next_depth
+                for i in 0..next_depth {
+                    best_verts[i] = cur_verts[i]
+                }
+            }
+        } else if next_depth < 16 and next_depth + i64(popcount64(next_cand)) > best_depth {
+            stack_cand[next_depth] = next_cand
+            depth = next_depth
+        }
+    }
+
+    st.best_sz = best_depth
+    for i in 0..best_depth {
+        st.best_list[i] = best_verts[i]
+    }
+    c7_sort_best(&st)
+    st.best_sz
+}
+
+// Seed from modular lattice {x in Z_7^k : sum(a_j * x_j) mod M == r},
+// greedily repair wrap-around conflicts, fill free vertices, and run
+// iterated local search (exhaustive (1,2)-swap + plateau (1,1)-swap + kicks).
+pub fn c7_hunt_lattice_ils(
+    st: &C7SearchState,
+    k: i64,
+    mod_m: i64,
+    weights: const i64[],
+    residue: i64,
+    total_steps: i64,
+    seed: u64,
+) -> i64 {
+    c7_state_init(&st, k)
+    c7_clear_active(&st)
+    n := st.n
+
+    for v in 0..n {
+        s := 0
+        base := v * C7_MAX_K
+        for j in 0..k {
+            s += weights[j] * i64(st.coords[base + j])
+        }
+        if (s % mod_m) == residue {
+            c7_add_vertex(&st, v)
+        }
+    }
+
+    // Repair wrap-around conflicts by dropping highest-conflict vertex first.
+    for _rep in 0..C7_MAX_SET {
+        max_d := 0
+        worst := -1
+        for i in 0..st.cur_sz {
+            u := i64(st.cur_list[i])
+            d := i64(st.deg_in[u])
+            if d > max_d {
+                max_d = d
+                worst = u
+            }
+        }
+        if max_d == 0 {
+            stop
+        }
+        c7_rem_vertex(&st, worst)
+    }
+
+    // Greedily insert any free vertices.
+    for v in 0..n {
+        if not c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], v) and st.deg_in[v] == 0u8 {
+            c7_add_vertex(&st, v)
+        }
+    }
+
+    c7_save_best(&st)
+    rng := seed
+    nbr_buf := [0u16; 243]
+    tight_buf := [0u16; 243]
+    stall := 0
+
+    for _step in 0..total_steps {
+        improved := false
+        rng = c7_xorshift64(rng)
+        start := i64(rng % u64(st.cur_sz))
+        for t in 0..st.cur_sz {
+            idx := start + t
+            if idx >= st.cur_sz {
+                idx -= st.cur_sz
+            }
+            u := i64(st.cur_list[idx])
+            cnt := c7_get_neighbors(&st, u, nbr_buf[0..243])
+            tc := 0
+            for i in 0..cnt {
+                w := i64(nbr_buf[i])
+                if not c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], w) and st.deg_in[w] == 1u8 {
+                    tight_buf[tc] = u16(w)
+                    tc += 1
+                }
+            }
+            if tc >= 2 {
+                for i in 0..tc {
+                    if improved {
+                        stop
+                    }
+                    for j in (i + 1)..tc {
+                        v1 := i64(tight_buf[i])
+                        v2 := i64(tight_buf[j])
+                        if not c7_is_adj_fast(&st, v1, v2) {
+                            c7_rem_vertex(&st, u)
+                            c7_add_vertex(&st, v1)
+                            c7_add_vertex(&st, v2)
+                            for q in 0..tc {
+                                w := i64(tight_buf[q])
+                                if not c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], w) and st.deg_in[w] == 0u8 {
+                                    c7_add_vertex(&st, w)
+                                }
+                            }
+                            improved = true
+                            stop
+                        }
+                    }
+                }
+            }
+            if improved {
+                stop
+            }
+        }
+
+        if improved {
+            stall = 0
+            if st.cur_sz > st.best_sz {
+                c7_save_best(&st)
+            }
+            next
+        }
+
+        stall += 1
+        if (stall % 15) == 0 {
+            if st.cur_sz < st.best_sz - 1 {
+                c7_restore_best(&st)
+            }
+            kick_v := -1
+            for _tries in 0..60 {
+                rng = c7_xorshift64(rng)
+                cand := i64(rng % u64(n))
+                if not c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], cand) {
+                    d := i64(st.deg_in[cand])
+                    if d >= 1 and d <= 2 {
+                        kick_v = cand
+                        stop
+                    }
+                }
+            }
+            if kick_v >= 0 {
+                cnt := c7_get_neighbors(&st, kick_v, nbr_buf[0..243])
+                for i in 0..cnt {
+                    w := i64(nbr_buf[i])
+                    if c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], w) {
+                        c7_rem_vertex(&st, w)
+                    }
+                }
+                c7_add_vertex(&st, kick_v)
+                rng = c7_xorshift64(rng)
+                off := i64(rng % u64(n))
+                for i in 0..n {
+                    w := off + i
+                    if w >= n {
+                        w -= n
+                    }
+                    if not c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], w) and st.deg_in[w] == 0u8 {
+                        c7_add_vertex(&st, w)
+                    }
+                }
+                if st.cur_sz > st.best_sz {
+                    c7_save_best(&st)
+                    stall = 0
+                }
+            }
+        } else {
+            for _tries in 0..20 {
+                rng = c7_xorshift64(rng)
+                u := i64(st.cur_list[i64(rng % u64(st.cur_sz))])
+                cnt := c7_get_neighbors(&st, u, nbr_buf[0..243])
+                tc := 0
+                for i in 0..cnt {
+                    w := i64(nbr_buf[i])
+                    if not c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], w) and st.deg_in[w] == 1u8 {
+                        tight_buf[tc] = u16(w)
+                        tc += 1
+                    }
+                }
+                if tc > 0 {
+                    rng = c7_xorshift64(rng)
+                    v := i64(tight_buf[i64(rng % u64(tc))])
+                    c7_rem_vertex(&st, u)
+                    c7_add_vertex(&st, v)
+                    for i in 0..cnt {
+                        w := i64(nbr_buf[i])
+                        if not c7_bitset_test(st.in_bits[0..C7_MAX_WORDS], w) and st.deg_in[w] == 0u8 {
+                            c7_add_vertex(&st, w)
+                        }
+                    }
+                    if st.cur_sz > st.best_sz {
+                        c7_save_best(&st)
+                        stall = 0
+                    }
+                    stop
+                }
+            }
+        }
+    }
+
+    // Confirm bitset popcount consistency on best solution.
+    c7_restore_best(&st)
+    words := (n + 63) >> 6
+    pop := c7_bitset_count(st.in_bits[0..C7_MAX_WORDS], words)
+    if pop != st.best_sz {
+        return -1
+    }
+    c7_sort_best(&st)
+    st.best_sz
+}
