@@ -86,6 +86,8 @@ typedef enum {
     TOK_KW_FALSE,
     TOK_KW_PUB,
     TOK_KW_CIMPORT,
+    TOK_KW_IMPORT,
+    TOK_KW_AS,
     TOK_KW_BOOL,
     TOK_KW_VOID,
     TOK_KW_F32,
@@ -173,6 +175,7 @@ typedef enum {
     TY_SLICE,  /* T[] or const T[] */
     TY_STRUCT,
     TY_ENUM,
+    TY_CSTR,
     TY_NEVER   /* diverging expr (return/stop/next) */
 } TypeKind;
 
@@ -268,6 +271,7 @@ typedef enum {
     EXPR_INT = 1,
     EXPR_FLOAT,
     EXPR_BOOL,
+    EXPR_STR,
     EXPR_IDENT,
     EXPR_UNARY,
     EXPR_BINARY,
@@ -462,9 +466,11 @@ typedef struct {
     int32_t     ty_untyped_float;
     int32_t     ty_f32;
     int32_t     ty_f64;
+    int32_t     ty_cstr;
     int32_t     ty_never;
     int32_t     ty_uint[65]; /* 1..64 */
     int32_t     ty_sint[65]; /* 1..64 */
+    uint8_t     uses_stdio;
 
     StructDef   structs[MAX_STRUCTS];
     uint32_t    struct_count;
@@ -676,6 +682,7 @@ static void init_builtin_types(void) {
     t.kind = TY_UNTYPED_FLOAT; G.ty_untyped_float = alloc_type(t);
     t.kind = TY_F32;           G.ty_f32 = alloc_type(t);
     t.kind = TY_F64;           G.ty_f64 = alloc_type(t);
+    t.kind = TY_CSTR;          G.ty_cstr = alloc_type(t);
     t.kind = TY_NEVER;         G.ty_never = alloc_type(t);
 
     for (uint16_t w = 1u; w <= 64u; ++w) {
@@ -787,6 +794,8 @@ static void ty_size_align(int32_t tid, uint32_t *out_size, uint32_t *out_align) 
         *out_size = 4u; *out_align = 4u; return;
     case TY_SLICE:
         *out_size = 16u; *out_align = 8u; return;
+    case TY_CSTR:
+        *out_size = 8u; *out_align = 8u; return;
     case TY_ARRAY: {
         uint32_t es = 1u, ea = 1u;
         ty_size_align(t->elem_ty, &es, &ea);
@@ -860,6 +869,8 @@ static TokKind classify_keyword(StrRef s) {
     if (str_eq_c(s, "false"))   return TOK_KW_FALSE;
     if (str_eq_c(s, "pub"))     return TOK_KW_PUB;
     if (str_eq_c(s, "cimport")) return TOK_KW_CIMPORT;
+    if (str_eq_c(s, "import"))  return TOK_KW_IMPORT;
+    if (str_eq_c(s, "as"))      return TOK_KW_AS;
     if (str_eq_c(s, "bool"))    return TOK_KW_BOOL;
     if (str_eq_c(s, "void"))    return TOK_KW_VOID;
     if (str_eq_c(s, "f32"))     return TOK_KW_F32;
@@ -1324,6 +1335,7 @@ static int32_t parse_primitive_type_token(const Token *t) {
         }
         if (str_eq_c(t->text, "usize")) return G.ty_uint[64];
         if (str_eq_c(t->text, "isize")) return G.ty_sint[64];
+        if (str_eq_c(t->text, "cstr"))  return G.ty_cstr;
     }
     return -1;
 }
@@ -1792,6 +1804,12 @@ static int32_t parse_primary(void) {
         G.exprs[e].bval = (t->kind == TOK_KW_TRUE) ? 1u : 0u;
         return e;
     }
+    if (t->kind == TOK_STR) {
+        advance_tok();
+        int32_t e = alloc_expr(EXPR_STR, t->line, t->col);
+        G.exprs[e].name = t->text;
+        return e;
+    }
 
     /* Parenthesized expression */
     if (t->kind == TOK_LPAREN) {
@@ -2030,6 +2048,15 @@ static int32_t parse_postfix_from(int32_t expr) {
                 G.exprs[fld].name = ft->text;
                 expr = fld;
             }
+            continue;
+        }
+        if (at_tok(TOK_KW_AS) && (G.paren_depth > 0u || !newline_before_cur())) {
+            const Token *at = advance_tok();
+            int32_t ty = parse_type();
+            int32_t ce = alloc_expr(EXPR_CAST, at->line, at->col);
+            G.exprs[ce].target_ty = ty;
+            G.exprs[ce].lhs = expr;
+            expr = ce;
             continue;
         }
         break;
@@ -2638,6 +2665,24 @@ static bool parse_program(void) {
             } else {
                 diag_err("E1005", cur_tok()->line, cur_tok()->col, NULL,
                          "expected header string after `cimport`");
+                advance_tok();
+            }
+            if (at_tok(TOK_SEMI)) advance_tok();
+            continue;
+        }
+
+        if (at_tok(TOK_KW_IMPORT)) {
+            advance_tok();
+            if (at_tok(TOK_STR)) {
+                const Token *st = advance_tok();
+                if (!str_eq_c(st->text, "std/io")) {
+                    diag_err("E1005", st->line, st->col, NULL,
+                             "zc-native only supports built-in `import \"std/io\"` (got `%.*s`)",
+                             (int)st->text.len, str_ptr(st->text));
+                }
+            } else {
+                diag_err("E1005", cur_tok()->line, cur_tok()->col, NULL,
+                         "expected module path string after `import`");
                 advance_tok();
             }
             if (at_tok(TOK_SEMI)) advance_tok();
@@ -3569,6 +3614,9 @@ static int32_t check_expr(int32_t eid, int32_t expected_ty) {
     case EXPR_BOOL:
         e->ty = G.ty_bool;
         return e->ty;
+    case EXPR_STR:
+        e->ty = G.ty_cstr;
+        return e->ty;
 
     case EXPR_IDENT: {
         int32_t lid = scope_lookup(e->name);
@@ -3602,7 +3650,9 @@ static int32_t check_expr(int32_t eid, int32_t expected_ty) {
         }
         if (str_eq_c(e->name, "select") || str_eq_c(e->name, "min") ||
             str_eq_c(e->name, "max")    || str_eq_c(e->name, "clamp") ||
-            str_eq_c(e->name, "abs")) {
+            str_eq_c(e->name, "abs")    || str_eq_c(e->name, "print_i64") ||
+            str_eq_c(e->name, "print_f64") || str_eq_c(e->name, "print_str") ||
+            str_eq_c(e->name, "printf")) {
             e->sym_kind = 5u;
             e->ty = G.ty_void;
             return e->ty;
@@ -3849,6 +3899,83 @@ static int32_t check_expr(int32_t eid, int32_t expected_ty) {
                 }
                 int32_t a0 = check_expr((int32_t)G.idx_pool[e->list_start], expected_ty);
                 e->ty = ty_concretize(a0);
+                return e->ty;
+            }
+            if (str_eq_c(bn, "print_i64")) {
+                if (e->list_count != 1u && e->list_count != 2u) {
+                    diag_err("E2003", e->line, e->col, NULL, "`print_i64` expects 1 or 2 arguments");
+                    e->ty = 0; return 0;
+                }
+                G.uses_stdio = 1u;
+                if (e->list_count == 2u) {
+                    int32_t a0 = check_expr((int32_t)G.idx_pool[e->list_start], G.ty_cstr);
+                    if (a0 > 0 && a0 != G.ty_cstr) {
+                        diag_err("E2007", e->line, e->col, NULL, "`print_i64` label must be `cstr`");
+                    }
+                    int32_t a1 = check_expr((int32_t)G.idx_pool[e->list_start + 1u], G.ty_sint[64]);
+                    if (a1 > 0 && !ty_is_int(a1)) {
+                        diag_err("E2007", e->line, e->col, NULL, "`print_i64` value must be integer");
+                    }
+                } else {
+                    int32_t a0 = check_expr((int32_t)G.idx_pool[e->list_start], G.ty_sint[64]);
+                    if (a0 > 0 && !ty_is_int(a0)) {
+                        diag_err("E2007", e->line, e->col, NULL, "`print_i64` value must be integer");
+                    }
+                }
+                e->ty = G.ty_void;
+                return e->ty;
+            }
+            if (str_eq_c(bn, "print_f64")) {
+                if (e->list_count != 1u && e->list_count != 2u) {
+                    diag_err("E2003", e->line, e->col, NULL, "`print_f64` expects 1 or 2 arguments");
+                    e->ty = 0; return 0;
+                }
+                G.uses_stdio = 1u;
+                if (e->list_count == 2u) {
+                    int32_t a0 = check_expr((int32_t)G.idx_pool[e->list_start], G.ty_cstr);
+                    if (a0 > 0 && a0 != G.ty_cstr) {
+                        diag_err("E2007", e->line, e->col, NULL, "`print_f64` label must be `cstr`");
+                    }
+                    int32_t a1 = check_expr((int32_t)G.idx_pool[e->list_start + 1u], G.ty_f64);
+                    if (a1 > 0 && !ty_is_float(a1)) {
+                        diag_err("E2007", e->line, e->col, NULL, "`print_f64` value must be float");
+                    }
+                } else {
+                    int32_t a0 = check_expr((int32_t)G.idx_pool[e->list_start], G.ty_f64);
+                    if (a0 > 0 && !ty_is_float(a0)) {
+                        diag_err("E2007", e->line, e->col, NULL, "`print_f64` value must be float");
+                    }
+                }
+                e->ty = G.ty_void;
+                return e->ty;
+            }
+            if (str_eq_c(bn, "print_str")) {
+                if (e->list_count != 1u) {
+                    diag_err("E2003", e->line, e->col, NULL, "`print_str` expects 1 argument");
+                    e->ty = 0; return 0;
+                }
+                G.uses_stdio = 1u;
+                int32_t a0 = check_expr((int32_t)G.idx_pool[e->list_start], G.ty_cstr);
+                if (a0 > 0 && a0 != G.ty_cstr) {
+                    diag_err("E2007", e->line, e->col, NULL, "`print_str` argument must be `cstr`");
+                }
+                e->ty = G.ty_void;
+                return e->ty;
+            }
+            if (str_eq_c(bn, "printf")) {
+                if (e->list_count < 1u) {
+                    diag_err("E2003", e->line, e->col, NULL, "`printf` expects at least 1 argument");
+                    e->ty = 0; return 0;
+                }
+                G.uses_stdio = 1u;
+                int32_t a0 = check_expr((int32_t)G.idx_pool[e->list_start], G.ty_cstr);
+                if (a0 > 0 && a0 != G.ty_cstr) {
+                    diag_err("E2007", e->line, e->col, NULL, "`printf` format must be `cstr`");
+                }
+                for (uint32_t k = 1u; k < e->list_count; ++k) {
+                    (void)check_expr((int32_t)G.idx_pool[e->list_start + k], 0);
+                }
+                e->ty = G.ty_sint[32];
                 return e->ty;
             }
         }
@@ -4242,6 +4369,13 @@ static int32_t check_stmt(int32_t st_id, int32_t expected_blk_ty) {
                 G.locals[lid].const_ival = cv;
                 st->has_const_int = 1u;
                 st->const_ival = cv;
+            }
+        } else if (st->kind == STMT_VAR && lid >= 0) {
+            bool rlo = false, rhi = false;
+            int64_t rl = 0, rh = 0;
+            expr_bounds(st->rhs, &rlo, &rl, &rhi, &rh);
+            if (rlo || rhi) {
+                add_fact(lid, rlo, rl, rhi, rh);
             }
         }
         return G.ty_void;
@@ -4670,6 +4804,8 @@ static StrRef c_type_name(int32_t tid) {
         StrRef en = G.enums[t->def_id].name;
         return pool_printf("ZcEnum_%.*s", (int)en.len, str_ptr(en));
     }
+    case TY_CSTR:
+        return pool_push("const char *", 12u);
     default:
         return pool_push("int64_t", 7u);
     }
@@ -4684,10 +4820,31 @@ static StrRef new_tmp(void) {
     return pool_printf("_zt%u", ++G.tmp_counter);
 }
 
-static void emit_runtime_preamble(void) {
+static void emit_runtime_preamble_for_body(const char *body) {
+    bool need_bits   = (strstr(body, "zc_bits_") != NULL);
+    bool need_shift  = (strstr(body, "zc_shl_") != NULL || strstr(body, "zc_shr_") != NULL);
+    bool need_div    = (strstr(body, "zc_div_") != NULL || strstr(body, "zc_mod_") != NULL);
+    bool need_wrap   = (strstr(body, "zc_wrap_") != NULL);
+    bool need_sat    = (strstr(body, "zc_sat_") != NULL);
+    bool need_cmp    = (strstr(body, "zc_lt_") != NULL || strstr(body, "zc_le_") != NULL ||
+                        strstr(body, "zc_gt_") != NULL || strstr(body, "zc_ge_") != NULL ||
+                        strstr(body, "zc_eq_") != NULL || strstr(body, "zc_ne_") != NULL);
+    bool need_idx    = (strstr(body, "zc_chk_idx_") != NULL);
+    bool need_minmax = (strstr(body, "zc_min_") != NULL || strstr(body, "zc_max_") != NULL ||
+                        strstr(body, "zc_clamp_") != NULL || strstr(body, "zc_abs_") != NULL);
+    bool need_mask   = (need_shift || need_div || need_wrap || need_sat ||
+                        strstr(body, "zc_mask_u") != NULL || strstr(body, "zc_sext_i64") != NULL);
+    bool need_trap   = (need_div || need_idx || strstr(body, "ZC_TRAP") != NULL);
+    bool need_string = (G.cimport_count > 0u || strstr(body, "memcpy") != NULL || strstr(body, "memset") != NULL);
+
     out_str("/* Generated by zc-native (ZC-Core 1.0 standalone ISO C11) */\n");
     out_str("#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n");
-    out_str("#include <stdlib.h>\n#include <string.h>\n\n");
+    if (need_trap || G.cimport_count > 0u) out_str("#include <stdlib.h>\n");
+    if (need_string) out_str("#include <string.h>\n");
+    if (G.uses_stdio) {
+        out_str("#include <stdio.h>\n#include <inttypes.h>\n");
+    }
+    out_str("\n");
     for (uint32_t i = 0u; i < G.cimport_count; ++i) {
         out_fmt("#include \"%.*s\"\n", (int)G.cimports[i].len, str_ptr(G.cimports[i]));
     }
@@ -4707,151 +4864,176 @@ static void emit_runtime_preamble(void) {
         "#endif\n\n"
     );
 
-    out_str(
-        "static inline ZC_UNUSED uint64_t zc_mask_u(unsigned w) {\n"
-        "    return (w >= 64u) ? UINT64_MAX : ((1ULL << w) - 1ULL);\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_sext_i64(uint64_t raw, unsigned w) {\n"
-        "    if (w >= 64u) return (int64_t)raw;\n"
-        "    uint64_t m = zc_mask_u(w);\n"
-        "    uint64_t v = raw & m;\n"
-        "    uint64_t sign = 1ULL << (w - 1u);\n"
-        "    if (v & sign) v |= ~m;\n"
-        "    return (int64_t)v;\n"
-        "}\n"
-        "static inline ZC_UNUSED uint64_t zc_bits_get_u64(const uint8_t *b, uint32_t off, uint32_t w) {\n"
-        "    uint64_t acc = 0ULL;\n"
-        "    for (uint32_t i = 0u; i < w; ++i) {\n"
-        "        uint32_t p = off + i;\n"
-        "        acc |= ((uint64_t)((b[p >> 3u] >> (p & 7u)) & 1u)) << i;\n"
-        "    }\n"
-        "    return acc;\n"
-        "}\n"
-        "static inline ZC_UNUSED void zc_bits_set_u64(uint8_t *b, uint32_t off, uint32_t w, uint64_t v) {\n"
-        "    for (uint32_t i = 0u; i < w; ++i) {\n"
-        "        uint32_t p = off + i;\n"
-        "        uint32_t bi = p >> 3u;\n"
-        "        uint8_t m = (uint8_t)(1u << (p & 7u));\n"
-        "        if ((v >> i) & 1ULL) b[bi] = (uint8_t)(b[bi] | m);\n"
-        "        else b[bi] = (uint8_t)(b[bi] & (uint8_t)(~m));\n"
-        "    }\n"
-        "}\n"
-        "static inline ZC_UNUSED void zc_bits_copy(uint8_t *dst, uint32_t doff, const uint8_t *src, uint32_t soff, uint32_t w) {\n"
-        "    for (uint32_t i = 0u; i < w; ++i) {\n"
-        "        uint32_t sp = soff + i, dp = doff + i;\n"
-        "        uint8_t bit = (uint8_t)((src[sp >> 3u] >> (sp & 7u)) & 1u);\n"
-        "        uint8_t m = (uint8_t)(1u << (dp & 7u));\n"
-        "        if (bit) dst[dp >> 3u] = (uint8_t)(dst[dp >> 3u] | m);\n"
-        "        else dst[dp >> 3u] = (uint8_t)(dst[dp >> 3u] & (uint8_t)(~m));\n"
-        "    }\n"
-        "}\n"
-        "static inline ZC_UNUSED uint64_t zc_shl_u(uint64_t a, uint64_t s, unsigned w) {\n"
-        "    return (s >= (uint64_t)w) ? 0ULL : ((a << s) & zc_mask_u(w));\n"
-        "}\n"
-        "static inline ZC_UNUSED uint64_t zc_shr_u(uint64_t a, uint64_t s, unsigned w) {\n"
-        "    return (s >= (uint64_t)w) ? 0ULL : ((a & zc_mask_u(w)) >> s);\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_shl_s(int64_t a, uint64_t s, unsigned w) {\n"
-        "    return (s >= (uint64_t)w) ? 0LL : zc_sext_i64(((uint64_t)a) << s, w);\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_shr_s(int64_t a, uint64_t s, unsigned w) {\n"
-        "    if (s >= (uint64_t)w) return (a < 0) ? -1LL : 0LL;\n"
-        "    if (a >= 0) return (int64_t)(((uint64_t)a) >> s);\n"
-        "    return (int64_t)(~((~((uint64_t)a)) >> s));\n"
-        "}\n"
-        "static inline ZC_UNUSED uint64_t zc_div_u(uint64_t a, uint64_t b) {\n"
-        "    if (ZC_UNLIKELY(b == 0ULL)) { ZC_TRAP(); }\n"
-        "    return a / b;\n"
-        "}\n"
-        "static inline ZC_UNUSED uint64_t zc_mod_u(uint64_t a, uint64_t b) {\n"
-        "    if (ZC_UNLIKELY(b == 0ULL)) { ZC_TRAP(); }\n"
-        "    return a % b;\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_div_s(int64_t a, int64_t b, unsigned w) {\n"
-        "    if (ZC_UNLIKELY(b == 0LL)) { ZC_TRAP(); }\n"
-        "    int64_t lo = (w >= 64u) ? INT64_MIN : (-(int64_t)((1ULL << (w - 1u)) - 1ULL) - 1LL);\n"
-        "    if (ZC_UNLIKELY(a == lo && b == -1LL)) return lo;\n"
-        "    return zc_sext_i64((uint64_t)(a / b), w);\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_mod_s(int64_t a, int64_t b, unsigned w) {\n"
-        "    if (ZC_UNLIKELY(b == 0LL)) { ZC_TRAP(); }\n"
-        "    int64_t lo = (w >= 64u) ? INT64_MIN : (-(int64_t)((1ULL << (w - 1u)) - 1ULL) - 1LL);\n"
-        "    if (ZC_UNLIKELY(a == lo && b == -1LL)) return 0LL;\n"
-        "    return zc_sext_i64((uint64_t)(a % b), w);\n"
-        "}\n\n"
-    );
-
-    out_str(
-        "static inline ZC_UNUSED uint64_t zc_wrap_add_u(uint64_t a, uint64_t b, unsigned w) { return (a + b) & zc_mask_u(w); }\n"
-        "static inline ZC_UNUSED uint64_t zc_wrap_sub_u(uint64_t a, uint64_t b, unsigned w) { return (a - b) & zc_mask_u(w); }\n"
-        "static inline ZC_UNUSED uint64_t zc_wrap_mul_u(uint64_t a, uint64_t b, unsigned w) { return (a * b) & zc_mask_u(w); }\n"
-        "static inline ZC_UNUSED int64_t zc_wrap_add_s(int64_t a, int64_t b, unsigned w) { return zc_sext_i64((uint64_t)a + (uint64_t)b, w); }\n"
-        "static inline ZC_UNUSED int64_t zc_wrap_sub_s(int64_t a, int64_t b, unsigned w) { return zc_sext_i64((uint64_t)a - (uint64_t)b, w); }\n"
-        "static inline ZC_UNUSED int64_t zc_wrap_mul_s(int64_t a, int64_t b, unsigned w) { return zc_sext_i64((uint64_t)a * (uint64_t)b, w); }\n"
-        "static inline ZC_UNUSED uint64_t zc_sat_add_u(uint64_t a, uint64_t b, unsigned w) {\n"
-        "    uint64_t hi = zc_mask_u(w);\n"
-        "    a &= hi; b &= hi;\n"
-        "    return (a > hi - b) ? hi : (a + b);\n"
-        "}\n"
-        "static inline ZC_UNUSED uint64_t zc_sat_sub_u(uint64_t a, uint64_t b, unsigned w) {\n"
-        "    uint64_t hi = zc_mask_u(w);\n"
-        "    a &= hi; b &= hi;\n"
-        "    return (a < b) ? 0ULL : (a - b);\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_sat_add_s(int64_t a, int64_t b, unsigned w) {\n"
-        "    int64_t hi = (w >= 64u) ? INT64_MAX : (int64_t)((1ULL << (w - 1u)) - 1ULL);\n"
-        "    int64_t lo = (w >= 64u) ? INT64_MIN : (-hi - 1LL);\n"
-        "    if (b > 0 && a > hi - b) return hi;\n"
-        "    if (b < 0 && a < lo - b) return lo;\n"
-        "    int64_t r = (int64_t)((uint64_t)a + (uint64_t)b);\n"
-        "    return (r > hi) ? hi : ((r < lo) ? lo : r);\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_sat_sub_s(int64_t a, int64_t b, unsigned w) {\n"
-        "    int64_t hi = (w >= 64u) ? INT64_MAX : (int64_t)((1ULL << (w - 1u)) - 1ULL);\n"
-        "    int64_t lo = (w >= 64u) ? INT64_MIN : (-hi - 1LL);\n"
-        "    if (b < 0 && a > hi + b) return hi;\n"
-        "    if (b > 0 && a < lo + b) return lo;\n"
-        "    int64_t r = (int64_t)((uint64_t)a - (uint64_t)b);\n"
-        "    return (r > hi) ? hi : ((r < lo) ? lo : r);\n"
-        "}\n\n"
-    );
-
-    out_str(
-        "static inline ZC_UNUSED bool zc_lt_su(int64_t a, uint64_t b) { return a < 0 || (uint64_t)a < b; }\n"
-        "static inline ZC_UNUSED bool zc_le_su(int64_t a, uint64_t b) { return a < 0 || (uint64_t)a <= b; }\n"
-        "static inline ZC_UNUSED bool zc_gt_su(int64_t a, uint64_t b) { return a >= 0 && (uint64_t)a > b; }\n"
-        "static inline ZC_UNUSED bool zc_ge_su(int64_t a, uint64_t b) { return a >= 0 && (uint64_t)a >= b; }\n"
-        "static inline ZC_UNUSED bool zc_eq_su(int64_t a, uint64_t b) { return a >= 0 && (uint64_t)a == b; }\n"
-        "static inline ZC_UNUSED bool zc_ne_su(int64_t a, uint64_t b) { return a < 0 || (uint64_t)a != b; }\n"
-        "static inline ZC_UNUSED bool zc_lt_us(uint64_t a, int64_t b) { return b > 0 && a < (uint64_t)b; }\n"
-        "static inline ZC_UNUSED bool zc_le_us(uint64_t a, int64_t b) { return b >= 0 && a <= (uint64_t)b; }\n"
-        "static inline ZC_UNUSED bool zc_gt_us(uint64_t a, int64_t b) { return b < 0 || a > (uint64_t)b; }\n"
-        "static inline ZC_UNUSED bool zc_ge_us(uint64_t a, int64_t b) { return b <= 0 || a >= (uint64_t)b; }\n"
-        "static inline ZC_UNUSED bool zc_eq_us(uint64_t a, int64_t b) { return b >= 0 && a == (uint64_t)b; }\n"
-        "static inline ZC_UNUSED bool zc_ne_us(uint64_t a, int64_t b) { return b < 0 || a != (uint64_t)b; }\n\n"
-    );
-
-    out_str(
-        "static inline ZC_UNUSED size_t zc_chk_idx_s(int64_t idx, int64_t len) {\n"
-        "    if (ZC_UNLIKELY(idx < 0 || idx >= len)) { ZC_TRAP(); }\n"
-        "    return (size_t)idx;\n"
-        "}\n"
-        "static inline ZC_UNUSED size_t zc_chk_idx_u(uint64_t idx, int64_t len) {\n"
-        "    if (ZC_UNLIKELY(len < 0 || idx >= (uint64_t)len)) { ZC_TRAP(); }\n"
-        "    return (size_t)idx;\n"
-        "}\n"
-        "static inline ZC_UNUSED int64_t zc_min_i64(int64_t a, int64_t b) { return (a < b) ? a : b; }\n"
-        "static inline ZC_UNUSED int64_t zc_max_i64(int64_t a, int64_t b) { return (a > b) ? a : b; }\n"
-        "static inline ZC_UNUSED int64_t zc_clamp_i64(int64_t x, int64_t lo, int64_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n"
-        "static inline ZC_UNUSED int64_t zc_abs_i64(int64_t x) { return (x < 0) ? (int64_t)(0ULL - (uint64_t)x) : x; }\n"
-        "static inline ZC_UNUSED uint64_t zc_min_u64(uint64_t a, uint64_t b) { return (a < b) ? a : b; }\n"
-        "static inline ZC_UNUSED uint64_t zc_max_u64(uint64_t a, uint64_t b) { return (a > b) ? a : b; }\n"
-        "static inline ZC_UNUSED uint64_t zc_clamp_u64(uint64_t x, uint64_t lo, uint64_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n"
-        "static inline ZC_UNUSED double zc_min_f64(double a, double b) { return (a < b) ? a : b; }\n"
-        "static inline ZC_UNUSED double zc_max_f64(double a, double b) { return (a > b) ? a : b; }\n"
-        "static inline ZC_UNUSED double zc_clamp_f64(double x, double lo, double hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n"
-        "static inline ZC_UNUSED double zc_abs_f64(double x) { return (x < 0.0) ? -x : x; }\n\n"
-    );
+    if (need_mask) {
+        out_str(
+            "static inline ZC_UNUSED uint64_t zc_mask_u(unsigned w) {\n"
+            "    return (w >= 64u) ? UINT64_MAX : ((1ULL << w) - 1ULL);\n"
+            "}\n"
+            "static inline ZC_UNUSED int64_t zc_sext_i64(uint64_t raw, unsigned w) {\n"
+            "    if (w >= 64u) return (int64_t)raw;\n"
+            "    uint64_t m = zc_mask_u(w);\n"
+            "    uint64_t v = raw & m;\n"
+            "    uint64_t sign = 1ULL << (w - 1u);\n"
+            "    if (v & sign) v |= ~m;\n"
+            "    return (int64_t)v;\n"
+            "}\n"
+        );
+    }
+    if (need_bits) {
+        out_str(
+            "static inline ZC_UNUSED uint64_t zc_bits_get_u64(const uint8_t *b, uint32_t off, uint32_t w) {\n"
+            "    uint64_t acc = 0ULL;\n"
+            "    for (uint32_t i = 0u; i < w; ++i) {\n"
+            "        uint32_t p = off + i;\n"
+            "        acc |= ((uint64_t)((b[p >> 3u] >> (p & 7u)) & 1u)) << i;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n"
+            "static inline ZC_UNUSED void zc_bits_set_u64(uint8_t *b, uint32_t off, uint32_t w, uint64_t v) {\n"
+            "    for (uint32_t i = 0u; i < w; ++i) {\n"
+            "        uint32_t p = off + i;\n"
+            "        uint32_t bi = p >> 3u;\n"
+            "        uint8_t m = (uint8_t)(1u << (p & 7u));\n"
+            "        if ((v >> i) & 1ULL) b[bi] = (uint8_t)(b[bi] | m);\n"
+            "        else b[bi] = (uint8_t)(b[bi] & (uint8_t)(~m));\n"
+            "    }\n"
+            "}\n"
+            "static inline ZC_UNUSED void zc_bits_copy(uint8_t *dst, uint32_t doff, const uint8_t *src, uint32_t soff, uint32_t w) {\n"
+            "    for (uint32_t i = 0u; i < w; ++i) {\n"
+            "        uint32_t sp = soff + i, dp = doff + i;\n"
+            "        uint8_t bit = (uint8_t)((src[sp >> 3u] >> (sp & 7u)) & 1u);\n"
+            "        uint8_t m = (uint8_t)(1u << (dp & 7u));\n"
+            "        if (bit) dst[dp >> 3u] = (uint8_t)(dst[dp >> 3u] | m);\n"
+            "        else dst[dp >> 3u] = (uint8_t)(dst[dp >> 3u] & (uint8_t)(~m));\n"
+            "    }\n"
+            "}\n"
+        );
+    }
+    if (need_shift) {
+        out_str(
+            "static inline ZC_UNUSED uint64_t zc_shl_u(uint64_t a, uint64_t s, unsigned w) {\n"
+            "    return (s >= (uint64_t)w) ? 0ULL : ((a << s) & zc_mask_u(w));\n"
+            "}\n"
+            "static inline ZC_UNUSED uint64_t zc_shr_u(uint64_t a, uint64_t s, unsigned w) {\n"
+            "    return (s >= (uint64_t)w) ? 0ULL : ((a & zc_mask_u(w)) >> s);\n"
+            "}\n"
+            "static inline ZC_UNUSED int64_t zc_shl_s(int64_t a, uint64_t s, unsigned w) {\n"
+            "    return (s >= (uint64_t)w) ? 0LL : zc_sext_i64(((uint64_t)a) << s, w);\n"
+            "}\n"
+            "static inline ZC_UNUSED int64_t zc_shr_s(int64_t a, uint64_t s, unsigned w) {\n"
+            "    if (s >= (uint64_t)w) return (a < 0) ? -1LL : 0LL;\n"
+            "    if (a >= 0) return (int64_t)(((uint64_t)a) >> s);\n"
+            "    return (int64_t)(~((~((uint64_t)a)) >> s));\n"
+            "}\n"
+        );
+    }
+    if (need_div) {
+        out_str(
+            "static inline ZC_UNUSED uint64_t zc_div_u(uint64_t a, uint64_t b) {\n"
+            "    if (ZC_UNLIKELY(b == 0ULL)) { ZC_TRAP(); }\n"
+            "    return a / b;\n"
+            "}\n"
+            "static inline ZC_UNUSED uint64_t zc_mod_u(uint64_t a, uint64_t b) {\n"
+            "    if (ZC_UNLIKELY(b == 0ULL)) { ZC_TRAP(); }\n"
+            "    return a % b;\n"
+            "}\n"
+            "static inline ZC_UNUSED int64_t zc_div_s(int64_t a, int64_t b, unsigned w) {\n"
+            "    if (ZC_UNLIKELY(b == 0LL)) { ZC_TRAP(); }\n"
+            "    int64_t lo = (w >= 64u) ? INT64_MIN : (-(int64_t)((1ULL << (w - 1u)) - 1ULL) - 1LL);\n"
+            "    if (ZC_UNLIKELY(a == lo && b == -1LL)) return lo;\n"
+            "    return zc_sext_i64((uint64_t)(a / b), w);\n"
+            "}\n"
+            "static inline ZC_UNUSED int64_t zc_mod_s(int64_t a, int64_t b, unsigned w) {\n"
+            "    if (ZC_UNLIKELY(b == 0LL)) { ZC_TRAP(); }\n"
+            "    int64_t lo = (w >= 64u) ? INT64_MIN : (-(int64_t)((1ULL << (w - 1u)) - 1ULL) - 1LL);\n"
+            "    if (ZC_UNLIKELY(a == lo && b == -1LL)) return 0LL;\n"
+            "    return zc_sext_i64((uint64_t)(a % b), w);\n"
+            "}\n\n"
+        );
+    }
+    if (need_wrap) {
+        out_str(
+            "static inline ZC_UNUSED uint64_t zc_wrap_add_u(uint64_t a, uint64_t b, unsigned w) { return (a + b) & zc_mask_u(w); }\n"
+            "static inline ZC_UNUSED uint64_t zc_wrap_sub_u(uint64_t a, uint64_t b, unsigned w) { return (a - b) & zc_mask_u(w); }\n"
+            "static inline ZC_UNUSED uint64_t zc_wrap_mul_u(uint64_t a, uint64_t b, unsigned w) { return (a * b) & zc_mask_u(w); }\n"
+            "static inline ZC_UNUSED int64_t zc_wrap_add_s(int64_t a, int64_t b, unsigned w) { return zc_sext_i64((uint64_t)a + (uint64_t)b, w); }\n"
+            "static inline ZC_UNUSED int64_t zc_wrap_sub_s(int64_t a, int64_t b, unsigned w) { return zc_sext_i64((uint64_t)a - (uint64_t)b, w); }\n"
+            "static inline ZC_UNUSED int64_t zc_wrap_mul_s(int64_t a, int64_t b, unsigned w) { return zc_sext_i64((uint64_t)a * (uint64_t)b, w); }\n"
+        );
+    }
+    if (need_sat) {
+        out_str(
+            "static inline ZC_UNUSED uint64_t zc_sat_add_u(uint64_t a, uint64_t b, unsigned w) {\n"
+            "    uint64_t hi = zc_mask_u(w);\n"
+            "    a &= hi; b &= hi;\n"
+            "    return (a > hi - b) ? hi : (a + b);\n"
+            "}\n"
+            "static inline ZC_UNUSED uint64_t zc_sat_sub_u(uint64_t a, uint64_t b, unsigned w) {\n"
+            "    uint64_t hi = zc_mask_u(w);\n"
+            "    a &= hi; b &= hi;\n"
+            "    return (a < b) ? 0ULL : (a - b);\n"
+            "}\n"
+            "static inline ZC_UNUSED int64_t zc_sat_add_s(int64_t a, int64_t b, unsigned w) {\n"
+            "    int64_t hi = (w >= 64u) ? INT64_MAX : (int64_t)((1ULL << (w - 1u)) - 1ULL);\n"
+            "    int64_t lo = (w >= 64u) ? INT64_MIN : (-hi - 1LL);\n"
+            "    if (b > 0 && a > hi - b) return hi;\n"
+            "    if (b < 0 && a < lo - b) return lo;\n"
+            "    int64_t r = (int64_t)((uint64_t)a + (uint64_t)b);\n"
+            "    return (r > hi) ? hi : ((r < lo) ? lo : r);\n"
+            "}\n"
+            "static inline ZC_UNUSED int64_t zc_sat_sub_s(int64_t a, int64_t b, unsigned w) {\n"
+            "    int64_t hi = (w >= 64u) ? INT64_MAX : (int64_t)((1ULL << (w - 1u)) - 1ULL);\n"
+            "    int64_t lo = (w >= 64u) ? INT64_MIN : (-hi - 1LL);\n"
+            "    if (b < 0 && a > hi + b) return hi;\n"
+            "    if (b > 0 && a < lo + b) return lo;\n"
+            "    int64_t r = (int64_t)((uint64_t)a - (uint64_t)b);\n"
+            "    return (r > hi) ? hi : ((r < lo) ? lo : r);\n"
+            "}\n\n"
+        );
+    }
+    if (need_cmp) {
+        out_str(
+            "static inline ZC_UNUSED bool zc_lt_su(int64_t a, uint64_t b) { return a < 0 || (uint64_t)a < b; }\n"
+            "static inline ZC_UNUSED bool zc_le_su(int64_t a, uint64_t b) { return a < 0 || (uint64_t)a <= b; }\n"
+            "static inline ZC_UNUSED bool zc_gt_su(int64_t a, uint64_t b) { return a >= 0 && (uint64_t)a > b; }\n"
+            "static inline ZC_UNUSED bool zc_ge_su(int64_t a, uint64_t b) { return a >= 0 && (uint64_t)a >= b; }\n"
+            "static inline ZC_UNUSED bool zc_eq_su(int64_t a, uint64_t b) { return a >= 0 && (uint64_t)a == b; }\n"
+            "static inline ZC_UNUSED bool zc_ne_su(int64_t a, uint64_t b) { return a < 0 || (uint64_t)a != b; }\n"
+            "static inline ZC_UNUSED bool zc_lt_us(uint64_t a, int64_t b) { return b > 0 && a < (uint64_t)b; }\n"
+            "static inline ZC_UNUSED bool zc_le_us(uint64_t a, int64_t b) { return b >= 0 && a <= (uint64_t)b; }\n"
+            "static inline ZC_UNUSED bool zc_gt_us(uint64_t a, int64_t b) { return b < 0 || a > (uint64_t)b; }\n"
+            "static inline ZC_UNUSED bool zc_ge_us(uint64_t a, int64_t b) { return b <= 0 || a >= (uint64_t)b; }\n"
+            "static inline ZC_UNUSED bool zc_eq_us(uint64_t a, int64_t b) { return b >= 0 && a == (uint64_t)b; }\n"
+            "static inline ZC_UNUSED bool zc_ne_us(uint64_t a, int64_t b) { return b < 0 || a != (uint64_t)b; }\n\n"
+        );
+    }
+    if (need_idx) {
+        out_str(
+            "static inline ZC_UNUSED size_t zc_chk_idx_s(int64_t idx, int64_t len) {\n"
+            "    if (ZC_UNLIKELY(idx < 0 || idx >= len)) { ZC_TRAP(); }\n"
+            "    return (size_t)idx;\n"
+            "}\n"
+            "static inline ZC_UNUSED size_t zc_chk_idx_u(uint64_t idx, int64_t len) {\n"
+            "    if (ZC_UNLIKELY(len < 0 || idx >= (uint64_t)len)) { ZC_TRAP(); }\n"
+            "    return (size_t)idx;\n"
+            "}\n"
+        );
+    }
+    if (need_minmax) {
+        out_str(
+            "static inline ZC_UNUSED int64_t zc_min_i64(int64_t a, int64_t b) { return (a < b) ? a : b; }\n"
+            "static inline ZC_UNUSED int64_t zc_max_i64(int64_t a, int64_t b) { return (a > b) ? a : b; }\n"
+            "static inline ZC_UNUSED int64_t zc_clamp_i64(int64_t x, int64_t lo, int64_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n"
+            "static inline ZC_UNUSED int64_t zc_abs_i64(int64_t x) { return (x < 0) ? (int64_t)(0ULL - (uint64_t)x) : x; }\n"
+            "static inline ZC_UNUSED uint64_t zc_min_u64(uint64_t a, uint64_t b) { return (a < b) ? a : b; }\n"
+            "static inline ZC_UNUSED uint64_t zc_max_u64(uint64_t a, uint64_t b) { return (a > b) ? a : b; }\n"
+            "static inline ZC_UNUSED uint64_t zc_clamp_u64(uint64_t x, uint64_t lo, uint64_t hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n"
+            "static inline ZC_UNUSED double zc_min_f64(double a, double b) { return (a < b) ? a : b; }\n"
+            "static inline ZC_UNUSED double zc_max_f64(double a, double b) { return (a > b) ? a : b; }\n"
+            "static inline ZC_UNUSED double zc_clamp_f64(double x, double lo, double hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }\n"
+            "static inline ZC_UNUSED double zc_abs_f64(double x) { return (x < 0.0) ? -x : x; }\n\n"
+        );
+    }
 }
 
 static void emit_type_def_rec(int32_t tid) {
@@ -5222,6 +5404,8 @@ static StrRef emit_expr(int32_t eid, int32_t coerce_to) {
     }
     case EXPR_BOOL:
         return pool_push(e->bval ? "true" : "false", e->bval ? 4u : 5u);
+    case EXPR_STR:
+        return pool_printf("\"%.*s\"", (int)e->name.len, str_ptr(e->name));
 
     case EXPR_IDENT:
         if (e->sym_kind == 1u && e->sym_id >= 0) {
@@ -5528,6 +5712,61 @@ static StrRef emit_expr(int32_t eid, int32_t coerce_to) {
                 return pool_printf("((%.*s)%s((%s)(%.*s)))",
                                    (int)tn.len, str_ptr(tn), fn,
                                    ac, (int)a0.len, str_ptr(a0));
+            }
+            if (str_eq_c(bn, "print_i64")) {
+                if (e->list_count == 2u) {
+                    StrRef a0 = emit_expr((int32_t)G.idx_pool[e->list_start], G.ty_cstr);
+                    StrRef a1 = emit_expr((int32_t)G.idx_pool[e->list_start + 1u], G.ty_sint[64]);
+                    return pool_printf("((void)printf(\"%%s: %%\" PRId64 \"\\n\", (const char *)(%.*s), (int64_t)(%.*s)))",
+                                       (int)a0.len, str_ptr(a0), (int)a1.len, str_ptr(a1));
+                }
+                StrRef a0 = emit_expr((int32_t)G.idx_pool[e->list_start], G.ty_sint[64]);
+                return pool_printf("((void)printf(\"%%\" PRId64 \"\\n\", (int64_t)(%.*s)))",
+                                   (int)a0.len, str_ptr(a0));
+            }
+            if (str_eq_c(bn, "print_f64")) {
+                if (e->list_count == 2u) {
+                    StrRef a0 = emit_expr((int32_t)G.idx_pool[e->list_start], G.ty_cstr);
+                    StrRef a1 = emit_expr((int32_t)G.idx_pool[e->list_start + 1u], G.ty_f64);
+                    return pool_printf("((void)printf(\"%%s: %%.6f\\n\", (const char *)(%.*s), (double)(%.*s)))",
+                                       (int)a0.len, str_ptr(a0), (int)a1.len, str_ptr(a1));
+                }
+                StrRef a0 = emit_expr((int32_t)G.idx_pool[e->list_start], G.ty_f64);
+                return pool_printf("((void)printf(\"%%.6f\\n\", (double)(%.*s)))",
+                                   (int)a0.len, str_ptr(a0));
+            }
+            if (str_eq_c(bn, "print_str")) {
+                StrRef a0 = emit_expr((int32_t)G.idx_pool[e->list_start], G.ty_cstr);
+                return pool_printf("((void)fputs((const char *)(%.*s), stdout))",
+                                   (int)a0.len, str_ptr(a0));
+            }
+            if (str_eq_c(bn, "printf")) {
+                StrRef args_buf[64];
+                uint32_t n = (e->list_count <= 64u) ? e->list_count : 64u;
+                for (uint32_t k = 0u; k < n; ++k) {
+                    int32_t ae = (int32_t)G.idx_pool[e->list_start + k];
+                    int32_t at = ty_concretize(G.exprs[ae].ty);
+                    args_buf[k] = emit_expr(ae, at);
+                }
+                StrRef prefix = pool_push("printf(", 7u);
+                char tmp_call[4096];
+                size_t pos = 0u;
+                int w0 = snprintf(tmp_call, sizeof(tmp_call), "%.*s", (int)prefix.len, str_ptr(prefix));
+                if (w0 > 0) pos = (size_t)w0;
+                for (uint32_t k = 0u; k < n && pos + 8u < sizeof(tmp_call); ++k) {
+                    if (k > 0u) {
+                        tmp_call[pos++] = ',';
+                        tmp_call[pos++] = ' ';
+                    }
+                    int w = snprintf(tmp_call + pos, sizeof(tmp_call) - pos, "%.*s",
+                                     (int)args_buf[k].len, str_ptr(args_buf[k]));
+                    if (w > 0 && pos + (size_t)w < sizeof(tmp_call)) pos += (size_t)w;
+                }
+                if (pos + 2u < sizeof(tmp_call)) {
+                    tmp_call[pos++] = ')';
+                    tmp_call[pos] = '\0';
+                }
+                return pool_push(tmp_call, (uint32_t)pos);
             }
         }
         res = emit_call_core(e->sym_id, e->list_start, e->list_count, -1);
@@ -6211,7 +6450,7 @@ static bool codegen_program(void) {
     G.out_buf[0] = '\0';
     G.indent = 0u;
 
-    emit_runtime_preamble();
+    /* Emit body first, then prepend only the runtime preamble helpers referenced by it */
     emit_all_types();
 
     /* Top-level constants */
@@ -6319,6 +6558,28 @@ static bool codegen_program(void) {
             out_str("int main(void) {\n    return (int)zc_fn_main();\n}\n");
         }
     }
+    if (G.err_count != 0u) return false;
+
+    /* Prepend minimal preamble tailored to helpers actually used by the body */
+    uint32_t body_len = G.out_len;
+    const uint32_t pre_reserve = 16384u;
+    if (body_len + pre_reserve + 1u > MAX_OUT) {
+        diag_err("E9010", 0, 0, NULL, "C11 output buffer exhausted");
+        G.had_fatal = 1;
+        return false;
+    }
+    memmove(G.out_buf + pre_reserve, G.out_buf, body_len + 1u);
+    G.out_len = 0u;
+    G.out_buf[0] = '\0';
+    emit_runtime_preamble_for_body(G.out_buf + pre_reserve);
+    uint32_t pre_len = G.out_len;
+    if (pre_len > pre_reserve) {
+        diag_err("E9010", 0, 0, NULL, "preamble overflow");
+        G.had_fatal = 1;
+        return false;
+    }
+    memmove(G.out_buf + pre_len, G.out_buf + pre_reserve, body_len + 1u);
+    G.out_len = pre_len + body_len;
     return G.err_count == 0u;
 }
 
@@ -6399,23 +6660,25 @@ static int run_process(const char *const argv[]) {
 #endif
 }
 
-static int invoke_cc(const char *c_path, const char *out_bin) {
+static int invoke_cc(const char *c_path, const char *out_bin, const char *opt_flag) {
     const char *cc = getenv("ZC_CC");
     if (!cc || cc[0] == '\0') cc = "gcc";
-    const char *argv[] = {
-        cc,
-        "-std=c11",
-        "-O3",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wpedantic",
-        "-o",
-        out_bin,
-        c_path,
-        "-lm",
-        NULL
-    };
+    const char *argv[16];
+    size_t n = 0u;
+    argv[n++] = cc;
+    argv[n++] = "-std=c11";
+    argv[n++] = (opt_flag && opt_flag[0] != '\0') ? opt_flag : "-O2";
+    argv[n++] = "-Wall";
+    argv[n++] = "-Wextra";
+    argv[n++] = "-Werror";
+    argv[n++] = "-Wpedantic";
+    argv[n++] = "-o";
+    argv[n++] = out_bin;
+    argv[n++] = c_path;
+    if (G.cimport_count > 0u) {
+        argv[n++] = "-lm";
+    }
+    argv[n] = NULL;
     int rc = run_process(argv);
     if (rc == 127 && strcmp(cc, "gcc") == 0) {
         argv[0] = "cc";
@@ -6446,6 +6709,7 @@ int main(int argc, char **argv) {
     const char *input_path = NULL;
     const char *out_bin = NULL;
     const char *emit_c_path = NULL;
+    const char *opt_flag = "-O2";
     bool check_only = false;
     bool run_mode = false;
 
@@ -6460,6 +6724,9 @@ int main(int argc, char **argv) {
             run_mode = true;
         } else if (strcmp(a, "--check-only") == 0) {
             check_only = true;
+        } else if (strcmp(a, "-O0") == 0 || strcmp(a, "-O1") == 0 ||
+                   strcmp(a, "-O2") == 0 || strcmp(a, "-O3") == 0) {
+            opt_flag = a;
         } else if (strcmp(a, "-o") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "zc-native: error[E0001]: missing output path after `-o`\n");
@@ -6516,7 +6783,7 @@ int main(int argc, char **argv) {
     if (!write_output_file(tmp_c)) return 2;
 
     const char *target_bin = run_mode ? tmp_exe : (out_bin ? out_bin : "a.out");
-    int cc_rc = invoke_cc(tmp_c, target_bin);
+    int cc_rc = invoke_cc(tmp_c, target_bin, opt_flag);
     remove(tmp_c);
     if (cc_rc != 0) {
         if (run_mode) remove(tmp_exe);

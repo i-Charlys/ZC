@@ -404,6 +404,8 @@ class _GuardState:
         self.slice_ranges: Dict[str, Tuple[str, Tuple[Dict[str, int], int], Tuple[Dict[str, int], int]]] = {}
         # disjoint_pairs: Farkas-certified disjoint slice pairs (min_c, max_c)
         self.disjoint_pairs: Set[Tuple[str, str]] = set()
+        # Inductive loop nonnegativity invariants: c_names proven >= 0 across the active loop body
+        self.nonneg_invariants: Set[str] = set()
 
     def copy(self) -> _GuardState:
         g = _GuardState()
@@ -423,6 +425,7 @@ class _GuardState:
             for k, (b, lo, hi) in self.slice_ranges.items()
         }
         g.disjoint_pairs = set(self.disjoint_pairs)
+        g.nonneg_invariants = set(self.nonneg_invariants)
         return g
 
     def invalidate_var(self, c_name: str) -> None:
@@ -3198,12 +3201,15 @@ class _C11Codegen:
             "#if defined(__GNUC__) || defined(__clang__)",
             "#  define ZC_MAYBE_UNUSED __attribute__((unused))",
             "#  define ZC_COLD_NOINLINE __attribute__((cold, noinline))",
+            "#  define ZC_NOINLINE __attribute__((noinline))",
             "#elif defined(_MSC_VER)",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE __declspec(noinline)",
+            "#  define ZC_NOINLINE __declspec(noinline)",
             "#else",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE",
+            "#  define ZC_NOINLINE",
             "#endif",
             "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L && !defined(__cplusplus)",
             "#  define ZC_RESTRICT restrict",
@@ -4524,7 +4530,12 @@ class _C11Codegen:
             )
         )
         inline_kw = "inline " if use_inline else ""
-        sig = f"ZC_MAYBE_UNUSED static {inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
+        noinline_kw = (
+            "ZC_NOINLINE "
+            if (fdef.name == "main" and not self.lib_mode and self.backend != "compcert")
+            else ""
+        )
+        sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
         self._fn_protos.append(sig + ";")
 
         self._push_scope()
@@ -6930,6 +6941,15 @@ class _C11Codegen:
                     if is_unsigned_int_type(self.tc.type_of(expr.left)) or (lr is not None and lr[0] >= 0):
                         return (0, min(rm - 1, t_hi))
                 return (t_lo, t_hi)
+            if expr.op == "/":
+                rm = self._const_int_expr(expr.right)
+                if rm is not None and rm >= 1:
+                    lr = self._eval_guarded_const_range(expr.left, _depth + 1)
+                    if is_unsigned_int_type(self.tc.type_of(expr.left)) or (lr is not None and lr[0] >= 0):
+                        lo_q = (lr[0] // rm) if (lr is not None and lr[0] >= 0) else 0
+                        hi_q = (lr[1] // rm) if (lr is not None and lr[1] is not None) else t_hi
+                        return (max(t_lo, lo_q), min(t_hi, hi_q))
+                return (t_lo, t_hi)
             if expr.op == ">>":
                 l_ty = self.tc.type_of(expr.left)
                 sh = self._const_int_expr(expr.right)
@@ -8064,6 +8084,355 @@ class _C11Codegen:
         self._extract_cond_facts(cond, True, probe)
         return any(idx_c == var_c for (idx_c, _) in probe.var_margin)
 
+    def _is_pure_const_expr(self, expr: Expr) -> bool:
+        """Return True iff `expr` is strictly side-effect-free (no calls/mutations)."""
+        if isinstance(expr, (LitExpr, IdentExpr)):
+            return True
+        if isinstance(expr, UnaryExpr):
+            return self._is_pure_const_expr(expr.operand)
+        if isinstance(expr, CastExpr):
+            return self._is_pure_const_expr(expr.expr)
+        if isinstance(expr, BinExpr):
+            return self._is_pure_const_expr(expr.left) and self._is_pure_const_expr(expr.right)
+        return False
+
+    def _is_expr_nonneg_for_divmod(self, expr: Expr, _depth: int = 0) -> bool:
+        """Return True iff `expr` is statically proven `>= 0` (via `var_bounds` or loop `nonneg_invariants`).
+
+        Used ONLY by `_try_emit_nonneg_pow2_divmod` (strictly isolated from BCE `var_bounds`).
+        """
+        if _depth > 8:
+            return False
+        lr = self._eval_guarded_const_range(expr)
+        if lr is not None and lr[0] >= 0:
+            return True
+        if isinstance(expr, IdentExpr):
+            vb = self._lookup_var(expr.name)
+            return vb is not None and vb.c_name in self._guard_state.nonneg_invariants
+        if isinstance(expr, CastExpr):
+            src_ty = self.tc.type_of(expr.expr)
+            dst_ty = self.tc.type_of(expr)
+            if is_int_type(src_ty) and is_int_type(dst_ty) and self._is_lossless_widening_cast(src_ty, dst_ty):
+                return self._is_expr_nonneg_for_divmod(expr.expr, _depth + 1)
+            return False
+        if isinstance(expr, BinExpr):
+            if expr.op in ("+", "*", "|", "^"):
+                return self._is_expr_nonneg_for_divmod(expr.left, _depth + 1) and self._is_expr_nonneg_for_divmod(
+                    expr.right, _depth + 1
+                )
+            if expr.op in ("/", "%"):
+                k = self._const_int_expr(expr.right)
+                return k is not None and k >= 1 and self._is_expr_nonneg_for_divmod(expr.left, _depth + 1)
+            if expr.op == ">>":
+                sh = self._const_int_expr(expr.right)
+                return sh is not None and 0 <= sh < 64 and self._is_expr_nonneg_for_divmod(expr.left, _depth + 1)
+        return False
+
+    def _try_emit_nonneg_pow2_divmod(
+        self,
+        op: str,
+        left_expr: Expr,
+        right_expr: Expr,
+        res_ty: Type,
+        *,
+        lhs_c_override: Optional[str] = None,
+    ) -> Optional[str]:
+        """Sound strength reduction for signed `x / 2^k` and `x % 2^k` when `x >= 0` is statically proven.
+
+        Strictly fail-closed: requires `res_ty` in `{i32, i64}`, `right_expr` a pure constant power of 2
+        with `2 <= P <= 2^(W-2)`, and `_is_expr_nonneg_for_divmod(left_expr)`.
+        """
+        if op not in ("/", "%") or res_ty not in (I32_TY, I64_TY):
+            return None
+        if not self._is_pure_const_expr(right_expr):
+            return None
+        p = self._const_int_expr(right_expr)
+        if p is None or p < 2 or (p & (p - 1)) != 0:
+            return None
+        width = 64 if res_ty == I64_TY else 32
+        shift = p.bit_length() - 1
+        if shift < 1 or shift > width - 2:
+            return None
+        if not self._is_expr_nonneg_for_divmod(left_expr):
+            return None
+        lhs_c = lhs_c_override if lhs_c_override is not None else self._emit_expr(left_expr)
+        pl = _paren_operand(lhs_c)
+        if width == 64:
+            if op == "%":
+                return f"((int64_t)((uint64_t){pl} & UINT64_C({p - 1})))"
+            return f"((int64_t)((uint64_t){pl} >> {shift}u))"
+        if op == "%":
+            return f"((int32_t)((uint32_t){pl} & UINT32_C({p - 1})))"
+        return f"((int32_t)((uint32_t){pl} >> {shift}u))"
+
+    def _var_preserves_nonneg_in_loop(
+        self,
+        body: Block,
+        var_name: str,
+        pre_gs: _GuardState,
+        loop_mut_names: Set[str],
+        width: int,
+    ) -> bool:
+        """Return True iff every mutation/use of `var_name` in `body` preserves `var_name >= 0`.
+
+        Strictly fail-closed on any address-taking, `mut` call argument, closure capture,
+        wrapping arithmetic (`+%`, `-%`, `*%`), subtraction/negation, or unrecognized AST node.
+        """
+        max_pos_mask = (1 << (width - 1)) - 1
+        ok = True
+
+        def _bind_names(b: LetBind, out: Set[str]) -> None:
+            if isinstance(b, IdentBind):
+                out.add(b.name)
+            elif isinstance(b, TupleBind):
+                for sb in b.elems:
+                    _bind_names(sb, out)
+
+        def _is_nonneg_rhs(e: Expr, shadowed: Set[str], depth: int = 0) -> bool:
+            if depth > 12:
+                return False
+            c = self._const_int_expr(e)
+            if c is not None and c >= 0:
+                return True
+            if isinstance(e, IdentExpr):
+                if e.name in shadowed:
+                    return False
+                if e.name == var_name:
+                    return True
+                vb_o = self._lookup_var(e.name)
+                if vb_o is None or not is_int_type(vb_o.ty):
+                    return False
+                if is_unsigned_int_type(vb_o.ty):
+                    return True
+                if e.name in loop_mut_names:
+                    return False
+                gb = pre_gs.var_bounds.get(vb_o.c_name)
+                return (gb is not None and gb[0] >= 0) or (vb_o.c_name in pre_gs.nonneg_invariants)
+            if isinstance(e, CastExpr):
+                src_ty = self.tc.type_of(e.expr)
+                dst_ty = self.tc.type_of(e)
+                if is_int_type(src_ty) and is_int_type(dst_ty) and self._is_lossless_widening_cast(src_ty, dst_ty):
+                    return _is_nonneg_rhs(e.expr, shadowed, depth + 1)
+                return False
+            if isinstance(e, BinExpr):
+                if e.op in ("+", "*", "|", "^"):
+                    return _is_nonneg_rhs(e.left, shadowed, depth + 1) and _is_nonneg_rhs(
+                        e.right, shadowed, depth + 1
+                    )
+                if e.op in ("/", "%"):
+                    k = self._const_int_expr(e.right)
+                    if k is not None and k >= 1:
+                        return _is_nonneg_rhs(e.left, shadowed, depth + 1)
+                    return False
+                if e.op == ">>":
+                    sh = self._const_int_expr(e.right)
+                    if sh is not None and 0 <= sh < width:
+                        return _is_nonneg_rhs(e.left, shadowed, depth + 1)
+                    return False
+                if e.op == "&":
+                    rm = self._const_int_expr(e.right)
+                    if rm is not None and 0 <= rm <= max_pos_mask:
+                        return True
+                    lm = self._const_int_expr(e.left)
+                    if lm is not None and 0 <= lm <= max_pos_mask:
+                        return True
+                    return _is_nonneg_rhs(e.left, shadowed, depth + 1) and _is_nonneg_rhs(
+                        e.right, shadowed, depth + 1
+                    )
+                return False
+            if isinstance(e, TernaryExpr):
+                return _is_nonneg_rhs(e.then_expr, shadowed, depth + 1) and _is_nonneg_rhs(
+                    e.else_expr, shadowed, depth + 1
+                )
+            return False
+
+        def _is_target_var(t: Expr, shadowed: Set[str]) -> bool:
+            return isinstance(t, IdentExpr) and t.name == var_name and var_name not in shadowed
+
+        def _walk_e(e: Expr, shadowed: Set[str]) -> None:
+            nonlocal ok
+            if not ok:
+                return
+            if isinstance(e, (LitExpr, IdentExpr, SizeofExpr, UninitExpr)):
+                return
+            if isinstance(e, Block):
+                ns = set(shadowed)
+                for st in e.stmts:
+                    _walk_s(st, ns)
+                    if not ok:
+                        return
+                if e.tail_expr is not None:
+                    _walk_e(e.tail_expr, ns)
+                return
+            if isinstance(e, RegionExpr):
+                _walk_e(e.body, shadowed)
+                return
+            if isinstance(e, IfExpr):
+                ns = set(shadowed)
+                for ci in getattr(e, "cond_inits", ()):
+                    _walk_e(ci.init, ns)
+                    if ci.is_decl:
+                        ns.add(ci.name)
+                    elif ci.name == var_name and var_name not in ns:
+                        ok = False
+                        return
+                _walk_e(e.cond, ns)
+                _walk_e(e.then_block, ns)
+                if e.else_branch is not None:
+                    _walk_e(e.else_branch, shadowed)
+                return
+            if isinstance(e, MatchExpr):
+                _walk_e(e.scrutinee, shadowed)
+                for arm in e.arms:
+                    ns = set(shadowed)
+                    self._collect_pat_var_names(arm.pattern, ns)
+                    _walk_e(arm.body, ns)
+                return
+            if isinstance(e, TernaryExpr):
+                _walk_e(e.cond, shadowed)
+                _walk_e(e.then_expr, shadowed)
+                _walk_e(e.else_expr, shadowed)
+                return
+            if isinstance(e, ChainedCmpExpr):
+                for opnd in e.operands:
+                    _walk_e(opnd, shadowed)
+                return
+            if isinstance(e, BinExpr):
+                _walk_e(e.left, shadowed)
+                _walk_e(e.right, shadowed)
+                return
+            if isinstance(e, UnaryExpr):
+                if e.op in ("&", "&mut"):
+                    if _is_target_var(e.operand, shadowed):
+                        ok = False
+                        return
+                _walk_e(e.operand, shadowed)
+                return
+            if isinstance(e, CallExpr):
+                _walk_e(e.callee, shadowed)
+                ct = self.tc.call_targets.get(id(e))
+                fn_info = self.tc.fns.get(ct.name) if (ct is not None and ct.kind in ("fn", "method")) else None
+                for a_idx, arg in enumerate(e.args):
+                    if _is_target_var(arg, shadowed):
+                        # Fail closed unless callee is a known ZC fn taking a non-mut value param
+                        if fn_info is None:
+                            ok = False
+                            return
+                        p_idx = a_idx + (1 if ct is not None and ct.kind == "method" else 0)
+                        if (
+                            p_idx >= len(fn_info.params)
+                            or fn_info.params[p_idx].is_mut
+                            or fn_info.params[p_idx].by_ref
+                        ):
+                            ok = False
+                            return
+                    _walk_e(arg, shadowed)
+                return
+            if isinstance(e, IndexExpr):
+                _walk_e(e.target, shadowed)
+                _walk_e(e.index, shadowed)
+                return
+            if isinstance(e, SubSliceExpr):
+                _walk_e(e.target, shadowed)
+                _walk_e(e.start, shadowed)
+                _walk_e(e.end, shadowed)
+                return
+            if isinstance(e, (FieldExpr, TupleIndexExpr, TryExpr)):
+                _walk_e(e.target if not isinstance(e, TryExpr) else e.expr, shadowed)
+                return
+            if isinstance(e, CastExpr):
+                _walk_e(e.expr, shadowed)
+                return
+            if isinstance(e, (TupleExpr, VarArrayLitExpr, ArrayLitExpr)):
+                for el in e.elems:
+                    _walk_e(el, shadowed)
+                return
+            if isinstance(e, ArrayRepeatExpr):
+                _walk_e(e.value, shadowed)
+                return
+            if isinstance(e, RangeExpr):
+                _walk_e(e.start, shadowed)
+                _walk_e(e.end, shadowed)
+                return
+            if isinstance(e, StructLitExpr):
+                for _, fe in e.fields:
+                    _walk_e(fe, shadowed)
+                return
+            if isinstance(e, VarArrayNewExpr):
+                _walk_e(e.cap, shadowed)
+                return
+            # Fail closed on ClosureExpr, RawBlockExpr, ParallelExpr, ParReduceExpr, or unknown exprs
+            ok = False
+
+        def _walk_s(st: Stmt, shadowed: Set[str]) -> None:
+            nonlocal ok
+            if not ok:
+                return
+            if isinstance(st, LetStmt):
+                if st.init is not None:
+                    _walk_e(st.init, shadowed)
+                _bind_names(st.bind, shadowed)
+                return
+            if isinstance(st, AssignStmt):
+                _walk_e(st.value, shadowed)
+                if not ok:
+                    return
+                if _is_target_var(st.target, shadowed):
+                    if st.op is None:
+                        if not _is_nonneg_rhs(st.value, shadowed):
+                            ok = False
+                    elif st.op in ("+", "*", "|", "^"):
+                        if not _is_nonneg_rhs(st.value, shadowed):
+                            ok = False
+                    elif st.op in ("/", "%"):
+                        k = self._const_int_expr(st.value)
+                        if k is None or k < 1:
+                            ok = False
+                    elif st.op == ">>":
+                        sh = self._const_int_expr(st.value)
+                        if sh is None or not (0 <= sh < width):
+                            ok = False
+                    elif st.op == "&":
+                        pass  # sign bit of var is already 0, so (var & anything) >= 0
+                    else:
+                        ok = False
+                    return
+                _walk_e(st.target, shadowed)
+                return
+            if isinstance(st, ExprStmt):
+                _walk_e(st.expr, shadowed)
+                return
+            if isinstance(st, ReturnStmt):
+                if st.value is not None:
+                    _walk_e(st.value, shadowed)
+                return
+            if isinstance(st, (BreakStmt, ContinueStmt)):
+                return
+            if isinstance(st, ForStmt):
+                _walk_e(st.start, shadowed)
+                _walk_e(st.end, shadowed)
+                ns = set(shadowed)
+                ns.add(st.var)
+                _walk_e(st.body, ns)
+                return
+            if isinstance(st, WhileStmt):
+                ns = set(shadowed)
+                for ci in getattr(st, "cond_inits", ()):
+                    _walk_e(ci.init, ns)
+                    if ci.is_decl:
+                        ns.add(ci.name)
+                    elif ci.name == var_name and var_name not in ns:
+                        ok = False
+                        return
+                _walk_e(st.cond, ns)
+                _walk_e(st.body, ns)
+                return
+            # Fail closed on any other statement kind
+            ok = False
+
+        _walk_e(body, set())
+        return ok
+
     def _var_all_mutations_guarded_monotone(
         self,
         expr: Expr,
@@ -8398,64 +8767,90 @@ class _C11Codegen:
             brk_label=self._fresh_tmp("lbrk"),
             cont_label=self._fresh_tmp("lcont"),
         )
-        self._emit_line("for (;;) {")
-        self._indent += 1
+        has_inits = bool(stmt.cond_inits)
+        opt_unwrap_name = self.tc.cond_opt_unwraps.get(id(stmt))
         saved_gs = self._guard_state
         self._guard_state = loop_entry_gs.copy()
-        has_inits = bool(stmt.cond_inits)
-        if has_inits:
-            self._push_scope()
-        opt_unwrap_name = self.tc.cond_opt_unwraps.get(id(stmt))
-        if opt_unwrap_name is not None:
-            ci = stmt.cond_inits[0]
-            opt_ty = self.tc.type_of(ci.init)
-            assert isinstance(opt_ty, OptionTy)
-            opt_val = self._emit_expr(ci.init)
-            opt_tmp = self._fresh_tmp("wopt")
-            self._emit_line(f"{self._c_val_type(opt_ty)} {opt_tmp} = {opt_val};")
-            self._emit_line(f"if (!{opt_tmp}.is_some) {{")
+        def _is_pure_while_cond(e: Expr) -> bool:
+            if isinstance(e, (LitExpr, IdentExpr)):
+                return True
+            if isinstance(e, UnaryExpr):
+                return _is_pure_while_cond(e.operand)
+            if isinstance(e, CastExpr):
+                return _is_pure_while_cond(e.expr)
+            if isinstance(e, BinExpr) and e.op != "??":
+                return _is_pure_while_cond(e.left) and _is_pure_while_cond(e.right)
+            if isinstance(e, ChainedCmpExpr):
+                return all(_is_pure_while_cond(opnd) for opnd in e.operands)
+            return False
+
+        emitted_native_while = False
+        if not has_inits and opt_unwrap_name is None and _is_pure_while_cond(stmt.cond):
+            pre_len = len(self._stmts)
+            c_cond = self._emit_expr(stmt.cond)
+            if len(self._stmts) == pre_len:
+                self._emit_line(f"while ({_strip_outer_parens(c_cond)}) {{")
+                self._indent += 1
+                self._extract_cond_facts(stmt.cond, True, self._guard_state)
+                emitted_native_while = True
+            else:
+                del self._stmts[pre_len:]
+                self._guard_state = loop_entry_gs.copy()
+        if not emitted_native_while:
+            self._emit_line("for (;;) {")
             self._indent += 1
             if has_inits:
-                self._emit_cleanup_list(self._cleanup_stack[-1])
-            self._emit_line("break;")
-            self._indent -= 1
-            self._emit_line("}")
-            c_name = self._fresh_c_var(ci.name)
-            elem_c = self._c_val_type(opt_ty.elem)
-            self._emit_line(f"{elem_c} {c_name} = {opt_tmp}.val;")
-            self._emit_line(f"(void){c_name};")
-            is_any = isinstance(opt_ty.elem, VarArrayTy)
-            if is_any:
-                self._cleanup_stack[-1].append(_ScopeCleanup(kind="any_arr", c_expr=c_name))
-            self._bind_var(
-                _VarBinding(
-                    zc_name=ci.name,
-                    c_name=c_name,
-                    ty=opt_ty.elem,
-                    mult=Mult.MANY,
-                    storage=None,
-                    is_any_array=is_any,
-                    is_mut=ci.is_mut,
-                    slice_c_type=(elem_c if isinstance(opt_ty.elem, SliceTy) else None),
-                )
-            )
-        else:
-            for ci in stmt.cond_inits:
-                self._emit_cond_init_bind(ci)
-            c_cond = self._emit_expr(stmt.cond)
-            wc_tmp = self._fresh_tmp("wc")
-            self._emit_line(f"bool {wc_tmp} = {_strip_outer_parens(c_cond)};")
-            if has_inits and self._cleanup_stack[-1]:
-                self._emit_line(f"if (!{wc_tmp}) {{")
+                self._push_scope()
+            if opt_unwrap_name is not None:
+                ci = stmt.cond_inits[0]
+                opt_ty = self.tc.type_of(ci.init)
+                assert isinstance(opt_ty, OptionTy)
+                opt_val = self._emit_expr(ci.init)
+                opt_tmp = self._fresh_tmp("wopt")
+                self._emit_line(f"{self._c_val_type(opt_ty)} {opt_tmp} = {opt_val};")
+                self._emit_line(f"if (!{opt_tmp}.is_some) {{")
                 self._indent += 1
-                self._emit_cleanup_list(self._cleanup_stack[-1])
+                if has_inits:
+                    self._emit_cleanup_list(self._cleanup_stack[-1])
                 self._emit_line("break;")
                 self._indent -= 1
                 self._emit_line("}")
+                c_name = self._fresh_c_var(ci.name)
+                elem_c = self._c_val_type(opt_ty.elem)
+                self._emit_line(f"{elem_c} {c_name} = {opt_tmp}.val;")
+                self._emit_line(f"(void){c_name};")
+                is_any = isinstance(opt_ty.elem, VarArrayTy)
+                if is_any:
+                    self._cleanup_stack[-1].append(_ScopeCleanup(kind="any_arr", c_expr=c_name))
+                self._bind_var(
+                    _VarBinding(
+                        zc_name=ci.name,
+                        c_name=c_name,
+                        ty=opt_ty.elem,
+                        mult=Mult.MANY,
+                        storage=None,
+                        is_any_array=is_any,
+                        is_mut=ci.is_mut,
+                        slice_c_type=(elem_c if isinstance(opt_ty.elem, SliceTy) else None),
+                    )
+                )
             else:
-                self._emit_line(f"if (!{wc_tmp}) {{ break; }}")
-            # At the start of each iteration body, `stmt.cond` is guaranteed true
-            self._extract_cond_facts(stmt.cond, True, self._guard_state)
+                for ci in stmt.cond_inits:
+                    self._emit_cond_init_bind(ci)
+                c_cond = self._emit_expr(stmt.cond)
+                wc_tmp = self._fresh_tmp("wc")
+                self._emit_line(f"bool {wc_tmp} = {_strip_outer_parens(c_cond)};")
+                if has_inits and self._cleanup_stack[-1]:
+                    self._emit_line(f"if (!{wc_tmp}) {{")
+                    self._indent += 1
+                    self._emit_cleanup_list(self._cleanup_stack[-1])
+                    self._emit_line("break;")
+                    self._indent -= 1
+                    self._emit_line("}")
+                else:
+                    self._emit_line(f"if (!{wc_tmp}) {{ break; }}")
+                # At the start of each iteration body, `stmt.cond` is guaranteed true
+                self._extract_cond_facts(stmt.cond, True, self._guard_state)
 
         self._loop_frames.append(frame)
         try:
@@ -8488,14 +8883,26 @@ class _C11Codegen:
             inc_steps.setdefault(nm, []).append(None)
         # Snapshot pre-loop non-negativity & upper bound for i64/u64 counters before invalidating mutated vars
         pre_bounded_c: Dict[str, Tuple[int, Optional[int]]] = {}
+        pre_nonneg_signed: Dict[str, Tuple[_VarBinding, int]] = {}
         for nm in mut_names:
             vb = self._lookup_var(nm)
-            if vb is not None and vb.ty in (I64_TY, U64_TY):
-                g_prev = self._guard_state.var_bounds.get(vb.c_name)
+            if vb is None:
+                continue
+            g_prev = self._guard_state.var_bounds.get(vb.c_name)
+            if vb.ty in (I64_TY, U64_TY):
                 if g_prev is not None and g_prev[0] >= 0 and (g_prev[1] is not None and g_prev[1] <= 0xFFFFFFFF + 1000000):
                     pre_bounded_c[vb.c_name] = g_prev
                 elif g_prev is not None and g_prev[0] >= 0 and vb.ty == I64_TY:
                     pre_bounded_c[vb.c_name] = g_prev
+            if (
+                vb.ty in (I32_TY, I64_TY)
+                and not vb.is_pointer_param
+                and (
+                    (g_prev is not None and g_prev[0] >= 0)
+                    or vb.c_name in self._guard_state.nonneg_invariants
+                )
+            ):
+                pre_nonneg_signed[nm] = (vb, 64 if vb.ty == I64_TY else 32)
 
         pre_while_gs = self._guard_state.copy()
 
@@ -8508,6 +8915,7 @@ class _C11Codegen:
         # Check which mutated i64/u64 vars are strictly monotone-increasing from [0, UINT32_MAX] under an array-length bound
         preserve_bounded_c: Set[str] = set()
         preserve_nonneg_c: Set[str] = set()
+        preserve_inductive_nonneg_c: Set[str] = set()
         for nm in mut_names:
             vb = self._lookup_var(nm)
             if vb is None or vb.c_name not in pre_bounded_c:
@@ -8524,11 +8932,25 @@ class _C11Codegen:
                     elif cond_bounds:
                         preserve_nonneg_c.add(vb.c_name)
 
+        cond_and_init_muts: Set[str] = set(cond_muts)
+        for ci in stmt.cond_inits:
+            ci_m, _ = self._collect_mutated_in_expr(ci.init)
+            cond_and_init_muts.update(ci_m)
+            if not ci.is_decl:
+                cond_and_init_muts.add(ci.name)
+        for nm, (vb_s, w_s) in pre_nonneg_signed.items():
+            if nm in cond_and_init_muts:
+                continue
+            if self._var_preserves_nonneg_in_loop(stmt.body, nm, pre_while_gs, mut_names, w_s):
+                preserve_inductive_nonneg_c.add(vb_s.c_name)
+
         loop_entry_gs = self._guard_state.copy()
         for cn in preserve_nonneg_c:
             loop_entry_gs.refine_bound(cn, 0, None)
         for cn in preserve_bounded_c:
             loop_entry_gs.refine_bound(cn, 0, 0xFFFFFFFF + 1000000)
+        for cn in preserve_inductive_nonneg_c:
+            loop_entry_gs.nonneg_invariants.add(cn)
 
         # Wave 2 (#16): Monotonic `while i < end { ... i += k }` induction pointer hoisting + BCE
         ind = self._match_monotone_while_induction(stmt, mut_names, inc_steps)
@@ -11064,13 +11486,26 @@ class _C11Codegen:
         next_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]],
     ) -> None:
         mut_names, inc_steps = self._collect_mutated_in_block(stmt.body)
+        pre_for_gs = self._guard_state.copy()
         pre_for_bounded: Dict[str, Tuple[int, Optional[int]]] = {}
+        pre_for_nonneg_signed: Dict[str, Tuple[_VarBinding, int]] = {}
         for nm in mut_names:
             vb_p = self._lookup_var(nm)
-            if vb_p is not None and vb_p.ty in (I64_TY, U64_TY):
-                g_p = self._guard_state.var_bounds.get(vb_p.c_name)
+            if vb_p is None:
+                continue
+            g_p = self._guard_state.var_bounds.get(vb_p.c_name)
+            if vb_p.ty in (I64_TY, U64_TY):
                 if g_p is not None and g_p[0] >= 0 and g_p[1] is not None and g_p[1] <= 0xFFFFFFFF + 1000000:
                     pre_for_bounded[vb_p.c_name] = g_p
+            if (
+                vb_p.ty in (I32_TY, I64_TY)
+                and not vb_p.is_pointer_param
+                and (
+                    (g_p is not None and g_p[0] >= 0)
+                    or vb_p.c_name in self._guard_state.nonneg_invariants
+                )
+            ):
+                pre_for_nonneg_signed[nm] = (vb_p, 64 if vb_p.ty == I64_TY else 32)
 
         mut_c_names: Set[str] = set()
         for nm in mut_names:
@@ -11089,12 +11524,21 @@ class _C11Codegen:
                 if self._var_all_mutations_guarded_monotone(stmt.body, nm, vb_p.c_name):
                     preserve_for_bounded.add(vb_p.c_name)
 
+        preserve_for_inductive_nonneg: Set[str] = set()
+        for nm, (vb_s, w_s) in pre_for_nonneg_signed.items():
+            if nm == stmt.var:
+                continue
+            if self._var_preserves_nonneg_in_loop(stmt.body, nm, pre_for_gs, mut_names, w_s):
+                preserve_for_inductive_nonneg.add(vb_s.c_name)
+
         saved_ranges = self._loop_var_ranges
         saved_gs = self._guard_state
         self._loop_var_ranges = next_ranges
         self._guard_state = saved_gs.copy()
         for cn in preserve_for_bounded:
             self._guard_state.refine_bound(cn, 0, 0xFFFFFFFF + 1000000)
+        for cn in preserve_for_inductive_nonneg:
+            self._guard_state.nonneg_invariants.add(cn)
         self._push_scope()
         c_var = self._fresh_c_var(stmt.var)
         eff_var_ty = idx_ty if is_int_type(idx_ty) else I64_TY
@@ -12109,7 +12553,11 @@ class _C11Codegen:
             return
 
         if isinstance(stmt.target, IdentExpr):
-            rhs_val = self._emit_expr(stmt.value)
+            lhs_lval = self._emit_lvalue(stmt.target)
+            fast_divmod = self._try_emit_nonneg_pow2_divmod(
+                op, stmt.target, stmt.value, lhs_ty, lhs_c_override=lhs_lval
+            )
+            rhs_val = "" if fast_divmod is not None else self._emit_expr(stmt.value)
             vb_lhs = self._lookup_var(stmt.target.name)
             if vb_lhs is not None:
                 prev_rng = (
@@ -12130,8 +12578,11 @@ class _C11Codegen:
                     hi = prev_rng[1] + step_k
                     if self._fits_int_type(lo, vb_lhs.ty) and self._fits_int_type(hi, vb_lhs.ty):
                         self._guard_state.refine_bound(vb_lhs.c_name, lo, hi)
-            lhs_lval = self._emit_lvalue(stmt.target)
-            expr_c = self._emit_bin_c_expr(op, lhs_lval, rhs_val, lhs_ty)
+            expr_c = (
+                fast_divmod
+                if fast_divmod is not None
+                else self._emit_bin_c_expr(op, lhs_lval, rhs_val, lhs_ty)
+            )
             self._emit_line(f"{lhs_lval} = {expr_c};")
             return
 
@@ -12840,13 +13291,18 @@ class _C11Codegen:
                         if cmp_op in ("<", "<="):
                             return f"(({rtmp} >= INT64_C(0)) && ({sum_u} {cmp_op} (uint64_t){rtmp}))"
                         return f"(({rtmp} < INT64_C(0)) || ({sum_u} {cmp_op} (uint64_t){rtmp}))"
+            res_ty = self.tc.type_of(expr)
+            fast_divmod = self._try_emit_nonneg_pow2_divmod(
+                expr.op, expr.left, expr.right, res_ty
+            )
+            if fast_divmod is not None:
+                return fast_divmod
             lhs = self._emit_expr(expr.left)
             rhs = self._emit_expr(expr.right)
             if expr.op in ("==", "!=", "<", "<=", ">", ">="):
                 return self._emit_cmp_c_expr(
                     expr.op, lhs, self.tc.type_of(expr.left), rhs, self.tc.type_of(expr.right)
                 )
-            res_ty = self.tc.type_of(expr)
             return self._emit_bin_c_expr(expr.op, lhs, rhs, res_ty)
 
         if isinstance(expr, CastExpr):
@@ -17540,6 +17996,7 @@ class _C11Codegen:
                     self._emit_line(f"ZC_ASSUME({asm_tmp});")
                 else:
                     self._emit_line("/* [ZC FARKAS PROVED] requires(...) — 0 ns elided */")
+                self._extract_cond_facts(req_e, True, self._guard_state)
                 continue
             if self._contracts_mode == "assume":
                 if self._is_pure_assume_expr(req_e):
@@ -17550,6 +18007,7 @@ class _C11Codegen:
                     self._emit_line(f"ZC_ASSUME({asm_tmp});")
                 else:
                     self._emit_line("/* [ZC CONTRACT ASSUMED] requires(...) */")
+                self._extract_cond_facts(req_e, True, self._guard_state)
                 continue
             cond_c = self._emit_expr(req_e)
             if self._contracts_mode == "debug":
@@ -17559,6 +18017,7 @@ class _C11Codegen:
             else:
                 self._emit_line(f'zc_rt_assert({cond_c}, "requires contract failed in {fdef.name}");')
                 self._emit_line(f"ZC_ASSUME({cond_c});")
+                self._extract_cond_facts(req_e, True, self._guard_state)
 
     def _emit_fn_ensures_contracts(
         self, fdef: FnDef, ret_tmp: Optional[str], ret_ty: Type

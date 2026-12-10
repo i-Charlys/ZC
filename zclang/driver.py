@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.errors import (
@@ -1708,13 +1710,20 @@ def build_cc_command(
         cmd.append("-shared")
     cmd.extend(str(p) for p in c_inputs)
     cmd.extend(["-o", str(output_path)])
-    if tiny and eff_backend != "compcert":
+    can_gc_sections = (
+        eff_backend != "compcert"
+        and not is_cl_compiler(cc_kind)
+        and "tcc" not in cc_kind.lower()
+        and not compile_only
+    )
+    if can_gc_sections and (tiny or (not emit_lib and sanitize in ("none", "ubsan"))):
         if eff_plat == "darwin":
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
-            if not debug_lines and sanitize == "none":
-                cmd.append("-s")
+    if tiny and eff_backend != "compcert" and eff_plat != "darwin":
+        if not debug_lines and sanitize == "none":
+            cmd.append("-s")
     cmd.extend(
         build_linker_tail_args(
             static_archives=static_archives,
@@ -1726,6 +1735,224 @@ def build_cc_command(
         )
     )
     return cmd
+
+
+_CACHEABLE_RT_SHIM_NAMES = frozenset({"zclang_std_shim.c", "zclang_ffi_helpers.c"})
+_RT_LOCAL_INCLUDE_RE = re.compile(rb'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+
+
+def _resolve_rt_cache_dir() -> Optional[Path]:
+    """Return writable `.zc-cache/rt/` directory for cached runtime shim objects."""
+    candidates: List[Path] = []
+    env_dir = os.environ.get("ZC_RT_CACHE_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    else:
+        candidates.append(resolve_zc_home() / ".zc-cache" / "rt")
+    uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    candidates.append(Path(tempfile.gettempdir()) / f"zc_rt_cache_{uid_tag}")
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            continue
+    return None
+
+
+def _collect_rt_header_deps(
+    src_path: Path,
+    src_bytes: bytes,
+    search_dirs: Sequence[Path],
+) -> List[Tuple[str, bytes]]:
+    """Collect transitively `#include "..."`-ed local headers deterministically for cache hashing."""
+    found: Dict[str, bytes] = {}
+    visited: Set[Path] = {src_path.resolve()}
+    queue: List[Tuple[Path, bytes]] = [(src_path.parent, src_bytes)]
+    while queue:
+        cur_dir, content = queue.pop()
+        for m in _RT_LOCAL_INCLUDE_RE.finditer(content):
+            try:
+                inc_name = m.group(1).decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                continue
+            for base in (cur_dir, *search_dirs):
+                cand = base / inc_name
+                if cand.is_file():
+                    resolved = cand.resolve()
+                    if resolved not in visited:
+                        visited.add(resolved)
+                        try:
+                            h_bytes = resolved.read_bytes()
+                        except OSError:
+                            break
+                        found[resolved.as_posix()] = h_bytes
+                        queue.append((resolved.parent, h_bytes))
+                    break
+    return sorted(found.items(), key=lambda kv: kv[0])
+
+
+def _strip_linker_only_flags(flags: Sequence[str]) -> List[str]:
+    """Remove linker-only flags (`-Wl,...`, `-Xlinker`, `-s`) before compiling a `-c` object."""
+    out: List[str] = []
+    it = iter(flags)
+    for tok in it:
+        if tok == "-Xlinker":
+            next(it, None)
+            continue
+        if tok.startswith("-Wl,") or tok in ("-s", "/link"):
+            continue
+        out.append(tok)
+    return out
+
+
+def _get_or_compile_cached_rt_obj(
+    src_path: Path,
+    *,
+    csrc_dir: Path,
+    include_dirs: Sequence[str],
+    cc_kind: str,
+    cc_prefix: Sequence[str],
+    eff_backend: str,
+    compile_flags: Sequence[str],
+    target: Optional[str],
+    for_shared_lib: bool,
+) -> Optional[str]:
+    """Return path to cached compiled `.o`/`.obj` for a runtime shim C file, compiling atomically on miss."""
+    if src_path.name not in _CACHEABLE_RT_SHIM_NAMES:
+        return None
+    try:
+        resolved_src = src_path.resolve()
+        resolved_csrc = csrc_dir.resolve()
+    except OSError:
+        return None
+    if resolved_src.parent != resolved_csrc or not resolved_src.is_file():
+        return None
+
+    cache_dir = _resolve_rt_cache_dir()
+    if cache_dir is None:
+        return None
+
+    try:
+        src_bytes = resolved_src.read_bytes()
+    except OSError:
+        return None
+
+    shim_flags = _strip_linker_only_flags(compile_flags)
+    eff_plat = _platform_name_for_target(target)
+    if for_shared_lib and eff_plat != "win32" and eff_backend != "compcert" and not is_cl_compiler(cc_kind):
+        if "-fPIC" not in shim_flags:
+            shim_flags.append("-fPIC")
+    if eff_backend != "compcert" and not is_cl_compiler(cc_kind) and "tcc" not in cc_kind.lower():
+        if "-ffunction-sections" not in shim_flags:
+            shim_flags.append("-ffunction-sections")
+        if "-fdata-sections" not in shim_flags:
+            shim_flags.append("-fdata-sections")
+    elif is_cl_compiler(cc_kind):
+        if "/Gy" not in shim_flags:
+            shim_flags.append("/Gy")
+        if "/Gw" not in shim_flags:
+            shim_flags.append("/Gw")
+
+    search_dirs: List[Path] = [resolved_csrc, *(Path(d) for d in include_dirs)]
+    header_deps = _collect_rt_header_deps(resolved_src, src_bytes, search_dirs)
+
+    h = hashlib.sha256()
+    h.update(b"zc-rt-obj-v1\0")
+    h.update(cc_kind.encode("utf-8") + b"\0")
+    h.update(eff_backend.encode("utf-8") + b"\0")
+    h.update((target or "").encode("utf-8") + b"\0")
+    for tok in cc_prefix:
+        h.update(str(tok).encode("utf-8") + b"\0")
+    if cc_prefix:
+        cc_exe = Path(cc_prefix[0])
+        try:
+            st = cc_exe.stat()
+            h.update(f"{st.st_size}:{st.st_mtime_ns}\0".encode("utf-8"))
+        except OSError:
+            pass
+    for fl in shim_flags:
+        h.update(str(fl).encode("utf-8") + b"\0")
+    h.update(resolved_src.name.encode("utf-8") + b"\0")
+    h.update(src_bytes)
+    for h_path, h_bytes in header_deps:
+        h.update(b"\0H:" + h_path.encode("utf-8") + b"\0")
+        h.update(h_bytes)
+    digest = h.hexdigest()[:24]
+
+    obj_ext = ".obj" if (is_cl_compiler(cc_kind) or is_msvc_target(target)) else ".o"
+    cached_obj = cache_dir / f"{resolved_src.stem}_{digest}{obj_ext}"
+    try:
+        if cached_obj.is_file() and cached_obj.stat().st_size > 0:
+            return str(cached_obj)
+    except OSError:
+        pass
+
+    tmp_obj = cache_dir / f".{resolved_src.stem}_{digest}_{os.getpid()}_{threading.get_ident()}.tmp{obj_ext}"
+    cmd = build_cc_compile_obj_command(
+        cc_kind, cc_prefix, shim_flags, str(resolved_src), str(tmp_obj)
+    )
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0:
+        try:
+            tmp_obj.unlink(missing_ok=True)
+        except OSError:
+            pass
+        err_msg = (proc.stderr or proc.stdout or "").strip()
+        _raise_backend_compile_error(
+            " ".join(cc_prefix),
+            cc_kind,
+            proc.returncode,
+            err_msg,
+            target=target,
+            context_file=str(resolved_src),
+        )
+    try:
+        os.replace(tmp_obj, cached_obj)
+    except OSError:
+        try:
+            tmp_obj.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if cached_obj.is_file() and cached_obj.stat().st_size > 0:
+            return str(cached_obj)
+        return None
+    return str(cached_obj)
+
+
+def _resolve_cached_rt_inputs(
+    src_and_objs: Sequence[str],
+    *,
+    csrc_dir: Path,
+    include_dirs: Sequence[str],
+    cc_kind: str,
+    cc_prefix: Sequence[str],
+    eff_backend: str,
+    compile_flags: Sequence[str],
+    target: Optional[str],
+    for_shared_lib: bool,
+) -> List[str]:
+    """Replace cacheable runtime shim `.c` inputs with their cached `.o`/`.obj` objects."""
+    resolved: List[str] = []
+    for item in src_and_objs:
+        p = Path(item)
+        if p.suffix.lower() == ".c" and p.name in _CACHEABLE_RT_SHIM_NAMES:
+            cached = _get_or_compile_cached_rt_obj(
+                p,
+                csrc_dir=csrc_dir,
+                include_dirs=include_dirs,
+                cc_kind=cc_kind,
+                cc_prefix=cc_prefix,
+                eff_backend=eff_backend,
+                compile_flags=compile_flags,
+                target=target,
+                for_shared_lib=for_shared_lib,
+            )
+            if cached is not None:
+                resolved.append(cached)
+                continue
+        resolved.append(str(item))
+    return resolved
 
 
 def plan_emit_lib_commands(
@@ -2255,6 +2482,17 @@ def compile_source(
                 )
             ar_objs: List[str] = [str(tmp_obj)]
             src_and_objs, _static_archives, _shared_libs = partition_link_inputs(eff_extra_c_files)
+            src_and_objs = _resolve_cached_rt_inputs(
+                src_and_objs,
+                csrc_dir=csrc_dir,
+                include_dirs=all_inc_dirs,
+                cc_kind=cc_kind,
+                cc_prefix=cc_prefix,
+                eff_backend=_eff_be,
+                compile_flags=compile_flags,
+                target=target,
+                for_shared_lib=False,
+            )
             for idx_e, extra in enumerate(src_and_objs):
                 ep = Path(extra)
                 if ep.suffix.lower() in (".c", ".s"):
@@ -2307,6 +2545,17 @@ def compile_source(
                 )
         else:
             src_and_objs, static_archives, shared_libs = partition_link_inputs(eff_extra_c_files)
+            src_and_objs = _resolve_cached_rt_inputs(
+                src_and_objs,
+                csrc_dir=csrc_dir,
+                include_dirs=all_inc_dirs,
+                cc_kind=cc_kind,
+                cc_prefix=cc_prefix,
+                eff_backend=_eff_be,
+                compile_flags=compile_flags,
+                target=target,
+                for_shared_lib=bool(emit_lib),
+            )
             full_cmd = build_cc_command(
                 [str(resolved_c_path), *src_and_objs],
                 str(out_path),
