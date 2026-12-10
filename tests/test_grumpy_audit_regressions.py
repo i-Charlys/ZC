@@ -348,7 +348,7 @@ int foo(void (*cb)(int, size_t), size_t len, int flag);
 
     # 8b. LICENSE exists & `bin/zc --help` lists `zc bridge` and `zc verify`
     assert (REPO_ROOT / "LICENSE").is_file(), "LICENSE file missing!"
-    r_help = subprocess.run([str(REPO_ROOT / "bin" / "zc"), "--help"], capture_output=True, text=True)
+    r_help = subprocess.run([sys.executable, "-B", str(REPO_ROOT / "bin" / "zc"), "--help"], capture_output=True, text=True)
     assert r_help.returncode == 0
     assert "zc bridge" in r_help.stdout and "zc verify" in r_help.stdout
     print("[PASS] 8. Bridge C enum evaluator, balanced-paren parser, LICENSE & CLI help verified")

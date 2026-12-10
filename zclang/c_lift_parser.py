@@ -1102,7 +1102,30 @@ _LINEMARKER_RE = re.compile(r'^#\s+(\d+)\s+"([^"]*)"(.*)$')
 _SYS_TYPEDEF_RE = re.compile(r"\btypedef\b[^;{}]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*;")
 
 
-def _filter_gcc_e_output_with_sys_typedefs(pp_text: str) -> Tuple[str, Set[str]]:
+def _which_non_elan(name: str) -> Optional[str]:
+    """Locate an executable on PATH, skipping `.elan` bundled clang stubs."""
+    path_env = os.environ.get("PATH", "")
+    for entry in path_env.split(os.pathsep):
+        if not entry or ".elan" in entry:
+            continue
+        found = shutil.which(name, path=entry)
+        if found:
+            return found
+    found = shutil.which(name)
+    if found and ".elan" not in found:
+        return found
+    return None
+
+
+def _is_pseudo_linemarker_path(hdr_path: str) -> bool:
+    """Return True for compiler pseudo-paths such as `<built-in>`, `<command-line>`, or localized variants."""
+    return hdr_path == "" or (hdr_path.startswith("<") and hdr_path.endswith(">"))
+
+
+def _filter_gcc_e_output_with_sys_typedefs(
+    pp_text: str,
+    target_path: Optional[str] = None,
+) -> Tuple[str, Set[str]]:
     """Filter `gcc -E` output using GCC linemarker include-stack flags (`1`=enter, `2`=return, `3`=system).
 
     Skips declarations originating from system `#include <...>` headers while preserving
@@ -1113,26 +1136,49 @@ def _filter_gcc_e_output_with_sys_typedefs(pp_text: str) -> Tuple[str, Set[str]]
     sys_lines: List[str] = []
     include_stack: List[bool] = []
     in_builtin = False
+    target_norm: Optional[str] = None
+    if target_path:
+        try:
+            target_norm = os.path.normcase(os.path.realpath(target_path))
+        except OSError:
+            target_norm = os.path.normcase(os.path.abspath(target_path))
 
     for line in pp_text.replace("\r\n", "\n").split("\n"):
         m = _LINEMARKER_RE.match(line)
         if m:
             hdr_path = m.group(2)
             flags = m.group(3).split()
-            if hdr_path in ("<built-in>", "<command-line>"):
+            is_pseudo = _is_pseudo_linemarker_path(hdr_path)
+            # Always process include push/pop flags first — even on `<command-line> 2`
+            # returning from implicit `-include /usr/include/stdc-predef.h`!
+            if "1" in flags:
+                is_sys = (
+                    "3" in flags
+                    or is_pseudo
+                    or hdr_path.startswith("/usr/include/")
+                    or hdr_path.startswith("/usr/lib/")
+                )
+                include_stack.append(is_sys)
+            elif "2" in flags:
+                if include_stack:
+                    include_stack.pop()
+
+            if is_pseudo:
                 in_builtin = True
             else:
                 in_builtin = False
-                if "1" in flags:
-                    is_sys = (
-                        "3" in flags
-                        or hdr_path.startswith("/usr/include/")
-                        or hdr_path.startswith("/usr/lib/")
-                    )
-                    include_stack.append(is_sys)
-                elif "2" in flags:
-                    if include_stack:
-                        include_stack.pop()
+                if (
+                    target_norm is not None
+                    and "1" not in flags
+                    and "2" not in flags
+                    and "3" not in flags
+                ):
+                    try:
+                        cur_norm = os.path.normcase(os.path.realpath(hdr_path))
+                    except OSError:
+                        cur_norm = os.path.normcase(os.path.abspath(hdr_path))
+                    if cur_norm == target_norm:
+                        include_stack.clear()
             out_lines.append("")
             continue
         if line.lstrip().startswith("#"):
@@ -1154,9 +1200,9 @@ def _filter_gcc_e_output_with_sys_typedefs(pp_text: str) -> Tuple[str, Set[str]]
     return "\n".join(out_lines), sys_td_names
 
 
-def _filter_gcc_e_output(pp_text: str) -> str:
+def _filter_gcc_e_output(pp_text: str, target_path: Optional[str] = None) -> str:
     """Filter `gcc -E` output using GCC linemarker include-stack flags."""
-    cleaned, _ = _filter_gcc_e_output_with_sys_typedefs(pp_text)
+    cleaned, _ = _filter_gcc_e_output_with_sys_typedefs(pp_text, target_path=target_path)
     return cleaned
 
 
@@ -1169,7 +1215,7 @@ def _preprocess_c_source_internal(
     compiler: Optional[str] = None,
 ) -> Tuple[str, Set[str]]:
     """Run `gcc -E -std=c11` and return `(filtered_user_source, system_typedef_names)`."""
-    cc = compiler or shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+    cc = compiler or _which_non_elan("gcc") or _which_non_elan("clang") or _which_non_elan("cc")
     if not cc:
         raise CLiftParseError(
             "preprocess=True requested but no C compiler (`gcc`/`clang`/`cc`) was found on PATH",
@@ -1194,7 +1240,7 @@ def _preprocess_c_source_internal(
                 f"Preprocessor failed ({cc} -E exited {proc.returncode}): {proc.stderr.strip()}",
                 filename=filename,
             )
-        return _filter_gcc_e_output_with_sys_typedefs(proc.stdout)
+        return _filter_gcc_e_output_with_sys_typedefs(proc.stdout, target_path=tmp_path)
 
 
 def preprocess_c_source(
@@ -2976,7 +3022,7 @@ def parse_c_with_clang_ast(
     defines: Sequence[str] = (),
 ) -> CLiftUnit:
     """Invoke `clang -Xclang -ast-dump=json -fsyntax-only` and convert to `CLiftUnit`."""
-    clang = shutil.which("clang")
+    clang = _which_non_elan("clang")
     if not clang:
         raise CLiftParseError(
             "`clang` not found on PATH for `-Xclang -ast-dump=json`", filename=filename

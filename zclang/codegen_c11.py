@@ -3226,10 +3226,8 @@ class _C11Codegen:
             [
                 "#if defined(ZC_BACKEND_COMPCERT)",
                 "#  define ZC_ASSUME(cond) ((void)(cond))",
-                "#elif defined(__clang__)",
-                "#  define ZC_ASSUME(cond) __builtin_assume(cond)",
-                "#elif defined(__GNUC__)",
-                "#  define ZC_ASSUME(cond) do { if (!(cond)) __builtin_unreachable(); } while (0)",
+                "#elif defined(__clang__) || defined(__GNUC__)",
+                "#  define ZC_ASSUME(cond) do { if (!(cond)) { __builtin_unreachable(); } } while (0)",
                 "#elif defined(_MSC_VER)",
                 "#  define ZC_ASSUME(cond) __assume(cond)",
                 "#else",

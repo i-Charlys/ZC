@@ -27,6 +27,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set,
 
 from zclang.ast import (
     ArrayLitExpr,
+    ArrayRepeatExpr,
     AssignStmt,
     BinExpr,
     Block,
@@ -49,11 +50,14 @@ from zclang.ast import (
     MatchExpr,
     PrimType,
     Program,
+    RangeExpr,
     RangePat,
     RawBlockExpr,
     RegionExpr,
     ReturnStmt,
     Stmt,
+    StructLitExpr,
+    SubSliceExpr,
     TernaryExpr,
     TupleExpr,
     TupleIndexExpr,
@@ -2036,6 +2040,11 @@ class _ContractVerifier:
             if new_states:
                 states = self._cap_states(new_states)
 
+        # Skip body symbolic execution when the function has zero ensures, zero loop contracts,
+        # and zero calls to contracted callees (all `requires(...)` clauses are already recorded above).
+        if not self._fn_body_has_obligations(fdef):
+            return
+
         # Symbolically execute function body, checking call-site requires, loop invariants/decreases, and returns
         return_pairs: List[Tuple[_PathState, Optional[Expr]]] = []
         fallthrough = self._exec_block(fdef, fdef.body, states, return_pairs)
@@ -2178,8 +2187,8 @@ class _ContractVerifier:
                     pruned_constraints=e_pruned,
                 )
 
-    def _fn_has_any_contracts(self, fdef: FnDef) -> bool:
-        if fdef.requires or fdef.ensures:
+    def _fn_body_has_obligations(self, fdef: FnDef) -> bool:
+        if fdef.ensures:
             return True
         contracted_fns = {n for n, fd in self.fn_defs.items() if fd.requires or fd.ensures}
         stack: List[Any] = [fdef.body]
@@ -2189,7 +2198,7 @@ class _ContractVerifier:
                 return True
             if isinstance(nd, CallExpr):
                 ct = self.tc.call_targets.get(id(nd))
-                if ct is not None and ct.kind == "fn" and ct.name in contracted_fns:
+                if ct is not None and ct.kind in ("fn", "method") and ct.name in contracted_fns:
                     return True
                 stack.append(nd.callee)
                 stack.extend(nd.args)
@@ -2217,7 +2226,12 @@ class _ContractVerifier:
                 stack.append(nd.scrutinee)
                 for arm in nd.arms:
                     stack.append(arm.body)
-            elif isinstance(nd, (WhileStmt, ForStmt)):
+            elif isinstance(nd, WhileStmt):
+                stack.append(nd.cond)
+                stack.append(nd.body)
+            elif isinstance(nd, ForStmt):
+                stack.append(nd.start)
+                stack.append(nd.end)
                 stack.append(nd.body)
             elif isinstance(nd, BinExpr):
                 stack.append(nd.left)
@@ -2235,9 +2249,26 @@ class _ContractVerifier:
             elif isinstance(nd, IndexExpr):
                 stack.append(nd.target)
                 stack.append(nd.index)
+            elif isinstance(nd, SubSliceExpr):
+                stack.append(nd.target)
+                stack.append(nd.start)
+                stack.append(nd.end)
+            elif isinstance(nd, RangeExpr):
+                stack.append(nd.start)
+                stack.append(nd.end)
+            elif isinstance(nd, StructLitExpr):
+                for _, v in nd.fields:
+                    stack.append(v)
             elif isinstance(nd, (TupleExpr, ArrayLitExpr)):
                 stack.extend(nd.elems)
+            elif isinstance(nd, ArrayRepeatExpr):
+                stack.append(nd.value)
         return False
+
+    def _fn_has_any_contracts(self, fdef: FnDef) -> bool:
+        if fdef.requires:
+            return True
+        return self._fn_body_has_obligations(fdef)
 
     def _expand_return_expr(
         self,

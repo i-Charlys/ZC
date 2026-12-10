@@ -101,14 +101,15 @@ fn main() -> i32 {
         assert p2.returncode == 0, f"warm compile failed:\n{p2.stderr}"
         assert cached_objs[0].stat().st_mtime_ns == mtime1, "warm compile unexpectedly rewrote cached shim object"
 
-        r2 = subprocess.run([str(bin2)], capture_output=True, text=True, check=True)
+        bin2_actual = bin2 if bin2.is_file() else bin2.with_suffix(".exe")
+        r2 = subprocess.run([str(bin2_actual)], capture_output=True, text=True, check=True)
         assert r2.stdout.strip() == "ans: 42", f"unexpected stdout: {r2.stdout!r}"
 
-        # Verify stripped binary size <= 75 KiB (dead-stripped unused shim functions)
-        strip_bin = shutil.which("strip")
+        # Verify stripped binary size <= 75 KiB (dead-stripped unused shim functions; Linux ELF only)
+        strip_bin = shutil.which("strip") if sys.platform.startswith("linux") else None
         if strip_bin is not None:
             stripped = td_p / "hello2_stripped"
-            shutil.copy2(bin2, stripped)
+            shutil.copy2(bin2_actual, stripped)
             subprocess.run([strip_bin, str(stripped)], check=True)
             sz_bytes = stripped.stat().st_size
             assert sz_bytes <= 75 * 1024, (
@@ -116,14 +117,15 @@ fn main() -> i32 {
             )
             sz_note = f"{sz_bytes / 1024:.1f} KiB"
         else:
-            sz_note = f"{bin2.stat().st_size / 1024:.1f} KiB (unstripped)"
+            sz_note = f"{bin2_actual.stat().st_size / 1024:.1f} KiB (unstripped)"
 
-        # Verify UBSan compatibility with cached shim + --gc-sections
-        bin_ub = td_p / "hello_ub"
-        p_ub = _run_zc_cli([str(src), "-o", str(bin_ub), "--opt", "O3", "--sanitize", "ubsan"], env=env)
-        assert p_ub.returncode == 0, f"UBSan compile failed:\n{p_ub.stderr}"
-        r_ub = subprocess.run([str(bin_ub)], capture_output=True, text=True, check=True)
-        assert r_ub.stdout.strip() == "ans: 42"
+        # Verify UBSan compatibility with cached shim + --gc-sections (skip on Windows MinGW which lacks libubsan)
+        if sys.platform != "win32":
+            bin_ub = td_p / "hello_ub"
+            p_ub = _run_zc_cli([str(src), "-o", str(bin_ub), "--opt", "O3", "--sanitize", "ubsan"], env=env)
+            assert p_ub.returncode == 0, f"UBSan compile failed:\n{p_ub.stderr}"
+            r_ub = subprocess.run([str(bin_ub)], capture_output=True, text=True, check=True)
+            assert r_ub.stdout.strip() == "ans: 42"
 
         # Verify --emit-lib static archive compatibility
         lib_a = td_p / "libhello.a"
@@ -342,8 +344,12 @@ fn main() -> i32 {
         td_p = Path(td)
         src = td_p / "pow2_soundness.zc"
         src.write_text(prog, encoding="utf-8")
-        for label, extra in [("O3", ["--opt", "O3"]), ("UBSan", ["--opt", "O3", "--sanitize", "ubsan"])]:
-            out_b = td_p / f"pow2_{label}"
+        modes = [("O3", ["--opt", "O3"])]
+        if sys.platform != "win32":
+            modes.append(("UBSan", ["--opt", "O3", "--sanitize", "ubsan"]))
+        exe_ext = ".exe" if sys.platform == "win32" else ""
+        for label, extra in modes:
+            out_b = td_p / f"pow2_{label}{exe_ext}"
             p = _run_zc_cli([str(src), "-o", str(out_b), "--strict-syntax", *extra])
             assert p.returncode == 0, f"{label} build failed:\n{p.stderr}"
             r = subprocess.run([str(out_b)], capture_output=True, text=True)
@@ -501,7 +507,8 @@ fn main() -> i32 {
             # Confirm canonical syntax & formatter cleanliness
             p_fmt = _run_zc_cli(["fmt", "--check", str(zf)])
             assert p_fmt.returncode == 0, f"`zc fmt --check` failed on {name}:\n{p_fmt.stdout}\n{p_fmt.stderr}"
-            out_b = td_p / f"{name}_bin"
+            exe_ext = ".exe" if sys.platform == "win32" else ""
+            out_b = td_p / f"{name}_bin{exe_ext}"
             p = subprocess.run([str(zc_native), str(zf), "-o", str(out_b)], capture_output=True, text=True)
             assert p.returncode == 0, f"zc-native failed on {name}:\n{p.stderr}"
             r = subprocess.run([str(out_b)], capture_output=True, text=True, check=True)

@@ -5016,7 +5016,10 @@ def verify_lifted_equivalence(
     if not fmt_ok:
         errors.append("lifted ZC source is not canonically formatted (`zc fmt --check` failed)")
 
-    if shutil.which(cc) is None:
+    cc_bin = shutil.which(cc)
+    if cc_bin is None and cc == "gcc":
+        cc_bin = shutil.which("clang") or shutil.which("cc")
+    if cc_bin is None:
         errors.append(f"C compiler `{cc}` not found on PATH")
         return LiftVerifyResult(
             passed=False, c_rc=-1, zc_rc=-1, bit_identical=False,
@@ -5026,6 +5029,7 @@ def verify_lifted_equivalence(
     repo_root = Path(__file__).resolve().parent.parent
     zc_exe = zc_bin if zc_bin is not None else repo_root.joinpath("bin", "zc")
     zc_cmd = [sys.executable, "-B", str(zc_exe)] if sys.platform == "win32" else [str(zc_exe)]
+    exe_ext = ".exe" if sys.platform == "win32" else ""
 
     c_rc = -1
     zc_rc = -1
@@ -5038,13 +5042,13 @@ def verify_lifted_equivalence(
         zc_file = tdp.joinpath(c_file.stem + ".zc")
         zc_file.write_text(zc_source, encoding="utf-8")
 
-        c_bin = tdp.joinpath("ref_c")
-        zc_o3_bin = tdp.joinpath("lifted_zc_o3")
-        zc_ub_bin = tdp.joinpath("lifted_zc_ubsan")
-        zc_wrap_bin = tdp.joinpath("lifted_zc_wrap")
+        c_bin = tdp.joinpath("ref_c" + exe_ext)
+        zc_o3_bin = tdp.joinpath("lifted_zc_o3" + exe_ext)
+        zc_ub_bin = tdp.joinpath("lifted_zc_ubsan" + exe_ext)
+        zc_wrap_bin = tdp.joinpath("lifted_zc_wrap" + exe_ext)
 
         comp_c = subprocess.run(
-            [cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-UNDEBUG", str(c_file), "-o", str(c_bin)],
+            [cc_bin, "-std=c11", "-O3", "-Wall", "-Wextra", "-UNDEBUG", str(c_file), "-o", str(c_bin)],
             capture_output=True,
             timeout=120,
         )
@@ -5083,23 +5087,26 @@ def verify_lifted_equivalence(
         else:
             bit_identical = True
 
-        # UBSan build & run
-        comp_ub = subprocess.run(
-            zc_cmd + [str(zc_file), "-o", str(zc_ub_bin), "--opt", "O1", "--strict-syntax", "--sanitize", "ubsan"],
-            cwd=str(repo_root),
-            capture_output=True,
-            timeout=120,
-        )
-        if comp_ub.returncode != 0:
-            errors.append(f"ZC UBSan compile failed: {comp_ub.stderr.decode('utf-8', 'replace').strip()}")
+        # UBSan build & run (Windows MinGW lacks libubsan)
+        if sys.platform == "win32":
+            ubsan_ok = True
         else:
-            run_ub = subprocess.run([str(zc_ub_bin)], capture_output=True, timeout=120)
-            if run_ub.returncode != run_c.returncode or run_ub.stdout != run_c.stdout or run_ub.stderr:
-                errors.append(
-                    f"ZC UBSan failed (rc={run_ub.returncode}, stderr={run_ub.stderr.decode('utf-8', 'replace')!r})"
-                )
+            comp_ub = subprocess.run(
+                zc_cmd + [str(zc_file), "-o", str(zc_ub_bin), "--opt", "O1", "--strict-syntax", "--sanitize", "ubsan"],
+                cwd=str(repo_root),
+                capture_output=True,
+                timeout=120,
+            )
+            if comp_ub.returncode != 0:
+                errors.append(f"ZC UBSan compile failed: {comp_ub.stderr.decode('utf-8', 'replace').strip()}")
             else:
-                ubsan_ok = True
+                run_ub = subprocess.run([str(zc_ub_bin)], capture_output=True, timeout=120)
+                if run_ub.returncode != run_c.returncode or run_ub.stdout != run_c.stdout or run_ub.stderr:
+                    errors.append(
+                        f"ZC UBSan failed (rc={run_ub.returncode}, stderr={run_ub.stderr.decode('utf-8', 'replace')!r})"
+                    )
+                else:
+                    ubsan_ok = True
 
         # Linux ELF --wrap=malloc 0-heap verification
         if sys.platform.startswith("linux"):

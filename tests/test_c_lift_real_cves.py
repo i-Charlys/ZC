@@ -25,6 +25,7 @@ Proves 100% deterministically (0 LLM, 0 `raw {}`, 0 `extern "C"`, 0 `malloc`) th
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -50,25 +51,57 @@ void *__wrap_realloc(void *p, size_t n) { (void)p; (void)n; abort(); }
 """
 
 
+_EXE_EXT = ".exe" if sys.platform == "win32" else ""
+_ASAN_AVAILABLE: bool | None = None
+
+
 def _zc_cmd() -> list[str]:
     if sys.platform == "win32":
         return [sys.executable, "-B", str(ZC_BIN)]
     return [str(ZC_BIN)]
 
 
+def _find_cc() -> str:
+    for name in ("gcc", "clang", "cc"):
+        path_env = os.environ.get("PATH", "")
+        for entry in path_env.split(os.pathsep):
+            if not entry or ".elan" in entry:
+                continue
+            found = shutil.which(name, path=entry)
+            if found:
+                return found
+        found = shutil.which(name)
+        if found and ".elan" not in found:
+            return found
+    return "gcc"
+
+
 def _has_asan() -> bool:
-    if shutil.which("gcc") is None:
+    global _ASAN_AVAILABLE
+    if _ASAN_AVAILABLE is not None:
+        return _ASAN_AVAILABLE
+    if sys.platform == "win32":
+        _ASAN_AVAILABLE = False
+        return False
+    cc = _find_cc()
+    if shutil.which(cc) is None:
+        _ASAN_AVAILABLE = False
         return False
     with tempfile.TemporaryDirectory(prefix="zc_asan_probe_") as td:
         c_p = Path(td).joinpath("p.c")
-        b_p = Path(td).joinpath("p")
+        b_p = Path(td).joinpath("p" + _EXE_EXT)
         c_p.write_text("int main(void) { return 0; }\n", encoding="utf-8")
         r = subprocess.run(
-            ["gcc", "-std=c11", "-O1", "-fsanitize=address", str(c_p), "-o", str(b_p)],
+            [cc, "-std=c11", "-O1", "-fsanitize=address", str(c_p), "-o", str(b_p)],
             capture_output=True,
             timeout=30,
         )
-        return r.returncode == 0
+        if r.returncode != 0:
+            _ASAN_AVAILABLE = False
+            return False
+        rr = subprocess.run([str(b_p)], capture_output=True, timeout=30)
+        _ASAN_AVAILABLE = (rr.returncode == 0)
+        return _ASAN_AVAILABLE
 
 
 def _assert_clean_lifted_zc(zc_src: str, label: str) -> None:
@@ -90,7 +123,7 @@ def _compile_and_run_zc_full(
         zf = tdp.joinpath(f"{label}.zc")
         zf.write_text(zc_src, encoding="utf-8")
 
-        out_o3 = tdp.joinpath(f"{label}_o3")
+        out_o3 = tdp.joinpath(f"{label}_o3{_EXE_EXT}")
         cmd_o3 = _zc_cmd() + [str(zf), "-o", str(out_o3), "--opt", "O3", "--strict-syntax"]
         if check_zero_malloc and sys.platform.startswith("linux"):
             trap = tdp.joinpath("malloc_trap.c")
@@ -113,19 +146,20 @@ def _compile_and_run_zc_full(
         )
         assert not run_o3.stderr, f"{label}: ZC -O3 non-empty stderr={run_o3.stderr!r}"
 
-        out_ub = tdp.joinpath(f"{label}_ubsan")
-        rc_ub = subprocess.run(
-            _zc_cmd() + [str(zf), "-o", str(out_ub), "--opt", "O1", "--strict-syntax", "--sanitize", "ubsan"],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert rc_ub.returncode == 0, f"{label}: ZC UBSan compile failed:\n{rc_ub.stderr}"
-        run_ub = subprocess.run([str(out_ub)], capture_output=True, text=True, timeout=120)
-        assert run_ub.returncode == expect_rc and not run_ub.stderr and run_ub.stdout == run_o3.stdout, (
-            f"{label}: ZC UBSan failed (rc={run_ub.returncode}, stderr={run_ub.stderr!r})"
-        )
+        if sys.platform != "win32":
+            out_ub = tdp.joinpath(f"{label}_ubsan{_EXE_EXT}")
+            rc_ub = subprocess.run(
+                _zc_cmd() + [str(zf), "-o", str(out_ub), "--opt", "O1", "--strict-syntax", "--sanitize", "ubsan"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert rc_ub.returncode == 0, f"{label}: ZC UBSan compile failed:\n{rc_ub.stderr}"
+            run_ub = subprocess.run([str(out_ub)], capture_output=True, text=True, timeout=120)
+            assert run_ub.returncode == expect_rc and not run_ub.stderr and run_ub.stdout == run_o3.stdout, (
+                f"{label}: ZC UBSan failed (rc={run_ub.returncode}, stderr={run_ub.stderr!r})"
+            )
         return run_o3.stdout
 
 
@@ -134,13 +168,14 @@ def _run_c_asan_expect_crash(
 ) -> str:
     """Compile C exploit with `-fsanitize=address` and assert it triggers the expected ASan error."""
     tokens = (expected_asan_tokens,) if isinstance(expected_asan_tokens, str) else expected_asan_tokens
+    cc = _find_cc()
     with tempfile.TemporaryDirectory(prefix=f"c_asan_{label}_") as td:
         tdp = Path(td)
         cf = tdp.joinpath(f"{label}.c")
-        cb = tdp.joinpath(f"{label}_asan")
+        cb = tdp.joinpath(f"{label}_asan{_EXE_EXT}")
         cf.write_text(c_src, encoding="utf-8")
         comp = subprocess.run(
-            ["gcc", "-std=c11", "-O1", "-g", "-fsanitize=address", str(cf), "-o", str(cb)],
+            [cc, "-std=c11", "-O1", "-g", "-fsanitize=address", str(cf), "-o", str(cb)],
             capture_output=True,
             text=True,
             timeout=120,
@@ -159,7 +194,7 @@ def _run_zc_asan_expect_safe_trap(zc_src: str, label: str) -> str:
     with tempfile.TemporaryDirectory(prefix=f"zc_asan_{label}_") as td:
         tdp = Path(td)
         zf = tdp.joinpath(f"{label}.zc")
-        zb = tdp.joinpath(f"{label}_zc_asan")
+        zb = tdp.joinpath(f"{label}_zc_asan{_EXE_EXT}")
         zf.write_text(zc_src, encoding="utf-8")
         comp = subprocess.run(
             _zc_cmd() + [str(zf), "-o", str(zb), "--opt", "O1", "--strict-syntax", "--sanitize", "asan"],
@@ -307,9 +342,9 @@ int main(void) {
 
     with tempfile.TemporaryDirectory(prefix="c_ref_lz4_") as td:
         cf = Path(td).joinpath("ref.c")
-        cb = Path(td).joinpath("ref")
+        cb = Path(td).joinpath("ref" + _EXE_EXT)
         cf.write_text(valid_c, encoding="utf-8")
-        comp = subprocess.run(["gcc", "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
+        comp = subprocess.run([_find_cc(), "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
         assert comp.returncode == 0
         c_out = subprocess.run([str(cb)], capture_output=True, text=True).stdout
     assert zc_out == c_out, f"LZ4 valid mismatch: C={c_out!r} vs ZC={zc_out!r}"
@@ -576,9 +611,9 @@ int main(void) {
 
     with tempfile.TemporaryDirectory(prefix="c_ref_cjson_") as td:
         cf = Path(td).joinpath("ref.c")
-        cb = Path(td).joinpath("ref")
+        cb = Path(td).joinpath("ref" + _EXE_EXT)
         cf.write_text(valid_c, encoding="utf-8")
-        comp = subprocess.run(["gcc", "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
+        comp = subprocess.run([_find_cc(), "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
         assert comp.returncode == 0
         c_out = subprocess.run([str(cb)], capture_output=True, text=True).stdout
     assert zc_out == c_out, f"cJSON valid mismatch: C={c_out!r} vs ZC={zc_out!r}"
@@ -1038,9 +1073,9 @@ def test_4_cve_class3_jsmn_and_unaligned_wire_offline() -> None:
     zc_out = _compile_and_run_zc_full(zc_harness, "cve3_jsmn_valid")
     with tempfile.TemporaryDirectory(prefix="c_ref_jsmn_") as td:
         cf = Path(td).joinpath("ref.c")
-        cb = Path(td).joinpath("ref")
+        cb = Path(td).joinpath("ref" + _EXE_EXT)
         cf.write_text(c_src, encoding="utf-8")
-        comp = subprocess.run(["gcc", "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
+        comp = subprocess.run([_find_cc(), "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
         assert comp.returncode == 0, comp.stderr
         c_out = subprocess.run([str(cb)], capture_output=True, text=True).stdout
     assert zc_out == c_out, f"jsmn valid mismatch:\nC:\n{c_out}\nZC:\n{zc_out}"
@@ -1297,13 +1332,16 @@ def _verify_adler32_zc(adler_zc: str, label: str) -> None:
     assert "buf_i: u64 := 0u64" in adler_zc
     _assert_clean_lifted_zc(adler_zc, label)
 
+    # Windows default stack size is 1 MiB, so use 64 KiB on win32 (still > 11 * NMAX=5552)
+    big_n = 65536 if sys.platform == "win32" else 1048576
+    half_n = big_n // 2
     harness = (
         adler_zc
-        + """
+        + f"""
 import "std/io"
 import "std/fmt"
 
-fn main() -> i32 {
+fn main() -> i32 {{
     fb := fmt_new()
     empty: u8[1] := [0u8]
     a_null := adler32_z(0u64, empty[0..0], true, 0u64)
@@ -1314,14 +1352,14 @@ fn main() -> i32 {
     a_wiki := adler32(1u64, wiki, 9u32)
     b15 := b"0123456789abcde"
     a_15 := adler32(1u64, b15, 15u32)
-    big: u8[1048576] := uninit
-    for i in 0..1048576 {
+    big: u8[{big_n}] := uninit
+    for i in 0..{big_n} {{
         big[i] = u8(((i * 31) + 17) & 255)
-    }
-    a_big := adler32(1u64, big[0..1048576], 1048576u32)
-    h1 := adler32(1u64, big[0..524288], 524288u32)
-    h2 := adler32(1u64, big[524288..1048576], 524288u32)
-    a_comb := adler32_combine(h1, h2, 524288)
+    }}
+    a_big := adler32(1u64, big[0..{big_n}], {big_n}u32)
+    h1 := adler32(1u64, big[0..{half_n}], {half_n}u32)
+    h2 := adler32(1u64, big[{half_n}..{big_n}], {half_n}u32)
+    a_comb := adler32_combine(h1, h2, {half_n})
 
     _ := fmt_push_hex(&fb, a_null, 8)
     _ := fmt_push_byte(&fb, 32u8)
@@ -1339,11 +1377,11 @@ fn main() -> i32 {
     _ := fmt_push_byte(&fb, 10u8)
     _ := stdout_write(fb.data[0..fb.len])
     return 0i32
-}
+}}
 """
     )
     got = _compile_and_run_zc_full(harness, label).strip()
-    big_bytes = bytes(((i * 31) + 17) & 255 for i in range(1048576))
+    big_bytes = bytes(((i * 31) + 17) & 255 for i in range(big_n))
     exp = " ".join(
         f"{v:08x}"
         for v in [
@@ -1393,9 +1431,9 @@ def test_6_live_untouched_upstream_files() -> None:
     zc_out = _compile_and_run_zc_full(zc_harness, "live_upstream_jsmn")
     with tempfile.TemporaryDirectory(prefix="c_live_jsmn_") as td:
         cf = Path(td).joinpath("ref.c")
-        cb = Path(td).joinpath("ref")
+        cb = Path(td).joinpath("ref" + _EXE_EXT)
         cf.write_text(c_src, encoding="utf-8")
-        comp = subprocess.run(["gcc", "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
+        comp = subprocess.run([_find_cc(), "-std=c11", "-O3", str(cf), "-o", str(cb)], capture_output=True, text=True)
         assert comp.returncode == 0, comp.stderr
         c_out = subprocess.run([str(cb)], capture_output=True, text=True).stdout
     assert zc_out == c_out, f"Live jsmn mismatch:\nC:\n{c_out}\nZC:\n{zc_out}"

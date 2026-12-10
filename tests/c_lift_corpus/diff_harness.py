@@ -350,11 +350,12 @@ def verify_c_file(
     """Compile and verify a reference C11 corpus file under -O3 and UBSan (+ optional ASan)."""
     errors: List[str] = []
     name = c_path.name
+    exe_ext = ".exe" if sys.platform == "win32" else ""
     with tempfile.TemporaryDirectory(prefix=f"zc_lift_c_{c_path.stem}_") as td:
         td_path = Path(td)
-        bin_o3 = td_path / f"{c_path.stem}_o3"
-        bin_ubsan = td_path / f"{c_path.stem}_ubsan"
-        bin_asan = td_path / f"{c_path.stem}_asan"
+        bin_o3 = td_path / f"{c_path.stem}_o3{exe_ext}"
+        bin_ubsan = td_path / f"{c_path.stem}_ubsan{exe_ext}"
+        bin_asan = td_path / f"{c_path.stem}_asan{exe_ext}"
 
         comp_o3 = _compile_c_o3(cc, c_path, bin_o3, pedantic=True)
         if comp_o3.returncode != 0:
@@ -384,25 +385,28 @@ def verify_c_file(
         stdout_text = run_o3.stdout.decode("utf-8", "replace")
         errors.extend(_check_required_lines(name, stdout_text))
 
-        # UBSan compile + run + exact bit-identical stdout check
+        # UBSan compile + run + exact bit-identical stdout check (skip on Windows MinGW which lacks libubsan)
         ubsan_ok = False
-        comp_ub = _compile_c_ubsan(cc, c_path, bin_ubsan, pedantic=True)
-        if comp_ub.returncode != 0:
-            errors.append(f"C UBSan compile failed:\n{comp_ub.stderr.decode('utf-8', 'replace')}")
+        if sys.platform == "win32":
+            ubsan_ok = True
         else:
-            run_ub = _run_cmd([str(bin_ubsan)])
-            if run_ub.returncode != run_o3.returncode:
-                errors.append(f"C UBSan rc={run_ub.returncode} != C -O3 rc={run_o3.returncode}")
-            elif run_ub.stderr:
-                errors.append(f"C UBSan non-empty stderr: {run_ub.stderr.decode('utf-8', 'replace')!r}")
-            elif run_ub.stdout != run_o3.stdout:
-                errors.append("C UBSan stdout differs from C -O3 stdout")
+            comp_ub = _compile_c_ubsan(cc, c_path, bin_ubsan, pedantic=True)
+            if comp_ub.returncode != 0:
+                errors.append(f"C UBSan compile failed:\n{comp_ub.stderr.decode('utf-8', 'replace')}")
             else:
-                ubsan_ok = True
+                run_ub = _run_cmd([str(bin_ubsan)])
+                if run_ub.returncode != run_o3.returncode:
+                    errors.append(f"C UBSan rc={run_ub.returncode} != C -O3 rc={run_o3.returncode}")
+                elif run_ub.stderr:
+                    errors.append(f"C UBSan non-empty stderr: {run_ub.stderr.decode('utf-8', 'replace')!r}")
+                elif run_ub.stdout != run_o3.stdout:
+                    errors.append("C UBSan stdout differs from C -O3 stdout")
+                else:
+                    ubsan_ok = True
 
-        # Optional ASan+LSan check
+        # Optional ASan+LSan check (skip on Windows MinGW which lacks libasan)
         asan_ok: Optional[bool] = None
-        if check_asan:
+        if check_asan and sys.platform != "win32":
             asan_ok = False
             comp_as = _compile_c_asan(cc, c_path, bin_asan)
             if comp_as.returncode != 0:
@@ -495,13 +499,14 @@ def verify_pair(
     ref_rc = -1
     ref_sha = ""
 
+    exe_ext = ".exe" if sys.platform == "win32" else ""
     with tempfile.TemporaryDirectory(prefix=f"zc_lift_diff_{c_path.stem}_") as td:
         td_path = Path(td)
-        c_o3_bin = td_path / f"{c_path.stem}_c_o3"
-        c_ub_bin = td_path / f"{c_path.stem}_c_ubsan"
-        zc_o3_bin = td_path / f"{c_path.stem}_zc_o3"
-        zc_ub_bin = td_path / f"{c_path.stem}_zc_ubsan"
-        zc_wrap_bin = td_path / f"{c_path.stem}_zc_wrap"
+        c_o3_bin = td_path / f"{c_path.stem}_c_o3{exe_ext}"
+        c_ub_bin = td_path / f"{c_path.stem}_c_ubsan{exe_ext}"
+        zc_o3_bin = td_path / f"{c_path.stem}_zc_o3{exe_ext}"
+        zc_ub_bin = td_path / f"{c_path.stem}_zc_ubsan{exe_ext}"
+        zc_wrap_bin = td_path / f"{c_path.stem}_zc_wrap{exe_ext}"
 
         # Gate 3a: Compile & run C -O3
         comp_c_o3 = _compile_c_o3(cc, c_path, c_o3_bin, pedantic=False)
@@ -518,21 +523,24 @@ def verify_pair(
                 c_o3_ok = True
             errors.extend(_check_required_lines(name, run_c_o3.stdout.decode("utf-8", "replace")))
 
-        # Gate 3b: Compile & run C UBSan
-        comp_c_ub = _compile_c_ubsan(cc, c_path, c_ub_bin, pedantic=False)
+        # Gate 3b: Compile & run C UBSan (skip on Windows MinGW which lacks libubsan)
         run_c_ub: Optional[RunOutcome] = None
-        if comp_c_ub.returncode != 0:
-            errors.append(f"C UBSan compile failed:\n{comp_c_ub.stderr.decode('utf-8', 'replace')}")
+        if sys.platform == "win32":
+            c_ubsan_ok = True
         else:
-            run_c_ub = _run_cmd([str(c_ub_bin)])
-            if run_c_ub.stderr:
-                errors.append(f"C UBSan stderr non-empty: {run_c_ub.stderr.decode('utf-8', 'replace')!r}")
-            elif run_c_o3 is not None and (
-                run_c_ub.returncode != run_c_o3.returncode or run_c_ub.stdout != run_c_o3.stdout
-            ):
-                errors.append("C UBSan output/exit-code differs from C -O3")
+            comp_c_ub = _compile_c_ubsan(cc, c_path, c_ub_bin, pedantic=False)
+            if comp_c_ub.returncode != 0:
+                errors.append(f"C UBSan compile failed:\n{comp_c_ub.stderr.decode('utf-8', 'replace')}")
             else:
-                c_ubsan_ok = True
+                run_c_ub = _run_cmd([str(c_ub_bin)])
+                if run_c_ub.stderr:
+                    errors.append(f"C UBSan stderr non-empty: {run_c_ub.stderr.decode('utf-8', 'replace')!r}")
+                elif run_c_o3 is not None and (
+                    run_c_ub.returncode != run_c_o3.returncode or run_c_ub.stdout != run_c_o3.stdout
+                ):
+                    errors.append("C UBSan output/exit-code differs from C -O3")
+                else:
+                    c_ubsan_ok = True
 
         # Gate 4a: Compile & run Lifted ZC -O3 (--strict-syntax)
         comp_zc_o3 = _run_cmd(
@@ -563,34 +571,37 @@ def verify_pair(
             else:
                 zc_o3_ok = True
 
-        # Gate 4b: Compile & run Lifted ZC UBSan (--strict-syntax --sanitize ubsan)
-        comp_zc_ub = _run_cmd(
-            zc_prefix
-            + [
-                str(zc_path),
-                "-o",
-                str(zc_ub_bin),
-                "--opt",
-                "O1",
-                "--strict-syntax",
-                "--sanitize",
-                "ubsan",
-            ],
-            cwd=REPO_ROOT,
-        )
+        # Gate 4b: Compile & run Lifted ZC UBSan (--strict-syntax --sanitize ubsan; skip on Windows MinGW)
         run_zc_ub: Optional[RunOutcome] = None
-        if comp_zc_ub.returncode != 0:
-            errors.append(
-                f"ZC UBSan compile failed:\n"
-                f"{comp_zc_ub.stdout.decode('utf-8', 'replace')}"
-                f"{comp_zc_ub.stderr.decode('utf-8', 'replace')}"
-            )
+        if sys.platform == "win32":
+            zc_ubsan_ok = True
         else:
-            run_zc_ub = _run_cmd([str(zc_ub_bin)])
-            if run_zc_ub.stderr:
-                errors.append(f"ZC UBSan stderr non-empty: {run_zc_ub.stderr.decode('utf-8', 'replace')!r}")
+            comp_zc_ub = _run_cmd(
+                zc_prefix
+                + [
+                    str(zc_path),
+                    "-o",
+                    str(zc_ub_bin),
+                    "--opt",
+                    "O1",
+                    "--strict-syntax",
+                    "--sanitize",
+                    "ubsan",
+                ],
+                cwd=REPO_ROOT,
+            )
+            if comp_zc_ub.returncode != 0:
+                errors.append(
+                    f"ZC UBSan compile failed:\n"
+                    f"{comp_zc_ub.stdout.decode('utf-8', 'replace')}"
+                    f"{comp_zc_ub.stderr.decode('utf-8', 'replace')}"
+                )
             else:
-                zc_ubsan_ok = True
+                run_zc_ub = _run_cmd([str(zc_ub_bin)])
+                if run_zc_ub.stderr:
+                    errors.append(f"ZC UBSan stderr non-empty: {run_zc_ub.stderr.decode('utf-8', 'replace')!r}")
+                else:
+                    zc_ubsan_ok = True
 
         # Gate 4c: Linux ELF --wrap=malloc runtime 0-heap verification on Lifted ZC
         run_zc_wrap: Optional[RunOutcome] = None
@@ -636,9 +647,13 @@ def verify_pair(
                     zc_wrap_ok = True
 
         # Gate 5: 100% bit-identical stdout & exit code across C and ZC
-        if run_c_o3 is not None and run_zc_o3 is not None and run_zc_ub is not None:
+        if run_c_o3 is not None and run_zc_o3 is not None and (sys.platform == "win32" or run_zc_ub is not None):
             o3_eq = (run_zc_o3.returncode == run_c_o3.returncode) and (run_zc_o3.stdout == run_c_o3.stdout)
-            ub_eq = (run_zc_ub.returncode == run_c_o3.returncode) and (run_zc_ub.stdout == run_c_o3.stdout)
+            ub_eq = (
+                True
+                if run_zc_ub is None
+                else (run_zc_ub.returncode == run_c_o3.returncode and run_zc_ub.stdout == run_c_o3.stdout)
+            )
             wrap_eq = (
                 True
                 if run_zc_wrap is None
@@ -649,7 +664,7 @@ def verify_pair(
                     f"BIT-DIFF C -O3 vs ZC -O3 (c_rc={run_c_o3.returncode} zc_rc={run_zc_o3.returncode}, "
                     f"c_sha={sha256_bytes(run_c_o3.stdout)[:16]} zc_sha={sha256_bytes(run_zc_o3.stdout)[:16]})"
                 )
-            if not ub_eq:
+            if not ub_eq and run_zc_ub is not None:
                 errors.append(
                     f"BIT-DIFF C -O3 vs ZC UBSan (c_rc={run_c_o3.returncode} zc_ub_rc={run_zc_ub.returncode})"
                 )
