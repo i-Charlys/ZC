@@ -3036,36 +3036,93 @@ class _ContractVerifier:
                     err_msg="",
                 )
 
-        # Build inductive pre-state: preserve loop-invariant outer vars/premises, havoc mutated vars to fresh symbols
-        base_env: Dict[str, _Aff] = dict(entry_states[0].env) if entry_states else {}
-        for mv in mut_vars:
-            base_env[mv] = _Aff.var(mv)
-        # Keep only outer premises that do NOT reference mutated variables
+        # Build inductive pre-state by intersecting ALL `entry_states` soundly:
+        # only outer bindings/premises invariant across EVERY entry path and disjoint from `mut_vars` survive!
+        base_env: Dict[str, _Aff] = {}
         outer_inv_premises: List[_Ineq] = []
+        outer_quad_premises: List[Poly] = []
+        base_poly_env: Dict[str, Poly] = {}
+        ind_havocs: Set[str] = set()
+
         if entry_states:
-            for inq in entry_states[0].premises:
-                if not (inq.vars() & mut_vars):
+            first_st = entry_states[0]
+            rest_sts = entry_states[1:]
+            all_env_keys: Set[str] = set()
+            for st in entry_states:
+                all_env_keys.update(st.env.keys())
+                ind_havocs.update(st.havoc_syms)
+
+            for v in sorted(all_env_keys):
+                if v in mut_vars:
+                    base_env[v] = _Aff.var(v)
+                    continue
+                v0 = first_st.env.get(v)
+                if v0 is not None and all(st.env.get(v) == v0 for st in rest_sts):
+                    base_env[v] = v0
+                else:
+                    sym = self._fresh_sym(v)
+                    base_env[v] = _Aff.var(sym)
+                    ind_havocs.add(sym)
+                    vty = self._fn_var_types.get(v)
+                    if vty is not None:
+                        self._add_type_bounds(sym, vty, outer_inv_premises)
+
+            def _syms_agree_across_entries(syms: Set[str]) -> bool:
+                for s in syms:
+                    s0 = first_st.env.get(s)
+                    if not all(st.env.get(s) == s0 for st in rest_sts):
+                        return False
+                return True
+
+            rest_prem_sets = [set(st.premises) for st in rest_sts]
+            seen_lin_p: Set[_Ineq] = set()
+            for inq in first_st.premises:
+                if inq in seen_lin_p:
+                    continue
+                ivars = inq.vars()
+                if (
+                    not (ivars & mut_vars)
+                    and all(inq in ps_set for ps_set in rest_prem_sets)
+                    and _syms_agree_across_entries(ivars)
+                ):
                     outer_inv_premises.append(inq)
+                    seen_lin_p.add(inq)
+
+            rest_quad_sets = [set(st.quad_premises) for st in rest_sts]
+            seen_quad_p: Set[Poly] = set()
+            for qp in first_st.quad_premises:
+                if qp in seen_quad_p:
+                    continue
+                qvars = set(qp.vars())
+                if (
+                    not (qvars & mut_vars)
+                    and all(qp in qs_set for qs_set in rest_quad_sets)
+                    and _syms_agree_across_entries(qvars)
+                ):
+                    outer_quad_premises.append(qp)
+                    seen_quad_p.add(qp)
+
+            for k_p, v_p in first_st.poly_env.items():
+                pvars = set(v_p.vars())
+                if (
+                    k_p not in mut_vars
+                    and not (pvars & mut_vars)
+                    and all(st.poly_env.get(k_p) == v_p for st in rest_sts)
+                    and _syms_agree_across_entries(pvars)
+                ):
+                    base_poly_env[k_p] = v_p
+
         for mv in sorted(mut_vars):
+            base_env[mv] = _Aff.var(mv)
             vty = self._fn_var_types.get(mv)
             if vty is not None:
                 self._add_type_bounds(mv, vty, outer_inv_premises)
-
-        outer_quad_premises: List[Poly] = []
-        if entry_states:
-            for qp in entry_states[0].quad_premises:
-                if not (set(qp.vars()) & mut_vars):
-                    outer_quad_premises.append(qp)
-        base_poly_env: Dict[str, Poly] = {}
-        if entry_states:
-            for k_p, v_p in entry_states[0].poly_env.items():
-                if k_p not in mut_vars and not (set(v_p.vars()) & mut_vars):
-                    base_poly_env[k_p] = v_p
 
         ind_states: List[_PathState] = [
             _PathState(
                 premises=tuple(outer_inv_premises),
                 env=dict(base_env),
+                havoc_syms=frozenset(ind_havocs),
                 poly_env=dict(base_poly_env),
                 quad_premises=tuple(outer_quad_premises),
             )

@@ -391,13 +391,64 @@ fn main() -> i64 {
             "fn f(i: i64, j: i64, rows: i64, cols: i64) -> i64 requires(0 <= i and i < rows and 0 <= j) ensures(result < rows * cols) { i * cols + j }",
         ),
         ("cubic_x3", "fn f(x: i64) -> i64 ensures(result >= 0) { x * x * x }"),
+        (
+            "while_entry_branch_leak_post_loop",
+            """
+fn exploit(c: bool, x: i64, w: i64) -> i64
+    ensures(result + w * w >= 0)
+{
+    z := 0
+    if c { z = x * x } else { z = -100 }
+    i := 0
+    while i < 1 invariant(i >= 0) { i += 1 }
+    z
+}
+""",
+        ),
+        (
+            "while_entry_branch_leak_in_loop_call",
+            """
+fn consume(v: i64, w: i64) -> i64
+    requires(v + w * w >= 0)
+{
+    v
+}
+fn exploit_in_loop(c: bool, x: i64, w: i64) -> i64 {
+    z := 0
+    if c { z = x * x } else { z = -100 }
+    i := 0
+    while i < 1 invariant(i >= 0) {
+        _ := consume(z, w)
+        i += 1
+    }
+    0
+}
+""",
+        ),
+        (
+            "while_entry_branch_leak_env_var_mutation",
+            """
+fn exploit_env_mut(c: bool, x: i64, w: i64) -> i64
+    ensures(result + w * w >= 0)
+{
+    vx := x
+    z := vx * vx
+    if c { z = -100 } else { vx = 1 }
+    i := 0
+    while i < 1 invariant(i >= 0) { i += 1 }
+    z
+}
+""",
+        ),
     ]
     for name, src in neg_cases:
         try:
             compile_source(src, filename=f"{name}.zc", check_only=True, contracts_mode="strict")
             raise AssertionError(f"expected E5205 on negative control `{name}`")
         except ZcError as exc:
-            assert exc.diagnostics[0].code == "E5205", (name, exc.diagnostics)
+            assert exc.diagnostics[0].code in ("E5201", "E5202", "E5205"), (name, exc.diagnostics)
+            if not name.startswith("while_entry_branch_leak"):
+                assert exc.diagnostics[0].code == "E5205", (name, exc.diagnostics)
 
     print("[PASS] 4. E2E ZC quadratic contracts (--strict, UBSan 0-ns elision, v2 SOS bundle, E5205 negative controls)")
 
