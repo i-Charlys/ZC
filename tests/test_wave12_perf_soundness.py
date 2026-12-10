@@ -80,6 +80,7 @@ def _compile_and_run_zc(
                     "-Wall",
                     "-Wextra",
                     "-Werror",
+                    "-Wpedantic",
                     "-I",
                     str(CSRC_DIR),
                     str(c_file),
@@ -588,7 +589,55 @@ fn main() -> i64 {
     assert r_neg6.returncode == 0, f"Side-effecting call fill failed: {r_neg6.stderr}"
     assert "ZC STRIDE-FILL 4x" not in c_neg6.read_text(encoding="utf-8"), "CallExpr val MUST NOT emit 4x stride-fill!"
 
-    print("[PASS] B3 4x stride-fill unroller (Sieve 78498 + 6 adversarial negative controls, -Werror + UBSan)")
+    # Regression 7 (verifier-w12 #1 & #2): bool[16] stride-fill + u32 stride-fill (-Wpedantic -Werror) + u32 wraparound
+    bool_u32_src = """
+fn fill_u32(a: i64[], start: u32, lim: u32, step: u32) -> u32
+    requires(step > 0u32 && i64(lim) <= a.len)
+{
+    j := start
+    while j < lim {
+        a[j] = 77
+        j += step
+    }
+    return j
+}
+fn main() -> i64 {
+    ba := [false; 16]
+    jb := 0
+    while jb < 10 {
+        ba[jb] = true
+        jb += 2
+    }
+    if !ba[0] || ba[1] || !ba[8] || ba[10] || jb != 10 {
+        return 1
+    }
+    a := [0i64; 32]
+    r1 := fill_u32(a[0..32], 0u32, 16u32, 3u32)
+    if r1 != 18u32 || a[0] != 77 || a[15] != 77 || a[1] != 0 {
+        return 2
+    }
+    // u32 huge step wraparound: step = 4294967290u32 > UINT32_MAX - lim -> must fall back to scalar loop!
+    for i in 0..32 { a[i] = 0 }
+    r2 := fill_u32(a[0..32], 0u32, 16u32, 4294967290u32)
+    if r2 != 4294967290u32 || a[0] != 77 || a[1] != 0 {
+        return 3
+    }
+    // u32 wraparound countdown via step = UINT32_MAX (-1 mod 2^32): 5->4->3->2->1->0->UINT32_MAX
+    for i in 0..32 { a[i] = 0 }
+    r3 := fill_u32(a[0..32], 5u32, 16u32, 4294967295u32)
+    if r3 != 4294967295u32 || a[0] != 77 || a[5] != 77 || a[6] != 0 {
+        return 4
+    }
+    return 0
+}
+"""
+    r_bu, c_bu, _ = _compile_and_run_zc(bool_u32_src, tmp, "w12_b3_bool_u32", opt="O3", check_werror=True)
+    assert r_bu.returncode == 0, f"bool/u32 stride-fill -O3 failed rc={r_bu.returncode}: {r_bu.stderr}"
+    assert "ZC STRIDE-FILL 4x" in c_bu.read_text(encoding="utf-8")
+    r_bu_ub, _, _ = _compile_and_run_zc(bool_u32_src, tmp, "w12_b3_bool_u32_ub", opt="O2", sanitize="ubsan")
+    assert r_bu_ub.returncode == 0, f"bool/u32 stride-fill UBSan failed rc={r_bu_ub.returncode}: {r_bu_ub.stderr}"
+
+    print("[PASS] B3 4x stride-fill unroller (Sieve 78498 + bool/u32 wraparound + 6 negative controls, -Wpedantic -Werror + UBSan)")
 
 
 def test_b9_memo_and_monoid_tce_soundness(tmp: Path) -> None:
@@ -702,7 +751,7 @@ fn main() -> i64 {
     r_o3, c_o3, _ = _compile_and_run_zc(src, tmp, "w12_b9_o3", opt="O3", check_werror=True)
     assert r_o3.returncode == 0, f"B9 -O3 failed rc={r_o3.returncode}: {r_o3.stderr}"
     c_txt = c_o3.read_text(encoding="utf-8")
-    assert "_memo_miss" in c_txt, "Expected fast/cold split `_memo_miss` for #[memo]!"
+    assert "zc_memo_miss_" in c_txt, "Expected fast/cold split `zc_memo_miss_` for #[memo]!"
     assert "ZC_RT_LIKELY" in c_txt, "Expected ZC_RT_LIKELY on #[memo] hit path!"
     assert "zc_tce_loop" in c_txt, "Expected zc_tce_loop marker preserved!"
     assert "8x associative '^' fold" in c_txt, "Expected 8x associative '^' TCE fold!"
@@ -738,7 +787,38 @@ fn main() -> i64 {
     neg_c_txt = c_neg.read_text(encoding="utf-8")
     assert "8x associative" not in neg_c_txt, "Signed `+` / non-associative TCE MUST NOT emit 8x fold!"
     assert "zc_tce_loop" in neg_c_txt, "Negative TCE cases must still use standard O(1)-stack TCE!"
-    print("[PASS] B9 #[memo]/#[memo_ring] fast/cold split + 8x monoid TCE (-O0 1M, -Werror, UBSan, negative controls)")
+
+    # Regression (verifier-w12 #1 & #3): bool invariant param in monoid TCE + #[memo] `foo_memo_miss` collision
+    col_src = """
+#[memo(16)]
+fn foo(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return foo(n - 1) + foo(n - 2)
+}
+
+fn foo_memo_miss(n: i64) -> i64 {
+    return n * 10 + 3
+}
+
+fn fold_with_bool(n: i64, acc: i64, flag: bool) -> i64 {
+    if n <= 0 { return acc }
+    return fold_with_bool(n - 1, acc ^ n, flag)
+}
+
+fn main() -> i64 {
+    if foo(10) != 55 || foo_memo_miss(4) != 43 { return 1 }
+    if fold_with_bool(17, 0, true) != 1 { return 2 }
+    return 0
+}
+"""
+    r_col, c_col, _ = _compile_and_run_zc(col_src, tmp, "w12_b9_col_bool", opt="O3", check_werror=True)
+    assert r_col.returncode == 0, f"memo collision / bool TCE failed rc={r_col.returncode}: {r_col.stderr}"
+    col_txt = c_col.read_text(encoding="utf-8")
+    assert "zc_memo_miss_" in col_txt and "8x associative '^' fold" in col_txt
+    r_col_ub, _, _ = _compile_and_run_zc(col_src, tmp, "w12_b9_col_bool_ub", opt="O2", sanitize="ubsan")
+    assert r_col_ub.returncode == 0, f"memo collision / bool TCE UBSan failed: {r_col_ub.stderr}"
+
+    print("[PASS] B9 #[memo]/#[memo_ring] fast/cold split + 8x monoid TCE (-O0 1M, -Wpedantic -Werror, UBSan, negative & collision controls)")
 
 
 def main() -> int:

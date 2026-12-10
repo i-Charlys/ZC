@@ -87,6 +87,7 @@ from zclang.storage_coloring import (
     VarStorageDecision,
 )
 from zclang.typesys import (
+    BOOL_TY,
     F32_TY,
     F64_TY,
     F32X4_TY,
@@ -4643,7 +4644,7 @@ class _C11Codegen:
                     cond_guard = f"({arg_c} >= 0 && (uint64_t){arg_c} < UINT64_C({memo_cap}))"
                     wrap_guard = f"({p0.c_name} >= 0 && (uint64_t){p0.c_name} < UINT64_C({memo_cap}))"
                 if memo_split:
-                    miss_name = f"zc_fn_{_mangle_ident(fdef.name)}_memo_miss"
+                    miss_name = self._fresh_tmp(f"memo_miss_{_mangle_ident(fdef.name)}")
                     memo_file_decls.append(f"static {ret_c} {val_tbl}[{memo_cap}];")
                     memo_file_decls.append(f"static uint8_t {vis_tbl}[{memo_cap}];")
                     memo_miss_sig = f"static ZC_NOINLINE {ret_c} {miss_name}({param_list_str})"
@@ -4682,7 +4683,7 @@ class _C11Codegen:
                     wrap_slot_expr = f"(size_t)((uint64_t){p0.c_name} % UINT64_C({memo_cap}))"
                 self._emit_line(f"size_t {slot_c} = {slot_expr};")
                 if memo_split:
-                    miss_name = f"zc_fn_{_mangle_ident(fdef.name)}_memo_miss"
+                    miss_name = self._fresh_tmp(f"memo_miss_{_mangle_ident(fdef.name)}")
                     memo_file_decls.append(f"static {p0_c_ty} {key_tbl}[{memo_cap}];")
                     memo_file_decls.append(f"static {ret_c} {val_tbl}[{memo_cap}];")
                     memo_file_decls.append(f"static uint8_t {vis_tbl}[{memo_cap}];")
@@ -9377,6 +9378,10 @@ class _C11Codegen:
         lim_tmp = self._fresh_tmp("sf_lim")
         step_tmp = self._fresh_tmp("sf_step")
         val_tmp = self._fresh_tmp("sf_val")
+        lim64_tmp = self._fresh_tmp("sf_lim64")
+        rem_ty_tmp = self._fresh_tmp("sf_rem_ty")
+        sz_lim_tmp = self._fresh_tmp("sf_sz_lim")
+        sz_rem_tmp = self._fresh_tmp("sf_sz_rem")
         p_tmp = self._fresh_tmp("sf_p")
         j_tmp = self._fresh_tmp("sf_j")
         end_tmp = self._fresh_tmp("sf_end")
@@ -9395,9 +9400,9 @@ class _C11Codegen:
             guards.append(f"({lim_tmp} >= 0)")
         else:
             guards.append(f"({step_tmp} > 0u)")
-        guards.append(f"((uint64_t){lim_tmp} <= (uint64_t){len_expr})")
-        guards.append(f"((uint64_t){step_tmp} <= (uint64_t){max_c} - (uint64_t){lim_tmp})")
-        guards.append(f"((uint64_t){step_tmp} <= (uint64_t)(SIZE_MAX - (size_t){lim_tmp}))")
+        guards.append(f"({lim64_tmp} <= (uint64_t){len_expr})")
+        guards.append(f"((uint64_t){step_tmp} <= {rem_ty_tmp})")
+        guards.append(f"((uint64_t){step_tmp} <= (uint64_t){sz_rem_tmp})")
         guard_expr = " && ".join(guards)
 
         self._emit_line("/* [ZC STRIDE-FILL 4x] overflow-safe unrolled fill + scalar tail */")
@@ -9408,6 +9413,10 @@ class _C11Codegen:
         self._indent += 1
         self._emit_line(f"const {iv_c_ty} {step_tmp} = {step_c};")
         self._emit_line(f"const {elem_c} {val_tmp} = {val_c};")
+        self._emit_line(f"const uint64_t {lim64_tmp} = (uint64_t){lim_tmp};")
+        self._emit_line(f"const uint64_t {rem_ty_tmp} = (uint64_t){max_c} - {lim64_tmp};")
+        self._emit_line(f"const size_t {sz_lim_tmp} = (size_t){lim_tmp};")
+        self._emit_line(f"const size_t {sz_rem_tmp} = (size_t)SIZE_MAX - {sz_lim_tmp};")
         self._emit_line(f"if (ZC_RT_LIKELY({guard_expr})) {{")
         self._indent += 1
         self._emit_line(f"{elem_c} * ZC_RESTRICT {p_tmp} = {ptr_expr};")
