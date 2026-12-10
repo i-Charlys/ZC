@@ -87,6 +87,7 @@ from zclang.storage_coloring import (
     VarStorageDecision,
 )
 from zclang.typesys import (
+    BOOL_TY,
     F32_TY,
     F64_TY,
     F32X4_TY,
@@ -4517,14 +4518,30 @@ class _C11Codegen:
                 )
 
         param_list_str = ", ".join(c_params) if c_params else "void"
-        use_inline = (
+        needs_reg = self._fn_needs_local_region(fdef, fn_qr, fn_sc)
+        memo_info = self._get_fn_memo_attr(fdef)
+        memo_split = (
+            memo_info is not None
+            and len(param_vbs) == 1
+            and not fn_needs_env
+            and not needs_reg
+            and not fdef.requires
+            and not fdef.ensures
+            and not is_unit_or_void(finfo.return_type)
+            and fdef.name != "main"
+            and fdef.extern_abi is None
+            and fdef.name not in self._first_class_fns
+            and self.backend != "compcert"
+        )
+
+        use_inline = memo_split or (
             not self._cur_is_recursive
             and fdef.name != "main"
             and fdef.extern_abi is None
             and fdef.name not in self._first_class_fns
             and (
                 (not fn_needs_env and len(fdef.body.stmts) <= 24)
-                or (not self._fn_needs_local_region(fdef, fn_qr, fn_sc) and len(fdef.body.stmts) <= 8)
+                or (not needs_reg and len(fdef.body.stmts) <= 8)
             )
         )
         inline_kw = "inline " if use_inline else ""
@@ -4545,7 +4562,6 @@ class _C11Codegen:
             if isinstance(vb.ty, VarArrayTy) and vb.mult == Mult.ONE and vb.unboxed_view_mode is None and not vb.is_pointer_param:
                 self._cleanup_stack[0].append(_ScopeCleanup(kind="any_arr", c_expr=vb.c_name))
 
-        needs_reg = self._fn_needs_local_region(fdef, fn_qr, fn_sc)
         self._fn_caller_reg_var = None
         self._fn_region_var = None
         if needs_reg and fdef.name != "main":
@@ -4605,7 +4621,9 @@ class _C11Codegen:
         self._emit_fn_requires_contracts(fdef)
 
         # Static zero-malloc memoization (`#[memo(N)]` / `#[memo_ring(K)]`)
-        memo_info = self._get_fn_memo_attr(fdef)
+        memo_file_decls: List[str] = []
+        memo_wrapper_body: Optional[List[str]] = None
+        memo_miss_sig: Optional[str] = None
         if memo_info is not None and len(param_vbs) == 1:
             memo_kind, memo_cap = memo_info
             p0 = param_vbs[0]
@@ -4616,19 +4634,35 @@ class _C11Codegen:
             p0_unsigned = is_unsigned_int_type(p0.ty)
             self._emit_line(f"const {p0_c_ty} {arg_c} = {p0.c_name};")
             if memo_kind == "memo":
-                self._emit_line(f"static {ret_c} {val_tbl}[{memo_cap}];")
-                self._emit_line(f"static uint8_t {vis_tbl}[{memo_cap}];")
-                cond_guard = (
-                    f"((uint64_t){arg_c} < UINT64_C({memo_cap}))"
-                    if p0_unsigned
-                    else f"({arg_c} >= 0 && (uint64_t){arg_c} < UINT64_C({memo_cap}))"
-                )
-                self._emit_line(f"if ({cond_guard} && {vis_tbl}[(size_t){arg_c}]) {{")
-                self._indent += 1
-                self._emit_all_cleanups_to_fn_root()
-                self._emit_line(f"return {val_tbl}[(size_t){arg_c}];")
-                self._indent -= 1
-                self._emit_line("}")
+                if p0_unsigned:
+                    cond_guard = f"((uint64_t){arg_c} < UINT64_C({memo_cap}))"
+                    wrap_guard = f"((uint64_t){p0.c_name} < UINT64_C({memo_cap}))"
+                elif memo_cap <= 0x7FFFFFFF:
+                    cond_guard = f"((uint64_t)(int64_t){arg_c} < UINT64_C({memo_cap}))"
+                    wrap_guard = f"((uint64_t)(int64_t){p0.c_name} < UINT64_C({memo_cap}))"
+                else:
+                    cond_guard = f"({arg_c} >= 0 && (uint64_t){arg_c} < UINT64_C({memo_cap}))"
+                    wrap_guard = f"({p0.c_name} >= 0 && (uint64_t){p0.c_name} < UINT64_C({memo_cap}))"
+                if memo_split:
+                    miss_name = self._fresh_tmp(f"memo_miss_{_mangle_ident(fdef.name)}")
+                    memo_file_decls.append(f"static {ret_c} {val_tbl}[{memo_cap}];")
+                    memo_file_decls.append(f"static uint8_t {vis_tbl}[{memo_cap}];")
+                    memo_miss_sig = f"static ZC_NOINLINE {ret_c} {miss_name}({param_list_str})"
+                    memo_wrapper_body = [
+                        f"    if (ZC_RT_LIKELY({wrap_guard} && {vis_tbl}[(size_t){p0.c_name}])) {{",
+                        f"        return {val_tbl}[(size_t){p0.c_name}];",
+                        "    }",
+                        f"    return {miss_name}({p0.c_name});",
+                    ]
+                else:
+                    self._emit_line(f"static {ret_c} {val_tbl}[{memo_cap}];")
+                    self._emit_line(f"static uint8_t {vis_tbl}[{memo_cap}];")
+                    self._emit_line(f"if (ZC_RT_LIKELY({cond_guard} && {vis_tbl}[(size_t){arg_c}])) {{")
+                    self._indent += 1
+                    self._emit_all_cleanups_to_fn_root()
+                    self._emit_line(f"return {val_tbl}[(size_t){arg_c}];")
+                    self._indent -= 1
+                    self._emit_line("}")
                 self._cur_memo_ctx = {
                     "kind": "memo",
                     "cap": memo_cap,
@@ -4641,22 +4675,38 @@ class _C11Codegen:
             else:
                 key_tbl = self._fresh_tmp("memo_key")
                 slot_c = self._fresh_tmp("memo_slot")
-                self._emit_line(f"static {p0_c_ty} {key_tbl}[{memo_cap}];")
-                self._emit_line(f"static {ret_c} {val_tbl}[{memo_cap}];")
-                self._emit_line(f"static uint8_t {vis_tbl}[{memo_cap}];")
                 if (memo_cap & (memo_cap - 1)) == 0:
                     slot_expr = f"(size_t)((uint64_t){arg_c} & UINT64_C({memo_cap - 1}))"
+                    wrap_slot_expr = f"(size_t)((uint64_t){p0.c_name} & UINT64_C({memo_cap - 1}))"
                 else:
                     slot_expr = f"(size_t)((uint64_t){arg_c} % UINT64_C({memo_cap}))"
+                    wrap_slot_expr = f"(size_t)((uint64_t){p0.c_name} % UINT64_C({memo_cap}))"
                 self._emit_line(f"size_t {slot_c} = {slot_expr};")
-                self._emit_line(
-                    f"if ({vis_tbl}[{slot_c}] && {key_tbl}[{slot_c}] == {arg_c}) {{"
-                )
-                self._indent += 1
-                self._emit_all_cleanups_to_fn_root()
-                self._emit_line(f"return {val_tbl}[{slot_c}];")
-                self._indent -= 1
-                self._emit_line("}")
+                if memo_split:
+                    miss_name = self._fresh_tmp(f"memo_miss_{_mangle_ident(fdef.name)}")
+                    memo_file_decls.append(f"static {p0_c_ty} {key_tbl}[{memo_cap}];")
+                    memo_file_decls.append(f"static {ret_c} {val_tbl}[{memo_cap}];")
+                    memo_file_decls.append(f"static uint8_t {vis_tbl}[{memo_cap}];")
+                    memo_miss_sig = f"static ZC_NOINLINE {ret_c} {miss_name}({param_list_str})"
+                    memo_wrapper_body = [
+                        f"    const size_t zc_mslot = {wrap_slot_expr};",
+                        f"    if (ZC_RT_LIKELY({vis_tbl}[zc_mslot] && {key_tbl}[zc_mslot] == {p0.c_name})) {{",
+                        f"        return {val_tbl}[zc_mslot];",
+                        "    }",
+                        f"    return {miss_name}({p0.c_name});",
+                    ]
+                else:
+                    self._emit_line(f"static {p0_c_ty} {key_tbl}[{memo_cap}];")
+                    self._emit_line(f"static {ret_c} {val_tbl}[{memo_cap}];")
+                    self._emit_line(f"static uint8_t {vis_tbl}[{memo_cap}];")
+                    self._emit_line(
+                        f"if (ZC_RT_LIKELY({vis_tbl}[{slot_c}] && {key_tbl}[{slot_c}] == {arg_c})) {{"
+                    )
+                    self._indent += 1
+                    self._emit_all_cleanups_to_fn_root()
+                    self._emit_line(f"return {val_tbl}[{slot_c}];")
+                    self._indent -= 1
+                    self._emit_line("}")
                 self._cur_memo_ctx = {
                     "kind": "memo_ring",
                     "cap": memo_cap,
@@ -4697,19 +4747,28 @@ class _C11Codegen:
         elif tce_ctx is not None:
             tce_ctx["root_scope_id"] = id(self._scopes[0])
             self._cur_tce_ctx = tce_ctx
-            if tce_ctx["mode"] == "trmc":
-                acc_var = tce_ctx["acc_var"]
-                init_val = "0" if tce_ctx["op"] == "+" else "1"
-                self._emit_line(f"{ret_c} {acc_var} = ({ret_c}){init_val};")
-                self._emit_line(f"/* [ZC TRMC] O(1)-stack accumulator loop (op: {tce_ctx['op']}) */")
+            if (
+                tce_ctx["mode"] == "tce"
+                and self._cur_memo_ctx is None
+                and not fdef.ensures
+                and not needs_reg
+                and self._try_emit_monoid_tce_loop(fdef, finfo, param_vbs, tce_ctx)
+            ):
+                pass
             else:
-                self._emit_line("/* [ZC TCE] O(1)-stack tail-call loop */")
-            self._emit_line("for (;;) {")
-            self._indent += 1
-            self._emit_line(f"{tce_ctx['loop_label']}:;")
-            self._emit_tce_tail_block(fdef.body, is_root=True)
-            self._indent -= 1
-            self._emit_line("}")
+                if tce_ctx["mode"] == "trmc":
+                    acc_var = tce_ctx["acc_var"]
+                    init_val = "0" if tce_ctx["op"] == "+" else "1"
+                    self._emit_line(f"{ret_c} {acc_var} = ({ret_c}){init_val};")
+                    self._emit_line(f"/* [ZC TRMC] O(1)-stack accumulator loop (op: {tce_ctx['op']}) */")
+                else:
+                    self._emit_line("/* [ZC TCE] O(1)-stack tail-call loop */")
+                self._emit_line("for (;;) {")
+                self._indent += 1
+                self._emit_line(f"{tce_ctx['loop_label']}:;")
+                self._emit_tce_tail_block(fdef.body, is_root=True)
+                self._indent -= 1
+                self._emit_line("}")
             self._cur_tce_ctx = None
         else:
             body_val = self._emit_block_expr(
@@ -4732,8 +4791,14 @@ class _C11Codegen:
 
         self._cur_memo_ctx = None
         self._pop_scope(emit_cleanup=False)
-        fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
-        self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+        if memo_wrapper_body is not None and memo_miss_sig is not None:
+            miss_def_c = memo_miss_sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            wrap_def_c = sig + " {\n" + "\n".join(memo_wrapper_body) + "\n}"
+            combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
+            self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
+        else:
+            fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:
@@ -5286,6 +5351,289 @@ class _C11Codegen:
             self._emit_line(f"{ret_tmp} = ({ret_c})({tce['acc_var']} {tce['op']} {ret_tmp});")
         self._emit_all_cleanups_to_fn_root()
         self._emit_line(f"return {ret_tmp};")
+
+    def _try_emit_monoid_tce_loop(
+        self,
+        fdef: FnDef,
+        finfo: FnInfo,
+        param_vbs: List[_VarBinding],
+        tce_ctx: Dict[str, Any],
+    ) -> bool:
+        """Emit an 8-way parallel-accumulator O(1)-stack TCE loop for pure associative monoid folds.
+
+        Matches any tail-recursive countdown fold:
+            fn f(..., n: Int, ..., acc: Acc, ...) -> Acc {
+                if n <= base { return acc }      // or n < base, or unsigned n == 0
+                return f(..., n - 1, ..., acc OP step_expr(n, inv_params...), ...)
+            }
+        where OP is associative & commutative with zero UB (`^`, `|`, `&` on signed/unsigned ints,
+        or `+`, `*` on unsigned ints) and `step_expr`/`base` are pure scalar expressions.
+        Preserves the exact `zc_tce_loop` label and O(1) stack at `-O0` while breaking the
+        serial accumulator dependency chain 8x for superscalar/SIMD codegen at `-O3`.
+        """
+        if len(param_vbs) < 2:
+            return False
+
+        # Extract (base_cond, base_ret_expr, tail_call) from canonical 2-branch TCE body.
+        stmts = fdef.body.stmts
+        tail = fdef.body.tail_expr
+        base_cond: Optional[Expr] = None
+        base_ret_expr: Optional[Expr] = None
+        call_expr: Optional[CallExpr] = None
+
+        def _extract_single_expr(blk: Block, *, require_return: bool) -> Optional[Expr]:
+            if len(blk.stmts) == 1 and blk.tail_expr is None and isinstance(blk.stmts[0], ReturnStmt):
+                return blk.stmts[0].value
+            if not require_return and len(blk.stmts) == 0 and blk.tail_expr is not None:
+                return blk.tail_expr
+            return None
+
+        if len(stmts) == 2 and tail is None:
+            st0, st1 = stmts[0], stmts[1]
+            if (
+                isinstance(st0, ExprStmt)
+                and isinstance(st0.expr, IfExpr)
+                and not st0.expr.cond_inits
+                and st0.expr.else_branch is None
+                and isinstance(st1, ReturnStmt)
+                and isinstance(st1.value, CallExpr)
+            ):
+                base_cond = st0.expr.cond
+                base_ret_expr = _extract_single_expr(st0.expr.then_block, require_return=True)
+                call_expr = st1.value
+        elif len(stmts) == 1 and tail is not None:
+            st0 = stmts[0]
+            if (
+                isinstance(st0, ExprStmt)
+                and isinstance(st0.expr, IfExpr)
+                and not st0.expr.cond_inits
+                and st0.expr.else_branch is None
+                and isinstance(tail, CallExpr)
+            ):
+                base_cond = st0.expr.cond
+                base_ret_expr = _extract_single_expr(st0.expr.then_block, require_return=True)
+                call_expr = tail
+        elif len(stmts) == 0 and isinstance(tail, IfExpr) and not tail.cond_inits and tail.else_branch is not None:
+            base_cond = tail.cond
+            base_ret_expr = _extract_single_expr(tail.then_block, require_return=False)
+            if isinstance(tail.else_branch, Block):
+                ce = _extract_single_expr(tail.else_branch, require_return=False)
+                if isinstance(ce, CallExpr):
+                    call_expr = ce
+            elif isinstance(tail.else_branch, CallExpr):
+                call_expr = tail.else_branch
+
+        if (
+            base_cond is None
+            or base_ret_expr is None
+            or call_expr is None
+            or id(call_expr) not in tce_ctx["tail_call_ids"]
+            or len(call_expr.args) != len(param_vbs)
+        ):
+            return False
+
+        # Base return must be an accumulator parameter `acc`.
+        if not isinstance(base_ret_expr, IdentExpr):
+            return False
+        acc_idx: Optional[int] = None
+        for idx, vb in enumerate(param_vbs):
+            if vb.zc_name == base_ret_expr.name:
+                acc_idx = idx
+                break
+        if acc_idx is None:
+            return False
+        acc_vb = param_vbs[acc_idx]
+        if acc_vb.is_pointer_param or acc_vb.ty not in (I32_TY, I64_TY, U32_TY, U64_TY):
+            return False
+        if finfo.return_type != acc_vb.ty:
+            return False
+
+        # Base condition must be `n <= base`, `n < base`, or (unsigned) `n == 0`.
+        if not isinstance(base_cond, BinExpr) or not isinstance(base_cond.left, IdentExpr):
+            return False
+        n_idx: Optional[int] = None
+        for idx, vb in enumerate(param_vbs):
+            if vb.zc_name == base_cond.left.name:
+                n_idx = idx
+                break
+        if n_idx is None or n_idx == acc_idx:
+            return False
+        n_vb = param_vbs[n_idx]
+        if n_vb.is_pointer_param or n_vb.ty not in (I32_TY, I64_TY, U32_TY, U64_TY):
+            return False
+        base_op = base_cond.op
+        base_expr = base_cond.right
+        if self.tc.type_of(base_expr) != n_vb.ty:
+            return False
+        if base_op in ("<=", "<"):
+            pass
+        elif (
+            base_op == "=="
+            and is_unsigned_int_type(n_vb.ty)
+            and isinstance(base_expr, LitExpr)
+            and base_expr.kind == "int"
+            and base_expr.value == 0
+        ):
+            pass
+        else:
+            return False
+
+        # Verify parameter updates in `call_expr`:
+        # - `n` must update as `n - 1`
+        # - `acc` must update as `acc OP step_expr` or `step_expr OP acc`
+        # - all other params must be passed unchanged.
+        n_arg = call_expr.args[n_idx]
+        if not (
+            isinstance(n_arg, BinExpr)
+            and n_arg.op == "-"
+            and isinstance(n_arg.left, IdentExpr)
+            and n_arg.left.name == n_vb.zc_name
+            and isinstance(n_arg.right, LitExpr)
+            and n_arg.right.kind == "int"
+            and n_arg.right.value == 1
+        ):
+            return False
+
+        acc_arg = call_expr.args[acc_idx]
+        if not isinstance(acc_arg, BinExpr):
+            return False
+        acc_op = acc_arg.op
+        acc_unsigned = is_unsigned_int_type(acc_vb.ty)
+        if acc_op in ("^", "|", "&"):
+            pass
+        elif acc_op in ("+", "*") and acc_unsigned:
+            pass
+        else:
+            return False
+
+        step_expr: Optional[Expr] = None
+        if isinstance(acc_arg.left, IdentExpr) and acc_arg.left.name == acc_vb.zc_name:
+            step_expr = acc_arg.right
+        elif isinstance(acc_arg.right, IdentExpr) and acc_arg.right.name == acc_vb.zc_name:
+            step_expr = acc_arg.left
+        if step_expr is None or self.tc.type_of(step_expr) != acc_vb.ty:
+            return False
+
+        inv_names: Set[str] = set()
+        for idx, (vb, arg) in enumerate(zip(param_vbs, call_expr.args)):
+            if idx in (n_idx, acc_idx):
+                continue
+            if not (isinstance(arg, IdentExpr) and arg.name == vb.zc_name):
+                return False
+            if vb.is_pointer_param or not (is_int_type(vb.ty) or is_float_type(vb.ty) or vb.ty == BOOL_TY):
+                return False
+            inv_names.add(vb.zc_name)
+
+        def _is_pure_tce_expr(e: Expr, allowed_names: Set[str]) -> bool:
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                return e.name in allowed_names
+            if isinstance(e, UnaryExpr) and e.op in ("-", "+", "~", "!"):
+                return _is_pure_tce_expr(e.operand, allowed_names)
+            if isinstance(e, CastExpr):
+                return _is_pure_tce_expr(e.expr, allowed_names)
+            if isinstance(e, BinExpr) and e.op in ("+", "-", "*", "&", "|", "^"):
+                return _is_pure_tce_expr(e.left, allowed_names) and _is_pure_tce_expr(e.right, allowed_names)
+            return False
+
+        if not _is_pure_tce_expr(base_expr, inv_names):
+            return False
+        if not _is_pure_tce_expr(step_expr, inv_names | {n_vb.zc_name}):
+            return False
+
+        # Speculatively emit base_expr + 8 lane step expressions + scalar step expression.
+        n_c_ty = self._c_val_type(n_vb.ty)
+        acc_c_ty = self._c_val_type(acc_vb.ty)
+        orig_n_c = n_vb.c_name
+        pre_len = len(self._stmts)
+        lane_k_tmps = [self._fresh_tmp(f"tce_k{u}") for u in range(8)]
+        lane_step_cs: List[str] = []
+        try:
+            base_c = self._emit_expr(base_expr)
+            scalar_step_c = self._emit_expr(step_expr)
+            for u in range(8):
+                n_vb.c_name = lane_k_tmps[u]
+                lane_step_cs.append(self._emit_expr(step_expr))
+        finally:
+            n_vb.c_name = orig_n_c
+        if len(self._stmts) != pre_len:
+            del self._stmts[pre_len:]
+            return False
+
+        if acc_op == "&":
+            id_c = f"({acc_c_ty})(~({acc_c_ty})0)"
+        elif acc_op == "*":
+            id_c = f"({acc_c_ty})1u"
+        else:
+            id_c = f"({acc_c_ty})0"
+
+        base_tmp = self._fresh_tmp("tce_base")
+        dist_tmp = self._fresh_tmp("tce_dist")
+        chunks_tmp = self._fresh_tmp("tce_chunks")
+        it_tmp = self._fresh_tmp("tce_it")
+        acc_tmps = [self._fresh_tmp(f"tce_a{u}") for u in range(8)]
+        tn_tmp = self._fresh_tmp("tce_arg")
+        ta_tmp = self._fresh_tmp("tce_arg")
+        ret_tmp = self._fresh_tmp("ret")
+
+        if n_vb.ty == I32_TY:
+            dist_expr = f"(uint64_t)((int64_t){orig_n_c} - (int64_t){base_tmp})"
+        else:
+            dist_expr = f"((uint64_t){orig_n_c} - (uint64_t){base_tmp})"
+
+        self._emit_line(f"/* [ZC TCE] O(1)-stack tail-call loop (8x associative '{acc_op}' fold) */")
+        self._emit_line(f"const {n_c_ty} {base_tmp} = {base_c};")
+        self._emit_line("for (;;) {")
+        self._indent += 1
+        self._emit_line(f"{tce_ctx['loop_label']}:;")
+        self._emit_line(f"if ({orig_n_c} {base_op} {base_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"{acc_c_ty} {ret_tmp} = {acc_vb.c_name};")
+        self._emit_all_cleanups_to_fn_root()
+        self._emit_line(f"return {ret_tmp};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"const uint64_t {dist_tmp} = {dist_expr};")
+        self._emit_line(f"const uint64_t {chunks_tmp} = {dist_tmp} >> 3;")
+        self._emit_line(f"if ({chunks_tmp} > 0u) {{")
+        self._indent += 1
+        self._emit_line(f"{acc_c_ty} {acc_tmps[0]} = {acc_vb.c_name};")
+        for u in range(1, 8):
+            self._emit_line(f"{acc_c_ty} {acc_tmps[u]} = {id_c};")
+        self._emit_line(f"for (uint64_t {it_tmp} = 0u; {it_tmp} < {chunks_tmp}; ++{it_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"const {n_c_ty} {lane_k_tmps[0]} = {orig_n_c};")
+        for u in range(1, 8):
+            self._emit_line(f"const {n_c_ty} {lane_k_tmps[u]} = ({n_c_ty})({orig_n_c} - ({n_c_ty}){u});")
+        for u in range(8):
+            self._emit_line(f"{acc_tmps[u]} = ({acc_c_ty})({acc_tmps[u]} {acc_op} ({lane_step_cs[u]}));")
+        self._emit_line(f"{orig_n_c} = ({n_c_ty})({orig_n_c} - ({n_c_ty})8);")
+        self._indent -= 1
+        self._emit_line("}")
+        c01 = f"({acc_c_ty})({acc_tmps[0]} {acc_op} {acc_tmps[1]})"
+        c23 = f"({acc_c_ty})({acc_tmps[2]} {acc_op} {acc_tmps[3]})"
+        c45 = f"({acc_c_ty})({acc_tmps[4]} {acc_op} {acc_tmps[5]})"
+        c67 = f"({acc_c_ty})({acc_tmps[6]} {acc_op} {acc_tmps[7]})"
+        c03 = f"({acc_c_ty})({c01} {acc_op} {c23})"
+        c47 = f"({acc_c_ty})({c45} {acc_op} {c67})"
+        self._emit_line(f"{acc_vb.c_name} = ({acc_c_ty})({c03} {acc_op} {c47});")
+        self._emit_line(f"if ({orig_n_c} {base_op} {base_tmp}) {{")
+        self._indent += 1
+        self._emit_all_cleanups_to_fn_root()
+        self._emit_line(f"return {acc_vb.c_name};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"{n_c_ty} {tn_tmp} = ({n_c_ty})({orig_n_c} - ({n_c_ty})1);")
+        self._emit_line(f"{acc_c_ty} {ta_tmp} = ({acc_c_ty})({acc_vb.c_name} {acc_op} ({scalar_step_c}));")
+        self._emit_line(f"{orig_n_c} = {tn_tmp};")
+        self._emit_line(f"{acc_vb.c_name} = {ta_tmp};")
+        self._emit_line(f"goto {tce_ctx['loop_label']};")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
 
     def _emit_tce_tail_block(self, block: Block, *, is_root: bool) -> None:
         self._push_scope()
@@ -8865,6 +9213,254 @@ class _C11Codegen:
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
 
+    def _try_emit_stride_fill_while(
+        self,
+        stmt: WhileStmt,
+        mut_names: Set[str],
+        loop_entry_gs: _GuardState,
+    ) -> bool:
+        """Strictly fail-closed 4x constant-stride fill unroller for simple `while` loops.
+
+        Matches ONLY:
+            while iv < limit {
+                arr[iv] = pure_loop_inv_val
+                iv += pure_loop_inv_step   // or iv = iv + pure_loop_inv_step
+            }
+        Guards step > 0, iv >= 0, limit <= arr.len, non-null typed pointer, and signed/size_t
+        overflow safety so the 4x unrolled loop (`arr[j]=v; arr[j+s]=v; arr[j+2s]=v; arr[j+3s]=v`)
+        + scalar tail is 100% UB-free and bit-identical. Any failed guard falls back to the
+        exact original scalar `while` loop (preserving all bounds traps and edge semantics).
+        """
+        if stmt.cond_inits or self._dynamic_hoist_depth >= 2:
+            return False
+        if not isinstance(stmt.cond, BinExpr) or stmt.cond.op != "<":
+            return False
+        if not isinstance(stmt.cond.left, IdentExpr):
+            return False
+        iv_name = stmt.cond.left.name
+        iv_vb = self._lookup_var(iv_name)
+        if (
+            iv_vb is None
+            or iv_vb.is_pointer_param
+            or iv_vb.ty not in (I32_TY, I64_TY, U32_TY, U64_TY)
+        ):
+            return False
+
+        limit_expr = stmt.cond.right
+        if self.tc.type_of(limit_expr) != iv_vb.ty:
+            return False
+
+        # Body must consist strictly of 2 statements: `arr[iv] = val` then `iv += step`.
+        if stmt.body.tail_expr is not None or len(stmt.body.stmts) != 2:
+            return False
+        st0, st1 = stmt.body.stmts[0], stmt.body.stmts[1]
+        if not (isinstance(st0, AssignStmt) and st0.op is None):
+            return False
+        if not (
+            isinstance(st0.target, IndexExpr)
+            and isinstance(st0.target.target, IdentExpr)
+            and isinstance(st0.target.index, IdentExpr)
+            and st0.target.index.name == iv_name
+        ):
+            return False
+
+        arr_name = st0.target.target.name
+        arr_vb = self._lookup_var(arr_name)
+        if arr_vb is None or not isinstance(arr_vb.ty, (FixedArrayTy, SliceTy)):
+            return False
+        if isinstance(arr_vb.ty, SliceTy) and not arr_vb.ty.is_mut:
+            return False
+        if self._soa_struct_of(arr_vb.ty) is not None:
+            return False
+        elem_ty = arr_vb.ty.elem
+        if not (is_int_type(elem_ty) or is_float_type(elem_ty) or elem_ty == BOOL_TY):
+            return False
+
+        val_expr = st0.value
+        if self.tc.type_of(val_expr) != elem_ty:
+            return False
+
+        # Match `iv += step` or `iv = iv + step` / `iv = step + iv`.
+        if not (isinstance(st1, AssignStmt) and isinstance(st1.target, IdentExpr) and st1.target.name == iv_name):
+            return False
+        step_expr: Optional[Expr] = None
+        if st1.op == "+":
+            step_expr = st1.value
+        elif st1.op is None and isinstance(st1.value, BinExpr) and st1.value.op == "+":
+            if isinstance(st1.value.left, IdentExpr) and st1.value.left.name == iv_name:
+                step_expr = st1.value.right
+            elif isinstance(st1.value.right, IdentExpr) and st1.value.right.name == iv_name:
+                step_expr = st1.value.left
+        if step_expr is None or self.tc.type_of(step_expr) != iv_vb.ty:
+            return False
+
+        # Strictly pure, loop-invariant, non-aliasing scalar check (rejects array reads, calls, div/mod, derefs).
+        def _is_pure_inv_scalar(e: Expr, *, allow_len: bool = False) -> bool:
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                if e.name == iv_name or e.name == arr_name or e.name in mut_names:
+                    return False
+                vb = self._lookup_var(e.name)
+                if vb is None or vb.is_pointer_param:
+                    return False
+                return is_int_type(vb.ty) or is_float_type(vb.ty) or vb.ty == BOOL_TY
+            if allow_len and isinstance(e, FieldExpr) and e.field == "len" and isinstance(e.target, IdentExpr):
+                tvb = self._lookup_var(e.target.name)
+                return tvb is not None and isinstance(tvb.ty, (FixedArrayTy, SliceTy, VarArrayTy))
+            if isinstance(e, UnaryExpr) and e.op in ("-", "+", "~", "!"):
+                return _is_pure_inv_scalar(e.operand, allow_len=allow_len)
+            if isinstance(e, CastExpr):
+                return _is_pure_inv_scalar(e.expr, allow_len=allow_len)
+            if isinstance(e, BinExpr) and e.op in ("+", "-", "*", "&", "|", "^"):
+                return _is_pure_inv_scalar(e.left, allow_len=allow_len) and _is_pure_inv_scalar(
+                    e.right, allow_len=allow_len
+                )
+            return False
+
+        if not _is_pure_inv_scalar(limit_expr, allow_len=True):
+            return False
+        if not _is_pure_inv_scalar(step_expr, allow_len=False):
+            return False
+        if not _is_pure_inv_scalar(val_expr, allow_len=False):
+            return False
+
+        # Resolve direct aligned typed pointer & length (never cast raw byte pointers for non-u8 types).
+        elem_c = self._c_val_type(elem_ty)
+        ptr_expr: Optional[str] = None
+        len_expr: Optional[str] = None
+        ptr_nonnull_cond: Optional[str] = None
+        if arr_name in self._hoisted_arrays and self._hoisted_arrays[arr_name].var_c_name == arr_vb.c_name:
+            h = self._hoisted_arrays[arr_name]
+            if (not h.is_byte_ptr) or elem_ty == U8_TY:
+                ptr_expr = h.ptr_c
+                len_expr = h.len_c
+        elif isinstance(arr_vb.ty, FixedArrayTy):
+            if (not arr_vb.is_fixed_array_byte_ptr) or elem_ty == U8_TY:
+                ptr_expr = arr_vb.c_name if arr_vb.is_fixed_array_ptr else f"{arr_vb.c_name}.data"
+                len_expr = f"{arr_vb.ty.size}u"
+        elif isinstance(arr_vb.ty, SliceTy):
+            if elem_ty == U8_TY:
+                ptr_expr = f"{arr_vb.c_name}.data"
+                len_expr = f"{arr_vb.c_name}.len"
+                ptr_nonnull_cond = f"({arr_vb.c_name}.data != NULL)"
+            elif self._slice_has_typed_field(elem_ty):
+                fh = self._get_fn_hoisted_slice(arr_vb.c_name)
+                if fh is not None:
+                    ptr_expr = fh[0]
+                    len_expr = fh[1]
+                    ptr_nonnull_cond = f"({fh[0]} != NULL)"
+                else:
+                    ptr_expr = f"{arr_vb.c_name}.typed"
+                    len_expr = f"{arr_vb.c_name}.len"
+                    ptr_nonnull_cond = f"({arr_vb.c_name}.typed != NULL)"
+        if ptr_expr is None or len_expr is None:
+            return False
+
+        # Speculatively emit pure scalar expressions; roll back if any emits helper statements.
+        pre_len = len(self._stmts)
+        lim_c = self._emit_expr(limit_expr)
+        step_c = self._emit_expr(step_expr)
+        val_c = self._emit_expr(val_expr)
+        if len(self._stmts) != pre_len:
+            del self._stmts[pre_len:]
+            return False
+
+        iv_c_ty = self._c_val_type(iv_vb.ty)
+        is_unsigned = is_unsigned_int_type(iv_vb.ty)
+        max_c = {
+            I64_TY: "INT64_MAX",
+            I32_TY: "INT32_MAX",
+            U64_TY: "UINT64_MAX",
+            U32_TY: "UINT32_MAX",
+        }[iv_vb.ty]
+
+        lim_tmp = self._fresh_tmp("sf_lim")
+        step_tmp = self._fresh_tmp("sf_step")
+        val_tmp = self._fresh_tmp("sf_val")
+        lim64_tmp = self._fresh_tmp("sf_lim64")
+        rem_ty_tmp = self._fresh_tmp("sf_rem_ty")
+        sz_lim_tmp = self._fresh_tmp("sf_sz_lim")
+        sz_rem_tmp = self._fresh_tmp("sf_sz_rem")
+        p_tmp = self._fresh_tmp("sf_p")
+        j_tmp = self._fresh_tmp("sf_j")
+        end_tmp = self._fresh_tmp("sf_end")
+        s_tmp = self._fresh_tmp("sf_s")
+        s2_tmp = self._fresh_tmp("sf_s2")
+        s3_tmp = self._fresh_tmp("sf_s3")
+        s4_tmp = self._fresh_tmp("sf_s4")
+        end4_tmp = self._fresh_tmp("sf_end4")
+
+        guards: List[str] = []
+        if ptr_nonnull_cond is not None:
+            guards.append(ptr_nonnull_cond)
+        if not is_unsigned:
+            guards.append(f"({iv_vb.c_name} >= 0)")
+            guards.append(f"({step_tmp} > 0)")
+            guards.append(f"({lim_tmp} >= 0)")
+        else:
+            guards.append(f"({step_tmp} > 0u)")
+        guards.append(f"({lim64_tmp} <= (uint64_t){len_expr})")
+        guards.append(f"((uint64_t){step_tmp} <= {rem_ty_tmp})")
+        guards.append(f"((uint64_t){step_tmp} <= (uint64_t){sz_rem_tmp})")
+        guard_expr = " && ".join(guards)
+
+        self._emit_line("/* [ZC STRIDE-FILL 4x] overflow-safe unrolled fill + scalar tail */")
+        self._emit_line("{")
+        self._indent += 1
+        self._emit_line(f"const {iv_c_ty} {lim_tmp} = {lim_c};")
+        self._emit_line(f"if ({iv_vb.c_name} < {lim_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"const {iv_c_ty} {step_tmp} = {step_c};")
+        self._emit_line(f"const {elem_c} {val_tmp} = {val_c};")
+        self._emit_line(f"const uint64_t {lim64_tmp} = (uint64_t){lim_tmp};")
+        self._emit_line(f"const uint64_t {rem_ty_tmp} = (uint64_t){max_c} - {lim64_tmp};")
+        self._emit_line(f"const size_t {sz_lim_tmp} = (size_t){lim_tmp};")
+        self._emit_line(f"const size_t {sz_rem_tmp} = (size_t)SIZE_MAX - {sz_lim_tmp};")
+        self._emit_line(f"if (ZC_RT_LIKELY({guard_expr})) {{")
+        self._indent += 1
+        self._emit_line(f"{elem_c} * ZC_RESTRICT {p_tmp} = {ptr_expr};")
+        self._emit_line(f"size_t {j_tmp} = (size_t){iv_vb.c_name};")
+        self._emit_line(f"const size_t {end_tmp} = (size_t){lim_tmp};")
+        self._emit_line(f"const size_t {s_tmp} = (size_t){step_tmp};")
+        self._emit_line(f"if ({s_tmp} <= ({end_tmp} >> 2)) {{")
+        self._indent += 1
+        self._emit_line(f"const size_t {s2_tmp} = {s_tmp} + {s_tmp};")
+        self._emit_line(f"const size_t {s3_tmp} = {s2_tmp} + {s_tmp};")
+        self._emit_line(f"const size_t {s4_tmp} = {s2_tmp} + {s2_tmp};")
+        self._emit_line(f"const size_t {end4_tmp} = {end_tmp} - {s4_tmp};")
+        self._emit_line(f"while ({j_tmp} <= {end4_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"{p_tmp}[{j_tmp}] = {val_tmp};")
+        self._emit_line(f"{p_tmp}[{j_tmp} + {s_tmp}] = {val_tmp};")
+        self._emit_line(f"{p_tmp}[{j_tmp} + {s2_tmp}] = {val_tmp};")
+        self._emit_line(f"{p_tmp}[{j_tmp} + {s3_tmp}] = {val_tmp};")
+        self._emit_line(f"{j_tmp} += {s4_tmp};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"while ({j_tmp} < {end_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"{p_tmp}[{j_tmp}] = {val_tmp};")
+        self._emit_line(f"{j_tmp} += {s_tmp};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"{iv_vb.c_name} = ({iv_c_ty}){j_tmp};")
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._dynamic_hoist_depth += 1
+        self._emit_while_body_raw(stmt, loop_entry_gs)
+        self._dynamic_hoist_depth -= 1
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
     def _emit_while_stmt(self, stmt: WhileStmt) -> None:
         mut_names, inc_steps = self._collect_mutated_in_block(stmt.body)
         for ci in stmt.cond_inits:
@@ -8949,6 +9545,10 @@ class _C11Codegen:
             loop_entry_gs.refine_bound(cn, 0, 0xFFFFFFFF + 1000000)
         for cn in preserve_inductive_nonneg_c:
             loop_entry_gs.nonneg_invariants.add(cn)
+
+        # Wave 12: General-purpose, strictly fail-closed 4x constant-stride fill unroller
+        if self._try_emit_stride_fill_while(stmt, mut_names, loop_entry_gs):
+            return
 
         # Wave 2 (#16): Monotonic `while i < end { ... i += k }` induction pointer hoisting + BCE
         ind = self._match_monotone_while_induction(stmt, mut_names, inc_steps)
