@@ -493,6 +493,153 @@ fn main() -> i64 {
     print("[PASS] GCC <-> LLVM parity (`ZC_RESTRICT` function hoisting, `ZC_ASSUME`, guaranteed-typed elision, VarArray safety)")
 
 
+def test_sub_induction_bce_soundness_and_lomuto(tmp: Path) -> None:
+    # 1. Positive control: clean 2x-unrolled Lomuto partition gets 0 inner bounds checks
+    pos_src = """
+fn part_2x(a: i64[], lo: i64, hi: i64) -> i64 {
+    if lo < 0 || hi > a.len || hi - lo <= 1 {
+        return lo
+    }
+    piv := a[lo]
+    gap_val := a[lo + 1]
+    left := lo + 1
+    chunks := (hi - lo - 2) >> 1
+    for c in 0..chunks {
+        r := lo + 2 + c * 2
+        v0 := a[r]
+        a[r - 1] = a[left]
+        a[left] = v0
+        left += v0 < piv ? 1 : 0
+
+        v1 := a[r + 1]
+        a[r] = a[left]
+        a[left] = v1
+        left += v1 < piv ? 1 : 0
+    }
+    tail_k := lo + 2 + chunks * 2
+    if tail_k < hi && tail_k > 0 && left >= 0 && left < a.len {
+        v := a[tail_k]
+        a[tail_k - 1] = a[left]
+        a[left] = v
+        left += v < piv ? 1 : 0
+    }
+    if left >= 0 && left < a.len {
+        a[hi - 1] = a[left]
+        a[left] = gap_val
+    }
+    left += gap_val < piv ? 1 : 0
+    p := left - 1
+    if p >= 0 && p < a.len {
+        a[lo] = a[p]
+        a[p] = piv
+    }
+    return p
+}
+
+fn main() -> i64 {
+    a := [5, 1, 9, 2, 8, 3, 7, 4, 6, 0]
+    p := part_2x(a[0..10], 0, 10)
+    if p != 5 || a[p] != 5 { return 1 }
+    for i in 0..p { if a[i] >= 5 { return 2 } }
+    for i in p + 1..10 { if a[i] < 5 { return 3 } }
+    return 0
+}
+"""
+    r_pos, c_pos, _ = _compile_and_run_zc(pos_src, tmp, "subind_pos", opt="O3", sanitize="ubsan")
+    assert r_pos.returncode == 0, f"clean 2x Lomuto failed: rc={r_pos.returncode}\n{r_pos.stderr}"
+    pos_c = c_pos.read_text(encoding="utf-8")
+    i0 = pos_c.find("zc_fn_part_2x(")
+    i0 = pos_c.find("zc_fn_part_2x(", i0 + 1)
+    i1 = pos_c.find("\n}\n", i0)
+    part_body = pos_c[i0:i1]
+    assert "zc_rt_check_idx(" not in part_body, f"clean 2x Lomuto unexpectedly emitted check_idx:\n{part_body}"
+
+    # 2. Negative controls: `switch` mutation, `if` cond_init mutation, and `while` cond_init mutation
+    #    MUST disqualify sub-induction BCE, retain `zc_rt_check_idx`, and trap cleanly at runtime!
+    neg_cases = [
+        (
+            "subind_switch_mut",
+            """
+fn bad_switch(a: i64[], n: i64)
+    requires(n >= 0 && n <= a.len)
+{
+    v := 0
+    for i in 0..n {
+        switch i {
+            0 => { v += 100000 }
+            _ => {}
+        }
+        a[v] = 42
+        v += 1
+    }
+}
+fn main() -> i64 {
+    a := [0; 4]
+    bad_switch(a[0..4], 4)
+    return a[0]
+}
+""",
+            "zc_fn_bad_switch(",
+        ),
+        (
+            "subind_if_cond_init",
+            """
+fn bad_if_ci(a: i64[], n: i64)
+    requires(n >= 0 && n <= a.len)
+{
+    v := 0
+    for i in 0..n {
+        if (v = 100000; v > 0) {
+            a[v] = 42
+        }
+        v += 1
+    }
+}
+fn main() -> i64 {
+    a := [0; 4]
+    bad_if_ci(a[0..4], 4)
+    return a[0]
+}
+""",
+            "zc_fn_bad_if_ci(",
+        ),
+        (
+            "subind_while_cond_init",
+            """
+fn bad_while_ci(a: i64[], n: i64)
+    requires(n >= 0 && n <= a.len)
+{
+    v := 0
+    for i in 0..n {
+        k := 0
+        while (v = 100000; k < 1) {
+            k += 1
+        }
+        a[v] = 42
+        v += 1
+    }
+}
+fn main() -> i64 {
+    a := [0; 4]
+    bad_while_ci(a[0..4], 4)
+    return a[0]
+}
+""",
+            "zc_fn_bad_while_ci(",
+        ),
+    ]
+    for stem, neg_src, fn_sig in neg_cases:
+        r_neg, c_neg, _ = _compile_and_run_zc(neg_src, tmp, stem, opt="O3", sanitize="ubsan")
+        neg_c = c_neg.read_text(encoding="utf-8")
+        j0 = neg_c.find(fn_sig)
+        j0 = neg_c.find(fn_sig, j0 + 1)
+        j1 = neg_c.find("\n}\n", j0)
+        neg_body = neg_c[j0:j1]
+        assert "zc_rt_check_idx(" in neg_body, f"{stem} MUST retain zc_rt_check_idx!\n{neg_body}"
+        assert r_neg.returncode != 0, f"{stem} MUST trap OOB at runtime, got rc=0!"
+    print("[PASS] Sub-induction Farkas BCE (clean 2x Lomuto 0-BCE + switch/cond_init fail-closed OOB traps)")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="zc_wave5_rec_") as td:
         tmp = Path(td)
@@ -502,7 +649,8 @@ def main() -> int:
         test_recursion_tce_trmc_o1_stack(tmp)
         test_recursion_static_memo_and_memo_ring(tmp)
         test_gcc_llvm_parity_restrict_and_assume(tmp)
-    print("\nALL WAVE 5 PILLAR 1 TESTS PASSED (6/6)!")
+        test_sub_induction_bce_soundness_and_lomuto(tmp)
+    print("\nALL WAVE 5 PILLAR 1 TESTS PASSED (7/7)!")
     return 0
 
 

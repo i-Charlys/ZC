@@ -11369,8 +11369,10 @@ class _C11Codegen:
         def _expr_has_addr_or_mut_of(e: Optional[Expr], forbid_index: bool = False) -> bool:
             if e is None:
                 return False
+            if isinstance(e, (LitExpr, IdentExpr, BytesLitExpr, PathExpr, SizeofExpr)):
+                return False
             if isinstance(e, UnaryExpr):
-                if e.op == "&" and isinstance(e.operand, IdentExpr) and e.operand.name == var_name:
+                if e.op not in ("!", "-", "+", "~"):
                     return True
                 return _expr_has_addr_or_mut_of(e.operand, forbid_index)
             if isinstance(e, IndexExpr):
@@ -11391,16 +11393,15 @@ class _C11Codegen:
                 )
             if isinstance(e, CastExpr):
                 return _expr_has_addr_or_mut_of(e.expr, forbid_index)
-            if isinstance(e, FieldExpr):
+            if isinstance(e, (FieldExpr, TupleIndexExpr)):
                 return _expr_has_addr_or_mut_of(e.target, forbid_index)
-            if isinstance(e, CallExpr):
-                return any(_expr_has_addr_or_mut_of(a, forbid_index) for a in e.args)
-            if isinstance(e, (Block, IfExpr)):
-                return True
-            return False
+            # Strictly fail-closed on calls, match/switch, blocks, raw/region/closure, etc.
+            return True
 
         def _expr_mentions_var(e: Optional[Expr]) -> bool:
             if e is None:
+                return False
+            if isinstance(e, (LitExpr, BytesLitExpr, PathExpr, SizeofExpr)):
                 return False
             if isinstance(e, IdentExpr):
                 return e.name == var_name
@@ -11418,11 +11419,14 @@ class _C11Codegen:
                 )
             if isinstance(e, CastExpr):
                 return _expr_mentions_var(e.expr)
-            if isinstance(e, FieldExpr):
+            if isinstance(e, (FieldExpr, TupleIndexExpr)):
                 return _expr_mentions_var(e.target)
             if isinstance(e, CallExpr):
-                return any(_expr_mentions_var(a) for a in e.args)
+                return _expr_mentions_var(e.callee) or any(_expr_mentions_var(a) for a in e.args)
             return True
+
+        def _cond_inits_unsafe(cis: Tuple[CondInit, ...]) -> bool:
+            return any(ci.name == var_name or _expr_has_addr_or_mut_of(ci.init) for ci in cis)
 
         def _is_valid_inc_stmt(st: Stmt) -> bool:
             if not isinstance(st, AssignStmt) or not isinstance(st.target, IdentExpr):
@@ -11483,7 +11487,11 @@ class _C11Codegen:
                     ):
                         return None
                 elif isinstance(st, WhileStmt):
-                    if _expr_has_addr_or_mut_of(st.cond) or _count_block(st.body, True) is None:
+                    if (
+                        _cond_inits_unsafe(st.cond_inits)
+                        or _expr_has_addr_or_mut_of(st.cond)
+                        or _count_block(st.body, True) is None
+                    ):
                         return None
                 elif isinstance(st, ForEachStmt):
                     if (
@@ -11502,7 +11510,7 @@ class _C11Codegen:
             return total
 
         def _count_if(ie: IfExpr, in_nested_loop: bool) -> Optional[int]:
-            if _expr_has_addr_or_mut_of(ie.cond):
+            if _cond_inits_unsafe(ie.cond_inits) or _expr_has_addr_or_mut_of(ie.cond):
                 return None
             t_cnt = _count_block(ie.then_block, in_nested_loop)
             if t_cnt is None:
