@@ -85,6 +85,18 @@ from zclang.ast import (
     VarArrayNewExpr,
     WhileStmt,
 )
+from zclang.egraph_opt import (
+    EGraph,
+    EGraphDispatchResult,
+    ExtractedTerm,
+    LfpExtractionResult,
+    SimpleGraph,
+    default_loop_fusion_rules,
+    dispatch_egraph_extraction,
+    extract_acyclic_lfp,
+    verify_amortized_sim_cert,
+    verify_extracted_term,
+)
 from zclang.qtt_regions import QttRegionReport
 from zclang.typesys import (
     FixedArrayTy,
@@ -108,7 +120,7 @@ def _get_farkas_solver() -> Any:
     if _FARKAS_MOD is not None:
         return _FARKAS_MOD
     root = Path(__file__).resolve().parent.parent
-    mod_path = root / "python" / "verify_farkas_cert.py"
+    mod_path = root.joinpath("python", "verify_farkas_cert.py")
     spec = importlib.util.spec_from_file_location("_zc_verify_farkas_cert", str(mod_path))
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load Farkas verifier module at {mod_path}")
@@ -217,6 +229,30 @@ class FusionRejection:
 
 
 @dataclass(frozen=True)
+class FusionRunEGraphCert:
+    """Certified Bridge 04 (Bramble/TD dispatch) + Bridge 08 (cyclic Bellman LFP) record for a fusion run."""
+
+    fn_name: str
+    run_stmt_range: Tuple[int, int]
+    dispatch: EGraphDispatchResult
+    lfp_extraction: LfpExtractionResult
+    extracted_spans: Tuple[Tuple[int, int], ...]
+    extracted_term_verified: bool
+    amortized_cert_verified: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "fn": self.fn_name,
+            "run_stmt_range": [self.run_stmt_range[0], self.run_stmt_range[1]],
+            "dispatch": self.dispatch.to_dict(),
+            "lfp_extraction": self.lfp_extraction.to_dict(),
+            "extracted_spans": [[s, e] for s, e in self.extracted_spans],
+            "extracted_term_verified": self.extracted_term_verified,
+            "amortized_cert_verified": self.amortized_cert_verified,
+        }
+
+
+@dataclass(frozen=True)
 class LoopFusionReport:
     """Complete Wall 1A inter-loop fusion & array contraction plan for codegen."""
 
@@ -225,6 +261,7 @@ class LoopFusionReport:
     groups_by_block: Dict[int, Dict[int, FusedLoopGroup]]
     elided_let_ids: Set[int]
     r_max: int
+    egraph_certs: Tuple[FusionRunEGraphCert, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         total_before = sum(g.dram_bytes_before_per_elem for g in self.groups)
@@ -237,6 +274,7 @@ class LoopFusionReport:
             "total_dram_bytes_after_per_elem": total_after,
             "groups": [g.to_dict() for g in self.groups],
             "rejections": [r.to_dict() for r in self.rejections],
+            "egraph_certs": [c.to_dict() for c in self.egraph_certs],
         }
 
 
@@ -1108,6 +1146,114 @@ def _eval_group_cost(
     return dram_before, dram_after, live_streams, contracted
 
 
+def _build_fusion_incidence_graph(run: Sequence[_LoopSummary]) -> SimpleGraph:
+    """Build bipartite loop-array incidence graph for Bridge 04 Bramble/TD dispatch (avoids clique gap)."""
+    m = len(run)
+    arrays = sorted({a for s in run for a, _, _, _ in s.array_accesses})
+    arr_to_idx = {a: m + idx for idx, a in enumerate(arrays)}
+    edges: List[Tuple[int, int]] = []
+    for i, summ in enumerate(run):
+        seen_arrs: Set[str] = set()
+        for a, _, _, _ in summ.array_accesses:
+            if a not in seen_arrs:
+                seen_arrs.add(a)
+                edges.append((i, arr_to_idx[a]))
+    return SimpleGraph.from_edges(m + len(arrays), edges)
+
+
+def _extract_spans_from_lfp_term(term: Optional[ExtractedTerm]) -> Tuple[Tuple[int, int], ...]:
+    """Walk an acyclic Bellman LFP extracted fusion plan term to recover ordered spans `(s, e)`."""
+    if term is None:
+        return ()
+    spans: List[Tuple[int, int]] = []
+    cur: Optional[ExtractedTerm] = term
+    while cur is not None:
+        if cur.op == "fuse_span" and isinstance(cur.payload, tuple) and len(cur.payload) == 2:
+            s_idx, e_idx = cur.payload
+            spans.append((int(s_idx), int(e_idx)))
+            cur = cur.children[0] if cur.children else None
+        elif cur.op == "empty_plan":
+            break
+        elif cur.children:
+            cur = cur.children[0]
+        else:
+            break
+    spans.reverse()
+    return tuple(spans)
+
+
+def _certify_run_with_egraph(
+    fn_name: str,
+    run: Sequence[_LoopSummary],
+    legal_span: Sequence[Sequence[bool]],
+    span_info: Mapping[Tuple[int, int], Tuple[int, int, List[str], List[ContractedTemp]]],
+    r_max: int,
+) -> FusionRunEGraphCert:
+    """Certify a fusible loop run with Bridge 04 Bramble/TD dispatch + Bridge 08 cyclic Bellman LFP."""
+    m = len(run)
+    inc_graph = _build_fusion_incidence_graph(run)
+    width_thresh = min(max(1, r_max), 4)
+    dispatch_res = dispatch_egraph_extraction(
+        inc_graph,
+        width_threshold=width_thresh,
+        domain_size=2,
+        include_chip_sweep=True,
+    )
+
+    # Build a cyclic Fusion Plan E-Graph where e-class prefix_cls[e] represents all legal
+    # fusion partitions of run[0:e], with exact additive cost = dram_after * (m + 1) + 1.
+    cost_scale = m + 1
+    eg = EGraph()
+    prefix_cls: Dict[int, int] = {0: eg.add_node("empty_plan", (), self_cost=0)}
+    for e in range(1, m + 1):
+        cls_e: Optional[int] = None
+        for s in range(e):
+            if not legal_span[s][e]:
+                continue
+            _, dram_after, _, _ = span_info[(s, e)]
+            node_cost = dram_after * cost_scale + 1
+            if cls_e is None:
+                cls_e = eg.add_node(
+                    "fuse_span",
+                    (prefix_cls[s],),
+                    self_cost=node_cost,
+                    payload=(s, e),
+                )
+            else:
+                cls_e = eg.add_node_to_class(
+                    cls_e,
+                    "fuse_span",
+                    (prefix_cls[s],),
+                    self_cost=node_cost,
+                    payload=(s, e),
+                )
+        if cls_e is None:
+            raise RuntimeError(f"internal error: prefix {e} unreachable in fusion E-graph")
+        prefix_cls[e] = cls_e
+
+    # Add cyclic identity equivalence `fuse_id(plan) <-> plan` and saturate (exercises cycle-safe LFP!)
+    root_cls = prefix_cls[m]
+    eg.add_node_to_class(root_cls, "fuse_id", (root_cls,), self_cost=1)
+    eg.saturate(default_loop_fusion_rules(), max_iters=4)
+
+    lfp_res = extract_acyclic_lfp(eg, root_cls)
+    term_ok = False
+    if lfp_res.term is not None:
+        term_ok, _ = verify_extracted_term(eg, root_cls, lfp_res.term)
+    amort_ok, _ = verify_amortized_sim_cert(lfp_res.amortized_cert)
+    extracted_spans = _extract_spans_from_lfp_term(lfp_res.term)
+
+    return FusionRunEGraphCert(
+        fn_name=fn_name,
+        run_stmt_range=(run[0].stmt_idx, run[-1].stmt_idx + 1),
+        dispatch=dispatch_res,
+        lfp_extraction=lfp_res,
+        extracted_spans=extracted_spans,
+        extracted_term_verified=term_ok,
+        amortized_cert_verified=amort_ok,
+    )
+
+
 def _partition_fusible_run(
     fn_name: str,
     block: Block,
@@ -1115,8 +1261,9 @@ def _partition_fusible_run(
     tc: TypeCheckResult,
     r_max: int,
     rejections: List[FusionRejection],
+    egraph_certs: Optional[List[FusionRunEGraphCert]] = None,
 ) -> List[FusedLoopGroup]:
-    """Partition a contiguous run of loops using E-Graph P0/P1/P2 Pareto DP bounded by `r_max`."""
+    """Partition a contiguous run of loops using E-Graph P0/P1/P2 Pareto DP + Bridge 04/08 certification."""
     m = len(run)
     if m < 2:
         return []
@@ -1169,6 +1316,11 @@ def _partition_fusible_run(
             legal_span[s][e] = True
             span_info[(s, e)] = cost_info
 
+    # Bridge 04 (Bramble/TD dispatch) + Bridge 08 (cyclic Bellman LFP optimal plan extraction)
+    eg_cert = _certify_run_with_egraph(fn_name, run, legal_span, span_info, r_max)
+    if egraph_certs is not None:
+        egraph_certs.append(eg_cert)
+
     # DP with P1 Pareto frontier pruning:
     # frontier[i] = list of (total_dram_after, num_groups, max_streams, partition_list)
     frontier: List[List[Tuple[int, int, int, List[Tuple[int, int]]]]] = [[] for _ in range(m + 1)]
@@ -1206,7 +1358,15 @@ def _partition_fusible_run(
     if not frontier[m]:
         return []
     # Optimal partition: minimum DRAM bytes, then fewest groups (barriers), then fewest streams
-    best_part = frontier[m][0][3]
+    dp_dram, dp_groups, _, best_part = frontier[m][0]
+    expected_lfp_cost = dp_dram * (m + 1) + dp_groups
+    if eg_cert.lfp_extraction.optimal_cost != expected_lfp_cost:
+        raise RuntimeError(
+            f"Bridge 08 LFP/Pareto optimality mismatch in {fn_name}: "
+            f"lfp={eg_cert.lfp_extraction.optimal_cost} != dp={expected_lfp_cost}"
+        )
+    if not eg_cert.extracted_term_verified or not eg_cert.amortized_cert_verified:
+        raise RuntimeError(f"Bridge 08 extraction or amortized certificate failed verification in {fn_name}")
     out_groups: List[FusedLoopGroup] = []
     for s, e in best_part:
         if e - s < 2:
@@ -1261,6 +1421,7 @@ def _analyze_block(
     r_max: int,
     groups: List[FusedLoopGroup],
     rejections: List[FusionRejection],
+    egraph_certs: List[FusionRunEGraphCert],
 ) -> None:
     # Collect contiguous runs of loops/par-reduces in block.stmts
     n = len(block.stmts)
@@ -1269,7 +1430,7 @@ def _analyze_block(
         summ = _summarize_loop(idx, block.stmts[idx], tc)
         if summ is None:
             # Still recurse into nested blocks inside control-flow statements
-            _recurse_stmt(fn_name, block.stmts[idx], tc, r_max, groups, rejections)
+            _recurse_stmt(fn_name, block.stmts[idx], tc, r_max, groups, rejections, egraph_certs)
             idx += 1
             continue
         run: List[_LoopSummary] = [summ]
@@ -1303,17 +1464,23 @@ def _analyze_block(
                 if sub_end - sub_start >= 2:
                     groups.extend(
                         _partition_fusible_run(
-                            fn_name, block, run[sub_start:sub_end], tc, r_max, rejections
+                            fn_name,
+                            block,
+                            run[sub_start:sub_end],
+                            tc,
+                            r_max,
+                            rejections,
+                            egraph_certs,
                         )
                     )
                 sub_start = sub_end
         # Recurse into loop bodies for any inner block fusion opportunities
         for item in run:
-            _analyze_block(fn_name, item.body, tc, r_max, groups, rejections)
+            _analyze_block(fn_name, item.body, tc, r_max, groups, rejections, egraph_certs)
         idx = j
 
     if block.tail_expr is not None:
-        _recurse_expr(fn_name, block.tail_expr, tc, r_max, groups, rejections)
+        _recurse_expr(fn_name, block.tail_expr, tc, r_max, groups, rejections, egraph_certs)
 
 
 def _recurse_stmt(
@@ -1323,17 +1490,18 @@ def _recurse_stmt(
     r_max: int,
     groups: List[FusedLoopGroup],
     rejections: List[FusionRejection],
+    egraph_certs: List[FusionRunEGraphCert],
 ) -> None:
     if isinstance(st, WhileStmt):
-        _analyze_block(fn_name, st.body, tc, r_max, groups, rejections)
+        _analyze_block(fn_name, st.body, tc, r_max, groups, rejections, egraph_certs)
     elif isinstance(st, ExprStmt):
-        _recurse_expr(fn_name, st.expr, tc, r_max, groups, rejections)
+        _recurse_expr(fn_name, st.expr, tc, r_max, groups, rejections, egraph_certs)
     elif isinstance(st, LetStmt) and st.init is not None:
-        _recurse_expr(fn_name, st.init, tc, r_max, groups, rejections)
+        _recurse_expr(fn_name, st.init, tc, r_max, groups, rejections, egraph_certs)
     elif isinstance(st, AssignStmt):
-        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections)
+        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections, egraph_certs)
     elif isinstance(st, ReturnStmt) and st.value is not None:
-        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections)
+        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections, egraph_certs)
 
 
 def _recurse_expr(
@@ -1343,20 +1511,21 @@ def _recurse_expr(
     r_max: int,
     groups: List[FusedLoopGroup],
     rejections: List[FusionRejection],
+    egraph_certs: List[FusionRunEGraphCert],
 ) -> None:
     if isinstance(expr, Block):
-        _analyze_block(fn_name, expr, tc, r_max, groups, rejections)
+        _analyze_block(fn_name, expr, tc, r_max, groups, rejections, egraph_certs)
     elif isinstance(expr, IfExpr):
-        _analyze_block(fn_name, expr.then_block, tc, r_max, groups, rejections)
+        _analyze_block(fn_name, expr.then_block, tc, r_max, groups, rejections, egraph_certs)
         if isinstance(expr.else_branch, Block):
-            _analyze_block(fn_name, expr.else_branch, tc, r_max, groups, rejections)
+            _analyze_block(fn_name, expr.else_branch, tc, r_max, groups, rejections, egraph_certs)
         elif expr.else_branch is not None:
-            _recurse_expr(fn_name, expr.else_branch, tc, r_max, groups, rejections)
+            _recurse_expr(fn_name, expr.else_branch, tc, r_max, groups, rejections, egraph_certs)
     elif isinstance(expr, (RegionExpr, RawBlockExpr, ComptimeBlockExpr)):
-        _analyze_block(fn_name, expr.body, tc, r_max, groups, rejections)
+        _analyze_block(fn_name, expr.body, tc, r_max, groups, rejections, egraph_certs)
     elif isinstance(expr, MatchExpr):
         for arm in expr.arms:
-            _recurse_expr(fn_name, arm.body, tc, r_max, groups, rejections)
+            _recurse_expr(fn_name, arm.body, tc, r_max, groups, rejections, egraph_certs)
 
 
 def analyze_loop_fusion(
@@ -1376,10 +1545,11 @@ def analyze_loop_fusion(
     )
     groups: List[FusedLoopGroup] = []
     rejections: List[FusionRejection] = []
+    egraph_certs: List[FusionRunEGraphCert] = []
 
     for item in prog.items:
         if isinstance(item, FnDef):
-            _analyze_block(item.name, item.body, tc, eff_r_max, groups, rejections)
+            _analyze_block(item.name, item.body, tc, eff_r_max, groups, rejections, egraph_certs)
 
     groups_by_block: Dict[int, Dict[int, FusedLoopGroup]] = {}
     elided_let_ids: Set[int] = set()
@@ -1394,6 +1564,7 @@ def analyze_loop_fusion(
         groups_by_block=groups_by_block,
         elided_let_ids=elided_let_ids,
         r_max=eff_r_max,
+        egraph_certs=tuple(egraph_certs),
     )
 
 
@@ -1403,6 +1574,7 @@ __all__ = [
     "ContractedTemp",
     "FusedLoopGroup",
     "FusionRejection",
+    "FusionRunEGraphCert",
     "LoopFusionReport",
     "analyze_loop_fusion",
 ]
