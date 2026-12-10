@@ -489,7 +489,7 @@ def main() -> int:
     assert fixes == [], f"compiler_zc/zc1.zc has E4002 legacy syntax findings: {fixes}"
 
     p_fmt = subprocess.run(
-        [str(BIN_ZC), "fmt", "--check", str(ZC1_SRC_PATH)],
+        [sys.executable, "-B", str(BIN_ZC), "fmt", "--check", str(ZC1_SRC_PATH)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -501,9 +501,10 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="zc1_selfhost_") as td:
         tmp = Path(td)
+        exe_ext = ".exe" if sys.platform == "win32" else ""
         zc1_c = tmp / "zc1_stage0.c"
-        zc1_o3 = tmp / "zc1_o3"
-        zc1_ub = tmp / "zc1_ub"
+        zc1_o3 = tmp / f"zc1_o3{exe_ext}"
+        zc1_ub = tmp / f"zc1_ub{exe_ext}"
 
         # =====================================================================
         # Step 2: Compile `compiler_zc/zc1.zc` under -O3 -Werror AND UBSan!
@@ -565,8 +566,8 @@ def main() -> int:
             )
             assert rc_ub == 0, "Stage-0 UBSan compile of zc1.zc failed"
 
-        exe_o3 = zc1_o3 if zc1_o3.exists() else tmp / "zc1_o3.exe"
-        exe_ub = zc1_ub if zc1_ub.exists() else exe_o3
+        exe_o3 = zc1_o3 if zc1_o3.exists() else zc1_o3.with_suffix(".exe")
+        exe_ub = zc1_ub if (sys.platform != "win32" and zc1_ub.exists()) else exe_o3
         print("  PASS  Step 2: Stage-0 compiled zc1.zc -> native zc1 (-O3 -Werror + UBSan + 0 malloc + uninit verified)")
 
         # =====================================================================
@@ -617,7 +618,7 @@ def main() -> int:
         assert rc5 == 0 and st5_cold["fns_total"] == 34 and st5_cold["fns_recompiled"] == 34 and st5_cold["fns_cached"] == 0
 
         # Compile EXACT SAME 600-line module with Stage-0 `./bin/zc` to prove identical semantics!
-        stage0_bin = tmp / "prog5_stage0_exe"
+        stage0_bin = tmp / f"prog5_stage0_exe{exe_ext}"
         rc_s0_bin, _, _, _ = compile_source(
             mod_base,
             filename=str(tmp / "prog5_stage0.zc"),
@@ -626,7 +627,8 @@ def main() -> int:
             strict_syntax=True,
         )
         assert rc_s0_bin == 0, "Stage-0 compile of 600-line module failed"
-        p_s0_run = subprocess.run([str(stage0_bin)], capture_output=True, text=True, timeout=30)
+        stage0_exe = stage0_bin if stage0_bin.exists() else stage0_bin.with_suffix(".exe")
+        p_s0_run = subprocess.run([str(stage0_exe)], capture_output=True, text=True, timeout=30)
         assert p_s0_run.returncode == 0 and p_s0_run.stdout == out5_cold, (
             f"Stage-1 output {out5_cold!r} != Stage-0 output {p_s0_run.stdout!r}!"
         )
@@ -648,12 +650,13 @@ def main() -> int:
         )
         assert out5_d2 != out5_cold, "Edited function output must reflect changed computation!"
         # Also verify the 1-fn edit output matches Stage-0!
-        stage0_edit_bin = tmp / "prog5_edit_stage0_exe"
+        stage0_edit_bin = tmp / f"prog5_edit_stage0_exe{exe_ext}"
         rc_s0_eb, _, _, _ = compile_source(
             mod_edit1, filename=str(tmp / "prog5_edit_s0.zc"), out_bin=str(stage0_edit_bin), opt="O3", strict_syntax=True
         )
         assert rc_s0_eb == 0
-        p_s0_erun = subprocess.run([str(stage0_edit_bin)], capture_output=True, text=True, timeout=30)
+        stage0_edit_exe = stage0_edit_bin if stage0_edit_bin.exists() else stage0_edit_bin.with_suffix(".exe")
+        p_s0_erun = subprocess.run([str(stage0_edit_exe)], capture_output=True, text=True, timeout=30)
         assert p_s0_erun.returncode == 0 and p_s0_erun.stdout == out5_d2
 
         # 3.5c: Struct signature change invalidates dependent functions (Telemetry users recompiled, pure mix_hash/mode_factor stay cached!)

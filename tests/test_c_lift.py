@@ -49,9 +49,7 @@ CORPUS_FILES = (
 
 
 def _zc_cmd() -> list[str]:
-    if sys.platform == "win32":
-        return [sys.executable, "-B", str(ZC_BIN)]
-    return [str(ZC_BIN)]
+    return [sys.executable, "-B", str(ZC_BIN)]
 
 
 def _verify_unseen_c(name: str, c_source: str, *, expect_checks=None) -> None:

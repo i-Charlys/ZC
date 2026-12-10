@@ -5028,7 +5028,7 @@ def verify_lifted_equivalence(
 
     repo_root = Path(__file__).resolve().parent.parent
     zc_exe = zc_bin if zc_bin is not None else repo_root.joinpath("bin", "zc")
-    zc_cmd = [sys.executable, "-B", str(zc_exe)] if sys.platform == "win32" else [str(zc_exe)]
+    zc_cmd = [sys.executable, "-B", str(zc_exe)]
     exe_ext = ".exe" if sys.platform == "win32" else ""
 
     c_rc = -1
@@ -5047,8 +5047,15 @@ def verify_lifted_equivalence(
         zc_ub_bin = tdp.joinpath("lifted_zc_ubsan" + exe_ext)
         zc_wrap_bin = tdp.joinpath("lifted_zc_wrap" + exe_ext)
 
+        c_inc_flags: List[str] = []
+        if c_file.parent.is_dir():
+            c_inc_flags.extend(["-I", str(c_file.parent)])
+        sibling_inc = c_file.parent.parent.joinpath("include")
+        if sibling_inc.is_dir():
+            c_inc_flags.extend(["-I", str(sibling_inc)])
+
         comp_c = subprocess.run(
-            [cc_bin, "-std=c11", "-O3", "-Wall", "-Wextra", "-UNDEBUG", str(c_file), "-o", str(c_bin)],
+            [cc_bin, "-std=c11", "-O3", "-Wall", "-Wextra", "-UNDEBUG", *c_inc_flags, str(c_file), "-o", str(c_bin)],
             capture_output=True,
             timeout=120,
         )

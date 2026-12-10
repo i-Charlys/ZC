@@ -36,6 +36,42 @@ if str(REPO_ROOT) not in sys.path:
 
 CSRC_DIR = REPO_ROOT / "csrc"
 ZC_BIN = [sys.executable, "-B", str(REPO_ROOT / "bin" / "zc")]
+IS_WIN = sys.platform == "win32"
+EXE_EXT = ".exe" if IS_WIN else ""
+
+
+def _exe_path(base: Path) -> Path:
+    if IS_WIN and base.suffix.lower() != ".exe":
+        return base.with_name(base.name + ".exe")
+    return base
+
+
+def _resolve_exe(path: Path) -> Path:
+    if path.exists():
+        return path
+    alt = path.with_name(path.name + ".exe")
+    if alt.exists():
+        return alt
+    return path
+
+
+def _find_zc_native_bin() -> Path | None:
+    cands = (
+        [
+            REPO_ROOT / "build" / "zc-native.exe",
+            REPO_ROOT / "build" / "Release" / "zc-native.exe",
+            REPO_ROOT / "build" / "zc-native",
+        ]
+        if IS_WIN
+        else [
+            REPO_ROOT / "build" / "zc-native",
+            REPO_ROOT / "build" / "Release" / "zc-native",
+        ]
+    )
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
 
 
 def _find_tool(name: str, extra: list[Path] | None = None) -> str | None:
@@ -49,7 +85,13 @@ def _find_tool(name: str, extra: list[Path] | None = None) -> str | None:
 
 
 GCC = _find_tool("gcc", [Path("/usr/bin/gcc")])
-RUSTC = _find_tool("rustc", [Path.home() / ".cargo" / "bin" / "rustc"])
+RUSTC = _find_tool(
+    "rustc",
+    [
+        Path.home() / ".cargo" / "bin" / ("rustc.exe" if IS_WIN else "rustc"),
+        Path.home() / ".cargo" / "bin" / "rustc",
+    ],
+)
 STRIP = _find_tool("strip", [Path("/usr/bin/strip")])
 
 if not GCC:
@@ -131,11 +173,12 @@ def _ensure_bench_helper(tmp: Path) -> Path:
 
 def _compile_zc(src: str, tmp: Path, stem: str, extra: list[str] | None = None, with_helper: bool = False) -> tuple[Path, float]:
     zc_file = tmp / f"{stem}.zc"
-    out_bin = tmp / f"{stem}_zc"
+    out_bin = _exe_path(tmp / f"{stem}_zc")
     zc_file.write_text(src, encoding="utf-8")
     inputs = [str(zc_file)]
     if with_helper:
         inputs.append(str(_ensure_bench_helper(tmp)))
+    win_flags = ["--cflag=-Wl,--stack,16777216"] if IS_WIN else []
     cmd = ZC_BIN + inputs + [
         "-o",
         str(out_bin),
@@ -146,43 +189,47 @@ def _compile_zc(src: str, tmp: Path, stem: str, extra: list[str] | None = None, 
         "--strict-syntax",
         "--cc",
         "gcc",
-    ] + (extra or [])
+    ] + win_flags + (extra or [])
     t0 = time.perf_counter()
     p = _run(cmd, cwd=REPO_ROOT)
     dt_ms = (time.perf_counter() - t0) * 1000.0
     assert p.returncode == 0, f"ZC compile failed for {stem}:\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
-    return out_bin, dt_ms
+    return _resolve_exe(out_bin), dt_ms
 
 
 def _compile_c(src: str, tmp: Path, stem: str, extra: list[str] | None = None) -> tuple[Path, float]:
     c_file = tmp / f"{stem}.c"
-    out_bin = tmp / f"{stem}_c"
+    out_bin = _exe_path(tmp / f"{stem}_c")
     c_file.write_text(src, encoding="utf-8")
     cmd = [GCC, "-std=c11", "-O3", "-march=native", "-I", str(CSRC_DIR), str(c_file), "-o", str(out_bin)] + (extra or [])
     t0 = time.perf_counter()
     p = _run(cmd, cwd=REPO_ROOT)
     dt_ms = (time.perf_counter() - t0) * 1000.0
     assert p.returncode == 0, f"C compile failed for {stem}:\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
-    return out_bin, dt_ms
+    return _resolve_exe(out_bin), dt_ms
 
 
 def _compile_rust(src: str, tmp: Path, stem: str, extra: list[str] | None = None) -> tuple[Path, float]:
     rs_file = tmp / f"{stem}.rs"
-    out_bin = tmp / f"{stem}_rs"
+    out_bin = _exe_path(tmp / f"{stem}_rs")
     rs_file.write_text(src, encoding="utf-8")
     cmd = [RUSTC, "--edition=2021", "-C", "opt-level=3", "-C", "target-cpu=native", str(rs_file), "-o", str(out_bin)] + (extra or [])
     t0 = time.perf_counter()
     p = _run(cmd, cwd=REPO_ROOT)
     dt_ms = (time.perf_counter() - t0) * 1000.0
     assert p.returncode == 0, f"Rust compile failed for {stem}:\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
-    return out_bin, dt_ms
+    return _resolve_exe(out_bin), dt_ms
 
 
 def _stripped_size(path: Path, tmp: Path) -> int:
-    copy = tmp / f"{path.name}_stripped"
-    shutil.copy2(path, copy)
-    if STRIP:
-        _run([STRIP, str(copy)])
+    src_bin = _resolve_exe(path)
+    copy = tmp / f"{src_bin.stem}_stripped{src_bin.suffix}"
+    shutil.copy2(src_bin, copy)
+    strip_bin = STRIP or shutil.which("strip")
+    if strip_bin:
+        p = _run([strip_bin, str(copy)])
+        if p.returncode != 0:
+            shutil.copy2(src_bin, copy)
     return copy.stat().st_size
 
 
@@ -191,6 +238,29 @@ def _stripped_size(path: Path, tmp: Path) -> int:
 # ===========================================================================
 
 C_TIMING_HDR = """
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static inline uint64_t now_ns(void) {
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER cnt;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    uint64_t sec = (uint64_t)(cnt.QuadPart / freq.QuadPart);
+    uint64_t rem = (uint64_t)(cnt.QuadPart % freq.QuadPart);
+    return sec * 1000000000ULL + (rem * 1000000000ULL) / (uint64_t)freq.QuadPart;
+}
+#else
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
@@ -203,6 +273,7 @@ static inline uint64_t now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+#endif
 """
 
 ZC_PRINT_EXTERN = """
@@ -223,12 +294,14 @@ def bench_group_a(tmp: Path) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
 
     # Build self-hosted native `zc1` once so we compare BOTH `zclang` (Python) AND `zc1` (native)!
-    zc1_bin = tmp / "zc1_native"
+    zc1_bin = _exe_path(tmp / "zc1_native")
+    win_stack_flags = ["--cflag=-Wl,--stack,16777216"] if IS_WIN else []
     p_zc1 = _run(
-        ZC_BIN + [str(REPO_ROOT / "compiler_zc" / "zc1.zc"), "-o", str(zc1_bin), "--opt", "O3", "--strict-syntax", "--cc", "gcc"],
+        ZC_BIN + [str(REPO_ROOT / "compiler_zc" / "zc1.zc"), "-o", str(zc1_bin), "--opt", "O3", "--strict-syntax", "--cc", "gcc"] + win_stack_flags,
         cwd=REPO_ROOT,
     )
-    has_zc1 = p_zc1.returncode == 0
+    zc1_bin = _resolve_exe(zc1_bin)
+    has_zc1 = p_zc1.returncode == 0 and zc1_bin.exists()
 
     # A1: Minimal program compile time + stripped binary size
     zc_min = "fn main() -> i64 {\n    return 42\n}\n"
@@ -246,7 +319,7 @@ def bench_group_a(tmp: Path) -> list[dict[str, str]]:
     if has_zc1:
         zc_min_src = tmp / "a1_min.zc"
         zc1_c = tmp / "a1_min_zc1.c"
-        zc1_exe = tmp / "a1_min_zc1"
+        zc1_exe = _exe_path(tmp / "a1_min_zc1")
         t0 = time.perf_counter()
         p1 = _run([str(zc1_bin), str(zc_min_src), str(zc1_c)])
         p2 = _run([GCC, "-std=c11", "-O3", "-march=native", str(zc1_c), "-o", str(zc1_exe)])
@@ -312,7 +385,7 @@ def bench_group_a(tmp: Path) -> list[dict[str, str]]:
     if has_zc1:
         t0 = time.perf_counter()
         p1 = _run([str(zc1_bin), str(tmp / "a3_med.zc"), str(tmp / "a3_med_zc1.c")])
-        p2 = _run([GCC, "-std=c11", "-O3", "-march=native", str(tmp / "a3_med_zc1.c"), "-o", str(tmp / "a3_med_zc1")])
+        p2 = _run([GCC, "-std=c11", "-O3", "-march=native", str(tmp / "a3_med_zc1.c"), "-o", str(_exe_path(tmp / "a3_med_zc1"))])
         dt_m = (time.perf_counter() - t0) * 1000.0
         if p1.returncode == 0 and p2.returncode == 0:
             zc1_med_str = f"{dt_m:.1f} ms"
@@ -1238,7 +1311,7 @@ fn main() {
     b_zc, _ = _compile_zc(zc_rec, tmp, "b9_rec", with_helper=True)
     # Also verify TRUE O(1)-stack 1M-deep TCE at -O0 (NOT APA)!
     b_zc_o0_file = tmp / "b9_rec_o0.zc"
-    b_zc_o0_bin = tmp / "b9_rec_o0"
+    b_zc_o0_bin = _exe_path(tmp / "b9_rec_o0")
     b_zc_o0_c = tmp / "b9_rec_o0.c"
     b_zc_o0_file.write_text(zc_rec, encoding="utf-8")
     p_o0_cc = _run(
@@ -1248,7 +1321,7 @@ fn main() {
     )
     assert p_o0_cc.returncode == 0, f"B9 -O0 compile failed:\n{p_o0_cc.stderr}"
     assert "zc_tce_loop" in b_zc_o0_c.read_text(encoding="utf-8"), "B9 mix_tail must use real TCE loop, not APA!"
-    p_o0_run = _run([str(b_zc_o0_bin)])
+    p_o0_run = _run([str(_resolve_exe(b_zc_o0_bin))])
     assert p_o0_run.returncode == 0, f"B9 -O0 1M-deep TCE failed:\n{p_o0_run.stderr}"
 
     b_c, _ = _compile_c(c_rec, tmp, "b9_rec")
@@ -2098,19 +2171,37 @@ int main(void) {{
 """
     c_pipe_bench = f"""
 {C_TIMING_HDR}
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#else
 #include <unistd.h>
+#endif
 int main(void) {{
     int fds[2];
+#ifdef _WIN32
+    if (_pipe(fds, 65536, _O_BINARY) != 0) return 1;
+#else
     if (pipe(fds) != 0) return 1;
+#endif
     uint64_t t0 = now_ns();
     int64_t x = 0;
     for (int i = 0; i < 100000; ++i) {{
         int64_t v = x + 1;
+#ifdef _WIN32
+        if (_write(fds[1], &v, 8) != 8) return 2;
+        if (_read(fds[0], &x, 8) != 8) return 3;
+#else
         if (write(fds[1], &v, 8) != 8) return 2;
         if (read(fds[0], &x, 8) != 8) return 3;
+#endif
     }}
     uint64_t t1 = now_ns();
+#ifdef _WIN32
+    _close(fds[0]); _close(fds[1]);
+#else
     close(fds[0]); close(fds[1]);
+#endif
     printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)((t1 - t0) * 10ULL), (long long)x);
     return 0;
 }}
@@ -2147,7 +2238,8 @@ int main(void) {{
     return 0;
 }}
 """
-    b_ffi, _ = _compile_c(c_ffi_bench, tmp, "c7_ffi", [str(rs_lib_obj), "-lpthread", "-ldl", "-lm"])
+    ffi_libs = ["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-lm"] if IS_WIN else ["-lpthread", "-ldl", "-lm"]
+    b_ffi, _ = _compile_c(c_ffi_bench, tmp, "c7_ffi", [str(rs_lib_obj)] + ffi_libs)
     b_pipe, _ = _compile_c(c_pipe_bench, tmp, "c7_pipe")
     b_shm, _ = _compile_c(zc_shm_bench, tmp, "c7_shm", ["-pthread"])
     t_ffi, _ = _median_bench_exe(b_ffi)

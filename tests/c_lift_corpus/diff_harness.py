@@ -213,9 +213,7 @@ def _run_cmd(
 
 
 def _zc_cmd_prefix(zc_bin: Path) -> List[str]:
-    if sys.platform == "win32":
-        return [sys.executable, "-B", str(zc_bin)]
-    return [str(zc_bin)]
+    return [sys.executable, "-B", str(zc_bin)]
 
 
 def _compile_c_o3(cc: str, c_path: Path, out_bin: Path, pedantic: bool = True) -> RunOutcome:
@@ -291,12 +289,12 @@ def _bench_single_bin(bin_path: Path, runs: int = 5) -> Tuple[int, Tuple[int, ..
 
 def _bench_interleaved(
     c_bin: Path,
-    zc_bin: Path,
+    zc_out_bin: Path,
     runs: int = 5,
 ) -> Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]:
     # Warm up both binaries once before timed runs
     wc = _run_cmd([str(c_bin)])
-    wz = _run_cmd([str(zc_bin)])
+    wz = _run_cmd([str(zc_out_bin)])
     if wc.returncode != 0 or wz.returncode != 0:
         raise RuntimeError(f"Warmup failed: c_rc={wc.returncode}, zc_rc={wz.returncode}")
 
@@ -309,7 +307,7 @@ def _bench_interleaved(
             rc = _run_cmd([str(c_bin)])
             t1 = time.perf_counter_ns()
             t2 = time.perf_counter_ns()
-            rz = _run_cmd([str(zc_bin)])
+            rz = _run_cmd([str(zc_out_bin)])
             t3 = time.perf_counter_ns()
             if rc.returncode != 0 or rz.returncode != 0:
                 raise RuntimeError(f"Timed run failed: c_rc={rc.returncode}, zc_rc={rz.returncode}")
@@ -317,7 +315,7 @@ def _bench_interleaved(
             zc_samples.append(t3 - t2)
         else:
             t0 = time.perf_counter_ns()
-            rz = _run_cmd([str(zc_bin)])
+            rz = _run_cmd([str(zc_out_bin)])
             t1 = time.perf_counter_ns()
             t2 = time.perf_counter_ns()
             rc = _run_cmd([str(c_bin)])
@@ -788,8 +786,9 @@ def _run_differential(args: argparse.Namespace) -> int:
             for fname in CORPUS_FILES:
                 c_p = CORPUS_DIR / fname
                 zc_p = out_dir / (c_p.stem + ".zc")
+                zc_cmd_str = " ".join(shlex.quote(tok) for tok in _zc_cmd_prefix(zc_bin))
                 cmd_str = args.lift_cmd.format(
-                    zc=shlex.quote(str(zc_bin)),
+                    zc=zc_cmd_str,
                     src=shlex.quote(str(c_p)),
                     dst=shlex.quote(str(zc_p)),
                 )

@@ -134,15 +134,29 @@ def default_c11_typedefs() -> Dict[str, CType]:
         "uintmax_t": CType.prim("u64", c_name="uintmax_t"),
         "intptr_t": CType.prim("isize", c_name="intptr_t"),
         "uintptr_t": CType.prim("usize", c_name="uintptr_t"),
-        # <stddef.h> / <sys/types.h>
+        # <stddef.h> / <sys/types.h> / <wchar.h>
         "size_t": CType.prim("usize", c_name="size_t"),
         "ssize_t": CType.prim("isize", c_name="ssize_t"),
         "ptrdiff_t": CType.prim("isize", c_name="ptrdiff_t"),
         "wchar_t": CType.prim("i32", c_name="wchar_t"),
+        "wint_t": CType.prim("u32", c_name="wint_t"),
         "off_t": CType.prim("i64", c_name="off_t"),
         "max_align_t": CType.prim("i64", c_name="max_align_t"),
-        # <stdbool.h>
+        # <stdbool.h> / C11
         "bool": CType.prim("bool", c_name="bool"),
+        "_Bool": CType.prim("bool", c_name="_Bool"),
+        # GNU / MinGW / MSVC compiler built-ins & CRT typedefs
+        "__builtin_va_list": CType.prim("i8", ptr_depth=1, c_name="__builtin_va_list"),
+        "__gnuc_va_list": CType.prim("i8", ptr_depth=1, c_name="__gnuc_va_list"),
+        "va_list": CType.prim("i8", ptr_depth=1, c_name="va_list"),
+        "__int8": CType.prim("i8", c_name="__int8"),
+        "__int16": CType.prim("i16", c_name="__int16"),
+        "__int32": CType.prim("i32", c_name="__int32"),
+        "__int64": CType.prim("i64", c_name="__int64"),
+        "errno_t": CType.prim("i32", c_name="errno_t"),
+        "rsize_t": CType.prim("usize", c_name="rsize_t"),
+        "__time32_t": CType.prim("i32", c_name="__time32_t"),
+        "__time64_t": CType.prim("i64", c_name="__time64_t"),
         # <stdatomic.h>
         "atomic_bool": CType.prim("bool", c_name="atomic_bool"),
         "atomic_char": CType.prim("i8", c_name="atomic_char"),
@@ -436,13 +450,14 @@ _C_KEYWORDS: Set[str] = {
     "_Noreturn",
     "_Static_assert",
     "_Thread_local",
-    # GNU aliases
+    # GNU / MinGW / MSVC extensions & calling conventions
     "__const",
     "__const__",
     "__restrict",
     "__restrict__",
     "__inline",
     "__inline__",
+    "__forceinline",
     "__volatile",
     "__volatile__",
     "__signed",
@@ -450,6 +465,22 @@ _C_KEYWORDS: Set[str] = {
     "__extension__",
     "__attribute__",
     "__attribute",
+    "__declspec",
+    "__declspec__",
+    "__cdecl",
+    "__cdecl__",
+    "__stdcall",
+    "__stdcall__",
+    "__fastcall",
+    "__fastcall__",
+    "__thiscall",
+    "__vectorcall",
+    "__clrcall",
+    "__unaligned",
+    "__int8",
+    "__int16",
+    "__int32",
+    "__int64",
     "__asm__",
     "__asm",
     "asm",
@@ -1096,7 +1127,16 @@ def _strip_preprocessor_standalone(source: str) -> str:
     return "\n".join(out_lines)
 
 
-_LINEMARKER_RE = re.compile(r'^#\s+(\d+)\s+"([^"]*)"(.*)$')
+_LINEMARKER_RE = re.compile(r'^#\s+(?:line\s+)?(\d+)\s+"((?:[^"\\]|\\.)*)"(.*)$')
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_MINGW_SYS_PATH_RE = re.compile(
+    r"(?:^|/)(?:msys(?:64|32)/)?(?:mingw64|mingw32|ucrt64|clang64|clangarm64|mingw|cygwin64|cygwin)/"
+    r"(?:include|lib|x86_64-w64-mingw32|i686-w64-mingw32|aarch64-w64-mingw32)/"
+)
+_MSYS_USR_SYS_RE = re.compile(r"(?:^|/)msys(?:64|32)/usr/(?:include|lib)/")
+_TOOLCHAIN_SYS_RE = re.compile(
+    r"/(?:lib/gcc|lib/clang|x86_64-w64-mingw32|i686-w64-mingw32|aarch64-w64-mingw32)/"
+)
 
 
 _SYS_TYPEDEF_RE = re.compile(r"\btypedef\b[^;{}]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*;")
@@ -1122,12 +1162,75 @@ def _is_pseudo_linemarker_path(hdr_path: str) -> bool:
     return hdr_path == "" or (hdr_path.startswith("<") and hdr_path.endswith(">"))
 
 
+def _normalize_linemarker_path(raw_path: str) -> str:
+    """Unescape GCC/MinGW C-escaped linemarker paths and normalize separators to `/`."""
+    unescaped = raw_path.replace("\\\\", "\\").replace('\\"', '"')
+    return unescaped.replace("\\", "/")
+
+
+def _is_system_header_path(norm_path: str) -> bool:
+    """Return True if a normalized linemarker path belongs to POSIX, macOS, MSYS2/MinGW, or MSVC system headers."""
+    p = norm_path.lower()
+    if p.startswith(("/usr/include/", "/usr/lib/", "/library/developer/", "/applications/xcode.app/")):
+        return True
+    no_drive = p[2:] if (len(p) >= 3 and p[1] == ":" and p[0].isalpha() and p[2] == "/") else p
+    if _MINGW_SYS_PATH_RE.search(no_drive):
+        return True
+    if _MSYS_USR_SYS_RE.search(no_drive):
+        return True
+    if _TOOLCHAIN_SYS_RE.search(no_drive):
+        return True
+    if "/windows kits/" in no_drive or "/microsoft visual studio/" in no_drive:
+        return True
+    return False
+
+
+def _norm_fs_path(raw_path: str) -> str:
+    """Normalize a filesystem path (including Windows drive letters & backslashes) for equality checks."""
+    norm = _normalize_linemarker_path(raw_path)
+    if _WIN_DRIVE_RE.match(norm) and os.name != "nt":
+        return norm.lower()
+    try:
+        resolved = os.path.realpath(norm)
+    except OSError:
+        resolved = os.path.abspath(norm)
+    return os.path.normcase(resolved).replace("\\", "/")
+
+
+def _resolve_include_dirs(filename: str, include_dirs: Sequence[str]) -> List[str]:
+    """Build deduplicated `-I` include dirs, auto-adding source parent and sibling `../include` when present."""
+    out: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(d: str) -> None:
+        if d and d not in seen:
+            seen.add(d)
+            out.append(d)
+
+    for inc in include_dirs:
+        _add(str(inc))
+
+    if filename and filename != "<input>" and not _is_pseudo_linemarker_path(filename):
+        try:
+            src_path = Path(filename).resolve()
+        except OSError:
+            src_path = Path(filename)
+        parent = src_path.parent
+        if parent.is_dir():
+            _add(str(parent))
+        sibling_inc = parent.parent.joinpath("include")
+        if sibling_inc.is_dir():
+            _add(str(sibling_inc))
+    return out
+
+
 def _filter_gcc_e_output_with_sys_typedefs(
     pp_text: str,
     target_path: Optional[str] = None,
 ) -> Tuple[str, Set[str]]:
-    """Filter `gcc -E` output using GCC linemarker include-stack flags (`1`=enter, `2`=return, `3`=system).
+    """Filter `gcc -E` output using GCC/MinGW linemarker include-stack flags (`1`=enter, `2`=return, `3`=system).
 
+    Handles POSIX, macOS, and Windows/MSYS2/MinGW drive-letter & backslash paths cleanly.
     Skips declarations originating from system `#include <...>` headers while preserving
     all macro expansions (such as `NULL`, `SIZE_MAX`, `true`, `false`) emitted inside user code,
     and harvests simple system typedef names so user code referencing platform typedefs parses cleanly.
@@ -1136,32 +1239,31 @@ def _filter_gcc_e_output_with_sys_typedefs(
     sys_lines: List[str] = []
     include_stack: List[bool] = []
     in_builtin = False
-    target_norm: Optional[str] = None
-    if target_path:
-        try:
-            target_norm = os.path.normcase(os.path.realpath(target_path))
-        except OSError:
-            target_norm = os.path.normcase(os.path.abspath(target_path))
+    in_current_sys_marker = False
+    target_norm: Optional[str] = _norm_fs_path(target_path) if target_path else None
 
     for line in pp_text.replace("\r\n", "\n").split("\n"):
         m = _LINEMARKER_RE.match(line)
         if m:
-            hdr_path = m.group(2)
+            raw_hdr_path = m.group(2)
+            norm_hdr_path = _normalize_linemarker_path(raw_hdr_path)
             flags = m.group(3).split()
-            is_pseudo = _is_pseudo_linemarker_path(hdr_path)
+            is_pseudo = _is_pseudo_linemarker_path(norm_hdr_path)
+            is_sys_path = (not is_pseudo) and _is_system_header_path(norm_hdr_path)
             # Always process include push/pop flags first — even on `<command-line> 2`
             # returning from implicit `-include /usr/include/stdc-predef.h`!
             if "1" in flags:
-                is_sys = (
-                    "3" in flags
-                    or is_pseudo
-                    or hdr_path.startswith("/usr/include/")
-                    or hdr_path.startswith("/usr/lib/")
-                )
+                is_sys = "3" in flags or is_pseudo or is_sys_path
                 include_stack.append(is_sys)
+                in_current_sys_marker = is_sys
             elif "2" in flags:
                 if include_stack:
                     include_stack.pop()
+                in_current_sys_marker = is_sys_path
+            else:
+                # Note: GCC emits `# N "user.c" 3 4` (without flag `1`) for system-header
+                # macro expansions like `NULL` / `SIZE_MAX` inside user code — preserve those!
+                in_current_sys_marker = is_sys_path
 
             if is_pseudo:
                 in_builtin = True
@@ -1172,19 +1274,18 @@ def _filter_gcc_e_output_with_sys_typedefs(
                     and "1" not in flags
                     and "2" not in flags
                     and "3" not in flags
+                    and not is_sys_path
                 ):
-                    try:
-                        cur_norm = os.path.normcase(os.path.realpath(hdr_path))
-                    except OSError:
-                        cur_norm = os.path.normcase(os.path.abspath(hdr_path))
+                    cur_norm = _norm_fs_path(norm_hdr_path)
                     if cur_norm == target_norm:
                         include_stack.clear()
+                        in_current_sys_marker = False
             out_lines.append("")
             continue
         if line.lstrip().startswith("#"):
             out_lines.append("")
             continue
-        in_system_header = in_builtin or any(include_stack)
+        in_system_header = in_builtin or in_current_sys_marker or any(include_stack)
         if not in_system_header:
             out_lines.append(line)
         else:
@@ -1221,15 +1322,17 @@ def _preprocess_c_source_internal(
             "preprocess=True requested but no C compiler (`gcc`/`clang`/`cc`) was found on PATH",
             filename=filename,
         )
+    resolved_incs = _resolve_include_dirs(filename, include_dirs)
     with tempfile.TemporaryDirectory(prefix="zc_lift_pp_") as tmpdir:
-        base_name = os.path.basename(filename) if filename and filename != "<input>" else "unit.c"
+        norm_name = filename.replace("\\", "/") if filename else ""
+        base_name = os.path.basename(norm_name) if norm_name and norm_name != "<input>" else "unit.c"
         if not base_name.endswith((".c", ".h")):
             base_name = base_name + ".c"
         tmp_path = os.path.join(tmpdir, base_name)
         with open(tmp_path, "w", encoding="utf-8") as fh:
             fh.write(source)
         cmd: List[str] = [cc, "-E", "-std=c11"]
-        for inc in include_dirs:
+        for inc in resolved_incs:
             cmd.extend(["-I", str(inc)])
         for d in defines:
             cmd.append(f"-D{d}")
@@ -1341,7 +1444,7 @@ def _apply_declarator_mods(
 
 
 _STORAGE_KWS = {"typedef", "extern", "static", "register", "auto", "_Thread_local"}
-_FUNC_SPEC_KWS = {"inline", "__inline", "__inline__", "_Noreturn"}
+_FUNC_SPEC_KWS = {"inline", "__inline", "__inline__", "__forceinline", "_Noreturn"}
 _QUAL_KWS = {
     "const",
     "__const",
@@ -1367,6 +1470,10 @@ _TYPE_SPEC_KWS = {
     "__signed__",
     "unsigned",
     "_Bool",
+    "__int8",
+    "__int16",
+    "__int32",
+    "__int64",
     "struct",
     "union",
     "enum",
@@ -1486,16 +1593,35 @@ class _CParser:
     def is_typedef_name(self, name: str) -> bool:
         return self.lookup_typedef(name) is not None
 
-    # --- GNU Extensions & Skip Helpers --------------------------------------
+    # --- GNU / MinGW / MSVC Extensions & Skip Helpers -----------------------
 
     def _skip_gnu_junk(self) -> None:
-        """Skip GNU `__extension__`, `__attribute__((...))`, `_Alignas(...)`, `__asm__ [volatile](...)`."""
+        """Skip GNU/MinGW/MSVC decorators: `__extension__`, `__attribute__((...))`, `__declspec(...)`,
+        calling conventions (`__cdecl`, `__stdcall`, `__fastcall`, etc.), `_Alignas(...)`, and `__asm__(...)`."""
         while True:
             tok = self.cur
-            if tok.kind == "KW" and tok.value == "__extension__":
+            if tok.kind == "KW" and tok.value in (
+                "__extension__",
+                "__cdecl",
+                "__cdecl__",
+                "__stdcall",
+                "__stdcall__",
+                "__fastcall",
+                "__fastcall__",
+                "__thiscall",
+                "__vectorcall",
+                "__clrcall",
+                "__unaligned",
+            ):
                 self.advance()
                 continue
-            if tok.kind == "KW" and tok.value in ("__attribute__", "__attribute", "_Alignas"):
+            if tok.kind == "KW" and tok.value in (
+                "__attribute__",
+                "__attribute",
+                "_Alignas",
+                "__declspec",
+                "__declspec__",
+            ):
                 self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
                     self._skip_balanced_parens()
@@ -1667,6 +1793,7 @@ class _CParser:
                 init_expr: Optional[CExpr] = None
                 if self.match("OP", "="):
                     init_expr = self._parse_initializer()
+                    self._skip_gnu_junk()
                 self.globals.append(
                     CGlobalVar(
                         name=name,
@@ -1832,7 +1959,7 @@ class _CParser:
                     self.advance()
                     continue
                 if w in _FUNC_SPEC_KWS:
-                    if w in ("inline", "__inline", "__inline__"):
+                    if w in ("inline", "__inline", "__inline__", "__forceinline"):
                         is_inline = True
                     self.advance()
                     continue
@@ -1933,6 +2060,14 @@ class _CParser:
             return CType.prim("void", c_name=raw_name)
         if has_bool:
             return CType.prim("bool", c_name=raw_name)
+        if "__int8" in words:
+            return CType.prim("u8" if has_unsigned else "i8", c_name=raw_name)
+        if "__int16" in words:
+            return CType.prim("u16" if has_unsigned else "i16", c_name=raw_name)
+        if "__int32" in words:
+            return CType.prim("u32" if has_unsigned else "i32", c_name=raw_name)
+        if "__int64" in words:
+            return CType.prim("u64" if has_unsigned else "i64", c_name=raw_name)
         if has_float:
             return CType.prim("f32", c_name=raw_name)
         if has_double:
@@ -1977,6 +2112,7 @@ class _CParser:
                     continue
                 field_list.extend(self._parse_struct_field_decl())
             self.expect("OP", "}")
+            self._skip_gnu_junk()
             fields = tuple(field_list)
 
             if tag is not None:
@@ -2084,6 +2220,7 @@ class _CParser:
             next_val: Optional[int] = 0
             while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
                 it_tok = self.expect("IDENT")
+                self._skip_gnu_junk()
                 val_expr: Optional[CExpr] = None
                 resolved_val: Optional[int] = next_val
                 if self.match("OP", "="):
@@ -2103,9 +2240,11 @@ class _CParser:
                         span=self._span(it_tok),
                     )
                 )
+                self._skip_gnu_junk()
                 if not self.match("OP", ","):
                     break
             self.expect("OP", "}")
+            self._skip_gnu_junk()
             items = tuple(item_list)
             if tag is not None or (is_top_level and not is_typedef_ctx):
                 self.enums.append(
@@ -2129,7 +2268,8 @@ class _CParser:
         return (name, final_type, fn_params, is_variadic)
 
     def _parse_declarator_mods(self, *, allow_abstract: bool) -> Tuple[str, List[_DeclMod]]:
-        # 1. Leading pointer qualifiers: `* [const|volatile|restrict]*`
+        # 1. Leading pointer qualifiers: `[__cdecl|__attribute__]* * [const|volatile|restrict]*`
+        self._skip_gnu_junk()
         ptr_mods: List[_DeclMod] = []
         while self.match("OP", "*"):
             p_const = False
@@ -2204,8 +2344,12 @@ class _CParser:
         return (inner_name, combined)
 
     def _is_grouped_declarator_paren(self, *, allow_abstract: bool) -> bool:
-        """Check whether `(` opens a grouped declarator like `(*fp)` rather than a parameter list."""
-        nxt = self.peek(1)
+        """Check whether `(` opens a grouped declarator like `(*fp)` or `(__cdecl *fp)` rather than a parameter list."""
+        saved = self.pos
+        self.advance()  # '('
+        self._skip_gnu_junk()
+        nxt = self.cur
+        self.pos = saved
         if nxt.kind == "OP" and nxt.value in ("*", "(", "["):
             return True
         if nxt.kind == "OP" and nxt.value == ")":
@@ -2354,6 +2498,7 @@ class _CParser:
                 init_expr: Optional[CExpr] = None
                 if self.match("OP", "="):
                     init_expr = self._parse_initializer()
+                    self._skip_gnu_junk()
                 self.register_local_var(name)
                 decls.append(
                     CVarDecl(
@@ -2558,6 +2703,7 @@ class _CParser:
     # --- Initializers -------------------------------------------------------
 
     def _parse_initializer(self, *, target_type: Optional[CType] = None) -> CExpr:
+        self._skip_gnu_junk()
         if self.cur.kind == "OP" and self.cur.value == "{":
             return self._parse_init_list(target_type=target_type)
         return self._parse_assignment_expr()
@@ -3028,12 +3174,13 @@ def parse_c_with_clang_ast(
             "`clang` not found on PATH for `-Xclang -ast-dump=json`", filename=filename
         )
     includes, macro_consts = harvest_macro_constants(source, filename=filename)
+    resolved_incs = _resolve_include_dirs(filename, include_dirs)
     with tempfile.TemporaryDirectory(prefix="zc_lift_clang_") as tmpdir:
         tmp_path = os.path.join(tmpdir, "unit.c")
         with open(tmp_path, "w", encoding="utf-8") as fh:
             fh.write(source)
         cmd: List[str] = [clang, "-Xclang", "-ast-dump=json", "-fsyntax-only", "-std=c11"]
-        for inc in include_dirs:
+        for inc in resolved_incs:
             cmd.extend(["-I", str(inc)])
         for d in defines:
             cmd.append(f"-D{d}")
@@ -3127,10 +3274,7 @@ def parse_c_file(
     """Read and parse a C11 `.c` or `.h` file into a frozen, typed `CLiftUnit`."""
     p = Path(path)
     src = p.read_text(encoding="utf-8")
-    inc_dirs = list(include_dirs)
-    parent = str(p.resolve().parent)
-    if parent not in inc_dirs:
-        inc_dirs.insert(0, parent)
+    inc_dirs = _resolve_include_dirs(str(p), include_dirs)
     return parse_c_source(
         src,
         filename=str(p),
