@@ -286,6 +286,34 @@ static void test_delsarte_gegenbauer_certificates(void) {
                ZC_WD_ERR_CERT_POLY_POS);
     }
 
+    /* 4f. Adversarial regressions (verifier-w11 #322):
+     *     (1) dim = UINT32_MAX must not wrap 32-bit recurrence coeffs; P_k(1) == 1.
+     *     (2) zc_wd_rat_div / zc_wd_rat_sub must reject zero-denominator / NULL args.
+     *     (3) zc_delsarte_verify_cert must fail closed when grid_len == 0 or grid_t == NULL. */
+    {
+        ZcWdRat pk[5];
+        ZcWdRat one = zc_wd_rat_from_i64(1);
+        assert(zc_delsarte_zonal_eval_all(UINT32_MAX, 4u, one, pk) == ZC_WD_OK);
+        for (uint32_t k = 0u; k <= 4u; ++k) {
+            assert(pk[k].num == 1 && pk[k].den == 1ULL);
+        }
+
+        ZcWdRat bad_zero_den = { 1, 0ULL };
+        ZcWdRat out_r = zc_wd_rat_zero();
+        assert(zc_wd_rat_div(one, bad_zero_den, &out_r) == ZC_WD_ERR_INVALID_ARG);
+        assert(zc_wd_rat_div(bad_zero_den, one, &out_r) == ZC_WD_ERR_INVALID_ARG);
+        assert(zc_wd_rat_div(one, one, NULL) == ZC_WD_ERR_INVALID_ARG);
+        assert(zc_wd_rat_sub(one, bad_zero_den, &out_r) == ZC_WD_ERR_INVALID_ARG);
+
+        ZcWdRat c1[1] = { zc_wd_rat_from_i64(1) };
+        ZcWdRat t0 = zc_wd_rat_zero();
+        assert(zc_delsarte_verify_cert(8u, c1, 1u, &t0, 0u, &out_r) == ZC_WD_ERR_INVALID_ARG);
+        assert(zc_delsarte_verify_cert(8u, c1, 1u, NULL, 0u, &out_r) == ZC_WD_ERR_INVALID_ARG);
+        assert(zc_delsarte_verify_cert(8u, c1, 1u, NULL, 1u, &out_r) == ZC_WD_ERR_INVALID_ARG);
+        ZcWdRat c_bad[1] = { { 1, 0ULL } };
+        assert(zc_delsarte_verify_cert(8u, c_bad, 1u, &t0, 1u, &out_r) == ZC_WD_ERR_INVALID_ARG);
+    }
+
     printf("[PASS] TEST 4: Exact Delsarte certificates (d=2 <= 6, E8 <= 240, Leech <= 196560) + guardrails\n");
 }
 

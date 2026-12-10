@@ -446,6 +446,9 @@ static inline int zc_wd_rat_add(ZcWdRat a, ZcWdRat b, ZcWdRat *out) {
 }
 
 static inline int zc_wd_rat_sub(ZcWdRat a, ZcWdRat b, ZcWdRat *out) {
+    if (out == NULL || a.den == 0ULL || b.den == 0ULL) {
+        return ZC_WD_ERR_INVALID_ARG;
+    }
     if (b.num == INT64_MIN) {
         return ZC_WD_ERR_OVERFLOW;
     }
@@ -499,6 +502,9 @@ static inline int zc_wd_rat_mul(ZcWdRat a, ZcWdRat b, ZcWdRat *out) {
 }
 
 static inline int zc_wd_rat_div(ZcWdRat a, ZcWdRat b, ZcWdRat *out) {
+    if (out == NULL || a.den == 0ULL || b.den == 0ULL) {
+        return ZC_WD_ERR_INVALID_ARG;
+    }
     if (b.num == 0) {
         return ZC_WD_ERR_DIV_BY_ZERO;
     }
@@ -884,9 +890,11 @@ static inline int zc_delsarte_zonal_eval_all(uint32_t dim,
     }
     out_pk[1] = t;
     for (uint32_t k = 2u; k <= deg; ++k) {
-        int64_t c1_num = (int64_t)(2u * k + dim - 4u);
-        int64_t c2_num = (int64_t)(k - 1u);
-        uint64_t denom = (uint64_t)(k + dim - 3u);
+        uint64_t ku = (uint64_t)k;
+        uint64_t du = (uint64_t)dim;
+        int64_t c1_num = (int64_t)(2ULL * ku + du - 4ULL);
+        int64_t c2_num = (int64_t)(ku - 1ULL);
+        uint64_t denom = ku + du - 3ULL;
         ZcWdRat c1;
         ZcWdRat c2;
         ZcWdRat term1;
@@ -967,7 +975,10 @@ static inline int zc_delsarte_verify_cert(uint32_t dim,
                                           size_t grid_len,
                                           ZcWdRat *out_bound) {
     if (coeffs == NULL || out_bound == NULL || num_coeffs == 0u ||
-        num_coeffs - 1u > ZC_DELSARTE_MAX_DEG || (grid_len > 0u && grid_t == NULL)) {
+        num_coeffs - 1u > ZC_DELSARTE_MAX_DEG || grid_len == 0u || grid_t == NULL) {
+        return ZC_WD_ERR_INVALID_ARG;
+    }
+    if (coeffs[0].den == 0ULL) {
         return ZC_WD_ERR_INVALID_ARG;
     }
     if (coeffs[0].num <= 0) {
@@ -975,6 +986,9 @@ static inline int zc_delsarte_verify_cert(uint32_t dim,
     }
     ZcWdRat sum_c = coeffs[0];
     for (uint32_t k = 1u; k < num_coeffs; ++k) {
+        if (coeffs[k].den == 0ULL) {
+            return ZC_WD_ERR_INVALID_ARG;
+        }
         if (coeffs[k].num < 0) {
             return ZC_WD_ERR_CERT_COEFF_NONPOS;
         }
