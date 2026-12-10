@@ -5,7 +5,7 @@ Pure Lean 4.36.0 Core formalization (0 imports, zero Mathlib, `-DwarningAsError=
 zero `sorry`/`sorryAx`, zero `native_decide`, 100% `#print axioms` audit on every theorem
 strictly within `{propext, Classical.choice, Quot.sound}`).
 
-Informed by proof architectures indexed in `/home/kylian/workspace/zcmath/math_rag/math_rag.db`:
+Informed by proof architectures indexed in `math_rag.db` (Lean 4 verification corpora):
 - `safejit` (`Arith`, `ArrElem`, `IntOps`): bit-exact 64-bit modular arithmetic and array
   index bounds preservation.
 - `compcert4lean` (`SelectDivproof`, `ConstpropOpproof`): semantic preservation of

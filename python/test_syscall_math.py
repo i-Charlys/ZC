@@ -31,7 +31,7 @@ TEST_C_FILE = REPO_ROOT / "csrc" / "test_syscall_math.c"
 SELF_PY_FILE = Path(__file__).resolve()
 
 LEAN_BIN_CANDIDATES = [
-    Path("/home/kylian/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"),
+    Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
     Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / "lean",
 ]
 
