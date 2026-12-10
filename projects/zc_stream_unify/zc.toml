@@ -1,0 +1,9 @@
+[package]
+name = "zc_stream_unify"
+version = "0.1.0"
+kind = "bin"
+entry = "src/main.zc"
+
+[build]
+opt = "O3"
+simd = "auto"

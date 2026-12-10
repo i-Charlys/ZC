@@ -1,0 +1,260 @@
+// projects/zc_stream_unify/src/bucket_dedup.zc
+// Fixed-Capacity Zero-Malloc 128-Bucket Hash Partitioner & 128-Bit Double-Hash Deduplicator.
+//
+// Canonical ZC syntax (zero `mut`, zero malloc, zero floats).
+
+pub const NUM_BUCKETS: i64 := 128
+pub const BUCKET_SLOTS: i64 := 1024
+pub const DEDUP_CAP: i64 := 131072
+
+pub const FNV_OFFSET_64: u64 := 14695981039346656037u64
+pub const FNV_PRIME_64: u64 := 1099511628211u64
+
+pub struct Hash128 {
+    pub h1: u64
+    pub h2: u64
+}
+
+pub struct DedupStats {
+    pub bytes_processed: u64
+    pub records_read: u64
+    pub stubs_input: u64
+    pub stubs_demoted: u64
+    pub dropped_filtered: u64
+    pub dropped_empty: u64
+    pub candidates: u64
+    pub pass1_tier1: u64
+    pub pass1_tier2: u64
+    pub unique_sigs: u64
+    pub unique_tier1: u64
+    pub unique_tier2: u64
+    pub deduped_exact: u64
+    pub deduped_cross_repo: u64
+    pub overflows: u64
+    pub oversize_lines: u64
+    pub unique_checksum: u64
+    pub bucket_total: u64[128]
+    pub bucket_unique: u64[128]
+    pub bucket_dups: u64[128]
+}
+
+pub fn dedup_stats_init(st: &DedupStats) {
+    st.bytes_processed = 0u64
+    st.records_read = 0u64
+    st.stubs_input = 0u64
+    st.stubs_demoted = 0u64
+    st.dropped_filtered = 0u64
+    st.dropped_empty = 0u64
+    st.candidates = 0u64
+    st.pass1_tier1 = 0u64
+    st.pass1_tier2 = 0u64
+    st.unique_sigs = 0u64
+    st.unique_tier1 = 0u64
+    st.unique_tier2 = 0u64
+    st.deduped_exact = 0u64
+    st.deduped_cross_repo = 0u64
+    st.overflows = 0u64
+    st.oversize_lines = 0u64
+    st.unique_checksum = 0u64
+    for b in 0..NUM_BUCKETS {
+        st.bucket_total[b] = 0u64
+        st.bucket_unique[b] = 0u64
+        st.bucket_dups[b] = 0u64
+    }
+}
+
+pub fn splitmix64(x: u64) -> u64 {
+    z := x +% 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30u64)) *% 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) *% 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64u64 - r))
+}
+
+// Compute an exact 128-bit double hash:
+//   h1 = SplitMix64(FNV-1a-64(tag || data) ^ len)
+//   h2 = SplitMix64(SipHash-style ARX 64-bit word mixer(tag, data))
+// Guaranteed non-zero so (0, 0) unambiguously marks an empty table slot.
+pub fn hash128_bytes(data: const u8[], tag: u8) -> Hash128 {
+    n := data.len
+    h1 := FNV_OFFSET_64 ^ u64(tag)
+    for i in 0..n {
+        h1 = (h1 ^ u64(data[i])) *% FNV_PRIME_64
+    }
+    h1 = splitmix64(h1 ^ u64(n))
+
+    v0 := 0x736F_6D65_7073_6575u64 ^ (u64(n) *% 0x9E37_79B9_7F4A_7C15u64) ^ u64(tag)
+    v1 := 0x646F_7261_6E64_6F6Du64 ^ (u64(tag) << 56u64)
+    p := 0
+    while p + 8 <= n {
+        w := u64(data[p]) | (u64(data[p + 1]) << 8u64) | (u64(data[p + 2]) << 16u64) | (u64(data[p + 3]) << 24u64) | (u64(data[p + 4]) << 32u64) | (u64(data[p + 5]) << 40u64) | (u64(data[p + 6]) << 48u64) | (u64(data[p + 7]) << 56u64)
+        v0 = v0 +% w
+        v1 = rotl64(v1, 13u64) ^ v0
+        v0 = rotl64(v0, 32u64)
+        v0 = v0 +% v1
+        v1 = rotl64(v1, 17u64) ^ v0
+        p += 8
+    }
+    tail_w := u64(n & 255) << 56u64
+    rem := n - p
+    for k in 0..rem {
+        tail_w = tail_w | (u64(data[p + k]) << u64(k * 8))
+    }
+    v0 = v0 +% tail_w
+    v1 = rotl64(v1, 13u64) ^ v0
+    v0 = rotl64(v0, 32u64)
+    v0 = v0 +% v1
+    v1 = rotl64(v1, 17u64) ^ v0
+    h2 := splitmix64(v0 ^ v1)
+
+    if h1 == 0u64 && h2 == 0u64 {
+        h2 = 1u64
+    }
+    Hash128 {
+        h1: h1,
+        h2: h2,
+    }
+}
+
+pub fn bucket_of_hash(h: Hash128) -> i64 {
+    i64(h.h1 & 127u64)
+}
+
+pub fn hash31_repo(repo: const u8[]) -> u64 {
+    h := FNV_OFFSET_64
+    for i in 0..repo.len {
+        h = (h ^ u64(repo[i])) *% FNV_PRIME_64
+    }
+    r := splitmix64(h ^ u64(repo.len)) & 0x7FFF_FFFFu64
+    if r == 0u64 {
+        1u64
+    } else {
+        r
+    }
+}
+
+fn pack_meta(tier: u64, score: u64, merged_n: u64, cross_repo: u64, repo_h31: u64) -> u64 {
+    t := tier & 3u64
+    sc := score & 0x3FFFu64
+    mn := merged_n
+    if mn > 65535u64 {
+        mn = 65535u64
+    }
+    cr := cross_repo & 1u64
+    rh := repo_h31 & 0x7FFF_FFFFu64
+    t | (sc << 2u64) | (mn << 16u64) | (cr << 32u64) | (rh << 33u64)
+}
+
+fn meta_tier(m: u64) -> u64 {
+    m & 3u64
+}
+
+fn meta_score(m: u64) -> u64 {
+    (m >> 2u64) & 0x3FFFu64
+}
+
+fn meta_merged_n(m: u64) -> u64 {
+    (m >> 16u64) & 0xFFFFu64
+}
+
+fn meta_cross_repo(m: u64) -> u64 {
+    (m >> 32u64) & 1u64
+}
+
+fn meta_repo_h31(m: u64) -> u64 {
+    (m >> 33u64) & 0x7FFF_FFFFu64
+}
+
+// Insert one candidate signature into the fixed-capacity 128-bucket hash table.
+// - In all-buckets mode (`bucket_filter < 0`): bucket `b` owns contiguous slice
+//   `[b * BUCKET_SLOTS .. (b + 1) * BUCKET_SLOTS)` (1024 slots per bucket, 131072 total).
+// - In single-bucket mode (`bucket_filter >= 0`): ignores records outside `bucket_filter`
+//   and uses the entire 131072-slot table for that single bucket (scaling to 14M+ decls
+//   across 128 streaming passes in strictly bounded O(1) RAM).
+// Returns: 1 = newly inserted unique signature, 0 = duplicate merged, -1 = skipped/overflow.
+pub fn dedup_insert(
+    tab_h1: u64[],
+    tab_h2: u64[],
+    tab_meta: u64[],
+    st: &DedupStats,
+    h: Hash128,
+    tier: u64,
+    score: u64,
+    repo_h31: u64,
+    bucket_filter: i64,
+) -> i32 {
+    b := bucket_of_hash(h)
+    st.candidates += 1u64
+    if tier == 1u64 {
+        st.pass1_tier1 += 1u64
+    } else {
+        st.pass1_tier2 += 1u64
+    }
+    st.bucket_total[b] += 1u64
+
+    if bucket_filter >= 0 && b != bucket_filter {
+        return -1i32
+    }
+
+    base := b * BUCKET_SLOTS
+    mask := BUCKET_SLOTS - 1
+    max_probes := BUCKET_SLOTS
+    if bucket_filter >= 0 {
+        base = 0
+        mask = DEDUP_CAP - 1
+        max_probes = DEDUP_CAP
+    }
+
+    idx := i64((h.h1 >> 7u64) & u64(mask))
+    for _step in 0..max_probes {
+        slot := base + idx
+        sh1 := tab_h1[slot]
+        sh2 := tab_h2[slot]
+        if sh1 == 0u64 && sh2 == 0u64 {
+            tab_h1[slot] = h.h1
+            tab_h2[slot] = h.h2
+            tab_meta[slot] = pack_meta(tier, score, 1u64, 0u64, repo_h31)
+            st.unique_sigs += 1u64
+            st.bucket_unique[b] += 1u64
+            st.unique_checksum = st.unique_checksum ^ (h.h1 ^ h.h2)
+            if tier == 1u64 {
+                st.unique_tier1 += 1u64
+            } else {
+                st.unique_tier2 += 1u64
+            }
+            return 1i32
+        }
+        if sh1 == h.h1 && sh2 == h.h2 {
+            st.deduped_exact += 1u64
+            st.bucket_dups[b] += 1u64
+            cur := tab_meta[slot]
+            cur_tier := meta_tier(cur)
+            cur_score := meta_score(cur)
+            cur_merged := meta_merged_n(cur) + 1u64
+            cur_cr := meta_cross_repo(cur)
+            cur_repo := meta_repo_h31(cur)
+            if repo_h31 != cur_repo {
+                st.deduped_cross_repo += 1u64
+                cur_cr = 1u64
+            }
+            new_tier := cur_tier
+            new_score := cur_score
+            if tier < cur_tier || (tier == cur_tier && score > cur_score) {
+                if cur_tier == 2u64 && tier == 1u64 {
+                    st.unique_tier2 -= 1u64
+                    st.unique_tier1 += 1u64
+                }
+                new_tier = tier
+                new_score = score
+            }
+            tab_meta[slot] = pack_meta(new_tier, new_score, cur_merged, cur_cr, cur_repo)
+            return 0i32
+        }
+        idx = (idx + 1) & mask
+    }
+    st.overflows += 1u64
+    -1i32
+}
