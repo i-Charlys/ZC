@@ -19,13 +19,16 @@ Verifies:
      Tier-1 promotion, short-sig `doc_id` fallback, 128-bucket distribution, and
      single-bucket `--bucket B` O(1)-RAM streaming mode.
   4. Honest benchmark on a realistic 50,000-record (~25 MiB) Lean 4 JSONL workload:
-     ZC (`-O3 -march=native`, 0 malloc) vs equivalent pure Python Pass-1 reference,
-     verifying bit-identical counts, checksum, and all 128 bucket arrays, reporting
-     median of 5 runs (wall time, MB/s throughput, and speedup ratio).
+     ZC (`-O3 -march=native`, 0 malloc) vs an **idiomatic `unify_streaming.py`-style
+     Python Pass-1 baseline** (using C-backed `"sorry" not in s` fast paths, compiled
+     `re` patterns, and `hashlib.blake2b` — NO strawman Python byte loops!), plus
+     single-pass bit-identical 128-bit hash/bucket/checksum parity against the exact
+     reference. Reports median of 5 runs (wall time, MB/s throughput, honest speedup).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -489,6 +492,233 @@ def run_python_reference(jsonl_path: Path, bucket_filter: int = -1) -> Dict[str,
         "bucket_total": bucket_total,
         "bucket_unique": bucket_unique,
         "bucket_dups": bucket_dups,
+    }
+
+
+# ===========================================================================
+# Idiomatic `unify_streaming.py`-Style Python Pass-1 Baseline (C-backed re +
+# blake2b + substring fast paths — honest apples-to-apples benchmark baseline!)
+# ===========================================================================
+
+IDIOM_WS_RE = re.compile(r"\s+")
+IDIOM_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+IDIOM_BLOCK_COMMENT_RE = re.compile(r"/-[\s\S]*?-/")
+IDIOM_DOC_RE = re.compile(r"/--([\s\S]*?)-/")
+IDIOM_PRIV_RE = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)*private(?![A-Za-z0-9_'])")
+IDIOM_UNPROVEN_RE = re.compile(r"(?<![A-Za-z0-9_'])(?:sorry|admit|native_decide)(?![A-Za-z0-9_'])")
+IDIOM_DECL_FULL_RE = re.compile(
+    r"^(?:@\[[^\]]*\]\s*)*(?:private |protected |noncomputable |partial |unsafe |local |scoped )*"
+    r"(?:theorem|lemma|def|structure|abbrev|inductive|class|axiom|conjecture) [A-Za-z0-9_'.]+ ?"
+)
+IDIOM_TEST_FIXTURE_RE = re.compile(
+    r"/(?:test|tests|benchmark|benchmarks|golden|goldens|example|examples)/|Goldens\.lean$|Benchmarks\.lean$",
+    re.I,
+)
+
+
+def _idiom_strip_comments(text: str, sep: str = "") -> str:
+    """Fast path via C-backed regex when non-nested & no `--`/`/-` interaction; exact stack fallback otherwise."""
+    has_block = "/-" in text
+    has_line = "--" in text
+    if not has_block:
+        return IDIOM_LINE_COMMENT_RE.sub(sep, text) if has_line else text
+    if not has_line and text.count("/-") == 1 and text.count("-/") == 1:
+        return IDIOM_BLOCK_COMMENT_RE.sub(sep, text)
+    # Exact nested block + line comment stripper (handles `/- /- -/ -/`, `-- /-`, `/- -- -/`, `/-/`)
+    parts: List[str] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    seg_start = 0
+    while i < n:
+        if depth == 0:
+            if text[i] == "/" and i + 1 < n and text[i + 1] == "-":
+                if i > seg_start:
+                    parts.append(text[seg_start:i])
+                if sep:
+                    parts.append(sep)
+                depth = 1
+                i += 2
+                continue
+            if text[i] == "-" and i + 1 < n and text[i + 1] == "-":
+                nl = text.find("\n", i + 2)
+                if nl < 0:
+                    if i > seg_start:
+                        parts.append(text[seg_start:i])
+                    seg_start = n
+                    break
+                if i > seg_start:
+                    parts.append(text[seg_start:i])
+                seg_start = nl
+                i = nl + 1
+                continue
+            i += 1
+        else:
+            if text[i] == "/" and i + 1 < n and text[i + 1] == "-":
+                depth += 1
+                i += 2
+            elif text[i] == "-" and i + 1 < n and text[i + 1] == "/":
+                depth -= 1
+                i += 2
+                if depth == 0:
+                    seg_start = i
+            else:
+                i += 1
+    if depth == 0 and seg_start < n:
+        parts.append(text[seg_start:])
+    return "".join(parts)
+
+
+def _idiom_has_unproven(text: str) -> bool:
+    if not text:
+        return False
+    if "sorry" not in text and "admit" not in text and "native_decide" not in text:
+        return False
+    return bool(IDIOM_UNPROVEN_RE.search(_idiom_strip_comments(text, sep=" ")))
+
+
+def run_idiomatic_python_pass1(jsonl_path: Path) -> Dict[str, Any]:
+    """
+    Idiomatic `unify_streaming.py`-style Python Pass-1 + 128-bucket dedup baseline:
+    uses C-backed `json.loads`, `"sorry" not in text` fast paths, compiled `re`
+    regexes, and C-backed `hashlib.blake2b` (128-bit digest + `h[0] & 127` bucketing).
+    """
+    bytes_processed = jsonl_path.stat().st_size
+    records_read = 0
+    stubs_input = 0
+    stubs_demoted = 0
+    dropped_filtered = 0
+    dropped_empty = 0
+    candidates = 0
+    pass1_tier1 = 0
+    pass1_tier2 = 0
+    unique_sigs = 0
+    unique_tier1 = 0
+    unique_tier2 = 0
+    deduped_exact = 0
+    deduped_cross_repo = 0
+
+    bucket_total = [0] * NUM_BUCKETS
+    # Map 16-byte blake2b sig digest -> [tier, score, first_repo]
+    seen: Dict[bytes, List[Any]] = {}
+
+    blake2b = hashlib.blake2b
+    loads = json.loads
+    ws_sub = IDIOM_WS_RE.sub
+    decl_match = IDIOM_DECL_FULL_RE.match
+    doc_search = IDIOM_DOC_RE.search
+    priv_match = IDIOM_PRIV_RE.match
+    test_search = IDIOM_TEST_FIXTURE_RE.search
+
+    with jsonl_path.open("rb") as fh:
+        for raw_line in fh:
+            if not raw_line.strip():
+                continue
+            rec = loads(raw_line)
+            records_read += 1
+
+            source = rec.get("source") or ""
+            verified = int(rec.get("verified", 0))
+            if verified != 1 or source == "upstream_lean_stub":
+                stubs_input += 1
+                continue
+
+            meta = rec.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+            repo = meta.get("repo") or "unknown"
+            rel_file = meta.get("file") or ""
+            kind = meta.get("kind") or ""
+            stmt = rec.get("statement") or ""
+            body = rec.get("proof_or_body") or ""
+
+            if kind in STUB_KINDS or _idiom_has_unproven(stmt) or _idiom_has_unproven(body):
+                stubs_demoted += 1
+                continue
+
+            if rel_file and ("/Generated/" in rel_file or test_search(rel_file)):
+                dropped_filtered += 1
+                continue
+
+            stmt_clean = ws_sub(" ", _idiom_strip_comments(stmt)).strip()[:STMT_CLEAN_CAP]
+            if not stmt_clean:
+                dropped_empty += 1
+                continue
+            body_clean_len = len(ws_sub(" ", _idiom_strip_comments(body)).strip()[:BODY_CLEAN_CAP])
+
+            is_priv = ("private" in stmt[:80]) and bool(priv_match(stmt))
+            has_doc = False
+            if "/--" in stmt:
+                dm = doc_search(stmt)
+                if dm and len(dm.group(1).strip()) >= 30:
+                    has_doc = True
+            capped = body_clean_len if body_clean_len <= 2000 else 2000
+            if is_priv and body_clean_len < 200:
+                tier, score = 2, 15
+            elif kind in ("structure", "class", "inductive"):
+                tier, score = (1, 130) if (len(stmt_clean) + body_clean_len) >= 120 else (2, 30)
+            elif kind in ("theorem", "lemma"):
+                if has_doc and body_clean_len >= 60:
+                    tier, score = 1, 170 + capped // 10
+                elif body_clean_len >= 160:
+                    tier, score = 1, 130 + capped // 10
+                else:
+                    tier, score = 2, 35
+            elif kind in ("def", "abbrev"):
+                tier, score = (1, 120) if (has_doc and body_clean_len >= 140) else (2, 25)
+            else:
+                tier, score = 2, 20
+
+            m = decl_match(stmt_clean)
+            sig_key = stmt_clean[m.end() :] if m else stmt_clean
+            if len(sig_key) >= 20:
+                sig_hash = blake2b(b"\x00" + sig_key.encode("utf-8"), digest_size=16).digest()
+            else:
+                sig_hash = blake2b(b"\x01" + str(rec.get("doc_id") or "").encode("utf-8"), digest_size=16).digest()
+
+            b = sig_hash[0] & 127
+            candidates += 1
+            if tier == 1:
+                pass1_tier1 += 1
+            else:
+                pass1_tier2 += 1
+            bucket_total[b] += 1
+
+            cur = seen.get(sig_hash)
+            if cur is None:
+                seen[sig_hash] = [tier, score, repo]
+                unique_sigs += 1
+                if tier == 1:
+                    unique_tier1 += 1
+                else:
+                    unique_tier2 += 1
+            else:
+                deduped_exact += 1
+                if repo != cur[2]:
+                    deduped_cross_repo += 1
+                if tier < cur[0] or (tier == cur[0] and score > cur[1]):
+                    if cur[0] == 2 and tier == 1:
+                        unique_tier2 -= 1
+                        unique_tier1 += 1
+                    cur[0] = tier
+                    cur[1] = score
+
+    return {
+        "bytes": bytes_processed,
+        "records": records_read,
+        "stubs_input": stubs_input,
+        "stubs_demoted": stubs_demoted,
+        "dropped_filtered": dropped_filtered,
+        "dropped_empty": dropped_empty,
+        "candidates": candidates,
+        "pass1_tier1": pass1_tier1,
+        "pass1_tier2": pass1_tier2,
+        "unique_sigs": unique_sigs,
+        "unique_tier1": unique_tier1,
+        "unique_tier2": unique_tier2,
+        "deduped_exact": deduped_exact,
+        "deduped_cross_repo": deduped_cross_repo,
+        "nonempty_buckets": sum(1 for c in bucket_total if c > 0),
     }
 
 
@@ -1057,6 +1287,28 @@ def test_2_parity_zero_malloc_and_ubsan(bin_o3: Path, bin_ubsan: Path, td_path: 
     zc_ub = parse_zc_output(res_ub.stdout)
     assert_bit_identical(zc_ub, py_ref, "edge_cases_ubsan")
 
+    # Verify idiomatic `unify_streaming.py`-style Python baseline also matches edge cases!
+    py_idiom_edge = run_idiomatic_python_pass1(edge_jsonl)
+    for k in (
+        "records",
+        "stubs_input",
+        "stubs_demoted",
+        "dropped_filtered",
+        "dropped_empty",
+        "candidates",
+        "pass1_tier1",
+        "pass1_tier2",
+        "unique_sigs",
+        "unique_tier1",
+        "unique_tier2",
+        "deduped_exact",
+        "deduped_cross_repo",
+    ):
+        assert py_idiom_edge[k] == py_ref[k], (
+            f"[edge_cases_idiomatic_python] Mismatch on `{k}`: "
+            f"Idiomatic={py_idiom_edge[k]!r} vs ExactRef={py_ref[k]!r}"
+        )
+
     # Also verify single-bucket streaming mode (`--bucket B`) on every occupied bucket!
     occupied_buckets = [b for b, cnt in enumerate(py_ref["bucket_total"]) if cnt > 0]
     assert len(occupied_buckets) >= 4
@@ -1097,6 +1349,9 @@ def test_3_benchmark_50k(bin_o3: Path, bin_ubsan: Path, td_path: Path) -> None:
     )
     zc_ub = parse_zc_output(res_ub.stdout)
 
+    # Run exact 128-bit Python reference ONCE to verify bit-identical 128-bucket & checksum parity
+    py_exact = run_python_reference(bench_jsonl)
+
     # Warmup + 5 timed runs for ZC (-O3 -march=native, 0 malloc)
     subprocess.run([str(bin_o3), str(bench_jsonl)], capture_output=True, text=True, check=True)
     zc_wall_s: List[float] = []
@@ -1115,18 +1370,43 @@ def test_3_benchmark_50k(bin_o3: Path, bin_ubsan: Path, td_path: Path) -> None:
         zc_last = parse_zc_output(res.stdout)
         zc_int_s.append(zc_last["elapsed_us"] / 1_000_000.0)
 
-    # 5 timed runs for equivalent pure Python Pass-1 reference
+    # Warmup + 5 timed runs for idiomatic `unify_streaming.py`-style Python Pass-1 baseline
+    # (C-backed `"sorry" not in text` fast paths + compiled `re` + `hashlib.blake2b`)
+    _ = run_idiomatic_python_pass1(bench_jsonl)
     py_wall_s: List[float] = []
-    py_last: Dict[str, Any] = {}
+    py_idiom_last: Dict[str, Any] = {}
     for _ in range(5):
         t0 = time.perf_counter()
-        py_last = run_python_reference(bench_jsonl)
+        py_idiom_last = run_idiomatic_python_pass1(bench_jsonl)
         t1 = time.perf_counter()
         py_wall_s.append(t1 - t0)
 
-    # Verify 100% bit-identical results across ZC (-O3/nomalloc), ZC (UBSan), and Python!
-    assert_bit_identical(zc_last, py_last, "bench_50k_o3_vs_python")
-    assert_bit_identical(zc_ub, py_last, "bench_50k_ubsan_vs_python")
+    # Verify 100% bit-identical results across ZC (-O3/nomalloc), ZC (UBSan), and exact Python ref!
+    assert_bit_identical(zc_last, py_exact, "bench_50k_o3_vs_exact_ref")
+    assert_bit_identical(zc_ub, py_exact, "bench_50k_ubsan_vs_exact_ref")
+    # Verify exact semantic count parity with the idiomatic `unify_streaming.py` Python baseline!
+    for k in (
+        "bytes",
+        "records",
+        "stubs_input",
+        "stubs_demoted",
+        "dropped_filtered",
+        "dropped_empty",
+        "candidates",
+        "pass1_tier1",
+        "pass1_tier2",
+        "unique_sigs",
+        "unique_tier1",
+        "unique_tier2",
+        "deduped_exact",
+        "deduped_cross_repo",
+        "nonempty_buckets",
+    ):
+        assert zc_last[k] == py_idiom_last[k], (
+            f"[bench_50k_vs_idiomatic_python] Mismatch on `{k}`: "
+            f"ZC={zc_last[k]!r} vs IdiomaticPython={py_idiom_last[k]!r}"
+        )
+
     assert zc_last["nonempty_buckets"] == 128, f"Expected all 128 buckets populated, got {zc_last['nonempty_buckets']}"
     assert zc_last["overflows"] == 0, f"Unexpected table overflows: {zc_last['overflows']}"
     assert zc_last["deduped_exact"] >= 10000, f"Expected >=10000 exact duplicates, got {zc_last['deduped_exact']}"
@@ -1154,13 +1434,13 @@ def test_3_benchmark_50k(bin_o3: Path, bin_ubsan: Path, td_path: Path) -> None:
         f"buckets=128/128 [min={zc_last['min_bucket']}, max={zc_last['max_bucket']}]"
     )
     print(
-        f"          Python Pass-1 : {med_py * 1000.0:.2f} ms ({py_mbs:.1f} MB/s)"
+        f"          Python Pass-1 (idiomatic re+blake2b): {med_py * 1000.0:.2f} ms ({py_mbs:.1f} MB/s)"
     )
     print(
-        f"          ZC (-O3, 0B)  : {med_zc_wall * 1000.0:.2f} ms wall ({zc_wall_mbs:.1f} MB/s, {speedup_wall:.1f}x faster) "
+        f"          ZC (-O3 -march=native, 0 malloc)    : {med_zc_wall * 1000.0:.2f} ms wall ({zc_wall_mbs:.1f} MB/s, {speedup_wall:.1f}x faster) "
         f"| {med_zc_int * 1000.0:.2f} ms internal ({zc_int_mbs:.1f} MB/s, {speedup_int:.1f}x faster)"
     )
-    assert speedup_wall >= 10.0, f"Expected >= 10x speedup over Python, got {speedup_wall:.2f}x"
+    assert speedup_wall >= 5.0, f"Expected >= 5.0x speedup over idiomatic Python, got {speedup_wall:.2f}x"
 
 
 def main() -> int:
