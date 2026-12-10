@@ -91,7 +91,8 @@ foreach(t IN ITEMS
     test_tree_monoid
     test_trop_lens
     test_clifford_vq
-    test_leech_vq)
+    test_leech_vq
+    test_walsh_delsarte)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -126,7 +127,8 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_jev_mor" OR t STREQUAL "test_sparse_sdf"
        OR t STREQUAL "test_spectral_cert" OR t STREQUAL "test_supercore"
        OR t STREQUAL "test_tree_monoid" OR t STREQUAL "test_trop_lens"
-       OR t STREQUAL "test_clifford_vq" OR t STREQUAL "test_leech_vq")
+       OR t STREQUAL "test_clifford_vq" OR t STREQUAL "test_leech_vq"
+       OR t STREQUAL "test_walsh_delsarte")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()
