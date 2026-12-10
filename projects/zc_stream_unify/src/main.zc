@@ -1,0 +1,496 @@
+// projects/zc_stream_unify/src/main.zc
+// ZC Streaming Lean-4 JSONL Deduplicator & 128-Bucket Hash Partitioner
+//
+// Zero-malloc, O(1) bounded static RAM streaming accelerator inspired by
+// `zcmath/math_rag/unify_streaming.py` (Pass-1 stub filtering, comment-aware
+// signature normalization, 128-bit double-hash deduplication, and 128-bucket
+// partitioning over `std/mmap`).
+
+import "bucket_dedup"
+import "lean_scanner"
+import "std/env"
+import "std/fmt"
+import "std/io"
+import "std/mmap"
+import "std/string"
+import "std/time"
+
+pub const STREAM_WIN_BYTES: i64 := 262144
+pub const STMT_CLEAN_CAP: i64 := 1600
+pub const BODY_CLEAN_CAP: i64 := 2400
+
+fn write_line_buf(buf: &FmtBuf) -> i32 ! i32 {
+    cold if fmt_is_overflow(&buf) {
+        return Err(-90i32)
+    }
+    _ := stdout_writeln(buf.data[0..buf.len])?
+    fmt_reset(&buf)
+    Ok(0i32)
+}
+
+fn process_jsonl_line(
+    line: const u8[],
+    doc_id_buf: u8[],
+    source_buf: u8[],
+    repo_buf: u8[],
+    file_buf: u8[],
+    kind_buf: u8[],
+    name_buf: u8[],
+    stmt_buf: u8[],
+    body_buf: u8[],
+    sig_buf: u8[],
+    tab_h1: u64[],
+    tab_h2: u64[],
+    tab_meta: u64[],
+    st: &DedupStats,
+    bucket_filter: i64,
+) {
+    // Trim leading/trailing ASCII whitespace; skip blank lines
+    a := 0
+    b := line.len
+    for j in 0..b {
+        if !lean_is_space(line[j]) {
+            stop
+        }
+        a = j + 1
+    }
+    for _t in a..b {
+        if b <= a || !lean_is_space(line[b - 1]) {
+            stop
+        }
+        b -= 1
+    }
+    if a >= b {
+        return
+    }
+
+    lens := JsonlRecordLens {
+        valid: false,
+        verified: 0,
+        doc_id_len: 0,
+        source_len: 0,
+        repo_len: 0,
+        file_len: 0,
+        kind_len: 0,
+        name_len: 0,
+        stmt_len: 0,
+        body_len: 0,
+    }
+    ok := jsonl_parse_record(
+        line[a..b],
+        doc_id_buf,
+        source_buf,
+        repo_buf,
+        file_buf,
+        kind_buf,
+        name_buf,
+        stmt_buf,
+        body_buf,
+        &lens,
+    )
+    if !ok {
+        return
+    }
+    st.records_read += 1u64
+
+    // 1. Input stub check (upstream_lean_stub or verified != 1)
+    if lens.verified != 1 || (lens.source_len > 0 && lean_slice_eq(source_buf[0..lens.source_len], b"upstream_lean_stub")) {
+        st.stubs_input += 1u64
+        return
+    }
+
+    kind := kind_buf[0..lens.kind_len]
+    stmt := stmt_buf[0..lens.stmt_len]
+    body := body_buf[0..lens.body_len]
+
+    // 2. Stub-kind check + fused single-pass comment-aware stub detection & strip/collapse
+    if lean_is_stub_kind(kind) {
+        st.stubs_demoted += 1u64
+        return
+    }
+    stmt_clean_len := lean_scan_strip_and_check(stmt, sig_buf, STMT_CLEAN_CAP)
+    if stmt_clean_len < 0 {
+        st.stubs_demoted += 1u64
+        return
+    }
+    body_clean_len := lean_scan_len_and_check(body, BODY_CLEAN_CAP)
+    if body_clean_len < 0 {
+        st.stubs_demoted += 1u64
+        return
+    }
+
+    // 3. Test fixture & generated bulk filter
+    if lens.file_len > 0 && lean_is_filtered_file(file_buf[0..lens.file_len]) {
+        st.dropped_filtered += 1u64
+        return
+    }
+
+    // 4. Empty cleaned statement drop
+    if stmt_clean_len == 0 {
+        st.dropped_empty += 1u64
+        return
+    }
+
+    // 5. Tier-1 / Tier-2 classification & integer priority score
+    ts := lean_classify_tier_score(kind, stmt, stmt_clean_len, body_clean_len)
+    tier := u64(ts >> 32i64)
+    score := u64(ts & 0xFFFF_FFFFi64)
+
+    // 6. Signature normalization (strip decl header) & 128-bit double hash
+    sig_len := lean_strip_decl_header_inplace(sig_buf, stmt_clean_len)
+    h := Hash128 { h1: 0u64, h2: 1u64 }
+    if sig_len >= 20 {
+        h = hash128_bytes(sig_buf[0..sig_len], 0u8)
+    } else {
+        h = hash128_bytes(doc_id_buf[0..lens.doc_id_len], 1u8)
+    }
+
+    // 7. Repo 31-bit fingerprint & 128-bucket deduplication insert
+    repo_h31 := hash31_repo(b"unknown")
+    if lens.repo_len > 0 {
+        repo_h31 = hash31_repo(repo_buf[0..lens.repo_len])
+    }
+    _ := dedup_insert(tab_h1, tab_h2, tab_meta, &st, h, tier, score, repo_h31, bucket_filter)
+}
+
+fn emit_bucket_array(prefix: const u8[], vals: const u64[]) -> i32 ! i32 {
+    buf := fmt_new()
+    _ := fmt_push_bytes(&buf, prefix)
+    for b in 0..NUM_BUCKETS {
+        if b > 0 {
+            _ := fmt_push_byte(&buf, ',')
+        }
+        if buf.len > 3800 {
+            _ := stdout_write(buf.data[0..buf.len])?
+            fmt_reset(&buf)
+        }
+        _ := fmt_push_u64(&buf, vals[b])
+    }
+    _ := fmt_push_byte(&buf, ']')
+    _ := write_line_buf(&buf)?
+    Ok(0i32)
+}
+
+fn emit_summary(st: &DedupStats, elapsed_us_v: u64, verbose_buckets: bool) -> i32 ! i32 {
+    nonempty := 0u64
+    min_b := 0u64
+    max_b := 0u64
+    for b in 0..NUM_BUCKETS {
+        cnt := st.bucket_total[b]
+        if cnt > 0u64 {
+            nonempty += 1u64
+        }
+        if b == 0 || cnt < min_b {
+            min_b = cnt
+        }
+        if cnt > max_b {
+            max_b = cnt
+        }
+    }
+
+    buf := fmt_new()
+    _ := fmt_push_bytes(&buf, b"STREAM_SUMMARY bytes=")
+    _ := fmt_push_u64(&buf, st.bytes_processed)
+    _ := fmt_push_bytes(&buf, b" records=")
+    _ := fmt_push_u64(&buf, st.records_read)
+    _ := fmt_push_bytes(&buf, b" stubs_input=")
+    _ := fmt_push_u64(&buf, st.stubs_input)
+    _ := fmt_push_bytes(&buf, b" stubs_demoted=")
+    _ := fmt_push_u64(&buf, st.stubs_demoted)
+    _ := fmt_push_bytes(&buf, b" dropped_filtered=")
+    _ := fmt_push_u64(&buf, st.dropped_filtered)
+    _ := fmt_push_bytes(&buf, b" dropped_empty=")
+    _ := fmt_push_u64(&buf, st.dropped_empty)
+    _ := fmt_push_bytes(&buf, b" candidates=")
+    _ := fmt_push_u64(&buf, st.candidates)
+    _ := fmt_push_bytes(&buf, b" pass1_tier1=")
+    _ := fmt_push_u64(&buf, st.pass1_tier1)
+    _ := fmt_push_bytes(&buf, b" pass1_tier2=")
+    _ := fmt_push_u64(&buf, st.pass1_tier2)
+    _ := fmt_push_bytes(&buf, b" unique_sigs=")
+    _ := fmt_push_u64(&buf, st.unique_sigs)
+    _ := fmt_push_bytes(&buf, b" unique_tier1=")
+    _ := fmt_push_u64(&buf, st.unique_tier1)
+    _ := fmt_push_bytes(&buf, b" unique_tier2=")
+    _ := fmt_push_u64(&buf, st.unique_tier2)
+    _ := fmt_push_bytes(&buf, b" deduped_exact=")
+    _ := fmt_push_u64(&buf, st.deduped_exact)
+    _ := fmt_push_bytes(&buf, b" deduped_cross_repo=")
+    _ := fmt_push_u64(&buf, st.deduped_cross_repo)
+    _ := fmt_push_bytes(&buf, b" overflows=")
+    _ := fmt_push_u64(&buf, st.overflows)
+    _ := fmt_push_bytes(&buf, b" nonempty_buckets=")
+    _ := fmt_push_u64(&buf, nonempty)
+    _ := fmt_push_bytes(&buf, b" min_bucket=")
+    _ := fmt_push_u64(&buf, min_b)
+    _ := fmt_push_bytes(&buf, b" max_bucket=")
+    _ := fmt_push_u64(&buf, max_b)
+    _ := fmt_push_bytes(&buf, b" checksum=")
+    _ := fmt_push_hex(&buf, st.unique_checksum, 16)
+    _ := fmt_push_bytes(&buf, b" elapsed_us=")
+    _ := fmt_push_u64(&buf, elapsed_us_v)
+    _ := write_line_buf(&buf)?
+
+    if verbose_buckets {
+        _ := emit_bucket_array(b"BUCKETS_TOTAL [", st.bucket_total[0..NUM_BUCKETS])?
+        _ := emit_bucket_array(b"BUCKETS_UNIQUE [", st.bucket_unique[0..NUM_BUCKETS])?
+        _ := emit_bucket_array(b"BUCKETS_DUPS [", st.bucket_dups[0..NUM_BUCKETS])?
+    }
+    Ok(0i32)
+}
+
+fn stream_file(path: const u8[], bucket_filter: i64, verbose_buckets: bool) -> i32 ! i32 {
+    // Fixed-capacity static-BSS tables & scratch buffers (strictly O(1) RAM, 0 malloc)
+    tab_h1 := [0u64; 131072]
+    tab_h2 := [0u64; 131072]
+    tab_meta := [0u64; 131072]
+    win_buf := [0u8; 262144]
+
+    doc_id_buf := [0u8; 512]
+    source_buf := [0u8; 64]
+    repo_buf := [0u8; 128]
+    file_buf := [0u8; 256]
+    kind_buf := [0u8; 64]
+    name_buf := [0u8; 256]
+    stmt_buf := [0u8; 8192]
+    body_buf := [0u8; 16384]
+    sig_buf := [0u8; 4096]
+
+    st := DedupStats {
+        bytes_processed: 0u64,
+        records_read: 0u64,
+        stubs_input: 0u64,
+        stubs_demoted: 0u64,
+        dropped_filtered: 0u64,
+        dropped_empty: 0u64,
+        candidates: 0u64,
+        pass1_tier1: 0u64,
+        pass1_tier2: 0u64,
+        unique_sigs: 0u64,
+        unique_tier1: 0u64,
+        unique_tier2: 0u64,
+        deduped_exact: 0u64,
+        deduped_cross_repo: 0u64,
+        overflows: 0u64,
+        oversize_lines: 0u64,
+        unique_checksum: 0u64,
+        bucket_total: [0u64; 128],
+        bucket_unique: [0u64; 128],
+        bucket_dups: [0u64; 128],
+    }
+    dedup_stats_init(&st)
+
+    t0 := now_ns()
+    mf := mmap_open_ro(path)?
+    file_len := mmap_len(mf)
+    st.bytes_processed = file_len
+
+    file_off := 0u64
+    carry := 0
+    skip_until_nl := false
+
+    max_chunks := i64(file_len) + 1
+    for _chunk in 0..max_chunks {
+        if file_off >= file_len {
+            stop
+        }
+        avail := STREAM_WIN_BYTES - carry
+        rem := file_len - file_off
+        to_read := avail
+        if rem < u64(to_read) {
+            to_read = i64(rem)
+        }
+        got := mmap_read(mf, file_off, win_buf[carry..carry + to_read])?
+        if got == 0u64 {
+            stop
+        }
+        file_off += got
+        buf_len := carry + i64(got)
+
+        pos := 0
+        if skip_until_nl {
+            nl_rel := str_find_byte(win_buf[0..buf_len], '\n')
+            if nl_rel < 0 {
+                carry = 0
+                next
+            }
+            pos = nl_rel + 1
+            skip_until_nl = false
+        }
+
+        for _ln in 0..buf_len {
+            if pos >= buf_len {
+                stop
+            }
+            nl_rel := str_find_byte(win_buf[pos..buf_len], '\n')
+            if nl_rel < 0 {
+                stop
+            }
+            line_end := pos + nl_rel
+            process_jsonl_line(
+                win_buf[pos..line_end],
+                doc_id_buf[0..512],
+                source_buf[0..64],
+                repo_buf[0..128],
+                file_buf[0..256],
+                kind_buf[0..64],
+                name_buf[0..256],
+                stmt_buf[0..8192],
+                body_buf[0..16384],
+                sig_buf[0..4096],
+                tab_h1[0..131072],
+                tab_h2[0..131072],
+                tab_meta[0..131072],
+                &st,
+                bucket_filter,
+            )
+            pos = line_end + 1
+        }
+
+        leftover := buf_len - pos
+        if leftover == STREAM_WIN_BYTES {
+            // Single line exceeds 256 KiB streaming window: drain cleanly without OOM
+            st.oversize_lines += 1u64
+            carry = 0
+            skip_until_nl = true
+        } else {
+            for k in 0..leftover {
+                win_buf[k] = win_buf[pos + k]
+            }
+            carry = leftover
+        }
+    }
+
+    // Flush final line if file did not end with '\n'
+    if !skip_until_nl && carry > 0 {
+        process_jsonl_line(
+            win_buf[0..carry],
+            doc_id_buf[0..512],
+            source_buf[0..64],
+            repo_buf[0..128],
+            file_buf[0..256],
+            kind_buf[0..64],
+            name_buf[0..256],
+            stmt_buf[0..8192],
+            body_buf[0..16384],
+            sig_buf[0..4096],
+            tab_h1[0..131072],
+            tab_h2[0..131072],
+            tab_meta[0..131072],
+            &st,
+            bucket_filter,
+        )
+    }
+
+    mmap_close(mf)
+    elapsed_us_v := elapsed_us(t0)
+    _ := emit_summary(&st, elapsed_us_v, verbose_buckets)?
+    Ok(0i32)
+}
+
+fn run_self_test() -> i32 ! i32 {
+    // Verify comment-aware stub detection edge cases
+    if lean_has_unproven_placeholder(b"/- /- sorry -/ admit -/ -- native_decide\nby rfl") {
+        return Err(-101i32)
+    }
+    if lean_has_unproven_placeholder(b"theorem sorry_not_a_stub (admit2 : Nat) : my_native_decide = 0 := by rfl") {
+        return Err(-102i32)
+    }
+    if !lean_has_unproven_placeholder(b"/- outer /- inner -/ -/ by sorry") {
+        return Err(-103i32)
+    }
+    if !lean_has_unproven_placeholder(b"by\n  -- fine\n  admit") {
+        return Err(-104i32)
+    }
+    if !lean_has_unproven_placeholder(b"by native_decide") {
+        return Err(-105i32)
+    }
+
+    // Verify signature normalization & cross-repo 128-bit double-hash equality
+    sig1 := [0u8; 256]
+    sig2 := [0u8; 256]
+    n1 := lean_extract_sig_key(
+        b"@[simp] private theorem Mathlib.Nat.add_zero /- doc -/ (n : Nat) :\n  n + 0 = n -- ok",
+        sig1[0..256],
+        256,
+    )
+    n2 := lean_extract_sig_key(
+        b"lemma OtherRepo.nat_add_zero (n : Nat) : n + 0 = n",
+        sig2[0..256],
+        256,
+    )
+    if n1 != n2 || !lean_slice_eq(sig1[0..n1], sig2[0..n2]) {
+        return Err(-106i32)
+    }
+    h1 := hash128_bytes(sig1[0..n1], 0u8)
+    h2 := hash128_bytes(sig2[0..n2], 0u8)
+    if h1.h1 != h2.h1 || h1.h2 != h2.h2 {
+        return Err(-107i32)
+    }
+
+    _ := stdout_writeln(b"SELF_TEST ok=1")?
+    Ok(0i32)
+}
+
+fn parse_cli_i64(s: const u8[]) -> i64 {
+    if s.len == 0 {
+        return -1
+    }
+    v := 0
+    for i in 0..s.len {
+        c := s[i]
+        if c < '0' || c > '9' {
+            return -1
+        }
+        v = v * 10 + i64(c - '0')
+    }
+    v
+}
+
+fn run_cli() -> i32 ! i32 {
+    argc := args_count()
+    if argc < 2i32 {
+        return run_self_test()
+    }
+
+    path_buf := [0u8; 1024]
+    path_len := arg_copy(1i32, path_buf[0..1024])?
+
+    bucket_filter := -1
+    verbose_buckets := false
+    arg_buf := [0u8; 128]
+    idx := 2i32
+    for _arg in 2i32..argc {
+        if idx >= argc {
+            stop
+        }
+        alen := arg_copy(idx, arg_buf[0..128])?
+        a := arg_buf[0..i64(alen)]
+        if lean_slice_eq(a, b"--verbose-buckets") {
+            verbose_buckets = true
+            idx += 1i32
+            next
+        }
+        if lean_slice_eq(a, b"--bucket") && idx + 1i32 < argc {
+            idx += 1i32
+            vlen := arg_copy(idx, arg_buf[0..128])?
+            bval := parse_cli_i64(arg_buf[0..i64(vlen)])
+            if bval < 0 || bval >= NUM_BUCKETS {
+                return Err(-22i32)
+            }
+            bucket_filter = bval
+            idx += 1i32
+            next
+        }
+        idx += 1i32
+    }
+
+    stream_file(path_buf[0..i64(path_len)], bucket_filter, verbose_buckets)
+}
+
+fn main() -> i32 {
+    switch run_cli() {
+        Ok(rc) => rc
+        Err(_) => 1i32
+    }
+}

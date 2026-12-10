@@ -1,0 +1,1356 @@
+// projects/zc_stream_unify/src/lean_scanner.zc
+// Zero-Malloc Streaming Lean 4 JSONL Extractor, Comment-Aware Stub Detector,
+// Signature Normalizer & Tier-1/Tier-2 Classifier.
+//
+// Canonical ZC syntax (zero `mut`, zero malloc, zero floats, AARA-verified loops).
+
+pub const MAX_DOC_ID_LEN: i64 := 512
+pub const MAX_SOURCE_LEN: i64 := 64
+pub const MAX_REPO_LEN: i64 := 128
+pub const MAX_FILE_LEN: i64 := 256
+pub const MAX_KIND_LEN: i64 := 64
+pub const MAX_NAME_LEN: i64 := 256
+pub const MAX_STMT_LEN: i64 := 8192
+pub const MAX_BODY_LEN: i64 := 16384
+pub const MAX_SIG_LEN: i64 := 4096
+
+pub struct JsonlRecordLens {
+    pub valid: bool
+    pub verified: i64
+    pub doc_id_len: i64
+    pub source_len: i64
+    pub repo_len: i64
+    pub file_len: i64
+    pub kind_len: i64
+    pub name_len: i64
+    pub stmt_len: i64
+    pub body_len: i64
+}
+
+pub fn lean_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11u8 || c == 12u8
+}
+
+pub fn lean_is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '\''
+}
+
+pub fn lean_is_decl_name_char(c: u8) -> bool {
+    lean_is_ident_char(c) || c == '.'
+}
+
+pub fn lean_to_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+pub fn lean_slice_eq(a: const u8[], b: const u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn lean_slice_eq_ci(a: const u8[], b: const u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if lean_to_lower(a[i]) != lean_to_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn lean_ends_with_ci(s: const u8[], suffix: const u8[]) -> bool {
+    if s.len < suffix.len {
+        return false
+    }
+    off := s.len - suffix.len
+    for i in 0..suffix.len {
+        if lean_to_lower(s[off + i]) != lean_to_lower(suffix[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn lean_contains_exact(hay: const u8[], needle: const u8[]) -> bool {
+    if needle.len <= 0 || hay.len < needle.len {
+        return false
+    }
+    limit := hay.len - needle.len + 1
+    first := needle[0]
+    for i in 0..limit {
+        if hay[i] == first {
+            matched := true
+            for j in 1..needle.len {
+                if hay[i + j] != needle[j] {
+                    matched = false
+                    stop
+                }
+            }
+            if matched {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn lean_contains_ci(hay: const u8[], needle_low: const u8[]) -> bool {
+    if needle_low.len <= 0 || hay.len < needle_low.len {
+        return false
+    }
+    limit := hay.len - needle_low.len + 1
+    first := needle_low[0]
+    for i in 0..limit {
+        if lean_to_lower(hay[i]) == first {
+            matched := true
+            for j in 1..needle_low.len {
+                if lean_to_lower(hay[i + j]) != needle_low[j] {
+                    matched = false
+                    stop
+                }
+            }
+            if matched {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_unproven_token(tok: const u8[]) -> bool {
+    n := tok.len
+    if n == 5 {
+        if tok[0] == 's' && tok[1] == 'o' && tok[2] == 'r' && tok[3] == 'r' && tok[4] == 'y' {
+            return true
+        }
+        if tok[0] == 'a' && tok[1] == 'd' && tok[2] == 'm' && tok[3] == 'i' && tok[4] == 't' {
+            return true
+        }
+        return false
+    }
+    if n == 13 {
+        return lean_slice_eq(tok, b"native_decide")
+    }
+    false
+}
+
+// Exact Lean 4 comment-aware detection of standalone `sorry`, `admit`, or `native_decide`.
+// Single-pass state machine: handles arbitrarily nested `/- ... -/` block comments
+// (including `/--` and `/-!`) and `-- ... \n` line comments. Never falsely triggers on
+// identifiers such as `sorry_not_a_stub`, `admit2`, `sorry'`, or `my_native_decide`.
+pub fn lean_has_unproven_placeholder(src: const u8[]) -> bool {
+    n := src.len
+    i := 0
+    block_depth := 0
+    in_line_comment := false
+    tok_start := -1
+
+    for _step in 0..n {
+        if i >= n {
+            stop
+        }
+        if in_line_comment {
+            if src[i] == '\n' {
+                in_line_comment = false
+            }
+            i += 1
+            next
+        }
+        if block_depth > 0 {
+            if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+                block_depth += 1
+                i += 2
+                next
+            }
+            if src[i] == '-' && i + 1 < n && src[i + 1] == '/' {
+                block_depth -= 1
+                i += 2
+                next
+            }
+            i += 1
+            next
+        }
+        // Outside comments: check block comment start `/-`
+        if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+            if tok_start >= 0 {
+                if is_unproven_token(src[tok_start..i]) {
+                    return true
+                }
+                tok_start = -1
+            }
+            block_depth = 1
+            i += 2
+            next
+        }
+        // Outside comments: check line comment start `--`
+        if src[i] == '-' && i + 1 < n && src[i + 1] == '-' {
+            if tok_start >= 0 {
+                if is_unproven_token(src[tok_start..i]) {
+                    return true
+                }
+                tok_start = -1
+            }
+            in_line_comment = true
+            i += 2
+            next
+        }
+        if lean_is_ident_char(src[i]) {
+            if tok_start < 0 {
+                tok_start = i
+            }
+        } else if tok_start >= 0 {
+            if is_unproven_token(src[tok_start..i]) {
+                return true
+            }
+            tok_start = -1
+        }
+        i += 1
+    }
+    if tok_start >= 0 {
+        if is_unproven_token(src[tok_start..n]) {
+            return true
+        }
+    }
+    false
+}
+
+// Strip all Lean nested block comments `/- ... -/` and line comments `-- ...` (up to `\n`),
+// collapse runs of ASCII whitespace to a single `' '`, trim leading/trailing spaces,
+// and write up to `max_out` bytes into `dst`.
+pub fn lean_strip_and_collapse(src: const u8[], dst: u8[], max_out: i64) -> i64 {
+    n := src.len
+    cap := max_out
+    if cap > dst.len {
+        cap = dst.len
+    }
+    i := 0
+    block_depth := 0
+    in_line_comment := false
+    out_len := 0
+    need_space := false
+
+    for _step in 0..n {
+        if i >= n {
+            stop
+        }
+        if in_line_comment {
+            if src[i] == '\n' {
+                in_line_comment = false
+                if out_len > 0 {
+                    need_space = true
+                }
+            }
+            i += 1
+            next
+        }
+        if block_depth > 0 {
+            if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+                block_depth += 1
+                i += 2
+                next
+            }
+            if src[i] == '-' && i + 1 < n && src[i + 1] == '/' {
+                block_depth -= 1
+                i += 2
+                next
+            }
+            i += 1
+            next
+        }
+        if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+            block_depth = 1
+            i += 2
+            next
+        }
+        if src[i] == '-' && i + 1 < n && src[i + 1] == '-' {
+            in_line_comment = true
+            i += 2
+            next
+        }
+        c := src[i]
+        i += 1
+        if lean_is_space(c) {
+            if out_len > 0 {
+                need_space = true
+            }
+            next
+        }
+        if need_space {
+            if out_len < cap {
+                dst[out_len] = ' '
+                out_len += 1
+            }
+            need_space = false
+        }
+        if out_len < cap {
+            dst[out_len] = c
+            out_len += 1
+        }
+    }
+    out_len
+}
+
+// Single-pass fused Lean 4 statement scanner:
+// Simultaneously detects standalone `sorry` / `admit` / `native_decide` outside
+// nested `/- ... -/` and `-- ... \n` comments, AND strips comments + collapses
+// whitespace into `dst[0..max_out]`.
+// Returns -1 if an unproven placeholder is found anywhere in `src`; otherwise
+// returns the stripped/collapsed length (capped at `max_out`).
+pub fn lean_scan_strip_and_check(src: const u8[], dst: u8[], max_out: i64) -> i64 {
+    n := src.len
+    cap := max_out
+    if cap > dst.len {
+        cap = dst.len
+    }
+    i := 0
+    block_depth := 0
+    in_line_comment := false
+    tok_start := -1
+    out_len := 0
+    need_space := false
+
+    for _step in 0..n {
+        if i >= n {
+            stop
+        }
+        if in_line_comment {
+            if src[i] == '\n' {
+                in_line_comment = false
+                if out_len > 0 {
+                    need_space = true
+                }
+            }
+            i += 1
+            next
+        }
+        if block_depth > 0 {
+            if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+                block_depth += 1
+                i += 2
+                next
+            }
+            if src[i] == '-' && i + 1 < n && src[i + 1] == '/' {
+                block_depth -= 1
+                i += 2
+                next
+            }
+            i += 1
+            next
+        }
+        if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+            if tok_start >= 0 {
+                if is_unproven_token(src[tok_start..i]) {
+                    return -1
+                }
+                tok_start = -1
+            }
+            block_depth = 1
+            i += 2
+            next
+        }
+        if src[i] == '-' && i + 1 < n && src[i + 1] == '-' {
+            if tok_start >= 0 {
+                if is_unproven_token(src[tok_start..i]) {
+                    return -1
+                }
+                tok_start = -1
+            }
+            in_line_comment = true
+            i += 2
+            next
+        }
+        c := src[i]
+        if lean_is_ident_char(c) {
+            if tok_start < 0 {
+                tok_start = i
+            }
+        } else if tok_start >= 0 {
+            if is_unproven_token(src[tok_start..i]) {
+                return -1
+            }
+            tok_start = -1
+        }
+        i += 1
+        if lean_is_space(c) {
+            if out_len > 0 {
+                need_space = true
+            }
+            next
+        }
+        if need_space {
+            if out_len < cap {
+                dst[out_len] = ' '
+                out_len += 1
+            }
+            need_space = false
+        }
+        if out_len < cap {
+            dst[out_len] = c
+            out_len += 1
+        }
+    }
+    if tok_start >= 0 {
+        if is_unproven_token(src[tok_start..n]) {
+            return -1
+        }
+    }
+    out_len
+}
+
+// Single-pass fused Lean 4 proof/body scanner:
+// Simultaneously checks the entire `src` for standalone `sorry` / `admit` / `native_decide`
+// outside nested `/- ... -/` and `-- ... \n` comments, AND computes the exact
+// comment-stripped, whitespace-collapsed length capped at `max_out` (zero buffer writes).
+// Returns -1 if an unproven placeholder is found; otherwise returns `body_clean_len`.
+pub fn lean_scan_len_and_check(src: const u8[], max_out: i64) -> i64 {
+    n := src.len
+    i := 0
+    block_depth := 0
+    in_line_comment := false
+    tok_start := -1
+    out_len := 0
+    need_space := false
+
+    for _step in 0..n {
+        if i >= n {
+            stop
+        }
+        if in_line_comment {
+            if src[i] == '\n' {
+                in_line_comment = false
+                if out_len > 0 {
+                    need_space = true
+                }
+            }
+            i += 1
+            next
+        }
+        if block_depth > 0 {
+            if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+                block_depth += 1
+                i += 2
+                next
+            }
+            if src[i] == '-' && i + 1 < n && src[i + 1] == '/' {
+                block_depth -= 1
+                i += 2
+                next
+            }
+            i += 1
+            next
+        }
+        if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+            if tok_start >= 0 {
+                if is_unproven_token(src[tok_start..i]) {
+                    return -1
+                }
+                tok_start = -1
+            }
+            block_depth = 1
+            i += 2
+            next
+        }
+        if src[i] == '-' && i + 1 < n && src[i + 1] == '-' {
+            if tok_start >= 0 {
+                if is_unproven_token(src[tok_start..i]) {
+                    return -1
+                }
+                tok_start = -1
+            }
+            in_line_comment = true
+            i += 2
+            next
+        }
+        c := src[i]
+        if lean_is_ident_char(c) {
+            if tok_start < 0 {
+                tok_start = i
+            }
+        } else if tok_start >= 0 {
+            if is_unproven_token(src[tok_start..i]) {
+                return -1
+            }
+            tok_start = -1
+        }
+        i += 1
+        if lean_is_space(c) {
+            if out_len > 0 {
+                need_space = true
+            }
+            next
+        }
+        if need_space {
+            if out_len < max_out {
+                out_len += 1
+            }
+            need_space = false
+        }
+        if out_len < max_out {
+            out_len += 1
+        }
+    }
+    if tok_start >= 0 {
+        if is_unproven_token(src[tok_start..n]) {
+            return -1
+        }
+    }
+    out_len
+}
+
+// Compute the exact length of comment-stripped, whitespace-collapsed `src` capped at `max_out`
+// without writing to any output buffer (zero memory traffic on hot path).
+pub fn lean_stripped_collapsed_len(src: const u8[], max_out: i64) -> i64 {
+    n := src.len
+    i := 0
+    block_depth := 0
+    in_line_comment := false
+    out_len := 0
+    need_space := false
+
+    for _step in 0..n {
+        if i >= n {
+            stop
+        }
+        if in_line_comment {
+            if src[i] == '\n' {
+                in_line_comment = false
+                if out_len > 0 {
+                    need_space = true
+                }
+            }
+            i += 1
+            next
+        }
+        if block_depth > 0 {
+            if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+                block_depth += 1
+                i += 2
+                next
+            }
+            if src[i] == '-' && i + 1 < n && src[i + 1] == '/' {
+                block_depth -= 1
+                i += 2
+                next
+            }
+            i += 1
+            next
+        }
+        if src[i] == '/' && i + 1 < n && src[i + 1] == '-' {
+            block_depth = 1
+            i += 2
+            next
+        }
+        if src[i] == '-' && i + 1 < n && src[i + 1] == '-' {
+            in_line_comment = true
+            i += 2
+            next
+        }
+        c := src[i]
+        i += 1
+        if lean_is_space(c) {
+            if out_len > 0 {
+                need_space = true
+            }
+            next
+        }
+        if need_space {
+            if out_len < max_out {
+                out_len += 1
+            }
+            need_space = false
+        }
+        if out_len < max_out {
+            out_len += 1
+        }
+        if out_len >= max_out {
+            return max_out
+        }
+    }
+    out_len
+}
+
+fn match_word_prefix(buf: const u8[], pos: i64, word: const u8[]) -> bool {
+    wlen := word.len
+    if pos + wlen > buf.len {
+        return false
+    }
+    for j in 0..wlen {
+        if buf[pos + j] != word[j] {
+            return false
+        }
+    }
+    if pos + wlen < buf.len && buf[pos + wlen] != ' ' {
+        return false
+    }
+    true
+}
+
+fn match_decl_modifier(buf: const u8[], pos: i64) -> i64 {
+    if match_word_prefix(buf, pos, b"private") {
+        return 7
+    }
+    if match_word_prefix(buf, pos, b"protected") {
+        return 9
+    }
+    if match_word_prefix(buf, pos, b"noncomputable") {
+        return 13
+    }
+    if match_word_prefix(buf, pos, b"partial") {
+        return 7
+    }
+    if match_word_prefix(buf, pos, b"unsafe") {
+        return 6
+    }
+    if match_word_prefix(buf, pos, b"local") {
+        return 5
+    }
+    if match_word_prefix(buf, pos, b"scoped") {
+        return 6
+    }
+    0
+}
+
+fn match_decl_kind_kw(buf: const u8[], pos: i64) -> i64 {
+    if match_word_prefix(buf, pos, b"theorem") {
+        return 7
+    }
+    if match_word_prefix(buf, pos, b"lemma") {
+        return 5
+    }
+    if match_word_prefix(buf, pos, b"def") {
+        return 3
+    }
+    if match_word_prefix(buf, pos, b"structure") {
+        return 9
+    }
+    if match_word_prefix(buf, pos, b"abbrev") {
+        return 6
+    }
+    if match_word_prefix(buf, pos, b"inductive") {
+        return 9
+    }
+    if match_word_prefix(buf, pos, b"class") {
+        return 5
+    }
+    if match_word_prefix(buf, pos, b"axiom") {
+        return 5
+    }
+    if match_word_prefix(buf, pos, b"conjecture") {
+        return 10
+    }
+    0
+}
+
+fn skip_leading_attrs_and_ws(buf: const u8[], start: i64, n: i64) -> i64 {
+    pos := start
+    for _ws in start..n {
+        if pos >= n || !lean_is_space(buf[pos]) {
+            stop
+        }
+        pos += 1
+    }
+    for _blk in 0..64 {
+        if pos + 1 >= n || buf[pos] != '@' || buf[pos + 1] != '[' {
+            stop
+        }
+        found_close := -1
+        for j in (pos + 2)..n {
+            if buf[j] == ']' {
+                found_close = j
+                stop
+            }
+        }
+        if found_close < 0 {
+            stop
+        }
+        pos = found_close + 1
+        for _sp in pos..n {
+            if pos >= n || !lean_is_space(buf[pos]) {
+                stop
+            }
+            pos += 1
+        }
+    }
+    pos
+}
+
+// Strip leading declaration header `(@[...]\s*)*(modifiers\s+)*(kind)\s+(name)\s*`
+// in-place from an already comment-stripped, whitespace-collapsed buffer `dst[0..n]`.
+pub fn lean_strip_decl_header_inplace(dst: u8[], n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    pos := skip_leading_attrs_and_ws(dst[0..n], 0, n)
+    for _mod in 0..16 {
+        if pos >= n {
+            stop
+        }
+        mlen := match_decl_modifier(dst[0..n], pos)
+        if mlen == 0 {
+            stop
+        }
+        if pos + mlen < n && dst[pos + mlen] == ' ' {
+            pos = pos + mlen + 1
+        } else {
+            stop
+        }
+    }
+    klen := match_decl_kind_kw(dst[0..n], pos)
+    if klen > 0 && pos + klen < n && dst[pos + klen] == ' ' {
+        name_start := pos + klen + 1
+        name_end := name_start
+        for j in name_start..n {
+            if !lean_is_decl_name_char(dst[j]) {
+                stop
+            }
+            name_end = j + 1
+        }
+        if name_end > name_start {
+            rest := name_end
+            for j in name_end..n {
+                if dst[j] != ' ' {
+                    stop
+                }
+                rest = j + 1
+            }
+            new_len := n - rest
+            for k in 0..new_len {
+                dst[k] = dst[rest + k]
+            }
+            return new_len
+        }
+    }
+    n
+}
+
+// Compute the canonical signature key matching `unify_streaming.py`'s `fast_extract_sig_key`:
+// 1) Strip comments & collapse whitespace.
+// 2) If prefix matches `(@[...]\s*)*(modifiers\s+)*(kind)\s+(name)`, strip that header & trim.
+pub fn lean_extract_sig_key(stmt_raw: const u8[], dst: u8[], max_out: i64) -> i64 {
+    n := lean_strip_and_collapse(stmt_raw, dst, max_out)
+    lean_strip_decl_header_inplace(dst, n)
+}
+
+// Check if raw statement contains a `/-- ... -/` docstring with >= 30 trimmed characters.
+pub fn lean_has_real_doc(stmt_raw: const u8[]) -> bool {
+    n := stmt_raw.len
+    if n < 5 {
+        return false
+    }
+    limit := n - 2
+    for i in 0..limit {
+        if stmt_raw[i] == '/' && stmt_raw[i + 1] == '-' && stmt_raw[i + 2] == '-' {
+            start := i + 3
+            close_pos := -1
+            for j in start..(n - 1) {
+                if stmt_raw[j] == '-' && stmt_raw[j + 1] == '/' {
+                    close_pos = j
+                    stop
+                }
+            }
+            if close_pos < 0 {
+                return false
+            }
+            a := start
+            for k in start..close_pos {
+                if !lean_is_space(stmt_raw[k]) {
+                    stop
+                }
+                a = k + 1
+            }
+            b := close_pos
+            for _t in a..close_pos {
+                if b <= a || !lean_is_space(stmt_raw[b - 1]) {
+                    stop
+                }
+                b -= 1
+            }
+            return (b - a) >= 30
+        }
+    }
+    false
+}
+
+// Check if raw statement starts (after optional whitespace and `@[...]` attrs) with `private\b`.
+pub fn lean_is_private_decl(stmt_raw: const u8[]) -> bool {
+    n := stmt_raw.len
+    pos := skip_leading_attrs_and_ws(stmt_raw, 0, n)
+    if pos + 7 > n {
+        return false
+    }
+    if !lean_slice_eq(stmt_raw[pos..pos + 7], b"private") {
+        return false
+    }
+    if pos + 7 == n {
+        return true
+    }
+    !lean_is_ident_char(stmt_raw[pos + 7])
+}
+
+// Single-pass match of `unify_and_compress.py` TEST_FIXTURE_RE and GENERATED_BULK_RE.
+pub fn lean_is_filtered_file(rel_file: const u8[]) -> bool {
+    n := rel_file.len
+    if n == 0 {
+        return false
+    }
+    for i in 0..n {
+        if rel_file[i] == '/' {
+            rem := n - i
+            if rem >= 11 && lean_slice_eq(rel_file[i..i + 11], b"/Generated/") {
+                return true
+            }
+            if rem >= 6 && lean_slice_eq_ci(rel_file[i..i + 6], b"/test/") {
+                return true
+            }
+            if rem >= 7 && lean_slice_eq_ci(rel_file[i..i + 7], b"/tests/") {
+                return true
+            }
+            if rem >= 8 && lean_slice_eq_ci(rel_file[i..i + 8], b"/golden/") {
+                return true
+            }
+            if rem >= 9 && (lean_slice_eq_ci(rel_file[i..i + 9], b"/goldens/") || lean_slice_eq_ci(rel_file[i..i + 9], b"/example/")) {
+                return true
+            }
+            if rem >= 10 && lean_slice_eq_ci(rel_file[i..i + 10], b"/examples/") {
+                return true
+            }
+            if rem >= 11 && lean_slice_eq_ci(rel_file[i..i + 11], b"/benchmark/") {
+                return true
+            }
+            if rem >= 12 && lean_slice_eq_ci(rel_file[i..i + 12], b"/benchmarks/") {
+                return true
+            }
+        }
+    }
+    if lean_ends_with_ci(rel_file, b"goldens.lean") {
+        return true
+    }
+    if lean_ends_with_ci(rel_file, b"benchmarks.lean") {
+        return true
+    }
+    false
+}
+
+pub fn lean_is_stub_kind(kind: const u8[]) -> bool {
+    lean_slice_eq(kind, b"axiom") || lean_slice_eq(kind, b"conjecture") || lean_slice_eq(kind, b"prover_repo_doc")
+}
+
+// Deterministic Tier-1 / Tier-2 classification & integer priority score.
+// Returns packed `(tier << 32) | score` (zero floats).
+pub fn lean_classify_tier_score(
+    kind: const u8[],
+    stmt_raw: const u8[],
+    stmt_clean_len: i64,
+    body_clean_len: i64,
+) -> i64 {
+    if lean_slice_eq(kind, b"axiom") || lean_slice_eq(kind, b"conjecture") {
+        return (2i64 << 32i64)
+    }
+    is_priv := lean_is_private_decl(stmt_raw)
+    has_doc := lean_has_real_doc(stmt_raw)
+    capped_body := body_clean_len
+    if capped_body > 2000 {
+        capped_body = 2000
+    }
+    if is_priv && body_clean_len < 200 {
+        return (2i64 << 32i64) | 15i64
+    }
+    if lean_slice_eq(kind, b"structure") || lean_slice_eq(kind, b"class") || lean_slice_eq(kind, b"inductive") {
+        if stmt_clean_len + body_clean_len >= 120 {
+            return (1i64 << 32i64) | 130i64
+        }
+        return (2i64 << 32i64) | 30i64
+    }
+    if lean_slice_eq(kind, b"theorem") || lean_slice_eq(kind, b"lemma") {
+        if has_doc && body_clean_len >= 60 {
+            return (1i64 << 32i64) | (170i64 + capped_body / 10i64)
+        }
+        if body_clean_len >= 160 {
+            return (1i64 << 32i64) | (130i64 + capped_body / 10i64)
+        }
+        return (2i64 << 32i64) | 35i64
+    }
+    if lean_slice_eq(kind, b"def") || lean_slice_eq(kind, b"abbrev") {
+        if has_doc && body_clean_len >= 140 {
+            return (1i64 << 32i64) | 120i64
+        }
+        return (2i64 << 32i64) | 25i64
+    }
+    (2i64 << 32i64) | 20i64
+}
+
+// =========================================================================
+// Zero-Malloc Single-Pass JSONL Field Extractor & Unescaper
+// =========================================================================
+
+fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' {
+        return i64(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return i64(c - 'a') + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return i64(c - 'A') + 10
+    }
+    -1
+}
+
+fn push_utf8_cp(dst: u8[], pos: i64, cp: u32) -> i64 {
+    cap := dst.len
+    if cp < 0x80u32 {
+        if pos < cap {
+            dst[pos] = u8(cp)
+            return pos + 1
+        }
+        return pos
+    }
+    if cp < 0x800u32 {
+        if pos + 2 <= cap {
+            dst[pos] = u8(0xC0u32 | (cp >> 6u32))
+            dst[pos + 1] = u8(0x80u32 | (cp & 0x3Fu32))
+            return pos + 2
+        }
+        return pos
+    }
+    if cp < 0x10000u32 {
+        if pos + 3 <= cap {
+            dst[pos] = u8(0xE0u32 | (cp >> 12u32))
+            dst[pos + 1] = u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32))
+            dst[pos + 2] = u8(0x80u32 | (cp & 0x3Fu32))
+            return pos + 3
+        }
+        return pos
+    }
+    if pos + 4 <= cap {
+        dst[pos] = u8(0xF0u32 | (cp >> 18u32))
+        dst[pos + 1] = u8(0x80u32 | ((cp >> 12u32) & 0x3Fu32))
+        dst[pos + 2] = u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32))
+        dst[pos + 3] = u8(0x80u32 | (cp & 0x3Fu32))
+        return pos + 4
+    }
+    pos
+}
+
+fn parse_hex4(line: const u8[], pos: i64) -> i64 {
+    if pos + 4 > line.len {
+        return -1
+    }
+    d0 := hex_val(line[pos])
+    d1 := hex_val(line[pos + 1])
+    d2 := hex_val(line[pos + 2])
+    d3 := hex_val(line[pos + 3])
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+        return -1
+    }
+    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+// Read JSON string starting at opening `"` at `line[start]`, unescaping into `dst`.
+// Writes unescaped length into `out_len[0]`, returns index just after closing `"`, or -1 on error.
+fn json_read_string(line: const u8[], start: i64, dst: u8[], out_len: i64[]) -> i64 {
+    n := line.len
+    if start >= n || line[start] != 34u8 {
+        return -1
+    }
+    i := start + 1
+    w := 0
+    cap := dst.len
+    for _step in start..n {
+        if i >= n {
+            stop
+        }
+        c := line[i]
+        if c == 34u8 {
+            out_len[0] = w
+            return i + 1
+        }
+        if c == 92u8 {
+            i += 1
+            if i >= n {
+                return -1
+            }
+            esc := line[i]
+            i += 1
+            if esc == 34u8 || esc == 92u8 || esc == '/' {
+                if w < cap {
+                    dst[w] = esc
+                    w += 1
+                }
+            } else if esc == 'n' {
+                if w < cap {
+                    dst[w] = '\n'
+                    w += 1
+                }
+            } else if esc == 'r' {
+                if w < cap {
+                    dst[w] = '\r'
+                    w += 1
+                }
+            } else if esc == 't' {
+                if w < cap {
+                    dst[w] = '\t'
+                    w += 1
+                }
+            } else if esc == 'b' {
+                if w < cap {
+                    dst[w] = 8u8
+                    w += 1
+                }
+            } else if esc == 'f' {
+                if w < cap {
+                    dst[w] = 12u8
+                    w += 1
+                }
+            } else if esc == 'u' {
+                cp1 := parse_hex4(line, i)
+                if cp1 < 0 {
+                    return -1
+                }
+                i += 4
+                cp_u32 := u32(cp1)
+                if cp1 >= 0xD800 && cp1 <= 0xDBFF && i + 6 <= n && line[i] == 92u8 && line[i + 1] == 'u' {
+                    cp2 := parse_hex4(line, i + 2)
+                    if cp2 >= 0xDC00 && cp2 <= 0xDFFF {
+                        i += 6
+                        cp_u32 = 0x10000u32 + ((u32(cp1 - 0xD800) << 10u32) | u32(cp2 - 0xDC00))
+                    }
+                }
+                w = push_utf8_cp(dst, w, cp_u32)
+            } else {
+                if w < cap {
+                    dst[w] = esc
+                    w += 1
+                }
+            }
+            next
+        }
+        if w < cap {
+            dst[w] = c
+            w += 1
+        }
+        i += 1
+    }
+    -1
+}
+
+// Skip any JSON string starting at opening `"` at `line[start]`.
+fn json_skip_string(line: const u8[], start: i64) -> i64 {
+    n := line.len
+    if start >= n || line[start] != 34u8 {
+        return -1
+    }
+    i := start + 1
+    for _step in start..n {
+        if i >= n {
+            stop
+        }
+        c := line[i]
+        if c == 34u8 {
+            return i + 1
+        }
+        if c == 92u8 {
+            i += 2
+            next
+        }
+        i += 1
+    }
+    -1
+}
+
+fn json_skip_ws(line: const u8[], pos: i64) -> i64 {
+    n := line.len
+    i := pos
+    for j in pos..n {
+        if !lean_is_space(line[j]) {
+            stop
+        }
+        i = j + 1
+    }
+    i
+}
+
+// Skip an arbitrary JSON value (object, array, string, number, bool, null).
+fn json_skip_value(line: const u8[], start: i64) -> i64 {
+    n := line.len
+    i := json_skip_ws(line, start)
+    if i >= n {
+        return -1
+    }
+    c := line[i]
+    if c == 34u8 {
+        return json_skip_string(line, i)
+    }
+    if c == '{' || c == '[' {
+        depth := 1
+        in_str := false
+        escaped := false
+        i += 1
+        for _step in i..n {
+            if i >= n {
+                stop
+            }
+            ch := line[i]
+            i += 1
+            if in_str {
+                if escaped {
+                    escaped = false
+                } else if ch == 92u8 {
+                    escaped = true
+                } else if ch == 34u8 {
+                    in_str = false
+                }
+                next
+            }
+            if ch == 34u8 {
+                in_str = true
+            } else if ch == '{' || ch == '[' {
+                depth += 1
+            } else if ch == '}' || ch == ']' {
+                depth -= 1
+                if depth == 0 {
+                    return i
+                }
+            }
+        }
+        return -1
+    }
+    end_pos := i
+    for j in i..n {
+        ch := line[j]
+        if ch == ',' || ch == '}' || ch == ']' || lean_is_space(ch) {
+            stop
+        }
+        end_pos = j + 1
+    }
+    end_pos
+}
+
+fn json_parse_int_or_bool(line: const u8[], start: i64, out_val: i64[]) -> i64 {
+    n := line.len
+    i := json_skip_ws(line, start)
+    if i >= n {
+        return -1
+    }
+    if line[i] == 't' && i + 4 <= n && lean_slice_eq(line[i..i + 4], b"true") {
+        out_val[0] = 1
+        return i + 4
+    }
+    if line[i] == 'f' && i + 5 <= n && lean_slice_eq(line[i..i + 5], b"false") {
+        out_val[0] = 0
+        return i + 5
+    }
+    if line[i] == 'n' && i + 4 <= n && lean_slice_eq(line[i..i + 4], b"null") {
+        out_val[0] = 0
+        return i + 4
+    }
+    neg := false
+    if line[i] == '-' {
+        neg = true
+        i += 1
+    }
+    val := 0
+    end_pos := i
+    for j in i..n {
+        ch := line[j]
+        if ch < '0' || ch > '9' {
+            stop
+        }
+        val = val * 10 + i64(ch - '0')
+        end_pos = j + 1
+    }
+    if neg {
+        val = -val
+    }
+    out_val[0] = val
+    end_pos
+}
+
+fn parse_metadata_object(
+    line: const u8[],
+    start: i64,
+    repo_buf: u8[],
+    file_buf: u8[],
+    kind_buf: u8[],
+    name_buf: u8[],
+    lens: &JsonlRecordLens,
+) -> i64 {
+    n := line.len
+    i := json_skip_ws(line, start)
+    if i >= n || line[i] != '{' {
+        return json_skip_value(line, i)
+    }
+    i += 1
+    key_buf: u8[64] := uninit
+    tmp_len := [0i64; 1]
+    for _field in 0..n {
+        if i >= n {
+            return -1
+        }
+        i = json_skip_ws(line, i)
+        if i >= n {
+            return -1
+        }
+        if line[i] == '}' {
+            return i + 1
+        }
+        if line[i] == ',' {
+            i += 1
+            next
+        }
+        if line[i] != 34u8 {
+            return -1
+        }
+        tmp_len[0] = 0
+        i = json_read_string(line, i, key_buf[0..64], tmp_len[0..1])
+        if i < 0 {
+            return -1
+        }
+        klen := tmp_len[0]
+        i = json_skip_ws(line, i)
+        if i >= n || line[i] != ':' {
+            return -1
+        }
+        i = json_skip_ws(line, i + 1)
+        if i >= n {
+            return -1
+        }
+        key_slice := key_buf[0..klen]
+        if line[i] == 34u8 && lean_slice_eq(key_slice, b"repo") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, repo_buf, tmp_len[0..1])
+            lens.repo_len = tmp_len[0]
+        } else if line[i] == 34u8 && lean_slice_eq(key_slice, b"file") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, file_buf, tmp_len[0..1])
+            lens.file_len = tmp_len[0]
+        } else if line[i] == 34u8 && lean_slice_eq(key_slice, b"kind") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, kind_buf, tmp_len[0..1])
+            lens.kind_len = tmp_len[0]
+        } else if line[i] == 34u8 && lean_slice_eq(key_slice, b"name") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, name_buf, tmp_len[0..1])
+            lens.name_len = tmp_len[0]
+        } else {
+            i = json_skip_value(line, i)
+        }
+        if i < 0 {
+            return -1
+        }
+    }
+    -1
+}
+
+// Parse one JSONL record line into caller-supplied fixed buffers (zero malloc).
+pub fn jsonl_parse_record(
+    line: const u8[],
+    doc_id_buf: u8[],
+    source_buf: u8[],
+    repo_buf: u8[],
+    file_buf: u8[],
+    kind_buf: u8[],
+    name_buf: u8[],
+    stmt_buf: u8[],
+    body_buf: u8[],
+    lens: &JsonlRecordLens,
+) -> bool {
+    lens.valid = false
+    lens.verified = 0
+    lens.doc_id_len = 0
+    lens.source_len = 0
+    lens.repo_len = 0
+    lens.file_len = 0
+    lens.kind_len = 0
+    lens.name_len = 0
+    lens.stmt_len = 0
+    lens.body_len = 0
+
+    n := line.len
+    i := json_skip_ws(line, 0)
+    if i >= n || line[i] != '{' {
+        return false
+    }
+    i += 1
+    key_buf: u8[64] := uninit
+    tmp_len := [0i64; 1]
+    tmp_int := [0i64; 1]
+
+    for _field in 0..n {
+        if i >= n {
+            return false
+        }
+        i = json_skip_ws(line, i)
+        if i >= n {
+            return false
+        }
+        if line[i] == '}' {
+            lens.valid = true
+            return true
+        }
+        if line[i] == ',' {
+            i += 1
+            next
+        }
+        if line[i] != 34u8 {
+            return false
+        }
+        tmp_len[0] = 0
+        i = json_read_string(line, i, key_buf[0..64], tmp_len[0..1])
+        if i < 0 {
+            return false
+        }
+        klen := tmp_len[0]
+        i = json_skip_ws(line, i)
+        if i >= n || line[i] != ':' {
+            return false
+        }
+        i = json_skip_ws(line, i + 1)
+        if i >= n {
+            return false
+        }
+        key_slice := key_buf[0..klen]
+        if line[i] == 34u8 && lean_slice_eq(key_slice, b"doc_id") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, doc_id_buf, tmp_len[0..1])
+            lens.doc_id_len = tmp_len[0]
+        } else if line[i] == 34u8 && lean_slice_eq(key_slice, b"source") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, source_buf, tmp_len[0..1])
+            lens.source_len = tmp_len[0]
+        } else if line[i] == 34u8 && lean_slice_eq(key_slice, b"statement") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, stmt_buf, tmp_len[0..1])
+            lens.stmt_len = tmp_len[0]
+        } else if line[i] == 34u8 && lean_slice_eq(key_slice, b"proof_or_body") {
+            tmp_len[0] = 0
+            i = json_read_string(line, i, body_buf, tmp_len[0..1])
+            lens.body_len = tmp_len[0]
+        } else if lean_slice_eq(key_slice, b"verified") {
+            tmp_int[0] = 0
+            i = json_parse_int_or_bool(line, i, tmp_int[0..1])
+            lens.verified = tmp_int[0]
+        } else if lean_slice_eq(key_slice, b"metadata") {
+            i = parse_metadata_object(line, i, repo_buf, file_buf, kind_buf, name_buf, &lens)
+        } else {
+            i = json_skip_value(line, i)
+        }
+        if i < 0 {
+            return false
+        }
+    }
+    false
+}
