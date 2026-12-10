@@ -79,6 +79,12 @@ from zclang.typesys import (
     is_unsigned_int_type,
     parse_int_prim_name,
 )
+from zclang.sos_cert import (
+    Poly,
+    SosLdlCertificate,
+    prove_quadratic_nonneg,
+    verify_int_scaled_cert,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1101,6 +1107,328 @@ def prove_linear_implication_elina(
     }
 
 
+def _aff_to_poly(aff: _Aff, poly_env: Optional[Mapping[str, Poly]] = None) -> Poly:
+    """Convert an exact integer affine form `_Aff` to an exact rational `Poly`."""
+    acc = Poly.const(aff.const)
+    for k, v in aff.coeffs:
+        if v == 0:
+            continue
+        if poly_env is not None and k in poly_env:
+            acc = acc.add(poly_env[k].scale(v))
+        else:
+            acc = acc.add(Poly.var(k).scale(v))
+    return acc
+
+
+def _poly_to_aff(poly: Poly) -> Optional[_Aff]:
+    """Convert an exact degree-<=1 integer `Poly` back to `_Aff`, or `None`."""
+    if poly.degree() > 1:
+        return None
+    const = 0
+    coeffs: Dict[str, int] = {}
+    for m, c in poly.terms:
+        if c.denominator != 1:
+            return None
+        ci = int(c.numerator)
+        if not m:
+            const = ci
+        elif len(m) == 1 and m[0][1] == 1:
+            coeffs[m[0][0]] = ci
+        else:
+            return None
+    return _Aff.from_dict(coeffs, const)
+
+
+def _ineq_to_guard_poly(inq: _Ineq) -> Poly:
+    """Convert linear inequality `c^T x <= rhs` into nonnegative guard `rhs - c^T x >= 0`."""
+    d: Dict[Tuple[Tuple[str, int], ...], Fraction] = {}
+    if inq.rhs != 0:
+        d[()] = Fraction(inq.rhs, 1)
+    for k, v in inq.coeffs:
+        if v != 0:
+            d[((k, 1),)] = Fraction(-v, 1)
+    return Poly.from_dict(d)
+
+
+def _prove_poly_in_range(
+    premises: Sequence[_Ineq],
+    quad_premises: Sequence[Poly],
+    poly: Poly,
+    lo: int,
+    hi: int,
+) -> bool:
+    """Prove `lo <= poly <= hi` over Z (used as strict fail-closed unsigned wraparound guard)."""
+    aff = _poly_to_aff(poly)
+    if aff is not None:
+        return _prove_aff_in_range(premises, aff, lo, hi)
+    if poly.degree() > 2:
+        return False
+    lin_guards = [_ineq_to_guard_poly(inq) for inq in premises]
+    lo_cert = prove_quadratic_nonneg(
+        poly.sub(Poly.const(lo)),
+        linear_guards=lin_guards,
+        quad_guards=quad_premises,
+    )
+    if lo_cert is None:
+        return False
+    hi_cert = prove_quadratic_nonneg(
+        Poly.const(hi).sub(poly),
+        linear_guards=lin_guards,
+        quad_guards=quad_premises,
+    )
+    return hi_cert is not None
+
+
+def _polynomialize_arith(
+    expr: Expr,
+    env: Mapping[str, _Aff],
+    poly_env: Mapping[str, Poly],
+    *,
+    tc: Optional[TypeCheckResult] = None,
+    premises: Sequence[_Ineq] = (),
+    quad_premises: Sequence[Poly] = (),
+    max_deg: int = 2,
+) -> Optional[Poly]:
+    """Extract an exact degree-<=`max_deg` integer polynomial, strictly fail-closed on unsigned wraparound."""
+    if isinstance(expr, LitExpr):
+        if expr.kind == "int" and isinstance(expr.value, int):
+            return Poly.const(expr.value)
+        return None
+    if isinstance(expr, IdentExpr):
+        if expr.name in poly_env:
+            p = poly_env[expr.name]
+            return p if p.degree() <= max_deg else None
+        if expr.name in env:
+            p = _aff_to_poly(env[expr.name], poly_env)
+            return p if p.degree() <= max_deg else None
+        return Poly.var(expr.name)
+    if isinstance(expr, UnaryExpr) and expr.op == "-":
+        sub = _polynomialize_arith(
+            expr.operand,
+            env,
+            poly_env,
+            tc=tc,
+            premises=premises,
+            quad_premises=quad_premises,
+            max_deg=max_deg,
+        )
+        return sub.neg() if sub is not None else None
+    if isinstance(expr, CastExpr):
+        sub = _polynomialize_arith(
+            expr.expr,
+            env,
+            poly_env,
+            tc=tc,
+            premises=premises,
+            quad_premises=quad_premises,
+            max_deg=max_deg,
+        )
+        if sub is None:
+            return None
+        tgt_bounds = _cast_target_bounds(expr, tc)
+        if tgt_bounds is None:
+            return None
+        t_min, t_max = tgt_bounds
+        if sub.degree() == 0:
+            val = sub.coeff(())
+            if val.denominator == 1 and t_min <= int(val.numerator) <= t_max:
+                return sub
+            return None
+        src_bounds: Optional[Tuple[int, int]] = None
+        if tc is not None:
+            src_bounds = _int_bounds_of_type(tc.expr_types.get(id(expr.expr)))
+        if src_bounds is not None and t_min <= src_bounds[0] and src_bounds[1] <= t_max:
+            return sub
+        if _prove_poly_in_range(premises, quad_premises, sub, t_min, t_max):
+            return sub
+        return None
+    if isinstance(expr, BinExpr) and expr.op in ("+", "-", "*"):
+        lp = _polynomialize_arith(
+            expr.left,
+            env,
+            poly_env,
+            tc=tc,
+            premises=premises,
+            quad_premises=quad_premises,
+            max_deg=max_deg,
+        )
+        rp = _polynomialize_arith(
+            expr.right,
+            env,
+            poly_env,
+            tc=tc,
+            premises=premises,
+            quad_premises=quad_premises,
+            max_deg=max_deg,
+        )
+        if lp is None or rp is None:
+            return None
+        if expr.op == "+":
+            cand = lp.add(rp)
+        elif expr.op == "-":
+            cand = lp.sub(rp)
+        else:
+            if lp.degree() + rp.degree() > max_deg:
+                return None
+            cand = lp.mul(rp)
+        if cand.degree() > max_deg:
+            return None
+        # Strict fail-closed unsigned wraparound guard (mirrors `_linearize_arith`)!
+        if tc is not None:
+            res_ty = (
+                tc.expr_types.get(id(expr))
+                or tc.expr_types.get(id(expr.left))
+                or tc.expr_types.get(id(expr.right))
+            )
+            if res_ty is not None and is_unsigned_int_type(res_ty):
+                op_bounds = _wrapping_op_bounds(expr, tc)
+                if op_bounds is None:
+                    return None
+                if not _prove_poly_in_range(premises, quad_premises, cand, op_bounds[0], op_bounds[1]):
+                    return None
+        return cand
+    return None
+
+
+def _extract_sos_ineq_polys(
+    expr: Expr,
+    env: Mapping[str, _Aff],
+    poly_env: Mapping[str, Poly],
+    *,
+    tc: Optional[TypeCheckResult] = None,
+    premises: Sequence[_Ineq] = (),
+    quad_premises: Sequence[Poly] = (),
+    allow_eq: bool = False,
+) -> Optional[List[Poly]]:
+    """Extract conjunctive degree-<=2 polynomial non-negativity goals `P_k(x) >= 0` over Z.
+
+    For `ensures`/`requires` goals (`allow_eq=False`), only order inequalities (`<`, `<=`, `>`, `>=`)
+    are accepted by the SOS fallback; nonlinear equalities (`==`) remain Tier-3 fail-closed.
+    """
+    if isinstance(expr, LitExpr) and expr.kind == "bool":
+        return [] if bool(expr.value) else None
+    if isinstance(expr, ChainedCmpExpr):
+        out: List[Poly] = []
+        for idx, op in enumerate(expr.ops):
+            sub = BinExpr(op=op, left=expr.operands[idx], right=expr.operands[idx + 1], span=expr.span)
+            sp = _extract_sos_ineq_polys(
+                sub,
+                env,
+                poly_env,
+                tc=tc,
+                premises=premises,
+                quad_premises=quad_premises,
+                allow_eq=allow_eq,
+            )
+            if sp is None:
+                return None
+            out.extend(sp)
+        return out
+    if isinstance(expr, BinExpr):
+        if expr.op in ("and", "&&"):
+            lp = _extract_sos_ineq_polys(
+                expr.left,
+                env,
+                poly_env,
+                tc=tc,
+                premises=premises,
+                quad_premises=quad_premises,
+                allow_eq=allow_eq,
+            )
+            rp = _extract_sos_ineq_polys(
+                expr.right,
+                env,
+                poly_env,
+                tc=tc,
+                premises=premises,
+                quad_premises=quad_premises,
+                allow_eq=allow_eq,
+            )
+            if lp is None or rp is None:
+                return None
+            return lp + rp
+        if expr.op in ("<", "<=", ">", ">=") or (allow_eq and expr.op == "=="):
+            lp = _polynomialize_arith(
+                expr.left,
+                env,
+                poly_env,
+                tc=tc,
+                premises=premises,
+                quad_premises=quad_premises,
+                max_deg=2,
+            )
+            rp = _polynomialize_arith(
+                expr.right,
+                env,
+                poly_env,
+                tc=tc,
+                premises=premises,
+                quad_premises=quad_premises,
+                max_deg=2,
+            )
+            if lp is None or rp is None:
+                return None
+            one = Poly.const(1)
+            if expr.op == ">=":
+                return [lp.sub(rp)]
+            if expr.op == "<=":
+                return [rp.sub(lp)]
+            if expr.op == ">":
+                return [lp.sub(rp).sub(one)]
+            if expr.op == "<":
+                return [rp.sub(lp).sub(one)]
+            # allow_eq and expr.op == "=="
+            return [lp.sub(rp), rp.sub(lp)]
+    return None
+
+
+def _try_prove_implication_sos(
+    premises: Sequence[_Ineq],
+    goal_expr: Expr,
+    env: Mapping[str, _Aff],
+    *,
+    poly_env: Mapping[str, Poly],
+    quad_premises: Sequence[Poly],
+    kind: str,
+    fn_name: str,
+    obligation_text: str,
+    tc: Optional[TypeCheckResult] = None,
+) -> Optional[Tuple[str, List[Dict[str, Any]], Optional[Dict[str, int]], int, str]]:
+    """Exact rational SOS-LDL^T + Positivstellensatz fallback when linear Farkas returns RUNTIME."""
+    target_polys = _extract_sos_ineq_polys(
+        goal_expr,
+        env,
+        poly_env,
+        tc=tc,
+        premises=premises,
+        quad_premises=quad_premises,
+        allow_eq=False,
+    )
+    if target_polys is None or not target_polys:
+        return None
+
+    lin_guards = [_ineq_to_guard_poly(inq) for inq in premises]
+    sos_certs: List[Dict[str, Any]] = []
+    for tpoly in target_polys:
+        cert = prove_quadratic_nonneg(
+            tpoly,
+            linear_guards=lin_guards,
+            quad_guards=quad_premises,
+        )
+        if cert is None or not cert.verify() or not verify_int_scaled_cert(cert.to_int_scaled()):
+            return None
+        sos_certs.append(
+            {
+                "kind": kind,
+                "fn": fn_name,
+                "obligation": obligation_text,
+                "proof_method": "sos_ldl",
+                "cert": cert.to_json_dict(),
+            }
+        )
+    return TIER_PROVED, sos_certs, None, 0, "sos_ldl_proved"
+
+
 def _prove_implication(
     premises: Sequence[_Ineq],
     goal_expr: Expr,
@@ -1113,14 +1441,31 @@ def _prove_implication(
     havoc_syms: FrozenSet[str] = frozenset(),
     result_abstracted: bool = False,
     elina_stats: Optional[Dict[str, int]] = None,
+    poly_env: Optional[Mapping[str, Poly]] = None,
+    quad_premises: Sequence[Poly] = (),
 ) -> Tuple[str, List[Dict[str, Any]], Optional[Dict[str, int]], int, str]:
-    """Prove `premises => goal_expr` over Z^d using ELINA component-split + Farkas/CG.
+    """Prove `premises => goal_expr` over Z^d using ELINA component-split + Farkas/CG + SOS-LDL^T fallback.
 
     Returns `(status, certs, counterexample, total_cg_cuts, reason)`.
     """
+    eff_poly_env: Mapping[str, Poly] = poly_env if poly_env is not None else {}
+
     # Negate goal into DNF: to prove `premises => goal`, EVERY disjunct of `premises ∧ ¬goal` must be UNSAT!
     neg_dnf = _linearize_bool_dnf(goal_expr, env, negated=True, tc=tc, premises=premises)
     if neg_dnf is None:
+        sos_res = _try_prove_implication_sos(
+            premises,
+            goal_expr,
+            env,
+            poly_env=eff_poly_env,
+            quad_premises=quad_premises,
+            kind=kind,
+            fn_name=fn_name,
+            obligation_text=obligation_text,
+            tc=tc,
+        )
+        if sos_res is not None:
+            return sos_res
         return TIER_RUNTIME, [], None, 0, "nonlinear_or_unsupported_contract"
 
     certs: List[Dict[str, Any]] = []
@@ -1146,9 +1491,35 @@ def _prove_implication(
             for inq in neg_conj:
                 neg_vars.update(inq.vars())
             if (sys_vars & havoc_syms) or (result_abstracted and "result" in neg_vars):
+                sos_res = _try_prove_implication_sos(
+                    premises,
+                    goal_expr,
+                    env,
+                    poly_env=eff_poly_env,
+                    quad_premises=quad_premises,
+                    kind=kind,
+                    fn_name=fn_name,
+                    obligation_text=obligation_text,
+                    tc=tc,
+                )
+                if sos_res is not None:
+                    return sos_res
                 return TIER_RUNTIME, [], None, total_cg, "overapproximated_or_unlinearized_state"
             return TIER_VIOLATED, [], cex, total_cg, "counterexample_found"
         if st == "UNKNOWN_INTEGRALITY_GAP":
+            sos_res = _try_prove_implication_sos(
+                premises,
+                goal_expr,
+                env,
+                poly_env=eff_poly_env,
+                quad_premises=quad_premises,
+                kind=kind,
+                fn_name=fn_name,
+                obligation_text=obligation_text,
+                tc=tc,
+            )
+            if sos_res is not None:
+                return sos_res
             return TIER_RUNTIME, [], None, total_cg, "unknown_integrality_gap"
         assert cert_payload is not None
         cert_entry: Dict[str, Any] = {
@@ -1176,6 +1547,8 @@ class _PathState:
     env: Dict[str, _Aff]
     fresh_counter: int = 0
     havoc_syms: FrozenSet[str] = frozenset()
+    poly_env: Dict[str, Poly] = field(default_factory=dict)
+    quad_premises: Tuple[Poly, ...] = ()
 
     def clone_with(
         self,
@@ -1184,10 +1557,16 @@ class _PathState:
         set_var: Optional[Tuple[str, _Aff]] = None,
         fresh_inc: int = 0,
         add_havoc_syms: Sequence[str] = (),
+        set_poly: Optional[Tuple[str, Poly]] = None,
+        add_quad_premises: Sequence[Poly] = (),
     ) -> _PathState:
         new_env = dict(self.env)
+        new_poly_env = dict(self.poly_env)
         if set_var is not None:
             new_env[set_var[0]] = set_var[1]
+            new_poly_env.pop(set_var[0], None)
+        if set_poly is not None:
+            new_poly_env[set_poly[0]] = set_poly[1]
         new_havocs = (
             self.havoc_syms | frozenset(add_havoc_syms)
             if add_havoc_syms
@@ -1198,6 +1577,8 @@ class _PathState:
             env=new_env,
             fresh_counter=self.fresh_counter + fresh_inc,
             havoc_syms=new_havocs,
+            poly_env=new_poly_env,
+            quad_premises=self.quad_premises + tuple(add_quad_premises),
         )
 
 
@@ -1346,11 +1727,13 @@ class _ContractVerifier:
         if not var_names:
             return ps
         new_env = dict(ps.env)
+        new_poly_env = dict(ps.poly_env)
         extra_premises: List[_Ineq] = []
         new_havocs: List[str] = []
         for v in sorted(var_names):
             sym = self._fresh_sym(v)
             new_env[v] = _Aff.var(sym)
+            new_poly_env.pop(v, None)
             new_havocs.append(sym)
             vty = self._fn_var_types.get(v)
             if vty is not None:
@@ -1360,6 +1743,8 @@ class _ContractVerifier:
             env=new_env,
             fresh_counter=ps.fresh_counter,
             havoc_syms=ps.havoc_syms | frozenset(new_havocs),
+            poly_env=new_poly_env,
+            quad_premises=ps.quad_premises,
         )
 
     def _havoc_var_in_state(self, ps: _PathState, var_name: str) -> _PathState:
@@ -1618,7 +2003,17 @@ class _ContractVerifier:
         for req_e in fdef.requires:
             dnf = _linearize_bool_dnf(req_e, init_env, negated=False, tc=self.tc, premises=base_premises)
             if dnf is None:
-                # Non-linear requires: mark as runtime checked at entry
+                # Non-linear requires: extract exact degree-<=2 polynomial guards for SOS fallback
+                quad_guards = _extract_sos_ineq_polys(
+                    req_e,
+                    init_env,
+                    {},
+                    tc=self.tc,
+                    premises=base_premises,
+                    allow_eq=True,
+                )
+                if quad_guards:
+                    states = [st.clone_with(add_quad_premises=quad_guards) for st in states]
                 self.runtime_expr_ids.add(id(req_e))
                 continue
             new_states: List[_PathState] = []
@@ -1676,16 +2071,23 @@ class _ContractVerifier:
                 for b_st, res_aff in ret_branches:
                     check_env = dict(b_st.env)
                     check_premises = list(b_st.premises)
+                    check_poly_env = dict(b_st.poly_env)
+                    ret_poly = check_poly_env.pop("__ret_poly__", None)
                     if res_aff is not None:
                         # Add explicit `result == res_aff` so counterexamples ALWAYS display `result`!
                         res_v = _Aff.var("result")
                         check_env["result"] = res_v
                         check_premises.append(_Ineq.le(res_v, res_aff))
                         check_premises.append(_Ineq.ge(res_v, res_aff))
+                        check_poly_env["result"] = _aff_to_poly(res_aff, check_poly_env)
                     else:
                         check_env["result"] = _Aff.var("result")
                         if is_int_type(finfo.return_type):
                             self._add_type_bounds("result", finfo.return_type, check_premises)
+                        if ret_poly is not None:
+                            check_poly_env["result"] = ret_poly
+                        else:
+                            check_poly_env.pop("result", None)
 
                     st_code, certs, cex, n_cg, reason = _prove_implication(
                         check_premises,
@@ -1698,6 +2100,8 @@ class _ContractVerifier:
                         havoc_syms=b_st.havoc_syms,
                         result_abstracted=(res_aff is None),
                         elina_stats=elina_st,
+                        poly_env=check_poly_env,
+                        quad_premises=b_st.quad_premises,
                     )
                     total_cg += n_cg
                     if st_code == TIER_VIOLATED:
@@ -1751,6 +2155,11 @@ class _ContractVerifier:
                     pruned_constraints=e_pruned,
                 )
             else:
+                proved_reason = (
+                    "sos_ldl_proved"
+                    if any(c.get("proof_method") == "sos_ldl" for c in all_certs)
+                    else "farkas_proved"
+                )
                 self._record_result(
                     fn_name=fdef.name,
                     kind="contract_ensures",
@@ -1761,7 +2170,7 @@ class _ContractVerifier:
                     certs=all_certs,
                     cex=None,
                     cg_cuts=total_cg,
-                    reason="farkas_proved",
+                    reason=proved_reason,
                     err_code="E5202",
                     err_kind="contract_ensures_violated",
                     err_msg="",
@@ -1938,6 +2347,17 @@ class _ContractVerifier:
                     out.append((nst, res_aff))
                     return
         nst_end = self._havoc_vars(st, call_muts) if call_muts else st
+        if not call_muts:
+            ret_poly = _polynomialize_arith(
+                expr,
+                st.env,
+                st.poly_env,
+                tc=self.tc,
+                premises=st.premises,
+                quad_premises=st.quad_premises,
+            )
+            if ret_poly is not None:
+                nst_end = nst_end.clone_with(set_poly=("__ret_poly__", ret_poly))
         out.append((nst_end, None))
 
     def _apply_match_pattern(
@@ -1998,15 +2418,29 @@ class _ContractVerifier:
                 callee = self.fn_defs[ct.name]
                 if callee.requires:
                     call_env = dict(st.env)
+                    call_poly_env = dict(st.poly_env)
                     arg_havocs: Set[str] = set(st.havoc_syms)
                     for p, a in zip(callee.params, expr.args):
                         aa = _linearize_arith(a, st.env, tc=self.tc, premises=st.premises)
                         if aa is not None:
                             call_env[p.name] = aa
+                            call_poly_env.pop(p.name, None)
                         else:
                             sym = self._fresh_sym(p.name)
                             call_env[p.name] = _Aff.var(sym)
                             arg_havocs.add(sym)
+                            ap = _polynomialize_arith(
+                                a,
+                                st.env,
+                                st.poly_env,
+                                tc=self.tc,
+                                premises=st.premises,
+                                quad_premises=st.quad_premises,
+                            )
+                            if ap is not None:
+                                call_poly_env[p.name] = ap
+                            else:
+                                call_poly_env.pop(p.name, None)
                     for req in callee.requires:
                         ob_txt = f"{callee.name}: requires({format_expr_short(req)})"
                         req_elina: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
@@ -2020,6 +2454,8 @@ class _ContractVerifier:
                             tc=self.tc,
                             havoc_syms=frozenset(arg_havocs),
                             elina_stats=req_elina,
+                            poly_env=call_poly_env,
+                            quad_premises=st.quad_premises,
                         )
                         if status == TIER_RUNTIME or (status == TIER_PROVED and self._fn_path_truncated):
                             # Ensure callee retains its C11 runtime `requires` guard!
@@ -2156,7 +2592,24 @@ class _ContractVerifier:
                                 nst = self._havoc_vars(nst, call_muts)
                             nxt.append(nst)
                     else:
+                        poly_val = (
+                            _polynomialize_arith(
+                                rhs_e,
+                                ps.env,
+                                ps.poly_env,
+                                tc=self.tc,
+                                premises=ps.premises,
+                                quad_premises=ps.quad_premises,
+                            )
+                            if not call_muts
+                            else None
+                        )
                         nst = self._havoc_var_in_state(ps, stmt.target.name)
+                        if poly_val is not None:
+                            nst = nst.clone_with(set_poly=(stmt.target.name, poly_val))
+                            havoc_aff = nst.env.get(stmt.target.name)
+                            if havoc_aff is not None and len(havoc_aff.coeffs) == 1 and havoc_aff.const == 0:
+                                nst = nst.clone_with(set_poly=(havoc_aff.coeffs[0][0], poly_val))
                         if call_muts:
                             nst = self._havoc_vars(nst, call_muts)
                         nxt.append(nst)
@@ -2294,7 +2747,24 @@ class _ContractVerifier:
                             nst = self._havoc_vars(nst, call_muts)
                         nxt.append(nst)
                     else:
+                        poly_val = (
+                            _polynomialize_arith(
+                                stmt.init,
+                                ps.env,
+                                ps.poly_env,
+                                tc=self.tc,
+                                premises=ps.premises,
+                                quad_premises=ps.quad_premises,
+                            )
+                            if not call_muts
+                            else None
+                        )
                         nst = self._havoc_var_in_state(ps, stmt.bind.name)
+                        if poly_val is not None:
+                            nst = nst.clone_with(set_poly=(stmt.bind.name, poly_val))
+                            havoc_aff = nst.env.get(stmt.bind.name)
+                            if havoc_aff is not None and len(havoc_aff.coeffs) == 1 and havoc_aff.const == 0:
+                                nst = nst.clone_with(set_poly=(havoc_aff.coeffs[0][0], poly_val))
                         if call_muts:
                             nst = self._havoc_vars(nst, call_muts)
                         nxt.append(nst)
@@ -2332,7 +2802,24 @@ class _ContractVerifier:
                                 nst = self._havoc_vars(nst, call_muts)
                             nxt.append(nst)
                     else:
+                        poly_val = (
+                            _polynomialize_arith(
+                                rhs_e,
+                                ps.env,
+                                ps.poly_env,
+                                tc=self.tc,
+                                premises=ps.premises,
+                                quad_premises=ps.quad_premises,
+                            )
+                            if not call_muts
+                            else None
+                        )
                         nst = self._havoc_var_in_state(ps, stmt.target.name)
+                        if poly_val is not None:
+                            nst = nst.clone_with(set_poly=(stmt.target.name, poly_val))
+                            havoc_aff = nst.env.get(stmt.target.name)
+                            if havoc_aff is not None and len(havoc_aff.coeffs) == 1 and havoc_aff.const == 0:
+                                nst = nst.clone_with(set_poly=(havoc_aff.coeffs[0][0], poly_val))
                         if call_muts:
                             nst = self._havoc_vars(nst, call_muts)
                         nxt.append(nst)
@@ -2488,6 +2975,8 @@ class _ContractVerifier:
                     obligation_text=ob_txt,
                     tc=self.tc,
                     havoc_syms=ps.havoc_syms,
+                    poly_env=ps.poly_env,
+                    quad_premises=ps.quad_premises,
                 )
                 tot_cg += n_cg
                 if st_c == TIER_VIOLATED:
@@ -2547,22 +3036,97 @@ class _ContractVerifier:
                     err_msg="",
                 )
 
-        # Build inductive pre-state: preserve loop-invariant outer vars/premises, havoc mutated vars to fresh symbols
-        base_env: Dict[str, _Aff] = dict(entry_states[0].env) if entry_states else {}
-        for mv in mut_vars:
-            base_env[mv] = _Aff.var(mv)
-        # Keep only outer premises that do NOT reference mutated variables
+        # Build inductive pre-state by intersecting ALL `entry_states` soundly:
+        # only outer bindings/premises invariant across EVERY entry path and disjoint from `mut_vars` survive!
+        base_env: Dict[str, _Aff] = {}
         outer_inv_premises: List[_Ineq] = []
+        outer_quad_premises: List[Poly] = []
+        base_poly_env: Dict[str, Poly] = {}
+        ind_havocs: Set[str] = set()
+
         if entry_states:
-            for inq in entry_states[0].premises:
-                if not (inq.vars() & mut_vars):
+            first_st = entry_states[0]
+            rest_sts = entry_states[1:]
+            all_env_keys: Set[str] = set()
+            for st in entry_states:
+                all_env_keys.update(st.env.keys())
+                ind_havocs.update(st.havoc_syms)
+
+            for v in sorted(all_env_keys):
+                if v in mut_vars:
+                    base_env[v] = _Aff.var(v)
+                    continue
+                v0 = first_st.env.get(v)
+                if v0 is not None and all(st.env.get(v) == v0 for st in rest_sts):
+                    base_env[v] = v0
+                else:
+                    sym = self._fresh_sym(v)
+                    base_env[v] = _Aff.var(sym)
+                    ind_havocs.add(sym)
+                    vty = self._fn_var_types.get(v)
+                    if vty is not None:
+                        self._add_type_bounds(sym, vty, outer_inv_premises)
+
+            def _syms_agree_across_entries(syms: Set[str]) -> bool:
+                for s in syms:
+                    s0 = first_st.env.get(s)
+                    if not all(st.env.get(s) == s0 for st in rest_sts):
+                        return False
+                return True
+
+            rest_prem_sets = [set(st.premises) for st in rest_sts]
+            seen_lin_p: Set[_Ineq] = set()
+            for inq in first_st.premises:
+                if inq in seen_lin_p:
+                    continue
+                ivars = inq.vars()
+                if (
+                    not (ivars & mut_vars)
+                    and all(inq in ps_set for ps_set in rest_prem_sets)
+                    and _syms_agree_across_entries(ivars)
+                ):
                     outer_inv_premises.append(inq)
+                    seen_lin_p.add(inq)
+
+            rest_quad_sets = [set(st.quad_premises) for st in rest_sts]
+            seen_quad_p: Set[Poly] = set()
+            for qp in first_st.quad_premises:
+                if qp in seen_quad_p:
+                    continue
+                qvars = set(qp.vars())
+                if (
+                    not (qvars & mut_vars)
+                    and all(qp in qs_set for qs_set in rest_quad_sets)
+                    and _syms_agree_across_entries(qvars)
+                ):
+                    outer_quad_premises.append(qp)
+                    seen_quad_p.add(qp)
+
+            for k_p, v_p in first_st.poly_env.items():
+                pvars = set(v_p.vars())
+                if (
+                    k_p not in mut_vars
+                    and not (pvars & mut_vars)
+                    and all(st.poly_env.get(k_p) == v_p for st in rest_sts)
+                    and _syms_agree_across_entries(pvars)
+                ):
+                    base_poly_env[k_p] = v_p
+
         for mv in sorted(mut_vars):
+            base_env[mv] = _Aff.var(mv)
             vty = self._fn_var_types.get(mv)
             if vty is not None:
                 self._add_type_bounds(mv, vty, outer_inv_premises)
 
-        ind_states: List[_PathState] = [_PathState(premises=tuple(outer_inv_premises), env=dict(base_env))]
+        ind_states: List[_PathState] = [
+            _PathState(
+                premises=tuple(outer_inv_premises),
+                env=dict(base_env),
+                havoc_syms=frozenset(ind_havocs),
+                poly_env=dict(base_poly_env),
+                quad_premises=tuple(outer_quad_premises),
+            )
+        ]
         for inv in stmt.invariants:
             dnf = _linearize_bool_dnf(inv, base_env, negated=False, tc=self.tc, premises=outer_inv_premises)
             if dnf is not None:
@@ -2571,6 +3135,18 @@ class _ContractVerifier:
                     for c in dnf:
                         nxt_s.append(ps.clone_with(add_premises=c))
                 ind_states = self._cap_states(nxt_s)
+            else:
+                q_invs = _extract_sos_ineq_polys(
+                    inv,
+                    base_env,
+                    base_poly_env,
+                    tc=self.tc,
+                    premises=outer_inv_premises,
+                    quad_premises=outer_quad_premises,
+                    allow_eq=True,
+                )
+                if q_invs:
+                    ind_states = [ps.clone_with(add_quad_premises=q_invs) for ps in ind_states]
 
         # Enter loop body under `invariant ∧ cond`
         guard_states: List[_PathState] = []
@@ -2580,7 +3156,19 @@ class _ContractVerifier:
                 for c in g_dnf:
                     guard_states.append(ps.clone_with(add_premises=c))
             else:
-                guard_states.append(ps)
+                q_conds = _extract_sos_ineq_polys(
+                    stmt.cond,
+                    ps.env,
+                    ps.poly_env,
+                    tc=self.tc,
+                    premises=ps.premises,
+                    quad_premises=ps.quad_premises,
+                    allow_eq=True,
+                )
+                if q_conds:
+                    guard_states.append(ps.clone_with(add_quad_premises=q_conds))
+                else:
+                    guard_states.append(ps)
         guard_states = self._cap_states(guard_states)
 
         # 2a. Check `decreases >= 0` on pre-state (under `invariant ∧ cond`)
@@ -2651,6 +3239,8 @@ class _ContractVerifier:
                     obligation_text=ob_txt,
                     tc=self.tc,
                     havoc_syms=ps_post.havoc_syms,
+                    poly_env=ps_post.poly_env,
+                    quad_premises=ps_post.quad_premises,
                 )
                 tot_cg += n_cg
                 if st_c == TIER_VIOLATED:
@@ -2940,6 +3530,15 @@ def verify_contract_cert_bundle(bundle: Dict[str, Any]) -> bool:
             return False
         ckind = c.get("kind")
         if ckind in _V2_CONTRACT_KINDS:
+            if c.get("proof_method") == "sos_ldl":
+                sos_cert = SosLdlCertificate.from_json_dict(c.get("cert"))
+                if (
+                    sos_cert is None
+                    or not sos_cert.verify()
+                    or not verify_int_scaled_cert(sos_cert.to_int_scaled())
+                ):
+                    return False
+                continue
             A = c.get("A")
             b = c.get("b")
             cg_cuts = c.get("cg_cuts", [])

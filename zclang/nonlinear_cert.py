@@ -1810,3 +1810,149 @@ def glue_sperner_sf3_blocks(
         glued_masks=tuple(glued_all),
         reason="CERTIFIED",
     )
+
+
+# ============================================================================
+# 8. Exact Rational LDL^T Sum-of-Squares (SOS) Quadratic Certifier Core
+#    (Inspired by `leanprover/sos` `SOS.LDL` & backed by `lean4/ZcvidSosLdlCert.lean`;
+#     extended with Positivstellensatz synthesis & Lean export in `zclang/sos_cert.py`)
+# ============================================================================
+
+
+def _exact_to_frac(v: Fraction | int) -> Fraction:
+    if isinstance(v, Fraction):
+        return v
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise TypeError(f"expected exact int or Fraction, got {type(v).__name__}")
+    return Fraction(v, 1)
+
+
+def _exact_frac_div(a: Fraction, b: Fraction) -> Fraction:
+    """Exact rational division `a / b` without Python's `/` operator."""
+    if b == 0:
+        raise ZeroDivisionError("exact rational division by zero")
+    return Fraction(a.numerator * b.denominator, a.denominator * b.numerator)
+
+
+@dataclass(frozen=True)
+class LdlResult:
+    """Exact rational LDL^T factorization: Q = L * diag(D) * L^T with D_i >= 0."""
+
+    n: int
+    L: tuple[tuple[Fraction, ...], ...]
+    D: tuple[Fraction, ...]
+
+
+def is_unit_lower_triangular(L: Sequence[Sequence[Fraction | int]]) -> bool:
+    """Return True iff `L` is an n x n unit lower-triangular matrix."""
+    n = len(L)
+    for i in range(n):
+        if len(L[i]) != n:
+            return False
+        for j in range(n):
+            val = _exact_to_frac(L[i][j])
+            if i == j and val != 1:
+                return False
+            if j > i and val != 0:
+                return False
+    return True
+
+
+def ldl_decompose(Q: Sequence[Sequence[Fraction | int]]) -> LdlResult | None:
+    """Exact rational LDL^T decomposition of a symmetric matrix `Q`.
+
+    Returns `LdlResult(n, L, D)` with unit lower-triangular `L` and `D[i] >= 0`
+    iff `Q` is symmetric positive semidefinite (PSD); returns `None` otherwise.
+    Mirrors `leanprover/sos` (`SOS.LDL.decompose`) with zero floating-point math.
+    """
+    n = len(Q)
+    if n == 0:
+        return LdlResult(n=0, L=(), D=())
+    mat: list[list[Fraction]] = []
+    for i in range(n):
+        if len(Q[i]) != n:
+            return None
+        mat.append([_exact_to_frac(Q[i][j]) for j in range(n)])
+    for i in range(n):
+        for j in range(i + 1, n):
+            if mat[i][j] != mat[j][i]:
+                return None
+
+    L: list[list[Fraction]] = [
+        [Fraction(1, 1) if i == j else Fraction(0, 1) for j in range(n)]
+        for i in range(n)
+    ]
+    D: list[Fraction] = [Fraction(0, 1)] * n
+
+    for j in range(n):
+        s_diag = Fraction(0, 1)
+        for k in range(j):
+            ljk = L[j][k]
+            if ljk != 0 and D[k] != 0:
+                s_diag += ljk * ljk * D[k]
+        dj = mat[j][j] - s_diag
+        if dj < 0:
+            return None
+        D[j] = dj
+        if dj == 0:
+            for i in range(j + 1, n):
+                s_off = Fraction(0, 1)
+                for k in range(j):
+                    if L[i][k] != 0 and L[j][k] != 0 and D[k] != 0:
+                        s_off += L[i][k] * L[j][k] * D[k]
+                if mat[i][j] - s_off != 0:
+                    return None
+                L[i][j] = Fraction(0, 1)
+        else:
+            for i in range(j + 1, n):
+                s_off = Fraction(0, 1)
+                for k in range(j):
+                    if L[i][k] != 0 and L[j][k] != 0 and D[k] != 0:
+                        s_off += L[i][k] * L[j][k] * D[k]
+                L[i][j] = _exact_frac_div(mat[i][j] - s_off, dj)
+
+    return LdlResult(
+        n=n,
+        L=tuple(tuple(row) for row in L),
+        D=tuple(D),
+    )
+
+
+def reconstruct_ldl_matrix(
+    L: Sequence[Sequence[Fraction | int]],
+    D: Sequence[Fraction | int],
+) -> tuple[tuple[Fraction, ...], ...]:
+    """Compute exact rational matrix product `L * diag(D) * L^T` in O(n^3)."""
+    n = len(D)
+    Df = [_exact_to_frac(d) for d in D]
+    Lf = [[_exact_to_frac(L[i][j]) for j in range(n)] for i in range(n)]
+    out: list[tuple[Fraction, ...]] = []
+    for i in range(n):
+        row: list[Fraction] = []
+        for j in range(n):
+            acc = Fraction(0, 1)
+            lim = min(i, j) + 1
+            for k in range(lim):
+                if Df[k] != 0 and Lf[i][k] != 0 and Lf[j][k] != 0:
+                    acc += Lf[i][k] * Df[k] * Lf[j][k]
+            row.append(acc)
+        out.append(tuple(row))
+    return tuple(out)
+
+
+def certify_sos_psd_matrix(
+    Q: Sequence[Sequence[Fraction | int]],
+) -> tuple[bool, LdlResult | None, str]:
+    """Certify positive semidefiniteness of symmetric rational matrix `Q` via exact LDL^T."""
+    ldl = ldl_decompose(Q)
+    if ldl is None:
+        return (False, None, "NOT_PSD_OR_NONSYMMETRIC")
+    if not is_unit_lower_triangular(ldl.L) or any(d < 0 for d in ldl.D):
+        return (False, None, "INVALID_LDL_FACTOR")
+    reconstructed = reconstruct_ldl_matrix(ldl.L, ldl.D)
+    n = ldl.n
+    for i in range(n):
+        for j in range(n):
+            if reconstructed[i][j] != _exact_to_frac(Q[i][j]):
+                return (False, None, "RECONSTRUCTION_MISMATCH")
+    return (True, ldl, "CERTIFIED")
