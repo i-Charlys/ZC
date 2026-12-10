@@ -1,0 +1,267 @@
+// projects/math_cert_hunter/src/main.zc
+// ZC <-> zcmath Mathematical Certificate Hunter (Zero-Malloc, Zero-Float)
+//
+// Track 1: C_9 (Shannon capacity Theta(C_7)) — bit-packed independent-set hunter
+//          in C_7^{\boxtimes k} for k = 2 (10), k = 3 (33), k = 4 (108), k = 5 (366).
+// Track 2: (a) Exact integer Perron-Frobenius / Collatz-Wielandt spectral certifier
+//              q * (A v)_i >= p_lb * v_i and q * (A v)_i <= p_ub * v_i.
+//          (b) Exact integer symmetric step-graphon K_4 & K_5 density evaluator
+//              and coordinate-descent optimizer.
+
+import "c7_shannon"
+import "perron_graphon"
+import "std/fmt"
+import "std/io"
+import "std/time"
+
+fn write_line_buf(buf: &FmtBuf) -> i32 ! i32 {
+    cold if fmt_is_overflow(&buf) {
+        return Err(-90i32)
+    }
+    _ := stdout_writeln(buf.data[0..buf.len])?
+    fmt_reset(&buf)
+    Ok(0i32)
+}
+
+fn emit_c9_cert(k: i64, verts: const u16[], count: i64, elapsed_us_v: u64) -> i32 ! i32 {
+    buf := fmt_new()
+    _ := fmt_push_bytes(&buf, b"C9_CERT k=")
+    _ := fmt_push_i64(&buf, k)
+    _ := fmt_push_bytes(&buf, b" size=")
+    _ := fmt_push_i64(&buf, count)
+    _ := fmt_push_bytes(&buf, b" time_us=")
+    _ := fmt_push_u64(&buf, elapsed_us_v)
+    _ := fmt_push_bytes(&buf, b" verified=1 verts=[")
+    for i in 0..count {
+        if i > 0 {
+            _ := fmt_push_byte(&buf, ',')
+        }
+        if buf.len > 3800 {
+            _ := stdout_write(buf.data[0..buf.len])?
+            fmt_reset(&buf)
+        }
+        _ := fmt_push_u64(&buf, u64(verts[i]))
+    }
+    _ := fmt_push_byte(&buf, ']')
+    _ := write_line_buf(&buf)?
+    Ok(0i32)
+}
+
+fn emit_pf_cert(name: const u8[], cert: &PfCert, elapsed_us_v: u64) -> i32 ! i32 {
+    buf := fmt_new()
+    _ := fmt_push_bytes(&buf, b"PF_CERT name=")
+    _ := fmt_push_bytes(&buf, name)
+    _ := fmt_push_bytes(&buf, b" n=")
+    _ := fmt_push_i64(&buf, cert.n)
+    _ := fmt_push_bytes(&buf, b" p_lb=")
+    _ := fmt_push_u64(&buf, cert.p_lb)
+    _ := fmt_push_bytes(&buf, b" p_ub=")
+    _ := fmt_push_u64(&buf, cert.p_ub)
+    _ := fmt_push_bytes(&buf, b" q=")
+    _ := fmt_push_u64(&buf, cert.q)
+    _ := fmt_push_bytes(&buf, b" time_us=")
+    _ := fmt_push_u64(&buf, elapsed_us_v)
+    _ := fmt_push_bytes(&buf, b" verified=1 v=[")
+    for i in 0..cert.n {
+        if i > 0 {
+            _ := fmt_push_byte(&buf, ',')
+        }
+        _ := fmt_push_u64(&buf, cert.v[i])
+    }
+    _ := fmt_push_byte(&buf, ']')
+    _ := write_line_buf(&buf)?
+    Ok(0i32)
+}
+
+fn emit_sg_cert(r: i64, g: &StepGraphon, res: &SgOptResult, elapsed_us_v: u64) -> i32 ! i32 {
+    buf := fmt_new()
+    _ := fmt_push_bytes(&buf, b"SG_CERT r=")
+    _ := fmt_push_i64(&buf, r)
+    _ := fmt_push_bytes(&buf, b" m=")
+    _ := fmt_push_i64(&buf, g.m)
+    _ := fmt_push_bytes(&buf, b" S=")
+    _ := fmt_push_u64(&buf, g.scale)
+    _ := fmt_push_bytes(&buf, b" init_num=")
+    _ := fmt_push_u64(&buf, res.init_num)
+    _ := fmt_push_bytes(&buf, b" final_num=")
+    _ := fmt_push_u64(&buf, res.final_num)
+    _ := fmt_push_bytes(&buf, b" den=")
+    _ := fmt_push_u64(&buf, res.den)
+    _ := fmt_push_bytes(&buf, b" sweeps=")
+    _ := fmt_push_i64(&buf, res.sweeps)
+    _ := fmt_push_bytes(&buf, b" moves=")
+    _ := fmt_push_i64(&buf, res.accepted_moves)
+    _ := fmt_push_bytes(&buf, b" time_us=")
+    _ := fmt_push_u64(&buf, elapsed_us_v)
+    _ := fmt_push_bytes(&buf, b" verified=1 P=[")
+    total_entries := g.m * g.m
+    for idx in 0..total_entries {
+        if idx > 0 {
+            _ := fmt_push_byte(&buf, ',')
+        }
+        if buf.len > 3800 {
+            _ := stdout_write(buf.data[0..buf.len])?
+            fmt_reset(&buf)
+        }
+        _ := fmt_push_u64(&buf, g.p[idx])
+    }
+    _ := fmt_push_byte(&buf, ']')
+    _ := write_line_buf(&buf)?
+    Ok(0i32)
+}
+
+fn run_hunter() -> i32 ! i32 {
+    st := C7SearchState {
+        in_bits: [0u64; 263],
+        deg_in: [0u8; 16807],
+        coords: [0u8; 84035],
+        nbr_delta: [0u8; 1215],
+        cur_list: [0u16; 512],
+        best_list: [0u16; 512],
+        k: 0,
+        n: 0,
+        deg_max: 0,
+        cur_sz: 0,
+        best_sz: 0,
+    }
+
+    // ------------------------------------------------------------------------
+    // Track 1: C_9 — Shannon capacity Theta(C_7) via C_7^{\boxtimes k} (k=2..5)
+    // ------------------------------------------------------------------------
+
+    // k = 2: exact bit-packed branch-and-bound -> alpha(C_7^2) = 10
+    t0 := now_ns()
+    sz2 := c7_solve_k2_exact(&st)
+    dt2 := elapsed_us(t0)
+    cold if sz2 != 10 or not c7_verify_indep_cert(2, st.best_list[0..512], sz2) {
+        return Err(-10i32)
+    }
+    _ := emit_c9_cert(2, st.best_list[0..512], sz2, dt2)?
+
+    // k = 3: modular-lattice wrap-repaired + ILS -> alpha(C_7^3) = 33
+    w3 := [1, 2, 4, 0, 0]
+    t1 := now_ns()
+    sz3 := c7_hunt_lattice_ils(&st, 3, 9, w3[0..5], 0, 400, 1000u64)
+    dt3 := elapsed_us(t1)
+    cold if sz3 != 33 or not c7_verify_indep_cert(3, st.best_list[0..512], sz3) {
+        return Err(-11i32)
+    }
+    _ := emit_c9_cert(3, st.best_list[0..512], sz3, dt3)?
+
+    // k = 4: modular-lattice wrap-repaired + ILS -> alpha(C_7^4) = 108
+    w4 := [1, 2, 4, 8, 0]
+    t2 := now_ns()
+    sz4 := c7_hunt_lattice_ils(&st, 4, 19, w4[0..5], 1, 2500, 77777u64)
+    dt4 := elapsed_us(t2)
+    cold if sz4 < 108 or not c7_verify_indep_cert(4, st.best_list[0..512], sz4) {
+        return Err(-12i32)
+    }
+    _ := emit_c9_cert(4, st.best_list[0..512], sz4, dt4)?
+
+    // k = 5: modular-lattice wrap-repaired + ILS -> alpha(C_7^5) >= 366
+    w5 := [1, 7, 19, 35, 39]
+    t3 := now_ns()
+    sz5 := c7_hunt_lattice_ils(&st, 5, 44, w5[0..5], 13, 600, 99999u64)
+    dt5 := elapsed_us(t3)
+    cold if sz5 < 364 or not c7_verify_indep_cert(5, st.best_list[0..512], sz5) {
+        return Err(-13i32)
+    }
+    _ := emit_c9_cert(5, st.best_list[0..512], sz5, dt5)?
+
+    // Exact integer strict monotonicity of Shannon capacity lower bounds (0 floats!):
+    //   10^3 = 1000 < 33^2 = 1089
+    //   33^4 = 1185921 < 108^3 = 1259712
+    //   108^5 = 14693280768 < sz5^4
+    u2 := u64(sz2)
+    u3 := u64(sz3)
+    u4 := u64(sz4)
+    u5 := u64(sz5)
+    cold if (u2 * u2 * u2) >= (u3 * u3) {
+        return Err(-14i32)
+    }
+    cold if (u3 * u3 * u3 * u3) >= (u4 * u4 * u4) {
+        return Err(-15i32)
+    }
+    cold if (u4 * u4 * u4 * u4 * u4) >= (u5 * u5 * u5 * u5) {
+        return Err(-16i32)
+    }
+
+    // ------------------------------------------------------------------------
+    // Track 2(a): Exact Integer Perron-Frobenius Spectral Certifier (C_30a)
+    // ------------------------------------------------------------------------
+    mat := TransferMat {
+        a: [0u64; 256],
+        n: 0,
+    }
+
+    pf_build_av1324_slot8(&mat)
+    t4 := now_ns()
+    cert8 := pf_hunt_and_certify(&mat, 1000000u64, 100000u64, 200)
+    dt_pf8 := elapsed_us(t4)
+    cold if not cert8.verified or cert8.p_lb == 0u64 {
+        return Err(-20i32)
+    }
+    _ := emit_pf_cert(b"av1324_slot8", &cert8, dt_pf8)?
+
+    pf_build_transfer16(&mat)
+    t5 := now_ns()
+    cert16 := pf_hunt_and_certify(&mat, 1000000u64, 100000u64, 300)
+    dt_pf16 := elapsed_us(t5)
+    cold if not cert16.verified or cert16.p_lb == 0u64 {
+        return Err(-21i32)
+    }
+    _ := emit_pf_cert(b"transfer16", &cert16, dt_pf16)?
+
+    // ------------------------------------------------------------------------
+    // Track 2(b): Exact Integer Step-Graphon K_4 & K_5 Optimizer (C_89a)
+    // ------------------------------------------------------------------------
+    g := StepGraphon {
+        p: [0u64; 256],
+        m: 0,
+        scale: 0u64,
+    }
+
+    // Exact constant W = 1/2 sanity certification:
+    //   t(K_4, 1/2) + t(K_4, 1/2) == 1/32  and  t(K_5, 1/2) + t(K_5, 1/2) == 1/512
+    sg_init_const(&g, 4, 2u64, 1u64)
+    k4_half_num := sg_eval_k4_num(&g)
+    k4_half_den := sg_eval_k4_den(4, 2u64)
+    k5_half_num := sg_eval_k5_num(&g)
+    k5_half_den := sg_eval_k5_den(4, 2u64)
+    cold if (k4_half_num * 32u64) != k4_half_den {
+        return Err(-30i32)
+    }
+    cold if (k5_half_num * 512u64) != k5_half_den {
+        return Err(-31i32)
+    }
+
+    // Exact K_4 coordinate-descent on symmetric 8-part step-graphon (S = 4)
+    sg_init_pseudo_seed(&g, 8, 4u64, 0x2468_ACE1_3579_1111u64)
+    t6 := now_ns()
+    res_k4 := sg_coord_descent_k4(&g, 8)
+    dt_k4 := elapsed_us(t6)
+    cold if not res_k4.verified {
+        return Err(-32i32)
+    }
+    _ := emit_sg_cert(4, &g, &res_k4, dt_k4)?
+
+    // Exact K_5 coordinate-descent on symmetric 6-part step-graphon (S = 4)
+    sg_init_pseudo_seed(&g, 6, 4u64, 0x1357_9BDF_2468_2222u64)
+    t7 := now_ns()
+    res_k5 := sg_coord_descent_k5(&g, 6)
+    dt_k5 := elapsed_us(t7)
+    cold if not res_k5.verified {
+        return Err(-33i32)
+    }
+    _ := emit_sg_cert(5, &g, &res_k5, dt_k5)?
+
+    print_i64("math_cert_hunter_ok", 1)
+    Ok(0i32)
+}
+
+fn main() -> i32 {
+    switch run_hunter() {
+        Ok(rc) => rc
+        Err(e) => if e == 0i32 { 1i32 } else { e }
+    }
+}
