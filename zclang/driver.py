@@ -1,4 +1,4 @@
-"""End-to-end ZcLang compiler driver & CLI (`SPEC.md` §2.3)."""
+"""End-to-end ZcLang compiler driver & CLI (`docs/ZC_SYNTAX.md`)."""
 
 from __future__ import annotations
 
@@ -13,54 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from zclang.aara_verifier import AaraCertificateReport, verify_aara_bounds
-from zclang.ast import (
-    ArrayFillExpr,
-    ArrayLitExpr,
-    ArrayRepeatExpr,
-    BinExpr,
-    ConstDef,
-    Expr,
-    ImportDecl,
-    LitExpr,
-    Program,
-    TopItem,
-    UnaryExpr,
-)
-from zclang.codegen_c11 import emit_c11, emit_c11_header
-from zclang.comptime import (
-    TargetInfo,
-    expand_imports_cimports_and_comptime,
-    resolve_target_info,
-)
-from zclang.contract_verifier import (
-    ContractVerificationReport,
-    verify_contract_cert_bundle,
-    verify_contracts,
-)
-from zclang.dbsp_compiler import DbspPlanReport, analyze_dbsp_views
-from zclang.loop_fusion import LoopFusionReport, analyze_loop_fusion
-from zclang.mem_budget import (
-    RamBudgetReport,
-    analyze_program_mem_budget,
-    extract_program_ram_budgets,
-    verify_overlay_disjoint,
-)
-from zclang.phase_scheduler import PhaseScheduleReport, analyze_phase_schedules
-from zclang.diag_explain import (
-    format_explanation_ai,
-    format_explanation_human,
-    format_explanation_list_ai,
-    format_explanation_list_human,
-    get_explanation,
-)
-from zclang.diag_fix import (
-    apply_verified_fixes,
-    format_unified_diff,
-    verify_diagnostic_fixes,
-)
 from zclang.errors import (
     EXIT_C11_BACKEND,
     EXIT_CLI_IO,
@@ -76,11 +30,192 @@ from zclang.errors import (
     format_diagnostics_json,
     format_diagnostics_sarif,
 )
-from zclang.monomorphize import monomorphize_program
-from zclang.parser import parse_source
-from zclang.qtt_regions import QttRegionReport, analyze_qtt_regions
-from zclang.storage_coloring import StorageColorReport, analyze_storage_coloring
-from zclang.typecheck import TypeCheckResult, check_program
+
+if TYPE_CHECKING:
+    from zclang.aara_verifier import AaraCertificateReport
+    from zclang.ast import Expr, Program, TopItem
+    from zclang.comptime import TargetInfo
+    from zclang.contract_verifier import ContractVerificationReport
+    from zclang.dbsp_compiler import DbspPlanReport
+    from zclang.loop_fusion import LoopFusionReport
+    from zclang.mem_budget import RamBudgetReport
+    from zclang.phase_scheduler import PhaseScheduleReport
+    from zclang.qtt_regions import QttRegionReport
+    from zclang.storage_coloring import StorageColorReport
+    from zclang.typecheck import TypeCheckResult
+
+_COMPILER_IMPORTS_LOADED = False
+
+
+def _load_compiler_imports() -> None:
+    """Lazily load heavy compiler pipeline modules on first compilation/verification call."""
+    global _COMPILER_IMPORTS_LOADED
+    if _COMPILER_IMPORTS_LOADED:
+        return
+    from zclang.aara_verifier import AaraCertificateReport, verify_aara_bounds
+    from zclang.ast import (
+        ArrayFillExpr,
+        ArrayLitExpr,
+        ArrayRepeatExpr,
+        BinExpr,
+        ConstDef,
+        Expr,
+        ImportDecl,
+        LitExpr,
+        Program,
+        TopItem,
+        UnaryExpr,
+    )
+    from zclang.codegen_c11 import emit_c11, emit_c11_header
+    from zclang.comptime import (
+        TargetInfo,
+        expand_imports_cimports_and_comptime,
+        resolve_target_info,
+    )
+    from zclang.contract_verifier import (
+        ContractVerificationReport,
+        verify_contract_cert_bundle,
+        verify_contracts,
+    )
+    from zclang.dbsp_compiler import DbspPlanReport, analyze_dbsp_views
+    from zclang.diag_explain import (
+        format_explanation_ai,
+        format_explanation_human,
+        format_explanation_list_ai,
+        format_explanation_list_human,
+        get_explanation,
+    )
+    from zclang.diag_fix import (
+        apply_verified_fixes,
+        format_unified_diff,
+        verify_diagnostic_fixes,
+    )
+    from zclang.loop_fusion import LoopFusionReport, analyze_loop_fusion
+    from zclang.mem_budget import (
+        RamBudgetReport,
+        analyze_program_mem_budget,
+        extract_program_ram_budgets,
+        verify_overlay_disjoint,
+    )
+    from zclang.monomorphize import monomorphize_program
+    from zclang.parser import parse_source
+    from zclang.phase_scheduler import PhaseScheduleReport, analyze_phase_schedules
+    from zclang.qtt_regions import QttRegionReport, analyze_qtt_regions
+    from zclang.storage_coloring import StorageColorReport, analyze_storage_coloring
+    from zclang.typecheck import TypeCheckResult, check_program
+
+    globals().update(
+        {
+            "AaraCertificateReport": AaraCertificateReport,
+            "verify_aara_bounds": verify_aara_bounds,
+            "ArrayFillExpr": ArrayFillExpr,
+            "ArrayLitExpr": ArrayLitExpr,
+            "ArrayRepeatExpr": ArrayRepeatExpr,
+            "BinExpr": BinExpr,
+            "ConstDef": ConstDef,
+            "Expr": Expr,
+            "ImportDecl": ImportDecl,
+            "LitExpr": LitExpr,
+            "Program": Program,
+            "TopItem": TopItem,
+            "UnaryExpr": UnaryExpr,
+            "emit_c11": emit_c11,
+            "emit_c11_header": emit_c11_header,
+            "TargetInfo": TargetInfo,
+            "expand_imports_cimports_and_comptime": expand_imports_cimports_and_comptime,
+            "resolve_target_info": resolve_target_info,
+            "ContractVerificationReport": ContractVerificationReport,
+            "verify_contract_cert_bundle": verify_contract_cert_bundle,
+            "verify_contracts": verify_contracts,
+            "DbspPlanReport": DbspPlanReport,
+            "analyze_dbsp_views": analyze_dbsp_views,
+            "format_explanation_ai": format_explanation_ai,
+            "format_explanation_human": format_explanation_human,
+            "format_explanation_list_ai": format_explanation_list_ai,
+            "format_explanation_list_human": format_explanation_list_human,
+            "get_explanation": get_explanation,
+            "apply_verified_fixes": apply_verified_fixes,
+            "format_unified_diff": format_unified_diff,
+            "verify_diagnostic_fixes": verify_diagnostic_fixes,
+            "LoopFusionReport": LoopFusionReport,
+            "analyze_loop_fusion": analyze_loop_fusion,
+            "RamBudgetReport": RamBudgetReport,
+            "analyze_program_mem_budget": analyze_program_mem_budget,
+            "extract_program_ram_budgets": extract_program_ram_budgets,
+            "verify_overlay_disjoint": verify_overlay_disjoint,
+            "monomorphize_program": monomorphize_program,
+            "parse_source": parse_source,
+            "PhaseScheduleReport": PhaseScheduleReport,
+            "analyze_phase_schedules": analyze_phase_schedules,
+            "QttRegionReport": QttRegionReport,
+            "analyze_qtt_regions": analyze_qtt_regions,
+            "StorageColorReport": StorageColorReport,
+            "analyze_storage_coloring": analyze_storage_coloring,
+            "TypeCheckResult": TypeCheckResult,
+            "check_program": check_program,
+        }
+    )
+    _COMPILER_IMPORTS_LOADED = True
+
+
+_LAZY_DRIVER_NAMES = frozenset(
+    {
+        "AaraCertificateReport",
+        "verify_aara_bounds",
+        "ArrayFillExpr",
+        "ArrayLitExpr",
+        "ArrayRepeatExpr",
+        "BinExpr",
+        "ConstDef",
+        "Expr",
+        "ImportDecl",
+        "LitExpr",
+        "Program",
+        "TopItem",
+        "UnaryExpr",
+        "emit_c11",
+        "emit_c11_header",
+        "TargetInfo",
+        "expand_imports_cimports_and_comptime",
+        "resolve_target_info",
+        "ContractVerificationReport",
+        "verify_contract_cert_bundle",
+        "verify_contracts",
+        "DbspPlanReport",
+        "analyze_dbsp_views",
+        "format_explanation_ai",
+        "format_explanation_human",
+        "format_explanation_list_ai",
+        "format_explanation_list_human",
+        "get_explanation",
+        "apply_verified_fixes",
+        "format_unified_diff",
+        "verify_diagnostic_fixes",
+        "LoopFusionReport",
+        "analyze_loop_fusion",
+        "RamBudgetReport",
+        "analyze_program_mem_budget",
+        "extract_program_ram_budgets",
+        "verify_overlay_disjoint",
+        "monomorphize_program",
+        "parse_source",
+        "PhaseScheduleReport",
+        "analyze_phase_schedules",
+        "QttRegionReport",
+        "analyze_qtt_regions",
+        "StorageColorReport",
+        "analyze_storage_coloring",
+        "TypeCheckResult",
+        "check_program",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_DRIVER_NAMES:
+        _load_compiler_imports()
+        return globals()[name]
+    raise AttributeError(f"module 'zclang.driver' has no attribute {name!r}")
 
 
 ZC_VERSION = "4.5.0"
@@ -1058,6 +1193,7 @@ def resolve_imports(
     include_dirs: Sequence[str] = (),
 ) -> Program:
     """Resolve top-level `import \"path.zc\";` declarations recursively with deduplication & cycle detection."""
+    _load_compiler_imports()
     if not any(isinstance(it, ImportDecl) for it in prog.items):
         return prog
 
@@ -1793,6 +1929,7 @@ def compile_source(
     ram_budget: Optional[int] = None,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
+    _load_compiler_imports()
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
     target_info = resolve_target_info(
         target_os=eff_target_os,
@@ -2294,7 +2431,8 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     desc = (
         "ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
-        "`zc test`, `zc clean`, `zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
+        "`zc test`, `zc clean`, `zc verify <file.zc>`, `zc bridge <input> [--emit-rust|--emit-header|...]`, "
+        "`zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
         "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
         "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
         "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, `zc lsp`, "
@@ -2556,6 +2694,7 @@ def _frontend_check_diags(
 
 def cmd_explain(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc explain <CODE>` and `zc explain --list`."""
+    _load_compiler_imports()
     parser = argparse.ArgumentParser(
         prog=f"{prog} explain",
         description="Explain a ZC diagnostic code (e.g. `zc explain E2012` or `zc explain --list`).",
@@ -2655,6 +2794,7 @@ def _collect_legacy_fix_diags(source: str, filename: str) -> List[Diagnostic]:
 
 def cmd_fix(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc fix <file.zc> [--dry-run]` by applying speculatively verified fixes."""
+    _load_compiler_imports()
     parser = argparse.ArgumentParser(
         prog=f"{prog} fix",
         description="Apply speculatively verified compiler fixes to a `.zc` file.",
@@ -2745,6 +2885,7 @@ def cmd_fix(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc verify <file.zc> [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json] [--check-cert c.json]`."""
+    _load_compiler_imports()
     import time
 
     parser = argparse.ArgumentParser(
@@ -3368,6 +3509,7 @@ def cmd_bridge(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def cmd_holes(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc holes <file.zc> [--diag=ai|human|json]`."""
+    _load_compiler_imports()
     from zclang.neurosym import inspect_holes
 
     parser = argparse.ArgumentParser(
@@ -3441,6 +3583,7 @@ def cmd_holes(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def cmd_synth(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc synth <file.zc> [--apply] [--dry-run] [--diag=ai|human|json]`."""
+    _load_compiler_imports()
     from zclang.errors import EXIT_TYPE
     from zclang.neurosym import synthesize_source
 
@@ -3537,6 +3680,7 @@ def cmd_synth(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def cmd_agent_loop(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc agent-loop <file.zc> [--diag=ai|json|human]` single-call sub-50ms oracle."""
+    _load_compiler_imports()
     from zclang.neurosym import run_agent_loop
 
     parser = argparse.ArgumentParser(
@@ -3598,6 +3742,7 @@ def cmd_agent_loop(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def cmd_pack(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc pack <input.json> --emit-c <out.h> [--emit-zc <out.zc>] [--name <ident>] [--diag=ai|human|json]`."""
+    _load_compiler_imports()
     from zclang.pack_kolmogorov import (
         emit_packed_table_c11,
         emit_packed_table_zc,
@@ -3707,6 +3852,7 @@ def cmd_pack(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def _eval_const_int_ast(expr: Expr) -> Optional[int]:
     """Evaluate a pure constant integer AST expression exactly (zero floats)."""
+    _load_compiler_imports()
     if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
         return int(expr.value)
     if isinstance(expr, UnaryExpr):
@@ -3746,6 +3892,7 @@ def _eval_const_int_ast(expr: Expr) -> Optional[int]:
 
 def _advise_const_luts_kolmogorov(prog: Program, tc: TypeCheckResult) -> Dict[str, Any]:
     """Scan `const` integer array literals >= 64 elems and report exact Kolmogorov byte savings."""
+    _load_compiler_imports()
     from zclang.pack_kolmogorov import pack_table
     from zclang.typesys import FixedArrayTy, PrimTy
 
@@ -3862,6 +4009,7 @@ def _advise_const_luts_kolmogorov(prog: Program, tc: TypeCheckResult) -> Dict[st
 
 def cmd_mem_plan(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc mem-plan <spec.json | file.zc> [--ram-budget <bytes>] [--sram <bytes>] [--diag=ai|human|json]`."""
+    _load_compiler_imports()
     from zclang.errors import EXIT_AARA
     from zclang.mem_budget import run_mem_plan_spec
 
@@ -4034,6 +4182,7 @@ def cmd_mem_plan(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Handle `zc audit <file.zc> [--ram-budget N] [--emit-cert out.json] [--diag=ai|json|human]`."""
+    _load_compiler_imports()
     import time
     from zclang.errors import EXIT_AARA
 

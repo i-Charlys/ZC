@@ -206,7 +206,8 @@ static inline uint64_t zc_bridge_u64_load_rlx(const zc_bridge_au64 *a) {
 #  if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64))
     return (uint64_t)ReadNoFence64((volatile LONG64 *)(uintptr_t)&a->v);
 #  else
-    return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)(uintptr_t)&a->v, 0, 0);
+    /* Never issue InterlockedCompareExchange64 (write-RMW) on FILE_MAP_READ views. */
+    return *(const volatile uint64_t *)(const void *)&a->v;
 #  endif
 }
 
@@ -218,9 +219,10 @@ static inline uint64_t zc_bridge_u64_load_acq(const zc_bridge_au64 *a) {
     _ReadWriteBarrier();
     return (uint64_t)res;
 #  else
-    LONG64 res = InterlockedCompareExchange64((volatile LONG64 *)(uintptr_t)&a->v, 0, 0);
+    /* Never issue InterlockedCompareExchange64 (write-RMW) on FILE_MAP_READ views. */
+    uint64_t res = *(const volatile uint64_t *)(const void *)&a->v;
     MemoryBarrier();
-    return (uint64_t)res;
+    return res;
 #  endif
 }
 
@@ -405,9 +407,14 @@ _Static_assert(sizeof(ZcBridgeProdCtrl) <= ZC_BRIDGE_DATA_OFFSET,
 /* Consumer-owned page control header (mapped RW by consumer, RO by producer). */
 typedef struct ZcBridgeConsCtrl {
     ZC_BRIDGE_ALIGNAS(ZC_BRIDGE_CACHELINE) zc_bridge_au64 cons_tail;
-    uint64_t rejected_frames;
-    uint64_t accepted_frames;
+    zc_bridge_au64 rejected_frames;
+    zc_bridge_au64 accepted_frames;
 } ZcBridgeConsCtrl;
+
+static inline void zc_bridge_u64_add_rel(zc_bridge_au64 *a, uint64_t delta) {
+    uint64_t cur = zc_bridge_u64_load_rlx(a);
+    zc_bridge_u64_store_rel(a, cur + delta);
+}
 
 /* =========================================================================
  * 2. Dynamic OS Page Size, Safe Alignment & FNV-1a Integrity Helpers
@@ -1376,8 +1383,8 @@ static inline int32_t zc_bridge_channel_open(
         pctrl->reserved = 0u;
 
         zc_bridge_u64_init(&cctrl->cons_tail, 0u);
-        cctrl->rejected_frames = 0u;
-        cctrl->accepted_frames = 0u;
+        zc_bridge_u64_init(&cctrl->rejected_frames, 0u);
+        zc_bridge_u64_init(&cctrl->accepted_frames, 0u);
         zc_bridge_fence_rel();
     }
 
@@ -1550,7 +1557,8 @@ static inline int32_t zc_bridge_send_with_seq(
         eff_flags = (uint16_t)((eff_flags & (uint16_t)(~ZC_BRIDGE_FLAG_FNV1A_TAG)) |
                                ZC_BRIDGE_FLAG_POLYMAC_TAG);
     } else if (ch->mode == (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED) {
-        eff_flags = (uint16_t)(eff_flags | ZC_BRIDGE_FLAG_FNV1A_TAG);
+        /* Fail closed: untrusted mode requires keyed PolyMAC or ZC-HALT AEAD. */
+        return ZC_BRIDGE_ERR_AUTH;
     }
 
     ZcBridgeMsgHdr hdr;
@@ -1666,7 +1674,7 @@ static inline int32_t zc_bridge_recv_trusted_release(ZcBridgeChannel *ch) {
     ch->local_cons_tail = next_tail;
     ch->trusted_view_held = false;
     ch->trusted_batch_held = 0u;
-    cctrl->accepted_frames += count;
+    zc_bridge_u64_add_rel(&cctrl->accepted_frames, count);
     zc_bridge_u64_store_rel(&cctrl->cons_tail, next_tail);
     return ZC_BRIDGE_OK;
 }
@@ -1726,6 +1734,10 @@ static inline int32_t zc_bridge_recv_untrusted(
     if (private_cap > 0u && private_buf == NULL) {
         return ZC_BRIDGE_ERR_ARG;
     }
+    /* Fail closed: untrusted mode MUST have a keyed authenticator (PolyMAC or ZC-HALT). */
+    if (!ch->halt_aead_enabled && !ch->auth_enabled) {
+        return ZC_BRIDGE_ERR_AUTH;
+    }
 
     uint64_t tail = ch->local_cons_tail;
     if (tail == ch->cached_prod_head) {
@@ -1755,51 +1767,51 @@ static inline int32_t zc_bridge_recv_untrusted(
     /* Validate header fields strictly on private copy BEFORE reading payload. */
     if (priv_hdr.magic != ZC_BRIDGE_HDR_MAGIC) {
         ch->local_cons_tail = tail + 1u;
-        cctrl->rejected_frames += 1u;
+        zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
         zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
         return ZC_BRIDGE_ERR_MAGIC;
     }
     if (priv_hdr.schema_version != ch->expected_schema) {
         ch->local_cons_tail = tail + 1u;
-        cctrl->rejected_frames += 1u;
+        zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
         zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
         return ZC_BRIDGE_ERR_SCHEMA;
     }
     if (priv_hdr.payload_len > ch->max_payload) {
         ch->local_cons_tail = tail + 1u;
-        cctrl->rejected_frames += 1u;
+        zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
         zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
         return ZC_BRIDGE_ERR_LEN;
     }
     if (ch->anti_replay_enabled &&
         (priv_hdr.seq == 0u || priv_hdr.seq <= ch->last_accepted_seq)) {
         ch->local_cons_tail = tail + 1u;
-        cctrl->rejected_frames += 1u;
+        zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
         zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
         return ZC_BRIDGE_ERR_REPLAY;
     }
     if (ch->halt_aead_enabled) {
         if ((priv_hdr.flags & ZC_BRIDGE_FLAG_HALT_AEAD) == 0u) {
             ch->local_cons_tail = tail + 1u;
-            cctrl->rejected_frames += 1u;
+            zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
             zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
             return ZC_BRIDGE_ERR_AUTH;
         }
     } else if ((priv_hdr.flags & ZC_BRIDGE_FLAG_HALT_AEAD) != 0u) {
         ch->local_cons_tail = tail + 1u;
-        cctrl->rejected_frames += 1u;
+        zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
         zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
         return ZC_BRIDGE_ERR_AUTH;
     } else if (ch->auth_enabled) {
         if ((priv_hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) == 0u) {
             ch->local_cons_tail = tail + 1u;
-            cctrl->rejected_frames += 1u;
+            zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
             zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
             return ZC_BRIDGE_ERR_AUTH;
         }
-    } else if ((priv_hdr.flags & ZC_BRIDGE_FLAG_POLYMAC_TAG) != 0u) {
+    } else {
         ch->local_cons_tail = tail + 1u;
-        cctrl->rejected_frames += 1u;
+        zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
         zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
         return ZC_BRIDGE_ERR_AUTH;
     }
@@ -1824,7 +1836,7 @@ static inline int32_t zc_bridge_recv_untrusted(
                 zc_crypto_secure_zero(private_buf, (size_t)safe_len);
             }
             ch->local_cons_tail = tail + 1u;
-            cctrl->rejected_frames += 1u;
+            zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
             zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
             return ZC_BRIDGE_ERR_AUTH;
         }
@@ -1840,30 +1852,19 @@ static inline int32_t zc_bridge_recv_untrusted(
                 zc_bridge_secure_zero(private_buf, (size_t)safe_len);
             }
             ch->local_cons_tail = tail + 1u;
-            cctrl->rejected_frames += 1u;
+            zc_bridge_u64_add_rel(&cctrl->rejected_frames, 1u);
             zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
             return ZC_BRIDGE_ERR_AUTH;
         }
     } else {
-        uint64_t seed_h = zc_bridge_fnv1a_update(ZC_BRIDGE_FNV1A_OFFSET, prefix, sizeof(prefix));
-        uint64_t expected_tag = zc_bridge_read_once_and_fnv1a(
-            private_buf, slot_ptr + sizeof(ZcBridgeMsgHdr), (size_t)safe_len, seed_h);
-        if (!zc_bridge_ct_eq_u64(expected_tag, priv_hdr.payload_tag)) {
-            if (safe_len > 0u) {
-                zc_bridge_secure_zero(private_buf, (size_t)safe_len);
-            }
-            ch->local_cons_tail = tail + 1u;
-            cctrl->rejected_frames += 1u;
-            zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
-            return ZC_BRIDGE_ERR_TAG;
-        }
+        return ZC_BRIDGE_ERR_AUTH;
     }
 
     if (ch->anti_replay_enabled) {
         ch->last_accepted_seq = priv_hdr.seq;
     }
     ch->local_cons_tail = tail + 1u;
-    cctrl->accepted_frames += 1u;
+    zc_bridge_u64_add_rel(&cctrl->accepted_frames, 1u);
     zc_bridge_u64_store_rel(&cctrl->cons_tail, tail + 1u);
     *out_hdr = priv_hdr;
     return ZC_BRIDGE_OK;
@@ -1949,7 +1950,7 @@ static inline int32_t zc_bridge_send_batch(
             eff_flags = (uint16_t)((eff_flags & (uint16_t)(~ZC_BRIDGE_FLAG_FNV1A_TAG)) |
                                    ZC_BRIDGE_FLAG_POLYMAC_TAG);
         } else if (ch->mode == (uint32_t)ZC_BRIDGE_MODE_SHM_UNTRUSTED) {
-            eff_flags = (uint16_t)(eff_flags | ZC_BRIDGE_FLAG_FNV1A_TAG);
+            return ZC_BRIDGE_ERR_AUTH;
         }
 
         ZcBridgeMsgHdr hdr;
@@ -2214,7 +2215,7 @@ static inline uint64_t zc_bridge_channel_accepted_count(const ZcBridgeChannel *c
         return 0u;
     }
     const ZcBridgeConsCtrl *cctrl = (const ZcBridgeConsCtrl *)(const void *)ch->cons_ro;
-    return cctrl->accepted_frames;
+    return zc_bridge_u64_load_acq(&cctrl->accepted_frames);
 }
 
 static inline uint64_t zc_bridge_channel_rejected_count(const ZcBridgeChannel *ch) {
@@ -2222,7 +2223,7 @@ static inline uint64_t zc_bridge_channel_rejected_count(const ZcBridgeChannel *c
         return 0u;
     }
     const ZcBridgeConsCtrl *cctrl = (const ZcBridgeConsCtrl *)(const void *)ch->cons_ro;
-    return cctrl->rejected_frames;
+    return zc_bridge_u64_load_acq(&cctrl->rejected_frames);
 }
 
 /* =========================================================================
@@ -2525,22 +2526,23 @@ static inline int32_t zc_bridge_zc_seal_future_write(
 #if defined(__linux__) && defined(SYS_memfd_create) && !defined(ZC_BRIDGE_DISABLE_MEMFD)
     {
         int fd = (int)buf->fd;
-        const int req_seals = F_SEAL_FUTURE_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        /* Step 1: Apply F_SEAL_FUTURE_WRITE immediately while rw_ptr is mapped so no new
+         * writable mappings can be created, then unmap rw_ptr and apply full F_SEAL_WRITE
+         * so zero pre-existing writable mappings can remain (eliminating TOCTOU). */
         errno = 0;
-        if (fcntl(fd, F_ADD_SEALS, req_seals) != 0) {
+        if (fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE) != 0) {
             if (errno == EINVAL) {
                 return zc_bridge_zc_seal_freeze(buf, out_fd);
             }
             int err = errno;
+            if (buf->rw_ptr != NULL && buf->mapped_len > 0u) {
+                (void)munmap((void *)buf->rw_ptr, buf->mapped_len);
+                buf->rw_ptr = NULL;
+                buf->mapped_len = 0u;
+            }
             (void)close(fd);
             buf->fd = -1;
             return (err > 0) ? -err : -EPERM;
-        }
-        int got = fcntl(fd, F_GET_SEALS);
-        if (got < 0 || (got & req_seals) != req_seals) {
-            (void)close(fd);
-            buf->fd = -1;
-            return -EPERM;
         }
         if (buf->rw_ptr != NULL && buf->mapped_len > 0u) {
             if (munmap((void *)buf->rw_ptr, buf->mapped_len) != 0) {
@@ -2551,6 +2553,19 @@ static inline int32_t zc_bridge_zc_seal_future_write(
             }
             buf->rw_ptr = NULL;
             buf->mapped_len = 0u;
+        }
+        const int req_seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        if (fcntl(fd, F_ADD_SEALS, req_seals) != 0) {
+            int err = errno;
+            (void)close(fd);
+            buf->fd = -1;
+            return (err > 0) ? -err : -EPERM;
+        }
+        int got = fcntl(fd, F_GET_SEALS);
+        if (got < 0 || (got & req_seals) != req_seals) {
+            (void)close(fd);
+            buf->fd = -1;
+            return -EPERM;
         }
         buf->fd = -1;
         buf->frozen = true;
@@ -2582,12 +2597,11 @@ static inline int32_t zc_bridge_verify_future_write_fd(
         return -EINVAL;
     }
     {
-        const int base_seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        /* Strictly require F_SEAL_WRITE (not F_SEAL_FUTURE_WRITE alone) to prevent TOCTOU
+         * mutations via pre-existing PROT_WRITE mappings held by an untrusted peer. */
+        const int req_seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
         int got = fcntl((int)fd, F_GET_SEALS);
-        if (got < 0 || (got & base_seals) != base_seals) {
-            return ZC_BRIDGE_ERR_UNSEALED;
-        }
-        if ((got & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) == 0) {
+        if (got < 0 || (got & req_seals) != req_seals) {
             return ZC_BRIDGE_ERR_UNSEALED;
         }
         struct stat st;
@@ -3158,27 +3172,46 @@ static inline int32_t zc_bridge_ipc_recv_fds(
         return ZC_BRIDGE_ERR_SYS;
     }
 
+    bool ctrunc = (msg.msg_flags & MSG_CTRUNC) != 0;
+    int got_fds[2] = { -1, -1 };
+    size_t got_count = 0u;
+    bool bad_cmsg = false;
     struct cmsghdr *cmsg;
     for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-            cmsg->cmsg_len >= (socklen_t)CMSG_LEN(sizeof(int) * 2u)) {
-            int fds[2] = { -1, -1 };
-            memcpy(fds, CMSG_DATA(cmsg), sizeof(fds));
-            if (fds[0] < 0 || fds[1] < 0) {
-                if (fds[0] >= 0) { (void)close(fds[0]); }
-                if (fds[1] >= 0) { (void)close(fds[1]); }
-                return ZC_BRIDGE_ERR_SYS;
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            if (cmsg->cmsg_len < (socklen_t)CMSG_LEN(0)) {
+                bad_cmsg = true;
+                continue;
             }
-#  if !defined(MSG_CMSG_CLOEXEC)
-            (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-            (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-#  endif
-            *out_prod_fd = (int32_t)fds[0];
-            *out_cons_fd = (int32_t)fds[1];
-            return ZC_BRIDGE_OK;
+            size_t data_bytes = (size_t)cmsg->cmsg_len - (size_t)CMSG_LEN(0);
+            size_t nfds = data_bytes / sizeof(int);
+            const uint8_t *p = (const uint8_t *)CMSG_DATA(cmsg);
+            for (size_t i = 0u; i < nfds; ++i) {
+                int fd = -1;
+                memcpy(&fd, p + i * sizeof(int), sizeof(int));
+                if (!ctrunc && !bad_cmsg && got_count < 2u && fd >= 0) {
+                    got_fds[got_count++] = fd;
+                } else {
+                    bad_cmsg = true;
+                    if (fd >= 0) {
+                        (void)close(fd);
+                    }
+                }
+            }
         }
     }
-    return ZC_BRIDGE_ERR_SYS;
+    if (ctrunc || bad_cmsg || got_count != 2u || got_fds[0] < 0 || got_fds[1] < 0) {
+        if (got_fds[0] >= 0) { (void)close(got_fds[0]); }
+        if (got_fds[1] >= 0) { (void)close(got_fds[1]); }
+        return ZC_BRIDGE_ERR_SYS;
+    }
+#  if !defined(MSG_CMSG_CLOEXEC)
+    (void)fcntl(got_fds[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(got_fds[1], F_SETFD, FD_CLOEXEC);
+#  endif
+    *out_prod_fd = (int32_t)got_fds[0];
+    *out_cons_fd = (int32_t)got_fds[1];
+    return ZC_BRIDGE_OK;
 #endif
 }
 
@@ -3435,8 +3468,8 @@ static inline int32_t zc_bridge_channel_create_named(
         pctrl->data_offset = ch->data_offset;
         pctrl->reserved = 0u;
         zc_bridge_u64_init(&cctrl->cons_tail, 0u);
-        cctrl->rejected_frames = 0u;
-        cctrl->accepted_frames = 0u;
+        zc_bridge_u64_init(&cctrl->rejected_frames, 0u);
+        zc_bridge_u64_init(&cctrl->accepted_frames, 0u);
         zc_bridge_fence_rel();
     }
     return ZC_BRIDGE_OK;

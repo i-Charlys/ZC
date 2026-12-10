@@ -139,7 +139,36 @@ static inline void zc_crypto_store_le64(uint8_t p[8], uint64_t v) {
  * ========================================================================= */
 
 static inline uint32_t zc_chacha20_rotl32(uint32_t x, uint32_t n) {
-    return (x << n) | (x >> (32u - n));
+    uint32_t s = n & 31u;
+    if (s == 0u) {
+        return x;
+    }
+    return (x << s) | (x >> (32u - s));
+}
+
+static inline bool zc_chacha20_counter_will_wrap(uint32_t counter, size_t len) {
+    if (len == 0u) {
+        return false;
+    }
+    uint64_t blocks = ((uint64_t)(len - 1u) / UINT64_C(64)) + UINT64_C(1);
+    uint64_t max_blocks = (UINT64_C(0xFFFFFFFF) - (uint64_t)counter) + UINT64_C(1);
+    return blocks > max_blocks;
+}
+
+static inline bool zc_chacha20_has_partial_overlap(
+    const uint8_t *in_buf,
+    const uint8_t *out_buf,
+    size_t len
+) {
+    if (in_buf == NULL || out_buf == NULL || in_buf == out_buf || len == 0u) {
+        return false;
+    }
+    uintptr_t ia = (uintptr_t)in_buf;
+    uintptr_t oa = (uintptr_t)out_buf;
+    if (oa > ia) {
+        return (oa - ia) < (uintptr_t)len;
+    }
+    return (ia - oa) < (uintptr_t)len;
 }
 
 static inline void zc_chacha20_quarter_round(
@@ -736,8 +765,61 @@ static inline void zc_chacha20_xor(
     if (len == 0u || key == NULL || nonce == NULL || out_buf == NULL) {
         return;
     }
+    if (zc_chacha20_counter_will_wrap(counter, len)) {
+        return;
+    }
 
     zc_chacha20_init_state(base_state, key, counter, nonce);
+
+    if (zc_chacha20_has_partial_overlap(in_buf, out_buf, len)) {
+        uint8_t tmp[64];
+        uintptr_t ia = (uintptr_t)in_buf;
+        uintptr_t oa = (uintptr_t)out_buf;
+        size_t total_blocks = ((len - 1u) / 64u) + 1u;
+        if (oa > ia) {
+            /* Forward overlap (out > in): process blocks back-to-front so unread in_buf bytes are untouched. */
+            size_t bi = total_blocks;
+            while (bi > 0u) {
+                bi -= 1u;
+                size_t blk_off = bi * 64u;
+                size_t chunk = (len - blk_off >= 64u) ? 64u : (len - blk_off);
+                uint32_t blk_ctr = counter + (uint32_t)bi;
+                uint32_t wi;
+                size_t j;
+                memcpy(tmp, in_buf + blk_off, chunk);
+                zc_chacha20_block_from_state(base_state, blk_ctr, words);
+                for (wi = 0u; wi < 16u; ++wi) {
+                    zc_crypto_store_le32(ks + (size_t)wi * 4u, words[wi]);
+                }
+                for (j = 0u; j < chunk; ++j) {
+                    out_buf[blk_off + j] = (uint8_t)(tmp[j] ^ ks[j]);
+                }
+            }
+        } else {
+            /* Backward overlap (out < in): buffer each 64-byte chunk before writing out_buf. */
+            size_t bi;
+            for (bi = 0u; bi < total_blocks; ++bi) {
+                size_t blk_off = bi * 64u;
+                size_t chunk = (len - blk_off >= 64u) ? 64u : (len - blk_off);
+                uint32_t blk_ctr = counter + (uint32_t)bi;
+                uint32_t wi;
+                size_t j;
+                memcpy(tmp, in_buf + blk_off, chunk);
+                zc_chacha20_block_from_state(base_state, blk_ctr, words);
+                for (wi = 0u; wi < 16u; ++wi) {
+                    zc_crypto_store_le32(ks + (size_t)wi * 4u, words[wi]);
+                }
+                for (j = 0u; j < chunk; ++j) {
+                    out_buf[blk_off + j] = (uint8_t)(tmp[j] ^ ks[j]);
+                }
+            }
+        }
+        zc_crypto_secure_zero(tmp, sizeof(tmp));
+        zc_crypto_secure_zero(ks, sizeof(ks));
+        zc_crypto_secure_zero(words, sizeof(words));
+        zc_crypto_secure_zero(base_state, sizeof(base_state));
+        return;
+    }
 
 #if defined(ZC_CRYPTO_SIMD_AVX2)
     while (len - off >= 512u) {
@@ -1057,6 +1139,9 @@ static inline int32_t zc_halt_seal_gen(
     if ((aad_len > 0u && aad == NULL) || (len > 0u && (pt == NULL || out_ct == NULL))) {
         return ZC_CRYPTO_ERR_ARG;
     }
+    if (zc_chacha20_counter_will_wrap(0u, len)) {
+        return ZC_CRYPTO_ERR_ARG;
+    }
     if (len > 0u) {
         zc_halt_make_enc_nonce(pkt_idx, enc_nonce);
         zc_chacha20_xor(gk->k_enc, 0u, enc_nonce, pt, out_ct, len);
@@ -1084,6 +1169,9 @@ static inline int32_t zc_halt_open_gen(
         return ZC_CRYPTO_ERR_ARG;
     }
     if ((aad_len > 0u && aad == NULL) || (len > 0u && (ct == NULL || out_pt == NULL))) {
+        return ZC_CRYPTO_ERR_ARG;
+    }
+    if (zc_chacha20_counter_will_wrap(0u, len)) {
         return ZC_CRYPTO_ERR_ARG;
     }
 
@@ -1253,10 +1341,29 @@ static inline int32_t zc_halt_fec_verify_repair(
 
     memset(s_rep, 0, sizeof(s_rep));
     for (i = 0u; i < count; ++i) {
+        size_t j;
+        if (coeffs[i] == 0u) {
+            zc_crypto_secure_zero(s_rep, sizeof(s_rep));
+            return ZC_CRYPTO_ERR_ARG;
+        }
+        for (j = 0u; j < i; ++j) {
+            if (src_indices[j] == src_indices[i]) {
+                zc_crypto_secure_zero(s_rep, sizeof(s_rep));
+                return ZC_CRYPTO_ERR_ARG;
+            }
+        }
         c_sum = (uint8_t)(c_sum ^ coeffs[i]);
         zc_halt_derive_pkt_pad(gk, src_indices[i], s_i);
         zc_crypto_tower_scalar_mul(coeffs[i], s_i, scaled);
         zc_crypto_tower_add(s_rep, scaled, s_rep);
+    }
+
+    /* Guard against degenerate c_sum == 0 which cancels AAD & length binding. */
+    if (c_sum == 0u) {
+        zc_crypto_secure_zero(s_rep, sizeof(s_rep));
+        zc_crypto_secure_zero(s_i, sizeof(s_i));
+        zc_crypto_secure_zero(scaled, sizeof(scaled));
+        return ZC_CRYPTO_ERR_ARG;
     }
 
     zc_halt_poly_hash_scaled(gk->r_g, c_sum, aad, aad_len, repair_ct, ct_len, h_rep);
@@ -1587,8 +1694,12 @@ static inline void zc_chacha20_xor_adaptive(
     if (len == 0u || key == NULL || nonce == NULL || out_buf == NULL) {
         return;
     }
+    if (zc_chacha20_counter_will_wrap(counter, len)) {
+        return;
+    }
 
-    if (zc_chacha20_select_lane_width(len) == ZC_CHACHA20_LANE_128) {
+    if (zc_chacha20_has_partial_overlap(in_buf, out_buf, len) ||
+        zc_chacha20_select_lane_width(len) == ZC_CHACHA20_LANE_128) {
         zc_chacha20_xor(key, counter, nonce, in_buf, out_buf, len);
         return;
     }

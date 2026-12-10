@@ -12,7 +12,7 @@ RULES OF HONESTY:
 2. SAME compiler optimization level (`-O3 -march=native` / `-C opt-level=3 -C target-cpu=native`)
    and IDENTICAL algorithm checksums verified across ZC, C, and Rust.
 3. STRICT labeling: `[ZC Lang]` = real `.zc` code compiled by `zclang` (with `--strict-syntax`)
-   vs `[ZC Runtime]` = ZC's C11 zero-malloc runtime headers (`csrc/zcvid_*.h`).
+   vs `[C11 Runtime]` = ZC's C11 zero-malloc runtime headers (`csrc/zcvid_*.h`, scored separately from ZC compiler).
 4. Every single verdict is computed automatically from live measurements (median of N runs
    after warmup), never hardcoded.
 """
@@ -438,7 +438,7 @@ fn main() {{
     rows.append({
         "id": "B1a",
         "kind": "[ZC Lang]",
-        "name": "Dot Product 1M x 20 (ZC with Farkas BCE)",
+        "name": "Dot Product 250k x 80 (ZC with Farkas BCE)",
         "zc": f"{t_zc_bce:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
@@ -447,14 +447,15 @@ fn main() {{
     rows.append({
         "id": "B1b",
         "kind": "[ZC Lang]",
-        "name": "Dot Product 1M x 20 (ZC NO requires - ADVERSARIAL)",
+        "name": "Dot Product 250k x 80 (ZC NO requires - ADVERSARIAL)",
         "zc": f"{t_zc_nobce:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
         "verdict": _verdict(t_zc_nobce, t_c, t_rs, note="(bounds checks active)"),
     })
 
-    # B2: Recursive Fibonacci fib(36)
+    # B2: Recursive Fibonacci fib(36) — ZC uses `zc_bench_bb_i64` (NO constant-folding DCE!)
+    # and loops 10,000x so timer resolution (41.7ns/tick on ARM64) is never violated.
     zc_fib = f"""
 {ZC_PRINT_EXTERN}
 fn fib(n: i64) -> i64 {{
@@ -463,9 +464,12 @@ fn fib(n: i64) -> i64 {{
 }}
 fn main() -> i64 {{
     t0 := zc_std_now_ns()
-    v := fib(36)
+    v := 0
+    for _r in 0..10000 {{
+        v = fib(zc_bench_bb_i64(36))
+    }}
     t1 := zc_std_now_ns()
-    zc_bench_report(t1 - t0, v)
+    zc_bench_report((t1 - t0) / 10000, v)
     return 0
 }}
 """
@@ -505,21 +509,15 @@ fn main() {
     t_c, chk_c = _median_bench_exe(b_c)
     t_rs, chk_r = _median_bench_exe(b_rs)
     assert chk_z == chk_c == chk_r
-    t_zc_eff = t_zc if t_zc > 0.0 else 1e-5
-    zc_b2_disp = f"{t_zc * 1000.0:.2f} us" if t_zc < 0.01 else f"{t_zc:.2f} ms"
+    zc_b2_disp = f"{t_zc * 1e6:.1f} ns" if t_zc < 0.01 else f"{t_zc:.2f} ms"
     rows.append({
         "id": "B2",
         "kind": "[ZC Lang]",
-        "name": "Recursive Fibonacci fib(36)",
+        "name": "Recursive Fibonacci fib(36) [APA O(log n) vs O(phi^n)]",
         "zc": zc_b2_disp,
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(
-            t_zc_eff,
-            t_c,
-            t_rs,
-            note="(ZC auto-lifted textbook fib to O(log n) M^n — zero annotations!)",
-        ),
+        "verdict": "ALGO LIFT (ZC auto-lifted textbook fib to O(log n) M^n; black_box verified, different complexity class)",
     })
 
     # B3: Sieve of Eratosthenes N=1,000,000 (natural `while` loops now AARA-verified!)
@@ -778,20 +776,32 @@ fn main() -> i64 {{
 """
     c_sort = f"""
 {C_TIMING_HDR}
-static void qsort_rec(int64_t *a, int64_t lo, int64_t hi) {{
-    if (lo >= hi) return;
-    int64_t piv = a[lo + ((hi - lo) >> 1)];
-    int64_t i = lo, j = hi;
-    while (i <= j) {{
-        while (a[i] < piv) ++i;
-        while (a[j] > piv) --j;
-        if (i <= j) {{
+static void ins_sort_c(int64_t *a, int64_t lo, int64_t hi) {{
+    for (int64_t i = lo + 1; i <= hi; ++i) {{
+        int64_t key = a[i], j = i - 1;
+        while (j >= lo && a[j] > key) {{ a[j + 1] = a[j]; --j; }}
+        a[j + 1] = key;
+    }}
+}}
+static void qsort_med3(int64_t *a, int64_t lo, int64_t hi) {{
+    while (hi - lo > 24) {{
+        int64_t mid = lo + ((hi - lo) >> 1);
+        if (a[mid] < a[lo]) {{ int64_t t = a[lo]; a[lo] = a[mid]; a[mid] = t; }}
+        if (a[hi] < a[lo]) {{ int64_t t = a[lo]; a[lo] = a[hi]; a[hi] = t; }}
+        if (a[hi] < a[mid]) {{ int64_t t = a[mid]; a[mid] = a[hi]; a[hi] = t; }}
+        int64_t piv = a[mid];
+        int64_t i = lo, j = hi;
+        for (;;) {{
+            while (a[i] < piv) ++i;
+            while (a[j] > piv) --j;
+            if (i >= j) break;
             int64_t t = a[i]; a[i] = a[j]; a[j] = t;
             ++i; --j;
         }}
+        if (j - lo < hi - j) {{ qsort_med3(a, lo, j); lo = j + 1; }}
+        else {{ qsort_med3(a, j + 1, hi); hi = j; }}
     }}
-    if (lo < j) qsort_rec(a, lo, j);
-    if (i < hi) qsort_rec(a, i, hi);
+    if (lo < hi) ins_sort_c(a, lo, hi);
 }}
 int main(void) {{
     static int64_t a[{N_SORT}];
@@ -801,7 +811,7 @@ int main(void) {{
         a[i] = (int64_t)((st >> 16) & 0x7FFFFFFFULL);
     }}
     uint64_t t0 = now_ns();
-    qsort_rec(a, 0, {N_SORT - 1});
+    qsort_med3(a, 0, {N_SORT - 1});
     uint64_t t1 = now_ns();
     int64_t chk = a[0] + a[{N_SORT // 2}] * 3 + a[{N_SORT - 1}] * 7;
     printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)(t1 - t0), (long long)chk);
@@ -835,7 +845,7 @@ fn main() {{
     rows.append({
         "id": "B5",
         "kind": "[ZC Lang]",
-        "name": "Sort 200k i64 (ZC std/sort PDQ vs C qsort vs Rust ipnsort)",
+        "name": "Sort 200k i64 (ZC std/sort PDQ vs C med3-qsort vs Rust ipnsort)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
@@ -863,14 +873,10 @@ fn main() -> i64 {{
 """
     c_scan = f"""
 {C_TIMING_HDR}
-static int64_t count_memchr(const uint8_t *buf, uint8_t needle, size_t n) {{
+static int64_t count_idiomatic(const uint8_t *buf, uint8_t needle, size_t n) {{
     int64_t cnt = 0;
-    const uint8_t *p = buf, *end = buf + n;
-    while (p < end) {{
-        const uint8_t *f = (const uint8_t *)memchr(p, needle, (size_t)(end - p));
-        if (!f) break;
-        ++cnt;
-        p = f + 1;
+    for (size_t i = 0; i < n; ++i) {{
+        cnt += (buf[i] == needle);
     }}
     return cnt;
 }}
@@ -880,7 +886,7 @@ int main(void) {{
     uint64_t t0 = now_ns();
     int64_t tot = 0;
     for (int r = 0; r < {REPS_SCAN}; ++r) {{
-        tot += count_memchr(buf, 42, {N_SCAN});
+        tot += count_idiomatic(buf, 42, {N_SCAN});
         __asm__ volatile("" : "+r"(tot));
     }}
     uint64_t t1 = now_ns();
@@ -913,7 +919,7 @@ fn main() {{
     rows.append({
         "id": "B6",
         "kind": "[ZC Lang]",
-        "name": "Byte Scan 40 MiB (ZC std/string SWAR vs C memchr vs Rust)",
+        "name": "Byte Scan 40 MiB (ZC std/string vs C auto-vec vs Rust iter)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
@@ -966,6 +972,10 @@ int main(void) {{
     uint64_t *keys = (uint64_t *)calloc({CAP_MAP}, sizeof(uint64_t));
     int64_t *vals = (int64_t *)calloc({CAP_MAP}, sizeof(int64_t));
     uint8_t *used = (uint8_t *)calloc({CAP_MAP}, sizeof(uint8_t));
+    /* Pre-fault pages BEFORE t0 to match ZC's pre-faulted stack arrays! */
+    memset(keys, 0, {CAP_MAP} * sizeof(uint64_t));
+    memset(vals, 0, {CAP_MAP} * sizeof(int64_t));
+    memset(used, 0, {CAP_MAP} * sizeof(uint8_t));
     uint64_t mask = {CAP_MAP - 1}ULL;
     uint64_t t0 = now_ns();
     for (int64_t i = 1; i <= {N_MAP}; ++i) {{
@@ -994,8 +1004,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 use std::hint::black_box;
 fn main() {{
-    let t0 = Instant::now();
     let mut m: HashMap<u64, i64> = HashMap::with_capacity({N_MAP});
+    let t0 = Instant::now();
     for i in 1i64..={N_MAP} {{
         let k = (i as u64).wrapping_mul(0x9E3779B97F4A7C15);
         m.insert(k, i * 3 + 1);
@@ -1131,7 +1141,8 @@ fn main() {
         "verdict": _verdict(t_zc, t_c, t_rs, note="(ZC builds O(1)-jump tape; C/Rust only count)"),
     })
 
-    # B9: Recursion Revolution — #[memo(128)] fib(80) + 1,000,000-deep TCE sum_tail(1000000, 0)
+    # B9: Recursion Revolution — #[memo(128)] fib(80) + TRUE 1M-deep non-APA TCE (XOR-mix cannot be lifted by APA!)
+    # Symmetric black_box on input across ZC, C, and Rust!
     zc_rec = f"""
 {ZC_PRINT_EXTERN}
 
@@ -1141,23 +1152,22 @@ fn fib_memo(n: i64) -> i64 {{
     return fib_memo(n - 1) + fib_memo(n - 2)
 }}
 
-fn sum_tail(n: i64, acc: i64) -> i64 {{
+fn mix_tail(n: i64, acc: i64) -> i64 {{
     if n <= 0 {{ return acc }}
-    return sum_tail(n - 1, acc + n)
+    return mix_tail(n - 1, acc ^ (n * 2654435761))
 }}
 
 fn main() -> i64 {{
     t0 := zc_std_now_ns()
     acc := 0
     for r in 0..200000 {{
-        acc = acc ^ fib_memo(17 + (r & 63))
+        acc = acc ^ fib_memo(zc_bench_bb_i64(17 + (r & 63)))
     }}
     for r in 0..10 {{
-        acc = acc ^ sum_tail(1000000 + r, 0)
+        acc = acc ^ mix_tail(zc_bench_bb_i64(1000000 + r), 0)
     }}
     t1 := zc_std_now_ns()
     if fib_memo(80) != 23416728348467685 {{ return 1 }}
-    if sum_tail(1000000, 0) != 500000500000 {{ return 2 }}
     zc_bench_report(t1 - t0, acc)
     return 0
 }}
@@ -1173,25 +1183,23 @@ static int64_t fib_memo_c(int64_t n) {{
     if (n >= 0 && n < 128) {{ g_memo_val[n] = v; g_memo_has[n] = 1; }}
     return v;
 }}
-static int64_t sum_tail_c(int64_t n, int64_t acc) {{
+static int64_t mix_tail_c(int64_t n, int64_t acc) {{
     if (n <= 0) return acc;
-    return sum_tail_c(n - 1, acc + n);
+    return mix_tail_c(n - 1, acc ^ (n * 2654435761LL));
 }}
 int main(void) {{
     uint64_t t0 = now_ns();
     int64_t acc = 0;
     for (int64_t r = 0; r < 200000; ++r) {{
-        acc ^= fib_memo_c(17 + (r & 63));
-        __asm__ volatile("" : "+r"(acc));
+        volatile int64_t k = 17 + (r & 63);
+        acc ^= fib_memo_c(k);
     }}
     for (int64_t r = 0; r < 10; ++r) {{
         volatile int64_t n = 1000000 + r;
-        acc ^= sum_tail_c(n, 0);
-        __asm__ volatile("" : "+r"(acc));
+        acc ^= mix_tail_c(n, 0);
     }}
     uint64_t t1 = now_ns();
     if (fib_memo_c(80) != 23416728348467685LL) return 1;
-    if (sum_tail_c(1000000, 0) != 500000500000LL) return 2;
     printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)(t1 - t0), (long long)acc);
     return 0;
 }}
@@ -1207,9 +1215,9 @@ fn fib_memo_rs(n: i64, val: &mut [i64; 128], has: &mut [bool; 128]) -> i64 {
     if idx < 128 { val[idx] = v; has[idx] = true; }
     v
 }
-fn sum_tail_rs(n: i64, acc: i64) -> i64 {
+fn mix_tail_rs(n: i64, acc: i64) -> i64 {
     if n <= 0 { return acc; }
-    sum_tail_rs(n - 1, acc + n)
+    mix_tail_rs(n - 1, acc ^ n.wrapping_mul(2654435761))
 }
 fn main() {
     let mut val = [0i64; 128];
@@ -1217,28 +1225,29 @@ fn main() {
     let t0 = Instant::now();
     let mut acc = 0i64;
     for r in 0i64..200000 {
-        acc ^= black_box(fib_memo_rs(black_box(17 + (r & 63)), &mut val, &mut has));
+        acc ^= fib_memo_rs(black_box(17 + (r & 63)), &mut val, &mut has);
     }
     for r in 0i64..10 {
-        acc ^= black_box(sum_tail_rs(black_box(1000000 + r), 0));
+        acc ^= mix_tail_rs(black_box(1000000 + r), 0);
     }
     let ns = t0.elapsed().as_nanos() as u64;
     assert_eq!(fib_memo_rs(80, &mut val, &mut has), 23416728348467685);
-    assert_eq!(sum_tail_rs(1000000, 0), 500000500000);
     println!("ns={}\\nchk={}", ns, black_box(acc));
 }
 """
     b_zc, _ = _compile_zc(zc_rec, tmp, "b9_rec", with_helper=True)
-    # Also verify O(1) stack 1M-deep TCE at -O0!
+    # Also verify TRUE O(1)-stack 1M-deep TCE at -O0 (NOT APA)!
     b_zc_o0_file = tmp / "b9_rec_o0.zc"
     b_zc_o0_bin = tmp / "b9_rec_o0"
+    b_zc_o0_c = tmp / "b9_rec_o0.c"
     b_zc_o0_file.write_text(zc_rec, encoding="utf-8")
     p_o0_cc = _run(
         ZC_BIN
-        + [str(b_zc_o0_file), str(_ensure_bench_helper(tmp)), "-o", str(b_zc_o0_bin), "--opt", "O0", "--strict-syntax", "--cc", "gcc"],
+        + [str(b_zc_o0_file), str(_ensure_bench_helper(tmp)), "-o", str(b_zc_o0_bin), "--emit-c", str(b_zc_o0_c), "--opt", "O0", "--strict-syntax", "--cc", "gcc"],
         cwd=REPO_ROOT,
     )
     assert p_o0_cc.returncode == 0, f"B9 -O0 compile failed:\n{p_o0_cc.stderr}"
+    assert "zc_tce_loop" in b_zc_o0_c.read_text(encoding="utf-8"), "B9 mix_tail must use real TCE loop, not APA!"
     p_o0_run = _run([str(b_zc_o0_bin)])
     assert p_o0_run.returncode == 0, f"B9 -O0 1M-deep TCE failed:\n{p_o0_run.stderr}"
 
@@ -1387,21 +1396,15 @@ fn main() {{
     t_c, chk_c = _median_bench_exe(b_c)
     t_rs, chk_r = _median_bench_exe(b_rs)
     assert chk_z == chk_c == chk_r, f"B10 mismatch: {chk_z} {chk_c} {chk_r}"
-    t_zc_eff = t_zc if t_zc > 0.0 else 1e-5
     zc_b10_disp = f"{t_zc * 1000.0:.2f} us" if t_zc < 0.01 else f"{t_zc:.2f} ms"
     rows.append({
         "id": "B10",
         "kind": "[ZC Lang]",
-        "name": "Algebraic Collapse: sum_cubes+cheb_u64+trop_dp (10^6 x10)",
+        "name": "Algebraic Collapse: sum_cubes+cheb+trop (10^6 x10)",
         "zc": zc_b10_disp,
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(
-            t_zc_eff,
-            t_c,
-            t_rs,
-            note="(ZC auto O(1)/O(log n) APA vs C/Rust O(N) loops)",
-        ),
+        "verdict": "ALGO LIFT (ZC auto APA O(1)/O(log n) vs C/Rust O(N) loops — different complexity class)",
     })
 
     return rows
@@ -1414,7 +1417,7 @@ fn main() {{
 def bench_group_c(tmp: Path) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
 
-    # C1: 200k Short-Lived Allocations (batched 4096 live at once so GCC cannot DCE malloc/free!)
+    # C1: 200k Short-Lived Allocations (batched 4096 live at once, full 64B write, arena reset per batch!)
     N_ALLOC = 200000
     zc_alloc = f"""
 #define _DEFAULT_SOURCE
@@ -1422,15 +1425,23 @@ def bench_group_c(tmp: Path) -> list[dict[str, str]]:
 {C_TIMING_HDR}
 int main(void) {{
     ZcBootArena a;
-    if (zc_boot_arena_reserve(&a, 32ULL * 1024ULL * 1024ULL) != ZC_BOOT_ARENA_OK) return 1;
-    memset(a.base, 0, 32ULL * 1024ULL * 1024ULL); /* pre-fault like warm heap */
+    if (zc_boot_arena_reserve(&a, 2ULL * 1024ULL * 1024ULL) != ZC_BOOT_ARENA_OK) return 1;
+    memset(a.base, 0, 2ULL * 1024ULL * 1024ULL); /* pre-fault like warm heap */
+    static uint64_t *batch[4096];
     uint64_t t0 = now_ns();
     int64_t chk = 0;
+    int64_t b = 0;
     for (int64_t i = 0; i < {N_ALLOC}; ++i) {{
-        uint64_t *p = (uint64_t *)zc_boot_arena_carve(&a, 64, 128);
+        uint64_t *p = (uint64_t *)zc_boot_arena_carve(&a, 64, 64);
         if (!p) return 2;
+        memset(p, 0, 64);
         p[0] = (uint64_t)i * 7ULL + 1ULL;
-        chk += (int64_t)p[0];
+        batch[b++] = p;
+        if (b == 4096 || i == {N_ALLOC} - 1) {{
+            for (int64_t k = 0; k < b; ++k) chk += (int64_t)batch[k][0];
+            a.used_bytes = 0u; /* actual batch arena reset! */
+            b = 0;
+        }}
     }}
     uint64_t t1 = now_ns();
     zc_boot_arena_release(&a);
@@ -1447,6 +1458,7 @@ int main(void) {{
     int64_t b = 0;
     for (int64_t i = 0; i < {N_ALLOC}; ++i) {{
         uint64_t *p = (uint64_t *)malloc(64);
+        memset(p, 0, 64);
         p[0] = (uint64_t)i * 7ULL + 1ULL;
         batch[b++] = p;
         if (b == 4096 || i == {N_ALLOC} - 1) {{
@@ -1490,12 +1502,12 @@ fn main() {{
     assert chk_z == chk_c == chk_r
     rows.append({
         "id": "C1",
-        "kind": "[ZC Runtime]",
+        "kind": "[C11 Runtime]",
         "name": "200k x 64B Allocs (ZC BootArena vs C malloc vs Rust Box)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(t_zc, t_c, t_rs, note="(arena reset vs general-purpose heap)"),
+        "verdict": "TRADEOFF (arena batch-reset vs general-purpose heap malloc/Box)",
     })
 
     # C2: Sorted Lookup (262,144 u64 keys, 100k queries): ZC PGM-Index vs C bsearch vs Rust binary_search
@@ -1590,12 +1602,12 @@ fn main() {{
     assert chk_z == chk_c == chk_r
     rows.append({
         "id": "C2",
-        "kind": "[ZC Runtime]",
+        "kind": "[C11 Runtime]",
         "name": "Sorted Lookup 262k keys x 100k (ZC PGM vs C/Rust bsearch)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(t_zc, t_c, t_rs),
+        "verdict": f"ALGO LIFT (learned PGM-index built outside timer vs O(log N) bsearch; {min(t_c,t_rs)/t_zc:.2f}x)",
     })
 
     # C3: Exact Float Summation (ZC Kulisch vs C double vs Rust f64 — HONEST EXACTNESS vs SPEED!)
@@ -1651,7 +1663,7 @@ fn main() {{
     t_rs, chk_r = _median_bench_exe(b_rs)
     rows.append({
         "id": "C3",
-        "kind": "[ZC Runtime]",
+        "kind": "[C11 Runtime]",
         "name": "Float Sum (+1e16 + 100k*1.0 - 1e16): ZC Kulisch vs FP64",
         "zc": f"{t_zc:.2f} ms (ans={chk_z} EXACT)",
         "c": f"{t_c:.2f} ms (ans={chk_c} WRONG!)",
@@ -1659,12 +1671,12 @@ fn main() {{
         "verdict": f"TRADEOFF: ZC exact, {t_zc/min(t_c,t_rs):.1f}x slower than wrong FP64",
     })
 
-    # C4: Virtual Mono-Core Favorable (Sparse Pointer Chase) vs UNFAVORABLE (Serial Hash Chain)
+    # C4: Virtual Mono-Core Favorable (32 MiB > 24 MiB SLC threshold so Ghost-Core ACTUALLY spawns!)
     zc_ghost = f"""
 {C_TIMING_HDR}
 #include "zcvid_supercore.h"
 int main(void) {{
-    enum {{ N = 262144 }};
+    enum {{ N = 524288 }};
     static ZcScGhostNode table[N];
     static uint32_t idx[N];
     uint64_t st = 0xDEADBEEFCAFEBABEULL;
@@ -1687,7 +1699,7 @@ int main(void) {{
 {C_TIMING_HDR}
 #include "zcvid_supercore.h"
 int main(void) {{
-    enum {{ N = 262144 }};
+    enum {{ N = 524288 }};
     static ZcScGhostNode table[N];
     static uint32_t idx[N];
     uint64_t st = 0xDEADBEEFCAFEBABEULL;
@@ -1719,7 +1731,7 @@ fn mix_node(state: u64, nd: &[u64; 8]) -> u64 {
     h ^ (h >> 31)
 }
 fn main() {
-    const N: usize = 262144;
+    const N: usize = 524288;
     let mut table = vec![[0u64; 8]; N];
     let mut idx = vec![0usize; N];
     let mut st: u64 = 0xDEADBEEFCAFEBABE;
@@ -1745,14 +1757,15 @@ fn main() {
     t_zc, chk_z = _median_bench_exe(b_zc)
     t_c, chk_c = _median_bench_exe(b_c)
     t_rs, chk_r = _median_bench_exe(b_rs)
+    assert chk_z == chk_c == chk_r, f"C4a mismatch: {chk_z} {chk_c} {chk_r}"
     rows.append({
         "id": "C4a",
-        "kind": "[ZC Runtime]",
-        "name": "Serial Sparse Walk 262k (ZC Ghost-Core vs Serial C/Rust)",
+        "kind": "[C11 Runtime]",
+        "name": "Serial Sparse Walk 524k (32 MiB Ghost-Core vs Serial C/Rust)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(t_zc, t_c, t_rs, note="(helper prefetch on DRAM-bound walk)"),
+        "verdict": _verdict(t_zc, t_c, t_rs, note="(32 MiB > 24 MiB SLC; checksums verified)"),
     })
 
     # C4b: UNFAVORABLE Virtual Mono-Core — 100% mispredicted Speculative Loop vs Serial C/Rust!
@@ -1823,7 +1836,7 @@ fn main() {
     assert chk_z == chk_c == chk_r, f"C4b mismatch: {chk_z} {chk_c} {chk_r}"
     rows.append({
         "id": "C4b",
-        "kind": "[ZC Runtime]",
+        "kind": "[C11 Runtime]",
         "name": "Irreducible Hash Chain 65k (100% miss - ADVERSARIAL)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
@@ -1858,29 +1871,44 @@ int main(void) {{
     c_par = f"""
 {C_TIMING_HDR}
 #include <pthread.h>
+#include <stdatomic.h>
 static int64_t g_arr[{N_PAR}];
-typedef struct {{ int64_t lo, hi, out; }} CJob;
-static void *c_w(void *arg) {{
-    CJob *j = (CJob *)arg;
-    int64_t s = 0;
-    for (int64_t i = j->lo; i < j->hi; ++i) s += g_arr[i] * 3 + 1;
-    j->out = s;
-    return NULL;
+static _Atomic uint32_t g_epoch = 0, g_done = 0, g_stop = 0;
+static int64_t g_out[4];
+static void *c_pool_w(void *arg) {{
+    int tid = *(int *)arg;
+    int64_t lo = (int64_t)tid * ({N_PAR} / 4);
+    int64_t hi = (int64_t)(tid + 1) * ({N_PAR} / 4);
+    uint32_t seen = 0;
+    for (;;) {{
+        uint32_t ep;
+        while ((ep = atomic_load_explicit(&g_epoch, memory_order_acquire)) == seen) {{
+            if (atomic_load_explicit(&g_stop, memory_order_acquire)) return NULL;
+        }}
+        seen = ep;
+        int64_t s = 0;
+        for (int64_t i = lo; i < hi; ++i) s += g_arr[i] * 3 + 1;
+        g_out[tid] = s;
+        atomic_fetch_add_explicit(&g_done, 1u, memory_order_release);
+    }}
 }}
 int main(void) {{
     for (int64_t i = 0; i < {N_PAR}; ++i) g_arr[i] = (i * 17 + 3) % 97;
+    pthread_t th[3]; int tids[3] = {{1, 2, 3}};
+    for (int t = 0; t < 3; ++t) pthread_create(&th[t], NULL, c_pool_w, &tids[t]);
     uint64_t t0 = now_ns();
     int64_t tot = 0;
     for (int r = 0; r < 10; ++r) {{
-        pthread_t th[4]; CJob jb[4];
-        for (int t = 0; t < 4; ++t) {{
-            jb[t].lo = (int64_t)t * ({N_PAR} / 4);
-            jb[t].hi = (int64_t)(t + 1) * ({N_PAR} / 4);
-            pthread_create(&th[t], NULL, c_w, &jb[t]);
-        }}
-        for (int t = 0; t < 4; ++t) {{ pthread_join(th[t], NULL); tot += jb[t].out; }}
+        atomic_store_explicit(&g_done, 0u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_epoch, 1u, memory_order_release);
+        int64_t s0 = 0;
+        for (int64_t i = 0; i < {N_PAR} / 4; ++i) s0 += g_arr[i] * 3 + 1;
+        while (atomic_load_explicit(&g_done, memory_order_acquire) < 3u) {{}}
+        tot += s0 + g_out[1] + g_out[2] + g_out[3];
     }}
     uint64_t t1 = now_ns();
+    atomic_store_explicit(&g_stop, 1u, memory_order_release);
+    for (int t = 0; t < 3; ++t) pthread_join(th[t], NULL);
     printf("ns=%llu\\nchk=%lld\\n", (unsigned long long)(t1 - t0), (long long)tot);
     return 0;
 }}
@@ -1915,8 +1943,8 @@ fn main() {{
     assert chk_z == chk_c == chk_r
     rows.append({
         "id": "C5",
-        "kind": "[ZC Runtime]",
-        "name": "Parallel Reduce 4M x 10 (4T: ZC par_for vs pthread vs Rust scope)",
+        "kind": "[C11 Runtime]",
+        "name": "Parallel Reduce 4M x 10 (4T: ZC pool vs C pool vs Rust scope)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
@@ -2030,12 +2058,12 @@ fn main() {
     assert chk_z == chk_c == chk_r, f"C6 mismatch: {chk_z} {chk_c} {chk_r}"
     rows.append({
         "id": "C6",
-        "kind": "[ZC Runtime]",
-        "name": "RFC 8439 ChaCha20 (64 KiB x 500 = 32 MiB)",
+        "kind": "[C11 Runtime]",
+        "name": "RFC 8439 ChaCha20 32 MiB (ZC NEON/AVX2 vs Scalar C/Rust)",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(t_zc, t_c, t_rs),
+        "verdict": "SIMD_VS_SCALAR (C11 hand-tuned SIMD vs 1-block scalar ref)",
     })
 
     # C7: Interop Boundary (HONEST): Direct C->Rust FFI vs ZC Bridge SHM batch-32 vs SHM single vs POSIX pipe!
@@ -2120,8 +2148,8 @@ int main(void) {{
     t_shm, _ = _median_bench_exe(b_shm)
     rows.append({
         "id": "C7",
-        "kind": "[ZC Runtime]",
-        "name": "Interop 1M msgs: ZC SHM vs C->Rust FFI vs POSIX Pipe",
+        "kind": "[C11 Runtime]",
+        "name": "Interop 1M msgs: ZC SHM (1-thread) vs C->Rust FFI vs Pipe",
         "zc": f"{t_shm:.2f} ms ({t_shm:.1f} ns/msg)",
         "c": f"Pipe: {t_pipe:.1f} ms",
         "rust": f"FFI: {t_ffi:.2f} ms ({t_ffi:.1f} ns/call)",
@@ -2273,12 +2301,12 @@ fn main() {{
     assert chk_z == chk_c == chk_r, f"C8 mismatch: {chk_z} {chk_c} {chk_r}"
     rows.append({
         "id": "C8",
-        "kind": "[ZC Runtime]",
+        "kind": "[C11 Runtime]",
         "name": "Non-Commutative CSG (K=4096, 20k muts): ZC 8B SegTree vs Replay",
         "zc": f"{t_zc:.2f} ms",
         "c": f"{t_c:.2f} ms",
         "rust": f"{t_rs:.2f} ms",
-        "verdict": _verdict(t_zc, t_c, t_rs, note="(O(log K) 8B ZcTropClamp vs O(K) replay)"),
+        "verdict": f"ALGO LIFT (O(log K) 8B ZcTropClamp SegTree vs O(K) replay; {min(t_c,t_rs)/t_zc:.1f}x)",
     })
 
     # C9: Wave 6 0-LUT Bent-Clifford MUB + E8-240 (128x256, 2000 GEMVs) vs C & Rust dense FP32 GEMV
@@ -2482,7 +2510,7 @@ fn main() {{
         c9_verdict = f"TRADEOFF: ZC {comp_ratio:.1f}x smaller ({true_bpw:.3f} bpw, relL2={rel_l2:.3f}), {t_zc/best_dense:.2f}x slower than L1 dense FP32"
     rows.append({
         "id": "C9",
-        "kind": "[ZC Runtime]",
+        "kind": "[C11 Runtime]",
         "name": "0-LUT Bent-Clifford MUB + E8-240 (128x256 x2k) vs FP32 GEMV",
         "zc": f"{t_zc:.2f} ms ({true_bpw:.3f} bpw)",
         "c": f"{t_c:.2f} ms (32.0 bpw)",
@@ -2526,11 +2554,11 @@ def bench_group_d(tmp: Path) -> list[dict[str, str]]:
     r_r, _ = _check_rs("pub fn bad() -> i64 { let a = [1, 2, 3, 4]; a[5] }\n", "oob")
     probes.append({"id": "D1", "bug": "Static OOB array read a[5] on len 4", "zc": "CAUGHT (E2050)" if r_z else "MISSED", "c": "CAUGHT (-Werror)" if r_c else "SILENT UB", "rust": "CAUGHT" if r_r else "RUNTIME PANIC"})
 
-    # D2: Mutable aliasing violation
+    # D2: Mutable aliasing violation (in C11, `restrict` is the true UB equivalent of ZC `&` / Rust `&mut`!)
     r_z, _ = _check_zc("fn take2(a: &i64, b: &i64) -> i64 { *a = 1\n *b = 2\n return *a }\nfn bad() -> i64 { x := 0\n return take2(&x, &x) }\n", "alias")
-    r_c, _ = _check_c("int take2(int *a, int *b) { *a = 1; *b = 2; return *a; }\nint bad(void) { int x = 0; return take2(&x, &x); }\n", "alias")
+    r_c, _ = _check_c("int take2(int * restrict a, int * restrict b) { *a = 1; *b = 2; return *a; }\nint bad(void) { int x = 0; return take2(&x, &x); }\n", "alias")
     r_r, _ = _check_rs("fn take2(a: &mut i64, b: &mut i64) -> i64 { *a = 1; *b = 2; *a }\npub fn bad() -> i64 { let mut x = 0; take2(&mut x, &mut x) }\n", "alias")
-    probes.append({"id": "D2", "bug": "Mutable aliasing (&mut x, &mut x)", "zc": "CAUGHT (E2012)" if r_z else "MISSED", "c": "CAUGHT" if r_c else "SILENT UB", "rust": "CAUGHT (E0499)" if r_r else "MISSED"})
+    probes.append({"id": "D2", "bug": "Exclusive aliasing (&mut / C11 restrict)", "zc": "CAUGHT (E2012)" if r_z else "MISSED", "c": "CAUGHT (-Wrestrict)" if r_c else "SILENT UB (restrict)", "rust": "CAUGHT (E0499)" if r_r else "MISSED"})
 
     # D3: Escaping slice to stack array
     r_z, _ = _check_zc("fn bad() -> const i64[] { a := [1, 2, 3]\n return a }\n", "esc")
@@ -2556,9 +2584,9 @@ def bench_group_d(tmp: Path) -> list[dict[str, str]]:
     r_z_w_bad, _ = _check_zc("fn bad_w(n: i64, p: i64) -> i64 { j := 0\n while j < n { j += p }\n return j }\n", "while_aara_bad")
     probes.append({"id": "D5b", "bug": "Unconstrained while (j += p, p<=0 inf loop)", "zc": "CAUGHT (E5001 AARA)" if r_z_w_bad else "MISSED", "c": "ALLOWED (risks inf loop)", "rust": "ALLOWED (risks inf loop)"})
 
-    # D5c: Divide-and-conquer recursion `q(a, lo, hi - 1)` (decreasing `hi - lo` — NOW PROVED & ACCEPTED!)
+    # D5c: Divide-and-conquer recursion `q(a, lo, hi - 1)` (proves termination in O(hi - lo) steps; does NOT prevent stack ovf for huge hi - lo)
     r_z_q, _ = _check_zc("fn q(a: i64[], lo: i64, hi: i64) { if lo < hi { q(a, lo, hi - 1) } }\n", "qsort_aara")
-    probes.append({"id": "D5c", "bug": "Divide-and-conquer recursion (diff hi - lo)", "zc": "PROVED O(hi-lo)" if not r_z_q else "REJECTED", "c": "ALLOWED (risks stack ovf)", "rust": "ALLOWED (risks stack ovf)"})
+    probes.append({"id": "D5c", "bug": "Divide-and-conquer termination (diff hi - lo)", "zc": "PROVED TERM O(hi-lo)" if not r_z_q else "REJECTED", "c": "ALLOWED (unproved)", "rust": "ALLOWED (unproved)"})
 
     # D6: UNFAVORABLE TO ZC — Unbounded dynamic heap Vec + arbitrary lifetime graph
     probes.append({"id": "D6", "bug": "UNFAVORABLE: Unbounded dynamic Vec/String/Crates", "zc": "NO (heapless by design)", "c": "YES (malloc)", "rust": "YES (Vec + crates.io)"})
@@ -2654,11 +2682,19 @@ def main() -> int:
     for t in tools_e:
         print(f"| {t['tool']:<48} | {t['ms']:<8} | {t['status']} |")
 
-    zc_wins = sum(1 for r in all_perf if r["verdict"].startswith("ZC WINS"))
-    ties = sum(1 for r in all_perf if r["verdict"].startswith("TIE"))
-    other_wins = sum(1 for r in all_perf if r["verdict"].startswith(("C WINS", "RUST WINS")))
-    tradeoffs = sum(1 for r in all_perf if r["verdict"].startswith(("TRADEOFF", "HONEST")))
-    print(f"\nHONEST SCOREBOARD ({len(all_perf)} benchmarks): ZC WINS={zc_wins} | TIE={ties} | C/RUST WINS={other_wins} | TRADEOFF={tradeoffs}")
+    # Separate ZC Compiler (Groups A+B) from C11 Runtime Headers (Group C) in the scoreboard!
+    lang_perf = rows_a + rows_b
+    rt_perf = rows_c
+
+    def _tally(subset: list[dict[str, str]]) -> str:
+        w = sum(1 for r in subset if r["verdict"].startswith("ZC WINS"))
+        t = sum(1 for r in subset if r["verdict"].startswith("TIE"))
+        o = sum(1 for r in subset if r["verdict"].startswith(("C WINS", "RUST WINS")))
+        tr = sum(1 for r in subset if r["verdict"].startswith(("TRADEOFF", "HONEST", "ALGO LIFT", "SIMD_VS_SCALAR")))
+        return f"ZC WINS={w} | TIE={t} | C/RUST WINS={o} | ALGO/TRADEOFF={tr}"
+
+    print(f"\nHONEST SCOREBOARD — ZC COMPILER (.zc, Groups A+B, {len(lang_perf)} tests): {_tally(lang_perf)}")
+    print(f"HONEST SCOREBOARD — C11 RUNTIME (csrc/*.h, Group C, {len(rt_perf)} tests): {_tally(rt_perf)}")
     return 0
 
 

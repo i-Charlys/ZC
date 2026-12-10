@@ -10,7 +10,8 @@
  *   - ZERO POSIX-only headers, ZERO __int128, ZERO 0b literals, ZERO GNU extensions
  *   - Strict-aliasing-safe (memcpy only, no raw-pointer casts)
  *   - Stack-usage safe (-Wstack-usage=65536), -Wconversion -Wsign-conversion clean
- *   - Mechanically certified by `lean4/ZcvidCliffordLatticeCert.lean` (Lean 4.36.0 Core)
+ *   - Mathematical model checked in `lean4/ZcvidCliffordLatticeCert.lean` (Lean 4.36.0 Core);
+ *     C11 implementation verified by tests & sanitizers.
  *
  * Components:
  *   Part A — 0-Byte-LUT Bent-Clifford Mutually Unbiased Basis (MUB):
@@ -138,6 +139,27 @@ static inline int32_t zc_mub_bent_sign(uint32_t r) {
  *   coherence mu = 1.000 against BOTH Standard and Walsh-Hadamard bases!
  * ============================================================================ */
 
+static inline int64_t zc_clf_add_i64(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a + (uint64_t)b;
+    int64_t out = 0;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static inline int64_t zc_clf_sub_i64(int64_t a, int64_t b) {
+    uint64_t u = (uint64_t)a - (uint64_t)b;
+    int64_t out = 0;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static inline int64_t zc_clf_neg_i64(int64_t a) {
+    uint64_t u = UINT64_C(0) - (uint64_t)a;
+    int64_t out = 0;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
 static inline void zc_fwht_inplace_i64(int64_t *v, uint32_t n) {
     uint32_t h;
     for (h = 1u; h < n; h <<= 1u) {
@@ -148,8 +170,8 @@ static inline void zc_fwht_inplace_i64(int64_t *v, uint32_t n) {
             for (j = i; j < i + h; ++j) {
                 int64_t a = v[j];
                 int64_t b = v[j + h];
-                v[j]     = a + b;
-                v[j + h] = a - b;
+                v[j]     = zc_clf_add_i64(a, b);
+                v[j + h] = zc_clf_sub_i64(a, b);
             }
         }
     }
@@ -186,7 +208,7 @@ static inline int zc_mub_bent_fwht_i64(int64_t *v, uint32_t d) {
     n = 1u << d;
     for (r = 0u; r < n; ++r) {
         if (zc_mub_bent_neg_bit(r) != 0u) {
-            v[r] = -v[r];
+            v[r] = zc_clf_neg_i64(v[r]);
         }
     }
     zc_fwht_inplace_i64(v, n);
@@ -208,7 +230,7 @@ static inline int zc_mub_bent_ifwht_i64(int64_t *v, uint32_t d) {
     n_i64 = (int64_t)n;
     zc_fwht_inplace_i64(v, n);
     for (r = 0u; r < n; ++r) {
-        int64_t val = (zc_mub_bent_neg_bit(r) != 0u) ? -v[r] : v[r];
+        int64_t val = (zc_mub_bent_neg_bit(r) != 0u) ? zc_clf_neg_i64(v[r]) : v[r];
         v[r] = val / n_i64;
     }
     return ZC_CLF_OK;
@@ -545,7 +567,8 @@ static inline int zc_e8_quantize_matrix_f32(
                 }
             }
 
-            if (max_alpha <= 1e-30f) {
+            if (!(max_alpha == max_alpha) || ((max_alpha - max_alpha) != 0.0f) ||
+                max_alpha <= 1e-30f) {
                 out_row_scale[r] = 0.0f;
                 continue;
             }
@@ -558,7 +581,7 @@ static inline int zc_e8_quantize_matrix_f32(
                 uint32_t qi;
                 (void)zc_e8_encode_block_f32(wrow + (size_t)b * 8u, &alpha_b);
                 qf = alpha_b * inv_step + 0.5f;
-                if (qf <= 0.0f) {
+                if (!(qf == qf) || ((qf - qf) != 0.0f) || qf <= 0.0f) {
                     qi = 0u;
                 } else if (qf >= 15.0f) {
                     qi = 15u;
@@ -619,10 +642,13 @@ static inline int zc_e8_gemv_f32(
     uint32_t r;
     if (m == NULL || m->codes == NULL || m->row_scale == NULL ||
         x == NULL || y == NULL || m->rows == 0u || m->cols == 0u ||
-        (m->cols % ZC_CLF_E8_BLOCK_SIZE) != 0u) {
+        (m->cols % ZC_CLF_E8_BLOCK_SIZE) != 0u ||
+        m->blocks_per_row != (m->cols / ZC_CLF_E8_BLOCK_SIZE)) {
         return ZC_CLF_ERR_ARG;
     }
-    if (m->has_4bit_scales != 0u && m->block_scales4 == NULL) {
+    if (m->has_4bit_scales != 0u &&
+        (m->block_scales4 == NULL ||
+         m->scale_bytes_per_row < ((m->blocks_per_row + 1u) >> 1u))) {
         return ZC_CLF_ERR_ARG;
     }
 
@@ -666,16 +692,20 @@ static inline int zc_e8_gemv_f32(
  * ============================================================================ */
 
 static inline void zc_fwht8_i64(const int64_t x[8], int64_t xhat[8]) {
-    int64_t a0 = x[0] + x[1], a1 = x[0] - x[1];
-    int64_t a2 = x[2] + x[3], a3 = x[2] - x[3];
-    int64_t a4 = x[4] + x[5], a5 = x[4] - x[5];
-    int64_t a6 = x[6] + x[7], a7 = x[6] - x[7];
+    int64_t a0 = zc_clf_add_i64(x[0], x[1]), a1 = zc_clf_sub_i64(x[0], x[1]);
+    int64_t a2 = zc_clf_add_i64(x[2], x[3]), a3 = zc_clf_sub_i64(x[2], x[3]);
+    int64_t a4 = zc_clf_add_i64(x[4], x[5]), a5 = zc_clf_sub_i64(x[4], x[5]);
+    int64_t a6 = zc_clf_add_i64(x[6], x[7]), a7 = zc_clf_sub_i64(x[6], x[7]);
 
-    int64_t b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
-    int64_t b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+    int64_t b0 = zc_clf_add_i64(a0, a2), b1 = zc_clf_add_i64(a1, a3);
+    int64_t b2 = zc_clf_sub_i64(a0, a2), b3 = zc_clf_sub_i64(a1, a3);
+    int64_t b4 = zc_clf_add_i64(a4, a6), b5 = zc_clf_add_i64(a5, a7);
+    int64_t b6 = zc_clf_sub_i64(a4, a6), b7 = zc_clf_sub_i64(a5, a7);
 
-    xhat[0] = b0 + b4; xhat[1] = b1 + b5; xhat[2] = b2 + b6; xhat[3] = b3 + b7;
-    xhat[4] = b0 - b4; xhat[5] = b1 - b5; xhat[6] = b2 - b6; xhat[7] = b3 - b7;
+    xhat[0] = zc_clf_add_i64(b0, b4); xhat[1] = zc_clf_add_i64(b1, b5);
+    xhat[2] = zc_clf_add_i64(b2, b6); xhat[3] = zc_clf_add_i64(b3, b7);
+    xhat[4] = zc_clf_sub_i64(b0, b4); xhat[5] = zc_clf_sub_i64(b1, b5);
+    xhat[6] = zc_clf_sub_i64(b2, b6); xhat[7] = zc_clf_sub_i64(b3, b7);
 }
 
 static inline void zc_fwht8_f32(const float x[8], float xhat[8]) {
@@ -705,7 +735,7 @@ static inline void zc_rm13_decode_i8(uint8_t nibble, int8_t out[8]) {
 /* Exact WHT-domain evaluation of <c_{nibble}, x> using precomputed xhat = FWHT_8(x). */
 static inline int64_t zc_rm13_wht_dot_i64(uint8_t nibble, const int64_t xhat[8]) {
     uint32_t u = (uint32_t)nibble & 7u;
-    return (((uint32_t)nibble & 8u) != 0u) ? -xhat[u] : xhat[u];
+    return (((uint32_t)nibble & 8u) != 0u) ? zc_clf_neg_i64(xhat[u]) : xhat[u];
 }
 
 static inline float zc_rm13_wht_dot_f32(uint8_t nibble, const float xhat[8]) {
@@ -882,10 +912,14 @@ static inline int zc_rm13_wht_gemv_f32(
     uint32_t r;
     if (m == NULL || m->packed == NULL || m->row_scale0 == NULL ||
         xhat == NULL || y == NULL || m->rows == 0u || m->cols == 0u ||
-        (m->cols % 8u) != 0u || (m->planes != 1u && m->planes != 2u)) {
+        (m->cols % 8u) != 0u || (m->planes != 1u && m->planes != 2u) ||
+        m->blocks_per_row != (m->cols / 8u)) {
         return ZC_CLF_ERR_ARG;
     }
-    if (m->planes == 2u && m->row_scale1 == NULL) {
+    if (m->planes == 1u && m->row_bytes < ((m->blocks_per_row + 1u) >> 1u)) {
+        return ZC_CLF_ERR_ARG;
+    }
+    if (m->planes == 2u && (m->row_scale1 == NULL || m->row_bytes < m->blocks_per_row)) {
         return ZC_CLF_ERR_ARG;
     }
 
@@ -934,6 +968,9 @@ static inline int zc_rm13_wht_gemv_f32(
 static inline uint32_t zc_hamming_syndrome(uint32_t x, uint32_t len) {
     uint32_t syn = 0u;
     uint32_t j;
+    if (len > 31u) {
+        len = 31u;
+    }
     for (j = 0u; j < len; ++j) {
         if (((x >> j) & 1u) != 0u) {
             syn ^= (j + 1u);
@@ -944,6 +981,9 @@ static inline uint32_t zc_hamming_syndrome(uint32_t x, uint32_t len) {
 
 /* Pure-XOR nearest Hamming codeword (exact radius-1 covering). */
 static inline uint32_t zc_hamming_nearest(uint32_t x, uint32_t len) {
+    if (len > 31u) {
+        len = 31u;
+    }
     uint32_t syn = zc_hamming_syndrome(x, len);
     if (syn == 0u || syn > len) {
         return x;
@@ -997,6 +1037,12 @@ static inline uint16_t zc_hamming_c4_decode(uint16_t info11) {
 static inline uint32_t zc_bipolar_to_bits(const int8_t *v, uint32_t len) {
     uint32_t bits = 0u;
     uint32_t j;
+    if (v == NULL) {
+        return 0u;
+    }
+    if (len > 32u) {
+        len = 32u;
+    }
     for (j = 0u; j < len; ++j) {
         if (v[j] < 0) {
             bits |= (1u << j);
@@ -1007,6 +1053,12 @@ static inline uint32_t zc_bipolar_to_bits(const int8_t *v, uint32_t len) {
 
 static inline void zc_bits_to_bipolar(uint32_t bits, uint32_t len, int8_t *out) {
     uint32_t j;
+    if (out == NULL) {
+        return;
+    }
+    if (len > 32u) {
+        len = 32u;
+    }
     for (j = 0u; j < len; ++j) {
         out[j] = ((bits >> j) & 1u) ? (int8_t)-1 : (int8_t)1;
     }
@@ -1024,7 +1076,7 @@ static inline void zc_bits_to_bipolar(uint32_t bits, uint32_t len, int8_t *out) 
 #define ZC_CLF_CANLIFT_V4_NEG_MASK  0x49A1u
 
 static inline int32_t zc_canlift_edge_sign(uint32_t x, uint32_t i) {
-    uint32_t lower = x & ((1u << i) - 1u);
+    uint32_t lower = (i >= 32u) ? x : (x & ((1u << i) - 1u));
     return (zc_clf_popcnt32(lower) & 1u) ? -1 : 1;
 }
 
@@ -1066,12 +1118,15 @@ static inline int zc_canlift_apply_gamma_i32(
     }
     n = 1u << d;
     for (x = 0u; x < n; ++x) {
-        int32_t acc = 0;
+        uint32_t acc = 0u;
         uint32_t i;
         for (i = 0u; i < d; ++i) {
-            acc += w[i] * zc_canlift_edge_sign(x, i) * f[x ^ (1u << i)];
+            int64_t term = (int64_t)w[i] * (int64_t)zc_canlift_edge_sign(x, i) * (int64_t)f[x ^ (1u << i)];
+            acc += (uint32_t)(uint64_t)term;
         }
-        out[x] = acc;
+        int32_t res = 0;
+        memcpy(&res, &acc, sizeof(res));
+        out[x] = res;
     }
     return ZC_CLF_OK;
 }
@@ -1166,8 +1221,19 @@ static inline int zc_clifford_mor_forward_f32(
         layer->dim == 0u || layer->dim > ZC_CLF_MOR_MAX_DIM ||
         (layer->dim % 8u) != 0u ||
         layer->depth_r == 0u || layer->depth_r > ZC_CLF_MOR_MAX_DEPTH ||
-        layer->mub_d == 0u || (layer->mub_d & 1u) != 0u ||
+        layer->mub_d == 0u || layer->mub_d > 8u || (layer->mub_d & 1u) != 0u ||
         (layer->dim % (1u << layer->mub_d)) != 0u) {
+        return ZC_CLF_ERR_ARG;
+    }
+    if (layer->mode == ZC_CLF_MOR_E8_100BPW || layer->mode == ZC_CLF_MOR_E8_150BPW) {
+        if (layer->e8.rows != layer->dim || layer->e8.cols != layer->dim) {
+            return ZC_CLF_ERR_ARG;
+        }
+    } else if (layer->mode == ZC_CLF_MOR_RM13_050BPW || layer->mode == ZC_CLF_MOR_RM13_100BPW) {
+        if (layer->rm13.rows != layer->dim || layer->rm13.cols != layer->dim) {
+            return ZC_CLF_ERR_ARG;
+        }
+    } else {
         return ZC_CLF_ERR_ARG;
     }
 

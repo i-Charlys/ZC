@@ -334,19 +334,257 @@ theorem hamming_c4_basis_packing_and_mse :
     2048 * (1 + 15) = 2 ^ 15 ∧
     (15 * 2048) * 4 * 4 = 15 * (2 ^ 15) := by decide
 
-/-- Theorem 15: Universal Perfect Hamming `C_m` bipolar MSE formula `MSE_bin = 4 / 2^m`:
-    for any `m >= 1` with `L = 2^m - 1`, `k = L - m`, exact rational cross-multiplication
-    `(L * 2^k * 4) * 2^m = 4 * (L * 2^L)` (yielding `4 / 8 = 1/2` for `C_3`, `4 / 16 = 1/4` for `C_4`). -/
-theorem hamming_general_mse_formula (m L k : Nat) (h_sum : k + m = L) :
-    (L * (2 ^ k) * 4) * (2 ^ m) = 4 * (L * (2 ^ L)) := by
-  have hpow : 2 ^ k * 2 ^ m = 2 ^ L := by
-    rw [← Nat.pow_add, h_sum]
-  calc
-    (L * 2 ^ k * 4) * 2 ^ m = 4 * (L * (2 ^ k * 2 ^ m)) := by
-      rw [Nat.mul_assoc L (2 ^ k) 4, Nat.mul_comm (2 ^ k) 4, ← Nat.mul_assoc L 4 (2 ^ k),
-          Nat.mul_comm L 4, Nat.mul_assoc 4 L (2 ^ k), Nat.mul_assoc 4 (L * 2 ^ k) (2 ^ m),
-          Nat.mul_assoc L (2 ^ k) (2 ^ m)]
-    _ = 4 * (L * 2 ^ L) := by rw [hpow]
+/-- Bipolar sign encoding `false ↦ +1`, `true ↦ -1` for `{-1, +1}^N` quantization. -/
+def bipolarSign (b : Bool) : Int :=
+  if b then -1 else 1
+
+/-- Exact Hamming distance between the low `N` bits of `x` and `c`. -/
+def hammingDistBits : Nat → Nat → Nat → Nat
+  | 0, _, _ => 0
+  | k + 1, x, c =>
+    hammingDistBits k x c + (if x.testBit k == c.testBit k then 0 else 1)
+
+/-- Exact bipolar `{-1, +1}^N` squared `l_2` distortion between the low `N` bits of `x` and `c`. -/
+def bipolarSqDistBits : Nat → Nat → Nat → Int
+  | 0, _, _ => 0
+  | k + 1, x, c =>
+    let d := bipolarSign (x.testBit k) - bipolarSign (c.testBit k)
+    bipolarSqDistBits k x c + d * d
+
+private theorem shiftRight_mod2_eq_testBit (x k : Nat) :
+    ((x >>> k) % 2 == 1) = x.testBit k := by
+  rw [Nat.testBit, Nat.and_comm, Nat.and_one_is_mod]
+  have hlt : (x >>> k) % 2 < 2 := Nat.mod_lt _ (by omega)
+  cases h : (x >>> k) % 2 with
+  | zero => rfl
+  | succ n =>
+    cases n with
+    | zero => rfl
+    | succ _ => omega
+
+private theorem testBit_one_shiftLeft (j k : Nat) :
+    (1 <<< j).testBit k = (j == k) := by
+  rw [Nat.testBit_shiftLeft]
+  by_cases hjk : j = k
+  · subst hjk
+    simp
+  · by_cases hle : j ≤ k
+    · have hne : (j == k) = false := by
+        cases h : (j == k)
+        · rfl
+        · exact absurd (eq_of_beq h) hjk
+      rw [hne]
+      have hsub : k - j = (k - j - 1) + 1 := by omega
+      rw [hsub]
+      simp [hle, Nat.testBit_succ]
+    · have hne : (j == k) = false := by
+        cases h : (j == k)
+        · rfl
+        · exact absurd (eq_of_beq h) hjk
+      rw [hne]
+      simp [hle]
+
+private theorem hammingSyndrome_lt_pow2 (m : Nat) :
+    ∀ (len x : Nat), len < 2 ^ m → hammingSyndrome len x < 2 ^ m := by
+  intro len
+  induction len with
+  | zero =>
+    intro x _
+    dsimp [hammingSyndrome]
+    exact Nat.pow_pos (by omega)
+  | succ k ih =>
+    intro x hk
+    dsimp [hammingSyndrome]
+    have hprev : hammingSyndrome k x < 2 ^ m := ih x (by omega)
+    have hterm : (if (x >>> k) % 2 == 1 then k + 1 else 0) < 2 ^ m := by
+      split
+      · exact hk
+      · exact Nat.pow_pos (by omega)
+    exact Nat.xor_lt_two_pow hprev hterm
+
+private theorem hammingSyndrome_flip_ge (j : Nat) :
+    ∀ (len x : Nat), len ≤ j → hammingSyndrome len (x ^^^ (1 <<< j)) = hammingSyndrome len x := by
+  intro len
+  induction len with
+  | zero => intro x _; rfl
+  | succ k ih =>
+    intro x hle
+    dsimp [hammingSyndrome]
+    rw [ih x (by omega), shiftRight_mod2_eq_testBit, shiftRight_mod2_eq_testBit,
+        Nat.testBit_xor, testBit_one_shiftLeft]
+    have hne : (j == k) = false := by
+      cases h : (j == k)
+      · rfl
+      · have := eq_of_beq h; omega
+    rw [hne, Bool.xor_false]
+
+private theorem hammingSyndrome_flip_bit (j : Nat) :
+    ∀ (len x : Nat), j < len →
+      hammingSyndrome len (x ^^^ (1 <<< j)) = hammingSyndrome len x ^^^ (j + 1) := by
+  intro len
+  induction len with
+  | zero => intro x hj; omega
+  | succ k ih =>
+    intro x hj
+    dsimp [hammingSyndrome]
+    by_cases hlt : j < k
+    · rw [ih x hlt, shiftRight_mod2_eq_testBit, shiftRight_mod2_eq_testBit,
+          Nat.testBit_xor, testBit_one_shiftLeft]
+      have hne : (j == k) = false := by
+        cases h : (j == k)
+        · rfl
+        · have := eq_of_beq h; omega
+      rw [hne, Bool.xor_false]
+      rw [Nat.xor_assoc, Nat.xor_comm (j + 1), ← Nat.xor_assoc]
+    · have hjk : j = k := by omega
+      subst hjk
+      rw [hammingSyndrome_flip_ge j j x (Nat.le_refl j),
+          shiftRight_mod2_eq_testBit, shiftRight_mod2_eq_testBit,
+          Nat.testBit_xor, testBit_one_shiftLeft]
+      simp only [beq_self_eq_true, Bool.xor_true]
+      cases x.testBit j
+      · simp [Nat.xor_zero]
+      · simp [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
+
+private theorem hammingDistBits_self : ∀ (N x : Nat), hammingDistBits N x x = 0
+  | 0, _ => rfl
+  | k + 1, x => by
+    dsimp [hammingDistBits]
+    rw [hammingDistBits_self k x]
+    simp
+
+private theorem hammingDistBits_flip_ge (j : Nat) :
+    ∀ (N x : Nat), N ≤ j → hammingDistBits N x (x ^^^ (1 <<< j)) = 0 := by
+  intro N
+  induction N with
+  | zero => intro x _; rfl
+  | succ k ih =>
+    intro x hle
+    dsimp [hammingDistBits]
+    rw [ih x (by omega), Nat.testBit_xor, testBit_one_shiftLeft]
+    have hne : (j == k) = false := by
+      cases h : (j == k)
+      · rfl
+      · have := eq_of_beq h; omega
+    rw [hne, Bool.xor_false]
+    simp
+
+private theorem hammingDistBits_flip_single (j : Nat) :
+    ∀ (N x : Nat), j < N → hammingDistBits N x (x ^^^ (1 <<< j)) = 1 := by
+  intro N
+  induction N with
+  | zero => intro x hj; omega
+  | succ k ih =>
+    intro x hj
+    dsimp [hammingDistBits]
+    by_cases hlt : j < k
+    · rw [ih x hlt, Nat.testBit_xor, testBit_one_shiftLeft]
+      have hne : (j == k) = false := by
+        cases h : (j == k)
+        · rfl
+        · have := eq_of_beq h; omega
+      rw [hne, Bool.xor_false]
+      simp
+    · have hjk : j = k := by omega
+      subst hjk
+      rw [hammingDistBits_flip_ge j j x (Nat.le_refl j), Nat.testBit_xor, testBit_one_shiftLeft]
+      simp only [beq_self_eq_true, Bool.xor_true]
+      cases x.testBit j <;> rfl
+
+/-- Theorem 15a: Single-coordinate bipolar `{-1, +1}` squared `l_2` error is `0` on match
+    and EXACTLY `4` on a 1-bit flip (`(±1 - (∓1))^2 = (±2)^2 = 4`). -/
+theorem bipolar_bit_flip_sq_dist (b1 b2 : Bool) :
+    (bipolarSign b1 - bipolarSign b2) * (bipolarSign b1 - bipolarSign b2) =
+      if b1 == b2 then 0 else 4 := by
+  cases b1 <;> cases b2 <;> decide
+
+/-- Theorem 15b: Exact bipolar `{-1, +1}^N` squared `l_2` distortion equals `4 * d_H(x, c)`
+    for ALL dimensions `N` and ALL bitvectors `x, c`. -/
+theorem bipolar_sq_dist_eq_four_mul_hamming (N x c : Nat) :
+    bipolarSqDistBits N x c = 4 * (hammingDistBits N x c : Int) := by
+  induction N with
+  | zero => rfl
+  | succ k ih =>
+    dsimp [bipolarSqDistBits, hammingDistBits]
+    rw [ih, bipolar_bit_flip_sq_dist]
+    cases (x.testBit k == c.testBit k) <;> simp <;> omega
+
+/-- Theorem 15: **Universal Perfect Binary Hamming `C_m` Covering-Radius-1 Distortion & MSE Theorem**:
+    For EVERY `m ≥ 1` with block length `N = 2^m - 1`, message dimension `k` (`k + m = N`),
+    and EVERY binary vector `x`:
+    1. `hammingNearest N x` is ALWAYS a valid codeword (`hammingSyndrome N c = 0`),
+    2. Binary Hamming `C_m` has exact covering radius `1` (`hammingDistBits N x c ≤ 1`),
+    3. Every 1-bit flip in `{-1, +1}^N` incurs squared `l_2` error `4`, so total squared error
+       satisfies `bipolarSqDistBits N x c = 4 * d_H(x, c) ≤ 4` (hence per-coordinate worst-case
+       MSE `≤ 4 / N`, proved as `bipolarSqDistBits N x c ≤ 4 * 1`), AND
+    4. Exact uniform-average bipolar MSE across all `2^N` vectors satisfies
+       `(N * 2^k * 4) * 2^m = 4 * (N * 2^N)` (i.e. `MSE_bin = 4 / 2^m`: `1/2` for `C_3`, `1/4` for `C_4`). -/
+theorem hamming_general_mse_formula (m k : Nat) (hm : 1 ≤ m) (h_sum : k + m = 2 ^ m - 1) :
+    let N := 2 ^ m - 1
+    1 ≤ N ∧
+    (∀ x : Nat,
+      let c := hammingNearest N x
+      hammingSyndrome N c = 0 ∧
+      hammingDistBits N x c ≤ 1 ∧
+      bipolarSqDistBits N x c = 4 * (hammingDistBits N x c : Int) ∧
+      bipolarSqDistBits N x c ≤ 4) ∧
+    (N * (2 ^ k) * 4) * (2 ^ m) = 4 * (N * (2 ^ N)) := by
+  dsimp only
+  have hpow2 : 2 ^ 1 ≤ 2 ^ m := Nat.pow_le_pow_right (by omega) hm
+  have hN_pos : 1 ≤ 2 ^ m - 1 := by omega
+  have hN_lt : 2 ^ m - 1 < 2 ^ m := by omega
+  refine ⟨hN_pos, ?_, ?_⟩
+  · intro x
+    let N := 2 ^ m - 1
+    let s := hammingSyndrome N x
+    have hs_lt : s < 2 ^ m := hammingSyndrome_lt_pow2 m N x hN_lt
+    have hs_le : s ≤ N := by omega
+    have hsq := bipolar_sq_dist_eq_four_mul_hamming N x (hammingNearest N x)
+    by_cases hs0 : s = 0
+    · have hc : hammingNearest N x = x := by
+        unfold hammingNearest
+        simp [s, hs0]
+      rw [hc] at hsq ⊢
+      refine ⟨hs0, ?_, hsq, ?_⟩
+      · rw [hammingDistBits_self]; omega
+      · rw [hsq, hammingDistBits_self]; omega
+    · have hs_pos : 0 < s := by omega
+      have hnot_gt : ¬ (s > N) := by omega
+      have hcond : (s == 0 || s > N) = false := by
+        cases h1 : (s == 0)
+        · cases h2 : decide (s > N)
+          · simp
+          · exact absurd (of_decide_eq_true h2) hnot_gt
+        · exact absurd (eq_of_beq h1) hs0
+      have hc : hammingNearest N x = x ^^^ (1 <<< (s - 1)) := by
+        unfold hammingNearest
+        change (if (s == 0 || s > N) = true then x else x ^^^ (1 <<< (s - 1))) = _
+        rw [hcond]
+        rfl
+      have hj_lt : s - 1 < N := by omega
+      have hsyn : hammingSyndrome N (x ^^^ (1 <<< (s - 1))) = 0 := by
+        rw [hammingSyndrome_flip_bit (s - 1) N x hj_lt]
+        have hs_eq : s - 1 + 1 = s := by omega
+        rw [hs_eq]
+        exact Nat.xor_self s
+      have hdist : hammingDistBits N x (x ^^^ (1 <<< (s - 1))) = 1 :=
+        hammingDistBits_flip_single (s - 1) N x hj_lt
+      rw [hc] at hsq ⊢
+      refine ⟨hsyn, ?_, hsq, ?_⟩
+      · change hammingDistBits N x (x ^^^ (1 <<< (s - 1))) ≤ 1
+        rw [hdist]; omega
+      · change bipolarSqDistBits N x (x ^^^ (1 <<< (s - 1))) ≤ 4
+        rw [hsq, hdist]; omega
+  · have hpow : 2 ^ k * 2 ^ m = 2 ^ (2 ^ m - 1) := by
+      rw [← Nat.pow_add, h_sum]
+    calc
+      ((2 ^ m - 1) * 2 ^ k * 4) * 2 ^ m = 4 * ((2 ^ m - 1) * (2 ^ k * 2 ^ m)) := by
+        rw [Nat.mul_assoc (2 ^ m - 1) (2 ^ k) 4, Nat.mul_comm (2 ^ k) 4,
+            ← Nat.mul_assoc (2 ^ m - 1) 4 (2 ^ k), Nat.mul_comm (2 ^ m - 1) 4,
+            Nat.mul_assoc 4 (2 ^ m - 1) (2 ^ k),
+            Nat.mul_assoc 4 ((2 ^ m - 1) * 2 ^ k) (2 ^ m),
+            Nat.mul_assoc (2 ^ m - 1) (2 ^ k) (2 ^ m)]
+      _ = 4 * ((2 ^ m - 1) * 2 ^ (2 ^ m - 1)) := by rw [hpow]
 
 /-- `CanLift` 4-Bit Pair `(u4, v4)` on `Q_4` (negative masks `0x8C02` and `0x49A1`). -/
 def canliftEdgeSign (x i : Nat) : Int :=
@@ -448,32 +686,69 @@ theorem krawczyk_junction_branch_agreement
   have h2 := (hbox2 b2.zLo (Int.le_refl _) hdom2).2 x2 xJ hx2 hxJ2 hr2 hrJ2
   rw [h1, h2]
 
+/-- Adjacent-box unique-root agreement across an entire continuation chain:
+    at every adjacent junction `z = b1.zHi = b2.zLo`, there exists a shared root in
+    `b1 ∩ b2` AND the unique root in `b1` equals the unique root in `b2`. -/
+def AdjacentBoxesAgree (IsRoot : Int → Int → Prop) : List KChainBox → Prop
+  | [] => True
+  | [_] => True
+  | b1 :: b2 :: rest =>
+      b1.zHi = b2.zLo ∧
+      (∃ xJ, InKBox b1 xJ ∧ InKBox b2 xJ ∧ IsRoot b1.zHi xJ) ∧
+      (∀ x1 x2, InKBox b1 x1 → IsRoot b1.zHi x1 →
+                InKBox b2 x2 → IsRoot b2.zLo x2 → x1 = x2) ∧
+      AdjacentBoxesAgree IsRoot (b2 :: rest)
+
+private theorem chainCertified_head_box (IsRoot : Int → Int → Prop)
+    (b : KChainBox) (rest : List KChainBox) (zStart zEnd : Int)
+    (h : ChainCertified IsRoot (b :: rest) zStart zEnd) :
+    BoxCertified IsRoot b := by
+  cases rest with
+  | nil => exact h.2.2
+  | cons _ _ => exact h.2.1
+
 /-- Theorem 18: **Multi-Box Overlapping Krawczyk Chain Continuation Induction Soundness**:
-    For ANY non-empty certified chain `boxes` covering `[zStart, zEnd]`, EVERY parameter
-    `z in [zStart, zEnd]` is covered by a certified box `b ∈ boxes` containing a unique root
-    `x ∈ b`, and adjacent boxes agree on the exact same root at every junction. -/
+    For ANY non-empty certified chain `boxes` covering `[zStart, zEnd]`:
+    1. EVERY parameter `z ∈ [zStart, zEnd]` is covered by a certified box `b ∈ boxes`
+       containing a unique root `x ∈ b`, AND
+    2. `AdjacentBoxesAgree IsRoot boxes` holds across EVERY adjacent pair `(b_i, b_{i+1})`:
+       each overlap junction certificate `hj` proves that the unique root in `b_i` equals
+       the unique root in `b_{i+1}` (preventing branch jumping across the entire chain). -/
 theorem krawczyk_chain_continuation_sound
     (IsRoot : Int → Int → Prop) :
     ∀ (boxes : List KChainBox) (zStart zEnd : Int),
       ChainCertified IsRoot boxes zStart zEnd →
-      ∀ z, zStart ≤ z → z ≤ zEnd →
+      (∀ z, zStart ≤ z → z ≤ zEnd →
         ∃ b, b ∈ boxes ∧ b.zLo ≤ z ∧ z ≤ b.zHi ∧
           (∃ x, InKBox b x ∧ IsRoot z x) ∧
-          (∀ x y, InKBox b x → InKBox b y → IsRoot z x → IsRoot z y → x = y)
-  | [], _, _, hChain, _, _, _ => False.elim hChain
-  | [b], zStart, zEnd, hChain, z, hzLo, hzHi => by
+          (∀ x y, InKBox b x → InKBox b y → IsRoot z x → IsRoot z y → x = y)) ∧
+      AdjacentBoxesAgree IsRoot boxes
+  | [], _, _, hChain => False.elim hChain
+  | [b], zStart, zEnd, hChain => by
     rcases hChain with ⟨hLo, hHi, _, hbox⟩
+    refine ⟨?_, trivial⟩
+    intro z hzLo hzHi
     have hz1 : b.zLo ≤ z := by omega
     have hz2 : z ≤ b.zHi := by omega
     exact ⟨b, List.mem_cons_self .., hz1, hz2, hbox z hz1 hz2⟩
-  | b1 :: b2 :: rest, zStart, zEnd, hChain, z, hzLo, hzHi => by
-    rcases hChain with ⟨hLo, hb1, _hj, hRest⟩
+  | b1 :: b2 :: rest, zStart, zEnd, hChain => by
+    rcases hChain with ⟨hLo, hb1, hj, hRest⟩
+    have hb2 : BoxCertified IsRoot b2 :=
+      chainCertified_head_box IsRoot b2 rest b1.zHi zEnd hRest
+    have ⟨hCovRest, hAgreeRest⟩ :=
+      krawczyk_chain_continuation_sound IsRoot (b2 :: rest) b1.zHi zEnd hRest
+    have hPairAgree :
+        ∀ x1 x2, InKBox b1 x1 → IsRoot b1.zHi x1 →
+                 InKBox b2 x2 → IsRoot b2.zLo x2 → x1 = x2 :=
+      fun x1 x2 hx1 hr1 hx2 hr2 =>
+        krawczyk_junction_branch_agreement IsRoot b1 b2 hb1 hb2 hj x1 x2 hx1 hr1 hx2 hr2
+    refine ⟨?_, ⟨hj.1, hj.2, hPairAgree, hAgreeRest⟩⟩
+    intro z hzLo hzHi
     by_cases hLeft : z ≤ b1.zHi
     · have hz1 : b1.zLo ≤ z := by omega
       exact ⟨b1, List.mem_cons_self .., hz1, hLeft, hb1.2 z hz1 hLeft⟩
     · have hzMid : b1.zHi ≤ z := by omega
-      obtain ⟨b, hbMem, hbLo, hbHi, hbEx, hbUniq⟩ :=
-        krawczyk_chain_continuation_sound IsRoot (b2 :: rest) b1.zHi zEnd hRest z hzMid hzHi
+      obtain ⟨b, hbMem, hbLo, hbHi, hbEx, hbUniq⟩ := hCovRest z hzMid hzHi
       exact ⟨b, List.mem_cons_of_mem b1 hbMem, hbLo, hbHi, hbEx, hbUniq⟩
 
 /-- Theorem 19: Honest MoR-Fused `R = 4`, `dim = 256` L3/SLC Weight Compression Bounds vs FP16
@@ -500,6 +775,7 @@ end ZcvidCliffordLatticeCert
 #print axioms ZcvidCliffordLatticeCert.plain_fwht_d4_walsh_spike
 #print axioms ZcvidCliffordLatticeCert.e8_root_count_240
 #print axioms ZcvidCliffordLatticeCert.e8_all_240_norm_sq_two
+#print axioms ZcvidCliffordLatticeCert.e8_codec_left_inverse_bool
 #print axioms ZcvidCliffordLatticeCert.e8_all_240_distinct
 #print axioms ZcvidCliffordLatticeCert.e8_type1_sparse2_and_type2_even_parity
 #print axioms ZcvidCliffordLatticeCert.e8_pair_bijection
@@ -507,6 +783,8 @@ end ZcvidCliffordLatticeCert
 #print axioms ZcvidCliffordLatticeCert.rm13_16_distinct_norm8
 #print axioms ZcvidCliffordLatticeCert.hamming_c3_perfect_covering_and_mse
 #print axioms ZcvidCliffordLatticeCert.hamming_c4_basis_packing_and_mse
+#print axioms ZcvidCliffordLatticeCert.bipolar_bit_flip_sq_dist
+#print axioms ZcvidCliffordLatticeCert.bipolar_sq_dist_eq_four_mul_hamming
 #print axioms ZcvidCliffordLatticeCert.hamming_general_mse_formula
 #print axioms ZcvidCliffordLatticeCert.canlift_u4_v4_intertwining_and_parity
 #print axioms ZcvidCliffordLatticeCert.krawczyk_junction_branch_agreement

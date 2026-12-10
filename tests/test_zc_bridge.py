@@ -609,6 +609,17 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
 
             # Live C11 execution of generated header + generated C shim + csrc/zcvid_bridge_shm.h!
             driver_c = tmp / "run_shm.c"
+            untrusted_key_setup = (
+                "    /* SHM_UNTRUSTED fails closed without a PolyMAC/ZC-HALT key */\n"
+                "    {\n"
+                "        OrderMsg probe = { 1u, 2, 3u, 0u };\n"
+                "        assert(zc_bridge_send_ordermsg(&ch, &probe) == ZC_BRIDGE_ERR_AUTH);\n"
+                "    }\n"
+                "    assert(zc_bridge_ordermsg_set_auth_key(&ch, 0xCAFEBABE12345678ULL, 0xDEADBEEF87654321ULL) == ZC_BRIDGE_OK);\n"
+                if mode == "shm-untrusted"
+                else ""
+            )
+            eff_expect_flag = "ZC_BRIDGE_FLAG_POLYMAC_TAG" if mode == "shm-untrusted" else expect_flag
             driver_c.write_text(
                 '#include "orders_shm.h"\n'
                 "#include <assert.h>\n"
@@ -619,7 +630,8 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
                 "    memset(&ch, 0, sizeof(ch));\n"
                 f"    int32_t rc = zc_bridge_channel_open(&ch, {c_mode_const}, 16u, 128u, ZC_BRIDGE_SCHEMA_V1);\n"
                 "    assert(rc == ZC_BRIDGE_OK);\n"
-                "    for (uint64_t i = 0u; i < 64u; ++i) {\n"
+                + untrusted_key_setup
+                + "    for (uint64_t i = 0u; i < 64u; ++i) {\n"
                 "        OrderMsg tx = { 1000u + i, (int64_t)(50000 + (int64_t)i * 7), (uint32_t)(10u + i), (uint32_t)(i & 1u) };\n"
                 "        assert(zc_bridge_send_ordermsg(&ch, &tx) == ZC_BRIDGE_OK);\n"
                 "        OrderMsg rx;\n"
@@ -629,7 +641,7 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
                 "        assert(zc_bridge_recv_ordermsg(&ch, &rx, &hdr) == ZC_BRIDGE_OK);\n"
                 "        assert(hdr.magic == ZC_BRIDGE_HDR_MAGIC);\n"
                 "        assert(hdr.schema_version == ZC_BRIDGE_SCHEMA_V1);\n"
-                f"        assert(hdr.flags == {expect_flag});\n"
+                f"        assert(hdr.flags == {eff_expect_flag});\n"
                 "        assert(hdr.msg_type == ZC_MSG_TYPE_ORDERMSG);\n"
                 "        assert(hdr.payload_len == sizeof(OrderMsg));\n"
                 "        assert(hdr.seq == i + 1u);\n"

@@ -1,4 +1,4 @@
-// std/time.zc — Heapless Monotonic Nanosecond Clock (ZC 3.0)
+// std/time.zc — Heapless Monotonic Nanosecond Clock (ZC 4.5)
 
 extern "C" {
     fn zc_std_now_ns() -> u64
@@ -6,4 +6,21 @@ extern "C" {
 
 pub fn now_ns() -> u64 {
     zc_std_now_ns()
+}
+
+pub fn elapsed_ns(start_ns: u64) -> u64 {
+    cur := zc_std_now_ns()
+    if cur >= start_ns {
+        cur - start_ns
+    } else {
+        0u64
+    }
+}
+
+pub fn elapsed_us(start_ns: u64) -> u64 {
+    elapsed_ns(start_ns) / 1000u64
+}
+
+pub fn elapsed_ms(start_ns: u64) -> u64 {
+    elapsed_ns(start_ns) / 1000000u64
 }

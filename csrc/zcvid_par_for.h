@@ -151,7 +151,7 @@ typedef struct ZcParPoolTag {
     _Alignas(ZC_PAR_CACHELINE) atomic_uint busy;
     _Alignas(ZC_PAR_CACHELINE) atomic_uint sleeping;
     _Alignas(ZC_PAR_CACHELINE) atomic_uint shutdown;
-    uint32_t spawned;
+    _Alignas(ZC_PAR_CACHELINE) uint32_t spawned;
     uint32_t target_epoch[ZC_PAR_MAX_THREADS];
     pthread_mutex_t mtx;
     pthread_cond_t cv;
@@ -226,21 +226,28 @@ static inline void zc_par_pool_init(ZcParPool *pool) {
 }
 
 static inline void zc_par_pool_stop_workers(ZcParPool *pool) {
-    if (pool == NULL || pool->spawned == 0u) {
+    if (pool == NULL) {
         return;
     }
-    (void)pthread_mutex_lock(&pool->mtx);
-    atomic_store_explicit(&pool->shutdown, 1u, memory_order_seq_cst);
-    (void)pthread_cond_broadcast(&pool->cv);
-    (void)pthread_mutex_unlock(&pool->mtx);
-    for (uint32_t k = 1u; k <= pool->spawned; ++k) {
-        (void)pthread_join(pool->threads[k], NULL);
-        atomic_store_explicit(&pool->slots[k].req_epoch, 0u, memory_order_relaxed);
-        atomic_store_explicit(&pool->slots[k].done_epoch, 0u, memory_order_relaxed);
-        pool->target_epoch[k] = 0u;
+    /* Acquire busy lock before shutting down so no concurrent dispatch can deadlock or UAF. */
+    while (atomic_exchange_explicit(&pool->busy, 1u, memory_order_acquire) != 0u) {
+        zc_par_cpu_relax();
     }
-    pool->spawned = 0u;
-    atomic_store_explicit(&pool->shutdown, 0u, memory_order_relaxed);
+    if (pool->spawned > 0u) {
+        (void)pthread_mutex_lock(&pool->mtx);
+        atomic_store_explicit(&pool->shutdown, 1u, memory_order_seq_cst);
+        (void)pthread_cond_broadcast(&pool->cv);
+        (void)pthread_mutex_unlock(&pool->mtx);
+        for (uint32_t k = 1u; k <= pool->spawned; ++k) {
+            (void)pthread_join(pool->threads[k], NULL);
+            atomic_store_explicit(&pool->slots[k].req_epoch, 0u, memory_order_relaxed);
+            atomic_store_explicit(&pool->slots[k].done_epoch, 0u, memory_order_relaxed);
+            pool->target_epoch[k] = 0u;
+        }
+        pool->spawned = 0u;
+        atomic_store_explicit(&pool->shutdown, 0u, memory_order_relaxed);
+    }
+    atomic_store_explicit(&pool->busy, 0u, memory_order_release);
 }
 
 static inline void zc_par_pool_destroy(ZcParPool *pool) {
@@ -586,19 +593,21 @@ static inline uint64_t zc_monoid_combine_u64(ZcMonoidOp op, uint64_t a, uint64_t
     return a;
 }
 
-/* Cache-line-padded private accumulator slots (0 false sharing) */
+/* Cache-line-padded private accumulator slots (0 false sharing on 64B x86 & 128B ARM64) */
 typedef struct {
-    _Alignas(64) int64_t value;
-    uint8_t pad[56];
+    _Alignas(ZC_PAR_CACHELINE) int64_t value;
+    uint8_t pad[ZC_PAR_CACHELINE - sizeof(int64_t)];
 } ZcParAccumI64;
 
 typedef struct {
-    _Alignas(64) uint64_t value;
-    uint8_t pad[56];
+    _Alignas(ZC_PAR_CACHELINE) uint64_t value;
+    uint8_t pad[ZC_PAR_CACHELINE - sizeof(uint64_t)];
 } ZcParAccumU64;
 
-_Static_assert(sizeof(ZcParAccumI64) == 64u, "ZcParAccumI64 must be 64-byte cache-line padded");
-_Static_assert(sizeof(ZcParAccumU64) == 64u, "ZcParAccumU64 must be 64-byte cache-line padded");
+_Static_assert(sizeof(ZcParAccumI64) == ZC_PAR_CACHELINE,
+               "ZcParAccumI64 must be cache-line padded");
+_Static_assert(sizeof(ZcParAccumU64) == ZC_PAR_CACHELINE,
+               "ZcParAccumU64 must be cache-line padded");
 
 typedef struct {
     ZcMonoidOp op;
@@ -945,11 +954,11 @@ typedef struct {
 static inline void zc_par_rb_phase_worker(int64_t chunk_lo, int64_t chunk_hi, uint32_t worker_id, void *raw_ctx) {
     (void)worker_id;
     ZcParRedBlackCtx *rb = (ZcParRedBlackCtx *)raw_ctx;
-    int64_t first = rb->first_idx;
+    uint64_t first_u = zc_par_i64_to_u64(rb->first_idx);
     ZcParStencil1DFn fn = rb->fn;
     void *uctx = rb->user_ctx;
     for (int64_t k = chunk_lo; k < chunk_hi; ++k) {
-        fn(first + 2 * k, uctx);
+        fn(zc_par_u64_to_i64(first_u + UINT64_C(2) * (uint64_t)k), uctx);
     }
 }
 
@@ -971,26 +980,39 @@ static inline void zc_par_stencil_1d_red_black(
         return;
     }
 
+    int64_t hi_m1 = hi - 1;
+    uint64_t hi_m1_u = zc_par_i64_to_u64(hi_m1);
+
     /* Phase 0: even indices `2 * k` inside `[lo, hi)` */
     int64_t even_first = ((zc_par_i64_to_u64(lo) & 1u) == 0u) ? lo : (lo + 1);
     if (even_first < hi) {
-        int64_t even_count = ((hi - 1) - even_first) / 2 + 1;
+        uint64_t even_count_u = ((hi_m1_u - zc_par_i64_to_u64(even_first)) >> 1u) + UINT64_C(1);
         ZcParRedBlackCtx rb_even;
         rb_even.first_idx = even_first;
         rb_even.fn = fn;
         rb_even.user_ctx = ctx;
-        zc_par_for_range(0, even_count, min_chunk, max_threads, zc_par_rb_phase_worker, &rb_even);
+        if (even_count_u > (uint64_t)INT64_MAX) {
+            zc_par_for_range(0, INT64_MAX, min_chunk, max_threads, zc_par_rb_phase_worker, &rb_even);
+            fn(zc_par_u64_to_i64(zc_par_i64_to_u64(even_first) + UINT64_C(2) * (uint64_t)INT64_MAX), ctx);
+        } else {
+            zc_par_for_range(0, (int64_t)even_count_u, min_chunk, max_threads, zc_par_rb_phase_worker, &rb_even);
+        }
     }
 
     /* Phase 1: odd indices `2 * k + 1` inside `[lo, hi)` */
     int64_t odd_first = ((zc_par_i64_to_u64(lo) & 1u) != 0u) ? lo : (lo + 1);
     if (odd_first < hi) {
-        int64_t odd_count = ((hi - 1) - odd_first) / 2 + 1;
+        uint64_t odd_count_u = ((hi_m1_u - zc_par_i64_to_u64(odd_first)) >> 1u) + UINT64_C(1);
         ZcParRedBlackCtx rb_odd;
         rb_odd.first_idx = odd_first;
         rb_odd.fn = fn;
         rb_odd.user_ctx = ctx;
-        zc_par_for_range(0, odd_count, min_chunk, max_threads, zc_par_rb_phase_worker, &rb_odd);
+        if (odd_count_u > (uint64_t)INT64_MAX) {
+            zc_par_for_range(0, INT64_MAX, min_chunk, max_threads, zc_par_rb_phase_worker, &rb_odd);
+            fn(zc_par_u64_to_i64(zc_par_i64_to_u64(odd_first) + UINT64_C(2) * (uint64_t)INT64_MAX), ctx);
+        } else {
+            zc_par_for_range(0, (int64_t)odd_count_u, min_chunk, max_threads, zc_par_rb_phase_worker, &rb_odd);
+        }
     }
 }
 
@@ -1028,33 +1050,8 @@ typedef struct {
     int64_t collided_index;
 } ZcParFarkasResult;
 
-static inline int64_t zc_farkas_floor_div(int64_t num, int64_t den) {
-    /* Precondition: den > 0 */
-    int64_t q = num / den;
-    int64_t r = num % den;
-    if (r < 0) {
-        q -= 1;
-    }
-    return q;
-}
-
-static inline int64_t zc_farkas_ceil_div(int64_t num, int64_t den) {
-    /* Precondition: den > 0 */
-    int64_t q = num / den;
-    int64_t r = num % den;
-    if (r > 0) {
-        q += 1;
-    }
-    return q;
-}
-
-static inline int64_t zc_farkas_mod_pos(int64_t x, int64_t m) {
-    /* Precondition: m > 0. Returns r in [0, m - 1]. */
-    int64_t r = x % m;
-    if (r < 0) {
-        r += m;
-    }
-    return r;
+static inline uint64_t zc_farkas_uabs_i64(int64_t v) {
+    return (v < 0) ? (UINT64_C(0) - (uint64_t)v) : (uint64_t)v;
 }
 
 /* Overflow-free Russian-peasant modular multiplication: (a * b) % m for m > 0 */
@@ -1076,23 +1073,202 @@ static inline uint64_t zc_farkas_mul_mod_u64(uint64_t a, uint64_t b, uint64_t m)
     return res;
 }
 
-/* Iterative extended Euclidean algorithm: for u >= 0, v >= 0 (not both 0),
- * returns g = gcd(u, v) > 0 and sets (*out_x, *out_y) with u * x + v * y = g. */
-static inline int64_t zc_farkas_egcd(int64_t u, int64_t v, int64_t *out_x, int64_t *out_y) {
-    int64_t old_r = u, r = v;
-    int64_t old_s = 1, s = 0;
-    int64_t old_t = 0, t = 1;
-    while (r != 0) {
-        int64_t q = old_r / r;
-        int64_t tmp_r = old_r - q * r;
+/* Portable exact signed 128-bit arithmetic for overflow-free Farkas / Diophantine checks.
+ * Uses native __int128 on GCC/Clang 64-bit and an exact two-word fallback on MSVC/32-bit. */
+#if defined(__SIZEOF_INT128__) && !defined(ZC_PAR_FORCE_NO_I128)
+__extension__ typedef __int128 zc_farkas_i128;
+__extension__ typedef unsigned __int128 zc_farkas_u128;
+
+static inline zc_farkas_i128 zc_fi128_from_i64(int64_t v) { return (zc_farkas_i128)v; }
+static inline zc_farkas_i128 zc_fi128_from_u64(uint64_t v) { return (zc_farkas_i128)v; }
+static inline int64_t zc_fi128_to_i64(zc_farkas_i128 v) {
+    return zc_par_u64_to_i64((uint64_t)(zc_farkas_u128)v);
+}
+static inline bool zc_fi128_is_neg(zc_farkas_i128 v) { return v < 0; }
+static inline int zc_fi128_cmp(zc_farkas_i128 a, zc_farkas_i128 b) {
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+static inline zc_farkas_i128 zc_fi128_neg(zc_farkas_i128 a) {
+    return (zc_farkas_i128)((zc_farkas_u128)0u - (zc_farkas_u128)a);
+}
+static inline zc_farkas_i128 zc_fi128_add(zc_farkas_i128 a, zc_farkas_i128 b) {
+    return (zc_farkas_i128)((zc_farkas_u128)a + (zc_farkas_u128)b);
+}
+static inline zc_farkas_i128 zc_fi128_sub(zc_farkas_i128 a, zc_farkas_i128 b) {
+    return (zc_farkas_i128)((zc_farkas_u128)a - (zc_farkas_u128)b);
+}
+static inline zc_farkas_i128 zc_fi128_mul_i64(int64_t a, int64_t b) {
+    return (zc_farkas_i128)a * (zc_farkas_i128)b;
+}
+static inline zc_farkas_i128 zc_fi128_mul_u64(zc_farkas_i128 a, uint64_t b) {
+    return (zc_farkas_i128)((zc_farkas_u128)a * (zc_farkas_u128)b);
+}
+static inline zc_farkas_i128 zc_fi128_divmod_u64(zc_farkas_i128 num, uint64_t den, uint64_t *out_abs_rem) {
+    bool neg = (num < 0);
+    zc_farkas_u128 mag = neg ? ((zc_farkas_u128)0u - (zc_farkas_u128)num) : (zc_farkas_u128)num;
+    zc_farkas_u128 q = mag / (zc_farkas_u128)den;
+    uint64_t r = (uint64_t)(mag % (zc_farkas_u128)den);
+    if (out_abs_rem != NULL) {
+        *out_abs_rem = r;
+    }
+    return neg ? zc_fi128_neg((zc_farkas_i128)q) : (zc_farkas_i128)q;
+}
+#else
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+} zc_farkas_i128;
+
+static inline zc_farkas_i128 zc_fi128_from_i64(int64_t v) {
+    zc_farkas_i128 r;
+    r.lo = (uint64_t)v;
+    r.hi = (v < 0) ? ~UINT64_C(0) : UINT64_C(0);
+    return r;
+}
+static inline zc_farkas_i128 zc_fi128_from_u64(uint64_t v) {
+    zc_farkas_i128 r;
+    r.lo = v;
+    r.hi = UINT64_C(0);
+    return r;
+}
+static inline int64_t zc_fi128_to_i64(zc_farkas_i128 v) {
+    return zc_par_u64_to_i64(v.lo);
+}
+static inline bool zc_fi128_is_neg(zc_farkas_i128 v) {
+    return (v.hi >> 63u) != UINT64_C(0);
+}
+static inline int zc_fi128_cmp(zc_farkas_i128 a, zc_farkas_i128 b) {
+    int64_t ah = zc_par_u64_to_i64(a.hi);
+    int64_t bh = zc_par_u64_to_i64(b.hi);
+    if (ah != bh) {
+        return (ah < bh) ? -1 : 1;
+    }
+    if (a.lo != b.lo) {
+        return (a.lo < b.lo) ? -1 : 1;
+    }
+    return 0;
+}
+static inline zc_farkas_i128 zc_fi128_add(zc_farkas_i128 a, zc_farkas_i128 b) {
+    zc_farkas_i128 r;
+    r.lo = a.lo + b.lo;
+    r.hi = a.hi + b.hi + (uint64_t)(r.lo < a.lo);
+    return r;
+}
+static inline zc_farkas_i128 zc_fi128_sub(zc_farkas_i128 a, zc_farkas_i128 b) {
+    zc_farkas_i128 r;
+    r.lo = a.lo - b.lo;
+    r.hi = a.hi - b.hi - (uint64_t)(a.lo < b.lo);
+    return r;
+}
+static inline zc_farkas_i128 zc_fi128_neg(zc_farkas_i128 a) {
+    zc_farkas_i128 z = { UINT64_C(0), UINT64_C(0) };
+    return zc_fi128_sub(z, a);
+}
+static inline zc_farkas_i128 zc_fi128_mul_u64_u64(uint64_t a, uint64_t b) {
+    uint64_t a0 = a & UINT64_C(0xFFFFFFFF);
+    uint64_t a1 = a >> 32u;
+    uint64_t b0 = b & UINT64_C(0xFFFFFFFF);
+    uint64_t b1 = b >> 32u;
+    uint64_t p00 = a0 * b0;
+    uint64_t p01 = a0 * b1;
+    uint64_t p10 = a1 * b0;
+    uint64_t p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32u) + (p01 & UINT64_C(0xFFFFFFFF)) + (p10 & UINT64_C(0xFFFFFFFF));
+    zc_farkas_i128 r;
+    r.lo = (p00 & UINT64_C(0xFFFFFFFF)) | (mid << 32u);
+    r.hi = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);
+    return r;
+}
+static inline zc_farkas_i128 zc_fi128_mul_i64(int64_t a, int64_t b) {
+    bool neg = ((a < 0) != (b < 0));
+    zc_farkas_i128 p = zc_fi128_mul_u64_u64(zc_farkas_uabs_i64(a), zc_farkas_uabs_i64(b));
+    return neg ? zc_fi128_neg(p) : p;
+}
+static inline zc_farkas_i128 zc_fi128_mul_u64(zc_farkas_i128 a, uint64_t b) {
+    bool neg = zc_fi128_is_neg(a);
+    zc_farkas_i128 mag = neg ? zc_fi128_neg(a) : a;
+    zc_farkas_i128 p_lo = zc_fi128_mul_u64_u64(mag.lo, b);
+    zc_farkas_i128 r;
+    r.lo = p_lo.lo;
+    r.hi = p_lo.hi + mag.hi * b;
+    return neg ? zc_fi128_neg(r) : r;
+}
+static inline zc_farkas_i128 zc_fi128_divmod_u64(zc_farkas_i128 num, uint64_t den, uint64_t *out_abs_rem) {
+    bool neg = zc_fi128_is_neg(num);
+    zc_farkas_i128 mag = neg ? zc_fi128_neg(num) : num;
+    zc_farkas_i128 q = { UINT64_C(0), UINT64_C(0) };
+    uint64_t rem = UINT64_C(0);
+    for (int bit = 127; bit >= 0; --bit) {
+        uint64_t cur_bit = (bit >= 64) ? ((mag.hi >> (unsigned)(bit - 64)) & UINT64_C(1))
+                                       : ((mag.lo >> (unsigned)bit) & UINT64_C(1));
+        bool rem_carry = (rem >> 63u) != UINT64_C(0);
+        rem = (rem << 1u) | cur_bit;
+        if (rem_carry || rem >= den) {
+            rem -= den;
+            if (bit >= 64) {
+                q.hi |= (UINT64_C(1) << (unsigned)(bit - 64));
+            } else {
+                q.lo |= (UINT64_C(1) << (unsigned)bit);
+            }
+        }
+    }
+    if (out_abs_rem != NULL) {
+        *out_abs_rem = rem;
+    }
+    return neg ? zc_fi128_neg(q) : q;
+}
+#endif
+
+static inline zc_farkas_i128 zc_fi128_floor_div_u64(zc_farkas_i128 num, uint64_t den) {
+    uint64_t r = 0u;
+    zc_farkas_i128 q = zc_fi128_divmod_u64(num, den, &r);
+    if (r != 0u && zc_fi128_is_neg(num)) {
+        q = zc_fi128_sub(q, zc_fi128_from_u64(1u));
+    }
+    return q;
+}
+
+static inline zc_farkas_i128 zc_fi128_ceil_div_u64(zc_farkas_i128 num, uint64_t den) {
+    uint64_t r = 0u;
+    zc_farkas_i128 q = zc_fi128_divmod_u64(num, den, &r);
+    if (r != 0u && !zc_fi128_is_neg(num)) {
+        q = zc_fi128_add(q, zc_fi128_from_u64(1u));
+    }
+    return q;
+}
+
+static inline uint64_t zc_fi128_mod_pos_u64(zc_farkas_i128 x, uint64_t m) {
+    uint64_t r = 0u;
+    (void)zc_fi128_divmod_u64(x, m, &r);
+    if (r == 0u) {
+        return UINT64_C(0);
+    }
+    return zc_fi128_is_neg(x) ? (m - r) : r;
+}
+
+/* Overflow-free iterative extended Euclidean algorithm over uint64_t magnitudes:
+ * for u > 0, v > 0, returns g = gcd(u, v) > 0 and exact 128-bit Bezout coeffs (x, y)
+ * satisfying u * x + v * y = g. */
+static inline uint64_t zc_farkas_egcd_u64(
+    uint64_t u,
+    uint64_t v,
+    zc_farkas_i128 *out_x,
+    zc_farkas_i128 *out_y
+) {
+    uint64_t old_r = u, r = v;
+    zc_farkas_i128 old_s = zc_fi128_from_i64(1), s = zc_fi128_from_i64(0);
+    zc_farkas_i128 old_t = zc_fi128_from_i64(0), t = zc_fi128_from_i64(1);
+    while (r != 0u) {
+        uint64_t q = old_r / r;
+        uint64_t tmp_r = old_r - q * r;
         old_r = r;
         r = tmp_r;
 
-        int64_t tmp_s = old_s - q * s;
+        zc_farkas_i128 tmp_s = zc_fi128_sub(old_s, zc_fi128_mul_u64(s, q));
         old_s = s;
         s = tmp_s;
 
-        int64_t tmp_t = old_t - q * t;
+        zc_farkas_i128 tmp_t = zc_fi128_sub(old_t, zc_fi128_mul_u64(t, q));
         old_t = t;
         t = tmp_t;
     }
@@ -1114,25 +1290,26 @@ static inline bool zc_farkas_check_pair(
     int64_t b1 = acc1->offset_b;
     int64_t a2 = acc2->coeff_a;
     int64_t b2 = acc2->offset_b;
-    int64_t span = hi - lo;
 
     /* Fewer than 2 iterations => cross-iteration conflict (i != j) impossible */
-    if (span <= 1) {
+    if (hi <= lo || (zc_par_i64_to_u64(hi) - zc_par_i64_to_u64(lo)) <= UINT64_C(1)) {
         return false;
     }
 
-    /* Fast Farkas Certificate 1: Bounding-box interval separation */
-    int64_t f1_lo = a1 * lo + b1;
-    int64_t f1_hi = a1 * (hi - 1) + b1;
-    int64_t min1 = (f1_lo < f1_hi) ? f1_lo : f1_hi;
-    int64_t max1 = (f1_lo > f1_hi) ? f1_lo : f1_hi;
+    int64_t hi_m1 = hi - 1;
 
-    int64_t f2_lo = a2 * lo + b2;
-    int64_t f2_hi = a2 * (hi - 1) + b2;
-    int64_t min2 = (f2_lo < f2_hi) ? f2_lo : f2_hi;
-    int64_t max2 = (f2_lo > f2_hi) ? f2_lo : f2_hi;
+    /* Fast Farkas Certificate 1: Exact 128-bit bounding-box interval separation */
+    zc_farkas_i128 f1_lo = zc_fi128_add(zc_fi128_mul_i64(a1, lo), zc_fi128_from_i64(b1));
+    zc_farkas_i128 f1_hi = zc_fi128_add(zc_fi128_mul_i64(a1, hi_m1), zc_fi128_from_i64(b1));
+    zc_farkas_i128 min1 = (zc_fi128_cmp(f1_lo, f1_hi) < 0) ? f1_lo : f1_hi;
+    zc_farkas_i128 max1 = (zc_fi128_cmp(f1_lo, f1_hi) > 0) ? f1_lo : f1_hi;
 
-    if (max1 < min2 || max2 < min1) {
+    zc_farkas_i128 f2_lo = zc_fi128_add(zc_fi128_mul_i64(a2, lo), zc_fi128_from_i64(b2));
+    zc_farkas_i128 f2_hi = zc_fi128_add(zc_fi128_mul_i64(a2, hi_m1), zc_fi128_from_i64(b2));
+    zc_farkas_i128 min2 = (zc_fi128_cmp(f2_lo, f2_hi) < 0) ? f2_lo : f2_hi;
+    zc_farkas_i128 max2 = (zc_fi128_cmp(f2_lo, f2_hi) > 0) ? f2_lo : f2_hi;
+
+    if (zc_fi128_cmp(max1, min2) < 0 || zc_fi128_cmp(max2, min1) < 0) {
         return false;
     }
 
@@ -1148,14 +1325,19 @@ static inline bool zc_farkas_check_pair(
     }
 
     if (a1 == 0) {
-        int64_t rhs = b1 - b2;
-        if (rhs % a2 != 0) {
+        zc_farkas_i128 rhs = zc_fi128_sub(zc_fi128_from_i64(b1), zc_fi128_from_i64(b2));
+        uint64_t u2 = zc_farkas_uabs_i64(a2);
+        uint64_t rem = 0u;
+        zc_farkas_i128 q = zc_fi128_divmod_u64(rhs, u2, &rem);
+        if (rem != 0u) {
             return false;
         }
-        int64_t j = rhs / a2;
-        if (j < lo || j >= hi) {
+        zc_farkas_i128 j128 = (a2 < 0) ? zc_fi128_neg(q) : q;
+        if (zc_fi128_cmp(j128, zc_fi128_from_i64(lo)) < 0 ||
+            zc_fi128_cmp(j128, zc_fi128_from_i64(hi)) >= 0) {
             return false;
         }
+        int64_t j = zc_fi128_to_i64(j128);
         *out_iter_a = (j == lo) ? (lo + 1) : lo;
         *out_iter_b = j;
         *out_idx = b1;
@@ -1163,14 +1345,19 @@ static inline bool zc_farkas_check_pair(
     }
 
     if (a2 == 0) {
-        int64_t rhs = b2 - b1;
-        if (rhs % a1 != 0) {
+        zc_farkas_i128 rhs = zc_fi128_sub(zc_fi128_from_i64(b2), zc_fi128_from_i64(b1));
+        uint64_t u1 = zc_farkas_uabs_i64(a1);
+        uint64_t rem = 0u;
+        zc_farkas_i128 q = zc_fi128_divmod_u64(rhs, u1, &rem);
+        if (rem != 0u) {
             return false;
         }
-        int64_t i = rhs / a1;
-        if (i < lo || i >= hi) {
+        zc_farkas_i128 i128 = (a1 < 0) ? zc_fi128_neg(q) : q;
+        if (zc_fi128_cmp(i128, zc_fi128_from_i64(lo)) < 0 ||
+            zc_fi128_cmp(i128, zc_fi128_from_i64(hi)) >= 0) {
             return false;
         }
+        int64_t i = zc_fi128_to_i64(i128);
         *out_iter_a = i;
         *out_iter_b = (i == lo) ? (lo + 1) : lo;
         *out_idx = b2;
@@ -1178,82 +1365,106 @@ static inline bool zc_farkas_check_pair(
     }
 
     /* General affine case: a1 != 0 and a2 != 0.
-     * Shift i = lo + i', j = lo + j' so i', j' in [0, span - 1].
-     * Equation: a1 * i' - a2 * j' = (a2 * lo + b2) - (a1 * lo + b1) = c. */
-    int64_t c = (a2 * lo + b2) - (a1 * lo + b1);
-    int64_t u1 = (a1 > 0) ? a1 : -a1;
-    int64_t u2 = (a2 > 0) ? a2 : -a2;
-    int64_t x = 0, y = 0;
-    int64_t g = zc_farkas_egcd(u1, u2, &x, &y);
+     * Pick origin inside [lo, hi-1] (0 if 0 in [lo, hi), else lo if lo > 0, else hi-1)
+     * so |c| < 2^126 + 2^64 < 2^127 is guaranteed by overlapping bounding boxes.
+     * Equation in shifted coords i' = i - origin, j' = j - origin:
+     *   a1 * i' - a2 * j' = (a2 * origin + b2) - (a1 * origin + b1) = c. */
+    int64_t origin = (lo <= 0 && hi > 0) ? 0 : ((lo > 0) ? lo : hi_m1);
+    zc_farkas_i128 lo_rel = zc_fi128_sub(zc_fi128_from_i64(lo), zc_fi128_from_i64(origin));
+    zc_farkas_i128 hi_rel = zc_fi128_sub(zc_fi128_from_i64(hi_m1), zc_fi128_from_i64(origin));
+
+    zc_farkas_i128 f1_orig = zc_fi128_add(zc_fi128_mul_i64(a1, origin), zc_fi128_from_i64(b1));
+    zc_farkas_i128 f2_orig = zc_fi128_add(zc_fi128_mul_i64(a2, origin), zc_fi128_from_i64(b2));
+    zc_farkas_i128 c = zc_fi128_sub(f2_orig, f1_orig);
+
+    uint64_t u1 = zc_farkas_uabs_i64(a1);
+    uint64_t u2 = zc_farkas_uabs_i64(a2);
+    zc_farkas_i128 x = zc_fi128_from_i64(0);
+    zc_farkas_i128 y = zc_fi128_from_i64(0);
+    uint64_t g = zc_farkas_egcd_u64(u1, u2, &x, &y);
 
     /* Fast Farkas Certificate 2: GCD non-divisibility (subsumes multi-lane stride!) */
-    if (c % g != 0) {
+    uint64_t rem_g = 0u;
+    zc_farkas_i128 cp = zc_fi128_divmod_u64(c, g, &rem_g);
+    if (rem_g != 0u) {
         return false;
     }
 
-    int64_t a1p = a1 / g;
-    int64_t a2p = a2 / g;
-    int64_t cp  = c  / g;
-    int64_t s1  = (a1 > 0) ? 1 : -1;
-    int64_t m   = (a2p > 0) ? a2p : -a2p; /* |a2p| > 0 */
+    uint64_t u1p = u1 / g;
+    uint64_t u2p = u2 / g; /* m = |a2 / g| > 0 */
+    zc_farkas_i128 a1p = (a1 > 0) ? zc_fi128_from_u64(u1p) : zc_fi128_neg(zc_fi128_from_u64(u1p));
 
-    /* Minimal non-negative particular solution i0 in [0, m - 1] */
-    int64_t x_mod  = zc_farkas_mod_pos(s1 * x, m);
-    int64_t cp_mod = zc_farkas_mod_pos(cp, m);
-    int64_t i0     = (int64_t)zc_farkas_mul_mod_u64((uint64_t)x_mod, (uint64_t)cp_mod, (uint64_t)m);
-    int64_t j0     = (a1p * i0 - cp) / a2p;
+    /* Minimal non-negative particular solution i0 in [0, u2p - 1] */
+    zc_farkas_i128 sx = (a1 > 0) ? x : zc_fi128_neg(x);
+    uint64_t x_mod  = zc_fi128_mod_pos_u64(sx, u2p);
+    uint64_t cp_mod = zc_fi128_mod_pos_u64(cp, u2p);
+    uint64_t i0_u   = zc_farkas_mul_mod_u64(x_mod, cp_mod, u2p);
+    zc_farkas_i128 i0 = zc_fi128_from_u64(i0_u);
 
-    /* General family: i'(t) = i0 + step_i * t, j'(t) = j0 + step_j * t with step_i = m > 0 */
-    int64_t step_i = m;
-    int64_t step_j = (a2p > 0) ? a1p : -a1p;
+    zc_farkas_i128 num_j0 = zc_fi128_sub(zc_fi128_mul_u64(a1p, i0_u), cp);
+    zc_farkas_i128 q_j0 = zc_fi128_divmod_u64(num_j0, u2p, NULL);
+    zc_farkas_i128 j0 = (a2 > 0) ? q_j0 : zc_fi128_neg(q_j0);
 
-    /* Constrain 0 <= i'(t) <= span - 1 */
-    int64_t t_lo = zc_farkas_ceil_div(-i0, step_i);
-    int64_t t_hi = zc_farkas_floor_div((span - 1) - i0, step_i);
+    /* General family: i'(t) = i0 + step_i * t, j'(t) = j0 + step_j * t with step_i = u2p > 0 */
+    uint64_t step_i_u = u2p;
+    zc_farkas_i128 step_j = (a2 > 0) ? a1p : zc_fi128_neg(a1p);
 
-    /* Constrain 0 <= j'(t) <= span - 1 */
-    int64_t t_lo2 = 0, t_hi2 = 0;
-    if (step_j > 0) {
-        t_lo2 = zc_farkas_ceil_div(-j0, step_j);
-        t_hi2 = zc_farkas_floor_div((span - 1) - j0, step_j);
+    /* Constrain lo_rel <= i'(t) <= hi_rel */
+    zc_farkas_i128 t_lo = zc_fi128_ceil_div_u64(zc_fi128_sub(lo_rel, i0), step_i_u);
+    zc_farkas_i128 t_hi = zc_fi128_floor_div_u64(zc_fi128_sub(hi_rel, i0), step_i_u);
+
+    /* Constrain lo_rel <= j'(t) <= hi_rel */
+    zc_farkas_i128 t_lo2, t_hi2;
+    if (!zc_fi128_is_neg(step_j)) {
+        t_lo2 = zc_fi128_ceil_div_u64(zc_fi128_sub(lo_rel, j0), u1p);
+        t_hi2 = zc_fi128_floor_div_u64(zc_fi128_sub(hi_rel, j0), u1p);
     } else {
-        int64_t d = -step_j;
-        t_lo2 = zc_farkas_ceil_div(j0 - (span - 1), d);
-        t_hi2 = zc_farkas_floor_div(j0, d);
+        t_lo2 = zc_fi128_ceil_div_u64(zc_fi128_sub(j0, hi_rel), u1p);
+        t_hi2 = zc_fi128_floor_div_u64(zc_fi128_sub(j0, lo_rel), u1p);
     }
 
-    if (t_lo2 > t_lo) {
+    if (zc_fi128_cmp(t_lo2, t_lo) > 0) {
         t_lo = t_lo2;
     }
-    if (t_hi2 < t_hi) {
+    if (zc_fi128_cmp(t_hi2, t_hi) < 0) {
         t_hi = t_hi2;
     }
 
     /* Farkas Certificate 3: Integer polytope empty */
-    if (t_lo > t_hi) {
+    if (zc_fi128_cmp(t_lo, t_hi) > 0) {
         return false;
     }
 
     /* Check smallest feasible t for cross-iteration witness i' != j' */
-    int64_t ip = i0 + step_i * t_lo;
-    int64_t jp = j0 + step_j * t_lo;
-    if (ip == jp) {
-        if (step_i == step_j) {
+    zc_farkas_i128 step_i = zc_fi128_from_u64(step_i_u);
+    zc_farkas_i128 ip = zc_fi128_add(i0, zc_fi128_mul_u64(t_lo, step_i_u));
+    zc_farkas_i128 jp_delta = zc_fi128_mul_u64(t_lo, u1p);
+    zc_farkas_i128 jp = zc_fi128_is_neg(step_j)
+        ? zc_fi128_sub(j0, jp_delta)
+        : zc_fi128_add(j0, jp_delta);
+
+    if (zc_fi128_cmp(ip, jp) == 0) {
+        if (zc_fi128_cmp(step_i, step_j) == 0) {
             /* All feasible solutions lie on diagonal i == j (same-iteration only) */
             return false;
         }
-        if (t_lo == t_hi) {
+        if (zc_fi128_cmp(t_lo, t_hi) == 0) {
             /* Unique feasible point lies on diagonal i == j */
             return false;
         }
-        int64_t t_next = t_lo + 1;
-        ip = i0 + step_i * t_next;
-        jp = j0 + step_j * t_next;
+        zc_farkas_i128 t_next = zc_fi128_add(t_lo, zc_fi128_from_u64(1u));
+        ip = zc_fi128_add(i0, zc_fi128_mul_u64(t_next, step_i_u));
+        jp_delta = zc_fi128_mul_u64(t_next, u1p);
+        jp = zc_fi128_is_neg(step_j)
+            ? zc_fi128_sub(j0, jp_delta)
+            : zc_fi128_add(j0, jp_delta);
     }
 
-    *out_iter_a = lo + ip;
-    *out_iter_b = lo + jp;
-    *out_idx    = a1 * (lo + ip) + b1;
+    int64_t iter_a = zc_fi128_to_i64(zc_fi128_add(zc_fi128_from_i64(origin), ip));
+    int64_t iter_b = zc_fi128_to_i64(zc_fi128_add(zc_fi128_from_i64(origin), jp));
+    *out_iter_a = iter_a;
+    *out_iter_b = iter_b;
+    *out_idx = zc_fi128_to_i64(zc_fi128_add(zc_fi128_mul_i64(a1, iter_a), zc_fi128_from_i64(b1)));
     return true;
 }
 
@@ -1278,7 +1489,7 @@ static inline ZcParFarkasResult zc_farkas_check_par_accesses(
         return res;
     }
 
-    if (hi <= lo || (hi - lo) <= 1 || count == 0u) {
+    if (hi <= lo || (zc_par_i64_to_u64(hi) - zc_par_i64_to_u64(lo)) <= UINT64_C(1) || count == 0u) {
         res.reason = ZC_FARKAS_TRIVIAL_RANGE;
         return res;
     }

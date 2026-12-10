@@ -7,7 +7,7 @@ Formally certifies the core invariants of ZC Bridge v3 across:
   - `zclang/bridge.py` (`ByteAtomic` Rust untrusted reader & Multi-Lang emitters)
   - `csrc/zcvid_bridge_shm.h` (Lazy Value Handles & Apache Arrow C/Device Data Interface)
 
-Theorems proved (11 audited theorems, 0 warnings, 0 sorry, axioms ⊆ {propext, Classical.choice, Quot.sound}):
+Theorems proved (12 audited theorems, 0 warnings, 0 sorry, axioms ⊆ {propext, Classical.choice, Quot.sound}):
   1. `thinlto_requires_llvm_and_cpu_match`
   2. `thinlto_cpu_mismatch_rejected`
   3. `auto_strategy_untrusted_never_inproc`
@@ -18,7 +18,8 @@ Theorems proved (11 audited theorems, 0 warnings, 0 sorry, axioms ⊆ {propext, 
   8. `lazy_handle_skips_strictly_less_than_eager`
   9. `contract_directive_safe_iff_no_upcall_and_bounded`
  10. `critical_heap_and_noescape_rejects_escaping`
- 11. `arrow_device_reserved_24b_zero` & `arrow_explicit_validity_buffer_invariant`
+ 11. `arrow_device_reserved_24b_zero`
+ 12. `arrow_explicit_validity_buffer_invariant`
 -/
 
 namespace ZcvidBridgeV3Cert

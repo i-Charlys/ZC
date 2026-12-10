@@ -13,7 +13,8 @@
  *       -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -Wvla -Wshadow
  *       -Wstrict-prototypes -UNDEBUG (+ ASan/UBSan + MSVC/MinGW + macOS ARM64)
  *
- * Four Formally Certified Subsystems (see lean4/ZcvidSparseSdfCert.lean):
+ * Four Subsystems (mathematical model checked in `lean4/ZcvidSparseSdfCert.lean`;
+ * C11 implementation verified by tests & sanitizers):
  *   1. Zero-Malloc Sparse 8x8x8 `int8_t` Brick Pool + Morton-Indexed Dyadic
  *      Clipmap + 1-Lipschitz Exact Empty-Brick Pruning (`|f(c)| > r_brick`).
  *   2. Non-Destructive Dynamic Tropical CSG Edit Tree + Flat Zero-Malloc BVH
@@ -94,8 +95,12 @@ static inline float zc_sdf_clampf(float x, float lo, float hi) {
     return x;
 }
 
+static inline bool zc_sdf_isfinitef(float x) {
+    return (x == x) && ((x - x) == 0.0f);
+}
+
 static inline float zc_sdf_floorf(float x) {
-    if (zc_sdf_fabsf(x) >= 8388608.0f) {
+    if (!zc_sdf_isfinitef(x) || zc_sdf_fabsf(x) >= 8388608.0f) {
         return x;
     }
     int32_t i = (int32_t)x;
@@ -104,11 +109,14 @@ static inline float zc_sdf_floorf(float x) {
 }
 
 /* Deterministic portable IEEE-754 float32 square root (no <math.h> / -lm).
- * Uses bit-level half-exponent initial guess + 5 Newton-Raphson iterations
+ * Uses bit-level half-exponent initial guess + 4 Newton-Raphson iterations
  * (quadratic convergence to <= 1 ULP across full positive float32 range). */
 static inline float zc_sdf_sqrtf(float x) {
-    if (x <= 0.0f) {
+    if (!(x > 0.0f)) {
         return 0.0f;
+    }
+    if (!zc_sdf_isfinitef(x)) {
+        return x; /* +Inf -> +Inf */
     }
     float scale_out = 1.0f;
     if (x < 1.0e-30f) {
@@ -443,7 +451,7 @@ static inline bool zc_sdf_scene_init(ZcSdfScene *scene,
                                      uint32_t *query_scratch_slab) {
     if (scene == NULL || edit_slab == NULL || bvh_slab == NULL ||
         bvh_order_slab == NULL || query_scratch_slab == NULL ||
-        max_edits == 0u || bvh_cap < (2u * max_edits)) {
+        max_edits == 0u || max_edits > (UINT32_MAX / 2u) || bvh_cap < (2u * max_edits)) {
         return false;
     }
     scene->edits = edit_slab;
@@ -594,6 +602,12 @@ static inline void zc_sdf_scene_build_bvh(ZcSdfScene *scene) {
         }
 
         uint32_t mid = count / 2u;
+        if (sp + 2u > ZC_SDF_BVH_STACK_CAP || scene->bvh_count + 2u > scene->bvh_cap) {
+            node->is_leaf = 1u;
+            node->left = ZC_SDF_INVALID_NODE;
+            node->right = first_e;
+            continue;
+        }
         uint32_t left_node = scene->bvh_count++;
         uint32_t right_node = scene->bvh_count++;
         node->is_leaf = 0u;
@@ -601,16 +615,14 @@ static inline void zc_sdf_scene_build_bvh(ZcSdfScene *scene) {
         node->right = right_node;
 
         /* Push larger child first so stack stays strictly bounded by log2(N) */
-        if (sp + 2u <= ZC_SDF_BVH_STACK_CAP) {
-            stack[sp].node_idx = right_node;
-            stack[sp].start = start + mid;
-            stack[sp].count = count - mid;
-            sp++;
-            stack[sp].node_idx = left_node;
-            stack[sp].start = start;
-            stack[sp].count = mid;
-            sp++;
-        }
+        stack[sp].node_idx = right_node;
+        stack[sp].start = start + mid;
+        stack[sp].count = count - mid;
+        sp++;
+        stack[sp].node_idx = left_node;
+        stack[sp].start = start;
+        stack[sp].count = mid;
+        sp++;
     }
 }
 
@@ -741,11 +753,14 @@ typedef struct ZcSdfBrickPool {
     uint64_t    total_frees;
 } ZcSdfBrickPool;
 
+#define ZC_SDF_SLOT_ALLOCATED (ZC_SDF_INVALID_SLOT - 1u)
+
 static inline bool zc_sdf_pool_init(ZcSdfBrickPool *pool,
                                     ZcSdfBrick *brick_slab,
                                     uint32_t *free_next_slab,
                                     uint32_t capacity) {
-    if (pool == NULL || brick_slab == NULL || free_next_slab == NULL || capacity == 0u) {
+    if (pool == NULL || brick_slab == NULL || free_next_slab == NULL ||
+        capacity == 0u || capacity >= ZC_SDF_SLOT_ALLOCATED) {
         return false;
     }
     pool->bricks = brick_slab;
@@ -769,7 +784,7 @@ static inline uint32_t zc_sdf_pool_alloc(ZcSdfBrickPool *pool) {
     }
     uint32_t slot = pool->free_head;
     pool->free_head = pool->free_next[slot];
-    pool->free_next[slot] = ZC_SDF_INVALID_SLOT;
+    pool->free_next[slot] = ZC_SDF_SLOT_ALLOCATED;
     pool->allocated++;
     pool->total_allocs++;
     if (pool->allocated > pool->peak_allocated) {
@@ -779,7 +794,8 @@ static inline uint32_t zc_sdf_pool_alloc(ZcSdfBrickPool *pool) {
 }
 
 static inline void zc_sdf_pool_free(ZcSdfBrickPool *pool, uint32_t slot) {
-    if (pool == NULL || slot >= pool->capacity) {
+    if (pool == NULL || slot >= pool->capacity ||
+        pool->free_next[slot] != ZC_SDF_SLOT_ALLOCATED) {
         return;
     }
     pool->free_next[slot] = pool->free_head;
@@ -791,8 +807,14 @@ static inline void zc_sdf_pool_free(ZcSdfBrickPool *pool, uint32_t slot) {
 }
 
 static inline int8_t zc_sdf_quantize_i8(float d, float band_store) {
+    if (!zc_sdf_isfinitef(d) || !zc_sdf_isfinitef(band_store) || band_store <= 0.0f) {
+        return 0;
+    }
     float clamped = zc_sdf_clampf(d, -band_store, band_store);
     float scaled = (clamped / band_store) * 127.0f;
+    if (!zc_sdf_isfinitef(scaled)) {
+        return 0;
+    }
     int32_t q = (scaled >= 0.0f) ? (int32_t)(scaled + 0.5f) : (int32_t)(scaled - 0.5f);
     if (q > 127) {
         q = 127;
@@ -1051,6 +1073,9 @@ static inline void zc_sdf_clipmap_rebuild_all(ZcSdfClipmap *cm, ZcSdfScene *scen
     for (uint32_t lv = 0u; lv < cm->num_levels; ++lv) {
         ZcSdfClipmapLevel *lvl = &cm->levels[lv];
         lvl->update_gen++;
+        if (lvl->update_gen == 0u) {
+            lvl->update_gen = 1u;
+        }
         lvl->center_evals = 0u;
         lvl->voxel_evals = 0u;
         lvl->last_dirty_bricks = lvl->brick_count;
@@ -1074,25 +1099,37 @@ static inline bool zc_sdf_level_aabb_to_brick_range(const ZcSdfClipmapLevel *lvl
                                                     uint32_t *out_x0, uint32_t *out_x1,
                                                     uint32_t *out_y0, uint32_t *out_y1,
                                                     uint32_t *out_z0, uint32_t *out_z1) {
-    float inv_bs = 1.0f / lvl->brick_size;
-    int32_t gd = (int32_t)lvl->grid_dim;
-
-    int32_t x0 = (int32_t)zc_sdf_floorf((box.min_pt.x - lvl->origin.x) * inv_bs);
-    int32_t y0 = (int32_t)zc_sdf_floorf((box.min_pt.y - lvl->origin.y) * inv_bs);
-    int32_t z0 = (int32_t)zc_sdf_floorf((box.min_pt.z - lvl->origin.z) * inv_bs);
-    int32_t x1 = (int32_t)zc_sdf_floorf((box.max_pt.x - lvl->origin.x) * inv_bs);
-    int32_t y1 = (int32_t)zc_sdf_floorf((box.max_pt.y - lvl->origin.y) * inv_bs);
-    int32_t z1 = (int32_t)zc_sdf_floorf((box.max_pt.z - lvl->origin.z) * inv_bs);
-
-    if (x1 < 0 || y1 < 0 || z1 < 0 || x0 >= gd || y0 >= gd || z0 >= gd) {
+    if (lvl == NULL || !zc_sdf_isfinitef(lvl->brick_size) || lvl->brick_size <= 0.0f) {
         return false;
     }
-    if (x0 < 0) { x0 = 0; }
-    if (y0 < 0) { y0 = 0; }
-    if (z0 < 0) { z0 = 0; }
-    if (x1 >= gd) { x1 = gd - 1; }
-    if (y1 >= gd) { y1 = gd - 1; }
-    if (z1 >= gd) { z1 = gd - 1; }
+    float inv_bs = 1.0f / lvl->brick_size;
+    int32_t gd = (int32_t)lvl->grid_dim;
+    float fgd = (float)gd;
+
+    float fx0 = zc_sdf_floorf((box.min_pt.x - lvl->origin.x) * inv_bs);
+    float fy0 = zc_sdf_floorf((box.min_pt.y - lvl->origin.y) * inv_bs);
+    float fz0 = zc_sdf_floorf((box.min_pt.z - lvl->origin.z) * inv_bs);
+    float fx1 = zc_sdf_floorf((box.max_pt.x - lvl->origin.x) * inv_bs);
+    float fy1 = zc_sdf_floorf((box.max_pt.y - lvl->origin.y) * inv_bs);
+    float fz1 = zc_sdf_floorf((box.max_pt.z - lvl->origin.z) * inv_bs);
+    if (!zc_sdf_isfinitef(fx0) || !zc_sdf_isfinitef(fy0) || !zc_sdf_isfinitef(fz0) ||
+        !zc_sdf_isfinitef(fx1) || !zc_sdf_isfinitef(fy1) || !zc_sdf_isfinitef(fz1)) {
+        return false;
+    }
+    if (fx1 < 0.0f || fy1 < 0.0f || fz1 < 0.0f ||
+        fx0 >= fgd || fy0 >= fgd || fz0 >= fgd) {
+        return false;
+    }
+    int32_t x0 = (int32_t)zc_sdf_clampf(fx0, 0.0f, fgd - 1.0f);
+    int32_t y0 = (int32_t)zc_sdf_clampf(fy0, 0.0f, fgd - 1.0f);
+    int32_t z0 = (int32_t)zc_sdf_clampf(fz0, 0.0f, fgd - 1.0f);
+    int32_t x1 = (int32_t)zc_sdf_clampf(fx1, 0.0f, fgd - 1.0f);
+    int32_t y1 = (int32_t)zc_sdf_clampf(fy1, 0.0f, fgd - 1.0f);
+    int32_t z1 = (int32_t)zc_sdf_clampf(fz1, 0.0f, fgd - 1.0f);
+
+    if (x0 > x1 || y0 > y1 || z0 > z1) {
+        return false;
+    }
 
     *out_x0 = (uint32_t)x0; *out_x1 = (uint32_t)x1;
     *out_y0 = (uint32_t)y0; *out_y1 = (uint32_t)y1;
@@ -1252,13 +1289,18 @@ static inline bool zc_sdf_level_sample(const ZcSdfClipmapLevel *lvl,
                                        const ZcSdfBrickPool *pool,
                                        ZcSdfVec3 p,
                                        float *out_d) {
+    if (lvl == NULL || pool == NULL || out_d == NULL ||
+        !zc_sdf_isfinitef(lvl->voxel_size) || lvl->voxel_size <= 0.0f) {
+        return false;
+    }
     float inv_h = 1.0f / lvl->voxel_size;
     float max_v = (float)(lvl->grid_dim * ZC_SDF_BRICK_DIM) - 1.0f;
     float fx = (p.x - lvl->origin.x) * inv_h - 0.5f;
     float fy = (p.y - lvl->origin.y) * inv_h - 0.5f;
     float fz = (p.z - lvl->origin.z) * inv_h - 0.5f;
 
-    if (fx < 0.0f || fy < 0.0f || fz < 0.0f ||
+    if (!zc_sdf_isfinitef(fx) || !zc_sdf_isfinitef(fy) || !zc_sdf_isfinitef(fz) ||
+        fx < 0.0f || fy < 0.0f || fz < 0.0f ||
         fx > max_v || fy > max_v || fz > max_v) {
         return false;
     }
@@ -1302,6 +1344,12 @@ static inline bool zc_sdf_level_sample(const ZcSdfClipmapLevel *lvl,
 static inline float zc_sdf_clipmap_sample(const ZcSdfClipmap *cm,
                                           ZcSdfVec3 p,
                                           uint32_t *out_level) {
+    if (cm == NULL || cm->num_levels == 0u) {
+        if (out_level != NULL) {
+            *out_level = 0u;
+        }
+        return 0.0f;
+    }
     for (uint32_t lv = 0u; lv < cm->num_levels; ++lv) {
         float d = 0.0f;
         if (zc_sdf_level_sample(&cm->levels[lv], cm->pool, p, &d)) {
@@ -1464,6 +1512,15 @@ static inline uint32_t zc_sdf_conf_q16(uint32_t p_q16) {
  *   d < -r_cell -> p = 65536 (100% confident inside,  conf = 65536)
  *   d == 0      -> p = 32768 (0% confident boundary,  conf = 0) */
 static inline uint32_t zc_sdf_interval_prob_q16(float d, float r_cell) {
+    if (!(d == d) || !(r_cell == r_cell)) {
+        return 32768u; /* NaN -> 0% confidence so subdivision never prunes */
+    }
+    if (!zc_sdf_isfinitef(d)) {
+        return (d > 0.0f) ? 0u : 65536u;
+    }
+    if (!zc_sdf_isfinitef(r_cell)) {
+        return 32768u;
+    }
     if (r_cell <= 0.0f) {
         return (d <= 0.0f) ? 65536u : 0u;
     }
@@ -1475,6 +1532,9 @@ static inline uint32_t zc_sdf_interval_prob_q16(float d, float r_cell) {
     }
     float ratio = 0.5f * (1.0f - (d / r_cell));
     float scaled = zc_sdf_clampf(ratio, 0.0f, 1.0f) * 65536.0f;
+    if (!zc_sdf_isfinitef(scaled) || scaled < 0.0f) {
+        return 32768u;
+    }
     uint32_t p = (uint32_t)(scaled + 0.5f);
     if (p > 65536u) {
         p = 65536u;

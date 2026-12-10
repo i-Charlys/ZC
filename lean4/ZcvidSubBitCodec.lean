@@ -378,4 +378,11 @@ theorem multifactor_operator_linearity
 #print axioms ZcvidSubBitCodec.dual_sign_residual_linearity
 #print axioms ZcvidSubBitCodec.multifactor_operator_linearity
 
+#print axioms sign_mul_xnor_bit
+#print axioms sumNat_congr
+#print axioms sumNat_add
+#print axioms sumNat_mul_left
+#print axioms sumNat_mul_right
+#print axioms sumNat_comm
+
 end ZcvidSubBitCodec

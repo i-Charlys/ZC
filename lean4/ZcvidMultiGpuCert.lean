@@ -868,3 +868,8 @@ end ZcvidMultiGpuCert
 #print axioms ZcvidMultiGpuCert.triple_stage_dma_no_hazard
 #print axioms ZcvidMultiGpuCert.triple_stage_dma_handoff
 #print axioms ZcvidMultiGpuCert.sram_32bank_pad_bijective
+#print axioms ZcvidMultiGpuCert.weightPrefix_mono
+#print axioms ZcvidMultiGpuCert.weightedBound_zero
+#print axioms ZcvidMultiGpuCert.weightedBound_total
+#print axioms ZcvidMultiGpuCert.weightedBound_mono
+#print axioms ZcvidMultiGpuCert.pushNode_preserves_valid

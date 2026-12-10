@@ -1534,4 +1534,42 @@ theorem dead_branch_infeasible_verified (x y : Int) :
 #print axioms split_slices_disjoint_verified
 #print axioms dead_branch_infeasible_verified
 
+#print axioms dot_nil_left
+#print axioms dot_nil_right
+#print axioms dot_comm
+#print axioms dot_scaleVec_left
+#print axioms dot_negVec_left
+#print axioms dot_addVec_left
+#print axioms dot_subVec_left
+#print axioms dot_isZeroVec_left
+#print axioms isZeroVec_zeroVec
+#print axioms dot_zeroVec_left
+#print axioms vecEquiv_refl
+#print axioms vecEquiv_symm
+#print axioms vecEquiv_trans
+#print axioms eq_implies_vecEquiv
+#print axioms vecEquiv_dot_eq
+#print axioms dot_combineRows
+#print axioms int_mul_le_cancel_pos
+#print axioms int_mul_lt_cancel_pos
+#print axioms combineRows_le_dot_b
+#print axioms half_open_disjoint_of_sep
+#print axioms getCoeff_scaleVec
+#print axioms getCoeff_addVec
+#print axioms combineRows_scaleVec
+#print axioms combineRows_addVec
+#print axioms nonnegVec_scaleVec
+#print axioms nonnegVec_addVec
+#print axioms length_scaleVec
+#print axioms length_addVec_eq
+#print axioms isZeroVec_scaleVec_zero
+#print axioms isZeroVec_addVec
+#print axioms isZeroVec_combineRows_zeros
+#print axioms combineRows_append_zeros
+#print axioms dot_append_zeros
+#print axioms checkNonnegVec_sound
+#print axioms checkIsZeroVec_sound
+#print axioms isZeroVec_getCoeff
+#print axioms checkVecEquiv_sound
+
 end ZcvidFarkasCertBce

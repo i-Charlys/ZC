@@ -458,3 +458,4 @@ end ZcvidHaltCryptoCert
 #print axioms ZcvidHaltCryptoCert.zc_tx_freeze_immutable
 #print axioms ZcvidHaltCryptoCert.aead_before_mutate_zero_leak
 #print axioms ZcvidHaltCryptoCert.halt_epoch_pad_homomorphic
+#print axioms ZcvidHaltCryptoCert.gf256Mul_xor_distrib

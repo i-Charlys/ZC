@@ -27,7 +27,8 @@
  *   - ZERO mutable global state (100% caller/stack-owned, fully re-entrant)
  *   - 128-byte cache-line isolation for Apple Silicon ARM64 & x86-64 immunity
  *   - Portable Linux GCC/Clang, macOS ARM64 Clang, Windows MSVC & MinGW
- *   - Mechanically certified by `lean4/ZcvidSupercoreCert.lean` (Lean 4.36.0 Core)
+ *   - Mathematical model checked in `lean4/ZcvidSupercoreCert.lean` (Lean 4.36.0 Core);
+ *     C11 implementation verified by tests & sanitizers.
  */
 
 #ifndef ZCVID_SUPERCORE_H
@@ -63,7 +64,7 @@
 #define ZC_SC_MAX_THREADS       16u
 #define ZC_SC_SPEC_MAX_SEGMENTS 128u
 #define ZC_SC_FSM_STATES        8u
-#define ZC_SC_RING_CAP          64u
+#define ZC_SC_RING_CAP          32u
 #define ZC_SC_RING_MASK         (ZC_SC_RING_CAP - 1u)
 #define ZC_SC_PIPE_BATCH        64u
 #define ZC_SC_MAX_BRANCHES      8u
@@ -454,6 +455,9 @@ static inline void zc_sc_ghost_sparse_helper(void *raw) {
             break;
         }
         size_t main_pos = (size_t)zc_sc_u64_load_rlx(&ctx->main_step);
+        if (main_pos >= n) {
+            break;
+        }
         /* Fast-forward if helper fell behind main core. */
         if (h_idx <= main_pos) {
             size_t jump_to = main_pos + 1u;
@@ -465,10 +469,7 @@ static inline void zc_sc_ghost_sparse_helper(void *raw) {
                 break;
             }
         }
-        size_t limit = main_pos + dist;
-        if (limit > n) {
-            limit = n;
-        }
+        size_t limit = (dist > n || main_pos > n - dist) ? n : (main_pos + dist);
         if (h_idx >= limit) {
             spins += 1u;
             zc_sc_cpu_relax();
@@ -722,10 +723,7 @@ static inline void zc_sc_ghost_chain_helper(void *raw) {
             break;
         }
         size_t main_pos = (size_t)zc_sc_u64_load_rlx(&ctx->main_step);
-        size_t limit = main_pos + dist;
-        if (limit > n) {
-            limit = n;
-        }
+        size_t limit = (dist > n || main_pos > n - dist) ? n : (main_pos + dist);
         if (h_step >= limit) {
             spins += 1u;
             zc_sc_cpu_relax();
@@ -1428,14 +1426,14 @@ static inline void zc_sc_fsm8_phase1_worker(uint32_t wid, uint32_t p, void *raw)
     ZcScFsmTable8 tbl = zc_sc_fsm8_id();
     for (size_t i = lo; i < hi; ++i) {
         const uint8_t *row = def->next[bytes[i]];
-        tbl.map[0] = row[tbl.map[0]];
-        tbl.map[1] = row[tbl.map[1]];
-        tbl.map[2] = row[tbl.map[2]];
-        tbl.map[3] = row[tbl.map[3]];
-        tbl.map[4] = row[tbl.map[4]];
-        tbl.map[5] = row[tbl.map[5]];
-        tbl.map[6] = row[tbl.map[6]];
-        tbl.map[7] = row[tbl.map[7]];
+        tbl.map[0] = row[tbl.map[0]] & 7u;
+        tbl.map[1] = row[tbl.map[1]] & 7u;
+        tbl.map[2] = row[tbl.map[2]] & 7u;
+        tbl.map[3] = row[tbl.map[3]] & 7u;
+        tbl.map[4] = row[tbl.map[4]] & 7u;
+        tbl.map[5] = row[tbl.map[5]] & 7u;
+        tbl.map[6] = row[tbl.map[6]] & 7u;
+        tbl.map[7] = row[tbl.map[7]] & 7u;
     }
     ctx->slots[wid].summary = tbl;
 }
@@ -1499,10 +1497,9 @@ static inline uint8_t zc_sc_fsm8_scan_parallel(
 
 typedef struct {
     uint64_t seq;
-    uint32_t base_idx;
+    uint64_t base_idx;
     uint32_t count;
     uint32_t eos;
-    uint32_t pad0;
     uint64_t data[ZC_SC_PIPE_BATCH];
 } ZcScPipePacket;
 
@@ -1581,8 +1578,8 @@ static inline uint64_t zc_sc_pipe_decode_step(uint64_t *delta_acc, uint64_t enco
 }
 
 /* Stage 1 kernel: 8-round deterministic ARX execution transform. */
-static inline uint64_t zc_sc_pipe_execute_step(uint64_t decoded, uint64_t seed, uint32_t idx) {
-    uint64_t x = decoded ^ seed ^ ((uint64_t)idx * UINT64_C(0x9E3779B97F4A7C15));
+static inline uint64_t zc_sc_pipe_execute_step(uint64_t decoded, uint64_t seed, uint64_t idx) {
+    uint64_t x = decoded ^ seed ^ (idx * UINT64_C(0x9E3779B97F4A7C15));
     for (uint32_t r = 0u; r < 8u; ++r) {
         x ^= x >> 30u;
         x *= UINT64_C(0xBF58476D1CE4E5B9);
@@ -1593,8 +1590,8 @@ static inline uint64_t zc_sc_pipe_execute_step(uint64_t decoded, uint64_t seed, 
 }
 
 /* Stage 2 kernel: sequential cryptographic-style verification digest fold. */
-static inline uint64_t zc_sc_pipe_verify_step(uint64_t digest, uint64_t executed, uint32_t idx) {
-    uint64_t d = digest ^ executed ^ ((uint64_t)idx + UINT64_C(1));
+static inline uint64_t zc_sc_pipe_verify_step(uint64_t digest, uint64_t executed, uint64_t idx) {
+    uint64_t d = digest ^ executed ^ (idx + UINT64_C(1));
     d *= UINT64_C(0x100000001B3);
     return zc_sc_rotl64(d, 11u) ^ (d >> 23u);
 }
@@ -1635,7 +1632,7 @@ static inline void zc_sc_pipe3_stage0_thread(void *raw) {
         ZcScPipePacket pkt;
         memset(&pkt, 0, sizeof(pkt));
         pkt.seq = seq;
-        pkt.base_idx = (uint32_t)pos;
+        pkt.base_idx = (uint64_t)pos;
         uint32_t cnt = 0u;
         while (cnt < ZC_SC_PIPE_BATCH && pos < n) {
             pkt.data[cnt] = zc_sc_pipe_decode_step(&delta_acc, enc[pos]);
@@ -1670,11 +1667,11 @@ static inline void zc_sc_pipe3_stage1_thread(void *raw) {
             break;
         }
         for (uint32_t i = 0u; i < pkt.count; ++i) {
-            uint32_t idx = pkt.base_idx + i;
+            uint64_t idx = pkt.base_idx + (uint64_t)i;
             uint64_t v = zc_sc_pipe_execute_step(pkt.data[i], seed, idx);
             pkt.data[i] = v;
             if (out != NULL) {
-                out[idx] = v;
+                out[(size_t)idx] = v;
             }
         }
         zc_sc_spsc_push_spin(&ws->ring12, &pkt);
@@ -1700,11 +1697,11 @@ static inline void zc_sc_pipe3_serial_ref(
     uint64_t delta_acc = seed;
     for (size_t i = 0u; i < n; ++i) {
         uint64_t dec = zc_sc_pipe_decode_step(&delta_acc, encoded_deltas[i]);
-        uint64_t ex = zc_sc_pipe_execute_step(dec, seed, (uint32_t)i);
+        uint64_t ex = zc_sc_pipe_execute_step(dec, seed, (uint64_t)i);
         if (out_exec != NULL) {
             out_exec[i] = ex;
         }
-        digest = zc_sc_pipe_verify_step(digest, ex, (uint32_t)i);
+        digest = zc_sc_pipe_verify_step(digest, ex, (uint64_t)i);
     }
     if (out_digest != NULL) {
         *out_digest = digest;
@@ -1777,10 +1774,10 @@ static inline void zc_sc_pipe3_run(
                 }
                 expected_seq += 1u;
                 for (uint32_t i = 0u; i < pkt.count; ++i) {
-                    uint32_t idx = pkt.base_idx + i;
+                    uint64_t idx = pkt.base_idx + (uint64_t)i;
                     uint64_t v = zc_sc_pipe_execute_step(pkt.data[i], seed, idx);
                     if (out_exec != NULL) {
-                        out_exec[idx] = v;
+                        out_exec[(size_t)idx] = v;
                     }
                     digest = zc_sc_pipe_verify_step(digest, v, idx);
                 }
@@ -1811,7 +1808,7 @@ static inline void zc_sc_pipe3_run(
             }
             expected_seq += 1u;
             for (uint32_t i = 0u; i < pkt.count; ++i) {
-                digest = zc_sc_pipe_verify_step(digest, pkt.data[i], pkt.base_idx + i);
+                digest = zc_sc_pipe_verify_step(digest, pkt.data[i], pkt.base_idx + (uint64_t)i);
             }
             stats.packets_verified += 1u;
         }

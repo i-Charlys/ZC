@@ -1,6 +1,6 @@
 """Pass 4: Static AARA Stack-Bound Verification ({1, n, H(n), B(n), C(n,k)} + Exact Rational LP/Farkas).
 
-Implements Milestone M3b (`SPEC.md` §4.4, §5, §6):
+Implements Milestone M3b (`docs/ZC_SYNTAX.md`):
   1. Exact rational Phase-I / Phase-II Simplex solver (`fractions.Fraction`, Bland's rule)
      synthesizing primal/dual optimality certificates, Farkas infeasibility witnesses,
      and recession rays with zero floating-point decisions.
@@ -45,6 +45,7 @@ from zclang.ast import (
     IdentBind,
     IdentExpr,
     IfExpr,
+    ImplBlock,
     IndexExpr,
     LetBind,
     LetStmt,
@@ -1236,7 +1237,14 @@ def _compute_call_order(
     prog: Program, tc: TypeCheckResult
 ) -> Tuple[List[str], Dict[str, Set[str]], List[Set[str]]]:
     """Compute bottom-up topological order of functions and Tarjan SCCs."""
-    fn_names = [item.name for item in prog.items if isinstance(item, FnDef)]
+    fn_names: List[str] = []
+    for item in prog.items:
+        if isinstance(item, FnDef):
+            fn_names.append(item.name)
+        elif isinstance(item, ImplBlock):
+            for m in item.methods:
+                if m.name in tc.fns:
+                    fn_names.append(m.name)
     fn_set = set(fn_names)
     adj: Dict[str, Set[str]] = {n: set() for n in fn_names}
 
@@ -1341,6 +1349,10 @@ def _compute_call_order(
     for item in prog.items:
         if isinstance(item, FnDef):
             _scan_expr(item.name, item.body)
+        elif isinstance(item, ImplBlock):
+            for m in item.methods:
+                if m.name in fn_set:
+                    _scan_expr(m.name, m.body)
 
     # Tarjan SCCs in topological order (callees first)
     index_counter = 0
@@ -1402,11 +1414,17 @@ class _AaraVerifier:
         self.tc = tc
         self.qr = qr
         self.elided_let_ids: Set[int] = set(elided_let_ids) if elided_let_ids else set()
-        self.fn_defs: Dict[str, FnDef] = {
-            item.name: item for item in prog.items if isinstance(item, FnDef)
-        }
+        self.fn_defs: Dict[str, FnDef] = {}
+        for item in prog.items:
+            if isinstance(item, FnDef):
+                self.fn_defs[item.name] = item
+            elif isinstance(item, ImplBlock):
+                for m in item.methods:
+                    if m.name in tc.fns:
+                        self.fn_defs[m.name] = m
         self.certs: Dict[str, FnAaraCertificate] = {}
         self.call_const_max: Dict[str, int] = {}
+        self.call_has_unbounded: Set[str] = set()
         self.fn_return_net_bytes: Dict[str, _SymPoly] = {}
         self.fn_size_params: Dict[str, Tuple[Optional[str], Optional[int], str]] = {}
 
@@ -1675,6 +1693,8 @@ class _AaraVerifier:
                             if sz is not None:
                                 prev = self.call_const_max.get(ct.name)
                                 self.call_const_max[ct.name] = sz if prev is None else max(prev, sz)
+                            else:
+                                self.call_has_unbounded.add(ct.name)
                     for a in e.args:
                         _scan_e(a)
                 elif isinstance(e, Block):
@@ -1903,9 +1923,21 @@ class _AaraVerifier:
                     fdef, data, deg, num_cols, add_row, add_poly_dominance
                 )
 
-        # If budget K is specified, add Phi(n_eval) <= K  <=>  -c^T x >= -K
+        # If budget K is specified, add Phi(n_eval) <= K  <=>  -c^T x >= -K.
+        # Soundness: if `fdef` has a size parameter AND no static call-site upper bound in
+        # `self.call_const_max`, a universal `#[aara(budget = K)]` MUST hold for ALL n >= 0,
+        # which requires every non-constant basis coefficient (q_1, q_H, q_B, p_k) == 0!
         if data.budget_bytes is not None:
             add_row([-v for v in c_vec], -data.budget_bytes)
+            if (
+                data.size_param is not None
+                and (fdef.name not in self.call_const_max or fdef.name in self.call_has_unbounded or fdef.is_pub)
+                and num_cols > 1
+            ):
+                for col_idx in range(1, num_cols):
+                    zrow = [0] * num_cols
+                    zrow[col_idx] = -1
+                    add_row(zrow, 0)
 
         # Ensure at least one constraint if empty (pure scalar function -> 0 bytes)
         if not A_rows:
@@ -5218,10 +5250,13 @@ class _FnBodyWalker:
             return self._walk_for(expr), False
 
         if isinstance(expr, ClosureExpr):
-            # Allocation of closure environment; body executes on call
+            # Allocation of closure environment AND conservative walk of closure body
+            # so unbounded loops or large stack allocations inside closures cannot bypass AARA!
             ty = self.tc.type_of(expr)
             c_sz = max(_CLOSURE_MIN_BYTES, c_size_estimate(ty, self.tc.enums, self.tc.structs))
-            return _SymTrace.alloc(_SymPoly.const(c_sz)), False
+            body_tr, _ = self._walk_expr(expr.body)
+            env_tr = _SymTrace.alloc(_SymPoly.const(c_sz))
+            return env_tr.seq(_SymTrace.scoped(_SymPoly.const(_FRAME_CALL_BYTES), body_tr, reclaim_body_net=True)), False
 
         if isinstance(expr, VarArrayNewExpr):
             t_cap, _ = self._walk_expr(expr.cap)
@@ -5434,6 +5469,16 @@ class _FnBodyWalker:
                 return acc.seq(call_tr)
 
         if ct.kind in ("closure", "local"):
+            # Indirect call to an opaque function-pointer parameter cannot be statically stack-bounded under #[aara(budget=K)]
+            if (
+                self.budget_bytes is not None
+                and isinstance(expr.callee, IdentExpr)
+                and any(p.name == expr.callee.name for p in self.fdef.params)
+            ):
+                if self.invalid_poly_span is None:
+                    self.invalid_poly_span = expr.span
+                    self.invalid_poly_expr = expr.callee.name
+                    self.invalid_poly_kind = "indirect_call"
             return acc.seq(
                 _SymTrace.scoped(_SymPoly.const(_FRAME_CALL_BYTES), _SymTrace.empty(), reclaim_body_net=True)
             )
@@ -5490,7 +5535,7 @@ class _FnBodyWalker:
         if self.size_param is None:
             # Caller has no size parameter; use call-site constant bound or certified constant HWM
             return _SymPoly.const(cert.hwm_bytes_const)
-        # Symbolic argument bound
+        # Symbolic argument bound: verify `arg` does not grow super-linearly (e.g., `callee(n * n)`)!
         c0 = ceil_fraction(cert.coeffs_q.get("1", Fraction(0)))
         c1 = ceil_fraction(cert.coeffs_q.get("n", Fraction(0)))
         cH = ceil_fraction(cert.coeffs_q.get("H", Fraction(0)))
@@ -5498,6 +5543,34 @@ class _FnBodyWalker:
         b_list = [c0, c1]
         for k in range(2, cert.degree + 1):
             b_list.append(ceil_fraction(cert.coeffs_q.get(f"C{k}", Fraction(0))))
+        has_var_growth = (cH > 0) or (cB > 0) or any(x > 0 for x in b_list[1:])
+        if has_var_growth and p_idx is not None and p_idx < len(call.args):
+            arg_e = call.args[p_idx]
+            rel_s = self._eval_int_rel(arg_e)
+            if rel_s.kind in ("param_n", "n_minus_const", "n_half_floor", "n_half_ceil", "subterm"):
+                pass  # arg <= n: substituting k := n is sound
+            elif rel_s.kind == "n_plus_const" and rel_s.val >= 0 and cert.degree <= 1 and cB == 0:
+                b_list[0] += (c1 + cH) * rel_s.val
+            elif rel_s.kind == "poly" and rel_s.poly is not None:
+                ap = rel_s.poly
+                if ap.max_binom_deg() == 1 and ap.c_H == 0 and ap.c_B == 0 and cert.degree <= 1 and cB == 0:
+                    a_lin = ap.binom[1] if len(ap.binom) > 1 else 1
+                    b_lin = ap.binom[0] if len(ap.binom) > 0 else 0
+                    b_list[0] += (c1 + cH) * max(0, b_lin)
+                    b_list[1] = c1 * max(1, a_lin)
+                    cH = cH * max(1, a_lin)
+                else:
+                    if self.invalid_poly_span is None:
+                        self.invalid_poly_span = call.span
+                        self.invalid_poly_expr = _format_expr_short(arg_e)
+                        self.invalid_poly_kind = "callee_arg"
+            else:
+                # Unknown/nonlinear argument (e.g., `callee(n * n)`) cannot be bounded by `k := n`!
+                if self._eval_struct_size(arg_e) is None:
+                    if self.invalid_poly_span is None:
+                        self.invalid_poly_span = call.span
+                        self.invalid_poly_expr = _format_expr_short(arg_e)
+                        self.invalid_poly_kind = "callee_arg"
         return _SymPoly(tuple(b_list), cH, cB)
 
     def _ctor_alloc_trace(self, ty: Type, span: SourceSpan) -> _SymTrace:

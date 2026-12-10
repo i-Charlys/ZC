@@ -747,9 +747,12 @@ static void test_part_d_change_lens_treeverse(void) {
                     zc_trop_sat_i32((int64_t)p_ref[i].clamp.alpha + g_dw_arr[i]),
                     zc_trop_sat_i32((int64_t)p_ref[i].clamp.beta  + g_db_arr[i])
                 );
-            } else if (p_ref[i].kind == ZC_LENS_TROP_MIN) {
-                p_ref[i].br_a[0u] += g_dw_arr[i];
-                p_ref[i].br_b[0u] += g_db_arr[i];
+            } else if (p_ref[i].kind == ZC_LENS_TROP_MIN && p_ref[i].branch_count > 0u) {
+                uint32_t active = (p_inc[i].winner_id < p_ref[i].branch_count)
+                    ? p_inc[i].winner_id
+                    : 0u;
+                p_ref[i].br_a[active] += g_dw_arr[i];
+                p_ref[i].br_b[active] += g_db_arr[i];
             }
         }
 

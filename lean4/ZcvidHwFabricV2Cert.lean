@@ -110,7 +110,9 @@ def maxBpfStack : Int := 512
 
 /-- Theorem 5: Every verified stack access `[off, off + sz)` satisfying
     `-512 ≤ off` and `off + sz ≤ 0` with `sz > 0` lies strictly inside the
-    512-byte eBPF stack frame and uses stack depth `≤ 512`. -/
+    512-byte eBPF stack frame and uses stack depth `≤ 512`.
+    Scope note: Abstract mathematical interval model over unbounded `Int`; does not model
+    eBPF ISA instruction semantics, verifier register tracking, or C11 pointer provenance. -/
 theorem ebpf_stack_access_within_512 (off sz : Int)
     (_h_sz : sz > 0) (h_lo : -maxBpfStack ≤ off) (h_hi : off + sz ≤ 0) :
     (-off) ≤ maxBpfStack ∧ (-off) ≥ sz ∧ (off + sz) ≤ 0 := by
@@ -382,7 +384,9 @@ theorem signed_plantard_congruent
    7. Byzantine Spectral Stability (2b < mu_2 & 4b < mu_2 on Graphs & K_n)
    ========================================================================= -/
 
-/-- Algebraic connectivity of the complete graph `K_n` (for `n ≥ 2`) is `mu_2(K_n) = n`. -/
+/-- Algebraic connectivity of the complete graph `K_n` (for `n ≥ 2`) is `mu_2(K_n) = n`.
+    Scope note: Abstract mathematical model taking the textbook Laplacian eigenvalue
+    `mu_2(K_n) = n` by definition; does not construct graph Laplacians or prove spectra in Lean. -/
 def mu2Complete (n : Nat) : Nat := n
 
 /-- Theorem 11: On the complete graph `K_n` (`n ≥ 2`), the necessary Byzantine

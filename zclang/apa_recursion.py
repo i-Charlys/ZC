@@ -51,6 +51,7 @@ from zclang.ast import (
     IfExpr,
     LetStmt,
     LitExpr,
+    RawBlockExpr,
     ReturnStmt,
     Stmt,
     TernaryExpr,
@@ -818,6 +819,11 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
     if need_mul_mod:
         lines.extend(
             [
+                "ZC_MAYBE_UNUSED static inline uint64_t zc_apa_add_mod_u64(uint64_t zc_apa_a, uint64_t zc_apa_b, uint64_t zc_apa_mod) {",
+                "    zc_apa_a %= zc_apa_mod;",
+                "    zc_apa_b %= zc_apa_mod;",
+                "    return (zc_apa_a >= zc_apa_mod - zc_apa_b) ? (zc_apa_a - (zc_apa_mod - zc_apa_b)) : (zc_apa_a + zc_apa_b);",
+                "}",
                 "ZC_MAYBE_UNUSED static inline uint64_t zc_apa_mul_mod_u64(uint64_t zc_apa_a, uint64_t zc_apa_b, uint64_t zc_apa_mod) {",
                 "    zc_apa_a %= zc_apa_mod;",
                 "    zc_apa_b %= zc_apa_mod;",
@@ -857,12 +863,37 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
     if "cheb_fp" in required or "riccati_fp" in required:
         lines.extend(
             [
+                "ZC_MAYBE_UNUSED static inline int zc_apa_is_prime_u64(uint64_t zc_apa_n) {",
+                "    if (zc_apa_n < UINT64_C(2)) { return 0; }",
+                "    static const uint64_t zc_apa_small[12] = { 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 };",
+                "    for (int zc_apa_i = 0; zc_apa_i < 12; ++zc_apa_i) {",
+                "        if (zc_apa_n == zc_apa_small[zc_apa_i]) { return 1; }",
+                "        if ((zc_apa_n % zc_apa_small[zc_apa_i]) == UINT64_C(0)) { return 0; }",
+                "    }",
+                "    uint64_t zc_apa_d = zc_apa_n - UINT64_C(1);",
+                "    unsigned zc_apa_s = 0u;",
+                "    while ((zc_apa_d & UINT64_C(1)) == UINT64_C(0)) { zc_apa_d >>= 1; zc_apa_s++; }",
+                "    static const uint64_t zc_apa_bases[7] = { 2u, 325u, 9375u, 28178u, 450775u, 9780504u, 1795265022u };",
+                "    for (int zc_apa_i = 0; zc_apa_i < 7; ++zc_apa_i) {",
+                "        uint64_t zc_apa_a = zc_apa_bases[zc_apa_i] % zc_apa_n;",
+                "        if (zc_apa_a == UINT64_C(0)) { continue; }",
+                "        uint64_t zc_apa_x = zc_apa_pow_mod_u64(zc_apa_a, zc_apa_d, zc_apa_n);",
+                "        if (zc_apa_x == UINT64_C(1) || zc_apa_x == zc_apa_n - UINT64_C(1)) { continue; }",
+                "        int zc_apa_comp = 1;",
+                "        for (unsigned zc_apa_r = 1u; zc_apa_r < zc_apa_s; ++zc_apa_r) {",
+                "            zc_apa_x = zc_apa_mul_mod_u64(zc_apa_x, zc_apa_x, zc_apa_n);",
+                "            if (zc_apa_x == zc_apa_n - UINT64_C(1)) { zc_apa_comp = 0; break; }",
+                "        }",
+                "        if (zc_apa_comp) { return 0; }",
+                "    }",
+                "    return 1;",
+                "}",
                 "ZC_MAYBE_UNUSED static inline void zc_apa_mat2_mul_mod(",
                 "    const uint64_t zc_apa_a[4], const uint64_t zc_apa_b[4], uint64_t zc_apa_out[4], uint64_t zc_apa_mod) {",
-                "    uint64_t zc_apa_t0 = (zc_apa_mul_mod_u64(zc_apa_a[0], zc_apa_b[0], zc_apa_mod) + zc_apa_mul_mod_u64(zc_apa_a[1], zc_apa_b[2], zc_apa_mod)) % zc_apa_mod;",
-                "    uint64_t zc_apa_t1 = (zc_apa_mul_mod_u64(zc_apa_a[0], zc_apa_b[1], zc_apa_mod) + zc_apa_mul_mod_u64(zc_apa_a[1], zc_apa_b[3], zc_apa_mod)) % zc_apa_mod;",
-                "    uint64_t zc_apa_t2 = (zc_apa_mul_mod_u64(zc_apa_a[2], zc_apa_b[0], zc_apa_mod) + zc_apa_mul_mod_u64(zc_apa_a[3], zc_apa_b[2], zc_apa_mod)) % zc_apa_mod;",
-                "    uint64_t zc_apa_t3 = (zc_apa_mul_mod_u64(zc_apa_a[2], zc_apa_b[1], zc_apa_mod) + zc_apa_mul_mod_u64(zc_apa_a[3], zc_apa_b[3], zc_apa_mod)) % zc_apa_mod;",
+                "    uint64_t zc_apa_t0 = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_a[0], zc_apa_b[0], zc_apa_mod), zc_apa_mul_mod_u64(zc_apa_a[1], zc_apa_b[2], zc_apa_mod), zc_apa_mod);",
+                "    uint64_t zc_apa_t1 = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_a[0], zc_apa_b[1], zc_apa_mod), zc_apa_mul_mod_u64(zc_apa_a[1], zc_apa_b[3], zc_apa_mod), zc_apa_mod);",
+                "    uint64_t zc_apa_t2 = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_a[2], zc_apa_b[0], zc_apa_mod), zc_apa_mul_mod_u64(zc_apa_a[3], zc_apa_b[2], zc_apa_mod), zc_apa_mod);",
+                "    uint64_t zc_apa_t3 = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_a[2], zc_apa_b[1], zc_apa_mod), zc_apa_mul_mod_u64(zc_apa_a[3], zc_apa_b[3], zc_apa_mod), zc_apa_mod);",
                 "    zc_apa_out[0] = zc_apa_t0; zc_apa_out[1] = zc_apa_t1; zc_apa_out[2] = zc_apa_t2; zc_apa_out[3] = zc_apa_t3;",
                 "}",
                 "ZC_MAYBE_UNUSED static inline void zc_apa_mat2_pow_mod(",
@@ -888,7 +919,16 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
             [
                 "ZC_MAYBE_UNUSED static inline uint64_t zc_apa_cheb_fp(uint64_t zc_apa_x0, uint64_t zc_apa_n, uint64_t zc_apa_p) {",
                 "    if (zc_apa_n == UINT64_C(0)) { return zc_apa_x0; }",
-                "    if (zc_apa_p <= UINT64_C(2)) { return zc_apa_x0 % zc_apa_p; }",
+                "    if (zc_apa_p == UINT64_C(0)) { return UINT64_C(0); }",
+                "    if (zc_apa_p <= UINT64_C(2) || !zc_apa_is_prime_u64(zc_apa_p)) {",
+                "        uint64_t zc_apa_cur = zc_apa_x0;",
+                "        uint64_t zc_apa_two = UINT64_C(2) % zc_apa_p;",
+                "        for (uint64_t zc_apa_i = UINT64_C(0); zc_apa_i < zc_apa_n; ++zc_apa_i) {",
+                "            uint64_t zc_apa_sq = zc_apa_mul_mod_u64(zc_apa_cur, zc_apa_cur, zc_apa_p);",
+                "            zc_apa_cur = (zc_apa_sq >= zc_apa_two) ? (zc_apa_sq - zc_apa_two) : (zc_apa_p - (zc_apa_two - zc_apa_sq));",
+                "        }",
+                "        return zc_apa_cur;",
+                "    }",
                 "    uint64_t zc_apa_x = zc_apa_x0 % zc_apa_p;",
                 "    if (zc_apa_x == UINT64_C(2) || zc_apa_x == zc_apa_p - UINT64_C(2)) { return UINT64_C(2) % zc_apa_p; }",
                 "    uint64_t zc_apa_x2 = zc_apa_mul_mod_u64(zc_apa_x, zc_apa_x, zc_apa_p);",
@@ -901,8 +941,7 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
                 "    uint64_t zc_apa_m[4] = { zc_apa_x, zc_apa_p - UINT64_C(1), UINT64_C(1), UINT64_C(0) };",
                 "    uint64_t zc_apa_me[4];",
                 "    zc_apa_mat2_pow_mod(zc_apa_m, zc_apa_e, zc_apa_me, zc_apa_p);",
-                "    uint64_t zc_apa_tr = zc_apa_me[0] + zc_apa_me[3];",
-                "    return (zc_apa_tr >= zc_apa_p) ? (zc_apa_tr - zc_apa_p) : zc_apa_tr;",
+                "    return zc_apa_add_mod_u64(zc_apa_me[0], zc_apa_me[3], zc_apa_p);",
                 "}",
             ]
         )
@@ -975,14 +1014,23 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
             [
                 "ZC_MAYBE_UNUSED static inline uint64_t zc_apa_riccati_fp(",
                 "    uint64_t zc_apa_x0, uint64_t zc_apa_a, uint64_t zc_apa_b, uint64_t zc_apa_c, uint64_t zc_apa_d, uint64_t zc_apa_n, uint64_t zc_apa_p) {",
+                "    if (zc_apa_n == UINT64_C(0)) { return zc_apa_x0; }",
                 "    if (zc_apa_p <= UINT64_C(1)) { return UINT64_C(0); }",
+                "    if (!zc_apa_is_prime_u64(zc_apa_p)) {",
+                "        uint64_t zc_apa_cur = zc_apa_x0;",
+                "        for (uint64_t zc_apa_i = UINT64_C(0); zc_apa_i < zc_apa_n; ++zc_apa_i) {",
+                "            uint64_t zc_apa_num = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_a, zc_apa_cur, zc_apa_p), zc_apa_b, zc_apa_p);",
+                "            uint64_t zc_apa_den = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_c, zc_apa_cur, zc_apa_p), zc_apa_d, zc_apa_p);",
+                "            zc_apa_cur = zc_apa_mul_mod_u64(zc_apa_num, zc_apa_pow_mod_u64(zc_apa_den, zc_apa_p - UINT64_C(2), zc_apa_p), zc_apa_p);",
+                "        }",
+                "        return zc_apa_cur;",
+                "    }",
                 "    uint64_t zc_apa_x = zc_apa_x0 % zc_apa_p;",
-                "    if (zc_apa_n == UINT64_C(0)) { return zc_apa_x; }",
                 "    uint64_t zc_apa_m[4] = { zc_apa_a % zc_apa_p, zc_apa_b % zc_apa_p, zc_apa_c % zc_apa_p, zc_apa_d % zc_apa_p };",
                 "    uint64_t zc_apa_mn[4];",
                 "    zc_apa_mat2_pow_mod(zc_apa_m, zc_apa_n, zc_apa_mn, zc_apa_p);",
-                "    uint64_t zc_apa_pn = (zc_apa_mul_mod_u64(zc_apa_mn[0], zc_apa_x, zc_apa_p) + zc_apa_mn[1]) % zc_apa_p;",
-                "    uint64_t zc_apa_qn = (zc_apa_mul_mod_u64(zc_apa_mn[2], zc_apa_x, zc_apa_p) + zc_apa_mn[3]) % zc_apa_p;",
+                "    uint64_t zc_apa_pn = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_mn[0], zc_apa_x, zc_apa_p), zc_apa_mn[1], zc_apa_p);",
+                "    uint64_t zc_apa_qn = zc_apa_add_mod_u64(zc_apa_mul_mod_u64(zc_apa_mn[2], zc_apa_x, zc_apa_p), zc_apa_mn[3], zc_apa_p);",
                 "    if (zc_apa_qn == UINT64_C(0)) { return UINT64_C(0); }",
                 "    uint64_t zc_apa_inv_q = zc_apa_pow_mod_u64(zc_apa_qn, zc_apa_p - UINT64_C(2), zc_apa_p);",
                 "    return zc_apa_mul_mod_u64(zc_apa_pn, zc_apa_inv_q, zc_apa_p);",
@@ -1131,6 +1179,18 @@ def _format_c_i64(v: int) -> str:
 
 
 def _format_c_f64(q: Fraction) -> str:
+    if abs(q.numerator) > (1 << 62) or q.denominator > (1 << 62):
+        # Pure integer exact-rounded decimal formatting (zero Python float!)
+        neg = "-" if q.numerator < 0 else ""
+        an = abs(q.numerator)
+        ip = an // q.denominator
+        rem = an % q.denominator
+        scale = 10 ** 18
+        frac18 = (rem * scale + (q.denominator // 2)) // q.denominator
+        if frac18 >= scale:
+            ip += 1
+            frac18 -= scale
+        return f"({neg}{ip}.{frac18:018d})"
     if q.denominator == 1:
         return f"((double)INT64_C({q.numerator}))"
     return f"((double)INT64_C({q.numerator}) / (double)INT64_C({q.denominator}))"
@@ -1372,6 +1432,19 @@ def _inline_local_lets(stmts: Sequence[Stmt], tail_expr: Optional[Expr]) -> Opti
                 break
             return None
         if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind) and st.init is not None:
+            # Never silently discard an unused `let` that contains calls / raw side effects
+            def _has_side_effect_call(ex: Expr) -> bool:
+                if isinstance(ex, (CallExpr, RawBlockExpr)):
+                    return True
+                if isinstance(ex, BinExpr):
+                    return _has_side_effect_call(ex.left) or _has_side_effect_call(ex.right)
+                if isinstance(ex, UnaryExpr):
+                    return _has_side_effect_call(ex.operand)
+                if isinstance(ex, CastExpr):
+                    return _has_side_effect_call(ex.expr)
+                return False
+            if _has_side_effect_call(st.init):
+                return None
             env[st.bind.name] = _subst_expr(st.init)
             i += 1
             continue
@@ -1658,7 +1731,7 @@ def _emit_mat_pow_u64_c_body(
     lines.append(f"                for (int zc_apa_k = 0; zc_apa_k < {d}; ++zc_apa_k) {{")
     if modulus is not None:
         lines.append(
-            f"                    zc_apa_s = (zc_apa_s + zc_apa_mul_mod_u64(zc_apa_res[zc_apa_i][zc_apa_k], zc_apa_base[zc_apa_k][zc_apa_j], UINT64_C({modulus}))) % UINT64_C({modulus});"
+            f"                    zc_apa_s = zc_apa_add_mod_u64(zc_apa_s, zc_apa_mul_mod_u64(zc_apa_res[zc_apa_i][zc_apa_k], zc_apa_base[zc_apa_k][zc_apa_j], UINT64_C({modulus})), UINT64_C({modulus}));"
         )
     else:
         lines.append("                    zc_apa_s += zc_apa_res[zc_apa_i][zc_apa_k] * zc_apa_base[zc_apa_k][zc_apa_j];")
@@ -1680,7 +1753,7 @@ def _emit_mat_pow_u64_c_body(
     lines.append(f"                for (int zc_apa_k = 0; zc_apa_k < {d}; ++zc_apa_k) {{")
     if modulus is not None:
         lines.append(
-            f"                    zc_apa_s = (zc_apa_s + zc_apa_mul_mod_u64(zc_apa_base[zc_apa_i][zc_apa_k], zc_apa_base[zc_apa_k][zc_apa_j], UINT64_C({modulus}))) % UINT64_C({modulus});"
+            f"                    zc_apa_s = zc_apa_add_mod_u64(zc_apa_s, zc_apa_mul_mod_u64(zc_apa_base[zc_apa_i][zc_apa_k], zc_apa_base[zc_apa_k][zc_apa_j], UINT64_C({modulus})), UINT64_C({modulus}));"
         )
     else:
         lines.append("                    zc_apa_s += zc_apa_base[zc_apa_i][zc_apa_k] * zc_apa_base[zc_apa_k][zc_apa_j];")
@@ -1700,7 +1773,7 @@ def _emit_mat_pow_u64_c_body(
     lines.append(f"for (int zc_apa_j = 0; zc_apa_j < {d}; ++zc_apa_j) {{")
     if modulus is not None:
         lines.append(
-            f"    zc_apa_out = (zc_apa_out + zc_apa_mul_mod_u64(zc_apa_res[{out_row}][zc_apa_j], zc_apa_v0[zc_apa_j], UINT64_C({modulus}))) % UINT64_C({modulus});"
+            f"    zc_apa_out = zc_apa_add_mod_u64(zc_apa_out, zc_apa_mul_mod_u64(zc_apa_res[{out_row}][zc_apa_j], zc_apa_v0[zc_apa_j], UINT64_C({modulus})), UINT64_C({modulus}));"
         )
     else:
         lines.append(f"    zc_apa_out += zc_apa_res[{out_row}][zc_apa_j] * zc_apa_v0[zc_apa_j];")
@@ -2134,6 +2207,10 @@ def _analyze_scalar_1arg_recursion(
                     break
                 guard_lines.append(gl)
             if ok_base:
+                # For signed `i64` recursion, require a `<` / `<=` guard covering negative `n`
+                if not n_unsigned and not any(op in ("<", "<=") for (op, _), _ in guards):
+                    ok_base = False
+            if ok_base:
                 steps_expr = (
                     f"{n_c} - UINT64_C({base_hi})"
                     if n_unsigned
@@ -2208,6 +2285,18 @@ def _analyze_scalar_1arg_recursion(
                     ok_base = False
                     break
                 guard_lines.append(gl)
+            if ok_base:
+                # For signed `i64` recursion, require a `<` / `<=` guard covering negative `n`
+                if not n_unsigned and not any(op in ("<", "<=") for (op, _), _ in guards):
+                    ok_base = False
+                # For signed `i64` `%`, C truncates toward 0 while APA reduces in `[0, mod-1]`; require non-negative matrix & base
+                if (
+                    ok_base
+                    and modulus is not None
+                    and not is_unsigned_int_type(ret_ty)
+                    and (any(v < 0 for v in v0_vals_lin) or any(c < 0 for row in mat_l for c in row))
+                ):
+                    ok_base = False
             if ok_base:
                 # Check if unipotent (and no runtime modulus)
                 if modulus is None:
@@ -2445,9 +2534,11 @@ def _analyze_multiarg_tail_recursion(
                         return False
             return True
 
+        rec_sentinel = "__zc_apa_rec__"
+
         def _replace_self_call(e: Expr) -> Tuple[Expr, bool]:
             if _is_same_n_minus_1_call(e):
-                return (IdentExpr(name=x_var, span=e.span), True)
+                return (IdentExpr(name=rec_sentinel, span=e.span), True)
             if isinstance(e, BinExpr):
                 nl, fl = _replace_self_call(e.left)
                 nr, fr = _replace_self_call(e.right)
@@ -2455,17 +2546,17 @@ def _analyze_multiarg_tail_recursion(
             return (e, False)
 
         replaced, found_nontail = _replace_self_call(rec_expr)
-        if found_nontail and base_n == 0:
+        if found_nontail and base_n == 0 and (n_unsigned or base_cond[0] in ("<", "<=")):
             p_var = [pn for i, pn in enumerate(p_names) if i not in (n_idx, x_idx)]
             if len(p_var) == 0 and _is_i64_or_u64(param_types[x_idx]) and _is_i64_or_u64(ret_ty):
-                if _match_cheb_2adic_step(replaced, x_var):
+                if _match_cheb_2adic_step(replaced, rec_sentinel):
                     return _build_cheb_2adic_plan(fdef.name, x_c, n_c, n_unsigned, ret_ty)
-                fp_m = _match_cheb_fp_step(replaced, x_var, None)
+                fp_m = _match_cheb_fp_step(replaced, rec_sentinel, None)
                 if fp_m is not None and fp_m[0] is not None:
                     return _build_cheb_fp_plan(fdef.name, x_c, n_c, n_unsigned, f"UINT64_C({fp_m[0]})", fp_m[0], ret_ty)
             if len(p_var) == 1 and _is_i64_or_u64(param_types[x_idx]) and _is_i64_or_u64(ret_ty):
                 p_nm = p_var[0]
-                fp_m = _match_cheb_fp_step(replaced, x_var, p_nm)
+                fp_m = _match_cheb_fp_step(replaced, rec_sentinel, p_nm)
                 if fp_m is not None and fp_m[1]:
                     return _build_cheb_fp_plan(fdef.name, x_c, n_c, n_unsigned, f"(uint64_t){c_map[p_nm]}", None, ret_ty)
 
@@ -2484,7 +2575,7 @@ def _analyze_multiarg_tail_recursion(
     out_idx = p_names.index(out_var)
 
     # Check 1b-i: 2-adic Chebyshev tail `cheb(x, n) -> cheb(x*x - 2, n - 1)`
-    if n_params == 2 and base_n == 0 and _is_i64_or_u64(param_types[out_idx]) and _is_i64_or_u64(ret_ty):
+    if n_params == 2 and base_n == 0 and (n_unsigned or base_cond[0] in ("<", "<=")) and _is_i64_or_u64(param_types[out_idx]) and _is_i64_or_u64(ret_ty):
         if _match_cheb_2adic_step(rec_expr.args[out_idx], out_var):
             return _build_cheb_2adic_plan(fdef.name, param_c_names[out_idx], n_c, n_unsigned, ret_ty)
         fp_m = _match_cheb_fp_step(rec_expr.args[out_idx], out_var, None)
@@ -2494,7 +2585,7 @@ def _analyze_multiarg_tail_recursion(
             )
 
     # Check 1b-ii: F_p Chebyshev tail `cheb_fp(x, n, p) -> cheb_fp((x*x + p - 2) % p, n - 1, p)`
-    if n_params == 3 and base_n == 0 and _is_i64_or_u64(param_types[out_idx]) and _is_i64_or_u64(ret_ty):
+    if n_params == 3 and base_n == 0 and (n_unsigned or base_cond[0] in ("<", "<=")) and _is_i64_or_u64(param_types[out_idx]) and _is_i64_or_u64(ret_ty):
         other_idxs = [i for i in range(n_params) if i not in (n_idx, out_idx)]
         p_idx = other_idxs[0]
         p_nm = p_names[p_idx]
@@ -2841,42 +2932,62 @@ def _build_twosided_plan(
 
 
 def _is_mod_pow_helper(fdef: Optional[FnDef]) -> bool:
-    """Verify a helper `fn(base, exp, p)` implements modular exponentiation (for `F_p` inverse)."""
+    """Verify a helper `fn(base, exp, p)` implements binary modular exponentiation (for `F_p` inverse)."""
     if fdef is None or len(fdef.params) != 3:
         return False
-    # Look for a `while` loop shifting exponent right by 1 (`>> 1` or `/ 2`) and `% p`
     p_name = fdef.params[2].name
     has_while = False
     has_mod_p = False
+    has_exp_halve = False
+    has_odd_test = False
+    has_mul_mod = False
 
     def _scan(node: object) -> None:
-        nonlocal has_while, has_mod_p
+        nonlocal has_while, has_mod_p, has_exp_halve, has_odd_test, has_mul_mod
         if isinstance(node, WhileStmt):
             has_while = True
+            _scan(node.cond)
             _scan(node.body)
         elif isinstance(node, Block):
             for st in node.stmts:
                 _scan(st)
             if node.tail_expr is not None:
                 _scan(node.tail_expr)
-        elif isinstance(node, (LetStmt, AssignStmt)):
-            val = node.init if isinstance(node, LetStmt) else node.value
-            if val is not None:
-                _scan(val)
+        elif isinstance(node, LetStmt):
+            if node.init is not None:
+                _scan(node.init)
+        elif isinstance(node, AssignStmt):
+            if node.op in (">>", ">>=") and _const_int(node.value) == 1:
+                has_exp_halve = True
+            elif node.op in ("/", "/=") and _const_int(node.value) == 2:
+                has_exp_halve = True
+            if node.value is not None:
+                _scan(node.value)
         elif isinstance(node, IfExpr):
+            _scan(node.cond)
             _scan(node.then_block)
             if node.else_branch is not None:
                 _scan(node.else_branch)
         elif isinstance(node, ExprStmt):
             _scan(node.expr)
+        elif isinstance(node, ReturnStmt) and node.value is not None:
+            _scan(node.value)
         elif isinstance(node, BinExpr):
             if node.op == "%" and isinstance(node.right, IdentExpr) and node.right.name == p_name:
                 has_mod_p = True
+                if isinstance(node.left, BinExpr) and node.left.op == "*":
+                    has_mul_mod = True
+            if node.op == ">>" and _const_int(node.right) == 1:
+                has_exp_halve = True
+            if node.op == "/" and _const_int(node.right) == 2:
+                has_exp_halve = True
+            if (node.op == "&" and _const_int(node.right) == 1) or (node.op == "%" and _const_int(node.right) == 2):
+                has_odd_test = True
             _scan(node.left)
             _scan(node.right)
 
     _scan(fdef.body)
-    return has_while and has_mod_p
+    return has_while and has_mod_p and has_exp_halve and has_odd_test and has_mul_mod
 
 
 def _is_odd_inv_helper(fdef: Optional[FnDef]) -> bool:
@@ -3064,6 +3175,9 @@ def _analyze_iterative_loop_fn(
 
     for st in loop_body_stmts:
         if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind) and st.init is not None:
+            # Reject shadowing an outer state variable or loop variable inside the loop body
+            if st.bind.name in init_exprs or st.bind.name == loop_var:
+                return None
             sym_env[st.bind.name] = _subst_ast_expr(st.init, sym_env)
         elif isinstance(st, AssignStmt):
             des = _desugar_assign_rhs(st)
@@ -3161,9 +3275,14 @@ def _analyze_iterative_loop_fn(
                                 or (p_const is not None and _const_int(exp_arg) == p_const - 2)
                             )
                             if mod_ok and exp_ok:
-                                # Strip outer `% p` from num_cand and den_arg if present
-                                n_inner = num_cand.left if (isinstance(num_cand, BinExpr) and num_cand.op == "%") else num_cand
-                                d_inner = den_arg.left if (isinstance(den_arg, BinExpr) and den_arg.op == "%") else den_arg
+                                # Strip outer `% p` ONLY when modulus actually equals `p_expr`!
+                                def _matches_p(rhs_e: Expr) -> bool:
+                                    return (
+                                        (p_param is not None and isinstance(rhs_e, IdentExpr) and rhs_e.name == p_param)
+                                        or (p_const is not None and _const_int(rhs_e) == p_const)
+                                    )
+                                n_inner = num_cand.left if (isinstance(num_cand, BinExpr) and num_cand.op == "%" and _matches_p(num_cand.right)) else num_cand
+                                d_inner = den_arg.left if (isinstance(den_arg, BinExpr) and den_arg.op == "%" and _matches_p(den_arg.right)) else den_arg
                                 num_p = _parse_univariate_poly(n_inner, x_var, max_deg=1)
                                 den_p = _parse_univariate_poly(d_inner, x_var, max_deg=1)
                                 x0_c = _init_to_c(x_init)
@@ -3214,6 +3333,10 @@ def _analyze_iterative_loop_fn(
                             a_i = num_p[1] if len(num_p) > 1 else 0
                             d_i = den_p[0]
                             c_i = den_p[1] if len(den_p) > 1 else 0
+                            # Soundness: require provably always-odd denominator `c*x + d` (`c` even, `d` odd)
+                            # so intermediate steps NEVER hit a non-invertible even denominator in Z/2^64Z!
+                            if (c_i & 1) != 0 or (d_i & 1) == 0:
+                                continue
                             ret_unsigned = is_unsigned_int_type(ret_ty)
                             lines = [
                                 "/* [ZC APA] Class 1d riccati_pgl2_log (2-adic Z/2^64Z): odd-denominator guard -> O(log n) */",
@@ -3353,9 +3476,10 @@ def _analyze_iterative_loop_fn(
     ret_init_cast = ret_init_c if is_unsigned_int_type(ret_ty) else f"(int64_t)({ret_init_c})"
     if n_unsigned:
         if loop_inclusive:
-            guard_lines = (
-                [f"if ({n_c} < UINT64_C({loop_lo})) {{ return {ret_init_cast}; }}"] if loop_lo > 0 else []
-            )
+            # Guard against `(UINT64_MAX - 0) + 1 == 0` wraparound
+            if loop_lo == 0:
+                return None
+            guard_lines = [f"if ({n_c} < UINT64_C({loop_lo})) {{ return {ret_init_cast}; }}"]
             steps_expr = f"({n_c} - UINT64_C({loop_lo})) + UINT64_C(1)"
         else:
             guard_lines = [

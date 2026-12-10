@@ -451,7 +451,9 @@ def sparseWalkInlinePrefetch {Node : Type} (mix : UInt64 → Node → UInt64)
 
 /-- Theorem 20: Ghost-Core SLC-Guard Inline Prefetch Semantic Equivalence.
     Issuing read-only hardware prefetch hints `dist` steps ahead produces the
-    100% bit-exact same state fold as `zc_sc_serial_sparse_walk`. -/
+    100% bit-exact same state fold as `zc_sc_serial_sparse_walk`.
+    Scope note: Abstract functional model where the prefetch hint is a pure unused binding;
+    does not model C11 memory/cache hardware semantics or microarchitectural side effects. -/
 theorem ghost_inline_prefetch_eq_serial {Node : Type} (mix : UInt64 → Node → UInt64)
     (fetch : Nat → Node) (dist : Nat) :
     ∀ (idxs : List Nat) (init : UInt64),

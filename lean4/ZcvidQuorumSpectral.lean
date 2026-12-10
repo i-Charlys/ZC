@@ -537,4 +537,7 @@ theorem c49a_block62_collatz_wielandt_cert :
 #print axioms collatz_wielandt_lower_bound_iter
 #print axioms c49a_block62_collatz_wielandt_cert
 
+#print axioms matVec_mono
+#print axioms matVec_scale_left
+
 end ZcvidQuorumSpectral

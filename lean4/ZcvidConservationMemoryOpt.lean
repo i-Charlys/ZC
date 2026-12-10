@@ -1491,4 +1491,19 @@ theorem max_weight_matching_strictly_minimizes_ram {α : Type} (B : α → Nat) 
 #print axioms max_weight_matching_minimizes_ram
 #print axioms max_weight_matching_strictly_minimizes_ram
 
+#print axioms finSum_zero
+#print axioms finSum_const
+#print axioms finSum_ge_single
+#print axioms finSum_ge_pair
+#print axioms finSum_le_finSum
+#print axioms finSum_add
+#print axioms finSum_mul_right
+#print axioms probeSingle_self
+#print axioms finSum_probeSingle
+#print axioms probePair_fst
+#print axioms probePair_snd
+#print axioms finSum_probePair
+#print axioms ceil_half_pred_le_exactSingleOpt
+#print axioms exactSingleOpt_superadditive
+
 end ZcvidConservationMemoryOpt

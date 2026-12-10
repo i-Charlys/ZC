@@ -965,4 +965,6 @@ theorem token_bucket_q16_envelope (burstCap rMax tok0 : Nat)
 #print axioms c11_q16_refill_exact
 #print axioms token_bucket_q16_envelope
 
+#print axioms lyapV_nonneg
+
 end ZcrudpPacerHull

@@ -473,4 +473,11 @@ theorem chunk_partition_unique_owner (n p i : Nat) (hp : 0 < p) (hi : i < n) :
 #print axioms chunk_partition_disjoint
 #print axioms chunk_partition_unique_owner
 
+#print axioms optLift_assoc
+#print axioms optLift_lid
+#print axioms optLift_rid
+#print axioms int_min_assoc
+#print axioms int_max_assoc
+#print axioms chunkLo_mono
+
 end ZcvidParForCert

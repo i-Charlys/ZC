@@ -1,4 +1,4 @@
-"""Pass 2: QTT {0, 1, ω} multiplicity, region inference (wfIn d), and structured concurrency (`SPEC.md` §4.2)."""
+"""Pass 2: QTT {0, 1, ω} multiplicity, region inference (wfIn d), and structured concurrency (`docs/ZC_SYNTAX.md`)."""
 
 from __future__ import annotations
 
@@ -3415,6 +3415,8 @@ class _QttRegionAnalyzer:
             max_borrow_reg = 0
             max_borrow_scope = 0
             has_borrow_arg = False
+            all_borrowed_ids: Set[int] = set()
+            by_ref_slice_targets: List[Tuple[_BindingState, SourceSpan]] = []
             for arg, param in zip(expr.args, finfo.params):
                 if param.explicit_mult == Mult.ZERO:
                     if isinstance(arg, IdentExpr):
@@ -3445,34 +3447,55 @@ class _QttRegionAnalyzer:
                             self._mark_use(rst)
                             self._record_outer_access(rst, is_mut=True, is_consume=False)
                             self._check_parallel_mut(rst, arg.span)
+                            if contains_slice_type(param.ty, self.tc.structs, self.tc.enums) or contains_slice_type(
+                                rst.ty, self.tc.structs, self.tc.enums
+                            ):
+                                by_ref_slice_targets.append((rst, arg.span))
+                            if isinstance(param.ty, (FixedArrayTy, VarArrayTy)) or isinstance(
+                                rst.ty, (FixedArrayTy, VarArrayTy)
+                            ):
+                                all_borrowed_ids.add(rst.var_id)
+                                if not has_borrow_arg or rst.reg > max_borrow_reg:
+                                    max_borrow_reg = rst.reg
+                                if not has_borrow_arg or rst.scope_depth > max_borrow_scope:
+                                    max_borrow_scope = rst.scope_depth
+                                has_borrow_arg = True
+                            elif rst.borrowed_var_ids:
+                                all_borrowed_ids.update(rst.borrowed_var_ids)
                     continue
                 if isinstance(param.ty, SliceTy):
                     r = self._analyze_expr(arg, cur_reg=cur_reg, consume=False)
                     self._check_slice_borrow_source(
                         arg, r, is_mut=param.ty.is_mut, span=arg.span
                     )
-                    arg_bscope = r.borrow_scope_depth
+                    arg_bscope = max(r.borrow_scope_depth, r.captures_inner_scope)
                     if r.source_var_id is None and not isinstance(self.tc.type_of(arg), SliceTy):
-                        arg_bscope = len(self._scopes) - 1
-                    if not has_borrow_arg or r.reg > max_borrow_reg:
-                        max_borrow_reg = r.reg
+                        arg_bscope = max(arg_bscope, len(self._scopes) - 1)
+                    arg_breg = max(r.reg, r.captures_inner_reg)
+                    if not has_borrow_arg or arg_breg > max_borrow_reg:
+                        max_borrow_reg = arg_breg
                     if not has_borrow_arg or arg_bscope > max_borrow_scope:
                         max_borrow_scope = arg_bscope
                     has_borrow_arg = True
+                    all_borrowed_ids.update(self._collect_slice_borrowed_var_ids(arg, r))
                     continue
                 is_shared_param = param.explicit_mult == Mult.MANY or (
                     isinstance(param.ty, FnTy) and param.explicit_mult != Mult.ONE
                 )
                 r = self._analyze_expr(arg, cur_reg=cur_reg, consume=not is_shared_param)
-                if isinstance(param.ty, (FixedArrayTy, VarArrayTy)):
-                    arg_bscope = r.borrow_scope_depth
-                    if r.source_var_id is None:
-                        arg_bscope = len(self._scopes) - 1
-                    if not has_borrow_arg or r.reg > max_borrow_reg:
-                        max_borrow_reg = r.reg
+                if isinstance(param.ty, (FixedArrayTy, VarArrayTy)) or contains_slice_type(
+                    param.ty, self.tc.structs, self.tc.enums
+                ):
+                    arg_bscope = max(r.borrow_scope_depth, r.captures_inner_scope)
+                    if r.source_var_id is None and isinstance(param.ty, (FixedArrayTy, VarArrayTy)):
+                        arg_bscope = max(arg_bscope, len(self._scopes) - 1)
+                    arg_breg = max(r.reg, r.captures_inner_reg)
+                    if not has_borrow_arg or arg_breg > max_borrow_reg:
+                        max_borrow_reg = arg_breg
                     if not has_borrow_arg or arg_bscope > max_borrow_scope:
                         max_borrow_scope = arg_bscope
                     has_borrow_arg = True
+                    all_borrowed_ids.update(self._collect_slice_borrowed_var_ids(arg, r))
                 if param.is_mut and isinstance(param.ty, (FixedArrayTy, VarArrayTy)) and isinstance(arg, IdentExpr):
                     ast_st = self._lookup(arg.name)
                     if ast_st is not None:
@@ -3483,6 +3506,35 @@ class _QttRegionAnalyzer:
                         message=f"cannot pass linear (`own`) value to non-linear parameter `{param.name}` of `{finfo.name}`",
                         span=arg.span,
                     )
+            # Prevent smuggling a shorter-lived slice/borrow into an outer `by_ref` target
+            # (including between two `by_ref` slice targets, e.g. `copy_s(&s_out, &s_in)`)
+            if by_ref_slice_targets:
+                for idx_t, (rst, ref_span) in enumerate(by_ref_slice_targets):
+                    eff_scope = max_borrow_scope if has_borrow_arg else -1
+                    eff_reg = max_borrow_reg if has_borrow_arg else -1
+                    for idx_o, (other_st, _) in enumerate(by_ref_slice_targets):
+                        if idx_o == idx_t:
+                            continue
+                        other_bscope = max(other_st.borrow_scope_depth, other_st.scope_depth)
+                        if other_bscope > eff_scope:
+                            eff_scope = other_bscope
+                        if other_st.reg > eff_reg:
+                            eff_reg = other_st.reg
+                    if eff_scope > rst.scope_depth or eff_reg > rst.reg:
+                        raise ZcError.single(
+                            code="E3007",
+                            message=(
+                                f"slice or borrow escapes into outer `&` / `mut` target `{rst.name}` "
+                                f"(scope depth {rst.scope_depth}) via call to `{finfo.name}`"
+                            ),
+                            span=ref_span,
+                            hint="copy elements into an owned buffer or keep the slice within the target's lifetime",
+                            kind="slice_escape",
+                        )
+                    if eff_scope > rst.borrow_scope_depth:
+                        rst.borrow_scope_depth = eff_scope
+                    if all_borrowed_ids:
+                        rst.borrowed_var_ids.update(all_borrowed_ids)
             ret_ty = finfo.return_type
             if contains_slice_type(ret_ty, self.tc.structs, self.tc.enums):
                 ret_reg = max_borrow_reg if has_borrow_arg else cur_reg
@@ -3495,6 +3547,7 @@ class _QttRegionAnalyzer:
                     captures_inner_reg=ret_reg,
                     borrow_scope_depth=ret_bscope,
                     captures_inner_scope=ret_bscope,
+                    borrowed_var_ids=tuple(sorted(all_borrowed_ids)),
                 )
             is_lin_ret = is_strict_linear_struct_type(ret_ty, self.tc.structs, self.tc.enums)
             return _ExprResult(
@@ -3549,6 +3602,7 @@ class _QttRegionAnalyzer:
         max_arg_reg = callee_res.captures_inner_reg if callee_res.captures_inner_reg >= 0 else 0
         max_arg_bscope = callee_res.captures_inner_scope if callee_res.captures_inner_scope >= 0 else 0
         has_borrow = callee_res.captures_inner_scope >= 0
+        closure_borrowed_ids: Set[int] = set(callee_res.borrowed_var_ids)
         callee_fn_ty = self.tc.type_of(callee)
         callee_params = callee_fn_ty.params if isinstance(callee_fn_ty, FnTy) else ()
         for idx, arg in enumerate(expr.args):
@@ -3562,12 +3616,14 @@ class _QttRegionAnalyzer:
                 max_arg_reg = max(max_arg_reg, ar.reg)
                 max_arg_bscope = max(max_arg_bscope, ab)
                 has_borrow = True
+                closure_borrowed_ids.update(self._collect_slice_borrowed_var_ids(arg, ar))
             else:
                 ar = self._analyze_expr(arg, cur_reg=cur_reg, consume=True)
                 if contains_slice_type(self.tc.type_of(arg), self.tc.structs, self.tc.enums):
                     max_arg_reg = max(max_arg_reg, ar.reg)
                     max_arg_bscope = max(max_arg_bscope, max(ar.borrow_scope_depth, ar.captures_inner_scope))
                     has_borrow = True
+                    closure_borrowed_ids.update(self._collect_slice_borrowed_var_ids(arg, ar))
         ret_ty = self.tc.type_of(expr)
         if contains_slice_type(ret_ty, self.tc.structs, self.tc.enums):
             ret_reg = max_arg_reg if has_borrow else cur_reg
@@ -3580,6 +3636,7 @@ class _QttRegionAnalyzer:
                 captures_inner_reg=ret_reg,
                 borrow_scope_depth=ret_bscope,
                 captures_inner_scope=ret_bscope,
+                borrowed_var_ids=tuple(sorted(closure_borrowed_ids)),
             )
         return _ExprResult(
             reg=cur_reg,

@@ -335,4 +335,9 @@ theorem tropical_min_glb (a b x : Nat) (ha : x ≤ a) (hb : x ≤ b) :
 #print axioms iovec_coalesce_chain_le_cap
 #print axioms tropical_min_glb
 
+#print axioms hwclock_zero
+#print axioms iovec_coalesce_chain_total_bytes
+#print axioms tropical_min_le_left
+#print axioms tropical_min_le_right
+
 end ZcvidAdaptiveSpinClock

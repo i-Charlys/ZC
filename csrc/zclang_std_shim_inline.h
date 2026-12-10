@@ -110,6 +110,7 @@ static inline int zc_shim_ptr_to_slot_idx(
 }
 
 #define ZC_SLOT_READY_BIT 0x80000000u
+#define ZC_SLOT_EXCL_BIT  0x40000000u
 
 #if defined(_MSC_VER) && !defined(__clang__)
 typedef volatile LONG zc_spinlock_t;
@@ -140,21 +141,50 @@ static inline void zc_slot_state_init(zc_slot_state_t *st, uint32_t v) {
     InterlockedExchange(st, (LONG)v);
 }
 
+static inline LONG zc_msvc_load_long_rlx(const volatile LONG *st) {
+#if defined(_M_ARM64)
+    return ReadNoFence((volatile LONG *)st);
+#else
+    return *st;
+#endif
+}
+
+static inline LONG zc_msvc_load_long_acq(const volatile LONG *st) {
+#if defined(_M_ARM64)
+    return ReadAcquire((volatile LONG *)st);
+#elif defined(_M_X64) || defined(_M_AMD64) || defined(_M_IX86)
+    LONG v = *st;
+    _ReadWriteBarrier();
+    return v;
+#else
+    LONG v = *st;
+    MemoryBarrier();
+    return v;
+#endif
+}
+
 static inline bool zc_slot_state_is_ready(const zc_slot_state_t *st) {
-    LONG v = InterlockedCompareExchange((volatile LONG *)st, 0L, 0L);
+    LONG v = zc_msvc_load_long_acq(st);
     return (((uint32_t)v) & ZC_SLOT_READY_BIT) != 0u;
 }
 
 static inline bool zc_slot_state_acquire(zc_slot_state_t *st) {
+    LONG cur = zc_msvc_load_long_rlx(st);
     for (;;) {
-        LONG cur = InterlockedCompareExchange(st, 0L, 0L);
         uint32_t u = (uint32_t)cur;
         if ((u & ZC_SLOT_READY_BIT) == 0u) {
             return false;
         }
-        if (InterlockedCompareExchange(st, (LONG)(u + 1u), cur) == cur) {
+        if ((u & ZC_SLOT_EXCL_BIT) != 0u) {
+            zc_shim_cpu_relax();
+            cur = zc_msvc_load_long_rlx(st);
+            continue;
+        }
+        LONG prev = InterlockedCompareExchange(st, (LONG)(u + 1u), cur);
+        if (prev == cur) {
             return true;
         }
+        cur = prev;
     }
 }
 
@@ -164,8 +194,16 @@ static inline void zc_slot_state_release(zc_slot_state_t *st) {
 
 static inline bool zc_slot_state_lock_excl(zc_slot_state_t *st) {
     for (;;) {
+        uint32_t cur = (uint32_t)zc_msvc_load_long_rlx(st);
+        if ((cur & ZC_SLOT_READY_BIT) == 0u) {
+            return false;
+        }
+        if (cur != ZC_SLOT_READY_BIT) {
+            zc_shim_cpu_relax();
+            continue;
+        }
         LONG expected = (LONG)ZC_SLOT_READY_BIT;
-        LONG prev = InterlockedCompareExchange(st, (LONG)(ZC_SLOT_READY_BIT | 1u), expected);
+        LONG prev = InterlockedCompareExchange(st, (LONG)(ZC_SLOT_READY_BIT | ZC_SLOT_EXCL_BIT), expected);
         if (prev == expected) {
             return true;
         }
@@ -177,7 +215,7 @@ static inline bool zc_slot_state_lock_excl(zc_slot_state_t *st) {
 }
 
 static inline void zc_slot_state_unlock_excl(zc_slot_state_t *st) {
-    InterlockedExchange(st, (LONG)ZC_SLOT_READY_BIT);
+    (void)InterlockedAnd(st, (LONG)(~ZC_SLOT_EXCL_BIT));
 }
 
 static inline bool zc_slot_state_try_close_idle(zc_slot_state_t *st) {
@@ -187,7 +225,7 @@ static inline bool zc_slot_state_try_close_idle(zc_slot_state_t *st) {
 
 static inline void zc_slot_state_close_drain(zc_slot_state_t *st) {
     (void)InterlockedAnd(st, (LONG)(~ZC_SLOT_READY_BIT));
-    while ((((uint32_t)InterlockedCompareExchange(st, 0L, 0L)) & ~ZC_SLOT_READY_BIT) != 0u) {
+    while ((((uint32_t)zc_msvc_load_long_acq(st)) & ~ZC_SLOT_READY_BIT) != 0u) {
         zc_shim_cpu_relax();
     }
 }
@@ -226,7 +264,7 @@ static inline bool zc_slot_state_is_ready(const zc_slot_state_t *st) {
 
 static inline bool zc_slot_state_acquire(zc_slot_state_t *st) {
     uint32_t cur = *st;
-    if ((cur & ZC_SLOT_READY_BIT) == 0u) {
+    if ((cur & ZC_SLOT_READY_BIT) == 0u || (cur & ZC_SLOT_EXCL_BIT) != 0u) {
         return false;
     }
     *st = cur + 1u;
@@ -241,12 +279,12 @@ static inline bool zc_slot_state_lock_excl(zc_slot_state_t *st) {
     if ((*st & ZC_SLOT_READY_BIT) == 0u) {
         return false;
     }
-    *st = ZC_SLOT_READY_BIT | 1u;
+    *st = (*st) | ZC_SLOT_EXCL_BIT;
     return true;
 }
 
 static inline void zc_slot_state_unlock_excl(zc_slot_state_t *st) {
-    *st = ZC_SLOT_READY_BIT;
+    *st = (*st) & ~ZC_SLOT_EXCL_BIT;
 }
 
 static inline bool zc_slot_state_try_close_idle(zc_slot_state_t *st) {
@@ -300,6 +338,11 @@ static inline bool zc_slot_state_acquire(zc_slot_state_t *st) {
         if ((cur & ZC_SLOT_READY_BIT) == 0u) {
             return false;
         }
+        if ((cur & ZC_SLOT_EXCL_BIT) != 0u) {
+            zc_shim_cpu_relax();
+            cur = atomic_load_explicit(st, memory_order_relaxed);
+            continue;
+        }
         if (atomic_compare_exchange_weak_explicit(
                 st, &cur, cur + 1u, memory_order_acquire, memory_order_relaxed)) {
             return true;
@@ -315,7 +358,7 @@ static inline bool zc_slot_state_lock_excl(zc_slot_state_t *st) {
     for (;;) {
         uint32_t expected = ZC_SLOT_READY_BIT;
         if (atomic_compare_exchange_weak_explicit(
-                st, &expected, ZC_SLOT_READY_BIT | 1u,
+                st, &expected, ZC_SLOT_READY_BIT | ZC_SLOT_EXCL_BIT,
                 memory_order_acquire, memory_order_relaxed)) {
             return true;
         }
@@ -327,7 +370,7 @@ static inline bool zc_slot_state_lock_excl(zc_slot_state_t *st) {
 }
 
 static inline void zc_slot_state_unlock_excl(zc_slot_state_t *st) {
-    atomic_store_explicit(st, ZC_SLOT_READY_BIT, memory_order_release);
+    (void)atomic_fetch_and_explicit(st, ~ZC_SLOT_EXCL_BIT, memory_order_release);
 }
 
 static inline bool zc_slot_state_try_close_idle(zc_slot_state_t *st) {
@@ -374,6 +417,7 @@ typedef struct ZcStdTbufSlot {
 typedef struct ZcStdSeqLockSlot {
     uint8_t         in_use;
     zc_slot_state_t state;
+    zc_spinlock_t   write_lock;
     ZcSeqLock       sl;
 } ZcStdSeqLockSlot;
 
@@ -404,15 +448,15 @@ static inline int32_t zc_shim_vmem_status_to_errno(ZcVmemStatus st) {
 /** Monotonic nanosecond clock (inline hot path, cached Win32 QPF). */
 static inline uint64_t zc_std_now_ns_inline(void) {
 #ifdef _WIN32
-    static uint64_t cached_hz = 0u;
-    uint64_t hz = cached_hz;
+    static zc_dma_atomic_u64_t cached_hz;
+    uint64_t hz = zc_dma_atomic_load_u64_acq(&cached_hz);
     if (hz == 0u) {
         LARGE_INTEGER freq;
         if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
             return 0u;
         }
         hz = (uint64_t)freq.QuadPart;
-        cached_hz = hz;
+        zc_dma_atomic_store_u64_rel(&cached_hz, hz);
     }
     LARGE_INTEGER cnt;
     if (!QueryPerformanceCounter(&cnt) || cnt.QuadPart < 0) {
@@ -478,14 +522,17 @@ static inline int32_t zc_std_seqlock_write_u64x4_inline(
     if (idx < 0 || !zc_slot_state_acquire(&g_zc_seqlock_pool[(unsigned)idx].state)) {
         return -9; /* -EBADF */
     }
-    ZcSeqLock *sl = &g_zc_seqlock_pool[(unsigned)idx].sl;
+    ZcStdSeqLockSlot *slot = &g_zc_seqlock_pool[(unsigned)idx];
+    ZcSeqLock *sl = &slot->sl;
+    zc_spinlock_lock(&slot->write_lock);
     zc_seqlock_write_begin(sl);
     zc_dma_atomic_store_u64_rlx(&sl->words[0], a);
     zc_dma_atomic_store_u64_rlx(&sl->words[1], b);
     zc_dma_atomic_store_u64_rlx(&sl->words[2], c);
     zc_dma_atomic_store_u64_rlx(&sl->words[3], d);
     zc_seqlock_write_end(sl);
-    zc_slot_state_release(&g_zc_seqlock_pool[(unsigned)idx].state);
+    zc_spinlock_unlock(&slot->write_lock);
+    zc_slot_state_release(&slot->state);
     return 0;
 }
 

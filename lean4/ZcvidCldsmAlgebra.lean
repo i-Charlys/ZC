@@ -439,3 +439,6 @@ end ZcvidCldsmAlgebra
 #print axioms ZcvidCldsmAlgebra.bilinear_leibniz_is_ivc_folding
 #print axioms ZcvidCldsmAlgebra.bilinear_leibniz_r1_dbsp
 #print axioms ZcvidCldsmAlgebra.grothendieck_k0_cow_homomorphism
+#print axioms ZcvidCldsmAlgebra.hensel_residual_square
+#print axioms ZcvidCldsmAlgebra.polyEval_vecAdd_exact
+#print axioms ZcvidCldsmAlgebra.polyEval_append

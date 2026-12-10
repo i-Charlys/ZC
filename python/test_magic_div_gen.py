@@ -146,7 +146,7 @@ def verify_lean_and_axioms(lean_bin: str) -> None:
     assert not unaudited, f"Public theorems missing from AUDITED_THEOREMS: {sorted(unaudited)}"
 
     r_check = subprocess.run(
-        [lean_bin, str(LEAN_FILE)],
+        [lean_bin, "-DwarningAsError=true", str(LEAN_FILE)],
         capture_output=True,
         text=True,
         check=False,
@@ -154,8 +154,11 @@ def verify_lean_and_axioms(lean_bin: str) -> None:
     assert r_check.returncode == 0, (
         f"Lean check failed ({r_check.returncode}):\n{r_check.stdout}\n{r_check.stderr}"
     )
-    combined = r_check.stdout + r_check.stderr
-    assert combined.strip() == "", f"Lean emitted unexpected output/warnings:\n{combined}"
+    unexpected = [
+        ln for ln in (r_check.stdout + "\n" + r_check.stderr).splitlines()
+        if ln.strip() and "depends on axioms:" not in ln and "does not depend on any axioms" not in ln
+    ]
+    assert not unexpected, f"Lean emitted unexpected output/warnings:\n" + "\n".join(unexpected)
 
     axiom_cmds = "\n".join(f"#print axioms {thm}" for thm in AUDITED_THEOREMS) + "\n"
     r_ax = subprocess.run(
@@ -257,7 +260,13 @@ def verify_sha256_parity_and_hygiene(lean_bin: str) -> str:
     assert r_gen.returncode == 0, (
         f"lean --run failed ({r_gen.returncode}):\n{r_gen.stderr.decode('utf-8', errors='replace')}"
     )
-    emitted_bytes = r_gen.stdout
+    # Strip leading `#print axioms` diagnostic lines emitted by Lean before `main()` runs
+    raw_lines = r_gen.stdout.splitlines(keepends=True)
+    hdr_lines = [
+        ln for ln in raw_lines
+        if b"depends on axioms:" not in ln and b"does not depend on any axioms" not in ln
+    ]
+    emitted_bytes = b"".join(hdr_lines)
     disk_bytes = HEADER_FILE.read_bytes()
 
     emitted_sha = hashlib.sha256(emitted_bytes).hexdigest()

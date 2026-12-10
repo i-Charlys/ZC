@@ -1,4 +1,4 @@
-"""Semantic type representation, multiplicities, and typed IR for ZcLang (`SPEC.md` §3.3, §4.1)."""
+"""Semantic type representation, multiplicities, and typed IR for ZcLang (`docs/ZC_SYNTAX.md`)."""
 
 from __future__ import annotations
 

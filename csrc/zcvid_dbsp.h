@@ -11,7 +11,8 @@
  *   - ZERO POSIX-only headers (portable GCC/Clang, macOS ARM64, Windows MSVC/MinGW)
  *   - Strict-aliasing safe under -O3 -Wall -Wextra -Werror -Wpedantic & UBSan+ASan
  *
- * Formally certified algebraic laws in `lean4/ZcvidDbspAlgebra.lean`:
+ * Mathematical model checked in `lean4/ZcvidDbspAlgebra.lean`;
+ * C11 implementation verified by tests & sanitizers:
  *   1. Fundamental Theorem of DBSP: I(D(s)) = s  and  D(I(d)) = d
  *   2. Linear Incrementality:       L^Δ(Δx) = L(Δx)
  *   3. Bilinear Leibniz Equi-Join:  (A ⋈ B)^Δ = (ΔA ⋈ B_{t-1}) + (A_{t-1} ⋈ ΔB) + (ΔA ⋈ ΔB)
@@ -764,6 +765,39 @@ static inline void zc_dbsp_group_sum_delete_slot(
     gs->active_groups--;
 }
 
+static inline bool zc_dbsp_mul_i64_checked(int64_t a, int64_t b, int64_t *out) {
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return true;
+    }
+    if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) {
+        return false;
+    }
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) { return false; }
+        } else {
+            if (b < INT64_MIN / a) { return false; }
+        }
+    } else {
+        if (b > 0) {
+            if (a < INT64_MIN / b) { return false; }
+        } else {
+            if (b < INT64_MAX / a) { return false; }
+        }
+    }
+    *out = a * b;
+    return true;
+}
+
+static inline bool zc_dbsp_add_i64_checked(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
 static inline int zc_dbsp_group_sum_apply_one(
     ZcDbspGroupSum *gs,
     uint64_t group_key,
@@ -774,7 +808,7 @@ static inline int zc_dbsp_group_sum_apply_one(
     uint32_t pos;
     uint32_t probe;
     int64_t  d_count;
-    int64_t  d_sum;
+    int64_t  d_sum = 0;
 
     if (gs == NULL || gs->entries == NULL || !zc_dbsp_is_pow2_u32(gs->cap)) {
         return ZC_DBSP_ERR_ARG;
@@ -784,7 +818,9 @@ static inline int zc_dbsp_group_sum_apply_one(
     }
 
     d_count = (int64_t)weight;
-    d_sum   = (int64_t)weight * value;
+    if (!zc_dbsp_mul_i64_checked((int64_t)weight, value, &d_sum)) {
+        return ZC_DBSP_ERR_OVERFLOW;
+    }
     mask    = gs->mask;
     pos     = (uint32_t)(zc_dbsp_hash64(group_key) & (uint64_t)mask);
 
@@ -802,8 +838,14 @@ static inline int zc_dbsp_group_sum_apply_one(
             return ZC_DBSP_OK;
         }
         if (e->group_key == group_key) {
-            e->sum   += d_sum;
-            e->count += d_count;
+            int64_t new_sum = 0;
+            int64_t new_count = 0;
+            if (!zc_dbsp_add_i64_checked(e->sum, d_sum, &new_sum) ||
+                !zc_dbsp_add_i64_checked(e->count, d_count, &new_count)) {
+                return ZC_DBSP_ERR_OVERFLOW;
+            }
+            e->sum   = new_sum;
+            e->count = new_count;
             if (e->count == 0 && e->sum == 0) {
                 zc_dbsp_group_sum_delete_slot(gs, pos);
             }
@@ -1769,14 +1811,19 @@ static inline int zc_dbsp_reach_retract_subtree(
         }
     }
 
-    /* Cleanup suspect flags & emit exact -1 retractions */
+    /* Cleanup ALL suspect flags first so ERR_FULL never leaks stale in_suspect bits */
     for (i = 0u; i < sc; ++i) {
-        uint32_t x = st->suspect[i];
-        st->in_suspect[x] = 0u;
-        if (st->reachable[x] == 0u && out_delta != NULL) {
-            int rc = zc_zset_insert(out_delta, (uint64_t)x, -1);
-            if (rc != ZC_DBSP_OK) {
-                return rc;
+        st->in_suspect[st->suspect[i]] = 0u;
+    }
+    /* Emit exact -1 retractions */
+    if (out_delta != NULL) {
+        for (i = 0u; i < sc; ++i) {
+            uint32_t x = st->suspect[i];
+            if (st->reachable[x] == 0u) {
+                int rc = zc_zset_insert(out_delta, (uint64_t)x, -1);
+                if (rc != ZC_DBSP_OK) {
+                    return rc;
+                }
             }
         }
     }
@@ -2003,7 +2050,7 @@ static inline int zc_dbsp_minmax_init(
     size_t    align_pad;
     uint8_t  *abuf;
 
-    if (mm == NULL || backing == NULL || !zc_dbsp_is_pow2_u32(cap)) {
+    if (mm == NULL || backing == NULL || !zc_dbsp_is_pow2_u32(cap) || cap > 0x40000000u) {
         return ZC_DBSP_ERR_ARG;
     }
     req = zc_dbsp_minmax_required_bytes(cap);
@@ -2668,8 +2715,19 @@ static inline void zc_dbsp_kulisch_merge(
     zc_dbsp_kulisch_init(&tmp);
     tmp.flags     = a->flags | b->flags;
     tmp.ops_count = a->ops_count + b->ops_count;
-    for (i = 0u; i < ZC_DBSP_KULISCH_BINS; ++i) {
+    for (i = 0u; i + 1u < ZC_DBSP_KULISCH_BINS; ++i) {
         tmp.bins[i] = ba[i] + bb[i];
+    }
+    {
+        uint32_t top = ZC_DBSP_KULISCH_BINS - 1u;
+        int64_t sum_top = 0;
+        if (zc_dbsp_add_i64_checked(ba[top], bb[top], &sum_top)) {
+            tmp.bins[top] = sum_top;
+        } else {
+            tmp.bins[top] = 0;
+            tmp.flags |= (ba[top] > 0) ? ZC_DBSP_KULISCH_FLAG_POS_INF
+                                       : ZC_DBSP_KULISCH_FLAG_NEG_INF;
+        }
     }
     zc_dbsp_kulisch_renorm_bins(tmp.bins);
     *dst = tmp;
@@ -2706,8 +2764,21 @@ static inline void zc_dbsp_kulisch_sub(
         tmp.flags |= ZC_DBSP_KULISCH_FLAG_POS_INF;
     }
     tmp.ops_count = a->ops_count + b->ops_count;
-    for (i = 0u; i < ZC_DBSP_KULISCH_BINS; ++i) {
+    for (i = 0u; i + 1u < ZC_DBSP_KULISCH_BINS; ++i) {
         tmp.bins[i] = ba[i] - bb[i];
+    }
+    {
+        uint32_t top = ZC_DBSP_KULISCH_BINS - 1u;
+        int64_t diff_top = 0;
+        if (bb[top] != INT64_MIN && zc_dbsp_add_i64_checked(ba[top], -bb[top], &diff_top)) {
+            tmp.bins[top] = diff_top;
+        } else if (bb[top] == INT64_MIN && ba[top] < 0) {
+            tmp.bins[top] = (int64_t)((uint64_t)ba[top] - (uint64_t)bb[top]);
+        } else {
+            tmp.bins[top] = 0;
+            tmp.flags |= (ba[top] >= 0) ? ZC_DBSP_KULISCH_FLAG_POS_INF
+                                        : ZC_DBSP_KULISCH_FLAG_NEG_INF;
+        }
     }
     zc_dbsp_kulisch_renorm_bins(tmp.bins);
     *dst = tmp;
@@ -2818,7 +2889,11 @@ static inline uint64_t zc_dbsp_kulisch_finalize_f64(
             }
             u[ui] = (uint64_t)v;
         }
-        u[ZC_DBSP_KULISCH_BINS - 1u] = (uint64_t)(-b[ZC_DBSP_KULISCH_BINS - 1u] + borrow);
+        uint64_t mag_top = UINT64_C(0) - (uint64_t)b[ZC_DBSP_KULISCH_BINS - 1u];
+        if (borrow < 0 && mag_top > UINT64_C(0)) {
+            mag_top -= UINT64_C(1);
+        }
+        u[ZC_DBSP_KULISCH_BINS - 1u] = mag_top;
     } else {
         uint32_t ui;
         for (ui = 0u; ui < ZC_DBSP_KULISCH_BINS; ++ui) {
@@ -2948,20 +3023,42 @@ static inline uint64_t zc_dbsp_kulisch_hash64(
     return h;
 }
 
-/* Exact mathematical equality of two Kulisch superaccumulators. */
+static inline uint32_t zc_dbsp_kulisch_canon_class(uint32_t flags) {
+    if ((flags & ZC_DBSP_KULISCH_FLAG_NAN) != 0u ||
+        ((flags & ZC_DBSP_KULISCH_FLAG_POS_INF) != 0u &&
+         (flags & ZC_DBSP_KULISCH_FLAG_NEG_INF) != 0u)) {
+        return 3u; /* canonical NaN */
+    }
+    if ((flags & ZC_DBSP_KULISCH_FLAG_POS_INF) != 0u) {
+        return 1u; /* +Inf */
+    }
+    if ((flags & ZC_DBSP_KULISCH_FLAG_NEG_INF) != 0u) {
+        return 2u; /* -Inf */
+    }
+    return 0u; /* finite */
+}
+
+/* Exact mathematical equality of two Kulisch superaccumulators (consistent with hash64). */
 static inline bool zc_dbsp_kulisch_equal(
     const ZcDbspKulischAcc *a,
     const ZcDbspKulischAcc *b
 ) {
     int64_t ba[ZC_DBSP_KULISCH_BINS];
     int64_t bb[ZC_DBSP_KULISCH_BINS];
+    uint32_t cls_a;
+    uint32_t cls_b;
     uint32_t i;
 
     if (a == NULL || b == NULL) {
         return false;
     }
-    if (a->flags != b->flags) {
+    cls_a = zc_dbsp_kulisch_canon_class(a->flags);
+    cls_b = zc_dbsp_kulisch_canon_class(b->flags);
+    if (cls_a != cls_b) {
         return false;
+    }
+    if (cls_a != 0u) {
+        return true;
     }
     memcpy(ba, a->bins, sizeof(ba));
     memcpy(bb, b->bins, sizeof(bb));

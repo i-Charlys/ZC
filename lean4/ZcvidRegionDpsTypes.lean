@@ -3283,4 +3283,30 @@ theorem erased_zero_let_example_well_typed :
 #print axioms typecheckProg_iff_hasType
 #print axioms erased_zero_let_example_well_typed
 
+#print axioms mult_zero_add
+#print axioms mult_add_zero
+#print axioms mult_one_mul
+#print axioms mult_mul_one
+#print axioms mult_zero_mul
+#print axioms mult_mul_zero
+#print axioms mult_le_refl
+#print axioms mult_le_trans
+#print axioms mult_le_antisymm
+#print axioms mult_add_mono
+#print axioms mult_mul_mono
+#print axioms ctxSplit_length
+#print axioms stackExtends_refl
+#print axioms stackExtends_trans
+#print axioms binTree_packedWords_pos
+#print axioms dps_tree_read_after_write_ext
+#print axioms valWf_mono_extends
+#print axioms envWf_mono_extends
+#print axioms envWf_split
+#print axioms valWf_push
+#print axioms envWf_push
+#print axioms tyWfInB_iff
+#print axioms multDiscardableB_iff
+#print axioms ctxDiscardableB_iff
+#print axioms multAllowedB_iff
+
 end ZcvidRegionDpsTypes

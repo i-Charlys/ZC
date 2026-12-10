@@ -557,4 +557,19 @@ theorem fsync_then_unfsynced_other_sector_survives
 #print axioms crash_preserves_clean_sectors
 #print axioms fsync_then_unfsynced_other_sector_survives
 
+#print axioms keyLtBool_true_iff
+#print axioms keyLt_asym
+#print axioms keyLe_refl
+#print axioms keyLe_trans
+#print axioms keyLe_total
+#print axioms keyLe_deliver_ns
+#print axioms distinct_seq_strict_order
+#print axioms minEventAux_mem
+#print axioms minEventAux_le
+#print axioms mem_removeFirst_imp_mem
+#print axioms updateSector_eq
+#print axioms updateSector_ne
+#print axioms fsync_clears_dirty
+#print axioms applyCrash_preserves_clean
+
 end ZcvidSimDst

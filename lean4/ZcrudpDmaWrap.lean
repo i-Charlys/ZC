@@ -1407,4 +1407,36 @@ theorem stale_extent_rejected_after_drain_and_realloc
 #print axioms pageDrainOne_preserves_inv_and_aba
 #print axioms stale_extent_rejected_after_drain_and_realloc
 
+#print axioms u16Diff_lt
+#print axioms u16Diff_self
+#print axioms u16Diff_add_cancel
+#print axioms u16Diff_sym_sum
+#print axioms ackvecGapOk_self
+#print axioms u16Diff_inWindow_sub
+#print axioms window_irrefl
+#print axioms window_asym
+#print axioms window_trans
+#print axioms window_trichotomy
+#print axioms u16Diff_add_off
+#print axioms clearBetween_preserves_ne
+#print axioms mod_ne_of_lt_window
+#print axioms commitReplay_initialized
+#print axioms commitReplay_highest_of_precheck
+#print axioms commitReplay_sets_self
+#print axioms openBeforeMutate_errAuth_of_seen
+#print axioms commitReplay_preserves_seen
+#print axioms hasNat_cons
+#print axioms hasNat_iff_mem
+#print axioms nodup_filter_self
+#print axioms nodup_reverse_self
+#print axioms countP_false_eq_zero
+#print axioms nodup_length_eq_countP
+#print axioms countP_add_disjoint
+#print axioms countP_true_eq_length
+#print axioms liveIds_nodup
+#print axioms mem_liveIds_iff
+#print axioms update_live_preserves_inv
+#print axioms extentValid_implies_live
+#print axioms enqueueIfZeroRefs_preserves_inv
+
 end ZcrudpDmaWrap

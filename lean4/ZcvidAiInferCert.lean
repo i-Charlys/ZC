@@ -484,3 +484,11 @@ end ZcvidAiInferCert
 #print axioms ZcvidAiInferCert.kv_fork_cow_isolation
 #print axioms ZcvidAiInferCert.kv_refcnt_conservation
 #print axioms ZcvidAiInferCert.moe_topk_distinct_and_bounded
+#print axioms ZcvidAiInferCert.forkPages_preserves_pages
+#print axioms ZcvidAiInferCert.forkPages_refcnt_ge
+#print axioms ZcvidAiInferCert.forkPages_refcnt_inc_member
+#print axioms ZcvidAiInferCert.forkPages_refcnt_disjoint
+#print axioms ZcvidAiInferCert.forkPages_refcnt_distinct
+#print axioms ZcvidAiInferCert.releasePages_refcnt_disjoint
+#print axioms ZcvidAiInferCert.releasePages_refcnt_distinct
+#print axioms ZcvidAiInferCert.top2Scan_inv

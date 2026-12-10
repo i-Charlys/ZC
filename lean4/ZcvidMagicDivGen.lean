@@ -1033,6 +1033,44 @@ def emitMagicDivGenHeader : String :=
          "#endif /* ZCVID_MAGIC_DIV_GEN_H */" ]
   )
 
+
+-- ============================================================================
+-- SECTION 5: Complete `#print axioms` Audit (All Public Theorems)
+-- ============================================================================
+
+#print axioms pow2_pos
+#print axioms div_eq_of_bounds
+#print axioms div_pow2_split
+#print axioms mul_pow2_add_div
+#print axioms gm_upper_bound_div_iff
+#print axioms div_pow2_eq_zero_of_ge32
+#print axioms lt_of_mul_lt_mul_right
+#print axioms le_of_mul_le_mul_right
+#print axioms magic_div_exact_general
+#print axioms magic_div_exact
+#print axioms magic_div_mulhi_shift_exact
+#print axioms mulhi_le_self
+#print axioms addshift_halving_add_eq
+#print axioms addshift_no_overflow
+#print axioms addshift_eq_full_div
+#print axioms magic_div_addshift_exact
+#print axioms magicEntry_sound
+#print axioms checkMagicEntry_sound
+#print axioms all_magic_entries_sound
+#print axioms certifiedMagicTable_strictly_increasing
+#print axioms certifiedMagicTable_length
+#print axioms certifiedMagicTable_has_both_modes
+#print axioms cert_7_and_1404_require_addshift
+#print axioms odd_dvd_pow2_mul
+#print axioms odd_cacheline_stride_element_injective
+#print axioms soa_fields_byte_disjoint
+#print axioms strideEntry_conflict_free_sound
+#print axioms checkStrideEntry_sound
+#print axioms all_stride_entries_sound
+#print axioms certifiedStrideTable_length
+#print axioms certifiedStrideTable_distinct_keys
+#print axioms witness_stride_4096_f32_l128
+
 end ZcvidMagicDivGen
 
 private def normalizeLF (s : String) : String :=

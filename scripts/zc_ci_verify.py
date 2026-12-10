@@ -88,9 +88,12 @@ LINUX_ONLY_TESTS = frozenset({
 
 
 def strip_c_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r"//.*", "", text)
-    return text
+    """Strip C comments AND string/char literals while preserving newlines (avoids false positives)."""
+    pat = re.compile(
+        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        flags=re.S,
+    )
+    return pat.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
 
 def strip_lean_comments_and_strings(text: str) -> str:
@@ -178,6 +181,7 @@ def gate_zero_malloc_audit() -> bool:
     headers = sorted(CSRC_DIR.glob("*.h"))
     core_c = [
         CSRC_DIR / "zclang_std_shim.c",
+        CSRC_DIR / "zclang_ffi_helpers.c",
         REPO_ROOT / "native_zc" / "zc_native.c",
     ]
     files = headers + [p for p in core_c if p.is_file()]
@@ -379,6 +383,15 @@ def _verify_one_lean_file(lean_bin: str, path: Path) -> tuple[str, bool, float, 
                     f"disallowed axioms {sorted(disallowed)} in `{line.strip()}`",
                 )
 
+    if axiom_checks == 0:
+        return (
+            path.name,
+            False,
+            dt,
+            0,
+            "0 `#print axioms` checks found (every Lean module must audit its theorems)",
+        )
+
     return (path.name, True, dt, axiom_checks, "")
 
 
@@ -413,10 +426,21 @@ def gate_lean_strict(jobs: int | None = None) -> bool:
         else:
             print(f"  [FAIL] {name:40s} ({dt:.2f}s): {msg}", file=sys.stderr)
 
-    # Also verify SHA-256 generator header parity for ZcvidZeroCopyValidatorGen.lean
-    gen_file = LEAN_DIR / "ZcvidZeroCopyValidatorGen.lean"
-    gen_hdr = CSRC_DIR / "zcvid_zerocopy_validator_gen.h"
-    if gen_file.is_file() and gen_hdr.is_file():
+    # Verify SHA-256 generator header parity for ALL THREE *Gen.lean modules
+    gen_pairs = [
+        ("ZcvidZeroCopyValidatorGen.lean", "zcvid_zerocopy_validator_gen.h"),
+        ("ZcvidFarkasCertGen.lean", "zcvid_farkas_cert_gen.h"),
+        ("ZcvidMagicDivGen.lean", "zcvid_magic_div_gen.h"),
+    ]
+    for gen_lean_name, gen_hdr_name in gen_pairs:
+        gen_file = LEAN_DIR / gen_lean_name
+        gen_hdr = CSRC_DIR / gen_hdr_name
+        if not gen_file.is_file() or not gen_hdr.is_file():
+            print(
+                f"[FAIL] --lean-strict: missing generator pair ({gen_lean_name} / {gen_hdr_name})",
+                file=sys.stderr,
+            )
+            return False
         rg = subprocess.run(
             [lean_bin, "--run", str(gen_file), "--check", str(gen_hdr)],
             capture_output=True,
@@ -425,7 +449,7 @@ def gate_lean_strict(jobs: int | None = None) -> bool:
         )
         if rg.returncode != 0:
             print(
-                f"[FAIL] --lean-strict: ZcvidZeroCopyValidatorGen --check failed:\n{rg.stdout}\n{rg.stderr}",
+                f"[FAIL] --lean-strict: {gen_lean_name} --check failed:\n{rg.stdout}\n{rg.stderr}",
                 file=sys.stderr,
             )
             return False
@@ -768,16 +792,36 @@ def gate_check_docs_truth() -> bool:
             if re.search(pat, hero):
                 errors.append(f"README.md hero ```zc``` snippet contains {desc}!")
 
-        # Parse & strict-syntax check the hero snippet with real `zclang`!
+        # Full frontend compile check (strict-syntax, import resolution, typecheck, QTT, AARA) on the hero snippet!
         sys.path.insert(0, str(REPO_ROOT))
         try:
-            from zclang.parser import parse_source
-            from zclang.strict_syntax import check_strict_syntax
+            from zclang.driver import compile_source
 
-            check_strict_syntax(hero, filename="README.md#hero")
-            parse_source(hero, filename="README.md#hero")
+            rc_hero, _, _, _ = compile_source(
+                hero,
+                filename="README.md#hero",
+                check_only=True,
+                strict_syntax=True,
+            )
+            if rc_hero != 0:
+                errors.append(f"README.md hero ```zc``` snippet failed compile_source(check_only=True): rc={rc_hero}")
         except Exception as exc:
-            errors.append(f"README.md hero ```zc``` snippet failed zclang strict-syntax/parse: {exc}")
+            errors.append(f"README.md hero ```zc``` snippet failed zclang full frontend check: {exc}")
+
+    # Verify reported Windows MSVC target count matches `.github/workflows/zc_ci.yml`
+    ci_yml = REPO_ROOT / ".github" / "workflows" / "zc_ci.yml"
+    if ci_yml.is_file():
+        ci_txt = ci_yml.read_text(encoding="utf-8")
+        m_msvc = re.search(r"\$msvcTargets\s*=\s*@\(([^)]*)\)", ci_txt, flags=re.S)
+        if m_msvc:
+            actual_msvc_targets = len(re.findall(r'"([^"]+)"', m_msvc.group(1)))
+            m_readme_msvc = re.findall(r"\b(\d+)\s+portable\s+C11\s+targets\s+on\s+Windows\s+MSVC", readme)
+            for raw_n in m_readme_msvc:
+                if int(raw_n) != actual_msvc_targets:
+                    errors.append(
+                        f"README.md reports {raw_n} portable C11 targets on Windows MSVC, "
+                        f"but .github/workflows/zc_ci.yml has {actual_msvc_targets} in $msvcTargets!"
+                    )
 
     # Honest trust boundary check: README must explicitly state frontend is tested, not formally verified.
     if "not formally verified" not in readme.lower():

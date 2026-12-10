@@ -14,7 +14,8 @@
  *       3. Bounded loop progress on all backward branches (no infinite loops)
  *       4. Mandatory null-check before deref on nullable map/arena pointers
  *       5. Reachable BPF_EXIT with initialized R0 on every execution path
- *   - Formally certified in `lean4/ZcvidHwFabricV2Cert.lean` (Pure Lean 4.36.0 Core)
+ *   - Mathematical model checked in `lean4/ZcvidHwFabricV2Cert.lean` (Pure Lean 4.36.0 Core);
+ *     C11 implementation verified by tests & sanitizers.
  */
 
 #ifndef ZCVID_EBPF_GEN_H

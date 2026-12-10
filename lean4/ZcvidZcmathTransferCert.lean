@@ -959,3 +959,7 @@ end ZcvidZcmathTransferCert
 #print axioms ZcvidZcmathTransferCert.u8_sf3_certified
 #print axioms ZcvidZcmathTransferCert.u8_ternary_witness_certified
 #print axioms ZcvidZcmathTransferCert.u8_anticollusion_witness_exists
+#print axioms ZcvidZcmathTransferCert.edgeSum_le
+#print axioms ZcvidZcmathTransferCert.edgeSum_mul_const
+#print axioms ZcvidZcmathTransferCert.runSum_mono_term
+#print axioms ZcvidZcmathTransferCert.bitAt_eq_testBit

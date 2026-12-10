@@ -542,4 +542,9 @@ theorem egraph_p0_p1_p2_prune_sound
 #print axioms egraph_p2_marginal_lb_sound
 #print axioms egraph_p0_p1_p2_prune_sound
 
+#print axioms memUpdate_eq
+#print axioms memUpdate_ne
+#print axioms memUpdate_comm
+#print axioms stepOp_comm
+
 end ZcvidLoopFusion

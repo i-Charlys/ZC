@@ -19,7 +19,8 @@
  *       -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -Wvla -Wshadow
  *       -Wstrict-prototypes -Wconversion -Wsign-conversion -UNDEBUG
  *
- * Formally certified invariants in `lean4/ZcvidChangeLensCert.lean` (18 theorems).
+ * Mathematical model checked in `lean4/ZcvidChangeLensCert.lean` (18 theorems);
+ * C11 implementation verified by tests & sanitizers.
  */
 
 #ifndef ZCVID_TROP_LENS_H
@@ -76,7 +77,18 @@ static inline int64_t zc_trop_max_i64(int64_t a, int64_t b) {
 }
 
 static inline int64_t zc_trop_abs_i64(int64_t v) {
+    if (v == INT64_MIN) {
+        return INT64_MAX;
+    }
     return (v < 0) ? -v : v;
+}
+
+static inline uint64_t zc_trop_uabs_i64(int64_t v) {
+    return (v < 0) ? (UINT64_C(0) - (uint64_t)v) : (uint64_t)v;
+}
+
+static inline uint64_t zc_trop_sat_add_u64(uint64_t a, uint64_t b) {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
 }
 
 static inline int32_t zc_trop_sat_i32(int64_t v) {
@@ -119,7 +131,10 @@ static inline uint32_t zc_trop_next_pow2_u32(uint32_t n) {
     if (n == 0u) {
         return 1u;
     }
-    while (p < n && p < 0x80000000u) {
+    if (n > 0x40000000u) {
+        return 0u;
+    }
+    while (p < n) {
         p <<= 1u;
     }
     return p;
@@ -345,8 +360,11 @@ static inline int zc_trop_segtree_init(
     if (st == NULL || nodes_buf == NULL) {
         return ZC_TROP_ERR_ARG;
     }
+    if (count > 0x40000000u) {
+        return ZC_TROP_ERR_CAP;
+    }
     uint32_t cap = zc_trop_next_pow2_u32(count);
-    if (nodes_cap < 2u * cap) {
+    if (cap == 0u || nodes_cap < 2u * cap) {
         return ZC_TROP_ERR_CAP;
     }
     st->nodes                  = nodes_buf;
@@ -436,10 +454,16 @@ static inline int zc_trop_segtree_delete(ZcTropClampSegTree *st, uint32_t idx) {
 }
 
 static inline ZcTropClamp zc_trop_segtree_root(const ZcTropClampSegTree *st) {
+    if (st == NULL || st->nodes == NULL || st->cap == 0u) {
+        return zc_trop_clamp_identity();
+    }
     return st->nodes[1u];
 }
 
 static inline int32_t zc_trop_segtree_eval_root(const ZcTropClampSegTree *st, int32_t x0) {
+    if (st == NULL || st->nodes == NULL || st->cap == 0u) {
+        return zc_trop_sat_i32((int64_t)x0);
+    }
     return zc_trop_clamp_eval(st->nodes[1u], zc_trop_sat_i32((int64_t)x0));
 }
 
@@ -559,12 +583,18 @@ static inline int32_t zc_trop_prim_eval_q16(
     int32_t           y,
     int32_t           z
 ) {
+    if (p == NULL) {
+        return ZC_TROP_INF;
+    }
     int64_t dx = (int64_t)x - (int64_t)p->px;
     int64_t dy = (int64_t)y - (int64_t)p->py;
     int64_t dz = (int64_t)z - (int64_t)p->pz;
 
     if (p->kind == ZC_TROP_PRIM_SPHERE) {
-        uint64_t sq = (uint64_t)(dx * dx) + (uint64_t)(dy * dy) + (uint64_t)(dz * dz);
+        uint64_t ax = zc_trop_uabs_i64(dx);
+        uint64_t ay = zc_trop_uabs_i64(dy);
+        uint64_t az = zc_trop_uabs_i64(dz);
+        uint64_t sq = zc_trop_sat_add_u64(zc_trop_sat_add_u64(ax * ax, ay * ay), az * az);
         int64_t dist = (int64_t)zc_trop_isqrt64(sq) - (int64_t)p->radius;
         return zc_trop_sat_i32(dist);
     }
@@ -572,10 +602,13 @@ static inline int32_t zc_trop_prim_eval_q16(
         int64_t qx = zc_trop_abs_i64(dx) - (int64_t)p->hx;
         int64_t qy = zc_trop_abs_i64(dy) - (int64_t)p->hy;
         int64_t qz = zc_trop_abs_i64(dz) - (int64_t)p->hz;
-        int64_t ox = zc_trop_max_i64(qx, 0);
-        int64_t oy = zc_trop_max_i64(qy, 0);
-        int64_t oz = zc_trop_max_i64(qz, 0);
-        uint64_t out_sq = (uint64_t)(ox * ox) + (uint64_t)(oy * oy) + (uint64_t)(oz * oz);
+        uint64_t ox = (qx > 0) ? (uint64_t)qx : UINT64_C(0);
+        uint64_t oy = (qy > 0) ? (uint64_t)qy : UINT64_C(0);
+        uint64_t oz = (qz > 0) ? (uint64_t)qz : UINT64_C(0);
+        uint64_t sx = (ox > UINT64_C(0xFFFFFFFF)) ? UINT64_MAX : (ox * ox);
+        uint64_t sy = (oy > UINT64_C(0xFFFFFFFF)) ? UINT64_MAX : (oy * oy);
+        uint64_t sz = (oz > UINT64_C(0xFFFFFFFF)) ? UINT64_MAX : (oz * oz);
+        uint64_t out_sq = zc_trop_sat_add_u64(zc_trop_sat_add_u64(sx, sy), sz);
         int64_t out_d = (int64_t)zc_trop_isqrt64(out_sq);
         int64_t in_d  = zc_trop_min_i64(zc_trop_max_i64(qx, zc_trop_max_i64(qy, qz)), 0);
         return zc_trop_sat_i32(out_d + in_d);
@@ -590,9 +623,10 @@ static inline int32_t zc_trop_prim_eval_q16(
 /* Exact brick half-diagonal upper bound covering all 512 voxel centers in an
  * 8x8x8 brick with spacing `voxel_step` (Q16), including +1 LSB for isqrt64. */
 static inline int32_t zc_chamber_r_brick_q16(int32_t voxel_step) {
-    int64_t step = (voxel_step > 0) ? (int64_t)voxel_step : 0;
-    int64_t max_axis = (7 * step + 1) / 2;
-    uint64_t sq3 = UINT64_C(3) * (uint64_t)(max_axis * max_axis);
+    uint64_t step = (voxel_step > 0) ? (uint64_t)voxel_step : UINT64_C(0);
+    uint64_t max_axis = (UINT64_C(7) * step + UINT64_C(1)) / UINT64_C(2);
+    uint64_t sq = (max_axis > UINT64_C(0xFFFFFFFF)) ? UINT64_MAX : (max_axis * max_axis);
+    uint64_t sq3 = (sq > UINT64_MAX / UINT64_C(3)) ? UINT64_MAX : (UINT64_C(3) * sq);
     int64_t r = (int64_t)zc_trop_isqrt64_ceil(sq3) + 1;
     return zc_trop_sat_i32(r);
 }
@@ -603,9 +637,10 @@ static inline int32_t zc_chamber_motion_step_q16(int32_t dx, int32_t dy, int32_t
     if (dx == 0 && dy == 0 && dz == 0) {
         return 0;
     }
-    uint64_t sq = (uint64_t)((int64_t)dx * (int64_t)dx) +
-                  (uint64_t)((int64_t)dy * (int64_t)dy) +
-                  (uint64_t)((int64_t)dz * (int64_t)dz);
+    uint64_t ax = zc_trop_uabs_i64((int64_t)dx);
+    uint64_t ay = zc_trop_uabs_i64((int64_t)dy);
+    uint64_t az = zc_trop_uabs_i64((int64_t)dz);
+    uint64_t sq = zc_trop_sat_add_u64(zc_trop_sat_add_u64(ax * ax, ay * ay), az * az);
     int64_t m = (int64_t)zc_trop_isqrt64_ceil(sq) + 1;
     return zc_trop_sat_i32(m);
 }
@@ -856,7 +891,10 @@ typedef struct ZcDirtyBitRing {
 } ZcDirtyBitRing;
 
 static inline uint32_t zc_dirty_bitset_words(uint32_t max_nodes) {
-    return (max_nodes + 63u) / 64u;
+    if (max_nodes == 0u) {
+        return 0u;
+    }
+    return ((max_nodes - 1u) >> 6u) + 1u;
 }
 
 static inline int zc_dirty_ring_init(
@@ -888,7 +926,7 @@ static inline int zc_dirty_ring_init(
 }
 
 static inline bool zc_dirty_ring_is_dirty(const ZcDirtyBitRing *ring, uint32_t node_id) {
-    if (node_id >= ring->max_nodes) {
+    if (ring == NULL || ring->dirty_bits == NULL || node_id >= ring->max_nodes) {
         return false;
     }
     uint64_t mask = UINT64_C(1) << (node_id & 63u);
@@ -896,7 +934,8 @@ static inline bool zc_dirty_ring_is_dirty(const ZcDirtyBitRing *ring, uint32_t n
 }
 
 static inline bool zc_dirty_ring_push(ZcDirtyBitRing *ring, uint32_t node_id) {
-    if (node_id >= ring->max_nodes || ring->count >= ring->cap) {
+    if (ring == NULL || ring->queue == NULL || ring->dirty_bits == NULL ||
+        node_id >= ring->max_nodes || ring->count >= ring->cap) {
         return false;
     }
     uint32_t word = node_id >> 6u;
@@ -912,7 +951,7 @@ static inline bool zc_dirty_ring_push(ZcDirtyBitRing *ring, uint32_t node_id) {
 }
 
 static inline bool zc_dirty_ring_pop(ZcDirtyBitRing *ring, uint32_t *out_node_id) {
-    if (ring->count == 0u) {
+    if (ring == NULL || ring->queue == NULL || ring->dirty_bits == NULL || ring->count == 0u) {
         return false;
     }
     uint32_t id = ring->queue[ring->head];
@@ -961,7 +1000,8 @@ static inline int zc_dirty_heap_init(
 }
 
 static inline bool zc_dirty_heap_push(ZcDirtyMinHeap *h, uint32_t node_id, uint32_t key) {
-    if (node_id >= h->max_nodes || h->size >= h->max_nodes) {
+    if (h == NULL || h->heap_nodes == NULL || h->heap_keys == NULL || h->dirty_bits == NULL ||
+        node_id >= h->max_nodes || h->size >= h->max_nodes) {
         return false;
     }
     uint32_t word = node_id >> 6u;
@@ -990,7 +1030,8 @@ static inline bool zc_dirty_heap_push(ZcDirtyMinHeap *h, uint32_t node_id, uint3
 }
 
 static inline bool zc_dirty_heap_pop(ZcDirtyMinHeap *h, uint32_t *out_node_id) {
-    if (h->size == 0u) {
+    if (h == NULL || h->heap_nodes == NULL || h->heap_keys == NULL || h->dirty_bits == NULL ||
+        h->size == 0u) {
         return false;
     }
     uint32_t top_id = h->heap_nodes[0u];
@@ -1220,9 +1261,20 @@ static inline void zc_trop_dbsp_enqueue_node(ZcTropDbspGraph *g, uint32_t u) {
  * zc_rr_node_update_term, and enqueues dst ONLY if dst->d_min actually changes.
  * Runs in O(|AFF| log |AFF|) with the static min-heap! */
 static inline uint32_t zc_trop_dbsp_propagate(ZcTropDbspGraph *g) {
+    if (g == NULL || g->nodes == NULL) {
+        return 0u;
+    }
     uint32_t processed = 0u;
     uint32_t u = 0u;
-    for (;;) {
+    /* Hard iteration cap prevents non-termination if caller introduces a negative cycle. */
+    uint64_t max_iters_u64 = (uint64_t)g->num_nodes * ((uint64_t)g->num_nodes + UINT64_C(1));
+    if (max_iters_u64 < UINT64_C(64)) {
+        max_iters_u64 = UINT64_C(64);
+    }
+    uint32_t max_iters = (max_iters_u64 > (uint64_t)UINT32_MAX)
+        ? UINT32_MAX
+        : (uint32_t)max_iters_u64;
+    while (processed < max_iters) {
         bool has_next = false;
         if (g->heap != NULL) {
             has_next = zc_dirty_heap_pop(g->heap, &u);
@@ -1403,7 +1455,11 @@ static inline ZcLensStep zc_lens_make_trop_min(
 ) {
     ZcLensStep st;
     memset(&st, 0, sizeof(st));
-    st.kind         = ZC_LENS_TROP_MIN;
+    st.kind = ZC_LENS_TROP_MIN;
+    if (a == NULL || b == NULL) {
+        st.branch_count = 0u;
+        return st;
+    }
     st.branch_count = (branch_count > ZC_TROP_LENS_MAX_BR) ? ZC_TROP_LENS_MAX_BR : branch_count;
     for (uint32_t k = 0u; k < st.branch_count; ++k) {
         st.br_a[k] = a[k];
@@ -1487,11 +1543,11 @@ static inline int64_t zc_lens_step_delta(
         int64_t new_y = zc_lens_step_get(st, new_x);
         return new_y - old_y;
     }
-    /* ZC_LENS_TROP_MIN: apply (dw, db) to active branch 0 if nonzero, and use
-     * Ramalingam-Reps chamber shortcut when dx == 0 and dw == 0! */
+    /* ZC_LENS_TROP_MIN: apply (dw, db) to active winner branch (winner_id). */
     if (st->branch_count > 0u) {
-        st->br_a[0u] += dw;
-        st->br_b[0u] += db;
+        uint32_t active = (st->winner_id < st->branch_count) ? st->winner_id : 0u;
+        st->br_a[active] += dw;
+        st->br_b[active] += db;
     }
     int64_t new_y = zc_lens_step_get(st, new_x);
     return new_y - old_y;

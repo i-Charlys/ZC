@@ -1,4 +1,4 @@
-"""Lexer / tokenizer for ZcLang (`SPEC.md` §3.1)."""
+"""Lexer / tokenizer for ZcLang (`docs/ZC_SYNTAX.md`)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ class TokenKind(str, Enum):
     CHAR_LIT = "CHAR_LIT"
     BYTES_LIT = "BYTES_LIT"
 
-    # Reserved keywords (`SPEC.md` §3.1)
+    # Reserved keywords (`docs/ZC_SYNTAX.md`)
     KW_ENUM = "enum"
     KW_STRUCT = "struct"
     KW_FN = "fn"

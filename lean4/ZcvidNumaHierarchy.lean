@@ -621,4 +621,7 @@ theorem morton2d_u16_bijection :
 #print axioms morton2d_encode_decode_bijection
 #print axioms morton2d_u16_bijection
 
+#print axioms mortonDecode_encode_mod
+#print axioms mortonEncode_decode_mod
+
 end ZcvidNumaHierarchy

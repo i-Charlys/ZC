@@ -12,6 +12,8 @@
  *   - Zero warnings under:
  *       -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -Wvla -Wshadow
  *       -Wstrict-prototypes -Wconversion -Wsign-conversion -UNDEBUG
+ *   - Mathematical model checked in `lean4/ZcvidTreeCatCert.lean`;
+ *     C11 implementation verified by tests & sanitizers.
  *
  * Four Engine Components:
  *   Part A — Closed 1-Hole Context Monoids:
@@ -385,7 +387,7 @@ static inline bool zc_tape_expr_unpack_internal(
         return false;
     }
     uint32_t close_idx = tape->nodes[open_idx].aux;
-    if (close_idx < open_idx + 4u || close_idx >= tape->len) {
+    if (open_idx > UINT32_MAX - 4u || close_idx < open_idx + 4u || close_idx >= tape->len) {
         return false;
     }
     uint32_t op_idx = open_idx + 1u;
@@ -597,9 +599,9 @@ static inline bool zc_flattape_eval_trop_hcl(
 typedef struct ZcTapeFsm8Frame {
     ZcCtxFsm8 saved_ctx;
     uint32_t  heavy_idx;
-    uint8_t   op_idx;
+    uint32_t  op_idx;
     uint8_t   heavy_is_left;
-    uint8_t   pad[2];
+    uint8_t   pad[3];
 } ZcTapeFsm8Frame;
 
 /* Heavy-Child-Last + Context-Monoid evaluator for ZcCtxFsm8 on ZcFlatTape. */
@@ -664,9 +666,10 @@ static inline bool zc_flattape_eval_fsm8_hcl(
             }
             ZcTapeFsm8Frame fr;
             fr.saved_ctx = ctx;
-            fr.op_idx = (uint8_t)op_code;
+            fr.op_idx = op_code;
             fr.pad[0] = 0u;
             fr.pad[1] = 0u;
+            fr.pad[2] = 0u;
             if (l_sz <= r_sz) {
                 fr.heavy_idx = r_idx;
                 fr.heavy_is_left = 0u;
@@ -763,6 +766,9 @@ typedef struct ZcRcTree {
 } ZcRcTree;
 
 static inline uint32_t zc_rc_required_rc_cap(uint32_t n_nodes) {
+    if (n_nodes > (UINT32_MAX - 4u) / 3u) {
+        return 0u;
+    }
     return (n_nodes * 3u) + 4u;
 }
 
@@ -829,9 +835,10 @@ static inline bool zc_rc_tree_build(
     ZcRcBuildScratch *scratch_buf,
     uint32_t         *active_list_buf
 ) {
+    uint32_t req_cap = zc_rc_required_rc_cap(n_nodes);
     if (tree == NULL || base_nodes == NULL || rc_nodes_buf == NULL ||
         base_to_rc_buf == NULL || scratch_buf == NULL || active_list_buf == NULL ||
-        n_nodes == 0u || base_root >= n_nodes || rc_cap < zc_rc_required_rc_cap(n_nodes)) {
+        n_nodes == 0u || base_root >= n_nodes || req_cap == 0u || rc_cap < req_cap) {
         return false;
     }
 
@@ -1437,6 +1444,9 @@ static inline uint32_t zc_bb_inv(uint32_t a) {
  *   lambda[t] = (-1)^(degree - t) * (t! * (degree - t)!)^(-1) mod p. */
 static inline void zc_cm_lagrange_weights(uint32_t degree, uint32_t lambda_out[ZC_CM_MAX_DEGREE + 1u]) {
     uint32_t fact[ZC_CM_MAX_DEGREE + 1u];
+    if (lambda_out == NULL || degree > ZC_CM_MAX_DEGREE) {
+        return;
+    }
     fact[0] = 1u;
     for (uint32_t i = 1u; i <= degree; ++i) {
         fact[i] = zc_bb_mul(fact[i - 1u], i);

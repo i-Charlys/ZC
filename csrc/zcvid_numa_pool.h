@@ -304,7 +304,7 @@ static inline uint32_t zc_numa_u32_fadd_sc(zc_numa_au32 *p, uint32_t d) {
     return (uint32_t)InterlockedExchangeAdd(p, (LONG)d);
 }
 static inline uint32_t zc_numa_u32_fsub_rel(zc_numa_au32 *p, uint32_t d) {
-    return (uint32_t)InterlockedExchangeAdd(p, -(LONG)d);
+    return (uint32_t)InterlockedExchangeAdd(p, (LONG)(UINT32_C(0) - d));
 }
 static inline int64_t zc_numa_i64_load_rlx(const zc_numa_ai64 *p) {
     return (int64_t)InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
@@ -1634,6 +1634,10 @@ static inline void zc_numa_pool_destroy(ZcNumaPool *pool) {
     if (pool == NULL) {
         return;
     }
+    /* Acquire busy lock before shutting down workers / releasing VM to prevent deadlock & UAF. */
+    while (zc_numa_u32_xchg_acq(&pool->busy, 1u) != 0u) {
+        zc_numa_cpu_relax();
+    }
     if (pool->spawned > 0u) {
 #if defined(_WIN32)
         AcquireSRWLockExclusive(&pool->mtx);
@@ -1694,6 +1698,7 @@ static inline void zc_numa_pool_destroy(ZcNumaPool *pool) {
         pool->sync_init = 0u;
     }
 #endif
+    zc_numa_u32_store_rel(&pool->busy, 0u);
 }
 
 static inline void zc_numa_pool_shutdown(void) {
@@ -1835,7 +1840,8 @@ static inline bool zc_numa_pool_init_vm(
             }
         }
         while (wid < cap) {
-            uint32_t n = wid % pool->topo.numa_nodes;
+            /* Keep oversubscribed workers contiguous on the last real NUMA node. */
+            uint32_t n = (wid == 0u) ? 0u : pool->slots[wid - 1u].numa_node;
             uint32_t cnt = pool->topo.node_cpu_count[n];
             uint32_t cpu = wid;
             if (cnt > 0u) {
@@ -1852,7 +1858,9 @@ static inline bool zc_numa_pool_init_vm(
         }
     }
 
-    pool->topo_ready = 1u;
+    if (ok) {
+        pool->topo_ready = 1u;
+    }
     return ok;
 }
 
@@ -1925,9 +1933,49 @@ static inline uint32_t zc_numa_pool_spawn_up_to(ZcNumaPool *pool, uint32_t need_
     return pool->spawned;
 }
 
-/* Assign active workers 0..eff_p-1 into contiguous NUMA node groups and configure
- * the 2-level hierarchical barrier. Returns active_nodes (>= 1). */
+/* Group active workers 0..eff_p-1 by their real contiguous OS NUMA node assignments
+ * (preserving slot->numa_node) and configure the 2-level hierarchical barrier.
+ * Falls back to uniform slices only if slot->numa_node is not contiguous 0..k. */
 static inline uint32_t zc_numa_setup_node_groups(ZcNumaPool *pool, uint32_t eff_p) {
+    bool contiguous_real = (eff_p > 0u && pool->slots != NULL && pool->slots[0].numa_node == 0u);
+    uint32_t real_nodes = 0u;
+    if (contiguous_real) {
+        uint32_t cur_node = 0u;
+        real_nodes = 1u;
+        for (uint32_t w = 1u; w < eff_p; ++w) {
+            uint32_t nd = pool->slots[w].numa_node;
+            if (nd == cur_node) {
+                continue;
+            }
+            if (nd == cur_node + 1u && nd < ZC_NUMA_MAX_NODES) {
+                cur_node = nd;
+                real_nodes = nd + 1u;
+            } else {
+                contiguous_real = false;
+                break;
+            }
+        }
+    }
+
+    if (contiguous_real && real_nodes > 0u) {
+        uint32_t w = 0u;
+        for (uint32_t n = 0u; n < real_nodes; ++n) {
+            uint32_t w_lo = w;
+            while (w < eff_p && pool->slots[w].numa_node == n) {
+                pool->slots[w].active_workers = eff_p;
+                pool->slots[w].active_nodes   = real_nodes;
+                ++w;
+            }
+            uint32_t cnt = w - w_lo;
+            pool->node_barriers[n].first_worker     = w_lo;
+            pool->node_barriers[n].worker_count     = cnt;
+            pool->node_barriers[n].expected_in_node = cnt;
+            zc_numa_u32_store_rlx(&pool->node_barriers[n].done_in_node, 0u);
+        }
+        zc_numa_u32_store_rlx(&pool->nodes_finished, 0u);
+        return real_nodes;
+    }
+
     uint32_t total_nodes = pool->topo.numa_nodes;
     if (total_nodes == 0u) {
         total_nodes = 1u;
@@ -1937,7 +1985,6 @@ static inline uint32_t zc_numa_setup_node_groups(ZcNumaPool *pool, uint32_t eff_
         active_nodes = ZC_NUMA_MAX_NODES;
     }
 
-    uint32_t cur_w = 0u;
     for (uint32_t n = 0u; n < active_nodes; ++n) {
         uint32_t w_lo = (uint32_t)(((uint64_t)n * (uint64_t)eff_p) / (uint64_t)active_nodes);
         uint32_t w_hi = (uint32_t)(((uint64_t)(n + 1u) * (uint64_t)eff_p) / (uint64_t)active_nodes);
@@ -1950,10 +1997,8 @@ static inline uint32_t zc_numa_setup_node_groups(ZcNumaPool *pool, uint32_t eff_
             pool->slots[w].numa_node      = n;
             pool->slots[w].active_workers = eff_p;
             pool->slots[w].active_nodes   = active_nodes;
-            cur_w = w + 1u;
         }
     }
-    (void)cur_w;
     zc_numa_u32_store_rlx(&pool->nodes_finished, 0u);
     return active_nodes;
 }
@@ -2123,7 +2168,8 @@ static inline void zc_numa_par_for_steal(
     uint32_t active_nodes = zc_numa_setup_node_groups(pool, eff_p);
 
     /* Choose fine-grained micro-tasks (target 16 tasks per worker, capped at ZC_NUMA_DEQUE_CAP) */
-    uint64_t max_by_grain = (span + (uint64_t)eff_grain - 1u) / (uint64_t)eff_grain;
+    uint64_t eg = (uint64_t)eff_grain;
+    uint64_t max_by_grain = (span / eg) + (((span % eg) != UINT64_C(0)) ? UINT64_C(1) : UINT64_C(0));
     uint64_t target_tasks = (uint64_t)eff_p * 16u;
     uint64_t cap_total    = (uint64_t)eff_p * (uint64_t)ZC_NUMA_DEQUE_CAP;
     if (target_tasks > max_by_grain) {

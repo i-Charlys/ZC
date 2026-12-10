@@ -825,3 +825,7 @@ end ZcvidBridgeAntiToctou
 #print axioms ZcvidBridgeAntiToctou.ct_eq_u64_iff_eq
 #print axioms ZcvidBridgeAntiToctou.batch_ring_indices_no_oob
 #print axioms ZcvidBridgeAntiToctou.duplex_channels_disjoint_isolation
+#print axioms ZcvidBridgeAntiToctou.mmu_cross_page_write_denied
+#print axioms ZcvidBridgeAntiToctou.consumer_mmu_write_preserves_prodPage
+#print axioms ZcvidBridgeAntiToctou.producer_mmu_write_preserves_consPage
+#print axioms ZcvidBridgeAntiToctou.pow2_cap_pos

@@ -562,4 +562,6 @@ theorem linear_lens_adjoint_chain_rule
 #print axioms parametric_lens_comp_laws
 #print axioms linear_lens_adjoint_chain_rule
 
+#print axioms tropClamp_eval_mono
+
 end ZcvidChangeLensCert

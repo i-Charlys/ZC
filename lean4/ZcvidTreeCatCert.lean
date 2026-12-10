@@ -6,7 +6,7 @@
 # Pure Lean 4.36.0 Core: zero imports, zero Mathlib, zero `sorry`, zero `native_decide`,
 # `-DwarningAsError=true` clean, axioms strictly within `{propext, Classical.choice, Quot.sound}`.
 
-Formally certifies 18 core theorems backing `csrc/zcvid_tree_monoid.h` and `zclang/mem_budget.py`:
+Formally certifies 25 core theorems backing `csrc/zcvid_tree_monoid.h` and `zclang/mem_budget.py`:
 
 Section 1 — Closed 1-Hole Context Monoids (`ZcCtxRing`, `ZcCtxTropClamp`, `ZcCtxFsm8`):
   1.  `ctx_ring_apply_id`           : `apply id y = y`
@@ -31,10 +31,15 @@ Section 3 — Exact Ben-Or-Cleve 2^s Bilinear Catalytic Identity & Restoration:
   16. `boc_dirty_restoration_exact` : Full 8-step Ben-Or-Cleve state machine yields `(z0 + sign*(u*v), dL, dR)`
   17. `boc_call_multiplier_lt_3pow` : `∀ s ≥ 1, 2 ^ s < 3 ^ s` (and `2^3 = 8 < 27 = 3^3`)
 
-Section 4 — Cook-Mertz Degree-D ≥ 3 Crossover & Finite-Difference Interpolation:
-  18. `cook_mertz_beats_naive_pow2` : `∀ D ≥ 3, ∀ s ≥ 1, (D + 1) ^ s < 2 ^ (D * s)`
-  19. `cook_mertz_deg3_diff_exact`  : Exact degree-3 forward difference recovers `6 * (u0 * u1 * u2)` independent of dirty `(d0, d1, d2)`
-  20. `cook_mertz_dirty_restore`    : `(d + D * u) - D * u = d`
+Section 4 — Cook-Mertz Degree-D ≥ 3 Crossover, Finite-Difference Interpolation & BabyBear Prime Field (`P = 2^31 - 2^27 + 1`):
+  18. `cook_mertz_beats_naive_pow2`      : `∀ D ≥ 3, ∀ s ≥ 1, (D + 1) ^ s < 2 ^ (D * s)`
+  19. `cook_mertz_deg3_diff_exact`       : Exact degree-3 forward difference recovers `6 * (u0 * u1 * u2)` independent of dirty `(d0, d1, d2)`
+  20. `cook_mertz_dirty_restore`         : `(d + D * u) + (-D) * u = d`
+  21. `babybear_prime_form_and_pos`      : `BABYBEAR_P = 2^31 - 2^27 + 1 = 2013265921 > 0`
+  22. `babybear_six_inv_exact`           : `(6 * 1677721601) % BABYBEAR_P = 1`
+  23. `cook_mertz_babybear_extract_exact`: `(6 * BABYBEAR_INV6 * val) % BABYBEAR_P = val % BABYBEAR_P`
+  24. `cook_mertz_babybear_deg3_recover` : `((P 3 - 3*P 2 + 3*P 1 - P 0) * BABYBEAR_INV6) % BABYBEAR_P = (u0 * u1 * u2) % BABYBEAR_P`
+  25. `cook_mertz_babybear_dirty_restore`: `((d + D * u) + (BABYBEAR_P - (D % BABYBEAR_P)) * u) % BABYBEAR_P = d % BABYBEAR_P`
 -/
 
 namespace ZcvidTreeCatCert
@@ -475,6 +480,70 @@ theorem cook_mertz_dirty_restore (d D u : Int) :
   rw [Int.neg_mul]
   omega
 
+/-- BabyBear prime field modulus `P = 2^31 - 2^27 + 1 = 2013265921` used in
+    `csrc/zcvid_tree_monoid.h` for Cook-Mertz degree-3 modular interpolation. -/
+def BABYBEAR_P : Int := 2013265921
+
+/-- Multiplicative inverse of `3! = 6` modulo `BABYBEAR_P`: `1677721601`. -/
+def BABYBEAR_INV6 : Int := 1677721601
+
+/-- Theorem 21 (`babybear_prime_form_and_pos`):
+    `BABYBEAR_P` equals `2^31 - 2^27 + 1` and is strictly positive. -/
+theorem babybear_prime_form_and_pos :
+    BABYBEAR_P = (2 : Int) ^ 31 - (2 : Int) ^ 27 + 1 ∧ BABYBEAR_P > 0 := by
+  decide
+
+/-- Theorem 22 (`babybear_six_inv_exact`):
+    `1677721601` is the exact multiplicative inverse of `6 = 3!` modulo `BABYBEAR_P`. -/
+theorem babybear_six_inv_exact :
+    (6 * 1677721601) % BABYBEAR_P = 1 := by
+  decide
+
+/-- Theorem 23 (`cook_mertz_babybear_extract_exact`):
+    Multiplying `6 * val` by `BABYBEAR_INV6` modulo `BABYBEAR_P` recovers `val % BABYBEAR_P`
+    exactly for ALL integers `val : Int`. -/
+theorem cook_mertz_babybear_extract_exact (val : Int) :
+    (6 * BABYBEAR_INV6 * val) % BABYBEAR_P = val % BABYBEAR_P := by
+  have h6 : (6 : Int) * BABYBEAR_INV6 = 1 + BABYBEAR_P * 5 := by decide
+  rw [h6, Int.add_mul, Int.one_mul, Int.mul_assoc, Int.add_mul_emod_self_left]
+
+/-- Theorem 24 (`cook_mertz_babybear_deg3_recover`):
+    End-to-end degree-3 Cook-Mertz catalytic extraction over BabyBear (`mod 2013265921`):
+    scaling the 3rd forward difference `P(3) - 3*P(2) + 3*P(1) - P(0)` by `BABYBEAR_INV6`
+    recovers `(u0 * u1 * u2) % BABYBEAR_P` independent of arbitrary dirty buffers `(d0, d1, d2)`. -/
+theorem cook_mertz_babybear_deg3_recover (d0 d1 d2 u0 u1 u2 : Int) :
+    let P : Int → Int := fun t => (d0 + t * u0) * (d1 + t * u1) * (d2 + t * u2)
+    ((P 3 - 3 * P 2 + 3 * P 1 - P 0) * BABYBEAR_INV6) % BABYBEAR_P =
+      (u0 * u1 * u2) % BABYBEAR_P := by
+  dsimp only
+  have hdiff := cook_mertz_deg3_diff_exact d0 d1 d2 u0 u1 u2
+  dsimp only at hdiff
+  rw [hdiff]
+  have hre : 6 * (u0 * u1 * u2) * BABYBEAR_INV6 = 6 * BABYBEAR_INV6 * (u0 * u1 * u2) := by
+    rw [Int.mul_assoc 6 (u0 * u1 * u2) BABYBEAR_INV6,
+        Int.mul_comm (u0 * u1 * u2) BABYBEAR_INV6,
+        ← Int.mul_assoc 6 BABYBEAR_INV6 (u0 * u1 * u2)]
+  rw [hre]
+  exact cook_mertz_babybear_extract_exact (u0 * u1 * u2)
+
+/-- Theorem 25 (`cook_mertz_babybear_dirty_restore`):
+    Modular dirty-buffer restoration over BabyBear: after adding `+u` `D` times to dirty
+    register `d`, adding `(BABYBEAR_P - (D % BABYBEAR_P)) * u` restores `d % BABYBEAR_P`
+    exactly with unsigned/non-negative field arithmetic. -/
+theorem cook_mertz_babybear_dirty_restore (d D u : Int) :
+    ((d + D * u) + (BABYBEAR_P - (D % BABYBEAR_P)) * u) % BABYBEAR_P =
+      d % BABYBEAR_P := by
+  have hdm : BABYBEAR_P * (D / BABYBEAR_P) + D % BABYBEAR_P = D := by
+    unfold BABYBEAR_P
+    omega
+  have hcoeff : D + (BABYBEAR_P - D % BABYBEAR_P) = BABYBEAR_P * (D / BABYBEAR_P + 1) := by
+    rw [Int.mul_add, Int.mul_one]
+    omega
+  have hrew : (d + D * u) + (BABYBEAR_P - D % BABYBEAR_P) * u =
+      d + BABYBEAR_P * ((D / BABYBEAR_P + 1) * u) := by
+    rw [Int.add_assoc, ← Int.add_mul, hcoeff, Int.mul_assoc]
+  rw [hrew, Int.add_mul_emod_self_left]
+
 end ZcvidTreeCatCert
 
 #print axioms ZcvidTreeCatCert.ctx_ring_apply_id
@@ -497,3 +566,8 @@ end ZcvidTreeCatCert
 #print axioms ZcvidTreeCatCert.cook_mertz_beats_naive_pow2
 #print axioms ZcvidTreeCatCert.cook_mertz_deg3_diff_exact
 #print axioms ZcvidTreeCatCert.cook_mertz_dirty_restore
+#print axioms ZcvidTreeCatCert.babybear_prime_form_and_pos
+#print axioms ZcvidTreeCatCert.babybear_six_inv_exact
+#print axioms ZcvidTreeCatCert.cook_mertz_babybear_extract_exact
+#print axioms ZcvidTreeCatCert.cook_mertz_babybear_deg3_recover
+#print axioms ZcvidTreeCatCert.cook_mertz_babybear_dirty_restore

@@ -307,4 +307,8 @@ theorem frameIdAfter_asym (a b : Nat) :
 #print axioms frameIdAfter_irrefl
 #print axioms frameIdAfter_asym
 
+#print axioms low_send_preserves_reserve
+#print axioms refill_preserves_reserve
+#print axioms runTrace_crit_reserve
+
 end ZcrudpMixedScheduler

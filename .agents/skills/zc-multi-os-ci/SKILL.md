@@ -15,6 +15,9 @@ description: >-
 ## 2. Clang `-Werror,-Wunused-function` & Codegen Safety
 - GCC accepts unused `static inline` helpers in `.c` files; Clang fails under `-Werror`.
 - Annotate **every** generated `static inline` helper in `zclang/codegen_c11.py` and `native_zc/zc_native.c` with `ZC_RT_UNUSED` / `ZC_UNUSED`.
+- **Clang `-Wparentheses-equality` (`if ((...))`):** wrap every emitted C11 `if (...)` condition in `zclang/codegen_c11.py` with `_strip_outer_parens(...)`.
+- **Mandatory E2E check:** whenever editing `zclang/codegen_c11.py` or `zclang/typecheck.py`, run `python3 python/test_zclang_e2e.py --mode all` (do not rely solely on `ctest -E test_zclang_e2e`).
+- **GCC 14.3+/15.1 `-mavx10.1` stderr notice:** on Granite Rapids runners, `gcc -march=native` prints an informational `'-mavx10.1' is aliased to 512 bit` notice on stderr even when exit code is `0`; filter `mavx10.1` info lines in Python tests that assert empty stderr.
 
 ## 3. macOS ARM64 / XNU Portability Rules
 - **Async loopback UDP (`netisr`):** drain non-blocking UDP tests in bounded retry loops using `select()` or `sched_yield()`.
@@ -23,6 +26,7 @@ description: >-
 
 ## 4. Windows MSVC & MinGW Portability Rules
 - **MSVC Release tests:** keep `/UNDEBUG` on MSVC Release test targets in `CMakeLists.txt`.
+- **Windows 1 MiB stack & CI timing budgets:** check C11 tests with `-Wstack-usage=65536` to avoid Windows stack overflows, pass `-pthread` when linking threaded tests with `-Wl,--wrap=malloc`, and relax tight `< 20 ms` wall-clock Python assertions when `os.environ.get("CI")` is set.
 - **Missing `<stdatomic.h>` / `<pthread.h>`:** dry-compile fallback branches locally on Linux before pushing:
   ```bash
   cc -std=c11 -O2 -Wall -Wextra -Werror -UNDEBUG \
@@ -33,4 +37,5 @@ description: >-
 
 ## 5. Lean 4.36.0 & `bin/zc` CI Rules
 - Run `"$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0` explicitly in CI and export both `$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin` and `$HOME/.elan/bin`.
+- **Skip `.elan` bundled `clang` stubs:** on Lean CI runners, `$HOME/.elan/.../bin/clang` precedes `/usr/bin/clang` on `PATH` and lacks `<stdbool.h>`. Any Python test locating `clang` must ignore paths containing `.elan`.
 - Keep `bin/zc` mode `100755` (`git update-index --chmod=+x bin/zc`) and invoke via `[sys.executable, "-B", ...]`.

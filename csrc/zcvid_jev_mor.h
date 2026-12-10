@@ -8,7 +8,8 @@
  *   - ZERO POSIX-only headers, ZERO __int128, ZERO 0b binary literals, ZERO GNU extensions
  *   - Strict-aliasing-safe (no raw-pointer type-punning casts)
  *   - 100% bit-deterministic across Linux GCC/Clang, macOS ARM64, Windows MSVC/MinGW
- *   - Mechanically certified by `lean4/ZcvidJevMorCert.lean` (14 theorems, Lean 4.36.0 Core)
+ *   - Mathematical model checked in `lean4/ZcvidJevMorCert.lean` (14 theorems, Lean 4.36.0 Core);
+ *     C11 implementation verified by tests & sanitizers.
  *
  * Components:
  *   1. Single-Pass Type-Safe Calibrated Decision Primitives (`ZcJevChoice`, `ZcJevNoul`,
@@ -284,11 +285,20 @@ static inline int32_t zc_jev_logits_to_probs_q16(
         out_probs_q16[i] = p;
         sum_p += p;
     }
-    /* Distribute exact integer truncation remainder (guaranteed < n) to preserve sum == 65536
-     * while preserving argmax ordering. */
+    /* Distribute exact integer truncation remainder across eligible classes starting at
+     * argmax_idx (+1 per class) so large uniform sets (n > 65536) never dump 100% on class 0. */
     if (sum_p < ZC_JEV_Q16) {
         uint32_t rem = ZC_JEV_Q16 - sum_p;
-        out_probs_q16[argmax_idx] += rem;
+        for (i = 0u; i < n && rem > 0u; ++i) {
+            uint32_t idx = (argmax_idx + i) % n;
+            if (sum_p == 0u || out_probs_q16[idx] > 0u) {
+                out_probs_q16[idx] += 1u;
+                rem -= 1u;
+            }
+        }
+        if (rem > 0u) {
+            out_probs_q16[argmax_idx] += rem;
+        }
     }
     return ZC_JEV_OK;
 }
@@ -664,11 +674,19 @@ static inline int32_t zc_jev_brier_multiclass_q16(
     for (i = 0u; i < n; ++i) {
         uint64_t p = (uint64_t)probs_q16[i];
         uint64_t diff;
+        uint64_t sq;
         if (p > (uint64_t)ZC_JEV_Q16) {
             return ZC_JEV_ERR_RANGE;
         }
         diff = (i == target) ? ((uint64_t)ZC_JEV_Q16 - p) : p;
-        acc += diff * diff;
+        sq = diff * diff;
+        if (acc > UINT64_MAX - sq) {
+            return ZC_JEV_ERR_RANGE;
+        }
+        acc += sq;
+    }
+    if ((acc / (uint64_t)ZC_JEV_Q16) > (uint64_t)UINT32_MAX) {
+        return ZC_JEV_ERR_RANGE;
     }
     *out_brier_q16 = (uint32_t)(acc / (uint64_t)ZC_JEV_Q16);
     return ZC_JEV_OK;
@@ -719,7 +737,8 @@ static inline int32_t zc_jev_ece_add(ZcJevEceEval *ev, uint32_t conf_q16, uint8_
 static inline uint32_t zc_jev_ece_compute_q16(const ZcJevEceEval *ev) {
     uint32_t b;
     uint64_t gap_sum = 0u;
-    if (ev == NULL || ev->total_count == 0u) {
+    if (ev == NULL || ev->total_count == 0u ||
+        ev->num_bins == 0u || ev->num_bins > ZC_JEV_MAX_ECE_BINS) {
         return 0u;
     }
     for (b = 0u; b < ev->num_bins; ++b) {
@@ -731,7 +750,8 @@ static inline uint32_t zc_jev_ece_compute_q16(const ZcJevEceEval *ev) {
 }
 
 static inline uint32_t zc_jev_ece_mean_brier_q16(const ZcJevEceEval *ev) {
-    if (ev == NULL || ev->total_count == 0u) {
+    if (ev == NULL || ev->total_count == 0u ||
+        ev->num_bins == 0u || ev->num_bins > ZC_JEV_MAX_ECE_BINS) {
         return 0u;
     }
     return (uint32_t)((ev->sum_brier_sq_err / (uint64_t)ZC_JEV_Q16) / (uint64_t)ev->total_count);
@@ -956,6 +976,39 @@ static inline int32_t zc_mor_bitcos_pack(
     return ZC_JEV_OK;
 }
 
+/* Overflow-safe saturating (acc * scale_q16) / 65536 without int64 overflow UB. */
+static inline int64_t zc_jev_mul_div_q16_sat(int64_t acc, int32_t scale_q16) {
+    if (acc == 0 || scale_q16 == 0) {
+        return 0;
+    }
+    int64_t q = acc / (int64_t)ZC_JEV_Q16;
+    int64_t r = acc % (int64_t)ZC_JEV_Q16;
+    int64_t sc = (int64_t)scale_q16;
+    int64_t hi;
+    uint64_t aq = (q < 0) ? (UINT64_C(0) - (uint64_t)q) : (uint64_t)q;
+    uint64_t asc = (sc < 0) ? (UINT64_C(0) - (uint64_t)sc) : (uint64_t)sc;
+    if (aq != 0u && asc > ((uint64_t)INT64_MAX / 2u) / aq) {
+        return ((q < 0) != (sc < 0)) ? -(int64_t)ZC_MOR_ACT_CLAMP : (int64_t)ZC_MOR_ACT_CLAMP;
+    }
+    hi = q * sc;
+    /* |r| < 65536, |sc| <= 2^31 => |r * sc| < 2^47, never overflows int64_t */
+    int64_t lo = (r * sc) / (int64_t)ZC_JEV_Q16;
+    if ((lo > 0 && hi > INT64_MAX - lo) || (lo < 0 && hi < INT64_MIN - lo)) {
+        return (lo > 0) ? INT64_MAX : INT64_MIN;
+    }
+    return hi + lo;
+}
+
+static inline int64_t zc_jev_sat_add_i64(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) {
+        return INT64_MAX;
+    }
+    if (b < 0 && a < INT64_MIN - b) {
+        return INT64_MIN;
+    }
+    return a + b;
+}
+
 /* Exact Q16 BITCOS matrix-vector product (add/sub only in inner loop, 0 mul per weight). */
 static inline void zc_mor_bitcos_matvec_q16(
     const ZcMorBitcosMatrix *m,
@@ -963,9 +1016,13 @@ static inline void zc_mor_bitcos_matvec_q16(
     int32_t                 *y_q16
 ) {
     uint32_t r;
+    if (m == NULL || x_q16 == NULL || y_q16 == NULL || m->presence == NULL ||
+        m->signs == NULL || m->row_sign_off == NULL || m->row_scale_q16 == NULL) {
+        return;
+    }
     for (r = 0u; r < m->rows; ++r) {
         const uint8_t *prow = m->presence + (size_t)r * (size_t)m->pres_row_bytes;
-        const uint8_t *srow = m->signs + m->row_sign_off[r];
+        uint32_t sign_base = m->row_sign_off[r];
         uint32_t nz_idx = 0u;
         uint32_t b;
         int64_t  acc = 0;
@@ -979,18 +1036,23 @@ static inline void zc_mor_bitcos_matvec_q16(
                 uint32_t bit = zc_jev_ctz64((uint64_t)lsb);
                 uint32_t c = base_c + bit;
                 if (c < m->cols) {
-                    uint32_t neg = ((uint32_t)srow[nz_idx >> 3u] >> (nz_idx & 7u)) & 1u;
+                    uint32_t sbyte = nz_idx >> 3u;
+                    uint32_t neg = 0u;
+                    if (sign_base <= m->total_sign_bytes &&
+                        sbyte < (m->total_sign_bytes - sign_base)) {
+                        neg = ((uint32_t)m->signs[sign_base + sbyte] >> (nz_idx & 7u)) & 1u;
+                    }
                     if (neg != 0u) {
-                        acc -= (int64_t)x_q16[c];
+                        acc = zc_jev_sat_add_i64(acc, -(int64_t)x_q16[c]);
                     } else {
-                        acc += (int64_t)x_q16[c];
+                        acc = zc_jev_sat_add_i64(acc, (int64_t)x_q16[c]);
                     }
                     nz_idx += 1u;
                 }
                 pbyte &= (pbyte - 1u);
             }
         }
-        acc = (acc * (int64_t)m->row_scale_q16[r]) / (int64_t)ZC_JEV_Q16;
+        acc = zc_jev_mul_div_q16_sat(acc, m->row_scale_q16[r]);
         y_q16[r] = zc_jev_clamp_i32(acc, -ZC_MOR_ACT_CLAMP, ZC_MOR_ACT_CLAMP);
     }
 }
@@ -1092,6 +1154,10 @@ static inline void zc_mor_u4_matvec_q16(
     int32_t             *y_q16
 ) {
     uint32_t r;
+    if (m == NULL || x_q16 == NULL || y_q16 == NULL ||
+        m->nibbles == NULL || m->scales_q16 == NULL || m->zeros_q4 == NULL) {
+        return;
+    }
     for (r = 0u; r < m->rows; ++r) {
         uint32_t g;
         int64_t  row_acc = 0;
@@ -1111,13 +1177,13 @@ static inline void zc_mor_u4_matvec_q16(
                 int32_t  q0 = (int32_t)(packed & 0x0Fu) - z4;
                 int32_t  q1 = (int32_t)((packed >> 4u) & 0x0Fu) - z4;
                 if (c0 < m->cols) {
-                    grp_acc += (int64_t)q0 * (int64_t)x_q16[c0];
+                    grp_acc = zc_jev_sat_add_i64(grp_acc, (int64_t)q0 * (int64_t)x_q16[c0]);
                 }
                 if (c1 < m->cols) {
-                    grp_acc += (int64_t)q1 * (int64_t)x_q16[c1];
+                    grp_acc = zc_jev_sat_add_i64(grp_acc, (int64_t)q1 * (int64_t)x_q16[c1]);
                 }
             }
-            row_acc += (grp_acc * (int64_t)sc) / (int64_t)ZC_JEV_Q16;
+            row_acc = zc_jev_sat_add_i64(row_acc, zc_jev_mul_div_q16_sat(grp_acc, sc));
         }
         y_q16[r] = zc_jev_clamp_i32(row_acc, -ZC_MOR_ACT_CLAMP, ZC_MOR_ACT_CLAMP);
     }
@@ -1178,11 +1244,19 @@ static inline void zc_mor_mask_init_all(uint64_t mask[ZC_MOR_MASK_WORDS], uint32
 }
 
 static inline void zc_mor_mask_clear_bit(uint64_t mask[ZC_MOR_MASK_WORDS], uint32_t idx) {
-    mask[idx >> 6u] &= ~(UINT64_C(1) << (idx & 63u));
+    uint32_t w = idx >> 6u;
+    if (mask == NULL || w >= ZC_MOR_MASK_WORDS) {
+        return;
+    }
+    mask[w] &= ~(UINT64_C(1) << (idx & 63u));
 }
 
 static inline bool zc_mor_mask_test_bit(const uint64_t mask[ZC_MOR_MASK_WORDS], uint32_t idx) {
-    return ((mask[idx >> 6u] >> (idx & 63u)) & UINT64_C(1)) != UINT64_C(0);
+    uint32_t w = idx >> 6u;
+    if (mask == NULL || w >= ZC_MOR_MASK_WORDS) {
+        return false;
+    }
+    return ((mask[w] >> (idx & 63u)) & UINT64_C(1)) != UINT64_C(0);
 }
 
 static inline uint32_t zc_mor_mask_popcnt(const uint64_t mask[ZC_MOR_MASK_WORDS]) {
@@ -1316,6 +1390,9 @@ static inline void zc_mor_rmsnorm_q16(int32_t *vec_q16, uint32_t dim) {
     uint32_t d;
     uint64_t sum_sq = 0u;
     uint32_t rms;
+    if (vec_q16 == NULL || dim == 0u) {
+        return;
+    }
     for (d = 0u; d < dim; ++d) {
         int64_t v = (int64_t)vec_q16[d];
         uint64_t av = (v >= 0) ? (uint64_t)v : (uint64_t)(-v);
@@ -1396,10 +1473,11 @@ static inline void zc_mor_eval_router(
         ZcJevNoul noul;
         memset(&noul, 0, sizeof(noul));
         for (d = 0u; d < blk->dim; ++d) {
-            dot += (int64_t)blk->router_w_q16[d] * (int64_t)h_q16[d];
+            dot = zc_jev_sat_add_i64(dot, (int64_t)blk->router_w_q16[d] * (int64_t)h_q16[d]);
         }
-        logit_q16 = zc_jev_clamp_i32(dot / (int64_t)ZC_JEV_Q16 + (int64_t)blk->router_b_q16[0],
-                                     -16 * (int32_t)ZC_JEV_Q16, 16 * (int32_t)ZC_JEV_Q16);
+        logit_q16 = zc_jev_clamp_i32(
+            zc_jev_sat_add_i64(dot / (int64_t)ZC_JEV_Q16, (int64_t)blk->router_b_q16[0]),
+            -16 * (int32_t)ZC_JEV_Q16, 16 * (int32_t)ZC_JEV_Q16);
         if (zc_jev_noul_from_logit(logit_q16, blk->router_temp_q16, &noul) == ZC_JEV_OK) {
             *out_conf_q16    = noul.conf_q16;
             *out_decision    = (uint32_t)noul.value;
@@ -1419,10 +1497,10 @@ static inline void zc_mor_eval_router(
             int64_t        dot = 0;
             const int32_t *wrow = blk->router_w_q16 + (size_t)c * (size_t)blk->dim;
             for (d = 0u; d < blk->dim; ++d) {
-                dot += (int64_t)wrow[d] * (int64_t)h_q16[d];
+                dot = zc_jev_sat_add_i64(dot, (int64_t)wrow[d] * (int64_t)h_q16[d]);
             }
             scratch_scores[c] = zc_jev_clamp_i32(
-                dot / (int64_t)ZC_JEV_Q16 + (int64_t)blk->router_b_q16[c],
+                zc_jev_sat_add_i64(dot / (int64_t)ZC_JEV_Q16, (int64_t)blk->router_b_q16[c]),
                 -16 * (int32_t)ZC_JEV_Q16, 16 * (int32_t)ZC_JEV_Q16
             );
         }

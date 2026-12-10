@@ -546,4 +546,20 @@ theorem split_lower_delay_first (K N1 N2 d1 d2 : Nat) (hd : d1 ≤ d2) :
 #print axioms split_overhead_lt_two
 #print axioms split_lower_delay_first
 
+#print axioms countLosses_singleton_zero
+#print axioms sumRange_nonneg
+#print axioms sumRange_le
+#print axioms sumRange_add
+#print axioms sumRange_mul_left
+#print axioms sumRange_shift
+#print axioms missCond2_nonneg
+#print axioms missCond2_antitone_left
+#print axioms missCond1_nonneg
+#print axioms missCond1_antitone_right
+#print axioms sumRange_swap
+#print axioms missPair_comm
+#print axioms stepArrivalPMF_nonneg
+#print axioms binomPMF_nonneg
+#print axioms binomPMF_support
+
 end ZcrudpMultipathFec

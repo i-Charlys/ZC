@@ -41,6 +41,7 @@ from zclang.ast import (
     IdentBind,
     IdentExpr,
     IfExpr,
+    ImplBlock,
     IndexExpr,
     LetStmt,
     LitExpr,
@@ -403,24 +404,37 @@ def _linearize_arith(
         sub = _linearize_arith(expr.operand, env, tc=tc, premises=premises)
         return sub.neg() if sub is not None else None
     if isinstance(expr, BinExpr):
-        if expr.op == "+":
-            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
-            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
-            return l.add(r) if (l is not None and r is not None) else None
-        if expr.op == "-":
-            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
-            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
-            return l.sub(r) if (l is not None and r is not None) else None
-        if expr.op == "*":
+        if expr.op in ("+", "-", "*"):
             l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
             r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
             if l is None or r is None:
                 return None
-            if l.is_const():
-                return r.scale(l.const)
-            if r.is_const():
-                return l.scale(r.const)
-            return None  # Non-linear multiplication of two variables!
+            if expr.op == "+":
+                cand = l.add(r)
+            elif expr.op == "-":
+                cand = l.sub(r)
+            else:
+                if l.is_const():
+                    cand = r.scale(l.const)
+                elif r.is_const():
+                    cand = l.scale(r.const)
+                else:
+                    return None  # Non-linear multiplication of two variables!
+            # Soundness: unsigned integer `+`/`-`/`*` wrap modulo 2^W in C11!
+            # Check expr, left, and right types so synthetic BinExprs (from `+=`/`-=`/`*=`) are never bypassed.
+            if tc is not None:
+                res_ty = (
+                    tc.expr_types.get(id(expr))
+                    or tc.expr_types.get(id(expr.left))
+                    or tc.expr_types.get(id(expr.right))
+                )
+                if res_ty is not None and is_unsigned_int_type(res_ty):
+                    op_bounds = _wrapping_op_bounds(expr, tc)
+                    if op_bounds is None:
+                        return None
+                    if premises is None or not _prove_aff_in_range(premises, cand, op_bounds[0], op_bounds[1]):
+                        return None
+            return cand
         if expr.op in ("+%", "-%", "*%"):
             l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
             r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
@@ -1565,6 +1579,10 @@ class _ContractVerifier:
         for item in self.prog.items:
             if isinstance(item, FnDef):
                 self._verify_fn(item)
+            elif isinstance(item, ImplBlock):
+                for m in item.methods:
+                    if m.name in self.tc.fns:
+                        self._verify_fn(m)
 
         self.errors.raise_if_errors()
         return ContractVerificationReport(

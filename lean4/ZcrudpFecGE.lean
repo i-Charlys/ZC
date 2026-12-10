@@ -807,4 +807,7 @@ theorem deadline_budget_feasibility (k r B_pkt R_pacer t_rem : Nat)
 #print axioms ZcrudpFecGE.closed_loop_rate_conservation
 #print axioms ZcrudpFecGE.deadline_budget_feasibility
 
+#print axioms stepRun_eq_evalPkts_replicate
+#print axioms stepRun_markRunCe
+
 end ZcrudpFecGE

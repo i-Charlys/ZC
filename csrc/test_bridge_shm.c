@@ -403,6 +403,9 @@ static void *hostile_attacker_thread(void *arg)
             (volatile uint8_t *)(ctx->prod_rw + (size_t)ctx->data_offset +
                                  (size_t)slot * (size_t)ctx->slot_stride);
 
+#define TOCTOU_POLYMAC_K1 0xA1B2C3D4E5F60718ULL
+#define TOCTOU_POLYMAC_K2 0x9988776655443322ULL
+
         if ((round & 3u) == 0u) {
             /* Emit a legitimately signed frame so consumer accepts real data amidst chaos */
             uint32_t plen = 32u + (uint32_t)(seq & 63u);
@@ -413,11 +416,12 @@ static void *hostile_attacker_thread(void *arg)
             ZcBridgeMsgHdr hdr;
             hdr.magic = ZC_BRIDGE_HDR_MAGIC;
             hdr.schema_version = ZC_BRIDGE_SCHEMA_V1;
-            hdr.flags = ZC_BRIDGE_FLAG_FNV1A_TAG;
+            hdr.flags = ZC_BRIDGE_FLAG_POLYMAC_TAG;
             hdr.msg_type = 0x1234u;
             hdr.payload_len = plen;
             hdr.seq = seq++;
-            hdr.payload_tag = zc_bridge_compute_tag(&hdr, valid_payload, plen);
+            hdr.payload_tag = zc_bridge_compute_polymac(
+                &hdr, valid_payload, plen, TOCTOU_POLYMAC_K1, TOCTOU_POLYMAC_K2);
 
             memcpy(raw_hdr, &hdr, sizeof(raw_hdr));
             write_volatile_bytes(vslot + 32u, valid_payload, (size_t)plen);
@@ -428,7 +432,7 @@ static void *hostile_attacker_thread(void *arg)
             ZcBridgeMsgHdr evil;
             evil.magic = ZC_BRIDGE_HDR_MAGIC;
             evil.schema_version = ZC_BRIDGE_SCHEMA_V1;
-            evil.flags = ZC_BRIDGE_FLAG_FNV1A_TAG;
+            evil.flags = ZC_BRIDGE_FLAG_POLYMAC_TAG;
             evil.msg_type = 0x9999u;
             evil.payload_len = 0xFFFFFFFFu;
             evil.seq = 0xDEADBEEFULL;
@@ -446,11 +450,12 @@ static void *hostile_attacker_thread(void *arg)
             ZcBridgeMsgHdr hdr;
             hdr.magic = ZC_BRIDGE_HDR_MAGIC;
             hdr.schema_version = ZC_BRIDGE_SCHEMA_V1;
-            hdr.flags = ZC_BRIDGE_FLAG_FNV1A_TAG;
+            hdr.flags = ZC_BRIDGE_FLAG_POLYMAC_TAG;
             hdr.msg_type = 0x1234u;
             hdr.payload_len = plen;
             hdr.seq = seq++;
-            hdr.payload_tag = zc_bridge_compute_tag(&hdr, valid_payload, plen);
+            hdr.payload_tag = zc_bridge_compute_polymac(
+                &hdr, valid_payload, plen, TOCTOU_POLYMAC_K1, TOCTOU_POLYMAC_K2);
             memcpy(raw_hdr, &hdr, sizeof(raw_hdr));
             write_volatile_bytes(vslot, raw_hdr, sizeof(raw_hdr));
             write_volatile_bytes(vslot + 32u, valid_payload, (size_t)plen);
@@ -486,16 +491,24 @@ static void test_live_adversarial_toctou_attack(void) {
                                   TOCTOU_SLOT_COUNT, TOCTOU_MAX_PAYLOAD,
                                   ZC_BRIDGE_SCHEMA_V1) == ZC_BRIDGE_OK);
 
-    /* Seed one valid frame before starting the chaos storm so accepted >= 1 is guaranteed */
+    /* Verify unkeyed SHM_UNTRUSTED fails closed (no silent FNV-1a fallback) */
     uint8_t seed_buf[48];
     uint32_t j;
     for (j = 0u; j < 48u; ++j) {
         seed_buf[j] = toctou_expected_byte(1u, j);
     }
-    assert(zc_bridge_send(&ch, 0x1234u, ZC_BRIDGE_FLAG_FNV1A_TAG, seed_buf, 48u) == ZC_BRIDGE_OK);
-
     uint8_t priv_buf[TOCTOU_MAX_PAYLOAD];
     ZcBridgeMsgHdr hdr;
+    assert(zc_bridge_send(&ch, 0x1234u, ZC_BRIDGE_FLAG_NONE, seed_buf, 48u) ==
+           ZC_BRIDGE_ERR_AUTH);
+    assert(zc_bridge_recv_untrusted(&ch, priv_buf, sizeof(priv_buf), &hdr) ==
+           ZC_BRIDGE_ERR_AUTH);
+
+    /* Configure keyed PolyMAC authenticator and seed one valid frame */
+    assert(zc_bridge_channel_set_auth_key(&ch, TOCTOU_POLYMAC_K1, TOCTOU_POLYMAC_K2) ==
+           ZC_BRIDGE_OK);
+    assert(zc_bridge_send(&ch, 0x1234u, ZC_BRIDGE_FLAG_NONE, seed_buf, 48u) == ZC_BRIDGE_OK);
+
     assert(zc_bridge_recv_untrusted(&ch, priv_buf, sizeof(priv_buf), &hdr) == ZC_BRIDGE_OK);
     assert(hdr.payload_len == 48u);
     assert(memcmp(priv_buf, seed_buf, 48u) == 0);
@@ -551,7 +564,9 @@ static void test_live_adversarial_toctou_attack(void) {
             assert(hdr.payload_len <= TOCTOU_MAX_PAYLOAD);
             assert(hdr.seq > prev_accepted_seq);
             prev_accepted_seq = hdr.seq;
-            assert(zc_bridge_compute_tag(&hdr, priv_buf, hdr.payload_len) == hdr.payload_tag);
+            assert(zc_bridge_compute_polymac(&hdr, priv_buf, hdr.payload_len,
+                                             TOCTOU_POLYMAC_K1, TOCTOU_POLYMAC_K2) ==
+                   hdr.payload_tag);
             for (j = 0u; j < hdr.payload_len; ++j) {
                 if (priv_buf[j] != toctou_expected_byte(hdr.seq, j)) {
                     corrupted_accepted += 1u;
@@ -563,7 +578,7 @@ static void test_live_adversarial_toctou_attack(void) {
             err_schema += 1u;
         } else if (rc == ZC_BRIDGE_ERR_LEN) {
             err_len += 1u;
-        } else if (rc == ZC_BRIDGE_ERR_TAG) {
+        } else if (rc == ZC_BRIDGE_ERR_TAG || rc == ZC_BRIDGE_ERR_AUTH) {
             err_tag += 1u;
         } else if (rc == ZC_BRIDGE_ERR_REPLAY) {
             err_replay += 1u;
@@ -1421,18 +1436,21 @@ static void run_4way_benchmark(void) {
     printf("  1. OS pipe() (POSIX only)         : N/A on Win32\n");
 #endif
 
-    /* 2. zc bridge shm(untrusted, FNV-1a fused) */
+    /* 2. zc bridge shm(untrusted, fail-closed unkeyed check + PolyMAC alt key) */
     {
         ZcBridgeChannel ch;
         assert(zc_bridge_channel_open(&ch, ZC_BRIDGE_MODE_SHM_UNTRUSTED, 64u, 64u, 1u) ==
                ZC_BRIDGE_OK);
         ZcBridgeMsgHdr hdr;
+        assert(zc_bridge_recv_untrusted(&ch, rx_buf, 64u, &hdr) == ZC_BRIDGE_ERR_AUTH);
+        assert(zc_bridge_channel_set_auth_key(&ch, 0x1122334455667788ULL,
+                                              0x8877665544332211ULL) == ZC_BRIDGE_OK);
         uint64_t acc = 0u;
         uint64_t t0 = now_monotonic_ns();
         uint64_t k;
         for (k = 0u; k < shm_iters; ++k) {
             tx_buf[0] = (uint8_t)(k & 0xFFu);
-            int32_t s = zc_bridge_send(&ch, 1u, ZC_BRIDGE_FLAG_FNV1A_TAG, tx_buf, 64u);
+            int32_t s = zc_bridge_send(&ch, 1u, ZC_BRIDGE_FLAG_NONE, tx_buf, 64u);
             assert(s == ZC_BRIDGE_OK);
             int32_t r = zc_bridge_recv_untrusted(&ch, rx_buf, 64u, &hdr);
             assert(r == ZC_BRIDGE_OK);
@@ -1441,7 +1459,7 @@ static void run_4way_benchmark(void) {
         uint64_t t1 = now_monotonic_ns();
         g_bench_sink ^= acc;
         zc_bridge_channel_close(&ch);
-        print_ns_tenths("2. shm(untrusted, FNV-1a fused)", t1 - t0, shm_iters);
+        print_ns_tenths("2. shm(untrusted, PolyMAC key2)", t1 - t0, shm_iters);
     }
 
     /* 3. zc bridge shm(untrusted, Keyed PolyMAC fused + anti-replay) */

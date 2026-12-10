@@ -845,8 +845,19 @@ static int verify_synthetic_topology_and_reduce(
     /* 2-level NUMA partition coverage + bit-exact reduction over prime N = 131077 */
     const int64_t N = 131077;
     uint32_t active_nodes = zc_numa_setup_node_groups(&sim_pool, eff_p);
+#if !defined(ZC_NUMA_DISABLE_VMEM)
     uint32_t exp_active = (expected_nodes < eff_p) ? expected_nodes : eff_p;
-    ZC_WALL1_ASSERT(active_nodes == exp_active, "active_nodes matches min(nodes, eff_p)");
+#else
+    /* In static fallback (cap<=16), all 16 workers may reside on real NUMA node 0;
+     * verify active_nodes equals the true count of occupied NUMA nodes across 0..eff_p-1! */
+    uint32_t exp_active = 0u;
+    for (uint32_t w = 0u; w < eff_p; ++w) {
+        if (sim_pool.slots[w].numa_node + 1u > exp_active) {
+            exp_active = sim_pool.slots[w].numa_node + 1u;
+        }
+    }
+#endif
+    ZC_WALL1_ASSERT(active_nodes == exp_active, "active_nodes matches real occupied NUMA nodes");
 
     zc_numa_assign_two_level_chunks(
         &sim_pool, 0, N, eff_p, active_nodes, NULL, NULL, ZC_NUMA_SCHED_NUMA);

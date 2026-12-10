@@ -4856,6 +4856,16 @@ def lookupWireTarget (name : String) : Option WireTargetSchema :=
 #print axioms zcvidWireTarget_wf
 #print axioms zcstreamWireTarget_wf
 
+#print axioms u32ToI32_bounds
+#print axioms monotonic_spans_strict_start_lt
+#print axioms strict_rank_reachable_lt
+#print axioms readU8_bounds
+#print axioms readU32LE_bounds
+#print axioms readI32LE_bounds
+#print axioms variantTagsUnique_sound
+#print axioms zcvidDagSchema_primary_tags_unique
+#print axioms minStepBytes_pos
+
 end ZcvidZeroCopyValidatorGen
 
 -- ============================================================================

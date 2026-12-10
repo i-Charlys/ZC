@@ -498,20 +498,29 @@ fn run_bridge_e2e() -> i32 ! i32 {
     }
     bridge_close(ch_t)
 
-    // 2. SHM_UNTRUSTED roundtrip + integrity tag validation
+    // 2. SHM_UNTRUSTED fail-closed unkeyed check + keyed PolyMAC roundtrip
     ch_u := zeroed[ZcBridgeChannel]()
     _ := bridge_open(ch_u, BRIDGE_MODE_SHM_UNTRUSTED, 8u32, 64u32, BRIDGE_SCHEMA_V1) ?
     msg := [0x41u8, 0x42u8, 0x43u8, 0x44u8]
-    _ := bridge_send(ch_u, 42u32, BRIDGE_FLAG_FNV1A_TAG, msg) ?
+    // Unkeyed SHM_UNTRUSTED send MUST fail closed (no weak unkeyed FNV-1a fallback)
+    res_unkeyed := bridge_send(ch_u, 42u32, BRIDGE_FLAG_FNV1A_TAG, msg)
+    switch res_unkeyed {
+        Ok(_) => {
+            bridge_close(ch_u)
+            return Ok(9i32)
+        }
+        Err(_) => {}
+    }
+    _ := bridge_set_auth_key(ch_u, 0xCAFEBABE12345678u64, 0xDEADBEEF87654321u64) ?
+    _ := bridge_send(ch_u, 42u32, BRIDGE_FLAG_POLYMAC_TAG, msg) ?
     priv := [0u8; 4]
     hdr_u := zeroed[ZcBridgeMsgHdr]()
     _ := bridge_recv_untrusted(ch_u, priv, hdr_u) ?
-    if priv[0] != 0x41u8 or priv[3] != 0x44u8 {
+    if priv[0] != 0x41u8 or priv[3] != 0x44u8 or hdr_u.flags != BRIDGE_FLAG_POLYMAC_TAG {
         bridge_close(ch_u)
         return Ok(10i32)
     }
-    _ := bridge_hdr_validate(hdr_u, BRIDGE_SCHEMA_V1, 64u32, priv) ?
-    // Mutating private byte must fail FNV-1a validation
+    // Mutating private byte must fail validation when unkeyed validator checks PolyMAC tag
     priv[3] = 0x45u8
     res_bad := bridge_hdr_validate(hdr_u, BRIDGE_SCHEMA_V1, 64u32, priv)
     switch res_bad {

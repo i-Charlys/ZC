@@ -1,4 +1,4 @@
-"""Bidirectional type checker, Maranget exhaustiveness, and FFI/pointer safety (`SPEC.md` §4.1)."""
+"""Bidirectional type checker, Maranget exhaustiveness, and FFI/pointer safety (`docs/ZC_SYNTAX.md`)."""
 
 from __future__ import annotations
 
@@ -914,6 +914,8 @@ class TypeChecker:
         self._strict_pub_modules: Set[str] = set()
         self._next_var_id: int = 1
         self._assigned: Set[int] = set()
+        self._slice_alias_roots: Dict[int, str] = {}
+        self._slice_alias_has_offset: Set[int] = set()
         self._missing_branch_spans: Dict[int, SourceSpan] = {}
         self._cf_diverged: bool = False
         self._cf_escaped_targets: Set[Optional[int]] = set()
@@ -1343,6 +1345,7 @@ class TypeChecker:
 
         # Wall 3B: enforce `#[deterministic]` purity effect guard (`E5301`)
         self._check_deterministic_fns()
+        self._check_memo_fn_purity()
         self.errors.raise_if_errors()
 
         typed = TypedProgram(
@@ -3019,15 +3022,22 @@ class TypeChecker:
             else:
                 init_ty = self._synth_expr(stmt.init)
             self._bind_let_pattern(stmt.bind, init_ty, stmt.span)
-            if isinstance(stmt.bind, IdentBind) and is_int_type(init_ty):
+            if isinstance(stmt.bind, IdentBind):
                 nb = self._lookup(stmt.bind.name)
                 if nb is not None:
-                    aff = self._extract_guard_affine(stmt.init)
-                    if aff is not None:
-                        if aff[0] is not None and aff[0] != nb.var_id:
-                            self._branch_guards.var_eq_affine[nb.var_id] = (aff[0], aff[1])
-                        elif aff[0] is None:
-                            self._branch_guards.refine_const_bound(nb.var_id, aff[1], aff[1])
+                    if isinstance(init_ty, SliceTy):
+                        aroot = self._extract_slice_alias_root(stmt.init)
+                        if aroot is not None:
+                            self._slice_alias_roots[nb.var_id] = aroot
+                        if self._slice_expr_has_nonzero_offset(stmt.init):
+                            self._slice_alias_has_offset.add(nb.var_id)
+                    if is_int_type(init_ty):
+                        aff = self._extract_guard_affine(stmt.init)
+                        if aff is not None:
+                            if aff[0] is not None and aff[0] != nb.var_id:
+                                self._branch_guards.var_eq_affine[nb.var_id] = (aff[0], aff[1])
+                            elif aff[0] is None:
+                                self._branch_guards.refine_const_bound(nb.var_id, aff[1], aff[1])
             return
 
         if isinstance(stmt, BlockYieldStmt):
@@ -3160,6 +3170,16 @@ class TypeChecker:
                 self._assigned.add(binding.var_id)
                 self._missing_branch_spans.pop(binding.var_id, None)
                 self._branch_guards.invalidate_var(binding.var_id)
+                if isinstance(binding.ty, SliceTy):
+                    aroot = self._extract_slice_alias_root(stmt.value)
+                    if aroot is not None:
+                        self._slice_alias_roots[binding.var_id] = aroot
+                    else:
+                        self._slice_alias_roots.pop(binding.var_id, None)
+                    if self._slice_expr_has_nonzero_offset(stmt.value):
+                        self._slice_alias_has_offset.add(binding.var_id)
+                    else:
+                        self._slice_alias_has_offset.discard(binding.var_id)
                 if is_int_type(binding.ty):
                     aff = self._extract_guard_affine(stmt.value)
                     if aff is not None:
@@ -5048,19 +5068,36 @@ class TypeChecker:
                     message=f"array index must be integer, found `{idx_ty.pretty()}`",
                     span=expr.index.span,
                 )
-            if isinstance(target_ty, FixedArrayTy) and not is_error_type(idx_ty):
+            if isinstance(target_ty, (FixedArrayTy, SliceTy, VarArrayTy)) and not is_error_type(idx_ty):
                 const_idx = self._eval_const_int_expr(expr.index)
                 if const_idx is None and isinstance(expr.index, CastExpr):
-                    const_idx = self._eval_const_int_expr(expr.index.expr)
-                if const_idx is not None and (const_idx < 0 or const_idx >= target_ty.size):
-                    raise ZcError.single(
-                        code="E2050",
-                        message=(
-                            f"static out-of-bounds array index {const_idx} for fixed array "
-                            f"`{target_ty.pretty()}` of length {target_ty.size} (valid range: 0..{target_ty.size})"
-                        ),
-                        span=expr.index.span,
-                    )
+                    raw_c = self._eval_const_int_expr(expr.index.expr)
+                    i_info = int_type_info(idx_ty) if raw_c is not None else None
+                    if raw_c is not None and i_info is not None:
+                        is_signed, bits = i_info
+                        mask = (1 << bits) - 1
+                        trunc = raw_c & mask
+                        if is_signed and (trunc & (1 << (bits - 1))):
+                            trunc -= (1 << bits)
+                        const_idx = trunc
+                if const_idx is not None:
+                    if isinstance(target_ty, FixedArrayTy) and (const_idx < 0 or const_idx >= target_ty.size):
+                        raise ZcError.single(
+                            code="E2050",
+                            message=(
+                                f"static out-of-bounds array index {const_idx} for fixed array "
+                                f"`{target_ty.pretty()}` of length {target_ty.size} (valid range: 0..{target_ty.size})"
+                            ),
+                            span=expr.index.span,
+                        )
+                    if isinstance(target_ty, (SliceTy, VarArrayTy)) and const_idx < 0:
+                        raise ZcError.single(
+                            code="E2050",
+                            message=(
+                                f"static negative out-of-bounds index {const_idx} for `{target_ty.pretty()}`"
+                            ),
+                            span=expr.index.span,
+                        )
             return self._record_expr(expr, target_ty.elem)
 
         if isinstance(expr, SubSliceExpr):
@@ -6134,6 +6171,7 @@ class TypeChecker:
                         self._check_fn_call_args(
                             callee.field, fty, expr.args, expr.span, is_extern=False
                         )
+                        self._check_callable_mut_slice_exclusivity(callee.field, fty, expr.args)
                         self.call_targets[id(expr)] = CallTargetInfo(
                             kind="closure", name=callee.field
                         )
@@ -6165,6 +6203,7 @@ class TypeChecker:
                 self._check_fn_call_args(
                     callee.name, b.ty, expr.args, expr.span, is_extern=False, def_span=b.span
                 )
+                self._check_callable_mut_slice_exclusivity(callee.name, b.ty, expr.args)
                 self.call_targets[id(expr)] = CallTargetInfo(kind="local", name=callee.name)
                 return self._record_expr(expr, b.ty.return_type)
 
@@ -7006,8 +7045,32 @@ class TypeChecker:
                 span=callee.span,
             )
         self._check_fn_call_args("<closure>", callee_ty, expr.args, expr.span, is_extern=False)
+        self._check_callable_mut_slice_exclusivity("<closure>", callee_ty, expr.args)
         self.call_targets[id(expr)] = CallTargetInfo(kind="closure", name="<closure>")
         return self._record_expr(expr, callee_ty.return_type)
+
+    def _check_callable_mut_slice_exclusivity(
+        self, callee_name: str, fn_ty: FnTy, args: Tuple[Expr, ...]
+    ) -> None:
+        """Enforce Law of Exclusivity (`E2012`) on mutable slice arguments to closures/local callables."""
+        closure_mut_paths: List[Tuple[int, Optional[Tuple[Any, ...]], SourceSpan]] = []
+        for idx_c, (arg_c, pty_c) in enumerate(zip(args, fn_ty.params)):
+            if isinstance(pty_c, SliceTy) and pty_c.is_mut:
+                lv_c = arg_c.target if isinstance(arg_c, SubSliceExpr) else arg_c
+                lpath_c = self._extract_lvalue_path(lv_c)
+                for prev_idx_c, prev_path_c, _prev_span_c in closure_mut_paths:
+                    if self._lvalue_paths_may_alias(prev_path_c, lpath_c):
+                        root_c = str(lpath_c[0]) if lpath_c else "<expr>"
+                        raise ZcError.single(
+                            code="E2012",
+                            message=(
+                                f"Law of Exclusivity violation: mutable slice argument `{root_c}` "
+                                f"cannot be passed simultaneously to mutable parameters #{prev_idx_c} and #{idx_c} of `{callee_name}`"
+                            ),
+                            span=arg_c.span,
+                            kind="exclusivity_violation",
+                        )
+                closure_mut_paths.append((idx_c, lpath_c, arg_c.span))
 
     def _with_extern_arg(self, flag: bool, fn):  # type: ignore[no-untyped-def]
         saved = self._in_extern_arg
@@ -7442,13 +7505,144 @@ class TypeChecker:
                 return True
         return False
 
+    def _canonical_buffer_root(self, name: str) -> str:
+        """Resolve a slice variable name to its canonical underlying root buffer name."""
+        b = self._lookup(name)
+        if b is not None and b.var_id in self._slice_alias_roots:
+            return self._slice_alias_roots[b.var_id]
+        return name
+
+    def _extract_slice_alias_root(self, expr: Expr) -> Optional[str]:
+        """Extract the canonical underlying buffer root name for a slice initializer expression."""
+        cur = expr
+        while isinstance(cur, SubSliceExpr):
+            cur = cur.target
+        if isinstance(cur, IdentExpr):
+            return self._canonical_buffer_root(cur.name)
+        root, _ = self._lvalue_root_and_first_index(cur)
+        if root is not None:
+            return self._canonical_buffer_root(root)
+        return None
+
+    def _slice_expr_has_nonzero_offset(self, expr: Expr) -> bool:
+        """Return True if a slice initializer shifts the base pointer by a non-zero or dynamic offset."""
+        cur = expr
+        while isinstance(cur, SubSliceExpr):
+            if cur.start is not None:
+                c_start = self._eval_const_int_expr(cur.start)
+                if c_start is None or c_start != 0:
+                    return True
+            cur = cur.target
+        if isinstance(cur, IdentExpr):
+            b = self._lookup(cur.name)
+            if b is not None and b.var_id in self._slice_alias_has_offset:
+                return True
+        return False
+
+    def _check_memo_fn_purity(self) -> None:
+        """Verify that `#[memo]` / `#[memo_ring]` functions are pure (no extern/I/O/raw/global mutation)."""
+        impure_builtins = frozenset(
+            ("print", "println", "stdout_write", "stderr_write", "push", "pop", "send", "recv", "try_recv")
+        )
+        for finfo in self.fns.values():
+            if not any(a.name in ("memo", "memo_ring") for a in finfo.attrs):
+                continue
+            fdef = finfo.ast_node
+
+            def _walk_pure(node: object) -> None:
+                if node is None:
+                    return
+                if isinstance(node, RawBlockExpr):
+                    raise ZcError.single(
+                        code="E2051",
+                        message=f"`#[memo]` / `#[memo_ring]` function `{fdef.name}` cannot contain `raw {{}}` blocks",
+                        span=node.span,
+                    )
+                if isinstance(node, CallExpr):
+                    ct = self.call_targets.get(id(node))
+                    if ct is not None:
+                        if ct.kind == "extern":
+                            raise ZcError.single(
+                                code="E2051",
+                                message=f"`#[memo]` / `#[memo_ring]` function `{fdef.name}` cannot call `extern` function `{ct.name}`",
+                                span=node.span,
+                            )
+                        if ct.kind == "builtin" and ct.name in impure_builtins:
+                            raise ZcError.single(
+                                code="E2051",
+                                message=f"`#[memo]` / `#[memo_ring]` function `{fdef.name}` cannot call impure builtin `{ct.name}`",
+                                span=node.span,
+                            )
+                        if ct.kind == "closure":
+                            raise ZcError.single(
+                                code="E2051",
+                                message=f"`#[memo]` / `#[memo_ring]` function `{fdef.name}` cannot call closures",
+                                span=node.span,
+                            )
+                    _walk_pure(node.callee)
+                    for a in node.args:
+                        _walk_pure(a)
+                    return
+                if isinstance(node, Block):
+                    for s in node.stmts:
+                        _walk_pure(s)
+                    _walk_pure(node.tail_expr)
+                elif isinstance(node, LetStmt):
+                    _walk_pure(node.init)
+                elif isinstance(node, AssignStmt):
+                    _walk_pure(node.target)
+                    _walk_pure(node.value)
+                elif isinstance(node, ReturnStmt):
+                    _walk_pure(node.value)
+                elif isinstance(node, ExprStmt):
+                    _walk_pure(node.expr)
+                elif isinstance(node, IfExpr):
+                    for ci in node.cond_inits:
+                        _walk_pure(ci.init)
+                    _walk_pure(node.cond)
+                    _walk_pure(node.then_block)
+                    _walk_pure(node.else_branch)
+                elif isinstance(node, (WhileStmt, ForStmt, ParForStmt)):
+                    if isinstance(node, WhileStmt):
+                        for ci in node.cond_inits:
+                            _walk_pure(ci.init)
+                        _walk_pure(node.cond)
+                    else:
+                        _walk_pure(node.start)
+                        _walk_pure(node.end)
+                    _walk_pure(node.body)
+                elif isinstance(node, BinExpr):
+                    _walk_pure(node.left)
+                    _walk_pure(node.right)
+                elif isinstance(node, UnaryExpr):
+                    _walk_pure(node.operand)
+                elif isinstance(node, TernaryExpr):
+                    _walk_pure(node.cond)
+                    _walk_pure(node.then_expr)
+                    _walk_pure(node.else_expr)
+                elif isinstance(node, CastExpr):
+                    _walk_pure(node.expr)
+                elif isinstance(node, IndexExpr):
+                    _walk_pure(node.target)
+                    _walk_pure(node.index)
+                elif isinstance(node, FieldExpr):
+                    _walk_pure(node.target)
+                elif isinstance(node, MatchExpr):
+                    _walk_pure(node.scrutinee)
+                    for arm in node.arms:
+                        _walk_pure(arm.body)
+
+            _walk_pure(fdef.body)
+
     def _lvalue_paths_may_alias(
         self, p1: Optional[Tuple[Any, ...]], p2: Optional[Tuple[Any, ...]]
     ) -> bool:
-        """Return True iff two lvalue paths may refer to overlapping memory locations."""
+        """Return True iff two lvalue paths may refer to overlapping memory locations (fail-closed)."""
         if p1 is None or p2 is None or not p1 or not p2:
-            return False
-        if p1[0] != p2[0]:
+            return True
+        r1 = self._canonical_buffer_root(str(p1[0]))
+        r2 = self._canonical_buffer_root(str(p2[0]))
+        if r1 != r2:
             return False
         for s1, s2 in zip(p1[1:], p2[1:]):
             if s1[0] in ("ic", "idyn") and s2[0] in ("ic", "idyn"):
@@ -8553,11 +8747,143 @@ class TypeChecker:
         allow_array_writes: bool,
         construct: str,
         start_nonneg: bool = False,
+        is_gpu: bool = False,
     ) -> None:
         """Verify data-race freedom of `par for` (exact Farkas/Bilinear/Tiled test) or `par reduce` (strict purity)."""
         # Access entries: (arr_name, is_write, desc_or_none, span)
         accesses: List[Tuple[str, bool, Optional[Tuple[Any, ...]], SourceSpan]] = []
         write_index_ids: Set[int] = set()
+        # Conservative map of local variables that alias an outer buffer (even after reassignment)
+        local_outer_aliases: Dict[str, str] = {}
+
+        def _expr_outer_alias_root(
+            ex: Optional[Expr],
+            lnames: Set[str],
+            lexprs: Dict[str, Optional[Expr]],
+            seen: Optional[Set[str]] = None,
+        ) -> Optional[str]:
+            if ex is None:
+                return None
+            cur: Expr = ex
+            while isinstance(cur, SubSliceExpr):
+                cur = cur.target
+            r, _ = self._lvalue_root_and_first_index(cur)
+            if r is None:
+                return None
+            if r not in lnames and r in outer_names:
+                return self._canonical_buffer_root(r)
+            if r in local_outer_aliases:
+                return local_outer_aliases[r]
+            if r in lnames:
+                vis = set(seen) if seen is not None else set()
+                if r in vis:
+                    return None
+                vis.add(r)
+                return _expr_outer_alias_root(lexprs.get(r), lnames, lexprs, vis)
+            return None
+
+        def _resolve_par_root(
+            r: Optional[str],
+            lnames: Set[str],
+            lexprs: Dict[str, Optional[Expr]],
+        ) -> Tuple[Optional[str], bool]:
+            if r is None:
+                return (None, False)
+            if r not in lnames and r in outer_names:
+                b_out = self._lookup(r)
+                has_off = b_out is not None and b_out.var_id in self._slice_alias_has_offset
+                return (self._canonical_buffer_root(r), has_off)
+            if r in lnames:
+                alias_r = _expr_outer_alias_root(lexprs.get(r), lnames, lexprs)
+                if alias_r is not None:
+                    return (alias_r, True)
+                if r in local_outer_aliases:
+                    return (local_outer_aliases[r], True)
+            return (None, False)
+
+        # Transitive impurity check for helper functions called inside `par for` / `par reduce`
+        impure_fn_cache: Dict[str, Optional[str]] = {}
+
+        def _fn_par_impurity_reason(fn_name: str, visiting: Set[str]) -> Optional[str]:
+            if fn_name in impure_fn_cache:
+                return impure_fn_cache[fn_name]
+            if fn_name in visiting or fn_name not in self.fns:
+                return None
+            visiting.add(fn_name)
+            fi = self.fns[fn_name]
+            if any(a.name in ("memo", "memo_ring") for a in fi.attrs):
+                impure_fn_cache[fn_name] = f"`#[memo]` / `#[memo_ring]` function `{fn_name}` (non-atomic static cache)"
+                return impure_fn_cache[fn_name]
+            reason: Optional[str] = None
+
+            def _scan_body(n: object) -> None:
+                nonlocal reason
+                if reason is not None or n is None:
+                    return
+                if isinstance(n, RawBlockExpr):
+                    reason = f"`raw {{}}` inside `{fn_name}`"
+                    return
+                if isinstance(n, CallExpr):
+                    ct_sub = self.call_targets.get(id(n))
+                    if ct_sub is not None:
+                        if ct_sub.kind in ("extern", "closure", "local"):
+                            reason = f"`{ct_sub.kind}` call `{ct_sub.name}` inside `{fn_name}`"
+                            return
+                        if ct_sub.kind == "fn" and ct_sub.name in self.fns:
+                            sub_r = _fn_par_impurity_reason(ct_sub.name, visiting)
+                            if sub_r is not None:
+                                reason = f"transitive call to {sub_r}"
+                                return
+                    _scan_body(n.callee)
+                    for a in n.args:
+                        _scan_body(a)
+                    return
+                if isinstance(n, Block):
+                    for s in n.stmts:
+                        _scan_body(s)
+                    _scan_body(n.tail_expr)
+                elif isinstance(n, LetStmt):
+                    _scan_body(n.init)
+                elif isinstance(n, AssignStmt):
+                    _scan_body(n.target)
+                    _scan_body(n.value)
+                elif isinstance(n, ReturnStmt):
+                    _scan_body(n.value)
+                elif isinstance(n, ExprStmt):
+                    _scan_body(n.expr)
+                elif isinstance(n, IfExpr):
+                    for ci in n.cond_inits:
+                        _scan_body(ci.init)
+                    _scan_body(n.cond)
+                    _scan_body(n.then_block)
+                    _scan_body(n.else_branch)
+                elif isinstance(n, (WhileStmt, ForStmt, ParForStmt)):
+                    _scan_body(n.body)
+                elif isinstance(n, BinExpr):
+                    _scan_body(n.left)
+                    _scan_body(n.right)
+                elif isinstance(n, UnaryExpr):
+                    _scan_body(n.operand)
+                elif isinstance(n, TernaryExpr):
+                    _scan_body(n.cond)
+                    _scan_body(n.then_expr)
+                    _scan_body(n.else_expr)
+                elif isinstance(n, CastExpr):
+                    _scan_body(n.expr)
+                elif isinstance(n, IndexExpr):
+                    _scan_body(n.target)
+                    _scan_body(n.index)
+                elif isinstance(n, FieldExpr):
+                    _scan_body(n.target)
+                elif isinstance(n, MatchExpr):
+                    _scan_body(n.scrutinee)
+                    for arm in n.arms:
+                        _scan_body(arm.body)
+
+            _scan_body(fi.ast_node.body)
+            visiting.discard(fn_name)
+            impure_fn_cache[fn_name] = reason
+            return reason
 
         def _extract_local_guards(
             cond: Expr,
@@ -8627,6 +8953,9 @@ class TypeChecker:
                     aff = self._extract_par_affine(st.init, loop_var, local_affine)
                     local_affine[st.bind.name] = aff
                     local_exprs[st.bind.name] = st.init
+                    ar = _expr_outer_alias_root(st.init, local_names, local_exprs)
+                    if ar is not None:
+                        local_outer_aliases[st.bind.name] = ar
                 else:
                     for bn in bnames:
                         local_affine[bn] = None
@@ -8641,13 +8970,14 @@ class TypeChecker:
 
             if isinstance(st, AssignStmt):
                 root, first_idx = self._lvalue_root_and_first_index(st.target)
-                if root is not None and root not in local_names and root in outer_names:
+                eff_root, via_local_alias = _resolve_par_root(root, local_names, local_exprs)
+                if eff_root is not None and (not via_local_alias or first_idx is not None):
                     if not allow_array_writes:
                         raise ZcError.single(
                             code="E5101",
                             message=(
                                 f"data race in `{construct}`: reduction body must be pure and "
-                                f"cannot mutate outer variable `{root}`"
+                                f"cannot mutate outer variable `{eff_root}`"
                             ),
                             span=st.span,
                             hint="compute each iteration's contribution purely without mutating outer state",
@@ -8657,14 +8987,15 @@ class TypeChecker:
                         raise ZcError.single(
                             code="E5101",
                             message=(
-                                f"data race in `par for`: cannot mutate outer scalar variable `{root}` "
+                                f"data race in `par for`: cannot mutate outer scalar variable `{eff_root}` "
                                 "across parallel iterations"
                             ),
                             span=st.span,
                             hint=f"use `par reduce({op_hint}) {loop_var} in ... {{ ... }}` for deterministic parallel reduction",
                         )
-                    # Array/slice element write on outer buffer `root[idx]`
-                    desc = self._extract_par_index_desc(
+                    # Array/slice element write on outer buffer `eff_root[idx]`
+                    # If accessed through a local slice alias `mut s := outer[..]`, conservatively treat index as non-affine!
+                    desc = None if via_local_alias else self._extract_par_index_desc(
                         first_idx.index,
                         loop_var,
                         local_affine,
@@ -8675,13 +9006,18 @@ class TypeChecker:
                         local_names,
                         start_nonneg,
                     )
-                    accesses.append((root, True, desc, st.span))
+                    accesses.append((eff_root, True, desc, st.span))
                     write_index_ids.add(id(first_idx))
                     # Walk sub-expressions inside target index (e.g. `idx[i]` in `a[idx[i]] = 1`)
                     _walk_expr(first_idx.index, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                     _walk_expr(st.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                     return
 
+                # Track local slice reassignment to an outer buffer alias
+                if root is not None and first_idx is None and root in local_names:
+                    ar2 = _expr_outer_alias_root(st.value, local_names, local_exprs)
+                    if ar2 is not None:
+                        local_outer_aliases[root] = ar2
                 # Local variable mutation inside loop body: invalidate its affine/expr alias
                 if root is not None and root in local_affine:
                     local_affine[root] = None
@@ -8775,8 +9111,9 @@ class TypeChecker:
             if isinstance(e, IndexExpr):
                 if id(e) not in write_index_ids:
                     root, _ = self._lvalue_root_and_first_index(e.target)
-                    if root is not None and root not in local_names and root in outer_names:
-                        desc = self._extract_par_index_desc(
+                    eff_root, via_local_alias = _resolve_par_root(root, local_names, local_exprs)
+                    if eff_root is not None:
+                        desc = None if via_local_alias else self._extract_par_index_desc(
                             e.index,
                             loop_var,
                             local_affine,
@@ -8787,37 +9124,62 @@ class TypeChecker:
                             local_names,
                             start_nonneg,
                         )
-                        accesses.append((root, False, desc, e.span))
+                        accesses.append((eff_root, False, desc, e.span))
                 _walk_expr(e.target, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 _walk_expr(e.index, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
                 return
             if isinstance(e, CallExpr):
                 ct = self.call_targets.get(id(e))
-                # Reject mutating builtins (`push`, `pop`, `send`, `recv`, `try_recv`) on outer vars
+                # Reject mutating builtins (`push`, `pop`, `send`, `recv`, `try_recv`) on outer vars / aliases
                 if ct is not None and ct.kind == "builtin" and ct.name in ("push", "pop", "send", "recv", "try_recv"):
                     if e.args:
                         arg_root, _ = self._lvalue_root_and_first_index(e.args[0])
-                        if arg_root is not None and arg_root not in local_names and arg_root in outer_names:
+                        eff_arg, _ = _resolve_par_root(arg_root, local_names, local_exprs)
+                        if eff_arg is not None:
                             raise ZcError.single(
                                 code="E5101",
                                 message=(
                                     f"data race in `{construct}`: cannot call `{ct.name}` on outer "
-                                    f"variable `{arg_root}` across parallel iterations"
+                                    f"variable `{eff_arg}` across parallel iterations"
                                 ),
                                 span=e.span,
                             )
-                # Reject passing outer variables to `mut` parameters of callees
+                # Reject `extern`, `closure`, and `local` callable invocations inside `par for` / `par reduce`
+                if ct is not None and ct.kind in ("extern", "closure", "local"):
+                    raise ZcError.single(
+                        code="E5101",
+                        message=(
+                            f"data race in `{construct}`: cannot invoke `{ct.kind}` `{ct.name}` "
+                            "inside parallel loop (side effects / aliasing cannot be proved race-free)"
+                        ),
+                        span=e.span,
+                    )
+                # Reject direct or transitive `#[memo]`/`raw`/`extern`/closure calls and `mut`/`by_ref` args
                 if ct is not None and ct.kind == "fn" and ct.name in self.fns:
                     callee_info = self.fns[ct.name]
+                    imp_reason = _fn_par_impurity_reason(ct.name, set())
+                    if imp_reason is not None:
+                        raise ZcError.single(
+                            code="E5101",
+                            message=(
+                                f"data race in `{construct}`: cannot call `{ct.name}` "
+                                f"({imp_reason}) across parallel iterations"
+                            ),
+                            span=e.span,
+                        )
                     for pinfo, aexpr in zip(callee_info.params, e.args):
-                        if pinfo.is_mut:
+                        is_mut_param = pinfo.is_mut or pinfo.by_ref or (isinstance(pinfo.ty, SliceTy) and pinfo.ty.is_mut)
+                        if is_mut_param:
                             arg_root, _ = self._lvalue_root_and_first_index(aexpr)
-                            if arg_root is not None and arg_root not in local_names and arg_root in outer_names:
+                            eff_arg, _ = _resolve_par_root(arg_root, local_names, local_exprs)
+                            if eff_arg is None:
+                                eff_arg = _expr_outer_alias_root(aexpr, local_names, local_exprs)
+                            if eff_arg is not None:
                                 raise ZcError.single(
                                     code="E5101",
                                     message=(
-                                        f"data race in `{construct}`: cannot pass outer variable `{arg_root}` "
-                                        f"as `mut` argument to `{ct.name}` across parallel iterations"
+                                        f"data race in `{construct}`: cannot pass outer variable `{eff_arg}` "
+                                        f"as `mut` / `&` argument to `{ct.name}` across parallel iterations"
                                     ),
                                     span=aexpr.span,
                                 )
@@ -8827,7 +9189,15 @@ class TypeChecker:
                 return
             if isinstance(e, Block):
                 _walk_block(e, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
-            elif isinstance(e, (RegionExpr, RawBlockExpr)):
+            elif isinstance(e, RawBlockExpr):
+                if not is_gpu:
+                    raise ZcError.single(
+                        code="E5101",
+                        message=f"data race in `{construct}`: `raw {{}}` blocks are forbidden inside parallel loops",
+                        span=e.span,
+                    )
+                _walk_block(e.body, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+            elif isinstance(e, RegionExpr):
                 _walk_block(e.body, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
             elif isinstance(e, IfExpr):
                 il = set(local_names)
@@ -9621,6 +9991,7 @@ class TypeChecker:
             allow_array_writes=True,
             construct="par for",
             start_nonneg=start_nonneg,
+            is_gpu=stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"),
         )
         if stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
             self._check_gpu_admissibility(

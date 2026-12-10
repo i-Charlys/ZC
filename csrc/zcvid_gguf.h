@@ -737,22 +737,56 @@ static inline int32_t zc_gguf_parse_buffer(
             }
             out_file->alignment = (uint32_t)a;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.embedding_length")) {
+            if ((m->type != ZC_GGUF_META_UINT32 && m->type != ZC_GGUF_META_UINT64) ||
+                m->u64_val > (uint64_t)UINT32_MAX) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->dim = (uint32_t)m->u64_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.feed_forward_length")) {
+            if ((m->type != ZC_GGUF_META_UINT32 && m->type != ZC_GGUF_META_UINT64) ||
+                m->u64_val > (uint64_t)UINT32_MAX) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->hidden_dim = (uint32_t)m->u64_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.attention.head_count")) {
+            if ((m->type != ZC_GGUF_META_UINT32 && m->type != ZC_GGUF_META_UINT64) ||
+                m->u64_val > (uint64_t)UINT32_MAX) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->num_q_heads = (uint32_t)m->u64_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.attention.head_count_kv")) {
+            if ((m->type != ZC_GGUF_META_UINT32 && m->type != ZC_GGUF_META_UINT64) ||
+                m->u64_val > (uint64_t)UINT32_MAX) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->num_kv_heads = (uint32_t)m->u64_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.block_count")) {
+            if ((m->type != ZC_GGUF_META_UINT32 && m->type != ZC_GGUF_META_UINT64) ||
+                m->u64_val > (uint64_t)UINT32_MAX) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->num_layers = (uint32_t)m->u64_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.vocab_size")) {
+            if ((m->type != ZC_GGUF_META_UINT32 && m->type != ZC_GGUF_META_UINT64) ||
+                m->u64_val > (uint64_t)UINT32_MAX) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->vocab_size = (uint32_t)m->u64_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "zc.quant_type")) {
+            if ((m->type != ZC_GGUF_META_UINT32 && m->type != ZC_GGUF_META_UINT64) ||
+                m->u64_val > (uint64_t)UINT32_MAX) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->quant_type = (uint32_t)m->u64_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.attention.layer_norm_rms_epsilon")) {
+            if (m->type != ZC_GGUF_META_FLOAT32) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->rms_eps = m->f32_val;
         } else if (zc_gguf_str_eq(m->key, m->key_len, "llama.rope.freq_base")) {
+            if (m->type != ZC_GGUF_META_FLOAT32) {
+                return ZC_GGUF_ERR_FORMAT;
+            }
             out_file->rope_theta = m->f32_val;
         }
     }
@@ -864,7 +898,10 @@ typedef struct ZcGgufWriter {
 } ZcGgufWriter;
 
 static inline int32_t zc_gguf_wr_bytes(ZcGgufWriter *w, const void *src, size_t n) {
-    if (n > (w->cap - w->pos)) {
+    if (w == NULL || w->buf == NULL || (n > 0u && src == NULL)) {
+        return ZC_GGUF_ERR_ARG;
+    }
+    if (w->pos > w->cap || n > (w->cap - w->pos)) {
         return ZC_GGUF_ERR_SCRATCH;
     }
     if (n > 0u) {
@@ -875,7 +912,10 @@ static inline int32_t zc_gguf_wr_bytes(ZcGgufWriter *w, const void *src, size_t 
 }
 
 static inline int32_t zc_gguf_wr_u32(ZcGgufWriter *w, uint32_t v) {
-    if (4u > (w->cap - w->pos)) {
+    if (w == NULL || w->buf == NULL) {
+        return ZC_GGUF_ERR_ARG;
+    }
+    if (w->pos > w->cap || 4u > (w->cap - w->pos)) {
         return ZC_GGUF_ERR_SCRATCH;
     }
     zc_gguf_store_u32_le(w->buf + w->pos, v);
@@ -884,7 +924,10 @@ static inline int32_t zc_gguf_wr_u32(ZcGgufWriter *w, uint32_t v) {
 }
 
 static inline int32_t zc_gguf_wr_u64(ZcGgufWriter *w, uint64_t v) {
-    if (8u > (w->cap - w->pos)) {
+    if (w == NULL || w->buf == NULL) {
+        return ZC_GGUF_ERR_ARG;
+    }
+    if (w->pos > w->cap || 8u > (w->cap - w->pos)) {
         return ZC_GGUF_ERR_SCRATCH;
     }
     zc_gguf_store_u64_le(w->buf + w->pos, v);
@@ -893,7 +936,10 @@ static inline int32_t zc_gguf_wr_u64(ZcGgufWriter *w, uint64_t v) {
 }
 
 static inline int32_t zc_gguf_wr_f32(ZcGgufWriter *w, float v) {
-    if (4u > (w->cap - w->pos)) {
+    if (w == NULL || w->buf == NULL) {
+        return ZC_GGUF_ERR_ARG;
+    }
+    if (w->pos > w->cap || 4u > (w->cap - w->pos)) {
         return ZC_GGUF_ERR_SCRATCH;
     }
     zc_gguf_store_f32_le(w->buf + w->pos, v);
@@ -902,6 +948,9 @@ static inline int32_t zc_gguf_wr_f32(ZcGgufWriter *w, float v) {
 }
 
 static inline int32_t zc_gguf_wr_str(ZcGgufWriter *w, const char *s) {
+    if (w == NULL || s == NULL) {
+        return ZC_GGUF_ERR_ARG;
+    }
     size_t slen = strlen(s);
     int32_t rc = zc_gguf_wr_u64(w, (uint64_t)slen);
     if (rc != ZC_GGUF_OK) { return rc; }
@@ -1996,12 +2045,16 @@ static inline int32_t zc_llm_session_init(
     }
     sess->tok_embd_raw = ti->data;
 
+    if (gf->dim == 0u || (uint64_t)gf->vocab_size > (uint64_t)SIZE_MAX / (uint64_t)gf->dim) {
+        return ZC_GGUF_ERR_OVERFLOW;
+    }
+    size_t lm_elems = (size_t)gf->vocab_size * (size_t)gf->dim;
     /* Unpack RMSNorm weights & lm_head via memcpy into typed float_pool (strict-aliasing safe!) */
     attn_nw = zc_llm_pool_alloc_f32(ws->float_pool, ws->float_pool_cap, &f_used, (size_t)gf->dim);
     ffn_nw  = zc_llm_pool_alloc_f32(ws->float_pool, ws->float_pool_cap, &f_used, (size_t)gf->dim);
     out_nw  = zc_llm_pool_alloc_f32(ws->float_pool, ws->float_pool_cap, &f_used, (size_t)gf->dim);
     lm_w    = zc_llm_pool_alloc_f32(
-        ws->float_pool, ws->float_pool_cap, &f_used, (size_t)gf->vocab_size * (size_t)gf->dim
+        ws->float_pool, ws->float_pool_cap, &f_used, lm_elems
     );
     if (attn_nw == NULL || ffn_nw == NULL || out_nw == NULL || lm_w == NULL) {
         return ZC_GGUF_ERR_SCRATCH;
@@ -2258,6 +2311,7 @@ static inline int32_t zc_llm_forward_hidden(
     /* 4. Pack K into PolarQuant L=4 KV-Cache (`ZcKvPolarPage`) + store V */
     page_idx = pos / ZC_KV_PAGE_TOKENS;
     slot = pos % ZC_KV_PAGE_TOKENS;
+    uint32_t prev_valid_tokens = sess->kv_pages[page_idx].valid_tokens;
     {
         ZcKvPolarPage *pg = &sess->kv_pages[page_idx];
         uint32_t blk;
@@ -2272,7 +2326,6 @@ static inline int32_t zc_llm_forward_hidden(
         pg->valid_tokens = slot + 1u;
     }
     memcpy(sess->v_cache + ((size_t)pos * (size_t)kv_dim), v_buf, (size_t)kv_dim * sizeof(float));
-    sess->seq_len += 1u;
 
     /* 5. PolarQuant Online Flash-Decoding GQA Attention */
     num_active_pages = page_idx + 1u;
@@ -2296,6 +2349,7 @@ static inline int32_t zc_llm_forward_hidden(
             uint32_t t;
             if (zc_kv_polar_page_attention_scores(
                     &sess->kv_pages[p], qh_ptr, kvh, inv_sqrt_hd, page_scores) != ZC_FABRIC_OK) {
+                sess->kv_pages[page_idx].valid_tokens = prev_valid_tokens;
                 return ZC_GGUF_ERR_FORMAT;
             }
             for (t = 0u; t < ntok; ++t) {
@@ -2330,28 +2384,31 @@ static inline int32_t zc_llm_forward_hidden(
 
     /* 6. Output projection + Residual 1 */
     rc = zc_gguf_linear_gemv(&sess->w_o, attn_out, proj_buf);
-    if (rc != ZC_GGUF_OK) { return rc; }
+    if (rc != ZC_GGUF_OK) { sess->kv_pages[page_idx].valid_tokens = prev_valid_tokens; return rc; }
     for (i = 0u; i < dim; ++i) {
         resid1[i] = x_in[i] + proj_buf[i];
     }
 
     /* 7. Pre-FFN RMSNorm + Quantized SwiGLU FFN + Residual 2 */
     zc_ai_rmsnorm(resid1, sess->ffn_norm_w, x_norm, dim, sess->rms_eps);
-    rc = zc_gguf_linear_gemv(&sess->w_gate, x_norm, gate_buf); if (rc != ZC_GGUF_OK) { return rc; }
-    rc = zc_gguf_linear_gemv(&sess->w_up, x_norm, up_buf);     if (rc != ZC_GGUF_OK) { return rc; }
+    rc = zc_gguf_linear_gemv(&sess->w_gate, x_norm, gate_buf);
+    if (rc != ZC_GGUF_OK) { sess->kv_pages[page_idx].valid_tokens = prev_valid_tokens; return rc; }
+    rc = zc_gguf_linear_gemv(&sess->w_up, x_norm, up_buf);
+    if (rc != ZC_GGUF_OK) { sess->kv_pages[page_idx].valid_tokens = prev_valid_tokens; return rc; }
     for (i = 0u; i < hidden_dim; ++i) {
         float g = gate_buf[i];
         float sig = 1.0f / (1.0f + zc_ai_expf(-g));
         gate_buf[i] = (g * sig) * up_buf[i];
     }
     rc = zc_gguf_linear_gemv(&sess->w_down, gate_buf, proj_buf);
-    if (rc != ZC_GGUF_OK) { return rc; }
+    if (rc != ZC_GGUF_OK) { sess->kv_pages[page_idx].valid_tokens = prev_valid_tokens; return rc; }
     for (i = 0u; i < dim; ++i) {
         x_norm[i] = resid1[i] + proj_buf[i];
     }
 
-    /* 8. Final RMSNorm */
+    /* 8. Final RMSNorm & commit seq_len only after attention + FFN succeed */
     zc_ai_rmsnorm(x_norm, sess->output_norm_w, out_hidden, dim, sess->rms_eps);
+    sess->seq_len += 1u;
     return ZC_GGUF_OK;
 }
 

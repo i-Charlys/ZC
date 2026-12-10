@@ -617,4 +617,16 @@ theorem contract_farkas_elision_sound (A : List (List Int)) (b c p x : List Int)
 #print axioms contract_seq_chain_sound
 #print axioms contract_farkas_elision_sound
 
+#print axioms dot_scaleVec_left
+#print axioms dot_addVec_left
+#print axioms dot_of_vecEquiv_zero
+#print axioms dot_congr_vecEquiv
+#print axioms farkas_combine_le
+#print axioms int_le_ediv_of_mul_le
+#print axioms checkNonnegVec_sound
+#print axioms checkVecEquivLen_getCoeff
+#print axioms getCoeff_eq_zero_of_ge
+#print axioms checkVecEquiv_sound
+#print axioms decreases_acc_bound
+
 end ZcvidContractCert

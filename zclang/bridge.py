@@ -1070,15 +1070,91 @@ def _find_decl_line_span(source: str, filename: str, name: str, *, is_fn: bool =
 
 
 def _extract_c_param_size_t_flags(source: str, fn_name: str) -> List[bool]:
-    """Detect which parameters in a C prototype were declared with `size_t`."""
-    m = re.search(rf"\b{re.escape(fn_name)}\s*\(([^)]*)\)", source, re.S)
+    """Detect which parameters in a C prototype were declared with `size_t` (comment & nested-paren safe)."""
+    cleaned = re.sub(r"//[^\n]*", "", source)
+    cleaned = re.sub(r"/\*.*?\*/", " ", cleaned, flags=re.S)
+    m = re.search(rf"\b{re.escape(fn_name)}\s*\(", cleaned)
     if m is None:
         return []
-    body = m.group(1).strip()
-    if not body or body == "void":
+    # Extract balanced parameter list
+    idx = m.end()
+    depth = 1
+    parts: List[str] = []
+    cur_start = idx
+    while idx < len(cleaned) and depth > 0:
+        ch = cleaned[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                parts.append(cleaned[cur_start:idx].strip())
+                break
+        elif ch == "," and depth == 1:
+            parts.append(cleaned[cur_start:idx].strip())
+            cur_start = idx + 1
+        idx += 1
+    if not parts or (len(parts) == 1 and (not parts[0] or parts[0] == "void")):
         return []
-    parts = [p.strip() for p in body.split(",")]
     return [bool(re.search(r"\bsize_t\b", p)) for p in parts]
+
+
+def _eval_c_enum_const_expr(expr: str, env: Dict[str, int]) -> Optional[int]:
+    """Safely evaluate a C integer constant expression (`1 << 2`, `A + 1`, `~0`, etc.)."""
+    import ast as _pyast
+
+    sanitized = re.sub(r"\b(0[xXbBoO][0-9a-fA-F_]+|\d+)[uUlL]+\b", r"\1", expr.strip())
+    # Convert C octal literals like `010` only if needed; Python handles `0x`, `0b`, decimal cleanly
+    try:
+        tree = _pyast.parse(sanitized, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _ev(node: _pyast.AST) -> Optional[int]:
+        if isinstance(node, _pyast.Expression):
+            return _ev(node.body)
+        if isinstance(node, _pyast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return int(node.value)
+        if isinstance(node, _pyast.Name):
+            return env.get(node.id)
+        if isinstance(node, _pyast.UnaryOp):
+            v = _ev(node.operand)
+            if v is None:
+                return None
+            if isinstance(node.op, _pyast.UAdd):
+                return +v
+            if isinstance(node.op, _pyast.USub):
+                return -v
+            if isinstance(node.op, _pyast.Invert):
+                return ~v
+            return None
+        if isinstance(node, _pyast.BinOp):
+            lv, rv = _ev(node.left), _ev(node.right)
+            if lv is None or rv is None:
+                return None
+            if isinstance(node.op, _pyast.Add):
+                return lv + rv
+            if isinstance(node.op, _pyast.Sub):
+                return lv - rv
+            if isinstance(node.op, _pyast.Mult):
+                return lv * rv
+            if isinstance(node.op, (_pyast.Div, _pyast.FloorDiv)):
+                return None if rv == 0 else int(lv / rv)
+            if isinstance(node.op, _pyast.Mod):
+                return None if rv == 0 else (lv - int(lv / rv) * rv)
+            if isinstance(node.op, _pyast.LShift):
+                return None if (rv < 0 or rv > 63) else (lv << rv)
+            if isinstance(node.op, _pyast.RShift):
+                return None if (rv < 0 or rv > 63) else (lv >> rv)
+            if isinstance(node.op, _pyast.BitOr):
+                return lv | rv
+            if isinstance(node.op, _pyast.BitAnd):
+                return lv & rv
+            if isinstance(node.op, _pyast.BitXor):
+                return lv ^ rv
+        return None
+
+    return _ev(tree)
 
 
 def _extract_c_enums(source: str, filename: str) -> List[BridgeEnum]:
@@ -1105,7 +1181,9 @@ def _extract_c_enums(source: str, filename: str) -> List[BridgeEnum]:
         seen.add(ename)
         line_no = cleaned[: m.start()].count("\n") + 1
         variants: List[BridgeEnumVariant] = []
+        env_vals: Dict[str, int] = {}
         cur_val = 0
+        valid_enum = True
         for raw_entry in body.split(","):
             entry = raw_entry.strip()
             if not entry:
@@ -1113,17 +1191,18 @@ def _extract_c_enums(source: str, filename: str) -> List[BridgeEnum]:
             if "=" in entry:
                 vname, vexpr = entry.split("=", 1)
                 vname = vname.strip()
-                vexpr = vexpr.strip().rstrip("uUlL")
-                try:
-                    cur_val = int(vexpr, 0)
-                except ValueError:
-                    pass
+                eval_v = _eval_c_enum_const_expr(vexpr, env_vals)
+                if eval_v is None:
+                    valid_enum = False
+                    break
+                cur_val = eval_v
             else:
                 vname = entry
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", vname):
                 variants.append(BridgeEnumVariant(name=vname, discriminant=cur_val))
+                env_vals[vname] = cur_val
                 cur_val += 1
-        if variants:
+        if valid_enum and variants:
             enums.append(
                 BridgeEnum(
                     name=ename,

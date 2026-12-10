@@ -9,9 +9,10 @@ and SIMD partitioning laws implemented in:
   - `csrc/zcvid_quorum_spectral.h` (`ZcEavidPlan`, `zc_eavid_plan_params`)
   - `csrc/zcvid_crypto.h` (`zc_chacha20_select_lane_width`, `zc_chacha20_xor_adaptive`)
 
-Proved theorems (14 audited theorems):
+Proved theorems (17 audited public theorems: 15 numbered core theorems + 2 additive identity laws):
   1.  `kulisch_add_comm`                        — exact fixed-radix superaccumulator commutativity
   2.  `kulisch_add_assoc`                       — exact fixed-radix superaccumulator associativity
+      (`kulisch_zero_add`, `kulisch_add_zero`   — left/right additive identity laws)
   3.  `kulisch_add_neg_zero`                    — exact additive inverse (`insert x + retract x = 0`)
   4.  `kulisch_val_add`                         — exact radix-valuation homomorphism for merge/add
   5.  `kulisch_val_neg`                         — exact radix-valuation homomorphism for retraction
@@ -37,7 +38,9 @@ def KULISCH_BINS : Nat := 54
 /-- Radix per bin: `2^40`. -/
 def KULISCH_BASE : Int := (2 : Int) ^ 40
 
-/-- Fixed-radix superaccumulator modeled as a map `Fin KULISCH_BINS → Int`. -/
+/-- Fixed-radix superaccumulator modeled as a map `Fin KULISCH_BINS → Int`.
+    Scope note: Abstract mathematical model over unbounded `Int` bins; does not model
+    C11 fixed-width `int64_t` limb overflow, carry propagation, or IEEE-754 FP64 semantics. -/
 abbrev KulischAcc := Fin KULISCH_BINS → Int
 
 def accZero : KulischAcc := fun _ => 0
@@ -363,6 +366,8 @@ end ZcvidDbspKulischEavidCert
 
 #print axioms ZcvidDbspKulischEavidCert.kulisch_add_comm
 #print axioms ZcvidDbspKulischEavidCert.kulisch_add_assoc
+#print axioms ZcvidDbspKulischEavidCert.kulisch_zero_add
+#print axioms ZcvidDbspKulischEavidCert.kulisch_add_zero
 #print axioms ZcvidDbspKulischEavidCert.kulisch_add_neg_zero
 #print axioms ZcvidDbspKulischEavidCert.kulisch_val_add
 #print axioms ZcvidDbspKulischEavidCert.kulisch_val_neg

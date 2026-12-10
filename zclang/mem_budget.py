@@ -2145,11 +2145,22 @@ def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, S
             for arm in expr.arms:
                 _walk_expr(fn_name, arm.body)
 
+    def _type_contains_fixed_array(ty: Optional[Type]) -> bool:
+        if ty is None:
+            return False
+        if isinstance(ty, FixedArrayTy):
+            return True
+        if isinstance(ty, TupleTy):
+            return any(_type_contains_fixed_array(el) for el in ty.elems)
+        if isinstance(ty, StructTy) and ty.name in tc.structs:
+            return any(_type_contains_fixed_array(f.ty) for f in tc.structs[ty.name].fields)
+        return False
+
     def _walk_stmt(fn_name: str, stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
             if isinstance(stmt.bind, IdentBind):
                 bty = tc.bind_types.get(id(stmt.bind))
-                if isinstance(bty, FixedArrayTy):
+                if _type_contains_fixed_array(bty):
                     result.setdefault(fn_name, set()).add(stmt.bind.name)
             if stmt.init is not None:
                 _walk_expr(fn_name, stmt.init)
@@ -2201,12 +2212,20 @@ def analyze_program_mem_budget(
         eff_budget = tightest[1]
         budget_span = tightest[2]
 
-    # 1. Static global aggregate constants (`tc.consts`)
+    # 1. Static global aggregate constants (`tc.consts`) + `#[memo]`/`#[memo_ring]` `.bss` tables
     static_globals_bytes = 0
     for cname in sorted(tc.consts.keys()):
         cinfo = tc.consts[cname]
         if isinstance(cinfo.ty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
             static_globals_bytes += max(0, c_size_estimate(cinfo.ty, tc.enums, tc.structs))
+    for finfo in tc.fns.values():
+        for ma in finfo.attrs:
+            if ma.name in ("memo", "memo_ring") and ma.args and isinstance(ma.args[0].value, int):
+                cap_n = max(0, ma.args[0].value)
+                key_sz = max(1, c_size_estimate(finfo.params[0].ty, tc.enums, tc.structs)) if finfo.params else 8
+                val_sz = max(1, c_size_estimate(finfo.return_type, tc.enums, tc.structs))
+                # Static `.bss` arrays: values + keys + validity bitmap (`uint8_t[cap_n]`)
+                static_globals_bytes += cap_n * (key_sz + val_sz + 1)
 
     # 2. Phase-scheduled table column lifetimes from `phase_rep`
     col_waves: Dict[Tuple[str, str, str], Set[int]] = {}
@@ -2338,7 +2357,7 @@ def analyze_program_mem_budget(
     # 4. Worst-case call-stack HWM from `aara` (avoiding double-count of static VarArrays already charged)
     worst_call_stack_bytes = 0
     for fn_name, cert in aara.functions.items():
-        hwm = max(0, cert.hwm_bytes_const)
+        hwm = max(0, cert.hwm_bytes_const, getattr(cert, "hwm_bytes_at_n_eval", 0))
         fn_bufs = fn_aara_bufs.get(fn_name)
         if fn_bufs:
             fn_plan = plan_phase_overlays(fn_bufs)

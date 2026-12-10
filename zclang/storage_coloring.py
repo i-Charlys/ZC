@@ -1,4 +1,4 @@
-"""Pass 3: O(I) Storage-Coloring Inference & FBIP Reuse Analysis (`SPEC.md` §4.3).
+"""Pass 3: O(I) Storage-Coloring Inference & FBIP Reuse Analysis (`docs/ZC_SYNTAX.md`).
 
 Directly mirrors:
   - Brick 3 (`csrc/zcvid_inplace_mutation.h`): `ZcFbipSlab`, `ZC_IM_CELL_BYTES = 24`

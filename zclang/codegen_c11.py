@@ -1,4 +1,4 @@
-"""Pass 5: Strict ISO C11 Code Generator over `csrc/zclang_rt.h` (`SPEC.md` §2.2, §3.3, §5)."""
+"""Pass 5: Strict ISO C11 Code Generator over `csrc/zclang_rt.h` (`docs/ZC_SYNTAX.md`)."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from zclang.ast import (
     IdentBind,
     IdentExpr,
     IfExpr,
+    ImplBlock,
     IncrementalViewDef,
     IndexExpr,
     LetBind,
@@ -2073,27 +2074,34 @@ class _C11Codegen:
                 _walk_e(caller, s.expr, env_map)
 
         disjoint: Set[Tuple[str, int, int]] = set()
+        all_fn_defs: List[FnDef] = []
         for item in self.prog.items:
             if isinstance(item, FnDef):
-                finfo = self.tc.fns[item.name]
-                init_env: Dict[str, Tuple[str, int, Tuple[Any, ...]]] = {
-                    p.name: ("param", pidx, ()) for pidx, p in enumerate(finfo.params)
-                }
-                _walk_e(item.name, item.body, init_env)
-                has_raw_ptr_param = any(isinstance(p.ty, PtrTy) for p in finfo.params)
-                if (
-                    item.name not in self._first_class_fns
-                    and item.name != "main"
-                    and item.name not in self._exported_fns
-                    and not has_raw_ptr_param
-                ):
-                    for i in range(len(finfo.params)):
-                        if not self._is_ptr_like_param(finfo.params[i]):
+                all_fn_defs.append(item)
+            elif isinstance(item, ImplBlock):
+                for m in item.methods:
+                    if m.name in self.tc.fns:
+                        all_fn_defs.append(m)
+        for item in all_fn_defs:
+            finfo = self.tc.fns[item.name]
+            init_env: Dict[str, Tuple[str, int, Tuple[Any, ...]]] = {
+                p.name: ("param", pidx, ()) for pidx, p in enumerate(finfo.params)
+            }
+            _walk_e(item.name, item.body, init_env)
+            has_raw_ptr_param = any(isinstance(p.ty, PtrTy) for p in finfo.params)
+            if (
+                item.name not in self._first_class_fns
+                and item.name != "main"
+                and item.name not in self._exported_fns
+                and not has_raw_ptr_param
+            ):
+                for i in range(len(finfo.params)):
+                    if not self._is_ptr_like_param(finfo.params[i]):
+                        continue
+                    for j in range(i + 1, len(finfo.params)):
+                        if not self._is_ptr_like_param(finfo.params[j]):
                             continue
-                        for j in range(i + 1, len(finfo.params)):
-                            if not self._is_ptr_like_param(finfo.params[j]):
-                                continue
-                            disjoint.add((item.name, i, j))
+                        disjoint.add((item.name, i, j))
 
         changed = True
         while changed:
@@ -2784,6 +2792,45 @@ class _C11Codegen:
         # For `by_ref` (`mut` struct) parameters, require >= 2 pointer-like parameters
         if p.by_ref and other_ptr_count == 0:
             return False
+        # Soundness: if this function accesses module const/table/raw state that could alias
+        # a single slice parameter, never blindly emit ZC_RESTRICT on it!
+        if other_ptr_count == 0 and (self.tc.consts or self.tc.tables):
+            fnode = finfo.ast_node
+            const_names = set(self.tc.consts.keys()) | set(self.tc.tables.keys())
+            def _touches_global_or_raw(n: object) -> bool:
+                if n is None:
+                    return False
+                if isinstance(n, RawBlockExpr):
+                    return True
+                if isinstance(n, IdentExpr):
+                    return n.name in const_names
+                if isinstance(n, Block):
+                    return any(_touches_global_or_raw(s) for s in n.stmts) or _touches_global_or_raw(n.tail_expr)
+                if isinstance(n, LetStmt):
+                    return _touches_global_or_raw(n.init)
+                if isinstance(n, AssignStmt):
+                    return _touches_global_or_raw(n.target) or _touches_global_or_raw(n.value)
+                if isinstance(n, ReturnStmt):
+                    return _touches_global_or_raw(n.value)
+                if isinstance(n, ExprStmt):
+                    return _touches_global_or_raw(n.expr)
+                if isinstance(n, BinExpr):
+                    return _touches_global_or_raw(n.left) or _touches_global_or_raw(n.right)
+                if isinstance(n, UnaryExpr):
+                    return _touches_global_or_raw(n.operand)
+                if isinstance(n, IndexExpr):
+                    return _touches_global_or_raw(n.target) or _touches_global_or_raw(n.index)
+                if isinstance(n, FieldExpr):
+                    return _touches_global_or_raw(n.target)
+                if isinstance(n, CallExpr):
+                    return _touches_global_or_raw(n.callee) or any(_touches_global_or_raw(a) for a in n.args)
+                if isinstance(n, IfExpr):
+                    return _touches_global_or_raw(n.cond) or _touches_global_or_raw(n.then_block) or _touches_global_or_raw(n.else_branch)
+                if isinstance(n, (WhileStmt, ForStmt, ParForStmt)):
+                    return _touches_global_or_raw(n.body)
+                return False
+            if _touches_global_or_raw(fnode.body):
+                return False
         return True
 
     def _c_slice_type(self, elem_ty: Type, is_mut: bool, *, is_restrict: bool = False) -> str:
@@ -4803,25 +4850,33 @@ class _C11Codegen:
             )
         return False
 
-    def _expr_is_trmc_pure(self, expr: Expr, fn_name: str) -> bool:
+    def _expr_is_trmc_pure(self, expr: Expr, fn_name: str, *, allow_index: bool = True) -> bool:
         """True iff `expr` is side-effect-free and contains no self-call (safe to hoist before recursive step)."""
         if isinstance(expr, (LitExpr, IdentExpr, SizeofExpr)):
             return True
         if isinstance(expr, CastExpr):
-            return self._expr_is_trmc_pure(expr.expr, fn_name)
+            return self._expr_is_trmc_pure(expr.expr, fn_name, allow_index=allow_index)
         if isinstance(expr, UnaryExpr):
-            return self._expr_is_trmc_pure(expr.operand, fn_name)
+            return self._expr_is_trmc_pure(expr.operand, fn_name, allow_index=allow_index)
         if isinstance(expr, BinExpr):
-            return self._expr_is_trmc_pure(expr.left, fn_name) and self._expr_is_trmc_pure(expr.right, fn_name)
+            return self._expr_is_trmc_pure(expr.left, fn_name, allow_index=allow_index) and self._expr_is_trmc_pure(
+                expr.right, fn_name, allow_index=allow_index
+            )
         if isinstance(expr, (FieldExpr, TupleIndexExpr)):
-            return self._expr_is_trmc_pure(expr.target, fn_name)
+            if not allow_index:
+                return False
+            return self._expr_is_trmc_pure(expr.target, fn_name, allow_index=allow_index)
         if isinstance(expr, IndexExpr):
-            return self._expr_is_trmc_pure(expr.target, fn_name) and self._expr_is_trmc_pure(expr.index, fn_name)
+            if not allow_index:
+                return False
+            return self._expr_is_trmc_pure(expr.target, fn_name, allow_index=allow_index) and self._expr_is_trmc_pure(
+                expr.index, fn_name, allow_index=allow_index
+            )
         if isinstance(expr, TernaryExpr):
             return (
-                self._expr_is_trmc_pure(expr.cond, fn_name)
-                and self._expr_is_trmc_pure(expr.then_expr, fn_name)
-                and self._expr_is_trmc_pure(expr.else_expr, fn_name)
+                self._expr_is_trmc_pure(expr.cond, fn_name, allow_index=allow_index)
+                and self._expr_is_trmc_pure(expr.then_expr, fn_name, allow_index=allow_index)
+                and self._expr_is_trmc_pure(expr.else_expr, fn_name, allow_index=allow_index)
             )
         return False
 
@@ -4882,6 +4937,13 @@ class _C11Codegen:
         has_nontail_self_call = False
         has_match_in_tail = False
 
+        # TRMC hoists the step operand BEFORE the recursive call: disallow `IndexExpr`/`FieldExpr`
+        # if the function has mutable reference/slice/pointer parameters that the recursive call can mutate!
+        trmc_allow_index = not any(
+            p.by_ref or p.is_mut or isinstance(p.ty, PtrTy) or (isinstance(p.ty, SliceTy) and p.ty.is_mut)
+            for p in finfo.params
+        )
+
         def _check_tail_expr(e: Expr) -> None:
             nonlocal has_nontail_self_call, has_match_in_tail
             if self._is_self_call_expr(e, fn_name):
@@ -4895,7 +4957,7 @@ class _C11Codegen:
             if ret_is_int and isinstance(e, BinExpr) and e.op in ("+", "*"):
                 if (
                     self._is_self_call_expr(e.right, fn_name)
-                    and self._expr_is_trmc_pure(e.left, fn_name)
+                    and self._expr_is_trmc_pure(e.left, fn_name, allow_index=trmc_allow_index)
                     and not any(self._expr_has_self_call(a, fn_name) for a in e.right.args)  # type: ignore[union-attr]
                 ):
                     trmc_map[id(e)] = (e.op, e.left, e.right)  # type: ignore[assignment]
@@ -4904,7 +4966,7 @@ class _C11Codegen:
                     return
                 if (
                     self._is_self_call_expr(e.left, fn_name)
-                    and self._expr_is_trmc_pure(e.right, fn_name)
+                    and self._expr_is_trmc_pure(e.right, fn_name, allow_index=trmc_allow_index)
                     and not any(self._expr_has_self_call(a, fn_name) for a in e.left.args)  # type: ignore[union-attr]
                 ):
                     trmc_map[id(e)] = (e.op, e.right, e.left)  # type: ignore[assignment]
@@ -5038,13 +5100,32 @@ class _C11Codegen:
         if has_match_in_tail and fdef.body.tail_expr is not None:
             return None
 
+        # Collect local `let` names that shadow any parameter so eligibility matches codegen!
+        shadowed_param_names: Set[str] = set()
+        def _collect_shadows(node: object) -> None:
+            if isinstance(node, Block):
+                for s in node.stmts:
+                    _collect_shadows(s)
+                if node.tail_expr is not None:
+                    _collect_shadows(node.tail_expr)
+            elif isinstance(node, LetStmt):
+                if isinstance(node.bind, IdentBind):
+                    shadowed_param_names.add(node.bind.name)
+            elif isinstance(node, IfExpr):
+                _collect_shadows(node.then_block)
+                if node.else_branch is not None:
+                    _collect_shadows(node.else_branch)
+            elif isinstance(node, (WhileStmt, ForStmt, ParForStmt)):
+                _collect_shadows(node.body)
+        _collect_shadows(fdef.body)
+
         # Verify every parameter modified across tail calls is safely reassignable in C
         for tc_call in tail_calls:
             if len(tc_call.args) != len(param_vbs):
                 return None
             for vb, arg in zip(param_vbs, tc_call.args):
-                if isinstance(arg, IdentExpr) and arg.name == vb.zc_name:
-                    continue  # Invariant param: zero reassignment needed!
+                if isinstance(arg, IdentExpr) and arg.name == vb.zc_name and vb.zc_name not in shadowed_param_names:
+                    continue  # Invariant unshadowed param: zero reassignment needed!
                 if (
                     vb.is_fixed_array_ptr
                     or vb.is_pointer_param
