@@ -38,7 +38,7 @@ Certifies all exact mathematical foundations and ZC-discovered witnesses from
 3. **Track 2(b) (`C_89a`: Exact Rational Symmetric Step-Graphon $K_4$ & $K_5$ Density)**:
    - Exact integer monochromatic $K_4$ and $K_5$ density numerators/denominators (`k4MonoNum`,
      `k4Den`, `k5MonoNum`, `k5Den`), color-complement invariance (`k4MonoNum_complement`,
-     `k5MonoNum_complement`), valid probability bounds (`k4MonoNum_le_den`, `k5MonoNum_le_den`),
+     `k5MonoNum_complement`), valid probability bound (`k4MonoNum_le_den`),
      and exact Erdős random-coloring baseline theorems for ALL $m, h$
      (`32 * k4MonoNum m (2*h) const_h = k4Den m (2*h)` and
      `512 * k5MonoNum m (2*h) const_h = k5Den m (2*h)`).

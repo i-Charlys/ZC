@@ -217,31 +217,35 @@ void *__wrap_realloc(void *p, size_t n) { (void)p; fprintf(stderr, "FORBIDDEN re
             encoding="utf-8",
         )
 
-        # Compile -O3 -Wall -Wextra -Werror -UNDEBUG with --wrap=malloc/calloc/realloc
-        subprocess.run(
-            [
-                cc,
-                "-std=c11",
-                "-O3",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-UNDEBUG",
-                "-I",
-                str(CSRC_DIR),
-                str(c_out),
-                str(CSRC_DIR / "zclang_std_shim.c"),
+        # Compile -O3 -Wall -Wextra -Werror -UNDEBUG (with --wrap=malloc/calloc/realloc on Linux ELF)
+        use_elf_wrap = sys.platform.startswith("linux")
+        compile_o3_cmd = [
+            cc,
+            "-std=c11",
+            "-O3",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-UNDEBUG",
+            "-I",
+            str(CSRC_DIR),
+            str(c_out),
+            str(CSRC_DIR / "zclang_std_shim.c"),
+        ]
+        if use_elf_wrap:
+            compile_o3_cmd += [
                 str(wrap_c),
                 "-Wl,--wrap=malloc",
                 "-Wl,--wrap=calloc",
                 "-Wl,--wrap=realloc",
-                "-lm",
-                "-lpthread",
-                "-o",
-                str(bin_o3),
-            ],
-            check=True,
-        )
+            ]
+        compile_o3_cmd += [
+            "-lm",
+            "-lpthread",
+            "-o",
+            str(bin_o3),
+        ]
+        subprocess.run(compile_o3_cmd, check=True)
 
         res_o3 = subprocess.run([str(bin_o3)], capture_output=True, text=True, check=True)
         certs_o3 = parse_certs(res_o3.stdout)
