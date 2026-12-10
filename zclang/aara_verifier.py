@@ -97,6 +97,7 @@ from zclang.typesys import (
     TypeCheckResult,
     VarArrayTy,
     c_size_estimate,
+    int_type_bounds,
     is_int_type,
     is_scalar,
     is_simd_type,
@@ -548,12 +549,19 @@ class LpResult:
     d_int: Optional[List[int]] = None
 
 
+def _frac_div(a: Fraction, b: Fraction) -> Fraction:
+    """Exact rational division without Python `/` (`ast.Div`) operator."""
+    if b == 0:
+        raise ZeroDivisionError("Simplex attempted division by zero")
+    return Fraction(a.numerator * b.denominator, a.denominator * b.numerator)
+
+
 def _pivot(tab: List[List[Fraction]], basis: List[int], pr: int, pc: int) -> None:
     piv = tab[pr][pc]
     if piv == 0:
         raise ZeroDivisionError("Simplex attempted pivot on zero")
     cols = len(tab[0])
-    tab[pr] = [v / piv for v in tab[pr]]
+    tab[pr] = [_frac_div(v, piv) for v in tab[pr]]
     for r in range(len(tab)):
         if r == pr:
             continue
@@ -583,7 +591,7 @@ def _simplex_min(
         for i in range(m):
             aij = tab[i][enter]
             if aij > 0:
-                ratio = tab[i][num_vars] / aij
+                ratio = _frac_div(tab[i][num_vars], aij)
                 if (
                     leave == -1
                     or best_ratio is None
@@ -791,6 +799,319 @@ def solve_lp_exact_q(
 
 
 # ============================================================================
+# 3b. Asymmetric Multi-Branch Weighted Potential Ranking (Exact Rational LP)
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class DecoupledRankingCertificate:
+    """Exact integer certificate for Asymmetric Multi-Branch Weighted Potential Ranking.
+
+    Certifies `Phi(x) = sum_i weights[i] * var_names[i]` such that:
+      1. `guard(x) => Phi(x) >= lower_bound` (via `guard_mu_int[t] >= 0` on every DNF disjunct `t`),
+      2. On EVERY back-edge branch `r`: `Phi(x') - Phi(x) <= branch_deltas_max[r] <= -1`
+         (via `branch_nu_int[r] >= 0` Farkas witness).
+    """
+
+    var_names: Tuple[str, ...]
+    weights: Tuple[int, ...]
+    lower_bound: int
+    guard_mu_int: Tuple[Tuple[int, ...], ...]
+    branch_nu_int: Tuple[Tuple[int, ...], ...]
+    branch_deltas_max: Tuple[int, ...]
+
+    def to_json_dict(self) -> Dict[str, Any]:
+        return {
+            "var_names": list(self.var_names),
+            "weights": list(self.weights),
+            "lower_bound": self.lower_bound,
+            "guard_mu_int": [list(m) for m in self.guard_mu_int],
+            "branch_nu_int": [list(n) for n in self.branch_nu_int],
+            "branch_deltas_max": list(self.branch_deltas_max),
+        }
+
+
+def _farkas_implies_ge(
+    H: Sequence[Sequence[int]],
+    h: Sequence[int],
+    c: Sequence[int],
+    c0: int,
+) -> bool:
+    """Prove `H x >= h => c^T x + c0 >= 0` in exact rational LP + cleared-denominator int check."""
+    k = len(c)
+    m = len(H)
+    if all(ci == 0 for ci in c):
+        if c0 >= 0:
+            return True
+    if m == 0:
+        return all(ci == 0 for ci in c) and c0 >= 0
+
+    A_lp: List[List[int]] = []
+    b_lp: List[int] = []
+    # H^T lam == c  <=>  H^T lam >= c  and  -H^T lam >= -c
+    for i in range(k):
+        row_pos = [H[s][i] for s in range(m)]
+        row_neg = [-H[s][i] for s in range(m)]
+        A_lp.append(row_pos)
+        b_lp.append(c[i])
+        A_lp.append(row_neg)
+        b_lp.append(-c[i])
+    # h^T lam >= -c0
+    A_lp.append([h[s] for s in range(m)])
+    b_lp.append(-c0)
+    c_lp = [1] * m
+
+    res = solve_lp_exact_q(A_lp, b_lp, c_lp)
+    if res.status != "OPTIMAL" or res.x_q is None:
+        return False
+    D, lam_int = clear_denominators(res.x_q)
+    if D <= 0 or any(v < 0 for v in lam_int):
+        return False
+    for i in range(k):
+        if sum(H[s][i] * lam_int[s] for s in range(m)) != D * c[i]:
+            return False
+    return sum(h[s] * lam_int[s] for s in range(m)) >= -D * c0
+
+
+def verify_decoupled_ranking_cert(
+    cert: DecoupledRankingCertificate,
+    guard_disjuncts: Sequence[Tuple[Sequence[Sequence[int]], Sequence[int]]],
+    branch_transitions: Sequence[
+        Tuple[
+            Sequence[Sequence[int]],
+            Sequence[int],
+            Sequence[Sequence[int]],
+            Sequence[int],
+        ]
+    ],
+) -> bool:
+    """Independent exact-integer checker for `DecoupledRankingCertificate` (zero solver trust)."""
+    k = len(cert.var_names)
+    if k == 0 or len(cert.weights) != k:
+        return False
+    if not guard_disjuncts or len(cert.guard_mu_int) != len(guard_disjuncts):
+        return False
+    if not branch_transitions or len(cert.branch_nu_int) != len(branch_transitions):
+        return False
+    if len(cert.branch_deltas_max) != len(branch_transitions):
+        return False
+
+    w = cert.weights
+    for t, (G_t, g_t) in enumerate(guard_disjuncts):
+        mu_t = cert.guard_mu_int[t]
+        if len(G_t) == 0 or len(g_t) != len(G_t) or len(mu_t) != len(G_t):
+            return False
+        if any(len(row) != k for row in G_t):
+            return False
+        if any(v < 0 for v in mu_t):
+            return False
+        for i in range(k):
+            if sum(G_t[j][i] * mu_t[j] for j in range(len(G_t))) != w[i]:
+                return False
+        if sum(g_t[j] * mu_t[j] for j in range(len(G_t))) < cert.lower_bound:
+            return False
+
+    for r, (M_r, d_r, H_r, h_r) in enumerate(branch_transitions):
+        nu_r = cert.branch_nu_int[r]
+        if (
+            len(M_r) != k
+            or len(d_r) != k
+            or len(h_r) != len(H_r)
+            or len(nu_r) != len(H_r)
+            or any(len(row) != k for row in M_r)
+            or any(len(row) != k for row in H_r)
+        ):
+            return False
+        if any(v < 0 for v in nu_r):
+            return False
+        for i in range(k):
+            lhs = sum(
+                (M_r[q][i] - (1 if q == i else 0)) * w[q] for q in range(k)
+            ) + sum(H_r[s][i] * nu_r[s] for s in range(len(H_r)))
+            if lhs != 0:
+                return False
+        drop_r = sum(h_r[s] * nu_r[s] for s in range(len(H_r))) - sum(
+            d_r[i] * w[i] for i in range(k)
+        )
+        if drop_r < 1:
+            return False
+        if cert.branch_deltas_max[r] != -drop_r:
+            return False
+
+    return True
+
+
+def synthesize_decoupled_ranking_lp(
+    var_names: Sequence[str],
+    guard_disjuncts: Sequence[Tuple[Sequence[Sequence[int]], Sequence[int]]],
+    branch_transitions: Sequence[
+        Tuple[
+            Sequence[Sequence[int]],
+            Sequence[int],
+            Sequence[Sequence[int]],
+            Sequence[int],
+        ]
+    ],
+) -> Optional[DecoupledRankingCertificate]:
+    """Synthesize exact integer weighted potential `Phi(x) = sum w_i * x_i` via exact rational LP.
+
+    Guarantees:
+      - `guard(x) => Phi(x) >= L` across all DNF disjuncts of `guard`, AND
+      - `Phi(x') <= Phi(x) - 1` on EVERY back-edge branch `r` of the loop body.
+    Returns `None` (strictly fail-closed) whenever ANY branch cannot be certified to decrease.
+    """
+    k = len(var_names)
+    if k == 0 or not guard_disjuncts or not branch_transitions:
+        return None
+    if any(
+        len(G_t) == 0 or len(g_t) != len(G_t) or any(len(row) != k for row in G_t)
+        for G_t, g_t in guard_disjuncts
+    ):
+        return None
+    if any(
+        len(M_r) != k
+        or len(d_r) != k
+        or len(h_r) != len(H_r)
+        or any(len(row) != k for row in M_r)
+        or any(len(row) != k for row in H_r)
+        for M_r, d_r, H_r, h_r in branch_transitions
+    ):
+        return None
+
+    # Layout LP decision vector z >= 0:
+    # [mu_0, mu_1, ..., mu_{T-1}, nu_0, nu_1, ..., nu_{R-1}]
+    mu_offsets: List[Tuple[int, int]] = []
+    cur = 0
+    for G_t, _ in guard_disjuncts:
+        mu_offsets.append((cur, len(G_t)))
+        cur += len(G_t)
+    nu_offsets: List[Tuple[int, int]] = []
+    for _, _, H_r, _ in branch_transitions:
+        nu_offsets.append((cur, len(H_r)))
+        cur += len(H_r)
+    total_vars = cur
+    if total_vars == 0:
+        return None
+
+    G0, _ = guard_disjuncts[0]
+    mu0_off, mu0_len = mu_offsets[0]
+
+    A_lp: List[List[int]] = []
+    b_lp: List[int] = []
+
+    def _add_eq(row: List[int]) -> None:
+        A_lp.append(row)
+        b_lp.append(0)
+        A_lp.append([-v for v in row])
+        b_lp.append(0)
+
+    # 1. Consistency across DNF guard disjuncts: G_t^T mu_t == G_0^T mu_0
+    for t in range(1, len(guard_disjuncts)):
+        G_t, _ = guard_disjuncts[t]
+        mut_off, mut_len = mu_offsets[t]
+        for i in range(k):
+            row = [0] * total_vars
+            for j in range(mut_len):
+                row[mut_off + j] += G_t[j][i]
+            for j in range(mu0_len):
+                row[mu0_off + j] -= G0[j][i]
+            if any(v != 0 for v in row):
+                _add_eq(row)
+
+    # 2. Strict descent on EVERY back-edge branch r:
+    #    (M_r - I)^T (G0^T mu0) + H_r^T nu_r == 0
+    #    h_r^T nu_r - d_r^T (G0^T mu0) >= 1
+    for r, (M_r, d_r, H_r, h_r) in enumerate(branch_transitions):
+        nur_off, nur_len = nu_offsets[r]
+        for i in range(k):
+            row = [0] * total_vars
+            for j in range(mu0_len):
+                coeff_j = sum(
+                    (M_r[q][i] - (1 if q == i else 0)) * G0[j][q]
+                    for q in range(k)
+                )
+                row[mu0_off + j] += coeff_j
+            for s in range(nur_len):
+                row[nur_off + s] += H_r[s][i]
+            if any(v != 0 for v in row):
+                _add_eq(row)
+
+        drop_row = [0] * total_vars
+        for j in range(mu0_len):
+            drop_row[mu0_off + j] -= sum(d_r[i] * G0[j][i] for i in range(k))
+        for s in range(nur_len):
+            drop_row[nur_off + s] += h_r[s]
+        A_lp.append(drop_row)
+        b_lp.append(1)
+
+    c_lp = [1] * total_vars
+    res = solve_lp_exact_q(A_lp, b_lp, c_lp)
+    if res.status != "OPTIMAL" or res.x_q is None:
+        return None
+
+    D, z_int = clear_denominators(res.x_q)
+    if D <= 0 or any(v < 0 for v in z_int):
+        return None
+
+    # Reduce by overall gcd when all strict drops remain >= 1
+    g_all = 0
+    for v in z_int:
+        g_all = math.gcd(g_all, v)
+    if g_all > 1:
+        cand_z = [v // g_all for v in z_int]
+        cand_mu0 = cand_z[mu0_off : mu0_off + mu0_len]
+        cand_w = [
+            sum(G0[j][i] * cand_mu0[j] for j in range(mu0_len))
+            for i in range(k)
+        ]
+        ok_red = True
+        for r, (_, d_r, _, h_r) in enumerate(branch_transitions):
+            nur_off, nur_len = nu_offsets[r]
+            cand_nu = cand_z[nur_off : nur_off + nur_len]
+            drop_r = sum(h_r[s] * cand_nu[s] for s in range(nur_len)) - sum(
+                d_r[i] * cand_w[i] for i in range(k)
+            )
+            if drop_r < 1:
+                ok_red = False
+                break
+        if ok_red:
+            z_int = cand_z
+
+    mu_ints = tuple(
+        tuple(z_int[off : off + ln]) for off, ln in mu_offsets
+    )
+    nu_ints = tuple(
+        tuple(z_int[off : off + ln]) for off, ln in nu_offsets
+    )
+    w_int = tuple(
+        sum(G0[j][i] * mu_ints[0][j] for j in range(mu0_len))
+        for i in range(k)
+    )
+    L_int = min(
+        sum(g_t[j] * mu_ints[t][j] for j in range(len(g_t)))
+        for t, (_, g_t) in enumerate(guard_disjuncts)
+    )
+    deltas_max: List[int] = []
+    for r, (_, d_r, _, h_r) in enumerate(branch_transitions):
+        drop_r = sum(h_r[s] * nu_ints[r][s] for s in range(len(h_r))) - sum(
+            d_r[i] * w_int[i] for i in range(k)
+        )
+        deltas_max.append(-drop_r)
+
+    cert = DecoupledRankingCertificate(
+        var_names=tuple(var_names),
+        weights=w_int,
+        lower_bound=L_int,
+        guard_mu_int=mu_ints,
+        branch_nu_int=nu_ints,
+        branch_deltas_max=tuple(deltas_max),
+    )
+    if not verify_decoupled_ranking_cert(cert, guard_disjuncts, branch_transitions):
+        return None
+    return cert
+
+
+# ============================================================================
 # 4. Public AARA Certificate Report Dataclasses
 # ============================================================================
 
@@ -814,6 +1135,7 @@ class FnAaraCertificate:
     aara_lp_cols: int
     lp_matrix_int: Optional[Dict[str, Any]]
     max_depth_cert: Optional[str] = None
+    decoupled_rankings: Tuple[Dict[str, Any], ...] = ()
 
     def to_json_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -834,6 +1156,8 @@ class FnAaraCertificate:
         }
         if self.max_depth_cert is not None:
             out["max_depth_cert"] = self.max_depth_cert
+        if self.decoupled_rankings:
+            out["decoupled_rankings"] = list(self.decoupled_rankings)
         return out
 
 
@@ -1120,6 +1444,7 @@ class _FnAnalysisData:
     negative_vararray_cap_expr: Optional[str] = None
     diff_variant_desc: Optional[str] = None
     max_depth_cert: Optional[str] = None
+    decoupled_rankings: Tuple[Dict[str, Any], ...] = ()
 
 
 def _format_expr_short(expr: Expr) -> str:
@@ -2137,6 +2462,7 @@ class _AaraVerifier:
             aara_lp_cols=num_cols,
             lp_matrix_int=lp_matrix_int,
             max_depth_cert=data.max_depth_cert,
+            decoupled_rankings=data.decoupled_rankings,
         )
 
     @staticmethod
@@ -2696,6 +3022,7 @@ class _FnBodyWalker:
         self.invalid_poly_span: Optional[SourceSpan] = None
         self.invalid_poly_expr: Optional[str] = None
         self.invalid_poly_kind: Optional[str] = None
+        self.decoupled_rankings: List[Dict[str, Any]] = []
         self._in_halving_guard: bool = False
         self._in_base_guard: bool = False
         self._live_net: _SymPoly = _SymPoly.zero()
@@ -2748,6 +3075,7 @@ class _FnBodyWalker:
             invalid_poly_expr=self.invalid_poly_expr,
             invalid_poly_kind=self.invalid_poly_kind,
             negative_vararray_cap_expr=self.negative_vararray_cap_expr,
+            decoupled_rankings=tuple(self.decoupled_rankings),
         )
 
     def _has_nonrecursive_return_path(self, block: Block) -> bool:
@@ -4154,6 +4482,7 @@ class _FnBodyWalker:
             allow_untracked_slice_len=zero_net_body,
             mutated_in_body=assigned,
             step_pos_vars=step_pos_vars,
+            has_cond_inits=bool(stmt.cond_inits),
         )
         if mut_outer:
             self._invalidate_vars(mut_outer)
@@ -4252,6 +4581,7 @@ class _FnBodyWalker:
         allow_untracked_slice_len: bool = False,
         mutated_in_body: Optional[Set[str]] = None,
         step_pos_vars: Optional[Set[str]] = None,
+        has_cond_inits: bool = False,
     ) -> Optional[Tuple[str, str, Optional[_SymPoly]]]:
         """Return `(var_name, 'linear'|'halving', bound_poly)` iff `while` strictly decreases."""
         # Extract candidate `(var, direction, bound)` from `cond`
@@ -4381,7 +4711,746 @@ class _FnBodyWalker:
             )
             if res is not None and res != "BAD":
                 return (vname, res, bpoly)
+
+        # Fallback: Asymmetric Multi-Branch Weighted Potential Ranking (`_synthesize_decoupled_ranking`)
+        if not has_cond_inits:
+            decoupled = self._synthesize_decoupled_ranking(
+                cond,
+                body,
+                loop_label=loop_label,
+                allow_untracked_slice_len=allow_untracked_slice_len,
+                mutated_in_body=mut_set,
+            )
+            if decoupled is not None:
+                return decoupled
         return None
+
+    def _synthesize_decoupled_ranking(
+        self,
+        cond: Expr,
+        body: Block,
+        *,
+        loop_label: Optional[str] = None,
+        allow_untracked_slice_len: bool = False,
+        mutated_in_body: Optional[Set[str]] = None,
+    ) -> Optional[Tuple[str, str, Optional[_SymPoly]]]:
+        """Synthesize exact integer weighted potential `Phi(x) = sum w_i * x_i` for multi-branch loops.
+
+        Handles `while` loops whose body has `if`/`else` branches mutating 2+ integer variables
+        (dual-counter, token-bucket, alternating stride) where no single counter strictly decreases
+        on every branch. Strictly fail-closed on violating branches, aliasing, shadowing, and
+        unsigned wraparound.
+        """
+        mut_set = set(mutated_in_body or ())
+        if not mut_set:
+            return None
+
+        _MAX_PATHS = 32
+        _MAX_DNF = 16
+
+        # Collect variable types and detect address-taken variables across function body
+        var_types: Dict[str, Type] = {}
+        addr_taken: Set[str] = set()
+
+        def _collect_types_and_addrs(node: Any) -> None:
+            if node is None:
+                return
+            if isinstance(node, IdentExpr):
+                ty = self.tc.type_of(node)
+                if ty is not None and node.name not in var_types:
+                    var_types[node.name] = ty
+                return
+            if isinstance(node, UnaryExpr):
+                if node.op in ("&", "&mut") and isinstance(node.operand, IdentExpr):
+                    addr_taken.add(node.operand.name)
+                _collect_types_and_addrs(node.operand)
+                return
+            if isinstance(node, BinExpr):
+                _collect_types_and_addrs(node.left)
+                _collect_types_and_addrs(node.right)
+                return
+            if isinstance(node, ChainedCmpExpr):
+                for opnd in node.operands:
+                    _collect_types_and_addrs(opnd)
+                return
+            if isinstance(node, Block):
+                for st in node.stmts:
+                    _collect_types_and_addrs(st)
+                _collect_types_and_addrs(node.tail_expr)
+                return
+            if isinstance(node, AssignStmt):
+                _collect_types_and_addrs(node.target)
+                _collect_types_and_addrs(node.value)
+                return
+            if isinstance(node, LetStmt):
+                _collect_types_and_addrs(node.init)
+                return
+            if isinstance(node, ExprStmt):
+                _collect_types_and_addrs(node.expr)
+                return
+            if isinstance(node, ReturnStmt):
+                _collect_types_and_addrs(node.value)
+                return
+            if isinstance(node, IfExpr):
+                for ci in node.cond_inits:
+                    _collect_types_and_addrs(ci.init)
+                _collect_types_and_addrs(node.cond)
+                _collect_types_and_addrs(node.then_block)
+                _collect_types_and_addrs(node.else_branch)
+                return
+            if isinstance(node, WhileStmt):
+                for ci in node.cond_inits:
+                    _collect_types_and_addrs(ci.init)
+                _collect_types_and_addrs(node.cond)
+                _collect_types_and_addrs(node.body)
+                return
+            if isinstance(node, (ForStmt, ParForStmt)):
+                _collect_types_and_addrs(node.start)
+                _collect_types_and_addrs(node.end)
+                _collect_types_and_addrs(node.body)
+                return
+            if isinstance(node, (RegionExpr, RawBlockExpr)):
+                _collect_types_and_addrs(node.body)
+                return
+            if isinstance(node, MatchExpr):
+                _collect_types_and_addrs(node.scrutinee)
+                for arm in node.arms:
+                    _collect_types_and_addrs(arm.body)
+                return
+            if isinstance(node, CallExpr):
+                _collect_types_and_addrs(node.callee)
+                for arg in node.args:
+                    _collect_types_and_addrs(arg)
+                return
+            if isinstance(node, IndexExpr):
+                _collect_types_and_addrs(node.target)
+                _collect_types_and_addrs(node.index)
+                return
+            if isinstance(node, FieldExpr):
+                _collect_types_and_addrs(node.target)
+                return
+            if isinstance(node, CastExpr):
+                _collect_types_and_addrs(node.expr)
+                return
+            if isinstance(node, TernaryExpr):
+                _collect_types_and_addrs(node.cond)
+                _collect_types_and_addrs(node.then_expr)
+                _collect_types_and_addrs(node.else_expr)
+                return
+
+        _collect_types_and_addrs(self.fdef.body)
+        finfo = self.tc.fns.get(self.fdef.name)
+        if finfo is not None:
+            for p in finfo.params:
+                if p.name not in var_types:
+                    var_types[p.name] = p.ty
+
+        # Affine representation: (dict[var -> int], const_int)
+        AffT = Tuple[Dict[str, int], int]
+        # Linear inequality: sum(coeffs[v] * v) >= rhs
+        IneqGeT = Tuple[Dict[str, int], int]
+
+        def _aff_const(k_val: int) -> AffT:
+            return ({}, int(k_val))
+
+        def _aff_var(v: str) -> AffT:
+            return ({v: 1}, 0)
+
+        def _aff_add(a: AffT, b: AffT) -> AffT:
+            d = dict(a[0])
+            for k_v, val in b[0].items():
+                nv = d.get(k_v, 0) + val
+                if nv == 0:
+                    d.pop(k_v, None)
+                else:
+                    d[k_v] = nv
+            return (d, a[1] + b[1])
+
+        def _aff_neg(a: AffT) -> AffT:
+            return ({k_v: -val for k_v, val in a[0].items()}, -a[1])
+
+        def _aff_sub(a: AffT, b: AffT) -> AffT:
+            return _aff_add(a, _aff_neg(b))
+
+        def _aff_scale(a: AffT, s: int) -> AffT:
+            if s == 0:
+                return ({}, 0)
+            return ({k_v: val * s for k_v, val in a[0].items()}, a[1] * s)
+
+        def _lin_arith(
+            e: Expr,
+            env: Dict[str, Optional[AffT]],
+            unsigned_ops: Optional[List[Tuple[AffT, Type]]] = None,
+        ) -> Optional[AffT]:
+            if isinstance(e, LitExpr):
+                if e.kind == "int" and isinstance(e.value, int):
+                    return _aff_const(e.value)
+                return None
+            if isinstance(e, IdentExpr):
+                if e.name in env:
+                    return env[e.name]
+                cinfo = self.tc.consts.get(e.name)
+                if cinfo is not None and cinfo.int_val is not None:
+                    return _aff_const(cinfo.int_val)
+                ty = var_types.get(e.name) or self.tc.type_of(e)
+                if ty is not None and is_int_type(ty):
+                    return _aff_var(e.name)
+                return None
+            if isinstance(e, UnaryExpr) and e.op == "-":
+                sub = _lin_arith(e.operand, env, unsigned_ops)
+                return _aff_neg(sub) if sub is not None else None
+            if isinstance(e, BinExpr) and e.op in ("+", "-", "*"):
+                l = _lin_arith(e.left, env, unsigned_ops)
+                r = _lin_arith(e.right, env, unsigned_ops)
+                if l is None or r is None:
+                    return None
+                if e.op == "+":
+                    res_a = _aff_add(l, r)
+                elif e.op == "-":
+                    res_a = _aff_sub(l, r)
+                else:
+                    if not l[0]:
+                        res_a = _aff_scale(r, l[1])
+                    elif not r[0]:
+                        res_a = _aff_scale(l, r[1])
+                    else:
+                        return None
+                ety = self.tc.type_of(e) or self.tc.type_of(e.left) or self.tc.type_of(e.right)
+                if ety is not None and is_unsigned_int_type(ety) and unsigned_ops is not None:
+                    unsigned_ops.append((res_a, ety))
+                return res_a
+            return None
+
+        def _cmp_ge_dnf(op: str, lhs: AffT, rhs: AffT, negated: bool) -> List[List[IneqGeT]]:
+            eff = op
+            if negated:
+                eff = {
+                    "<": ">=",
+                    "<=": ">",
+                    ">": "<=",
+                    ">=": "<",
+                    "==": "!=",
+                    "!=": "==",
+                }[op]
+            diff = _aff_sub(lhs, rhs)
+            # diff >= c  <=>  diff_lin >= c - diff_const
+            if eff == ">=":
+                return [[(diff[0], -diff[1])]]
+            if eff == ">":
+                return [[(diff[0], 1 - diff[1])]]
+            if eff == "<=":
+                nd = _aff_neg(diff)
+                return [[(nd[0], -nd[1])]]
+            if eff == "<":
+                nd = _aff_neg(diff)
+                return [[(nd[0], 1 - nd[1])]]
+            if eff == "==":
+                nd = _aff_neg(diff)
+                return [[(diff[0], -diff[1]), (nd[0], -nd[1])]]
+            # !=
+            nd = _aff_neg(diff)
+            return [[(diff[0], 1 - diff[1])], [(nd[0], 1 - nd[1])]]
+
+        def _lin_bool_dnf(
+            e: Expr,
+            env: Dict[str, Optional[AffT]],
+            *,
+            negated: bool = False,
+            allow_drop_unknown_conj: bool = False,
+            unsigned_ops: Optional[List[Tuple[AffT, Type]]] = None,
+        ) -> Optional[List[List[IneqGeT]]]:
+            if isinstance(e, LitExpr) and e.kind == "bool":
+                v = bool(e.value)
+                if negated:
+                    v = not v
+                return [[]] if v else []
+            if isinstance(e, UnaryExpr) and e.op in ("!", "not"):
+                return _lin_bool_dnf(
+                    e.operand,
+                    env,
+                    negated=not negated,
+                    allow_drop_unknown_conj=False,
+                    unsigned_ops=unsigned_ops,
+                )
+            if isinstance(e, ChainedCmpExpr):
+                pairs: List[Expr] = [
+                    BinExpr(op=op, left=e.operands[i], right=e.operands[i + 1], span=e.span)
+                    for i, op in enumerate(e.ops)
+                ]
+                cur_e: Expr = pairs[0]
+                for nxt_e in pairs[1:]:
+                    cur_e = BinExpr(op="&&", left=cur_e, right=nxt_e, span=e.span)
+                return _lin_bool_dnf(
+                    cur_e,
+                    env,
+                    negated=negated,
+                    allow_drop_unknown_conj=allow_drop_unknown_conj,
+                    unsigned_ops=unsigned_ops,
+                )
+            if isinstance(e, BinExpr):
+                if e.op in ("&&", "and"):
+                    if not negated:
+                        l = _lin_bool_dnf(
+                            e.left,
+                            env,
+                            negated=False,
+                            allow_drop_unknown_conj=allow_drop_unknown_conj,
+                            unsigned_ops=unsigned_ops,
+                        )
+                        r = _lin_bool_dnf(
+                            e.right,
+                            env,
+                            negated=False,
+                            allow_drop_unknown_conj=allow_drop_unknown_conj,
+                            unsigned_ops=unsigned_ops,
+                        )
+                        if l is None and allow_drop_unknown_conj:
+                            l = [[]]
+                        if r is None and allow_drop_unknown_conj:
+                            r = [[]]
+                        if l is None or r is None:
+                            return None
+                        out = [x + y for x in l for y in r]
+                        return out if len(out) <= _MAX_DNF else None
+                    l = _lin_bool_dnf(e.left, env, negated=True, allow_drop_unknown_conj=False, unsigned_ops=unsigned_ops)
+                    r = _lin_bool_dnf(e.right, env, negated=True, allow_drop_unknown_conj=False, unsigned_ops=unsigned_ops)
+                    if l is None or r is None:
+                        return None
+                    out = l + r
+                    return out if len(out) <= _MAX_DNF else None
+                if e.op in ("||", "or"):
+                    if not negated:
+                        l = _lin_bool_dnf(e.left, env, negated=False, allow_drop_unknown_conj=False, unsigned_ops=unsigned_ops)
+                        r = _lin_bool_dnf(e.right, env, negated=False, allow_drop_unknown_conj=False, unsigned_ops=unsigned_ops)
+                        if l is None or r is None:
+                            return None
+                        out = l + r
+                        return out if len(out) <= _MAX_DNF else None
+                    l = _lin_bool_dnf(
+                        e.left,
+                        env,
+                        negated=True,
+                        allow_drop_unknown_conj=allow_drop_unknown_conj,
+                        unsigned_ops=unsigned_ops,
+                    )
+                    r = _lin_bool_dnf(
+                        e.right,
+                        env,
+                        negated=True,
+                        allow_drop_unknown_conj=allow_drop_unknown_conj,
+                        unsigned_ops=unsigned_ops,
+                    )
+                    if l is None and allow_drop_unknown_conj:
+                        l = [[]]
+                    if r is None and allow_drop_unknown_conj:
+                        r = [[]]
+                    if l is None or r is None:
+                        return None
+                    out = [x + y for x in l for y in r]
+                    return out if len(out) <= _MAX_DNF else None
+                if e.op in ("<", "<=", ">", ">=", "==", "!="):
+                    la = _lin_arith(e.left, env, unsigned_ops)
+                    ra = _lin_arith(e.right, env, unsigned_ops)
+                    if la is None or ra is None:
+                        return None
+                    return _cmp_ge_dnf(e.op, la, ra, negated)
+            return None
+
+        # Candidate tracked variables: integer mutated vars (not address-taken) + guard integer vars
+        init_env: Dict[str, Optional[AffT]] = {}
+        cond_uops: List[Tuple[AffT, Type]] = []
+        guard_dnf = _lin_bool_dnf(
+            cond,
+            init_env,
+            negated=False,
+            allow_drop_unknown_conj=True,
+            unsigned_ops=cond_uops,
+        )
+        # Fail-closed on unsigned arithmetic inside loop guard `cond` (prevents circular wrap assumptions)
+        if cond_uops or not guard_dnf or any(len(disj) == 0 for disj in guard_dnf):
+            return None
+
+        tracked_vars_set: Set[str] = set()
+        for v in mut_set:
+            ty = var_types.get(v)
+            if ty is not None and is_int_type(ty) and v not in addr_taken:
+                tracked_vars_set.add(v)
+        for disj in guard_dnf:
+            for coeffs, _ in disj:
+                for v in coeffs:
+                    if v not in addr_taken:
+                        tracked_vars_set.add(v)
+        if not (tracked_vars_set & mut_set):
+            return None
+
+        # Path state: (env, branch_guards, unsigned_checks)
+        PathStateT = Tuple[
+            Dict[str, Optional[AffT]],
+            List[IneqGeT],
+            List[Tuple[AffT, Type]],
+        ]
+        back_edge_paths: List[PathStateT] = []
+        aborted = False
+
+        def _has_nested_mutation_or_continue(expr: Expr) -> bool:
+            for v in tracked_vars_set:
+                if self._mentions_assign(expr, v):
+                    return True
+            if self._contains_continue(expr, target_label=loop_label):
+                return True
+            return False
+
+        def _exec_block(blk: Block, states: List[PathStateT]) -> List[PathStateT]:
+            nonlocal aborted
+            cur_states = states
+            for st in blk.stmts:
+                if aborted or not cur_states:
+                    return []
+                cur_states = _exec_stmt(st, cur_states)
+                if len(cur_states) > _MAX_PATHS:
+                    aborted = True
+                    return []
+            if not aborted and blk.tail_expr is not None and cur_states:
+                cur_states = _exec_tail_expr(blk.tail_expr, cur_states)
+                if len(cur_states) > _MAX_PATHS:
+                    aborted = True
+                    return []
+            return cur_states
+
+        def _exec_tail_expr(e: Expr, states: List[PathStateT]) -> List[PathStateT]:
+            nonlocal aborted
+            if isinstance(e, IfExpr):
+                return _exec_if(e, states)
+            if isinstance(e, Block):
+                return _exec_block(e, states)
+            if isinstance(e, RegionExpr):
+                return _exec_block(e.body, states)
+            if _has_nested_mutation_or_continue(e):
+                aborted = True
+                return []
+            return states
+
+        def _exec_if(ife: IfExpr, states: List[PathStateT]) -> List[PathStateT]:
+            nonlocal aborted
+            if ife.cond_inits or _has_nested_mutation_or_continue(ife.cond):
+                aborted = True
+                return []
+            out: List[PathStateT] = []
+            for env, bguards, uops in states:
+                t_cond_uops: List[Tuple[AffT, Type]] = []
+                f_cond_uops: List[Tuple[AffT, Type]] = []
+                t_dnf = _lin_bool_dnf(
+                    ife.cond,
+                    env,
+                    negated=False,
+                    allow_drop_unknown_conj=True,
+                    unsigned_ops=t_cond_uops,
+                )
+                f_dnf = _lin_bool_dnf(
+                    ife.cond,
+                    env,
+                    negated=True,
+                    allow_drop_unknown_conj=False,
+                    unsigned_ops=f_cond_uops,
+                )
+                # Soundly drop branch guard if `ife.cond` contains unsigned arithmetic (no circular wrap assumptions)
+                t_branches = (
+                    t_dnf
+                    if (not t_cond_uops and t_dnf is not None and len(t_dnf) > 0)
+                    else [[]]
+                )
+                f_branches = (
+                    f_dnf
+                    if (not f_cond_uops and f_dnf is not None and len(f_dnf) > 0)
+                    else [[]]
+                )
+                t_in: List[PathStateT] = [
+                    (dict(env), bguards + g, list(uops)) for g in t_branches
+                ]
+                f_in: List[PathStateT] = [
+                    (dict(env), bguards + g, list(uops)) for g in f_branches
+                ]
+                out.extend(_exec_block(ife.then_block, t_in))
+                if aborted:
+                    return []
+                if ife.else_branch is None:
+                    out.extend(f_in)
+                elif isinstance(ife.else_branch, Block):
+                    out.extend(_exec_block(ife.else_branch, f_in))
+                elif isinstance(ife.else_branch, IfExpr):
+                    out.extend(_exec_if(ife.else_branch, f_in))
+                else:
+                    aborted = True
+                    return []
+                if len(out) > _MAX_PATHS:
+                    aborted = True
+                    return []
+            return out
+
+        def _exec_stmt(st: Stmt, states: List[PathStateT]) -> List[PathStateT]:
+            nonlocal aborted
+            if isinstance(st, (ReturnStmt, BreakStmt)):
+                # Exits this loop (non-back-edge)
+                return []
+            if isinstance(st, ContinueStmt):
+                if st.label is None or st.label == loop_label:
+                    back_edge_paths.extend(states)
+                return []
+            if isinstance(st, LetStmt):
+                # Reject shadowing of any tracked loop variable (fail-closed)
+                if isinstance(st.bind, IdentBind) and st.bind.name in tracked_vars_set:
+                    aborted = True
+                    return []
+                if st.init is not None and _has_nested_mutation_or_continue(st.init):
+                    aborted = True
+                    return []
+                if isinstance(st.bind, IdentBind) and st.init is not None:
+                    nxt: List[PathStateT] = []
+                    for env, bguards, uops in states:
+                        ne = dict(env)
+                        nu = list(uops)
+                        ne[st.bind.name] = _lin_arith(st.init, env, nu)
+                        nxt.append((ne, bguards, nu))
+                    return nxt
+                return states
+            if isinstance(st, AssignStmt):
+                if _has_nested_mutation_or_continue(st.value):
+                    aborted = True
+                    return []
+                if isinstance(st.target, IdentExpr):
+                    tname = st.target.name
+                    tty = var_types.get(tname) or self.tc.type_of(st.target)
+                    nxt = []
+                    for env, bguards, uops in states:
+                        ne = dict(env)
+                        nu = list(uops)
+                        rhs_a = _lin_arith(st.value, env, nu)
+                        cur_a = env.get(tname)
+                        if st.op is None:
+                            new_a = rhs_a
+                        elif st.op == "+":
+                            new_a = (
+                                _aff_add(cur_a, rhs_a)
+                                if (cur_a is not None and rhs_a is not None)
+                                else None
+                            )
+                        elif st.op == "-":
+                            new_a = (
+                                _aff_sub(cur_a, rhs_a)
+                                if (cur_a is not None and rhs_a is not None)
+                                else None
+                            )
+                        elif st.op == "*":
+                            if cur_a is not None and rhs_a is not None and not rhs_a[0]:
+                                new_a = _aff_scale(cur_a, rhs_a[1])
+                            else:
+                                new_a = None
+                        else:
+                            new_a = None
+                        if (
+                            new_a is not None
+                            and tty is not None
+                            and is_unsigned_int_type(tty)
+                        ):
+                            nu.append((new_a, tty))
+                        ne[tname] = new_a
+                        nxt.append((ne, bguards, nu))
+                    return nxt
+                # Non-ident target (e.g. *p = ..., arr[i] = ...)
+                if isinstance(st.target, UnaryExpr) and st.target.op == "*":
+                    aborted = True
+                    return []
+                if _has_nested_mutation_or_continue(st.target):
+                    aborted = True
+                    return []
+                return states
+            if isinstance(st, ExprStmt):
+                return _exec_tail_expr(st.expr, states)
+            if isinstance(st, (WhileStmt, ForStmt, ParForStmt)):
+                # Inner loop: fail-closed if it mutates any tracked var or continues this loop
+                for v in tracked_vars_set:
+                    if self._mentions_assign(st.body, v) or (
+                        isinstance(st, WhileStmt) and self._mentions_assign(st.cond, v)
+                    ):
+                        aborted = True
+                        return []
+                if self._contains_continue(st.body, target_label=loop_label, in_inner_loop=True):
+                    aborted = True
+                    return []
+                return states
+            aborted = True
+            return []
+
+        start_env: Dict[str, Optional[AffT]] = {
+            v: _aff_var(v) for v in sorted(tracked_vars_set)
+        }
+        fallthrough = _exec_block(body, [(start_env, [], list(cond_uops))])
+        if aborted:
+            return None
+        back_edge_paths.extend(fallthrough)
+        if not back_edge_paths or len(back_edge_paths) > _MAX_PATHS:
+            return None
+
+        # Fixed-point filter of clean tracked variables (none havoc'd and none depending on havoc'd)
+        active_set: Set[str] = set(tracked_vars_set)
+        changed = True
+        while changed:
+            changed = False
+            for v in list(active_set):
+                for env, _, _ in back_edge_paths:
+                    av = env.get(v)
+                    if av is None or any(dep not in active_set for dep in av[0]):
+                        active_set.discard(v)
+                        changed = True
+                        break
+        if not (active_set & mut_set):
+            return None
+
+        var_order = sorted(active_set)
+        v_idx = {v: i for i, v in enumerate(var_order)}
+        k = len(var_order)
+
+        def _ineq_to_row(inq: IneqGeT) -> Optional[Tuple[List[int], int]]:
+            coeffs, rhs = inq
+            if any(v not in v_idx for v in coeffs):
+                return None
+            row = [0] * k
+            for v, c_val in coeffs.items():
+                row[v_idx[v]] = c_val
+            return (row, rhs)
+
+        # Build DNF guard disjuncts restricted to active_vars (+ unsigned type bounds [0, u_max])
+        type_bound_rows: List[Tuple[List[int], int]] = []
+        for idx_v, v in enumerate(var_order):
+            ty = var_types.get(v)
+            if ty is not None and is_unsigned_int_type(ty):
+                bounds = int_type_bounds(ty)
+                if bounds is not None:
+                    lo_u, hi_u = bounds
+                    r_lo = [0] * k
+                    r_lo[idx_v] = 1
+                    type_bound_rows.append((r_lo, lo_u))
+                    r_hi = [0] * k
+                    r_hi[idx_v] = -1
+                    type_bound_rows.append((r_hi, -hi_u))
+
+        guard_disjuncts: List[Tuple[List[List[int]], List[int]]] = []
+        for disj in guard_dnf:
+            G_t: List[List[int]] = []
+            g_t: List[int] = []
+            for inq in disj:
+                conv = _ineq_to_row(inq)
+                if conv is not None:
+                    G_t.append(conv[0])
+                    g_t.append(conv[1])
+            if not G_t:
+                return None
+            guard_disjuncts.append((G_t, g_t))
+
+        # Build branch transitions across every (guard_disjunct, back_edge_path) pair
+        branch_transitions: List[
+            Tuple[List[List[int]], List[int], List[List[int]], List[int]]
+        ] = []
+        uop_checks_per_branch: List[
+            Tuple[List[List[int]], List[int], List[Tuple[AffT, Type]]]
+        ] = []
+
+        for G_t, g_t in guard_disjuncts:
+            for env, bguards, uops in back_edge_paths:
+                M_r: List[List[int]] = [[0] * k for _ in range(k)]
+                d_r: List[int] = [0] * k
+                for i, v in enumerate(var_order):
+                    av = env[v]
+                    assert av is not None
+                    for dep, coef in av[0].items():
+                        M_r[i][v_idx[dep]] = coef
+                    d_r[i] = av[1]
+                H_r: List[List[int]] = [list(r) for r in G_t]
+                h_r: List[int] = list(g_t)
+                for tb_r, tb_h in type_bound_rows:
+                    H_r.append(list(tb_r))
+                    h_r.append(tb_h)
+                for bg in bguards:
+                    conv = _ineq_to_row(bg)
+                    if conv is not None:
+                        H_r.append(conv[0])
+                        h_r.append(conv[1])
+                branch_transitions.append((M_r, d_r, H_r, h_r))
+                uop_checks_per_branch.append((H_r, h_r, uops))
+
+        if len(branch_transitions) > _MAX_PATHS * 2:
+            return None
+
+        # Strict unsigned wraparound check on EVERY branch before trusting linear transitions!
+        for H_r, h_r, uops in uop_checks_per_branch:
+            for aff_u, uty in uops:
+                bounds = int_type_bounds(uty)
+                if bounds is None:
+                    return None
+                lo_u, hi_u = bounds
+                if any(v not in v_idx for v in aff_u[0]):
+                    return None
+                c_vec = [0] * k
+                for v, coef in aff_u[0].items():
+                    c_vec[v_idx[v]] = coef
+                c0 = aff_u[1]
+                # Prove lo_u <= c_vec^T x + c0 <= hi_u under H_r x >= h_r
+                if not _farkas_implies_ge(H_r, h_r, c_vec, c0 - lo_u):
+                    return None
+                if not _farkas_implies_ge(H_r, h_r, [-v for v in c_vec], hi_u - c0):
+                    return None
+
+        cert = synthesize_decoupled_ranking_lp(
+            var_order, guard_disjuncts, branch_transitions
+        )
+        if cert is None:
+            return None
+
+        # Compute symbolic iteration bound `Phi(x_0) - L + 1` in `_SymPoly`
+        bound_poly = _SymPoly.zero()
+        bound_complete = True
+        for v, w_i in zip(cert.var_names, cert.weights):
+            if w_i == 0:
+                continue
+            rel = self.int_rels.get(v)
+            if w_i > 0:
+                sp = (
+                    self._rel_to_nonneg_sympoly(rel, cond.span)
+                    if rel is not None
+                    else None
+                )
+                if sp is None:
+                    bound_complete = False
+                else:
+                    bound_poly = bound_poly + sp.scale(w_i)
+            else:
+                # w_i < 0: need lower bound lo_i on v at entry so w_i * v <= (-w_i) * (-lo_i)
+                lo_i: Optional[int] = None
+                if rel is not None and rel.kind == "const":
+                    lo_i = rel.val
+                elif v in self.pos_vars:
+                    lo_i = 1
+                elif v in self.nonneg_vars:
+                    lo_i = 0
+                if lo_i is None:
+                    bound_complete = False
+                else:
+                    contrib = w_i * lo_i
+                    if contrib > 0:
+                        bound_poly = bound_poly + _SymPoly.const(contrib)
+        if bound_complete:
+            extra_c = 1 - cert.lower_bound
+            if extra_c > 0:
+                bound_poly = bound_poly + _SymPoly.const(extra_c)
+            eff_bound: Optional[_SymPoly] = bound_poly
+        else:
+            if not allow_untracked_slice_len:
+                # Loop has non-zero net allocation per iteration: require symbolic bound!
+                return None
+            eff_bound = None
+
+        self.decoupled_rankings.append(cert.to_json_dict())
+        return (f"decoupled_phi({','.join(cert.var_names)})", "linear", eff_bound)
 
     def _verify_var_progress_block(
         self,
@@ -6000,6 +7069,9 @@ __all__ = [
     "find_affine_collision_counterexample",
     "LpResult",
     "solve_lp_exact_q",
+    "DecoupledRankingCertificate",
+    "verify_decoupled_ranking_cert",
+    "synthesize_decoupled_ranking_lp",
     "FnAaraCertificate",
     "AaraCertificateReport",
     "verify_aara_bounds",

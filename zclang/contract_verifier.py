@@ -31,9 +31,11 @@ from zclang.ast import (
     AssignStmt,
     BinExpr,
     Block,
+    BreakStmt,
     CallExpr,
     CastExpr,
     ChainedCmpExpr,
+    ContinueStmt,
     Expr,
     ExprStmt,
     FieldExpr,
@@ -48,6 +50,7 @@ from zclang.ast import (
     LitExpr,
     LitPat,
     MatchExpr,
+    ParForStmt,
     PrimType,
     Program,
     RangeExpr,
@@ -83,6 +86,7 @@ from zclang.typesys import (
     is_unsigned_int_type,
     parse_int_prim_name,
 )
+from zclang.aara_verifier import clear_denominators, solve_lp_exact_q
 from zclang.sos_cert import (
     Poly,
     SosLdlCertificate,
@@ -167,9 +171,10 @@ class ContractVerificationReport:
     warnings: Tuple[Diagnostic, ...] = ()
     components_count: int = 0
     pruned_constraints: int = 0
+    decoupled_invariants: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "total_obligations": len(self.records),
             "proved_count": sum(1 for r in self.records if r.status == TIER_PROVED),
             "runtime_checked_count": sum(1 for r in self.records if r.status == TIER_RUNTIME),
@@ -178,6 +183,9 @@ class ContractVerificationReport:
             "pruned_constraints": self.pruned_constraints,
             "obligations": [r.to_dict() for r in self.records],
         }
+        if self.decoupled_invariants:
+            out["decoupled_invariants"] = list(self.decoupled_invariants)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1696,6 +1704,150 @@ def _collect_mutated_vars(blk: Block, tc: Optional[TypeCheckResult] = None) -> S
     return out
 
 
+# ---------------------------------------------------------------------------
+# Decoupled One-Sided Potential Cone Synthesis (`Phi_sup` & `Phi_inf`, Exact Q/Z)
+# ---------------------------------------------------------------------------
+
+
+def _reduce_int_vec_gcd(vec: Sequence[int]) -> Tuple[int, ...]:
+    g = 0
+    for v in vec:
+        g = gcd(g, abs(v))
+    if g <= 1:
+        return tuple(int(v) for v in vec)
+    return tuple(int(v) // g for v in vec)
+
+
+def synthesize_decoupled_potentials_lp(
+    deltas: Sequence[Sequence[int]],
+) -> List[Tuple[Tuple[int, ...], str]]:
+    """Synthesize decoupled one-sided linear potentials over exact `int` / `Fraction`.
+
+    Given `R` branch shift vectors `deltas[r] in Z^p` (where branch `r` updates `x' = x + deltas[r]`):
+      - `direction == "sup"`: `Phi_sup(x) = w^T x` satisfies `w^T deltas[r] <= 0` for ALL `r`
+        (non-increasing upper potential: `Phi_sup(x_k) <= Phi_sup(x_0)` for all `k >= 0`),
+      - `direction == "inf"`: `Phi_inf(x) = w^T x` satisfies `w^T deltas[r] >= 0` for ALL `r`
+        (non-decreasing lower potential: `Phi_inf(x_k) >= Phi_inf(x_0)` for all `k >= 0`).
+    Completely decoupled: NO conserved equality (`w^T deltas[r] == 0`) is required!
+    """
+    if not deltas:
+        return []
+    p = len(deltas[0])
+    if p == 0 or any(len(row) != p for row in deltas):
+        return []
+
+    # Deduplicate rows while preserving order
+    D: List[Tuple[int, ...]] = []
+    seen_rows: Set[Tuple[int, ...]] = set()
+    for row in deltas:
+        rt = tuple(int(v) for v in row)
+        if rt not in seen_rows:
+            seen_rows.add(rt)
+            D.append(rt)
+    R = len(D)
+
+    out: List[Tuple[Tuple[int, ...], str]] = []
+    seen_cands: Set[Tuple[Tuple[int, ...], str]] = set()
+
+    def _try_add(raw_w: Sequence[int], direction: str) -> None:
+        w = _reduce_int_vec_gcd(raw_w)
+        if all(v == 0 for v in w):
+            return
+        dots = [sum(D[r][j] * w[j] for j in range(p)) for r in range(R)]
+        if direction == "sup":
+            if not all(d <= 0 for d in dots):
+                return
+        elif direction == "inf":
+            if not all(d >= 0 for d in dots):
+                return
+        else:
+            return
+        # Canonicalize pure-negative vectors so positive weights are preferred
+        if all(v <= 0 for v in w):
+            w = tuple(-v for v in w)
+            direction = "inf" if direction == "sup" else "sup"
+        key = (w, direction)
+        if key not in seen_cands:
+            seen_cands.add(key)
+            out.append(key)
+
+    # 1. Single-variable monotone potentials
+    for j in range(p):
+        col = [D[r][j] for r in range(R)]
+        e_j = [1 if i == j else 0 for i in range(p)]
+        if all(v <= 0 for v in col) and any(v < 0 for v in col):
+            _try_add(e_j, "sup")
+        if all(v >= 0 for v in col) and any(v > 0 for v in col):
+            _try_add(e_j, "inf")
+
+    # 2. Exact 2D pairwise extreme rays (covers 100% of signed 2D cone extreme rays!)
+    for j in range(p):
+        for l in range(j + 1, p):
+            for r in range(R):
+                a = D[r][j]
+                b = D[r][l]
+                if a == 0 and b == 0:
+                    continue
+                g_ab = gcd(abs(a), abs(b))
+                u0 = b // g_ab
+                u1 = -a // g_ab
+                w = [0] * p
+                w[j] = u0
+                w[l] = u1
+                dots = [D[q][j] * u0 + D[q][l] * u1 for q in range(R)]
+                if all(d <= 0 for d in dots):
+                    _try_add(w, "sup")
+                if all(d >= 0 for d in dots):
+                    _try_add(w, "inf")
+
+    # 3. General p-dimensional exact rational LP cone synthesis (for p >= 3)
+    if p >= 3 and p <= 12:
+        has_neg = [any(D[r][m] < 0 for r in range(R)) for m in range(p)]
+        for j in range(p):
+            # 3a. Phi_sup: w >= 0, w_j = 1, (-D) w >= 0, min sum_{m != j} w_m
+            A_sup: List[List[int]] = []
+            b_sup: List[int] = []
+            eq_j = [1 if m == j else 0 for m in range(p)]
+            A_sup.append(eq_j)
+            b_sup.append(1)
+            A_sup.append([-v for v in eq_j])
+            b_sup.append(-1)
+            for r in range(R):
+                A_sup.append([-D[r][m] for m in range(p)])
+                b_sup.append(0)
+            c_sup = [0 if m == j else 1 for m in range(p)]
+            res_sup = solve_lp_exact_q(A_sup, b_sup, c_sup)
+            if res_sup.status == "OPTIMAL" and res_sup.x_q is not None:
+                _, w_int = clear_denominators(res_sup.x_q)
+                _try_add(w_int, "sup")
+
+            # 3b. Phi_inf: w >= 0, w_j = 1, D w >= 0, max sum_{m != j, has_neg[m]} w_m
+            #     with explicit cap w_m <= 1024 so LP is always bounded.
+            A_inf: List[List[int]] = []
+            b_inf: List[int] = []
+            A_inf.append(eq_j)
+            b_inf.append(1)
+            A_inf.append([-v for v in eq_j])
+            b_inf.append(-1)
+            for r in range(R):
+                A_inf.append([D[r][m] for m in range(p)])
+                b_inf.append(0)
+            for m in range(p):
+                if m != j:
+                    cap_row = [-1 if idx == m else 0 for idx in range(p)]
+                    A_inf.append(cap_row)
+                    b_inf.append(-1024)
+            c_inf = [
+                0 if m == j else (-1 if has_neg[m] else 1) for m in range(p)
+            ]
+            res_inf = solve_lp_exact_q(A_inf, b_inf, c_inf)
+            if res_inf.status == "OPTIMAL" and res_inf.x_q is not None:
+                _, w_int = clear_denominators(res_inf.x_q)
+                _try_add(w_int, "inf")
+
+    return out
+
+
 class _ContractVerifier:
     def __init__(self, prog: Program, tc: TypeCheckResult, *, strict: bool = False) -> None:
         self.prog = prog
@@ -1716,6 +1868,7 @@ class _ContractVerifier:
         self._fn_addr_taken_vars: Set[str] = set()
         self._total_components_count: int = 0
         self._total_pruned_constraints: int = 0
+        self.decoupled_invariants: List[Dict[str, Any]] = []
 
     def _fresh_sym(self, base: str) -> str:
         self._havoc_id += 1
@@ -1982,6 +2135,7 @@ class _ContractVerifier:
             warnings=tuple(self.warnings),
             components_count=self._total_components_count,
             pruned_constraints=self._total_pruned_constraints,
+            decoupled_invariants=tuple(self.decoupled_invariants),
         )
 
     def _verify_fn(self, fdef: FnDef) -> None:
@@ -2712,12 +2866,21 @@ class _ContractVerifier:
         block: Block,
         states: List[_PathState],
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
+        *,
+        exec_tail: bool = False,
     ) -> List[_PathState]:
         cur = list(states)
         for st in block.stmts:
             cur = self._exec_stmt(fdef, st, cur, return_pairs)
             if not cur:
                 break
+        if exec_tail and block.tail_expr is not None and cur:
+            cur = self._exec_stmt(
+                fdef,
+                ExprStmt(expr=block.tail_expr, span=block.tail_expr.span),
+                cur,
+                return_pairs,
+            )
         return cur
 
     def _exec_stmt(
@@ -2962,14 +3125,459 @@ class _ContractVerifier:
             t_in = [base_ps.clone_with(add_premises=g) for g in t_dnf] if t_dnf is not None else [base_ps]
             f_in = [base_ps.clone_with(add_premises=g) for g in f_dnf] if f_dnf is not None else [base_ps]
 
-            out.extend(self._exec_block(fdef, expr.then_block, self._cap_states(t_in), return_pairs))
+            out.extend(self._exec_block(fdef, expr.then_block, self._cap_states(t_in), return_pairs, exec_tail=True))
             if expr.else_branch is None:
                 out.extend(self._cap_states(f_in))
             elif isinstance(expr.else_branch, Block):
-                out.extend(self._exec_block(fdef, expr.else_branch, self._cap_states(f_in), return_pairs))
+                out.extend(self._exec_block(fdef, expr.else_branch, self._cap_states(f_in), return_pairs, exec_tail=True))
             else:
                 out.extend(self._exec_if_stmt(fdef, expr.else_branch, self._cap_states(f_in), return_pairs))
         return self._cap_states(out)
+
+    def _loop_body_is_clean_for_decoupled(
+        self, block: Block, mut_vars: Set[str], cond: Optional[Expr] = None
+    ) -> bool:
+        """Return True iff `block` (and `cond`) is a pure structured loop safe for decoupled synthesis."""
+
+        def _has_call(e: Optional[Expr]) -> bool:
+            if e is None:
+                return False
+            if isinstance(e, CallExpr):
+                return True
+            if isinstance(e, BinExpr):
+                return _has_call(e.left) or _has_call(e.right)
+            if isinstance(e, UnaryExpr):
+                return _has_call(e.operand)
+            if isinstance(e, CastExpr):
+                return _has_call(e.expr)
+            if isinstance(e, ChainedCmpExpr):
+                return any(_has_call(opnd) for opnd in e.operands)
+            if isinstance(e, TernaryExpr):
+                return _has_call(e.cond) or _has_call(e.then_expr) or _has_call(e.else_expr)
+            if isinstance(e, (IndexExpr, SubSliceExpr)):
+                return True
+            if isinstance(e, FieldExpr):
+                return _has_call(e.target)
+            if isinstance(e, (Block, IfExpr, MatchExpr, RawBlockExpr, RegionExpr)):
+                return True
+            return False
+
+        def _check_block(blk: Block) -> bool:
+            for st in blk.stmts:
+                if isinstance(st, (ReturnStmt, BreakStmt, ContinueStmt, WhileStmt, ForStmt, ParForStmt)):
+                    return False
+                if isinstance(st, LetStmt):
+                    if isinstance(st.bind, IdentBind) and st.bind.name in mut_vars:
+                        return False
+                    if _has_call(st.init):
+                        return False
+                elif isinstance(st, AssignStmt):
+                    if not isinstance(st.target, IdentExpr):
+                        return False
+                    if _has_call(st.value):
+                        return False
+                elif isinstance(st, ExprStmt):
+                    if not _check_expr(st.expr):
+                        return False
+                else:
+                    return False
+            if blk.tail_expr is not None:
+                return _check_expr(blk.tail_expr)
+            return True
+
+        def _check_expr(e: Expr) -> bool:
+            if isinstance(e, IfExpr):
+                if e.cond_inits or _has_call(e.cond):
+                    return False
+                if not _check_block(e.then_block):
+                    return False
+                if e.else_branch is None:
+                    return True
+                if isinstance(e.else_branch, Block):
+                    return _check_block(e.else_branch)
+                return _check_expr(e.else_branch)
+            if isinstance(e, Block):
+                return _check_block(e)
+            if isinstance(e, RegionExpr):
+                return _check_block(e.body)
+            return not _has_call(e)
+
+        if cond is not None and _has_call(cond):
+            return False
+        return _check_block(block)
+
+    def _probe_block_exact(
+        self, block: Block, states: List[_PathState]
+    ) -> Optional[List[_PathState]]:
+        """Execute `block` symbolically without path-cap truncation; return None if paths exceed limit."""
+        cur = list(states)
+        dummy_returns: List[Tuple[_PathState, Optional[Expr]]] = []
+
+        def _run_blk(blk: Block, sts: List[_PathState]) -> Optional[List[_PathState]]:
+            c = list(sts)
+            for st in blk.stmts:
+                c_next = _run_stmt(st, c)
+                if c_next is None or len(c_next) > MAX_DNF_BRANCHES:
+                    return None
+                c = c_next
+                if not c:
+                    break
+            if blk.tail_expr is not None and c:
+                c_next = _run_stmt(ExprStmt(expr=blk.tail_expr, span=blk.tail_expr.span), c)
+                if c_next is None or len(c_next) > MAX_DNF_BRANCHES:
+                    return None
+                c = c_next
+            return c
+
+        def _run_stmt(st: Stmt, sts: List[_PathState]) -> Optional[List[_PathState]]:
+            if isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
+                ife = st.expr
+                out_i: List[_PathState] = []
+                for ps in sts:
+                    t_dnf = _linearize_bool_dnf(ife.cond, ps.env, negated=False, tc=self.tc, premises=ps.premises)
+                    f_dnf = _linearize_bool_dnf(ife.cond, ps.env, negated=True, tc=self.tc, premises=ps.premises)
+                    t_in = [ps.clone_with(add_premises=g) for g in t_dnf] if t_dnf is not None else [ps]
+                    f_in = [ps.clone_with(add_premises=g) for g in f_dnf] if f_dnf is not None else [ps]
+                    if len(t_in) > MAX_DNF_BRANCHES or len(f_in) > MAX_DNF_BRANCHES:
+                        return None
+                    t_out = _run_blk(ife.then_block, t_in)
+                    if t_out is None:
+                        return None
+                    out_i.extend(t_out)
+                    if ife.else_branch is None:
+                        out_i.extend(f_in)
+                    elif isinstance(ife.else_branch, Block):
+                        e_out = _run_blk(ife.else_branch, f_in)
+                        if e_out is None:
+                            return None
+                        out_i.extend(e_out)
+                    else:
+                        e_out = _run_stmt(ExprStmt(expr=ife.else_branch, span=ife.else_branch.span), f_in)
+                        if e_out is None:
+                            return None
+                        out_i.extend(e_out)
+                    if len(out_i) > MAX_DNF_BRANCHES:
+                        return None
+                return out_i
+            if isinstance(st, ExprStmt) and isinstance(st.expr, Block):
+                return _run_blk(st.expr, sts)
+            if isinstance(st, ExprStmt) and isinstance(st.expr, RegionExpr):
+                return _run_blk(st.expr.body, sts)
+            res = self._exec_stmt_no_fn(st, sts, dummy_returns)
+            if dummy_returns or len(res) > MAX_DNF_BRANCHES:
+                return None
+            return res
+
+        return _run_blk(block, cur)
+
+    def _synthesize_decoupled_loop_invariants(
+        self,
+        fdef: FnDef,
+        stmt: WhileStmt,
+        entry_states: List[_PathState],
+        ind_states: List[_PathState],
+        mut_vars: Set[str],
+    ) -> List[_Ineq]:
+        """Synthesize & Farkas-verify decoupled one-sided invariants (`Phi_sup`, `Phi_inf`, boundary).
+
+        Every returned `_Ineq` is independently proved via exact rational Farkas/CG on BOTH:
+          1. ALL `entry_states` (loop initialization), AND
+          2. ALL post-states of `stmt.body` under `ind_states ∧ stmt.cond` (every branch!).
+        Strictly fail-closed on violating branches, aliasing, shadowing, and unsigned wraparound.
+        """
+        if not entry_states or not ind_states or not mut_vars or stmt.cond_inits:
+            return []
+        if not self._loop_body_is_clean_for_decoupled(stmt.body, mut_vars, cond=stmt.cond):
+            return []
+
+        first_st = entry_states[0]
+        rest_sts = entry_states[1:]
+
+        def _syms_agree(syms: Set[str]) -> bool:
+            for s in syms:
+                s0 = first_st.env.get(s)
+                if not all(st.env.get(s) == s0 for st in rest_sts):
+                    return False
+            return True
+
+        # Build guarded pre-states under `ind_states ∧ stmt.cond`
+        guard_states: List[_PathState] = []
+        for ps in ind_states:
+            g_dnf = _linearize_bool_dnf(stmt.cond, ps.env, negated=False, tc=self.tc, premises=ps.premises)
+            if g_dnf is not None:
+                for c in g_dnf:
+                    guard_states.append(ps.clone_with(add_premises=c))
+            else:
+                guard_states.append(ps)
+        if len(guard_states) > MAX_DNF_BRANCHES:
+            return []
+
+        post_states = self._probe_block_exact(stmt.body, guard_states)
+        if not post_states:
+            return []
+
+        verified_invs: List[_Ineq] = []
+
+        # Phase 1: Guard-protected boundary lower bounds `v >= 0` (Farkas-verified on init + every branch!)
+        for v in sorted(mut_vars):
+            vty = self._fn_var_types.get(v)
+            if vty is None or not is_int_type(vty) or is_unsigned_int_type(vty):
+                continue
+            if v in self._fn_addr_taken_vars:
+                continue
+            ge0 = _Ineq.ge(_Aff.var(v), _Aff.zero())
+            # 1a. Verify init on ALL entry states
+            init_ok = True
+            for es in entry_states:
+                ea = es.env.get(v)
+                if ea is None:
+                    init_ok = False
+                    break
+                st_i, _, _, _ = _prove_system_infeasible_with_cg(
+                    list(es.premises) + [_Ineq.lt(ea, _Aff.zero())]
+                )
+                if st_i != "UNSAT":
+                    init_ok = False
+                    break
+            if not init_ok:
+                continue
+            # 1b. Verify step preservation on ALL post states (assuming `v >= 0` in pre-state!)
+            step_ok = True
+            for ps_post in post_states:
+                pa = ps_post.env.get(v)
+                if pa is None or (set(k for k, _ in pa.coeffs) & ps_post.havoc_syms):
+                    step_ok = False
+                    break
+                st_s, _, _, _ = _prove_system_infeasible_with_cg(
+                    list(ps_post.premises) + [ge0, _Ineq.lt(pa, _Aff.zero())]
+                )
+                if st_s != "UNSAT":
+                    step_ok = False
+                    break
+            if step_ok:
+                verified_invs.append(ge0)
+                self.decoupled_invariants.append(
+                    {
+                        "fn": fdef.name,
+                        "direction": "boundary_ge0",
+                        "vars": [v],
+                        "weights": [1],
+                    }
+                )
+
+        # Phase 2: Exact constant-shift decoupled potentials `Phi_sup` (non-increasing) & `Phi_inf` (non-decreasing)
+        shift_vars: List[str] = []
+        init_affs: Dict[str, _Aff] = {}
+        var_deltas: Dict[str, List[int]] = {}
+        for v in sorted(mut_vars):
+            vty = self._fn_var_types.get(v)
+            if vty is None or not is_int_type(vty) or v in self._fn_addr_taken_vars:
+                continue
+            # Entry agreement & disjoint from mut_vars (prevents entry branch leaks!)
+            e0 = first_st.env.get(v)
+            if e0 is None or not all(st.env.get(v) == e0 for st in rest_sts):
+                continue
+            e0_vars = {k for k, _ in e0.coeffs}
+            if (e0_vars & mut_vars) or not _syms_agree(e0_vars):
+                continue
+            # Constant integer shift on EVERY branch (unsigned wraparound automatically fails here via havoc!)
+            deltas_v: List[int] = []
+            ok_v = True
+            for ps_post in post_states:
+                pa = ps_post.env.get(v)
+                if pa is None:
+                    ok_v = False
+                    break
+                pa_vars = {k for k, _ in pa.coeffs}
+                if pa_vars & ps_post.havoc_syms:
+                    ok_v = False
+                    break
+                diff = pa.sub(_Aff.var(v))
+                if not diff.is_const():
+                    ok_v = False
+                    break
+                deltas_v.append(diff.const)
+            if ok_v:
+                shift_vars.append(v)
+                init_affs[v] = e0
+                var_deltas[v] = deltas_v
+
+        if not shift_vars:
+            return verified_invs
+
+        n_branches = len(post_states)
+        delta_matrix = [
+            [var_deltas[v][r] for v in shift_vars] for r in range(n_branches)
+        ]
+        pot_cands = synthesize_decoupled_potentials_lp(delta_matrix)
+
+        for w_int, direction in pot_cands:
+            phi_aff = _Aff.zero()
+            phi0_aff = _Aff.zero()
+            for v, w_j in zip(shift_vars, w_int):
+                if w_j != 0:
+                    phi_aff = phi_aff.add(_Aff.var(v).scale(w_j))
+                    phi0_aff = phi0_aff.add(init_affs[v].scale(w_j))
+            if direction == "sup":
+                inv_ineq = _Ineq.le(phi_aff, phi0_aff)
+            else:
+                inv_ineq = _Ineq.ge(phi_aff, phi0_aff)
+
+            # Independent exact Farkas check on ALL entry states (init)
+            init_ok = True
+            for es in entry_states:
+                phi_e = _Aff.zero()
+                for v, w_j in zip(shift_vars, w_int):
+                    if w_j != 0:
+                        ea = es.env.get(v)
+                        if ea is None:
+                            init_ok = False
+                            break
+                        phi_e = phi_e.add(ea.scale(w_j))
+                if not init_ok:
+                    break
+                neg_init = (
+                    _Ineq.gt(phi_e, phi0_aff)
+                    if direction == "sup"
+                    else _Ineq.lt(phi_e, phi0_aff)
+                )
+                st_i, _, _, _ = _prove_system_infeasible_with_cg(
+                    list(es.premises) + [neg_init]
+                )
+                if st_i != "UNSAT":
+                    init_ok = False
+                    break
+            if not init_ok:
+                continue
+
+            # Independent exact Farkas check on EVERY post-state branch (step preservation!)
+            step_ok = True
+            for ps_post in post_states:
+                phi_post = _Aff.zero()
+                for v, w_j in zip(shift_vars, w_int):
+                    if w_j != 0:
+                        pa = ps_post.env.get(v)
+                        if pa is None:
+                            step_ok = False
+                            break
+                        phi_post = phi_post.add(pa.scale(w_j))
+                if not step_ok:
+                    break
+                neg_step = (
+                    _Ineq.gt(phi_post, phi_aff)
+                    if direction == "sup"
+                    else _Ineq.lt(phi_post, phi_aff)
+                )
+                st_s, _, _, _ = _prove_system_infeasible_with_cg(
+                    list(ps_post.premises) + [neg_step]
+                )
+                if st_s != "UNSAT":
+                    step_ok = False
+                    break
+            if step_ok:
+                verified_invs.append(inv_ineq)
+                self.decoupled_invariants.append(
+                    {
+                        "fn": fdef.name,
+                        "direction": direction,
+                        "vars": list(shift_vars),
+                        "weights": list(w_int),
+                    }
+                )
+
+        return verified_invs
+
+    def _build_loop_inductive_base(
+        self,
+        entry_states: List[_PathState],
+        mut_vars: Set[str],
+        *,
+        mark_mut_as_havoc: bool = False,
+    ) -> Tuple[Dict[str, _Aff], List[_Ineq], List[Poly], Dict[str, Poly], Set[str]]:
+        """Soundly intersect `entry_states` for loop induction (zero entry-branch leaks)."""
+        base_env: Dict[str, _Aff] = {}
+        outer_inv_premises: List[_Ineq] = []
+        outer_quad_premises: List[Poly] = []
+        base_poly_env: Dict[str, Poly] = {}
+        ind_havocs: Set[str] = set()
+
+        if entry_states:
+            first_st = entry_states[0]
+            rest_sts = entry_states[1:]
+            all_env_keys: Set[str] = set()
+            for st in entry_states:
+                all_env_keys.update(st.env.keys())
+                ind_havocs.update(st.havoc_syms)
+
+            for v in sorted(all_env_keys):
+                if v in mut_vars:
+                    base_env[v] = _Aff.var(v)
+                    continue
+                v0 = first_st.env.get(v)
+                if v0 is not None and all(st.env.get(v) == v0 for st in rest_sts):
+                    base_env[v] = v0
+                else:
+                    sym = self._fresh_sym(v)
+                    base_env[v] = _Aff.var(sym)
+                    ind_havocs.add(sym)
+                    vty = self._fn_var_types.get(v)
+                    if vty is not None:
+                        self._add_type_bounds(sym, vty, outer_inv_premises)
+
+            def _syms_agree_across_entries(syms: Set[str]) -> bool:
+                for s in syms:
+                    s0 = first_st.env.get(s)
+                    if not all(st.env.get(s) == s0 for st in rest_sts):
+                        return False
+                return True
+
+            rest_prem_sets = [set(st.premises) for st in rest_sts]
+            seen_lin_p: Set[_Ineq] = set()
+            for inq in first_st.premises:
+                if inq in seen_lin_p:
+                    continue
+                ivars = inq.vars()
+                if (
+                    not (ivars & mut_vars)
+                    and all(inq in ps_set for ps_set in rest_prem_sets)
+                    and _syms_agree_across_entries(ivars)
+                ):
+                    outer_inv_premises.append(inq)
+                    seen_lin_p.add(inq)
+
+            rest_quad_sets = [set(st.quad_premises) for st in rest_sts]
+            seen_quad_p: Set[Poly] = set()
+            for qp in first_st.quad_premises:
+                if qp in seen_quad_p:
+                    continue
+                qvars = set(qp.vars())
+                if (
+                    not (qvars & mut_vars)
+                    and all(qp in qs_set for qs_set in rest_quad_sets)
+                    and _syms_agree_across_entries(qvars)
+                ):
+                    outer_quad_premises.append(qp)
+                    seen_quad_p.add(qp)
+
+            for k_p, v_p in first_st.poly_env.items():
+                pvars = set(v_p.vars())
+                if (
+                    k_p not in mut_vars
+                    and not (pvars & mut_vars)
+                    and all(st.poly_env.get(k_p) == v_p for st in rest_sts)
+                    and _syms_agree_across_entries(pvars)
+                ):
+                    base_poly_env[k_p] = v_p
+
+        for mv in sorted(mut_vars):
+            base_env[mv] = _Aff.var(mv)
+            if mark_mut_as_havoc:
+                ind_havocs.add(mv)
+            vty = self._fn_var_types.get(mv)
+            if vty is not None:
+                self._add_type_bounds(mv, vty, outer_inv_premises)
+
+        return base_env, outer_inv_premises, outer_quad_premises, base_poly_env, ind_havocs
 
     def _verify_while_loop(
         self,
@@ -2980,12 +3588,51 @@ class _ContractVerifier:
     ) -> List[_PathState]:
         mut_vars = _collect_mutated_vars(stmt.body, self.tc) | self._collect_call_mutated_vars(stmt.cond)
         if not stmt.invariants and stmt.decreases is None:
-            # No loop contracts: havoc mutated variables and still check calls inside body
+            # No loop contracts: still check calls inside body on havoc'd states
             havoc_states: List[_PathState] = []
             for ps in entry_states:
                 hs = self._havoc_vars(ps, mut_vars)
                 self._check_block_calls_only(fdef, stmt.body, hs)
                 havoc_states.append(hs)
+            # Decoupled One-Sided Loop Invariant Synthesis fallback (`Phi_sup`, `Phi_inf`, boundary)
+            if entry_states and self._loop_body_is_clean_for_decoupled(stmt.body, mut_vars, cond=stmt.cond):
+                (
+                    d_env,
+                    d_prems,
+                    d_quads,
+                    d_penv,
+                    d_havocs,
+                ) = self._build_loop_inductive_base(
+                    entry_states, mut_vars, mark_mut_as_havoc=False
+                )
+                d_ind = [
+                    _PathState(
+                        premises=tuple(d_prems),
+                        env=dict(d_env),
+                        havoc_syms=frozenset(d_havocs),
+                        poly_env=dict(d_penv),
+                        quad_premises=tuple(d_quads),
+                    )
+                ]
+                synth_invs = self._synthesize_decoupled_loop_invariants(
+                    fdef, stmt, entry_states, d_ind, mut_vars
+                )
+                if synth_invs:
+                    d_ind = [
+                        ps.clone_with(add_premises=synth_invs, add_havoc_syms=sorted(mut_vars))
+                        for ps in d_ind
+                    ]
+                    d_exit: List[_PathState] = []
+                    for ps in d_ind:
+                        ng_dnf = _linearize_bool_dnf(
+                            stmt.cond, ps.env, negated=True, tc=self.tc, premises=ps.premises
+                        )
+                        if ng_dnf is not None:
+                            for c in ng_dnf:
+                                d_exit.append(ps.clone_with(add_premises=c))
+                        else:
+                            d_exit.append(ps)
+                    return self._cap_states(d_exit)
             return havoc_states
 
         # 1. Init check: entry_states => each invariant
@@ -3158,6 +3805,14 @@ class _ContractVerifier:
                 quad_premises=tuple(outer_quad_premises),
             )
         ]
+        # Synthesize decoupled one-sided invariants from clean entry-intersected base BEFORE assuming
+        # user `stmt.invariants` (eliminates any circularity with unverified user invariants).
+        synth_ann_invs = self._synthesize_decoupled_loop_invariants(
+            fdef, stmt, entry_states, ind_states, mut_vars
+        )
+        if synth_ann_invs:
+            ind_states = [ps.clone_with(add_premises=synth_ann_invs) for ps in ind_states]
+
         for inv in stmt.invariants:
             dnf = _linearize_bool_dnf(inv, base_env, negated=False, tc=self.tc, premises=outer_inv_premises)
             if dnf is not None:
@@ -3248,7 +3903,7 @@ class _ContractVerifier:
         post_states: List[Tuple[_PathState, Optional[_Aff]]] = []
         for idx_g, gs in enumerate(guard_states):
             pre_aff = pre_dec_vals[idx_g][1] if idx_g < len(pre_dec_vals) else None
-            post_list = self._exec_block(fdef, stmt.body, [gs], return_pairs)
+            post_list = self._exec_block(fdef, stmt.body, [gs], return_pairs, exec_tail=True)
             for ps_post in post_list:
                 post_states.append((ps_post, pre_aff))
 
@@ -3610,6 +4265,7 @@ __all__ = [
     "ComponentDecomposition",
     "decompose_constraints_by_components",
     "prove_linear_implication_elina",
+    "synthesize_decoupled_potentials_lp",
     "ContractCheckRecord",
     "ContractVerificationReport",
     "format_expr_short",
