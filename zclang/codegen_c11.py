@@ -6003,16 +6003,34 @@ class _C11Codegen:
                             self._guard_state.refine_bound(c_name, lo_m, hi_m)
                             if lo_m >= 0:
                                 self._guard_state.add_poly_le({c_name: -1}, -lo_m)
-                elif isinstance(stmt.init, BinExpr) and stmt.init.op == "/":
-                    # Integer floor division fact: for lhs >= 0 and const k > 0, 0 <= q and k * q <= lhs
-                    k_div = self._const_int_expr(stmt.init.right)
-                    if k_div is not None and k_div > 0:
+                elif isinstance(stmt.init, BinExpr) and stmt.init.op in ("/", ">>"):
+                    # Integer floor division / right-shift fact: for lhs >= 0 and const k > 0, 0 <= q and k * q <= lhs
+                    k_div: Optional[int] = None
+                    if stmt.init.op == "/":
+                        kd = self._const_int_expr(stmt.init.right)
+                        if kd is not None and kd > 0:
+                            k_div = kd
+                    else:
+                        sh = self._const_int_expr(stmt.init.right)
+                        if sh is not None and 0 <= sh <= 30:
+                            k_div = 1 << sh
+                    if k_div is not None:
                         lhs_rng = self._eval_guarded_const_range(stmt.init.left)
-                        if lhs_rng is not None and lhs_rng[0] >= 0:
-                            hi_q = (lhs_rng[1] // k_div) if lhs_rng[1] is not None else None
+                        lhs_aff = self._extract_affine(stmt.init.left)
+                        lhs_nonneg = (lhs_rng is not None and lhs_rng[0] >= 0) or (
+                            lhs_aff is not None
+                            and self._farkas_try_upper_const(
+                                ({k: -v for k, v in lhs_aff[0].items()}, -lhs_aff[1]), 0
+                            )
+                        )
+                        if lhs_nonneg:
+                            hi_q = (
+                                (lhs_rng[1] // k_div)
+                                if (lhs_rng is not None and lhs_rng[1] is not None)
+                                else None
+                            )
                             self._guard_state.refine_bound(c_name, 0, hi_q)
                             self._guard_state.add_poly_le({c_name: -1}, 0)
-                            lhs_aff = self._extract_affine(stmt.init.left)
                             if lhs_aff is not None:
                                 cm = {k: -v for k, v in lhs_aff[0].items()}
                                 cm[c_name] = cm.get(c_name, 0) + k_div
@@ -10494,6 +10512,7 @@ class _C11Codegen:
             all_bounds_exact = True
 
             # Build synthetic loop polyhedral state with `stmt.start <= stmt.var < stmt.end`
+            pre_loop_gs = self._guard_state.copy()
             farkas_loop_gs = self._guard_state.copy()
             farkas_iv_key = f"__loop_{stmt.var}"
             farkas_var_map = {stmt.var: farkas_iv_key}
@@ -10507,10 +10526,35 @@ class _C11Codegen:
                 c_hi_f = {k: -v for k, v in ea_f[0].items()}
                 c_hi_f[farkas_iv_key] = c_hi_f.get(farkas_iv_key, 0) + 1
                 farkas_loop_gs.add_poly_le(c_hi_f, ea_f[1] - 1)
+            mut_c_set: Set[str] = set()
             for mn in mutated_vars:
                 mvb = self._lookup_var(mn)
                 if mvb is not None:
+                    mut_c_set.add(mvb.c_name)
                     farkas_loop_gs.invalidate_var(mvb.c_name)
+            # Sub-induction variable invariant: if a mutated i64 var `v` only increments by 0..1
+            # up to `max_inc` times per iteration (e.g. stream compaction / Lomuto partition),
+            # preserve `v >= 0` and `v <= v_init + max_inc * (iv - start) + slack` for Farkas BCE.
+            if sa_f is not None and all(k not in mut_c_set for k in sa_f[0]):
+                for mn in mutated_vars:
+                    mvb = self._lookup_var(mn)
+                    if mvb is None or mvb.ty != I64_TY or mvb.is_pointer_param:
+                        continue
+                    sub_info = self._analyze_sub_induction_var(stmt.body, mn)
+                    if sub_info is None:
+                        continue
+                    max_inc, slack = sub_info
+                    if self._farkas_try_upper_const(({mvb.c_name: -1}, 0), 0, gs=pre_loop_gs):
+                        farkas_loop_gs.add_poly_le({mvb.c_name: -1}, 0)
+                    for p_coeffs, p_rhs in pre_loop_gs.poly_constraints:
+                        if p_coeffs.get(mvb.c_name) == 1 and all(
+                            (u == mvb.c_name or u not in mut_c_set) for u in p_coeffs
+                        ):
+                            new_c = dict(p_coeffs)
+                            new_c[farkas_iv_key] = new_c.get(farkas_iv_key, 0) - max_inc
+                            for sk, sv in sa_f[0].items():
+                                new_c[sk] = new_c.get(sk, 0) + max_inc * sv
+                            farkas_loop_gs.add_poly_le(new_c, p_rhs - max_inc * sa_f[1] + slack)
             arr_ident_synth = IdentExpr(name=arr_name, span=stmt.span)
             self.tc.expr_types[id(arr_ident_synth)] = vb.ty
             def _expand_lets_for_farkas(
@@ -11126,22 +11170,371 @@ class _C11Codegen:
             self._indent -= 1
             self._emit_line("}")
         else:
-            self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
-            self._indent += 1
-            self._loop_frames.append(frame)
-            try:
-                self._emit_block_expr(stmt.body, expect_unit=True)
-            finally:
-                self._loop_frames.pop()
-            if frame.cont_used:
-                self._emit_line(f"{frame.cont_label}: ;")
-            self._indent -= 1
-            self._emit_line("}")
+            if not self._try_emit_pairwise_i64_reduction(
+                stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
+            ):
+                self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+                self._indent += 1
+                self._loop_frames.append(frame)
+                try:
+                    self._emit_block_expr(stmt.body, expect_unit=True)
+                finally:
+                    self._loop_frames.pop()
+                if frame.cont_used:
+                    self._emit_line(f"{frame.cont_label}: ;")
+                self._indent -= 1
+                self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _try_emit_pairwise_i64_reduction(
+        self,
+        stmt: ForStmt,
+        eff_var_ty: Type,
+        idx_c_ty: str,
+        c_var: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> bool:
+        """Unroll hoisted 64-bit integer multiply-accumulate reductions 4x with pairwise accumulators.
+
+        ARMv8 NEON and x86-64 AVX2 lack 64-bit integer vector multiply (`vpmullq`), so C compilers
+        emit a single-accumulator scalar `madd`/`imul+add` chain bottlenecked by loop-carried
+        dependency / single-pipe `madd` throughput. Pairwise 4x unrolling (`(t0+t1)` + `(t2+t3)`)
+        with `uint64_t` modulo-2^64 accumulators exposes 2-wide multiply ILP with zero UB.
+        """
+        if stmt.inclusive or eff_var_ty not in (I64_TY, U64_TY):
+            return False
+        if stmt.body.tail_expr is not None or len(stmt.body.stmts) != 1:
+            return False
+        asgn = stmt.body.stmts[0]
+        if not isinstance(asgn, AssignStmt) or not isinstance(asgn.target, IdentExpr):
+            return False
+        acc_name = asgn.target.name
+        if acc_name == stmt.var:
+            return False
+        acc_vb = self._lookup_var(acc_name)
+        if (
+            acc_vb is None
+            or acc_vb.ty not in (I64_TY, U64_TY)
+            or acc_vb.is_pointer_param
+            or acc_vb.is_fixed_array_ptr
+            or acc_vb.is_chan_scalar
+            or acc_vb.is_chan_mpsc
+        ):
+            return False
+
+        is_sub = False
+        rhs: Optional[Expr] = None
+        if asgn.op == "+":
+            rhs = asgn.value
+        elif asgn.op == "-":
+            rhs = asgn.value
+            is_sub = True
+        elif asgn.op is None and isinstance(asgn.value, BinExpr) and asgn.value.op in ("+", "-"):
+            if isinstance(asgn.value.left, IdentExpr) and asgn.value.left.name == acc_name:
+                rhs = asgn.value.right
+                is_sub = asgn.value.op == "-"
+            elif (
+                asgn.value.op == "+"
+                and isinstance(asgn.value.right, IdentExpr)
+                and asgn.value.right.name == acc_name
+            ):
+                rhs = asgn.value.left
+        if rhs is None:
+            return False
+        if self.tc.type_of(rhs) != acc_vb.ty:
+            return False
+
+        has_hoisted_idx = False
+        has_i64_mul = False
+        uses_iv = False
+
+        def _check_pure_rhs(e: Expr) -> bool:
+            nonlocal has_hoisted_idx, has_i64_mul, uses_iv
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                if e.name == acc_name:
+                    return False
+                if e.name == stmt.var:
+                    uses_iv = True
+                return True
+            if isinstance(e, IndexExpr):
+                if not isinstance(e.target, IdentExpr):
+                    return False
+                h = self._hoisted_arrays.get(e.target.name)
+                if h is None or h.is_byte_ptr or id(e) not in h.unchecked_node_ids:
+                    return False
+                vb_t = self._lookup_var(e.target.name)
+                if vb_t is None or vb_t.c_name != h.var_c_name:
+                    return False
+                has_hoisted_idx = True
+                return _check_pure_rhs(e.index)
+            if isinstance(e, UnaryExpr):
+                return e.op in ("-", "+", "~") and _check_pure_rhs(e.operand)
+            if isinstance(e, BinExpr):
+                if e.op not in ("+", "-", "*", "&", "|", "^"):
+                    return False
+                if e.op == "*" and self.tc.type_of(e) in (I64_TY, U64_TY):
+                    has_i64_mul = True
+                return _check_pure_rhs(e.left) and _check_pure_rhs(e.right)
+            if isinstance(e, CastExpr):
+                return (
+                    is_int_type(self.tc.type_of(e))
+                    and is_int_type(self.tc.type_of(e.expr))
+                    and _check_pure_rhs(e.expr)
+                )
+            return False
+
+        if not _check_pure_rhs(rhs) or not (has_hoisted_idx and has_i64_mul and uses_iv):
+            return False
+
+        iv_vb = self._lookup_var(stmt.var)
+        if iv_vb is None or iv_vb.c_name != c_var:
+            return False
+
+        lit_macro = "INT64_C" if eff_var_ty == I64_TY else "UINT64_C"
+        rn_tmp = self._fresh_tmp("rn")
+        end4_tmp = self._fresh_tmp("end4")
+        ra0_tmp = self._fresh_tmp("ra0")
+        ra1_tmp = self._fresh_tmp("ra1")
+        rt_tmps = [self._fresh_tmp(f"rt{k}") for k in range(4)]
+
+        self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+        self._emit_line(f"if ({start_tmp} < {end_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"uint64_t {rn_tmp} = (uint64_t){end_tmp} - (uint64_t){start_tmp};")
+        self._emit_line(f"if ({rn_tmp} >= UINT64_C(4)) {{")
+        self._indent += 1
+        self._emit_line(
+            f"{idx_c_ty} {end4_tmp} = ({idx_c_ty})((uint64_t){start_tmp} + ({rn_tmp} & ~UINT64_C(3)));"
+        )
+        self._emit_line(f"uint64_t {ra0_tmp} = UINT64_C(0);")
+        self._emit_line(f"uint64_t {ra1_tmp} = UINT64_C(0);")
+        self._emit_line(f"for (; {c_var} < {end4_tmp}; {c_var} += {lit_macro}(4)) {{")
+        self._indent += 1
+        try:
+            for k in range(4):
+                iv_vb.c_name = c_var if k == 0 else f"({c_var} + {lit_macro}({k}))"
+                ek = self._emit_expr(rhs)
+                self._emit_line(f"uint64_t {rt_tmps[k]} = (uint64_t)({ek});")
+        finally:
+            iv_vb.c_name = c_var
+        self._emit_line(f"{ra0_tmp} += ({rt_tmps[0]} + {rt_tmps[1]});")
+        self._emit_line(f"{ra1_tmp} += ({rt_tmps[2]} + {rt_tmps[3]});")
+        self._indent -= 1
+        self._emit_line("}")
+        comb_op = "-" if is_sub else "+"
+        if acc_vb.ty == I64_TY:
+            self._emit_line(
+                f"{acc_vb.c_name} = (int64_t)((uint64_t){acc_vb.c_name} {comb_op} ({ra0_tmp} + {ra1_tmp}));"
+            )
+        else:
+            self._emit_line(f"{acc_vb.c_name} {comb_op}= ({ra0_tmp} + {ra1_tmp});")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"for (; {c_var} < {end_tmp}; ++{c_var}) {{")
+        self._indent += 1
+        e_tail = self._emit_expr(rhs)
+        tail_expr = self._emit_bin_c_expr(comb_op, acc_vb.c_name, e_tail, acc_vb.ty)
+        self._emit_line(f"{acc_vb.c_name} = {tail_expr};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
+    def _analyze_sub_induction_var(self, body: Block, var_name: str) -> Optional[Tuple[int, int]]:
+        """Detect a monotone 0/1-incrementing sub-induction variable inside a `for` loop body.
+
+        Returns `(max_inc, slack)` iff every mutation of `var_name` in `body` (outside nested loops
+        and never address-taken) adds 0 or 1, with at most `max_inc >= 1` such increments per
+        iteration and at most `slack` increments possibly preceding any array index use of `var_name`.
+        """
+
+        def _is_01_step(e: Expr) -> bool:
+            c = self._const_int_expr(e)
+            if c is not None:
+                return c in (0, 1)
+            if isinstance(e, TernaryExpr):
+                c1 = self._const_int_expr(e.then_expr)
+                c2 = self._const_int_expr(e.else_expr)
+                return c1 is not None and c2 is not None and c1 in (0, 1) and c2 in (0, 1)
+            return False
+
+        def _expr_has_addr_or_mut_of(e: Optional[Expr], forbid_index: bool = False) -> bool:
+            if e is None:
+                return False
+            if isinstance(e, UnaryExpr):
+                if e.op == "&" and isinstance(e.operand, IdentExpr) and e.operand.name == var_name:
+                    return True
+                return _expr_has_addr_or_mut_of(e.operand, forbid_index)
+            if isinstance(e, IndexExpr):
+                if forbid_index and _expr_mentions_var(e.index):
+                    return True
+                return _expr_has_addr_or_mut_of(e.target, forbid_index) or _expr_has_addr_or_mut_of(
+                    e.index, forbid_index
+                )
+            if isinstance(e, BinExpr):
+                return _expr_has_addr_or_mut_of(e.left, forbid_index) or _expr_has_addr_or_mut_of(
+                    e.right, forbid_index
+                )
+            if isinstance(e, TernaryExpr):
+                return (
+                    _expr_has_addr_or_mut_of(e.cond, forbid_index)
+                    or _expr_has_addr_or_mut_of(e.then_expr, forbid_index)
+                    or _expr_has_addr_or_mut_of(e.else_expr, forbid_index)
+                )
+            if isinstance(e, CastExpr):
+                return _expr_has_addr_or_mut_of(e.expr, forbid_index)
+            if isinstance(e, FieldExpr):
+                return _expr_has_addr_or_mut_of(e.target, forbid_index)
+            if isinstance(e, CallExpr):
+                return any(_expr_has_addr_or_mut_of(a, forbid_index) for a in e.args)
+            if isinstance(e, (Block, IfExpr)):
+                return True
+            return False
+
+        def _expr_mentions_var(e: Optional[Expr]) -> bool:
+            if e is None:
+                return False
+            if isinstance(e, IdentExpr):
+                return e.name == var_name
+            if isinstance(e, UnaryExpr):
+                return _expr_mentions_var(e.operand)
+            if isinstance(e, BinExpr):
+                return _expr_mentions_var(e.left) or _expr_mentions_var(e.right)
+            if isinstance(e, IndexExpr):
+                return _expr_mentions_var(e.target) or _expr_mentions_var(e.index)
+            if isinstance(e, TernaryExpr):
+                return (
+                    _expr_mentions_var(e.cond)
+                    or _expr_mentions_var(e.then_expr)
+                    or _expr_mentions_var(e.else_expr)
+                )
+            if isinstance(e, CastExpr):
+                return _expr_mentions_var(e.expr)
+            if isinstance(e, FieldExpr):
+                return _expr_mentions_var(e.target)
+            if isinstance(e, CallExpr):
+                return any(_expr_mentions_var(a) for a in e.args)
+            return True
+
+        def _is_valid_inc_stmt(st: Stmt) -> bool:
+            if not isinstance(st, AssignStmt) or not isinstance(st.target, IdentExpr):
+                return False
+            if st.target.name != var_name:
+                return False
+            if st.op == "+":
+                return _is_01_step(st.value) and not _expr_has_addr_or_mut_of(st.value)
+            if st.op is None and isinstance(st.value, BinExpr) and st.value.op == "+":
+                if isinstance(st.value.left, IdentExpr) and st.value.left.name == var_name:
+                    return _is_01_step(st.value.right) and not _expr_has_addr_or_mut_of(st.value.right)
+                if isinstance(st.value.right, IdentExpr) and st.value.right.name == var_name:
+                    return _is_01_step(st.value.left) and not _expr_has_addr_or_mut_of(st.value.left)
+            return False
+
+        def _bind_mentions_var(b: LetBind) -> bool:
+            if isinstance(b, IdentBind):
+                return b.name == var_name
+            if isinstance(b, TupleBind):
+                return any(_bind_mentions_var(el) for el in b.elems)
+            return True
+
+        def _count_block(blk: Block, in_nested_loop: bool) -> Optional[int]:
+            if blk.tail_expr is not None and _expr_has_addr_or_mut_of(blk.tail_expr):
+                return None
+            total = 0
+            for st in blk.stmts:
+                if isinstance(st, LetStmt):
+                    if _bind_mentions_var(st.bind) or _expr_has_addr_or_mut_of(st.init):
+                        return None
+                elif isinstance(st, AssignStmt):
+                    if isinstance(st.target, IdentExpr) and st.target.name == var_name:
+                        if in_nested_loop or not _is_valid_inc_stmt(st):
+                            return None
+                        total += 1
+                    else:
+                        if _expr_has_addr_or_mut_of(st.target) or _expr_has_addr_or_mut_of(st.value):
+                            return None
+                elif isinstance(st, ExprStmt):
+                    if isinstance(st.expr, IfExpr):
+                        c_if = _count_if(st.expr, in_nested_loop)
+                        if c_if is None:
+                            return None
+                        total += c_if
+                    elif isinstance(st.expr, Block):
+                        c_b = _count_block(st.expr, in_nested_loop)
+                        if c_b is None:
+                            return None
+                        total += c_b
+                    elif _expr_has_addr_or_mut_of(st.expr):
+                        return None
+                elif isinstance(st, ForStmt):
+                    if (
+                        st.var == var_name
+                        or _expr_has_addr_or_mut_of(st.start)
+                        or _expr_has_addr_or_mut_of(st.end)
+                        or _count_block(st.body, True) is None
+                    ):
+                        return None
+                elif isinstance(st, WhileStmt):
+                    if _expr_has_addr_or_mut_of(st.cond) or _count_block(st.body, True) is None:
+                        return None
+                elif isinstance(st, ForEachStmt):
+                    if (
+                        st.var == var_name
+                        or _expr_has_addr_or_mut_of(st.iterable)
+                        or _count_block(st.body, True) is None
+                    ):
+                        return None
+                elif isinstance(st, ReturnStmt):
+                    if _expr_has_addr_or_mut_of(st.value):
+                        return None
+                elif isinstance(st, (BreakStmt, ContinueStmt)):
+                    pass
+                else:
+                    return None
+            return total
+
+        def _count_if(ie: IfExpr, in_nested_loop: bool) -> Optional[int]:
+            if _expr_has_addr_or_mut_of(ie.cond):
+                return None
+            t_cnt = _count_block(ie.then_block, in_nested_loop)
+            if t_cnt is None:
+                return None
+            if ie.else_branch is None:
+                e_cnt = 0
+            elif isinstance(ie.else_branch, Block):
+                e_cnt_opt = _count_block(ie.else_branch, in_nested_loop)
+                if e_cnt_opt is None:
+                    return None
+                e_cnt = e_cnt_opt
+            elif isinstance(ie.else_branch, IfExpr):
+                e_cnt_opt = _count_if(ie.else_branch, in_nested_loop)
+                if e_cnt_opt is None:
+                    return None
+                e_cnt = e_cnt_opt
+            else:
+                return None
+            return max(t_cnt, e_cnt)
+
+        max_inc = _count_block(body, False)
+        if max_inc is None or max_inc <= 0:
+            return None
+        slack = max_inc
+        if (
+            body.tail_expr is None
+            and len(body.stmts) >= 1
+            and _is_valid_inc_stmt(body.stmts[-1])
+            and not _expr_has_addr_or_mut_of(body.stmts[-1].value, forbid_index=True)
+        ):
+            slack = max_inc - 1
+        return (max_inc, slack)
 
     def _emit_idx_u32(self, idx_expr: Expr, idx_val: str) -> str:
         idx_ty = self.tc.type_of(idx_expr)

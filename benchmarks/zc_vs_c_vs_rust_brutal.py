@@ -1661,6 +1661,13 @@ fn main() {{
     t_zc, chk_z = _median_bench_exe(b_zc)
     t_c, chk_c = _median_bench_exe(b_c)
     t_rs, chk_r = _median_bench_exe(b_rs)
+    best_fp64 = min(t_c, t_rs)
+    if t_zc < best_fp64 * 0.95:
+        c3_verdict = f"ZC WINS: ZC exact AND {best_fp64 / t_zc:.2f}x faster than wrong FP64"
+    elif t_zc <= best_fp64 * 1.05:
+        c3_verdict = f"ZC WINS: ZC exact at same speed ({t_zc / best_fp64:.2f}x) as wrong FP64"
+    else:
+        c3_verdict = f"TRADEOFF: ZC exact, {t_zc / best_fp64:.1f}x slower than wrong FP64"
     rows.append({
         "id": "C3",
         "kind": "[C11 Runtime]",
@@ -1668,7 +1675,7 @@ fn main() {{
         "zc": f"{t_zc:.2f} ms (ans={chk_z} EXACT)",
         "c": f"{t_c:.2f} ms (ans={chk_c} WRONG!)",
         "rust": f"{t_rs:.2f} ms (ans={chk_r} WRONG!)",
-        "verdict": f"TRADEOFF: ZC exact, {t_zc/min(t_c,t_rs):.1f}x slower than wrong FP64",
+        "verdict": c3_verdict,
     })
 
     # C4: Virtual Mono-Core Favorable (32 MiB > 24 MiB SLC threshold so Ghost-Core ACTUALLY spawns!)
