@@ -442,16 +442,32 @@ class ParamRole:
     pool_struct: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class SliceElemReturnInfo:
+    """Metadata for a function returning a nullable pointer into one of its slice parameters."""
+
+    slice_param_idx: int
+    slice_param_name: str
+    elem_zc_type: str
+    is_nullable: bool
+
+
 @dataclass
 class CursorVar:
-    """Local pointer cursor lifted to an affine `u64` index into a slice/array."""
+    """Local pointer cursor lifted to an affine `u64` (or nullable `i64`) index into a slice/array."""
 
     base_expr: str  # ZC expression of the base slice/array (e.g. `src`, `dst`)
     base_is_fixed_array: bool
     base_fixed_len: Optional[int]
     elem_zc_type: str
-    idx_var: str  # ZC local `u64` index variable name
+    idx_var: str  # ZC local `u64` (or `i64` if nullable) index variable name
     is_const: bool
+    is_nullable_i64: bool = False
+
+    def u64_idx_expr(self) -> str:
+        if self.is_nullable_i64:
+            return f"u64({self.idx_var})"
+        return self.idx_var
 
 
 @dataclass
@@ -611,9 +627,16 @@ class CLifter:
         self.hoisted_static_consts: List[Tuple[str, str, str]] = []  # (zc_const_name, zc_type, zc_init)
         self.local_static_const_map: Dict[Tuple[str, str], str] = {}  # (fn_name, var_name) -> hoisted_const_name
 
-        # Pass 1: Parameter roles & requires
+        # Pass 1: Parameter roles, nullable slice-element returns & requires
         self.fn_param_roles: Dict[str, List[ParamRole]] = {}
+        self.fn_returns_slice_elem: Dict[str, SliceElemReturnInfo] = {}
         self.fn_requires: Dict[str, List[str]] = {}
+
+        # Transitive declaration pruning (keeps only types referenced by kept functions/globals)
+        self.referenced_structs: Set[str] = set()
+        self.referenced_unions: Set[str] = set()
+        self.referenced_enums: Set[str] = set()
+        self.referenced_idents: Set[str] = set()
 
         # Pass 5: Recursion fuel & I/O helpers
         self.fn_needs_fuel: Dict[str, int] = {}  # fn_name -> default call-site fuel
@@ -646,12 +669,14 @@ class CLifter:
 
     def lift(self) -> LiftResult:
         self._index_declarations()
+        self._compute_referenced_decls()
         self._analyze_pass3_pools()
         self._analyze_pass4_tagged_unions()
         self._analyze_pass4_callbacks()
         self._analyze_globals()
         self._analyze_pass1_params()
         self._analyze_pass5_recursion_and_io()
+        self._compute_referenced_decls()
 
         raw_zc = self._emit_module()
         formatted_zc = format_source(raw_zc)
@@ -865,6 +890,98 @@ class CLifter:
                 return len(expr.expr.value.encode("utf-8")) + 1
         return None
 
+    def _compute_referenced_decls(self) -> None:
+        """Compute structs, unions, and enums transitively referenced by kept functions/globals."""
+        self.referenced_structs = set()
+        self.referenced_unions = set()
+        self.referenced_enums = set()
+        self.referenced_idents = set()
+
+        def _mark_ctype(ty: Optional[CType]) -> None:
+            if ty is None:
+                return
+            if ty.kind == "struct" and ty.name:
+                if ty.name not in self.referenced_structs:
+                    self.referenced_structs.add(ty.name)
+                    if ty.name in self.structs_by_name:
+                        for f in self.structs_by_name[ty.name].fields:
+                            _mark_ctype(f.type)
+                    if ty.name in self.tagged_unions:
+                        tu = self.tagged_unions[ty.name]
+                        if tu.tag_enum_name:
+                            self.referenced_enums.add(tu.tag_enum_name)
+            elif ty.kind == "union" and ty.name:
+                if ty.name not in self.referenced_unions:
+                    self.referenced_unions.add(ty.name)
+                    if ty.name in self.unions_by_name:
+                        for f in self.unions_by_name[ty.name].fields:
+                            _mark_ctype(f.type)
+            elif ty.kind == "enum" and ty.name:
+                self.referenced_enums.add(ty.name)
+            for inf in ty.inline_fields:
+                _mark_ctype(inf.type)
+
+        def _mark_expr(expr: Optional[CExpr]) -> None:
+            for e in _walk_exprs_in_expr(expr):
+                if isinstance(e, CIdent):
+                    self.referenced_idents.add(e.name)
+                    if e.name in self.enum_items:
+                        self.referenced_enums.add(self.enum_items[e.name][0])
+                elif isinstance(e, CCast):
+                    _mark_ctype(e.target_type)
+                elif isinstance(e, CSizeof) and e.target_type is not None:
+                    _mark_ctype(e.target_type)
+
+        for fn_name in self.func_order:
+            fn = self.funcs_by_name[fn_name]
+            _mark_ctype(fn.ret_type)
+            for p in fn.params:
+                _mark_ctype(p.type)
+            for s in _walk_stmts(fn.body):
+                if isinstance(s, CVarDecl):
+                    _mark_ctype(s.type)
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CIdent):
+                    self.referenced_idents.add(e.name)
+                    if e.name in self.enum_items:
+                        self.referenced_enums.add(self.enum_items[e.name][0])
+                elif isinstance(e, CCast):
+                    _mark_ctype(e.target_type)
+                elif isinstance(e, CSizeof) and e.target_type is not None:
+                    _mark_ctype(e.target_type)
+
+        for cb in self.callbacks.values():
+            _mark_ctype(CType.struct(cb.ctx_struct_name))
+
+        # Globals that are actually kept or referenced
+        kept_globals = (
+            list(self.const_globals.values()) + list(self.mut_globals.values())
+            if (self.const_globals or self.mut_globals)
+            else [gv for gv in self.globals_by_name.values() if gv.init is not None or gv.name in self.referenced_idents]
+        )
+        for gv in kept_globals:
+            _mark_ctype(gv.type)
+            _mark_expr(gv.init)
+
+        for mc in self.unit.macro_consts:
+            _mark_expr(mc.expr)
+
+        # Propagate enum references from kept enum item initializers
+        changed = True
+        while changed:
+            changed = False
+            for en_name in list(self.referenced_enums):
+                en = self.enums_by_name.get(en_name)
+                if en is None:
+                    continue
+                for item in en.items:
+                    for e in _walk_exprs_in_expr(item.value):
+                        if isinstance(e, CIdent) and e.name in self.enum_items:
+                            ref_en = self.enum_items[e.name][0]
+                            if ref_en not in self.referenced_enums:
+                                self.referenced_enums.add(ref_en)
+                                changed = True
+
     # ------------------------------------------------------------------
     # Pass 3 Analysis: Recursive Pointer-Graph Poolization
     # ------------------------------------------------------------------
@@ -886,6 +1003,8 @@ class CLifter:
         default_cap = max(4096, _next_pow2(max_hint + 64)) if max_hint > 0 else 4096
 
         for st_name, st in self.structs_by_name.items():
+            if self.func_order and st_name not in self.referenced_structs:
+                continue
             self_fields = {
                 f.name
                 for f in st.fields
@@ -1008,6 +1127,8 @@ class CLifter:
 
     def _analyze_pass4_tagged_unions(self) -> None:
         for st_name, st in self.structs_by_name.items():
+            if self.func_order and st_name not in self.referenced_structs:
+                continue
             # Find a discriminant field (enum or int) and an inline or named union field
             tag_field: Optional[CField] = None
             union_field: Optional[CField] = None
@@ -1357,7 +1478,17 @@ class CLifter:
                         if r in self.globals_by_name and not self.globals_by_name[r].is_const:
                             written_globals.add(r)
 
+        # Identify globals actually referenced by any kept function
+        used_globals: Set[str] = set()
+        for fn in self.funcs_by_name.values():
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CIdent) and e.name in self.globals_by_name:
+                    used_globals.add(e.name)
+
         for gname, gv in self.globals_by_name.items():
+            if gv.init is None and gname not in used_globals:
+                # Prune unreferenced `extern` declarations pulled in from headers
+                continue
             if gv.is_const and gname not in written_globals and gv.init is not None:
                 self.const_globals[gname] = gv
             else:
@@ -1496,6 +1627,9 @@ class CLifter:
                                 if callee_roles[ai].role == "REF_RO":
                                     callee_roles[ai].zc_type = f"&{callee_roles[ai].elem_zc_type}"
 
+        # Pass 1e: Detect functions returning nullable pointers into a slice parameter (`&slice[idx]` or `NULL`)
+        self._analyze_pass1e_slice_elem_returns()
+
         # Pass 1d: Infer `requires(...)` for safe non-nullable `(slice, len)` pairs
         for fn_name in self.func_order:
             fn = self.funcs_by_name[fn_name]
@@ -1552,6 +1686,7 @@ class CLifter:
         is_indexed = False
         is_offset = False
         is_cursor_init = False
+        is_member_deref = False
         is_written = False
         is_compared_null = False
 
@@ -1571,6 +1706,11 @@ class CLifter:
                 is_offset = True
             if isinstance(e, CAssign) and e.op in ("+=", "-=") and isinstance(e.target, CIdent) and e.target.name == p.name:
                 is_offset = True
+            if isinstance(e, CMember) and e.is_arrow and isinstance(e.base, CIdent) and e.base.name == p.name:
+                is_member_deref = True
+            if isinstance(e, CMember) and not e.is_arrow and isinstance(e.base, CUnaryOp) and e.base.op == "*":
+                if isinstance(e.base.operand, CIdent) and e.base.operand.name == p.name:
+                    is_member_deref = True
             if isinstance(e, CBinOp) and e.op in ("==", "!="):
                 if (isinstance(e.left, CIdent) and e.left.name == p.name and _is_null_expr(e.right)) or (
                     isinstance(e.right, CIdent) and e.right.name == p.name and _is_null_expr(e.left)
@@ -1583,16 +1723,35 @@ class CLifter:
                 if self._lvalue_root_ident(e.operand) == p.name and not isinstance(e.operand, CIdent):
                     is_written = True
 
+        # Single struct pointer accessed ONLY via `p->field` / `*p` (never indexed/offset/cursor-init):
+        # classify as single_ref (`&T`) and NEVER mis-pair with an unrelated `len` parameter!
+        is_struct_single_only = (
+            elem_ty.kind == "struct"
+            and not ty.is_array
+            and not is_indexed
+            and not is_offset
+            and not is_cursor_init
+            and is_member_deref
+        )
+
         # Check for paired length parameter (`(T *p, size_t n)` or `(T *a, T *b, size_t n)`)
         paired_len: Optional[str] = None
-        if idx + 1 < len(fn.params):
-            nxt = fn.params[idx + 1]
-            if nxt.type.is_integer and self._looks_like_len_name(nxt.name, p.name):
-                paired_len = nxt.name
-        if paired_len is None and idx + 2 < len(fn.params):
-            nxt2 = fn.params[idx + 2]
-            if fn.params[idx + 1].type.is_pointer and nxt2.type.is_integer and self._looks_like_len_name(nxt2.name, p.name):
-                paired_len = nxt2.name
+        if not is_struct_single_only:
+            if idx + 1 < len(fn.params):
+                nxt = fn.params[idx + 1]
+                if nxt.type.is_integer and self._looks_like_len_name(nxt.name, p.name):
+                    paired_len = nxt.name
+            if paired_len is None and idx + 2 < len(fn.params):
+                nxt1 = fn.params[idx + 1]
+                nxt2 = fn.params[idx + 2]
+                nxt1_elem = nxt1.type.pointee() if nxt1.type.is_pointer else None
+                same_pointee = (
+                    nxt1_elem is not None
+                    and nxt1_elem.kind == elem_ty.kind
+                    and nxt1_elem.name == elem_ty.name
+                )
+                if same_pointee and nxt2.type.is_integer and self._looks_like_len_name(nxt2.name, p.name):
+                    paired_len = nxt2.name
 
         # Classify as SLICE if indexed, offset, cursor-initialized, paired with len, or array param
         is_slice = is_indexed or is_offset or is_cursor_init or (paired_len is not None) or ty.is_array
@@ -1626,6 +1785,115 @@ class CLifter:
                 elem_zc_type=elem_zc,
                 is_nullable=is_compared_null,
             )
+
+    def _analyze_pass1e_slice_elem_returns(self) -> None:
+        """Detect functions returning `T *` whose values are `&slice_param[idx]` / `slice_param + idx` or `NULL`."""
+        changed = True
+        while changed:
+            changed = False
+            for fn_name in self.func_order:
+                if fn_name in self.fn_returns_slice_elem:
+                    continue
+                fn = self.funcs_by_name[fn_name]
+                rt = fn.ret_type
+                if not (rt.is_pointer and rt.ptr_depth == 1):
+                    continue
+                if rt.kind == "struct" and rt.name in self.pools:
+                    continue
+                roles = self.fn_param_roles.get(fn_name, [])
+                slice_params: Dict[str, int] = {
+                    p.name: i
+                    for i, p in enumerate(fn.params)
+                    if i < len(roles) and roles[i].role in ("SLICE_RO", "SLICE_RW")
+                }
+                if not slice_params:
+                    continue
+
+                # Collect local pointer variable assignments in `fn.body`
+                local_ptr_rhs: Dict[str, List[CExpr]] = {}
+                for s in _walk_stmts(fn.body):
+                    if isinstance(s, CVarDecl) and s.type.is_pointer:
+                        local_ptr_rhs.setdefault(s.name, [])
+                        if s.init is not None:
+                            local_ptr_rhs[s.name].append(s.init)
+                for e in _walk_exprs_in_stmt(fn.body):
+                    if isinstance(e, CAssign) and e.op == "=" and isinstance(e.target, CIdent):
+                        if e.target.name in local_ptr_rhs:
+                            local_ptr_rhs[e.target.name].append(e.value)
+
+                def _classify_rhs(rhs: CExpr, var_orig: Dict[str, str]) -> Tuple[str, Optional[str]]:
+                    if _is_null_expr(rhs):
+                        return ("NULL", None)
+                    u = _unwrap_cast(rhs)
+                    if isinstance(u, CUnaryOp) and u.op == "&" and isinstance(u.operand, CIndex):
+                        if isinstance(u.operand.base, CIdent) and u.operand.base.name in slice_params:
+                            return ("SLICE", u.operand.base.name)
+                    if isinstance(u, CBinOp) and u.op in ("+", "-"):
+                        if isinstance(u.left, CIdent) and u.left.name in slice_params:
+                            return ("SLICE", u.left.name)
+                    if isinstance(u, CIdent):
+                        if u.name in slice_params:
+                            return ("SLICE", u.name)
+                        if u.name in var_orig:
+                            return ("SLICE", var_orig[u.name])
+                    if isinstance(u, CCall) and isinstance(u.callee, CIdent) and u.callee.name in self.fn_returns_slice_elem:
+                        info = self.fn_returns_slice_elem[u.callee.name]
+                        if info.slice_param_idx < len(u.args):
+                            b = self._expr_base_ident(u.args[info.slice_param_idx])
+                            if b in slice_params:
+                                return ("SLICE", b)
+                    return ("UNKNOWN", None)
+
+                # Fixed-point infer local pointer variable slice origins
+                var_origin: Dict[str, str] = {}
+                v_changed = True
+                while v_changed:
+                    v_changed = False
+                    for vname, rhss in local_ptr_rhs.items():
+                        if vname in var_origin or not rhss:
+                            continue
+                        bases: Set[str] = set()
+                        ok = True
+                        for r in rhss:
+                            kind, b = _classify_rhs(r, var_origin)
+                            if kind == "NULL":
+                                continue
+                            if kind == "SLICE" and b is not None:
+                                bases.add(b)
+                            else:
+                                ok = False
+                                break
+                        if ok and len(bases) == 1:
+                            var_origin[vname] = next(iter(bases))
+                            v_changed = True
+
+                # Check all `return` statements
+                ret_bases: Set[str] = set()
+                has_null_ret = False
+                all_ok = True
+                for s in _walk_stmts(fn.body):
+                    if isinstance(s, CReturn):
+                        if s.value is None:
+                            all_ok = False
+                            break
+                        kind, b = _classify_rhs(s.value, var_origin)
+                        if kind == "NULL":
+                            has_null_ret = True
+                        elif kind == "SLICE" and b is not None:
+                            ret_bases.add(b)
+                        else:
+                            all_ok = False
+                            break
+                if all_ok and len(ret_bases) == 1:
+                    bname = next(iter(ret_bases))
+                    sidx = slice_params[bname]
+                    self.fn_returns_slice_elem[fn_name] = SliceElemReturnInfo(
+                        slice_param_idx=sidx,
+                        slice_param_name=bname,
+                        elem_zc_type=roles[sidx].elem_zc_type,
+                        is_nullable=has_null_ret,
+                    )
+                    changed = True
 
     def _looks_like_len_name(self, cand: str, ptr_name: str) -> bool:
         cl = cand.lower()
@@ -1759,6 +2027,13 @@ class CLifter:
                 emitted_consts.add(mc.name)
 
         for en in self.unit.enums:
+            keep_en = (
+                not self.func_order
+                or en.name in self.referenced_enums
+                or any(item.name in self.referenced_idents for item in en.items)
+            )
+            if not keep_en:
+                continue
             for item in en.items:
                 if item.name not in emitted_consts and item.name in self.const_ints:
                     val = self.const_ints[item.name]
@@ -1781,11 +2056,15 @@ class CLifter:
         if const_lines:
             sections.append("\n".join(const_lines))
 
-        # 4. Structs, Tagged Enums, and Synthesized Pools
+        # 4. Structs, Tagged Enums, and Synthesized Pools (pruned to transitively referenced types)
         type_blocks: List[str] = []
+        emitted_structs: Set[str] = set()
         for st in self.unit.structs:
-            if st.is_forward:
+            if st.is_forward or st.name in emitted_structs:
                 continue
+            if self.func_order and st.name not in self.referenced_structs:
+                continue
+            emitted_structs.add(st.name)
             if st.name in self.tagged_unions:
                 type_blocks.append(self._emit_tagged_union_type(self.tagged_unions[st.name]))
             elif st.name in self.pools:
@@ -2004,8 +2283,9 @@ class _FnEmitter:
         self.ret_zc_type = self._compute_ret_zc_type()
         # Recursion fuel param name (if synthesized)
         self.fuel_param: Optional[str] = "_fuel" if fn.name in self.L.fn_needs_fuel else None
-        # Pending hoisted statements emitted before the current statement
+        # Pending hoisted statements emitted before/after the current statement
         self.pre_stmts: List[str] = []
+        self.post_stmts: List[str] = []
         # Current loop stack for `continue`/`break`
         self.in_switch_block: bool = False
         # Track emitted local variable names to avoid redeclaration shadowing bugs
@@ -2015,9 +2295,53 @@ class _FnEmitter:
         rt = self.fn.ret_type
         if rt.is_void:
             return "void"
+        if self.fn.name in self.L.fn_returns_slice_elem:
+            return "i64"
         if rt.kind == "struct" and rt.ptr_depth == 1 and rt.name in self.L.pools:
             return "u32"
         return self.L._ctype_to_zc_value(rt)
+
+    def _find_mutated_value_params(self) -> Set[str]:
+        """Find by-value parameters (`VALUE`/`POOL_NODE`) mutated inside `fn.body` (C params are mutable; ZC params are immutable)."""
+        roles = self.L.fn_param_roles.get(self.fn.name, [])
+        val_names = {
+            p.name
+            for i, p in enumerate(self.fn.params)
+            if (i >= len(roles) or roles[i].role in ("VALUE", "POOL_NODE"))
+        }
+        mutated: Set[str] = set()
+        if not val_names or self.fn.body is None:
+            return mutated
+        for e in _walk_exprs_in_stmt(self.fn.body):
+            if isinstance(e, CAssign):
+                r = self.L._lvalue_root_ident(e.target)
+                if r in val_names:
+                    mutated.add(r)
+            elif isinstance(e, CUnaryOp) and e.op in ("++", "--", "&"):
+                r = self.L._lvalue_root_ident(e.operand)
+                if r in val_names:
+                    mutated.add(r)
+        return mutated
+
+    def _find_mutated_slice_params(self) -> Set[str]:
+        """Find slice parameters directly mutated via `p++`, `p--`, `p += n`, `p -= n`, or `p = ...`."""
+        slice_names = {
+            p.name
+            for i, p in enumerate(self.fn.params)
+            if i < len(self.L.fn_param_roles.get(self.fn.name, []))
+            and self.L.fn_param_roles[self.fn.name][i].role in ("SLICE_RO", "SLICE_RW")
+        }
+        mutated: Set[str] = set()
+        if not slice_names or self.fn.body is None:
+            return mutated
+        for e in _walk_exprs_in_stmt(self.fn.body):
+            if isinstance(e, CUnaryOp) and e.op in ("++", "--") and isinstance(e.operand, CIdent):
+                if e.operand.name in slice_names:
+                    mutated.add(e.operand.name)
+            elif isinstance(e, CAssign) and e.op in ("=", "+=", "-=") and isinstance(e.target, CIdent):
+                if e.target.name in slice_names:
+                    mutated.add(e.target.name)
+        return mutated
 
     # ------------------------------------------------------------------
     # Signature & Entry Setup
@@ -2071,6 +2395,14 @@ class _FnEmitter:
         # 3. Original C parameters (with Pass 1 / Pass 3 / Pass 4 transformations)
         cb_info = L.callbacks.get(fn.name)
         roles = L.fn_param_roles.get(fn.name, [])
+        mutated_slice_params = self._find_mutated_slice_params()
+        mutated_value_params = self._find_mutated_value_params()
+        slice_cursor_inits: List[str] = []
+        mut_param_inits: List[str] = []
+        fn_local_names: Set[str] = {p.name for p in fn.params}
+        for s in _walk_stmts(fn.body):
+            if isinstance(s, CVarDecl):
+                fn_local_names.add(s.name)
         for idx, p in enumerate(fn.params):
             if self.ho_spec is not None and idx == self.ho_spec.fn_ptr_param_idx:
                 continue  # Eliminated by defunctionalization!
@@ -2097,7 +2429,12 @@ class _FnEmitter:
                 continue
 
             pr = roles[idx] if idx < len(roles) else ParamRole("VALUE", L._ctype_to_zc_value(p.type))
-            params_out.append(f"{zpname}: {pr.zc_type}")
+            if pr.role in ("VALUE", "POOL_NODE") and p.name in mutated_value_params:
+                in_name = f"_{zpname}_in"
+                params_out.append(f"{in_name}: {pr.zc_type}")
+                mut_param_inits.append(f"{zpname}: {pr.zc_type} := {in_name}")
+            else:
+                params_out.append(f"{zpname}: {pr.zc_type}")
             self.declared_in_scope.add(zpname)
 
             if pr.role == "POOL_NODE":
@@ -2106,10 +2443,26 @@ class _FnEmitter:
                     is_pool_node=True, pool_struct=pr.pool_struct,
                 )
             elif pr.role in ("SLICE_RO", "SLICE_RW"):
+                cur_obj: Optional[CursorVar] = None
+                if p.name in mutated_slice_params:
+                    idx_cand = f"{zpname}_i"
+                    if idx_cand in fn_local_names or idx_cand in self.declared_in_scope:
+                        idx_cand = L._fresh(f"_{zpname}_i")
+                    self.declared_in_scope.add(idx_cand)
+                    slice_cursor_inits.append(f"{idx_cand}: u64 := 0u64")
+                    cur_obj = CursorVar(
+                        base_expr=zpname,
+                        base_is_fixed_array=False,
+                        base_fixed_len=None,
+                        elem_zc_type=pr.elem_zc_type,
+                        idx_var=idx_cand,
+                        is_const=(pr.role == "SLICE_RO"),
+                    )
+                    L.cursors_lifted += 1
                 self.vars[p.name] = LocalVarInfo(
                     zc_name=zpname, zc_type=pr.zc_type, c_type=p.type,
                     is_slice=True, is_const_slice=(pr.role == "SLICE_RO"),
-                    elem_zc_type=pr.elem_zc_type,
+                    elem_zc_type=pr.elem_zc_type, cursor=cur_obj,
                 )
                 if pr.is_nullable:
                     flag_name = f"_{zpname}_is_null"
@@ -2183,11 +2536,18 @@ class _FnEmitter:
                 zzero = L._zero_value_for_zc_type(self.ret_zc_type)
                 body_lines.append(f"if {self.fuel_param} <= 0 {{ return {zzero} }}")
 
+        # 6b. Local mutable copies of mutated by-value parameters & cursors for mutated slice parameters
+        body_lines.extend(mut_param_inits)
+        body_lines.extend(slice_cursor_inits)
+
         # 7. Emit function body statements (with Pass 5 goto cleanup structuring!)
         if fn.body is not None:
             body_lines.extend(self._emit_stmt_list_with_gotos(fn.body.stmts))
             if self.ret_zc_type != "void" and not self._stmts_always_return(fn.body.stmts):
-                body_lines.append(f"return {L._zero_value_for_zc_type(self.ret_zc_type)}")
+                if fn.name in L.fn_returns_slice_elem:
+                    body_lines.append("return -1i64")
+                else:
+                    body_lines.append(f"return {L._zero_value_for_zc_type(self.ret_zc_type)}")
 
         for bl in body_lines:
             lines.append(f"    {bl}")
@@ -2245,11 +2605,18 @@ class _FnEmitter:
         pre_stmts_filtered: List[CStmt] = []
         hoisted_vars: Set[str] = set()
         for s in stmts[:first_lbl_idx]:
-            if isinstance(s, CVarDecl) and s.name in post_used_names and not s.type.is_pointer:
-                hoisted_lines.extend(self._emit_var_decl(s))
-                hoisted_vars.add(s.name)
-            else:
-                pre_stmts_filtered.append(s)
+            if isinstance(s, CVarDecl) and s.name in post_used_names:
+                can_hoist_ptr = (
+                    not s.type.is_pointer
+                    or s.init is None
+                    or _is_null_expr(s.init)
+                    or (s.type.kind == "struct" and s.type.name in self.L.pools)
+                )
+                if can_hoist_ptr:
+                    hoisted_lines.extend(self._emit_var_decl(s))
+                    hoisted_vars.add(s.name)
+                    continue
+            pre_stmts_filtered.append(s)
 
         # Register labels (nested outermost = last label, innermost = first label)
         saved_gotos = dict(self.goto_label_map)
@@ -2610,6 +2977,33 @@ class _FnEmitter:
                     return [f"{zname}: {elem_zc}[{count_int}] := [{L._zero_value_for_zc_type(elem_zc)}; {count_int}]"]
                 return [f"{zname}: {elem_zc}[{count_int}] := uninit"]
 
+        # 4b. Local `const char *s = "...";` string literal pointer -> fixed byte/char array!
+        if ty.is_pointer and isinstance(decl.init, CStrLit):
+            elem_zc = L._ctype_to_zc_value(ty.pointee())
+            if elem_zc in ("i8", "u8"):
+                raw_bytes = decl.init.value.encode("utf-8") + b"\x00"
+                n_bytes = len(raw_bytes)
+                items_s = ", ".join(
+                    _zc_int_lit((b - 256 if (elem_zc == "i8" and b >= 128) else b), elem_zc)
+                    for b in raw_bytes
+                )
+                self.vars[name] = LocalVarInfo(
+                    zc_name=zname,
+                    zc_type=f"{elem_zc}[{n_bytes}]",
+                    c_type=ty.pointee().with_array(n_bytes),
+                    is_fixed_array=True,
+                    array_len=n_bytes,
+                    elem_zc_type=elem_zc,
+                )
+                self.declared_in_scope.add(zname)
+                return [f"{zname}: {elem_zc}[{n_bytes}] := [{items_s}]"]
+
+        # 4c. Nullable slice-element pointer variable (`T *tok;`, `T *tok = NULL;`, `T *tok = alloc_fn(...)`)
+        if ty.is_pointer and ty.ptr_depth == 1:
+            null_cur_res = self._try_init_nullable_elem_cursor(name, zname, ty, decl.init)
+            if null_cur_res is not None:
+                return null_cur_res
+
         # 5. Const single-element pointer into slice/array: `const Expr *e = &nodes[idx];`
         if ty.is_pointer and decl.init is not None:
             if isinstance(decl.init, CUnaryOp) and decl.init.op == "&" and isinstance(decl.init.operand, CIndex):
@@ -2666,6 +3060,7 @@ class _FnEmitter:
         zty = L._ctype_to_zc_value(ty)
         self.vars[name] = LocalVarInfo(zc_name=zname, zc_type=zty, c_type=ty)
         self.pre_stmts = []
+        self.post_stmts = []
         if decl.init is not None:
             init_zc, _ = self._emit_expr_coerced(decl.init, zty)
         else:
@@ -2673,6 +3068,8 @@ class _FnEmitter:
         res = list(self.pre_stmts)
         self.pre_stmts = []
         res.append(self._bind_or_assign(zname, zty, init_zc))
+        res.extend(self.post_stmts)
+        self.post_stmts = []
         return res
 
     def _bind_or_assign(self, zname: str, zty: str, init_zc: str) -> str:
@@ -2701,6 +3098,130 @@ class _FnEmitter:
             if c0 is not None and c1 is not None and c0 > 0 and c1 == elem_sz and c0 <= 65536:
                 return elem_zc, c0, True
         return None
+
+    def _try_init_nullable_elem_cursor(
+        self, c_name: str, zname: str, ty: CType, init: Optional[CExpr]
+    ) -> Optional[List[str]]:
+        """Lift a local pointer variable assigned `&slice[idx]` / `slice_elem_fn(...)` / `NULL` to nullable `i64` index."""
+        # Collect all RHS expressions assigned to `c_name` in `self.fn.body`
+        rhss: List[CExpr] = []
+        if init is not None:
+            rhss.append(init)
+        for e in _walk_exprs_in_stmt(self.fn.body):
+            if isinstance(e, CAssign) and e.op == "=" and isinstance(e.target, CIdent) and e.target.name == c_name:
+                rhss.append(e.value)
+
+        # Trigger only if uninitialized, initialized from NULL or a slice-elem-returning fn,
+        # or assigned NULL / slice-elem-returning fn / `&slice[i]` in body.
+        needs_nullable = (init is None) or _is_null_expr(init)
+        if not needs_nullable and init is not None:
+            u0 = _unwrap_cast(init)
+            if isinstance(u0, CCall) and isinstance(u0.callee, CIdent) and u0.callee.name in self.L.fn_returns_slice_elem:
+                needs_nullable = True
+        if not needs_nullable:
+            for r in rhss:
+                if _is_null_expr(r):
+                    needs_nullable = True
+                    break
+                ur = _unwrap_cast(r)
+                if isinstance(ur, CCall) and isinstance(ur.callee, CIdent) and ur.callee.name in self.L.fn_returns_slice_elem:
+                    needs_nullable = True
+                    break
+        if not needs_nullable:
+            return None
+
+        # Determine the single slice/fixed-array base variable referenced by all non-NULL RHS
+        bases: Set[str] = set()
+        for r in rhss:
+            if _is_null_expr(r):
+                continue
+            ur = _unwrap_cast(r)
+            if isinstance(ur, CUnaryOp) and ur.op == "&" and isinstance(ur.operand, CIndex):
+                if isinstance(ur.operand.base, CIdent) and ur.operand.base.name in self.vars:
+                    bv = self.vars[ur.operand.base.name]
+                    if bv.is_slice or bv.is_fixed_array:
+                        bases.add(ur.operand.base.name)
+                        continue
+            if isinstance(ur, CBinOp) and ur.op in ("+", "-"):
+                if isinstance(ur.left, CIdent) and ur.left.name in self.vars:
+                    bv = self.vars[ur.left.name]
+                    if bv.is_slice or bv.is_fixed_array:
+                        bases.add(ur.left.name)
+                        continue
+            if isinstance(ur, CCall) and isinstance(ur.callee, CIdent) and ur.callee.name in self.L.fn_returns_slice_elem:
+                info = self.L.fn_returns_slice_elem[ur.callee.name]
+                if info.slice_param_idx < len(ur.args):
+                    bname = self.L._expr_base_ident(ur.args[info.slice_param_idx])
+                    if bname is not None and bname in self.vars:
+                        bv = self.vars[bname]
+                        if bv.is_slice or bv.is_fixed_array:
+                            bases.add(bname)
+                            continue
+            if isinstance(ur, CIdent) and ur.name in self.vars:
+                ov = self.vars[ur.name]
+                if ov.cursor is not None:
+                    # Match base back to var name
+                    for k, v in self.vars.items():
+                        if (v.is_slice or v.is_fixed_array) and v.zc_name == ov.cursor.base_expr:
+                            bases.add(k)
+                            break
+                    continue
+            return None
+
+        if len(bases) != 1:
+            return None
+        bname = next(iter(bases))
+        binfo = self.vars[bname]
+        idx_var = f"{zname}_i"
+        cur = CursorVar(
+            base_expr=binfo.zc_name,
+            base_is_fixed_array=binfo.is_fixed_array,
+            base_fixed_len=binfo.array_len,
+            elem_zc_type=binfo.elem_zc_type,
+            idx_var=idx_var,
+            is_const=ty.is_const,
+            is_nullable_i64=True,
+        )
+        self.vars[c_name] = LocalVarInfo(
+            zc_name=idx_var,
+            zc_type="i64",
+            c_type=ty,
+            elem_zc_type=binfo.elem_zc_type,
+            cursor=cur,
+        )
+        self.L.cursors_lifted += 1
+        self.pre_stmts = []
+        if init is None or _is_null_expr(init):
+            init_zc = "-1"
+        else:
+            init_zc = self._emit_nullable_cursor_rhs(init)
+        res = list(self.pre_stmts)
+        self.pre_stmts = []
+        res.append(self._bind_or_assign(idx_var, "i64", init_zc))
+        return res
+
+    def _emit_nullable_cursor_rhs(self, rhs: CExpr) -> str:
+        """Emit an `i64` index expression for a nullable slice-element cursor RHS (`-1` = NULL)."""
+        if _is_null_expr(rhs):
+            return "-1"
+        u = _unwrap_cast(rhs)
+        if isinstance(u, CUnaryOp) and u.op == "&" and isinstance(u.operand, CIndex):
+            idx_zc, _ = self._emit_expr_coerced(u.operand.index, "i64")
+            return idx_zc
+        if isinstance(u, CCall) and isinstance(u.callee, CIdent) and u.callee.name in self.L.fn_returns_slice_elem:
+            val_zc, _ = self._emit_call(u)
+            return val_zc
+        if isinstance(u, CIdent) and u.name in self.vars:
+            ov = self.vars[u.name]
+            if ov.cursor is not None:
+                return ov.cursor.idx_var if ov.cursor.is_nullable_i64 else f"i64({ov.cursor.idx_var})"
+            if ov.is_slice or ov.is_fixed_array:
+                return "0"
+        rc = self._resolve_cursor_expr(u)
+        if rc is not None:
+            return f"i64({rc[4]})"
+        ev, _ = self._emit_expr_coerced(u, "i64")
+        return ev
 
     def _try_init_cursor(self, c_name: str, zname: str, ty: CType, init: CExpr) -> Optional[List[str]]:
         self.pre_stmts = []
@@ -2734,7 +3255,7 @@ class _FnEmitter:
             v = self.vars[expr.name]
             if v.cursor is not None:
                 c = v.cursor
-                return (c.base_expr, c.base_is_fixed_array, c.base_fixed_len, c.elem_zc_type, c.idx_var)
+                return (c.base_expr, c.base_is_fixed_array, c.base_fixed_len, c.elem_zc_type, c.u64_idx_expr())
             if v.is_slice:
                 return (v.zc_name, False, None, v.elem_zc_type, "0u64")
             if v.is_fixed_array:
@@ -2769,6 +3290,15 @@ class _FnEmitter:
     def _emit_array_init(self, ty: CType, init: CExpr) -> str:
         et = self.L._ctype_to_zc_value(ty.pointee())
         arr_len = ty.array_len or 0
+        if isinstance(init, CStrLit) and et in ("i8", "u8"):
+            raw = init.value.encode("utf-8") + b"\x00"
+            items = [
+                _zc_int_lit((b - 256 if (et == "i8" and b >= 128) else b), et)
+                for b in raw[:arr_len]
+            ]
+            while len(items) < arr_len:
+                items.append(self.L._zero_value_for_zc_type(et))
+            return "[" + ", ".join(items) + "]"
         if isinstance(init, CInitList):
             items: List[str] = []
             for it in init.items:
@@ -3059,20 +3589,21 @@ class _FnEmitter:
             res.append(f"switch {sw_var} {{")
             has_default = False
             for vals, is_def, cstmts, _ in grouped:
-                body_lines = self._emit_switch_arm_stmts(cstmts)
                 if is_def:
                     has_default = True
-                # Emit one arm per value (or `_` for default)
+                # Emit one arm per value (or `_` for default), freshly per arm so loop vars never collide
                 for v_expr in vals:
                     cv = self.L._eval_const_int(v_expr)
                     if cv is not None:
+                        arm_lines = self._emit_switch_arm_stmts(cstmts)
                         res.append(f"    {_zc_int_lit(cv, scrut_ty)} => {{")
-                        for bl in body_lines:
+                        for bl in arm_lines:
                             res.append(f"        {bl}")
                         res.append("    }")
                 if is_def:
+                    arm_lines = self._emit_switch_arm_stmts(cstmts)
                     res.append("    _ => {")
-                    for bl in body_lines:
+                    for bl in arm_lines:
                         res.append(f"        {bl}")
                     res.append("    }")
             if not has_default:
@@ -3180,6 +3711,59 @@ class _FnEmitter:
         ev, _ = self._emit_expr(base_expr)
         return ev
 
+    def _has_switch_level_break(self, stmts: Sequence[CStmt]) -> bool:
+        """Return True if any `CBreak` targets the enclosing switch (not a nested loop/switch)."""
+        for s in stmts:
+            if isinstance(s, CBreak):
+                return True
+            if isinstance(s, CBlock) and self._has_switch_level_break(s.stmts):
+                return True
+            if isinstance(s, CIf):
+                if self._has_switch_level_break((s.then_branch,)):
+                    return True
+                if s.else_branch is not None and self._has_switch_level_break((s.else_branch,)):
+                    return True
+            if isinstance(s, CLabel) and s.stmt is not None:
+                if self._has_switch_level_break((s.stmt,)):
+                    return True
+        return False
+
+    def _emit_stmt_with_break_target(self, stmt: CStmt, blbl: str) -> List[str]:
+        """Emit `stmt`, replacing switch-level `break;` (not inside nested loops/switches) with `stop blbl`."""
+        if isinstance(stmt, CBreak):
+            return [f"stop {blbl}"]
+        if isinstance(stmt, CBlock):
+            saved_vars = dict(self.vars)
+            saved_decl = set(self.declared_in_scope)
+            out: List[str] = []
+            for s in stmt.stmts:
+                out.extend(self._emit_stmt_with_break_target(s, blbl))
+            self.vars = saved_vars
+            self.declared_in_scope = saved_decl
+            return out
+        if isinstance(stmt, CIf):
+            self.pre_stmts = []
+            c_zc = self._emit_as_bool(stmt.cond)
+            res = list(self.pre_stmts)
+            self.pre_stmts = []
+            res.append(f"if {c_zc} {{")
+            for ln in self._emit_stmt_with_break_target(stmt.then_branch, blbl):
+                res.append(f"    {ln}")
+            if stmt.else_branch is not None:
+                if isinstance(stmt.else_branch, CIf):
+                    el_lines = self._emit_stmt_with_break_target(stmt.else_branch, blbl)
+                    res.append(f"}} else {el_lines[0]}")
+                    res.extend(el_lines[1:])
+                    return res
+                res.append("} else {")
+                for ln in self._emit_stmt_with_break_target(stmt.else_branch, blbl):
+                    res.append(f"    {ln}")
+            res.append("}")
+            return res
+        if isinstance(stmt, CLabel) and stmt.stmt is not None:
+            return self._emit_stmt_with_break_target(stmt.stmt, blbl)
+        return self._emit_stmt(stmt)
+
     def _emit_switch_arm_stmts(self, stmts: Tuple[CStmt, ...], *, break_label: Optional[str] = None) -> List[str]:
         # Strip trailing `break;` (ZC switch arms never fall through)
         trimmed = list(stmts)
@@ -3194,14 +3778,20 @@ class _FnEmitter:
         saved_vars = dict(self.vars)
         saved_decl = set(self.declared_in_scope)
         if break_label is None:
-            out = self._emit_stmt_list(trimmed)
+            if self._has_switch_level_break(trimmed):
+                arm_lbl = self.L._fresh("_swa")
+                once_var = self.L._fresh("_swa_once")
+                out = [f"{arm_lbl}: for {once_var} in 0..1 {{"]
+                for s in trimmed:
+                    for ln in self._emit_stmt_with_break_target(s, arm_lbl):
+                        out.append(f"    {ln}")
+                out.append("}")
+            else:
+                out = self._emit_stmt_list(trimmed)
         else:
             out = []
             for s in trimmed:
-                if isinstance(s, CBreak):
-                    out.append(f"stop {break_label}")
-                else:
-                    out.extend(self._emit_stmt(s))
+                out.extend(self._emit_stmt_with_break_target(s, break_label))
         self.vars = saved_vars
         self.declared_in_scope = saved_decl
         return out
@@ -3210,10 +3800,21 @@ class _FnEmitter:
         if stmt.value is None or self.ret_zc_type == "void":
             return ["return"]
         self.pre_stmts = []
-        val_zc, _ = self._emit_expr_coerced(stmt.value, self.ret_zc_type)
+        self.post_stmts = []
+        if self.fn.name in self.L.fn_returns_slice_elem:
+            val_zc = self._emit_nullable_cursor_rhs(stmt.value)
+        else:
+            val_zc, _ = self._emit_expr_coerced(stmt.value, self.ret_zc_type)
         res = list(self.pre_stmts)
         self.pre_stmts = []
-        res.append(f"return {val_zc}")
+        if self.post_stmts:
+            rtmp = self.L._fresh("_ret")
+            res.append(f"{rtmp}: {self.ret_zc_type} := {val_zc}")
+            res.extend(self.post_stmts)
+            self.post_stmts = []
+            res.append(f"return {rtmp}")
+        else:
+            res.append(f"return {val_zc}")
         return res
 
     # ------------------------------------------------------------------
@@ -3266,9 +3867,11 @@ class _FnEmitter:
 
         # 6. Assignment statement (with `*op++ = *ip++`, `x += y`, etc.)
         if isinstance(expr, CAssign):
+            self.post_stmts = []
             assign_lines = self._emit_assign_stmt(expr)
-            res = list(self.pre_stmts) + assign_lines
+            res = list(self.pre_stmts) + assign_lines + list(self.post_stmts)
             self.pre_stmts = []
+            self.post_stmts = []
             return res
 
         # 7. Standalone `p++` / `i++` / `(*visited)++` / `stats->total++`
@@ -3279,6 +3882,7 @@ class _FnEmitter:
             return res
 
         # 8. Void function call or discarded expression
+        self.post_stmts = []
         val_zc, val_ty = self._emit_expr(expr)
         res = list(self.pre_stmts)
         self.pre_stmts = []
@@ -3286,6 +3890,8 @@ class _FnEmitter:
             res.append(val_zc)
         else:
             res.append(f"_ := {val_zc}")
+        res.extend(self.post_stmts)
+        self.post_stmts = []
         return res
 
     # ------------------------------------------------------------------
@@ -3472,21 +4078,32 @@ class _FnEmitter:
     # ------------------------------------------------------------------
 
     def _emit_assign_stmt(self, expr: CAssign) -> List[str]:
-        # Handle cursor pointer assignment: `anchor = ip;`, `ip += 4;`, `cur = cur->left;`
+        # Handle cursor pointer assignment: `anchor = ip;`, `ip += 4;`, `cur = cur->left;`, `tok = alloc(...);`
         if isinstance(expr.target, CIdent) and expr.target.name in self.vars:
             vinfo = self.vars[expr.target.name]
             if vinfo.cursor is not None:
                 c = vinfo.cursor
-                if expr.op == "=":
-                    rc = self._resolve_cursor_expr(expr.value)
-                    if rc is not None:
-                        return [f"{c.idx_var} = {rc[4]}"]
-                elif expr.op == "+=":
-                    rv, _ = self._emit_expr_coerced(expr.value, "u64")
-                    return [f"{c.idx_var} = {c.idx_var} +% {rv}"]
-                elif expr.op == "-=":
-                    rv, _ = self._emit_expr_coerced(expr.value, "u64")
-                    return [f"{c.idx_var} = {c.idx_var} -% {rv}"]
+                if c.is_nullable_i64:
+                    if expr.op == "=":
+                        rhs_i64 = self._emit_nullable_cursor_rhs(expr.value)
+                        return [f"{c.idx_var} = {rhs_i64}"]
+                    elif expr.op == "+=":
+                        rv, _ = self._emit_expr_coerced(expr.value, "i64")
+                        return [f"{c.idx_var} = {c.idx_var} + {rv}"]
+                    elif expr.op == "-=":
+                        rv, _ = self._emit_expr_coerced(expr.value, "i64")
+                        return [f"{c.idx_var} = {c.idx_var} - {rv}"]
+                else:
+                    if expr.op == "=":
+                        rc = self._resolve_cursor_expr(expr.value)
+                        if rc is not None:
+                            return [f"{c.idx_var} = {rc[4]}"]
+                    elif expr.op == "+=":
+                        rv, _ = self._emit_expr_coerced(expr.value, "u64")
+                        return [f"{c.idx_var} = {c.idx_var} +% {rv}"]
+                    elif expr.op == "-=":
+                        rv, _ = self._emit_expr_coerced(expr.value, "u64")
+                        return [f"{c.idx_var} = {c.idx_var} -% {rv}"]
 
         # Handle `*op++ = rhs;` cleanly (evaluate rhs, write `dst[op_idx]`, increment `op_idx`)
         post_incs: List[str] = []
@@ -3527,8 +4144,12 @@ class _FnEmitter:
         if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
             vinfo = self.vars[expr.operand.name]
             if vinfo.cursor is not None:
+                c = vinfo.cursor
+                if c.is_nullable_i64:
+                    op_s = "+" if expr.op == "++" else "-"
+                    return [f"{c.idx_var} = {c.idx_var} {op_s} 1"]
                 op_s = "+%" if expr.op == "++" else "-%"
-                return [f"{vinfo.cursor.idx_var} = {vinfo.cursor.idx_var} {op_s} 1u64"]
+                return [f"{c.idx_var} = {c.idx_var} {op_s} 1u64"]
         lhs_zc, lhs_ty = self._emit_lvalue(expr.operand)
         one = _zc_int_lit(1, lhs_ty)
         if _zc_is_unsigned(lhs_ty):
@@ -3551,7 +4172,7 @@ class _FnEmitter:
                 if v.is_ref:
                     return v.zc_name, v.zc_type
                 if v.cursor is not None:
-                    return f"{v.cursor.base_expr}[{v.cursor.idx_var}]", v.cursor.elem_zc_type
+                    return f"{v.cursor.base_expr}[{v.cursor.u64_idx_expr()}]", v.cursor.elem_zc_type
                 if v.is_slice or v.is_fixed_array:
                     return f"{v.zc_name}[0]", v.elem_zc_type
             inner_zc, inner_ty = self._emit_lvalue(expr.operand)
@@ -3562,7 +4183,9 @@ class _FnEmitter:
                 v = self.vars[expr.base.name]
                 idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
                 if v.cursor is not None:
-                    return f"{v.cursor.base_expr}[{v.cursor.idx_var} +% {idx_zc}]", v.cursor.elem_zc_type
+                    base_i = v.cursor.u64_idx_expr()
+                    comb = base_i if idx_zc == "0u64" else f"{base_i} +% {idx_zc}"
+                    return f"{v.cursor.base_expr}[{comb}]", v.cursor.elem_zc_type
                 return f"{v.zc_name}[{idx_zc}]", v.elem_zc_type
             b_zc, b_ty = self._emit_expr(expr.base)
             idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
@@ -3632,6 +4255,8 @@ class _FnEmitter:
             v = self.vars[other.name]
             if v.is_pool_node:
                 return f"({v.zc_name} {expr.op} 0u32)"
+            if v.cursor is not None and v.cursor.is_nullable_i64:
+                return f"({v.cursor.idx_var} {expr.op} -1)"
             if v.is_stack_malloc_buf:
                 return "false" if expr.op == "==" else "true"
             if other.name in self.null_flag_vars:
@@ -3783,7 +4408,7 @@ class _FnEmitter:
     def _emit_unary(self, expr: CUnaryOp) -> Tuple[str, str]:
         op = expr.op
         if op == "*" and not expr.is_postfix:
-            # `*p++` cursor read with postfix increment!
+            # `*p++` / `*p--` cursor read with postfix increment!
             if (
                 isinstance(expr.operand, CUnaryOp)
                 and expr.operand.is_postfix
@@ -3795,15 +4420,37 @@ class _FnEmitter:
                 if v.cursor is not None:
                     c = v.cursor
                     tmp = self.L._fresh("_val")
-                    self.pre_stmts.append(f"{tmp}: {c.elem_zc_type} := {c.base_expr}[{c.idx_var}]")
-                    op_s = "+%" if expr.operand.op == "++" else "-%"
-                    self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1u64")
+                    self.pre_stmts.append(f"{tmp}: {c.elem_zc_type} := {c.base_expr}[{c.u64_idx_expr()}]")
+                    if c.is_nullable_i64:
+                        op_s = "+" if expr.operand.op == "++" else "-"
+                        self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1")
+                    else:
+                        op_s = "+%" if expr.operand.op == "++" else "-%"
+                        self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1u64")
                     return tmp, c.elem_zc_type
+            # `*++p` / `*--p` cursor read with prefix increment!
+            if (
+                isinstance(expr.operand, CUnaryOp)
+                and not expr.operand.is_postfix
+                and expr.operand.op in ("++", "--")
+                and isinstance(expr.operand.operand, CIdent)
+                and expr.operand.operand.name in self.vars
+            ):
+                v = self.vars[expr.operand.operand.name]
+                if v.cursor is not None:
+                    c = v.cursor
+                    if c.is_nullable_i64:
+                        op_s = "+" if expr.operand.op == "++" else "-"
+                        self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1")
+                    else:
+                        op_s = "+%" if expr.operand.op == "++" else "-%"
+                        self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1u64")
+                    return f"{c.base_expr}[{c.u64_idx_expr()}]", c.elem_zc_type
             # `*p` on cursor or `&T` ref
             if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
                 v = self.vars[expr.operand.name]
                 if v.cursor is not None:
-                    return f"{v.cursor.base_expr}[{v.cursor.idx_var}]", v.cursor.elem_zc_type
+                    return f"{v.cursor.base_expr}[{v.cursor.u64_idx_expr()}]", v.cursor.elem_zc_type
                 if v.is_ref:
                     return v.zc_name, v.zc_type
                 if v.is_slice or v.is_fixed_array:
@@ -3831,6 +4478,20 @@ class _FnEmitter:
             return self._emit_expr(expr.operand)
 
         if op in ("++", "--"):
+            if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
+                v = self.vars[expr.operand.name]
+                if v.cursor is not None:
+                    c = v.cursor
+                    idx_ty = "i64" if c.is_nullable_i64 else "u64"
+                    one = _zc_int_lit(1, idx_ty)
+                    op_s = ("+" if op == "++" else "-") if c.is_nullable_i64 else ("+%" if op == "++" else "-%")
+                    if expr.is_postfix:
+                        tmp = self.L._fresh("_post")
+                        self.pre_stmts.append(f"{tmp}: {idx_ty} := {c.idx_var}")
+                        self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} {one}")
+                        return tmp, idx_ty
+                    self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} {one}")
+                    return c.idx_var, idx_ty
             lhs_zc, lhs_ty = self._emit_lvalue(expr.operand)
             one = _zc_int_lit(1, lhs_ty)
             op_s = ("+%" if op == "++" else "-%") if _zc_is_unsigned(lhs_ty) else ("+" if op == "++" else "-")
@@ -3914,7 +4575,9 @@ class _FnEmitter:
                 v = self.vars[bname]
                 idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
                 if v.cursor is not None:
-                    return f"{v.cursor.base_expr}[{v.cursor.idx_var} +% {idx_zc}]", v.cursor.elem_zc_type
+                    base_i = v.cursor.u64_idx_expr()
+                    comb = base_i if idx_zc == "0u64" else f"{base_i} +% {idx_zc}"
+                    return f"{v.cursor.base_expr}[{comb}]", v.cursor.elem_zc_type
                 return f"{v.zc_name}[{idx_zc}]", v.elem_zc_type
             if bname in self.L.const_globals:
                 gv = self.L.const_globals[bname]
@@ -3931,7 +4594,7 @@ class _FnEmitter:
         if binding is not None:
             return binding
 
-        # 2. Check poolized node field access (`cur->key`, `n->left`, `root->val`)
+        # 2. Check poolized node field access (`cur->key`, `n->left`, `root->val`, `arr->child->num_val`)
         if expr.is_arrow and isinstance(expr.base, CIdent) and expr.base.name in self.vars:
             v = self.vars[expr.base.name]
             if v.is_pool_node and v.pool_struct in self.L.pools:
@@ -3942,11 +4605,20 @@ class _FnEmitter:
             if v.cursor is not None:
                 st_name = self._infer_expr_c_struct_name(expr.base)
                 fty = self._lookup_struct_field_type(st_name, expr.field)
-                return f"{v.cursor.base_expr}[{v.cursor.idx_var}].{_safe_ident(expr.field)}", fty
+                return f"{v.cursor.base_expr}[{v.cursor.u64_idx_expr()}].{_safe_ident(expr.field)}", fty
             if v.is_ref:
                 st_name = self._infer_expr_c_struct_name(expr.base)
                 fty = self._lookup_struct_field_type(st_name, expr.field)
                 return f"{v.zc_name}.{_safe_ident(expr.field)}", fty
+
+        if expr.is_arrow:
+            pool_st = self._infer_expr_pool_struct(expr.base)
+            if pool_st is not None and pool_st in self.L.pools:
+                pool = self.L.pools[pool_st]
+                st = self.L.structs_by_name[pool_st]
+                b_zc, _ = self._emit_expr_coerced(expr.base, "u32")
+                fty = self._struct_field_zc_type(st, expr.field, pool)
+                return f"{pool.pool_param_name}.nodes[{pool.idx_expr(b_zc)}].{_safe_ident(expr.field)}", fty
 
         # 3. Flattened tagged-union struct fallback (`e.u.bin.lhs` -> `e.u_bin_lhs`)
         flat = self._try_emit_flat_union_member(expr)
@@ -3991,6 +4663,29 @@ class _FnEmitter:
             if cpath == sub:
                 b_zc, _ = self._emit_expr(cur)
                 return f"{b_zc}.{_safe_ident(zf)}", zt
+        return None
+
+    def _infer_expr_pool_struct(self, expr: CExpr) -> Optional[str]:
+        """Infer the poolized struct name if `expr` yields a `NodeId` (`S *`) for a poolized struct `S`."""
+        u = _unwrap_cast(expr)
+        if isinstance(u, CIdent) and u.name in self.vars:
+            v = self.vars[u.name]
+            if v.is_pool_node and v.pool_struct in self.L.pools:
+                return v.pool_struct
+        if isinstance(u, CMember):
+            base_pool = self._infer_expr_pool_struct(u.base)
+            if base_pool is not None and base_pool in self.L.pools:
+                if u.field in self.L.pools[base_pool].self_ptr_fields:
+                    return base_pool
+            base_st = self._infer_expr_c_struct_name(u.base)
+            if base_st is not None and base_st in self.L.structs_by_name:
+                for f in self.L.structs_by_name[base_st].fields:
+                    if f.name == u.field and f.type.kind == "struct" and f.type.ptr_depth == 1 and f.type.name in self.L.pools:
+                        return f.type.name
+        if isinstance(u, CCall) and isinstance(u.callee, CIdent) and u.callee.name in self.L.funcs_by_name:
+            rt = self.L.funcs_by_name[u.callee.name].ret_type
+            if rt.kind == "struct" and rt.ptr_depth == 1 and rt.name in self.L.pools:
+                return rt.name
         return None
 
     def _infer_expr_c_struct_name(self, expr: CExpr) -> Optional[str]:
@@ -4082,10 +4777,10 @@ class _FnEmitter:
         for ai, a in enumerate(expr.args):
             pr = roles[ai] if ai < len(roles) else ParamRole("VALUE", L._ctype_to_zc_value(callee.params[ai].type))
             if pr.role in ("SLICE_RO", "SLICE_RW"):
-                s_zc, is_null_b = self._emit_slice_arg(a, pr.elem_zc_type)
+                s_zc, is_null_zc = self._emit_slice_arg(a, pr.elem_zc_type)
                 args_out.append(s_zc)
                 if pr.is_nullable:
-                    args_out.append("true" if is_null_b else "false")
+                    args_out.append(is_null_zc)
             elif pr.role == "REF_RO" and not pr.is_nullable:
                 if isinstance(a, CUnaryOp) and a.op == "&":
                     av, _ = self._emit_expr_coerced(a.operand, pr.elem_zc_type)
@@ -4093,10 +4788,10 @@ class _FnEmitter:
                     av, _ = self._emit_expr_coerced(a, pr.elem_zc_type)
                 args_out.append(av)
             elif pr.role in ("REF_RO", "REF_RW"):
-                r_zc, is_null_b = self._emit_ref_arg(a, pr.elem_zc_type)
+                r_zc, is_null_zc = self._emit_ref_arg(a, pr.elem_zc_type)
                 args_out.append(r_zc)
                 if pr.is_nullable:
-                    args_out.append("true" if is_null_b else "false")
+                    args_out.append(is_null_zc)
             elif pr.role == "POOL_NODE":
                 av, _ = self._emit_expr_coerced(a, "u32")
                 args_out.append(av)
@@ -4111,11 +4806,12 @@ class _FnEmitter:
             else:
                 args_out.append(str(L.fn_needs_fuel[cname]))
 
-        ret_ty = (
-            "u32"
-            if (callee.ret_type.kind == "struct" and callee.ret_type.ptr_depth == 1 and callee.ret_type.name in L.pools)
-            else L._ctype_to_zc_value(callee.ret_type)
-        )
+        if cname in L.fn_returns_slice_elem:
+            ret_ty = "i64"
+        elif callee.ret_type.kind == "struct" and callee.ret_type.ptr_depth == 1 and callee.ret_type.name in L.pools:
+            ret_ty = "u32"
+        else:
+            ret_ty = L._ctype_to_zc_value(callee.ret_type)
         return f"{_safe_ident(cname)}({', '.join(args_out)})", ret_ty
 
     def _emit_ho_call(self, ho_name: str, args: Tuple[CExpr, ...]) -> Tuple[str, str]:
@@ -4162,35 +4858,45 @@ class _FnEmitter:
         ret_ty = L._ctype_to_zc_value(ho_fn.ret_type)
         return f"{_safe_ident(spec.spec_fn_name)}({', '.join(args_out)})", ret_ty
 
-    def _emit_slice_arg(self, arg: CExpr, elem_zc: str) -> Tuple[str, bool]:
-        """Lower a C pointer/array/offset/NULL expression to a ZC slice argument."""
+    def _emit_slice_arg(self, arg: CExpr, elem_zc: str) -> Tuple[str, str]:
+        """Lower a C pointer/array/offset/NULL expression to `(zc_slice_expr, is_null_bool_expr)`."""
         if _is_null_expr(arg):
             tmp = self.L._fresh("_empty")
             z0 = self.L._zero_value_for_zc_type(elem_zc)
             self.pre_stmts.append(f"{tmp}: {elem_zc}[1] := [{z0}; 1]")
-            return f"{tmp}[0..0]", True
+            return f"{tmp}[0..0]", "true"
+
+        # String literal passed to `const char *` (`const i8[]`)
+        if isinstance(arg, CStrLit) and elem_zc == "i8":
+            raw = arg.value.encode("utf-8") + b"\x00"
+            n_bytes = len(raw)
+            tmp = self.L._fresh("_cstr")
+            items_s = ", ".join(_zc_int_lit((b - 256 if b >= 128 else b), "i8") for b in raw)
+            self.pre_stmts.append(f"{tmp}: i8[{n_bytes}] := [{items_s}]")
+            return f"{tmp}[0..{n_bytes}]", "false"
 
         # Direct variable (slice, fixed array, or cursor)
         if isinstance(arg, CIdent) and arg.name in self.vars:
             v = self.vars[arg.name]
+            null_flag = self.null_flag_vars.get(arg.name, "false")
             if v.cursor is not None:
                 c = v.cursor
                 end_s = str(c.base_fixed_len) if (c.base_is_fixed_array and c.base_fixed_len is not None) else f"{c.base_expr}.len"
-                return f"{c.base_expr}[i64({c.idx_var})..{end_s}]", False
+                return f"{c.base_expr}[i64({c.u64_idx_expr()})..{end_s}]", null_flag
             if v.is_fixed_array and v.array_len is not None:
-                return f"{v.zc_name}[0..{v.array_len}]", False
-            return v.zc_name, False
+                return f"{v.zc_name}[0..{v.array_len}]", "false"
+            return v.zc_name, null_flag
 
         if isinstance(arg, CIdent) and arg.name in self.L.const_globals:
             gv = self.L.const_globals[arg.name]
-            return f"{_safe_ident(arg.name)}[0..{gv.type.array_len}]", False
+            return f"{_safe_ident(arg.name)}[0..{gv.type.array_len}]", "false"
 
         # Offset slice: `buf + off` / `key + (i * 4u)` / `g_stress_buf + pos`
         cur = self._resolve_cursor_expr(arg)
         if cur is not None:
             base_expr, is_fixed, fixed_len, _, idx_zc = cur
             end_s = str(fixed_len) if (is_fixed and fixed_len is not None) else f"{base_expr}.len"
-            return f"{base_expr}[i64({idx_zc})..{end_s}]", False
+            return f"{base_expr}[i64({idx_zc})..{end_s}]", "false"
 
         # Fallback: `&arr[off]`
         if isinstance(arg, CUnaryOp) and arg.op == "&" and isinstance(arg.operand, CIndex):
@@ -4199,24 +4905,35 @@ class _FnEmitter:
                 v = self.vars[b.name]
                 off_zc, _ = self._emit_expr_coerced(arg.operand.index, "i64")
                 end_s = str(v.array_len) if (v.is_fixed_array and v.array_len is not None) else f"{v.zc_name}.len"
-                return f"{v.zc_name}[{off_zc}..{end_s}]", False
+                return f"{v.zc_name}[{off_zc}..{end_s}]", "false"
 
         ev, _ = self._emit_expr(arg)
-        return ev, False
+        return ev, "false"
 
-    def _emit_ref_arg(self, arg: CExpr, elem_zc: str) -> Tuple[str, bool]:
+    def _emit_ref_arg(self, arg: CExpr, elem_zc: str) -> Tuple[str, str]:
         if _is_null_expr(arg):
             tmp = self.L._fresh("_null_ref")
             z0 = self.L._zero_value_for_zc_type(elem_zc)
             self.pre_stmts.append(f"{tmp}: {elem_zc} := {z0}")
-            return f"&{tmp}", True
+            return f"&{tmp}", "true"
         if isinstance(arg, CUnaryOp) and arg.op == "&":
             lv, _ = self._emit_lvalue(arg.operand)
-            return f"&{lv}", False
-        if isinstance(arg, CIdent) and arg.name in self.vars and self.vars[arg.name].is_ref:
-            return f"&{self.vars[arg.name].zc_name}", False
+            return f"&{lv}", "false"
+        if isinstance(arg, CIdent) and arg.name in self.vars:
+            v = self.vars[arg.name]
+            null_flag = self.null_flag_vars.get(arg.name, "false")
+            if v.cursor is not None:
+                c = v.cursor
+                nf = f"({c.idx_var} == -1)" if c.is_nullable_i64 else null_flag
+                el_tmp = self.L._fresh("_el")
+                idx_e = c.u64_idx_expr()
+                self.pre_stmts.append(f"{el_tmp}: {c.elem_zc_type} := {c.base_expr}[{idx_e}]")
+                self.post_stmts.append(f"{c.base_expr}[{idx_e}] = {el_tmp}")
+                return f"&{el_tmp}", nf
+            if v.is_ref:
+                return f"&{v.zc_name}", null_flag
         ev, _ = self._emit_expr(arg)
-        return f"&{ev}", False
+        return f"&{ev}", "false"
 
 
 # ---------------------------------------------------------------------------
