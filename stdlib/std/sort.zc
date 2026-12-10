@@ -3,16 +3,17 @@
 // Canonical zero-mut pure-ZC implementation (0 malloc, 0 cimport, AARA-clean):
 //   - `sort_i64(a: i64[])` and `sort_u64(a: u64[])`
 //   - Non-recursive branchless sorting networks (`n <= 8` directly in registers +
-//     branchless bidirectional merge) for subarrays <= 16 elements (0 BCE)
+//     branchless bidirectional merge) for subarrays <= 32 elements (0 BCE)
 //   - Median-of-3 / Ninther-9 / Pseudomedian-of-27 pivot selection
 //   - Branchless 2x-Unrolled Cyclic Lomuto Partitioning (ipnsort-style, 0 BCE)
 //   - Already-sorted (`partial_insertion_sort`) & equal-elements O(n) fast paths
 //   - Deterministic pattern-defeating shuffle + O(n log n) Heapsort fallback
 //   - Iterative explicit 64-entry stack (smaller-first => O(log n) stack depth)
 
-const SORT_SMALL_CUTOFF: i64 := 16
+const SORT_SMALL_CUTOFF: i64 := 32
 const SORT_NINTHER_THRESHOLD: i64 := 128
 const SORT_MED27_THRESHOLD: i64 := 1024
+const SORT_SAMPLE_THRESHOLD: i64 := 2048
 const SORT_PARTIAL_INSERTION_LIMIT: i64 := 8
 
 fn floor_log2(n: i64) -> i64 {
@@ -330,37 +331,37 @@ fn sort_le8_i64(s: i64[]) {
     s[7] = a7
 }
 
-fn bidir_merge_i64(s: i64[], mid: i64) {
-    n := s.len
-    if n <= 1 || n > 16 || mid <= 0 || mid >= n {
+fn bidir_merge_i64(a: i64[], lo: i64, mid: i64, hi: i64) {
+    n := hi - lo
+    if lo < 0 || hi > a.len || n <= 1 || n > 32 || mid <= 0 || mid >= n {
         return
     }
-    buf: i64[16] := uninit
+    buf: i64[32] := uninit
     for i in 0..n {
-        buf[i & 15] = s[i]
+        buf[i & 31] = a[lo + i]
     }
     l1 := 0
-    r1 := mid
-    l2 := mid - 1
     r2 := n - 1
     half := n >> 1
     for k in 0..half {
-        x := buf[l1 & 15]
-        y := buf[r1 & 15]
+        r1 := mid + k - l1
+        x := buf[l1 & 31]
+        y := buf[r1 & 31]
         tl := x <= y
-        s[k] = tl ? x : y
+        a[lo + k] = tl ? x : y
         l1 += tl ? 1 : 0
-        r1 += tl ? 0 : 1
 
-        u := buf[l2 & 15]
-        v := buf[r2 & 15]
+        l2 := mid + n - 2 - k - r2
+        u := buf[l2 & 31]
+        v := buf[r2 & 31]
         tr := v >= u
-        s[n - 1 - k] = tr ? v : u
+        a[hi - 1 - k] = tr ? v : u
         r2 -= tr ? 1 : 0
-        l2 -= tr ? 0 : 1
     }
-    if (n & 1) != 0 && half < s.len {
-        s[half] = l1 == l2 ? buf[l1 & 15] : buf[r1 & 15]
+    if (n & 1) != 0 {
+        l2_end := mid + n - 2 - half - r2
+        r1_end := mid + half - l1
+        a[lo + half] = l1 == l2_end ? buf[l1 & 31] : buf[r1_end & 31]
     }
 }
 
@@ -368,16 +369,28 @@ fn sort_small_i64(a: i64[], lo: i64, hi: i64) {
     if lo < 0 || hi > a.len || hi - lo <= 1 {
         return
     }
-    s := a[lo..hi]
-    n := s.len
+    n := hi - lo
     if n <= 8 {
-        sort_le8_i64(s)
+        sort_le8_i64(a[lo..hi])
+        return
+    }
+    if n <= 16 {
+        mid := n >> 1
+        sort_le8_i64(a[lo..lo + mid])
+        sort_le8_i64(a[lo + mid..hi])
+        bidir_merge_i64(a, lo, mid, hi)
         return
     }
     mid := n >> 1
-    sort_le8_i64(s[0..mid])
-    sort_le8_i64(s[mid..n])
-    bidir_merge_i64(s, mid)
+    m1 := mid >> 1
+    m2 := mid + ((n - mid) >> 1)
+    sort_le8_i64(a[lo..lo + m1])
+    sort_le8_i64(a[lo + m1..lo + mid])
+    bidir_merge_i64(a, lo, m1, lo + mid)
+    sort_le8_i64(a[lo + mid..lo + m2])
+    sort_le8_i64(a[lo + m2..hi])
+    bidir_merge_i64(a, lo + mid, m2 - mid, hi)
+    bidir_merge_i64(a, lo, mid, hi)
 }
 
 fn partial_insertion_sort_i64(a: i64[], lo: i64, hi: i64) -> bool {
@@ -672,7 +685,8 @@ pub fn sort_i64(a: i64[]) {
             leftmost = st_left[sp & 63]
             next
         }
-        if n > SORT_NINTHER_THRESHOLD && is_sample_sorted_i64(a, lo, hi) {
+        check_presorted := n > SORT_SAMPLE_THRESHOLD || (lo == 0 && hi == total)
+        if check_presorted && is_sample_sorted_i64(a, lo, hi) {
             if partial_insertion_sort_i64(a, lo, hi) {
                 if sp <= 0 {
                     stop
@@ -684,7 +698,7 @@ pub fn sort_i64(a: i64[]) {
                 leftmost = st_left[sp & 63]
                 next
             }
-        } else if n > SORT_NINTHER_THRESHOLD && is_sample_rev_sorted_i64(a, lo, hi) {
+        } else if check_presorted && is_sample_rev_sorted_i64(a, lo, hi) {
             reverse_range_i64(a, lo, hi)
             if partial_insertion_sort_i64(a, lo, hi) {
                 if sp <= 0 {
@@ -1110,37 +1124,37 @@ fn sort_le8_u64(s: u64[]) {
     s[7] = a7
 }
 
-fn bidir_merge_u64(s: u64[], mid: i64) {
-    n := s.len
-    if n <= 1 || n > 16 || mid <= 0 || mid >= n {
+fn bidir_merge_u64(a: u64[], lo: i64, mid: i64, hi: i64) {
+    n := hi - lo
+    if lo < 0 || hi > a.len || n <= 1 || n > 32 || mid <= 0 || mid >= n {
         return
     }
-    buf: u64[16] := uninit
+    buf: u64[32] := uninit
     for i in 0..n {
-        buf[i & 15] = s[i]
+        buf[i & 31] = a[lo + i]
     }
     l1 := 0
-    r1 := mid
-    l2 := mid - 1
     r2 := n - 1
     half := n >> 1
     for k in 0..half {
-        x := buf[l1 & 15]
-        y := buf[r1 & 15]
+        r1 := mid + k - l1
+        x := buf[l1 & 31]
+        y := buf[r1 & 31]
         tl := x <= y
-        s[k] = tl ? x : y
+        a[lo + k] = tl ? x : y
         l1 += tl ? 1 : 0
-        r1 += tl ? 0 : 1
 
-        u := buf[l2 & 15]
-        v := buf[r2 & 15]
+        l2 := mid + n - 2 - k - r2
+        u := buf[l2 & 31]
+        v := buf[r2 & 31]
         tr := v >= u
-        s[n - 1 - k] = tr ? v : u
+        a[hi - 1 - k] = tr ? v : u
         r2 -= tr ? 1 : 0
-        l2 -= tr ? 0 : 1
     }
-    if (n & 1) != 0 && half < s.len {
-        s[half] = l1 == l2 ? buf[l1 & 15] : buf[r1 & 15]
+    if (n & 1) != 0 {
+        l2_end := mid + n - 2 - half - r2
+        r1_end := mid + half - l1
+        a[lo + half] = l1 == l2_end ? buf[l1 & 31] : buf[r1_end & 31]
     }
 }
 
@@ -1148,16 +1162,28 @@ fn sort_small_u64(a: u64[], lo: i64, hi: i64) {
     if lo < 0 || hi > a.len || hi - lo <= 1 {
         return
     }
-    s := a[lo..hi]
-    n := s.len
+    n := hi - lo
     if n <= 8 {
-        sort_le8_u64(s)
+        sort_le8_u64(a[lo..hi])
+        return
+    }
+    if n <= 16 {
+        mid := n >> 1
+        sort_le8_u64(a[lo..lo + mid])
+        sort_le8_u64(a[lo + mid..hi])
+        bidir_merge_u64(a, lo, mid, hi)
         return
     }
     mid := n >> 1
-    sort_le8_u64(s[0..mid])
-    sort_le8_u64(s[mid..n])
-    bidir_merge_u64(s, mid)
+    m1 := mid >> 1
+    m2 := mid + ((n - mid) >> 1)
+    sort_le8_u64(a[lo..lo + m1])
+    sort_le8_u64(a[lo + m1..lo + mid])
+    bidir_merge_u64(a, lo, m1, lo + mid)
+    sort_le8_u64(a[lo + mid..lo + m2])
+    sort_le8_u64(a[lo + m2..hi])
+    bidir_merge_u64(a, lo + mid, m2 - mid, hi)
+    bidir_merge_u64(a, lo, mid, hi)
 }
 
 fn partial_insertion_sort_u64(a: u64[], lo: i64, hi: i64) -> bool {
@@ -1451,7 +1477,8 @@ pub fn sort_u64(a: u64[]) {
             leftmost = st_left[sp & 63]
             next
         }
-        if n > SORT_NINTHER_THRESHOLD && is_sample_sorted_u64(a, lo, hi) {
+        check_presorted := n > SORT_SAMPLE_THRESHOLD || (lo == 0 && hi == total)
+        if check_presorted && is_sample_sorted_u64(a, lo, hi) {
             if partial_insertion_sort_u64(a, lo, hi) {
                 if sp <= 0 {
                     stop
@@ -1463,7 +1490,7 @@ pub fn sort_u64(a: u64[]) {
                 leftmost = st_left[sp & 63]
                 next
             }
-        } else if n > SORT_NINTHER_THRESHOLD && is_sample_rev_sorted_u64(a, lo, hi) {
+        } else if check_presorted && is_sample_rev_sorted_u64(a, lo, hi) {
             reverse_range_u64(a, lo, hi)
             if partial_insertion_sort_u64(a, lo, hi) {
                 if sp <= 0 {
