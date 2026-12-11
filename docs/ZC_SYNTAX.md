@@ -19,6 +19,7 @@ It is written for **C programmers** who want C's predictable memory layout, nati
 7. [Compile-Time Execution & C Interop](#7-compile-time-execution--c-interop)
 
 **Part II — Advanced Safety, Parallelism & Hardware-First Extensions**
+
 8. [Static Contracts (`requires`, `ensures`, `invariant`)](#8-static-contracts-requires-ensures-invariant)
 9. [Linear Typestate, Zero-Copy `#[wire]` & `#[deterministic]`](#9-linear-typestate-zero-copy-wire--deterministic)
 10. [Parallelism (`par for` / `par reduce`) & Loop Fusion](#10-parallelism-par-for--par-reduce--loop-fusion)
