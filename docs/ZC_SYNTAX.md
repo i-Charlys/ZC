@@ -58,9 +58,6 @@ It is written for **C programmers** who want C's predictable memory layout, nati
 3.14f32         // 32-bit float literal (`3.14` defaults to `f64`)
 ```
 
-- **Why explicit `0o` octal and forbidden `010` (`E1003`):** In C, writing a leading zero (`010`) silently means octal `8` instead of decimal `10`, a notorious bug in aligned tables and dates. ZC rejects leading-zero octal at parse time.
-- **Why `_` separators:** Purely for human readability on large numbers and bitmasks *(stylistic convention, harmlessly ignored by the lexer)*.
-
 ### 1.3 Byte / Character Literals (`u8`)
 
 - **Valid:** Single-quoted 1-byte ASCII or escape literals: `'G'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\x41'`.
