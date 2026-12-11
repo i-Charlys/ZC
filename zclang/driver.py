@@ -1581,12 +1581,20 @@ def build_cc_compile_flags(
     )
     if tiny:
         flags.extend(["-ffunction-sections", "-fdata-sections"])
+    if cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0":
+        # ZC follows exact non-trapping IEEE-754 semantics (like Rust/LLVM/Zig:
+        # no <fenv.h> hardware FP traps and no <math.h> errno side effects).
+        # Bit-identical IEEE-754 rounding/NaN/Inf/signed-zero, while unlocking
+        # GCC/Clang SIMD if-conversion on FP comparisons and hardware sqrt.
+        flags.extend(["-fno-trapping-math", "-fno-math-errno"])
     if debug_lines:
         flags.append("-g")
     if flto:
         flags.append("-flto")
     if fast_math:
-        flags.extend(["-ffast-math", "-fno-math-errno"])
+        flags.append("-ffast-math")
+        if "-fno-math-errno" not in flags:
+            flags.append("-fno-math-errno")
     for cf in extra_cflags:
         cf_s = str(cf).strip()
         if not cf_s or any(ch.isspace() for ch in cf_s) or not cf_s.startswith("-"):

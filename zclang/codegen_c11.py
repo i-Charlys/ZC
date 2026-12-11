@@ -4003,11 +4003,21 @@ class _C11Codegen:
         else:
             lines.append("int main(void) {")
 
+        emitted_code = "\n".join(self._helper_defs) + "\n" + "\n".join(self._fn_defs)
+        needs_rstack = self.uses_fbip_aux_tuples or any(
+            tok in emitted_code for tok in ("zc_env->rs", "zc_rstack_", "cur_region")
+        )
+
         for fname, cert in sorted(self.aara.functions.items()):
             lines.append(
                 f"    /* AARA [{fname}]: lp={cert.lp_status} dual={cert.dual_verified} "
                 f"hwm_const={cert.hwm_bytes_const} B, poly={cert.hwm_expr_desc} */"
             )
+            has_nonzero_aara = cert.hwm_bytes_const > 0 or any(
+                v != 0 for v in cert.coeffs_int.values()
+            )
+            if not has_nonzero_aara:
+                continue
             if cert.degree >= 1 and cert.denom > 0 and cert.coeffs_int.get("H", 0) == 0 and cert.coeffs_int.get("B", 0) == 0:
                 p_vals = [str(cert.coeffs_int.get("n", 0))]
                 for k in range(2, cert.degree + 1):
@@ -4038,19 +4048,19 @@ class _C11Codegen:
                 )
                 lines.append("    }")
 
-        lines.append(f"    static _Alignas(128) uint8_t zc_rs_buf[{rs_cap}u];")
-        lines.append("    static _Alignas(128) ZcRegionStack zc_rs;")
-        lines.append(
-            "    zc_rt_assert(zc_rstack_init(&zc_rs, zc_rs_buf, (uint32_t)sizeof(zc_rs_buf)) == ZC_RD_OK, \"rstack_init\");"
-        )
-        lines.append("    uint32_t zc_root_reg = 0u;")
-        lines.append(
-            f"    zc_rt_assert(zc_rstack_push(&zc_rs, {main_root_cap}u, &zc_root_reg) == ZC_RD_OK, \"rstack_push root\");"
-        )
-
         lines.append("    ZcRtEnv zc_env = {0};")
-        lines.append("    zc_env.rs = &zc_rs;")
-        lines.append("    zc_env.cur_region = zc_root_reg;")
+        if needs_rstack:
+            lines.append(f"    static _Alignas(128) uint8_t zc_rs_buf[{rs_cap}u];")
+            lines.append("    static _Alignas(128) ZcRegionStack zc_rs;")
+            lines.append(
+                "    zc_rt_assert(zc_rstack_init(&zc_rs, zc_rs_buf, (uint32_t)sizeof(zc_rs_buf)) == ZC_RD_OK, \"rstack_init\");"
+            )
+            lines.append("    uint32_t zc_root_reg = 0u;")
+            lines.append(
+                f"    zc_rt_assert(zc_rstack_push(&zc_rs, {main_root_cap}u, &zc_root_reg) == ZC_RD_OK, \"rstack_push root\");"
+            )
+            lines.append("    zc_env.rs = &zc_rs;")
+            lines.append("    zc_env.cur_region = zc_root_reg;")
         if self.uses_zc20_tables or self.uses_zc20_dbsp:
             lines.append("    zc_zc20_init_all();")
 
@@ -4129,7 +4139,8 @@ class _C11Codegen:
             lines.append("    zc_pack_destroy(&zc_pack_buf);")
         if self.uses_fbip_aux_tuples:
             lines.append("    zc_rt_aux_rstack_seal(&zc_fbip_aux);")
-        lines.append("    zc_rt_assert(zc_rstack_pop(&zc_rs, zc_root_reg) == ZC_RD_OK, \"rstack_pop root\");")
+        if needs_rstack:
+            lines.append("    zc_rt_assert(zc_rstack_pop(&zc_rs, zc_root_reg) == ZC_RD_OK, \"rstack_pop root\");")
         lines.append(f"    return {exit_expr};")
         lines.append("}")
         return lines
@@ -13760,7 +13771,7 @@ class _C11Codegen:
                 tb_tmp = self._fresh_tmp("terb")
                 self._emit_line(f"{res_c} {ta_tmp} = {t_val};")
                 self._emit_line(f"{res_c} {tb_tmp} = {e_val};")
-                return f"zc_rt_select_{suf}({tc_tmp}, {ta_tmp}, {tb_tmp})"
+                return f"({tc_tmp} ? {ta_tmp} : {tb_tmp})"
             res_tmp = self._fresh_tmp("ter")
             self._emit_line(f"{res_c} {res_tmp};")
             self._emit_line(f"if ({tc_tmp}) {{")
@@ -14564,11 +14575,143 @@ class _C11Codegen:
             return f"zc_rt_fbip_sentinel({tag_sym})"
         return f"zc_mk_{ename_m}_{vname_m}()"
 
+    def _is_pure_soa_vectorizable_expr(self, e: Expr) -> bool:
+        if isinstance(e, (LitExpr, IdentExpr)):
+            return True
+        if isinstance(e, UnaryExpr):
+            return e.op in ("-", "+", "!") and self._is_pure_soa_vectorizable_expr(e.operand)
+        if isinstance(e, CastExpr):
+            dst_ty = self.tc.type_of(e)
+            src_ty = self.tc.type_of(e.expr)
+            # Never speculatively evaluate float->int casts (UBSan float-cast-overflow on NaN/out-of-range)
+            if isinstance(src_ty, PrimTy) and src_ty.name in ("f32", "f64") and is_int_type(dst_ty):
+                return False
+            return isinstance(dst_ty, PrimTy) and self._is_pure_soa_vectorizable_expr(e.expr)
+        if isinstance(e, BinExpr):
+            if e.op not in ("+", "-", "*", "<", "<=", ">", ">=", "==", "!=", "&", "|", "^"):
+                return False
+            return self._is_pure_soa_vectorizable_expr(e.left) and self._is_pure_soa_vectorizable_expr(e.right)
+        if isinstance(e, TernaryExpr):
+            return (
+                self._is_pure_soa_vectorizable_expr(e.cond)
+                and self._is_pure_soa_vectorizable_expr(e.then_expr)
+                and self._is_pure_soa_vectorizable_expr(e.else_expr)
+            )
+        if (
+            isinstance(e, FieldExpr)
+            and isinstance(e.target, IndexExpr)
+            and isinstance(e.target.target, IdentExpr)
+        ):
+            arr_name = e.target.target.name
+            vb = self._lookup_var(arr_name)
+            h_soa = self._hoisted_soa_fields.get((arr_name, e.field))
+            if (
+                vb is not None
+                and h_soa is not None
+                and h_soa.var_c_name == vb.c_name
+                and (
+                    id(e.target) in h_soa.unchecked_node_ids
+                    or self._can_elide_bounds_check(e.target.target, e.target.index, width=1)
+                )
+            ):
+                return self._is_pure_soa_vectorizable_expr(e.target.index)
+            return False
+        if isinstance(e, IndexExpr) and isinstance(e.target, IdentExpr):
+            arr_name = e.target.name
+            vb = self._lookup_var(arr_name)
+            h_arr = self._hoisted_arrays.get(arr_name)
+            if (
+                vb is not None
+                and h_arr is not None
+                and h_arr.var_c_name == vb.c_name
+                and not h_arr.is_byte_ptr
+                and (
+                    id(e) in h_arr.unchecked_node_ids
+                    or self._can_elide_bounds_check(e.target, e.index, width=1)
+                )
+            ):
+                return self._is_pure_soa_vectorizable_expr(e.index)
+            return False
+        return False
+
+    def _try_emit_branchless_soa_if(self, expr: IfExpr) -> bool:
+        """Convert pure `if cond { soa_arr[i].f = rhs; ... }` inside hoisted SoA loops
+        into branchless conditional selects so GCC/Clang auto-vectorize the loop."""
+        if (
+            expr.else_branch is not None
+            or expr.cond_inits
+            or expr.branch_hint is not None
+            or not self._hoisted_soa_fields
+            or expr.then_block.tail_expr is not None
+            or not (1 <= len(expr.then_block.stmts) <= 8)
+            or not self._is_pure_soa_vectorizable_expr(expr.cond)
+        ):
+            return False
+
+        plan: List[Tuple[_HoistedArrayInfo, Expr, Optional[str], Expr, Type]] = []
+        for s in expr.then_block.stmts:
+            if not isinstance(s, AssignStmt):
+                return False
+            if s.op not in (None, "+", "-", "*"):
+                return False
+            tgt = s.target
+            if not (
+                isinstance(tgt, FieldExpr)
+                and isinstance(tgt.target, IndexExpr)
+                and isinstance(tgt.target.target, IdentExpr)
+            ):
+                return False
+            arr_name = tgt.target.target.name
+            vb = self._lookup_var(arr_name)
+            h_soa = self._hoisted_soa_fields.get((arr_name, tgt.field))
+            if (
+                vb is None
+                or h_soa is None
+                or h_soa.var_c_name != vb.c_name
+                or not h_soa.is_writable
+            ):
+                return False
+            if (
+                id(tgt.target) not in h_soa.unchecked_node_ids
+                and not self._can_elide_bounds_check(tgt.target.target, tgt.target.index, width=1)
+            ):
+                return False
+            if self._scalar_select_suffix(h_soa.elem_ty) is None:
+                return False
+            if s.op is not None and h_soa.elem_ty not in (F32_TY, F64_TY):
+                return False
+            if not self._is_pure_soa_vectorizable_expr(tgt.target.index):
+                return False
+            if not self._is_pure_soa_vectorizable_expr(s.value):
+                return False
+            plan.append((h_soa, tgt.target.index, s.op, s.value, h_soa.elem_ty))
+
+        cond_val = self._emit_expr(expr.cond)
+        cond_tmp = self._fresh_tmp("ifc")
+        self._emit_line(f"bool {cond_tmp} = {_strip_outer_parens(cond_val)};")
+        for h_soa, idx_e, op, val_e, elem_ty in plan:
+            idx_val = self._emit_expr(idx_e)
+            idx_tmp = self._fresh_tmp("ifidx")
+            self._emit_line(f"size_t {idx_tmp} = (size_t)({idx_val});")
+            old_tmp = self._fresh_tmp("ifold")
+            self._emit_line(f"{h_soa.elem_c} {old_tmp} = {h_soa.ptr_c}[{idx_tmp}];")
+            rhs_val = self._emit_expr(val_e)
+            new_tmp = self._fresh_tmp("ifnew")
+            if op is None:
+                self._emit_line(f"{h_soa.elem_c} {new_tmp} = {rhs_val};")
+            else:
+                self._emit_line(f"{h_soa.elem_c} {new_tmp} = ({old_tmp} {op} ({rhs_val}));")
+            self._emit_line(f"{h_soa.ptr_c}[{idx_tmp}] = ({cond_tmp} ? {new_tmp} : {old_tmp});")
+            self._record_var_mutation(h_soa.var_c_name)
+        return True
+
     def _emit_if_expr(
         self, expr: IfExpr, *, fbip_reuse: Optional[Tuple[str, str]] = None
     ) -> str:
         ty = self.tc.type_of(expr)
         is_unit = is_unit_or_void(ty)
+        if is_unit and self._try_emit_branchless_soa_if(expr):
+            return "0u"
         res_tmp = "0u"
         if not is_unit:
             res_tmp = self._fresh_tmp("if")
