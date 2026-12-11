@@ -12783,6 +12783,56 @@ class _C11Codegen:
                     fm = _mangle_ident(target.field)
                     base_ptr, base_commit = self._acquire_lvalue_ptr(target.target.target)
                     return f"(&({base_ptr})->{fm}[(size_t)({idx_tmp})])", base_commit
+                # Strict-aliasing-safe single-field `offsetof` memcpy for `slice[i].field` writes
+                # (avoids copying the entire struct out and back on every single field update!).
+                if (
+                    isinstance(arr_ty, SliceTy)
+                    and isinstance(arr_ty.elem, StructTy)
+                    and arr_ty.elem.name in self.tc.structs
+                    and self.tc.structs[arr_ty.elem.name].layout != "packed"
+                ):
+                    fld_ty = self.tc.type_of(target)
+                    if not isinstance(fld_ty, FixedArrayTy):
+                        if isinstance(target.target.target, IdentExpr):
+                            svb = self._lookup_var(target.target.target.name)
+                            assert svb is not None
+                            stmp = f"(*{svb.c_name})" if svb.is_pointer_param else svb.c_name
+                        else:
+                            s_val = self._emit_expr(target.target.target)
+                            stmp = self._fresh_tmp("lvsl")
+                            self._emit_line(f"{self._c_type(arr_ty)} {stmp} = {s_val};")
+                        idx_val = self._emit_expr(target.target.index)
+                        idx_ty = self.tc.type_of(target.target.index)
+                        idx_c_ty = self._c_val_type(idx_ty if is_int_type(idx_ty) else I64_TY)
+                        idx_tmp = self._fresh_tmp("lvidx")
+                        self._emit_line(f"{idx_c_ty} {idx_tmp} = {idx_val};")
+                        elide = self._can_elide_bounds_check(target.target.target, target.target.index, width=1)
+                        if not elide:
+                            self._emit_line(
+                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), (uint64_t)({stmp}).len, \"slice index OOB\");"
+                            )
+                        elem_c = self._c_val_type(arr_ty.elem)
+                        fld_c = self._c_val_type(fld_ty)
+                        fm = _mangle_ident(target.field)
+                        ftmp = self._fresh_tmp("lvfld")
+                        self._emit_line(f"{fld_c} {ftmp};")
+                        self._emit_line(
+                            f"memcpy(&{ftmp}, ({stmp}).data + (size_t)({idx_tmp}) * sizeof({elem_c}) + offsetof({elem_c}, {fm}), sizeof({fld_c}));"
+                        )
+
+                        def _commit_sl_fld(
+                            _s: str = stmp,
+                            _idx: str = idx_tmp,
+                            _ec: str = elem_c,
+                            _fc: str = fld_c,
+                            _fm: str = fm,
+                            _ft: str = ftmp,
+                        ) -> None:
+                            self._emit_line(
+                                f"memcpy(({_s}).data + (size_t)({_idx}) * sizeof({_ec}) + offsetof({_ec}, {_fm}), &{_ft}, sizeof({_fc}));"
+                            )
+
+                        return f"&{ftmp}", _commit_sl_fld
             recv_ty = self.tc.type_of(target.target)
             if isinstance(recv_ty, StructTy) and self.tc.structs[recv_ty.name].layout == "packed":
                 sm = _mangle_ident(recv_ty.name)
@@ -14120,6 +14170,43 @@ class _C11Codegen:
                     ttmp = self._fresh_tmp("soat")
                     self._emit_line(f"{self._c_val_type(arr_ty)} {ttmp} = {tval};")
                     return f"{ttmp}.{fm}[(size_t)({idx_val})]"
+                # Strict-aliasing-safe single-field `offsetof` memcpy for `slice[i].field` reads
+                # (reads ONLY `sizeof(field)` instead of copying the entire struct element!).
+                if (
+                    isinstance(arr_ty, SliceTy)
+                    and isinstance(arr_ty.elem, StructTy)
+                    and arr_ty.elem.name in self.tc.structs
+                    and self.tc.structs[arr_ty.elem.name].layout != "packed"
+                ):
+                    fld_ty = self.tc.type_of(expr)
+                    if not isinstance(fld_ty, FixedArrayTy):
+                        if isinstance(expr.target.target, IdentExpr):
+                            svb = self._lookup_var(expr.target.target.name)
+                            assert svb is not None
+                            stmp = f"(*{svb.c_name})" if svb.is_pointer_param else svb.c_name
+                        else:
+                            s_val = self._emit_expr(expr.target.target)
+                            stmp = self._fresh_tmp("sl")
+                            self._emit_line(f"{self._c_type(arr_ty)} {stmp} = {s_val};")
+                        idx_val = self._emit_expr(expr.target.index)
+                        idx_ty = self.tc.type_of(expr.target.index)
+                        idx_c_ty = self._c_val_type(idx_ty if is_int_type(idx_ty) else I64_TY)
+                        idx_tmp = self._fresh_tmp("fidx")
+                        self._emit_line(f"{idx_c_ty} {idx_tmp} = {idx_val};")
+                        elide = self._can_elide_bounds_check(expr.target.target, expr.target.index, width=1)
+                        if not elide:
+                            self._emit_line(
+                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), (uint64_t)({stmp}).len, \"slice index OOB\");"
+                            )
+                        elem_c = self._c_val_type(arr_ty.elem)
+                        fld_c = self._c_val_type(fld_ty)
+                        fm = _mangle_ident(expr.field)
+                        ftmp = self._fresh_tmp("fld")
+                        self._emit_line(f"{fld_c} {ftmp};")
+                        self._emit_line(
+                            f"memcpy(&{ftmp}, ({stmp}).data + (size_t)({idx_tmp}) * sizeof({elem_c}) + offsetof({elem_c}, {fm}), sizeof({fld_c}));"
+                        )
+                        return ftmp
             if isinstance(recv_ty, StructTy) and self.tc.structs[recv_ty.name].layout == "packed":
                 sm = _mangle_ident(recv_ty.name)
                 fm = _mangle_ident(expr.field)

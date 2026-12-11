@@ -32,6 +32,7 @@ from zclang.ast import (
     BinExpr,
     Block,
     BreakStmt,
+    BytesLitExpr,
     CallExpr,
     CastExpr,
     ChainedCmpExpr,
@@ -77,7 +78,9 @@ from zclang.errors import (
     ZcError,
 )
 from zclang.typesys import (
+    FixedArrayTy,
     PtrTy,
+    SliceTy,
     Type,
     TypeCheckResult,
     int_type_bounds,
@@ -381,6 +384,39 @@ def _prove_aff_in_range(
     return True
 
 
+def _linearize_container_len(
+    target: Expr,
+    env: Mapping[str, _Aff],
+    *,
+    tc: Optional[TypeCheckResult] = None,
+    premises: Sequence[_Ineq] = (),
+) -> Optional[_Aff]:
+    """Linearize `target.len` for fixed arrays, byte literals, sub-slices, and slice identifiers."""
+    if isinstance(target, BytesLitExpr):
+        return _Aff.lit(len(target.value))
+    if isinstance(target, SubSliceExpr):
+        lo = _linearize_arith(target.start, env, tc=tc, premises=premises)
+        hi = _linearize_arith(target.end, env, tc=tc, premises=premises)
+        if lo is not None and hi is not None:
+            return hi.sub(lo)
+        return None
+    if tc is not None:
+        t_ty = tc.expr_types.get(id(target))
+        if isinstance(t_ty, FixedArrayTy):
+            return _Aff.lit(t_ty.size)
+    if isinstance(target, IdentExpr):
+        key = f"{target.name}.len"
+        if key in env:
+            return env[key]
+        if tc is not None:
+            t_ty = tc.expr_types.get(id(target))
+            if isinstance(t_ty, FixedArrayTy):
+                return _Aff.lit(t_ty.size)
+            if isinstance(t_ty, SliceTy):
+                return _Aff.var(key)
+    return None
+
+
 def _linearize_arith(
     expr: Expr,
     env: Mapping[str, _Aff],
@@ -393,6 +429,8 @@ def _linearize_arith(
         if expr.kind == "int" and isinstance(expr.value, int):
             return _Aff.lit(expr.value)
         return None
+    if isinstance(expr, FieldExpr) and expr.field == "len":
+        return _linearize_container_len(expr.target, env, tc=tc, premises=premises)
     if isinstance(expr, IdentExpr):
         if expr.name in env:
             return env[expr.name]
@@ -2690,6 +2728,11 @@ class _ContractVerifier:
                                 call_poly_env[p.name] = ap
                             else:
                                 call_poly_env.pop(p.name, None)
+                        alen = _linearize_container_len(a, st.env, tc=self.tc, premises=st.premises)
+                        if alen is not None:
+                            call_env[f"{p.name}.len"] = alen
+                        else:
+                            call_env.pop(f"{p.name}.len", None)
                     for req in callee.requires:
                         ob_txt = f"{callee.name}: requires({format_expr_short(req)})"
                         req_elina: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
