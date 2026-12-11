@@ -812,7 +812,12 @@ class ComptimeEvaluator:
             )
 
         if op in ("==", "!="):
-            eq = (lv.val == rv.val) and (type(lv.val) is type(rv.val))
+            if isinstance(lv.val, str) and isinstance(rv.val, bytes):
+                eq = lv.val.encode("utf-8") == rv.val
+            elif isinstance(lv.val, bytes) and isinstance(rv.val, str):
+                eq = lv.val == rv.val.encode("utf-8")
+            else:
+                eq = (lv.val == rv.val) and (type(lv.val) is type(rv.val))
             return _CtVal(eq if op == "==" else not eq, "bool")
 
         if op in ("<", "<=", ">", ">="):

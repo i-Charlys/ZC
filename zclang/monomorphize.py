@@ -487,7 +487,12 @@ def _subst_expr(
             kind=expr.kind, value=expr.value, suffix=expr.suffix, span=expr.span
         )
     if isinstance(expr, BytesLitExpr):
-        return BytesLitExpr(value=expr.value, span=expr.span)
+        return BytesLitExpr(
+            value=expr.value,
+            span=expr.span,
+            from_plain_str=expr.from_plain_str,
+            str_value=expr.str_value,
+        )
     if isinstance(expr, IdentExpr):
         if self_target is not None and expr.name == "Self" and "Self" not in shadowed:
             return IdentExpr(name=self_target, span=expr.span)

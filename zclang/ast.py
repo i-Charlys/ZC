@@ -1136,10 +1136,12 @@ class TupleExpr(Expr):
 
 @dataclass(frozen=True)
 class BytesLitExpr(Expr):
-    """Byte string literal `b"..."` (typed as `const u8[]`)."""
+    """String / byte-string literal (`"..."` or `b"..."`, typed as `const u8[]`)."""
 
     value: bytes
     span: SourceSpan
+    from_plain_str: bool = False
+    str_value: Optional[str] = None
 
 
 @dataclass(frozen=True)

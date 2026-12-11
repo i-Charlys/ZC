@@ -4271,6 +4271,15 @@ class TypeChecker:
             return self._record_expr(expr, expected)
 
         if isinstance(expr, BytesLitExpr):
+            if expected == CSTR_TY and expr.from_plain_str:
+                if b"\x00" in expr.value:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="string literal with embedded NUL byte cannot be coerced to `cstr`",
+                        span=expr.span,
+                        hint='use `c"..."` only for NUL-terminated C strings without embedded NUL bytes, or keep `const u8[]`',
+                    )
+                return self._record_expr(expr, CSTR_TY)
             if isinstance(expected, FixedArrayTy):
                 if expected.elem != U8_TY:
                     self._raise_type_mismatch(expected, SliceTy(U8_TY, is_mut=False), expr.span)
@@ -6250,6 +6259,7 @@ class TypeChecker:
         if isinstance(callee, IdentExpr):
             b = self._lookup(callee.name)
             if b is not None:
+                self._used_vars.add(b.var_id)
                 if b.var_id not in self._assigned:
                     self._report_uninit_var(b, callee.span)
                     return self._record_expr(expr, ERROR_TY)

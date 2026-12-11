@@ -52,11 +52,11 @@
 3.14f32         // 32-bit float (`3.14` defaults to `f64`)
 ```
 
-### 1.3 Byte Literals (`u8`) & String Literals (`cstr` vs `const u8[]`)
+### 1.3 Byte Literals (`u8`) & String Literals (`const u8[]` vs `cstr`)
 
 - **Byte literal (`u8`):** `'G'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\x41'`. Empty `''`, multi-char `'ab'`, and unescaped non-ASCII (`> 0x7F`) are errors (`E1001`). Always `u8` (value type, no platform `char` signedness).
-- **C string (`"hello"`, type `cstr`):** NUL-terminated `const char *` without `.len` (for C FFI / logs).
-- **Byte string (`b"GPU"`, type `const u8[]`):** Read-only zero-copy `{ ptr, len }` view into `.rodata`, binary-safe (no implicit NUL, allows `\x00`, supports `.len`, `b"GPU"[0] == 'G'`, `b"hello"[1..4]`).
+- **String literal (`"GPU"`, type `const u8[]`):** Read-only zero-copy `{ ptr, len }` view into `.rodata`, binary-safe (no implicit NUL, allows `\x00`, supports `.len`, `"GPU"[0] == 'G'`, `"hello"[1..4]`, `tag: u8[3] := "GPU"`).
+- **C string literal (`c"hello"`, type `cstr`):** NUL-terminated `const char *` without `.len`, for C FFI (`extern "C"`).
 
 ---
 
@@ -95,24 +95,26 @@ buf: u8[4096] := uninit           // explicit opt-out: emits bare `uint8_t buf[4
 // Arithmetic:
 a + b    a - b    a * b    a / b    a % b     // standard
 a +% b   a -% b   a *% b                      // modular wraparound
-a +| b   a -| b                               // branchless saturating clamp
+a +| b   a -| b                               // saturating (clamps at min/max)
 // Compound assignments (LHS evaluated once): += -= *= /= %= &= |= ^= <<= >>=
 
 // Comparisons:
 0 <= x < n          // chained: evaluates `x` once -> `(0 <= x) and (x < n)`
 -1 < 1u32           // `true` (exact mathematical signed/unsigned comparison)
 
-// Boolean & bitwise:
-ready and not closed or force                 // boolean ops: `and`, `or`, `not`
-a & b   a | b   a ^ b   ~a   a << n   a >> n  // bitwise ops
+// Boolean logic (`and` = &&, `or` = ||, `not` = !):
+if ready and not closed { ... }
+
+// Bitwise operators:
+a & b   a | b   a ^ b   ~a   a << n   a >> n
 if (flags & MASK) == ACTIVE { ... }           // unparenthesized `flags & MASK == ACTIVE` -> E1005
 
-// Casts & branchless ops:
-b := u8(val & 0xFF)          // functional cast `T(x)`
-flag := u8(a > b)            // branchless bool -> int (0 or 1)
-best := a > b ? a : b        // pure scalar branches -> branchless; calls/`/`/`%` -> short-circuit if/else
-sel  := select(cond, a, b)   // eager: evaluates both args, always branchless
-cl   := clamp(x, lo, hi)     // branchless min / max / clamp / abs
+// Casts & conditional expressions:
+low  := u8(val & 0xFF)       // functional cast `T(x)`
+flag := u8(x > y)            // bool -> int (0 or 1)
+best := x > y ? x : y        // pure scalar -> cmov/csel; calls/`/`/`%` -> short-circuit if/else
+sel  := select(cond, x, y)   // evaluates both args (guaranteed branchless)
+cl   := clamp(x, lo, hi)     // min / max / clamp / abs
 ```
 
 ---
@@ -150,7 +152,7 @@ nums: i64[..] := [1, 2, 3]
 xs            := i64[..][1, 2, 3]
 ```
 
-### 4.2 Structs (4 Layouts)
+### 4.2 Structs
 
 ```zc
 struct PacketMeta { flag: u8, ts: u64, kind: u8 }          // auto-reordered to minimize padding

@@ -4307,14 +4307,25 @@ class Parser:
             self._advance()
             return UninitExpr(span=tok.span)
 
-        if tok.kind == TokenKind.STR_LIT:
+        if tok.kind == TokenKind.CSTR_LIT:
             self._advance()
             assert tok.str_value is not None
             return LitExpr(
                 kind="str",
                 value=tok.str_value,
-                suffix=None,
+                suffix="cstr",
                 span=tok.span,
+            )
+
+        if tok.kind == TokenKind.STR_LIT:
+            self._advance()
+            assert tok.str_value is not None
+            raw_b = tok.bytes_value if tok.bytes_value is not None else tok.str_value.encode("utf-8")
+            return BytesLitExpr(
+                value=raw_b,
+                span=tok.span,
+                from_plain_str=True,
+                str_value=tok.str_value,
             )
 
         # Functional casts on keyword primitive types (`i32(x)`, `i64(x)`, `u64(x)`, `bool(x)`)

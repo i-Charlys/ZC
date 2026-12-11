@@ -312,10 +312,10 @@ def _tokenize_source(src: str) -> List[List[_FmtTok]]:
             cur_line.append(_FmtTok("BLOCK_COMMENT", src[start:i]))
             continue
 
-        # Byte string literal `b"..."`
-        if ch == "b" and i + 1 < n and src[i + 1] == '"':
+        # Prefixed string literal `b"..."` or `c"..."`
+        if ch in ("b", "c") and i + 1 < n and src[i + 1] == '"':
             start = i
-            i += 2  # skip `b"`
+            i += 2  # skip `b"` / `c"`
             while i < n:
                 c = src[i]
                 if c == "\\" and i + 1 < n:

@@ -17,6 +17,7 @@ class TokenKind(str, Enum):
     INT_LIT = "INT_LIT"
     FLOAT_LIT = "FLOAT_LIT"
     STR_LIT = "STR_LIT"
+    CSTR_LIT = "CSTR_LIT"
     CHAR_LIT = "CHAR_LIT"
     BYTES_LIT = "BYTES_LIT"
 
@@ -617,10 +618,13 @@ class Lexer:
             int_suffix=suffix,
         )
 
-    def _lex_string(self) -> Token:
+    def _lex_string(self, *, is_cstr: bool = False) -> Token:
         start_line, start_col, start_off = self.line, self.col, self.pos
+        if is_cstr:
+            self._advance()  # 'c'
         self._advance()  # opening '"'
         chars: List[str] = []
+        raw_bytes = bytearray()
         while self.pos < self.n:
             ch = self._peek()
             if ch == '"':
@@ -628,10 +632,11 @@ class Lexer:
                 lexeme = self.source[start_off:self.pos]
                 span = self._make_span(start_line, start_col, start_off)
                 return Token(
-                    kind=TokenKind.STR_LIT,
+                    kind=TokenKind.CSTR_LIT if is_cstr else TokenKind.STR_LIT,
                     lexeme=lexeme,
                     span=span,
                     str_value="".join(chars),
+                    bytes_value=bytes(raw_bytes),
                 )
             if ch == "\n" or ch == "\r":
                 span = self._make_span(start_line, start_col, start_off)
@@ -654,16 +659,22 @@ class Lexer:
                 esc = self._advance()
                 if esc == "n":
                     chars.append("\n")
+                    raw_bytes.append(0x0A)
                 elif esc == "r":
                     chars.append("\r")
+                    raw_bytes.append(0x0D)
                 elif esc == "t":
                     chars.append("\t")
+                    raw_bytes.append(0x09)
                 elif esc == "\\":
                     chars.append("\\")
+                    raw_bytes.append(0x5C)
                 elif esc == '"':
                     chars.append('"')
+                    raw_bytes.append(0x22)
                 elif esc == "0":
                     chars.append("\0")
+                    raw_bytes.append(0x00)
                 elif esc == "x":
                     h1 = self._peek(0)
                     h2 = self._peek(1)
@@ -677,7 +688,9 @@ class Lexer:
                         )
                     self._advance()
                     self._advance()
-                    chars.append(chr(int(h1 + h2, 16)))
+                    bval = int(h1 + h2, 16)
+                    chars.append(chr(bval))
+                    raw_bytes.append(bval)
                 else:
                     span = self._make_span(esc_line, esc_col, esc_off)
                     raise ZcError.single(
@@ -686,7 +699,9 @@ class Lexer:
                         span=span,
                     )
             else:
-                chars.append(self._advance())
+                c_ch = self._advance()
+                chars.append(c_ch)
+                raw_bytes.extend(c_ch.encode("utf-8"))
 
         span = self._make_span(start_line, start_col, start_off)
         raise ZcError.single(
@@ -906,6 +921,9 @@ class Lexer:
                 return tokens
 
             ch = self._peek()
+            if ch == "c" and self._peek(1) == '"':
+                tokens.append(self._lex_string(is_cstr=True))
+                continue
             if ch == "b" and self._peek(1) == '"':
                 tokens.append(self._lex_bytes_string())
                 continue

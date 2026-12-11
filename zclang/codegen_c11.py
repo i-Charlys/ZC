@@ -3008,6 +3008,9 @@ class _C11Codegen:
             if expr.kind == "str" and isinstance(expr.value, str):
                 return _c_string_literal(expr.value)
             return None
+        if isinstance(expr, BytesLitExpr) and isinstance(expected_ty, PrimTy) and expected_ty.name == "cstr":
+            sval = expr.str_value if expr.str_value is not None else expr.value.decode("latin1")
+            return _c_string_literal(sval)
         if isinstance(expr, UnaryExpr) and expr.op == "-" and isinstance(expr.operand, LitExpr):
             if expr.operand.kind in ("int", "byte") and isinstance(expr.operand.value, int):
                 return self._emit_int_lit_c(-expr.operand.value, expected_ty)
@@ -13622,6 +13625,9 @@ class _C11Codegen:
 
         if isinstance(expr, BytesLitExpr):
             ty = self.tc.type_of(expr)
+            if isinstance(ty, PrimTy) and ty.name == "cstr":
+                sval = expr.str_value if expr.str_value is not None else expr.value.decode("latin1")
+                return _c_string_literal(sval)
             bname = self._intern_bytes_literal(expr.value)
             if isinstance(ty, FixedArrayTy):
                 c_ty = self._c_val_type(ty)
