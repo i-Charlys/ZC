@@ -2685,7 +2685,8 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
         "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
         "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
-        "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, `zc lsp`, "
+        "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
+        "`zc selfhost [verify|build|version]`, `zc lsp`, "
         "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
         if prog == "zc"
         else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
@@ -2760,6 +2761,11 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     )
     parser.add_argument("--keep-c", action="store_true", help="Keep emitted C11 source at <out_bin>.c")
     parser.add_argument("--check-only", action="store_true", help="Run static passes without compiling C11")
+    parser.add_argument(
+        "--selfhost",
+        action="store_true",
+        help="Compile via ZC's native self-hosted Stage-1 compiler (`compiler_zc/zc1.zc`, zero-malloc C11)",
+    )
     parser.add_argument("--dump-analysis", action="store_true", help="Print JSON analysis report")
     parser.add_argument(
         "--cc",
@@ -4761,6 +4767,244 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def _selfhost_cc_compile_c(
+    cc: str,
+    c_path: Path,
+    out_exe: Path,
+    *,
+    opt: str = "O3",
+    extra_c_files: Sequence[str] = (),
+    include_dirs: Sequence[str] = (),
+    lib_dirs: Sequence[str] = (),
+    libs: Sequence[str] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Compile C11 emitted by native `zc1` into an executable (GCC/Clang/MSVC portable)."""
+    cc_stem = Path(cc).stem.lower()
+    if cc_stem in ("cl", "clang-cl"):
+        opt_flag = "/Od" if opt == "O0" else "/O2"
+        cmd = [
+            cc,
+            "/nologo",
+            "/std:c11",
+            opt_flag,
+            "/W3",
+            "/UNDEBUG",
+            *[f"/I{d}" for d in include_dirs],
+            str(c_path),
+            *extra_c_files,
+            f"/Fe:{out_exe}",
+        ]
+        if lib_dirs or libs:
+            cmd.append("/link")
+            cmd.extend(f"/LIBPATH:{d}" for d in lib_dirs)
+            cmd.extend(libs)
+    else:
+        cmd = [
+            cc,
+            "-std=c11",
+            f"-{opt}",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-function",
+            "-UNDEBUG",
+            *[f"-I{d}" for d in include_dirs],
+            str(c_path),
+            *extra_c_files,
+            "-o",
+            str(out_exe),
+            *[f"-L{d}" for d in lib_dirs],
+            *[f"-l{lb}" for lb in libs],
+        ]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def ensure_selfhost_zc1_binary(*, cc: Optional[str] = None, force_rebuild: bool = False) -> Path:
+    """Ensure the native self-hosted `zc1` compiler binary is built & cached in `.zc-cache/zc1/`."""
+    zc_home = resolve_zc_home()
+    zc1_src = zc_home / "compiler_zc" / "zc1.zc"
+    if not zc1_src.is_file():
+        raise FileNotFoundError(f"Self-hosted compiler source not found: {zc1_src}")
+
+    src_bytes = zc1_src.read_bytes()
+    src_hash = hashlib.sha256(src_bytes).hexdigest()[:12]
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+    cache_dir = zc_home / ".zc-cache" / "zc1"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    zc1_bin = cache_dir / f"zc1_{src_hash}{exe_suffix}"
+    if zc1_bin.is_file() and not force_rebuild:
+        return zc1_bin
+
+    rc, _, _, _ = compile_source(
+        src_bytes.decode("utf-8"),
+        filename=str(zc1_src),
+        out_bin=str(zc1_bin),
+        opt="O3",
+        cc=cc or "auto",
+        strict_syntax=True,
+    )
+    if rc != EXIT_OK or not zc1_bin.is_file():
+        raise RuntimeError(f"Failed to bootstrap Stage-1 native zc1 binary (rc={rc})")
+    return zc1_bin
+
+
+def compile_via_selfhost(
+    zc_path: Path,
+    *,
+    out_bin: Optional[str],
+    emit_c_path: Optional[str] = None,
+    check_only: bool = False,
+    strict_syntax: bool = False,
+    cc: Optional[str] = None,
+    opt: str = "O3",
+    extra_c_files: Sequence[str] = (),
+    include_dirs: Sequence[str] = (),
+    lib_dirs: Sequence[str] = (),
+    libs: Sequence[str] = (),
+) -> int:
+    """Compile a `.zc` module using ZC's native self-hosted `zc1` compiler."""
+    zc_home = resolve_zc_home()
+    stdlib_dir = zc_home / "stdlib"
+    try:
+        zc1_bin = ensure_selfhost_zc1_binary(cc=cc)
+    except Exception as exc:
+        print(f"zc --selfhost: error: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    with tempfile.TemporaryDirectory(prefix="zc_selfhost_") as td:
+        td_p = Path(td)
+        c_out = Path(emit_c_path) if emit_c_path else (td_p / (zc_path.stem + ".c"))
+        zc1_cmd = [str(zc1_bin), str(zc_path), str(c_out), "--stdlib-dir", str(stdlib_dir)]
+        if strict_syntax:
+            zc1_cmd.append("--strict-syntax")
+        if check_only:
+            zc1_cmd.append("--check")
+        proc = subprocess.run(zc1_cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            msg = (proc.stderr.strip() or proc.stdout.strip() or f"zc1 exited with code {proc.returncode}")
+            print(msg, file=sys.stderr)
+            return EXIT_PARSE_OR_SYNTAX
+        if check_only or (emit_c_path and out_bin is None):
+            return EXIT_OK
+
+        cc_bin = detect_c_compiler() if (not cc or cc == "auto") else cc
+        exe_path = Path(out_bin) if out_bin else zc_path.with_suffix(".exe" if sys.platform == "win32" else "")
+        if sys.platform == "win32" and exe_path.suffix.lower() != ".exe":
+            exe_path = exe_path.with_suffix(".exe")
+        cc_res = _selfhost_cc_compile_c(
+            cc_bin,
+            c_out,
+            exe_path,
+            opt=opt,
+            extra_c_files=extra_c_files,
+            include_dirs=include_dirs,
+            lib_dirs=lib_dirs,
+            libs=libs,
+        )
+        if cc_res.returncode != 0:
+            print(cc_res.stderr or cc_res.stdout, file=sys.stderr)
+            return EXIT_CC_FAIL
+        return EXIT_OK
+
+
+def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Self-hosted ZC v1.0 native compiler commands (`verify`, `build`, `version`)."""
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} selfhost",
+        description="Manage and verify ZC's native self-hosted v1.0 compiler (`compiler_zc/zc1.zc`).",
+    )
+    parser.add_argument(
+        "action",
+        nargs="?",
+        default="verify",
+        choices=["verify", "build", "version"],
+        help="Action: `verify` (3-stage SHA-256 bootstrap fixed point), `build` (emit native zc1 binary), or `version`.",
+    )
+    parser.add_argument("-o", "--output", dest="out_bin", default=None, help="Output path for `selfhost build`")
+    parser.add_argument("--cc", default=None, help="C11 compiler override")
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    zc_home = resolve_zc_home()
+    zc1_src = zc_home / "compiler_zc" / "zc1.zc"
+    stdlib_dir = zc_home / "stdlib"
+    cc_bin = detect_c_compiler() if (not ns.cc or ns.cc == "auto") else ns.cc
+
+    if ns.action == "version":
+        try:
+            zc1_bin = ensure_selfhost_zc1_binary(cc=ns.cc)
+        except Exception as exc:
+            print(f"{prog} selfhost: error: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        res = subprocess.run([str(zc1_bin), "--version"], capture_output=True, text=True)
+        print(res.stdout.strip())
+        return res.returncode
+
+    if ns.action == "build":
+        exe_suffix = ".exe" if sys.platform == "win32" else ""
+        target = Path(ns.out_bin) if ns.out_bin else (zc_home / f"zc1{exe_suffix}")
+        rc, _, _, _ = compile_source(
+            zc1_src.read_text(encoding="utf-8"),
+            filename=str(zc1_src),
+            out_bin=str(target),
+            opt="O3",
+            cc=ns.cc or "auto",
+            strict_syntax=True,
+        )
+        if rc == EXIT_OK:
+            print(f"[PASS] Built self-hosted native compiler: {target}")
+        return rc
+
+    # `verify`: Full 3-Stage Bit-Identical SHA-256 Bootstrap Fixed-Point Proof!
+    try:
+        zc1_bin = ensure_selfhost_zc1_binary(cc=ns.cc, force_rebuild=False)
+    except Exception as exc:
+        print(f"{prog} selfhost verify: Stage-0 bootstrap failed: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+    with tempfile.TemporaryDirectory(prefix="zc_bootstrap_verify_") as td:
+        td_p = Path(td)
+        zc2_c = td_p / "zc2.c"
+        zc3_c = td_p / "zc3.c"
+        zc2_bin = td_p / f"zc2{exe_suffix}"
+
+        r1 = subprocess.run(
+            [str(zc1_bin), str(zc1_src), str(zc2_c), "--strict-syntax", "--stdlib-dir", str(stdlib_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if r1.returncode != 0:
+            print(f"[FAIL] Stage-1 zc1 self-compile failed:\n{r1.stdout}\n{r1.stderr}", file=sys.stderr)
+            return EXIT_PARSE_OR_SYNTAX
+
+        cc_res = _selfhost_cc_compile_c(cc_bin, zc2_c, zc2_bin, opt="O3")
+        if cc_res.returncode != 0:
+            print(f"[FAIL] Stage-2 C11 link failed:\n{cc_res.stderr}", file=sys.stderr)
+            return EXIT_CC_FAIL
+
+        r2 = subprocess.run(
+            [str(zc2_bin), str(zc1_src), str(zc3_c), "--strict-syntax", "--stdlib-dir", str(stdlib_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if r2.returncode != 0:
+            print(f"[FAIL] Stage-2 zc2 self-compile failed:\n{r2.stdout}\n{r2.stderr}", file=sys.stderr)
+            return EXIT_PARSE_OR_SYNTAX
+
+        sha2 = hashlib.sha256(zc2_c.read_bytes()).hexdigest()
+        sha3 = hashlib.sha256(zc3_c.read_bytes()).hexdigest()
+        if sha2 != sha3:
+            print(f"[FAIL] Bootstrap fixed-point mismatch!\n  SHA256(zc2.c) = {sha2}\n  SHA256(zc3.c) = {sha3}", file=sys.stderr)
+            return EXIT_CC_FAIL
+
+        print(f"[PASS] Stage-1 zc1 -> zc2.c: {r1.stdout.strip()}")
+        print(f"[PASS] Stage-2 zc2 -> zc3.c: {r2.stdout.strip()}")
+        print(f"[PASS] 3-STAGE BIT-IDENTICAL FIXED POINT VERIFIED: SHA256 = {sha2}")
+        return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -4796,6 +5040,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_audit(raw_argv[1:], prog=cli_prog)
         if sub == "lift":
             return cmd_lift(raw_argv[1:], prog=cli_prog)
+        if sub == "selfhost":
+            return cmd_selfhost(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -4904,6 +5150,25 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
         )
 
     try:
+        if ns.selfhost:
+            rc = compile_via_selfhost(
+                zc_path,
+                out_bin=out_bin,
+                emit_c_path=ns.emit_c,
+                check_only=ns.check_only,
+                strict_syntax=ns.strict_syntax,
+                cc=ns.cc,
+                opt=ns.opt,
+                extra_c_files=extra_c,
+                include_dirs=ns.include_dirs,
+                lib_dirs=ns.lib_dirs,
+                libs=ns.libs,
+            )
+            if run_mode and rc == EXIT_OK and not ns.check_only and out_bin is not None:
+                run_proc = subprocess.run([str(out_bin), *run_args])
+                return run_proc.returncode
+            return rc
+
         try:
             rc, _, analysis, warnings = compile_source(
                 source,

@@ -1,10 +1,10 @@
-# `compiler_zc/` — ZC Stage-1 Native Self-Hosted Incremental Compiler
+# `compiler_zc/` — ZC v1.0 Native Self-Hosted Incremental Compiler
 
-`compiler_zc/zc1.zc` is the **Stage-1 Native Bootstrap Prototype** of the ZC compiler, written in **100% pure canonical zero-`mut` ZC** with **zero `malloc`**, **zero `memset` on `uninit` I/O arenas**, and **AARA/Farkas-certified static stack bounds**.
+`compiler_zc/zc1.zc` is the **v1.0 Native Self-Hosted Compiler** of the ZC language, written in **100% pure canonical zero-`mut` ZC** with **zero `malloc`**, **zero `memset` on `uninit` I/O arenas**, **AARA/Farkas-certified static stack bounds**, and a **3-Stage Bit-Identical SHA-256 Bootstrap Fixed Point** (`Stage-0 -> zc1 -> zc2.c -> zc2 -> zc3.c` with `SHA256(zc2.c) == SHA256(zc3.c)` in **~3.9 ms**).
 
 > **Authoritative Compiler Boundary (Honest Separation)**
-> `zclang/` remains the **authoritative Stage-0 canonical compiler** (full QTT region analysis, Farkas BCE/disjoint-write proofs, AARA stack-bound verification, Lean 4 certificate emission, comptime, monomorphization, GPU shaders, and `zc bridge`).
-> `compiler_zc/zc1.zc` implements the **exact same canonical ZC v1 syntax** (zero syntax divergence) as a native, zero-allocation, function-level incremental frontend + ISO C11 emitter proving that ZC can compile itself and eliminate Stage-0 Python frontend latency on large modules.
+> `zclang/` remains the **authoritative Stage-0 canonical compiler** (full QTT region analysis, Farkas BCE/disjoint-write proofs, Hybrid `LDL^T` + Farkas/CG contract proofs, AARA stack-bound verification, Lean 4 certificate emission, comptime, monomorphization, GPU shaders, `zc lift`, and `zc bridge`).
+> `compiler_zc/zc1.zc` implements the **exact same canonical ZC v1.0 syntax** (zero syntax divergence) as a native, zero-allocation, function-level incremental compiler accessible directly through `./bin/zc --selfhost` and `./bin/zc selfhost verify|build|version`.
 
 ---
 
@@ -29,17 +29,26 @@
 
 ## Building & CLI Usage
 
-Build native `zc1` with Stage-0 `./bin/zc`:
+Via the canonical `./bin/zc` driver (auto-builds & caches `.zc-cache/zc1/`):
 
 ```bash
-./bin/zc --strict-syntax --opt O3 -o /tmp/zc1 compiler_zc/zc1.zc
+# Verify 3-stage bit-identical SHA-256 bootstrap fixed point (Stage-0 -> zc1 -> zc2 -> zc3)
+./bin/zc selfhost verify
+
+# Build standalone native zc1 binary
+./bin/zc selfhost build -o /tmp/zc1
+
+# Compile & run any ZC v1.0 program via the native self-hosted compiler
+./bin/zc --selfhost --strict-syntax --run examples/12_neural_kkrieger_pure.zc
 ```
 
-Run `zc1`:
+Or invoke `zc1` directly:
 
 ```bash
-# Cold compile
-/tmp/zc1 input.zc output.c
+# Cold compile / check-only / strict-syntax
+/tmp/zc1 input.zc output.c --strict-syntax
+/tmp/zc1 --check input.zc --strict-syntax
+/tmp/zc1 --version
 
 # Persistent on-disk incremental cache across separate invocations
 /tmp/zc1 base.zc out1.c --cache project.zc1cache
@@ -47,9 +56,6 @@ Run `zc1`:
 
 # In-memory incremental compile + microsecond benchmark
 /tmp/zc1 base.zc out.c --incremental edited.zc --bench-iters 100
-
-# Cold benchmark
-/tmp/zc1 base.zc out.c --bench-iters 100
 ```
 
 Stdout reports exact compiler telemetry:

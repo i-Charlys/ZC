@@ -56,6 +56,7 @@ enum TokKind: u8 {
     CharLit = 3
     ByteStrLit = 4
     StrLit = 5
+    FloatLit = 6
 
     KwFn = 10
     KwStruct = 11
@@ -82,6 +83,8 @@ enum TokKind: u8 {
     KwCold = 32
     KwHot = 33
     KwImport = 34
+    KwExtern = 35
+    KwPacked = 36
 
     LParen = 40
     RParen = 41
@@ -134,6 +137,7 @@ enum TokKind: u8 {
     ShrEq = 88
     Question = 89
     Hash = 90
+    ColonColon = 91
     Error = 99
 }
 
@@ -166,6 +170,7 @@ flags TypeFlags: u8 {
     IsConst = 4
     IsArray = 8
     IsResult = 16
+    IsPtr = 32
 }
 
 flags CompileFlags: u8 {
@@ -174,6 +179,9 @@ flags CompileFlags: u8 {
     IncrementalMem = 2
     BenchMode = 4
     HasStdlibDir = 8
+    CheckOnly = 16
+    StrictSyntax = 32
+    ShowVersion = 64
 }
 
 enum Durability: u8 {
@@ -205,6 +213,7 @@ enum NodeKind: u8 {
     PatRange = 20
     Uninit = 21
     Ternary = 22
+    FloatLit = 23
 
     Block = 30
     VarDecl = 31
@@ -253,6 +262,9 @@ struct LexBuf {
     toks: Tok[65536]
     count: i64
     err_count: i32
+    first_err_line: u32
+    first_err_col: u32
+    first_err_code: u16
 }
 
 struct TypeRef {
@@ -341,6 +353,7 @@ struct FnDef {
     emit_len: u32
     durability: Durability
     is_pub: bool
+    is_extern: bool
 }
 
 struct SymTab {
@@ -361,6 +374,9 @@ struct SymTab {
     params: ParamDef[1536]
     param_count: i32
     err_count: i32
+    first_err_line: u32
+    first_err_col: u32
+    first_err_code: u16
     global_sig_hash: u64
     dep_keys: u64[2048]
     dep_sigs: u64[2048]
@@ -385,6 +401,9 @@ struct AstArena {
     end_pos: i32
     depth: i32
     err_count: i32
+    first_err_line: u32
+    first_err_col: u32
+    first_err_code: u16
 }
 
 struct LocalVar {
@@ -439,6 +458,9 @@ struct CompileStats {
     out_bytes: i64
     compile_us: i64
     err_count: i32
+    first_err_line: u32
+    first_err_col: u32
+    first_err_code: u16
 }
 
 // =========================================================================
@@ -875,6 +897,12 @@ fn classify_keyword(src: const u8[], start: i64, length: i64) -> TokKind {
             if span_eq_lit(src, start, length, b"import") {
                 return TokKind.KwImport
             }
+            if span_eq_lit(src, start, length, b"extern") {
+                return TokKind.KwExtern
+            }
+            if span_eq_lit(src, start, length, b"packed") {
+                return TokKind.KwPacked
+            }
             TokKind.Ident
         }
         _ => TokKind.Ident
@@ -897,9 +925,75 @@ fn push_tok(lex: &LexBuf, kind: TokKind, start: i64, length: i64, line: u32, col
     }
 }
 
+fn lex_record_err(lex: &LexBuf, line: u32, col: u32, code: u16) {
+    if lex.err_count == 0i32 {
+        lex.first_err_line = line
+        lex.first_err_col = col
+        lex.first_err_code = code
+    }
+    lex.err_count += 1i32
+}
+
+fn check_strict_syntax(src: const u8[], lex: &LexBuf) {
+    for ti in 0..min(lex.count, MAX_TOKS) {
+        tk := lex.toks[ti]
+        if tk.kind == TokKind.ColonColon {
+            lex_record_err(&lex, tk.line, tk.col, 4002u16)
+            return
+        }
+        if tk.kind == TokKind.Ident {
+            s := i64(tk.start)
+            l := i64(tk.len)
+            if (l == 3 && (span_eq_lit(src, s, l, b"let") || span_eq_lit(src, s, l, b"mut"))) || (l == 5 && (span_eq_lit(src, s, l, b"match") || span_eq_lit(src, s, l, b"break"))) || (l == 8 && span_eq_lit(src, s, l, b"continue")) {
+                lex_record_err(&lex, tk.line, tk.col, 4002u16)
+                return
+            }
+        }
+    }
+}
+
+fn float_tok_suffix_type(src: const u8[], tok: Tok) -> BaseType {
+    s := i64(tok.start)
+    l := i64(tok.len)
+    if l >= 3 && src[s + l - 3] == 'f' && src[s + l - 2] == '3' && src[s + l - 1] == '2' {
+        return BaseType.F32
+    }
+    BaseType.F64
+}
+
+fn emit_float_lit(src: const u8[], tok: Tok, out: &OutBuf) {
+    s := i64(tok.start)
+    l := i64(tok.len)
+    is_f32 := false
+    end_off := l
+    if l >= 3 && src[s + l - 3] == 'f' && ((src[s + l - 2] == '3' && src[s + l - 1] == '2') || (src[s + l - 2] == '6' && src[s + l - 1] == '4')) {
+        is_f32 = src[s + l - 2] == '3'
+        end_off = l - 3
+    }
+    if is_f32 {
+        out_bytes(&out, b"((float)")
+    } else {
+        out_bytes(&out, b"((double)")
+    }
+    for k in 0..min(end_off, 128) {
+        ch := src[s + k]
+        if ch != '_' {
+            out_byte(&out, ch)
+        }
+    }
+    if is_f32 {
+        out_bytes(&out, b"f)")
+    } else {
+        out_byte(&out, ')')
+    }
+}
+
 fn lex_source(src: const u8[], lex: &LexBuf) {
     lex.count = 0
     lex.err_count = 0i32
+    lex.first_err_line = 0u32
+    lex.first_err_col = 0u32
+    lex.first_err_code = 0u16
     n := src.len
     i := 0
     line: u32 := 1u32
@@ -1061,22 +1155,48 @@ fn lex_source(src: const u8[], lex: &LexBuf) {
             next
         }
 
-        // Integer literal (decimal, 0x hex, 0b bin, 0o oct, underscores, type suffix)
+        // Integer or Float literal (decimal, 0x hex, 0b bin, 0o oct, underscores, type suffix)
         if c >= '0' && c <= '9' {
             i += 1
             col += 1u32
+            is_radix := false
+            is_float := false
             if c == '0' && i < n && (src[i] == 'x' || src[i] == 'X' || src[i] == 'b' || src[i] == 'B' || src[i] == 'o' || src[i] == 'O') {
+                is_radix = true
                 i += 1
                 col += 1u32
             }
             for _ns in 0..128 {
-                if i >= n || !is_ident_cont(src[i]) {
+                if i >= n {
+                    stop
+                }
+                if !is_radix && !is_float && src[i] == '.' && i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9' {
+                    is_float = true
+                    i += 1
+                    col += 1u32
+                    next
+                }
+                if !is_radix && (src[i] == 'e' || src[i] == 'E') {
+                    is_float = true
+                    i += 1
+                    col += 1u32
+                    if i < n && (src[i] == '+' || src[i] == '-') {
+                        i += 1
+                        col += 1u32
+                    }
+                    next
+                }
+                if !is_ident_cont(src[i]) {
                     stop
                 }
                 i += 1
                 col += 1u32
             }
-            push_tok(&lex, TokKind.IntLit, tok_start, i - tok_start, tok_line, tok_col)
+            if is_float {
+                push_tok(&lex, TokKind.FloatLit, tok_start, i - tok_start, tok_line, tok_col)
+            } else {
+                push_tok(&lex, TokKind.IntLit, tok_start, i - tok_start, tok_line, tok_col)
+            }
             next
         }
 
@@ -1110,6 +1230,8 @@ fn lex_source(src: const u8[], lex: &LexBuf) {
             k2 := TokKind.Error
             if c == ':' && c1 == '=' {
                 k2 = TokKind.ColonEq
+            } else if c == ':' && c1 == ':' {
+                k2 = TokKind.ColonColon
             } else if c == '.' && c1 == '.' {
                 k2 = TokKind.DotDot
             } else if c == '-' && c1 == '>' {
@@ -1193,7 +1315,7 @@ fn lex_source(src: const u8[], lex: &LexBuf) {
             _ => TokKind.Error
         }
         if k1 == TokKind.Error {
-            lex.err_count += 1i32
+            lex_record_err(&lex, tok_line, tok_col, 1001u16)
         }
         push_tok(&lex, k1, i, 1, tok_line, tok_col)
         i += 1
@@ -1335,12 +1457,20 @@ fn resolve_prim_base(src: const u8[], start: i64, length: i64) -> BaseType {
 
 fn parse_type_at(src: const u8[], lex: &LexBuf, syms: &SymTab, pos: &i32) -> TypeRef {
     ty := make_type(BaseType.I64)
+    if lex.toks[pos].kind == TokKind.Star {
+        ty.tflags |= TypeFlags.IsPtr
+        pos += 1i32
+    }
     if lex.toks[pos].kind == TokKind.KwConst {
         ty.tflags |= TypeFlags.IsConst
         pos += 1i32
     }
     if lex.toks[pos].kind == TokKind.Amp {
         ty.tflags |= TypeFlags.IsRef
+        pos += 1i32
+    }
+    if lex.toks[pos].kind == TokKind.Star {
+        ty.tflags |= TypeFlags.IsPtr
         pos += 1i32
     }
     if lex.toks[pos].kind == TokKind.KwConst {
@@ -1456,6 +1586,51 @@ fn hash_tok_range(src: const u8[], lex: &LexBuf, t_start: i32, t_end: i32) -> u6
     h
 }
 
+fn skip_balanced_parens(lex: &LexBuf, open_pos: i32) -> i32 {
+    if lex.toks[open_pos].kind != TokKind.LParen {
+        return open_pos
+    }
+    depth := 0i32
+    p := open_pos
+    for _step in 0..4096 {
+        k := lex.toks[p].kind
+        if k == TokKind.Eof {
+            stop
+        }
+        if k == TokKind.LParen {
+            depth += 1i32
+        } else if k == TokKind.RParen {
+            depth -= 1i32
+            if depth <= 0i32 {
+                return p
+            }
+        }
+        p += 1i32
+    }
+    p
+}
+
+fn is_contract_kw(src: const u8[], tok: Tok) -> bool {
+    if tok.kind != TokKind.Ident {
+        return false
+    }
+    s := i64(tok.start)
+    l := i64(tok.len)
+    (l == 8 && span_eq_lit(src, s, l, b"requires")) || (l == 7 && span_eq_lit(src, s, l, b"ensures")) || (l == 9 && (span_eq_lit(src, s, l, b"invariant") || span_eq_lit(src, s, l, b"decreases")))
+}
+
+fn skip_contract_clauses(src: const u8[], lex: &LexBuf, pos: &i32) {
+    for _cc in 0..32 {
+        if !is_contract_kw(src, lex.toks[pos]) {
+            stop
+        }
+        pos += 1i32
+        if lex.toks[pos].kind == TokKind.LParen {
+            pos = skip_balanced_parens(&lex, pos) + 1i32
+        }
+    }
+}
+
 fn skip_balanced_braces(lex: &LexBuf, open_pos: i32) -> i32 {
     if lex.toks[open_pos].kind != TokKind.LBrace {
         return open_pos
@@ -1524,6 +1699,9 @@ fn preregister_types(src: const u8[], lex: &LexBuf, syms: &SymTab) {
     syms.fn_count = 0i32
     syms.param_count = 0i32
     syms.err_count = 0i32
+    syms.first_err_line = 0u32
+    syms.first_err_col = 0u32
+    syms.first_err_code = 0u16
 
     p := 0i32
     for _pr in 0..MAX_TOKS {
@@ -1544,8 +1722,18 @@ fn preregister_types(src: const u8[], lex: &LexBuf, syms: &SymTab) {
             }
             next
         }
-        if lex.toks[p].kind == TokKind.KwPub {
+        if lex.toks[p].kind == TokKind.KwPub || lex.toks[p].kind == TokKind.KwPacked {
             p += 1i32
+            next
+        }
+        if lex.toks[p].kind == TokKind.KwExtern {
+            p += 1i32
+            if lex.toks[p].kind == TokKind.StrLit {
+                p += 1i32
+                if lex.toks[p].kind == TokKind.LBrace {
+                    p = skip_balanced_braces(&lex, p) + 1i32
+                }
+            }
             next
         }
         k := lex.toks[p].kind
@@ -1682,6 +1870,116 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
             is_pub = true
             p += 1i32
         }
+        if lex.toks[p].kind == TokKind.KwPacked {
+            p += 1i32
+        }
+        if lex.toks[p].kind == TokKind.KwExtern {
+            p += 1i32
+            if lex.toks[p].kind == TokKind.StrLit {
+                p += 1i32
+                if lex.toks[p].kind == TokKind.LBrace {
+                    blk_end := skip_balanced_braces(&lex, p)
+                    p += 1i32
+                    for _ef in 0..128 {
+                        if p >= blk_end || lex.toks[p].kind == TokKind.Eof {
+                            stop
+                        }
+                        if lex.toks[p].kind == TokKind.KwPub {
+                            p += 1i32
+                        }
+                        if lex.toks[p].kind == TokKind.KwFn {
+                            esig_start := p
+                            p += 1i32
+                            if lex.toks[p].kind == TokKind.Ident && i64(syms.fn_count) < MAX_FNS {
+                                ent := lex.toks[p]
+                                enh := fnv1a_span(src, i64(ent.start), i64(ent.len))
+                                p += 1i32
+                                ep_start := syms.param_count
+                                ep_cnt := 0i32
+                                if lex.toks[p].kind == TokKind.LParen {
+                                    p += 1i32
+                                    for _efp in 0..64 {
+                                        if lex.toks[p].kind == TokKind.Eof || lex.toks[p].kind == TokKind.RParen {
+                                            stop
+                                        }
+                                        if lex.toks[p].kind == TokKind.Comma {
+                                            p += 1i32
+                                            next
+                                        }
+                                        e_const := false
+                                        if lex.toks[p].kind == TokKind.KwConst {
+                                            e_const = true
+                                            p += 1i32
+                                        }
+                                        if lex.toks[p].kind == TokKind.Ident {
+                                            ept := lex.toks[p]
+                                            eph := fnv1a_span(src, i64(ept.start), i64(ept.len))
+                                            p += 1i32
+                                            if lex.toks[p].kind == TokKind.Colon {
+                                                p += 1i32
+                                            }
+                                            epty := parse_type_at(src, &lex, &syms, &p)
+                                            if e_const {
+                                                epty.tflags |= TypeFlags.IsConst
+                                            }
+                                            if i64(syms.param_count) < MAX_PARAMS {
+                                                syms.params[syms.param_count] = ParamDef {
+                                                    name_start: ept.start,
+                                                    name_len: u32(ept.len),
+                                                    name_hash: eph,
+                                                    ty: epty,
+                                                }
+                                                syms.param_count += 1i32
+                                                ep_cnt += 1i32
+                                            }
+                                        } else {
+                                            p += 1i32
+                                        }
+                                    }
+                                    if lex.toks[p].kind == TokKind.RParen {
+                                        p += 1i32
+                                    }
+                                }
+                                eret_ty := make_type(BaseType.Void)
+                                if lex.toks[p].kind == TokKind.Arrow {
+                                    p += 1i32
+                                    eret_ty = parse_type_at(src, &lex, &syms, &p)
+                                }
+                                if lex.toks[p].kind == TokKind.Semi {
+                                    p += 1i32
+                                }
+                                esh := hash_tok_range(src, &lex, esig_start, p)
+                                syms.fns[syms.fn_count] = FnDef {
+                                    name_start: ent.start,
+                                    name_len: u32(ent.len),
+                                    name_hash: enh,
+                                    sig_hash: esh,
+                                    body_hash: esh,
+                                    dep_hash: FNV_OFFSET,
+                                    sig_changed_at: 1u64,
+                                    verified_at: 1u64,
+                                    ret_ty: eret_ty,
+                                    param_start: ep_start,
+                                    param_count: ep_cnt,
+                                    body_tok_start: p,
+                                    body_tok_end: p,
+                                    emit_off: 0u32,
+                                    emit_len: 0u32,
+                                    durability: Durability.High,
+                                    is_pub: true,
+                                    is_extern: true,
+                                }
+                                syms.fn_count += 1i32
+                                next
+                            }
+                        }
+                        p += 1i32
+                    }
+                    p = blk_end + 1i32
+                    next
+                }
+            }
+        }
         k := lex.toks[p].kind
 
         if k == TokKind.KwConst {
@@ -1702,26 +2000,32 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     p += 1i32
                 }
                 v_start := p
-                // Advance to end of const expression (same line or before next top-level keyword)
-                start_line := lex.toks[v_start].line
-                for _ce in 0..256 {
-                    if lex.toks[p].kind == TokKind.Eof {
-                        stop
+                if lex.toks[v_start].kind == TokKind.LBracket {
+                    p = skip_balanced_brackets(&lex, v_start) + 1i32
+                } else {
+                    // Advance to end of const expression (same line or before next top-level keyword)
+                    start_line := lex.toks[v_start].line
+                    for _ce in 0..256 {
+                        if lex.toks[p].kind == TokKind.Eof {
+                            stop
+                        }
+                        lk := lex.toks[p].kind
+                        if lex.toks[p].line != start_line && (lk == TokKind.KwFn || lk == TokKind.KwPub || lk == TokKind.KwStruct || lk == TokKind.KwEnum || lk == TokKind.KwFlags || lk == TokKind.KwConst) {
+                            stop
+                        }
+                        if lex.toks[p].line != start_line && lk != TokKind.Eof {
+                            stop
+                        }
+                        p += 1i32
                     }
-                    lk := lex.toks[p].kind
-                    if lex.toks[p].line != start_line && (lk == TokKind.KwFn || lk == TokKind.KwPub || lk == TokKind.KwStruct || lk == TokKind.KwEnum || lk == TokKind.KwFlags || lk == TokKind.KwConst) {
-                        stop
-                    }
-                    if lex.toks[p].line != start_line && lk != TokKind.Eof {
-                        stop
-                    }
-                    p += 1i32
                 }
                 v_end := p
                 if !has_type && v_start < v_end {
                     vk := lex.toks[v_start].kind
                     if vk == TokKind.IntLit {
                         ty = make_type(int_tok_suffix_type(src, lex.toks[v_start]))
+                    } else if vk == TokKind.FloatLit {
+                        ty = make_type(float_tok_suffix_type(src, lex.toks[v_start]))
                     } else if vk == TokKind.CharLit {
                         ty = make_type(BaseType.U8)
                     } else if vk == TokKind.KwTrue || vk == TokKind.KwFalse {
@@ -1970,6 +2274,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     p += 1i32
                     ret_ty = parse_type_at(src, &lex, &syms, &p)
                 }
+                skip_contract_clauses(src, &lex, &p)
                 body_start := p
                 body_end := skip_balanced_braces(&lex, body_start)
                 sig_h := hash_tok_range(src, &lex, sig_start, body_start)
@@ -1996,6 +2301,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     emit_len: 0u32,
                     durability: dur,
                     is_pub: is_pub,
+                    is_extern: false,
                 }
                 syms.fn_count += 1i32
                 p = body_end + 1i32
@@ -2321,6 +2627,9 @@ fn parse_dispatch(
         if k == TokKind.IntLit {
             res = ast_alloc(&ast, NodeKind.IntLit, ast.pos)
             ast.pos += 1i32
+        } else if k == TokKind.FloatLit {
+            res = ast_alloc(&ast, NodeKind.FloatLit, ast.pos)
+            ast.pos += 1i32
         } else if k == TokKind.CharLit {
             res = ast_alloc(&ast, NodeKind.CharLit, ast.pos)
             ast.pos += 1i32
@@ -2461,6 +2770,12 @@ fn parse_dispatch(
                 ast.pos += 1i32
             }
         } else {
+            err_tk := lex.toks[ast.pos]
+            if ast.err_count == 0i32 {
+                ast.first_err_line = err_tk.line
+                ast.first_err_col = err_tk.col
+                ast.first_err_code = 2001u16
+            }
             res = ast_alloc(&ast, NodeKind.IntLit, ast.pos)
             if p_kind(&lex, &ast) != TokKind.Eof {
                 ast.pos += 1i32
@@ -2687,6 +3002,9 @@ fn parse_dispatch(
         wtok := ast.pos
         ast.pos += 1i32
         cond := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        pos_w := ast.pos
+        skip_contract_clauses(src, &lex, &pos_w)
+        ast.pos = pos_w
         body := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
         wn := ast_alloc(&ast, NodeKind.WhileStmt, wtok)
         ast.nodes[wn].a = cond
@@ -2712,6 +3030,9 @@ fn parse_dispatch(
             ast.pos += 1i32
         }
         hi := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Expr, 1i32, fuel - 1)
+        pos_f := ast.pos
+        skip_contract_clauses(src, &lex, &pos_f)
+        ast.pos = pos_f
         body := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, fuel - 1)
         fn_node := ast_alloc(&ast, NodeKind.ForStmt, vtok)
         ast.nodes[fn_node].a = lo
@@ -2949,8 +3270,11 @@ fn emit_c_type(src: const u8[], syms: &SymTab, out: &OutBuf, ty: TypeRef) {
         }
         return
     }
+    if ty.tflags.has(TypeFlags.IsPtr) && ty.tflags.has(TypeFlags.IsConst) {
+        out_bytes(&out, b"const ")
+    }
     emit_base_c_type(src, &syms, &out, ty)
-    if ty.tflags.has(TypeFlags.IsRef) {
+    if ty.tflags.has(TypeFlags.IsRef) || ty.tflags.has(TypeFlags.IsPtr) {
         out_bytes(&out, b" *")
     }
 }
@@ -3061,6 +3385,7 @@ fn infer_expr_type(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena,
     nd := ast.nodes[nid]
     switch nd.kind {
         NodeKind.IntLit => make_type(int_tok_suffix_type(src, lex.toks[nd.tok]))
+        NodeKind.FloatLit => make_type(float_tok_suffix_type(src, lex.toks[nd.tok]))
         NodeKind.CharLit => make_type(BaseType.U8)
         NodeKind.BoolLit => make_type(BaseType.Bool)
         NodeKind.StrLit => make_type(BaseType.CStr)
@@ -3399,6 +3724,9 @@ fn emit_expr_dispatch(
             out_bytes(&out, b")")
             out_u64(&out, val)
             out_bytes(&out, b"ULL)")
+        }
+        NodeKind.FloatLit => {
+            emit_float_lit(src, lex.toks[nd.tok], &out)
         }
         NodeKind.CharLit => {
             ch := decode_char_lit(src, lex.toks[nd.tok])
@@ -3838,10 +4166,27 @@ fn emit_expr_dispatch(
                     out_byte(&out, ')')
                     return
                 }
+                if span_eq_lit(src, cs, cl, b"as_ptr") && nd.b >= 0i32 {
+                    at := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.b, 48)
+                    if at.tflags.has(TypeFlags.IsSlice) {
+                        out_bytes(&out, b"((")
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                        out_bytes(&out, b").ptr)")
+                    } else {
+                        out_byte(&out, '(')
+                        emit_expr_dispatch(src, &lex, &syms, &ast, &scope, &out, nd.b, EmitExprMode.Expr, void_ty, fuel - 1)
+                        out_byte(&out, ')')
+                    }
+                    return
+                }
                 ch := fnv1a_span(src, cs, cl)
                 fi := find_fn(&syms, ch)
-                out_bytes(&out, b"zf_")
-                out_span(&out, src, cs, cl)
+                if fi >= 0i32 && syms.fns[fi].is_extern {
+                    out_span(&out, src, cs, cl)
+                } else {
+                    out_bytes(&out, b"zf_")
+                    out_span(&out, src, cs, cl)
+                }
                 out_byte(&out, '(')
                 arg := nd.b
                 ai := 0i32
@@ -4688,6 +5033,84 @@ fn emit_top_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, out: &OutBuf) {
                 }
                 next
             }
+            if cd.ty.tflags.has(TypeFlags.IsArray) && vt.kind == TokKind.LBracket {
+                out_bytes(&out, b"static ZC1_UNUSED const ")
+                emit_base_c_type(src, &syms, &out, cd.ty)
+                out_bytes(&out, b" Zc_")
+                out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+                out_byte(&out, '[')
+                out_u64(&out, u64(cd.ty.arr_len))
+                out_bytes(&out, b"] = { ")
+                tp := vs + 1i32
+                first_el := true
+                for _ca in 0..4096 {
+                    if tp >= cd.val_tok_end || lex.toks[tp].kind == TokKind.RBracket || lex.toks[tp].kind == TokKind.Eof {
+                        stop
+                    }
+                    if lex.toks[tp].kind == TokKind.Comma {
+                        tp += 1i32
+                        next
+                    }
+                    if !first_el {
+                        out_bytes(&out, b", ")
+                    }
+                    first_el = false
+                    ek := lex.toks[tp].kind
+                    if ek == TokKind.Minus && tp + 1i32 < cd.val_tok_end && lex.toks[tp + 1i32].kind == TokKind.IntLit {
+                        out_bytes(&out, b"((")
+                        emit_base_c_type(src, &syms, &out, cd.ty)
+                        out_bytes(&out, b")-")
+                        out_u64(&out, parse_int_tok_val(src, lex.toks[tp + 1i32]))
+                        out_bytes(&out, b"LL)")
+                        tp += 2i32
+                    } else if ek == TokKind.Minus && tp + 1i32 < cd.val_tok_end && lex.toks[tp + 1i32].kind == TokKind.FloatLit {
+                        out_byte(&out, '-')
+                        emit_float_lit(src, lex.toks[tp + 1i32], &out)
+                        tp += 2i32
+                    } else if ek == TokKind.IntLit {
+                        out_bytes(&out, b"((")
+                        emit_base_c_type(src, &syms, &out, cd.ty)
+                        out_bytes(&out, b")")
+                        out_u64(&out, parse_int_tok_val(src, lex.toks[tp]))
+                        out_bytes(&out, b"ULL)")
+                        tp += 1i32
+                    } else if ek == TokKind.FloatLit {
+                        emit_float_lit(src, lex.toks[tp], &out)
+                        tp += 1i32
+                    } else if ek == TokKind.CharLit {
+                        out_u64(&out, u64(decode_char_lit(src, lex.toks[tp])))
+                        out_byte(&out, 'u')
+                        tp += 1i32
+                    } else if ek == TokKind.KwTrue {
+                        out_bytes(&out, b"true")
+                        tp += 1i32
+                    } else if ek == TokKind.KwFalse {
+                        out_bytes(&out, b"false")
+                        tp += 1i32
+                    } else {
+                        out_byte(&out, '0')
+                        tp += 1i32
+                    }
+                }
+                out_bytes(&out, b" };\n")
+                next
+            }
+            if vt.kind == TokKind.FloatLit {
+                out_bytes(&out, b"#define Zc_")
+                out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+                out_byte(&out, ' ')
+                emit_float_lit(src, vt, &out)
+                out_byte(&out, '\n')
+                next
+            }
+            if vt.kind == TokKind.Minus && vs + 1i32 < cd.val_tok_end && lex.toks[vs + 1i32].kind == TokKind.FloatLit {
+                out_bytes(&out, b"#define Zc_")
+                out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
+                out_bytes(&out, b" (-")
+                emit_float_lit(src, lex.toks[vs + 1i32], &out)
+                out_bytes(&out, b")\n")
+                next
+            }
             out_bytes(&out, b"#define Zc_")
             out_span(&out, src, i64(cd.name_start), i64(cd.name_len))
             out_bytes(&out, b" ((")
@@ -4721,7 +5144,24 @@ fn emit_top_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, out: &OutBuf) {
     for i in 0..min(i64(syms.fn_count), MAX_FNS) {
         fd := syms.fns[i]
         is_main := span_eq_lit(src, i64(fd.name_start), i64(fd.name_len), b"main")
-        if is_main {
+        if fd.is_extern {
+            out_bytes(&out, b"extern ")
+            emit_c_type(src, &syms, &out, fd.ret_ty)
+            out_byte(&out, ' ')
+            out_span(&out, src, i64(fd.name_start), i64(fd.name_len))
+            out_byte(&out, '(')
+            if fd.param_count == 0i32 {
+                out_bytes(&out, b"void")
+            } else {
+                for pi in 0..min(i64(fd.param_count), 64) {
+                    if pi > 0 {
+                        out_bytes(&out, b", ")
+                    }
+                    emit_c_param(src, &syms, &out, syms.params[i64(fd.param_start) + pi])
+                }
+            }
+            out_bytes(&out, b");\n")
+        } else if is_main {
             out_bytes(&out, b"int main(int argc, char **argv);\n")
         } else {
             out_bytes(&out, b"static ZC1_UNUSED ")
@@ -5058,13 +5498,20 @@ fn compile_module(
     cache: &IncCache,
     use_cache: bool,
     need_dep_hashes: bool,
+    strict_syntax: bool,
 ) -> CompileStats {
     out.len = 0
     out.overflow = false
     ast.err_count = 0i32
+    ast.first_err_line = 0u32
+    ast.first_err_col = 0u32
+    ast.first_err_code = 0u16
 
     // Pass 1: Single-pass Lexer (comments are stripped, leaving tokens invariant)
     lex_source(src, &lex)
+    if strict_syntax {
+        check_strict_syntax(src, &lex)
+    }
 
     // Pass 2: Top-level declarations, signatures & Salsa durability/backdating cutoff
     scan_top_level(src, &lex, &syms)
@@ -5110,6 +5557,11 @@ fn compile_module(
     fns_cached := 0
     durability_skipped := 0
     for fi in 0..min(i64(syms.fn_count), MAX_FNS) {
+        if syms.fns[fi].is_extern {
+            syms.fns[fi].emit_off = 0u32
+            syms.fns[fi].emit_len = 0u32
+            next
+        }
         emit_start := out.len
         hit := -1i32
         if use_cache {
@@ -5140,6 +5592,23 @@ fn compile_module(
         syms.fns[fi].emit_len = u32(out.len - emit_start)
     }
 
+    err_line := 0u32
+    err_col := 0u32
+    err_code := 0u16
+    if lex.err_count > 0i32 {
+        err_line = lex.first_err_line
+        err_col = lex.first_err_col
+        err_code = lex.first_err_code
+    } else if syms.err_count > 0i32 {
+        err_line = syms.first_err_line
+        err_col = syms.first_err_col
+        err_code = syms.first_err_code
+    } else if ast.err_count > 0i32 {
+        err_line = ast.first_err_line
+        err_col = ast.first_err_col
+        err_code = ast.first_err_code
+    }
+
     CompileStats {
         tokens: lex.count,
         fns_total: i64(syms.fn_count),
@@ -5151,6 +5620,9 @@ fn compile_module(
         out_bytes: out.len,
         compile_us: 0,
         err_count: lex.err_count + syms.err_count + ast.err_count,
+        first_err_line: err_line,
+        first_err_col: err_col,
+        first_err_code: err_code,
     }
 }
 
@@ -5224,8 +5696,45 @@ fn print_stats_line(out: &OutBuf, st: CompileStats, avg_ns: i64) {
     _ := stdout_write(out.data[0..out.len])
 }
 
+fn print_error_diag(out: &OutBuf, in_path: const u8[], st: CompileStats) {
+    out.len = 0
+    out.overflow = false
+    out_bytes(&out, in_path)
+    out_byte(&out, ':')
+    out_u64(&out, u64(st.first_err_line))
+    out_byte(&out, ':')
+    out_u64(&out, u64(st.first_err_col))
+    out_bytes(&out, b": error[E")
+    if st.first_err_code > 0u16 {
+        out_u64(&out, u64(st.first_err_code))
+    } else {
+        out_bytes(&out, b"9000")
+    }
+    out_bytes(&out, b"]: ")
+    if st.first_err_code == 4002u16 {
+        out_bytes(&out, b"legacy syntax rejected under --strict-syntax\n")
+    } else if st.first_err_code == 1001u16 {
+        out_bytes(&out, b"unexpected token during lexing\n")
+    } else if st.first_err_code == 2001u16 {
+        out_bytes(&out, b"syntax error while parsing expression or statement\n")
+    } else {
+        out_bytes(&out, b"compilation failed or output buffer overflow\n")
+    }
+    _ := stdout_write(out.data[0..out.len])
+}
+
 fn is_builtin_std_import(mod_name: const u8[]) -> bool {
     bytes_eq(mod_name, b"std/io") || bytes_eq(mod_name, b"std/env") || bytes_eq(mod_name, b"std/mmap") || bytes_eq(mod_name, b"std/time")
+}
+
+fn parent_dir_len(path: const u8[]) -> i64 {
+    last_sep := 0
+    for i in 0..path.len {
+        if path[i] == '/' || path[i] == '\\' {
+            last_sep = i + 1
+        }
+    }
+    last_sep
 }
 
 fn expand_std_imports(
@@ -5233,9 +5742,10 @@ fn expand_std_imports(
     src_len: i64,
     scratch: u8[],
     stdlib_dir: const u8[],
+    in_dir: const u8[],
 ) -> i64 {
-    // Fast-path scan: check if any non-builtin `import "std/..."` exists.
-    // Zero copy overhead for files without pure-ZC stdlib imports!
+    // Fast-path scan: check if any non-builtin `import "..."` (stdlib OR local) exists.
+    // Zero copy overhead for files without expandable imports!
     has_pure_imp := false
     p := 0
     for _sc in 0..MAX_SRC {
@@ -5259,11 +5769,9 @@ fn expand_std_imports(
                 q_end += 1
             }
             mlen := q_end - q_start
-            if mlen > 4 && span_eq_lit(src_buf[0..src_len], q_start, 4, b"std/") {
-                if !is_builtin_std_import(src_buf[q_start..q_end]) {
-                    has_pure_imp = true
-                    stop
-                }
+            if mlen > 0 && !is_builtin_std_import(src_buf[q_start..q_end]) {
+                has_pure_imp = true
+                stop
             }
         }
         // Advance to next line
@@ -5282,7 +5790,7 @@ fn expand_std_imports(
         return src_len
     }
 
-    // Build expanded source into `scratch`: prepend imported pure-ZC stdlib modules, then append main source.
+    // Build expanded source into `scratch`: prepend imported stdlib & local modules, then append main source.
     out_len := 0
     loaded_hashes: u64[32] := [0u64; 32]
     loaded_cnt := 0
@@ -5309,7 +5817,7 @@ fn expand_std_imports(
                 q_end += 1
             }
             mlen := q_end - q_start
-            if mlen > 4 && span_eq_lit(src_buf[0..src_len], q_start, 4, b"std/") && !is_builtin_std_import(src_buf[q_start..q_end]) {
+            if mlen > 0 && !is_builtin_std_import(src_buf[q_start..q_end]) {
                 mh := fnv1a_span(src_buf[0..src_len], q_start, mlen)
                 already := false
                 for k in 0..loaded_cnt {
@@ -5321,17 +5829,26 @@ fn expand_std_imports(
                 if !already && loaded_cnt < 32 {
                     loaded_hashes[loaded_cnt] = mh
                     loaded_cnt += 1
-                    // Build "<stdlib_dir>/<mod>.zc"
+                    is_std := mlen > 4 && span_eq_lit(src_buf[0..src_len], q_start, 4, b"std/")
                     plen := 0
-                    for d in 0..stdlib_dir.len {
-                        if plen < 500 {
-                            path_buf[plen] = stdlib_dir[d]
+                    if is_std {
+                        for d in 0..stdlib_dir.len {
+                            if plen < 500 {
+                                path_buf[plen] = stdlib_dir[d]
+                                plen += 1
+                            }
+                        }
+                        if plen > 0 && path_buf[plen - 1] != '/' && path_buf[plen - 1] != '\\' {
+                            path_buf[plen] = '/'
                             plen += 1
                         }
-                    }
-                    if plen > 0 && path_buf[plen - 1] != '/' {
-                        path_buf[plen] = '/'
-                        plen += 1
+                    } else {
+                        for d in 0..in_dir.len {
+                            if plen < 500 {
+                                path_buf[plen] = in_dir[d]
+                                plen += 1
+                            }
+                        }
                     }
                     for m in 0..mlen {
                         if plen < 505 {
@@ -5339,10 +5856,13 @@ fn expand_std_imports(
                             plen += 1
                         }
                     }
-                    path_buf[plen] = '.'
-                    path_buf[plen + 1] = 'z'
-                    path_buf[plen + 2] = 'c'
-                    plen += 3
+                    has_ext := mlen >= 3 && src_buf[q_end - 3] == '.' && src_buf[q_end - 2] == 'z' && src_buf[q_end - 1] == 'c'
+                    if !has_ext {
+                        path_buf[plen] = '.'
+                        path_buf[plen + 1] = 'z'
+                        path_buf[plen + 2] = 'c'
+                        plen += 3
+                    }
                     rem := MAX_SRC - out_len - 2
                     if rem > 0 {
                         rd := read_file_to_buf(path_buf[0..plen], scratch[out_len..out_len + rem])
@@ -5389,6 +5909,7 @@ fn run_bench_loop(
     cache: &IncCache,
     use_cache: bool,
     bench_iters: i64,
+    strict_syntax: bool,
 ) -> CompileStats {
     st := CompileStats {
         tokens: 0,
@@ -5401,17 +5922,31 @@ fn run_bench_loop(
         out_bytes: 0,
         compile_us: 0,
         err_count: 0i32,
+        first_err_line: 0u32,
+        first_err_col: 0u32,
+        first_err_code: 0u16,
     }
     for _iter in 0..min(bench_iters, 100000) {
-        st = compile_module(src, &lex, &syms, &ast, &out, &cache, use_cache, true)
+        st = compile_module(src, &lex, &syms, &ast, &out, &cache, use_cache, true, strict_syntax)
     }
     st
 }
 
 fn main() -> i32 {
     argc := args_count()
+    arg_tmp: u8[512] := uninit
+    if argc >= 2i32 {
+        a1_len := switch arg_copy(1i32, arg_tmp[0..512]) {
+            Ok(n) => i64(n)
+            Err(_) => 0
+        }
+        if bytes_eq(arg_tmp[0..a1_len], b"--version") || bytes_eq(arg_tmp[0..a1_len], b"-V") {
+            _ := stdout_write(b"zc1 1.0.0 (self-hosted ZC native compiler, zero-malloc C11)\n")
+            return 0i32
+        }
+    }
     if argc < 3i32 {
-        _ := stdout_write(b"usage: zc1 <input.zc> <output.c> [--cache <file>] [--incremental <edited.zc>] [--bench-iters N] [--stdlib-dir <dir>]\n")
+        _ := stdout_write(b"usage: zc1 <input.zc> <output.c> [--check] [--strict-syntax] [--cache <file>] [--incremental <edited.zc>] [--bench-iters N] [--stdlib-dir <dir>]\n")
         return 2i32
     }
 
@@ -5420,7 +5955,6 @@ fn main() -> i32 {
     cache_path: u8[512] := uninit
     inc_path: u8[512] := uninit
     stdlib_path: u8[512] := uninit
-    arg_tmp: u8[512] := uninit
 
     in_len := switch arg_copy(1i32, in_path[0..512]) {
         Ok(n) => i64(n)
@@ -5432,6 +5966,18 @@ fn main() -> i32 {
     }
 
     cflags: CompileFlags := CompileFlags.None
+    if bytes_eq(in_path[0..in_len], b"--check") {
+        cflags |= CompileFlags.CheckOnly
+        for ci in 0..out_len {
+            in_path[ci] = out_path[ci]
+        }
+        in_len = out_len
+        out_len = 0
+    } else if bytes_eq(out_path[0..out_len], b"--check") {
+        cflags |= CompileFlags.CheckOnly
+        out_len = 0
+    }
+
     cache_plen := 0
     inc_plen := 0
     stdlib_plen := 0
@@ -5446,7 +5992,11 @@ fn main() -> i32 {
             Ok(n) => i64(n)
             Err(_) => return 5i32
         }
-        if bytes_eq(arg_tmp[0..alen], b"--cache") && ai + 1i32 < argc {
+        if bytes_eq(arg_tmp[0..alen], b"--check") {
+            cflags |= CompileFlags.CheckOnly
+        } else if bytes_eq(arg_tmp[0..alen], b"--strict-syntax") {
+            cflags |= CompileFlags.StrictSyntax
+        } else if bytes_eq(arg_tmp[0..alen], b"--cache") && ai + 1i32 < argc {
             ai += 1i32
             cache_plen = switch arg_copy(ai, cache_path[0..512]) {
                 Ok(n) => i64(n)
@@ -5498,13 +6048,14 @@ fn main() -> i32 {
         return 10i32
     }
 
+    in_dir_len := parent_dir_len(in_path[0..in_len])
     if cflags.has(CompileFlags.HasStdlibDir) {
-        src_len = expand_std_imports(src_buf[0..MAX_SRC], src_len, out[0].data[0..MAX_SRC], stdlib_path[0..stdlib_plen])
+        src_len = expand_std_imports(src_buf[0..MAX_SRC], src_len, out[0].data[0..MAX_SRC], stdlib_path[0..stdlib_plen], in_path[0..in_dir_len])
     } else {
-        src_len = expand_std_imports(src_buf[0..MAX_SRC], src_len, out[0].data[0..MAX_SRC], b"stdlib")
+        src_len = expand_std_imports(src_buf[0..MAX_SRC], src_len, out[0].data[0..MAX_SRC], b"stdlib", in_path[0..in_dir_len])
     }
     if src_len < 0 {
-        _ := stdout_write(b"zc1 error: stdlib import expansion overflow\n")
+        _ := stdout_write(b"zc1 error: import expansion overflow\n")
         return 10i32
     }
 
@@ -5512,6 +6063,7 @@ fn main() -> i32 {
         _ := cache_load_file(cache_path[0..cache_plen], &cache[0])
     }
 
+    strict_syn := cflags.has(CompileFlags.StrictSyntax)
     stats := CompileStats {
         tokens: 0,
         fns_total: 0,
@@ -5523,12 +6075,15 @@ fn main() -> i32 {
         out_bytes: 0,
         compile_us: 0,
         err_count: 0i32,
+        first_err_line: 0u32,
+        first_err_col: 0u32,
+        first_err_code: 0u16,
     }
     avg_ns := 0
 
     if cflags.has(CompileFlags.IncrementalMem) {
         // Step 1: Cold compile base input & commit cache
-        _ := compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], false, true)
+        _ := compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], false, true, strict_syn)
         cache_commit(&cache[0], &syms[0], &out[0])
 
         // Step 2: Load edited file into src_buf and run incremental compile (timed)
@@ -5538,14 +6093,14 @@ fn main() -> i32 {
             return 11i32
         }
         t0 := now_ns()
-        stats = run_bench_loop(src_buf[0..edit_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], true, bench_iters)
+        stats = run_bench_loop(src_buf[0..edit_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], true, bench_iters, strict_syn)
         t1 := now_ns()
         elapsed_ns := i64(t1 - t0)
         avg_ns = elapsed_ns / bench_iters
         stats.compile_us = avg_ns / 1000
     } else if cflags.has(CompileFlags.BenchMode) && !cflags.has(CompileFlags.HasCacheFile) {
         t0 := now_ns()
-        stats = run_bench_loop(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], false, bench_iters)
+        stats = run_bench_loop(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], false, bench_iters, strict_syn)
         t1 := now_ns()
         elapsed_ns := i64(t1 - t0)
         avg_ns = elapsed_ns / bench_iters
@@ -5553,7 +6108,7 @@ fn main() -> i32 {
     } else {
         use_c := cflags.has(CompileFlags.HasCacheFile)
         t0 := now_ns()
-        stats = compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], use_c, use_c)
+        stats = compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], use_c, use_c, strict_syn)
         t1 := now_ns()
         avg_ns = i64(t1 - t0)
         stats.compile_us = avg_ns / 1000
@@ -5564,13 +6119,15 @@ fn main() -> i32 {
     }
 
     if out[0].overflow || stats.err_count > 0i32 {
-        _ := stdout_write(b"zc1 error: compilation failed or buffer overflow\n")
+        print_error_diag(&out[0], in_path[0..in_len], stats)
         return 12i32
     }
 
-    if !write_buf_to_file(out_path[0..out_len], out[0].data[0..out[0].len]) {
-        _ := stdout_write(b"zc1 error: failed to write output C11 file\n")
-        return 13i32
+    if !cflags.has(CompileFlags.CheckOnly) && out_len > 0 {
+        if !write_buf_to_file(out_path[0..out_len], out[0].data[0..out[0].len]) {
+            _ := stdout_write(b"zc1 error: failed to write output C11 file\n")
+            return 13i32
+        }
     }
 
     print_stats_line(&out[0], stats, avg_ns)
