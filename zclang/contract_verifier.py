@@ -412,8 +412,6 @@ def _linearize_container_len(
             t_ty = tc.expr_types.get(id(target))
             if isinstance(t_ty, FixedArrayTy):
                 return _Aff.lit(t_ty.size)
-            if isinstance(t_ty, SliceTy):
-                return _Aff.var(key)
     return None
 
 
@@ -2254,6 +2252,12 @@ class _ContractVerifier:
         base_premises: List[_Ineq] = []
         for p in finfo.params:
             self._fn_var_types[p.name] = p.ty
+            if isinstance(p.ty, SliceTy):
+                len_var = _Aff.var(f"{p.name}.len")
+                init_env[f"{p.name}.len"] = len_var
+                base_premises.append(_Ineq.ge(len_var, _Aff.zero()))
+            elif isinstance(p.ty, FixedArrayTy):
+                init_env[f"{p.name}.len"] = _Aff.lit(p.ty.size)
             if is_int_type(p.ty):
                 init_env[p.name] = _Aff.var(p.name)
                 self._add_type_bounds(p.name, p.ty, base_premises)
@@ -2732,7 +2736,9 @@ class _ContractVerifier:
                         if alen is not None:
                             call_env[f"{p.name}.len"] = alen
                         else:
-                            call_env.pop(f"{p.name}.len", None)
+                            sym_len = self._fresh_sym(f"{p.name}_len")
+                            call_env[f"{p.name}.len"] = _Aff.var(sym_len)
+                            arg_havocs.add(sym_len)
                     for req in callee.requires:
                         ob_txt = f"{callee.name}: requires({format_expr_short(req)})"
                         req_elina: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}

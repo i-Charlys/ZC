@@ -12793,23 +12793,37 @@ class _C11Codegen:
                 ):
                     fld_ty = self.tc.type_of(target)
                     if not isinstance(fld_ty, FixedArrayTy):
+                        h_sl: Optional[_HoistedArrayInfo] = None
                         if isinstance(target.target.target, IdentExpr):
                             svb = self._lookup_var(target.target.target.name)
                             assert svb is not None
                             stmp = f"(*{svb.c_name})" if svb.is_pointer_param else svb.c_name
+                            cand_h = self._hoisted_arrays.get(target.target.target.name)
+                            if (
+                                cand_h is not None
+                                and cand_h.var_c_name == svb.c_name
+                                and cand_h.is_byte_ptr
+                                and cand_h.is_writable
+                            ):
+                                h_sl = cand_h
                         else:
                             s_val = self._emit_expr(target.target.target)
                             stmp = self._fresh_tmp("lvsl")
                             self._emit_line(f"{self._c_type(arr_ty)} {stmp} = {s_val};")
+                        data_c = h_sl.ptr_c if h_sl is not None else f"({stmp}).data"
+                        len_c = h_sl.len_c if h_sl is not None else f"({stmp}).len"
                         idx_val = self._emit_expr(target.target.index)
                         idx_ty = self.tc.type_of(target.target.index)
                         idx_c_ty = self._c_val_type(idx_ty if is_int_type(idx_ty) else I64_TY)
                         idx_tmp = self._fresh_tmp("lvidx")
                         self._emit_line(f"{idx_c_ty} {idx_tmp} = {idx_val};")
-                        elide = self._can_elide_bounds_check(target.target.target, target.target.index, width=1)
+                        elide = (
+                            (h_sl is not None and id(target.target) in h_sl.unchecked_node_ids)
+                            or self._can_elide_bounds_check(target.target.target, target.target.index, width=1)
+                        )
                         if not elide:
                             self._emit_line(
-                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), (uint64_t)({stmp}).len, \"slice index OOB\");"
+                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), (uint64_t){len_c}, \"slice index OOB\");"
                             )
                         elem_c = self._c_val_type(arr_ty.elem)
                         fld_c = self._c_val_type(fld_ty)
@@ -12817,11 +12831,11 @@ class _C11Codegen:
                         ftmp = self._fresh_tmp("lvfld")
                         self._emit_line(f"{fld_c} {ftmp};")
                         self._emit_line(
-                            f"memcpy(&{ftmp}, ({stmp}).data + (size_t)({idx_tmp}) * sizeof({elem_c}) + offsetof({elem_c}, {fm}), sizeof({fld_c}));"
+                            f"memcpy(&{ftmp}, {data_c} + (size_t)({idx_tmp}) * sizeof({elem_c}) + offsetof({elem_c}, {fm}), sizeof({fld_c}));"
                         )
 
                         def _commit_sl_fld(
-                            _s: str = stmp,
+                            _d: str = data_c,
                             _idx: str = idx_tmp,
                             _ec: str = elem_c,
                             _fc: str = fld_c,
@@ -12829,7 +12843,7 @@ class _C11Codegen:
                             _ft: str = ftmp,
                         ) -> None:
                             self._emit_line(
-                                f"memcpy(({_s}).data + (size_t)({_idx}) * sizeof({_ec}) + offsetof({_ec}, {_fm}), &{_ft}, sizeof({_fc}));"
+                                f"memcpy({_d} + (size_t)({_idx}) * sizeof({_ec}) + offsetof({_ec}, {_fm}), &{_ft}, sizeof({_fc}));"
                             )
 
                         return f"&{ftmp}", _commit_sl_fld
@@ -14180,23 +14194,36 @@ class _C11Codegen:
                 ):
                     fld_ty = self.tc.type_of(expr)
                     if not isinstance(fld_ty, FixedArrayTy):
+                        h_sl_r: Optional[_HoistedArrayInfo] = None
                         if isinstance(expr.target.target, IdentExpr):
                             svb = self._lookup_var(expr.target.target.name)
                             assert svb is not None
                             stmp = f"(*{svb.c_name})" if svb.is_pointer_param else svb.c_name
+                            cand_hr = self._hoisted_arrays.get(expr.target.target.name)
+                            if (
+                                cand_hr is not None
+                                and cand_hr.var_c_name == svb.c_name
+                                and cand_hr.is_byte_ptr
+                            ):
+                                h_sl_r = cand_hr
                         else:
                             s_val = self._emit_expr(expr.target.target)
                             stmp = self._fresh_tmp("sl")
                             self._emit_line(f"{self._c_type(arr_ty)} {stmp} = {s_val};")
+                        data_c = h_sl_r.ptr_c if h_sl_r is not None else f"({stmp}).data"
+                        len_c = h_sl_r.len_c if h_sl_r is not None else f"({stmp}).len"
                         idx_val = self._emit_expr(expr.target.index)
                         idx_ty = self.tc.type_of(expr.target.index)
                         idx_c_ty = self._c_val_type(idx_ty if is_int_type(idx_ty) else I64_TY)
                         idx_tmp = self._fresh_tmp("fidx")
                         self._emit_line(f"{idx_c_ty} {idx_tmp} = {idx_val};")
-                        elide = self._can_elide_bounds_check(expr.target.target, expr.target.index, width=1)
+                        elide = (
+                            (h_sl_r is not None and id(expr.target) in h_sl_r.unchecked_node_ids)
+                            or self._can_elide_bounds_check(expr.target.target, expr.target.index, width=1)
+                        )
                         if not elide:
                             self._emit_line(
-                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), (uint64_t)({stmp}).len, \"slice index OOB\");"
+                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), (uint64_t){len_c}, \"slice index OOB\");"
                             )
                         elem_c = self._c_val_type(arr_ty.elem)
                         fld_c = self._c_val_type(fld_ty)
@@ -14204,7 +14231,7 @@ class _C11Codegen:
                         ftmp = self._fresh_tmp("fld")
                         self._emit_line(f"{fld_c} {ftmp};")
                         self._emit_line(
-                            f"memcpy(&{ftmp}, ({stmp}).data + (size_t)({idx_tmp}) * sizeof({elem_c}) + offsetof({elem_c}, {fm}), sizeof({fld_c}));"
+                            f"memcpy(&{ftmp}, {data_c} + (size_t)({idx_tmp}) * sizeof({elem_c}) + offsetof({elem_c}, {fm}), sizeof({fld_c}));"
                         )
                         return ftmp
             if isinstance(recv_ty, StructTy) and self.tc.structs[recv_ty.name].layout == "packed":
