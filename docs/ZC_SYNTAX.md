@@ -4,10 +4,6 @@
 
 It is written for **C programmers** who want C's predictable memory layout, native C ABI, and bare-metal speed without C's silent UB and precedence traps.
 
-> **How to read this document:**
-> - Concepts are introduced strictly **in order** — no feature is used in an example before it has been defined.
-> - Every syntax choice includes a **`Why:`** rationale explaining the concrete engineering reason behind it.
-> - Whenever a syntax token or naming choice is a **convention / personal preference rather than a technical necessity**, it is explicitly marked in parentheses `(convention / stylistic — ...)`.
 
 ---
 
