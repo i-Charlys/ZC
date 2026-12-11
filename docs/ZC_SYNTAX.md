@@ -45,8 +45,6 @@ It is written for **C programmers** who want C's predictable memory layout, nati
 | `void` / `unit` | `void` | Empty return type |
 | `cstr` | `const char *` | NUL-terminated C string pointer (for C FFI / logs) |
 
-- **Why exact-width names (`i32`, `u8`, `f64`) instead of C's `int` / `long`:** C's `long` is 32 bits on Windows x64 and 64 bits on Linux x64, causing silent cross-OS ABI bugs. Exact widths are unambiguous everywhere. *(The short spellings `i32`/`u8`/`f64` instead of `int32_t` are a stylistic convention for brevity.)*
-- **Why arbitrary bit-width integers (`u1`..`u64`, `i1`..`i64`):** Network headers and hardware registers use odd bit fields (e.g. `u6`, `u12`). Crucially, the compiler knows the exact range of `u6` (`0..63`), so indexing a 64-element array with a `u6` eliminates the bounds check completely at compile time.
 
 ### 1.2 Integer & Float Literals
 
