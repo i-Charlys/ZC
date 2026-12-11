@@ -40,9 +40,15 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
   ```
 - **Block scoping:** Strict C-style `{ ... }` block scope (no JS `var` hoisting).
 - **Optional semicolons (`;`):** Newlines terminate statements naturally; `;` is optional (permitted for multi-statement lines or C habit).
-- **Optional digit separators (`_`):** `1000000` and `1_000_000`, `0xFF_00`, `0b1010_0101`, `0o755` (legacy leading-zero octal like `010` is forbidden to prevent silent decimal/octal bugs).
-- **Byte / character literals (`u8`):** Single-quoted 1-byte ASCII or escape literals (`'G'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\x41'`). Empty `''`, multi-char `'ab'`, and unescaped non-ASCII (`> 0x7F`) are compile errors (`E1001`); usable directly in expressions, `const`, arrays (`['G', 'P', 'U']`), and `switch` / range patterns (`'a'..='z' => ...`).
-- **Byte string literals (`const u8[]`):** `b"GPU"`, `b"_zcstream._udp.local\x00"` (supporting `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\xNN`) produce immutable zero-copy `const u8[]` slices with statically known `.len`, indexing (`b"GPU"[0] == 'G'`), sub-slicing (`b"hello"[1..4]`), and fixed-array initialization (`tag: u8[3] := b"GPU"`).
+- **Integer literals & digit separators (`_`):** Decimal (`1000000`, `1_000_000`), hex (`0xFF_00`), binary (`0b1010_0101`), and octal (`0o755`; C-style leading-zero octal like `010` is rejected with `E1003`).
+- **Byte / character literals (`u8`):**
+  - **Valid:** Single-quoted 1-byte ASCII or escape literals: `'G'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\x41'`.
+  - **Usable in:** Expressions, `const`, arrays (`['G', 'P', 'U']`), and `switch` / range patterns (`'a'..='z' => ...`).
+  - **Rejected (`E1001`):** Empty `''`, multi-char `'ab'`, and unescaped non-ASCII (`> 0x7F`).
+  - *Why `u8` (and not `const u8`):* Like `42` (`i64`), a scalar literal is a by-value rvalue (copied into a register); mutability belongs to the binding (`x := 'G'` vs `const X := 'G'`).
+- **String literals (`cstr`) vs Byte string literals (`const u8[]`):**
+  - **`"hello"` (`cstr`):** NUL-terminated C string pointer (`const char *`) for C FFI and diagnostics (no `.len`).
+  - **`b"GPU"` (`const u8[]`):** Immutable zero-copy byte slice (`{ ptr, len }`) pointing to `.rodata`, with **no implicit NUL** (binary-safe, supports `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\xNN`, e.g. `b"_zcstream._udp.local\x00"`). Supports static `.len`, indexing (`b"GPU"[0] == 'G'`), sub-slicing (`b"hello"[1..4]`), and fixed-array init (`tag: u8[3] := b"GPU"`). It is `const u8[]` (unlike scalar `'G': u8`) because it borrows read-only static memory.
 - **Compound assignments (single LHS evaluation):** `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`.
 
 ## 3. Functions, Zero-`mut` References (`&T`), Uniform Access & UFCS (Zero `::`, Zero `impl`, Zero `self`)
@@ -106,7 +112,7 @@ ZC is designed for C programmers who want C's mechanical clarity and bare-metal 
 
 ## 5. Operators, Precedence & Numeric Safety
 - **Word boolean operators:** `and`, `or`, `not`.
-- **Bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`):** Parentheses are **required** when mixing bitwise operators with comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) or arithmetic (`+`, `-`) — eliminating C's infamous `flags & MASK == ACTIVE` bug.
+- **Bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`):** Mixing bitwise operators with comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) without parentheses is a **hard compile error (`E1005`, enabled by default — no flag needed)**, eliminating C's infamous `flags & MASK == ACTIVE` bug (`(flags & MASK) == ACTIVE` required).
 - **Mathematical chained comparisons:** `0 <= x < n` evaluates `x` once and tests `(0 <= x) and (x < n)`.
 - **Safe signed/unsigned comparisons + explicit wraparound:**
   - Comparing signed and unsigned integers (`-1 < 1u32`) computes the exact mathematical result (`true`) with zero silent sign-to-unsigned wraparound bugs.
