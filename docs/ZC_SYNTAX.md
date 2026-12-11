@@ -116,7 +116,7 @@ if cond {
 buf: u8[4096] := uninit   // requires explicit type; emits bare `uint8_t buf[4096];`
 ```
 
-- **Why definite assignment (`E2015`):** Reading uninitialized stack memory is one of C's most common sources of nondeterministic UB. Requiring initialization on every control-flow path eliminates it at zero runtime cost.
+- **Why definite assignment (`E2015`) & unused-variable warning (`W2002`):** Reading uninitialized stack memory is one of C's most common sources of nondeterministic UB. Requiring initialization on every control-flow path eliminates it at zero runtime cost (`E2015`). Declaring a local variable that is never read emits a `W2002` warning (prefix with `_`, e.g. `_tmp`, to silence intentionally unused bindings).
 - **Why `uninit`:** For large DMA/I/O buffers that will immediately be overwritten by `read()` or hardware, forcing a `memset(..., 0, 4096)` wastes cycles. `uninit` makes skipping zero-init explicit and auditable. *(The keyword name `uninit` is a convention.)*
 
 ---

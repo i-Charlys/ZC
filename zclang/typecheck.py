@@ -412,6 +412,7 @@ class _VarBinding:
     span: SourceSpan
     var_id: int = 0
     decl_span: Optional[SourceSpan] = None
+    track_unused: bool = False
 
 
 @dataclass
@@ -914,6 +915,7 @@ class TypeChecker:
         self._strict_pub_modules: Set[str] = set()
         self._next_var_id: int = 1
         self._assigned: Set[int] = set()
+        self._used_vars: Set[int] = set()
         self._slice_alias_roots: Dict[int, str] = {}
         self._slice_alias_has_offset: Set[int] = set()
         self._missing_branch_spans: Dict[int, SourceSpan] = {}
@@ -2522,11 +2524,61 @@ class TypeChecker:
     # Scope Helpers
     # ------------------------------------------------------------------
 
+    def _emit_unused_var_warning(self, b: _VarBinding) -> None:
+        if (
+            not b.track_unused
+            or b.var_id in self._used_vars
+            or b.name.startswith("_")
+            or is_error_type(b.ty)
+        ):
+            return
+        msg = (
+            f"unused uninitialized variable `{b.name}`"
+            if b.var_id not in self._assigned
+            else f"unused variable `{b.name}`"
+        )
+        fixes: Tuple[DiagnosticFix, ...] = ()
+        if b.span.file and b.span.start_line >= 1 and b.span.start_col >= 1:
+            fixes = (
+                DiagnosticFix(
+                    title=f"prefix `{b.name}` with `_` to silence warning",
+                    edits=(
+                        TextEdit(
+                            file=b.span.file,
+                            start_line=b.span.start_line,
+                            start_col=b.span.start_col,
+                            end_line=b.span.start_line,
+                            end_col=b.span.start_col,
+                            new_text="_",
+                        ),
+                    ),
+                    confidence="likely",
+                ),
+            )
+        self.warnings.append(
+            Diagnostic(
+                code="W2002",
+                severity="warning",
+                message=msg,
+                span=b.span,
+                hint=f"if this is intentional, prefix with an underscore: `_{b.name}`",
+                kind="unused_var",
+                facts={
+                    "variable": b.name,
+                    "type": b.ty.pretty(),
+                    "initialized": b.var_id in self._assigned,
+                },
+                fixes=fixes,
+            )
+        )
+
     def _push_scope(self) -> None:
         self._scopes.append({})
 
     def _pop_scope(self) -> None:
-        self._scopes.pop()
+        scope = self._scopes.pop()
+        for b in scope.values():
+            self._emit_unused_var_warning(b)
 
     def _bind(
         self,
@@ -2538,6 +2590,7 @@ class TypeChecker:
         *,
         initialized: bool = True,
         decl_span: Optional[SourceSpan] = None,
+        track_unused: bool = False,
     ) -> _VarBinding:
         vid = self._next_var_id
         self._next_var_id += 1
@@ -2549,7 +2602,11 @@ class TypeChecker:
             span=span,
             var_id=vid,
             decl_span=decl_span or span,
+            track_unused=track_unused,
         )
+        prev = self._scopes[-1].get(name)
+        if prev is not None:
+            self._emit_unused_var_warning(prev)
         self._scopes[-1][name] = binding
         if initialized:
             self._assigned.add(vid)
@@ -2962,6 +3019,7 @@ class TypeChecker:
                     span=stmt.bind.span,
                     initialized=False,
                     decl_span=stmt.span,
+                    track_unused=True,
                 )
                 return
 
@@ -3485,6 +3543,7 @@ class TypeChecker:
                 span=bind.span,
                 initialized=True,
                 decl_span=span,
+                track_unused=True,
             )
             return
         if isinstance(bind, TupleBind):
@@ -3530,6 +3589,8 @@ class TypeChecker:
                 is_call=False,
                 message=f"undefined variable `{cur.name}` in assignment",
             )
+        assert binding is not None
+        self._used_vars.add(binding.var_id)
         assert binding is not None
         if is_error_type(binding.ty):
             return ERROR_TY
@@ -4657,6 +4718,7 @@ class TypeChecker:
         if isinstance(expr, IdentExpr):
             b = self._lookup(expr.name)
             if b is not None:
+                self._used_vars.add(b.var_id)
                 if b.var_id not in self._assigned:
                     self._report_uninit_var(b, expr.span)
                     return self._record_expr(expr, ERROR_TY)
@@ -6975,6 +7037,7 @@ class TypeChecker:
                     if pinfo.by_ref and isinstance(lv_arg, IdentExpr):
                         ab = self._lookup(lv_arg.name)
                         if ab is not None:
+                            self._used_vars.add(ab.var_id)
                             self._branch_guards.invalidate_var(ab.var_id)
                 self.call_targets[id(expr)] = CallTargetInfo(kind="fn", name=name)
                 return self._record_expr(expr, finfo.return_type)

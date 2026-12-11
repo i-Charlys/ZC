@@ -675,6 +675,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         fix="Move specific patterns before catch-all `_` patterns or remove the dead arm.",
     ),
     ErrorExplanation(
+        code="W2002",
+        title="Unused local variable",
+        category="Warnings",
+        cause="A local variable was declared (initialized or uninitialized) and never read before leaving scope.",
+        bad="fn f() -> i64 { val: i32; return 0 }",
+        good="fn f() -> i64 { _val: i32; return 0 }",
+        fix="Remove the unused variable or prefix its name with `_` (e.g. `_val`) if intentional.",
+    ),
+    ErrorExplanation(
         code="W4001",
         title="Dynamic array fell back to relocatable PackedCompact storage",
         category="Warnings",
