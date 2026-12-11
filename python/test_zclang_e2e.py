@@ -476,7 +476,7 @@ EXAMPLES: Tuple[ExampleSpec, ...] = (
             "ZcStruct_ZcrudpWireHdr",
             "zc_rt_u8x16_tbl",
             "zc_rt_u8x32_tbl",
-            "ZcAaraPoly",
+            "/* AARA [",
         ),
     ),
     ExampleSpec(
