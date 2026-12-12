@@ -26,7 +26,7 @@ def test_unified_strings_e2e() -> None:
     exe_suf = ".exe" if sys.platform == "win32" else ".bin"
     src = """
 extern "C" {
-    fn strlen(s: cstr) -> u64
+    fn strcmp(a: cstr, b: cstr) -> i32
 }
 
 fn first_byte(s: const u8[]) -> u8 {
@@ -34,8 +34,8 @@ fn first_byte(s: const u8[]) -> u8 {
     return s[0]
 }
 
-fn c_len(p: cstr) -> u64 {
-    return strlen(p)
+fn c_eq(p: cstr, q: cstr) -> bool {
+    return strcmp(p, q) == 0i32
 }
 
 fn main() -> i64 {
@@ -58,11 +58,11 @@ fn main() -> i64 {
 
     // 4. Explicit c"..." produces `cstr` for C FFI
     cs := c"hello"
-    if c_len(cs) != 5u64 => return 7
-    if strlen(c"world!") != 6u64 => return 8
+    if not c_eq(cs, c"hello") => return 7
+    if strcmp(c"world!", c"world!") != 0i32 => return 8
 
     // 5. Bidirectional literal coercion to cstr when NUL-free
-    if c_len("abc") != 3u64 => return 9
+    if not c_eq("abc", c"abc") => return 9
 
     // 6. comptime string equality
     ok_os := 0
@@ -106,12 +106,12 @@ def test_unified_strings_negatives() -> None:
         (
             "slice_var_to_cstr_rejected",
             "E2001",
-            'extern "C" { fn strlen(s: cstr) -> u64 }\nfn main() -> i64 { s := "hi"; _ := strlen(s); return 0 }\n',
+            'extern "C" { fn strcmp(a: cstr, b: cstr) -> i32 }\nfn main() -> i64 { s := "hi"; _ := strcmp(s, c"hi"); return 0 }\n',
         ),
         (
             "embedded_nul_lit_to_cstr_rejected",
             "E2001",
-            'extern "C" { fn strlen(s: cstr) -> u64 }\nfn main() -> i64 { _ := strlen("a\\0b"); return 0 }\n',
+            'extern "C" { fn strcmp(a: cstr, b: cstr) -> i32 }\nfn main() -> i64 { _ := strcmp("a\\0b", c"a"); return 0 }\n',
         ),
     ]
     with tempfile.TemporaryDirectory() as td:
