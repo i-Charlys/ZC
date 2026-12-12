@@ -1,6 +1,6 @@
 /*
  * test_packed_compact.c - Standalone strict C11 verification for
- *                         zcvid_packed_compact.h (zero-malloc incremental compaction).
+ *                         zc_packed_compact.h (zero-malloc incremental compaction).
  */
 
 #include <assert.h>
@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_packed_compact.h"
+#include "zc_packed_compact.h"
 
 static void test_inline_workspace_lifecycle(void) {
     static _Alignas(16) uint8_t arena[65536];

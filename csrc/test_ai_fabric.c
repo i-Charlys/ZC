@@ -1,6 +1,6 @@
 /*
  * test_ai_fabric.c — Exhaustive Correctness & Real ARM64 Benchmarks for
- *                    ZC's Flagship Fused AI Runtime Fabric (`zcvid_ai_fabric.h`).
+ *                    ZC's Flagship Fused AI Runtime Fabric (`zc_ai_fabric.h`).
  *
  * Strictly ISO C11: compiles cleanly with
  *   -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -Wvla -Wshadow -Wstrict-prototypes -UNDEBUG
@@ -20,7 +20,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "zcvid_ai_fabric.h"
+#include "zc_ai_fabric.h"
 
 /* ============================================================================
  * Portable High-Resolution Monotonic Timer & Deterministic PRNG
@@ -812,7 +812,7 @@ static void test_engine3_quorum11_dbsp_exhaustive(void) {
     }
     assert(total_pairs_verified == 14641u);
 
-    /* Verify flat ZcZSet delta integration (`zcvid_dbsp.h`) onto Quorum11! */
+    /* Verify flat ZcZSet delta integration (`zc_dbsp.h`) onto Quorum11! */
     ZcZSetEntry z_backing[32];
     ZcZSet zdelta;
     assert(zc_zset_init(&zdelta, z_backing, 32u) == ZC_DBSP_OK);

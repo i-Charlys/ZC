@@ -15,7 +15,7 @@ Covers:
      - unsigned wraparound -> `E5001` (AARA) / `E5205` (contracts),
      - false postcondition -> `E5205`,
      - entry-branch leak attempt -> `E5205`.
-  6. Lean 4.36.0 Pure Core `lean4/ZcvidDecoupledBoundsCert.lean` verification:
+  6. Lean 4.36.0 Pure Core `lean4/ZcDecoupledBoundsCert.lean` verification:
      `-DwarningAsError=true`, 0 imports, 0 `sorry`, 0 `native_decide`,
      `scripts/zc_ci_verify.py::_verify_one_lean_file`, and 100% `#print axioms` audit.
 """
@@ -665,15 +665,15 @@ fn entry_leak(n: i64, c: bool) -> i64
 
 def test_lean4_decoupled_bounds_cert_and_axioms() -> None:
     lean_bin = _find_lean_bin()
-    lean_file = REPO_ROOT / "lean4" / "ZcvidDecoupledBoundsCert.lean"
+    lean_file = REPO_ROOT / "lean4" / "ZcDecoupledBoundsCert.lean"
     lean_src = lean_file.read_text(encoding="utf-8")
 
     # Strip Lean comments and verify 0 imports, 0 `sorry`, 0 `native_decide`
     code_no_block = re.sub(r"/-.*?-/", "", lean_src, flags=re.DOTALL)
     code_only = re.sub(r"--[^\n]*", "", code_no_block)
     assert not re.search(r"^\s*import\b", code_only, flags=re.MULTILINE), "forbidden `import` in Pure Core file"
-    assert not re.search(r"\b(sorry|sorryAx)\b", code_only), "forbidden `sorry` in ZcvidDecoupledBoundsCert.lean"
-    assert "native_decide" not in code_only, "forbidden `native_decide` in ZcvidDecoupledBoundsCert.lean"
+    assert not re.search(r"\b(sorry|sorryAx)\b", code_only), "forbidden `sorry` in ZcDecoupledBoundsCert.lean"
+    assert "native_decide" not in code_only, "forbidden `native_decide` in ZcDecoupledBoundsCert.lean"
 
     # Compile directly with `-DwarningAsError=true`
     res = subprocess.run(

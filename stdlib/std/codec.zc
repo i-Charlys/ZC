@@ -1,9 +1,9 @@
 // std/codec.zc — ZC Generalized Sub-1-Bit & Algebraic Operator Codec Engine.
-// Canonical zero-mut wrapper over `csrc/zcvid_subbit_codec.h`.
+// Canonical zero-mut wrapper over `csrc/zc_subbit_codec.h`.
 // Supports BitNet 1.58-bit, FP4 E2M1, Sub-Bit 0.5-bit VQ, NanoQuant / LittleBit-2
 // factorized binary low-rank (f32 + XNOR/popcount), and Composable ZcLinearOp.
 
-cimport "zcvid_subbit_codec.h"
+cimport "zc_subbit_codec.h"
 
 pub const SUBBIT_OK: i32 := 0i32
 pub const SUBBIT_ERR_ARG: i32 := -1i32

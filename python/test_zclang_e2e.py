@@ -431,7 +431,7 @@ EXAMPLES: Tuple[ExampleSpec, ...] = (
         ),
     ),
     ExampleSpec(
-        filename="08_v45_ergonomics_udp_fbip.zc",
+        filename="08_udp_fbip_generics.zc",
         expected_stdout=(
             "v45_udp_val: 1515409719",
             "v45_par_val: 524",
@@ -448,7 +448,7 @@ EXAMPLES: Tuple[ExampleSpec, ...] = (
         ),
     ),
     ExampleSpec(
-        filename="09_zc_official_syntax.zc",
+        filename="09_syntax_tour.zc",
         expected_stdout=(),
         required_c_symbols=(
             "ZcStruct_AutoCompact",
@@ -466,7 +466,7 @@ EXAMPLES: Tuple[ExampleSpec, ...] = (
         ),
     ),
     ExampleSpec(
-        filename="10_zc_comptime_cimport_zcrudp.zc",
+        filename="10_comptime_cimport.zc",
         expected_stdout=(),
         required_c_symbols=(
             '#include "zcrudp_fec_ge.h"',
@@ -480,7 +480,7 @@ EXAMPLES: Tuple[ExampleSpec, ...] = (
         ),
     ),
     ExampleSpec(
-        filename="11_zc_beyond_c_breakthroughs.zc",
+        filename="11_soa_simd_magic_div.zc",
         expected_stdout=(),
         required_c_symbols=(
             "_Alignas(128) float x[4128u]",
@@ -4475,7 +4475,7 @@ fn main() -> i64 {
             raise AssertionError(f"[o3:cli] expected `usage: zclang ` from bin/zclang --help, got:\n{h_zcl.stdout}")
 
         # 2. `bin/zc run` & `--run` execution, stdout forwarding, exit code forwarding, temp cleanup
-        run_ex10 = _run_zc(["run", str(EXAMPLES_DIR / "10_zc_comptime_cimport_zcrudp.zc")])
+        run_ex10 = _run_zc(["run", str(EXAMPLES_DIR / "10_comptime_cimport.zc")])
         if run_ex10.returncode != 0 or run_ex10.stderr.strip():
             raise AssertionError(
                 f"[o3:zc-run] example 10 failed rc={run_ex10.returncode}\nstdout:\n{run_ex10.stdout}\nstderr:\n{run_ex10.stderr}"
@@ -4823,7 +4823,7 @@ fn main() -> i32 {
         # 6. Example 10 scalar SIMD + Big-Endian -Wpedantic -Werror parity check
         ex10_c = tmp / "ex10_be.c"
         ex10_be_bin = tmp / "ex10_be_bin"
-        proc_ex10_c = _run_zc([str(EXAMPLES_DIR / "10_zc_comptime_cimport_zcrudp.zc"), "--emit-c", str(ex10_c)])
+        proc_ex10_c = _run_zc([str(EXAMPLES_DIR / "10_comptime_cimport.zc"), "--emit-c", str(ex10_c)])
         if proc_ex10_c.returncode != 0 or proc_ex10_c.stderr.strip():
             raise AssertionError(f"[o3:ex10-emit] failed:\n{proc_ex10_c.stderr}")
         std_shim_c = REPO_ROOT / "csrc" / "zclang_std_shim.c"
@@ -7428,7 +7428,7 @@ def run_briques_8_to_11_tests() -> None:
         tmp = Path(td)
 
         # 1. Brique 9: --emit-proof-cert + independent python/verify_farkas_cert.py on Example 11
-        ex11 = EXAMPLES_DIR / "11_zc_beyond_c_breakthroughs.zc"
+        ex11 = EXAMPLES_DIR / "11_soa_simd_magic_div.zc"
         cert_json = tmp / "ex11_cert.json"
         ex11_c = tmp / "ex11.c"
         proc_cert = _run_zc(["--emit-proof-cert", str(cert_json), "--check-only", str(ex11)])

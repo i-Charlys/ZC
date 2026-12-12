@@ -5,7 +5,7 @@ Batched Vectorized UDP (sendmmsg/recvmmsg) & Structured Zero-Malloc I/O Ring.
 Constraints strictly enforced:
   - Python 3 standard library ONLY (ZERO numpy, ZERO floating-point literals or casts).
   - Exact arbitrary-precision `int` and `fractions.Fraction` arithmetic.
-  - Mirrors `lean4/ZcvidStructuredIoRing.lean` and `csrc/zcvid_syscall_batch.h`.
+  - Mirrors `lean4/ZcStructuredIoRing.lean` and `csrc/zc_syscall_batch.h`.
 """
 
 from __future__ import annotations
@@ -339,9 +339,9 @@ def strip_lean_comments(src: str) -> str:
 
 def suite_3_static_audits() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    header_path = repo_root / "csrc" / "zcvid_syscall_batch.h"
+    header_path = repo_root / "csrc" / "zc_syscall_batch.h"
     ctest_path = repo_root / "csrc" / "test_syscall_batch.c"
-    lean_path = repo_root / "lean4" / "ZcvidStructuredIoRing.lean"
+    lean_path = repo_root / "lean4" / "ZcStructuredIoRing.lean"
     self_path = Path(__file__).resolve()
 
     banned_allocators = {

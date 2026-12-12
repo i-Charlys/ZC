@@ -90,7 +90,7 @@ pub fn first_touch_numa(buf: u8[], max_threads: u32) -> i32 ! i32 {
     }
 }
 
-// Pure ZC 5-stage SWAR 2D Morton Z-order bijection (matches lean4/ZcvidNumaHierarchy.lean)
+// Pure ZC 5-stage SWAR 2D Morton Z-order bijection (matches lean4/ZcNumaHierarchy.lean)
 pub fn morton2d_part1by1(v: u32) -> u32 {
     n0 := v & 0x0000FFFFu32
     n1 := (n0 ^ (n0 << 8u32)) & 0x00FF00FFu32

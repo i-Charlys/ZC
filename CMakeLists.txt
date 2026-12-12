@@ -141,7 +141,7 @@ endforeach()
 
 if(NOT WIN32)
   foreach(t IN ITEMS
-      test_wall1_memory
+      test_memory_arenas
       test_bridge_shm)
     add_executable(${t} "csrc/${t}.c")
     target_link_libraries(${t} PRIVATE zc_runtime_headers Threads::Threads m)

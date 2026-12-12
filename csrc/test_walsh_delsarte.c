@@ -1,6 +1,6 @@
 /*
  * test_walsh_delsarte.c — Exhaustive Verification Suite for
- *                         `csrc/zcvid_walsh_delsarte.h`.
+ *                         `csrc/zc_walsh_delsarte.h`.
  *
  * Strict ISO C11:
  *   - ZERO malloc/calloc/realloc/free/<stdlib.h>
@@ -19,7 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "zcvid_walsh_delsarte.h"
+#include "zc_walsh_delsarte.h"
 
 /* Deterministic PRNG (xorshift64*) for reproducible tests. */
 static uint64_t next_u64(uint64_t *state) {

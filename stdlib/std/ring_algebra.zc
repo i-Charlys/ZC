@@ -1,10 +1,10 @@
 // std/ring_algebra.zc — Certified Linear Dual-Semiring Machine (CLDSM) Runtime.
-// Canonical zero-mut wrapper over `csrc/zcvid_cldms.h`.
+// Canonical zero-mut wrapper over `csrc/zc_cldms.h`.
 // Bridges Chamber-Conditioned Tropical-Ring DBSP, Adelic 3-Place Silicon Arithmetic
 // (2-adic Hensel/Montgomery, XOR-Involution Swizzle, Cyclic/Negacyclic NTT,
 // 0-Mul Walsh-Hadamard), Dual-RNS Homomorphic PolyMAC, and DBSP/IVC Bilinear Folding.
 
-cimport "zcvid_cldms.h"
+cimport "zc_cldms.h"
 
 pub const CLDMS_OK: i32 := 0i32
 pub const CLDMS_ERR_ARG: i32 := -1i32

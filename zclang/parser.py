@@ -1,4 +1,4 @@
-"""Recursive-descent and Pratt parser for ZcLang (`docs/ZC_SYNTAX.md`)."""
+"""Recursive-descent and Pratt parser for ZcLang (`docs/syntax.md`)."""
 
 from __future__ import annotations
 

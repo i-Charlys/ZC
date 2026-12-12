@@ -1,10 +1,10 @@
-"""Pass 3: O(I) Storage-Coloring Inference & FBIP Reuse Analysis (`docs/ZC_SYNTAX.md`).
+"""Pass 3: O(I) Storage-Coloring Inference & FBIP Reuse Analysis (`docs/syntax.md`).
 
 Directly mirrors:
-  - Brick 3 (`csrc/zcvid_inplace_mutation.h`): `ZcFbipSlab`, `ZC_IM_CELL_BYTES = 24`
-  - Brick 6 (`csrc/zcvid_bipolar_zipper_logaara.h`): `zc_bip_overlaps`, `zc_bip_2color_intervals`, `ZcRingBuf`
-  - `csrc/zcvid_packed_compact.h`: `ZcPackBuffer` (`PACKED_COMPACT` when chi(O(I)) > 2)
-  - `csrc/zcvid_vm_graph.h`: `ZcVmGraph` (`VM_LANE` for Tier-1 virtual memory growth)
+  - Brick 3 (`csrc/zc_inplace_mutation.h`): `ZcFbipSlab`, `ZC_IM_CELL_BYTES = 24`
+  - Brick 6 (`csrc/zc_bipolar_zipper_logaara.h`): `zc_bip_overlaps`, `zc_bip_2color_intervals`, `ZcRingBuf`
+  - `csrc/zc_packed_compact.h`: `ZcPackBuffer` (`PACKED_COMPACT` when chi(O(I)) > 2)
+  - `csrc/zc_vm_graph.h`: `ZcVmGraph` (`VM_LANE` for Tier-1 virtual memory growth)
 """
 
 from __future__ import annotations
@@ -534,7 +534,7 @@ def _validate_storage_hint(iv: IntervalInfo, tc: TypeCheckResult) -> None:
 
 
 def _intervals_overlap(b_a: int, d_a: int, b_b: int, d_b: int) -> bool:
-    """Exact match to `zc_bip_overlaps` in `csrc/zcvid_bipolar_zipper_logaara.h`."""
+    """Exact match to `zc_bip_overlaps` in `csrc/zc_bipolar_zipper_logaara.h`."""
     return (b_a < b_b < d_a < d_b) or (b_b < b_a < d_b < d_a)
 
 

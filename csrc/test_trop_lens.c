@@ -1,6 +1,6 @@
 /*
  * test_trop_lens.c — End-to-End Verification & Real Benchmarks for ZC Wave 6
- *                    Pillar 3 (`csrc/zcvid_trop_lens.h`)
+ *                    Pillar 3 (`csrc/zc_trop_lens.h`)
  *
  * Strict ISO C11 Guarantees:
  *   - ZERO malloc/calloc/realloc/free (verified via -Wl,--wrap=malloc,...)
@@ -15,7 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "zcvid_trop_lens.h"
+#include "zc_trop_lens.h"
 
 #include <assert.h>
 #include <stdio.h>

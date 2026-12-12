@@ -5,7 +5,7 @@ Verifies:
   1. `zc fmt --check compiler_zc/zc1.zc` (0 formatting drift) & `--strict-syntax`.
   2. Full 3-Stage Bit-Identical SHA-256 Bootstrap Fixed Point via `zc selfhost verify`:
      Stage-0 (`zclang`) -> `zc1` -> `zc2.c` -> `zc2` -> `zc3.c` with `SHA256(zc2.c) == SHA256(zc3.c)`.
-  3. Stage-2 `zc2` compiling `examples/12_neural_kkrieger_pure.zc` (3D Neural-SDF raymarcher +
+  3. Stage-2 `zc2` compiling `examples/12_neural_synth_64kb.zc` (3D Neural-SDF raymarcher +
      WAV synth with `const i8[24] := [...]` arrays) -> bit-identical `.ppm` & `.wav` vs Stage-0.
   4. Native v1.0 language features in `zc1`:
      - `f64` / `f32` float literals, `const` float & `const T[N] := [...]` arrays
@@ -64,7 +64,7 @@ def test_3_stage2_compiles_neural_kkrieger_bit_identical() -> None:
     cc = detect_c_compiler()
     zc1_bin = ensure_selfhost_zc1_binary()
     zc1_src = REPO_ROOT / "compiler_zc" / "zc1.zc"
-    kk_src = REPO_ROOT / "examples" / "12_neural_kkrieger_pure.zc"
+    kk_src = REPO_ROOT / "examples" / "12_neural_synth_64kb.zc"
     stdlib_dir = REPO_ROOT / "stdlib"
     exe_suffix = ".exe" if sys.platform == "win32" else ""
 
@@ -81,7 +81,7 @@ def test_3_stage2_compiles_neural_kkrieger_bit_identical() -> None:
         cc1 = _selfhost_cc_compile_c(cc, zc2_c, zc2_bin, opt="O3")
         assert cc1.returncode == 0, cc1.stderr
 
-        # Compile 12_neural_kkrieger_pure.zc with Stage-2 zc2
+        # Compile 12_neural_synth_64kb.zc with Stage-2 zc2
         kk_c2 = td_p / "kk_s2.c"
         kk_bin2 = td_p / f"kk_s2{exe_suffix}"
         rk = subprocess.run(
@@ -93,7 +93,7 @@ def test_3_stage2_compiles_neural_kkrieger_bit_identical() -> None:
         cc2 = _selfhost_cc_compile_c(cc, kk_c2, kk_bin2, opt="O3")
         assert cc2.returncode == 0, cc2.stderr
 
-        # Compile 12_neural_kkrieger_pure.zc with Stage-0 zclang
+        # Compile 12_neural_synth_64kb.zc with Stage-0 zclang
         kk_bin0 = td_p / f"kk_s0{exe_suffix}"
         rc0, _, _, _ = compile_source(
             kk_src.read_text(encoding="utf-8"),
@@ -111,7 +111,7 @@ def test_3_stage2_compiles_neural_kkrieger_bit_identical() -> None:
         subprocess.run([str(kk_bin2), str(ppm2), str(wav2)], check=True, capture_output=True)
         assert hashlib.sha256(ppm0.read_bytes()).hexdigest() == hashlib.sha256(ppm2.read_bytes()).hexdigest()
         assert hashlib.sha256(wav0.read_bytes()).hexdigest() == hashlib.sha256(wav2.read_bytes()).hexdigest()
-    print("[PASS] 3. Stage-2 zc2 compiled examples/12_neural_kkrieger_pure.zc bit-identical (.ppm + .wav)")
+    print("[PASS] 3. Stage-2 zc2 compiled examples/12_neural_synth_64kb.zc bit-identical (.ppm + .wav)")
 
 
 def test_4_v1_language_features_and_local_imports() -> None:

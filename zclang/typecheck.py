@@ -1,4 +1,4 @@
-"""Bidirectional type checker, Maranget exhaustiveness, and FFI/pointer safety (`docs/ZC_SYNTAX.md`)."""
+"""Bidirectional type checker, Maranget exhaustiveness, and FFI/pointer safety (`docs/syntax.md`)."""
 
 from __future__ import annotations
 

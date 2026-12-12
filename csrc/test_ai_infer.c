@@ -1,6 +1,6 @@
 /*
  * ZC AI Revolution #2 — Strict ISO C11 Test Suite & Real Hardware Benchmarks
- * Tests `csrc/zcvid_ai_infer.h`:
+ * Tests `csrc/zc_ai_infer.h`:
  *   - 0 malloc/calloc/realloc/free, 0 <stdlib.h>, 0 POSIX-only headers
  *   - Exhaustive u4 nibble bijection, quantization accuracy (MAE/cosine)
  *   - NEON/AVX2/Scalar u4 GEMV + deterministic multi-thread bit-exactness
@@ -20,7 +20,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "zcvid_ai_infer.h"
+#include "zc_ai_infer.h"
 
 /* ============================================================================
  * Deterministic PRNG & Portable ISO C11 Timer (0 <stdlib.h>, 0 POSIX)

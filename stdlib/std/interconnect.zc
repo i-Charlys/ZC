@@ -1,12 +1,12 @@
 // std/interconnect.zc — ZC Flagship Fused Cross-Subsystem AI Runtime Fabric.
-// Canonical zero-mut wrapper over `csrc/zcvid_ai_fabric.h`.
+// Canonical zero-mut wrapper over `csrc/zc_ai_fabric.h`.
 // Bridges:
 //   1. BitNet-1.58b x Chamber-Conditioned Tropical-Ring DBSP + Incremental PolyMAC
 //   2. Polymorphic Hybrid Sub-1-Bit MoE FFN + FP4 E2M1 Cold CoW KV-Page Compression
 //   3. Authenticated Incremental DBSP + Quorum11 Replicated State Cluster
 
-cimport "zcvid_quorum_spectral.h"
-cimport "zcvid_ai_fabric.h"
+cimport "zc_quorum_spectral.h"
+cimport "zc_ai_fabric.h"
 
 pub const FABRIC_OK: i32 := 0i32
 pub const FABRIC_ERR_ARG: i32 := -1i32

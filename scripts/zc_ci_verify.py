@@ -80,8 +80,8 @@ WRAP_MALLOC_TARGETS = [
 
 # Tests that require Linux-specific kernel APIs / POSIX fork / ELF tooling.
 LINUX_ONLY_TESTS = frozenset({
-    "test_wave2_runtime.py",
-    "test_wall1_memory.py",
+    "test_runtime_engines.py",
+    "test_memory_arenas.py",
     "test_bridge_runtime.py",
     "test_kkrieger_demo.py",
 })
@@ -428,9 +428,9 @@ def gate_lean_strict(jobs: int | None = None) -> bool:
 
     # Verify SHA-256 generator header parity for ALL THREE *Gen.lean modules
     gen_pairs = [
-        ("ZcvidZeroCopyValidatorGen.lean", "zcvid_zerocopy_validator_gen.h"),
-        ("ZcvidFarkasCertGen.lean", "zcvid_farkas_cert_gen.h"),
-        ("ZcvidMagicDivGen.lean", "zcvid_magic_div_gen.h"),
+        ("ZcZeroCopyValidatorGen.lean", "zc_zerocopy_validator_gen.h"),
+        ("ZcFarkasCertGen.lean", "zc_farkas_cert_gen.h"),
+        ("ZcMagicDivGen.lean", "zc_magic_div_gen.h"),
     ]
     for gen_lean_name, gen_hdr_name in gen_pairs:
         gen_file = LEAN_DIR / gen_lean_name

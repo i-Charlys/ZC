@@ -1,6 +1,6 @@
 /*
  * test_quorum_spectral.c — Exhaustive Correctness Suite & Real Benchmarks for
- *                          `csrc/zcvid_quorum_spectral.h`.
+ *                          `csrc/zc_quorum_spectral.h`.
  *
  * Strict ISO C11, ZERO malloc/free, ZERO <stdlib.h>, ZERO <math.h>, ZERO __int128.
  * Compiles cleanly with:
@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "zcvid_quorum_spectral.h"
+#include "zc_quorum_spectral.h"
 
 /* ============================================================================
  * Deterministic PRNG (SplitMix64) & Portable ISO C11 Timer

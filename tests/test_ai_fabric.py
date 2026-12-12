@@ -2,12 +2,12 @@
 """ZC Flagship Fused AI Runtime Fabric Verification Suite.
 
 Stdlib-only Python 3 verifier (6 suites):
-  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcvidInterconnectCert.lean`):
+  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcInterconnectCert.lean`):
      0 imports, 0 errors, 0 warnings, 0 `sorry`/`sorryAx`, 0 `native_decide`,
      all 8 cross-subsystem unification theorems strictly within
      `{propext, Classical.choice, Quot.sound}`, compiles in < 3s.
   2. Static zero-malloc / zero-`<stdlib.h>` / zero-`<math.h>` / zero-POSIX /
-     zero-`__int128` portability audit on `csrc/zcvid_ai_fabric.h`, plus
+     zero-`__int128` portability audit on `csrc/zc_ai_fabric.h`, plus
      zero-`mut` canonical syntax audit on `stdlib/std/interconnect.zc`.
   3. Empty-TU strict C11 header hygiene (`-std=c11 -O3 -Wall -Wextra -Werror
      -Wpedantic -Wvla -Wshadow -Wstrict-prototypes`), both SIMD and scalar.
@@ -108,7 +108,7 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 def suite_1_lean4_proofs() -> None:
     lean = find_lean()
-    path = LEAN_DIR / "ZcvidInterconnectCert.lean"
+    path = LEAN_DIR / "ZcInterconnectCert.lean"
     assert path.is_file(), f"Missing Lean module {path}"
     raw = path.read_text(encoding="utf-8")
     assert "import " not in raw, f"{path.name} must have 0 imports (pure Lean 4.36.0 Core)"
@@ -153,7 +153,7 @@ def suite_1_lean4_proofs() -> None:
 
 
 def suite_2_static_audit() -> None:
-    hdr = CSRC_DIR / "zcvid_ai_fabric.h"
+    hdr = CSRC_DIR / "zc_ai_fabric.h"
     assert hdr.is_file(), f"Missing {hdr}"
     raw_hdr = hdr.read_text(encoding="utf-8")
     code = strip_c_comments_and_strings(raw_hdr)
@@ -181,11 +181,11 @@ def suite_2_static_audit() -> None:
         )
 
     for sub_hdr in (
-        "zcvid_ai_infer.h",
-        "zcvid_subbit_codec.h",
-        "zcvid_cldms.h",
-        "zcvid_dbsp.h",
-        "zcvid_quorum_spectral.h",
+        "zc_ai_infer.h",
+        "zc_subbit_codec.h",
+        "zc_cldms.h",
+        "zc_dbsp.h",
+        "zc_quorum_spectral.h",
     ):
         assert re.search(rf'#\s*include\s*"{re.escape(sub_hdr)}"', raw_hdr), (
             f"{hdr.name} must include \"{sub_hdr}\""
@@ -229,7 +229,7 @@ def suite_3_empty_tu_hygiene() -> None:
         tu_c = Path(td) / "empty_tu.c"
         tu_o = Path(td) / "empty_tu.o"
         tu_c.write_text(
-            '#include "zcvid_ai_fabric.h"\n'
+            '#include "zc_ai_fabric.h"\n'
             "int zc_ai_fabric_empty_tu_anchor(void) { return 0; }\n",
             encoding="utf-8",
         )

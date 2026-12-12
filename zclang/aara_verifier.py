@@ -1,12 +1,12 @@
 """Pass 4: Static AARA Stack-Bound Verification ({1, n, H(n), B(n), C(n,k)} + Exact Rational LP/Farkas).
 
-Implements Milestone M3b (`docs/ZC_SYNTAX.md`):
+Implements Milestone M3b (`docs/syntax.md`):
   1. Exact rational Phase-I / Phase-II Simplex solver (`fractions.Fraction`, Bland's rule)
      synthesizing primal/dual optimality certificates, Farkas infeasibility witnesses,
      and recession rays with zero floating-point decisions.
   2. Cleared-denominator integer certificate verifiers (`check_primal_int`,
      `check_dual_opt_int`, `check_farkas_int`, `check_unbounded_ray_int`) matching
-     `csrc/zcvid_aara_stack.h` (`ZcAaraLp`, `ZcAaraPoly`) plus `int64_t` overflow checks (`E5003`).
+     `csrc/zc_aara_stack.h` (`ZcAaraLp`, `ZcAaraPoly`) plus `int64_t` overflow checks (`E5003`).
   3. Potential basis `{1, n, H(n), B(n), C(n,2), ..., C(n,d)}`, automatic `n` inference,
      trace monoid (`seq`, `scoped`, `branch`, `parallel`, `for`, `while`, structural recursion,
      divide-and-conquer `n -> n/2` with exact `{H, B}` identities), and `E5001`/`E5002`/`E5003`
@@ -105,7 +105,7 @@ from zclang.typesys import (
 )
 
 
-# Certified C11 limits from csrc/zcvid_aara_stack.h
+# Certified C11 limits from csrc/zc_aara_stack.h
 ZC_AARA_MAX_DEG = 8
 ZC_AARA_MAX_ROWS = 32
 ZC_AARA_MAX_COLS = 32

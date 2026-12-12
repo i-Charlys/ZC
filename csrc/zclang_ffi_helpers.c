@@ -4,7 +4,7 @@
 #include <string.h>
 
 #include "zcrudp_fec_ge.h"
-#include "zcvid_zerocopy_validator_gen.h"
+#include "zc_zerocopy_validator_gen.h"
 
 int64_t zc_ffi_sum_i64(const int64_t *arr, int64_t len) {
     if (arr == NULL || len <= 0) {
@@ -48,7 +48,7 @@ void zc_ffi_print_i64(const char *label, int64_t val) {
 }
 
 /* =========================================================================
- * Certified zcrudp_fec_ge.h & zcvid_zerocopy_validator_gen.h Opaque C-FFI
+ * Certified zcrudp_fec_ge.h & zc_zerocopy_validator_gen.h Opaque C-FFI
  * (Zero dynamic allocation: fixed static slot pool)
  * ========================================================================= */
 

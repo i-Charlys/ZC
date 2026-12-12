@@ -1,6 +1,6 @@
 /*
  * test_sim_dst.c — Comprehensive Verification & Stress Suite for:
- *   - csrc/zcvid_sim_dst.h (Wall 3 TigerBeetle-Grade Deterministic Simulation Engine)
+ *   - csrc/zc_sim_dst.h (Wall 3 TigerBeetle-Grade Deterministic Simulation Engine)
  *   - csrc/zcrudp_multipath_fec.h (Ported ZCRUDP Problem #3)
  *   - csrc/zcrudp_mixed_scheduler.h (Ported ZCRUDP Problem #4)
  *
@@ -10,7 +10,7 @@
 
 #include "zcrudp_mixed_scheduler.h"
 #include "zcrudp_multipath_fec.h"
-#include "zcvid_sim_dst.h"
+#include "zc_sim_dst.h"
 
 #include <assert.h>
 #include <stdbool.h>

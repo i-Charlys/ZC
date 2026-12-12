@@ -6,10 +6,10 @@ GPU 32-Bank SRAM Proofs.
 
 Strictly stdlib-only, ZERO floats (arbitrary-precision int & fractions.Fraction):
   1. Pure Lean 4.36.0 Core proof verification & axiom audit on
-     lean4/ZcvidAmdahlTieredRing.lean (0 warnings, 0 sorryAx, 0 native_decide,
+     lean4/ZcAmdahlTieredRing.lean (0 warnings, 0 sorryAx, 0 native_decide,
      axioms strictly within {propext, Classical.choice, Quot.sound}).
   2. Static zero-malloc / zero-stdlib / zero-float audit on:
-       - csrc/zcvid_nvme_ring.h
+       - csrc/zc_nvme_ring.h
        - csrc/test_nvme_ring.c
        - python/test_nvme_ring.py (strict Python AST zero-float audit)
   3. C11 compilation & execution under ALL THREE configurations:
@@ -30,8 +30,8 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LEAN_FILE = REPO_ROOT / "lean4" / "ZcvidAmdahlTieredRing.lean"
-HEADER_FILE = REPO_ROOT / "csrc" / "zcvid_nvme_ring.h"
+LEAN_FILE = REPO_ROOT / "lean4" / "ZcAmdahlTieredRing.lean"
+HEADER_FILE = REPO_ROOT / "csrc" / "zc_nvme_ring.h"
 TEST_C_FILE = REPO_ROOT / "csrc" / "test_nvme_ring.c"
 SELF_PY_FILE = Path(__file__).resolve()
 
@@ -81,7 +81,7 @@ def strip_c_comments(source: str) -> str:
 
 
 def step_1_verify_lean() -> None:
-    print("[1/4] Verifying Pure Lean 4.36.0 Core proofs (lean4/ZcvidAmdahlTieredRing.lean)...")
+    print("[1/4] Verifying Pure Lean 4.36.0 Core proofs (lean4/ZcAmdahlTieredRing.lean)...")
     lean_bin = find_lean_bin()
     assert LEAN_FILE.is_file(), f"Missing {LEAN_FILE}"
 

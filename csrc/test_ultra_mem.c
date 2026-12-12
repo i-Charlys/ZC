@@ -1,6 +1,6 @@
 /*
  * test_ultra_mem.c — Exhaustive Correctness Suite & Real Memory/Latency Benchmarks
- *                    for `csrc/zcvid_ultra_mem.h` (0.01% Ultra-Memory Engine).
+ *                    for `csrc/zc_ultra_mem.h` (0.01% Ultra-Memory Engine).
  *
  * Strict ISO C11, ZERO malloc/free, ZERO <stdlib.h>, ZERO <math.h>, ZERO __int128.
  * Compiles cleanly with:
@@ -18,7 +18,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "zcvid_ultra_mem.h"
+#include "zc_ultra_mem.h"
 
 /* ============================================================================
  * Deterministic SplitMix64 PRNG & Portable ISO C11 Timer

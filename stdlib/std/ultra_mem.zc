@@ -1,5 +1,5 @@
 // std/ultra_mem.zc — ZC 0.01% Ultra-Memory Engine.
-// Canonical zero-mut wrapper over `csrc/zcvid_ultra_mem.h`.
+// Canonical zero-mut wrapper over `csrc/zc_ultra_mem.h`.
 // Provides:
 //   1. Catalytic Memory (`ZcCatalyticBorrow` / `cat_borrow_dirty`, GF(256) DAG, prefix fold)
 //   2. Execute-Without-Decompressing Succinct LOUDS Trees (`ZcLoudsTree`, ~2.38 bits/node)
@@ -7,7 +7,7 @@
 //   4. Arbitrary 1..63-Bit BitBuffer, Fixed-Point `q8.4`/`q12.4`, 5-Byte `ZcPackedEntity5`,
 //      Bipolar Opposing Arena (`ZcBipolarArena`), and Zero-Stack O(1) Schorr-Waite Traversal.
 
-cimport "zcvid_ultra_mem.h"
+cimport "zc_ultra_mem.h"
 
 pub const LOUDS_NONE: i32 := -1i32
 pub const SW_NONE: i32 := -1i32

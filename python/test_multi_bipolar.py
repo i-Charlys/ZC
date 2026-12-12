@@ -3,7 +3,7 @@
 Exact Rational Verification Suite for Brique 10 — Multi-Bipolar Clique-Cover
 Memory Algebra (Breaking the K_3 Relocation Wall).
 
-Mirrors `lean4/ZcvidMultiBipolarAlgebra.lean` and `csrc/zcvid_multi_bipolar.h`:
+Mirrors `lean4/ZcMultiBipolarAlgebra.lean` and `csrc/zc_multi_bipolar.h`:
   Suite 1: Exhaustive 3-array 1D topological obstruction adversary (|d[0, M]| = 2)
            for M = 4..9 + trapped middle bound + k = 2 bipolar positive contrast.
   Suite 2: Deterministic DSATUR coloring & exact ceil(chi/2) bipolar lane pairing

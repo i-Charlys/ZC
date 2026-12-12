@@ -23,11 +23,11 @@
 #endif
 #endif
 
-#include "zcvid_syscall_batch.h"
-#include "zcvid_boot_arena.h"
-#include "zcvid_vmem.h"
-#include "zcvid_nvme_ring.h"
-#include "zcvid_dma_uma.h"
+#include "zc_syscall_batch.h"
+#include "zc_boot_arena.h"
+#include "zc_vmem.h"
+#include "zc_nvme_ring.h"
+#include "zc_dma_uma.h"
 #ifndef ZC_SHIM_HAVE_URING_HEADER
 #  if !defined(__STDC_NO_ATOMICS__) && !defined(ZC_SHIM_FORCE_NO_URING_HEADER)
 #    define ZC_SHIM_HAVE_URING_HEADER 1
@@ -43,10 +43,10 @@
 #  endif
 #endif
 #if ZC_SHIM_HAVE_URING_HEADER
-#include "zcvid_io_uring.h"
+#include "zc_io_uring.h"
 #endif
 #if ZC_SHIM_HAVE_DATAPLANE_HEADER
-#include "zcvid_dataplane.h"
+#include "zc_dataplane.h"
 #endif
 
 #include <inttypes.h>

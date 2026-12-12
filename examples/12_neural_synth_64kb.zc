@@ -1,0 +1,682 @@
+// examples/12_neural_synth_64kb.zc — 100% Pure-ZC Neural-.kkrieger (< 64 KiB RAM)
+//
+// Canonical zero-mut pure-ZC procedural 3D Neural-SDF raymarcher + PCM audio synth:
+//   - Compile-time verified `#[ram_budget(65536)]` (< 4 KiB actual static/stack RAM, 0 malloc!)
+//   - Tiny ternary ({-1, 0, +1}) 2-layer Neural-SDF (3 -> 8 -> 1, 32 weights = 32 B)
+//     evaluated with ZERO multiplications inside ternary weights (pure add/sub/skip)
+//   - 1-Lipschitz bounded neural displacement over analytic CSG (sphere + torus + box + floor)
+//   - Analytic sphere-tracing raymarcher (64x64 P6 RGB `.ppm` with normals, shadows & AO)
+//   - Procedural 16-bit 22050 Hz 0.5s demoscene chord synth (`.wav`, 0 stored samples)
+//
+// Usage:
+//   12_neural_kkrieger_pure [out.ppm out.wav]
+//   Defaults to /tmp/zc_kkrieger_pure.ppm and /tmp/zc_kkrieger_pure.wav.
+
+import "std/io"
+import "std/env"
+import "std/mmap"
+
+// =========================================================================
+// 1. Constants & Ternary Neural-SDF Weights ({-1, 0, +1}, 0-Mul Inference)
+// =========================================================================
+
+const FP_SHIFT: i64 := 16
+const FP_ONE: i64 := 65536
+const FP_HALF: i64 := 32768
+
+const IMG_W: i64 := 64
+const IMG_H: i64 := 64
+const PPM_HDR_LEN: i64 := 13
+const PPM_ROW_BYTES: i64 := 192
+const PPM_TOTAL_BYTES: i64 := 12301
+
+const WAV_SAMPLE_RATE: i64 := 22050
+const WAV_SAMPLES: i64 := 11025
+const WAV_DATA_BYTES: i64 := 22050
+const WAV_HDR_BYTES: i64 := 44
+const WAV_TOTAL_BYTES: i64 := 22094
+const WAV_CHUNK_SAMPLES: i64 := 256
+
+// Layer 1 ternary weights W1[8][3] in {-1, 0, +1} (24 bytes total)
+const TERNARY_W1: i8[24] := [
+    1i8, 1i8, 0i8,
+    -1i8, 1i8, 1i8,
+    0i8, -1i8, 1i8,
+    1i8, 0i8, -1i8,
+    1i8, -1i8, 1i8,
+    -1i8, 0i8, 1i8,
+    1i8, 1i8, -1i8,
+    0i8, 1i8, 1i8,
+]
+
+// Layer 1 Q16.16 biases (scaled by 256, 16 bytes)
+const TERNARY_B1: i16[8] := [
+    24i16, -32i16, 16i16, -20i16, 28i16, -12i16, 20i16, -24i16,
+]
+
+// Layer 2 ternary readout weights W2[8] in {-1, 0, +1} (8 bytes total)
+const TERNARY_W2: i8[8] := [
+    1i8, -1i8, 1i8, -1i8, 1i8, 0i8, -1i8, 1i8,
+]
+
+struct Vec3 {
+    x: i64
+    y: i64
+    z: i64
+}
+
+struct HitInfo {
+    dist: i64
+    mat_id: i32
+}
+
+// =========================================================================
+// 2. Pure-Integer Fixed-Point Math (Zero <math.h>, Deterministic Cross-OS)
+// =========================================================================
+
+fn fp_abs(v: i64) -> i64 {
+    if v < 0 {
+        return 0 - v
+    }
+    v
+}
+
+fn fp_min(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a
+    }
+    b
+}
+
+fn fp_max(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a
+    }
+    b
+}
+
+fn fp_clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+fn fp_mul(a: i64, b: i64) -> i64 {
+    (a * b) >> FP_SHIFT
+}
+
+fn fp_div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0
+    }
+    (a << FP_SHIFT) / b
+}
+
+// Exact integer square root of non-negative 64-bit integer (Newton-Raphson, AARA-bounded).
+fn isqrt64(n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    x := n
+    if x > 1073741824 {
+        x = 1073741824
+    }
+    // Initial bit-length estimate
+    hi := 1
+    for _b in 0..31 {
+        if hi * hi >= n {
+            stop
+        }
+        hi = hi << 1
+    }
+    x = hi
+    for _it in 0..16 {
+        if x <= 0 {
+            stop
+        }
+        nx := (x + n / x) >> 1
+        if nx >= x {
+            stop
+        }
+        x = nx
+    }
+    x
+}
+
+fn fp_len2(x: i64, y: i64) -> i64 {
+    // Shift down by 4 before squaring so (x^2 + y^2) never overflows i64 for |x|,|y| < 1000.
+    sx := x >> 4
+    sy := y >> 4
+    isqrt64(sx * sx + sy * sy) << 4
+}
+
+fn fp_len3(x: i64, y: i64, z: i64) -> i64 {
+    sx := x >> 4
+    sy := y >> 4
+    sz := z >> 4
+    isqrt64(sx * sx + sy * sy + sz * sz) << 4
+}
+
+fn vec3_norm(v: Vec3) -> Vec3 {
+    l := fp_len3(v.x, v.y, v.z)
+    if l <= 16 {
+        return Vec3 { x: 0, y: FP_ONE, z: 0 }
+    }
+    Vec3 {
+        x: fp_div(v.x, l),
+        y: fp_div(v.y, l),
+        z: fp_div(v.z, l),
+    }
+}
+
+fn vec3_dot(a: Vec3, b: Vec3) -> i64 {
+    fp_mul(a.x, b.x) + fp_mul(a.y, b.y) + fp_mul(a.z, b.z)
+}
+
+// 1-Lipschitz periodic triangle wave in Q16.16 (output in [-FP_ONE/2, +FP_ONE/2]).
+fn tri_wave_q16(v: i64) -> i64 {
+    // Period = 2 * FP_ONE; slope magnitude = 1 (strictly 1-Lipschitz).
+    m := v & (2 * FP_ONE - 1)
+    if m < FP_ONE {
+        return m - FP_HALF
+    }
+    FP_ONE + FP_HALF - m
+}
+
+// =========================================================================
+// 3. Ternary Neural-SDF (Zero-Multiplication Weights) + Analytic CSG Scene
+// =========================================================================
+
+// Ternary accumulate: strictly ZERO multiplication! Only add / subtract / skip.
+fn ternary_accum(acc: i64, w: i8, x: i64) -> i64 {
+    if w > 0i8 {
+        return acc + x
+    }
+    if w < 0i8 {
+        return acc - x
+    }
+    acc
+}
+
+// 1-Lipschitz bounded ternary 3->8->1 Neural-SDF surface displacement in Q16.16.
+// Output bounded in [-FP_ONE/16, +FP_ONE/16] with Lipschitz constant <= 1/4.
+fn neural_ternary_disp(p: Vec3) -> i64 {
+    // Periodic Fourier-like triangle folding at 3x spatial frequency
+    fx := tri_wave_q16(p.x * 3)
+    fy := tri_wave_q16(p.y * 3)
+    fz := tri_wave_q16(p.z * 3)
+
+    out_acc := 0
+    for h in 0..8 {
+        base := h * 3
+        s := i64(TERNARY_B1[h]) << 8
+        s = ternary_accum(s, TERNARY_W1[base], fx)
+        s = ternary_accum(s, TERNARY_W1[base + 1], fy)
+        s = ternary_accum(s, TERNARY_W1[base + 2], fz)
+        // 1-Lipschitz HardTanh activation clamped to [-FP_ONE/4, +FP_ONE/4]
+        act := fp_clamp(s >> 2, 0 - 16384, 16384)
+        out_acc = ternary_accum(out_acc, TERNARY_W2[h], act)
+    }
+    // Scale by 1/32 -> max displacement ~0.0625, preserving sphere-tracing safety!
+    out_acc >> 5
+}
+
+// Polynomial smooth-min (Q16.16) for organic CSG blending between sphere & torus.
+fn smin_q16(a: i64, b: i64, k: i64) -> i64 {
+    h := fp_max(k - fp_abs(a - b), 0)
+    fp_min(a, b) - fp_div(fp_mul(h, h), k * 4)
+}
+
+fn sd_box(p: Vec3, bx: i64, by: i64, bz: i64) -> i64 {
+    qx := fp_abs(p.x) - bx
+    qy := fp_abs(p.y) - by
+    qz := fp_abs(p.z) - bz
+    outside := fp_len3(fp_max(qx, 0), fp_max(qy, 0), fp_max(qz, 0))
+    inside := fp_min(fp_max(qx, fp_max(qy, qz)), 0)
+    outside + inside
+}
+
+fn scene_map(p: Vec3) -> HitInfo {
+    // 1. Sculpted neural sphere centered at (0, 0.05, 0), radius 0.68
+    sp_p := Vec3 { x: p.x, y: p.y - 3277, z: p.z }
+    d_sphere := fp_len3(sp_p.x, sp_p.y, sp_p.z) - 44564
+
+    // 2. Tilted torus halo around the monolith
+    // Rotate (y, z) by ~30 degrees: cos30 ~= 56756/65536, sin30 = 32768/65536
+    ty := fp_mul(sp_p.y, 56756) - fp_mul(sp_p.z, 32768)
+    tz := fp_mul(sp_p.y, 32768) + fp_mul(sp_p.z, 56756)
+    ring_r := fp_len2(sp_p.x, tz) - 62259
+    d_torus := fp_len2(ring_r, ty) - 10486
+
+    // Smooth CSG union + 0-mul ternary Neural-SDF displacement
+    d_artifact := smin_q16(d_sphere, d_torus, 13107) + neural_ternary_disp(sp_p)
+
+    // 3. Beveled plinth box below artifact
+    plinth_p := Vec3 { x: p.x, y: p.y + 58982, z: p.z }
+    d_plinth := sd_box(plinth_p, 52429, 9830, 52429) - 2621
+
+    // 4. Infinite checkerboard floor at y = -1.05
+    d_floor := p.y + 68813
+
+    best_d := d_artifact
+    best_m := 1i32
+    if d_plinth < best_d {
+        best_d = d_plinth
+        best_m = 2i32
+    }
+    if d_floor < best_d {
+        best_d = d_floor
+        best_m = 3i32
+    }
+    HitInfo { dist: best_d, mat_id: best_m }
+}
+
+fn scene_dist(p: Vec3) -> i64 {
+    scene_map(p).dist
+}
+
+fn calc_normal(p: Vec3) -> Vec3 {
+    eps := 512
+    dx := scene_dist(Vec3 { x: p.x + eps, y: p.y, z: p.z }) - scene_dist(Vec3 { x: p.x - eps, y: p.y, z: p.z })
+    dy := scene_dist(Vec3 { x: p.x, y: p.y + eps, z: p.z }) - scene_dist(Vec3 { x: p.x, y: p.y - eps, z: p.z })
+    dz := scene_dist(Vec3 { x: p.x, y: p.y, z: p.z + eps }) - scene_dist(Vec3 { x: p.x, y: p.y, z: p.z - eps })
+    vec3_norm(Vec3 { x: dx, y: dy, z: dz })
+}
+
+fn calc_soft_shadow(ro: Vec3, rd: Vec3) -> i64 {
+    t := 4096
+    res := FP_ONE
+    for _s in 0..16 {
+        p := Vec3 {
+            x: ro.x + fp_mul(rd.x, t),
+            y: ro.y + fp_mul(rd.y, t),
+            z: ro.z + fp_mul(rd.z, t),
+        }
+        h := scene_dist(p)
+        if h < 192 {
+            return 13107
+        }
+        cand := fp_div(h * 6, t)
+        if cand < res {
+            res = cand
+        }
+        t += fp_clamp(h, 2048, 24576)
+        if t > 262144 {
+            stop
+        }
+    }
+    fp_clamp(res, 13107, FP_ONE)
+}
+
+fn calc_ao(pos: Vec3, nor: Vec3) -> i64 {
+    occ := 0
+    for step in 1..=3 {
+        hr := step * 6554
+        sp := Vec3 {
+            x: pos.x + fp_mul(nor.x, hr),
+            y: pos.y + fp_mul(nor.y, hr),
+            z: pos.z + fp_mul(nor.z, hr),
+        }
+        dd := scene_dist(sp)
+        diff := hr - dd
+        if diff > 0 {
+            occ += diff >> step
+        }
+    }
+    fp_clamp(FP_ONE - occ * 2, 16384, FP_ONE)
+}
+
+fn to_u8_color(c_q16: i64) -> u8 {
+    // Convert Q16.16 [0..FP_ONE] to 0..255 with gentle gamma lift
+    cl := fp_clamp(c_q16, 0, FP_ONE)
+    lifted := (cl + isqrt64(cl << 16)) >> 1
+    v := (lifted * 255) >> FP_SHIFT
+    u8(fp_clamp(v, 0, 255))
+}
+
+// =========================================================================
+// 4. Procedural 16-Bit PCM Synth (Zero Stored Samples — Pure Q15 Math)
+// =========================================================================
+
+// Pure-integer parabolic sine approximation: phase in [0..65535] -> [-32767..32767].
+fn synth_sin_q15(phase: u32) -> i64 {
+    p := i64(phase & 0xFFFFu32)
+    neg := false
+    if p >= 32768 {
+        p -= 32768
+        neg = true
+    }
+    // Bhaskara-like parabola on [0..32768]: 4 * p * (32768 - p) / 32768
+    y := (p * (32768 - p)) >> 13
+    if neg {
+        return 0 - y
+    }
+    y
+}
+
+fn put_u16_le(dst: u8[], off: i64, v: u32) {
+    dst[off] = u8(v & 0xFFu32)
+    dst[off + 1] = u8((v >> 8u32) & 0xFFu32)
+}
+
+fn put_u32_le(dst: u8[], off: i64, v: u32) {
+    dst[off] = u8(v & 0xFFu32)
+    dst[off + 1] = u8((v >> 8u32) & 0xFFu32)
+    dst[off + 2] = u8((v >> 16u32) & 0xFFu32)
+    dst[off + 3] = u8((v >> 24u32) & 0xFFu32)
+}
+
+fn render_ppm_file(path: const u8[], hit_out: &i64) -> u64 ! i32 {
+    mf := switch mmap_open_rw(path, u64(PPM_TOTAL_BYTES)) {
+        Ok(h) => h
+        Err(e) => return Err(e)
+    }
+
+    // Write binary P6 header: "P6\n64 64\n255\n" (13 bytes)
+    _ := switch mmap_write(mf, 0u64, b"P6\n64 64\n255\n") {
+        Ok(n) => n
+        Err(e) => {
+            mmap_close(mf)
+            return Err(e)
+        }
+    }
+
+    // Camera & directional key light
+    cam := Vec3 { x: 0, y: 19661, z: 0 - 163840 }
+    light_dir := vec3_norm(Vec3 { x: 39322, y: 52429, z: 0 - 32768 })
+
+    row_rgb: u8[192] := uninit
+    checksum: u64 := 14695981039346656037u64
+    hits := 0
+
+    for py in 0..IMG_H {
+        // v in [+1, -1] (top to bottom)
+        v_ndc := ((IMG_H - 1 - 2 * py) * FP_ONE) / IMG_H
+        for px in 0..IMG_W {
+            u_ndc := ((2 * px - IMG_W + 1) * FP_ONE) / IMG_W
+            rd := vec3_norm(Vec3 {
+                x: u_ndc,
+                y: v_ndc - 6554,
+                z: 98304,
+            })
+
+            t := 0
+            mat := 0i32
+            for _m in 0..40 {
+                pos := Vec3 {
+                    x: cam.x + fp_mul(rd.x, t),
+                    y: cam.y + fp_mul(rd.y, t),
+                    z: cam.z + fp_mul(rd.z, t),
+                }
+                hi := scene_map(pos)
+                if hi.dist < 384 {
+                    mat = hi.mat_id
+                    stop
+                }
+                t += hi.dist
+                if t > 524288 {
+                    stop
+                }
+            }
+
+            cr := 0
+            cg := 0
+            cb := 0
+
+            if mat == 0i32 {
+                // Deep demoscene twilight sky gradient
+                sky_t := fp_clamp((v_ndc + FP_ONE) >> 1, 0, FP_ONE)
+                cr = 4915 + fp_mul(11469, FP_ONE - sky_t)
+                cg = 8192 + fp_mul(19661, sky_t)
+                cb = 19661 + fp_mul(36045, sky_t)
+            } else {
+                hits += 1
+                hit_p := Vec3 {
+                    x: cam.x + fp_mul(rd.x, t),
+                    y: cam.y + fp_mul(rd.y, t),
+                    z: cam.z + fp_mul(rd.z, t),
+                }
+                nor := calc_normal(hit_p)
+                ndotl := fp_max(vec3_dot(nor, light_dir), 0)
+                sh_ro := Vec3 {
+                    x: hit_p.x + (nor.x >> 6),
+                    y: hit_p.y + (nor.y >> 6),
+                    z: hit_p.z + (nor.z >> 6),
+                }
+                sh := calc_soft_shadow(sh_ro, light_dir)
+                ao := calc_ao(hit_p, nor)
+                diff := fp_mul(ndotl, sh)
+                amb := fp_mul(13107, ao)
+
+                // Rim highlight
+                rim_raw := FP_ONE - fp_max(0 - vec3_dot(nor, rd), 0)
+                rim := fp_mul(fp_mul(rim_raw, rim_raw), 19661)
+
+                base_r := 52429
+                base_g := 26214
+                base_b := 16384
+                if mat == 1i32 {
+                    // Neural-SDF monolith: copper/cyan iridescent shading by normal y
+                    base_r = 55706
+                    base_g = 32768 + (nor.y >> 2)
+                    base_b = 19661 + (fp_abs(nor.x) >> 1)
+                } else if mat == 2i32 {
+                    // Plinth stone
+                    base_r = 26214
+                    base_g = 29491
+                    base_b = 36045
+                } else {
+                    // Checkerboard floor
+                    cx := (hit_p.x >> 15) & 1
+                    cz := (hit_p.z >> 15) & 1
+                    if (cx ^ cz) == 0 {
+                        base_r = 45875
+                        base_g = 45875
+                        base_b = 49152
+                    } else {
+                        base_r = 13107
+                        base_g = 14746
+                        base_b = 18022
+                    }
+                }
+
+                lit := diff + amb
+                cr = fp_mul(base_r, lit) + (rim >> 1)
+                cg = fp_mul(base_g, lit) + rim
+                cb = fp_mul(base_b, lit) + rim
+            }
+
+            r_u8 := to_u8_color(cr)
+            g_u8 := to_u8_color(cg)
+            b_u8 := to_u8_color(cb)
+            off := px * 3
+            row_rgb[off] = r_u8
+            row_rgb[off + 1] = g_u8
+            row_rgb[off + 2] = b_u8
+            checksum = (checksum ^ u64(r_u8)) *% 1099511628211u64
+            checksum = (checksum ^ u64(g_u8)) *% 1099511628211u64
+            checksum = (checksum ^ u64(b_u8)) *% 1099511628211u64
+        }
+        row_off := u64(PPM_HDR_LEN + py * PPM_ROW_BYTES)
+        _ := switch mmap_write(mf, row_off, row_rgb[0..PPM_ROW_BYTES]) {
+            Ok(n) => n
+            Err(e) => {
+                mmap_close(mf)
+                return Err(e)
+            }
+        }
+    }
+
+    _ := mmap_sync(mf)
+    mmap_close(mf)
+    hit_out = hits
+    Ok(checksum)
+}
+
+fn render_wav_file(path: const u8[]) -> u64 ! i32 {
+    mf := switch mmap_open_rw(path, u64(WAV_TOTAL_BYTES)) {
+        Ok(h) => h
+        Err(e) => return Err(e)
+    }
+
+    // Build 44-byte RIFF/WAVE PCM 16-bit mono 22050 Hz header
+    hdr: u8[44] := [0u8; 44]
+    hdr[0] = 'R'
+    hdr[1] = 'I'
+    hdr[2] = 'F'
+    hdr[3] = 'F'
+    put_u32_le(hdr[0..44], 4, u32(36 + WAV_DATA_BYTES))
+    hdr[8] = 'W'
+    hdr[9] = 'A'
+    hdr[10] = 'V'
+    hdr[11] = 'E'
+    hdr[12] = 'f'
+    hdr[13] = 'm'
+    hdr[14] = 't'
+    hdr[15] = ' '
+    put_u32_le(hdr[0..44], 16, 16u32)
+    put_u16_le(hdr[0..44], 20, 1u32)
+    put_u16_le(hdr[0..44], 22, 1u32)
+    put_u32_le(hdr[0..44], 24, u32(WAV_SAMPLE_RATE))
+    put_u32_le(hdr[0..44], 28, u32(WAV_SAMPLE_RATE * 2))
+    put_u16_le(hdr[0..44], 32, 2u32)
+    put_u16_le(hdr[0..44], 34, 16u32)
+    hdr[36] = 'd'
+    hdr[37] = 'a'
+    hdr[38] = 't'
+    hdr[39] = 'a'
+    put_u32_le(hdr[0..44], 40, u32(WAV_DATA_BYTES))
+
+    _ := switch mmap_write(mf, 0u64, hdr[0..44]) {
+        Ok(n) => n
+        Err(e) => {
+            mmap_close(mf)
+            return Err(e)
+        }
+    }
+
+    // Stream 256-sample (512 B) chunks directly to file -> 512 B peak synth RAM!
+    chunk: u8[512] := uninit
+    phase_bass: u32 := 0u32
+    phase_arp: u32 := 0u32
+    phase_sub: u32 := 0u32
+    checksum: u64 := 14695981039346656037u64
+
+    // Phase increments per sample: freq * 65536 / 22050
+    // Bass A2 (110 Hz): 327; Sub (55 Hz): 163
+    // Arpeggio notes (A3 220, C#4 277, E4 330, A4 440): 654, 823, 981, 1308
+    s_idx := 0
+    for _blk in 0..64 {
+        if s_idx >= WAV_SAMPLES {
+            stop
+        }
+        cnt := WAV_CHUNK_SAMPLES
+        if s_idx + cnt > WAV_SAMPLES {
+            cnt = WAV_SAMPLES - s_idx
+        }
+        for k in 0..cnt {
+            g := s_idx + k
+            // 4-step demoscene arpeggio switching every 2756 samples (~125 ms)
+            step := (g / 2756) & 3
+            arp_inc: u32 := switch step {
+                0 => 654u32
+                1 => 823u32
+                2 => 981u32
+                _ => 1308u32
+            }
+            phase_bass = (phase_bass + 327u32) & 0xFFFFu32
+            phase_arp = (phase_arp + arp_inc) & 0xFFFFu32
+            phase_sub = (phase_sub + 163u32) & 0xFFFFu32
+
+            // Combine sine + sawtooth harmonic + sub-bass
+            s_bass := synth_sin_q15(phase_bass)
+            s_arp := synth_sin_q15(phase_arp)
+            saw_arp := i64(phase_arp) - 32768
+            s_sub := synth_sin_q15(phase_sub)
+            mix := (s_bass * 3 + s_arp * 3 + (saw_arp >> 2) + s_sub * 2) / 10
+
+            // Smooth attack/release envelope (512 samples)
+            env := 256
+            if g < 512 {
+                env = g >> 1
+            } else if g > WAV_SAMPLES - 512 {
+                env = (WAV_SAMPLES - g) >> 1
+            }
+            sample := fp_clamp((mix * env) >> 8, -32767, 32767)
+            s_u16 := u32(i32(sample) & 0xFFFFi32)
+            put_u16_le(chunk[0..512], k * 2, s_u16)
+            checksum = (checksum ^ u64(s_u16)) *% 1099511628211u64
+        }
+        n_bytes := cnt * 2
+        off := u64(WAV_HDR_BYTES + s_idx * 2)
+        _ := switch mmap_write(mf, off, chunk[0..n_bytes]) {
+            Ok(n) => n
+            Err(e) => {
+                mmap_close(mf)
+                return Err(e)
+            }
+        }
+        s_idx += cnt
+    }
+
+    _ := mmap_sync(mf)
+    mmap_close(mf)
+    Ok(checksum)
+}
+
+#[ram_budget(65536)]
+fn main() -> i32 {
+    ppm_path_buf: u8[256] := uninit
+    wav_path_buf: u8[256] := uninit
+    ppm_len := 0
+    wav_len := 0
+
+    if args_count() >= 3i32 {
+        ppm_len = switch arg_copy(1i32, ppm_path_buf[0..256]) {
+            Ok(n) => i64(n)
+            Err(_) => return 1i32
+        }
+        wav_len = switch arg_copy(2i32, wav_path_buf[0..256]) {
+            Ok(n) => i64(n)
+            Err(_) => return 2i32
+        }
+    } else {
+        def_ppm := b"/tmp/zc_kkrieger_pure.ppm"
+        def_wav := b"/tmp/zc_kkrieger_pure.wav"
+        for i in 0..def_ppm.len {
+            ppm_path_buf[i] = def_ppm[i]
+        }
+        ppm_len = def_ppm.len
+        for i in 0..def_wav.len {
+            wav_path_buf[i] = def_wav[i]
+        }
+        wav_len = def_wav.len
+    }
+
+    hits := 0
+    pix_hash := switch render_ppm_file(ppm_path_buf[0..ppm_len], &hits) {
+        Ok(h) => h
+        Err(_) => return 10i32
+    }
+
+    wav_hash := switch render_wav_file(wav_path_buf[0..wav_len]) {
+        Ok(h) => h
+        Err(_) => return 11i32
+    }
+
+    // Exact static+stack working buffers: 48 B ternary weights + 192 B row + 44 B wav hdr + 512 B pcm chunk + 512 B paths = 1308 B!
+    print_i64("kkrieger_ram_budget_bytes", 65536)
+    print_i64("kkrieger_static_buf_bytes", 1308)
+    print_i64("kkrieger_ppm_bytes", PPM_TOTAL_BYTES)
+    print_i64("kkrieger_wav_bytes", WAV_TOTAL_BYTES)
+    print_i64("kkrieger_hit_pixels", hits)
+    print_i64("kkrieger_pixel_checksum", i64(pix_hash & 0x7FFF_FFFF_FFFF_FFFFu64))
+    print_i64("kkrieger_audio_checksum", i64(wav_hash & 0x7FFF_FFFF_FFFF_FFFFu64))
+
+    cold if hits < 200 => return 20i32
+    0i32
+}

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Comprehensive verification suite for ZC Milestone 2 Hardened Cross-Process
-Shared Memory Bridge Runtime (`csrc/zcvid_bridge_shm.h`), Lean 4.36.0 Anti-TOCTOU
-Formal Proofs (`lean4/ZcvidBridgeAntiToctou.lean`), and Canonical `stdlib/std/bridge.zc`.
+Shared Memory Bridge Runtime (`csrc/zc_bridge_shm.h`), Lean 4.36.0 Anti-TOCTOU
+Formal Proofs (`lean4/ZcBridgeAntiToctou.lean`), and Canonical `stdlib/std/bridge.zc`.
 
 Stdlib-only Python 3 (zero float decisions). Covers:
   1. Lean 4.36.0 pure Core verification (0 warnings, 0 sorry, standard axioms only) on
-     `lean4/ZcvidBridgeAntiToctou.lean` (all 11 theorems covering the 5 required proofs).
+     `lean4/ZcBridgeAntiToctou.lean` (all 11 theorems covering the 5 required proofs).
   2. Static zero-malloc / zero-<stdlib.h> / zero-float / zero-/dev/shm / portability audit
-     on `csrc/zcvid_bridge_shm.h`, `csrc/test_bridge_shm.c`, and zero-mut audit on
+     on `csrc/zc_bridge_shm.h`, `csrc/test_bridge_shm.c`, and zero-mut audit on
      `stdlib/std/bridge.zc`.
   3. Strict ISO C11 `-O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG`, UBSan+ASan
      `-fsanitize=undefined,address -fno-sanitize-recover=all -Wpedantic`, plus
@@ -89,22 +89,22 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 
 # ============================================================================
-# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcvidBridgeAntiToctou.lean`)
+# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcBridgeAntiToctou.lean`)
 # ============================================================================
 
 def suite_1_lean4_anti_toctou() -> dict[str, set[str]]:
     lean = find_lean4()
-    fpath = LEAN_DIR / "ZcvidBridgeAntiToctou.lean"
+    fpath = LEAN_DIR / "ZcBridgeAntiToctou.lean"
     assert fpath.is_file(), f"Missing Lean module: {fpath}"
 
     raw_src = fpath.read_text(encoding="utf-8")
     code_src = strip_lean_comments(raw_src)
     assert not re.search(r"^\s*import\s+", code_src, re.MULTILINE), (
-        "ZcvidBridgeAntiToctou.lean must be standalone pure Lean 4 Core (no imports)"
+        "ZcBridgeAntiToctou.lean must be standalone pure Lean 4 Core (no imports)"
     )
-    assert not re.search(r"\bsorry\b", code_src), "ZcvidBridgeAntiToctou.lean contains 'sorry'"
+    assert not re.search(r"\bsorry\b", code_src), "ZcBridgeAntiToctou.lean contains 'sorry'"
 
-    out = run_checked([lean, str(fpath)], "lean4:ZcvidBridgeAntiToctou.lean", require_empty_stderr=True)
+    out = run_checked([lean, str(fpath)], "lean4:ZcBridgeAntiToctou.lean", require_empty_stderr=True)
     assert "warning:" not in out.lower(), f"Lean emitted warnings:\n{out}"
     assert "sorryAx" not in out, f"Lean depends on sorryAx:\n{out}"
 
@@ -154,7 +154,7 @@ def suite_1_lean4_anti_toctou() -> dict[str, set[str]]:
 
     all_used = sorted({ax for s in thm_axioms.values() for ax in s})
     print(
-        f"[PASS] Suite 1 (Lean 4.36.0 ZcvidBridgeAntiToctou.lean): {len(thm_axioms)} audited "
+        f"[PASS] Suite 1 (Lean 4.36.0 ZcBridgeAntiToctou.lean): {len(thm_axioms)} audited "
         f"theorems, 0 warnings, 0 sorry, axioms={all_used}"
     )
     return thm_axioms
@@ -176,7 +176,7 @@ def suite_2_static_audits() -> None:
         r"<\s*math\.h\s*>",
     )
 
-    for fname in ("zcvid_crypto.h", "zcvid_bridge_shm.h", "test_bridge_shm.c"):
+    for fname in ("zc_crypto.h", "zc_bridge_shm.h", "test_bridge_shm.c"):
         fpath = CSRC_DIR / fname
         assert fpath.is_file(), f"Missing C file: {fpath}"
         raw = fpath.read_text(encoding="utf-8")
@@ -190,8 +190,8 @@ def suite_2_static_audits() -> None:
                 f"{fname} contains banned token `{tok}`"
             )
 
-    # Portability audit on csrc/zcvid_bridge_shm.h
-    hdr_raw = (CSRC_DIR / "zcvid_bridge_shm.h").read_text(encoding="utf-8")
+    # Portability audit on csrc/zc_bridge_shm.h
+    hdr_raw = (CSRC_DIR / "zc_bridge_shm.h").read_text(encoding="utf-8")
     assert "sysconf(_SC_PAGESIZE)" in hdr_raw, "Must query dynamic OS page size via sysconf(_SC_PAGESIZE)"
     assert "GetSystemInfo" in hdr_raw, "Must query dynamic Win32 page size via GetSystemInfo"
     assert "ZC_BRIDGE_UNUSED" in hdr_raw, "Must define portable ZC_BRIDGE_UNUSED macro"
@@ -270,7 +270,7 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
 
         # 3a. Empty-TU header hygiene check (default & -DZC_BRIDGE_IMPLEMENTATION)
         empty_tu = tmp / "empty_tu.c"
-        empty_tu.write_text('#include "zcvid_bridge_shm.h"\n', encoding="utf-8")
+        empty_tu.write_text('#include "zc_bridge_shm.h"\n', encoding="utf-8")
         for extra_defs, tag in (([], "empty-tu-default"), (["-DZC_BRIDGE_IMPLEMENTATION"], "empty-tu-impl")):
             run_checked(
                 [
@@ -334,11 +334,11 @@ def suite_3_c11_matrix_and_benchmark() -> list[str]:
         caller_c = tmp / "bridge_ffi_caller.c"
         impl_c.write_text(
             '#define ZC_BRIDGE_IMPLEMENTATION\n'
-            '#include "zcvid_bridge_shm.h"\n',
+            '#include "zc_bridge_shm.h"\n',
             encoding="utf-8",
         )
         caller_c.write_text(
-            '#include "zcvid_bridge_shm.h"\n'
+            '#include "zc_bridge_shm.h"\n'
             '#include <assert.h>\n'
             '#include <string.h>\n'
             'int main(void) {\n'

@@ -16,14 +16,14 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_certified_flat_comp.h"
-#include "zcvid_region_dps.h"
-#include "zcvid_aara_stack.h"
-#include "zcvid_inplace_mutation.h"
-#include "zcvid_recursion_closures.h"
+#include "zc_certified_flat_comp.h"
+#include "zc_region_dps.h"
+#include "zc_aara_stack.h"
+#include "zc_inplace_mutation.h"
+#include "zc_recursion_closures.h"
 
 /* =========================================================================
- * Helper: Exact Lean 4 Witness Fixtures (mirroring ZcvidCertifiedFlatComp.lean)
+ * Helper: Exact Lean 4 Witness Fixtures (mirroring ZcCertifiedFlatComp.lean)
  * ========================================================================= */
 
 /* witnessTree = node 10 (node 3 (leaf 1) (leaf 2)) (leaf 4) -> 5 nodes = 120 B

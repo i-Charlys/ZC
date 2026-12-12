@@ -5,9 +5,9 @@ Copy-on-Write Forkable Paged KV-Cache + Lean 4.36.0 Formal Proofs.
 
 Stdlib-only Python 3 (zero float decisions). Covers:
   1. Lean 4.36.0 pure Core verification (0 imports, 0 warnings, 0 sorry, standard axioms only) on:
-       - lean4/ZcvidAiInferCert.lean (all 5 core theorems + inverse bijection)
+       - lean4/ZcAiInferCert.lean (all 5 core theorems + inverse bijection)
   2. Static zero-malloc / zero-<stdlib.h> / zero-POSIX audit on:
-       - csrc/zcvid_ai_infer.h
+       - csrc/zc_ai_infer.h
        - csrc/test_ai_infer.c
      plus zero-`mut` audit on stdlib/std/ai_infer.zc.
   3. Strict ISO C11 verification & real hardware benchmarks:
@@ -96,22 +96,22 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 
 # ============================================================================
-# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcvidAiInferCert.lean`)
+# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcAiInferCert.lean`)
 # ============================================================================
 
 def suite_1_lean4_ai_infer_cert() -> dict[str, set[str]]:
     lean = find_lean4()
-    fpath = LEAN_DIR / "ZcvidAiInferCert.lean"
+    fpath = LEAN_DIR / "ZcAiInferCert.lean"
     assert fpath.is_file(), f"Missing Lean module: {fpath}"
 
     raw_src = fpath.read_text(encoding="utf-8")
     code_src = strip_lean_comments(raw_src)
     assert not re.search(r"^\s*import\s+", code_src, re.MULTILINE), (
-        "ZcvidAiInferCert.lean must be standalone pure Lean 4 Core (no imports)"
+        "ZcAiInferCert.lean must be standalone pure Lean 4 Core (no imports)"
     )
-    assert not re.search(r"\bsorry\b", code_src), "ZcvidAiInferCert.lean contains 'sorry'"
+    assert not re.search(r"\bsorry\b", code_src), "ZcAiInferCert.lean contains 'sorry'"
 
-    out = run_checked([lean, str(fpath)], "lean4:ZcvidAiInferCert.lean", require_empty_stderr=True)
+    out = run_checked([lean, str(fpath)], "lean4:ZcAiInferCert.lean", require_empty_stderr=True)
     assert "warning:" not in out.lower(), f"Lean emitted warnings:\n{out}"
     assert "sorryAx" not in out, f"Lean depends on sorryAx:\n{out}"
 
@@ -150,7 +150,7 @@ def suite_1_lean4_ai_infer_cert() -> dict[str, set[str]]:
 
     all_used = sorted({ax for s in thm_axioms.values() for ax in s})
     print(
-        f"[PASS] Lean 4.36.0 ZcvidAiInferCert.lean: {len(thm_axioms)} audited theorems, "
+        f"[PASS] Lean 4.36.0 ZcAiInferCert.lean: {len(thm_axioms)} audited theorems, "
         f"0 warnings, 0 sorry, axioms={all_used}"
     )
     return thm_axioms
@@ -175,7 +175,7 @@ def suite_2_static_audit() -> None:
         r"<\s*sys/[^>]+>",
     )
 
-    for fname in ("zcvid_ai_infer.h", "test_ai_infer.c"):
+    for fname in ("zc_ai_infer.h", "test_ai_infer.c"):
         fpath = CSRC_DIR / fname
         assert fpath.is_file(), f"Missing C11 file: {fpath}"
         code = strip_c_comments_and_strings(fpath.read_text(encoding="utf-8"))

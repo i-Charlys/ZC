@@ -19,9 +19,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_inplace_mutation.h"
-#include "zcvid_region_dps.h"
-#include "zcvid_aara_stack.h"
+#include "zc_inplace_mutation.h"
+#include "zc_region_dps.h"
+#include "zc_aara_stack.h"
 
 /* Deterministic xorshift64* PRNG (zero stdlib rand dependency) */
 static uint64_t xorshift64(uint64_t *state) {

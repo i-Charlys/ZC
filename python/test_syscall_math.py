@@ -4,7 +4,7 @@ Exact Verification Harness for the ZC 3.0 Mathematical Syscall Optimization Laye
 
 Zero floats (strictly arbitrary-precision int and fractions.Fraction).
 Performs:
-  1. Lean 4.36.0 proof verification & axiom audit on lean4/ZcvidAdaptiveSpinClock.lean
+  1. Lean 4.36.0 proof verification & axiom audit on lean4/ZcAdaptiveSpinClock.lean
   2. Static audit (zero malloc/calloc/realloc/free/<stdlib.h> in C11; zero float in Python/C)
   3. C11 compilation & execution under BOTH strict ISO C11 -O3 -Wpedantic -Werror
      AND UBSan+ASan (-fsanitize=undefined,address -fno-sanitize-recover=all)
@@ -25,8 +25,8 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LEAN_FILE = REPO_ROOT / "lean4" / "ZcvidAdaptiveSpinClock.lean"
-HEADER_FILE = REPO_ROOT / "csrc" / "zcvid_syscall_math.h"
+LEAN_FILE = REPO_ROOT / "lean4" / "ZcAdaptiveSpinClock.lean"
+HEADER_FILE = REPO_ROOT / "csrc" / "zc_syscall_math.h"
 TEST_C_FILE = REPO_ROOT / "csrc" / "test_syscall_math.c"
 SELF_PY_FILE = Path(__file__).resolve()
 
@@ -55,7 +55,7 @@ def strip_c_comments(source: str) -> str:
 
 
 def step_1_verify_lean() -> None:
-    print("[1/4] Verifying Lean 4.36.0 proofs (lean4/ZcvidAdaptiveSpinClock.lean)...")
+    print("[1/4] Verifying Lean 4.36.0 proofs (lean4/ZcAdaptiveSpinClock.lean)...")
     lean_bin = find_lean_bin()
     assert LEAN_FILE.is_file(), f"Missing {LEAN_FILE}"
 

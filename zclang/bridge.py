@@ -8,7 +8,7 @@ Stdlib-only, zero-float static FFI boundary verifier and code generator supporti
       * `--emit-rust`      (ZC -> Safe Rust, C -> Safe Rust, + SHM Rust channels)
       * `--emit-header`    (Rust -> C11 `.h`, ZC -> C11 `.h` with `_Static_assert`s)
       * `--emit-rust-shim` (Rust -> C11 `#[no_mangle] extern "C"` glue, zero `cbindgen`)
-      * `--emit-c-shim`    (C11 typed channel wrappers over `csrc/zcvid_bridge_shm.h`)
+      * `--emit-c-shim`    (C11 typed channel wrappers over `csrc/zc_bridge_shm.h`)
       * `--print-lto-cmd`  (cross-language `clang -flto=thin` + `rustc -Clinker-plugin-lto`)
 """
 
@@ -86,7 +86,7 @@ from zclang.typesys import (
 
 
 # ---------------------------------------------------------------------------
-# Frozen `csrc/zcvid_bridge_shm.h` ABI Constants (exact parity with C11 runtime)
+# Frozen `csrc/zc_bridge_shm.h` ABI Constants (exact parity with C11 runtime)
 # ---------------------------------------------------------------------------
 
 ZC_BRIDGE_HDR_SIZE = 32
@@ -3004,7 +3004,7 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
     fmap = mod.flags_map()
     lines: List[str] = [
         "// ---------------------------------------------------------------------------",
-        f"// ZC Cross-Process SHM Bridge Runtime v3 (`{mode}`, exact parity with csrc/zcvid_bridge_shm.h)",
+        f"// ZC Cross-Process SHM Bridge Runtime v3 (`{mode}`, exact parity with csrc/zc_bridge_shm.h)",
         "// ---------------------------------------------------------------------------",
         "",
         "use core::sync::atomic::{AtomicU8, Ordering};",
@@ -3069,7 +3069,7 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         "    }",
         "}",
         "",
-        "/// Exact 32-byte wire frame header matching `csrc/zcvid_bridge_shm.h` (`ZcBridgeMsgHdr`).",
+        "/// Exact 32-byte wire frame header matching `csrc/zc_bridge_shm.h` (`ZcBridgeMsgHdr`).",
         "#[repr(C)]",
         "#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]",
         "pub struct ZcBridgeMsgHdr {",
@@ -3255,7 +3255,7 @@ def _emit_rust_shm_runtime_section(mod: BridgeModule, mode: str) -> List[str]:
         ])
 
     lines.extend([
-        "/// Opaque handle to C11 `ZcBridgeChannel` (linked from `csrc/zcvid_bridge_shm.h` with `ZC_BRIDGE_IMPLEMENTATION`).",
+        "/// Opaque handle to C11 `ZcBridgeChannel` (linked from `csrc/zc_bridge_shm.h` with `ZC_BRIDGE_IMPLEMENTATION`).",
         "#[repr(C)]",
         "pub struct ZcBridgeChannelOpaque {",
         "    _private: [u8; 0],",
@@ -3870,7 +3870,7 @@ def emit_c_bridge_header(
         "",
     ]
     if mode in ("shm-trusted", "shm-untrusted"):
-        lines.append('#include "zcvid_bridge_shm.h"')
+        lines.append('#include "zc_bridge_shm.h"')
     lines.extend([
         "#include <stdbool.h>",
         "#include <stddef.h>",
@@ -4045,7 +4045,7 @@ def emit_c_bridge_header(
 
     # Typed SHM channel declarations when mode is shm-trusted / shm-untrusted
     if mode in ("shm-trusted", "shm-untrusted"):
-        lines.append(f"/* Typed SHM channel helpers (`{mode}`, backed by `zcvid_bridge_shm.h`) */")
+        lines.append(f"/* Typed SHM channel helpers (`{mode}`, backed by `zc_bridge_shm.h`) */")
         for st in mod.structs:
             if st.is_opaque or st.c_size is None:
                 continue
@@ -4962,7 +4962,7 @@ def emit_python_arrow_capsule(
         "use pyo3::prelude::*;",
         "use pyo3::types::PyCapsule;",
         "",
-        "/// Apache Arrow C Data Interface Schema (ABI-exact with csrc/zcvid_bridge_shm.h).",
+        "/// Apache Arrow C Data Interface Schema (ABI-exact with csrc/zc_bridge_shm.h).",
         "#[repr(C)]",
         "pub struct ZcArrowSchema {",
         "    pub format: *const c_char,",

@@ -4,7 +4,7 @@ Contract-Carrying Multi-Language Directive Certifier, and Binary ABI Layout Chec
 Stdlib-only Python 3. Strictly ZERO binary floating-point literals or `float()` calls
 (exact `int` and `fractions.Fraction` arithmetic only).
 
-Formally backed by `lean4/ZcvidBridgeV3Cert.lean`:
+Formally backed by `lean4/ZcBridgeV3Cert.lean`:
   1. Deterministic Auto-Strategy FFI Planner (`plan_bridge_strategy`):
      - `inproc_thinlto`      (0 ns; requires trusted same-process, native LLVM lang,
                               matching LLVM version AND matching `-Ctarget-cpu`/`-march=`)
@@ -267,7 +267,7 @@ def check_thinlto_compatibility(spec: BridgeCallSpec) -> Tuple[bool, Optional[st
 def certify_lang_directives(spec: BridgeCallSpec) -> DirectiveCertificate:
     """Emit certified per-language FFI directives ONLY when statically proved safe.
 
-    Static safety contract (proved in `lean4/ZcvidBridgeV3Cert.lean`):
+    Static safety contract (proved in `lean4/ZcBridgeV3Cert.lean`):
       - `fast_transition_proved` <=> `spec.no_upcall and spec.bounded_ns < 1000`
       - `no_escape_proved`       <=> `not spec.escaping`
     """
@@ -434,7 +434,7 @@ def _coerce_spec(spec: Union[BridgeCallSpec, Mapping[str, Any]]) -> BridgeCallSp
 def plan_bridge_strategy(spec_in: Union[BridgeCallSpec, Mapping[str, Any]]) -> BridgePlan:
     """Deterministically select & certify the optimal ZC Bridge v3 transport strategy.
 
-    Selection priority (matching formal soundness theorems in `lean4/ZcvidBridgeV3Cert.lean`):
+    Selection priority (matching formal soundness theorems in `lean4/ZcBridgeV3Cert.lean`):
       1. Sparse large payload (`payload_bytes >= 4096` and `read_bytes * 2 <= payload_bytes`)
          -> `lazy_memfd_handle` (kernel-sealed memfd, 0 bytes copied for unread fields;
             safe for BOTH trusted and untrusted cross-process peers!).

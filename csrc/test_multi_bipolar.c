@@ -29,7 +29,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "zcvid_multi_bipolar.h"
+#include "zc_multi_bipolar.h"
 
 typedef struct {
     uint64_t tag;

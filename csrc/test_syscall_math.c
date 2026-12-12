@@ -1,6 +1,6 @@
 /*
  * test_syscall_math.c - Verification & Hardware Benchmark Suite for
- * `csrc/zcvid_syscall_math.h` (ZC 3.0 Mathematical Syscall Optimization Layer).
+ * `csrc/zc_syscall_math.h` (ZC 3.0 Mathematical Syscall Optimization Layer).
  *
  * Strictly ISO C11:
  *   - ZERO malloc/calloc/realloc/free (no <stdlib.h>)
@@ -15,7 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "zcvid_syscall_math.h"
+#include "zc_syscall_math.h"
 
 #include <assert.h>
 #include <inttypes.h>

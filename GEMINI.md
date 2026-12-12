@@ -3,7 +3,7 @@
 ## Repository & Git Hygiene
 - Never push to a remote unless explicitly asked by the user.
 - Never commit build directories, `.zc-cache/`, `out/`, `.exe`/`.obj`/`.a` binaries, or `__pycache__`.
-- Any machine-generated file verified by SHA-256 against Lean 4 output (`csrc/zcvid_zerocopy_validator_gen.h`, `csrc/zcvid_farkas_cert_gen.h`, `csrc/zcvid_magic_div_gen.h`) must keep `text eol=lf` in `.gitattributes`.
+- Any machine-generated file verified by SHA-256 against Lean 4 output (`csrc/zc_zerocopy_validator_gen.h`, `csrc/zc_farkas_cert_gen.h`, `csrc/zc_magic_div_gen.h`) must keep `text eol=lf` in `.gitattributes`.
 - Keep `bin/zc`, `bin/zclang`, and `scripts/install.sh` executable in Git index (`100755`).
 
 ## ZC Language & Single-Compiler Invariants

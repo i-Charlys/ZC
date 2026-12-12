@@ -7,7 +7,7 @@ Pure stdlib Python 3 — STRICT ZERO-FLOAT & ZERO-`/` POLICY:
   - Exact arbitrary-precision `int`, `//`, and `fractions.Fraction` ONLY.
 
 Implements the Bridge B (`cvxlean <-> leanprover_sos LDL^T <-> leanprover_lp Farkas`)
-hybrid dual architecture backed formally by `lean4/ZcvidHybridLdlFarkasCert.lean`:
+hybrid dual architecture backed formally by `lean4/ZcHybridLdlFarkasCert.lean`:
   1. Derives exact Farkas + Chvátal-Gomory (CG) integer cuts `a^T x <= floor(p^T b / q)`
      from linear premises `A x <= b` (`cg_cut_sound`), converting them into sound `Poly` guards.
   2. Combines `K >= 1` exact rational `LDL^T` SOS + Farkas/Schmüdgen conic blocks

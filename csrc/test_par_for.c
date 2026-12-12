@@ -9,7 +9,7 @@
  *       gcc -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=undefined,address -fno-sanitize-recover=all -pthread
  */
 
-#include "zcvid_par_for.h"
+#include "zc_par_for.h"
 
 #include <assert.h>
 #include <inttypes.h>

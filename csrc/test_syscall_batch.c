@@ -1,6 +1,6 @@
 /*
  * test_syscall_batch.c - Verification & Real-OS Loopback UDP Benchmark for
- * `csrc/zcvid_syscall_batch.h` (Batched Vectorized UDP sendmmsg/recvmmsg &
+ * `csrc/zc_syscall_batch.h` (Batched Vectorized UDP sendmmsg/recvmmsg &
  * Structured Zero-Heap-Allocation I/O Ring).
  *
  * Strictly ISO C11:
@@ -16,7 +16,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "zcvid_syscall_batch.h"
+#include "zc_syscall_batch.h"
 
 #include <arpa/inet.h>
 #include <assert.h>

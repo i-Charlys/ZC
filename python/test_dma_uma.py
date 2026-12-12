@@ -5,10 +5,10 @@ Resource Sharing Engine.
 
 Strictly exact arithmetic (arbitrary-precision int and fractions.Fraction, ZERO floats).
 Performs:
-  1. Pure Lean 4.36.0 Core proof verification & axiom audit on lean4/ZcvidDmaUmaSharing.lean
+  1. Pure Lean 4.36.0 Core proof verification & axiom audit on lean4/ZcDmaUmaSharing.lean
   2. Static audits:
-       - ZERO malloc/calloc/realloc/free/<stdlib.h> in csrc/zcvid_dma_uma.h & csrc/test_dma_uma.c
-       - ZERO float/double in csrc/zcvid_dma_uma.h & csrc/test_dma_uma.c
+       - ZERO malloc/calloc/realloc/free/<stdlib.h> in csrc/zc_dma_uma.h & csrc/test_dma_uma.c
+       - ZERO float/double in csrc/zc_dma_uma.h & csrc/test_dma_uma.c
        - MSVC / __STDC_NO_ATOMICS__ guard & Interlocked* fallback audit
        - Strict Python AST zero-float audit on python/test_dma_uma.py itself
   3. C11 compilation & execution under ALL THREE configurations:
@@ -33,8 +33,8 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LEAN_FILE = REPO_ROOT / "lean4" / "ZcvidDmaUmaSharing.lean"
-HEADER_FILE = REPO_ROOT / "csrc" / "zcvid_dma_uma.h"
+LEAN_FILE = REPO_ROOT / "lean4" / "ZcDmaUmaSharing.lean"
+HEADER_FILE = REPO_ROOT / "csrc" / "zc_dma_uma.h"
 TEST_C_FILE = REPO_ROOT / "csrc" / "test_dma_uma.c"
 SELF_PY_FILE = Path(__file__).resolve()
 
@@ -73,7 +73,7 @@ def strip_c_comments(source: str) -> str:
 
 
 def step_1_verify_lean() -> None:
-    print("[1/4] Verifying Pure Lean 4.36.0 Core proofs (lean4/ZcvidDmaUmaSharing.lean)...")
+    print("[1/4] Verifying Pure Lean 4.36.0 Core proofs (lean4/ZcDmaUmaSharing.lean)...")
     lean_bin = find_lean_bin()
     assert LEAN_FILE.is_file(), f"Missing {LEAN_FILE}"
 
@@ -152,7 +152,7 @@ def step_2_static_audits() -> None:
             m = re.search(pattern, cleaned)
             assert m is None, f"Forbidden token '{label}' found in {path.name}: {m.group(0)}"
 
-    # Portability audit on csrc/zcvid_dma_uma.h
+    # Portability audit on csrc/zc_dma_uma.h
     hdr = HEADER_FILE.read_text(encoding="utf-8")
     assert "!defined(__STDC_NO_ATOMICS__)" in hdr, "Missing __STDC_NO_ATOMICS__ guard"
     assert "InterlockedCompareExchange64" in hdr, "Missing Win32/MSVC InterlockedCompareExchange64 fallback"

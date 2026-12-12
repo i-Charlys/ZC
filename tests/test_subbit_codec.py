@@ -2,11 +2,11 @@
 """Future-Proof Generalized Sub-1-Bit & Algebraic Operator Codec Verifier.
 
 Stdlib-only Python 3 verification suite:
-  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcvidSubBitCodec.lean`):
+  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcSubBitCodec.lean`):
      0 errors, 0 warnings, 0 `sorry`/`sorryAx`, `#print axioms` strictly within
      `{propext, Classical.choice, Quot.sound}`.
   2. Static zero-malloc / zero-`<stdlib.h>` / zero-`<math.h>` / portable-C11
-     audit on `csrc/zcvid_subbit_codec.h` + zero-`mut` audit on `stdlib/std/codec.zc`.
+     audit on `csrc/zc_subbit_codec.h` + zero-`mut` audit on `stdlib/std/codec.zc`.
   3. Canonical ZC syntax & formatting verification on `stdlib/std/codec.zc`
      (`zc fmt --check` & `zc --strict-syntax --check-only`).
   4. Strict ISO C11 `-std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG`
@@ -77,7 +77,7 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 def suite_1_lean4_proofs() -> None:
     lean = find_lean()
-    path = LEAN_DIR / "ZcvidSubBitCodec.lean"
+    path = LEAN_DIR / "ZcSubBitCodec.lean"
     assert path.is_file(), f"Missing Lean module {path}"
     raw = path.read_text(encoding="utf-8")
     assert "import Mathlib" not in raw, f"{path.name} must not import Mathlib"
@@ -120,7 +120,7 @@ def suite_1_lean4_proofs() -> None:
 
 
 def suite_2_static_audit() -> None:
-    hdr = CSRC_DIR / "zcvid_subbit_codec.h"
+    hdr = CSRC_DIR / "zc_subbit_codec.h"
     assert hdr.is_file(), f"Missing {hdr}"
     raw_hdr = hdr.read_text(encoding="utf-8")
     code = strip_c_comments_and_strings(raw_hdr)

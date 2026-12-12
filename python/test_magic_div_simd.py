@@ -4,8 +4,8 @@ Formally Verified Granlund–Montgomery Magic-Multiplier SIMD Division & Modulo.
 Uses Python standard library ONLY (`fractions.Fraction`, arbitrary-precision `int`,
 zero `numpy`, zero float decisions).
 
-Cross-checks every theorem in `lean4/ZcvidMagicDivSimd.lean` and the C11
-implementation in `csrc/zcvid_magic_div_simd.h`:
+Cross-checks every theorem in `lean4/ZcMagicDivSimd.lean` and the C11
+implementation in `csrc/zc_magic_div_simd.h`:
   1. Theorem 4 constructive existence (`s = ceilLog2(d)`, `M = ceil(2^(32+s)/d)`)
      across ALL `d in {1..2048}` + power-of-2-adjacent & large `d` up to `2^32 - 1`,
      verifying BOTH the sharp integer GM inequality and exact `Fraction` error bound.

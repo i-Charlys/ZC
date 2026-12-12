@@ -1,10 +1,10 @@
 // std/quorum.zc — 1-Instruction Quorums, 27-Byte 3-SF Codebook & Exact Spectral Stability.
-// Canonical zero-mut wrapper over `csrc/zcvid_quorum_spectral.h`.
+// Canonical zero-mut wrapper over `csrc/zc_quorum_spectral.h`.
 // Provides L1-resident 121-quorum zero-split-brain masks (H_11 \ {0}),
 // 27-byte Sperner 3-sunflower-free 8-bit signatures (U_8), and exact integer
 // Collatz-Wielandt spectral contraction / lower-bound certification (0 floats, 0 malloc).
 
-cimport "zcvid_quorum_spectral.h"
+cimport "zc_quorum_spectral.h"
 
 pub const QUORUM11_COUNT: u64 := 121u64
 pub const QUORUM11_NODES: u32 := 10u32

@@ -2,7 +2,7 @@
 
 Pure Python stdlib only (exact integer/algebraic analysis — ZERO floats).
 
-Applies the four exact DBSP algebraic differentiation laws (proved in `lean4/ZcvidDbspAlgebra.lean`):
+Applies the four exact DBSP algebraic differentiation laws (proved in `lean4/ZcDbspAlgebra.lean`):
   1. Linear (`filter`, `map`, `group_by` + `sum`/`count`):
        `L^Δ(Δx) = L(Δx)`  -> `ZcDbspGroupSum` (invertible, `O(|Δ|)`)
   2. Bilinear Equi-Join (`join a in T1.S1, b in T2.S2 on a.k == b.k`):

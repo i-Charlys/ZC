@@ -22,8 +22,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_bipolar_zipper_logaara.h"
-#include "zcvid_region_dps.h"
+#include "zc_bipolar_zipper_logaara.h"
+#include "zc_region_dps.h"
 
 /* Deterministic PRNG (xorshift64*) for reproducible stress testing */
 static uint64_t s_rng_state = 0x5A43423620261206ULL;

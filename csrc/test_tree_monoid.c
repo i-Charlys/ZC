@@ -1,6 +1,6 @@
 /*
  * test_tree_monoid.c — Exhaustive Verification Suite for Wave 6 Pillar 2
- *                      (`csrc/zcvid_tree_monoid.h`).
+ *                      (`csrc/zc_tree_monoid.h`).
  *
  * Strict ISO C11, ZERO malloc/calloc/realloc/free, ZERO <stdlib.h>, ZERO __int128,
  * ZERO VLAs, -Wstack-usage=65536 safe (all bulk storage in static BSS).
@@ -35,7 +35,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_tree_monoid.h"
+#include "zc_tree_monoid.h"
 
 /* ============================================================================
  * Deterministic SplitMix64 PRNG

@@ -15,7 +15,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "zcvid_cldms.h"
+#include "zc_cldms.h"
 
 /* ============================================================================
  * Deterministic PRNG (SplitMix64) & Portable ISO C11 Timer

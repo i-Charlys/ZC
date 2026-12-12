@@ -49,8 +49,8 @@
 #  endif
 #endif
 
-#include "zcvid_vmem.h"
-#include "zcvid_dma_uma.h"
+#include "zc_vmem.h"
+#include "zc_dma_uma.h"
 
 #include <stdbool.h>
 #include <stddef.h>

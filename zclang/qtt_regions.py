@@ -1,4 +1,4 @@
-"""Pass 2: QTT {0, 1, ω} multiplicity, region inference (wfIn d), and structured concurrency (`docs/ZC_SYNTAX.md`)."""
+"""Pass 2: QTT {0, 1, ω} multiplicity, region inference (wfIn d), and structured concurrency (`docs/syntax.md`)."""
 
 from __future__ import annotations
 

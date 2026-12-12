@@ -9,7 +9,7 @@ Pure stdlib Python 3 — STRICT ZERO-FLOAT POLICY:
 Inspired by `leanprover/sos` (`SOS.LDL`, `SOS.Certificate`, `SOS.Engine`) and
 `leanprover/lp` (`LP.Verify`) indexed in `zcmath/math_rag.db`.
 
-Formal Lean 4.36.0 Core backing: `lean4/ZcvidSosLdlCert.lean`.
+Formal Lean 4.36.0 Core backing: `lean4/ZcSosLdlCert.lean`.
 """
 
 from __future__ import annotations

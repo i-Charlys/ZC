@@ -1,6 +1,6 @@
 /*
  * test_boot_arena.c - Comprehensive Verification Suite for the Single-Boot
- * OS-Reserved Static Arena (`csrc/zcvid_boot_arena.h`, TigerBeetle Model).
+ * OS-Reserved Static Arena (`csrc/zc_boot_arena.h`, TigerBeetle Model).
  *
  * Strictly ISO C11:
  *   - ZERO stdlib heap allocation (no <stdlib.h>)
@@ -11,9 +11,9 @@
  *           -fsanitize=undefined,address -fno-sanitize-recover=all
  */
 
-#include "zcvid_boot_arena.h"
-#include "zcvid_multi_bipolar.h"
-#include "zcvid_syscall_batch.h"
+#include "zc_boot_arena.h"
+#include "zc_multi_bipolar.h"
+#include "zc_syscall_batch.h"
 
 #include <assert.h>
 #include <stdint.h>

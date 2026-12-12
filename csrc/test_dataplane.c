@@ -18,10 +18,10 @@
 #  define _DEFAULT_SOURCE
 #endif
 
-#include "zcvid_dataplane.h"
-#include "zcvid_boot_arena.h"
-#include "zcvid_io_uring.h"
-#include "zcvid_syscall_batch.h"
+#include "zc_dataplane.h"
+#include "zc_boot_arena.h"
+#include "zc_io_uring.h"
+#include "zc_syscall_batch.h"
 
 #include <arpa/inet.h>
 #include <assert.h>

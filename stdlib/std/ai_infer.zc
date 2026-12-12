@@ -1,8 +1,8 @@
 // std/ai_infer.zc — ZC AI Revolution #2 Zero-Malloc u4 Quantized Transformer,
 // MoE Router & Copy-on-Write Forkable Paged KV-Cache Runtime.
-// Canonical zero-mut wrapper over `csrc/zcvid_ai_infer.h`.
+// Canonical zero-mut wrapper over `csrc/zc_ai_infer.h`.
 
-cimport "zcvid_ai_infer.h"
+cimport "zc_ai_infer.h"
 
 pub const AI_U4_GROUP_SIZE: u32 := 32u32
 pub const AI_U4_BYTES_PER_GROUP: u32 := 16u32

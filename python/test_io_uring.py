@@ -5,10 +5,10 @@ Enforces:
   - Python 3 standard library ONLY (ZERO numpy, ZERO float literals or float() casts).
   - Exact arbitrary-precision `int` and `fractions.Fraction` arithmetic.
   - Static zero-malloc / zero-liburing / C11 atomic memory-ordering audit of
-    `csrc/zcvid_io_uring.h` and `csrc/test_io_uring.c`.
+    `csrc/zc_io_uring.h` and `csrc/test_io_uring.c`.
   - Exact power-of-two SQ/CQ ring index wraparound arithmetic across `uint32_t`
     overflow boundaries (`UINT32_MAX - 5 .. UINT32_MAX + 5`).
-  - Dual-mode strict ISO C11 compilation verification of `csrc/zcvid_io_uring.h`
+  - Dual-mode strict ISO C11 compilation verification of `csrc/zc_io_uring.h`
     under BOTH native Linux `io_uring` AND `-DZC_URING_FORCE_FALLBACK`.
 """
 
@@ -42,7 +42,7 @@ def strip_c_comments_and_strings(src: str) -> str:
 
 def suite_1_static_zero_malloc_audit() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    header_path = repo_root / "csrc" / "zcvid_io_uring.h"
+    header_path = repo_root / "csrc" / "zc_io_uring.h"
     ctest_path = repo_root / "csrc" / "test_io_uring.c"
 
     assert header_path.is_file(), f"Missing {header_path}"
@@ -234,7 +234,7 @@ COMPILE_SMOKE_C = r"""
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "zcvid_io_uring.h"
+#include "zc_io_uring.h"
 #include <assert.h>
 
 int main(void) {
@@ -259,7 +259,7 @@ int main(void) {
 
 COMPILE_HEADER_AFTER_STDIO_C = r"""
 #include <stdio.h>
-#include "zcvid_io_uring.h"
+#include "zc_io_uring.h"
 #include <assert.h>
 
 int main(void) {

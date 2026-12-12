@@ -1,6 +1,6 @@
 // std/sim.zc — First-Party Zero-Malloc Deterministic Simulation Engine (DST) Runtime (Wall 3)
 
-cimport "zcvid_sim_dst.h"
+cimport "zc_sim_dst.h"
 
 pub const SIM_PPM_SCALE: u32 := 1000000u32
 pub const SIM_MAX_NODES: u32 := 64u32

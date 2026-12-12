@@ -83,32 +83,32 @@
 #  endif
 #endif
 
-#include "zcvid_region_dps.h"
-#include "zcvid_aara_stack.h"
+#include "zc_region_dps.h"
+#include "zc_aara_stack.h"
 #define zc_zip_init zc_im_zip_init
-#include "zcvid_inplace_mutation.h"
+#include "zc_inplace_mutation.h"
 #undef zc_zip_init
-#include "zcvid_recursion_closures.h"
-#include "zcvid_certified_flat_comp.h"
+#include "zc_recursion_closures.h"
+#include "zc_certified_flat_comp.h"
 #define zc_zip_init zc_b6_zip_init
-#include "zcvid_bipolar_zipper_logaara.h"
+#include "zc_bipolar_zipper_logaara.h"
 #undef zc_zip_init
 #if ZC_RT_HAVE_STRUCTURED_CONCURRENCY
-#include "zcvid_structured_concurrency.h"
+#include "zc_structured_concurrency.h"
 #endif
-#include "zcvid_algebraic_layout.h"
+#include "zc_algebraic_layout.h"
 #ifndef ZC_MD_LITTLE_ENDIAN
 #  define ZC_MD_LITTLE_ENDIAN ZC_RT_LITTLE_ENDIAN
 #endif
-#include "zcvid_magic_div_simd.h"
-#include "zcvid_multi_bipolar.h"
+#include "zc_magic_div_simd.h"
+#include "zc_multi_bipolar.h"
 
 #ifdef ZCLANG_USE_PACKED_COMPACT
-#include "zcvid_packed_compact.h"
+#include "zc_packed_compact.h"
 #endif
 
 #ifdef ZCLANG_USE_VM_GRAPH
-#include "zcvid_vm_graph.h"
+#include "zc_vm_graph.h"
 #endif
 
 #ifdef __cplusplus

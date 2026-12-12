@@ -22,7 +22,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "zcvid_magic_div_simd.h"
+#include "zc_magic_div_simd.h"
 
 /* =========================================================================
  * Deterministic xorshift64* PRNG & C11 monotonic-style wall timer

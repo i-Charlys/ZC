@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end verification suite for ZC Bridge v3 (Wave 2 Workstream 1):
-  1. Lean 4.36.0 pure Core certification (`lean4/ZcvidBridgeV3Cert.lean`, 12 theorems,
+  1. Lean 4.36.0 pure Core certification (`lean4/ZcBridgeV3Cert.lean`, 12 theorems,
      -DwarningAsError=true, 0 sorry, axioms <= {propext, Classical.choice, Quot.sound}).
   2. Zero-float AST audit on `zclang/bridge_planner.py` and `zclang/bridge.py`.
   3. Auto-Strategy FFI Planner (`plan_bridge_strategy`), ThinLTO CPU/LLVM alignment,
@@ -99,13 +99,13 @@ def _find_rustc() -> str | None:
 
 
 # ============================================================================
-# 1. Lean 4.36.0 Pure Core Verification (`lean4/ZcvidBridgeV3Cert.lean`)
+# 1. Lean 4.36.0 Pure Core Verification (`lean4/ZcBridgeV3Cert.lean`)
 # ============================================================================
 
 
 def test_lean4_bridge_v3_cert() -> None:
     lean = _find_lean4()
-    fpath = LEAN_DIR / "ZcvidBridgeV3Cert.lean"
+    fpath = LEAN_DIR / "ZcBridgeV3Cert.lean"
     assert fpath.is_file(), f"Missing {fpath}"
 
     raw = fpath.read_text(encoding="utf-8")
@@ -152,7 +152,7 @@ def test_lean4_bridge_v3_cert() -> None:
     collapsed = re.sub(r"\s+", " ", proc.stdout)
     for req in required:
         assert f"'{req}'" in collapsed, f"Missing audited theorem {req} in:\n{proc.stdout}"
-    print(f"[PASS] Lean 4.36.0 ZcvidBridgeV3Cert.lean: {len(required)} theorems verified (-DwarningAsError=true, 0 sorry)")
+    print(f"[PASS] Lean 4.36.0 ZcBridgeV3Cert.lean: {len(required)} theorems verified (-DwarningAsError=true, 0 sorry)")
 
 
 # ============================================================================

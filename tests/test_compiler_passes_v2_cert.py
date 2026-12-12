@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification Suite for `lean4/ZcvidCompilerPassesV2Cert.lean` (Piste 2: Compiler Passes V2 & Atomic Slot Protocol):
+"""Verification Suite for `lean4/ZcCompilerPassesV2Cert.lean` (Piste 2: Compiler Passes V2 & Atomic Slot Protocol):
   1. Static Pure-Lean-Core Hygiene Audit:
      - 0 imports (Pure Lean 4.36.0 Core, no Mathlib).
      - 0 `sorry`, `sorryAx`, `admit`, `axiom`, `native_decide`, `unsafe`, `partial`.
@@ -8,7 +8,7 @@
      - `lean -DwarningAsError=true` exits 0 with 0 warnings / empty stderr.
      - `scripts/zc_ci_verify.py::_verify_one_lean_file` passes strictly.
   3. 100% `#print axioms` Coverage Audit across EVERY declared theorem:
-     - Every `theorem` in `lean4/ZcvidCompilerPassesV2Cert.lean` has a matching `#print axioms`
+     - Every `theorem` in `lean4/ZcCompilerPassesV2Cert.lean` has a matching `#print axioms`
        check AND a parsed Lean output line confirming axioms <= {propext, Classical.choice, Quot.sound}.
      - Confirms all flagship theorems from Sections 1-4 are present and proved.
   4. Exact Arbitrary-Precision Python Model Cross-Check (0 floats):
@@ -31,7 +31,7 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LEAN_DIR = REPO_ROOT / "lean4"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-LEAN_CERT_PATH = LEAN_DIR / "ZcvidCompilerPassesV2Cert.lean"
+LEAN_CERT_PATH = LEAN_DIR / "ZcCompilerPassesV2Cert.lean"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))

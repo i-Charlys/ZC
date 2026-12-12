@@ -1,7 +1,7 @@
 // std/bridge.zc — ZC Milestone 2 Hardened Cross-Process Polyglot Bridge Runtime
-// Zero-malloc, zero-mut canonical ZC wrapper over `csrc/zcvid_bridge_shm.h`.
+// Zero-malloc, zero-mut canonical ZC wrapper over `csrc/zc_bridge_shm.h`.
 
-cimport "zcvid_bridge_shm.h"
+cimport "zc_bridge_shm.h"
 
 pub const BRIDGE_MODE_INPROC: i32 := 0i32
 pub const BRIDGE_MODE_SHM_TRUSTED: i32 := 1i32

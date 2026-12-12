@@ -4,8 +4,8 @@
 Pure stdlib Python 3 — ZERO floating-point literals, ZERO float(), ZERO `/`
 (exact arbitrary-precision `int`, `//`, and `fractions.Fraction` only).
 
-Formal Lean 4.36.0 backing: `lean4/ZcvidZcmathTransferCert.lean`.
-C11 runtime mirror:         `csrc/zcvid_spectral_cert.h`.
+Formal Lean 4.36.0 backing: `lean4/ZcZcmathTransferCert.lean`.
+C11 runtime mirror:         `csrc/zc_spectral_cert.h`.
 """
 
 from __future__ import annotations
@@ -1814,7 +1814,7 @@ def glue_sperner_sf3_blocks(
 
 # ============================================================================
 # 8. Exact Rational LDL^T Sum-of-Squares (SOS) Quadratic Certifier Core
-#    (Inspired by `leanprover/sos` `SOS.LDL` & backed by `lean4/ZcvidSosLdlCert.lean`;
+#    (Inspired by `leanprover/sos` `SOS.LDL` & backed by `lean4/ZcSosLdlCert.lean`;
 #     extended with Positivstellensatz synthesis & Lean export in `zclang/sos_cert.py`)
 # ============================================================================
 

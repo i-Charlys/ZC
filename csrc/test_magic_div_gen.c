@@ -1,6 +1,6 @@
 /*
  * test_magic_div_gen.c — Exhaustive ISO C11 verification test suite for the
- * Lean 4.36.0 auto-generated header `csrc/zcvid_magic_div_gen.h`.
+ * Lean 4.36.0 auto-generated header `csrc/zc_magic_div_gen.h`.
  *
  * Build & run (strict ISO C11, zero heap allocation):
  *   gcc -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG \
@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "zcvid_magic_div_gen.h"
+#include "zc_magic_div_gen.h"
 
 /* Verify the clean non-reserved ZC_MAGIC_STATIC_ASSERT macro works in ISO C11. */
 ZC_MAGIC_STATIC_ASSERT(ZC_MAGIC_GEN_COUNT == 20u, "expected 20 certified magic divisors");

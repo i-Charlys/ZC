@@ -1,6 +1,6 @@
 /*
  * test_jev_mor.c — Verification & Honest Microbenchmarks for ZC Wave 4 Flagship 1
- *                  (`csrc/zcvid_jev_mor.h`: Jev-Style Calibrated System-1 Decisions
+ *                  (`csrc/zc_jev_mor.h`: Jev-Style Calibrated System-1 Decisions
  *                   + Zero-Malloc Mixture-of-Recursions Engine)
  *
  * Strictly ISO C11:
@@ -21,7 +21,7 @@
 #  include <windows.h>
 #endif
 
-#include "zcvid_jev_mor.h"
+#include "zc_jev_mor.h"
 
 #include <assert.h>
 #include <inttypes.h>

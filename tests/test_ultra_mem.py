@@ -2,10 +2,10 @@
 """ZC 0.01% Ultra-Memory Engine Verification Suite (Workstream 1: mem-catalytic-succinct).
 
 Stdlib-only Python 3 verifier:
-  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcvidUltraMemCert.lean`):
+  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcUltraMemCert.lean`):
      0 imports, 0 errors, 0 warnings, 0 `sorry`/`sorryAx`, `#print axioms`
      strictly within `{propext, Classical.choice, Quot.sound}`, runtime < 3s.
-  2. Static audit on `csrc/zcvid_ultra_mem.h` (0 malloc/free/allocators,
+  2. Static audit on `csrc/zc_ultra_mem.h` (0 malloc/free/allocators,
      0 `<stdlib.h>`/`<math.h>`/POSIX headers, 0 `__int128`, required symbols)
      and zero-`mut` canonical syntax audit on `stdlib/std/ultra_mem.zc`.
   3. Empty-TU header hygiene check (default & `-DZC_UMEM_FORCE_SWAR`) under
@@ -108,7 +108,7 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 def suite_1_lean4_proofs() -> None:
     lean = find_lean()
-    path = LEAN_DIR / "ZcvidUltraMemCert.lean"
+    path = LEAN_DIR / "ZcUltraMemCert.lean"
     assert path.is_file(), f"Missing Lean module {path}"
     raw = path.read_text(encoding="utf-8")
     assert "import " not in raw, f"{path.name} must have 0 imports (pure Lean 4.36.0 Core)"
@@ -159,7 +159,7 @@ def suite_1_lean4_proofs() -> None:
 
 
 def suite_2_static_audit() -> None:
-    hdr = CSRC_DIR / "zcvid_ultra_mem.h"
+    hdr = CSRC_DIR / "zc_ultra_mem.h"
     assert hdr.is_file(), f"Missing {hdr}"
     raw_hdr = hdr.read_text(encoding="utf-8")
     code = strip_c_comments_and_strings(raw_hdr)
@@ -242,7 +242,7 @@ def suite_3_empty_tu_hygiene() -> None:
         tu_o = Path(td) / "empty_tu.o"
         tu_o_swar = Path(td) / "empty_tu_swar.o"
         tu_c.write_text(
-            '#include "zcvid_ultra_mem.h"\n'
+            '#include "zc_ultra_mem.h"\n'
             "int zc_ultra_mem_empty_tu_anchor(void) { return 0; }\n",
             encoding="utf-8",
         )

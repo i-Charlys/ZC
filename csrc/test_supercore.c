@@ -18,7 +18,7 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "zcvid_supercore.h"
+#include "zc_supercore.h"
 
 #include <inttypes.h>
 #include <stdio.h>

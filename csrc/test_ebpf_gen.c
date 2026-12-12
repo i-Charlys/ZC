@@ -1,11 +1,11 @@
 /*
  * test_ebpf_gen.c — Strict ISO C11 + ASan/UBSan Verification Suite for
- *                   `csrc/zcvid_ebpf_gen.h` (Direct RFC 9669 eBPF Emitter & Verifier)
+ *                   `csrc/zc_ebpf_gen.h` (Direct RFC 9669 eBPF Emitter & Verifier)
  *
  * ZERO malloc/free, ZERO <stdlib.h>, ZERO float/double, ZERO __int128.
  */
 
-#include "zcvid_ebpf_gen.h"
+#include "zc_ebpf_gen.h"
 
 #include <assert.h>
 #include <inttypes.h>

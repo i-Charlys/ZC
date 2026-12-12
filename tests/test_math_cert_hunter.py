@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 End-to-end verification & benchmark suite for the ZC <-> zcmath
-Mathematical Certificate Hunter (`projects/math_cert_hunter/` + `lean4/ZcvidOptConstCert.lean`).
+Mathematical Certificate Hunter (`projects/math_cert_hunter/` + `lean4/ZcOptConstCert.lean`).
 
 Verifies:
   1. `zc fmt --check` and `--strict-syntax` on all ZC sources.
@@ -41,7 +41,7 @@ ZC_BIN = ROOT / "bin" / "zc"
 PROJ_DIR = ROOT / "projects" / "math_cert_hunter"
 SRC_DIR = PROJ_DIR / "src"
 CSRC_DIR = ROOT / "csrc"
-LEAN_FILE = ROOT / "lean4" / "ZcvidOptConstCert.lean"
+LEAN_FILE = ROOT / "lean4" / "ZcOptConstCert.lean"
 
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 

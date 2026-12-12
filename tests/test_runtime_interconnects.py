@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Verification & benchmark suite for Workstream 3 (`wire-rt-simd-bridge`):
-  1. Unified SIMD 4-bit Nibble-LUT GF(256) (`csrc/zcvid_gf256_simd.h`) wired into
-     ZCRUDP Cauchy FEC (`csrc/zcrudp_fec_ge.h`) & Catalytic Memory (`csrc/zcvid_ultra_mem.h`)
-  2. Zero-DIV 2-adic Montgomery PolyMAC in Bridge v2 (`csrc/zcvid_bridge_shm.h`)
-  3. Opt-in Keyed PolyMAC Trace Commitment in SimDST (`csrc/zcvid_sim_dst.h`)
-  4. Zero-Padding Morton + XOR-Involution Bank Swizzling (`csrc/zcvid_morton_tile.h`)
+  1. Unified SIMD 4-bit Nibble-LUT GF(256) (`csrc/zc_gf256_simd.h`) wired into
+     ZCRUDP Cauchy FEC (`csrc/zcrudp_fec_ge.h`) & Catalytic Memory (`csrc/zc_ultra_mem.h`)
+  2. Zero-DIV 2-adic Montgomery PolyMAC in Bridge v2 (`csrc/zc_bridge_shm.h`)
+  3. Opt-in Keyed PolyMAC Trace Commitment in SimDST (`csrc/zc_sim_dst.h`)
+  4. Zero-Padding Morton + XOR-Involution Bank Swizzling (`csrc/zc_morton_tile.h`)
      & 512-thread `stdlib/std/cpu.zc`
 
 Stdlib-only Python 3 (zero float decisions).
@@ -106,13 +106,13 @@ def suite_1_static_audits() -> None:
     )
 
     strict_no_posix = (
-        "zcvid_gf256_simd.h",
+        "zc_gf256_simd.h",
         "zcrudp_fec_ge.h",
-        "zcvid_ultra_mem.h",
-        "zcvid_sim_dst.h",
-        "zcvid_morton_tile.h",
+        "zc_ultra_mem.h",
+        "zc_sim_dst.h",
+        "zc_morton_tile.h",
     )
-    all_headers = strict_no_posix + ("zcvid_bridge_shm.h",)
+    all_headers = strict_no_posix + ("zc_bridge_shm.h",)
 
     for name in all_headers:
         path = CSRC_DIR / name
@@ -129,7 +129,7 @@ def suite_1_static_audits() -> None:
             assert not re.search(rf"#\s*include\s*<{re.escape(inc)}>", raw), (
                 f"{name} must not include <{inc}>"
             )
-        if name != "zcvid_ultra_mem.h":
+        if name != "zc_ultra_mem.h":
             bad_flt = sorted(banned_floats & tokens)
             assert not bad_flt, f"{name} contains floating-point types: {bad_flt}"
         if name in strict_no_posix:
@@ -138,8 +138,8 @@ def suite_1_static_audits() -> None:
                     f"{name} must not include POSIX header <{pinc}>"
                 )
 
-    # Verify ARM64/MSVC/AVX2/scalar portability guards in zcvid_gf256_simd.h
-    gf_raw = (CSRC_DIR / "zcvid_gf256_simd.h").read_text(encoding="utf-8")
+    # Verify ARM64/MSVC/AVX2/scalar portability guards in zc_gf256_simd.h
+    gf_raw = (CSRC_DIR / "zc_gf256_simd.h").read_text(encoding="utf-8")
     for guard in (
         "ZC_GF256_FORCE_SCALAR",
         "__AVX2__",
@@ -154,7 +154,7 @@ def suite_1_static_audits() -> None:
         "zc_gf256_build_nibble_luts",
         "zc_gf256_muladd_buf",
     ):
-        assert guard in gf_raw, f"zcvid_gf256_simd.h missing portability/API marker `{guard}`"
+        assert guard in gf_raw, f"zc_gf256_simd.h missing portability/API marker `{guard}`"
 
     # Verify stdlib/std/cpu.zc bumped to 512u32, 0 mut, canonical syntax & fmt
     cpu_zc = STDLIB_DIR / "cpu.zc"
@@ -187,14 +187,14 @@ def suite_2_empty_tu_and_zero_div_asm() -> None:
         "-Wpedantic", "-Wvla", "-Wshadow", "-c",
     ]
     cases = [
-        ("zcvid_gf256_simd.h", []),
-        ("zcvid_gf256_simd.h", ["-DZC_GF256_FORCE_SCALAR"]),
+        ("zc_gf256_simd.h", []),
+        ("zc_gf256_simd.h", ["-DZC_GF256_FORCE_SCALAR"]),
         ("zcrudp_fec_ge.h", []),
-        ("zcvid_ultra_mem.h", []),
-        ("zcvid_bridge_shm.h", []),
-        ("zcvid_bridge_shm.h", ["-DZC_BRIDGE_IMPLEMENTATION"]),
-        ("zcvid_sim_dst.h", []),
-        ("zcvid_morton_tile.h", []),
+        ("zc_ultra_mem.h", []),
+        ("zc_bridge_shm.h", []),
+        ("zc_bridge_shm.h", ["-DZC_BRIDGE_IMPLEMENTATION"]),
+        ("zc_sim_dst.h", []),
+        ("zc_morton_tile.h", []),
     ]
     with tempfile.TemporaryDirectory(prefix="zc_rt_empty_") as td:
         tdir = Path(td)
@@ -215,7 +215,7 @@ def suite_2_empty_tu_and_zero_div_asm() -> None:
         asm_src = tdir / "pmac_asm.c"
         asm_out = tdir / "pmac_asm.s"
         asm_src.write_text(
-            '#include "zcvid_bridge_shm.h"\n'
+            '#include "zc_bridge_shm.h"\n'
             "void audit_pmac_update(const uint8_t *d, size_t n, const ZcBridgePolyMacKey *k,\n"
             "                       uint32_t *h1, uint32_t *h2) {\n"
             "    zc_bridge_polymac_update_prepared(d, n, k, h1, h2);\n"
@@ -242,12 +242,12 @@ def suite_2_empty_tu_and_zero_div_asm() -> None:
 # ============================================================================
 
 C_TEST_HARNESS = r"""
-#include "zcvid_bridge_shm.h"
-#include "zcvid_gf256_simd.h"
+#include "zc_bridge_shm.h"
+#include "zc_gf256_simd.h"
 #include "zcrudp_fec_ge.h"
-#include "zcvid_ultra_mem.h"
-#include "zcvid_sim_dst.h"
-#include "zcvid_morton_tile.h"
+#include "zc_ultra_mem.h"
+#include "zc_sim_dst.h"
+#include "zc_morton_tile.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -646,9 +646,9 @@ def suite_3_correctness_and_sanitizers() -> None:
 # ============================================================================
 
 C_BENCH_HARNESS = r"""
-#include "zcvid_bridge_shm.h"
-#include "zcvid_gf256_simd.h"
-#include "zcvid_ultra_mem.h"
+#include "zc_bridge_shm.h"
+#include "zc_gf256_simd.h"
+#include "zc_ultra_mem.h"
 
 #include <assert.h>
 #include <stdint.h>

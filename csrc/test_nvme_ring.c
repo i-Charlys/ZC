@@ -10,7 +10,7 @@
  *   - Always unlinks all temporary test files cleanly on exit.
  */
 
-#include "zcvid_nvme_ring.h"
+#include "zc_nvme_ring.h"
 
 #include <inttypes.h>
 #include <stdio.h>

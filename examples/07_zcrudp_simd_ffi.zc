@@ -1,6 +1,6 @@
 // Example 07: ZcLang v3 — Portable SIMD (u8x16_tbl Cauchy FEC, f32x4_fma, i32x4, u32x4),
 // Zero-Copy Endian-Safe Wire I/O, and Certified C11 FFI (opaque handle + as_bytes_ptr/as_mut_bytes_ptr)
-// calling zcrudp_fec_ge.h and Lean-4-generated zcvid_zerocopy_validator_gen.h.
+// calling zcrudp_fec_ge.h and Lean-4-generated zc_zerocopy_validator_gen.h.
 
 opaque GeEstimator
 

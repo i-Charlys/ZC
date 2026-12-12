@@ -1397,8 +1397,8 @@ C11_BENCH_SOURCE = r"""
 #include <stdlib.h>
 #include <string.h>
 
-#include "zcvid_algebraic_layout.h"
-#include "zcvid_magic_div_simd.h"
+#include "zc_algebraic_layout.h"
+#include "zc_magic_div_simd.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #  include <arm_neon.h>
@@ -2094,7 +2094,7 @@ int main(void) {
         zc_bench_report("b8_aos_body_4096_c11", chk, t31 - t30, (uint64_t)k16_iters);
     }
 
-    /* Kernel 16b (Brique 8 hand-tuned C11 baseline): Conflict-Free SoA NEON/AVX2 from zcvid_algebraic_layout.h */
+    /* Kernel 16b (Brique 8 hand-tuned C11 baseline): Conflict-Free SoA NEON/AVX2 from zc_algebraic_layout.h */
     {
         static ZcSoaParticles4096 cf_bodies;
         for (int64_t i = 0; i < 4096; ++i) {
@@ -2151,7 +2151,7 @@ int main(void) {
         zc_bench_report("b11_hw_div_1200_c11", chk, t33 - t32, (uint64_t)k17_iters);
     }
 
-    /* Kernel 17b (Brique 11 hand-tuned C11 baseline): Granlund-Montgomery SIMD from zcvid_magic_div_simd.h */
+    /* Kernel 17b (Brique 11 hand-tuned C11 baseline): Granlund-Montgomery SIMD from zc_magic_div_simd.h */
     {
         static _Alignas(128) uint32_t src[4096], dst[4096];
         for (int64_t i = 0; i < 4096; ++i) {

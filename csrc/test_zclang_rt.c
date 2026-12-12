@@ -1067,7 +1067,7 @@ static void test_simd_and_wire_io(void) {
     zc_rt_ring_read_elems(&ring, 6u, 4u, slice_out);
     zc_rt_assert(zc_rt_read_u32_le_u(slice_out) == 0x11223344u, "ring_wrap_slice_rw");
 
-    /* 7. Certified zcrudp_fec_ge.h & zcvid_zerocopy_validator_gen.h opaque C-FFI helpers */
+    /* 7. Certified zcrudp_fec_ge.h & zc_zerocopy_validator_gen.h opaque C-FFI helpers */
     void *ge = zc_ffi_ge_open(4u);
     zc_rt_assert(ge != NULL, "ffi_ge_open");
     uint8_t ack_wire[8] = { 0x01u, 0x82u, 0x00u, 0x00u, 0x14u, 0x84u, 0x00u, 0x00u };

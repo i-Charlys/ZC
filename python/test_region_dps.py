@@ -4,7 +4,7 @@ LIFO Region Calculus + QTT {0, 1, omega} + Gibbon-Style DPS.
 Uses Python standard library ONLY (`fractions.Fraction`, arbitrary-precision `int`,
 zero `numpy`, zero float decisions). Independently cross-checks every algebraic,
 type-theoretic, operational, and packed-serialization invariant formalized in
-`lean4/ZcvidRegionDpsTypes.lean` and implemented in `csrc/zcvid_region_dps.h`.
+`lean4/ZcRegionDpsTypes.lean` and implemented in `csrc/zc_region_dps.h`.
 """
 
 from __future__ import annotations

@@ -17,8 +17,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_aara_stack.h"
-#include "zcvid_region_dps.h"
+#include "zc_aara_stack.h"
+#include "zc_region_dps.h"
 
 /* =========================================================================
  * Helper: deterministic PRNG & dynamic branch oracles

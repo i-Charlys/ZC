@@ -1,6 +1,6 @@
 /*
  * Comprehensive Correctness & Honest Benchmark Suite for
- * `csrc/zcvid_subbit_codec.h` (Sub-1-Bit & Algebraic Operator Codec Engine).
+ * `csrc/zc_subbit_codec.h` (Sub-1-Bit & Algebraic Operator Codec Engine).
  *
  * Strictly ISO C11 (zero malloc, zero <stdlib.h>, zero <math.h>).
  */
@@ -18,7 +18,7 @@
 #  include <windows.h>
 #endif
 
-#include "zcvid_subbit_codec.h"
+#include "zc_subbit_codec.h"
 
 /* ============================================================================
  * Portable High-Resolution Timer & Deterministic PRNG

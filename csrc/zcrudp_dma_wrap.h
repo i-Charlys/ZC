@@ -14,7 +14,7 @@
  *      - Subextent bounds: len > 0 && (uint64_t)offset + (uint64_t)len <= (uint64_t)pool->page_size
  *   2. Real AEAD-Before-Mutation RX Guard (`zcrudp_aead_open_and_commit`):
  *      - Read-only 2048-packet sliding replay pre-check (zero mutation)
- *      - REAL ZC-HALT AEAD Verify-Before-Decrypt (`zcvid_crypto.h`)
+ *      - REAL ZC-HALT AEAD Verify-Before-Decrypt (`zc_crypto.h`)
  *      - REAL Lean-certified Pass-1 structural validation (`zc_zcv_validate` / callback)
  *      - Zero replay-state mutation + `zc_crypto_secure_zero` output scrub on ANY failure!
  *   3. Modular 16-bit Wrap-Around Comparators:
@@ -28,8 +28,8 @@
 #ifndef ZCRUDP_DMA_WRAP_H
 #define ZCRUDP_DMA_WRAP_H
 
-#include "zcvid_crypto.h"
-#include "zcvid_zerocopy_validator_gen.h"
+#include "zc_crypto.h"
+#include "zc_zerocopy_validator_gen.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -88,7 +88,7 @@ static inline uint32_t zcrudp_os_page_size(void) {
 #endif
 }
 
-/* Legacy 12-byte extent ABI (kept intact for zcvid_structured_concurrency.h). */
+/* Legacy 12-byte extent ABI (kept intact for zc_structured_concurrency.h). */
 typedef struct {
   uint16_t page_id;
   uint16_t offset;

@@ -2,11 +2,11 @@
 """CLDSM (Certified Linear Dual-Semiring Machine) Verification Suite.
 
 Stdlib-only Python 3 verifier:
-  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcvidCldsmAlgebra.lean`):
+  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcCldsmAlgebra.lean`):
      0 errors, 0 warnings, 0 `sorry`/`sorryAx`, `#print axioms` strictly within
      `{propext, Classical.choice, Quot.sound}`.
   2. Static zero-malloc / zero-`<stdlib.h>` / zero-`<math.h>` / zero-POSIX /
-     zero-`__int128` portability audit on `csrc/zcvid_cldms.h` + zero-`mut`
+     zero-`__int128` portability audit on `csrc/zc_cldms.h` + zero-`mut`
      canonical syntax audit on `stdlib/std/ring_algebra.zc`.
   3. Empty-TU header hygiene check (`-std=c11 -O3 -Wall -Wextra -Werror
      -Wpedantic -Wshadow -Wstrict-prototypes`).
@@ -93,7 +93,7 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 def suite_1_lean4_proofs() -> None:
     lean = find_lean()
-    path = LEAN_DIR / "ZcvidCldsmAlgebra.lean"
+    path = LEAN_DIR / "ZcCldsmAlgebra.lean"
     assert path.is_file(), f"Missing Lean module {path}"
     raw = path.read_text(encoding="utf-8")
     assert "import " not in raw, f"{path.name} must have 0 imports (pure Lean 4.36.0 Core)"
@@ -142,7 +142,7 @@ def suite_1_lean4_proofs() -> None:
 
 
 def suite_2_static_audit() -> None:
-    hdr = CSRC_DIR / "zcvid_cldms.h"
+    hdr = CSRC_DIR / "zc_cldms.h"
     assert hdr.is_file(), f"Missing {hdr}"
     raw_hdr = hdr.read_text(encoding="utf-8")
     code = strip_c_comments_and_strings(raw_hdr)
@@ -210,7 +210,7 @@ def suite_3_empty_tu_hygiene() -> None:
     with tempfile.TemporaryDirectory(prefix="zc_cldms_tu_") as td:
         tu_c = Path(td) / "empty_tu.c"
         tu_o = Path(td) / "empty_tu.o"
-        tu_c.write_text('#include "zcvid_cldms.h"\nint zc_cldms_empty_tu_anchor(void) { return 0; }\n', encoding="utf-8")
+        tu_c.write_text('#include "zc_cldms.h"\nint zc_cldms_empty_tu_anchor(void) { return 0; }\n', encoding="utf-8")
         run_checked(
             [
                 cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic",

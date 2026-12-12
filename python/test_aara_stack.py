@@ -6,8 +6,8 @@ Uses Python standard library ONLY (`fractions.Fraction`, arbitrary-precision `in
 
 Independently synthesizes exact rational primal/dual optimality certificates and
 Farkas infeasibility witnesses via an exact Phase-I/Phase-II Simplex engine over `Fraction`,
-and cross-checks every theorem formalized in `lean4/ZcvidAaraSizedStack.lean` and
-implemented in `csrc/zcvid_aara_stack.h`.
+and cross-checks every theorem formalized in `lean4/ZcAaraSizedStack.lean` and
+implemented in `csrc/zc_aara_stack.h`.
 """
 
 from __future__ import annotations

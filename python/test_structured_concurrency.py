@@ -6,8 +6,8 @@ and ARM64 Weak-Memory Axiomatic Litmus Tests).
 Constraints strictly enforced:
   - Python 3 standard library ONLY (ZERO numpy, ZERO floats).
   - Exact arbitrary-precision `int` and `fractions.Fraction` arithmetic.
-  - Mirrors `lean4/ZcvidStructuredConcurrency.lean` and
-    `csrc/zcvid_structured_concurrency.h`.
+  - Mirrors `lean4/ZcStructuredConcurrency.lean` and
+    `csrc/zc_structured_concurrency.h`.
 """
 
 from __future__ import annotations

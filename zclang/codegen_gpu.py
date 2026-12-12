@@ -6,8 +6,8 @@ into zero-dependency compute shaders across three portable dialects:
   - Apple Metal MSL   (Apple Silicon macOS ARM64 UMA zero-copy)
   - WGSL              (WebGPU portable compute shader standard)
 
-Key invariants (formally certified in `lean4/ZcvidMultiGpuCert.lean` and
-`lean4/ZcvidAmdahlTieredRing.lean`):
+Key invariants (formally certified in `lean4/ZcMultiGpuCert.lean` and
+`lean4/ZcAmdahlTieredRing.lean`):
   - Pure stdlib-only Python, ZERO floating-point arithmetic in compiler decisions.
   - Strictly disables FMA contraction (`#pragma OPENCL FP_CONTRACT OFF`,
     `#pragma clang fp contract(off)`) for cross-device IEEE-754 bit parity.

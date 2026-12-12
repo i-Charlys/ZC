@@ -3,8 +3,8 @@ In-Place Mutation Algebra on Linearized Stack-Allocated Structures
 (Packed Memory Arrays, McBride Derivatives / Huet Zippers, and FBIP Reuse).
 
 Uses ONLY Python standard library (`fractions.Fraction`, arbitrary-precision `int`;
-ZERO `numpy`, ZERO floating-point decisions). Mirrors `lean4/ZcvidInplaceMutation.lean`
-and `csrc/zcvid_inplace_mutation.h`.
+ZERO `numpy`, ZERO floating-point decisions). Mirrors `lean4/ZcInplaceMutation.lean`
+and `csrc/zc_inplace_mutation.h`.
 
 Suites:
   1. Exact-Fraction PMA: Bresenham dyadic equipartition, step-by-step potential
@@ -77,7 +77,7 @@ class ExactPma:
         return True
 
     def potential_4x(self) -> int:
-        """Exact `4 * treePot H L` from `lean4/ZcvidInplaceMutation.lean`."""
+        """Exact `4 * treePot H L` from `lean4/ZcInplaceMutation.lean`."""
         H, L = self.H, self.L
         total = 0
         for h in range(H):
@@ -871,7 +871,7 @@ def test_suite_4_and_5_budgets_and_lean_witnesses() -> None:
         assert total <= total
         assert not (total <= total - 1)
 
-    # Suite 5: Exact cross-check of Lean 4 witnesses in `lean4/ZcvidInplaceMutation.lean`
+    # Suite 5: Exact cross-check of Lean 4 witnesses in `lean4/ZcInplaceMutation.lean`
     # witness_pma_H4_L16_certified
     assert pma_size(16, 4) == 256
     assert 4 * 4 <= 16

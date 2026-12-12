@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "zcvid_gf256_simd.h"
+#include "zc_gf256_simd.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -111,7 +111,7 @@ static inline uint8_t zcrudp_cauchy_coeff(uint16_t repair_seq, uint16_t src_seq)
 /**
  * Vectorized Cauchy GF(2^8) parity multiply-accumulate over polynomial 0x1D:
  *   dst[i] ^= gf256_mul(src[i], zcrudp_cauchy_coeff(repair_seq, src_seq), 0x1D)
- * Uses AVX2 / ARM64 NEON 4-bit nibble-LUT SIMD via `zcvid_gf256_simd.h`.
+ * Uses AVX2 / ARM64 NEON 4-bit nibble-LUT SIMD via `zc_gf256_simd.h`.
  */
 static inline int zcrudp_cauchy_muladd_buf(uint8_t *dst, const uint8_t *src,
                                            size_t len, uint16_t repair_seq,

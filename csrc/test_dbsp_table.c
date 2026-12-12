@@ -1,7 +1,7 @@
 /*
  * ZC 2.0 — Comprehensive C11 Verification & Benchmark Suite for:
- *   - `csrc/zcvid_dbsp.h` (Zero-Malloc Algebraic DBSP Engine)
- *   - `csrc/zcvid_table_state.h` (State-Partitioned SoA Table + First-Class Time)
+ *   - `csrc/zc_dbsp.h` (Zero-Malloc Algebraic DBSP Engine)
+ *   - `csrc/zc_table_state.h` (State-Partitioned SoA Table + First-Class Time)
  *
  * Compiles strictly with:
  *   -std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG
@@ -10,8 +10,8 @@
  * ZERO malloc/calloc/realloc/free anywhere in this file!
  */
 
-#include "zcvid_dbsp.h"
-#include "zcvid_table_state.h"
+#include "zc_dbsp.h"
+#include "zc_table_state.h"
 
 #include <assert.h>
 #include <inttypes.h>

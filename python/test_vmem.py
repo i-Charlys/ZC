@@ -5,9 +5,9 @@ Exact Verification Harness for ZC 4.0 MMU 64-bit Virtual-Reservation Memory Engi
 
 Zero floats (strictly arbitrary-precision int and fractions.Fraction).
 Performs:
-  1. Pure Lean 4.36.0 Core proof verification & axiom audit on lean4/ZcvidVmemMonotone.lean
+  1. Pure Lean 4.36.0 Core proof verification & axiom audit on lean4/ZcVmemMonotone.lean
   2. Static audit:
-       - ZERO malloc/calloc/realloc/free/<stdlib.h> in csrc/zcvid_vmem.h & csrc/test_vmem.c
+       - ZERO malloc/calloc/realloc/free/<stdlib.h> in csrc/zc_vmem.h & csrc/test_vmem.c
        - ZERO float/double in C11 files
        - Strict Python AST zero-float audit on python/test_vmem.py itself
   3. C11 compilation & execution under BOTH:
@@ -30,8 +30,8 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LEAN_FILE = REPO_ROOT / "lean4" / "ZcvidVmemMonotone.lean"
-HEADER_FILE = REPO_ROOT / "csrc" / "zcvid_vmem.h"
+LEAN_FILE = REPO_ROOT / "lean4" / "ZcVmemMonotone.lean"
+HEADER_FILE = REPO_ROOT / "csrc" / "zc_vmem.h"
 TEST_C_FILE = REPO_ROOT / "csrc" / "test_vmem.c"
 SELF_PY_FILE = Path(__file__).resolve()
 
@@ -66,7 +66,7 @@ def strip_c_comments(source: str) -> str:
 
 
 def step_1_verify_lean() -> None:
-    print("[1/4] Verifying Pure Lean 4.36.0 Core proofs (lean4/ZcvidVmemMonotone.lean)...")
+    print("[1/4] Verifying Pure Lean 4.36.0 Core proofs (lean4/ZcVmemMonotone.lean)...")
     lean_bin = find_lean_bin()
     assert LEAN_FILE.is_file(), f"Missing {LEAN_FILE}"
 

@@ -8,7 +8,7 @@
  *   - Links with -pthread on POSIX
  */
 
-#include "zcvid_dma_uma.h"
+#include "zc_dma_uma.h"
 
 #include <assert.h>
 #include <inttypes.h>

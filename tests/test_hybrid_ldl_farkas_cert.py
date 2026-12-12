@@ -13,7 +13,7 @@ Covers:
      mismatched sum, negative multiplier).
   6. Real end-to-end ZC `.zc` contract verification under `--strict` + v2 bundle check
      (`verify_contract_cert_bundle`) + negative controls (`E5205`).
-  7. Lean 4.36.0 `-DwarningAsError=true` + `#print axioms` audit of `ZcvidHybridLdlFarkasCert.lean`.
+  7. Lean 4.36.0 `-DwarningAsError=true` + `#print axioms` audit of `ZcHybridLdlFarkasCert.lean`.
 """
 
 from __future__ import annotations
@@ -347,7 +347,7 @@ fn main() -> i32 {
 
 
 def test_7_lean4_strict_audit() -> None:
-    lean_file = REPO_ROOT / "lean4" / "ZcvidHybridLdlFarkasCert.lean"
+    lean_file = REPO_ROOT / "lean4" / "ZcHybridLdlFarkasCert.lean"
     assert lean_file.is_file(), f"Missing {lean_file}"
     lean_bin = _find_lean_bin()
     if lean_bin is None:

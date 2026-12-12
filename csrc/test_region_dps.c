@@ -3,7 +3,7 @@
  *                     (LIFO Regions + QTT {0,1,omega} + Gibbon DPS + #1/#2/#10 Bridges)
  */
 
-#include "zcvid_region_dps.h"
+#include "zc_region_dps.h"
 
 #include <assert.h>
 #include <stdio.h>

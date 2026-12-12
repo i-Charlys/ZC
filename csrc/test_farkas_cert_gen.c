@@ -1,6 +1,6 @@
 /*
  * test_farkas_cert_gen.c - Verification Suite for Lean-4-Generated C11 Farkas Verifier
- *                          (csrc/zcvid_farkas_cert_gen.h <- lean4/ZcvidFarkasCertGen.lean)
+ *                          (csrc/zc_farkas_cert_gen.h <- lean4/ZcFarkasCertGen.lean)
  *
  * Guardrails:
  *   - Strict ISO C11 (-std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG)
@@ -9,10 +9,10 @@
  *
  * Suites:
  *   1. Portable 128-bit exact arithmetic & overflow boundary guards
- *   2. Positive certificates across all generated APIs + coexistence with zcvid_farkas_cert.h
+ *   2. Positive certificates across all generated APIs + coexistence with zc_farkas_cert.h
  *   3. Adversarial forged / corrupted / overflowing certificates (100% rejected)
  *   4. Verbatim real certificates emitted by `bin/zc --emit-proof-cert` on
- *      `examples/11_zc_beyond_c_breakthroughs.zc` (const BCE, parametric BCE,
+ *      `examples/11_soa_simd_magic_div.zc` (const BCE, parametric BCE,
  *      2D stencil, upper bound, disjoint slices) + adversarial off-by-1 tampering
  */
 
@@ -23,8 +23,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "zcvid_farkas_cert.h"
-#include "zcvid_farkas_cert_gen.h"
+#include "zc_farkas_cert.h"
+#include "zc_farkas_cert_gen.h"
 
 /* =========================================================================
  * Suite 1: Portable 128-bit Exact Arithmetic & Overflow Guards
@@ -174,7 +174,7 @@ static void suite_2_positive_certificates(void) {
     const ZcFarkasGenAffine e_imin = { c_imin, INT64_MIN };
     assert(zc_farkas_gen_verify_lower(&poly_imin, &cert_imin, &e_imin, INT64_MIN) == ZC_FARKAS_GEN_OK);
 
-    /* 2f. Cross-check parity against hand-written zcvid_farkas_cert.h */
+    /* 2f. Cross-check parity against hand-written zc_farkas_cert.h */
     const ZcFarkasPoly hw_poly = { 3u, 3u, A_stride, b_stride };
     const ZcFarkasAffine hw_idx = { c_idx, 1 };
     const ZcFarkasAffine hw_n   = { c_n,   0 };
@@ -268,7 +268,7 @@ static void suite_3_adversarial_rejections(void) {
 
 /* =========================================================================
  * Suite 4: Verbatim Certificates Emitted by `bin/zc --emit-proof-cert`
- *          on `examples/11_zc_beyond_c_breakthroughs.zc`
+ *          on `examples/11_soa_simd_magic_div.zc`
  * ========================================================================= */
 
 static void suite_4_real_zc_emitted_certificates(void) {

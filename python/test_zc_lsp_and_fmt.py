@@ -239,8 +239,8 @@ def test_formatter_messy_zc_edge_cases() -> None:
         assert out1 == expected_out, f"unexpected formatting:\nGOT:\n{out1!r}\nEXP:\n{expected_out!r}"
         assert format_source(out1) == out1
 
-    # Verify `examples/08_v45_ergonomics_udp_fbip.zc` preserves 4-space indent inside `Ok(FrameHeader {`
-    ex08 = (REPO_ROOT / "examples" / "08_v45_ergonomics_udp_fbip.zc").read_text(encoding="utf-8")
+    # Verify `examples/08_udp_fbip_generics.zc` preserves 4-space indent inside `Ok(FrameHeader {`
+    ex08 = (REPO_ROOT / "examples" / "08_udp_fbip_generics.zc").read_text(encoding="utf-8")
     assert format_source(ex08) == ex08, "examples/08 should stay canonically formatted without double-indent"
 
     # Test empty / whitespace-only inputs
@@ -776,7 +776,7 @@ fn unbounded_alloc(flag: bool) -> i64 {
         )
 
         # 12. Real example 11 (`K_4` Multi-Bipolar `BipolarLane[k:L/R]` + Farkas certs + `soa struct Body`)
-        ex11_path = REPO_ROOT / "examples" / "11_zc_beyond_c_breakthroughs.zc"
+        ex11_path = REPO_ROOT / "examples" / "11_soa_simd_magic_div.zc"
         ex11_src = ex11_path.read_text(encoding="utf-8")
         ex11_uri = ex11_path.resolve().as_uri()
         client.send_notification(
@@ -865,7 +865,7 @@ def test_lsp_regressions_and_edge_cases() -> None:
     )
 
     # 4. `impl` methods & associated `Type.member` / legacy `Type::member` hover, definition, and unmangled completion
-    p8 = REPO_ROOT / "examples" / "08_v45_ergonomics_udp_fbip.zc"
+    p8 = REPO_ROOT / "examples" / "08_udp_fbip_generics.zc"
     s8 = p8.read_text(encoding="utf-8")
     an8 = analyze_document(path_to_uri(p8), s8)
     ln_b, col_b = _find_pos(s8, "hdr.bump_seq")

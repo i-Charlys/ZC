@@ -5,7 +5,7 @@ Algebraic Layout & Cache-Conflict-Free AoS <-> SoA / AoSoA Tensor Compilation.
 Constraints strictly enforced:
   - Python 3 standard library ONLY (ZERO numpy, ZERO float decisions).
   - Exact arbitrary-precision `int` and `fractions.Fraction` arithmetic.
-  - Mirrors `lean4/ZcvidAlgebraicLayout.lean` and `csrc/zcvid_algebraic_layout.h`.
+  - Mirrors `lean4/ZcAlgebraicLayout.lean` and `csrc/zc_algebraic_layout.h`.
 """
 
 from __future__ import annotations

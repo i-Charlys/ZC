@@ -1,15 +1,15 @@
 """Exact arbitrary-precision & SHA-256 parity test suite for the Lean 4 -> C11
-certified code generator `lean4/ZcvidMagicDivGen.lean` -> `csrc/zcvid_magic_div_gen.h`.
+certified code generator `lean4/ZcMagicDivGen.lean` -> `csrc/zc_magic_div_gen.h`.
 
 Pure Python standard library ONLY (`fractions.Fraction`, arbitrary-precision `int`,
 `hashlib`, `subprocess`, `re`; ZERO `numpy`, ZERO `float` calls or float literals).
 
 Checks performed:
-  1. Lean 4.36.0 pure-core verification (`lean lean4/ZcvidMagicDivGen.lean`,
+  1. Lean 4.36.0 pure-core verification (`lean lean4/ZcMagicDivGen.lean`,
      0 errors, 0 warnings, zero `native_decide` / `sorry` / custom `axiom`,
      and `#print axioms` strictly within `{propext, Classical.choice, Quot.sound}`).
-  2. Exact SHA-256 byte-for-byte parity between `lean --run lean4/ZcvidMagicDivGen.lean`
-     captured into memory and `csrc/zcvid_magic_div_gen.h` on disk.
+  2. Exact SHA-256 byte-for-byte parity between `lean --run lean4/ZcMagicDivGen.lean`
+     captured into memory and `csrc/zc_magic_div_gen.h` on disk.
   3. Header hygiene: zero CRLF (`\\r`) bytes, zero `<stdlib.h>`, zero
      `malloc` / `calloc` / `realloc` / `free` calls or code tokens, zero
      `#define _Static_assert`, and all 96 `ZC_MAGIC_STATIC_ASSERT` checks present.
@@ -34,8 +34,8 @@ from pathlib import Path
 from typing import List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
-LEAN_FILE = ROOT / "lean4" / "ZcvidMagicDivGen.lean"
-HEADER_FILE = ROOT / "csrc" / "zcvid_magic_div_gen.h"
+LEAN_FILE = ROOT / "lean4" / "ZcMagicDivGen.lean"
+HEADER_FILE = ROOT / "csrc" / "zc_magic_div_gen.h"
 
 W32: int = 1 << 32
 U32_MAX: int = W32 - 1

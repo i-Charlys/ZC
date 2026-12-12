@@ -416,7 +416,7 @@ fn fuse_capped(a: const i64[], b: const i64[], c: const i64[], d: const i64[], o
 
 
 def test_lean4_strict_verification() -> None:
-    lean_file = REPO_ROOT.joinpath("lean4", "ZcvidEgraphBrambleMuCert.lean")
+    lean_file = REPO_ROOT.joinpath("lean4", "ZcEgraphBrambleMuCert.lean")
     assert lean_file.is_file(), f"missing {lean_file}"
 
     raw = lean_file.read_text(encoding="utf-8")

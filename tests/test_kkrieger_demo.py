@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ZC 0.01% Ultra-Memory Engine Showcase Verifier (Workstream 3: mem-kkrieger-demo).
 
-Stdlib-only Python 3 verification suite for `examples/10_kkrieger_64kb_world.c`:
+Stdlib-only Python 3 verification suite for `examples/procedural_64kb_demo.c`:
   1. Static source audit:
      - 0 malloc / calloc / realloc / free / alloca
      - 0 <stdlib.h>, 0 <math.h>, 0 POSIX headers, 0 __int128
@@ -36,8 +36,8 @@ import tempfile
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEMO_SRC = REPO_ROOT / "examples" / "10_kkrieger_64kb_world.c"
-ULTRA_HDR = REPO_ROOT / "csrc" / "zcvid_ultra_mem.h"
+DEMO_SRC = REPO_ROOT / "examples" / "procedural_64kb_demo.c"
+ULTRA_HDR = REPO_ROOT / "csrc" / "zc_ultra_mem.h"
 
 STRICT_C11_FLAGS = [
     "-std=c11",

@@ -1,4 +1,4 @@
 # Preserve exact LF bytes emitted by Lean 4.36.0 for verbatim reproducibility checks
-csrc/zcvid_zerocopy_validator_gen.h text eol=lf
-csrc/zcvid_farkas_cert_gen.h text eol=lf
-csrc/zcvid_magic_div_gen.h text eol=lf
+csrc/zc_zerocopy_validator_gen.h text eol=lf
+csrc/zc_farkas_cert_gen.h text eol=lf
+csrc/zc_magic_div_gen.h text eol=lf

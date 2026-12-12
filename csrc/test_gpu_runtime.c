@@ -1,6 +1,6 @@
 /*
  * test_gpu_runtime.c — Strict ISO C11 + UBSan/ASan Verification Suite
- *                      for `csrc/zcvid_gpu_runtime.h` (ZC Wall 2)
+ *                      for `csrc/zc_gpu_runtime.h` (ZC Wall 2)
  *
  * Tests:
  *   1. Device discovery, dynamic OS page size, and native Metal/OpenCL probe
@@ -15,7 +15,7 @@
  *      and explicit dyadic frontier merge associativity `(F0*F1)*F2 == F0*(F1*F2)`
  */
 
-#include "zcvid_gpu_runtime.h"
+#include "zc_gpu_runtime.h"
 
 #include <assert.h>
 #include <stdio.h>

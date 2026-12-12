@@ -461,14 +461,14 @@ fn exploit_env_mut(c: bool, x: i64, w: i64) -> i64
 
 
 def test_lean4_sos_ldl_cert_and_axioms() -> None:
-    lean_file = REPO_ROOT / "lean4" / "ZcvidSosLdlCert.lean"
+    lean_file = REPO_ROOT / "lean4" / "ZcSosLdlCert.lean"
     lean_src = lean_file.read_text(encoding="utf-8")
 
     # Static code check (strip Lean comments): zero `sorry` and zero `native_decide`
     code_no_block = re.sub(r"/-.*?-/", "", lean_src, flags=re.DOTALL)
     code_only = re.sub(r"--[^\n]*", "", code_no_block)
-    assert not re.search(r"\bsorry\b", code_only), "forbidden `sorry` found in ZcvidSosLdlCert.lean"
-    assert "native_decide" not in code_only, "forbidden `native_decide` found in ZcvidSosLdlCert.lean"
+    assert not re.search(r"\bsorry\b", code_only), "forbidden `sorry` found in ZcSosLdlCert.lean"
+    assert "native_decide" not in code_only, "forbidden `native_decide` found in ZcSosLdlCert.lean"
 
     try:
         lean_bin = _find_lean_bin()

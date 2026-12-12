@@ -1,6 +1,6 @@
 // std/gpu.zc — Unified Multi-GPU & Multi-CPU Runtime Stdlib (Wall 2)
 
-cimport "zcvid_gpu_runtime.h"
+cimport "zc_gpu_runtime.h"
 
 pub const GPU_MAX_DEVICES: u32 := 16u32
 pub const GPU_MAX_SHARDS: u32 := 16u32

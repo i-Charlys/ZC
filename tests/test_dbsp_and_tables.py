@@ -4,10 +4,10 @@ Tables, First-Class Time (Snapshot/Diff/Patch/Fork), and Lean 4.36.0 Formal Proo
 
 Stdlib-only Python 3 (zero float decisions). Covers:
   1. Lean 4.36.0 pure Core verification (0 warnings, 0 sorry, standard axioms only) on:
-       - lean4/ZcvidDbspAlgebra.lean (all 6 core DBSP + partition + snapshot/diff/patch theorems)
+       - lean4/ZcDbspAlgebra.lean (all 6 core DBSP + partition + snapshot/diff/patch theorems)
   2. Static zero-malloc / zero-<stdlib.h> / zero-float / zero-POSIX / zero-__int128 audit on:
-       - csrc/zcvid_dbsp.h
-       - csrc/zcvid_table_state.h
+       - csrc/zc_dbsp.h
+       - csrc/zc_table_state.h
      plus zero-malloc / zero-<stdlib.h> audit on csrc/test_dbsp_table.c and zero-mut audit
      on stdlib/std/dbsp.zc.
   3. Strict ISO C11 `-O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG` (with 100-tick
@@ -89,22 +89,22 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 
 # ============================================================================
-# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcvidDbspAlgebra.lean`)
+# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcDbspAlgebra.lean`)
 # ============================================================================
 
 def suite_1_lean4_dbsp_algebra() -> dict[str, set[str]]:
     lean = find_lean4()
-    fpath = LEAN_DIR / "ZcvidDbspAlgebra.lean"
+    fpath = LEAN_DIR / "ZcDbspAlgebra.lean"
     assert fpath.is_file(), f"Missing Lean module: {fpath}"
 
     raw_src = fpath.read_text(encoding="utf-8")
     code_src = strip_lean_comments(raw_src)
     assert not re.search(r"^\s*import\s+", code_src, re.MULTILINE), (
-        "ZcvidDbspAlgebra.lean must be standalone pure Lean 4 Core (no imports)"
+        "ZcDbspAlgebra.lean must be standalone pure Lean 4 Core (no imports)"
     )
-    assert not re.search(r"\bsorry\b", code_src), "ZcvidDbspAlgebra.lean contains 'sorry'"
+    assert not re.search(r"\bsorry\b", code_src), "ZcDbspAlgebra.lean contains 'sorry'"
 
-    out = run_checked([lean, str(fpath)], "lean4:ZcvidDbspAlgebra.lean", require_empty_stderr=True)
+    out = run_checked([lean, str(fpath)], "lean4:ZcDbspAlgebra.lean", require_empty_stderr=True)
     assert "warning:" not in out.lower(), f"Lean emitted warnings:\n{out}"
     assert "sorryAx" not in out, f"Lean depends on sorryAx:\n{out}"
 
@@ -147,7 +147,7 @@ def suite_1_lean4_dbsp_algebra() -> dict[str, set[str]]:
 
     all_used = sorted({ax for s in thm_axioms.values() for ax in s})
     print(
-        f"[PASS] Lean 4.36.0 ZcvidDbspAlgebra.lean: {len(thm_axioms)} audited theorems, "
+        f"[PASS] Lean 4.36.0 ZcDbspAlgebra.lean: {len(thm_axioms)} audited theorems, "
         f"0 warnings, 0 sorry, axioms={all_used}"
     )
     return thm_axioms
@@ -173,7 +173,7 @@ def suite_2_static_c11_audit() -> None:
         r"<\s*sys/[^>]+>",
     )
 
-    for hdr_name in ("zcvid_dbsp.h", "zcvid_table_state.h"):
+    for hdr_name in ("zc_dbsp.h", "zc_table_state.h"):
         hdr = CSRC_DIR / hdr_name
         assert hdr.is_file(), f"Missing header: {hdr}"
         raw = hdr.read_text(encoding="utf-8")

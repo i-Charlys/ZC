@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "zcvid_farkas_cert.h"
+#include "zc_farkas_cert.h"
 
 /* =========================================================================
  * Suite 1: Portable Pure ISO C11 128-bit Exact Arithmetic Edge Cases

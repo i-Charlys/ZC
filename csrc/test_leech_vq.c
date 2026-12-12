@@ -1,6 +1,6 @@
 /*
  * test_leech_vq.c — Exhaustive Verification & Honest True-bpw Benchmark Suite
- *                   for `csrc/zcvid_leech_vq.h` (Leech Lattice Lambda_24 & Golay G_24).
+ *                   for `csrc/zc_leech_vq.h` (Leech Lattice Lambda_24 & Golay G_24).
  *
  * Strict ISO C11:
  *   - ZERO malloc/calloc/realloc/free/<stdlib.h>/<math.h>
@@ -21,8 +21,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_leech_vq.h"
-#include "zcvid_clifford_vq.h"
+#include "zc_leech_vq.h"
+#include "zc_clifford_vq.h"
 
 /* Deterministic xorshift64* PRNG (zero <stdlib.h>, zero <math.h>). */
 static uint64_t g_rng_state = UINT64_C(0xD1B54A32D192ED03);

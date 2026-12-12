@@ -2,7 +2,7 @@
 name: zc-brutal-benchmark
 description: >-
   Run, extend, and audit ZC's adversarial head-to-head benchmark suite against
-  idiomatic C and Rust (`benchmarks/zc_vs_c_vs_rust_brutal.py`). Use when
+  idiomatic C and Rust (`benchmarks/zc_vs_c_vs_rust.py`). Use when
   evaluating performance claims, diagnosing ZC vs C/Rust regressions, or adding
   new compiler/runtime benchmarks.
 ---
@@ -12,7 +12,7 @@ description: >-
 ## 1. Execution & Baselines
 - Run the full suite from the repo root:
   ```bash
-  python3 benchmarks/zc_vs_c_vs_rust_brutal.py
+  python3 benchmarks/zc_vs_c_vs_rust.py
   ```
 - Required compiler flags for fair baselines:
   - **C:** `gcc -O3 -march=native` (or Clang equivalent)

@@ -1,6 +1,6 @@
 /*
  * test_sparse_sdf.c — End-to-End Verification & Real Benchmarks for ZC Wave 4
- *                     Flagship 2 (`csrc/zcvid_sparse_sdf.h`: Dynamic 1-Lipschitz
+ *                     Flagship 2 (`csrc/zc_sparse_sdf.h`: Dynamic 1-Lipschitz
  *                     Sparse Brick Clipmap SDF + Confidence-Guided Adaptive
  *                     Quadtree/Octree Refinement)
  *
@@ -16,7 +16,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "zcvid_sparse_sdf.h"
+#include "zc_sparse_sdf.h"
 
 #include <assert.h>
 #include <stdio.h>

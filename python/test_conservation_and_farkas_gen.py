@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 test_conservation_and_farkas_gen.py - Exact Verification Suite for:
-  1. Conservation-law fixed-anchor tight bounds (`lean4/ZcvidConservationMemoryOpt.lean`),
-  2. Lean 4 -> C11 SHA-256 byte-for-byte parity (`lean4/ZcvidFarkasCertGen.lean` ->
-     `csrc/zcvid_farkas_cert_gen.h`),
+  1. Conservation-law fixed-anchor tight bounds (`lean4/ZcConservationMemoryOpt.lean`),
+  2. Lean 4 -> C11 SHA-256 byte-for-byte parity (`lean4/ZcFarkasCertGen.lean` ->
+     `csrc/zc_farkas_cert_gen.h`),
   3. End-to-end cross-check of ALL 38 Farkas certificates emitted by
-     `bin/zc --emit-proof-cert examples/11_zc_beyond_c_breakthroughs.zc` through BOTH
+     `bin/zc --emit-proof-cert examples/11_soa_simd_magic_div.zc` through BOTH
      `python/verify_farkas_cert.py` AND the Lean-4-generated C11 verifier compiled
      with UBSan + ASan.
 
@@ -232,15 +232,15 @@ def test_conservation_tight_bounds() -> None:
 
 def test_lean_header_sha256_parity() -> str:
     lean_bin = find_lean()
-    lean_src = ROOT / "lean4" / "ZcvidFarkasCertGen.lean"
-    checked_in = ROOT / "csrc" / "zcvid_farkas_cert_gen.h"
+    lean_src = ROOT / "lean4" / "ZcFarkasCertGen.lean"
+    checked_in = ROOT / "csrc" / "zc_farkas_cert_gen.h"
     assert checked_in.exists(), f"Missing generated header: {checked_in}"
 
     checked_bytes = checked_in.read_bytes()
     assert b"\r" not in checked_bytes, "Generated header contains CR bytes (must be strict LF)!"
 
     with tempfile.TemporaryDirectory(prefix="zc_farkas_gen_") as td:
-        regen_path = Path(td) / "zcvid_farkas_cert_gen.h"
+        regen_path = Path(td) / "zc_farkas_cert_gen.h"
         r_out = subprocess.run(
             [lean_bin, "--run", str(lean_src), "--out", str(regen_path)],
             capture_output=True,
@@ -264,7 +264,7 @@ def test_lean_header_sha256_parity() -> str:
             f"SHA-256 mismatch: checked-in={sha_checked} vs regen={sha_regen}"
         )
 
-    print(f"[PASS] Suite 2: Exact SHA-256 parity for csrc/zcvid_farkas_cert_gen.h ({sha_checked})")
+    print(f"[PASS] Suite 2: Exact SHA-256 parity for csrc/zc_farkas_cert_gen.h ({sha_checked})")
     return sha_checked
 
 
@@ -290,7 +290,7 @@ def _emit_c11_cert_harness(certs) -> str:
         "#include <stddef.h>",
         "#include <stdint.h>",
         "#include <stdio.h>",
-        '#include "zcvid_farkas_cert_gen.h"',
+        '#include "zc_farkas_cert_gen.h"',
         "",
         "int main(void) {",
         "    size_t verified = 0u;",
@@ -615,7 +615,7 @@ def _emit_c11_cert_harness(certs) -> str:
 
 def test_all_38_zc_certs_dual_verified() -> None:
     zc_bin = ROOT / "bin" / "zc"
-    example_zc = ROOT / "examples" / "11_zc_beyond_c_breakthroughs.zc"
+    example_zc = ROOT / "examples" / "11_soa_simd_magic_div.zc"
     assert zc_bin.exists(), f"Missing zc binary: {zc_bin}"
     assert example_zc.exists(), f"Missing example: {example_zc}"
 

@@ -1,6 +1,6 @@
 /*
  * test_clifford_vq.c — Exhaustive Verification & Honest True-bpw Benchmark Suite
- *                      for `csrc/zcvid_clifford_vq.h` (Wave 6 Pillar 4).
+ *                      for `csrc/zc_clifford_vq.h` (Wave 6 Pillar 4).
  *
  * Strict ISO C11:
  *   - ZERO malloc/calloc/realloc/free/<stdlib.h>/<math.h>
@@ -21,7 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_clifford_vq.h"
+#include "zc_clifford_vq.h"
 
 /* Deterministic xorshift64* PRNG (zero <stdlib.h>, zero <math.h>). */
 static uint64_t g_rng_state = UINT64_C(0x9E3779B97F4A7C15);

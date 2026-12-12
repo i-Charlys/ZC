@@ -1,6 +1,6 @@
 /*
  * test_vm_graph.c - Standalone strict C11 verification for
- *                   zcvid_vm_graph.h (zero-malloc two-tier virtual memory graph).
+ *                   zc_vm_graph.h (zero-malloc two-tier virtual memory graph).
  */
 
 #include <assert.h>
@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_vm_graph.h"
+#include "zc_vm_graph.h"
 
 static void test_tier0_promotion_tier1_and_subtree(void) {
     static ZcVmGraph g;

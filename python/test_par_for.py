@@ -2,10 +2,10 @@
 """Exact Verification Harness for ZC 5.0 Proof-Carrying Automatic Parallelization.
 
 Verifies all 4 layers end-to-end:
-  1. Pure Lean 4.36.0 Core proofs (`lean4/ZcvidParForCert.lean`):
+  1. Pure Lean 4.36.0 Core proofs (`lean4/ZcParForCert.lean`):
      exit 0, 0 warnings, 0 sorry/sorryAx, axioms strictly in {propext, Classical.choice, Quot.sound}.
   2. Static 0-malloc / 0-stdlib / 0-float audit on:
-     `csrc/zcvid_par_for.h`, `csrc/test_par_for.c`, and `python/test_par_for.py`.
+     `csrc/zc_par_for.h`, `csrc/test_par_for.c`, and `python/test_par_for.py`.
   3. C11 multi-core tests & real Apple M1 speedup benchmark (`csrc/test_par_for.c`)
      under BOTH strict ISO C11 `-O3 -Wpedantic -pthread` AND
      UBSan+ASan (`-fsanitize=undefined,address -fno-sanitize-recover=all -pthread`).
@@ -32,8 +32,8 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
-LEAN_FILE = ROOT / "lean4" / "ZcvidParForCert.lean"
-C_HEADER = ROOT / "csrc" / "zcvid_par_for.h"
+LEAN_FILE = ROOT / "lean4" / "ZcParForCert.lean"
+C_HEADER = ROOT / "csrc" / "zc_par_for.h"
 C_TEST = ROOT / "csrc" / "test_par_for.c"
 PY_SELF = ROOT / "python" / "test_par_for.py"
 
@@ -192,7 +192,7 @@ def run_static_audits() -> None:
     audit_c_file(C_HEADER)
     audit_c_file(C_TEST)
     audit_python_file(PY_SELF)
-    print("[PASS] Static 0-malloc / 0-stdlib / 0-float audit (zcvid_par_for.h, test_par_for.c, test_par_for.py)")
+    print("[PASS] Static 0-malloc / 0-stdlib / 0-float audit (zc_par_for.h, test_par_for.c, test_par_for.py)")
 
 
 # ============================================================================
@@ -417,7 +417,7 @@ def verify_thm5_chunk_partition() -> None:
 
 
 def py_farkas_has_conflict(a1: int, b1: int, a2: int, b2: int, lo: int, hi: int) -> tuple[bool, tuple[int, int, int] | None]:
-    """Exact Python mirror of `zc_farkas_check_pair` in `csrc/zcvid_par_for.h`."""
+    """Exact Python mirror of `zc_farkas_check_pair` in `csrc/zc_par_for.h`."""
     span = hi - lo
     if span <= 1:
         return False, None

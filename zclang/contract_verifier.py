@@ -4,7 +4,7 @@ Pure Python stdlib only (exact `fractions.Fraction` / `int` math — ZERO floats
 
 Verification Architecture:
   1. Exact Rational Two-Phase Bland Simplex Farkas solver (`python/verify_farkas_cert.py`).
-  2. Sound Chvátal-Gomory Integer Cuts (`cgCut_sound` in `lean4/ZcvidContractCert.lean`):
+  2. Sound Chvátal-Gomory Integer Cuts (`cgCut_sound` in `lean4/ZcContractCert.lean`):
      closes integer linear integrality gaps (e.g. `2*x <= 1 and 2*x >= 0 => x == 0`)
      with machine-checkable integer certificates `(p >= 0, q > 0)`.
   3. Three Honest Tiers:
@@ -4308,7 +4308,7 @@ def _check_cg_cut(A: List[List[int]], b: List[int], cut: Dict[str, Any]) -> bool
 def verify_contract_cert_bundle(bundle: Dict[str, Any]) -> bool:
     """Independent exact-integer verifier for ZC Proof Certificate Bundles (v1 & v2).
 
-    Mirrors `lean4/ZcvidFarkasCertBce.lean` and `lean4/ZcvidContractCert.lean` (`cgCut_sound`).
+    Mirrors `lean4/ZcFarkasCertBce.lean` and `lean4/ZcContractCert.lean` (`cgCut_sound`).
     Zero solver dependency, zero floating-point operations!
     """
     farkas = _get_farkas_mod()

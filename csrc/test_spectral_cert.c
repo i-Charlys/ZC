@@ -1,6 +1,6 @@
 /*
  * test_spectral_cert.c — Exhaustive Verification & Benchmark Suite for
- *                        `csrc/zcvid_spectral_cert.h`.
+ *                        `csrc/zc_spectral_cert.h`.
  *
  * Strict ISO C11:
  *   - ZERO malloc/calloc/realloc/free/<stdlib.h>
@@ -21,7 +21,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "zcvid_spectral_cert.h"
+#include "zc_spectral_cert.h"
 
 static int64_t now_ns(void) {
     struct timespec ts;

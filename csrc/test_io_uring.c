@@ -17,8 +17,8 @@
 #define _GNU_SOURCE
 #endif
 
-#include "zcvid_io_uring.h"
-#include "zcvid_syscall_batch.h"
+#include "zc_io_uring.h"
+#include "zc_syscall_batch.h"
 
 #include <arpa/inet.h>
 #include <assert.h>

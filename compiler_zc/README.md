@@ -39,7 +39,7 @@ Via the canonical `./bin/zc` driver (auto-builds & caches `.zc-cache/zc1/`):
 ./bin/zc selfhost build -o /tmp/zc1
 
 # Compile & run any ZC v1.0 program via the native self-hosted compiler
-./bin/zc --selfhost --strict-syntax --run examples/12_neural_kkrieger_pure.zc
+./bin/zc --selfhost --strict-syntax --run examples/12_neural_synth_64kb.zc
 ```
 
 Or invoke `zc1` directly:

@@ -1,7 +1,7 @@
 // std/dbsp.zc — ZC 2.0 Zero-Malloc Algebraic DBSP & State-Partitioned Table Runtime
 
-cimport "zcvid_dbsp.h"
-cimport "zcvid_table_state.h"
+cimport "zc_dbsp.h"
+cimport "zc_table_state.h"
 
 pub const DBSP_OK: i32 := 0i32
 pub const DBSP_ERR_ARG: i32 := -1i32

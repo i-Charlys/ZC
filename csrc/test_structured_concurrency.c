@@ -33,7 +33,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "zcvid_structured_concurrency.h"
+#include "zc_structured_concurrency.h"
 
 /* =========================================================================
  * S1: Lexical Fork-Join, Static Concurrent Typechecker & DRF/Fallback

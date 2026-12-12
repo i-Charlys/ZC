@@ -36,7 +36,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "zcvid_algebraic_layout.h"
+#include "zc_algebraic_layout.h"
 
 /* Static storage: zero heap allocation, safe under ASan/UBSan stack limits. */
 static ZcAosParticle           g_aos[ZC_LAYOUT_PARTICLE_CAP];

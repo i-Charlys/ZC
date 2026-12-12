@@ -17,9 +17,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zcvid_recursion_closures.h"
-#include "zcvid_region_dps.h"
-#include "zcvid_aara_stack.h"
+#include "zc_recursion_closures.h"
+#include "zc_region_dps.h"
+#include "zc_aara_stack.h"
 
 /* Deterministic xorshift64* PRNG (zero libc rand variance) */
 static uint64_t rng_next(uint64_t *state) {

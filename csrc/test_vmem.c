@@ -1,6 +1,6 @@
 /*
  * test_vmem.c - Comprehensive C11 Tests & Honest Zero-Copy MMU Benchmark
- *               for ZC 4.0 (csrc/zcvid_vmem.h)
+ *               for ZC 4.0 (csrc/zc_vmem.h)
  *
  * Strictly ISO C11:
  *   - ZERO dynamic C heap calls (never includes <stdlib.h>)
@@ -10,7 +10,7 @@
  *       * -std=c11 -O1 -g -fsanitize=undefined,address -fno-sanitize-recover=all
  */
 
-#include "zcvid_vmem.h"
+#include "zc_vmem.h"
 
 #include <inttypes.h>
 #include <stdio.h>

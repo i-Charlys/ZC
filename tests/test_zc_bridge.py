@@ -550,7 +550,7 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
 }
 """
     csrc_dir = REPO_ROOT / "csrc"
-    assert (csrc_dir / "zcvid_bridge_shm.h").is_file(), "csrc/zcvid_bridge_shm.h must exist"
+    assert (csrc_dir / "zc_bridge_shm.h").is_file(), "csrc/zc_bridge_shm.h must exist"
 
     for mode, c_mode_const, expect_flag in (
         ("shm-trusted", "ZC_BRIDGE_MODE_SHM_TRUSTED", "ZC_BRIDGE_FLAG_NONE"),
@@ -607,7 +607,7 @@ pub fn calc_notional(m: OrderMsg) -> i64 {
             else:
                 assert "zc_bridge_ffi_recv_trusted_copy" in rs_code
 
-            # Live C11 execution of generated header + generated C shim + csrc/zcvid_bridge_shm.h!
+            # Live C11 execution of generated header + generated C shim + csrc/zc_bridge_shm.h!
             driver_c = tmp / "run_shm.c"
             untrusted_key_setup = (
                 "    /* SHM_UNTRUSTED fails closed without a PolyMAC/ZC-HALT key */\n"
@@ -821,7 +821,7 @@ def test_polymac_bit_exact_python_c11_rust_parity() -> None:
 
         # Compile C11 test verifying Python == C11 runtime == exact Rust expression mirror for all vectors!
         c_lines = [
-            '#include "zcvid_bridge_shm.h"',
+            '#include "zc_bridge_shm.h"',
             "#include <assert.h>",
             "#include <stdint.h>",
             "#include <string.h>",

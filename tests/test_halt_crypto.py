@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Comprehensive verification suite for Wave 1 (`wave1-crypto-bridge`):
-  - `csrc/zcvid_crypto.h` (RFC 8439 ChaCha20 + ZC-HALT Tower-Field F_{2^128} AEAD +
+  - `csrc/zc_crypto.h` (RFC 8439 ChaCha20 + ZC-HALT Tower-Field F_{2^128} AEAD +
     Keyless Cauchy FEC Tag Synthesis + CLDSM Epoch Pad)
   - `csrc/zcrudp_dma_wrap.h` (Dynamic OS page size 4K/16K/64K/2M + 32-bit extents +
     Real ZC-HALT AEAD & Lean `zc_zcv_validate` Pass-1 Before-Mutation)
-  - `lean4/ZcvidHaltCryptoCert.lean` (Pure Lean 4.36.0 Core, 0 imports, 0 warnings, 0 sorry)
+  - `lean4/ZcHaltCryptoCert.lean` (Pure Lean 4.36.0 Core, 0 imports, 0 warnings, 0 sorry)
 
 Stdlib-only Python 3 (zero float decisions).
 """
@@ -77,22 +77,22 @@ def run_checked(cmd: list[str], label: str, require_empty_stderr: bool = False) 
 
 
 # ============================================================================
-# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcvidHaltCryptoCert.lean`)
+# Suite 1: Lean 4.36.0 Pure Core Verification (`lean4/ZcHaltCryptoCert.lean`)
 # ============================================================================
 
 def suite_1_lean4_halt_cert() -> None:
     lean = find_lean4()
-    fpath = LEAN_DIR / "ZcvidHaltCryptoCert.lean"
+    fpath = LEAN_DIR / "ZcHaltCryptoCert.lean"
     assert fpath.is_file(), f"Missing Lean module: {fpath}"
 
     raw_src = fpath.read_text(encoding="utf-8")
     code_src = strip_lean_comments(raw_src)
     assert not re.search(r"^\s*import\s+", code_src, re.MULTILINE), (
-        "ZcvidHaltCryptoCert.lean must be standalone pure Lean 4 Core (0 imports)"
+        "ZcHaltCryptoCert.lean must be standalone pure Lean 4 Core (0 imports)"
     )
-    assert not re.search(r"\bsorry\b", code_src), "ZcvidHaltCryptoCert.lean contains 'sorry'"
+    assert not re.search(r"\bsorry\b", code_src), "ZcHaltCryptoCert.lean contains 'sorry'"
 
-    out = run_checked([lean, str(fpath)], "lean4:ZcvidHaltCryptoCert.lean", require_empty_stderr=True)
+    out = run_checked([lean, str(fpath)], "lean4:ZcHaltCryptoCert.lean", require_empty_stderr=True)
     assert "warning:" not in out.lower(), f"Lean emitted warnings:\n{out}"
     assert "sorryAx" not in out, f"Lean depends on sorryAx:\n{out}"
 
@@ -133,7 +133,7 @@ def suite_1_lean4_halt_cert() -> None:
 
     all_used = sorted({ax for s in thm_axioms.values() for ax in s})
     print(
-        f"[PASS] Suite 1 (Lean 4.36.0 ZcvidHaltCryptoCert.lean): {len(thm_axioms)} audited "
+        f"[PASS] Suite 1 (Lean 4.36.0 ZcHaltCryptoCert.lean): {len(thm_axioms)} audited "
         f"theorems, 0 warnings, 0 sorry, axioms={all_used}"
     )
 
@@ -151,7 +151,7 @@ def suite_2_static_audits() -> None:
     }
     banned_headers = (r"<\s*stdlib\.h\s*>", r"<\s*math\.h\s*>")
 
-    for fname in ("zcvid_crypto.h", "zcrudp_dma_wrap.h"):
+    for fname in ("zc_crypto.h", "zcrudp_dma_wrap.h"):
         fpath = CSRC_DIR / fname
         assert fpath.is_file(), f"Missing C header: {fpath}"
         code = strip_c_comments_and_strings(fpath.read_text(encoding="utf-8"))
@@ -162,9 +162,9 @@ def suite_2_static_audits() -> None:
                 f"{fname} contains banned token `{tok}`"
             )
 
-    crypto_code = strip_c_comments_and_strings((CSRC_DIR / "zcvid_crypto.h").read_text(encoding="utf-8"))
+    crypto_code = strip_c_comments_and_strings((CSRC_DIR / "zc_crypto.h").read_text(encoding="utf-8"))
     for os_hdr in ("unistd.h", "windows.h", "sys/"):
-        assert os_hdr not in crypto_code, f"zcvid_crypto.h must have zero OS headers ({os_hdr})"
+        assert os_hdr not in crypto_code, f"zc_crypto.h must have zero OS headers ({os_hdr})"
 
     dma_raw = (CSRC_DIR / "zcrudp_dma_wrap.h").read_text(encoding="utf-8")
     assert "sysconf(_SC_PAGESIZE)" in dma_raw
@@ -173,7 +173,7 @@ def suite_2_static_audits() -> None:
     assert "zcrudp_aead_open_and_commit" in dma_raw
     assert "zc_zcv_validate" in dma_raw
 
-    print("[PASS] Suite 2 (Static Audits): zcvid_crypto.h & zcrudp_dma_wrap.h hygiene verified")
+    print("[PASS] Suite 2 (Static Audits): zc_crypto.h & zcrudp_dma_wrap.h hygiene verified")
 
 
 # ============================================================================
@@ -400,7 +400,7 @@ def suite_4_c11_crypto_and_dma_harness(vec_ct: bytes, vec_tag: bytes) -> None:
     tag_hex = ", ".join(f"0x{b:02X}u" for b in vec_tag)
 
     c_src = f"""
-#include "zcvid_crypto.h"
+#include "zc_crypto.h"
 #include "zcrudp_dma_wrap.h"
 
 #include <assert.h>
@@ -756,8 +756,8 @@ int main(void) {{
         src = tmp / "test_halt_harness.c"
         src.write_text(c_src, encoding="utf-8")
 
-        # 4a. Empty-TU header hygiene for zcvid_crypto.h & zcrudp_dma_wrap.h
-        for hdr in ("zcvid_crypto.h", "zcrudp_dma_wrap.h"):
+        # 4a. Empty-TU header hygiene for zc_crypto.h & zcrudp_dma_wrap.h
+        for hdr in ("zc_crypto.h", "zcrudp_dma_wrap.h"):
             etu = tmp / f"empty_{hdr}.c"
             etu.write_text(f'#include "{hdr}"\n', encoding="utf-8")
             run_checked(

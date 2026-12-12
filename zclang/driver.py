@@ -1,4 +1,4 @@
-"""End-to-end ZcLang compiler driver & CLI (`docs/ZC_SYNTAX.md`)."""
+"""End-to-end ZcLang compiler driver & CLI (`docs/syntax.md`)."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Pass 5: Strict ISO C11 Code Generator over `csrc/zclang_rt.h` (`docs/ZC_SYNTAX.md`)."""
+"""Pass 5: Strict ISO C11 Code Generator over `csrc/zclang_rt.h` (`docs/syntax.md`)."""
 
 from __future__ import annotations
 
@@ -3245,13 +3245,13 @@ class _C11Codegen:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
         lines.append('#include "zclang_rt.h"')
         if self.uses_dag_wire_validator:
-            lines.append('#include "zcvid_zerocopy_validator_gen.h"')
+            lines.append('#include "zc_zerocopy_validator_gen.h"')
         if self.uses_gpu_runtime:
-            lines.append('#include "zcvid_gpu_runtime.h"')
+            lines.append('#include "zc_gpu_runtime.h"')
         if self.uses_zc20_tables:
-            lines.append('#include "zcvid_table_state.h"')
+            lines.append('#include "zc_table_state.h"')
         if self.uses_zc20_dbsp:
-            lines.append('#include "zcvid_dbsp.h"')
+            lines.append('#include "zc_dbsp.h"')
         for chdr in self.prog.cimport_headers:
             lines.append(f'#include "{chdr}"')
         lines.append("")
@@ -18936,7 +18936,7 @@ class _C11Codegen:
         sl_rw = self._c_slice_type(U8_TY, True)
 
         if winfo.schema == "dag":
-            # Directly invoke Lean 4.36.0 generated O(N) validator (`csrc/zcvid_zerocopy_validator_gen.h`)!
+            # Directly invoke Lean 4.36.0 generated O(N) validator (`csrc/zc_zerocopy_validator_gen.h`)!
             v_lines = [
                 f"static ZC_RT_UNUSED {c_val_res} {prefix}_validate({sl_ro} buf) {{",
                 f"    {c_val_res} res;",

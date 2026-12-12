@@ -8,8 +8,8 @@ Exact Python stdlib Verification Suite for Brique 5:
 Strict constraints:
   - Python standard library ONLY (zero numpy, zero third-party packages).
   - Exact arbitrary-precision `int` and `fractions.Fraction` ONLY (zero float decisions).
-  - Byte-for-byte ABI mirror of `lean4/ZcvidCertifiedFlatComp.lean` and
-    `csrc/zcvid_certified_flat_comp.h`.
+  - Byte-for-byte ABI mirror of `lean4/ZcCertifiedFlatComp.lean` and
+    `csrc/zc_certified_flat_comp.h`.
 """
 
 from __future__ import annotations

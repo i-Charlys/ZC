@@ -5,8 +5,8 @@ Optimal O(log n) Scheduling & VM, and Schorr-Waite O(1)-Stack Traversal over
 Packed Signed `int32_t` Relative Offsets).
 
 Uses ONLY Python standard library (`fractions.Fraction`, arbitrary-precision `int`;
-ZERO `numpy`, ZERO floating-point decisions). Mirrors `lean4/ZcvidRecursionClosures.lean`
-and `csrc/zcvid_recursion_closures.h`.
+ZERO `numpy`, ZERO floating-point decisions). Mirrors `lean4/ZcRecursionClosures.lean`
+and `csrc/zc_recursion_closures.h`.
 
 Suites:
   1. Reynolds Closure Defunctionalization (300 random nested closures x 10 inputs =

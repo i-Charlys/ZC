@@ -2,11 +2,11 @@
 """Quorum11, CodebookU8 & Exact Spectral Stability Verification Suite.
 
 Stdlib-only Python 3 verifier:
-  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcvidQuorumSpectral.lean`):
+  1. Lean 4.36.0 pure Core proof verification (`lean4/ZcQuorumSpectral.lean`):
      0 imports, 0 errors, 0 warnings, 0 `sorry`/`sorryAx`, `#print axioms`
      strictly within `{propext, Classical.choice, Quot.sound}`.
   2. Static zero-malloc / zero-`<stdlib.h>` / zero-`<math.h>` / zero-POSIX /
-     zero-`__int128` portability audit on `csrc/zcvid_quorum_spectral.h`,
+     zero-`__int128` portability audit on `csrc/zc_quorum_spectral.h`,
      exact C <-> Lean constant cross-verification, and zero-`mut` canonical
      syntax audit on `stdlib/std/quorum.zc`.
   3. Empty-TU header hygiene check (`-std=c11 -O3 -Wall -Wextra -Werror
@@ -133,7 +133,7 @@ def parse_lean_list_ints(src: str, def_name: str) -> list[int]:
 
 def suite_1_lean4_proofs() -> None:
     lean = find_lean()
-    path = LEAN_DIR / "ZcvidQuorumSpectral.lean"
+    path = LEAN_DIR / "ZcQuorumSpectral.lean"
     assert path.is_file(), f"Missing Lean module {path}"
     raw = path.read_text(encoding="utf-8")
     assert "import " not in raw, f"{path.name} must have 0 imports (pure Lean 4.36.0 Core)"
@@ -176,7 +176,7 @@ def suite_1_lean4_proofs() -> None:
 
 
 def suite_2_static_audit() -> None:
-    hdr = CSRC_DIR / "zcvid_quorum_spectral.h"
+    hdr = CSRC_DIR / "zc_quorum_spectral.h"
     assert hdr.is_file(), f"Missing {hdr}"
     raw_hdr = hdr.read_text(encoding="utf-8")
     code = strip_c_comments_and_strings(raw_hdr)
@@ -222,7 +222,7 @@ def suite_2_static_audit() -> None:
         assert required_sym in raw_hdr, f"{hdr.name} missing required symbol {required_sym}"
 
     # Exact C <-> Lean <-> algebraic reference constant verification (0 drift!).
-    lean_raw = (LEAN_DIR / "ZcvidQuorumSpectral.lean").read_text(encoding="utf-8")
+    lean_raw = (LEAN_DIR / "ZcQuorumSpectral.lean").read_text(encoding="utf-8")
     h11_ref = build_h11_reference()
     h11_punc_ref = [x >> 1 for x in h11_ref]
 
@@ -264,7 +264,7 @@ def suite_3_empty_tu_hygiene() -> None:
         tu_c = Path(td) / "empty_tu.c"
         tu_o = Path(td) / "empty_tu.o"
         tu_c.write_text(
-            '#include "zcvid_quorum_spectral.h"\n'
+            '#include "zc_quorum_spectral.h"\n'
             "int zc_quorum_spectral_empty_tu_anchor(void) { return 0; }\n",
             encoding="utf-8",
         )

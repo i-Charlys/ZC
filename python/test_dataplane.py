@@ -5,7 +5,7 @@ Enforces:
   - Python 3 standard library ONLY (ZERO numpy, ZERO float literals or float() casts).
   - Exact arbitrary-precision `int` and `fractions.Fraction` arithmetic.
   - Static zero-malloc / zero-libxdp / C11 atomic & API audit of
-    `csrc/zcvid_dataplane.h` and `csrc/test_dataplane.c`.
+    `csrc/zc_dataplane.h` and `csrc/test_dataplane.c`.
   - Exact Python model check of 4-ring power-of-2 wrap-around across
     `UINT32_MAX - 5 .. UINT32_MAX + 5` and 5-state frame conservation + `-EBUSY`
     close invariant.
@@ -13,7 +13,7 @@ Enforces:
       1. Strict ISO C11 (`-std=c11 -O3 -Wall -Wextra -Werror -Wpedantic -UNDEBUG -pthread`)
       2. UBSan + ASan (`-fsanitize=undefined,address -fno-sanitize-recover=all -g -O1 ...`)
       3. Portable non-AF_XDP (`-DZC_AF_XDP_DISABLE`)
-      4. Late-include order test (`<stdio.h>`/`<stdint.h>` before `zcvid_dataplane.h` + `-D_GNU_SOURCE`)
+      4. Late-include order test (`<stdio.h>`/`<stdint.h>` before `zc_dataplane.h` + `-D_GNU_SOURCE`)
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def strip_c_comments_and_strings(src: str) -> str:
 
 def suite_1_static_audit() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    header_path = repo_root / "csrc" / "zcvid_dataplane.h"
+    header_path = repo_root / "csrc" / "zc_dataplane.h"
     ctest_path = repo_root / "csrc" / "test_dataplane.c"
 
     assert header_path.is_file(), f"Missing {header_path}"
@@ -83,7 +83,7 @@ def suite_1_static_audit() -> None:
     hdr_raw = header_path.read_text(encoding="utf-8")
     hdr_code = strip_c_comments_and_strings(hdr_raw)
     assert not re.search(r"#\s*include\s*<stdlib\.h>", hdr_code), (
-        "zcvid_dataplane.h must never include <stdlib.h>"
+        "zc_dataplane.h must never include <stdlib.h>"
     )
     required_symbols = (
         # Part 1: ZcMappedFile
@@ -426,7 +426,7 @@ def suite_2_exact_4ring_conservation_model() -> None:
 LATE_INCLUDE_C = r"""
 #include <stdio.h>
 #include <stdint.h>
-#include "zcvid_dataplane.h"
+#include "zc_dataplane.h"
 #include <assert.h>
 
 int main(void) {
@@ -475,7 +475,7 @@ def suite_3_c11_compiler_matrix() -> None:
         tmp_path = Path(tmp)
 
         if os.name == "nt":
-            # Windows (MinGW GCC): test Win32 VirtualAlloc/CreateFileMappingA path in zcvid_dataplane.h
+            # Windows (MinGW GCC): test Win32 VirtualAlloc/CreateFileMappingA path in zc_dataplane.h
             late_c = tmp_path / "win32_dp.c"
             late_c.write_text(LATE_INCLUDE_C, encoding="utf-8")
             bin_win = tmp_path / "win32_dp.exe"
@@ -581,7 +581,7 @@ def suite_3_c11_compiler_matrix() -> None:
         assert "ALL C11 DATAPLANE SUITES PASSED" in run_noxdp.stdout
         assert "ZC_AF_XDP_DISABLE" in run_noxdp.stdout
 
-        # 4. Late-include order test (<stdio.h>/<stdint.h> BEFORE zcvid_dataplane.h with -D_GNU_SOURCE)
+        # 4. Late-include order test (<stdio.h>/<stdint.h> BEFORE zc_dataplane.h with -D_GNU_SOURCE)
         late_c = tmp_path / "late_include.c"
         late_c.write_text(LATE_INCLUDE_C, encoding="utf-8")
         bin_late = tmp_path / "late_include"

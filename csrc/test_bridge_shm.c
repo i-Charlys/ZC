@@ -1,6 +1,6 @@
 /*
  * test_bridge_shm.c — Comprehensive Adversarial & Benchmark Suite for
- *                     `csrc/zcvid_bridge_shm.h` (Milestone 2 Runtime)
+ *                     `csrc/zc_bridge_shm.h` (Milestone 2 Runtime)
  *
  * Zero malloc / zero <stdlib.h> / zero float.
  * Strict ISO C11:
@@ -8,7 +8,7 @@
  *   -std=c11 -O1 -g -fsanitize=undefined,address -fno-sanitize-recover=all -Wpedantic
  */
 
-#include "zcvid_bridge_shm.h"
+#include "zc_bridge_shm.h"
 
 #include <assert.h>
 #include <stdio.h>

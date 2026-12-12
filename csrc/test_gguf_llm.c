@@ -1,6 +1,6 @@
 /*
  * test_gguf_llm.c — End-to-End Verification & Real Benchmarks for ZC Wave 3 Flagship B
- *                   (`csrc/zcvid_gguf.h`: Zero-Copy GGUF v3 + Compact BPE + Live 19 KB
+ *                   (`csrc/zc_gguf.h`: Zero-Copy GGUF v3 + Compact BPE + Live 19 KB
  *                    Bridge Grammar Bitmask + PolarQuant KV + u4/BITCOS/T-MAC LLM Engine)
  *
  * Strictly ISO C11:
@@ -10,8 +10,8 @@
  *   - Portable across Linux GCC/Clang, macOS ARM64 Clang, Windows MSVC (/W4), Windows MinGW
  */
 
-/* Include zcvid_gguf.h FIRST so POSIX feature-test macros activate before system headers. */
-#include "zcvid_gguf.h"
+/* Include zc_gguf.h FIRST so POSIX feature-test macros activate before system headers. */
+#include "zc_gguf.h"
 
 #include <assert.h>
 #include <stdio.h>

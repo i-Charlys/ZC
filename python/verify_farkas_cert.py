@@ -7,7 +7,7 @@ Pure Python standard library only (`fractions.Fraction` / `int`, ZERO `numpy`, Z
 
 Structure:
   Part 1 (~75 lines): TINY TRUSTED INDEPENDENT VERIFIER (`verify_cert_bundle`)
-                      mirroring `lean4/ZcvidFarkasCertBce.lean` line-for-line.
+                      mirroring `lean4/ZcFarkasCertBce.lean` line-for-line.
   Part 2:             Exact Rational Two-Phase Bland Simplex Farkas LP Solver
                       (`solve_farkas_upper`, `solve_farkas_lower`, `solve_farkas_infeasible`,
                       and bundle generators).
@@ -24,7 +24,7 @@ import sys
 
 # =============================================================================
 # PART 1: TINY TRUSTED INDEPENDENT VERIFIER (<80 lines, exact `int` only)
-# Mirrors `lean4/ZcvidFarkasCertBce.lean` line-for-line (zero solver dependency).
+# Mirrors `lean4/ZcFarkasCertBce.lean` line-for-line (zero solver dependency).
 # =============================================================================
 
 def _is_int(v):
