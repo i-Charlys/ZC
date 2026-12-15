@@ -73,6 +73,7 @@ class Program(AstNode):
     cimport_headers: Tuple[str, ...] = ()
     csource_files: Tuple[str, ...] = ()
     link_libs: Tuple[str, ...] = ()
+    private_symbol_origins: Tuple[Tuple[str, str, str, str], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +132,7 @@ class Field(AstNode):
     type_expr: TypeExpr
     span: SourceSpan
     is_pub: bool = False
+    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +210,7 @@ class Param(AstNode):
     span: SourceSpan
     is_self: bool = False
     by_ref: bool = False
+    is_const_type: bool = False
 
 
 @dataclass(frozen=True)
@@ -313,6 +316,7 @@ class ImplBlock(TopItem):
     target_name: str
     methods: Tuple[FnDef, ...]
     span: SourceSpan
+    target_type_args: Tuple[Union[TypeExpr, int], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +465,7 @@ class FixedArrayType(TypeExpr):
     elem: TypeExpr
     size: Union[int, str]
     span: SourceSpan
+    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -479,6 +484,7 @@ class VarArrayType(TypeExpr):
     elem: TypeExpr
     span: SourceSpan
     cap: Optional[Union[int, str]] = None
+    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -1124,6 +1130,7 @@ class PathExpr(Expr):
     qualifier: str
     member: str
     span: SourceSpan
+    type_args: Tuple[Union[TypeExpr, int], ...] = ()
 
 
 @dataclass(frozen=True)

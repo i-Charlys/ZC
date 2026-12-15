@@ -80,9 +80,11 @@ from zclang.ast import (
     VarPat,
     WhileStmt,
 )
-from zclang.errors import RelatedSpan, SourceSpan, ZcError
+from zclang.errors import EXIT_AARA, RelatedSpan, SourceSpan, ZcError
 from zclang.qtt_regions import QttRegionReport
 from zclang.typesys import (
+    MAX_STACK_FRAME_BYTES,
+    MAX_STATIC_BSS_BYTES,
     ZC_IM_CELL_BYTES,
     ChanTy,
     EnumTy,
@@ -92,11 +94,14 @@ from zclang.typesys import (
     OptionTy,
     PrimTy,
     SliceTy,
+    StructTy,
     TupleTy,
     Type,
     TypeCheckResult,
     VarArrayTy,
     c_size_estimate,
+    checked_static_byte_size,
+    format_byte_size,
     int_type_bounds,
     is_int_type,
     is_scalar,
@@ -1781,12 +1786,211 @@ class _AaraVerifier:
             cert = self._analyze_and_solve_fn(self.fn_defs[fn_name])
             self.certs[fn_name] = cert
 
+        # F14: enforce per-function/call-chain stack frame cap (4 MiB) & cumulative static BSS cap (256 MiB)
+        self._check_static_stack_and_bss_limits(ordered, adj)
+
         # Preserve original program declaration order in final dict
         in_order: Dict[str, FnAaraCertificate] = {}
         for item in self.prog.items:
             if isinstance(item, FnDef):
                 in_order[item.name] = self.certs[item.name]
         return AaraCertificateReport(functions=in_order)
+
+    def _check_static_stack_and_bss_limits(
+        self, ordered: Sequence[str], adj: Dict[str, Set[str]]
+    ) -> None:
+        """Enforce F14: per-function & call-chain C stack cap (4 MiB) and cumulative static BSS cap (256 MiB)."""
+        local_frame: Dict[str, int] = {}
+        local_const_bss = 0
+
+        for fn_name in ordered:
+            fdef = self.fn_defs[fn_name]
+            finfo = self.tc.fns[fn_name]
+            frame_bytes = _FRAME_CALL_BYTES
+            for p in finfo.params:
+                if not p.by_ref:
+                    frame_bytes += checked_static_byte_size(p.ty, self.tc.enums, self.tc.structs)
+
+            largest_temp = 0
+
+            def _scan_expr_temps(e: Optional[Expr], *, is_let_init: bool = False) -> None:
+                nonlocal largest_temp
+                if e is None:
+                    return
+                if not is_let_init and isinstance(e, (ArrayRepeatExpr, ArrayLitExpr, ArrayFillExpr)):
+                    ety = self.tc.expr_types.get(id(e))
+                    if isinstance(ety, FixedArrayTy):
+                        tsz = checked_static_byte_size(ety, self.tc.enums, self.tc.structs)
+                        if tsz > largest_temp:
+                            largest_temp = tsz
+                if isinstance(e, Block):
+                    _scan_block(e)
+                elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                    _scan_block(e.body)
+                elif isinstance(e, IfExpr):
+                    _scan_expr_temps(e.cond)
+                    _scan_block(e.then_block)
+                    if e.else_branch is not None:
+                        _scan_expr_temps(e.else_branch)
+                elif isinstance(e, MatchExpr):
+                    _scan_expr_temps(e.scrutinee)
+                    for arm in e.arms:
+                        _scan_expr_temps(arm.body)
+                elif isinstance(e, CallExpr):
+                    _scan_expr_temps(e.callee)
+                    for a in e.args:
+                        _scan_expr_temps(a)
+                elif isinstance(e, BinExpr):
+                    _scan_expr_temps(e.left)
+                    _scan_expr_temps(e.right)
+                elif isinstance(e, UnaryExpr):
+                    _scan_expr_temps(e.operand)
+                elif isinstance(e, IndexExpr):
+                    _scan_expr_temps(e.target)
+                    _scan_expr_temps(e.index)
+                elif isinstance(e, SubSliceExpr):
+                    _scan_expr_temps(e.target)
+                    _scan_expr_temps(e.start)
+                    _scan_expr_temps(e.end)
+                elif isinstance(e, FieldExpr):
+                    _scan_expr_temps(e.target)
+                elif isinstance(e, TupleExpr):
+                    for el in e.elems:
+                        _scan_expr_temps(el)
+                elif isinstance(e, StructLitExpr):
+                    for _, fe in e.fields:
+                        _scan_expr_temps(fe)
+                elif isinstance(e, TernaryExpr):
+                    _scan_expr_temps(e.cond)
+                    _scan_expr_temps(e.then_expr)
+                    _scan_expr_temps(e.else_expr)
+                elif isinstance(e, CastExpr):
+                    _scan_expr_temps(e.expr)
+                elif isinstance(e, TryExpr):
+                    _scan_expr_temps(e.expr)
+
+            def _scan_block(blk: Block) -> None:
+                nonlocal frame_bytes, local_const_bss
+                for st in blk.stmts:
+                    if isinstance(st, LetStmt):
+                        bty = self.tc.bind_types.get(id(st.bind))
+                        if bty is not None and id(st) not in self.elided_let_ids:
+                            bsz = checked_static_byte_size(bty, self.tc.enums, self.tc.structs)
+                            if st.is_const:
+                                if isinstance(bty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
+                                    local_const_bss += bsz
+                            else:
+                                frame_bytes += bsz
+                        _scan_expr_temps(st.init, is_let_init=True)
+                    elif isinstance(st, AssignStmt):
+                        _scan_expr_temps(st.target)
+                        _scan_expr_temps(st.value)
+                    elif isinstance(st, ReturnStmt):
+                        _scan_expr_temps(st.value)
+                    elif isinstance(st, BlockYieldStmt):
+                        _scan_expr_temps(st.value)
+                    elif isinstance(st, ExprStmt):
+                        _scan_expr_temps(st.expr)
+                    elif isinstance(st, WhileStmt):
+                        _scan_expr_temps(st.cond)
+                        _scan_block(st.body)
+                    elif isinstance(st, (ForStmt, ParForStmt)):
+                        _scan_expr_temps(st.start)
+                        _scan_expr_temps(st.end)
+                        _scan_block(st.body)
+                if blk.tail_expr is not None:
+                    _scan_expr_temps(blk.tail_expr)
+
+            _scan_block(fdef.body)
+            frame_bytes += largest_temp
+            local_frame[fn_name] = frame_bytes
+            if frame_bytes > MAX_STACK_FRAME_BYTES:
+                raise ZcError.single(
+                    code="E5601",
+                    message=(
+                        f"function `{fn_name}` requires {frame_bytes} B ({format_byte_size(frame_bytes)}) of C stack frame, "
+                        f"exceeding the maximum safe stack frame limit of {MAX_STACK_FRAME_BYTES} B (4 MiB)"
+                    ),
+                    span=fdef.span,
+                    exit_code=EXIT_AARA,
+                    hint="move large local arrays (> 4 MiB) to virtual memory (`std/vmem`) or reduce static array size",
+                    kind="stack_frame_overflow",
+                    facts={
+                        "function": fn_name,
+                        "frame_bytes": frame_bytes,
+                        "limit_bytes": MAX_STACK_FRAME_BYTES,
+                    },
+                )
+
+        cum_frame: Dict[str, int] = {}
+        for fn_name in ordered:
+            callee_max = 0
+            for cname in adj.get(fn_name, ()):
+                if cname != fn_name and cname in cum_frame and cum_frame[cname] > callee_max:
+                    callee_max = cum_frame[cname]
+            total_stack = local_frame[fn_name] + callee_max
+            cum_frame[fn_name] = total_stack
+            if total_stack > MAX_STACK_FRAME_BYTES:
+                fdef = self.fn_defs[fn_name]
+                raise ZcError.single(
+                    code="E5601",
+                    message=(
+                        f"call chain rooted at `{fn_name}` requires {total_stack} B ({format_byte_size(total_stack)}) of static C stack, "
+                        f"exceeding the maximum safe stack limit of {MAX_STACK_FRAME_BYTES} B (4 MiB)"
+                    ),
+                    span=fdef.span,
+                    exit_code=EXIT_AARA,
+                    hint="reduce local stack array sizes across the call chain or allocate large buffers via `std/vmem`",
+                    kind="stack_frame_overflow",
+                    facts={
+                        "function": fn_name,
+                        "call_stack_bytes": total_stack,
+                        "limit_bytes": MAX_STACK_FRAME_BYTES,
+                    },
+                )
+
+        total_bss = local_const_bss
+        first_bss_span: Optional[SourceSpan] = None
+        for cname in sorted(self.tc.consts.keys()):
+            cinfo = self.tc.consts[cname]
+            if isinstance(cinfo.ty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
+                total_bss += checked_static_byte_size(cinfo.ty, self.tc.enums, self.tc.structs)
+                if first_bss_span is None:
+                    first_bss_span = cinfo.ast_node.span
+        for finfo in self.tc.fns.values():
+            for ma in finfo.attrs:
+                if ma.name in ("memo", "memo_ring") and ma.args and isinstance(ma.args[0].value, int):
+                    cap_n = max(0, ma.args[0].value)
+                    key_sz = (
+                        max(1, checked_static_byte_size(finfo.params[0].ty, self.tc.enums, self.tc.structs))
+                        if finfo.params
+                        else 8
+                    )
+                    val_sz = max(1, checked_static_byte_size(finfo.return_type, self.tc.enums, self.tc.structs))
+                    total_bss += cap_n * (key_sz + val_sz + 1)
+                    if first_bss_span is None:
+                        first_bss_span = ma.span
+        for tname in sorted(self.tc.tables.keys()):
+            tinfo = self.tc.tables[tname]
+            for st in tinfo.states:
+                for col in st.columns:
+                    col_sz = max(1, checked_static_byte_size(col.ty, self.tc.enums, self.tc.structs))
+                    total_bss += tinfo.capacity * col_sz
+            if first_bss_span is None:
+                first_bss_span = tinfo.ast_node.span
+        if total_bss > MAX_STATIC_BSS_BYTES:
+            raise ZcError.single(
+                code="E5601",
+                message=(
+                    f"program static `.bss`/`.rodata` globals require {total_bss} B ({format_byte_size(total_bss)}), "
+                    f"exceeding the maximum static data limit of {MAX_STATIC_BSS_BYTES} B (256 MiB)"
+                ),
+                span=first_bss_span or self.prog.span,
+                exit_code=EXIT_AARA,
+                hint="reduce static global/table sizes or back large datasets with `std/vmem` / `std/mmap`",
+                kind="static_bss_overflow",
+                facts={"size_bytes": total_bss, "limit_bytes": MAX_STATIC_BSS_BYTES},
+            )
 
     def _infer_size_param(
         self, fdef: FnDef

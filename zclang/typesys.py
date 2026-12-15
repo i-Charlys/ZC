@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Mapping, Optional, Set, Tuple, Union
+from typing import Dict, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     Attr,
@@ -46,6 +46,11 @@ ZC_RD_MAX_DEPTH = 32
 ZC_IM_CELL_BYTES = 24
 ZCRUDP_PAGE_SIZE = 4096
 ZC_PP_MAX_SHARD_PAGES = 64
+ZC_CLOSURE_ENV_MAX = 512
+MAX_STATIC_OBJECT_BYTES: int = 256 * 1024 * 1024
+MAX_STATIC_BSS_BYTES: int = 256 * 1024 * 1024
+MAX_TOTAL_STATIC_BSS_BYTES: int = 512 * 1024 * 1024
+MAX_STACK_FRAME_BYTES: int = 4 * 1024 * 1024
 
 
 class Mult(str, Enum):
@@ -534,6 +539,7 @@ class StructFieldInfo:
     is_pub: bool = False
     bit_offset: Optional[int] = None
     bit_width: Optional[int] = None
+    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -593,6 +599,8 @@ class ConstDefInfo:
     attrs: Tuple[Attr, ...]
     ast_node: ConstDef
     is_pub: bool = False
+    const_bool: Optional[bool] = None
+    const_ctor: Optional[VarPatCtorInfo] = None
 
 
 @dataclass(frozen=True)
@@ -607,6 +615,7 @@ class ParamInfo:
     ast_node: Param
     is_self: bool = False
     by_ref: bool = False
+    is_const_type: bool = False
 
 
 @dataclass(frozen=True)
@@ -648,12 +657,15 @@ class FnTypeInfo:
 
 @dataclass(frozen=True)
 class VarPatCtorInfo:
-    """Disambiguation record for a `VarPat` or `IdentExpr`/`PathExpr` resolving to a 0-ary constructor."""
+    """Disambiguation record for a `VarPat` or `IdentExpr`/`PathExpr` resolving to a 0-ary constructor or constant."""
 
     enum_name: str
     ctor_name: str
     tag: int
     is_option: bool = False
+    is_const: bool = False
+    const_value: Optional[Union[int, bool]] = None
+    const_ty: Optional[Type] = None
 
 
 @dataclass(frozen=True)
@@ -1472,6 +1484,247 @@ def c_size_estimate(
     return 8
 
 
+def _closure_field_layout(
+    ty: Type,
+    enums: Optional[Mapping[str, EnumDefInfo]],
+    structs: Optional[Mapping[str, StructDefInfo]],
+    fn_env_bytes: int,
+    _seen: Optional[Set[str]] = None,
+) -> Tuple[int, int]:
+    """Return conservative C11 `(size, align)` for a field stored inside `ZcCloEnv_k`."""
+    if isinstance(ty, FnTy):
+        env_sz = _align_up(max(1, fn_env_bytes), 16)
+        return (16 + env_sz, 16)
+    if isinstance(ty, VarArrayTy):
+        # Actual sizeof(ZcRtAnyArray) == 56 (align 8); 64 is conservative across ABIs.
+        return (64, 8)
+    if isinstance(ty, SliceTy):
+        # Covers dual-TBAA `{ const uint8_t *data; const T *typed; uint32_t len; }` (24 B).
+        return (24, 8)
+    if isinstance(ty, ChanTy):
+        return (64, 8)
+    if isinstance(ty, FixedArrayTy):
+        if (
+            isinstance(ty.elem, StructTy)
+            and structs is not None
+            and ty.elem.name in structs
+            and structs[ty.elem.name].layout == "soa"
+        ):
+            sinfo = structs[ty.elem.name]
+            total = 0
+            for f in sinfo.fields:
+                fsz, _fal = _closure_field_layout(f.ty, enums, structs, fn_env_bytes, _seen)
+                total += soa_conflict_free_stride_bytes(ty.size * max(1, fsz), 128)
+            return (max(1, total), 128)
+        elem_sz, elem_al = _closure_field_layout(ty.elem, enums, structs, fn_env_bytes, _seen)
+        elem_al = max(1, elem_al)
+        elem_sz = max(1, elem_sz)
+        return (_align_up(elem_sz, elem_al) * ty.size, elem_al)
+    if isinstance(ty, TupleTy):
+        if not ty.elems:
+            return (1, 1)
+        offset = 0
+        max_align = 1
+        for elem in ty.elems:
+            s, a = _closure_field_layout(elem, enums, structs, fn_env_bytes, _seen)
+            max_align = max(max_align, a)
+            offset = _align_up(offset, a) + s
+        return (max(1, _align_up(offset, max_align)), max_align)
+    if isinstance(ty, OptionTy):
+        elem_sz, elem_al = _closure_field_layout(ty.elem, enums, structs, fn_env_bytes, _seen)
+        max_align = max(4, elem_al)
+        offset = _align_up(4, elem_al) + elem_sz
+        return (_align_up(offset, max_align), max_align)
+    if isinstance(ty, ResultTy):
+        ok_sz, ok_al = _closure_field_layout(ty.ok, enums, structs, fn_env_bytes, _seen)
+        err_sz, err_al = _closure_field_layout(ty.err, enums, structs, fn_env_bytes, _seen)
+        p_al = max(ok_al, err_al)
+        p_sz = max(ok_sz, err_sz)
+        max_align = max(4, p_al)
+        offset = _align_up(4, p_al) + p_sz
+        return (_align_up(offset, max_align), max_align)
+    seen = set(_seen) if _seen is not None else set()
+    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
+        sinfo = structs[ty.name]
+        if sinfo.layout == "packed":
+            return (max(1, (sinfo.total_bits + 7) // 8), 1)
+        key = f"S:{ty.name}"
+        if key in seen:
+            return (1, 1)
+        seen.add(key)
+        ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
+        if not ordered:
+            return (1, 1)
+        offset = 0
+        max_align = 1
+        for f in ordered:
+            s, a = _closure_field_layout(f.ty, enums, structs, fn_env_bytes, seen)
+            max_align = max(max_align, a)
+            offset = _align_up(offset, a) + s
+        return (max(1, _align_up(offset, max_align)), max_align)
+    if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
+        einfo = enums[ty.name]
+        if einfo.underlying_type is not None:
+            return _closure_field_layout(einfo.underlying_type, enums, structs, fn_env_bytes, seen)
+        if einfo.is_recursive:
+            return (ZC_IM_CELL_BYTES, 8)
+        key = f"E:{ty.name}"
+        if key in seen:
+            return (ZC_IM_CELL_BYTES, 8)
+        seen.add(key)
+        max_payload = 0
+        max_align = 4
+        for v in einfo.variants:
+            p_off = 0
+            p_align = 1
+            for pt in v.payload_types:
+                s, a = _closure_field_layout(pt, enums, structs, fn_env_bytes, seen)
+                p_align = max(p_align, a)
+                p_off = _align_up(p_off, a) + s
+            p_total = _align_up(p_off, p_align)
+            max_align = max(max_align, p_align)
+            if p_total > max_payload:
+                max_payload = p_total
+        total = _align_up(4, max_align) + max_payload
+        return (_align_up(total, max_align), max_align)
+    sz = c_size_estimate(ty, enums, structs, _seen)
+    al = c_align_of(ty, enums, structs, _seen)
+    return (max(1, sz), max(1, al))
+
+
+def closure_env_size_estimate(
+    cap_types: Sequence[Type],
+    enums: Optional[Mapping[str, EnumDefInfo]] = None,
+    structs: Optional[Mapping[str, StructDefInfo]] = None,
+    *,
+    fn_env_bytes: int = 64,
+) -> int:
+    """Compute exact/conservative C11 `sizeof(ZcCloEnv_k)` for a closure's captured field types."""
+    if not cap_types:
+        return 1
+    offset = 0
+    max_align = 1
+    for cty in cap_types:
+        sz, al = _closure_field_layout(cty, enums, structs, fn_env_bytes)
+        max_align = max(max_align, al)
+        offset = _align_up(offset, al) + sz
+    return max(1, _align_up(offset, max_align))
+
+
+def checked_static_byte_size(
+    ty: Type,
+    enums: Optional[Mapping[str, EnumDefInfo]] = None,
+    structs: Optional[Mapping[str, StructDefInfo]] = None,
+    _seen: Optional[Set[str]] = None,
+) -> int:
+    """Exact arbitrary-precision byte size for static stack/BSS cap checks (treats `unit` array elems as 1 B)."""
+    if isinstance(ty, FixedArrayTy):
+        if (
+            isinstance(ty.elem, StructTy)
+            and structs is not None
+            and ty.elem.name in structs
+            and structs[ty.elem.name].layout == "soa"
+        ):
+            sinfo = structs[ty.elem.name]
+            total = 0
+            for f in sinfo.fields:
+                fsz = max(1, checked_static_byte_size(f.ty, enums, structs, _seen))
+                total += soa_conflict_free_stride_bytes(ty.size * fsz, 128)
+            return total
+        elem_align = max(1, c_align_of(ty.elem, enums, structs, _seen))
+        elem_size = max(1, checked_static_byte_size(ty.elem, enums, structs, _seen))
+        return _align_up(elem_size, elem_align) * ty.size
+    if isinstance(ty, TupleTy):
+        offset = 0
+        max_align = 1
+        for elem in ty.elems:
+            a = max(1, c_align_of(elem, enums, structs, _seen))
+            s = checked_static_byte_size(elem, enums, structs, _seen)
+            max_align = max(max_align, a)
+            offset = _align_up(offset, a) + s
+        return _align_up(offset, max_align)
+    if isinstance(ty, OptionTy):
+        elem_align = max(1, c_align_of(ty.elem, enums, structs, _seen))
+        elem_size = checked_static_byte_size(ty.elem, enums, structs, _seen)
+        max_align = max(4, elem_align)
+        offset = _align_up(4, elem_align) + elem_size
+        return _align_up(offset, max_align)
+    if isinstance(ty, ResultTy):
+        ok_align = max(1, c_align_of(ty.ok, enums, structs, _seen))
+        err_align = max(1, c_align_of(ty.err, enums, structs, _seen))
+        ok_size = checked_static_byte_size(ty.ok, enums, structs, _seen)
+        err_size = checked_static_byte_size(ty.err, enums, structs, _seen)
+        p_align = max(ok_align, err_align)
+        p_size = max(ok_size, err_size)
+        max_align = max(4, p_align)
+        offset = _align_up(4, p_align) + p_size
+        return _align_up(offset, max_align)
+    seen = set(_seen) if _seen is not None else set()
+    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
+        sinfo = structs[ty.name]
+        if sinfo.layout == "packed":
+            return max(1, (sinfo.total_bits + 7) // 8)
+        key = f"S:{ty.name}"
+        if key in seen:
+            return 0
+        seen.add(key)
+        ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
+        offset = 0
+        max_align = 1
+        for f in ordered:
+            a = max(1, c_align_of(f.ty, enums, structs, seen))
+            s = checked_static_byte_size(f.ty, enums, structs, seen)
+            max_align = max(max_align, a)
+            offset = _align_up(offset, a) + s
+        return _align_up(offset, max_align)
+    if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
+        einfo = enums[ty.name]
+        if einfo.underlying_type is not None:
+            return checked_static_byte_size(einfo.underlying_type, enums, structs, _seen)
+        if einfo.is_recursive:
+            return ZC_IM_CELL_BYTES
+        key = f"E:{ty.name}"
+        if key in seen:
+            return ZC_IM_CELL_BYTES
+        seen.add(key)
+        max_payload_size = 0
+        max_align = 4
+        for v in einfo.variants:
+            p_off = 0
+            p_align = 1
+            for pt in v.payload_types:
+                a = max(1, c_align_of(pt, enums, structs, seen))
+                s = checked_static_byte_size(pt, enums, structs, seen)
+                p_align = max(p_align, a)
+                p_off = _align_up(p_off, a) + s
+            p_total = _align_up(p_off, p_align)
+            max_align = max(max_align, p_align)
+            if p_total > max_payload_size:
+                max_payload_size = p_total
+        total = _align_up(4, max_align) + max_payload_size
+        return _align_up(total, max_align)
+    return c_size_estimate(ty, enums, structs, _seen)
+
+
+def format_byte_size(n: int) -> str:
+    """Format an exact integer byte count into human-readable binary units without floats."""
+    units = (
+        (1 << 40, "TiB"),
+        (1 << 30, "GiB"),
+        (1 << 20, "MiB"),
+        (1 << 10, "KiB"),
+    )
+    for unit_bytes, label in units:
+        if n >= unit_bytes:
+            whole = n // unit_bytes
+            rem = n % unit_bytes
+            if rem == 0:
+                return f"{whole} {label}"
+            frac = (rem * 100) // unit_bytes
+            return f"{whole}.{frac:02d} {label}"
+    return f"{n} B"
+
+
 def resolve_type_expr(
     texpr: TypeExpr,
     enums: Mapping[str, object],
@@ -1484,6 +1737,10 @@ def resolve_type_expr(
 ) -> Type:
     """Resolve an AST `TypeExpr` into a semantic `Type`, raising `ZcError(E2001)` if unknown."""
     if isinstance(texpr, PrimType):
+        if texpr.name == "usize":
+            return U64_TY
+        if texpr.name == "isize":
+            return I64_TY
         if texpr.name == "void" and not allow_void:
             raise ZcError.single(
                 code="E2001",
@@ -1825,6 +2082,11 @@ __all__ = [
     "ZC_IM_CELL_BYTES",
     "ZCRUDP_PAGE_SIZE",
     "ZC_PP_MAX_SHARD_PAGES",
+    "ZC_CLOSURE_ENV_MAX",
+    "MAX_STATIC_OBJECT_BYTES",
+    "MAX_STATIC_BSS_BYTES",
+    "MAX_TOTAL_STATIC_BSS_BYTES",
+    "MAX_STACK_FRAME_BYTES",
     "Mult",
     "mult_from_qual",
     "Type",
@@ -1933,6 +2195,9 @@ __all__ = [
     "contains_slice_type",
     "c_align_of",
     "c_size_estimate",
+    "closure_env_size_estimate",
+    "checked_static_byte_size",
+    "format_byte_size",
     "resolve_type_expr",
     "is_ffi_allowed_type",
     "is_exported_c_abi_type",

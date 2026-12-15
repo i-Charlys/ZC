@@ -10,8 +10,11 @@
 #include <stdio.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include <pthread.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
+#include "zclang_std_shim_inline.h"
 
 extern int64_t zc_ffi_sum_i64(const int64_t *arr, int64_t len);
 extern void zc_ffi_scale_i64(int64_t *arr, int64_t len, int64_t k);
@@ -182,6 +185,43 @@ extern bool zc_std_seqlock_is_valid(void *h);
 extern int32_t zc_std_seqlock_write_u64x4(void *h, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 extern int32_t zc_std_seqlock_read_u64x4(void *h, uint64_t *out4, int64_t out4_len);
 extern void zc_std_seqlock_close(void *h);
+
+/* F27 + F23 everyday stdlib shim externs (IO, ENV, FS, TIME, NET IPv4/TCP) */
+extern void zc_std_print_i64(const char *label, int64_t val);
+extern int64_t zc_std_stdout_write(const uint8_t *data, int64_t len);
+extern int64_t zc_std_stderr_write(const uint8_t *buf, int64_t len);
+extern int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap);
+extern int64_t zc_std_stdin_read_line(uint8_t *buf, int64_t cap);
+extern int64_t zc_std_env_get(const uint8_t *name, int64_t name_len, uint8_t *out, int64_t out_cap);
+extern int64_t zc_std_cwd(uint8_t *out, int64_t out_cap);
+extern void zc_std_exit(int32_t code);
+extern int64_t zc_std_fs_write_file_bytes(const uint8_t *path, int64_t path_len,
+                                          const uint8_t *data, int64_t data_len);
+extern int64_t zc_std_fs_append_file_bytes(const uint8_t *path, int64_t path_len,
+                                           const uint8_t *data, int64_t data_len);
+extern int32_t zc_std_fs_remove(const uint8_t *path, int64_t path_len);
+extern int32_t zc_std_fs_rename(const uint8_t *old_p, int64_t old_len,
+                                const uint8_t *new_p, int64_t new_len);
+extern int32_t zc_std_fs_mkdir(const uint8_t *path, int64_t path_len);
+extern int32_t zc_std_fs_exists(const uint8_t *path, int64_t path_len);
+extern int64_t zc_std_file_open(const uint8_t *path, int64_t path_len, int32_t mode);
+extern int64_t zc_std_file_read(int64_t handle, uint8_t *buf, int64_t cap);
+extern int64_t zc_std_file_write(int64_t handle, const uint8_t *buf, int64_t len);
+extern int32_t zc_std_file_close(int64_t handle);
+extern uint64_t zc_std_now_ns(void);
+extern int32_t zc_std_sleep_ns(int64_t ns);
+extern int64_t zc_std_wall_clock_ns(void);
+extern int64_t zc_std_udp_bind_ipv4(uint32_t ipv4_host_order, uint16_t port, uint16_t *out_port);
+extern int64_t zc_std_udp_send_to_ipv4(int64_t sock, uint32_t ipv4_host_order, uint16_t port,
+                                       const uint8_t *buf, int64_t len);
+extern int64_t zc_std_udp_recv_from_ipv4(int64_t sock, uint8_t *buf, int64_t cap,
+                                         uint32_t *out_ipv4, uint16_t *out_port);
+extern int64_t zc_std_tcp_listen_ipv4(uint32_t ipv4_host_order, uint16_t port, uint16_t *out_port);
+extern int64_t zc_std_tcp_accept(int64_t listener_handle, int32_t timeout_ms);
+extern int64_t zc_std_tcp_connect_ipv4(uint32_t ipv4_host_order, uint16_t port);
+extern int64_t zc_std_tcp_read(int64_t stream_handle, uint8_t *buf, int64_t cap);
+extern int64_t zc_std_tcp_write(int64_t stream_handle, const uint8_t *buf, int64_t len);
+extern int32_t zc_std_tcp_close(int64_t handle);
 
 #if ZC_RT_HAVE_STRUCTURED_CONCURRENCY
 typedef struct {
@@ -2019,6 +2059,558 @@ static void test_std_uma_shim(void) {
     zc_std_seqlock_close(sl);
 }
 
+/* =========================================================================
+ * F27 + F23: Everyday Zero-Malloc Stdlib Shim Tests (IO, ENV, FS, TIME, NET)
+ * + F29: Inline Per-Slot RWLock SwissMap & Concurrent Reader Tests
+ * ========================================================================= */
+
+static void test_std_io_shim(void) {
+    /* Invalid & 0-byte argument guards on all OSes */
+    zc_rt_assert(zc_std_stdout_write(NULL, 0) == 0, "stdout_write_zero_null");
+    zc_rt_assert(zc_std_stdout_write(NULL, 4) == -22, "stdout_write_null_pos");
+    zc_rt_assert(zc_std_stdout_write((const uint8_t *)"x", -1) == -22, "stdout_write_neg");
+    zc_rt_assert(zc_std_stderr_write(NULL, 0) == 0, "stderr_write_zero_null");
+    zc_rt_assert(zc_std_stderr_write(NULL, 4) == -22, "stderr_write_null_pos");
+    zc_rt_assert(zc_std_stderr_write((const uint8_t *)"x", -1) == -22, "stderr_write_neg");
+
+    uint8_t dummy_buf[8];
+    zc_rt_assert(zc_std_stdin_read(NULL, 0) == 0, "stdin_read_zero_null");
+    zc_rt_assert(zc_std_stdin_read(NULL, 4) == -22, "stdin_read_null_pos");
+    zc_rt_assert(zc_std_stdin_read(dummy_buf, -1) == -22, "stdin_read_neg");
+    zc_rt_assert(zc_std_stdin_read_line(NULL, 8) == -22, "stdin_read_line_null");
+    zc_rt_assert(zc_std_stdin_read_line(dummy_buf, 0) == -22, "stdin_read_line_zero");
+    zc_rt_assert(zc_std_stdin_read_line(dummy_buf, -5) == -22, "stdin_read_line_neg");
+
+#if !defined(_WIN32)
+    /* 1. Capture stdout via pipe/dup2 to verify exact bytes from zc_std_print_i64 & stdout_write */
+    {
+        int pfd[2];
+        zc_rt_assert(pipe(pfd) == 0, "io_stdout_pipe");
+        (void)fflush(stdout);
+        int saved_out = dup(STDOUT_FILENO);
+        zc_rt_assert(saved_out >= 0, "io_stdout_dup");
+        zc_rt_assert(dup2(pfd[1], STDOUT_FILENO) >= 0, "io_stdout_dup2");
+        (void)close(pfd[1]);
+
+        zc_std_print_i64(NULL, 0);
+        zc_std_print_i64("", 42);
+        zc_std_print_i64("neg", -1);
+        zc_std_print_i64("max", INT64_MAX);
+        zc_std_print_i64("min", INT64_MIN);
+
+        /* > 256-byte long label exercises chunked fwrite path cleanly */
+        char long_lbl[601];
+        memset(long_lbl, 'A', 600u);
+        long_lbl[600] = '\0';
+        zc_std_print_i64(long_lbl, -123456);
+
+        const uint8_t raw_msg[] = "raw_out!";
+        zc_rt_assert(zc_std_stdout_write(raw_msg, 8) == 8, "stdout_write_raw");
+        (void)fflush(stdout);
+
+        zc_rt_assert(dup2(saved_out, STDOUT_FILENO) >= 0, "io_stdout_restore");
+        (void)close(saved_out);
+
+        char cap[1024];
+        size_t total = 0u;
+        for (;;) {
+            ssize_t r = read(pfd[0], cap + total, sizeof(cap) - 1u - total);
+            if (r <= 0) break;
+            total += (size_t)r;
+        }
+        (void)close(pfd[0]);
+        cap[total] = '\0';
+
+        char expected[1024];
+        size_t epos = 0u;
+        const char *hdr =
+            "(null): 0\n"
+            ": 42\n"
+            "neg: -1\n"
+            "max: 9223372036854775807\n"
+            "min: -9223372036854775808\n";
+        size_t hlen = strlen(hdr);
+        memcpy(expected + epos, hdr, hlen);
+        epos += hlen;
+        memset(expected + epos, 'A', 600u);
+        epos += 600u;
+        const char *tail = ": -123456\nraw_out!";
+        size_t tlen = strlen(tail);
+        memcpy(expected + epos, tail, tlen);
+        epos += tlen;
+        expected[epos] = '\0';
+
+        zc_rt_assert(total == epos, "io_stdout_capture_len");
+        zc_rt_assert(memcmp(cap, expected, epos) == 0, "io_stdout_capture_exact");
+    }
+
+    /* 2. Capture stderr via pipe/dup2 */
+    {
+        int pfd[2];
+        zc_rt_assert(pipe(pfd) == 0, "io_stderr_pipe");
+        (void)fflush(stderr);
+        int saved_err = dup(STDERR_FILENO);
+        zc_rt_assert(saved_err >= 0, "io_stderr_dup");
+        zc_rt_assert(dup2(pfd[1], STDERR_FILENO) >= 0, "io_stderr_dup2");
+        (void)close(pfd[1]);
+
+        const uint8_t emsg[] = "err_line\n";
+        zc_rt_assert(zc_std_stderr_write(emsg, 9) == 9, "stderr_write_ok");
+
+        zc_rt_assert(dup2(saved_err, STDERR_FILENO) >= 0, "io_stderr_restore");
+        (void)close(saved_err);
+
+        char cap[64];
+        ssize_t r = read(pfd[0], cap, sizeof(cap));
+        (void)close(pfd[0]);
+        zc_rt_assert(r == 9 && memcmp(cap, "err_line\n", 9u) == 0, "stderr_capture_exact");
+    }
+
+    /* 3. Pipe stdin to verify stdin_read_line (\n preserved, -2 full, 0 over-read) & stdin_read */
+    {
+        int pfd[2];
+        zc_rt_assert(pipe(pfd) == 0, "io_stdin_pipe");
+        const char *stream = "hello\n\nabcdXYeof";
+        ssize_t sw = write(pfd[1], stream, strlen(stream));
+        zc_rt_assert(sw == (ssize_t)strlen(stream), "io_stdin_pipe_write");
+        (void)close(pfd[1]);
+
+        int saved_in = dup(STDIN_FILENO);
+        zc_rt_assert(saved_in >= 0, "io_stdin_dup");
+        zc_rt_assert(dup2(pfd[0], STDIN_FILENO) >= 0, "io_stdin_dup2");
+        (void)close(pfd[0]);
+
+        uint8_t lb[64];
+        zc_rt_assert(zc_std_stdin_read_line(lb, 64) == 6 && memcmp(lb, "hello\n", 6u) == 0,
+                     "stdin_line_1_preserves_nl");
+        zc_rt_assert(zc_std_stdin_read_line(lb, 64) == 1 && lb[0] == (uint8_t)'\n',
+                     "stdin_line_2_empty_nl_is_1");
+        zc_rt_assert(zc_std_stdin_read_line(lb, 4) == -2 && memcmp(lb, "abcd", 4u) == 0,
+                     "stdin_line_3_full_minus2");
+        zc_rt_assert(zc_std_stdin_read(lb, 2) == 2 && memcmp(lb, "XY", 2u) == 0,
+                     "stdin_read_zero_overread");
+        zc_rt_assert(zc_std_stdin_read_line(lb, 64) == 3 && memcmp(lb, "eof", 3u) == 0,
+                     "stdin_line_4_trailing_no_nl");
+        zc_rt_assert(zc_std_stdin_read_line(lb, 64) == 0, "stdin_line_5_eof_0");
+        zc_rt_assert(zc_std_stdin_read(lb, 64) == 0, "stdin_read_eof_0");
+
+        zc_rt_assert(dup2(saved_in, STDIN_FILENO) >= 0, "io_stdin_restore");
+        (void)close(saved_in);
+    }
+#else
+    zc_std_print_i64("win32_smoke_min", INT64_MIN);
+#endif
+}
+
+static void test_std_env_shim(void) {
+    uint8_t buf[256];
+    /* Invalid arg guards */
+    zc_rt_assert(zc_std_env_get(NULL, 4, buf, 256) == -22, "env_get_null_name");
+    zc_rt_assert(zc_std_env_get((const uint8_t *)"A", 0, buf, 256) == -22, "env_get_empty_name");
+    zc_rt_assert(zc_std_env_get((const uint8_t *)"A=B", 3, buf, 256) == -22, "env_get_eq_name");
+    {
+        const uint8_t bad_nul[3] = { 'A', '\0', 'B' };
+        zc_rt_assert(zc_std_env_get(bad_nul, 3, buf, 256) == -22, "env_get_embedded_nul");
+    }
+    zc_rt_assert(zc_std_env_get((const uint8_t *)"PATH", 4, NULL, 16) == -22, "env_get_null_out");
+    zc_rt_assert(zc_std_env_get((const uint8_t *)"PATH", 4, buf, -1) == -22, "env_get_neg_cap");
+    {
+        const uint8_t miss[] = "ZC_RT_DEFINITELY_MISSING_ENV_987654321";
+        zc_rt_assert(zc_std_env_get(miss, (int64_t)(sizeof(miss) - 1u), buf, 256) == -1,
+                     "env_get_missing");
+    }
+
+#if !defined(_WIN32)
+    zc_rt_assert(setenv("ZC_RT_TEST_KEY", "hello_zc", 1) == 0, "setenv_key");
+    zc_rt_assert(setenv("ZC_RT_TEST_EMPTY", "", 1) == 0, "setenv_empty");
+    {
+        const uint8_t k[] = "ZC_RT_TEST_KEY";
+        const int64_t kl = (int64_t)(sizeof(k) - 1u);
+        zc_rt_assert(zc_std_env_get(k, kl, buf, 256) == 8 && memcmp(buf, "hello_zc", 8u) == 0,
+                     "env_get_found");
+        memset(buf, 0, 16u);
+        zc_rt_assert(zc_std_env_get(k, kl, buf, 8) == 8 && memcmp(buf, "hello_zc", 8u) == 0,
+                     "env_get_exact_fit");
+        zc_rt_assert(zc_std_env_get(k, kl, buf, 7) == -2, "env_get_too_small_7");
+        zc_rt_assert(zc_std_env_get(k, kl, NULL, 0) == -2, "env_get_too_small_0");
+
+        const uint8_t ek[] = "ZC_RT_TEST_EMPTY";
+        zc_rt_assert(zc_std_env_get(ek, (int64_t)(sizeof(ek) - 1u), NULL, 0) == 0,
+                     "env_get_empty_val_zero_cap");
+    }
+    (void)unsetenv("ZC_RT_TEST_KEY");
+    (void)unsetenv("ZC_RT_TEST_EMPTY");
+#else
+    {
+        const uint8_t pk[] = "PATH";
+        zc_rt_assert(zc_std_env_get(pk, 4, buf, 1) == -2, "win32_env_get_path_small");
+    }
+#endif
+
+    /* zc_std_cwd */
+    zc_rt_assert(zc_std_cwd(NULL, 16) == -22, "cwd_null_out");
+    zc_rt_assert(zc_std_cwd(buf, -1) == -22, "cwd_neg_cap");
+    zc_rt_assert(zc_std_cwd(buf, 1) == -34, "cwd_too_small");
+    uint8_t cwd1[4096];
+    uint8_t cwd2[4096];
+    int64_t clen = zc_std_cwd(cwd1, (int64_t)sizeof(cwd1));
+    zc_rt_assert(clen > 0 && clen < (int64_t)sizeof(cwd1), "cwd_ok");
+    int64_t clen2 = zc_std_cwd(cwd2, clen);
+    zc_rt_assert(clen2 == clen && memcmp(cwd1, cwd2, (size_t)clen) == 0, "cwd_exact_fit");
+
+    /* zc_std_exit */
+    void (*exit_fn)(int32_t) = zc_std_exit;
+    zc_rt_assert(exit_fn != NULL, "exit_fn_nonnull");
+#if !defined(_WIN32)
+    (void)fflush(NULL);
+    pid_t pid = fork();
+    zc_rt_assert(pid >= 0, "exit_fork");
+    if (pid == 0) {
+        zc_std_exit(42);
+    }
+    int wstatus = 0;
+    pid_t wr = waitpid(pid, &wstatus, 0);
+    zc_rt_assert(wr == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 42, "exit_code_42");
+#endif
+}
+
+static void test_std_fs_shim(void) {
+    char dir_s[256];
+    char f1_s[300];
+    char f2_s[300];
+    char f3_s[300];
+#if !defined(_WIN32)
+    unsigned long pid_u = (unsigned long)getpid();
+    (void)snprintf(dir_s, sizeof(dir_s), "/tmp/zc_rt_fs_%lu", pid_u);
+#else
+    (void)snprintf(dir_s, sizeof(dir_s), "zc_rt_fs_tmp");
+#endif
+    (void)snprintf(f1_s, sizeof(f1_s), "%s/f1.bin", dir_s);
+    (void)snprintf(f2_s, sizeof(f2_s), "%s/f2.bin", dir_s);
+    (void)snprintf(f3_s, sizeof(f3_s), "%s/f3.bin", dir_s);
+
+    const uint8_t *dir = (const uint8_t *)dir_s;
+    const int64_t dir_l = (int64_t)strlen(dir_s);
+    const uint8_t *f1 = (const uint8_t *)f1_s;
+    const int64_t f1_l = (int64_t)strlen(f1_s);
+    const uint8_t *f2 = (const uint8_t *)f2_s;
+    const int64_t f2_l = (int64_t)strlen(f2_s);
+    const uint8_t *f3 = (const uint8_t *)f3_s;
+    const int64_t f3_l = (int64_t)strlen(f3_s);
+
+    /* Clean any stale leftovers */
+    (void)zc_std_fs_remove(f1, f1_l);
+    (void)zc_std_fs_remove(f2, f2_l);
+    (void)zc_std_fs_remove(f3, f3_l);
+    (void)zc_std_fs_remove(dir, dir_l);
+
+    /* Embedded NUL and invalid paths */
+    {
+        const uint8_t bad_p[4] = { 'a', '\0', 'b', 'c' };
+        zc_rt_assert(zc_std_fs_exists(bad_p, 4) == -22, "fs_exists_nul");
+        zc_rt_assert(zc_std_fs_write_file_bytes(bad_p, 4, NULL, 0) == -22, "fs_write_nul");
+        zc_rt_assert(zc_std_file_open(bad_p, 4, 0) == -22, "file_open_nul");
+    }
+
+    /* mkdir & exists */
+    zc_rt_assert(zc_std_fs_exists(dir, dir_l) == 0, "fs_dir_absent");
+    zc_rt_assert(zc_std_fs_mkdir(dir, dir_l) == 0, "fs_mkdir_ok");
+    zc_rt_assert(zc_std_fs_exists(dir, dir_l) == 1, "fs_dir_exists");
+    zc_rt_assert(zc_std_fs_mkdir(dir, dir_l) < 0, "fs_mkdir_dup_fails");
+
+    /* 0-byte write (data == NULL, data_len == 0) creates empty file! */
+    zc_rt_assert(zc_std_fs_write_file_bytes(f1, f1_l, NULL, 0) == 0, "fs_write_0bytes");
+    zc_rt_assert(zc_std_fs_exists(f1, f1_l) == 1, "fs_exists_0byte_file");
+
+    /* Write, truncate back to 0 bytes, then write + append + 0-byte append */
+    zc_rt_assert(zc_std_fs_write_file_bytes(f1, f1_l, (const uint8_t *)"hello", 5) == 5,
+                 "fs_write_hello");
+    zc_rt_assert(zc_std_fs_write_file_bytes(f1, f1_l, NULL, 0) == 0, "fs_trunc_0bytes");
+    {
+        int64_t fh = zc_std_file_open(f1, f1_l, 0);
+        zc_rt_assert(fh >= 0, "file_open_read_0byte");
+        uint8_t rb[16];
+        zc_rt_assert(zc_std_file_read(fh, rb, 16) == 0, "file_read_0byte_eof");
+        zc_rt_assert(zc_std_file_close(fh) == 0, "file_close_0byte");
+    }
+    zc_rt_assert(zc_std_fs_write_file_bytes(f1, f1_l, (const uint8_t *)"abc", 3) == 3, "fs_write_abc");
+    zc_rt_assert(zc_std_fs_append_file_bytes(f1, f1_l, (const uint8_t *)"def", 3) == 3, "fs_append_def");
+    zc_rt_assert(zc_std_fs_append_file_bytes(f1, f1_l, NULL, 0) == 0, "fs_append_0bytes");
+
+    /* rename (including overwrite of existing target) */
+    zc_rt_assert(zc_std_fs_rename(f1, f1_l, f2, f2_l) == 0, "fs_rename_f1_f2");
+    zc_rt_assert(zc_std_fs_exists(f1, f1_l) == 0, "fs_f1_gone");
+    zc_rt_assert(zc_std_fs_exists(f2, f2_l) == 1, "fs_f2_exists");
+    zc_rt_assert(zc_std_fs_write_file_bytes(f3, f3_l, (const uint8_t *)"old", 3) == 3, "fs_write_f3");
+    zc_rt_assert(zc_std_fs_rename(f2, f2_l, f3, f3_l) == 0, "fs_rename_overwrite_f3");
+    zc_rt_assert(zc_std_fs_exists(f2, f2_l) == 0 && zc_std_fs_exists(f3, f3_l) == 1, "fs_f3_replaced");
+
+    /* file_open modes 0/1/2/3, invalid modes, read/write, double-close & ABA handle rejection */
+    zc_rt_assert(zc_std_file_open(f3, f3_l, -1) == -22, "file_open_bad_mode_neg");
+    zc_rt_assert(zc_std_file_open(f3, f3_l, 4) == -22, "file_open_bad_mode_4");
+    zc_rt_assert(zc_std_file_close(-1) == -9, "file_close_neg");
+    {
+        int64_t h1 = zc_std_file_open(f3, f3_l, 0);
+        zc_rt_assert(h1 >= 0, "file_open_mode0");
+        uint8_t rb[32];
+        zc_rt_assert(zc_std_file_read(h1, rb, 32) == 6 && memcmp(rb, "abcdef", 6u) == 0,
+                     "file_read_abcdef");
+        zc_rt_assert(zc_std_file_read(h1, rb, 32) == 0, "file_read_eof");
+        zc_rt_assert(zc_std_file_close(h1) == 0, "file_close_h1");
+        zc_rt_assert(zc_std_file_close(h1) == -9, "file_double_close_h1");
+
+        /* ABA test: reopen immediately reuses slot 0 with gen+1; stale h1 MUST fail with -9 */
+        int64_t h2 = zc_std_file_open(f3, f3_l, 2); /* mode 2 = append */
+        zc_rt_assert(h2 >= 0 && h2 != h1, "file_aba_new_gen");
+        zc_rt_assert(zc_std_file_read(h1, rb, 8) == -9, "file_aba_stale_read");
+        zc_rt_assert(zc_std_file_write(h1, (const uint8_t *)"x", 1) == -9, "file_aba_stale_write");
+        zc_rt_assert(zc_std_file_close(h1) == -9, "file_aba_stale_close");
+        zc_rt_assert(zc_std_file_write(h2, (const uint8_t *)"!", 1) == 1, "file_mode2_append");
+        zc_rt_assert(zc_std_file_close(h2) == 0, "file_close_h2");
+
+        /* mode 3 = read_write */
+        int64_t h3 = zc_std_file_open(f3, f3_l, 3);
+        zc_rt_assert(h3 >= 0, "file_open_mode3");
+        zc_rt_assert(zc_std_file_read(h3, rb, 32) == 7 && memcmp(rb, "abcdef!", 7u) == 0,
+                     "file_mode3_read_7");
+        zc_rt_assert(zc_std_file_close(h3) == 0, "file_close_h3");
+
+        /* mode 1 = write_trunc */
+        int64_t h4 = zc_std_file_open(f1, f1_l, 1);
+        zc_rt_assert(h4 >= 0, "file_open_mode1");
+        zc_rt_assert(zc_std_file_write(h4, NULL, 0) == 0, "file_write_0");
+        zc_rt_assert(zc_std_file_write(h4, (const uint8_t *)"ZC", 2) == 2, "file_write_2");
+        zc_rt_assert(zc_std_file_close(h4) == 0, "file_close_h4");
+    }
+
+    /* 64-slot pool exhaustion (-24 EMFILE) & full reclamation */
+    {
+        int64_t pool[64];
+        for (int i = 0; i < 64; ++i) {
+            pool[i] = zc_std_file_open(f1, f1_l, 0);
+            zc_rt_assert(pool[i] >= 0, "file_pool_fill");
+        }
+        zc_rt_assert(zc_std_file_open(f1, f1_l, 0) == -24, "file_pool_exhausted_emfile");
+        for (int i = 0; i < 64; ++i) {
+            zc_rt_assert(zc_std_file_close(pool[i]) == 0, "file_pool_close");
+        }
+        int64_t after = zc_std_file_open(f1, f1_l, 0);
+        zc_rt_assert(after >= 0 && zc_std_file_close(after) == 0, "file_pool_reclaimed");
+    }
+
+    /* Cleanup leaves 0 files behind */
+    zc_rt_assert(zc_std_fs_remove(f1, f1_l) == 0, "fs_remove_f1");
+    zc_rt_assert(zc_std_fs_remove(f3, f3_l) == 0, "fs_remove_f3");
+    zc_rt_assert(zc_std_fs_remove(dir, dir_l) == 0, "fs_remove_dir");
+    zc_rt_assert(zc_std_fs_exists(dir, dir_l) == 0, "fs_dir_removed");
+}
+
+static void test_std_time_shim(void) {
+    int64_t w0 = zc_std_wall_clock_ns();
+    zc_rt_assert(w0 > INT64_C(1700000000000000000), "wall_clock_ns_unix_epoch");
+    zc_rt_assert(zc_std_sleep_ns(-1) == -22, "sleep_ns_neg");
+    zc_rt_assert(zc_std_sleep_ns(0) == 0, "sleep_ns_zero");
+    uint64_t m0 = zc_std_now_ns();
+    zc_rt_assert(zc_std_sleep_ns(2000000) == 0, "sleep_ns_2ms");
+    uint64_t m1 = zc_std_now_ns();
+    zc_rt_assert(m1 > m0, "sleep_ns_advances_monotonic");
+}
+
+static void test_std_net_ipv4_tcp_shim(void) {
+    const uint32_t loopback_ip = UINT32_C(0x7F000001);
+
+    /* 1. IPv4 UDP bind / send_to / recv_from / 0-byte / wrong-kind / ABA close */
+    uint16_t p1 = 0u, p2 = 0u;
+    int64_t u1 = zc_std_udp_bind_ipv4(loopback_ip, 0u, &p1);
+    int64_t u2 = zc_std_udp_bind_ipv4(loopback_ip, 0u, &p2);
+    zc_rt_assert(u1 >= 0 && u2 >= 0 && p1 > 0u && p2 > 0u && p1 != p2, "udp_ipv4_bind_ok");
+
+    const uint8_t umsg[] = "ping_v4";
+    zc_rt_assert(zc_std_udp_send_to_ipv4(u1, loopback_ip, 0u, umsg, 7) == -22, "udp_v4_port0");
+    zc_rt_assert(zc_std_udp_send_to_ipv4(u1, loopback_ip, p2, umsg, 7) == 7, "udp_v4_send");
+    {
+        uint8_t rbuf[64];
+        uint32_t sip = 0u;
+        uint16_t sport = 0u;
+        int64_t got = zc_std_udp_recv_from_ipv4(u2, rbuf, 64, &sip, &sport);
+        zc_rt_assert(got == 7 && memcmp(rbuf, "ping_v4", 7u) == 0, "udp_v4_recv_payload");
+        zc_rt_assert(sip == loopback_ip && sport == p1, "udp_v4_recv_src_addr");
+
+        /* 0-byte UDP datagram */
+        zc_rt_assert(zc_std_udp_send_to_ipv4(u1, loopback_ip, p2, NULL, 0) == 0, "udp_v4_send_0");
+        got = zc_std_udp_recv_from_ipv4(u2, rbuf, 64, &sip, &sport);
+        zc_rt_assert(got == 0 && sip == loopback_ip && sport == p1, "udp_v4_recv_0");
+
+        /* Wrong-kind rejection */
+        zc_rt_assert(zc_std_tcp_read(u1, rbuf, 8) == -9, "udp_as_tcp_read_rejected");
+        zc_rt_assert(zc_std_tcp_write(u1, umsg, 4) == -9, "udp_as_tcp_write_rejected");
+        zc_rt_assert(zc_std_tcp_accept(u1, 0) == -9, "udp_as_tcp_accept_rejected");
+    }
+
+    /* Unified close + double-close + ABA handle rejection */
+    zc_rt_assert(zc_std_tcp_close(u1) == 0, "udp_v4_close_u1");
+    zc_rt_assert(zc_std_tcp_close(u1) == -9, "udp_v4_double_close_u1");
+    uint16_t p3 = 0u;
+    int64_t u3 = zc_std_udp_bind_ipv4(loopback_ip, 0u, &p3);
+    zc_rt_assert(u3 >= 0 && u3 != u1, "udp_v4_aba_new_gen");
+    zc_rt_assert(zc_std_udp_send_to_ipv4(u1, loopback_ip, p2, umsg, 7) == -9, "udp_v4_aba_stale");
+    zc_rt_assert(zc_std_tcp_close(u3) == 0, "udp_v4_close_u3");
+    zc_rt_assert(zc_std_tcp_close(u2) == 0, "udp_v4_close_u2");
+
+    /* 2. IPv4 TCP listen / accept timeout / connect / bidirectional read+write / EOF / SIGPIPE */
+    uint16_t tport = 0u;
+    int64_t lst = zc_std_tcp_listen_ipv4(loopback_ip, 0u, &tport);
+    zc_rt_assert(lst >= 0 && tport > 0u, "tcp_listen_ok");
+    zc_rt_assert(zc_std_tcp_accept(lst, 0) == -11, "tcp_accept_timeout_0");
+    zc_rt_assert(zc_std_tcp_accept(lst, 15) == -11, "tcp_accept_timeout_15");
+    zc_rt_assert(zc_std_tcp_connect_ipv4(loopback_ip, 0u) == -22, "tcp_connect_port0");
+
+    int64_t cli = zc_std_tcp_connect_ipv4(loopback_ip, tport);
+    zc_rt_assert(cli >= 0, "tcp_connect_ok");
+    int64_t srv = zc_std_tcp_accept(lst, 2000);
+    zc_rt_assert(srv >= 0, "tcp_accept_ok");
+
+    /* Wrong-kind checks on TCP handles */
+    {
+        uint8_t tb[32];
+        zc_rt_assert(zc_std_tcp_read(lst, tb, 8) == -9, "tcp_listener_read_rejected");
+        zc_rt_assert(zc_std_udp_send_to_ipv4(cli, loopback_ip, tport, (const uint8_t *)"x", 1) == -9,
+                     "tcp_stream_udp_send_rejected");
+    }
+
+    /* Bidirectional exchange */
+    {
+        const uint8_t c2s[] = "hello_tcp";
+        const uint8_t s2c[] = "world_tcp";
+        uint8_t rbuf[32];
+        zc_rt_assert(zc_std_tcp_write(cli, NULL, 0) == 0, "tcp_write_0");
+        zc_rt_assert(zc_std_tcp_read(srv, NULL, 0) == 0, "tcp_read_0");
+        zc_rt_assert(zc_std_tcp_write(cli, c2s, 9) == 9, "tcp_write_c2s");
+        int64_t got = 0;
+        while (got < 9) {
+            int64_t r = zc_std_tcp_read(srv, rbuf + got, 9 - got);
+            zc_rt_assert(r > 0, "tcp_read_c2s_chunk");
+            got += r;
+        }
+        zc_rt_assert(memcmp(rbuf, "hello_tcp", 9u) == 0, "tcp_c2s_exact");
+
+        zc_rt_assert(zc_std_tcp_write(srv, s2c, 9) == 9, "tcp_write_s2c");
+        got = 0;
+        while (got < 9) {
+            int64_t r = zc_std_tcp_read(cli, rbuf + got, 9 - got);
+            zc_rt_assert(r > 0, "tcp_read_s2c_chunk");
+            got += r;
+        }
+        zc_rt_assert(memcmp(rbuf, "world_tcp", 9u) == 0, "tcp_s2c_exact");
+
+        /* Peer close -> EOF (0) */
+        zc_rt_assert(zc_std_tcp_close(cli) == 0, "tcp_close_cli");
+        zc_rt_assert(zc_std_tcp_read(srv, rbuf, 16) == 0, "tcp_srv_eof");
+        zc_rt_assert(zc_std_tcp_close(srv) == 0, "tcp_close_srv");
+    }
+
+    /* SIGPIPE safety check: write to closed peer must return < 0 without killing process */
+    {
+        int64_t c2 = zc_std_tcp_connect_ipv4(loopback_ip, tport);
+        zc_rt_assert(c2 >= 0, "tcp_sigpipe_connect");
+        int64_t s2 = zc_std_tcp_accept(lst, 2000);
+        zc_rt_assert(s2 >= 0, "tcp_sigpipe_accept");
+        zc_rt_assert(zc_std_tcp_close(s2) == 0, "tcp_sigpipe_close_peer");
+        uint8_t blk[256];
+        memset(blk, 0x42, sizeof(blk));
+        int64_t last_w = 0;
+        for (int tries = 0; tries < 200; ++tries) {
+            last_w = zc_std_tcp_write(c2, blk, (int64_t)sizeof(blk));
+            if (last_w < 0) break;
+            (void)zc_std_sleep_ns(1000000);
+        }
+        zc_rt_assert(last_w < 0, "tcp_write_closed_peer_no_sigpipe");
+        zc_rt_assert(zc_std_tcp_close(c2) == 0, "tcp_sigpipe_close_c2");
+    }
+
+    zc_rt_assert(zc_std_tcp_close(lst) == 0, "tcp_close_lst");
+    zc_rt_assert(zc_std_tcp_close(lst) == -9, "tcp_double_close_lst");
+}
+
+#if !defined(_WIN32)
+typedef struct {
+    void    *map_h;
+    uint32_t tid;
+    uint32_t ok;
+} SmapReaderCtx;
+
+static void *smap_concurrent_reader_fn(void *arg) {
+    SmapReaderCtx *ctx = (SmapReaderCtx *)arg;
+    ctx->ok = 1u;
+    for (uint32_t iter = 0u; iter < 500u; ++iter) {
+        uint64_t k = (uint64_t)((iter + ctx->tid * 17u) % 64u);
+        bool found = false;
+        uint64_t v = zc_std_smap_get_inline(ctx->map_h, k, &found);
+        if (!found || v != k * UINT64_C(7) + UINT64_C(3)) {
+            ctx->ok = 0u;
+            break;
+        }
+        if (zc_std_smap_len_inline(ctx->map_h) < 64u) {
+            ctx->ok = 0u;
+            break;
+        }
+    }
+    return NULL;
+}
+#endif
+
+static void test_std_smap_inline_and_concurrent(void) {
+    int32_t err = 0;
+    zc_rt_assert(!zc_std_smap_is_valid_inline(NULL), "smap_inl_null");
+    zc_rt_assert(zc_std_smap_len_inline(NULL) == 0u, "smap_inl_null_len");
+    zc_rt_assert(zc_std_smap_put_inline(NULL, 1u, 2u) == -9, "smap_inl_null_put");
+    zc_rt_assert(!zc_std_smap_del_inline(NULL, 1u), "smap_inl_null_del");
+
+    void *m1 = zc_std_smap_open(16u, &err);
+    void *m2 = zc_std_smap_open(16u, &err);
+    zc_rt_assert(m1 != NULL && m2 != NULL && m1 != m2, "smap_inl_two_handles");
+    zc_rt_assert(zc_std_smap_is_valid_inline(m1) && zc_std_smap_is_valid_inline(m2), "smap_inl_valid");
+
+    for (uint64_t k = 0u; k < 64u; ++k) {
+        zc_rt_assert(zc_std_smap_put_inline(m1, k, k * UINT64_C(7) + UINT64_C(3)) == 0, "smap_inl_seed");
+    }
+    zc_rt_assert(zc_std_smap_put_inline(m2, 999u, 12345u) == 0, "smap_inl_m2_put");
+    zc_rt_assert(zc_std_smap_get_inline(m2, 999u, NULL) == 12345u, "smap_inl_null_out_found");
+
+#if !defined(_WIN32)
+    /* Concurrent 4 shared readers + 1 writer triggering rehashes on m1! */
+    pthread_t readers[4];
+    SmapReaderCtx rctx[4];
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        rctx[t].map_h = m1;
+        rctx[t].tid = t;
+        rctx[t].ok = 0u;
+        zc_rt_assert(pthread_create(&readers[t], NULL, smap_concurrent_reader_fn, &rctx[t]) == 0,
+                     "smap_reader_spawn");
+    }
+    for (uint64_t k = 64u; k < 600u; ++k) {
+        zc_rt_assert(zc_std_smap_put_inline(m1, k, k * UINT64_C(7) + UINT64_C(3)) == 0,
+                     "smap_conc_writer_put");
+    }
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        zc_rt_assert(pthread_join(readers[t], NULL) == 0, "smap_reader_join");
+        zc_rt_assert(rctx[t].ok == 1u, "smap_reader_exact");
+    }
+    zc_rt_assert(zc_std_smap_len_inline(m1) == 600u, "smap_conc_len_600");
+#endif
+
+    zc_rt_assert(zc_std_smap_del_inline(m1, 10u), "smap_inl_del");
+    bool fnd = true;
+    (void)zc_std_smap_get_inline(m1, 10u, &fnd);
+    zc_rt_assert(!fnd, "smap_inl_del_gone");
+
+    zc_std_smap_close(m1);
+    zc_std_smap_close(m2);
+    zc_rt_assert(!zc_std_smap_is_valid_inline(m1), "smap_inl_closed");
+    zc_rt_assert(zc_std_smap_put_inline(m1, 1u, 1u) == -9, "smap_inl_closed_put");
+    zc_rt_assert(zc_std_smap_len_inline(m1) == 0u, "smap_inl_closed_len");
+}
+
 int main(void) {
     test_lifo_array();
     test_bipolar_array();
@@ -2044,6 +2636,12 @@ int main(void) {
     test_std_vmem_shim();
     test_std_nvme_shim();
     test_std_uma_shim();
+    test_std_io_shim();
+    test_std_env_shim();
+    test_std_fs_shim();
+    test_std_time_shim();
+    test_std_net_ipv4_tcp_shim();
+    test_std_smap_inline_and_concurrent();
 
     /* Quick FFI dot_i32 sanity check */
     const int32_t a[4] = {1, 2, 3, 4};

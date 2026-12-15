@@ -862,14 +862,23 @@ typedef struct ZcSwissSlot {
 ZC_VMEM_STATIC_ASSERT(sizeof(ZcSwissSlot) == 16u, "ZcSwissSlot must be 16 bytes");
 
 typedef struct ZcSwissMap {
-    ZcVmemRegion ctrl;              /* Flat control bytes: 0x80 EMPTY, 0xFE DEL, 0x00..0x7F H2 */
-    ZcVmemRegion slots;             /* Flat ZcSwissSlot array (0 per-entry pointers!) */
+    ZcVmemRegion region;            /* Single contiguous VMA: [ctrl (cap B) | 16B-aligned slots (cap*16 B)] */
+    uint8_t     *ctrl;              /* == region.base (NULL when uninitialized/destroyed) */
+    uint8_t     *slots;             /* == region.base + slots_offset (16B-aligned, NULL when destroyed) */
+    size_t       slots_offset;      /* Exact byte offset of slots array inside region (>= cap, 16B-aligned) */
     size_t       capacity;          /* Always power of two >= 16 */
     size_t       len;               /* Live entries */
     size_t       tombstones;        /* Deleted slots available for reuse */
     uint64_t     reused_tombstones; /* Count of puts that directly reused a DELETED slot */
     uint64_t     rehash_count;      /* Number of zero-malloc region rehashes */
 } ZcSwissMap;
+
+static inline bool zc_smap_is_initialized(const ZcSwissMap *m) {
+    return (m != NULL) && (m->region.base != NULL) &&
+           (m->ctrl != NULL) && (m->slots != NULL) &&
+           (m->capacity >= ZC_SWISS_GROUP_WIDTH) &&
+           ((m->capacity & (m->capacity - 1u)) == 0u);
+}
 
 static inline size_t zc_smap_next_pow2_min16(size_t n) {
     size_t cap = ZC_SWISS_GROUP_WIDTH;
@@ -882,34 +891,54 @@ static inline size_t zc_smap_next_pow2_min16(size_t n) {
     return cap;
 }
 
-static inline ZcVmemStatus zc_smap_alloc_backing(ZcVmemRegion *ctrl_out,
-                                                 ZcVmemRegion *slots_out,
-                                                 size_t cap) {
+static inline bool zc_smap_layout_bytes(size_t cap,
+                                        size_t *out_ctrl_bytes,
+                                        size_t *out_slots_offset,
+                                        size_t *out_total_bytes) {
+    if (cap < ZC_SWISS_GROUP_WIDTH || (cap & (cap - 1u)) != 0u ||
+        out_ctrl_bytes == NULL || out_slots_offset == NULL || out_total_bytes == NULL) {
+        return false;
+    }
+    size_t ctrl_bytes = cap;
+    size_t slots_offset = 0u;
+    if (!zc_vmem_ceil_align(ctrl_bytes, (size_t)16u, &slots_offset)) {
+        return false;
+    }
     size_t slots_bytes = 0u;
     if (zc_vmem_mul_overflow(cap, sizeof(ZcSwissSlot), &slots_bytes)) {
+        return false;
+    }
+    if (slots_offset > SIZE_MAX - slots_bytes) {
+        return false;
+    }
+    *out_ctrl_bytes   = ctrl_bytes;
+    *out_slots_offset = slots_offset;
+    *out_total_bytes  = slots_offset + slots_bytes;
+    return true;
+}
+
+static inline ZcVmemStatus zc_smap_alloc_backing(ZcVmemRegion *region_out,
+                                                 size_t cap,
+                                                 size_t *out_slots_offset) {
+    size_t ctrl_bytes = 0u;
+    size_t slots_offset = 0u;
+    size_t total_bytes = 0u;
+    if (!zc_smap_layout_bytes(cap, &ctrl_bytes, &slots_offset, &total_bytes)) {
         return ZC_VMEM_ERR_OVERFLOW;
     }
-    ZcVmemStatus st = zc_vmem_reserve(ctrl_out, cap, 0u);
+    ZcVmemStatus st = zc_vmem_reserve(region_out, total_bytes, 0u);
     if (st != ZC_VMEM_OK) {
         return st;
     }
-    st = zc_vmem_ensure_committed(ctrl_out, cap);
+    st = zc_vmem_ensure_committed(region_out, total_bytes);
     if (st != ZC_VMEM_OK) {
-        (void)zc_vmem_release(ctrl_out);
+        (void)zc_vmem_release(region_out);
         return st;
     }
-    st = zc_vmem_reserve(slots_out, slots_bytes, 0u);
-    if (st != ZC_VMEM_OK) {
-        (void)zc_vmem_release(ctrl_out);
-        return st;
-    }
-    st = zc_vmem_ensure_committed(slots_out, slots_bytes);
-    if (st != ZC_VMEM_OK) {
-        (void)zc_vmem_release(slots_out);
-        (void)zc_vmem_release(ctrl_out);
-        return st;
-    }
-    memset(ctrl_out->base, (int)ZC_SWISS_CTRL_EMPTY, cap);
+    /* Only initialize control bytes; leave slots untouched so OS demand-pages lazily. */
+    memset(region_out->base, (int)ZC_SWISS_CTRL_EMPTY, ctrl_bytes);
+    region_out->used_bytes = total_bytes;
+    *out_slots_offset = slots_offset;
     return ZC_VMEM_OK;
 }
 
@@ -924,11 +953,15 @@ static inline ZcVmemStatus zc_smap_init(ZcSwissMap *m, size_t initial_capacity) 
     if (cap == 0u) {
         return ZC_VMEM_ERR_OVERFLOW;
     }
-    ZcVmemStatus st = zc_smap_alloc_backing(&m->ctrl, &m->slots, cap);
+    size_t slots_offset = 0u;
+    ZcVmemStatus st = zc_smap_alloc_backing(&m->region, cap, &slots_offset);
     if (st != ZC_VMEM_OK) {
         return st;
     }
-    m->capacity = cap;
+    m->ctrl         = m->region.base;
+    m->slots        = m->region.base + slots_offset;
+    m->slots_offset = slots_offset;
+    m->capacity     = cap;
     return ZC_VMEM_OK;
 }
 
@@ -999,7 +1032,7 @@ static inline void zc_smap_insert_no_rehash(ZcSwissMap *m, uint64_t key, uint64_
 
     for (size_t step = 0u; step < num_groups; ++step) {
         size_t base_slot = g * ZC_SWISS_GROUP_WIDTH;
-        const uint8_t *cg = m->ctrl.base + base_slot;
+        const uint8_t *cg = m->ctrl + base_slot;
 
         uint32_t h2_mask = zc_smap_match_byte16(cg, h2);
         while (h2_mask != 0u) {
@@ -1007,10 +1040,10 @@ static inline void zc_smap_insert_no_rehash(ZcSwissMap *m, uint64_t key, uint64_
             h2_mask &= (h2_mask - 1u);
             size_t idx = base_slot + (size_t)lane;
             ZcSwissSlot s;
-            memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
+            memcpy(&s, m->slots + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
             if (s.key == key) {
                 s.val = val;
-                memcpy(m->slots.base + idx * sizeof(ZcSwissSlot), &s, sizeof(ZcSwissSlot));
+                memcpy(m->slots + idx * sizeof(ZcSwissSlot), &s, sizeof(ZcSwissSlot));
                 return;
             }
         }
@@ -1031,11 +1064,11 @@ static inline void zc_smap_insert_no_rehash(ZcSwissMap *m, uint64_t key, uint64_
                 m->tombstones        -= 1u;
                 m->reused_tombstones += 1u;
             }
-            m->ctrl.base[target] = h2;
+            m->ctrl[target] = h2;
             ZcSwissSlot s;
             s.key = key;
             s.val = val;
-            memcpy(m->slots.base + target * sizeof(ZcSwissSlot), &s, sizeof(ZcSwissSlot));
+            memcpy(m->slots + target * sizeof(ZcSwissSlot), &s, sizeof(ZcSwissSlot));
             m->len += 1u;
             return;
         }
@@ -1045,41 +1078,41 @@ static inline void zc_smap_insert_no_rehash(ZcSwissMap *m, uint64_t key, uint64_
 }
 
 static inline ZcVmemStatus zc_smap_rehash(ZcSwissMap *m, size_t new_cap) {
-    ZcVmemRegion new_ctrl;
-    ZcVmemRegion new_slots;
-    memset(&new_ctrl, 0, sizeof(new_ctrl));
-    memset(&new_slots, 0, sizeof(new_slots));
+    ZcVmemRegion new_region;
+    memset(&new_region, 0, sizeof(new_region));
+    size_t new_slots_offset = 0u;
 
-    ZcVmemStatus st = zc_smap_alloc_backing(&new_ctrl, &new_slots, new_cap);
+    ZcVmemStatus st = zc_smap_alloc_backing(&new_region, new_cap, &new_slots_offset);
     if (st != ZC_VMEM_OK) {
         return st;
     }
 
     ZcSwissMap tmp;
     memset(&tmp, 0, sizeof(tmp));
-    tmp.ctrl              = new_ctrl;
-    tmp.slots             = new_slots;
+    tmp.region            = new_region;
+    tmp.ctrl              = new_region.base;
+    tmp.slots             = new_region.base + new_slots_offset;
+    tmp.slots_offset      = new_slots_offset;
     tmp.capacity          = new_cap;
     tmp.reused_tombstones = m->reused_tombstones;
     tmp.rehash_count      = m->rehash_count + 1u;
 
     for (size_t i = 0u; i < m->capacity; ++i) {
-        uint8_t c = m->ctrl.base[i];
+        uint8_t c = m->ctrl[i];
         if ((c & UINT8_C(0x80)) == 0u) {
             ZcSwissSlot s;
-            memcpy(&s, m->slots.base + i * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
+            memcpy(&s, m->slots + i * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
             zc_smap_insert_no_rehash(&tmp, s.key, s.val);
         }
     }
 
-    (void)zc_vmem_release(&m->ctrl);
-    (void)zc_vmem_release(&m->slots);
+    (void)zc_vmem_release(&m->region);
     *m = tmp;
     return ZC_VMEM_OK;
 }
 
 static inline ZcVmemStatus zc_smap_put(ZcSwissMap *m, uint64_t key, uint64_t val) {
-    if (m == NULL || m->ctrl.base == NULL || m->slots.base == NULL || m->capacity == 0u) {
+    if (!zc_smap_is_initialized(m)) {
         return ZC_VMEM_ERR_INVALID_ARG;
     }
     /* Keep (len + tombstones + 1) <= 7/8 * capacity so at least one EMPTY slot always exists */
@@ -1103,7 +1136,7 @@ static inline ZcVmemStatus zc_smap_put(ZcSwissMap *m, uint64_t key, uint64_t val
 static inline ZcVmemStatus zc_smap_get(const ZcSwissMap *m,
                                        uint64_t key,
                                        uint64_t *out_val) {
-    if (m == NULL || m->ctrl.base == NULL || m->slots.base == NULL || m->capacity == 0u) {
+    if (!zc_smap_is_initialized(m)) {
         return ZC_VMEM_ERR_INVALID_ARG;
     }
     uint64_t h  = zc_vmem_hash64(key);
@@ -1114,7 +1147,7 @@ static inline ZcVmemStatus zc_smap_get(const ZcSwissMap *m,
 
     for (size_t step = 0u; step < num_groups; ++step) {
         size_t base_slot = g * ZC_SWISS_GROUP_WIDTH;
-        const uint8_t *cg = m->ctrl.base + base_slot;
+        const uint8_t *cg = m->ctrl + base_slot;
 
         uint32_t h2_mask = zc_smap_match_byte16(cg, h2);
         while (h2_mask != 0u) {
@@ -1122,7 +1155,7 @@ static inline ZcVmemStatus zc_smap_get(const ZcSwissMap *m,
             h2_mask &= (h2_mask - 1u);
             size_t idx = base_slot + (size_t)lane;
             ZcSwissSlot s;
-            memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
+            memcpy(&s, m->slots + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
             if (s.key == key) {
                 if (out_val != NULL) {
                     *out_val = s.val;
@@ -1139,7 +1172,7 @@ static inline ZcVmemStatus zc_smap_get(const ZcSwissMap *m,
 }
 
 static inline ZcVmemStatus zc_smap_del(ZcSwissMap *m, uint64_t key) {
-    if (m == NULL || m->ctrl.base == NULL || m->slots.base == NULL || m->capacity == 0u) {
+    if (!zc_smap_is_initialized(m)) {
         return ZC_VMEM_ERR_INVALID_ARG;
     }
     uint64_t h  = zc_vmem_hash64(key);
@@ -1150,7 +1183,7 @@ static inline ZcVmemStatus zc_smap_del(ZcSwissMap *m, uint64_t key) {
 
     for (size_t step = 0u; step < num_groups; ++step) {
         size_t base_slot = g * ZC_SWISS_GROUP_WIDTH;
-        uint8_t *cg = m->ctrl.base + base_slot;
+        uint8_t *cg = m->ctrl + base_slot;
 
         uint32_t h2_mask = zc_smap_match_byte16(cg, h2);
         while (h2_mask != 0u) {
@@ -1158,7 +1191,7 @@ static inline ZcVmemStatus zc_smap_del(ZcSwissMap *m, uint64_t key) {
             h2_mask &= (h2_mask - 1u);
             size_t idx = base_slot + (size_t)lane;
             ZcSwissSlot s;
-            memcpy(&s, m->slots.base + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
+            memcpy(&s, m->slots + idx * sizeof(ZcSwissSlot), sizeof(ZcSwissSlot));
             if (s.key == key) {
                 cg[lane]       = ZC_SWISS_CTRL_DEL;
                 m->len        -= 1u;
@@ -1182,10 +1215,9 @@ static inline ZcVmemStatus zc_smap_destroy(ZcSwissMap *m) {
     if (m == NULL) {
         return ZC_VMEM_ERR_INVALID_ARG;
     }
-    ZcVmemStatus s1 = zc_vmem_release(&m->ctrl);
-    ZcVmemStatus s2 = zc_vmem_release(&m->slots);
+    ZcVmemStatus st = zc_vmem_release(&m->region);
     memset(m, 0, sizeof(*m));
-    return (s1 != ZC_VMEM_OK) ? s1 : s2;
+    return st;
 }
 
 /* =========================================================================
@@ -1408,14 +1440,6 @@ static inline ZcVmemStatus zc_csr_destroy(ZcCsrGraph *g) {
     }
     return s3;
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#  define ZC_VMEM_FORCE_INLINE static __attribute__((always_inline)) inline
-#elif defined(_MSC_VER)
-#  define ZC_VMEM_FORCE_INLINE static __forceinline
-#else
-#  define ZC_VMEM_FORCE_INLINE static inline
-#endif
 
 #ifdef __cplusplus
 }

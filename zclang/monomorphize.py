@@ -297,6 +297,18 @@ class _MethodEntry:
     concrete_name: Optional[str]  # non-None iff non-generic
 
 
+@dataclass(frozen=True)
+class _GenericImplMethodEntry:
+    struct_name: str
+    method_name: str
+    fdef: FnDef
+    impl_gparams: Tuple[GenericParam, ...]
+    method_gparams: Tuple[GenericParam, ...]
+    target_type_args: Tuple[Union[TypeExpr, int], ...]
+    has_self: bool
+    is_mut_self: bool
+
+
 def _subst_type_expr(
     te: TypeExpr,
     type_subst: Dict[str, TypeExpr],
@@ -335,7 +347,7 @@ def _subst_type_expr(
         new_sz: Union[int, str] = te.size
         if isinstance(te.size, str) and te.size in const_subst:
             new_sz = const_subst[te.size]
-        return FixedArrayType(elem=new_elem, size=new_sz, span=te.span)
+        return FixedArrayType(elem=new_elem, size=new_sz, span=te.span, is_const=te.is_const)
     if isinstance(te, VarArrayType):
         new_cap: Optional[Union[int, str]] = te.cap
         if isinstance(te.cap, str) and te.cap in const_subst:
@@ -344,6 +356,7 @@ def _subst_type_expr(
             elem=_subst_type_expr(te.elem, type_subst, const_subst, self_target),
             span=te.span,
             cap=new_cap,
+            is_const=te.is_const,
         )
     if isinstance(te, SliceType):
         return SliceType(
@@ -506,7 +519,21 @@ def _subst_expr(
         return IdentExpr(name=expr.name, span=expr.span)
     if isinstance(expr, PathExpr):
         q = self_target if (self_target is not None and expr.qualifier == "Self") else expr.qualifier
-        return PathExpr(qualifier=q, member=expr.member, span=expr.span)
+        new_p_targs: List[Union[TypeExpr, int]] = []
+        for a in expr.type_args:
+            if isinstance(a, TypeExpr):
+                if isinstance(a, NamedType) and not a.type_args and a.name in const_subst:
+                    new_p_targs.append(const_subst[a.name])
+                else:
+                    new_p_targs.append(_subst_type_expr(a, type_subst, const_subst, self_target))
+            else:
+                new_p_targs.append(a)
+        return PathExpr(
+            qualifier=q,
+            member=expr.member,
+            span=expr.span,
+            type_args=tuple(new_p_targs),
+        )
     if isinstance(expr, StructLitExpr):
         sname = self_target if (self_target is not None and expr.name == "Self") else expr.name
         new_sl_targs: List[Union[TypeExpr, int]] = []
@@ -1026,6 +1053,7 @@ def _subst_fndef(
                 span=p.span,
                 is_self=p.is_self,
                 by_ref=p.by_ref,
+                is_const_type=p.is_const_type,
             )
         )
     new_ret = (
@@ -1130,6 +1158,7 @@ _MONO_PRIM_TYPE_NAMES = frozenset(
         "void",
         "cstr",
         "usize",
+        "isize",
         "u8x16",
         "i32x4",
         "u32x4",
@@ -1180,6 +1209,7 @@ class _Monomorphizer:
         self.ufcs_overloads: Dict[Tuple[str, Type], Tuple[str, FnDef]] = {}
         self.ufcs_overload_names: Set[str] = set()
         self.methods: Dict[Tuple[str, str], _MethodEntry] = {}
+        self.generic_methods: Dict[Tuple[str, str], _GenericImplMethodEntry] = {}
         self.fn_ret_types: Dict[str, Type] = {}
         self.fn_param_types: Dict[str, Tuple[Type, ...]] = {}
         self._used_fn_names: Set[str] = set()
@@ -1192,6 +1222,11 @@ class _Monomorphizer:
         self._emitted_struct_specs: List[StructDef] = []
         self._inst_depth: int = 0
         self._strict_pub_modules: Set[str] = set()
+        self._private_by_file: Dict[Tuple[str, str], str] = {}
+        self._private_orig_index: Dict[str, Tuple[str, str]] = {}
+        for orig_n, mangled_n, kind, def_f in prog.private_symbol_origins:
+            self._private_by_file[(def_f, orig_n)] = mangled_n
+            self._private_orig_index.setdefault(orig_n, (kind, def_f))
         self.table_names: Set[str] = {
             item.name for item in prog.items if isinstance(item, TableDef)
         }
@@ -1199,9 +1234,29 @@ class _Monomorphizer:
             item.name for item in prog.items if isinstance(item, IncrementalViewDef)
         }
 
+    def _check_private_orig_access(
+        self,
+        name: str,
+        use_span: SourceSpan,
+        *,
+        allowed_kinds: Optional[Set[str]] = None,
+    ) -> None:
+        entry = self._private_orig_index.get(name)
+        if entry is None:
+            return
+        kind, def_file = entry
+        if (allowed_kinds is None or kind in allowed_kinds) and use_span.file != def_file:
+            raise ZcError.single(
+                code="E2009",
+                message=f"{kind} `{name}` is private to module `{def_file}`",
+                span=use_span,
+                hint=f"prefix `{name}` with `pub` in `{def_file}` to export it across modules",
+            )
+
     def _check_const_visibility(self, name: str, use_span: SourceSpan) -> None:
         cdef = self.consts.get(name)
         if cdef is None:
+            self._check_private_orig_access(name, use_span, allowed_kinds={"constant"})
             return
         def_file = cdef.span.file
         if use_span.file != def_file and def_file in self._strict_pub_modules and not cdef.is_pub:
@@ -1215,15 +1270,15 @@ class _Monomorphizer:
     def _check_type_expr_const_visibility(self, te: TypeExpr) -> None:
         if isinstance(te, FixedArrayType):
             self._check_type_expr_const_visibility(te.elem)
-            if isinstance(te.size, str) and te.size in self.const_ints:
+            if isinstance(te.size, str):
                 self._check_const_visibility(te.size, te.span)
         elif isinstance(te, VarArrayType):
             self._check_type_expr_const_visibility(te.elem)
-            if isinstance(te.cap, str) and te.cap in self.const_ints:
+            if isinstance(te.cap, str):
                 self._check_const_visibility(te.cap, te.span)
         elif isinstance(te, ChanType):
             self._check_type_expr_const_visibility(te.elem)
-            if isinstance(te.cap, str) and te.cap in self.const_ints:
+            if isinstance(te.cap, str):
                 self._check_const_visibility(te.cap, te.span)
         elif isinstance(te, (SliceType, OptionType, PtrType, RefType)):
             self._check_type_expr_const_visibility(te.elem)
@@ -1244,9 +1299,9 @@ class _Monomorphizer:
                     self._check_type_expr_const_visibility(a)
 
     def _subst_global_const_te(self, te: TypeExpr) -> TypeExpr:
+        self._check_type_expr_const_visibility(te)
         if not self.const_ints:
             return te
-        self._check_type_expr_const_visibility(te)
         return _subst_type_expr(te, {}, self.const_ints, None)
 
     def _alloc_unique_name(self, base: str) -> str:
@@ -1483,6 +1538,25 @@ class _Monomorphizer:
                         if mentry is not None and mentry.concrete_name is not None:
                             cand_node = mentry.fdef
                             cand_self_target = concrete_ty.name
+                        elif isinstance(concrete_ty, StructTy) and concrete_ty.name in self._struct_spec_origins:
+                            orig_s, orig_args = self._struct_spec_origins[concrete_ty.name]
+                            gentry = self.generic_methods.get((orig_s, cm.name))
+                            if gentry is not None and not gentry.method_gparams:
+                                impl_tmap, impl_cmap = self._bind_generic_impl_args(
+                                    gentry, orig_args, call_span
+                                )
+                                type_subst_ast = {
+                                    k: _type_to_ast(v, gentry.fdef.span)
+                                    for k, v in impl_tmap.items()
+                                }
+                                cand_node = _subst_fndef(
+                                    gentry.fdef,
+                                    gentry.fdef.name,
+                                    type_subst_ast,
+                                    impl_cmap,
+                                    self_target=concrete_ty.name,
+                                )
+                                cand_self_target = concrete_ty.name
                     if cand_node is None and (cm.name, concrete_ty) in self.ufcs_overloads:
                         cand_node = self.ufcs_overloads[(cm.name, concrete_ty)][1]
                     if cand_node is None and cm.name in self.concrete_fns:
@@ -1495,6 +1569,21 @@ class _Monomorphizer:
                             continue
 
                     if cand_node is None:
+                        priv_entry = self._private_orig_index.get(cm.name)
+                        if (
+                            priv_entry is not None
+                            and priv_entry[0] == "function"
+                            and call_span.file != priv_entry[1]
+                        ):
+                            raise ZcError.single(
+                                code="E2011",
+                                message=(
+                                    f"type `{concrete_ty.pretty()}` does not satisfy contract `{bound_name}` "
+                                    f"required by `{display_name}`: function `{cm.name}` is private to module `{priv_entry[1]}`"
+                                ),
+                                span=call_span,
+                                hint=f"prefix `fn {cm.name}` with `pub` in `{priv_entry[1]}`",
+                            )
                         other_ov_types = [
                             t.pretty()
                             for (oname, t) in self.ufcs_overloads
@@ -1653,7 +1742,7 @@ class _Monomorphizer:
             sub_ft = _subst_type_expr(f.type_expr, type_subst_ast, const_map, None)
             sub_ft = self._normalize_struct_type_expr(self._subst_global_const_te(sub_ft))
             new_fields.append(
-                Field(name=f.name, type_expr=sub_ft, span=f.span, is_pub=f.is_pub)
+                Field(name=f.name, type_expr=sub_ft, span=f.span, is_pub=f.is_pub, is_const=f.is_const)
             )
             fmap[f.name] = self._resolve_te(sub_ft)
 
@@ -1697,7 +1786,7 @@ class _Monomorphizer:
                         targ = te.size
                     elif _is_prim_name(te.size):
                         targ = PrimType(
-                            name=("u64" if te.size == "usize" else te.size),
+                            name=("u64" if te.size == "usize" else ("i64" if te.size == "isize" else te.size)),
                             span=te.span,
                         )
                     else:
@@ -1724,12 +1813,14 @@ class _Monomorphizer:
                 elem=self._normalize_struct_type_expr(te.elem),
                 size=te.size,
                 span=te.span,
+                is_const=te.is_const,
             )
         if isinstance(te, VarArrayType):
             return VarArrayType(
                 elem=self._normalize_struct_type_expr(te.elem),
                 span=te.span,
                 cap=te.cap,
+                is_const=te.is_const,
             )
         if isinstance(te, SliceType):
             return SliceType(
@@ -1842,6 +1933,7 @@ class _Monomorphizer:
                         type_expr=self._subst_global_const_te(f.type_expr),
                         span=f.span,
                         is_pub=f.is_pub,
+                        is_const=f.is_const,
                     )
                     for f in item.fields
                 )
@@ -1866,6 +1958,7 @@ class _Monomorphizer:
                         span=p.span,
                         is_self=p.is_self,
                         by_ref=p.by_ref,
+                        is_const_type=p.is_const_type,
                     )
                     for p in item.params
                 )
@@ -2040,12 +2133,261 @@ class _Monomorphizer:
                         self.concrete_fns[fn_name] = fdef
                         self._register_concrete_sig(fdef)
 
-        # Pass 2: collect `impl` blocks
+        # Pass 2: collect `impl` blocks (non-generic, specialized generic, and generic `impl[T] Box[T]`)
         lowered_non_generic_methods: List[FnDef] = []
         for item in normalized_items:
             if not isinstance(item, ImplBlock):
                 continue
             tname = item.target_name
+            if tname in self.generic_structs:
+                gs = self.generic_structs[tname]
+                if not item.generic_params:
+                    # Concrete specialized impl: `impl Box[i64] { ... }`
+                    if not item.target_type_args:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"generic struct `{tname}` requires explicit type arguments in `impl` (e.g. `impl[T] {tname}[T]` or `impl {tname}[i64]`)",
+                            span=item.span,
+                        )
+                    if len(item.target_type_args) != len(gs.generic_params):
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"generic struct `{tname}` expects {len(gs.generic_params)} generic argument(s), found {len(item.target_type_args)}",
+                            span=item.span,
+                        )
+                    norm_targs = [
+                        self._normalize_struct_type_expr(self._subst_global_const_te(a))
+                        if isinstance(a, TypeExpr)
+                        else a
+                        for a in item.target_type_args
+                    ]
+                    spec_name = self._instantiate_generic_struct(tname, norm_targs, item.span)
+                    for m in item.methods:
+                        key = (spec_name, m.name)
+                        if key in self.methods:
+                            raise ZcError.single(
+                                code="E2004",
+                                message=f"duplicate method `{m.name}` in `impl {spec_name}`",
+                                span=m.span,
+                            )
+                        all_gparams = m.generic_params
+                        seen_gp: Set[str] = set()
+                        for gp in all_gparams:
+                            if gp.name in seen_gp:
+                                raise ZcError.single(
+                                    code="E2004",
+                                    message=f"duplicate generic parameter `{gp.name}` on method `{tname}::{m.name}`",
+                                    span=gp.span,
+                                )
+                            seen_gp.add(gp.name)
+                        if all_gparams:
+                            self._validate_generic_param_bounds(all_gparams, f"{tname}::{m.name}")
+                        has_self = bool(m.params) and m.params[0].is_self
+                        is_mut_self = has_self and m.params[0].by_ref
+                        rew_params = tuple(
+                            Param(
+                                mult=p.mult,
+                                is_mut=p.is_mut,
+                                name=p.name,
+                                type_expr=(
+                                    NamedType(name=spec_name, span=p.type_expr.span)
+                                    if p.is_self
+                                    else self._normalize_struct_type_expr(self._subst_global_const_te(p.type_expr))
+                                ),
+                                span=p.span,
+                                is_self=p.is_self,
+                                by_ref=p.by_ref,
+                                is_const_type=p.is_const_type,
+                            )
+                            for p in m.params
+                        )
+                        rew_ret = (
+                            self._normalize_struct_type_expr(self._subst_global_const_te(m.return_type))
+                            if m.return_type is not None
+                            else None
+                        )
+                        m_spec = FnDef(
+                            attrs=m.attrs,
+                            name=m.name,
+                            params=rew_params,
+                            return_type=rew_ret,
+                            body=m.body,
+                            span=m.span,
+                            is_pub=m.is_pub,
+                            extern_abi=m.extern_abi,
+                            generic_params=m.generic_params,
+                            impl_target=spec_name,
+                            is_comptime=m.is_comptime,
+                            requires=m.requires,
+                            ensures=m.ensures,
+                        )
+                        if not all_gparams:
+                            cname = self._alloc_unique_name(f"{spec_name}__{m.name}")
+                            lowered = _subst_fndef(m_spec, cname, {}, {}, self_target=spec_name)
+                            self.concrete_fns[cname] = lowered
+                            self._register_concrete_sig(lowered)
+                            lowered_non_generic_methods.append(lowered)
+                            self.methods[key] = _MethodEntry(
+                                target_name=spec_name,
+                                method_name=m.name,
+                                fdef=lowered,
+                                gparams=(),
+                                has_self=has_self,
+                                is_mut_self=is_mut_self,
+                                concrete_name=cname,
+                            )
+                        else:
+                            self.methods[key] = _MethodEntry(
+                                target_name=spec_name,
+                                method_name=m.name,
+                                fdef=m_spec,
+                                gparams=all_gparams,
+                                has_self=has_self,
+                                is_mut_self=is_mut_self,
+                                concrete_name=None,
+                            )
+                    continue
+
+                # Generic impl on generic struct: `impl[T] Box[T]`, `impl[T, const N: usize] FixedBuf[T, N]`, or shorthand `impl[T] Box`
+                if not item.target_type_args:
+                    if len(item.generic_params) != len(gs.generic_params) or any(
+                        gp1.is_const != gp2.is_const
+                        for gp1, gp2 in zip(item.generic_params, gs.generic_params)
+                    ):
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"shorthand `impl[...] {tname}` generic parameters must match `struct {tname}` parameters",
+                            span=item.span,
+                        )
+                    eff_targs: Tuple[Union[TypeExpr, int], ...] = tuple(
+                        NamedType(name=gp.name, span=gp.span) for gp in item.generic_params
+                    )
+                else:
+                    if len(item.target_type_args) != len(gs.generic_params):
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"generic struct `{tname}` expects {len(gs.generic_params)} generic argument(s), found {len(item.target_type_args)}",
+                            span=item.span,
+                        )
+                    eff_targs = item.target_type_args
+
+                # F13: every `impl[...]` generic parameter must appear in target type arguments
+                used_in_targs: Set[str] = set()
+
+                def _collect_targ_names(te_obj: Any) -> None:
+                    if isinstance(te_obj, NamedType):
+                        used_in_targs.add(te_obj.name)
+                        for ta in te_obj.type_args:
+                            _collect_targ_names(ta)
+                    elif isinstance(te_obj, ArrayType):
+                        _collect_targ_names(te_obj.elem)
+                        if isinstance(te_obj.size, str):
+                            used_in_targs.add(te_obj.size)
+                    elif isinstance(te_obj, SliceType):
+                        _collect_targ_names(te_obj.elem)
+                    elif isinstance(te_obj, OptionType):
+                        _collect_targ_names(te_obj.elem)
+                    elif isinstance(te_obj, ResultType):
+                        _collect_targ_names(te_obj.ok)
+                        _collect_targ_names(te_obj.err)
+                    elif isinstance(te_obj, TupleType):
+                        for el in te_obj.elems:
+                            _collect_targ_names(el)
+                    elif isinstance(te_obj, PtrType):
+                        _collect_targ_names(te_obj.elem)
+                    elif isinstance(te_obj, FnType):
+                        for pt in te_obj.params:
+                            _collect_targ_names(pt)
+                        _collect_targ_names(te_obj.return_type)
+                    elif isinstance(te_obj, str):
+                        used_in_targs.add(te_obj)
+
+                for ta in eff_targs:
+                    _collect_targ_names(ta)
+                for gp in item.generic_params:
+                    if gp.name not in used_in_targs:
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"generic parameter `{gp.name}` in `impl` for `{tname}` is not constrained by target type arguments",
+                            span=gp.span,
+                            hint=f"remove unused type parameter `{gp.name}` or bind it in `{tname}[...]`",
+                        )
+
+                for m in item.methods:
+                    gkey = (tname, m.name)
+                    if gkey in self.generic_methods:
+                        raise ZcError.single(
+                            code="E2004",
+                            message=f"duplicate method `{m.name}` in `impl {tname}`",
+                            span=m.span,
+                        )
+                    all_gparams = item.generic_params + m.generic_params
+                    seen_gp = set()
+                    for gp in all_gparams:
+                        if gp.name in seen_gp:
+                            raise ZcError.single(
+                                code="E2004",
+                                message=f"duplicate generic parameter `{gp.name}` on method `{tname}::{m.name}`",
+                                span=gp.span,
+                            )
+                        seen_gp.add(gp.name)
+                    self._validate_generic_param_bounds(all_gparams, f"{tname}::{m.name}")
+                    has_self = bool(m.params) and m.params[0].is_self
+                    is_mut_self = has_self and m.params[0].by_ref
+                    eff_m = m
+                    if (
+                        has_self
+                        and isinstance(m.params[0].type_expr, NamedType)
+                        and not m.params[0].type_expr.type_args
+                    ):
+                        p0 = m.params[0]
+                        new_p0 = Param(
+                            mult=p0.mult,
+                            is_mut=p0.is_mut,
+                            name=p0.name,
+                            type_expr=NamedType(
+                                name=tname,
+                                span=p0.type_expr.span,
+                                type_args=eff_targs,
+                            ),
+                            span=p0.span,
+                            is_self=True,
+                            by_ref=p0.by_ref,
+                            is_const_type=p0.is_const_type,
+                        )
+                        eff_m = FnDef(
+                            attrs=m.attrs,
+                            name=m.name,
+                            params=(new_p0, *m.params[1:]),
+                            return_type=m.return_type,
+                            body=m.body,
+                            span=m.span,
+                            is_pub=m.is_pub,
+                            extern_abi=m.extern_abi,
+                            generic_params=m.generic_params,
+                            impl_target=m.impl_target,
+                            is_comptime=m.is_comptime,
+                            requires=m.requires,
+                            ensures=m.ensures,
+                        )
+                    self.generic_methods[gkey] = _GenericImplMethodEntry(
+                        struct_name=tname,
+                        method_name=m.name,
+                        fdef=eff_m,
+                        impl_gparams=item.generic_params,
+                        method_gparams=m.generic_params,
+                        target_type_args=eff_targs,
+                        has_self=has_self,
+                        is_mut_self=is_mut_self,
+                    )
+                continue
+
+            if item.target_type_args:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"type `{tname}` is not generic and does not accept type arguments in `impl`",
+                    span=item.span,
+                )
             if tname not in self.structs and tname not in self.enums:
                 raise ZcError.single(
                     code="E2001",
@@ -2111,6 +2453,7 @@ class _Monomorphizer:
                             type_expr=self._normalize_struct_type_expr(f.type_expr),
                             span=f.span,
                             is_pub=f.is_pub,
+                            is_const=f.is_const,
                         )
                         for f in item.fields
                     )
@@ -2137,6 +2480,7 @@ class _Monomorphizer:
                             span=p.span,
                             is_self=p.is_self,
                             by_ref=p.by_ref,
+                            is_const_type=p.is_const_type,
                         )
                         for p in target_fn.params
                     )
@@ -2228,6 +2572,7 @@ class _Monomorphizer:
             cimport_headers=self.prog.cimport_headers,
             csource_files=self.prog.csource_files,
             link_libs=self.prog.link_libs,
+            private_symbol_origins=self.prog.private_symbol_origins,
         )
 
     def _rewrite_fndef(self, fdef: FnDef) -> FnDef:
@@ -2609,6 +2954,12 @@ class _Monomorphizer:
                     StructLitExpr(name=spec_name, fields=tuple(new_fields), span=expr.span),
                     StructTy(spec_name),
                 )
+            if expr.type_args:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"struct `{expr.name}` is not generic and does not accept type arguments",
+                    span=expr.span,
+                )
             fmap = self.struct_fields.get(expr.name, {})
             new_fields = []
             for fn, fe in expr.fields:
@@ -2912,9 +3263,10 @@ class _Monomorphizer:
             exp_el = expected.elem if isinstance(expected, FixedArrayTy) else None
             nv, vt = self._rewrite_expr(expr.value, env, fn_ret, expected=exp_el)
             cnt: Union[int, str] = expr.count
-            if isinstance(cnt, str) and cnt in self.const_ints:
+            if isinstance(cnt, str):
                 self._check_const_visibility(cnt, expr.span)
-                cnt = self.const_ints[cnt]
+                if cnt in self.const_ints:
+                    cnt = self.const_ints[cnt]
             rt = (
                 FixedArrayTy(vt, cnt)
                 if (isinstance(cnt, int) and vt != UNKNOWN_TY)
@@ -3062,8 +3414,75 @@ class _Monomorphizer:
     ) -> Tuple[Expr, Type]:
         callee = expr.callee
 
-        # 1. Associated function call `Type::method(...)` or `Enum::Variant(...)`
+        # 1. Associated function call `Type::method(...)`, `Type[T].method(...)`, or `Enum::Variant(...)`
         if isinstance(callee, PathExpr):
+            if callee.type_args and callee.qualifier in self.generic_structs:
+                norm_targs = [
+                    self._normalize_struct_type_expr(self._subst_global_const_te(a))
+                    if isinstance(a, TypeExpr)
+                    else a
+                    for a in callee.type_args
+                ]
+                spec_struct = self._instantiate_generic_struct(callee.qualifier, norm_targs, callee.span)
+                if (spec_struct, callee.member) in self.methods:
+                    return self._rewrite_call_expr(
+                        CallExpr(
+                            callee=PathExpr(qualifier=spec_struct, member=callee.member, span=callee.span),
+                            args=expr.args,
+                            span=expr.span,
+                            turbofish_args=expr.turbofish_args,
+                        ),
+                        env,
+                        fn_ret,
+                        expected=expected,
+                    )
+                gkey_p = (callee.qualifier, callee.member)
+                if gkey_p in self.generic_methods:
+                    gentry = self.generic_methods[gkey_p]
+                    _, orig_args = self._struct_spec_origins[spec_struct]
+                    return self._rewrite_generic_impl_call(
+                        gentry=gentry,
+                        spec_struct=spec_struct,
+                        orig_args=orig_args,
+                        recv_arg=None,
+                        raw_args=expr.args,
+                        method_turbofish=expr.turbofish_args,
+                        callee_span=callee.span,
+                        call_span=expr.span,
+                        env=env,
+                        fn_ret=fn_ret,
+                        expected=expected,
+                    )
+            if not callee.type_args and callee.qualifier in self._struct_spec_origins:
+                orig_s, orig_args = self._struct_spec_origins[callee.qualifier]
+                if (callee.qualifier, callee.member) not in self.methods and (orig_s, callee.member) in self.generic_methods:
+                    return self._rewrite_generic_impl_call(
+                        gentry=self.generic_methods[(orig_s, callee.member)],
+                        spec_struct=callee.qualifier,
+                        orig_args=orig_args,
+                        recv_arg=None,
+                        raw_args=expr.args,
+                        method_turbofish=expr.turbofish_args,
+                        callee_span=callee.span,
+                        call_span=expr.span,
+                        env=env,
+                        fn_ret=fn_ret,
+                        expected=expected,
+                    )
+            if not callee.type_args and (callee.qualifier, callee.member) in self.generic_methods:
+                return self._rewrite_generic_impl_call(
+                    gentry=self.generic_methods[(callee.qualifier, callee.member)],
+                    spec_struct=None,
+                    orig_args=None,
+                    recv_arg=None,
+                    raw_args=expr.args,
+                    method_turbofish=expr.turbofish_args,
+                    callee_span=callee.span,
+                    call_span=expr.span,
+                    env=env,
+                    fn_ret=fn_ret,
+                    expected=expected,
+                )
             mkey = (callee.qualifier, callee.member)
             if mkey in self.methods:
                 mentry = self.methods[mkey]
@@ -3193,6 +3612,50 @@ class _Monomorphizer:
                     ),
                     ret_w,
                 )
+            # 2a-0c. Single-arg generic static associated call `Box[Point].new(...)` / `Fixed[64].empty()`
+            if (
+                isinstance(callee.target, IndexExpr)
+                and isinstance(callee.target.target, IdentExpr)
+                and self._lookup_env(env, callee.target.target.name) is None
+                and callee.target.target.name in self.generic_structs
+            ):
+                qname = callee.target.target.name
+                idx_e = callee.target.index
+                targ_opt: Optional[Union[TypeExpr, int]] = None
+                if isinstance(idx_e, IdentExpr):
+                    if _is_prim_name(idx_e.name):
+                        targ_opt = PrimType(
+                            name=("u64" if idx_e.name == "usize" else ("i64" if idx_e.name == "isize" else idx_e.name)),
+                            span=idx_e.span,
+                        )
+                    else:
+                        targ_opt = NamedType(name=idx_e.name, span=idx_e.span)
+                elif (
+                    isinstance(idx_e, LitExpr)
+                    and idx_e.kind == "int"
+                    and idx_e.suffix is None
+                    and isinstance(idx_e.value, int)
+                    and idx_e.value > 0
+                ):
+                    targ_opt = idx_e.value
+                if targ_opt is not None:
+                    path_callee = PathExpr(
+                        qualifier=qname,
+                        member=callee.field,
+                        span=callee.span,
+                        type_args=(targ_opt,),
+                    )
+                    return self._rewrite_call_expr(
+                        CallExpr(
+                            callee=path_callee,
+                            args=expr.args,
+                            span=expr.span,
+                            turbofish_args=expr.turbofish_args,
+                        ),
+                        env,
+                        fn_ret,
+                        expected=expected,
+                    )
             # 2a. Dot-qualified enum variant or associated function `Type.member(...)`
             if (
                 isinstance(callee.target, IdentExpr)
@@ -3200,6 +3663,11 @@ class _Monomorphizer:
                 and (
                     callee.target.name in self.enums
                     or (callee.target.name, callee.field) in self.methods
+                    or (callee.target.name, callee.field) in self.generic_methods
+                    or (
+                        callee.target.name in self._struct_spec_origins
+                        and (self._struct_spec_origins[callee.target.name][0], callee.field) in self.generic_methods
+                    )
                 )
             ):
                 path_callee = PathExpr(
@@ -3282,6 +3750,30 @@ class _Monomorphizer:
                         ),
                         self.fn_ret_types.get(spec_name, UNKNOWN_TY),
                     )
+                if isinstance(recv_ty, StructTy) and recv_ty.name in self._struct_spec_origins:
+                    orig_s, orig_args = self._struct_spec_origins[recv_ty.name]
+                    gkey_i = (orig_s, callee.field)
+                    if gkey_i in self.generic_methods:
+                        gentry = self.generic_methods[gkey_i]
+                        if not gentry.has_self:
+                            raise ZcError.single(
+                                code="E2001",
+                                message=f"`{orig_s}::{callee.field}` is an associated function without `self`; call it as `{orig_s}.{callee.field}(...)`",
+                                span=callee.span,
+                            )
+                        return self._rewrite_generic_impl_call(
+                            gentry=gentry,
+                            spec_struct=recv_ty.name,
+                            orig_args=orig_args,
+                            recv_arg=(new_recv, recv_ty),
+                            raw_args=expr.args,
+                            method_turbofish=expr.turbofish_args,
+                            callee_span=callee.span,
+                            call_span=expr.span,
+                            env=env,
+                            fn_ret=fn_ret,
+                            expected=expected,
+                        )
             # Built-in `.has(f)` / `.any(m)` / `.bits()` on `flags`
             if isinstance(recv_ty, FlagsTy) and callee.field in ("has", "any", "bits"):
                 new_args = [
@@ -3327,8 +3819,18 @@ class _Monomorphizer:
                     rty,
                 )
             # 2a.5 UFCS receiver-overloaded free functions (`x.f(a, b)` -> `f__ufcs_<T>(x, a, b)`)
-            if (callee.field, recv_ty) in self.ufcs_overloads:
-                mangled_ov, _ = self.ufcs_overloads[(callee.field, recv_ty)]
+            priv_ufcs_name = self._private_by_file.get((callee.span.file, callee.field))
+            ufcs_ov_key = (
+                (callee.field, recv_ty)
+                if (callee.field, recv_ty) in self.ufcs_overloads
+                else (
+                    (priv_ufcs_name, recv_ty)
+                    if priv_ufcs_name is not None and (priv_ufcs_name, recv_ty) in self.ufcs_overloads
+                    else None
+                )
+            )
+            if ufcs_ov_key is not None:
+                mangled_ov, _ = self.ufcs_overloads[ufcs_ov_key]
                 exp_params_ov = self.fn_param_types.get(mangled_ov, ())[1:]
                 new_args = []
                 for idx, a in enumerate(expr.args):
@@ -3381,14 +3883,23 @@ class _Monomorphizer:
                 )
 
             # 2b. UFCS (`x.f(a, b)` -> `f(x, a, b)`) for free functions & container/channel builtins!
+            ufcs_target_name: Optional[str] = None
             if (
                 callee.field in self.generic_fns
                 or callee.field in self.concrete_fns
                 or callee.field in self.extern_fns
                 or callee.field in _UFCS_BUILTIN_METHODS
             ):
+                ufcs_target_name = callee.field
+            elif priv_ufcs_name is not None and (
+                priv_ufcs_name in self.generic_fns
+                or priv_ufcs_name in self.concrete_fns
+                or priv_ufcs_name in self.extern_fns
+            ):
+                ufcs_target_name = priv_ufcs_name
+            if ufcs_target_name is not None:
                 ufcs_call = CallExpr(
-                    callee=IdentExpr(name=callee.field, span=callee.span),
+                    callee=IdentExpr(name=ufcs_target_name, span=callee.span),
                     args=(new_recv, *expr.args),
                     span=expr.span,
                     turbofish_args=expr.turbofish_args,
@@ -3503,19 +4014,35 @@ class _Monomorphizer:
                 and name not in self.extern_fns
                 and arg_tys
                 and isinstance(arg_tys[0], (StructTy, EnumTy))
-                and (arg_tys[0].name, name) in self.methods
             ):
-                mentry = self.methods[(arg_tys[0].name, name)]
-                if mentry.concrete_name is not None:
-                    cname = mentry.concrete_name
-                    return (
-                        CallExpr(
-                            callee=IdentExpr(name=cname, span=callee.span),
-                            args=tuple(new_args),
-                            span=expr.span,
-                        ),
-                        self.fn_ret_types.get(cname, UNKNOWN_TY),
-                    )
+                if (arg_tys[0].name, name) in self.methods:
+                    mentry = self.methods[(arg_tys[0].name, name)]
+                    if mentry.concrete_name is not None:
+                        cname = mentry.concrete_name
+                        return (
+                            CallExpr(
+                                callee=IdentExpr(name=cname, span=callee.span),
+                                args=tuple(new_args),
+                                span=expr.span,
+                            ),
+                            self.fn_ret_types.get(cname, UNKNOWN_TY),
+                        )
+                elif isinstance(arg_tys[0], StructTy) and arg_tys[0].name in self._struct_spec_origins:
+                    orig_s, orig_args = self._struct_spec_origins[arg_tys[0].name]
+                    if (orig_s, name) in self.generic_methods and self.generic_methods[(orig_s, name)].has_self:
+                        return self._rewrite_generic_impl_call(
+                            gentry=self.generic_methods[(orig_s, name)],
+                            spec_struct=arg_tys[0].name,
+                            orig_args=orig_args,
+                            recv_arg=(new_args[0], arg_tys[0]),
+                            raw_args=expr.args[1:],
+                            method_turbofish=expr.turbofish_args,
+                            callee_span=callee.span,
+                            call_span=expr.span,
+                            env=env,
+                            fn_ret=fn_ret,
+                            expected=expected,
+                        )
             rty = self._infer_ident_call_ret(
                 name, arg_tys, expr.turbofish_args, env, expected
             )
@@ -3901,6 +4428,176 @@ class _Monomorphizer:
                     const_only=const_only,
                 )
 
+    def _bind_generic_impl_args(
+        self,
+        gentry: _GenericImplMethodEntry,
+        orig_args: Tuple[Union[Type, int], ...],
+        span: SourceSpan,
+    ) -> Tuple[Dict[str, Type], Dict[str, int]]:
+        impl_tp_names = {gp.name for gp in gentry.impl_gparams if not gp.is_const}
+        impl_cp_names = {gp.name for gp in gentry.impl_gparams if gp.is_const}
+        impl_tmap: Dict[str, Type] = {}
+        impl_cmap: Dict[str, int] = {}
+        for pa, oa in zip(gentry.target_type_args, orig_args):
+            if isinstance(pa, TypeExpr) and isinstance(oa, Type):
+                self._unify_type_expr(
+                    pa, oa, impl_tp_names, impl_cp_names, impl_tmap, impl_cmap, span
+                )
+            elif (
+                isinstance(pa, NamedType)
+                and not pa.type_args
+                and pa.name in impl_cp_names
+                and isinstance(oa, int)
+            ):
+                if pa.name in impl_cmap and impl_cmap[pa.name] != oa:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"conflicting const generic `{pa.name}` for `impl {gentry.struct_name}`: `{impl_cmap[pa.name]}` vs `{oa}`",
+                        span=span,
+                    )
+                impl_cmap[pa.name] = oa
+            elif isinstance(pa, int) and isinstance(oa, int) and pa != oa:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"const generic argument mismatch on `impl {gentry.struct_name}`: expected `{pa}`, found `{oa}`",
+                    span=span,
+                )
+        return impl_tmap, impl_cmap
+
+    def _rewrite_generic_impl_call(
+        self,
+        *,
+        gentry: _GenericImplMethodEntry,
+        spec_struct: Optional[str],
+        orig_args: Optional[Tuple[Union[Type, int], ...]],
+        recv_arg: Optional[Tuple[Expr, Type]],
+        raw_args: Tuple[Expr, ...],
+        method_turbofish: Tuple[Union[TypeExpr, int], ...],
+        callee_span: SourceSpan,
+        call_span: SourceSpan,
+        env: List[Dict[str, Type]],
+        fn_ret: Type,
+        expected: Optional[Type] = None,
+    ) -> Tuple[Expr, Type]:
+        impl_tmap: Dict[str, Type] = {}
+        impl_cmap: Dict[str, int] = {}
+        if orig_args is not None:
+            impl_tmap, impl_cmap = self._bind_generic_impl_args(gentry, orig_args, call_span)
+        elif isinstance(expected, StructTy) and expected.name in self._struct_spec_origins:
+            exp_orig_s, exp_orig_args = self._struct_spec_origins[expected.name]
+            if exp_orig_s == gentry.struct_name:
+                impl_tmap, impl_cmap = self._bind_generic_impl_args(gentry, exp_orig_args, call_span)
+                spec_struct = expected.name
+
+        # Compute parameter type expectations from already-bound impl args (+ method turbofish if provided)
+        exp_params: List[Optional[Type]] = []
+        if impl_tmap or impl_cmap:
+            type_subst_e: Dict[str, TypeExpr] = {
+                k: _type_to_ast(v, call_span) for k, v in impl_tmap.items()
+            }
+            const_subst_e: Dict[str, int] = dict(impl_cmap)
+            if method_turbofish and len(method_turbofish) == len(gentry.method_gparams):
+                for gp, targ in zip(gentry.method_gparams, method_turbofish):
+                    if gp.is_const:
+                        if isinstance(targ, NamedType) and targ.name in self.const_ints:
+                            self._check_const_visibility(targ.name, targ.span)
+                            targ = self.const_ints[targ.name]
+                        if isinstance(targ, int) and targ > 0:
+                            const_subst_e[gp.name] = targ
+                    elif isinstance(targ, TypeExpr):
+                        type_subst_e[gp.name] = targ
+            param_slice = gentry.fdef.params[1:] if recv_arg is not None else gentry.fdef.params
+            for p in param_slice:
+                sub_te = _subst_type_expr(p.type_expr, type_subst_e, const_subst_e, spec_struct)
+                try:
+                    sub_te = self._normalize_struct_type_expr(self._subst_global_const_te(sub_te))
+                except ZcError:
+                    pass
+                ty = self._resolve_te(sub_te, allow_ref=True)
+                exp_params.append(None if ty == UNKNOWN_TY else ty)
+
+        new_args: List[Expr] = []
+        arg_tys: List[Type] = []
+        for idx, a in enumerate(raw_args):
+            exp_a = exp_params[idx] if idx < len(exp_params) else None
+            na, at = self._rewrite_expr(a, env, fn_ret, expected=exp_a)
+            new_args.append(na)
+            arg_tys.append(at)
+
+        full_args = ((recv_arg[0], *new_args) if recv_arg is not None else tuple(new_args))
+        full_tys = ((recv_arg[1], *arg_tys) if recv_arg is not None else tuple(arg_tys))
+
+        # If `spec_struct` wasn't known yet (e.g. `Box.new(10)`), infer `impl_gparams` and instantiate struct
+        if spec_struct is None:
+            impl_tp_names = {gp.name for gp in gentry.impl_gparams if not gp.is_const}
+            impl_cp_names = {gp.name for gp in gentry.impl_gparams if gp.is_const}
+            for p, a_expr, a_ty in zip(gentry.fdef.params, full_args, full_tys):
+                if _is_unsuffixed_int_lit(a_expr) or _is_unsuffixed_float_lit(a_expr):
+                    continue
+                self._unify_type_expr(
+                    p.type_expr, a_ty, impl_tp_names, impl_cp_names, impl_tmap, impl_cmap, a_expr.span
+                )
+            for p, a_expr, a_ty in zip(gentry.fdef.params, full_args, full_tys):
+                if _is_unsuffixed_int_lit(a_expr) or _is_unsuffixed_float_lit(a_expr):
+                    if isinstance(p.type_expr, NamedType) and p.type_expr.name in impl_tp_names:
+                        if p.type_expr.name not in impl_tmap:
+                            impl_tmap[p.type_expr.name] = (
+                                I64_TY if _is_unsuffixed_int_lit(a_expr) else F64_TY
+                            )
+                elif _is_unsuffixed_literal_expr(a_expr):
+                    self._unify_type_expr(
+                        p.type_expr, a_ty, impl_tp_names, impl_cp_names, impl_tmap, impl_cmap, a_expr.span, only_unbound=True
+                    )
+            for gp in gentry.impl_gparams:
+                if gp.is_const and gp.name not in impl_cmap:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"cannot infer const generic parameter `{gp.name}` for `{gentry.struct_name}.{gentry.method_name}`; specify `{gentry.struct_name}[...].{gentry.method_name}(...)`",
+                        span=call_span,
+                    )
+                if not gp.is_const and gp.name not in impl_tmap:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"cannot infer type parameter `{gp.name}` for `{gentry.struct_name}.{gentry.method_name}`; specify `{gentry.struct_name}[...].{gentry.method_name}(...)`",
+                        span=call_span,
+                    )
+            type_subst_s = {k: _type_to_ast(v, call_span) for k, v in impl_tmap.items()}
+            struct_args: List[Union[TypeExpr, int]] = []
+            for ta in gentry.target_type_args:
+                if isinstance(ta, int):
+                    struct_args.append(ta)
+                elif isinstance(ta, NamedType) and not ta.type_args and ta.name in impl_cmap:
+                    struct_args.append(impl_cmap[ta.name])
+                else:
+                    sub_ta = _subst_type_expr(ta, type_subst_s, impl_cmap, None)
+                    struct_args.append(self._normalize_struct_type_expr(self._subst_global_const_te(sub_ta)))
+            spec_struct = self._instantiate_generic_struct(gentry.struct_name, struct_args, call_span)
+
+        all_gparams = gentry.impl_gparams + gentry.method_gparams
+        spec_name = self._instantiate_generic(
+            template_id=f"gimpl:{gentry.struct_name}::{gentry.method_name}",
+            display_name=f"{gentry.struct_name}::{gentry.method_name}",
+            fdef=gentry.fdef,
+            gparams=all_gparams,
+            self_target=spec_struct,
+            turbofish_args=method_turbofish,
+            turbofish_gparams=gentry.method_gparams,
+            prebound_type_map=impl_tmap,
+            prebound_const_map=impl_cmap,
+            arg_exprs=full_args,
+            arg_tys=full_tys,
+            call_span=call_span,
+            expected=expected,
+        )
+        return (
+            CallExpr(
+                callee=IdentExpr(name=spec_name, span=callee_span),
+                args=full_args,
+                span=call_span,
+            ),
+            self.fn_ret_types.get(spec_name, UNKNOWN_TY),
+        )
+
     def _instantiate_generic(
         self,
         *,
@@ -3914,21 +4611,25 @@ class _Monomorphizer:
         arg_tys: Tuple[Type, ...],
         call_span: SourceSpan,
         expected: Optional[Type] = None,
+        turbofish_gparams: Optional[Tuple[GenericParam, ...]] = None,
+        prebound_type_map: Optional[Dict[str, Type]] = None,
+        prebound_const_map: Optional[Dict[str, int]] = None,
     ) -> str:
         type_param_names = {gp.name for gp in gparams if not gp.is_const}
         const_param_names = {gp.name for gp in gparams if gp.is_const}
-        type_map: Dict[str, Type] = {}
-        const_map: Dict[str, int] = {}
+        type_map: Dict[str, Type] = dict(prebound_type_map) if prebound_type_map else {}
+        const_map: Dict[str, int] = dict(prebound_const_map) if prebound_const_map else {}
 
         # 1. Bind explicit turbofish arguments if supplied
+        tf_targets = gparams if turbofish_gparams is None else turbofish_gparams
         if turbofish_args:
-            if len(turbofish_args) != len(gparams):
+            if len(turbofish_args) != len(tf_targets):
                 raise ZcError.single(
                     code="E2001",
-                    message=f"generic `{display_name}` expects {len(gparams)} generic argument(s), found {len(turbofish_args)}",
+                    message=f"generic `{display_name}` expects {len(tf_targets)} generic argument(s), found {len(turbofish_args)}",
                     span=call_span,
                 )
-            for gp, targ in zip(gparams, turbofish_args):
+            for gp, targ in zip(tf_targets, turbofish_args):
                 if gp.is_const:
                     if isinstance(targ, NamedType) and targ.name in self.const_ints:
                         self._check_const_visibility(targ.name, targ.span)
@@ -3952,6 +4653,7 @@ class _Monomorphizer:
                         self.enums,
                         self.structs,
                         opaques=self.opaques,
+                        flags=self.flags,
                         allow_void=False,
                     )
                     type_map[gp.name] = resolved
@@ -4105,6 +4807,7 @@ class _Monomorphizer:
                         span=p.span,
                         is_self=p.is_self,
                         by_ref=p.by_ref,
+                        is_const_type=p.is_const_type,
                     )
                     for p in inst_fdef.params
                 ),

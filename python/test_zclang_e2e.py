@@ -2140,7 +2140,7 @@ V35_FEATURES_SOURCE = """
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64);
     fn zc_ffi_gf256_nibble_luts(coeff: u8, lo_lut16: ptr<u8>, hi_lut16: ptr<u8>);
-    fn zc_ffi_zcv_validate_bytes(buf: ptr<u8>, len: i64) -> i32;
+    fn zc_ffi_zcv_validate_bytes(buf: const *u8, len: i64) -> i32;
     fn zc_ffi_sum_i64(arr: ptr<i64>, len: i64) -> i64;
 }
 

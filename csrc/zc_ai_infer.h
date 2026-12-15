@@ -261,6 +261,17 @@ static inline uint8_t zc_ai_u4_unpack_hi(uint8_t packed) {
     return (uint8_t)((packed >> 4u) & 0x0Fu);
 }
 
+static inline uint8_t zc_ai_u4_quantize_nibble(float v, float min_v, float inv_scale) {
+    float norm = (v - min_v) * inv_scale;
+    int32_t qi = (int32_t)(norm + 0.5f);
+    if (qi < 0) {
+        qi = 0;
+    } else if (qi > 15) {
+        qi = 15;
+    }
+    return (uint8_t)qi;
+}
+
 /*
  * Quantizes a single 32-weight group into split-half packed `u4`:
  *   byte j (0..15) holds lo = q[j] (weights 0..15) and hi = q[16 + j] (weights 16..31).
@@ -302,23 +313,20 @@ static inline void zc_ai_u4_quantize_group_n(
     *out_scale = scale;
     *out_zero = min_v;
 
-    uint8_t qbuf[ZC_AI_U4_GROUP_SIZE];
-    for (uint32_t i = 0u; i < n; ++i) {
-        float norm = (src[i] - min_v) * inv_scale;
-        int32_t qi = (int32_t)(norm + 0.5f);
-        if (qi < 0) {
-            qi = 0;
-        } else if (qi > 15) {
-            qi = 15;
+    if (n == ZC_AI_U4_GROUP_SIZE) {
+        for (uint32_t j = 0u; j < ZC_AI_U4_BYTES_PER_GROUP; ++j) {
+            uint8_t lo = zc_ai_u4_quantize_nibble(src[j], min_v, inv_scale);
+            uint8_t hi = zc_ai_u4_quantize_nibble(src[j + ZC_AI_U4_BYTES_PER_GROUP], min_v, inv_scale);
+            dst_q4_16[j] = zc_ai_u4_pack_pair(lo, hi);
         }
-        qbuf[i] = (uint8_t)qi;
-    }
-    for (uint32_t i = n; i < ZC_AI_U4_GROUP_SIZE; ++i) {
-        qbuf[i] = 0u;
-    }
-
-    for (uint32_t j = 0u; j < ZC_AI_U4_BYTES_PER_GROUP; ++j) {
-        dst_q4_16[j] = zc_ai_u4_pack_pair(qbuf[j], qbuf[j + ZC_AI_U4_BYTES_PER_GROUP]);
+    } else {
+        for (uint32_t j = 0u; j < ZC_AI_U4_BYTES_PER_GROUP; ++j) {
+            uint8_t lo = (j < n) ? zc_ai_u4_quantize_nibble(src[j], min_v, inv_scale) : 0u;
+            uint8_t hi = (j + ZC_AI_U4_BYTES_PER_GROUP < n)
+                ? zc_ai_u4_quantize_nibble(src[j + ZC_AI_U4_BYTES_PER_GROUP], min_v, inv_scale)
+                : 0u;
+            dst_q4_16[j] = zc_ai_u4_pack_pair(lo, hi);
+        }
     }
 }
 

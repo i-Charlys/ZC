@@ -282,7 +282,82 @@ static void test_u4_packing_and_quantize(void) {
         assert(zc_ai_fabsf(y_u4[r] - y_deq[r]) < 1e-4f);
 #endif
     }
-    printf("[PASS] Test 1: u4 nibble bijection (256/256), ZcU4Group, and non-multiple-of-32 GEMV exactness\n");
+
+    /* Edge-case parity for zc_ai_u4_quantize_group_n across count = 0..40 + zero-span */
+    float edge_src[40];
+    for (uint32_t i = 0u; i < 40u; ++i) {
+        edge_src[i] = -2.25f + 0.17f * (float)i + (((i & 1u) != 0u) ? -0.35f : 0.25f);
+    }
+    for (uint32_t count = 0u; count <= 40u; ++count) {
+        uint8_t packed[ZC_AI_U4_BYTES_PER_GROUP];
+        memset(packed, 0xA5, sizeof(packed));
+        float g_scale = -1.0f;
+        float g_zero = -1.0f;
+        zc_ai_u4_quantize_group_n(edge_src, count, packed, &g_scale, &g_zero);
+
+        uint32_t eff_n = (count > ZC_AI_U4_GROUP_SIZE) ? ZC_AI_U4_GROUP_SIZE : count;
+        if (eff_n == 0u) {
+            assert(g_scale == 0.0f && g_zero == 0.0f);
+            for (uint32_t j = 0u; j < ZC_AI_U4_BYTES_PER_GROUP; ++j) {
+                assert(packed[j] == 0u);
+            }
+            continue;
+        }
+        float min_v = edge_src[0];
+        float max_v = edge_src[0];
+        for (uint32_t i = 1u; i < eff_n; ++i) {
+            if (edge_src[i] < min_v) min_v = edge_src[i];
+            if (edge_src[i] > max_v) max_v = edge_src[i];
+        }
+        float span = max_v - min_v;
+        float exp_scale = (span > 1e-30f) ? (span / 15.0f) : 0.0f;
+        float exp_inv = (span > 1e-30f) ? (15.0f / span) : 0.0f;
+        assert(g_scale == exp_scale);
+        assert(g_zero == min_v);
+        for (uint32_t j = 0u; j < ZC_AI_U4_BYTES_PER_GROUP; ++j) {
+            uint8_t got_lo = zc_ai_u4_unpack_lo(packed[j]);
+            uint8_t got_hi = zc_ai_u4_unpack_hi(packed[j]);
+            uint32_t idx_lo = j;
+            uint32_t idx_hi = j + ZC_AI_U4_BYTES_PER_GROUP;
+            uint8_t exp_lo = 0u;
+            uint8_t exp_hi = 0u;
+            if (idx_lo < eff_n) {
+                int32_t qi = (int32_t)((edge_src[idx_lo] - min_v) * exp_inv + 0.5f);
+                if (qi < 0) qi = 0;
+                else if (qi > 15) qi = 15;
+                exp_lo = (uint8_t)qi;
+                float deq = g_zero + g_scale * (float)got_lo;
+                assert(zc_ai_fabsf(deq - edge_src[idx_lo]) <= span / 30.0f + 1e-5f);
+            }
+            if (idx_hi < eff_n) {
+                int32_t qi = (int32_t)((edge_src[idx_hi] - min_v) * exp_inv + 0.5f);
+                if (qi < 0) qi = 0;
+                else if (qi > 15) qi = 15;
+                exp_hi = (uint8_t)qi;
+                float deq = g_zero + g_scale * (float)got_hi;
+                assert(zc_ai_fabsf(deq - edge_src[idx_hi]) <= span / 30.0f + 1e-5f);
+            }
+            assert(got_lo == exp_lo);
+            assert(got_hi == exp_hi);
+        }
+    }
+
+    /* Zero-span constant vector */
+    float flat32[32];
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        flat32[i] = 3.25f;
+    }
+    uint8_t flat_q4[ZC_AI_U4_BYTES_PER_GROUP];
+    memset(flat_q4, 0xFF, sizeof(flat_q4));
+    float flat_scale = -1.0f;
+    float flat_zero = -1.0f;
+    zc_ai_u4_quantize_group_n(flat32, 32u, flat_q4, &flat_scale, &flat_zero);
+    assert(flat_scale == 0.0f && flat_zero == 3.25f);
+    for (uint32_t j = 0u; j < ZC_AI_U4_BYTES_PER_GROUP; ++j) {
+        assert(flat_q4[j] == 0u);
+    }
+
+    printf("[PASS] Test 1: u4 nibble bijection (256/256), ZcU4Group, count 0..40 + zero-span parity, and non-multiple-of-32 GEMV exactness\n");
 }
 
 /* ============================================================================

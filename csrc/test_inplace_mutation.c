@@ -898,7 +898,64 @@ static void suite_6_adversarial_regressions(void) {
         assert(zc_ty_eval_and_deriv(&bad_a, 0u, 1u, &fv, &fd) == ZC_IM_ERR_INVALID_ARG);
     }
 
-    printf("  [PASS] Suite 6: Adversarial Regressions (min_count+full_leaf0, H=1 enforce_lower, atomic rotate/RB, 100-node spine, cycle/NULL/OOB guards)\n");
+    /* 6f. Lazy zc_fbip_slab_init on 0xA5-poisoned 96 KiB backing buffer:
+     * verifies 0 eager memset AND 0 uninitialized reads across bump guards & re-init. */
+    {
+        static _Alignas(16) uint8_t poison_slab[4096u * ZC_IM_CELL_BYTES];
+        uint8_t ztrail[32u * ZC_IM_CRUMB_BYTES];
+        memset(poison_slab, 0xA5, sizeof(poison_slab));
+        ZcFbipSlab s;
+        assert(zc_fbip_slab_init(&s, poison_slab, sizeof(poison_slab), 4096u) == ZC_IM_OK);
+        /* Untouched tail must still hold poison byte (proves zero eager 96 KiB memset). */
+        assert(poison_slab[0] == 0xA5u);
+        assert(poison_slab[10u * ZC_IM_CELL_BYTES] == 0xA5u);
+        assert(poison_slab[sizeof(poison_slab) - 1u] == 0xA5u);
+
+        /* Queries on unallocated indices >= s.bump must return rc==0 / NOT_LIVE / INVARIANT. */
+        ZcReuseTok tok;
+        assert(zc_slab_rc(&s, 0u) == 0u);
+        assert(zc_slab_rc(&s, 10u) == 0u);
+        assert(zc_fbip_inc_rc(&s, 10u) == ZC_IM_ERR_NOT_LIVE);
+        assert(zc_fbip_try_drop_reuse(&s, 10u, &tok) == ZC_IM_ERR_NOT_LIVE);
+        ZcZipper z;
+        assert(zc_zip_init(&z, &s, ztrail, sizeof(ztrail), 32u, 10u) == ZC_IM_ERR_NOT_LIVE);
+        assert(zc_slab_check_unique(&s, 10u) == ZC_IM_ERR_NOT_LIVE);
+
+        /* Forged reuse token pointing to unallocated index >= s.bump must be rejected. */
+        ZcReuseTok forged;
+        forged.addr = 10u;
+        forged.tok_size = 24u;
+        forged.valid = true;
+        assert(zc_fbip_reuse_overwrite(&s, &forged, 24u, 1u, 99, ZC_IM_NONE, ZC_IM_NONE)
+               == ZC_IM_ERR_DOUBLE_REUSE);
+
+        /* Inorder traversal on unallocated root >= s.bump must reject cleanly. */
+        uint32_t stk[8];
+        int64_t vals[8];
+        uint32_t vlen = 0u;
+        assert(zc_slab_tree_inorder(&s, 10u, stk, 8u, vals, 8u, &vlen) == ZC_IM_ERR_INVARIANT);
+
+        /* Allocate 4 cells into a linked list and reverse in-place, leaving tail untouched. */
+        uint32_t head = ZC_IM_NONE;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t nid = ZC_IM_NONE;
+            assert(zc_fbip_alloc_cell(&s, 24u, 1u, (int64_t)(i + 1u), head, ZC_IM_NONE, &nid) == ZC_IM_OK);
+            head = nid;
+        }
+        uint32_t rev_head = ZC_IM_NONE;
+        assert(zc_fbip_list_reverse(&s, head, 24u, &rev_head) == ZC_IM_OK);
+        assert(s.bump == 4u && s.reuse_count == 4u);
+        assert(poison_slab[10u * ZC_IM_CELL_BYTES] == 0xA5u);
+        assert(poison_slab[sizeof(poison_slab) - 1u] == 0xA5u);
+
+        /* Re-init on the dirty buffer must immediately invalidate old cell 0 before realloc. */
+        assert(zc_fbip_slab_init(&s, poison_slab, sizeof(poison_slab), 4096u) == ZC_IM_OK);
+        assert(zc_slab_rc(&s, 0u) == 0u);
+        assert(zc_fbip_inc_rc(&s, 0u) == ZC_IM_ERR_NOT_LIVE);
+        assert(zc_fbip_try_drop_reuse(&s, 0u, &tok) == ZC_IM_ERR_NOT_LIVE);
+    }
+
+    printf("  [PASS] Suite 6: Adversarial Regressions (min_count+full_leaf0, H=1 enforce_lower, atomic rotate/RB, 100-node spine, cycle/NULL/OOB/lazy-init guards)\n");
 }
 
 int main(void) {

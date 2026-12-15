@@ -348,11 +348,101 @@ static void suite_4_real_subsystem_integration(void) {
     printf("[PASS] Suite 4: Real ZcMultiBipolarArena (8 arrays x 1000 u64) + ZcIoBatchRing backed by sealed boot arena\n");
 }
 
+/* =========================================================================
+ * Suite 5: Compact Single-Threaded Alignment (`zc_boot_arena_carve_aligned`)
+ * ========================================================================= */
+static void suite_5_compact_carve_aligned(void) {
+    /* 1. Verify exact compact packing: 4096 x 64B @ align=64 fits in exactly 256 KiB! */
+    ZcBootArena compact;
+    const size_t cap_256k = (size_t)256u * 1024u;
+    assert(zc_boot_arena_reserve(&compact, cap_256k) == ZC_BOOT_ARENA_OK);
+    uint8_t *prev_end = NULL;
+    for (size_t i = 0u; i < 4096u; ++i) {
+        uint8_t *p = (uint8_t *)zc_boot_arena_carve_aligned(&compact, 64u, 64u);
+        assert(p != NULL);
+        assert(((uintptr_t)p & (uintptr_t)63u) == 0u);
+        if (prev_end != NULL) {
+            assert(p == prev_end);
+        }
+        prev_end = p + 64u;
+    }
+    assert(compact.used_bytes == cap_256k);
+    assert(compact.carve_count == 4096u);
+    /* Exact-fit tail exhausted: one more byte must return NULL without mutating state. */
+    assert(zc_boot_arena_carve_aligned(&compact, 1u, 1u) == NULL);
+    assert(compact.used_bytes == cap_256k && compact.carve_count == 4096u);
+    assert(zc_boot_arena_release(&compact) == ZC_BOOT_ARENA_OK);
+
+    /* 2. Verify all power-of-two alignments: 0 (->128), 1, 2, 4, 8, 16, 32, 64, 128, 256. */
+    ZcBootArena a;
+    assert(zc_boot_arena_reserve(&a, 65536u) == ZC_BOOT_ARENA_OK);
+
+    uint8_t *p1 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 1u, 1u);
+    assert(p1 != NULL && a.used_bytes == 1u);
+
+    uint8_t *p2 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 1u, 2u);
+    assert(p2 != NULL && ((uintptr_t)p2 & 1u) == 0u && a.used_bytes == 3u);
+
+    uint8_t *p4 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 1u, 4u);
+    assert(p4 != NULL && ((uintptr_t)p4 & 3u) == 0u && a.used_bytes == 5u);
+
+    uint8_t *p8 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 8u, 8u);
+    assert(p8 != NULL && ((uintptr_t)p8 & 7u) == 0u && a.used_bytes == 16u);
+
+    uint8_t *p16a = (uint8_t *)zc_boot_arena_carve_aligned(&a, 16u, 16u);
+    uint8_t *p16b = (uint8_t *)zc_boot_arena_carve_aligned(&a, 16u, 16u);
+    assert(p16a != NULL && p16b != NULL);
+    assert(((uintptr_t)p16a & 15u) == 0u && ((uintptr_t)p16b & 15u) == 0u);
+    assert(p16b == p16a + 16u);
+    assert(a.used_bytes == 48u); /* Strictly compact, NOT promoted to 128B! */
+
+    uint8_t *p32 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 16u, 32u);
+    assert(p32 != NULL && ((uintptr_t)p32 & 31u) == 0u && a.used_bytes == 80u);
+
+    uint8_t *p64 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 16u, 64u);
+    assert(p64 != NULL && ((uintptr_t)p64 & 63u) == 0u && a.used_bytes == 144u);
+
+    /* align == 0 defaults to 128B. */
+    uint8_t *p0 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 8u, 0u);
+    assert(p0 != NULL && ((uintptr_t)p0 & 127u) == 0u && a.used_bytes == 264u);
+
+    uint8_t *p128 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 8u, 128u);
+    assert(p128 != NULL && ((uintptr_t)p128 & 127u) == 0u && a.used_bytes == 392u);
+
+    uint8_t *p256 = (uint8_t *)zc_boot_arena_carve_aligned(&a, 16u, 256u);
+    assert(p256 != NULL && ((uintptr_t)p256 & 255u) == 0u && a.used_bytes == 528u);
+
+    /* Interleaved standard zc_boot_arena_carve MUST still enforce >= 128B floor! */
+    uint8_t *pstd = (uint8_t *)zc_boot_arena_carve(&a, 16u, 8u);
+    assert(pstd != NULL && ((uintptr_t)pstd & 127u) == 0u && a.used_bytes == 656u);
+
+    /* 3. Non-power-of-two, zero-byte, NULL, overflow, and sealed rejection (no state mutation). */
+    size_t saved_used = a.used_bytes;
+    uint64_t saved_cnt = a.carve_count;
+    const size_t bad_aligns[] = { 3u, 5u, 6u, 12u, 48u, 63u, 65u, 96u, 129u };
+    for (size_t i = 0u; i < sizeof(bad_aligns) / sizeof(bad_aligns[0]); ++i) {
+        assert(zc_boot_arena_carve_aligned(&a, 16u, bad_aligns[i]) == NULL);
+    }
+    assert(zc_boot_arena_carve_aligned(NULL, 16u, 16u) == NULL);
+    assert(zc_boot_arena_carve_aligned(&a, 0u, 16u) == NULL);
+    assert(zc_boot_arena_carve_aligned(&a, SIZE_MAX, 16u) == NULL);
+    assert(a.used_bytes == saved_used && a.carve_count == saved_cnt);
+
+    assert(zc_boot_arena_seal(&a) == ZC_BOOT_ARENA_OK);
+    assert(zc_boot_arena_carve_aligned(&a, 16u, 16u) == NULL);
+    assert(a.used_bytes == saved_used && a.carve_count == saved_cnt);
+    assert(zc_boot_arena_release(&a) == ZC_BOOT_ARENA_OK);
+    assert(zc_boot_arena_carve_aligned(&a, 16u, 16u) == NULL);
+
+    printf("[PASS] Suite 5: Compact zc_boot_arena_carve_aligned (4096x64B in 256KiB, pow2 1..256, non-pow2/seal guards)\n");
+}
+
 int main(void) {
     suite_1_reserve_alignment_and_release();
     suite_2_carving_alignment_and_disjointness();
     suite_3_seal_and_error_guards();
     suite_4_real_subsystem_integration();
+    suite_5_compact_carve_aligned();
     printf("ALL C11 BOOT ARENA SUITES PASSED\n");
     return 0;
 }

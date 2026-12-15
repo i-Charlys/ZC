@@ -207,6 +207,8 @@ KEYWORDS: Dict[str, TokenKind] = {
 
 
 def _is_valid_int_suffix(suffix: str) -> bool:
+    if suffix in ("usize", "isize"):
+        return True
     if len(suffix) < 2 or len(suffix) > 3:
         return False
     if suffix[0] not in ("u", "i"):
@@ -219,7 +221,9 @@ def _is_valid_int_suffix(suffix: str) -> bool:
 
 
 _VALID_INT_SUFFIXES = frozenset(
-    {f"u{w}" for w in range(1, 65)} | {f"i{w}" for w in range(1, 65)}
+    {f"u{w}" for w in range(1, 65)}
+    | {f"i{w}" for w in range(1, 65)}
+    | {"usize", "isize"}
 )
 _VALID_FLOAT_SUFFIXES = frozenset({"f32", "f64"})
 _ASCII_WHITESPACE = frozenset(" \t\r\n\x0b\x0c")
@@ -597,7 +601,7 @@ class Lexer:
                     code="E1003",
                     message=f"invalid integer literal suffix `{suffix}`",
                     span=span,
-                    hint="valid integer suffixes are `u1`..`u64` and `i1`..`i64`",
+                    hint="valid integer suffixes are `u1`..`u64`, `i1`..`i64`, `usize`, and `isize`",
                 )
 
         lexeme = self.source[start_off:self.pos]

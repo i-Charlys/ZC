@@ -121,7 +121,7 @@ static inline void zc_amac_smap_load_req(
     st->cand_idx  = 0u;
     st->h2_mask   = 0u;
     st->stage     = (uint8_t)ZC_AMAC_STAGE_CTRL;
-    ZC_AMAC_PREFETCH_R(m->ctrl.base + st->base_slot);
+    ZC_AMAC_PREFETCH_R(m->ctrl + st->base_slot);
 }
 
 static inline ZcVmemStatus zc_smap_get_batch_amac_k(
@@ -133,7 +133,7 @@ static inline ZcVmemStatus zc_smap_get_batch_amac_k(
     uint32_t k_depth,
     bool force_amac
 ) {
-    if (m == NULL || m->ctrl.base == NULL || m->slots.base == NULL || m->capacity == 0u) {
+    if (!zc_smap_is_initialized(m)) {
         return ZC_VMEM_ERR_INVALID_ARG;
     }
     if (count == 0u) {
@@ -199,7 +199,7 @@ static inline ZcVmemStatus zc_smap_get_batch_amac_k(
             }
 
             if (st->stage == (uint8_t)ZC_AMAC_STAGE_CTRL) {
-                const uint8_t *cg = m->ctrl.base + st->base_slot;
+                const uint8_t *cg = m->ctrl + st->base_slot;
                 uint32_t h2_mask = zc_smap_match_byte16(cg, st->h2);
 
                 if (h2_mask != 0u) {
@@ -207,7 +207,7 @@ static inline ZcVmemStatus zc_smap_get_batch_amac_k(
                     st->h2_mask   = h2_mask & (h2_mask - 1u);
                     st->cand_idx  = st->base_slot + (size_t)lane;
                     st->stage     = (uint8_t)ZC_AMAC_STAGE_SLOT;
-                    ZC_AMAC_PREFETCH_R(m->slots.base + st->cand_idx * sizeof(ZcSwissSlot));
+                    ZC_AMAC_PREFETCH_R(m->slots + st->cand_idx * sizeof(ZcSwissSlot));
                     continue;
                 }
 
@@ -234,14 +234,14 @@ static inline ZcVmemStatus zc_smap_get_batch_amac_k(
                 st->group     = (st->group + st->step + 1u) & group_mask;
                 st->step     += 1u;
                 st->base_slot = st->group * ZC_SWISS_GROUP_WIDTH;
-                ZC_AMAC_PREFETCH_R(m->ctrl.base + st->base_slot);
+                ZC_AMAC_PREFETCH_R(m->ctrl + st->base_slot);
                 continue;
             }
 
             /* ZC_AMAC_STAGE_SLOT: verify prefetched slot key (strict-aliasing memcpy) */
             ZcSwissSlot slot_copy;
             memcpy(&slot_copy,
-                   m->slots.base + st->cand_idx * sizeof(ZcSwissSlot),
+                   m->slots + st->cand_idx * sizeof(ZcSwissSlot),
                    sizeof(ZcSwissSlot));
             if (slot_copy.key == st->key) {
                 /* Hit: immediately emit & recycle slot! */
@@ -266,13 +266,13 @@ static inline ZcVmemStatus zc_smap_get_batch_amac_k(
                 uint32_t lane = zc_smap_ctz16(st->h2_mask);
                 st->h2_mask &= (st->h2_mask - 1u);
                 st->cand_idx = st->base_slot + (size_t)lane;
-                ZC_AMAC_PREFETCH_R(m->slots.base + st->cand_idx * sizeof(ZcSwissSlot));
+                ZC_AMAC_PREFETCH_R(m->slots + st->cand_idx * sizeof(ZcSwissSlot));
                 continue;
             }
 
             /* Group exhausted: defer EMPTY check until all H2 candidates miss */
             uint32_t empty_mask = zc_smap_match_byte16(
-                m->ctrl.base + st->base_slot, ZC_SWISS_CTRL_EMPTY);
+                m->ctrl + st->base_slot, ZC_SWISS_CTRL_EMPTY);
             if (empty_mask != 0u || st->step + 1u >= num_groups) {
                 if (out_vals != NULL) {
                     out_vals[st->req_idx] = 0u;
@@ -294,7 +294,7 @@ static inline ZcVmemStatus zc_smap_get_batch_amac_k(
             st->step     += 1u;
             st->base_slot = st->group * ZC_SWISS_GROUP_WIDTH;
             st->stage     = (uint8_t)ZC_AMAC_STAGE_CTRL;
-            ZC_AMAC_PREFETCH_R(m->ctrl.base + st->base_slot);
+            ZC_AMAC_PREFETCH_R(m->ctrl + st->base_slot);
         }
     }
 

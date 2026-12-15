@@ -231,11 +231,13 @@ typedef struct {
 
     ZcPackSlot   *slots;
     uint32_t      max_slots;
+    uint32_t      slots_inited;     /* High-water mark: slots[0..slots_inited) are initialized */
     uint32_t      free_slot_head;
     uint32_t      active_records;
 
     ZcPackRevLink *rev_links;
     uint32_t      max_edges;
+    uint32_t      revs_inited;      /* High-water mark: rev_links[0..revs_inited) are initialized */
     uint32_t      free_rev_head;
     uint32_t      active_edges;
 
@@ -305,7 +307,8 @@ static inline bool zc_pack_init_with_workspace(ZcPackBuffer *b, const ZcPackConf
                                                void *meta_workspace,
                                                size_t meta_workspace_bytes) {
     if (!b || !external_aligned_buf) return false;
-    memset(b, 0, sizeof(*b));
+    /* Zero header fields only; avoid eagerly faulting 56 KiB inline workspace pages. */
+    memset(b, 0, offsetof(ZcPackBuffer, inline_slots));
 
     ZcPackConfig cfg = cfg_in ? *cfg_in : zc_pack_default_config();
     if (cfg.capacity_bytes < 64u || cfg.max_slots == 0u || cfg.max_edges == 0u) {
@@ -339,7 +342,6 @@ static inline bool zc_pack_init_with_workspace(ZcPackBuffer *b, const ZcPackConf
         if (meta_workspace_bytes < total_need) return false;
 
         uint8_t *ws = (uint8_t *)meta_workspace + lead_pad;
-        memset(ws, 0, slots_sz + revs_sz + holes_sz);
         slots = (ZcPackSlot *)(void *)ws;
         revs  = (ZcPackRevLink *)(void *)(ws + slots_sz);
         holes = (uint32_t *)(void *)(ws + slots_sz + revs_sz);
@@ -355,29 +357,19 @@ static inline bool zc_pack_init_with_workspace(ZcPackBuffer *b, const ZcPackConf
         uses_ext = false;
     }
 
-    memset(external_aligned_buf, 0, (size_t)cfg.capacity_bytes);
-
-    for (uint32_t i = 0u; i < cfg.max_slots; ++i) {
-        slots[i].byte_off  = -1;
-        slots[i].in_head   = ZC_PACK_REV_NONE;
-        slots[i].next_free = (i + 1u < cfg.max_slots) ? (i + 1u) : ZC_PACK_HANDLE_NULL_VAL;
-        slots[i].alive     = 0u;
-    }
-    for (uint32_t i = 0u; i < cfg.max_edges; ++i) {
-        revs[i].next   = (i + 1u < cfg.max_edges) ? (i + 1u) : ZC_PACK_REV_NONE;
-        revs[i].prev   = ZC_PACK_REV_NONE;
-        revs[i].active = 0u;
-    }
-
+    /* Lazy initialization: slots/revs initialize on demand via slots_inited/revs_inited
+     * and data bytes are written strictly on insert/resize (0 eager arena/metadata page faults). */
     b->data                    = external_aligned_buf;
     b->uses_external_workspace = uses_ext;
     b->capacity_bytes          = cfg.capacity_bytes;
     b->slots                   = slots;
     b->max_slots               = cfg.max_slots;
-    b->free_slot_head          = 0u;
+    b->slots_inited            = 0u;
+    b->free_slot_head          = ZC_PACK_HANDLE_NULL_VAL;
     b->rev_links               = revs;
     b->max_edges               = cfg.max_edges;
-    b->free_rev_head           = 0u;
+    b->revs_inited             = 0u;
+    b->free_rev_head           = ZC_PACK_REV_NONE;
     b->hole_offs               = holes;
     b->hole_cap                = hole_cap;
     b->window_bytes            = cfg.window_bytes;
@@ -392,7 +384,8 @@ static inline bool zc_pack_init(ZcPackBuffer *b, const ZcPackConfig *cfg_in,
 
 static inline void zc_pack_destroy(ZcPackBuffer *b) {
     if (!b) return;
-    memset(b, 0, sizeof(*b));
+    /* Zero header fields only so teardown never faults untouched inline pages. */
+    memset(b, 0, offsetof(ZcPackBuffer, inline_slots));
 }
 
 /* =========================================================================
@@ -509,15 +502,22 @@ static inline uint32_t zc_pack_coalesce_hole(ZcPackBuffer *b, uint32_t hole_off)
 
 static inline uint32_t zc_pack_rev_alloc(ZcPackBuffer *b, uint32_t src_slot,
                                          uint32_t dst_slot, uint16_t edge_idx) {
-    if (b->free_rev_head == ZC_PACK_REV_NONE) return ZC_PACK_REV_NONE;
-    uint32_t id = b->free_rev_head;
-    b->free_rev_head = b->rev_links[id].next;
+    uint32_t id = ZC_PACK_REV_NONE;
+    if (b->free_rev_head != ZC_PACK_REV_NONE) {
+        id = b->free_rev_head;
+        b->free_rev_head = b->rev_links[id].next;
+    } else if (b->revs_inited < b->max_edges) {
+        id = b->revs_inited++;
+    } else {
+        return ZC_PACK_REV_NONE;
+    }
 
     ZcPackRevLink *rl = &b->rev_links[id];
     rl->src_slot = src_slot;
     rl->dst_slot = dst_slot;
     rl->edge_idx = edge_idx;
     rl->active   = 1u;
+    rl->pad      = 0u;
     rl->prev     = ZC_PACK_REV_NONE;
     rl->next     = b->slots[dst_slot].in_head;
 
@@ -531,7 +531,7 @@ static inline uint32_t zc_pack_rev_alloc(ZcPackBuffer *b, uint32_t src_slot,
 }
 
 static inline void zc_pack_rev_free(ZcPackBuffer *b, uint32_t id) {
-    if (id == ZC_PACK_REV_NONE || id >= b->max_edges) return;
+    if (id == ZC_PACK_REV_NONE || id >= b->revs_inited) return;
     ZcPackRevLink *rl = &b->rev_links[id];
     if (!rl->active) return;
 
@@ -566,7 +566,7 @@ static inline uint64_t zc_pack_fixup_slot_edges(ZcPackBuffer *b, uint32_t slot) 
     for (uint16_t i = 0u; i < sl->out_degree; ++i) {
         ZcPackOutEdge e;
         zc_pack_read_edge(b->data, my_off, i, &e);
-        if (!zc_pack_handle_is_null(e.target) && e.target.slot < b->max_slots &&
+        if (!zc_pack_handle_is_null(e.target) && e.target.slot < b->slots_inited &&
             b->slots[e.target.slot].alive) {
             e.rel_off = b->slots[e.target.slot].byte_off - (int32_t)my_off;
             zc_pack_write_edge(b->data, my_off, i, &e);
@@ -579,7 +579,7 @@ static inline uint64_t zc_pack_fixup_slot_edges(ZcPackBuffer *b, uint32_t slot) 
     while (rid != ZC_PACK_REV_NONE) {
         const ZcPackRevLink *rl = &b->rev_links[rid];
         uint32_t src_slot = rl->src_slot;
-        if (b->slots[src_slot].alive && b->slots[src_slot].byte_off >= 0) {
+        if (src_slot < b->slots_inited && b->slots[src_slot].alive && b->slots[src_slot].byte_off >= 0) {
             uint32_t src_off = (uint32_t)b->slots[src_slot].byte_off;
             ZcPackOutEdge e;
             zc_pack_read_edge(b->data, src_off, rl->edge_idx, &e);
@@ -743,7 +743,7 @@ static inline bool zc_pack_alloc_space(ZcPackBuffer *b, uint32_t needed_bytes,
     }
 
     /* 2. Append at tail of flat buffer if space permits */
-    if (b->used_bytes + needed_bytes <= b->capacity_bytes) {
+    if (needed_bytes <= b->capacity_bytes - b->used_bytes) {
         *out_off          = b->used_bytes;
         *out_actual_bytes = needed_bytes;
         *out_prev_bytes   = (b->used_bytes == 0u) ? 0u : b->tail_block_bytes;
@@ -763,14 +763,17 @@ static inline ZcPackHandle zc_pack_insert(ZcPackBuffer *b, uint16_t type_tag,
                                           const ZcPackHandle *out_targets,
                                           const uint32_t *out_edge_tags,
                                           uint16_t out_degree) {
-    if (!b || b->free_slot_head == ZC_PACK_HANDLE_NULL_VAL) return zc_pack_handle_null();
+    if (!b || !b->data || !b->slots ||
+        (b->free_slot_head == ZC_PACK_HANDLE_NULL_VAL && b->slots_inited >= b->max_slots)) {
+        return zc_pack_handle_null();
+    }
     if (out_degree > 0u && !out_targets) return zc_pack_handle_null();
-    if (b->active_edges + (uint32_t)out_degree > b->max_edges) return zc_pack_handle_null();
+    if ((uint32_t)out_degree > b->max_edges - b->active_edges) return zc_pack_handle_null();
 
     /* Validate targets before mutating state */
     for (uint16_t i = 0u; i < out_degree; ++i) {
         if (!zc_pack_handle_is_null(out_targets[i])) {
-            if (out_targets[i].slot >= b->max_slots || !b->slots[out_targets[i].slot].alive) {
+            if (out_targets[i].slot >= b->slots_inited || !b->slots[out_targets[i].slot].alive) {
                 return zc_pack_handle_null();
             }
         }
@@ -782,8 +785,13 @@ static inline ZcPackHandle zc_pack_insert(ZcPackBuffer *b, uint16_t type_tag,
         return zc_pack_handle_null();
     }
 
-    uint32_t slot = b->free_slot_head;
-    b->free_slot_head = b->slots[slot].next_free;
+    uint32_t slot;
+    if (b->free_slot_head != ZC_PACK_HANDLE_NULL_VAL) {
+        slot = b->free_slot_head;
+        b->free_slot_head = b->slots[slot].next_free;
+    } else {
+        slot = b->slots_inited++;
+    }
 
     ZcPackSlot *sl = &b->slots[slot];
     sl->byte_off      = (int32_t)off;
@@ -793,6 +801,7 @@ static inline ZcPackHandle zc_pack_insert(ZcPackBuffer *b, uint16_t type_tag,
     sl->out_degree    = out_degree;
     sl->in_head       = ZC_PACK_REV_NONE;
     sl->in_degree     = 0u;
+    sl->next_free     = ZC_PACK_HANDLE_NULL_VAL;
     sl->alive         = 1u;
 
     ZcPackRecHdr hdr;
@@ -850,7 +859,7 @@ static inline ZcPackHandle zc_pack_insert(ZcPackBuffer *b, uint16_t type_tag,
  * bounded O(degree + window) local incremental compaction step.
  */
 static inline bool zc_pack_delete(ZcPackBuffer *b, ZcPackHandle h) {
-    if (!b || h.slot >= b->max_slots || !b->slots[h.slot].alive) return false;
+    if (!b || !b->slots || h.slot >= b->slots_inited || !b->slots[h.slot].alive) return false;
 
     ZcPackSlot *sl = &b->slots[h.slot];
     uint32_t off   = (uint32_t)sl->byte_off;
@@ -876,7 +885,7 @@ static inline bool zc_pack_delete(ZcPackBuffer *b, ZcPackHandle h) {
         uint32_t rid = sl->in_head;
         uint32_t src_slot = b->rev_links[rid].src_slot;
         uint16_t eidx     = b->rev_links[rid].edge_idx;
-        if (b->slots[src_slot].alive && b->slots[src_slot].byte_off >= 0) {
+        if (src_slot < b->slots_inited && b->slots[src_slot].alive && b->slots[src_slot].byte_off >= 0) {
             uint32_t src_off = (uint32_t)b->slots[src_slot].byte_off;
             ZcPackOutEdge e;
             zc_pack_read_edge(b->data, src_off, eidx, &e);
@@ -925,7 +934,7 @@ static inline bool zc_pack_delete(ZcPackBuffer *b, ZcPackHandle h) {
  */
 static inline bool zc_pack_resize(ZcPackBuffer *b, ZcPackHandle h,
                                   const void *new_payload, uint32_t new_payload_bytes) {
-    if (!b || h.slot >= b->max_slots || !b->slots[h.slot].alive) return false;
+    if (!b || !b->slots || h.slot >= b->slots_inited || !b->slots[h.slot].alive) return false;
 
     ZcPackSlot *sl = &b->slots[h.slot];
     uint32_t old_off   = (uint32_t)sl->byte_off;
@@ -980,15 +989,20 @@ static inline bool zc_pack_resize(ZcPackBuffer *b, ZcPackHandle h,
     uint32_t delta = new_min - old_tot;
 
     /* Case 2a: Record is at tail -> expand in-place with ZERO bytes moved! */
-    if (old_off + old_tot == b->used_bytes && old_off + new_min <= b->capacity_bytes) {
+    if (old_off + old_tot == b->used_bytes && new_min <= b->capacity_bytes - old_off) {
         hdr.total_bytes   = new_min;
         hdr.payload_bytes = new_payload_bytes;
         zc_pack_write_hdr(b->data, old_off, &hdr);
         uint32_t p_off = zc_pack_payload_off(old_off, out_deg);
         if (new_payload && new_payload_bytes > 0u) {
             memcpy(b->data + p_off, new_payload, (size_t)new_payload_bytes);
-        } else {
+        } else if (new_payload_bytes > old_plen) {
             memset(b->data + p_off + old_plen, 0, (size_t)(new_payload_bytes - old_plen));
+        }
+        uint32_t pad_start = p_off + new_payload_bytes;
+        uint32_t rec_end   = old_off + new_min;
+        if (pad_start < rec_end) {
+            memset(b->data + pad_start, 0, (size_t)(rec_end - pad_start));
         }
         sl->total_bytes     = new_min;
         sl->payload_bytes   = new_payload_bytes;
@@ -1020,8 +1034,13 @@ static inline bool zc_pack_resize(ZcPackBuffer *b, ZcPackHandle h,
             uint32_t p_off = zc_pack_payload_off(old_off, out_deg);
             if (new_payload && new_payload_bytes > 0u) {
                 memcpy(b->data + p_off, new_payload, (size_t)new_payload_bytes);
-            } else {
+            } else if (new_payload_bytes > old_plen) {
                 memset(b->data + p_off + old_plen, 0, (size_t)(new_payload_bytes - old_plen));
+            }
+            uint32_t pad_start = p_off + new_payload_bytes;
+            uint32_t rec_end   = old_off + final_tot;
+            if (pad_start < rec_end) {
+                memset(b->data + pad_start, 0, (size_t)(rec_end - pad_start));
             }
 
             if (rem >= (uint32_t)sizeof(ZcPackRecHdr)) {
@@ -1066,8 +1085,13 @@ static inline bool zc_pack_resize(ZcPackBuffer *b, ZcPackHandle h,
             uint32_t p_off = zc_pack_payload_off(left_off, out_deg);
             if (new_payload && new_payload_bytes > 0u) {
                 memcpy(b->data + p_off, new_payload, (size_t)new_payload_bytes);
-            } else {
+            } else if (new_payload_bytes > old_plen) {
                 memset(b->data + p_off + old_plen, 0, (size_t)(new_payload_bytes - old_plen));
+            }
+            uint32_t pad_start = p_off + new_payload_bytes;
+            uint32_t rec_end   = left_off + final_tot;
+            if (pad_start < rec_end) {
+                memset(b->data + pad_start, 0, (size_t)(rec_end - pad_start));
             }
 
             sl->byte_off      = (int32_t)left_off;
@@ -1152,7 +1176,7 @@ static inline bool zc_pack_resize(ZcPackBuffer *b, ZcPackHandle h,
  * ========================================================================= */
 
 static inline bool zc_pack_is_alive(const ZcPackBuffer *b, ZcPackHandle h) {
-    return b && h.slot < b->max_slots && b->slots[h.slot].alive != 0u;
+    return b && b->slots && h.slot < b->slots_inited && b->slots[h.slot].alive != 0u;
 }
 
 static inline bool zc_pack_read_payload(const ZcPackBuffer *b, ZcPackHandle h,
@@ -1229,7 +1253,8 @@ static inline ZcPackStats zc_pack_stats(const ZcPackBuffer *b) {
  * rel_off == dst_off - src_off for 100% of edges.
  */
 static inline bool zc_pack_verify_invariants(const ZcPackBuffer *b) {
-    if (!b || !b->data) return false;
+    if (!b || !b->data || !b->slots || !b->rev_links || !b->hole_offs) return false;
+    if (b->slots_inited > b->max_slots || b->revs_inited > b->max_edges) return false;
     if (b->used_bytes > b->capacity_bytes) return false;
     if (b->live_bytes + b->hole_bytes != b->used_bytes) return false;
 
@@ -1255,7 +1280,7 @@ static inline bool zc_pack_verify_invariants(const ZcPackBuffer *b) {
             seen_hole_bytes += hdr.total_bytes;
             prev_was_hole = true;
         } else {
-            if (hdr.slot >= b->max_slots) return false;
+            if (hdr.slot >= b->slots_inited) return false;
             const ZcPackSlot *sl = &b->slots[hdr.slot];
             if (!sl->alive) return false;
             if (sl->byte_off != (int32_t)off) return false;
@@ -1267,12 +1292,12 @@ static inline bool zc_pack_verify_invariants(const ZcPackBuffer *b) {
                 ZcPackOutEdge e;
                 zc_pack_read_edge(b->data, off, i, &e);
                 if (!zc_pack_handle_is_null(e.target)) {
-                    if (e.target.slot >= b->max_slots || !b->slots[e.target.slot].alive) {
+                    if (e.target.slot >= b->slots_inited || !b->slots[e.target.slot].alive) {
                         return false;
                     }
                     int32_t expected_rel = b->slots[e.target.slot].byte_off - (int32_t)off;
                     if (e.rel_off != expected_rel) return false;
-                    if (e.rev_link_id >= b->max_edges || !b->rev_links[e.rev_link_id].active) {
+                    if (e.rev_link_id >= b->revs_inited || !b->rev_links[e.rev_link_id].active) {
                         return false;
                     }
                     if (b->rev_links[e.rev_link_id].src_slot != hdr.slot ||
@@ -1302,7 +1327,7 @@ static inline bool zc_pack_verify_invariants(const ZcPackBuffer *b) {
 
     /* Verify every active reverse link points back to a live edge */
     uint32_t rev_total = 0u;
-    for (uint32_t s = 0u; s < b->max_slots; ++s) {
+    for (uint32_t s = 0u; s < b->slots_inited; ++s) {
         if (!b->slots[s].alive) {
             if (b->slots[s].in_head != ZC_PACK_REV_NONE || b->slots[s].in_degree != 0u) {
                 return false;
@@ -1313,7 +1338,7 @@ static inline bool zc_pack_verify_invariants(const ZcPackBuffer *b) {
         uint32_t rid = b->slots[s].in_head;
         uint32_t prev_rid = ZC_PACK_REV_NONE;
         while (rid != ZC_PACK_REV_NONE) {
-            if (rid >= b->max_edges || !b->rev_links[rid].active) return false;
+            if (rid >= b->revs_inited || !b->rev_links[rid].active) return false;
             if (b->rev_links[rid].dst_slot != s) return false;
             if (b->rev_links[rid].prev != prev_rid) return false;
             prev_rid = rid;

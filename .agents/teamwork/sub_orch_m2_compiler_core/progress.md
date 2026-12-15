@@ -1,0 +1,6 @@
+# M2 Progress Log
+
+- **2026-12-15T20:04Z**: Initialized Sub-Orchestrator M2 state folder. Read `ORIGINAL_REQUEST.md`, `PROJECT.md`, `GEMINI.md`, `zc-multi-os-ci` skill, and Survey 1/2/3 handoffs.
+- **2026-12-15T20:04Z**: Decomposed M2 into 4 sequential sub-milestones in `SCOPE.md`: **M2a** (F01–F14 core + F31), **M2b1** (F16–F18), **M2b2** (F19, F20, F25), **M2c** (F22 canonical diagnostics + full verification).
+- **2026-12-15T20:07Z**: Defined subagent roles (`zc_explorer`, `zc_worker`, `zc_reviewer`, `zc_challenger`, `zc_auditor`) and launched 3 parallel M2a Explorers (`m2a_exp1_safety_codegen`=`c59826ac...`, `m2a_exp2_types_const_switch`=`9f9400d2...`, `m2a_exp3_generics_modules_mem`=`1ca2a3ac...`).
+- **2026-12-15T20:25Z**: All 3 M2a Explorers completed with detailed blueprints catching major repo invariants (F01 TLS rstack, F02 6 escape gaps, F03 `examples/07` ownership boundary, F04 `FixedArrayTy` value equality, F06 `_compute_closure_env_bytes`, F07 `V4_LIB_CONSUMER_C` field ABI, F09 trapping overflow + Farkas elision, F10 depth=96, F12 `has_any_pub` + `E2009`, F14 separate `static_bss_bytes`, F31 live-verified `-2,040 KB` `madvise`). Caught and excluded out-of-ownership `contract_verifier.py`. Launched M2a Worker (`m2a_worker_iter1`). Waiting reactively for completion.

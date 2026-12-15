@@ -2,8 +2,48 @@
  * zclang_std_shim.c — Heapless ISO C11 Standard Library Shim for ZcLang v4.5
  *
  * ZERO dynamic heap allocation (zero malloc/calloc/realloc/free).
- * Fixed static slot pool for OS UDP sockets (thread-safe via C11 atomic_flag).
+ * Fixed static slot pools for OS files, sockets, arenas, rings & regions.
  * Cross-platform: POSIX (Linux/macOS) and Win32/Winsock2 (#ifdef _WIN32).
+ *
+ * =========================================================================
+ * Selective Compilation Contract (`-DZC_STD_SELECTIVE` + `-DZC_STD_NEED_*`)
+ *
+ * Default (no `-DZC_STD_SELECTIVE`): compiles ALL subsystems identically.
+ * Selective (`-DZC_STD_SELECTIVE`):  compiles ONLY requested subsystems.
+ *
+ * Exact `zc_std_<prefix>*` -> `ZC_STD_NEED_<SUBSYS>` mapping for `driver.py`:
+ *   zc_std_print_*, zc_std_stdout_*,
+ *   zc_std_stderr_*, zc_std_stdin_*       -> ZC_STD_NEED_IO        (0 B .bss)
+ *   zc_std_env_*, zc_std_cwd, zc_std_exit -> ZC_STD_NEED_ENV       (12-16 B .bss)
+ *   zc_std_fs_*, zc_std_file_*            -> ZC_STD_NEED_FS        (~1 KiB .bss)
+ *   zc_std_now_*, zc_std_sleep_*,
+ *   zc_std_wall_clock_*, zc_std_time_*    -> ZC_STD_NEED_TIME      (0 B POSIX .bss)
+ *   zc_std_udp_*, zc_std_tcp_*,
+ *   zc_std_net_*                          -> ZC_STD_NEED_NET       (~802 KiB .bss)
+ *   zc_std_mmap_*                         -> ZC_STD_NEED_MMAP      (~3 KiB .bss)
+ *   zc_std_arena_*                        -> ZC_STD_NEED_ARENA     (~3.5 KiB .bss)
+ *   zc_std_vvec_*, zc_std_tape_*,
+ *   zc_std_smap_*, zc_std_csr_*           -> ZC_STD_NEED_VMEM      (~45 KiB .bss)
+ *   zc_std_uring_*                        -> ZC_STD_NEED_URING     (~7.74 MiB .bss; implies NET)
+ *   zc_std_nvme_*                         -> ZC_STD_NEED_NVME      (~54.5 KiB .bss)
+ *   zc_std_uma_*, zc_std_tbuf_*,
+ *   zc_std_seqlock_*                      -> ZC_STD_NEED_UMA       (~40 KiB .bss)
+ *   zc_std_umem_*, zc_std_af_xdp_*,
+ *   zc_std_pin_core                       -> ZC_STD_NEED_DATAPLANE (~16 KiB .bss)
+ *
+ * Header-only / reserved macros accepted cleanly as 0-byte no-ops under
+ * `-DZC_STD_SELECTIVE` (backed by `cimport` headers in `stdlib/std/` modules):
+ *   ZC_STD_NEED_GPU, ZC_STD_NEED_BRIDGE, ZC_STD_NEED_DBSP, ZC_STD_NEED_CLDMS,
+ *   ZC_STD_NEED_AI, ZC_STD_NEED_ULTRA, ZC_STD_NEED_SIM, ZC_STD_NEED_ZCRUDP,
+ *   ZC_STD_NEED_QUORUM, ZC_STD_NEED_INTERCONNECT, ZC_STD_NEED_CPU,
+ *   ZC_STD_NEED_CODEC, ZC_STD_NEED_CORE.
+ *
+ * Everyday IPv4 socket handle lifecycle note (for `stdlib/std/net.zc`):
+ *   `zc_std_udp_bind_ipv4`, `zc_std_tcp_listen_ipv4`, `zc_std_tcp_accept`, and
+ *   `zc_std_tcp_connect_ipv4` all return generational `int64_t` handles from a
+ *   unified kind-tagged static socket table; call `zc_std_tcp_close(handle)`
+ *   to cleanly close ANY of these `int64_t` UDP or TCP handles.
+ * =========================================================================
  */
 
 #if defined(__linux__)
@@ -23,11 +63,15 @@
 #endif
 #endif
 
-#include "zc_syscall_batch.h"
-#include "zc_boot_arena.h"
-#include "zc_vmem.h"
-#include "zc_nvme_ring.h"
-#include "zc_dma_uma.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#endif
+
 #ifndef ZC_SHIM_HAVE_URING_HEADER
 #  if !defined(__STDC_NO_ATOMICS__) && !defined(ZC_SHIM_FORCE_NO_URING_HEADER)
 #    define ZC_SHIM_HAVE_URING_HEADER 1
@@ -42,69 +86,272 @@
 #    define ZC_SHIM_HAVE_DATAPLANE_HEADER 0
 #  endif
 #endif
-#if ZC_SHIM_HAVE_URING_HEADER
-#include "zc_io_uring.h"
-#endif
-#if ZC_SHIM_HAVE_DATAPLANE_HEADER
-#include "zc_dataplane.h"
+
+#if !defined(ZC_STD_SELECTIVE)
+#  define ZC_SHIM_WANT_IO        1
+#  define ZC_SHIM_WANT_ENV       1
+#  define ZC_SHIM_WANT_FS        1
+#  define ZC_SHIM_WANT_TIME      1
+#  define ZC_SHIM_WANT_NET       1
+#  define ZC_SHIM_WANT_MMAP      1
+#  define ZC_SHIM_WANT_ARENA     1
+#  define ZC_SHIM_WANT_VMEM      1
+#  define ZC_SHIM_WANT_URING     1
+#  define ZC_SHIM_WANT_NVME      1
+#  define ZC_SHIM_WANT_UMA       1
+#  define ZC_SHIM_WANT_DATAPLANE 1
+#else
+#  if defined(ZC_STD_NEED_IO)
+#    define ZC_SHIM_WANT_IO 1
+#  else
+#    define ZC_SHIM_WANT_IO 0
+#  endif
+#  if defined(ZC_STD_NEED_ENV)
+#    define ZC_SHIM_WANT_ENV 1
+#  else
+#    define ZC_SHIM_WANT_ENV 0
+#  endif
+#  if defined(ZC_STD_NEED_FS)
+#    define ZC_SHIM_WANT_FS 1
+#  else
+#    define ZC_SHIM_WANT_FS 0
+#  endif
+#  if defined(ZC_STD_NEED_TIME)
+#    define ZC_SHIM_WANT_TIME 1
+#  else
+#    define ZC_SHIM_WANT_TIME 0
+#  endif
+#  if defined(ZC_STD_NEED_URING)
+#    define ZC_SHIM_WANT_URING 1
+#  else
+#    define ZC_SHIM_WANT_URING 0
+#  endif
+   /* Cross-dependency: URING calls zc_udp_acquire_fd/release_fd & zc_last_net_err */
+#  if defined(ZC_STD_NEED_NET) || ZC_SHIM_WANT_URING
+#    define ZC_SHIM_WANT_NET 1
+#  else
+#    define ZC_SHIM_WANT_NET 0
+#  endif
+#  if defined(ZC_STD_NEED_MMAP)
+#    define ZC_SHIM_WANT_MMAP 1
+#  else
+#    define ZC_SHIM_WANT_MMAP 0
+#  endif
+#  if defined(ZC_STD_NEED_ARENA)
+#    define ZC_SHIM_WANT_ARENA 1
+#  else
+#    define ZC_SHIM_WANT_ARENA 0
+#  endif
+#  if defined(ZC_STD_NEED_VMEM)
+#    define ZC_SHIM_WANT_VMEM 1
+#  else
+#    define ZC_SHIM_WANT_VMEM 0
+#  endif
+#  if defined(ZC_STD_NEED_NVME)
+#    define ZC_SHIM_WANT_NVME 1
+#  else
+#    define ZC_SHIM_WANT_NVME 0
+#  endif
+#  if defined(ZC_STD_NEED_UMA)
+#    define ZC_SHIM_WANT_UMA 1
+#  else
+#    define ZC_SHIM_WANT_UMA 0
+#  endif
+#  if defined(ZC_STD_NEED_DATAPLANE)
+#    define ZC_SHIM_WANT_DATAPLANE 1
+#  else
+#    define ZC_SHIM_WANT_DATAPLANE 0
+#  endif
 #endif
 
-#include <inttypes.h>
+#define ZC_SHIM_WANT_CORE_PRIMS \
+    (ZC_SHIM_WANT_FS || ZC_SHIM_WANT_NET || ZC_SHIM_WANT_ARENA || ZC_SHIM_WANT_URING || \
+     ZC_SHIM_WANT_VMEM || ZC_SHIM_WANT_NVME || ZC_SHIM_WANT_UMA || \
+     (ZC_SHIM_WANT_DATAPLANE && ZC_SHIM_HAVE_DATAPLANE_HEADER) || \
+     (ZC_SHIM_WANT_MMAP && ZC_SHIM_HAVE_DATAPLANE_HEADER))
+
+#define ZC_SHIM_WANT_CSTR_HELPER \
+    (ZC_SHIM_WANT_ENV || ZC_SHIM_WANT_FS || ZC_SHIM_WANT_NVME || \
+     (ZC_SHIM_WANT_MMAP && ZC_SHIM_HAVE_DATAPLANE_HEADER))
+
+#define ZC_SHIM_WANT_INLINE_HDR \
+    (ZC_SHIM_WANT_CORE_PRIMS || ZC_SHIM_WANT_TIME || ZC_SHIM_WANT_VMEM || ZC_SHIM_WANT_UMA)
+
+/* On Win32, <winsock2.h> MUST precede <windows.h> and any zc_*.h that includes <windows.h>. */
+#if defined(_WIN32) && ZC_SHIM_WANT_NET
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+#endif
+
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+#if ZC_SHIM_WANT_NET
+#  include "zc_syscall_batch.h"
 #endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-typedef SOCKET zc_os_sock_t;
-#define ZC_OS_INVALID_SOCK INVALID_SOCKET
-#else
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sched.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <time.h>
-#include <unistd.h>
-typedef int zc_os_sock_t;
-#define ZC_OS_INVALID_SOCK (-1)
+#if ZC_SHIM_WANT_ARENA
+#  include "zc_boot_arena.h"
+#endif
+#if ZC_SHIM_WANT_VMEM
+#  include "zc_vmem.h"
+#endif
+#if ZC_SHIM_WANT_NVME
+#  include "zc_nvme_ring.h"
+#endif
+#if ZC_SHIM_WANT_UMA
+#  include "zc_dma_uma.h"
+#endif
+#if ZC_SHIM_WANT_URING && ZC_SHIM_HAVE_URING_HEADER
+#  include "zc_io_uring.h"
+#endif
+#if (ZC_SHIM_WANT_DATAPLANE || ZC_SHIM_WANT_MMAP) && ZC_SHIM_HAVE_DATAPLANE_HEADER
+#  include "zc_dataplane.h"
 #endif
 
-#define ZC_SHIM_IMPL_TU 1
-#include "zclang_std_shim_inline.h"
+#if ZC_SHIM_WANT_IO
+#  include <errno.h>
+#  include <stdio.h>
+#  ifdef _WIN32
+#    include <io.h>
+#  else
+#    include <unistd.h>
+#  endif
+#endif
+
+#if ZC_SHIM_WANT_ENV
+#  include <stdio.h>
+#  include <stdlib.h>
+#  ifdef _WIN32
+#    include <windows.h>
+#  else
+#    include <errno.h>
+#    include <unistd.h>
+#  endif
+#endif
+
+#if ZC_SHIM_WANT_FS
+#  include <errno.h>
+#  include <stdio.h>
+#  ifdef _WIN32
+#    include <direct.h>
+#    include <fcntl.h>
+#    include <io.h>
+#    include <sys/stat.h>
+#    include <windows.h>
+#  else
+#    include <fcntl.h>
+#    include <sys/stat.h>
+#    include <sys/types.h>
+#    include <unistd.h>
+#  endif
+#endif
+
+#if ZC_SHIM_WANT_TIME
+#  ifdef _WIN32
+#    include <windows.h>
+#  else
+#    include <errno.h>
+#    include <time.h>
+#  endif
+#endif
+
+#if ZC_SHIM_WANT_DATAPLANE
+#  include <errno.h>
+#  if defined(_WIN32) && !ZC_SHIM_HAVE_DATAPLANE_HEADER
+#    include <windows.h>
+#  endif
+#endif
+
+#if ZC_SHIM_WANT_NET
+#  ifdef _WIN32
+typedef SOCKET zc_os_sock_t;
+#    define ZC_OS_INVALID_SOCK INVALID_SOCKET
+#  else
+#    include <arpa/inet.h>
+#    include <errno.h>
+#    include <fcntl.h>
+#    include <netinet/in.h>
+#    include <poll.h>
+#    include <sched.h>
+#    include <sys/socket.h>
+#    include <sys/time.h>
+#    include <sys/types.h>
+#    include <time.h>
+#    include <unistd.h>
+typedef int zc_os_sock_t;
+#    define ZC_OS_INVALID_SOCK (-1)
+#  endif
+#endif
+
+#if ZC_SHIM_WANT_INLINE_HDR
+#  define ZC_SHIM_IMPL_TU 1
+#  include "zclang_std_shim_inline.h"
+#endif
 
 /* -------------------------------------------------------------------------
- * Forward prototypes matching ZcLang `extern "C"` signatures
+ * Forward prototypes matching ZcLang `extern "C"` signatures (gated per subsys)
  * ------------------------------------------------------------------------- */
+#if ZC_SHIM_WANT_TIME
 uint64_t zc_std_now_ns(void);
+int32_t zc_std_sleep_ns(int64_t ns);
+int64_t zc_std_wall_clock_ns(void);
+#endif
+#if ZC_SHIM_WANT_IO
 void zc_std_print_i64(const char *label, int64_t val);
-int64_t zc_std_stdout_write(uint8_t *data, int64_t len);
+int64_t zc_std_stdout_write(const uint8_t *data, int64_t len);
+int64_t zc_std_stderr_write(const uint8_t *buf, int64_t len);
+int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap);
+int64_t zc_std_stdin_read_line(uint8_t *buf, int64_t cap);
+#endif
+#if ZC_SHIM_WANT_ENV
 void zc_std_env_init(int argc, char **argv);
 int32_t zc_std_env_args_count(void);
 int64_t zc_std_env_arg_copy(int32_t idx, uint8_t *dst, int64_t dst_cap);
+int64_t zc_std_env_get(const uint8_t *name, int64_t name_len, uint8_t *out, int64_t out_cap);
+int64_t zc_std_cwd(uint8_t *out, int64_t out_cap);
+void zc_std_exit(int32_t code);
+#endif
+#if ZC_SHIM_WANT_FS
+int64_t zc_std_fs_write_file_bytes(const uint8_t *path, int64_t path_len, const uint8_t *data, int64_t data_len);
+int64_t zc_std_fs_append_file_bytes(const uint8_t *path, int64_t path_len, const uint8_t *data, int64_t data_len);
+int32_t zc_std_fs_remove(const uint8_t *path, int64_t path_len);
+int32_t zc_std_fs_rename(const uint8_t *old_p, int64_t old_len, const uint8_t *new_p, int64_t new_len);
+int32_t zc_std_fs_mkdir(const uint8_t *path, int64_t path_len);
+int32_t zc_std_fs_exists(const uint8_t *path, int64_t path_len);
+int64_t zc_std_file_open(const uint8_t *path, int64_t path_len, int32_t mode);
+int64_t zc_std_file_read(int64_t handle, uint8_t *buf, int64_t cap);
+int64_t zc_std_file_write(int64_t handle, const uint8_t *buf, int64_t len);
+int32_t zc_std_file_close(int64_t handle);
+#endif
+#if ZC_SHIM_WANT_NET
 void *zc_std_udp_bind_loopback(uint16_t port, int32_t *out_err);
 bool zc_std_udp_is_valid(void *sock);
 uint16_t zc_std_udp_local_port(void *sock);
 int32_t zc_std_udp_set_recv_timeout_ms(void *sock, uint32_t timeout_ms);
-int64_t zc_std_udp_send_loopback(void *sock, uint16_t port, uint8_t *data, int64_t len);
+int64_t zc_std_udp_send_loopback(void *sock, uint16_t port, const uint8_t *data, int64_t len);
 int64_t zc_std_udp_recv(void *sock, uint8_t *buf, int64_t cap);
-int64_t zc_std_udp_send_batch_loopback(void *sock, uint16_t port, uint8_t *flat_buf,
+int64_t zc_std_udp_send_batch_loopback(void *sock, uint16_t port, const uint8_t *flat_buf,
                                        int64_t flat_len, uint32_t pkt_len, uint32_t count);
 int64_t zc_std_udp_recv_batch(void *sock, uint8_t *flat_buf, int64_t flat_len,
                               uint32_t pkt_stride, uint32_t max_count);
 void zc_std_udp_close(void *sock);
+int64_t zc_std_udp_bind_ipv4(uint32_t ipv4_host_order, uint16_t port, uint16_t *out_port);
+int64_t zc_std_udp_send_to_ipv4(int64_t sock, uint32_t ipv4_host_order, uint16_t port,
+                                const uint8_t *buf, int64_t len);
+int64_t zc_std_udp_recv_from_ipv4(int64_t sock, uint8_t *buf, int64_t cap,
+                                  uint32_t *out_ipv4, uint16_t *out_port);
+int64_t zc_std_tcp_listen_ipv4(uint32_t ipv4_host_order, uint16_t port, uint16_t *out_port);
+int64_t zc_std_tcp_accept(int64_t listener_handle, int32_t timeout_ms);
+int64_t zc_std_tcp_connect_ipv4(uint32_t ipv4_host_order, uint16_t port);
+int64_t zc_std_tcp_read(int64_t stream_handle, uint8_t *buf, int64_t cap);
+int64_t zc_std_tcp_write(int64_t stream_handle, const uint8_t *buf, int64_t len);
+int32_t zc_std_tcp_close(int64_t handle);
+#endif
+#if ZC_SHIM_WANT_ARENA
 void *zc_std_arena_reserve(uint64_t bytes, int32_t *out_err);
 bool zc_std_arena_is_valid(void *h);
 int64_t zc_std_arena_carve_offset(void *h, uint64_t bytes, uint64_t align, int32_t *out_err);
@@ -114,6 +361,8 @@ uint64_t zc_std_arena_remaining(void *h);
 bool zc_std_arena_is_sealed(void *h);
 int32_t zc_std_arena_seal(void *h);
 void zc_std_arena_release(void *h);
+#endif
+#if ZC_SHIM_WANT_URING
 void *zc_std_uring_open(uint32_t entries, bool try_sqpoll, int32_t *out_err);
 bool zc_std_uring_is_valid(void *h);
 bool zc_std_uring_is_native(void *h);
@@ -125,6 +374,8 @@ int64_t zc_std_uring_send_batch_loopback(void *uh, void *sock_h, uint16_t port,
 int64_t zc_std_uring_recv_batch(void *uh, void *sock_h, uint8_t *flat_buf, int64_t flat_len,
                                 uint32_t pkt_stride, uint32_t max_count);
 int32_t zc_std_uring_close(void *uh);
+#endif
+#if ZC_SHIM_WANT_DATAPLANE
 void *zc_std_umem_open(uint32_t frame_count, uint32_t frame_size, bool coprime_stride, int32_t *out_err);
 bool zc_std_umem_is_valid(void *h);
 uint32_t zc_std_umem_frame_stride(void *h);
@@ -137,6 +388,8 @@ int64_t zc_std_umem_recv_batch(void *h, uint8_t *flat_buf, int64_t flat_len,
 int32_t zc_std_umem_close(void *h);
 int32_t zc_std_af_xdp_probe_errno(void);
 int32_t zc_std_pin_core(uint32_t core_id);
+#endif
+#if ZC_SHIM_WANT_MMAP
 void *zc_std_mmap_open_ro(const uint8_t *path, int64_t path_len, int32_t *out_err);
 void *zc_std_mmap_open_rw(const uint8_t *path, int64_t path_len, uint64_t size_bytes, int32_t *out_err);
 bool zc_std_mmap_is_valid(void *h);
@@ -145,6 +398,8 @@ int64_t zc_std_mmap_read(void *h, uint64_t offset, uint8_t *dst, int64_t dst_len
 int64_t zc_std_mmap_write(void *h, uint64_t offset, const uint8_t *src, int64_t src_len);
 int32_t zc_std_mmap_sync(void *h);
 void zc_std_mmap_close(void *h);
+#endif
+#if ZC_SHIM_WANT_VMEM
 void *zc_std_vvec_open(uint64_t reserve_bytes, uint64_t commit_gran, int32_t *out_err);
 bool zc_std_vvec_is_valid(void *h);
 int32_t zc_std_vvec_push_u64(void *h, uint64_t v);
@@ -177,6 +432,8 @@ int32_t zc_std_csr_build(void *h, uint32_t num_v, const uint32_t *row_off, int64
                          const uint64_t *weights, int64_t weights_len);
 int32_t zc_std_csr_tropical_sssp(void *h, uint32_t src, uint64_t *out_dist, int64_t out_dist_len);
 void zc_std_csr_close(void *h);
+#endif
+#if ZC_SHIM_WANT_NVME
 void *zc_std_nvme_open_ring(uint32_t qd, uint32_t slot_bytes, int32_t *out_err);
 bool zc_std_nvme_is_valid(void *h);
 bool zc_std_nvme_is_native_uring(void *h);
@@ -195,6 +452,8 @@ int32_t zc_std_nvme_write_u4_file(const uint8_t *path, int64_t path_len, const u
 uint64_t zc_std_nvme_stream_dot_u4(void *ring_h, const uint8_t *path, int64_t path_len,
                                    uint64_t num_weights, const uint32_t *acts, int64_t acts_len,
                                    uint64_t *out_disk_bytes, int32_t *out_err);
+#endif
+#if ZC_SHIM_WANT_UMA
 void *zc_std_uma_open(uint64_t bytes, uint32_t coherency_mode, int32_t *out_err);
 bool zc_std_uma_is_valid(void *h);
 bool zc_std_uma_is_sealed(void *h);
@@ -220,39 +479,184 @@ bool zc_std_seqlock_is_valid(void *h);
 int32_t zc_std_seqlock_write_u64x4(void *h, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 int32_t zc_std_seqlock_read_u64x4(void *h, uint64_t *out4, int64_t out4_len);
 void zc_std_seqlock_close(void *h);
+#endif
 
-static int32_t zc_std_copy_cpath(const uint8_t *path, int64_t path_len, char out_buf[1024]) {
-    if (path == NULL || path_len <= 0 || path_len >= 1024) {
+#if ZC_SHIM_WANT_IO || ZC_SHIM_WANT_FS || ZC_SHIM_WANT_NET
+#  define ZC_STD_IO_MAX_CHUNK ((size_t)0x7ffff000u)
+#endif
+
+#if ZC_SHIM_WANT_ENV || ZC_SHIM_WANT_FS
+#  define ZC_STD_PATH_MAX 4096u
+#endif
+
+#if ZC_SHIM_WANT_CSTR_HELPER
+static int32_t zc_std_copy_cstr(const uint8_t *src, int64_t len, char *out_buf, size_t out_cap) {
+    if (src == NULL || out_buf == NULL || len <= 0 || out_cap < 2u ||
+        (uint64_t)len >= (uint64_t)out_cap) {
         return -22; /* -EINVAL */
     }
-    for (int64_t i = 0; i < path_len; ++i) {
-        if (path[i] == 0u) {
+    for (int64_t i = 0; i < len; ++i) {
+        if (src[i] == 0u) {
             return -22; /* -EINVAL: reject embedded NUL */
         }
-        out_buf[i] = (char)path[i];
+        out_buf[i] = (char)src[i];
     }
-    out_buf[path_len] = '\0';
+    out_buf[len] = '\0';
     return 0;
 }
+#endif
 
 /* =========================================================================
- * std/time.zc — Monotonic nanosecond clock
+ * std/time.zc — Monotonic clock, wall clock & interrupt-safe sleep
  * ========================================================================= */
+#if ZC_SHIM_WANT_TIME
 
 uint64_t zc_std_now_ns(void) {
     return zc_std_now_ns_inline();
 }
 
-/* =========================================================================
- * std/io.zc — Heapless stdout I/O
- * ========================================================================= */
-
-void zc_std_print_i64(const char *label, int64_t val) {
-    printf("%s: %" PRId64 "\n", (label != NULL) ? label : "(null)", val);
+int32_t zc_std_sleep_ns(int64_t ns) {
+    if (ns < 0) {
+        return -22; /* -EINVAL */
+    }
+    if (ns == 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    uint64_t uns = (uint64_t)ns;
+    uint64_t ms = (uns / UINT64_C(1000000)) +
+                  (((uns % UINT64_C(1000000)) != UINT64_C(0)) ? UINT64_C(1) : UINT64_C(0));
+    while (ms > UINT64_C(0)) {
+        DWORD chunk = (ms > (uint64_t)0x7FFFFFFFu) ? (DWORD)0x7FFFFFFFu : (DWORD)ms;
+        Sleep(chunk);
+        ms -= (uint64_t)chunk;
+    }
+    return 0;
+#else
+    uint64_t uns = (uint64_t)ns;
+    uint64_t secs = uns / UINT64_C(1000000000);
+    long rem_ns = (long)(uns % UINT64_C(1000000000));
+    while (secs > (uint64_t)INT32_MAX) {
+        struct timespec req;
+        struct timespec rem;
+        req.tv_sec = (time_t)INT32_MAX;
+        req.tv_nsec = 0;
+        while (nanosleep(&req, &rem) != 0) {
+            if (errno == EINTR) {
+                req = rem;
+                continue;
+            }
+            return (errno > 0) ? (int32_t)(-errno) : (int32_t)(-5);
+        }
+        secs -= (uint64_t)INT32_MAX;
+    }
+    struct timespec req;
+    struct timespec rem;
+    req.tv_sec = (time_t)secs;
+    req.tv_nsec = rem_ns;
+    while (nanosleep(&req, &rem) != 0) {
+        if (errno == EINTR) {
+            req = rem;
+            continue;
+        }
+        return (errno > 0) ? (int32_t)(-errno) : (int32_t)(-5);
+    }
+    return 0;
+#endif
 }
 
-int64_t zc_std_stdout_write(uint8_t *data, int64_t len) {
-    if (len < 0) {
+int64_t zc_std_wall_clock_ns(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks100 = (((uint64_t)ft.dwHighDateTime) << 32u) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_diff = UINT64_C(116444736000000000);
+    if (ticks100 <= epoch_diff) {
+        return 0;
+    }
+    uint64_t since_unix = ticks100 - epoch_diff;
+    const uint64_t max_ticks = (uint64_t)INT64_MAX / UINT64_C(100);
+    if (since_unix > max_ticks) {
+        return INT64_MAX;
+    }
+    return (int64_t)(since_unix * UINT64_C(100));
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return -1;
+    }
+    if (ts.tv_sec < 0) {
+        return 0;
+    }
+    uint64_t sec = (uint64_t)ts.tv_sec;
+    uint64_t nsec = (ts.tv_nsec > 0) ? (uint64_t)ts.tv_nsec : UINT64_C(0);
+    const uint64_t max_sec = (uint64_t)INT64_MAX / UINT64_C(1000000000);
+    if (sec > max_sec) {
+        return INT64_MAX;
+    }
+    uint64_t total = sec * UINT64_C(1000000000);
+    if (nsec > (uint64_t)INT64_MAX - total) {
+        return INT64_MAX;
+    }
+    return (int64_t)(total + nsec);
+#endif
+}
+
+#endif /* ZC_SHIM_WANT_TIME */
+
+/* =========================================================================
+ * std/io.zc — Heapless stdout/stderr/stdin I/O (0 B .bss, zero printf)
+ * ========================================================================= */
+#if ZC_SHIM_WANT_IO
+
+void zc_std_print_i64(const char *label, int64_t val) {
+    const char *s = (label != NULL) ? label : "(null)";
+    size_t slen = strlen(s);
+
+    /* Worst-case suffix: ": -9223372036854775808\n" = 23 bytes. */
+    char suffix[32];
+    size_t pos = sizeof(suffix);
+    suffix[--pos] = '\n';
+
+    /* Avoid signed negation UB on INT64_MIN (-(INT64_MIN) is UB in C11 & UBSan). */
+    uint64_t mag = (val < 0)
+                       ? ((uint64_t)(-(val + INT64_C(1))) + UINT64_C(1))
+                       : (uint64_t)val;
+    do {
+        suffix[--pos] = (char)('0' + (char)(mag % UINT64_C(10)));
+        mag /= UINT64_C(10);
+    } while (mag != UINT64_C(0));
+    if (val < 0) {
+        suffix[--pos] = '-';
+    }
+    suffix[--pos] = ' ';
+    suffix[--pos] = ':';
+
+    size_t suffix_len = sizeof(suffix) - pos;
+    if (slen <= 256u) {
+        char line[288];
+        if (slen > 0u) {
+            memcpy(line, s, slen);
+        }
+        memcpy(line + slen, suffix + pos, suffix_len);
+        (void)fwrite(line, 1u, slen + suffix_len, stdout);
+    } else {
+        size_t off = 0u;
+        while (off < slen) {
+            size_t rem = slen - off;
+            size_t chunk = (rem > 4096u) ? 4096u : rem;
+            size_t w = fwrite(s + off, 1u, chunk, stdout);
+            if (w == 0u) {
+                return;
+            }
+            off += w;
+        }
+        (void)fwrite(suffix + pos, 1u, suffix_len, stdout);
+    }
+}
+
+int64_t zc_std_stdout_write(const uint8_t *data, int64_t len) {
+    if (len < 0 || (uint64_t)len > (uint64_t)SIZE_MAX) {
         return -22; /* -EINVAL */
     }
     if (len == 0) {
@@ -272,9 +676,106 @@ int64_t zc_std_stdout_write(uint8_t *data, int64_t len) {
     return (int64_t)written;
 }
 
+int64_t zc_std_stderr_write(const uint8_t *buf, int64_t len) {
+    if (len < 0 || (uint64_t)len > (uint64_t)SIZE_MAX) {
+        return -22; /* -EINVAL */
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (buf == NULL) {
+        return -22;
+    }
+    size_t n = (size_t)len;
+    size_t written = fwrite(buf, 1u, n, stderr);
+    if (fflush(stderr) != 0) {
+        return -5; /* -EIO */
+    }
+    if (written != n) {
+        return -5;
+    }
+    return (int64_t)written;
+}
+
+int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap) {
+    if (cap < 0 || (cap > 0 && buf == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    if (cap == 0) {
+        return 0;
+    }
+    size_t chunk = ((uint64_t)cap > (uint64_t)ZC_STD_IO_MAX_CHUNK)
+                       ? ZC_STD_IO_MAX_CHUNK
+                       : (size_t)cap;
+#ifdef _WIN32
+    int r = _read(0, buf, (unsigned int)chunk);
+    if (r < 0) {
+        int e = errno;
+        return (e > 0) ? (int64_t)(-e) : (int64_t)(-5);
+    }
+    return (int64_t)r;
+#else
+    for (;;) {
+        ssize_t r = read(STDIN_FILENO, buf, chunk);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int e = errno;
+            return (e > 0) ? (int64_t)(-e) : (int64_t)(-5);
+        }
+        return (int64_t)r;
+    }
+#endif
+}
+
+/* Reads one line up to '\n' (inclusive) or `cap` bytes from unbuffered fd 0
+ * (0 malloc, 0 .bss, 0 over-read so safe to interleave with `zc_std_stdin_read`).
+ * Preserves '\n' (and preceding '\r' if present) so empty line "\n" returns 1
+ * and never collides with immediate EOF (0). Returns -2 when `cap` fills with no '\n'. */
+int64_t zc_std_stdin_read_line(uint8_t *buf, int64_t cap) {
+    if (cap <= 0 || buf == NULL) {
+        return -22; /* -EINVAL */
+    }
+    int64_t n = 0;
+    while (n < cap) {
+        uint8_t ch = 0u;
+#ifdef _WIN32
+        int r = _read(0, &ch, 1u);
+        if (r < 0) {
+            int e = errno;
+            return (e > 0 && e != 2) ? (int64_t)(-e) : (int64_t)(-5);
+        }
+        if (r == 0) {
+            return n;
+        }
+#else
+        ssize_t r = read(STDIN_FILENO, &ch, 1u);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int e = errno;
+            return (e > 0 && e != 2) ? (int64_t)(-e) : (int64_t)(-5);
+        }
+        if (r == 0) {
+            return n;
+        }
+#endif
+        buf[n++] = ch;
+        if (ch == (uint8_t)'\n') {
+            return n;
+        }
+    }
+    return -2; /* Buffer full without seeing '\n' */
+}
+
+#endif /* ZC_SHIM_WANT_IO */
+
 /* =========================================================================
- * std/env.zc — Heapless Command-Line Arguments (Zero Allocation)
+ * std/env.zc — Heapless Command-Line Arguments, Env Vars, CWD & Exit
  * ========================================================================= */
+#if ZC_SHIM_WANT_ENV
 
 static int g_zc_env_argc = 0;
 static char **g_zc_env_argv = NULL;
@@ -311,9 +812,582 @@ int64_t zc_std_env_arg_copy(int32_t idx, uint8_t *dst, int64_t dst_cap) {
     return (int64_t)n;
 }
 
+#ifdef _WIN32
+#  if defined(_MSC_VER)
+__declspec(noinline)
+#  elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#  endif
+static int64_t zc_env_get_win32_exact(const char *name_buf, uint8_t *out, uint64_t vlen) {
+    char tmp[32768];
+    if (vlen >= (uint64_t)sizeof(tmp)) {
+        return -2;
+    }
+    DWORD got = GetEnvironmentVariableA(name_buf, tmp, (DWORD)sizeof(tmp));
+    if (got == 0u) {
+        return (GetLastError() == ERROR_ENVVAR_NOT_FOUND) ? -1 : -5;
+    }
+    if ((uint64_t)got > vlen) {
+        return -2;
+    }
+    memcpy(out, tmp, (size_t)got);
+    return (int64_t)got;
+}
+#endif
+
+int64_t zc_std_env_get(const uint8_t *name, int64_t name_len, uint8_t *out, int64_t out_cap) {
+    if (out_cap < 0 || (out_cap > 0 && out == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    char name_buf[1024];
+    int32_t prc = zc_std_copy_cstr(name, name_len, name_buf, sizeof(name_buf));
+    if (prc != 0) {
+        return (int64_t)prc;
+    }
+    for (int64_t i = 0; i < name_len; ++i) {
+        if (name_buf[i] == '=') {
+            return -22; /* -EINVAL: env var names cannot contain '=' */
+        }
+    }
+#ifdef _WIN32
+    SetLastError(0u);
+    DWORD need = GetEnvironmentVariableA(name_buf, NULL, 0u);
+    if (need == 0u) {
+        DWORD err = GetLastError();
+        if (err == ERROR_ENVVAR_NOT_FOUND) {
+            return -1;
+        }
+        return (err == 0u) ? 0 : -5;
+    }
+    uint64_t vlen = (uint64_t)(need - 1u);
+    if (vlen > (uint64_t)out_cap) {
+        return -2;
+    }
+    if (vlen == UINT64_C(0)) {
+        return 0;
+    }
+    if ((uint64_t)out_cap >= (uint64_t)need) {
+        DWORD got = GetEnvironmentVariableA(name_buf, (LPSTR)out, need);
+        if (got == 0u) {
+            return (GetLastError() == ERROR_ENVVAR_NOT_FOUND) ? -1 : -5;
+        }
+        if ((uint64_t)got > (uint64_t)out_cap) {
+            return -2;
+        }
+        return (int64_t)got;
+    }
+    return zc_env_get_win32_exact(name_buf, out, vlen);
+#else
+    const char *val = getenv(name_buf);
+    if (val == NULL) {
+        return -1; /* Not found */
+    }
+    size_t n = strlen(val);
+    if ((uint64_t)n > (uint64_t)out_cap) {
+        return -2; /* Buffer too small */
+    }
+    if (n > 0u) {
+        memcpy(out, val, n);
+    }
+    return (int64_t)n;
+#endif
+}
+
+int64_t zc_std_cwd(uint8_t *out, int64_t out_cap) {
+    if (out_cap < 0 || (out_cap > 0 && out == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    char tmp[ZC_STD_PATH_MAX];
+#ifdef _WIN32
+    DWORD len = GetCurrentDirectoryA((DWORD)sizeof(tmp), tmp);
+    if (len == 0u) {
+        return -5; /* -EIO */
+    }
+    if ((size_t)len >= sizeof(tmp)) {
+        return -34; /* -ERANGE */
+    }
+    size_t n = (size_t)len;
+#else
+    if (getcwd(tmp, sizeof(tmp)) == NULL) {
+        int e = errno;
+        return (e > 0) ? (int64_t)(-e) : (int64_t)(-5);
+    }
+    size_t n = strlen(tmp);
+#endif
+    if ((uint64_t)n > (uint64_t)out_cap) {
+        return -34; /* -ERANGE */
+    }
+    if (n > 0u) {
+        memcpy(out, tmp, n);
+    }
+    return (int64_t)n;
+}
+
+void zc_std_exit(int32_t code) {
+    (void)fflush(stdout);
+    (void)fflush(stderr);
+    exit((int)code);
+}
+
+#endif /* ZC_SHIM_WANT_ENV */
+
 /* =========================================================================
- * std/net.zc — Heapless Loopback UDP Sockets (Static Slot Pool)
+ * std/fs.zc — Heapless Everyday Filesystem & Generational File Handles
  * ========================================================================= */
+#if ZC_SHIM_WANT_FS
+
+#ifndef ZC_STD_MAX_OPEN_FILES
+#define ZC_STD_MAX_OPEN_FILES 64u
+#endif
+
+typedef struct {
+    uint8_t  in_use;
+    uint8_t  closing;
+    uint32_t gen;
+    uint32_t refcnt;
+    int      fd;
+} ZcStdFileSlot;
+
+static ZcStdFileSlot g_zc_file_pool[ZC_STD_MAX_OPEN_FILES];
+static zc_spinlock_t g_zc_file_lock = ZC_SPINLOCK_INIT;
+
+static int32_t zc_last_fs_err(void) {
+    int e = errno;
+    return (e > 0) ? (int32_t)(-e) : (int32_t)(-5);
+}
+
+static int zc_fs_open_raw(const char *path_buf, int32_t mode) {
+#ifdef _WIN32
+    int flags = _O_BINARY;
+    int pmode = _S_IREAD | _S_IWRITE;
+    if (mode == 0) {
+        flags |= _O_RDONLY;
+        return _open(path_buf, flags);
+    } else if (mode == 1) {
+        flags |= _O_WRONLY | _O_CREAT | _O_TRUNC;
+    } else if (mode == 2) {
+        flags |= _O_WRONLY | _O_CREAT | _O_APPEND;
+    } else if (mode == 3) {
+        flags |= _O_RDWR | _O_CREAT;
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
+    return _open(path_buf, flags, pmode);
+#else
+#  ifdef O_CLOEXEC
+    const int clo = O_CLOEXEC;
+#  else
+    const int clo = 0;
+#  endif
+    int flags = clo;
+    if (mode == 0) {
+        flags |= O_RDONLY;
+    } else if (mode == 1) {
+        flags |= O_WRONLY | O_CREAT | O_TRUNC;
+    } else if (mode == 2) {
+        flags |= O_WRONLY | O_CREAT | O_APPEND;
+    } else if (mode == 3) {
+        flags |= O_RDWR | O_CREAT;
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
+    for (;;) {
+        int fd = (mode == 0) ? open(path_buf, flags) : open(path_buf, flags, 0644);
+        if (fd < 0 && errno == EINTR) {
+            continue;
+        }
+        return fd;
+    }
+#endif
+}
+
+static int zc_fs_close_raw(int fd) {
+    if (fd < 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    return _close(fd);
+#else
+    return close(fd);
+#endif
+}
+
+static int64_t zc_fs_write_all_fd(int fd, const uint8_t *data, int64_t len) {
+    int64_t written = 0;
+    while (written < len) {
+        uint64_t rem = (uint64_t)(len - written);
+        size_t chunk = (rem > (uint64_t)ZC_STD_IO_MAX_CHUNK) ? ZC_STD_IO_MAX_CHUNK : (size_t)rem;
+#ifdef _WIN32
+        int w = _write(fd, data + written, (unsigned int)chunk);
+        if (w < 0) {
+            return (int64_t)zc_last_fs_err();
+        }
+        if (w == 0) {
+            return -5; /* -EIO */
+        }
+        written += (int64_t)w;
+#else
+        ssize_t w = write(fd, data + written, chunk);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return (int64_t)zc_last_fs_err();
+        }
+        if (w == 0) {
+            return -5; /* -EIO */
+        }
+        written += (int64_t)w;
+#endif
+    }
+    return written;
+}
+
+static int64_t zc_file_make_handle(uint32_t gen, unsigned idx) {
+    return (int64_t)((((uint64_t)gen) << 16u) | (uint64_t)idx);
+}
+
+static int zc_file_decode_locked(int64_t handle) {
+    if (handle < 0) {
+        return -1;
+    }
+    uint64_t u = (uint64_t)handle;
+    if ((u >> 48u) != UINT64_C(0)) {
+        return -1;
+    }
+    unsigned idx = (unsigned)(u & UINT64_C(0xFFFF));
+    uint32_t gen = (uint32_t)((u >> 16u) & UINT64_C(0xFFFFFFFF));
+    if (gen == 0u || idx >= ZC_STD_MAX_OPEN_FILES) {
+        return -1;
+    }
+    const ZcStdFileSlot *slot = &g_zc_file_pool[idx];
+    if (!slot->in_use || slot->closing || slot->gen != gen || slot->fd < 0) {
+        return -1;
+    }
+    return (int)idx;
+}
+
+static int zc_file_acquire_fd(int64_t handle, int *out_fd) {
+    zc_spinlock_lock(&g_zc_file_lock);
+    int idx = zc_file_decode_locked(handle);
+    if (idx >= 0) {
+        g_zc_file_pool[(unsigned)idx].refcnt++;
+        *out_fd = g_zc_file_pool[(unsigned)idx].fd;
+    } else {
+        *out_fd = -1;
+    }
+    zc_spinlock_unlock(&g_zc_file_lock);
+    return idx;
+}
+
+static void zc_file_release_fd(int idx) {
+    if (idx < 0 || (unsigned)idx >= ZC_STD_MAX_OPEN_FILES) {
+        return;
+    }
+    int close_fd = -1;
+    zc_spinlock_lock(&g_zc_file_lock);
+    ZcStdFileSlot *slot = &g_zc_file_pool[(unsigned)idx];
+    if (slot->refcnt > 0u) {
+        slot->refcnt--;
+    }
+    if (slot->closing && slot->refcnt == 0u) {
+        close_fd = slot->fd;
+        slot->fd = -1;
+        slot->closing = 0u;
+        slot->in_use = 0u;
+    }
+    zc_spinlock_unlock(&g_zc_file_lock);
+    if (close_fd >= 0) {
+        (void)zc_fs_close_raw(close_fd);
+    }
+}
+
+int64_t zc_std_fs_write_file_bytes(const uint8_t *path, int64_t path_len,
+                                   const uint8_t *data, int64_t data_len) {
+    if (data_len < 0 || (data_len > 0 && data == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return (int64_t)prc;
+    }
+    int fd = zc_fs_open_raw(path_buf, 1);
+    if (fd < 0) {
+        return (int64_t)zc_last_fs_err();
+    }
+    int64_t res = 0;
+    if (data_len > 0) {
+        res = zc_fs_write_all_fd(fd, data, data_len);
+    }
+    int crc = zc_fs_close_raw(fd);
+    if (res < 0) {
+        return res;
+    }
+    if (crc != 0) {
+        return (int64_t)zc_last_fs_err();
+    }
+    return data_len;
+}
+
+int64_t zc_std_fs_append_file_bytes(const uint8_t *path, int64_t path_len,
+                                    const uint8_t *data, int64_t data_len) {
+    if (data_len < 0 || (data_len > 0 && data == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return (int64_t)prc;
+    }
+    int fd = zc_fs_open_raw(path_buf, 2);
+    if (fd < 0) {
+        return (int64_t)zc_last_fs_err();
+    }
+    int64_t res = 0;
+    if (data_len > 0) {
+        res = zc_fs_write_all_fd(fd, data, data_len);
+    }
+    int crc = zc_fs_close_raw(fd);
+    if (res < 0) {
+        return res;
+    }
+    if (crc != 0) {
+        return (int64_t)zc_last_fs_err();
+    }
+    return data_len;
+}
+
+int32_t zc_std_fs_remove(const uint8_t *path, int64_t path_len) {
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return prc;
+    }
+    if (remove(path_buf) == 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    if (errno == EACCES && _rmdir(path_buf) == 0) {
+        return 0;
+    }
+#endif
+    return zc_last_fs_err();
+}
+
+int32_t zc_std_fs_rename(const uint8_t *old_p, int64_t old_len,
+                         const uint8_t *new_p, int64_t new_len) {
+    char old_buf[ZC_STD_PATH_MAX];
+    char new_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(old_p, old_len, old_buf, sizeof(old_buf));
+    if (prc != 0) {
+        return prc;
+    }
+    prc = zc_std_copy_cstr(new_p, new_len, new_buf, sizeof(new_buf));
+    if (prc != 0) {
+        return prc;
+    }
+#ifdef _WIN32
+    if (MoveFileExA(old_buf, new_buf, MOVEFILE_REPLACE_EXISTING) != 0) {
+        return 0;
+    }
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        return -2; /* -ENOENT */
+    }
+    if (err == ERROR_ACCESS_DENIED) {
+        return -13; /* -EACCES */
+    }
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
+        return -17; /* -EEXIST */
+    }
+    return -5; /* -EIO */
+#else
+    if (rename(old_buf, new_buf) != 0) {
+        return zc_last_fs_err();
+    }
+    return 0;
+#endif
+}
+
+int32_t zc_std_fs_mkdir(const uint8_t *path, int64_t path_len) {
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return prc;
+    }
+#ifdef _WIN32
+    if (_mkdir(path_buf) != 0) {
+        return zc_last_fs_err();
+    }
+#else
+    if (mkdir(path_buf, 0755) != 0) {
+        return zc_last_fs_err();
+    }
+#endif
+    return 0;
+}
+
+int32_t zc_std_fs_exists(const uint8_t *path, int64_t path_len) {
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return prc;
+    }
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path_buf);
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        return 1;
+    }
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
+        err == ERROR_INVALID_NAME) {
+        return 0;
+    }
+    return -5; /* -EIO */
+#else
+    struct stat st;
+    if (stat(path_buf, &st) == 0) {
+        return 1;
+    }
+    if (errno == ENOENT || errno == ENOTDIR) {
+        return 0;
+    }
+    return zc_last_fs_err();
+#endif
+}
+
+int64_t zc_std_file_open(const uint8_t *path, int64_t path_len, int32_t mode) {
+    if (mode < 0 || mode > 3) {
+        return -22; /* -EINVAL */
+    }
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return (int64_t)prc;
+    }
+    int fd = zc_fs_open_raw(path_buf, mode);
+    if (fd < 0) {
+        return (int64_t)zc_last_fs_err();
+    }
+
+    int slot_idx = -1;
+    uint32_t gen = 0u;
+    zc_spinlock_lock(&g_zc_file_lock);
+    for (unsigned i = 0u; i < ZC_STD_MAX_OPEN_FILES; ++i) {
+        if (!g_zc_file_pool[i].in_use) {
+            uint32_t next_gen = (g_zc_file_pool[i].gen >= UINT32_C(0x7FFFFFFF))
+                                    ? UINT32_C(1)
+                                    : (g_zc_file_pool[i].gen + UINT32_C(1));
+            g_zc_file_pool[i].in_use = 1u;
+            g_zc_file_pool[i].closing = 0u;
+            g_zc_file_pool[i].gen = next_gen;
+            g_zc_file_pool[i].refcnt = 0u;
+            g_zc_file_pool[i].fd = fd;
+            slot_idx = (int)i;
+            gen = next_gen;
+            break;
+        }
+    }
+    zc_spinlock_unlock(&g_zc_file_lock);
+
+    if (slot_idx < 0) {
+        (void)zc_fs_close_raw(fd);
+        return -24; /* -EMFILE: static open-file table full */
+    }
+    return zc_file_make_handle(gen, (unsigned)slot_idx);
+}
+
+int64_t zc_std_file_read(int64_t handle, uint8_t *buf, int64_t cap) {
+    if (cap < 0 || (cap > 0 && buf == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    int fd = -1;
+    int idx = zc_file_acquire_fd(handle, &fd);
+    if (idx < 0 || fd < 0) {
+        return -9; /* -EBADF */
+    }
+    if (cap == 0) {
+        zc_file_release_fd(idx);
+        return 0;
+    }
+    size_t chunk = ((uint64_t)cap > (uint64_t)ZC_STD_IO_MAX_CHUNK)
+                       ? ZC_STD_IO_MAX_CHUNK
+                       : (size_t)cap;
+    int64_t result = 0;
+#ifdef _WIN32
+    int r = _read(fd, buf, (unsigned int)chunk);
+    result = (r < 0) ? (int64_t)zc_last_fs_err() : (int64_t)r;
+#else
+    for (;;) {
+        ssize_t r = read(fd, buf, chunk);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            result = (int64_t)zc_last_fs_err();
+            break;
+        }
+        result = (int64_t)r;
+        break;
+    }
+#endif
+    zc_file_release_fd(idx);
+    return result;
+}
+
+int64_t zc_std_file_write(int64_t handle, const uint8_t *buf, int64_t len) {
+    if (len < 0 || (len > 0 && buf == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    int fd = -1;
+    int idx = zc_file_acquire_fd(handle, &fd);
+    if (idx < 0 || fd < 0) {
+        return -9; /* -EBADF */
+    }
+    if (len == 0) {
+        zc_file_release_fd(idx);
+        return 0;
+    }
+    int64_t result = zc_fs_write_all_fd(fd, buf, len);
+    zc_file_release_fd(idx);
+    return result;
+}
+
+int32_t zc_std_file_close(int64_t handle) {
+    int close_fd = -1;
+    int valid = 0;
+    zc_spinlock_lock(&g_zc_file_lock);
+    int idx = zc_file_decode_locked(handle);
+    if (idx >= 0) {
+        ZcStdFileSlot *slot = &g_zc_file_pool[(unsigned)idx];
+        valid = 1;
+        slot->closing = 1u;
+        if (slot->refcnt == 0u) {
+            close_fd = slot->fd;
+            slot->fd = -1;
+            slot->closing = 0u;
+            slot->in_use = 0u;
+        }
+    }
+    zc_spinlock_unlock(&g_zc_file_lock);
+    if (!valid) {
+        return -9; /* -EBADF */
+    }
+    if (close_fd >= 0 && zc_fs_close_raw(close_fd) != 0) {
+        return zc_last_fs_err();
+    }
+    return 0;
+}
+
+#endif /* ZC_SHIM_WANT_FS */
+
+/* =========================================================================
+ * std/net.zc — Heapless Loopback UDP + Everyday IPv4 UDP/TCP Sockets
+ * ========================================================================= */
+#if ZC_SHIM_WANT_NET
 
 #ifndef ZC_STD_MAX_UDP_SOCKETS
 #define ZC_STD_MAX_UDP_SOCKETS   256u
@@ -674,7 +1748,7 @@ int32_t zc_std_udp_set_recv_timeout_ms(void *sock, uint32_t timeout_ms) {
     return rc;
 }
 
-int64_t zc_std_udp_send_loopback(void *sock, uint16_t port, uint8_t *data, int64_t len) {
+int64_t zc_std_udp_send_loopback(void *sock, uint16_t port, const uint8_t *data, int64_t len) {
     if (port == 0u || len < 0 || len > 65507 || (len > 0 && data == NULL)) {
         return -22; /* -EINVAL */
     }
@@ -763,7 +1837,7 @@ int64_t zc_std_udp_recv(void *sock, uint8_t *buf, int64_t cap) {
 
     uint64_t deadline_ns = 0u;
     if (timeout_ms > 0u) {
-        uint64_t now_ns = zc_std_now_ns();
+        uint64_t now_ns = zc_std_now_ns_inline();
         uint64_t add_ns = (uint64_t)timeout_ms * UINT64_C(1000000);
         deadline_ns = (now_ns <= UINT64_MAX - add_ns) ? (now_ns + add_ns) : UINT64_MAX;
     }
@@ -776,7 +1850,7 @@ int64_t zc_std_udp_recv(void *sock, uint8_t *buf, int64_t cap) {
 
         int poll_ms = -1;
         if (timeout_ms > 0u) {
-            uint64_t now_ns = zc_std_now_ns();
+            uint64_t now_ns = zc_std_now_ns_inline();
             if (now_ns >= deadline_ns) {
                 result = -11; /* -EAGAIN */
                 break;
@@ -835,7 +1909,7 @@ int64_t zc_std_udp_recv(void *sock, uint8_t *buf, int64_t cap) {
     return result;
 }
 
-int64_t zc_std_udp_send_batch_loopback(void *sock, uint16_t port, uint8_t *flat_buf,
+int64_t zc_std_udp_send_batch_loopback(void *sock, uint16_t port, const uint8_t *flat_buf,
                                        int64_t flat_len, uint32_t pkt_len, uint32_t count) {
     if (port == 0u || flat_len < 0 || pkt_len > ZC_IO_MAX_PKT_BYTES) {
         return -22; /* -EINVAL */
@@ -1064,9 +2138,704 @@ void zc_std_udp_close(void *sock) {
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Everyday IPv4 UDP & TCP Sockets (Unified Generational int64_t Handle Table)
+ * ------------------------------------------------------------------------- */
+
+#ifndef ZC_STD_MAX_NET_SOCKETS
+#define ZC_STD_MAX_NET_SOCKETS 128u
+#endif
+
+#define ZC_SOCK_KIND_NONE         0u
+#define ZC_SOCK_KIND_UDP_IPV4     1u
+#define ZC_SOCK_KIND_TCP_LISTENER 2u
+#define ZC_SOCK_KIND_TCP_STREAM   3u
+
+#if !defined(_WIN32) && defined(MSG_NOSIGNAL)
+#  define ZC_NET_SEND_FLAGS MSG_NOSIGNAL
+#else
+#  define ZC_NET_SEND_FLAGS 0
+#endif
+
+typedef struct {
+    uint8_t      in_use;
+    uint8_t      closing;
+    uint8_t      kind;
+    uint8_t      pad0;
+    uint32_t     gen;
+    uint32_t     refcnt;
+    zc_os_sock_t fd;
+} ZcStdNetSockSlot;
+
+static ZcStdNetSockSlot g_zc_sock_pool[ZC_STD_MAX_NET_SOCKETS];
+static zc_spinlock_t    g_zc_sock_lock = ZC_SPINLOCK_INIT;
+
+static void zc_net_prep_sock_opts(zc_os_sock_t fd, bool is_tcp) {
+#ifndef _WIN32
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) {
+        (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    }
+#  ifdef SO_NOSIGPIPE
+    if (is_tcp) {
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one));
+    }
+#  else
+    (void)is_tcp;
+#  endif
+#else
+    (void)fd;
+    (void)is_tcp;
+#endif
+}
+
+static int64_t zc_sock_make_handle(uint32_t gen, unsigned idx) {
+    return (int64_t)((((uint64_t)gen) << 16u) | (uint64_t)idx);
+}
+
+static int zc_sock_decode_locked(int64_t handle, uint8_t req_kind) {
+    if (handle < 0) {
+        return -1;
+    }
+    uint64_t u = (uint64_t)handle;
+    if ((u >> 48u) != UINT64_C(0)) {
+        return -1;
+    }
+    unsigned idx = (unsigned)(u & UINT64_C(0xFFFF));
+    uint32_t gen = (uint32_t)((u >> 16u) & UINT64_C(0xFFFFFFFF));
+    if (gen == 0u || idx >= ZC_STD_MAX_NET_SOCKETS) {
+        return -1;
+    }
+    const ZcStdNetSockSlot *slot = &g_zc_sock_pool[idx];
+    if (!slot->in_use || slot->closing || slot->gen != gen ||
+        slot->fd == ZC_OS_INVALID_SOCK || slot->kind == ZC_SOCK_KIND_NONE) {
+        return -1;
+    }
+    if (req_kind != ZC_SOCK_KIND_NONE && slot->kind != req_kind) {
+        return -1;
+    }
+    return (int)idx;
+}
+
+static int64_t zc_sock_alloc_slot(zc_os_sock_t fd, uint8_t kind) {
+    int slot_idx = -1;
+    uint32_t gen = 0u;
+    zc_spinlock_lock(&g_zc_sock_lock);
+    for (unsigned i = 0u; i < ZC_STD_MAX_NET_SOCKETS; ++i) {
+        if (!g_zc_sock_pool[i].in_use) {
+            uint32_t next_gen = (g_zc_sock_pool[i].gen >= UINT32_C(0x7FFFFFFF))
+                                    ? UINT32_C(1)
+                                    : (g_zc_sock_pool[i].gen + UINT32_C(1));
+            g_zc_sock_pool[i].in_use  = 1u;
+            g_zc_sock_pool[i].closing = 0u;
+            g_zc_sock_pool[i].kind    = kind;
+            g_zc_sock_pool[i].gen     = next_gen;
+            g_zc_sock_pool[i].refcnt  = 0u;
+            g_zc_sock_pool[i].fd      = fd;
+            slot_idx = (int)i;
+            gen = next_gen;
+            break;
+        }
+    }
+    zc_spinlock_unlock(&g_zc_sock_lock);
+    if (slot_idx < 0) {
+        zc_os_close_sock(fd);
+        return -24; /* -EMFILE: static socket table full */
+    }
+    return zc_sock_make_handle(gen, (unsigned)slot_idx);
+}
+
+static int zc_sock_acquire_fd(int64_t handle, uint8_t req_kind, zc_os_sock_t *out_fd) {
+    zc_spinlock_lock(&g_zc_sock_lock);
+    int idx = zc_sock_decode_locked(handle, req_kind);
+    if (idx >= 0) {
+        g_zc_sock_pool[(unsigned)idx].refcnt++;
+        *out_fd = g_zc_sock_pool[(unsigned)idx].fd;
+    } else {
+        *out_fd = ZC_OS_INVALID_SOCK;
+    }
+    zc_spinlock_unlock(&g_zc_sock_lock);
+    return idx;
+}
+
+#ifndef _WIN32
+static bool zc_sock_is_closing_idx(int idx) {
+    zc_spinlock_lock(&g_zc_sock_lock);
+    bool c = (g_zc_sock_pool[(unsigned)idx].closing != 0u);
+    zc_spinlock_unlock(&g_zc_sock_lock);
+    return c;
+}
+#endif
+
+static void zc_sock_release_fd(int idx) {
+    if (idx < 0 || (unsigned)idx >= ZC_STD_MAX_NET_SOCKETS) {
+        return;
+    }
+    zc_os_sock_t close_fd = ZC_OS_INVALID_SOCK;
+    zc_spinlock_lock(&g_zc_sock_lock);
+    ZcStdNetSockSlot *slot = &g_zc_sock_pool[(unsigned)idx];
+    if (slot->refcnt > 0u) {
+        slot->refcnt--;
+    }
+    if (slot->closing && slot->refcnt == 0u) {
+        close_fd = slot->fd;
+        slot->fd = ZC_OS_INVALID_SOCK;
+        slot->kind = ZC_SOCK_KIND_NONE;
+        slot->closing = 0u;
+        slot->in_use = 0u;
+    }
+    zc_spinlock_unlock(&g_zc_sock_lock);
+    if (close_fd != ZC_OS_INVALID_SOCK) {
+        zc_os_close_sock(close_fd);
+    }
+}
+
+int64_t zc_std_udp_bind_ipv4(uint32_t ipv4_host_order, uint16_t port, uint16_t *out_port) {
+    if (out_port != NULL) {
+        *out_port = 0u;
+    }
+#ifdef _WIN32
+    zc_udp_lock();
+    int wsa_rc = zc_wsa_ensure_init();
+    zc_udp_unlock();
+    if (wsa_rc != 0) {
+        return (int64_t)wsa_rc;
+    }
+#endif
+    zc_os_sock_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == ZC_OS_INVALID_SOCK) {
+        return (int64_t)zc_last_net_err();
+    }
+    zc_net_prep_sock_opts(fd, false);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(ipv4_host_order);
+
+    if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        int32_t err = zc_last_net_err();
+        zc_os_close_sock(fd);
+        return (int64_t)err;
+    }
+
+    struct sockaddr_in bound;
+    memset(&bound, 0, sizeof(bound));
+    socklen_t blen = (socklen_t)sizeof(bound);
+    if (getsockname(fd, (struct sockaddr *)&bound, &blen) != 0) {
+        int32_t err = zc_last_net_err();
+        zc_os_close_sock(fd);
+        return (int64_t)err;
+    }
+
+    int64_t handle = zc_sock_alloc_slot(fd, ZC_SOCK_KIND_UDP_IPV4);
+    if (handle < 0) {
+        return handle;
+    }
+    if (out_port != NULL) {
+        *out_port = ntohs(bound.sin_port);
+    }
+    return handle;
+}
+
+int64_t zc_std_udp_send_to_ipv4(int64_t sock, uint32_t ipv4_host_order, uint16_t port,
+                                const uint8_t *buf, int64_t len) {
+    if (port == 0u || len < 0 || len > 65507 || (len > 0 && buf == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    zc_os_sock_t fd = ZC_OS_INVALID_SOCK;
+    int idx = zc_sock_acquire_fd(sock, ZC_SOCK_KIND_UDP_IPV4, &fd);
+    if (idx < 0 || fd == ZC_OS_INVALID_SOCK) {
+        return -9; /* -EBADF */
+    }
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = htonl(ipv4_host_order);
+
+    uint8_t dummy = 0u;
+    const void *send_ptr = (len > 0) ? (const void *)buf : (const void *)&dummy;
+    int64_t result = 0;
+#ifdef _WIN32
+    int sent = sendto(fd, (const char *)send_ptr, (int)len, 0,
+                      (const struct sockaddr *)&dst, (int)sizeof(dst));
+    result = (sent == SOCKET_ERROR) ? (int64_t)zc_last_net_err() : (int64_t)sent;
+#else
+    for (;;) {
+        ssize_t sent = sendto(fd, send_ptr, (size_t)len, ZC_NET_SEND_FLAGS,
+                              (const struct sockaddr *)&dst, (socklen_t)sizeof(dst));
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            result = (int64_t)zc_last_net_err();
+            break;
+        }
+        result = (int64_t)sent;
+        break;
+    }
+#endif
+    zc_sock_release_fd(idx);
+    return result;
+}
+
+int64_t zc_std_udp_recv_from_ipv4(int64_t sock, uint8_t *buf, int64_t cap,
+                                  uint32_t *out_ipv4, uint16_t *out_port) {
+    if (out_ipv4 != NULL) {
+        *out_ipv4 = 0u;
+    }
+    if (out_port != NULL) {
+        *out_port = 0u;
+    }
+    if (cap <= 0 || buf == NULL) {
+        return -22; /* -EINVAL */
+    }
+    int64_t eff_cap = (cap > 65535) ? 65535 : cap;
+    zc_os_sock_t fd = ZC_OS_INVALID_SOCK;
+    int idx = zc_sock_acquire_fd(sock, ZC_SOCK_KIND_UDP_IPV4, &fd);
+    if (idx < 0 || fd == ZC_OS_INVALID_SOCK) {
+        return -9; /* -EBADF */
+    }
+
+    struct sockaddr_in src;
+    memset(&src, 0, sizeof(src));
+    socklen_t slen = (socklen_t)sizeof(src);
+    int64_t result = 0;
+#ifdef _WIN32
+    int got = recvfrom(fd, (char *)buf, (int)eff_cap, 0,
+                       (struct sockaddr *)&src, &slen);
+    if (got == SOCKET_ERROR) {
+        result = (int64_t)zc_last_net_err();
+    } else {
+        result = (int64_t)got;
+        if (out_ipv4 != NULL) {
+            *out_ipv4 = ntohl(src.sin_addr.s_addr);
+        }
+        if (out_port != NULL) {
+            *out_port = ntohs(src.sin_port);
+        }
+    }
+#else
+    for (;;) {
+        slen = (socklen_t)sizeof(src);
+        ssize_t got = recvfrom(fd, (void *)buf, (size_t)eff_cap, 0,
+                               (struct sockaddr *)&src, &slen);
+        if (got < 0) {
+            if (errno == EINTR) {
+                if (zc_sock_is_closing_idx(idx)) {
+                    result = -9;
+                    break;
+                }
+                continue;
+            }
+            result = (int64_t)zc_last_net_err();
+            break;
+        }
+        result = (int64_t)got;
+        if (out_ipv4 != NULL) {
+            *out_ipv4 = ntohl(src.sin_addr.s_addr);
+        }
+        if (out_port != NULL) {
+            *out_port = ntohs(src.sin_port);
+        }
+        break;
+    }
+#endif
+    zc_sock_release_fd(idx);
+    return result;
+}
+
+int64_t zc_std_tcp_listen_ipv4(uint32_t ipv4_host_order, uint16_t port, uint16_t *out_port) {
+    if (out_port != NULL) {
+        *out_port = 0u;
+    }
+#ifdef _WIN32
+    zc_udp_lock();
+    int wsa_rc = zc_wsa_ensure_init();
+    zc_udp_unlock();
+    if (wsa_rc != 0) {
+        return (int64_t)wsa_rc;
+    }
+#endif
+    zc_os_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == ZC_OS_INVALID_SOCK) {
+        return (int64_t)zc_last_net_err();
+    }
+    zc_net_prep_sock_opts(fd, true);
+
+    int reuse = 1;
+#ifdef _WIN32
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, (int)sizeof(reuse));
+#else
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, (socklen_t)sizeof(reuse));
+#endif
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(ipv4_host_order);
+
+    if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        int32_t err = zc_last_net_err();
+        zc_os_close_sock(fd);
+        return (int64_t)err;
+    }
+    if (listen(fd, 128) != 0) {
+        int32_t err = zc_last_net_err();
+        zc_os_close_sock(fd);
+        return (int64_t)err;
+    }
+
+    struct sockaddr_in bound;
+    memset(&bound, 0, sizeof(bound));
+    socklen_t blen = (socklen_t)sizeof(bound);
+    if (getsockname(fd, (struct sockaddr *)&bound, &blen) != 0) {
+        int32_t err = zc_last_net_err();
+        zc_os_close_sock(fd);
+        return (int64_t)err;
+    }
+
+    int64_t handle = zc_sock_alloc_slot(fd, ZC_SOCK_KIND_TCP_LISTENER);
+    if (handle < 0) {
+        return handle;
+    }
+    if (out_port != NULL) {
+        *out_port = ntohs(bound.sin_port);
+    }
+    return handle;
+}
+
+int64_t zc_std_tcp_accept(int64_t listener_handle, int32_t timeout_ms) {
+    zc_os_sock_t fd = ZC_OS_INVALID_SOCK;
+    int idx = zc_sock_acquire_fd(listener_handle, ZC_SOCK_KIND_TCP_LISTENER, &fd);
+    if (idx < 0 || fd == ZC_OS_INVALID_SOCK) {
+        return -9; /* -EBADF */
+    }
+
+    int64_t result = -11;
+    if (timeout_ms >= 0) {
+#ifdef _WIN32
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = (long)(timeout_ms / 1000);
+        tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+        int prc = select(0, &rfds, NULL, NULL, &tv);
+        if (prc == SOCKET_ERROR) {
+            result = (int64_t)zc_last_net_err();
+            zc_sock_release_fd(idx);
+            return result;
+        }
+        if (prc == 0) {
+            zc_sock_release_fd(idx);
+            return -11; /* -EAGAIN: timeout */
+        }
+#else
+        uint64_t deadline_ns = 0u;
+        if (timeout_ms > 0) {
+            uint64_t now_ns = zc_std_now_ns_inline();
+            uint64_t add_ns = (uint64_t)timeout_ms * UINT64_C(1000000);
+            deadline_ns = (now_ns <= UINT64_MAX - add_ns) ? (now_ns + add_ns) : UINT64_MAX;
+        }
+        for (;;) {
+            if (zc_sock_is_closing_idx(idx)) {
+                zc_sock_release_fd(idx);
+                return -9; /* -EBADF */
+            }
+            int poll_ms = 0;
+            if (timeout_ms > 0) {
+                uint64_t now_ns = zc_std_now_ns_inline();
+                if (now_ns >= deadline_ns) {
+                    zc_sock_release_fd(idx);
+                    return -11; /* -EAGAIN: timeout */
+                }
+                uint64_t rem_ns = deadline_ns - now_ns;
+                uint64_t rem_ms = (rem_ns + UINT64_C(999999)) / UINT64_C(1000000);
+                poll_ms = (rem_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_ms;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, (nfds_t)1u, poll_ms);
+            if (prc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                result = (int64_t)zc_last_net_err();
+                zc_sock_release_fd(idx);
+                return result;
+            }
+            if (prc == 0) {
+                zc_sock_release_fd(idx);
+                return -11; /* -EAGAIN: timeout */
+            }
+            if ((pfd.revents & POLLNVAL) != 0) {
+                zc_sock_release_fd(idx);
+                return -9; /* -EBADF */
+            }
+            break;
+        }
+#endif
+    }
+
+    zc_os_sock_t cfd = ZC_OS_INVALID_SOCK;
+#ifdef _WIN32
+    cfd = accept(fd, NULL, NULL);
+    if (cfd == ZC_OS_INVALID_SOCK) {
+        result = (int64_t)zc_last_net_err();
+        zc_sock_release_fd(idx);
+        return result;
+    }
+#else
+    for (;;) {
+        if (zc_sock_is_closing_idx(idx)) {
+            zc_sock_release_fd(idx);
+            return -9; /* -EBADF */
+        }
+        cfd = accept(fd, NULL, NULL);
+        if (cfd < 0) {
+            int e = errno;
+            if (e == EINTR || e == ECONNABORTED) {
+                continue;
+            }
+            if (e == EAGAIN || e == EWOULDBLOCK) {
+                zc_sock_release_fd(idx);
+                return -11;
+            }
+            result = (e > 0) ? (int64_t)(-e) : (int64_t)(-1);
+            zc_sock_release_fd(idx);
+            return result;
+        }
+        break;
+    }
+#endif
+    zc_net_prep_sock_opts(cfd, true);
+    result = zc_sock_alloc_slot(cfd, ZC_SOCK_KIND_TCP_STREAM);
+    zc_sock_release_fd(idx);
+    return result;
+}
+
+int64_t zc_std_tcp_connect_ipv4(uint32_t ipv4_host_order, uint16_t port) {
+    if (port == 0u) {
+        return -22; /* -EINVAL */
+    }
+#ifdef _WIN32
+    zc_udp_lock();
+    int wsa_rc = zc_wsa_ensure_init();
+    zc_udp_unlock();
+    if (wsa_rc != 0) {
+        return (int64_t)wsa_rc;
+    }
+#endif
+    zc_os_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == ZC_OS_INVALID_SOCK) {
+        return (int64_t)zc_last_net_err();
+    }
+    zc_net_prep_sock_opts(fd, true);
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = htonl(ipv4_host_order);
+
+    if (connect(fd, (const struct sockaddr *)&dst, (socklen_t)sizeof(dst)) != 0) {
+#ifdef _WIN32
+        int32_t err = zc_last_net_err();
+        zc_os_close_sock(fd);
+        return (int64_t)err;
+#else
+        int e = errno;
+        if (e != EINTR) {
+            zc_os_close_sock(fd);
+            return (e > 0) ? (int64_t)(-e) : (int64_t)(-1);
+        }
+        /* POSIX EINTR on connect(): connection continues asynchronously; wait POLLOUT + SO_ERROR. */
+        for (;;) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int prc = poll(&pfd, (nfds_t)1u, -1);
+            if (prc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                int32_t pe = zc_last_net_err();
+                zc_os_close_sock(fd);
+                return (int64_t)pe;
+            }
+            break;
+        }
+        int so_err = 0;
+        socklen_t slen = (socklen_t)sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
+            int32_t ge = zc_last_net_err();
+            zc_os_close_sock(fd);
+            return (int64_t)ge;
+        }
+        if (so_err != 0) {
+            zc_os_close_sock(fd);
+            return (so_err > 0) ? (int64_t)(-so_err) : (int64_t)(-1);
+        }
+#endif
+    }
+
+    return zc_sock_alloc_slot(fd, ZC_SOCK_KIND_TCP_STREAM);
+}
+
+int64_t zc_std_tcp_read(int64_t stream_handle, uint8_t *buf, int64_t cap) {
+    if (cap < 0 || (cap > 0 && buf == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    zc_os_sock_t fd = ZC_OS_INVALID_SOCK;
+    int idx = zc_sock_acquire_fd(stream_handle, ZC_SOCK_KIND_TCP_STREAM, &fd);
+    if (idx < 0 || fd == ZC_OS_INVALID_SOCK) {
+        return -9; /* -EBADF */
+    }
+    if (cap == 0) {
+        zc_sock_release_fd(idx);
+        return 0;
+    }
+    size_t chunk = ((uint64_t)cap > (uint64_t)ZC_STD_IO_MAX_CHUNK)
+                       ? ZC_STD_IO_MAX_CHUNK
+                       : (size_t)cap;
+    int64_t result = 0;
+#ifdef _WIN32
+    int got = recv(fd, (char *)buf, (int)chunk, 0);
+    result = (got == SOCKET_ERROR) ? (int64_t)zc_last_net_err() : (int64_t)got;
+#else
+    for (;;) {
+        ssize_t got = recv(fd, (void *)buf, chunk, 0);
+        if (got < 0) {
+            if (errno == EINTR) {
+                if (zc_sock_is_closing_idx(idx)) {
+                    result = -9;
+                    break;
+                }
+                continue;
+            }
+            result = (int64_t)zc_last_net_err();
+            break;
+        }
+        result = (int64_t)got;
+        break;
+    }
+#endif
+    zc_sock_release_fd(idx);
+    return result;
+}
+
+int64_t zc_std_tcp_write(int64_t stream_handle, const uint8_t *buf, int64_t len) {
+    if (len < 0 || (len > 0 && buf == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    zc_os_sock_t fd = ZC_OS_INVALID_SOCK;
+    int idx = zc_sock_acquire_fd(stream_handle, ZC_SOCK_KIND_TCP_STREAM, &fd);
+    if (idx < 0 || fd == ZC_OS_INVALID_SOCK) {
+        return -9; /* -EBADF */
+    }
+    if (len == 0) {
+        zc_sock_release_fd(idx);
+        return 0;
+    }
+
+    int64_t sent_total = 0;
+    int64_t result = len;
+    while (sent_total < len) {
+        uint64_t rem = (uint64_t)(len - sent_total);
+        size_t chunk = (rem > (uint64_t)ZC_STD_IO_MAX_CHUNK) ? ZC_STD_IO_MAX_CHUNK : (size_t)rem;
+#ifdef _WIN32
+        int w = send(fd, (const char *)(buf + sent_total), (int)chunk, 0);
+        if (w == SOCKET_ERROR) {
+            result = (int64_t)zc_last_net_err();
+            break;
+        }
+        if (w == 0) {
+            result = -32; /* -EPIPE */
+            break;
+        }
+        sent_total += (int64_t)w;
+#else
+        ssize_t w = send(fd, (const void *)(buf + sent_total), chunk, ZC_NET_SEND_FLAGS);
+        if (w < 0) {
+            if (errno == EINTR) {
+                if (zc_sock_is_closing_idx(idx)) {
+                    result = -9;
+                    break;
+                }
+                continue;
+            }
+            result = (int64_t)zc_last_net_err();
+            break;
+        }
+        if (w == 0) {
+            result = -32; /* -EPIPE */
+            break;
+        }
+        sent_total += (int64_t)w;
+#endif
+    }
+    zc_sock_release_fd(idx);
+    return result;
+}
+
+int32_t zc_std_tcp_close(int64_t handle) {
+    zc_os_sock_t close_fd = ZC_OS_INVALID_SOCK;
+    zc_os_sock_t shutdown_fd = ZC_OS_INVALID_SOCK;
+    int shutdown_idx = -1;
+    int valid = 0;
+
+    zc_spinlock_lock(&g_zc_sock_lock);
+    int idx = zc_sock_decode_locked(handle, ZC_SOCK_KIND_NONE);
+    if (idx >= 0) {
+        ZcStdNetSockSlot *slot = &g_zc_sock_pool[(unsigned)idx];
+        valid = 1;
+        slot->closing = 1u;
+        if (slot->refcnt == 0u) {
+            close_fd = slot->fd;
+            slot->fd = ZC_OS_INVALID_SOCK;
+            slot->kind = ZC_SOCK_KIND_NONE;
+            slot->closing = 0u;
+            slot->in_use = 0u;
+        } else {
+            slot->refcnt++;
+            shutdown_fd = slot->fd;
+            shutdown_idx = idx;
+        }
+    }
+    zc_spinlock_unlock(&g_zc_sock_lock);
+
+    if (!valid) {
+        return -9; /* -EBADF */
+    }
+    if (shutdown_fd != ZC_OS_INVALID_SOCK) {
+#ifdef _WIN32
+        (void)shutdown(shutdown_fd, SD_BOTH);
+#else
+        (void)shutdown(shutdown_fd, SHUT_RDWR);
+#endif
+        zc_sock_release_fd(shutdown_idx);
+    }
+    if (close_fd != ZC_OS_INVALID_SOCK) {
+        zc_os_close_sock(close_fd);
+    }
+    return 0;
+}
+
+#endif /* ZC_SHIM_WANT_NET */
+
 /* =========================================================================
  * std/arena.zc — Single-Boot OS-Reserved Static Arena (Fixed Slot Pool)
  * ========================================================================= */
+#if ZC_SHIM_WANT_ARENA
 
 #ifndef ZC_STD_MAX_BOOT_ARENAS
 #define ZC_STD_MAX_BOOT_ARENAS 64u
@@ -1292,9 +3061,12 @@ void zc_std_arena_release(void *h) {
     }
 }
 
+#endif /* ZC_SHIM_WANT_ARENA */
+
 /* =========================================================================
  * std/io_uring.zc — Zero-Malloc io_uring Batched UDP Shim (Fixed Slot Pool)
  * ========================================================================= */
+#if ZC_SHIM_WANT_URING
 
 #ifndef ZC_STD_MAX_URINGS
 #define ZC_STD_MAX_URINGS 64u
@@ -1816,9 +3588,12 @@ int32_t zc_std_uring_close(void *uh) {
     return rc;
 }
 
+#endif /* ZC_SHIM_WANT_URING */
+
 /* =========================================================================
  * std/dataplane.zc — Zero-Syscall Shared-Memory UMEM 4-Ring Pool (0 malloc)
  * ========================================================================= */
+#if ZC_SHIM_WANT_DATAPLANE
 
 #ifndef ZC_STD_MAX_UMEMS
 #define ZC_STD_MAX_UMEMS 64u
@@ -2061,13 +3836,53 @@ int32_t zc_std_pin_core(uint32_t core_id) {
     return (int32_t)zc_dp_pin_current_thread(core_id);
 }
 
+#else /* !ZC_SHIM_HAVE_DATAPLANE_HEADER (e.g. MSVC without C11 atomics) */
+
+void *zc_std_umem_open(uint32_t frame_count, uint32_t frame_size, bool coprime_stride, int32_t *out_err) {
+    (void)frame_count; (void)frame_size; (void)coprime_stride;
+    if (out_err != NULL) { *out_err = -38; /* -ENOSYS */ }
+    return NULL;
+}
+bool zc_std_umem_is_valid(void *h) { (void)h; return false; }
+uint32_t zc_std_umem_frame_stride(void *h) { (void)h; return 0u; }
+uint32_t zc_std_umem_in_flight(void *h) { (void)h; return 0u; }
+uint64_t zc_std_umem_hot_syscalls(void *h) { (void)h; return 0u; }
+int64_t zc_std_umem_send_batch(void *h, const uint8_t *flat_buf, int64_t flat_len,
+                               uint32_t pkt_len, uint32_t count) {
+    (void)h; (void)flat_buf; (void)flat_len; (void)pkt_len; (void)count;
+    return -38;
+}
+int64_t zc_std_umem_recv_batch(void *h, uint8_t *flat_buf, int64_t flat_len,
+                               uint32_t pkt_stride, uint32_t max_count) {
+    (void)h; (void)flat_buf; (void)flat_len; (void)pkt_stride; (void)max_count;
+    return -38;
+}
+int32_t zc_std_umem_close(void *h) { (void)h; return -38; }
+int32_t zc_std_af_xdp_probe_errno(void) { return -38; }
+int32_t zc_std_pin_core(uint32_t core_id) {
+#ifdef _WIN32
+    if (core_id >= (uint32_t)(sizeof(DWORD_PTR) * 8u)) { return -22; }
+    DWORD_PTR mask = ((DWORD_PTR)1u) << core_id;
+    return (SetThreadAffinityMask(GetCurrentThread(), mask) != 0) ? 0 : -1;
+#else
+    (void)core_id;
+    return -38;
+#endif
+}
+
+#endif /* ZC_SHIM_HAVE_DATAPLANE_HEADER */
+#endif /* ZC_SHIM_WANT_DATAPLANE */
+
 /* =========================================================================
  * std/mmap.zc — Persistent Zero-Syscall Memory-Mapped File Pool (0 malloc)
  * ========================================================================= */
+#if ZC_SHIM_WANT_MMAP
 
 #ifndef ZC_STD_MAX_MMAPS
 #define ZC_STD_MAX_MMAPS 64u
 #endif
+
+#if ZC_SHIM_HAVE_DATAPLANE_HEADER
 
 typedef struct {
     uint8_t       in_use;
@@ -2133,7 +3948,7 @@ void *zc_std_mmap_open_ro(const uint8_t *path, int64_t path_len, int32_t *out_er
         *out_err = 0;
     }
     char path_buf[1024];
-    int32_t prc = zc_std_copy_cpath(path, path_len, path_buf);
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
     if (prc != 0) {
         if (out_err != NULL) {
             *out_err = prc;
@@ -2193,7 +4008,7 @@ void *zc_std_mmap_open_rw(const uint8_t *path, int64_t path_len, uint64_t size_b
         return NULL;
     }
     char path_buf[1024];
-    int32_t prc = zc_std_copy_cpath(path, path_len, path_buf);
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
     if (prc != 0) {
         if (out_err != NULL) {
             *out_err = prc;
@@ -2334,39 +4149,8 @@ void zc_std_mmap_close(void *h) {
     }
 }
 
-#else /* __STDC_NO_ATOMICS__ fallback (e.g. MSVC without C11 atomics) */
+#else /* !ZC_SHIM_HAVE_DATAPLANE_HEADER */
 
-void *zc_std_umem_open(uint32_t frame_count, uint32_t frame_size, bool coprime_stride, int32_t *out_err) {
-    (void)frame_count; (void)frame_size; (void)coprime_stride;
-    if (out_err != NULL) { *out_err = -38; /* -ENOSYS */ }
-    return NULL;
-}
-bool zc_std_umem_is_valid(void *h) { (void)h; return false; }
-uint32_t zc_std_umem_frame_stride(void *h) { (void)h; return 0u; }
-uint32_t zc_std_umem_in_flight(void *h) { (void)h; return 0u; }
-uint64_t zc_std_umem_hot_syscalls(void *h) { (void)h; return 0u; }
-int64_t zc_std_umem_send_batch(void *h, const uint8_t *flat_buf, int64_t flat_len,
-                               uint32_t pkt_len, uint32_t count) {
-    (void)h; (void)flat_buf; (void)flat_len; (void)pkt_len; (void)count;
-    return -38;
-}
-int64_t zc_std_umem_recv_batch(void *h, uint8_t *flat_buf, int64_t flat_len,
-                               uint32_t pkt_stride, uint32_t max_count) {
-    (void)h; (void)flat_buf; (void)flat_len; (void)pkt_stride; (void)max_count;
-    return -38;
-}
-int32_t zc_std_umem_close(void *h) { (void)h; return -38; }
-int32_t zc_std_af_xdp_probe_errno(void) { return -38; }
-int32_t zc_std_pin_core(uint32_t core_id) {
-#ifdef _WIN32
-    if (core_id >= (uint32_t)(sizeof(DWORD_PTR) * 8u)) { return -22; }
-    DWORD_PTR mask = ((DWORD_PTR)1u) << core_id;
-    return (SetThreadAffinityMask(GetCurrentThread(), mask) != 0) ? 0 : -1;
-#else
-    (void)core_id;
-    return -38;
-#endif
-}
 void *zc_std_mmap_open_ro(const uint8_t *path, int64_t path_len, int32_t *out_err) {
     (void)path; (void)path_len;
     if (out_err != NULL) { *out_err = -38; }
@@ -2391,11 +4175,13 @@ int32_t zc_std_mmap_sync(void *h) { (void)h; return -38; }
 void zc_std_mmap_close(void *h) { (void)h; }
 
 #endif /* ZC_SHIM_HAVE_DATAPLANE_HEADER */
+#endif /* ZC_SHIM_WANT_MMAP */
 
 /* =========================================================================
  * std/vmem.zc — MMU 64-bit Virtual-Reservation Memory & Pointerless Pools
  *               (Portable POSIX + Win32, ZERO dynamic heap allocation)
  * ========================================================================= */
+#if ZC_SHIM_WANT_VMEM
 
 #ifndef ZC_STD_MAX_VMEM_SLOTS
 #define ZC_STD_MAX_VMEM_SLOTS 64u
@@ -2762,20 +4548,17 @@ void zc_std_tape_close(void *h) {
 }
 
 /* -------------------------------------------------------------------------
- * 3. SwissMap (`ZcSwissMap`)
+ * 3. SwissMap (`ZcSwissMap`) — Per-Slot 1-Word RWLock + Inline Fast-Path
  * ------------------------------------------------------------------------- */
 
-typedef struct {
-    uint8_t    in_use;
-    ZcSwissMap map;
-} ZcStdSmapSlot;
-
-static ZcStdSmapSlot g_zc_smap_pool[ZC_STD_MAX_VMEM_SLOTS];
+/* `ZcStdSmapSlot` typedef and `extern g_zc_smap_pool` live in zclang_std_shim_inline.h. */
+ZcStdSmapSlot g_zc_smap_pool[ZC_STD_MAX_VMEM_SLOTS];
 static zc_spinlock_t g_zc_smap_lock = ZC_SPINLOCK_INIT;
 
 static int zc_smap_slot_index_locked(const void *handle) {
     int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_smap_pool, sizeof(g_zc_smap_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
-    if (idx >= 0 && g_zc_smap_pool[(unsigned)idx].in_use) {
+    if (idx >= 0 && g_zc_smap_pool[(unsigned)idx].in_use &&
+        zc_slot_state_is_ready(&g_zc_smap_pool[(unsigned)idx].state)) {
         return idx;
     }
     return -1;
@@ -2808,6 +4591,7 @@ void *zc_std_smap_open(uint64_t initial_cap, int32_t *out_err) {
         if (!g_zc_smap_pool[i].in_use) {
             g_zc_smap_pool[i].in_use = 1u;
             g_zc_smap_pool[i].map = tmp;
+            zc_slot_state_init(&g_zc_smap_pool[i].state, ZC_SLOT_READY_BIT);
             slot = (int)i;
             break;
         }
@@ -2825,67 +4609,23 @@ void *zc_std_smap_open(uint64_t initial_cap, int32_t *out_err) {
 }
 
 bool zc_std_smap_is_valid(void *h) {
-    zc_spinlock_lock(&g_zc_smap_lock);
-    int idx = zc_smap_slot_index_locked(h);
-    bool ok = (idx >= 0) &&
-              (g_zc_smap_pool[(unsigned)idx].map.ctrl.base != NULL) &&
-              (g_zc_smap_pool[(unsigned)idx].map.slots.base != NULL);
-    zc_spinlock_unlock(&g_zc_smap_lock);
-    return ok;
+    return zc_std_smap_is_valid_inline(h);
 }
 
 int32_t zc_std_smap_put(void *h, uint64_t key, uint64_t val) {
-    zc_spinlock_lock(&g_zc_smap_lock);
-    int idx = zc_smap_slot_index_locked(h);
-    int32_t rc = -9; /* -EBADF */
-    if (idx >= 0) {
-        ZcVmemStatus st = zc_smap_put(&g_zc_smap_pool[(unsigned)idx].map, key, val);
-        rc = zc_vmem_status_to_errno(st);
-    }
-    zc_spinlock_unlock(&g_zc_smap_lock);
-    return rc;
+    return zc_std_smap_put_inline(h, key, val);
 }
 
 uint64_t zc_std_smap_get(void *h, uint64_t key, bool *out_found) {
-    if (out_found != NULL) {
-        *out_found = false;
-    }
-    uint64_t val = 0u;
-    bool found = false;
-
-    zc_spinlock_lock(&g_zc_smap_lock);
-    int idx = zc_smap_slot_index_locked(h);
-    if (idx >= 0) {
-        ZcVmemStatus st = zc_smap_get(&g_zc_smap_pool[(unsigned)idx].map, key, &val);
-        if (st == ZC_VMEM_OK) {
-            found = true;
-        }
-    }
-    zc_spinlock_unlock(&g_zc_smap_lock);
-
-    if (out_found != NULL) {
-        *out_found = found;
-    }
-    return found ? val : 0u;
+    return zc_std_smap_get_inline(h, key, out_found);
 }
 
 bool zc_std_smap_del(void *h, uint64_t key) {
-    zc_spinlock_lock(&g_zc_smap_lock);
-    int idx = zc_smap_slot_index_locked(h);
-    bool removed = false;
-    if (idx >= 0) {
-        removed = (zc_smap_del(&g_zc_smap_pool[(unsigned)idx].map, key) == ZC_VMEM_OK);
-    }
-    zc_spinlock_unlock(&g_zc_smap_lock);
-    return removed;
+    return zc_std_smap_del_inline(h, key);
 }
 
 uint64_t zc_std_smap_len(void *h) {
-    zc_spinlock_lock(&g_zc_smap_lock);
-    int idx = zc_smap_slot_index_locked(h);
-    uint64_t len = (idx >= 0) ? (uint64_t)zc_smap_len(&g_zc_smap_pool[(unsigned)idx].map) : 0u;
-    zc_spinlock_unlock(&g_zc_smap_lock);
-    return len;
+    return zc_std_smap_len_inline(h);
 }
 
 void zc_std_smap_close(void *h) {
@@ -2896,8 +4636,11 @@ void zc_std_smap_close(void *h) {
     zc_spinlock_lock(&g_zc_smap_lock);
     int idx = zc_smap_slot_index_locked(h);
     if (idx >= 0) {
-        tmp = g_zc_smap_pool[(unsigned)idx].map;
-        memset(&g_zc_smap_pool[(unsigned)idx], 0, sizeof(ZcStdSmapSlot));
+        ZcStdSmapSlot *slot = &g_zc_smap_pool[(unsigned)idx];
+        zc_slot_state_close_drain(&slot->state);
+        tmp = slot->map;
+        memset(&slot->map, 0, sizeof(slot->map));
+        slot->in_use = 0u;
         had_slot = true;
     }
     zc_spinlock_unlock(&g_zc_smap_lock);
@@ -3196,11 +4939,14 @@ void zc_std_csr_close(void *h) {
     }
 }
 
+#endif /* ZC_SHIM_WANT_VMEM */
+
 /* =========================================================================
  * std/nvme.zc — ZC 4.5 Amdahl NVMe/SSD Ring, `disk soa` & `u4` Streaming
  *               (Portable Linux io_uring/O_DIRECT + POSIX pread + Win32 ReadFile,
  *                ZERO dynamic heap allocation, fixed static .bss slot pool)
  * ========================================================================= */
+#if ZC_SHIM_WANT_NVME
 
 #ifndef ZC_STD_MAX_NVME_RINGS
 #define ZC_STD_MAX_NVME_RINGS 32u
@@ -3369,7 +5115,7 @@ int32_t zc_std_nvme_write_disk_soa(const uint8_t *path, int64_t path_len, uint32
                                    uint32_t num_rows, const uint64_t *flat_cols,
                                    int64_t flat_cols_len) {
     char path_buf[1024];
-    int32_t prc = zc_std_copy_cpath(path, path_len, path_buf);
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
     if (prc != 0) {
         return prc;
     }
@@ -3409,7 +5155,7 @@ uint64_t zc_std_nvme_read_disk_soa_sum(void *ring_h, const uint8_t *path, int64_
     }
 
     char path_buf[1024];
-    int32_t prc = zc_std_copy_cpath(path, path_len, path_buf);
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
     if (prc != 0) {
         if (out_err != NULL) {
             *out_err = prc;
@@ -3587,7 +5333,7 @@ uint64_t zc_std_nvme_read_disk_soa_sum(void *ring_h, const uint8_t *path, int64_
 int32_t zc_std_nvme_write_u4_file(const uint8_t *path, int64_t path_len, const uint8_t *nibbles,
                                   int64_t num_weights) {
     char path_buf[1024];
-    int32_t prc = zc_std_copy_cpath(path, path_len, path_buf);
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
     if (prc != 0) {
         return prc;
     }
@@ -3641,7 +5387,7 @@ uint64_t zc_std_nvme_stream_dot_u4(void *ring_h, const uint8_t *path, int64_t pa
     }
 
     char path_buf[1024];
-    int32_t prc = zc_std_copy_cpath(path, path_len, path_buf);
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
     if (prc != 0) {
         if (out_err != NULL) {
             *out_err = prc;
@@ -3696,11 +5442,14 @@ uint64_t zc_std_nvme_stream_dot_u4(void *ring_h, const uint8_t *path, int64_t pa
     return (rc == 0) ? dot : 0u;
 }
 
+#endif /* ZC_SHIM_WANT_NVME */
+
 /* =========================================================================
  * std/uma.zc — ZC 4.5 SoC DMA/UMA & Lock-Free Simultaneous Sharing Engine
  *              (UmaBuffer, TripleBuf, SeqLock — ZERO dynamic allocation,
  *               fixed static .bss slot pools, portable Linux/POSIX/Win32)
  * ========================================================================= */
+#if ZC_SHIM_WANT_UMA
 
 #ifndef ZC_STD_MAX_UMA_SLOTS
 #define ZC_STD_MAX_UMA_SLOTS 32u
@@ -4242,3 +5991,9 @@ void zc_std_seqlock_close(void *h) {
     slot->in_use          = 0u;
     zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
 }
+
+#endif /* ZC_SHIM_WANT_UMA */
+
+/* ISO C11 §6.9 requires every translation unit to contain at least one external declaration
+ * (keeps `-DZC_STD_SELECTIVE` alone or header-only `ZC_STD_NEED_*` flags `-Wpedantic -Werror` clean). */
+typedef int zc_std_shim_iso_c_nonempty_tu_t;

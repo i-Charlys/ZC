@@ -14,6 +14,11 @@
  *   - `zc_std_vvec_len_inline(h)` (alias: `zc_std_vvec_len_u64_inline`)
  *   - `zc_std_vvec_get_u64_inline(h, idx, out_err)`
  *   - `zc_std_vvec_push_u64_inline(h, v)`
+ *   - `zc_std_smap_is_valid_inline(h)`
+ *   - `zc_std_smap_len_inline(h)`
+ *   - `zc_std_smap_get_inline(h, key, out_found)`
+ *   - `zc_std_smap_put_inline(h, key, val)`
+ *   - `zc_std_smap_del_inline(h, key)`
  *
  * Opt-in transparent macro redirection:
  *   Define `#define ZC_SHIM_HEADER_INLINE 1` before including this header
@@ -49,8 +54,41 @@
 #  endif
 #endif
 
-#include "zc_vmem.h"
-#include "zc_dma_uma.h"
+#if defined(ZC_SHIM_IMPL_TU)
+#  define ZC_INLINE_WANT_CORE  ZC_SHIM_WANT_CORE_PRIMS
+#  define ZC_INLINE_WANT_TIME  (ZC_SHIM_WANT_TIME || ZC_SHIM_WANT_NET)
+#  define ZC_INLINE_WANT_VMEM  ZC_SHIM_WANT_VMEM
+#  define ZC_INLINE_WANT_UMA   ZC_SHIM_WANT_UMA
+#elif !defined(ZC_STD_SELECTIVE)
+#  define ZC_INLINE_WANT_CORE  1
+#  define ZC_INLINE_WANT_TIME  1
+#  define ZC_INLINE_WANT_VMEM  1
+#  define ZC_INLINE_WANT_UMA   1
+#else
+#  if defined(ZC_STD_NEED_VMEM)
+#    define ZC_INLINE_WANT_VMEM 1
+#  else
+#    define ZC_INLINE_WANT_VMEM 0
+#  endif
+#  if defined(ZC_STD_NEED_UMA)
+#    define ZC_INLINE_WANT_UMA 1
+#  else
+#    define ZC_INLINE_WANT_UMA 0
+#  endif
+#  if defined(ZC_STD_NEED_TIME) || defined(ZC_STD_NEED_NET) || defined(ZC_STD_NEED_URING)
+#    define ZC_INLINE_WANT_TIME 1
+#  else
+#    define ZC_INLINE_WANT_TIME 0
+#  endif
+#  define ZC_INLINE_WANT_CORE (ZC_INLINE_WANT_VMEM || ZC_INLINE_WANT_UMA)
+#endif
+
+#if ZC_INLINE_WANT_VMEM
+#  include "zc_vmem.h"
+#endif
+#if ZC_INLINE_WANT_UMA
+#  include "zc_dma_uma.h"
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -58,12 +96,16 @@
 #include <string.h>
 
 #ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
+#  if ZC_INLINE_WANT_CORE || ZC_INLINE_WANT_TIME
+#    ifndef WIN32_LEAN_AND_MEAN
+#      define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
 #  endif
-#  include <windows.h>
 #else
-#  include <time.h>
+#  if ZC_INLINE_WANT_TIME
+#    include <time.h>
+#  endif
 #endif
 
 #ifdef __cplusplus
@@ -74,6 +116,7 @@ extern "C" {
  * 1. Core Slot-State, Spinlock & O(1) Handle-Index Primitives
  * ========================================================================= */
 
+#if ZC_INLINE_WANT_CORE
 #ifndef ZC_SHIM_CORE_PRIMITIVES_DEFINED
 #define ZC_SHIM_CORE_PRIMITIVES_DEFINED 1
 
@@ -229,7 +272,7 @@ static inline void zc_slot_state_close_drain(zc_slot_state_t *st) {
         zc_shim_cpu_relax();
     }
 }
-#elif defined(__STDC_NO_ATOMICS__)
+#elif defined(__STDC_NO_ATOMICS__) || defined(ZC_DMA_FORCE_NO_ATOMICS)
 typedef volatile uint32_t zc_spinlock_t;
 #define ZC_SPINLOCK_INIT 0u
 
@@ -388,17 +431,15 @@ static inline void zc_slot_state_close_drain(zc_slot_state_t *st) {
 #endif
 
 #endif /* ZC_SHIM_CORE_PRIMITIVES_DEFINED */
+#endif /* ZC_INLINE_WANT_CORE */
 
 /* =========================================================================
  * 2. Shared Pool Slot Definitions & Extern Declarations (Defined in .c)
  * ========================================================================= */
 
+#if ZC_INLINE_WANT_VMEM
 #ifndef ZC_STD_MAX_VMEM_SLOTS
 #define ZC_STD_MAX_VMEM_SLOTS 64u
-#endif
-
-#ifndef ZC_STD_MAX_UMA_SLOTS
-#define ZC_STD_MAX_UMA_SLOTS 32u
 #endif
 
 typedef struct ZcStdVvecSlot {
@@ -407,23 +448,14 @@ typedef struct ZcStdVvecSlot {
     ZcVmemVec       vec;
 } ZcStdVvecSlot;
 
-typedef struct ZcStdTbufSlot {
+typedef struct ZcStdSmapSlot {
     uint8_t         in_use;
     zc_slot_state_t state;
-    ZcUmaBuffer     uma;
-    ZcTripleBuf     tb;
-} ZcStdTbufSlot;
+    ZcSwissMap      map;
+} ZcStdSmapSlot;
 
-typedef struct ZcStdSeqLockSlot {
-    uint8_t         in_use;
-    zc_slot_state_t state;
-    zc_spinlock_t   write_lock;
-    ZcSeqLock       sl;
-} ZcStdSeqLockSlot;
-
-extern ZcStdVvecSlot    g_zc_vvec_pool[ZC_STD_MAX_VMEM_SLOTS];
-extern ZcStdTbufSlot    g_zc_tbuf_pool[ZC_STD_MAX_UMA_SLOTS];
-extern ZcStdSeqLockSlot g_zc_seqlock_pool[ZC_STD_MAX_UMA_SLOTS];
+extern ZcStdVvecSlot g_zc_vvec_pool[ZC_STD_MAX_VMEM_SLOTS];
+extern ZcStdSmapSlot g_zc_smap_pool[ZC_STD_MAX_VMEM_SLOTS];
 
 static inline int32_t zc_shim_vmem_status_to_errno(ZcVmemStatus st) {
     switch (st) {
@@ -440,23 +472,55 @@ static inline int32_t zc_shim_vmem_status_to_errno(ZcVmemStatus st) {
     }
     return -5; /* -EIO */
 }
+#endif /* ZC_INLINE_WANT_VMEM */
+
+#if ZC_INLINE_WANT_UMA
+#ifndef ZC_STD_MAX_UMA_SLOTS
+#define ZC_STD_MAX_UMA_SLOTS 32u
+#endif
+
+typedef struct ZcStdTbufSlot {
+    uint8_t         in_use;
+    zc_slot_state_t state;
+    ZcUmaBuffer     uma;
+    ZcTripleBuf     tb;
+} ZcStdTbufSlot;
+
+typedef struct ZcStdSeqLockSlot {
+    uint8_t         in_use;
+    zc_slot_state_t state;
+    zc_spinlock_t   write_lock;
+    ZcSeqLock       sl;
+} ZcStdSeqLockSlot;
+
+extern ZcStdTbufSlot    g_zc_tbuf_pool[ZC_STD_MAX_UMA_SLOTS];
+extern ZcStdSeqLockSlot g_zc_seqlock_pool[ZC_STD_MAX_UMA_SLOTS];
+#endif /* ZC_INLINE_WANT_UMA */
 
 /* =========================================================================
  * 3. Header-Only Hot-Path `static inline` Implementations
  * ========================================================================= */
 
-/** Monotonic nanosecond clock (inline hot path, cached Win32 QPF). */
+#if ZC_INLINE_WANT_TIME
+/** Monotonic nanosecond clock (inline hot path, cached Win32 QPF via native Interlocked*). */
 static inline uint64_t zc_std_now_ns_inline(void) {
 #ifdef _WIN32
-    static zc_dma_atomic_u64_t cached_hz;
-    uint64_t hz = zc_dma_atomic_load_u64_acq(&cached_hz);
-    if (hz == 0u) {
+    static volatile LONG zc_qpf_state = 0L; /* 0=uninit, 1=init, 2=ready */
+    static uint64_t zc_qpf_cached_hz = 0u;
+    LONG st = InterlockedCompareExchange(&zc_qpf_state, 0L, 0L);
+    uint64_t hz = 0u;
+    if (st == 2L) {
+        hz = zc_qpf_cached_hz;
+    } else {
         LARGE_INTEGER freq;
         if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
             return 0u;
         }
         hz = (uint64_t)freq.QuadPart;
-        zc_dma_atomic_store_u64_rel(&cached_hz, hz);
+        if (InterlockedCompareExchange(&zc_qpf_state, 1L, 0L) == 0L) {
+            zc_qpf_cached_hz = hz;
+            (void)InterlockedExchange(&zc_qpf_state, 2L);
+        }
     }
     LARGE_INTEGER cnt;
     if (!QueryPerformanceCounter(&cnt) || cnt.QuadPart < 0) {
@@ -474,7 +538,9 @@ static inline uint64_t zc_std_now_ns_inline(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 #endif
 }
+#endif /* ZC_INLINE_WANT_TIME */
 
+#if ZC_INLINE_WANT_UMA
 /** Inline O(1) lock-free SeqLock 4x u64 read (0 global spinlock, 0 cross-TU call). */
 static inline int32_t zc_std_seqlock_read_u64x4_inline(
     void     *h,
@@ -598,7 +664,9 @@ static inline int32_t zc_std_tbuf_publish_inline(void *h, const uint8_t *src, in
     zc_slot_state_release(&g_zc_tbuf_pool[(unsigned)idx].state);
     return 0;
 }
+#endif /* ZC_INLINE_WANT_UMA */
 
+#if ZC_INLINE_WANT_VMEM
 /** Inline O(1) VmemVec u64 length query (per-slot 1-word lock, 0 cross-TU call). */
 static inline uint64_t zc_std_vvec_len_inline(void *h) {
     int idx = zc_shim_ptr_to_slot_idx(
@@ -656,19 +724,101 @@ static inline int32_t zc_std_vvec_push_u64_inline(void *h, uint64_t v) {
     return zc_shim_vmem_status_to_errno(st);
 }
 
+/** Inline O(1) shared-reader SwissMap validity check (0 global lock, 0 cross-TU call). */
+static inline bool zc_std_smap_is_valid_inline(void *h) {
+    int idx = zc_shim_ptr_to_slot_idx(
+        h, g_zc_smap_pool, sizeof(g_zc_smap_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx < 0 || !zc_slot_state_acquire(&g_zc_smap_pool[(unsigned)idx].state)) {
+        return false;
+    }
+    bool ok = zc_smap_is_initialized(&g_zc_smap_pool[(unsigned)idx].map);
+    zc_slot_state_release(&g_zc_smap_pool[(unsigned)idx].state);
+    return ok;
+}
+
+/** Inline O(1) shared-reader SwissMap length query (0 global lock, concurrent readers). */
+static inline uint64_t zc_std_smap_len_inline(void *h) {
+    int idx = zc_shim_ptr_to_slot_idx(
+        h, g_zc_smap_pool, sizeof(g_zc_smap_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx < 0 || !zc_slot_state_acquire(&g_zc_smap_pool[(unsigned)idx].state)) {
+        return 0u;
+    }
+    uint64_t len = (uint64_t)zc_smap_len(&g_zc_smap_pool[(unsigned)idx].map);
+    zc_slot_state_release(&g_zc_smap_pool[(unsigned)idx].state);
+    return len;
+}
+
+/** Inline O(1) shared-reader SwissMap lookup (0 global lock, concurrent readers). */
+static inline uint64_t zc_std_smap_get_inline(void *h, uint64_t key, bool *out_found) {
+    if (out_found != NULL) {
+        *out_found = false;
+    }
+    int idx = zc_shim_ptr_to_slot_idx(
+        h, g_zc_smap_pool, sizeof(g_zc_smap_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx < 0 || !zc_slot_state_acquire(&g_zc_smap_pool[(unsigned)idx].state)) {
+        return 0u;
+    }
+    uint64_t val = 0u;
+    ZcVmemStatus st = zc_smap_get(&g_zc_smap_pool[(unsigned)idx].map, key, &val);
+    zc_slot_state_release(&g_zc_smap_pool[(unsigned)idx].state);
+    if (st == ZC_VMEM_OK) {
+        if (out_found != NULL) {
+            *out_found = true;
+        }
+        return val;
+    }
+    return 0u;
+}
+
+/** Inline O(1) per-slot exclusive SwissMap put (0 global lock, zero cross-map contention). */
+static inline int32_t zc_std_smap_put_inline(void *h, uint64_t key, uint64_t val) {
+    int idx = zc_shim_ptr_to_slot_idx(
+        h, g_zc_smap_pool, sizeof(g_zc_smap_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx < 0 || !zc_slot_state_lock_excl(&g_zc_smap_pool[(unsigned)idx].state)) {
+        return -9; /* -EBADF */
+    }
+    ZcVmemStatus st = zc_smap_put(&g_zc_smap_pool[(unsigned)idx].map, key, val);
+    zc_slot_state_unlock_excl(&g_zc_smap_pool[(unsigned)idx].state);
+    return zc_shim_vmem_status_to_errno(st);
+}
+
+/** Inline O(1) per-slot exclusive SwissMap delete (0 global lock, zero cross-map contention). */
+static inline bool zc_std_smap_del_inline(void *h, uint64_t key) {
+    int idx = zc_shim_ptr_to_slot_idx(
+        h, g_zc_smap_pool, sizeof(g_zc_smap_pool[0]), ZC_STD_MAX_VMEM_SLOTS);
+    if (idx < 0 || !zc_slot_state_lock_excl(&g_zc_smap_pool[(unsigned)idx].state)) {
+        return false;
+    }
+    bool removed = (zc_smap_del(&g_zc_smap_pool[(unsigned)idx].map, key) == ZC_VMEM_OK);
+    zc_slot_state_unlock_excl(&g_zc_smap_pool[(unsigned)idx].state);
+    return removed;
+}
+#endif /* ZC_INLINE_WANT_VMEM */
+
 /* =========================================================================
  * 4. Opt-In Transparent Macro Redirection (`#define ZC_SHIM_HEADER_INLINE 1`)
  * ========================================================================= */
 
 #if defined(ZC_SHIM_HEADER_INLINE) && (ZC_SHIM_HEADER_INLINE != 0) && !defined(ZC_SHIM_IMPL_TU)
-#  define zc_std_now_ns()                         zc_std_now_ns_inline()
-#  define zc_std_seqlock_read_u64x4(h, o, l)      zc_std_seqlock_read_u64x4_inline((h), (o), (l))
-#  define zc_std_seqlock_write_u64x4(h,a,b,c,d)   zc_std_seqlock_write_u64x4_inline((h), (a), (b), (c), (d))
-#  define zc_std_tbuf_read_latest(h, d, l)        zc_std_tbuf_read_inline((h), (d), (l))
-#  define zc_std_tbuf_publish(h, s, l)            zc_std_tbuf_publish_inline((h), (s), (l))
-#  define zc_std_vvec_len_u64(h)                  zc_std_vvec_len_inline((h))
-#  define zc_std_vvec_get_u64(h, i, e)            zc_std_vvec_get_u64_inline((h), (i), (e))
-#  define zc_std_vvec_push_u64(h, v)              zc_std_vvec_push_u64_inline((h), (v))
+#  if ZC_INLINE_WANT_TIME
+#    define zc_std_now_ns()                         zc_std_now_ns_inline()
+#  endif
+#  if ZC_INLINE_WANT_UMA
+#    define zc_std_seqlock_read_u64x4(h, o, l)      zc_std_seqlock_read_u64x4_inline((h), (o), (l))
+#    define zc_std_seqlock_write_u64x4(h,a,b,c,d)   zc_std_seqlock_write_u64x4_inline((h), (a), (b), (c), (d))
+#    define zc_std_tbuf_read_latest(h, d, l)        zc_std_tbuf_read_inline((h), (d), (l))
+#    define zc_std_tbuf_publish(h, s, l)            zc_std_tbuf_publish_inline((h), (s), (l))
+#  endif
+#  if ZC_INLINE_WANT_VMEM
+#    define zc_std_vvec_len_u64(h)                  zc_std_vvec_len_inline((h))
+#    define zc_std_vvec_get_u64(h, i, e)            zc_std_vvec_get_u64_inline((h), (i), (e))
+#    define zc_std_vvec_push_u64(h, v)              zc_std_vvec_push_u64_inline((h), (v))
+#    define zc_std_smap_is_valid(h)                 zc_std_smap_is_valid_inline((h))
+#    define zc_std_smap_put(h, k, v)                zc_std_smap_put_inline((h), (k), (v))
+#    define zc_std_smap_get(h, k, f)                zc_std_smap_get_inline((h), (k), (f))
+#    define zc_std_smap_del(h, k)                   zc_std_smap_del_inline((h), (k))
+#    define zc_std_smap_len(h)                      zc_std_smap_len_inline((h))
+#  endif
 #endif
 
 #ifdef __cplusplus

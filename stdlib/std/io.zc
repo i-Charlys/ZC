@@ -2,7 +2,7 @@
 
 extern "C" {
     fn zc_std_print_i64(label: cstr, val: i64)
-    fn zc_std_stdout_write(data: *u8, len: i64) -> i64
+    fn zc_std_stdout_write(data: const *u8, len: i64) -> i64
 }
 
 pub fn print_i64(label: cstr, val: i64) {

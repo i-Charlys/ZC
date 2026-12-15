@@ -766,6 +766,7 @@ static inline uint32_t zc_slab_right(const ZcFbipSlab *s, uint32_t idx) {
     return zc_im_load_u32(s->buf, (size_t)idx * ZC_IM_CELL_BYTES + 12u);
 }
 static inline uint32_t zc_slab_rc(const ZcFbipSlab *s, uint32_t idx) {
+    if (idx >= s->bump) return 0u;
     return zc_im_load_u32(s->buf, (size_t)idx * ZC_IM_CELL_BYTES + 16u);
 }
 static inline uint16_t zc_slab_size(const ZcFbipSlab *s, uint32_t idx) {
@@ -806,7 +807,8 @@ static inline ZcImStatus zc_fbip_slab_init(
         return ZC_IM_ERR_OVERFLOW;
     }
     if ((uint64_t)buf_bytes < req) return ZC_IM_ERR_BUFFER_TOO_SMALL;
-    memset(buf, 0, (size_t)req);
+    /* Lazy init: cells [0, bump) are fully written on bump-alloc; cells [bump, capacity)
+     * are never read, avoiding eager physical page faults on large .bss/TLS slabs. */
     s->buf = buf;
     s->capacity = capacity;
     s->bump = 0u;
@@ -899,7 +901,7 @@ static inline ZcImStatus zc_fbip_reuse_overwrite(
         (right != ZC_IM_NONE && right >= s->capacity)) {
         return ZC_IM_ERR_INVALID_ARG;
     }
-    if (!tok->valid || tok->addr >= s->capacity) return ZC_IM_ERR_DOUBLE_REUSE;
+    if (!tok->valid || tok->addr >= s->bump || tok->addr >= s->capacity) return ZC_IM_ERR_DOUBLE_REUSE;
     if (tok->tok_size != req_size || zc_slab_size(s, tok->addr) != req_size) {
         return ZC_IM_ERR_SIZE_MISMATCH;
     }
@@ -975,11 +977,11 @@ static inline uint8_t zc_zip_crumb_left(const ZcZipper *z, uint32_t slot) {
 
 static inline ZcImStatus zc_zip_go_left(ZcZipper *z) {
     if (z == NULL || z->slab == NULL || z->focus == ZC_IM_NONE) return ZC_IM_ERR_ZIPPER_BOUND;
-    if (z->focus >= z->slab->capacity) return ZC_IM_ERR_INVARIANT;
+    if (z->focus >= z->slab->bump || z->focus >= z->slab->capacity) return ZC_IM_ERR_INVARIANT;
     if (z->depth >= z->max_depth) return ZC_IM_ERR_ZIPPER_DEPTH;
     uint32_t cur = z->focus;
     uint32_t nxt = zc_slab_left(z->slab, cur);
-    if (nxt != ZC_IM_NONE && nxt >= z->slab->capacity) return ZC_IM_ERR_INVARIANT;
+    if (nxt != ZC_IM_NONE && (nxt >= z->slab->bump || nxt >= z->slab->capacity)) return ZC_IM_ERR_INVARIANT;
     zc_zip_store_crumb(z, z->depth, cur, 1u);
     z->depth++;
     z->focus = nxt;
@@ -988,11 +990,11 @@ static inline ZcImStatus zc_zip_go_left(ZcZipper *z) {
 
 static inline ZcImStatus zc_zip_go_right(ZcZipper *z) {
     if (z == NULL || z->slab == NULL || z->focus == ZC_IM_NONE) return ZC_IM_ERR_ZIPPER_BOUND;
-    if (z->focus >= z->slab->capacity) return ZC_IM_ERR_INVARIANT;
+    if (z->focus >= z->slab->bump || z->focus >= z->slab->capacity) return ZC_IM_ERR_INVARIANT;
     if (z->depth >= z->max_depth) return ZC_IM_ERR_ZIPPER_DEPTH;
     uint32_t cur = z->focus;
     uint32_t nxt = zc_slab_right(z->slab, cur);
-    if (nxt != ZC_IM_NONE && nxt >= z->slab->capacity) return ZC_IM_ERR_INVARIANT;
+    if (nxt != ZC_IM_NONE && (nxt >= z->slab->bump || nxt >= z->slab->capacity)) return ZC_IM_ERR_INVARIANT;
     zc_zip_store_crumb(z, z->depth, cur, 0u);
     z->depth++;
     z->focus = nxt;
@@ -1115,7 +1117,7 @@ static inline ZcImStatus zc_slab_tree_inorder(
     uint32_t cur = root;
     while (cur != ZC_IM_NONE || sp > 0u) {
         while (cur != ZC_IM_NONE) {
-            if (cur >= s->capacity) return ZC_IM_ERR_INVARIANT;
+            if (cur >= s->bump || cur >= s->capacity) return ZC_IM_ERR_INVARIANT;
             if (sp >= stack_cap) return ZC_IM_ERR_ZIPPER_DEPTH;
             stack_idx[sp++] = cur;
             cur = zc_slab_left(s, cur);

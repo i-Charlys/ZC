@@ -68,6 +68,7 @@ from zclang.ast import (
 )
 from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
 from zclang.typesys import (
+    ZC_CLOSURE_ENV_MAX,
     ZC_RD_MAX_DEPTH,
     ZCRUDP_PAGE_SIZE,
     ChanTy,
@@ -86,6 +87,7 @@ from zclang.typesys import (
     UNKNOWN_TY,
     VarArrayTy,
     c_size_estimate,
+    closure_env_size_estimate,
     contains_slice_type,
     is_copyable_value,
     is_linear_default,
@@ -158,6 +160,8 @@ class FnQttRegionInfo:
     parallel_checks: Tuple[ParallelCheckInfo, ...]
     closure_captures: Dict[int, Tuple[str, ...]]
     expr_regions: Dict[int, int]
+    closure_capture_types: Dict[int, Tuple[Type, ...]] = field(default_factory=dict)
+    closure_mut_captures: Dict[int, Tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -213,6 +217,7 @@ class _BindingState:
     shrunk_by_var: Optional[str] = None
     shrunk_by_span: Optional[SourceSpan] = None
     consumed_span: Optional[SourceSpan] = None
+    captures_borrowed_scope: int = -1
 
 
 @dataclass
@@ -564,6 +569,7 @@ class _QttRegionAnalyzer:
         captures = init_res.captures if init_res is not None else ()
         cur_scope_d = len(self._scopes) - 1
         eff_reg = reg
+        cap_borrowed_scope = -1
         if contains_slice_type(ty, self.tc.structs, self.tc.enums):
             if init_res is not None:
                 eff_reg = max(init_res.reg, init_res.captures_inner_reg) if init_res.captures_inner_reg >= 0 else init_res.reg
@@ -572,6 +578,15 @@ class _QttRegionAnalyzer:
                 if init_res is not None
                 else cur_scope_d
             )
+            if self._contains_fn_type(ty) and init_res is not None and init_res.captures_inner_scope >= 0:
+                cap_borrowed_scope = init_res.captures_inner_scope
+        elif self._contains_fn_type(ty):
+            if init_res is not None:
+                if init_res.captures_inner_reg > eff_reg:
+                    eff_reg = init_res.captures_inner_reg
+                if init_res.captures_inner_scope >= 0:
+                    cap_borrowed_scope = init_res.captures_inner_scope
+            borrow_scope_d = cur_scope_d
         else:
             if init_res is not None and init_res.reg > eff_reg:
                 # Value from inner region cannot outlive its region into outer binding
@@ -617,6 +632,7 @@ class _QttRegionAnalyzer:
             borrowed_var_ids=(set(init_res.borrowed_var_ids) if init_res is not None else set()),
             origin_var_ids=(set(init_res.origin_var_ids) if init_res is not None else set()),
             shrunk_by_var=(init_res.shrunk_by_var if init_res is not None else None),
+            captures_borrowed_scope=cap_borrowed_scope,
         )
         self._all_vars[st.var_id] = st
         if not is_capture_alias:
@@ -641,9 +657,12 @@ class _QttRegionAnalyzer:
         self._fbip_candidates = []
         self._parallel_checks = []
         self._closure_captures = {}
+        self._closure_capture_types: Dict[int, Tuple[Type, ...]] = {}
+        self._closure_mut_captures: Dict[int, Tuple[str, ...]] = {}
         self._expr_regions = {}
         self._parallel_stack = []
         self._loop_scope_depths = []
+        self._block_label_scope_depths: List[Tuple[Optional[str], int]] = []
 
         # Bind parameters at depth 0, birth = 0
         for p in finfo.params:
@@ -718,6 +737,8 @@ class _QttRegionAnalyzer:
             parallel_checks=tuple(self._parallel_checks),
             closure_captures=dict(self._closure_captures),
             expr_regions=dict(self._expr_regions),
+            closure_capture_types=dict(self._closure_capture_types),
+            closure_mut_captures=dict(self._closure_mut_captures),
         )
 
     def _hoist_returned_vars(self, res: _ExprResult) -> None:
@@ -873,6 +894,7 @@ class _QttRegionAnalyzer:
         cur_reg = self._reg_depth
         self._scopes.append([])
         cur_scope_d = len(self._scopes) - 1
+        self._block_label_scope_depths.append((block.label, cur_scope_d))
 
         for st in block.stmts:
             self._analyze_stmt(st, cur_reg=cur_reg)
@@ -924,7 +946,25 @@ class _QttRegionAnalyzer:
                     tail_res.borrow_scope_depth >= cur_scope_d
                     or tail_res.captures_inner_scope >= cur_scope_d
                 ):
+                    is_clo_esc = (
+                        self._contains_fn_type(tail_ty)
+                        and tail_res.captures_inner_scope >= cur_scope_d
+                    )
                     rels = self._related_for_result(tail_res, role="origin", label_prefix="borrowed buffer")
+                    if is_clo_esc:
+                        raise ZcError.single(
+                            code="E3007",
+                            message="closure escape: closure capturing borrowed `Slice`/`MutSlice` or local resource cannot outlive its backing scope",
+                            span=block.tail_expr.span,
+                            hint="avoid returning or storing closures that capture borrowed slices or local `VarArray`s; copy values or call the closure within the buffer's scope",
+                            kind="closure_borrow_escape",
+                            related=rels,
+                            facts={
+                                "borrow_scope_depth": tail_res.captures_inner_scope,
+                                "block_scope_depth": cur_scope_d,
+                                "function": self._fn_name,
+                            },
+                        )
                     raise ZcError.single(
                         code="E3006",
                         message="region escape: borrowed `Slice`/`MutSlice` cannot outlive the buffer scope it borrows from",
@@ -939,6 +979,7 @@ class _QttRegionAnalyzer:
                     )
 
         # Check scope exit for variables bound in this block
+        self._block_label_scope_depths.pop()
         scope_vars = self._scopes.pop()
         if not self._block_always_returns(block):
             excluded_ids = set(tail_res.source_var_ids)
@@ -1198,8 +1239,15 @@ class _QttRegionAnalyzer:
                             st.shrunk_by_var = rhs_res.shrunk_by_var
                         else:
                             st.borrowed_var_ids.update(rhs_res.borrowed_var_ids)
-                            if rhs_res.shrunk_by_var is not None and st.shrunk_by_var is None:
-                                st.shrunk_by_var = rhs_res.shrunk_by_var
+                        if rhs_res.shrunk_by_var is not None and st.shrunk_by_var is None:
+                            st.shrunk_by_var = rhs_res.shrunk_by_var
+                    if self._contains_fn_type(st.ty) or self._contains_fn_type(eff_rhs_ty):
+                        if rhs_res.captures_inner_scope > st.captures_borrowed_scope:
+                            st.captures_borrowed_scope = rhs_res.captures_inner_scope
+                        if rhs_res.captures_inner_reg > st.reg:
+                            st.reg = rhs_res.captures_inner_reg
+                        st.borrowed_var_ids.update(rhs_res.borrowed_var_ids)
+                        st.origin_var_ids.update(rhs_res.origin_var_ids)
             return
 
         if isinstance(stmt, WhileStmt):
@@ -1347,7 +1395,23 @@ class _QttRegionAnalyzer:
                     or res.captures_inner_scope > 0
                 ):
                     if res.borrow_scope_depth > 0 or res.captures_inner_scope > 0:
+                        is_clo_ret_esc = (
+                            self._contains_fn_type(ret_ty) and res.captures_inner_scope > 0
+                        )
                         rels = self._related_for_result(res, role="origin", label_prefix="local buffer")
+                        if is_clo_ret_esc:
+                            raise ZcError.single(
+                                code="E3007",
+                                message="closure escape: cannot `return` closure capturing borrowed `Slice`/`MutSlice` or local resource",
+                                span=stmt.span,
+                                hint="avoid returning closures that capture borrowed slices or local `VarArray`s; copy scalar/owned values instead",
+                                kind="closure_borrow_escape",
+                                related=rels,
+                                facts={
+                                    "borrow_scope_depth": res.captures_inner_scope,
+                                    "function": self._fn_name,
+                                },
+                            )
                         raise ZcError.single(
                             code="E3006",
                             message="region escape: cannot `return` borrowed `Slice`/`MutSlice` referencing local buffer",
@@ -1365,7 +1429,34 @@ class _QttRegionAnalyzer:
 
         if isinstance(stmt, BlockYieldStmt):
             if stmt.value is not None:
-                self._analyze_expr(stmt.value, cur_reg=cur_reg, consume=True, allow_hoist=False)
+                yres = self._analyze_expr(stmt.value, cur_reg=cur_reg, consume=True, allow_hoist=False)
+                yty = self.tc.type_of(stmt.value)
+                target_sd = len(self._scopes) - 1
+                if stmt.label is not None:
+                    for lbl, sd in reversed(self._block_label_scope_depths):
+                        if lbl == stmt.label:
+                            target_sd = sd
+                            break
+                elif self._block_label_scope_depths:
+                    target_sd = self._block_label_scope_depths[-1][1]
+                if (
+                    contains_slice_type(yty, self.tc.structs, self.tc.enums)
+                    or yres.captures_inner_scope >= target_sd
+                ) and (
+                    yres.borrow_scope_depth >= target_sd
+                    or yres.captures_inner_scope >= target_sd
+                ):
+                    is_clo_y = self._contains_fn_type(yty) and yres.captures_inner_scope >= target_sd
+                    raise ZcError.single(
+                        code="E3007" if is_clo_y else "E3006",
+                        message=(
+                            "closure escape: cannot yield closure capturing borrowed `Slice`/`MutSlice` or local resource out of block"
+                            if is_clo_y
+                            else "region escape: cannot yield borrowed `Slice`/`MutSlice` referencing local buffer out of block"
+                        ),
+                        span=stmt.span,
+                        kind="closure_borrow_escape" if is_clo_y else "escaping_slice",
+                    )
             return
 
         if isinstance(stmt, ExprStmt):
@@ -1385,7 +1476,7 @@ class _QttRegionAnalyzer:
     def _contains_fn_type(self, ty: Type, _seen: Optional[Set[str]] = None) -> bool:
         if isinstance(ty, FnTy):
             return True
-        if isinstance(ty, (OptionTy, FixedArrayTy, VarArrayTy)):
+        if isinstance(ty, (OptionTy, FixedArrayTy, VarArrayTy, SliceTy, ChanTy)):
             return self._contains_fn_type(ty.elem, _seen)
         if isinstance(ty, ResultTy):
             return self._contains_fn_type(ty.ok, _seen) or self._contains_fn_type(ty.err, _seen)
@@ -1619,6 +1710,13 @@ class _QttRegionAnalyzer:
                 if contains_slice_type(st.ty, self.tc.structs, self.tc.enums)
                 else -1
             )
+            if st.captures_borrowed_scope > eff_cap_scope:
+                eff_cap_scope = st.captures_borrowed_scope
+            eff_cap_reg = (
+                st.reg
+                if (not is_copyable_value(st.ty, self.tc.enums, self.tc.structs) or st.captures_borrowed_scope >= 0)
+                else -1
+            )
             return _ExprResult(
                 reg=st.reg,
                 mult=st.mult,
@@ -1627,7 +1725,7 @@ class _QttRegionAnalyzer:
                 source_var_id=st.var_id,
                 source_var_ids=(st.var_id,),
                 captures=st.captures,
-                captures_inner_reg=st.reg if not is_copyable_value(st.ty, self.tc.enums, self.tc.structs) else -1,
+                captures_inner_reg=eff_cap_reg,
                 borrow_scope_depth=eff_scope_d,
                 captures_inner_scope=eff_cap_scope,
                 elem_results=st.elem_results,
@@ -1992,6 +2090,9 @@ class _QttRegionAnalyzer:
             max_cap = -1
             max_bscope = 0
             max_cap_scope = -1
+            sl_bvids: Set[int] = set()
+            sl_oids: Set[int] = set()
+            sl_shrunk: Optional[str] = None
             for fname, fexpr in expr.fields:
                 fty = sinfo.field_map[fname].ty
                 is_sl_coerce = isinstance(fty, SliceTy) and self.tc.type_of(fexpr) != fty
@@ -2001,6 +2102,7 @@ class _QttRegionAnalyzer:
                     self._check_slice_borrow_source(
                         fexpr, r, is_mut=fty.is_mut, span=fexpr.span
                     )
+                    sl_bvids.update(self._collect_slice_borrowed_var_ids(fexpr, r))
                     fbscope = r.borrow_scope_depth
                     if r.source_var_id is None and not isinstance(self.tc.type_of(fexpr), SliceTy):
                         fbscope = len(self._scopes) - 1
@@ -2008,6 +2110,11 @@ class _QttRegionAnalyzer:
                         max_bscope = fbscope
                     if fbscope > max_cap_scope:
                         max_cap_scope = fbscope
+                else:
+                    sl_bvids.update(r.borrowed_var_ids)
+                sl_oids.update(r.origin_var_ids)
+                if r.shrunk_by_var is not None and sl_shrunk is None:
+                    sl_shrunk = r.shrunk_by_var
                 if r.reg > max_reg:
                     max_reg = r.reg
                 if r.captures_inner_reg > max_cap:
@@ -2025,6 +2132,9 @@ class _QttRegionAnalyzer:
                 captures_inner_reg=max_cap,
                 borrow_scope_depth=max_bscope,
                 captures_inner_scope=max_cap_scope,
+                borrowed_var_ids=tuple(sorted(sl_bvids)),
+                origin_var_ids=tuple(sorted(sl_oids)),
+                shrunk_by_var=sl_shrunk,
             )
 
         if isinstance(expr, TryExpr):
@@ -2044,10 +2154,16 @@ class _QttRegionAnalyzer:
                         )
                 if contains_slice_type(err_ty, self.tc.structs, self.tc.enums) or self._contains_fn_type(err_ty):
                     if res.borrow_scope_depth > 0 or res.captures_inner_scope > 0:
+                        is_clo_try = self._contains_fn_type(err_ty) and res.captures_inner_scope > 0
                         raise ZcError.single(
-                            code="E3006",
-                            message="region escape: `?` cannot return `Err` containing borrowed `Slice`/`MutSlice` referencing local buffer",
+                            code="E3007" if is_clo_try else "E3006",
+                            message=(
+                                "closure escape: `?` cannot return `Err` containing closure capturing borrowed slice or local resource"
+                                if is_clo_try
+                                else "region escape: `?` cannot return `Err` containing borrowed `Slice`/`MutSlice` referencing local buffer"
+                            ),
                             span=expr.span,
+                            kind="closure_borrow_escape" if is_clo_try else "escaping_slice",
                         )
             self._check_all_live_before_return(expr.span, exclude_var_ids=excluded_try)
             out_ty = self.tc.type_of(expr)
@@ -2322,10 +2438,16 @@ class _QttRegionAnalyzer:
                     ares.borrow_scope_depth >= arm_scope_d
                     or ares.captures_inner_scope >= arm_scope_d
                 ):
+                    is_clo_arm = self._contains_fn_type(arm_ty) and ares.captures_inner_scope >= arm_scope_d
                     raise ZcError.single(
-                        code="E3006",
-                        message="region escape: borrowed `Slice`/`MutSlice` cannot outlive the `match` arm scope it borrows from",
+                        code="E3007" if is_clo_arm else "E3006",
+                        message=(
+                            "closure escape: closure capturing borrowed `Slice`/`MutSlice` or local resource cannot outlive the `match` arm scope"
+                            if is_clo_arm
+                            else "region escape: borrowed `Slice`/`MutSlice` cannot outlive the `match` arm scope it borrows from"
+                        ),
                         span=arm.body.span,
+                        kind="closure_borrow_escape" if is_clo_arm else "escaping_slice",
                     )
             arm_vars = self._scopes.pop()
             if not arm_ret:
@@ -2699,17 +2821,175 @@ class _QttRegionAnalyzer:
         _walk_expr(expr, bound)
         return out
 
+    def _collect_mutated_free_vars(self, expr: Expr, bound: Set[str]) -> Set[str]:
+        """Collect free variable names mutated in `expr` (assignment, `&v`, or `mut` method/fn arg)."""
+        muts: Set[str] = set()
+
+        def _root_ident(e: Expr) -> Optional[str]:
+            cur = e
+            while isinstance(cur, (FieldExpr, IndexExpr, TupleIndexExpr)):
+                cur = cur.target
+            if isinstance(cur, UnaryExpr) and cur.op == "&":
+                return _root_ident(cur.operand)
+            return cur.name if isinstance(cur, IdentExpr) else None
+
+        def _walk_bind(b: LetBind, bset: Set[str]) -> None:
+            if isinstance(b, IdentBind):
+                bset.add(b.name)
+            elif isinstance(b, TupleBind):
+                for el in b.elems:
+                    _walk_bind(el, bset)
+
+        def _walk_pat(p: Pattern, bset: Set[str]) -> None:
+            if isinstance(p, VarPat) and id(p) not in self.tc.varpat_ctors:
+                bset.add(p.name)
+            elif isinstance(p, TuplePat):
+                for el in p.elems:
+                    _walk_pat(el, bset)
+            elif isinstance(p, CtorPat):
+                for el in p.args:
+                    _walk_pat(el, bset)
+
+        def _walk_e(e: Expr, cur_bound: Set[str]) -> None:
+            if isinstance(e, UnaryExpr):
+                if e.op == "&":
+                    rn = _root_ident(e.operand)
+                    if rn is not None and rn not in cur_bound:
+                        muts.add(rn)
+                _walk_e(e.operand, cur_bound)
+            elif isinstance(e, (FieldExpr, TupleIndexExpr)):
+                _walk_e(e.target, cur_bound)
+            elif isinstance(e, CastExpr):
+                _walk_e(e.expr, cur_bound)
+            elif isinstance(e, BinExpr):
+                _walk_e(e.left, cur_bound)
+                _walk_e(e.right, cur_bound)
+            elif isinstance(e, IndexExpr):
+                _walk_e(e.target, cur_bound)
+                _walk_e(e.index, cur_bound)
+            elif isinstance(e, SubSliceExpr):
+                if e.is_mut:
+                    rn = _root_ident(e.target)
+                    if rn is not None and rn not in cur_bound:
+                        muts.add(rn)
+                _walk_e(e.target, cur_bound)
+                _walk_e(e.start, cur_bound)
+                _walk_e(e.end, cur_bound)
+            elif isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind == "fn" and ct.name in self.tc.fns:
+                    finfo = self.tc.fns[ct.name]
+                    for arg, p in zip(e.args, finfo.params):
+                        if p.by_ref:
+                            rn = _root_ident(arg)
+                            if rn is not None and rn not in cur_bound:
+                                muts.add(rn)
+                if ct is not None and ct.kind == "builtin" and ct.name in ("push", "pop", "set") and e.args:
+                    rn = _root_ident(e.args[0])
+                    if rn is not None and rn not in cur_bound:
+                        muts.add(rn)
+                _walk_e(e.callee, cur_bound)
+                for a in e.args:
+                    _walk_e(a, cur_bound)
+            elif isinstance(e, (TupleExpr, ArrayLitExpr, VarArrayLitExpr)):
+                for el in e.elems:
+                    _walk_e(el, cur_bound)
+            elif isinstance(e, StructLitExpr):
+                for _, fe in e.fields:
+                    _walk_e(fe, cur_bound)
+            elif isinstance(e, ArrayRepeatExpr):
+                _walk_e(e.value, cur_bound)
+            elif isinstance(e, TryExpr):
+                _walk_e(e.expr, cur_bound)
+            elif isinstance(e, TernaryExpr):
+                _walk_e(e.cond, cur_bound)
+                _walk_e(e.then_expr, cur_bound)
+                _walk_e(e.else_expr, cur_bound)
+            elif isinstance(e, (RegionExpr, RawBlockExpr)):
+                _walk_e(e.body, cur_bound)
+            elif isinstance(e, IfExpr):
+                nb = set(cur_bound)
+                for ci in e.cond_inits:
+                    _walk_e(ci.init, nb)
+                    if ci.kind == "decl":
+                        nb.add(ci.name)
+                    elif ci.name not in nb:
+                        muts.add(ci.name)
+                _walk_e(e.cond, nb)
+                _walk_e(e.then_block, nb)
+                if e.else_branch is not None:
+                    _walk_e(e.else_branch, nb)
+            elif isinstance(e, MatchExpr):
+                _walk_e(e.scrutinee, cur_bound)
+                for arm in e.arms:
+                    nb = set(cur_bound)
+                    _walk_pat(arm.pattern, nb)
+                    _walk_e(arm.body, nb)
+            elif isinstance(e, ClosureExpr):
+                nb = set(cur_bound)
+                for p in e.params:
+                    nb.add(p.name)
+                _walk_e(e.body, nb)
+            elif isinstance(e, Block):
+                nb = set(cur_bound)
+                for st in e.stmts:
+                    if isinstance(st, LetStmt):
+                        if st.init is not None:
+                            _walk_e(st.init, nb)
+                        _walk_bind(st.bind, nb)
+                    elif isinstance(st, AssignStmt):
+                        rn = _root_ident(st.target)
+                        if rn is not None and rn not in nb:
+                            muts.add(rn)
+                        _walk_e(st.target, nb)
+                        _walk_e(st.value, nb)
+                    elif isinstance(st, WhileStmt):
+                        nb_w = set(nb)
+                        for ci in st.cond_inits:
+                            _walk_e(ci.init, nb_w)
+                            if ci.kind == "decl":
+                                nb_w.add(ci.name)
+                            elif ci.name not in nb_w:
+                                muts.add(ci.name)
+                        _walk_e(st.cond, nb_w)
+                        _walk_e(st.body, nb_w)
+                    elif isinstance(st, ForStmt):
+                        _walk_e(st.start, nb)
+                        _walk_e(st.end, nb)
+                        nb2 = set(nb)
+                        nb2.add(st.var)
+                        _walk_e(st.body, nb2)
+                    elif isinstance(st, ForEachStmt):
+                        _walk_e(st.iterable, nb)
+                        nb2 = set(nb)
+                        nb2.add(st.var)
+                        _walk_e(st.body, nb2)
+                    elif isinstance(st, ReturnStmt) and st.value is not None:
+                        _walk_e(st.value, nb)
+                    elif isinstance(st, BlockYieldStmt) and st.value is not None:
+                        _walk_e(st.value, nb)
+                    elif isinstance(st, ExprStmt):
+                        _walk_e(st.expr, nb)
+                if e.tail_expr is not None:
+                    _walk_e(e.tail_expr, nb)
+
+        _walk_e(expr, set(bound))
+        return muts
+
     def _analyze_closure_expr(self, expr: ClosureExpr, *, cur_reg: int) -> _ExprResult:
         fn_ty = self.tc.type_of(expr)
         assert isinstance(fn_ty, FnTy)
         param_names = {p.name for p in expr.params}
         free_vars = self._collect_free_vars(expr.body, param_names)
+        mut_free_vars = self._collect_mutated_free_vars(expr.body, param_names)
 
         captured_names: List[str] = []
         captured_bindings: List[_BindingState] = []
         captures_linear = False
         max_cap_reg = -1
         max_cap_scope = -1
+        closure_borrowed_var_ids: Set[int] = set()
+        closure_origin_var_ids: Set[int] = set()
 
         for cname, cspan in free_vars:
             st = self._lookup(cname)
@@ -2723,6 +3003,7 @@ class _QttRegionAnalyzer:
             self._mark_use(st)
             self._check_slice_not_shrunk(st, expr.span)
             st.chan_used = True
+            is_mut_cap = cname in mut_free_vars
             if st.is_strict_linear or st.is_region_resource:
                 if st.rem_mult == Mult.ZERO:
                     rels = [RelatedSpan(st.span, f"linear variable `{cname}` declared here", role="definition")]
@@ -2739,19 +3020,75 @@ class _QttRegionAnalyzer:
                 st.rem_mult = Mult.ZERO
                 st.consumed_span = cspan
                 captures_linear = True
-                self._record_outer_access(st, is_mut=False, is_consume=True)
+                self._record_outer_access(st, is_mut=is_mut_cap, is_consume=True)
             else:
-                self._record_outer_access(st, is_mut=False, is_consume=False)
-            if not is_copyable_value(st.ty, self.tc.enums, self.tc.structs):
+                self._record_outer_access(st, is_mut=is_mut_cap, is_consume=False)
+                if is_mut_cap:
+                    self._check_parallel_mut(st, cspan)
+            if is_mut_cap:
+                # Mutable capture borrows outer variable by pointer -> cannot outlive outer variable's scope!
+                cap_sd = max(1, st.scope_depth)
+                if cap_sd > max_cap_scope:
+                    max_cap_scope = cap_sd
                 if st.reg > max_cap_reg:
                     max_cap_reg = st.reg
-                if contains_slice_type(st.ty, self.tc.structs, self.tc.enums):
-                    if st.borrow_scope_depth > max_cap_scope:
-                        max_cap_scope = st.borrow_scope_depth
+                closure_origin_var_ids.add(st.var_id)
+            if contains_slice_type(st.ty, self.tc.structs, self.tc.enums):
+                # Closures erase slice lifetimes; a captured slice (local OR param) cannot escape the function/backing scope!
+                cap_sd = max(1, st.borrow_scope_depth)
+                if cap_sd > max_cap_scope:
+                    max_cap_scope = cap_sd
+                if st.reg > max_cap_reg:
+                    max_cap_reg = st.reg
+                closure_borrowed_var_ids.update(st.borrowed_var_ids)
+                closure_origin_var_ids.update(st.origin_var_ids)
+                closure_origin_var_ids.add(st.var_id)
+            elif isinstance(st.ty, VarArrayTy) or (
+                not is_copyable_value(st.ty, self.tc.enums, self.tc.structs)
+                and not st.is_closure
+                and st.is_region_resource
+            ):
+                # Local VarArray / region-backed resources point into the enclosing function's LIFO arena
+                if not st.is_param:
+                    cap_sd = max(1, st.scope_depth)
+                    if cap_sd > max_cap_scope:
+                        max_cap_scope = cap_sd
+                    closure_origin_var_ids.add(st.var_id)
+                if st.reg > max_cap_reg:
+                    max_cap_reg = st.reg
+            elif st.is_closure or self._contains_fn_type(st.ty):
+                if st.captures_borrowed_scope >= 0:
+                    if st.captures_borrowed_scope > max_cap_scope:
+                        max_cap_scope = st.captures_borrowed_scope
+                    closure_borrowed_var_ids.update(st.borrowed_var_ids)
+                    closure_origin_var_ids.update(st.origin_var_ids)
+                    closure_origin_var_ids.add(st.var_id)
+                if st.reg > max_cap_reg:
+                    max_cap_reg = st.reg
+            elif not is_copyable_value(st.ty, self.tc.enums, self.tc.structs):
+                if st.reg > max_cap_reg:
+                    max_cap_reg = st.reg
             captured_names.append(cname)
             captured_bindings.append(st)
 
         self._closure_captures[id(expr)] = tuple(captured_names)
+        mut_caps_tuple = tuple(sorted(c for c in captured_names if c in mut_free_vars))
+        self._closure_mut_captures[id(expr)] = mut_caps_tuple
+        cap_tys = tuple(cb.ty for cb in captured_bindings)
+        self._closure_capture_types[id(expr)] = cap_tys
+        est_env = closure_env_size_estimate(cap_tys, self.tc.enums, self.tc.structs)
+        if est_env > ZC_CLOSURE_ENV_MAX:
+            raise ZcError.single(
+                code="E3011",
+                message=(
+                    f"closure environment size ({est_env} B) exceeds maximum inline closure capacity "
+                    f"({ZC_CLOSURE_ENV_MAX} B)"
+                ),
+                span=expr.span,
+                hint="capture a borrowed slice (`const T[]`) or reduce captured value sizes (<= 512 B)",
+                kind="closure_env_overflow",
+                facts={"env_bytes": est_env, "limit_bytes": ZC_CLOSURE_ENV_MAX},
+            )
 
         # Analyze closure body in an isolated scope with parameters & captured vars
         saved_scopes = self._scopes
@@ -2769,7 +3106,7 @@ class _QttRegionAnalyzer:
                 name=cb.name,
                 ty=cb.ty,
                 explicit_mult=Mult.ONE if cb.is_strict_linear else cb.mult,
-                is_mut=False,
+                is_mut=(cb.name in mut_free_vars),
                 reg=cb.reg,
                 birth=self._tick(),
                 storage_hint=cb.storage_hint,
@@ -2832,6 +3169,8 @@ class _QttRegionAnalyzer:
             captures_inner_reg=max_cap_reg,
             borrow_scope_depth=max(0, max_cap_scope),
             captures_inner_scope=max_cap_scope,
+            borrowed_var_ids=tuple(sorted(closure_borrowed_var_ids)),
+            origin_var_ids=tuple(sorted(closure_origin_var_ids)),
         )
 
     # ------------------------------------------------------------------
@@ -3281,7 +3620,8 @@ class _QttRegionAnalyzer:
                     )
                 pid_val: Optional[int] = None
                 if len(expr.args) == 2:
-                    self._analyze_expr(expr.args[1], cur_reg=cur_reg, consume=True)
+                    val_expr = expr.args[1]
+                    val_res = self._analyze_expr(val_expr, cur_reg=cur_reg, consume=True)
                 else:
                     self._analyze_expr(expr.args[1], cur_reg=cur_reg, consume=False)
                     if isinstance(expr.args[1], LitExpr) and isinstance(
@@ -3296,7 +3636,15 @@ class _QttRegionAnalyzer:
                                 message=f"MPSC producer id {pid_val} out of bounds for channel `{ch_name}`",
                                 span=expr.span,
                             )
-                    self._analyze_expr(expr.args[2], cur_reg=cur_reg, consume=True)
+                    val_expr = expr.args[2]
+                    val_res = self._analyze_expr(val_expr, cur_reg=cur_reg, consume=True)
+                if val_res.captures_inner_scope >= 0 and self._contains_fn_type(self.tc.type_of(val_expr)):
+                    raise ZcError.single(
+                        code="E3007",
+                        message="closure escape: cannot send closure capturing borrowed slice or local resource over channel",
+                        span=val_expr.span,
+                        kind="closure_borrow_escape",
+                    )
                 if ch_st is not None:
                     ch_st.chan_had_send = True
                     for log in self._parallel_stack:
@@ -3415,6 +3763,8 @@ class _QttRegionAnalyzer:
             max_borrow_reg = 0
             max_borrow_scope = 0
             has_borrow_arg = False
+            max_fn_cap_scope = -1
+            max_fn_cap_reg = -1
             all_borrowed_ids: Set[int] = set()
             by_ref_slice_targets: List[Tuple[_BindingState, SourceSpan]] = []
             for arg, param in zip(expr.args, finfo.params):
@@ -3447,8 +3797,11 @@ class _QttRegionAnalyzer:
                             self._mark_use(rst)
                             self._record_outer_access(rst, is_mut=True, is_consume=False)
                             self._check_parallel_mut(rst, arg.span)
-                            if contains_slice_type(param.ty, self.tc.structs, self.tc.enums) or contains_slice_type(
-                                rst.ty, self.tc.structs, self.tc.enums
+                            if (
+                                contains_slice_type(param.ty, self.tc.structs, self.tc.enums)
+                                or contains_slice_type(rst.ty, self.tc.structs, self.tc.enums)
+                                or self._contains_fn_type(param.ty)
+                                or self._contains_fn_type(rst.ty)
                             ):
                                 by_ref_slice_targets.append((rst, arg.span))
                             if isinstance(param.ty, (FixedArrayTy, VarArrayTy)) or isinstance(
@@ -3462,6 +3815,9 @@ class _QttRegionAnalyzer:
                                 has_borrow_arg = True
                             elif rst.borrowed_var_ids:
                                 all_borrowed_ids.update(rst.borrowed_var_ids)
+                            if rst.captures_borrowed_scope > max_fn_cap_scope:
+                                max_fn_cap_scope = rst.captures_borrowed_scope
+                                max_fn_cap_reg = max(max_fn_cap_reg, rst.reg)
                     continue
                 if isinstance(param.ty, SliceTy):
                     r = self._analyze_expr(arg, cur_reg=cur_reg, consume=False)
@@ -3496,6 +3852,12 @@ class _QttRegionAnalyzer:
                         max_borrow_scope = arg_bscope
                     has_borrow_arg = True
                     all_borrowed_ids.update(self._collect_slice_borrowed_var_ids(arg, r))
+                if (self._contains_fn_type(param.ty) or r.captures_inner_scope >= 0) and r.captures_inner_scope >= 0:
+                    if r.captures_inner_scope > max_fn_cap_scope:
+                        max_fn_cap_scope = r.captures_inner_scope
+                    if r.captures_inner_reg > max_fn_cap_reg:
+                        max_fn_cap_reg = r.captures_inner_reg
+                    all_borrowed_ids.update(r.borrowed_var_ids)
                 if param.is_mut and isinstance(param.ty, (FixedArrayTy, VarArrayTy)) and isinstance(arg, IdentExpr):
                     ast_st = self._lookup(arg.name)
                     if ast_st is not None:
@@ -3506,16 +3868,23 @@ class _QttRegionAnalyzer:
                         message=f"cannot pass linear (`own`) value to non-linear parameter `{param.name}` of `{finfo.name}`",
                         span=arg.span,
                     )
-            # Prevent smuggling a shorter-lived slice/borrow into an outer `by_ref` target
-            # (including between two `by_ref` slice targets, e.g. `copy_s(&s_out, &s_in)`)
+            # Prevent smuggling a shorter-lived slice/borrow or borrowing closure into an outer `by_ref` target
             if by_ref_slice_targets:
                 for idx_t, (rst, ref_span) in enumerate(by_ref_slice_targets):
+                    is_fn_target = self._contains_fn_type(rst.ty)
                     eff_scope = max_borrow_scope if has_borrow_arg else -1
                     eff_reg = max_borrow_reg if has_borrow_arg else -1
+                    if is_fn_target and max_fn_cap_scope > eff_scope:
+                        eff_scope = max_fn_cap_scope
+                    if is_fn_target and max_fn_cap_reg > eff_reg:
+                        eff_reg = max_fn_cap_reg
                     for idx_o, (other_st, _) in enumerate(by_ref_slice_targets):
                         if idx_o == idx_t:
                             continue
-                        other_bscope = max(other_st.borrow_scope_depth, other_st.scope_depth)
+                        if is_fn_target:
+                            other_bscope = other_st.captures_borrowed_scope
+                        else:
+                            other_bscope = max(other_st.borrow_scope_depth, other_st.scope_depth)
                         if other_bscope > eff_scope:
                             eff_scope = other_bscope
                         if other_st.reg > eff_reg:
@@ -3524,14 +3893,20 @@ class _QttRegionAnalyzer:
                         raise ZcError.single(
                             code="E3007",
                             message=(
-                                f"slice or borrow escapes into outer `&` / `mut` target `{rst.name}` "
+                                f"closure or borrow escapes into outer `&` / `mut` target `{rst.name}` "
+                                f"(scope depth {rst.scope_depth}) via call to `{finfo.name}`"
+                                if is_fn_target
+                                else f"slice or borrow escapes into outer `&` / `mut` target `{rst.name}` "
                                 f"(scope depth {rst.scope_depth}) via call to `{finfo.name}`"
                             ),
                             span=ref_span,
-                            hint="copy elements into an owned buffer or keep the slice within the target's lifetime",
-                            kind="slice_escape",
+                            hint="copy elements into an owned buffer or keep the slice/closure within the target's lifetime",
+                            kind="closure_borrow_escape" if is_fn_target else "slice_escape",
                         )
-                    if eff_scope > rst.borrow_scope_depth:
+                    if is_fn_target:
+                        if eff_scope > rst.captures_borrowed_scope:
+                            rst.captures_borrowed_scope = eff_scope
+                    elif eff_scope > rst.borrow_scope_depth:
                         rst.borrow_scope_depth = eff_scope
                     if all_borrowed_ids:
                         rst.borrowed_var_ids.update(all_borrowed_ids)
@@ -3547,6 +3922,17 @@ class _QttRegionAnalyzer:
                     captures_inner_reg=ret_reg,
                     borrow_scope_depth=ret_bscope,
                     captures_inner_scope=ret_bscope,
+                    borrowed_var_ids=tuple(sorted(all_borrowed_ids)),
+                )
+            if self._contains_fn_type(ret_ty) and max_fn_cap_scope >= 0:
+                return _ExprResult(
+                    reg=max(cur_reg, max_fn_cap_reg),
+                    mult=Mult.MANY,
+                    is_strict_linear=False,
+                    is_region_resource=False,
+                    captures_inner_reg=max_fn_cap_reg,
+                    borrow_scope_depth=max_fn_cap_scope,
+                    captures_inner_scope=max_fn_cap_scope,
                     borrowed_var_ids=tuple(sorted(all_borrowed_ids)),
                 )
             is_lin_ret = is_strict_linear_struct_type(ret_ty, self.tc.structs, self.tc.enums)
@@ -3722,6 +4108,35 @@ class _QttRegionAnalyzer:
                             "target": st.name,
                             "outer_region": st.reg,
                             "inner_region": inner_r,
+                            "function": self._fn_name,
+                        },
+                    )
+                if (
+                    val_res.captures_inner_scope > st.scope_depth
+                    or (
+                        contains_slice_type(val_ty, self.tc.structs, self.tc.enums)
+                        and val_res.borrow_scope_depth > st.scope_depth
+                    )
+                ):
+                    is_clo_va = self._contains_fn_type(val_ty) and val_res.captures_inner_scope > st.scope_depth
+                    rels = [
+                        RelatedSpan(st.span, f"outer `{st.name}` declared here (scope {st.scope_depth})", role="definition")
+                    ]
+                    rels.extend(self._related_for_result(val_res, role="origin", label_prefix="borrowed buffer"))
+                    raise ZcError.single(
+                        code="E3007",
+                        message=(
+                            f"closure escape: outer `{st.name}` cannot store closure capturing shorter-lived borrowed slice or local resource"
+                            if is_clo_va
+                            else f"outlives violation: outer `{st.name}` cannot store borrowed value referencing shorter-lived inner scope"
+                        ),
+                        span=span,
+                        kind="closure_borrow_escape" if is_clo_va else "escaping_slice",
+                        related=rels,
+                        facts={
+                            "target": st.name,
+                            "outer_scope": st.scope_depth,
+                            "inner_scope": max(val_res.borrow_scope_depth, val_res.captures_inner_scope),
                             "function": self._fn_name,
                         },
                     )

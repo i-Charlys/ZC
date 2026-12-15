@@ -40,12 +40,15 @@ from zclang.loop_fusion import LoopFusionReport
 from zclang.phase_scheduler import PhaseScheduleReport
 from zclang.storage_coloring import StorageClass, StorageColorReport
 from zclang.typesys import (
+    MAX_STATIC_BSS_BYTES,
     EnumTy,
     FixedArrayTy,
     StructTy,
     TupleTy,
     TypeCheckResult,
     c_size_estimate,
+    checked_static_byte_size,
+    format_byte_size,
 )
 
 
@@ -2217,13 +2220,13 @@ def analyze_program_mem_budget(
     for cname in sorted(tc.consts.keys()):
         cinfo = tc.consts[cname]
         if isinstance(cinfo.ty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
-            static_globals_bytes += max(0, c_size_estimate(cinfo.ty, tc.enums, tc.structs))
+            static_globals_bytes += max(0, checked_static_byte_size(cinfo.ty, tc.enums, tc.structs))
     for finfo in tc.fns.values():
         for ma in finfo.attrs:
             if ma.name in ("memo", "memo_ring") and ma.args and isinstance(ma.args[0].value, int):
                 cap_n = max(0, ma.args[0].value)
-                key_sz = max(1, c_size_estimate(finfo.params[0].ty, tc.enums, tc.structs)) if finfo.params else 8
-                val_sz = max(1, c_size_estimate(finfo.return_type, tc.enums, tc.structs))
+                key_sz = max(1, checked_static_byte_size(finfo.params[0].ty, tc.enums, tc.structs)) if finfo.params else 8
+                val_sz = max(1, checked_static_byte_size(finfo.return_type, tc.enums, tc.structs))
                 # Static `.bss` arrays: values + keys + validity bitmap (`uint8_t[cap_n]`)
                 static_globals_bytes += cap_n * (key_sz + val_sz + 1)
 
@@ -2260,7 +2263,7 @@ def analyze_program_mem_budget(
         tinfo = tc.tables[tname]
         for st in tinfo.states:
             for col in st.columns:
-                col_elem_sz = max(1, c_size_estimate(col.ty, tc.enums, tc.structs))
+                col_elem_sz = max(1, checked_static_byte_size(col.ty, tc.enums, tc.structs))
                 col_size = tinfo.capacity * col_elem_sz
                 col_align = (
                     64
@@ -2415,6 +2418,19 @@ def analyze_program_mem_budget(
             emitted_ram_bytes=report.emitted_ram_bytes,
             actual_emitted_bytes=report.actual_emitted_bytes,
             overlay_saved_bytes=report.overlay_saved_bytes,
+        )
+
+    if enforce and static_globals_bytes > MAX_STATIC_BSS_BYTES:
+        raise ZcError.single(
+            code="E5601",
+            message=(
+                f"static `.bss` globals require {static_globals_bytes} B ({format_byte_size(static_globals_bytes)}), "
+                f"exceeding the maximum static data limit of {MAX_STATIC_BSS_BYTES} B (256 MiB)"
+            ),
+            span=budget_span or prog.span,
+            exit_code=EXIT_AARA,
+            kind="static_bss_overflow",
+            facts={"size_bytes": static_globals_bytes, "limit_bytes": MAX_STATIC_BSS_BYTES},
         )
 
     if enforce and eff_budget is not None and not report.is_ok:
