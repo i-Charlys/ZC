@@ -3260,6 +3260,7 @@ def expand_imports_cimports_and_comptime(
     """Expand `import`, `cimport`, `csource`, `link`, top-level `comptime if`, `comptime fn`, and `comptime { ... }`."""
     tgt = target if target is not None else resolve_target_info()
     evaluator = ComptimeEvaluator(tgt)
+    imported_type_aliases: Dict[str, Any] = {}
 
     merged: List[TopItem] = []
     loaded_zc: Set[Path] = set()
@@ -3351,6 +3352,7 @@ def expand_imports_cimports_and_comptime(
                         exit_code=EXIT_CLI_IO,
                     ) from exc
                 imp_prog = parse_source(imp_src, filename=str(target_path))
+                imported_type_aliases.update(dict(imp_prog.type_aliases))
                 imp_items, mod_origins = _isolate_module_private_items(
                     imp_prog.items, next_mod_id, str(target_path)
                 )
@@ -3462,6 +3464,9 @@ def expand_imports_cimports_and_comptime(
         loaded_zc.add(root_key)
     link_libs = _dedupe_links_last([*root_own_links, *root_imported_links])
 
+    from zclang.desugar import desugar_program
+
+    merged = list(desugar_program(merged, imported_type_aliases))
     lowerer = _ComptimeLowerer(evaluator)
     lowered_prog = lowerer.lower_program(
         merged,

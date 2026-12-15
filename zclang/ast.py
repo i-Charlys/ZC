@@ -74,6 +74,7 @@ class Program(AstNode):
     csource_files: Tuple[str, ...] = ()
     link_libs: Tuple[str, ...] = ()
     private_symbol_origins: Tuple[Tuple[str, str, str, str], ...] = ()
+    type_aliases: Tuple[Tuple[str, "TypeExpr"], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -236,9 +237,20 @@ class ExternBlock(TopItem):
 
 @dataclass(frozen=True)
 class ImportDecl(TopItem):
-    """Top-level module import declaration `import \"relative/path.zc\";`."""
+    """Top-level module import declaration `import \"relative/path.zc\" [as alias]`."""
 
     path: str
+    span: SourceSpan
+    alias: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class TypeAliasDef(TopItem):
+    """Transparent type alias `[pub] type Name = Type` (resolved away before type checking)."""
+
+    name: str
+    target: TypeExpr
+    is_pub: bool
     span: SourceSpan
 
 
@@ -727,6 +739,14 @@ class ReturnStmt(Stmt):
 
 
 @dataclass(frozen=True)
+class DeferStmt(Stmt):
+    """`defer Stmt` / `defer { ... }` — runs at scope exit in LIFO order (lowered away by `desugar`)."""
+
+    body: Block
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
 class ExprStmt(Stmt):
     """Expression statement `Expr;` (or block-terminated expression)."""
 
@@ -1203,6 +1223,8 @@ def is_lvalue(expr: Expr) -> bool:
 
 
 __all__ = [
+    "DeferStmt",
+    "TypeAliasDef",
     "SourceSpan",
     "AstNode",
     "TopItem",

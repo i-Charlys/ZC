@@ -7587,7 +7587,7 @@ fn main() -> i32 {
     }
     acc := 0i64
     for i in 0..13 {
-        acc = acc * 31 + i64(p[i].x * 100000.0f32) + i64(p[i].vx * 100000.0f32)
+        acc = (acc * 31 + i64(p[i].x * 100000.0f32) + i64(p[i].vx * 100000.0f32)) % 1000000007
     }
     zc_ffi_print_i64("soa13", acc)
     0i32
