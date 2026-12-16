@@ -11823,7 +11823,7 @@ class _C11Codegen:
         ] = []
         if can_hoist:
             for arr_name, acc_list in sorted(accesses_by_arr.items()):
-                if arr_name in disqualified:
+                if arr_name in disqualified or arr_name in self._contracted_temp_scalars:
                     continue
                 vb = self._lookup_var(arr_name)
                 if vb is None or not isinstance(vb.ty, (FixedArrayTy, VarArrayTy, SliceTy)):
@@ -20244,19 +20244,8 @@ class _C11Codegen:
             idx_ty = self.tc.type_of(first_loop.start)
             if not is_int_type(idx_ty):
                 idx_ty = I64_TY
-            idx_c_ty = self._c_val_type(idx_ty)
-            lo_val = self._emit_expr(first_loop.start)
-            hi_val = self._emit_expr(first_loop.end)
-            lo_tmp = self._fresh_tmp("fl_lo")
-            hi_tmp = self._fresh_tmp("fl_hi")
-            iv_c = self._fresh_c_var(primary_var)
-            self._emit_line(f"{idx_c_ty} {lo_tmp} = ({idx_c_ty})({lo_val});")
-            self._emit_line(f"{idx_c_ty} {hi_tmp} = ({idx_c_ty})({hi_val});")
-            cmp_op = "<=" if first_loop.inclusive else "<"
-            self._emit_line(f"for ({idx_c_ty} {iv_c} = {lo_tmp}; {iv_c} {cmp_op} {hi_tmp}; {iv_c}++) {{")
-            self._indent += 1
-            self._push_scope()
             saved_ct = dict(self._contracted_temp_scalars)
+            tmp_expr_ids: List[int] = []
             try:
                 # Declare loop-local register scalars for contracted dead temps
                 for ct in group.contracted_temps:
@@ -20264,25 +20253,38 @@ class _C11Codegen:
                     sc_ty_c = self._c_val_type(ct.elem_ty)
                     self._emit_line(f"{sc_ty_c} {sc_c} = ({sc_ty_c})0;")
                     self._contracted_temp_scalars[ct.var_name] = sc_c
-                # Emit each fused loop body in order, aliasing its loop variable to `iv_c`
+                synth_stmts: List[Stmt] = []
                 for lstmt in group.loop_stmts:
                     assert isinstance(lstmt, ForStmt)
-                    self._push_scope()
-                    self._bind_var(
-                        _VarBinding(zc_name=lstmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None)
-                    )
-                    for sub_st in lstmt.body.stmts:
-                        self._emit_stmt(sub_st)
+                    if lstmt.var != primary_var:
+                        iv_alias = IdentExpr(name=primary_var, span=lstmt.span)
+                        self.tc.expr_types[id(iv_alias)] = idx_ty
+                        tmp_expr_ids.append(id(iv_alias))
+                        synth_stmts.append(
+                            LetStmt(
+                                attrs=(),
+                                bind=IdentBind(mult=None, is_mut=False, name=lstmt.var, span=lstmt.span),
+                                type_expr=None,
+                                init=iv_alias,
+                                span=lstmt.span,
+                            )
+                        )
+                    synth_stmts.extend(lstmt.body.stmts)
                     if lstmt.body.tail_expr is not None:
-                        tv = self._emit_expr(lstmt.body.tail_expr)
-                        if tv != "0u":
-                            self._emit_line(f"(void)({tv});")
-                    self._pop_scope(emit_cleanup=True)
+                        synth_stmts.append(ExprStmt(expr=lstmt.body.tail_expr, span=lstmt.body.tail_expr.span))
+                synth_for = ForStmt(
+                    var=primary_var,
+                    start=first_loop.start,
+                    end=first_loop.end,
+                    body=Block(stmts=tuple(synth_stmts), tail_expr=None, span=first_loop.body.span, label=None),
+                    span=first_loop.span,
+                    inclusive=first_loop.inclusive,
+                )
+                self._emit_for_stmt(synth_for)
             finally:
+                for eid in tmp_expr_ids:
+                    self.tc.expr_types.pop(eid, None)
                 self._contracted_temp_scalars = saved_ct
-                self._pop_scope(emit_cleanup=True)
-            self._indent -= 1
-            self._emit_line("}")
             return
 
         if group.kind == "par_for":
