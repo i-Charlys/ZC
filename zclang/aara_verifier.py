@@ -1850,7 +1850,7 @@ class _AaraVerifier:
                 and not _reaches(fn_name, fn_name)
             )
             for p in finfo.params:
-                if not p.by_ref:
+                if not (p.by_ref or isinstance(p.ty, (FixedArrayTy, VarArrayTy, SliceTy))):
                     frame_bytes += checked_static_byte_size(p.ty, self.tc.enums, self.tc.structs)
 
             largest_temp = 0

@@ -11413,9 +11413,9 @@ class _C11Codegen:
             acc = f"{avb.c_name}->{fm}" if avb.is_fixed_array_ptr else f"{avb.c_name}.{fm}"
             pvar = self._fresh_tmp(f"sp_{fname}")
             if key in written_fields_set:
-                self._emit_line(f"float * {restr_q}{pvar} = {acc};")
+                self._emit_line(f"float * {restr_q}{pvar} = (float *)ZC_ASSUME_ALIGNED({acc}, 128);")
             else:
-                self._emit_line(f"const float * {restr_q}{pvar} = {acc};")
+                self._emit_line(f"const float * {restr_q}{pvar} = (const float *)ZC_ASSUME_ALIGNED({acc}, 128);")
             ptr_map[key] = pvar
 
         inv_scalar_c: Dict[int, str] = {}
@@ -11599,6 +11599,518 @@ class _C11Codegen:
         self._indent -= 1
         self._emit_line("}")
 
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
+    def _try_emit_temporal_soa_for_loop(
+        self,
+        stmt: ForStmt,
+        eff_idx_ty: Type,
+        idx_c_ty: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> bool:
+        """Temporal Register-Blocking for `for it in s..e { <lets>; step_soa(...) / for i in 0..N { ... } }`.
+
+        Interchanges the spatial `i` loop outside the temporal `it` loop and promotes
+        the 8-wide SIMD (and scalar epilogue) SoA fields into registers across all `it`
+        iterations, cutting L2/DRAM traffic by up to `e - s`x while preserving exact
+        FMA/IEEE-754 semantics and OOB trap behavior.
+        """
+        if stmt.inclusive or stmt.label or stmt.attrs or stmt.invariants or stmt.decreases is not None:
+            return False
+        it_var = stmt.var
+        if stmt.body.tail_expr is not None:
+            if not isinstance(stmt.body.tail_expr, CallExpr):
+                return False
+            pre_lets = stmt.body.stmts
+            last_st: Any = ExprStmt(expr=stmt.body.tail_expr, span=stmt.body.tail_expr.span)
+        else:
+            if not stmt.body.stmts:
+                return False
+            pre_lets = stmt.body.stmts[:-1]
+            last_st = stmt.body.stmts[-1]
+        pre_let_names: Set[str] = set()
+        for st in pre_lets:
+            if not isinstance(st, LetStmt) or not isinstance(st.bind, IdentBind):
+                return False
+            lname = st.bind.name
+            if lname == it_var or lname in pre_let_names:
+                return False
+            pre_let_names.add(lname)
+
+        def _is_pure_scalar_expr(e: Expr, forbidden_names: Set[str]) -> bool:
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                if e.name in forbidden_names:
+                    return False
+                vb = self._lookup_var(e.name)
+                if vb is not None and self._soa_struct_of(vb.ty) is not None:
+                    return False
+                return True
+            if isinstance(e, UnaryExpr):
+                return _is_pure_scalar_expr(e.operand, forbidden_names)
+            if isinstance(e, BinExpr):
+                if e.op in ("/", "%"):
+                    return False
+                return _is_pure_scalar_expr(e.left, forbidden_names) and _is_pure_scalar_expr(e.right, forbidden_names)
+            if isinstance(e, CastExpr):
+                return _is_pure_scalar_expr(e.expr, forbidden_names)
+            if isinstance(e, IfExpr):
+                if not _is_pure_scalar_expr(e.cond, forbidden_names):
+                    return False
+                if e.then_block.stmts or e.then_block.tail_expr is None:
+                    return False
+                if not _is_pure_scalar_expr(e.then_block.tail_expr, forbidden_names):
+                    return False
+                if isinstance(e.else_branch, Block):
+                    if e.else_branch.stmts or e.else_branch.tail_expr is None:
+                        return False
+                    return _is_pure_scalar_expr(e.else_branch.tail_expr, forbidden_names)
+                if isinstance(e.else_branch, Expr):
+                    return _is_pure_scalar_expr(e.else_branch, forbidden_names)
+                return False
+            return False
+
+        for st in pre_lets:
+            assert isinstance(st, LetStmt)
+            if not _is_pure_scalar_expr(st.init, set()):
+                return False
+
+        inner_for: Optional[ForStmt] = None
+        param_to_caller_arr: Dict[str, str] = {}
+        scalar_param_exprs: Dict[str, Tuple[Type, Expr]] = {}
+        callee_param_names: Set[str] = set()
+
+        if isinstance(last_st, ForStmt):
+            inner_for = last_st
+        elif isinstance(last_st, ExprStmt) and isinstance(last_st.expr, CallExpr):
+            ce = last_st.expr
+            if not isinstance(ce.callee, IdentExpr):
+                return False
+            fn_name = ce.callee.name
+            if self._cur_fn is not None and fn_name == self._cur_fn.name:
+                return False
+            fn_def = self._all_fn_defs_by_name.get(fn_name)
+            fn_info = self.tc.fns.get(fn_name)
+            if fn_def is None or fn_info is None or fn_info.return_type != UNIT_TY:
+                return False
+            if len(fn_info.params) != len(ce.args) or len(fn_def.params) != len(ce.args):
+                return False
+            if fn_def.body.tail_expr is not None or len(fn_def.body.stmts) != 1:
+                return False
+            if not isinstance(fn_def.body.stmts[0], ForStmt):
+                return False
+            inner_for = fn_def.body.stmts[0]
+            for p_ast, p_info, arg_e in zip(fn_def.params, fn_info.params, ce.args):
+                callee_param_names.add(p_ast.name)
+                if self._soa_struct_of(p_info.ty) is not None:
+                    if not isinstance(arg_e, IdentExpr):
+                        return False
+                    vb = self._lookup_var(arg_e.name)
+                    if vb is None or self._soa_struct_of(vb.ty) != self._soa_struct_of(p_info.ty):
+                        return False
+                    param_to_caller_arr[p_ast.name] = arg_e.name
+                else:
+                    if p_info.ty != F32_TY or p_info.is_mut or p_info.by_ref:
+                        return False
+                    if not _is_pure_scalar_expr(arg_e, set()):
+                        return False
+                    scalar_param_exprs[p_ast.name] = (p_info.ty, arg_e)
+        else:
+            return False
+
+        if inner_for.inclusive or inner_for.label or inner_for.attrs or inner_for.invariants or inner_for.decreases is not None:
+            return False
+        if inner_for.body.tail_expr is not None or not inner_for.body.stmts:
+            return False
+        if self._const_int_expr(inner_for.start) != 0:
+            return False
+        iv = inner_for.var
+        if iv == it_var or iv in pre_let_names or iv in callee_param_names:
+            return False
+
+        # Ensure inner_for.end is invariant across `it` and doesn't rely on callee params
+        end_const_hi = self._const_int_expr(inner_for.end)
+        if end_const_hi is None:
+            if not _is_pure_scalar_expr(inner_for.end, {it_var} | pre_let_names | callee_param_names):
+                return False
+
+        soa_arrs: Dict[str, Tuple[_VarBinding, FixedArrayTy, StructDefInfo]] = {}
+        touched_fields: List[Tuple[str, str]] = []
+        touched_set: Set[Tuple[str, str]] = set()
+        read_before_write: Set[Tuple[str, str]] = set()
+        written_fields_set: Set[Tuple[str, str]] = set()
+
+        def _resolve_caller_arr(name: str) -> Optional[str]:
+            if param_to_caller_arr:
+                return param_to_caller_arr.get(name)
+            return name
+
+        def _match_soa_field_at_iv(e: Expr) -> Optional[Tuple[str, str]]:
+            if not (isinstance(e, FieldExpr) and isinstance(e.target, IndexExpr)):
+                return None
+            idx_e = e.target.index
+            if not (isinstance(idx_e, IdentExpr) and idx_e.name == iv):
+                return None
+            arr_e = e.target.target
+            if not isinstance(arr_e, IdentExpr):
+                return None
+            cname = _resolve_caller_arr(arr_e.name)
+            if cname is None:
+                return None
+            vb = self._lookup_var(cname)
+            if vb is None:
+                return None
+            sinfo = self._soa_struct_of(vb.ty)
+            if sinfo is None:
+                return None
+            assert isinstance(vb.ty, FixedArrayTy)
+            finfo = sinfo.field_map.get(e.field)
+            if finfo is None or finfo.ty != F32_TY:
+                return None
+            soa_arrs[cname] = (vb, vb.ty, sinfo)
+            return (cname, e.field)
+
+        def _mentions_iv_or_arr(e: Expr) -> bool:
+            if isinstance(e, IdentExpr):
+                if e.name == iv or e.name in soa_arrs or e.name in param_to_caller_arr:
+                    return True
+                vb = self._lookup_var(e.name)
+                if vb is not None and self._soa_struct_of(vb.ty) is not None:
+                    return True
+                return False
+            if isinstance(e, LitExpr):
+                return False
+            if isinstance(e, UnaryExpr):
+                return _mentions_iv_or_arr(e.operand)
+            if isinstance(e, BinExpr):
+                return _mentions_iv_or_arr(e.left) or _mentions_iv_or_arr(e.right)
+            if isinstance(e, CastExpr):
+                return _mentions_iv_or_arr(e.expr)
+            if isinstance(e, FieldExpr):
+                return _mentions_iv_or_arr(e.target)
+            return True
+
+        def _validate_rhs_f32(e: Expr) -> bool:
+            mf = _match_soa_field_at_iv(e)
+            if mf is not None:
+                if mf not in touched_set:
+                    touched_set.add(mf)
+                    touched_fields.append(mf)
+                if mf not in written_fields_set:
+                    read_before_write.add(mf)
+                return True
+            if isinstance(e, BinExpr) and e.op in ("+", "-", "*"):
+                return _validate_rhs_f32(e.left) and _validate_rhs_f32(e.right)
+            if isinstance(e, UnaryExpr) and e.op == "-":
+                return _validate_rhs_f32(e.operand)
+            if isinstance(e, IdentExpr):
+                if e.name in scalar_param_exprs:
+                    return True
+                if not param_to_caller_arr and not _mentions_iv_or_arr(e):
+                    ty_e = self.tc.type_of(e)
+                    return ty_e == F32_TY
+                return False
+            if isinstance(e, LitExpr):
+                return e.kind == "float" and e.suffix in (None, "f32")
+            if not param_to_caller_arr and not _mentions_iv_or_arr(e):
+                return self.tc.type_of(e) == F32_TY
+            return False
+
+        parsed_stmts: List[Tuple[str, str, Optional[str], Expr]] = []
+        for s in inner_for.body.stmts:
+            if not isinstance(s, AssignStmt) or s.op not in (None, "+", "-", "*"):
+                return False
+            lhs_mf = _match_soa_field_at_iv(s.target)
+            if lhs_mf is None:
+                return False
+            if s.op is not None:
+                if lhs_mf not in touched_set:
+                    touched_set.add(lhs_mf)
+                    touched_fields.append(lhs_mf)
+                if lhs_mf not in written_fields_set:
+                    read_before_write.add(lhs_mf)
+            if not _validate_rhs_f32(s.value):
+                return False
+            if lhs_mf not in touched_set:
+                touched_set.add(lhs_mf)
+                touched_fields.append(lhs_mf)
+            written_fields_set.add(lhs_mf)
+            parsed_stmts.append((lhs_mf[0], lhs_mf[1], s.op, s.value))
+
+        if not soa_arrs or len(touched_fields) > 12:
+            return False
+
+        # Ensure all touched SoA arrays are provably non-aliasing
+        arr_names = sorted(soa_arrs.keys())
+        if len(arr_names) > 1:
+            for i_a in range(len(arr_names)):
+                vb1 = soa_arrs[arr_names[i_a]][0]
+                for j_a in range(i_a + 1, len(arr_names)):
+                    vb2 = soa_arrs[arr_names[j_a]][0]
+                    if vb1.c_name == vb2.c_name:
+                        return False
+                    if vb1.is_fixed_array_ptr and vb2.is_fixed_array_ptr:
+                        p1, p2 = vb1.fn_param_idx, vb2.fn_param_idx
+                        if not (
+                            self._cur_fn is not None
+                            and p1 is not None
+                            and p2 is not None
+                            and (self._cur_fn.name, min(p1, p2), max(p1, p2)) in self._fn_param_disjoint
+                        ):
+                            return False
+
+        min_cap = min(ty.size for _, ty, _ in soa_arrs.values())
+        bounds_proved = end_const_hi is not None and 0 <= end_const_hi <= min_cap
+        if not bounds_proved and not param_to_caller_arr:
+            end_aff = self._extract_affine(inner_for.end)
+            if end_aff is not None and self._farkas_try_upper_const(end_aff, min_cap):
+                bounds_proved = True
+
+        self._emit_line("/* Temporal Register-Blocked SoA Loop (1x DRAM/L2 pass, register-resident `it` loop) */")
+        self._emit_line("{")
+        self._indent += 1
+        self._emit_line(f"if ({start_tmp} < {end_tmp}) {{")
+        self._indent += 1
+        end_n_c = f"INT64_C({end_const_hi})" if end_const_hi is not None else self._emit_expr(inner_for.end)
+        n_var = self._fresh_tmp("tsoa_n")
+        self._emit_line(f"const int64_t {n_var}_i = (int64_t)({end_n_c});")
+        self._emit_line(f"if ({n_var}_i > 0) {{")
+        self._indent += 1
+        self._emit_line(f"const size_t {n_var} = (size_t){n_var}_i;")
+        if not bounds_proved:
+            self._emit_line(
+                f"if (ZC_RT_UNLIKELY({n_var} > (size_t){min_cap}u)) {{ zc_rt_trap(\"temporal soa loop OOB\", (uint64_t){n_var}, {min_cap}u); }}"
+            )
+
+        ptr_map: Dict[Tuple[str, str], str] = {}
+        for aname, fname in touched_fields:
+            key = (aname, fname)
+            avb, _, soa_s = soa_arrs[aname]
+            fm = self._c_field_name(soa_s, fname)
+            acc = f"{avb.c_name}->{fm}" if avb.is_fixed_array_ptr else f"{avb.c_name}.{fm}"
+            pvar = self._fresh_tmp(f"tsp_{fname}")
+            if key in written_fields_set:
+                self._emit_line(f"float * ZC_RESTRICT {pvar} = (float *)ZC_ASSUME_ALIGNED({acc}, 128);")
+            else:
+                self._emit_line(f"const float * ZC_RESTRICT {pvar} = (const float *)ZC_ASSUME_ALIGNED({acc}, 128);")
+            ptr_map[key] = pvar
+
+        idx_v = self._fresh_tmp("tsi")
+        vend_v = self._fresh_tmp("tsvend")
+        self._emit_line(f"size_t {idx_v} = 0u;")
+        self._emit_line(f"const size_t {vend_v} = ({n_var} / 8u) * 8u;")
+
+        def _emit_inner_it_prologue() -> Tuple[str, Dict[str, str], Dict[int, str], Dict[int, str]]:
+            it_c = self._fresh_tmp("tit")
+            self._emit_line(f"for ({idx_c_ty} {it_c} = {start_tmp}; {it_c} < {end_tmp}; ++{it_c}) {{")
+            self._indent += 1
+            self._scopes.append({
+                it_var: _VarBinding(
+                    zc_name=it_var,
+                    c_name=it_c,
+                    ty=eff_idx_ty,
+                    mult=Mult.MANY,
+                    storage=None,
+                )
+            })
+            for st in pre_lets:
+                self._emit_stmt(st)
+            param_c: Dict[str, str] = {}
+            for pname, (pty, arg_e) in scalar_param_exprs.items():
+                pval = self._emit_expr(arg_e)
+                ptmp = self._fresh_tmp(f"tp_{pname}")
+                self._emit_line(f"const float {ptmp} = {pval};")
+                param_c[pname] = ptmp
+                self._scopes[-1][pname] = _VarBinding(
+                    zc_name=pname,
+                    c_name=ptmp,
+                    ty=pty,
+                    mult=Mult.MANY,
+                    storage=None,
+                )
+            inv_sc: Dict[int, str] = {}
+            inv_sp: Dict[int, str] = {}
+            return it_c, param_c, inv_sc, inv_sp
+
+        def _collect_it_invariants(
+            param_c: Dict[str, str],
+            inv_sc: Dict[int, str],
+            inv_sp: Dict[int, str],
+            *,
+            need_splat: bool,
+        ) -> None:
+            def _walk_e(e: Expr, *, split_top_mul: bool = False) -> None:
+                if _match_soa_field_at_iv(e) is not None:
+                    return
+                if split_top_mul and isinstance(e, BinExpr) and e.op == "*":
+                    _walk_e(e.left)
+                    _walk_e(e.right)
+                    return
+                if isinstance(e, BinExpr) and e.op in ("+", "-", "*"):
+                    if _mentions_iv_or_arr(e):
+                        _walk_e(e.left, split_top_mul=(e.op == "+"))
+                        _walk_e(e.right, split_top_mul=(e.op in ("+", "-")))
+                        return
+                if isinstance(e, UnaryExpr) and e.op == "-" and _mentions_iv_or_arr(e):
+                    _walk_e(e.operand)
+                    return
+                if isinstance(e, IdentExpr) and e.name in param_c:
+                    if id(e) not in inv_sc:
+                        inv_sc[id(e)] = param_c[e.name]
+                        if need_splat:
+                            vtmp = self._fresh_tmp("tvsf")
+                            self._emit_line(f"const zc_f32x8 {vtmp} = zc_rt_f32x8_splat({param_c[e.name]});")
+                            inv_sp[id(e)] = vtmp
+                    return
+                if id(e) not in inv_sc:
+                    sval = self._emit_expr(e)
+                    stmp = self._fresh_tmp("tsf")
+                    self._emit_line(f"const float {stmp} = {sval};")
+                    inv_sc[id(e)] = stmp
+                    if need_splat:
+                        vtmp = self._fresh_tmp("tvsf")
+                        self._emit_line(f"const zc_f32x8 {vtmp} = zc_rt_f32x8_splat({stmp});")
+                        inv_sp[id(e)] = vtmp
+
+            for _, _, op_s, rhs_e in parsed_stmts:
+                _walk_e(rhs_e, split_top_mul=(op_s in ("+", "-")))
+
+        # 1. SIMD 8-wide register-blocked loop
+        self._emit_line(f"for (; {idx_v} < {vend_v}; {idx_v} += 8u) {{")
+        self._indent += 1
+        simd_regs: Dict[Tuple[str, str], str] = {}
+        for key in touched_fields:
+            rvar = self._fresh_tmp(f"tr_{key[1]}")
+            if key in read_before_write:
+                self._emit_line(f"zc_f32x8 {rvar} = zc_rt_f32x8_load_f32({ptr_map[key]} + {idx_v});")
+            else:
+                self._emit_line(f"zc_f32x8 {rvar} = zc_rt_f32x8_splat(0.0f);")
+            simd_regs[key] = rvar
+
+        _, param_c, inv_sc, inv_sp = _emit_inner_it_prologue()
+        _collect_it_invariants(param_c, inv_sc, inv_sp, need_splat=True)
+
+        def _emit_t_simd_expr(e: Expr) -> str:
+            mf = _match_soa_field_at_iv(e)
+            if mf is not None:
+                return simd_regs[mf]
+            if id(e) in inv_sp:
+                return inv_sp[id(e)]
+            if isinstance(e, UnaryExpr) and e.op == "-":
+                return f"zc_rt_f32x8_neg({_emit_t_simd_expr(e.operand)})"
+            if isinstance(e, BinExpr):
+                if e.op == "+":
+                    if isinstance(e.left, BinExpr) and e.left.op == "*":
+                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.left.left)}, {_emit_t_simd_expr(e.left.right)}, {_emit_t_simd_expr(e.right)})"
+                    if isinstance(e.right, BinExpr) and e.right.op == "*":
+                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.right.left)}, {_emit_t_simd_expr(e.right.right)}, {_emit_t_simd_expr(e.left)})"
+                    return f"zc_rt_f32x8_add({_emit_t_simd_expr(e.left)}, {_emit_t_simd_expr(e.right)})"
+                if e.op == "-":
+                    if isinstance(e.right, BinExpr) and e.right.op == "*":
+                        return f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(e.right.left)}), {_emit_t_simd_expr(e.right.right)}, {_emit_t_simd_expr(e.left)})"
+                    return f"zc_rt_f32x8_sub({_emit_t_simd_expr(e.left)}, {_emit_t_simd_expr(e.right)})"
+                if e.op == "*":
+                    return f"zc_rt_f32x8_mul({_emit_t_simd_expr(e.left)}, {_emit_t_simd_expr(e.right)})"
+            raise AssertionError("unreachable in temporal SoA SIMD expr")
+
+        for aname, fname, op, rhs_e in parsed_stmts:
+            key = (aname, fname)
+            rvar = simd_regs[key]
+            if op is None:
+                res_c = _emit_t_simd_expr(rhs_e)
+            elif op == "+" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
+                res_c = f"zc_rt_f32x8_fma({_emit_t_simd_expr(rhs_e.left)}, {_emit_t_simd_expr(rhs_e.right)}, {rvar})"
+            elif op == "-" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
+                res_c = f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(rhs_e.left)}), {_emit_t_simd_expr(rhs_e.right)}, {rvar})"
+            elif op == "+":
+                res_c = f"zc_rt_f32x8_add({rvar}, {_emit_t_simd_expr(rhs_e)})"
+            elif op == "-":
+                res_c = f"zc_rt_f32x8_sub({rvar}, {_emit_t_simd_expr(rhs_e)})"
+            else:
+                res_c = f"zc_rt_f32x8_mul({rvar}, {_emit_t_simd_expr(rhs_e)})"
+            self._emit_line(f"{rvar} = {res_c};")
+
+        self._scopes.pop()
+        self._indent -= 1
+        self._emit_line("}")
+        for key in touched_fields:
+            if key in written_fields_set:
+                self._emit_line(f"zc_rt_f32x8_store_f32({ptr_map[key]} + {idx_v}, {simd_regs[key]});")
+        self._indent -= 1
+        self._emit_line("}")
+
+        # 2. Scalar register-blocked epilogue
+        self._emit_line(f"for (; {idx_v} < {n_var}; ++{idx_v}) {{")
+        self._indent += 1
+        sc_regs: Dict[Tuple[str, str], str] = {}
+        for key in touched_fields:
+            svar = self._fresh_tmp(f"tsr_{key[1]}")
+            if key in read_before_write:
+                self._emit_line(f"float {svar} = {ptr_map[key]}[{idx_v}];")
+            else:
+                self._emit_line(f"float {svar} = 0.0f;")
+            sc_regs[key] = svar
+
+        _, param_c_s, inv_sc_s, inv_sp_s = _emit_inner_it_prologue()
+        _collect_it_invariants(param_c_s, inv_sc_s, inv_sp_s, need_splat=False)
+
+        def _emit_t_scalar_expr(e: Expr) -> str:
+            mf = _match_soa_field_at_iv(e)
+            if mf is not None:
+                return sc_regs[mf]
+            if id(e) in inv_sc_s:
+                return inv_sc_s[id(e)]
+            if isinstance(e, UnaryExpr) and e.op == "-":
+                return f"(-({_emit_t_scalar_expr(e.operand)}))"
+            if isinstance(e, BinExpr):
+                if e.op == "+":
+                    if isinstance(e.left, BinExpr) and e.left.op == "*":
+                        return f"fmaf({_emit_t_scalar_expr(e.left.left)}, {_emit_t_scalar_expr(e.left.right)}, {_emit_t_scalar_expr(e.right)})"
+                    if isinstance(e.right, BinExpr) and e.right.op == "*":
+                        return f"fmaf({_emit_t_scalar_expr(e.right.left)}, {_emit_t_scalar_expr(e.right.right)}, {_emit_t_scalar_expr(e.left)})"
+                    return f"({_emit_t_scalar_expr(e.left)} + {_emit_t_scalar_expr(e.right)})"
+                if e.op == "-":
+                    if isinstance(e.right, BinExpr) and e.right.op == "*":
+                        return f"fmaf(-({_emit_t_scalar_expr(e.right.left)}), {_emit_t_scalar_expr(e.right.right)}, {_emit_t_scalar_expr(e.left)})"
+                    return f"({_emit_t_scalar_expr(e.left)} - {_emit_t_scalar_expr(e.right)})"
+                if e.op == "*":
+                    return f"({_emit_t_scalar_expr(e.left)} * {_emit_t_scalar_expr(e.right)})"
+            raise AssertionError("unreachable in temporal SoA scalar expr")
+
+        for aname, fname, op, rhs_e in parsed_stmts:
+            key = (aname, fname)
+            svar = sc_regs[key]
+            if op is None:
+                res_s = _emit_t_scalar_expr(rhs_e)
+            elif op == "+" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
+                res_s = f"fmaf({_emit_t_scalar_expr(rhs_e.left)}, {_emit_t_scalar_expr(rhs_e.right)}, {svar})"
+            elif op == "-" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
+                res_s = f"fmaf(-({_emit_t_scalar_expr(rhs_e.left)}), {_emit_t_scalar_expr(rhs_e.right)}, {svar})"
+            elif op == "+":
+                res_s = f"({svar} + {_emit_t_scalar_expr(rhs_e)})"
+            elif op == "-":
+                res_s = f"({svar} - {_emit_t_scalar_expr(rhs_e)})"
+            else:
+                res_s = f"({svar} * {_emit_t_scalar_expr(rhs_e)})"
+            self._emit_line(f"{svar} = {res_s};")
+
+        self._scopes.pop()
+        self._indent -= 1
+        self._emit_line("}")
+        for key in touched_fields:
+            if key in written_fields_set:
+                self._emit_line(f"{ptr_map[key]}[{idx_v}] = {sc_regs[key]};")
+        self._indent -= 1
+        self._emit_line("}")
+
+        self._indent -= 1
+        self._emit_line("}")
         self._indent -= 1
         self._emit_line("}")
         self._indent -= 1
@@ -11789,6 +12301,9 @@ class _C11Codegen:
 
         if stmt.inclusive:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, dict(self._loop_var_ranges))
+            return
+
+        if self._try_emit_temporal_soa_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp):
             return
 
         if self._try_emit_soa_simd_for_loop(stmt, const_lo, const_hi, start_tmp, end_tmp):
