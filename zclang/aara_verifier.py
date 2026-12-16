@@ -15,6 +15,8 @@ Implements Milestone M3b (`docs/syntax.md`):
 
 from __future__ import annotations
 
+import dataclasses
+
 from dataclasses import dataclass
 from fractions import Fraction
 import math
@@ -1803,10 +1805,50 @@ class _AaraVerifier:
         local_frame: Dict[str, int] = {}
         local_const_bss = 0
 
+        # Mirror codegen_c11 `_fn_can_use_static_storage` conservatively: fixed arrays
+        # >= 4 KiB in non-recursive, non-exported functions of programs without any
+        # parallel/spawn construct are emitted as `static` `.bss`, not on the C stack.
+        def _reaches(src: str, dst: str) -> bool:
+            seen: Set[str] = set()
+            todo = list(adj.get(src, ()))
+            while todo:
+                c = todo.pop()
+                if c == dst:
+                    return True
+                if c not in seen:
+                    seen.add(c)
+                    todo.extend(adj.get(c, ()))
+            return False
+
+        has_parallel = False
+        for fd in self.fn_defs.values():
+            stack_n: List[Any] = [fd.body]
+            while stack_n and not has_parallel:
+                n = stack_n.pop()
+                cls = type(n).__name__
+                if cls.startswith("Par") or "Spawn" in cls or "Closure" in cls:
+                    has_parallel = True
+                    break
+                if dataclasses.is_dataclass(n):
+                    for f in dataclasses.fields(n):
+                        v = getattr(n, f.name)
+                        if isinstance(v, (list, tuple)):
+                            stack_n.extend(x for x in v if dataclasses.is_dataclass(x))
+                        elif dataclasses.is_dataclass(v):
+                            stack_n.append(v)
+            if has_parallel:
+                break
+
         for fn_name in ordered:
             fdef = self.fn_defs[fn_name]
             finfo = self.tc.fns[fn_name]
             frame_bytes = _FRAME_CALL_BYTES
+            promotes_static = (
+                not has_parallel
+                and not fdef.is_pub
+                and fdef.extern_abi is None
+                and not _reaches(fn_name, fn_name)
+            )
             for p in finfo.params:
                 if not p.by_ref:
                     frame_bytes += checked_static_byte_size(p.ty, self.tc.enums, self.tc.structs)
@@ -1879,6 +1921,8 @@ class _AaraVerifier:
                             if st.is_const:
                                 if isinstance(bty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
                                     local_const_bss += bsz
+                            elif promotes_static and isinstance(bty, FixedArrayTy) and bsz >= 4096:
+                                local_const_bss += bsz
                             else:
                                 frame_bytes += bsz
                         _scan_expr_temps(st.init, is_let_init=True)
