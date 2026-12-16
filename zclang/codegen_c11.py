@@ -5083,6 +5083,7 @@ class _C11Codegen:
                 "/* Brique 8: Conflict-Free SoA",
                 "/* [ZC 2D L1-TILE",
                 "/* [ZC STRIDE-FILL 4x]",
+                "/* [ZC BUTTERFLY RADIX-8",
                 "zc_f32x8",
                 "zc_f64x4",
             )
@@ -9980,7 +9981,260 @@ class _C11Codegen:
         self._emit_line("}")
         return True
 
-    def _emit_while_stmt(self, stmt: WhileStmt) -> None:
+    def _try_emit_butterfly_radix8_while(
+        self, stmt: WhileStmt, mut_names: Set[str]
+    ) -> bool:
+        """Fuse power-of-2 butterfly loop nests (h=1,2,4) into a Radix-8 register-tiled pass."""
+        if (
+            self.backend == "compcert"
+            or stmt.label is not None
+            or stmt.cond_inits
+            or stmt.body.tail_expr is not None
+            or self._loop_frames
+        ):
+            return False
+        if not (isinstance(stmt.cond, BinExpr) and stmt.cond.op == "<" and isinstance(stmt.cond.left, IdentExpr)):
+            return False
+        h_name = stmt.cond.left.name
+        h_vb = self._lookup_var(h_name)
+        if h_vb is None or h_vb.ty not in (I64_TY, U64_TY, I32_TY, U32_TY) or h_vb.is_pointer_param:
+            return False
+        lim_expr = stmt.cond.right
+
+        # Match outer body: [optional step := h*2|h<<1], i := 0, while i < lim { ... }, h = ...
+        stmts = stmt.body.stmts
+        idx_s = 0
+        step_name: Optional[str] = None
+        def _bf_let_name(st: Stmt) -> Optional[str]:
+            return getattr(st.bind, "name", None) if isinstance(st, LetStmt) else None
+
+        if idx_s < len(stmts) and isinstance(stmts[idx_s], LetStmt):
+            vd = stmts[idx_s]
+            if isinstance(vd.init, BinExpr) and (
+                (vd.init.op == "*" and isinstance(vd.init.left, IdentExpr) and vd.init.left.name == h_name and isinstance(vd.init.right, LitExpr) and vd.init.right.value == 2)
+                or (vd.init.op == "<<" and isinstance(vd.init.left, IdentExpr) and vd.init.left.name == h_name and isinstance(vd.init.right, LitExpr) and vd.init.right.value == 1)
+            ):
+                step_name = _bf_let_name(vd)
+                if step_name is None:
+                    return False
+                idx_s += 1
+        if idx_s + 2 >= len(stmts):
+            return False
+        i_decl = stmts[idx_s]
+        mid_while = stmts[idx_s + 1]
+        h_upd = stmts[idx_s + 2]
+        if idx_s + 3 != len(stmts):
+            return False
+        i_name = _bf_let_name(i_decl)
+        if i_name is None or not (isinstance(i_decl, LetStmt) and isinstance(i_decl.init, LitExpr) and i_decl.init.value == 0):
+            return False
+        if not isinstance(mid_while, WhileStmt) or mid_while.cond_inits or mid_while.body.tail_expr is not None:
+            return False
+        if not (isinstance(mid_while.cond, BinExpr) and mid_while.cond.op == "<" and isinstance(mid_while.cond.left, IdentExpr) and mid_while.cond.left.name == i_name):
+            return False
+        if mid_while.cond.right != lim_expr:
+            return False
+
+        # Verify h_upd doubles h_name
+        h_doubled = False
+        if isinstance(h_upd, AssignStmt) and isinstance(h_upd.target, IdentExpr) and h_upd.target.name == h_name:
+            if h_upd.op == "*" and isinstance(h_upd.value, LitExpr) and h_upd.value.value == 2:
+                h_doubled = True
+            elif h_upd.op == "<<" and isinstance(h_upd.value, LitExpr) and h_upd.value.value == 1:
+                h_doubled = True
+            elif h_upd.op is None:
+                if step_name is not None and isinstance(h_upd.value, IdentExpr) and h_upd.value.name == step_name:
+                    h_doubled = True
+                elif isinstance(h_upd.value, BinExpr) and (
+                    (h_upd.value.op == "*" and isinstance(h_upd.value.left, IdentExpr) and h_upd.value.left.name == h_name and isinstance(h_upd.value.right, LitExpr) and h_upd.value.right.value == 2)
+                    or (h_upd.value.op == "<<" and isinstance(h_upd.value.left, IdentExpr) and h_upd.value.left.name == h_name and isinstance(h_upd.value.right, LitExpr) and h_upd.value.right.value == 1)
+                ):
+                    h_doubled = True
+        if not h_doubled:
+            return False
+
+        # Match middle while body: [ForStmt(j in 0..h), i += step]
+        if len(mid_while.body.stmts) != 2:
+            return False
+        inner_for, i_upd = mid_while.body.stmts
+        if not (isinstance(inner_for, ForStmt) and not inner_for.inclusive and inner_for.body.tail_expr is None):
+            return False
+        if not (isinstance(inner_for.start, LitExpr) and inner_for.start.value == 0 and isinstance(inner_for.end, IdentExpr) and inner_for.end.name == h_name):
+            return False
+        j_name = inner_for.var
+        i_step_ok = False
+        if isinstance(i_upd, AssignStmt) and isinstance(i_upd.target, IdentExpr) and i_upd.target.name == i_name and i_upd.op == "+":
+            if step_name is not None and isinstance(i_upd.value, IdentExpr) and i_upd.value.name == step_name:
+                i_step_ok = True
+            elif isinstance(i_upd.value, BinExpr) and (
+                (i_upd.value.op == "*" and isinstance(i_upd.value.left, IdentExpr) and i_upd.value.left.name == h_name and isinstance(i_upd.value.right, LitExpr) and i_upd.value.right.value == 2)
+                or (i_upd.value.op == "<<" and isinstance(i_upd.value.left, IdentExpr) and i_upd.value.left.name == h_name and isinstance(i_upd.value.right, LitExpr) and i_upd.value.right.value == 1)
+            ):
+                i_step_ok = True
+        if not i_step_ok:
+            return False
+
+        # Match inner for body: u := arr[i+j]; v := arr[i+j+h]; arr[i+j] = u + v; arr[i+j+h] = u - v
+        if len(inner_for.body.stmts) != 4:
+            return False
+        s0, s1, s2, s3 = inner_for.body.stmts
+        s0_name = _bf_let_name(s0)
+        s1_name = _bf_let_name(s1)
+        if s0_name is None or s1_name is None or not (isinstance(s0, LetStmt) and isinstance(s1, LetStmt) and isinstance(s2, AssignStmt) and isinstance(s3, AssignStmt)):
+            return False
+        if not (isinstance(s0.init, IndexExpr) and isinstance(s1.init, IndexExpr) and isinstance(s2.target, IndexExpr) and isinstance(s3.target, IndexExpr)):
+            return False
+        if s2.op is not None or s3.op is not None:
+            return False
+        if not (isinstance(s0.init.target, IdentExpr) and isinstance(s1.init.target, IdentExpr) and isinstance(s2.target.target, IdentExpr) and isinstance(s3.target.target, IdentExpr)):
+            return False
+        arr_name = s0.init.target.name
+        if not (s1.init.target.name == arr_name and s2.target.target.name == arr_name and s3.target.target.name == arr_name):
+            return False
+        def _collect_add_terms(e: Expr) -> Optional[List[str]]:
+            if isinstance(e, IdentExpr):
+                return [e.name]
+            if isinstance(e, BinExpr) and e.op in ("+", "+%"):
+                lt = _collect_add_terms(e.left)
+                rt = _collect_add_terms(e.right)
+                if lt is not None and rt is not None:
+                    return lt + rt
+            return None
+
+        t_a = _collect_add_terms(s0.init.index)
+        t_b = _collect_add_terms(s1.init.index)
+        t_a2 = _collect_add_terms(s2.target.index)
+        t_b2 = _collect_add_terms(s3.target.index)
+        if (
+            t_a is None
+            or t_b is None
+            or t_a2 is None
+            or t_b2 is None
+            or sorted(t_a) != sorted([i_name, j_name])
+            or sorted(t_a2) != sorted([i_name, j_name])
+            or sorted(t_b) != sorted([i_name, j_name, h_name])
+            or sorted(t_b2) != sorted([i_name, j_name, h_name])
+        ):
+            return False
+        if not (isinstance(s2.value, BinExpr) and isinstance(s3.value, BinExpr)):
+            return False
+        if s2.value.op not in ("+", "+%") or s3.value.op not in ("-", "-%"):
+            return False
+        if not (isinstance(s2.value.left, IdentExpr) and s2.value.left.name == s0_name and isinstance(s2.value.right, IdentExpr) and s2.value.right.name == s1_name):
+            return False
+        if not (isinstance(s3.value.left, IdentExpr) and s3.value.left.name == s0_name and isinstance(s3.value.right, IdentExpr) and s3.value.right.name == s1_name):
+            return False
+
+        arr_vb = self._lookup_var(arr_name)
+        if arr_vb is None or not isinstance(arr_vb.ty, (FixedArrayTy, SliceTy, VarArrayTy)):
+            return False
+        elem_ty = arr_vb.ty.elem
+        if elem_ty not in (F32_TY, F64_TY, I64_TY, U64_TY, I32_TY, U32_TY):
+            return False
+        is_float = elem_ty in (F32_TY, F64_TY)
+        is_wrap = (s2.value.op == "+%" and s3.value.op == "-%")
+        if not is_float and not is_wrap and elem_ty not in (I64_TY, I32_TY, U64_TY, U32_TY):
+            return False
+        # Require checked i64/i32 to use floats or wrapping +%/-% for lock-free Radix-8 registers
+        if not is_float and not is_wrap and elem_ty in (I64_TY, I32_TY):
+            return False
+
+        elem_c = self._c_val_type(elem_ty)
+        u_elem_c = {I64_TY: "uint64_t", U64_TY: "uint64_t", I32_TY: "uint32_t", U32_TY: "uint32_t"}.get(elem_ty, elem_c)
+        if isinstance(arr_vb.ty, FixedArrayTy):
+            if arr_vb.is_fixed_array_byte_ptr:
+                return False
+            ptr_expr = arr_vb.c_name if arr_vb.is_fixed_array_ptr else f"{arr_vb.c_name}.data"
+            len_expr = f"((size_t){arr_vb.ty.size}u)"
+            ptr_nonnull = f"({ptr_expr} != NULL)" if arr_vb.is_fixed_array_ptr else None
+        elif isinstance(arr_vb.ty, SliceTy):
+            if not self._slice_has_typed_field(elem_ty):
+                return False
+            ptr_expr = f"({arr_vb.c_name}.typed)"
+            len_expr = f"((size_t){arr_vb.c_name}.len)"
+            ptr_nonnull = f"({ptr_expr} != NULL)"
+        else:
+            return False
+
+        lim_c = self._emit_expr(lim_expr)
+        n_tmp = self._fresh_tmp("bf_n")
+        p_tmp = self._fresh_tmp("bf_p")
+        base_tmp = self._fresh_tmp("bf_base")
+        j_tmp = self._fresh_tmp("bf_j")
+        half_tmp = self._fresh_tmp("bf_half")
+        step_tmp = self._fresh_tmp("bf_step")
+
+        def _add_c(a: str, b: str) -> str:
+            if is_float:
+                return f"({a} + {b})"
+            return f"({elem_c})(({u_elem_c})({a}) + ({u_elem_c})({b}))"
+
+        def _sub_c(a: str, b: str) -> str:
+            if is_float:
+                return f"({a} - {b})"
+            return f"({elem_c})(({u_elem_c})({a}) - ({u_elem_c})({b}))"
+
+        cond_parts = [f"({h_vb.c_name} == 1)", f"({n_tmp} >= 8u)", f"(({n_tmp} & ({n_tmp} - 1u)) == 0u)", f"({n_tmp} <= {len_expr})"]
+        if ptr_nonnull:
+            cond_parts.insert(0, ptr_nonnull)
+        guard_c = " && ".join(cond_parts)
+
+        self._emit_line("/* [ZC BUTTERFLY RADIX-8 REGISTER-TILE] 3-stage fused butterfly */")
+        self._emit_line("{")
+        self._indent += 1
+        self._emit_line(f"const size_t {n_tmp} = (size_t)({lim_c});")
+        self._emit_line(f"if (ZC_RT_LIKELY({guard_c})) {{")
+        self._indent += 1
+        self._emit_line(f"{elem_c} * ZC_RESTRICT {p_tmp} = {ptr_expr};")
+        self._emit_line(f"for (size_t {base_tmp} = 0u; {base_tmp} < {n_tmp}; {base_tmp} += 8u) {{")
+        self._indent += 1
+        self._emit_line(f"{elem_c} x0 = {p_tmp}[{base_tmp} + 0u], x1 = {p_tmp}[{base_tmp} + 1u];")
+        self._emit_line(f"{elem_c} x2 = {p_tmp}[{base_tmp} + 2u], x3 = {p_tmp}[{base_tmp} + 3u];")
+        self._emit_line(f"{elem_c} x4 = {p_tmp}[{base_tmp} + 4u], x5 = {p_tmp}[{base_tmp} + 5u];")
+        self._emit_line(f"{elem_c} x6 = {p_tmp}[{base_tmp} + 6u], x7 = {p_tmp}[{base_tmp} + 7u];")
+        self._emit_line(f"{elem_c} s0 = {_add_c('x0', 'x1')}, d0 = {_sub_c('x0', 'x1')};")
+        self._emit_line(f"{elem_c} s1 = {_add_c('x2', 'x3')}, d1 = {_sub_c('x2', 'x3')};")
+        self._emit_line(f"{elem_c} s2 = {_add_c('x4', 'x5')}, d2 = {_sub_c('x4', 'x5')};")
+        self._emit_line(f"{elem_c} s3 = {_add_c('x6', 'x7')}, d3 = {_sub_c('x6', 'x7')};")
+        self._emit_line(f"x0 = {_add_c('s0', 's1')}; x2 = {_sub_c('s0', 's1')};")
+        self._emit_line(f"x1 = {_add_c('d0', 'd1')}; x3 = {_sub_c('d0', 'd1')};")
+        self._emit_line(f"x4 = {_add_c('s2', 's3')}; x6 = {_sub_c('s2', 's3')};")
+        self._emit_line(f"x5 = {_add_c('d2', 'd3')}; x7 = {_sub_c('d2', 'd3')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 0u] = {_add_c('x0', 'x4')}; {p_tmp}[{base_tmp} + 4u] = {_sub_c('x0', 'x4')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 1u] = {_add_c('x1', 'x5')}; {p_tmp}[{base_tmp} + 5u] = {_sub_c('x1', 'x5')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 2u] = {_add_c('x2', 'x6')}; {p_tmp}[{base_tmp} + 6u] = {_sub_c('x2', 'x6')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 3u] = {_add_c('x3', 'x7')}; {p_tmp}[{base_tmp} + 7u] = {_sub_c('x3', 'x7')};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"for (size_t {half_tmp} = 8u; {half_tmp} < {n_tmp}; {half_tmp} <<= 1u) {{")
+        self._indent += 1
+        self._emit_line(f"const size_t {step_tmp} = {half_tmp} << 1u;")
+        self._emit_line(f"for (size_t {base_tmp} = 0u; {base_tmp} < {n_tmp}; {base_tmp} += {step_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"for (size_t {j_tmp} = 0u; {j_tmp} < {half_tmp}; ++{j_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"{elem_c} u = {p_tmp}[{base_tmp} + {j_tmp}];")
+        self._emit_line(f"{elem_c} v = {p_tmp}[{base_tmp} + {j_tmp} + {half_tmp}];")
+        self._emit_line(f"{p_tmp}[{base_tmp} + {j_tmp}] = {_add_c('u', 'v')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + {j_tmp} + {half_tmp}] = {_sub_c('u', 'v')};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"{h_vb.c_name} = ({h_vb.c_name} > 0 || 1) ? ({self._c_type(h_vb.ty)}){n_tmp} : {h_vb.c_name};")
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._emit_while_stmt(stmt, allow_butterfly=False)
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
+    def _emit_while_stmt(self, stmt: WhileStmt, *, allow_butterfly: bool = True) -> None:
         mut_names, inc_steps = self._collect_mutated_in_block(stmt.body)
         for ci in stmt.cond_inits:
             ci_muts, _ = self._collect_mutated_in_expr(ci.init)
@@ -10067,6 +10321,10 @@ class _C11Codegen:
 
         # Wave 12: General-purpose, strictly fail-closed 4x constant-stride fill unroller
         if self._try_emit_stride_fill_while(stmt, mut_names, loop_entry_gs):
+            return
+
+        # Wave 13: Register-tiled Radix-8 butterfly loop fusion (FWHT / ButterflyQuant)
+        if allow_butterfly and self._try_emit_butterfly_radix8_while(stmt, mut_names):
             return
 
         # Wave 2 (#16): Monotonic `while i < end { ... i += k }` (or `<=`) induction pointer hoisting + BCE
@@ -12646,7 +12904,251 @@ class _C11Codegen:
         _walk_e(body, set(), outer_ranges)
         return soa_acc, disq_soa
 
+    def _try_emit_butterfly_radix8_for_loop(
+        self,
+        stmt: ForStmt,
+        const_lo: Optional[int],
+        const_hi: Optional[int],
+    ) -> bool:
+        """Fuse AARA-clean `for stage in 0..K` butterfly nests (stages 0..2) into Radix-8 registers."""
+        if (
+            self.backend == "compcert"
+            or stmt.inclusive
+            or stmt.body.tail_expr is not None
+            or const_lo != 0
+            or const_hi is None
+            or const_hi < 3
+            or const_hi > 20
+        ):
+            return False
+        n_val = 1 << const_hi
+        stage_name = stmt.var
+        stmts = stmt.body.stmts
+        if len(stmts) != 4:
+            return False
+        def _bf_let_name(st: Stmt) -> Optional[str]:
+            return getattr(st.bind, "name", None) if isinstance(st, LetStmt) else None
+
+        h_decl, step_decl, blk_decl, blk_for = stmts
+        h_name = _bf_let_name(h_decl)
+        step_name = _bf_let_name(step_decl)
+        blocks_name = _bf_let_name(blk_decl)
+        if h_name is None or step_name is None or blocks_name is None or not isinstance(blk_for, ForStmt):
+            return False
+        # h := 1 << stage
+        if not (isinstance(h_decl, LetStmt) and isinstance(h_decl.init, BinExpr) and h_decl.init.op == "<<" and isinstance(h_decl.init.left, LitExpr) and h_decl.init.left.value == 1 and isinstance(h_decl.init.right, IdentExpr) and h_decl.init.right.name == stage_name):
+            return False
+        # step := h << 1 | h * 2
+        if not (
+            isinstance(step_decl, LetStmt)
+            and isinstance(step_decl.init, BinExpr)
+            and isinstance(step_decl.init.left, IdentExpr)
+            and step_decl.init.left.name == h_name
+            and isinstance(step_decl.init.right, LitExpr)
+            and ((step_decl.init.op == "<<" and step_decl.init.right.value == 1) or (step_decl.init.op == "*" and step_decl.init.right.value == 2))
+        ):
+            return False
+        # blocks := N >> (stage + 1)
+        if not (
+            isinstance(blk_decl, LetStmt)
+            and isinstance(blk_decl.init, BinExpr)
+            and blk_decl.init.op == ">>"
+            and isinstance(blk_decl.init.left, LitExpr)
+            and blk_decl.init.left.value == n_val
+            and isinstance(blk_decl.init.right, BinExpr)
+            and blk_decl.init.right.op == "+"
+            and isinstance(blk_decl.init.right.left, IdentExpr)
+            and blk_decl.init.right.left.name == stage_name
+            and isinstance(blk_decl.init.right.right, LitExpr)
+            and blk_decl.init.right.right.value == 1
+        ):
+            return False
+        # for blk in 0..blocks
+        if not (
+            not blk_for.inclusive
+            and blk_for.body.tail_expr is None
+            and isinstance(blk_for.start, LitExpr)
+            and blk_for.start.value == 0
+            and isinstance(blk_for.end, IdentExpr)
+            and blk_for.end.name == blocks_name
+            and len(blk_for.body.stmts) == 2
+        ):
+            return False
+        blk_name = blk_for.var
+        i_decl, inner_for = blk_for.body.stmts
+        i_name = _bf_let_name(i_decl)
+        if i_name is None or not (isinstance(i_decl, LetStmt) and isinstance(inner_for, ForStmt)):
+            return False
+        if not (
+            isinstance(i_decl.init, BinExpr)
+            and i_decl.init.op == "*"
+            and (
+                (isinstance(i_decl.init.left, IdentExpr) and i_decl.init.left.name == blk_name and isinstance(i_decl.init.right, IdentExpr) and i_decl.init.right.name == step_name)
+                or (isinstance(i_decl.init.right, IdentExpr) and i_decl.init.right.name == blk_name and isinstance(i_decl.init.left, IdentExpr) and i_decl.init.left.name == step_name)
+            )
+        ):
+            return False
+        if not (
+            not inner_for.inclusive
+            and inner_for.body.tail_expr is None
+            and isinstance(inner_for.start, LitExpr)
+            and inner_for.start.value == 0
+            and isinstance(inner_for.end, IdentExpr)
+            and inner_for.end.name == h_name
+            and len(inner_for.body.stmts) == 4
+        ):
+            return False
+        j_name = inner_for.var
+        s0, s1, s2, s3 = inner_for.body.stmts
+        s0_name = _bf_let_name(s0)
+        s1_name = _bf_let_name(s1)
+        if s0_name is None or s1_name is None or not (isinstance(s0, LetStmt) and isinstance(s1, LetStmt) and isinstance(s2, AssignStmt) and isinstance(s3, AssignStmt)):
+            return False
+        if not (isinstance(s0.init, IndexExpr) and isinstance(s1.init, IndexExpr) and isinstance(s2.target, IndexExpr) and isinstance(s3.target, IndexExpr)):
+            return False
+        if s2.op is not None or s3.op is not None:
+            return False
+        if not (isinstance(s0.init.target, IdentExpr) and isinstance(s1.init.target, IdentExpr) and isinstance(s2.target.target, IdentExpr) and isinstance(s3.target.target, IdentExpr)):
+            return False
+        arr_name = s0.init.target.name
+        if not (s1.init.target.name == arr_name and s2.target.target.name == arr_name and s3.target.target.name == arr_name):
+            return False
+        def _collect_add_terms(e: Expr) -> Optional[List[str]]:
+            if isinstance(e, IdentExpr):
+                return [e.name]
+            if isinstance(e, BinExpr) and e.op in ("+", "+%"):
+                lt = _collect_add_terms(e.left)
+                rt = _collect_add_terms(e.right)
+                if lt is not None and rt is not None:
+                    return lt + rt
+            return None
+
+        t_a = _collect_add_terms(s0.init.index)
+        t_b = _collect_add_terms(s1.init.index)
+        t_a2 = _collect_add_terms(s2.target.index)
+        t_b2 = _collect_add_terms(s3.target.index)
+        if (
+            t_a is None
+            or t_b is None
+            or t_a2 is None
+            or t_b2 is None
+            or sorted(t_a) != sorted([i_name, j_name])
+            or sorted(t_a2) != sorted([i_name, j_name])
+            or sorted(t_b) != sorted([i_name, j_name, h_name])
+            or sorted(t_b2) != sorted([i_name, j_name, h_name])
+        ):
+            return False
+        if not (isinstance(s2.value, BinExpr) and isinstance(s3.value, BinExpr)):
+            return False
+        if s2.value.op not in ("+", "+%") or s3.value.op not in ("-", "-%"):
+            return False
+        if not (isinstance(s2.value.left, IdentExpr) and s2.value.left.name == s0_name and isinstance(s2.value.right, IdentExpr) and s2.value.right.name == s1_name):
+            return False
+        if not (isinstance(s3.value.left, IdentExpr) and s3.value.left.name == s0_name and isinstance(s3.value.right, IdentExpr) and s3.value.right.name == s1_name):
+            return False
+
+        arr_vb = self._lookup_var(arr_name)
+        if arr_vb is None or not isinstance(arr_vb.ty, (FixedArrayTy, SliceTy, VarArrayTy)):
+            return False
+        elem_ty = arr_vb.ty.elem
+        if elem_ty not in (F32_TY, F64_TY, I64_TY, U64_TY, I32_TY, U32_TY):
+            return False
+        is_float = elem_ty in (F32_TY, F64_TY)
+        is_wrap = (s2.value.op == "+%" and s3.value.op == "-%")
+        if not is_float and not is_wrap and elem_ty in (I64_TY, I32_TY):
+            return False
+
+        elem_c = self._c_val_type(elem_ty)
+        u_elem_c = {I64_TY: "uint64_t", U64_TY: "uint64_t", I32_TY: "uint32_t", U32_TY: "uint32_t"}.get(elem_ty, elem_c)
+        if isinstance(arr_vb.ty, FixedArrayTy):
+            if arr_vb.ty.size < n_val or arr_vb.is_fixed_array_byte_ptr:
+                return False
+            ptr_expr = arr_vb.c_name if arr_vb.is_fixed_array_ptr else f"{arr_vb.c_name}.data"
+            len_expr = f"((size_t){arr_vb.ty.size}u)"
+            ptr_nonnull = f"({ptr_expr} != NULL)" if arr_vb.is_fixed_array_ptr else None
+        elif isinstance(arr_vb.ty, SliceTy):
+            if not self._slice_has_typed_field(elem_ty):
+                return False
+            ptr_expr = f"({arr_vb.c_name}.typed)"
+            len_expr = f"((size_t){arr_vb.c_name}.len)"
+            ptr_nonnull = f"({ptr_expr} != NULL)"
+        else:
+            return False
+
+        p_tmp = self._fresh_tmp("bf_p")
+        base_tmp = self._fresh_tmp("bf_base")
+        j_tmp = self._fresh_tmp("bf_j")
+        half_tmp = self._fresh_tmp("bf_half")
+        step_tmp = self._fresh_tmp("bf_step")
+
+        def _add_c(a: str, b: str) -> str:
+            if is_float:
+                return f"({a} + {b})"
+            return f"({elem_c})(({u_elem_c})({a}) + ({u_elem_c})({b}))"
+
+        def _sub_c(a: str, b: str) -> str:
+            if is_float:
+                return f"({a} - {b})"
+            return f"({elem_c})(({u_elem_c})({a}) - ({u_elem_c})({b}))"
+
+        self._emit_line("/* [ZC BUTTERFLY RADIX-8 REGISTER-TILE] 3-stage fused butterfly */")
+        self._emit_line("{")
+        self._indent += 1
+        if ptr_nonnull is not None or not isinstance(arr_vb.ty, FixedArrayTy):
+            chk_parts = []
+            if ptr_nonnull is not None:
+                chk_parts.append(ptr_nonnull)
+            chk_parts.append(f"({len_expr} >= {n_val}u)")
+            self._emit_line(f"if (ZC_RT_UNLIKELY(!({' && '.join(chk_parts)}))) {{ zc_rt_trap(\"butterfly slice bounds\", (uint64_t){len_expr}, UINT64_C({n_val})); }}")
+        self._emit_line(f"{elem_c} * ZC_RESTRICT {p_tmp} = {ptr_expr};")
+        self._emit_line(f"for (size_t {base_tmp} = 0u; {base_tmp} < {n_val}u; {base_tmp} += 8u) {{")
+        self._indent += 1
+        self._emit_line(f"{elem_c} x0 = {p_tmp}[{base_tmp} + 0u], x1 = {p_tmp}[{base_tmp} + 1u];")
+        self._emit_line(f"{elem_c} x2 = {p_tmp}[{base_tmp} + 2u], x3 = {p_tmp}[{base_tmp} + 3u];")
+        self._emit_line(f"{elem_c} x4 = {p_tmp}[{base_tmp} + 4u], x5 = {p_tmp}[{base_tmp} + 5u];")
+        self._emit_line(f"{elem_c} x6 = {p_tmp}[{base_tmp} + 6u], x7 = {p_tmp}[{base_tmp} + 7u];")
+        self._emit_line(f"{elem_c} s0 = {_add_c('x0', 'x1')}, d0 = {_sub_c('x0', 'x1')};")
+        self._emit_line(f"{elem_c} s1 = {_add_c('x2', 'x3')}, d1 = {_sub_c('x2', 'x3')};")
+        self._emit_line(f"{elem_c} s2 = {_add_c('x4', 'x5')}, d2 = {_sub_c('x4', 'x5')};")
+        self._emit_line(f"{elem_c} s3 = {_add_c('x6', 'x7')}, d3 = {_sub_c('x6', 'x7')};")
+        self._emit_line(f"x0 = {_add_c('s0', 's1')}; x2 = {_sub_c('s0', 's1')};")
+        self._emit_line(f"x1 = {_add_c('d0', 'd1')}; x3 = {_sub_c('d0', 'd1')};")
+        self._emit_line(f"x4 = {_add_c('s2', 's3')}; x6 = {_sub_c('s2', 's3')};")
+        self._emit_line(f"x5 = {_add_c('d2', 'd3')}; x7 = {_sub_c('d2', 'd3')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 0u] = {_add_c('x0', 'x4')}; {p_tmp}[{base_tmp} + 4u] = {_sub_c('x0', 'x4')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 1u] = {_add_c('x1', 'x5')}; {p_tmp}[{base_tmp} + 5u] = {_sub_c('x1', 'x5')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 2u] = {_add_c('x2', 'x6')}; {p_tmp}[{base_tmp} + 6u] = {_sub_c('x2', 'x6')};")
+        self._emit_line(f"{p_tmp}[{base_tmp} + 3u] = {_add_c('x3', 'x7')}; {p_tmp}[{base_tmp} + 7u] = {_sub_c('x3', 'x7')};")
+        self._indent -= 1
+        self._emit_line("}")
+        if const_hi > 3:
+            self._emit_line(f"for (size_t {half_tmp} = 8u; {half_tmp} < {n_val}u; {half_tmp} <<= 1u) {{")
+            self._indent += 1
+            self._emit_line(f"const size_t {step_tmp} = {half_tmp} << 1u;")
+            self._emit_line(f"for (size_t {base_tmp} = 0u; {base_tmp} < {n_val}u; {base_tmp} += {step_tmp}) {{")
+            self._indent += 1
+            self._emit_line(f"for (size_t {j_tmp} = 0u; {j_tmp} < {half_tmp}; ++{j_tmp}) {{")
+            self._indent += 1
+            self._emit_line(f"{elem_c} u = {p_tmp}[{base_tmp} + {j_tmp}];")
+            self._emit_line(f"{elem_c} v = {p_tmp}[{base_tmp} + {j_tmp} + {half_tmp}];")
+            self._emit_line(f"{p_tmp}[{base_tmp} + {j_tmp}] = {_add_c('u', 'v')};")
+            self._emit_line(f"{p_tmp}[{base_tmp} + {j_tmp} + {half_tmp}] = {_sub_c('u', 'v')};")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
     def _emit_for_stmt(self, stmt: ForStmt) -> None:
+        const_lo = self._const_int_expr(stmt.start)
+        const_hi = self._const_int_expr(stmt.end)
+        if not stmt.inclusive and self._try_emit_butterfly_radix8_for_loop(stmt, const_lo, const_hi):
+            return
+
         idx_ty = self.tc.type_of(stmt.start)
         eff_idx_ty = idx_ty if is_int_type(idx_ty) else I64_TY
         idx_c_ty = self._c_val_type(eff_idx_ty)
@@ -12656,9 +13158,6 @@ class _C11Codegen:
         end_tmp = self._fresh_tmp("end")
         self._emit_line(f"{idx_c_ty} {start_tmp} = {s_val};")
         self._emit_line(f"{idx_c_ty} {end_tmp} = {e_val};")
-
-        const_lo = self._const_int_expr(stmt.start)
-        const_hi = self._const_int_expr(stmt.end)
 
         if stmt.inclusive:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, dict(self._loop_var_ranges))

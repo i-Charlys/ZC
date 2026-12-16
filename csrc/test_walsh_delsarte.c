@@ -440,12 +440,40 @@ static void test_frac_perm_split_join_and_par_for(void) {
     printf("[PASS] TEST 5: Zero-malloc ZcFracPerm split/join/par-for/exclusivity guard (E2012)\n");
 }
 
+static void test_harvey_ntt_convolve(void) {
+    uint32_t a[64];
+    uint32_t b[64];
+    uint32_t naive[64];
+    for (uint32_t log2_n = 2u; log2_n <= 6u; ++log2_n) {
+        const size_t n = (size_t)1u << log2_n;
+        for (size_t i = 0u; i < n; ++i) {
+            a[i] = (uint32_t)((i * 131u + 17u) % ZC_NTT_PRIME_998244353);
+            b[i] = (uint32_t)((i * 977u + 53u) % ZC_NTT_PRIME_998244353);
+            naive[i] = 0u;
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            for (size_t j = 0u; j < n; ++j) {
+                size_t k = (i + j) & (n - 1u);
+                uint64_t prod = ((uint64_t)a[i] * (uint64_t)b[j]) % ZC_NTT_PRIME_998244353;
+                naive[k] = (uint32_t)(((uint64_t)naive[k] + prod) % ZC_NTT_PRIME_998244353);
+            }
+        }
+        assert(zc_ntt_convolve_u32(a, b, log2_n, ZC_NTT_PRIME_998244353, ZC_NTT_ROOT_998244353) ==
+               ZC_WD_OK);
+        for (size_t i = 0u; i < n; ++i) {
+            assert(a[i] == naive[i]);
+        }
+    }
+    printf("[PASS] TEST 6: Harvey lazy-reduction NTT cyclic convolution vs O(n^2) reference (n=4..64)\n");
+}
+
 int main(void) {
     test_fwht_involution_and_parseval();
     test_fwht_autocorr_and_cut_sparsity();
     test_clifford_anticomm_tradeoff();
     test_delsarte_gegenbauer_certificates();
     test_frac_perm_split_join_and_par_for();
+    test_harvey_ntt_convolve();
     printf("ALL test_walsh_delsarte CHECKS PASSED (0 heap allocations, 0 floats)!\n");
     return 0;
 }
