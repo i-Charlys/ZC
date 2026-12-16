@@ -386,7 +386,8 @@ def desugar_program(items: Sequence[TopItem], imported_aliases: Dict[str, TypeEx
         return _stmt_block([*pre, loop], span)
 
     from zclang.licm_pure import hoist_pure_calls
+    from zclang.loop_tile import tile_2d_loops
     from zclang.reduce_blocking import block_checked_reductions
 
     lowered = tuple(map_node(it, fn) for it in out)
-    return block_checked_reductions(hoist_pure_calls(lowered, _fresh), _fresh)
+    return tile_2d_loops(block_checked_reductions(hoist_pure_calls(lowered, _fresh), _fresh), _fresh)
