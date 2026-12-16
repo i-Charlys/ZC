@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .counter_ranges import compute_counter_ranges
+
 from dataclasses import dataclass
 import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
@@ -4556,6 +4558,10 @@ class _C11Codegen:
         self._cur_tce_ctx = None
         self._fn_hoisted_slices = {}
         self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
+        try:
+            self._counter_ranges = (fdef, compute_counter_ranges(fdef.params, fdef.body, self._const_int_expr))
+        except Exception:
+            self._counter_ranges = (fdef, {})
 
         self._var_dec_by_var_id = {d.var_id: d for d in fn_sc.decisions.values()}
         self._var_dec_by_ast_id = {}
@@ -7463,6 +7469,16 @@ class _C11Codegen:
             g = self._guard_state.var_bounds.get(vb.c_name)
             lo = max(t_lo, g[0]) if g is not None else t_lo
             hi = min(t_hi, g[1]) if (g is not None and g[1] is not None) else t_hi
+            cr_state = getattr(self, "_counter_ranges", None)
+            if (
+                cr_state is not None
+                and cr_state[0] is getattr(self, "_cur_fn", None)
+                and expr.name in cr_state[1]
+                and self._const_bindings.get(expr.name) is not vb
+            ):
+                c_lo, c_hi = cr_state[1][expr.name]
+                lo = max(lo, c_lo)
+                hi = min(hi, c_hi)
             for vc_n, ac_n in self._guard_state.var_le_len:
                 if vc_n == vb.c_name:
                     amax = 4294967295
