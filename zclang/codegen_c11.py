@@ -13672,6 +13672,65 @@ class _C11Codegen:
         if isinstance(target, IndexExpr):
             arr_ty = self.tc.type_of(target.target)
             if isinstance(arr_ty, FixedArrayTy):
+                soa_sinfo = self._soa_struct_of(arr_ty)
+                if soa_sinfo is not None:
+                    elem_c = self._c_val_type(arr_ty.elem)
+                    idx_val = self._emit_expr(target.index)
+                    idx_ty = self.tc.type_of(target.index)
+                    idx_c_ty = self._c_val_type(idx_ty if is_int_type(idx_ty) else I64_TY)
+                    idx_tmp = self._fresh_tmp("lvidx")
+                    self._emit_line(f"{idx_c_ty} {idx_tmp} = {idx_val};")
+                    elide = self._can_elide_bounds_check(target.target, target.index, width=1)
+                    if isinstance(target.target, IdentExpr):
+                        vb = self._lookup_var(target.target.name)
+                        assert vb is not None
+                        arr_acc = f"{vb.c_name}->" if vb.is_fixed_array_ptr else f"{vb.c_name}."
+                        field_ptrs: List[Tuple[str, str]] = []
+                        all_hoisted_ok = True
+                        for f in soa_sinfo.fields:
+                            fm = self._c_field_name(soa_sinfo, f.name)
+                            h_soa = self._hoisted_soa_fields.get((target.target.name, f.name))
+                            if h_soa is not None and h_soa.var_c_name == vb.c_name and h_soa.is_writable:
+                                if id(target) not in h_soa.unchecked_node_ids:
+                                    all_hoisted_ok = False
+                                field_ptrs.append((fm, h_soa.ptr_c))
+                            else:
+                                all_hoisted_ok = False
+                                field_ptrs.append((fm, f"{arr_acc}{fm}"))
+                        if not all_hoisted_ok and not elide:
+                            self._emit_line(
+                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), {arr_ty.size}u, \"fixed array index OOB\");"
+                            )
+                    else:
+                        if not elide:
+                            self._emit_line(
+                                f"zc_rt_check_idx((uint64_t)({idx_tmp}), {arr_ty.size}u, \"fixed array index OOB\");"
+                            )
+                        base_ptr, base_commit = self._acquire_lvalue_ptr(target.target)
+                        bptmp = self._fresh_tmp("lvfa")
+                        self._emit_line(f"{self._c_val_type(arr_ty)} *{bptmp} = {base_ptr};")
+                        field_ptrs = [
+                            (self._c_field_name(soa_sinfo, f.name), f"{bptmp}->{self._c_field_name(soa_sinfo, f.name)}")
+                            for f in soa_sinfo.fields
+                        ]
+                        base_c = base_commit
+                    el_tmp = self._fresh_tmp("lvsoa")
+                    inits = ", ".join(f".{fm} = ({ap})[(size_t)({idx_tmp})]" for fm, ap in field_ptrs)
+                    self._emit_line(f"{elem_c} {el_tmp} = {{ {inits} }};")
+
+                    def _commit_soa(
+                        _fps: List[Tuple[str, str]] = field_ptrs,
+                        _idx: str = idx_tmp,
+                        _el: str = el_tmp,
+                        _bc: Optional[Callable[[], None]] = (None if isinstance(target.target, IdentExpr) else base_c),
+                    ) -> None:
+                        for fm, ap in _fps:
+                            self._emit_line(f"({ap})[(size_t)({_idx})] = {_el}.{fm};")
+                        if _bc is not None:
+                            _bc()
+
+                    return f"&{el_tmp}", _commit_soa
+
                 if isinstance(target.target, IdentExpr):
                     vb = self._lookup_var(target.target.name)
                     assert vb is not None
@@ -15516,6 +15575,21 @@ class _C11Codegen:
             self._record_var_mutation(h_soa.var_c_name)
         return True
 
+    @staticmethod
+    def _is_error_or_trap_block(blk: Block) -> bool:
+        last: Optional[object] = blk.tail_expr if blk.tail_expr is not None else (blk.stmts[-1] if blk.stmts else None)
+        if isinstance(last, ReturnStmt) and isinstance(last.value, CallExpr):
+            c = last.value.callee
+            if isinstance(c, IdentExpr) and c.name == "Err":
+                return True
+            if isinstance(c, PathExpr) and c.parts and c.parts[-1] == "Err":
+                return True
+        if isinstance(last, ExprStmt) and isinstance(last.expr, CallExpr):
+            c = last.expr.callee
+            if isinstance(c, IdentExpr) and c.name in ("panic", "trap", "abort"):
+                return True
+        return False
+
     def _emit_if_expr(
         self, expr: IfExpr, *, fbip_reuse: Optional[Tuple[str, str]] = None
     ) -> str:
@@ -15561,6 +15635,8 @@ class _C11Codegen:
             cond_c = f"ZC_RT_UNLIKELY({cond_inner})"
         elif expr.branch_hint == "hot":
             cond_c = f"ZC_RT_LIKELY({cond_inner})"
+        elif expr.else_branch is None and self._is_error_or_trap_block(expr.then_block):
+            cond_c = f"ZC_RT_UNLIKELY({cond_inner})"
         else:
             cond_c = cond_inner
 
