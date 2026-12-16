@@ -9319,20 +9319,23 @@ class _C11Codegen:
         stmt: WhileStmt,
         mut_names: Set[str],
         inc_steps: Dict[str, List[Optional[int]]],
-    ) -> Optional[Tuple[str, _VarBinding, Expr]]:
-        """Recognize monotonic `while i < end { ... i += k }` loops safe for pointer hoisting + BCE (#16).
+    ) -> Optional[Tuple[str, _VarBinding, Expr, bool]]:
+        """Recognize monotonic `while i < end { ... i += k }` (or `<=`) loops safe for pointer hoisting + BCE (#16).
 
         Requires `i` to be incremented strictly positively (`1 <= k <= 1000000`), `end` to be
         loop-invariant, and all mutations of `i` in `stmt.body` to occur strictly AFTER all
         array/slice accesses so `w_lo <= i < w_hi` holds at every access site.
         """
-        if stmt.cond_inits or not isinstance(stmt.cond, BinExpr) or stmt.cond.op != "<":
+        if stmt.cond_inits or not isinstance(stmt.cond, BinExpr) or stmt.cond.op not in ("<", "<="):
             return None
+        is_inclusive = stmt.cond.op == "<="
         if not isinstance(stmt.cond.left, IdentExpr):
             return None
         iv_name = stmt.cond.left.name
         iv_vb = self._lookup_var(iv_name)
         if iv_vb is None or not is_int_type(iv_vb.ty) or iv_vb.is_pointer_param:
+            return None
+        if is_inclusive and iv_vb.ty not in (I32_TY, I64_TY, U32_TY, U64_TY):
             return None
         steps = inc_steps.get(iv_name, [])
         if not steps or not all(k is not None and 1 <= k <= 1000000 for k in steps):
@@ -9376,7 +9379,7 @@ class _C11Codegen:
                     return None
         if not saw_iv_mut:
             return None
-        return iv_name, iv_vb, end_expr
+        return iv_name, iv_vb, end_expr, is_inclusive
 
     def _emit_while_body_raw(
         self,
@@ -9846,21 +9849,37 @@ class _C11Codegen:
         if self._try_emit_stride_fill_while(stmt, mut_names, loop_entry_gs):
             return
 
-        # Wave 2 (#16): Monotonic `while i < end { ... i += k }` induction pointer hoisting + BCE
+        # Wave 2 (#16): Monotonic `while i < end { ... i += k }` (or `<=`) induction pointer hoisting + BCE
         ind = self._match_monotone_while_induction(stmt, mut_names, inc_steps)
         if ind is not None and self._dynamic_hoist_depth < 2:
-            iv_name, iv_vb, end_expr = ind
+            iv_name, iv_vb, end_expr, is_inclusive = ind
             idx_c_ty = self._c_val_type(iv_vb.ty)
             w_lo_tmp = self._fresh_tmp("wlo")
             w_hi_tmp = self._fresh_tmp("whi")
+            w_end_raw = self._fresh_tmp("whir") if is_inclusive else ""
+            w_max_c = {
+                I32_TY: "INT32_MAX",
+                I64_TY: "INT64_MAX",
+                U32_TY: "UINT32_MAX",
+                U64_TY: "UINT64_MAX",
+            }.get(iv_vb.ty, "INT64_MAX")
             end_c = self._emit_expr(end_expr)
             self._emit_line(f"{idx_c_ty} {w_lo_tmp} = {iv_vb.c_name};")
-            self._emit_line(f"{idx_c_ty} {w_hi_tmp} = {end_c};")
-            self._emit_line(f"(void){w_lo_tmp}; (void){w_hi_tmp};")
+            if is_inclusive:
+                self._emit_line(f"{idx_c_ty} {w_end_raw} = {end_c};")
+                self._emit_line(f"{idx_c_ty} {w_hi_tmp} = ({w_end_raw} < {w_max_c}) ? ({w_end_raw} + 1) : {w_end_raw};")
+                self._emit_line(f"(void){w_lo_tmp}; (void){w_end_raw}; (void){w_hi_tmp};")
+            else:
+                self._emit_line(f"{idx_c_ty} {w_hi_tmp} = {end_c};")
+                self._emit_line(f"(void){w_lo_tmp}; (void){w_hi_tmp};")
 
             pre_iv_b = pre_while_gs.var_bounds.get(iv_vb.c_name)
             const_lo = pre_iv_b[0] if (pre_iv_b is not None and pre_iv_b[0] == pre_iv_b[1]) else None
-            const_hi = self._const_int_expr(end_expr)
+            c_end_v = self._const_int_expr(end_expr)
+            if is_inclusive:
+                const_hi = (c_end_v + 1) if (c_end_v is not None and self._fits_int_type(c_end_v + 1, iv_vb.ty)) else None
+            else:
+                const_hi = c_end_v
             while_ranges = dict(self._loop_var_ranges)
             while_ranges[iv_name] = (const_lo, const_hi, w_lo_tmp, w_hi_tmp, iv_vb.ty, ())
             can_hoist, accesses_by_arr, disqualified, call_used, external_arr_uses, scan_muts, has_pack_reloc_risk = (
@@ -10002,9 +10021,12 @@ class _C11Codegen:
                             if i_p < j_p or not pj["needs_write"]:
                                 w_disj_pairs.append((i_p, j_p))
 
-                    self._emit_line(f"if ({w_lo_tmp} < {w_hi_tmp}) {{")
+                    w_outer_cond = f"{w_lo_tmp} <= {w_end_raw}" if is_inclusive else f"{w_lo_tmp} < {w_hi_tmp}"
+                    self._emit_line(f"if ({w_outer_cond}) {{")
                     self._indent += 1
                     w_fast_conds: List[str] = []
+                    if is_inclusive:
+                        w_fast_conds.append(f"({w_end_raw} < {w_max_c})")
                     for pl in w_plans:
                         vb = pl["vb"]
                         if pl["is_fixed"]:

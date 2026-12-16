@@ -247,50 +247,87 @@ def _rewrite(
         if name not in unique_arrs:
             unique_arrs[name] = (fresh("rx"), et)
 
+    has_bad32 = any(et in ("i32", "u32") and _ELEM_BITS[et] >= L for _, (_, et) in unique_arrs.items())
+    bad32 = fresh("rbad32") if has_bad32 else ""
+    i32 = lambda: PrimType(name="i32", span=sp)  # noqa: E731
+    u32 = lambda: PrimType(name="u32", span=sp)  # noqa: E731
+
     inner: List[Any] = []
     for name, (xv, et) in unique_arrs.items():
         idx_e: Any = IndexExpr(target=I(name), index=I(stmt.var), span=sp)
-        if et != "i64":
-            idx_e = CastExpr(expr=idx_e, target_type=i64(), span=sp)
-        inner.append(let(xv, idx_e))
-        # Skip per-element range check when the element type's full range already fits in [-2^L, 2^L).
-        if _ELEM_BITS[et] >= L:
-            inner.append(assign(bad, B("|", I(bad), B("&", B("+%", I(xv), lit(1 << L)), lit(-(1 << (L + 1)))))))
+        if et in ("i32", "u32"):
+            ty_w = PrimType(name=et, span=sp)
+            inner.append(
+                LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=True, name=xv, span=sp), type_expr=ty_w, init=idx_e, span=sp)
+            )
+            if _ELEM_BITS[et] >= L:
+                if et == "i32":
+                    chk32 = B("&", B("+%", I(xv), LitExpr(kind="int", value=1 << L, suffix="i32", span=sp)), LitExpr(kind="int", value=-(1 << (L + 1)), suffix="i32", span=sp))
+                    chk32 = CastExpr(expr=chk32, target_type=u32(), span=sp)
+                else:
+                    chk32 = B("&", I(xv), LitExpr(kind="int", value=((1 << 32) - (1 << L)), suffix="u32", span=sp))
+                inner.append(assign(bad32, B("|", I(bad32), chk32)))
+        else:
+            if et != "i64":
+                idx_e = CastExpr(expr=idx_e, target_type=i64(), span=sp)
+            inner.append(let(xv, idx_e))
+            # Skip per-element range check when the element type's full range already fits in [-2^L, 2^L).
+            if _ELEM_BITS[et] >= L:
+                inner.append(assign(bad, B("|", I(bad), B("&", B("+%", I(xv), lit(1 << L)), lit(-(1 << (L + 1)))))))
+
+    def as_i64(xv: str, et: str) -> Any:
+        return I(xv) if et == "i64" else CastExpr(expr=I(xv), target_type=i64(), span=sp)
 
     if k == 1:
-        term_acc: Any = I(unique_arrs[arrs[0][0]][0])
+        term_acc: Any = as_i64(unique_arrs[arrs[0][0]][0], arrs[0][1])
     else:
-        x0 = I(unique_arrs[arrs[0][0]][0])
-        x1 = I(unique_arrs[arrs[1][0]][0])
-        term_acc = B("*%", x0, x1)
+        n0, et0 = arrs[0]
+        n1, et1 = arrs[1]
+        x0 = as_i64(unique_arrs[n0][0], et0)
+        x1 = as_i64(unique_arrs[n1][0], et1)
+        # Signed `*` when both <= 32-bit lets GCC emit vpmuldq (codegen elides overflow check!).
+        mul_op = "*" if (_ELEM_BITS[et0] <= 32 and _ELEM_BITS[et1] <= 32 and et0 != "u32" and et1 != "u32") else "*%"
+        term_acc = B(mul_op, x0, x1)
     inner.append(assign(bs, B("+%", I(bs), term_acc)))
     blk_sum: Any = I(bs) if const == 1 else B("*%", I(bs), lit(const))
     fast_for = ForStmt(var=stmt.var, start=I(b), end=I(e), body=blk(inner), span=sp)
     slow_for = ForStmt(var=stmt.var, start=I(b), end=I(e), body=stmt.body, span=sp)
     blkv = fresh("rblk")
+    blk_stmts: List[Any] = [
+        let(b, B("*", I(blkv), lit(BLOCK)), mut=False),
+        let(
+            e,
+            IfExpr(
+                cond=B(">", B("-", I(hi), I(b)), lit(BLOCK)),
+                then_block=tail(B("+", I(b), lit(BLOCK))),
+                else_branch=tail(I(hi)),
+                span=sp,
+            ),
+            mut=False,
+        ),
+        let(bad, B(">>", B("+%", I(s), lit(1 << 62)), lit(63))),
+    ]
+    if has_bad32:
+        blk_stmts.append(
+            LetStmt(
+                attrs=(),
+                bind=IdentBind(mult=None, is_mut=True, name=bad32, span=sp),
+                type_expr=u32(),
+                init=LitExpr(kind="int", value=0, suffix="u32", span=sp),
+                span=sp,
+            )
+        )
+    blk_stmts.append(let(bs, lit(0)))
+    blk_stmts.append(fast_for)
+    bad_cond: Any = B("!=", I(bad), lit(0))
+    if has_bad32:
+        bad_cond = B("||", bad_cond, B("!=", I(bad32), LitExpr(kind="int", value=0, suffix="u32", span=sp)))
+    blk_stmts.append(if_(bad_cond, [slow_for], [assign(s, B(op + "%", I(s), blk_sum))]))
     wloop = ForStmt(
         var=blkv,
         start=lit(0),
         end=B("+", B("/", I(hi), lit(BLOCK)), lit(1)),
-        body=blk(
-            [
-                let(b, B("*", I(blkv), lit(BLOCK)), mut=False),
-                let(
-                    e,
-                    IfExpr(
-                        cond=B(">", B("-", I(hi), I(b)), lit(BLOCK)),
-                        then_block=tail(B("+", I(b), lit(BLOCK))),
-                        else_branch=tail(I(hi)),
-                        span=sp,
-                    ),
-                    mut=False,
-                ),
-                let(bad, B(">>", B("+%", I(s), lit(1 << 62)), lit(63))),
-                let(bs, lit(0)),
-                fast_for,
-                if_(B("!=", I(bad), lit(0)), [slow_for], [assign(s, B(op + "%", I(s), blk_sum))]),
-            ]
-        ),
+        body=blk(blk_stmts),
         span=sp,
     )
     return ExprStmt(expr=blk([let(hi, stmt.end, mut=False), wloop]), span=sp)
