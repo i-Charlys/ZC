@@ -11640,7 +11640,20 @@ class _C11Codegen:
                 if self._soa_struct_of(vb.ty) is not None:
                     continue
                 if arr_name in self._hoisted_arrays and self._hoisted_arrays[arr_name].var_c_name == vb.c_name:
-                    continue
+                    # Nested loop over an array already hoisted by an outer loop: keep it as a
+                    # candidate only when (a) some accesses are still checked per element and
+                    # (b) the outer hoist uses the same function-level slice pointer, so the inner
+                    # hoist introduces no new (restrict-aliasing) pointer.
+                    h_prev = self._hoisted_arrays[arr_name]
+                    fh_prev = self._get_fn_hoisted_slice(vb.c_name)
+                    acc_ids = {a_[0] for a_ in acc_list}
+                    if (
+                        acc_ids <= h_prev.unchecked_node_ids
+                        or fh_prev is None
+                        or h_prev.is_byte_ptr
+                        or h_prev.ptr_c != fh_prev[0]
+                    ):
+                        continue
                 if isinstance(vb.ty, VarArrayTy):
                     sc_cls = vb.storage.storage_class if vb.storage else StorageClass.LIFO
                     if has_pack_reloc_risk and (vb.is_any_array or sc_cls == StorageClass.PACKED_COMPACT):

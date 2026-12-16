@@ -382,4 +382,6 @@ def desugar_program(items: Sequence[TopItem], imported_aliases: Dict[str, TypeEx
             return loop
         return _stmt_block([*pre, loop], span)
 
-    return tuple(map_node(it, fn) for it in out)
+    from zclang.reduce_blocking import block_checked_reductions
+
+    return block_checked_reductions(tuple(map_node(it, fn) for it in out), _fresh)
