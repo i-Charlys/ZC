@@ -3391,21 +3391,41 @@ class _C11Codegen:
                 "#  define ZC_ASSUME_ALIGNED(p, a) (p)",
                 "#  define ZC_PURE",
                 "#  define ZC_CONST",
+                "#  define ZC_TARGET_CLONES_SIMD",
+                "#  define ZC_MUSTTAIL",
                 "#elif defined(__clang__) || defined(__GNUC__)",
                 "#  define ZC_ASSUME(cond) do { if (!(cond)) { __builtin_unreachable(); } } while (0)",
                 "#  define ZC_ASSUME_ALIGNED(p, a) __builtin_assume_aligned((p), (a))",
                 "#  define ZC_PURE __attribute__((pure))",
                 "#  define ZC_CONST __attribute__((const))",
+                "#  if defined(__x86_64__) && defined(__ELF__) && !defined(__AVX2__) && !defined(__clang__)",
+                '#    define ZC_TARGET_CLONES_SIMD __attribute__((target_clones("default,avx2,avx512f")))',
+                "#  else",
+                "#    define ZC_TARGET_CLONES_SIMD",
+                "#  endif",
+                "#  if defined(__has_attribute)",
+                "#    if __has_attribute(musttail)",
+                "#      define ZC_MUSTTAIL __attribute__((musttail))",
+                "#    else",
+                "#      define ZC_MUSTTAIL",
+                "#    endif",
+                "#  else",
+                "#    define ZC_MUSTTAIL",
+                "#  endif",
                 "#elif defined(_MSC_VER)",
                 "#  define ZC_ASSUME(cond) __assume(cond)",
                 "#  define ZC_ASSUME_ALIGNED(p, a) (p)",
                 "#  define ZC_PURE",
                 "#  define ZC_CONST",
+                "#  define ZC_TARGET_CLONES_SIMD",
+                "#  define ZC_MUSTTAIL",
                 "#else",
                 "#  define ZC_ASSUME(cond) ((void)(cond))",
                 "#  define ZC_ASSUME_ALIGNED(p, a) (p)",
                 "#  define ZC_PURE",
                 "#  define ZC_CONST",
+                "#  define ZC_TARGET_CLONES_SIMD",
+                "#  define ZC_MUSTTAIL",
                 "#endif",
             ]
         )
@@ -5058,6 +5078,31 @@ class _C11Codegen:
             if pure_attr:
                 sig = f"{pure_attr} {sig}"
                 self._fn_protos[proto_idx] = f"{pure_attr} {self._fn_protos[proto_idx]}"
+            _SIMD_CLONE_MARKERS = (
+                "/* Temporal Register-Blocked SoA Loop",
+                "/* Brique 8: Conflict-Free SoA",
+                "/* [ZC 2D L1-TILE",
+                "/* [ZC STRIDE-FILL 4x]",
+                "zc_f32x8",
+                "zc_f64x4",
+            )
+            if (
+                self.backend != "compcert"
+                and not self.lib_mode
+                and fdef.name != "main"
+                and fdef.extern_abi is None
+                and not fn_needs_env
+                and not self._cur_is_recursive
+                and not any(a.name in ("inline", "always_inline") for a in fdef.attrs)
+                and any(m in body_c for m in _SIMD_CLONE_MARKERS)
+            ):
+                if use_inline:
+                    sig = sig.replace(" static inline ", " static ", 1)
+                    self._fn_protos[proto_idx] = self._fn_protos[proto_idx].replace(
+                        " static inline ", " static ", 1
+                    )
+                sig = f"ZC_TARGET_CLONES_SIMD {sig}"
+                self._fn_protos[proto_idx] = f"ZC_TARGET_CLONES_SIMD {self._fn_protos[proto_idx]}"
             fn_def_c = sig + " {\n" + body_c + "\n}"
             self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
 
@@ -5123,6 +5168,24 @@ class _C11Codegen:
             if tok in body_c:
                 return ""
         return "ZC_CONST" if all_scalar else "ZC_PURE"
+
+    @staticmethod
+    def _fn_body_has_addr_of(node: object) -> bool:
+        if isinstance(node, RawBlockExpr):
+            return True
+        if isinstance(node, UnaryExpr) and node.op == "&":
+            return True
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for f in dataclasses.fields(node):
+                v = getattr(node, f.name, None)
+                if isinstance(v, (tuple, list)):
+                    for item in v:
+                        if _C11Codegen._fn_body_has_addr_of(item):
+                            return True
+                elif dataclasses.is_dataclass(v) and not isinstance(v, type):
+                    if _C11Codegen._fn_body_has_addr_of(v):
+                        return True
+        return False
 
     @staticmethod
     def _fn_has_unsafe_or_unbounded_loops(node: object) -> bool:
@@ -6513,6 +6576,37 @@ class _C11Codegen:
                     val = self._emit_buf_as_slice(stmt.value, ret_ty)
                 else:
                     val = self._emit_expr(stmt.value)
+                    if (
+                        self.backend != "compcert"
+                        and tce is None
+                        and self._cur_fn is not None
+                        and not self._cur_fn.ensures
+                        and self._cur_memo_ctx is None
+                        and not any(self._cleanup_stack)
+                        and self._fn_region_var is None
+                        and isinstance(stmt.value, CallExpr)
+                        and isinstance(stmt.value.callee, IdentExpr)
+                        and (is_int_type(ret_ty) or is_float_type(ret_ty) or ret_ty == BOOL_TY)
+                        and not self._type_contains_vararray(ret_ty)
+                        and not self._fn_body_has_addr_of(self._cur_fn.body)
+                    ):
+                        callee_fi = self.tc.fns.get(stmt.value.callee.name)
+                        if callee_fi is not None and callee_fi.return_type == ret_ty:
+                            tail_rhs: Optional[str] = None
+                            if val.startswith("zc_fn_") and val.endswith(")"):
+                                tail_rhs = val
+                            elif self._stmts:
+                                ret_c_chk = self._c_type(ret_ty)
+                                last_line = self._stmts[-1].lstrip()
+                                pfx = f"{ret_c_chk} {val} = "
+                                if last_line.startswith(pfx) and last_line.endswith(");"):
+                                    cand = last_line[len(pfx):-1]
+                                    if cand.startswith("zc_fn_"):
+                                        self._stmts.pop()
+                                        tail_rhs = cand
+                            if tail_rhs is not None:
+                                self._emit_line(f"ZC_MUSTTAIL return {tail_rhs};")
+                                return
                 ret_c = self._c_type(ret_ty)
                 ret_tmp = self._fresh_tmp("ret")
                 self._emit_line(f"{ret_c} {ret_tmp} = {val};")

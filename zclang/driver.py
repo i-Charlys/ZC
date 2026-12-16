@@ -2769,6 +2769,11 @@ def _emit_explain_opt_report(c_code: str, *, backend_notes: str = "") -> None:
         ("2D L1-Tile", c_code.count("/* [ZC 2D L1-TILE")),
         ("Stride-Fill 4x", c_code.count("/* [ZC STRIDE-FILL 4x]")),
         ("Niche Options (1B)", c_code.count("/* niche-packed Option */")),
+        (
+            "Target Clones (SIMD dispatch)",
+            sum(1 for ln in c_code.splitlines() if ln.startswith("ZC_TARGET_CLONES_SIMD ")) // 2,
+        ),
+        ("Guaranteed Tail Calls (musttail)", max(0, c_code.count("ZC_MUSTTAIL return"))),
         ("ZC_CONST", c_code.count("ZC_CONST")),
         ("ZC_PURE", c_code.count("ZC_PURE")),
         ("ZC_RESTRICT", c_code.count("ZC_RESTRICT")),
