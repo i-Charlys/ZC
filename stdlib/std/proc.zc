@@ -1,0 +1,15 @@
+// std/proc.zc — Cross-Platform O(1) Process Spawning (Linux/macOS posix_spawn, Windows CreateProcess)
+
+cimport "zc_proc.h"
+
+pub fn self_exe(buf: u8[]) -> i64 {
+    zc_proc_self_exe(as_ptr(buf), len(buf) as usize)
+}
+
+pub fn spawn_wait(exe: cstr, arg1: cstr, arg2: cstr) -> i32 {
+    zc_proc_spawn_wait(exe, arg1, arg2)
+}
+
+pub fn spawn_batch(exe: cstr, arg1: cstr, count: i32) -> i32 {
+    zc_proc_spawn_batch(exe, arg1, count)
+}

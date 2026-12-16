@@ -1701,7 +1701,7 @@ def build_cc_command(
             compiler=cc_prefix[0],
             platform_name="win32",
         )
-        if tiny:
+        if tiny or opt.upper() in ("O2", "O3"):
             if "/link" not in tail_cl:
                 tail_cl.append("/link")
             tail_cl.extend(["/OPT:REF", "/OPT:ICF"])
@@ -1716,6 +1716,8 @@ def build_cc_command(
         return cmd
 
     eff_plat = _platform_name_for_target(target)
+    if opt.upper() in ("O2", "O3") and cc_kind in ("gcc", "clang") and not emit_lib and eff_plat == "linux":
+        cmd.append("-fno-plt")
     if emit_lib:
         if eff_plat != "win32" and eff_backend != "compcert":
             cmd.append("-fPIC")
@@ -1733,6 +1735,8 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
+            if eff_plat != "win32":
+                cmd.append("-Wl,--as-needed")
     if tiny and eff_backend != "compcert" and eff_plat != "darwin":
         if not debug_lines and sanitize == "none":
             cmd.append("-s")
