@@ -1587,6 +1587,10 @@ def build_cc_compile_flags(
         # Bit-identical IEEE-754 rounding/NaN/Inf/signed-zero, while unlocking
         # GCC/Clang SIMD if-conversion on FP comparisons and hardware sqrt.
         flags.extend(["-fno-trapping-math", "-fno-math-errno"])
+        if eff_opt == "O3" and not tiny:
+            flags.append("-funroll-loops")
+            if cc_kind == "gcc":
+                flags.append("-fvect-cost-model=unlimited")
     if debug_lines:
         flags.append("-g")
     if flto:
