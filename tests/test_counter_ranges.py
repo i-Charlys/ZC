@@ -86,7 +86,8 @@ def main() -> int:
             if want == "trap":
                 assert r.returncode != 0 and "trap" in r.stderr, f"{name}: expected trap, rc={r.returncode}"
             else:
-                assert r.returncode == want % 256, f"{name}: rc={r.returncode} want {want % 256}\n{r.stderr}"
+                exp = want if sys.platform == "win32" else (want % 256)
+                assert r.returncode == exp, f"{name}: rc={r.returncode} want {exp}\n{r.stderr}"
             print(f"PASS {name}")
     print("ALL COUNTER RANGE TESTS PASSED")
     return 0

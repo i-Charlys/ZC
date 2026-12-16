@@ -1,13 +1,14 @@
 """Overflow-checked reductions that vectorize (pure AST -> AST, before type checking).
 
 ZC traps on signed overflow.  A per-element ``__builtin_*_overflow`` check makes a
-reduction like ``s += a[i] * 3`` loop-carried and branchy, so GCC/Clang cannot vectorize
-it (measured ~3x slower than unchecked C at ``-O3 -march=native``).
+reduction like ``s += a[i] * 3`` or ``s += (a[i] as i64) * (b[i] as i64)`` loop-carried
+and branchy, so GCC/Clang cannot vectorize it (measured 2x-3x slower than unchecked C at
+``-O3 -march=native``).
 
 This pass rewrites the narrow, syntactically recognised pattern::
 
     for i in 0..n { s = s + E }        # or s += E, s -= E, s = s - E
-    # E := arr[i] (i64 element) times optional int literal factors
+    # E := 1 or 2 array elements (i64 or widened i8..u32 `as i64`) times optional int literals
 
 into block-wise code that is *exactly* equivalent, including the trap location::
 
@@ -19,9 +20,9 @@ into block-wise code that is *exactly* equivalent, including the trap location::
         __bad: i64 := (s +% 2^62) >> 63          # |s| < 2^62 ?
         __bs: i64 := 0
         for i in __b..__e {                      # vectorizable: only wrapping ops + OR
-            __x := arr[i]
-            __bad = __bad | ((__x +% 2^L) & -2^(L+1))   # -2^L <= x < 2^L ? (AND: no 64-bit sra in AVX2)
-            __bs = __bs +% __x
+            __x := ...
+            __bad = __bad | ((__x +% 2^L) & -2^(L+1))   # omitted if element type already fits
+            __bs = __bs +% ...
         }
         if __bad != 0 { for i in __b..__e { s = s + E } }   # original checked code
         else { s = s +% __bs *% C }   # (or -%)
@@ -36,7 +37,7 @@ original checked statement starting from the same ``s``, so a trap happens at ex
 same element.  The fast loop has no side effects besides locals.
 
 Conservative typing: ``s`` and every array must have exactly one kind of declaration in
-the enclosing function (``s: i64`` / ``0i64`` literal; ``const i64[]``/``i64[]``/``i64[N]``).
+the enclosing function (``s: i64`` / ``0i64`` literal; ``const T[]``/``T[]``/``T[N]``).
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from zclang.ast import (
     AssignStmt,
     BinExpr,
     Block,
+    CastExpr,
     ExprStmt,
     FixedArrayType,
     FnDef,
@@ -67,6 +69,17 @@ from zclang.ast import (
 
 BLOCK = 1024  # 2^10 terms per block
 _TERM_BITS = 52  # |term| <= 2^52  ->  |block sum| <= 2^62
+
+# Max magnitude bits (such that |val| <= 2^bits) for integer element types.
+_ELEM_BITS: Dict[str, int] = {
+    "i8": 7,
+    "u8": 8,
+    "i16": 15,
+    "u16": 16,
+    "i32": 31,
+    "u32": 32,
+    "i64": 63,
+}
 
 
 def _sig_of_type(t: Any) -> str:
@@ -121,7 +134,42 @@ def _factors(e: Any, out: List[Any]) -> bool:
     return True
 
 
-def _match(stmt: ForStmt, sigs: Dict[str, Set[str]]) -> Optional[Tuple[str, str, int, List[str]]]:
+def _match_arr_elem(
+    f: Any, iv_name: str, acc_name: str, sigs: Dict[str, Set[str]]
+) -> Optional[Tuple[str, str]]:
+    if isinstance(f, CastExpr):
+        if not (isinstance(f.target_type, PrimType) and f.target_type.name == "i64"):
+            return None
+        inner = f.expr
+        want_cast = True
+    else:
+        inner = f
+        want_cast = False
+    if not (
+        isinstance(inner, IndexExpr)
+        and isinstance(inner.target, IdentExpr)
+        and isinstance(inner.index, IdentExpr)
+        and inner.index.name == iv_name
+        and inner.target.name not in (acc_name, iv_name)
+    ):
+        return None
+    ds = sigs.get(inner.target.name)
+    if not ds or len(ds) != 1:
+        return None
+    sig = next(iter(ds))
+    if not sig.startswith("arr:"):
+        return None
+    et = sig[4:]
+    if et not in _ELEM_BITS:
+        return None
+    if not want_cast and et != "i64":
+        return None
+    return inner.target.name, et
+
+
+def _match(
+    stmt: ForStmt, sigs: Dict[str, Set[str]]
+) -> Optional[Tuple[str, str, int, List[Tuple[str, str]]]]:
     if stmt.inclusive or stmt.label or stmt.attrs or stmt.invariants or stmt.decreases is not None:
         return None
     if _int_lit(stmt.start) != 0:
@@ -146,35 +194,29 @@ def _match(stmt: ForStmt, sigs: Dict[str, Set[str]]) -> Optional[Tuple[str, str,
     facs: List[Any] = []
     _factors(term, facs)
     const = 1
-    arrs: List[str] = []
+    arrs: List[Tuple[str, str]] = []
     for f in facs:
         c = _int_lit(f)
         if c is not None:
             const *= c
             continue
-        if (
-            isinstance(f, IndexExpr)
-            and isinstance(f.target, IdentExpr)
-            and isinstance(f.index, IdentExpr)
-            and f.index.name == stmt.var
-            and f.target.name not in (s, stmt.var)
-            and sigs.get(f.target.name) == {"arr:i64"}
-        ):
-            arrs.append(f.target.name)
+        ae = _match_arr_elem(f, stmt.var, s, sigs)
+        if ae is not None:
+            arrs.append(ae)
             continue
         return None
-    # Only `arr[i] * C` terms for now: products of several arrays need per-element 64-bit
-    # multiplies, which are slower than the scalar checked loop without AVX-512/SVE.
-    if len(arrs) != 1 or const == 0 or s == stmt.var or sigs.get(stmt.var) != {"?"}:
+    if len(arrs) not in (1, 2) or const == 0 or s == stmt.var or sigs.get(stmt.var) != {"?"}:
         return None
     k = len(arrs)
     L = (_TERM_BITS - abs(const).bit_length()) // k
     if L < 1:
         return None
-    return s, op, const, arrs if L >= 1 else []
+    return s, op, const, arrs
 
 
-def _rewrite(stmt: ForStmt, s: str, op: str, const: int, arrs: List[str], fresh) -> ExprStmt:
+def _rewrite(
+    stmt: ForStmt, s: str, op: str, const: int, arrs: List[Tuple[str, str]], fresh
+) -> ExprStmt:
     sp = stmt.span
     I = lambda n: IdentExpr(name=n, span=sp)  # noqa: E731
     lit = lambda v: LitExpr(kind="int", value=v, suffix=None, span=sp)  # noqa: E731
@@ -199,15 +241,29 @@ def _rewrite(stmt: ForStmt, s: str, op: str, const: int, arrs: List[str], fresh)
     k = len(arrs)
     L = (_TERM_BITS - abs(const).bit_length()) // k
     b, hi, e, bad, bs = fresh("rb"), fresh("rhi"), fresh("re"), fresh("rbad"), fresh("rbs")
-    xs = {name: fresh("rx") for name in dict.fromkeys(arrs)}
+    # Deduplicate same-array loads (e.g. a[i] * a[i]).
+    unique_arrs: Dict[str, Tuple[str, str]] = {}
+    for name, et in arrs:
+        if name not in unique_arrs:
+            unique_arrs[name] = (fresh("rx"), et)
+
     inner: List[Any] = []
-    for name, xv in xs.items():
-        inner.append(let(xv, IndexExpr(target=I(name), index=I(stmt.var), span=sp)))
-        inner.append(assign(bad, B("|", I(bad), B("&", B("+%", I(xv), lit(1 << L)), lit(-(1 << (L + 1)))))))
-    # k == 1: accumulate the raw elements; the constant is applied once per block
-    # (C * sum(x) == sum(C * x) exactly, |C| * 1024 * 2^L <= 2^62).  This keeps the hot
-    # loop free of 64-bit vector multiplies, which SSE2/NEON lack.
-    inner.append(assign(bs, B("+%", I(bs), I(xs[arrs[0]]))))
+    for name, (xv, et) in unique_arrs.items():
+        idx_e: Any = IndexExpr(target=I(name), index=I(stmt.var), span=sp)
+        if et != "i64":
+            idx_e = CastExpr(expr=idx_e, target_type=i64(), span=sp)
+        inner.append(let(xv, idx_e))
+        # Skip per-element range check when the element type's full range already fits in [-2^L, 2^L).
+        if _ELEM_BITS[et] >= L:
+            inner.append(assign(bad, B("|", I(bad), B("&", B("+%", I(xv), lit(1 << L)), lit(-(1 << (L + 1)))))))
+
+    if k == 1:
+        term_acc: Any = I(unique_arrs[arrs[0][0]][0])
+    else:
+        x0 = I(unique_arrs[arrs[0][0]][0])
+        x1 = I(unique_arrs[arrs[1][0]][0])
+        term_acc = B("*%", x0, x1)
+    inner.append(assign(bs, B("+%", I(bs), term_acc)))
     blk_sum: Any = I(bs) if const == 1 else B("*%", I(bs), lit(const))
     fast_for = ForStmt(var=stmt.var, start=I(b), end=I(e), body=blk(inner), span=sp)
     slow_for = ForStmt(var=stmt.var, start=I(b), end=I(e), body=stmt.body, span=sp)

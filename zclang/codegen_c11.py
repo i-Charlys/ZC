@@ -9509,8 +9509,9 @@ class _C11Codegen:
         """
         if stmt.cond_inits or self._dynamic_hoist_depth >= 2:
             return False
-        if not isinstance(stmt.cond, BinExpr) or stmt.cond.op != "<":
+        if not isinstance(stmt.cond, BinExpr) or stmt.cond.op not in ("<", "<="):
             return False
+        is_inclusive = stmt.cond.op == "<="
         if not isinstance(stmt.cond.left, IdentExpr):
             return False
         iv_name = stmt.cond.left.name
@@ -9578,7 +9579,12 @@ class _C11Codegen:
                 if e.name == iv_name or e.name == arr_name or e.name in mut_names:
                     return False
                 vb = self._lookup_var(e.name)
-                if vb is None or vb.is_pointer_param:
+                if vb is None:
+                    cinfo = self.tc.consts.get(e.name)
+                    if cinfo is not None:
+                        return is_int_type(cinfo.ty) or is_float_type(cinfo.ty) or cinfo.ty == BOOL_TY
+                    return False
+                if vb.is_pointer_param:
                     return False
                 return is_int_type(vb.ty) or is_float_type(vb.ty) or vb.ty == BOOL_TY
             if allow_len and isinstance(e, FieldExpr) and e.field == "len" and isinstance(e.target, IdentExpr):
@@ -9676,28 +9682,42 @@ class _C11Codegen:
             guards.append(f"({lim_tmp} >= 0)")
         else:
             guards.append(f"({step_tmp} > 0u)")
+        if is_inclusive:
+            guards.append(f"({lim_tmp} < {max_c})")
+            guards.append(f"((uint64_t){lim_tmp} < (uint64_t)SIZE_MAX)")
         guards.append(f"({lim64_tmp} <= (uint64_t){len_expr})")
         guards.append(f"((uint64_t){step_tmp} <= {rem_ty_tmp})")
         guards.append(f"((uint64_t){step_tmp} <= (uint64_t){sz_rem_tmp})")
         guard_expr = " && ".join(guards)
 
+        cmp_op = "<=" if is_inclusive else "<"
         self._emit_line("/* [ZC STRIDE-FILL 4x] overflow-safe unrolled fill + scalar tail */")
         self._emit_line("{")
         self._indent += 1
         self._emit_line(f"const {iv_c_ty} {lim_tmp} = {lim_c};")
-        self._emit_line(f"if ({iv_vb.c_name} < {lim_tmp}) {{")
+        self._emit_line(f"if ({iv_vb.c_name} {cmp_op} {lim_tmp}) {{")
         self._indent += 1
         self._emit_line(f"const {iv_c_ty} {step_tmp} = {step_c};")
         self._emit_line(f"const {elem_c} {val_tmp} = {val_c};")
-        self._emit_line(f"const uint64_t {lim64_tmp} = (uint64_t){lim_tmp};")
+        if is_inclusive:
+            self._emit_line(
+                f"const uint64_t {lim64_tmp} = ({lim_tmp} >= 0 && {lim_tmp} < {max_c}) ? ((uint64_t){lim_tmp} + 1u) : (uint64_t){max_c};"
+                if not is_unsigned
+                else f"const uint64_t {lim64_tmp} = ({lim_tmp} < {max_c}) ? ((uint64_t){lim_tmp} + 1u) : (uint64_t){max_c};"
+            )
+            self._emit_line(
+                f"const size_t {sz_lim_tmp} = ((uint64_t){lim_tmp} < (uint64_t)SIZE_MAX) ? ((size_t){lim_tmp} + 1u) : (size_t)SIZE_MAX;"
+            )
+        else:
+            self._emit_line(f"const uint64_t {lim64_tmp} = (uint64_t){lim_tmp};")
+            self._emit_line(f"const size_t {sz_lim_tmp} = (size_t){lim_tmp};")
         self._emit_line(f"const uint64_t {rem_ty_tmp} = (uint64_t){max_c} - {lim64_tmp};")
-        self._emit_line(f"const size_t {sz_lim_tmp} = (size_t){lim_tmp};")
         self._emit_line(f"const size_t {sz_rem_tmp} = (size_t)SIZE_MAX - {sz_lim_tmp};")
         self._emit_line(f"if (ZC_RT_LIKELY({guard_expr})) {{")
         self._indent += 1
         self._emit_line(f"{elem_c} * ZC_RESTRICT {p_tmp} = {ptr_expr};")
         self._emit_line(f"size_t {j_tmp} = (size_t){iv_vb.c_name};")
-        self._emit_line(f"const size_t {end_tmp} = (size_t){lim_tmp};")
+        self._emit_line(f"const size_t {end_tmp} = {sz_lim_tmp};")
         self._emit_line(f"const size_t {s_tmp} = (size_t){step_tmp};")
         self._emit_line(f"if ({s_tmp} <= ({end_tmp} >> 2)) {{")
         self._indent += 1

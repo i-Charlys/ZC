@@ -93,7 +93,8 @@ def run(name: str, src: str, want_rc: int, td: pathlib.Path) -> None:
     c = subprocess.run([sys.executable, ZC, "--strict-syntax", str(p), "-o", str(exe)], capture_output=True, text=True)
     assert c.returncode == 0, f"{name}: compile failed\n{c.stderr}"
     r = subprocess.run([str(exe)], capture_output=True, text=True)
-    assert r.returncode == want_rc % 256, f"{name}: rc={r.returncode} want {want_rc % 256}\n{r.stderr}"
+    exp = want_rc if sys.platform == "win32" else (want_rc % 256)
+    assert r.returncode == exp, f"{name}: rc={r.returncode} want {exp}\n{r.stderr}"
 
 
 def main() -> int:
