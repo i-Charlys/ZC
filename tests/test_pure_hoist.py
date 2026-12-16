@@ -66,12 +66,12 @@ def main() -> int:
         for name, (body, want, hoisted) in CASES.items():
             p = td / f"{name}.zc"
             p.write_text(PURE + "\nfn main() -> i64 {\n" + body + "}\n", encoding="utf-8")
-            c = subprocess.run([ZC, "--opt", "O3", str(p), "--emit-c", str(td / f"{name}.c")], capture_output=True, text=True)
+            c = subprocess.run([sys.executable, ZC, "--opt", "O3", str(p), "--emit-c", str(td / f"{name}.c")], capture_output=True, text=True)
             assert c.returncode == 0, f"{name}: emit failed\n{c.stderr}"
             got_h = "__zc_pc" in (td / f"{name}.c").read_text()
             assert got_h == hoisted, f"{name}: hoisted={got_h}, expected {hoisted}"
             exe = td / name
-            c = subprocess.run([ZC, "--opt", "O3", str(p), "-o", str(exe)], capture_output=True, text=True)
+            c = subprocess.run([sys.executable, ZC, "--opt", "O3", str(p), "-o", str(exe)], capture_output=True, text=True)
             assert c.returncode == 0, f"{name}: compile failed\n{c.stderr}"
             r = subprocess.run([str(exe)], capture_output=True, text=True)
             if want == "trap":

@@ -25,6 +25,7 @@ from typing import Callable, Dict, Optional, Set, Tuple
 from .ast import (
     AssignStmt,
     BinExpr,
+    CallExpr,
     ClosureExpr,
     CondInit,
     ForStmt,
@@ -72,6 +73,7 @@ def compute_counter_ranges(
     params: Tuple[Param, ...],
     body: object,
     const_eval: Callable[[object], Optional[int]],
+    is_arg_mut: Optional[Callable[[CallExpr, int], bool]] = None,
 ) -> Dict[str, Tuple[int, int]]:
     """Return ``{name: (lo, hi)}`` for provable counters in ``body``."""
     binders: Dict[str, int] = {}
@@ -166,6 +168,11 @@ def compute_counter_ranges(
                     dec[tgt.name] += stp[1] * mult
                 walk(node.value, mult)
                 return
+        if isinstance(node, CallExpr):
+            for pidx, arg in enumerate(node.args):
+                if isinstance(arg, IdentExpr):
+                    if is_arg_mut is None or is_arg_mut(node, pidx):
+                        cands.discard(arg.name)
         if isinstance(node, UnaryExpr) and node.op not in ("-", "!", "~"):
             # `&x`, `&mut x`, `*x`, ... : any non-value use disqualifies.
             if isinstance(node.operand, IdentExpr):

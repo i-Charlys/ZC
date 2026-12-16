@@ -337,12 +337,15 @@ def _root_ident(e: Any) -> Optional[str]:
 def desugar_program(items: Sequence[TopItem], imported_aliases: Dict[str, TypeExpr]) -> Tuple[TopItem, ...]:
     out = substitute_aliases(items, imported_aliases)
     tables: Set[str] = {it.name for it in out if isinstance(it, TableDef)}
+    table_states: Set[str] = {st.name for it in out if isinstance(it, TableDef) for st in it.states}
 
     def fn(node: Any) -> Any:
         if not isinstance(node, ForEachStmt):
             return node
         root = _root_ident(node.iterable)
         if root is not None and root in tables:
+            return node
+        if isinstance(node.iterable, FieldExpr) and node.iterable.field in table_states:
             return node
         span = node.span
         pre: List[Any] = []

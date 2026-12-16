@@ -87,10 +87,10 @@ fn main() -> i64 {
 def run(name: str, src: str, want_rc: int, td: pathlib.Path) -> None:
     p = td / f"{name}.zc"
     p.write_text(src, encoding="utf-8")
-    f = subprocess.run([ZC, "fmt", "--check", str(p)], capture_output=True, text=True)
+    f = subprocess.run([sys.executable, ZC, "fmt", "--check", str(p)], capture_output=True, text=True)
     assert f.returncode == 0, f"{name}: not fmt-canonical\n{f.stdout}{f.stderr}"
     exe = td / name
-    c = subprocess.run([ZC, "--strict-syntax", str(p), "-o", str(exe)], capture_output=True, text=True)
+    c = subprocess.run([sys.executable, ZC, "--strict-syntax", str(p), "-o", str(exe)], capture_output=True, text=True)
     assert c.returncode == 0, f"{name}: compile failed\n{c.stderr}"
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     assert r.returncode == want_rc % 256, f"{name}: rc={r.returncode} want {want_rc % 256}\n{r.stderr}"

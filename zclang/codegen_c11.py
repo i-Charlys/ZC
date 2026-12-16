@@ -791,6 +791,11 @@ class _C11Codegen:
         self._par_loop_callee_rstack_bytes: int = 0
         self._uses_bss_release: bool = False
         self._emitted_arith_helpers: Set[str] = set()
+        # BinExpr ids whose signed +,-,* is proven overflow-free in the current region
+        # (covered by an exact runtime/static irange bounds guard of a hoisted loop).
+        self._ovf_free_ids: Set[int] = set()
+        self._idx_arith_collect: Optional[List[int]] = None
+        self._idx_let_depth: int = 0
         self._hoisted_arrays: Dict[str, _HoistedArrayInfo] = {}
         self._hoisted_soa_fields: Dict[Tuple[str, str], _HoistedArrayInfo] = {}
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
@@ -4558,8 +4563,24 @@ class _C11Codegen:
         self._cur_tce_ctx = None
         self._fn_hoisted_slices = {}
         self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
+        def _is_counter_arg_mut(call: CallExpr, pidx: int) -> bool:
+            ct = self.tc.call_targets.get(id(call))
+            if ct is not None and ct.kind == "fn" and ct.name in self.tc.fns:
+                finfo_c = self.tc.fns[ct.name]
+                if pidx < len(finfo_c.params):
+                    p_c = finfo_c.params[pidx]
+                    return bool(p_c.is_mut or p_c.by_ref)
+            if ct is not None and ct.kind == "builtin" and ct.name in (
+                "print_i64", "print_u64", "print_i32", "print_u32", "assert", "abs", "min", "max"
+            ):
+                return False
+            return True
+
         try:
-            self._counter_ranges = (fdef, compute_counter_ranges(fdef.params, fdef.body, self._const_int_expr))
+            self._counter_ranges = (
+                fdef,
+                compute_counter_ranges(fdef.params, fdef.body, self._const_int_expr, _is_counter_arg_mut),
+            )
         except Exception:
             self._counter_ranges = (fdef, {})
 
@@ -10201,6 +10222,10 @@ class _C11Codegen:
                 return (None, f"((int64_t)({c_ref}))", (expr.name,))
         return None
 
+    def _mark_idx_arith(self, e: Expr) -> None:
+        if self._idx_arith_collect is not None and self._idx_let_depth == 0:
+            self._idx_arith_collect.append(id(e))
+
     def _analyze_index_bounds(
         self,
         idx_expr: Expr,
@@ -10221,14 +10246,18 @@ class _C11Codegen:
         if isinstance(idx_expr, IdentExpr):
             if local_lets is not None and idx_expr.name in local_lets:
                 l_expr, l_bound, l_ranges, l_lets = local_lets[idx_expr.name]
-                return self._analyze_index_bounds(
-                    l_expr,
-                    l_ranges,
-                    mutated_vars,
-                    l_bound,
-                    l_lets,
-                    _depth + 1,
-                )
+                self._idx_let_depth += 1
+                try:
+                    return self._analyze_index_bounds(
+                        l_expr,
+                        l_ranges,
+                        mutated_vars,
+                        l_bound,
+                        l_lets,
+                        _depth + 1,
+                    )
+                finally:
+                    self._idx_let_depth -= 1
             if idx_expr.name in loop_ranges:
                 clo, chi, lo_c, hi_c, l_ty, deps = loop_ranges[idx_expr.name]
                 if any(d in mutated_vars for d in deps):
@@ -10326,6 +10355,7 @@ class _C11Codegen:
                 if cmin is not None and cmax is not None:
                     if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                         return None
+                self._mark_idx_arith(idx_expr)
                 return (c_expr, cmin, cmax)
             if idx_expr.op == "*":
                 rc = self._const_int_expr(idx_expr.right)
@@ -10347,6 +10377,7 @@ class _C11Codegen:
                     if cmin is not None and cmax is not None:
                         if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                             return None
+                    self._mark_idx_arith(idx_expr)
                     return (f"zc_rt_irange_mul_pos({sub[0]}, INT64_C({k}))", cmin, cmax)
                 if lc is not None and lc > 0 and self._fits_int_type(lc, I64_TY):
                     sub = self._analyze_index_bounds(
@@ -10365,6 +10396,7 @@ class _C11Codegen:
                     if cmin is not None and cmax is not None:
                         if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                             return None
+                    self._mark_idx_arith(idx_expr)
                     return (f"zc_rt_irange_mul_pos({sub[0]}, INT64_C({k}))", cmin, cmax)
                 # General loop-invariant 2D stride multiplication (`r * cols`) for i64
                 if expr_ty != I64_TY:
@@ -10384,6 +10416,7 @@ class _C11Codegen:
                     cmin, cmax = min(prods), max(prods)
                     if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                         return None
+                self._mark_idx_arith(idx_expr)
                 return (f"zc_rt_irange_mul({bl[0]}, {br[0]})", cmin, cmax)
         # Compact unsigned integer expressions (`lut[src[i]]`, `u1..u16` values)
         idx_ty = self.tc.type_of(idx_expr)
@@ -11793,6 +11826,7 @@ class _C11Codegen:
                 needs_runtime_guard = True
 
             unchecked_ids: Set[int] = set()
+            arith_ids: Set[int] = set()
             dyn_bound_checks: List[str] = []  # ZcRtIdxRange expressions
             seen_bounds: Set[str] = set()
             const_min_agg: Optional[int] = None
@@ -11910,7 +11944,13 @@ class _C11Codegen:
                     ):
                         unchecked_ids.add(node_id)
                         continue
-                    b = self._analyze_index_bounds(idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets)
+                    saved_collect = self._idx_arith_collect
+                    self._idx_arith_collect = []
+                    try:
+                        b = self._analyze_index_bounds(idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets)
+                    finally:
+                        idx_marks = self._idx_arith_collect
+                        self._idx_arith_collect = saved_collect
                     if b is None:
                         continue
                     irange_c, cmin, cmax = b
@@ -11922,6 +11962,7 @@ class _C11Codegen:
                         if fixed_n is not None:
                             if 0 <= cmin and cmax_w < fixed_n:
                                 unchecked_ids.add(node_id)
+                                arith_ids.update(idx_marks)
                                 continue
                             # Statically out-of-bounds: do NOT mark unchecked so runtime traps cleanly!
                             all_bounds_exact = False
@@ -11932,6 +11973,7 @@ class _C11Codegen:
                         if self._is_exact_affine_index(idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets) is None:
                             all_bounds_exact = False
                         unchecked_ids.add(node_id)
+                        arith_ids.update(idx_marks)
                         const_min_agg = cmin if const_min_agg is None else min(const_min_agg, cmin)
                         const_max_agg = cmax_w if const_max_agg is None else max(const_max_agg, cmax_w)
                         continue
@@ -11940,6 +11982,7 @@ class _C11Codegen:
                     if span_extra > 0:
                         irange_c = f"zc_rt_irange_add({irange_c}, zc_rt_irange_span(INT64_C(0), INT64_C({span_extra})))"
                     unchecked_ids.add(node_id)
+                    arith_ids.update(idx_marks)
                     if irange_c not in seen_bounds:
                         seen_bounds.add(irange_c)
                         dyn_bound_checks.append(irange_c)
@@ -11970,6 +12013,7 @@ class _C11Codegen:
                     "needs_write": needs_write,
                     "is_call_used": is_call_used,
                     "unchecked_ids": unchecked_ids,
+                    "arith_ids": arith_ids,
                     "dyn_bound_checks": dyn_bound_checks,
                     "all_bounds_exact": all_bounds_exact,
                 }
@@ -12159,7 +12203,10 @@ class _C11Codegen:
                     is_byte_ptr=plan["is_byte_ptr"],
                 )
             _emit_hoist_soa_ptrs()
+            saved_ovf = self._ovf_free_ids
+            self._ovf_free_ids = saved_ovf.union(*(pl_["arith_ids"] for pl_ in cand_plans))
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+            self._ovf_free_ids = saved_ovf
             self._hoisted_arrays = saved_hoisted
             self._hoisted_soa_fields = saved_soa_hoisted
             self._indent -= 1
@@ -12264,7 +12311,10 @@ class _C11Codegen:
                     is_byte_ptr=plan["is_byte_ptr"],
                 )
             _emit_hoist_soa_ptrs()
+            saved_ovf = self._ovf_free_ids
+            self._ovf_free_ids = saved_ovf.union(*(pl_["arith_ids"] for pl_ in cand_plans))
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+            self._ovf_free_ids = saved_ovf
             self._hoisted_arrays = saved_hoisted
             self._hoisted_soa_fields = saved_soa_hoisted
             self._indent -= 1
@@ -12305,7 +12355,10 @@ class _C11Codegen:
 
         pre_hoist_gs = self._guard_state.copy()
         self._dynamic_hoist_depth += 1
+        saved_ovf = self._ovf_free_ids
+        self._ovf_free_ids = saved_ovf.union(*(pl_["arith_ids"] for pl_ in cand_plans))
         self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+        self._ovf_free_ids = saved_ovf
         self._dynamic_hoist_depth -= 1
         self._hoisted_arrays = saved_hoisted
         self._hoisted_soa_fields = saved_soa_hoisted
@@ -13273,6 +13326,7 @@ class _C11Codegen:
         left_expr: Optional[Expr] = None,
         right_expr: Optional[Expr] = None,
         rhs_ty: Optional[Type] = None,
+        proven_no_ovf: bool = False,
     ) -> str:
         pl = _paren_operand(lhs)
         pr = _paren_operand(rhs)
@@ -13379,7 +13433,7 @@ class _C11Codegen:
                     hfn = self._ensure_arith_helper(f"{kind_p}_iW")
                     return f"(({c_ty}){hfn}((int64_t){pl}, (int64_t){pr}, INT64_C({t_lo})))"
                 if op in ("+", "-", "*") and signed:
-                    if self._can_elide_signed_arith_overflow(op, left_expr, right_expr, res_ty):
+                    if proven_no_ovf or self._can_elide_signed_arith_overflow(op, left_expr, right_expr, res_ty):
                         if width < 32:
                             base = f"(({c_ty})((int32_t){pl} {op} (int32_t){pr}))"
                             return self._normalize_int_c(base, res_ty)
@@ -14663,6 +14717,7 @@ class _C11Codegen:
                 left_expr=expr.left,
                 right_expr=expr.right,
                 rhs_ty=self.tc.type_of(expr.right),
+                proven_no_ovf=id(expr) in self._ovf_free_ids,
             )
 
         if isinstance(expr, CastExpr):

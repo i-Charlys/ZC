@@ -61,7 +61,7 @@ def build_run(td: pathlib.Path, name: str, src: str) -> subprocess.CompletedProc
     p = td / f"{name}.zc"
     p.write_text(src, encoding="utf-8")
     exe = td / name
-    c = subprocess.run([ZC, "--opt", "O3", str(p), "-o", str(exe)], capture_output=True, text=True)
+    c = subprocess.run([sys.executable, ZC, "--opt", "O3", str(p), "-o", str(exe)], capture_output=True, text=True)
     assert c.returncode == 0, f"{name}: compile failed\n{c.stderr}"
     return subprocess.run([str(exe)], capture_output=True, text=True)
 
@@ -100,7 +100,7 @@ def main() -> int:
         # The pass must actually fire on the canonical pattern.
         p = td / "emit.zc"
         p.write_text(render(op="+", mul=" * 3", setup="", n=3000, s0=0), encoding="utf-8")
-        c = subprocess.run([ZC, "--opt", "O3", str(p), "--emit-c", str(td / "emit.c")], capture_output=True, text=True)
+        c = subprocess.run([sys.executable, ZC, "--opt", "O3", str(p), "--emit-c", str(td / "emit.c")], capture_output=True, text=True)
         assert c.returncode == 0, c.stderr
         assert "__zc_rbs" in (td / "emit.c").read_text(), "block-checked reduction not applied"
         print("PASS pass_applied")
