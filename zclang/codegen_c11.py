@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .counter_ranges import compute_counter_ranges, find_loop_local_counters
 
+import dataclasses
 from dataclasses import dataclass
 import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
@@ -3361,12 +3362,24 @@ class _C11Codegen:
             [
                 "#if defined(ZC_BACKEND_COMPCERT)",
                 "#  define ZC_ASSUME(cond) ((void)(cond))",
+                "#  define ZC_ASSUME_ALIGNED(p, a) (p)",
+                "#  define ZC_PURE",
+                "#  define ZC_CONST",
                 "#elif defined(__clang__) || defined(__GNUC__)",
                 "#  define ZC_ASSUME(cond) do { if (!(cond)) { __builtin_unreachable(); } } while (0)",
+                "#  define ZC_ASSUME_ALIGNED(p, a) __builtin_assume_aligned((p), (a))",
+                "#  define ZC_PURE __attribute__((pure))",
+                "#  define ZC_CONST __attribute__((const))",
                 "#elif defined(_MSC_VER)",
                 "#  define ZC_ASSUME(cond) __assume(cond)",
+                "#  define ZC_ASSUME_ALIGNED(p, a) (p)",
+                "#  define ZC_PURE",
+                "#  define ZC_CONST",
                 "#else",
                 "#  define ZC_ASSUME(cond) ((void)(cond))",
+                "#  define ZC_ASSUME_ALIGNED(p, a) (p)",
+                "#  define ZC_PURE",
+                "#  define ZC_CONST",
                 "#endif",
             ]
         )
@@ -4765,6 +4778,7 @@ class _C11Codegen:
             else ""
         )
         sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
+        proto_idx = len(self._fn_protos)
         self._fn_protos.append(sig + ";")
 
         self._push_scope()
@@ -5011,8 +5025,94 @@ class _C11Codegen:
             combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
-            fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            body_c = "\n".join(self._stmts)
+            pure_attr = self._classify_total_pure_attr(
+                fdef, finfo, param_vbs, fn_needs_env, needs_reg, body_c
+            )
+            if pure_attr:
+                sig = f"{pure_attr} {sig}"
+                self._fn_protos[proto_idx] = f"{pure_attr} {self._fn_protos[proto_idx]}"
+            fn_def_c = sig + " {\n" + body_c + "\n}"
             self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+
+    def _classify_total_pure_attr(
+        self,
+        fdef: FnDef,
+        finfo: Any,
+        param_vbs: List[_VarBinding],
+        fn_needs_env: bool,
+        needs_reg: bool,
+        body_c: str,
+    ) -> str:
+        """Return `'ZC_CONST'`, `'ZC_PURE'`, or `''` (fail-closed) for GCC/Clang purity attributes."""
+        if (
+            fdef.name == "main"
+            or fdef.extern_abi is not None
+            or self._cur_is_recursive
+            or fn_needs_env
+            or needs_reg
+            or self.lib_mode
+            or is_unit_or_void(finfo.return_type)
+            or fdef.requires
+            or fdef.ensures
+        ):
+            return ""
+        all_scalar = True
+        for p, vb in zip(finfo.params, param_vbs):
+            if p.is_mut or p.by_ref or vb.is_pointer_param:
+                return ""
+            if isinstance(p.ty, (PtrTy, VarArrayTy)):
+                return ""
+            if isinstance(p.ty, SliceTy):
+                if p.ty.is_mut:
+                    return ""
+                all_scalar = False
+            elif not (is_int_type(p.ty) or is_float_type(p.ty) or p.ty == BOOL_TY):
+                all_scalar = False
+        if self._fn_has_unsafe_or_unbounded_loops(fdef.body):
+            return ""
+        _FORBIDDEN_C = (
+            "zc_rt_trap",
+            "zc_rt_check_",
+            "zc_rt_add_",
+            "zc_rt_sub_",
+            "zc_rt_mul_",
+            "zc_rt_div_",
+            "zc_rt_mod_",
+            "zc_rt_shl_",
+            "zc_rt_shr_",
+            "zc_rt_assert",
+            "zc_rt_idx_u32",
+            "zc_rt_sat_",
+            "zc_std_",
+            "zc_env",
+            "zc_g_",
+            "zc_fn_",
+            "while (",
+            "while(",
+            "abort(",
+            "exit(",
+        )
+        for tok in _FORBIDDEN_C:
+            if tok in body_c:
+                return ""
+        return "ZC_CONST" if all_scalar else "ZC_PURE"
+
+    @staticmethod
+    def _fn_has_unsafe_or_unbounded_loops(node: object) -> bool:
+        if isinstance(node, (WhileStmt, ForEachStmt, ParForStmt, RawBlockExpr)):
+            return True
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            for f in dataclasses.fields(node):
+                v = getattr(node, f.name, None)
+                if isinstance(v, (tuple, list)):
+                    for item in v:
+                        if _C11Codegen._fn_has_unsafe_or_unbounded_loops(item):
+                            return True
+                elif dataclasses.is_dataclass(v) and not isinstance(v, type):
+                    if _C11Codegen._fn_has_unsafe_or_unbounded_loops(v):
+                        return True
+        return False
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:
@@ -12167,9 +12267,13 @@ class _C11Codegen:
                 ptr_tmp_s = self._fresh_tmp(f"hps_{sp['fld_name']}")
                 restr_s = "ZC_RESTRICT " if sp["allow_restrict"] else ""
                 if sp["needs_write"]:
-                    self._emit_line(f"{sp['elem_c']} * {restr_s}{ptr_tmp_s} = {vb_s.c_name}{sep}{sp['fm']};")
+                    self._emit_line(
+                        f"{sp['elem_c']} * {restr_s}{ptr_tmp_s} = ({sp['elem_c']} *)ZC_ASSUME_ALIGNED({vb_s.c_name}{sep}{sp['fm']}, 128);"
+                    )
                 else:
-                    self._emit_line(f"const {sp['elem_c']} * {restr_s}{ptr_tmp_s} = {vb_s.c_name}{sep}{sp['fm']};")
+                    self._emit_line(
+                        f"const {sp['elem_c']} * {restr_s}{ptr_tmp_s} = (const {sp['elem_c']} *)ZC_ASSUME_ALIGNED({vb_s.c_name}{sep}{sp['fm']}, 128);"
+                    )
                 self._hoisted_soa_fields[(sp["arr_name"], sp["fld_name"])] = _HoistedArrayInfo(
                     zc_name=sp["arr_name"],
                     var_c_name=vb_s.c_name,
