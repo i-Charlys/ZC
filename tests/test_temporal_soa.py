@@ -163,9 +163,44 @@ fn main() -> i32 {
     print("  PASS negative_cross_index_not_interchanged")
 
 
+def test_temporal_soa_2x8_1x8_scalar_and_bounce() -> None:
+    src = """
+soa struct Pt {
+    x: f32
+    vx: f32
+}
+
+fn main() -> i32 {
+    pts := [Pt { x: 0.0f32, vx: 0.5f32 }; 27]
+    for it in 0..40 {
+        for i in 0..27 {
+            pts[i].x += pts[i].vx * 0.25f32
+            if pts[i].x > 1.0f32 {
+                pts[i].x = 2.0f32 - pts[i].x
+                pts[i].vx = -pts[i].vx
+            }
+        }
+    }
+    // Check 2x8 lane (0), 1x8 lane (18), and scalar epilogue (26) all match
+    d1 := pts[0].x - pts[18].x
+    d2 := pts[0].x - pts[26].x
+    if d1 < -0.0001f32 || d1 > 0.0001f32 || d2 < -0.0001f32 || d2 > 0.0001f32 {
+        return 1
+    }
+    return 0
+}
+"""
+    c_txt, _ = _compile_and_run(src, "temporal_bounce")
+    assert "Temporal Register-Blocked SoA Loop" in c_txt
+    assert "zc_rt_f32x8_select" in c_txt
+    assert "tsvend16" in c_txt
+    print("  PASS temporal_soa_2x8_1x8_scalar_and_bounce")
+
+
 if __name__ == "__main__":
     test_temporal_soa_call_and_odd_n()
     test_temporal_soa_direct_nested()
     test_large_soa_param_no_e5601_and_out_of_cache()
     test_negative_cross_index_not_interchanged()
+    test_temporal_soa_2x8_1x8_scalar_and_bounce()
     print("ALL TEMPORAL SOA TESTS PASSED")

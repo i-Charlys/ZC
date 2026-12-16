@@ -11726,7 +11726,10 @@ class _C11Codegen:
 
         if inner_for.inclusive or inner_for.label or inner_for.attrs or inner_for.invariants or inner_for.decreases is not None:
             return False
-        if inner_for.body.tail_expr is not None or not inner_for.body.stmts:
+        if inner_for.body.tail_expr is not None and not isinstance(inner_for.body.tail_expr, IfExpr):
+            return False
+        inner_stmts = list(inner_for.body.stmts) + ([inner_for.body.tail_expr] if inner_for.body.tail_expr is not None else [])
+        if not inner_stmts:
             return False
         if self._const_int_expr(inner_for.start) != 0:
             return False
@@ -11822,13 +11825,12 @@ class _C11Codegen:
                 return self.tc.type_of(e) == F32_TY
             return False
 
-        parsed_stmts: List[Tuple[str, str, Optional[str], Expr]] = []
-        for s in inner_for.body.stmts:
+        def _parse_assign(s: Any) -> Optional[Tuple[str, str, str, Optional[str], Expr]]:
             if not isinstance(s, AssignStmt) or s.op not in (None, "+", "-", "*"):
-                return False
+                return None
             lhs_mf = _match_soa_field_at_iv(s.target)
             if lhs_mf is None:
-                return False
+                return None
             if s.op is not None:
                 if lhs_mf not in touched_set:
                     touched_set.add(lhs_mf)
@@ -11836,12 +11838,49 @@ class _C11Codegen:
                 if lhs_mf not in written_fields_set:
                     read_before_write.add(lhs_mf)
             if not _validate_rhs_f32(s.value):
-                return False
+                return None
             if lhs_mf not in touched_set:
                 touched_set.add(lhs_mf)
                 touched_fields.append(lhs_mf)
             written_fields_set.add(lhs_mf)
-            parsed_stmts.append((lhs_mf[0], lhs_mf[1], s.op, s.value))
+            return ("assign", lhs_mf[0], lhs_mf[1], s.op, s.value)
+
+        parsed_stmts: List[Tuple[Any, ...]] = []
+        for s in inner_stmts:
+            pa = _parse_assign(s)
+            if pa is not None:
+                parsed_stmts.append(pa)
+                continue
+            if_e = s.expr if isinstance(s, ExprStmt) and isinstance(s.expr, IfExpr) else (s if isinstance(s, IfExpr) else None)
+            if if_e is None:
+                return False
+            if not (isinstance(if_e.cond, BinExpr) and if_e.cond.op in ("<", "<=", ">", ">=", "==", "!=")):
+                return False
+            if not (_validate_rhs_f32(if_e.cond.left) and _validate_rhs_f32(if_e.cond.right)):
+                return False
+            if if_e.then_block.tail_expr is not None or not (1 <= len(if_e.then_block.stmts) <= 4):
+                return False
+            then_list: List[Tuple[str, str, str, Optional[str], Expr]] = []
+            for ts in if_e.then_block.stmts:
+                pta = _parse_assign(ts)
+                if pta is None:
+                    return False
+                # Conditional write still needs initial value loaded if not already written unconditionally
+                tkey = (pta[1], pta[2])
+                read_before_write.add(tkey)
+                then_list.append(pta)
+            else_list: List[Tuple[str, str, str, Optional[str], Expr]] = []
+            if if_e.else_branch is not None:
+                if not isinstance(if_e.else_branch, Block) or if_e.else_branch.tail_expr is not None or not (1 <= len(if_e.else_branch.stmts) <= 4):
+                    return False
+                for es in if_e.else_branch.stmts:
+                    pea = _parse_assign(es)
+                    if pea is None:
+                        return False
+                    ekey = (pea[1], pea[2])
+                    read_before_write.add(ekey)
+                    else_list.append(pea)
+            parsed_stmts.append(("if", if_e.cond.op, if_e.cond.left, if_e.cond.right, then_list, else_list))
 
         if not soa_arrs or len(touched_fields) > 12:
             return False
@@ -11978,10 +12017,146 @@ class _C11Codegen:
                         self._emit_line(f"const zc_f32x8 {vtmp} = zc_rt_f32x8_splat({stmp});")
                         inv_sp[id(e)] = vtmp
 
-            for _, _, op_s, rhs_e in parsed_stmts:
-                _walk_e(rhs_e, split_top_mul=(op_s in ("+", "-")))
+            for item in parsed_stmts:
+                if item[0] == "assign":
+                    _, _, _, op_s, rhs_e = item
+                    _walk_e(rhs_e, split_top_mul=(op_s in ("+", "-")))
+                else:
+                    _, _, c_l, c_r, then_l, else_l = item
+                    _walk_e(c_l)
+                    _walk_e(c_r)
+                    for _, _, _, op_s, rhs_e in then_l:
+                        _walk_e(rhs_e, split_top_mul=(op_s in ("+", "-")))
+                    for _, _, _, op_s, rhs_e in else_l:
+                        _walk_e(rhs_e, split_top_mul=(op_s in ("+", "-")))
 
-        # 1. SIMD 8-wide register-blocked loop
+        def _emit_t_simd_expr(e: Expr, regs: Dict[Tuple[str, str], str]) -> str:
+            mf = _match_soa_field_at_iv(e)
+            if mf is not None:
+                return regs[mf]
+            if id(e) in inv_sp:
+                return inv_sp[id(e)]
+            if isinstance(e, UnaryExpr) and e.op == "-":
+                return f"zc_rt_f32x8_neg({_emit_t_simd_expr(e.operand, regs)})"
+            if isinstance(e, BinExpr):
+                if e.op == "+":
+                    if isinstance(e.left, BinExpr) and e.left.op == "*":
+                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.left.left, regs)}, {_emit_t_simd_expr(e.left.right, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+                    if isinstance(e.right, BinExpr) and e.right.op == "*":
+                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.right.left, regs)}, {_emit_t_simd_expr(e.right.right, regs)}, {_emit_t_simd_expr(e.left, regs)})"
+                    return f"zc_rt_f32x8_add({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+                if e.op == "-":
+                    if isinstance(e.right, BinExpr) and e.right.op == "*":
+                        return f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(e.right.left, regs)}), {_emit_t_simd_expr(e.right.right, regs)}, {_emit_t_simd_expr(e.left, regs)})"
+                    return f"zc_rt_f32x8_sub({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+                if e.op == "*":
+                    return f"zc_rt_f32x8_mul({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+            raise AssertionError("unreachable in temporal SoA SIMD expr")
+
+        def _emit_t_simd_assign(aname: str, fname: str, op: Optional[str], rhs_e: Expr, regs: Dict[Tuple[str, str], str], *, out_tmp: bool = False) -> str:
+            key = (aname, fname)
+            rvar = regs[key]
+            if op is None:
+                res_c = _emit_t_simd_expr(rhs_e, regs)
+            elif op == "+" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
+                res_c = f"zc_rt_f32x8_fma({_emit_t_simd_expr(rhs_e.left, regs)}, {_emit_t_simd_expr(rhs_e.right, regs)}, {rvar})"
+            elif op == "-" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
+                res_c = f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(rhs_e.left, regs)}), {_emit_t_simd_expr(rhs_e.right, regs)}, {rvar})"
+            elif op == "+":
+                res_c = f"zc_rt_f32x8_add({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
+            elif op == "-":
+                res_c = f"zc_rt_f32x8_sub({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
+            else:
+                res_c = f"zc_rt_f32x8_mul({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
+            if out_tmp:
+                tv = self._fresh_tmp(f"tb_{fname}")
+                self._emit_line(f"zc_f32x8 {tv} = {res_c};")
+                return tv
+            self._emit_line(f"{rvar} = {res_c};")
+            return rvar
+
+        def _emit_t_simd_body(regs: Dict[Tuple[str, str], str]) -> None:
+            for item in parsed_stmts:
+                if item[0] == "assign":
+                    _, aname, fname, op, rhs_e = item
+                    _emit_t_simd_assign(aname, fname, op, rhs_e, regs)
+                else:
+                    _, cmp_op, c_l, c_r, then_l, else_l = item
+                    vl = _emit_t_simd_expr(c_l, regs)
+                    vr = _emit_t_simd_expr(c_r, regs)
+                    invert = False
+                    if cmp_op == "<":
+                        cmp_c = f"zc_rt_f32x8_cmplt({vl}, {vr})"
+                    elif cmp_op == ">":
+                        cmp_c = f"zc_rt_f32x8_cmpgt({vl}, {vr})"
+                    elif cmp_op == "==":
+                        cmp_c = f"zc_rt_f32x8_cmpeq({vl}, {vr})"
+                    elif cmp_op == "<=":
+                        cmp_c = f"zc_rt_f32x8_cmpgt({vl}, {vr})"
+                        invert = True
+                    elif cmp_op == ">=":
+                        cmp_c = f"zc_rt_f32x8_cmplt({vl}, {vr})"
+                        invert = True
+                    else:  # "!="
+                        cmp_c = f"zc_rt_f32x8_cmpeq({vl}, {vr})"
+                        invert = True
+                    mvar = self._fresh_tmp("tmask")
+                    self._emit_line(f"zc_u32x8 {mvar} = {cmp_c};")
+                    then_regs = dict(regs)
+                    then_written: Set[Tuple[str, str]] = set()
+                    for _, an, fn, op, re in then_l:
+                        nt = _emit_t_simd_assign(an, fn, op, re, then_regs, out_tmp=True)
+                        then_regs[(an, fn)] = nt
+                        then_written.add((an, fn))
+                    else_regs = dict(regs)
+                    else_written: Set[Tuple[str, str]] = set()
+                    for _, an, fn, op, re in else_l:
+                        nt = _emit_t_simd_assign(an, fn, op, re, else_regs, out_tmp=True)
+                        else_regs[(an, fn)] = nt
+                        else_written.add((an, fn))
+                    for k_mod in then_written | else_written:
+                        tv = then_regs[k_mod]
+                        ev = else_regs[k_mod]
+                        if invert:
+                            self._emit_line(f"{regs[k_mod]} = zc_rt_f32x8_select({mvar}, {ev}, {tv});")
+                        else:
+                            self._emit_line(f"{regs[k_mod]} = zc_rt_f32x8_select({mvar}, {tv}, {ev});")
+
+        # 1a. Dual-chain 2x8 (16-wide) SIMD register-blocked loop when <= 6 fields (saturates dual FMA ports)
+        if len(touched_fields) <= 6:
+            vend16_v = self._fresh_tmp("tsvend16")
+            self._emit_line(f"const size_t {vend16_v} = ({n_var} / 16u) * 16u;")
+            self._emit_line(f"for (; {idx_v} < {vend16_v}; {idx_v} += 16u) {{")
+            self._indent += 1
+            simd_regs0: Dict[Tuple[str, str], str] = {}
+            simd_regs1: Dict[Tuple[str, str], str] = {}
+            for key in touched_fields:
+                r0 = self._fresh_tmp(f"tr0_{key[1]}")
+                r1 = self._fresh_tmp(f"tr1_{key[1]}")
+                if key in read_before_write:
+                    self._emit_line(f"zc_f32x8 {r0} = zc_rt_f32x8_load_f32({ptr_map[key]} + {idx_v});")
+                    self._emit_line(f"zc_f32x8 {r1} = zc_rt_f32x8_load_f32({ptr_map[key]} + {idx_v} + 8u);")
+                else:
+                    self._emit_line(f"zc_f32x8 {r0} = zc_rt_f32x8_splat(0.0f);")
+                    self._emit_line(f"zc_f32x8 {r1} = zc_rt_f32x8_splat(0.0f);")
+                simd_regs0[key] = r0
+                simd_regs1[key] = r1
+
+            _, param_c, inv_sc, inv_sp = _emit_inner_it_prologue()
+            _collect_it_invariants(param_c, inv_sc, inv_sp, need_splat=True)
+            _emit_t_simd_body(simd_regs0)
+            _emit_t_simd_body(simd_regs1)
+            self._scopes.pop()
+            self._indent -= 1
+            self._emit_line("}")
+            for key in touched_fields:
+                if key in written_fields_set:
+                    self._emit_line(f"zc_rt_f32x8_store_f32({ptr_map[key]} + {idx_v}, {simd_regs0[key]});")
+                    self._emit_line(f"zc_rt_f32x8_store_f32({ptr_map[key]} + {idx_v} + 8u, {simd_regs1[key]});")
+            self._indent -= 1
+            self._emit_line("}")
+
+        # 1b. SIMD 8-wide register-blocked loop (remainder or >6 fields)
         self._emit_line(f"for (; {idx_v} < {vend_v}; {idx_v} += 8u) {{")
         self._indent += 1
         simd_regs: Dict[Tuple[str, str], str] = {}
@@ -11995,46 +12170,7 @@ class _C11Codegen:
 
         _, param_c, inv_sc, inv_sp = _emit_inner_it_prologue()
         _collect_it_invariants(param_c, inv_sc, inv_sp, need_splat=True)
-
-        def _emit_t_simd_expr(e: Expr) -> str:
-            mf = _match_soa_field_at_iv(e)
-            if mf is not None:
-                return simd_regs[mf]
-            if id(e) in inv_sp:
-                return inv_sp[id(e)]
-            if isinstance(e, UnaryExpr) and e.op == "-":
-                return f"zc_rt_f32x8_neg({_emit_t_simd_expr(e.operand)})"
-            if isinstance(e, BinExpr):
-                if e.op == "+":
-                    if isinstance(e.left, BinExpr) and e.left.op == "*":
-                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.left.left)}, {_emit_t_simd_expr(e.left.right)}, {_emit_t_simd_expr(e.right)})"
-                    if isinstance(e.right, BinExpr) and e.right.op == "*":
-                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.right.left)}, {_emit_t_simd_expr(e.right.right)}, {_emit_t_simd_expr(e.left)})"
-                    return f"zc_rt_f32x8_add({_emit_t_simd_expr(e.left)}, {_emit_t_simd_expr(e.right)})"
-                if e.op == "-":
-                    if isinstance(e.right, BinExpr) and e.right.op == "*":
-                        return f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(e.right.left)}), {_emit_t_simd_expr(e.right.right)}, {_emit_t_simd_expr(e.left)})"
-                    return f"zc_rt_f32x8_sub({_emit_t_simd_expr(e.left)}, {_emit_t_simd_expr(e.right)})"
-                if e.op == "*":
-                    return f"zc_rt_f32x8_mul({_emit_t_simd_expr(e.left)}, {_emit_t_simd_expr(e.right)})"
-            raise AssertionError("unreachable in temporal SoA SIMD expr")
-
-        for aname, fname, op, rhs_e in parsed_stmts:
-            key = (aname, fname)
-            rvar = simd_regs[key]
-            if op is None:
-                res_c = _emit_t_simd_expr(rhs_e)
-            elif op == "+" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
-                res_c = f"zc_rt_f32x8_fma({_emit_t_simd_expr(rhs_e.left)}, {_emit_t_simd_expr(rhs_e.right)}, {rvar})"
-            elif op == "-" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
-                res_c = f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(rhs_e.left)}), {_emit_t_simd_expr(rhs_e.right)}, {rvar})"
-            elif op == "+":
-                res_c = f"zc_rt_f32x8_add({rvar}, {_emit_t_simd_expr(rhs_e)})"
-            elif op == "-":
-                res_c = f"zc_rt_f32x8_sub({rvar}, {_emit_t_simd_expr(rhs_e)})"
-            else:
-                res_c = f"zc_rt_f32x8_mul({rvar}, {_emit_t_simd_expr(rhs_e)})"
-            self._emit_line(f"{rvar} = {res_c};")
+        _emit_t_simd_body(simd_regs)
 
         self._scopes.pop()
         self._indent -= 1
@@ -12083,7 +12219,7 @@ class _C11Codegen:
                     return f"({_emit_t_scalar_expr(e.left)} * {_emit_t_scalar_expr(e.right)})"
             raise AssertionError("unreachable in temporal SoA scalar expr")
 
-        for aname, fname, op, rhs_e in parsed_stmts:
+        def _emit_t_scalar_assign(aname: str, fname: str, op: Optional[str], rhs_e: Expr) -> None:
             key = (aname, fname)
             svar = sc_regs[key]
             if op is None:
@@ -12099,6 +12235,25 @@ class _C11Codegen:
             else:
                 res_s = f"({svar} * {_emit_t_scalar_expr(rhs_e)})"
             self._emit_line(f"{svar} = {res_s};")
+
+        for item in parsed_stmts:
+            if item[0] == "assign":
+                _, aname, fname, op, rhs_e = item
+                _emit_t_scalar_assign(aname, fname, op, rhs_e)
+            else:
+                _, cmp_op, c_l, c_r, then_l, else_l = item
+                self._emit_line(f"if (({_emit_t_scalar_expr(c_l)}) {cmp_op} ({_emit_t_scalar_expr(c_r)})) {{")
+                self._indent += 1
+                for _, an, fn, op, re in then_l:
+                    _emit_t_scalar_assign(an, fn, op, re)
+                self._indent -= 1
+                if else_l:
+                    self._emit_line("} else {")
+                    self._indent += 1
+                    for _, an, fn, op, re in else_l:
+                        _emit_t_scalar_assign(an, fn, op, re)
+                    self._indent -= 1
+                self._emit_line("}")
 
         self._scopes.pop()
         self._indent -= 1
