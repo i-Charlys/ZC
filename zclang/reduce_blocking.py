@@ -333,6 +333,154 @@ def _rewrite(
     return ExprStmt(expr=blk([let(hi, stmt.end, mut=False), wloop]), span=sp)
 
 
+def _match_map(
+    stmt: ForStmt, sigs: Dict[str, Set[str]]
+) -> Optional[Tuple[str, str, Tuple[str, Any], Tuple[str, Any], int]]:
+    """Match `for i in 0..n { out[i] = a[i] + b[i] }` (or `-`, `* C`, `+=`)."""
+    if stmt.inclusive or stmt.label or stmt.attrs or stmt.invariants or stmt.decreases is not None:
+        return None
+    if _int_lit(stmt.start) != 0:
+        return None
+    body = stmt.body
+    if body.tail_expr is not None or len(body.stmts) != 1 or not isinstance(body.stmts[0], AssignStmt):
+        return None
+    a = body.stmts[0]
+    if not (
+        isinstance(a.target, IndexExpr)
+        and isinstance(a.target.target, IdentExpr)
+        and isinstance(a.target.index, IdentExpr)
+        and a.target.index.name == stmt.var
+    ):
+        return None
+    out_name = a.target.target.name
+    if out_name == stmt.var or sigs.get(out_name) != {"arr:i64"} or sigs.get(stmt.var) != {"?"}:
+        return None
+    if a.op in ("+", "-"):
+        rhs_expr: Any = BinExpr(op=a.op, left=a.target, right=a.value, span=a.span)
+    elif a.op is None:
+        rhs_expr = a.value
+    else:
+        return None
+    if not (isinstance(rhs_expr, BinExpr) and rhs_expr.op in ("+", "-", "*")):
+        return None
+
+    def _arr_or_lit(e: Any) -> Optional[Tuple[str, Any]]:
+        c = _int_lit(e)
+        if c is not None:
+            return ("lit", c)
+        if (
+            isinstance(e, IndexExpr)
+            and isinstance(e.target, IdentExpr)
+            and isinstance(e.index, IdentExpr)
+            and e.index.name == stmt.var
+            and e.target.name != stmt.var
+            and sigs.get(e.target.name) == {"arr:i64"}
+        ):
+            return ("arr", e.target.name)
+        return None
+
+    la = _arr_or_lit(rhs_expr.left)
+    ra = _arr_or_lit(rhs_expr.right)
+    if la is None or ra is None:
+        return None
+    if la[0] != "arr" and ra[0] != "arr":
+        return None
+    if rhs_expr.op in ("+", "-"):
+        if la[0] == "lit" and abs(la[1]) >= (1 << 62):
+            return None
+        if ra[0] == "lit" and abs(ra[1]) >= (1 << 62):
+            return None
+        L = 62
+    else:
+        if la[0] == "arr" and ra[0] == "arr":
+            return None
+        c = la[1] if la[0] == "lit" else ra[1]
+        if c == 0:
+            return None
+        L = 62 - abs(c).bit_length()
+        if L < 1:
+            return None
+    return out_name, rhs_expr.op, la, ra, L
+
+
+def _rewrite_map(
+    stmt: ForStmt,
+    out_name: str,
+    op: str,
+    la: Tuple[str, Any],
+    ra: Tuple[str, Any],
+    L: int,
+    fresh,
+) -> ExprStmt:
+    sp = stmt.span
+    I = lambda n: IdentExpr(name=n, span=sp)  # noqa: E731
+    lit = lambda v: LitExpr(kind="int", value=v, suffix=None, span=sp)  # noqa: E731
+    B = lambda o, l, r: BinExpr(op=o, left=l, right=r, span=sp)  # noqa: E731
+    i64 = lambda: PrimType(name="i64", span=sp)  # noqa: E731
+
+    def let(name: str, init: Any, mut: bool = True) -> LetStmt:
+        return LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=mut, name=name, span=sp), type_expr=i64(), init=init, span=sp)
+
+    def tail(e: Any) -> Block:
+        return Block(stmts=(), tail_expr=e, span=sp, label=None)
+
+    def assign(target: Any, val: Any) -> AssignStmt:
+        return AssignStmt(target=target, value=val, span=sp, op=None)
+
+    def blk(stmts: Sequence[Any]) -> Block:
+        return Block(stmts=tuple(stmts), tail_expr=None, span=sp, label=None)
+
+    def if_(cond: Any, then: Sequence[Any], els: Sequence[Any]) -> ExprStmt:
+        return ExprStmt(expr=IfExpr(cond=cond, then_block=blk(then), else_branch=blk(els), span=sp), span=sp)
+
+    b, hi, e, bad = fresh("rb"), fresh("rhi"), fresh("re"), fresh("rbad")
+    arr_names = list(dict.fromkeys(x[1] for x in (la, ra) if x[0] == "arr"))
+    chk_stmts: List[Any] = []
+    for an in arr_names:
+        xv = fresh("rx")
+        chk_stmts.append(let(xv, IndexExpr(target=I(an), index=I(stmt.var), span=sp), mut=False))
+        chk_stmts.append(assign(I(bad), B("|", I(bad), B("&", B("+%", I(xv), lit(1 << L)), lit(-(1 << (L + 1)))))))
+    chk_for = ForStmt(var=stmt.var, start=I(b), end=I(e), body=blk(chk_stmts), span=sp)
+
+    def _op_expr(t: Tuple[str, Any]) -> Any:
+        return IndexExpr(target=I(t[1]), index=I(stmt.var), span=sp) if t[0] == "arr" else lit(t[1])
+
+    fast_write = ForStmt(
+        var=stmt.var,
+        start=I(b),
+        end=I(e),
+        body=blk([assign(IndexExpr(target=I(out_name), index=I(stmt.var), span=sp), B(op + "%", _op_expr(la), _op_expr(ra)))]),
+        span=sp,
+    )
+    slow_for = ForStmt(var=stmt.var, start=I(b), end=I(e), body=stmt.body, span=sp)
+    blkv = fresh("rblk")
+    wloop = ForStmt(
+        var=blkv,
+        start=lit(0),
+        end=B("+", B("/", I(hi), lit(BLOCK)), lit(1)),
+        body=blk(
+            [
+                let(b, B("*", I(blkv), lit(BLOCK)), mut=False),
+                let(
+                    e,
+                    IfExpr(
+                        cond=B(">", B("-", I(hi), I(b)), lit(BLOCK)),
+                        then_block=tail(B("+", I(b), lit(BLOCK))),
+                        else_branch=tail(I(hi)),
+                        span=sp,
+                    ),
+                    mut=False,
+                ),
+                let(bad, lit(0)),
+                chk_for,
+                if_(B("!=", I(bad), lit(0)), [slow_for], [fast_write]),
+            ]
+        ),
+        span=sp,
+    )
+    return ExprStmt(expr=blk([let(hi, stmt.end, mut=False), wloop]), span=sp)
+
+
 def block_checked_reductions(items: Sequence[TopItem], fresh) -> Tuple[TopItem, ...]:
     from zclang.desugar import map_node
 
@@ -348,6 +496,9 @@ def block_checked_reductions(items: Sequence[TopItem], fresh) -> Tuple[TopItem, 
                 m = _match(node, sigs)
                 if m is not None:
                     return _rewrite(node, *m, fresh=fresh)
+                mm = _match_map(node, sigs)
+                if mm is not None:
+                    return _rewrite_map(node, *mm, fresh=fresh)
             return node
 
         out.append(map_node(it, fn))
