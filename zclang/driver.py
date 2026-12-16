@@ -2172,6 +2172,7 @@ def compile_source(
     ram_budget: Optional[int] = None,
     pgo: bool = False,
     pgo_args: str = "",
+    explain_opt: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     if pgo and (emit_lib or target is not None):
@@ -2350,6 +2351,9 @@ def compile_source(
         resolved_c_path = Path(f"{out_bin}.c")
         resolved_c_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_c_path.write_text(c_code, encoding="utf-8")
+
+    if explain_opt and (out_bin is None or print_cc_cmd):
+        _emit_explain_opt_report(c_code)
 
     # If neither `-o` nor compilation is requested (e.g. `--emit-c` or `--dump-analysis` alone)
     if out_bin is None and not print_cc_cmd:
@@ -2702,6 +2706,12 @@ def compile_source(
                         )
                     shutil.move(str(gen_bin), str(out_path))
             else:
+                opt_info_flags: List[str] = []
+                if explain_opt:
+                    if cc_kind == "gcc":
+                        opt_info_flags = ["-fopt-info-vec-optimized"]
+                    elif cc_kind == "clang":
+                        opt_info_flags = ["-Rpass=loop-vectorize"]
                 full_cmd = build_cc_command(
                     [str(resolved_c_path), *src_and_objs],
                     str(out_path),
@@ -2713,7 +2723,7 @@ def compile_source(
                     debug_lines=debug_lines,
                     flto=flto,
                     fast_math=fast_math,
-                    extra_cflags=extra_cflags,
+                    extra_cflags=[*extra_cflags, *opt_info_flags],
                     march=march,
                     simd=simd,
                     sanitize=sanitize,
@@ -2740,11 +2750,41 @@ def compile_source(
                     _raise_backend_compile_error(
                         compiler_label, cc_kind, proc.returncode, err_msg, target=target
                     )
+                if explain_opt:
+                    _emit_explain_opt_report(
+                        c_code, backend_notes=(proc.stderr or proc.stdout or "")
+                    )
     finally:
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
 
     return EXIT_OK, c_code, analysis_dict, warnings
+
+
+def _emit_explain_opt_report(c_code: str, *, backend_notes: str = "") -> None:
+    counts = [
+        ("Farkas BCE elided", c_code.count("/* [ZC FARKAS PROVED]")),
+        ("Temporal Register-Blocked SoA", c_code.count("/* Temporal Register-Blocked SoA Loop")),
+        ("Conflict-Free SoA SIMD", c_code.count("/* Brique 8: Conflict-Free SoA")),
+        ("2D L1-Tile", c_code.count("/* [ZC 2D L1-TILE")),
+        ("Stride-Fill 4x", c_code.count("/* [ZC STRIDE-FILL 4x]")),
+        ("Niche Options (1B)", c_code.count("/* niche-packed Option */")),
+        ("ZC_CONST", c_code.count("ZC_CONST")),
+        ("ZC_PURE", c_code.count("ZC_PURE")),
+        ("ZC_RESTRICT", c_code.count("ZC_RESTRICT")),
+        ("ZC_ASSUME_ALIGNED", c_code.count("ZC_ASSUME_ALIGNED")),
+        ("ZC_RT_UNLIKELY", c_code.count("ZC_RT_UNLIKELY")),
+    ]
+    print("[zc explain-opt] ZC -> C11 optimization markers:", file=sys.stderr)
+    for label, count in counts:
+        print(f"  - {label}: {count}", file=sys.stderr)
+    notes = [line.strip() for line in backend_notes.splitlines() if line.strip()]
+    if notes:
+        print(f"[zc explain-opt] Backend vectorization remarks ({len(notes)}):", file=sys.stderr)
+        for line in notes[:20]:
+            print(f"  {line}", file=sys.stderr)
+        if len(notes) > 20:
+            print(f"  ... ({len(notes) - 20} more)", file=sys.stderr)
 
 
 _OPTIONS_WITH_VALUE = frozenset(
@@ -2950,6 +2990,11 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print exact C compiler command argv and exit without invoking the backend compiler",
     )
     parser.add_argument("--flto", action="store_true", help="Enable -flto")
+    parser.add_argument(
+        "--explain-opt",
+        action="store_true",
+        help="Print ZC & C11 backend optimization summary to stderr",
+    )
     parser.add_argument(
         "--pgo",
         action="store_true",
@@ -5348,6 +5393,7 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 flto=ns.flto,
                 pgo=ns.pgo,
                 pgo_args=ns.pgo_args,
+                explain_opt=ns.explain_opt,
                 fast_math=ns.fast_math,
                 extra_cflags=ns.extra_cflags,
                 march=ns.march,

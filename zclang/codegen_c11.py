@@ -3022,10 +3022,36 @@ class _C11Codegen:
             f"typedef struct {{\n" + "\n".join(fields) + f"\n}} {cname};"
         )
 
+    def _option_niche_info(self, ty: OptionTy) -> Optional[Tuple[str, str, str]]:
+        """Return `(c_ty, none_val_c, inner_val_c_ty)` if `ty` has a 1-byte niche encoding."""
+        if ty.elem == BOOL_TY:
+            return ("uint8_t", "UINT8_C(2)", "bool")
+        if isinstance(ty.elem, EnumTy) and self._enum_is_int_backed(ty.elem.name):
+            einfo = self.tc.enums.get(ty.elem.name)
+            if einfo is not None and len(einfo.variants) <= 254 and all((not v.payload_types) and 0 <= v.tag <= 254 for v in einfo.variants):
+                return ("uint8_t", "UINT8_C(255)", self._c_val_type(ty.elem))
+        return None
+
+    def _opt_is_some_expr(self, expr_c: str, ty: OptionTy) -> str:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            return f"(({expr_c}) != {niche[1]})"
+        return f"({expr_c}).is_some"
+
+    def _opt_val_expr(self, expr_c: str, ty: OptionTy) -> str:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            return f"(({niche[2]})({expr_c}))"
+        return f"({expr_c}).val"
+
     def _register_option_type(self, ty: OptionTy, key: str) -> None:
         self._registered_type_keys.add(key)
         cname = f"Zc_{key}"
         self._type_names[key] = cname
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            self._type_defs.append(f"typedef {niche[0]} {cname}; /* niche-packed Option */")
+            return
         val_c = self._c_val_type(ty.elem)
         self._type_defs.append(
             f"typedef struct {{\n    bool is_some;\n    {val_c} val;\n}} {cname};"
@@ -9533,7 +9559,7 @@ class _C11Codegen:
                 opt_val = self._emit_expr(ci.init)
                 opt_tmp = self._fresh_tmp("wopt")
                 self._emit_line(f"{self._c_val_type(opt_ty)} {opt_tmp} = {opt_val};")
-                self._emit_line(f"if (!{opt_tmp}.is_some) {{")
+                self._emit_line(f"if (!{self._opt_is_some_expr(opt_tmp, opt_ty)}) {{")
                 self._indent += 1
                 if has_inits:
                     self._emit_cleanup_list(self._cleanup_stack[-1])
@@ -9542,7 +9568,7 @@ class _C11Codegen:
                 self._emit_line("}")
                 c_name = self._fresh_c_var(ci.name)
                 elem_c = self._c_val_type(opt_ty.elem)
-                self._emit_line(f"{elem_c} {c_name} = {opt_tmp}.val;")
+                self._emit_line(f"{elem_c} {c_name} = {self._opt_val_expr(opt_tmp, opt_ty)};")
                 self._emit_line(f"(void){c_name};")
                 is_any = isinstance(opt_ty.elem, VarArrayTy)
                 if is_any:
@@ -15572,9 +15598,9 @@ class _C11Codegen:
                 self._emit_line(f"{self._c_val_type(opt_ty)} {opt_tmp} = {opt_val};")
                 res_tmp = self._fresh_tmp("ncres")
                 self._emit_line(f"{self._c_val_type(res_ty)} {res_tmp};")
-                self._emit_line(f"if ({opt_tmp}.is_some) {{")
+                self._emit_line(f"if ({self._opt_is_some_expr(opt_tmp, opt_ty)}) {{")
                 self._indent += 1
-                self._emit_line(f"{res_tmp} = {opt_tmp}.val;")
+                self._emit_line(f"{res_tmp} = {self._opt_val_expr(opt_tmp, opt_ty)};")
                 self._indent -= 1
                 self._emit_line("} else {")
                 self._indent += 1
@@ -15834,19 +15860,23 @@ class _C11Codegen:
                     return "0u"
                 return f"({try_tmp}).u.ok"
             assert isinstance(inner_ty, OptionTy)
-            self._emit_line(f"if (ZC_RT_UNLIKELY(!{try_tmp}.is_some)) {{")
+            self._emit_line(f"if (ZC_RT_UNLIKELY(!{self._opt_is_some_expr(try_tmp, inner_ty)})) {{")
             self._indent += 1
             rtmp = self._fresh_tmp("try_none")
-            self._emit_line(f"{ret_c} {rtmp};")
-            self._emit_line(f"memset(&{rtmp}, 0, sizeof({rtmp}));")
-            self._emit_line(f"{rtmp}.is_some = false;")
+            niche_ret = self._option_niche_info(inner_ty)
+            if niche_ret is not None:
+                self._emit_line(f"{ret_c} {rtmp} = {niche_ret[1]};")
+            else:
+                self._emit_line(f"{ret_c} {rtmp};")
+                self._emit_line(f"memset(&{rtmp}, 0, sizeof({rtmp}));")
+                self._emit_line(f"{rtmp}.is_some = false;")
             self._emit_all_cleanups_to_fn_root()
             self._emit_line(f"return {rtmp};")
             self._indent -= 1
             self._emit_line("}")
             if is_unit_or_void(inner_ty.elem):
                 return "0u"
-            return f"({try_tmp}).val"
+            return self._opt_val_expr(try_tmp, inner_ty)
 
         if isinstance(expr, FieldExpr):
             fref = self.tc.flags_member_refs.get(id(expr))
@@ -16293,7 +16323,11 @@ class _C11Codegen:
             ty = self.tc.type_of(expr)
             c_ty = self._c_val_type(ty)
             tmp = self._fresh_tmp("opt")
-            self._emit_line(f"{c_ty} {tmp}; memset(&{tmp}, 0, sizeof({tmp})); {tmp}.is_some = false;")
+            niche = self._option_niche_info(ty) if isinstance(ty, OptionTy) else None
+            if niche is not None:
+                self._emit_line(f"{c_ty} {tmp} = {niche[1]};")
+            else:
+                self._emit_line(f"{c_ty} {tmp}; memset(&{tmp}, 0, sizeof({tmp})); {tmp}.is_some = false;")
             return tmp
 
         ename_m = _mangle_ident(enum_name)
@@ -16484,7 +16518,7 @@ class _C11Codegen:
             if isinstance(opt_ty.elem, VarArrayTy):
                 self._emit_invalidate_opt_res_vararray(ci.init, opt_ty)
                 self._cleanup_stack[-1].append(_ScopeCleanup(kind="opt_any_arr", c_expr=opt_tmp))
-            cond_inner = f"{opt_tmp}.is_some"
+            cond_inner = self._opt_is_some_expr(opt_tmp, opt_ty)
         else:
             for ci in expr.cond_inits:
                 self._emit_cond_init_bind(ci)
@@ -16518,7 +16552,7 @@ class _C11Codegen:
                 self._push_scope()
                 c_name = self._fresh_c_var(ci.name)
                 elem_c = self._c_val_type(opt_ty.elem)
-                self._emit_line(f"{elem_c} {c_name} = {opt_tmp}.val;")
+                self._emit_line(f"{elem_c} {c_name} = {self._opt_val_expr(opt_tmp, opt_ty)};")
                 self._emit_line(f"(void){c_name};")
                 is_any = isinstance(opt_ty.elem, VarArrayTy)
                 if is_any:
@@ -16882,7 +16916,8 @@ class _C11Codegen:
                     assert isinstance(vc.const_value, int)
                     return f"(({scrut_expr}) == {self._emit_int_lit_c(vc.const_value, ty)})"
                 if vc.is_option:
-                    return f"!({scrut_expr}).is_some"
+                    assert isinstance(ty, OptionTy)
+                    return f"!{self._opt_is_some_expr(scrut_expr, ty)}"
                 ename_m = _mangle_ident(vc.enum_name)
                 vname_m = _mangle_ident(vc.ctor_name)
                 if vc.enum_name in self.fbip_enums:
@@ -16914,12 +16949,13 @@ class _C11Codegen:
             return "(" + " && ".join(parts) + ")" if parts else "true"
         if isinstance(pat, CtorPat):
             if isinstance(ty, OptionTy):
+                is_some_c = self._opt_is_some_expr(scrut_expr, ty)
                 if pat.ctor_name == "None":
-                    return f"!({scrut_expr}).is_some"
-                sub_c = self._pattern_cond(pat.args[0], f"({scrut_expr}).val", ty.elem)
+                    return f"!{is_some_c}"
+                sub_c = self._pattern_cond(pat.args[0], self._opt_val_expr(scrut_expr, ty), ty.elem)
                 if sub_c == "true":
-                    return f"({scrut_expr}).is_some"
-                return f"(({scrut_expr}).is_some && {sub_c})"
+                    return is_some_c
+                return f"({is_some_c} && {sub_c})"
             if isinstance(ty, ResultTy):
                 if pat.ctor_name == "Ok":
                     sub_c = self._pattern_cond(pat.args[0], f"({scrut_expr}).u.ok", ty.ok)
@@ -17000,7 +17036,7 @@ class _C11Codegen:
         if isinstance(pat, CtorPat):
             if isinstance(ty, OptionTy):
                 if pat.ctor_name == "Some":
-                    self._emit_pattern_binds(pat.args[0], f"({scrut_expr}).val", ty.elem)
+                    self._emit_pattern_binds(pat.args[0], self._opt_val_expr(scrut_expr, ty), ty.elem)
                 return
             if isinstance(ty, ResultTy):
                 if pat.ctor_name == "Ok":
@@ -17167,7 +17203,11 @@ class _C11Codegen:
             )
             c_ty = self._c_val_type(opt_ty)
             tmp = self._fresh_tmp("some")
-            self._emit_line(f"{c_ty} {tmp} = {{ .is_some = true, .val = {val} }};")
+            niche = self._option_niche_info(opt_ty)
+            if niche is not None:
+                self._emit_line(f"{c_ty} {tmp} = ({c_ty})({val});")
+            else:
+                self._emit_line(f"{c_ty} {tmp} = {{ .is_some = true, .val = {val} }};")
             return tmp
 
         if ct.kind in ("result_ok", "result_err"):
