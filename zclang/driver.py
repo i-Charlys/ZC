@@ -2166,8 +2166,16 @@ def compile_source(
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
+    pgo: bool = False,
+    pgo_args: str = "",
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
+    if pgo and (emit_lib or target is not None):
+        raise ZcError.single(
+            code="E0001",
+            message="`--pgo` requires native gcc or clang executable output (not `--emit-lib` or `--target`)",
+            exit_code=EXIT_CLI_IO,
+        )
     _load_compiler_imports()
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
     target_info = resolve_target_info(
@@ -2568,44 +2576,166 @@ def compile_source(
                 target=target,
                 for_shared_lib=bool(emit_lib),
             )
-            full_cmd = build_cc_command(
-                [str(resolved_c_path), *src_and_objs],
-                str(out_path),
-                cc=cc,
-                backend=backend,
-                target=target,
-                opt=opt,
-                tiny=tiny,
-                debug_lines=debug_lines,
-                flto=flto,
-                fast_math=fast_math,
-                extra_cflags=extra_cflags,
-                march=march,
-                simd=simd,
-                sanitize=sanitize,
-                include_dirs=all_inc_dirs,
-                defines=defines,
-                emit_lib=emit_lib,
-                compile_only=False,
-                static_archives=static_archives,
-                shared_libs=shared_libs,
-                lib_dirs=lib_dirs,
-                libs=eff_libs,
-                csrc_dir=csrc_dir,
-                resolve_in_path=True,
-            )
-
-            proc = subprocess.run(
-                full_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            if proc.returncode != 0:
-                err_msg = (proc.stderr or proc.stdout or "").strip()
-                _raise_backend_compile_error(
-                    compiler_label, cc_kind, proc.returncode, err_msg, target=target
+            if pgo:
+                if emit_lib or target is not None or cc_kind not in ("gcc", "clang"):
+                    raise ZcError.single(
+                        code="E0001",
+                        message="`--pgo` requires native gcc or clang executable output (not `--emit-lib` or `--target`)",
+                        exit_code=EXIT_CLI_IO,
+                    )
+                with tempfile.TemporaryDirectory(prefix="zclang_pgo_") as pgo_tmp:
+                    pgo_dir = Path(pgo_tmp)
+                    prof_dir = pgo_dir / "prof"
+                    prof_dir.mkdir()
+                    gen_bin = pgo_dir / ("pgo_gen.exe" if os.name == "nt" else "pgo_gen")
+                    if cc_kind == "gcc":
+                        gen_cflags = [*extra_cflags, f"-fprofile-generate={prof_dir}"]
+                    else:
+                        profraw = prof_dir / "default.profraw"
+                        profdata = prof_dir / "default.profdata"
+                        gen_cflags = [*extra_cflags, f"-fprofile-instr-generate={profraw}"]
+                    gen_cmd = build_cc_command(
+                        [str(resolved_c_path), *src_and_objs],
+                        str(gen_bin),
+                        cc=cc,
+                        backend=backend,
+                        target=target,
+                        opt=opt,
+                        tiny=tiny,
+                        debug_lines=debug_lines,
+                        flto=flto,
+                        fast_math=fast_math,
+                        extra_cflags=gen_cflags,
+                        march=march,
+                        simd=simd,
+                        sanitize=sanitize,
+                        include_dirs=all_inc_dirs,
+                        defines=defines,
+                        emit_lib=False,
+                        compile_only=False,
+                        static_archives=static_archives,
+                        shared_libs=shared_libs,
+                        lib_dirs=lib_dirs,
+                        libs=eff_libs,
+                        csrc_dir=csrc_dir,
+                        resolve_in_path=True,
+                    )
+                    p_gen = subprocess.run(gen_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    if p_gen.returncode != 0:
+                        _raise_backend_compile_error(
+                            compiler_label, cc_kind, p_gen.returncode, (p_gen.stderr or p_gen.stdout or "").strip(), target=target
+                        )
+                    run_env = dict(os.environ)
+                    if cc_kind == "clang":
+                        run_env["LLVM_PROFILE_FILE"] = str(profraw)
+                    run_argv = [str(gen_bin), *(shlex.split(pgo_args) if pgo_args.strip() else [])]
+                    p_run = subprocess.run(run_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env)
+                    if p_run.returncode != 0:
+                        raise ZcError.single(
+                            code="E0001",
+                            message=f"`--pgo` training run exited with code {p_run.returncode}",
+                            exit_code=EXIT_CLI_IO,
+                        )
+                    if cc_kind == "gcc":
+                        use_cflags = [*extra_cflags, f"-fprofile-use={prof_dir}", "-fprofile-correction"]
+                    else:
+                        prof_tool = shutil.which("llvm-profdata")
+                        if not prof_tool:
+                            raise ZcError.single(
+                                code="E0001",
+                                message="`--pgo` with `--cc clang` requires `llvm-profdata` in PATH",
+                                exit_code=EXIT_CLI_IO,
+                            )
+                        p_mrg = subprocess.run(
+                            [prof_tool, "merge", f"-output={profdata}", str(profraw)],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        if p_mrg.returncode != 0:
+                            raise ZcError.single(
+                                code="E0001",
+                                message=f"`llvm-profdata merge` failed: {(p_mrg.stderr or p_mrg.stdout).strip()}",
+                                exit_code=EXIT_CLI_IO,
+                            )
+                        use_cflags = [*extra_cflags, f"-fprofile-instr-use={profdata}"]
+                    full_cmd = build_cc_command(
+                        [str(resolved_c_path), *src_and_objs],
+                        str(gen_bin),
+                        cc=cc,
+                        backend=backend,
+                        target=target,
+                        opt=opt,
+                        tiny=tiny,
+                        debug_lines=debug_lines,
+                        flto=flto,
+                        fast_math=fast_math,
+                        extra_cflags=use_cflags,
+                        march=march,
+                        simd=simd,
+                        sanitize=sanitize,
+                        include_dirs=all_inc_dirs,
+                        defines=defines,
+                        emit_lib=False,
+                        compile_only=False,
+                        static_archives=static_archives,
+                        shared_libs=shared_libs,
+                        lib_dirs=lib_dirs,
+                        libs=eff_libs,
+                        csrc_dir=csrc_dir,
+                        resolve_in_path=True,
+                    )
+                    proc = subprocess.run(
+                        full_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    if proc.returncode != 0:
+                        err_msg = (proc.stderr or proc.stdout or "").strip()
+                        _raise_backend_compile_error(
+                            compiler_label, cc_kind, proc.returncode, err_msg, target=target
+                        )
+                    shutil.move(str(gen_bin), str(out_path))
+            else:
+                full_cmd = build_cc_command(
+                    [str(resolved_c_path), *src_and_objs],
+                    str(out_path),
+                    cc=cc,
+                    backend=backend,
+                    target=target,
+                    opt=opt,
+                    tiny=tiny,
+                    debug_lines=debug_lines,
+                    flto=flto,
+                    fast_math=fast_math,
+                    extra_cflags=extra_cflags,
+                    march=march,
+                    simd=simd,
+                    sanitize=sanitize,
+                    include_dirs=all_inc_dirs,
+                    defines=defines,
+                    emit_lib=emit_lib,
+                    compile_only=False,
+                    static_archives=static_archives,
+                    shared_libs=shared_libs,
+                    lib_dirs=lib_dirs,
+                    libs=eff_libs,
+                    csrc_dir=csrc_dir,
+                    resolve_in_path=True,
                 )
+
+                proc = subprocess.run(
+                    full_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or proc.stdout or "").strip()
+                    _raise_backend_compile_error(
+                        compiler_label, cc_kind, proc.returncode, err_msg, target=target
+                    )
     finally:
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
@@ -2816,6 +2946,17 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print exact C compiler command argv and exit without invoking the backend compiler",
     )
     parser.add_argument("--flto", action="store_true", help="Enable -flto")
+    parser.add_argument(
+        "--pgo",
+        action="store_true",
+        help="Run 2-step Profile-Guided Optimization (instrument, run once, recompile with profile)",
+    )
+    parser.add_argument(
+        "--pgo-args",
+        dest="pgo_args",
+        default="",
+        help="Arguments passed to the training run during `--pgo`",
+    )
     parser.add_argument(
         "--fast-math",
         dest="fast_math",
@@ -5201,6 +5342,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 debug_lines=ns.debug_lines,
                 print_cc_cmd=ns.print_cc_cmd,
                 flto=ns.flto,
+                pgo=ns.pgo,
+                pgo_args=ns.pgo_args,
                 fast_math=ns.fast_math,
                 extra_cflags=ns.extra_cflags,
                 march=ns.march,
