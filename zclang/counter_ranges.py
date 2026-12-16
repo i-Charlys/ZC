@@ -201,3 +201,118 @@ def compute_counter_ranges(
     for n in cands:
         out[n] = (inits[n] - dec[n], inits[n] + inc[n])
     return out
+
+
+def find_loop_local_counters(
+    body: object,
+    iv_name: str,
+    const_eval: Callable[[object], Optional[int]],
+    is_arg_mut: Optional[Callable[[CallExpr, int], bool]] = None,
+) -> Dict[str, Tuple[int, int, Set[int]]]:
+    """Return ``{name: (max_inc_per_iter, max_dec_per_iter, stmt_or_expr_ids)}`` for
+    variables whose only mutations inside ``body`` are ``+= k`` / ``-= k`` (constant ``k >= 0``)
+    and that are not shadowed or taken by mutable reference inside ``body``.
+    """
+    shadowed: Set[str] = {iv_name}
+
+    def scan_shadow(node: object) -> None:
+        if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+            shadowed.add(node.bind.name)
+        elif isinstance(node, (ForStmt, ForEachStmt, ParForStmt, ParReduceExpr)):
+            shadowed.add(node.var)
+        elif isinstance(node, (CondInit, VarPat, ClosureParam)):
+            nm = getattr(node, "name", None)
+            if isinstance(nm, str):
+                shadowed.add(nm)
+        for c in _children(node):
+            scan_shadow(c)
+
+    scan_shadow(body)
+
+    bad: Set[str] = set(shadowed)
+    stats: Dict[str, Tuple[int, int, Set[int]]] = {}
+
+    def step_of(st: AssignStmt, name: str) -> Optional[Tuple[int, int, int]]:
+        if st.op in ("+", "-"):
+            k = _lit_int(st.value)
+            if k is None or k < 0:
+                return None
+            return (k, 0, id(st)) if st.op == "+" else (0, k, id(st))
+        if st.op is None and isinstance(st.value, BinExpr) and st.value.op in ("+", "-"):
+            l, r = st.value.left, st.value.right
+            if isinstance(l, IdentExpr) and l.name == name:
+                k = _lit_int(r)
+                if k is not None and k >= 0:
+                    return (k, 0, id(st.value)) if st.value.op == "+" else (0, k, id(st.value))
+            if st.value.op == "+" and isinstance(r, IdentExpr) and r.name == name:
+                k = _lit_int(l)
+                if k is not None and k >= 0:
+                    return (k, 0, id(st.value))
+        return None
+
+    def trips(fs: ForStmt) -> Optional[int]:
+        s = _lit_int(fs.start)
+        if s is None:
+            s = const_eval(fs.start)
+        t = _lit_int(fs.end)
+        if t is None:
+            t = const_eval(fs.end)
+        if s is None or t is None:
+            return None
+        return max(0, t - s + (1 if fs.inclusive else 0))
+
+    def _drop_mentions(node: object) -> None:
+        if isinstance(node, IdentExpr):
+            bad.add(node.name)
+        for c in _children(node):
+            _drop_mentions(c)
+
+    def walk(node: object, mult: Optional[int]) -> None:
+        if isinstance(node, AssignStmt):
+            tgt = node.target
+            if isinstance(tgt, IdentExpr):
+                if tgt.name not in bad:
+                    stp = step_of(node, tgt.name)
+                    if stp is None or mult is None:
+                        bad.add(tgt.name)
+                    else:
+                        ci, cd, ids = stats.get(tgt.name, (0, 0, set()))
+                        ids.add(stp[2])
+                        stats[tgt.name] = (ci + stp[0] * mult, cd + stp[1] * mult, ids)
+                walk(node.value, mult)
+                return
+            _drop_mentions(tgt)
+            walk(node.value, mult)
+            return
+        if isinstance(node, CallExpr):
+            for pidx, arg in enumerate(node.args):
+                if isinstance(arg, IdentExpr) and (is_arg_mut is None or is_arg_mut(node, pidx)):
+                    bad.add(arg.name)
+        if isinstance(node, UnaryExpr) and node.op not in ("-", "!", "~"):
+            if isinstance(node.operand, IdentExpr):
+                bad.add(node.operand.name)
+        if isinstance(node, RawBlockExpr):
+            _drop_mentions(node)
+            return
+        if isinstance(node, _UNBOUNDED_NODES):
+            for c in _children(node):
+                walk(c, None)
+            return
+        if isinstance(node, ForStmt):
+            walk(node.start, mult)
+            walk(node.end, mult)
+            t = trips(node)
+            m2 = None if (t is None or mult is None) else mult * t
+            if m2 is not None and m2 > _MAX_TRIPS:
+                m2 = None
+            walk(node.body, m2)
+            return
+        for c in _children(node):
+            walk(c, mult)
+
+    walk(body, 1)
+    return {
+        n: v
+        for n, v in stats.items()
+        if n not in bad and (v[0] > 0 or v[1] > 0) and v[0] <= _MAX_TRIPS and v[1] <= _MAX_TRIPS
+    }

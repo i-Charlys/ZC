@@ -62,6 +62,18 @@ CASES = {
 }
 
 
+DYN_SLICE = """fn count_pos(a: const i64[], n: i64, c0: i64) -> i64 {
+    c: i64 := c0
+    for i in 0..n {
+        if a[i] > 0 {
+            c += 1
+        }
+    }
+    return c
+}
+"""
+
+
 def elided(c_src: str) -> bool:
     for ln in c_src.splitlines():
         if "zv_c = " in ln and "zc_rt_add" in ln:
@@ -89,6 +101,35 @@ def main() -> int:
                 exp = want if sys.platform == "win32" else (want % 256)
                 assert r.returncode == exp, f"{name}: rc={r.returncode} want {exp}\n{r.stderr}"
             print(f"PASS {name}")
+
+        # Dynamic-bound slice loop: fast branch elides overflow, fallback traps cleanly.
+        p_dyn = td / "dyn_slice.zc"
+        p_dyn.write_text(
+            DYN_SLICE + "\nfn main() -> i64 {\n    a: i64[16] := [1; 16]\n    return count_pos(a, 16, 0)\n}\n",
+            encoding="utf-8",
+        )
+        c_d = subprocess.run([sys.executable, ZC, "--opt", "O3", str(p_dyn), "--emit-c", str(td / "dyn_slice.c")], capture_output=True, text=True)
+        assert c_d.returncode == 0, c_d.stderr
+        d_src = (td / "dyn_slice.c").read_text()
+        assert "zv_c = (zv_c + (INT64_C(1)))" in d_src, "expected elided counter in dynamic-bound slice loop"
+        exe_d = td / ("dyn_slice.exe" if sys.platform == "win32" else "dyn_slice")
+        c_d2 = subprocess.run([sys.executable, ZC, "--opt", "O3", str(p_dyn), "-o", str(exe_d)], capture_output=True, text=True)
+        assert c_d2.returncode == 0, c_d2.stderr
+        r_d = subprocess.run([str(exe_d)], capture_output=True, text=True)
+        assert r_d.returncode == 16, r_d.returncode
+        print("PASS dynamic_slice_count")
+
+        p_trap = td / "dyn_trap.zc"
+        p_trap.write_text(
+            DYN_SLICE + "\nfn main() -> i64 {\n    a: i64[16] := [1; 16]\n    return count_pos(a, 16, 9223372036854775800)\n}\n",
+            encoding="utf-8",
+        )
+        exe_t = td / ("dyn_trap.exe" if sys.platform == "win32" else "dyn_trap")
+        c_t = subprocess.run([sys.executable, ZC, "--opt", "O3", str(p_trap), "-o", str(exe_t)], capture_output=True, text=True)
+        assert c_t.returncode == 0, c_t.stderr
+        r_t = subprocess.run([str(exe_t)], capture_output=True, text=True)
+        assert r_t.returncode != 0 and "overflow" in r_t.stderr, f"expected overflow trap, rc={r_t.returncode}"
+        print("PASS dynamic_slice_trap")
     print("ALL COUNTER RANGE TESTS PASSED")
     return 0
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .counter_ranges import compute_counter_ranges
+from .counter_ranges import compute_counter_ranges, find_loop_local_counters
 
 from dataclasses import dataclass
 import re
@@ -4532,6 +4532,19 @@ class _C11Codegen:
         self._last_line_directive = key
         self._stmts.append(directive)
 
+    def _is_counter_arg_mut_call(self, call: CallExpr, pidx: int) -> bool:
+        ct = self.tc.call_targets.get(id(call))
+        if ct is not None and ct.kind == "fn" and ct.name in self.tc.fns:
+            finfo_c = self.tc.fns[ct.name]
+            if pidx < len(finfo_c.params):
+                p_c = finfo_c.params[pidx]
+                return bool(p_c.is_mut or p_c.by_ref)
+        if ct is not None and ct.kind == "builtin" and ct.name in (
+            "print_i64", "print_u64", "print_i32", "print_u32", "assert", "abs", "min", "max"
+        ):
+            return False
+        return True
+
     def _emit_fn(self, fdef: FnDef) -> None:
         finfo = self.tc.fns[fdef.name]
         fn_qr = self.qr.functions[fdef.name]
@@ -4563,23 +4576,10 @@ class _C11Codegen:
         self._cur_tce_ctx = None
         self._fn_hoisted_slices = {}
         self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
-        def _is_counter_arg_mut(call: CallExpr, pidx: int) -> bool:
-            ct = self.tc.call_targets.get(id(call))
-            if ct is not None and ct.kind == "fn" and ct.name in self.tc.fns:
-                finfo_c = self.tc.fns[ct.name]
-                if pidx < len(finfo_c.params):
-                    p_c = finfo_c.params[pidx]
-                    return bool(p_c.is_mut or p_c.by_ref)
-            if ct is not None and ct.kind == "builtin" and ct.name in (
-                "print_i64", "print_u64", "print_i32", "print_u32", "assert", "abs", "min", "max"
-            ):
-                return False
-            return True
-
         try:
             self._counter_ranges = (
                 fdef,
-                compute_counter_ranges(fdef.params, fdef.body, self._const_int_expr, _is_counter_arg_mut),
+                compute_counter_ranges(fdef.params, fdef.body, self._const_int_expr, self._is_counter_arg_mut_call),
             )
         except Exception:
             self._counter_ranges = (fdef, {})
@@ -12317,6 +12317,32 @@ class _C11Codegen:
                 f"{pj['raw_ptr_c']}, (size_t){pj['len_c']} * sizeof({pj['elem_c']}))"
             )
 
+        counter_ovf_ids: Set[int] = set()
+        if not can_trap_elide_else and eff_idx_ty in (I32_TY, I64_TY, U32_TY, U64_TY):
+            try:
+                lc_map = find_loop_local_counters(
+                    stmt.body, stmt.var, self._const_int_expr, self._is_counter_arg_mut_call
+                )
+            except Exception:
+                lc_map = {}
+            if lc_map:
+                trips_c = f"((uint64_t){end_tmp} - (uint64_t){start_tmp})"
+                for cname, (m_inc, m_dec, c_ids) in lc_map.items():
+                    cvb = self._lookup_var(cname)
+                    if cvb is None or cvb.is_pointer_param or cvb.ty not in (I64_TY, I32_TY):
+                        continue
+                    t_lo_c = "INT64_MIN" if cvb.ty == I64_TY else "INT32_MIN"
+                    t_hi_c = "INT64_MAX" if cvb.ty == I64_TY else "INT32_MAX"
+                    if m_inc > 0:
+                        fast_conds.append(
+                            f"({trips_c} <= (((uint64_t){t_hi_c} - (uint64_t){cvb.c_name}) / UINT64_C({m_inc})))"
+                        )
+                    if m_dec > 0:
+                        fast_conds.append(
+                            f"({trips_c} <= (((uint64_t){cvb.c_name} - (uint64_t){t_lo_c}) / UINT64_C({m_dec})))"
+                        )
+                    counter_ovf_ids.update(c_ids)
+
         cond_expr = " && ".join(fast_conds) if fast_conds else "true"
 
         if can_trap_elide_else:
@@ -12398,7 +12424,7 @@ class _C11Codegen:
         pre_hoist_gs = self._guard_state.copy()
         self._dynamic_hoist_depth += 1
         saved_ovf = self._ovf_free_ids
-        self._ovf_free_ids = saved_ovf.union(*(pl_["arith_ids"] for pl_ in cand_plans))
+        self._ovf_free_ids = saved_ovf.union(*(pl_["arith_ids"] for pl_ in cand_plans), counter_ovf_ids)
         self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
         self._ovf_free_ids = saved_ovf
         self._dynamic_hoist_depth -= 1
@@ -14001,6 +14027,7 @@ class _C11Codegen:
                     left_expr=stmt.target,
                     right_expr=stmt.value,
                     rhs_ty=self.tc.type_of(stmt.value),
+                    proven_no_ovf=id(stmt) in self._ovf_free_ids,
                 )
             )
             vb_lhs = self._lookup_var(stmt.target.name)
