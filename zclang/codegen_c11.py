@@ -11624,10 +11624,14 @@ class _C11Codegen:
             return False
         it_var = stmt.var
         if stmt.body.tail_expr is not None:
-            if not isinstance(stmt.body.tail_expr, CallExpr):
+            if isinstance(stmt.body.tail_expr, ForStmt):
+                pre_lets = stmt.body.stmts
+                last_st: Any = stmt.body.tail_expr
+            elif isinstance(stmt.body.tail_expr, CallExpr):
+                pre_lets = stmt.body.stmts
+                last_st = ExprStmt(expr=stmt.body.tail_expr, span=stmt.body.tail_expr.span)
+            else:
                 return False
-            pre_lets = stmt.body.stmts
-            last_st: Any = ExprStmt(expr=stmt.body.tail_expr, span=stmt.body.tail_expr.span)
         else:
             if not stmt.body.stmts:
                 return False
@@ -11716,7 +11720,7 @@ class _C11Codegen:
                         return False
                     param_to_caller_arr[p_ast.name] = arg_e.name
                 else:
-                    if p_info.ty != F32_TY or p_info.is_mut or p_info.by_ref:
+                    if p_info.ty not in (F32_TY, F64_TY) or p_info.is_mut or p_info.by_ref:
                         return False
                     if not _is_pure_scalar_expr(arg_e, set()):
                         return False
@@ -11726,7 +11730,7 @@ class _C11Codegen:
 
         if inner_for.inclusive or inner_for.label or inner_for.attrs or inner_for.invariants or inner_for.decreases is not None:
             return False
-        if inner_for.body.tail_expr is not None and not isinstance(inner_for.body.tail_expr, IfExpr):
+        if inner_for.body.tail_expr is not None and not isinstance(inner_for.body.tail_expr, (IfExpr, CallExpr)):
             return False
         inner_stmts = list(inner_for.body.stmts) + ([inner_for.body.tail_expr] if inner_for.body.tail_expr is not None else [])
         if not inner_stmts:
@@ -11736,6 +11740,57 @@ class _C11Codegen:
         iv = inner_for.var
         if iv == it_var or iv in pre_let_names or iv in callee_param_names:
             return False
+
+        # Support `for i in 0..N { ps[i].step(dt) }` / `step(ps[i], dt)` on `&SoaStruct`
+        elem_self_arr: Dict[str, str] = {}
+        if len(inner_stmts) == 1:
+            m_call = inner_stmts[0].expr if isinstance(inner_stmts[0], ExprStmt) and isinstance(inner_stmts[0].expr, CallExpr) else (inner_stmts[0] if isinstance(inner_stmts[0], CallExpr) else None)
+            m_recv: Optional[IndexExpr] = None
+            m_fn_name_cand: Optional[str] = None
+            m_rem_args: Sequence[Expr] = ()
+            if m_call is not None and isinstance(m_call.callee, FieldExpr) and isinstance(m_call.callee.target, IndexExpr):
+                m_recv = m_call.callee.target
+                m_fn_name_cand = m_call.callee.field
+                m_rem_args = m_call.args
+            elif m_call is not None and isinstance(m_call.callee, IdentExpr) and m_call.args and isinstance(m_call.args[0], IndexExpr):
+                m_recv = m_call.args[0]
+                m_fn_name_cand = m_call.callee.name
+                m_rem_args = m_call.args[1:]
+            if m_recv is not None and m_fn_name_cand is not None:
+                idx_e = m_recv.index
+                arr_e = m_recv.target
+                if isinstance(idx_e, IdentExpr) and idx_e.name == iv and isinstance(arr_e, IdentExpr):
+                    cname_m = param_to_caller_arr.get(arr_e.name, arr_e.name) if param_to_caller_arr else arr_e.name
+                    vb_m = self._lookup_var(cname_m)
+                    sinfo_m = self._soa_struct_of(vb_m.ty) if vb_m is not None else None
+                    if sinfo_m is not None:
+                        m_fn_def = self._all_fn_defs_by_name.get(f"{sinfo_m.name}.{m_fn_name_cand}") or self._all_fn_defs_by_name.get(m_fn_name_cand)
+                        m_fn_info = self.tc.fns.get(m_fn_def.name) if m_fn_def is not None else None
+                        if (
+                            m_fn_def is not None
+                            and m_fn_info is not None
+                            and m_fn_info.return_type == UNIT_TY
+                            and len(m_fn_def.params) == 1 + len(m_rem_args)
+                            and len(m_fn_info.params) == 1 + len(m_rem_args)
+                            and m_fn_info.params[0].by_ref
+                            and isinstance(m_fn_info.params[0].ty, StructTy)
+                            and m_fn_info.params[0].ty.name == sinfo_m.name
+                        ):
+                            ok_m_args = True
+                            for mp_ast, mp_info, marg in zip(m_fn_def.params[1:], m_fn_info.params[1:], m_rem_args):
+                                if mp_info.ty not in (F32_TY, F64_TY) or mp_info.is_mut or mp_info.by_ref:
+                                    ok_m_args = False
+                                    break
+                                if not _is_pure_scalar_expr(marg, set()):
+                                    ok_m_args = False
+                                    break
+                                scalar_param_exprs[mp_ast.name] = (mp_info.ty, marg)
+                            if ok_m_args:
+                                elem_self_arr[m_fn_def.params[0].name] = cname_m
+                                if m_fn_def.body.tail_expr is None or isinstance(m_fn_def.body.tail_expr, IfExpr):
+                                    inner_stmts = list(m_fn_def.body.stmts) + ([m_fn_def.body.tail_expr] if m_fn_def.body.tail_expr is not None else [])
+                                else:
+                                    return False
 
         # Ensure inner_for.end is invariant across `it` and doesn't rely on callee params
         end_const_hi = self._const_int_expr(inner_for.end)
@@ -11748,6 +11803,7 @@ class _C11Codegen:
         touched_set: Set[Tuple[str, str]] = set()
         read_before_write: Set[Tuple[str, str]] = set()
         written_fields_set: Set[Tuple[str, str]] = set()
+        elem_ty_box: List[Optional[Type]] = [None]
 
         def _resolve_caller_arr(name: str) -> Optional[str]:
             if param_to_caller_arr:
@@ -11755,15 +11811,19 @@ class _C11Codegen:
             return name
 
         def _match_soa_field_at_iv(e: Expr) -> Optional[Tuple[str, str]]:
-            if not (isinstance(e, FieldExpr) and isinstance(e.target, IndexExpr)):
+            if not isinstance(e, FieldExpr):
                 return None
-            idx_e = e.target.index
-            if not (isinstance(idx_e, IdentExpr) and idx_e.name == iv):
-                return None
-            arr_e = e.target.target
-            if not isinstance(arr_e, IdentExpr):
-                return None
-            cname = _resolve_caller_arr(arr_e.name)
+            cname: Optional[str] = None
+            if elem_self_arr and isinstance(e.target, IdentExpr) and e.target.name in elem_self_arr:
+                cname = elem_self_arr[e.target.name]
+            elif isinstance(e.target, IndexExpr):
+                idx_e = e.target.index
+                if not (isinstance(idx_e, IdentExpr) and idx_e.name == iv):
+                    return None
+                arr_e = e.target.target
+                if not isinstance(arr_e, IdentExpr):
+                    return None
+                cname = _resolve_caller_arr(arr_e.name)
             if cname is None:
                 return None
             vb = self._lookup_var(cname)
@@ -11774,14 +11834,18 @@ class _C11Codegen:
                 return None
             assert isinstance(vb.ty, FixedArrayTy)
             finfo = sinfo.field_map.get(e.field)
-            if finfo is None or finfo.ty != F32_TY:
+            if finfo is None or finfo.ty not in (F32_TY, F64_TY):
+                return None
+            if elem_ty_box[0] is None:
+                elem_ty_box[0] = finfo.ty
+            elif elem_ty_box[0] != finfo.ty:
                 return None
             soa_arrs[cname] = (vb, vb.ty, sinfo)
             return (cname, e.field)
 
         def _mentions_iv_or_arr(e: Expr) -> bool:
             if isinstance(e, IdentExpr):
-                if e.name == iv or e.name in soa_arrs or e.name in param_to_caller_arr:
+                if e.name == iv or e.name in soa_arrs or e.name in param_to_caller_arr or e.name in elem_self_arr:
                     return True
                 vb = self._lookup_var(e.name)
                 if vb is not None and self._soa_struct_of(vb.ty) is not None:
@@ -11817,12 +11881,19 @@ class _C11Codegen:
                     return True
                 if not param_to_caller_arr and not _mentions_iv_or_arr(e):
                     ty_e = self.tc.type_of(e)
-                    return ty_e == F32_TY
+                    return ty_e in (F32_TY, F64_TY) and (elem_ty_box[0] is None or ty_e == elem_ty_box[0])
                 return False
             if isinstance(e, LitExpr):
-                return e.kind == "float" and e.suffix in (None, "f32")
+                if e.kind != "float":
+                    return False
+                if elem_ty_box[0] == F64_TY:
+                    return e.suffix in (None, "f64")
+                if elem_ty_box[0] == F32_TY:
+                    return e.suffix in (None, "f32")
+                return e.suffix in (None, "f32", "f64")
             if not param_to_caller_arr and not _mentions_iv_or_arr(e):
-                return self.tc.type_of(e) == F32_TY
+                ty_e = self.tc.type_of(e)
+                return ty_e in (F32_TY, F64_TY) and (elem_ty_box[0] is None or ty_e == elem_ty_box[0])
             return False
 
         def _parse_assign(s: Any) -> Optional[Tuple[str, str, str, Optional[str], Expr]]:
@@ -11927,6 +11998,21 @@ class _C11Codegen:
                 f"if (ZC_RT_UNLIKELY({n_var} > (size_t){min_cap}u)) {{ zc_rt_trap(\"temporal soa loop OOB\", (uint64_t){n_var}, {min_cap}u); }}"
             )
 
+        is_f64 = elem_ty_box[0] == F64_TY
+        sc_c = "double" if is_f64 else "float"
+        v_ty = "zc_f64x4" if is_f64 else "zc_f32x8"
+        m_ty = "zc_u64x4" if is_f64 else "zc_u32x8"
+        vp = "zc_rt_f64x4_" if is_f64 else "zc_rt_f32x8_"
+        v_load = "zc_rt_f64x4_load_u" if is_f64 else "zc_rt_f32x8_load_f32"
+        v_store = "zc_rt_f64x4_store_u" if is_f64 else "zc_rt_f32x8_store_f32"
+        lane_w = 4 if is_f64 else 8
+        lane_2w = lane_w * 2
+        fma_sc = "fma" if is_f64 else "fmaf"
+        zero_lit = "0.0" if is_f64 else "0.0f"
+
+        def _vneg(x: str) -> str:
+            return f"zc_rt_f64x4_mul({x}, zc_rt_f64x4_splat(-1.0))" if is_f64 else f"zc_rt_f32x8_neg({x})"
+
         ptr_map: Dict[Tuple[str, str], str] = {}
         for aname, fname in touched_fields:
             key = (aname, fname)
@@ -11935,15 +12021,15 @@ class _C11Codegen:
             acc = f"{avb.c_name}->{fm}" if avb.is_fixed_array_ptr else f"{avb.c_name}.{fm}"
             pvar = self._fresh_tmp(f"tsp_{fname}")
             if key in written_fields_set:
-                self._emit_line(f"float * ZC_RESTRICT {pvar} = (float *)ZC_ASSUME_ALIGNED({acc}, 128);")
+                self._emit_line(f"{sc_c} * ZC_RESTRICT {pvar} = ({sc_c} *)ZC_ASSUME_ALIGNED({acc}, 128);")
             else:
-                self._emit_line(f"const float * ZC_RESTRICT {pvar} = (const float *)ZC_ASSUME_ALIGNED({acc}, 128);")
+                self._emit_line(f"const {sc_c} * ZC_RESTRICT {pvar} = (const {sc_c} *)ZC_ASSUME_ALIGNED({acc}, 128);")
             ptr_map[key] = pvar
 
         idx_v = self._fresh_tmp("tsi")
         vend_v = self._fresh_tmp("tsvend")
         self._emit_line(f"size_t {idx_v} = 0u;")
-        self._emit_line(f"const size_t {vend_v} = ({n_var} / 8u) * 8u;")
+        self._emit_line(f"const size_t {vend_v} = ({n_var} / {lane_w}u) * {lane_w}u;")
 
         def _emit_inner_it_prologue() -> Tuple[str, Dict[str, str], Dict[int, str], Dict[int, str]]:
             it_c = self._fresh_tmp("tit")
@@ -11964,7 +12050,7 @@ class _C11Codegen:
             for pname, (pty, arg_e) in scalar_param_exprs.items():
                 pval = self._emit_expr(arg_e)
                 ptmp = self._fresh_tmp(f"tp_{pname}")
-                self._emit_line(f"const float {ptmp} = {pval};")
+                self._emit_line(f"const {sc_c} {ptmp} = {pval};")
                 param_c[pname] = ptmp
                 self._scopes[-1][pname] = _VarBinding(
                     zc_name=pname,
@@ -12004,17 +12090,17 @@ class _C11Codegen:
                         inv_sc[id(e)] = param_c[e.name]
                         if need_splat:
                             vtmp = self._fresh_tmp("tvsf")
-                            self._emit_line(f"const zc_f32x8 {vtmp} = zc_rt_f32x8_splat({param_c[e.name]});")
+                            self._emit_line(f"const {v_ty} {vtmp} = {vp}splat({param_c[e.name]});")
                             inv_sp[id(e)] = vtmp
                     return
                 if id(e) not in inv_sc:
                     sval = self._emit_expr(e)
                     stmp = self._fresh_tmp("tsf")
-                    self._emit_line(f"const float {stmp} = {sval};")
+                    self._emit_line(f"const {sc_c} {stmp} = {sval};")
                     inv_sc[id(e)] = stmp
                     if need_splat:
                         vtmp = self._fresh_tmp("tvsf")
-                        self._emit_line(f"const zc_f32x8 {vtmp} = zc_rt_f32x8_splat({stmp});")
+                        self._emit_line(f"const {v_ty} {vtmp} = {vp}splat({stmp});")
                         inv_sp[id(e)] = vtmp
 
             for item in parsed_stmts:
@@ -12037,20 +12123,20 @@ class _C11Codegen:
             if id(e) in inv_sp:
                 return inv_sp[id(e)]
             if isinstance(e, UnaryExpr) and e.op == "-":
-                return f"zc_rt_f32x8_neg({_emit_t_simd_expr(e.operand, regs)})"
+                return _vneg(_emit_t_simd_expr(e.operand, regs))
             if isinstance(e, BinExpr):
                 if e.op == "+":
                     if isinstance(e.left, BinExpr) and e.left.op == "*":
-                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.left.left, regs)}, {_emit_t_simd_expr(e.left.right, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+                        return f"{vp}fma({_emit_t_simd_expr(e.left.left, regs)}, {_emit_t_simd_expr(e.left.right, regs)}, {_emit_t_simd_expr(e.right, regs)})"
                     if isinstance(e.right, BinExpr) and e.right.op == "*":
-                        return f"zc_rt_f32x8_fma({_emit_t_simd_expr(e.right.left, regs)}, {_emit_t_simd_expr(e.right.right, regs)}, {_emit_t_simd_expr(e.left, regs)})"
-                    return f"zc_rt_f32x8_add({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+                        return f"{vp}fma({_emit_t_simd_expr(e.right.left, regs)}, {_emit_t_simd_expr(e.right.right, regs)}, {_emit_t_simd_expr(e.left, regs)})"
+                    return f"{vp}add({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
                 if e.op == "-":
                     if isinstance(e.right, BinExpr) and e.right.op == "*":
-                        return f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(e.right.left, regs)}), {_emit_t_simd_expr(e.right.right, regs)}, {_emit_t_simd_expr(e.left, regs)})"
-                    return f"zc_rt_f32x8_sub({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+                        return f"{vp}fma({_vneg(_emit_t_simd_expr(e.right.left, regs))}, {_emit_t_simd_expr(e.right.right, regs)}, {_emit_t_simd_expr(e.left, regs)})"
+                    return f"{vp}sub({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
                 if e.op == "*":
-                    return f"zc_rt_f32x8_mul({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
+                    return f"{vp}mul({_emit_t_simd_expr(e.left, regs)}, {_emit_t_simd_expr(e.right, regs)})"
             raise AssertionError("unreachable in temporal SoA SIMD expr")
 
         def _emit_t_simd_assign(aname: str, fname: str, op: Optional[str], rhs_e: Expr, regs: Dict[Tuple[str, str], str], *, out_tmp: bool = False) -> str:
@@ -12059,18 +12145,18 @@ class _C11Codegen:
             if op is None:
                 res_c = _emit_t_simd_expr(rhs_e, regs)
             elif op == "+" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
-                res_c = f"zc_rt_f32x8_fma({_emit_t_simd_expr(rhs_e.left, regs)}, {_emit_t_simd_expr(rhs_e.right, regs)}, {rvar})"
+                res_c = f"{vp}fma({_emit_t_simd_expr(rhs_e.left, regs)}, {_emit_t_simd_expr(rhs_e.right, regs)}, {rvar})"
             elif op == "-" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
-                res_c = f"zc_rt_f32x8_fma(zc_rt_f32x8_neg({_emit_t_simd_expr(rhs_e.left, regs)}), {_emit_t_simd_expr(rhs_e.right, regs)}, {rvar})"
+                res_c = f"{vp}fma({_vneg(_emit_t_simd_expr(rhs_e.left, regs))}, {_emit_t_simd_expr(rhs_e.right, regs)}, {rvar})"
             elif op == "+":
-                res_c = f"zc_rt_f32x8_add({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
+                res_c = f"{vp}add({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
             elif op == "-":
-                res_c = f"zc_rt_f32x8_sub({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
+                res_c = f"{vp}sub({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
             else:
-                res_c = f"zc_rt_f32x8_mul({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
+                res_c = f"{vp}mul({rvar}, {_emit_t_simd_expr(rhs_e, regs)})"
             if out_tmp:
                 tv = self._fresh_tmp(f"tb_{fname}")
-                self._emit_line(f"zc_f32x8 {tv} = {res_c};")
+                self._emit_line(f"{v_ty} {tv} = {res_c};")
                 return tv
             self._emit_line(f"{rvar} = {res_c};")
             return rvar
@@ -12086,22 +12172,22 @@ class _C11Codegen:
                     vr = _emit_t_simd_expr(c_r, regs)
                     invert = False
                     if cmp_op == "<":
-                        cmp_c = f"zc_rt_f32x8_cmplt({vl}, {vr})"
+                        cmp_c = f"{vp}cmplt({vl}, {vr})"
                     elif cmp_op == ">":
-                        cmp_c = f"zc_rt_f32x8_cmpgt({vl}, {vr})"
+                        cmp_c = f"{vp}cmpgt({vl}, {vr})"
                     elif cmp_op == "==":
-                        cmp_c = f"zc_rt_f32x8_cmpeq({vl}, {vr})"
+                        cmp_c = f"{vp}cmpeq({vl}, {vr})"
                     elif cmp_op == "<=":
-                        cmp_c = f"zc_rt_f32x8_cmpgt({vl}, {vr})"
+                        cmp_c = f"{vp}cmpgt({vl}, {vr})"
                         invert = True
                     elif cmp_op == ">=":
-                        cmp_c = f"zc_rt_f32x8_cmplt({vl}, {vr})"
+                        cmp_c = f"{vp}cmplt({vl}, {vr})"
                         invert = True
                     else:  # "!="
-                        cmp_c = f"zc_rt_f32x8_cmpeq({vl}, {vr})"
+                        cmp_c = f"{vp}cmpeq({vl}, {vr})"
                         invert = True
                     mvar = self._fresh_tmp("tmask")
-                    self._emit_line(f"zc_u32x8 {mvar} = {cmp_c};")
+                    self._emit_line(f"{m_ty} {mvar} = {cmp_c};")
                     then_regs = dict(regs)
                     then_written: Set[Tuple[str, str]] = set()
                     for _, an, fn, op, re in then_l:
@@ -12118,15 +12204,15 @@ class _C11Codegen:
                         tv = then_regs[k_mod]
                         ev = else_regs[k_mod]
                         if invert:
-                            self._emit_line(f"{regs[k_mod]} = zc_rt_f32x8_select({mvar}, {ev}, {tv});")
+                            self._emit_line(f"{regs[k_mod]} = {vp}select({mvar}, {ev}, {tv});")
                         else:
-                            self._emit_line(f"{regs[k_mod]} = zc_rt_f32x8_select({mvar}, {tv}, {ev});")
+                            self._emit_line(f"{regs[k_mod]} = {vp}select({mvar}, {tv}, {ev});")
 
-        # 1a. Dual-chain 2x8 (16-wide) SIMD register-blocked loop when <= 6 fields (saturates dual FMA ports)
+        # 1a. Dual-chain 2x SIMD register-blocked loop when <= 6 fields (saturates dual FMA ports)
         if len(touched_fields) <= 6:
-            vend16_v = self._fresh_tmp("tsvend16")
-            self._emit_line(f"const size_t {vend16_v} = ({n_var} / 16u) * 16u;")
-            self._emit_line(f"for (; {idx_v} < {vend16_v}; {idx_v} += 16u) {{")
+            vend16_v = self._fresh_tmp("tsvend2w")
+            self._emit_line(f"const size_t {vend16_v} = ({n_var} / {lane_2w}u) * {lane_2w}u;")
+            self._emit_line(f"for (; {idx_v} < {vend16_v}; {idx_v} += {lane_2w}u) {{")
             self._indent += 1
             simd_regs0: Dict[Tuple[str, str], str] = {}
             simd_regs1: Dict[Tuple[str, str], str] = {}
@@ -12134,11 +12220,11 @@ class _C11Codegen:
                 r0 = self._fresh_tmp(f"tr0_{key[1]}")
                 r1 = self._fresh_tmp(f"tr1_{key[1]}")
                 if key in read_before_write:
-                    self._emit_line(f"zc_f32x8 {r0} = zc_rt_f32x8_load_f32({ptr_map[key]} + {idx_v});")
-                    self._emit_line(f"zc_f32x8 {r1} = zc_rt_f32x8_load_f32({ptr_map[key]} + {idx_v} + 8u);")
+                    self._emit_line(f"{v_ty} {r0} = {v_load}({ptr_map[key]} + {idx_v});")
+                    self._emit_line(f"{v_ty} {r1} = {v_load}({ptr_map[key]} + {idx_v} + {lane_w}u);")
                 else:
-                    self._emit_line(f"zc_f32x8 {r0} = zc_rt_f32x8_splat(0.0f);")
-                    self._emit_line(f"zc_f32x8 {r1} = zc_rt_f32x8_splat(0.0f);")
+                    self._emit_line(f"{v_ty} {r0} = {vp}splat({zero_lit});")
+                    self._emit_line(f"{v_ty} {r1} = {vp}splat({zero_lit});")
                 simd_regs0[key] = r0
                 simd_regs1[key] = r1
 
@@ -12151,21 +12237,21 @@ class _C11Codegen:
             self._emit_line("}")
             for key in touched_fields:
                 if key in written_fields_set:
-                    self._emit_line(f"zc_rt_f32x8_store_f32({ptr_map[key]} + {idx_v}, {simd_regs0[key]});")
-                    self._emit_line(f"zc_rt_f32x8_store_f32({ptr_map[key]} + {idx_v} + 8u, {simd_regs1[key]});")
+                    self._emit_line(f"{v_store}({ptr_map[key]} + {idx_v}, {simd_regs0[key]});")
+                    self._emit_line(f"{v_store}({ptr_map[key]} + {idx_v} + {lane_w}u, {simd_regs1[key]});")
             self._indent -= 1
             self._emit_line("}")
 
-        # 1b. SIMD 8-wide register-blocked loop (remainder or >6 fields)
-        self._emit_line(f"for (; {idx_v} < {vend_v}; {idx_v} += 8u) {{")
+        # 1b. SIMD 1x register-blocked loop (remainder or >6 fields)
+        self._emit_line(f"for (; {idx_v} < {vend_v}; {idx_v} += {lane_w}u) {{")
         self._indent += 1
         simd_regs: Dict[Tuple[str, str], str] = {}
         for key in touched_fields:
             rvar = self._fresh_tmp(f"tr_{key[1]}")
             if key in read_before_write:
-                self._emit_line(f"zc_f32x8 {rvar} = zc_rt_f32x8_load_f32({ptr_map[key]} + {idx_v});")
+                self._emit_line(f"{v_ty} {rvar} = {v_load}({ptr_map[key]} + {idx_v});")
             else:
-                self._emit_line(f"zc_f32x8 {rvar} = zc_rt_f32x8_splat(0.0f);")
+                self._emit_line(f"{v_ty} {rvar} = {vp}splat({zero_lit});")
             simd_regs[key] = rvar
 
         _, param_c, inv_sc, inv_sp = _emit_inner_it_prologue()
@@ -12177,7 +12263,7 @@ class _C11Codegen:
         self._emit_line("}")
         for key in touched_fields:
             if key in written_fields_set:
-                self._emit_line(f"zc_rt_f32x8_store_f32({ptr_map[key]} + {idx_v}, {simd_regs[key]});")
+                self._emit_line(f"{v_store}({ptr_map[key]} + {idx_v}, {simd_regs[key]});")
         self._indent -= 1
         self._emit_line("}")
 
@@ -12188,9 +12274,9 @@ class _C11Codegen:
         for key in touched_fields:
             svar = self._fresh_tmp(f"tsr_{key[1]}")
             if key in read_before_write:
-                self._emit_line(f"float {svar} = {ptr_map[key]}[{idx_v}];")
+                self._emit_line(f"{sc_c} {svar} = {ptr_map[key]}[{idx_v}];")
             else:
-                self._emit_line(f"float {svar} = 0.0f;")
+                self._emit_line(f"{sc_c} {svar} = {zero_lit};")
             sc_regs[key] = svar
 
         _, param_c_s, inv_sc_s, inv_sp_s = _emit_inner_it_prologue()
@@ -12207,13 +12293,13 @@ class _C11Codegen:
             if isinstance(e, BinExpr):
                 if e.op == "+":
                     if isinstance(e.left, BinExpr) and e.left.op == "*":
-                        return f"fmaf({_emit_t_scalar_expr(e.left.left)}, {_emit_t_scalar_expr(e.left.right)}, {_emit_t_scalar_expr(e.right)})"
+                        return f"{fma_sc}({_emit_t_scalar_expr(e.left.left)}, {_emit_t_scalar_expr(e.left.right)}, {_emit_t_scalar_expr(e.right)})"
                     if isinstance(e.right, BinExpr) and e.right.op == "*":
-                        return f"fmaf({_emit_t_scalar_expr(e.right.left)}, {_emit_t_scalar_expr(e.right.right)}, {_emit_t_scalar_expr(e.left)})"
+                        return f"{fma_sc}({_emit_t_scalar_expr(e.right.left)}, {_emit_t_scalar_expr(e.right.right)}, {_emit_t_scalar_expr(e.left)})"
                     return f"({_emit_t_scalar_expr(e.left)} + {_emit_t_scalar_expr(e.right)})"
                 if e.op == "-":
                     if isinstance(e.right, BinExpr) and e.right.op == "*":
-                        return f"fmaf(-({_emit_t_scalar_expr(e.right.left)}), {_emit_t_scalar_expr(e.right.right)}, {_emit_t_scalar_expr(e.left)})"
+                        return f"{fma_sc}(-({_emit_t_scalar_expr(e.right.left)}), {_emit_t_scalar_expr(e.right.right)}, {_emit_t_scalar_expr(e.left)})"
                     return f"({_emit_t_scalar_expr(e.left)} - {_emit_t_scalar_expr(e.right)})"
                 if e.op == "*":
                     return f"({_emit_t_scalar_expr(e.left)} * {_emit_t_scalar_expr(e.right)})"
@@ -12225,9 +12311,9 @@ class _C11Codegen:
             if op is None:
                 res_s = _emit_t_scalar_expr(rhs_e)
             elif op == "+" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
-                res_s = f"fmaf({_emit_t_scalar_expr(rhs_e.left)}, {_emit_t_scalar_expr(rhs_e.right)}, {svar})"
+                res_s = f"{fma_sc}({_emit_t_scalar_expr(rhs_e.left)}, {_emit_t_scalar_expr(rhs_e.right)}, {svar})"
             elif op == "-" and isinstance(rhs_e, BinExpr) and rhs_e.op == "*":
-                res_s = f"fmaf(-({_emit_t_scalar_expr(rhs_e.left)}), {_emit_t_scalar_expr(rhs_e.right)}, {svar})"
+                res_s = f"{fma_sc}(-({_emit_t_scalar_expr(rhs_e.left)}), {_emit_t_scalar_expr(rhs_e.right)}, {svar})"
             elif op == "+":
                 res_s = f"({svar} + {_emit_t_scalar_expr(rhs_e)})"
             elif op == "-":

@@ -193,8 +193,55 @@ fn main() -> i32 {
     c_txt, _ = _compile_and_run(src, "temporal_bounce")
     assert "Temporal Register-Blocked SoA Loop" in c_txt
     assert "zc_rt_f32x8_select" in c_txt
-    assert "tsvend16" in c_txt
+    assert "tsvend2w" in c_txt
     print("  PASS temporal_soa_2x8_1x8_scalar_and_bounce")
+
+
+def test_temporal_soa_f64_method_bounce() -> None:
+    src = """
+soa struct Particle {
+    x: f64
+    y: f64
+    vx: f64
+    vy: f64
+}
+
+fn step(p: &Particle, dt: f64) {
+    p.vy -= 9.81 * dt
+    p.x += p.vx * dt
+    p.y += p.vy * dt
+    if p.y < 0.0 {
+        p.y = -p.y
+        p.vy = -p.vy * 0.9
+    }
+}
+
+fn main() -> i32 {
+    ps: Particle[19] := uninit
+    for i in 0..19 {
+        fi := f64(i)
+        ps[i] = Particle { x: fi * 0.1, y: fi * 0.2 + 10.0, vx: 1.5, vy: 0.5 }
+    }
+    for t in 0..100 {
+        for i in 0..19 {
+            ps[i].step(0.016)
+        }
+    }
+    sum := 0.0
+    for i in 0..19 {
+        sum += ps[i].x + ps[i].y
+    }
+    if sum < 79.3 || sum > 79.35 {
+        return 1
+    }
+    return 0
+}
+"""
+    c_txt, _ = _compile_and_run(src, "temporal_f64")
+    assert "Temporal Register-Blocked SoA Loop" in c_txt
+    assert "zc_f64x4" in c_txt
+    assert "zc_rt_f64x4_select" in c_txt
+    print("  PASS temporal_soa_f64_method_bounce")
 
 
 if __name__ == "__main__":
@@ -203,4 +250,5 @@ if __name__ == "__main__":
     test_large_soa_param_no_e5601_and_out_of_cache()
     test_negative_cross_index_not_interchanged()
     test_temporal_soa_2x8_1x8_scalar_and_bounce()
+    test_temporal_soa_f64_method_bounce()
     print("ALL TEMPORAL SOA TESTS PASSED")

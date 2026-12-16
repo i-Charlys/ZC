@@ -32,6 +32,7 @@
 #  include <windows.h>
 #else
 #  include <pthread.h>
+#  include <unistd.h>
 #  if !defined(__STDC_NO_ATOMICS__)
 #    include <stdatomic.h>
 #    define ZC_PAR_USE_PERSISTENT_POOL 1
@@ -317,8 +318,29 @@ static inline void *zc_par_pthread_trampoline(void *arg) {
 }
 #endif
 
+static inline uint32_t zc_par_online_cpus(void) {
+    static uint32_t cached = 0u;
+    if (cached != 0u) return cached;
+    uint32_t n = 4u;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    if (si.dwNumberOfProcessors > 0u) n = (uint32_t)si.dwNumberOfProcessors;
+#else
+    long sc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (sc > 0L) n = (uint32_t)sc;
+#endif
+    if (n > ZC_PAR_MAX_THREADS) n = ZC_PAR_MAX_THREADS;
+    cached = n;
+    return n;
+}
+
 static inline uint32_t zc_par_effective_threads(uint64_t span, int64_t min_chunk, uint32_t max_threads) {
     uint32_t p = max_threads;
+    uint32_t ncpu = zc_par_online_cpus();
+    if (p > ncpu) {
+        p = ncpu;
+    }
     if (p > ZC_PAR_MAX_THREADS) {
         p = ZC_PAR_MAX_THREADS;
     }
