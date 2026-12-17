@@ -3483,7 +3483,7 @@ int64_t zc_std_uring_recv_batch(void *uh, void *sock_h, uint8_t *flat_buf, int64
         uint32_t got = 0u;
         uint64_t syscalls = 0u;
 
-        ZcUringStatus st = zc_uring_recv_batch(u, (int)fd, chunk, out_slots, out_lens, &got, &syscalls);
+        ZcUringStatus st = zc_uring_recv_batch_plain(u, (int)fd, chunk, out_slots, out_lens, &got, &syscalls);
         (void)syscalls;
         for (uint32_t i = 0u; i < got; ++i) {
             uint32_t slot = out_slots[i];

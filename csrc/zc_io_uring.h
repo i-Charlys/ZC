@@ -1416,26 +1416,26 @@ static inline ZcUringStatus zc_uring_submit_tx_batch(
                 uint32_t slot   = staged_slots[offset + k];
                 uint32_t sq_idx = zc_uring_ring_index(sq_tail, u->sq_mask);
 
-                struct io_uring_sqe sqe;
-                memset(&sqe, 0, sizeof(sqe));
-                sqe.opcode    = IORING_OP_SENDMSG;
+                struct io_uring_sqe *sqe =
+                    (struct io_uring_sqe *)((uint8_t *)u->sqes + (size_t)sq_idx * sizeof(struct io_uring_sqe));
+                memset(sqe, 0, sizeof(*sqe));
+                sqe->opcode    = IORING_OP_SENDMSG;
 #if ZC_URING_HAVE_FIXED_FILES
                 if (fixed_fd_idx >= 0) {
-                    sqe.flags |= IOSQE_FIXED_FILE;
-                    sqe.fd     = fixed_fd_idx;
+                    sqe->flags |= IOSQE_FIXED_FILE;
+                    sqe->fd     = fixed_fd_idx;
                 } else {
-                    sqe.fd     = sock_fd;
+                    sqe->fd     = sock_fd;
                 }
 #else
                 (void)fixed_fd_idx;
-                sqe.fd        = sock_fd;
+                sqe->fd        = sock_fd;
 #endif
-                sqe.addr      = (__u64)(uintptr_t)&u->msgs[slot];
-                sqe.len       = 1u;
-                sqe.msg_flags = 0u;
-                sqe.user_data = zc_uring_make_user_data(ZC_URING_TAG_TX, slot);
+                sqe->addr      = (__u64)(uintptr_t)&u->msgs[slot];
+                sqe->len       = 1u;
+                sqe->msg_flags = 0u;
+                sqe->user_data = zc_uring_make_user_data(ZC_URING_TAG_TX, slot);
 
-                zc_uring_write_sqe(u, sq_idx, &sqe);
                 zc_uring_write_sq_array(u, sq_idx, sq_idx);
                 sq_tail++;
             }
@@ -1647,14 +1647,15 @@ static inline ZcUringStatus zc_uring_submit_tx_batch(
  *     received slots -> COMPLETED and -EAGAIN slots -> IDLE.
  *   - Fallback mode: uses Linux recvmmsg(..., MSG_DONTWAIT, NULL) or POSIX/Winsock2 recvfrom.
  */
-static inline ZcUringStatus zc_uring_recv_batch(
+static inline ZcUringStatus zc_uring_recv_batch_ex(
     ZcIoUring *u,
     int        sock_fd,
     uint32_t   max_pkts,
     uint32_t  *out_slots,
     uint32_t  *out_lens,
     uint32_t  *out_recvd,
-    uint64_t  *out_syscalls
+    uint64_t  *out_syscalls,
+    bool       plain_recv
 ) {
     uint32_t chosen_slots[ZC_URING_MAX_BATCH];
     uint32_t n_chosen      = 0u;
@@ -1698,19 +1699,27 @@ static inline ZcUringStatus zc_uring_recv_batch(
     }
 
     /* Hand chosen writable slots to kernel (IN_FLIGHT). */
+#if defined(IORING_OP_RECV)
+    const bool use_plain = plain_recv;
+#else
+    (void)plain_recv;
+    const bool use_plain = false;
+#endif
     for (uint32_t k = 0u; k < n_chosen; ++k) {
         uint32_t slot = chosen_slots[k];
         u->states[slot] = ZC_URING_IN_FLIGHT;
         u->in_flight++;
-        u->iovs[slot].iov_base = u->pkts[slot];
-        u->iovs[slot].iov_len  = ZC_URING_MAX_PKT_BYTES;
-        u->msgs[slot].msg_name       = &u->addrs[slot];
-        u->msgs[slot].msg_namelen    = (socklen_t)sizeof(u->addrs[slot]);
-        u->msgs[slot].msg_iov        = &u->iovs[slot];
-        u->msgs[slot].msg_iovlen     = 1u;
-        u->msgs[slot].msg_control    = NULL;
-        u->msgs[slot].msg_controllen = 0u;
-        u->msgs[slot].msg_flags      = 0;
+        if (!use_plain) {
+            u->iovs[slot].iov_base = u->pkts[slot];
+            u->iovs[slot].iov_len  = ZC_URING_MAX_PKT_BYTES;
+            u->msgs[slot].msg_name       = &u->addrs[slot];
+            u->msgs[slot].msg_namelen    = (socklen_t)sizeof(u->addrs[slot]);
+            u->msgs[slot].msg_iov        = &u->iovs[slot];
+            u->msgs[slot].msg_iovlen     = 1u;
+            u->msgs[slot].msg_control    = NULL;
+            u->msgs[slot].msg_controllen = 0u;
+            u->msgs[slot].msg_flags      = 0;
+        }
     }
 
 #if ZC_URING_COMPILE_NATIVE
@@ -1748,26 +1757,35 @@ static inline ZcUringStatus zc_uring_recv_batch(
                 uint32_t slot   = chosen_slots[offset + k];
                 uint32_t sq_idx = zc_uring_ring_index(sq_tail, u->sq_mask);
 
-                struct io_uring_sqe sqe;
-                memset(&sqe, 0, sizeof(sqe));
-                sqe.opcode    = IORING_OP_RECVMSG;
+                struct io_uring_sqe *sqe =
+                    (struct io_uring_sqe *)((uint8_t *)u->sqes + (size_t)sq_idx * sizeof(struct io_uring_sqe));
+                memset(sqe, 0, sizeof(*sqe));
 #if ZC_URING_HAVE_FIXED_FILES
                 if (fixed_fd_idx >= 0) {
-                    sqe.flags |= IOSQE_FIXED_FILE;
-                    sqe.fd     = fixed_fd_idx;
+                    sqe->flags |= IOSQE_FIXED_FILE;
+                    sqe->fd     = fixed_fd_idx;
                 } else {
-                    sqe.fd     = sock_fd;
+                    sqe->fd     = sock_fd;
                 }
 #else
                 (void)fixed_fd_idx;
-                sqe.fd        = sock_fd;
+                sqe->fd        = sock_fd;
 #endif
-                sqe.addr      = (__u64)(uintptr_t)&u->msgs[slot];
-                sqe.len       = 1u;
-                sqe.msg_flags = MSG_DONTWAIT;
-                sqe.user_data = zc_uring_make_user_data(ZC_URING_TAG_RX, slot);
+#if defined(IORING_OP_RECV)
+                if (use_plain) {
+                    sqe->opcode    = IORING_OP_RECV;
+                    sqe->addr      = (__u64)(uintptr_t)u->pkts[slot];
+                    sqe->len       = ZC_URING_MAX_PKT_BYTES;
+                } else
+#endif
+                {
+                    sqe->opcode    = IORING_OP_RECVMSG;
+                    sqe->addr      = (__u64)(uintptr_t)&u->msgs[slot];
+                    sqe->len       = 1u;
+                }
+                sqe->msg_flags = MSG_DONTWAIT;
+                sqe->user_data = zc_uring_make_user_data(ZC_URING_TAG_RX, slot);
 
-                zc_uring_write_sqe(u, sq_idx, &sqe);
                 zc_uring_write_sq_array(u, sq_idx, sq_idx);
                 sq_tail++;
             }
@@ -2026,6 +2044,30 @@ static inline ZcUringStatus zc_uring_recv_batch(
         *out_syscalls = syscalls_used;
     }
     return status;
+}
+
+static inline ZcUringStatus zc_uring_recv_batch(
+    ZcIoUring *u,
+    int        sock_fd,
+    uint32_t   max_pkts,
+    uint32_t  *out_slots,
+    uint32_t  *out_lens,
+    uint32_t  *out_recvd,
+    uint64_t  *out_syscalls
+) {
+    return zc_uring_recv_batch_ex(u, sock_fd, max_pkts, out_slots, out_lens, out_recvd, out_syscalls, false);
+}
+
+static inline ZcUringStatus zc_uring_recv_batch_plain(
+    ZcIoUring *u,
+    int        sock_fd,
+    uint32_t   max_pkts,
+    uint32_t  *out_slots,
+    uint32_t  *out_lens,
+    uint32_t  *out_recvd,
+    uint64_t  *out_syscalls
+) {
+    return zc_uring_recv_batch_ex(u, sock_fd, max_pkts, out_slots, out_lens, out_recvd, out_syscalls, true);
 }
 
 /* =========================================================================
