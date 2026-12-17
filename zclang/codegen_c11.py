@@ -6355,6 +6355,128 @@ class _C11Codegen:
     # Statements & Blocks
     # ------------------------------------------------------------------
 
+    _STREAM_CURSOR_READS: Dict[str, Tuple[int, Type, str, str]] = {
+        "read_u8": (1, U8_TY, "uint8_t", "{ptr}[{off}]"),
+        "read_u16_be_cur": (2, U16_TY, "uint16_t", "zc_rt_read_u16_be_u({ptr} + {off}u)"),
+        "read_u32_be_cur": (4, U32_TY, "uint32_t", "zc_rt_read_u32_be_u({ptr} + {off}u)"),
+        "read_u64_be_cur": (8, U64_TY, "uint64_t", "zc_rt_read_u64_be_u({ptr} + {off}u)"),
+        "read_u16_le_cur": (2, U16_TY, "uint16_t", "zc_rt_read_u16_le_u({ptr} + {off}u)"),
+        "read_u32_le_cur": (4, U32_TY, "uint32_t", "zc_rt_read_u32_le_u({ptr} + {off}u)"),
+        "read_u64_le_cur": (8, U64_TY, "uint64_t", "zc_rt_read_u64_le_u({ptr} + {off}u)"),
+    }
+
+    def _try_emit_cursor_coalesce_run(self, stmts: Sequence[Stmt], start_idx: int) -> int:
+        """Coalesce >= 2 consecutive `v := cur.read_*(buf)?` into 1 upfront bounds guard + direct loads."""
+        if (
+            self.backend == "compcert"
+            or start_idx + 1 >= len(stmts)
+            or not isinstance(self._cur_ret_type, ResultTy)
+            or self._cur_ret_type.err != I32_TY
+            or (self._cur_fn is not None and bool(self._cur_fn.ensures))
+        ):
+            return 0
+
+        def _match_cur_read(st: Stmt) -> Optional[Tuple[str, str, str, str]]:
+            if not isinstance(st, LetStmt) or st.type_expr is not None or not isinstance(st.bind, IdentBind):
+                return None
+            if not isinstance(st.init, TryExpr) or not isinstance(st.init.expr, CallExpr):
+                return None
+            call = st.init.expr
+            if isinstance(call.callee, FieldExpr) and isinstance(call.callee.target, IdentExpr) and len(call.args) == 1 and isinstance(call.args[0], IdentExpr):
+                fn_nm = call.callee.field
+                cur_nm = call.callee.target.name
+                buf_nm = call.args[0].name
+            elif isinstance(call.callee, IdentExpr) and len(call.args) == 2 and isinstance(call.args[1], IdentExpr):
+                fn_nm = call.callee.name
+                arg0 = call.args[0]
+                if isinstance(arg0, UnaryExpr) and arg0.op == "&" and isinstance(arg0.operand, IdentExpr):
+                    cur_nm = arg0.operand.name
+                elif isinstance(arg0, IdentExpr):
+                    cur_nm = arg0.name
+                else:
+                    return None
+                buf_nm = call.args[1].name
+            else:
+                return None
+            if fn_nm not in self._STREAM_CURSOR_READS:
+                return None
+            return st.bind.name, fn_nm, cur_nm, buf_nm
+
+        first = _match_cur_read(stmts[start_idx])
+        if first is None:
+            return 0
+        _, _, cur_name, buf_name = first
+        cur_vb = self._lookup_var(cur_name)
+        buf_vb = self._lookup_var(buf_name)
+        if cur_vb is None or buf_vb is None:
+            return 0
+        if not (isinstance(cur_vb.ty, StructTy) and cur_vb.ty.name == "StreamCursor"):
+            return 0
+        if isinstance(buf_vb.ty, SliceTy) and buf_vb.ty.elem == U8_TY:
+            buf_ptr_expr = f"{buf_vb.c_name}.data"
+            buf_len_expr = f"(int64_t)({buf_vb.c_name}.len)"
+        elif isinstance(buf_vb.ty, FixedArrayTy) and buf_vb.ty.elem == U8_TY and not buf_vb.is_fixed_array_byte_ptr:
+            buf_ptr_expr = buf_vb.c_name if buf_vb.is_fixed_array_ptr else f"{buf_vb.c_name}.data"
+            buf_len_expr = f"INT64_C({buf_vb.ty.size})"
+        else:
+            return 0
+
+        items: List[Tuple[str, str]] = []
+        seen_vars: Set[str] = set()
+        total_w = 0
+        idx = start_idx
+        while idx < len(stmts):
+            m = _match_cur_read(stmts[idx])
+            if m is None:
+                break
+            v_nm, fn_nm, c_nm, b_nm = m
+            if c_nm != cur_name or b_nm != buf_name or v_nm in (cur_name, buf_name) or v_nm in seen_vars:
+                break
+            if self._lookup_var(v_nm) is not None:
+                break
+            seen_vars.add(v_nm)
+            w, _, _, _ = self._STREAM_CURSOR_READS[fn_nm]
+            total_w += w
+            items.append((v_nm, fn_nm))
+            idx += 1
+
+        if len(items) < 2:
+            return 0
+
+        cur_acc = f"({cur_vb.c_name})->" if cur_vb.is_pointer_param else f"({cur_vb.c_name})."
+        pos_tmp = self._fresh_tmp("cp_pos")
+        lim_tmp = self._fresh_tmp("cp_lim")
+        ptr_tmp = self._fresh_tmp("cp_ptr")
+        ret_c = self._c_type(self._cur_ret_type)
+        err_tmp = self._fresh_tmp("cp_err")
+
+        self._emit_line(f"/* [ZC CURSOR-COALESCE] {len(items)} reads ({total_w}B) -> 1 upfront guard */")
+        self._emit_line(f"int64_t {pos_tmp} = {cur_acc}pos;")
+        self._emit_line(f"int64_t {lim_tmp} = ({cur_acc}limit < {buf_len_expr}) ? {cur_acc}limit : {buf_len_expr};")
+        self._emit_line(
+            f"if (ZC_RT_UNLIKELY({lim_tmp} < INT64_C({total_w}) || {pos_tmp} < INT64_C(0) || {pos_tmp} > ({lim_tmp} - INT64_C({total_w})))) {{"
+        )
+        self._indent += 1
+        self._emit_line(f"{ret_c} {err_tmp} = {{ .is_ok = false, .u = {{ .err = INT32_C(-1) }} }};")
+        self._emit_all_cleanups_to_fn_root()
+        self._emit_line(f"return {err_tmp};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"const uint8_t * ZC_RESTRICT {ptr_tmp} = {buf_ptr_expr} + (size_t){pos_tmp};")
+
+        off = 0
+        for v_nm, fn_nm in items:
+            w, v_ty, v_c_ty, tmpl = self._STREAM_CURSOR_READS[fn_nm]
+            c_nm = self._fresh_tmp(f"cp_{_mangle_ident(v_nm)}")
+            load_expr = tmpl.format(ptr=ptr_tmp, off=off)
+            self._emit_line(f"{v_c_ty} {c_nm} = {load_expr};")
+            self._emit_line(f"(void){c_nm};")
+            self._bind_var(_VarBinding(zc_name=v_nm, c_name=c_nm, ty=v_ty, mult=Mult.ONE, storage="val"))
+            off += w
+
+        self._emit_line(f"{cur_acc}pos = {pos_tmp} + INT64_C({total_w});")
+        return len(items)
+
     def _emit_block_expr(
         self,
         block: Block,
@@ -6423,6 +6545,10 @@ class _C11Codegen:
                     fgrp = blk_groups[st_idx]
                     self._emit_fused_loop_group(fgrp)
                     st_idx = fgrp.end_stmt_idx
+                    continue
+                coalesced = self._try_emit_cursor_coalesce_run(block.stmts, st_idx)
+                if coalesced > 0:
+                    st_idx += coalesced
                     continue
                 self._emit_stmt(st)
                 st_idx += 1

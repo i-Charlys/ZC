@@ -2769,6 +2769,7 @@ def _emit_explain_opt_report(c_code: str, *, backend_notes: str = "") -> None:
         ("2D L1-Tile", c_code.count("/* [ZC 2D L1-TILE")),
         ("Stride-Fill 4x", c_code.count("/* [ZC STRIDE-FILL 4x]")),
         ("Butterfly Radix-8 Register-Tile", c_code.count("/* [ZC BUTTERFLY RADIX-8")),
+        ("StreamCursor Coalesced Reads", c_code.count("/* [ZC CURSOR-COALESCE]")),
         ("Niche Options (1B)", c_code.count("/* niche-packed Option */")),
         (
             "Target Clones (SIMD dispatch)",
