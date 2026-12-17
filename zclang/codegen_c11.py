@@ -7811,19 +7811,22 @@ class _C11Codegen:
                 return (t_lo, t_hi)
         return (t_lo, t_hi)
 
-    def _match_arr_len_minus_k(self, expr: Expr) -> Optional[Tuple[str, int]]:
+    def _match_arr_len_minus_k(
+        self, expr: Expr, *, gs: Optional[_GuardState] = None
+    ) -> Optional[Tuple[str, int]]:
         """Recognize `arr.len()`, `len(arr)`, alias `n`, `(arr.len() as u32|u64)`, or `arr.len() - K` (`K >= 0`)."""
+        eff_gs = gs if gs is not None else self._guard_state
         if isinstance(expr, CastExpr):
             dst_ty = self.tc.type_of(expr)
             if dst_ty in (U32_TY, U64_TY, I64_TY):
-                sub = self._match_arr_len_minus_k(expr.expr)
+                sub = self._match_arr_len_minus_k(expr.expr, gs=eff_gs)
                 if sub is not None and sub[1] == 0:
                     return sub
             return None
         if isinstance(expr, IdentExpr):
             vb = self._lookup_var(expr.name)
-            if vb is not None and vb.c_name in self._guard_state.len_aliases:
-                return (self._guard_state.len_aliases[vb.c_name], 0)
+            if vb is not None and vb.c_name in eff_gs.len_aliases:
+                return (eff_gs.len_aliases[vb.c_name], 0)
             return None
         if isinstance(expr, FieldExpr) and expr.field == "len":
             if isinstance(expr.target, IdentExpr):
@@ -7844,11 +7847,12 @@ class _C11Codegen:
                     if avb is not None and isinstance(avb.ty, (FixedArrayTy, VarArrayTy, SliceTy)):
                         return (avb.c_name, 0)
             return None
-        if isinstance(expr, BinExpr) and expr.op == "-" and self.tc.type_of(expr) == I64_TY:
-            base = self._match_arr_len_minus_k(expr.left)
+        if isinstance(expr, BinExpr) and expr.op in ("-", "-%") and self.tc.type_of(expr) == I64_TY:
+            base = self._match_arr_len_minus_k(expr.left, gs=eff_gs)
             k = self._const_int_expr(expr.right)
             if base is not None and base[1] == 0 and k is not None and 0 <= k <= (1 << 30):
-                return (base[0], k)
+                if expr.op == "-" or eff_gs.arr_min_len.get(base[0], 0) >= k:
+                    return (base[0], k)
         return None
 
     def _canon_add_atom(self, expr: Expr) -> Optional[Tuple[Any, FrozenSet[str]]]:
@@ -7984,7 +7988,7 @@ class _C11Codegen:
                             gs.refine_bound(vb.c_name, c_lhs, c_lhs)
 
                 # 2. Array length lower bound: C {<, <=, ==} arr.len()
-                rhs_len = self._match_arr_len_minus_k(rhs)
+                rhs_len = self._match_arr_len_minus_k(rhs, gs=gs)
                 if rhs_len is not None and rhs_len[1] == 0 and c_lhs is not None and c_lhs >= 0:
                     gs.add_min_len(rhs_len[0], c_lhs + 1 if op == "<" else c_lhs)
 
@@ -16440,11 +16444,10 @@ class _C11Codegen:
                 self._emit_line(f"if (ZC_RT_UNLIKELY(!{try_tmp}.is_ok)) {{")
                 self._indent += 1
                 rtmp = self._fresh_tmp("try_err")
-                self._emit_line(f"{ret_c} {rtmp};")
-                self._emit_line(f"memset(&{rtmp}, 0, sizeof({rtmp}));")
-                self._emit_line(f"{rtmp}.is_ok = false;")
                 if not is_unit_or_void(inner_ty.err):
-                    self._emit_line(f"{rtmp}.u.err = {try_tmp}.u.err;")
+                    self._emit_line(f"{ret_c} {rtmp} = {{ .is_ok = false, .u = {{ .err = {try_tmp}.u.err }} }};")
+                else:
+                    self._emit_line(f"{ret_c} {rtmp} = {{ .is_ok = false }};")
                 self._emit_all_cleanups_to_fn_root()
                 self._emit_line(f"return {rtmp};")
                 self._indent -= 1
@@ -16460,9 +16463,7 @@ class _C11Codegen:
             if niche_ret is not None:
                 self._emit_line(f"{ret_c} {rtmp} = {niche_ret[1]};")
             else:
-                self._emit_line(f"{ret_c} {rtmp};")
-                self._emit_line(f"memset(&{rtmp}, 0, sizeof({rtmp}));")
-                self._emit_line(f"{rtmp}.is_some = false;")
+                self._emit_line(f"{ret_c} {rtmp} = {{ .is_some = false }};")
             self._emit_all_cleanups_to_fn_root()
             self._emit_line(f"return {rtmp};")
             self._indent -= 1
@@ -18217,6 +18218,73 @@ class _C11Codegen:
         tmp = self._fresh_tmp("clocall")
         self._emit_line(f"{self._c_type(ret_ty)} {tmp} = {call_str};")
         return tmp
+
+    def _try_match_be16_byte_pair(self, left: Expr, right: Expr) -> Optional[Tuple[Expr, Expr]]:
+        """Match `(u16(arr[off]) << 8) | u16(arr[off + 1])` (in either order) -> `(arr, off)`."""
+        def _unwrap_u16_idx(e: Expr) -> Optional[Tuple[Expr, Expr]]:
+            if isinstance(e, CastExpr) and self.tc.type_of(e) == U16_TY:
+                inner = e.expr
+            elif isinstance(e, CallExpr) and isinstance(e.callee, IdentExpr) and e.callee.name == "u16" and len(e.args) == 1:
+                inner = e.args[0]
+            else:
+                return None
+            if isinstance(inner, IndexExpr) and self.tc.type_of(inner.target) in (
+                SliceTy(U8_TY, False), SliceTy(U8_TY, True),
+            ) or (isinstance(inner, IndexExpr) and isinstance(self.tc.type_of(inner.target), FixedArrayTy) and self.tc.type_of(inner.target).elem == U8_TY):
+                return inner.target, inner.index
+            return None
+
+        def _unwrap_hi8(e: Expr) -> Optional[Tuple[Expr, Expr]]:
+            if isinstance(e, BinExpr) and e.op == "<<" and isinstance(e.right, LitExpr) and e.right.value == 8:
+                return _unwrap_u16_idx(e.left)
+            return None
+
+        def _is_plus_one(a: Expr, b: Expr) -> bool:
+            if isinstance(a, LitExpr) and isinstance(b, LitExpr):
+                return isinstance(a.value, int) and isinstance(b.value, int) and b.value == a.value + 1
+            if isinstance(b, BinExpr) and b.op == "+" and isinstance(b.right, LitExpr) and b.right.value == 1:
+                if isinstance(a, IdentExpr) and isinstance(b.left, IdentExpr) and a.name == b.left.name:
+                    return True
+                if (
+                    isinstance(a, BinExpr)
+                    and isinstance(b.left, BinExpr)
+                    and a.op == "+"
+                    and b.left.op == "+"
+                    and isinstance(a.left, IdentExpr)
+                    and isinstance(b.left.left, IdentExpr)
+                    and a.left.name == b.left.left.name
+                    and isinstance(a.right, LitExpr)
+                    and isinstance(b.left.right, LitExpr)
+                    and a.right.value == b.left.right.value
+                ):
+                    return True
+            if (
+                isinstance(a, BinExpr)
+                and isinstance(b, BinExpr)
+                and a.op == "+"
+                and b.op == "+"
+                and isinstance(a.left, IdentExpr)
+                and isinstance(b.left, IdentExpr)
+                and a.left.name == b.left.name
+                and isinstance(a.right, LitExpr)
+                and isinstance(b.right, LitExpr)
+                and isinstance(a.right.value, int)
+                and isinstance(b.right.value, int)
+                and b.right.value == a.right.value + 1
+            ):
+                return True
+            return False
+
+        for hi_e, lo_e in ((left, right), (right, left)):
+            hi = _unwrap_hi8(hi_e)
+            lo = _unwrap_u16_idx(lo_e)
+            if hi is not None and lo is not None:
+                arr1, idx1 = hi
+                arr2, idx2 = lo
+                if isinstance(arr1, IdentExpr) and isinstance(arr2, IdentExpr) and arr1.name == arr2.name:
+                    if _is_plus_one(idx1, idx2):
+                        return arr1, idx1
+        return None
 
     def _emit_slice_read(
         self,

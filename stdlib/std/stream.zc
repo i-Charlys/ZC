@@ -34,72 +34,79 @@ pub fn is_eof(c: StreamCursor) -> bool {
 
 pub fn skip(c: &StreamCursor, n: i64) -> i64 ! i32 {
     cold if n < 0i64 => return Err(STREAM_ERR_INVAL)
-    cold if c.pos < 0i64 or c.pos > c.limit or n > c.limit - c.pos => return Err(STREAM_ERR_EOF)
-    c.pos += n
+    cold if c.pos < 0i64 or c.pos > c.limit or n > (c.limit -% c.pos) => return Err(STREAM_ERR_EOF)
+    c.pos = c.pos +% n
     Ok(c.pos)
 }
 
 pub fn read_u8(c: &StreamCursor, const buf: u8[]) -> u8 ! i32 {
-    eff_lim := min(c.limit, buf.len)
-    cold if c.pos < 0i64 or c.pos >= eff_lim => return Err(STREAM_ERR_EOF)
-    v := buf[c.pos]
-    c.pos += 1i64
+    pos := c.pos
+    cold if buf.len < 1i64 or c.limit < 1i64 => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos >= buf.len or pos >= c.limit => return Err(STREAM_ERR_EOF)
+    v := buf[pos]
+    c.pos = pos +% 1i64
     Ok(v)
 }
 
 pub fn read_u16_be_cur(c: &StreamCursor, const buf: u8[]) -> u16 ! i32 {
-    eff_lim := min(c.limit, buf.len)
-    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 2i64 => return Err(STREAM_ERR_EOF)
-    v := read_u16_be(buf, c.pos)
-    c.pos += 2i64
+    pos := c.pos
+    cold if buf.len < 2i64 or c.limit < 2i64 => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos > (buf.len -% 2i64) or pos > (c.limit -% 2i64) => return Err(STREAM_ERR_EOF)
+    v := read_u16_be(buf, pos)
+    c.pos = pos +% 2i64
     Ok(v)
 }
 
 pub fn read_u32_be_cur(c: &StreamCursor, const buf: u8[]) -> u32 ! i32 {
-    eff_lim := min(c.limit, buf.len)
-    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 4i64 => return Err(STREAM_ERR_EOF)
-    v := read_u32_be(buf, c.pos)
-    c.pos += 4i64
+    pos := c.pos
+    cold if buf.len < 4i64 or c.limit < 4i64 => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos > (buf.len -% 4i64) or pos > (c.limit -% 4i64) => return Err(STREAM_ERR_EOF)
+    v := read_u32_be(buf, pos)
+    c.pos = pos +% 4i64
     Ok(v)
 }
 
 pub fn read_u64_be_cur(c: &StreamCursor, const buf: u8[]) -> u64 ! i32 {
-    eff_lim := min(c.limit, buf.len)
-    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 8i64 => return Err(STREAM_ERR_EOF)
-    v := read_u64_be(buf, c.pos)
-    c.pos += 8i64
+    pos := c.pos
+    cold if buf.len < 8i64 or c.limit < 8i64 => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos > (buf.len -% 8i64) or pos > (c.limit -% 8i64) => return Err(STREAM_ERR_EOF)
+    v := read_u64_be(buf, pos)
+    c.pos = pos +% 8i64
     Ok(v)
 }
 
 pub fn read_u16_le_cur(c: &StreamCursor, const buf: u8[]) -> u16 ! i32 {
-    eff_lim := min(c.limit, buf.len)
-    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 2i64 => return Err(STREAM_ERR_EOF)
-    v := read_u16_le(buf, c.pos)
-    c.pos += 2i64
+    pos := c.pos
+    cold if buf.len < 2i64 or c.limit < 2i64 => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos > (buf.len -% 2i64) or pos > (c.limit -% 2i64) => return Err(STREAM_ERR_EOF)
+    v := read_u16_le(buf, pos)
+    c.pos = pos +% 2i64
     Ok(v)
 }
 
 pub fn read_u32_le_cur(c: &StreamCursor, const buf: u8[]) -> u32 ! i32 {
-    eff_lim := min(c.limit, buf.len)
-    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 4i64 => return Err(STREAM_ERR_EOF)
-    v := read_u32_le(buf, c.pos)
-    c.pos += 4i64
+    pos := c.pos
+    cold if buf.len < 4i64 or c.limit < 4i64 => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos > (buf.len -% 4i64) or pos > (c.limit -% 4i64) => return Err(STREAM_ERR_EOF)
+    v := read_u32_le(buf, pos)
+    c.pos = pos +% 4i64
     Ok(v)
 }
 
 pub fn read_u64_le_cur(c: &StreamCursor, const buf: u8[]) -> u64 ! i32 {
-    eff_lim := min(c.limit, buf.len)
-    cold if c.pos < 0i64 or c.pos > eff_lim or eff_lim - c.pos < 8i64 => return Err(STREAM_ERR_EOF)
-    v := read_u64_le(buf, c.pos)
-    c.pos += 8i64
+    pos := c.pos
+    cold if buf.len < 8i64 or c.limit < 8i64 => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos > (buf.len -% 8i64) or pos > (c.limit -% 8i64) => return Err(STREAM_ERR_EOF)
+    v := read_u64_le(buf, pos)
+    c.pos = pos +% 8i64
     Ok(v)
 }
 
 pub fn read_slice(c: &StreamCursor, const buf: u8[], n: i64) -> const u8[] ! i32 {
-    eff_lim := min(c.limit, buf.len)
+    pos := c.pos
     cold if n < 0i64 => return Err(STREAM_ERR_INVAL)
-    cold if c.pos < 0i64 or c.pos > eff_lim or n > eff_lim - c.pos => return Err(STREAM_ERR_EOF)
-    start := c.pos
-    c.pos += n
-    Ok(buf[start..start + n])
+    cold if buf.len < n or c.limit < n => return Err(STREAM_ERR_EOF)
+    cold if pos < 0i64 or pos > (buf.len -% n) or pos > (c.limit -% n) => return Err(STREAM_ERR_EOF)
+    c.pos = pos +% n
+    Ok(buf[pos..pos +% n])
 }
