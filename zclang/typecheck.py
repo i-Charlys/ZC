@@ -9702,9 +9702,32 @@ class TypeChecker:
                             ),
                             span=e.span,
                         )
-                    for pinfo, aexpr in zip(callee_info.params, e.args):
+                    for pidx, (pinfo, aexpr) in enumerate(zip(callee_info.params, e.args)):
                         is_mut_param = pinfo.is_mut or pinfo.by_ref or (isinstance(pinfo.ty, SliceTy) and pinfo.ty.is_mut)
                         if is_mut_param:
+                            if (
+                                pidx == 0
+                                and pinfo.name == "self"
+                                and isinstance(aexpr, IndexExpr)
+                                and isinstance(pinfo.ty, StructTy)
+                            ):
+                                recv_root, _ = self._lvalue_root_and_first_index(aexpr.target)
+                                eff_recv, via_alias = _resolve_par_root(recv_root, local_names, local_exprs)
+                                if eff_recv is not None:
+                                    desc = None if via_alias else self._extract_par_index_desc(
+                                        aexpr.index,
+                                        loop_var,
+                                        local_affine,
+                                        local_exprs,
+                                        local_for_bounds,
+                                        local_guard_bounds,
+                                        outer_names,
+                                        local_names,
+                                        start_nonneg,
+                                    )
+                                    write_index_ids.add(id(aexpr))
+                                    accesses.append((eff_recv, True, desc, aexpr.span))
+                                    continue
                             arg_root, _ = self._lvalue_root_and_first_index(aexpr)
                             eff_arg, _ = _resolve_par_root(arg_root, local_names, local_exprs)
                             if eff_arg is None:
