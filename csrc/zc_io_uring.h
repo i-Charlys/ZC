@@ -1373,11 +1373,13 @@ static inline ZcUringStatus zc_uring_submit_tx_batch(
         uint32_t slot = staged_slots[k];
         u->iovs[slot].iov_base = u->pkts[slot];
         u->iovs[slot].iov_len  = (size_t)u->pkt_lens[slot];
-        memset(&u->msgs[slot], 0, sizeof(u->msgs[slot]));
-        u->msgs[slot].msg_name    = (u->addr_lens[slot] > 0) ? (void *)&u->addrs[slot] : NULL;
-        u->msgs[slot].msg_namelen = u->addr_lens[slot];
-        u->msgs[slot].msg_iov     = &u->iovs[slot];
-        u->msgs[slot].msg_iovlen  = 1u;
+        u->msgs[slot].msg_name       = (u->addr_lens[slot] > 0) ? (void *)&u->addrs[slot] : NULL;
+        u->msgs[slot].msg_namelen    = u->addr_lens[slot];
+        u->msgs[slot].msg_iov        = &u->iovs[slot];
+        u->msgs[slot].msg_iovlen     = 1u;
+        u->msgs[slot].msg_control    = NULL;
+        u->msgs[slot].msg_controllen = 0u;
+        u->msgs[slot].msg_flags      = 0;
     }
 
 #if ZC_URING_COMPILE_NATIVE
@@ -1702,11 +1704,13 @@ static inline ZcUringStatus zc_uring_recv_batch(
         u->in_flight++;
         u->iovs[slot].iov_base = u->pkts[slot];
         u->iovs[slot].iov_len  = ZC_URING_MAX_PKT_BYTES;
-        memset(&u->msgs[slot], 0, sizeof(u->msgs[slot]));
-        u->msgs[slot].msg_name    = &u->addrs[slot];
-        u->msgs[slot].msg_namelen = (socklen_t)sizeof(u->addrs[slot]);
-        u->msgs[slot].msg_iov     = &u->iovs[slot];
-        u->msgs[slot].msg_iovlen  = 1u;
+        u->msgs[slot].msg_name       = &u->addrs[slot];
+        u->msgs[slot].msg_namelen    = (socklen_t)sizeof(u->addrs[slot]);
+        u->msgs[slot].msg_iov        = &u->iovs[slot];
+        u->msgs[slot].msg_iovlen     = 1u;
+        u->msgs[slot].msg_control    = NULL;
+        u->msgs[slot].msg_controllen = 0u;
+        u->msgs[slot].msg_flags      = 0;
     }
 
 #if ZC_URING_COMPILE_NATIVE
