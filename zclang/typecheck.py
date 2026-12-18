@@ -28,9 +28,11 @@ from zclang.ast import (
     ContinueStmt,
     ContractDecl,
     CtorPat,
+    DeferStmt,
     EnumDef,
     Expr,
     ExprStmt,
+    GhostStmt,
     ExternBlock,
     ExternFn,
     FieldExpr,
@@ -315,6 +317,77 @@ _SIMD_PURE_BUILTINS: Dict[str, Tuple[Tuple[Type, ...], Type]] = {
     "u32x8_hsum": ((U32X8_TY,), U32_TY),
     "u32x8_div_const": ((U32X8_TY, U32_TY), U32X8_TY),
     "u32x8_mod_const": ((U32X8_TY, U32_TY), U32X8_TY),
+}
+
+_SIMD_VEC_SCALAR: Dict[str, Type] = {
+    "u8x16": U8_TY,
+    "i32x4": I32_TY,
+    "u32x4": U32_TY,
+    "f32x4": F32_TY,
+    "u8x32": U8_TY,
+    "i32x8": I32_TY,
+    "u32x8": U32_TY,
+    "f32x8": F32_TY,
+}
+
+_SIMD_VEC_BINOPS: Dict[Tuple[str, str], str] = {
+    ("u8x16", "+"): "zc_rt_u8x16_add",
+    ("u8x16", "&"): "zc_rt_u8x16_and",
+    ("u8x16", "|"): "zc_rt_u8x16_or",
+    ("u8x16", "^"): "zc_rt_u8x16_xor",
+    ("i32x4", "+"): "zc_rt_i32x4_add",
+    ("i32x4", "-"): "zc_rt_i32x4_sub",
+    ("i32x4", "*"): "zc_rt_i32x4_mul",
+    ("u32x4", "+"): "zc_rt_u32x4_add",
+    ("u32x4", "&"): "zc_rt_u32x4_and",
+    ("u32x4", "^"): "zc_rt_u32x4_xor",
+    ("f32x4", "+"): "zc_rt_f32x4_add",
+    ("f32x4", "-"): "zc_rt_f32x4_sub",
+    ("f32x4", "*"): "zc_rt_f32x4_mul",
+    ("u8x32", "+"): "zc_rt_u8x32_add",
+    ("u8x32", "&"): "zc_rt_u8x32_and",
+    ("u8x32", "|"): "zc_rt_u8x32_or",
+    ("u8x32", "^"): "zc_rt_u8x32_xor",
+    ("i32x8", "+"): "zc_rt_i32x8_add",
+    ("i32x8", "-"): "zc_rt_i32x8_sub",
+    ("i32x8", "*"): "zc_rt_i32x8_mul",
+    ("u32x8", "+"): "zc_rt_u32x8_add",
+    ("u32x8", "&"): "zc_rt_u32x8_and",
+    ("u32x8", "|"): "zc_rt_u32x8_or",
+    ("u32x8", "^"): "zc_rt_u32x8_xor",
+    ("f32x8", "+"): "zc_rt_f32x8_add",
+    ("f32x8", "-"): "zc_rt_f32x8_sub",
+    ("f32x8", "*"): "zc_rt_f32x8_mul",
+}
+
+_SIMD_VEC_LANES: Dict[str, Tuple[int, str, Type]] = {
+    "u8x16": (16, "uint8_t", U8_TY),
+    "i32x4": (4, "int32_t", I32_TY),
+    "u32x4": (4, "uint32_t", U32_TY),
+    "f32x4": (4, "float", F32_TY),
+    "u8x32": (32, "uint8_t", U8_TY),
+    "i32x8": (8, "int32_t", I32_TY),
+    "u32x8": (8, "uint32_t", U32_TY),
+    "f32x8": (8, "float", F32_TY),
+}
+
+# Explicit narrowing/safe integer conversions: name -> (mode, target_ty, is_signed, lo, hi, c_type)
+_EXPLICIT_CAST_BUILTINS: Dict[str, Tuple[str, Type, bool, int, int, str]] = {
+    "sat_u8": ("sat", U8_TY, False, 0, 255, "uint8_t"),
+    "sat_i8": ("sat", PrimTy("i8"), True, -128, 127, "int8_t"),
+    "sat_u16": ("sat", U16_TY, False, 0, 65535, "uint16_t"),
+    "sat_i16": ("sat", PrimTy("i16"), True, -32768, 32767, "int16_t"),
+    "sat_u32": ("sat", U32_TY, False, 0, 4294967295, "uint32_t"),
+    "sat_i32": ("sat", I32_TY, True, -2147483648, 2147483647, "int32_t"),
+    "wrap_u8": ("wrap", U8_TY, False, 0, 255, "uint8_t"),
+    "wrap_u16": ("wrap", U16_TY, False, 0, 65535, "uint16_t"),
+    "wrap_u32": ("wrap", U32_TY, False, 0, 4294967295, "uint32_t"),
+    "try_u8": ("try", U8_TY, False, 0, 255, "uint8_t"),
+    "try_i8": ("try", PrimTy("i8"), True, -128, 127, "int8_t"),
+    "try_u16": ("try", U16_TY, False, 0, 65535, "uint16_t"),
+    "try_i16": ("try", PrimTy("i16"), True, -32768, 32767, "int16_t"),
+    "try_u32": ("try", U32_TY, False, 0, 4294967295, "uint32_t"),
+    "try_i32": ("try", I32_TY, True, -2147483648, 2147483647, "int32_t"),
 }
 
 _WIRE_READ_BUILTINS: Dict[str, Type] = {
@@ -3522,6 +3595,33 @@ class TypeChecker:
             self._cf_escaped_targets = {None}
             return
 
+        if isinstance(stmt, DeferStmt):
+            saved_div = self._cf_diverged
+            saved_esc = set(self._cf_escaped_targets)
+            self._cf_diverged = False
+            self._cf_escaped_targets = set()
+            self._check_block(stmt.body, expected=None)
+            if self._cf_diverged and None in self._cf_escaped_targets:
+                raise ZcError.single(
+                    code="E2001",
+                    message="`return` is not allowed inside `defer` / `errdefer`",
+                    span=stmt.span,
+                )
+            self._cf_diverged = saved_div
+            self._cf_escaped_targets = saved_esc
+            return
+
+        if isinstance(stmt, GhostStmt):
+            saved_div = self._cf_diverged
+            saved_esc = set(self._cf_escaped_targets)
+            for gs in stmt.body.stmts:
+                self._check_stmt(gs)
+            if stmt.body.tail_expr is not None:
+                self._synth_expr(stmt.body.tail_expr)
+            self._cf_diverged = saved_div
+            self._cf_escaped_targets = saved_esc
+            return
+
         if isinstance(stmt, ExprStmt):
             self._synth_expr(stmt.expr)
             return
@@ -5102,10 +5202,16 @@ class TypeChecker:
             if expr.field == "len" and isinstance(target_ty, (FixedArrayTy, SliceTy, VarArrayTy)):
                 return self._record_expr(expr, I64_TY)
             if not isinstance(target_ty, StructTy):
+                hint: Optional[str] = None
+                if isinstance(target_ty, ResultTy) and expr.field in ("is_ok", "is_err", "ok", "err", "val"):
+                    hint = "ZC `T ! E` has no `.is_ok`/`.is_err` field — unpack with `switch r { Ok(v) => ..., Err(e) => ... }` or propagate with `?`"
+                elif isinstance(target_ty, OptionTy) and expr.field in ("is_some", "is_none", "val", "some"):
+                    hint = "ZC `?T` has no `.is_some`/`.is_none` field — unpack with `switch o { Some(v) => ..., none => ... }` or use `o ?? fallback`"
                 raise ZcError.single(
                     code="E2001",
                     message=f"field `.{expr.field}` accessed on non-struct type `{target_ty.pretty()}`",
                     span=expr.span,
+                    hint=hint,
                     kind="unknown_field",
                     facts={"receiver_type": target_ty.pretty(), "field": expr.field},
                 )
@@ -5432,6 +5538,46 @@ class TypeChecker:
             return self._record_expr(expr, BOOL_TY)
 
         if op in ("+", "-", "*", "/"):
+            if op != "/":
+                l_is_lit = self._is_unsuffixed_int_lit(expr.left)
+                r_is_lit = self._is_unsuffixed_int_lit(expr.right)
+                lt_probe = None if l_is_lit else self._synth_expr(expr.left)
+                if (
+                    isinstance(lt_probe, PrimTy)
+                    and lt_probe.name in _SIMD_VEC_SCALAR
+                    and (lt_probe.name, op) in _SIMD_VEC_BINOPS
+                ):
+                    scalar_ty = _SIMD_VEC_SCALAR[lt_probe.name]
+                    if r_is_lit:
+                        self._check_expr(expr.right, scalar_ty)
+                    else:
+                        rt_probe = self._synth_expr(expr.right)
+                        if not is_error_type(rt_probe) and rt_probe != lt_probe and rt_probe != scalar_ty:
+                            self._raise_type_mismatch(
+                                lt_probe,
+                                rt_probe,
+                                expr.right.span,
+                                message=f"expected `{lt_probe.pretty()}` or `{scalar_ty.pretty()}` for vector `{op}`, found `{rt_probe.pretty()}`",
+                            )
+                    return self._record_expr(expr, lt_probe)
+                if not r_is_lit:
+                    rt_probe = self._synth_expr(expr.right)
+                    if (
+                        isinstance(rt_probe, PrimTy)
+                        and rt_probe.name in _SIMD_VEC_SCALAR
+                        and (rt_probe.name, op) in _SIMD_VEC_BINOPS
+                    ):
+                        scalar_ty = _SIMD_VEC_SCALAR[rt_probe.name]
+                        if l_is_lit:
+                            self._check_expr(expr.left, scalar_ty)
+                        elif lt_probe is not None and not is_error_type(lt_probe) and lt_probe != scalar_ty:
+                            self._raise_type_mismatch(
+                                scalar_ty,
+                                lt_probe,
+                                expr.left.span,
+                                message=f"expected `{rt_probe.pretty()}` or `{scalar_ty.pretty()}` for vector `{op}`, found `{lt_probe.pretty()}`",
+                            )
+                        return self._record_expr(expr, rt_probe)
             ty = self._unify_numeric_pair(expr.left, expr.right, allow_float=True)
             return self._record_expr(expr, ty)
 
@@ -5442,6 +5588,24 @@ class TypeChecker:
                     return self._record_expr(expr, ERROR_TY)
                 if isinstance(lt, FlagsTy):
                     self._check_expr(expr.right, lt)
+                    return self._record_expr(expr, lt)
+                if (
+                    isinstance(lt, PrimTy)
+                    and lt.name in _SIMD_VEC_SCALAR
+                    and (lt.name, op) in _SIMD_VEC_BINOPS
+                ):
+                    scalar_ty = _SIMD_VEC_SCALAR[lt.name]
+                    if self._is_unsuffixed_int_lit(expr.right):
+                        self._check_expr(expr.right, scalar_ty)
+                    else:
+                        rt = self._synth_expr(expr.right)
+                        if not is_error_type(rt) and rt != lt and rt != scalar_ty:
+                            self._raise_type_mismatch(
+                                lt,
+                                rt,
+                                expr.right.span,
+                                message=f"expected `{lt.pretty()}` or `{scalar_ty.pretty()}` for vector `{op}`, found `{rt.pretty()}`",
+                            )
                     return self._record_expr(expr, lt)
                 if not is_int_type(lt):
                     raise ZcError.single(
@@ -5603,6 +5767,13 @@ class TypeChecker:
                     self._active_path_guards = saved_pg_if
                 then_assigned = set(self._assigned)
                 then_div = self._cf_diverged
+                if expr.must_diverge and not then_div:
+                    raise ZcError.single(
+                        code="E2016",
+                        message="`guard` `else` block must diverge (`return`, `stop`, `next`, or `=> :label`)",
+                        span=expr.then_block.span,
+                        hint="add `return`, `stop`, or `next` at the end of the `guard` `else` block",
+                    )
                 self._assigned = before_assigned
                 self._cf_diverged = False
                 self._cf_escaped_targets = set()
@@ -5920,6 +6091,23 @@ class TypeChecker:
         return self._record_expr(expr, fn_ty)
 
     def _synth_call_expr(self, expr: CallExpr) -> Type:
+        for _bi in range(len(expr.args) - 1):
+            _a0, _a1 = expr.args[_bi], expr.args[_bi + 1]
+            if (
+                isinstance(_a0, LitExpr) and _a0.kind == "bool"
+                and isinstance(_a1, LitExpr) and _a1.kind == "bool"
+            ):
+                self.warnings.append(
+                    Diagnostic(
+                        code="W2003",
+                        severity="warning",
+                        message="adjacent bare boolean literals are hard to read (boolean blindness)",
+                        span=_a0.span.merge(_a1.span),
+                        hint="prefer typed `flags`, an `enum`, or named locals explaining each flag",
+                        kind="boolean_blindness",
+                    )
+                )
+                break
         callee = expr.callee
         was_extern = self._in_extern_arg
 
@@ -6232,6 +6420,52 @@ class TypeChecker:
                     kind="method", name=callee.field
                 )
                 return self._record_expr(expr, I64_TY)
+            if callee.field == "swizzle" and isinstance(recv_ty, PrimTy) and recv_ty.name in _SIMD_VEC_LANES:
+                lanes, _, _ = _SIMD_VEC_LANES[recv_ty.name]
+                if len(expr.args) != lanes:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`.swizzle(...)` on `{recv_ty.name}` expects {lanes} compile-time lane indices, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                for arg in expr.args:
+                    iv = self._eval_const_int_expr(arg)
+                    if iv is None or not (0 <= iv < lanes):
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"swizzle lane index must be a compile-time integer in `0..{lanes}`",
+                            span=arg.span,
+                        )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="method", name="swizzle")
+                return self._record_expr(expr, recv_ty)
+            if callee.field == "swizzle_xor" and is_int_type(recv_ty):
+                if len(expr.args) != 3:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`.swizzle_xor(B, M, S)` expects 3 compile-time integers, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                b_val = self._eval_const_int_expr(expr.args[0])
+                m_val = self._eval_const_int_expr(expr.args[1])
+                s_val = self._eval_const_int_expr(expr.args[2])
+                if b_val is None or not (0 <= b_val <= 31) or m_val is None or m_val < 0 or s_val is None or s_val < 0:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="`swizzle_xor(B, M, S)` requires compile-time integers with `0 <= B <= 31`, `M >= 0`, `S >= 0`",
+                        span=expr.span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="method", name="swizzle_xor")
+                return self._record_expr(expr, recv_ty)
+            if callee.field in _EXPLICIT_CAST_BUILTINS and is_int_type(recv_ty):
+                mode, dst_ty, _, _, _, _ = _EXPLICIT_CAST_BUILTINS[callee.field]
+                if len(expr.args) != 0:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`.{callee.field}()` expects 0 arguments, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="method", name=callee.field)
+                return self._record_expr(expr, OptionTy(dst_ty) if mode == "try" else dst_ty)
             # Fall through if struct field is callable (e.g. FnTy)
             if isinstance(recv_ty, StructTy):
                 sinfo = self.structs[recv_ty.name]
@@ -6500,6 +6734,82 @@ class TypeChecker:
                     self._with_extern_arg(False, lambda arg=a, t=pt: self._check_expr(arg, t))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, r_ty)
+
+            if name == "swizzle":
+                if not expr.args:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="`swizzle(v, i0, i1, ...)` requires a SIMD vector first argument",
+                        span=expr.span,
+                    )
+                vty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if not (isinstance(vty, PrimTy) and vty.name in _SIMD_VEC_LANES):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`swizzle` requires a SIMD vector (`u8x16`, `i32x4`, `u32x4`, `f32x4`, `u8x32`, `i32x8`, `u32x8`, `f32x8`), found `{vty.pretty()}`",
+                        span=expr.args[0].span,
+                    )
+                lanes, _, _ = _SIMD_VEC_LANES[vty.name]
+                if len(expr.args) != 1 + lanes:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`swizzle` on `{vty.name}` expects {lanes} compile-time lane indices, found {len(expr.args) - 1}",
+                        span=expr.span,
+                    )
+                for arg in expr.args[1:]:
+                    iv = self._eval_const_int_expr(arg)
+                    if iv is None or not (0 <= iv < lanes):
+                        raise ZcError.single(
+                            code="E2001",
+                            message=f"swizzle lane index must be a compile-time integer in `0..{lanes}`",
+                            span=arg.span,
+                        )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="swizzle")
+                return self._record_expr(expr, vty)
+
+            if name == "swizzle_xor":
+                if len(expr.args) != 4:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`swizzle_xor(idx, B, M, S)` expects 4 arguments, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                ity = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if not is_int_type(ity):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`swizzle_xor` requires an integer index as first argument, found `{ity.pretty()}`",
+                        span=expr.args[0].span,
+                    )
+                b_val = self._eval_const_int_expr(expr.args[1])
+                m_val = self._eval_const_int_expr(expr.args[2])
+                s_val = self._eval_const_int_expr(expr.args[3])
+                if b_val is None or not (0 <= b_val <= 31) or m_val is None or m_val < 0 or s_val is None or s_val < 0:
+                    raise ZcError.single(
+                        code="E2001",
+                        message="`swizzle_xor(idx, B, M, S)` requires compile-time integers with `0 <= B <= 31`, `M >= 0`, `S >= 0`",
+                        span=expr.span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="swizzle_xor")
+                return self._record_expr(expr, ity)
+
+            if name in _EXPLICIT_CAST_BUILTINS:
+                mode, dst_ty, _, _, _, _ = _EXPLICIT_CAST_BUILTINS[name]
+                if len(expr.args) != 1:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}(x)` expects 1 integer argument, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                aty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if not is_int_type(aty):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects an integer argument, found `{aty.pretty()}`",
+                        span=expr.args[0].span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, OptionTy(dst_ty) if mode == "try" else dst_ty)
 
             if name in ("magic_div_u32_buf", "magic_mod_u32_buf"):
                 if len(expr.args) != 3:

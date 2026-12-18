@@ -684,6 +684,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         fix="Remove the unused variable or prefix its name with `_` (e.g. `_val`) if intentional.",
     ),
     ErrorExplanation(
+        code="W2003",
+        title="Adjacent bare boolean literals (boolean blindness)",
+        category="Warnings",
+        cause="A function call passed two or more consecutive bare `true`/`false` literals, making the call site ambiguous and easy to transpose.",
+        bad="open_cfg(path, true, false)",
+        good="open_cfg(path, CfgFlags.ReadOnly)",
+        fix="Replace bare boolean parameters with typed `flags`, an `enum`, or descriptive local bindings.",
+    ),
+    ErrorExplanation(
         code="W4001",
         title="Dynamic array fell back to relocatable PackedCompact storage",
         category="Warnings",

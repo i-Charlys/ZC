@@ -36,7 +36,9 @@ from zclang.ast import (
     ContinueStmt,
     CtorPat,
     Expr,
+    DeferStmt,
     ExprStmt,
+    GhostStmt,
     FieldExpr,
     FixedArrayType,
     FlagsDef,
@@ -1840,6 +1842,14 @@ class _ComptimeLowerer:
                 value=self._lower_expr(stmt.value) if stmt.value is not None else None,
                 span=stmt.span,
             )
+        if isinstance(stmt, DeferStmt):
+            return DeferStmt(
+                body=self._lower_block(stmt.body),
+                is_errdefer=stmt.is_errdefer,
+                span=stmt.span,
+            )
+        if isinstance(stmt, GhostStmt):
+            return GhostStmt(body=self._lower_block(stmt.body), span=stmt.span)
         if isinstance(stmt, ExprStmt):
             return ExprStmt(expr=self._lower_expr(stmt.expr), span=stmt.span)
         return stmt
@@ -1913,6 +1923,7 @@ class _ComptimeLowerer:
                 branch_hint=expr.branch_hint,
                 cond_inits=tuple(new_inits),
                 is_bare_decl_cond=expr.is_bare_decl_cond,
+                must_diverge=expr.must_diverge,
             )
         if isinstance(expr, MatchExpr):
             new_scrut = self._lower_expr(expr.scrutinee)

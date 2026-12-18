@@ -36,9 +36,11 @@ from zclang.ast import (
     ContractDecl,
     ContractMethod,
     CtorPat,
+    DeferStmt,
     EnumDef,
     Expr,
     ExprStmt,
+    GhostStmt,
     ExternBlock,
     ExternFn,
     Field,
@@ -249,6 +251,7 @@ class Parser:
         self._in_short_circuit_cond: bool = False
         self._bare_decl_expr_ids: Set[int] = set()
         self._in_ternary_then: bool = False
+        self._with_counter: int = 0
 
     def _is_ident_like(self, tok: Optional[Token] = None) -> bool:
         t = self._cur() if tok is None else tok
@@ -2567,6 +2570,12 @@ class Parser:
                         lbl = self._advance().lexeme
                     end_span = self._consume_stmt_term(f"`{ckw.lexeme}`")
                     stmts.append(ContinueStmt(span=ckw.span.merge(end_span), label=lbl))
+                elif self._is_guard_stmt_start():
+                    stmts.append(self._parse_guard_stmt())
+                elif self._is_defer_stmt_start():
+                    stmts.append(self._parse_defer_stmt())
+                elif self._is_ghost_stmt_start():
+                    stmts.append(self._parse_ghost_stmt())
                 else:
                     expr = self._parse_expr()
                     if (
@@ -3063,7 +3072,7 @@ class Parser:
             return self._parse_par_reduce_expr()
         if tok.kind in (TokenKind.PIPE, TokenKind.PIPE_PIPE):
             return self._parse_closure_expr()
-        return self._parse_ternary_expr()
+        return self._parse_pipe_expr()
 
     def _parse_single_inline_stmt(self, *, require_same_line_as: Optional[Token] = None) -> Tuple[Stmt, bool]:
         """Parse one statement for `if cond => stmt` or `switch` arm; return `(stmt, is_expr_stmt)`."""
@@ -3771,6 +3780,123 @@ class Parser:
             )
         return cond
 
+    def _parse_pipe_expr(self) -> Expr:
+        left = self._parse_ternary_expr()
+        while self._at(TokenKind.PIPE_GT):
+            op_tok = self._advance()
+            rhs = self._parse_ternary_expr()
+            if isinstance(rhs, CallExpr):
+                left = CallExpr(
+                    callee=rhs.callee,
+                    args=(left,) + rhs.args,
+                    span=left.span.merge(rhs.span),
+                    turbofish_args=rhs.turbofish_args,
+                )
+            elif isinstance(rhs, (IdentExpr, FieldExpr, PathExpr)):
+                left = CallExpr(
+                    callee=rhs,
+                    args=(left,),
+                    span=left.span.merge(rhs.span),
+                )
+            else:
+                raise ZcError.single(
+                    code="E1005",
+                    message="right-hand side of `|>` must be a function or call expression",
+                    span=op_tok.span.merge(rhs.span),
+                    hint="use `x |> fn_name` or `x |> fn_name(arg2, ...)`",
+                )
+        return left
+
+    def _is_guard_stmt_start(self) -> bool:
+        tok = self._cur()
+        if tok.kind != TokenKind.IDENT or tok.lexeme != "guard":
+            return False
+        nxt = self._peek(1)
+        if nxt.kind in (
+            TokenKind.COLON_EQ,
+            TokenKind.EQ,
+            TokenKind.COLON,
+            TokenKind.LPAREN,
+            TokenKind.DOT,
+            TokenKind.LBRACKET,
+            TokenKind.SEMI,
+            TokenKind.COMMA,
+            TokenKind.RBRACE,
+            TokenKind.EOF,
+        ) or nxt.kind in _COMPOUND_ASSIGN_OPS:
+            return False
+        return True
+
+    def _parse_guard_stmt(self) -> ExprStmt:
+        gtok = self._advance()  # 'guard'
+        cond = self._parse_expr_with_struct_lit(False)
+        self._expect(TokenKind.KW_ELSE, "expected `else` after `guard` condition")
+        else_blk = self._parse_block()
+        if self._at(TokenKind.SEMI):
+            self._advance()
+        full_span = gtok.span.merge(else_blk.span)
+        neg_cond = UnaryExpr(op="!", operand=cond, span=cond.span)
+        if_expr = IfExpr(
+            cond=neg_cond,
+            then_block=else_blk,
+            else_branch=None,
+            span=full_span,
+            must_diverge=True,
+        )
+        return ExprStmt(expr=if_expr, span=full_span)
+
+    def _is_contextual_stmt_kw(self, *names: str) -> bool:
+        tok = self._cur()
+        if tok.kind != TokenKind.IDENT or tok.lexeme not in names:
+            return False
+        nxt = self._peek(1)
+        if nxt.kind in (
+            TokenKind.COLON_EQ,
+            TokenKind.EQ,
+            TokenKind.COLON,
+            TokenKind.LPAREN,
+            TokenKind.DOT,
+            TokenKind.LBRACKET,
+            TokenKind.SEMI,
+            TokenKind.COMMA,
+            TokenKind.RBRACE,
+            TokenKind.EOF,
+        ) or nxt.kind in _COMPOUND_ASSIGN_OPS:
+            return False
+        return True
+
+    def _is_defer_stmt_start(self) -> bool:
+        return self._is_contextual_stmt_kw("defer", "errdefer")
+
+    def _parse_defer_stmt(self) -> DeferStmt:
+        dkw = self._advance()
+        is_err = dkw.lexeme == "errdefer"
+        if self._at(TokenKind.LBRACE):
+            body = self._parse_block()
+            if self._at(TokenKind.SEMI):
+                self._advance()
+            return DeferStmt(body=body, is_errdefer=is_err, span=dkw.span.merge(body.span))
+        st, _ = self._parse_single_inline_stmt(require_same_line_as=dkw)
+        body = Block(stmts=(st,), tail_expr=None, span=st.span)
+        return DeferStmt(body=body, is_errdefer=is_err, span=dkw.span.merge(st.span))
+
+    def _is_ghost_stmt_start(self) -> bool:
+        return self._is_contextual_stmt_kw("ghost")
+
+    def _parse_ghost_stmt(self) -> GhostStmt:
+        gkw = self._advance()
+        if self._at(TokenKind.LBRACE):
+            body = self._parse_block()
+            if self._at(TokenKind.SEMI):
+                self._advance()
+            return GhostStmt(body=body, span=gkw.span.merge(body.span))
+        if self._is_short_decl_start():
+            st = self._parse_short_decl_stmt(())
+        else:
+            st, _ = self._parse_single_inline_stmt(require_same_line_as=gkw)
+        body = Block(stmts=(st,), tail_expr=None, span=st.span)
+        return GhostStmt(body=body, span=gkw.span.merge(st.span))
+
     def _parse_bin_expr(self, min_prec: int) -> Expr:
         left = self._parse_unary_expr()
         while True:
@@ -4067,6 +4193,67 @@ class Parser:
                     expr=expr,
                     target_type=ty,
                     span=expr.span.merge(ty.span),
+                )
+            elif (
+                not (self._paren_depth == 0 and self._newline_before_cur())
+                and self._cur().kind == TokenKind.IDENT
+                and self._cur().lexeme == "with"
+                and self._peek(1).kind == TokenKind.LBRACE
+            ):
+                self._advance()  # 'with'
+                self._advance()  # '{'
+                prev_allow = self._allow_struct_lit
+                self._allow_struct_lit = True
+                tmp_name = f"__zc_with_{self._with_counter}"
+                self._with_counter += 1
+                stmts_w: List[Stmt] = [
+                    LetStmt(
+                        attrs=(),
+                        bind=IdentBind(mult=None, is_mut=True, name=tmp_name, span=expr.span),
+                        type_expr=None,
+                        init=expr,
+                        span=expr.span,
+                    )
+                ]
+                seen_w: Set[str] = set()
+                try:
+                    while not self._at(TokenKind.RBRACE) and not self._at(TokenKind.EOF):
+                        f_tok = self._expect_ident_like("expected field name in `with { ... }`")
+                        if f_tok.lexeme in seen_w:
+                            raise ZcError.single(
+                                code="E1005",
+                                message=f"duplicate field `{f_tok.lexeme}` in `with` update",
+                                span=f_tok.span,
+                            )
+                        seen_w.add(f_tok.lexeme)
+                        if self._at(TokenKind.COLON):
+                            self._advance()
+                            val_expr = self._parse_expr_with_struct_lit(True)
+                        else:
+                            val_expr = IdentExpr(name=f_tok.lexeme, span=f_tok.span)
+                        stmts_w.append(
+                            AssignStmt(
+                                target=FieldExpr(
+                                    target=IdentExpr(name=tmp_name, span=f_tok.span),
+                                    field=f_tok.lexeme,
+                                    span=f_tok.span,
+                                ),
+                                value=val_expr,
+                                span=f_tok.span.merge(val_expr.span),
+                            )
+                        )
+                        if self._at(TokenKind.COMMA):
+                            self._advance()
+                        else:
+                            break
+                finally:
+                    self._allow_struct_lit = prev_allow
+                rb_w = self._expect(TokenKind.RBRACE, "expected `}` to close `with { ... }`")
+                full_span = expr.span.merge(rb_w.span)
+                expr = Block(
+                    stmts=tuple(stmts_w),
+                    tail_expr=IdentExpr(name=tmp_name, span=rb_w.span),
+                    span=full_span,
                 )
             else:
                 break

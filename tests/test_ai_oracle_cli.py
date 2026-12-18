@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""End-to-end tests for human- & machine-friendly introspection (`zc inspect-fn`, `zc query`)
+and improved `.is_ok` / `.is_some` diagnostics.
+
+Pure Python 3 stdlib only. Zero floats in zclang/oracle.py enforced via AST audit.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BIN_ZC = REPO_ROOT / "bin" / "zc"
+
+SAMPLE_ZC = """
+struct Particle {
+    x: f32
+    y: f32
+    hp: i32
+}
+
+pub fn clamp_pos(x: i64) -> i64
+    requires(x >= 0)
+    ensures(result >= 0)
+{
+    if x > 100 => return 100
+    return x
+}
+
+pub fn run_step(p: Particle, n: i64) -> i64
+    requires(n >= 0)
+{
+    c := clamp_pos(n)
+    return c + i64(p.hp)
+}
+
+fn check_res() -> bool {
+    r: i64 ! i32 := Ok(1)
+    return switch r {
+        Ok(v) => v == 1
+        Err(_) => false
+    }
+}
+
+fn main() -> i32 {
+    p := Particle { x: 1.0f32, y: 2.0f32, hp: 10i32 }
+    _ := run_step(p, 50)
+    _ := check_res()
+    return 0
+}
+"""
+
+
+def _run_zc(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(BIN_ZC), *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_zero_floats_in_oracle() -> None:
+    src = (REPO_ROOT / "zclang" / "oracle.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, float):
+            raise AssertionError(f"Float literal {node.value!r} forbidden in zclang/oracle.py")
+        if isinstance(node, ast.Name) and node.id == "float":
+            raise AssertionError("`float` reference forbidden in zclang/oracle.py")
+
+
+def test_inspect_fn_human_and_json() -> None:
+    with tempfile.TemporaryDirectory(prefix="zc_oracle_") as td:
+        p = Path(td) / "sample.zc"
+        p.write_text(SAMPLE_ZC, encoding="utf-8")
+
+        r_json = _run_zc("inspect-fn", str(p), "clamp_pos", "--json")
+        assert r_json.returncode == 0, f"inspect-fn failed:\n{r_json.stderr}"
+        data = json.loads(r_json.stdout)
+        assert data["name"] == "clamp_pos"
+        assert data["c_symbol"] == "zc_fn_clamp_pos"
+        assert data["env_elided"] is True, f"expected env_elided=True: {data}"
+        assert "ZcRtEnv" not in data["c_prototype"]
+        assert any(c["fn"] == "run_step" for c in data["callers"])
+
+        r_hum = _run_zc("inspect-fn", str(p), "clamp_pos")
+        assert r_hum.returncode == 0
+        assert "zc_fn_clamp_pos" in r_hum.stdout
+        assert "env elided   : True" in r_hum.stdout
+
+
+def test_query_modes() -> None:
+    with tempfile.TemporaryDirectory(prefix="zc_query_") as td:
+        p = Path(td) / "sample.zc"
+        p.write_text(SAMPLE_ZC, encoding="utf-8")
+
+        # symbols
+        r_sym = _run_zc("query", str(p), "symbols", "--json")
+        assert r_sym.returncode == 0, r_sym.stderr
+        syms = {x["name"]: x["kind"] for x in json.loads(r_sym.stdout)["results"]}
+        assert syms["Particle"] == "struct"
+        assert syms["clamp_pos"] == "fn"
+        assert syms["run_step"] == "fn"
+
+        # callers:<fn>
+        r_cal = _run_zc("query", str(p), "callers:clamp_pos", "--json")
+        assert r_cal.returncode == 0, r_cal.stderr
+        assert any(x["fn"] == "run_step" for x in json.loads(r_cal.stdout)["results"])
+
+        # callees:<fn>
+        r_cee = _run_zc("query", str(p), "callees:run_step", "--json")
+        assert r_cee.returncode == 0, r_cee.stderr
+        assert any(x["name"] == "clamp_pos" for x in json.loads(r_cee.stdout)["results"])
+
+        # layout:<Struct>
+        r_lay = _run_zc("query", str(p), "layout:Particle", "--json")
+        assert r_lay.returncode == 0, r_lay.stderr
+        lay = json.loads(r_lay.stdout)
+        assert lay["struct"] == "Particle"
+        assert {f["name"] for f in lay["fields"]} == {"x", "y", "hp"}
+
+        # effects
+        r_eff = _run_zc("query", str(p), "effects", "--json")
+        assert r_eff.returncode == 0, r_eff.stderr
+        eff_map = {x["fn"]: x for x in json.loads(r_eff.stdout)["results"]}
+        assert eff_map["clamp_pos"]["env_elided"] is True
+        assert eff_map["clamp_pos"]["uses_raw"] is False
+
+
+def test_is_ok_is_some_hints() -> None:
+    with tempfile.TemporaryDirectory(prefix="zc_hint_") as td:
+        p1 = Path(td) / "bad_res.zc"
+        p1.write_text("fn main() -> i32 { r: i64 ! i32 := Ok(1); if r.is_ok => return 0; return 1 }\n", encoding="utf-8")
+        r1 = _run_zc(str(p1), "--check-only")
+        assert r1.returncode != 0
+        assert "switch r" in (r1.stderr + r1.stdout)
+
+        p2 = Path(td) / "bad_opt.zc"
+        p2.write_text("fn main() -> i32 { o: ?i64 := Some(1); if o.is_some => return 0; return 1 }\n", encoding="utf-8")
+        r2 = _run_zc(str(p2), "--check-only")
+        assert r2.returncode != 0
+        assert "switch o" in (r2.stderr + r2.stdout)
+
+
+def test_query_debt_and_similar() -> None:
+    src = """\
+// shortcut: max 64 entries, switch to table when count > 64
+// shortcut: linear scan only
+fn clamp_pos(x: i32) -> i32 {
+    if x < 0 { return 0 }
+    return x
+}
+
+fn main() -> i32 {
+    return clamp_pos(5)
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_debt_") as td:
+        p = Path(td) / "debt.zc"
+        p.write_text(src, encoding="utf-8")
+
+        r_debt = _run_zc("query", str(p), "debt", "--json")
+        assert r_debt.returncode == 0, r_debt.stderr
+        rows = json.loads(r_debt.stdout)["results"]
+        assert len(rows) == 2, rows
+        assert rows[0]["missing_trigger"] is False
+        assert "table" in rows[0]["trigger"]
+        assert rows[1]["missing_trigger"] is True
+
+        r_debt_h = _run_zc("query", str(p), "debt")
+        assert r_debt_h.returncode == 0, r_debt_h.stderr
+        assert "[MISSING TRIGGER]" in r_debt_h.stdout
+
+        r_sim = _run_zc("query", str(p), "similar:clamp", "--json")
+        assert r_sim.returncode == 0, r_sim.stderr
+        hits = json.loads(r_sim.stdout)["results"]
+        assert any(h["name"] == "clamp_pos" and h["scope"] == "local" for h in hits), hits
+
+
+def test_lean_levels_and_check_flag() -> None:
+    src = """\
+// shortcut: fixed buf, upgrade if input > 64
+// shortcut: no trigger here
+fn helper_once(x: i32) -> i32 {
+    return x + 1
+}
+
+fn wrap_helper(x: i32) -> i32 {
+    return helper_once(x)
+}
+
+fn unused_fn(x: i32) -> i32 {
+    return x + 2
+}
+
+fn unchecked_branch(x: i32) -> i32 {
+    if x > 0 { return x }
+    return 0
+}
+
+fn main() -> i32 {
+    return wrap_helper(1) + unchecked_branch(2)
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_lean_") as td:
+        p = Path(td) / "lean.zc"
+        p.write_text(src, encoding="utf-8")
+
+        r_lite = _run_zc("lean", str(p), "--level=lite", "--json")
+        assert r_lite.returncode == 0, r_lite.stderr
+        lite_codes = {f["code"] for f in json.loads(r_lite.stdout)["findings"]}
+        assert "W3001" in lite_codes and "W3002" in lite_codes, lite_codes
+        assert "W3003" not in lite_codes and "W3004" not in lite_codes, lite_codes
+
+        r_full = _run_zc("lean", str(p), "--level=full", "--json")
+        assert r_full.returncode == 0, r_full.stderr
+        full_codes = {f["code"] for f in json.loads(r_full.stdout)["findings"]}
+        assert {"W3001", "W3002", "W3003", "W3004"}.issubset(full_codes), full_codes
+        assert "W3005" not in full_codes, full_codes
+
+        r_ultra = _run_zc("lean", str(p), "--level=ultra", "--json")
+        assert r_ultra.returncode == 0, r_ultra.stderr
+        ultra_codes = {f["code"] for f in json.loads(r_ultra.stdout)["findings"]}
+        assert "W3005" in ultra_codes, ultra_codes
+
+        r_chk = _run_zc(str(p), "--check-only", "--lean=full")
+        assert r_chk.returncode == 0, r_chk.stderr
+        assert "lean[full]:" in r_chk.stdout
+        assert "warning[W3001]" in r_chk.stdout
+
+
+def main() -> int:
+    tests = [
+        test_zero_floats_in_oracle,
+        test_inspect_fn_human_and_json,
+        test_query_modes,
+        test_is_ok_is_some_hints,
+        test_query_debt_and_similar,
+        test_lean_levels_and_check_flag,
+    ]
+    print(f"Running {len(tests)} AI/human oracle CLI tests...")
+    for t in tests:
+        t()
+        print(f"  PASS  {t.__name__}")
+    print("ALL AI/HUMAN ORACLE CLI TESTS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

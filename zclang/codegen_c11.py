@@ -29,7 +29,9 @@ from zclang.ast import (
     ContinueStmt,
     CtorPat,
     Expr,
+    DeferStmt,
     ExprStmt,
+    GhostStmt,
     FieldExpr,
     FnDef,
     ForEachStmt,
@@ -347,6 +349,24 @@ _SIMD_PURE_C_FN: Dict[str, str] = {
     "u32x8_mod_const": "zc_rt_u32x8_mod_const",
 }
 
+_EXPLICIT_CAST_C_SPEC: Dict[str, Tuple[str, bool, int, int, str]] = {
+    "sat_u8": ("sat", False, 0, 255, "uint8_t"),
+    "sat_i8": ("sat", True, -128, 127, "int8_t"),
+    "sat_u16": ("sat", False, 0, 65535, "uint16_t"),
+    "sat_i16": ("sat", True, -32768, 32767, "int16_t"),
+    "sat_u32": ("sat", False, 0, 4294967295, "uint32_t"),
+    "sat_i32": ("sat", True, -2147483648, 2147483647, "int32_t"),
+    "wrap_u8": ("wrap", False, 0, 255, "uint8_t"),
+    "wrap_u16": ("wrap", False, 0, 65535, "uint16_t"),
+    "wrap_u32": ("wrap", False, 0, 4294967295, "uint32_t"),
+    "try_u8": ("try", False, 0, 255, "uint8_t"),
+    "try_i8": ("try", True, -128, 127, "int8_t"),
+    "try_u16": ("try", False, 0, 65535, "uint16_t"),
+    "try_i16": ("try", True, -32768, 32767, "int16_t"),
+    "try_u32": ("try", False, 0, 4294967295, "uint32_t"),
+    "try_i32": ("try", True, -2147483648, 2147483647, "int32_t"),
+}
+
 _WIRE_READ_INFO: Dict[str, Tuple[str, str, int]] = {
     "read_u16_le": ("uint16_t", "zc_rt_read_u16_le_u", 2),
     "read_u32_le": ("uint32_t", "zc_rt_read_u32_le_u", 4),
@@ -549,9 +569,10 @@ class _VarBinding:
 
 @dataclass
 class _ScopeCleanup:
-    kind: str  # "lifo" | "bip" | "pack" | "vm" | "any_arr" | "ring_cursor" | "chan_cursor" | "aux_rstack" | "region"
+    kind: str  # "lifo" | "bip" | "pack" | "vm" | "any_arr" | "ring_cursor" | "chan_cursor" | "aux_rstack" | "region" | "defer_block" | "errdefer_block"
     c_expr: str
     extra: str = ""
+    body: Optional[Block] = None
 
 
 @dataclass
@@ -2551,7 +2572,13 @@ class _C11Codegen:
     def _emit_line(self, line: str) -> None:
         self._stmts.append(("    " * self._indent) + line)
 
-    def _emit_cleanup_list(self, cleanups: List[_ScopeCleanup]) -> None:
+    def _emit_cleanup_list(
+        self,
+        cleanups: List[_ScopeCleanup],
+        *,
+        is_err: bool = False,
+        err_cond: Optional[str] = None,
+    ) -> None:
         for cl in reversed(cleanups):
             if cl.kind == "lifo":
                 self._emit_line(f"if ({cl.c_expr}.cur.active) {{ zc_rt_lifo_seal(&{cl.c_expr}, NULL); }}")
@@ -2581,6 +2608,25 @@ class _C11Codegen:
                 self._emit_line(f"if (!{cl.c_expr}.is_ok) {{ zc_rt_any_cleanup(&{cl.c_expr}.u.err); }}")
             elif cl.kind == "raw_stmt":
                 self._emit_line(cl.c_expr)
+            elif cl.kind == "defer_block" and cl.body is not None:
+                self._emit_line("{")
+                self._indent += 1
+                self._emit_block_expr(cl.body, expect_unit=True)
+                self._indent -= 1
+                self._emit_line("}")
+            elif cl.kind == "errdefer_block" and cl.body is not None:
+                if is_err:
+                    self._emit_line("{")
+                    self._indent += 1
+                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._indent -= 1
+                    self._emit_line("}")
+                elif err_cond is not None:
+                    self._emit_line(f"if ({err_cond}) {{")
+                    self._indent += 1
+                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._indent -= 1
+                    self._emit_line("}")
             elif cl.kind == "region":
                 self._emit_line(
                     f"zc_rt_assert(zc_rstack_pop(zc_env->rs, {cl.c_expr}) == ZC_RD_OK, \"region pop\");"
@@ -2588,9 +2634,11 @@ class _C11Codegen:
                 if cl.extra:
                     self._emit_line(f"zc_env->cur_region = {cl.extra};")
 
-    def _emit_all_cleanups_to_fn_root(self) -> None:
+    def _emit_all_cleanups_to_fn_root(
+        self, *, is_err: bool = False, err_cond: Optional[str] = None
+    ) -> None:
         for frame in reversed(self._cleanup_stack):
-            self._emit_cleanup_list(frame)
+            self._emit_cleanup_list(frame, is_err=is_err, err_cond=err_cond)
 
     def _emit_cleanups_down_to(self, target_depth: int) -> None:
         """Unwind active inner scopes/regions down to `target_depth` (used by `break`/`continue`)."""
@@ -6197,8 +6245,26 @@ class _C11Codegen:
                 if self._type_contains_vararray(ret_ty) and not isinstance(ret_ty, VarArrayTy):
                     self._emit_invalidate_opt_res_vararray(stmt.value, ret_ty)
                 self._emit_memo_store(ret_tmp)
-                self._emit_all_cleanups_to_fn_root()
+                err_cond: Optional[str] = None
+                if isinstance(ret_ty, ResultTy):
+                    err_cond = f"!{ret_tmp}.is_ok"
+                elif isinstance(ret_ty, OptionTy):
+                    err_cond = f"!{ret_tmp}.is_some"
+                self._emit_all_cleanups_to_fn_root(err_cond=err_cond)
                 self._emit_line(f"return {ret_tmp};")
+            return
+
+        if isinstance(stmt, DeferStmt):
+            self._cleanup_stack[-1].append(
+                _ScopeCleanup(
+                    kind="errdefer_block" if stmt.is_errdefer else "defer_block",
+                    c_expr="",
+                    body=stmt.body,
+                )
+            )
+            return
+
+        if isinstance(stmt, GhostStmt):
             return
 
         if isinstance(stmt, ExprStmt):
@@ -6945,10 +7011,21 @@ class _C11Codegen:
                 align_prefix = "_Alignas(16) "
             else:
                 align_prefix = ""
-            self._emit_line(f"{maybe_unused}{align_prefix}{c_ty} {c_name};")
+            if (
+                not is_uninit
+                and isinstance(init_expr, ArrayLitExpr)
+                and len(init_expr.elems) > 0
+                and all(isinstance(el, LitExpr) and el.kind in ("int", "byte", "float", "bool") for el in init_expr.elems)
+            ):
+                vals = ", ".join(self._emit_expr(el) for el in init_expr.elems)
+                self._emit_line(f"{maybe_unused}{align_prefix}{c_ty} {c_name} = {{ .data = {{ {vals} }} }};")
+                is_direct_brace_init = True
+            else:
+                self._emit_line(f"{maybe_unused}{align_prefix}{c_ty} {c_name};")
+                is_direct_brace_init = False
             data_expr = f"{c_name}.data"
 
-        if is_uninit:
+        if is_uninit or locals().get("is_direct_brace_init", False):
             pass
         elif isinstance(init_expr, ArrayRepeatExpr):
             if self._is_zero_lit_expr(init_expr.value):
@@ -6978,16 +7055,25 @@ class _C11Codegen:
             if len(init_expr.value) > 0:
                 self._emit_line(f"memcpy({data_expr}, {bname}, (size_t){len(init_expr.value)}u);")
         elif isinstance(init_expr, ArrayLitExpr):
-            for idx_e, el in enumerate(init_expr.elems):
-                ev = self._emit_expr(el)
-                if is_byte_ptr:
-                    etmp = self._fresh_tmp("ael")
-                    self._emit_line(f"{elem_c} {etmp} = {ev};")
-                    self._emit_line(
-                        f"memcpy({data_expr} + (size_t){idx_e}u * sizeof({elem_c}), &{etmp}, sizeof({elem_c}));"
-                    )
-                else:
-                    self._emit_line(f"{data_expr}[{idx_e}u] = {ev};")
+            if (
+                not is_ptr
+                and not is_byte_ptr
+                and len(init_expr.elems) > 0
+                and all(isinstance(el, LitExpr) and el.kind in ("int", "byte", "float", "bool") for el in init_expr.elems)
+            ):
+                vals = ", ".join(self._emit_expr(el) for el in init_expr.elems)
+                self._emit_line(f"{c_name} = ({c_ty}){{ .data = {{ {vals} }} }};")
+            else:
+                for idx_e, el in enumerate(init_expr.elems):
+                    ev = self._emit_expr(el)
+                    if is_byte_ptr:
+                        etmp = self._fresh_tmp("ael")
+                        self._emit_line(f"{elem_c} {etmp} = {ev};")
+                        self._emit_line(
+                            f"memcpy({data_expr} + (size_t){idx_e}u * sizeof({elem_c}), &{etmp}, sizeof({elem_c}));"
+                        )
+                    else:
+                        self._emit_line(f"{data_expr}[{idx_e}u] = {ev};")
         else:
             assert init_expr is not None
             val_expr = self._emit_fixed_array_value(init_expr, ty)
@@ -13978,9 +14064,25 @@ class _C11Codegen:
                 return fast_divmod
             lhs = self._emit_expr(expr.left)
             rhs = self._emit_expr(expr.right)
+            lt_b = self.tc.type_of(expr.left)
+            rt_b = self.tc.type_of(expr.right)
+            if isinstance(res_ty, PrimTy) and res_ty.name in (
+                "u8x16", "i32x4", "u32x4", "f32x4",
+                "u8x32", "i32x8", "u32x8", "f32x8",
+            ):
+                _op_suffix = {
+                    "+": "add", "-": "sub", "*": "mul",
+                    "&": "and", "|": "or", "^": "xor",
+                }.get(expr.op)
+                if _op_suffix is not None:
+                    if lt_b != res_ty:
+                        lhs = f"zc_rt_{res_ty.name}_splat({lhs})"
+                    if rt_b != res_ty:
+                        rhs = f"zc_rt_{res_ty.name}_splat({rhs})"
+                    return f"zc_rt_{res_ty.name}_{_op_suffix}({lhs}, {rhs})"
             if expr.op in ("==", "!=", "<", "<=", ">", ">="):
                 return self._emit_cmp_c_expr(
-                    expr.op, lhs, self.tc.type_of(expr.left), rhs, self.tc.type_of(expr.right)
+                    expr.op, lhs, lt_b, rhs, rt_b
                 )
             return self._emit_bin_c_expr(expr.op, lhs, rhs, res_ty)
 
@@ -14102,7 +14204,7 @@ class _C11Codegen:
                 self._emit_line(f"{rtmp}.is_ok = false;")
                 if not is_unit_or_void(inner_ty.err):
                     self._emit_line(f"{rtmp}.u.err = {try_tmp}.u.err;")
-                self._emit_all_cleanups_to_fn_root()
+                self._emit_all_cleanups_to_fn_root(is_err=True)
                 self._emit_line(f"return {rtmp};")
                 self._indent -= 1
                 self._emit_line("}")
@@ -14116,7 +14218,7 @@ class _C11Codegen:
             self._emit_line(f"{ret_c} {rtmp};")
             self._emit_line(f"memset(&{rtmp}, 0, sizeof({rtmp}));")
             self._emit_line(f"{rtmp}.is_some = false;")
-            self._emit_all_cleanups_to_fn_root()
+            self._emit_all_cleanups_to_fn_root(is_err=True)
             self._emit_line(f"return {rtmp};")
             self._indent -= 1
             self._emit_line("}")
@@ -15349,6 +15451,12 @@ class _C11Codegen:
             assert isinstance(expr.callee, FieldExpr)
             recv = expr.callee.target
             recv_ty = self.tc.type_of(recv)
+            if ct.name == "swizzle":
+                return self._emit_swizzle(recv, expr.args, recv_ty)
+            if ct.name == "swizzle_xor":
+                return self._emit_swizzle_xor(recv, expr.args[0], expr.args[1], expr.args[2], recv_ty)
+            if ct.name.startswith(("sat_", "wrap_", "try_")) and ct.name in _EXPLICIT_CAST_C_SPEC:
+                return self._emit_explicit_cast(ct.name, recv, self.tc.type_of(expr))
             if isinstance(recv_ty, FixedArrayTy):
                 return f"INT64_C({recv_ty.size})"
             if isinstance(recv_ty, SliceTy):
@@ -16130,7 +16238,101 @@ class _C11Codegen:
                 return self._is_nibble_proven_simd(expr.args[1]) and self._is_nibble_proven_simd(expr.args[2])
         return False
 
+    def _emit_swizzle(self, vec_expr: Expr, idx_args: Sequence[Expr], vec_ty: Type) -> str:
+        assert isinstance(vec_ty, PrimTy)
+        meta = {
+            "u8x16": (16, "uint8_t"),
+            "i32x4": (4, "int32_t"),
+            "u32x4": (4, "uint32_t"),
+            "f32x4": (4, "float"),
+            "u8x32": (32, "uint8_t"),
+            "i32x8": (8, "int32_t"),
+            "u32x8": (8, "uint32_t"),
+            "f32x8": (8, "float"),
+        }[vec_ty.name]
+        lanes, c_elem = meta
+        vec_val = self._emit_expr(vec_expr)
+        src_tmp = self._fresh_tmp("swz_src")
+        out_tmp = self._fresh_tmp("swz_out")
+        align = 32 if lanes * (1 if c_elem == "uint8_t" else 4) >= 32 else 16
+        self._emit_line(f"_Alignas({align}) {c_elem} {src_tmp}[{lanes}];")
+        self._emit_line(f"zc_rt_{vec_ty.name}_store_u({src_tmp}, {vec_val});")
+        elems = ", ".join(f"{src_tmp}[{int(self._eval_const_int_or_zero(a))}]" for a in idx_args)
+        self._emit_line(f"_Alignas({align}) {c_elem} {out_tmp}[{lanes}] = {{ {elems} }};")
+        return f"zc_rt_{vec_ty.name}_load_u({out_tmp})"
+
+    def _emit_swizzle_xor(
+        self, idx_expr: Expr, b_expr: Expr, m_expr: Expr, s_expr: Expr, idx_ty: Type
+    ) -> str:
+        idx_val = self._emit_expr(idx_expr)
+        b_v = int(self._eval_const_int_or_zero(b_expr))
+        m_v = int(self._eval_const_int_or_zero(m_expr))
+        s_v = int(self._eval_const_int_or_zero(s_expr))
+        mask = (1 << b_v) - 1
+        c_ty = self._c_type(idx_ty)
+        tmp = self._fresh_tmp("swzx")
+        self._emit_line(f"{c_ty} {tmp} = {idx_val};")
+        return f"(({c_ty})((uint64_t){tmp} ^ ((((uint64_t){tmp} >> {m_v}u) & UINT64_C({mask})) << {s_v}u)))"
+
+    def _eval_const_int_or_zero(self, expr: Expr) -> int:
+        if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
+            return expr.value
+        if isinstance(expr, IdentExpr) and expr.name in self.tc.consts:
+            cv = self.tc.consts[expr.name].const_int
+            if cv is not None:
+                return cv
+        return 0
+
+    def _emit_explicit_cast(self, name: str, val_expr: Expr, res_ty: Type) -> str:
+        mode, is_dst_signed, lo, hi, c_dst = _EXPLICIT_CAST_C_SPEC[name]
+        src_ty = self.tc.type_of(val_expr)
+        src_val = self._emit_expr(val_expr)
+        src_is_signed = False
+        if isinstance(src_ty, PrimTy):
+            pi = parse_int_prim_name(src_ty.name)
+            if pi is not None:
+                src_is_signed = pi[0]
+        if mode == "wrap":
+            return f"(({c_dst})((uint64_t)({src_val})))"
+        tmp = self._fresh_tmp("ecast")
+        c_src = self._c_type(src_ty)
+        self._emit_line(f"{c_src} {tmp} = {src_val};")
+        if src_is_signed:
+            if is_dst_signed:
+                lo_c = f"INT64_C({lo})"
+                hi_c = f"INT64_C({hi})"
+                cond = f"(({tmp} >= {lo_c}) && ({tmp} <= {hi_c}))"
+                sat_expr = f"(({tmp} < {lo_c}) ? ({c_dst}){lo_c} : (({tmp} > {hi_c}) ? ({c_dst}){hi_c} : ({c_dst}){tmp}))"
+            else:
+                hi_c = f"UINT64_C({hi})"
+                cond = f"(({tmp} >= INT64_C(0)) && ((uint64_t){tmp} <= {hi_c}))"
+                sat_expr = f"(({tmp} < INT64_C(0)) ? ({c_dst})0u : (({tmp} > INT64_C({hi})) ? ({c_dst}){hi_c} : ({c_dst}){tmp}))"
+        else:
+            if is_dst_signed:
+                hi_c = f"UINT64_C({hi})"
+                cond = f"((uint64_t){tmp} <= {hi_c})"
+                sat_expr = f"(((uint64_t){tmp} > {hi_c}) ? ({c_dst})INT64_C({hi}) : ({c_dst}){tmp})"
+            else:
+                hi_c = f"UINT64_C({hi})"
+                cond = f"((uint64_t){tmp} <= {hi_c})"
+                sat_expr = f"(((uint64_t){tmp} > {hi_c}) ? ({c_dst}){hi_c} : ({c_dst}){tmp})"
+        if mode == "sat":
+            return sat_expr
+        otmp = self._fresh_tmp("tryc")
+        c_opt = self._c_val_type(res_ty)
+        self._emit_line(f"{c_opt} {otmp};")
+        self._emit_line(f"if ({cond}) {{ {otmp}.is_some = true; {otmp}.val = ({c_dst}){tmp}; }} else {{ {otmp}.is_some = false; {otmp}.val = ({c_dst})0; }}")
+        return otmp
+
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
+        if bname == "swizzle":
+            return self._emit_swizzle(expr.args[0], expr.args[1:], self.tc.type_of(expr.args[0]))
+        if bname == "swizzle_xor":
+            return self._emit_swizzle_xor(
+                expr.args[0], expr.args[1], expr.args[2], expr.args[3], self.tc.type_of(expr.args[0])
+            )
+        if bname in _EXPLICIT_CAST_C_SPEC:
+            return self._emit_explicit_cast(bname, expr.args[0], self.tc.type_of(expr))
         if bname in ("magic_div_u32_buf", "magic_mod_u32_buf"):
             dst_e, src_e, d_e = expr.args[0], expr.args[1], expr.args[2]
             dst_ty = self.tc.type_of(dst_e)

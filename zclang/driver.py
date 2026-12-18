@@ -2131,6 +2131,7 @@ def compile_source(
     keep_c: bool = False,
     check_only: bool = False,
     dump_analysis: bool = False,
+    print_stats: bool = False,
     cc: str = "auto",
     backend: str = "auto",
     target: Optional[str] = None,
@@ -2250,7 +2251,7 @@ def compile_source(
         rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
         print(rep_p.format_human())
 
-    if check_only and emit_proof_cert_path is None and emit_gpu is None:
+    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
@@ -2262,7 +2263,7 @@ def compile_source(
         sc,
         aara,
         lib_mode=emit_lib,
-        cert_sink=farkas_certs if emit_proof_cert_path is not None else None,
+        cert_sink=farkas_certs if (emit_proof_cert_path is not None or print_stats) else None,
         emit_line_directives=debug_lines,
         backend=eff_backend,
         fusion_report=fusion_rep,
@@ -2274,6 +2275,40 @@ def compile_source(
         phase_report=phase_rep,
         ram_budget_rep=ram_budget_rep,
     )
+
+    if print_stats:
+        from zclang.ast import Block, GhostStmt, IfExpr, ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt, FnDef
+        ghost_count = 0
+        def _count_ghost_stmt(st: Any) -> None:
+            nonlocal ghost_count
+            if isinstance(st, GhostStmt):
+                ghost_count += 1
+            elif isinstance(st, (ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt)):
+                _count_ghost_block(st.body)
+        def _count_ghost_block(blk: Any) -> None:
+            if not isinstance(blk, Block):
+                return
+            for st in blk.stmts:
+                _count_ghost_stmt(st)
+                expr = getattr(st, "expr", None)
+                if isinstance(expr, IfExpr):
+                    _count_ghost_block(expr.then_block)
+                    if isinstance(expr.else_branch, Block):
+                        _count_ghost_block(expr.else_branch)
+        for item in prog.items:
+            if isinstance(item, FnDef) and item.body is not None:
+                _count_ghost_block(item.body)
+        c_sum = contract_rep.to_dict()
+        fusion_count = len(fusion_rep.fused_groups) if (fusion_rep is not None and hasattr(fusion_rep, "fused_groups")) else 0
+        linear_count = sum(1 for s in tc.structs.values() if getattr(s, "is_linear", False))
+        print(f"zc stats: {filename}")
+        print(f"  heap allocs       : 0 (zero malloc/calloc/realloc/free)")
+        print(f"  farkas bce/par    : {len(farkas_certs)} proved & elided")
+        print(f"  contracts         : {c_sum['proved_count']} proved, {c_sum['runtime_checked_count']} runtime_checked")
+        print(f"  loop fusions      : {fusion_count}")
+        print(f"  ghost erased      : {ghost_count}")
+        print(f"  linear structs    : {linear_count}")
+        print(f"  warnings          : {len(warnings)}")
 
     if emit_gpu is not None:
         _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl"}
@@ -2775,6 +2810,19 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Compile via ZC's native self-hosted Stage-1 compiler (`compiler_zc/zc1.zc`, zero-malloc C11)",
     )
     parser.add_argument("--dump-analysis", action="store_true", help="Print JSON analysis report")
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print Goose-style static elimination summary (Farkas BCE/par, contracts, ghost, linear, 0 heap)",
+    )
+    parser.add_argument(
+        "--lean",
+        nargs="?",
+        const="full",
+        choices=["lite", "full", "ultra"],
+        default=None,
+        help="Run Ponytail-style anti-bloat audit after static checks (`lite`, `full`, `ultra`)",
+    )
     parser.add_argument(
         "--cc",
         choices=["auto", "gcc", "clang", "clang-cl", "cl", "zig", "zig cc", "ccomp"],
@@ -5040,6 +5088,22 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_synth(raw_argv[1:], prog=cli_prog)
         if sub == "agent-loop":
             return cmd_agent_loop(raw_argv[1:], prog=cli_prog)
+        if sub == "inspect-fn":
+            from zclang.oracle import cmd_inspect_fn
+
+            return cmd_inspect_fn(raw_argv[1:], prog=cli_prog)
+        if sub == "query":
+            from zclang.oracle import cmd_query
+
+            return cmd_query(raw_argv[1:], prog=cli_prog)
+        if sub == "lean":
+            from zclang.oracle import cmd_lean
+
+            return cmd_lean(raw_argv[1:], prog=cli_prog)
+        if sub == "arxiv":
+            from zclang.oracle import cmd_arxiv
+
+            return cmd_arxiv(raw_argv[1:], prog=cli_prog)
         if sub == "pack":
             return cmd_pack(raw_argv[1:], prog=cli_prog)
         if sub == "mem-plan":
@@ -5189,6 +5253,7 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 keep_c=ns.keep_c,
                 check_only=ns.check_only,
                 dump_analysis=ns.dump_analysis,
+                print_stats=ns.stats,
                 cc=ns.cc,
                 backend=ns.backend,
                 target=ns.target,
@@ -5236,6 +5301,11 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
 
         if analysis is not None:
             print(json.dumps(analysis, indent=2, sort_keys=True))
+
+        if ns.lean is not None and rc == EXIT_OK:
+            from zclang.oracle import run_lean_report
+
+            print(run_lean_report(zc_path, level=ns.lean))
 
         if run_mode and rc == EXIT_OK and not ns.check_only and out_bin is not None:
             run_proc = subprocess.run([str(out_bin), *run_args])

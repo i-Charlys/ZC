@@ -95,6 +95,7 @@ class TokenKind(str, Enum):
     GT_EQ = ">="
     AMP_AMP = "&&"
     PIPE_PIPE = "||"
+    PIPE_GT = "|>"
     QUESTION_QUESTION = "??"
     PLUS_PERCENT = "+%"
     MINUS_PERCENT = "-%"
@@ -245,6 +246,7 @@ _TWO_CHAR_TOKENS: Dict[str, TokenKind] = {
     ">=": TokenKind.GT_EQ,
     "&&": TokenKind.AMP_AMP,
     "||": TokenKind.PIPE_PIPE,
+    "|>": TokenKind.PIPE_GT,
     "??": TokenKind.QUESTION_QUESTION,
     "+%": TokenKind.PLUS_PERCENT,
     "-%": TokenKind.MINUS_PERCENT,
@@ -711,6 +713,33 @@ class Lexer:
             hint="add a closing `\"`",
         )
 
+    def _lex_raw_string(self) -> Token:
+        start_line, start_col, start_off = self.line, self.col, self.pos
+        self._advance()  # 'r'
+        self._advance()  # opening '"'
+        start_body = self.pos
+        while self.pos < self.n:
+            ch = self._peek()
+            if ch == '"':
+                body = self.source[start_body : self.pos]
+                self._advance()
+                lexeme = self.source[start_off : self.pos]
+                span = self._make_span(start_line, start_col, start_off)
+                return Token(
+                    kind=TokenKind.BYTES_LIT,
+                    lexeme=lexeme,
+                    span=span,
+                    bytes_value=body.encode("utf-8"),
+                )
+            self._advance()
+        span = self._make_span(start_line, start_col, start_off)
+        raise ZcError.single(
+            code="E1004",
+            message="unterminated raw string literal",
+            span=span,
+            hint='close the raw string literal with `"`',
+        )
+
     def _lex_bytes_string(self) -> Token:
         start_line, start_col, start_off = self.line, self.col, self.pos
         self._advance()  # 'b'
@@ -926,6 +955,9 @@ class Lexer:
                 continue
             if ch == "b" and self._peek(1) == '"':
                 tokens.append(self._lex_bytes_string())
+                continue
+            if ch == "r" and self._peek(1) == '"':
+                tokens.append(self._lex_raw_string())
                 continue
             if ch == "b" and self._peek(1) == "'":
                 tokens.append(self._lex_char(has_byte_prefix=True))

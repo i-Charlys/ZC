@@ -37,7 +37,9 @@ from zclang.ast import (
     CtorPat,
     EnumDef,
     Expr,
+    DeferStmt,
     ExprStmt,
+    GhostStmt,
     ExternBlock,
     ExternFn,
     Field,
@@ -596,6 +598,7 @@ def _subst_expr(
             branch_hint=expr.branch_hint,
             cond_inits=tuple(new_inits),
             is_bare_decl_cond=expr.is_bare_decl_cond,
+            must_diverge=expr.must_diverge,
         )
     if isinstance(expr, MatchExpr):
         new_arms: List[MatchArm] = []
@@ -976,6 +979,17 @@ def _subst_stmt(
         return BreakStmt(span=stmt.span, label=stmt.label)
     if isinstance(stmt, ContinueStmt):
         return ContinueStmt(span=stmt.span, label=stmt.label)
+    if isinstance(stmt, DeferStmt):
+        return DeferStmt(
+            body=_subst_block(stmt.body, type_subst, const_subst, self_target, shadowed),
+            is_errdefer=stmt.is_errdefer,
+            span=stmt.span,
+        )
+    if isinstance(stmt, GhostStmt):
+        return GhostStmt(
+            body=_subst_block(stmt.body, type_subst, const_subst, self_target, shadowed),
+            span=stmt.span,
+        )
     if isinstance(stmt, ExprStmt):
         return ExprStmt(
             expr=_subst_expr(stmt.expr, type_subst, const_subst, self_target, shadowed),
@@ -2679,6 +2693,7 @@ class _Monomorphizer:
                         branch_hint=expr.branch_hint,
                         cond_inits=tuple(new_inits),
                         is_bare_decl_cond=expr.is_bare_decl_cond,
+            must_diverge=expr.must_diverge,
                     ),
                     UNIT_TY,
                 )
@@ -2699,6 +2714,7 @@ class _Monomorphizer:
                     branch_hint=expr.branch_hint,
                     cond_inits=tuple(new_inits),
                     is_bare_decl_cond=expr.is_bare_decl_cond,
+            must_diverge=expr.must_diverge,
                 ),
                 res_ty,
             )

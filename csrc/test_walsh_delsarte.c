@@ -440,12 +440,53 @@ static void test_frac_perm_split_join_and_par_for(void) {
     printf("[PASS] TEST 5: Zero-malloc ZcFracPerm split/join/par-for/exclusivity guard (E2012)\n");
 }
 
+static void test_sadl_spectral_collapse_probe(void) {
+    /* n = 4 => len = 16 */
+    int64_t buf[16];
+    ZcSadlSpectralCert cert;
+
+    /* 1. Nearly constant vector (massive DC shift, tiny variation): MUST detect collapse (< 5%). */
+    for (int i = 0; i < 16; ++i) {
+        buf[i] = 1000 + ((i == 0) ? 1 : 0);
+    }
+    assert(zc_fwht_i64(buf, 4u) == ZC_WD_OK);
+    assert(zc_fwht_eval_sadl_collapse(buf, 4u, 20u, &cert) == ZC_WD_OK);
+    assert(cert.is_collapsed);
+    assert(cert.dc_energy.lo > cert.var_energy.lo);
+
+    /* 2. Zero vector: MUST detect collapse. */
+    for (int i = 0; i < 16; ++i) {
+        buf[i] = 0;
+    }
+    assert(zc_fwht_i64(buf, 4u) == ZC_WD_OK);
+    assert(zc_fwht_eval_sadl_collapse(buf, 4u, 20u, &cert) == ZC_WD_OK);
+    assert(cert.is_collapsed);
+    assert(cert.active_modes == 0u);
+
+    /* 3. Balanced diverse vector (zero DC, spread AC modes): healthy, NOT collapsed. */
+    for (int i = 0; i < 16; ++i) {
+        buf[i] = (i % 2 == 0) ? 10 : -10;
+    }
+    buf[0] += 5;
+    buf[1] -= 5;
+    assert(zc_fwht_i64(buf, 4u) == ZC_WD_OK);
+    assert(zc_fwht_eval_sadl_collapse(buf, 4u, 20u, &cert) == ZC_WD_OK);
+    assert(!cert.is_collapsed);
+    assert(cert.dc_energy.lo == 0ULL && cert.dc_energy.hi == 0ULL);
+    assert(cert.active_modes >= 1u);
+
+    /* 4. Guardrail: invalid ratio 0 rejected. */
+    assert(zc_fwht_eval_sadl_collapse(buf, 4u, 0u, &cert) == ZC_WD_ERR_INVALID_ARG);
+    printf("[PASS] TEST 6: Exact FWHT/Parseval SADL spectral collapse probe (< 5%% var, 0 floats, 0 malloc)\n");
+}
+
 int main(void) {
     test_fwht_involution_and_parseval();
     test_fwht_autocorr_and_cut_sparsity();
     test_clifford_anticomm_tradeoff();
     test_delsarte_gegenbauer_certificates();
     test_frac_perm_split_join_and_par_for();
+    test_sadl_spectral_collapse_probe();
     printf("ALL test_walsh_delsarte CHECKS PASSED (0 heap allocations, 0 floats)!\n");
     return 0;
 }

@@ -1,47 +1,78 @@
-# ZC Language Reference (v1.0)
+# ZC Language Reference
 
-**ZC** (`.zc`, CLI `zc`) is a systems language compiling to strict ISO C11 with **zero heap allocations** (`0` calls to `malloc`/`calloc`/`realloc`/`free`) and **no garbage collector**.
+**ZC** (`.zc`, CLI `zc`) is a heapless, data-oriented systems language compiling to strict ISO C11 with **zero heap allocations** (`0` calls to `malloc`/`calloc`/`realloc`/`free`) and **no garbage collector**.
+
+> **Design philosophy (anti-OOP):** ZC has **no classes, no inheritance, no vtables, no exceptions, and no Rust-style `'a` lifetime annotations**. Data lives in flat values, stack/virtual-memory arenas, and state-partitioned SoA `table`s. Behavior lives in free functions (with UFCS), zero-cost `contract`s, incremental `view`s, and effect-declared `phase`s.
+
+See [docs/README.md](README.md) for the full documentation index and common gotchas.
+
+---
+
+## Quick Translation: Coming from C or Rust?
+
+| Concept | C / Rust | Canonical ZC |
+| :--- | :--- | :--- |
+| Mutable local | `int x = 0;` / `let mut x = 0;` | `x := 0` |
+| Constant | `const int N = 64;` | `const N := 64` |
+| Non-null mutable ref | `T * restrict r` / `&mut T` | `&T` *(auto-derefs via `.`; no `*r`)* |
+| Read-only / mutable slice | `(const T*, size_t)` / `&[T]`, `&mut [T]` | `const T[]` / `T[]` |
+| Raw C pointer | `T *` / `*mut T` | `*T` *(deref only inside `raw { ... }`)* |
+| Optional / Fallible | `Option<T>` / `Result<T, E>` | `?T` / `T ! E` *(unpack with `switch`, `?`, `??`)* |
+| Branching / Loops | `match` / `break` / `continue` | `switch` / `stop` / `next` |
+| Namespaces / Members | `::` / `.` | `.` *(everywhere: `Status.Ok`, `x.f()`)* |
 
 ---
 
 ## Table of Contents
 
 **Part I — Core Language**
-1. [Primitive Types & Literals](#1-primitive-types--literals)
+1. [Types & Literals](#1-types--literals)
 2. [Variables, Constants & Definite Assignment](#2-variables-constants--definite-assignment)
-3. [Operators & Numeric Safety](#3-operators--numeric-safety)
+3. [Operators, Numeric Safety & Precedence](#3-operators-numeric-safety--precedence)
 4. [Composite Types](#4-composite-types)
-5. [Functions, References (`&T`), UFCS & Visibility](#5-functions-references-t-ufcs--visibility)
-6. [Control Flow](#6-control-flow)
+5. [Functions, References (`&T`), UFCS, `contract` & Modules](#5-functions-references-t-ufcs-contract--modules)
+6. [Control Flow (`if`, `guard`, `switch`, Loops, `defer`/`errdefer`)](#6-control-flow)
 7. [Compile-Time Execution & C Interop](#7-compile-time-execution--c-interop)
 
-**Part II — Optional Safety, Parallelism & Data-Oriented Extensions**
-
-8. [Static Contracts](#8-static-contracts)
+**Part II — Safety, Parallelism & Data-Oriented Model**
+8. [Static Contracts & `ghost` Code](#8-static-contracts--ghost-code)
 9. [Linear Typestate, `#[wire]` & `#[deterministic]`](#9-linear-typestate-wire--deterministic)
 10. [Parallelism (`par for` / `par reduce`) & Loop Fusion](#10-parallelism-par-for--par-reduce--loop-fusion)
-11. [Relational Tables, Incremental Views & Phases (ZC 2.0)](#11-relational-tables-incremental-views--phases-zc-20)
+11. [Relational Tables, Incremental Views & Phases](#11-relational-tables-incremental-views--phases)
 12. [Toolchain CLI](#12-toolchain-cli)
+
+**Appendix**
+- [Appendix A — Diagnostic Code Families](#appendix-a--diagnostic-code-families)
 
 ---
 
 # Part I — Core Language
 
-## 1. Primitive Types & Literals
+## 1. Types & Literals
 
 ### 1.1 Scalar Types
 
 | ZC Type | C11 Equivalent | Notes |
-|---|---|---|
+| :--- | :--- | :--- |
 | `i8`..`i64`, `u8`..`u64` | `int8_t`..`int64_t`, `uint8_t`..`uint64_t` | Fixed-width integers |
 | `i1`..`i64`, `u1`..`u64` | Smallest native int + exact mask/sign-ext | Arbitrary bit-width (`u6` = `0..63` eliminates bounds checks on `T[64]`) |
 | `usize`, `isize` | `size_t`, `ptrdiff_t` | Pointer-sized integers |
 | `f32`, `f64` | `float`, `double` | Non-trapping IEEE-754 floats |
 | `bool` | `bool` | Distinct type (`true`/`false` only; integers are not truthy) |
 | `void` / `unit` | `void` | Empty return type |
-| `cstr` | `const char *` | NUL-terminated C string pointer |
+| `cstr` | `const char *` | NUL-terminated C string pointer (for FFI) |
 
-### 1.2 Numeric Literals
+### 1.2 Portable SIMD Vector Types
+
+| Width | Available Types |
+| :--- | :--- |
+| 128-bit | `u8x16`, `i32x4`, `u32x4`, `f32x4` |
+| 256-bit | `u8x32`, `i32x8`, `u32x8`, `f32x8` |
+
+Operated on directly with `+`, `-`, `*`, `&`, `|`, `^` and automatic scalar broadcast (`2.0f32 * x + 1.0f32`), or via `u8x16_*` / `f32x4_*` / `f32x8_*` intrinsics (compiles cleanly across x86-64 AVX2/SSE and ARM64 NEON, with portable scalar fallback via `--simd scalar`).
+For general `N`-lane permutation and bank-conflict-free / cache / crypto / DSP index mixing (using plain UFCS `(...)` — no extra bracket syntax): `v.swizzle(3, 1, 2, 0)` (compile-time checked lane indices `0..N`) and `idx.swizzle_xor(B, M, S)` (bijective XOR permutation `idx ^ (((idx >> M) & ((1 << B) - 1)) << S)`).
+
+### 1.3 Numeric, Byte & String Literals
 
 ```zc
 1_000_000       // decimal (`_` separators optional)
@@ -52,11 +83,12 @@
 3.14f32         // 32-bit float (`3.14` defaults to `f64`)
 ```
 
-### 1.3 Byte Literals (`u8`) & String Literals (`const u8[]` vs `cstr`)
-
-- **Byte literal (`u8`):** `'G'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\x41'`. Empty `''`, multi-char `'ab'`, and unescaped non-ASCII (`> 0x7F`) are errors (`E1001`). Always `u8` (value type, no platform `char` signedness).
-- **String literal (`"GPU"`, type `const u8[]`):** Read-only zero-copy `{ ptr, len }` view into `.rodata`, binary-safe (no implicit NUL, allows `\x00`, supports `.len`, `"GPU"[0] == 'G'`, `"hello"[1..4]`, `tag: u8[3] := "GPU"`).
-- **C string literal (`c"hello"`, type `cstr`):** NUL-terminated `const char *` without `.len`, for C FFI (`extern "C"`).
+| Literal Form | ZC Type | Representation & Notes |
+| :--- | :--- | :--- |
+| `'G'`, `'\n'`, `'\x41'` | `u8` | Byte value (no platform `char` signedness). Empty `''`, `'ab'`, and raw non-ASCII (`> 0x7F`) are errors (`E1001`). |
+| `"GPU"`, `"a\x00b"` | `const u8[]` | Read-only zero-copy `{ ptr, len }` view in `.rodata`. Binary-safe (no implicit NUL); supports `.len`, `[i]`, `[1..4]`, `tag: u8[3] := "GPU"`. |
+| `r"C:\foo\n"` | `const u8[]` | Raw / multi-line string literal: backslashes are literal (zero escaping, zero runtime cost). |
+| `c"hello"` | `cstr` | NUL-terminated `const char *` without `.len`, for `extern "C"` calls. |
 
 ---
 
@@ -69,52 +101,60 @@ x = 1                             // reassignment
 
 const MAX_SLOTS := 64             // compile-time constant
 const MAGIC: u32 := 0x5A43_4D34   // typed constant
+
+(a, b) := pair                    // tuple destructuring
 ```
 
 - Strict C-style `{ ... }` block scope. Newlines end statements (`;` is optional).
-- **Definite assignment (`E2015`) & unused warning (`W2002`):**
-
-```zc
-val: i32
-if cond {
-    val = 10
-} else {
-    val = 20
-}
-// Reading `val` if any path skipped assignment -> compile error E2015.
-// Never reading a declared local -> warning W2002 (prefix with `_val` to silence).
-
-buf: u8[4096] := uninit           // explicit opt-out: emits bare `uint8_t buf[4096];` (no memset)
-```
+- **Definite assignment (`E2015`):** reading a declared local if any control-flow path skipped assignment is a compile error.
+- **Unused local (`W2002`):** never reading a local warns; prefix with `_` (`_tmp`) to silence.
+- **Explicit opt-out:** `buf: u8[4096] := uninit` emits bare `uint8_t buf[4096];` with no `memset`.
 
 ---
 
-## 3. Operators & Numeric Safety
+## 3. Operators, Numeric Safety & Precedence
+
+### 3.1 Precedence Table (lowest → highest)
+
+| Level | Operators | Notes |
+| :--- | :--- | :--- |
+| 1 | `\|>` | Pipe: `x \|> f` → `f(x)`, `x \|> f(a, b)` → `f(x, a, b)` |
+| 2 | `? :` | Ternary (pure scalar → `cmov`/`csel`; calls/`/`/`%` → short-circuit `if`/`else`) |
+| 3 | `..`, `..=` | Half-open `[a, b)` / inclusive `[a, b]` range |
+| 4 | `??` | Option fallback (`opt ?? default`) |
+| 5 | `or` (`\|\|`) | Short-circuit logical OR |
+| 6 | `and` (`&&`) | Short-circuit logical AND |
+| 7 | `\|` | Bitwise OR |
+| 8 | `^` | Bitwise XOR |
+| 9 | `&` | Bitwise AND |
+| 10 | `==`, `!=`, `<`, `<=`, `>`, `>=` | **Chained** (`0 <= x < n` evaluates `x` once) and **exact signed/unsigned** (`-1 < 1u32` is `true`) |
+| 11 | `<<`, `>>` | Bit shifts |
+| 12 | `+`, `-`, `+%`, `-%`, `+\|`, `-\|` | Standard, wrapping (`%`), saturating (`\|`) |
+| 13 | `*`, `/`, `%`, `*%` | Standard and wrapping multiply |
+| 14 | `!` (`not`), `-`, `~`, `&` | Unary prefix (`&x` takes non-null ref) |
+| 15 | `.`, `[]`, `()`, `?`, `with { ... }` | Postfix access, call, error propagation, structural update |
+
+> **Important:** Mixing bitwise operators with comparisons without parentheses (e.g. `flags & MASK == ACTIVE`) is rejected (`E1005`). Write `(flags & MASK) == ACTIVE`.
+
+### 3.2 Common Expressions & Builtins
 
 ```zc
-// Arithmetic:
-a + b    a - b    a * b    a / b    a % b     // standard
-a +% b   a -% b   a *% b                      // modular wraparound
-a +| b   a -| b                               // saturating (clamps at min/max)
-// Compound assignments (LHS evaluated once): += -= *= /= %= &= |= ^= <<= >>=
+// Compound assignments (LHS evaluated once):
+x += 1;  x -= 2;  x *= 3;  x /= 2;  x %= 7;  x &= mask;  x |= bit;  x ^= bit;  x <<= 1;  x >>= 1
 
-// Comparisons:
-0 <= x < n          // chained: evaluates `x` once -> `(0 <= x) and (x < n)`
--1 < 1u32           // `true` (exact mathematical signed/unsigned comparison)
+// Casts & explicit narrowing conversions (free call or UFCS `x.sat_u8()`):
+low  := u8(val & 0xFF)          // functional cast `T(x)`
+sat  := sat_u8(val)             // saturating: clamps to [0, 255] (`sat_u8/i8/u16/i16/u32/i32`)
+wrp  := wrap_u8(val)            // modular wraparound (`wrap_u8/u16/u32`)
+chk  := try_u8(val)             // fallible `?u8`: `Some(v)` if in range, else `none` (`try_*`)
+flag := u8(x > y)               // bool -> int (0 or 1)
+sel  := select(cond, x, y)      // evaluates both args (branchless)
+cl   := clamp(x, lo, hi)        // also min, max, abs
 
-// Boolean logic (`and` = &&, `or` = ||, `not` = !):
-if ready and not closed { ... }
-
-// Bitwise operators:
-a & b   a | b   a ^ b   ~a   a << n   a >> n
-if (flags & MASK) == ACTIVE { ... }           // unparenthesized `flags & MASK == ACTIVE` -> E1005
-
-// Casts & conditional expressions:
-low  := u8(val & 0xFF)       // functional cast `T(x)`
-flag := u8(x > y)            // bool -> int (0 or 1)
-best := x > y ? x : y        // pure scalar -> cmov/csel; calls/`/`/`%` -> short-circuit if/else
-sel  := select(cond, x, y)   // evaluates both args (guaranteed branchless)
-cl   := clamp(x, lo, hi)     // min / max / clamp / abs
+// Pipe operator `|>` (multi-line supported without outer parens):
+out := 5
+    |> add1                     // add1(5)
+    |> mul_add(3, 2)            // mul_add(add1(5), 3, 2)
 ```
 
 ---
@@ -122,7 +162,7 @@ cl   := clamp(x, lo, hi)     // min / max / clamp / abs
 ## 4. Composite Types
 
 | Concept | ZC Syntax | C11 Representation |
-|---|---|---|
+| :--- | :--- | :--- |
 | Fixed array | `u8[16]`, `const u8[16]` | `uint8_t a[16]` |
 | Slice (non-owning view) | `u8[]`, `const u8[]` | `{ uint8_t *ptr; size_t len; }` (2 registers) |
 | Dynamic bounded array (0 malloc) | `u8[..]`, `u8[..1024]` | Arena-backed array (`LIFO`/`Bipolar`/`Ring`/`Packed`) |
@@ -131,7 +171,7 @@ cl   := clamp(x, lo, hi)     // min / max / clamp / abs
 | Option | `?T` (`Some(v)`, `none`, `??`) | `{ bool is_some; T val; }` |
 | Result | `T ! E` (`Ok(v)`, `Err(e)`, `?`) | `{ bool is_ok; union { T ok; E err; }; }` |
 | Opaque handle | `opaque UdpSocket` | Distinct hidden OS/C handle |
-| Raw pointer | `*u8`, `const *u8`, `*void` | `uint8_t *` (dereferenced only in `raw {}`) |
+| Raw pointer | `*u8`, `const *u8`, `*void` | `uint8_t *` (dereferenced only in `raw { ... }`) |
 | SPSC pipe | `pipe i64[256]` | Lock-free ring channel |
 
 ### 4.1 Arrays (`T[N]`), Slices (`T[]`) & Dynamic Arrays (`T[..]`)
@@ -143,22 +183,27 @@ zeros: u8[64]  := [..0]                                     // fill entire typed
 hdr:   u8[16]  := [0x5A, 0x43, ..0]                         // prefix + fill remaining slots with 0
 lut:   u8[256] := [0..4 = 0xFF, 4..=7 = 0xAA, 10 = 1, ..0]  // ranges/indices + default fill
 
-// Slices (non-owning window into an existing buffer — bounds-checked, elided when statically proven):
-rw: u8[]       := hdr[0..4]     // read-write view (`[0, 4)`, len == 4)
-ro: const u8[] := hdr[0..4]     // read-only view (writes -> E2001)
+// Slices (non-owning window — bounds-checked, elided when statically proven):
+rw: u8[]       := hdr[0..4]     // read-write view `[0, 4)`, `rw.len == 4`
+ro: const u8[] := hdr[0..=3]    // inclusive read-only view (writes -> E2001)
 
 // Dynamic bounded arrays (0 malloc — compiler auto-selects LIFO, Bipolar, Ring, or Packed arena):
 nums: i64[..] := [1, 2, 3]
 xs            := i64[..][1, 2, 3]
 ```
 
-### 4.2 Structs
+### 4.2 Structs & Structural Update (`with { ... }`)
 
 ```zc
 struct PacketMeta { flag: u8, ts: u64, kind: u8 }          // auto-reordered to minimize padding
 soa struct Particle { x: f64, y: f64, vx: f64, vy: f64 }   // columnar 128B-aligned arrays in `Particle[N]` (SIMD)
 packed struct WireHdr { version: u4, flags: u4, seq: u32 } // 0 padding, bit-packed via safe memcpy
 extern struct CTimeSpec { tv_sec: i64, tv_nsec: i64 }      // exact C declaration order & ABI
+
+// Stack-only structural update `with { ... }` (supports field punning `y` for `y: y`):
+p1 := Particle { x: 1.0, y: 2.0, vx: 0.0, vy: 0.0 }
+y  := 9.0
+p2 := p1 with { x: p1.x + 1.0, y }   // p1 is unchanged; zero malloc
 ```
 
 ### 4.3 Typed `enum` & `flags`
@@ -197,21 +242,29 @@ fn connect(raw_port: i64) -> u16 ! i32 {
     port := parse_port(raw_port)?    // early-returns `Err(e)`, else unwraps `Ok`
     return Ok(port)
 }
+
+// `?T` and `T ! E` do NOT expose `.is_some` / `.is_ok` fields in ZC source.
+// Unpack them with `switch`, `?`, or `??`:
+ok := switch connect(8080) {
+    Ok(p)  => p == 8080u16
+    Err(_) => false
+}
 ```
 
 ### 4.5 Opaque Handles, Raw Pointers & Pipes
 
-- `pub opaque UdpSocket` — declares a distinct external handle type with no visible fields.
+- `pub opaque UdpSocket` — distinct external handle type with no visible fields.
 - `*T`, `const *T`, `*void` — C FFI pointers; dereferencing (`raw_read`/`raw_write`/`ptr_add`) requires `raw { ... }`.
 - `ch: pipe i64[256]` — zero-malloc lock-free SPSC channel between parallel tasks.
 
 ---
 
-## 5. Functions, References (`&T`), UFCS & Visibility
+## 5. Functions, References (`&T`), UFCS, `contract` & Modules
 
-- Parameters pass by value. In-place mutation uses a **non-null single-level reference `&T`** (C: `T * restrict`; no `&&T`; auto-derefs via `.`).
-- **UFCS:** Any free function `fn f(x: T, ...)` or `fn f(x: &T, ...)` can be called as `f(&x, ...)`, `f(x, ...)`, or `x.f(...)`.
-- Passing `const` or a temporary to `&T` is `E2001`. Aliasing the same mutable variable across two `&T` arguments (`swap(&a, &a)`) is `E2012`.
+- Parameters pass by value. In-place mutation uses a **non-null single-level reference `&T`** (C: `T * restrict`; no `&&T`).
+- `&T` **auto-dereferences via `.`** (`acc.v += 1`). Prefix `*r` is **not** valid on `&T` (use `raw_read`/`raw_write` only on raw `*T` pointers inside `raw { ... }`).
+- **Law of Exclusivity (`E2012`):** aliasing the same mutable variable across two `&T` arguments (`swap(&a, &a)`) is a compile error. Passing `const` or a temporary to `&T` is `E2001`.
+- **UFCS:** any free function `fn f(x: T, ...)` or `fn f(x: &T, ...)` can be called as `f(&x, ...)`, `f(x, ...)`, or `x.f(...)`.
 
 ```zc
 struct Ring {
@@ -224,11 +277,6 @@ fn push_slot(r: &Ring, seq: u32) {
     r.head = (r.head + 1) & 63
 }
 
-fn put_u16_be(dst: u8[], val: u16) {
-    dst[0] = u8(val >> 8)
-    dst[1] = u8(val & 0xFF)
-}
-
 // All three calls are identical:
 ring := Ring { slots: [0u32; 64], head: 0u32 }
 push_slot(&ring, 42u32)
@@ -236,14 +284,22 @@ push_slot(ring, 42u32)
 ring.push_slot(42u32)
 ```
 
-- **Generics (monomorphized, zero vtables):** `pub fn fill_bytes[const N: usize](dst: &u8[N], val: u8) { ... }` (`[...]` avoids `<`/`>` parsing ambiguity).
-- **Visibility:** Private to the current `.zc` file by default; prefix with `pub` to export. Dot `.` is used for all member/namespace access (`Status.Ok`, `r.head`, `ring.push_slot(42)`).
+- **Generics (monomorphized, zero vtables):**
+  `pub fn fill_bytes[const N: usize](dst: &u8[N], val: u8) { ... }` (`[...]` avoids `<`/`>` ambiguity).
+- **Static `contract`s (zero-vtable interfaces):**
+  ```zc
+  contract ByteSink[T] {
+      fn write_bytes(s: &T, data: const u8[]) -> u32 ! i32
+  }
+  ```
+- **Modules & Visibility:**
+  `import "std/vmem"` imports a module. Declarations are file-private by default; prefix with `pub` to export. Accessing a private symbol from another file is `E2009`. Dot `.` is used for all member/namespace access (`Status.Ok`, `r.head`, `ring.push_slot(42)`).
 
 ---
 
 ## 6. Control Flow
 
-### 6.1 `if` / `else`, Single-Line `=>`, Condition Bindings & Branch Hints
+### 6.1 `if` / `else`, `=>`, Condition Bindings, Branch Hints & `guard`
 
 ```zc
 // Multi-line bodies require `{ ... }`; single-line statement uses `=>`:
@@ -262,9 +318,17 @@ if (n = read_len(buf); n > 0) { process(buf[0..n]) }    // reassign then test
 // Branch prediction hints (`__builtin_expect`):
 cold if len < 6 => return Err(-22)
 hot if ready { send_fast() }
+
+// Early-exit guard (`else` must diverge via `return`/`stop`/`next`/`=> :label`, else E2016):
+guard x > 0 else {
+    return Err(-22)
+}
+// Here the typechecker knows `x > 0`.
 ```
 
 ### 6.2 Exhaustive `switch` (No Implicit Fallthrough)
+
+Patterns support wildcards (`_`), literals, ranges (`'a'..='z'`), constructors (`Some(v)`, `none`, `Ok(v)`, `Err(e)`), and tuples. Non-exhaustive `switch` is `E2003`; unreachable arm is `W2001`.
 
 ```zc
 switch kind {
@@ -308,6 +372,19 @@ found := search: {
 }
 ```
 
+### 6.4 Deterministic Scope Cleanups (`defer` & `errdefer`)
+
+```zc
+fn process(fail: bool, log: &Counter) -> i64 ! i32 {
+    defer { log.v += 1 }       // runs LIFO on every exit (block end, stop/next, return, `?`)
+    errdefer { log.v += 100 }  // runs only when returning `Err(...)` / `none` or via `?`
+    if fail => return Err(-1i32)
+    return Ok(42)
+}
+```
+
+- `return` inside a `defer` / `errdefer` body is rejected at compile time (`E2001`).
+
 ---
 
 ## 7. Compile-Time Execution & C Interop
@@ -321,15 +398,15 @@ extern "C" {
 }
 
 fn peek(p: const *u8) -> u8 {
-    return raw { raw_read(p) }               // raw pointer deref confined to `raw {}`
+    return raw { raw_read(p) }               // raw pointer deref confined to `raw { ... }`
 }
 ```
 
 ---
 
-# Part II — Optional Safety, Parallelism & Data-Oriented Extensions
+# Part II — Safety, Parallelism & Data-Oriented Model
 
-## 8. Static Contracts
+## 8. Static Contracts & `ghost` Code
 
 ```zc
 fn ring_advance(head: i64, cap: i64) -> i64
@@ -361,6 +438,7 @@ fn sum_to(n: i64) -> i64
   - **`VIOLATED` (`E5201`–`E5204`):** compile error with exact integer counterexample.
   - **`RUNTIME_CHECKED` (`W5205`, or `E5205` with `--strict`):** degrades to checked runtime assertion.
 - `requires`, `ensures`, `invariant`, `decreases`, `result` are contextual (not reserved keywords).
+- **`ghost` statements (0 B runtime cost):** `ghost x := ...` and `ghost { ... }` are type-checked normally but completely erased from emitted C11 code.
 
 ---
 
@@ -381,7 +459,7 @@ fn handshake(c: ConnInit) -> ConnAuthed {
 packed struct PacketHdr { magic: u32, version: u16, flags: u16 }
 ```
 
-- `#[deterministic]` rejects (`E5301`) `raw {}` and OS clock/network/FS/RNG calls for deterministic simulation testing (`std/sim`).
+- `#[deterministic]` rejects (`E5301`) `raw { ... }` and OS clock/network/FS/RNG calls for deterministic simulation testing (`std/sim`).
 
 ---
 
@@ -403,23 +481,30 @@ s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // deterministic associati
 
 ---
 
-## 11. Relational Tables, Incremental Views & Phases (ZC 2.0)
+## 11. Relational Tables, Incremental Views & Phases
 
-> All ZC 2.0 keywords (`table`, `state`, `cap`, `incremental`, `view`, `from`, `where`, `group_by`, `join`, `on`, `fixpoint`, `reach`, `via`, `phase`, `reads`, `writes`, `transitions`) are contextual.
+ZC replaces heap-allocated OOP object graphs with four flat, contextual primitives:
+
+| Primitive | Role |
+| :--- | :--- |
+| `table` | Fixed-capacity SoA storage with zero-`malloc` `.snapshot()`, `.restore(s)`, `.diff(s)`, `.apply_patch(p)`, `.fork()`. |
+| `state` | Disjoint partition inside a `table` (zero-branch iteration, O(1) `move_state`, per-column `invariant`). |
+| `incremental view` | O(\|Δ\|) DBSP-maintained query (`from`, `where`, `group_by`, `join`, `fixpoint reach ... via`). |
+| `phase` | Unit of parallel work with explicit `reads(...)` / `writes(...)` / `transitions(...)` effects (`E5401`–`E5404`). |
 
 ```zc
-// State-partitioned SoA table (zero-branch iteration over `Entities.Alive`, O(1) `move_state`):
+// 1. State-partitioned SoA table:
 pub table Entities [cap 1024] {
     state Alive { pos_x: f32 @spatial(morton), pos_y: f32, vel_x: f32, vel_y: f32, team: i64, hp: i32 invariant(hp > 0) }
     state Dead  { pos_x: f32, pos_y: f32, timer: f32 }
 }
 
-// Incremental views (O(|Delta|) DBSP maintenance; `.sync()`, `.get(k)`, `.count()`, `--dump-dbsp`):
+// 2. Incremental views (`.sync()`, `.get(k)`, `.count()`, inspect with `--dump-dbsp`):
 pub incremental view TeamScore := from Entities.Alive where hp > 0 group_by team sum(hp)
 pub incremental view Hits      := join a in Units.Alive, b in Towers.Alive on a.cell == b.cell where a.hp > 0
 pub incremental view Powered   := fixpoint reach from Sources via Cables
 
-// Effect-declared parallel phases (undeclared read = E5401, write = E5402; auto-waves via `run_phases`):
+// 3. Effect-declared parallel phase (auto-scheduled into conflict-free waves; inspect with `--dump-phases`):
 pub phase Physics
     reads(Entities.Alive.vel_x, Entities.Alive.vel_y)
     writes(Entities.Alive.pos_x, Entities.Alive.pos_y)
@@ -433,19 +518,51 @@ pub phase Physics
 }
 ```
 
-- Every `table` also supports zero-`malloc` `.snapshot()`, `.restore(snap)`, `.diff(snap)`, `.apply_patch(patch)`, and `.fork()`.
-
 ---
 
 ## 12. Toolchain CLI
 
 | Command | Purpose |
-|---|---|
-| `zc init` / `build` / `run` / `test` | Project scaffold, SHA-256 incremental C11 build, run, tests |
-| `zc fmt file.zc` (`--check`, `--stdout`) | Canonical formatter |
-| `zc verify file.zc` (`--strict`, `--emit-proof-cert`) | Sub-50ms static contract verification |
-| `zc explain <CODE>` / `zc explain --list` | Built-in error & warning reference (`E2012`, `W2002`, ...) |
+| :--- | :--- |
+| `zc doctor [--json]` | Inspect C11 backends, OS capabilities, stdlib, and runtime shim |
+| `zc init` / `build` / `run` / `test` / `clean` | Project scaffold, SHA-256 incremental C11 build, run, tests, cleanup |
+| `zc fmt file.zc` (`--check`, `--stdout`) | Canonical comment-preserving formatter |
+| `zc verify file.zc` (`--strict`, `--emit-proof-cert`) | Static contract & Farkas/SOS verification |
+| `zc audit file.zc` (`--ram-budget <bytes>`, `--emit-cert`) | Combined safety + static RAM budget audit |
+| `zc mem-plan <spec.json\|file.zc>` (`--ram-budget`) | Phase memory overlay planner (`E5601`–`E5604`) |
+| `zc pack <input.json> --emit-c <out.h>` | Compress static tables into compact C11 headers |
+| `zc explain <CODE>` / `zc explain --list` | Built-in error & warning reference |
+| `zc inspect-fn file.zc <fn> [--json]` | Exact C11 symbol/prototype (`env`-elided?), callers, callees, AARA & contracts |
+| `zc query file.zc <spec> [--json]` | Semantic queries: `symbols`, `callers:<fn>`, `callees:<fn>`, `layout:<Struct>`, `effects`, `debt`, `similar:<term>` |
+| `zc lean file.zc [--level=lite\|full\|ultra] [--json]` | Ponytail-style anti-bloat audit (also available as `zc --check-only --lean[=lite\|full\|ultra] file.zc`) |
+| `zc arxiv file.zc [--json]` | Deterministic zero-float Super-Analysis facts & constrained-grammar schema export |
 | `zc fix file.zc` (`--dry-run`) | Apply verified quick fixes |
-| `zc bridge api.zc --emit-rust ... --emit-header ...` | Verified C / Rust / ZC / Java / C# / Go / Python ABI bridge |
+| `zc holes file.zc` / `zc synth file.zc [--apply]` | Inspect and synthesize typed program holes |
+| `zc bridge <input> [--mode ...] [--auto-plan]` | Verified C / Rust / ZC / Java / C# / Go / Python ABI bridge ([bridge.md](bridge.md)) |
 | `zc lift legacy.c -o out.zc --verify` | Deterministic zero-LLM C11-to-ZC lifter |
-| `zc lsp` / `--diag=human\|ai\|json\|sarif` | LSP server & structured diagnostic outputs |
+| `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
+| `zc lsp` / `--diag=human\|ai\|json\|sarif` | Language Server Protocol & structured diagnostics |
+
+Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
+
+---
+
+## Appendix A — Diagnostic Code Families
+
+Run `zc explain <CODE>` (or `zc explain --list`) for full details and quick fixes.
+
+| Range | Family | Key Examples |
+| :--- | :--- | :--- |
+| `E0001`–`E0003` | CLI / IO / Manifest | Invalid flag, missing file, invalid `zc.toml` |
+| `E1001`–`E1009` | Lexer & Syntax | `E1003` leading-zero octal, `E1005` bitwise+cmp parens, `E1009` import cycle |
+| `E2001`–`E2091` | Types, Exclusivity & Control | `E2003` non-exhaustive `switch`, `E2009` private symbol, `E2011` contract bound, `E2012` aliased `&T`, `E2015` uninitialized read, `E2016` non-diverging `guard` |
+| `E3001`–`E3012` | QTT, Linearity & Regions | `E3001` double-use, `E3002` silent drop, `E3007` escaping slice, `E3008` illegal capture in `par` |
+| `E4001`–`E4002` | Storage & Strict Syntax | `E4002` deprecated legacy syntax under `--strict-syntax` |
+| `E5001`–`E5106` | AARA, Farkas & GPU | `E5001` stack bound, `E5101` `par for` data race, `E5102` reduction determinism, `E5105`/`E5106` GPU admissibility |
+| `E5201`–`E5205` | Static Contracts | `E5201`–`E5204` violated `requires`/`ensures`/`invariant`/`decreases`, `E5205` unproved under `--strict` |
+| `E5301` | Determinism | Non-deterministic effect inside `#[deterministic]` |
+| `E5401`–`E5404` | Relational Tables & Phases | `E5401`/`E5402` undeclared read/write, `E5403` state invariant, `E5404` bad transition/view |
+| `E5501`–`E5503` | FFI Bridge | `E5501` non-C-ABI type, `E5502` missing `restrict`, `E5503` unbounded raw pointer |
+| `E5601`–`E5604` | Ultra-Memory Engine | `E5601` `#[ram_budget]` exceeded, `E5602`–`E5604` `@virtual` / catalytic constraints |
+| `E6001`–`E6003` | C11 Backend | Unsupported codegen, missing C compiler, link failure |
+| `W2001`–`W5205` | Warnings | `W2001` unreachable arm, `W2002` unused local, `W2003` boolean blindness, `W4001` PackedCompact fallback, `W4002` legacy hint, `W5205` runtime-checked contract |

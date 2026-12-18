@@ -25,7 +25,9 @@ from zclang.ast import (
     ContinueStmt,
     CtorPat,
     Expr,
+    DeferStmt,
     ExprStmt,
+    GhostStmt,
     FieldExpr,
     FnDef,
     ForEachStmt,
@@ -1366,6 +1368,13 @@ class _QttRegionAnalyzer:
         if isinstance(stmt, BlockYieldStmt):
             if stmt.value is not None:
                 self._analyze_expr(stmt.value, cur_reg=cur_reg, consume=True, allow_hoist=False)
+            return
+
+        if isinstance(stmt, DeferStmt):
+            self._analyze_expr(stmt.body, cur_reg=cur_reg, consume=False)
+            return
+
+        if isinstance(stmt, GhostStmt):
             return
 
         if isinstance(stmt, ExprStmt):

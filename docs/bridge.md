@@ -1,6 +1,8 @@
-# `zc bridge` — Bidirectional Polyglot Verified ABI Bus (`C <-> Rust <-> ZC`)
+# `zc bridge` — Bidirectional Polyglot Verified ABI Bus (`C <-> Rust <-> ZC` + Polyglot)
 
 `zc bridge` statically verifies FFI boundaries across **ZC (`.zc`)**, **ISO C11 (`.h`)**, and **Rust (`.rs`)**, emits zero-manual-`unsafe` safe wrappers and strict ISO C11 headers with compile-time `_Static_assert` layout proofs, and generates hardened cross-process shared-memory channels backed by `csrc/zc_bridge_shm.h`.
+
+> **Versioning note:** *Bridge v2* refers to the hardened `shm-untrusted` protocol (Dual-RNS PolyMAC + anti-TOCTOU proofs). *Bridge v3* adds `--auto-plan` and polyglot emitters (`--emit-java`, `--emit-csharp`, `--emit-go`, `--emit-python`).
 
 ---
 
@@ -153,3 +155,15 @@ zc bridge packet.zc --print-lto-cmd
 ```
 
 Prints the exact Clang (`-flto=thin`) + Rustc (`-C linker-plugin-lto -C embed-bitcode=yes`) + LLD link pipeline so hot functions inline across C, Rust, and ZC with zero FFI call overhead.
+
+### F. Bridge v3: Auto-Planner & Polyglot Emitters (`--auto-plan`)
+
+```bash
+zc bridge api.zc --auto-plan \
+  --emit-java ApiZcBridge.java \
+  --emit-csharp Api.cs \
+  --emit-go api.go \
+  --emit-python api_py.rs
+```
+
+Generates contract-carrying bindings for **Java FFM**, **.NET / C#**, **Go**, and **Python (Arrow PyCapsule)**.

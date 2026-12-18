@@ -765,6 +765,121 @@ static inline int zc_fwht_eval_cut_sparsity(const int64_t *f,
 }
 
 /*
+ * Exact integer SADL-style spectral collapse probe (0 floats, 0 division, 0 malloc):
+ * Given raw pre-normalization vector `h_hat = FWHT(h)` of length `2^n`:
+ *   - `dc_energy`    = h_hat[0]^2  (constant mean-shift hidden by BatchNorm/centering)
+ *   - `var_energy`   = sum_{s=1..2^n-1} h_hat[s]^2  (true sample-variation energy)
+ *   - `total_energy` = dc_energy + var_energy       (exact Parseval energy)
+ *   - `is_collapsed` = (inv_ratio * var_energy < total_energy), e.g. inv_ratio=20 => < 5%
+ *   - `active_modes` = count of AC modes s>=1 with (2^n * h_hat[s]^2 >= var_energy)
+ *                      (exact integer spectral-diversity lower bound)
+ */
+typedef struct ZcSadlSpectralCert {
+    ZcWdU128 total_energy;
+    ZcWdU128 dc_energy;
+    ZcWdU128 var_energy;
+    ZcWdU128 max_ac_energy;
+    uint32_t active_modes;
+    uint32_t total_ac_modes;
+    bool is_collapsed;
+} ZcSadlSpectralCert;
+
+static inline int zc_wd_u128_mul_u32_checked(ZcWdU128 a, uint32_t k, ZcWdU128 *out) {
+    ZcWdU128 acc = zc_wd_u128_from_u64(0ULL);
+    ZcWdU128 cur = a;
+    uint32_t m = k;
+    while (m != 0u) {
+        if ((m & 1u) != 0u) {
+            bool ov = false;
+            acc = zc_wd_u128_add(acc, cur, &ov);
+            if (ov) {
+                return ZC_WD_ERR_OVERFLOW;
+            }
+        }
+        m >>= 1u;
+        if (m != 0u) {
+            bool ov = false;
+            cur = zc_wd_u128_shl(cur, 1u, &ov);
+            if (ov) {
+                return ZC_WD_ERR_OVERFLOW;
+            }
+        }
+    }
+    *out = acc;
+    return ZC_WD_OK;
+}
+
+static inline int zc_fwht_eval_sadl_collapse(const int64_t *h_hat,
+                                             uint32_t n,
+                                             uint32_t inv_ratio,
+                                             ZcSadlSpectralCert *out) {
+    if (h_hat == NULL || out == NULL || n > ZC_FWHT_MAX_N || inv_ratio == 0u) {
+        return ZC_WD_ERR_INVALID_ARG;
+    }
+    const size_t len = (size_t)1u << n;
+
+    uint64_t dc_mag = zc_wd_abs_i64_to_u64(h_hat[0]);
+    ZcWdU128 dc_sq = zc_wd_u64_mul_u128(dc_mag, dc_mag);
+    ZcWdU128 var_e = zc_wd_u128_from_u64(0ULL);
+    ZcWdU128 max_ac = zc_wd_u128_from_u64(0ULL);
+
+    for (size_t s = 1u; s < len; ++s) {
+        uint64_t amag = zc_wd_abs_i64_to_u64(h_hat[s]);
+        ZcWdU128 hsq = zc_wd_u64_mul_u128(amag, amag);
+        bool ov = false;
+        var_e = zc_wd_u128_add(var_e, hsq, &ov);
+        if (ov) {
+            return ZC_WD_ERR_OVERFLOW;
+        }
+        if (zc_wd_u128_cmp(hsq, max_ac) > 0) {
+            max_ac = hsq;
+        }
+    }
+
+    bool ov_tot = false;
+    ZcWdU128 total_e = zc_wd_u128_add(dc_sq, var_e, &ov_tot);
+    if (ov_tot) {
+        return ZC_WD_ERR_OVERFLOW;
+    }
+
+    uint32_t active = 0u;
+    if (!(var_e.hi == 0ULL && var_e.lo == 0ULL)) {
+        for (size_t s = 1u; s < len; ++s) {
+            uint64_t amag = zc_wd_abs_i64_to_u64(h_hat[s]);
+            ZcWdU128 hsq = zc_wd_u64_mul_u128(amag, amag);
+            bool ov_sh = false;
+            ZcWdU128 scaled = zc_wd_u128_shl(hsq, n, &ov_sh);
+            if (ov_sh || zc_wd_u128_cmp(scaled, var_e) >= 0) {
+                ++active;
+            }
+        }
+    }
+
+    bool collapsed = false;
+    if (total_e.hi == 0ULL && total_e.lo == 0ULL) {
+        collapsed = true;
+    } else {
+        ZcWdU128 lhs;
+        int rc = zc_wd_u128_mul_u32_checked(var_e, inv_ratio, &lhs);
+        if (rc == ZC_WD_OK) {
+            collapsed = (zc_wd_u128_cmp(lhs, total_e) < 0);
+        } else {
+            /* If inv_ratio * var_e overflows 128b while total_e fits, var_e is far above threshold. */
+            collapsed = false;
+        }
+    }
+
+    out->total_energy = total_e;
+    out->dc_energy = dc_sq;
+    out->var_energy = var_e;
+    out->max_ac_energy = max_ac;
+    out->active_modes = active;
+    out->total_ac_modes = (len > 0u) ? (uint32_t)(len - 1u) : 0u;
+    out->is_collapsed = collapsed;
+    return ZC_WD_OK;
+}
+
+/*
  * Exact integer Clifford anticommutator tradeoff verifier (Bridge 02):
  * Given symmetric dim x dim integer matrices A, B and scale s > 0:
  *   1. Checks A = A^T, B = B^T

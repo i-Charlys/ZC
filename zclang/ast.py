@@ -728,6 +728,23 @@ class ExprStmt(Stmt):
     span: SourceSpan
 
 
+@dataclass(frozen=True)
+class DeferStmt(Stmt):
+    """`defer { ... }` / `defer stmt` or `errdefer { ... }` / `errdefer stmt`."""
+
+    body: Block
+    is_errdefer: bool
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class GhostStmt(Stmt):
+    """Proof-only `ghost { ... }` or `ghost stmt` (erased in C11 codegen)."""
+
+    body: Block
+    span: SourceSpan
+
+
 # ---------------------------------------------------------------------------
 # Patterns & Match Arms
 # ---------------------------------------------------------------------------
@@ -820,6 +837,7 @@ class IfExpr(Expr):
     branch_hint: Optional[str] = None  # None | "cold" | "hot"
     cond_inits: Tuple[CondInit, ...] = ()
     is_bare_decl_cond: bool = False
+    must_diverge: bool = False
 
 
 @dataclass(frozen=True)
@@ -1265,6 +1283,8 @@ __all__ = [
     "ParForStmt",
     "ReturnStmt",
     "ExprStmt",
+    "DeferStmt",
+    "GhostStmt",
     "WildcardPat",
     "LitPat",
     "RangePat",
