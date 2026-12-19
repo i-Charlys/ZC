@@ -347,27 +347,6 @@ def compute_row_major_strides(dims: Sequence[int]) -> List[int]:
 # Patch 4: Allocator Vtable Recognition
 # ---------------------------------------------------------------------------
 
-_ALLOC_FIELD_NAMES = {
-    "malloc",
-    "allocate",
-    "alloc",
-    "malloc_fn",
-    "onmalloc",
-    "calloc",
-    "calloc_fn",
-    "oncalloc",
-    "realloc",
-    "reallocate",
-    "realloc_fn",
-    "onrealloc",
-    "free",
-    "deallocate",
-    "dealloc",
-    "free_fn",
-    "onfree",
-}
-
-
 def classify_allocator_field(field_name: str) -> Optional[str]:
     """Map a struct allocator callback field name to canonical kind: malloc|calloc|realloc|free."""
     low = field_name.lower()
@@ -382,6 +361,16 @@ def classify_allocator_field(field_name: str) -> Optional[str]:
     return None
 
 
+def _is_allocator_slot_signature(kind: str, ftype: CType) -> bool:
+    """Require the canonical C11 allocator callback shape for `kind`, not only its field name."""
+    ret = ftype.ret
+    if ret is None:
+        return False
+    if kind == "free":
+        return ret.is_void and any(p.ptr_depth > 0 for p in ftype.params)
+    return ret.ptr_depth > 0 and any(p.is_integer for p in ftype.params)
+
+
 def classify_allocator_vtables(unit: CLiftUnit) -> Set[str]:
     """Detect allocator vtable structs (`cJSON_Hooks`, `yyjson_alc`, `drwav_allocation_callbacks`, ...)."""
     found: Set[str] = set()
@@ -391,7 +380,13 @@ def classify_allocator_vtables(unit: CLiftUnit) -> Set[str]:
         fn_fields = [f for f in st.fields if f.type.is_fn_ptr]
         if not fn_fields:
             continue
-        if all(f.name.lower() in _ALLOC_FIELD_NAMES for f in fn_fields):
+        is_vtable = True
+        for f in fn_fields:
+            kind = classify_allocator_field(f.name)
+            if kind is None or not _is_allocator_slot_signature(kind, f.type):
+                is_vtable = False
+                break
+        if is_vtable:
             found.add(st.name)
     return found
 

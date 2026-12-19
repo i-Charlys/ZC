@@ -5570,6 +5570,19 @@ class _FnEmitter:
             return self._struct_field_zc_type(st, field_name, pool)
         return "i64"
 
+    def _allocator_vtable_slot(self, recv: CExpr, field_name: str) -> Optional[str]:
+        """Canonical allocator kind of `recv->field`, only for a proven allocator vtable receiver."""
+        st_name = self._infer_expr_c_struct_name(recv)
+        if st_name is None or st_name not in self.L.alloc_vtables:
+            return None
+        st = self.L.structs_by_name.get(st_name)
+        if st is None:
+            return None
+        for f in st.fields:
+            if f.name == field_name and f.type.is_fn_ptr:
+                return classify_allocator_field(field_name)
+        return None
+
     # ------------------------------------------------------------------
     # Function Calls (Pools, Globals, Slices, Refs, Defunctionalized Callbacks, Fuel)
     # ------------------------------------------------------------------
@@ -5579,7 +5592,7 @@ class _FnEmitter:
         if not isinstance(expr.callee, CIdent):
             if isinstance(expr.callee, CMember):
                 # Patch 4: Allocator vtable devirtualization (`cJSON_Hooks`, `yyjson_alc`, `drwav_allocation_callbacks`)
-                akind = classify_allocator_field(expr.callee.field)
+                akind = self._allocator_vtable_slot(expr.callee.base, expr.callee.field)
                 if akind is not None:
                     L.needs_arena = True
                     L.callbacks_defunctionalized += 1
