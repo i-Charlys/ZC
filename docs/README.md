@@ -8,6 +8,8 @@ Start with [syntax.md](syntax.md) if you are new to ZC. The rest of the docs cov
 | :--- | :--- | :--- |
 | **[syntax.md](syntax.md)** | Everyone | Complete language reference: core types, zero-`malloc` memory model, `|>` / `guard` / `with` / `defer` / `errdefer` / `ghost`, contracts, `par for`, relational `table` / `view` / `phase`, and the `zc` CLI. |
 | **[bridge.md](bridge.md)** | FFI / Polyglot users | `zc bridge` verified C ↔ Rust ↔ ZC ABI bus, hardened `shm-untrusted` channels (Dual-RNS PolyMAC, anti-TOCTOU), `--auto-plan`, and Java / C# / Go / Python bindings. |
+| **[THREAT_MODEL.md](THREAT_MODEL.md)** | Auditors / Security | Honest summary of what ZC guarantees, what stays in the TCB, and `raw{}`/`extern` axiom boundaries (`zc query axioms`). |
+| **[../skills/zc/SKILL.md](../skills/zc/SKILL.md)** | AI Coding Agents | Portable Agent Skills file for writing canonical, verified, zero-heap ZC code. |
 | **[../README.md](../README.md)** | New visitors | 30-second quickstart, verification matrix (honest trust boundaries), repository layout, and CI commands. |
 
 ## Specialized Engines & R&D

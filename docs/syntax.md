@@ -533,7 +533,7 @@ pub phase Physics
 | `zc pack <input.json> --emit-c <out.h>` | Compress static tables into compact C11 headers |
 | `zc explain <CODE>` / `zc explain --list` | Built-in error & warning reference |
 | `zc inspect-fn file.zc <fn> [--json]` | Exact C11 symbol/prototype (`env`-elided?), callers, callees, AARA & contracts |
-| `zc query file.zc <spec> [--json]` | Semantic queries: `symbols`, `callers:<fn>`, `callees:<fn>`, `layout:<Struct>`, `effects`, `debt`, `similar:<term>` |
+| `zc query file.zc <spec> [--json]` | Semantic queries: `symbols`, `callers:<fn>`, `callees:<fn>`, `layout:<Struct>`, `effects`, `axioms`/`trust`, `debt`, `similar:<term>` |
 | `zc lean file.zc [--level=lite\|full\|ultra] [--json]` | Ponytail-style anti-bloat audit (also available as `zc --check-only --lean[=lite\|full\|ultra] file.zc`) |
 | `zc arxiv file.zc [--json]` | Deterministic zero-float Super-Analysis facts & constrained-grammar schema export |
 | `zc fix file.zc` (`--dry-run`) | Apply verified quick fixes |

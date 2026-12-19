@@ -690,6 +690,8 @@ def cmd_query(argv: Sequence[str], *, prog: str = "zc") -> int:
                 "file": str(Path(ns.file)),
                 "results": _scan_shortcuts(Path(ns.file)),
             }
+        elif ns.spec in ("axioms", "trust"):
+            data = _collect_trust_axioms(Path(ns.file))
         else:
             data = _query_data(Path(ns.file), ns.spec)
     except ZcError as exc:
@@ -726,6 +728,16 @@ def cmd_query(argv: Sequence[str], *, prog: str = "zc") -> int:
         for r in data["results"]:
             trig = r["trigger"] if not r["missing_trigger"] else "[MISSING TRIGGER]"
             print(f"  L{r['line']:<4} limit={r['limit']}  trigger={trig}")
+    elif q in ("axioms", "trust"):
+        for r in data["raw_blocks"]:
+            print(f"  L{r['line']:<4} [raw{{}}]   fn {r['fn']} (trusted unsafe boundary)")
+        for r in data["extern_fns"]:
+            print(f"  L{r['line']:<4} [extern]   fn {r['fn']} (ABI contract taken as axiom)")
+        for r in data["missing_triggers"]:
+            print(f"  L{r['line']:<4} [shortcut] limit={r['limit']} (missing upgrade trigger)")
+        n_ax = data["total_boundaries"]
+        verdict = "CLEAN (0 raw{}, 0 extern, 0 untriggered shortcuts)" if n_ax == 0 else f"{n_ax} trusted boundary(ies)"
+        print(f"trust: {verdict} | contracted={data['contracted_fns']}/{data['total_fns']} fns")
     elif q.startswith("similar:"):
         if not data["results"]:
             print("  (no matching local or stdlib functions)")
@@ -822,4 +834,49 @@ def cmd_arxiv(argv: Sequence[str], *, prog: str = "zc") -> int:
             print(f"  [{f['kind']}] {f['fn']} ({f['subject']}) — {f['detail']}")
         print(f"  forbidden: {', '.join(grammar['forbidden_members'])}")
     return 0
+
+
+def _collect_trust_axioms(path: Path) -> Dict[str, Any]:
+    """List every trusted assumption in a `.zc` file (inspired by Rattle's `.verdict.axioms`)."""
+    repo_root = Path(__file__).resolve().parent.parent
+    source = path.read_text(encoding="utf-8")
+    target_info = resolve_target_info()
+    parsed = parse_source(source, filename=str(path))
+    parsed, _ = expand_imports_cimports_and_comptime(
+        parsed,
+        filename=str(path),
+        include_dirs=(),
+        stdlib_dir=str(repo_root / "stdlib"),
+        csrc_dir=str(repo_root / "csrc"),
+        target=target_info,
+    )
+    raw_blocks: List[Dict[str, Any]] = []
+    extern_fns: List[Dict[str, Any]] = []
+    total_fns = 0
+    contracted_fns = 0
+    for item in parsed.items:
+        if isinstance(item, FnDef):
+            total_fns += 1
+            if item.requires or item.ensures:
+                contracted_fns += 1
+            if item.extern_abi:
+                extern_fns.append({"fn": item.name, "line": item.span.start_line, "abi": item.extern_abi})
+            elif _has_raw_block(item.body):
+                raw_blocks.append({"fn": item.name, "line": item.span.start_line})
+        elif type(item).__name__ == "ExternFnDecl":
+            extern_fns.append({"fn": getattr(item, "name", "?"), "line": item.span.start_line, "abi": getattr(item, "abi", "C")})
+
+    shortcuts = _scan_shortcuts(path)
+    missing_triggers = [s for s in shortcuts if s["missing_trigger"]]
+    return {
+        "query": "axioms",
+        "file": str(path),
+        "raw_blocks": raw_blocks,
+        "extern_fns": extern_fns,
+        "missing_triggers": missing_triggers,
+        "total_boundaries": len(raw_blocks) + len(extern_fns) + len(missing_triggers),
+        "total_fns": total_fns,
+        "contracted_fns": contracted_fns,
+    }
+
 

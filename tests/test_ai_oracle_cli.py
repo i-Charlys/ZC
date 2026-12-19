@@ -234,6 +234,40 @@ fn main() -> i32 {
         assert "warning[W3001]" in r_chk.stdout
 
 
+def test_query_axioms_and_trust() -> None:
+    clean_src = """\
+fn pure_add(x: i32) -> i32
+    requires(x >= 0)
+{
+    return x + 1
+}
+fn main() -> i32 { return pure_add(1) }
+"""
+    unsafe_src = """\
+// shortcut: no trigger
+fn sneaky(x: i32) -> i32 {
+    raw { let _y = x }
+    return x
+}
+fn main() -> i32 { return sneaky(1) }
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_ax_") as td:
+        p_clean = Path(td) / "clean.zc"
+        p_clean.write_text(clean_src, encoding="utf-8")
+        r_clean = _run_zc("query", str(p_clean), "axioms", "--json")
+        assert r_clean.returncode == 0, r_clean.stderr
+        d_clean = json.loads(r_clean.stdout)
+        assert d_clean["total_boundaries"] == 0, d_clean
+        assert d_clean["contracted_fns"] == 1, d_clean
+
+        p_unsafe = Path(td) / "unsafe.zc"
+        p_unsafe.write_text(unsafe_src, encoding="utf-8")
+        r_u = _run_zc("query", str(p_unsafe), "trust")
+        assert r_u.returncode == 0, r_u.stderr
+        assert "[raw{}]" in r_u.stdout and "[shortcut]" in r_u.stdout
+        assert "2 trusted boundary(ies)" in r_u.stdout
+
+
 def main() -> int:
     tests = [
         test_zero_floats_in_oracle,
@@ -242,6 +276,7 @@ def main() -> int:
         test_is_ok_is_some_hints,
         test_query_debt_and_similar,
         test_lean_levels_and_check_flag,
+        test_query_axioms_and_trust,
     ]
     print(f"Running {len(tests)} AI/human oracle CLI tests...")
     for t in tests:
