@@ -26,7 +26,7 @@ Implements the 6 general, AST/type/dataflow-driven zero-`raw{}` lifting passes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 import shutil
@@ -53,6 +53,7 @@ from zclang.c_lift_ast import (
     CExprStmt,
     CField,
     CFloatLit,
+    CFnMacro,
     CFor,
     CFuncDecl,
     CGlobalVar,
@@ -2862,6 +2863,25 @@ class CLifter:
 # ---------------------------------------------------------------------------
 
 
+def _subst_macro_idents(node: object, mapping: Dict[str, CExpr]) -> object:
+    """Replace macro-body identifiers by the caller's argument expressions."""
+    if isinstance(node, CIdent):
+        return mapping.get(node.name, node)
+    if isinstance(node, CType):
+        return node
+    if isinstance(node, tuple):
+        return tuple(_subst_macro_idents(item, mapping) for item in node)
+    if hasattr(node, "__dataclass_fields__"):
+        changes: Dict[str, object] = {}
+        for fname in node.__dataclass_fields__:
+            value = getattr(node, fname)
+            replaced = _subst_macro_idents(value, mapping)
+            if replaced is not value:
+                changes[fname] = replaced
+        return replace(node, **changes) if changes else node  # type: ignore[arg-type]
+    return node
+
+
 class _FnEmitter:
     """Emits one C function (or higher-order specialization) to canonical ZC."""
 
@@ -5587,6 +5607,14 @@ class _FnEmitter:
     # Function Calls (Pools, Globals, Slices, Refs, Defunctionalized Callbacks, Fuel)
     # ------------------------------------------------------------------
 
+    def _fn_macro(self, name: str) -> Optional[CFnMacro]:
+        """Lookup for a harvested `#define NAME(args) BODY` forwarding macro."""
+        cache: Optional[Dict[str, CFnMacro]] = getattr(self, "_fn_macro_cache", None)
+        if cache is None:
+            cache = {m.name: m for m in self.L.unit.fn_macros}
+            self._fn_macro_cache = cache
+        return cache.get(name)
+
     def _emit_call(self, expr: CCall) -> Tuple[str, str]:
         L = self.L
         if not isinstance(expr.callee, CIdent):
@@ -5688,7 +5716,7 @@ class _FnEmitter:
             return f"(({av}) != ({av}))", "bool"
         if cname == "__builtin_constant_p" and len(expr.args) == 1:
             return "false", "bool"
-        if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert"):
+        if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert", "assert"):
             return "0", "i32"
         if cname in ("__builtin_expect",):
             return self._emit_expr(expr.args[0]) if expr.args else ("0", "i32")
@@ -5897,6 +5925,16 @@ class _FnEmitter:
             L.needs_file_cursor = True
             fp, _ = self._emit_expr(expr.args[0])
             return f"_zc_file_fclose(&{fp})", "i32"
+
+        # 2c. Forwarding macro: function-like (`STBTT_sqrt(x)` -> `sqrt(x)`) or plain alias
+        macro = self._fn_macro(cname)
+        if macro is not None:
+            if not macro.params and isinstance(macro.body, CIdent):
+                return self._emit_call(CCall(callee=macro.body, args=expr.args, span=expr.span))
+            if len(macro.params) == len(expr.args):
+                mapping = dict(zip(macro.params, expr.args))
+                expanded = _subst_macro_idents(macro.body, mapping)
+                return self._emit_expr(expanded)  # type: ignore[arg-type]
 
         # 3. Call to a known TU function
         if cname not in L.funcs_by_name:

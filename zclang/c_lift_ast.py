@@ -812,6 +812,16 @@ class CMacroConst:
 
 
 @dataclass(frozen=True)
+class CFnMacro:
+    """Harvested `#define NAME(args) BODY` forwarding macro whose body resolves to a lifted callee."""
+
+    name: str
+    params: Tuple[str, ...]
+    body: CExpr
+    span: CSpan = field(default_factory=CSpan)
+
+
+@dataclass(frozen=True)
 class CGlobalVar:
     """Top-level global or file-static variable declaration."""
 
@@ -855,6 +865,7 @@ class CLiftUnit:
     filename: str = "<input>"
     includes: Tuple[str, ...] = ()
     macro_consts: Tuple[CMacroConst, ...] = ()
+    fn_macros: Tuple[CFnMacro, ...] = ()
     typedefs: Tuple[CTypedefDecl, ...] = ()
     enums: Tuple[CEnumDecl, ...] = ()
     structs: Tuple[CStructDecl, ...] = ()

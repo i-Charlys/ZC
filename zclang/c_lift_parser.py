@@ -49,6 +49,7 @@ from zclang.c_lift_ast import (
     CExprStmt,
     CField,
     CFloatLit,
+    CFnMacro,
     CFor,
     CFuncDecl,
     CGlobalVar,
@@ -1045,6 +1046,103 @@ def harvest_macro_constants(
     return tuple(includes), tuple(macro_consts)
 
 
+def _define_type_aliases(source: str) -> Dict[str, CType]:
+    """Harvest object-like `#define NAME <builtin type>` aliases (`#define stbtt_vertex_type short`)."""
+    aliases: Dict[str, CType] = {}
+    pattern = re.compile(
+        r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+"
+        r"((?:(?:unsigned|signed|short|long|int|char|float|double|void)\b[ \t]*)+)"
+        r"(?://.*|/\*.*?\*/)?[ \t]*$",
+        flags=re.M,
+    )
+    for match in pattern.finditer(source):
+        aliases[match.group(1)] = _CParser._resolve_builtin_specifiers(match.group(2).split())
+    return aliases
+
+
+def _macro_body_idents(node: object) -> Set[str]:
+    """Collect every identifier referenced by a parsed macro body."""
+    if isinstance(node, CIdent):
+        return {node.name}
+    if isinstance(node, CType):
+        return set()
+    if isinstance(node, tuple):
+        names: Set[str] = set()
+        for item in node:
+            names |= _macro_body_idents(item)
+        return names
+    if hasattr(node, "__dataclass_fields__"):
+        names = set()
+        for fname in node.__dataclass_fields__:
+            names |= _macro_body_idents(getattr(node, fname))
+        return names
+    return set()
+
+
+_FN_MACRO_TARGETS = frozenset(
+    {
+        "malloc", "calloc", "realloc", "free",
+        "memcpy", "memmove", "memset", "memcmp",
+        "strlen", "strcmp", "strncmp", "strcpy", "strncpy",
+        "strtol", "strtoul", "strtod",
+        "floor", "ceil", "trunc", "fmod", "sqrt", "pow", "exp", "log",
+        "sin", "cos", "tan", "atan", "asin", "acos", "abs", "labs", "fabs",
+        "assert", "__assert_fail",
+    }
+)
+
+_FN_MACRO_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(([^()]*)\)[ \t]*([^\n]+)$", flags=re.M
+)
+
+_OBJECT_ALIAS_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*(?://.*)?$", flags=re.M
+)
+
+
+def harvest_fn_macros(
+    source: str,
+    *,
+    typedefs: Dict[str, CType],
+    const_env: Dict[str, int],
+) -> Tuple[CFnMacro, ...]:
+    """Harvest `#define NAME(args) BODY` macros that only forward to a lifted callee.
+
+    `STBTT_sqrt(x)` -> `sqrt(x)`, `STBTT_malloc(x,u)` -> `((void)(u),malloc(x))`, and plain
+    aliases like `#define STBTT_memset memset`: without a preprocessor these hide every call
+    behind a macro name, so the body is parsed once and substituted at the call site. Bodies
+    referencing more than one identifier outside their parameters are left alone.
+    """
+    found: List[CFnMacro] = []
+    for match in _FN_MACRO_RE.finditer(source):
+        params = tuple(p.strip() for p in match.group(2).split(",") if p.strip())
+        body_src = re.sub(r"/\*.*?\*/", "", match.group(3))
+        body_src = re.sub(r"//.*$", "", body_src).strip()
+        if not params or not body_src or body_src.endswith("\\"):
+            continue
+        try:
+            parser = _CParser(
+                _tokenize_c(f"({body_src})"), typedefs=typedefs, const_env=const_env
+            )
+            parser.expect("OP", "(")
+            body = parser._parse_expr()
+            parser.expect("OP", ")")
+        except (CLiftParseError, RecursionError):
+            continue
+        extra = _macro_body_idents(body) - set(params)
+        if len(extra) > 1:
+            continue
+        found.append(CFnMacro(name=match.group(1), params=params, body=body))
+
+    for match in _OBJECT_ALIAS_RE.finditer(source):
+        target = match.group(2)
+        if target not in _FN_MACRO_TARGETS:
+            continue
+        found.append(CFnMacro(name=match.group(1), params=(), body=CIdent(target)))
+
+    return tuple(found)
+
+
 def _strip_preprocessor_standalone(source: str) -> str:
     """Clean C source for standalone parsing (`preprocess=False`), preserving line numbers.
 
@@ -1459,6 +1557,24 @@ def _apply_declarator_mods(
 
 _STORAGE_KWS = {"typedef", "extern", "static", "register", "auto", "_Thread_local"}
 _FUNC_SPEC_KWS = {"inline", "__inline", "__inline__", "__forceinline", "_Noreturn"}
+_DECL_DECORATOR_KWS = {
+    "__declspec",
+    "__declspec__",
+    "__attribute__",
+    "__attribute",
+    "__extension__",
+    "__cdecl",
+    "__cdecl__",
+    "__stdcall",
+    "__stdcall__",
+    "__fastcall",
+    "__fastcall__",
+    "__thiscall",
+    "__vectorcall",
+    "__unaligned",
+    "__asm__",
+    "__asm",
+}
 _QUAL_KWS = {
     "const",
     "__const",
@@ -1660,6 +1776,86 @@ class _CParser:
                 continue
             break
 
+    def _is_macro_prefix_ident(self, tok: _Tok) -> bool:
+        """Uppercase, non-typedef identifiers used as declaration decorators (`STBTT_DEF`, `DRWAV_API`)."""
+        if tok.kind != "IDENT" or len(tok.value) < 2 or self.is_typedef_name(tok.value):
+            return False
+        return all(c.isupper() or c.isdigit() or c == "_" for c in tok.value) and any(c.isalpha() for c in tok.value)
+
+    def _is_decl_prefix_macro(self, tok: _Tok, nxt: _Tok) -> bool:
+        """True when `tok` decorates a declaration instead of naming its type."""
+        if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
+            return False
+        if nxt.kind == "KW" and (
+            nxt.value in _TYPE_SPEC_KWS
+            or nxt.value in _QUAL_KWS
+            or nxt.value in _STORAGE_KWS
+            or nxt.value in _FUNC_SPEC_KWS
+            or nxt.value in _DECL_DECORATOR_KWS
+        ):
+            return True
+        return self._is_macro_prefix_ident(tok) and (
+            (nxt.kind == "OP" and nxt.value == "(")
+            or nxt.line > tok.line
+            or nxt.kind == "IDENT"
+        )
+
+    def _skip_declarator_convention_macros(self, *, before_ident: bool = False) -> None:
+        """Drop `CJSON_CDECL` / `__cdecl` decorators inside a declarator (`(*name)`, `* MACRO name`)."""
+        while True:
+            tok = self.cur
+            if tok.kind == "KW" and tok.value in _DECL_DECORATOR_KWS:
+                self.advance()
+                if self.cur.kind == "OP" and self.cur.value == "(":
+                    self._skip_balanced_parens()
+                continue
+            nxt = self.peek(1)
+            if self._is_macro_prefix_ident(tok) and (
+                (nxt.kind == "OP" and nxt.value in ("*", ")"))
+                or (before_ident and nxt.kind == "IDENT")
+            ):
+                self.advance()
+                continue
+            return
+
+    def _skip_decl_macro_prefixes(self) -> None:
+        """Drop build macros standing in for declaration specifiers, since sources reach us un-preprocessed.
+
+        Covers `STBTT_DEF int f(...)`, `CJSON_PUBLIC(const char *) f(void)`, a bare
+        `LZ4_FORCE_INLINE` on its own line and `stbi_inline static u8 f(...)`, without
+        touching an unknown `TYPE name;` pair.
+        """
+        while True:
+            tok = self.cur
+            nxt = self.peek(1)
+            if not self._is_decl_prefix_macro(tok, nxt):
+                return
+            self.advance()
+            if self.cur.kind == "OP" and self.cur.value == "(":
+                self._skip_balanced_parens()
+
+    def _match_extern_linkage_block(self) -> bool:
+        """Consume `extern "C" { ... }` and `extern "C" decl`, unwrapping the linkage specification."""
+        if not (self.cur.kind == "KW" and self.cur.value == "extern") or self.peek(1).kind != "STR":
+            return False
+        self.advance()
+        self.advance()
+        if not (self.cur.kind == "OP" and self.cur.value == "{"):
+            return True
+        self.advance()
+        while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
+            self._skip_gnu_junk()
+            if self.cur.kind == "EOF" or (self.cur.kind == "OP" and self.cur.value == "}"):
+                break
+            if self.match("OP", ";"):
+                continue
+            if self.cur.kind == "KW" and self.cur.value in ("_Static_assert", "static_assert"):
+                self._skip_static_assert()
+                continue
+            self._parse_external_decl()
+        self.match("OP", "}")
+        return True
+
     def _skip_balanced_parens(self) -> None:
         self.expect("OP", "(")
         depth = 1
@@ -1729,6 +1925,8 @@ class _CParser:
                 continue
             if self.cur.kind == "KW" and self.cur.value in ("_Static_assert", "static_assert"):
                 self._skip_static_assert()
+                continue
+            if self._match_extern_linkage_block():
                 continue
             self._parse_external_decl()
 
@@ -1956,6 +2154,7 @@ class _CParser:
         defined_agg = False
 
         while True:
+            self._skip_decl_macro_prefixes()
             self._skip_gnu_junk()
             tok = self.cur
             if tok.kind == "KW":
@@ -2059,7 +2258,8 @@ class _CParser:
             defined_aggregate=defined_agg,
         )
 
-    def _resolve_builtin_specifiers(self, words: List[str]) -> CType:
+    @staticmethod
+    def _resolve_builtin_specifiers(words: List[str]) -> CType:
         if not words:
             return CType.prim("i32", c_name="int")
         has_unsigned = "unsigned" in words
@@ -2293,6 +2493,7 @@ class _CParser:
         self._skip_gnu_junk()
         ptr_mods: List[_DeclMod] = []
         while self.match("OP", "*"):
+            self._skip_declarator_convention_macros(before_ident=True)
             p_const = False
             p_restrict = False
             p_volatile = False
@@ -2321,6 +2522,7 @@ class _CParser:
             # Distinguish grouped nested declarator `(*fn)` / `(*arr[4])` from abstract fn param list `(int, void *)`
             if self._is_grouped_declarator_paren(allow_abstract=allow_abstract):
                 self.advance()  # '('
+                self._skip_declarator_convention_macros()
                 inner_name, inner_mods = self._parse_declarator_mods(allow_abstract=allow_abstract)
                 self.expect("OP", ")")
         elif self.cur.kind == "IDENT":
@@ -2591,6 +2793,14 @@ class _CParser:
                 return CGoto(label=lbl.value, span=self._span(tok))
 
         expr = self._parse_expr()
+        # An un-preprocessed `MACRO(...)` expanding to statements is written without `;`
+        # (`STBI__IDCT_1D(...)`, `cJSON_ArrayForEach(x, a) { ... }`).
+        if not (self.cur.kind == "OP" and self.cur.value == ";"):
+            callee = expr.callee if isinstance(expr, CCall) else None
+            if isinstance(callee, CIdent) and (
+                callee.name.isupper() or (self.cur.kind == "OP" and self.cur.value == "{")
+            ):
+                return CExprStmt(expr=expr, span=self._span(tok))
         self.expect("OP", ";")
         return CExprStmt(expr=expr, span=self._span(tok))
 
@@ -3255,6 +3465,7 @@ def parse_c_source(
         cleaned = _strip_preprocessor_standalone(source)
 
     typedefs = default_c11_typedefs()
+    typedefs.update(_define_type_aliases(source))
     for sys_td in sys_typedef_names:
         if sys_td not in typedefs:
             typedefs[sys_td] = CType.struct(sys_td, c_name=sys_td)
@@ -3274,6 +3485,7 @@ def parse_c_source(
         filename=filename,
         includes=includes,
         macro_consts=macro_consts,
+        fn_macros=harvest_fn_macros(source, typedefs=typedefs, const_env=const_env),
         typedefs=tuple(parser.typedefs),
         enums=tuple(parser.enums),
         structs=tuple(parser.structs),
