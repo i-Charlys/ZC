@@ -8,7 +8,7 @@ Strictly adheres to ZC's zero-float policy:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Optional, Tuple, Union
 
 
@@ -809,6 +809,25 @@ class CMacroConst:
     is_unsigned: bool = False
     bit_width: int = 0
     span: CSpan = field(default_factory=CSpan)
+
+
+def subst_macro_idents(node: object, mapping: Dict[str, "CExpr"]) -> object:
+    """Replace macro-body parameter identifiers by the caller's argument expressions."""
+    if isinstance(node, CIdent):
+        return mapping.get(node.name, node)
+    if isinstance(node, CType):
+        return node
+    if isinstance(node, tuple):
+        return tuple(subst_macro_idents(item, mapping) for item in node)
+    if hasattr(node, "__dataclass_fields__"):
+        changes: Dict[str, object] = {}
+        for fname in node.__dataclass_fields__:
+            value = getattr(node, fname)
+            replaced = subst_macro_idents(value, mapping)
+            if replaced is not value:
+                changes[fname] = replaced
+        return replace(node, **changes) if changes else node
+    return node
 
 
 @dataclass(frozen=True)

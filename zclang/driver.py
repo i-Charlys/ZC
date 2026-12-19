@@ -4757,6 +4757,8 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser.add_argument("--report", action="store_true", help="Print lifting telemetry report")
     parser.add_argument("--preprocess", action="store_true", help="Run `gcc -E` preprocessing before C11 parsing")
     parser.add_argument("--allow-raw", action="store_true", help="Allow `raw {}` blocks for genuinely unliftable constructs")
+    parser.add_argument("-D", "--define", dest="defines", action="append", default=[], metavar="NAME[=VAL]", help="Macro definition for `--preprocess` (repeatable)")
+    parser.add_argument("-I", "--include-dir", dest="include_dirs", action="append", default=[], metavar="DIR", help="Include directory for `--preprocess` (repeatable)")
 
     try:
         ns = parser.parse_args(list(argv))
@@ -4829,6 +4831,8 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
             c_path,
             preprocess=bool(ns.preprocess),
             allow_raw=bool(ns.allow_raw),
+            defines=tuple(ns.defines),
+            include_dirs=tuple(ns.include_dirs),
         )
     except (CLiftParseError, CLiftError, OSError) as exc:
         print(f"{prog} lift: error[E0001]: {exc}", file=sys.stderr)

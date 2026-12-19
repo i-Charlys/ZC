@@ -50,6 +50,7 @@ from zclang.c_lift_ast import (
     CField,
     CFloatLit,
     CFnMacro,
+    subst_macro_idents,
     CFor,
     CFuncDecl,
     CGlobalVar,
@@ -1091,6 +1092,8 @@ _FN_MACRO_TARGETS = frozenset(
     }
 )
 
+_MACRO_BODY_ALLOWED = frozenset({"NULL", "true", "false", "nullptr"})
+
 _FN_MACRO_RE = re.compile(
     r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)\(([^()]*)\)[ \t]*([^\n]+)$", flags=re.M
 )
@@ -1129,7 +1132,7 @@ def harvest_fn_macros(
             parser.expect("OP", ")")
         except (CLiftParseError, RecursionError):
             continue
-        extra = _macro_body_idents(body) - set(params)
+        extra = _macro_body_idents(body) - set(params) - _MACRO_BODY_ALLOWED
         if len(extra) > 1:
             continue
         found.append(CFnMacro(name=match.group(1), params=params, body=body))
@@ -1142,6 +1145,31 @@ def harvest_fn_macros(
 
     return tuple(found)
 
+
+
+def harvest_init_macros(
+    source: str,
+    *,
+    typedefs: Dict[str, CType],
+    const_env: Dict[str, int],
+) -> Dict[str, CFnMacro]:
+    """Harvest `#define NAME(args) {...}` struct-initializer macros (`STBTT__CSCTX_INIT(bounds)`)."""
+    found: Dict[str, CFnMacro] = {}
+    for match in _FN_MACRO_RE.finditer(source):
+        body_src = re.sub(r"/\*.*?\*/", "", match.group(3))
+        body_src = re.sub(r"//.*$", "", body_src).strip()
+        params = tuple(p.strip() for p in match.group(2).split(",") if p.strip())
+        if not params or not body_src.startswith("{") or body_src.endswith("\\"):
+            continue
+        try:
+            parser = _CParser(_tokenize_c(body_src), typedefs=typedefs, const_env=const_env)
+            body = parser._parse_init_list()
+        except (CLiftParseError, RecursionError):
+            continue
+        if parser.cur.kind != "EOF" or _macro_body_idents(body) - set(params) - _MACRO_BODY_ALLOWED:
+            continue
+        found[match.group(1)] = CFnMacro(name=match.group(1), params=params, body=body)
+    return found
 
 def _strip_preprocessor_standalone(source: str) -> str:
     """Clean C source for standalone parsing (`preprocess=False`), preserving line numbers.
@@ -1639,8 +1667,10 @@ class _CParser:
         filename: str = "<input>",
         typedefs: Optional[Dict[str, CType]] = None,
         const_env: Optional[Dict[str, int]] = None,
+        init_macros: Optional[Dict[str, CFnMacro]] = None,
     ) -> None:
         self.tokens = tokens
+        self.init_macros: Dict[str, CFnMacro] = init_macros if init_macros is not None else {}
         self.pos = 0
         self.filename = filename
         # Scoped symbol tables: value is CType for typedef, None for shadowed local variable
@@ -2937,6 +2967,19 @@ class _CParser:
         self._skip_gnu_junk()
         if self.cur.kind == "OP" and self.cur.value == "{":
             return self._parse_init_list(target_type=target_type)
+        macro = self.init_macros.get(self.cur.value) if self.cur.kind == "IDENT" else None
+        if macro is not None and self.peek(1).kind == "OP" and self.peek(1).value == "(":
+            self.advance()
+            self.expect("OP", "(")
+            args: List[CExpr] = []
+            if not (self.cur.kind == "OP" and self.cur.value == ")"):
+                while True:
+                    args.append(self._parse_assignment_expr())
+                    if not self.match("OP", ","):
+                        break
+            self.expect("OP", ")")
+            if len(args) == len(macro.params):
+                return subst_macro_idents(macro.body, dict(zip(macro.params, args)))  # type: ignore[return-value]
         return self._parse_assignment_expr()
 
     def _parse_init_list(self, *, target_type: Optional[CType] = None) -> CInitList:
@@ -3478,14 +3521,24 @@ def parse_c_source(
             const_env[mc.name] = mc.value
 
     tokens = _tokenize_c(cleaned, filename=filename)
-    parser = _CParser(tokens, filename=filename, typedefs=typedefs, const_env=const_env)
+    parser = _CParser(
+        tokens,
+        filename=filename,
+        typedefs=typedefs,
+        const_env=const_env,
+        init_macros=harvest_init_macros(source, typedefs=typedefs, const_env=const_env),
+    )
     parser.parse_translation_unit()
 
     return CLiftUnit(
         filename=filename,
         includes=includes,
         macro_consts=macro_consts,
-        fn_macros=harvest_fn_macros(source, typedefs=typedefs, const_env=const_env),
+        fn_macros=harvest_fn_macros(
+            source,
+            typedefs={**typedefs, **{td.name: td.target for td in parser.typedefs}},
+            const_env=const_env,
+        ),
         typedefs=tuple(parser.typedefs),
         enums=tuple(parser.enums),
         structs=tuple(parser.structs),

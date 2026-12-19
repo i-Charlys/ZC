@@ -54,6 +54,7 @@ from zclang.c_lift_ast import (
     CField,
     CFloatLit,
     CFnMacro,
+    subst_macro_idents as _subst_macro_idents,
     CFor,
     CFuncDecl,
     CGlobalVar,
@@ -2863,25 +2864,6 @@ class CLifter:
 # ---------------------------------------------------------------------------
 
 
-def _subst_macro_idents(node: object, mapping: Dict[str, CExpr]) -> object:
-    """Replace macro-body identifiers by the caller's argument expressions."""
-    if isinstance(node, CIdent):
-        return mapping.get(node.name, node)
-    if isinstance(node, CType):
-        return node
-    if isinstance(node, tuple):
-        return tuple(_subst_macro_idents(item, mapping) for item in node)
-    if hasattr(node, "__dataclass_fields__"):
-        changes: Dict[str, object] = {}
-        for fname in node.__dataclass_fields__:
-            value = getattr(node, fname)
-            replaced = _subst_macro_idents(value, mapping)
-            if replaced is not value:
-                changes[fname] = replaced
-        return replace(node, **changes) if changes else node  # type: ignore[arg-type]
-    return node
-
-
 class _FnEmitter:
     """Emits one C function (or higher-order specialization) to canonical ZC."""
 
@@ -5565,14 +5547,29 @@ class _FnEmitter:
         return None
 
     def _infer_expr_c_struct_name(self, expr: CExpr) -> Optional[str]:
-        if isinstance(expr, CIdent) and expr.name in self.vars:
-            ct = self.vars[expr.name].c_type
-            if ct.kind == "struct" and ct.name:
-                return ct.name
-        if isinstance(expr, CIndex) and isinstance(expr.base, CIdent) and expr.base.name in self.vars:
-            ct = self.vars[expr.base.name].c_type
-            if ct.kind == "struct" and ct.name:
-                return ct.name
+        if isinstance(expr, CIdent):
+            if expr.name in self.vars:
+                ct = self.vars[expr.name].c_type
+                if ct.kind == "struct" and ct.name:
+                    return ct.name
+            global_var = self.L.globals_by_name.get(expr.name)
+            if global_var is not None and global_var.type.kind == "struct" and global_var.type.name:
+                return global_var.type.name
+        if isinstance(expr, CIndex) and isinstance(expr.base, CIdent):
+            if expr.base.name in self.vars:
+                ct = self.vars[expr.base.name].c_type
+                if ct.kind == "struct" and ct.name:
+                    return ct.name
+            global_var = self.L.globals_by_name.get(expr.base.name)
+            if global_var is not None and global_var.type.kind == "struct" and global_var.type.name:
+                return global_var.type.name
+        if isinstance(expr, CMember):
+            base_name = self._infer_expr_c_struct_name(expr.base)
+            base_st = self.L.structs_by_name.get(base_name) if base_name is not None else None
+            if base_st is not None:
+                for field in base_st.fields:
+                    if field.name == expr.field and field.type.kind == "struct" and field.type.name:
+                        return field.type.name
         return None
 
     def _struct_field_zc_type(self, st: CStructDecl, field_name: str, pool: Optional[PoolInfo]) -> str:
@@ -5716,7 +5713,7 @@ class _FnEmitter:
             return f"(({av}) != ({av}))", "bool"
         if cname == "__builtin_constant_p" and len(expr.args) == 1:
             return "false", "bool"
-        if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert", "assert"):
+        if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert", "assert", "_assert"):
             return "0", "i32"
         if cname in ("__builtin_expect",):
             return self._emit_expr(expr.args[0]) if expr.args else ("0", "i32")
@@ -6141,9 +6138,17 @@ def lift_c_source(
     filename: str = "<input>",
     preprocess: bool = False,
     allow_raw: bool = False,
+    defines: Sequence[str] = (),
+    include_dirs: Sequence[str] = (),
 ) -> LiftResult:
     """Parse and lift C11 source text to canonical formatted zero-`raw{}` ZC."""
-    unit = parse_c_source(source, filename=filename, preprocess=preprocess)
+    unit = parse_c_source(
+        source,
+        filename=filename,
+        preprocess=preprocess,
+        defines=defines,
+        include_dirs=include_dirs,
+    )
     return lift_c_unit(unit, allow_raw=allow_raw)
 
 
@@ -6152,9 +6157,16 @@ def lift_c_file(
     *,
     preprocess: bool = False,
     allow_raw: bool = False,
+    defines: Sequence[str] = (),
+    include_dirs: Sequence[str] = (),
 ) -> LiftResult:
     """Parse and lift a C11 file on disk to canonical formatted zero-`raw{}` ZC."""
-    unit = parse_c_file(Path(path), preprocess=preprocess)
+    unit = parse_c_file(
+        Path(path),
+        preprocess=preprocess,
+        defines=defines,
+        include_dirs=include_dirs,
+    )
     return lift_c_unit(unit, allow_raw=allow_raw)
 
 
