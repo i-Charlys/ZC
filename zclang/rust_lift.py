@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -900,8 +901,11 @@ def verify_rust_lifted_equivalence(
 
         repo_root = Path(__file__).resolve().parent.parent
         zc_bin = repo_root / "bin" / "zc"
+        zc_argv = [str(zc_bin)]
+        if sys.platform == "win32":
+            zc_argv = [sys.executable, "-B", str(zc_bin)]
         run_zc = subprocess.run(
-            [str(zc_bin), str(zc_file), "--run", "--opt", "O2"],
+            [*zc_argv, str(zc_file), "--run", "--opt", "O2"],
             cwd=str(repo_root),
             capture_output=True,
             text=True,

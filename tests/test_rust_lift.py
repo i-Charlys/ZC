@@ -11,13 +11,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ZC_BIN = ROOT / "bin" / "zc"
 
 
+def _zc_cmd() -> list[str]:
+    if sys.platform == "win32":
+        return [sys.executable, "-B", str(ZC_BIN)]
+    return [str(ZC_BIN)]
+
+
 def _verify_rs_lift(name: str, rs_src: str) -> None:
     with tempfile.TemporaryDirectory(prefix=f"zc_rslift_{name}_") as td:
         p_rs = pathlib.Path(td) / f"{name}.rs"
         p_zc = pathlib.Path(td) / f"{name}.zc"
         p_rs.write_text(rs_src, encoding="utf-8")
         r = subprocess.run(
-            [str(ZC_BIN), "lift", str(p_rs), "-o", str(p_zc), "--report", "--verify"],
+            [*_zc_cmd(), "lift", str(p_rs), "-o", str(p_zc), "--report", "--verify"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,
@@ -118,7 +124,7 @@ def test_strict_rejects_unsafe_and_heap() -> None:
             p = pathlib.Path(td) / f"{name}.rs"
             p.write_text(src, encoding="utf-8")
             r = subprocess.run(
-                [str(ZC_BIN), "lift", str(p)],
+                [*_zc_cmd(), "lift", str(p)],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,
