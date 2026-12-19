@@ -1676,6 +1676,141 @@ static inline bool zc_rt_i64_mul_ovf(int64_t a, int64_t b, int64_t *out) {
 #endif
 }
 
+static inline int64_t zc_rt_i64_add_chk(int64_t a, int64_t b) {
+    int64_t out = 0;
+    if (ZC_RT_UNLIKELY(zc_rt_i64_add_ovf(a, b, &out))) {
+        zc_rt_trap("signed integer overflow in +", (uint64_t)a, (uint64_t)b);
+    }
+    return out;
+}
+
+static inline int64_t zc_rt_i64_sub_chk(int64_t a, int64_t b) {
+    int64_t out = 0;
+    if (ZC_RT_UNLIKELY(zc_rt_i64_sub_ovf(a, b, &out))) {
+        zc_rt_trap("signed integer overflow in -", (uint64_t)a, (uint64_t)b);
+    }
+    return out;
+}
+
+static inline int64_t zc_rt_i64_mul_chk(int64_t a, int64_t b) {
+    int64_t out = 0;
+    if (ZC_RT_UNLIKELY(zc_rt_i64_mul_ovf(a, b, &out))) {
+        zc_rt_trap("signed integer overflow in *", (uint64_t)a, (uint64_t)b);
+    }
+    return out;
+}
+
+static inline int64_t zc_rt_i64_div_chk(int64_t a, int64_t b) {
+    if (ZC_RT_UNLIKELY(b == 0)) {
+        zc_rt_trap("signed division by zero", (uint64_t)a, (uint64_t)b);
+    }
+    if (ZC_RT_UNLIKELY(a == INT64_MIN && b == -1)) {
+        zc_rt_trap("signed integer overflow in /", (uint64_t)a, (uint64_t)b);
+    }
+    return a / b;
+}
+
+static inline int64_t zc_rt_i64_rem_chk(int64_t a, int64_t b) {
+    if (ZC_RT_UNLIKELY(b == 0)) {
+        zc_rt_trap("signed remainder by zero", (uint64_t)a, (uint64_t)b);
+    }
+    if (ZC_RT_UNLIKELY(a == INT64_MIN && b == -1)) {
+        zc_rt_trap("signed integer overflow in %", (uint64_t)a, (uint64_t)b);
+    }
+    return a % b;
+}
+
+static inline int64_t zc_rt_i64_neg_chk(int64_t a) {
+    if (ZC_RT_UNLIKELY(a == INT64_MIN)) {
+        zc_rt_trap("signed integer overflow in unary -", (uint64_t)a, 0u);
+    }
+    return -a;
+}
+
+static inline int32_t zc_rt_i32_add_chk(int32_t a, int32_t b) {
+    int64_t s = (int64_t)a + (int64_t)b;
+    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+        zc_rt_trap("signed i32 overflow in +", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
+    }
+    return (int32_t)s;
+}
+
+static inline int32_t zc_rt_i32_sub_chk(int32_t a, int32_t b) {
+    int64_t s = (int64_t)a - (int64_t)b;
+    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+        zc_rt_trap("signed i32 overflow in -", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
+    }
+    return (int32_t)s;
+}
+
+static inline int32_t zc_rt_i32_mul_chk(int32_t a, int32_t b) {
+    int64_t s = (int64_t)a * (int64_t)b;
+    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+        zc_rt_trap("signed i32 overflow in *", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
+    }
+    return (int32_t)s;
+}
+
+static inline int32_t zc_rt_i32_div_chk(int32_t a, int32_t b) {
+    if (ZC_RT_UNLIKELY(b == 0)) {
+        zc_rt_trap("signed i32 division by zero", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
+    }
+    if (ZC_RT_UNLIKELY(a == INT32_MIN && b == -1)) {
+        zc_rt_trap("signed i32 overflow in /", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
+    }
+    return a / b;
+}
+
+static inline int32_t zc_rt_i32_rem_chk(int32_t a, int32_t b) {
+    if (ZC_RT_UNLIKELY(b == 0)) {
+        zc_rt_trap("signed i32 remainder by zero", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
+    }
+    if (ZC_RT_UNLIKELY(a == INT32_MIN && b == -1)) {
+        zc_rt_trap("signed i32 overflow in %", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
+    }
+    return a % b;
+}
+
+static inline int32_t zc_rt_i32_neg_chk(int32_t a) {
+    if (ZC_RT_UNLIKELY(a == INT32_MIN)) {
+        zc_rt_trap("signed i32 overflow in unary -", (uint64_t)(int64_t)a, 0u);
+    }
+    return -a;
+}
+
+static inline int64_t zc_rt_iW_check_range(int64_t val, uint32_t width, const char *msg) {
+    int64_t min_v = -(int64_t)(1ULL << (width - 1u));
+    int64_t max_v = (int64_t)((1ULL << (width - 1u)) - 1ULL);
+    if (ZC_RT_UNLIKELY(val < min_v || val > max_v)) {
+        zc_rt_trap(msg, (uint64_t)val, (uint64_t)width);
+    }
+    return val;
+}
+
+static inline int64_t zc_rt_iW_add_chk(int64_t a, int64_t b, uint32_t width) {
+    return zc_rt_iW_check_range(zc_rt_i64_add_chk(a, b), width, "signed narrow overflow in +");
+}
+
+static inline int64_t zc_rt_iW_sub_chk(int64_t a, int64_t b, uint32_t width) {
+    return zc_rt_iW_check_range(zc_rt_i64_sub_chk(a, b), width, "signed narrow overflow in -");
+}
+
+static inline int64_t zc_rt_iW_mul_chk(int64_t a, int64_t b, uint32_t width) {
+    return zc_rt_iW_check_range(zc_rt_i64_mul_chk(a, b), width, "signed narrow overflow in *");
+}
+
+static inline int64_t zc_rt_iW_div_chk(int64_t a, int64_t b, uint32_t width) {
+    return zc_rt_iW_check_range(zc_rt_i64_div_chk(a, b), width, "signed narrow overflow in /");
+}
+
+static inline int64_t zc_rt_iW_rem_chk(int64_t a, int64_t b, uint32_t width) {
+    return zc_rt_iW_check_range(zc_rt_i64_rem_chk(a, b), width, "signed narrow overflow in %");
+}
+
+static inline int64_t zc_rt_iW_neg_chk(int64_t a, uint32_t width) {
+    return zc_rt_iW_check_range(zc_rt_i64_neg_chk(a), width, "signed narrow overflow in unary -");
+}
+
 static inline ZcRtIdxRange zc_rt_irange_mul_pos(ZcRtIdxRange a, int64_t k) {
     ZcRtIdxRange r = { 0, 0, false };
     if (!a.ok || k <= 0) return r;

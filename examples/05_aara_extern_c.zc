@@ -1,6 +1,8 @@
 // Example 05: Static AARA-verified {1, n, H(n), B(n)} divide-and-conquer recursion
 // and bounded loop + native extern "C" FFI interop via as_ptr(arr).
 
+csource "zclang_ffi_helpers.c"
+
 extern "C" {
     fn zc_ffi_sum_i64(arr: *i64, len: i64) -> i64
     fn zc_ffi_scale_i64(arr: *i64, len: i64, k: i64)

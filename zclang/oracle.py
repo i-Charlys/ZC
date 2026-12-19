@@ -26,6 +26,8 @@ emitted C11 ABI signatures:
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -903,10 +905,95 @@ def _canonical_slice_lines(source_lines: Sequence[str], start_line: int, end_lin
     return re.sub(r"\s+", " ", raw).strip()
 
 
+def _ast_canon(node: Any) -> Any:
+    """Serialize an AST node canonically, stripping source spans (pure stdlib, zero floats)."""
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        out: Dict[str, Any] = {"__t": type(node).__name__}
+        for f in dataclasses.fields(node):
+            if f.name == "span":
+                continue
+            out[f.name] = _ast_canon(getattr(node, f.name))
+        return out
+    if isinstance(node, (list, tuple)):
+        return [_ast_canon(x) for x in node]
+    if isinstance(node, dict):
+        return {str(k): _ast_canon(v) for k, v in sorted(node.items(), key=lambda kv: str(kv[0]))}
+    if node is None or isinstance(node, (bool, int, str)):
+        return node
+    if hasattr(node, "value") and hasattr(node, "name"):
+        return f"{type(node).__name__}.{node.name}"
+    return repr(node)
+
+
+def _collect_ast_idents(node: Any, out: Set[str]) -> None:
+    """Collect identifier and type-name tokens reachable inside an AST node."""
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        nm = type(node).__name__
+        if nm in ("IdentExpr", "NamedType") and isinstance(getattr(node, "name", None), str):
+            out.add(node.name)
+        elif nm == "CallExpr":
+            callee = getattr(node, "callee", None)
+            if dataclasses.is_dataclass(callee) and isinstance(getattr(callee, "name", None), str):
+                out.add(callee.name)
+        for f in dataclasses.fields(node):
+            if f.name == "span":
+                continue
+            _collect_ast_idents(getattr(node, f.name), out)
+    elif isinstance(node, (list, tuple)):
+        for x in node:
+            _collect_ast_idents(x, out)
+    elif isinstance(node, dict):
+        for v in node.values():
+            _collect_ast_idents(v, out)
+
+
 def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
-    """Extract canonical per-function contract & trust snapshot for anti-cheat diffing."""
+    """Extract canonical per-function contract & transitive AST closure snapshot for anti-cheat diffing."""
     source, parsed = _load_parsed_for_contracts(path)
     lines = source.splitlines()
+
+    top_defs: Dict[str, Any] = {}
+    dup_fns: List[str] = []
+    seen_fns: Set[str] = set()
+    for item in parsed.items:
+        nm = getattr(item, "name", None)
+        if isinstance(nm, str) and nm:
+            if isinstance(item, FnDef) or type(item).__name__ == "ExternFnDecl":
+                if nm in seen_fns:
+                    dup_fns.append(nm)
+                seen_fns.add(nm)
+            if type(item).__name__ in ("ConstDef", "ConstDecl", "StructDef", "EnumDef", "FlagsDef", "FnDef", "ExternFnDecl", "ContractDef", "TypeAlias", "TypeAliasDef"):
+                top_defs[nm] = item
+
+    def _transitive_hash(fdef: Any, raw_params: Any, raw_ret: Any, raw_reqs: Any, raw_enss: Any) -> Tuple[str, List[str]]:
+        visited: Set[str] = set()
+        queue: Set[str] = set()
+        _collect_ast_idents(raw_params, queue)
+        _collect_ast_idents(raw_ret, queue)
+        _collect_ast_idents(raw_reqs, queue)
+        _collect_ast_idents(raw_enss, queue)
+        closure_nodes: Dict[str, Any] = {}
+        while queue:
+            sym = sorted(queue)[0]
+            queue.remove(sym)
+            if sym in visited or sym == getattr(fdef, "name", ""):
+                continue
+            visited.add(sym)
+            defn = top_defs.get(sym)
+            if defn is None:
+                continue
+            closure_nodes[sym] = _ast_canon(defn)
+            _collect_ast_idents(defn, queue)
+        payload = {
+            "params": _ast_canon(raw_params),
+            "ret": _ast_canon(raw_ret),
+            "requires": _ast_canon(raw_reqs),
+            "ensures": _ast_canon(raw_enss),
+            "closure": closure_nodes,
+        }
+        blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest(), sorted(closure_nodes.keys())
+
     snap: Dict[str, Dict[str, Any]] = {}
     for item in parsed.items:
         if isinstance(item, FnDef):
@@ -924,6 +1011,13 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
                 _canonical_slice_lines(lines, e.span.start_line, e.span.end_line)
                 for e in item.ensures
             ]
+            t_hash, t_deps = _transitive_hash(
+                item,
+                item.params,
+                item.return_type,
+                item.requires,
+                item.ensures,
+            )
             snap[item.name] = {
                 "is_pub": bool(item.is_pub),
                 "line": item.span.start_line,
@@ -935,9 +1029,13 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
                 "ensures": enss,
                 "uses_raw": _has_raw_block(item.body),
                 "extern_abi": item.extern_abi or "",
+                "transitive_hash": t_hash,
+                "transitive_deps": t_deps,
+                "duplicate_fn": item.name in dup_fns,
             }
         elif type(item).__name__ == "ExternFnDecl":
             nm = getattr(item, "name", "?")
+            t_hash, t_deps = _transitive_hash(item, getattr(item, "params", ()), getattr(item, "return_type", None), (), ())
             snap[nm] = {
                 "is_pub": True,
                 "line": item.span.start_line,
@@ -947,6 +1045,9 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
                 "ensures": [],
                 "uses_raw": False,
                 "extern_abi": getattr(item, "abi", "C") or "C",
+                "transitive_hash": t_hash,
+                "transitive_deps": t_deps,
+                "duplicate_fn": nm in dup_fns,
             }
     return snap
 
@@ -955,8 +1056,15 @@ def _diff_contract_snapshots(
     base_snap: Dict[str, Dict[str, Any]],
     new_snap: Dict[str, Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Detect removed functions, changed specs/contracts, or newly added raw/extern boundaries."""
+    """Detect removed functions, changed specs/contracts, transitive spec tampering, or new raw/extern boundaries."""
     violations: List[Dict[str, Any]] = []
+    for name, cur in sorted(new_snap.items()):
+        if cur.get("duplicate_fn"):
+            violations.append({
+                "fn": name,
+                "kind": "duplicate_fn",
+                "detail": f"duplicate function definition `{name}` detected (fail-closed)",
+            })
     for name, base in sorted(base_snap.items()):
         if name not in new_snap:
             if base["is_pub"] or base["requires"] or base["ensures"]:
@@ -987,6 +1095,22 @@ def _diff_contract_snapshots(
                 "kind": "ensures_changed",
                 "base": base["ensures"],
                 "new": cur["ensures"],
+            })
+        if (
+            base["params"] == cur["params"]
+            and base["ret"] == cur["ret"]
+            and base["requires"] == cur["requires"]
+            and base["ensures"] == cur["ensures"]
+            and base.get("transitive_hash") != cur.get("transitive_hash")
+        ):
+            violations.append({
+                "fn": name,
+                "kind": "transitive_spec_changed",
+                "base_hash": base.get("transitive_hash", ""),
+                "new_hash": cur.get("transitive_hash", ""),
+                "base_deps": base.get("transitive_deps", []),
+                "new_deps": cur.get("transitive_deps", []),
+                "detail": f"transitive spec dependency of `{name}` changed (const/struct/enum/helper altered)",
             })
         if (not base["uses_raw"]) and cur["uses_raw"]:
             violations.append({

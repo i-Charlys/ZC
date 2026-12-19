@@ -219,8 +219,16 @@ def gate_zero_malloc_audit() -> bool:
 # =============================================================================
 
 WRAP_TRAP_C = r"""
+#define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
+
+static void zc_wrap_die(const char *msg, size_t len) {
+    ssize_t ignored = write(2, msg, len);
+    (void)ignored;
+    abort();
+}
 
 /* Disable glibc lazy stdio buffer malloc() when stdout/stderr is piped. */
 __attribute__((constructor))
@@ -230,25 +238,46 @@ static void zc_wrap_disable_stdio_buf(void) {
 }
 
 void *__wrap_malloc(size_t sz) {
-    fprintf(stderr, "FATAL [zc_wrap_malloc]: forbidden malloc(%zu)!\n", sz);
-    abort();
+    (void)sz;
+    static const char m[] = "FATAL [zc_wrap_malloc]: forbidden malloc()!\n";
+    zc_wrap_die(m, sizeof(m) - 1u);
+    return NULL;
 }
 
 void *__wrap_calloc(size_t n, size_t sz) {
-    fprintf(stderr, "FATAL [zc_wrap_malloc]: forbidden calloc(%zu, %zu)!\n", n, sz);
-    abort();
+    (void)n; (void)sz;
+    static const char m[] = "FATAL [zc_wrap_malloc]: forbidden calloc()!\n";
+    zc_wrap_die(m, sizeof(m) - 1u);
+    return NULL;
 }
 
 void *__wrap_realloc(void *p, size_t sz) {
-    fprintf(stderr, "FATAL [zc_wrap_malloc]: forbidden realloc(%p, %zu)!\n", p, sz);
-    abort();
+    (void)p; (void)sz;
+    static const char m[] = "FATAL [zc_wrap_malloc]: forbidden realloc()!\n";
+    zc_wrap_die(m, sizeof(m) - 1u);
+    return NULL;
 }
 
 void __wrap_free(void *p) {
     if (p != NULL) {
-        fprintf(stderr, "FATAL [zc_wrap_malloc]: forbidden free(%p)!\n", p);
-        abort();
+        static const char m[] = "FATAL [zc_wrap_malloc]: forbidden free()!\n";
+        zc_wrap_die(m, sizeof(m) - 1u);
     }
+}
+
+void *__wrap_sbrk(intptr_t inc) {
+    if (inc != 0) {
+        static const char m[] = "FATAL [zc_wrap_malloc]: forbidden sbrk()!\n";
+        zc_wrap_die(m, sizeof(m) - 1u);
+    }
+    return (void *)(-1);
+}
+
+int __wrap_brk(void *addr) {
+    (void)addr;
+    static const char m[] = "FATAL [zc_wrap_malloc]: forbidden brk()!\n";
+    zc_wrap_die(m, sizeof(m) - 1u);
+    return -1;
 }
 """
 
@@ -260,6 +289,24 @@ int main(void) {
 }
 """
 
+WRAP_NEGATIVE_STRDUP_PROBE_C = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <string.h>
+int main(void) {
+    volatile char *p = strdup("zc-heap-probe");
+    return p == NULL ? 1 : 0;
+}
+"""
+
+WRAP_NEGATIVE_SBRK_PROBE_C = r"""
+#define _DEFAULT_SOURCE
+#include <unistd.h>
+int main(void) {
+    volatile void *p = sbrk(4096);
+    return p == (void *)(-1) ? 1 : 0;
+}
+"""
+
 
 def gate_wrap_malloc_test(cc_pref: str | None = None) -> bool:
     if not sys.platform.startswith("linux"):
@@ -267,7 +314,7 @@ def gate_wrap_malloc_test(cc_pref: str | None = None) -> bool:
         return True
 
     cc = find_c_compiler(cc_pref)
-    wrap_flags = ["-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free"]
+    wrap_flags = ["-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=sbrk,--wrap=brk"]
     t0 = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix="zc_wrap_malloc_") as td:
@@ -285,26 +332,52 @@ def gate_wrap_malloc_test(cc_pref: str | None = None) -> bool:
             print(f"[FAIL] --wrap-malloc-test: failed to compile trap.o:\n{r.stderr}", file=sys.stderr)
             return False
 
-        # Negative self-check: prove the trap ACTUALLY aborts a binary that calls malloc().
-        probe_c = tdp / "neg_probe.c"
-        probe_bin = tdp / "neg_probe"
-        probe_c.write_text(WRAP_NEGATIVE_PROBE_C, encoding="utf-8")
-        r = subprocess.run(
-            [cc, "-std=c11", "-O0", str(probe_c), str(trap_o), *wrap_flags, "-o", str(probe_bin)],
+        # Negative self-checks: prove direct malloc() and sbrk() traps abort.
+        for label, src_text, needle, link_extra in [
+            ("malloc", WRAP_NEGATIVE_PROBE_C, "forbidden malloc()", []),
+            ("sbrk", WRAP_NEGATIVE_SBRK_PROBE_C, "forbidden sbrk()", []),
+        ]:
+            probe_c = tdp / f"neg_{label}.c"
+            probe_bin = tdp / f"neg_{label}"
+            probe_c.write_text(src_text, encoding="utf-8")
+            r = subprocess.run(
+                [cc, "-std=c11", "-O0", str(probe_c), str(trap_o), *wrap_flags, *link_extra, "-o", str(probe_bin)],
+                capture_output=True,
+                text=True,
+            )
+            if r.returncode != 0:
+                print(f"[FAIL] --wrap-malloc-test: failed to link negative {label} probe:\n{r.stderr}", file=sys.stderr)
+                return False
+            rp = subprocess.run([str(probe_bin)], capture_output=True, text=True)
+            if rp.returncode == 0 or needle not in rp.stderr:
+                print(
+                    f"[FAIL] --wrap-malloc-test: negative {label} probe did NOT abort as expected! "
+                    f"rc={rp.returncode} stderr={rp.stderr!r}",
+                    file=sys.stderr,
+                )
+                return False
+
+        # Optional -static probe catching libc-internal malloc (strdup).
+        static_status = "NOT TESTED (no static libc)"
+        strdup_c = tdp / "neg_strdup.c"
+        strdup_bin = tdp / "neg_strdup_static"
+        strdup_c.write_text(WRAP_NEGATIVE_STRDUP_PROBE_C, encoding="utf-8")
+        rs = subprocess.run(
+            [cc, "-std=c11", "-O0", "-static", str(strdup_c), str(trap_o), *wrap_flags, "-o", str(strdup_bin)],
             capture_output=True,
             text=True,
         )
-        if r.returncode != 0:
-            print(f"[FAIL] --wrap-malloc-test: failed to link negative probe:\n{r.stderr}", file=sys.stderr)
-            return False
-        rp = subprocess.run([str(probe_bin)], capture_output=True, text=True)
-        if rp.returncode == 0 or "forbidden malloc(" not in rp.stderr:
-            print(
-                f"[FAIL] --wrap-malloc-test: negative malloc probe did NOT abort as expected! "
-                f"rc={rp.returncode} stderr={rp.stderr!r}",
-                file=sys.stderr,
-            )
-            return False
+        if rs.returncode == 0:
+            rps = subprocess.run([str(strdup_bin)], capture_output=True, text=True)
+            if rps.returncode == 0 or "forbidden malloc()" not in rps.stderr:
+                print(
+                    f"[FAIL] --wrap-malloc-test: -static strdup probe did NOT abort as expected! "
+                    f"rc={rps.returncode} stderr={rps.stderr!r}",
+                    file=sys.stderr,
+                )
+                return False
+            static_status = "PASS (-static strdup trapped via write(2))"
+        print(f"  [INFO] static libc probe: {static_status}")
 
         passed = 0
         for name in WRAP_MALLOC_TARGETS:
@@ -331,12 +404,12 @@ def gate_wrap_malloc_test(cc_pref: str | None = None) -> bool:
                 )
                 return False
             passed += 1
-            print(f"  [OK] {name} (0 dynamic heap allocations runtime-verified)")
+            print(f"  [OK] {name} (0 dynamic heap/brk allocations runtime-verified)")
 
     dt = time.monotonic() - t0
     print(
         f"[PASS] --wrap-malloc-test: {passed}/{len(WRAP_MALLOC_TARGETS)} binaries + "
-        f"1 negative abort probe passed with {cc} in {dt:.2f}s."
+        f"negative probes (malloc, sbrk; static={static_status}) passed with {cc} in {dt:.2f}s."
     )
     return True
 
@@ -345,12 +418,26 @@ def gate_wrap_malloc_test(cc_pref: str | None = None) -> bool:
 # Gate 3: Strict Lean 4.36.0 Verification (-DwarningAsError=true, 0 sorry, axioms)
 # =============================================================================
 
+FORBIDDEN_LEAN_TOKEN_RE = re.compile(
+    r"\b(sorry|sorryAx|native_decide|bv_decide|nativeEqTrue|trustEvalAsAxioms|admit)\b"
+)
+
+
+def check_lean_forbidden_tokens(raw: str) -> str | None:
+    """Return the first forbidden Lean proof-bypass token in executable code, or None."""
+    code_only = strip_lean_comments_and_strings(raw)
+    m = FORBIDDEN_LEAN_TOKEN_RE.search(code_only)
+    if m is not None:
+        return m.group(1)
+    return None
+
+
 def _verify_one_lean_file(lean_bin: str, path: Path) -> tuple[str, bool, float, int, str]:
     t0 = time.monotonic()
     raw = path.read_text(encoding="utf-8")
-    code_only = strip_lean_comments_and_strings(raw)
-    if re.search(r"\b(sorry|sorryAx)\b", code_only):
-        return (path.name, False, time.monotonic() - t0, 0, "forbidden `sorry`/`sorryAx` found in Lean source")
+    bad_tok = check_lean_forbidden_tokens(raw)
+    if bad_tok is not None:
+        return (path.name, False, time.monotonic() - t0, 0, f"forbidden `{bad_tok}` found in Lean source")
 
     r = subprocess.run(
         [lean_bin, "-DwarningAsError=true", str(path)],
@@ -841,11 +928,130 @@ def gate_check_docs_truth() -> bool:
     return True
 
 
+def strip_lean_comments_keep_strings(text: str) -> str:
+    """Strip Lean 4 nested `/- ... -/` and `--` comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                i += 2
+                continue
+            if ch == "-" and nxt == "/":
+                block_depth -= 1
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "-":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == '"':
+            in_string = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _git_list_dir(ref: str, directory: str) -> list[str]:
+    r = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", ref, directory],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return []
+    return sorted(line.strip() for line in r.stdout.splitlines() if line.strip())
+
+
+def _git_show_file(ref: str, rel_path: str) -> bytes | None:
+    r = subprocess.run(
+        ["git", "show", f"{ref}:{rel_path}"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def gate_lean_env_diff(base_ref: str, head_ref: str) -> bool:
+    """Fail closed if Lean toolchain, comment-stripped Lean code, or csrc/*_gen.h changed."""
+    import hashlib
+
+    diffs: list[str] = []
+
+    base_tc = _git_show_file(base_ref, "lean-toolchain")
+    head_tc = _git_show_file(head_ref, "lean-toolchain")
+    if base_tc != head_tc:
+        diffs.append("lean-toolchain changed or added/removed")
+
+    lean_paths = sorted(
+        set(p for p in _git_list_dir(base_ref, "lean4") if p.endswith(".lean"))
+        | set(p for p in _git_list_dir(head_ref, "lean4") if p.endswith(".lean"))
+    )
+    for rel in lean_paths:
+        b = _git_show_file(base_ref, rel)
+        h = _git_show_file(head_ref, rel)
+        if b is None or h is None:
+            diffs.append(f"{rel}: added or removed")
+            continue
+        bn = "\n".join(ln.rstrip() for ln in strip_lean_comments_keep_strings(b.decode("utf-8")).splitlines() if ln.strip())
+        hn = "\n".join(ln.rstrip() for ln in strip_lean_comments_keep_strings(h.decode("utf-8")).splitlines() if ln.strip())
+        if hashlib.sha256(bn.encode("utf-8")).digest() != hashlib.sha256(hn.encode("utf-8")).digest():
+            diffs.append(f"{rel}: executable Lean source or string literal changed")
+
+    gen_paths = sorted(
+        set(p for p in _git_list_dir(base_ref, "csrc") if p.endswith("_gen.h"))
+        | set(p for p in _git_list_dir(head_ref, "csrc") if p.endswith("_gen.h"))
+    )
+    for rel in gen_paths:
+        b = _git_show_file(base_ref, rel)
+        h = _git_show_file(head_ref, rel)
+        if b != h:
+            diffs.append(f"{rel}: generated header changed")
+
+    if diffs:
+        print(f"[FAIL] --lean-env-diff {base_ref} {head_ref}: {len(diffs)} change(s):", file=sys.stderr)
+        for d in diffs:
+            print(f"  - {d}", file=sys.stderr)
+        return False
+
+    print(
+        f"[PASS] --lean-env-diff {base_ref} {head_ref}: 0 changes across "
+        f"lean-toolchain, {len(lean_paths)} lean4/*.lean, and {len(gen_paths)} csrc/*_gen.h."
+    )
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ZC auto-discovering honest CI gatekeeper.")
     ap.add_argument("--zero-malloc-audit", action="store_true", help="Static zero-malloc audit across all csrc/*.h + core C files.")
     ap.add_argument("--wrap-malloc-test", action="store_true", help="Runtime --wrap=malloc abort trap on core C11 test binaries (Linux).")
     ap.add_argument("--lean-strict", action="store_true", help="Strict Lean 4.36.0 verification across all lean4/*.lean.")
+    ap.add_argument("--lean-env-diff", nargs=2, metavar=("BASE", "HEAD"), default=None, help="Fail closed if lean-toolchain, lean4/*.lean (comment-stripped), or csrc/*_gen.h changed.")
     ap.add_argument("--run-tests-dir", action="store_true", help="Auto-discover and run all tests/test_*.py.")
     ap.add_argument("--check-rustc-bridge", action="store_true", help="Generate & rustc-compile `zc bridge` Rust bindings.")
     ap.add_argument("--check-docs-truth", action="store_true", help="Verify README.md counts, trust boundaries & zero-mut hero snippet.")
@@ -861,6 +1067,7 @@ def main() -> int:
         args.zero_malloc_audit,
         args.wrap_malloc_test,
         args.lean_strict,
+        args.lean_env_diff is not None,
         args.run_tests_dir,
         args.check_rustc_bridge,
         args.check_docs_truth,
@@ -877,6 +1084,8 @@ def main() -> int:
         ok = gate_wrap_malloc_test(cc_pref=args.cc) and ok
     if args.all or args.lean_strict:
         ok = gate_lean_strict(jobs=args.jobs) and ok
+    if args.lean_env_diff is not None:
+        ok = gate_lean_env_diff(args.lean_env_diff[0], args.lean_env_diff[1]) and ok
     if args.all or args.run_tests_dir:
         ok = gate_run_tests_dir(portable_only=args.portable_only, timeout_s=args.timeout) and ok
     if args.all or args.check_rustc_bridge:

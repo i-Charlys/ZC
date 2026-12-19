@@ -1,6 +1,8 @@
 // Example 01: Flat enums (Shape), recursive algebraic enums (List, Tree),
 // exhaustive switch, linear own FBIP in-place reuse vs shared (omega) non-reuse.
 
+csource "zclang_ffi_helpers.c"
+
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64)
 }

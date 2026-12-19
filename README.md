@@ -2,6 +2,8 @@
 
 ZC is a heapless, zero-GC, zero-borrow-checker-annotation systems language compiling to strict ISO C11 (GCC, Clang, `zig cc`, CompCert `ccomp`), accompanied by pure Lean 4.36.0 Core mathematical models for memory conservation, Farkas bounds elimination, parallel-loop disjointness (`par for` / `par reduce`), bridge framing, algebraic recursion lifting, and zero-syscall I/O. (Licensed under [MIT](LICENSE).)
 
+> **Note:** This project (`i-Charlys/ZC`, heapless C11 + Lean 4 models) is unrelated to [Zen C](https://zenc-lang.org/) (`zenc-lang/zenc`), which also uses `.zc` and `zc`. If both are installed, invoke this compiler unambiguously via `bin/zclang` (alias for `bin/zc`).
+
 ## At a Glance (15 Lines of ZC)
 
 ```zc
@@ -13,6 +15,7 @@ contract ByteSink[T] {
 
 fn ingest_frame(payload: const u8[]) -> u64 ! i32 {
     vec := vvec_open(1_048_576u64, 65_536u64)?
+    errdefer { vvec_close(vec) }
     for i in 0..payload.len {
         _ := vvec_push_u64(vec, u64(payload[i]))?
     }
@@ -23,7 +26,7 @@ fn ingest_frame(payload: const u8[]) -> u64 ! i32 {
 ```
 
 - **Zero heap:** `0` calls to `malloc` / `calloc` / `realloc` / `free` across all `60` header-only C11 runtime headers, C runtime shims, and `native_zc` — enforced both by static CI audit and by a Linux runtime `-Wl,--wrap=malloc,calloc,realloc,free -> abort()` linker trap. Memory comes from stack arenas, automatic storage coloring (`LIFO` / `Bipolar` / `Ring` / `PackedCompact`), single-boot `BootArena`, or OS virtual-memory reservations (`VmemVec` / `ZcVmGraph`).
-- **Proof-carrying parallelism:** `par for` verifies data-race freedom statically via exact Farkas/Diophantine integer checks (`E5101`), and `par reduce` enforces bit-exact associative integer monoids (`E5102`) over a zero-malloc persistent multi-core worker pool.
+- **Proof-carrying parallelism:** `par for` verifies data-race freedom statically via exact Farkas/Diophantine integer checks (`E5101`), and `par reduce` enforces bit-exact associative integer monoids (`E5102`; see the [semantics matrix](docs/syntax.md#par-reduce-semantics-matrix)) over a zero-malloc persistent multi-core worker pool.
 - **Clean, C-friendly systems syntax:** `:=` declarations, `&T` single-level non-null references, `T[]` / `const T[]` non-owning slices, `T ! i32` fallible results with `?`, `|>`, `guard`, `with { ... }`, `defer` / `errdefer`, `ghost`, zero-vtable `contract` interfaces, `soa struct` / `packed struct` / `extern struct`, portable SIMD (`u8x16_*`, `u8x32_*`), `comptime`, zero-overhead `cimport`, and `zc bridge` v3 (`C <-> Rust <-> ZC` plus auto-planned, contract-carrying Java FFM / .NET / Go / Python Arrow PyCapsule bindings).
 - **Documentation:** [docs/README.md](docs/README.md) (index & gotchas) · [docs/syntax.md](docs/syntax.md) (language reference) · [docs/bridge.md](docs/bridge.md) (`zc bridge` v2/v3) · [docs/ultra_memory.md](docs/ultra_memory.md) (`< 64 KiB` engine) · [docs/cldms.md](docs/cldms.md) (CLDSM model) · [compiler_zc/README.md](compiler_zc/README.md) (experimental Stage-1 self-host).
 

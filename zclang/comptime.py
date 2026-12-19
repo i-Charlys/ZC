@@ -211,6 +211,25 @@ def _wrap_int(val: int, ty_name: Optional[str]) -> int:
     return u
 
 
+def _check_signed_comptime_bounds(
+    val: int, ty_name: Optional[str], op: str, span: SourceSpan
+) -> int:
+    """Reject typed signed integer overflow in comptime with E2010 (matching runtime trap)."""
+    if ty_name is None:
+        return val
+    info = _int_bounds(ty_name)
+    if info is None:
+        return val
+    lo, hi, is_signed, _bits = info
+    if is_signed and (val < lo or val > hi):
+        raise ZcError.single(
+            code="E2010",
+            message=f"signed integer overflow in comptime `{op}`: {val} is outside `{ty_name}` range [{lo}, {hi}]",
+            span=span,
+        )
+    return val
+
+
 def _sat_int(val: int, ty_name: Optional[str]) -> int:
     info = _int_bounds(ty_name or "i64")
     if info is None:
@@ -838,11 +857,11 @@ class ComptimeEvaluator:
         ty = lv.ty_name or rv.ty_name
 
         if op == "+":
-            return _CtVal(li + ri, ty)
+            return _CtVal(_check_signed_comptime_bounds(li + ri, ty, "+", span), ty)
         if op == "-":
-            return _CtVal(li - ri, ty)
+            return _CtVal(_check_signed_comptime_bounds(li - ri, ty, "-", span), ty)
         if op == "*":
-            return _CtVal(li * ri, ty)
+            return _CtVal(_check_signed_comptime_bounds(li * ri, ty, "*", span), ty)
         if op == "/":
             if ri == 0:
                 raise ZcError.single(
@@ -850,7 +869,7 @@ class ComptimeEvaluator:
                     message="division by zero in comptime expression",
                     span=span,
                 )
-            return _CtVal(_trunc_div(li, ri), ty)
+            return _CtVal(_check_signed_comptime_bounds(_trunc_div(li, ri), ty, "/", span), ty)
         if op == "%":
             if ri == 0:
                 raise ZcError.single(
@@ -858,7 +877,7 @@ class ComptimeEvaluator:
                     message="modulo by zero in comptime expression",
                     span=span,
                 )
-            return _CtVal(_trunc_rem(li, ri), ty)
+            return _CtVal(_check_signed_comptime_bounds(_trunc_rem(li, ri), ty, "%", span), ty)
         if op == "+%":
             return _CtVal(_wrap_int(li + ri, ty), ty)
         if op == "-%":
@@ -967,7 +986,7 @@ class ComptimeEvaluator:
                 if isinstance(opv.val, float):
                     return _CtVal(_round_ieee754(-opv.val, opv.ty_name), opv.ty_name)
                 iv = self._expect_int(opv, expr.operand.span)
-                return _CtVal(-iv, opv.ty_name)
+                return _CtVal(_check_signed_comptime_bounds(-iv, opv.ty_name, "unary -", expr.span), opv.ty_name)
             if expr.op == "~":
                 iv = self._expect_int(opv, expr.operand.span)
                 if opv.ty_name is not None:

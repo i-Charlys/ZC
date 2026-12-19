@@ -1,6 +1,8 @@
 // Example 04: Structured fork-join parallel(a, b, shared) with immutable shared view,
 // scalar zero-copy pipe i64[8], composite zero-copy pipe (i64, i64)[8], and send/recv/try_send/try_recv.
 
+csource "zclang_ffi_helpers.c"
+
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64)
 }

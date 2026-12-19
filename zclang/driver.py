@@ -2269,6 +2269,7 @@ def compile_source(
         fusion_report=fusion_rep,
         contract_report=contract_rep,
         contracts_mode=contracts_mode,
+        trap_assumes=(contracts_mode == "debug" or opt == "O0" or sanitize != "none"),
         emit_gpu=emit_gpu,
         gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
         dbsp_report=dbsp_rep,

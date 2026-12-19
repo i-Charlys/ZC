@@ -363,6 +363,55 @@ pub fn safe_inc(x: i64) -> i64
         assert {"requires_changed", "ensures_changed", "raw_added"} <= kinds, d_bad
 
 
+def test_diff_contracts_transitive_and_duplicate() -> None:
+    base_src = """\
+const LIMIT: i64 = 100
+pub fn bounded(x: i64) -> i64
+    requires(x >= 0 && x <= LIMIT)
+{
+    x + 1
+}
+"""
+    tampered_const = """\
+const LIMIT: i64 = 999
+pub fn bounded(x: i64) -> i64
+    requires(x >= 0 && x <= LIMIT)
+{
+    x + 1
+}
+"""
+    dup_fn_src = """\
+const LIMIT: i64 = 100
+pub fn bounded(x: i64) -> i64
+    requires(x >= 0 && x <= LIMIT)
+{
+    x + 1
+}
+pub fn bounded(x: i64) -> i64
+    requires(x >= 0 && x <= LIMIT)
+{
+    x + 2
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_difftr_") as td:
+        p_base = Path(td) / "base.zc"
+        p_const = Path(td) / "const.zc"
+        p_dup = Path(td) / "dup.zc"
+        p_base.write_text(base_src, encoding="utf-8")
+        p_const.write_text(tampered_const, encoding="utf-8")
+        p_dup.write_text(dup_fn_src, encoding="utf-8")
+
+        r_const = _run_zc("diff-contracts", str(p_base), str(p_const), "--json")
+        assert r_const.returncode == 1, f"expected transitive violation:\n{r_const.stdout}"
+        kinds_c = {v["kind"] for v in json.loads(r_const.stdout)["violations"]}
+        assert "transitive_spec_changed" in kinds_c, r_const.stdout
+
+        r_dup = _run_zc("diff-contracts", str(p_base), str(p_dup), "--json")
+        assert r_dup.returncode == 1, f"expected duplicate violation:\n{r_dup.stdout}"
+        kinds_d = {v["kind"] for v in json.loads(r_dup.stdout)["violations"]}
+        assert "duplicate_fn" in kinds_d, r_dup.stdout
+
+
 def main() -> int:
     tests = [
         test_zero_floats_in_oracle,
@@ -374,6 +423,7 @@ def main() -> int:
         test_query_axioms_and_trust,
         test_verify_strict_and_json,
         test_diff_contracts_anti_cheat,
+        test_diff_contracts_transitive_and_duplicate,
     ]
     print(f"Running {len(tests)} AI/human oracle CLI tests...")
     for t in tests:

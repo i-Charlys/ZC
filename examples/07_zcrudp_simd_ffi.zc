@@ -4,6 +4,8 @@
 
 opaque GeEstimator
 
+csource "zclang_ffi_helpers.c"
+
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64)
     fn zc_ffi_ge_open(decay_shift: u8) -> GeEstimator

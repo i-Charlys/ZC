@@ -479,6 +479,14 @@ s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // deterministic associati
 
 - Adjacent `for`/`par for` loops over identical `[lo, hi)` ranges are fused automatically when legal, contracting dead temporaries into registers (`#[no_fuse]`, `--no-fusion`, `--dump-fusion`).
 
+### `par reduce` Semantics Matrix
+
+| Mode / Type | Algebraic Requirement | Evaluation Order | Signed Overflow / Determinism |
+| :--- | :--- | :--- | :--- |
+| Integer ordered (`+`, `*`, `min`, `max`, `&`, `\|`, `^`) | Associative + identity element | Deterministic left-to-right chunk tree | Trapping `+ - *` (strict C11); wrapping `+% -% *%` preserves exact two's-complement monoid |
+| Integer unordered (commutative monoid) | Associative + commutative + identity | Arbitrary worker completion order | Bit-exact only if no intermediate overflow traps or operator is explicitly wrapping/bitwise |
+| Floating-point (`f32` / `f64`) | Non-associative IEEE 754 | Fixed canonical pairwise tree (or sequential) | Reproducible across runs with the same tile/tree shape; never assumed associative under `E5102` |
+
 ---
 
 ## 11. Relational Tables, Incremental Views & Phases

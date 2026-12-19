@@ -272,6 +272,44 @@ int64_t zc_std_stdout_write(uint8_t *data, int64_t len) {
     return (int64_t)written;
 }
 
+int64_t zc_std_stderr_write(uint8_t *data, int64_t len) {
+    if (len < 0) {
+        return -22; /* -EINVAL */
+    }
+    if (len == 0) {
+        return 0;
+    }
+    if (data == NULL) {
+        return -22;
+    }
+    size_t n = (size_t)len;
+    size_t written = fwrite(data, 1u, n, stderr);
+    if (fflush(stderr) != 0) {
+        return -5; /* -EIO */
+    }
+    if (written != n) {
+        return -5;
+    }
+    return (int64_t)written;
+}
+
+int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap) {
+    if (cap < 0) {
+        return -22; /* -EINVAL */
+    }
+    if (cap == 0) {
+        return 0;
+    }
+    if (buf == NULL) {
+        return -22;
+    }
+    size_t n = fread(buf, 1u, (size_t)cap, stdin);
+    if (n == 0u && ferror(stdin)) {
+        return -5; /* -EIO */
+    }
+    return (int64_t)n;
+}
+
 /* =========================================================================
  * std/env.zc — Heapless Command-Line Arguments (Zero Allocation)
  * ========================================================================= */

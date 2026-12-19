@@ -2,6 +2,8 @@
 // LIFO (laminar), Bipolar (2-colorable overlap), Ring (FIFO window),
 // and Multi-Bipolar / PackedCompact (K_3 3-way overlapping lifetimes).
 
+csource "zclang_ffi_helpers.c"
+
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64)
 }

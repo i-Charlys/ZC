@@ -1,6 +1,8 @@
 // Example 06: Lifetime-annotation-free region inference (including valid DPS return hoisting)
 // and closures (ZcCloArena affine i64 -> i64 combinator, general typed closure, and linear own capture).
 
+csource "zclang_ffi_helpers.c"
+
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64)
 }

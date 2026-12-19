@@ -615,6 +615,7 @@ class _C11Codegen:
         fusion_report: Optional[Any] = None,
         contract_report: Optional[Any] = None,
         contracts_mode: str = "check",
+        trap_assumes: bool = False,
         emit_gpu: Optional[str] = None,
         gpu_bundles_sink: Optional[List[Any]] = None,
         dbsp_report: Optional[Any] = None,
@@ -643,6 +644,7 @@ class _C11Codegen:
             set(contract_report.proved_expr_ids) if contract_report is not None else set()
         )
         self._contracts_mode = contracts_mode
+        self._trap_assumes = trap_assumes
         self._emit_gpu = emit_gpu
         self._gpu_bundles_sink = gpu_bundles_sink
         self.uses_gpu_runtime = bool(getattr(tc, "gpu_loops", None))
@@ -3274,10 +3276,18 @@ class _C11Codegen:
         ]
         if self.backend == "compcert":
             lines.append("#define ZC_BACKEND_COMPCERT 1")
+        if self._trap_assumes:
+            lines.append("#define ZC_TRAP_ASSUMES 1")
         lines.extend(
             [
                 "#if defined(ZC_BACKEND_COMPCERT)",
                 "#  define ZC_ASSUME(cond) ((void)(cond))",
+                "#elif defined(ZC_TRAP_ASSUMES) || defined(ZC_DEBUG) || defined(ZC_TEST)",
+                "#  if defined(__clang__) || defined(__GNUC__)",
+                "#    define ZC_ASSUME(cond) do { if (!(cond)) { __builtin_trap(); } } while (0)",
+                "#  else",
+                "#    define ZC_ASSUME(cond) do { if (!(cond)) { abort(); } } while (0)",
+                "#  endif",
                 "#elif defined(__clang__) || defined(__GNUC__)",
                 "#  define ZC_ASSUME(cond) do { if (!(cond)) { __builtin_unreachable(); } } while (0)",
                 "#elif defined(_MSC_VER)",
@@ -12257,6 +12267,62 @@ class _C11Codegen:
                 const_lo,
                 (const_hi if stmt.inclusive else const_hi - 1) if const_hi is not None else None,
             )
+        # Prove inductive accumulator bounds for simple constant-range `for` loops
+        # (`acc = acc + rhs` / `acc = acc - rhs`) so safe signed arithmetic elides trap checks.
+        if (
+            const_lo is not None
+            and const_hi is not None
+            and stmt.body.tail_expr is None
+            and len(stmt.body.stmts) == 1
+        ):
+            n_iters = (const_hi - const_lo) + (1 if stmt.inclusive else 0)
+            s0 = stmt.body.stmts[0]
+            if (
+                n_iters >= 0
+                and isinstance(s0, AssignStmt)
+                and isinstance(s0.target, IdentExpr)
+                and s0.target.name != stmt.var
+            ):
+                acc_vb = self._lookup_var(s0.target.name)
+                if acc_vb is not None and is_int_type(acc_vb.ty) and isinstance(acc_vb.ty, PrimTy):
+                    acc_ii = parse_int_prim_name(acc_vb.ty.name)
+                    acc_bounds_ty = _INT_TYPE_BOUNDS.get(acc_vb.ty.name)
+                    if acc_ii is not None and acc_ii[0] and acc_bounds_ty is not None:
+                        init_b = pre_for_gs.var_bounds.get(acc_vb.c_name)
+                        step_op: Optional[str] = None
+                        step_rhs: Optional[Expr] = None
+                        if (
+                            s0.op in (None, "=")
+                            and isinstance(s0.value, BinExpr)
+                            and s0.value.op in ("+", "-")
+                            and isinstance(s0.value.left, IdentExpr)
+                            and s0.value.left.name == s0.target.name
+                        ):
+                            step_op = s0.value.op
+                            step_rhs = s0.value.right
+                        elif s0.op in ("+=", "-="):
+                            step_op = s0.op[0]
+                            step_rhs = s0.value
+                        if (
+                            init_b is not None
+                            and init_b[1] is not None
+                            and step_op is not None
+                            and step_rhs is not None
+                            and s0.target.name not in self._collect_free_vars(step_rhs, set())
+                        ):
+                            rr = self._eval_guarded_const_range(step_rhs)
+                            if rr is not None and rr[1] is not None:
+                                r_lo, r_hi = rr
+                                if step_op == "-":
+                                    r_lo, r_hi = -r_hi, -r_lo
+                                t_lo, t_hi = acc_bounds_ty
+                                # Bound valid before AND after each iteration (conservative: n_iters steps).
+                                end_lo = init_b[0] + n_iters * min(0, r_lo)
+                                end_hi = init_b[1] + n_iters * max(0, r_hi)
+                                if t_lo <= end_lo and end_hi <= t_hi:
+                                    # Also verify the final step `end_hi + max(0, r_hi)` fits so `_is_proved_no_signed_overflow` succeeds cleanly.
+                                    if t_lo <= end_lo + min(0, r_lo) and end_hi + max(0, r_hi) <= t_hi:
+                                        self._guard_state.refine_bound(acc_vb.c_name, end_lo, end_hi)
         # Brique 9: Add exact affine loop bounds `start <= c_var <= end - 1` (or `<= end` if inclusive)
         s_aff = self._extract_affine(stmt.start)
         e_aff = self._extract_affine(stmt.end)
@@ -12764,7 +12830,36 @@ class _C11Codegen:
                 return f"((uint64_t){pl} {op} (uint64_t){pr})"
         return f"({pl} {op} {pr})"
 
-    def _emit_bin_c_expr(self, op: str, lhs: str, rhs: str, res_ty: Type) -> str:
+    def _is_proved_no_signed_overflow(
+        self, op: str, left_e: Expr, right_e: Expr, res_ty: Type
+    ) -> bool:
+        """True iff exact interval arithmetic proves signed `op` cannot overflow `res_ty`."""
+        if op not in ("+", "-", "*") or not isinstance(res_ty, PrimTy):
+            return False
+        ii = parse_int_prim_name(res_ty.name)
+        if ii is None or not ii[0]:
+            return False
+        bounds = _INT_TYPE_BOUNDS.get(res_ty.name)
+        if bounds is None:
+            return False
+        t_lo, t_hi = bounds
+        lr = self._eval_guarded_const_range(left_e)
+        rr = self._eval_guarded_const_range(right_e)
+        if lr is None or rr is None or lr[1] is None or rr[1] is None:
+            return False
+        l_lo, l_hi = lr
+        r_lo, r_hi = rr
+        if op == "+":
+            return t_lo <= l_lo + r_lo and l_hi + r_hi <= t_hi
+        if op == "-":
+            return t_lo <= l_lo - r_hi and l_hi - r_lo <= t_hi
+        # op == "*"
+        prods = (l_lo * r_lo, l_lo * r_hi, l_hi * r_lo, l_hi * r_hi)
+        return min(prods) >= t_lo and max(prods) <= t_hi
+
+    def _emit_bin_c_expr(
+        self, op: str, lhs: str, rhs: str, res_ty: Type, *, no_ovf_proved: bool = False
+    ) -> str:
         pl = _paren_operand(lhs)
         pr = _paren_operand(rhs)
         if isinstance(res_ty, FlagsTy):
@@ -12826,6 +12921,13 @@ class _C11Codegen:
                         else:
                             base = f"((uint64_t){pl} {op} (uint64_t){pr})"
                         return self._normalize_int_c(base, res_ty)
+                    if op in ("+", "-", "*", "/", "%") and not no_ovf_proved:
+                        op_fn = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem"}[op]
+                        if width == 64:
+                            return f"zc_rt_i64_{op_fn}_chk((int64_t){pl}, (int64_t){pr})"
+                        if width == 32:
+                            return f"zc_rt_i32_{op_fn}_chk((int32_t){pl}, (int32_t){pr})"
+                        return f"(({c_ty})zc_rt_iW_{op_fn}_chk((int64_t){pl}, (int64_t){pr}, {width}u))"
                     if width < 32:
                         base = f"(({c_ty})((int32_t){pl} {op} (int32_t){pr}))"
                         return self._normalize_int_c(base, res_ty)
@@ -13893,13 +13995,17 @@ class _C11Codegen:
                     if ii is not None:
                         signed, width = ii
                         c_ty = self._c_type(ty)
+                        if signed:
+                            if width == 64:
+                                return f"zc_rt_i64_neg_chk((int64_t)({op_val}))"
+                            if width == 32:
+                                return f"zc_rt_i32_neg_chk((int32_t)({op_val}))"
+                            return f"(({c_ty})zc_rt_iW_neg_chk((int64_t)({op_val}), {width}u))"
                         if width == 32:
                             return f"(({c_ty})(0u - (uint32_t)({op_val})))"
                         if width == 64:
                             return f"(({c_ty})(0ULL - (uint64_t)({op_val})))"
                         u_neg = f"(0ULL - (uint64_t)({op_val}))"
-                        if signed:
-                            return f"(({c_ty})zc_rt_sext_i64({u_neg}, {width}u))"
                         return f"(({c_ty})zc_rt_mask_u64({u_neg}, {width}u))"
                 if ty == F32_TY:
                     return f"(-((float)({op_val})))"
@@ -14084,7 +14190,15 @@ class _C11Codegen:
                 return self._emit_cmp_c_expr(
                     expr.op, lhs, lt_b, rhs, rt_b
                 )
-            return self._emit_bin_c_expr(expr.op, lhs, rhs, res_ty)
+            return self._emit_bin_c_expr(
+                expr.op,
+                lhs,
+                rhs,
+                res_ty,
+                no_ovf_proved=self._is_proved_no_signed_overflow(
+                    expr.op, expr.left, expr.right, res_ty
+                ),
+            )
 
         if isinstance(expr, CastExpr):
             val = self._emit_expr(expr.expr)
@@ -18753,7 +18867,7 @@ class _C11Codegen:
         self._unpack_par_loop_captures(captures, include_env=include_env)
         self._emit_line(f"{slot_struct_name} *zc_slot = &zc_ctx->acc[zc_tid];")
         self._emit_line("zc_slot->len = 0u;")
-        self._emit_line("int64_t zc_elo = zc_ctx->base_lo + zc_lo * INT64_C(256);")
+        self._emit_line("ZC_MAYBE_UNUSED int64_t zc_elo = zc_ctx->base_lo + zc_lo * INT64_C(256);")
         self._emit_line("int64_t zc_ehi = zc_ctx->base_lo + zc_hi * INT64_C(256);")
         self._emit_line("if (zc_ehi > zc_ctx->base_hi) { zc_ehi = zc_ctx->base_hi; }")
 
@@ -20959,6 +21073,7 @@ def emit_c11(
     fusion_report: Optional[Any] = None,
     contract_report: Optional[Any] = None,
     contracts_mode: str = "check",
+    trap_assumes: bool = False,
     emit_gpu: Optional[str] = None,
     gpu_bundles_sink: Optional[List[Any]] = None,
     dbsp_report: Optional[Any] = None,
@@ -20979,6 +21094,7 @@ def emit_c11(
         fusion_report=fusion_report,
         contract_report=contract_report,
         contracts_mode=contracts_mode,
+        trap_assumes=trap_assumes,
         emit_gpu=emit_gpu,
         gpu_bundles_sink=gpu_bundles_sink,
         dbsp_report=dbsp_report,
