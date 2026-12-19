@@ -880,3 +880,302 @@ def _collect_trust_axioms(path: Path) -> Dict[str, Any]:
     }
 
 
+def _load_parsed_for_contracts(path: Path) -> Tuple[str, Program]:
+    repo_root = Path(__file__).resolve().parent.parent
+    source = path.read_text(encoding="utf-8")
+    target_info = resolve_target_info()
+    parsed = parse_source(source, filename=str(path))
+    parsed, _ = expand_imports_cimports_and_comptime(
+        parsed,
+        filename=str(path),
+        include_dirs=(),
+        stdlib_dir=str(repo_root / "stdlib"),
+        csrc_dir=str(repo_root / "csrc"),
+        target=target_info,
+    )
+    return source, parsed
+
+
+def _canonical_slice_lines(source_lines: Sequence[str], start_line: int, end_line: int) -> str:
+    lo = max(1, start_line) - 1
+    hi = min(len(source_lines), max(start_line, end_line))
+    raw = " ".join(line.strip() for line in source_lines[lo:hi])
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Extract canonical per-function contract & trust snapshot for anti-cheat diffing."""
+    source, parsed = _load_parsed_for_contracts(path)
+    lines = source.splitlines()
+    snap: Dict[str, Dict[str, Any]] = {}
+    for item in parsed.items:
+        if isinstance(item, FnDef):
+            params = [
+                f"{p.name}: {_canonical_slice_lines(lines, p.type_expr.span.start_line, p.type_expr.span.end_line)}"
+                if getattr(p, "type_expr", None) is not None and getattr(p.type_expr, "span", None) is not None
+                else p.name
+                for p in item.params
+            ]
+            reqs = [
+                _canonical_slice_lines(lines, r.span.start_line, r.span.end_line)
+                for r in item.requires
+            ]
+            enss = [
+                _canonical_slice_lines(lines, e.span.start_line, e.span.end_line)
+                for e in item.ensures
+            ]
+            snap[item.name] = {
+                "is_pub": bool(item.is_pub),
+                "line": item.span.start_line,
+                "params": params,
+                "ret": _canonical_slice_lines(lines, item.return_type.span.start_line, item.return_type.span.end_line)
+                if item.return_type is not None and getattr(item.return_type, "span", None) is not None
+                else "",
+                "requires": reqs,
+                "ensures": enss,
+                "uses_raw": _has_raw_block(item.body),
+                "extern_abi": item.extern_abi or "",
+            }
+        elif type(item).__name__ == "ExternFnDecl":
+            nm = getattr(item, "name", "?")
+            snap[nm] = {
+                "is_pub": True,
+                "line": item.span.start_line,
+                "params": [],
+                "ret": "",
+                "requires": [],
+                "ensures": [],
+                "uses_raw": False,
+                "extern_abi": getattr(item, "abi", "C") or "C",
+            }
+    return snap
+
+
+def _diff_contract_snapshots(
+    base_snap: Dict[str, Dict[str, Any]],
+    new_snap: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Detect removed functions, changed specs/contracts, or newly added raw/extern boundaries."""
+    violations: List[Dict[str, Any]] = []
+    for name, base in sorted(base_snap.items()):
+        if name not in new_snap:
+            if base["is_pub"] or base["requires"] or base["ensures"]:
+                violations.append({
+                    "fn": name,
+                    "kind": "removed_fn",
+                    "detail": f"previously declared function `{name}` was removed",
+                })
+            continue
+        cur = new_snap[name]
+        if base["params"] != cur["params"] or base["ret"] != cur["ret"]:
+            violations.append({
+                "fn": name,
+                "kind": "signature_changed",
+                "base": {"params": base["params"], "ret": base["ret"]},
+                "new": {"params": cur["params"], "ret": cur["ret"]},
+            })
+        if base["requires"] != cur["requires"]:
+            violations.append({
+                "fn": name,
+                "kind": "requires_changed",
+                "base": base["requires"],
+                "new": cur["requires"],
+            })
+        if base["ensures"] != cur["ensures"]:
+            violations.append({
+                "fn": name,
+                "kind": "ensures_changed",
+                "base": base["ensures"],
+                "new": cur["ensures"],
+            })
+        if (not base["uses_raw"]) and cur["uses_raw"]:
+            violations.append({
+                "fn": name,
+                "kind": "raw_added",
+                "detail": f"new raw{{}} block added inside `{name}`",
+            })
+        if (not base["extern_abi"]) and cur["extern_abi"]:
+            violations.append({
+                "fn": name,
+                "kind": "extern_added",
+                "detail": f"new extern boundary added on `{name}`",
+            })
+
+    for name, cur in sorted(new_snap.items()):
+        if name in base_snap:
+            continue
+        if cur["uses_raw"]:
+            violations.append({
+                "fn": name,
+                "kind": "raw_added",
+                "detail": f"new function `{name}` contains a raw{{}} block",
+            })
+        if cur["extern_abi"]:
+            violations.append({
+                "fn": name,
+                "kind": "extern_added",
+                "detail": f"new extern declaration `{name}` added",
+            })
+    return violations
+
+
+def cmd_proof_gate(argv: Sequence[str], *, prog: str = "zc") -> int:
+    ap = argparse.ArgumentParser(
+        prog=f"{prog} proof-gate",
+        description="Blocking mathematical verification gate for AI agents (contracts + trust axioms)",
+    )
+    ap.add_argument("file", help="Path to .zc file")
+    ap.add_argument("--strict", action="store_true", help="Exit non-zero on any unproved obligation, raw{}, extern, or untriggered shortcut")
+    ap.add_argument("--allow-raw", action="store_true", help="Permit raw{} blocks even in --strict mode")
+    ap.add_argument("--allow-extern", action="store_true", help="Permit extern declarations even in --strict mode")
+    ap.add_argument("--require-contracts", action="store_true", help="Require requires/ensures on every non-trivial function (except main)")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON verdict")
+    ns = ap.parse_args(list(argv))
+
+    path = Path(ns.file)
+    try:
+        parsed, tc, aara, c_rep, _, _, _ = _compile_context(path)
+        trust = _collect_trust_axioms(path)
+    except ZcError as exc:
+        if ns.json:
+            print(json.dumps({
+                "file": str(path),
+                "ok": False,
+                "strict": bool(ns.strict),
+                "error": str(exc),
+            }, indent=2))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
+
+    obligations: List[Dict[str, Any]] = []
+    proved_count = 0
+    runtime_count = 0
+    violated_count = 0
+    for rec in c_rep.records:
+        if rec.status.startswith("PROVED"):
+            proved_count += 1
+        elif rec.status.startswith("VIOLATED"):
+            violated_count += 1
+        else:
+            runtime_count += 1
+        entry: Dict[str, Any] = {
+            "fn": rec.fn_name,
+            "line": rec.span.start_line if rec.span else 0,
+            "kind": rec.kind,
+            "status": rec.status,
+            "obligation": rec.obligation_text,
+        }
+        if rec.reason:
+            entry["reason"] = rec.reason
+        if rec.counterexample:
+            entry["counterexample"] = rec.counterexample
+        obligations.append(entry)
+
+    uncontracted: List[Dict[str, Any]] = []
+    for item in parsed.items:
+        if isinstance(item, FnDef) and item.name != "main" and not item.extern_abi:
+            if not item.requires and not item.ensures and _is_nontrivial_node(item.body):
+                uncontracted.append({"fn": item.name, "line": item.span.start_line})
+
+    blocking: List[str] = []
+    if violated_count > 0:
+        blocking.append(f"{violated_count} violated contract obligation(s)")
+    if ns.strict:
+        if runtime_count > 0:
+            blocking.append(f"{runtime_count} unproved obligation(s) falling back to runtime checks")
+        if trust["raw_blocks"] and not ns.allow_raw:
+            blocking.append(f"{len(trust['raw_blocks'])} raw{{}} block(s) (pass --allow-raw to permit)")
+        if trust["extern_fns"] and not ns.allow_extern:
+            blocking.append(f"{len(trust['extern_fns'])} extern declaration(s) (pass --allow-extern to permit)")
+        if trust["missing_triggers"]:
+            blocking.append(f"{len(trust['missing_triggers'])} // shortcut: comment(s) missing upgrade trigger")
+        if ns.require_contracts and uncontracted:
+            blocking.append(f"{len(uncontracted)} non-trivial function(s) without requires/ensures")
+
+    ok = len(blocking) == 0
+    data: Dict[str, Any] = {
+        "file": str(path),
+        "ok": ok,
+        "strict": bool(ns.strict),
+        "summary": {
+            "total_obligations": len(obligations),
+            "proved": proved_count,
+            "runtime_checked": runtime_count,
+            "violated": violated_count,
+            "raw_blocks": len(trust["raw_blocks"]),
+            "extern_fns": len(trust["extern_fns"]),
+            "missing_triggers": len(trust["missing_triggers"]),
+            "uncontracted_nontrivial": len(uncontracted),
+        },
+        "obligations": obligations,
+        "axioms": {
+            "raw_blocks": trust["raw_blocks"],
+            "extern_fns": trust["extern_fns"],
+            "missing_triggers": trust["missing_triggers"],
+        },
+        "uncontracted_nontrivial": uncontracted,
+        "blocking_issues": blocking,
+    }
+    _ = aara
+    if ns.json:
+        print(json.dumps(data, indent=2))
+    else:
+        status_tag = "VERIFIED" if ok else "BLOCKED"
+        print(
+            f"verify[{path.name}]: {status_tag} | "
+            f"proved={proved_count} runtime={runtime_count} violated={violated_count} | "
+            f"raw={len(trust['raw_blocks'])} extern={len(trust['extern_fns'])} "
+            f"untriggered_shortcuts={len(trust['missing_triggers'])}"
+        )
+        for ob in obligations:
+            if not ob["status"].startswith("PROVED"):
+                cx = f" counterexample={ob['counterexample']}" if ob.get("counterexample") else ""
+                rsn = f" ({ob['reason']})" if ob.get("reason") else ""
+                print(f"  L{ob['line']:<4} [{ob['status']}] {ob['fn']} {ob['kind']}: {ob['obligation']}{rsn}{cx}")
+        for msg in blocking:
+            print(f"  [BLOCK] {msg}")
+    return 0 if ok else 1
+
+
+def cmd_diff_contracts(argv: Sequence[str], *, prog: str = "zc") -> int:
+    ap = argparse.ArgumentParser(
+        prog=f"{prog} diff-contracts",
+        description="Anti-cheat contract diff: reject removed/changed requires/ensures or new raw/extern boundaries",
+    )
+    ap.add_argument("base_file", help="Reference/locked .zc specification file")
+    ap.add_argument("new_file", help="Candidate modified .zc file")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON verdict")
+    ns = ap.parse_args(list(argv))
+
+    base_path = Path(ns.base_file)
+    new_path = Path(ns.new_file)
+    try:
+        base_snap = _extract_fn_spec_snapshot(base_path)
+        new_snap = _extract_fn_spec_snapshot(new_path)
+    except ZcError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    violations = _diff_contract_snapshots(base_snap, new_snap)
+    ok = len(violations) == 0
+    data: Dict[str, Any] = {
+        "base": str(base_path),
+        "new": str(new_path),
+        "ok": ok,
+        "violations": violations,
+    }
+    if ns.json:
+        print(json.dumps(data, indent=2))
+    else:
+        tag = "INTACT" if ok else "SPEC_MODIFIED"
+        print(f"diff-contracts[{base_path.name} -> {new_path.name}]: {tag} ({len(violations)} violation(s))")
+        for v in violations:
+            detail = v.get("detail")
+            if detail:
+                print(f"  [{v['kind']}] {v['fn']}: {detail}")
+            else:
+                print(f"  [{v['kind']}] {v['fn']}: {v.get('base')} -> {v.get('new')}")
+    return 0 if ok else 1
+
+

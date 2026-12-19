@@ -5104,6 +5104,14 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             from zclang.oracle import cmd_arxiv
 
             return cmd_arxiv(raw_argv[1:], prog=cli_prog)
+        if sub == "proof-gate":
+            from zclang.oracle import cmd_proof_gate
+
+            return cmd_proof_gate(raw_argv[1:], prog=cli_prog)
+        if sub == "diff-contracts":
+            from zclang.oracle import cmd_diff_contracts
+
+            return cmd_diff_contracts(raw_argv[1:], prog=cli_prog)
         if sub == "pack":
             return cmd_pack(raw_argv[1:], prog=cli_prog)
         if sub == "mem-plan":

@@ -268,6 +268,101 @@ fn main() -> i32 { return sneaky(1) }
         assert "2 trusted boundary(ies)" in r_u.stdout
 
 
+def test_verify_strict_and_json() -> None:
+    clean_src = """\
+pub fn clamp_pos(x: i64) -> i64
+    requires(x >= 0)
+    ensures(result >= 0)
+{
+    if x > 100 => return 100
+    return x
+}
+
+fn main() -> i32 {
+    _ := clamp_pos(10)
+    return 0
+}
+"""
+    unsafe_src = """\
+// shortcut: no trigger here
+pub fn danger(x: i64) -> i64 {
+    raw { return x }
+}
+
+fn main() -> i32 {
+    _ := danger(1)
+    return 0
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_verify_") as td:
+        p_clean = Path(td) / "clean.zc"
+        p_clean.write_text(clean_src, encoding="utf-8")
+        r_ok = _run_zc("proof-gate", str(p_clean), "--strict", "--require-contracts", "--json")
+        assert r_ok.returncode == 0, f"expected strict verify pass:\n{r_ok.stdout}\n{r_ok.stderr}"
+        d_ok = json.loads(r_ok.stdout)
+        assert d_ok["ok"] is True, d_ok
+        assert d_ok["summary"]["raw_blocks"] == 0
+        assert d_ok["summary"]["violated"] == 0
+
+        p_unsafe = Path(td) / "unsafe.zc"
+        p_unsafe.write_text(unsafe_src, encoding="utf-8")
+        r_bad = _run_zc("proof-gate", str(p_unsafe), "--strict", "--json")
+        assert r_bad.returncode == 1, f"expected strict verify block:\n{r_bad.stdout}"
+        d_bad = json.loads(r_bad.stdout)
+        assert d_bad["ok"] is False, d_bad
+        assert d_bad["summary"]["raw_blocks"] == 1
+        assert d_bad["summary"]["missing_triggers"] == 1
+        assert len(d_bad["blocking_issues"]) >= 2
+
+        r_hum = _run_zc("proof-gate", str(p_unsafe), "--strict")
+        assert r_hum.returncode == 1
+        assert "BLOCKED" in r_hum.stdout and "[BLOCK]" in r_hum.stdout
+
+
+def test_diff_contracts_anti_cheat() -> None:
+    base_src = """\
+pub fn safe_inc(x: i64) -> i64
+    requires(x >= 0)
+    ensures(result >= x)
+{
+    return x + 1
+}
+"""
+    same_spec_src = """\
+pub fn safe_inc(x: i64) -> i64
+    requires(x >= 0)
+    ensures(result >= x)
+{
+    return x + 2
+}
+"""
+    cheated_src = """\
+pub fn safe_inc(x: i64) -> i64
+    requires(x >= 10)
+    ensures(result >= 0)
+{
+    raw { return x }
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="zc_diffc_") as td:
+        p_base = Path(td) / "base.zc"
+        p_same = Path(td) / "same.zc"
+        p_cheat = Path(td) / "cheat.zc"
+        p_base.write_text(base_src, encoding="utf-8")
+        p_same.write_text(same_spec_src, encoding="utf-8")
+        p_cheat.write_text(cheated_src, encoding="utf-8")
+
+        r_ok = _run_zc("diff-contracts", str(p_base), str(p_same), "--json")
+        assert r_ok.returncode == 0, f"expected intact spec:\n{r_ok.stdout}\n{r_ok.stderr}"
+        assert json.loads(r_ok.stdout)["ok"] is True
+
+        r_bad = _run_zc("diff-contracts", str(p_base), str(p_cheat), "--json")
+        assert r_bad.returncode == 1, f"expected spec violation:\n{r_bad.stdout}"
+        d_bad = json.loads(r_bad.stdout)
+        kinds = {v["kind"] for v in d_bad["violations"]}
+        assert {"requires_changed", "ensures_changed", "raw_added"} <= kinds, d_bad
+
+
 def main() -> int:
     tests = [
         test_zero_floats_in_oracle,
@@ -277,6 +372,8 @@ def main() -> int:
         test_query_debt_and_similar,
         test_lean_levels_and_check_flag,
         test_query_axioms_and_trust,
+        test_verify_strict_and_json,
+        test_diff_contracts_anti_cheat,
     ]
     print(f"Running {len(tests)} AI/human oracle CLI tests...")
     for t in tests:
