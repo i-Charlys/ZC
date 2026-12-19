@@ -4765,8 +4765,55 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
 
     c_path = Path(ns.file)
     if not c_path.is_file():
-        print(f"{prog} lift: error[E0002]: C input file not found: `{c_path}`", file=sys.stderr)
+        print(f"{prog} lift: error[E0002]: input file not found: `{c_path}`", file=sys.stderr)
         return EXIT_CLI_IO
+
+    if c_path.suffix.lower() == ".rs":
+        from zclang.rust_lift import (
+            RustLiftError,
+            format_rust_lift_report,
+            lift_rust_file,
+            verify_rust_lifted_equivalence,
+        )
+
+        try:
+            rres = lift_rust_file(c_path, allow_raw=bool(ns.allow_raw))
+        except (RustLiftError, OSError) as exc:
+            print(f"{prog} lift: error[E0001]: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+
+        if ns.out_zc is not None:
+            out_path = Path(ns.out_zc)
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(rres.zc_source, encoding="utf-8")
+            except OSError as exc:
+                print(f"{prog} lift: error[E0002]: cannot write `{out_path}`: {exc}", file=sys.stderr)
+                return EXIT_CLI_IO
+            if ns.report:
+                print(format_rust_lift_report(rres.report))
+        else:
+            sys.stdout.write(rres.zc_source)
+            if ns.report:
+                print(format_rust_lift_report(rres.report), file=sys.stderr)
+
+        if ns.verify:
+            vres = verify_rust_lifted_equivalence(
+                c_path,
+                rres.zc_source,
+                allow_raw=bool(ns.allow_raw),
+            )
+            v_stream = sys.stdout if ns.out_zc is not None else sys.stderr
+            if vres.passed:
+                print(
+                    f"{prog} lift --verify: PASS (`{c_path.name}`: bit-identical rc={vres.zc_rc} vs rustc)",
+                    file=v_stream,
+                )
+                return EXIT_OK
+            for err in vres.errors:
+                print(f"{prog} lift --verify: error: {err}", file=sys.stderr)
+            return EXIT_CLI_IO
+        return EXIT_OK
 
     # Strictly lazy-import `zclang.c_lift` inside `cmd_lift` so `zc --version`/`zc doctor` stay fast!
     from zclang.c_lift import (

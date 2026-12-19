@@ -113,6 +113,17 @@ def default_c11_typedefs() -> Dict[str, CType]:
         "uint32_t": CType.prim("u32", c_name="uint32_t"),
         "int64_t": CType.prim("i64", c_name="int64_t"),
         "uint64_t": CType.prim("u64", c_name="uint64_t"),
+        # Standard x86 SIMD vector typedefs (<immintrin.h> / <emmintrin.h>)
+        "__m64": CType.prim("u64", c_name="__m64"),
+        "__m128": CType.prim("u128", c_name="__m128"),
+        "__m128i": CType.prim("u128", c_name="__m128i"),
+        "__m128d": CType.prim("u128", c_name="__m128d"),
+        "__m256": CType.prim("u128", c_name="__m256"),
+        "__m256i": CType.prim("u128", c_name="__m256i"),
+        "__m256d": CType.prim("u128", c_name="__m256d"),
+        "__m512": CType.prim("u128", c_name="__m512"),
+        "__m512i": CType.prim("u128", c_name="__m512i"),
+        "__m512d": CType.prim("u128", c_name="__m512d"),
         # <stdint.h> least/fast/max/ptr
         "int_least8_t": CType.prim("i8", c_name="int_least8_t"),
         "uint_least8_t": CType.prim("u8", c_name="uint_least8_t"),
@@ -481,6 +492,9 @@ _C_KEYWORDS: Set[str] = {
     "__int16",
     "__int32",
     "__int64",
+    "__int128",
+    "__int128_t",
+    "__uint128_t",
     "__asm__",
     "__asm",
     "asm",
@@ -1474,6 +1488,9 @@ _TYPE_SPEC_KWS = {
     "__int16",
     "__int32",
     "__int64",
+    "__int128",
+    "__int128_t",
+    "__uint128_t",
     "struct",
     "union",
     "enum",
@@ -2068,6 +2085,10 @@ class _CParser:
             return CType.prim("u32" if has_unsigned else "i32", c_name=raw_name)
         if "__int64" in words:
             return CType.prim("u64" if has_unsigned else "i64", c_name=raw_name)
+        if "__int128" in words or "__int128_t" in words:
+            return CType.prim("u128" if has_unsigned else "i128", c_name=raw_name)
+        if "__uint128_t" in words:
+            return CType.prim("u128", c_name=raw_name)
         if has_float:
             return CType.prim("f32", c_name=raw_name)
         if has_double:

@@ -38,6 +38,8 @@ _PRIM_SPEC: Dict[str, Tuple[int, Optional[bool], int]] = {
     "u32": (32, False, 4),
     "i64": (64, True, 8),
     "u64": (64, False, 8),
+    "i128": (128, True, 16),
+    "u128": (128, False, 16),
     "usize": (64, False, 8),
     "isize": (64, True, 8),
     "f32": (32, None, 4),
@@ -47,7 +49,7 @@ _PRIM_SPEC: Dict[str, Tuple[int, Optional[bool], int]] = {
 }
 
 INT_KINDS = frozenset(
-    {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "usize", "isize"}
+    {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128", "usize", "isize"}
 )
 FLOAT_KINDS = frozenset({"f32", "f64"})
 SCALAR_KINDS = frozenset(_PRIM_SPEC.keys())

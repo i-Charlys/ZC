@@ -78,6 +78,7 @@ WRAP_MALLOC_TARGETS = [
     "test_clifford_vq",
     "test_frame_sync_v1",
     "test_late_reproj_v2",
+    "test_plat_state",
 ]
 
 # Tests that require Linux-specific kernel APIs / POSIX fork / ELF tooling.
