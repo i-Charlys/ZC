@@ -1407,6 +1407,8 @@ def _filter_gcc_e_output_with_sys_typedefs(
     include_stack: List[bool] = []
     in_builtin = False
     in_current_sys_marker = False
+    sys_keep_active = False
+    sys_keep_depth = 0
     target_norm: Optional[str] = _norm_fs_path(target_path) if target_path else None
 
     for line in pp_text.replace("\r\n", "\n").split("\n"):
@@ -1454,10 +1456,31 @@ def _filter_gcc_e_output_with_sys_typedefs(
             continue
         in_system_header = in_builtin or in_current_sys_marker or any(include_stack)
         if not in_system_header:
+            sys_keep_active = False
+            sys_keep_depth = 0
             out_lines.append(line)
-        else:
-            sys_lines.append(line)
-            out_lines.append("")
+            continue
+        sys_lines.append(line)
+        stripped = line.strip()
+        if not sys_keep_active:
+            # System headers contribute type information only: keep `typedef` and
+            # `struct`/`union`/`enum` declarations so `size_t`/`FILE`/`uint8_t` resolve,
+            # drop their function declarations and definitions.
+            if not (stripped.startswith("typedef") or re.match(r"^(struct|union|enum)", stripped)):
+                out_lines.append("")
+                continue
+            sys_keep_active = True
+            sys_keep_depth = 0
+        sys_keep_depth += (
+            line.count("{")
+            - line.count("}")
+            + line.count("(")
+            - line.count(")")
+        )
+        out_lines.append(line)
+        if sys_keep_depth <= 0 and stripped.endswith((";", "}")):
+            sys_keep_active = False
+            sys_keep_depth = 0
 
     sys_td_names: Set[str] = set()
     sys_blob = "\n".join(sys_lines)
