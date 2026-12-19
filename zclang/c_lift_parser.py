@@ -20,7 +20,7 @@ Features:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -1132,9 +1132,6 @@ def harvest_fn_macros(
             parser.expect("OP", ")")
         except (CLiftParseError, RecursionError):
             continue
-        extra = _macro_body_idents(body) - set(params) - _MACRO_BODY_ALLOWED
-        if len(extra) > 1:
-            continue
         found.append(CFnMacro(name=match.group(1), params=params, body=body))
 
     for match in _OBJECT_ALIAS_RE.finditer(source):
@@ -1167,6 +1164,36 @@ def harvest_init_macros(
         except (CLiftParseError, RecursionError):
             continue
         if parser.cur.kind != "EOF" or _macro_body_idents(body) - set(params) - _MACRO_BODY_ALLOWED:
+            continue
+        found[match.group(1)] = CFnMacro(name=match.group(1), params=params, body=body)
+    return found
+
+
+def harvest_stmt_macros(
+    source: str,
+    *,
+    typedefs: Dict[str, CType],
+    const_env: Dict[str, int],
+) -> Dict[str, CFnMacro]:
+    """Harvest `#define NAME(args) for(...)` control macros (`cJSON_ArrayForEach(el, arr)`)."""
+    found: Dict[str, CFnMacro] = {}
+    for match in _FN_MACRO_RE.finditer(source):
+        body_src = re.sub(r"/\*.*?\*/", "", match.group(3))
+        body_src = re.sub(r"//.*$", "", body_src).strip()
+        params = tuple(p.strip() for p in match.group(2).split(",") if p.strip())
+        if not params or not body_src or body_src.endswith("\\"):
+            continue
+        try:
+            stmt_src = body_src if body_src.endswith((";", "}")) else body_src + " ;"
+            parser = _CParser(_tokenize_c(stmt_src), typedefs=typedefs, const_env=const_env)
+            body = parser._parse_stmt()
+        except (CLiftParseError, RecursionError):
+            continue
+        if parser.cur.kind != "EOF":
+            continue
+        if not isinstance(body, (CFor, CWhile)) or not isinstance(body.body, CEmptyStmt):
+            continue
+        if _macro_body_idents(body) - set(params) - _MACRO_BODY_ALLOWED:
             continue
         found[match.group(1)] = CFnMacro(name=match.group(1), params=params, body=body)
     return found
@@ -1668,9 +1695,11 @@ class _CParser:
         typedefs: Optional[Dict[str, CType]] = None,
         const_env: Optional[Dict[str, int]] = None,
         init_macros: Optional[Dict[str, CFnMacro]] = None,
+        stmt_macros: Optional[Dict[str, CFnMacro]] = None,
     ) -> None:
         self.tokens = tokens
         self.init_macros: Dict[str, CFnMacro] = init_macros if init_macros is not None else {}
+        self.stmt_macros: Dict[str, CFnMacro] = stmt_macros if stmt_macros is not None else {}
         self.pos = 0
         self.filename = filename
         # Scoped symbol tables: value is CType for typedef, None for shadowed local variable
@@ -2827,6 +2856,13 @@ class _CParser:
         # (`STBI__IDCT_1D(...)`, `cJSON_ArrayForEach(x, a) { ... }`).
         if not (self.cur.kind == "OP" and self.cur.value == ";"):
             callee = expr.callee if isinstance(expr, CCall) else None
+            if isinstance(callee, CIdent):
+                control = self.stmt_macros.get(callee.name)
+                if control is not None and len(control.params) == len(expr.args):
+                    expanded = subst_macro_idents(control.body, dict(zip(control.params, expr.args)))
+                    if isinstance(expanded, (CFor, CWhile)):
+                        return replace(expanded, body=self._parse_stmt())
+                    return expanded  # type: ignore[return-value]
             if isinstance(callee, CIdent) and (
                 callee.name.isupper() or (self.cur.kind == "OP" and self.cur.value == "{")
             ):
@@ -3527,6 +3563,7 @@ def parse_c_source(
         typedefs=typedefs,
         const_env=const_env,
         init_macros=harvest_init_macros(source, typedefs=typedefs, const_env=const_env),
+        stmt_macros=harvest_stmt_macros(source, typedefs=typedefs, const_env=const_env),
     )
     parser.parse_translation_unit()
 

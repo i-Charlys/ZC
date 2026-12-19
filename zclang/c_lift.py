@@ -2864,6 +2864,9 @@ class CLifter:
 # ---------------------------------------------------------------------------
 
 
+_BYTESWAP_WIDTHS = {"_byteswap_ushort": 16, "_byteswap_ulong": 32, "_byteswap_uint64": 64}
+
+
 class _FnEmitter:
     """Emits one C function (or higher-order specialization) to canonical ZC."""
 
@@ -5713,6 +5716,22 @@ class _FnEmitter:
             return f"(({av}) != ({av}))", "bool"
         if cname == "__builtin_constant_p" and len(expr.args) == 1:
             return "false", "bool"
+        if cname in _BYTESWAP_WIDTHS and len(expr.args) == 1:
+            arg = expr.args[0]
+            if isinstance(arg, (CIdent, CMember, CIndex, CIntLit)):
+                av, _ = self._emit_expr(arg)
+                width = _BYTESWAP_WIDTHS[cname]
+                terms = []
+                for byte_idx in range(width // 8):
+                    part = f"((u64({av}) >> {width - 8 - byte_idx * 8}u64) & 0xFFu64)"
+                    if byte_idx:
+                        part = f"({part} << {byte_idx * 8}u64)"
+                    terms.append(part)
+                return f"u{width}({' | '.join(terms)})", f"u{width}"
+        if cname in ("abs", "labs", "llabs", "imaxabs") and len(expr.args) == 1:
+            if isinstance(expr.args[0], (CIdent, CMember, CIndex, CIntLit)):
+                av, _ = self._emit_expr_coerced(expr.args[0], "i64")
+                return f"(if {av} < 0i64 {{ 0i64 - {av} }} else {{ {av} }})", "i64"
         if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert", "assert", "_assert"):
             return "0", "i32"
         if cname in ("__builtin_expect",):
