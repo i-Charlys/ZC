@@ -236,6 +236,94 @@ int main(void) {
     )
 
 
+def _check_flat_trap(name: str, c_src: str) -> None:
+    import subprocess, tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory(prefix=f"zc_flat_trap_{name}_") as td:
+        zc_file = Path(td) / f"{name}.zc"
+        zc_exe = Path(td) / f"{name}_zc"
+        zc_src = lift_c_flat_source(c_src, filename=f"{name}.c")
+        zc_file.write_text(zc_src, encoding="utf-8")
+        comp = subprocess.run(["./bin/zc", "--strict-syntax", str(zc_file), "-o", str(zc_exe)], capture_output=True, text=True)
+        assert comp.returncode == 0, f"{name} compile failed: {comp.stderr}"
+        run = subprocess.run([str(zc_exe)], capture_output=True, text=True)
+        assert run.returncode != 0 and "zclang runtime trap" in run.stderr, (
+            f"{name} expected runtime trap, got rc={run.returncode} out={run.stdout!r} err={run.stderr!r}"
+        )
+
+
+def test_flat_adversarial_safety_and_abi() -> None:
+    _check_flat_parity(
+        "flat_adv_abi",
+        """
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { int a; int b; } Pair;
+static void mutate_copy(Pair p) { p.a = 999; p.b = 888; }
+static Pair make_pair(int a, int b) { Pair p = {a, b}; return p; }
+struct BF { unsigned a : 3; unsigned b : 5; int c : 4; };
+
+int main(void) {
+    Pair x = {1, 2};
+    mutate_copy(x);
+    Pair (*fp)(int, int) = make_pair;
+    Pair r = fp(10, 20);
+    struct BF s = { 5, 19, -3 };
+    float z = -0.0f;
+    uint32_t zb = 0;
+    memcpy(&zb, &z, 4);
+    char *e = 0;
+    double inf_v = strtod("inf", &e);
+    double hex_v = strtod("0x1.8p+1", &e);
+    void *a = malloc(40000);
+    void *b = malloc(40000);
+    free(a);
+    free(b);
+    void *c = malloc(200000);
+    int c_ok = (c != 0);
+    free(c);
+    printf("x=%d,%d r=%d,%d bf=%u,%u,%d,%zu zb=%08x inf=%d hex=%d c=%d\\n",
+           x.a, x.b, r.x, r.y, s.a, s.b, s.c, sizeof(s), zb, (inf_v > 1e300), (int)hex_v, c_ok);
+    return 0;
+}
+""".replace("r.x, r.y", "r.a, r.b"),
+    )
+
+
+def test_flat_runtime_traps() -> None:
+    _check_flat_trap(
+        "stack_heap_guard",
+        """
+#include <stdlib.h>
+#include <string.h>
+static void touch_stack(void) {
+    unsigned char big[200000];
+    memset(big, 0xAA, sizeof(big));
+}
+int main(void) {
+    unsigned char *h = (unsigned char *)malloc(64);
+    touch_stack();
+    free(h);
+    return 0;
+}
+""",
+    )
+    _check_flat_trap(
+        "loop_exhaustion",
+        """
+int main(void) {
+    long long s = 0;
+    for (int i = 0; i < 1100000; i++) s += 1;
+    return (int)s;
+}
+""",
+    )
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -243,6 +331,8 @@ def main() -> int:
         test_flat_mem_ops_and_linked_list,
         test_flat_allocator_fnptrs_and_sccs,
         test_flat_f32_struct_byval_and_for_continue,
+        test_flat_adversarial_safety_and_abi,
+        test_flat_runtime_traps,
     ]
     for fn in tests:
         fn()

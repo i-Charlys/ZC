@@ -333,51 +333,82 @@ class FlatLayout:
             al = max((self.align_of(f.type) for f in fields), default=1)
             return _align_up(sz, al)
         if ty.kind == "struct":
-            fields = self._fields_of(ty)
-            if not fields:
-                return 8
-            off = 0
-            max_al = 1
-            for f in fields:
-                fa = self.align_of(f.type)
-                fs = self.sizeof_type(f.type)
-                max_al = max(max_al, fa)
-                off = _align_up(off, fa) + fs
-            return _align_up(off, max_al)
+            sz, _al, _entries = self._compute_struct_layout(ty)
+            return sz
         return 8
 
-    def field_info(self, ty: CType, field_name: str) -> Optional[Tuple[int, CType]]:
-        """Return `(byte_offset, field_ctype)` for `field_name` in struct/union `ty`."""
+    def _compute_struct_layout(self, ty: CType) -> Tuple[int, int, Dict[str, Tuple[int, CType, Optional[int], Optional[int]]]]:
+        """Compute System V ABI struct layout including packed bitfields."""
+        fields = self._fields_of(ty)
+        if not fields:
+            return 8, 8, {}
+        entries: Dict[str, Tuple[int, CType, Optional[int], Optional[int]]] = {}
+        bit_cursor = 0
+        max_al = 1
+        for f in fields:
+            fa = self.align_of(f.type)
+            fs = self.sizeof_type(f.type)
+            if fa > max_al:
+                max_al = fa
+            if f.bitfield_width is not None:
+                w = f.bitfield_width
+                unit_bits = max(1, fs) * 8
+                if w == 0:
+                    bit_cursor = _align_up(bit_cursor, unit_bits)
+                    continue
+                unit_start = (bit_cursor // unit_bits) * unit_bits
+                if bit_cursor + w > unit_start + unit_bits:
+                    bit_cursor = unit_start + unit_bits
+                    unit_start = bit_cursor
+                byte_off = unit_start // 8
+                bit_off = bit_cursor - unit_start
+                if f.name:
+                    entries[f.name] = (byte_off, f.type, bit_off, w)
+                bit_cursor += w
+            else:
+                byte_off = _align_up((bit_cursor + 7) // 8, fa)
+                if f.name:
+                    entries[f.name] = (byte_off, f.type, None, None)
+                if f.is_anonymous and f.type.kind in ("struct", "union"):
+                    sub_fields = self._fields_of(f.type)
+                    for sf in sub_fields:
+                        sub_bf = self.bitfield_info(f.type, sf.name)
+                        if sub_bf is not None and sf.name:
+                            entries[sf.name] = (byte_off + sub_bf[0], sub_bf[1], sub_bf[2], sub_bf[3])
+                bit_cursor = (byte_off + fs) * 8
+        total_sz = _align_up((bit_cursor + 7) // 8, max_al)
+        return total_sz, max_al, entries
+
+    def bitfield_info(self, ty: CType, field_name: str) -> Optional[Tuple[int, CType, Optional[int], Optional[int]]]:
+        """Return `(byte_offset, field_ctype, bit_offset, bit_width)` for `field_name`."""
         fields = self._fields_of(ty)
         if not fields:
             return None
         if ty.kind == "union":
             for f in fields:
                 if f.name == field_name:
-                    return 0, f.type
+                    bw = f.bitfield_width
+                    bo = 0 if bw is not None else None
+                    return 0, f.type, bo, bw
                 if f.is_anonymous and f.type.kind in ("struct", "union"):
-                    sub = self.field_info(f.type, field_name)
+                    sub = self.bitfield_info(f.type, field_name)
                     if sub is not None:
                         return sub
             return None
-        off = 0
-        for f in fields:
-            fa = self.align_of(f.type)
-            fs = self.sizeof_type(f.type)
-            off = _align_up(off, fa)
-            if f.name == field_name:
-                return off, f.type
-            if f.is_anonymous and f.type.kind in ("struct", "union"):
-                sub = self.field_info(f.type, field_name)
-                if sub is not None:
-                    return off + sub[0], sub[1]
-            off += fs
-        return None
+        _sz, _al, entries = self._compute_struct_layout(ty)
+        return entries.get(field_name)
+
+    def field_info(self, ty: CType, field_name: str) -> Optional[Tuple[int, CType]]:
+        """Return `(byte_offset, field_ctype)` for `field_name` in struct/union `ty`."""
+        info = self.bitfield_info(ty, field_name)
+        if info is None:
+            return None
+        return info[0], info[1]
 
 
 _FLAT_MEM_RUNTIME = """
 struct _ZcFlatMem {
-    data: u8[262144],
+    data: u8[524288],
     sp: u64,
     heap_ptr: u64,
     heap_end: u64,
@@ -385,10 +416,10 @@ struct _ZcFlatMem {
 
 fn _zc_flat_mem_new() -> _ZcFlatMem {
     return _ZcFlatMem {
-        data: [0u8; 262144],
+        data: [0u8; 524288],
         sp: 16u64,
-        heap_ptr: 131072u64,
-        heap_end: 262144u64,
+        heap_ptr: 196608u64,
+        heap_end: 524288u64,
     }
 }
 
@@ -396,7 +427,11 @@ fn _zc_flat_alloca(m: &_ZcFlatMem, size: u64, align: u64) -> u64 {
     a: u64 := (align > 1u64) ? align : 1u64
     rem: u64 := m.sp % a
     aligned: u64 := (rem == 0u64) ? m.sp : (m.sp +% (a -% rem))
-    m.sp = aligned +% ((size > 0u64) ? size : 1u64)
+    next_sp: u64 := aligned +% ((size > 0u64) ? size : 1u64)
+    if next_sp > 196608u64 || next_sp < aligned {
+        _zc_flat_trap()
+    }
+    m.sp = next_sp
     return aligned
 }
 
@@ -404,7 +439,7 @@ fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u64 {
     req: u64 := (size > 0u64) ? size : 1u64
     rem: u64 := req % 16u64
     asz: u64 := (rem == 0u64) ? req : (req +% (16u64 -% rem))
-    cur: u64 := 131072u64
+    cur: u64 := 196608u64
     for _fl_i in 0..8192 {
         if cur >= m.heap_ptr {
             stop
@@ -420,7 +455,7 @@ fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u64 {
         }
         cur = cur +% 16u64 +% bsz
     }
-    if (m.heap_ptr +% 16u64 +% asz) > m.heap_end {
+    if (m.heap_ptr +% 16u64 +% asz) > m.heap_end || (m.heap_ptr +% 16u64 +% asz) < m.heap_ptr {
         return 0u64
     }
     hdr: u64 := m.heap_ptr
@@ -443,11 +478,44 @@ fn _zc_flat_calloc(m: &_ZcFlatMem, nmemb: u64, size: u64) -> u64 {
 }
 
 fn _zc_flat_free(m: &_ZcFlatMem, paddr: u64) {
-    if paddr < 131088u64 {
+    if paddr < 196624u64 || paddr >= m.heap_ptr {
         return
     }
     hdr: u64 := paddr -% 16u64
     write_u64_le(m.data, i64(hdr +% 8u64), 0u64)
+    // Coalesce consecutive free blocks and rewind heap_ptr when the tail is free
+    cur: u64 := 196608u64
+    last_used_end: u64 := 196608u64
+    for _cf_i in 0..8192 {
+        if cur >= m.heap_ptr {
+            stop
+        }
+        bsz: u64 := read_u64_le(m.data, i64(cur))
+        in_use: u64 := read_u64_le(m.data, i64(cur +% 8u64))
+        if bsz == 0u64 {
+            stop
+        }
+        nxt: u64 := cur +% 16u64 +% bsz
+        if in_use == 0u64 {
+            for _cm_j in 0..8192 {
+                if nxt >= m.heap_ptr {
+                    stop
+                }
+                nsz: u64 := read_u64_le(m.data, i64(nxt))
+                nin_use: u64 := read_u64_le(m.data, i64(nxt +% 8u64))
+                if nsz == 0u64 || nin_use != 0u64 {
+                    stop
+                }
+                bsz = bsz +% 16u64 +% nsz
+                write_u64_le(m.data, i64(cur), bsz)
+                nxt = nxt +% 16u64 +% nsz
+            }
+        } else {
+            last_used_end = nxt
+        }
+        cur = nxt
+    }
+    m.heap_ptr = last_used_end
 }
 
 fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u64, new_size: u64) -> u64 {
@@ -619,13 +687,107 @@ fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u64, endptr: u64) -> f64 {
         }
         i = i +% 1u64
     }
-    start_i: u64 := i
     neg: bool := false
     if m.data[nptr +% i] == 45u8 {
         neg = true
         i = i +% 1u64
     } else if m.data[nptr +% i] == 43u8 {
         i = i +% 1u64
+    }
+    c0: u8 := m.data[nptr +% i]
+    c0l: u8 := (c0 >= 65u8 && c0 <= 90u8) ? (c0 + 32u8) : c0
+    c1: u8 := m.data[nptr +% i +% 1u64]
+    c1l: u8 := (c1 >= 65u8 && c1 <= 90u8) ? (c1 + 32u8) : c1
+    c2: u8 := m.data[nptr +% i +% 2u64]
+    c2l: u8 := (c2 >= 65u8 && c2 <= 90u8) ? (c2 + 32u8) : c2
+    if c0l == 105u8 && c1l == 110u8 && c2l == 102u8 {
+        i = i +% 3u64
+        c3: u8 := m.data[nptr +% i]
+        c3l: u8 := (c3 >= 65u8 && c3 <= 90u8) ? (c3 + 32u8) : c3
+        c4: u8 := m.data[nptr +% i +% 1u64]
+        c4l: u8 := (c4 >= 65u8 && c4 <= 90u8) ? (c4 + 32u8) : c4
+        c5: u8 := m.data[nptr +% i +% 2u64]
+        c5l: u8 := (c5 >= 65u8 && c5 <= 90u8) ? (c5 + 32u8) : c5
+        c6: u8 := m.data[nptr +% i +% 3u64]
+        c6l: u8 := (c6 >= 65u8 && c6 <= 90u8) ? (c6 + 32u8) : c6
+        c7: u8 := m.data[nptr +% i +% 4u64]
+        c7l: u8 := (c7 >= 65u8 && c7 <= 90u8) ? (c7 + 32u8) : c7
+        if c3l == 105u8 && c4l == 110u8 && c5l == 105u8 && c6l == 116u8 && c7l == 121u8 {
+            i = i +% 5u64
+        }
+        if endptr != 0u64 { write_u64_le(m.data, i64(endptr), nptr +% i) }
+        return (neg) ? (-1.0 / 0.0) : (1.0 / 0.0)
+    }
+    if c0l == 110u8 && c1l == 97u8 && c2l == 110u8 {
+        i = i +% 3u64
+        if endptr != 0u64 { write_u64_le(m.data, i64(endptr), nptr +% i) }
+        return 0.0 / 0.0
+    }
+    if c0 == 48u8 && (c1 == 120u8 || c1 == 88u8) {
+        i = i +% 2u64
+        hval: f64 := 0.0
+        hdigs: i64 := 0i64
+        for _h1 in 0..1024 {
+            c: u8 := m.data[nptr +% i]
+            d: i32 := -1i32
+            if c >= 48u8 && c <= 57u8 { d = i32(c - 48u8) }
+            else if c >= 97u8 && c <= 102u8 { d = i32(c - 87u8) }
+            else if c >= 65u8 && c <= 70u8 { d = i32(c - 55u8) }
+            if d < 0i32 { stop }
+            hval = hval * 16.0 + f64(d)
+            hdigs = hdigs + 1i64
+            i = i +% 1u64
+        }
+        if m.data[nptr +% i] == 46u8 {
+            i = i +% 1u64
+            hscale: f64 := 0.0625
+            for _h2 in 0..1024 {
+                c: u8 := m.data[nptr +% i]
+                d: i32 := -1i32
+                if c >= 48u8 && c <= 57u8 { d = i32(c - 48u8) }
+                else if c >= 97u8 && c <= 102u8 { d = i32(c - 87u8) }
+                else if c >= 65u8 && c <= 70u8 { d = i32(c - 55u8) }
+                if d < 0i32 { stop }
+                hval = hval + f64(d) * hscale
+                hscale = hscale * 0.0625
+                hdigs = hdigs + 1i64
+                i = i +% 1u64
+            }
+        }
+        if hdigs == 0i64 {
+            if endptr != 0u64 { write_u64_le(m.data, i64(endptr), nptr) }
+            return 0.0
+        }
+        cp: u8 := m.data[nptr +% i]
+        if cp == 112u8 || cp == 80u8 {
+            pi: u64 := i +% 1u64
+            pneg: bool := false
+            if m.data[nptr +% pi] == 45u8 {
+                pneg = true
+                pi = pi +% 1u64
+            } else if m.data[nptr +% pi] == 43u8 {
+                pi = pi +% 1u64
+            }
+            pexp: i64 := 0i64
+            pdig: i64 := 0i64
+            for _h3 in 0..64 {
+                c: u8 := m.data[nptr +% pi]
+                if c < 48u8 || c > 57u8 { stop }
+                if pexp < 2000i64 { pexp = pexp * 10i64 + i64(c - 48u8) }
+                pdig = pdig + 1i64
+                pi = pi +% 1u64
+            }
+            if pdig > 0i64 {
+                i = pi
+                for _hp in 0..2048 {
+                    if pexp <= 0i64 { stop }
+                    if pneg { hval = hval * 0.5 } else { hval = hval * 2.0 }
+                    pexp = pexp - 1i64
+                }
+            }
+        }
+        if endptr != 0u64 { write_u64_le(m.data, i64(endptr), nptr +% i) }
+        return (neg) ? (-hval) : hval
     }
     val: f64 := 0.0
     digits: i64 := 0i64
@@ -833,7 +995,8 @@ fn _zc_st_f32(m: &_ZcFlatMem, addr: u64, v_in: f32) {
         return
     }
     if v_in == 0.0f32 {
-        write_u32_le(m.data, i64(addr), 0u32)
+        zbits: u32 := ((1.0f32 / v_in) < 0.0f32) ? 0x80000000u32 : 0u32
+        write_u32_le(m.data, i64(addr), zbits)
         return
     }
     sign: u32 := (v_in < 0.0f32) ? 0x80000000u32 : 0u32
@@ -900,7 +1063,8 @@ fn _zc_st_f64(m: &_ZcFlatMem, addr: u64, v_in: f64) {
         return
     }
     if v_in == 0.0 {
-        write_u64_le(m.data, i64(addr), 0u64)
+        zbits: u64 := ((1.0 / v_in) < 0.0) ? 0x8000000000000000u64 : 0u64
+        write_u64_le(m.data, i64(addr), zbits)
         return
     }
     sign: u64 := (v_in < 0.0) ? 0x8000000000000000u64 : 0u64
@@ -1292,9 +1456,9 @@ class FlatLifter:
             scc_lines: List[str] = ["#[aara(n = _zc_fuel)]", f"fn {scc_fn}({', '.join(scc_params)}){scc_ret_sig} {{"]
             dummy_em = _FlatFnEmitter(self, self.funcs[members[0]])
             if scc_ret == "void":
-                scc_lines.append("    if _zc_fuel == 0u64 { return }")
+                scc_lines.append("    if _zc_fuel == 0u64 { _zc_flat_trap(); return }")
             else:
-                scc_lines.append(f"    if _zc_fuel == 0u64 {{ return {dummy_em._zero_val(scc_ret)} }}")
+                scc_lines.append(f"    if _zc_fuel == 0u64 {{ _zc_flat_trap(); return {dummy_em._zero_val(scc_ret)} }}")
             scc_lines.append("    switch _scc_tag {")
             for tid, m in enumerate(members):
                 em = _FlatFnEmitter(self, self.funcs[m], scc_arm=(scc_fn, tid, slot_types, scc_ret))
@@ -1437,21 +1601,23 @@ class _FlatFnEmitter:
             else:
                 if is_self_rec:
                     if self.ret_zc == "void":
-                        lines.append("    if _zc_fuel == 0u64 { return }")
+                        lines.append("    if _zc_fuel == 0u64 { _zc_flat_trap(); return }")
                     else:
-                        lines.append(f"    if _zc_fuel == 0u64 {{ return {self._zero_val(self.ret_zc)} }}")
+                        lines.append(f"    if _zc_fuel == 0u64 {{ _zc_flat_trap(); return {self._zero_val(self.ret_zc)} }}")
                 self.sp_saved = self.L.fresh("_sp0")
                 lines.append(f"    {self.sp_saved}: u64 := _m.sp")
 
             for p in self.fn.params:
-                if p.name in mutated_params and p.name not in self.addr_taken:
+                is_byval_agg = p.type.kind in ("struct", "union") and p.type.ptr_depth == 0 and not p.type.array_dims
+                if p.name in mutated_params and p.name not in self.addr_taken and not is_byval_agg:
                     pz = _safe_id(p.name)
                     pt = self.L.layout.scalar_zc_type(p.type)
                     lines.append(f"    {pz}: {pt} := _pin_{pz}")
 
-        # Promote address-taken parameters into stack slots
+        # Promote address-taken or by-value struct/union parameters into stack copy slots
         for p in self.fn.params:
-            if p.name in self.addr_taken:
+            is_byval_agg = p.type.kind in ("struct", "union") and p.type.ptr_depth == 0 and not p.type.array_dims
+            if p.name in self.addr_taken or is_byval_agg:
                 pz = _safe_id(p.name)
                 sz = max(1, self.L.layout.sizeof_type(p.type))
                 al = max(1, self.L.layout.align_of(p.type))
@@ -1531,6 +1697,47 @@ class _FlatFnEmitter:
             return
         out.append(f"{indent}_zc_st_u64({self.m_arg}, {addr}, {self._coerce(val, val_ty, 'u64')})")
 
+    def _emit_bitfield_load(self, addr: str, ty: CType, bit_off: int, bit_w: int) -> Tuple[str, str]:
+        zc_ty = self.L.layout.scalar_zc_type(ty)
+        sz = max(1, self.L.layout.sizeof_type(ty))
+        uty = "u8" if sz == 1 else ("u16" if sz == 2 else ("u32" if sz == 4 else "u64"))
+        ubits = sz * 8
+        raw = f"_zc_ld_{uty}({self.m_arg}, {addr})"
+        mask = (1 << bit_w) - 1
+        extracted = f"(({raw} >> {bit_off}{uty}) & {mask}{uty})"
+        if zc_ty.startswith("i") and bit_w < ubits:
+            shift = ubits - bit_w
+            st = "i8" if sz == 1 else ("i16" if sz == 2 else ("i32" if sz == 4 else "i64"))
+            return f"({zc_ty}(({st}({extracted} << {shift}{uty})) >> {shift}{st}))", zc_ty
+        return self._coerce(extracted, uty, zc_ty), zc_ty
+
+    def _emit_bitfield_store(self, addr: str, ty: CType, bit_off: int, bit_w: int, val: str, val_ty: str, out: List[str], indent: str = "") -> None:
+        sz = max(1, self.L.layout.sizeof_type(ty))
+        uty = "u8" if sz == 1 else ("u16" if sz == 2 else ("u32" if sz == 4 else "u64"))
+        mask = (1 << bit_w) - 1
+        shifted_mask = mask << bit_off
+        full_mask = (1 << (sz * 8)) - 1
+        inv_mask = full_mask ^ shifted_mask
+        cur = f"_zc_ld_{uty}({self.m_arg}, {addr})"
+        v_u = self._coerce(val, val_ty, uty)
+        new_val = f"(({cur} & {inv_mask}{uty}) | (({v_u} & {mask}{uty}) << {bit_off}{uty}))"
+        out.append(f"{indent}_zc_st_{uty}({self.m_arg}, {addr}, {new_val})")
+
+    def _member_bitfield_info(self, expr: CMember) -> Optional[Tuple[str, CType, int, int]]:
+        if expr.is_arrow:
+            base_a, base_t = self._emit_expr(expr.base)
+            base_a = self._coerce(base_a, base_t, "u64")
+            bt = self._infer_ctype(expr.base)
+            st_ty = replace(bt, ptr_depth=bt.ptr_depth - 1) if (bt is not None and bt.ptr_depth > 0) else (bt or CType.prim("u8"))
+        else:
+            base_a, st_ty = self._emit_addr(expr.base)
+        bi = self.L.layout.bitfield_info(st_ty, expr.field)
+        if bi is None or bi[2] is None or bi[3] is None:
+            return None
+        off, fty, bit_off, bit_w = bi
+        addr = f"({base_a} +% {off}u64)" if off else base_a
+        return addr, fty, bit_off, bit_w
+
     def _emit_init_into_mem(self, base_addr: int, ty: CType, init: CExpr, out: List[str], indent: str) -> None:
         if isinstance(init, CInitList):
             if ty.array_dims:
@@ -1543,9 +1750,18 @@ class _FlatFnEmitter:
                 fields = self.L.layout._fields_of(ty)
                 for idx, item in enumerate(init.items):
                     if idx < len(fields):
-                        fi = self.L.layout.field_info(ty, fields[idx].name)
-                        if fi is not None:
-                            self._emit_init_into_mem(base_addr + fi[0], fi[1], item, out, indent)
+                        bi = self.L.layout.bitfield_info(ty, fields[idx].name)
+                        if bi is not None:
+                            off, fty, bit_off, bit_w = bi
+                            if bit_off is not None and bit_w is not None:
+                                self.pre = []
+                                v, vt = self._emit_expr(item)
+                                for pl in self.pre:
+                                    out.append(f"{indent}{pl}")
+                                self.pre = []
+                                self._emit_bitfield_store(f"{base_addr + off}u64", fty, bit_off, bit_w, v, vt, out, indent)
+                            else:
+                                self._emit_init_into_mem(base_addr + off, fty, item, out, indent)
                 return
         v, vt = self._emit_expr(init)
         for p in self.pre:
@@ -1740,7 +1956,7 @@ class _FlatFnEmitter:
             return out
         if isinstance(stmt, (CWhile, CDoWhile)):
             lv = self.L.fresh("_lp")
-            out: List[str] = [f"for {lv} in 0..1048576 {{"]
+            out: List[str] = [f"for {lv} in 0..1048577 {{", f"    if {lv} == 1048576 {{ _zc_flat_trap() }}"]
             if isinstance(stmt, CWhile):
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
@@ -1772,7 +1988,8 @@ class _FlatFnEmitter:
             ff = self.L.fresh("_ff") if has_cont else ""
             if has_cont:
                 out.append(f"{ff}: bool := true")
-            out.append(f"for {lv} in 0..1048576 {{")
+            out.append(f"for {lv} in 0..1048577 {{")
+            out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
             if has_cont:
                 out.append(f"    if !{ff} {{")
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
@@ -1892,7 +2109,8 @@ class _FlatFnEmitter:
         sm_lbl = self.L.fresh("_zc_sm")
         self.goto_sm_lbl = sm_lbl
         lines.append("    _zc_pc: i32 := 0i32")
-        lines.append(f"    {sm_lbl}: for _zc_step in 0..1048576 {{")
+        lines.append(f"    {sm_lbl}: for _zc_step in 0..1048577 {{")
+        lines.append("        if _zc_step == 1048576 { _zc_flat_trap() }")
         lines.append("        switch _zc_pc {")
         for idx, (bpc, bstms) in enumerate(blocks):
             next_pc = blocks[idx + 1][0] if idx + 1 < len(blocks) else -1
@@ -1919,9 +2137,18 @@ class _FlatFnEmitter:
                 fields = self.L.layout._fields_of(ty)
                 for idx, item in enumerate(init.items):
                     if idx < len(fields):
-                        fi = self.L.layout.field_info(ty, fields[idx].name)
-                        if fi is not None:
-                            self._emit_dyn_init(f"({addr_expr} +% {fi[0]}u64)", fi[1], item, out)
+                        bi = self.L.layout.bitfield_info(ty, fields[idx].name)
+                        if bi is not None:
+                            off, fty, bit_off, bit_w = bi
+                            faddr = f"({addr_expr} +% {off}u64)"
+                            if bit_off is not None and bit_w is not None:
+                                self.pre = []
+                                v, vt = self._emit_expr(item)
+                                out.extend(self.pre)
+                                self.pre = []
+                                self._emit_bitfield_store(faddr, fty, bit_off, bit_w, v, vt, out)
+                            else:
+                                self._emit_dyn_init(faddr, fty, item, out)
                 return
         self.pre = []
         v, vt = self._emit_expr(init)
@@ -2028,12 +2255,28 @@ class _FlatFnEmitter:
                 self._emit_store_scalar(addr, ty, new_v, old_t, self.pre)
                 return (tmp, old_t) if expr.is_postfix else (new_v, old_t)
         if isinstance(expr, (CMember, CIndex)):
+            if isinstance(expr, CMember):
+                bf = self._member_bitfield_info(expr)
+                if bf is not None:
+                    return self._emit_bitfield_load(bf[0], bf[1], bf[2], bf[3])
             addr, fty = self._emit_addr(expr)
             if fty.array_dims:
                 return addr, "u64"
             return self._emit_load_scalar(addr, fty)
         if isinstance(expr, CAssign):
             rhs, rt = self._emit_expr(expr.value)
+            if isinstance(expr.target, CMember):
+                bf = self._member_bitfield_info(expr.target)
+                if bf is not None:
+                    baddr, bfty, bit_off, bit_w = bf
+                    if expr.op == "=":
+                        self._emit_bitfield_store(baddr, bfty, bit_off, bit_w, rhs, rt, self.pre)
+                        return self._emit_bitfield_load(baddr, bfty, bit_off, bit_w)
+                    cur, ct = self._emit_bitfield_load(baddr, bfty, bit_off, bit_w)
+                    bop = expr.op[:-1]
+                    new_e = f"({cur} {bop} {self._coerce(rhs, rt, ct)})"
+                    self._emit_bitfield_store(baddr, bfty, bit_off, bit_w, new_e, ct, self.pre)
+                    return new_e, ct
             if isinstance(expr.target, CIdent) and expr.target.name in self.vars and not self.vars[expr.target.name].in_mem:
                 v = self.vars[expr.target.name]
                 val = self._coerce(rhs, rt, v.zc_type)
@@ -2471,13 +2714,23 @@ class _FlatFnEmitter:
                 cs = self._coerce(cs_raw, scc_ret, self.L.layout.scalar_zc_type(cf.ret_type)) if self.L.layout.scalar_zc_type(cf.ret_type) != "void" else cs_raw
             else:
                 c_args = [self.m_arg]
+                if cf.ret_type.kind in ("struct", "union") and cf.ret_type.ptr_depth == 0 and not cf.ret_type.array_dims and fn_nm not in self.L.fn_to_scc:
+                    sr_sz = max(1, self.L.layout.sizeof_type(cf.ret_type))
+                    sr_al = max(1, self.L.layout.align_of(cf.ret_type))
+                    sr_var = self.L.fresh("_isret_buf")
+                    arm_pre = f"{sr_var}: u64 := _zc_flat_alloca({self.m_arg}, {sr_sz}u64, {sr_al}u64); "
+                    c_args.append(sr_var)
+                else:
+                    arm_pre = ""
                 for ai, (av, at) in enumerate(args_eval):
                     c_args.append(self._coerce(av, at, self.L.layout.scalar_zc_type(cf.params[ai].type)))
                 cs = f"{_safe_id(fn_nm)}({', '.join(c_args)})"
             if ret_zc != "void":
-                self.pre.append(f"    {self.L.fn_tags[fn_nm]}u32 => {{ {tmp} = {self._coerce(cs, self.L.layout.scalar_zc_type(cf.ret_type), ret_zc)} }}")
+                ap = arm_pre if not (self.scc_arm is not None and fn_nm in self.L.fn_to_scc and self.L.fn_to_scc[fn_nm][0] == self.scc_arm[0]) else ""
+                self.pre.append(f"    {self.L.fn_tags[fn_nm]}u32 => {{ {ap}{tmp} = {self._coerce(cs, self.L.layout.scalar_zc_type(cf.ret_type), ret_zc)} }}")
             else:
-                self.pre.append(f"    {self.L.fn_tags[fn_nm]}u32 => {{ {cs} }}")
+                ap = arm_pre if not (self.scc_arm is not None and fn_nm in self.L.fn_to_scc and self.L.fn_to_scc[fn_nm][0] == self.scc_arm[0]) else ""
+                self.pre.append(f"    {self.L.fn_tags[fn_nm]}u32 => {{ {ap}{cs} }}")
         if len(args_eval) == 1 and ret_zc != "void":
             a0, t0 = args_eval[0]
             cs = f"_zc_flat_malloc({self.m_arg}, {self._coerce(a0, t0, 'u64')})"
