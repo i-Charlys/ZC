@@ -1570,6 +1570,7 @@ class _FlatFnEmitter:
         self.addr_taken: Set[str] = set()
         self.sp_saved: Optional[str] = None
         self.switch_stack: List[str] = []
+        self.loop_stack: List[str] = []
         self.label_pc: Dict[str, int] = {}
         self.goto_sm_lbl: Optional[str] = None
         if fn.body is not None:
@@ -1952,6 +1953,19 @@ class _FlatFnEmitter:
                     ty = replace(ty, array_dims=(len(stmt.init.value.encode("utf-8")) + 1,) + ty.array_dims[1:])
             sz = max(1, self.L.layout.sizeof_type(ty))
             al = max(1, self.L.layout.align_of(ty))
+            if getattr(stmt, "is_static", False):
+                addr = _align_up(self.L.static_cursor, al)
+                self.L.static_cursor = _align_up(addr + sz, 8)
+                self.vars[stmt.name] = _VarSlot(zc_name=f"{addr}u64", zc_type="u64", c_type=ty, in_mem=True)
+                if stmt.init is not None:
+                    saved_m = self.m_arg
+                    saved_pre = self.pre
+                    self.m_arg = "_m"
+                    self.pre = []
+                    self._emit_init_into_mem(addr, ty, stmt.init, self.L.global_inits, "")
+                    self.m_arg = saved_m
+                    self.pre = saved_pre
+                return []
             already = stmt.name in self.vars
             if stmt.name in self.addr_taken or ty.array_dims or (ty.kind in ("struct", "union") and ty.ptr_depth == 0):
                 addr_v = self.vars[stmt.name].zc_name if already else _safe_id(stmt.name)
@@ -2025,7 +2039,8 @@ class _FlatFnEmitter:
             return out
         if isinstance(stmt, (CWhile, CDoWhile)):
             lv = self.L.fresh("_lp")
-            out: List[str] = [f"for {lv} in 0..1048577 {{", f"    if {lv} == 1048576 {{ _zc_flat_trap() }}"]
+            lp_lbl = self.L.fresh("_lpl")
+            out: List[str] = [f"{lp_lbl}: for {lv} in 0..1048577 {{", f"    if {lv} == 1048576 {{ _zc_flat_trap() }}"]
             if isinstance(stmt, CWhile):
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
@@ -2034,8 +2049,10 @@ class _FlatFnEmitter:
                 self.pre = []
                 out.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
             self.switch_stack.append("")
+            self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
                 out.append(f"    {sl}")
+            self.loop_stack.pop()
             self.switch_stack.pop()
             if isinstance(stmt, CDoWhile):
                 self.pre = []
@@ -2053,11 +2070,12 @@ class _FlatFnEmitter:
             elif isinstance(stmt.init, CExpr):
                 out.extend(self._emit_stmt(CExprStmt(stmt.init)))
             lv = self.L.fresh("_fr")
+            lp_lbl = self.L.fresh("_frl")
             has_cont = stmt.step is not None and stmt.body is not None and any(isinstance(s, CContinue) for s in _walk_stmts(stmt.body))
             ff = self.L.fresh("_ff") if has_cont else ""
             if has_cont:
                 out.append(f"{ff}: bool := true")
-            out.append(f"for {lv} in 0..1048577 {{")
+            out.append(f"{lp_lbl}: for {lv} in 0..1048577 {{")
             out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
             if has_cont:
                 out.append(f"    if !{ff} {{")
@@ -2073,8 +2091,10 @@ class _FlatFnEmitter:
                 self.pre = []
                 out.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
             self.switch_stack.append("")
+            self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
                 out.append(f"    {sl}")
+            self.loop_stack.pop()
             self.switch_stack.pop()
             if stmt.step is not None and not has_cont:
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
@@ -2125,6 +2145,8 @@ class _FlatFnEmitter:
                 return [f"stop {self.switch_stack[-1]}"]
             return ["stop"]
         if isinstance(stmt, CContinue):
+            if self.switch_stack and self.switch_stack[-1] and self.loop_stack:
+                return [f"next {self.loop_stack[-1]}"]
             return ["next"]
         if isinstance(stmt, CLabel):
             return self._emit_stmt(stmt.stmt) if stmt.stmt is not None else []

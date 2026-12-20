@@ -333,6 +333,18 @@ int main(void) {
 }
 """,
     )
+    _check_flat_trap(
+        "double_free",
+        """
+#include <stdlib.h>
+int main(void) {
+    char *p = (char *)malloc(32);
+    free(p);
+    free(p);
+    return 0;
+}
+""",
+    )
 
 
 def test_flat_audit2_edge_cases() -> None:
@@ -379,6 +391,46 @@ int main(void) {
     )
 
 
+def test_flat_audit3_switch_continue_and_local_static() -> None:
+    _check_flat_parity(
+        "flat_audit3",
+        """
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+static int counter(void) {
+    static int c = 0;
+    c++;
+    return c;
+}
+
+int main(void) {
+    int s = 0;
+    for (int i = 0; i < 5; i++) {
+        switch (i) {
+            case 1: continue;
+            case 2: s += 20; break;
+            default: s += i;
+        }
+        s += 1;
+    }
+    int c1 = counter();
+    int c2 = counter();
+    int c3 = counter();
+    uint64_t sb = 1ULL;
+    double dsub = 0.0;
+    memcpy(&dsub, &sb, 8);
+    double dcopy = dsub;
+    uint64_t sb2 = 0;
+    memcpy(&sb2, &dcopy, 8);
+    printf("s=%d c=%d,%d,%d d=%016llx\\n", s, c1, c2, c3, (unsigned long long)sb2);
+    return 0;
+}
+""",
+    )
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -389,6 +441,7 @@ def main() -> int:
         test_flat_adversarial_safety_and_abi,
         test_flat_runtime_traps,
         test_flat_audit2_edge_cases,
+        test_flat_audit3_switch_continue_and_local_static,
     ]
     for fn in tests:
         fn()
