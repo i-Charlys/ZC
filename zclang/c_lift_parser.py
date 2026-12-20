@@ -32,6 +32,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.c_lift_ast import (
     CAssign,
+    CAddrOfLabel,
     CBinOp,
     CBuiltinChooseExpr,
     CBuiltinTypesCompatible,
@@ -57,6 +58,7 @@ from zclang.c_lift_ast import (
     CFuncDecl,
     CGlobalVar,
     CGoto,
+    CGotoExpr,
     CIdent,
     CIf,
     CIndex,
@@ -66,11 +68,13 @@ from zclang.c_lift_ast import (
     CLiftUnit,
     CMacroConst,
     CMember,
+    COffsetof,
     CParam,
     CReturn,
     CSizeof,
     CSpan,
     CStmt,
+    CStmtExpr,
     CStrLit,
     CStructDecl,
     CSwitch,
@@ -2890,6 +2894,11 @@ class _CParser:
                 return CContinue(span=self._span(tok))
             if tok.value == "goto":
                 self.advance()
+                if self.cur.kind == "OP" and self.cur.value == "*":
+                    self.advance()
+                    target = self._parse_expr()
+                    self.expect("OP", ";")
+                    return CGotoExpr(target=target, span=self._span(tok))
                 lbl = self.expect("IDENT")
                 self.expect("OP", ";")
                 return CGoto(label=lbl.value, span=self._span(tok))
@@ -3262,6 +3271,11 @@ class _CParser:
             operand = self._parse_unary()
             return CUnaryOp(op=op, operand=operand, is_postfix=False, span=self._span(start))
 
+        if self.cur.kind == "OP" and self.cur.value == "&&":
+            self.advance()
+            lbl = self.expect("IDENT")
+            return CAddrOfLabel(label=lbl.value, span=self._span(start, lbl))
+
         if self.cur.kind == "OP" and self.cur.value in ("&", "*", "+", "-", "~", "!"):
             op = self.advance().value
             operand = self._parse_cast()
@@ -3344,17 +3358,25 @@ class _CParser:
             # Support `<inttypes.h>` format macros adjacent to strings (e.g. `PRId64 "\n"`)
             if tok.value in _INTTYPES_FMT_MACROS and self.peek(1).kind == "STR":
                 return self._parse_string_lit()
+            if tok.value in ("__builtin_offsetof", "offsetof") and self.peek(1).kind == "OP" and self.peek(1).value == "(":
+                self.advance()
+                self.expect("OP", "(")
+                self._skip_gnu_junk()
+                specs = self._parse_decl_specifiers(is_top_level=False)
+                _, ty, _, _ = self._parse_declarator(specs.base_type, allow_abstract=True)
+                self.expect("OP", ",")
+                fld = self.expect("IDENT")
+                self.expect("OP", ")")
+                return COffsetof(target_type=ty, field=fld.value, span=self._span(tok, fld))
             self.advance()
             return CIdent(name=tok.value, span=self._span(tok, tok))
         if tok.kind == "OP" and tok.value == "(":
             self.advance()
-            # GNU statement expression `({ ... })` fallback if encountered
+            # GNU statement expression `({ ... })`
             if self.cur.kind == "OP" and self.cur.value == "{":
                 blk = self._parse_block()
                 self.expect("OP", ")")
-                if blk.stmts and isinstance(blk.stmts[-1], CExprStmt):
-                    return blk.stmts[-1].expr
-                return CIntLit(value=0, raw="0", span=self._span(tok))
+                return CStmtExpr(block=blk, span=self._span(tok))
             expr = self._parse_expr()
             self.expect("OP", ")")
             return expr

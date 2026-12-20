@@ -559,6 +559,31 @@ class CSizeof(CExpr):
 
 
 @dataclass(frozen=True)
+class COffsetof(CExpr):
+    """`__builtin_offsetof(Type, field)` / `offsetof(Type, field)`."""
+
+    target_type: CType
+    field: str
+    span: CSpan = field(default_factory=CSpan)
+
+
+@dataclass(frozen=True)
+class CAddrOfLabel(CExpr):
+    """GNU labels-as-values address `&&label`."""
+
+    label: str
+    span: CSpan = field(default_factory=CSpan)
+
+
+@dataclass(frozen=True)
+class CStmtExpr(CExpr):
+    """GNU statement expression `({ ... })`."""
+
+    block: CBlock
+    span: CSpan = field(default_factory=CSpan)
+
+
+@dataclass(frozen=True)
 class CTernary(CExpr):
     """Ternary conditional expression `cond ? then_expr : else_expr`."""
 
@@ -731,6 +756,14 @@ class CGoto(CStmt):
     """`goto label;`."""
 
     label: str
+    span: CSpan = field(default_factory=CSpan)
+
+
+@dataclass(frozen=True)
+class CGotoExpr(CStmt):
+    """GNU computed goto `goto *expr;`."""
+
+    target: CExpr
     span: CSpan = field(default_factory=CSpan)
 
 

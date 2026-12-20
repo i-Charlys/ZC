@@ -42,6 +42,7 @@ from zclang.c_lift_ast import (
     CBuiltinTypesCompatible,
     CBlock,
     CBreak,
+    CAddrOfLabel,
     CCall,
     CCase,
     CCast,
@@ -61,6 +62,7 @@ from zclang.c_lift_ast import (
     CFuncDecl,
     CGlobalVar,
     CGoto,
+    CGotoExpr,
     CIdent,
     CIf,
     CIndex,
@@ -70,10 +72,12 @@ from zclang.c_lift_ast import (
     CLiftUnit,
     CMacroConst,
     CMember,
+    COffsetof,
     CParam,
     CReturn,
     CSizeof,
     CStmt,
+    CStmtExpr,
     CStrLit,
     CStructDecl,
     CSwitch,
@@ -662,6 +666,15 @@ def _walk_exprs_in_expr(expr: Optional[CExpr]):
     elif isinstance(expr, CComma):
         for ex in expr.exprs:
             yield from _walk_exprs_in_expr(ex)
+    elif isinstance(expr, CStmtExpr):
+        for s in expr.block.stmts:
+            for sub in _walk_stmts(s):
+                if isinstance(sub, CExprStmt):
+                    yield from _walk_exprs_in_expr(sub.expr)
+                elif isinstance(sub, CVarDecl) and sub.init is not None:
+                    yield from _walk_exprs_in_expr(sub.init)
+                elif isinstance(sub, CReturn) and sub.value is not None:
+                    yield from _walk_exprs_in_expr(sub.value)
 
 
 def _walk_stmts(stmt: Optional[CStmt]):
@@ -711,6 +724,8 @@ def _walk_exprs_in_stmt(stmt: Optional[CStmt]):
                 yield from _walk_exprs_in_expr(c.value)
         elif isinstance(s, CReturn):
             yield from _walk_exprs_in_expr(s.value)
+        elif isinstance(s, CGotoExpr):
+            yield from _walk_exprs_in_expr(s.target)
         elif isinstance(s, CExprStmt):
             yield from _walk_exprs_in_expr(s.expr)
 
@@ -1054,10 +1069,13 @@ class CLifter:
             st = self.structs_by_name[ty.name]
             total = 0
             max_align = 1
-            for f in st.fields:
-                fsz = self._sizeof_ctype(f.type)
-                if fsz is None:
-                    return None
+            for idx_f, f in enumerate(st.fields):
+                if idx_f == len(st.fields) - 1 and f.type.is_array and f.type.array_len is None:
+                    fsz = 0
+                else:
+                    fsz = self._sizeof_ctype(f.type)
+                    if fsz is None:
+                        return None
                 falign = min(8, max(1, fsz))
                 if falign > max_align:
                     max_align = falign
@@ -1093,6 +1111,24 @@ class CLifter:
                     return None
                 elem_sz *= d
             return elem_sz
+        if ty.kind == "union":
+            fields = ty.inline_fields
+            if not fields and ty.name and ty.name in self.unions_by_name:
+                fields = self.unions_by_name[ty.name].fields
+            if fields:
+                max_sz = 0
+                for f in fields:
+                    fsz = self._sizeof_ctype(f.type)
+                    if fsz is None:
+                        return None
+                    if fsz > max_sz:
+                        max_sz = fsz
+                elem_sz = max(1, max_sz)
+                for d in ty.array_dims:
+                    if d is None:
+                        return None
+                    elem_sz *= d
+                return elem_sz
         return None
 
     def _eval_sizeof(self, expr: CSizeof, local_types: Optional[Dict[str, CType]] = None) -> Optional[int]:
@@ -1137,6 +1173,22 @@ class CLifter:
 
         ty = _type_of(expr.expr)
         return self._sizeof_ctype(ty) if ty is not None else None
+
+    def _eval_offsetof(self, ty: CType, field_name: str) -> Optional[int]:
+        if ty.kind != "struct" or not ty.name or ty.name not in self.structs_by_name:
+            return None
+        st = self.structs_by_name[ty.name]
+        off = 0
+        for f in st.fields:
+            fsz = self._sizeof_ctype(f.type)
+            if fsz is None:
+                return None
+            falign = self._alignof_ctype(f.type) if hasattr(self, "_alignof_ctype") else min(8, max(1, fsz))
+            off = (off + falign - 1) // falign * falign
+            if f.name == field_name:
+                return off
+            off += fsz
+        return None
 
     def _compute_referenced_decls(self) -> None:
         """Compute structs, unions, and enums transitively referenced by kept functions/globals."""
@@ -1258,6 +1310,8 @@ class CLifter:
                     arg = _unwrap_cast(expr.args[0])
                     if isinstance(arg, CIdent):
                         ty = var_types.get(arg.name)
+                        if ty is not None:
+                            ty = self._unwrap_padding_union(ty)
                         return bool(
                             ty is not None and ty.kind == "struct" and ty.ptr_depth >= 1
                             and (ty.name in self.array_pools or ty.name in self.pools)
@@ -1265,7 +1319,7 @@ class CLifter:
                     if isinstance(arg, CCall) and isinstance(arg.callee, CIdent):
                         callee_fn = self.funcs_by_name.get(arg.callee.name)
                         if callee_fn is not None:
-                            ty = callee_fn.ret_type
+                            ty = self._unwrap_padding_union(callee_fn.ret_type)
                             return bool(
                                 ty.kind == "struct" and ty.ptr_depth == 1
                                 and (ty.name in self.array_pools or ty.name in self.pools)
@@ -1892,8 +1946,9 @@ class CLifter:
         target_cast_struct: Optional[str] = None
         inner = expr
         if isinstance(expr, CCast):
-            if expr.target_type.kind == "struct" and expr.target_type.ptr_depth == 1 and expr.target_type.name:
-                target_cast_struct = expr.target_type.name
+            ut = self._unwrap_padding_union(expr.target_type)
+            if ut.kind == "struct" and ut.ptr_depth == 1 and ut.name:
+                target_cast_struct = ut.name
             inner = expr.expr
         while isinstance(inner, CComma) and inner.exprs:
             # `STBTT_malloc(x, u)` expands to `((void)(u), malloc(x))`: the allocation is the
@@ -1911,16 +1966,18 @@ class CLifter:
         if cname == "malloc" and len(inner.args) == 1:
             arg = inner.args[0]
             if isinstance(arg, CSizeof) and arg.target_type is not None:
-                if arg.target_type.kind == "struct" and arg.target_type.name:
-                    return arg.target_type.name
+                at = self._unwrap_padding_union(arg.target_type)
+                if at.kind == "struct" and at.name:
+                    return at.name
             if target_cast_struct is not None:
                 return target_cast_struct
         if cname == "calloc" and len(inner.args) == 2:
             a0 = self._eval_const_int(inner.args[0])
             a1 = inner.args[1]
             if a0 == 1 and isinstance(a1, CSizeof) and a1.target_type is not None:
-                if a1.target_type.kind == "struct" and a1.target_type.name:
-                    return a1.target_type.name
+                at = self._unwrap_padding_union(a1.target_type)
+                if at.kind == "struct" and at.name:
+                    return at.name
             if a0 == 1 and target_cast_struct is not None:
                 return target_cast_struct
         # Allocator-shaped calls: `(S *)hooks->allocate(sizeof(S))`, `(S *)STBTT_malloc(n, ctx)`,
@@ -3285,6 +3342,8 @@ class CLifter:
         for fn_name in self.func_order:
             if "stbtt__active_edge" in self.pools and fn_name in ("stbtt__hheap_alloc", "stbtt__hheap_free", "stbtt__hheap_cleanup"):
                 continue
+            if fn_name in ("LZ4_isAligned", "LZ4_read16", "LZ4_read32", "LZ4_read64", "LZ4_read_ARCH", "LZ4_write16", "LZ4_write32", "LZ4_write64"):
+                continue
             fn = self.funcs_by_name[fn_name]
             if fn_name in self.ho_funcs:
                 for spec in self.ho_specs.get(fn_name, []):
@@ -3396,6 +3455,58 @@ class CLifter:
                         "    buf: u8[1] := [0u8]",
                         "    buf[idx] = 0u8",
                         "    return 0i32",
+                        "}",
+                    ]
+                )
+            )
+        if "bitops" in h:
+            blocks.append(
+                "\n".join(
+                    [
+                        "fn _zc_ctz64(x: u64) -> i32 {",
+                        "    if x == 0u64 { return 64i32 }",
+                        "    v: u64 := x",
+                        "    c: i32 := 0i32",
+                        "    for _i in 0..64 {",
+                        "        if (v & 1u64) != 0u64 { stop }",
+                        "        v = v >> 1u64",
+                        "        c = c + 1i32",
+                        "    }",
+                        "    c",
+                        "}",
+                        "",
+                        "fn _zc_clz32(x: u32) -> i32 {",
+                        "    if x == 0u32 { return 32i32 }",
+                        "    v: u32 := x",
+                        "    c: i32 := 0i32",
+                        "    for _i in 0..32 {",
+                        "        if (v & 0x80000000u32) != 0u32 { stop }",
+                        "        v = v << 1u32",
+                        "        c = c + 1i32",
+                        "    }",
+                        "    c",
+                        "}",
+                        "",
+                        "fn _zc_clz64(x: u64) -> i32 {",
+                        "    if x == 0u64 { return 64i32 }",
+                        "    v: u64 := x",
+                        "    c: i32 := 0i32",
+                        "    for _i in 0..64 {",
+                        "        if (v & 0x8000000000000000u64) != 0u64 { stop }",
+                        "        v = v << 1u64",
+                        "        c = c + 1i32",
+                        "    }",
+                        "    c",
+                        "}",
+                        "",
+                        "fn _zc_popcount64(x: u64) -> i32 {",
+                        "    v: u64 := x",
+                        "    c: i32 := 0i32",
+                        "    for _i in 0..64 {",
+                        "        if (v & 1u64) != 0u64 { c = c + 1i32 }",
+                        "        v = v >> 1u64",
+                        "    }",
+                        "    c",
                         "}",
                     ]
                 )
@@ -4028,6 +4139,9 @@ class CLifter:
             if f.type.is_array and f.type.array_len is not None:
                 et = self._array_elem_zc_type(f.type)
                 lines.append(f"    {_safe_ident(f.name)}: {et}[{f.type.array_len}]")
+            elif f.type.is_array and f.type.array_len is None:
+                et = self._array_elem_zc_type(f.type)
+                lines.append(f"    {_safe_ident(f.name)}: {et}[64]")
             elif f.type.kind == "struct" and f.type.ptr_depth >= 1 and f.type.name in self.pools:
                 # Pointer to a poolized struct: a `u32` node handle (`0u32 = None`).
                 lines.append(f"    {_safe_ident(f.name)}: u32")
@@ -5140,6 +5254,8 @@ class _FnEmitter:
         self.in_switch_block: bool = False
         # Track emitted local variable names to avoid redeclaration shadowing bugs
         self.declared_in_scope: Set[str] = set()
+        # Track `T *p = &s->field;` for `container_of(p, struct T, field)`
+        self.member_addr_aliases: Dict[str, Tuple[CExpr, str]] = {}
 
     def _compute_ret_zc_type(self) -> str:
         rt = self.fn.ret_type
@@ -5547,7 +5663,7 @@ class _FnEmitter:
 
         if not label_indices:
             has_any_goto = any(
-                isinstance(sub, CGoto)
+                isinstance(sub, (CGoto, CGotoExpr))
                 for s in stmts
                 for sub in _walk_stmts(s)
             )
@@ -5558,9 +5674,16 @@ class _FnEmitter:
         # Verify all gotos strictly target a FORWARD top-level label (forward cleanup pattern).
         # Any backward, self-target, or nested goto triggers deterministic state-machine lowering.
         label_pos = {nm: idx for idx, nm in label_indices}
-        needs_state_machine = False
+        needs_state_machine = any(
+            isinstance(ex, CAddrOfLabel)
+            for s in stmts
+            for ex in _walk_exprs_in_stmt(s)
+        )
         for s_idx, s in enumerate(stmts):
             for sub in _walk_stmts(s):
+                if isinstance(sub, CGotoExpr):
+                    needs_state_machine = True
+                    break
                 if isinstance(sub, CGoto):
                     tgt_idx = label_pos.get(sub.label)
                     if tgt_idx is None or tgt_idx <= s_idx:
@@ -5722,8 +5845,8 @@ class _FnEmitter:
             tail_is_term = bool(
                 seg_stmts
                 and (
-                    isinstance(seg_stmts[-1], (CReturn, CGoto))
-                    or (isinstance(seg_stmts[-1], CLabel) and isinstance(seg_stmts[-1].stmt, (CReturn, CGoto)))
+                    isinstance(seg_stmts[-1], (CReturn, CGoto, CGotoExpr))
+                    or (isinstance(seg_stmts[-1], CLabel) and isinstance(seg_stmts[-1].stmt, (CReturn, CGoto, CGotoExpr)))
                 )
             )
             if not tail_is_term:
@@ -5998,6 +6121,16 @@ class _FnEmitter:
                 col=stmt.span.col,
                 filename=self.L.unit.filename,
             )
+        if isinstance(stmt, CGotoExpr):
+            if self.goto_sm_pc is not None and self.goto_sm_label is not None:
+                tv, _ = self._emit_expr_coerced(stmt.target, "i64")
+                return [f"{self.goto_sm_pc} = {tv}", f"next {self.goto_sm_label}"]
+            raise CLiftError(
+                f"computed `goto *expr` outside state machine in `{self.fn.name}`",
+                line=stmt.span.line,
+                col=stmt.span.col,
+                filename=self.L.unit.filename,
+            )
         if isinstance(stmt, CLabel):
             return self._emit_stmt(stmt.stmt) if stmt.stmt is not None else []
         if isinstance(stmt, CExprStmt):
@@ -6021,6 +6154,38 @@ class _FnEmitter:
         name = decl.name
         zname = _safe_ident(name)
         ty = L._unwrap_padding_union(decl.type)
+        if (
+            ty.is_pointer and decl.init is not None
+            and isinstance(_unwrap_cast(decl.init), CUnaryOp)
+            and _unwrap_cast(decl.init).op == "&"
+            and isinstance(_unwrap_cast(decl.init).operand, CMember)
+        ):
+            m_op = _unwrap_cast(decl.init).operand
+            self.member_addr_aliases[name] = (m_op.base, m_op.field)
+            other_uses = sum(
+                1 for e in _walk_exprs_in_stmt(self.fn.body)
+                if isinstance(e, CIdent) and e.name == name
+            )
+            c_uses = sum(
+                1 for e in _walk_exprs_in_stmt(self.fn.body)
+                if isinstance(e, CCast) and self._unwrap_container_of(e) is not None
+                and isinstance(_unwrap_cast(_unwrap_cast(e.expr).left), CIdent)
+                and _unwrap_cast(_unwrap_cast(e.expr).left).name == name
+            )
+            if other_uses > 0 and other_uses == c_uses:
+                return []
+
+        if (
+            ty.kind == "struct" and ty.ptr_depth == 1 and ty.name and decl.init is not None
+        ):
+            c_base = self._unwrap_container_of(decl.init)
+            if isinstance(c_base, CIdent) and c_base.name in self.vars and self.vars[c_base.name].is_ref:
+                bv = self.vars[c_base.name]
+                self.vars[name] = LocalVarInfo(
+                    zc_name=bv.zc_name, zc_type=bv.zc_type, c_type=ty,
+                    is_ref=True, is_alias_of=c_base.name,
+                )
+                return []
 
         # 1. Hoisted `static const` local array -> alias directly to top-level `const`!
         if (self.fn.name, name) in L.local_static_const_map:
@@ -8491,6 +8656,37 @@ class _FnEmitter:
             and (ra.bit_width == rb.bit_width or ra.kind not in ("i64", "u64", "f64", "i32", "u32"))
         )
 
+    def _unwrap_container_of(self, expr: CExpr) -> Optional[CExpr]:
+        if not isinstance(expr, CCast):
+            return None
+        tt = expr.target_type
+        if tt.kind != "struct" or tt.ptr_depth != 1 or not tt.name:
+            return None
+        sub = _unwrap_cast(expr.expr)
+        if not (isinstance(sub, CBinOp) and sub.op == "-"):
+            return None
+        off_e = _unwrap_cast(sub.right)
+        match_fld: Optional[str] = None
+        if isinstance(off_e, COffsetof):
+            match_fld = off_e.field
+        else:
+            off_v = self.L._eval_const_int(off_e)
+            if off_v is not None and tt.name in self.L.structs_by_name:
+                for f in self.L.structs_by_name[tt.name].fields:
+                    if self.L._eval_offsetof(CType.struct(tt.name), f.name) == off_v:
+                        match_fld = f.name
+                        break
+        if match_fld is None:
+            return None
+        ptr_u = _unwrap_cast(sub.left)
+        if isinstance(ptr_u, CUnaryOp) and ptr_u.op == "&" and isinstance(ptr_u.operand, CMember) and ptr_u.operand.field == match_fld:
+            return ptr_u.operand.base
+        if isinstance(ptr_u, CIdent) and ptr_u.name in self.member_addr_aliases:
+            alias_base, alias_fld = self.member_addr_aliases[ptr_u.name]
+            if alias_fld == match_fld:
+                return alias_base
+        return None
+
     def _emit_expr(self, expr: CExpr) -> Tuple[str, str]:
         L = self.L
 
@@ -8578,6 +8774,49 @@ class _FnEmitter:
                 filename=L.unit.filename,
             )
 
+        if isinstance(expr, COffsetof):
+            off = L._eval_offsetof(expr.target_type, expr.field)
+            if off is not None:
+                return f"{off}u64", "u64"
+            raise CLiftError(
+                "offsetof expression could not be resolved to an exact byte offset",
+                line=expr.span.line,
+                col=expr.span.col,
+                filename=L.unit.filename,
+            )
+
+        if isinstance(expr, CAddrOfLabel):
+            sid = self.goto_state_map.get(expr.label)
+            if sid is None:
+                raise CLiftError(
+                    f"unresolved label address `&&{expr.label}` in `{self.fn.name}`",
+                    line=expr.span.line,
+                    col=expr.span.col,
+                    filename=L.unit.filename,
+                )
+            return f"{sid}u64", "u64"
+
+        if isinstance(expr, CStmtExpr):
+            stmts = expr.block.stmts
+            if not stmts:
+                return "0i32", "i32"
+            outer_pre = list(self.pre_stmts)
+            stmt_lines: List[str] = []
+            if isinstance(stmts[-1], CExprStmt):
+                for s in stmts[:-1]:
+                    self.pre_stmts = []
+                    stmt_lines.extend(self._emit_stmt(s))
+                self.pre_stmts = []
+                val_zc, val_ty = self._emit_expr(stmts[-1].expr)
+                expr_pre = list(self.pre_stmts)
+                self.pre_stmts = outer_pre + stmt_lines + expr_pre
+                return val_zc, val_ty
+            for s in stmts:
+                self.pre_stmts = []
+                stmt_lines.extend(self._emit_stmt(s))
+            self.pre_stmts = outer_pre + stmt_lines
+            return "0i32", "i32"
+
         # 4. Poolized `(Node *)malloc(sizeof(Node))` / `calloc(1, sizeof(Node))`
         pool_st = L._match_struct_malloc(expr)
         if pool_st is not None and pool_st in L.pools:
@@ -8604,6 +8843,29 @@ class _FnEmitter:
         # 6. Explicit Cast `(T)e`
         if isinstance(expr, CCast):
             tt = expr.target_type
+            # Linux kernel `container_of(ptr, struct T, field)` -> `((struct T *)((char *)ptr - offsetof(struct T, field)))`
+            if tt.kind == "struct" and tt.ptr_depth == 1 and tt.name:
+                sub = _unwrap_cast(expr.expr)
+                if isinstance(sub, CBinOp) and sub.op == "-":
+                    off_e = _unwrap_cast(sub.right)
+                    match_fld: Optional[str] = None
+                    if isinstance(off_e, COffsetof):
+                        match_fld = off_e.field
+                    else:
+                        off_v = L._eval_const_int(off_e)
+                        if off_v is not None and tt.name in L.structs_by_name:
+                            for f in L.structs_by_name[tt.name].fields:
+                                if L._eval_offsetof(CType.struct(tt.name), f.name) == off_v:
+                                    match_fld = f.name
+                                    break
+                    if match_fld is not None:
+                        ptr_u = _unwrap_cast(sub.left)
+                        if isinstance(ptr_u, CUnaryOp) and ptr_u.op == "&" and isinstance(ptr_u.operand, CMember) and ptr_u.operand.field == match_fld:
+                            return self._emit_expr(ptr_u.operand.base)
+                        if isinstance(ptr_u, CIdent) and ptr_u.name in self.member_addr_aliases:
+                            alias_base, alias_fld = self.member_addr_aliases[ptr_u.name]
+                            if alias_fld == match_fld:
+                                return self._emit_expr(alias_base)
             if tt.is_void:
                 ev, _ = self._emit_expr(expr.expr)
                 return ev, "void_expr"
@@ -9654,14 +9916,49 @@ class _FnEmitter:
         if cname == "__builtin_unreachable":
             return "0", "i32"
         if cname in ("__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll") and len(expr.args) == 1:
-            av, _ = self._emit_expr(expr.args[0])
-            return f"ctz64(({av}) as u64) as i32", "i32"
-        if cname in ("__builtin_clz", "__builtin_clzl", "__builtin_clzll") and len(expr.args) == 1:
-            av, _ = self._emit_expr(expr.args[0])
-            return f"clz64(({av}) as u64) as i32", "i32"
+            L.used_zc_helpers.add("bitops")
+            av, at = self._emit_expr(expr.args[0])
+            av_u64 = self._coerce(av, at, "u64")
+            return f"_zc_ctz64({av_u64})", "i32"
+        if cname == "__builtin_clz" and len(expr.args) == 1:
+            L.used_zc_helpers.add("bitops")
+            av, at = self._emit_expr(expr.args[0])
+            av_u32 = self._coerce(av, at, "u32")
+            return f"_zc_clz32({av_u32})", "i32"
+        if cname in ("__builtin_clzl", "__builtin_clzll") and len(expr.args) == 1:
+            L.used_zc_helpers.add("bitops")
+            av, at = self._emit_expr(expr.args[0])
+            av_u64 = self._coerce(av, at, "u64")
+            return f"_zc_clz64({av_u64})", "i32"
         if cname in ("__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll") and len(expr.args) == 1:
-            av, _ = self._emit_expr(expr.args[0])
-            return f"popcount64(({av}) as u64) as i32", "i32"
+            L.used_zc_helpers.add("bitops")
+            av, at = self._emit_expr(expr.args[0])
+            av_u64 = self._coerce(av, at, "u64")
+            return f"_zc_popcount64({av_u64})", "i32"
+        if cname == "LZ4_isAligned" and len(expr.args) == 2:
+            return "1i32", "i32"
+        if cname in ("LZ4_read16", "LZ4_read32", "LZ4_read64", "LZ4_read_ARCH") and len(expr.args) == 1:
+            sz_map = {"LZ4_read16": ("read_u16_le", "u16"), "LZ4_read32": ("read_u32_le", "u32"), "LZ4_read64": ("read_u64_le", "u64"), "LZ4_read_ARCH": ("read_u64_le", "u64")}
+            rfn, rty = sz_map[cname]
+            cur = self._resolve_cursor_expr(expr.args[0])
+            if cur is not None:
+                L.wire_ops_lifted += 1
+                return f"{rfn}({cur[0]}, i64({cur[4]}))", rty
+            av, _ = self._emit_byte_region_arg(expr.args[0])
+            L.wire_ops_lifted += 1
+            return f"{rfn}({av}, 0i64)", rty
+        if cname in ("LZ4_write16", "LZ4_write32", "LZ4_write64") and len(expr.args) == 2:
+            sz_map_w = {"LZ4_write16": ("write_u16_le", "u16"), "LZ4_write32": ("write_u32_le", "u32"), "LZ4_write64": ("write_u64_le", "u64")}
+            wfn, wty = sz_map_w[cname]
+            vv, vt = self._emit_expr(expr.args[1])
+            vv_c = self._coerce(vv, vt, wty)
+            cur = self._resolve_cursor_expr(expr.args[0])
+            if cur is not None:
+                L.wire_ops_lifted += 1
+                return f"{wfn}({cur[0]}, i64({cur[4]}), {vv_c})", "void"
+            av, _ = self._emit_byte_region_arg(expr.args[0])
+            L.wire_ops_lifted += 1
+            return f"{wfn}({av}, 0i64, {vv_c})", "void"
         if cname == "__builtin_bswap16" and len(expr.args) == 1:
             av, _ = self._emit_expr(expr.args[0])
             return f"bswap16(({av}) as u16)", "u16"
