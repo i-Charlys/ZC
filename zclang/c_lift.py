@@ -759,6 +759,7 @@ class CLifter:
         self.fn_array_pools: Dict[str, List[str]] = {}
         self.prim_array_vars: Set[Tuple[str, str]] = set()
         self.prim_array_fields: Set[Tuple[str, str]] = set()
+        self.padding_unions: Dict[str, Tuple[str, str]] = {}
 
         # Pass 4: Tagged unions & void* callback defunctionalization
         self.tagged_unions: Dict[str, TaggedUnionInfo] = {}
@@ -834,6 +835,7 @@ class CLifter:
 
     def lift(self) -> LiftResult:
         self._index_declarations()
+        self._normalize_padding_unions()
         self._compute_referenced_decls()
         self._analyze_pass3_pools()
         self._analyze_array_pools()
@@ -897,6 +899,26 @@ class CLifter:
     # ------------------------------------------------------------------
     # Phase 0: Index Declarations & Exact Constant Evaluation
     # ------------------------------------------------------------------
+
+    def _normalize_padding_unions(self) -> None:
+        """Detect opaque-padding unions (`union U { char pad[N]; struct S field; }`) and map them to `S`."""
+        for uname, un in self.unions_by_name.items():
+            if len(un.fields) != 2:
+                continue
+            struct_f: Optional[CField] = None
+            pad_f: Optional[CField] = None
+            for f in un.fields:
+                if f.type.kind == "struct" and not f.type.is_pointer and not f.type.is_array and f.type.name in self.structs_by_name:
+                    struct_f = f
+                elif f.type.is_array and f.type.kind in ("i8", "u8"):
+                    pad_f = f
+            if struct_f is not None and pad_f is not None and struct_f.type.name:
+                self.padding_unions[uname] = (struct_f.type.name, struct_f.name)
+
+    def _unwrap_padding_union(self, ty: CType) -> CType:
+        if ty.kind == "union" and ty.name in self.padding_unions:
+            return replace(ty, kind="struct", name=self.padding_unions[ty.name][0])
+        return ty
 
     def _index_declarations(self) -> None:
         for st in self.unit.structs:
@@ -2611,7 +2633,7 @@ class CLifter:
         return True
 
     def _classify_param_local(self, fn: CFuncDecl, idx: int, p: CParam) -> ParamRole:
-        ty = p.type
+        ty = self._unwrap_padding_union(p.type)
         if ty.is_fn_ptr:
             return ParamRole(role="FN_PTR", zc_type="fn_ptr")
         if (fn.name, p.name) in self.span_ref_params:
@@ -3119,6 +3141,7 @@ class CLifter:
     # ------------------------------------------------------------------
 
     def _ctype_to_zc_value(self, ty: CType) -> str:
+        ty = self._unwrap_padding_union(ty)
         if (
             self.span_enabled and ty.array_dims and ty.is_pointer and ty.ptr_depth == 1
             and ty.kind in ("i8", "u8")
@@ -5997,7 +6020,7 @@ class _FnEmitter:
         L = self.L
         name = decl.name
         zname = _safe_ident(name)
-        ty = decl.type
+        ty = L._unwrap_padding_union(decl.type)
 
         # 1. Hoisted `static const` local array -> alias directly to top-level `const`!
         if (self.fn.name, name) in L.local_static_const_map:
@@ -8754,6 +8777,14 @@ class _FnEmitter:
             return operand_zc, operand_ty
 
         if op == "&" and not expr.is_postfix:
+            if isinstance(expr.operand, CMember) and self.L.padding_unions:
+                pad_map = {s: fld for s, fld in self.L.padding_unions.values()}
+                st_n = self._infer_expr_c_struct_name(expr.operand.base)
+                if st_n in pad_map and expr.operand.field == pad_map[st_n]:
+                    if expr.operand.is_arrow:
+                        return self._emit_expr(expr.operand.base)
+                    lv, lt = self._emit_lvalue(expr.operand.base)
+                    return f"&{lv}", lt
             lv, lt = self._emit_lvalue(expr.operand)
             return f"&{lv}", lt
 
@@ -9110,6 +9141,11 @@ class _FnEmitter:
         return f"{b_zc}[{idx_zc}]", "u8"
 
     def _emit_member_access(self, expr: CMember) -> Tuple[str, str]:
+        if self.L.padding_unions:
+            pad_map = {s: fld for s, fld in self.L.padding_unions.values()}
+            st_n = self._infer_expr_c_struct_name(expr.base)
+            if st_n in pad_map and expr.field == pad_map[st_n]:
+                return self._emit_expr(expr.base)
         # 1. Check active tagged-union switch pattern bindings (`e->u.bin.lhs` -> `_u_bin_lhs`)
         binding = self._lookup_switch_binding(expr)
         if binding is not None:
