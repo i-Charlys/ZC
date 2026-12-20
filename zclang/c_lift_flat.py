@@ -417,8 +417,14 @@ struct _ZcFlatMem {
 
 fn _zc_flat_alloca(m: &_ZcFlatMem, size: u64, align: u64) -> u64 {
     a: u64 := (align > 1u64) ? align : 1u64
-    rem: u64 := m.sp % a
-    aligned: u64 := (rem == 0u64) ? m.sp : (m.sp +% (a -% rem))
+    aligned: u64 := m.sp
+    if (a & (a -% 1u64)) == 0u64 {
+        mask: u64 := a -% 1u64
+        aligned = (m.sp +% mask) & (~mask)
+    } else {
+        rem: u64 := m.sp % a
+        aligned = (rem == 0u64) ? m.sp : (m.sp +% (a -% rem))
+    }
     next_sp: u64 := aligned +% ((size > 0u64) ? size : 1u64)
     if aligned < m.sp || next_sp > 196608u64 || next_sp < aligned {
         _zc_flat_trap()
