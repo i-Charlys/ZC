@@ -39,6 +39,7 @@ from zclang.c_lift_ast import (
     CIdent,
     CIf,
     CIndex,
+    CInitList,
     CLabel,
     CLiftUnit,
     CMember,
@@ -525,6 +526,57 @@ def _walk_stmts_local(stmt: CStmt) -> Iterable[CStmt]:
         yield from _walk_stmts_local(stmt.stmt)
 
 
+def _walk_exprs_in_expr_local(expr: Optional[CExpr]) -> Iterable[CExpr]:
+    if expr is None:
+        return
+    yield expr
+    if isinstance(expr, CCast):
+        yield from _walk_exprs_in_expr_local(expr.expr)
+    elif isinstance(expr, CCall):
+        yield from _walk_exprs_in_expr_local(expr.callee)
+        for a in expr.args:
+            yield from _walk_exprs_in_expr_local(a)
+    elif isinstance(expr, CAssign):
+        yield from _walk_exprs_in_expr_local(expr.target)
+        yield from _walk_exprs_in_expr_local(expr.value)
+    elif isinstance(expr, CBinOp):
+        yield from _walk_exprs_in_expr_local(expr.left)
+        yield from _walk_exprs_in_expr_local(expr.right)
+    elif isinstance(expr, CMember):
+        yield from _walk_exprs_in_expr_local(expr.base)
+    elif isinstance(expr, CIndex):
+        yield from _walk_exprs_in_expr_local(expr.base)
+        yield from _walk_exprs_in_expr_local(expr.index)
+    elif isinstance(expr, CTernary):
+        yield from _walk_exprs_in_expr_local(expr.cond)
+        yield from _walk_exprs_in_expr_local(expr.then_expr)
+        yield from _walk_exprs_in_expr_local(expr.else_expr)
+    elif isinstance(expr, CInitList):
+        for it in expr.items:
+            yield from _walk_exprs_in_expr_local(it)
+
+
+def _walk_exprs_in_stmt(stmt: CStmt) -> Iterable[CExpr]:
+    for st in _walk_stmts_local(stmt):
+        if isinstance(st, CVarDecl):
+            yield from _walk_exprs_in_expr_local(st.init)
+        elif isinstance(st, CExprStmt):
+            yield from _walk_exprs_in_expr_local(st.expr)
+        elif isinstance(st, CReturn):
+            yield from _walk_exprs_in_expr_local(st.value)
+        elif isinstance(st, CIf):
+            yield from _walk_exprs_in_expr_local(st.cond)
+        elif isinstance(st, (CWhile, CDoWhile)):
+            yield from _walk_exprs_in_expr_local(st.cond)
+        elif isinstance(st, CFor):
+            if isinstance(st.init, CExpr):
+                yield from _walk_exprs_in_expr_local(st.init)
+            yield from _walk_exprs_in_expr_local(st.cond)
+            yield from _walk_exprs_in_expr_local(st.step)
+        elif isinstance(st, CSwitch):
+            yield from _walk_exprs_in_expr_local(st.expr)
+
+
 def analyze_stdio_origins(unit: CLiftUnit) -> FileAnalysisResult:
     """Forcrat-inspired origin & capability analysis across the TU."""
     res = FileAnalysisResult()
@@ -633,34 +685,72 @@ def run_field_sensitive_andersen(unit: CLiftUnit) -> AndersenResult:
             return f"fld:{e.field}"
         return None
 
+    structs_by_name = {s.name: s for s in unit.structs}
+    funcs_by_name = {f.name: f for f in unit.functions}
+
+    def _wire_expr_to_node(fn_scope: str, expr: Optional[CExpr], dst: str) -> None:
+        if expr is None:
+            return
+        fn_ref = _extract_fn_ref(expr)
+        if fn_ref is not None:
+            pts[dst] |= get_fn_bit(fn_ref)
+        elif _is_null(expr):
+            pts[dst] |= 1
+        elif isinstance(expr, CIdent):
+            edges[f"var:{fn_scope}.{expr.name}"].add(dst)
+        elif isinstance(expr, CMember):
+            edges[f"fld:{expr.field}"].add(dst)
+
+    def _record_struct_init(fn_scope: str, st_name: Optional[str], init: CInitList) -> None:
+        if not st_name or st_name not in structs_by_name:
+            return
+        st_decl = structs_by_name[st_name]
+        pos = 0
+        for idx, val in enumerate(init.items):
+            desig = init.designators[idx] if idx < len(init.designators) else None
+            fld_obj = None
+            if desig and desig.startswith("."):
+                fname = desig[1:].split(".", 1)[0].split("[", 1)[0]
+                for fi, f in enumerate(st_decl.fields):
+                    if f.name == fname:
+                        fld_obj = f
+                        pos = fi + 1
+                        break
+            elif pos < len(st_decl.fields):
+                fld_obj = st_decl.fields[pos]
+                pos += 1
+            if fld_obj is None:
+                continue
+            if isinstance(val, CInitList) and fld_obj.type.kind == "struct":
+                _record_struct_init(fn_scope, fld_obj.type.name, val)
+            else:
+                _wire_expr_to_node(fn_scope, val, f"fld:{fld_obj.name}")
+
+    for gv in unit.globals:
+        if isinstance(gv.init, CInitList) and gv.type.kind == "struct":
+            _record_struct_init("__global__", gv.type.name, gv.init)
+        elif gv.init is not None:
+            _wire_expr_to_node("__global__", gv.init, f"var:__global__.{gv.name}")
+
     for fn in unit.functions:
         if fn.body is None:
             continue
         for st in _walk_stmts_local(fn.body):
             if isinstance(st, CVarDecl) and st.init is not None:
-                dst = f"var:{fn.name}.{st.name}"
-                fn_ref = _extract_fn_ref(st.init)
-                if fn_ref is not None:
-                    pts[dst] |= get_fn_bit(fn_ref)
-                elif _is_null(st.init):
-                    pts[dst] |= 1
-                elif isinstance(st.init, CIdent):
-                    edges[f"var:{fn.name}.{st.init.name}"].add(dst)
-                elif isinstance(st.init, CMember):
-                    edges[f"fld:{st.init.field}"].add(dst)
+                if isinstance(st.init, CInitList) and st.type.kind == "struct":
+                    _record_struct_init(fn.name, st.type.name, st.init)
+                else:
+                    _wire_expr_to_node(fn.name, st.init, f"var:{fn.name}.{st.name}")
             elif isinstance(st, CExprStmt) and isinstance(st.expr, CAssign) and st.expr.op == "=":
                 dst = _node_for_lvalue(fn.name, st.expr.target)
-                if dst is None:
-                    continue
-                fn_ref = _extract_fn_ref(st.expr.value)
-                if fn_ref is not None:
-                    pts[dst] |= get_fn_bit(fn_ref)
-                elif _is_null(st.expr.value):
-                    pts[dst] |= 1
-                elif isinstance(st.expr.value, CIdent):
-                    edges[f"var:{fn.name}.{st.expr.value.name}"].add(dst)
-                elif isinstance(st.expr.value, CMember):
-                    edges[f"fld:{st.expr.value.field}"].add(dst)
+                if dst is not None:
+                    _wire_expr_to_node(fn.name, st.expr.value, dst)
+        for ex in _walk_exprs_in_stmt(fn.body):
+            if isinstance(ex, CCall) and isinstance(ex.callee, CIdent) and ex.callee.name in funcs_by_name:
+                callee = funcs_by_name[ex.callee.name]
+                for ai, arg in enumerate(ex.args):
+                    if ai < len(callee.params):
+                        _wire_expr_to_node(fn.name, arg, f"var:{callee.name}.{callee.params[ai].name}")
 
     # Fixpoint propagation (inclusion edges: pts[u] ⊆ pts[v])
     changed = True

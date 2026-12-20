@@ -138,6 +138,58 @@ int main(void) {
     )
 
 
+def test_cursor_ref_and_endian_union() -> None:
+    _check_parity(
+        "cursor_ref_endian_union",
+        """
+#include <stdint.h>
+#include <stdio.h>
+static unsigned is_le(void) {
+    const union { uint32_t u; uint8_t c[4]; } one = { 1 };
+    return one.c[0];
+}
+static uint64_t read_vlq(const uint8_t **pp) {
+    uint64_t b = 0, l = 0;
+    do { b = **pp; (*pp)++; l += b; } while (b == 255);
+    return l;
+}
+int main(void) {
+    const uint8_t buf[5] = { 255, 255, 42, 7, 0 };
+    const uint8_t *ip = buf;
+    uint64_t v = read_vlq(&ip);
+    printf("le=%u v=%llu next=%u\\n", is_le(), (unsigned long long)v, (unsigned)*ip);
+    return 0;
+}
+""",
+    )
+
+
+def test_global_init_andersen_callbacks() -> None:
+    _check_parity(
+        "global_init_andersen",
+        """
+#include <stdio.h>
+typedef struct {
+    int (*op)(int a, int b);
+} Ops;
+static int add_op(int a, int b) { return a + b; }
+static int mul_op(int a, int b) { return a * b; }
+static Ops g_add = { add_op };
+static int run_ops(const Ops *ops, int x, int y) {
+    return ops->op(x, y);
+}
+static int run_direct(int (*fn)(int, int), int x, int y) {
+    Ops local = { fn };
+    return run_ops(&local, x, y);
+}
+int main(void) {
+    printf("r=%d,%d\\n", run_ops(&g_add, 3, 4), run_direct(mul_op, 3, 4));
+    return 0;
+}
+""",
+    )
+
+
 def main() -> int:
     tests = [
         test_container_of,
@@ -145,11 +197,13 @@ def main() -> int:
         test_bitfield,
         test_flex_array,
         test_computed_goto,
+        test_cursor_ref_and_endian_union,
+        test_global_init_andersen_callbacks,
     ]
     for fn in tests:
         fn()
         print(f"[PASS] {fn.__name__}")
-    print(f"\n[ALL PASS] test_c_lift_black_magic.py ({len(tests)}/{len(tests)} suites)")
+    print(f"\\n[ALL PASS] test_c_lift_black_magic.py ({len(tests)}/{len(tests)} suites)")
     return 0
 
 
