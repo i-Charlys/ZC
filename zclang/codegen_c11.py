@@ -7601,9 +7601,18 @@ class _C11Codegen:
                 if rhs_len is not None and rhs_len[1] == 0 and c_lhs is not None and c_lhs >= 0:
                     gs.add_min_len(rhs_len[0], c_lhs + 1 if op == "<" else c_lhs)
 
-                # 3. Variable or additive expression < / <= arr.len() - k
-                if rhs_len is not None and op in ("<", "<=", "=="):
-                    arr_c, k = rhs_len
+                # 3. Variable or additive expression < / <= arr.len() - k (or transitively via n <= arr.len())
+                rhs_len_targets: List[Tuple[str, int]] = []
+                if rhs_len is not None:
+                    rhs_len_targets.append(rhs_len)
+                elif op in ("<", "<=", "==") and isinstance(rhs_core, IdentExpr):
+                    rvb = self._lookup_var(rhs_core.name)
+                    if rvb is not None and is_int_type(rvb.ty):
+                        for (v_c, a_c) in list(gs.var_le_len):
+                            if v_c == rvb.c_name:
+                                m_r = gs.var_margin.get((v_c, a_c), 0)
+                                rhs_len_targets.append((a_c, m_r))
+                for arr_c, k in rhs_len_targets:
                     if op == "==":
                         if k == 0 and isinstance(lhs_core, IdentExpr):
                             vb = self._lookup_var(lhs_core.name)

@@ -1677,6 +1677,8 @@ class _FlatFnEmitter:
         self.spec_name: Optional[str] = spec_name
         self.vars: Dict[str, _VarSlot] = {}
         self.pre: List[str] = []
+        self._ld_cache: Dict[Tuple[str, str], str] = {}
+        self._ld_cache_on: bool = False
         self.ret_zc = scc_arm[3] if scc_arm is not None else L.layout.scalar_zc_type(fn.ret_type)
         self.addr_taken: Set[str] = set()
         self.sp_saved: Optional[str] = None
@@ -1825,10 +1827,35 @@ class _FlatFnEmitter:
             return f"{dst_ty}({val})"
         return val
 
+    @staticmethod
+    def _expr_is_load_cse_safe(expr: Optional[CExpr]) -> bool:
+        if expr is None:
+            return False
+        for e in _walk_exprs(CExprStmt(expr)):
+            if isinstance(e, (CCall, CAssign, CTernary, CComma, CStmtExpr)):
+                return False
+            if isinstance(e, CUnaryOp) and e.op in ("++", "--", "post++", "post--"):
+                return False
+            if isinstance(e, CBinOp) and e.op in ("&&", "||"):
+                return False
+        return True
+
     def _emit_load_scalar(self, addr: str, ty: CType) -> Tuple[str, str]:
         if ty.ptr_depth == 0 and (ty.array_dims or ty.kind in ("struct", "union")):
             return addr, "u64"
         zc_ty = self.L.layout.scalar_zc_type(ty)
+        if self._ld_cache_on and zc_ty in ("bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"):
+            ckey = (addr, zc_ty)
+            hit = self._ld_cache.get(ckey)
+            if hit is not None:
+                return hit, zc_ty
+            tmp = self.L.fresh("_ldc")
+            if zc_ty == "bool":
+                self.pre.append(f"{tmp}: bool := (_zc_ld_u8({self.m_arg}, {addr}) != 0u8)")
+            else:
+                self.pre.append(f"{tmp}: {zc_ty} := _zc_ld_{zc_ty}({self.m_arg}, {addr})")
+            self._ld_cache[ckey] = tmp
+            return tmp, zc_ty
         if zc_ty == "bool":
             return f"(_zc_ld_u8({self.m_arg}, {addr}) != 0u8)", "bool"
         if zc_ty in ("u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"):
@@ -2096,7 +2123,15 @@ class _FlatFnEmitter:
             self.vars[stmt.name] = _VarSlot(zc_name=zv, zc_type=zc_ty, c_type=ty, in_mem=False)
             if stmt.init is None:
                 return [] if already else [f"{zv}: {zc_ty} := {self._zero_val(zc_ty)}"]
-            iv, it = self._emit_expr(stmt.init)
+            use_cse = self._expr_is_load_cse_safe(stmt.init)
+            if use_cse:
+                self._ld_cache.clear()
+                self._ld_cache_on = True
+            try:
+                iv, it = self._emit_expr(stmt.init)
+            finally:
+                self._ld_cache_on = False
+                self._ld_cache.clear()
             out = list(self.pre)
             self.pre = []
             if already:
@@ -2116,7 +2151,15 @@ class _FlatFnEmitter:
         if isinstance(stmt, CReturn):
             out: List[str] = []
             if stmt.value is not None:
-                rv, rt = self._emit_expr(stmt.value)
+                use_cse = self._expr_is_load_cse_safe(stmt.value)
+                if use_cse:
+                    self._ld_cache.clear()
+                    self._ld_cache_on = True
+                try:
+                    rv, rt = self._emit_expr(stmt.value)
+                finally:
+                    self._ld_cache_on = False
+                    self._ld_cache.clear()
                 out.extend(self.pre)
                 self.pre = []
                 if self.ret_zc == "void":
