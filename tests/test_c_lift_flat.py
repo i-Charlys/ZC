@@ -1,0 +1,175 @@
+"""Regression & differential parity tests for the agnostic `c_lift_flat.py` backend."""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from zclang.c_lift_flat import lift_c_flat_source
+
+
+def _check_flat_parity(name: str, c_src: str) -> None:
+    zc_src = lift_c_flat_source(c_src, filename=f"{name}.c")
+    assert "raw {" not in zc_src and "raw{" not in zc_src
+    assert 'extern "C"' not in zc_src
+    with tempfile.TemporaryDirectory(prefix=f"zc_flat_{name}_") as td:
+        d = pathlib.Path(td)
+        c_file = d / f"{name}.c"
+        zc_file = d / f"{name}.zc"
+        c_bin = d / f"{name}_c"
+        zc_bin = d / f"{name}_zc"
+        c_file.write_text(c_src, encoding="utf-8")
+        zc_file.write_text(zc_src, encoding="utf-8")
+        subprocess.run(["gcc", "-O2", str(c_file), "-o", str(c_bin)], check=True)
+        c_out = subprocess.check_output([str(c_bin)], text=True)
+        comp = subprocess.run(
+            [str(ROOT / "bin" / "zc"), "--strict-syntax", str(zc_file), "-o", str(zc_bin)],
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, f"{name}: zc compile failed:\n{comp.stderr}\n{zc_src}"
+        zc_out = subprocess.check_output([str(zc_bin)], text=True)
+        assert c_out == zc_out, f"{name}: parity mismatch:\nC : {c_out!r}\nZC: {zc_out!r}"
+
+
+def test_zero_float_zero_div_ast_audit() -> None:
+    src = (ROOT / "zclang" / "c_lift_flat.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, float):
+            raise AssertionError(f"float literal forbidden in c_lift_flat.py: {node.value}")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            raise AssertionError("`/` division forbidden in c_lift_flat.py (use `//`)")
+
+
+def test_flat_union_realloc_voidptr_fnptr() -> None:
+    _check_flat_parity(
+        "union_realloc_fnptr",
+        """
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+typedef int (*Reducer)(int acc, const void *elem);
+
+struct Node {
+    int kind;
+    union {
+        uint32_t u;
+        uint8_t bytes[4];
+    } payload;
+    int (*transform)(int);
+};
+
+static int dbl(int x) { return x * 2; }
+static int inc(int x) { return x + 1; }
+
+static void advance_ptr(const uint8_t **pp, int step) {
+    *pp += step;
+}
+
+static int sum_u32_as_bytes(int acc, const void *elem) {
+    const uint8_t *b = (const uint8_t *)elem;
+    return acc + b[0] + b[1] + b[2] + b[3];
+}
+
+static int run_reduce(const void *arr, int n, int elem_sz, Reducer fn) {
+    const uint8_t *p = (const uint8_t *)arr;
+    int acc = 0;
+    for (int i = 0; i < n; i++) {
+        acc = fn(acc, p);
+        advance_ptr(&p, elem_sz);
+    }
+    return acc;
+}
+
+int main(void) {
+    struct Node *arr = (struct Node *)malloc(2 * sizeof(struct Node));
+    arr[0].kind = 1;
+    arr[0].payload.u = 0x04030201u;
+    arr[0].transform = dbl;
+    arr[1].kind = 2;
+    arr[1].payload.u = 0x08070605u;
+    arr[1].transform = inc;
+
+    arr = (struct Node *)realloc(arr, 3 * sizeof(struct Node));
+    arr[2].kind = 3;
+    arr[2].payload.u = 0x01020304u;
+    arr[2].transform = dbl;
+
+    uint32_t raw[3] = { arr[0].payload.u, arr[1].payload.u, arr[2].payload.u };
+    int bsum = run_reduce(raw, 3, 4, sum_u32_as_bytes);
+    int tsum = arr[0].transform(10) + arr[1].transform(10) + arr[2].transform(arr[0].payload.bytes[2]);
+    printf("bsum=%d tsum=%d b0=%u\\n", bsum, tsum, (unsigned)arr[0].payload.bytes[0]);
+    free(arr);
+    return 0;
+}
+""",
+    )
+
+
+def test_flat_mem_ops_and_linked_list() -> None:
+    _check_flat_parity(
+        "mem_ops_list",
+        """
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+
+struct Item {
+    int val;
+    struct Item *next;
+};
+
+int main(void) {
+    char buf[32];
+    memset(buf, 0, 32);
+    memcpy(buf, "hello_world", 12);
+    memmove(buf + 6, buf, 5);
+    int cmp = memcmp(buf + 6, "hello", 5);
+    size_t len = strlen(buf);
+
+    struct Item *head = NULL;
+    for (int i = 1; i <= 4; i++) {
+        struct Item *n = (struct Item *)calloc(1, sizeof(struct Item));
+        n->val = i * 10;
+        n->next = head;
+        head = n;
+    }
+    int sum = 0;
+    struct Item *cur = head;
+    while (cur != NULL) {
+        sum += cur->val;
+        struct Item *nxt = cur->next;
+        free(cur);
+        cur = nxt;
+    }
+    printf("cmp=%d len=%llu sum=%d\\n", cmp, (unsigned long long)len, sum);
+    return 0;
+}
+""",
+    )
+
+
+def main() -> int:
+    tests = [
+        test_zero_float_zero_div_ast_audit,
+        test_flat_union_realloc_voidptr_fnptr,
+        test_flat_mem_ops_and_linked_list,
+    ]
+    for fn in tests:
+        fn()
+        print(f"[PASS] {fn.__name__}")
+    print(f"\n[ALL PASS] test_c_lift_flat.py ({len(tests)}/{len(tests)} suites)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
