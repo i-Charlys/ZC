@@ -91,6 +91,7 @@ from zclang.c_lift_passes import (
     analyze_stdio_origins,
     classify_allocator_field,
     classify_allocator_vtables,
+    compute_row_major_strides,
     emit_zc_arena_helpers,
     emit_zc_file_cursor_helpers,
     run_field_sensitive_andersen,
@@ -502,6 +503,7 @@ class CursorVar:
     idx_var: str  # ZC local `u64` (or `i64` if nullable) index variable name
     is_const: bool
     is_nullable_i64: bool = False
+    base_slice_var: Optional[str] = None  # set when the base is a rebindable `T[]` local
 
     def u64_idx_expr(self) -> str:
         if self.is_nullable_i64:
@@ -3280,6 +3282,8 @@ class _FnEmitter:
 
         # Scoped symbol table: c_name -> LocalVarInfo
         self.vars: Dict[str, LocalVarInfo] = {}
+        # Pointer locals re-pointed at another region (`iv = buf;`): they need a rebindable base
+        self.rebase_cursor_names: Set[str] = self._collect_rebased_pointer_locals(fn)
         # Active tagged-union switch bindings: (base_c_name, union_subpath) -> bound_zc_var
         self.switch_bindings: Dict[Tuple[str, str], Tuple[str, str]] = {}
         # Nullable parameter boolean flags: param_c_name -> flag_zc_name
@@ -4369,6 +4373,25 @@ class _FnEmitter:
         ev, _ = self._emit_expr_coerced(u, "i64")
         return ev
 
+    @staticmethod
+    def _collect_rebased_pointer_locals(fn: CFuncDecl) -> Set[str]:
+        """Names of pointer locals that a plain `=` re-points at another region.
+
+        Only locals never involved in a pointer difference (`ip - anchor`) qualify: those keep
+        sharing one base so the difference stays an index subtraction, while a pure re-point
+        (`iv = buf`) needs a rebindable `T[]` base of its own.
+        """
+        assigned: Set[str] = set()
+        differenced: Set[str] = set()
+        for e in _walk_exprs_in_stmt(fn.body):
+            if isinstance(e, CAssign) and e.op == "=" and isinstance(e.target, CIdent):
+                assigned.add(e.target.name)
+            if isinstance(e, CBinOp) and e.op == "-":
+                for side in (e.left, e.right):
+                    if isinstance(side, CIdent):
+                        differenced.add(side.name)
+        return assigned - differenced
+
     def _try_init_cursor(self, c_name: str, zname: str, ty: CType, init: CExpr) -> Optional[List[str]]:
         self.pre_stmts = []
         parsed = self._resolve_cursor_expr(init)
@@ -4377,6 +4400,19 @@ class _FnEmitter:
             return None
         base_expr, is_fixed, fixed_len, elem_zc, idx_zc = parsed
         idx_var = f"{zname}_idx"
+        slice_var: Optional[str] = None
+        pre: List[str] = []
+        if c_name in self.rebase_cursor_names:
+            # The pointer is re-pointed later (`iv = buf;`), so its base is not a fixed region:
+            # materialize a rebindable `T[]` local and keep the offset separate.
+            slice_var = f"{zname}_sl"
+            sl_ty = f"const {elem_zc}[]" if ty.is_const else f"{elem_zc}[]"
+            end_s = str(fixed_len) if (is_fixed and fixed_len is not None) else f"{base_expr}.len"
+            if is_fixed or idx_zc != "0u64":
+                pre.append(f"{slice_var}: {sl_ty} := {base_expr}[i64({idx_zc})..{end_s}]")
+            else:
+                pre.append(f"{slice_var}: {sl_ty} := {base_expr}")
+            base_expr, is_fixed, fixed_len, idx_zc = slice_var, False, None, "0u64"
         cur = CursorVar(
             base_expr=base_expr,
             base_is_fixed_array=is_fixed,
@@ -4384,16 +4420,30 @@ class _FnEmitter:
             elem_zc_type=elem_zc,
             idx_var=idx_var,
             is_const=ty.is_const,
+            base_slice_var=slice_var,
         )
         self.vars[c_name] = LocalVarInfo(
             zc_name=idx_var, zc_type="u64", c_type=ty,
             elem_zc_type=elem_zc, cursor=cur,
         )
         self.L.cursors_lifted += 1
-        res = list(self.pre_stmts)
+        res = pre + list(self.pre_stmts)
         self.pre_stmts = []
         res.append(self._bind_or_assign(idx_var, "u64", idx_zc))
         return res
+
+    def _member_or_elem_ctype(self, expr: CExpr) -> Optional[CType]:
+        """C type of a struct field (`p->f`, `s.f`) or of a subscripted element."""
+        if isinstance(expr, CMember):
+            base_ct = self._ctype_of_expr(expr.base)
+            st_name = base_ct.name if (base_ct is not None and base_ct.kind == "struct") else self._infer_expr_c_struct_name(expr)
+            st = self.L.structs_by_name.get(st_name) if st_name else None
+            if st is not None:
+                for f in st.fields:
+                    if f.name == expr.field:
+                        return f.type
+            return None
+        return self._ctype_of_expr(expr)
 
     def _resolve_cursor_expr(self, expr: CExpr) -> Optional[Tuple[str, bool, Optional[int], str, str]]:
         """Resolve a pointer expression into `(base_expr, is_fixed, fixed_len, elem_zc, u64_idx_expr)`."""
@@ -4418,6 +4468,18 @@ class _FnEmitter:
                     op_s = "+%" if expr.op == "++" else "-%"
                     self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1u64")
                     return (c.base_expr, c.base_is_fixed_array, c.base_fixed_len, c.elem_zc_type, tmp)
+
+        # Array-yielding member/subscript used as a pointer base (`const uint8_t *iv = ctx->Iv;`):
+        # the pointer is a 0-based cursor over that fixed array, so it stays bounds-checked.
+        if isinstance(expr, (CMember, CIndex)):
+            ct = self._member_or_elem_ctype(expr)
+            if ct is not None and ct.array_dims:
+                dims = [int(d) for d in ct.array_dims if isinstance(d, int) and int(d) > 0]
+                if len(dims) == 1:
+                    base_zc, _ = self._emit_expr(expr)
+                    et = self.L._ctype_to_zc_value(replace(ct, array_dims=()))
+                    return (base_zc, True, dims[0], et, "0u64")
+            return None
 
         if isinstance(expr, CBinOp) and expr.op in ("+", "-"):
             left_cur = self._resolve_cursor_expr(expr.left)
@@ -4512,8 +4574,12 @@ class _FnEmitter:
         bound_expr = self._infer_loop_bound_i64(stmt.cond)
         loop_var = self.L._fresh("_for")
         has_continue = any(isinstance(s, CContinue) for s in _walk_stmts(stmt.body))
+        brk_lbl = self.L._fresh("_fbrk") if (has_continue and self._has_own_loop_break(stmt.body)) else None
 
-        res.append(f"for {loop_var} in 0..{bound_expr} {{")
+        if brk_lbl is not None:
+            res.append(f"{brk_lbl}: for {loop_var} in 0..{bound_expr} {{")
+        else:
+            res.append(f"for {loop_var} in 0..{bound_expr} {{")
         if stmt.cond is not None:
             self.pre_stmts = []
             c_zc = self._emit_as_bool(stmt.cond)
@@ -4527,7 +4593,7 @@ class _FnEmitter:
         if has_continue and stmt.step is not None:
             clbl = self.L._fresh("_fcont")
             res.append(f"    {clbl}: for _fc in 0..1 {{")
-            body_lines = self._emit_stmt_with_continue_target(stmt.body, clbl)
+            body_lines = self._emit_stmt_with_continue_target(stmt.body, clbl, brk_lbl)
             for bl in body_lines:
                 res.append(f"        {bl}")
             res.append("    }")
@@ -4656,14 +4722,32 @@ class _FnEmitter:
         res.append("}")
         return res
 
-    def _emit_stmt_with_continue_target(self, stmt: CStmt, clbl: str) -> List[str]:
-        """Emit `stmt`, replacing top-level `continue;` (not inside inner loops) with `stop clbl`."""
+    def _has_own_loop_break(self, stmt: CStmt) -> bool:
+        """True if `stmt` contains a `break` that targets the enclosing loop (not a nested one)."""
+        if isinstance(stmt, CBreak):
+            return True
+        if isinstance(stmt, CBlock):
+            return any(self._has_own_loop_break(s) for s in stmt.stmts)
+        if isinstance(stmt, CIf):
+            if self._has_own_loop_break(stmt.then_branch):
+                return True
+            return stmt.else_branch is not None and self._has_own_loop_break(stmt.else_branch)
+        return False
+
+    def _emit_stmt_with_continue_target(self, stmt: CStmt, clbl: str, brk_lbl: Optional[str] = None) -> List[str]:
+        """Emit `stmt`, replacing top-level `continue;` (not inside inner loops) with `stop clbl`.
+
+        `break;` inside the same wrapper must exit the enclosing loop, so when `brk_lbl` names that
+        loop it becomes `stop brk_lbl` instead of stopping only the one-shot continue block.
+        """
         if isinstance(stmt, CContinue):
             return [f"stop {clbl}"]
+        if isinstance(stmt, CBreak) and brk_lbl is not None:
+            return [f"stop {brk_lbl}"]
         if isinstance(stmt, CBlock):
             out: List[str] = []
             for s in stmt.stmts:
-                out.extend(self._emit_stmt_with_continue_target(s, clbl))
+                out.extend(self._emit_stmt_with_continue_target(s, clbl, brk_lbl))
             return out
         if isinstance(stmt, CIf):
             self.pre_stmts = []
@@ -4671,11 +4755,11 @@ class _FnEmitter:
             res = list(self.pre_stmts)
             self.pre_stmts = []
             res.append(f"if {c_zc} {{")
-            for ln in self._emit_stmt_with_continue_target(stmt.then_branch, clbl):
+            for ln in self._emit_stmt_with_continue_target(stmt.then_branch, clbl, brk_lbl):
                 res.append(f"    {ln}")
             if stmt.else_branch is not None:
                 res.append("} else {")
-                for ln in self._emit_stmt_with_continue_target(stmt.else_branch, clbl):
+                for ln in self._emit_stmt_with_continue_target(stmt.else_branch, clbl, brk_lbl):
                     res.append(f"    {ln}")
             res.append("}")
             return res
@@ -4970,6 +5054,14 @@ class _FnEmitter:
     def _emit_expr_stmt(self, stmt: CExprStmt) -> List[str]:
         expr = stmt.expr
         self.pre_stmts = []
+
+        # 0. Comma expression statement (`for (...) ; cond; ++i, ++bi`): each operand is a real
+        # statement, so every side effect (including the increments) must be emitted in order.
+        if isinstance(expr, CComma) and expr.exprs:
+            seq: List[str] = []
+            for sub in expr.exprs:
+                seq.extend(self._emit_expr_stmt(CExprStmt(sub)))
+            return seq
 
         # 1. `printf(...)` -> pure zero-malloc `std/io` + `std/fmt`
         if isinstance(expr, CCall) and isinstance(expr.callee, CIdent) and expr.callee.name == "printf":
@@ -5425,6 +5517,14 @@ class _FnEmitter:
                     if expr.op == "=":
                         rc = self._resolve_cursor_expr(expr.value)
                         if rc is not None:
+                            if c.base_slice_var is not None:
+                                rb, r_fixed, r_len, _r_el, r_idx = rc
+                                r_end = str(r_len) if (r_fixed and r_len is not None) else f"{rb}.len"
+                                if r_fixed or r_idx != "0u64":
+                                    rhs_sl = f"{rb}[i64({r_idx})..{r_end}]"
+                                else:
+                                    rhs_sl = rb
+                                return [f"{c.base_slice_var} = {rhs_sl}", f"{c.idx_var} = 0u64"]
                             return [f"{c.idx_var} = {rc[4]}"]
                     elif expr.op == "+=":
                         rv, _ = self._emit_expr_coerced(expr.value, "u64")
@@ -5507,6 +5607,9 @@ class _FnEmitter:
             return inner_zc, inner_ty
 
         if isinstance(expr, CIndex):
+            nd = self._try_flatten_nd_index(expr)
+            if nd is not None:
+                return nd
             if isinstance(expr.base, CIdent) and expr.base.name in self.vars:
                 v = self.vars[expr.base.name]
                 idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
@@ -6013,7 +6116,80 @@ class _FnEmitter:
 
         return f"({lv} {op} {rv})", common_ty
 
+    def _nd_array_dims(self, root: CExpr) -> Optional[Tuple[str, str, Tuple[int, ...]]]:
+        """Resolve an ND C array root to `(zc_base_expr, elem_zc_type, dims)`.
+
+        Handles the three real shapes: a fixed local/global array `T[D0][D1]...`, a pointer to a
+        fixed array `T (*p)[D0][D1]...` (`state_t *state`), and the deref form `*p` over it.
+        """
+        ct: Optional[CType] = None
+        base_zc: Optional[str] = None
+        if isinstance(root, CUnaryOp) and root.op == "*":
+            inner = root.operand
+            if isinstance(inner, CIdent) and inner.name in self.vars:
+                base_zc = self.vars[inner.name].zc_name
+                ct = self._ctype_of_expr(inner)
+                if ct is not None and not ct.ptr_depth:
+                    ct = None
+        elif isinstance(root, CIdent):
+            if root.name in self.vars:
+                base_zc = self.vars[root.name].zc_name
+                ct = self._ctype_of_expr(root)
+            elif root.name in self.L.const_globals:
+                base_zc = _safe_ident(root.name)
+                ct = self.L.const_globals[root.name].type
+        if ct is None or base_zc is None:
+            return None
+        dims = tuple(int(d) for d in ct.array_dims if isinstance(d, int) and int(d) > 0)
+        if len(dims) < 2:
+            return None
+        flat_ty = replace(ct, ptr_depth=0, array_dims=())
+        return base_zc, self.L._ctype_to_zc_value(flat_ty), dims
+
+    def _try_flatten_nd_index(self, expr: CIndex) -> Optional[Tuple[str, str]]:
+        """Flatten `p[k][i][j]` / `(*p)[i][j]` on an ND array into one row-major 1D access.
+
+        C11 lays `T[D0]...[Dk-1]` out contiguously row-major, so the whole index chain is exactly
+        `T[(...((k * D0) + i) * D1) + j]` — identical bits, and it type-checks against the ZC
+        slice/fixed-array model, which only indexes one dimension at a time.
+        """
+        idx_nodes: List[CExpr] = []
+        node: CExpr = expr
+        while isinstance(node, CIndex):
+            idx_nodes.append(node.index)
+            node = node.base
+        idx_nodes.reverse()
+        if len(idx_nodes) < 2:
+            return None
+        resolved = self._nd_array_dims(node)
+        if resolved is None:
+            return None
+        base_zc, elem_ty, dims = resolved
+        extra = len(idx_nodes) - len(dims)
+        if extra < 0:
+            return None
+        strides = compute_row_major_strides(list(dims))
+        total = 1
+        for d in dims:
+            total *= d
+        terms: List[str] = []
+        for ix in idx_nodes[:extra]:
+            izc, _ = self._emit_expr_coerced(ix, "u64")
+            if izc != "0u64":
+                terms.append(f"({izc}) *% {total}u64")
+        for pos, ix in enumerate(idx_nodes[extra:]):
+            izc, _ = self._emit_expr_coerced(ix, "u64")
+            if izc == "0u64":
+                continue
+            stride = strides[pos]
+            terms.append(f"({izc})" if stride == 1 else f"({izc}) *% {stride}u64")
+        flat = " +% ".join(terms) if terms else "0u64"
+        return f"{base_zc}[{flat}]", elem_ty
+
     def _emit_index(self, expr: CIndex) -> Tuple[str, str]:
+        nd = self._try_flatten_nd_index(expr)
+        if nd is not None:
+            return nd
         if isinstance(expr.base, CIdent):
             bname = expr.base.name
             if bname in self.vars:
@@ -6375,13 +6551,13 @@ class _FnEmitter:
         # 2d. Pure-ZC slice-based lowering for core mem/str ops (zero `extern "C"`, zero `raw{}`)
         if cname in ("memcpy", "__builtin_memcpy") and len(expr.args) == 3:
             L.used_zc_helpers.add("memcpy")
-            d, _ = self._emit_expr(expr.args[0])
-            s, _ = self._emit_expr(expr.args[1])
+            d, _ = self._emit_byte_region_arg(expr.args[0])
+            s, _ = self._emit_byte_region_arg(expr.args[1])
             n, _ = self._emit_expr_coerced(expr.args[2], "i64")
             return f"_zc_memcpy_bytes({d}, {s}, {n})", "i64"
         if cname in ("memset", "__builtin_memset") and len(expr.args) == 3:
             L.used_zc_helpers.add("memset")
-            d, _ = self._emit_expr(expr.args[0])
+            d, _ = self._emit_byte_region_arg(expr.args[0])
             v, _ = self._emit_expr_coerced(expr.args[1], "u8")
             n, _ = self._emit_expr_coerced(expr.args[2], "i64")
             return f"_zc_memset_bytes({d}, {v}, {n})", "i64"
@@ -6681,6 +6857,19 @@ class _FnEmitter:
 
         ret_ty = L._ctype_to_zc_value(ho_fn.ret_type)
         return f"{_safe_ident(spec.spec_fn_name)}({', '.join(args_out)})", ret_ty
+
+    def _emit_byte_region_arg(self, arg: CExpr) -> Tuple[str, str]:
+        """Lower a `void *` / `const void *` / `T *` byte-region argument to a ZC byte slice.
+
+        Cursors (`base[i64(idx)..]`), fixed arrays (`a[0..N]`), slices and `_ZcArena` regions all
+        become bounded byte windows, so `memcpy`/`memset`/`memcmp` stay length-checked.
+        """
+        cur = self._resolve_cursor_expr(arg)
+        if cur is not None:
+            base, is_fixed, fixed_len, _elem, idx = cur
+            end_s = str(fixed_len) if (is_fixed and fixed_len is not None) else f"{base}.len"
+            return f"{base}[i64({idx})..{end_s}]", "false"
+        return self._emit_slice_arg(arg, "u8")
 
     def _emit_slice_arg(self, arg: CExpr, elem_zc: str) -> Tuple[str, str]:
         """Lower a C pointer/array/offset/NULL expression to `(zc_slice_expr, is_null_bool_expr)`."""
