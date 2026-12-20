@@ -38,6 +38,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 from zclang.c_lift_ast import (
     CAssign,
     CBinOp,
+    CBuiltinChooseExpr,
+    CBuiltinTypesCompatible,
     CBlock,
     CBreak,
     CCall,
@@ -2864,6 +2866,16 @@ class CLifter:
 # ---------------------------------------------------------------------------
 
 
+_FP_CLASS_CODES = {
+    "nan": 256,
+    "infinite": 1280,
+    "normal": 1024,
+    "subnormal": 17408,
+    "zero": 16384,
+}
+_DBL_MAX = "1.7976931348623157e308"
+_DBL_MIN_NORMAL = "2.2250738585072014e-308"
+
 _BYTESWAP_WIDTHS = {"_byteswap_ushort": 16, "_byteswap_ulong": 32, "_byteswap_uint64": 64}
 
 
@@ -4703,11 +4715,28 @@ class _FnEmitter:
                 else:
                     v, _ = self._emit_expr(arg_expr)
                     lines.append(f"_ := fmt_push_bytes(&{fb}, {v})")
+            else:
+                return None
 
+        if "%" in fmt_str[pos:]:
+            return None
         if pos < len(fmt_str):
             lines.append(f"_ := fmt_push_bytes(&{fb}, {_escape_zc_bytes(fmt_str[pos:])})")
         lines.append(f"_ := stdout_write({fb}.data[0..{fb}.len])")
         return lines
+
+    def _static_dst_capacity(self, expr: CExpr) -> Optional[int]:
+        """Static element count of a `char dst[N]` destination, through casts and globals."""
+        node: CExpr = expr
+        while isinstance(node, CCast):
+            node = node.expr
+        if not isinstance(node, CIdent):
+            return None
+        ctype = self._ctype_of_expr(node)
+        if ctype is None or not ctype.array_dims:
+            return None
+        dim = ctype.array_dims[0]
+        return dim if isinstance(dim, int) and dim > 0 else None
 
     def _try_emit_sprintf(self, fname: str, args: Tuple[CExpr, ...]) -> Optional[List[str]]:
         """Specialize literal-format `sprintf`/`snprintf` at compile time onto `std/fmt` `FmtBuf`."""
@@ -4715,6 +4744,8 @@ class _FnEmitter:
             if len(args) < 2 or not isinstance(args[1], CStrLit):
                 return None
             dst_expr, cap_expr, fmt_expr, val_args = args[0], None, args[1], args[2:]
+            if self._static_dst_capacity(dst_expr) is None:
+                return None
         else:
             if len(args) < 3 or not isinstance(args[2], CStrLit):
                 return None
@@ -4773,6 +4804,9 @@ class _FnEmitter:
         if cap_expr is not None:
             cap_zc, _ = self._emit_expr_coerced(cap_expr, "i64")
             lines.append(f"{nvar} := (({cap_zc}) > 0 && ({cap_zc}) - 1 < {fb}.len) ? (({cap_zc}) - 1) : {fb}.len")
+        elif fname == "sprintf":
+            cap_n = self._static_dst_capacity(dst_expr)
+            lines.append(f"{nvar} := ({fb}.len < {cap_n - 1}i64) ? {fb}.len : {cap_n - 1}i64")
         else:
             lines.append(f"{nvar} := {fb}.len")
         idx_v = self.L._fresh("_si")
@@ -5120,8 +5154,95 @@ class _FnEmitter:
                 return f"({m_zc} {expr.op} 0u32)"
         return None
 
+    def _ctype_of_expr(self, expr: CExpr) -> Optional[CType]:
+        """Static expression typing, enough to resolve `__typeof__` and builtin type queries."""
+        if isinstance(expr, CCast):
+            return expr.target_type
+        if isinstance(expr, CIdent):
+            var = self.vars.get(expr.name)
+            if var is not None:
+                return var.c_type
+            global_var = self.L.globals_by_name.get(expr.name)
+            if global_var is not None:
+                return global_var.type
+            return None
+        if isinstance(expr, CMember):
+            base = self._ctype_of_expr(expr.base)
+            st_name = self._infer_expr_c_struct_name(expr)
+            st = self.L.structs_by_name.get(st_name) if st_name else None
+            if st is not None:
+                for field in st.fields:
+                    if field.name == expr.field:
+                        return field.type
+            return base
+        if isinstance(expr, CIndex):
+            base = self._ctype_of_expr(expr.base)
+            if base is None:
+                return None
+            if base.array_dims:
+                return replace(base, array_dims=base.array_dims[1:])
+            if base.ptr_depth:
+                return replace(base, ptr_depth=base.ptr_depth - 1)
+            return base
+        if isinstance(expr, CCall) and isinstance(expr.callee, CIdent):
+            callee = self.L.funcs_by_name.get(expr.callee.name)
+            if callee is not None and callee.ret_type is not None:
+                return callee.ret_type
+            if expr.callee.name in ("isnan", "isinf", "isfinite", "signbit", "__isnan", "__isinf", "__isfinite", "__signbit", "__fpclassify"):
+                return CType.prim("i32", c_name="int")
+            return None
+        if isinstance(expr, CIntLit) or isinstance(expr, CCharLit):
+            return CType.prim("i32", c_name="int")
+        if isinstance(expr, CFloatLit):
+            return CType.prim("f32" if expr.is_f32 else "f64", c_name="double")
+        if isinstance(expr, CBinOp):
+            return self._ctype_of_expr(expr.left) or self._ctype_of_expr(expr.right)
+        if isinstance(expr, CUnaryOp):
+            return self._ctype_of_expr(expr.operand)
+        return None
+
+    def _resolve_typeof(self, ty: Optional[CType]) -> Optional[CType]:
+        """Resolve a GNU `__typeof__(expr)` type through real expression typing."""
+        seen = 0
+        while ty is not None and ty.kind == "typeof" and ty.typeof_expr is not None and seen < 8:
+            ty = self._ctype_of_expr(ty.typeof_expr)
+            seen += 1
+        return ty
+
+    def _types_compatible(self, a: CType, b: CType) -> bool:
+        """`__builtin_types_compatible_p` semantics: ignore top-level qualifiers."""
+        ra, rb = self._resolve_typeof(a), self._resolve_typeof(b)
+        if ra is None or rb is None:
+            raise CLiftError(
+                "`__builtin_types_compatible_p` operand type could not be inferred",
+                filename=self.L.unit.filename,
+            )
+        return (
+            ra.kind == rb.kind
+            and ra.ptr_depth == rb.ptr_depth
+            and ra.name == rb.name
+            and ra.array_dims == rb.array_dims
+            and (ra.bit_width == rb.bit_width or ra.kind not in ("i64", "u64", "f64", "i32", "u32"))
+        )
+
     def _emit_expr(self, expr: CExpr) -> Tuple[str, str]:
         L = self.L
+
+        if isinstance(expr, CBuiltinChooseExpr):
+            cond = expr.cond
+            if isinstance(cond, CBuiltinTypesCompatible):
+                taken = self._types_compatible(cond.type_a, cond.type_b)
+            elif isinstance(cond, CIntLit):
+                taken = cond.value != 0
+            else:
+                raise CLiftError(
+                    "non-constant `__builtin_choose_expr` condition cannot be lifted",
+                    filename=self.L.unit.filename,
+                )
+            return self._emit_expr(expr.then_expr if taken else expr.else_expr)
+
+        if isinstance(expr, CBuiltinTypesCompatible):
+            return ("1i64" if self._types_compatible(expr.type_a, expr.type_b) else "0i64"), "i64"
 
         # 1. Literals
         if isinstance(expr, CIntLit):
@@ -5716,6 +5837,26 @@ class _FnEmitter:
             return f"(({av}) != ({av}))", "bool"
         if cname == "__builtin_constant_p" and len(expr.args) == 1:
             return "false", "bool"
+        if cname in ("__isnan", "__isnanf", "__isnanl", "__builtin_isnan", "isnan") and len(expr.args) == 1:
+            av, _ = self._emit_expr(expr.args[0])
+            return f"(if ({av}) != ({av}) {{ 1i64 }} else {{ 0i64 }})", "i64"
+        if cname in ("__signbit", "__signbitf", "__signbitl", "signbit") and len(expr.args) == 1:
+            av, _ = self._emit_expr(expr.args[0])
+            return (
+                f"(if ({av}) < 0.0 {{ 1i64 }} else {{ if ({av}) == 0.0 && (1.0 / ({av})) < 0.0 {{ 1i64 }} else {{ 0i64 }} }})",
+                "i64",
+            )
+        if cname in ("__fpclassify", "__fpclassifyf", "__fpclassifyl", "fpclassify") and len(expr.args) == 1:
+            av, _ = self._emit_expr(expr.args[0])
+            c = _FP_CLASS_CODES
+            return (
+                f"(if ({av}) != ({av}) {{ {c['nan']}i64 }} else {{ if ({av}) > {_DBL_MAX} || ({av}) < -{_DBL_MAX} {{ {c['infinite']}i64 }} "
+                f"else {{ if ({av}) == 0.0 {{ {c['zero']}i64 }} "
+                f"else {{ if ({av}) < {_DBL_MIN_NORMAL} && ({av}) > -{_DBL_MIN_NORMAL} {{ {c['subnormal']}i64 }} else {{ {c['normal']}i64 }} }} }} }})",
+                "i64",
+            )
+        if cname in ("__builtin_trap", "__builtin_unreachable") and not expr.args:
+            return "0i64", "i64"
         if cname in _BYTESWAP_WIDTHS and len(expr.args) == 1:
             arg = expr.args[0]
             if isinstance(arg, (CIdent, CMember, CIndex, CIntLit)):

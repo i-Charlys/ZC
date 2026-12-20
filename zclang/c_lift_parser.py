@@ -33,6 +33,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 from zclang.c_lift_ast import (
     CAssign,
     CBinOp,
+    CBuiltinChooseExpr,
+    CBuiltinTypesCompatible,
     CBlock,
     CBreak,
     CCall,
@@ -1653,6 +1655,7 @@ _DECL_DECORATOR_KWS = {
     "__asm__",
     "__asm",
 }
+_TYPEOF_KWS = {"typeof", "__typeof", "__typeof__"}
 _QUAL_KWS = {
     "const",
     "__const",
@@ -1991,7 +1994,7 @@ class _CParser:
         """Return True if current token can begin a C type-name (inside cast or sizeof)."""
         tok = self.cur
         if tok.kind == "KW":
-            return tok.value in _QUAL_KWS or tok.value in _TYPE_SPEC_KWS
+            return tok.value in _QUAL_KWS or tok.value in _TYPE_SPEC_KWS or tok.value in _TYPEOF_KWS
         if tok.kind == "IDENT":
             return self.is_typedef_name(tok.value)
         return False
@@ -2279,6 +2282,16 @@ class _CParser:
                         atomic_ty = self._try_parse_paren_type_name()
                         if atomic_ty is not None:
                             resolved_type = atomic_ty
+                    continue
+                if w in _TYPEOF_KWS:
+                    self.advance()
+                    ty = self._try_parse_paren_type_name()
+                    if ty is None:
+                        self.expect("OP", "(")
+                        typeof_expr = self._parse_expr()
+                        self.expect("OP", ")")
+                        ty = CType(kind="typeof", c_name="__typeof__", typeof_expr=typeof_expr)
+                    resolved_type = ty
                     continue
                 if w in ("struct", "union"):
                     agg_ty, agg_fields, agg_tag, agg_def = self._parse_struct_or_union_spec(
@@ -2713,6 +2726,13 @@ class _CParser:
 
         self.expect("OP", ")")
         return (tuple(params), is_variadic)
+
+    def _parse_abstract_type_name(self) -> CType:
+        """Parse a bare type-name (`double`, `long double`, `uint8_t`) used as a builtin argument."""
+        self._skip_gnu_junk()
+        specs = self._parse_decl_specifiers(is_top_level=False)
+        _, ty, _, _ = self._parse_declarator(specs.base_type, allow_abstract=True)
+        return ty
 
     def _try_parse_paren_type_name(self) -> Optional[CType]:
         """Try parsing `( TypeName )` at current `(`. Backtracks cleanly on failure."""
@@ -3261,6 +3281,25 @@ class _CParser:
                 self.expect("OP", "]")
                 expr = CIndex(base=expr, index=idx, span=self._span(start))
             elif self.match("OP", "("):
+                callee_name = expr.name if isinstance(expr, CIdent) else ""
+                if callee_name == "__builtin_types_compatible_p":
+                    ta = self._parse_abstract_type_name()
+                    self.expect("OP", ",")
+                    tb = self._parse_abstract_type_name()
+                    self.expect("OP", ")")
+                    expr = CBuiltinTypesCompatible(type_a=ta, type_b=tb, span=self._span(start))
+                    continue
+                if callee_name in ("__builtin_choose_expr", "__mingw_choose_expr"):
+                    cond = self._parse_assignment_expr()
+                    self.expect("OP", ",")
+                    then_expr = self._parse_assignment_expr()
+                    self.expect("OP", ",")
+                    else_expr = self._parse_assignment_expr()
+                    self.expect("OP", ")")
+                    expr = CBuiltinChooseExpr(
+                        cond=cond, then_expr=then_expr, else_expr=else_expr, span=self._span(start)
+                    )
+                    continue
                 args: List[CExpr] = []
                 if not (self.cur.kind == "OP" and self.cur.value == ")"):
                     while True:

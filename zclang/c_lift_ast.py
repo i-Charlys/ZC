@@ -91,6 +91,7 @@ class CType:
     ret: Optional["CType"] = None
     is_variadic: bool = False
     c_name: str = ""
+    typeof_expr: Optional["CExpr"] = None
 
     # --- Factories ----------------------------------------------------------
 
@@ -517,6 +518,25 @@ class CMember(CExpr):
     base: CExpr
     field: str
     is_arrow: bool = False
+    span: CSpan = field(default_factory=CSpan)
+
+
+@dataclass(frozen=True)
+class CBuiltinTypesCompatible(CExpr):
+    """`__builtin_types_compatible_p(type_a, type_b)` evaluated statically at emission."""
+
+    type_a: CType
+    type_b: CType
+    span: CSpan = field(default_factory=CSpan)
+
+
+@dataclass(frozen=True)
+class CBuiltinChooseExpr(CExpr):
+    """`__builtin_choose_expr(cond, then_expr, else_expr)` with a compile-time constant `cond`."""
+
+    cond: CExpr
+    then_expr: CExpr
+    else_expr: CExpr
     span: CSpan = field(default_factory=CSpan)
 
 
