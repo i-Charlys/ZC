@@ -2004,6 +2004,12 @@ class _FlatFnEmitter:
                 rv, rt = self._emit_expr(stmt.value)
                 out.extend(self.pre)
                 self.pre = []
+                if self.ret_zc == "void":
+                    out.append(f"_ := {rv}")
+                    if self.sp_saved is not None:
+                        out.append(f"_m.sp = {self.sp_saved}")
+                    out.append("return")
+                    return out
                 ret_expr = self._coerce(rv, rt, self.ret_zc)
                 if getattr(self, "is_sret", False):
                     sz = max(1, self.L.layout.sizeof_type(self.fn.ret_type))
@@ -2040,7 +2046,8 @@ class _FlatFnEmitter:
         if isinstance(stmt, (CWhile, CDoWhile)):
             lv = self.L.fresh("_lp")
             lp_lbl = self.L.fresh("_lpl")
-            out: List[str] = [f"{lp_lbl}: for {lv} in 0..1048577 {{", f"    if {lv} == 1048576 {{ _zc_flat_trap() }}"]
+            lpsp = self.L.fresh("_lpsp")
+            out: List[str] = [f"{lpsp}: u64 := _m.sp", f"{lp_lbl}: for {lv} in 0..1048577 {{", f"    if {lv} == 1048576 {{ _zc_flat_trap() }}", f"    _m.sp = {lpsp}"]
             if isinstance(stmt, CWhile):
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
@@ -2062,6 +2069,7 @@ class _FlatFnEmitter:
                 self.pre = []
                 out.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
             out.append("}")
+            out.append(f"_m.sp = {lpsp}")
             return out
         if isinstance(stmt, CFor):
             out = []
@@ -2071,12 +2079,15 @@ class _FlatFnEmitter:
                 out.extend(self._emit_stmt(CExprStmt(stmt.init)))
             lv = self.L.fresh("_fr")
             lp_lbl = self.L.fresh("_frl")
+            lpsp = self.L.fresh("_frsp")
             has_cont = stmt.step is not None and stmt.body is not None and any(isinstance(s, CContinue) for s in _walk_stmts(stmt.body))
             ff = self.L.fresh("_ff") if has_cont else ""
             if has_cont:
                 out.append(f"{ff}: bool := true")
+            out.append(f"{lpsp}: u64 := _m.sp")
             out.append(f"{lp_lbl}: for {lv} in 0..1048577 {{")
             out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
+            out.append(f"    _m.sp = {lpsp}")
             if has_cont:
                 out.append(f"    if !{ff} {{")
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
@@ -2100,6 +2111,7 @@ class _FlatFnEmitter:
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
                     out.append(f"    {sl}")
             out.append("}")
+            out.append("_m.sp = " + lpsp)
             return out
         if isinstance(stmt, CSwitch):
             sv, _ = self._emit_expr(stmt.expr)
