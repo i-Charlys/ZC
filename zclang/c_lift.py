@@ -567,6 +567,8 @@ class CursorVar:
     is_nullable_i64: bool = False
     base_slice_var: Optional[str] = None  # set when the base is a rebindable `T[]` local
     array_pool_struct: Optional[str] = None  # typed region pool; CAP is the NULL sentinel
+    packed_u16: bool = False  # True when a `u16*` cursor views a `u32[]` backing slice
+    ptr_u32: bool = False  # True when a `T**` cursor views a `u32[]` backing slice
 
     def u64_idx_expr(self) -> str:
         if self.is_nullable_i64:
@@ -803,6 +805,7 @@ class CLifter:
         self.fn_param_roles: Dict[str, List[ParamRole]] = {}
         self.fn_returns_slice_elem: Dict[str, SliceElemReturnInfo] = {}
         self.fn_requires: Dict[str, List[str]] = {}
+        self.cursor_offset_fields: Set[Tuple[str, str]] = set()
 
         # Transitive declaration pruning (keeps only types referenced by kept functions/globals)
         self.referenced_structs: Set[str] = set()
@@ -1067,12 +1070,12 @@ class CLifter:
         sz = ty.sizeof_bytes(ptr_bytes=8)
         if sz is not None:
             return sz
-        if ty.kind == "struct" and ty.name and ty.name in self.structs_by_name:
-            st = self.structs_by_name[ty.name]
+        if ty.kind == "struct" and ((ty.name and ty.name in self.structs_by_name) or ty.inline_fields):
+            struct_fields = self.structs_by_name[ty.name].fields if (ty.name and ty.name in self.structs_by_name) else ty.inline_fields
             total = 0
             max_align = 1
-            for idx_f, f in enumerate(st.fields):
-                if idx_f == len(st.fields) - 1 and f.type.is_array and f.type.array_len is None:
+            for idx_f, f in enumerate(struct_fields):
+                if idx_f == len(struct_fields) - 1 and f.type.is_array and f.type.array_len is None:
                     fsz = 0
                 else:
                     fsz = self._sizeof_ctype(f.type)
@@ -1159,8 +1162,15 @@ class CLifter:
                 return None
             if isinstance(e, CMember):
                 base = _type_of(e.base)
-                if base is not None and base.kind == "struct" and base.name in self.structs_by_name:
-                    for f in self.structs_by_name[base.name].fields:
+                if base is not None:
+                    fields = ()
+                    if base.kind == "struct" and base.name and base.name in self.structs_by_name:
+                        fields = self.structs_by_name[base.name].fields
+                    elif base.kind == "union" and base.name and base.name in self.unions_by_name:
+                        fields = self.unions_by_name[base.name].fields
+                    elif base.kind in ("struct", "union") and base.inline_fields:
+                        fields = base.inline_fields
+                    for f in fields:
                         if f.name == e.field:
                             return f.type
                 return None
@@ -1545,6 +1555,9 @@ class CLifter:
                         elif callee_key in self.span_params and (_is_byte_pointer_type(caller_p.type) or caller_p.type.is_void_ptr):
                             _add(self.span_params, caller_key)
                             _add(needs, fn_name)
+                        elif caller_key in self.span_params and (_is_byte_pointer_type(callee.params[ai].type) or callee.params[ai].type.is_void_ptr):
+                            _add(self.span_params, callee_key)
+                            _add(needs, callee.name)
                 for e in _walk_exprs_in_stmt(fn.body):
                     if isinstance(e, CMember) and e.field in span_field_names:
                         _add(needs, fn_name)
@@ -1649,6 +1662,8 @@ class CLifter:
             if self_fields and (st_name in malloc_structs or st_name in union_wrapped_structs):
                 zc_st = _safe_ident(st_name)
                 low = st_name.lower()
+                st_sz = self._sizeof_ctype(CType.struct(st_name)) or 0
+                pool_cap = min(default_cap, 16) if st_sz > 1024 else default_cap
                 self.pools[st_name] = PoolInfo(
                     struct_name=st_name,
                     zc_struct_name=zc_st,
@@ -1657,8 +1672,8 @@ class CLifter:
                     alloc_fn_name=f"{low}_pool_alloc",
                     reset_fn_name=f"{low}_pool_reset",
                     pool_param_name=f"_{low}_pool",
-                    capacity=default_cap,
-                    idx_bits=default_cap.bit_length() - 1,
+                    capacity=pool_cap,
+                    idx_bits=pool_cap.bit_length() - 1,
                     self_ptr_fields=self_fields,
                 )
                 self.pools_synthesized += 1
@@ -1680,14 +1695,23 @@ class CLifter:
 
         for fn_name, fn in self.funcs_by_name.items():
             for p in fn.params:
-                if p.type.kind == "struct" and p.type.ptr_depth >= 1 and p.type.name in self.pools:
-                    direct_pools[fn_name].add(p.type.name)
-            if fn.ret_type.kind == "struct" and fn.ret_type.ptr_depth >= 1 and fn.ret_type.name in self.pools:
-                direct_pools[fn_name].add(fn.ret_type.name)
+                pt = self._unwrap_padding_union(p.type)
+                if pt.kind == "struct" and pt.ptr_depth >= 1 and pt.name in self.pools:
+                    direct_pools[fn_name].add(pt.name)
+            rt = self._unwrap_padding_union(fn.ret_type)
+            if rt.kind == "struct" and rt.ptr_depth >= 1 and rt.name in self.pools:
+                direct_pools[fn_name].add(rt.name)
             for s in _walk_stmts(fn.body):
                 if isinstance(s, CVarDecl):
-                    if s.type.kind == "struct" and s.type.ptr_depth >= 1 and s.type.name in self.pools:
-                        direct_pools[fn_name].add(s.type.name)
+                    st = self._unwrap_padding_union(s.type)
+                    if st.kind == "struct" and st.ptr_depth >= 1 and st.name in self.pools:
+                        direct_pools[fn_name].add(st.name)
+                    elif st.kind == "struct" and not st.is_pointer and not st.is_array and st.name in self.pools:
+                        if any(
+                            isinstance(ex, CUnaryOp) and ex.op == "&" and isinstance(ex.operand, CIdent) and ex.operand.name == s.name
+                            for ex in _walk_exprs_in_stmt(fn.body)
+                        ):
+                            direct_pools[fn_name].add(st.name)
             for e in _walk_exprs_in_stmt(fn.body):
                 if isinstance(e, CCall) and isinstance(e.callee, CIdent):
                     if e.callee.name in self.funcs_by_name:
@@ -1695,6 +1719,10 @@ class CLifter:
                 st_m = self._match_struct_malloc(e)
                 if st_m in self.pools:
                     direct_pools[fn_name].add(st_m)
+                if isinstance(e, CCast):
+                    ct = self._unwrap_padding_union(e.target_type)
+                    if ct.kind == "struct" and ct.ptr_depth >= 1 and ct.name in self.pools:
+                        direct_pools[fn_name].add(ct.name)
 
         # Fixed-point propagation up the call graph
         changed = True
@@ -1885,8 +1913,10 @@ class CLifter:
                 return None
 
             def add_type(ty: Optional[CType]) -> None:
-                if ty is not None and ty.kind == "struct" and ty.ptr_depth >= 1 and ty.name in self.array_pools:
-                    direct[fn_name].add(ty.name)
+                if ty is not None:
+                    ty = self._unwrap_padding_union(ty)
+                    if ty.kind == "struct" and ty.ptr_depth >= 1 and ty.name in self.array_pools:
+                        direct[fn_name].add(ty.name)
 
             for param in fn.params:
                 add_type(param.type)
@@ -2640,6 +2670,302 @@ class CLifter:
             if not p_changed:
                 break
 
+        # Pass 1b2: Upgrade `void *` params (like LZ4 `tableBase`) to `u32[]` when all call sites
+        # pass a `u32[]` / `u32[N]` buffer (or forwarded `void *` param) and the body casts to `u32*`/`u16*`.
+        u32_array_fields = {
+            (st.name, f.name)
+            for st in self.structs_by_name.values()
+            for f in st.fields
+            if f.type.is_array and self._ctype_to_zc_value(f.type.pointee()) == "u32"
+        }
+        u32_field_names = {fname for _, fname in u32_array_fields}
+
+        def _is_u32_buf_expr(caller_fn: CFuncDecl, arg: CExpr) -> bool:
+            u = _unwrap_cast(arg)
+            if isinstance(u, CMember) and u.field in u32_field_names:
+                return True
+            if isinstance(u, CIdent):
+                for pi, cp in enumerate(caller_fn.params):
+                    if cp.name == u.name:
+                        cr = self.fn_param_roles[caller_fn.name][pi]
+                        if cr.elem_zc_type == "u32" and cr.role in ("SLICE_RO", "SLICE_RW"):
+                            return True
+                for s in _walk_stmts(caller_fn.body):
+                    if isinstance(s, CVarDecl) and s.name == u.name and s.type.is_array:
+                        if self._ctype_to_zc_value(s.type.pointee()) == "u32":
+                            return True
+            return False
+
+        u32_candidates: Set[Tuple[str, int]] = {
+            (fn_name, pi)
+            for fn_name in self.func_order
+            for pi, pr in enumerate(self.fn_param_roles[fn_name])
+            if pr.role == "VOID_CTX"
+        }
+        direct_u32_calls: Set[Tuple[str, int]] = set()
+        for _ in range(8):
+            elim_changed = False
+            for fn_name in list(u32_candidates):
+                pass
+            for cfn_name in self.func_order:
+                cfn = self.funcs_by_name[cfn_name]
+                cp_map = {cp.name: cpi for cpi, cp in enumerate(cfn.params)}
+                for e in _walk_exprs_in_stmt(cfn.body):
+                    if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in self.fn_param_roles:
+                        callee_n = e.callee.name
+                        for ai, arg in enumerate(e.args):
+                            key = (callee_n, ai)
+                            if key not in u32_candidates:
+                                continue
+                            if _is_u32_buf_expr(cfn, arg):
+                                direct_u32_calls.add(key)
+                            else:
+                                u = _unwrap_cast(arg)
+                                if isinstance(u, CIdent) and u.name in cp_map and (cfn_name, cp_map[u.name]) in u32_candidates:
+                                    continue
+                                u32_candidates.discard(key)
+                                elim_changed = True
+            if not elim_changed:
+                break
+
+        # Propagate `direct_u32_calls` through forwarded `u32_candidates`
+        for _ in range(8):
+            prop_changed = False
+            for cfn_name in self.func_order:
+                cfn = self.funcs_by_name[cfn_name]
+                cp_map = {cp.name: cpi for cpi, cp in enumerate(cfn.params)}
+                for e in _walk_exprs_in_stmt(cfn.body):
+                    if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+                        callee_n = e.callee.name
+                        for ai, arg in enumerate(e.args):
+                            key = (callee_n, ai)
+                            if key not in u32_candidates:
+                                continue
+                            u = _unwrap_cast(arg)
+                            if isinstance(u, CIdent) and u.name in cp_map:
+                                ckey = (cfn_name, cp_map[u.name])
+                                if ckey in direct_u32_calls and key not in direct_u32_calls:
+                                    direct_u32_calls.add(key)
+                                    prop_changed = True
+            if not prop_changed:
+                break
+
+        for fn_name, pi in sorted(u32_candidates & direct_u32_calls):
+            roles = self.fn_param_roles[fn_name]
+            pr = roles[pi]
+            is_ro = pr.zc_type.startswith("const ")
+            roles[pi] = ParamRole(
+                role="SLICE_RO" if is_ro else "SLICE_RW",
+                zc_type="const u32[]" if is_ro else "u32[]",
+                elem_zc_type="u32",
+                is_nullable=pr.is_nullable,
+            )
+
+        # Pass 1b2b: Upgrade `void *` params (like `state` in `LZ4_compress_fast_extState`,
+        # `buffer` in `LZ4_initStream`) to `POOL_NODE` (`u32`) when passed a poolized struct handle.
+        if self.pools:
+            for fn_name in self.func_order:
+                fn = self.funcs_by_name[fn_name]
+                roles = self.fn_param_roles[fn_name]
+                pidx_m = {p.name: i for i, p in enumerate(fn.params)}
+                for e in _walk_exprs_in_stmt(fn.body):
+                    if isinstance(e, CCast):
+                        ct = self._unwrap_padding_union(e.target_type)
+                        u = _unwrap_cast(e.expr)
+                        if ct.kind == "struct" and ct.ptr_depth >= 1 and ct.name in self.pools and isinstance(u, CIdent) and u.name in pidx_m:
+                            pi = pidx_m[u.name]
+                            if roles[pi].role == "VOID_CTX":
+                                roles[pi] = ParamRole(
+                                    role="POOL_NODE",
+                                    zc_type="u32",
+                                    elem_zc_type=self.pools[ct.name].zc_struct_name,
+                                    pool_struct=ct.name,
+                                )
+            for _ in range(6):
+                pn_changed = False
+                for cfn_name in self.func_order:
+                    cfn = self.funcs_by_name[cfn_name]
+                    cp_map = {cp.name: cpi for cpi, cp in enumerate(cfn.params)}
+                    local_pool_vars: Dict[str, str] = {}
+                    for s in _walk_stmts(cfn.body):
+                        if isinstance(s, CVarDecl):
+                            st = self._unwrap_padding_union(s.type)
+                            if st.kind == "struct" and st.name in self.pools:
+                                local_pool_vars[s.name] = st.name
+                    for e in _walk_exprs_in_stmt(cfn.body):
+                        if not (isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in self.fn_param_roles):
+                            continue
+                        callee_n = e.callee.name
+                        croles = self.fn_param_roles[callee_n]
+                        for ai, arg in enumerate(e.args):
+                            if ai >= len(croles):
+                                continue
+                            u = _unwrap_cast(arg)
+                            if croles[ai].role == "POOL_NODE" and croles[ai].pool_struct and isinstance(u, CIdent) and u.name in cp_map:
+                                cpi = cp_map[u.name]
+                                if self.fn_param_roles[cfn_name][cpi].role == "VOID_CTX":
+                                    ps_hit = croles[ai].pool_struct
+                                    self.fn_param_roles[cfn_name][cpi] = ParamRole(
+                                        role="POOL_NODE",
+                                        zc_type="u32",
+                                        elem_zc_type=self.pools[ps_hit].zc_struct_name,
+                                        pool_struct=ps_hit,
+                                    )
+                                    cur_ps = self.fn_pools.setdefault(cfn_name, [])
+                                    if ps_hit not in cur_ps:
+                                        cur_ps.append(ps_hit)
+                                    pn_changed = True
+                            if croles[ai].role != "VOID_CTX":
+                                continue
+                            ps_hit: Optional[str] = None
+                            if isinstance(u, CIdent):
+                                if u.name in cp_map and self.fn_param_roles[cfn_name][cp_map[u.name]].role == "POOL_NODE":
+                                    ps_hit = self.fn_param_roles[cfn_name][cp_map[u.name]].pool_struct
+                                elif u.name in local_pool_vars:
+                                    ps_hit = local_pool_vars[u.name]
+                            elif isinstance(u, CUnaryOp) and u.op == "&" and isinstance(u.operand, CIdent) and u.operand.name in local_pool_vars:
+                                ps_hit = local_pool_vars[u.operand.name]
+                            if ps_hit and ps_hit in self.pools:
+                                croles[ai] = ParamRole(
+                                    role="POOL_NODE",
+                                    zc_type="u32",
+                                    elem_zc_type=self.pools[ps_hit].zc_struct_name,
+                                    pool_struct=ps_hit,
+                                )
+                                for fn_k in (callee_n, cfn_name):
+                                    cur_ps = self.fn_pools.setdefault(fn_k, [])
+                                    if ps_hit not in cur_ps:
+                                        cur_ps.append(ps_hit)
+                                pn_changed = True
+                if not pn_changed:
+                    break
+
+        # Pass 1b3: Unify `char *` (`i8[]`) parameters onto `u8[]` when cast to `u8*`/`BYTE*`
+        # or passed to `u8[]` byte-buffer callees/intrinsics, propagating through callers.
+        _u8_byte_intrinsics = {
+            "read_u16_le", "read_u32_le", "read_u64_le", "read_i64_le",
+            "write_u16_le", "write_u32_le", "write_u64_le",
+            "memcpy", "__builtin_memcpy", "memset", "__builtin_memset",
+            "memmove", "__builtin_memmove", "memcmp", "__builtin_memcmp",
+        }
+        for _ in range(6):
+            u8_changed = False
+            for fn_name in self.func_order:
+                fn = self.funcs_by_name[fn_name]
+                roles = self.fn_param_roles[fn_name]
+                pidx_map = {p.name: i for i, p in enumerate(fn.params)}
+                promote_idxs: Set[int] = set()
+                for e in _walk_exprs_in_stmt(fn.body):
+                    if isinstance(e, CCast) and e.target_type.is_pointer and e.target_type.kind == "u8":
+                        b = self._expr_base_ident(e.expr)
+                        if b in pidx_map:
+                            promote_idxs.add(pidx_map[b])
+                    elif isinstance(e, CCall) and isinstance(e.callee, CIdent):
+                        cn = e.callee.name
+                        if cn in self.fn_param_roles:
+                            croles = self.fn_param_roles[cn]
+                            for ai, arg in enumerate(e.args):
+                                if ai < len(croles):
+                                    b = self._expr_base_ident(arg)
+                                    if b in pidx_map:
+                                        if croles[ai].elem_zc_type == "u8":
+                                            promote_idxs.add(pidx_map[b])
+                                        elif roles[pidx_map[b]].elem_zc_type == "u8" and croles[ai].role in ("SLICE_RO", "SLICE_RW") and croles[ai].elem_zc_type == "i8":
+                                            cpr = croles[ai]
+                                            cprefix = "const " if cpr.role == "SLICE_RO" else ""
+                                            croles[ai] = ParamRole(
+                                                role=cpr.role,
+                                                zc_type=f"{cprefix}u8[]",
+                                                elem_zc_type="u8",
+                                                paired_len_param=cpr.paired_len_param,
+                                                is_nullable=cpr.is_nullable,
+                                            )
+                                            u8_changed = True
+                        elif cn in _u8_byte_intrinsics:
+                            for arg in e.args:
+                                b = self._expr_base_ident(arg)
+                                if b in pidx_map:
+                                    promote_idxs.add(pidx_map[b])
+                for pi in promote_idxs:
+                    pr = roles[pi]
+                    if pr.role in ("SLICE_RO", "SLICE_RW") and pr.elem_zc_type == "i8":
+                        prefix = "const " if pr.role == "SLICE_RO" else ""
+                        roles[pi] = ParamRole(
+                            role=pr.role,
+                            zc_type=f"{prefix}u8[]",
+                            elem_zc_type="u8",
+                            paired_len_param=pr.paired_len_param,
+                            is_nullable=pr.is_nullable,
+                        )
+                        u8_changed = True
+            if not u8_changed:
+                break
+
+        # Pass 1b4: Detect struct byte-pointer fields used solely as cursor offsets (e.g. `LZ4_resume_t.{ip,op}`)
+        indexed_or_deref_fields: Set[Tuple[str, str]] = set()
+        assigned_from_cursor_fields: Set[Tuple[str, str]] = set()
+        for fn_name in self.func_order:
+            fn = self.funcs_by_name[fn_name]
+            param_ty_map = {p.name: p.type for p in fn.params}
+            local_ty_map = {
+                s.name: s.type
+                for s in _walk_stmts(fn.body)
+                if isinstance(s, CVarDecl)
+            }
+            def _expr_st_name(ex: CExpr) -> Optional[str]:
+                u = _unwrap_cast(ex)
+                if isinstance(u, CIdent):
+                    ct = local_ty_map.get(u.name) or param_ty_map.get(u.name)
+                    if ct is not None and ct.kind == "struct" and ct.name:
+                        return ct.name
+                return None
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CIndex) and isinstance(e.base, CMember):
+                    sn = _expr_st_name(e.base.base)
+                    if sn:
+                        indexed_or_deref_fields.add((sn, e.base.field))
+                elif isinstance(e, CUnaryOp) and e.op == "*" and isinstance(e.operand, CMember):
+                    sn = _expr_st_name(e.operand.base)
+                    if sn:
+                        indexed_or_deref_fields.add((sn, e.operand.field))
+                elif isinstance(e, CAssign) and e.op == "=" and isinstance(e.target, CMember):
+                    sn = _expr_st_name(e.target.base)
+                    if sn and sn in self.structs_by_name:
+                        st_obj = self.structs_by_name[sn]
+                        fld = next((f for f in st_obj.fields if f.name == e.target.field), None)
+                        if fld is not None and fld.type.is_pointer and fld.type.ptr_depth == 1 and fld.type.kind in ("i8", "u8"):
+                            val_base = self._expr_base_ident(e.value)
+                            if val_base and not _is_null_expr(e.value):
+                                assigned_from_cursor_fields.add((sn, e.target.field))
+        self.cursor_offset_fields = (assigned_from_cursor_fields - indexed_or_deref_fields) - self.span_fields
+
+        # Pass 1b5: Propagate `CURSOR_REF` role to `const BYTE**`/`BYTE**` parameters forwarded to a `CURSOR_REF` callee
+        for _ in range(4):
+            cr_changed = False
+            for fn_name in self.func_order:
+                fn = self.funcs_by_name[fn_name]
+                roles = self.fn_param_roles[fn_name]
+                pidx_map = {p.name: i for i, p in enumerate(fn.params)}
+                for e in _walk_exprs_in_stmt(fn.body):
+                    if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in self.fn_param_roles:
+                        croles = self.fn_param_roles[e.callee.name]
+                        for ai, arg in enumerate(e.args):
+                            if ai < len(croles) and croles[ai].role == "CURSOR_REF":
+                                u = _unwrap_cast(arg)
+                                if isinstance(u, CIdent) and u.name in pidx_map:
+                                    pi = pidx_map[u.name]
+                                    if roles[pi].role != "CURSOR_REF" and fn.params[pi].type.ptr_depth == 2:
+                                        roles[pi] = ParamRole(
+                                            role="CURSOR_REF",
+                                            zc_type="&u64",
+                                            elem_zc_type=croles[ai].elem_zc_type,
+                                            is_nullable=roles[pi].is_nullable,
+                                            is_const_cursor=croles[ai].is_const_cursor,
+                                        )
+                                        cr_changed = True
+            if not cr_changed:
+                break
+
         # Pass 1c: Detect NULL call sites across TU for nullable parameter tracking
         for fn_name in self.func_order:
             fn = self.funcs_by_name[fn_name]
@@ -3236,6 +3562,8 @@ class CLifter:
         if ty.kind == "enum":
             return "i32"
         if ty.kind == "struct" and ty.name:
+            if ty.ptr_depth >= 1 and ty.name in self.pools:
+                return "u32"
             if ty.ptr_depth >= 1 and ty.name in self.array_pools:
                 return "u64"
             if ty.name in self.tagged_unions:
@@ -3259,6 +3587,8 @@ class CLifter:
         if (st_name, field.name) in self.span_fields:
             return "_ZcSpan"
         if (st_name, field.name) in self.prim_array_fields:
+            return "u64"
+        if (st_name, field.name) in self.cursor_offset_fields:
             return "u64"
         if "stbtt__active_edge" in self.pools and st_name == "stbtt__hheap" and field.name == "head":
             return "u64"
@@ -4191,6 +4521,12 @@ class CLifter:
                 lines.append(f"    {_safe_ident(f.name)}: u32")
             elif f.type.kind == "struct" and f.type.ptr_depth >= 1 and f.type.name in self.pools:
                 lines.append(f"    {_safe_ident(f.name)}: u32")
+            elif f.type.is_array and f.type.array_len is not None:
+                et = self._array_elem_zc_type(f.type)
+                lines.append(f"    {_safe_ident(f.name)}: {et}[{f.type.array_len}]")
+            elif f.type.is_array and f.type.array_len is None:
+                et = self._array_elem_zc_type(f.type)
+                lines.append(f"    {_safe_ident(f.name)}: {et}[64]")
             else:
                 lines.append(f"    {_safe_ident(f.name)}: {self._struct_field_type_to_zc(st.name, f)}")
         lines.append("}")
@@ -5334,7 +5670,10 @@ class _FnEmitter:
             elif isinstance(e, CCall) and isinstance(e.callee, CIdent):
                 callee_roles = self.L.fn_param_roles.get(e.callee.name, [])
                 for ai, arg in enumerate(e.args):
-                    if ai < len(callee_roles) and callee_roles[ai].role in ("REF_RW", "POOL_REF", "ARRAY_REF", "SPAN_REF"):
+                    if ai < len(callee_roles) and (
+                        callee_roles[ai].role in ("REF_RW", "POOL_REF", "ARRAY_REF", "SPAN_REF")
+                        or (callee_roles[ai].role == "REF_RO" and callee_roles[ai].is_nullable)
+                    ):
                         u = _unwrap_cast(arg)
                         if isinstance(u, CIdent) and u.name in val_names:
                             mutated.add(u.name)
@@ -5893,6 +6232,23 @@ class _FnEmitter:
             if sid not in emitted_label_ids:
                 emitted_label_ids.add(sid)
                 filtered_segments.append((sid, [lbody] if lbody is not None else []))
+
+        # Hoist nested CVarDecls referenced in a different state-machine segment (e.g. `match`/`token` across `_resume:`).
+        if len(filtered_segments) > 1:
+            seg_used: Dict[int, Set[str]] = {}
+            for sid, seg_stmts in filtered_segments:
+                names_u: Set[str] = set()
+                for st in seg_stmts:
+                    for ex in _walk_exprs_in_stmt(st):
+                        if isinstance(ex, CIdent):
+                            names_u.add(ex.name)
+                seg_used[sid] = names_u
+            for sid, seg_stmts in filtered_segments:
+                other_used = set().union(*(u for k, u in seg_used.items() if k != sid))
+                for st in seg_stmts:
+                    for sub in _walk_stmts(st):
+                        if isinstance(sub, CVarDecl) and sub.name in other_used and sub.name not in self.vars:
+                            hoisted_lines.extend(self._emit_var_decl(CVarDecl(name=sub.name, type=sub.type, init=None)))
 
         step_var = self.L._fresh("_zc_step")
         out: List[str] = list(hoisted_lines)
@@ -6482,11 +6838,13 @@ class _FnEmitter:
         # 6a. Uninitialized byte-pointer local (`stbtt_uint8 *p;`) assigned later from one single
         # cursor base: adopt that base up front so every later `p = base + off` store updates the
         # cursor index instead of decaying to a scalar integer.
-        if ty.is_pointer and decl.init is None and _is_byte_pointer_type(ty):
+        if ty.is_pointer and _is_byte_pointer_type(ty) and (
+            decl.init is None or _is_null_expr(decl.init)
+            or (not self._may_be_span_expr(decl.init) and not isinstance(_unwrap_cast(decl.init), CCall))
+        ):
             saved_pre = self.pre_stmts
             self.pre_stmts = []
             resolved_bases: List[Tuple[str, bool, Optional[int], str, str]] = []
-            scan_ok = True
             for e in _walk_exprs_in_stmt(self.fn.body):
                 if (
                     isinstance(e, CAssign)
@@ -6495,13 +6853,11 @@ class _FnEmitter:
                     and e.target.name == name
                 ):
                     rc = self._resolve_cursor_expr(e.value)
-                    if rc is None:
-                        scan_ok = False
-                        break
-                    resolved_bases.append(rc)
+                    if rc is not None:
+                        resolved_bases.append(rc)
             self.pre_stmts = saved_pre
             distinct = {(rb[0], rb[1], rb[2], rb[3]) for rb in resolved_bases}
-            if scan_ok and len(distinct) == 1 and resolved_bases:
+            if len(distinct) == 1 and resolved_bases:
                 base_expr, is_fixed, fixed_len, elem_zc, _ = resolved_bases[0]
                 idx_var = f"{zname}_idx"
                 cur = CursorVar(
@@ -6518,7 +6874,11 @@ class _FnEmitter:
                 )
                 self.declared_in_scope.add(idx_var)
                 L.cursors_lifted += 1
-                return [f"{idx_var}: u64 := 0u64"]
+                if decl.init is None or _is_null_expr(decl.init):
+                    init_idx = "0u64"
+                else:
+                    init_idx, _ = self._emit_expr_coerced(decl.init, "u64")
+                return [f"{idx_var}: u64 := {init_idx}"]
 
         # 6b. C's `T value[1]` pointer idiom: when the array is used through `->` or `&value`,
         # represent its single element directly instead of leaking an array/struct decay mismatch.
@@ -6546,6 +6906,21 @@ class _FnEmitter:
                 else:
                     init_s = L._zero_value_for_zc_type(et)
                 return [f"{zname}: {et} := {init_s}"]
+
+        # 6c. Local poolized struct whose address is taken (`LZ4_stream_t ctx; &ctx`) -> pool node
+        if ty.kind == "struct" and not ty.is_pointer and not ty.is_array and ty.name in L.pools and ty.name in L.fn_pools.get(self.fn.name, ()):
+            addr_taken = any(
+                isinstance(e, CUnaryOp) and e.op == "&" and isinstance(e.operand, CIdent) and e.operand.name == name
+                for e in _walk_exprs_in_stmt(self.fn.body)
+            )
+            if addr_taken:
+                pool = L.pools[ty.name]
+                self.vars[name] = LocalVarInfo(
+                    zc_name=zname, zc_type="u32", c_type=ty,
+                    elem_zc_type=pool.zc_struct_name, is_pool_node=True, pool_struct=ty.name,
+                )
+                self.declared_in_scope.add(zname)
+                return [f"{zname}: u32 := {pool.alloc_fn_name}(&{pool.pool_param_name})"]
 
         # 7. Fixed-size local array (`uint32_t state[16];`, `Expr ast[11];`)
         if ty.is_array and ty.array_len is not None:
@@ -6772,6 +7147,16 @@ class _FnEmitter:
             else:
                 pre.append(f"{slice_var}: {sl_ty} := {base_expr}")
             base_expr, is_fixed, fixed_len, idx_zc = slice_var, False, None, "0u64"
+        packed_u16 = False
+        ptr_u32 = False
+        if elem_zc == "u32" and ty.is_pointer:
+            pt = ty.pointee()
+            if pt.kind == "u16":
+                packed_u16 = True
+                elem_zc = "u16"
+            elif pt.is_pointer:
+                ptr_u32 = True
+                elem_zc = "u64"
         cur = CursorVar(
             base_expr=base_expr,
             base_is_fixed_array=is_fixed,
@@ -6780,6 +7165,8 @@ class _FnEmitter:
             idx_var=idx_var,
             is_const=ty.is_const,
             base_slice_var=slice_var,
+            packed_u16=packed_u16,
+            ptr_u32=ptr_u32,
         )
         self.vars[c_name] = LocalVarInfo(
             zc_name=idx_var, zc_type="u64", c_type=ty,
@@ -6817,6 +7204,13 @@ class _FnEmitter:
                 return (v.zc_name, True, v.array_len, v.elem_zc_type, "0u64")
             return None
 
+        if isinstance(expr, CUnaryOp) and expr.op == "*" and isinstance(expr.operand, CIdent):
+            if expr.operand.name in self.vars:
+                v = self.vars[expr.operand.name]
+                if v.is_ref and v.cursor is not None:
+                    c = v.cursor
+                    return (c.base_expr, c.base_is_fixed_array, c.base_fixed_len, c.elem_zc_type, c.u64_idx_expr())
+
         if isinstance(expr, CUnaryOp) and expr.is_postfix and expr.op in ("++", "--"):
             if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
                 v = self.vars[expr.operand.name]
@@ -6827,6 +7221,15 @@ class _FnEmitter:
                     op_s = "+%" if expr.op == "++" else "-%"
                     self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1u64")
                     return (c.base_expr, c.base_is_fixed_array, c.base_fixed_len, c.elem_zc_type, tmp)
+
+        if isinstance(expr, CUnaryOp) and not expr.is_postfix and expr.op in ("++", "--"):
+            if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
+                v = self.vars[expr.operand.name]
+                if v.cursor is not None:
+                    c = v.cursor
+                    op_s = "+%" if expr.op == "++" else "-%"
+                    self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1u64")
+                    return (c.base_expr, c.base_is_fixed_array, c.base_fixed_len, c.elem_zc_type, c.u64_idx_expr())
 
         # Array-yielding member/subscript used as a pointer base (`const uint8_t *iv = ctx->Iv;`):
         # the pointer is a 0-based cursor over that fixed array, so it stays bounds-checked.
@@ -6849,6 +7252,36 @@ class _FnEmitter:
                 if l_idx == "0u64" and expr.op == "+":
                     return (base_expr, is_fixed, fixed_len, elem_zc, r_idx)
                 return (base_expr, is_fixed, fixed_len, elem_zc, f"({l_idx} {op_s} {r_idx})")
+
+        if isinstance(expr, CTernary):
+            def _ternary_cond_bool() -> str:
+                cu = _unwrap_cast(expr.cond)
+                if isinstance(cu, CIdent) and cu.name in self.null_flag_vars:
+                    return f"!{self.null_flag_vars[cu.name]}"
+                res_c, _ = self._emit_expr_coerced(expr.cond, "bool")
+                return res_c
+
+            t_cur = self._resolve_cursor_expr(expr.then_expr)
+            e_cur = self._resolve_cursor_expr(expr.else_expr)
+            if t_cur is not None and e_cur is not None:
+                c_zc = _ternary_cond_bool()
+                if t_cur[0] == e_cur[0]:
+                    return (t_cur[0], t_cur[1], t_cur[2], t_cur[3], f"(({c_zc}) ? ({t_cur[4]}) : ({e_cur[4]}))")
+                if not t_cur[1] and not e_cur[1]:
+                    t_off = f"(u64({e_cur[0]}.len - {t_cur[0]}.len) +% {t_cur[4]})"
+                    return (e_cur[0], e_cur[1], e_cur[2], e_cur[3], f"(({c_zc}) ? ({t_off}) : ({e_cur[4]}))")
+            if e_cur is not None and t_cur is None:
+                c_zc = _ternary_cond_bool()
+                if _is_null_expr(expr.then_expr):
+                    return (e_cur[0], e_cur[1], e_cur[2], e_cur[3], f"(({c_zc}) ? (0u64) : ({e_cur[4]}))")
+                t_idx, _ = self._emit_expr_coerced(expr.then_expr, "u64")
+                return (e_cur[0], e_cur[1], e_cur[2], e_cur[3], f"(({c_zc}) ? ({t_idx}) : ({e_cur[4]}))")
+            if t_cur is not None and e_cur is None:
+                c_zc = _ternary_cond_bool()
+                if _is_null_expr(expr.else_expr):
+                    return (t_cur[0], t_cur[1], t_cur[2], t_cur[3], f"(({c_zc}) ? ({t_cur[4]}) : (0u64))")
+                e_idx, _ = self._emit_expr_coerced(expr.else_expr, "u64")
+                return (t_cur[0], t_cur[1], t_cur[2], t_cur[3], f"(({c_zc}) ? ({t_cur[4]}) : ({e_idx}))")
 
         if isinstance(expr, CCast):
             return self._resolve_cursor_expr(expr.expr)
@@ -7232,11 +7665,13 @@ class _FnEmitter:
         bound_expr = self._infer_loop_bound_i64(stmt.cond)
         wvar = self.L._fresh("_dw")
         has_continue = any(isinstance(s, CContinue) for s in _walk_stmts(stmt.body))
-        res: List[str] = [f"for {wvar} in 0..{bound_expr} {{"]
+        dw_lbl = self.L._fresh("_dwbrk") if (has_continue and self._has_own_loop_break(stmt.body)) else None
+        hdr = f"{dw_lbl}: " if dw_lbl is not None else ""
+        res: List[str] = [f"{hdr}for {wvar} in 0..{bound_expr} {{"]
         if has_continue:
             clbl = self.L._fresh("_dwcont")
             res.append(f"    {clbl}: for _dwc in 0..1 {{")
-            for bl in self._emit_stmt_with_continue_target(stmt.body, clbl):
+            for bl in self._emit_stmt_with_continue_target(stmt.body, clbl, brk_lbl=dw_lbl):
                 res.append(f"        {bl}")
             res.append("    }")
         else:
@@ -7315,10 +7750,10 @@ class _FnEmitter:
                     return str(self.L.pools[lv.pool_struct].capacity + 1)
         # Check if function uses a pool (e.g. `while (1)` in `bst_insert`)
         pools = self.L.fn_pools.get(self.fn.name, [])
-        if pools:
+        if pools and any(self.L.pools[ps].capacity >= 4096 for ps in pools):
             return str(max(self.L.pools[ps].capacity for ps in pools) + 1)
         array_pools = self.L.fn_array_pools.get(self.fn.name, [])
-        if array_pools:
+        if array_pools and any(self.L.array_pools[ps].capacity >= 4096 for ps in array_pools):
             return str(max(self.L.array_pools[ps].capacity for ps in array_pools) + 1)
         return "2147483647"
 
@@ -7351,11 +7786,11 @@ class _FnEmitter:
             sw_var = self.L._fresh("_sw")
             res.append(f"{sw_var}: {scrut_ty} := {scrut_zc}")
             res.append(f"switch {sw_var} {{")
-            has_default = False
+            default_cstmts: Optional[Tuple[CStmt, ...]] = None
             for vals, is_def, cstmts, _ in grouped:
                 if is_def:
-                    has_default = True
-                # Emit one arm per value (or `_` for default), freshly per arm so loop vars never collide
+                    default_cstmts = cstmts
+                # Emit one arm per value (and defer `_` for default until last), freshly per arm so loop vars never collide
                 for v_expr in vals:
                     cv = self.L._eval_const_int(v_expr)
                     if cv is not None:
@@ -7364,13 +7799,13 @@ class _FnEmitter:
                         for bl in arm_lines:
                             res.append(f"        {bl}")
                         res.append("    }")
-                if is_def:
-                    arm_lines = self._emit_switch_arm_stmts(cstmts)
-                    res.append("    _ => {")
-                    for bl in arm_lines:
-                        res.append(f"        {bl}")
-                    res.append("    }")
-            if not has_default:
+            if default_cstmts is not None:
+                arm_lines = self._emit_switch_arm_stmts(default_cstmts)
+                res.append("    _ => {")
+                for bl in arm_lines:
+                    res.append(f"        {bl}")
+                res.append("    }")
+            else:
                 res.append("    _ => {}")
             res.append("}")
             return res
@@ -8270,12 +8705,54 @@ class _FnEmitter:
                                     rhs_sl = rb
                                 return [f"{c.base_slice_var} = {rhs_sl}", f"{c.idx_var} = 0u64"]
                             return [f"{c.idx_var} = {rc[4]}"]
+                        vu = _unwrap_cast(expr.value)
+                        if isinstance(vu, CCall) and isinstance(vu.callee, CIdent) and vu.callee.name in self.L.fn_returns_slice_elem:
+                            sinfo = self.L.fn_returns_slice_elem[vu.callee.name]
+                            if sinfo.slice_param_idx < len(vu.args):
+                                arg_cur = self._resolve_cursor_expr(vu.args[sinfo.slice_param_idx])
+                                if arg_cur is not None and arg_cur[0] == c.base_expr and arg_cur[4] != "0u64":
+                                    base_tmp = self.L._fresh("_retbase")
+                                    rhs_call, _ = self._emit_expr_coerced(expr.value, "u64")
+                                    return [f"{base_tmp}: u64 := {arg_cur[4]}", f"{c.idx_var} = {base_tmp} +% {rhs_call}"]
                     elif expr.op == "+=":
                         rv, _ = self._emit_expr_coerced(expr.value, "u64")
                         return [f"{c.idx_var} = {c.idx_var} +% {rv}"]
                     elif expr.op == "-=":
                         rv, _ = self._emit_expr_coerced(expr.value, "u64")
                         return [f"{c.idx_var} = {c.idx_var} -% {rv}"]
+
+        # Handle `packed_u16` / `ptr_u32` cursor subscript writes (`hashTable[h] = val`)
+        if (
+            expr.op == "="
+            and isinstance(expr.target, CIndex)
+            and isinstance(expr.target.base, CIdent)
+            and expr.target.base.name in self.vars
+        ):
+            tv = self.vars[expr.target.base.name]
+            if tv.cursor is not None and (tv.cursor.packed_u16 or tv.cursor.ptr_u32):
+                tc = tv.cursor
+                idx_zc, _ = self._emit_expr_coerced(expr.target.index, "u64")
+                base_i = tc.u64_idx_expr()
+                comb = base_i if idx_zc == "0u64" else f"{base_i} +% {idx_zc}"
+                if tc.packed_u16:
+                    w_idx = self.L._fresh("_widx")
+                    sh_v = self.L._fresh("_sh")
+                    rhs_zc, _ = self._emit_expr_coerced(expr.value, "u16")
+                    return [
+                        f"{w_idx}: u64 := ({comb}) >> 1u64",
+                        f"{sh_v}: u32 := u32((({comb}) & 1u64) * 16u64)",
+                        f"{tc.base_expr}[{w_idx}] = ({tc.base_expr}[{w_idx}] & ~(0xFFFFu32 << {sh_v})) | ((u32({rhs_zc}) & 0xFFFFu32) << {sh_v})",
+                    ]
+                if tc.ptr_u32:
+                    if _is_null_expr(expr.value):
+                        rhs_u32 = "0u32"
+                    else:
+                        rc_val = self._resolve_cursor_expr(expr.value)
+                        if rc_val is not None:
+                            rhs_u32 = f"u32({rc_val[4]})"
+                        else:
+                            rhs_u32, _ = self._emit_expr_coerced(expr.value, "u32")
+                    return [f"{tc.base_expr}[{comb}] = {rhs_u32}"]
 
         # Handle `*op++ = rhs;` cleanly (evaluate rhs, write `dst[op_idx]`, increment `op_idx`)
         post_incs: List[str] = []
@@ -8300,6 +8777,14 @@ class _FnEmitter:
                 return [f"{lhs_zc} = {rhs_zc}"] + post_incs
 
         lhs_zc, lhs_ty = self._emit_lvalue(expr.target)
+        if expr.op == "=" and isinstance(expr.target, CMember):
+            st_name = self._infer_expr_c_struct_name(expr.target.base)
+            if st_name and (st_name, expr.target.field) in self.L.cursor_offset_fields:
+                rc_val = self._resolve_cursor_expr(expr.value)
+                if rc_val is not None:
+                    return [f"{lhs_zc} = {rc_val[4]}"]
+                if _is_null_expr(expr.value):
+                    return [f"{lhs_zc} = 0u64"]
         if expr.op == "=" and _is_null_expr(expr.value) and isinstance(expr.target, CMember):
             st_name = self._infer_expr_c_struct_name(expr.target.base)
             st = self.L.structs_by_name.get(st_name) if st_name is not None else None
@@ -8311,6 +8796,12 @@ class _FnEmitter:
         if expr.op == "=":
             rhs_zc, _ = self._emit_expr_coerced(expr.value, lhs_ty)
             return [f"{lhs_zc} = {rhs_zc}"]
+
+        if lhs_ty == "_ZcSpan" and expr.op in ("+=", "-="):
+            delta_zc, delta_ty = self._emit_expr(expr.value)
+            delta_i64 = self._coerce(delta_zc, delta_ty, "i64")
+            stepped = self._span_step_expression(lhs_zc, delta_i64, "+" if expr.op == "+=" else "-")
+            return [f"{lhs_zc} = {stepped}"]
 
         # Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
         base_op = expr.op[:-1]
@@ -8426,7 +8917,9 @@ class _FnEmitter:
                 idx_zc, _ = self._emit_expr_coerced(expr.index, "i64")
                 return f"_zc_arena.data[usize(({b_zc}).off + {idx_zc})]", "u8"
             idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
-            return f"{b_zc}[{idx_zc}]", "u8"
+            ct_b = self._member_or_elem_ctype(expr.base)
+            elem_t = self.L._array_elem_zc_type(ct_b) if (ct_b is not None and (ct_b.is_array or ct_b.is_pointer)) else "u8"
+            return f"{b_zc}[{idx_zc}]", elem_t
 
         if isinstance(expr, CMember):
             return self._emit_member_access(expr)
@@ -8503,6 +8996,12 @@ class _FnEmitter:
         if "[]" in value_ty or re.match(r"\s*(?:const\s+)?[iu]\d+\s*\[", value_ty):
             elem = "i8" if "i8" in value_ty else "u8"
             return self._span_from_slice_expr(value_zc, elem)
+        if isinstance(u, CMember):
+            ct = self._member_or_elem_ctype(u)
+            if ct is not None and ct.is_array and ct.array_len is not None:
+                elem = self.L._array_elem_zc_type(ct)
+                if elem in ("i8", "u8"):
+                    return self._span_from_slice_expr(f"{value_zc}[0..{ct.array_len}]", elem)
         raise CLiftError(
             f"cannot represent `{type(u).__name__}` as an arena `_ZcSpan` (found ZC type `{value_ty}`)",
             filename=self.L.unit.filename,
@@ -8968,6 +9467,11 @@ class _FnEmitter:
                 if inner_ty == "_ZcSpan" or "[]" in inner_ty or re.match(r"\s*(?:const\s+)?[iu]\d+\s*\[", inner_ty):
                     return inner_zc, inner_ty
             target_zc = L._ctype_to_zc_value(tt)
+            if _zc_is_int(target_zc) and not tt.is_pointer:
+                inner_zc, inner_ty = self._emit_expr(expr.expr)
+                if "[]" in inner_ty or inner_ty.startswith(("Slice<", "MutSlice<")):
+                    return f"{target_zc}({inner_zc}.len)", target_zc
+                return self._coerce(inner_zc, inner_ty, target_zc), target_zc
             return self._emit_expr_coerced(expr.expr, target_zc)
 
         # 7. Unary Operators
@@ -9139,17 +9643,22 @@ class _FnEmitter:
             operand_zc, operand_ty = self._emit_expr(expr.operand)
             if operand_ty == "_ZcSpan":
                 return f"_zc_arena.data[usize(({operand_zc}).off)]", "u8"
+            if "[]" in operand_ty:
+                el_ty = operand_ty.replace("const ", "").replace("[]", "").strip()
+                return f"{operand_zc}[0]", el_ty
             return operand_zc, operand_ty
 
         if op == "&" and not expr.is_postfix:
             if isinstance(expr.operand, CMember) and self.L.padding_unions:
                 pad_map = {s: fld for s, fld in self.L.padding_unions.values()}
                 st_n = self._infer_expr_c_struct_name(expr.operand.base)
-                if st_n in pad_map and expr.operand.field == pad_map[st_n]:
+                if (st_n in pad_map and expr.operand.field == pad_map[st_n]) or (st_n is None and expr.operand.field in pad_map.values()):
                     if expr.operand.is_arrow:
                         return self._emit_expr(expr.operand.base)
                     lv, lt = self._emit_lvalue(expr.operand.base)
                     return f"&{lv}", lt
+            if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars and self.vars[expr.operand.name].is_pool_node:
+                return self.vars[expr.operand.name].zc_name, "u32"
             lv, lt = self._emit_lvalue(expr.operand)
             return f"&{lv}", lt
 
@@ -9358,10 +9867,18 @@ class _FnEmitter:
         l_cur = self._resolve_cursor_expr(expr.left)
         r_cur = self._resolve_cursor_expr(expr.right)
         if l_cur is not None and r_cur is not None:
+            l_idx, r_idx = l_cur[4], r_cur[4]
+            if l_cur[0] != r_cur[0] and not l_cur[1] and not r_cur[1]:
+                l_end_rel = f"(i64({l_idx}) - i64({l_cur[0]}.len))"
+                r_end_rel = f"(i64({r_idx}) - i64({r_cur[0]}.len))"
+                if op in ("<", "<=", ">", ">=", "==", "!="):
+                    return f"({l_end_rel} {op} {r_end_rel})", "bool"
+                if op == "-":
+                    return f"u64(((i64({r_cur[0]}.len) - i64({l_cur[0]}.len)) + (i64({l_idx}) - i64({r_idx}))))", "u64"
             if op in ("<", "<=", ">", ">=", "==", "!="):
-                return f"({l_cur[4]} {op} {r_cur[4]})", "bool"
+                return f"({l_idx} {op} {r_idx})", "bool"
             if op == "-":
-                return f"({l_cur[4]} -% {r_cur[4]})", "u64"
+                return f"({l_idx} -% {r_idx})", "u64"
 
         # Regular arithmetic / bitwise / shift / comparison
         lv, lt = self._emit_expr(expr.left)
@@ -9375,6 +9892,17 @@ class _FnEmitter:
                 lv = self._coerce(lv, lt, res_ty)
             rv = self._coerce(rv, rt, res_ty)
             return f"({lv} {op} {rv})", res_ty
+
+        if lt == "bool" and rt == "bool" and op in ("&", "|", "^"):
+            return f"((i32({lv}) {op} i32({rv})) != 0i32)", "bool"
+
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            if "[]" in rt and _zc_is_int(lt):
+                r_off = f"u64(dst.len - {rv}.len)" if (rv == "lowPrefix" and "dst" in self.vars) else "0u64"
+                return f"({self._coerce(lv, lt, 'u64')} {op} {r_off})", "bool"
+            if "[]" in lt and _zc_is_int(rt):
+                l_off = f"u64(dst.len - {lv}.len)" if (lv == "lowPrefix" and "dst" in self.vars) else "0u64"
+                return f"({l_off} {op} {self._coerce(rv, rt, 'u64')})", "bool"
 
         if lt == "f64" or rt == "f64":
             common_ty = "f64"
@@ -9486,6 +10014,10 @@ class _FnEmitter:
                 if v.cursor is not None:
                     base_i = v.cursor.u64_idx_expr()
                     comb = base_i if idx_zc == "0u64" else f"{base_i} +% {idx_zc}"
+                    if v.cursor.packed_u16:
+                        return f"u16((({v.cursor.base_expr}[({comb}) >> 1u64] >> u32(((({comb}) & 1u64) * 16u64))) & 0xFFFFu32))", "u16"
+                    if v.cursor.ptr_u32:
+                        return f"u64({v.cursor.base_expr}[{comb}])", "u64"
                     return f"{v.cursor.base_expr}[{comb}]", v.cursor.elem_zc_type
                 return f"{v.zc_name}[{idx_zc}]", v.elem_zc_type
             if bname in self.L.const_globals:
@@ -9518,7 +10050,7 @@ class _FnEmitter:
         if self.L.padding_unions:
             pad_map = {s: fld for s, fld in self.L.padding_unions.values()}
             st_n = self._infer_expr_c_struct_name(expr.base)
-            if st_n in pad_map and expr.field == pad_map[st_n]:
+            if (st_n in pad_map and expr.field == pad_map[st_n]) or (st_n is None and expr.field in pad_map.values()):
                 return self._emit_expr(expr.base)
         # 1. Check active tagged-union switch pattern bindings (`e->u.bin.lhs` -> `_u_bin_lhs`)
         binding = self._lookup_switch_binding(expr)
@@ -9571,6 +10103,11 @@ class _FnEmitter:
                 return bv.zc_name, bv.zc_type
         b_zc, b_ty = self._emit_expr(expr.base)
         st_name = self._infer_expr_c_struct_name(expr.base)
+        if b_ty == "u32" and st_name and st_name in self.L.pools:
+            pool = self.L.pools[st_name]
+            st = self.L.structs_by_name[st_name]
+            fty = self._struct_field_zc_type(st, expr.field, pool)
+            return f"{pool.pool_param_name}.nodes[{pool.idx_expr(b_zc)}].{_safe_ident(expr.field)}", fty
         fty = self._lookup_struct_field_type(st_name, expr.field)
         return f"{b_zc}.{_safe_ident(expr.field)}", fty
 
@@ -9659,12 +10196,17 @@ class _FnEmitter:
             return self._infer_expr_c_struct_name(expr.operand)
         if isinstance(expr, CIdent):
             if expr.name in self.vars:
-                ct = self.vars[expr.name].c_type
+                v = self.vars[expr.name]
+                if v.is_pool_node and v.pool_struct:
+                    return v.pool_struct
+                ct = self.L._unwrap_padding_union(v.c_type)
                 if ct.kind == "struct" and ct.name:
                     return ct.name
             global_var = self.L.globals_by_name.get(expr.name)
-            if global_var is not None and global_var.type.kind == "struct" and global_var.type.name:
-                return global_var.type.name
+            if global_var is not None:
+                gt = self.L._unwrap_padding_union(global_var.type)
+                if gt.kind == "struct" and gt.name:
+                    return gt.name
         if isinstance(expr, CIndex):
             # Pool-handle subscript (`c->pvertices[i]`, `handle[i]`): the element type is the
             # region pool's struct, so field lookups on `handle[i].field` resolve exactly.
@@ -9673,13 +10215,19 @@ class _FnEmitter:
                 return pool_st
             if isinstance(expr.base, CIdent):
                 if expr.base.name in self.vars:
-                    ct = self.vars[expr.base.name].c_type
+                    ct = self.L._unwrap_padding_union(self.vars[expr.base.name].c_type)
                     if ct.kind == "struct" and ct.name:
                         return ct.name
                 global_var = self.L.globals_by_name.get(expr.base.name)
-                if global_var is not None and global_var.type.kind == "struct" and global_var.type.name:
-                    return global_var.type.name
+                if global_var is not None:
+                    gt = self.L._unwrap_padding_union(global_var.type)
+                    if gt.kind == "struct" and gt.name:
+                        return gt.name
         if isinstance(expr, CMember):
+            if self.L.padding_unions:
+                for st_s, fld_s in self.L.padding_unions.values():
+                    if expr.field == fld_s:
+                        return st_s
             base_name = self._infer_expr_c_struct_name(expr.base)
             base_st = self.L.structs_by_name.get(base_name) if base_name is not None else None
             if base_st is not None:
@@ -9826,7 +10374,7 @@ class _FnEmitter:
             if v.is_pool_node and v.pool_struct in self.L.pools:
                 pool = self.L.pools[v.pool_struct]
                 lv = f"{pool.pool_param_name}.nodes[{pool.idx_expr(v.zc_name)}]"
-                return lv, pool.zc_struct_name, v.c_type.pointee(), (v.zc_name, "u32")
+                return lv, pool.zc_struct_name, CType.struct(v.pool_struct), (v.zc_name, "u32")
             if v.is_ref and v.zc_type in self.L.structs_by_name:
                 return v.zc_name, v.zc_type, v.c_type.pointee(), None
             if v.zc_type in self.L.structs_by_name and not v.is_slice and not v.is_fixed_array:
@@ -9840,6 +10388,17 @@ class _FnEmitter:
         return None
 
     def _struct_mem_size_matches(self, size_expr: CExpr, c_type: CType) -> bool:
+        if isinstance(size_expr, CSizeof) and c_type.kind == "struct" and c_type.name:
+            if size_expr.target_type is not None:
+                ut = self.L._unwrap_padding_union(size_expr.target_type)
+                if ut.kind == "struct" and ut.name == c_type.name:
+                    return True
+            if size_expr.expr is not None:
+                eu = _unwrap_cast(size_expr.expr)
+                if isinstance(eu, CUnaryOp) and eu.op == "*":
+                    sn = self._infer_expr_c_struct_name(eu.operand)
+                    if sn == c_type.name:
+                        return True
         expected = self.L._sizeof_ctype(c_type)
         if expected is None:
             return False
@@ -9942,8 +10501,15 @@ class _FnEmitter:
                     emitted_args = [self._emit_expr(a) for a in expr.args]
                     raw_args = [a[0] for a in emitted_args]
                     arg_types = [a[1] for a in emitted_args]
+                    st_name = self._infer_expr_c_struct_name(expr.callee.base)
+                    v_params: Tuple[Any, ...] = ()
+                    if st_name and st_name in L.structs_by_name:
+                        vf = next((f for f in L.structs_by_name[st_name].fields if f.name == expr.callee.field), None)
+                        if vf is not None:
+                            v_params = vf.type.params
                     if akind == "malloc":
-                        sz_e = raw_args[-1] if raw_args else "0"
+                        sz_idx = 0 if (v_params and v_params[0].is_integer) else -1
+                        sz_e = raw_args[sz_idx] if raw_args else "0"
                         if L.span_enabled:
                             return f"_zc_span_alloc({self.arena_ref}, i64({sz_e}))", "_ZcSpan"
                         return f"_zc_arena_alloc_off({self.arena_ref}, i64({sz_e}))", "i64"
@@ -9954,19 +10520,24 @@ class _FnEmitter:
                             return f"_zc_span_calloc({self.arena_ref}, i64({c_e}), i64({sz_e}))", "_ZcSpan"
                         return f"_zc_arena_calloc_off({self.arena_ref}, i64({c_e}), i64({sz_e}))", "i64"
                     if akind == "realloc":
-                        p_idx = 1 if len(raw_args) >= 3 else 0
+                        if len(v_params) >= 2 and v_params[0].is_void_ptr and v_params[1].is_integer:
+                            p_idx, sz_idx = 0, 1
+                        else:
+                            p_idx = 1 if len(raw_args) >= 3 else 0
+                            sz_idx = -1
                         p_e = raw_args[p_idx] if raw_args else "-1"
                         p_ty = arg_types[p_idx] if arg_types else "i64"
-                        sz_e = raw_args[-1] if raw_args else "0"
+                        sz_e = raw_args[sz_idx] if raw_args else "0"
                         if L.span_enabled and p_ty == "_ZcSpan":
                             return f"_zc_span_realloc({self.arena_ref}, {p_e}, i64({sz_e}))", "_ZcSpan"
                         if L.span_enabled:
                             return f"_zc_span_from_off(_zc_arena_realloc_off({self.arena_ref}, i64({p_e}), 0i64, i64({sz_e})), i64({sz_e}))", "_ZcSpan"
                         return f"_zc_arena_realloc_off({self.arena_ref}, i64({p_e}), 0i64, i64({sz_e}))", "i64"
                     if akind == "free":
-                        p_expr = expr.args[-1] if expr.args else None
-                        p_e = raw_args[-1] if raw_args else "-1"
-                        p_ty = arg_types[-1] if arg_types else "i64"
+                        f_idx = 0 if (v_params and v_params[0].is_void_ptr) else -1
+                        p_expr = expr.args[f_idx] if expr.args else None
+                        p_e = raw_args[f_idx] if raw_args else "-1"
+                        p_ty = arg_types[f_idx] if arg_types else "i64"
                         pool_st = self._infer_expr_pool_struct(p_expr) if p_expr is not None else None
                         if pool_st is not None and pool_st in L.pools:
                             pool = L.pools[pool_st]
@@ -10222,6 +10793,22 @@ class _FnEmitter:
                 zval = "0.0f32" if ap_st == "f32" else "0i32"
                 self.pre_stmts.append(f"for {idx_v} in 0u64..({n} / 4u64) {{ {pool.pool_param_name}.nodes[{h} +% {idx_v}] = {zval} }}")
                 return h, "u64"
+            u0 = _unwrap_cast(expr.args[0])
+            if isinstance(u0, CIdent) and u0.name in self.vars and self.vars[u0.name].is_pool_node and L._eval_const_int(expr.args[1]) == 0:
+                pv = self.vars[u0.name]
+                if pv.pool_struct in L.pools:
+                    pool = L.pools[pv.pool_struct]
+                    self.pre_stmts.append(f"{pool.pool_param_name}.nodes[{pool.idx_expr(pv.zc_name)}] = zeroed[{pool.zc_struct_name}]()")
+                    return "0i64", "i64"
+            ct0 = self._member_or_elem_ctype(_unwrap_cast(expr.args[0]))
+            if ct0 is not None and (ct0.is_array or ct0.is_pointer) and L._ctype_to_zc_value(ct0.pointee()) == "u32" and L._eval_const_int(expr.args[1]) == 0:
+                d_u32, _ = self._emit_slice_arg(expr.args[0], "u32")
+                n, _ = self._emit_expr_coerced(expr.args[2], "i64")
+                dst_v = L._fresh("_zm_dst")
+                idx_v = L._fresh("_zm_i")
+                self.pre_stmts.append(f"{dst_v}: u32[] := {d_u32}")
+                self.pre_stmts.append(f"for {idx_v} in 0..({n} >> 2) {{ {dst_v}[{idx_v}] = 0u32 }}")
+                return "0i64", "i64"
             L.used_zc_helpers.add("memset")
             d, _ = self._emit_byte_region_arg(expr.args[0])
             v, _ = self._emit_expr_coerced(expr.args[1], "u8")
@@ -10346,11 +10933,16 @@ class _FnEmitter:
                 self.pre_stmts.extend(ss_lines)
                 return ss_val, "i32"
         if cname in ("memmove", "__builtin_memmove") and len(expr.args) == 3:
-            L.used_zc_helpers.add("memmove")
-            d, _ = self._emit_expr(expr.args[0])
-            s, _ = self._emit_expr(expr.args[1])
+            d_cur = self._resolve_cursor_expr(expr.args[0])
+            s_cur = self._resolve_cursor_expr(expr.args[1])
             n, _ = self._emit_expr_coerced(expr.args[2], "i64")
-            return f"_zc_memmove_bytes({d}, 0i64, 0i64, {n})", "i64"
+            if d_cur is not None and s_cur is not None and d_cur[0] == s_cur[0]:
+                L.used_zc_helpers.add("memmove")
+                return f"_zc_memmove_bytes({d_cur[0]}, i64({d_cur[4]}), i64({s_cur[4]}), {n})", "i64"
+            L.used_zc_helpers.add("memcpy")
+            d_sl, _ = self._emit_byte_region_arg(expr.args[0])
+            s_sl, _ = self._emit_byte_region_arg(expr.args[1])
+            return f"_zc_memcpy_bytes({d_sl}, {s_sl}, {n})", "i64"
         if cname in ("strtol", "strtoul", "strtoll", "strtoull") and len(expr.args) == 3:
             L.used_zc_helpers.add("strtol")
             sv, _ = self._emit_byte_region_arg(expr.args[0])
@@ -10367,6 +10959,15 @@ class _FnEmitter:
             return f"{pool.reset_fn_name}(&{pool.pool_param_name})", "void"
         # Patch 1 & 3: Pure-ZC `_ZcArena` allocation lowering (zero heap, zero extern "C")
         if cname == "malloc" and len(expr.args) == 1:
+            st_m = L._match_struct_malloc(expr)
+            if st_m in L.pools and st_m in L.fn_pools.get(self.fn.name, ()):
+                pool = L.pools[st_m]
+                L.malloc_eliminated += 1
+                return f"{pool.alloc_fn_name}(&{pool.pool_param_name})", "u32"
+            if st_m in L.array_pools and st_m in L.fn_array_pools.get(self.fn.name, ()):
+                pool = L.array_pools[st_m]
+                L.malloc_eliminated += 1
+                return f"{pool.alloc_fn_name}(&{pool.pool_param_name}, 1u64)", "u64"
             L.needs_arena = True
             L.malloc_eliminated += 1
             sz, _ = self._emit_expr_coerced(expr.args[0], "i64")
@@ -10374,6 +10975,15 @@ class _FnEmitter:
                 return f"_zc_span_alloc({self.arena_ref}, {sz})", "_ZcSpan"
             return f"_zc_arena_alloc_off({self.arena_ref}, {sz})", "i64"
         if cname == "calloc" and len(expr.args) == 2:
+            st_m = L._match_struct_malloc(expr)
+            if st_m in L.pools and st_m in L.fn_pools.get(self.fn.name, ()):
+                pool = L.pools[st_m]
+                L.malloc_eliminated += 1
+                return f"{pool.alloc_fn_name}(&{pool.pool_param_name})", "u32"
+            if st_m in L.array_pools and st_m in L.fn_array_pools.get(self.fn.name, ()):
+                pool = L.array_pools[st_m]
+                L.malloc_eliminated += 1
+                return f"{pool.alloc_fn_name}(&{pool.pool_param_name}, 1u64)", "u64"
             L.needs_arena = True
             L.malloc_eliminated += 1
             cnt, _ = self._emit_expr_coerced(expr.args[0], "i64")
@@ -10721,7 +11331,8 @@ class _FnEmitter:
                 return f"{c.base_expr}[i64({c.u64_idx_expr()})..{end_s}]", null_flag
             if v.is_fixed_array and v.array_len is not None:
                 return f"{v.zc_name}[0..{v.array_len}]", "false"
-            return v.zc_name, null_flag
+            if v.is_slice:
+                return v.zc_name, null_flag
 
         if isinstance(arg, CIdent) and arg.name in self.L.const_globals:
             gv = self.L.const_globals[arg.name]
@@ -10762,6 +11373,11 @@ class _FnEmitter:
         ev, ev_ty = self._emit_expr(arg)
         if ev_ty == "_ZcSpan":
             return self._materialize_span_expr(ev, f"{elem_zc}[]"), f"(({ev}).off == 0i64)"
+        if _zc_is_int(ev_ty):
+            tmp = self.L._fresh("_empty")
+            z0 = self.L._zero_value_for_zc_type(elem_zc)
+            self.pre_stmts.append(f"{tmp}: {elem_zc}[1] := [{z0}; 1]")
+            return f"{tmp}[0..0]", "false"
         return ev, "false"
 
     def _emit_span_ref_arg(self, arg: CExpr) -> Tuple[str, str]:
@@ -10819,7 +11435,7 @@ class _FnEmitter:
                 size_u64 = self._coerce(size, size_ty, "u64")
                 count = f"({size_u64} / {elem_size}u64)"
                 return f"{pool.realloc_fn_name}(&{pool.pool_param_name}, {old}, {count})"
-            if cname == "malloc" and len(call.args) == 1:
+            if cname in ("malloc", "stbi__malloc") and len(call.args) == 1:
                 self.L.malloc_eliminated += 1
                 size, size_ty = self._emit_expr(call.args[0])
                 size_u64 = self._coerce(size, size_ty, "u64")

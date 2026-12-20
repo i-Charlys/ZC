@@ -132,6 +132,116 @@ def default_c11_typedefs() -> Dict[str, CType]:
         "__m512": CType.prim("u128", c_name="__m512"),
         "__m512i": CType.prim("u128", c_name="__m512i"),
         "__m512d": CType.prim("u128", c_name="__m512d"),
+        "_MM_PERM_ENUM": CType.enum("_MM_PERM_ENUM", c_name="_MM_PERM_ENUM"),
+        "_MM_CMPINT_ENUM": CType.enum("_MM_CMPINT_ENUM", c_name="_MM_CMPINT_ENUM"),
+        "_MM_MANTISSA_NORM_ENUM": CType.enum("_MM_MANTISSA_NORM_ENUM", c_name="_MM_MANTISSA_NORM_ENUM"),
+        "_MM_MANTISSA_SIGN_ENUM": CType.enum("_MM_MANTISSA_SIGN_ENUM", c_name="_MM_MANTISSA_SIGN_ENUM"),
+        # Standard ARM NEON SIMD vector typedefs (<arm_neon.h>)
+        "int8x8_t": CType.prim("u64", c_name="int8x8_t"),
+        "uint8x8_t": CType.prim("u64", c_name="uint8x8_t"),
+        "int16x4_t": CType.prim("u64", c_name="int16x4_t"),
+        "uint16x4_t": CType.prim("u64", c_name="uint16x4_t"),
+        "int32x2_t": CType.prim("u64", c_name="int32x2_t"),
+        "uint32x2_t": CType.prim("u64", c_name="uint32x2_t"),
+        "int64x1_t": CType.prim("i64", c_name="int64x1_t"),
+        "uint64x1_t": CType.prim("u64", c_name="uint64x1_t"),
+        "float32x2_t": CType.prim("u64", c_name="float32x2_t"),
+        "int8x16_t": CType.prim("u128", c_name="int8x16_t"),
+        "uint8x16_t": CType.prim("u128", c_name="uint8x16_t"),
+        "int16x8_t": CType.prim("u128", c_name="int16x8_t"),
+        "uint16x8_t": CType.prim("u128", c_name="uint16x8_t"),
+        "int32x4_t": CType.prim("u128", c_name="int32x4_t"),
+        "uint32x4_t": CType.prim("u128", c_name="uint32x4_t"),
+        "int64x2_t": CType.prim("u128", c_name="int64x2_t"),
+        "uint64x2_t": CType.prim("u128", c_name="uint64x2_t"),
+        "float32x4_t": CType.prim("u128", c_name="float32x4_t"),
+        "float64x2_t": CType.prim("u128", c_name="float64x2_t"),
+        "int8x8x2_t": CType.struct("int8x8x2_t", c_name="int8x8x2_t"),
+        "uint8x8x2_t": CType.struct("uint8x8x2_t", c_name="uint8x8x2_t"),
+        "uint8x8x4_t": CType.struct("uint8x8x4_t", c_name="uint8x8x4_t"),
+        "int16x4x2_t": CType.struct("int16x4x2_t", c_name="int16x4x2_t"),
+        "uint16x4x2_t": CType.struct("uint16x4x2_t", c_name="uint16x4x2_t"),
+        "int16x8x2_t": CType.struct("int16x8x2_t", c_name="int16x8x2_t"),
+        "uint16x8x2_t": CType.struct("uint16x8x2_t", c_name="uint16x8x2_t"),
+        "int32x2x2_t": CType.struct("int32x2x2_t", c_name="int32x2x2_t"),
+        "uint32x2x2_t": CType.struct("uint32x2x2_t", c_name="uint32x2x2_t"),
+        "int32x4x2_t": CType.struct("int32x4x2_t", c_name="int32x4x2_t"),
+        "uint32x4x2_t": CType.struct("uint32x4x2_t", c_name="uint32x4x2_t"),
+        "float32x4x2_t": CType.struct("float32x4x2_t", c_name="float32x4x2_t"),
+        # Standard ARM SVE SIMD vector typedefs (<arm_sve.h>)
+        "svbool_t": CType.prim("u64", c_name="svbool_t"),
+        "svint8_t": CType.prim("u128", c_name="svint8_t"),
+        "svuint8_t": CType.prim("u128", c_name="svuint8_t"),
+        "svint16_t": CType.prim("u128", c_name="svint16_t"),
+        "svuint16_t": CType.prim("u128", c_name="svuint16_t"),
+        "svint32_t": CType.prim("u128", c_name="svint32_t"),
+        "svuint32_t": CType.prim("u128", c_name="svuint32_t"),
+        "svint64_t": CType.prim("u128", c_name="svint64_t"),
+        "svuint64_t": CType.prim("u128", c_name="svuint64_t"),
+        "svfloat32_t": CType.prim("u128", c_name="svfloat32_t"),
+        "svfloat64_t": CType.prim("u128", c_name="svfloat64_t"),
+        # Standard <windows.h> typedefs
+        "BOOL": CType.prim("i32", c_name="BOOL"),
+        "BYTE": CType.prim("u8", c_name="BYTE"),
+        "WORD": CType.prim("u16", c_name="WORD"),
+        "DWORD": CType.prim("u32", c_name="DWORD"),
+        "QWORD": CType.prim("u64", c_name="QWORD"),
+        "UINT": CType.prim("u32", c_name="UINT"),
+        "ULONG": CType.prim("u32", c_name="ULONG"),
+        "LONG": CType.prim("i32", c_name="LONG"),
+        "HANDLE": CType.prim("void", ptr_depth=1, c_name="HANDLE"),
+        "HWND": CType.prim("void", ptr_depth=1, c_name="HWND"),
+        "HMODULE": CType.prim("void", ptr_depth=1, c_name="HMODULE"),
+        "LPVOID": CType.prim("void", ptr_depth=1, c_name="LPVOID"),
+        "LPCVOID": CType.prim("void", ptr_depth=1, is_const=True, c_name="LPCVOID"),
+        "LPSTR": CType.prim("i8", ptr_depth=1, c_name="LPSTR"),
+        "LPCSTR": CType.prim("i8", ptr_depth=1, is_const=True, c_name="LPCSTR"),
+        "LPWSTR": CType.prim("u16", ptr_depth=1, c_name="LPWSTR"),
+        "LPCWSTR": CType.prim("u16", ptr_depth=1, is_const=True, c_name="LPCWSTR"),
+        "HRESULT": CType.prim("i32", c_name="HRESULT"),
+        "WPARAM": CType.prim("usize", c_name="WPARAM"),
+        "LPARAM": CType.prim("isize", c_name="LPARAM"),
+        "LRESULT": CType.prim("isize", c_name="LRESULT"),
+        "WCHAR": CType.prim("u16", c_name="WCHAR"),
+        "PVOID": CType.prim("void", ptr_depth=1, c_name="PVOID"),
+        "HINSTANCE": CType.prim("void", ptr_depth=1, c_name="HINSTANCE"),
+        "SIZE_T": CType.prim("usize", c_name="SIZE_T"),
+        "SSIZE_T": CType.prim("isize", c_name="SSIZE_T"),
+        "SHORT": CType.prim("i16", c_name="SHORT"),
+        "USHORT": CType.prim("u16", c_name="USHORT"),
+        "LONGLONG": CType.prim("i64", c_name="LONGLONG"),
+        "ULONGLONG": CType.prim("u64", c_name="ULONGLONG"),
+        "GUID": CType.struct("GUID", c_name="GUID"),
+        "IID": CType.struct("IID", c_name="IID"),
+        "CLSID": CType.struct("CLSID", c_name="CLSID"),
+        "REFIID": CType.struct("IID", ptr_depth=1, is_const=True, c_name="REFIID"),
+        "REFCLSID": CType.struct("CLSID", ptr_depth=1, is_const=True, c_name="REFCLSID"),
+        "LARGE_INTEGER": CType.struct("LARGE_INTEGER", c_name="LARGE_INTEGER"),
+        "ULARGE_INTEGER": CType.struct("ULARGE_INTEGER", c_name="ULARGE_INTEGER"),
+        # Standard macOS CoreAudio / MacTypes scalar typedefs
+        "UInt8": CType.prim("u8", c_name="UInt8"),
+        "SInt8": CType.prim("i8", c_name="SInt8"),
+        "UInt16": CType.prim("u16", c_name="UInt16"),
+        "SInt16": CType.prim("i16", c_name="SInt16"),
+        "UInt32": CType.prim("u32", c_name="UInt32"),
+        "SInt32": CType.prim("i32", c_name="SInt32"),
+        "UInt64": CType.prim("u64", c_name="UInt64"),
+        "SInt64": CType.prim("i64", c_name="SInt64"),
+        "Float32": CType.prim("f32", c_name="Float32"),
+        "Float64": CType.prim("f64", c_name="Float64"),
+        "OSStatus": CType.prim("i32", c_name="OSStatus"),
+        "Boolean": CType.prim("u8", c_name="Boolean"),
+        "CFIndex": CType.prim("isize", c_name="CFIndex"),
+        "AudioUnit": CType.prim("void", ptr_depth=1, c_name="AudioUnit"),
+        "AudioObjectID": CType.prim("u32", c_name="AudioObjectID"),
+        "AudioDeviceID": CType.prim("u32", c_name="AudioDeviceID"),
+        "AudioBufferList": CType.struct("AudioBufferList", c_name="AudioBufferList"),
+        "AudioStreamBasicDescription": CType.struct("AudioStreamBasicDescription", c_name="AudioStreamBasicDescription"),
+        "AudioChannelLayout": CType.struct("AudioChannelLayout", c_name="AudioChannelLayout"),
+        "AudioChannelDescription": CType.struct("AudioChannelDescription", c_name="AudioChannelDescription"),
+        "CFStringRef": CType.prim("void", ptr_depth=1, is_const=True, c_name="CFStringRef"),
+        "CFArrayRef": CType.prim("void", ptr_depth=1, is_const=True, c_name="CFArrayRef"),
+        "CFDictionaryRef": CType.prim("void", ptr_depth=1, is_const=True, c_name="CFDictionaryRef"),
         # <stdint.h> least/fast/max/ptr
         "int_least8_t": CType.prim("i8", c_name="int_least8_t"),
         "uint_least8_t": CType.prim("u8", c_name="uint_least8_t"),
@@ -1217,6 +1327,9 @@ def _strip_preprocessor_standalone(source: str) -> str:
     # Stack entries: (is_active: bool, is_if_zero: bool)
     cond_stack: List[Tuple[bool, bool]] = []
     in_block_comment = False
+    in_objc_block = False
+    objc_brace_depth = 0
+    in_objc_brace_block = False
     i = 0
     n = len(lines)
 
@@ -1232,7 +1345,7 @@ def _strip_preprocessor_standalone(source: str) -> str:
             stripped = full_dir.lstrip()[1:].lstrip()
             parent_active = all(a for a, _ in cond_stack)
 
-            if re.match(r"^if\s+0\s*(?:/\*.*\*/|//.*)?$", stripped):
+            if re.match(r"^if\s+0(?:\s*&&|\s*(?:/\*.*\*/|//.*)?$)", stripped):
                 cond_stack.append((False, True))
             elif re.match(r"^(?:if|ifdef|ifndef)\b", stripped):
                 cond_stack.append((parent_active, False))
@@ -1261,6 +1374,35 @@ def _strip_preprocessor_standalone(source: str) -> str:
             out_lines.append("")
             i += 1
             continue
+
+        if not in_block_comment:
+            lstripped = line.lstrip()
+            if in_objc_block:
+                if lstripped.startswith("@end"):
+                    in_objc_block = False
+                out_lines.append("")
+                i += 1
+                continue
+            if in_objc_brace_block:
+                objc_brace_depth += line.count("{") - line.count("}")
+                if objc_brace_depth <= 0:
+                    in_objc_brace_block = False
+                    objc_brace_depth = 0
+                out_lines.append("")
+                i += 1
+                continue
+            if lstripped.startswith(("@interface", "@implementation", "@protocol")):
+                in_objc_block = True
+                out_lines.append("")
+                i += 1
+                continue
+            if lstripped.startswith(("@autoreleasepool", "@try", "@catch", "@finally", "@synchronized")):
+                objc_brace_depth = line.count("{") - line.count("}")
+                if objc_brace_depth > 0 or "{" not in line:
+                    in_objc_brace_block = True
+                out_lines.append("")
+                i += 1
+                continue
 
         # Update block comment state accurately on active code lines
         j = 0
@@ -1862,6 +2004,31 @@ class _CParser:
                     self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
                     self._skip_balanced_parens()
+                elif self.cur.kind == "OP" and self.cur.value == "{":
+                    self.advance()
+                    depth = 1
+                    while depth > 0 and self.cur.kind != "EOF":
+                        if self.cur.kind == "OP" and self.cur.value == "{":
+                            depth += 1
+                        elif self.cur.kind == "OP" and self.cur.value == "}":
+                            depth -= 1
+                        self.advance()
+                continue
+            break
+
+    def _skip_trailing_attr_macros(self) -> None:
+        """Skip trailing ALL_CAPS attribute macros after a declarator (e.g. `MA_ATTRIBUTE_FORMAT(3, 4)`, `XXH_ALIASING`)."""
+        self._skip_gnu_junk()
+        while self._is_macro_prefix_ident(self.cur):
+            nxt = self.peek(1)
+            if nxt.kind == "OP" and nxt.value in (";", ",", "{", "=", ")"):
+                self.advance()
+                self._skip_gnu_junk()
+                continue
+            if nxt.kind == "OP" and nxt.value == "(":
+                self.advance()
+                self._skip_balanced_parens()
+                self._skip_gnu_junk()
                 continue
             break
 
@@ -1871,7 +2038,7 @@ class _CParser:
             return False
         return all(c.isupper() or c.isdigit() or c == "_" for c in tok.value) and any(c.isalpha() for c in tok.value)
 
-    def _is_decl_prefix_macro(self, tok: _Tok, nxt: _Tok) -> bool:
+    def _is_decl_prefix_macro(self, tok: _Tok, nxt: _Tok, *, has_type: bool = False) -> bool:
         """True when `tok` decorates a declaration instead of naming its type."""
         if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
             return False
@@ -1883,6 +2050,10 @@ class _CParser:
             or nxt.value in _DECL_DECORATOR_KWS
         ):
             return True
+        if has_type:
+            return self._is_macro_prefix_ident(tok) and (
+                nxt.kind == "IDENT" or (nxt.kind == "OP" and nxt.value == "*")
+            )
         return self._is_macro_prefix_ident(tok) and (
             (nxt.kind == "OP" and nxt.value == "(")
             or nxt.line > tok.line
@@ -1901,13 +2072,16 @@ class _CParser:
             nxt = self.peek(1)
             if self._is_macro_prefix_ident(tok) and (
                 (nxt.kind == "OP" and nxt.value in ("*", ")"))
-                or (before_ident and nxt.kind == "IDENT")
+                or (
+                    before_ident
+                    and (nxt.kind == "IDENT" or (nxt.kind == "KW" and nxt.value in _QUAL_KWS))
+                )
             ):
                 self.advance()
                 continue
             return
 
-    def _skip_decl_macro_prefixes(self) -> None:
+    def _skip_decl_macro_prefixes(self, *, has_type: bool = False) -> None:
         """Drop build macros standing in for declaration specifiers, since sources reach us un-preprocessed.
 
         Covers `STBTT_DEF int f(...)`, `CJSON_PUBLIC(const char *) f(void)`, a bare
@@ -1917,7 +2091,7 @@ class _CParser:
         while True:
             tok = self.cur
             nxt = self.peek(1)
-            if not self._is_decl_prefix_macro(tok, nxt):
+            if not self._is_decl_prefix_macro(tok, nxt, has_type=has_type):
                 return
             self.advance()
             if self.cur.kind == "OP" and self.cur.value == "(":
@@ -1975,6 +2149,7 @@ class _CParser:
                 or tok.value in _FUNC_SPEC_KWS
                 or tok.value in _QUAL_KWS
                 or tok.value in _TYPE_SPEC_KWS
+                or tok.value in _TYPEOF_KWS
                 or tok.value in ("_Static_assert", "static_assert")
             ):
                 res = True
@@ -1991,6 +2166,10 @@ class _CParser:
                     res = False
                 else:
                     res = True
+            elif self.peek(1).kind == "IDENT" and (
+                not self._is_macro_prefix_ident(tok) or self.peek(1).line == tok.line
+            ):
+                res = True
         self.pos = saved
         return res
 
@@ -2030,7 +2209,7 @@ class _CParser:
         # Parse first declarator (may be a function definition if followed by `{`)
         first_decl_start = self.cur
         name, final_type, fn_params, is_variadic = self._parse_declarator(specs.base_type, allow_abstract=False)
-        self._skip_gnu_junk()
+        self._skip_trailing_attr_macros()
 
         # Function definition: `ret fn(params) { ... }`
         if fn_params is not None and self.cur.kind == "OP" and self.cur.value == "{":
@@ -2063,7 +2242,7 @@ class _CParser:
                 name, final_type, fn_params, is_variadic = self._parse_declarator(
                     specs.base_type, allow_abstract=False
                 )
-                self._skip_gnu_junk()
+                self._skip_trailing_attr_macros()
             is_first = False
 
             if specs.is_typedef:
@@ -2225,7 +2404,13 @@ class _CParser:
 
     # --- Declaration Specifiers ---------------------------------------------
 
-    def _parse_decl_specifiers(self, *, is_top_level: bool = False) -> _DeclSpecs:
+    def _parse_decl_specifiers(
+        self,
+        *,
+        is_top_level: bool = False,
+        allow_unknown_ptr_typedef: bool = False,
+        allow_unknown_scalar_cast: bool = False,
+    ) -> _DeclSpecs:
         is_typedef = False
         is_static = False
         is_extern = False
@@ -2243,7 +2428,9 @@ class _CParser:
         defined_agg = False
 
         while True:
-            self._skip_decl_macro_prefixes()
+            self._skip_decl_macro_prefixes(
+                has_type=(resolved_type is not None or bool(spec_words))
+            )
             self._skip_gnu_junk()
             tok = self.cur
             if tok.kind == "KW":
@@ -2331,6 +2518,28 @@ class _CParser:
                 td = self.lookup_typedef(tok.value)
                 if td is not None:
                     resolved_type = td
+                    self.advance()
+                    continue
+                nxt = self.peek(1)
+                if (
+                    nxt.kind == "IDENT"
+                    or (allow_unknown_scalar_cast and nxt.kind == "OP" and nxt.value == ")")
+                    or (
+                        (is_top_level or allow_unknown_ptr_typedef)
+                        and (
+                            (nxt.kind == "OP" and nxt.value == "*")
+                            or (
+                                nxt.kind == "OP"
+                                and nxt.value == "("
+                                and self.peek(2).kind == "OP"
+                                and self.peek(2).value == "*"
+                            )
+                        )
+                    )
+                ):
+                    resolved_type = CType.struct(tok.value, c_name=tok.value)
+                    if is_top_level and self.scopes:
+                        self.scopes[0][tok.value] = resolved_type
                     self.advance()
                     continue
             break
@@ -2475,7 +2684,7 @@ class _CParser:
 
     def _parse_struct_field_decl(self) -> List[CField]:
         start_tok = self.cur
-        specs = self._parse_decl_specifiers(is_top_level=False)
+        specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
         # C11 anonymous struct/union field: `union { int a; float b; };`
         if self.match("OP", ";"):
             return [
@@ -2713,7 +2922,7 @@ class _CParser:
                 is_variadic = True
                 break
             p_start = self.cur
-            p_specs = self._parse_decl_specifiers(is_top_level=False)
+            p_specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
             p_name, p_type, fn_params, fn_var = self._parse_declarator(p_specs.base_type, allow_abstract=True)
             if fn_params is not None:
                 # Parameter declared with function type decays to function pointer in C11
@@ -2738,7 +2947,7 @@ class _CParser:
         _, ty, _, _ = self._parse_declarator(specs.base_type, allow_abstract=True)
         return ty
 
-    def _try_parse_paren_type_name(self) -> Optional[CType]:
+    def _try_parse_paren_type_name(self, *, allow_unknown_scalar_cast: bool = False) -> Optional[CType]:
         """Try parsing `( TypeName )` at current `(`. Backtracks cleanly on failure."""
         if not (self.cur.kind == "OP" and self.cur.value == "("):
             return None
@@ -2749,10 +2958,38 @@ class _CParser:
         try:
             self.advance()  # '('
             self._skip_gnu_junk()
-            if not self._is_type_name_start():
+            self._skip_decl_macro_prefixes(has_type=False)
+            self._skip_gnu_junk()
+            is_unknown_ptr_cast = (
+                self.cur.kind == "IDENT"
+                and not self.is_typedef_name(self.cur.value)
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "*"
+                and (
+                    (self.peek(2).kind == "OP" and self.peek(2).value in (")", "*"))
+                    or (self.peek(2).kind == "KW" and self.peek(2).value in _QUAL_KWS)
+                )
+            )
+            is_unknown_scalar_cast = (
+                allow_unknown_scalar_cast
+                and self.cur.kind == "IDENT"
+                and not self.is_typedef_name(self.cur.value)
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == ")"
+                and (
+                    self.peek(2).kind in ("IDENT", "INT", "FLOAT", "CHAR", "STR")
+                    or (self.peek(2).kind == "OP" and self.peek(2).value in ("!", "~"))
+                    or (self.peek(2).kind == "KW" and self.peek(2).value in ("sizeof", "_Alignof"))
+                )
+            )
+            if not self._is_type_name_start() and not is_unknown_ptr_cast and not is_unknown_scalar_cast:
                 self.pos = saved
                 return None
-            specs = self._parse_decl_specifiers(is_top_level=False)
+            specs = self._parse_decl_specifiers(
+                is_top_level=False,
+                allow_unknown_ptr_typedef=is_unknown_ptr_cast,
+                allow_unknown_scalar_cast=is_unknown_scalar_cast,
+            )
             name, ty, fn_params, fn_var = self._parse_declarator(specs.base_type, allow_abstract=True)
             if name != "":
                 self.pos = saved
@@ -2795,10 +3032,61 @@ class _CParser:
                 continue
             if self._is_decl_start():
                 stmts.extend(self._parse_local_decl())
+            elif (
+                self._is_macro_prefix_ident(self.cur)
+                and self.peek(1).line > self.cur.line
+                and (
+                    self.peek(1).kind in ("IDENT", "KW")
+                    or (self.peek(1).kind == "OP" and self.peek(1).value == "}")
+                )
+            ):
+                self.advance()
             else:
-                stmts.append(self._parse_stmt())
+                dm = self._try_parse_decl_macro_stmt()
+                if dm is not None:
+                    stmts.extend(dm)
+                else:
+                    stmts.append(self._parse_stmt())
         close_tok = self.expect("OP", "}")
         return CBlock(stmts=tuple(stmts), span=self._span(open_tok, close_tok))
+
+    def _try_parse_decl_macro_stmt(self) -> Optional[List[CStmt]]:
+        """Parse declaration-wrapper macros such as `STBI__SIMD_ALIGN(short, data[64]);`."""
+        t2 = self.peek(2)
+        if not (
+            self.cur.kind == "IDENT"
+            and self._is_macro_prefix_ident(self.cur)
+            and self.peek(1).kind == "OP"
+            and self.peek(1).value == "("
+            and (
+                (t2.kind == "KW" and (t2.value in _TYPE_SPEC_KWS or t2.value in _QUAL_KWS))
+                or (t2.kind == "IDENT" and self.is_typedef_name(t2.value))
+            )
+        ):
+            return None
+        saved = self.pos
+        try:
+            start_tok = self.advance()
+            self.expect("OP", "(")
+            specs = self._parse_decl_specifiers(is_top_level=False)
+            self.expect("OP", ",")
+            name, ftype, _, _ = self._parse_declarator(specs.base_type, allow_abstract=False)
+            self.expect("OP", ")")
+            self.expect("OP", ";")
+            self.register_local_var(name)
+            return [
+                CVarDecl(
+                    name=name,
+                    type=ftype,
+                    init=None,
+                    is_static=specs.is_static,
+                    is_const=specs.is_const or ftype.is_const,
+                    span=self._span(start_tok),
+                )
+            ]
+        except CLiftParseError:
+            self.pos = saved
+            return None
 
     def _parse_local_decl(self, *, consume_semi: bool = True) -> List[CStmt]:
         start_tok = self.cur
@@ -2810,7 +3098,7 @@ class _CParser:
         while True:
             decl_tok = self.cur
             name, ftype, fn_params, fn_var = self._parse_declarator(specs.base_type, allow_abstract=False)
-            self._skip_gnu_junk()
+            self._skip_trailing_attr_macros()
             if specs.is_typedef:
                 td_type = self._finalize_typedef_target(name, ftype, specs, decl_tok)
                 if fn_params is not None:
@@ -2973,14 +3261,15 @@ class _CParser:
         body = self._parse_stmt()
         return CWhile(cond=cond, body=body, span=self._span(start))
 
-    def _parse_do_while(self) -> CDoWhile:
+    def _parse_do_while(self, *, expect_semi: bool = True) -> CDoWhile:
         start = self.expect("KW", "do")
         body = self._parse_stmt()
         self.expect("KW", "while")
         self.expect("OP", "(")
         cond = self._parse_expr()
         self.expect("OP", ")")
-        self.expect("OP", ";")
+        if expect_semi:
+            self.expect("OP", ";")
         return CDoWhile(body=body, cond=cond, span=self._span(start))
 
     def _parse_return(self) -> CReturn:
@@ -3238,7 +3527,7 @@ class _CParser:
         self._skip_gnu_junk()
         start = self.cur
         if self.cur.kind == "OP" and self.cur.value == "(":
-            cast_ty = self._try_parse_paren_type_name()
+            cast_ty = self._try_parse_paren_type_name(allow_unknown_scalar_cast=True)
             if cast_ty is not None:
                 # C99 compound literal `(Type){ ... }` (followed by optional postfix ops!)
                 if self.cur.kind == "OP" and self.cur.value == "{":
@@ -3317,7 +3606,31 @@ class _CParser:
                 args: List[CExpr] = []
                 if not (self.cur.kind == "OP" and self.cur.value == ")"):
                     while True:
-                        args.append(self._parse_assignment_expr())
+                        arg_tok = self.cur
+                        saved_arg = self.pos
+                        try:
+                            args.append(self._parse_assignment_expr())
+                        except CLiftParseError:
+                            self.pos = saved_arg
+                            if arg_tok.kind == "OP" and arg_tok.value == "{":
+                                self.advance()
+                                depth = 1
+                                while depth > 0 and self.cur.kind != "EOF":
+                                    if self.cur.kind == "OP" and self.cur.value == "{":
+                                        depth += 1
+                                    elif self.cur.kind == "OP" and self.cur.value == "}":
+                                        depth -= 1
+                                    self.advance()
+                                args.append(CIdent(name="__macro_block_arg", span=self._span(arg_tok)))
+                            elif self._is_type_name_start():
+                                ty = self._parse_abstract_type_name()
+                                if self.cur.kind == "OP" and self.cur.value in (",", ")"):
+                                    args.append(CIdent(name=ty.c_name or ty.kind, span=self._span(arg_tok)))
+                                else:
+                                    self.pos = saved_arg
+                                    raise
+                            else:
+                                raise
                         if not self.match("OP", ","):
                             break
                 self.expect("OP", ")")
@@ -3380,6 +3693,21 @@ class _CParser:
             expr = self._parse_expr()
             self.expect("OP", ")")
             return expr
+
+        if tok.kind == "KW" and tok.value == "do":
+            dw = self._parse_do_while(expect_semi=False)
+            return CStmtExpr(block=CBlock(stmts=(dw,), span=dw.span), span=dw.span)
+
+        if tok.kind == "OP" and tok.value == "[":
+            self.advance()
+            depth = 1
+            while depth > 0 and self.cur.kind != "EOF":
+                if self.cur.kind == "OP" and self.cur.value == "[":
+                    depth += 1
+                elif self.cur.kind == "OP" and self.cur.value == "]":
+                    depth -= 1
+                self.advance()
+            return CIdent(name="__objc_msg", span=self._span(tok))
 
         raise CLiftParseError(
             f"Unexpected token in expression: {tok.kind}({tok.value!r})",

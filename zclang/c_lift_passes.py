@@ -40,6 +40,7 @@ from zclang.c_lift_ast import (
     CIf,
     CIndex,
     CInitList,
+    CIntLit,
     CLabel,
     CLiftUnit,
     CMember,
@@ -245,6 +246,115 @@ def emit_zc_arena_helpers(capacity: int = 65536) -> str:
             "    }",
             "    _ZcSpan{ off: off, len: total }",
             "}",
+            "",
+            "fn _zc_span_memset(a: &_ZcArena, s: _ZcSpan, val: u8, n: i64) -> _ZcSpan {",
+            "    if s.off <= 0i64 || n <= 0i64 {",
+            "        return s",
+            "    }",
+            "    cnt := (n < s.len) ? n : s.len",
+            "    if cnt > _ZC_ARENA_CAP - s.off {",
+            "        cnt = _ZC_ARENA_CAP - s.off",
+            "    }",
+            "    if cnt < 0i64 {",
+            "        cnt = 0i64",
+            "    }",
+            "    for i in 0..cnt {",
+            "        a.data[s.off + i] = val",
+            "    }",
+            "    s",
+            "}",
+            "",
+            "fn _zc_span_memcpy(a: &_ZcArena, dst: _ZcSpan, src: _ZcSpan, n: i64) -> _ZcSpan {",
+            "    if dst.off <= 0i64 || src.off <= 0i64 || n <= 0i64 {",
+            "        return dst",
+            "    }",
+            "    cnt := (n < dst.len) ? n : dst.len",
+            "    if src.len < cnt {",
+            "        cnt = src.len",
+            "    }",
+            "    if cnt > _ZC_ARENA_CAP - dst.off {",
+            "        cnt = _ZC_ARENA_CAP - dst.off",
+            "    }",
+            "    if cnt > _ZC_ARENA_CAP - src.off {",
+            "        cnt = _ZC_ARENA_CAP - src.off",
+            "    }",
+            "    if cnt < 0i64 {",
+            "        cnt = 0i64",
+            "    }",
+            "    for i in 0..cnt {",
+            "        a.data[dst.off + i] = a.data[src.off + i]",
+            "    }",
+            "    dst",
+            "}",
+            "",
+            "struct _ZcArenaBuf {",
+            "    off: i64",
+            "    len: i64",
+            "    cap: i64",
+            "}",
+            "",
+            "fn _zc_arenabuf_init(a: &_ZcArena, cap: i64) -> _ZcArenaBuf {",
+            "    _zc_span_prepare(a)",
+            "    want := (cap < 16i64) ? 16i64 : cap",
+            "    off := _zc_arena_alloc_off(a, want)",
+            "    if off <= 0i64 {",
+            "        return _ZcArenaBuf{ off: 0i64, len: 0i64, cap: 0i64 }",
+            "    }",
+            "    _ZcArenaBuf{ off: off, len: 0i64, cap: want }",
+            "}",
+            "",
+            "fn _zc_arenabuf_reserve(a: &_ZcArena, b: &_ZcArenaBuf, need: i64) -> bool {",
+            "    if need <= b.cap {",
+            "        return true",
+            "    }",
+            "    ncap := (b.cap > 0i64) ? (b.cap * 2i64) : 16i64",
+            "    if ncap < need {",
+            "        ncap = need",
+            "    }",
+            "    if b.off <= 0i64 {",
+            "        noff := _zc_arena_alloc_off(a, ncap)",
+            "        if noff <= 0i64 {",
+            "            return false",
+            "        }",
+            "        b.off = noff",
+            "        b.cap = ncap",
+            "        return true",
+            "    }",
+            "    noff := _zc_arena_realloc_off(a, b.off, b.cap, ncap)",
+            "    if noff <= 0i64 {",
+            "        return false",
+            "    }",
+            "    b.off = noff",
+            "    b.cap = ncap",
+            "    true",
+            "}",
+            "",
+            "fn _zc_arenabuf_push_byte(a: &_ZcArena, b: &_ZcArenaBuf, byte: u8) -> bool {",
+            "    if !_zc_arenabuf_reserve(a, b, b.len + 1i64) {",
+            "        return false",
+            "    }",
+            "    a.data[b.off + b.len] = byte",
+            "    b.len = b.len + 1i64",
+            "    true",
+            "}",
+            "",
+            "fn _zc_arenabuf_append(a: &_ZcArena, b: &_ZcArenaBuf, src: const u8[]) -> bool {",
+            "    if src.len <= 0i64 {",
+            "        return true",
+            "    }",
+            "    if !_zc_arenabuf_reserve(a, b, b.len + src.len) {",
+            "        return false",
+            "    }",
+            "    for i in 0..src.len {",
+            "        a.data[b.off + b.len + i] = src[i]",
+            "    }",
+            "    b.len = b.len + src.len",
+            "    true",
+            "}",
+            "",
+            "fn _zc_arenabuf_clear(b: &_ZcArenaBuf) {",
+            "    b.len = 0i64",
+            "}",
         ]
     )
 
@@ -406,6 +516,100 @@ def emit_zc_file_cursor_helpers(capacity: int = 65536) -> str:
             "    f.active = false",
             "    0i32",
             "}",
+            "",
+            "fn _zc_file_init_bytes(f: &_ZcFileCursor, src: const u8[]) {",
+            "    _zc_file_init(f, false)",
+            "    take := (src.len < _ZC_FILE_CAP) ? src.len : _ZC_FILE_CAP",
+            "    if take < 0i64 {",
+            "        take = 0i64",
+            "    }",
+            "    for i in 0..take {",
+            "        f.data[i] = src[i]",
+            "    }",
+            "    f.len = take",
+            "}",
+            "",
+            "fn _zc_file_fputc(ch: i32, f: &_ZcFileCursor) -> i32 {",
+            "    if !f.active || !f.writable || f.pos < 0i64 {",
+            "        return -1i32",
+            "    }",
+            "    if f.pos >= f.cap {",
+            "        f.err_flag = true",
+            "        return -1i32",
+            "    }",
+            "    b := u8(ch)",
+            "    f.data[f.pos] = b",
+            "    f.pos = f.pos + 1i64",
+            "    if f.pos > f.len {",
+            "        f.len = f.pos",
+            "    }",
+            "    i32(b)",
+            "}",
+            "",
+            "fn _zc_file_fgets(dst: u8[], n: i32, f: &_ZcFileCursor) -> i64 {",
+            "    if !f.active || n <= 0i32 || dst.len <= 0i64 {",
+            "        return 0i64",
+            "    }",
+            "    limit := i64(n) - 1i64",
+            "    if limit > dst.len - 1i64 {",
+            "        limit = dst.len - 1i64",
+            "    }",
+            "    if limit < 0i64 {",
+            "        limit = 0i64",
+            "    }",
+            "    got := 0i64",
+            "    hit_nl := false",
+            "    if limit > 0i64 && f.unget_ch >= 0i32 {",
+            "        b := u8(f.unget_ch)",
+            "        f.unget_ch = -1i32",
+            "        dst[0] = b",
+            "        got = 1i64",
+            "        if b == 10u8 {",
+            "            hit_nl = true",
+            "        }",
+            "    }",
+            "    rem := (f.pos < f.len) ? (f.len - f.pos) : 0i64",
+            "    need := limit - got",
+            "    take := (need < rem) ? need : rem",
+            "    if take < 0i64 || hit_nl {",
+            "        take = 0i64",
+            "    }",
+            "    for i in 0..take {",
+            "        if !hit_nl {",
+            "            b := f.data[f.pos]",
+            "            f.pos = f.pos + 1i64",
+            "            dst[got] = b",
+            "            got = got + 1i64",
+            "            if b == 10u8 {",
+            "                hit_nl = true",
+            "            }",
+            "        }",
+            "    }",
+            "    if got == 0i64 && f.pos >= f.len {",
+            "        f.eof_flag = true",
+            "        return 0i64",
+            "    }",
+            "    dst[got] = 0u8",
+            "    got",
+            "}",
+            "",
+            "fn _zc_file_rewind(f: &_ZcFileCursor) {",
+            "    if !f.active {",
+            "        return",
+            "    }",
+            "    f.pos = 0i64",
+            "    f.eof_flag = false",
+            "    f.err_flag = false",
+            "    f.unget_ch = -1i32",
+            "}",
+            "",
+            "fn _zc_file_clearerr(f: &_ZcFileCursor) {",
+            "    if !f.active {",
+            "        return",
+            "    }",
+            "    f.eof_flag = false",
+            "    f.err_flag = false",
+            "}",
         ]
     )
 
@@ -454,24 +658,31 @@ def _is_allocator_slot_signature(kind: str, ftype: CType) -> bool:
     return ret.ptr_depth > 0 and any(p.is_integer for p in ftype.params)
 
 
-def classify_allocator_vtables(unit: CLiftUnit) -> Set[str]:
-    """Detect allocator vtable structs (`cJSON_Hooks`, `yyjson_alc`, `drwav_allocation_callbacks`, ...)."""
-    found: Set[str] = set()
+def classify_allocator_vtable_slots(unit: CLiftUnit) -> Dict[str, Dict[str, str]]:
+    """Map detected allocator vtable struct names to `{field_name: canonical_kind}`."""
+    found: Dict[str, Dict[str, str]] = {}
     for st in unit.structs:
         if st.is_forward or not st.fields:
             continue
         fn_fields = [f for f in st.fields if f.type.is_fn_ptr]
         if not fn_fields:
             continue
+        slots: Dict[str, str] = {}
         is_vtable = True
         for f in fn_fields:
             kind = classify_allocator_field(f.name)
             if kind is None or not _is_allocator_slot_signature(kind, f.type):
                 is_vtable = False
                 break
+            slots[f.name] = kind
         if is_vtable:
-            found.add(st.name)
+            found[st.name] = slots
     return found
+
+
+def classify_allocator_vtables(unit: CLiftUnit) -> Set[str]:
+    """Detect allocator vtable structs (`cJSON_Hooks`, `yyjson_alc`, `drwav_allocation_callbacks`, ...)."""
+    return set(classify_allocator_vtable_slots(unit).keys())
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +712,10 @@ class FileCap(Enum):
 class FileAnalysisResult:
     origins: Dict[str, Set[FileOrigin]] = field(default_factory=lambda: defaultdict(set))
     caps: Dict[str, Set[FileCap]] = field(default_factory=lambda: defaultdict(set))
+
+    def is_pure_cursor_eligible(self, key: str) -> bool:
+        orig = self.origins.get(key)
+        return bool(orig) and FileOrigin.UNSUPPORTED not in orig
 
 
 def _walk_stmts_local(stmt: CStmt) -> Iterable[CStmt]:
@@ -532,6 +747,8 @@ def _walk_exprs_in_expr_local(expr: Optional[CExpr]) -> Iterable[CExpr]:
     yield expr
     if isinstance(expr, CCast):
         yield from _walk_exprs_in_expr_local(expr.expr)
+    elif isinstance(expr, CUnaryOp):
+        yield from _walk_exprs_in_expr_local(expr.operand)
     elif isinstance(expr, CCall):
         yield from _walk_exprs_in_expr_local(expr.callee)
         for a in expr.args:
@@ -577,43 +794,119 @@ def _walk_exprs_in_stmt(stmt: CStmt) -> Iterable[CExpr]:
             yield from _walk_exprs_in_expr_local(st.expr)
 
 
+def _unwrap_cast_local(expr: Optional[CExpr]) -> Optional[CExpr]:
+    cur = expr
+    while isinstance(cur, CCast):
+        cur = cur.expr
+    return cur
+
+
+def _is_file_ptr_type(ty: CType) -> bool:
+    if ty.ptr_depth < 1:
+        return False
+    if ty.name == "FILE":
+        return True
+    return "FILE" in (ty.c_name or "")
+
+
+def _classify_fopen_mode(mode_e: Optional[CExpr], str_consts: Dict[str, str]) -> FileOrigin:
+    u = _unwrap_cast_local(mode_e)
+    val: Optional[str] = None
+    if isinstance(u, CStrLit):
+        val = u.value
+    elif isinstance(u, CIdent) and u.name in str_consts:
+        val = str_consts[u.name]
+    if val in ("r", "rb"):
+        return FileOrigin.FOPEN_RO
+    if val in ("w", "wb"):
+        return FileOrigin.FOPEN_WO
+    return FileOrigin.UNSUPPORTED
+
+
+def _extract_file_ident(expr: Optional[CExpr]) -> Tuple[Optional[str], bool]:
+    """Return `(var_name, was_cast_to_file)` for a FILE* argument expression."""
+    was_file_cast = False
+    cur = expr
+    while isinstance(cur, CCast):
+        if _is_file_ptr_type(cur.target_type):
+            was_file_cast = True
+        cur = cur.expr
+    if isinstance(cur, CIdent):
+        return cur.name, was_file_cast
+    if isinstance(cur, CUnaryOp) and cur.op == "*" and isinstance(cur.operand, CIdent):
+        return cur.operand.name, was_file_cast
+    return None, was_file_cast
+
+
 def analyze_stdio_origins(unit: CLiftUnit) -> FileAnalysisResult:
     """Forcrat-inspired origin & capability analysis across the TU."""
     res = FileAnalysisResult()
     for fn in unit.functions:
+        param_names: Set[str] = set()
+        for p in fn.params:
+            param_names.add(p.name)
+            if _is_file_ptr_type(p.type):
+                res.origins[f"{fn.name}.{p.name}"].add(FileOrigin.PARAM_EXTERNAL)
         if fn.body is None:
             continue
+
+        str_consts: Dict[str, str] = {}
         for st in _walk_stmts_local(fn.body):
-            if isinstance(st, CVarDecl) and isinstance(st.init, CCall) and isinstance(st.init.callee, CIdent):
-                if st.init.callee.name == "fopen" and len(st.init.args) >= 2:
-                    mode_e = st.init.args[1]
-                    key = f"{fn.name}.{st.name}"
-                    if isinstance(mode_e, CStrLit) and mode_e.value in ("r", "rb"):
-                        res.origins[key].add(FileOrigin.FOPEN_RO)
-                    elif isinstance(mode_e, CStrLit) and mode_e.value in ("w", "wb"):
-                        res.origins[key].add(FileOrigin.FOPEN_WO)
-                    else:
-                        res.origins[key].add(FileOrigin.UNSUPPORTED)
-            elif isinstance(st, CExprStmt) and isinstance(st.expr, CCall) and isinstance(st.expr.callee, CIdent):
-                cname = st.expr.callee.name
-                if cname in ("fread", "fgetc", "getc") and st.expr.args:
-                    arg = st.expr.args[-1]
-                    if isinstance(arg, CIdent):
-                        res.caps[f"{fn.name}.{arg.name}"].add(FileCap.READ)
-                elif cname == "ungetc" and len(st.expr.args) >= 2 and isinstance(st.expr.args[1], CIdent):
-                    res.caps[f"{fn.name}.{st.expr.args[1].name}"].add(FileCap.UNGETC)
-                elif cname == "fwrite" and st.expr.args and isinstance(st.expr.args[-1], CIdent):
-                    res.caps[f"{fn.name}.{st.expr.args[-1].name}"].add(FileCap.WRITE)
-                elif cname in ("fseek", "fseeko", "_fseeki64") and st.expr.args and isinstance(st.expr.args[0], CIdent):
-                    res.caps[f"{fn.name}.{st.expr.args[0].name}"].add(FileCap.SEEK)
-                elif cname in ("ftell", "ftello", "_ftelli64") and st.expr.args and isinstance(st.expr.args[0], CIdent):
-                    res.caps[f"{fn.name}.{st.expr.args[0].name}"].add(FileCap.TELL)
-                elif cname == "feof" and st.expr.args and isinstance(st.expr.args[0], CIdent):
-                    res.caps[f"{fn.name}.{st.expr.args[0].name}"].add(FileCap.EOF_CHECK)
-                elif cname == "ferror" and st.expr.args and isinstance(st.expr.args[0], CIdent):
-                    res.caps[f"{fn.name}.{st.expr.args[0].name}"].add(FileCap.ERR_CHECK)
-                elif cname == "fclose" and st.expr.args and isinstance(st.expr.args[0], CIdent):
-                    res.caps[f"{fn.name}.{st.expr.args[0].name}"].add(FileCap.CLOSE)
+            if isinstance(st, CVarDecl):
+                init_u = _unwrap_cast_local(st.init)
+                if isinstance(init_u, CStrLit):
+                    str_consts[st.name] = init_u.value
+                elif isinstance(init_u, CCall) and isinstance(init_u.callee, CIdent):
+                    if init_u.callee.name == "fopen" and len(init_u.args) >= 2:
+                        res.origins[f"{fn.name}.{st.name}"].add(_classify_fopen_mode(init_u.args[1], str_consts))
+
+        for ex in _walk_exprs_in_stmt(fn.body):
+            if isinstance(ex, CAssign) and ex.op == "=":
+                val_u = _unwrap_cast_local(ex.value)
+                if isinstance(val_u, CCall) and isinstance(val_u.callee, CIdent) and val_u.callee.name == "fopen":
+                    if len(val_u.args) >= 2:
+                        tname, _ = _extract_file_ident(ex.target)
+                        if tname is not None:
+                            res.origins[f"{fn.name}.{tname}"].add(_classify_fopen_mode(val_u.args[1], str_consts))
+            elif isinstance(ex, CCall) and isinstance(ex.callee, CIdent):
+                cname = ex.callee.name
+                cap: Optional[FileCap] = None
+                farg: Optional[CExpr] = None
+                if cname in ("fread", "fgetc", "getc", "fgets") and ex.args:
+                    cap = FileCap.READ
+                    farg = ex.args[-1]
+                elif cname == "ungetc" and len(ex.args) >= 2:
+                    cap = FileCap.UNGETC
+                    farg = ex.args[1]
+                elif cname in ("fwrite", "fputc", "putc", "fputs") and ex.args:
+                    cap = FileCap.WRITE
+                    farg = ex.args[-1]
+                elif cname == "fprintf" and ex.args:
+                    cap = FileCap.WRITE
+                    farg = ex.args[0]
+                elif cname in ("fseek", "fseeko", "_fseeki64", "rewind") and ex.args:
+                    cap = FileCap.SEEK
+                    farg = ex.args[0]
+                elif cname in ("ftell", "ftello", "_ftelli64") and ex.args:
+                    cap = FileCap.TELL
+                    farg = ex.args[0]
+                elif cname == "feof" and ex.args:
+                    cap = FileCap.EOF_CHECK
+                    farg = ex.args[0]
+                elif cname in ("ferror", "clearerr") and ex.args:
+                    cap = FileCap.ERR_CHECK
+                    farg = ex.args[0]
+                elif cname == "fclose" and ex.args:
+                    cap = FileCap.CLOSE
+                    farg = ex.args[0]
+
+                if cap is not None and farg is not None:
+                    vname, was_file_cast = _extract_file_ident(farg)
+                    if vname is not None:
+                        key = f"{fn.name}.{vname}"
+                        res.caps[key].add(cap)
+                        if was_file_cast and vname in param_names and key not in res.origins:
+                            res.origins[key].add(FileOrigin.PARAM_EXTERNAL)
     return res
 
 
@@ -628,17 +921,25 @@ class AndersenResult:
 
     fn_targets: Dict[str, Set[str]] = field(default_factory=lambda: defaultdict(set))
     field_targets: Dict[str, Set[str]] = field(default_factory=lambda: defaultdict(set))
+    struct_field_targets: Dict[Tuple[str, str], Set[str]] = field(default_factory=lambda: defaultdict(set))
     null_nodes: Set[str] = field(default_factory=set)
 
     def targets_for_field(self, field_name: str) -> Set[str]:
         return set(self.field_targets.get(field_name, set()))
 
+    def targets_for_var(self, fn_name: str, var_name: str) -> Set[str]:
+        return set(self.fn_targets.get(f"var:{fn_name}.{var_name}", set()))
+
+    def targets_for_struct_field(self, struct_name: str, field_name: str) -> Set[str]:
+        return set(self.struct_field_targets.get((struct_name, field_name), set()))
+
 
 def run_field_sensitive_andersen(unit: CLiftUnit) -> AndersenResult:
-    """Lightweight field-sensitive Andersen inclusion solver using Python `int` bitvectors.
+    """Field-sensitive Andersen inclusion solver using Python `int` bitvectors.
 
     Bit 0 is reserved for NULL. Bits 1..K encode known TU functions whose address is assigned
-    or passed into variables or struct fields.
+    or passed into variables, return values, or struct fields (including struct-copy
+    assignments such as `s->io = *clbk`, nested struct copies, and ternary/cast flows).
     """
     all_fn_names: Set[str] = {fn.name for fn in unit.functions}
     fn_to_bit: Dict[str, int] = {}
@@ -658,6 +959,13 @@ def run_field_sensitive_andersen(unit: CLiftUnit) -> AndersenResult:
     pts: Dict[str, int] = defaultdict(int)
     edges: Dict[str, Set[str]] = defaultdict(set)
 
+    structs_by_name = {s.name: s for s in unit.structs if not s.is_forward}
+    for s in unit.structs:
+        if s.name not in structs_by_name:
+            structs_by_name[s.name] = s
+    funcs_by_name = {f.name: f for f in unit.functions}
+    global_types: Dict[str, CType] = {gv.name: gv.type for gv in unit.globals}
+
     def _extract_fn_ref(e: Optional[CExpr]) -> Optional[str]:
         if e is None:
             return None
@@ -675,33 +983,176 @@ def run_field_sensitive_andersen(unit: CLiftUnit) -> AndersenResult:
         if isinstance(e, CIdent) and e.name == "NULL":
             return True
         if isinstance(e, CCast) and e.target_type.is_pointer:
+            if isinstance(e.expr, CIntLit) and e.expr.value == 0:
+                return True
             return _is_null(e.expr)
         return False
 
-    def _node_for_lvalue(fn_name: str, e: CExpr) -> Optional[str]:
-        if isinstance(e, CIdent):
-            return f"var:{fn_name}.{e.name}"
-        if isinstance(e, CMember):
-            return f"fld:{e.field}"
+    def _infer_expr_ctype(expr: Optional[CExpr], local_types: Dict[str, CType]) -> Optional[CType]:
+        if expr is None:
+            return None
+        if isinstance(expr, CIdent):
+            return local_types.get(expr.name) or global_types.get(expr.name)
+        if isinstance(expr, CCast):
+            tt = expr.target_type
+            if tt.kind == "struct" and tt.name:
+                return tt
+            inner = _infer_expr_ctype(expr.expr, local_types)
+            return inner if inner is not None else tt
+        if isinstance(expr, CUnaryOp):
+            inner = _infer_expr_ctype(expr.operand, local_types)
+            if inner is None:
+                return None
+            if expr.op == "*" and inner.ptr_depth > 0:
+                return CType(
+                    kind=inner.kind,
+                    bit_width=inner.bit_width,
+                    is_signed=inner.is_signed,
+                    ptr_depth=inner.ptr_depth - 1,
+                    name=inner.name,
+                    inline_fields=inner.inline_fields,
+                    params=inner.params,
+                    ret=inner.ret,
+                    is_variadic=inner.is_variadic,
+                    c_name=inner.c_name,
+                )
+            if expr.op == "&":
+                return inner.with_ptr()
+            return inner
+        if isinstance(expr, CMember):
+            base_ty = _infer_expr_ctype(expr.base, local_types)
+            if base_ty is not None and base_ty.kind == "struct" and base_ty.name in structs_by_name:
+                st_decl = structs_by_name[base_ty.name]
+                for f in st_decl.fields:
+                    if f.name == expr.field:
+                        return f.type
+            return None
+        if isinstance(expr, CCall) and isinstance(expr.callee, CIdent) and expr.callee.name in funcs_by_name:
+            return funcs_by_name[expr.callee.name].ret_type
+        if isinstance(expr, CTernary):
+            return _infer_expr_ctype(expr.then_expr, local_types) or _infer_expr_ctype(expr.else_expr, local_types)
         return None
 
-    structs_by_name = {s.name: s for s in unit.structs}
-    funcs_by_name = {f.name: f for f in unit.functions}
+    def _var_node(fn_scope: str, name: str, local_types: Dict[str, CType]) -> str:
+        if name not in local_types and name in global_types:
+            return f"var:__global__.{name}"
+        return f"var:{fn_scope}.{name}"
 
-    def _wire_expr_to_node(fn_scope: str, expr: Optional[CExpr], dst: str) -> None:
-        if expr is None:
+    def _nodes_for_lvalue(fn_name: str, e: CExpr, local_types: Dict[str, CType]) -> List[str]:
+        if isinstance(e, CIdent):
+            return [_var_node(fn_name, e.name, local_types)]
+        if isinstance(e, CMember):
+            nodes = [f"fld:{e.field}"]
+            base_ty = _infer_expr_ctype(e.base, local_types)
+            if base_ty is not None and base_ty.kind == "struct" and base_ty.name:
+                nodes.append(f"sf:{base_ty.name}.{e.field}")
+            return nodes
+        if isinstance(e, (CUnaryOp, CCast)) and (isinstance(e, CCast) or e.op == "*"):
+            inner = e.expr if isinstance(e, CCast) else e.operand
+            return _nodes_for_lvalue(fn_name, inner, local_types)
+        if isinstance(e, CIndex):
+            return _nodes_for_lvalue(fn_name, e.base, local_types)
+        return []
+
+    def _wire_expr_to_nodes(
+        fn_scope: str,
+        expr: Optional[CExpr],
+        dsts: Sequence[str],
+        local_types: Dict[str, CType],
+    ) -> None:
+        if expr is None or not dsts:
             return
         fn_ref = _extract_fn_ref(expr)
         if fn_ref is not None:
-            pts[dst] |= get_fn_bit(fn_ref)
-        elif _is_null(expr):
-            pts[dst] |= 1
-        elif isinstance(expr, CIdent):
-            edges[f"var:{fn_scope}.{expr.name}"].add(dst)
+            b = get_fn_bit(fn_ref)
+            for d in dsts:
+                pts[d] |= b
+            return
+        if _is_null(expr):
+            for d in dsts:
+                pts[d] |= 1
+            return
+        if isinstance(expr, CIdent):
+            src = _var_node(fn_scope, expr.name, local_types)
+            for d in dsts:
+                edges[src].add(d)
         elif isinstance(expr, CMember):
-            edges[f"fld:{expr.field}"].add(dst)
+            src_fld = f"fld:{expr.field}"
+            for d in dsts:
+                edges[src_fld].add(d)
+            base_ty = _infer_expr_ctype(expr.base, local_types)
+            if base_ty is not None and base_ty.kind == "struct" and base_ty.name:
+                src_sf = f"sf:{base_ty.name}.{expr.field}"
+                for d in dsts:
+                    edges[src_sf].add(d)
+        elif isinstance(expr, CUnaryOp) and expr.op in ("*", "&"):
+            _wire_expr_to_nodes(fn_scope, expr.operand, dsts, local_types)
+        elif isinstance(expr, CCast):
+            _wire_expr_to_nodes(fn_scope, expr.expr, dsts, local_types)
+        elif isinstance(expr, CTernary):
+            _wire_expr_to_nodes(fn_scope, expr.then_expr, dsts, local_types)
+            _wire_expr_to_nodes(fn_scope, expr.else_expr, dsts, local_types)
+        elif isinstance(expr, CCall) and isinstance(ex_callee := expr.callee, CIdent) and ex_callee.name in funcs_by_name:
+            src_ret = f"ret:{ex_callee.name}"
+            for d in dsts:
+                edges[src_ret].add(d)
+        elif isinstance(expr, CIndex):
+            _wire_expr_to_nodes(fn_scope, expr.base, dsts, local_types)
 
-    def _record_struct_init(fn_scope: str, st_name: Optional[str], init: CInitList) -> None:
+    def _expr_prefix_node(fn_scope: str, expr: Optional[CExpr], local_types: Dict[str, CType]) -> Optional[str]:
+        if expr is None:
+            return None
+        if isinstance(expr, CIdent):
+            return _var_node(fn_scope, expr.name, local_types)
+        if isinstance(expr, (CCast, CUnaryOp)) and (isinstance(expr, CCast) or expr.op in ("*", "&")):
+            inner = expr.expr if isinstance(expr, CCast) else expr.operand
+            return _expr_prefix_node(fn_scope, inner, local_types)
+        if isinstance(expr, CMember):
+            base_p = _expr_prefix_node(fn_scope, expr.base, local_types)
+            if base_p is not None:
+                return f"{base_p}.{expr.field}"
+            return f"fld:{expr.field}"
+        return None
+
+    def _propagate_struct_copy(
+        fn_scope: str,
+        st_name: str,
+        dst_prefix: Optional[str],
+        src_prefix: Optional[str],
+        seen: Optional[Set[str]] = None,
+    ) -> None:
+        if st_name not in structs_by_name:
+            return
+        if seen is None:
+            seen = set()
+        if st_name in seen:
+            return
+        seen.add(st_name)
+        st_decl = structs_by_name[st_name]
+        for f in st_decl.fields:
+            if f.type.kind == "struct" and f.type.ptr_depth == 0 and f.type.name:
+                sub_dst = f"{dst_prefix}.{f.name}" if dst_prefix else None
+                sub_src = f"{src_prefix}.{f.name}" if src_prefix else None
+                _propagate_struct_copy(fn_scope, f.type.name, sub_dst, sub_src, seen)
+            else:
+                sf_node = f"sf:{st_name}.{f.name}"
+                fld_node = f"fld:{f.name}"
+                edges[sf_node].add(fld_node)
+                if src_prefix and dst_prefix and src_prefix != dst_prefix:
+                    s_n = f"{src_prefix}.{f.name}"
+                    d_n = f"{dst_prefix}.{f.name}"
+                    edges[s_n].add(d_n)
+                    edges[s_n].add(sf_node)
+                    edges[s_n].add(fld_node)
+                    edges[sf_node].add(d_n)
+
+    def _record_struct_init(
+        fn_scope: str,
+        st_name: Optional[str],
+        init: CInitList,
+        local_types: Dict[str, CType],
+        prefix: Optional[str] = None,
+    ) -> None:
         if not st_name or st_name not in structs_by_name:
             return
         st_decl = structs_by_name[st_name]
@@ -721,36 +1172,74 @@ def run_field_sensitive_andersen(unit: CLiftUnit) -> AndersenResult:
                 pos += 1
             if fld_obj is None:
                 continue
-            if isinstance(val, CInitList) and fld_obj.type.kind == "struct":
-                _record_struct_init(fn_scope, fld_obj.type.name, val)
+            sub_prefix = f"{prefix}.{fld_obj.name}" if prefix else None
+            if isinstance(val, CInitList) and fld_obj.type.kind == "struct" and fld_obj.type.name:
+                _record_struct_init(fn_scope, fld_obj.type.name, val, local_types, sub_prefix)
+            elif fld_obj.type.kind == "struct" and fld_obj.type.ptr_depth == 0 and fld_obj.type.name:
+                src_p = _expr_prefix_node(fn_scope, val, local_types)
+                _propagate_struct_copy(fn_scope, fld_obj.type.name, sub_prefix, src_p)
             else:
-                _wire_expr_to_node(fn_scope, val, f"fld:{fld_obj.name}")
+                dsts = [f"fld:{fld_obj.name}", f"sf:{st_name}.{fld_obj.name}"]
+                if sub_prefix:
+                    dsts.append(sub_prefix)
+                _wire_expr_to_nodes(fn_scope, val, dsts, local_types)
 
     for gv in unit.globals:
         if isinstance(gv.init, CInitList) and gv.type.kind == "struct":
-            _record_struct_init("__global__", gv.type.name, gv.init)
+            _record_struct_init("__global__", gv.type.name, gv.init, {}, f"var:__global__.{gv.name}")
         elif gv.init is not None:
-            _wire_expr_to_node("__global__", gv.init, f"var:__global__.{gv.name}")
+            _wire_expr_to_nodes("__global__", gv.init, [f"var:__global__.{gv.name}"], {})
 
     for fn in unit.functions:
         if fn.body is None:
             continue
+        local_types: Dict[str, CType] = {p.name: p.type for p in fn.params}
+        for st in _walk_stmts_local(fn.body):
+            if isinstance(st, CVarDecl):
+                local_types[st.name] = st.type
+
         for st in _walk_stmts_local(fn.body):
             if isinstance(st, CVarDecl) and st.init is not None:
                 if isinstance(st.init, CInitList) and st.type.kind == "struct":
-                    _record_struct_init(fn.name, st.type.name, st.init)
+                    _record_struct_init(fn.name, st.type.name, st.init, local_types, f"var:{fn.name}.{st.name}")
                 else:
-                    _wire_expr_to_node(fn.name, st.init, f"var:{fn.name}.{st.name}")
-            elif isinstance(st, CExprStmt) and isinstance(st.expr, CAssign) and st.expr.op == "=":
-                dst = _node_for_lvalue(fn.name, st.expr.target)
-                if dst is not None:
-                    _wire_expr_to_node(fn.name, st.expr.value, dst)
+                    _wire_expr_to_nodes(fn.name, st.init, [f"var:{fn.name}.{st.name}"], local_types)
+                    if st.type.kind == "struct" and st.type.ptr_depth == 0 and st.type.name:
+                        src_p = _expr_prefix_node(fn.name, st.init, local_types)
+                        _propagate_struct_copy(fn.name, st.type.name, f"var:{fn.name}.{st.name}", src_p)
+            elif isinstance(st, CReturn) and st.value is not None:
+                _wire_expr_to_nodes(fn.name, st.value, [f"ret:{fn.name}"], local_types)
+
         for ex in _walk_exprs_in_stmt(fn.body):
-            if isinstance(ex, CCall) and isinstance(ex.callee, CIdent) and ex.callee.name in funcs_by_name:
+            if isinstance(ex, CAssign) and ex.op == "=":
+                dsts = _nodes_for_lvalue(fn.name, ex.target, local_types)
+                tgt_ty = _infer_expr_ctype(ex.target, local_types)
+                src_ty = _infer_expr_ctype(ex.value, local_types)
+                st_ty = tgt_ty if (tgt_ty is not None and tgt_ty.kind == "struct" and tgt_ty.ptr_depth == 0) else src_ty
+                if isinstance(ex.value, CInitList) and st_ty is not None and st_ty.kind == "struct" and st_ty.name:
+                    _record_struct_init(
+                        fn.name,
+                        st_ty.name,
+                        ex.value,
+                        local_types,
+                        _expr_prefix_node(fn.name, ex.target, local_types),
+                    )
+                else:
+                    if dsts:
+                        _wire_expr_to_nodes(fn.name, ex.value, dsts, local_types)
+                    if st_ty is not None and st_ty.kind == "struct" and st_ty.ptr_depth == 0 and st_ty.name:
+                        dst_p = _expr_prefix_node(fn.name, ex.target, local_types)
+                        if isinstance(ex.value, CTernary):
+                            _propagate_struct_copy(fn.name, st_ty.name, dst_p, _expr_prefix_node(fn.name, ex.value.then_expr, local_types))
+                            _propagate_struct_copy(fn.name, st_ty.name, dst_p, _expr_prefix_node(fn.name, ex.value.else_expr, local_types))
+                        else:
+                            _propagate_struct_copy(fn.name, st_ty.name, dst_p, _expr_prefix_node(fn.name, ex.value, local_types))
+            elif isinstance(ex, CCall) and isinstance(ex.callee, CIdent) and ex.callee.name in funcs_by_name:
                 callee = funcs_by_name[ex.callee.name]
                 for ai, arg in enumerate(ex.args):
                     if ai < len(callee.params):
-                        _wire_expr_to_node(fn.name, arg, f"var:{callee.name}.{callee.params[ai].name}")
+                        param = callee.params[ai]
+                        _wire_expr_to_nodes(fn.name, arg, [f"var:{callee.name}.{param.name}"], local_types)
 
     # Fixpoint propagation (inclusion edges: pts[u] ⊆ pts[v])
     changed = True
@@ -783,6 +1272,12 @@ def run_field_sensitive_andersen(unit: CLiftUnit) -> AndersenResult:
             m ^= lsb
         if node.startswith("fld:"):
             res.field_targets[node[4:]].update(names)
+        elif node.startswith("sf:"):
+            rest = node[3:]
+            if "." in rest:
+                st_nm, fld_nm = rest.split(".", 1)
+                res.struct_field_targets[(st_nm, fld_nm)].update(names)
+                res.field_targets[fld_nm].update(names)
         else:
             res.fn_targets[node].update(names)
     return res
