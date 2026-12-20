@@ -10,6 +10,8 @@ Verifies with zero `extern "C"`, zero `raw {}`, and zero stubs:
   3. Row-major ND array stride computation.
   4. Allocator vtable classifier (`cJSON_Hooks`, `yyjson_alc`, `drwav_allocation_callbacks`).
   5. Field-sensitive Andersen points-to solver (disjoint fields stay separate, NULL bit).
+  6. Full cJSON.c + main: strict 114/114, ZC compilation and GCC bit-for-bit parity.
+  7. Exact strtod decimal/binary64 rounding, subnormals, signed zero, overflow and endptr.
 """
 
 from __future__ import annotations
@@ -49,6 +51,50 @@ def _run_zc_program(zc_src: str) -> None:
         rr = subprocess.run([str(b)], capture_output=True, text=True)
         if rr.returncode != 0:
             raise AssertionError(f"ZC runtime assertion failed (rc={rr.returncode})")
+
+
+def _assert_lifted_differential(
+    c_src: str,
+    filename: str,
+    expected_functions: int,
+    include_dirs: tuple[Path, ...] = (),
+) -> str:
+    """Lift strict, compile with ZC and GCC, and compare real process behavior byte-for-byte."""
+    from zclang.c_lift import lift_c_source
+
+    res = lift_c_source(
+        c_src,
+        filename=filename,
+        preprocess=True,
+        include_dirs=tuple(str(p) for p in include_dirs),
+    )
+    zc = res.zc_source
+    assert res.report.raw_count == 0
+    assert res.report.total_functions == res.report.lifted_functions == expected_functions
+    assert 'extern "C"' not in zc and "raw {" not in zc
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        c_path = tmp / filename
+        c_exe = tmp / f"{filename}_c.exe"
+        z_path = tmp / f"{filename}.zc"
+        z_exe = tmp / f"{filename}_z.exe"
+        c_path.write_text(c_src, encoding="utf-8")
+        z_path.write_text(zc, encoding="utf-8")
+        gcc_cmd = ["gcc", "-std=c11", "-O2"]
+        for include in include_dirs:
+            gcc_cmd.append(f"-I{include}")
+        gcc_cmd.extend([str(c_path), "-o", str(c_exe), "-lm"])
+        built_c = subprocess.run(gcc_cmd, capture_output=True, text=True)
+        assert built_c.returncode == 0, built_c.stderr
+        built_z = subprocess.run([ZC_BIN, str(z_path), "-o", str(z_exe)], cwd=str(REPO_ROOT), capture_output=True, text=True)
+        assert built_z.returncode == 0, built_z.stderr + "\n" + zc
+        c_run = subprocess.run([str(c_exe)], capture_output=True)
+        z_run = subprocess.run([str(z_exe)], capture_output=True)
+        assert z_run.returncode == c_run.returncode, (z_run.returncode, c_run.returncode, z_run.stderr)
+        assert z_run.stdout == c_run.stdout, (z_run.stdout, c_run.stdout)
+        assert z_run.stderr == c_run.stderr == b""
+    return zc
 
 
 def test_zc_arena_real() -> None:
@@ -300,10 +346,35 @@ int main(void) { return confined() == 7 ? 0 : 1; }
     print("PASS test_arena_span_gate_real")
 
 
+def test_cjson_full_tu_differential_real() -> None:
+    """All 113 cJSON functions plus a real main compile and match GCC bit-for-bit."""
+    from zclang.c_lift import lift_c_file
+
+    fixture = REPO_ROOT / "tests" / "fixtures" / "cjson"
+    library = lift_c_file(fixture / "cJSON.c", preprocess=True, include_dirs=(str(fixture),))
+    assert library.report.raw_count == 0
+    assert library.report.total_functions == library.report.lifted_functions == 113
+
+    c_src = (fixture / "cJSON.c").read_text(encoding="utf-8") + "\n" + (fixture / "main.c").read_text(encoding="utf-8")
+    zc = _assert_lifted_differential(c_src, "cjson_full.c", 114, (fixture,))
+    assert "struct _ZcSpan" in zc
+    assert "_zc_mutual_parse_array" in zc and "_zc_mutual_print_array" in zc
+    print("PASS test_cjson_full_tu_differential_real")
+
+
+def test_strtod_exact_differential_real() -> None:
+    """Exact decimal -> binary64 rounding, subnormals, signed zero, overflow and endptr."""
+    fixture = REPO_ROOT / "tests" / "fixtures" / "strtod_gate.c"
+    _assert_lifted_differential(fixture.read_text(encoding="utf-8"), "strtod_gate.c", 2)
+    print("PASS test_strtod_exact_differential_real")
+
+
 if __name__ == "__main__":
     test_zc_arena_real()
     test_zc_file_cursor_real()
     test_strides_vtables_and_andersen()
     test_fn_arena_threading_real()
     test_arena_span_gate_real()
-    print("ALL 5/5 PASSED")
+    test_cjson_full_tu_differential_real()
+    test_strtod_exact_differential_real()
+    print("ALL 7/7 PASSED")

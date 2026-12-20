@@ -440,6 +440,12 @@ class PoolInfo:
             return f"u{self.idx_bits}({var_zc})"
         return var_zc
 
+    @property
+    def free_fn_name(self) -> str:
+        if self.alloc_fn_name.endswith("_alloc"):
+            return self.alloc_fn_name[:-6] + "_free"
+        return self.alloc_fn_name + "_free"
+
 
 @dataclass
 class TaggedVariantInfo:
@@ -477,6 +483,16 @@ class CallbackFnInfo:
     ctx_struct_name: str
     ctx_is_const: bool
     ctx_is_mutated: bool
+
+
+@dataclass
+class DispatchGroup:
+    """A mutual-recursion SCC emitted as one direct-self-recursive dispatcher."""
+
+    key: str
+    members: Tuple[str, ...]
+    dispatcher_name: str
+    state_tags: Dict[str, int]
 
 
 @dataclass
@@ -566,8 +582,20 @@ def _is_byte_pointer_type(ty: CType) -> bool:
     )
 
 
+def _is_byte_pointer_pointer_type(ty: CType) -> bool:
+    """Whether `ty` is a `char **` / `unsigned char **` (not an array)."""
+    return (
+        ty.is_pointer
+        and ty.ptr_depth == 2
+        and not ty.array_dims
+        and ty.kind in ("i8", "u8")
+    )
+
+
 def _byte_pointer_elem_zc(ty: CType) -> str:
-    return "i8" if ty.kind == "i8" else "u8"
+    # Arena byte regions have one canonical element type.  C signedness is applied at
+    # the operation that needs it, not by maintaining incompatible slice views.
+    return "u8"
 
 
 # ---------------------------------------------------------------------------
@@ -697,7 +725,10 @@ class CLifter:
         self.span_fields: Set[Tuple[str, str]] = set()  # (struct name, field name)
         self.span_locals: Set[Tuple[str, str]] = set()  # (function name, local name)
         self.span_params: Set[Tuple[str, str]] = set()  # (function name, parameter name)
+        self.span_ref_params: Set[Tuple[str, str]] = set()  # byte ** used as an in-out span
+        self.span_array_params: Set[Tuple[str, str]] = set()  # byte ** used as an array of spans
         self.span_returns: Set[str] = set()
+        self.span_copybacks: Dict[Tuple[str, str], List[CExpr]] = {}
         self.span_enabled: bool = False
         self.fn_pools: Dict[str, List[str]] = {}  # fn_name -> ordered list of pool struct names needed
 
@@ -707,6 +738,9 @@ class CLifter:
         # Closed-world function-pointer fields: (struct, field) -> {concrete fn: tag}.
         # Tag zero is NULL; concrete targets are sorted for deterministic output.
         self.fn_ptr_field_tags: Dict[Tuple[str, str], Dict[str, int]] = {}
+        self.fn_ptr_tags: Dict[str, int] = {}
+        self.identity_void_funcs: Set[str] = set()
+        self.identity_struct_funcs: Dict[str, int] = {}  # fn name -> identity pointer param index
         self.ho_funcs: Set[str] = set()
         self.ho_specs: Dict[str, List[HigherOrderSpec]] = {}  # orig_fn -> specs
         self.ho_spec_lookup: Dict[Tuple[str, str], HigherOrderSpec] = {}  # (orig_fn, callee_name) -> spec
@@ -732,6 +766,9 @@ class CLifter:
 
         # Pass 5: Recursion fuel & I/O helpers
         self.fn_needs_fuel: Dict[str, int] = {}  # fn_name -> default call-site fuel
+        self.fuel_groups: Dict[str, str] = {}  # fn_name -> recursive SCC key
+        self.dispatch_groups: Dict[str, DispatchGroup] = {}
+        self.dispatch_group_by_fn: Dict[str, DispatchGroup] = {}
         self.needs_io: bool = False
         self.needs_hex_upper: bool = False
         self.needs_fmt_g: bool = False
@@ -773,11 +810,15 @@ class CLifter:
         self._analyze_pass3_pools()
         self._analyze_struct_ptr_cycles()
         self._analyze_arena_users()
+        self._analyze_span_copybacks()
         self._analyze_pass4_tagged_unions()
         self._analyze_pass4_callbacks()
         self._analyze_fn_ptr_fields()
+        self._analyze_identity_void_funcs()
+        self._analyze_identity_struct_funcs()
         self._analyze_globals()
         self._analyze_pass1_params()
+        self._propagate_nullable_params()
         self._analyze_pass5_recursion_and_io()
         self._compute_referenced_decls()
 
@@ -982,20 +1023,69 @@ class CLifter:
                     return None
                 elem_sz = elem_sz * d
             return elem_sz
+        if ty.kind == "union" and ty.name and ty.name in self.unions_by_name:
+            total = 0
+            max_align = 1
+            for f in self.unions_by_name[ty.name].fields:
+                fsz = self._sizeof_ctype(f.type)
+                if fsz is None:
+                    return None
+                falign = min(8, max(1, fsz))
+                max_align = max(max_align, falign)
+                total = max(total, fsz)
+            rem = total % max_align
+            if rem:
+                total += max_align - rem
+            elem_sz = max(1, total)
+            for d in ty.array_dims:
+                if d is None:
+                    return None
+                elem_sz *= d
+            return elem_sz
         return None
 
     def _eval_sizeof(self, expr: CSizeof, local_types: Optional[Dict[str, CType]] = None) -> Optional[int]:
         if expr.target_type is not None:
             return self._sizeof_ctype(expr.target_type)
-        if expr.expr is not None:
-            if isinstance(expr.expr, CIdent):
-                if local_types and expr.expr.name in local_types:
-                    return self._sizeof_ctype(local_types[expr.expr.name])
-                if expr.expr.name in self.globals_by_name:
-                    return self._sizeof_ctype(self.globals_by_name[expr.expr.name].type)
-            if isinstance(expr.expr, CStrLit):
-                return len(expr.expr.value.encode("utf-8")) + 1
-        return None
+        if expr.expr is None:
+            return None
+
+        def _type_of(e: CExpr) -> Optional[CType]:
+            if isinstance(e, CIdent):
+                if local_types and e.name in local_types:
+                    return local_types[e.name]
+                gv = self.globals_by_name.get(e.name)
+                return gv.type if gv is not None else None
+            if isinstance(e, CCast):
+                return e.target_type
+            if isinstance(e, CUnaryOp) and e.op == "*":
+                base = _type_of(e.operand)
+                if base is not None and (base.ptr_depth or base.array_dims):
+                    return base.pointee()
+                return None
+            if isinstance(e, CIndex):
+                base = _type_of(e.base)
+                if base is not None and (base.ptr_depth or base.array_dims):
+                    return base.pointee()
+                return None
+            if isinstance(e, CMember):
+                base = _type_of(e.base)
+                if base is not None and base.kind == "struct" and base.name in self.structs_by_name:
+                    for f in self.structs_by_name[base.name].fields:
+                        if f.name == e.field:
+                            return f.type
+                return None
+            if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+                callee = self.funcs_by_name.get(e.callee.name)
+                return callee.ret_type if callee is not None else None
+            if isinstance(e, CStrLit):
+                return CType.prim("u8", array_dims=(len(e.value.encode("utf-8")) + 1,))
+            if isinstance(e, CBinOp):
+                return _type_of(e.left) or _type_of(e.right)
+            return None
+
+        ty = _type_of(expr.expr)
+        return self._sizeof_ctype(ty) if ty is not None else None
 
     def _compute_referenced_decls(self) -> None:
         """Compute structs, unions, and enums transitively referenced by kept functions/globals."""
@@ -1111,6 +1201,8 @@ class CLifter:
                 if isinstance(callee, CIdent):
                     if callee.name in ("malloc", "calloc", "realloc", "free"):
                         direct.add(fn_name)
+                    if callee.name in ("strtod", "strtof") and len(e.args) >= 2 and not _is_null_expr(e.args[1]):
+                        direct.add(fn_name)
                     if callee.name in self.funcs_by_name:
                         call_edges[fn_name].add(callee.name)
                 elif isinstance(callee, CMember) and classify_allocator_field(callee.field) is not None:
@@ -1174,6 +1266,12 @@ class CLifter:
                 return False
             if u.callee.name not in ("malloc", "calloc"):
                 return False
+            # Taking the pointer's address makes it rebindable through another function.
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CUnaryOp) and e.op == "&":
+                    operand = _unwrap_cast(e.operand)
+                    if isinstance(operand, CIdent) and operand.name == decl.name:
+                        return False
             # The emitter performs the exact size/count check; here only reject escaping uses.
             for e in _walk_exprs_in_stmt(fn.body):
                 if isinstance(e, CAssign):
@@ -1191,18 +1289,46 @@ class CLifter:
         def _param_needs_span(fn: CFuncDecl, p: CParam) -> bool:
             if not (_is_byte_pointer_type(p.type) or p.type.is_void_ptr):
                 return False
+            param_names = {other.name for other in fn.params}
+            if direct:
+                for e in _walk_exprs_in_stmt(fn.body):
+                    if isinstance(e, CBinOp) and e.op in ("==", "!="):
+                        left_root = _root_name(e.left)
+                        right_root = _root_name(e.right)
+                        if (left_root == p.name and right_root in param_names) or (right_root == p.name and left_root in param_names):
+                            return True
             if fn.name not in direct and fn.name not in needs:
                 return False
+            for s in _walk_stmts(fn.body):
+                if isinstance(s, CVarDecl) and s.init is not None and _root_name(s.init) == p.name:
+                    if (fn.name, s.name) in self.span_locals:
+                        return True
             for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CUnaryOp) and e.op == "&":
+                    operand = _unwrap_cast(e.operand)
+                    if isinstance(operand, CIdent) and operand.name == p.name:
+                        return True
+                if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in ("strtod", "strtof"):
+                    if e.args and _root_name(e.args[0]) == p.name and len(e.args) >= 2 and not _is_null_expr(e.args[1]):
+                        return True
                 if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in ("realloc", "free"):
                     if any(_root_name(a) == p.name for a in e.args):
                         return True
+                if isinstance(e, CCall) and isinstance(e.callee, CMember):
+                    if classify_allocator_field(e.callee.field) in ("realloc", "free"):
+                        if any(_root_name(a) == p.name for a in e.args):
+                            return True
                 if isinstance(e, CReturn) and _root_name(e.value) == p.name:
                     return True
                 if isinstance(e, CAssign) and _root_name(e.value) == p.name:
-                    if isinstance(e.target, CMember) and e.target.field in span_field_names:
-                        return True
+                    # External input stored in a span field is copied at that boundary; the
+                    # parameter itself remains a slice (ParseWithLengthOpts/PrintPreallocated).
                     if isinstance(e.target, CIdent) and (fn.name, e.target.name) in self.span_locals:
+                        return True
+                if isinstance(e, CBinOp) and e.op in ("+", "-", "<", "<=", ">", ">=", "==", "!="):
+                    if _root_name(e.left) == p.name and _mentions_span(e.right, fn.name):
+                        return True
+                    if _root_name(e.right) == p.name and _mentions_span(e.left, fn.name):
                         return True
             return False
 
@@ -1219,8 +1345,27 @@ class CLifter:
                     changed = True
 
             for fn_name, fn in self.funcs_by_name.items():
-                if fn_name in needs and _is_byte_pointer_type(fn.ret_type):
+                if _is_byte_pointer_type(fn.ret_type) and (fn_name in needs or direct or self.span_fields):
+                    # Byte-pointer returns need an owned region, not a scalar or a dangling
+                    # slice of a local array (notably cJSON_Version).
                     _add(self.span_returns, fn_name)
+                for p in fn.params:
+                    if not _is_byte_pointer_pointer_type(p.type):
+                        continue
+                    key = (fn_name, p.name)
+                    dereferenced = False
+                    indexed = False
+                    for e in _walk_exprs_in_stmt(fn.body):
+                        if isinstance(e, CUnaryOp) and e.op == "*" and _root_name(e.operand) == p.name:
+                            dereferenced = True
+                        if isinstance(e, CIndex) and isinstance(e.base, CIdent) and e.base.name == p.name:
+                            indexed = True
+                    if dereferenced:
+                        _add(self.span_ref_params, key)
+                        _add(needs, fn_name)
+                    elif indexed:
+                        _add(self.span_array_params, key)
+                        _add(needs, fn_name)
                 for s in _walk_stmts(fn.body):
                     if isinstance(s, CReturn) and _mentions_span(s.value, fn_name):
                         if _is_byte_pointer_type(fn.ret_type) or fn.ret_type.is_void_ptr:
@@ -1239,6 +1384,31 @@ class CLifter:
                 for p in fn.params:
                     if _param_needs_span(fn, p):
                         _add(self.span_params, (fn_name, p.name))
+                caller_params = {p.name: p for p in fn.params}
+                for e in _walk_exprs_in_stmt(fn.body):
+                    if not (isinstance(e, CCall) and isinstance(e.callee, CIdent)):
+                        continue
+                    callee = self.funcs_by_name.get(e.callee.name)
+                    if callee is None:
+                        continue
+                    for ai, arg in enumerate(e.args):
+                        if ai >= len(callee.params):
+                            continue
+                        u = _unwrap_cast(arg)
+                        if not isinstance(u, CIdent) or u.name not in caller_params:
+                            continue
+                        caller_p = caller_params[u.name]
+                        callee_key = (callee.name, callee.params[ai].name)
+                        caller_key = (fn_name, caller_p.name)
+                        if callee_key in self.span_ref_params and _is_byte_pointer_pointer_type(caller_p.type):
+                            _add(self.span_ref_params, caller_key)
+                            _add(needs, fn_name)
+                        elif callee_key in self.span_array_params and _is_byte_pointer_pointer_type(caller_p.type):
+                            _add(self.span_array_params, caller_key)
+                            _add(needs, fn_name)
+                        elif callee_key in self.span_params and (_is_byte_pointer_type(caller_p.type) or caller_p.type.is_void_ptr):
+                            _add(self.span_params, caller_key)
+                            _add(needs, fn_name)
                 for e in _walk_exprs_in_stmt(fn.body):
                     if isinstance(e, CMember) and e.field in span_field_names:
                         _add(needs, fn_name)
@@ -1251,13 +1421,27 @@ class CLifter:
             if not changed:
                 break
 
-        self.span_enabled = bool(self.span_fields or self.span_locals or self.span_params or self.span_returns)
-        # Pool free functions are rewritten to an O(1) pool reset (fixed 2-parameter signature).
-        # Do not subtract a function that actually owns span state, however.
-        span_fn_names = set(self.span_returns) | {f for f, _ in self.span_locals | self.span_params}
-        for pool in self.pools.values():
-            needs -= pool.free_fn_names - span_fn_names
+        self.span_enabled = bool(
+            self.span_fields or self.span_locals or self.span_params
+            or self.span_ref_params or self.span_array_params or self.span_returns
+        )
         self.fn_needs_arena = needs
+
+    def _analyze_span_copybacks(self) -> None:
+        """Record external byte slices stored in span fields for copy-back at function return."""
+        span_field_names = {field for _, field in self.span_fields}
+        for fn_name, fn in self.funcs_by_name.items():
+            param_names = {p.name for p in fn.params}
+            for e in _walk_exprs_in_stmt(fn.body):
+                if not (isinstance(e, CAssign) and e.op == "=" and isinstance(e.target, CMember)):
+                    continue
+                if e.target.field not in span_field_names:
+                    continue
+                root = self._expr_base_ident(e.value)
+                if root in param_names:
+                    targets = self.span_copybacks.setdefault((fn_name, root), [])
+                    if not any(existing is e.target for existing in targets):
+                        targets.append(e.target)
 
     def _analyze_struct_ptr_cycles(self) -> None:
         """Fields `S.f: T *` that close a cycle in the struct pointer graph.
@@ -1785,19 +1969,64 @@ class CLifter:
     # ------------------------------------------------------------------
 
     def _analyze_fn_ptr_fields(self) -> None:
-        """Assign deterministic closed-world tags to concretely targeted fn-pointer fields."""
+        """Assign one deterministic closed-world tag space to all function designators.
+
+        Tag zero is NULL.  Sharing the tag space between hook structs is required when a public
+        callback field is copied into an internal vtable.  This types storage only: an indirect
+        call with no proven concrete target still raises `CLiftError` in `_emit_call`.
+        """
+        names = set(self.funcs_by_name) | {"malloc", "calloc", "realloc", "free"}
+        self.fn_ptr_tags = {name: idx + 1 for idx, name in enumerate(sorted(names))}
         for st_name, st in self.structs_by_name.items():
             for f in st.fields:
-                if not f.type.is_fn_ptr:
+                if f.type.is_fn_ptr:
+                    self.fn_ptr_field_tags[(st_name, f.name)] = dict(self.fn_ptr_tags)
+
+    def _analyze_identity_void_funcs(self) -> None:
+        """Find `void *f(void *p) { return (void *)p; }` identity functions.
+
+        They are inlined at call sites so a byte span and a pool handle keep their distinct
+        representations.  The function itself is still emitted (no reachability/DCE filtering).
+        """
+        for fn_name, fn in self.funcs_by_name.items():
+            if not fn.ret_type.is_void_ptr or len(fn.params) != 1 or fn.body is None:
+                continue
+            if len(fn.body.stmts) != 1 or not isinstance(fn.body.stmts[0], CReturn):
+                continue
+            value = _unwrap_cast(fn.body.stmts[0].value)
+            if isinstance(value, CIdent) and value.name == fn.params[0].name:
+                self.identity_void_funcs.add(fn_name)
+
+    def _analyze_identity_struct_funcs(self) -> None:
+        """Find `T *f(T *p) { ... return p; /* or NULL */ }` functions.
+
+        ZC references cannot be returned.  These functions return an `i32` non-null status and
+        call sites that consume the pointer pass the original reference plus the computed null
+        flag, preserving both mutation and NULL semantics without copying the struct.
+        """
+        for fn_name, fn in self.funcs_by_name.items():
+            rt = fn.ret_type
+            if (
+                rt.kind != "struct" or rt.ptr_depth != 1 or not rt.name
+                or rt.name in self.pools or len(fn.params) != 1 or fn.body is None
+            ):
+                continue
+            p = fn.params[0]
+            if p.type.kind != "struct" or p.type.ptr_depth != 1 or p.type.name != rt.name:
+                continue
+            returns = [s for s in _walk_stmts(fn.body) if isinstance(s, CReturn)]
+            if not returns:
+                continue
+            identity = True
+            for ret in returns:
+                value = _unwrap_cast(ret.value)
+                if _is_null_expr(value):
                     continue
-                targets = sorted(
-                    name for name in self.andersen.targets_for_field(f.name)
-                    if name in self.funcs_by_name
-                )
-                if targets:
-                    self.fn_ptr_field_tags[(st_name, f.name)] = {
-                        name: idx + 1 for idx, name in enumerate(targets)
-                    }
+                if not (isinstance(value, CIdent) and value.name == p.name):
+                    identity = False
+                    break
+            if identity:
+                self.identity_struct_funcs[fn_name] = 0
 
     def _analyze_globals(self) -> None:
         # Check which globals are mutated anywhere
@@ -2011,9 +2240,39 @@ class CLifter:
         ty = p.type
         if ty.is_fn_ptr:
             return ParamRole(role="FN_PTR", zc_type="fn_ptr")
+        if (fn.name, p.name) in self.span_ref_params:
+            is_nullable = any(
+                isinstance(e, CBinOp) and e.op in ("==", "!=")
+                and (
+                    (isinstance(e.left, CIdent) and e.left.name == p.name and _is_null_expr(e.right))
+                    or (isinstance(e.right, CIdent) and e.right.name == p.name and _is_null_expr(e.left))
+                )
+                for e in _walk_exprs_in_stmt(fn.body)
+            )
+            return ParamRole(role="SPAN_REF", zc_type="&_ZcSpan", elem_zc_type="u8", is_nullable=is_nullable)
+        if (fn.name, p.name) in self.span_array_params:
+            is_nullable = any(
+                isinstance(e, CBinOp) and e.op in ("==", "!=")
+                and (
+                    (isinstance(e.left, CIdent) and e.left.name == p.name and _is_null_expr(e.right))
+                    or (isinstance(e.right, CIdent) and e.right.name == p.name and _is_null_expr(e.left))
+                )
+                for e in _walk_exprs_in_stmt(fn.body)
+            )
+            return ParamRole(
+                role="SPAN_ARRAY_RO", zc_type="const _ZcSpan[]", elem_zc_type="_ZcSpan", is_nullable=is_nullable
+            )
         if (fn.name, p.name) in self.span_params:
             elem = _byte_pointer_elem_zc(ty) if _is_byte_pointer_type(ty) else "u8"
-            return ParamRole(role="SPAN", zc_type="_ZcSpan", elem_zc_type=elem)
+            is_nullable = any(
+                isinstance(e, CBinOp) and e.op in ("==", "!=")
+                and (
+                    (isinstance(e.left, CIdent) and e.left.name == p.name and _is_null_expr(e.right))
+                    or (isinstance(e.right, CIdent) and e.right.name == p.name and _is_null_expr(e.left))
+                )
+                for e in _walk_exprs_in_stmt(fn.body)
+            )
+            return ParamRole(role="SPAN", zc_type="_ZcSpan", elem_zc_type=elem, is_nullable=is_nullable)
         if ty.is_void_ptr:
             is_ro = bool(ty.is_const or getattr(ty, "pointee_const", False))
             return ParamRole(
@@ -2030,6 +2289,8 @@ class CLifter:
 
         elem_ty = ty.pointee()
         elem_zc = self._ctype_to_zc_value(elem_ty)
+        if self.span_enabled and elem_zc in ("i8", "u8"):
+            elem_zc = "u8"
 
         # Inspect how `p.name` is used in `fn.body`
         is_indexed = False
@@ -2105,7 +2366,7 @@ class CLifter:
         # Classify as SLICE if indexed, offset, cursor-initialized, paired with len, or array param
         is_slice = is_indexed or is_offset or is_cursor_init or (paired_len is not None) or ty.is_array
         # Also if param is `uint8_t *` / `const uint8_t *` passed to pointer functions (common byte buffer)
-        if not is_slice and elem_zc == "u8":
+        if not is_slice and elem_zc in ("u8", "i8"):
             # Check if `*p` is ever directly dereferenced without index; if not, treat as slice
             direct_deref = any(
                 isinstance(e, CUnaryOp) and e.op == "*" and isinstance(e.operand, CIdent) and e.operand.name == p.name
@@ -2244,6 +2505,31 @@ class CLifter:
                     )
                     changed = True
 
+    def _propagate_nullable_params(self) -> None:
+        """Propagate nullable pointer roles through direct forwarding call sites."""
+        changed = True
+        while changed:
+            changed = False
+            for caller_name, caller in self.funcs_by_name.items():
+                caller_roles = self.fn_param_roles.get(caller_name, [])
+                caller_params = {p.name: i for i, p in enumerate(caller.params)}
+                for e in _walk_exprs_in_stmt(caller.body):
+                    if not (isinstance(e, CCall) and isinstance(e.callee, CIdent)):
+                        continue
+                    callee_roles = self.fn_param_roles.get(e.callee.name, [])
+                    for ai, arg in enumerate(e.args):
+                        if ai >= len(callee_roles) or not callee_roles[ai].is_nullable:
+                            continue
+                        u = _unwrap_cast(arg)
+                        if not isinstance(u, CIdent) or u.name not in caller_params:
+                            continue
+                        role = caller_roles[caller_params[u.name]]
+                        if role.role != "SPAN_REF":
+                            continue
+                        if not role.is_nullable:
+                            role.is_nullable = True
+                            changed = True
+
     def _looks_like_len_name(self, cand: str, ptr_name: str) -> bool:
         cl = cand.lower()
         if cl in ("n", "len", "length", "count", "cnt", "cap", "capacity", "size", "sz", "num", "bytes"):
@@ -2273,9 +2559,6 @@ class CLifter:
                                 self.needs_hex_upper = True
 
             if rec_calls:
-                # Skip pure free functions (rewritten to O(1) pool_reset, no recursion!)
-                if any(fn_name in p.free_fn_names for p in self.pools.values()):
-                    continue
                 if not self._has_decreasing_int_param(fn, rec_calls):
                     # Determine generous safe fuel bound from pool capacity or constants
                     fuel = 65536
@@ -2290,6 +2573,111 @@ class CLifter:
                                     fuel = rv + 16
                                     break
                     self.fn_needs_fuel[fn_name] = fuel
+                    self.fuel_groups[fn_name] = fn_name
+
+        self._analyze_mutual_recursion_fuel()
+
+    def _dispatch_signature_key(self, fn_name: str) -> Tuple:
+        fn = self.funcs_by_name[fn_name]
+        rt = fn.ret_type
+        roles = self.fn_param_roles.get(fn_name, [])
+        params = tuple(
+            (
+                p.type.kind, p.type.name, p.type.ptr_depth, p.type.array_dims,
+                roles[i].role if i < len(roles) else "VALUE",
+                roles[i].zc_type if i < len(roles) else "",
+                roles[i].elem_zc_type if i < len(roles) else "",
+                roles[i].is_nullable if i < len(roles) else False,
+            )
+            for i, p in enumerate(fn.params)
+        )
+        return (
+            rt.kind, rt.name, rt.ptr_depth, rt.array_dims,
+            fn_name in self.span_returns,
+            fn_name in self.identity_struct_funcs,
+            fn_name in self.fn_returns_slice_elem,
+            params,
+            tuple(self.fn_pools.get(fn_name, [])),
+            fn_name in self.fn_needs_arena,
+            tuple(self.fn_mut_globals.get(fn_name, [])),
+            tuple(sorted(self.fn_mut_global_written.get(fn_name, set()))),
+            tuple(self.fn_requires.get(fn_name, [])),
+        )
+
+    def _register_dispatch_group(self, members: List[str], group_key: str) -> None:
+        ordered = tuple(sorted(members))
+        keys = {self._dispatch_signature_key(name) for name in ordered}
+        if len(keys) != 1:
+            return
+        group = DispatchGroup(
+            key=group_key,
+            members=ordered,
+            dispatcher_name=f"_zc_mutual_{_safe_ident(ordered[0])}",
+            state_tags={name: idx + 1 for idx, name in enumerate(ordered)},
+        )
+        self.dispatch_groups[group_key] = group
+        for name in ordered:
+            self.dispatch_group_by_fn[name] = group
+
+    def _analyze_mutual_recursion_fuel(self) -> None:
+        """Add decreasing AARA fuel to every non-trivial recursive call-graph SCC."""
+        graph: Dict[str, Set[str]] = {name: set() for name in self.func_order}
+        for fn_name, fn in self.funcs_by_name.items():
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+                    if e.callee.name in graph:
+                        graph[fn_name].add(e.callee.name)
+
+        index = 0
+        indices: Dict[str, int] = {}
+        lowlink: Dict[str, int] = {}
+        stack: List[str] = []
+        on_stack: Set[str] = set()
+        components: List[List[str]] = []
+
+        def visit(name: str) -> None:
+            nonlocal index
+            indices[name] = index
+            lowlink[name] = index
+            index += 1
+            stack.append(name)
+            on_stack.add(name)
+            for target in sorted(graph[name]):
+                if target not in indices:
+                    visit(target)
+                    lowlink[name] = min(lowlink[name], lowlink[target])
+                elif target in on_stack:
+                    lowlink[name] = min(lowlink[name], indices[target])
+            if lowlink[name] == indices[name]:
+                component: List[str] = []
+                while True:
+                    member = stack.pop()
+                    on_stack.remove(member)
+                    component.append(member)
+                    if member == name:
+                        break
+                components.append(component)
+
+        for name in self.func_order:
+            if name not in indices:
+                visit(name)
+
+        for component in components:
+            if len(component) <= 1:
+                continue
+            members = sorted(component)
+            group_key = ",".join(members)
+            capacities = [
+                self.pools[ps].capacity
+                for member in members
+                for ps in self.fn_pools.get(member, [])
+                if ps in self.pools
+            ]
+            fuel = max(capacities) + 16 if capacities else 65536
+            for member in members:
+                self.fn_needs_fuel.setdefault(member, fuel)
+                self.fuel_groups[member] = group_key
+            self._register_dispatch_group(members, group_key)
 
     def _has_decreasing_int_param(self, fn: CFuncDecl, rec_calls: Sequence[CCall]) -> bool:
         for idx, p in enumerate(fn.params):
@@ -2321,6 +2709,10 @@ class CLifter:
     # ------------------------------------------------------------------
 
     def _ctype_to_zc_value(self, ty: CType) -> str:
+        if self.span_enabled and _is_byte_pointer_type(ty):
+            return "_ZcSpan"
+        if self.span_enabled and ty.kind in ("i8", "u8") and not ty.is_pointer and not ty.is_array:
+            return "u8"
         if ty.is_void_ptr:
             return "u64"
         if ty.kind == "enum":
@@ -2455,6 +2847,9 @@ class CLifter:
                         raise
                     self._raw_fallback_fns.append((fn_name, str(exc)))
                     raw_stubs.append(f"    // raw fallback: {exc}\n    fn {_safe_ident(fn_name)}() -> i64")
+
+        for group_key in sorted(self.dispatch_groups):
+            fn_blocks.append(self._emit_dispatch_group(self.dispatch_groups[group_key]))
 
         if raw_stubs:
             sections.append("extern \"C\" {\n" + "\n".join(raw_stubs) + "\n}")
@@ -2995,7 +3390,7 @@ class CLifter:
             )
         if "strtod" in h or "strtod_i8" in h:
             strtod_lines = [
-                        "fn _zc_strtod_bytes(s: const u8[]) -> f64 {",
+                        "fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {",
                         "    i := 0i64",
                         "    for _w in 0..s.len {",
                         "        if i >= s.len {",
@@ -3016,11 +3411,13 @@ class CLifter:
                         "        i = i + 1i64",
                         "    }",
                         "    val := 0.0",
+                        "    converted := false",
                         "    for _d in 0..s.len {",
                         "        if i >= s.len || s[i] < 48u8 || s[i] > 57u8 {",
                         "            stop",
                         "        }",
                         "        val = val * 10.0 + f64(s[i] - 48u8)",
+                        "        converted = true",
                         "        i = i + 1i64",
                         "    }",
                         "    if i < s.len && s[i] == 46u8 {",
@@ -3031,6 +3428,7 @@ class CLifter:
                         "                stop",
                         "            }",
                         "            val = val + f64(s[i] - 48u8) * frac",
+                        "            converted = true",
                         "            frac = frac * 0.1",
                         "            i = i + 1i64",
                         "        }",
@@ -3069,11 +3467,19 @@ class CLifter:
                         "        }",
                         "        val = eneg ? (val / p10) : (val * p10)",
                         "    }",
+                        "    end = converted ? i : 0i64",
                         "    neg ? (-val) : val",
                         "}",
             ]
+            strtod_lines.extend([
+                "",
+                "fn _zc_strtod_bytes(s: const u8[]) -> f64 {",
+                "    end := 0i64",
+                "    _zc_strtod_bytes_end(s, &end)",
+                "}",
+            ])
             if "strtod" in h:
-                blocks.append("\n".join(strtod_lines))
+                blocks.append(_STRTOD_HELPER)
             if "strtod_i8" in h:
                 blocks.append("\n".join(_signed_byte_variant(strtod_lines)))
         if "scan_f64" in h or "scan_f64_i8" in h:
@@ -3181,10 +3587,18 @@ class CLifter:
         lines.append("")
         lines.append(f"struct {pool.pool_struct_name} {{")
         lines.append(f"    nodes: {pool.zc_struct_name}[{pool.capacity}]")
+        lines.append(f"    free_next: u32[{pool.capacity}]")
         lines.append("    next_id: u32")
+        lines.append("    free_head: u32")
         lines.append("}")
         lines.append("")
         lines.append(f"fn {pool.alloc_fn_name}(pool: &{pool.pool_struct_name}) -> u32 {{")
+        lines.append("    if pool.free_head != 0u32 {")
+        lines.append("        id := pool.free_head")
+        lines.append(f"        pool.free_head = pool.free_next[{pool.idx_expr('id')}]")
+        lines.append(f"        pool.free_next[{pool.idx_expr('id')}] = 0u32")
+        lines.append("        return id")
+        lines.append("    }")
         lines.append(f"    if pool.next_id >= {pool.cap_const_name} {{")
         lines.append("        return 0u32")
         lines.append("    }")
@@ -3193,8 +3607,18 @@ class CLifter:
         lines.append("    id")
         lines.append("}")
         lines.append("")
+        lines.append(f"fn {pool.free_fn_name}(pool: &{pool.pool_struct_name}, id: u32) {{")
+        lines.append("    if id == 0u32 {")
+        lines.append("        return")
+        lines.append("    }")
+        lines.append(f"    pool.nodes[{pool.idx_expr('id')}] = zeroed[{pool.zc_struct_name}]()")
+        lines.append(f"    pool.free_next[{pool.idx_expr('id')}] = pool.free_head")
+        lines.append("    pool.free_head = id")
+        lines.append("}")
+        lines.append("")
         lines.append(f"fn {pool.reset_fn_name}(pool: &{pool.pool_struct_name}) {{")
         lines.append("    pool.next_id = 1u32")
+        lines.append("    pool.free_head = 0u32")
         lines.append("}")
         return "\n".join(lines)
 
@@ -3221,23 +3645,70 @@ class CLifter:
     # Function Emission (Regular & Defunctionalized Higher-Order)
     # ------------------------------------------------------------------
 
-    def _emit_function(self, fn: CFuncDecl) -> str:
-        # Pure free function rewritten to O(1) pool reset!
-        for pool in self.pools.values():
-            if fn.name in pool.free_fn_names:
-                return "\n".join(
-                    [
-                        f"fn {_safe_ident(fn.name)}({pool.pool_param_name}: &{pool.pool_struct_name}, _root: u32) {{",
-                        f"    {pool.reset_fn_name}(&{pool.pool_param_name})",
-                        "}",
-                    ]
-                )
+    @staticmethod
+    def _split_emitted_function(source: str) -> Tuple[List[str], List[str]]:
+        lines = source.splitlines()
+        for idx, line in enumerate(lines):
+            if line.strip() == "{" or line.endswith(" {"):
+                return lines[: idx + 1], lines[idx + 1 : -1]
+        raise CLiftError("internal error: emitted function has no body delimiter")
 
+    def _emit_dispatch_group(self, group: DispatchGroup) -> str:
+        header: Optional[List[str]] = None
+        ret_zc_type = "i64"
+        branches: List[Tuple[int, List[str]]] = []
+        for member in group.members:
+            fn = self.funcs_by_name[member]
+            emitter = _FnEmitter(self, fn, ho_spec=None)
+            emitter.redirect_group = group
+            source = emitter.emit()
+            member_header, body = self._split_emitted_function(source)
+            if header is None:
+                header = list(member_header)
+                ret_zc_type = emitter.ret_zc_type
+            branches.append((group.state_tags[member], body))
+        if header is None:
+            raise CLiftError("empty mutual-recursion dispatcher", filename=self.unit.filename)
+
+        for idx, line in enumerate(header):
+            if line.startswith("fn "):
+                open_paren = line.index("(")
+                prefix = line[: open_paren + 1]
+                suffix = line[open_paren + 1 :]
+                prefix = prefix.replace(f"fn {_safe_ident(group.members[0])}", f"fn {group.dispatcher_name}", 1)
+                insertion = "state: u32" if suffix.startswith(")") else "state: u32, "
+                header[idx] = prefix + insertion + suffix
+                break
+        out = list(header)
+        for tag, body in branches:
+            out.append(f"    if state == {tag}u32 {{")
+            for line in body:
+                out.append(f"    {line}")
+            out.append("    }")
+        if ret_zc_type == "void":
+            out.append("    return")
+        else:
+            out.append(f"    return {self._zero_value_for_zc_type(ret_zc_type)}")
+        out.append("}")
+        return "\n".join(out)
+
+    def _emit_function(self, fn: CFuncDecl) -> str:
+        if fn.name in self.identity_void_funcs:
+            pname = _safe_ident(fn.params[0].name)
+            return "\n".join(
+                [
+                    f"fn {_safe_ident(fn.name)}({pname}: _ZcSpan) -> _ZcSpan {{",
+                    f"    return {pname}",
+                    "}",
+                ]
+            )
         emitter = _FnEmitter(self, fn, ho_spec=None)
+        emitter.redirect_group = self.dispatch_group_by_fn.get(fn.name)
         return emitter.emit()
 
     def _emit_ho_specialization(self, fn: CFuncDecl, spec: HigherOrderSpec) -> str:
         emitter = _FnEmitter(self, fn, ho_spec=spec)
+        emitter.redirect_group = self.dispatch_group_by_fn.get(fn.name)
         return emitter.emit()
 
 
@@ -3260,6 +3731,414 @@ _DBL_MIN_NORMAL = "2.2250738585072014e-308"
 
 # Pure-ZC, zero-heap, AARA-bounded IEEE-754 `%g` formatter (fixed base-1e9 bignum, ties-to-even).
 # Bit-for-bit identical to glibc `%.Pg` for precisions 1..21 (validated over 3400 GCC reference cases).
+_STRTOD_HELPER = r'''struct _ZcBig {
+    v: u32[256]
+}
+
+fn _zc_big_trap(code: u64) {
+    idx := i64(code)
+    buf: u8[1] := [0u8]
+    buf[idx] = 0u8
+}
+
+fn _zc_big_copy(a: &_ZcBig) -> _ZcBig {
+    out := zeroed[_ZcBig]()
+    for i in 0..256 {
+        out.v[i] = a.v[i]
+    }
+    out
+}
+
+fn _zc_big_from_u64(x: u64) -> _ZcBig {
+    out := zeroed[_ZcBig]()
+    out.v[0] = u32(x % 1000000000u64)
+    out.v[1] = u32((x / 1000000000u64) % 1000000000u64)
+    out.v[2] = u32(x / 1000000000000000000u64)
+    out
+}
+
+fn _zc_big_add_small(a: &_ZcBig, m: u64) -> _ZcBig {
+    out := _zc_big_copy(a)
+    carry := m
+    i := 0i64
+    for _ in 0..256 {
+        if carry == 0u64 {
+            stop
+        }
+        prod := u64(out.v[i]) + carry
+        out.v[i] = u32(prod % 1000000000u64)
+        carry = prod / 1000000000u64
+        i = i + 1i64
+    }
+    if carry != 0u64 {
+        _zc_big_trap(carry)
+    }
+    out
+}
+
+fn _zc_big_mul_small(a: &_ZcBig, m: u64) -> _ZcBig {
+    out := zeroed[_ZcBig]()
+    carry := 0u64
+    for i in 0..256 {
+        prod := u64(a.v[i]) * m + carry
+        out.v[i] = u32(prod % 1000000000u64)
+        carry = prod / 1000000000u64
+    }
+    if carry != 0u64 {
+        _zc_big_trap(carry)
+    }
+    out
+}
+
+fn _zc_big_mul_pow2(a: &_ZcBig, n: i64) -> _ZcBig {
+    out := _zc_big_copy(a)
+    rem := n
+    for _ in 0..4096 {
+        if rem <= 0i64 {
+            stop
+        }
+        out = _zc_big_mul_small(&out, 2u64)
+        rem = rem - 1i64
+    }
+    if rem != 0i64 {
+        _zc_big_trap(u64(rem))
+    }
+    out
+}
+
+fn _zc_big_mul_pow5(a: &_ZcBig, n: i64) -> _ZcBig {
+    out := _zc_big_copy(a)
+    rem := n
+    for _ in 0..4096 {
+        if rem <= 0i64 {
+            stop
+        }
+        out = _zc_big_mul_small(&out, 5u64)
+        rem = rem - 1i64
+    }
+    if rem != 0i64 {
+        _zc_big_trap(u64(rem))
+    }
+    out
+}
+
+fn _zc_big_compare(a: &_ZcBig, b: &_ZcBig) -> i32 {
+    for _k in 0..256 {
+        i := 255i64 - _k
+        if a.v[i] < b.v[i] {
+            return -1i32
+        }
+        if a.v[i] > b.v[i] {
+            return 1i32
+        }
+    }
+    0i32
+}
+
+fn _zc_big_sub(a: &_ZcBig, b: &_ZcBig) -> _ZcBig {
+    out := zeroed[_ZcBig]()
+    borrow := 0i64
+    for i in 0..256 {
+        v := i64(a.v[i]) - i64(b.v[i]) - borrow
+        if v < 0i64 {
+            v = v + 1000000000i64
+            borrow = 1i64
+        } else {
+            borrow = 0i64
+        }
+        out.v[i] = u32(v)
+    }
+    if borrow != 0i64 {
+        _zc_big_trap(1u64)
+    }
+    out
+}
+
+fn _zc_big_div2_exact(a: &_ZcBig) -> _ZcBig {
+    out := zeroed[_ZcBig]()
+    rem := 0u64
+    for _k in 0..256 {
+        i := 255i64 - _k
+        cur := rem * 1000000000u64 + u64(a.v[i])
+        out.v[i] = u32(cur / 2u64)
+        rem = cur % 2u64
+    }
+    if rem != 0u64 {
+        _zc_big_trap(1u64)
+    }
+    out
+}
+
+fn _zc_big_compare_scaled(n: &_ZcBig, r: &_ZcBig, a: i64, e: i64) -> i32 {
+    sh := e - a
+    if sh >= 0i64 {
+        b := _zc_big_mul_pow2(r, sh)
+        return _zc_big_compare(n, &b)
+    }
+    aa := _zc_big_mul_pow2(n, -sh)
+    _zc_big_compare(&aa, r)
+}
+
+fn _zc_big_ratio_round(n: &_ZcBig, r: &_ZcBig, a: i64, scale: i64) -> u64 {
+    sh := a + scale
+    aa := _zc_big_copy(n)
+    bb := _zc_big_copy(r)
+    if sh >= 0i64 {
+        aa = _zc_big_mul_pow2(n, sh)
+    } else {
+        bb = _zc_big_mul_pow2(r, -sh)
+    }
+    limit := _zc_big_mul_pow2(&bb, 54i64)
+    if _zc_big_compare(&aa, &limit) >= 0i32 {
+        _zc_big_trap(1u64)
+    }
+    rem := _zc_big_copy(&aa)
+    bshift := _zc_big_mul_pow2(&bb, 53i64)
+    q := 0u64
+    for _bit in 0..54 {
+        bit := 53i64 - _bit
+        if _zc_big_compare(&rem, &bshift) >= 0i32 {
+            rem = _zc_big_sub(&rem, &bshift)
+            q = q | (1u64 << u64(bit))
+        }
+        if bit > 0i64 {
+            bshift = _zc_big_div2_exact(&bshift)
+        }
+    }
+    twice := _zc_big_mul_small(&rem, 2u64)
+    cmp := _zc_big_compare(&twice, &bb)
+    if cmp > 0i32 || (cmp == 0i32 && (q & 1u64) != 0u64) {
+        q = q + 1u64
+    }
+    q
+}
+
+fn _zc_f64_normal(m: u64, e: i64, neg: bool) -> f64 {
+    v := f64(m) / 4503599627370496.0
+    rem := e
+    if rem >= 0i64 {
+        for _ in 0..1023 {
+            if rem <= 0i64 {
+                stop
+            }
+            v = v * 2.0
+            rem = rem - 1i64
+        }
+    } else {
+        for _ in 0..1022 {
+            if rem >= 0i64 {
+                stop
+            }
+            v = v * 0.5
+            rem = rem + 1i64
+        }
+    }
+    if rem != 0i64 {
+        _zc_big_trap(1u64)
+    }
+    if neg {
+        return -v
+    }
+    v
+}
+
+fn _zc_f64_subnormal(m: u64, neg: bool) -> f64 {
+    v := f64(m)
+    for _ in 0..1074 {
+        v = v * 0.5
+    }
+    if neg {
+        return -v
+    }
+    v
+}
+
+fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
+    i := 0i64
+    for _w in 0..s.len {
+        if i >= s.len {
+            stop
+        }
+        ch := s[i]
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            i = i + 1i64
+        } else {
+            stop
+        }
+    }
+    neg := false
+    if i < s.len && s[i] == 45u8 {
+        neg = true
+        i = i + 1i64
+    } else if i < s.len && s[i] == 43u8 {
+        i = i + 1i64
+    }
+    digits_before := 0i64
+    digit_index := 0i64
+    first_index := 0i64
+    sig_count := 0i64
+    seen := false
+    in_frac := false
+    d := zeroed[_ZcBig]()
+    for _d in 0..s.len {
+        if i >= s.len {
+            stop
+        }
+        ch := s[i]
+        if ch == 46u8 && !in_frac {
+            in_frac = true
+            i = i + 1i64
+        } else if ch >= 48u8 && ch <= 57u8 {
+            if !in_frac {
+                digits_before = digits_before + 1i64
+            }
+            current := digit_index
+            digit_index = digit_index + 1i64
+            if !seen && ch != 48u8 {
+                seen = true
+                first_index = current
+            }
+            if seen {
+                sig_count = sig_count + 1i64
+                if sig_count > 768i64 {
+                    _zc_big_trap(u64(sig_count))
+                }
+                d = _zc_big_mul_small(&d, 10u64)
+                d = _zc_big_add_small(&d, u64(ch - 48u8))
+            }
+            i = i + 1i64
+        } else {
+            stop
+        }
+    }
+    if digit_index == 0i64 {
+        end = 0i64
+        return 0.0
+    }
+    exp_mark := i
+    explicit := 0i64
+    if i < s.len && (s[i] == 101u8 || s[i] == 69u8) {
+        j := i + 1i64
+        eneg := false
+        if j < s.len && s[j] == 45u8 {
+            eneg = true
+            j = j + 1i64
+        } else if j < s.len && s[j] == 43u8 {
+            j = j + 1i64
+        }
+        exp_digits := 0i64
+        ev := 0i64
+        for _e in 0..s.len {
+            if j >= s.len || s[j] < 48u8 || s[j] > 57u8 {
+                stop
+            }
+            if ev < 100000i64 {
+                ev = ev * 10i64 + i64(s[j] - 48u8)
+            }
+            exp_digits = exp_digits + 1i64
+            j = j + 1i64
+        }
+        if exp_digits > 0i64 {
+            explicit = ev
+            if eneg {
+                explicit = -ev
+            }
+            i = j
+        } else {
+            i = exp_mark
+        }
+    }
+    end = i
+    if !seen {
+        if neg {
+            return -0.0
+        }
+        return 0.0
+    }
+    sci := explicit + digits_before - first_index - 1i64
+    if sci > 308i64 {
+        if neg {
+            return -(1.0 / 0.0)
+        }
+        return 1.0 / 0.0
+    }
+    if sci < -324i64 {
+        if neg {
+            return -0.0
+        }
+        return 0.0
+    }
+    exp10 := sci + 1i64 - sig_count
+    n := _zc_big_copy(&d)
+    r := _zc_big_from_u64(1u64)
+    if exp10 > 0i64 {
+        n = _zc_big_mul_pow5(&n, exp10)
+    } else if exp10 < 0i64 {
+        r = _zc_big_mul_pow5(&r, -exp10)
+    }
+    product := f64(sci) * 3.321928094887362
+    e_est := i64(product)
+    if f64(e_est) > product {
+        e_est = e_est - 1i64
+    }
+    for _down in 0..8 {
+        if _zc_big_compare_scaled(&n, &r, exp10, e_est) >= 0i32 {
+            stop
+        }
+        e_est = e_est - 1i64
+    }
+    for _up in 0..8 {
+        if _zc_big_compare_scaled(&n, &r, exp10, e_est + 1i64) < 0i32 {
+            stop
+        }
+        e_est = e_est + 1i64
+    }
+    if _zc_big_compare_scaled(&n, &r, exp10, e_est) < 0i32 || _zc_big_compare_scaled(&n, &r, exp10, e_est + 1i64) >= 0i32 {
+        _zc_big_trap(1u64)
+    }
+    if e_est >= -1022i64 {
+        q := _zc_big_ratio_round(&n, &r, exp10, 52i64 - e_est)
+        e := e_est
+        if q < 4503599627370496u64 {
+            _zc_big_trap(1u64)
+        }
+        if q >= 9007199254740992u64 {
+            if q > 9007199254740992u64 {
+                _zc_big_trap(1u64)
+            }
+            q = 4503599627370496u64
+            e = e + 1i64
+        }
+        if e > 1023i64 {
+            if neg {
+                return -(1.0 / 0.0)
+            }
+            return 1.0 / 0.0
+        }
+        return _zc_f64_normal(q, e, neg)
+    }
+    q := _zc_big_ratio_round(&n, &r, exp10, 1074i64)
+    if q >= 4503599627370496u64 {
+        if q > 4503599627370496u64 {
+            _zc_big_trap(1u64)
+        }
+        return _zc_f64_normal(q, -1022i64, neg)
+    }
+    if q == 0u64 {
+        if neg {
+            return -0.0
+        }
+        return 0.0
+    }
+    _zc_f64_subnormal(q, neg)
+}
+
+fn _zc_strtod_bytes(s: const u8[]) -> f64 {
+    end := 0i64
+    _zc_strtod_bytes_end(s, &end)
+}
+'''
+
 _FMT_G_HELPER = r'''fn _zc_fmt_push_f64_g(buf: &FmtBuf, val: f64, prec_raw: u32) -> bool {
     prec := (prec_raw == 0u32) ? 1i64 : i64(prec_raw)
     neg := (val < 0.0) || (val == 0.0 && (1.0 / val) < 0.0)
@@ -3612,6 +4491,8 @@ class _FnEmitter:
         # Pending hoisted statements emitted before/after the current statement
         self.pre_stmts: List[str] = []
         self.post_stmts: List[str] = []
+        self.identity_ref_overrides: Dict[int, Tuple[str, str]] = {}
+        self.redirect_group: Optional[DispatchGroup] = None
         # Current loop stack for `continue`/`break`
         self.in_switch_block: bool = False
         # Track emitted local variable names to avoid redeclaration shadowing bugs
@@ -3621,6 +4502,8 @@ class _FnEmitter:
         rt = self.fn.ret_type
         if rt.is_void:
             return "void"
+        if self.fn.name in self.L.identity_struct_funcs:
+            return "i32"
         if self.fn.name in self.L.span_returns:
             return "_ZcSpan"
         if self.fn.name in self.L.fn_returns_slice_elem:
@@ -3635,7 +4518,7 @@ class _FnEmitter:
         val_names = {
             p.name
             for i, p in enumerate(self.fn.params)
-            if (i >= len(roles) or roles[i].role in ("VALUE", "POOL_NODE"))
+            if (i >= len(roles) or roles[i].role in ("VALUE", "POOL_NODE", "SPAN"))
         }
         mutated: Set[str] = set()
         if not val_names or self.fn.body is None:
@@ -3761,7 +4644,7 @@ class _FnEmitter:
                 continue
 
             pr = roles[idx] if idx < len(roles) else ParamRole("VALUE", L._ctype_to_zc_value(p.type))
-            if pr.role in ("VALUE", "POOL_NODE") and p.name in mutated_value_params:
+            if pr.role in ("VALUE", "POOL_NODE", "SPAN") and p.name in mutated_value_params:
                 in_name = f"_{zpname}_in"
                 params_out.append(f"{in_name}: {pr.zc_type}")
                 mut_param_inits.append(f"{zpname}: {pr.zc_type} := {in_name}")
@@ -3810,6 +4693,33 @@ class _FnEmitter:
                     flag_name = f"_{zpname}_is_null"
                     params_out.append(f"{flag_name}: bool")
                     self.null_flag_vars[p.name] = flag_name
+            elif pr.role == "SPAN_REF":
+                self.vars[p.name] = LocalVarInfo(
+                    zc_name=zpname,
+                    zc_type="_ZcSpan",
+                    c_type=p.type.pointee(),
+                    is_ref=True,
+                    is_span=True,
+                    span_elem_zc_type="u8",
+                    elem_zc_type="u8",
+                )
+                if pr.is_nullable:
+                    flag_name = f"_{zpname}_is_null"
+                    params_out.append(f"{flag_name}: bool")
+                    self.null_flag_vars[p.name] = flag_name
+            elif pr.role == "SPAN_ARRAY_RO":
+                self.vars[p.name] = LocalVarInfo(
+                    zc_name=zpname,
+                    zc_type=pr.zc_type,
+                    c_type=p.type,
+                    is_slice=True,
+                    is_const_slice=True,
+                    elem_zc_type="_ZcSpan",
+                )
+                if pr.is_nullable:
+                    flag_name = f"_{zpname}_is_null"
+                    params_out.append(f"{flag_name}: bool")
+                    self.null_flag_vars[p.name] = flag_name
             elif pr.role == "SPAN":
                 self.vars[p.name] = LocalVarInfo(
                     zc_name=zpname,
@@ -3819,6 +4729,10 @@ class _FnEmitter:
                     span_elem_zc_type=pr.elem_zc_type or "u8",
                     elem_zc_type=pr.elem_zc_type or "u8",
                 )
+                if pr.is_nullable:
+                    flag_name = f"_{zpname}_is_null"
+                    params_out.append(f"{flag_name}: bool")
+                    self.null_flag_vars[p.name] = flag_name
             elif pr.role == "VOID_CTX":
                 self.vars[p.name] = LocalVarInfo(
                     zc_name=zpname,
@@ -3981,6 +4895,13 @@ class _FnEmitter:
                 if can_hoist_ptr:
                     hoisted_lines.extend(self._emit_var_decl(s))
                     hoisted_vars.add(s.name)
+                    continue
+                if (self.fn.name, s.name) in self.L.span_locals:
+                    # Keep the span live for cleanup, but evaluate its non-null initializer at
+                    # the original program point (the declaration becomes an assignment).
+                    hoisted_lines.extend(self._emit_var_decl(replace(s, init=None)))
+                    hoisted_vars.add(s.name)
+                    pre_stmts_filtered.append(s)
                     continue
             pre_stmts_filtered.append(s)
 
@@ -4546,6 +5467,33 @@ class _FnEmitter:
             if cur_res is not None:
                 return cur_res
 
+        # 6b. C's `T value[1]` pointer idiom: when the array is used through `->` or `&value`,
+        # represent its single element directly instead of leaking an array/struct decay mismatch.
+        if ty.is_array and ty.array_len == 1 and ty.pointee().kind == "struct" and ty.pointee().name:
+            used_as_pointer = any(
+                (
+                    isinstance(e, CMember) and e.is_arrow
+                    and isinstance(e.base, CIdent) and e.base.name == name
+                )
+                or (
+                    isinstance(e, CUnaryOp) and e.op == "&"
+                    and isinstance(e.operand, CIdent) and e.operand.name == name
+                )
+                for e in _walk_exprs_in_stmt(self.fn.body)
+            )
+            if used_as_pointer:
+                st_name = ty.pointee().name
+                et = _safe_ident(st_name)
+                self.vars[name] = LocalVarInfo(
+                    zc_name=zname, zc_type=et, c_type=ty.pointee(), elem_zc_type=et,
+                )
+                self.declared_in_scope.add(zname)
+                if decl.init is not None:
+                    init_s, _ = self._emit_expr_coerced(decl.init, et)
+                else:
+                    init_s = L._zero_value_for_zc_type(et)
+                return [f"{zname}: {et} := {init_s}"]
+
         # 7. Fixed-size local array (`uint32_t state[16];`, `Expr ast[11];`)
         if ty.is_array and ty.array_len is not None:
             et = L._ctype_to_zc_value(ty.pointee())
@@ -4852,6 +5800,27 @@ class _FnEmitter:
         if isinstance(expr, CCast):
             return self._resolve_cursor_expr(expr.expr)
         return None
+
+    def _emit_struct_init(self, st: CStructDecl, init: CExpr) -> str:
+        """Emit a C brace initializer as a typed ZC struct literal in declaration order."""
+        items = list(init.items) if isinstance(init, CInitList) else []
+        values: List[str] = []
+        for idx, f in enumerate(st.fields):
+            item = items[idx] if idx < len(items) else None
+            zty = self.L._struct_field_type_to_zc(st.name, f)
+            if item is None:
+                values.append(self.L._zero_value_for_zc_type(zty))
+            elif f.type.is_array and f.type.array_len is not None:
+                values.append(self._emit_array_init(f.type, item))
+            elif f.type.kind == "struct" and f.type.name in self.L.structs_by_name and isinstance(item, CInitList):
+                values.append(self._emit_struct_init(self.L.structs_by_name[f.type.name], item))
+            else:
+                value, _ = self._emit_expr_coerced(item, zty)
+                values.append(value)
+        fields_s = ", ".join(
+            f"{_safe_ident(f.name)}: {value}" for f, value in zip(st.fields, values)
+        )
+        return f"{_safe_ident(st.name)}{{ {fields_s} }}"
 
     def _emit_array_init(self, ty: CType, init: CExpr) -> str:
         et = self.L._ctype_to_zc_value(ty.pointee())
@@ -5384,22 +6353,58 @@ class _FnEmitter:
         self.declared_in_scope = saved_decl
         return out
 
+    def _emit_span_copyback_lines(self) -> List[str]:
+        lines: List[str] = []
+        for (fn_name, param_name), targets in self.L.span_copybacks.items():
+            if fn_name != self.fn.name:
+                continue
+            v = self.vars.get(param_name)
+            if v is None or not (v.is_slice or v.is_fixed_array) or v.is_const_slice:
+                continue
+            for target in targets:
+                saved_pre = self.pre_stmts
+                self.pre_stmts = []
+                span_zc, span_ty = self._emit_lvalue(target)
+                target_pre = self.pre_stmts
+                self.pre_stmts = saved_pre
+                if span_ty != "_ZcSpan":
+                    raise CLiftError(
+                        f"span copy-back source `{param_name}` is not a `_ZcSpan` (found `{span_ty}`)",
+                        filename=self.L.unit.filename,
+                    )
+                lines.extend(target_pre)
+                copy_i = self.L._fresh("_span_return_copy")
+                length = str(v.array_len) if (v.is_fixed_array and v.array_len is not None) else f"{v.zc_name}.len"
+                lines.append(f"for {copy_i} in 0..{length} {{")
+                lines.append(f"    if i64({copy_i}) < ({span_zc}).len {{")
+                lines.append(
+                    f"        {v.zc_name}[{copy_i}] = _zc_arena.data[usize(({span_zc}).off + i64({copy_i}))]"
+                )
+                lines.append("    }")
+                lines.append("}")
+        return lines
+
     def _emit_return(self, stmt: CReturn) -> List[str]:
         if stmt.value is None or self.ret_zc_type == "void":
-            return ["return"]
+            return self._emit_span_copyback_lines() + ["return"]
+        if self.fn.name in self.L.identity_struct_funcs:
+            value = _unwrap_cast(stmt.value)
+            return ["return 0i32" if _is_null_expr(value) else "return 1i32"]
         self.pre_stmts = []
         self.post_stmts = []
         if self.fn.name in self.L.fn_returns_slice_elem:
             val_zc = self._emit_nullable_cursor_rhs(stmt.value)
         else:
             val_zc, _ = self._emit_expr_coerced(stmt.value, self.ret_zc_type)
+        copyback = self._emit_span_copyback_lines()
         res = list(self.pre_stmts)
         self.pre_stmts = []
-        if self.post_stmts:
+        if self.post_stmts or copyback:
             rtmp = self.L._fresh("_ret")
             res.append(f"{rtmp}: {self.ret_zc_type} := {val_zc}")
             res.extend(self.post_stmts)
             self.post_stmts = []
+            res.extend(copyback)
             res.append(f"return {rtmp}")
         else:
             res.append(f"return {val_zc}")
@@ -5444,20 +6449,30 @@ class _FnEmitter:
                 self.pre_stmts = []
                 return res
 
-        # 3. `free(ptr)` -> eliminated (stack buffer or poolized)
+        # 3. `free(ptr)` on a representation with an exact typed release operation.
         if isinstance(expr, CCall) and isinstance(expr.callee, CIdent) and expr.callee.name == "free":
-            self.L.malloc_eliminated += 1
             if expr.args and isinstance(expr.args[0], CIdent) and expr.args[0].name in self.vars:
                 v = self.vars[expr.args[0].name]
-                if v.is_span:
+                if v.is_span and not v.is_ref:
                     self.L.needs_arena = True
+                    self.L.malloc_eliminated += 1
                     return [f"_zc_span_free({self.arena_ref}, {v.zc_name})"]
                 if v.is_pool_node and v.pool_struct in self.L.pools:
                     pool = self.L.pools[v.pool_struct]
-                    return [f"{pool.reset_fn_name}(&{pool.pool_param_name})"]
-            return []
+                    self.L.malloc_eliminated += 1
+                    return [f"{pool.free_fn_name}(&{pool.pool_param_name}, {v.zc_name})"]
+                if v.is_stack_malloc_buf:
+                    self.L.malloc_eliminated += 1
+                    return []
 
-        # 4. Pass 2: `memcpy(&u32_var, ptr + off, 4)` or `memcpy(ptr + off, &u32_var, 4)`
+        # 4. Typed whole-struct memset/memcpy (including pool-node handles).
+        typed_mem = self._try_emit_struct_mem_statement(expr)
+        if typed_mem is not None:
+            res = list(self.pre_stmts) + typed_mem
+            self.pre_stmts = []
+            return res
+
+        # 5. Pass 2: `memcpy(&u32_var, ptr + off, 4)` or `memcpy(ptr + off, &u32_var, 4)`
         if isinstance(expr, CCall) and isinstance(expr.callee, CIdent) and expr.callee.name == "memcpy" and len(expr.args) == 3:
             wire_res = self._try_emit_memcpy_wire(expr.args[0], expr.args[1], expr.args[2])
             if wire_res is not None:
@@ -5501,6 +6516,40 @@ class _FnEmitter:
         res.extend(self.post_stmts)
         self.post_stmts = []
         return res
+
+    def _emit_fmt_cstr_lines(self, fb: str, arg_expr: CExpr) -> List[str]:
+        """Emit C `%s` semantics: evaluate once, stop at the first NUL, honor NULL."""
+        self.L.used_zc_helpers.add("strlen")
+        value, value_ty = self._emit_expr(arg_expr)
+        lines: List[str] = []
+        null_cond: Optional[str] = None
+        if value_ty == "_ZcSpan":
+            span_tmp = self.L._fresh("_fmt_span")
+            lines.append(f"{span_tmp}: _ZcSpan := {value}")
+            if isinstance(arg_expr, CIdent) and arg_expr.name in self.null_flag_vars:
+                null_cond = self.null_flag_vars[arg_expr.name]
+            else:
+                null_cond = f"(({span_tmp}).off == 0i64)"
+            value = self._materialize_span_expr(span_tmp, "u8[]")
+        elif isinstance(arg_expr, CIdent) and arg_expr.name in self.null_flag_vars:
+            null_cond = self.null_flag_vars[arg_expr.name]
+        slice_tmp = self.L._fresh("_fmt_cstr")
+        lines.append(f"{slice_tmp} := {value}")
+        len_tmp = self.L._fresh("_fmt_cstr_len")
+        push_lines = [
+            f"{len_tmp} := _zc_strlen_bytes({slice_tmp})",
+            f"_ := fmt_push_bytes(&{fb}, {slice_tmp}[0..{len_tmp}])",
+        ]
+        if null_cond is not None:
+            lines.append(f"if {null_cond} {{")
+            lines.append(f"    _ := fmt_push_bytes(&{fb}, b\"(null)\")")
+            lines.append("} else {")
+            for line in push_lines:
+                lines.append(f"    {line}")
+            lines.append("}")
+        else:
+            lines.extend(push_lines)
+        return lines
 
     # ------------------------------------------------------------------
     # Pure Zero-Malloc `printf` Lowering (`std/io` + `std/fmt`)
@@ -5553,8 +6602,7 @@ class _FnEmitter:
                 if isinstance(arg_expr, CStrLit):
                     lines.append(f"_ := fmt_push_bytes(&{fb}, {_escape_zc_bytes(arg_expr.value)})")
                 else:
-                    v, _ = self._emit_expr(arg_expr)
-                    lines.append(f"_ := fmt_push_bytes(&{fb}, {v})")
+                    lines.extend(self._emit_fmt_cstr_lines(fb, arg_expr))
             else:
                 return None
 
@@ -5578,6 +6626,21 @@ class _FnEmitter:
         dim = ctype.array_dims[0]
         return dim if isinstance(dim, int) and dim > 0 else None
 
+    def _span_destination_elem(self, expr: CExpr) -> str:
+        node = expr
+        while isinstance(node, CCast):
+            node = node.expr
+        if isinstance(node, CIdent) and node.name in self.vars:
+            v = self.vars[node.name]
+            if v.is_span:
+                return v.span_elem_zc_type
+            if v.elem_zc_type in ("u8", "i8"):
+                return v.elem_zc_type
+        ct = self._ctype_of_expr(node)
+        if ct is not None and _is_byte_pointer_type(ct):
+            return _byte_pointer_elem_zc(ct)
+        return "u8"
+
     def _try_emit_sprintf(self, fname: str, args: Tuple[CExpr, ...]) -> Optional[Tuple[List[str], str]]:
         """Specialize literal-format `sprintf`/`snprintf` at compile time onto `std/fmt` `FmtBuf`.
 
@@ -5595,19 +6658,23 @@ class _FnEmitter:
 
         dst_zc, dst_ty = self._emit_expr(dst_expr)
         cap_n = self._static_dst_capacity(dst_expr)
+        span_dst = dst_zc if dst_ty == "_ZcSpan" else None
         cursor_dst = None
-        if cap_n is None and "[]" not in dst_ty:
+        if cap_n is None and span_dst is None and "[]" not in dst_ty:
             candidate = self._resolve_cursor_expr(dst_expr)
             if candidate is not None and candidate[3] in ("u8", "i8"):
                 cursor_dst = candidate
         # `sprintf` needs a provable destination bound: a fixed `u8[N]` array (capacity `N`), a
-        # ZC byte slice (capacity `dst.len`), or a byte cursor into one of those (capacity
-        # `region.len - pos`). A bare scalar `&u8` or an unbounded pointer is rejected honestly
-        # rather than emitted with an unchecked write.
-        if fname == "sprintf" and cap_n is None and "[]" not in dst_ty and cursor_dst is None:
+        # ZC byte slice (capacity `dst.len`), a byte cursor, or an arena span (capacity `len`).
+        # A bare scalar `&u8` or an unbounded pointer is rejected honestly.
+        if fname == "sprintf" and cap_n is None and "[]" not in dst_ty and cursor_dst is None and span_dst is None:
             return None
         dst_elem = "u8"
-        if dst_ty in ("u8", "i8"):
+        if span_dst is not None:
+            dst_elem = self._span_destination_elem(dst_expr)
+            self.L.needs_arena = True
+            self.L.span_enabled = True
+        elif dst_ty in ("u8", "i8"):
             dst_elem = dst_ty
         elif cursor_dst is not None:
             dst_elem = cursor_dst[3]
@@ -5662,8 +6729,7 @@ class _FnEmitter:
                 if isinstance(arg_expr, CStrLit):
                     lines.append(f"_ := fmt_push_bytes(&{fb}, {_escape_zc_bytes(arg_expr.value)})")
                 else:
-                    v, _ = self._emit_expr(arg_expr)
-                    lines.append(f"_ := fmt_push_bytes(&{fb}, {v})")
+                    lines.extend(self._emit_fmt_cstr_lines(fb, arg_expr))
             else:
                 return None
 
@@ -5672,16 +6738,35 @@ class _FnEmitter:
 
         nvar = self.L._fresh("_spn")
         idx_v = self.L._fresh("_si")
+        span_tmp: Optional[str] = None
+        if span_dst is not None:
+            span_tmp = self.L._fresh("_span_dst")
+            lines.append(f"{span_tmp}: _ZcSpan := {span_dst}")
         if cap_expr is not None:
             cap_zc, _ = self._emit_expr_coerced(cap_expr, "i64")
+            if span_tmp is not None:
+                cap_v = self.L._fresh("_spcap")
+                lines.append(f"{cap_v}: i64 := {cap_zc}")
+                lines.append(f"{cap_v} = (({cap_v}) < ({span_tmp}).len ? ({cap_v}) : ({span_tmp}).len)")
+                cap_zc = cap_v
             lines.append(f"{nvar} := (({cap_zc}) > 0 && ({cap_zc}) - 1 < {fb}.len) ? (({cap_zc}) - 1) : {fb}.len")
         else:
-            # `sprintf` carries no truncation contract: the `fb.len` payload plus the NUL
-            # terminator must fit in the destination. Leaving the bound implicit means the
-            # backend bounds check on `dst[len]`/`dst[len - 1]` traps deterministically on
-            # overflow instead of silently clipping the result.
+            # `sprintf` carries no truncation contract: the payload plus NUL must fit.
             lines.append(f"{nvar} := {fb}.len")
-        if cursor_dst is not None:
+        if span_tmp is not None and fname == "sprintf":
+            trap_idx = self.L._fresh("_sptrap_idx")
+            trap_buf = self.L._fresh("_sptrap_buf")
+            lines.append(f"if {nvar} + 1i64 > ({span_tmp}).len {{")
+            lines.append(f"    {trap_idx} := {nvar} + 1i64")
+            lines.append(f"    {trap_buf}: u8[1] := [0u8]")
+            lines.append(f"    {trap_buf}[{trap_idx}] = 0u8")
+            lines.append("}")
+        if span_tmp is not None:
+            lines.append(f"for {idx_v} in 0..{nvar} {{")
+            lines.append(f"    _zc_arena.data[usize(({span_tmp}).off + {idx_v})] = {fb}.data[{idx_v}]")
+            lines.append("}")
+            lines.append(f"_zc_arena.data[usize(({span_tmp}).off + {nvar})] = 0u8")
+        elif cursor_dst is not None:
             # Destination is a pointer into a slice/fixed array: write through the cursor so the
             # remaining capacity is `region.len - pos` and stays bounds-checked.
             base, _cur_fixed, _cur_len, cur_elem, cur_idx = cursor_dst
@@ -5721,6 +6806,11 @@ class _FnEmitter:
         if not (isinstance(args[2], CUnaryOp) and args[2].op == "&"):
             return None
         src, src_ty = self._emit_expr(args[0])
+        if src_ty == "_ZcSpan":
+            src = self._materialize_span_expr(src, "u8[]")
+            src_ty = "u8[]"
+        else:
+            src, _ = self._emit_slice_arg(args[0], "i8" if "i8" in src_ty else "u8")
         out_lv, out_ty = self._emit_lvalue(args[2].operand)
         signed = "i8" in src_ty
         self.L.used_zc_helpers.add("strtod_i8" if signed else "strtod")
@@ -5859,30 +6949,37 @@ class _FnEmitter:
     # ------------------------------------------------------------------
 
     def _emit_assign_stmt(self, expr: CAssign) -> List[str]:
-        # Closed-world function-pointer field write: store its deterministic variant tag rather
-        # than emitting a C function name as though it were a ZC integer/value.
-        if expr.op == "=" and isinstance(expr.target, CMember):
-            st_name = self._infer_expr_c_struct_name(expr.target.base)
-            tags = self.L.fn_ptr_field_tags.get((st_name or "", expr.target.field))
-            if tags is not None:
-                lhs_zc, _ = self._emit_lvalue(expr.target)
-                if _is_null_expr(expr.value):
-                    tag = 0
-                else:
-                    rhs = _unwrap_cast(expr.value)
-                    if isinstance(rhs, CUnaryOp) and rhs.op == "&":
-                        rhs = _unwrap_cast(rhs.operand)
-                    if not isinstance(rhs, CIdent) or rhs.name not in tags:
-                        raise CLiftError(
-                            f"function-pointer field `{st_name}.{expr.target.field}` has no closed-world tag for this value",
-                            filename=self.L.unit.filename,
-                        )
-                    tag = tags[rhs.name]
-                return [f"{lhs_zc} = {_zc_int_lit(tag, 'u32')}"]
+        # In-out byte span (`byte **`): `*out = p`, `*out += n` update the referenced span.
+        if (
+            isinstance(expr.target, CUnaryOp) and expr.target.op == "*"
+            and isinstance(expr.target.operand, CIdent) and expr.target.operand.name in self.vars
+        ):
+            span_ref = self.vars[expr.target.operand.name]
+            if span_ref.is_span and span_ref.is_ref:
+                if expr.op == "=":
+                    rhs_zc, _ = self._emit_expr_coerced(expr.value, "_ZcSpan")
+                    return [f"{span_ref.zc_name} = {rhs_zc}"]
+                if expr.op in ("+=", "-="):
+                    delta_zc, delta_ty = self._emit_expr(expr.value)
+                    delta_i64 = self._coerce(delta_zc, delta_ty, "i64")
+                    stepped = self._span_step_expression(
+                        span_ref.zc_name, delta_i64, "+" if expr.op == "+=" else "-"
+                    )
+                    return [f"{span_ref.zc_name} = {stepped}"]
 
         # Handle cursor pointer assignment: `anchor = ip;`, `ip += 4;`, `cur = cur->left;`, `tok = alloc(...);`
         if isinstance(expr.target, CIdent) and expr.target.name in self.vars:
             vinfo = self.vars[expr.target.name]
+            if vinfo.is_span:
+                if expr.op == "=":
+                    rhs_zc, _ = self._emit_expr_coerced(expr.value, "_ZcSpan")
+                    return [f"{vinfo.zc_name} = {rhs_zc}"]
+                if expr.op in ("+=", "-="):
+                    delta_zc, delta_ty = self._emit_expr(expr.value)
+                    delta_i64 = self._coerce(delta_zc, delta_ty, "i64")
+                    stepped = self._span_step_expression(vinfo.zc_name, delta_i64, "+" if expr.op == "+=" else "-")
+                    return [f"{vinfo.zc_name} = {stepped}"]
+                raise CLiftError(f"unsupported compound assignment `{expr.op}` on `_ZcSpan`", filename=self.L.unit.filename)
             if vinfo.cursor is not None:
                 c = vinfo.cursor
                 if c.is_nullable_i64:
@@ -5951,8 +7048,24 @@ class _FnEmitter:
         return [f"{lhs_zc} = {lhs_zc} {base_op} {rhs_zc}"]
 
     def _emit_incdec_stmt(self, expr: CUnaryOp) -> List[str]:
+        if (
+            isinstance(expr.operand, CUnaryOp) and expr.operand.op == "*"
+            and isinstance(expr.operand.operand, CIdent) and expr.operand.operand.name in self.vars
+        ):
+            span_ref = self.vars[expr.operand.operand.name]
+            if span_ref.is_span and span_ref.is_ref:
+                op = "+" if expr.op == "++" else "-"
+                stepped = self._span_step_expression(span_ref.zc_name, "1i64", op)
+                return [f"{span_ref.zc_name} = {stepped}"]
         if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
             vinfo = self.vars[expr.operand.name]
+            if vinfo.is_span:
+                saved_pre = self.pre_stmts
+                self.pre_stmts = []
+                self._emit_span_incdec_expr(expr, vinfo)
+                lines = self.pre_stmts
+                self.pre_stmts = saved_pre
+                return lines
             if vinfo.cursor is not None:
                 c = vinfo.cursor
                 if c.is_nullable_i64:
@@ -5976,6 +7089,12 @@ class _FnEmitter:
             return _safe_ident(expr.name), "i64"
 
         if isinstance(expr, CUnaryOp) and expr.op == "*":
+            if isinstance(expr.operand, CUnaryOp) and expr.operand.op in ("++", "--"):
+                base = expr.operand.operand
+                if isinstance(base, CIdent) and base.name in self.vars and self.vars[base.name].is_span:
+                    v = self.vars[base.name]
+                    span_value, _ = self._emit_span_incdec_expr(expr.operand, v)
+                    return f"_zc_arena.data[usize(({span_value}).off)]", v.span_elem_zc_type
             # `*out_val` where `out_val: &T` -> auto-deref `out_val`!
             if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
                 v = self.vars[expr.operand.name]
@@ -6094,6 +7213,46 @@ class _FnEmitter:
             filename=self.L.unit.filename,
         )
 
+    def _emit_span_param_arg(self, arg: CExpr, elem_zc: str) -> Tuple[str, str]:
+        """Pass an owned span and its NULL flag, with copy-back for external mutable buffers."""
+        u = _unwrap_cast(arg)
+        if _is_null_expr(u):
+            return "_ZcSpan{ off: 0i64, len: 0i64 }", "true"
+        if self._may_be_span_expr(u):
+            value, _ = self._emit_expr_coerced(u, "_ZcSpan")
+            if isinstance(u, CIdent) and u.name in self.vars:
+                null_zc = self.null_flag_vars.get(u.name, f"(({value}).off == 0i64)")
+                return value, null_zc
+            span_tmp = self.L._fresh("_span_arg")
+            self.pre_stmts.append(f"{span_tmp}: _ZcSpan := {value}")
+            return span_tmp, f"(({span_tmp}).off == 0i64)"
+        if not (isinstance(u, CIdent) and u.name in self.vars):
+            value, _ = self._emit_expr_coerced(u, "_ZcSpan")
+            span_tmp = self.L._fresh("_span_arg")
+            self.pre_stmts.append(f"{span_tmp}: _ZcSpan := {value}")
+            return span_tmp, f"(({span_tmp}).off == 0i64)"
+        v = self.vars[u.name]
+        if not (v.is_slice or v.is_fixed_array):
+            value, _ = self._emit_expr_coerced(u, "_ZcSpan")
+            span_tmp = self.L._fresh("_span_arg")
+            self.pre_stmts.append(f"{span_tmp}: _ZcSpan := {value}")
+            return span_tmp, f"(({span_tmp}).off == 0i64)"
+
+        span_tmp = self.L._fresh("_span_arg")
+        span_value = self._emit_span_value(u)
+        self.pre_stmts.append(f"{span_tmp}: _ZcSpan := {span_value}")
+        if not v.is_const_slice:
+            copy_i = self.L._fresh("_span_copyback")
+            length = str(v.array_len) if (v.is_fixed_array and v.array_len is not None) else f"{v.zc_name}.len"
+            self.post_stmts.append(f"for {copy_i} in 0..{length} {{")
+            self.post_stmts.append(f"    if i64({copy_i}) < ({span_tmp}).len {{")
+            self.post_stmts.append(
+                f"        {v.zc_name}[{copy_i}] = _zc_arena.data[usize(({span_tmp}).off + i64({copy_i}))]"
+            )
+            self.post_stmts.append("    }")
+            self.post_stmts.append("}")
+        return span_tmp, self.null_flag_vars.get(u.name, "false")
+
     def _emit_expr_coerced(self, expr: CExpr, target_ty: str) -> Tuple[str, str]:
         # Optimize integer literals directly into target type!
         if isinstance(expr, CIntLit) and target_ty in _ZC_INT_INFO:
@@ -6102,6 +7261,8 @@ class _FnEmitter:
             return _zc_int_lit(expr.value, target_ty), target_ty
         if _is_null_expr(expr) and target_ty == "u32":
             return "0u32", "u32"
+        if isinstance(expr, CInitList) and target_ty in self.L.structs_by_name:
+            return self._emit_struct_init(self.L.structs_by_name[target_ty], expr), target_ty
         if target_ty == "_ZcSpan":
             return self._emit_span_value(expr), "_ZcSpan"
 
@@ -6150,6 +7311,8 @@ class _FnEmitter:
             return f"({lb} {op_s} {rb})"
         if isinstance(expr, CUnaryOp) and expr.op == "!" and not expr.is_postfix:
             return f"!({self._emit_as_bool(expr.operand)})"
+        if isinstance(expr, CIdent) and expr.name in self.null_flag_vars:
+            return f"!{self.null_flag_vars[expr.name]}"
         ev, et = self._emit_expr(expr)
         if et == "_ZcSpan":
             return f"(({ev}).off != 0i64)"
@@ -6163,6 +7326,9 @@ class _FnEmitter:
         other = expr.right if left_null else expr.left
         if isinstance(other, CIdent) and other.name in self.vars:
             v = self.vars[other.name]
+            if other.name in self.null_flag_vars:
+                flag = self.null_flag_vars[other.name]
+                return flag if expr.op == "==" else f"!{flag}"
             if v.is_pool_node:
                 return f"({v.zc_name} {expr.op} 0u32)"
             if v.is_span:
@@ -6171,9 +7337,6 @@ class _FnEmitter:
                 return f"({v.cursor.idx_var} {expr.op} -1)"
             if v.is_stack_malloc_buf:
                 return "false" if expr.op == "==" else "true"
-            if other.name in self.null_flag_vars:
-                flag = self.null_flag_vars[other.name]
-                return flag if expr.op == "==" else f"!{flag}"
             if v.is_slice or v.is_ref or v.is_fixed_array:
                 return "false" if expr.op == "==" else "true"
         # Pool node member `cur->left == NULL`
@@ -6313,6 +7476,8 @@ class _FnEmitter:
                 return _safe_ident(expr.name), (f"{et}[{gv.type.array_len}]" if gv.type.is_array else et)
             if expr.name in L.const_ints:
                 return _safe_ident(expr.name), L.const_int_types[expr.name]
+            if expr.name in L.fn_ptr_tags:
+                return _zc_int_lit(L.fn_ptr_tags[expr.name], "u32"), "u32"
             return _safe_ident(expr.name), "i64"
 
         # 3. `sizeof(...)`
@@ -6321,9 +7486,12 @@ class _FnEmitter:
             sz = L._eval_sizeof(expr, local_ctys)
             if sz is not None:
                 return f"{sz}u64", "u64"
-            if expr.target_type is not None:
-                return f"sizeof({L._ctype_to_zc_value(expr.target_type)})", "u64"
-            return "0u64", "u64"
+            raise CLiftError(
+                "sizeof expression could not be resolved to an exact byte size",
+                line=expr.span.line,
+                col=expr.span.col,
+                filename=L.unit.filename,
+            )
 
         # 4. Poolized `(Node *)malloc(sizeof(Node))` / `calloc(1, sizeof(Node))`
         pool_st = L._match_struct_malloc(expr)
@@ -6422,6 +7590,27 @@ class _FnEmitter:
             filename=L.unit.filename,
         )
 
+    def _span_step_expression(self, span_zc: str, delta_zc: str, op: str) -> str:
+        if op == "+":
+            off = f"({span_zc}).off + {delta_zc}"
+            length = f"(({span_zc}).len > {delta_zc} ? ({span_zc}).len - {delta_zc} : 0i64)"
+        else:
+            off = f"({span_zc}).off - {delta_zc}"
+            length = f"({span_zc}).len + {delta_zc}"
+        return f"_ZcSpan{{ off: {off}, len: {length} }}"
+
+    def _emit_span_incdec_expr(self, expr: CUnaryOp, v: LocalVarInfo) -> Tuple[str, str]:
+        """Emit prefix/postfix ++/-- on a span, preserving the old value for postfix uses."""
+        op = "+" if expr.op == "++" else "-"
+        stepped = self._span_step_expression(v.zc_name, "1i64", op)
+        if expr.is_postfix:
+            old = self.L._fresh("_span_old")
+            self.pre_stmts.append(f"{old}: _ZcSpan := {v.zc_name}")
+            self.pre_stmts.append(f"{v.zc_name} = {stepped}")
+            return old, "_ZcSpan"
+        self.pre_stmts.append(f"{v.zc_name} = {stepped}")
+        return v.zc_name, "_ZcSpan"
+
     def _emit_unary(self, expr: CUnaryOp) -> Tuple[str, str]:
         op = expr.op
         if op == "*" and not expr.is_postfix:
@@ -6434,6 +7623,9 @@ class _FnEmitter:
                 and expr.operand.operand.name in self.vars
             ):
                 v = self.vars[expr.operand.operand.name]
+                if v.is_span:
+                    old_span, _ = self._emit_span_incdec_expr(expr.operand, v)
+                    return f"_zc_arena.data[usize(({old_span}).off)]", v.span_elem_zc_type
                 if v.cursor is not None:
                     c = v.cursor
                     tmp = self.L._fresh("_val")
@@ -6454,6 +7646,9 @@ class _FnEmitter:
                 and expr.operand.operand.name in self.vars
             ):
                 v = self.vars[expr.operand.operand.name]
+                if v.is_span:
+                    new_span, _ = self._emit_span_incdec_expr(expr.operand, v)
+                    return f"_zc_arena.data[usize(({new_span}).off)]", v.span_elem_zc_type
                 if v.cursor is not None:
                     c = v.cursor
                     if c.is_nullable_i64:
@@ -6500,8 +7695,25 @@ class _FnEmitter:
             return self._emit_expr(expr.operand)
 
         if op in ("++", "--"):
+            if (
+                isinstance(expr.operand, CUnaryOp) and expr.operand.op == "*"
+                and isinstance(expr.operand.operand, CIdent) and expr.operand.operand.name in self.vars
+            ):
+                span_ref = self.vars[expr.operand.operand.name]
+                if span_ref.is_span and span_ref.is_ref:
+                    step_op = "+" if op == "++" else "-"
+                    stepped = self._span_step_expression(span_ref.zc_name, "1i64", step_op)
+                    if expr.is_postfix:
+                        old = self.L._fresh("_span_ref_old")
+                        self.pre_stmts.append(f"{old}: _ZcSpan := {span_ref.zc_name}")
+                        self.pre_stmts.append(f"{span_ref.zc_name} = {stepped}")
+                        return old, "_ZcSpan"
+                    self.pre_stmts.append(f"{span_ref.zc_name} = {stepped}")
+                    return span_ref.zc_name, "_ZcSpan"
             if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars:
                 v = self.vars[expr.operand.name]
+                if v.is_span:
+                    return self._emit_span_incdec_expr(expr, v)
                 if v.cursor is not None:
                     c = v.cursor
                     idx_ty = "i64" if c.is_nullable_i64 else "u64"
@@ -6530,7 +7742,13 @@ class _FnEmitter:
     def _may_be_span_expr(self, expr: Optional[CExpr]) -> bool:
         if expr is None:
             return False
-        u = _unwrap_cast(expr)
+        if isinstance(expr, CCast):
+            # A cast to an integer converts the pointer difference/value to a scalar; the
+            # outer operation is no longer pointer arithmetic or pointer comparison.
+            if not (_is_byte_pointer_type(expr.target_type) or expr.target_type.is_void_ptr):
+                return False
+            return self._may_be_span_expr(expr.expr)
+        u = expr
         if isinstance(u, CIdent) and u.name in self.vars:
             return self.vars[u.name].is_span
         if isinstance(u, CMember):
@@ -6540,8 +7758,14 @@ class _FnEmitter:
             return u.callee.name in self.L.span_returns or (
                 self.L.span_enabled and u.callee.name in ("malloc", "calloc", "realloc")
             )
-        if isinstance(u, CBinOp) and u.op in ("+", "-"):
-            return self._may_be_span_expr(u.left) or self._may_be_span_expr(u.right)
+        if isinstance(u, CBinOp):
+            if u.op == "+":
+                return self._may_be_span_expr(u.left) or self._may_be_span_expr(u.right)
+            if u.op == "-":
+                # span - integer is a span; span - span is a scalar pointer difference.
+                return self._may_be_span_expr(u.left) and not self._may_be_span_expr(u.right)
+            # Comparisons and logical operations produce bool, not a pointer value.
+            return False
         if isinstance(u, CTernary):
             return self._may_be_span_expr(u.then_expr) or self._may_be_span_expr(u.else_expr)
         return False
@@ -6609,7 +7833,7 @@ class _FnEmitter:
         if op in ("==", "!="):
             nc = self._try_emit_null_cmp(expr)
             if nc is not None:
-                return nc
+                return nc, "bool"
 
         # Pointer cursor comparisons (`ip < src_end`, `ip <= mflimit`, `op >= dst_end`)
         # and pointer differences (`ip - src`, `dst_end - op`, `op - dst`)!
@@ -6757,6 +7981,14 @@ class _FnEmitter:
         if binding is not None:
             return binding
 
+        # `(&s)->field` and `(*p).field` use the same auto-deref field access as ZC references.
+        if expr.is_arrow and isinstance(expr.base, CUnaryOp) and expr.base.op in ("&", "*"):
+            inner = expr.base.operand
+            b_zc, _ = self._emit_expr(inner)
+            st_name = self._infer_expr_c_struct_name(inner)
+            fty = self._lookup_struct_field_type(st_name, expr.field)
+            return f"{b_zc}.{_safe_ident(expr.field)}", fty
+
         # 2. Check poolized node field access (`cur->key`, `n->left`, `root->val`, `arr->child->num_val`)
         if expr.is_arrow and isinstance(expr.base, CIdent) and expr.base.name in self.vars:
             v = self.vars[expr.base.name]
@@ -6852,6 +8084,8 @@ class _FnEmitter:
         return None
 
     def _infer_expr_c_struct_name(self, expr: CExpr) -> Optional[str]:
+        if isinstance(expr, CUnaryOp) and expr.op in ("&", "*"):
+            return self._infer_expr_c_struct_name(expr.operand)
         if isinstance(expr, CIdent):
             if expr.name in self.vars:
                 ct = self.vars[expr.name].c_type
@@ -6907,6 +8141,77 @@ class _FnEmitter:
                 return classify_allocator_field(field_name)
         return None
 
+    def _struct_mem_endpoint(self, expr: CExpr) -> Optional[Tuple[str, str, CType, Optional[Tuple[str, str]]]]:
+        """Return `(lvalue, ZC struct type, C type, pointer value)` for a typed struct endpoint."""
+        u = _unwrap_cast(expr)
+        if isinstance(u, CIdent) and u.name in self.vars:
+            v = self.vars[u.name]
+            if v.is_pool_node and v.pool_struct in self.L.pools:
+                pool = self.L.pools[v.pool_struct]
+                lv = f"{pool.pool_param_name}.nodes[{pool.idx_expr(v.zc_name)}]"
+                return lv, pool.zc_struct_name, v.c_type.pointee(), (v.zc_name, "u32")
+            if v.is_ref and v.zc_type in self.L.structs_by_name:
+                return v.zc_name, v.zc_type, v.c_type.pointee(), None
+            if v.zc_type in self.L.structs_by_name and not v.is_slice and not v.is_fixed_array:
+                return v.zc_name, v.zc_type, v.c_type, None
+        return None
+
+    def _struct_mem_size_matches(self, size_expr: CExpr, c_type: CType) -> bool:
+        expected = self.L._sizeof_ctype(c_type)
+        if expected is None:
+            return False
+        if isinstance(size_expr, CSizeof):
+            local_ctys = {k: v.c_type for k, v in self.vars.items()}
+            actual = self.L._eval_sizeof(size_expr, local_ctys)
+        else:
+            actual = self.L._eval_const_int(size_expr)
+        return actual == expected
+
+    def _try_emit_struct_mem_statement(self, expr: CExpr) -> Optional[List[str]]:
+        if not isinstance(expr, CCall) or not isinstance(expr.callee, CIdent):
+            return None
+        cname = expr.callee.name
+        if cname not in ("memset", "__builtin_memset", "memcpy", "__builtin_memcpy") or len(expr.args) != 3:
+            return None
+        dst = self._struct_mem_endpoint(expr.args[0])
+        if dst is None:
+            return None
+        dst_lv, dst_ty, dst_ct, _ = dst
+        if not self._struct_mem_size_matches(expr.args[2], dst_ct):
+            raise CLiftError(
+                f"`{cname}` on struct `{dst_ty}` requires an exact sizeof destination proof",
+                filename=self.L.unit.filename,
+            )
+        if cname in ("memset", "__builtin_memset"):
+            fill = self.L._eval_const_int(expr.args[1])
+            if fill != 0:
+                raise CLiftError("non-zero struct memset has no typed zero-value lowering", filename=self.L.unit.filename)
+            return [f"{dst_lv} = zeroed[{dst_ty}]()"]
+        src = self._struct_mem_endpoint(expr.args[1])
+        if src is None or src[1] != dst_ty:
+            raise CLiftError("struct memcpy requires two endpoints of the same typed struct", filename=self.L.unit.filename)
+        return [f"{dst_lv} = {src[0]}"]
+
+    def _try_emit_struct_mem_value(self, expr: CCall) -> Optional[Tuple[str, str]]:
+        if not isinstance(expr.callee, CIdent) or len(expr.args) != 3:
+            return None
+        cname = expr.callee.name
+        if cname not in ("memset", "__builtin_memset", "memcpy", "__builtin_memcpy"):
+            return None
+        dst = self._struct_mem_endpoint(expr.args[0])
+        if dst is None:
+            return None
+        lines = self._try_emit_struct_mem_statement(expr)
+        if lines is None:
+            return None
+        if dst[3] is None:
+            raise CLiftError(
+                "a struct memset/memcpy return value needs a typed pointer representation",
+                filename=self.L.unit.filename,
+            )
+        self.pre_stmts.extend(lines)
+        return dst[3]
+
     # ------------------------------------------------------------------
     # Function Calls (Pools, Globals, Slices, Refs, Defunctionalized Callbacks, Fuel)
     # ------------------------------------------------------------------
@@ -6930,6 +8235,9 @@ class _FnEmitter:
                 sp_lines, sp_val = sp_value
                 self.pre_stmts.extend(sp_lines)
                 return sp_val, "i32"
+        typed_mem = self._try_emit_struct_mem_value(expr)
+        if typed_mem is not None:
+            return typed_mem
         if not isinstance(expr.callee, CIdent):
             if isinstance(expr.callee, CMember):
                 # Patch 4: Allocator vtable devirtualization (`cJSON_Hooks`, `yyjson_alc`, `drwav_allocation_callbacks`)
@@ -6963,8 +8271,13 @@ class _FnEmitter:
                             return f"_zc_span_from_off(_zc_arena_realloc_off({self.arena_ref}, i64({p_e}), 0i64, i64({sz_e})), i64({sz_e}))", "_ZcSpan"
                         return f"_zc_arena_realloc_off({self.arena_ref}, i64({p_e}), 0i64, i64({sz_e}))", "i64"
                     if akind == "free":
+                        p_expr = expr.args[-1] if expr.args else None
                         p_e = raw_args[-1] if raw_args else "-1"
                         p_ty = arg_types[-1] if arg_types else "i64"
+                        pool_st = self._infer_expr_pool_struct(p_expr) if p_expr is not None else None
+                        if pool_st is not None and pool_st in L.pools:
+                            pool = L.pools[pool_st]
+                            return f"{pool.free_fn_name}(&{pool.pool_param_name}, {p_e})", "void"
                         if L.span_enabled and p_ty == "_ZcSpan":
                             return f"_zc_span_free({self.arena_ref}, {p_e})", "void"
                         return f"_zc_arena_free_off({self.arena_ref}, i64({p_e}), 0i64)", "void"
@@ -6981,6 +8294,9 @@ class _FnEmitter:
             raise CLiftError("indirect function-pointer call could not be defunctionalized", filename=L.unit.filename)
 
         cname = expr.callee.name
+
+        if cname in L.identity_void_funcs and len(expr.args) == 1:
+            return self._emit_expr(expr.args[0])
 
         # 1. Higher-order function call inside specialized `H__cb`: `pred(x, ctx)` -> `cb(x, &ctx)`
         if self.ho_spec is not None:
@@ -7104,9 +8420,12 @@ class _FnEmitter:
         if cname in ("__builtin_fabsf", "fabsf") and len(expr.args) == 1:
             av, _ = self._emit_expr(expr.args[0])
             return f"(if ({av}) < 0.0f32 {{ -({av}) }} else {{ {av} }})", "f32"
-        if cname == "tolower" and len(expr.args) == 1:
-            av, _ = self._emit_expr(expr.args[0])
-            return f"(if ({av}) >= 65 && ({av}) <= 90 {{ ({av}) + 32 }} else {{ {av} }})", "i32"
+        if cname in ("tolower", "toupper") and len(expr.args) == 1:
+            av, av_ty = self._emit_expr(expr.args[0])
+            av_i32 = self._coerce(av, av_ty, "i32")
+            if cname == "tolower":
+                return f"(if ({av_i32}) >= 65i32 && ({av_i32}) <= 90i32 {{ ({av_i32}) + 32i32 }} else {{ {av_i32} }})", "i32"
+            return f"(if ({av_i32}) >= 97i32 && ({av_i32}) <= 122i32 {{ ({av_i32}) - 32i32 }} else {{ {av_i32} }})", "i32"
         # 2d. Pure-ZC slice-based lowering for core mem/str ops (zero `extern "C"`, zero `raw{}`)
         if cname in ("memcpy", "__builtin_memcpy") and len(expr.args) == 3:
             L.used_zc_helpers.add("memcpy")
@@ -7122,34 +8441,34 @@ class _FnEmitter:
             return f"_zc_memset_bytes({d}, {v}, {n})", "i64"
         if cname in ("memcmp", "__builtin_memcmp") and len(expr.args) == 3:
             L.used_zc_helpers.add("memcmp")
-            a, _ = self._emit_expr(expr.args[0])
-            b, _ = self._emit_expr(expr.args[1])
+            a, _ = self._emit_byte_region_arg(expr.args[0])
+            b, _ = self._emit_byte_region_arg(expr.args[1])
             n, _ = self._emit_expr_coerced(expr.args[2], "i64")
             return f"_zc_memcmp_bytes({a}, {b}, {n})", "i32"
         if cname == "strlen" and len(expr.args) == 1:
             L.used_zc_helpers.add("strlen")
-            s, _ = self._emit_expr(expr.args[0])
+            s, _ = self._emit_byte_region_arg(expr.args[0])
             return f"_zc_strlen_bytes({s})", "i64"
         if cname == "strcmp" and len(expr.args) == 2:
             L.used_zc_helpers.add("strcmp")
-            a, _ = self._emit_expr(expr.args[0])
-            b, _ = self._emit_expr(expr.args[1])
+            a, _ = self._emit_byte_region_arg(expr.args[0])
+            b, _ = self._emit_byte_region_arg(expr.args[1])
             return f"_zc_strcmp_bytes({a}, {b})", "i32"
         if cname == "strncmp" and len(expr.args) == 3:
             L.used_zc_helpers.add("strncmp")
-            a, _ = self._emit_expr(expr.args[0])
-            b, _ = self._emit_expr(expr.args[1])
+            a, _ = self._emit_byte_region_arg(expr.args[0])
+            b, _ = self._emit_byte_region_arg(expr.args[1])
             n, _ = self._emit_expr_coerced(expr.args[2], "i64")
             return f"_zc_strncmp_bytes({a}, {b}, {n})", "i32"
         if cname == "strcpy" and len(expr.args) == 2:
             L.used_zc_helpers.add("strcpy")
-            d, _ = self._emit_expr(expr.args[0])
-            s, _ = self._emit_expr(expr.args[1])
+            d, _ = self._emit_byte_region_arg(expr.args[0])
+            s, _ = self._emit_byte_region_arg(expr.args[1])
             return f"_zc_strcpy_bytes({d}, {s})", "i64"
         if cname == "strncpy" and len(expr.args) == 3:
             L.used_zc_helpers.add("strncpy")
-            d, _ = self._emit_expr(expr.args[0])
-            s, _ = self._emit_expr(expr.args[1])
+            d, _ = self._emit_byte_region_arg(expr.args[0])
+            s, _ = self._emit_byte_region_arg(expr.args[1])
             n, _ = self._emit_expr_coerced(expr.args[2], "i64")
             return f"_zc_strncpy_bytes({d}, {s}, {n})", "i64"
         if cname in ("floor", "floorf") and len(expr.args) == 1:
@@ -7205,7 +8524,37 @@ class _FnEmitter:
             return (f"f32{expr_s}", "f32") if cname.endswith("f") else (expr_s, "f64")
         if cname in ("strtod", "strtof") and len(expr.args) >= 1:
             L.used_zc_helpers.add("strtod")
-            sv, _ = self._emit_expr(expr.args[0])
+            sv, _ = self._emit_byte_region_arg(expr.args[0])
+            if len(expr.args) >= 2 and not _is_null_expr(expr.args[1]):
+                end_arg = _unwrap_cast(expr.args[1])
+                target_expr: Optional[CExpr] = None
+                if isinstance(end_arg, CUnaryOp) and end_arg.op == "&":
+                    target_expr = end_arg.operand
+                elif isinstance(end_arg, CIdent) and end_arg.name in self.vars:
+                    candidate = self.vars[end_arg.name]
+                    if candidate.is_span and candidate.is_ref:
+                        target_expr = end_arg
+                if target_expr is None:
+                    raise CLiftError("strtod endptr is not a mutable byte-span output", filename=L.unit.filename)
+                target_zc, target_ty = self._emit_lvalue(target_expr)
+                if target_ty != "_ZcSpan":
+                    raise CLiftError("strtod endptr target is not a `_ZcSpan`", filename=L.unit.filename)
+                input_expr = _unwrap_cast(expr.args[0])
+                if not (isinstance(input_expr, CIdent) and input_expr.name in self.vars and self.vars[input_expr.name].is_span):
+                    raise CLiftError(
+                        "strtod with endptr requires an arena-span input so the end offset has an exact base",
+                        filename=L.unit.filename,
+                    )
+                base_span = self.vars[input_expr.name].zc_name
+                end_tmp = L._fresh("_strtod_end")
+                val_tmp = L._fresh("_strtod_val")
+                self.pre_stmts.append(f"{end_tmp}: i64 := 0i64")
+                self.pre_stmts.append(f"{val_tmp}: f64 := _zc_strtod_bytes_end({sv}, &{end_tmp})")
+                self.pre_stmts.append(
+                    f"{target_zc} = _ZcSpan{{ off: ({base_span}).off + {end_tmp}, "
+                    f"len: (({base_span}).len > {end_tmp} ? ({base_span}).len - {end_tmp} : 0i64) }}"
+                )
+                return (f"f32({val_tmp})", "f32") if cname == "strtof" else (val_tmp, "f64")
             return (f"f32(_zc_strtod_bytes({sv}))", "f32") if cname == "strtof" else (f"_zc_strtod_bytes({sv})", "f64")
         if cname == "sscanf":
             ss = self._try_emit_sscanf(expr.args)
@@ -7221,7 +8570,7 @@ class _FnEmitter:
             return f"_zc_memmove_bytes({d}, 0i64, 0i64, {n})", "i64"
         if cname in ("strtol", "strtoul", "strtoll", "strtoull") and len(expr.args) == 3:
             L.used_zc_helpers.add("strtol")
-            sv, _ = self._emit_expr(expr.args[0])
+            sv, _ = self._emit_byte_region_arg(expr.args[0])
             bv, _ = self._emit_expr_coerced(expr.args[2], "i32")
             if cname in ("strtoul", "strtoull"):
                 return f"u64(_zc_strtol_bytes({sv}, {bv}))", "u64"
@@ -7257,6 +8606,11 @@ class _FnEmitter:
         if cname == "free" and len(expr.args) == 1:
             L.needs_arena = True
             L.malloc_eliminated += 1
+            pool_st = self._infer_expr_pool_struct(expr.args[0])
+            if pool_st is not None and pool_st in L.pools:
+                pool = L.pools[pool_st]
+                p, _ = self._emit_expr_coerced(expr.args[0], "u32")
+                return f"{pool.free_fn_name}(&{pool.pool_param_name}, {p})", "void"
             if L.span_enabled:
                 p, p_ty = self._emit_expr(expr.args[0])
                 if p_ty == "_ZcSpan":
@@ -7371,6 +8725,21 @@ class _FnEmitter:
                 args_out.append(r_zc)
                 if pr.is_nullable:
                     args_out.append(is_null_zc)
+            elif pr.role == "SPAN":
+                s_zc, is_null_zc = self._emit_span_param_arg(a, pr.elem_zc_type or "u8")
+                args_out.append(s_zc)
+                if pr.is_nullable:
+                    args_out.append(is_null_zc)
+            elif pr.role == "SPAN_REF":
+                r_zc, is_null_zc = self._emit_span_ref_arg(a)
+                args_out.append(r_zc)
+                if pr.is_nullable:
+                    args_out.append(is_null_zc)
+            elif pr.role == "SPAN_ARRAY_RO":
+                s_zc, is_null_zc = self._emit_slice_arg(a, "_ZcSpan")
+                args_out.append(s_zc)
+                if pr.is_nullable:
+                    args_out.append(is_null_zc)
             elif pr.role == "POOL_NODE":
                 av, _ = self._emit_expr_coerced(a, "u32")
                 args_out.append(av)
@@ -7380,12 +8749,19 @@ class _FnEmitter:
 
         # 3d. Synthesized recursion fuel argument
         if cname in L.fn_needs_fuel:
-            if cname == self.fn.name and self.fuel_param is not None:
+            same_fuel_group = (
+                self.fuel_param is not None
+                and self.fn.name in L.fuel_groups
+                and L.fuel_groups.get(cname) == L.fuel_groups.get(self.fn.name)
+            )
+            if same_fuel_group:
                 args_out.append(f"({self.fuel_param} - 1)")
             else:
                 args_out.append(str(L.fn_needs_fuel[cname]))
 
-        if cname in L.span_returns:
+        if cname in L.identity_struct_funcs:
+            ret_ty = "i32"
+        elif cname in L.span_returns:
             ret_ty = "_ZcSpan"
         elif cname in L.fn_returns_slice_elem:
             ret_ty = "i64"
@@ -7393,6 +8769,10 @@ class _FnEmitter:
             ret_ty = "u32"
         else:
             ret_ty = L._ctype_to_zc_value(callee.ret_type)
+        group = self.redirect_group
+        if group is not None and cname in group.state_tags:
+            dispatch_args = [_zc_int_lit(group.state_tags[cname], "u32")] + args_out
+            return f"{group.dispatcher_name}({', '.join(dispatch_args)})", ret_ty
         return f"{_safe_ident(cname)}({', '.join(args_out)})", ret_ty
 
     def _emit_ho_call(self, ho_name: str, args: Tuple[CExpr, ...]) -> Tuple[str, str]:
@@ -7503,15 +8883,61 @@ class _FnEmitter:
                 end_s = str(v.array_len) if (v.is_fixed_array and v.array_len is not None) else f"{v.zc_name}.len"
                 return f"{v.zc_name}[{off_zc}..{end_s}]", "false"
 
-        ev, _ = self._emit_expr(arg)
+        ev, ev_ty = self._emit_expr(arg)
+        if ev_ty == "_ZcSpan":
+            return self._materialize_span_expr(ev, f"{elem_zc}[]"), f"(({ev}).off == 0i64)"
         return ev, "false"
 
+    def _emit_span_ref_arg(self, arg: CExpr) -> Tuple[str, str]:
+        """Lower a C `byte **` argument to a mutable reference to its canonical span."""
+        if _is_null_expr(arg):
+            tmp = self.L._fresh("_null_span_ref")
+            self.pre_stmts.append(f"{tmp}: _ZcSpan := _ZcSpan{{ off: 0i64, len: 0i64 }}")
+            return f"&{tmp}", "true"
+        u = _unwrap_cast(arg)
+        if isinstance(u, CUnaryOp) and u.op == "&":
+            lv, lt = self._emit_lvalue(u.operand)
+            if lt != "_ZcSpan":
+                raise CLiftError(
+                    f"byte ** argument does not reference a `_ZcSpan` (found `{lt}`)",
+                    filename=self.L.unit.filename,
+                )
+            return f"&{lv}", "false"
+        if isinstance(u, CIdent) and u.name in self.vars:
+            v = self.vars[u.name]
+            null_flag = self.null_flag_vars.get(u.name, "false")
+            if v.is_span and v.is_ref:
+                return v.zc_name, null_flag
+            if v.is_span:
+                return f"&{v.zc_name}", "false"
+        raise CLiftError(
+            "byte ** argument could not be represented as a mutable `_ZcSpan` reference",
+            filename=self.L.unit.filename,
+        )
+
     def _emit_ref_arg(self, arg: CExpr, elem_zc: str) -> Tuple[str, str]:
+        override = self.identity_ref_overrides.get(id(arg))
+        if override is not None:
+            return override
         if _is_null_expr(arg):
             tmp = self.L._fresh("_null_ref")
             z0 = self.L._zero_value_for_zc_type(elem_zc)
             self.pre_stmts.append(f"{tmp}: {elem_zc} := {z0}")
             return f"&{tmp}", "true"
+        if isinstance(arg, CCall) and isinstance(arg.callee, CIdent):
+            identity_idx = self.L.identity_struct_funcs.get(arg.callee.name)
+            if identity_idx is not None:
+                if identity_idx >= len(arg.args):
+                    raise CLiftError("identity struct call is missing its pointer argument", filename=self.L.unit.filename)
+                ref_zc, null_zc = self._emit_ref_arg(arg.args[identity_idx], elem_zc)
+                call_zc, call_ty = self._emit_call(arg)
+                if call_ty != "i32":
+                    raise CLiftError("identity struct call did not lower to its status result", filename=self.L.unit.filename)
+                status = self.L._fresh("_identity_status")
+                self.pre_stmts.append(f"{status}: i32 := {call_zc}")
+                result = (ref_zc, f"({null_zc} or ({status} == 0i32))")
+                self.identity_ref_overrides[id(arg)] = result
+                return result
         if isinstance(arg, CUnaryOp) and arg.op == "&":
             lv, _ = self._emit_lvalue(arg.operand)
             return f"&{lv}", "false"
@@ -7527,7 +8953,7 @@ class _FnEmitter:
                 self.post_stmts.append(f"{c.base_expr}[{idx_e}] = {el_tmp}")
                 return f"&{el_tmp}", nf
             if v.is_ref:
-                return f"&{v.zc_name}", null_flag
+                return v.zc_name, null_flag
         ev, _ = self._emit_expr(arg)
         return f"&{ev}", "false"
 
