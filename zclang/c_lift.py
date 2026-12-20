@@ -2467,6 +2467,9 @@ class CLifter:
                 root = self._lvalue_root_ident(e.operand)
                 if root in alias_names:
                     mutated = True
+        if cast_struct in ("FILE", "_IO_FILE"):
+            cast_struct = "_ZcFileCursor"
+            self.needs_file_cursor = True
         return CallbackFnInfo(
             fn_name=fn.name,
             ctx_param_idx=ctx_idx,
@@ -3678,6 +3681,9 @@ class CLifter:
         if ty.kind == "enum":
             return "i32"
         if ty.kind == "struct" and ty.name:
+            if ty.name in ("FILE", "_IO_FILE"):
+                self.needs_file_cursor = True
+                return "_ZcFileCursor"
             if ty.ptr_depth >= 1 and ty.name in self.pools:
                 return "u32"
             if ty.ptr_depth >= 1 and ty.name in self.array_pools:
@@ -11663,12 +11669,18 @@ class _FnEmitter:
                 result = (ref_zc, f"({null_zc} or ({status} == 0i32))")
                 self.identity_ref_overrides[id(arg)] = result
                 return result
-        if isinstance(arg, CUnaryOp) and arg.op == "&":
-            lv, _ = self._emit_lvalue(arg.operand)
+        u = _unwrap_cast(arg)
+        if isinstance(u, CUnaryOp) and u.op == "&":
+            lv, lt = self._emit_lvalue(u.operand)
+            if elem_zc and lt != elem_zc:
+                tmp = self.L._fresh("_ref_tmp")
+                self.pre_stmts.append(f"{tmp}: {elem_zc} := {self._coerce(lv, lt, elem_zc)}")
+                self.post_stmts.append(f"{lv} = {self._coerce(tmp, elem_zc, lt)}")
+                return f"&{tmp}", "false"
             return f"&{lv}", "false"
-        if isinstance(arg, CIdent) and arg.name in self.vars:
-            v = self.vars[arg.name]
-            null_flag = self.null_flag_vars.get(arg.name, "false")
+        if isinstance(u, CIdent) and u.name in self.vars:
+            v = self.vars[u.name]
+            null_flag = self.null_flag_vars.get(u.name, "false")
             if v.cursor is not None:
                 c = v.cursor
                 nf = f"({c.idx_var} == -1)" if c.is_nullable_i64 else null_flag
@@ -11679,7 +11691,13 @@ class _FnEmitter:
                 return f"&{el_tmp}", nf
             if v.is_ref:
                 return v.zc_name, null_flag
-        ev, _ = self._emit_expr(arg)
+        ev, et = self._emit_expr(u)
+        if ev.startswith("&"):
+            return ev, "false"
+        if elem_zc and et != elem_zc:
+            tmp = self.L._fresh("_ref_tmp")
+            self.pre_stmts.append(f"{tmp}: {elem_zc} := {self._coerce(ev, et, elem_zc)}")
+            return f"&{tmp}", "false"
         return f"&{ev}", "false"
 
 
