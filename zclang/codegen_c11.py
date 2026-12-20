@@ -677,6 +677,7 @@ class _C11Codegen:
             w.schema == "dag" for w in getattr(tc, "wire_structs", {}).values()
         )
         self._wire_helpers_emitted: Set[str] = set()
+        self.uses_magic_div_simd: bool = False
         self._apa_helpers_needed: Set[str] = set()
         self._apa_certs: Dict[str, Dict[str, Any]] = {}
         self._all_fn_defs_by_name: Dict[str, FnDef] = {
@@ -3430,6 +3431,12 @@ class _C11Codegen:
 
         if "main" in self.tc.fns and not self.lib_mode:
             lines.extend(self._emit_c_main())
+
+        if self.uses_magic_div_simd:
+            for _idx, _ln in enumerate(lines):
+                if _ln == '#include "zclang_rt.h"':
+                    lines.insert(_idx + 1, '#include "zc_magic_div_simd.h"')
+                    break
 
         return "\n".join(lines) + "\n"
 
@@ -11462,6 +11469,88 @@ class _C11Codegen:
         _walk_e(body, set(), outer_ranges)
         return soa_acc, disq_soa
 
+    def _try_emit_magic_div_simd_for_loop(
+        self, stmt: ForStmt, eff_idx_ty: Type, start_tmp: str, end_tmp: str
+    ) -> bool:
+        """Auto-lower `for i in start..end { dst[i] = src[i] (/|%) d }` (u32, loop-invariant d)
+        to Lean-4-certified `zc_magic_u32_div_buf` / `zc_magic_u32_mod_buf` (`csrc/zc_magic_div_simd.h`).
+        """
+        if stmt.inclusive or stmt.body.tail_expr is not None or len(stmt.body.stmts) != 1:
+            return False
+        s0 = stmt.body.stmts[0]
+        if not isinstance(s0, AssignStmt) or s0.op is not None:
+            return False
+        if not (isinstance(s0.target, IndexExpr) and isinstance(s0.target.target, IdentExpr) and isinstance(s0.target.index, IdentExpr)):
+            return False
+        if s0.target.index.name != stmt.var:
+            return False
+        rhs = s0.value
+        if not isinstance(rhs, BinExpr) or rhs.op not in ("/", "%"):
+            return False
+        if not (isinstance(rhs.left, IndexExpr) and isinstance(rhs.left.target, IdentExpr) and isinstance(rhs.left.index, IdentExpr)):
+            return False
+        if rhs.left.index.name != stmt.var:
+            return False
+        dst_name = s0.target.target.name
+        src_name = rhs.left.target.name
+        dst_vb = self._lookup_var(dst_name)
+        src_vb = self._lookup_var(src_name)
+        if dst_vb is None or src_vb is None:
+            return False
+        if not isinstance(dst_vb.ty, (FixedArrayTy, SliceTy)) or dst_vb.ty.elem != U32_TY:
+            return False
+        if not isinstance(src_vb.ty, (FixedArrayTy, SliceTy)) or src_vb.ty.elem != U32_TY:
+            return False
+        # Skip if already hoisted by an outer loop (use plain codegen path instead)
+        if dst_name in self._hoisted_arrays or src_name in self._hoisted_arrays:
+            return False
+        div_e = rhs.right
+        if self.tc.type_of(div_e) != U32_TY:
+            return False
+        if not self._is_pure_const_expr(div_e):
+            return False
+        free_div = self._collect_free_vars(div_e, set())
+        if stmt.var in free_div or dst_name in free_div or src_name in free_div:
+            return False
+        const_d = self._const_int_expr(div_e)
+        if const_d is not None:
+            if const_d == 0 or (const_d & (const_d - 1)) == 0:
+                return False
+
+        def _arr_ptr_and_len(vb: _VarBinding) -> Tuple[str, str]:
+            if isinstance(vb.ty, FixedArrayTy):
+                ptr = vb.c_name if vb.is_fixed_array_ptr else f"{vb.c_name}.data"
+                return ptr, f"((uint64_t){vb.ty.size}u)"
+            sref = f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
+            return f"{sref}.typed", f"((uint64_t){sref}.len)"
+
+        dst_ptr, dst_len = _arr_ptr_and_len(dst_vb)
+        src_ptr, src_len = _arr_ptr_and_len(src_vb)
+        div_c = self._emit_expr(div_e)
+        d_tmp = self._fresh_tmp("mgd")
+        mg_tmp = self._fresh_tmp("mg")
+        n_tmp = self._fresh_tmp("mgn")
+        fn_c = "zc_magic_u32_div_buf" if rhs.op == "/" else "zc_magic_u32_mod_buf"
+        self.uses_magic_div_simd = True
+        self._emit_line(f"/* [ZC MAGIC-DIV SIMD] Lean-4-certified `{fn_c}` */")
+        self._emit_line(f"if ({end_tmp} > {start_tmp}) {{")
+        self._indent += 1
+        if not is_unsigned_int_type(eff_idx_ty):
+            self._emit_line(f'if ({start_tmp} < 0) {{ zc_rt_trap("magic_div negative start index", (uint64_t){start_tmp}, 0u); }}')
+        self._emit_line(f"uint64_t {n_tmp} = (uint64_t){end_tmp} - (uint64_t){start_tmp};")
+        self._emit_line(f'zc_rt_check_slice((uint64_t){start_tmp}, {n_tmp}, {dst_len}, "magic_div dst OOB");')
+        self._emit_line(f'zc_rt_check_slice((uint64_t){start_tmp}, {n_tmp}, {src_len}, "magic_div src OOB");')
+        self._emit_line(f"uint32_t {d_tmp} = (uint32_t)({div_c});")
+        if const_d is None:
+            self._emit_line(f'if ({d_tmp} == 0u) {{ zc_rt_trap("division by zero", 0u, 0u); }}')
+        self._emit_line(f"ZcMagicU32 {mg_tmp} = zc_magic_u32_init({d_tmp});")
+        self._emit_line(
+            f"{fn_c}({src_ptr} + (size_t){start_tmp}, {dst_ptr} + (size_t){start_tmp}, (size_t){n_tmp}, {mg_tmp});"
+        )
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
     def _emit_for_stmt(self, stmt: ForStmt) -> None:
         idx_ty = self.tc.type_of(stmt.start)
         eff_idx_ty = idx_ty if is_int_type(idx_ty) else I64_TY
@@ -11481,6 +11570,9 @@ class _C11Codegen:
             return
 
         if self._try_emit_soa_simd_for_loop(stmt, const_lo, const_hi, start_tmp, end_tmp):
+            return
+
+        if self._try_emit_magic_div_simd_for_loop(stmt, eff_idx_ty, start_tmp, end_tmp):
             return
 
         next_ranges = dict(self._loop_var_ranges)
