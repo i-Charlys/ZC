@@ -9118,6 +9118,8 @@ class _FnEmitter:
                 elem = self.L._array_elem_zc_type(ct)
                 if elem in ("i8", "u8"):
                     return self._span_from_slice_expr(f"{value_zc}[0..{ct.array_len}]", elem)
+        if _zc_is_int(value_ty):
+            return f"_ZcSpan{{ off: i64({value_zc}), len: 0i64 }}"
         raise CLiftError(
             f"cannot represent `{type(u).__name__}` as an arena `_ZcSpan` (found ZC type `{value_ty}`)",
             filename=self.L.unit.filename,
@@ -9898,9 +9900,26 @@ class _FnEmitter:
         if op in ("==", "!=", "<", "<=", ">", ">="):
             if lt == "_ZcSpan" and rt == "_ZcSpan":
                 return f"(({lv}).off {op} ({rv}).off)", "bool"
+            if lt == "_ZcSpan" and _zc_is_int(rt):
+                return f"(({lv}).off {op} i64({rv}))", "bool"
+            if rt == "_ZcSpan" and _zc_is_int(lt):
+                return f"(i64({lv}) {op} ({rv}).off)", "bool"
+            if lt == "_ZcSpan" and ("[]" in rt or "[" in rt):
+                rs = self._emit_span_value(expr.right)
+                return f"(({lv}).off {op} ({rs}).off)", "bool"
+            if rt == "_ZcSpan" and ("[]" in lt or "[" in lt):
+                ls = self._emit_span_value(expr.left)
+                return f"(({ls}).off {op} ({rv}).off)", "bool"
             raise CLiftError("ordered comparison between a span and a non-span", filename=self.L.unit.filename)
-        if op == "-" and lt == "_ZcSpan" and rt == "_ZcSpan":
-            return f"(({lv}).off - ({rv}).off)", "i64"
+        if op == "-":
+            if lt == "_ZcSpan" and rt == "_ZcSpan":
+                return f"(({lv}).off - ({rv}).off)", "i64"
+            if lt == "_ZcSpan" and ("[]" in rt or "[" in rt):
+                rs = self._emit_span_value(expr.right)
+                return f"(({lv}).off - ({rs}).off)", "i64"
+            if rt == "_ZcSpan" and ("[]" in lt or "[" in lt):
+                ls = self._emit_span_value(expr.left)
+                return f"(({ls}).off - ({rv}).off)", "i64"
         if op in ("+", "-"):
             if lt == "_ZcSpan" and _zc_is_int(rt):
                 span, delta, sign = lv, rv, op
@@ -11506,6 +11525,11 @@ class _FnEmitter:
         if isinstance(u, CUnaryOp) and u.op == "&":
             lv, lt = self._emit_lvalue(u.operand)
             if lt != "_ZcSpan":
+                if _zc_is_int(lt):
+                    tmp = self.L._fresh("_span_ref")
+                    self.pre_stmts.append(f"{tmp}: _ZcSpan := _ZcSpan{{ off: i64({lv}), len: 0i64 }}")
+                    self.post_stmts.append(f"{lv} = {self._coerce(f'{tmp}.off', 'i64', lt)}")
+                    return f"&{tmp}", "false"
                 raise CLiftError(
                     f"byte ** argument does not reference a `_ZcSpan` (found `{lt}`)",
                     filename=self.L.unit.filename,
