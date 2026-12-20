@@ -277,10 +277,10 @@ class FlatLayout:
         return "i64"
 
     def align_of(self, ty: CType) -> int:
-        if ty.ptr_depth > 0:
-            return 8
         if ty.array_dims:
             return self.align_of(replace(ty, array_dims=ty.array_dims[1:]))
+        if ty.ptr_depth > 0:
+            return 8
         if ty.kind in ("i8", "u8", "bool"):
             return 1
         if ty.kind in ("i16", "u16"):
@@ -306,8 +306,6 @@ class FlatLayout:
         return ()
 
     def sizeof_type(self, ty: CType) -> int:
-        if ty.ptr_depth > 0:
-            return 8
         if ty.array_dims:
             total = 1
             for d in ty.array_dims:
@@ -315,6 +313,8 @@ class FlatLayout:
                     return 0
                 total *= d
             return total * self.sizeof_type(replace(ty, array_dims=()))
+        if ty.ptr_depth > 0:
+            return 8
         if ty.kind in ("i8", "u8", "bool", "void"):
             return 1
         if ty.kind in ("i16", "u16"):
@@ -466,6 +466,9 @@ fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u64 {
 }
 
 fn _zc_flat_calloc(m: &_ZcFlatMem, nmemb: u64, size: u64) -> u64 {
+    if nmemb != 0u64 && size > (m.heap_end / nmemb) {
+        return 0u64
+    }
     tot: u64 := nmemb *% size
     p: u64 := _zc_flat_malloc(m, tot)
     if p == 0u64 {
@@ -478,10 +481,38 @@ fn _zc_flat_calloc(m: &_ZcFlatMem, nmemb: u64, size: u64) -> u64 {
 }
 
 fn _zc_flat_free(m: &_ZcFlatMem, paddr: u64) {
+    if paddr == 0u64 {
+        return
+    }
     if paddr < 196624u64 || paddr >= m.heap_ptr {
+        _zc_flat_trap()
         return
     }
     hdr: u64 := paddr -% 16u64
+    // Validate paddr matches an exact active block header (catch interior/double frees)
+    found: bool := false
+    vcur: u64 := 196608u64
+    for _vf_i in 0..8192 {
+        if vcur >= m.heap_ptr {
+            stop
+        }
+        vbsz: u64 := read_u64_le(m.data, i64(vcur))
+        vin_use: u64 := read_u64_le(m.data, i64(vcur +% 8u64))
+        if vbsz == 0u64 {
+            stop
+        }
+        if vcur == hdr {
+            if vin_use != 0u64 {
+                found = true
+            }
+            stop
+        }
+        vcur = vcur +% 16u64 +% vbsz
+    }
+    if !found {
+        _zc_flat_trap()
+        return
+    }
     write_u64_le(m.data, i64(hdr +% 8u64), 0u64)
     // Coalesce consecutive free blocks and rewind heap_ptr when the tail is free
     cur: u64 := 196608u64
@@ -1021,7 +1052,15 @@ fn _zc_st_f32(m: &_ZcFlatMem, addr: u64, v_in: f32) {
         return
     }
     if exp <= 0i32 {
-        write_u32_le(m.data, i64(addr), sign)
+        sh: i32 := 1i32 - exp
+        if sh > 24i32 {
+            write_u32_le(m.data, i64(addr), sign)
+            return
+        }
+        vs: f64 := v
+        for _si in 0..sh { vs = vs * 0.5 }
+        smant: u32 := u32(vs * 8388608.0 + 0.5)
+        write_u32_le(m.data, i64(addr), sign | smant)
         return
     }
     mant: u32 := u32((v - 1.0) * 8388608.0 + 0.5)
@@ -1089,7 +1128,15 @@ fn _zc_st_f64(m: &_ZcFlatMem, addr: u64, v_in: f64) {
         return
     }
     if exp <= 0i32 {
-        write_u64_le(m.data, i64(addr), sign)
+        sh: i32 := 1i32 - exp
+        if sh > 53i32 {
+            write_u64_le(m.data, i64(addr), sign)
+            return
+        }
+        vs: f64 := v
+        for _si in 0..sh { vs = vs * 0.5 }
+        smant: u64 := u64(vs * 4503599627370496.0 + 0.5)
+        write_u64_le(m.data, i64(addr), sign | smant)
         return
     }
     mant: u64 := u64((v - 1.0) * 4503599627370496.0 + 0.5)
@@ -1724,21 +1771,52 @@ class _FlatFnEmitter:
         out.append(f"{indent}_zc_st_{uty}({self.m_arg}, {addr}, {new_val})")
 
     def _member_bitfield_info(self, expr: CMember) -> Optional[Tuple[str, CType, int, int]]:
-        if expr.is_arrow:
-            base_a, base_t = self._emit_expr(expr.base)
-            base_a = self._coerce(base_a, base_t, "u64")
-            bt = self._infer_ctype(expr.base)
-            st_ty = replace(bt, ptr_depth=bt.ptr_depth - 1) if (bt is not None and bt.ptr_depth > 0) else (bt or CType.prim("u8"))
-        else:
-            base_a, st_ty = self._emit_addr(expr.base)
+        bt = self._infer_ctype(expr.base)
+        if bt is None:
+            return None
+        st_ty = replace(bt, ptr_depth=bt.ptr_depth - 1) if (expr.is_arrow and bt.ptr_depth > 0) else bt
         bi = self.L.layout.bitfield_info(st_ty, expr.field)
         if bi is None or bi[2] is None or bi[3] is None:
             return None
+        if expr.is_arrow or isinstance(expr.base, CCall):
+            base_a, base_t = self._emit_expr(expr.base)
+            base_a = self._coerce(base_a, base_t, "u64")
+        else:
+            base_a, _ = self._emit_addr(expr.base)
         off, fty, bit_off, bit_w = bi
         addr = f"({base_a} +% {off}u64)" if off else base_a
         return addr, fty, bit_off, bit_w
 
+    def _resolve_struct_init_items(self, ty: CType, init: CInitList) -> List[Tuple[str, CExpr]]:
+        fields = [f for f in self.L.layout._fields_of(ty) if f.name or f.bitfield_width is None]
+        name_to_idx = {f.name: i for i, f in enumerate(fields) if f.name}
+        pos_idx = 0
+        out: List[Tuple[str, CExpr]] = []
+        for idx, item in enumerate(init.items):
+            desig = init.designators[idx] if idx < len(init.designators) else ""
+            if desig.startswith("."):
+                fname = desig[1:].split(".", 1)[0]
+                if fname in name_to_idx:
+                    pos_idx = name_to_idx[fname]
+                    out.append((fname, item))
+                    pos_idx += 1
+                    continue
+            if pos_idx < len(fields):
+                fname = fields[pos_idx].name
+                if fname:
+                    out.append((fname, item))
+                pos_idx += 1
+        return out
+
     def _emit_init_into_mem(self, base_addr: int, ty: CType, init: CExpr, out: List[str], indent: str) -> None:
+        if isinstance(init, CStrLit) and ty.array_dims and ty.ptr_depth == 0:
+            raw = init.value.encode("utf-8") + b"\x00"
+            max_n = self.L.layout.sizeof_type(ty)
+            if max_n > 0:
+                raw = raw[:max_n]
+            for i, b in enumerate(raw):
+                out.append(f"{indent}_zc_st_u8({self.m_arg}, {base_addr + i}u64, {b}u8)")
+            return
         if isinstance(init, CInitList):
             if ty.array_dims:
                 elem_ty = replace(ty, array_dims=())
@@ -1747,21 +1825,19 @@ class _FlatFnEmitter:
                     self._emit_init_into_mem(base_addr + idx * esz, elem_ty, item, out, indent)
                 return
             if ty.kind in ("struct", "union"):
-                fields = self.L.layout._fields_of(ty)
-                for idx, item in enumerate(init.items):
-                    if idx < len(fields):
-                        bi = self.L.layout.bitfield_info(ty, fields[idx].name)
-                        if bi is not None:
-                            off, fty, bit_off, bit_w = bi
-                            if bit_off is not None and bit_w is not None:
-                                self.pre = []
-                                v, vt = self._emit_expr(item)
-                                for pl in self.pre:
-                                    out.append(f"{indent}{pl}")
-                                self.pre = []
-                                self._emit_bitfield_store(f"{base_addr + off}u64", fty, bit_off, bit_w, v, vt, out, indent)
-                            else:
-                                self._emit_init_into_mem(base_addr + off, fty, item, out, indent)
+                for fname, item in self._resolve_struct_init_items(ty, init):
+                    bi = self.L.layout.bitfield_info(ty, fname)
+                    if bi is not None:
+                        off, fty, bit_off, bit_w = bi
+                        if bit_off is not None and bit_w is not None:
+                            self.pre = []
+                            v, vt = self._emit_expr(item)
+                            for pl in self.pre:
+                                out.append(f"{indent}{pl}")
+                            self.pre = []
+                            self._emit_bitfield_store(f"{base_addr + off}u64", fty, bit_off, bit_w, v, vt, out, indent)
+                        else:
+                            self._emit_init_into_mem(base_addr + off, fty, item, out, indent)
                 return
         v, vt = self._emit_expr(init)
         for p in self.pre:
@@ -1788,9 +1864,7 @@ class _FlatFnEmitter:
         if isinstance(expr, CIndex):
             bt = self._infer_ctype(expr.base)
             if bt is not None:
-                if bt.ptr_depth > 0 and not bt.array_dims:
-                    return replace(bt, ptr_depth=bt.ptr_depth - 1)
-                if bt.array_dims and bt.ptr_depth == 0:
+                if bt.array_dims:
                     return replace(bt, array_dims=bt.array_dims[1:])
                 if bt.ptr_depth > 0:
                     return replace(bt, ptr_depth=bt.ptr_depth - 1)
@@ -1835,6 +1909,10 @@ class _FlatFnEmitter:
                 base_a = self._coerce(base_a, base_t, "u64")
                 bt = self._infer_ctype(expr.base)
                 st_ty = replace(bt, ptr_depth=bt.ptr_depth - 1) if (bt is not None and bt.ptr_depth > 0) else (bt or CType.prim("u8"))
+            elif isinstance(expr.base, CCall):
+                base_a, base_t = self._emit_expr(expr.base)
+                base_a = self._coerce(base_a, base_t, "u64")
+                st_ty = self._infer_ctype(expr.base) or CType.prim("u8")
             else:
                 base_a, st_ty = self._emit_addr(expr.base)
             fi = self.L.layout.field_info(st_ty, expr.field)
@@ -1845,16 +1923,16 @@ class _FlatFnEmitter:
         if isinstance(expr, CIndex):
             bt = self._infer_ctype(expr.base)
             is_reg_param = isinstance(expr.base, CIdent) and expr.base.name in self.vars and not self.vars[expr.base.name].in_mem
-            if bt is not None and bt.array_dims and bt.ptr_depth == 0 and not is_reg_param:
+            if bt is not None and bt.array_dims and not is_reg_param:
                 base_a, _ = self._emit_addr(expr.base)
                 elem_ty = replace(bt, array_dims=bt.array_dims[1:])
             else:
                 bv, bvt = self._emit_expr(expr.base)
                 base_a = self._coerce(bv, bvt, "u64")
-                if bt is not None and bt.ptr_depth > 0:
-                    elem_ty = replace(bt, ptr_depth=bt.ptr_depth - 1)
-                elif bt is not None and bt.array_dims:
+                if bt is not None and bt.array_dims:
                     elem_ty = replace(bt, array_dims=bt.array_dims[1:])
+                elif bt is not None and bt.ptr_depth > 0:
+                    elem_ty = replace(bt, ptr_depth=bt.ptr_depth - 1)
                 else:
                     elem_ty = CType.prim("u8")
             iv, it = self._emit_expr(expr.index)
@@ -2126,34 +2204,43 @@ class _FlatFnEmitter:
         self.goto_sm_lbl = None
 
     def _emit_dyn_init(self, addr_expr: str, ty: CType, init: CExpr, out: List[str]) -> None:
+        if isinstance(init, CStrLit) and ty.array_dims and ty.ptr_depth == 0:
+            raw = init.value.encode("utf-8") + b"\x00"
+            max_n = self.L.layout.sizeof_type(ty)
+            if max_n > 0:
+                raw = raw[:max_n]
+            for i, b in enumerate(raw):
+                out.append(f"_zc_st_u8({self.m_arg}, ({addr_expr} +% {i}u64), {b}u8)")
+            return
+        saved_pre = self.pre
         if isinstance(init, CInitList):
             if ty.array_dims:
                 elem_ty = replace(ty, array_dims=())
                 esz = self.L.layout.sizeof_type(elem_ty)
                 for idx, item in enumerate(init.items):
                     self._emit_dyn_init(f"({addr_expr} +% {idx * esz}u64)", elem_ty, item, out)
+                self.pre = saved_pre
                 return
             if ty.kind in ("struct", "union"):
-                fields = self.L.layout._fields_of(ty)
-                for idx, item in enumerate(init.items):
-                    if idx < len(fields):
-                        bi = self.L.layout.bitfield_info(ty, fields[idx].name)
-                        if bi is not None:
-                            off, fty, bit_off, bit_w = bi
-                            faddr = f"({addr_expr} +% {off}u64)"
-                            if bit_off is not None and bit_w is not None:
-                                self.pre = []
-                                v, vt = self._emit_expr(item)
-                                out.extend(self.pre)
-                                self.pre = []
-                                self._emit_bitfield_store(faddr, fty, bit_off, bit_w, v, vt, out)
-                            else:
-                                self._emit_dyn_init(faddr, fty, item, out)
+                for fname, item in self._resolve_struct_init_items(ty, init):
+                    bi = self.L.layout.bitfield_info(ty, fname)
+                    if bi is not None:
+                        off, fty, bit_off, bit_w = bi
+                        faddr = f"({addr_expr} +% {off}u64)"
+                        if bit_off is not None and bit_w is not None:
+                            self.pre = []
+                            v, vt = self._emit_expr(item)
+                            out.extend(self.pre)
+                            self.pre = []
+                            self._emit_bitfield_store(faddr, fty, bit_off, bit_w, v, vt, out)
+                        else:
+                            self._emit_dyn_init(faddr, fty, item, out)
+                self.pre = saved_pre
                 return
         self.pre = []
         v, vt = self._emit_expr(init)
         out.extend(self.pre)
-        self.pre = []
+        self.pre = saved_pre
         self._emit_store_scalar(addr_expr, ty, v, vt, out)
 
     def _emit_expr(self, expr: CExpr) -> Tuple[str, str]:

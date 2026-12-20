@@ -322,6 +322,61 @@ int main(void) {
 }
 """,
     )
+    _check_flat_trap(
+        "free_interior_ptr",
+        """
+#include <stdlib.h>
+int main(void) {
+    char *p = (char *)malloc(64);
+    free(p + 16);
+    return 0;
+}
+""",
+    )
+
+
+def test_flat_audit2_edge_cases() -> None:
+    _check_flat_parity(
+        "flat_audit2",
+        """
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct BF2 { unsigned a : 20; unsigned b : 20; unsigned : 0; unsigned c : 3; };
+struct Desig { int a; int b; int c; };
+typedef struct { int x; int y; } V;
+static V add1(V a) { V r = {a.x + 1, a.y + 1}; return r; }
+static V mul2(V a) { V r = {a.x * 2, a.y * 2}; return r; }
+
+int main(void) {
+    void *ov = calloc((size_t)1 << 33, (size_t)1 << 31);
+    uint32_t sub_bits = 1u;
+    float sub = 0.0f;
+    memcpy(&sub, &sub_bits, 4);
+    float copy = sub;
+    uint32_t out = 0;
+    memcpy(&out, &copy, 4);
+    struct BF2 bf = { 0xABCDEu, 0x12345u, 5u };
+    bf.c += 1;
+    struct Desig ds = { .c = 30, .a = 10 };
+    V nested = add1(mul2((V){ 1, 2 }));
+    int nx = mul2((V){ 3, 4 }).x;
+    char buf[16] = "abcdefg";
+    memmove(buf + 2, buf, 5);
+    buf[7] = 0;
+    V (*ops[2])(V) = { add1, mul2 };
+    V v = { 3, 4 };
+    v = ops[0](v);
+    v = ops[1](v);
+    printf("ov=%d sub=%08x bf=%x,%x,%u,%zu ds=%d,%d,%d n=%d,%d,%d buf=%s v=%d,%d\\n",
+           ov == 0, out, bf.a, bf.b, bf.c, sizeof(bf),
+           ds.a, ds.b, ds.c, nested.x, nested.y, nx, buf, v.x, v.y);
+    return 0;
+}
+""",
+    )
 
 
 def main() -> int:
@@ -333,6 +388,7 @@ def main() -> int:
         test_flat_f32_struct_byval_and_for_continue,
         test_flat_adversarial_safety_and_abi,
         test_flat_runtime_traps,
+        test_flat_audit2_edge_cases,
     ]
     for fn in tests:
         fn()
