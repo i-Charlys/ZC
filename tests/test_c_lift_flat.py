@@ -158,11 +158,91 @@ int main(void) {
     )
 
 
+def test_flat_allocator_fnptrs_and_sccs() -> None:
+    _check_flat_parity(
+        "flat_alloc_scc",
+        """
+#include <stdio.h>
+#include <stdlib.h>
+
+struct Hooks {
+    void *(*alloc_fn)(size_t);
+    void (*free_fn)(void *);
+};
+static struct Hooks g_hooks = { malloc, free };
+
+static int eval_b(int n);
+static int eval_a(int n) {
+    if (n <= 0) return 1;
+    return n + eval_b(n - 1);
+}
+static int eval_b(int n) {
+    if (n <= 0) return 2;
+    return 2 * eval_a(n - 1);
+}
+
+int main(void) {
+    int *p = (int *)g_hooks.alloc_fn(sizeof(int) * 2);
+    p[0] = eval_a(5);
+    int parsed = 0;
+    sscanf("0x1a", "%x", &parsed);
+    p[1] = parsed;
+    printf("a=%d hex=%d\\n", p[0], p[1]);
+    g_hooks.free_fn(p);
+    return 0;
+}
+""",
+    )
+
+
+def test_flat_f32_struct_byval_and_for_continue() -> None:
+    _check_flat_parity(
+        "flat_f32_byval",
+        """
+#include <stdio.h>
+#include <math.h>
+#include <assert.h>
+
+typedef struct {
+    float x;
+    float y;
+} Vec2;
+
+static Vec2 make_vec(float x, float y) {
+    Vec2 v;
+    v.x = x;
+    v.y = y;
+    return v;
+}
+
+int main(void) {
+    Vec2 arr[4];
+    for (int i = 0; i < 4; i++) {
+        arr[i] = make_vec((float)i * 1.5f, (float)(i + 1));
+    }
+    Vec2 tmp = arr[1];
+    arr[1] = arr[3];
+    arr[3] = tmp;
+    int acc = 0;
+    for (int k = 0; k < 4; k++) {
+        if (k == 2) continue;
+        acc += (int)floor((double)arr[k].x * 10.0);
+    }
+    assert(acc > 0);
+    printf("acc=%d y1=%d\\n", acc, (int)arr[1].y);
+    return 0;
+}
+""",
+    )
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
         test_flat_union_realloc_voidptr_fnptr,
         test_flat_mem_ops_and_linked_list,
+        test_flat_allocator_fnptrs_and_sccs,
+        test_flat_f32_struct_byval_and_for_continue,
     ]
     for fn in tests:
         fn()
