@@ -1,0 +1,210 @@
+// std/dsu.zc — Zero-Heap Disjoint Set Union-Find (Path-Halving & Versioned Rollback)
+//
+// Canonical pure-ZC implementation (0 malloc, 0 recursion, 0 raw {}, AARA-clean):
+//   1. Fast Path-Halving DSU (`O(alpha(n))` amortized):
+//      - `dsu_init(parent, size, n)`
+//      - `dsu_find(parent, x)` (iterative path halving)
+//      - `dsu_union(parent, size, a, b)` (union by size, returns new root)
+//      - `dsu_same(parent, a, b)`
+//      - `dsu_component_size(parent, size, x)`
+//   2. Versioned Rollback DSU (`O(log n)` worst-case find, exact `O(delta)` rollback,
+//      mirroring `zcmath/csrc/zcvid_flat_egraph.h` undo-trail design):
+//      - `rdsu_init(parent, rank, n)`
+//      - `rdsu_find(parent, x)` (read-only `const u32[]`, never mutates history)
+//      - `rdsu_union(parent, rank, trail_idx, trail_parent, trail_rank, trail_top, a, b)`
+//      - `rdsu_same(parent, a, b)`
+//      - `rdsu_rollback(parent, rank, trail_idx, trail_parent, trail_rank, trail_top, saved_top)`
+
+const DSU_NONE: u32 := 0xFFFFFFFFu32
+
+// =========================================================================
+// 1. Fast Path-Halving DSU (Union by Size, O(alpha(n)) amortized)
+// =========================================================================
+
+fn dsu_init(parent: u32[], size: u32[], n: u32) {
+    lim := u64(n)
+    if lim > u64(parent.len) {
+        lim = u64(parent.len)
+    }
+    if lim > u64(size.len) {
+        lim = u64(size.len)
+    }
+    for i in 0u64..lim {
+        parent[i] = u32(i)
+        size[i] = 1u32
+    }
+}
+
+fn dsu_find(parent: u32[], x_in: u32) -> u32 {
+    if u64(x_in) >= u64(parent.len) {
+        return DSU_NONE
+    }
+    x: u32 := x_in
+    // Iterative path halving: with union-by-size on u32 indices, depth <= 32.
+    for _step in 0..64 {
+        p: u32 := parent[u64(x)]
+        if p == x || u64(p) >= u64(parent.len) {
+            stop
+        }
+        gp: u32 := parent[u64(p)]
+        parent[u64(x)] = gp
+        x = gp
+    }
+    return x
+}
+
+fn dsu_union(parent: u32[], size: u32[], a: u32, b: u32) -> u32 {
+    ra: u32 := dsu_find(parent, a)
+    rb: u32 := dsu_find(parent, b)
+    if ra == DSU_NONE || rb == DSU_NONE {
+        return DSU_NONE
+    }
+    if ra == rb {
+        return ra
+    }
+    if u64(ra) >= u64(size.len) || u64(rb) >= u64(size.len) {
+        return DSU_NONE
+    }
+    if size[u64(ra)] < size[u64(rb)] {
+        tmp: u32 := ra
+        ra = rb
+        rb = tmp
+    }
+    parent[u64(rb)] = ra
+    size[u64(ra)] = size[u64(ra)] +% size[u64(rb)]
+    return ra
+}
+
+fn dsu_same(parent: u32[], a: u32, b: u32) -> bool {
+    ra: u32 := dsu_find(parent, a)
+    rb: u32 := dsu_find(parent, b)
+    if ra == DSU_NONE || rb == DSU_NONE {
+        return false
+    }
+    return ra == rb
+}
+
+fn dsu_component_size(parent: u32[], size: const u32[], x: u32) -> u32 {
+    r: u32 := dsu_find(parent, x)
+    if r == DSU_NONE || u64(r) >= u64(size.len) {
+        return 0u32
+    }
+    return size[u64(r)]
+}
+
+// =========================================================================
+// 2. Versioned Rollback DSU (Union by Rank + Undo Trail, O(delta) rollback)
+// =========================================================================
+
+fn rdsu_init(parent: u32[], rank: u32[], n: u32) {
+    lim := u64(n)
+    if lim > u64(parent.len) {
+        lim = u64(parent.len)
+    }
+    if lim > u64(rank.len) {
+        lim = u64(rank.len)
+    }
+    for i in 0u64..lim {
+        parent[i] = u32(i)
+        rank[i] = 0u32
+    }
+}
+
+// Read-only O(log n) canonical representative (preserves exact undo history).
+fn rdsu_find(parent: const u32[], x_in: u32) -> u32 {
+    if u64(x_in) >= u64(parent.len) {
+        return DSU_NONE
+    }
+    x: u32 := x_in
+    for _step in 0..64 {
+        p: u32 := parent[u64(x)]
+        if p == x || u64(p) >= u64(parent.len) {
+            stop
+        }
+        x = p
+    }
+    return x
+}
+
+fn rdsu_same(parent: const u32[], a: u32, b: u32) -> bool {
+    ra: u32 := rdsu_find(parent, a)
+    rb: u32 := rdsu_find(parent, b)
+    if ra == DSU_NONE || rb == DSU_NONE {
+        return false
+    }
+    return ra == rb
+}
+
+// Union by rank with undo-trail recording.
+// Returns the new `trail_top` (unchanged if already merged or out of bounds / trail full).
+fn rdsu_union(
+    parent: u32[],
+    rank: u32[],
+    trail_idx: u32[],
+    trail_parent: u32[],
+    trail_rank: u32[],
+    trail_top: u32,
+    a: u32,
+    b: u32,
+) -> u32 {
+    ra: u32 := rdsu_find(parent, a)
+    rb: u32 := rdsu_find(parent, b)
+    if ra == DSU_NONE || rb == DSU_NONE || ra == rb {
+        return trail_top
+    }
+    if u64(ra) >= u64(rank.len) || u64(rb) >= u64(rank.len) {
+        return trail_top
+    }
+    if rank[u64(ra)] < rank[u64(rb)] {
+        tmp: u32 := ra
+        ra = rb
+        rb = tmp
+    }
+    same_rank: bool := rank[u64(ra)] == rank[u64(rb)]
+    need: u64 := same_rank ? 2u64 : 1u64
+    top: u64 := u64(trail_top)
+    if top + need > u64(trail_idx.len) || top + need > u64(trail_parent.len) || top + need > u64(trail_rank.len) {
+        return trail_top
+    }
+    trail_idx[top] = rb
+    trail_parent[top] = parent[u64(rb)]
+    trail_rank[top] = rank[u64(rb)]
+    top = top + 1u64
+    if same_rank {
+        trail_idx[top] = ra
+        trail_parent[top] = parent[u64(ra)]
+        trail_rank[top] = rank[u64(ra)]
+        top = top + 1u64
+        rank[u64(ra)] = rank[u64(ra)] +% 1u32
+    }
+    parent[u64(rb)] = ra
+    return u32(top)
+}
+
+// Restore DSU state exactly back to `saved_top` in O(trail_top - saved_top).
+fn rdsu_rollback(
+    parent: u32[],
+    rank: u32[],
+    trail_idx: const u32[],
+    trail_parent: const u32[],
+    trail_rank: const u32[],
+    trail_top: u32,
+    saved_top: u32,
+) -> u32 {
+    if trail_top <= saved_top {
+        return trail_top
+    }
+    steps: u64 := u64(trail_top) - u64(saved_top)
+    top: u64 := u64(trail_top)
+    for _k in 0u64..steps {
+        top = top - 1u64
+        if top < u64(trail_idx.len) && top < u64(trail_parent.len) && top < u64(trail_rank.len) {
+            idx: u64 := u64(trail_idx[top])
+            if idx < u64(parent.len) && idx < u64(rank.len) {
+                parent[idx] = trail_parent[top]
+                rank[idx] = trail_rank[top]
+            }
+        }
+    }
+    return saved_top
+}
