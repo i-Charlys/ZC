@@ -100,6 +100,14 @@ from zclang.c_lift_passes import (
     emit_zc_file_cursor_helpers,
     run_field_sensitive_andersen,
 )
+from zclang.c_lift_lattice import (
+    REPR_LATTICE,
+    REPR_NON_SPAN,
+    REPR_SPAN_ONLY,
+    LatticeCell,
+    PropagatorSolver,
+    install_bidirectional_compat,
+)
 from zclang.formatter import format_source
 
 
@@ -1570,11 +1578,119 @@ class CLifter:
             if not changed:
                 break
 
+        self._refine_spans_with_propagators()
+
         self.span_enabled = bool(
             self.span_fields or self.span_locals or self.span_params
             or self.span_ref_params or self.span_array_params or self.span_returns
         )
         self.fn_needs_arena = needs if self.span_enabled else set()
+
+    def _refine_spans_with_propagators(self) -> None:
+        """Monotone lattice-propagator refinement (from OrionReed/bireactive).
+
+        Prevents `_ZcSpan` from colliding with `ARRAY_NODE` (`u64`), `POOL_NODE` (`u32`),
+        typed non-byte pointers (`u16*`, `f32*`), or un-spanned static globals
+        (`stbi_failure_reason`), propagating `REPR_NON_SPAN` to fixpoint across
+        assignments, calls, and returns.
+        """
+        solver = PropagatorSolver()
+        cells: Dict[Tuple[str, str], LatticeCell[int]] = {}
+
+        def _cell(scope: str, name: str) -> LatticeCell[int]:
+            k = (scope, name)
+            c = cells.get(k)
+            if c is None:
+                c = LatticeCell(REPR_LATTICE, name=f"{scope}.{name}")
+                cells[k] = c
+            return c
+
+        def _is_non_span_ctype(ty: Optional[CType]) -> bool:
+            if ty is None:
+                return False
+            if ty.kind in self.array_pools and ty.ptr_depth in (1, 2):
+                return True
+            if ty.kind == "struct" and ty.name in self.pools:
+                return True
+            if ty.is_pointer and not _is_byte_pointer_type(ty) and not ty.is_void_ptr and not _is_byte_pointer_pointer_type(ty):
+                return True
+            return False
+
+        def _expr_cell(fn_name: str, expr: Optional[CExpr], local_tys: Dict[str, CType]) -> Optional[LatticeCell[int]]:
+            if expr is None:
+                return None
+            u = _unwrap_cast(expr)
+            if isinstance(u, CIdent):
+                if u.name in local_tys:
+                    c = _cell(fn_name, u.name)
+                    if _is_non_span_ctype(local_tys[u.name]):
+                        c.merge(REPR_NON_SPAN)
+                    return c
+            if isinstance(u, CCall) and isinstance(u.callee, CIdent):
+                cname = u.callee.name
+                if cname in self.funcs_by_name and cname not in self.identity_void_funcs:
+                    cfn = self.funcs_by_name[cname]
+                    rc = _cell(cname, "__ret__")
+                    if _is_non_span_ctype(cfn.ret_type):
+                        rc.merge(REPR_NON_SPAN)
+                    return rc
+            return None
+
+        # Seed types for all functions, locals, params, returns
+        for fn_name, fn in self.funcs_by_name.items():
+            rc = _cell(fn_name, "__ret__")
+            if _is_non_span_ctype(fn.ret_type):
+                rc.merge(REPR_NON_SPAN)
+            local_tys: Dict[str, CType] = {p.name: p.type for p in fn.params}
+            for p in fn.params:
+                pc = _cell(fn_name, p.name)
+                if _is_non_span_ctype(p.type) or (fn_name, p.name) in self.prim_array_vars:
+                    pc.merge(REPR_NON_SPAN)
+            for s in _walk_stmts(fn.body):
+                if isinstance(s, CVarDecl):
+                    local_tys[s.name] = s.type
+                    vc = _cell(fn_name, s.name)
+                    if _is_non_span_ctype(s.type) or (fn_name, s.name) in self.prim_array_vars:
+                        vc.merge(REPR_NON_SPAN)
+
+            for s in _walk_stmts(fn.body):
+                if isinstance(s, CVarDecl) and s.init is not None:
+                    ec = _expr_cell(fn_name, s.init, local_tys)
+                    if ec is not None:
+                        install_bidirectional_compat(solver, _cell(fn_name, s.name), ec)
+                elif isinstance(s, CReturn) and s.value is not None:
+                    ec = _expr_cell(fn_name, s.value, local_tys)
+                    if ec is not None:
+                        install_bidirectional_compat(solver, rc, ec)
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CAssign) and e.op == "=":
+                    lc = _expr_cell(fn_name, e.target, local_tys)
+                    ec = _expr_cell(fn_name, e.value, local_tys)
+                    if lc is not None and ec is not None:
+                        install_bidirectional_compat(solver, lc, ec)
+                elif isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in self.funcs_by_name:
+                    callee = self.funcs_by_name[e.callee.name]
+                    for ai, arg in enumerate(e.args):
+                        if ai < len(callee.params) and not callee.params[ai].type.is_void_ptr:
+                            ac = _expr_cell(fn_name, arg, local_tys)
+                            pc = _cell(callee.name, callee.params[ai].name)
+                            if ac is not None:
+                                install_bidirectional_compat(solver, pc, ac)
+
+        solver.solve()
+
+        for fn_name in list(self.span_returns):
+            rc = cells.get((fn_name, "__ret__"))
+            if rc is not None and not (rc.value & REPR_SPAN_ONLY):
+                self.span_returns.discard(fn_name)
+        for fn_name, vname in list(self.span_locals):
+            vc = cells.get((fn_name, vname))
+            if vc is not None and not (vc.value & REPR_SPAN_ONLY):
+                self.span_locals.discard((fn_name, vname))
+        for fn_name, pname in list(self.span_params):
+            pc = cells.get((fn_name, pname))
+            if pc is not None and not (pc.value & REPR_SPAN_ONLY):
+                self.span_params.discard((fn_name, pname))
 
     def _analyze_span_copybacks(self) -> None:
         """Record external byte slices stored in span fields for copy-back at function return."""
