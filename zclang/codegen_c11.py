@@ -565,6 +565,7 @@ class _VarBinding:
     slice_c_type: Optional[str] = None
     fn_param_idx: Optional[int] = None
     nibble_proven: bool = False
+    mmu_disp_alias: Optional[Tuple[str, int]] = None
 
 
 @dataclass
@@ -4457,7 +4458,11 @@ class _C11Codegen:
                 continue
             if isinstance(cur, CallExpr):
                 ct = self.tc.call_targets.get(id(cur))
-                if ct is not None and ct.kind == "builtin" and (ct.name.startswith("mmu_ld_") or ct.name.startswith("mmu_st_")):
+                if ct is not None and ct.kind == "builtin" and (
+                    ct.name.startswith("mmu_ld_")
+                    or ct.name.startswith("mmu_st_")
+                    or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_memset", "mmu_memcmp")
+                ):
                     return True
                 stack.append(cur.callee)
                 stack.extend(cur.args)
@@ -6525,6 +6530,28 @@ class _C11Codegen:
                 and ty.name in ("u8x16", "u8x32")
                 and self._is_nibble_proven_simd(stmt.init)
             )
+            mmu_disp_alias: Optional[Tuple[str, int]] = None
+            if (
+                self._cur_fn_has_mmu_b
+                and isinstance(ty, PrimTy)
+                and ty.name == "u32"
+                and stmt.bind.name not in self._fn_mutated_var_names
+            ):
+                b_e, d = self._split_mmu_addr_disp(stmt.init)
+                if d != 0 and -65528 <= d <= 65528 and isinstance(b_e, IdentExpr):
+                    b_vb = self._lookup_var(b_e.name)
+                    if (
+                        b_vb is not None
+                        and isinstance(b_vb.ty, PrimTy)
+                        and b_vb.ty.name == "u32"
+                        and b_vb.zc_name not in self._fn_mutated_var_names
+                    ):
+                        if b_vb.mmu_disp_alias is not None:
+                            rc, rd = b_vb.mmu_disp_alias
+                            if -65528 <= rd + d <= 65528:
+                                mmu_disp_alias = (rc, rd + d)
+                        else:
+                            mmu_disp_alias = (b_vb.c_name, d)
             self._bind_var(
                 _VarBinding(
                     zc_name=stmt.bind.name,
@@ -6536,6 +6563,7 @@ class _C11Codegen:
                     is_mut=stmt.bind.is_mut,
                     slice_c_type=(c_ty if isinstance(ty, SliceTy) else None),
                     nibble_proven=nibble_proven,
+                    mmu_disp_alias=mmu_disp_alias,
                 )
             )
             # Record guard facts for newly bound integer / length-alias / slice bindings
@@ -10133,6 +10161,62 @@ class _C11Codegen:
         s_lo, s_hi = _INT_TYPE_BOUNDS[src_ty.name]
         d_lo, d_hi = _INT_TYPE_BOUNDS[dst_ty.name]
         return d_lo <= s_lo and s_hi <= d_hi
+
+    def _eval_mmu_const_int(self, expr: Expr) -> Optional[int]:
+        if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
+            return int(expr.value)
+        if isinstance(expr, UnaryExpr) and expr.op == "-":
+            inner = self._eval_mmu_const_int(expr.operand)
+            return -inner if inner is not None else None
+        if isinstance(expr, CastExpr):
+            return self._eval_mmu_const_int(expr.expr)
+        if (
+            isinstance(expr, CallExpr)
+            and isinstance(expr.callee, IdentExpr)
+            and expr.callee.name in ("u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "usize", "isize")
+            and len(expr.args) == 1
+        ):
+            return self._eval_mmu_const_int(expr.args[0])
+        if isinstance(expr, BinExpr) and expr.op in ("+", "+%", "-", "-%", "*", "*%"):
+            lv = self._eval_mmu_const_int(expr.left)
+            rv = self._eval_mmu_const_int(expr.right)
+            if lv is not None and rv is not None:
+                if expr.op in ("+", "+%"):
+                    return lv + rv
+                if expr.op in ("-", "-%"):
+                    return lv - rv
+                return lv * rv
+        return self._const_int_expr(expr)
+
+    def _split_mmu_addr_disp(self, expr: Expr) -> Tuple[Expr, int]:
+        cur = expr
+        disp = 0
+        while isinstance(cur, BinExpr) and cur.op in ("+", "+%", "-", "-%"):
+            c = self._eval_mmu_const_int(cur.right)
+            if c is None:
+                break
+            delta = -c if cur.op in ("-", "-%") else c
+            nxt = disp + delta
+            if nxt < -65528 or nxt > 65528:
+                break
+            disp = nxt
+            cur = cur.left
+        return cur, disp
+
+    def _resolve_mmu_addr_disp(self, expr: Expr) -> Optional[Tuple[str, int]]:
+        base_e, disp = self._split_mmu_addr_disp(expr)
+        if self._eval_mmu_const_int(base_e) is not None:
+            return None
+        if isinstance(base_e, IdentExpr):
+            vb = self._lookup_var(base_e.name)
+            if vb is not None and vb.mmu_disp_alias is not None:
+                root_c, alias_disp = vb.mmu_disp_alias
+                tot = disp + alias_disp
+                if -65528 <= tot <= 65528 and tot != 0:
+                    return (root_c, tot)
+        if disp != 0 and -65528 <= disp <= 65528:
+            return (self._emit_expr(base_e), disp)
+        return None
 
     def _const_int_expr(self, expr: Expr) -> Optional[int]:
         if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
@@ -16825,18 +16909,73 @@ class _C11Codegen:
                 self._emit_line("zc_mmu_b = zc_mmu_arena_base_ptr;")
             return "0u"
 
+        if bname == "mmu_arena_init_sized":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_arena_init_sized((uint32_t)({a0}), (uint32_t)({a1}));")
+            if self._cur_fn_has_mmu_b:
+                self._emit_line("zc_mmu_b = zc_mmu_arena_base_ptr;")
+            return "0u"
+
         if bname == "mmu_arena_close":
             self.uses_mmu_arena = True
             self._emit_line("zc_mmu_arena_close();")
             return "0u"
 
+        if bname == "mmu_trap":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_trap();")
+            return "0u"
+
+        if bname == "mmu_arena_grow_heap":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mmu_arena_grow_heap((uint32_t)({a0}), (uint32_t)({a1}))"
+
+        if bname in ("mmu_memcpy", "mmu_memmove"):
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            self._emit_line(f"zc_{bname}(zc_mmu_b, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}));")
+            return "0u"
+
+        if bname == "mmu_memset":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            self._emit_line(f"zc_mmu_memset(zc_mmu_b, (uint32_t)({a0}), (uint8_t)({a1}), (uint64_t)({a2}));")
+            return "0u"
+
+        if bname == "mmu_memcmp":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            return f"zc_mmu_memcmp(zc_mmu_b, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}))"
+
         if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64"):
             self.uses_mmu_arena = True
+            res = self._resolve_mmu_addr_disp(expr.args[0])
+            if res is not None:
+                base_c, disp = res
+                return f"zc_{bname}_off(zc_mmu_b, (uint32_t)({base_c}), (int32_t)({disp}))"
             off_c = self._emit_expr(expr.args[0])
             return f"zc_{bname}(zc_mmu_b, (uint32_t)({off_c}))"
 
         if bname in ("mmu_st_u8", "mmu_st_u16", "mmu_st_u32", "mmu_st_u64"):
             self.uses_mmu_arena = True
+            res = self._resolve_mmu_addr_disp(expr.args[0])
+            if res is not None:
+                base_c, disp = res
+                val_c = self._emit_expr(expr.args[1])
+                self._emit_line(
+                    f"zc_{bname}_off(zc_mmu_b, (uint32_t)({base_c}), (int32_t)({disp}), ({val_c}));"
+                )
+                return "0u"
             off_c = self._emit_expr(expr.args[0])
             val_c = self._emit_expr(expr.args[1])
             self._emit_line(f"zc_{bname}(zc_mmu_b, (uint32_t)({off_c}), ({val_c}));")

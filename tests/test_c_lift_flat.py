@@ -470,6 +470,33 @@ int main(void) {
 }
 """,
     )
+    _check_flat_trap(
+        "mmu_disp_underflow_null",
+        """
+#include <stdint.h>
+#include <stddef.h>
+struct S {
+    uint64_t f1;
+    uint64_t f2;
+};
+int main(void) {
+    volatile char *fp = (volatile char *)0;
+    struct S *s = (struct S *)(fp - offsetof(struct S, f2));
+    return (int)s->f1;
+}
+""",
+    )
+    _check_flat_trap(
+        "mmu_disp_overflow_4g",
+        """
+#include <stdint.h>
+int main(void) {
+    volatile char *p = (volatile char *)(uintptr_t)0xFFFFFFFCu;
+    volatile uint32_t *q = (volatile uint32_t *)(p + 16);
+    return (int)(*q);
+}
+""",
+    )
     gt4g_src = """
 #include <stdio.h>
 #include <stdlib.h>
@@ -501,6 +528,147 @@ int main(void) {
         assert zc_out == "huge_null=1 ok=1 v=42\n", f"unexpected output: {zc_out!r}"
 
 
+def test_flat_v2_optimizations_and_scaling() -> None:
+    src = """
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned char g_big_static[300000];
+
+static const unsigned int g_lut[8] = { 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u };
+
+struct VTable {
+    int (*apply)(int x);
+    int (*opt)(int x);
+};
+
+static int vt_triple(int x) { return x * 3; }
+static const struct VTable g_vt = { vt_triple, NULL };
+
+static int run_vt(const struct VTable *vt, int x) {
+    int r = vt->apply(x);
+    if (vt->opt != NULL) {
+        r += vt->opt(x);
+    }
+    return r;
+}
+
+static uint32_t bump_rng(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static int eval_sw(int k) {
+    switch (k) {
+        case 0: return 11;
+        case 1: return 22;
+        case 2: return 33;
+        default: return 44;
+    }
+}
+
+static int run_cln(int n) {
+    int acc = 0;
+    if (n < 0) goto err;
+    for (int i = 0; i < n; i++) {
+        acc += (int)g_lut[(unsigned)i & 7u];
+    }
+    return acc;
+err:
+    return -1;
+}
+
+int main(void) {
+    g_big_static[0] = 7u;
+    g_big_static[299999] = 9u;
+    uint32_t rng = 0x12345678u;
+    uint32_t r1 = bump_rng(&rng);
+    int vtr = run_vt(&g_vt, 14);
+    int sw = eval_sw(2) + eval_sw(99);
+    int cln = run_cln(4) + run_cln(-2);
+    size_t lut_sz = sizeof(g_lut);
+
+    /* Demand-growing heap (> 2 MiB) + O(1) allocator churn */
+    unsigned char *big_h = (unsigned char *)malloc(2200000u);
+    int big_ok = (big_h != NULL);
+    if (big_h) {
+        memset(big_h, 0x3Cu, 64u);
+        big_h[2199999u] = 0x7Au;
+        unsigned char chk[64];
+        memcpy(chk, big_h, 64u);
+        big_ok = big_ok && (memcmp(chk, big_h, 64u) == 0) && (big_h[2199999u] == 0x7Au);
+        free(big_h);
+    }
+
+    int *ptrs[64];
+    int churn_sum = 0;
+    for (int r = 0; r < 32; r++) {
+        for (int i = 0; i < 64; i++) {
+            ptrs[i] = (int *)malloc(32u);
+            ptrs[i][0] = r + i;
+        }
+        for (int i = 63; i >= 0; i--) {
+            churn_sum += ptrs[i][0];
+            free(ptrs[i]);
+        }
+    }
+
+    printf("bs=%u,%u r1=%u vt=%d sw=%d cln=%d sz=%zu big=%d ch=%d\\n",
+           (unsigned)g_big_static[0], (unsigned)g_big_static[299999],
+           r1, vtr, sw, cln, lut_sz, big_ok, churn_sum);
+    return 0;
+}
+"""
+    zc_src = lift_c_flat_source(src, filename="flat_v2_opts.c")
+    assert "const _ro_g_lut: u32[8]" in zc_src, "expected .rodata const array promotion"
+    assert ": &u32" in zc_src, "expected non-escaping scalar &u32 ref promotion"
+    assert "_zc_sm" not in zc_src, "expected structured forward tail-cleanup goto (no _zc_sm)"
+    assert "_zc_cln" in zc_src, "expected _zc_cln structured cleanup label"
+    assert "switch mmu_ld_u32" not in zc_src, "expected const vtable specialization to eliminate indirect tag switch"
+    _check_flat_parity("flat_v2_opts", src)
+
+    _check_flat_trap(
+        "mmu_bulk_memcpy_oob",
+        """
+#include <stdlib.h>
+#include <string.h>
+int main(void) {
+    unsigned char *p = (unsigned char *)malloc(64);
+    memcpy(p, p, 0xFFFF0000u);
+    return 0;
+}
+""",
+    )
+
+    _check_flat_parity(
+        "void_cast_and_ul_width",
+        """
+#include <stdint.h>
+#include <stdio.h>
+static int bump(int *x, int d) {
+    *x += d;
+    return *x;
+}
+int main(void) {
+    int acc = 5;
+    (void)bump(&acc, 7);
+    (void)acc;
+    unsigned long mask = ~0ul >> 8;
+    uint64_t lmask = (uint64_t)(~0ull >> 16);
+    printf("acc=%d mask=0x%016lx lmask=0x%016llx\\n",
+           acc, mask, (unsigned long long)lmask);
+    return 0;
+}
+""",
+    )
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -513,6 +681,7 @@ def main() -> int:
         test_flat_audit2_edge_cases,
         test_flat_audit3_switch_continue_and_local_static,
         test_flat_mmu_null_and_oob_traps,
+        test_flat_v2_optimizations_and_scaling,
     ]
     for fn in tests:
         fn()

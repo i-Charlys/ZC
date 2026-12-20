@@ -406,12 +406,100 @@ class FlatLayout:
             return None
         return info[0], info[1]
 
+    def resolve_struct_init_items(self, ty: CType, init: CInitList) -> List[Tuple[str, CExpr]]:
+        fields = [f for f in self._fields_of(ty) if f.name or f.bitfield_width is None]
+        name_to_idx = {f.name: i for i, f in enumerate(fields) if f.name}
+        pos_idx = 0
+        out: List[Tuple[str, CExpr]] = []
+        for idx, item in enumerate(init.items):
+            desig = init.designators[idx] if idx < len(init.designators) else ""
+            if desig and desig.startswith("."):
+                fname = desig[1:].split(".", 1)[0].split("[", 1)[0]
+                if fname in name_to_idx:
+                    pos_idx = name_to_idx[fname]
+                    out.append((fname, item))
+                    pos_idx += 1
+                    continue
+            if pos_idx < len(fields):
+                fname = fields[pos_idx].name
+                if fname:
+                    out.append((fname, item))
+                pos_idx += 1
+        return out
+
+    def resolve_designator_chain(
+        self, base_ty: CType, desig: str
+    ) -> Optional[Tuple[int, CType, Optional[int], Optional[int]]]:
+        """Parse a C99 designator chain like `.arr[2]`, `.in.x`, `[1]`, or `.a[1].b`."""
+        cur_off = 0
+        cur_ty = base_ty
+        bit_off: Optional[int] = None
+        bit_w: Optional[int] = None
+        i = 0
+        n = len(desig)
+        while i < n:
+            if desig[i] == ".":
+                j = i + 1
+                while j < n and desig[j] not in ".[":
+                    j += 1
+                fname = desig[i + 1 : j]
+                if not fname:
+                    return None
+                bi = self.bitfield_info(cur_ty, fname)
+                if bi is None:
+                    return None
+                foff, fty, fbo, fbw = bi
+                cur_off += foff
+                cur_ty = fty
+                bit_off = fbo
+                bit_w = fbw
+                i = j
+            elif desig[i] == "[":
+                rb = desig.find("]", i + 1)
+                if rb < 0 or not cur_ty.array_dims:
+                    return None
+                idx_s = desig[i + 1 : rb].strip()
+                try:
+                    idx_v = int(idx_s, 0)
+                except ValueError:
+                    return None
+                if idx_v < 0:
+                    return None
+                elem_ty = replace(cur_ty, array_dims=cur_ty.array_dims[1:])
+                esz = max(1, self.sizeof_type(elem_ty))
+                cur_off += idx_v * esz
+                cur_ty = elem_ty
+                bit_off = None
+                bit_w = None
+                i = rb + 1
+            else:
+                return None
+        return (cur_off, cur_ty, bit_off, bit_w)
+
+    @staticmethod
+    def pack_bytes_init(base_addr: int, raw: bytes, out: List[str], indent: str = "") -> None:
+        off = 0
+        n_raw = len(raw)
+        while off + 8 <= n_raw:
+            w = int.from_bytes(raw[off:off + 8], "little")
+            if w != 0:
+                out.append(f"{indent}mmu_st_u64({base_addr + off}u32, {w}u64)")
+            off += 8
+        while off < n_raw:
+            b = raw[off]
+            if b != 0:
+                out.append(f"{indent}mmu_st_u8({base_addr + off}u32, {b}u8)")
+            off += 1
+
 
 _FLAT_MEM_RUNTIME = """
 struct _ZcFlatMem {
     sp: u32,
+    stack_limit: u32,
+    heap_base: u32,
     heap_ptr: u32,
     heap_end: u32,
+    heap_max: u32,
 }
 
 fn _zc_flat_alloca(m: &_ZcFlatMem, size: u32, align: u32) -> u32 {
@@ -425,52 +513,125 @@ fn _zc_flat_alloca(m: &_ZcFlatMem, size: u32, align: u32) -> u32 {
         aligned = (rem == 0u32) ? m.sp : (m.sp +% (a -% rem))
     }
     sz: u32 := (size > 0u32) ? size : 1u32
-    if aligned < m.sp || sz > 262144u32 || aligned > (262144u32 -% sz) {
-        _zc_flat_trap()
+    if aligned < m.sp || sz > m.stack_limit || aligned > (m.stack_limit -% sz) {
+        mmu_trap()
     }
     m.sp = aligned +% sz
     return aligned
 }
 
+fn _zc_flat_bin_for(asz: u64) -> u32 {
+    if asz <= 16u64 { return 0u32 }
+    if asz <= 32u64 { return 1u32 }
+    if asz <= 48u64 { return 2u32 }
+    if asz <= 64u64 { return 3u32 }
+    if asz <= 96u64 { return 4u32 }
+    if asz <= 128u64 { return 5u32 }
+    if asz <= 192u64 { return 6u32 }
+    if asz <= 256u64 { return 7u32 }
+    if asz <= 512u64 { return 8u32 }
+    if asz <= 1024u64 { return 9u32 }
+    if asz <= 2048u64 { return 10u32 }
+    if asz <= 4096u64 { return 11u32 }
+    if asz <= 8192u64 { return 12u32 }
+    if asz <= 16384u64 { return 13u32 }
+    if asz <= 32768u64 { return 14u32 }
+    return 15u32
+}
+
+fn _zc_flat_class_size(asz: u64) -> u64 {
+    if asz <= 16u64 { return 16u64 }
+    if asz <= 32u64 { return 32u64 }
+    if asz <= 48u64 { return 48u64 }
+    if asz <= 64u64 { return 64u64 }
+    if asz <= 96u64 { return 96u64 }
+    if asz <= 128u64 { return 128u64 }
+    if asz <= 192u64 { return 192u64 }
+    if asz <= 256u64 { return 256u64 }
+    if asz <= 512u64 { return 512u64 }
+    if asz <= 1024u64 { return 1024u64 }
+    if asz <= 2048u64 { return 2048u64 }
+    if asz <= 4096u64 { return 4096u64 }
+    if asz <= 8192u64 { return 8192u64 }
+    if asz <= 16384u64 { return 16384u64 }
+    if asz <= 32768u64 { return 32768u64 }
+    return asz
+}
+
+fn _zc_flat_unlink(m: &_ZcFlatMem, hdr: u32, bin: u32) {
+    nxt: u32 := mmu_ld_u32(hdr +% 16u32)
+    prv: u32 := mmu_ld_u32(hdr +% 20u32)
+    if prv != 0u32 {
+        mmu_st_u32(prv +% 16u32, nxt)
+    } else {
+        mmu_st_u32(m.heap_base +% (bin << 2u32), nxt)
+    }
+    if nxt != 0u32 {
+        mmu_st_u32(nxt +% 20u32, prv)
+    }
+}
+
 fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
-    if size > u64(m.heap_end) {
+    max_span: u64 := u64(m.heap_max -% m.heap_base)
+    if size > max_span {
         return 0u32
     }
     req: u64 := (size > 0u64) ? size : 1u64
-    rem: u64 := req % 16u64
-    asz: u64 := (rem == 0u64) ? req : (req +% (16u64 -% rem))
-    if asz < req || asz > u64(m.heap_end) {
+    asz: u64 := (req +% 15u64) & (~15u64)
+    if asz < req || asz > max_span {
         return 0u32
     }
-    cur: u32 := 327680u32
-    for _fl_i in 0..8192 {
-        if cur >= m.heap_ptr {
-            stop
+    bin: u32 := _zc_flat_bin_for(asz)
+    if bin < 15u32 {
+        asz = _zc_flat_class_size(asz)
+        head: u32 := mmu_ld_u32(m.heap_base +% (bin << 2u32))
+        if head != 0u32 {
+            _zc_flat_unlink(m, head, bin)
+            mmu_st_u64(head +% 8u32, 0x5A43414C4C4F4331u64)
+            return head +% 16u32
         }
-        bsz: u64 := mmu_ld_u64(cur)
-        in_use: u64 := mmu_ld_u64(cur +% 8u32)
-        if bsz == 0u64 {
-            stop
+    } else {
+        cur: u32 := mmu_ld_u32(m.heap_base +% 60u32)
+        for _lf in 0..64 {
+            if cur == 0u32 {
+                stop
+            }
+            bsz: u64 := mmu_ld_u64(cur)
+            if bsz >= asz {
+                _zc_flat_unlink(m, cur, 15u32)
+                mmu_st_u64(cur +% 8u32, 0x5A43414C4C4F4331u64)
+                return cur +% 16u32
+            }
+            cur = mmu_ld_u32(cur +% 16u32)
         }
-        if in_use == 0u64 && bsz >= asz {
-            mmu_st_u64(cur +% 8u32, 1u64)
-            return cur +% 16u32
-        }
-        cur = cur +% 16u32 +% u32(bsz)
     }
     next_end: u64 := u64(m.heap_ptr) +% 16u64 +% asz
-    if next_end > u64(m.heap_end) || next_end < u64(m.heap_ptr) {
+    if next_end < u64(m.heap_ptr) || next_end > u64(m.heap_max) {
         return 0u32
+    }
+    if next_end > u64(m.heap_end) {
+        grow_to: u64 := (next_end +% 65535u64) & (~65535u64)
+        if grow_to < next_end {
+            return 0u32
+        }
+        if grow_to > u64(m.heap_max) {
+            grow_to = u64(m.heap_max)
+        }
+        if grow_to < next_end || mmu_arena_grow_heap(m.heap_end, u32(grow_to)) == 0u32 {
+            return 0u32
+        }
+        m.heap_end = u32(grow_to)
     }
     hdr: u32 := m.heap_ptr
     mmu_st_u64(hdr, asz)
-    mmu_st_u64(hdr +% 8u32, 1u64)
+    mmu_st_u64(hdr +% 8u32, 0x5A43414C4C4F4331u64)
     m.heap_ptr = u32(next_end)
     return hdr +% 16u32
 }
 
 fn _zc_flat_calloc(m: &_ZcFlatMem, nmemb: u64, size: u64) -> u32 {
-    if nmemb != 0u64 && size > (u64(m.heap_end) / nmemb) {
+    max_span: u64 := u64(m.heap_max -% m.heap_base)
+    if nmemb != 0u64 && size > (max_span / nmemb) {
         return 0u32
     }
     tot: u64 := nmemb *% size
@@ -478,9 +639,7 @@ fn _zc_flat_calloc(m: &_ZcFlatMem, nmemb: u64, size: u64) -> u32 {
     if p == 0u32 {
         return 0u32
     }
-    for i in 0u64..tot {
-        mmu_st_u8(p +% u32(i), 0u8)
-    }
+    mmu_memset(p, 0u8, tot)
     return p
 }
 
@@ -488,69 +647,51 @@ fn _zc_flat_free(m: &_ZcFlatMem, paddr: u32) {
     if paddr == 0u32 {
         return
     }
-    if paddr < 327696u32 || paddr >= m.heap_ptr {
-        _zc_flat_trap()
+    min_hdr: u32 := m.heap_base +% 64u32
+    min_p: u32 := min_hdr +% 16u32
+    if paddr < min_p || paddr >= m.heap_ptr || (paddr & 15u32) != 0u32 {
+        mmu_trap()
         return
     }
     hdr: u32 := paddr -% 16u32
-    // Validate paddr matches an exact active block header (catch interior/double frees)
-    found: bool := false
-    vcur: u32 := 327680u32
-    for _vf_i in 0..8192 {
-        if vcur >= m.heap_ptr {
-            stop
-        }
-        vbsz: u64 := mmu_ld_u64(vcur)
-        vin_use: u64 := mmu_ld_u64(vcur +% 8u32)
-        if vbsz == 0u64 {
-            stop
-        }
-        if vcur == hdr {
-            if vin_use != 0u64 {
-                found = true
-            }
-            stop
-        }
-        vcur = vcur +% 16u32 +% u32(vbsz)
-    }
-    if !found {
-        _zc_flat_trap()
+    bsz: u64 := mmu_ld_u64(hdr)
+    tag: u64 := mmu_ld_u64(hdr +% 8u32)
+    if tag != 0x5A43414C4C4F4331u64 || bsz < 16u64 || (bsz & 15u64) != 0u64 || (u64(paddr) +% bsz) > u64(m.heap_ptr) {
+        mmu_trap()
         return
     }
-    mmu_st_u64(hdr +% 8u32, 0u64)
-    // Coalesce consecutive free blocks and rewind heap_ptr when the tail is free
-    cur: u32 := 327680u32
-    last_used_end: u32 := 327680u32
-    for _cf_i in 0..8192 {
-        if cur >= m.heap_ptr {
-            stop
-        }
-        bsz: u64 := mmu_ld_u64(cur)
-        in_use: u64 := mmu_ld_u64(cur +% 8u32)
-        if bsz == 0u64 {
-            stop
-        }
-        nxt: u32 := cur +% 16u32 +% u32(bsz)
-        if in_use == 0u64 {
-            for _cm_j in 0..8192 {
-                if nxt >= m.heap_ptr {
-                    stop
-                }
-                nsz: u64 := mmu_ld_u64(nxt)
-                nin_use: u64 := mmu_ld_u64(nxt +% 8u32)
-                if nsz == 0u64 || nin_use != 0u64 {
-                    stop
-                }
-                bsz = bsz +% 16u64 +% nsz
-                mmu_st_u64(cur, bsz)
-                nxt = nxt +% 16u32 +% u32(nsz)
+    mmu_st_u64(hdr +% 8u32, 0x5A43465245453030u64)
+    if (u64(paddr) +% bsz) == u64(m.heap_ptr) {
+        m.heap_ptr = hdr
+        for _rw in 0..256 {
+            if m.heap_ptr <= min_hdr {
+                stop
             }
-        } else {
-            last_used_end = nxt
+            prev_bsz: u64 := mmu_ld_u64(m.heap_ptr -% 8u32)
+            avail: u64 := u64(m.heap_ptr -% min_hdr)
+            if prev_bsz < 16u64 || (prev_bsz & 15u64) != 0u64 || (prev_bsz +% 16u64) > avail {
+                stop
+            }
+            prev_hdr: u32 := m.heap_ptr -% 16u32 -% u32(prev_bsz)
+            if mmu_ld_u64(prev_hdr) == prev_bsz && mmu_ld_u64(prev_hdr +% 8u32) == 0x5A43465245453030u64 {
+                _zc_flat_unlink(m, prev_hdr, _zc_flat_bin_for(prev_bsz))
+                m.heap_ptr = prev_hdr
+            } else {
+                stop
+            }
         }
-        cur = nxt
+        return
     }
-    m.heap_ptr = last_used_end
+    mmu_st_u64(paddr +% u32(bsz) -% 8u32, bsz)
+    bin: u32 := _zc_flat_bin_for(bsz)
+    head_off: u32 := m.heap_base +% (bin << 2u32)
+    old_head: u32 := mmu_ld_u32(head_off)
+    mmu_st_u32(paddr, old_head)
+    mmu_st_u32(paddr +% 4u32, 0u32)
+    if old_head != 0u32 {
+        mmu_st_u32(old_head +% 20u32, hdr)
+    }
+    mmu_st_u32(head_off, hdr)
 }
 
 fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u32, new_size: u64) -> u32 {
@@ -561,23 +702,46 @@ fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u32, new_size: u64) -> u32 {
         _zc_flat_free(m, paddr)
         return 0u32
     }
-    if new_size > u64(m.heap_end) {
+    max_span: u64 := u64(m.heap_max -% m.heap_base)
+    if new_size > max_span {
         return 0u32
     }
-    if paddr < 327696u32 || paddr >= m.heap_ptr {
-        _zc_flat_trap()
+    min_p: u32 := m.heap_base +% 80u32
+    if paddr < min_p || paddr >= m.heap_ptr || (paddr & 15u32) != 0u32 {
+        mmu_trap()
         return 0u32
     }
     hdr: u32 := paddr -% 16u32
     old_sz: u64 := mmu_ld_u64(hdr)
+    tag: u64 := mmu_ld_u64(hdr +% 8u32)
+    if tag != 0x5A43414C4C4F4331u64 || old_sz < 16u64 || (old_sz & 15u64) != 0u64 || (u64(paddr) +% old_sz) > u64(m.heap_ptr) {
+        mmu_trap()
+        return 0u32
+    }
     if new_size <= old_sz {
         return paddr
     }
     if (u64(paddr) +% old_sz) == u64(m.heap_ptr) {
-        rem: u64 := new_size % 16u64
-        asz: u64 := (rem == 0u64) ? new_size : (new_size +% (16u64 -% rem))
+        asz: u64 := (new_size +% 15u64) & (~15u64)
+        bin: u32 := _zc_flat_bin_for(asz)
+        if bin < 15u32 {
+            asz = _zc_flat_class_size(asz)
+        }
         next_end: u64 := u64(hdr) +% 16u64 +% asz
-        if asz >= new_size && next_end >= u64(hdr) && next_end <= u64(m.heap_end) {
+        if asz >= new_size && next_end >= u64(hdr) && next_end <= u64(m.heap_max) {
+            if next_end > u64(m.heap_end) {
+                grow_to: u64 := (next_end +% 65535u64) & (~65535u64)
+                if grow_to < next_end {
+                    return 0u32
+                }
+                if grow_to > u64(m.heap_max) {
+                    grow_to = u64(m.heap_max)
+                }
+                if grow_to < next_end || mmu_arena_grow_heap(m.heap_end, u32(grow_to)) == 0u32 {
+                    return 0u32
+                }
+                m.heap_end = u32(grow_to)
+            }
             mmu_st_u64(hdr, asz)
             m.heap_ptr = u32(next_end)
             return paddr
@@ -588,50 +752,28 @@ fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u32, new_size: u64) -> u32 {
         return 0u32
     }
     n: u64 := (old_sz < new_size) ? old_sz : new_size
-    for i in 0u64..n {
-        mmu_st_u8(dst +% u32(i), mmu_ld_u8(paddr +% u32(i)))
-    }
+    mmu_memcpy(dst, paddr, n)
     _zc_flat_free(m, paddr)
     return dst
 }
 
 fn _zc_flat_memcpy(m: &_ZcFlatMem, dst: u32, src: u32, n: u64) -> u32 {
-    for i in 0u64..n {
-        mmu_st_u8(dst +% u32(i), mmu_ld_u8(src +% u32(i)))
-    }
+    mmu_memcpy(dst, src, n)
     return dst
 }
 
 fn _zc_flat_memmove(m: &_ZcFlatMem, dst: u32, src: u32, n: u64) -> u32 {
-    if dst <= src {
-        for i in 0u64..n {
-            mmu_st_u8(dst +% u32(i), mmu_ld_u8(src +% u32(i)))
-        }
-    } else {
-        for k in 0u64..n {
-            idx: u32 := u32((n -% 1u64) -% k)
-            mmu_st_u8(dst +% idx, mmu_ld_u8(src +% idx))
-        }
-    }
+    mmu_memmove(dst, src, n)
     return dst
 }
 
 fn _zc_flat_memset(m: &_ZcFlatMem, dst: u32, val: u8, n: u64) -> u32 {
-    for i in 0u64..n {
-        mmu_st_u8(dst +% u32(i), val)
-    }
+    mmu_memset(dst, val, n)
     return dst
 }
 
 fn _zc_flat_memcmp(m: &_ZcFlatMem, a: u32, b: u32, n: u64) -> i32 {
-    for i in 0u64..n {
-        va: u8 := mmu_ld_u8(a +% u32(i))
-        vb: u8 := mmu_ld_u8(b +% u32(i))
-        if va != vb {
-            return i32(va) - i32(vb)
-        }
-    }
-    return 0i32
+    return mmu_memcmp(a, b, n)
 }
 
 fn _zc_flat_strlen(m: &_ZcFlatMem, s: u32) -> u64 {
@@ -704,12 +846,6 @@ fn _zc_flat_strchr(m: &_ZcFlatMem, s: u32, c: i32) -> u32 {
         }
     }
     return 0u32
-}
-
-fn _zc_flat_trap() {
-    _t: u8[1] := [0u8]
-    _idx: u64 := 1u64
-    _t[_idx] = 1u8
 }
 
 fn _zc_flat_floor(x: f64) -> f64 {
@@ -1385,6 +1521,189 @@ class _VarSlot:
     zc_type: str
     c_type: CType
     in_mem: bool = False  # True => `zc_name` holds a `u32` MMU offset in `_ZcFlatMem`
+    is_ref_scalar: bool = False  # True => `zc_name` is a native ZC `&T` scalar ref parameter
+
+
+def _stmt_always_exits_switch(stmt: CStmt) -> bool:
+    if isinstance(stmt, (CBreak, CReturn, CGoto)):
+        return True
+    if isinstance(stmt, CBlock):
+        return bool(stmt.stmts) and _stmt_always_exits_switch(stmt.stmts[-1])
+    if isinstance(stmt, CIf):
+        return (
+            stmt.else_branch is not None
+            and _stmt_always_exits_switch(stmt.then_branch)
+            and _stmt_always_exits_switch(stmt.else_branch)
+        )
+    if isinstance(stmt, CLabel):
+        return stmt.stmt is not None and _stmt_always_exits_switch(stmt.stmt)
+    return False
+
+
+def _collect_local_mutated_vars(stmt: Optional[CStmt]) -> Set[str]:
+    mut: Set[str] = set()
+    if stmt is None:
+        return mut
+    for e in _walk_exprs(stmt):
+        if isinstance(e, CAssign):
+            t = e.target
+            while isinstance(t, CMember) and not t.is_arrow:
+                t = t.base
+            if isinstance(t, CIdent):
+                mut.add(t.name)
+        elif isinstance(e, CUnaryOp) and e.op in ("++", "--", "post++", "post--") and isinstance(e.operand, CIdent):
+            mut.add(e.operand.name)
+    return mut
+
+
+def _collect_ident_names_in_stmts(stmts: Sequence[CStmt]) -> Set[str]:
+    names: Set[str] = set()
+    for st in stmts:
+        for e in _walk_exprs(st):
+            if isinstance(e, CIdent):
+                names.add(e.name)
+    return names
+
+
+def _collect_decl_names_in_stmts(stmts: Sequence[CStmt]) -> Set[str]:
+    names: Set[str] = set()
+    for st in stmts:
+        for sub in _walk_stmts(st):
+            if isinstance(sub, CVarDecl):
+                names.add(sub.name)
+    return names
+
+
+def _collect_ident_uses_with_parent(stmt: Optional[CStmt]) -> List[Tuple[str, Optional[object], str]]:
+    """Return `(ident_name, parent_node, role)` for every identifier inside `stmt`."""
+    out: List[Tuple[str, Optional[object], str]] = []
+    if stmt is None:
+        return out
+
+    def _ve(e: Optional[CExpr], parent: Optional[object], role: str) -> None:
+        if e is None:
+            return
+        if isinstance(e, CIdent):
+            out.append((e.name, parent, role))
+            return
+        if isinstance(e, CUnaryOp):
+            _ve(e.operand, e, f"unary:{e.op}")
+        elif isinstance(e, CBinOp):
+            _ve(e.left, e, f"bin_l:{e.op}")
+            _ve(e.right, e, f"bin_r:{e.op}")
+        elif isinstance(e, CAssign):
+            _ve(e.target, e, f"assign_l:{e.op}")
+            _ve(e.value, e, f"assign_r:{e.op}")
+        elif isinstance(e, CCast):
+            _ve(e.expr, e, "cast")
+        elif isinstance(e, CCall):
+            _ve(e.callee, e, "callee")
+            for idx_a, a in enumerate(e.args):
+                _ve(a, e, f"arg:{idx_a}")
+        elif isinstance(e, CIndex):
+            _ve(e.base, e, "index_base")
+            _ve(e.index, e, "index_idx")
+        elif isinstance(e, CMember):
+            _ve(e.base, e, "member_base")
+        elif isinstance(e, CTernary):
+            _ve(e.cond, e, "tern_cond")
+            _ve(e.then_expr, e, "tern_then")
+            _ve(e.else_expr, e, "tern_else")
+        elif isinstance(e, CSizeof):
+            if e.expr is not None:
+                _ve(e.expr, e, "sizeof")
+        elif isinstance(e, CComma):
+            for sub in e.exprs:
+                _ve(sub, e, "comma")
+        elif isinstance(e, CInitList):
+            for it in e.items:
+                _ve(it, e, "init_item")
+        elif isinstance(e, CStmtExpr) and e.block is not None:
+            _vs(e.block)
+
+    def _vs(st: Optional[CStmt]) -> None:
+        if st is None:
+            return
+        if isinstance(st, CBlock):
+            for sub in st.stmts:
+                _vs(sub)
+        elif isinstance(st, CVarDecl):
+            _ve(st.init, st, "decl_init")
+        elif isinstance(st, CExprStmt):
+            _ve(st.expr, st, "expr_stmt")
+        elif isinstance(st, CReturn):
+            _ve(st.value, st, "return")
+        elif isinstance(st, CIf):
+            _ve(st.cond, st, "if_cond")
+            _vs(st.then_branch)
+            _vs(st.else_branch)
+        elif isinstance(st, (CWhile, CDoWhile)):
+            _ve(st.cond, st, "loop_cond")
+            _vs(st.body)
+        elif isinstance(st, CFor):
+            if isinstance(st.init, CStmt):
+                _vs(st.init)
+            elif isinstance(st.init, CExpr):
+                _ve(st.init, st, "for_init")
+            _ve(st.cond, st, "for_cond")
+            _ve(st.step, st, "for_step")
+            _vs(st.body)
+        elif isinstance(st, CSwitch):
+            _ve(st.expr, st, "switch_expr")
+            for c in st.cases:
+                _ve(c.value, c, "case_val")
+                for cs in c.stmts:
+                    _vs(cs)
+        elif isinstance(st, CLabel):
+            _vs(st.stmt)
+        elif isinstance(st, CGotoExpr):
+            _ve(st.target, st, "goto_expr")
+
+    _vs(stmt)
+    return out
+
+
+def _find_tail_cleanup_goto(body: CBlock) -> Optional[Tuple[str, int, int]]:
+    """Return `(label_name, first_goto_stmt_idx, label_stmt_idx)` for single forward tail-cleanup gotos."""
+    all_stmts = _walk_stmts(body)
+    if any(isinstance(s, CGotoExpr) for s in all_stmts):
+        return None
+    if any(isinstance(e, CAddrOfLabel) for e in _walk_exprs(body)):
+        return None
+    goto_labels = {s.label for s in all_stmts if isinstance(s, CGoto)}
+    if len(goto_labels) != 1:
+        return None
+    lbl_name = next(iter(goto_labels))
+    label_hits = [s for s in all_stmts if isinstance(s, CLabel) and s.name == lbl_name]
+    if len(label_hits) != 1:
+        return None
+    top_label_idx: Optional[int] = None
+    for idx, st in enumerate(body.stmts):
+        if isinstance(st, CLabel) and st.name == lbl_name:
+            top_label_idx = idx
+            break
+    if top_label_idx is None or top_label_idx < 1:
+        return None
+    # No goto inside or after the cleanup label block
+    for st in body.stmts[top_label_idx:]:
+        if any(isinstance(s, CGoto) for s in _walk_stmts(st)):
+            return None
+    first_goto_idx: Optional[int] = None
+    for idx, st in enumerate(body.stmts[:top_label_idx]):
+        if any(isinstance(s, CGoto) and s.label == lbl_name for s in _walk_stmts(st)):
+            first_goto_idx = idx
+            break
+    if first_goto_idx is None:
+        return None
+    # Every identifier referenced in the cleanup tail that is declared anywhere before `top_label_idx`
+    # must be declared at top level strictly before `first_goto_idx` so it stays in scope.
+    tail_idents = _collect_ident_names_in_stmts(body.stmts[top_label_idx:])
+    decls_before = _collect_decl_names_in_stmts(body.stmts[:top_label_idx])
+    top_decls_safe = {st.name for st in body.stmts[:first_goto_idx] if isinstance(st, CVarDecl)}
+    for nm in tail_idents:
+        if nm in decls_before and nm not in top_decls_safe:
+            return None
+    return (lbl_name, first_goto_idx, top_label_idx)
 
 
 def _compute_sccs(nodes: Sequence[str], adj: Dict[str, Set[str]]) -> List[List[str]]:
@@ -1500,6 +1819,168 @@ class FlatLifter:
                     self.fn_to_scc[m] = (scc_fn, tid, slot_types, scc_ret)
             elif is_self_rec:
                 self.self_rec_funcs.add(comp[0])
+
+        # Step 4A: Detect immutable `static const` struct globals holding fn-ptr vtables
+        mutated_globals: Set[str] = set()
+        for fn_nm in self.func_order:
+            fn = self.funcs[fn_nm]
+            if fn.body is None:
+                continue
+            shadowed = {p.name for p in fn.params} | _collect_decl_names_in_stmts(fn.body.stmts)
+            for m in _collect_local_mutated_vars(fn.body):
+                if m not in shadowed:
+                    mutated_globals.add(m)
+            for nm, parent, role in _collect_ident_uses_with_parent(fn.body):
+                if nm in shadowed:
+                    continue
+                if role == "unary:&" and isinstance(parent, CUnaryOp) and isinstance(parent.operand, CIdent):
+                    # Check if address of global struct is stored/passed mutably (we allow const vtable ptr args)
+                    pass
+        self.const_vtable_globals: Dict[str, Dict[str, Optional[str]]] = {}
+        for gv in unit.globals:
+            if (
+                (gv.is_const or gv.type.is_const)
+                and gv.type.kind == "struct"
+                and gv.type.ptr_depth == 0
+                and not gv.type.array_dims
+                and isinstance(gv.init, CInitList)
+                and gv.name not in mutated_globals
+            ):
+                fld_map: Dict[str, Optional[str]] = {}
+                for fname, item in self.layout.resolve_struct_init_items(gv.type, gv.init):
+                    fi = self.layout.field_info(gv.type, fname)
+                    fty = fi[1] if fi is not None else None
+                    unwrapped = item
+                    while isinstance(unwrapped, CCast):
+                        unwrapped = unwrapped.expr
+                    if isinstance(unwrapped, CUnaryOp) and unwrapped.op == "&" and isinstance(unwrapped.operand, CIdent):
+                        unwrapped = unwrapped.operand
+                    if isinstance(unwrapped, CIdent) and unwrapped.name in self.funcs and unwrapped.name != "main":
+                        fld_map[fname] = unwrapped.name
+                    elif fty is not None and fty.kind == "fn_ptr":
+                        cv = self.layout.eval_const(item)
+                        if cv == 0 or (isinstance(item, CIdent) and item.name == "NULL"):
+                            fld_map[fname] = None
+                if fld_map:
+                    self.const_vtable_globals[gv.name] = fld_map
+
+        # Step 4B: Non-escaped immutable 1D global scalar arrays -> native ZC `.rodata` const arrays
+        self.ro_const_arrays: Dict[str, Tuple[str, int, str, CType]] = {}
+        self.ro_const_decls: List[str] = []
+        _ro_scalar_bits = {
+            "u8": (8, False),
+            "i8": (8, True),
+            "u16": (16, False),
+            "i16": (16, True),
+            "u32": (32, False),
+            "i32": (32, True),
+            "u64": (64, False),
+            "i64": (64, True),
+        }
+        all_fn_locals: Set[str] = set()
+        for fn_nm in self.func_order:
+            fn = self.funcs[fn_nm]
+            all_fn_locals |= {p.name for p in fn.params}
+            if fn.body is not None:
+                all_fn_locals |= _collect_decl_names_in_stmts(fn.body.stmts)
+        for gv in unit.globals:
+            if not (
+                (gv.is_const or gv.type.is_const)
+                and gv.type.ptr_depth == 0
+                and len(gv.type.array_dims) == 1
+                and isinstance(gv.init, CInitList)
+            ):
+                continue
+            if gv.name in all_fn_locals:
+                continue
+            elem_ty = replace(gv.type, array_dims=())
+            if elem_ty.ptr_depth != 0 or elem_ty.array_dims:
+                continue
+            elem_zc = self.layout.scalar_zc_type(elem_ty)
+            if elem_zc not in _ro_scalar_bits:
+                continue
+            dim0 = gv.type.array_dims[0]
+            arr_len = dim0 if (dim0 is not None and dim0 > 0) else len(gv.init.items)
+            if arr_len < 1 or arr_len > 4096 or len(gv.init.items) > arr_len:
+                continue
+            # Check no positional designators (only pure positional or empty)
+            if any(d for d in gv.init.designators):
+                continue
+            raw_vals: List[Optional[int]] = [self.layout.eval_const(it) for it in gv.init.items]
+            if any(v is None for v in raw_vals):
+                continue
+            # Verify sound non-escape across all functions and global initializers
+            escaped = False
+            for fn_nm in self.func_order:
+                fn = self.funcs[fn_nm]
+                if fn.body is None:
+                    continue
+                for nm, parent, role in _collect_ident_uses_with_parent(fn.body):
+                    if nm != gv.name:
+                        continue
+                    if role == "sizeof":
+                        continue
+                    if role == "index_base" and isinstance(parent, CIndex):
+                        continue
+                    escaped = True
+                    break
+                if escaped:
+                    break
+            if not escaped:
+                for other_gv in unit.globals:
+                    if other_gv.init is not None:
+                        for nm, _p, role in _collect_ident_uses_with_parent(CExprStmt(other_gv.init)):
+                            if nm == gv.name and role != "sizeof":
+                                escaped = True
+                                break
+                    if escaped:
+                        break
+            if not escaped:
+                # Also verify no `g[idx]` appears as an lvalue target or address-of operand
+                for fn_nm in self.func_order:
+                    fn = self.funcs[fn_nm]
+                    if fn.body is None:
+                        continue
+                    for e in _walk_exprs(fn.body):
+                        if isinstance(e, CAssign) and isinstance(e.target, CIndex) and isinstance(e.target.base, CIdent) and e.target.base.name == gv.name:
+                            escaped = True
+                            break
+                        if isinstance(e, CUnaryOp) and e.op in ("&", "++", "--", "post++", "post--") and isinstance(e.operand, CIndex) and isinstance(e.operand.base, CIdent) and e.operand.base.name == gv.name:
+                            escaped = True
+                            break
+                    if escaped:
+                        break
+            if escaped:
+                continue
+            bits, is_signed = _ro_scalar_bits[elem_zc]
+            mask = (1 << bits) - 1
+            min_s = -(1 << (bits - 1))
+            max_s = (1 << (bits - 1)) - 1
+            lits: List[str] = []
+            ok_vals = True
+            for rv in raw_vals:
+                assert rv is not None
+                if is_signed:
+                    if rv < min_s or rv > max_s:
+                        # Two's complement wrap only if outside? Conservatively skip promotion
+                        ok_vals = False
+                        break
+                    lits.append(f"{rv}{elem_zc}")
+                else:
+                    lits.append(f"{rv & mask}{elem_zc}")
+            if not ok_vals:
+                continue
+            while len(lits) < arr_len:
+                lits.append(f"0{elem_zc}")
+            ro_name = f"_ro_{_safe_id(gv.name)}"
+            self.ro_const_arrays[gv.name] = (ro_name, arr_len, elem_zc, replace(gv.type, array_dims=(arr_len,)))
+            self.ro_const_decls.append(f"const {ro_name}: {elem_zc}[{arr_len}] := [{', '.join(lits)}]")
+
+        # Step 4G: Non-escaping scalar by-ref `&T` promotion
+        self.ref_scalar_params: Set[Tuple[str, int]] = set()
+        self.promoted_ref_locals: Set[Tuple[str, str]] = set()
+        self._compute_ref_scalar_promotions()
+
         self.str_pool: Dict[str, int] = {}
         self.static_cursor: int = 65536
         self.globals: Dict[str, Tuple[int, CType]] = {}
@@ -1508,6 +1989,166 @@ class FlatLifter:
         self._fnptr_spec_cache: Dict[Tuple[str, Tuple[Tuple[int, str], ...]], str] = {}
         self._fnptr_spec_queue: List[Tuple[str, Tuple[Tuple[int, str], ...], str]] = []
         self._fnptr_param_cache: Dict[str, Set[int]] = {}
+        self._vtable_param_cache: Dict[str, Set[int]] = {}
+
+    def _compute_ref_scalar_promotions(self) -> None:
+        _ok_scalars = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"}
+        cand_params: Dict[Tuple[str, int], str] = {}  # (fname, idx) -> elem_zc_ty
+        cand_param_uses: Dict[Tuple[str, int], List[Tuple[Optional[object], str]]] = {}
+        cand_deref_ids: Dict[str, Set[int]] = {}
+        fn_uses_map: Dict[str, List[Tuple[str, Optional[object], str]]] = {}
+        fn_param_idx: Dict[str, Dict[str, int]] = {}
+        for fn_nm in self.func_order:
+            fn = self.funcs[fn_nm]
+            if fn.body is None:
+                continue
+            uses = _collect_ident_uses_with_parent(fn.body)
+            fn_uses_map[fn_nm] = uses
+            fn_param_idx[fn_nm] = {p.name: i for i, p in enumerate(fn.params)}
+            if fn_nm == "main" or fn_nm in self.addr_taken_funcs or fn_nm in self.fn_to_scc:
+                continue
+            deref_ids: Set[int] = set()
+            for e in _walk_exprs(fn.body):
+                if isinstance(e, CUnaryOp) and e.op == "&" and isinstance(e.operand, CUnaryOp) and e.operand.op == "*":
+                    deref_ids.add(id(e.operand))
+            cand_deref_ids[fn_nm] = deref_ids
+            for idx, p in enumerate(fn.params):
+                if p.type.ptr_depth != 1 or p.type.array_dims:
+                    continue
+                pt_ty = p.type.pointee()
+                if pt_ty.ptr_depth != 0 or pt_ty.array_dims or pt_ty.kind in ("struct", "union", "void"):
+                    continue
+                elem_zc = self.layout.scalar_zc_type(pt_ty)
+                if elem_zc not in _ok_scalars:
+                    continue
+                p_uses = [(parent, role) for nm, parent, role in uses if nm == p.name]
+                if not p_uses:
+                    continue
+                ok = True
+                for parent, role in p_uses:
+                    if role == "unary:*" and isinstance(parent, CUnaryOp) and id(parent) not in deref_ids:
+                        continue
+                    if (
+                        role.startswith("arg:")
+                        and isinstance(parent, CCall)
+                        and isinstance(parent.callee, CIdent)
+                    ):
+                        continue
+                    ok = False
+                    break
+                if ok:
+                    cand_params[(fn_nm, idx)] = elem_zc
+                    cand_param_uses[(fn_nm, idx)] = p_uses
+        if not cand_params:
+            return
+        # Gather local scalar decl types per caller
+        global_names: Set[str] = {gv.name for gv in self.unit.globals}
+        fn_local_types: Dict[str, Dict[str, str]] = {}
+        for fn_nm in self.func_order:
+            fn = self.funcs[fn_nm]
+            if fn.body is None:
+                continue
+            lmap: Dict[str, str] = {}
+            param_names: Set[str] = {p.name for p in fn.params}
+            dup_names: Set[str] = set()
+            for st in _walk_stmts(fn.body):
+                if isinstance(st, CVarDecl):
+                    if st.name in param_names or st.name in global_names:
+                        dup_names.add(st.name)
+                        continue
+                    is_ok_scalar = (
+                        not getattr(st, "is_static", False)
+                        and st.type.ptr_depth == 0
+                        and not st.type.array_dims
+                        and st.type.kind not in ("struct", "union", "void")
+                    )
+                    if is_ok_scalar:
+                        zt = self.layout.scalar_zc_type(st.type)
+                        if zt in _ok_scalars:
+                            if st.name in lmap and lmap[st.name] != zt:
+                                dup_names.add(st.name)
+                            else:
+                                lmap[st.name] = zt
+                        else:
+                            dup_names.add(st.name)
+                    else:
+                        dup_names.add(st.name)
+            for dn in dup_names:
+                lmap.pop(dn, None)
+            fn_local_types[fn_nm] = lmap
+        # Iterate to fixed point: verify forwarding targets and all call sites
+        changed = True
+        while changed and cand_params:
+            changed = False
+            call_counts: Dict[Tuple[str, int], int] = {k: 0 for k in cand_params}
+            bad_params: Set[Tuple[str, int]] = set()
+            caller_local_refs: Dict[Tuple[str, str], List[Tuple[str, int]]] = {}
+            # Check forwarding uses of each candidate parameter
+            for key, p_uses in list(cand_param_uses.items()):
+                if key not in cand_params:
+                    continue
+                for parent, role in p_uses:
+                    if role.startswith("arg:") and isinstance(parent, CCall) and isinstance(parent.callee, CIdent):
+                        ai = int(role.split(":", 1)[1])
+                        tkey = (parent.callee.name, ai)
+                        if tkey not in cand_params or cand_params[tkey] != cand_params[key]:
+                            bad_params.add(key)
+                            break
+            for caller_nm in self.func_order:
+                cfn = self.funcs[caller_nm]
+                if cfn.body is None:
+                    continue
+                lmap = fn_local_types[caller_nm]
+                pmap = fn_param_idx[caller_nm]
+                ok_addr_exprs: Dict[int, Tuple[str, int, str]] = {}
+                for e in _walk_exprs(cfn.body):
+                    if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+                        seen_in_call: Set[str] = set()
+                        for ai, arg in enumerate(e.args):
+                            key = (e.callee.name, ai)
+                            if key not in cand_params:
+                                continue
+                            call_counts[key] += 1
+                            if isinstance(arg, CUnaryOp) and arg.op == "&" and isinstance(arg.operand, CIdent):
+                                vnm = arg.operand.name
+                                if vnm in lmap and lmap[vnm] == cand_params[key] and vnm not in seen_in_call:
+                                    seen_in_call.add(vnm)
+                                    ok_addr_exprs[id(arg)] = (e.callee.name, ai, vnm)
+                                    caller_local_refs.setdefault((caller_nm, vnm), []).append(key)
+                                else:
+                                    bad_params.add(key)
+                            elif isinstance(arg, CIdent) and arg.name in pmap:
+                                src_key = (caller_nm, pmap[arg.name])
+                                if src_key in cand_params and cand_params[src_key] == cand_params[key] and arg.name not in seen_in_call:
+                                    seen_in_call.add(arg.name)
+                                else:
+                                    bad_params.add(key)
+                            else:
+                                bad_params.add(key)
+                # Ensure no promoted local has `&vnm` outside `ok_addr_exprs`
+                for nm, parent, role in fn_uses_map[caller_nm]:
+                    ck = (caller_nm, nm)
+                    if ck in caller_local_refs and role == "unary:&":
+                        if not (isinstance(parent, CUnaryOp) and id(parent) in ok_addr_exprs):
+                            for pk in caller_local_refs[ck]:
+                                bad_params.add(pk)
+            for k, cnt in call_counts.items():
+                if cnt == 0:
+                    bad_params.add(k)
+            if bad_params:
+                for bk in bad_params:
+                    cand_params.pop(bk, None)
+                changed = True
+        self.ref_scalar_params = set(cand_params.keys())
+        for caller_nm in self.func_order:
+            cfn = self.funcs[caller_nm]
+            if cfn.body is None:
+                continue
+            for e in _walk_exprs(cfn.body):
+                if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+                    for ai, arg in enumerate(e.args):
+                        if (e.callee.name, ai) in self.ref_scalar_params and isinstance(arg, CUnaryOp) and arg.op == "&" and isinstance(arg.operand, CIdent):
+                            self.promoted_ref_locals.add((caller_nm, arg.operand.name))
 
     def fnptr_param_indices(self, fname: str) -> Set[int]:
         if fname in self._fnptr_param_cache:
@@ -1527,6 +2168,39 @@ class FlatLifter:
                 if p.type.kind in ("func", "fn_ptr") or p.type.params is not None:
                     res.add(i)
         self._fnptr_param_cache[fname] = res
+        return res
+
+    def vtable_param_indices(self, fname: str) -> Set[int]:
+        if fname in self._vtable_param_cache:
+            return self._vtable_param_cache[fname]
+        res: Set[int] = set()
+        if not self.const_vtable_globals:
+            self._vtable_param_cache[fname] = res
+            return res
+        fn = self.funcs.get(fname)
+        if fn is not None and fn.body is not None:
+            pnames: Dict[str, int] = {}
+            for i, p in enumerate(fn.params):
+                if p.type.kind == "struct" and p.type.ptr_depth == 1 and not p.type.array_dims:
+                    pnames[p.name] = i
+            if pnames:
+                for e in _walk_exprs(fn.body):
+                    if isinstance(e, CCall) and isinstance(e.callee, CMember) and e.callee.is_arrow and isinstance(e.callee.base, CIdent):
+                        if e.callee.base.name in pnames:
+                            res.add(pnames[e.callee.base.name])
+                    elif isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name != fname and e.callee.name in self.funcs:
+                        callee = self.funcs[e.callee.name]
+                        for ai, a in enumerate(e.args):
+                            if isinstance(a, CIdent) and a.name in pnames and ai < len(callee.params):
+                                cp = callee.params[ai]
+                                if cp.type.kind == "struct" and cp.type.ptr_depth == 1:
+                                    # Also treat forwarding parameter as vtable param if callee directly calls field
+                                    if callee.body is not None and any(
+                                        isinstance(ce, CCall) and isinstance(ce.callee, CMember) and ce.callee.is_arrow and isinstance(ce.callee.base, CIdent) and ce.callee.base.name == cp.name
+                                        for ce in _walk_exprs(callee.body)
+                                    ):
+                                        res.add(pnames[a.name])
+        self._vtable_param_cache[fname] = res
         return res
 
     def request_fnptr_spec(self, fname: str, bindings: Tuple[Tuple[int, str], ...]) -> str:
@@ -1551,12 +2225,13 @@ class FlatLifter:
         addr = self.static_cursor
         self.static_cursor = _align_up(addr + len(raw), 8)
         self.str_pool[s] = addr
-        for i, b in enumerate(raw):
-            self.global_inits.append(f"mmu_st_u8({addr + i}u32, {b}u8)")
+        self.layout.pack_bytes_init(addr, raw, self.global_inits, "")
         return addr
 
     def lift(self) -> str:
         for gv in self.unit.globals:
+            if gv.name in self.ro_const_arrays:
+                continue
             gty = gv.type
             if gty.array_dims and (gty.array_dims[0] is None or gty.array_dims[0] == 0):
                 if isinstance(gv.init, CInitList):
@@ -1568,7 +2243,7 @@ class FlatLifter:
             addr = _align_up(self.static_cursor, al)
             self.static_cursor = _align_up(addr + sz, 8)
             self.globals[gv.name] = (addr, gty)
-        # Ensure all string literals are interned before emitting `_zc_flat_init_globals`
+        # Ensure all string literals are interned before computing dynamic arena sizes
         body_blocks: List[str] = []
         for scc_fn, members, slot_types, scc_ret in self.scc_groups:
             scc_params = ["_m: &_ZcFlatMem", "_zc_fuel: u64", "_scc_tag: u32"] + [
@@ -1578,9 +2253,9 @@ class FlatLifter:
             scc_lines: List[str] = ["#[aara(n = _zc_fuel)]", f"fn {scc_fn}({', '.join(scc_params)}){scc_ret_sig} {{"]
             dummy_em = _FlatFnEmitter(self, self.funcs[members[0]])
             if scc_ret == "void":
-                scc_lines.append("    if _zc_fuel == 0u64 { _zc_flat_trap(); return }")
+                scc_lines.append("    if _zc_fuel == 0u64 { mmu_trap(); return }")
             else:
-                scc_lines.append(f"    if _zc_fuel == 0u64 {{ _zc_flat_trap(); return {dummy_em._zero_val(scc_ret)} }}")
+                scc_lines.append(f"    if _zc_fuel == 0u64 {{ mmu_trap(); return {dummy_em._zero_val(scc_ret)} }}")
             scc_lines.append("    switch _scc_tag {")
             for tid, m in enumerate(members):
                 em = _FlatFnEmitter(self, self.funcs[m], scc_arm=(scc_fn, tid, slot_types, scc_ret))
@@ -1620,15 +2295,52 @@ class FlatLifter:
         while self._fnptr_spec_queue:
             sf_orig, sf_bindings, sf_name = self._fnptr_spec_queue.pop(0)
             orig_fn = self.funcs[sf_orig]
-            cfp = {orig_fn.params[k].name: tgt for k, tgt in sf_bindings if k < len(orig_fn.params)}
-            em = _FlatFnEmitter(self, orig_fn, const_fn_params=cfp, spec_name=sf_name)
+            cfp: Dict[str, str] = {}
+            cvt: Dict[str, str] = {}
+            for k, val in sf_bindings:
+                if k >= len(orig_fn.params):
+                    continue
+                pname = orig_fn.params[k].name
+                if val.startswith("vt:"):
+                    cvt[pname] = val[3:]
+                elif val.startswith("fn:"):
+                    cfp[pname] = val[3:]
+                else:
+                    cfp[pname] = val
+            em = _FlatFnEmitter(self, orig_fn, const_fn_params=cfp, const_vtable_params=cvt, spec_name=sf_name)
             body_blocks.append(em.emit())
 
-        if self.static_cursor > 262144:
+        # Compute dynamic MMU arena layout (64 KiB aligned sections inside 4 GiB reservation)
+        static_size = max(0, self.static_cursor - 65536)
+        if static_size <= 65536:
+            stack_sz = 196608
+        else:
+            stack_sz = _align_up(static_size + 196608, 65536)
+        stack_limit = 65536 + stack_sz
+        heap_base = stack_limit + 65536
+        init_heap_sz = 720896
+        max_limit = 0xFFFF0000
+        if heap_base + init_heap_sz > max_limit:
             raise CLiftError(
-                f"static globals and string literals ({self.static_cursor - 65536} bytes) exceed stack/static limit (196608 bytes)",
+                f"static globals and string literals ({static_size} bytes) exceed 4 GiB arena reservation",
                 self.unit.filename,
             )
+        heap_max_cap = min(67108864, max_limit - heap_base)
+        heap_max_cap = (heap_max_cap // 65536) * 65536
+        heap_end = heap_base + init_heap_sz
+        heap_max = heap_base + heap_max_cap
+
+        # Patch `main()` arena init placeholder with final dynamic sizes
+        init_stmt = f"mmu_arena_init_sized({stack_sz}u32, {init_heap_sz}u32)"
+        mem_init = (
+            f"_m: _ZcFlatMem := _ZcFlatMem {{ sp: 65536u32, stack_limit: {stack_limit}u32, "
+            f"heap_base: {heap_base}u32, heap_ptr: {heap_base + 64}u32, "
+            f"heap_end: {heap_end}u32, heap_max: {heap_max}u32 }}"
+        )
+        body_blocks = [
+            blk.replace("__ZC_FLAT_MMU_INIT__", init_stmt).replace("__ZC_FLAT_MEM_INIT__", mem_init)
+            for blk in body_blocks
+        ]
 
         init_lines = [
             "fn _zc_flat_init_globals(_m: &_ZcFlatMem) {",
@@ -1638,7 +2350,8 @@ class FlatLifter:
             init_lines.append(f"    {ln}")
         init_lines.append("}")
 
-        user_code = "\n".join(init_lines) + "\n\n" + "\n\n".join(body_blocks)
+        ro_block = ("\n".join(self.ro_const_decls) + "\n\n") if self.ro_const_decls else ""
+        user_code = ro_block + "\n".join(init_lines) + "\n\n" + "\n\n".join(body_blocks)
         pruned_rt = _prune_flat_runtime(user_code)
         combined = pruned_rt + "\n" + user_code
         imports = ['import "std/io"']
@@ -1667,12 +2380,14 @@ class _FlatFnEmitter:
         fn: CFuncDecl,
         scc_arm: Optional[Tuple[str, int, List[str], str]] = None,
         const_fn_params: Optional[Dict[str, str]] = None,
+        const_vtable_params: Optional[Dict[str, str]] = None,
         spec_name: Optional[str] = None,
     ) -> None:
         self.L = L
         self.fn = fn
         self.scc_arm = scc_arm
         self.const_fn_params: Dict[str, str] = dict(const_fn_params) if const_fn_params else {}
+        self.const_vtable_params: Dict[str, str] = dict(const_vtable_params) if const_vtable_params else {}
         self.spec_name: Optional[str] = spec_name
         self.vars: Dict[str, _VarSlot] = {}
         self.pre: List[str] = []
@@ -1685,13 +2400,14 @@ class _FlatFnEmitter:
         self.loop_stack: List[str] = []
         self.label_pc: Dict[str, int] = {}
         self.goto_sm_lbl: Optional[str] = None
+        self.cleanup_goto_target: Optional[Tuple[str, str]] = None
         if fn.body is not None:
             for e in _walk_exprs(fn.body):
                 if isinstance(e, CUnaryOp) and e.op == "&":
                     op = e.operand
                     while isinstance(op, CCast):
                         op = op.expr
-                    if isinstance(op, CIdent):
+                    if isinstance(op, CIdent) and (fn.name, op.name) not in L.promoted_ref_locals:
                         self.addr_taken.add(op.name)
 
     def emit(self) -> str:
@@ -1714,8 +2430,13 @@ class _FlatFnEmitter:
                 elif isinstance(e, CUnaryOp) and e.op in ("++", "--") and isinstance(e.operand, CIdent):
                     mutated_params.add(e.operand.name)
 
-        for p in self.fn.params:
+        for p_idx, p in enumerate(self.fn.params):
             pz = _safe_id(p.name)
+            if self.scc_arm is None and (self.fn.name, p_idx) in self.L.ref_scalar_params:
+                elem_zc = self.L.layout.scalar_zc_type(p.type.pointee())
+                params_out.append(f"{pz}: &{elem_zc}")
+                self.vars[p.name] = _VarSlot(zc_name=pz, zc_type=elem_zc, c_type=p.type, in_mem=False, is_ref_scalar=True)
+                continue
             pt = self.L.layout.scalar_zc_type(p.type)
             if p.name in mutated_params and p.name not in self.addr_taken:
                 params_out.append(f"_pin_{pz}: {pt}")
@@ -1742,8 +2463,8 @@ class _FlatFnEmitter:
 
             self.m_arg = "&_m" if is_main else "_m"
             if is_main:
-                lines.append("    mmu_arena_init()")
-                lines.append("    _m: _ZcFlatMem := _ZcFlatMem { sp: 65536u32, heap_ptr: 327680u32, heap_end: 1048576u32 }")
+                lines.append("    __ZC_FLAT_MMU_INIT__")
+                lines.append("    __ZC_FLAT_MEM_INIT__")
                 lines.append("    _zc_flat_init_globals(&_m)")
                 for gv in self.L.unit.globals:
                     if gv.init is not None and gv.name in self.L.globals:
@@ -1753,13 +2474,15 @@ class _FlatFnEmitter:
             else:
                 if is_self_rec:
                     if self.ret_zc == "void":
-                        lines.append("    if _zc_fuel == 0u64 { _zc_flat_trap(); return }")
+                        lines.append("    if _zc_fuel == 0u64 { mmu_trap(); return }")
                     else:
-                        lines.append(f"    if _zc_fuel == 0u64 {{ _zc_flat_trap(); return {self._zero_val(self.ret_zc)} }}")
+                        lines.append(f"    if _zc_fuel == 0u64 {{ mmu_trap(); return {self._zero_val(self.ret_zc)} }}")
                 self.sp_saved = self.L.fresh("_sp0")
                 lines.append(f"    {self.sp_saved}: u32 := _m.sp")
 
-            for p in self.fn.params:
+            for p_idx, p in enumerate(self.fn.params):
+                if (self.fn.name, p_idx) in self.L.ref_scalar_params:
+                    continue
                 is_byval_agg = p.type.kind in ("struct", "union") and p.type.ptr_depth == 0 and not p.type.array_dims
                 if p.name in mutated_params and p.name not in self.addr_taken and not is_byval_agg:
                     pz = _safe_id(p.name)
@@ -1767,7 +2490,9 @@ class _FlatFnEmitter:
                     lines.append(f"    {pz}: {pt} := _pin_{pz}")
 
         # Promote address-taken or by-value struct/union parameters into stack copy slots
-        for p in self.fn.params:
+        for p_idx, p in enumerate(self.fn.params):
+            if self.scc_arm is None and (self.fn.name, p_idx) in self.L.ref_scalar_params:
+                continue
             is_byval_agg = p.type.kind in ("struct", "union") and p.type.ptr_depth == 0 and not p.type.array_dims
             if p.name in self.addr_taken or is_byval_agg:
                 pz = _safe_id(p.name)
@@ -1782,13 +2507,32 @@ class _FlatFnEmitter:
             all_stmts = _walk_stmts(self.fn.body)
             has_goto = any(isinstance(s, (CGoto, CGotoExpr)) for s in all_stmts)
             if has_goto:
-                body_tmp: List[str] = []
-                self._emit_body_with_goto_sm(self.fn.body.stmts, body_tmp)
-                if indent != "    ":
-                    for bl in body_tmp:
-                        lines.append(f"        {bl}")
+                tail_cln = _find_tail_cleanup_goto(self.fn.body)
+                if tail_cln is not None:
+                    cln_lbl, first_goto_idx, top_lbl_idx = tail_cln
+                    for st in self.fn.body.stmts[:first_goto_idx]:
+                        for sl in self._emit_stmt(st):
+                            lines.append(f"{indent}{sl}")
+                    zc_cln_lbl = self.L.fresh("_zc_cln")
+                    saved_cln = self.cleanup_goto_target
+                    self.cleanup_goto_target = (cln_lbl, zc_cln_lbl)
+                    lines.append(f"{indent}{zc_cln_lbl}: for _zc_once in 0..1 {{")
+                    for st in self.fn.body.stmts[first_goto_idx:top_lbl_idx]:
+                        for sl in self._emit_stmt(st):
+                            lines.append(f"{indent}    {sl}")
+                    lines.append(f"{indent}}}")
+                    self.cleanup_goto_target = saved_cln
+                    for st in self.fn.body.stmts[top_lbl_idx:]:
+                        for sl in self._emit_stmt(st):
+                            lines.append(f"{indent}{sl}")
                 else:
-                    lines.extend(body_tmp)
+                    body_tmp: List[str] = []
+                    self._emit_body_with_goto_sm(self.fn.body.stmts, body_tmp)
+                    if indent != "    ":
+                        for bl in body_tmp:
+                            lines.append(f"        {bl}")
+                    else:
+                        lines.extend(body_tmp)
             else:
                 for st in self.fn.body.stmts:
                     for sl in self._emit_stmt(st):
@@ -1845,7 +2589,23 @@ class _FlatFnEmitter:
                 return False
         return True
 
-    def _match_counted_for(self, stmt: CFor) -> Optional[Tuple[str, CType, str, int, int]]:
+    def _is_loop_invariant_bound(self, expr: CExpr, mutated: Set[str]) -> bool:
+        for e in _walk_exprs(CExprStmt(expr)):
+            if isinstance(e, (CCall, CAssign, CMember, CIndex, CStmtExpr, CInitList)):
+                return False
+            if isinstance(e, CUnaryOp) and e.op in ("*", "++", "--", "post++", "post--", "&"):
+                return False
+            if isinstance(e, CIdent):
+                if e.name in self.L.layout.enum_consts:
+                    continue
+                if e.name not in self.vars:
+                    return False
+                v = self.vars[e.name]
+                if v.in_mem or v.is_ref_scalar or e.name in mutated or e.name in self.addr_taken:
+                    return False
+        return True
+
+    def _match_counted_for(self, stmt: CFor) -> Optional[Tuple[str, CType, str, int, Optional[int], Optional[CExpr]]]:
         if not isinstance(stmt.init, CVarDecl) or stmt.init.is_static or stmt.init.init is None:
             return None
         vname = stmt.init.name
@@ -1863,14 +2623,6 @@ class _FlatFnEmitter:
         if not (isinstance(stmt.cond, CBinOp) and stmt.cond.op in ("<", "<=")):
             return None
         if not (isinstance(stmt.cond.left, CIdent) and stmt.cond.left.name == vname):
-            return None
-        hi = self.L.layout.eval_const(stmt.cond.right)
-        if hi is None:
-            return None
-        end_v = hi if stmt.cond.op == "<" else hi + 1
-        if end_v < lo or (end_v - lo) > 1048576:
-            return None
-        if zc_ty.startswith("u") and end_v < 0:
             return None
         # Step must be exact unit increment: v++, ++v, v += 1, or v = v + 1
         st = stmt.step
@@ -1893,7 +2645,20 @@ class _FlatFnEmitter:
                     return None
                 if isinstance(e, CUnaryOp) and e.op in ("++", "--", "post++", "post--", "&") and isinstance(e.operand, CIdent) and e.operand.name == vname:
                     return None
-        return (vname, cty, zc_ty, lo, end_v)
+        hi = self.L.layout.eval_const(stmt.cond.right)
+        if hi is not None:
+            end_v = hi if stmt.cond.op == "<" else hi + 1
+            if end_v < lo or (end_v - lo) > 1048576:
+                return None
+            if zc_ty.startswith("u") and end_v < 0:
+                return None
+            return (vname, cty, zc_ty, lo, end_v, None)
+        # Runtime loop-invariant `<` bound with lo == 0
+        if lo == 0 and stmt.cond.op == "<":
+            mutated = _collect_local_mutated_vars(stmt.body)
+            if self._is_loop_invariant_bound(stmt.cond.right, mutated):
+                return (vname, cty, zc_ty, 0, None, stmt.cond.right)
+        return None
 
     def _emit_load_scalar(self, addr: str, ty: CType) -> Tuple[str, str]:
         if ty.ptr_depth == 0 and (ty.array_dims or ty.kind in ("struct", "union")):
@@ -1931,7 +2696,7 @@ class _FlatFnEmitter:
             return
         if ty.kind in ("struct", "union") and ty.ptr_depth == 0 and not ty.array_dims:
             sz = max(1, self.L.layout.sizeof_type(ty))
-            out.append(f"{indent}_ := _zc_flat_memcpy({self.m_arg}, {addr}, {self._coerce(val, val_ty, 'u32')}, {sz}u64)")
+            out.append(f"{indent}mmu_memcpy({addr}, {self._coerce(val, val_ty, 'u32')}, {sz}u64)")
             return
         if zc_ty in ("u8", "u16", "u32", "u64"):
             cv = self._coerce(val, val_ty, zc_ty)
@@ -1992,25 +2757,7 @@ class _FlatFnEmitter:
         return addr, fty, bit_off, bit_w
 
     def _resolve_struct_init_items(self, ty: CType, init: CInitList) -> List[Tuple[str, CExpr]]:
-        fields = [f for f in self.L.layout._fields_of(ty) if f.name or f.bitfield_width is None]
-        name_to_idx = {f.name: i for i, f in enumerate(fields) if f.name}
-        pos_idx = 0
-        out: List[Tuple[str, CExpr]] = []
-        for idx, item in enumerate(init.items):
-            desig = init.designators[idx] if idx < len(init.designators) else ""
-            if desig.startswith("."):
-                fname = desig[1:].split(".", 1)[0]
-                if fname in name_to_idx:
-                    pos_idx = name_to_idx[fname]
-                    out.append((fname, item))
-                    pos_idx += 1
-                    continue
-            if pos_idx < len(fields):
-                fname = fields[pos_idx].name
-                if fname:
-                    out.append((fname, item))
-                pos_idx += 1
-        return out
+        return self.L.layout.resolve_struct_init_items(ty, init)
 
     def _emit_init_into_mem(self, base_addr: int, ty: CType, init: CExpr, out: List[str], indent: str) -> None:
         if isinstance(init, CStrLit) and ty.array_dims and ty.ptr_depth == 0:
@@ -2018,36 +2765,98 @@ class _FlatFnEmitter:
             max_n = self.L.layout.sizeof_type(ty)
             if max_n > 0:
                 raw = raw[:max_n]
-            for i, b in enumerate(raw):
-                out.append(f"{indent}mmu_st_u8({base_addr + i}u32, {b}u8)")
+            self.L.layout.pack_bytes_init(base_addr, raw, out, indent)
             return
         if isinstance(init, CInitList):
+            has_desig = any(d for d in init.designators)
             if ty.array_dims:
-                elem_ty = replace(ty, array_dims=())
-                esz = self.L.layout.sizeof_type(elem_ty)
-                if esz == 1 and elem_ty.ptr_depth == 0 and elem_ty.kind not in ("struct", "union", "bool"):
+                elem_ty = replace(ty, array_dims=ty.array_dims[1:])
+                esz = max(1, self.L.layout.sizeof_type(elem_ty))
+                if not has_desig and not elem_ty.array_dims and esz == 1 and elem_ty.ptr_depth == 0 and elem_ty.kind not in ("struct", "union", "bool"):
                     vals: List[Optional[int]] = [self.L.layout.eval_const(it) for it in init.items]
                     if vals and all(v is not None for v in vals):
                         raw = bytes((int(v) & 0xFF) for v in vals if v is not None)
-                        off = 0
-                        n_raw = len(raw)
-                        while off + 8 <= n_raw:
-                            w = int.from_bytes(raw[off:off + 8], "little")
-                            if w != 0:
-                                out.append(f"{indent}mmu_st_u64({base_addr + off}u32, {w}u64)")
-                            off += 8
-                        while off < n_raw:
-                            b = raw[off]
-                            if b != 0:
-                                out.append(f"{indent}mmu_st_u8({base_addr + off}u32, {b}u8)")
-                            off += 1
+                        self.L.layout.pack_bytes_init(base_addr, raw, out, indent)
                         return
+                arr_idx = 0
                 for idx, item in enumerate(init.items):
-                    if isinstance(item, CIntLit) and item.value == 0:
-                        continue
-                    self._emit_init_into_mem(base_addr + idx * esz, elem_ty, item, out, indent)
+                    desig = init.designators[idx] if idx < len(init.designators) else ""
+                    if desig and desig.startswith("["):
+                        rb = desig.find("]")
+                        if rb > 1:
+                            if rb + 1 < len(desig):
+                                ch = self.L.layout.resolve_designator_chain(ty, desig)
+                                if ch is not None:
+                                    leaf_off, leaf_ty, bit_off, bit_w = ch
+                                    if bit_off is not None and bit_w is not None:
+                                        self.pre = []
+                                        v, vt = self._emit_expr(item)
+                                        for pl in self.pre:
+                                            out.append(f"{indent}{pl}")
+                                        self.pre = []
+                                        self._emit_bitfield_store(f"{base_addr + leaf_off}u32", leaf_ty, bit_off, bit_w, v, vt, out, indent)
+                                    else:
+                                        self._emit_init_into_mem(base_addr + leaf_off, leaf_ty, item, out, indent)
+                                    try:
+                                        arr_idx = int(desig[1:rb].strip(), 0) + 1
+                                    except ValueError:
+                                        arr_idx += 1
+                                    continue
+                            try:
+                                arr_idx = int(desig[1:rb].strip(), 0)
+                            except ValueError:
+                                pass
+                    if not (isinstance(item, CIntLit) and item.value == 0):
+                        self._emit_init_into_mem(base_addr + arr_idx * esz, elem_ty, item, out, indent)
+                    arr_idx += 1
                 return
             if ty.kind in ("struct", "union"):
+                if has_desig:
+                    fields = [f for f in self.L.layout._fields_of(ty) if f.name or f.bitfield_width is None]
+                    name_to_idx = {f.name: i for i, f in enumerate(fields) if f.name}
+                    pos_idx = 0
+                    for idx, item in enumerate(init.items):
+                        desig = init.designators[idx] if idx < len(init.designators) else ""
+                        if desig and ("[" in desig or desig.count(".") > 1):
+                            ch = self.L.layout.resolve_designator_chain(ty, desig)
+                            if ch is not None:
+                                leaf_off, leaf_ty, bit_off, bit_w = ch
+                                if bit_off is not None and bit_w is not None:
+                                    self.pre = []
+                                    v, vt = self._emit_expr(item)
+                                    for pl in self.pre:
+                                        out.append(f"{indent}{pl}")
+                                    self.pre = []
+                                    self._emit_bitfield_store(f"{base_addr + leaf_off}u32", leaf_ty, bit_off, bit_w, v, vt, out, indent)
+                                else:
+                                    self._emit_init_into_mem(base_addr + leaf_off, leaf_ty, item, out, indent)
+                                top_fn = desig[1:].split(".", 1)[0].split("[", 1)[0] if desig.startswith(".") else ""
+                                if top_fn in name_to_idx:
+                                    pos_idx = name_to_idx[top_fn] + 1
+                                continue
+                        if desig and desig.startswith("."):
+                            fname = desig[1:].split(".", 1)[0]
+                            if fname in name_to_idx:
+                                pos_idx = name_to_idx[fname]
+                        if pos_idx >= len(fields):
+                            continue
+                        fname = fields[pos_idx].name
+                        pos_idx += 1
+                        if not fname:
+                            continue
+                        bi = self.L.layout.bitfield_info(ty, fname)
+                        if bi is not None:
+                            off, fty, bit_off, bit_w = bi
+                            if bit_off is not None and bit_w is not None:
+                                self.pre = []
+                                v, vt = self._emit_expr(item)
+                                for pl in self.pre:
+                                    out.append(f"{indent}{pl}")
+                                self.pre = []
+                                self._emit_bitfield_store(f"{base_addr + off}u32", fty, bit_off, bit_w, v, vt, out, indent)
+                            else:
+                                self._emit_init_into_mem(base_addr + off, fty, item, out, indent)
+                    return
                 for fname, item in self._resolve_struct_init_items(ty, init):
                     bi = self.L.layout.bitfield_info(ty, fname)
                     if bi is not None:
@@ -2069,11 +2878,15 @@ class _FlatFnEmitter:
         self._emit_store_scalar(f"{base_addr}u32", ty, v, vt, out, indent)
 
     def _infer_ctype(self, expr: CExpr) -> Optional[CType]:
+        if isinstance(expr, CStrLit):
+            return CType.prim("i8", array_dims=(len(expr.value.encode("utf-8")) + 1,))
         if isinstance(expr, CCast):
             return expr.target_type
         if isinstance(expr, CIdent):
             if expr.name in self.vars:
                 return self.vars[expr.name].c_type
+            if expr.name in self.L.ro_const_arrays:
+                return self.L.ro_const_arrays[expr.name][3]
             if expr.name in self.L.globals:
                 return self.L.globals[expr.name][1]
         if isinstance(expr, CMember):
@@ -2205,7 +3018,7 @@ class _FlatFnEmitter:
                 if stmt.init is not None:
                     self._emit_dyn_init(addr_v, ty, stmt.init, out)
                 elif not already:
-                    out.append(f"_ := _zc_flat_memset({self.m_arg}, {addr_v}, 0u8, {sz}u64)")
+                    out.append(f"mmu_memset({addr_v}, 0u8, {sz}u64)")
                 return out
             zc_ty = self.L.layout.scalar_zc_type(ty)
             zv = self.vars[stmt.name].zc_name if already else _safe_id(stmt.name)
@@ -2229,12 +3042,17 @@ class _FlatFnEmitter:
                 out.append(f"{zv}: {zc_ty} := {self._coerce(iv, it, zc_ty)}")
             return out
         if isinstance(stmt, CExprStmt):
-            v, _ = self._emit_expr(stmt.expr)
+            inner = stmt.expr
+            while isinstance(inner, CCast) and inner.target_type.kind == "void" and inner.target_type.ptr_depth == 0:
+                inner = inner.expr
+            if isinstance(inner, (CIdent, CIntLit, CFloatLit, CCharLit, CStrLit)):
+                return []
+            v, _ = self._emit_expr(inner)
             out = list(self.pre)
             self.pre = []
-            if isinstance(stmt.expr, (CAssign, CCall, CUnaryOp)) and not out:
+            if isinstance(inner, (CAssign, CCall, CUnaryOp, CTernary)) and not out:
                 out.append(f"_ := {v}")
-            elif isinstance(stmt.expr, CCall) and not any(v in ln for ln in out):
+            elif isinstance(inner, CCall) and "(" in v and not any(v in ln for ln in out):
                 out.append(f"_ := {v}")
             return out
         if isinstance(stmt, CReturn):
@@ -2263,7 +3081,7 @@ class _FlatFnEmitter:
                 ret_expr = self._coerce(rv, rt, self.ret_zc)
                 if getattr(self, "is_sret", False):
                     sz = max(1, self.L.layout.sizeof_type(self.fn.ret_type))
-                    out.append(f"_ := _zc_flat_memcpy(_m, _sret, {ret_expr}, {sz}u64)")
+                    out.append(f"mmu_memcpy(_sret, {ret_expr}, {sz}u64)")
                     if self.sp_saved is not None:
                         out.append(f"_m.sp = {self.sp_saved}")
                     out.append("return _sret")
@@ -2310,6 +3128,7 @@ class _FlatFnEmitter:
                     loop_inner.append(f"    {p}")
                 self.pre = []
                 loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
+                loop_inner.append(f"    if {lv} == 1048576 {{ mmu_trap() }}")
             self.switch_stack.append("")
             self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
@@ -2328,7 +3147,8 @@ class _FlatFnEmitter:
             if needs_sp:
                 out.append(f"{lpsp}: u32 := _m.sp")
             out.append(f"{lp_lbl}: for {lv} in 0..1048577 {{")
-            out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
+            if isinstance(stmt, CDoWhile):
+                out.append(f"    if {lv} == 1048576 {{ mmu_trap() }}")
             if needs_sp:
                 out.append(f"    _m.sp = {lpsp}")
             out.extend(loop_inner)
@@ -2341,10 +3161,26 @@ class _FlatFnEmitter:
             # (zero extra induction variable, zero fuel-trap branch, still AARA-proven bounded)
             counted = self._match_counted_for(stmt)
             if counted is not None:
-                c_name, c_ty, zc_ty, lo_v, end_v = counted
+                c_name, c_ty, zc_ty, lo_v, end_v, hi_expr = counted
                 lp_lbl = self.L.fresh("_frl")
                 lpsp = self.L.fresh("_frsp")
                 zv = _safe_id(c_name)
+                out = []
+                hi_tok = f"{end_v}{zc_ty}"
+                if hi_expr is not None:
+                    self.pre = []
+                    hv, ht = self._emit_expr(hi_expr)
+                    out.extend(self.pre)
+                    self.pre = []
+                    if zc_ty.startswith("u"):
+                        hi_v = self.L.fresh("_hi")
+                        out.append(f"{hi_v}: {zc_ty} := {self._coerce(hv, ht, zc_ty)}")
+                    else:
+                        hir_v = self.L.fresh("_hir")
+                        hi_v = self.L.fresh("_hi")
+                        out.append(f"{hir_v}: {zc_ty} := {self._coerce(hv, ht, zc_ty)}")
+                        out.append(f"{hi_v}: {zc_ty} := ({hir_v} < 0{zc_ty}) ? 0{zc_ty} : {hir_v}")
+                    hi_tok = hi_v
                 saved_var = self.vars.get(c_name)
                 self.vars[c_name] = _VarSlot(zc_name=zv, zc_type=zc_ty, c_type=c_ty, in_mem=False)
                 loop_inner = []
@@ -2359,16 +3195,25 @@ class _FlatFnEmitter:
                 else:
                     self.vars[c_name] = saved_var
                 needs_sp = any("_zc_flat_alloca" in sl for sl in loop_inner)
-                out = []
+                if hi_expr is not None:
+                    out.append(f"if {hi_tok} <= 1048576{zc_ty} {{")
+                    ind = "    "
+                else:
+                    ind = ""
                 if needs_sp:
-                    out.append(f"{lpsp}: u32 := _m.sp")
-                out.append(f"{lp_lbl}: for {zv} in {lo_v}{zc_ty}..{end_v}{zc_ty} {{")
+                    out.append(f"{ind}{lpsp}: u32 := _m.sp")
+                out.append(f"{ind}{lp_lbl}: for {zv} in {lo_v}{zc_ty}..{hi_tok} {{")
                 if needs_sp:
-                    out.append(f"    _m.sp = {lpsp}")
-                out.extend(loop_inner)
-                out.append("}")
+                    out.append(f"{ind}    _m.sp = {lpsp}")
+                for li in loop_inner:
+                    out.append(f"{ind}{li}")
+                out.append(f"{ind}}}")
                 if needs_sp:
-                    out.append("_m.sp = " + lpsp)
+                    out.append(f"{ind}_m.sp = {lpsp}")
+                if hi_expr is not None:
+                    out.append("} else {")
+                    out.append("    mmu_trap()")
+                    out.append("}")
                 return out
             out = []
             if isinstance(stmt.init, CStmt):
@@ -2396,6 +3241,7 @@ class _FlatFnEmitter:
                     loop_inner.append(f"    {p}")
                 self.pre = []
                 loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
+            loop_inner.append(f"    if {lv} == 1048576 {{ mmu_trap() }}")
             self.switch_stack.append("")
             self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
@@ -2409,7 +3255,6 @@ class _FlatFnEmitter:
             if needs_sp:
                 out.append(f"{lpsp}: u32 := _m.sp")
             out.append(f"{lp_lbl}: for {lv} in 0..1048577 {{")
-            out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
             if needs_sp:
                 out.append(f"    _m.sp = {lpsp}")
             out.extend(loop_inner)
@@ -2422,9 +3267,94 @@ class _FlatFnEmitter:
             out = list(self.pre)
             self.pre = []
             sw_val = self.L.fresh("_swv")
+            out.append(f"{sw_val}: i64 := i64({sv})")
+            # Try native ZC `switch` (lowers to C11 `switch` O(1) jump table) for non-fallthrough constant cases
+            seen_case_vals: Set[int] = set()
+            native_ok = True
+            non_def_pairs: List[Tuple[int, Sequence[CStmt]]] = []
+            def_stmts_opt: Optional[Sequence[CStmt]] = None
+            for ci, c in enumerate(stmt.cases):
+                for cs in c.stmts:
+                    if any(isinstance(sub, CLabel) for sub in _walk_stmts(cs)):
+                        native_ok = False
+                        break
+                if not native_ok:
+                    break
+                if c.value is None:
+                    if def_stmts_opt is not None or ci != len(stmt.cases) - 1:
+                        native_ok = False
+                        break
+                    def_stmts_opt = c.stmts
+                else:
+                    cv_int = self.L.layout.eval_const(c.value)
+                    if cv_int is None or cv_int in seen_case_vals:
+                        native_ok = False
+                        break
+                    if not c.stmts or not _stmt_always_exits_switch(c.stmts[-1]):
+                        native_ok = False
+                        break
+                    seen_case_vals.add(cv_int)
+                    non_def_pairs.append((cv_int, c.stmts))
+            if native_ok and non_def_pairs:
+                def _has_sw_break(st_list: Sequence[CStmt]) -> bool:
+                    stk: List[CStmt] = list(st_list)
+                    while stk:
+                        cur = stk.pop()
+                        if isinstance(cur, CBreak):
+                            return True
+                        if isinstance(cur, CBlock):
+                            stk.extend(cur.stmts)
+                        elif isinstance(cur, CIf):
+                            stk.append(cur.then_branch)
+                            if cur.else_branch is not None:
+                                stk.append(cur.else_branch)
+                        elif isinstance(cur, CLabel) and cur.stmt is not None:
+                            stk.append(cur.stmt)
+                    return False
+
+                stripped_non_def: List[Tuple[int, List[CStmt]]] = []
+                for cv_int, c_stmts in non_def_pairs:
+                    ss = list(c_stmts)
+                    if ss and isinstance(ss[-1], CBreak):
+                        ss.pop()
+                    stripped_non_def.append((cv_int, ss))
+                stripped_def: List[CStmt] = list(def_stmts_opt) if def_stmts_opt is not None else []
+                if stripped_def and isinstance(stripped_def[-1], CBreak):
+                    stripped_def.pop()
+                needs_wrap = any(_has_sw_break(ss) for _, ss in stripped_non_def) or _has_sw_break(stripped_def)
+                sw_lbl = self.L.fresh("_swl")
+                sw_ind = "    " if needs_wrap else ""
+                if needs_wrap:
+                    out.append(f"{sw_lbl}: for _sw_once in 0..1 {{")
+                    self.switch_stack.append(sw_lbl)
+                out.append(f"{sw_ind}switch {sw_val} {{")
+                for cv_int, ss in stripped_non_def:
+                    out.append(f"{sw_ind}    {cv_int}i64 => {{")
+                    saved_case = dict(self.vars) if self.goto_sm_lbl is None else None
+                    for st in ss:
+                        for sl in self._emit_stmt(st):
+                            out.append(f"{sw_ind}        {sl}")
+                    if saved_case is not None:
+                        self.vars = saved_case
+                    out.append(f"{sw_ind}    }}")
+                if stripped_def:
+                    out.append(f"{sw_ind}    _ => {{")
+                    saved_case = dict(self.vars) if self.goto_sm_lbl is None else None
+                    for st in stripped_def:
+                        for sl in self._emit_stmt(st):
+                            out.append(f"{sw_ind}        {sl}")
+                    if saved_case is not None:
+                        self.vars = saved_case
+                    out.append(f"{sw_ind}    }}")
+                else:
+                    out.append(f"{sw_ind}    _ => {{}}")
+                out.append(f"{sw_ind}}}")
+                if needs_wrap:
+                    self.switch_stack.pop()
+                    out.append("}")
+                return out
             sw_fall = self.L.fresh("_swf")
             sw_lbl = self.L.fresh("_swl")
-            out.append(f"{sw_val}: i64 := i64({sv})")
             out.append(f"{sw_fall}: bool := false")
             out.append(f"{sw_lbl}: for _sw_once in 0..1 {{")
             self.switch_stack.append(sw_lbl)
@@ -2467,6 +3397,8 @@ class _FlatFnEmitter:
         if isinstance(stmt, CLabel):
             return self._emit_stmt(stmt.stmt) if stmt.stmt is not None else []
         if isinstance(stmt, CGoto):
+            if self.cleanup_goto_target is not None and stmt.label == self.cleanup_goto_target[0]:
+                return [f"stop {self.cleanup_goto_target[1]}"]
             if self.goto_sm_lbl is not None and stmt.label in self.label_pc:
                 return [f"_zc_pc = {self.label_pc[stmt.label]}i32", f"next {self.goto_sm_lbl}"]
             raise CLiftError(f"unresolved goto `{stmt.label}` in flat mode", filename=self.L.unit.filename)
@@ -2496,7 +3428,7 @@ class _FlatFnEmitter:
                 if s.name in self.addr_taken or ty.array_dims or ty.kind in ("struct", "union"):
                     addr_v = _safe_id(s.name)
                     lines.append(f"    {addr_v}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
-                    lines.append(f"    _ := _zc_flat_memset({self.m_arg}, {addr_v}, 0u8, {sz}u64)")
+                    lines.append(f"    mmu_memset({addr_v}, 0u8, {sz}u64)")
                     self.vars[s.name] = _VarSlot(zc_name=addr_v, zc_type="u32", c_type=ty, in_mem=True)
                 else:
                     zc_ty = self.L.layout.scalar_zc_type(ty)
@@ -2517,7 +3449,7 @@ class _FlatFnEmitter:
         self.goto_sm_lbl = sm_lbl
         lines.append("    _zc_pc: i32 := 0i32")
         lines.append(f"    {sm_lbl}: for _zc_step in 0..1048577 {{")
-        lines.append("        if _zc_step == 1048576 { _zc_flat_trap() }")
+        lines.append("        if _zc_step == 1048576 { mmu_trap() }")
         lines.append("        switch _zc_pc {")
         for idx, (bpc, bstms) in enumerate(blocks):
             next_pc = blocks[idx + 1][0] if idx + 1 < len(blocks) else -1
@@ -2543,14 +3475,90 @@ class _FlatFnEmitter:
             return
         saved_pre = self.pre
         if isinstance(init, CInitList):
+            has_desig = any(d for d in init.designators)
             if ty.array_dims:
-                elem_ty = replace(ty, array_dims=())
-                esz = self.L.layout.sizeof_type(elem_ty)
+                elem_ty = replace(ty, array_dims=ty.array_dims[1:])
+                esz = max(1, self.L.layout.sizeof_type(elem_ty))
+                arr_idx = 0
                 for idx, item in enumerate(init.items):
-                    self._emit_dyn_init(f"({addr_expr} +% {idx * esz}u32)", elem_ty, item, out)
+                    desig = init.designators[idx] if idx < len(init.designators) else ""
+                    if desig and desig.startswith("["):
+                        rb = desig.find("]")
+                        if rb > 1:
+                            if rb + 1 < len(desig):
+                                ch = self.L.layout.resolve_designator_chain(ty, desig)
+                                if ch is not None:
+                                    leaf_off, leaf_ty, bit_off, bit_w = ch
+                                    faddr = f"({addr_expr} +% {leaf_off}u32)"
+                                    if bit_off is not None and bit_w is not None:
+                                        self.pre = []
+                                        v, vt = self._emit_expr(item)
+                                        out.extend(self.pre)
+                                        self.pre = []
+                                        self._emit_bitfield_store(faddr, leaf_ty, bit_off, bit_w, v, vt, out)
+                                    else:
+                                        self._emit_dyn_init(faddr, leaf_ty, item, out)
+                                    try:
+                                        arr_idx = int(desig[1:rb].strip(), 0) + 1
+                                    except ValueError:
+                                        arr_idx += 1
+                                    continue
+                            try:
+                                arr_idx = int(desig[1:rb].strip(), 0)
+                            except ValueError:
+                                pass
+                    self._emit_dyn_init(f"({addr_expr} +% {arr_idx * esz}u32)", elem_ty, item, out)
+                    arr_idx += 1
                 self.pre = saved_pre
                 return
             if ty.kind in ("struct", "union"):
+                if has_desig:
+                    fields = [f for f in self.L.layout._fields_of(ty) if f.name or f.bitfield_width is None]
+                    name_to_idx = {f.name: i for i, f in enumerate(fields) if f.name}
+                    pos_idx = 0
+                    for idx, item in enumerate(init.items):
+                        desig = init.designators[idx] if idx < len(init.designators) else ""
+                        if desig and ("[" in desig or desig.count(".") > 1):
+                            ch = self.L.layout.resolve_designator_chain(ty, desig)
+                            if ch is not None:
+                                leaf_off, leaf_ty, bit_off, bit_w = ch
+                                faddr = f"({addr_expr} +% {leaf_off}u32)"
+                                if bit_off is not None and bit_w is not None:
+                                    self.pre = []
+                                    v, vt = self._emit_expr(item)
+                                    out.extend(self.pre)
+                                    self.pre = []
+                                    self._emit_bitfield_store(faddr, leaf_ty, bit_off, bit_w, v, vt, out)
+                                else:
+                                    self._emit_dyn_init(faddr, leaf_ty, item, out)
+                                top_fn = desig[1:].split(".", 1)[0].split("[", 1)[0] if desig.startswith(".") else ""
+                                if top_fn in name_to_idx:
+                                    pos_idx = name_to_idx[top_fn] + 1
+                                continue
+                        if desig and desig.startswith("."):
+                            fname = desig[1:].split(".", 1)[0]
+                            if fname in name_to_idx:
+                                pos_idx = name_to_idx[fname]
+                        if pos_idx >= len(fields):
+                            continue
+                        fname = fields[pos_idx].name
+                        pos_idx += 1
+                        if not fname:
+                            continue
+                        bi = self.L.layout.bitfield_info(ty, fname)
+                        if bi is not None:
+                            off, fty, bit_off, bit_w = bi
+                            faddr = f"({addr_expr} +% {off}u32)"
+                            if bit_off is not None and bit_w is not None:
+                                self.pre = []
+                                v, vt = self._emit_expr(item)
+                                out.extend(self.pre)
+                                self.pre = []
+                                self._emit_bitfield_store(faddr, fty, bit_off, bit_w, v, vt, out)
+                            else:
+                                self._emit_dyn_init(faddr, fty, item, out)
+                    self.pre = saved_pre
+                    return
                 for fname, item in self._resolve_struct_init_items(ty, init):
                     bi = self.L.layout.bitfield_info(ty, fname)
                     if bi is not None:
@@ -2574,9 +3582,16 @@ class _FlatFnEmitter:
 
     def _emit_expr(self, expr: CExpr) -> Tuple[str, str]:
         if isinstance(expr, CIntLit):
+            suf_l = "l" in (expr.suffix or "").lower()
             if expr.is_unsigned:
-                return f"{expr.value}u64" if expr.value > 0xFFFFFFFF else f"{expr.value}u32", ("u64" if expr.value > 0xFFFFFFFF else "u32")
-            return (f"{expr.value}i64", "i64") if (expr.value < -2147483648 or expr.value > 2147483647) else (f"{expr.value}i32", "i32")
+                if expr.bit_width >= 64 or suf_l or expr.value > 0xFFFFFFFF:
+                    return f"{expr.value}u64", "u64"
+                return f"{expr.value}u32", "u32"
+            if expr.value > 0x7FFFFFFFFFFFFFFF:
+                return f"{expr.value}u64", "u64"
+            if expr.bit_width >= 64 or suf_l or expr.value < -2147483648 or expr.value > 2147483647:
+                return f"{expr.value}i64", "i64"
+            return f"{expr.value}i32", "i32"
         if isinstance(expr, CFloatLit):
             raw_f = expr.raw.rstrip("lLfF")
             if raw_f.startswith("."):
@@ -2596,7 +3611,14 @@ class _FlatFnEmitter:
             if expr.name == "NULL":
                 return "0u32", "u32"
             if expr.name in self.L.layout.enum_consts:
-                return f"{self.L.layout.enum_consts[expr.name]}i32", "i32"
+                ev = self.L.layout.enum_consts[expr.name]
+                if 2147483647 < ev <= 0xFFFFFFFF:
+                    return f"{ev}u32", "u32"
+                if ev > 0x7FFFFFFFFFFFFFFF:
+                    return f"{ev}u64", "u64"
+                if ev < -2147483648 or ev > 2147483647:
+                    return f"{ev}i64", "i64"
+                return f"{ev}i32", "i32"
             if expr.name in self.L.fn_tags:
                 return f"{self.L.fn_tags[expr.name]}u32", "u32"
             if expr.name in self.vars:
@@ -2631,6 +3653,9 @@ class _FlatFnEmitter:
                 addr, _ = self._emit_addr(expr.operand)
                 return addr, "u32"
             if expr.op == "*":
+                if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars and self.vars[expr.operand.name].is_ref_scalar:
+                    rv = self.vars[expr.operand.name]
+                    return rv.zc_name, rv.zc_type
                 addr, elem_ty = self._emit_addr(expr)
                 if elem_ty.ptr_depth == 0 and (elem_ty.array_dims or elem_ty.kind in ("struct", "union")):
                     return addr, "u32"
@@ -2648,6 +3673,22 @@ class _FlatFnEmitter:
                 return self._emit_expr(expr.operand)
             if expr.op in ("++", "--"):
                 step = 1
+                if (
+                    isinstance(expr.operand, CUnaryOp)
+                    and expr.operand.op == "*"
+                    and isinstance(expr.operand.operand, CIdent)
+                    and expr.operand.operand.name in self.vars
+                    and self.vars[expr.operand.operand.name].is_ref_scalar
+                ):
+                    v = self.vars[expr.operand.operand.name]
+                    op_s = ("+%" if expr.op == "++" else "-%") if v.zc_type.startswith("u") else ("+" if expr.op == "++" else "-")
+                    if expr.is_postfix:
+                        tmp = self.L.fresh("_post")
+                        self.pre.append(f"{tmp}: {v.zc_type} := {v.zc_name}")
+                        self.pre.append(f"{v.zc_name} = {v.zc_name} {op_s} 1{v.zc_type}")
+                        return tmp, v.zc_type
+                    self.pre.append(f"{v.zc_name} = {v.zc_name} {op_s} 1{v.zc_type}")
+                    return v.zc_name, v.zc_type
                 if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars and not self.vars[expr.operand.name].in_mem:
                     v = self.vars[expr.operand.name]
                     if v.c_type.is_pointer:
@@ -2671,7 +3712,16 @@ class _FlatFnEmitter:
                 self._emit_store_scalar(addr, ty, new_v, old_t, self.pre)
                 return (tmp, old_t) if expr.is_postfix else (new_v, old_t)
         if isinstance(expr, (CMember, CIndex)):
+            if isinstance(expr, CIndex) and isinstance(expr.base, CIdent) and expr.base.name in self.L.ro_const_arrays and expr.base.name not in self.vars:
+                ro_name, _arr_len, elem_zc, _gty = self.L.ro_const_arrays[expr.base.name]
+                iv, _it = self._emit_expr(expr.index)
+                return f"{ro_name}[{iv}]", elem_zc
             if isinstance(expr, CMember):
+                if expr.is_arrow and isinstance(expr.base, CIdent) and expr.base.name in self.const_vtable_params:
+                    vmap = self.L.const_vtable_globals.get(self.const_vtable_params[expr.base.name], {})
+                    if expr.field in vmap:
+                        tgt = vmap[expr.field]
+                        return (f"{self.L.fn_tags[tgt]}u32", "u32") if tgt is not None else ("0u32", "u32")
                 bf = self._member_bitfield_info(expr)
                 if bf is not None:
                     return self._emit_bitfield_load(bf[0], bf[1], bf[2], bf[3])
@@ -2681,6 +3731,23 @@ class _FlatFnEmitter:
             return self._emit_load_scalar(addr, fty)
         if isinstance(expr, CAssign):
             rhs, rt = self._emit_expr(expr.value)
+            if (
+                isinstance(expr.target, CUnaryOp)
+                and expr.target.op == "*"
+                and isinstance(expr.target.operand, CIdent)
+                and expr.target.operand.name in self.vars
+                and self.vars[expr.target.operand.name].is_ref_scalar
+            ):
+                v = self.vars[expr.target.operand.name]
+                val = self._coerce(rhs, rt, v.zc_type)
+                if expr.op == "=":
+                    self.pre.append(f"{v.zc_name} = {val}")
+                else:
+                    bop = expr.op[:-1]
+                    if v.zc_type.startswith("u") and bop in ("+", "-", "*"):
+                        bop = bop + "%"
+                    self.pre.append(f"{v.zc_name} = {v.zc_name} {bop} {val}")
+                return v.zc_name, v.zc_type
             if isinstance(expr.target, CMember):
                 bf = self._member_bitfield_info(expr.target)
                 if bf is not None:
@@ -2817,7 +3884,7 @@ class _FlatFnEmitter:
                 al = max(1, self.L.layout.align_of(expr.target_type))
                 slot = self.L.fresh("_clit")
                 self.pre.append(f"{slot}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
-                self.pre.append(f"_ := _zc_flat_memset({self.m_arg}, {slot}, 0u8, {sz}u64)")
+                self.pre.append(f"mmu_memset({slot}, 0u8, {sz}u64)")
                 init_lines: List[str] = []
                 self._emit_dyn_init(slot, expr.target_type, expr, init_lines)
                 self.pre.extend(init_lines)
@@ -2914,7 +3981,7 @@ class _FlatFnEmitter:
                 return "0i32", "i32"
             if cname == "assert" and len(expr.args) == 1:
                 av, at = self._emit_expr(expr.args[0])
-                self.pre.append(f"if !({self._coerce(av, at, 'bool')}) {{ _zc_flat_trap() }}")
+                self.pre.append(f"if !({self._coerce(av, at, 'bool')}) {{ mmu_trap() }}")
                 return "0i32", "i32"
             if cname == "__builtin_bswap16" and len(expr.args) == 1:
                 av, at = self._emit_expr(expr.args[0])
@@ -2965,8 +4032,8 @@ class _FlatFnEmitter:
                 self.pre.append(f"{c}: i32 := 0i32")
                 self.pre.append(f"for {i} in 0..{bits} {{ if (({t} >> {uty}({i})) & 1{uty}) != 0{uty} {{ {c} = {c} + 1i32 }} }}")
                 return c, "i32"
-            if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert"):
-                self.pre.append("_zc_flat_trap()")
+            if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert", "__builtin_trap"):
+                self.pre.append("mmu_trap()")
                 return "0i32", "i32"
             if cname in ("abs", "__builtin_abs", "labs", "llabs") and len(expr.args) == 1:
                 ity = "i32" if cname in ("abs", "__builtin_abs") else "i64"
@@ -2981,7 +4048,7 @@ class _FlatFnEmitter:
                 self.pre.append(f"{t}: {fty} := {self._coerce(av, at, fty)}")
                 z = "0.0f32" if fty == "f32" else "0.0"
                 return f"(if {t} < {z} {{ -{t} }} else {{ {t} }})", fty
-            if cname in ("tolower", "toupper") and len(expr.args) == 1:
+            if cname in ("tolower", "toupper") and cname not in self.L.funcs and len(expr.args) == 1:
                 av, at = self._emit_expr(expr.args[0])
                 t = self.L.fresh("_ch")
                 self.pre.append(f"{t}: i32 := {self._coerce(av, at, 'i32')}")
@@ -3003,48 +4070,48 @@ class _FlatFnEmitter:
                 pv, pt = self._emit_expr(expr.args[0])
                 self.pre.append(f"_zc_flat_free({self.m_arg}, {self._coerce(pv, pt, 'u32')})")
                 return "0i32", "i32"
-            if cname in ("memcpy", "__builtin_memcpy") and len(expr.args) == 3:
+            if (cname == "__builtin_memcpy" or (cname == "memcpy" and cname not in self.L.funcs)) and len(expr.args) == 3:
                 d, dt = self._emit_expr(expr.args[0])
                 s, st = self._emit_expr(expr.args[1])
                 n, nt = self._emit_expr(expr.args[2])
                 return f"_zc_flat_memcpy({self.m_arg}, {self._coerce(d, dt, 'u32')}, {self._coerce(s, st, 'u32')}, {self._coerce(n, nt, 'u64')})", "u32"
-            if cname in ("memmove", "__builtin_memmove") and len(expr.args) == 3:
+            if (cname == "__builtin_memmove" or (cname == "memmove" and cname not in self.L.funcs)) and len(expr.args) == 3:
                 d, dt = self._emit_expr(expr.args[0])
                 s, st = self._emit_expr(expr.args[1])
                 n, nt = self._emit_expr(expr.args[2])
                 return f"_zc_flat_memmove({self.m_arg}, {self._coerce(d, dt, 'u32')}, {self._coerce(s, st, 'u32')}, {self._coerce(n, nt, 'u64')})", "u32"
-            if cname in ("memset", "__builtin_memset") and len(expr.args) == 3:
+            if (cname == "__builtin_memset" or (cname == "memset" and cname not in self.L.funcs)) and len(expr.args) == 3:
                 d, dt = self._emit_expr(expr.args[0])
                 v, vt = self._emit_expr(expr.args[1])
                 n, nt = self._emit_expr(expr.args[2])
                 return f"_zc_flat_memset({self.m_arg}, {self._coerce(d, dt, 'u32')}, {self._coerce(v, vt, 'u8')}, {self._coerce(n, nt, 'u64')})", "u32"
-            if cname in ("memcmp", "__builtin_memcmp") and len(expr.args) == 3:
+            if (cname == "__builtin_memcmp" or (cname == "memcmp" and cname not in self.L.funcs)) and len(expr.args) == 3:
                 a, at = self._emit_expr(expr.args[0])
                 b, bt = self._emit_expr(expr.args[1])
                 n, nt = self._emit_expr(expr.args[2])
                 return f"_zc_flat_memcmp({self.m_arg}, {self._coerce(a, at, 'u32')}, {self._coerce(b, bt, 'u32')}, {self._coerce(n, nt, 'u64')})", "i32"
-            if cname == "strlen" and len(expr.args) == 1:
+            if cname == "strlen" and cname not in self.L.funcs and len(expr.args) == 1:
                 s, st = self._emit_expr(expr.args[0])
                 return f"_zc_flat_strlen({self.m_arg}, {self._coerce(s, st, 'u32')})", "u64"
-            if cname == "strcmp" and len(expr.args) == 2:
+            if cname == "strcmp" and cname not in self.L.funcs and len(expr.args) == 2:
                 a, at = self._emit_expr(expr.args[0])
                 b, bt = self._emit_expr(expr.args[1])
                 return f"_zc_flat_strcmp({self.m_arg}, {self._coerce(a, at, 'u32')}, {self._coerce(b, bt, 'u32')})", "i32"
-            if cname == "strncmp" and len(expr.args) == 3:
+            if cname == "strncmp" and cname not in self.L.funcs and len(expr.args) == 3:
                 a, at = self._emit_expr(expr.args[0])
                 b, bt = self._emit_expr(expr.args[1])
                 n, nt = self._emit_expr(expr.args[2])
                 return f"_zc_flat_strncmp({self.m_arg}, {self._coerce(a, at, 'u32')}, {self._coerce(b, bt, 'u32')}, {self._coerce(n, nt, 'u64')})", "i32"
-            if cname == "strcpy" and len(expr.args) == 2:
+            if cname == "strcpy" and cname not in self.L.funcs and len(expr.args) == 2:
                 d, dt = self._emit_expr(expr.args[0])
                 s, st = self._emit_expr(expr.args[1])
                 return f"_zc_flat_strcpy({self.m_arg}, {self._coerce(d, dt, 'u32')}, {self._coerce(s, st, 'u32')})", "u32"
-            if cname == "strncpy" and len(expr.args) == 3:
+            if cname == "strncpy" and cname not in self.L.funcs and len(expr.args) == 3:
                 d, dt = self._emit_expr(expr.args[0])
                 s, st = self._emit_expr(expr.args[1])
                 n, nt = self._emit_expr(expr.args[2])
                 return f"_zc_flat_strncpy({self.m_arg}, {self._coerce(d, dt, 'u32')}, {self._coerce(s, st, 'u32')}, {self._coerce(n, nt, 'u64')})", "u32"
-            if cname == "strchr" and len(expr.args) == 2:
+            if cname == "strchr" and cname not in self.L.funcs and len(expr.args) == 2:
                 s, st = self._emit_expr(expr.args[0])
                 c, ct = self._emit_expr(expr.args[1])
                 return f"_zc_flat_strchr({self.m_arg}, {self._coerce(s, st, 'u32')}, {self._coerce(c, ct, 'i32')})", "u32"
@@ -3073,12 +4140,13 @@ class _FlatFnEmitter:
                         self.pre.append(call_s)
                         return "0i32", "i32"
                     return self._coerce(call_s, scc_ret, orig_rt), orig_rt
-                # Request closed-world specialization when passing constant function(s) to fn-ptr params
+                # Request closed-world specialization for constant fn-ptr and immutable struct vtable params
                 call_zc_name = _safe_id(cname)
                 if cname != "main" and cname not in self.L.fn_to_scc and cname not in self.L.self_rec_funcs:
                     fp_idxs = self.L.fnptr_param_indices(cname)
-                    if fp_idxs:
-                        spec_pairs: List[Tuple[int, str]] = []
+                    vt_idxs = self.L.vtable_param_indices(cname)
+                    if fp_idxs or vt_idxs:
+                        spec_map: Dict[int, str] = {}
                         for k in sorted(fp_idxs):
                             if k < len(expr.args):
                                 a_k = expr.args[k]
@@ -3089,9 +4157,20 @@ class _FlatFnEmitter:
                                 if isinstance(a_k, CIdent):
                                     tgt = self.const_fn_params.get(a_k.name, a_k.name)
                                     if tgt in self.L.funcs and tgt != "main":
-                                        spec_pairs.append((k, tgt))
-                        if spec_pairs:
-                            call_zc_name = self.L.request_fnptr_spec(cname, tuple(spec_pairs))
+                                        spec_map[k] = f"fn:{tgt}"
+                        for k in sorted(vt_idxs):
+                            if k < len(expr.args) and k not in spec_map:
+                                a_k = expr.args[k]
+                                while isinstance(a_k, CCast):
+                                    a_k = a_k.expr
+                                if isinstance(a_k, CUnaryOp) and a_k.op == "&" and isinstance(a_k.operand, CIdent):
+                                    gnm = a_k.operand.name
+                                    if gnm in self.L.const_vtable_globals:
+                                        spec_map[k] = f"vt:{gnm}"
+                                elif isinstance(a_k, CIdent) and a_k.name in self.const_vtable_params:
+                                    spec_map[k] = f"vt:{self.const_vtable_params[a_k.name]}"
+                        if spec_map:
+                            call_zc_name = self.L.request_fnptr_spec(cname, tuple(sorted(spec_map.items())))
                 args_out = [self.m_arg]
                 if callee.ret_type.kind in ("struct", "union") and callee.ret_type.ptr_depth == 0 and not callee.ret_type.array_dims and cname not in self.L.fn_to_scc:
                     sr_sz = max(1, self.L.layout.sizeof_type(callee.ret_type))
@@ -3102,6 +4181,22 @@ class _FlatFnEmitter:
                 if cname in self.L.self_rec_funcs:
                     args_out.append("(_zc_fuel - 1u64)" if cname == self.fn.name else "4096u64")
                 for ai, a in enumerate(expr.args):
+                    if (cname, ai) in self.L.ref_scalar_params:
+                        if (
+                            isinstance(a, CUnaryOp)
+                            and a.op == "&"
+                            and isinstance(a.operand, CIdent)
+                            and a.operand.name in self.vars
+                        ):
+                            args_out.append(f"&{self.vars[a.operand.name].zc_name}")
+                            continue
+                        if (
+                            isinstance(a, CIdent)
+                            and a.name in self.vars
+                            and self.vars[a.name].is_ref_scalar
+                        ):
+                            args_out.append(f"&{self.vars[a.name].zc_name}")
+                            continue
                     av, at = self._emit_expr(a)
                     pt = self.L.layout.scalar_zc_type(callee.params[ai].type) if ai < len(callee.params) else at
                     args_out.append(self._coerce(av, at, pt))
@@ -3111,6 +4206,23 @@ class _FlatFnEmitter:
                     self.pre.append(call_s)
                     return "0i32", "i32"
                 return call_s, rt
+        # Devirtualize `cb->fld(...)` when `cb` is a specialized immutable const vtable param
+        if (
+            isinstance(expr.callee, CMember)
+            and expr.callee.is_arrow
+            and isinstance(expr.callee.base, CIdent)
+            and expr.callee.base.name in self.const_vtable_params
+        ):
+            vmap = self.L.const_vtable_globals.get(self.const_vtable_params[expr.callee.base.name], {})
+            if expr.callee.field in vmap:
+                tgt = vmap[expr.callee.field]
+                if tgt is not None and tgt in self.L.funcs:
+                    return self._emit_call(CCall(callee=CIdent(tgt), args=expr.args))
+                if tgt is None:
+                    self.pre.append("mmu_trap()")
+                    callee_ct = self._infer_ctype(expr.callee)
+                    ret_zc = self.L.layout.scalar_zc_type(callee_ct.ret) if (callee_ct is not None and callee_ct.ret is not None) else "i32"
+                    return (self._zero_val(ret_zc), ret_zc) if ret_zc != "void" else ("0i32", "i32")
         # Also devirtualize `(*fp)(...)` when `fp` is a specialized const_fn_param
         if isinstance(expr.callee, CUnaryOp) and expr.callee.op == "*" and isinstance(expr.callee.operand, CIdent):
             pn = expr.callee.operand.name
@@ -3200,7 +4312,8 @@ class _FlatFnEmitter:
 
     def _emit_printf(self, fmt: str, args: Sequence[CExpr]) -> Tuple[str, str]:
         fb = self.L.fresh("_fb")
-        self.pre.append(f"{fb} := fmt_new()")
+        self.pre.append(f"{fb}: FmtBuf := uninit")
+        self.pre.append(f"fmt_reset(&{fb})")
         i = 0
         arg_idx = 0
         lit_buf: List[str] = []
@@ -3262,7 +4375,8 @@ class _FlatFnEmitter:
         dv, dt = self._emit_expr(dst_expr)
         daddr = self._coerce(dv, dt, "u32")
         fb = self.L.fresh("_sfb")
-        self.pre.append(f"{fb} := fmt_new()")
+        self.pre.append(f"{fb}: FmtBuf := uninit")
+        self.pre.append(f"fmt_reset(&{fb})")
         i = 0
         arg_idx = 0
         lit_buf: List[str] = []

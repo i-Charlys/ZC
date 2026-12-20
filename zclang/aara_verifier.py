@@ -3302,8 +3302,8 @@ class _FnBodyWalker:
             if else_e is not None:
                 rt = self._eval_int_rel(expr.then_block.tail_expr)
                 re = self._eval_int_rel(else_e)
-                pt = self._rel_to_nonneg_sympoly(rt, expr.then_block.tail_expr.span)
-                pe = self._rel_to_nonneg_sympoly(re, else_e.span)
+                pt = self._rel_to_nonneg_sympoly(rt, expr.then_block.tail_expr.span, record_neg_cap=False)
+                pe = self._rel_to_nonneg_sympoly(re, else_e.span, record_neg_cap=False)
                 if pt is not None and pe is not None:
                     return _IntRelation("poly", poly=pt.upper_bound(pe))
                 # Sound `min(L, R)` bound: `if L < R { L } else { R }` <= L and <= R
@@ -3781,10 +3781,12 @@ class _FnBodyWalker:
             self.nonneg_vars.add(vname)
         self.rel_guards |= self._extract_rel_guards(cond, negate=negate)
 
-    def _rel_to_nonneg_sympoly(self, rel: _IntRelation, span: SourceSpan) -> Optional[_SymPoly]:
+    def _rel_to_nonneg_sympoly(
+        self, rel: _IntRelation, span: SourceSpan, *, record_neg_cap: bool = True
+    ) -> Optional[_SymPoly]:
         if rel.kind == "const":
             if rel.val < 0:
-                if self.negative_vararray_cap_span is None:
+                if record_neg_cap and self.negative_vararray_cap_span is None:
                     self.negative_vararray_cap_span = span
                 return None
             return _SymPoly.const(rel.val)
@@ -4290,7 +4292,7 @@ class _FnBodyWalker:
             cnt = max(0, r_end.val - r_start.val + inc_extra)
             iters = _SymPoly.const(cnt)
         elif r_start.kind == "const":
-            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
+            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span, record_neg_cap=False)
             if sp_end is not None:
                 if r_start.val >= 0:
                     c_end = sp_end.const_val()
@@ -4301,7 +4303,7 @@ class _FnBodyWalker:
                 else:
                     iters = sp_end + _SymPoly.const(-r_start.val + inc_extra)
         elif start_is_nonneg:
-            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
+            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span, record_neg_cap=False)
             if sp_end is not None:
                 iters = sp_end
         else:
@@ -4619,7 +4621,7 @@ class _FnBodyWalker:
                         candidates.append((vname, "down", bpoly))
                 elif op in ("<", "<="):
                     r = self._eval_int_rel(rhs)
-                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span, record_neg_cap=False)
                     if bpoly is not None:
                         candidates.append((vname, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
@@ -4644,7 +4646,7 @@ class _FnBodyWalker:
                         lhs_k = rk.val
                 if lhs_v is not None and lhs_k is not None:
                     r = self._eval_int_rel(rhs)
-                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span, record_neg_cap=False)
                     if bpoly is not None:
                         candidates.append((lhs_v, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
@@ -4678,7 +4680,7 @@ class _FnBodyWalker:
                         lhs_v2 = lhs.right.name
                 if lhs_v2 is not None:
                     r = self._eval_int_rel(rhs)
-                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span, record_neg_cap=False)
                     if bpoly is not None:
                         candidates.append((lhs_v2, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
@@ -5415,7 +5417,7 @@ class _FnBodyWalker:
             rel = self.int_rels.get(v)
             if w_i > 0:
                 sp = (
-                    self._rel_to_nonneg_sympoly(rel, cond.span)
+                    self._rel_to_nonneg_sympoly(rel, cond.span, record_neg_cap=False)
                     if rel is not None
                     else None
                 )
@@ -6415,7 +6417,7 @@ class _FnBodyWalker:
             if isinstance(ty, ChanTy):
                 elem_sz = max(8, c_size_estimate(ty.elem, self.tc.enums, self.tc.structs))
             rel = self._eval_int_rel(expr.cap)
-            sp = self._rel_to_nonneg_sympoly(rel, expr.span)
+            sp = self._rel_to_nonneg_sympoly(rel, expr.span, record_neg_cap=False)
             if sp is None:
                 if self.invalid_poly_span is None:
                     self.invalid_poly_span = expr.span

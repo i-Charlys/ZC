@@ -462,7 +462,14 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "magic_div_u32_buf",
         "magic_mod_u32_buf",
         "mmu_arena_init",
+        "mmu_arena_init_sized",
         "mmu_arena_close",
+        "mmu_arena_grow_heap",
+        "mmu_trap",
+        "mmu_memcpy",
+        "mmu_memmove",
+        "mmu_memset",
+        "mmu_memcmp",
     }
     | set(_SIMD_LOAD_BUILTINS.keys())
     | set(_SIMD_STORE_BUILTINS.keys())
@@ -6907,7 +6914,7 @@ class TypeChecker:
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, UNIT_TY)
 
-            if name in ("mmu_arena_init", "mmu_arena_close"):
+            if name in ("mmu_arena_init", "mmu_arena_close", "mmu_trap"):
                 if len(expr.args) != 0:
                     raise ZcError.single(
                         code="E2001",
@@ -6916,6 +6923,58 @@ class TypeChecker:
                     )
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, UNIT_TY)
+
+            if name in ("mmu_arena_init_sized", "mmu_arena_grow_heap"):
+                if len(expr.args) != 2:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 2 arguments (u32, u32), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U32_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                ret_ty = UNIT_TY if name == "mmu_arena_init_sized" else U32_TY
+                return self._record_expr(expr, ret_ty)
+
+            if name in ("mmu_memcpy", "mmu_memmove"):
+                if len(expr.args) != 3:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 3 arguments (dst: u32, src: u32, n: u64), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, UNIT_TY)
+
+            if name == "mmu_memset":
+                if len(expr.args) != 3:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 3 arguments (dst: u32, val: u8, n: u64), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U8_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, UNIT_TY)
+
+            if name == "mmu_memcmp":
+                if len(expr.args) != 3:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 3 arguments (a: u32, b: u32, n: u64), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, I32_TY)
 
             if name in _MMU_LD_BUILTINS:
                 r_ty = _MMU_LD_BUILTINS[name]
