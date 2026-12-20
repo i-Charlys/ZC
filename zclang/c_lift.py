@@ -8851,7 +8851,8 @@ class _FnEmitter:
             base_st = self._infer_expr_c_struct_name(u.base)
             if base_st is not None and base_st in self.L.structs_by_name:
                 for field in self.L.structs_by_name[base_st].fields:
-                    if field.name == u.field and field.type.kind == "struct" and field.type.name in self.L.array_pools:
+                    if (field.name == u.field and field.type.kind == "struct"
+                            and field.type.ptr_depth >= 1 and field.type.name in self.L.array_pools):
                         return field.type.name
         if isinstance(u, CCall) and isinstance(u.callee, CIdent) and u.callee.name in self.L.funcs_by_name:
             rt = self.L.funcs_by_name[u.callee.name].ret_type
@@ -8870,14 +8871,20 @@ class _FnEmitter:
             global_var = self.L.globals_by_name.get(expr.name)
             if global_var is not None and global_var.type.kind == "struct" and global_var.type.name:
                 return global_var.type.name
-        if isinstance(expr, CIndex) and isinstance(expr.base, CIdent):
-            if expr.base.name in self.vars:
-                ct = self.vars[expr.base.name].c_type
-                if ct.kind == "struct" and ct.name:
-                    return ct.name
-            global_var = self.L.globals_by_name.get(expr.base.name)
-            if global_var is not None and global_var.type.kind == "struct" and global_var.type.name:
-                return global_var.type.name
+        if isinstance(expr, CIndex):
+            # Pool-handle subscript (`c->pvertices[i]`, `handle[i]`): the element type is the
+            # region pool's struct, so field lookups on `handle[i].field` resolve exactly.
+            pool_st = self._infer_expr_array_pool_struct(expr.base)
+            if pool_st is not None:
+                return pool_st
+            if isinstance(expr.base, CIdent):
+                if expr.base.name in self.vars:
+                    ct = self.vars[expr.base.name].c_type
+                    if ct.kind == "struct" and ct.name:
+                        return ct.name
+                global_var = self.L.globals_by_name.get(expr.base.name)
+                if global_var is not None and global_var.type.kind == "struct" and global_var.type.name:
+                    return global_var.type.name
         if isinstance(expr, CMember):
             base_name = self._infer_expr_c_struct_name(expr.base)
             base_st = self.L.structs_by_name.get(base_name) if base_name is not None else None
