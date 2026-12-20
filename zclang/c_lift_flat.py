@@ -425,11 +425,11 @@ fn _zc_flat_alloca(m: &_ZcFlatMem, size: u64, align: u64) -> u64 {
         rem: u64 := m.sp % a
         aligned = (rem == 0u64) ? m.sp : (m.sp +% (a -% rem))
     }
-    next_sp: u64 := aligned +% ((size > 0u64) ? size : 1u64)
-    if aligned < m.sp || next_sp > 196608u64 || next_sp < aligned {
+    sz: u64 := (size > 0u64) ? size : 1u64
+    if aligned < m.sp || sz > 196608u64 || aligned > (196608u64 -% sz) {
         _zc_flat_trap()
     }
-    m.sp = next_sp
+    m.sp = aligned +% sz
     return aligned
 }
 
@@ -2011,7 +2011,26 @@ class _FlatFnEmitter:
             if ty.array_dims:
                 elem_ty = replace(ty, array_dims=())
                 esz = self.L.layout.sizeof_type(elem_ty)
+                if esz == 1 and elem_ty.ptr_depth == 0 and elem_ty.kind not in ("struct", "union", "bool"):
+                    vals: List[Optional[int]] = [self.L.layout.eval_const(it) for it in init.items]
+                    if vals and all(v is not None for v in vals):
+                        raw = bytes((int(v) & 0xFF) for v in vals if v is not None)
+                        off = 0
+                        n_raw = len(raw)
+                        while off + 8 <= n_raw:
+                            w = int.from_bytes(raw[off:off + 8], "little")
+                            if w != 0:
+                                out.append(f"{indent}_zc_st_u64({self.m_arg}, {base_addr + off}u64, {w}u64)")
+                            off += 8
+                        while off < n_raw:
+                            b = raw[off]
+                            if b != 0:
+                                out.append(f"{indent}_zc_st_u8({self.m_arg}, {base_addr + off}u64, {b}u8)")
+                            off += 1
+                        return
                 for idx, item in enumerate(init.items):
+                    if isinstance(item, CIntLit) and item.value == 0:
+                        continue
                     self._emit_init_into_mem(base_addr + idx * esz, elem_ty, item, out, indent)
                 return
             if ty.kind in ("struct", "union"):
