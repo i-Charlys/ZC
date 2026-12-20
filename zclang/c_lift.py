@@ -552,6 +552,22 @@ class LocalVarInfo:
     is_alias_of: Optional[str] = None  # e.g. `const RangeCtx *r = (const RangeCtx *)ctx;`
     is_const_elem_alias: Optional[Tuple[str, str]] = None  # (slice_expr, idx_expr) for `const Expr *e = &nodes[idx]`
     is_stack_malloc_buf: bool = False
+    is_span: bool = False  # True for an arena-backed `_ZcSpan { off, len }`
+    span_elem_zc_type: str = "u8"
+
+
+def _is_byte_pointer_type(ty: CType) -> bool:
+    """Whether `ty` is a single pointer to C `char`/`unsigned char` (not an array)."""
+    return (
+        ty.is_pointer
+        and ty.ptr_depth == 1
+        and not ty.array_dims
+        and ty.kind in ("i8", "u8")
+    )
+
+
+def _byte_pointer_elem_zc(ty: CType) -> str:
+    return "i8" if ty.kind == "i8" else "u8"
 
 
 # ---------------------------------------------------------------------------
@@ -675,11 +691,22 @@ class CLifter:
         self.pools: Dict[str, PoolInfo] = {}
         self.cyclic_ptr_fields: Dict[str, Set[str]] = {}
         self.fn_needs_arena: Set[str] = set()
+        # Arena-backed byte regions.  These sets are deliberately separate from
+        # `fn_param_roles`: ordinary byte-pointer parameters remain slices, while
+        # allocation results, span fields and their dataflow use `_ZcSpan`.
+        self.span_fields: Set[Tuple[str, str]] = set()  # (struct name, field name)
+        self.span_locals: Set[Tuple[str, str]] = set()  # (function name, local name)
+        self.span_params: Set[Tuple[str, str]] = set()  # (function name, parameter name)
+        self.span_returns: Set[str] = set()
+        self.span_enabled: bool = False
         self.fn_pools: Dict[str, List[str]] = {}  # fn_name -> ordered list of pool struct names needed
 
         # Pass 4: Tagged unions & void* callback defunctionalization
         self.tagged_unions: Dict[str, TaggedUnionInfo] = {}
         self.callbacks: Dict[str, CallbackFnInfo] = {}
+        # Closed-world function-pointer fields: (struct, field) -> {concrete fn: tag}.
+        # Tag zero is NULL; concrete targets are sorted for deterministic output.
+        self.fn_ptr_field_tags: Dict[Tuple[str, str], Dict[str, int]] = {}
         self.ho_funcs: Set[str] = set()
         self.ho_specs: Dict[str, List[HigherOrderSpec]] = {}  # orig_fn -> specs
         self.ho_spec_lookup: Dict[Tuple[str, str], HigherOrderSpec] = {}  # (orig_fn, callee_name) -> spec
@@ -748,6 +775,7 @@ class CLifter:
         self._analyze_arena_users()
         self._analyze_pass4_tagged_unions()
         self._analyze_pass4_callbacks()
+        self._analyze_fn_ptr_fields()
         self._analyze_globals()
         self._analyze_pass1_params()
         self._analyze_pass5_recursion_and_io()
@@ -1066,13 +1094,15 @@ class CLifter:
     # ------------------------------------------------------------------
 
     def _analyze_arena_users(self) -> None:
-        """Fixpoint `fn_needs_arena`: functions that allocate in `_ZcArena` or use `_ZcSpan`.
+        """Fixpoint arena and `_ZcSpan` dataflow over the whole translation unit.
 
-        Mirrors `fn_pools`/`fn_mut_globals`: the arena is a mutable local owned by `main` (ZC has
-        no module-level mutable globals), so every function that touches it must receive
-        `_zc_arena: &_ZcArena` and every call site must thread it.
+        The arena is owned by `main` because ZC has no mutable module globals.  Allocation
+        functions need it directly; functions reading/writing a span field or a span local need
+        it too, and the requirement propagates to callers.  Ordinary byte-pointer parameters are
+        intentionally not span params: they remain slices and are materialized at call sites.
         """
         direct: Set[str] = set()
+        call_edges: Dict[str, Set[str]] = {n: set() for n in self.funcs_by_name}
         for fn_name, fn in self.funcs_by_name.items():
             for e in _walk_exprs_in_stmt(fn.body):
                 if not isinstance(e, CCall):
@@ -1081,32 +1111,152 @@ class CLifter:
                 if isinstance(callee, CIdent):
                     if callee.name in ("malloc", "calloc", "realloc", "free"):
                         direct.add(fn_name)
-                        break
-                elif isinstance(callee, CMember):
-                    if classify_allocator_field(callee.field) is not None:
-                        direct.add(fn_name)
-                        break
+                    if callee.name in self.funcs_by_name:
+                        call_edges[fn_name].add(callee.name)
+                elif isinstance(callee, CMember) and classify_allocator_field(callee.field) is not None:
+                    direct.add(fn_name)
 
-        call_edges: Dict[str, Set[str]] = {n: set() for n in self.funcs_by_name}
-        for fn_name, fn in self.funcs_by_name.items():
+        # Once a TU has arena allocation, byte-pointer fields have one canonical representation.
+        # This is what lets a span stored in `printbuffer`/`stbtt__buf` outlive a single expression
+        # without putting a borrowed ZC slice inside a struct (which ZC correctly rejects).
+        for st_name, st in self.structs_by_name.items():
+            for f in st.fields:
+                if direct and _is_byte_pointer_type(f.type):
+                    self.span_fields.add((st_name, f.name))
+        span_field_names = {field for _, field in self.span_fields}
+
+        def _alloc_call(e: Optional[CExpr]) -> bool:
+            if e is None:
+                return False
+            u = _unwrap_cast(e)
+            if isinstance(u, CComma) and u.exprs:
+                u = _unwrap_cast(u.exprs[-1])
+            if not isinstance(u, CCall):
+                return False
+            if isinstance(u.callee, CIdent):
+                return u.callee.name in ("malloc", "calloc", "realloc") or u.callee.name in self.span_returns
+            if isinstance(u.callee, CMember):
+                return classify_allocator_field(u.callee.field) is not None
+            return False
+
+        def _mentions_span(e: Optional[CExpr], fn_name: str) -> bool:
+            for sub in _walk_exprs_in_expr(e):
+                if isinstance(sub, CCall) and _alloc_call(sub):
+                    return True
+                if isinstance(sub, CMember) and sub.field in span_field_names:
+                    return True
+                if isinstance(sub, CIdent) and (fn_name, sub.name) in self.span_locals | self.span_params:
+                    return True
+            return False
+
+        def _root_name(e: Optional[CExpr]) -> Optional[str]:
+            if e is None:
+                return None
+            u = _unwrap_cast(e)
+            if isinstance(u, CIdent):
+                return u.name
+            if isinstance(u, CUnaryOp) and u.op in ("&", "*"):
+                return _root_name(u.operand)
+            if isinstance(u, (CMember, CIndex)):
+                return _root_name(u.base)
+            if isinstance(u, CBinOp) and u.op in ("+", "-"):
+                return _root_name(u.left)
+            return None
+
+        def _stack_confined(fn: CFuncDecl, decl: CVarDecl) -> bool:
+            """Keep the old stack promotion only for a genuinely confined constant allocation."""
+            if not _is_byte_pointer_type(decl.type) or decl.init is None:
+                return False
+            u = _unwrap_cast(decl.init)
+            if isinstance(u, CComma) and u.exprs:
+                u = _unwrap_cast(u.exprs[-1])
+            if not isinstance(u, CCall) or not isinstance(u.callee, CIdent):
+                return False
+            if u.callee.name not in ("malloc", "calloc"):
+                return False
+            # The emitter performs the exact size/count check; here only reject escaping uses.
             for e in _walk_exprs_in_stmt(fn.body):
-                if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in self.funcs_by_name:
-                    call_edges[fn_name].add(e.callee.name)
+                if isinstance(e, CAssign):
+                    if isinstance(e.target, CIdent) and e.target.name == decl.name:
+                        return False
+                    if _root_name(e.value) == decl.name and not isinstance(e.target, CIdent):
+                        return False
+                if isinstance(e, CReturn) and _root_name(e.value) == decl.name:
+                    return False
+                if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name == "realloc":
+                    if any(_root_name(a) == decl.name for a in e.args):
+                        return False
+            return True
+
+        def _param_needs_span(fn: CFuncDecl, p: CParam) -> bool:
+            if not (_is_byte_pointer_type(p.type) or p.type.is_void_ptr):
+                return False
+            if fn.name not in direct and fn.name not in needs:
+                return False
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in ("realloc", "free"):
+                    if any(_root_name(a) == p.name for a in e.args):
+                        return True
+                if isinstance(e, CReturn) and _root_name(e.value) == p.name:
+                    return True
+                if isinstance(e, CAssign) and _root_name(e.value) == p.name:
+                    if isinstance(e.target, CMember) and e.target.field in span_field_names:
+                        return True
+                    if isinstance(e.target, CIdent) and (fn.name, e.target.name) in self.span_locals:
+                        return True
+            return False
 
         needs = set(direct)
-        changed = True
-        while changed:
+        # The sets grow monotonically.  The bound is only a defensive guard against a malformed
+        # AST causing an accidental non-terminating analysis; normal TUs converge much sooner.
+        for _ in range(max(4, len(self.funcs_by_name) * 3 + 4)):
             changed = False
-            for fn_name, callees in call_edges.items():
-                if fn_name in needs:
-                    continue
-                if callees & needs:
-                    needs.add(fn_name)
+
+            def _add(set_obj: Set, value) -> None:
+                nonlocal changed
+                if value not in set_obj:
+                    set_obj.add(value)
                     changed = True
-        # Pool free functions are rewritten to an O(1) pool reset (fixed 2-parameter signature),
-        # so they never take the borrowed arena even though their C body calls `free`.
+
+            for fn_name, fn in self.funcs_by_name.items():
+                if fn_name in needs and _is_byte_pointer_type(fn.ret_type):
+                    _add(self.span_returns, fn_name)
+                for s in _walk_stmts(fn.body):
+                    if isinstance(s, CReturn) and _mentions_span(s.value, fn_name):
+                        if _is_byte_pointer_type(fn.ret_type) or fn.ret_type.is_void_ptr:
+                            _add(self.span_returns, fn_name)
+                    if not isinstance(s, CVarDecl) or not s.type.is_pointer:
+                        continue
+                    key = (fn_name, s.name)
+                    if key in self.span_locals:
+                        continue
+                    if _is_byte_pointer_type(s.type):
+                        confined_stack = _stack_confined(fn, s)
+                        if not confined_stack and (fn_name in needs or _mentions_span(s.init, fn_name)):
+                            _add(self.span_locals, key)
+                    elif s.type.is_void_ptr and (_alloc_call(s.init) or _mentions_span(s.init, fn_name)):
+                        _add(self.span_locals, key)
+                for p in fn.params:
+                    if _param_needs_span(fn, p):
+                        _add(self.span_params, (fn_name, p.name))
+                for e in _walk_exprs_in_stmt(fn.body):
+                    if isinstance(e, CMember) and e.field in span_field_names:
+                        _add(needs, fn_name)
+                if fn_name in self.span_returns or any(f == fn_name for f, _ in self.span_locals | self.span_params):
+                    _add(needs, fn_name)
+
+            for fn_name, callees in call_edges.items():
+                if fn_name not in needs and callees & needs:
+                    _add(needs, fn_name)
+            if not changed:
+                break
+
+        self.span_enabled = bool(self.span_fields or self.span_locals or self.span_params or self.span_returns)
+        # Pool free functions are rewritten to an O(1) pool reset (fixed 2-parameter signature).
+        # Do not subtract a function that actually owns span state, however.
+        span_fn_names = set(self.span_returns) | {f for f, _ in self.span_locals | self.span_params}
         for pool in self.pools.values():
-            needs -= pool.free_fn_names
+            needs -= pool.free_fn_names - span_fn_names
         self.fn_needs_arena = needs
 
     def _analyze_struct_ptr_cycles(self) -> None:
@@ -1634,6 +1784,21 @@ class CLifter:
     # Global Variable Analysis (`const` vs mutable `static` globals)
     # ------------------------------------------------------------------
 
+    def _analyze_fn_ptr_fields(self) -> None:
+        """Assign deterministic closed-world tags to concretely targeted fn-pointer fields."""
+        for st_name, st in self.structs_by_name.items():
+            for f in st.fields:
+                if not f.type.is_fn_ptr:
+                    continue
+                targets = sorted(
+                    name for name in self.andersen.targets_for_field(f.name)
+                    if name in self.funcs_by_name
+                )
+                if targets:
+                    self.fn_ptr_field_tags[(st_name, f.name)] = {
+                        name: idx + 1 for idx, name in enumerate(targets)
+                    }
+
     def _analyze_globals(self) -> None:
         # Check which globals are mutated anywhere
         written_globals: Set[str] = set()
@@ -1846,6 +2011,9 @@ class CLifter:
         ty = p.type
         if ty.is_fn_ptr:
             return ParamRole(role="FN_PTR", zc_type="fn_ptr")
+        if (fn.name, p.name) in self.span_params:
+            elem = _byte_pointer_elem_zc(ty) if _is_byte_pointer_type(ty) else "u8"
+            return ParamRole(role="SPAN", zc_type="_ZcSpan", elem_zc_type=elem)
         if ty.is_void_ptr:
             is_ro = bool(ty.is_const or getattr(ty, "pointee_const", False))
             return ParamRole(
@@ -2164,6 +2332,13 @@ class CLifter:
         if ty.kind in _PRIM_TO_ZC:
             return _PRIM_TO_ZC[ty.kind]
         return "i64"
+
+    def _struct_field_type_to_zc(self, st_name: str, field: CField) -> str:
+        if (st_name, field.name) in self.fn_ptr_field_tags:
+            return "u32"
+        if (st_name, field.name) in self.span_fields:
+            return "_ZcSpan"
+        return self._ctype_to_zc_value(field.type)
 
     def _zero_value_for_zc_type(self, zc_ty: str) -> str:
         if zc_ty == "bool":
@@ -2988,7 +3163,7 @@ class CLifter:
                         f"`{f.type.name}` has no zero-heap representation (needs a `Pool<{f.type.name}>`)",
                         filename=self.unit.filename,
                     )
-                lines.append(f"    {_safe_ident(f.name)}: {self._ctype_to_zc_value(f.type)}")
+                lines.append(f"    {_safe_ident(f.name)}: {self._struct_field_type_to_zc(st.name, f)}")
         lines.append("}")
         return "\n".join(lines)
 
@@ -3001,7 +3176,7 @@ class CLifter:
             elif f.type.kind == "struct" and f.type.ptr_depth >= 1 and f.type.name in self.pools:
                 lines.append(f"    {_safe_ident(f.name)}: u32")
             else:
-                lines.append(f"    {_safe_ident(f.name)}: {self._ctype_to_zc_value(f.type)}")
+                lines.append(f"    {_safe_ident(f.name)}: {self._struct_field_type_to_zc(st.name, f)}")
         lines.append("}")
         lines.append("")
         lines.append(f"struct {pool.pool_struct_name} {{")
@@ -3446,6 +3621,8 @@ class _FnEmitter:
         rt = self.fn.ret_type
         if rt.is_void:
             return "void"
+        if self.fn.name in self.L.span_returns:
+            return "_ZcSpan"
         if self.fn.name in self.L.fn_returns_slice_elem:
             return "i64"
         if rt.kind == "struct" and rt.ptr_depth == 1 and rt.name in self.L.pools:
@@ -3633,6 +3810,15 @@ class _FnEmitter:
                     flag_name = f"_{zpname}_is_null"
                     params_out.append(f"{flag_name}: bool")
                     self.null_flag_vars[p.name] = flag_name
+            elif pr.role == "SPAN":
+                self.vars[p.name] = LocalVarInfo(
+                    zc_name=zpname,
+                    zc_type="_ZcSpan",
+                    c_type=p.type,
+                    is_span=True,
+                    span_elem_zc_type=pr.elem_zc_type or "u8",
+                    elem_zc_type=pr.elem_zc_type or "u8",
+                )
             elif pr.role == "VOID_CTX":
                 self.vars[p.name] = LocalVarInfo(
                     zc_name=zpname,
@@ -4255,6 +4441,32 @@ class _FnEmitter:
             res = list(self.pre_stmts)
             self.pre_stmts = []
             res.append(self._bind_or_assign(zname, "u32", init_zc))
+            return res
+
+        # 3b. Arena-backed byte region.  This case deliberately precedes stack malloc promotion:
+        # the analysis only marks locals that are reassigned, realloc'd, returned or stored in a
+        # span field, so confined constant allocations keep the old stack representation.
+        if (self.fn.name, name) in L.span_locals:
+            elem_zc = _byte_pointer_elem_zc(ty) if _is_byte_pointer_type(ty) else "u8"
+            self.vars[name] = LocalVarInfo(
+                zc_name=zname,
+                zc_type="_ZcSpan",
+                c_type=ty,
+                elem_zc_type=elem_zc,
+                is_span=True,
+                span_elem_zc_type=elem_zc,
+            )
+            self.pre_stmts = []
+            self.post_stmts = []
+            if decl.init is None or _is_null_expr(decl.init):
+                init_zc = "_ZcSpan{ off: 0i64, len: 0i64 }"
+            else:
+                init_zc, _ = self._emit_expr_coerced(decl.init, "_ZcSpan")
+            res = list(self.pre_stmts)
+            self.pre_stmts = []
+            res.append(self._bind_or_assign(zname, "_ZcSpan", init_zc))
+            res.extend(self.post_stmts)
+            self.post_stmts = []
             return res
 
         # 4. Non-escaping local `malloc(N * sizeof(T))` / `calloc(N, sizeof(T))` -> stack array!
@@ -5237,6 +5449,9 @@ class _FnEmitter:
             self.L.malloc_eliminated += 1
             if expr.args and isinstance(expr.args[0], CIdent) and expr.args[0].name in self.vars:
                 v = self.vars[expr.args[0].name]
+                if v.is_span:
+                    self.L.needs_arena = True
+                    return [f"_zc_span_free({self.arena_ref}, {v.zc_name})"]
                 if v.is_pool_node and v.pool_struct in self.L.pools:
                     pool = self.L.pools[v.pool_struct]
                     return [f"{pool.reset_fn_name}(&{pool.pool_param_name})"]
@@ -5644,6 +5859,27 @@ class _FnEmitter:
     # ------------------------------------------------------------------
 
     def _emit_assign_stmt(self, expr: CAssign) -> List[str]:
+        # Closed-world function-pointer field write: store its deterministic variant tag rather
+        # than emitting a C function name as though it were a ZC integer/value.
+        if expr.op == "=" and isinstance(expr.target, CMember):
+            st_name = self._infer_expr_c_struct_name(expr.target.base)
+            tags = self.L.fn_ptr_field_tags.get((st_name or "", expr.target.field))
+            if tags is not None:
+                lhs_zc, _ = self._emit_lvalue(expr.target)
+                if _is_null_expr(expr.value):
+                    tag = 0
+                else:
+                    rhs = _unwrap_cast(expr.value)
+                    if isinstance(rhs, CUnaryOp) and rhs.op == "&":
+                        rhs = _unwrap_cast(rhs.operand)
+                    if not isinstance(rhs, CIdent) or rhs.name not in tags:
+                        raise CLiftError(
+                            f"function-pointer field `{st_name}.{expr.target.field}` has no closed-world tag for this value",
+                            filename=self.L.unit.filename,
+                        )
+                    tag = tags[rhs.name]
+                return [f"{lhs_zc} = {_zc_int_lit(tag, 'u32')}"]
+
         # Handle cursor pointer assignment: `anchor = ip;`, `ip += 4;`, `cur = cur->left;`, `tok = alloc(...);`
         if isinstance(expr.target, CIdent) and expr.target.name in self.vars:
             vinfo = self.vars[expr.target.name]
@@ -5745,6 +5981,8 @@ class _FnEmitter:
                 v = self.vars[expr.operand.name]
                 if v.is_ref:
                     return v.zc_name, v.zc_type
+                if v.is_span:
+                    return f"_zc_arena.data[usize({v.zc_name}.off)]", v.span_elem_zc_type
                 if v.cursor is not None:
                     return f"{v.cursor.base_expr}[{v.cursor.u64_idx_expr()}]", v.cursor.elem_zc_type
                 if v.is_slice or v.is_fixed_array:
@@ -5758,6 +5996,9 @@ class _FnEmitter:
                 return nd
             if isinstance(expr.base, CIdent) and expr.base.name in self.vars:
                 v = self.vars[expr.base.name]
+                if v.is_span:
+                    idx_zc, _ = self._emit_expr_coerced(expr.index, "i64")
+                    return f"_zc_arena.data[usize(({v.zc_name}).off + {idx_zc})]", v.span_elem_zc_type
                 idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
                 if v.cursor is not None:
                     base_i = v.cursor.u64_idx_expr()
@@ -5777,6 +6018,9 @@ class _FnEmitter:
                     comb = idx_zc
                 return f"{base_zc}[{comb}]", "u8"
             b_zc, b_ty = self._emit_expr(expr.base)
+            if b_ty == "_ZcSpan":
+                idx_zc, _ = self._emit_expr_coerced(expr.index, "i64")
+                return f"_zc_arena.data[usize(({b_zc}).off + {idx_zc})]", "u8"
             idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
             return f"{b_zc}[{idx_zc}]", "u8"
 
@@ -5790,6 +6034,66 @@ class _FnEmitter:
     # Expression Emission (Exact Types, Modular Wraparound, Pool & Cursor Derefs)
     # ------------------------------------------------------------------
 
+    def _span_from_slice_expr(self, slice_zc: str, elem_zc: str, *, nul_term: bool = False) -> str:
+        """Copy an external byte slice into the arena and return its stable region handle."""
+        self.L.needs_arena = True
+        self.L.span_enabled = True
+        fn = "_zc_span_from_i8" if elem_zc == "i8" else "_zc_span_from_bytes"
+        return f"{fn}({self.arena_ref}, {slice_zc}, {'true' if nul_term else 'false'})"
+
+    def _materialize_span_expr(self, span_zc: str, target_ty: str) -> str:
+        """Borrow an arena region only for the duration of the containing call expression.
+
+        ZC rejects returning such a borrow from a helper (`E3006`), so the sub-slice is emitted
+        inline.  NULL and empty spans use the arena's empty prefix; invalid non-empty ranges are
+        left to the fixed-array bounds check rather than being silently clipped.
+        """
+        if "i8" in target_ty:
+            raise CLiftError(
+                "signed-byte span materialization requires a typed byte view; normalize the span call to u8[]",
+                filename=self.L.unit.filename,
+            )
+        self.L.needs_arena = True
+        self.L.span_enabled = True
+        off = f"({span_zc}).off"
+        length = f"({span_zc}).len"
+        empty = "_zc_arena.data[0..0]"
+        region = f"_zc_arena.data[usize({off})..usize({off} + {length})]"
+        return f"((({off} <= 0i64 || {length} <= 0i64) ? {empty} : {region}))"
+
+    def _emit_span_value(self, expr: CExpr) -> str:
+        """Emit an expression in the canonical `_ZcSpan` representation."""
+        if _is_null_expr(expr):
+            return "_ZcSpan{ off: 0i64, len: 0i64 }"
+        u = _unwrap_cast(expr)
+        if u is not expr:
+            return self._emit_span_value(u)
+        if isinstance(u, CStrLit):
+            # C string literals include their terminating NUL in the arena region.
+            return self._span_from_slice_expr(_escape_zc_bytes(u.value), "u8", nul_term=True)
+        if isinstance(u, CIdent) and u.name in self.vars:
+            v = self.vars[u.name]
+            if v.is_span:
+                return v.zc_name
+            if v.cursor is not None or v.is_slice or v.is_fixed_array:
+                slice_zc, _ = self._emit_slice_arg(u, v.elem_zc_type or "u8")
+                return self._span_from_slice_expr(slice_zc, v.elem_zc_type or "u8")
+        if isinstance(u, CIdent) and u.name in self.L.const_globals:
+            gv = self.L.const_globals[u.name]
+            if gv.type.is_array:
+                elem = self.L._ctype_to_zc_value(gv.type.pointee())
+                return self._span_from_slice_expr(f"{_safe_ident(u.name)}[0..{gv.type.array_len}]", elem)
+        value_zc, value_ty = self._emit_expr(u)
+        if value_ty == "_ZcSpan":
+            return value_zc
+        if "[]" in value_ty or re.match(r"\s*(?:const\s+)?[iu]\d+\s*\[", value_ty):
+            elem = "i8" if "i8" in value_ty else "u8"
+            return self._span_from_slice_expr(value_zc, elem)
+        raise CLiftError(
+            f"cannot represent `{type(u).__name__}` as an arena `_ZcSpan` (found ZC type `{value_ty}`)",
+            filename=self.L.unit.filename,
+        )
+
     def _emit_expr_coerced(self, expr: CExpr, target_ty: str) -> Tuple[str, str]:
         # Optimize integer literals directly into target type!
         if isinstance(expr, CIntLit) and target_ty in _ZC_INT_INFO:
@@ -5798,8 +6102,17 @@ class _FnEmitter:
             return _zc_int_lit(expr.value, target_ty), target_ty
         if _is_null_expr(expr) and target_ty == "u32":
             return "0u32", "u32"
+        if target_ty == "_ZcSpan":
+            return self._emit_span_value(expr), "_ZcSpan"
 
         zc_s, cur_ty = self._emit_expr(expr)
+        if cur_ty == "_ZcSpan" and target_ty != "_ZcSpan":
+            if "[]" in target_ty:
+                return self._materialize_span_expr(zc_s, target_ty), target_ty
+            if target_ty in _ZC_INT_INFO:
+                return self._coerce(f"({zc_s}).off", "i64", target_ty), target_ty
+            if target_ty == "bool":
+                return f"(({zc_s}).off != 0i64)", "bool"
         return self._coerce(zc_s, cur_ty, target_ty), target_ty
 
     def _coerce(self, expr_zc: str, from_ty: str, to_ty: str) -> str:
@@ -5838,6 +6151,8 @@ class _FnEmitter:
         if isinstance(expr, CUnaryOp) and expr.op == "!" and not expr.is_postfix:
             return f"!({self._emit_as_bool(expr.operand)})"
         ev, et = self._emit_expr(expr)
+        if et == "_ZcSpan":
+            return f"(({ev}).off != 0i64)"
         return self._coerce(ev, et, "bool")
 
     def _try_emit_null_cmp(self, expr: CBinOp) -> Optional[str]:
@@ -5850,6 +6165,8 @@ class _FnEmitter:
             v = self.vars[other.name]
             if v.is_pool_node:
                 return f"({v.zc_name} {expr.op} 0u32)"
+            if v.is_span:
+                return f"(({v.zc_name}).off {expr.op} 0i64)"
             if v.cursor is not None and v.cursor.is_nullable_i64:
                 return f"({v.cursor.idx_var} {expr.op} -1)"
             if v.is_stack_malloc_buf:
@@ -5864,6 +6181,8 @@ class _FnEmitter:
             m_zc, m_ty = self._emit_member_access(other)
             if m_ty == "u32":
                 return f"({m_zc} {expr.op} 0u32)"
+            if m_ty == "_ZcSpan":
+                return f"(({m_zc}).off {expr.op} 0i64)"
         return None
 
     def _ctype_of_expr(self, expr: CExpr) -> Optional[CType]:
@@ -6037,6 +6356,10 @@ class _FnEmitter:
                 return ev, "void"
             if tt.kind == "struct" and tt.ptr_depth == 1 and tt.name in L.pools:
                 return self._emit_expr_coerced(expr.expr, "u32")
+            if _is_byte_pointer_type(tt) or tt.is_void_ptr:
+                inner_zc, inner_ty = self._emit_expr(expr.expr)
+                if inner_ty == "_ZcSpan" or "[]" in inner_ty or re.match(r"\s*(?:const\s+)?[iu]\d+\s*\[", inner_ty):
+                    return inner_zc, inner_ty
             target_zc = L._ctype_to_zc_value(tt)
             return self._emit_expr_coerced(expr.expr, target_zc)
 
@@ -6147,9 +6470,14 @@ class _FnEmitter:
                     return f"{v.cursor.base_expr}[{v.cursor.u64_idx_expr()}]", v.cursor.elem_zc_type
                 if v.is_ref:
                     return v.zc_name, v.zc_type
+                if v.is_span:
+                    return f"_zc_arena.data[usize({v.zc_name}.off)]", v.span_elem_zc_type
                 if v.is_slice or v.is_fixed_array:
                     return f"{v.zc_name}[0]", v.elem_zc_type
-            return self._emit_expr(expr.operand)
+            operand_zc, operand_ty = self._emit_expr(expr.operand)
+            if operand_ty == "_ZcSpan":
+                return f"_zc_arena.data[usize(({operand_zc}).off)]", "u8"
+            return operand_zc, operand_ty
 
         if op == "&" and not expr.is_postfix:
             lv, lt = self._emit_lvalue(expr.operand)
@@ -6199,8 +6527,70 @@ class _FnEmitter:
 
         return self._emit_expr(expr.operand)
 
+    def _may_be_span_expr(self, expr: Optional[CExpr]) -> bool:
+        if expr is None:
+            return False
+        u = _unwrap_cast(expr)
+        if isinstance(u, CIdent) and u.name in self.vars:
+            return self.vars[u.name].is_span
+        if isinstance(u, CMember):
+            st_name = self._infer_expr_c_struct_name(u.base)
+            return self._lookup_struct_field_type(st_name, u.field) == "_ZcSpan"
+        if isinstance(u, CCall) and isinstance(u.callee, CIdent):
+            return u.callee.name in self.L.span_returns or (
+                self.L.span_enabled and u.callee.name in ("malloc", "calloc", "realloc")
+            )
+        if isinstance(u, CBinOp) and u.op in ("+", "-"):
+            return self._may_be_span_expr(u.left) or self._may_be_span_expr(u.right)
+        if isinstance(u, CTernary):
+            return self._may_be_span_expr(u.then_expr) or self._may_be_span_expr(u.else_expr)
+        return False
+
+    def _try_emit_span_binop(self, expr: CBinOp) -> Optional[Tuple[str, str]]:
+        if not (self._may_be_span_expr(expr.left) or self._may_be_span_expr(expr.right)):
+            return None
+        op = expr.op
+        # NULL comparisons must not emit the integer zero as a pointer arithmetic operand.
+        if op in ("==", "!=") and (_is_null_expr(expr.left) or _is_null_expr(expr.right)):
+            other = expr.right if _is_null_expr(expr.left) else expr.left
+            value, ty = self._emit_expr(other)
+            if ty != "_ZcSpan":
+                raise CLiftError("span NULL comparison has a non-span operand", filename=self.L.unit.filename)
+            return f"(({value}).off {op} 0i64)", "bool"
+
+        lv, lt = self._emit_expr(expr.left)
+        rv, rt = self._emit_expr(expr.right)
+        if lt != "_ZcSpan" and rt != "_ZcSpan":
+            raise CLiftError("internal span classification mismatch", filename=self.L.unit.filename)
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            if lt == "_ZcSpan" and rt == "_ZcSpan":
+                return f"(({lv}).off {op} ({rv}).off)", "bool"
+            raise CLiftError("ordered comparison between a span and a non-span", filename=self.L.unit.filename)
+        if op == "-" and lt == "_ZcSpan" and rt == "_ZcSpan":
+            return f"(({lv}).off - ({rv}).off)", "i64"
+        if op in ("+", "-"):
+            if lt == "_ZcSpan" and _zc_is_int(rt):
+                span, delta, sign = lv, rv, op
+            elif rt == "_ZcSpan" and op == "+" and _zc_is_int(lt):
+                span, delta, sign = rv, lv, "+"
+            else:
+                raise CLiftError("invalid pointer arithmetic on `_ZcSpan`", filename=self.L.unit.filename)
+            delta_i64 = self._coerce(delta, rt if lt == "_ZcSpan" else lt, "i64")
+            if sign == "+":
+                off = f"({span}).off + {delta_i64}"
+                length = f"(({span}).len > {delta_i64} ? ({span}).len - {delta_i64} : 0i64)"
+            else:
+                off = f"({span}).off - {delta_i64}"
+                length = f"({span}).len + {delta_i64}"
+            return f"_ZcSpan{{ off: {off}, len: {length} }}", "_ZcSpan"
+        raise CLiftError(f"unsupported operator `{op}` on `_ZcSpan`", filename=self.L.unit.filename)
+
     def _emit_binop(self, expr: CBinOp) -> Tuple[str, str]:
         op = expr.op
+
+        span_binop = self._try_emit_span_binop(expr)
+        if span_binop is not None:
+            return span_binop
 
         # Pass 2: Shift-OR byte assembly -> `read_u{16,32,64}_{le,be}`
         if op == "|":
@@ -6340,6 +6730,9 @@ class _FnEmitter:
             bname = expr.base.name
             if bname in self.vars:
                 v = self.vars[bname]
+                if v.is_span:
+                    idx_zc, _ = self._emit_expr_coerced(expr.index, "i64")
+                    return f"_zc_arena.data[usize(({v.zc_name}).off + {idx_zc})]", v.span_elem_zc_type
                 idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
                 if v.cursor is not None:
                     base_i = v.cursor.u64_idx_expr()
@@ -6351,7 +6744,10 @@ class _FnEmitter:
                 et = self.L._ctype_to_zc_value(gv.type.pointee())
                 idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
                 return f"{_safe_ident(bname)}[{idx_zc}]", et
-        b_zc, _ = self._emit_expr(expr.base)
+        b_zc, b_ty = self._emit_expr(expr.base)
+        if b_ty == "_ZcSpan":
+            idx_zc, _ = self._emit_expr_coerced(expr.index, "i64")
+            return f"_zc_arena.data[usize(({b_zc}).off + {idx_zc})]", "u8"
         idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
         return f"{b_zc}[{idx_zc}]", "u8"
 
@@ -6488,7 +6884,7 @@ class _FnEmitter:
                     return "u32"
                 if f.type.kind == "struct" and f.type.ptr_depth >= 1 and f.type.name in self.L.pools:
                     return "u32"
-                return self.L._ctype_to_zc_value(f.type)
+                return self.L._struct_field_type_to_zc(st.name, f)
         return "i64"
 
     def _lookup_struct_field_type(self, st_name: Optional[str], field_name: str) -> str:
@@ -6542,20 +6938,35 @@ class _FnEmitter:
                     L.needs_arena = True
                     L.callbacks_defunctionalized += 1
                     L.malloc_eliminated += 1
-                    raw_args = [self._emit_expr(a)[0] for a in expr.args]
+                    emitted_args = [self._emit_expr(a) for a in expr.args]
+                    raw_args = [a[0] for a in emitted_args]
+                    arg_types = [a[1] for a in emitted_args]
                     if akind == "malloc":
                         sz_e = raw_args[-1] if raw_args else "0"
+                        if L.span_enabled:
+                            return f"_zc_span_alloc({self.arena_ref}, i64({sz_e}))", "_ZcSpan"
                         return f"_zc_arena_alloc_off({self.arena_ref}, i64({sz_e}))", "i64"
                     if akind == "calloc":
                         c_e = raw_args[-2] if len(raw_args) >= 2 else "1"
                         sz_e = raw_args[-1] if raw_args else "0"
+                        if L.span_enabled:
+                            return f"_zc_span_calloc({self.arena_ref}, i64({c_e}), i64({sz_e}))", "_ZcSpan"
                         return f"_zc_arena_calloc_off({self.arena_ref}, i64({c_e}), i64({sz_e}))", "i64"
                     if akind == "realloc":
-                        p_e = raw_args[1] if len(raw_args) >= 3 else (raw_args[0] if raw_args else "-1")
+                        p_idx = 1 if len(raw_args) >= 3 else 0
+                        p_e = raw_args[p_idx] if raw_args else "-1"
+                        p_ty = arg_types[p_idx] if arg_types else "i64"
                         sz_e = raw_args[-1] if raw_args else "0"
+                        if L.span_enabled and p_ty == "_ZcSpan":
+                            return f"_zc_span_realloc({self.arena_ref}, {p_e}, i64({sz_e}))", "_ZcSpan"
+                        if L.span_enabled:
+                            return f"_zc_span_from_off(_zc_arena_realloc_off({self.arena_ref}, i64({p_e}), 0i64, i64({sz_e})), i64({sz_e}))", "_ZcSpan"
                         return f"_zc_arena_realloc_off({self.arena_ref}, i64({p_e}), 0i64, i64({sz_e}))", "i64"
                     if akind == "free":
                         p_e = raw_args[-1] if raw_args else "-1"
+                        p_ty = arg_types[-1] if arg_types else "i64"
+                        if L.span_enabled and p_ty == "_ZcSpan":
+                            return f"_zc_span_free({self.arena_ref}, {p_e})", "void"
                         return f"_zc_arena_free_off({self.arena_ref}, i64({p_e}), 0i64)", "void"
                 # Patch 6: Field-sensitive Andersen closed-world singleton devirtualization
                 cands = L.andersen.targets_for_field(expr.callee.field)
@@ -6565,7 +6976,7 @@ class _FnEmitter:
                         L.callbacks_defunctionalized += 1
                         tgt_fn = L.funcs_by_name[tgt_name]
                         call_args = [self._emit_expr(a)[0] for a in expr.args]
-                        ret_ty = L._ctype_to_zc_value(tgt_fn.ret_type)
+                        ret_ty = "_ZcSpan" if tgt_name in L.span_returns else L._ctype_to_zc_value(tgt_fn.ret_type)
                         return f"{_safe_ident(tgt_name)}({', '.join(call_args)})", ret_ty
             raise CLiftError("indirect function-pointer call could not be defunctionalized", filename=L.unit.filename)
 
@@ -6820,22 +7231,38 @@ class _FnEmitter:
             L.needs_arena = True
             L.malloc_eliminated += 1
             sz, _ = self._emit_expr_coerced(expr.args[0], "i64")
+            if L.span_enabled:
+                return f"_zc_span_alloc({self.arena_ref}, {sz})", "_ZcSpan"
             return f"_zc_arena_alloc_off({self.arena_ref}, {sz})", "i64"
         if cname == "calloc" and len(expr.args) == 2:
             L.needs_arena = True
             L.malloc_eliminated += 1
             cnt, _ = self._emit_expr_coerced(expr.args[0], "i64")
             sz, _ = self._emit_expr_coerced(expr.args[1], "i64")
+            if L.span_enabled:
+                return f"_zc_span_calloc({self.arena_ref}, {cnt}, {sz})", "_ZcSpan"
             return f"_zc_arena_calloc_off({self.arena_ref}, {cnt}, {sz})", "i64"
         if cname == "realloc" and len(expr.args) == 2:
             L.needs_arena = True
             L.malloc_eliminated += 1
-            p, _ = self._emit_expr_coerced(expr.args[0], "i64")
             sz, _ = self._emit_expr_coerced(expr.args[1], "i64")
+            if L.span_enabled:
+                p, p_ty = self._emit_expr(expr.args[0])
+                if p_ty == "_ZcSpan":
+                    return f"_zc_span_realloc({self.arena_ref}, {p}, {sz})", "_ZcSpan"
+                p = self._coerce(p, p_ty, "i64")
+                return f"_zc_span_from_off(_zc_arena_realloc_off({self.arena_ref}, {p}, 0i64, {sz}), {sz})", "_ZcSpan"
+            p, _ = self._emit_expr_coerced(expr.args[0], "i64")
             return f"_zc_arena_realloc_off({self.arena_ref}, {p}, 0i64, {sz})", "i64"
         if cname == "free" and len(expr.args) == 1:
             L.needs_arena = True
             L.malloc_eliminated += 1
+            if L.span_enabled:
+                p, p_ty = self._emit_expr(expr.args[0])
+                if p_ty == "_ZcSpan":
+                    return f"_zc_span_free({self.arena_ref}, {p})", "void"
+                p = self._coerce(p, p_ty, "i64")
+                return f"_zc_arena_free_off({self.arena_ref}, {p}, 0i64)", "void"
             p, _ = self._emit_expr_coerced(expr.args[0], "i64")
             return f"_zc_arena_free_off({self.arena_ref}, {p}, 0i64)", "void"
         # Patch 5: Pure-ZC `_ZcFileCursor` stdio lowering (exact C11 eof_flag/unget_ch parity)
@@ -6958,7 +7385,9 @@ class _FnEmitter:
             else:
                 args_out.append(str(L.fn_needs_fuel[cname]))
 
-        if cname in L.fn_returns_slice_elem:
+        if cname in L.span_returns:
+            ret_ty = "_ZcSpan"
+        elif cname in L.fn_returns_slice_elem:
             ret_ty = "i64"
         elif callee.ret_type.kind == "struct" and callee.ret_type.ptr_depth == 1 and callee.ret_type.name in L.pools:
             ret_ty = "u32"
@@ -7040,10 +7469,12 @@ class _FnEmitter:
             self.pre_stmts.append(f"{tmp}: i8[{n_bytes}] := [{items_s}]")
             return f"{tmp}[0..{n_bytes}]", "false"
 
-        # Direct variable (slice, fixed array, or cursor)
+        # Direct variable (slice, fixed array, cursor, or arena span)
         if isinstance(arg, CIdent) and arg.name in self.vars:
             v = self.vars[arg.name]
             null_flag = self.null_flag_vars.get(arg.name, "false")
+            if v.is_span:
+                return self._materialize_span_expr(v.zc_name, f"{elem_zc}[]"), f"(({v.zc_name}).off == 0i64)"
             if v.cursor is not None:
                 c = v.cursor
                 end_s = str(c.base_fixed_len) if (c.base_is_fixed_array and c.base_fixed_len is not None) else f"{c.base_expr}.len"

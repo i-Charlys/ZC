@@ -206,9 +206,104 @@ int main(void) {
     print("PASS test_fn_arena_threading_real")
 
 
+def test_arena_span_gate_real() -> None:
+    """Arena-backed spans compile and match gcc, without taking over ordinary slice params."""
+    from zclang.c_lift import lift_c_source
+
+    c_src = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct Hooks Hooks;
+struct Hooks {
+    void *(*allocate)(size_t size);
+    void *(*reallocate)(void *p, size_t size);
+    void (*deallocate)(void *p);
+};
+static void *my_alloc(size_t n) { return malloc(n); }
+static void *my_realloc(void *p, size_t n) { return realloc(p, n); }
+static void my_free(void *p) { free(p); }
+static int fill(unsigned char *buf, int n, int seed) {
+    int sum = 0;
+    for (int i = 0; i < n; i++) {
+        buf[i] = (unsigned char)((i * seed + 7) & 0xFF);
+        sum += buf[i];
+    }
+    return sum;
+}
+static int grow(Hooks *h, int n) {
+    unsigned char *p = (unsigned char *)h->allocate(n);
+    int s = fill(p, n, 3);
+    p = (unsigned char *)h->reallocate(p, n * 2);
+    s += fill(p, n * 2, 5);
+    h->deallocate(p);
+    return s;
+}
+int main(void) {
+    Hooks h;
+    h.allocate = my_alloc;
+    h.reallocate = my_realloc;
+    h.deallocate = my_free;
+    unsigned char *b = (unsigned char *)malloc(32);
+    int s = fill(b, 32, 11);
+    b = (unsigned char *)realloc(b, 64);
+    s += fill(b, 64, 13);
+    free(b);
+    s += grow(&h, 24);
+    s += grow(&h, 48);
+    printf("%d\n", s);
+    return 0;
+}
+"""
+    res = lift_c_source(c_src, filename="arena_span_gate.c", preprocess=True)
+    zc = res.zc_source
+    assert res.report.raw_count == 0
+    assert res.report.total_functions == res.report.lifted_functions == 6
+    assert "struct _ZcSpan" in zc
+    assert "fn fill(buf: u8[]" in zc
+    assert "p: _ZcSpan :=" in zc and "b: _ZcSpan :=" in zc
+    assert 'extern "C"' not in zc and "raw {" not in zc
+
+    # A confined constant allocation keeps the pre-existing stack promotion.
+    confined = lift_c_source(
+        """
+#include <stdlib.h>
+static int confined(void) {
+    unsigned char *p = (unsigned char *)malloc(4);
+    p[0] = 7;
+    int x = p[0];
+    free(p);
+    return x;
+}
+int main(void) { return confined() == 7 ? 0 : 1; }
+""",
+        filename="confined_stack.c",
+        preprocess=True,
+    )
+    assert "p: u8[4] := uninit" in confined.zc_source
+    assert "p: _ZcSpan" not in confined.zc_source
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        c_path = tmp / "arena_span_gate.c"
+        c_exe = tmp / "arena_span_gate_c.exe"
+        z_path = tmp / "arena_span_gate.zc"
+        z_exe = tmp / "arena_span_gate_z.exe"
+        c_path.write_text(c_src, encoding="utf-8")
+        z_path.write_text(zc, encoding="utf-8")
+        subprocess.run(["gcc", "-std=c11", "-O2", str(c_path), "-o", str(c_exe)], check=True, capture_output=True)
+        proc = subprocess.run([ZC_BIN, str(z_path), "-o", str(z_exe)], cwd=str(REPO_ROOT), capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr + "\n" + zc
+        c_run = subprocess.run([str(c_exe)], capture_output=True, text=True, check=True)
+        z_run = subprocess.run([str(z_exe)], capture_output=True, text=True, check=True)
+        assert z_run.stdout == c_run.stdout == "33476\n"
+    print("PASS test_arena_span_gate_real")
+
+
 if __name__ == "__main__":
     test_zc_arena_real()
     test_zc_file_cursor_real()
     test_strides_vtables_and_andersen()
     test_fn_arena_threading_real()
-    print("ALL 4/4 PASSED")
+    test_arena_span_gate_real()
+    print("ALL 5/5 PASSED")
