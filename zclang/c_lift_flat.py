@@ -15,6 +15,7 @@ Think of this as `C -> linear byte-addressable IR -> pure ZC`:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from zclang.c_lift_ast import (
@@ -419,7 +420,7 @@ fn _zc_flat_alloca(m: &_ZcFlatMem, size: u64, align: u64) -> u64 {
     rem: u64 := m.sp % a
     aligned: u64 := (rem == 0u64) ? m.sp : (m.sp +% (a -% rem))
     next_sp: u64 := aligned +% ((size > 0u64) ? size : 1u64)
-    if next_sp > 196608u64 || next_sp < aligned {
+    if aligned < m.sp || next_sp > 196608u64 || next_sp < aligned {
         _zc_flat_trap()
     }
     m.sp = next_sp
@@ -430,6 +431,9 @@ fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u64 {
     req: u64 := (size > 0u64) ? size : 1u64
     rem: u64 := req % 16u64
     asz: u64 := (rem == 0u64) ? req : (req +% (16u64 -% rem))
+    if asz < req {
+        return 0u64
+    }
     cur: u64 := 196608u64
     for _fl_i in 0..8192 {
         if cur >= m.heap_ptr {
@@ -556,7 +560,7 @@ fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u64, new_size: u64) -> u64 {
     if (paddr +% old_sz) == m.heap_ptr {
         rem: u64 := new_size % 16u64
         asz: u64 := (rem == 0u64) ? new_size : (new_size +% (16u64 -% rem))
-        if (hdr +% 16u64 +% asz) <= m.heap_end {
+        if asz >= new_size && (hdr +% 16u64 +% asz) >= hdr && (hdr +% 16u64 +% asz) <= m.heap_end {
             write_u64_le(m.data, i64(hdr), asz)
             m.heap_ptr = hdr +% 16u64 +% asz
             return paddr
@@ -1336,6 +1340,45 @@ fn _zc_flat_strtol(m: &_ZcFlatMem, nptr: u64, endptr: u64, base_in: i32) -> i64 
 }
 """.strip()
 
+_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_BUILTIN_ALLOC_TAGS = (("malloc", 1000001), ("calloc", 1000002), ("realloc", 1000003), ("free", 1000004))
+
+
+def _split_runtime_blocks(src: str) -> List[Tuple[str, str]]:
+    """Split `_FLAT_MEM_RUNTIME` into ordered `(name, block_source)` top-level definitions."""
+    blocks: List[Tuple[str, str]] = []
+    cur_name: Optional[str] = None
+    cur_lines: List[str] = []
+    for line in src.splitlines():
+        m = re.match(r"^(?:struct|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\b", line)
+        if m:
+            if cur_name is not None:
+                blocks.append((cur_name, "\n".join(cur_lines).rstrip()))
+            cur_name = m.group(1)
+            cur_lines = [line]
+        elif cur_name is not None:
+            cur_lines.append(line)
+    if cur_name is not None:
+        blocks.append((cur_name, "\n".join(cur_lines).rstrip()))
+    return blocks
+
+
+def _prune_flat_runtime(user_code: str) -> str:
+    """Emit only the transitive closure of `_FLAT_MEM_RUNTIME` defs referenced by `user_code`."""
+    blocks = _split_runtime_blocks(_FLAT_MEM_RUNTIME)
+    by_name = {nm: blk for nm, blk in blocks}
+    needed: Set[str] = set()
+    work: List[str] = [tok for tok in _IDENT_RE.findall(user_code) if tok in by_name]
+    while work:
+        nm = work.pop()
+        if nm in needed:
+            continue
+        needed.add(nm)
+        for dep in _IDENT_RE.findall(by_name[nm]):
+            if dep in by_name and dep not in needed:
+                work.append(dep)
+    return "\n\n".join(blk for nm, blk in blocks if nm in needed)
+
 
 @dataclass
 class _VarSlot:
@@ -1397,23 +1440,31 @@ class FlatLifter:
                     self.func_order.append(fn.name)
                 self.funcs[fn.name] = fn
         self.fn_tags: Dict[str, int] = {name: i + 1 for i, name in enumerate(self.func_order)}
-        for bname, btag in (("malloc", 1000001), ("calloc", 1000002), ("realloc", 1000003), ("free", 1000004)):
+        for bname, btag in _BUILTIN_ALLOC_TAGS:
             if bname not in self.fn_tags:
                 self.fn_tags[bname] = btag
+        _builtin_names = {bn for bn, _ in _BUILTIN_ALLOC_TAGS}
         self.addr_taken_funcs: Set[str] = set()
+        self.addr_taken_builtins: Set[str] = set()
         for fn in unit.functions:
             if fn.body is None:
                 continue
             exprs = _walk_exprs(fn.body)
             direct_callees = {id(e.callee) for e in exprs if isinstance(e, CCall) and isinstance(e.callee, CIdent)}
             for e in exprs:
-                if isinstance(e, CIdent) and id(e) not in direct_callees and e.name in self.funcs:
-                    self.addr_taken_funcs.add(e.name)
+                if isinstance(e, CIdent) and id(e) not in direct_callees:
+                    if e.name in self.funcs:
+                        self.addr_taken_funcs.add(e.name)
+                    elif e.name in _builtin_names:
+                        self.addr_taken_builtins.add(e.name)
         for gv in unit.globals:
             if gv.init is not None:
                 for e in _walk_exprs(CExprStmt(gv.init)):
-                    if isinstance(e, CIdent) and e.name in self.funcs:
-                        self.addr_taken_funcs.add(e.name)
+                    if isinstance(e, CIdent):
+                        if e.name in self.funcs:
+                            self.addr_taken_funcs.add(e.name)
+                        elif e.name in _builtin_names:
+                            self.addr_taken_builtins.add(e.name)
         # Merge mutually-recursive SCCs of size >= 2 into single self-recursive dispatchers for AARA E5001
         call_adj: Dict[str, Set[str]] = {fn_nm: set() for fn_nm in self.func_order}
         for fn_nm in self.func_order:
@@ -1533,6 +1584,12 @@ class FlatLifter:
             else:
                 body_blocks.append(self._emit_function(self.funcs[fname]))
 
+        if self.static_cursor > 196608:
+            raise CLiftError(
+                f"static globals and string literals ({self.static_cursor} bytes) exceed stack/static limit (196608 bytes)",
+                self.unit.filename,
+            )
+
         init_lines = [
             f"fn _zc_flat_init_globals(_m: &_ZcFlatMem) {{",
             f"    _m.sp = {self.static_cursor}u64",
@@ -1541,16 +1598,20 @@ class FlatLifter:
             init_lines.append(f"    {ln}")
         init_lines.append("}")
 
+        user_code = "\n".join(init_lines) + "\n\n" + "\n\n".join(body_blocks)
+        pruned_rt = _prune_flat_runtime(user_code)
+        combined = pruned_rt + "\n" + user_code
+        imports = ['import "std/io"']
+        if "FmtBuf" in combined or "fmt_" in combined:
+            imports.append('import "std/fmt"')
+
         parts = [
             f"// Lifted from `{self.unit.filename}` by `zc lift --flat` (Agnostic Linear-Memory ZC, zero raw blocks, zero malloc)",
-            'import "std/io"',
-            'import "std/fmt"',
+            *imports,
             "",
-            _FLAT_MEM_RUNTIME,
+            pruned_rt,
             "",
-            "\n".join(init_lines),
-            "",
-            "\n\n".join(body_blocks),
+            user_code,
         ]
         return format_source("\n".join(parts))
 
@@ -1687,6 +1748,10 @@ class _FlatFnEmitter:
             if self.sp_saved is not None:
                 lines.append(f"{indent}_m.sp = {self.sp_saved}")
             lines.append(f"{indent}return {self._zero_val(self.ret_zc)}")
+        if self.sp_saved is not None and not any("_zc_flat_alloca" in ln for ln in lines):
+            sp_decl = f"{self.sp_saved}: u64 := _m.sp"
+            sp_rest = f"_m.sp = {self.sp_saved}"
+            lines = [ln for ln in lines if ln.strip() not in (sp_decl, sp_rest)]
         lines.append("        }" if self.scc_arm is not None else "}")
         return "\n".join(lines)
 
@@ -2047,29 +2112,39 @@ class _FlatFnEmitter:
             lv = self.L.fresh("_lp")
             lp_lbl = self.L.fresh("_lpl")
             lpsp = self.L.fresh("_lpsp")
-            out: List[str] = [f"{lpsp}: u64 := _m.sp", f"{lp_lbl}: for {lv} in 0..1048577 {{", f"    if {lv} == 1048576 {{ _zc_flat_trap() }}", f"    _m.sp = {lpsp}"]
+            loop_inner: List[str] = []
             if isinstance(stmt, CWhile):
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
                 for p in self.pre:
-                    out.append(f"    {p}")
+                    loop_inner.append(f"    {p}")
                 self.pre = []
-                out.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
+                loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
             self.switch_stack.append("")
             self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
-                out.append(f"    {sl}")
+                loop_inner.append(f"    {sl}")
             self.loop_stack.pop()
             self.switch_stack.pop()
             if isinstance(stmt, CDoWhile):
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
                 for p in self.pre:
-                    out.append(f"    {p}")
+                    loop_inner.append(f"    {p}")
                 self.pre = []
-                out.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
+                loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
+            needs_sp = any("_zc_flat_alloca" in sl for sl in loop_inner)
+            out: List[str] = []
+            if needs_sp:
+                out.append(f"{lpsp}: u64 := _m.sp")
+            out.append(f"{lp_lbl}: for {lv} in 0..1048577 {{")
+            out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
+            if needs_sp:
+                out.append(f"    _m.sp = {lpsp}")
+            out.extend(loop_inner)
             out.append("}")
-            out.append(f"_m.sp = {lpsp}")
+            if needs_sp:
+                out.append(f"_m.sp = {lpsp}")
             return out
         if isinstance(stmt, CFor):
             out = []
@@ -2084,34 +2159,40 @@ class _FlatFnEmitter:
             ff = self.L.fresh("_ff") if has_cont else ""
             if has_cont:
                 out.append(f"{ff}: bool := true")
-            out.append(f"{lpsp}: u64 := _m.sp")
-            out.append(f"{lp_lbl}: for {lv} in 0..1048577 {{")
-            out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
-            out.append(f"    _m.sp = {lpsp}")
+            loop_inner = []
             if has_cont:
-                out.append(f"    if !{ff} {{")
+                loop_inner.append(f"    if !{ff} {{")
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
-                    out.append(f"        {sl}")
-                out.append("    }")
-                out.append(f"    {ff} = false")
+                    loop_inner.append(f"        {sl}")
+                loop_inner.append("    }")
+                loop_inner.append(f"    {ff} = false")
             if stmt.cond is not None:
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
                 for p in self.pre:
-                    out.append(f"    {p}")
+                    loop_inner.append(f"    {p}")
                 self.pre = []
-                out.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
+                loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ stop }}")
             self.switch_stack.append("")
             self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
-                out.append(f"    {sl}")
+                loop_inner.append(f"    {sl}")
             self.loop_stack.pop()
             self.switch_stack.pop()
             if stmt.step is not None and not has_cont:
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
-                    out.append(f"    {sl}")
+                    loop_inner.append(f"    {sl}")
+            needs_sp = any("_zc_flat_alloca" in sl for sl in loop_inner)
+            if needs_sp:
+                out.append(f"{lpsp}: u64 := _m.sp")
+            out.append(f"{lp_lbl}: for {lv} in 0..1048577 {{")
+            out.append(f"    if {lv} == 1048576 {{ _zc_flat_trap() }}")
+            if needs_sp:
+                out.append(f"    _m.sp = {lpsp}")
+            out.extend(loop_inner)
             out.append("}")
-            out.append("_m.sp = " + lpsp)
+            if needs_sp:
+                out.append("_m.sp = " + lpsp)
             return out
         if isinstance(stmt, CSwitch):
             sv, _ = self._emit_expr(stmt.expr)
@@ -2798,18 +2879,31 @@ class _FlatFnEmitter:
             and (want_ret is None or (self.L.layout.scalar_zc_type(self.L.funcs[fn].ret_type) == "void") == (want_ret == "void"))
         ]
         ret_zc = want_ret if want_ret is not None else (self.L.layout.scalar_zc_type(self.L.funcs[cands[0]].ret_type) if cands else "i32")
-        has_builtin_arm = (
-            (len(args_eval) == 1 and ret_zc != "void")
-            or (len(args_eval) == 2 and ret_zc != "void")
-            or (len(args_eval) == 1 and ret_zc == "void")
-        )
-        if not cands and not has_builtin_arm:
+        tmp = self.L.fresh("_fndisp")
+        builtin_arms: List[Tuple[int, str]] = []
+        ab = self.L.addr_taken_builtins
+        if len(args_eval) == 1 and ret_zc != "void" and "malloc" in ab:
+            a0, t0 = args_eval[0]
+            cs = f"_zc_flat_malloc({self.m_arg}, {self._coerce(a0, t0, 'u64')})"
+            builtin_arms.append((1000001, f"{tmp} = {self._coerce(cs, 'u64', ret_zc)}"))
+        if len(args_eval) == 2 and ret_zc != "void":
+            a0, t0 = args_eval[0]
+            a1, t1 = args_eval[1]
+            if "calloc" in ab:
+                cs_c = f"_zc_flat_calloc({self.m_arg}, {self._coerce(a0, t0, 'u64')}, {self._coerce(a1, t1, 'u64')})"
+                builtin_arms.append((1000002, f"{tmp} = {self._coerce(cs_c, 'u64', ret_zc)}"))
+            if "realloc" in ab:
+                cs_r = f"_zc_flat_realloc({self.m_arg}, {self._coerce(a0, t0, 'u64')}, {self._coerce(a1, t1, 'u64')})"
+                builtin_arms.append((1000003, f"{tmp} = {self._coerce(cs_r, 'u64', ret_zc)}"))
+        if len(args_eval) == 1 and ret_zc == "void" and "free" in ab:
+            a0, t0 = args_eval[0]
+            builtin_arms.append((1000004, f"_zc_flat_free({self.m_arg}, {self._coerce(a0, t0, 'u64')})"))
+        if not cands and not builtin_arms:
             self.pre.append(f"_ := {tag_u32}")
             return (self._zero_val(ret_zc), ret_zc) if ret_zc != "void" else ("0i32", "i32")
-        tmp = self.L.fresh("_fndisp")
         if ret_zc != "void":
             self.pre.append(f"{tmp}: {ret_zc} := {self._zero_val(ret_zc)}")
-        self.pre.append(f"switch {tag_u32} {{")
+        arm_entries: List[Tuple[int, str]] = []
         for fn_nm in cands:
             cf = self.L.funcs[fn_nm]
             if self.scc_arm is not None and fn_nm in self.L.fn_to_scc and self.L.fn_to_scc[fn_nm][0] == self.scc_arm[0]:
@@ -2824,41 +2918,34 @@ class _FlatFnEmitter:
                         c_args.append(self._zero_val(st))
                 cs_raw = f"{scc_fn}({', '.join(c_args)})"
                 cs = self._coerce(cs_raw, scc_ret, self.L.layout.scalar_zc_type(cf.ret_type)) if self.L.layout.scalar_zc_type(cf.ret_type) != "void" else cs_raw
+                ap = ""
             else:
                 c_args = [self.m_arg]
                 if cf.ret_type.kind in ("struct", "union") and cf.ret_type.ptr_depth == 0 and not cf.ret_type.array_dims and fn_nm not in self.L.fn_to_scc:
                     sr_sz = max(1, self.L.layout.sizeof_type(cf.ret_type))
                     sr_al = max(1, self.L.layout.align_of(cf.ret_type))
                     sr_var = self.L.fresh("_isret_buf")
-                    arm_pre = f"{sr_var}: u64 := _zc_flat_alloca({self.m_arg}, {sr_sz}u64, {sr_al}u64); "
+                    ap = f"{sr_var}: u64 := _zc_flat_alloca({self.m_arg}, {sr_sz}u64, {sr_al}u64); "
                     c_args.append(sr_var)
                 else:
-                    arm_pre = ""
+                    ap = ""
                 for ai, (av, at) in enumerate(args_eval):
                     c_args.append(self._coerce(av, at, self.L.layout.scalar_zc_type(cf.params[ai].type)))
                 cs = f"{_safe_id(fn_nm)}({', '.join(c_args)})"
             if ret_zc != "void":
-                ap = arm_pre if not (self.scc_arm is not None and fn_nm in self.L.fn_to_scc and self.L.fn_to_scc[fn_nm][0] == self.scc_arm[0]) else ""
-                self.pre.append(f"    {self.L.fn_tags[fn_nm]}u32 => {{ {ap}{tmp} = {self._coerce(cs, self.L.layout.scalar_zc_type(cf.ret_type), ret_zc)} }}")
+                arm_entries.append((self.L.fn_tags[fn_nm], f"{ap}{tmp} = {self._coerce(cs, self.L.layout.scalar_zc_type(cf.ret_type), ret_zc)}"))
             else:
-                ap = arm_pre if not (self.scc_arm is not None and fn_nm in self.L.fn_to_scc and self.L.fn_to_scc[fn_nm][0] == self.scc_arm[0]) else ""
-                self.pre.append(f"    {self.L.fn_tags[fn_nm]}u32 => {{ {ap}{cs} }}")
-        if len(args_eval) == 1 and ret_zc != "void":
-            a0, t0 = args_eval[0]
-            cs = f"_zc_flat_malloc({self.m_arg}, {self._coerce(a0, t0, 'u64')})"
-            self.pre.append(f"    1000001u32 => {{ {tmp} = {self._coerce(cs, 'u64', ret_zc)} }}")
-        if len(args_eval) == 2 and ret_zc != "void":
-            a0, t0 = args_eval[0]
-            a1, t1 = args_eval[1]
-            cs_c = f"_zc_flat_calloc({self.m_arg}, {self._coerce(a0, t0, 'u64')}, {self._coerce(a1, t1, 'u64')})"
-            cs_r = f"_zc_flat_realloc({self.m_arg}, {self._coerce(a0, t0, 'u64')}, {self._coerce(a1, t1, 'u64')})"
-            self.pre.append(f"    1000002u32 => {{ {tmp} = {self._coerce(cs_c, 'u64', ret_zc)} }}")
-            self.pre.append(f"    1000003u32 => {{ {tmp} = {self._coerce(cs_r, 'u64', ret_zc)} }}")
-        if len(args_eval) == 1 and ret_zc == "void":
-            a0, t0 = args_eval[0]
-            self.pre.append(f"    1000004u32 => {{ _zc_flat_free({self.m_arg}, {self._coerce(a0, t0, 'u64')}) }}")
-        self.pre.append("    _ => {}")
-        self.pre.append("}")
+                arm_entries.append((self.L.fn_tags[fn_nm], f"{ap}{cs}"))
+        arm_entries.extend(builtin_arms)
+        if len(arm_entries) == 1:
+            t_id, t_body = arm_entries[0]
+            self.pre.append(f"if {tag_u32} == {t_id}u32 {{ {t_body} }}")
+        else:
+            self.pre.append(f"switch {tag_u32} {{")
+            for t_id, t_body in arm_entries:
+                self.pre.append(f"    {t_id}u32 => {{ {t_body} }}")
+            self.pre.append("    _ => {}")
+            self.pre.append("}")
         return (tmp, ret_zc) if ret_zc != "void" else ("0i32", "i32")
 
     def _emit_printf(self, fmt: str, args: Sequence[CExpr]) -> Tuple[str, str]:
