@@ -13,6 +13,7 @@ Verifies with zero `extern "C"`, zero `raw {}`, and zero stubs:
   6. Full cJSON.c + main: strict 114/114, ZC compilation and GCC bit-for-bit parity.
   7. Exact strtod decimal/binary64 rounding, subnormals, signed zero, overflow and endptr.
   8. Positional, designated, nested and array C99 initializers against GCC.
+  9. Contiguous typed array pools: returns, out-params, realloc, typed memory and reuse.
 """
 
 from __future__ import annotations
@@ -377,6 +378,13 @@ def test_c99_initializers_differential_real() -> None:
     print("PASS test_c99_initializers_differential_real")
 
 
+def test_typed_array_pool_differential_real() -> None:
+    """Typed regions preserve dynamic-array behavior and reuse across repeated calls."""
+    fixture = REPO_ROOT / "tests" / "fixtures" / "array_pool_gate.c"
+    _assert_lifted_differential(fixture.read_text(encoding="utf-8"), "array_pool_gate.c", 4)
+    print("PASS test_typed_array_pool_differential_real")
+
+
 if __name__ == "__main__":
     test_zc_arena_real()
     test_zc_file_cursor_real()
@@ -386,4 +394,5 @@ if __name__ == "__main__":
     test_cjson_full_tu_differential_real()
     test_strtod_exact_differential_real()
     test_c99_initializers_differential_real()
-    print("ALL 8/8 PASSED")
+    test_typed_array_pool_differential_real()
+    print("ALL 9/9 PASSED")
