@@ -1840,6 +1840,56 @@ class _FlatFnEmitter:
                 return False
         return True
 
+    def _match_counted_for(self, stmt: CFor) -> Optional[Tuple[str, CType, str, int, int]]:
+        if not isinstance(stmt.init, CVarDecl) or stmt.init.is_static or stmt.init.init is None:
+            return None
+        vname = stmt.init.name
+        if vname in self.addr_taken or vname in self.vars:
+            return None
+        cty = stmt.init.type
+        if cty.ptr_depth != 0 or cty.array_dims:
+            return None
+        zc_ty = self.L.layout.scalar_zc_type(cty)
+        if zc_ty not in ("i32", "i64", "u32", "u64"):
+            return None
+        lo = self.L.layout.eval_const(stmt.init.init)
+        if lo is None or (zc_ty.startswith("u") and lo < 0):
+            return None
+        if not (isinstance(stmt.cond, CBinOp) and stmt.cond.op in ("<", "<=")):
+            return None
+        if not (isinstance(stmt.cond.left, CIdent) and stmt.cond.left.name == vname):
+            return None
+        hi = self.L.layout.eval_const(stmt.cond.right)
+        if hi is None:
+            return None
+        end_v = hi if stmt.cond.op == "<" else hi + 1
+        if end_v < lo or (end_v - lo) > 1048576:
+            return None
+        if zc_ty.startswith("u") and end_v < 0:
+            return None
+        # Step must be exact unit increment: v++, ++v, v += 1, or v = v + 1
+        st = stmt.step
+        is_inc = False
+        if isinstance(st, CUnaryOp) and st.op in ("++", "post++") and isinstance(st.operand, CIdent) and st.operand.name == vname:
+            is_inc = True
+        elif isinstance(st, CAssign) and isinstance(st.target, CIdent) and st.target.name == vname:
+            if st.op == "+=" and self.L.layout.eval_const(st.value) == 1:
+                is_inc = True
+            elif st.op == "=" and isinstance(st.value, CBinOp) and st.value.op == "+":
+                l_id = isinstance(st.value.left, CIdent) and st.value.left.name == vname and self.L.layout.eval_const(st.value.right) == 1
+                r_id = isinstance(st.value.right, CIdent) and st.value.right.name == vname and self.L.layout.eval_const(st.value.left) == 1
+                is_inc = l_id or r_id
+        if not is_inc:
+            return None
+        # Reject if body mutates or takes the address of `vname`
+        if stmt.body is not None:
+            for e in _walk_exprs(stmt.body):
+                if isinstance(e, CAssign) and isinstance(e.target, CIdent) and e.target.name == vname:
+                    return None
+                if isinstance(e, CUnaryOp) and e.op in ("++", "--", "post++", "post--", "&") and isinstance(e.operand, CIdent) and e.operand.name == vname:
+                    return None
+        return (vname, cty, zc_ty, lo, end_v)
+
     def _emit_load_scalar(self, addr: str, ty: CType) -> Tuple[str, str]:
         if ty.ptr_depth == 0 and (ty.array_dims or ty.kind in ("struct", "union")):
             return addr, "u64"
@@ -2240,6 +2290,39 @@ class _FlatFnEmitter:
                 out.append(f"_m.sp = {lpsp}")
             return out
         if isinstance(stmt, CFor):
+            # Fast-path: canonical counted `for (T v = lo; v < hi; v++)` -> native ZC `for v in lo..hi`
+            # (zero extra induction variable, zero fuel-trap branch, still AARA-proven bounded)
+            counted = self._match_counted_for(stmt)
+            if counted is not None:
+                c_name, c_ty, zc_ty, lo_v, end_v = counted
+                lp_lbl = self.L.fresh("_frl")
+                lpsp = self.L.fresh("_frsp")
+                zv = _safe_id(c_name)
+                saved_var = self.vars.get(c_name)
+                self.vars[c_name] = _VarSlot(zc_name=zv, zc_type=zc_ty, c_type=c_ty, in_mem=False)
+                loop_inner = []
+                self.switch_stack.append("")
+                self.loop_stack.append(lp_lbl)
+                for sl in self._emit_stmt(stmt.body):
+                    loop_inner.append(f"    {sl}")
+                self.loop_stack.pop()
+                self.switch_stack.pop()
+                if saved_var is None:
+                    self.vars.pop(c_name, None)
+                else:
+                    self.vars[c_name] = saved_var
+                needs_sp = any("_zc_flat_alloca" in sl for sl in loop_inner)
+                out = []
+                if needs_sp:
+                    out.append(f"{lpsp}: u64 := _m.sp")
+                out.append(f"{lp_lbl}: for {zv} in {lo_v}{zc_ty}..{end_v}{zc_ty} {{")
+                if needs_sp:
+                    out.append(f"    _m.sp = {lpsp}")
+                out.extend(loop_inner)
+                out.append("}")
+                if needs_sp:
+                    out.append("_m.sp = " + lpsp)
+                return out
             out = []
             if isinstance(stmt.init, CStmt):
                 out.extend(self._emit_stmt(stmt.init))
