@@ -339,6 +339,28 @@ def _escape_zc_bytes(s: str) -> str:
     return "".join(out)
 
 
+def _struct_ptr_target(ty: CType) -> Optional[str]:
+    """Pointee struct name when `ty` is a `struct T *` / `const struct T *` pointer."""
+    if ty.kind == "struct" and ty.ptr_depth >= 1 and ty.name:
+        return ty.name
+    return None
+
+
+def _graph_reaches(graph: Dict[str, Set[str]], src: str, dst: str) -> bool:
+    """Reachability in the struct pointer graph (`src` transitively points at `dst`)."""
+    seen: Set[str] = set()
+    stack = [src]
+    while stack:
+        cur = stack.pop()
+        if cur == dst:
+            return True
+        if cur in seen:
+            continue
+        seen.add(cur)
+        stack.extend(graph.get(cur, ()))
+    return False
+
+
 def _byte_store(fb: str, idx: str, elem: str) -> str:
     """Read one byte from an `FmtBuf` payload, widened to the destination element type."""
     src = f"{fb}.data[{idx}]"
@@ -651,6 +673,7 @@ class CLifter:
 
         # Pass 3: Poolization & local malloc
         self.pools: Dict[str, PoolInfo] = {}
+        self.cyclic_ptr_fields: Dict[str, Set[str]] = {}
         self.fn_pools: Dict[str, List[str]] = {}  # fn_name -> ordered list of pool struct names needed
 
         # Pass 4: Tagged unions & void* callback defunctionalization
@@ -720,6 +743,7 @@ class CLifter:
         self._index_declarations()
         self._compute_referenced_decls()
         self._analyze_pass3_pools()
+        self._analyze_struct_ptr_cycles()
         self._analyze_pass4_tagged_unions()
         self._analyze_pass4_callbacks()
         self._analyze_globals()
@@ -1038,6 +1062,39 @@ class CLifter:
     # ------------------------------------------------------------------
     # Pass 3 Analysis: Recursive Pointer-Graph Poolization
     # ------------------------------------------------------------------
+
+    def _analyze_struct_ptr_cycles(self) -> None:
+        """Fields `S.f: T *` that close a cycle in the struct pointer graph.
+
+        A cyclic pointer field can never be lowered by value `T` (ZC `E2004` infinite size) and
+        must not be a silent copy either: it needs a `Pool<T>` handle (`0u32 = None`) or an arena
+        offset. This pass is the honesty gate for the pointer model.
+        """
+        graph: Dict[str, Set[str]] = {}
+        for name, st in self.structs_by_name.items():
+            outs: Set[str] = set()
+            for f in st.fields:
+                tgt = _struct_ptr_target(f.type)
+                if tgt is not None and tgt in self.structs_by_name:
+                    outs.add(tgt)
+            graph[name] = outs
+
+        cyclic: Dict[str, Set[str]] = {}
+        for name, st in self.structs_by_name.items():
+            for f in st.fields:
+                tgt = _struct_ptr_target(f.type)
+                if tgt is None or tgt not in self.structs_by_name:
+                    continue
+                if tgt == name or _graph_reaches(graph, tgt, name):
+                    cyclic.setdefault(name, set()).add(f.name)
+        self.cyclic_ptr_fields = cyclic
+
+    def _struct_ptr_field_is_unrepresentable(self, st_name: str, field: CField) -> bool:
+        """True when a `T *` field closes a cycle but its pointee has no pool to live in."""
+        if field.name not in self.cyclic_ptr_fields.get(st_name, set()):
+            return False
+        tgt = _struct_ptr_target(field.type)
+        return tgt is not None and tgt not in self.pools
 
     def _analyze_pass3_pools(self) -> None:
         # 1. Identify structs with self-referential pointer fields (`struct S *field`)
@@ -2855,7 +2912,16 @@ class CLifter:
             if f.type.is_array and f.type.array_len is not None:
                 et = self._ctype_to_zc_value(f.type.pointee())
                 lines.append(f"    {_safe_ident(f.name)}: {et}[{f.type.array_len}]")
+            elif f.type.kind == "struct" and f.type.ptr_depth >= 1 and f.type.name in self.pools:
+                # Pointer to a poolized struct: a `u32` node handle (`0u32 = None`).
+                lines.append(f"    {_safe_ident(f.name)}: u32")
             else:
+                if self._struct_ptr_field_is_unrepresentable(st.name, f):
+                    raise CLiftError(
+                        f"recursive pointer field `{st.name}.{f.name}` closing a cycle on "
+                        f"`{f.type.name}` has no zero-heap representation (needs a `Pool<{f.type.name}>`)",
+                        filename=self.unit.filename,
+                    )
                 lines.append(f"    {_safe_ident(f.name)}: {self._ctype_to_zc_value(f.type)}")
         lines.append("}")
         return "\n".join(lines)
@@ -2865,6 +2931,8 @@ class CLifter:
         lines.append(f"struct {pool.zc_struct_name} {{")
         for f in st.fields:
             if f.name in pool.self_ptr_fields:
+                lines.append(f"    {_safe_ident(f.name)}: u32")
+            elif f.type.kind == "struct" and f.type.ptr_depth >= 1 and f.type.name in self.pools:
                 lines.append(f"    {_safe_ident(f.name)}: u32")
             else:
                 lines.append(f"    {_safe_ident(f.name)}: {self._ctype_to_zc_value(f.type)}")
@@ -6339,6 +6407,8 @@ class _FnEmitter:
         for f in st.fields:
             if f.name == field_name:
                 if pool is not None and f.name in pool.self_ptr_fields:
+                    return "u32"
+                if f.type.kind == "struct" and f.type.ptr_depth >= 1 and f.type.name in self.L.pools:
                     return "u32"
                 return self.L._ctype_to_zc_value(f.type)
         return "i64"
