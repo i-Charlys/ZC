@@ -414,15 +414,6 @@ struct _ZcFlatMem {
     heap_end: u64,
 }
 
-fn _zc_flat_mem_new() -> _ZcFlatMem {
-    return _ZcFlatMem {
-        data: [0u8; 524288],
-        sp: 16u64,
-        heap_ptr: 196608u64,
-        heap_end: 524288u64,
-    }
-}
-
 fn _zc_flat_alloca(m: &_ZcFlatMem, size: u64, align: u64) -> u64 {
     a: u64 := (align > 1u64) ? align : 1u64
     rem: u64 := m.sp % a
@@ -1638,7 +1629,7 @@ class _FlatFnEmitter:
 
             self.m_arg = "&_m" if is_main else "_m"
             if is_main:
-                lines.append("    _m: _ZcFlatMem := _zc_flat_mem_new()")
+                lines.append("    _m: _ZcFlatMem := _ZcFlatMem { data: [0u8; 524288], sp: 16u64, heap_ptr: 196608u64, heap_end: 524288u64 }")
                 lines.append("    _zc_flat_init_globals(&_m)")
                 for gv in self.L.unit.globals:
                     if gv.init is not None and gv.name in self.L.globals:
