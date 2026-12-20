@@ -1506,6 +1506,40 @@ class FlatLifter:
         self.globals: Dict[str, Tuple[int, CType]] = {}
         self.global_inits: List[str] = []
         self._fresh_id: int = 0
+        self._fnptr_spec_cache: Dict[Tuple[str, Tuple[Tuple[int, str], ...]], str] = {}
+        self._fnptr_spec_queue: List[Tuple[str, Tuple[Tuple[int, str], ...], str]] = []
+        self._fnptr_param_cache: Dict[str, Set[int]] = {}
+
+    def fnptr_param_indices(self, fname: str) -> Set[int]:
+        if fname in self._fnptr_param_cache:
+            return self._fnptr_param_cache[fname]
+        res: Set[int] = set()
+        fn = self.funcs.get(fname)
+        if fn is not None and fn.body is not None:
+            pnames = {p.name: i for i, p in enumerate(fn.params)}
+            for e in _walk_exprs(fn.body):
+                if isinstance(e, CCall):
+                    cal = e.callee
+                    while isinstance(cal, CUnaryOp) and cal.op == "*":
+                        cal = cal.operand
+                    if isinstance(cal, CIdent) and cal.name in pnames:
+                        res.add(pnames[cal.name])
+            for i, p in enumerate(fn.params):
+                if p.type.kind == "func" or p.type.params is not None:
+                    res.add(i)
+        self._fnptr_param_cache[fname] = res
+        return res
+
+    def request_fnptr_spec(self, fname: str, bindings: Tuple[Tuple[int, str], ...]) -> str:
+        key = (fname, bindings)
+        if key in self._fnptr_spec_cache:
+            return self._fnptr_spec_cache[key]
+        if len(self._fnptr_spec_cache) >= 64:
+            return _safe_id(fname)
+        spec_name = f"_zcs_{_safe_id(fname)}_{len(self._fnptr_spec_cache)}"
+        self._fnptr_spec_cache[key] = spec_name
+        self._fnptr_spec_queue.append((fname, bindings, spec_name))
+        return spec_name
 
     def fresh(self, prefix: str) -> str:
         self._fresh_id += 1
@@ -1584,6 +1618,13 @@ class FlatLifter:
             else:
                 body_blocks.append(self._emit_function(self.funcs[fname]))
 
+        while self._fnptr_spec_queue:
+            sf_orig, sf_bindings, sf_name = self._fnptr_spec_queue.pop(0)
+            orig_fn = self.funcs[sf_orig]
+            cfp = {orig_fn.params[k].name: tgt for k, tgt in sf_bindings if k < len(orig_fn.params)}
+            em = _FlatFnEmitter(self, orig_fn, const_fn_params=cfp, spec_name=sf_name)
+            body_blocks.append(em.emit())
+
         if self.static_cursor > 196608:
             raise CLiftError(
                 f"static globals and string literals ({self.static_cursor} bytes) exceed stack/static limit (196608 bytes)",
@@ -1621,10 +1662,19 @@ class FlatLifter:
 
 
 class _FlatFnEmitter:
-    def __init__(self, L: FlatLifter, fn: CFuncDecl, scc_arm: Optional[Tuple[str, int, List[str], str]] = None) -> None:
+    def __init__(
+        self,
+        L: FlatLifter,
+        fn: CFuncDecl,
+        scc_arm: Optional[Tuple[str, int, List[str], str]] = None,
+        const_fn_params: Optional[Dict[str, str]] = None,
+        spec_name: Optional[str] = None,
+    ) -> None:
         self.L = L
         self.fn = fn
         self.scc_arm = scc_arm
+        self.const_fn_params: Dict[str, str] = dict(const_fn_params) if const_fn_params else {}
+        self.spec_name: Optional[str] = spec_name
         self.vars: Dict[str, _VarSlot] = {}
         self.pre: List[str] = []
         self.ret_zc = scc_arm[3] if scc_arm is not None else L.layout.scalar_zc_type(fn.ret_type)
@@ -1686,7 +1736,7 @@ class _FlatFnEmitter:
         else:
             indent = "    "
             ret_sig = f" -> {self.ret_zc}" if self.ret_zc != "void" else ""
-            fn_name = "main" if is_main else _safe_id(self.fn.name)
+            fn_name = self.spec_name if self.spec_name is not None else ("main" if is_main else _safe_id(self.fn.name))
             lines = (["#[aara(n = _zc_fuel)]"] if is_self_rec else []) + [f"fn {fn_name}({', '.join(params_out)}){ret_sig} {{"]
 
             self.m_arg = "&_m" if is_main else "_m"
@@ -2829,6 +2879,9 @@ class _FlatFnEmitter:
                 return self._emit_printf(expr.args[0].value, expr.args[1:])
             if cname == "sscanf" and len(expr.args) >= 2 and isinstance(expr.args[1], CStrLit):
                 return self._emit_sscanf(expr.args[0], expr.args[1].value, expr.args[2:])
+            # Devirtualize calls through specialized constant function-pointer parameters
+            if cname in self.const_fn_params:
+                cname = self.const_fn_params[cname]
             if cname in self.L.funcs:
                 callee = self.L.funcs[cname]
                 if self.scc_arm is not None and cname in self.L.fn_to_scc and self.L.fn_to_scc[cname][0] == self.scc_arm[0]:
@@ -2847,6 +2900,25 @@ class _FlatFnEmitter:
                         self.pre.append(call_s)
                         return "0i32", "i32"
                     return self._coerce(call_s, scc_ret, orig_rt), orig_rt
+                # Request closed-world specialization when passing constant function(s) to fn-ptr params
+                call_zc_name = _safe_id(cname)
+                if cname != "main" and cname not in self.L.fn_to_scc and cname not in self.L.self_rec_funcs:
+                    fp_idxs = self.L.fnptr_param_indices(cname)
+                    if fp_idxs:
+                        spec_pairs: List[Tuple[int, str]] = []
+                        for k in sorted(fp_idxs):
+                            if k < len(expr.args):
+                                a_k = expr.args[k]
+                                while isinstance(a_k, CCast):
+                                    a_k = a_k.expr
+                                if isinstance(a_k, CUnaryOp) and a_k.op == "&" and isinstance(a_k.operand, CIdent):
+                                    a_k = a_k.operand
+                                if isinstance(a_k, CIdent):
+                                    tgt = self.const_fn_params.get(a_k.name, a_k.name)
+                                    if tgt in self.L.funcs and tgt != "main":
+                                        spec_pairs.append((k, tgt))
+                        if spec_pairs:
+                            call_zc_name = self.L.request_fnptr_spec(cname, tuple(spec_pairs))
                 args_out = [self.m_arg]
                 if callee.ret_type.kind in ("struct", "union") and callee.ret_type.ptr_depth == 0 and not callee.ret_type.array_dims and cname not in self.L.fn_to_scc:
                     sr_sz = max(1, self.L.layout.sizeof_type(callee.ret_type))
@@ -2861,11 +2933,16 @@ class _FlatFnEmitter:
                     pt = self.L.layout.scalar_zc_type(callee.params[ai].type) if ai < len(callee.params) else at
                     args_out.append(self._coerce(av, at, pt))
                 rt = self.L.layout.scalar_zc_type(callee.ret_type)
-                call_s = f"{_safe_id(cname)}({', '.join(args_out)})"
+                call_s = f"{call_zc_name}({', '.join(args_out)})"
                 if rt == "void":
                     self.pre.append(call_s)
                     return "0i32", "i32"
                 return call_s, rt
+        # Also devirtualize `(*fp)(...)` when `fp` is a specialized const_fn_param
+        if isinstance(expr.callee, CUnaryOp) and expr.callee.op == "*" and isinstance(expr.callee.operand, CIdent):
+            pn = expr.callee.operand.name
+            if pn in self.const_fn_params and self.const_fn_params[pn] in self.L.funcs:
+                return self._emit_call(CCall(callee=CIdent(self.const_fn_params[pn]), args=expr.args))
         # Indirect call via `u32` function tag
         tag_v, tag_t = self._emit_expr(expr.callee)
         tag_u32 = self._coerce(tag_v, tag_t, "u32")
