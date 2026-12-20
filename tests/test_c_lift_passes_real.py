@@ -12,6 +12,7 @@ Verifies with zero `extern "C"`, zero `raw {}`, and zero stubs:
   5. Field-sensitive Andersen points-to solver (disjoint fields stay separate, NULL bit).
   6. Full cJSON.c + main: strict 114/114, ZC compilation and GCC bit-for-bit parity.
   7. Exact strtod decimal/binary64 rounding, subnormals, signed zero, overflow and endptr.
+  8. Positional, designated, nested and array C99 initializers against GCC.
 """
 
 from __future__ import annotations
@@ -365,8 +366,15 @@ def test_cjson_full_tu_differential_real() -> None:
 def test_strtod_exact_differential_real() -> None:
     """Exact decimal -> binary64 rounding, subnormals, signed zero, overflow and endptr."""
     fixture = REPO_ROOT / "tests" / "fixtures" / "strtod_gate.c"
-    _assert_lifted_differential(fixture.read_text(encoding="utf-8"), "strtod_gate.c", 2)
+    _assert_lifted_differential(fixture.read_text(encoding="utf-8"), "strtod_gate.c", 3)
     print("PASS test_strtod_exact_differential_real")
+
+
+def test_c99_initializers_differential_real() -> None:
+    """Designated, reordered, nested and positional initializers match GCC exactly."""
+    fixture = REPO_ROOT / "tests" / "fixtures" / "init_gate.c"
+    _assert_lifted_differential(fixture.read_text(encoding="utf-8"), "init_gate.c", 1)
+    print("PASS test_c99_initializers_differential_real")
 
 
 if __name__ == "__main__":
@@ -377,4 +385,5 @@ if __name__ == "__main__":
     test_arena_span_gate_real()
     test_cjson_full_tu_differential_real()
     test_strtod_exact_differential_real()
-    print("ALL 7/7 PASSED")
+    test_c99_initializers_differential_real()
+    print("ALL 8/8 PASSED")

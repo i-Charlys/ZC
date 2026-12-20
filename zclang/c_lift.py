@@ -33,7 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.c_lift_ast import (
     CAssign,
@@ -809,12 +809,12 @@ class CLifter:
         self._compute_referenced_decls()
         self._analyze_pass3_pools()
         self._analyze_struct_ptr_cycles()
+        self._analyze_identity_void_funcs()
         self._analyze_arena_users()
         self._analyze_span_copybacks()
         self._analyze_pass4_tagged_unions()
         self._analyze_pass4_callbacks()
         self._analyze_fn_ptr_fields()
-        self._analyze_identity_void_funcs()
         self._analyze_identity_struct_funcs()
         self._analyze_globals()
         self._analyze_pass1_params()
@@ -1975,7 +1975,7 @@ class CLifter:
         callback field is copied into an internal vtable.  This types storage only: an indirect
         call with no proven concrete target still raises `CLiftError` in `_emit_call`.
         """
-        names = set(self.funcs_by_name) | {"malloc", "calloc", "realloc", "free"}
+        names = (set(self.funcs_by_name) - self.identity_void_funcs) | {"malloc", "calloc", "realloc", "free"}
         self.fn_ptr_tags = {name: idx + 1 for idx, name in enumerate(sorted(names))}
         for st_name, st in self.structs_by_name.items():
             for f in st.fields:
@@ -1985,8 +1985,8 @@ class CLifter:
     def _analyze_identity_void_funcs(self) -> None:
         """Find `void *f(void *p) { return (void *)p; }` identity functions.
 
-        They are inlined at call sites so a byte span and a pool handle keep their distinct
-        representations.  The function itself is still emitted (no reachability/DCE filtering).
+        They are emitted as genuine ZC generic identities, preserving each argument's
+        representation without inlining or a hand-written monomorphic signature.
         """
         for fn_name, fn in self.funcs_by_name.items():
             if not fn.ret_type.is_void_ptr or len(fn.params) != 1 or fn.body is None:
@@ -3317,7 +3317,7 @@ class CLifter:
                         "            stop",
                         "        }",
                         "        ch := s[i]",
-                        "        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {",
+                        "        if ch == 32u8 || (ch >= 9u8 && ch <= 13u8) {",
                         "            i = i + 1i64",
                         "        } else {",
                         "            stop",
@@ -3397,7 +3397,7 @@ class CLifter:
                         "            stop",
                         "        }",
                         "        ch := s[i]",
-                        "        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {",
+                        "        if ch == 32u8 || (ch >= 9u8 && ch <= 13u8) {",
                         "            i = i + 1i64",
                         "        } else {",
                         "            stop",
@@ -3697,7 +3697,7 @@ class CLifter:
             pname = _safe_ident(fn.params[0].name)
             return "\n".join(
                 [
-                    f"fn {_safe_ident(fn.name)}({pname}: _ZcSpan) -> _ZcSpan {{",
+                    f"fn {_safe_ident(fn.name)}<T>({pname}: T) -> T {{",
                     f"    return {pname}",
                     "}",
                 ]
@@ -3879,7 +3879,7 @@ fn _zc_big_compare_scaled(n: &_ZcBig, r: &_ZcBig, a: i64, e: i64) -> i32 {
     _zc_big_compare(&aa, r)
 }
 
-fn _zc_big_ratio_round(n: &_ZcBig, r: &_ZcBig, a: i64, scale: i64) -> u64 {
+fn _zc_big_ratio_round(n: &_ZcBig, r: &_ZcBig, a: i64, scale: i64, sticky: bool) -> u64 {
     sh := a + scale
     aa := _zc_big_copy(n)
     bb := _zc_big_copy(r)
@@ -3907,7 +3907,7 @@ fn _zc_big_ratio_round(n: &_ZcBig, r: &_ZcBig, a: i64, scale: i64) -> u64 {
     }
     twice := _zc_big_mul_small(&rem, 2u64)
     cmp := _zc_big_compare(&twice, &bb)
-    if cmp > 0i32 || (cmp == 0i32 && (q & 1u64) != 0u64) {
+    if cmp > 0i32 || (cmp == 0i32 && (sticky || (q & 1u64) != 0u64)) {
         q = q + 1u64
     }
     q
@@ -3960,7 +3960,7 @@ fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
             stop
         }
         ch := s[i]
-        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+        if ch == 32u8 || (ch >= 9u8 && ch <= 13u8) {
             i = i + 1i64
         } else {
             stop
@@ -3976,7 +3976,8 @@ fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
     digits_before := 0i64
     digit_index := 0i64
     first_index := 0i64
-    sig_count := 0i64
+    stored_count := 0i64
+    sticky := false
     seen := false
     in_frac := false
     d := zeroed[_ZcBig]()
@@ -3999,12 +4000,13 @@ fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
                 first_index = current
             }
             if seen {
-                sig_count = sig_count + 1i64
-                if sig_count > 768i64 {
-                    _zc_big_trap(u64(sig_count))
+                if stored_count < 768i64 {
+                    stored_count = stored_count + 1i64
+                    d = _zc_big_mul_small(&d, 10u64)
+                    d = _zc_big_add_small(&d, u64(ch - 48u8))
+                } else if ch != 48u8 {
+                    sticky = true
                 }
-                d = _zc_big_mul_small(&d, 10u64)
-                d = _zc_big_add_small(&d, u64(ch - 48u8))
             }
             i = i + 1i64
         } else {
@@ -4068,7 +4070,7 @@ fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
         }
         return 0.0
     }
-    exp10 := sci + 1i64 - sig_count
+    exp10 := sci + 1i64 - stored_count
     n := _zc_big_copy(&d)
     r := _zc_big_from_u64(1u64)
     if exp10 > 0i64 {
@@ -4097,7 +4099,7 @@ fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
         _zc_big_trap(1u64)
     }
     if e_est >= -1022i64 {
-        q := _zc_big_ratio_round(&n, &r, exp10, 52i64 - e_est)
+        q := _zc_big_ratio_round(&n, &r, exp10, 52i64 - e_est, sticky)
         e := e_est
         if q < 4503599627370496u64 {
             _zc_big_trap(1u64)
@@ -4117,7 +4119,7 @@ fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
         }
         return _zc_f64_normal(q, e, neg)
     }
-    q := _zc_big_ratio_round(&n, &r, exp10, 1074i64)
+    q := _zc_big_ratio_round(&n, &r, exp10, 1074i64, sticky)
     if q >= 4503599627370496u64 {
         if q > 4503599627370496u64 {
             _zc_big_trap(1u64)
@@ -4131,6 +4133,16 @@ fn _zc_strtod_bytes_end(s: const u8[], end: &i64) -> f64 {
         return 0.0
     }
     _zc_f64_subnormal(q, neg)
+}
+
+fn _zc_strtod_bytes_end_span(s: const u8[], base: _ZcSpan, out: &_ZcSpan) -> f64 {
+    end := 0i64
+    value := _zc_strtod_bytes_end(s, &end)
+    out = _ZcSpan {
+        off: (base).off + end,
+        len: ((base).len > end ? (base).len - end : 0i64)
+    }
+    value
 }
 
 fn _zc_strtod_bytes(s: const u8[]) -> f64 {
@@ -5801,44 +5813,182 @@ class _FnEmitter:
             return self._resolve_cursor_expr(expr.expr)
         return None
 
-    def _emit_struct_init(self, st: CStructDecl, init: CExpr) -> str:
-        """Emit a C brace initializer as a typed ZC struct literal in declaration order."""
-        items = list(init.items) if isinstance(init, CInitList) else []
-        values: List[str] = []
-        for idx, f in enumerate(st.fields):
-            item = items[idx] if idx < len(items) else None
-            zty = self.L._struct_field_type_to_zc(st.name, f)
-            if item is None:
-                values.append(self.L._zero_value_for_zc_type(zty))
-            elif f.type.is_array and f.type.array_len is not None:
-                values.append(self._emit_array_init(f.type, item))
-            elif f.type.kind == "struct" and f.type.name in self.L.structs_by_name and isinstance(item, CInitList):
-                values.append(self._emit_struct_init(self.L.structs_by_name[f.type.name], item))
+    def _init_designator_parts(self, text: str) -> Tuple[Tuple[str, Any], ...]:
+        tokens = re.findall(r"\.[A-Za-z_]\w*|\[\d+\]|\[\?\]", text)
+        if not tokens or "".join(tokens) != text or "[?]" in tokens:
+            raise CLiftError(f"unsupported non-constant initializer designator `{text}`", filename=self.L.unit.filename)
+        parts: List[Tuple[str, Any]] = []
+        for token in tokens:
+            if token.startswith("."):
+                parts.append(("field", token[1:]))
             else:
-                value, _ = self._emit_expr_coerced(item, zty)
-                values.append(value)
-        fields_s = ", ".join(
-            f"{_safe_ident(f.name)}: {value}" for f, value in zip(st.fields, values)
-        )
-        return f"{_safe_ident(st.name)}{{ {fields_s} }}"
+                parts.append(("index", int(token[1:-1])))
+        return tuple(parts)
+
+    def _new_init_node(self, ty: CType) -> Dict[str, Any]:
+        if ty.is_array or ty.array_dims:
+            return {"kind": "array", "ty": ty, "values": {}, "literal": None}
+        if ty.kind == "struct" and ty.name in self.L.structs_by_name:
+            return {"kind": "struct", "ty": ty, "values": {}}
+        return {"kind": "scalar", "ty": ty, "value": None}
+
+    def _init_struct_fields(self, node: Dict[str, Any]) -> Tuple[CStructDecl, List[Any]]:
+        ty = node["ty"]
+        st = self.L.structs_by_name.get(ty.name)
+        if st is None:
+            raise CLiftError("initializer on an unknown struct type", filename=self.L.unit.filename)
+        return st, list(st.fields)
+
+    def _init_child(self, node: Dict[str, Any], part: Tuple[str, Any]) -> Tuple[Tuple[str, Any], Dict[str, Any], int]:
+        kind = node["kind"]
+        ty = node["ty"]
+        values: Dict[Tuple[str, Any], Dict[str, Any]] = node["values"]
+        if kind == "struct":
+            st, fields = self._init_struct_fields(node)
+            if part[0] == "field":
+                index = next((i for i, f in enumerate(fields) if f.name == part[1]), -1)
+            else:
+                index = int(part[1])
+            if index < 0 or index >= len(fields):
+                raise CLiftError(f"initializer designator `{part[1]}` is outside `{st.name}`", filename=self.L.unit.filename)
+            field = fields[index]
+            key = ("field", field.name)
+            child = values.get(key)
+            if child is None:
+                child = self._new_init_node(field.type)
+            return key, child, index + 1
+        if kind == "array":
+            if part[0] != "index":
+                raise CLiftError("field designator on an array initializer", filename=self.L.unit.filename)
+            index = int(part[1])
+            if index < 0 or (ty.array_len is not None and index >= ty.array_len):
+                raise CLiftError("array initializer index is out of bounds", filename=self.L.unit.filename)
+            key = ("index", index)
+            child = values.get(key)
+            if child is None:
+                child = self._new_init_node(ty.pointee())
+            return key, child, index + 1
+        raise CLiftError("initializer designator crosses a scalar value", filename=self.L.unit.filename)
+
+    def _assign_init_path(self, node: Dict[str, Any], parts: Tuple[Tuple[str, Any], ...], value: CExpr) -> None:
+        if not parts:
+            if node["kind"] == "scalar":
+                if isinstance(value, CInitList):
+                    if len(value.items) != 1 or value.designators:
+                        raise CLiftError("braces around a scalar initializer must contain one value", filename=self.L.unit.filename)
+                    value = value.items[0]
+                node["value"] = value
+                return
+            if isinstance(value, CInitList):
+                built = self._build_init_node(node["ty"], value)
+                node["values"] = built["values"]
+                node["literal"] = built.get("literal")
+                return
+            if node["kind"] == "array" and isinstance(value, CStrLit):
+                node["literal"] = value
+                return
+            raise CLiftError("scalar expression cannot initialize a struct or array", filename=self.L.unit.filename)
+        key, child, _ = self._init_child(node, parts[0])
+        values: Dict[Tuple[str, Any], Dict[str, Any]] = node["values"]
+        if len(parts) == 1 and key in values:
+            raise CLiftError("duplicate initializer designator requires explicit evaluation ordering", filename=self.L.unit.filename)
+        if node.get("literal") is not None:
+            raise CLiftError("string literal and element initializers cannot be mixed", filename=self.L.unit.filename)
+        values[key] = child
+        self._assign_init_path(child, parts[1:], value)
+
+    def _build_init_node(self, ty: CType, init: CInitList) -> Dict[str, Any]:
+        node = self._new_init_node(ty)
+        if node["kind"] == "scalar":
+            if len(init.items) != 1 or init.designators:
+                raise CLiftError("invalid scalar brace initializer", filename=self.L.unit.filename)
+            node["value"] = init.items[0]
+            return node
+        designators = init.designators
+        next_pos = 0
+        for item_index, value in enumerate(init.items):
+            text = designators[item_index] if item_index < len(designators) else None
+            if text is None:
+                parts: Tuple[Tuple[str, Any], ...] = (("index", next_pos),)
+            else:
+                parts = self._init_designator_parts(text)
+            key, _, following = self._init_child(node, parts[0])
+            if node["kind"] == "struct":
+                parts = (key,) + parts[1:]
+            next_pos = following
+            self._assign_init_path(node, parts, value)
+        return node
+
+    def _emit_init_node(self, node: Dict[str, Any], zty: Optional[str] = None) -> str:
+        kind = node["kind"]
+        ty: CType = node["ty"]
+        if kind == "scalar":
+            target = zty or self.L._ctype_to_zc_value(ty)
+            value = node.get("value")
+            if value is None:
+                return self.L._zero_value_for_zc_type(target)
+            emitted, _ = self._emit_expr_coerced(value, target)
+            return emitted
+        if kind == "struct":
+            st, fields = self._init_struct_fields(node)
+            values: Dict[Tuple[str, Any], Dict[str, Any]] = node["values"]
+            emitted_fields: List[str] = []
+            for field in fields:
+                field_zc_type = self.L._struct_field_type_to_zc(st.name, field)
+                child = values.get(("field", field.name))
+                if child is None:
+                    emitted = self.L._zero_value_for_zc_type(field_zc_type)
+                else:
+                    emitted = self._emit_init_node(child, field_zc_type)
+                emitted_fields.append(f"{_safe_ident(field.name)}: {emitted}")
+            return f"{_safe_ident(st.name)}{{ {', '.join(emitted_fields)} }}"
+        element_zc_type = self.L._ctype_to_zc_value(ty.pointee())
+        arr_len = ty.array_len
+        values = node["values"]
+        if arr_len is None:
+            arr_len = max((key[1] for key in values if key[0] == "index"), default=-1) + 1
+        literal = node.get("literal")
+        if literal is not None:
+            if element_zc_type not in ("i8", "u8") or not isinstance(literal, CStrLit):
+                raise CLiftError("unsupported array literal initializer", filename=self.L.unit.filename)
+            raw = literal.value.encode("utf-8") + b"\x00"
+            if len(raw) > arr_len:
+                raise CLiftError("string literal is longer than its destination array", filename=self.L.unit.filename)
+            items = [
+                _zc_int_lit((b - 256 if element_zc_type == "i8" and b >= 128 else b), element_zc_type)
+                for b in raw
+            ]
+        else:
+            items = []
+            for index in range(arr_len):
+                child = values.get(("index", index))
+                if child is None:
+                    items.append(self.L._zero_value_for_zc_type(element_zc_type))
+                else:
+                    items.append(self._emit_init_node(child, element_zc_type))
+        while len(items) < arr_len:
+            items.append(self.L._zero_value_for_zc_type(element_zc_type))
+        return "[" + ", ".join(items) + "]"
+
+    def _emit_struct_init(self, st: CStructDecl, init: CExpr) -> str:
+        """Emit positional and C99 designated initializers in declaration order."""
+        if not isinstance(init, CInitList):
+            raise CLiftError("struct initializer is not a brace list", filename=self.L.unit.filename)
+        return self._emit_init_node(self._build_init_node(CType.struct(st.name), init), _safe_ident(st.name))
 
     def _emit_array_init(self, ty: CType, init: CExpr) -> str:
+        if isinstance(init, CInitList):
+            return self._emit_init_node(self._build_init_node(ty, init))
         et = self.L._ctype_to_zc_value(ty.pointee())
         arr_len = ty.array_len or 0
         if isinstance(init, CStrLit) and et in ("i8", "u8"):
             raw = init.value.encode("utf-8") + b"\x00"
+            if len(raw) > arr_len:
+                raise CLiftError("string literal is longer than its destination array", filename=self.L.unit.filename)
             items = [
                 _zc_int_lit((b - 256 if (et == "i8" and b >= 128) else b), et)
-                for b in raw[:arr_len]
+                for b in raw
             ]
-            while len(items) < arr_len:
-                items.append(self.L._zero_value_for_zc_type(et))
-            return "[" + ", ".join(items) + "]"
-        if isinstance(init, CInitList):
-            items: List[str] = []
-            for it in init.items:
-                iv, _ = self._emit_expr_coerced(it, et)
-                items.append(iv)
             while len(items) < arr_len:
                 items.append(self.L._zero_value_for_zc_type(et))
             return "[" + ", ".join(items) + "]"
@@ -5861,8 +6011,14 @@ class _FnEmitter:
         if stmt.else_branch is not None:
             if isinstance(stmt.else_branch, CIf):
                 else_lines = self._emit_if(stmt.else_branch)
-                res.append(f"}} else {else_lines[0]}")
-                res.extend(else_lines[1:])
+                if else_lines and else_lines[0].startswith("if "):
+                    res.append(f"}} else {else_lines[0]}")
+                    res.extend(else_lines[1:])
+                else:
+                    res.append("} else {")
+                    for el in else_lines:
+                        res.append(f"    {el}")
+                    res.append("}")
             else:
                 else_lines = self._emit_stmt_as_block_lines(stmt.else_branch)
                 res.append("} else {")
@@ -7305,10 +7461,7 @@ class _FnEmitter:
                 return null_cmp
         # Handle `&&`, `||`, `!` directly in bool context
         if isinstance(expr, CBinOp) and expr.op in ("&&", "||"):
-            lb = self._emit_as_bool(expr.left)
-            rb = self._emit_as_bool(expr.right)
-            op_s = "and" if expr.op == "&&" else "or"
-            return f"({lb} {op_s} {rb})"
+            return self._emit_logical_binop(expr)[0]
         if isinstance(expr, CUnaryOp) and expr.op == "!" and not expr.is_postfix:
             return f"!({self._emit_as_bool(expr.operand)})"
         if isinstance(expr, CIdent) and expr.name in self.null_flag_vars:
@@ -7478,6 +7631,11 @@ class _FnEmitter:
                 return _safe_ident(expr.name), L.const_int_types[expr.name]
             if expr.name in L.fn_ptr_tags:
                 return _zc_int_lit(L.fn_ptr_tags[expr.name], "u32"), "u32"
+            if expr.name in L.identity_void_funcs:
+                raise CLiftError(
+                    f"address of generic identity `{expr.name}` cannot be represented as a C function pointer",
+                    filename=L.unit.filename,
+                )
             return _safe_ident(expr.name), "i64"
 
         # 3. `sizeof(...)`
@@ -7809,6 +7967,43 @@ class _FnEmitter:
             return f"_ZcSpan{{ off: {off}, len: {length} }}", "_ZcSpan"
         raise CLiftError(f"unsupported operator `{op}` on `_ZcSpan`", filename=self.L.unit.filename)
 
+    def _emit_logical_binop(self, expr: CBinOp) -> Tuple[str, str]:
+        """Emit C short-circuiting with right-hand effects inside a lazy ZC `if` branch."""
+        outer_pre = list(self.pre_stmts)
+        outer_post = list(self.post_stmts)
+        self.pre_stmts = []
+        self.post_stmts = []
+        left_zc = self._emit_as_bool(expr.left)
+        left_pre = list(self.pre_stmts)
+        left_post = list(self.post_stmts)
+        left_tmp = self.L._fresh("_logical_left")
+        outer_pre.extend(left_pre)
+        outer_pre.append(f"{left_tmp}: bool := {left_zc}")
+        outer_pre.extend(left_post)
+
+        self.pre_stmts = []
+        self.post_stmts = []
+        right_zc = self._emit_as_bool(expr.right)
+        right_pre = list(self.pre_stmts)
+        right_post = list(self.post_stmts)
+        self.pre_stmts = outer_pre
+        self.post_stmts = outer_post
+
+        right_lines = list(right_pre)
+        if right_pre or right_post:
+            right_tmp = self.L._fresh("_logical_right")
+            right_lines.append(f"{right_tmp}: bool := {right_zc}")
+            right_lines.extend(right_post)
+            right_lines.append(right_tmp)
+        else:
+            right_lines.append(right_zc)
+        indented = "\n".join(f"    {line}" for line in right_lines)
+        if expr.op == "&&":
+            text = f"(if {left_tmp} {{\n{indented}\n}} else {{\n    false\n}})"
+        else:
+            text = f"(if {left_tmp} {{\n    true\n}} else {{\n{indented}\n}})"
+        return text, "bool"
+
     def _emit_binop(self, expr: CBinOp) -> Tuple[str, str]:
         op = expr.op
 
@@ -7824,10 +8019,7 @@ class _FnEmitter:
 
         # Logical `&&` / `||`
         if op in ("&&", "||"):
-            lb = self._emit_as_bool(expr.left)
-            rb = self._emit_as_bool(expr.right)
-            zop = "and" if op == "&&" else "or"
-            return f"({lb} {zop} {rb})", "bool"
+            return self._emit_logical_binop(expr)
 
         # NULL comparisons
         if op in ("==", "!="):
@@ -8285,7 +8477,7 @@ class _FnEmitter:
                 cands = L.andersen.targets_for_field(expr.callee.field)
                 if len(cands) == 1:
                     tgt_name = next(iter(cands))
-                    if tgt_name in L.funcs_by_name:
+                    if tgt_name in L.funcs_by_name and tgt_name not in L.identity_void_funcs:
                         L.callbacks_defunctionalized += 1
                         tgt_fn = L.funcs_by_name[tgt_name]
                         call_args = [self._emit_expr(a)[0] for a in expr.args]
@@ -8296,7 +8488,8 @@ class _FnEmitter:
         cname = expr.callee.name
 
         if cname in L.identity_void_funcs and len(expr.args) == 1:
-            return self._emit_expr(expr.args[0])
+            arg_zc, arg_ty = self._emit_expr(expr.args[0])
+            return f"{_safe_ident(cname)}({arg_zc})", arg_ty
 
         # 1. Higher-order function call inside specialized `H__cb`: `pred(x, ctx)` -> `cb(x, &ctx)`
         if self.ho_spec is not None:
@@ -8546,15 +8739,10 @@ class _FnEmitter:
                         filename=L.unit.filename,
                     )
                 base_span = self.vars[input_expr.name].zc_name
-                end_tmp = L._fresh("_strtod_end")
-                val_tmp = L._fresh("_strtod_val")
-                self.pre_stmts.append(f"{end_tmp}: i64 := 0i64")
-                self.pre_stmts.append(f"{val_tmp}: f64 := _zc_strtod_bytes_end({sv}, &{end_tmp})")
-                self.pre_stmts.append(
-                    f"{target_zc} = _ZcSpan{{ off: ({base_span}).off + {end_tmp}, "
-                    f"len: (({base_span}).len > {end_tmp} ? ({base_span}).len - {end_tmp} : 0i64) }}"
-                )
-                return (f"f32({val_tmp})", "f32") if cname == "strtof" else (val_tmp, "f64")
+                target_var = self.vars.get(target_expr.name) if isinstance(target_expr, CIdent) else None
+                out_ref = target_zc if (target_var is not None and target_var.is_ref) else f"&{target_zc}"
+                value = f"_zc_strtod_bytes_end_span({sv}, {base_span}, {out_ref})"
+                return (f"f32({value})", "f32") if cname == "strtof" else (value, "f64")
             return (f"f32(_zc_strtod_bytes({sv}))", "f32") if cname == "strtof" else (f"_zc_strtod_bytes({sv})", "f64")
         if cname == "sscanf":
             ss = self._try_emit_sscanf(expr.args)

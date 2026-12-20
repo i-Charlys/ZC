@@ -8,6 +8,13 @@ static void check(const char *s, double expected) {
     printf("%d|%d|%lld|%.17g|%.17g\n", v == expected ? 1 : 0, negzero, (long long)(end - s), v, expected);
 }
 
+static void short_circuit(const char *s, int evaluate) {
+    char *end = (char *)s;
+    double v = 0.0;
+    int hit = evaluate && ((v = strtod(s, &end)) == 1.0);
+    printf("sc=%d|%d|%lld|%.17g\n", hit, evaluate, (long long)(end - s), v);
+}
+
 int main(void) {
     check("0.0", 0.0);
     check("-0.0", -0.0);
@@ -24,6 +31,37 @@ int main(void) {
     check("1e-400", 0.0);
     check("1e400", 1.0 / 0.0);
     check("  -12.5e+2xyz", -1250.0);
+    check("\v\f -12.5e+2xyz", -1250.0);
     check("1e+", 1.0);
+    {
+        char long_a[1024];
+        char long_inf[1024];
+        char long_round[2048];
+        int k = 0;
+        long_a[k++] = '0';
+        long_a[k++] = '.';
+        long_a[k++] = '1';
+        while (k < 803) long_a[k++] = '0';
+        long_a[k++] = '1';
+        long_a[k] = 0;
+        check(long_a, 0.1);
+        k = 0;
+        long_inf[k++] = '1';
+        while (k < 801) long_inf[k++] = '0';
+        long_inf[k] = 0;
+        check(long_inf, 1.0 / 0.0);
+        k = 0;
+        long_round[k++] = '1';
+        long_round[k++] = '.';
+        while (k < 768) long_round[k++] = '0';
+        long_round[k++] = '1';
+        while (k < 1569) long_round[k++] = '0';
+        long_round[k++] = '1';
+        long_round[k] = 0;
+        check(long_round, 1.0);
+    }
+    short_circuit("1.0", 0);
+    short_circuit("1.0", 1);
+    short_circuit("2.0", 1);
     return 0;
 }
