@@ -9868,6 +9868,32 @@ class _FnEmitter:
                         call_args = [self._emit_expr(a)[0] for a in expr.args]
                         ret_ty = "_ZcSpan" if tgt_name in L.span_returns else L._ctype_to_zc_value(tgt_fn.ret_type)
                         return f"{_safe_ident(tgt_name)}({', '.join(call_args)})", ret_ty
+                elif len(cands) > 1:
+                    valid_cands = [
+                        t for t in sorted(cands)
+                        if t in L.funcs_by_name and t not in L.identity_void_funcs and t in L.fn_ptr_tags
+                    ]
+                    if len(valid_cands) == len(cands):
+                        tag_zc, _ = self._emit_member_access(expr.callee)
+                        call_args = [self._emit_expr(a)[0] for a in expr.args]
+                        first_fn = L.funcs_by_name[valid_cands[0]]
+                        ret_ty = "_ZcSpan" if valid_cands[0] in L.span_returns else L._ctype_to_zc_value(first_fn.ret_type)
+                        tmp_ret = L._fresh("_df_res")
+                        if ret_ty != "void":
+                            self.pre_stmts.append(f"{tmp_ret}: {ret_ty} := {L._zero_value_for_zc_type(ret_ty)}")
+                        sw_lines = [f"switch {tag_zc} {{"]
+                        for tgt_name in valid_cands:
+                            tag_id = L.fn_ptr_tags[tgt_name]
+                            call_s = f"{_safe_ident(tgt_name)}({', '.join(call_args)})"
+                            if ret_ty != "void":
+                                sw_lines.append(f"    {tag_id}u32 => {{ {tmp_ret} = {call_s} }}")
+                            else:
+                                sw_lines.append(f"    {tag_id}u32 => {{ {call_s} }}")
+                        sw_lines.append("    _ => {}")
+                        sw_lines.append("}")
+                        self.pre_stmts.extend(sw_lines)
+                        L.callbacks_defunctionalized += 1
+                        return (tmp_ret if ret_ty != "void" else "0i32"), ret_ty
             raise CLiftError("indirect function-pointer call could not be defunctionalized", filename=L.unit.filename)
 
         cname = expr.callee.name
