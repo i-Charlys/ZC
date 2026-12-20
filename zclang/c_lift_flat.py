@@ -2581,9 +2581,9 @@ class _FlatFnEmitter:
             ct = self._infer_ctype(expr.expr) if expr.expr is not None else None
             return f"{self.L.layout.sizeof_type(ct) if ct is not None else 8}u64", "u64"
         if isinstance(expr, COffsetof):
-            fi = self.L.layout.field_info(expr.target_type, expr.field_name)
+            fi = self.L.layout.field_info(expr.target_type, expr.field)
             if fi is None:
-                raise CLiftError(f"offsetof unknown field `{expr.field_name}`", filename=self.L.unit.filename)
+                raise CLiftError(f"offsetof unknown field `{expr.field}`", filename=self.L.unit.filename)
             return f"{fi[0]}u64", "u64"
         if isinstance(expr, CUnaryOp):
             if expr.op == "&":
