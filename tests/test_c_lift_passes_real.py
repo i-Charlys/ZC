@@ -159,8 +159,56 @@ void init_io(struct IO *io) {
     print("PASS test_strides_vtables_and_andersen")
 
 
+def test_fn_arena_threading_real() -> None:
+    """`fn_arena` fixpoint: `main` owns `_ZcArena`, every allocating callee borrows it."""
+    from zclang.c_lift import lift_c_source
+
+    c_src = """
+typedef unsigned long size_t;
+typedef struct Hooks Hooks;
+struct Hooks {
+    void *(*allocate)(size_t size);
+    void (*deallocate)(void *p);
+};
+static void *my_alloc(size_t n) { return malloc(n); }
+static void my_free(void *p) { free(p); }
+static int plain(int x) { return x + 1; }
+static int consume(Hooks *h, int n) {
+    int *p = (int *)h->allocate(4 * n);
+    int s = 0;
+    for (int i = 0; i < n; i++) { p[i] = i * 2; s += p[i]; }
+    h->deallocate(p);
+    return s;
+}
+static int outer(Hooks *h) { return consume(h, 4) + consume(h, 8); }
+int main(void) {
+    Hooks h;
+    h.allocate = my_alloc;
+    h.deallocate = my_free;
+    return outer(&h);
+}
+"""
+    res = lift_c_source(c_src, filename="arena_thread.c")
+    zc = res.zc_source
+    assert res.report.raw_count == 0
+    # The arena instance is owned by `main`, with offset 0 reserved for `NULL`.
+    assert "_zc_arena: _ZcArena := zeroed[_ZcArena]()" in zc
+    assert "_zc_arena.bump = 16i64" in zc
+    # Allocating callees borrow it, transitively (`outer` only reaches it through `consume`).
+    assert "fn consume(_zc_arena: &_ZcArena," in zc
+    assert "fn outer(_zc_arena: &_ZcArena," in zc
+    # Call sites thread the borrow, and `main` passes a reference to its own instance.
+    assert "consume(_zc_arena," in zc
+    assert "outer(&_zc_arena," in zc or "outer(_zc_arena," in zc
+    # Non-allocating leaves keep a clean signature (no borrowed arena).
+    assert "fn plain(x: i32) -> i32 {" in zc
+    assert "fn my_alloc(_zc_arena: &_ZcArena," in zc
+    print("PASS test_fn_arena_threading_real")
+
+
 if __name__ == "__main__":
     test_zc_arena_real()
     test_zc_file_cursor_real()
     test_strides_vtables_and_andersen()
-    print("ALL 3/3 PASSED")
+    test_fn_arena_threading_real()
+    print("ALL 4/4 PASSED")

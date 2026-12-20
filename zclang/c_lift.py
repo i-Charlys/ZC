@@ -674,6 +674,7 @@ class CLifter:
         # Pass 3: Poolization & local malloc
         self.pools: Dict[str, PoolInfo] = {}
         self.cyclic_ptr_fields: Dict[str, Set[str]] = {}
+        self.fn_needs_arena: Set[str] = set()
         self.fn_pools: Dict[str, List[str]] = {}  # fn_name -> ordered list of pool struct names needed
 
         # Pass 4: Tagged unions & void* callback defunctionalization
@@ -744,6 +745,7 @@ class CLifter:
         self._compute_referenced_decls()
         self._analyze_pass3_pools()
         self._analyze_struct_ptr_cycles()
+        self._analyze_arena_users()
         self._analyze_pass4_tagged_unions()
         self._analyze_pass4_callbacks()
         self._analyze_globals()
@@ -1062,6 +1064,50 @@ class CLifter:
     # ------------------------------------------------------------------
     # Pass 3 Analysis: Recursive Pointer-Graph Poolization
     # ------------------------------------------------------------------
+
+    def _analyze_arena_users(self) -> None:
+        """Fixpoint `fn_needs_arena`: functions that allocate in `_ZcArena` or use `_ZcSpan`.
+
+        Mirrors `fn_pools`/`fn_mut_globals`: the arena is a mutable local owned by `main` (ZC has
+        no module-level mutable globals), so every function that touches it must receive
+        `_zc_arena: &_ZcArena` and every call site must thread it.
+        """
+        direct: Set[str] = set()
+        for fn_name, fn in self.funcs_by_name.items():
+            for e in _walk_exprs_in_stmt(fn.body):
+                if not isinstance(e, CCall):
+                    continue
+                callee = e.callee
+                if isinstance(callee, CIdent):
+                    if callee.name in ("malloc", "calloc", "realloc", "free"):
+                        direct.add(fn_name)
+                        break
+                elif isinstance(callee, CMember):
+                    if classify_allocator_field(callee.field) is not None:
+                        direct.add(fn_name)
+                        break
+
+        call_edges: Dict[str, Set[str]] = {n: set() for n in self.funcs_by_name}
+        for fn_name, fn in self.funcs_by_name.items():
+            for e in _walk_exprs_in_stmt(fn.body):
+                if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in self.funcs_by_name:
+                    call_edges[fn_name].add(e.callee.name)
+
+        needs = set(direct)
+        changed = True
+        while changed:
+            changed = False
+            for fn_name, callees in call_edges.items():
+                if fn_name in needs:
+                    continue
+                if callees & needs:
+                    needs.add(fn_name)
+                    changed = True
+        # Pool free functions are rewritten to an O(1) pool reset (fixed 2-parameter signature),
+        # so they never take the borrowed arena even though their C body calls `free`.
+        for pool in self.pools.values():
+            needs -= pool.free_fn_names
+        self.fn_needs_arena = needs
 
     def _analyze_struct_ptr_cycles(self) -> None:
         """Fields `S.f: T *` that close a cycle in the struct pointer graph.
@@ -3385,6 +3431,9 @@ class _FnEmitter:
         self.ret_zc_type = self._compute_ret_zc_type()
         # Recursion fuel param name (if synthesized)
         self.fuel_param: Optional[str] = "_fuel" if fn.name in self.L.fn_needs_fuel else None
+        # `_ZcArena` threading: `main` owns the instance, everyone else borrows it
+        self.uses_arena: bool = fn.name in self.L.fn_needs_arena
+        self.arena_ref: str = "_zc_arena" if (self.uses_arena and not self.is_main) else "&_zc_arena"
         # Pending hoisted statements emitted before/after the current statement
         self.pre_stmts: List[str] = []
         self.post_stmts: List[str] = []
@@ -3465,6 +3514,10 @@ class _FnEmitter:
             for ps in L.fn_pools.get(fn.name, []):
                 pool = L.pools[ps]
                 params_out.append(f"{pool.pool_param_name}: &{pool.pool_struct_name}")
+
+        # 1b. Arena parameter (borrowed from `main`, which owns the only instance)
+        if not self.is_main and self.uses_arena:
+            params_out.append("_zc_arena: &_ZcArena")
 
         # 2. Lifted mutable global parameters (for non-main functions accessing mutable globals)
         if not self.is_main:
@@ -3612,6 +3665,11 @@ class _FnEmitter:
 
         # 5. Main function allocates local pools and mutable globals!
         if self.is_main:
+            if self.uses_arena:
+                # Offset 0 stays reserved so `NULL` (`off == 0`) is never a valid allocation.
+                L.needs_arena = True
+                body_lines.append("_zc_arena: _ZcArena := zeroed[_ZcArena]()")
+                body_lines.append("_zc_arena.bump = 16i64")
             for ps in L.fn_pools.get(fn.name, []):
                 pool = L.pools[ps]
                 body_lines.append(f"{pool.pool_param_name} := zeroed[{pool.pool_struct_name}]()")
@@ -6487,18 +6545,18 @@ class _FnEmitter:
                     raw_args = [self._emit_expr(a)[0] for a in expr.args]
                     if akind == "malloc":
                         sz_e = raw_args[-1] if raw_args else "0"
-                        return f"_zc_arena_alloc_off(&_zc_arena, i64({sz_e}))", "i64"
+                        return f"_zc_arena_alloc_off({self.arena_ref}, i64({sz_e}))", "i64"
                     if akind == "calloc":
                         c_e = raw_args[-2] if len(raw_args) >= 2 else "1"
                         sz_e = raw_args[-1] if raw_args else "0"
-                        return f"_zc_arena_calloc_off(&_zc_arena, i64({c_e}), i64({sz_e}))", "i64"
+                        return f"_zc_arena_calloc_off({self.arena_ref}, i64({c_e}), i64({sz_e}))", "i64"
                     if akind == "realloc":
                         p_e = raw_args[1] if len(raw_args) >= 3 else (raw_args[0] if raw_args else "-1")
                         sz_e = raw_args[-1] if raw_args else "0"
-                        return f"_zc_arena_realloc_off(&_zc_arena, i64({p_e}), 0i64, i64({sz_e}))", "i64"
+                        return f"_zc_arena_realloc_off({self.arena_ref}, i64({p_e}), 0i64, i64({sz_e}))", "i64"
                     if akind == "free":
                         p_e = raw_args[-1] if raw_args else "-1"
-                        return f"_zc_arena_free_off(&_zc_arena, i64({p_e}), 0i64)", "void"
+                        return f"_zc_arena_free_off({self.arena_ref}, i64({p_e}), 0i64)", "void"
                 # Patch 6: Field-sensitive Andersen closed-world singleton devirtualization
                 cands = L.andersen.targets_for_field(expr.callee.field)
                 if len(cands) == 1:
@@ -6762,24 +6820,24 @@ class _FnEmitter:
             L.needs_arena = True
             L.malloc_eliminated += 1
             sz, _ = self._emit_expr_coerced(expr.args[0], "i64")
-            return f"_zc_arena_alloc_off(&_zc_arena, {sz})", "i64"
+            return f"_zc_arena_alloc_off({self.arena_ref}, {sz})", "i64"
         if cname == "calloc" and len(expr.args) == 2:
             L.needs_arena = True
             L.malloc_eliminated += 1
             cnt, _ = self._emit_expr_coerced(expr.args[0], "i64")
             sz, _ = self._emit_expr_coerced(expr.args[1], "i64")
-            return f"_zc_arena_calloc_off(&_zc_arena, {cnt}, {sz})", "i64"
+            return f"_zc_arena_calloc_off({self.arena_ref}, {cnt}, {sz})", "i64"
         if cname == "realloc" and len(expr.args) == 2:
             L.needs_arena = True
             L.malloc_eliminated += 1
             p, _ = self._emit_expr_coerced(expr.args[0], "i64")
             sz, _ = self._emit_expr_coerced(expr.args[1], "i64")
-            return f"_zc_arena_realloc_off(&_zc_arena, {p}, 0i64, {sz})", "i64"
+            return f"_zc_arena_realloc_off({self.arena_ref}, {p}, 0i64, {sz})", "i64"
         if cname == "free" and len(expr.args) == 1:
             L.needs_arena = True
             L.malloc_eliminated += 1
             p, _ = self._emit_expr_coerced(expr.args[0], "i64")
-            return f"_zc_arena_free_off(&_zc_arena, {p}, 0i64)", "void"
+            return f"_zc_arena_free_off({self.arena_ref}, {p}, 0i64)", "void"
         # Patch 5: Pure-ZC `_ZcFileCursor` stdio lowering (exact C11 eof_flag/unget_ch parity)
         if cname == "fread" and len(expr.args) == 4:
             L.needs_file_cursor = True
@@ -6849,6 +6907,10 @@ class _FnEmitter:
         for ps in L.fn_pools.get(cname, []):
             pool = L.pools[ps]
             args_out.append(f"&{pool.pool_param_name}")
+
+        # 3a-bis. Thread the borrowed arena
+        if cname in L.fn_needs_arena:
+            args_out.append(self.arena_ref)
 
         # 3b. Thread mutable global parameters
         for gname in L.fn_mut_globals.get(cname, []):
