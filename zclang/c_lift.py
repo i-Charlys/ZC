@@ -1193,9 +1193,19 @@ class CLifter:
             if expr.target_type.kind == "struct" and expr.target_type.ptr_depth == 1 and expr.target_type.name:
                 target_cast_struct = expr.target_type.name
             inner = expr.expr
-        if not isinstance(inner, CCall) or not isinstance(inner.callee, CIdent):
+        while isinstance(inner, CComma) and inner.exprs:
+            # `STBTT_malloc(x, u)` expands to `((void)(u), malloc(x))`: the allocation is the
+            # trailing operand of the comma expression.
+            inner = inner.exprs[-1]
+        if not isinstance(inner, CCall):
             return None
-        cname = inner.callee.name
+        if isinstance(inner.callee, CIdent):
+            cname = inner.callee.name
+        elif isinstance(inner.callee, CMember):
+            # Allocator vtable slot: `hooks->allocate(...)`, `alc->malloc(...)`.
+            cname = inner.callee.field
+        else:
+            return None
         if cname == "malloc" and len(inner.args) == 1:
             arg = inner.args[0]
             if isinstance(arg, CSizeof) and arg.target_type is not None:
@@ -1211,6 +1221,16 @@ class CLifter:
                     return a1.target_type.name
             if a0 == 1 and target_cast_struct is not None:
                 return target_cast_struct
+        # Allocator-shaped calls: `(S *)hooks->allocate(sizeof(S))`, `(S *)STBTT_malloc(n, ctx)`,
+        # `(S *)stbtt__hheap_alloc(&hh, sizeof(*z), userdata)`. The struct is named either by the
+        # cast target or by a `sizeof(S)` argument; the callee name must look like an allocator so
+        # a plain cast (`(S *)&x`) is never mistaken for an allocation.
+        if target_cast_struct is not None and "alloc" in cname.lower():
+            for a in inner.args:
+                if isinstance(a, CSizeof) and a.target_type is not None:
+                    if a.target_type.kind == "struct" and a.target_type.name == target_cast_struct:
+                        return target_cast_struct
+            return target_cast_struct
         return None
 
     def _is_pure_free_func(self, fn: CFuncDecl, struct_name: str) -> bool:
