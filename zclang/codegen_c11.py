@@ -678,6 +678,8 @@ class _C11Codegen:
         )
         self._wire_helpers_emitted: Set[str] = set()
         self.uses_magic_div_simd: bool = False
+        self.uses_mmu_arena: bool = False
+        self._cur_fn_has_mmu_b: bool = False
         self._apa_helpers_needed: Set[str] = set()
         self._apa_certs: Dict[str, Dict[str, Any]] = {}
         self._all_fn_defs_by_name: Dict[str, FnDef] = {
@@ -3303,6 +3305,8 @@ class _C11Codegen:
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
         lines.append('#include "zclang_rt.h"')
+        if self.uses_mmu_arena:
+            lines.append('#include "zc_mmu_arena.h"')
         if self.uses_dag_wire_validator:
             lines.append('#include "zc_zerocopy_validator_gen.h"')
         if self.uses_gpu_runtime:
@@ -4417,6 +4421,110 @@ class _C11Codegen:
         self._last_line_directive = key
         self._stmts.append(directive)
 
+    def _count_ast_stmts(self, node: Any, limit: int = 25) -> int:
+        count = 0
+        stack: List[Any] = [node]
+        while stack and count < limit:
+            cur = stack.pop()
+            if isinstance(cur, Block):
+                count += len(cur.stmts)
+                for st in cur.stmts:
+                    stack.append(st)
+                if cur.tail_expr is not None:
+                    stack.append(cur.tail_expr)
+            elif isinstance(cur, IfExpr):
+                stack.append(cur.then_block)
+                if cur.else_branch is not None:
+                    stack.append(cur.else_branch)
+            elif isinstance(cur, (ForStmt, WhileStmt, RegionExpr, RawBlockExpr)):
+                stack.append(cur.body)
+            elif isinstance(cur, MatchExpr):
+                for arm in cur.arms:
+                    stack.append(arm.body)
+            elif isinstance(cur, ExprStmt):
+                stack.append(cur.expr)
+            elif isinstance(cur, LetStmt):
+                stack.append(cur.init)
+            elif isinstance(cur, AssignStmt):
+                stack.append(cur.value)
+        return count
+
+    def _fn_uses_mmu_ops(self, fdef: FnDef) -> bool:
+        stack: List[Any] = [fdef.body]
+        while stack:
+            cur = stack.pop()
+            if cur is None:
+                continue
+            if isinstance(cur, CallExpr):
+                ct = self.tc.call_targets.get(id(cur))
+                if ct is not None and ct.kind == "builtin" and (ct.name.startswith("mmu_ld_") or ct.name.startswith("mmu_st_")):
+                    return True
+                stack.append(cur.callee)
+                stack.extend(cur.args)
+            elif isinstance(cur, Block):
+                stack.extend(cur.stmts)
+                if cur.tail_expr is not None:
+                    stack.append(cur.tail_expr)
+            elif isinstance(cur, IfExpr):
+                stack.append(cur.cond)
+                stack.append(cur.then_block)
+                if cur.else_branch is not None:
+                    stack.append(cur.else_branch)
+                for ci in cur.cond_inits:
+                    stack.append(ci.init)
+            elif isinstance(cur, (ForStmt, WhileStmt)):
+                stack.append(cur.body)
+                if isinstance(cur, WhileStmt):
+                    stack.append(cur.cond)
+                else:
+                    stack.append(cur.start)
+                    stack.append(cur.end)
+            elif isinstance(cur, MatchExpr):
+                stack.append(cur.scrutinee)
+                for arm in cur.arms:
+                    stack.append(arm.body)
+            elif isinstance(cur, (RegionExpr, RawBlockExpr)):
+                stack.append(cur.body)
+            elif isinstance(cur, ExprStmt):
+                stack.append(cur.expr)
+            elif isinstance(cur, LetStmt):
+                stack.append(cur.init)
+            elif isinstance(cur, AssignStmt):
+                stack.append(cur.target)
+                stack.append(cur.value)
+            elif isinstance(cur, ReturnStmt):
+                stack.append(cur.value)
+            elif isinstance(cur, BinExpr):
+                stack.append(cur.left)
+                stack.append(cur.right)
+            elif isinstance(cur, UnaryExpr):
+                stack.append(cur.operand)
+            elif isinstance(cur, TernaryExpr):
+                stack.append(cur.cond)
+                stack.append(cur.then_expr)
+                stack.append(cur.else_expr)
+            elif isinstance(cur, CastExpr):
+                stack.append(cur.expr)
+            elif isinstance(cur, IndexExpr):
+                stack.append(cur.target)
+                stack.append(cur.index)
+            elif isinstance(cur, SubSliceExpr):
+                stack.append(cur.target)
+                stack.append(cur.start)
+                stack.append(cur.end)
+            elif isinstance(cur, (FieldExpr, TupleIndexExpr)):
+                stack.append(cur.target)
+            elif isinstance(cur, (TupleExpr, ArrayLitExpr, VarArrayLitExpr)):
+                stack.extend(cur.elems)
+            elif isinstance(cur, StructLitExpr):
+                for _, fe in cur.fields:
+                    stack.append(fe)
+            elif isinstance(cur, ChainedCmpExpr):
+                stack.extend(cur.operands)
+            elif isinstance(cur, TryExpr):
+                stack.append(cur.expr)
+        return False
+
     def _emit_fn(self, fdef: FnDef) -> None:
         finfo = self.tc.fns[fdef.name]
         fn_qr = self.qr.functions[fdef.name]
@@ -4613,14 +4721,15 @@ class _C11Codegen:
             and self.backend != "compcert"
         )
 
+        rec_stmts_25 = self._count_ast_stmts(fdef.body, 25)
         use_inline = memo_split or (
             not self._cur_is_recursive
             and fdef.name != "main"
             and fdef.extern_abi is None
             and fdef.name not in self._first_class_fns
             and (
-                (not fn_needs_env and len(fdef.body.stmts) <= 24)
-                or (not needs_reg and len(fdef.body.stmts) <= 8)
+                (not fn_needs_env and rec_stmts_25 <= 24)
+                or (not needs_reg and rec_stmts_25 <= 8)
             )
         )
         inline_kw = "inline " if use_inline else ""
@@ -4640,6 +4749,12 @@ class _C11Codegen:
             self._emit_line(f"(void){vb.c_name};")
             if isinstance(vb.ty, VarArrayTy) and vb.mult == Mult.ONE and vb.unboxed_view_mode is None and not vb.is_pointer_param:
                 self._cleanup_stack[0].append(_ScopeCleanup(kind="any_arr", c_expr=vb.c_name))
+
+        self._cur_fn_has_mmu_b = self._fn_uses_mmu_ops(fdef)
+        if self._cur_fn_has_mmu_b:
+            self.uses_mmu_arena = True
+            self._emit_line("uint8_t * ZC_RESTRICT zc_mmu_b = zc_mmu_arena_base_ptr;")
+            self._emit_line("(void)zc_mmu_b;")
 
         self._fn_caller_reg_var = None
         self._fn_region_var = None
@@ -16702,6 +16817,30 @@ class _C11Codegen:
         if bname in _WIRE_WRITE_INFO:
             val_c, storer_c, width = _WIRE_WRITE_INFO[bname]
             return self._emit_slice_write(expr.args[0], expr.args[1], expr.args[2], width, val_c, storer_c, id(expr))
+
+        if bname == "mmu_arena_init":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_arena_init();")
+            if self._cur_fn_has_mmu_b:
+                self._emit_line("zc_mmu_b = zc_mmu_arena_base_ptr;")
+            return "0u"
+
+        if bname == "mmu_arena_close":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_arena_close();")
+            return "0u"
+
+        if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64"):
+            self.uses_mmu_arena = True
+            off_c = self._emit_expr(expr.args[0])
+            return f"zc_{bname}(zc_mmu_b, (uint32_t)({off_c}))"
+
+        if bname in ("mmu_st_u8", "mmu_st_u16", "mmu_st_u32", "mmu_st_u64"):
+            self.uses_mmu_arena = True
+            off_c = self._emit_expr(expr.args[0])
+            val_c = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_{bname}(zc_mmu_b, (uint32_t)({off_c}), ({val_c}));")
+            return "0u"
 
         if bname in ("slice", "mut_slice"):
             res_ty = self.tc.type_of(expr)

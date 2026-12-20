@@ -431,6 +431,76 @@ int main(void) {
     )
 
 
+def test_flat_mmu_null_and_oob_traps() -> None:
+    _check_flat_trap(
+        "mmu_null_struct_deref",
+        """
+#include <stdint.h>
+struct S {
+    uint64_t a;
+    uint64_t b;
+    int c;
+};
+int main(void) {
+    struct S *p = (struct S *)0;
+    return p->c;
+}
+""",
+    )
+    _check_flat_trap(
+        "mmu_neg_underflow",
+        """
+#include <stdlib.h>
+#include <stdint.h>
+int main(void) {
+    volatile unsigned char *p = (unsigned char *)malloc(64);
+    p[-1000000] = 7;
+    return 0;
+}
+""",
+    )
+    _check_flat_trap(
+        "mmu_heap_oob",
+        """
+#include <stdlib.h>
+int main(void) {
+    volatile unsigned char *p = (unsigned char *)malloc(64);
+    p[800000] = 1;
+    return 0;
+}
+""",
+    )
+    gt4g_src = """
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+int main(void) {
+    void *huge = malloc(0x100000010ULL);
+    int *ok = (int *)malloc(64);
+    if (ok) ok[0] = 42;
+    printf("huge_null=%d ok=%d v=%d\\n", huge == 0, ok != 0, ok ? ok[0] : -1);
+    free(ok);
+    return 0;
+}
+"""
+    zc_src = lift_c_flat_source(gt4g_src, filename="mmu_malloc_gt_4g.c")
+    assert "raw {" not in zc_src and "raw{" not in zc_src
+    assert 'extern "C"' not in zc_src
+    with tempfile.TemporaryDirectory(prefix="zc_flat_mmu_gt4g_") as td:
+        d = pathlib.Path(td)
+        zf = d / "mmu_malloc_gt_4g.zc"
+        zb = d / "mmu_malloc_gt_4g_zc"
+        zf.write_text(zc_src, encoding="utf-8")
+        comp = subprocess.run(
+            [str(ROOT / "bin" / "zc"), "--strict-syntax", str(zf), "-o", str(zb)],
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, f"mmu_malloc_gt_4g compile failed:\n{comp.stderr}"
+        zc_out = subprocess.check_output([str(zb)], text=True)
+        assert zc_out == "huge_null=1 ok=1 v=42\n", f"unexpected output: {zc_out!r}"
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -442,6 +512,7 @@ def main() -> int:
         test_flat_runtime_traps,
         test_flat_audit2_edge_cases,
         test_flat_audit3_switch_continue_and_local_static,
+        test_flat_mmu_null_and_oob_traps,
     ]
     for fn in tests:
         fn()
