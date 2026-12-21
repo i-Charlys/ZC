@@ -4316,22 +4316,27 @@ class FlatLifter:
             addr = _align_up(self.static_cursor, al)
             self.static_cursor = _align_up(addr + sz, 8)
             self.globals[gv.name] = (addr, gty)
-            if gv.name == "stdin":
+            if gv.name in ("stdin", "__stdinp"):
                 self.global_inits.append(f"mmu_st_u32({addr}u32, 1u32)")
-            elif gv.name == "stdout":
+            elif gv.name in ("stdout", "__stdoutp"):
                 self.global_inits.append(f"mmu_st_u32({addr}u32, 2u32)")
-            elif gv.name == "stderr":
+            elif gv.name in ("stderr", "__stderrp"):
                 self.global_inits.append(f"mmu_st_u32({addr}u32, 3u32)")
+        _stdio_map = {
+            "stdin": 1, "__stdinp": 1,
+            "stdout": 2, "__stdoutp": 2,
+            "stderr": 3, "__stderrp": 3,
+        }
         _used_stdio: Set[str] = set()
         for _fn in self.funcs.values():
             if _fn.body is not None:
                 for _e in _walk_exprs(_fn.body):
-                    if isinstance(_e, CIdent) and _e.name in ("stdin", "stdout", "stderr"):
+                    if isinstance(_e, CIdent) and _e.name in _stdio_map:
                         _used_stdio.add(_e.name)
         for _gv in self.unit.globals:
-            if isinstance(_gv.init, CIdent) and _gv.init.name in ("stdin", "stdout", "stderr"):
+            if isinstance(_gv.init, CIdent) and _gv.init.name in _stdio_map:
                 _used_stdio.add(_gv.init.name)
-        for _stdio_nm, _stdio_h in (("stdin", 1), ("stdout", 2), ("stderr", 3)):
+        for _stdio_nm, _stdio_h in _stdio_map.items():
             if _stdio_nm in _used_stdio and _stdio_nm not in self.globals:
                 _s_addr = _align_up(self.static_cursor, 4)
                 self.static_cursor = _align_up(_s_addr + 4, 8)
@@ -7273,7 +7278,7 @@ class _FlatFnEmitter:
                 return expr.args[1].target_type
             if cn in self.L.funcs:
                 return self.L.funcs[cn].ret_type
-            if cn == "__errno_location":
+            if cn in ("__errno_location", "__error", "_errno"):
                 return CType.prim("i32", ptr_depth=1)
             if cn == "__ctype_b_loc":
                 return CType.prim("u16", ptr_depth=2)
@@ -10219,6 +10224,25 @@ class _FlatFnEmitter:
                 if cname == "tolower":
                     return f"(if {t} >= 65i32 && {t} <= 90i32 {{ {t} + 32i32 }} else {{ {t} }})", "i32"
                 return f"(if {t} >= 97i32 && {t} <= 122i32 {{ {t} - 32i32 }} else {{ {t} }})", "i32"
+            _CTYPE_PREDS = {
+                "isalpha": "(({t} >= 65i32 && {t} <= 90i32) || ({t} >= 97i32 && {t} <= 122i32))",
+                "isupper": "({t} >= 65i32 && {t} <= 90i32)",
+                "islower": "({t} >= 97i32 && {t} <= 122i32)",
+                "isdigit": "({t} >= 48i32 && {t} <= 57i32)",
+                "isalnum": "(({t} >= 65i32 && {t} <= 90i32) || ({t} >= 97i32 && {t} <= 122i32) || ({t} >= 48i32 && {t} <= 57i32))",
+                "isxdigit": "(({t} >= 48i32 && {t} <= 57i32) || ({t} >= 65i32 && {t} <= 70i32) || ({t} >= 97i32 && {t} <= 102i32))",
+                "isspace": "({t} == 32i32 || ({t} >= 9i32 && {t} <= 13i32))",
+                "isblank": "({t} == 32i32 || {t} == 9i32)",
+                "iscntrl": "(({t} >= 0i32 && {t} <= 31i32) || {t} == 127i32)",
+                "isprint": "({t} >= 32i32 && {t} <= 126i32)",
+                "isgraph": "({t} >= 33i32 && {t} <= 126i32)",
+                "ispunct": "(({t} >= 33i32 && {t} <= 47i32) || ({t} >= 58i32 && {t} <= 64i32) || ({t} >= 91i32 && {t} <= 96i32) || ({t} >= 123i32 && {t} <= 126i32))",
+            }
+            if cname in _CTYPE_PREDS and cname not in self.L.funcs and len(expr.args) == 1:
+                av, at = self._emit_expr(expr.args[0])
+                t = self.L.fresh("_ch")
+                self.pre.append(f"{t}: i32 := {self._coerce(av, at, 'i32')}")
+                return f"(if {_CTYPE_PREDS[cname].format(t=t)} {{ 1i32 }} else {{ 0i32 }})", "i32"
             if cname == "malloc" and len(expr.args) == 1:
                 sv, st = self._emit_expr(expr.args[0])
                 return f"_zc_flat_malloc({self.m_arg}, {self._coerce(sv, st, 'u64')})", "u32"
@@ -10296,7 +10320,7 @@ class _FlatFnEmitter:
                 a, at = self._emit_expr(expr.args[0])
                 b, bt = self._emit_expr(expr.args[1])
                 return f"_zc_flat_strcmp({self.m_arg}, {self._coerce(a, at, 'u32')}, {self._coerce(b, bt, 'u32')})", "i32"
-            if cname == "__errno_location" and cname not in self.L.funcs:
+            if cname in ("__errno_location", "__error", "_errno") and cname not in self.L.funcs:
                 return f"{self.L.ensure_errno_addr()}u32", "u32"
             if cname == "__ctype_b_loc" and cname not in self.L.funcs:
                 return f"{self.L.ensure_ctype_b_loc_addr()}u32", "u32"
