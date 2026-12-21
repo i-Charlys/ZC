@@ -269,6 +269,7 @@ class _QttRegionAnalyzer:
         self._fn_name = ""
         self._scopes: List[List[_BindingState]] = []
         self._all_vars: Dict[int, _BindingState] = {}
+        self._borrow_tracked_vids: Set[int] = set()
         self._fn_vars: List[_BindingState] = []
         self._fbip_candidates: List[FbipCandidate] = []
         self._parallel_checks: List[ParallelCheckInfo] = []
@@ -349,44 +350,56 @@ class _QttRegionAnalyzer:
                 self._all_vars[vid].rem_mult = rm
 
     def _snapshot_slice_borrows(self) -> Dict[int, Tuple[Tuple[int, ...], Optional[str]]]:
-        return {
-            vid: (tuple(sorted(st.borrowed_var_ids)), st.shrunk_by_var)
-            for vid, st in self._all_vars.items()
-        }
+        snap: Dict[int, Tuple[Tuple[int, ...], Optional[str]]] = {}
+        for vid in self._borrow_tracked_vids:
+            st = self._all_vars.get(vid)
+            if st is not None and (st.borrowed_var_ids or st.shrunk_by_var is not None):
+                snap[vid] = (tuple(sorted(st.borrowed_var_ids)), st.shrunk_by_var)
+        return snap
 
     def _restore_slice_borrows(
         self, snap: Dict[int, Tuple[Tuple[int, ...], Optional[str]]]
     ) -> None:
-        for vid, (bvids, shrunk) in snap.items():
-            if vid in self._all_vars:
-                self._all_vars[vid].borrowed_var_ids = set(bvids)
-                self._all_vars[vid].shrunk_by_var = shrunk
+        for vid in self._borrow_tracked_vids:
+            st = self._all_vars.get(vid)
+            if st is None:
+                continue
+            entry = snap.get(vid)
+            if entry is not None:
+                bvids, shrunk = entry
+                st.borrowed_var_ids = set(bvids)
+                st.shrunk_by_var = shrunk
+            else:
+                st.borrowed_var_ids = set()
+                st.shrunk_by_var = None
 
     def _merge_slice_borrows(
         self, states: Sequence[Dict[int, Tuple[Tuple[int, ...], Optional[str]]]]
     ) -> None:
-        if not states:
+        if not states or not self._borrow_tracked_vids:
             return
-        for vid, st in self._all_vars.items():
+        for vid in self._borrow_tracked_vids:
+            st = self._all_vars.get(vid)
+            if st is None:
+                continue
             merged_ids: Set[int] = set()
             merged_shrunk: Optional[str] = None
-            seen = False
             for s in states:
-                if vid in s:
-                    seen = True
-                    bvids, shrunk = s[vid]
+                entry = s.get(vid)
+                if entry is not None:
+                    bvids, shrunk = entry
                     merged_ids.update(bvids)
                     if shrunk is not None and merged_shrunk is None:
                         merged_shrunk = shrunk
-            if seen:
-                st.borrowed_var_ids = merged_ids
-                st.shrunk_by_var = merged_shrunk
+            st.borrowed_var_ids = merged_ids
+            st.shrunk_by_var = merged_shrunk
 
     def _mark_vararray_popped(
         self, arr_st: _BindingState, pop_span: Optional[SourceSpan] = None
     ) -> None:
-        for st in self._all_vars.values():
-            if arr_st.var_id in st.borrowed_var_ids and st.shrunk_by_var is None:
+        for vid in self._borrow_tracked_vids:
+            st = self._all_vars.get(vid)
+            if st is not None and arr_st.var_id in st.borrowed_var_ids and st.shrunk_by_var is None:
                 st.shrunk_by_var = arr_st.name
                 st.shrunk_by_span = pop_span
 
@@ -621,6 +634,8 @@ class _QttRegionAnalyzer:
             shrunk_by_var=(init_res.shrunk_by_var if init_res is not None else None),
         )
         self._all_vars[st.var_id] = st
+        if st.borrowed_var_ids or st.shrunk_by_var is not None:
+            self._borrow_tracked_vids.add(st.var_id)
         if not is_capture_alias:
             self._fn_vars.append(st)
         self._scopes[-1].append(st)
@@ -639,6 +654,7 @@ class _QttRegionAnalyzer:
         self._parallel_depth = 0
         self._scopes = [[]]
         self._all_vars = {}
+        self._borrow_tracked_vids = set()
         self._fn_vars = []
         self._fbip_candidates = []
         self._parallel_checks = []
@@ -1202,6 +1218,8 @@ class _QttRegionAnalyzer:
                             st.borrowed_var_ids.update(rhs_res.borrowed_var_ids)
                             if rhs_res.shrunk_by_var is not None and st.shrunk_by_var is None:
                                 st.shrunk_by_var = rhs_res.shrunk_by_var
+                        if st.borrowed_var_ids or st.shrunk_by_var is not None:
+                            self._borrow_tracked_vids.add(st.var_id)
             return
 
         if isinstance(stmt, WhileStmt):
@@ -2136,6 +2154,8 @@ class _QttRegionAnalyzer:
                     self._record_outer_access(st, is_mut=True)
                     st.borrowed_var_ids = set(res.borrowed_var_ids)
                     st.shrunk_by_var = res.shrunk_by_var
+                    if st.borrowed_var_ids or st.shrunk_by_var is not None:
+                        self._borrow_tracked_vids.add(st.var_id)
             else:
                 b_ty = self.tc.bind_types.get(id(ci), self.tc.type_of(ci.init))
                 self._make_binding(
@@ -3544,6 +3564,7 @@ class _QttRegionAnalyzer:
                         rst.borrow_scope_depth = eff_scope
                     if all_borrowed_ids:
                         rst.borrowed_var_ids.update(all_borrowed_ids)
+                        self._borrow_tracked_vids.add(rst.var_id)
             ret_ty = finfo.return_type
             if contains_slice_type(ret_ty, self.tc.structs, self.tc.enums):
                 ret_reg = max_borrow_reg if has_borrow_arg else cur_reg

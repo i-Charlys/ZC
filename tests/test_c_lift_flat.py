@@ -2576,6 +2576,68 @@ int main(void) {{
         _check_flat_parity("m23_stdlib_stdio_ctype_errno_rtfmt", src, preprocess=True, link_m=True)
 
 
+def test_flat_m24_scc_void_return_and_variadic() -> None:
+    src = r"""
+#include <stdarg.h>
+#include <stdio.h>
+
+typedef void (*VoidHook)(int n);
+
+static int g_acc = 0;
+
+static void step_void(int n);
+static int step_val(int n);
+static int step_va(int n, ...);
+
+static void hook_leaf(int n) {
+    if (n <= 0) {
+        return;
+    }
+    g_acc += n;
+    step_void(n - 1);
+}
+
+static int step_va(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int bonus = va_arg(ap, int);
+    va_end(ap);
+    g_acc += bonus;
+    if (n <= 0) {
+        return g_acc;
+    }
+    return step_val(n - 1) + bonus;
+}
+
+static void step_void(int n) {
+    if (n <= 0) {
+        return;
+    }
+    VoidHook h = (n % 2 == 0) ? hook_leaf : step_void;
+    if (n == 2) {
+        (void)step_va(n - 1, 7);
+        return;
+    }
+    h(n - 1);
+}
+
+static int step_val(int n) {
+    if (n <= 0) {
+        return 1;
+    }
+    step_void(n - 1);
+    return step_va(0, 3) + n;
+}
+
+int main(void) {
+    int r = step_val(4);
+    printf("r=%d acc=%d\n", r, g_acc);
+    return 0;
+}
+"""
+    _check_flat_parity("m24_scc_void_return_and_variadic", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2609,6 +2671,7 @@ def main() -> int:
         test_flat_m21_fast_overlap_strtod_and_leading_exit,
         test_flat_m22_c11_lang_va_setjmp_computed_goto,
         test_flat_m23_stdlib_stdio_ctype_errno_rtfmt,
+        test_flat_m24_scc_void_return_and_variadic,
     ]
     for fn in tests:
         fn()

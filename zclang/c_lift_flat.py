@@ -3241,6 +3241,7 @@ class FlatLifter:
                                 call_adj[fn_nm].add(cand)
         self.fn_to_scc: Dict[str, Tuple[str, int, List[str], str]] = {}
         self.scc_groups: List[Tuple[str, List[str], List[str], str]] = []
+        self.scc_has_va: Set[str] = set()
         self.self_rec_funcs: Set[str] = set()
         scc_idx = 0
         for comp in _compute_sccs(self.func_order, call_adj):
@@ -3256,6 +3257,8 @@ class FlatLifter:
                     slot_types.append(next(iter(pts)) if len(pts) == 1 else "u64")
                 nv_rets = {self.layout.scalar_zc_type(self.funcs[m].ret_type) for m in members if self.layout.scalar_zc_type(self.funcs[m].ret_type) != "void"}
                 scc_ret = next(iter(nv_rets)) if len(nv_rets) == 1 else ("void" if not nv_rets else "u64")
+                if any(self.funcs[m].is_variadic for m in members):
+                    self.scc_has_va.add(scc_fn)
                 self.scc_groups.append((scc_fn, members, slot_types, scc_ret))
                 for tid, m in enumerate(members):
                     self.fn_to_scc[m] = (scc_fn, tid, slot_types, scc_ret)
@@ -4340,6 +4343,8 @@ class FlatLifter:
             scc_params = ["_m: &_ZcFlatMem", "_zc_fuel: u64", "_scc_tag: u32"] + [
                 f"_scc_a{k}: {st}" for k, st in enumerate(slot_types)
             ]
+            if scc_fn in self.scc_has_va:
+                scc_params.append("_va_base: u32")
             scc_ret_sig = f" -> {scc_ret}" if scc_ret != "void" else ""
             scc_lines: List[str] = ["#[aara(n = _zc_fuel)]", f"fn {scc_fn}({', '.join(scc_params)}){scc_ret_sig} {{"]
             dummy_em = _FlatFnEmitter(self, self.funcs[members[0]])
@@ -4366,6 +4371,8 @@ class FlatLifter:
                 w_params = ["_m: &_ZcFlatMem"] + [
                     f"{_safe_id(p.name)}: {self.layout.scalar_zc_type(p.type)}" for p in fn.params
                 ]
+                if fn.is_variadic:
+                    w_params.append("_va_base: u32")
                 orig_ret = self.layout.scalar_zc_type(fn.ret_type)
                 w_ret_sig = f" -> {orig_ret}" if orig_ret != "void" else ""
                 c_args = ["_m", "4096u64", f"{tid}u32"]
@@ -4375,9 +4382,12 @@ class FlatLifter:
                         c_args.append(dummy_em._coerce(_safe_id(fn.params[k].name), pt, st))
                     else:
                         c_args.append(dummy_em._zero_val(st))
+                if scc_fn in self.scc_has_va:
+                    c_args.append("_va_base" if fn.is_variadic else "0u32")
                 call_s = f"{scc_fn}({', '.join(c_args)})"
                 if orig_ret == "void":
-                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}) {{\n    {call_s}\n}}")
+                    void_call = f"_ := {call_s}" if scc_ret != "void" else call_s
+                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}) {{\n    {void_call}\n}}")
                 else:
                     body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}){w_ret_sig} {{\n    return {dummy_em._coerce(call_s, scc_ret, orig_ret)}\n}}")
             else:
@@ -7544,7 +7554,7 @@ class _FlatFnEmitter:
                 out.append(f"_m.sp = {self.sp_saved}")
             if is_main:
                 out.append("__ZC_FLAT_MMU_CLOSE__")
-            out.append("return")
+            out.append("return" if self.ret_zc == "void" else f"return {self._zero_val(self.ret_zc)}")
             return out
         if isinstance(stmt, CIf):
             def _match_setjmp_cond(cond: CExpr) -> Optional[Tuple[CExpr, bool]]:
@@ -10328,23 +10338,34 @@ class _FlatFnEmitter:
                     scc_may_lj = cname in self.L.may_longjmp
                     args_out = [self.m_arg, "(_zc_fuel - 1u64)", f"{target_tid}u32"]
                     for k, st in enumerate(slot_types):
-                        if k < len(expr.args):
+                        if k < len(callee.params) and k < len(expr.args):
                             av, at = self._emit_expr(expr.args[k])
-                            pt = self.L.layout.scalar_zc_type(callee.params[k].type) if k < len(callee.params) else at
+                            pt = self.L.layout.scalar_zc_type(callee.params[k].type)
                             args_out.append(self._coerce(self._coerce(av, at, pt), pt, st))
                         else:
                             args_out.append(self._zero_val(st))
+                    va_sp: Optional[str] = None
+                    if callee.is_variadic:
+                        va_sp, va_base = self._marshal_varargs(expr.args[len(callee.params):])
+                        args_out.append(va_base)
+                    elif scc_fn in self.L.scc_has_va:
+                        args_out.append("0u32")
                     orig_rt = self.L.layout.scalar_zc_type(callee.ret_type)
                     call_s = f"{scc_fn}({', '.join(args_out)})"
                     if orig_rt == "void":
-                        self.pre.append(call_s)
+                        self.pre.append(f"_ := {call_s}" if scc_ret != "void" else call_s)
+                        if va_sp is not None:
+                            self.pre.append(f"_m.sp = {va_sp}")
                         if scc_may_lj:
                             self._append_unwind_check()
                         return "0i32", "i32"
-                    if scc_may_lj:
+                    if scc_may_lj or va_sp is not None:
                         jt = self.L.fresh("_jc")
                         self.pre.append(f"{jt}: {orig_rt} := {self._coerce(call_s, scc_ret, orig_rt)}")
-                        self._append_unwind_check()
+                        if va_sp is not None:
+                            self.pre.append(f"_m.sp = {va_sp}")
+                        if scc_may_lj:
+                            self._append_unwind_check()
                         return jt, orig_rt
                     return self._coerce(call_s, scc_ret, orig_rt), orig_rt
                 # Request closed-world specialization for constant fn-ptr and immutable struct vtable params
@@ -10566,8 +10587,11 @@ class _FlatFnEmitter:
                         c_args.append(self._coerce(self._coerce(av, at, pt), pt, st))
                     else:
                         c_args.append(self._zero_val(st))
+                if scc_fn in self.L.scc_has_va:
+                    c_args.append("0u32")
                 cs_raw = f"{scc_fn}({', '.join(c_args)})"
                 cs = self._coerce(cs_raw, scc_ret, self.L.layout.scalar_zc_type(cf.ret_type)) if self.L.layout.scalar_zc_type(cf.ret_type) != "void" else cs_raw
+                cs_is_nonvoid = (scc_ret != "void") or (self.L.layout.scalar_zc_type(cf.ret_type) != "void")
                 ap = ""
             else:
                 c_args = [self.m_arg]
@@ -10582,10 +10606,11 @@ class _FlatFnEmitter:
                 for ai, (av, at) in enumerate(args_eval):
                     c_args.append(self._coerce(av, at, self.L.layout.scalar_zc_type(cf.params[ai].type)))
                 cs = f"{_safe_id(fn_nm)}({', '.join(c_args)})"
+                cs_is_nonvoid = self.L.layout.scalar_zc_type(cf.ret_type) != "void"
             if ret_zc != "void":
                 arm_entries.append((self.L.fn_tags[fn_nm], f"{ap}{tmp} = {self._coerce(cs, self.L.layout.scalar_zc_type(cf.ret_type), ret_zc)}"))
             else:
-                arm_entries.append((self.L.fn_tags[fn_nm], f"{ap}{cs}"))
+                arm_entries.append((self.L.fn_tags[fn_nm], f"{ap}_ := {cs}" if cs_is_nonvoid else f"{ap}{cs}"))
         arm_entries.extend(builtin_arms)
         if len(arm_entries) == 1:
             t_id, t_body = arm_entries[0]
