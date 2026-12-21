@@ -1102,6 +1102,50 @@ int main(void) {
     )
 
 
+def test_flat_m4_wire_hoist_zero_heap_printf() -> None:
+    src = """
+#include <stdint.h>
+#include <stdio.h>
+typedef struct { int64_t lo; int64_t hi; } Rng;
+static uint32_t ld_le(const uint8_t *p) {
+    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint32_t ld_be(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | ((uint32_t)p[3]);
+}
+static void st_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static int in_rng(int64_t x, const Rng *r) {
+    return (x >= r->lo && x <= r->hi) ? 1 : 0;
+}
+static uint8_t g_buf[8];
+int main(void) {
+    st_le(g_buf, 0x12345678u);
+    uint32_t a = ld_le(g_buf);
+    uint32_t b = ld_be(g_buf);
+    Rng r;
+    r.lo = -5;
+    r.hi = 10;
+    int hit = in_rng(3, &r) + in_rng(11, &r);
+    printf("le=%08x\\n", a);
+    printf("be=%08x\\n", b);
+    printf("hit=%d\\n", hit);
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m4_test.c")
+    assert "mmu_arena_init_sized(" in zc_txt and ", 0u32)" in zc_txt, "expected zero-heap MMU init"
+    assert "mmu_ld_u32(" in zc_txt, "expected wire LE/BE load lowering"
+    assert "mmu_st_u32(" in zc_txt, "expected wire LE store lowering"
+    assert "_fl_" in zc_txt, "expected same-struct && load hoisting"
+    assert zc_txt.count("stdout_write(") == 1, "expected consecutive printf coalescing"
+    _check_flat_parity("m4_wire_hoist_zero_heap_printf", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1119,6 +1163,7 @@ def main() -> int:
         test_flat_p0_fail_closed_and_bitcasts,
         test_flat_ieee754_exact_strtod_and_fmt,
         test_flat_rang4_ool_meta_canary_and_waf,
+        test_flat_m4_wire_hoist_zero_heap_printf,
     ]
     for fn in tests:
         fn()

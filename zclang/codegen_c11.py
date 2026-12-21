@@ -14565,6 +14565,8 @@ class _C11Codegen:
                             src_ii = parse_int_prim_name(eff_src_ty.name) if isinstance(eff_src_ty, PrimTy) else None
                             if src_ii is not None and src_ii[1] < width:
                                 return f"(({c_t})({val}))"
+                            if width == 64 and src_ii is not None and src_ii[1] == 64:
+                                return f"(({c_t})(uint64_t)({val}))"
                             return f"(({c_t})zc_rt_sext_i64((uint64_t)({val}), {width}u))"
                         return f"(({c_t})({val}))"
                     if signed:
@@ -15297,6 +15299,25 @@ class _C11Codegen:
             cond_c = f"ZC_RT_UNLIKELY({cond_inner})"
         elif expr.branch_hint == "hot":
             cond_c = f"ZC_RT_LIKELY({cond_inner})"
+        elif (
+            expr.else_branch is None
+            and any(
+                (
+                    isinstance(st, ExprStmt)
+                    and isinstance(st.expr, CallExpr)
+                    and isinstance(st.expr.callee, IdentExpr)
+                    and st.expr.callee.name == "mmu_trap"
+                )
+                for st in expr.then_block.stmts
+            )
+            or (
+                expr.else_branch is None
+                and isinstance(expr.then_block.tail_expr, CallExpr)
+                and isinstance(expr.then_block.tail_expr.callee, IdentExpr)
+                and expr.then_block.tail_expr.callee.name == "mmu_trap"
+            )
+        ):
+            cond_c = f"ZC_RT_UNLIKELY({cond_inner})"
         else:
             cond_c = cond_inner
 
