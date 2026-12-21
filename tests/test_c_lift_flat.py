@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2228,16 +2229,23 @@ int main(void) {
         subprocess.run(zc_bin + ["fmt", "--check", str(zf)], check=True, cwd=str(ROOT))
         subprocess.run(zc_bin + ["--strict-syntax", "--cc", "gcc", "--emit-c", str(ec), str(zf), "-o", str(zb)], check=True, cwd=str(ROOT), stdout=subprocess.DEVNULL)
         subprocess.run(["gcc", "-std=c11", "-O2", "-I", str(cjson_dir), str(tu), "-lm", "-o", str(cb)], check=True)
-        subprocess.run(
-            ["gcc", "-std=c11", "-O2", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
-             "-Wl,--gc-sections", "-Wl,--wrap=malloc", "-Wl,--wrap=calloc", "-Wl,--wrap=realloc", "-Wl,--wrap=free",
-             "-I", str(ROOT / "csrc"), str(ec), str(ROOT / "csrc" / "zclang_std_shim.c"), str(wrap_c), "-o", str(wb)],
-            check=True,
-        )
         oc = subprocess.run([str(cb)], check=True, capture_output=True)
         oz = subprocess.run([str(zb)], check=True, capture_output=True)
-        ow = subprocess.run([str(wb)], check=True, capture_output=True)
-        assert oc.stdout == oz.stdout == ow.stdout, f"cJSON stdout mismatch:\nC={oc.stdout!r}\nZ={oz.stdout!r}\nW={ow.stdout!r}"
+        assert oc.stdout == oz.stdout, f"cJSON stdout mismatch:\nC={oc.stdout!r}\nZ={oz.stdout!r}"
+        if sys.platform.startswith("linux"):
+            subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
+                 "-Wl,--gc-sections", "-Wl,--wrap=malloc", "-Wl,--wrap=calloc", "-Wl,--wrap=realloc", "-Wl,--wrap=free",
+                 "-I", str(ROOT / "csrc"), str(ec), str(ROOT / "csrc" / "zclang_std_shim.c"), str(wrap_c), "-o", str(wb)],
+                check=True,
+            )
+            ow = subprocess.run([str(wb)], check=True, capture_output=True)
+            assert oz.stdout == ow.stdout, f"cJSON wrap stdout mismatch:\nZ={oz.stdout!r}\nW={ow.stdout!r}"
+        elif shutil.which("nm"):
+            nm_out = subprocess.check_output(["nm", "-u", str(zb)], text=True)
+            syms = {ln.strip().split()[-1].lstrip("_").split("@", 1)[0] for ln in nm_out.splitlines() if ln.strip()}
+            heap_imports = sorted(syms & {"malloc", "calloc", "realloc", "free"})
+            assert not heap_imports, f"unexpected libc heap imports in {zb}: {heap_imports}"
 
 
 def test_flat_m21_fast_overlap_strtod_and_leading_exit() -> None:
