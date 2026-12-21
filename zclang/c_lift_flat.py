@@ -4672,7 +4672,6 @@ class _FlatFnEmitter:
         dn = dv.zc_name
         sn = sv.zc_name
         bcl = self.L.fresh("_bcl")
-        lp = self.L.fresh("_bcp")
         # For signed rem != 0 with negative value we'd wrap; only fast-path `>` or unsigned `!=`.
         if cond.op == "!=" and not rt.startswith("u"):
             return None
@@ -4683,34 +4682,264 @@ class _FlatFnEmitter:
         if dn_inc or sn_inc:
             bcs = self.L.fresh("_bcs")
             fast_adv = [
-                f"        {bcs}: u32 := u32({bcl})",
-                f"        if {bcs} > 0u32 {{",
-                f"            {dn} = {dn} {dn_op} {bcs}",
-                f"            {sn} = {sn} {sn_op} {bcs}",
-                "        }",
+                f"    {bcs}: u32 := u32({bcl})",
+                f"    if {bcs} > 0u32 {{",
+                f"        {dn} = {dn} {dn_op} {bcs}",
+                f"        {sn} = {sn} {sn_op} {bcs}",
+                "    }",
             ]
         else:
             fast_adv = [
-                f"        {dn} = {dn} +% u32({bcl})",
-                f"        {sn} = {sn} +% u32({bcl})",
+                f"    {dn} = {dn} +% u32({bcl})",
+                f"    {sn} = {sn} +% u32({bcl})",
             ]
         return [
             f"if {rn} > 0{rt} {{",
             f"    {bcl}: u64 := u64({rn})",
-            f"    if {bcl} <= 0xFFFFFFFFu64 && ((u64({dn}) +% {bcl} <= u64({sn})) || (u64({sn}) +% {bcl} <= u64({dn}))) {{",
-            f"        mmu_memcpy({dn}, {sn}, {bcl})",
+            f"    if {bcl} > 0xFFFFFFFFu64 {{ mmu_trap() }}",
+            f"    mmu_bytecopy({dn}, {sn}, {bcl})",
             *fast_adv,
-            f"        {rn} = 0{rt}",
-            "    } else {",
-            f"        {lp}: while {rn} > 0{rt} {{",
-            f"            mmu_st_u8({dn}, mmu_ld_u8({sn}))",
-            f"            {dn} = {dn} {dn_op} 1u32",
-            f"            {sn} = {sn} {sn_op} 1u32",
-            f"            {rn} = {rn} - 1{rt}",
-            "        }",
-            "    }",
+            f"    {rn} = 0{rt}",
             "}",
         ]
+
+    @staticmethod
+    def _ast_expr_eq(e1: CExpr, e2: CExpr) -> bool:
+        if type(e1) is not type(e2):
+            return False
+        if isinstance(e1, CIdent) and isinstance(e2, CIdent):
+            return e1.name == e2.name
+        if isinstance(e1, CIntLit) and isinstance(e2, CIntLit):
+            return e1.value == e2.value and e1.is_unsigned == e2.is_unsigned and e1.bit_width == e2.bit_width and e1.suffix == e2.suffix
+        if isinstance(e1, CMember) and isinstance(e2, CMember):
+            return e1.field == e2.field and e1.is_arrow == e2.is_arrow and _FlatFnEmitter._ast_expr_eq(e1.base, e2.base)
+        if isinstance(e1, CCast) and isinstance(e2, CCast):
+            return e1.target_type == e2.target_type and _FlatFnEmitter._ast_expr_eq(e1.expr, e2.expr)
+        if isinstance(e1, CUnaryOp) and isinstance(e2, CUnaryOp):
+            return e1.op == e2.op and e1.is_postfix == e2.is_postfix and _FlatFnEmitter._ast_expr_eq(e1.operand, e2.operand)
+        if isinstance(e1, CBinOp) and isinstance(e2, CBinOp):
+            return e1.op == e2.op and _FlatFnEmitter._ast_expr_eq(e1.left, e2.left) and _FlatFnEmitter._ast_expr_eq(e1.right, e2.right)
+        return False
+
+    def _try_emit_byte_eq_for(
+        self,
+        stmt: CFor,
+        c_name: str,
+        zc_ty: str,
+        lo_v: int,
+        end_v: Optional[int],
+        hi_expr: Optional[CExpr],
+    ) -> Optional[List[str]]:
+        if lo_v != 0:
+            return None
+        body = stmt.body
+        if isinstance(body, CBlock):
+            if len(body.stmts) != 1:
+                return None
+            body = body.stmts[0]
+        if not isinstance(body, CIf) or body.else_branch is not None:
+            return None
+        cond = body.cond
+        if not isinstance(cond, CBinOp) or cond.op != "!=":
+            return None
+        if not (isinstance(cond.left, CIndex) and isinstance(cond.right, CIndex)):
+            return None
+        if not (
+            isinstance(cond.left.base, CIdent)
+            and isinstance(cond.left.index, CIdent)
+            and cond.left.index.name == c_name
+            and isinstance(cond.right.base, CIdent)
+            and isinstance(cond.right.index, CIdent)
+            and cond.right.index.name == c_name
+        ):
+            return None
+        a_nm = cond.left.base.name
+        b_nm = cond.right.base.name
+        if a_nm not in self.vars or b_nm not in self.vars:
+            return None
+        if a_nm in self.addr_taken or b_nm in self.addr_taken:
+            return None
+        av = self.vars[a_nm]
+        bv = self.vars[b_nm]
+        if av.in_mem or bv.in_mem or av.native_array_len is not None or bv.native_array_len is not None:
+            return None
+        if not self._is_u8_ptr_ctype(av.c_type) or not self._is_u8_ptr_ctype(bv.c_type):
+            return None
+        mut_in_body = _collect_local_mutated_vars(body)
+        if a_nm in mut_in_body or b_nm in mut_in_body:
+            return None
+        then_br = body.then_branch
+        if isinstance(then_br, CBlock):
+            if len(then_br.stmts) != 1:
+                return None
+            then_br = then_br.stmts[0]
+        if not isinstance(then_br, CReturn):
+            return None
+        if then_br.value is not None:
+            if not self._expr_is_load_cse_safe(then_br.value):
+                return None
+            for e in _walk_exprs(CExprStmt(then_br.value)):
+                if isinstance(e, CIdent) and e.name == c_name:
+                    return None
+        out: List[str] = []
+        if hi_expr is not None:
+            saved_pre = self.pre
+            self.pre = []
+            try:
+                hv, ht = self._emit_expr(hi_expr)
+                out.extend(self.pre)
+            finally:
+                self.pre = saved_pre
+            if zc_ty.startswith("u"):
+                hi_v = self.L.fresh("_hi")
+                out.append(f"{hi_v}: {zc_ty} := {self._coerce(hv, ht, zc_ty)}")
+            else:
+                hir_v = self.L.fresh("_hir")
+                hi_v = self.L.fresh("_hi")
+                out.append(f"{hir_v}: {zc_ty} := {self._coerce(hv, ht, zc_ty)}")
+                out.append(f"{hi_v}: {zc_ty} := ({hir_v} < 0{zc_ty}) ? 0{zc_ty} : {hir_v}")
+            len_tok = f"u64({hi_v})"
+        else:
+            if end_v is None or end_v <= 0:
+                return None
+            len_tok = f"{end_v}u64"
+        out.append(f"if mmu_memcmp({av.zc_name}, {bv.zc_name}, {len_tok}) != 0i32 {{")
+        for sl in self._emit_stmt(body.then_branch):
+            out.append(f"    {sl}")
+        out.append("}")
+        return out
+
+    def _try_emit_three_way_branchless(self, stmt: CIf, elif_stmt: Optional[CIf]) -> Optional[List[str]]:
+        if elif_stmt is None or elif_stmt.else_branch is None:
+            return None
+        c1, c2 = stmt.cond, elif_stmt.cond
+        if not (isinstance(c1, CBinOp) and isinstance(c2, CBinOp)):
+            return None
+        if c1.op not in ("<", ">") or c2.op not in ("<", ">"):
+            return None
+        a_expr, b_expr = c1.left, c1.right
+        if self._ast_expr_eq(c2.left, a_expr) and self._ast_expr_eq(c2.right, b_expr):
+            if c1.op == "<" and c2.op == ">":
+                lt_br, gt_br = stmt.then_branch, elif_stmt.then_branch
+            elif c1.op == ">" and c2.op == "<":
+                lt_br, gt_br = elif_stmt.then_branch, stmt.then_branch
+            else:
+                return None
+        elif self._ast_expr_eq(c2.left, b_expr) and self._ast_expr_eq(c2.right, a_expr):
+            if c1.op == "<" and c2.op == "<":
+                lt_br, gt_br = stmt.then_branch, elif_stmt.then_branch
+            elif c1.op == ">" and c2.op == ">":
+                lt_br, gt_br = elif_stmt.then_branch, stmt.then_branch
+            else:
+                return None
+        else:
+            return None
+        if not (self._expr_is_load_cse_safe(a_expr) and self._expr_is_load_cse_safe(b_expr)):
+            return None
+
+        def _unwrap_assign(br: Optional[CStmt]) -> Optional[Tuple[str, CExpr]]:
+            cur = br
+            if isinstance(cur, CBlock):
+                if len(cur.stmts) != 1:
+                    return None
+                cur = cur.stmts[0]
+            if isinstance(cur, CExprStmt) and isinstance(cur.expr, CAssign):
+                if cur.expr.op == "=" and isinstance(cur.expr.target, CIdent):
+                    return (cur.expr.target.name, cur.expr.value)
+            return None
+
+        lt_a = _unwrap_assign(lt_br)
+        gt_a = _unwrap_assign(gt_br)
+        if lt_a is None or gt_a is None or lt_a[0] != gt_a[0]:
+            return None
+        dst_nm, e_lt = lt_a
+        _, e_gt = gt_a
+        if dst_nm not in self.vars or dst_nm in self.addr_taken:
+            return None
+        dst_v = self.vars[dst_nm]
+        if dst_v.in_mem or dst_v.native_array_len is not None:
+            return None
+
+        c_mut = _collect_local_mutated_vars(CExprStmt(c1))
+        derefed_ptrs: Set[str] = set()
+        for e in _walk_exprs(CExprStmt(c1)):
+            if (
+                isinstance(e, CMember)
+                and e.is_arrow
+                and isinstance(e.base, CIdent)
+                and e.base.name not in c_mut
+                and e.base.name not in self.addr_taken
+                and e.base.name in self.vars
+                and not self.vars[e.base.name].in_mem
+            ):
+                derefed_ptrs.add(e.base.name)
+
+        def _is_safe_val(ex: CExpr) -> bool:
+            if isinstance(ex, CIntLit):
+                return True
+            if isinstance(ex, CIdent):
+                return (
+                    ex.name in self.vars
+                    and not self.vars[ex.name].in_mem
+                    and self.vars[ex.name].native_array_len is None
+                )
+            if isinstance(ex, CMember) and ex.is_arrow and isinstance(ex.base, CIdent):
+                return ex.base.name in derefed_ptrs
+            return False
+
+        if not (_is_safe_val(e_lt) and _is_safe_val(e_gt)):
+            return None
+
+        _INT_TYS = {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"}
+        _RANK = {"i32": 1, "u32": 2, "i64": 3, "u64": 4}
+        saved_pre = self.pre
+        self.pre = []
+        try:
+            av, ta = self._emit_expr(a_expr)
+            pre_a = list(self.pre)
+            self.pre = []
+            bv, tb = self._emit_expr(b_expr)
+            pre_b = list(self.pre)
+            self.pre = []
+            if ta not in _INT_TYS or tb not in _INT_TYS:
+                return None
+            pa = "i32" if ta in ("i8", "i16", "u8", "u16") else ta
+            pb = "i32" if tb in ("i8", "i16", "u8", "u16") else tb
+            cty = pa if _RANK[pa] >= _RANK[pb] else pb
+            vl, tl = self._emit_expr(e_lt)
+            pre_l = list(self.pre)
+            self.pre = []
+            vg, tg = self._emit_expr(e_gt)
+            pre_g = list(self.pre)
+            self.pre = []
+            if tl == "void" or tg == "void":
+                return None
+        finally:
+            self.pre = saved_pre
+
+        twa = self.L.fresh("_twa")
+        twb = self.L.fresh("_twb")
+        twl = self.L.fresh("_twl")
+        twg = self.L.fresh("_twg")
+        dst_ty = dst_v.zc_type
+        out: List[str] = []
+        out.extend(pre_a)
+        out.extend(pre_b)
+        out.append(f"{twa}: {cty} := {self._coerce(av, ta, cty)}")
+        out.append(f"{twb}: {cty} := {self._coerce(bv, tb, cty)}")
+        out.append(f"if ({twa} == {twb}) {{")
+        for sl in self._emit_stmt(elif_stmt.else_branch):
+            out.append(f"    {sl}")
+        out.append("} else {")
+        for pl in pre_l:
+            out.append(f"    {pl}")
+        for pl in pre_g:
+            out.append(f"    {pl}")
+        out.append(f"    {twl}: {dst_ty} := {self._coerce(vl, tl, dst_ty)}")
+        out.append(f"    {twg}: {dst_ty} := {self._coerce(vg, tg, dst_ty)}")
+        out.append(f"    {dst_v.zc_name} = ((({twa} < {twb})) ? ({twl}) : ({twg}))")
+        out.append("}")
+        return out
 
     def _match_bytematch_word_scan(self, stmt: CWhile) -> Optional[Tuple[str, str, str]]:
         """Match `while (p < lim && *a == *b) { a++; b++; }` on non-escaped u8* locals."""
@@ -5837,6 +6066,9 @@ class _FlatFnEmitter:
                 elif_stmt = stmt.else_branch
             elif isinstance(stmt.else_branch, CBlock) and len(stmt.else_branch.stmts) == 1 and isinstance(stmt.else_branch.stmts[0], CIf):
                 elif_stmt = stmt.else_branch.stmts[0]
+            tw = self._try_emit_three_way_branchless(stmt, elif_stmt)
+            if tw is not None:
+                return tw
             out = []
             shared_hm: Dict[int, Tuple[str, str]] = {}
             elif_hm: Dict[int, Tuple[str, str]] = {}
@@ -6340,6 +6572,9 @@ class _FlatFnEmitter:
             counted = self._match_counted_for(stmt)
             if counted is not None:
                 c_name, c_ty, zc_ty, lo_v, end_v, hi_expr = counted
+                beq = self._try_emit_byte_eq_for(stmt, c_name, zc_ty, lo_v, end_v, hi_expr)
+                if beq is not None:
+                    return beq
                 lp_lbl = self.L.fresh("_frl")
                 lpsp = self.L.fresh("_frsp")
                 zv = _safe_id(c_name)

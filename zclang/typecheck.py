@@ -472,6 +472,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "mmu_trap",
         "mmu_memcpy",
         "mmu_memmove",
+        "mmu_bytecopy",
         "mmu_memset",
         "mmu_memcmp",
         "mmu_meta_ld_u32",
@@ -6947,7 +6948,7 @@ class TypeChecker:
                 ret_ty = UNIT_TY if name == "mmu_arena_init_sized" else U32_TY
                 return self._record_expr(expr, ret_ty)
 
-            if name in ("mmu_memcpy", "mmu_memmove"):
+            if name in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy"):
                 if len(expr.args) != 3:
                     raise ZcError.single(
                         code="E2001",

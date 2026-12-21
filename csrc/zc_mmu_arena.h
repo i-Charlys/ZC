@@ -587,10 +587,6 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memset_large(uint8_t
     memset(p, (int)val, n);
 }
 
-static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memcpy_slow(uint8_t *d, const uint8_t *s, size_t n) {
-    memmove(d, s, n);
-}
-
 ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, uint32_t src, uint64_t n) {
     if (n == 0u) {
         return;
@@ -617,9 +613,59 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
             memcpy(d + n - 16u, s + n - 16u, 16u);
             return;
         }
-        zc_mmu_memcpy_slow(d, s, (size_t)n);
+        memcpy(d, s, (size_t)n);
     } else {
-        zc_mmu_memcpy_slow(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
+        memmove(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
+    }
+}
+
+ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst, uint32_t src, uint64_t n) {
+    if (n == 0u) {
+        return;
+    }
+    if (ZC_MMU_UNLIKELY(n > UINT64_C(0xFFFFFFFF) ||
+        n > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)dst ||
+        n > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)src)) {
+        zc_mmu_trap();
+    }
+    if (dst == src) {
+        return;
+    }
+    uint8_t *d = b + (uint64_t)dst;
+    const uint8_t *s = b + (uint64_t)src;
+    if (ZC_MMU_LIKELY((uint64_t)dst + n <= (uint64_t)src || (uint64_t)src + n <= (uint64_t)dst)) {
+        if (n <= 16u) {
+            if (n >= 8u) { memcpy(d, s, 8u); memcpy(d + n - 8u, s + n - 8u, 8u); }
+            else if (n >= 4u) { memcpy(d, s, 4u); memcpy(d + n - 4u, s + n - 4u, 4u); }
+            else if (n >= 2u) { memcpy(d, s, 2u); d[n - 1u] = s[n - 1u]; }
+            else { d[0] = s[0]; }
+            return;
+        }
+        if (n <= 32u) {
+            memcpy(d, s, 16u);
+            memcpy(d + n - 16u, s + n - 16u, 16u);
+            return;
+        }
+        memcpy(d, s, (size_t)n);
+    } else if (dst < src) {
+        memmove(d, s, (size_t)n);
+    } else {
+        size_t dist = (size_t)(dst - src);
+        if (dist == 1u) {
+            memset(d, s[0], (size_t)n);
+            return;
+        }
+        memcpy(d, s, dist);
+        size_t done = dist;
+        size_t total = (size_t)n;
+        while (done < total) {
+            size_t chunk = total - done;
+            if (chunk > done) {
+                chunk = done;
+            }
+            memcpy(d + done, d, chunk);
+            done += chunk;
+        }
     }
 }
 

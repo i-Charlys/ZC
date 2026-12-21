@@ -4467,7 +4467,7 @@ class _C11Codegen:
                 if ct is not None and ct.kind == "builtin" and (
                     ct.name.startswith("mmu_ld_")
                     or ct.name.startswith("mmu_st_")
-                    or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_memset", "mmu_memcmp", "mmu_meta_ld_u32", "mmu_meta_st_u32", "mmu_check_zero", "mmu_match_u8")
+                    or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy", "mmu_memset", "mmu_memcmp", "mmu_meta_ld_u32", "mmu_meta_st_u32", "mmu_check_zero", "mmu_match_u8")
                 ):
                     return True
                 stack.append(cur.callee)
@@ -17389,7 +17389,7 @@ class _C11Codegen:
             a1 = self._emit_expr(expr.args[1])
             return f"zc_mmu_arena_grow_heap((uint32_t)({a0}), (uint32_t)({a1}))"
 
-        if bname in ("mmu_memcpy", "mmu_memmove"):
+        if bname in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy"):
             self.uses_mmu_arena = True
             a0 = self._emit_expr(expr.args[0])
             a1 = self._emit_expr(expr.args[1])

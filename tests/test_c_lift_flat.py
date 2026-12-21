@@ -1180,7 +1180,7 @@ int main(void) {
 }
 """
     zc_txt = lift_c_flat_source(src, filename="m5_test.c")
-    assert "mmu_memcpy(" in zc_txt, "expected overlap-guarded mmu_memcpy lowering"
+    assert "mmu_bytecopy(" in zc_txt, "expected mmu_bytecopy lowering"
     assert "_frl_" not in zc_txt or "ht[u64(i)] = 0u32" not in zc_txt, "expected redundant zero-init loop skipped"
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
@@ -1789,6 +1789,119 @@ int main(void) {{
     _check_flat_parity("m12_gf2_slice4_rec_peel_and_callfree_memcpy", src)
 
 
+def test_flat_m14_bytecopy_memcmp_and_three_way_cmov() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+typedef struct N {
+    int64_t key;
+    int64_t val;
+    struct N *left;
+    struct N *right;
+} N;
+
+static uint8_t g_a[512];
+static uint8_t g_b[512];
+
+static void my_bcopy(uint8_t *dst, const uint8_t *src, size_t n) {
+    while (n > 0u) {
+        *dst++ = *src++;
+        n--;
+    }
+}
+
+static int beq(const uint8_t *a, const uint8_t *b, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int64_t bst_lookup(const N *root, int64_t k) {
+    const N *cur = root;
+    while (cur != NULL) {
+        if (k < cur->key) {
+            cur = cur->left;
+        } else if (k > cur->key) {
+            cur = cur->right;
+        } else {
+            return cur->val;
+        }
+    }
+    return -1;
+}
+
+static int cmp_double_nan(double a, double b) {
+    int r = 0;
+    if (a < b) {
+        r = -1;
+    } else if (a > b) {
+        r = 1;
+    } else {
+        r = 9;
+    }
+    return r;
+}
+
+int main(void) {
+    for (size_t i = 0u; i < 512u; i++) {
+        g_a[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
+        g_b[i] = 0u;
+    }
+    /* Disjoint n=7, 25, 200 */
+    my_bcopy(g_b + 0, g_a + 0, 7u);
+    my_bcopy(g_b + 10, g_a + 10, 25u);
+    my_bcopy(g_b + 40, g_a + 40, 200u);
+    /* Forward overlap dist=1 (RLE), 3, 4, 64 */
+    g_b[300] = 0xABu;
+    my_bcopy(g_b + 301, g_b + 300, 15u);
+    g_b[320] = 1u; g_b[321] = 2u; g_b[322] = 3u;
+    my_bcopy(g_b + 323, g_b + 320, 19u);
+    g_b[350] = 9u; g_b[351] = 8u; g_b[352] = 7u; g_b[353] = 6u;
+    my_bcopy(g_b + 354, g_b + 350, 20u);
+    for (size_t i = 0u; i < 64u; i++) g_b[380u + i] = (uint8_t)(i + 3u);
+    my_bcopy(g_b + 444, g_b + 380, 68u);
+    /* Backward overlap dst < src */
+    my_bcopy(g_b + 40, g_b + 50, 80u);
+
+    uint32_t sum = 0u;
+    for (size_t i = 0u; i < 512u; i++) sum = sum * 131u + g_b[i];
+    int e1 = beq(g_a + 10, g_b + 10, 25u);
+    int e2 = beq(g_a + 0, g_b + 0, 20u);
+
+    N n1 = { 10, 100, NULL, NULL };
+    N n3 = { 30, 300, NULL, NULL };
+    N n2 = { 20, 200, &n1, &n3 };
+    int64_t l1 = bst_lookup(&n2, 10);
+    int64_t l2 = bst_lookup(&n2, 30);
+    int64_t l3 = bst_lookup(&n2, 20);
+    int64_t l4 = bst_lookup(&n2, 25);
+
+    double zero = 0.0;
+    double nanv = zero / zero;
+    int dn1 = cmp_double_nan(nanv, 1.0);
+    int dn2 = cmp_double_nan(1.0, 2.0);
+    int dn3 = cmp_double_nan(3.0, 2.0);
+    int dn4 = cmp_double_nan(2.0, 2.0);
+    printf("sum=%u eq=%d,%d bst=%lld,%lld,%lld,%lld dn=%d,%d,%d,%d\n",
+           sum, e1, e2, (long long)l1, (long long)l2, (long long)l3, (long long)l4, dn1, dn2, dn3, dn4);
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m14_test.c")
+    assert "mmu_bytecopy(" in zc_txt, "expected mmu_bytecopy lowering"
+    assert "mmu_memcmp(" in zc_txt, "expected mmu_memcmp lowering for byte-eq for loop"
+    bst_fn = zc_txt.split("fn bst_lookup(", 1)[1].split("\nfn ", 1)[0]
+    assert " ? " in bst_fn, "expected branchless ternary select in bst_lookup"
+    nan_fn = zc_txt.split("fn cmp_double_nan(", 1)[1].split("\nfn ", 1)[0]
+    assert " ? " not in nan_fn, "double NaN 3-way comparison must NOT be rewritten to branchless select"
+    _check_flat_parity("m14_bytecopy_memcmp_and_three_way_cmov", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1814,6 +1927,7 @@ def main() -> int:
         test_flat_m10_signed_accum_ptr_for_and_as_needed,
         test_flat_m11_strided_hoist_dead_m_and_malloc_inline,
         test_flat_m12_gf2_slice4_rec_peel_and_callfree_memcpy,
+        test_flat_m14_bytecopy_memcmp_and_three_way_cmov,
     ]
     for fn in tests:
         fn()
