@@ -9271,9 +9271,18 @@ class _FlatFnEmitter:
             ev, et = self._emit_expr(expr.else_expr)
             e_pre = self.pre
             self.pre = saved_pre
-            if not t_pre and not e_pre:
-                return f"(({cb}) ? ({tv}) : ({self._coerce(ev, et, tt)}))", tt
-            res_ty = tt if tt != "void" else et
+            if tt == "void" or et == "void":
+                res_ty = "void"
+            elif tt == et:
+                res_ty = tt
+            else:
+                _sub_int = ("bool", "u8", "i8", "u16", "i16")
+                pt = "i32" if tt in _sub_int else tt
+                pe = "i32" if et in _sub_int else et
+                _TRANK = {"i32": 1, "u32": 2, "i64": 3, "u64": 4, "f32": 5, "f64": 6}
+                res_ty = pt if _TRANK.get(pt, 0) >= _TRANK.get(pe, 0) else pe
+            if not t_pre and not e_pre and res_ty != "void":
+                return f"(({cb}) ? ({self._coerce(tv, tt, res_ty)}) : ({self._coerce(ev, et, res_ty)}))", res_ty
             tmp = self.L.fresh("_tern")
             if res_ty != "void":
                 self.pre.append(f"{tmp}: {res_ty} := {self._zero_val(res_ty)}")

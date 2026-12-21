@@ -2841,6 +2841,47 @@ int main(void) {
     _check_flat_parity("m28_goto_inside_while_switch", src)
 
 
+def test_flat_m29_ternary_c11_promotions() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+struct Buf {
+    const unsigned char *p;
+    int n;
+};
+
+static int fill_eof(struct Buf *b) {
+    (void)b;
+    return -1;
+}
+
+static int zget(struct Buf *b) {
+    return (b->n-- > 0) ? (unsigned char)(*b->p++) : fill_eof(b);
+}
+
+static int inline_ter(int flag, unsigned char x) {
+    return flag ? x : -1;
+}
+
+int main(void) {
+    const unsigned char data[2] = { 65u, 200u };
+    struct Buf b = { data, 2 };
+    int c0 = zget(&b);
+    int c1 = zget(&b);
+    int c2 = zget(&b);
+    int t1 = inline_ter(1, 200u);
+    int t0 = inline_ter(0, 200u);
+    uint32_t m1 = (t0 < 0) ? (int16_t)-5 : (uint32_t)10u;
+    double d1 = (t1 > 0) ? (uint8_t)3 : 1.5;
+    double d2 = (t0 > 0) ? (uint8_t)3 : 1.5;
+    printf("c=%d,%d,%d t=%d,%d m=%u d=%.1f,%.1f\n", c0, c1, c2, t1, t0, m1, d1, d2);
+    return 0;
+}
+"""
+    _check_flat_parity("m29_ternary_c11_promotions", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2879,6 +2920,7 @@ def main() -> int:
         test_flat_m26_fnptr_deref_and_cast_self_cmp,
         test_flat_m27_mem_ptr_compound_assign,
         test_flat_m28_goto_inside_while_switch,
+        test_flat_m29_ternary_c11_promotions,
     ]
     for fn in tests:
         fn()
