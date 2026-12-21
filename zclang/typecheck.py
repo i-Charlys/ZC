@@ -477,6 +477,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "mmu_meta_ld_u32",
         "mmu_meta_st_u32",
         "mmu_check_zero",
+        "mmu_match_u8",
         "f64_to_bits",
         "f64_from_bits",
     }
@@ -7017,6 +7018,18 @@ class TypeChecker:
                     )
                 self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
                 self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U32_TY)
+
+            if name == "mmu_match_u8":
+                if len(expr.args) != 3:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 3 arguments (a: u32, b: u32, lim: u32), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                for _i in range(3):
+                    self._with_extern_arg(False, lambda i=_i: self._check_expr(expr.args[i], U32_TY))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, U32_TY)
 

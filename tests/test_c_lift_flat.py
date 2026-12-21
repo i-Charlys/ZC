@@ -1379,6 +1379,116 @@ int main(void) {
     _check_flat_parity("m8_multipath_aara_while_and_rec_base_guard", src)
 
 
+def test_flat_m9_match_u8_tail_rec_and_hoisted_memset() -> None:
+    src = """
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct TNode {
+    int64_t key;
+    struct TNode *left;
+    struct TNode *right;
+} TNode;
+
+typedef struct Pair {
+    int32_t a;
+    int32_t b;
+} Pair;
+
+static uint8_t g_m[8192];
+
+static uint32_t match_len(const uint8_t *a, const uint8_t *b, const uint8_t *lim) {
+    const uint8_t *p = a;
+    const uint8_t *q = b;
+    while (p < lim && *q == *p) {
+        p++;
+        q++;
+    }
+    return (uint32_t)(p - a);
+}
+
+static size_t t_count(const TNode *n) {
+    if (n == NULL) return 0u;
+    return 1u + t_count(n->left) + t_count(n->right);
+}
+
+static int t_check(const TNode *n, int *has_p, int64_t *prev) {
+    if (n == NULL) return 1;
+    if (!t_check(n->left, has_p, prev)) return 0;
+    if (*has_p && n->key <= *prev) return 0;
+    *has_p = 1;
+    *prev = n->key;
+    return t_check(n->right, has_p, prev);
+}
+
+static Pair mk_pair(int32_t a, int32_t b) {
+    Pair p;
+    p.a = a;
+    p.b = b;
+    return p;
+}
+
+static int64_t sum_pairs(int32_t n) {
+    int64_t acc = 0;
+    for (int32_t i = 0; i < n; i++) {
+        Pair arr[2];
+        arr[0] = mk_pair(i, i + 1);
+        arr[1] = mk_pair(i * 2, i - 1);
+        acc += (int64_t)(arr[0].a + arr[0].b + arr[1].a + arr[1].b);
+    }
+    return acc;
+}
+
+int main(void) {
+    for (int i = 0; i < 8192; i++) g_m[i] = (uint8_t)(i % 3 == 0 ? 0x41u : 0x42u);
+    /* Page-boundary spanning identical run + mismatch */
+    for (int i = 4080; i < 4120; i++) {
+        g_m[i] = 0x5Au;
+        g_m[i + 100] = 0x5Au;
+    }
+    g_m[4113] = 0x77u;
+    uint32_t m_short = match_len(g_m, g_m + 3, g_m + 5);
+    uint32_t m_page = match_len(g_m + 4080, g_m + 4180, g_m + 4120);
+    uint32_t m_ovl = match_len(g_m + 4080, g_m + 4081, g_m + 4112);
+
+    TNode *n1 = (TNode *)malloc(sizeof(TNode));
+    TNode *n2 = (TNode *)malloc(sizeof(TNode));
+    TNode *n3 = (TNode *)malloc(sizeof(TNode));
+    n1->key = 20; n1->left = n2; n1->right = n3;
+    n2->key = 10; n2->left = NULL; n2->right = NULL;
+    n3->key = 30; n3->left = NULL; n3->right = NULL;
+    int hp = 0;
+    int64_t pk = 0;
+    size_t cnt = t_count(n1);
+    int ok = t_check(n1, &hp, &pk);
+    free(n2); free(n3); free(n1);
+
+    /* Quarantine FIFO swap (> 64 alloc/free cycles) */
+    void *ptrs[80];
+    for (int i = 0; i < 80; i++) ptrs[i] = malloc(24u);
+    for (int i = 0; i < 80; i++) free(ptrs[i]);
+    void *re = malloc(24u);
+    free(re);
+
+    printf("m=%u,%u,%u c=%zu o=%d sp=%lld\\n", m_short, m_page, m_ovl, cnt, ok, (long long)sum_pairs(32));
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m9_test.c")
+    assert "mmu_match_u8(" in zc_txt, "expected mmu_match_u8 in match_len"
+    tc_blk = zc_txt[zc_txt.index("fn t_count("):zc_txt.index("fn t_check(")]
+    assert "while " in tc_blk, f"expected accumulator loop in t_count:\n{tc_blk}"
+    tk_blk = zc_txt[zc_txt.index("fn t_check("):zc_txt.index("fn mk_pair(")]
+    assert "while " in tk_blk, f"expected tail-call loop in t_check:\n{tk_blk}"
+    sp_blk = zc_txt[zc_txt.index("fn sum_pairs("):zc_txt.index("fn main(")]
+    for_idx = sp_blk.index(": for ")
+    assert "mmu_memset(" in sp_blk[:for_idx], f"expected hoisted mmu_memset before loop:\n{sp_blk}"
+    assert "mmu_memset(" not in sp_blk[for_idx:], f"unexpected mmu_memset inside loop:\n{sp_blk}"
+    _check_flat_parity("m9_match_u8_tail_rec_and_hoisted_memset", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1400,6 +1510,7 @@ def main() -> int:
         test_flat_m5_bytecopy_zeroinit_bce,
         test_flat_m7_mmu_hoist_wire_inline_and_if_cse,
         test_flat_m8_multipath_aara_while_and_rec_base_guard,
+        test_flat_m9_match_u8_tail_rec_and_hoisted_memset,
     ]
     for fn in tests:
         fn()

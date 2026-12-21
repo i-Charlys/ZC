@@ -129,6 +129,9 @@
 #define ZC_MMU_HEAP_BASE       ((size_t)327680u)               /* 0x00050000 */
 #define ZC_MMU_HEAP_SIZE       ((size_t)720896u)               /* 704 KiB -> 0x100000 */
 #define ZC_MMU_META_RESERVE    ((size_t)UINT64_C(536870912))   /* 512 MiB out-of-line metadata */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+_Static_assert(ZC_MMU_META_RESERVE == UINT64_C(0x20000000), "meta reserve bitmask");
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -580,6 +583,18 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f64_ptr(uint8_t *p, double v) {
     memcpy(p, &v, sizeof(v));
 }
 
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memcpy_large(uint8_t *d, const uint8_t *s, size_t n) {
+    memcpy(d, s, n);
+}
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memmove_large(uint8_t *d, const uint8_t *s, size_t n) {
+    memmove(d, s, n);
+}
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memset_large(uint8_t *p, uint8_t val, size_t n) {
+    memset(p, (int)val, n);
+}
+
 ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, uint32_t src, uint64_t n) {
     if (n == 0u) {
         return;
@@ -606,9 +621,9 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
             memcpy(d + n - 16u, s + n - 16u, 16u);
             return;
         }
-        memcpy(d, s, (size_t)n);
+        zc_mmu_memcpy_large(d, s, (size_t)n);
     } else {
-        memmove(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
+        zc_mmu_memmove_large(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
     }
 }
 
@@ -623,7 +638,7 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memmove(uint8_t * ZC_RESTRICT b, uint32_t dst, 
     if (dst == src) {
         return;
     }
-    memmove(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
+    zc_mmu_memmove_large(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, uint8_t val, uint64_t n) {
@@ -641,15 +656,20 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, u
             if (n == 32u) { memset(p, 0, 32u); return; }
             if (n == 48u) { memset(p, 0, 48u); return; }
             if (n == 64u) { memset(p, 0, 64u); return; }
-        } else if (n == 32u) {
-            memset(p, 0, 32u);
-            return;
+        } else {
+            if (n == 32u) { memset(p, 0, 32u); return; }
+            if (n == 16u) { memset(p, 0, 16u); return; }
+            if (n == 48u) { memset(p, 0, 48u); return; }
+            if (n == 64u) { memset(p, 0, 64u); return; }
         }
 #else
         if (n == 32u) { memset(p, 0, 32u); return; }
+        if (n == 16u) { memset(p, 0, 16u); return; }
+        if (n == 48u) { memset(p, 0, 48u); return; }
+        if (n == 64u) { memset(p, 0, 64u); return; }
 #endif
     }
-    memset(p, (int)val, (size_t)n);
+    zc_mmu_memset_large(p, val, (size_t)n);
 }
 
 ZC_MMU_ALWAYS_INLINE int32_t zc_mmu_memcmp(const uint8_t * ZC_RESTRICT b, uint32_t a, uint32_t c, uint64_t n) {
@@ -663,9 +683,45 @@ ZC_MMU_ALWAYS_INLINE int32_t zc_mmu_memcmp(const uint8_t * ZC_RESTRICT b, uint32
     return (int32_t)memcmp(b + (uint64_t)a, b + (uint64_t)c, (size_t)n);
 }
 
+ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_match_u8(const uint8_t * ZC_RESTRICT m, uint32_t a, uint32_t b, uint32_t lim) {
+    if (a >= lim) {
+        return 0u;
+    }
+    uint32_t p = a;
+    uint32_t q = b;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (ZC_MMU_LIKELY((uint64_t)q + (uint64_t)(lim - a) <= (uint64_t)ZC_MMU_RESERVE_SIZE)) {
+        while (lim - p >= 8u) {
+            if (ZC_MMU_UNLIKELY((p & 4095u) > 4088u || (q & 4095u) > 4088u)) {
+                if (m[(uint64_t)p] != m[(uint64_t)q]) {
+                    return p - a;
+                }
+                p++;
+                q++;
+                continue;
+            }
+            uint64_t w1, w2;
+            memcpy(&w1, m + (uint64_t)p, 8u);
+            memcpy(&w2, m + (uint64_t)q, 8u);
+            uint64_t diff = w1 ^ w2;
+            if (diff != 0u) {
+                return (p - a) + (uint32_t)(__builtin_ctzll(diff) >> 3);
+            }
+            p += 8u;
+            q += 8u;
+        }
+    }
+#endif
+    while (p < lim && m[(uint64_t)p] == m[(uint64_t)q]) {
+        p++;
+        q++;
+    }
+    return p - a;
+}
+
 ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_meta_ld_u32(uint32_t off) {
     uint32_t *mp = (uint32_t *)(void *)zc_mmu_meta_ptr;
-    if (ZC_MMU_UNLIKELY(mp == NULL || (off & 3u) != 0u || (uint64_t)off + 4u > (uint64_t)ZC_MMU_META_RESERVE)) {
+    if (ZC_MMU_UNLIKELY(mp == NULL || (off & 0xE0000003u) != 0u)) {
         zc_mmu_trap();
     }
     return mp[off >> 2];
@@ -673,7 +729,7 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_meta_ld_u32(uint32_t off) {
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_meta_st_u32(uint32_t off, uint32_t val) {
     uint32_t *mp = (uint32_t *)(void *)zc_mmu_meta_ptr;
-    if (ZC_MMU_UNLIKELY(mp == NULL || (off & 3u) != 0u || (uint64_t)off + 4u > (uint64_t)ZC_MMU_META_RESERVE)) {
+    if (ZC_MMU_UNLIKELY(mp == NULL || (off & 0xE0000003u) != 0u)) {
         zc_mmu_trap();
     }
     mp[off >> 2] = val;

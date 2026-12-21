@@ -1612,15 +1612,23 @@ static inline ZcRtIdxRange zc_rt_irange_u64_span(uint64_t lo, uint64_t hi_excl) 
 }
 
 static inline bool zc_rt_i64_add_ovf(int64_t a, int64_t b, int64_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, out);
+#else
     if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return true;
     *out = a + b;
     return false;
+#endif
 }
 
 static inline bool zc_rt_i64_sub_ovf(int64_t a, int64_t b, int64_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_sub_overflow(a, b, out);
+#else
     if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return true;
     *out = a - b;
     return false;
+#endif
 }
 
 static inline bool zc_rt_i64_mul_pos_ovf(int64_t a, int64_t k, int64_t *out) {

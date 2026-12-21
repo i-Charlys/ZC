@@ -5830,13 +5830,26 @@ class _FnBodyWalker:
             )
         ):
             return "BAD"
+        then_pos = pos_step_vars
+        if (
+            isinstance(ife.cond, BinExpr)
+            and isinstance(ife.cond.left, IdentExpr)
+            and isinstance(ife.cond.right, LitExpr)
+            and ife.cond.right.kind == "int"
+            and isinstance(ife.cond.right.value, int)
+        ):
+            _s_nm = ife.cond.left.name
+            _rv = ife.cond.right.value
+            if (ife.cond.op == ">" and _rv >= 0) or (ife.cond.op == ">=" and _rv >= 1):
+                if not self._mentions_assign(ife.then_block, _s_nm):
+                    then_pos = (set(pos_step_vars) if pos_step_vars is not None else set()) | {_s_nm}
         p_then = self._verify_var_progress_block(
             ife.then_block,
             vname,
             direction,
             already_progressed=already_progressed,
             loop_label=loop_label,
-            pos_step_vars=pos_step_vars,
+            pos_step_vars=then_pos,
         )
         if p_then == "BAD":
             return "BAD"
