@@ -11,13 +11,10 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from zclang.c_lift_flat import lift_c_flat_source
+from zclang.c_lift_flat import lift_c_flat_file, lift_c_flat_source
 
 
-def _check_flat_parity(name: str, c_src: str) -> None:
-    zc_src = lift_c_flat_source(c_src, filename=f"{name}.c")
-    assert "raw {" not in zc_src and "raw{" not in zc_src
-    assert 'extern "C"' not in zc_src
+def _check_flat_parity(name: str, c_src: str, *, preprocess: bool = False, link_m: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix=f"zc_flat_{name}_") as td:
         d = pathlib.Path(td)
         c_file = d / f"{name}.c"
@@ -25,8 +22,17 @@ def _check_flat_parity(name: str, c_src: str) -> None:
         c_bin = d / f"{name}_c"
         zc_bin = d / f"{name}_zc"
         c_file.write_text(c_src, encoding="utf-8")
+        if preprocess:
+            zc_src = lift_c_flat_file(str(c_file), preprocess=True)
+        else:
+            zc_src = lift_c_flat_source(c_src, filename=f"{name}.c")
+        assert "raw {" not in zc_src and "raw{" not in zc_src
+        assert 'extern "C"' not in zc_src
         zc_file.write_text(zc_src, encoding="utf-8")
-        subprocess.run(["gcc", "-O2", str(c_file), "-o", str(c_bin)], check=True)
+        gcc_cmd = ["gcc", "-O2", str(c_file), "-o", str(c_bin)]
+        if link_m:
+            gcc_cmd.append("-lm")
+        subprocess.run(gcc_cmd, check=True)
         c_out = subprocess.check_output([str(c_bin)], text=True)
         comp = subprocess.run(
             [str(ROOT / "bin" / "zc"), "--strict-syntax", str(zc_file), "-o", str(zc_bin)],
@@ -2492,6 +2498,84 @@ int main(void) {
     _check_flat_parity("m22_nested_setjmp_longjmp", sj_src)
 
 
+def test_flat_m23_stdlib_stdio_ctype_errno_rtfmt() -> None:
+    with tempfile.TemporaryDirectory(prefix="zc_flat_m23_") as tmp:
+        data_file = pathlib.Path(tmp) / "sample.txt"
+        data_file.write_text("AB\ncdef\n1234", encoding="utf-8")
+        dp = str(data_file).replace("\\", "\\\\")
+        src = f"""
+#include <ctype.h>
+#include <errno.h>
+#include <locale.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+static int rt_fmt_call(char *buf, size_t cap, const char *fmt, int d, unsigned x, double f, const char *s) {{
+    return snprintf(buf, cap, fmt, d, x, f, s);
+}}
+
+int main(void) {{
+    errno = 0;
+    errno = 22;
+    int e = errno;
+    const struct lconv *lc = localeconv();
+    int ct = (isalpha('A') ? 1 : 0) | (isdigit('7') ? 2 : 0) | (isspace(' ') ? 4 : 0) |
+             (isxdigit('f') ? 8 : 0) | (ispunct('!') ? 16 : 0) | (isalpha('0') ? 32 : 0);
+
+    const char *hay = "hello_1234_world";
+    const char *mc = (const char *)memchr(hay, '_', 10u);
+    size_t sp = strspn("1234abc", "0123456789");
+    size_t csp = strcspn("abc_def", "_:");
+    const char *pb = strpbrk("abcdef", "xez");
+    const char *ss = strstr(hay, "1234");
+    int sc = strcoll("abc", "abd") < 0 ? -1 : 1;
+
+    int fe = 0;
+    double fm = frexp(12.0, &fe);
+    double tv = tan(0.5);
+    double l2 = log2(32.0);
+    double a2 = atan2(1.0, -1.0);
+    double dt = difftime((time_t)105, (time_t)100);
+
+    char fmt_buf[128];
+    const char *dyn_fmt = "%d|%04x|%.4f|%s";
+    int n_fmt = rt_fmt_call(fmt_buf, sizeof(fmt_buf), dyn_fmt, -42, 0x2au, 3.14159, "ok");
+    char a_buf[64];
+    const char *afmt = "%a";
+    snprintf(a_buf, sizeof(a_buf), afmt, 1.5);
+
+    fprintf(stdout, "e=%d dp=%s ct=%d mc=%c sp=%zu csp=%zu pb=%c ss=%.4s sc=%d\\n",
+            e, lc->decimal_point, ct, mc ? *mc : '?', sp, csp, pb ? *pb : '?', ss ? ss : "?", sc);
+    fprintf(stdout, "m=%.4f:%d:%.4f:%.2f:%.4f:%.1f\\n", fm, fe, tv, l2, a2, dt);
+    const char *msg = "fw_ok\\n";
+    fwrite(msg, 1u, 6u, stdout);
+    printf("rt=%d:%s:%s\\n", n_fmt, fmt_buf, a_buf);
+
+    FILE *fp = fopen("{dp}", "rb");
+    if (!fp) {{
+        printf("fopen_fail\\n");
+        return 1;
+    }}
+    int c1 = getc(fp);
+    ungetc('Z', fp);
+    int c2 = getc(fp);
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 3, SEEK_SET);
+    char rbuf[16];
+    size_t nr = fread(rbuf, 1u, 4u, fp);
+    rbuf[nr] = '\\0';
+    fclose(fp);
+    printf("io=%c:%c:%ld:%zu:%s\\n", (char)c1, (char)c2, sz, nr, rbuf);
+    return 0;
+}}
+"""
+        _check_flat_parity("m23_stdlib_stdio_ctype_errno_rtfmt", src, preprocess=True, link_m=True)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2524,6 +2608,7 @@ def main() -> int:
         test_flat_m20_cjson_sscanf_float_and_size,
         test_flat_m21_fast_overlap_strtod_and_leading_exit,
         test_flat_m22_c11_lang_va_setjmp_computed_goto,
+        test_flat_m23_stdlib_stdio_ctype_errno_rtfmt,
     ]
     for fn in tests:
         fn()

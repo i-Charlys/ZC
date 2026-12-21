@@ -1614,7 +1614,7 @@ def _filter_gcc_e_output_with_sys_typedefs(
             # System headers contribute type information only: keep `typedef` and
             # `struct`/`union`/`enum` declarations so `size_t`/`FILE`/`uint8_t` resolve,
             # drop their function declarations and definitions.
-            if not (stripped.startswith("typedef") or re.match(r"^(struct|union|enum)", stripped)):
+            if not (stripped.startswith("typedef") or re.match(r"^(struct|union|enum)(?:\s|\{|$)", stripped)):
                 out_lines.append("")
                 continue
             sys_keep_active = True

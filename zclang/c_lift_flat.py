@@ -257,6 +257,32 @@ class FlatLayout:
                 return l | r
             if expr.op == "^":
                 return l ^ r
+            if expr.op == "<":
+                return 1 if l < r else 0
+            if expr.op == "<=":
+                return 1 if l <= r else 0
+            if expr.op == ">":
+                return 1 if l > r else 0
+            if expr.op == ">=":
+                return 1 if l >= r else 0
+            if expr.op == "==":
+                return 1 if l == r else 0
+            if expr.op == "!=":
+                return 1 if l != r else 0
+            if expr.op == "&&":
+                return 1 if (l and r) else 0
+            if expr.op == "||":
+                return 1 if (l or r) else 0
+            if expr.op in ("/", "%") and r != 0:
+                q = abs(l) // abs(r)
+                if (l < 0) != (r < 0):
+                    q = -q
+                return q if expr.op == "/" else (l - q * r)
+        if isinstance(expr, CTernary):
+            c = self.eval_const(expr.cond)
+            if c is not None:
+                return self.eval_const(expr.then_expr if c else expr.else_expr)
+            return None
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
                 return self.sizeof_type(expr.target_type)
@@ -1884,6 +1910,850 @@ fn _zc_flat_asin(x: f64) -> f64 {
     return 1.5707963267948966 - _zc_flat_acos(x)
 }
 
+fn _zc_flat_tan(x: f64) -> f64 {
+    return _zc_flat_sin(x) / _zc_flat_cos(x)
+}
+
+fn _zc_flat_log2(x: f64) -> f64 {
+    return _zc_flat_log(x) * 1.4426950408889634
+}
+
+fn _zc_flat_log10(x: f64) -> f64 {
+    return _zc_flat_log(x) * 0.4342944819032518
+}
+
+fn _zc_flat_atan2(y: f64, x: f64) -> f64 {
+    if x != x || y != y { return 0.0 / 0.0 }
+    pi: f64 := 3.141592653589793
+    pi2: f64 := 1.5707963267948966
+    if x > 0.0 {
+        return _zc_flat_atan(y / x)
+    }
+    if x < 0.0 {
+        if y >= 0.0 { return _zc_flat_atan(y / x) + pi }
+        return _zc_flat_atan(y / x) - pi
+    }
+    if y > 0.0 { return pi2 }
+    if y < 0.0 { return -pi2 }
+    yb: u64 := f64_to_bits(y) >> 63u64
+    xb: u64 := f64_to_bits(x) >> 63u64
+    if xb != 0u64 {
+        return (yb != 0u64) ? (-pi) : pi
+    }
+    return (yb != 0u64) ? (-0.0) : 0.0
+}
+
+fn _zc_flat_frexp(m: &_ZcFlatMem, x_in: f64, exp_ptr: u32) -> f64 {
+    bits: u64 := f64_to_bits(x_in)
+    sign: u64 := bits & 0x8000000000000000u64
+    exp_raw: i32 := i32((bits >> 52u64) & 0x7FFu64)
+    frac: u64 := bits & 0x000FFFFFFFFFFFFFu64
+    if exp_raw == 0i32 && frac == 0u64 {
+        if exp_ptr != 0u32 { mmu_st_u32(exp_ptr, 0u32) }
+        return x_in
+    }
+    if exp_raw == 2047i32 {
+        if exp_ptr != 0u32 { mmu_st_u32(exp_ptr, 0u32) }
+        return x_in
+    }
+    x: f64 := x_in
+    adj: i32 := 0i32
+    if exp_raw == 0i32 {
+        x = x_in * 18014398509481984.0
+        bits = f64_to_bits(x)
+        exp_raw = i32((bits >> 52u64) & 0x7FFu64)
+        frac = bits & 0x000FFFFFFFFFFFFFu64
+        adj = -54i32
+    }
+    e: i32 := (exp_raw - 1022i32) + adj
+    if exp_ptr != 0u32 { mmu_st_u32(exp_ptr, u32(e)) }
+    return f64_from_bits(sign | (1022u64 << 52u64) | frac)
+}
+
+fn _zc_flat_memchr(m: &_ZcFlatMem, s: u32, c: i32, n: u64) -> u32 {
+    target: u8 := u8(c)
+    for i in 0u64..n {
+        if mmu_ld_u8(s +% u32(i)) == target {
+            return s +% u32(i)
+        }
+    }
+    return 0u32
+}
+
+fn _zc_flat_strspn(m: &_ZcFlatMem, s: u32, accept: u32) -> u64 {
+    for _se in 0u32..4096u32 {
+        for _si in 0u32..4096u32 {
+            idx: u32 := (_se << 12u32) | _si
+            ch: u8 := mmu_ld_u8(s +% idx)
+            if ch == 0u8 { return u64(idx) }
+            found: bool := false
+            for j in 0u32..1024u32 {
+                ac: u8 := mmu_ld_u8(accept +% j)
+                if ac == 0u8 { stop }
+                if ac == ch { found = true; stop }
+            }
+            if !found { return u64(idx) }
+        }
+    }
+    mmu_trap()
+    return 0u64
+}
+
+fn _zc_flat_strcspn(m: &_ZcFlatMem, s: u32, reject: u32) -> u64 {
+    for _se in 0u32..4096u32 {
+        for _si in 0u32..4096u32 {
+            idx: u32 := (_se << 12u32) | _si
+            ch: u8 := mmu_ld_u8(s +% idx)
+            if ch == 0u8 { return u64(idx) }
+            for j in 0u32..1024u32 {
+                rc: u8 := mmu_ld_u8(reject +% j)
+                if rc == 0u8 { stop }
+                if rc == ch { return u64(idx) }
+            }
+        }
+    }
+    mmu_trap()
+    return 0u64
+}
+
+fn _zc_flat_strpbrk(m: &_ZcFlatMem, s: u32, accept: u32) -> u32 {
+    for _se in 0u32..4096u32 {
+        for _si in 0u32..4096u32 {
+            idx: u32 := (_se << 12u32) | _si
+            ch: u8 := mmu_ld_u8(s +% idx)
+            if ch == 0u8 { return 0u32 }
+            for j in 0u32..1024u32 {
+                ac: u8 := mmu_ld_u8(accept +% j)
+                if ac == 0u8 { stop }
+                if ac == ch { return s +% idx }
+            }
+        }
+    }
+    mmu_trap()
+    return 0u32
+}
+
+fn _zc_flat_strstr(m: &_ZcFlatMem, hay: u32, needle: u32) -> u32 {
+    n0: u8 := mmu_ld_u8(needle)
+    if n0 == 0u8 { return hay }
+    for _se in 0u32..4096u32 {
+        for _si in 0u32..4096u32 {
+            idx: u32 := (_se << 12u32) | _si
+            hc: u8 := mmu_ld_u8(hay +% idx)
+            if hc == 0u8 { return 0u32 }
+            if hc == n0 {
+                ok: bool := true
+                for k in 1u32..65536u32 {
+                    nc: u8 := mmu_ld_u8(needle +% k)
+                    if nc == 0u8 { stop }
+                    if mmu_ld_u8(hay +% idx +% k) != nc {
+                        ok = false
+                        stop
+                    }
+                }
+                if ok { return hay +% idx }
+            }
+        }
+    }
+    mmu_trap()
+    return 0u32
+}
+
+fn _zc_flat_init_ctype_b(m: &_ZcFlatMem, tbl: u32) {
+    for c in 0u32..256u32 {
+        mask: u16 := 0u16
+        is_up: bool := (c >= 65u32 && c <= 90u32)
+        is_lo: bool := (c >= 97u32 && c <= 122u32)
+        is_al: bool := is_up || is_lo
+        is_dg: bool := (c >= 48u32 && c <= 57u32)
+        if is_up { mask = mask | 0x0100u16 }
+        if is_lo { mask = mask | 0x0200u16 }
+        if is_al { mask = mask | 0x0400u16 }
+        if is_dg { mask = mask | 0x0800u16 }
+        if is_dg || (c >= 65u32 && c <= 70u32) || (c >= 97u32 && c <= 102u32) { mask = mask | 0x1000u16 }
+        if (c >= 9u32 && c <= 13u32) || c == 32u32 { mask = mask | 0x2000u16 }
+        if c >= 32u32 && c <= 126u32 { mask = mask | 0x4000u16 }
+        if c >= 33u32 && c <= 126u32 { mask = mask | 0x8000u16 }
+        if c == 9u32 || c == 32u32 { mask = mask | 0x0001u16 }
+        if c <= 31u32 || c == 127u32 { mask = mask | 0x0002u16 }
+        if (c >= 33u32 && c <= 47u32) || (c >= 58u32 && c <= 64u32) || (c >= 91u32 && c <= 96u32) || (c >= 123u32 && c <= 126u32) { mask = mask | 0x0004u16 }
+        if is_al || is_dg { mask = mask | 0x0008u16 }
+        mmu_st_u16(tbl +% 256u32 +% (c *% 2u32), mask)
+    }
+}
+
+fn _zc_flat_fmt_hex_float(buf: &FmtBuf, val: f64, prec: i64, upper: bool) -> bool {
+    bits: u64 := f64_to_bits(val)
+    sign: u64 := bits >> 63u64
+    exp_raw: i64 := i64((bits >> 52u64) & 0x7FFu64)
+    frac: u64 := bits & 0x000FFFFFFFFFFFFFu64
+    if exp_raw == 2047i64 {
+        if frac != 0u64 { return fmt_push_bytes(buf, upper ? b"NAN" : b"nan") }
+        if sign != 0u64 { _ := fmt_push_byte(buf, 45u8) }
+        return fmt_push_bytes(buf, upper ? b"INF" : b"inf")
+    }
+    if sign != 0u64 { _ := fmt_push_byte(buf, 45u8) }
+    _ := fmt_push_bytes(buf, upper ? b"0X" : b"0x")
+    if exp_raw == 0i64 && frac == 0u64 {
+        _ := fmt_push_byte(buf, 48u8)
+        if prec > 0i64 {
+            _ := fmt_push_byte(buf, 46u8)
+            for _z in 0..prec { _ := fmt_push_byte(buf, 48u8) }
+        }
+        _ := fmt_push_bytes(buf, upper ? b"P+0" : b"p+0")
+        return true
+    }
+    lead: u8 := (exp_raw == 0i64) ? 48u8 : 49u8
+    exp2: i64 := (exp_raw == 0i64) ? -1022i64 : (exp_raw - 1023i64)
+    _ := fmt_push_byte(buf, lead)
+    ndig: i64 := 13i64
+    if prec < 0i64 {
+        for _t in 0..13 {
+            if ndig <= 0i64 { stop }
+            sh: u64 := u64((13i64 - ndig) * 4i64)
+            if ((frac >> sh) & 0xFu64) != 0u64 { stop }
+            ndig = ndig - 1i64
+        }
+    } else {
+        ndig = prec
+    }
+    if ndig > 0i64 {
+        _ := fmt_push_byte(buf, 46u8)
+        for di in 0..ndig {
+            if di < 13i64 {
+                sh2: u64 := u64((12i64 - di) * 4i64)
+                nib: u8 := u8((frac >> sh2) & 0xFu64)
+                ch: u8 := (nib < 10u8) ? (48u8 + nib) : ((upper ? 55u8 : 87u8) + nib)
+                _ := fmt_push_byte(buf, ch)
+            } else {
+                _ := fmt_push_byte(buf, 48u8)
+            }
+        }
+    }
+    _ := fmt_push_byte(buf, upper ? 80u8 : 112u8)
+    if exp2 < 0i64 {
+        _ := fmt_push_byte(buf, 45u8)
+        _ := fmt_push_u64(buf, u64(-exp2))
+    } else {
+        _ := fmt_push_byte(buf, 43u8)
+        _ := fmt_push_u64(buf, u64(exp2))
+    }
+    return true
+}
+
+fn _zc_flat_fmt_rt(m: &_ZcFlatMem, buf: &FmtBuf, fmt: u32, va_in: u32) {
+    fi: u32 := 0u32
+    va: u32 := va_in
+    for _step in 0u32..65536u32 {
+        ch: u8 := mmu_ld_u8(fmt +% fi)
+        if ch == 0u8 { return }
+        if ch != 37u8 {
+            _ := fmt_push_byte(buf, ch)
+            fi = fi +% 1u32
+            next
+        }
+        fi = fi +% 1u32
+        left: bool := false
+        plus: bool := false
+        space: bool := false
+        zpad: bool := false
+        alt: bool := false
+        for _fl in 0..16 {
+            fc: u8 := mmu_ld_u8(fmt +% fi)
+            if fc == 45u8 { left = true; fi = fi +% 1u32 }
+            else if fc == 43u8 { plus = true; fi = fi +% 1u32 }
+            else if fc == 32u8 { space = true; fi = fi +% 1u32 }
+            else if fc == 48u8 { zpad = true; fi = fi +% 1u32 }
+            else if fc == 35u8 { alt = true; fi = fi +% 1u32 }
+            else { stop }
+        }
+        width: i64 := 0i64
+        if mmu_ld_u8(fmt +% fi) == 42u8 {
+            wv: i64 := i64(mmu_ld_u64(va))
+            va = va +% 8u32
+            if wv < 0i64 { left = true; width = -wv } else { width = wv }
+            fi = fi +% 1u32
+        } else {
+            for _wd in 0..16 {
+                dc: u8 := mmu_ld_u8(fmt +% fi)
+                if dc < 48u8 || dc > 57u8 { stop }
+                if width < 4096i64 { width = width * 10i64 + i64(dc - 48u8) }
+                fi = fi +% 1u32
+            }
+        }
+        prec: i64 := -1i64
+        if mmu_ld_u8(fmt +% fi) == 46u8 {
+            fi = fi +% 1u32
+            prec = 0i64
+            if mmu_ld_u8(fmt +% fi) == 42u8 {
+                pv: i64 := i64(mmu_ld_u64(va))
+                va = va +% 8u32
+                prec = (pv < 0i64) ? -1i64 : pv
+                fi = fi +% 1u32
+            } else {
+                for _pd in 0..16 {
+                    dc2: u8 := mmu_ld_u8(fmt +% fi)
+                    if dc2 < 48u8 || dc2 > 57u8 { stop }
+                    if prec < 4096i64 { prec = prec * 10i64 + i64(dc2 - 48u8) }
+                    fi = fi +% 1u32
+                }
+            }
+        }
+        is_long: bool := false
+        for _lm in 0..4 {
+            lc: u8 := mmu_ld_u8(fmt +% fi)
+            if lc == 108u8 || lc == 122u8 || lc == 116u8 || lc == 106u8 {
+                is_long = true
+                fi = fi +% 1u32
+            } else if lc == 104u8 {
+                fi = fi +% 1u32
+            } else {
+                stop
+            }
+        }
+        spec: u8 := mmu_ld_u8(fmt +% fi)
+        if spec == 0u8 { return }
+        fi = fi +% 1u32
+        if spec == 37u8 {
+            _ := fmt_push_byte(buf, 37u8)
+            next
+        }
+        if spec == 99u8 {
+            cv: u8 := u8(mmu_ld_u64(va))
+            va = va +% 8u32
+            pad: i64 := (width > 1i64) ? (width - 1i64) : 0i64
+            if !left {
+                for _p in 0..pad { _ := fmt_push_byte(buf, 32u8) }
+            }
+            _ := fmt_push_byte(buf, cv)
+            if left {
+                for _p in 0..pad { _ := fmt_push_byte(buf, 32u8) }
+            }
+            next
+        }
+        if spec == 115u8 {
+            sp: u32 := u32(mmu_ld_u64(va))
+            va = va +% 8u32
+            slen: i64 := 0i64
+            if sp == 0u32 {
+                slen = 6i64
+            } else {
+                for _sl in 0..65536 {
+                    if prec >= 0i64 && slen >= prec { stop }
+                    if mmu_ld_u8(sp +% u32(slen)) == 0u8 { stop }
+                    slen = slen + 1i64
+                }
+            }
+            if prec >= 0i64 && slen > prec { slen = prec }
+            pad2: i64 := (width > slen) ? (width - slen) : 0i64
+            if !left {
+                for _p in 0..pad2 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            if sp == 0u32 {
+                _ := fmt_push_bytes(buf, b"(null)")
+            } else {
+                for si in 0..slen { _ := fmt_push_byte(buf, mmu_ld_u8(sp +% u32(si))) }
+            }
+            if left {
+                for _p in 0..pad2 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            next
+        }
+        if spec == 100u8 || spec == 105u8 {
+            raw_d: u64 := mmu_ld_u64(va)
+            va = va +% 8u32
+            sv: i64 := is_long ? i64(raw_d) : i64(i32(raw_d))
+            neg: bool := sv < 0i64
+            mag: u64 := neg ? (0u64 -% u64(sv)) : u64(sv)
+            tmp_d: FmtBuf := uninit
+            fmt_reset(&tmp_d)
+            if !(prec == 0i64 && mag == 0u64) {
+                _ := fmt_push_u64(&tmp_d, mag)
+            }
+            dlen: i64 := tmp_d.len
+            zprec: i64 := (prec > dlen) ? (prec - dlen) : 0i64
+            sign_len: i64 := (neg || plus || space) ? 1i64 : 0i64
+            tot: i64 := sign_len + zprec + dlen
+            pad3: i64 := (width > tot) ? (width - tot) : 0i64
+            use_z: bool := zpad && !left && prec < 0i64
+            if !left && !use_z {
+                for _p in 0..pad3 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            if neg { _ := fmt_push_byte(buf, 45u8) }
+            else if plus { _ := fmt_push_byte(buf, 43u8) }
+            else if space { _ := fmt_push_byte(buf, 32u8) }
+            if use_z {
+                for _p in 0..pad3 { _ := fmt_push_byte(buf, 48u8) }
+            }
+            for _zp in 0..zprec { _ := fmt_push_byte(buf, 48u8) }
+            for di in 0..dlen { _ := fmt_push_byte(buf, tmp_d.data[di]) }
+            if left {
+                for _p in 0..pad3 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            next
+        }
+        if spec == 117u8 || spec == 111u8 || spec == 120u8 || spec == 88u8 || spec == 112u8 {
+            raw_u: u64 := mmu_ld_u64(va)
+            va = va +% 8u32
+            uv: u64 := (is_long || spec == 112u8) ? raw_u : u64(u32(raw_u))
+            upper_h: bool := (spec == 88u8)
+            base_u: u64 := (spec == 111u8) ? 8u64 : ((spec == 117u8) ? 10u64 : 16u64)
+            rev: u8[32] := [0u8; 32]
+            rlen: i64 := 0i64
+            if uv == 0u64 {
+                if prec != 0i64 {
+                    rev[0] = 48u8
+                    rlen = 1i64
+                }
+            } else {
+                t_u: u64 := uv
+                for _rd in 0..32 {
+                    if t_u == 0u64 { stop }
+                    dg: u8 := u8(t_u % base_u)
+                    rev[rlen] = (dg < 10u8) ? (48u8 + dg) : ((upper_h ? 55u8 : 87u8) + dg)
+                    t_u = t_u / base_u
+                    rlen = rlen + 1i64
+                }
+            }
+            has_0x: bool := (spec == 112u8) || (alt && (spec == 120u8 || spec == 88u8) && uv != 0u64)
+            has_0: bool := alt && spec == 111u8 && (uv != 0u64 || prec == 0i64)
+            pfx_len: i64 := has_0x ? 2i64 : (has_0 ? 1i64 : 0i64)
+            zprec2: i64 := (prec > rlen) ? (prec - rlen) : 0i64
+            tot2: i64 := pfx_len + zprec2 + rlen
+            pad4: i64 := (width > tot2) ? (width - tot2) : 0i64
+            use_z2: bool := zpad && !left && prec < 0i64
+            if !left && !use_z2 {
+                for _p in 0..pad4 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            if has_0x {
+                _ := fmt_push_byte(buf, 48u8)
+                _ := fmt_push_byte(buf, upper_h ? 88u8 : 120u8)
+            } else if has_0 {
+                _ := fmt_push_byte(buf, 48u8)
+            }
+            if use_z2 {
+                for _p in 0..pad4 { _ := fmt_push_byte(buf, 48u8) }
+            }
+            for _zp in 0..zprec2 { _ := fmt_push_byte(buf, 48u8) }
+            for ri in 0..rlen { _ := fmt_push_byte(buf, rev[rlen - 1i64 - ri]) }
+            if left {
+                for _p in 0..pad4 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            next
+        }
+        if spec == 102u8 || spec == 70u8 || spec == 101u8 || spec == 69u8 || spec == 103u8 || spec == 71u8 || spec == 97u8 || spec == 65u8 {
+            fv: f64 := f64_from_bits(mmu_ld_u64(va))
+            va = va +% 8u32
+            tmp_f: FmtBuf := uninit
+            fmt_reset(&tmp_f)
+            if spec == 97u8 || spec == 65u8 {
+                _ := _zc_flat_fmt_hex_float(&tmp_f, fv, prec, spec == 65u8)
+            } else {
+                mode: i32 := 0i32
+                if spec == 101u8 { mode = 1i32 }
+                else if spec == 103u8 { mode = 2i32 }
+                else if spec == 69u8 { mode = 3i32 }
+                else if spec == 71u8 { mode = 4i32 }
+                else if spec == 70u8 { mode = 5i32 }
+                _ := _zc_flat_fmt_f64(&tmp_f, fv, prec, mode)
+            }
+            flen: i64 := tmp_f.len
+            add_sign: bool := (plus || space) && (flen == 0i64 || tmp_f.data[0] != 45u8)
+            tot3: i64 := flen + (add_sign ? 1i64 : 0i64)
+            pad5: i64 := (width > tot3) ? (width - tot3) : 0i64
+            if !left && !zpad {
+                for _p in 0..pad5 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            if add_sign {
+                _ := fmt_push_byte(buf, plus ? 43u8 : 32u8)
+            }
+            if !left && zpad {
+                if flen > 0i64 && tmp_f.data[0] == 45u8 {
+                    _ := fmt_push_byte(buf, 45u8)
+                    for _p in 0..pad5 { _ := fmt_push_byte(buf, 48u8) }
+                    for di in 1..flen { _ := fmt_push_byte(buf, tmp_f.data[di]) }
+                } else {
+                    for _p in 0..pad5 { _ := fmt_push_byte(buf, 48u8) }
+                    for di in 0..flen { _ := fmt_push_byte(buf, tmp_f.data[di]) }
+                }
+            } else {
+                for di in 0..flen { _ := fmt_push_byte(buf, tmp_f.data[di]) }
+            }
+            if left {
+                for _p in 0..pad5 { _ := fmt_push_byte(buf, 32u8) }
+            }
+            next
+        }
+    }
+}
+
+fn _zc_flat_snprintf_rt(m: &_ZcFlatMem, dst: u32, cap: u64, fmt: u32, va_base: u32) -> i32 {
+    fb: FmtBuf := uninit
+    fmt_reset(&fb)
+    _zc_flat_fmt_rt(m, &fb, fmt, va_base)
+    n: i64 := fb.len
+    if cap > 0u64 && dst != 0u32 {
+        lim: i64 := i64(cap -% 1u64)
+        take: i64 := (n < lim) ? n : lim
+        for i in 0..take {
+            mmu_st_u8(dst +% u32(i), fb.data[i])
+        }
+        mmu_st_u8(dst +% u32(take), 0u8)
+    }
+    return i32(n)
+}
+
+fn _zc_flat_fprintf_rt(m: &_ZcFlatMem, fp: u32, fmt: u32, va_base: u32) -> i32 {
+    fb: FmtBuf := uninit
+    fmt_reset(&fb)
+    _zc_flat_fmt_rt(m, &fb, fmt, va_base)
+    if fp == 2u32 {
+        _ := stdout_write(fb.data[0..fb.len])
+    } else if fp == 3u32 {
+        _ := stderr_write(fb.data[0..fb.len])
+    }
+    return i32(fb.len)
+}
+
+fn _zc_flat_fwrite(m: &_ZcFlatMem, src: u32, sz: u64, nmemb: u64, fp: u32) -> u64 {
+    tot: u64 := sz *% nmemb
+    if tot == 0u64 { return 0u64 }
+    if fp != 2u32 && fp != 3u32 { return 0u64 }
+    chunk: u8[1024] := [0u8; 1024]
+    pos: u64 := 0u64
+    for _step in 0..65536 {
+        if pos >= tot { stop }
+        rem: u64 := tot -% pos
+        take: u64 := (rem < 1024u64) ? rem : 1024u64
+        for i in 0u64..take {
+            chunk[i] = mmu_ld_u8(src +% u32(pos +% i))
+        }
+        if fp == 2u32 {
+            _ := stdout_write(chunk[0..i64(take)])
+        } else {
+            _ := stderr_write(chunk[0..i64(take)])
+        }
+        pos = pos +% take
+    }
+    return nmemb
+}
+
+// shortcut: read-only fopen buffered up to 64 KiB via std/fs; raise chunk buffer if larger files are opened
+fn _zc_flat_fopen(m: &_ZcFlatMem, tab: u32, errno_p: u32, path: u32, mode: u32) -> u32 {
+    if path == 0u32 || mode == 0u32 { return 0u32 }
+    m0: u8 := mmu_ld_u8(mode)
+    if m0 != 114u8 {
+        if errno_p != 0u32 { mmu_st_u32(errno_p, 13u32) }
+        return 0u32
+    }
+    slot: u32 := 16u32
+    for s in 0u32..16u32 {
+        sa: u32 := tab +% (s *% 24u32)
+        if (mmu_ld_u32(sa +% 12u32) & 1u32) == 0u32 {
+            slot = s
+            stop
+        }
+    }
+    if slot >= 16u32 {
+        if errno_p != 0u32 { mmu_st_u32(errno_p, 24u32) }
+        return 0u32
+    }
+    pbuf: u8[512] := [0u8; 512]
+    plen: i64 := 0i64
+    for i in 0..511 {
+        c: u8 := mmu_ld_u8(path +% u32(i))
+        if c == 0u8 { stop }
+        pbuf[i] = c
+        plen = plen + 1i64
+    }
+    if plen == 0i64 {
+        if errno_p != 0u32 { mmu_st_u32(errno_p, 2u32) }
+        return 0u32
+    }
+    fsz: u64 := switch fs_file_size(pbuf[0..plen]) {
+        Ok(n) => n
+        Err(_) => {
+            if errno_p != 0u32 { mmu_st_u32(errno_p, 2u32) }
+            return 0u32
+        }
+    }
+    if fsz > 65536u64 {
+        if errno_p != 0u32 { mmu_st_u32(errno_p, 27u32) }
+        return 0u32
+    }
+    fbuf: u8[65536] := [0u8; 65536]
+    nread: i64 := 0i64
+    if fsz > 0u64 {
+        nread = switch fs_read_file_into(pbuf[0..plen], fbuf[0..65536]) {
+            Ok(n) => n
+            Err(_) => {
+                if errno_p != 0u32 { mmu_st_u32(errno_p, 5u32) }
+                return 0u32
+            }
+        }
+    }
+    hptr: u32 := _zc_flat_malloc(m, u64((nread > 0i64) ? nread : 1i64))
+    if hptr == 0u32 {
+        if errno_p != 0u32 { mmu_st_u32(errno_p, 12u32) }
+        return 0u32
+    }
+    for i in 0..nread {
+        mmu_st_u8(hptr +% u32(i), fbuf[i])
+    }
+    saddr: u32 := tab +% (slot *% 24u32)
+    mmu_st_u32(saddr, hptr)
+    mmu_st_u32(saddr +% 4u32, u32(nread))
+    mmu_st_u32(saddr +% 8u32, 0u32)
+    mmu_st_u32(saddr +% 12u32, 1u32)
+    mmu_st_u32(saddr +% 16u32, 0u32)
+    return 16u32 +% slot
+}
+
+fn _zc_flat_fclose(m: &_ZcFlatMem, tab: u32, fp: u32) -> i32 {
+    if fp < 16u32 || fp >= 32u32 { return 0i32 }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    fl: u32 := mmu_ld_u32(saddr +% 12u32)
+    if (fl & 1u32) == 0u32 { return -1i32 }
+    hptr: u32 := mmu_ld_u32(saddr)
+    if hptr != 0u32 { _zc_flat_free(m, hptr) }
+    mmu_st_u32(saddr, 0u32)
+    mmu_st_u32(saddr +% 4u32, 0u32)
+    mmu_st_u32(saddr +% 8u32, 0u32)
+    mmu_st_u32(saddr +% 12u32, 0u32)
+    mmu_st_u32(saddr +% 16u32, 0u32)
+    return 0i32
+}
+
+fn _zc_flat_getc(m: &_ZcFlatMem, tab: u32, fp: u32) -> i32 {
+    if fp == 1u32 {
+        ib: u8[1] := [0u8; 1]
+        nr: u32 := switch stdin_read(ib[0..1]) {
+            Ok(n) => n
+            Err(_) => 0u32
+        }
+        return (nr == 1u32) ? i32(ib[0]) : -1i32
+    }
+    if fp < 16u32 || fp >= 32u32 { return -1i32 }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    fl: u32 := mmu_ld_u32(saddr +% 12u32)
+    if (fl & 1u32) == 0u32 { return -1i32 }
+    if (fl & 8u32) != 0u32 {
+        ch_u: i32 := i32(mmu_ld_u32(saddr +% 16u32))
+        mmu_st_u32(saddr +% 12u32, fl & (~8u32))
+        return ch_u
+    }
+    pos: u32 := mmu_ld_u32(saddr +% 8u32)
+    flen: u32 := mmu_ld_u32(saddr +% 4u32)
+    if pos >= flen {
+        mmu_st_u32(saddr +% 12u32, fl | 2u32)
+        return -1i32
+    }
+    hptr: u32 := mmu_ld_u32(saddr)
+    ch: u8 := mmu_ld_u8(hptr +% pos)
+    mmu_st_u32(saddr +% 8u32, pos +% 1u32)
+    return i32(ch)
+}
+
+fn _zc_flat_ungetc(m: &_ZcFlatMem, tab: u32, c: i32, fp: u32) -> i32 {
+    if c == -1i32 || fp < 16u32 || fp >= 32u32 { return -1i32 }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    fl: u32 := mmu_ld_u32(saddr +% 12u32)
+    if (fl & 1u32) == 0u32 { return -1i32 }
+    mmu_st_u32(saddr +% 16u32, u32(u8(c)))
+    mmu_st_u32(saddr +% 12u32, (fl | 8u32) & (~2u32))
+    return i32(u8(c))
+}
+
+fn _zc_flat_fread(m: &_ZcFlatMem, tab: u32, dst: u32, sz: u64, nmemb: u64, fp: u32) -> u64 {
+    tot: u64 := sz *% nmemb
+    if tot == 0u64 { return 0u64 }
+    got: u64 := 0u64
+    for i in 0u64..tot {
+        ch: i32 := _zc_flat_getc(m, tab, fp)
+        if ch < 0i32 { stop }
+        mmu_st_u8(dst +% u32(i), u8(ch))
+        got = got +% 1u64
+    }
+    return got / sz
+}
+
+fn _zc_flat_fgets(m: &_ZcFlatMem, tab: u32, dst: u32, n: i32, fp: u32) -> u32 {
+    if n <= 0i32 { return 0u32 }
+    i: i32 := 0i32
+    lim: i32 := n - 1i32
+    for _k in 0..lim {
+        ch: i32 := _zc_flat_getc(m, tab, fp)
+        if ch < 0i32 { stop }
+        mmu_st_u8(dst +% u32(i), u8(ch))
+        i = i + 1i32
+        if ch == 10i32 { stop }
+    }
+    if i == 0i32 { return 0u32 }
+    mmu_st_u8(dst +% u32(i), 0u8)
+    return dst
+}
+
+fn _zc_flat_fseek(m: &_ZcFlatMem, tab: u32, fp: u32, off: i64, whence: i32) -> i32 {
+    if fp < 16u32 || fp >= 32u32 { return -1i32 }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    fl: u32 := mmu_ld_u32(saddr +% 12u32)
+    if (fl & 1u32) == 0u32 { return -1i32 }
+    flen: i64 := i64(mmu_ld_u32(saddr +% 4u32))
+    pos: i64 := i64(mmu_ld_u32(saddr +% 8u32))
+    base: i64 := (whence == 0i32) ? 0i64 : ((whence == 1i32) ? pos : flen)
+    npos: i64 := base + off
+    if npos < 0i64 { return -1i32 }
+    mmu_st_u32(saddr +% 8u32, u32(npos))
+    mmu_st_u32(saddr +% 12u32, fl & (~10u32))
+    return 0i32
+}
+
+fn _zc_flat_ftell(m: &_ZcFlatMem, tab: u32, fp: u32) -> i64 {
+    if fp < 16u32 || fp >= 32u32 { return -1i64 }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    fl: u32 := mmu_ld_u32(saddr +% 12u32)
+    if (fl & 1u32) == 0u32 { return -1i64 }
+    return i64(mmu_ld_u32(saddr +% 8u32))
+}
+
+fn _zc_flat_feof(m: &_ZcFlatMem, tab: u32, fp: u32) -> i32 {
+    if fp < 16u32 || fp >= 32u32 { return 0i32 }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    return ((mmu_ld_u32(saddr +% 12u32) & 2u32) != 0u32) ? 1i32 : 0i32
+}
+
+fn _zc_flat_ferror(m: &_ZcFlatMem, tab: u32, fp: u32) -> i32 {
+    if fp < 16u32 || fp >= 32u32 { return 0i32 }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    return ((mmu_ld_u32(saddr +% 12u32) & 4u32) != 0u32) ? 1i32 : 0i32
+}
+
+fn _zc_flat_clearerr(m: &_ZcFlatMem, tab: u32, fp: u32) {
+    if fp < 16u32 || fp >= 32u32 { return }
+    saddr: u32 := tab +% ((fp -% 16u32) *% 24u32)
+    fl: u32 := mmu_ld_u32(saddr +% 12u32)
+    mmu_st_u32(saddr +% 12u32, fl & (~6u32))
+}
+
+fn _zc_flat_gmtime(m: &_ZcFlatMem, tm_addr: u32, ts: i64) -> u32 {
+    days: i64 := ts / 86400i64
+    sod: i64 := ts % 86400i64
+    if sod < 0i64 {
+        sod = sod + 86400i64
+        days = days - 1i64
+    }
+    sec: i32 := i32(sod % 60i64)
+    min_v: i32 := i32((sod / 60i64) % 60i64)
+    hr: i32 := i32(sod / 3600i64)
+    wday: i32 := i32(((days + 4i64) % 7i64 + 7i64) % 7i64)
+    z: i64 := days + 719468i64
+    era: i64 := ((z >= 0i64) ? z : (z - 146096i64)) / 146097i64
+    doe: i64 := z - era * 146097i64
+    yoe: i64 := (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    yr: i64 := yoe + era * 400i64
+    doy: i64 := doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    mp: i64 := (5i64 * doy + 2i64) / 153i64
+    mday: i64 := doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    mon: i64 := mp + ((mp < 10i64) ? 3i64 : -9i64)
+    if mon <= 2i64 { yr = yr + 1i64 }
+    is_leap: bool := ((yr % 4i64 == 0i64) && (yr % 100i64 != 0i64)) || (yr % 400i64 == 0i64)
+    yday: i64 := doy + ((mon >= 3i64) ? (is_leap ? 60i64 : 59i64) : -306i64)
+    mmu_st_u32(tm_addr, u32(sec))
+    mmu_st_u32(tm_addr +% 4u32, u32(min_v))
+    mmu_st_u32(tm_addr +% 8u32, u32(hr))
+    mmu_st_u32(tm_addr +% 12u32, u32(mday))
+    mmu_st_u32(tm_addr +% 16u32, u32(mon - 1i64))
+    mmu_st_u32(tm_addr +% 20u32, u32(yr - 1900i64))
+    mmu_st_u32(tm_addr +% 24u32, u32(wday))
+    mmu_st_u32(tm_addr +% 28u32, u32(yday))
+    mmu_st_u32(tm_addr +% 32u32, 0u32)
+    return tm_addr
+}
+
+fn _zc_flat_mktime(m: &_ZcFlatMem, tm_addr: u32) -> i64 {
+    if tm_addr == 0u32 { return -1i64 }
+    sec: i64 := i64(i32(mmu_ld_u32(tm_addr)))
+    min_v: i64 := i64(i32(mmu_ld_u32(tm_addr +% 4u32)))
+    hr: i64 := i64(i32(mmu_ld_u32(tm_addr +% 8u32)))
+    mday: i64 := i64(i32(mmu_ld_u32(tm_addr +% 12u32)))
+    mon: i64 := i64(i32(mmu_ld_u32(tm_addr +% 16u32))) + 1i64
+    yr: i64 := i64(i32(mmu_ld_u32(tm_addr +% 20u32))) + 1900i64
+    if mon <= 2i64 { yr = yr - 1i64 }
+    era: i64 := ((yr >= 0i64) ? yr : (yr - 399i64)) / 400i64
+    yoe: i64 := yr - era * 400i64
+    mp: i64 := mon + ((mon > 2i64) ? -3i64 : 9i64)
+    doy: i64 := (153i64 * mp + 2i64) / 5i64 + mday - 1i64
+    doe: i64 := yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    days: i64 := era * 146097i64 + doe - 719468i64
+    return days * 86400i64 + hr * 3600i64 + min_v * 60i64 + sec
+}
+
+fn _zc_flat_push_2d(buf: &FmtBuf, v: i32) {
+    a: i32 := (v < 0i32) ? 0i32 : v
+    _ := fmt_push_byte(buf, 48u8 + u8((a / 10i32) % 10i32))
+    _ := fmt_push_byte(buf, 48u8 + u8(a % 10i32))
+}
+
+fn _zc_flat_strftime(m: &_ZcFlatMem, dst: u32, cap: u64, fmt: u32, tm_addr: u32) -> u64 {
+    fb: FmtBuf := uninit
+    fmt_reset(&fb)
+    sec: i32 := i32(mmu_ld_u32(tm_addr))
+    min_v: i32 := i32(mmu_ld_u32(tm_addr +% 4u32))
+    hr: i32 := i32(mmu_ld_u32(tm_addr +% 8u32))
+    mday: i32 := i32(mmu_ld_u32(tm_addr +% 12u32))
+    mon: i32 := i32(mmu_ld_u32(tm_addr +% 16u32)) + 1i32
+    yr: i32 := i32(mmu_ld_u32(tm_addr +% 20u32)) + 1900i32
+    fi: u32 := 0u32
+    for _k in 0..4096 {
+        ch: u8 := mmu_ld_u8(fmt +% fi)
+        if ch == 0u8 { stop }
+        if ch == 37u8 {
+            fi = fi +% 1u32
+            sp: u8 := mmu_ld_u8(fmt +% fi)
+            if sp == 0u8 { stop }
+            if sp == 89u8 { _ := fmt_push_i64(&fb, i64(yr)) }
+            else if sp == 109u8 { _zc_flat_push_2d(&fb, mon) }
+            else if sp == 100u8 { _zc_flat_push_2d(&fb, mday) }
+            else if sp == 72u8 { _zc_flat_push_2d(&fb, hr) }
+            else if sp == 77u8 { _zc_flat_push_2d(&fb, min_v) }
+            else if sp == 83u8 { _zc_flat_push_2d(&fb, sec) }
+            else if sp == 37u8 { _ := fmt_push_byte(&fb, 37u8) }
+            else if sp == 99u8 || sp == 120u8 {
+                _ := fmt_push_i64(&fb, i64(yr))
+                _ := fmt_push_byte(&fb, 45u8)
+                _zc_flat_push_2d(&fb, mon)
+                _ := fmt_push_byte(&fb, 45u8)
+                _zc_flat_push_2d(&fb, mday)
+                if sp == 99u8 {
+                    _ := fmt_push_byte(&fb, 32u8)
+                    _zc_flat_push_2d(&fb, hr)
+                    _ := fmt_push_byte(&fb, 58u8)
+                    _zc_flat_push_2d(&fb, min_v)
+                    _ := fmt_push_byte(&fb, 58u8)
+                    _zc_flat_push_2d(&fb, sec)
+                }
+            } else if sp == 88u8 {
+                _zc_flat_push_2d(&fb, hr)
+                _ := fmt_push_byte(&fb, 58u8)
+                _zc_flat_push_2d(&fb, min_v)
+                _ := fmt_push_byte(&fb, 58u8)
+                _zc_flat_push_2d(&fb, sec)
+            } else {
+                _ := fmt_push_byte(&fb, sp)
+            }
+        } else {
+            _ := fmt_push_byte(&fb, ch)
+        }
+        fi = fi +% 1u32
+    }
+    if cap == 0u64 || u64(fb.len) >= cap { return 0u64 }
+    for i in 0..fb.len {
+        mmu_st_u8(dst +% u32(i), fb.data[i])
+    }
+    mmu_st_u8(dst +% u32(fb.len), 0u8)
+    return u64(fb.len)
+}
+
 #[noinline]
 fn _zc_flat_strtol(m: &_ZcFlatMem, nptr: u32, endptr: u32, base_in: i32) -> i64 {
     i: u32 := 0u32
@@ -2691,6 +3561,11 @@ class FlatLifter:
         self._fnptr_spec_queue: List[Tuple[str, Tuple[Tuple[int, str], ...], str]] = []
         self._fnptr_param_cache: Dict[str, Set[int]] = {}
         self._vtable_param_cache: Dict[str, Set[int]] = {}
+        self._errno_addr: Optional[int] = None
+        self._ctype_loc_addr: Optional[int] = None
+        self._lconv_addr: Optional[int] = None
+        self._tm_addr: Optional[int] = None
+        self._file_tab_addr: Optional[int] = None
 
     def _compute_ref_scalar_promotions(self) -> None:
         _ok_scalars = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64"}
@@ -3355,6 +4230,56 @@ class FlatLifter:
         self.layout.pack_bytes_init(addr, raw, self.global_inits, "")
         return addr
 
+    def ensure_errno_addr(self) -> int:
+        if self._errno_addr is None:
+            addr = _align_up(self.static_cursor, 4)
+            self.static_cursor = _align_up(addr + 4, 8)
+            self.global_inits.append(f"mmu_st_u32({addr}u32, 0u32)")
+            self._errno_addr = addr
+        return self._errno_addr
+
+    def ensure_ctype_b_loc_addr(self) -> int:
+        if self._ctype_loc_addr is None:
+            tbl = _align_up(self.static_cursor, 8)
+            self.static_cursor = _align_up(tbl + 768, 8)
+            ptr = _align_up(self.static_cursor, 4)
+            self.static_cursor = _align_up(ptr + 4, 8)
+            self.global_inits.append(f"_zc_flat_init_ctype_b(_m, {tbl}u32)")
+            self.global_inits.append(f"mmu_st_u32({ptr}u32, {tbl + 256}u32)")
+            self._ctype_loc_addr = ptr
+        return self._ctype_loc_addr
+
+    def ensure_lconv_addr(self) -> int:
+        if self._lconv_addr is None:
+            lc_ct = CType(kind="struct", name="lconv")
+            sz = max(64, self.layout.sizeof_type(lc_ct))
+            addr = _align_up(self.static_cursor, 8)
+            self.static_cursor = _align_up(addr + sz, 8)
+            dp_fi = self.layout.field_info(lc_ct, "decimal_point")
+            ts_fi = self.layout.field_info(lc_ct, "thousands_sep")
+            dp_off = dp_fi[0] if dp_fi is not None else 0
+            ts_off = ts_fi[0] if ts_fi is not None else 4
+            dot_s = self.intern_str(".")
+            emp_s = self.intern_str("")
+            self.global_inits.append(f"mmu_st_u32({addr + dp_off}u32, {dot_s}u32)")
+            self.global_inits.append(f"mmu_st_u32({addr + ts_off}u32, {emp_s}u32)")
+            self._lconv_addr = addr
+        return self._lconv_addr
+
+    def ensure_tm_addr(self) -> int:
+        if self._tm_addr is None:
+            addr = _align_up(self.static_cursor, 8)
+            self.static_cursor = _align_up(addr + 64, 8)
+            self._tm_addr = addr
+        return self._tm_addr
+
+    def ensure_file_tab_addr(self) -> int:
+        if self._file_tab_addr is None:
+            addr = _align_up(self.static_cursor, 8)
+            self.static_cursor = _align_up(addr + 384, 8)
+            self._file_tab_addr = addr
+        return self._file_tab_addr
+
     def _get_gf2_slice4_tables(self, gv_name: str) -> Optional[Tuple[str, str, str, str]]:
         if gv_name in self._gf2_slice4_cache:
             return self._gf2_slice4_cache[gv_name]
@@ -3388,6 +4313,27 @@ class FlatLifter:
             addr = _align_up(self.static_cursor, al)
             self.static_cursor = _align_up(addr + sz, 8)
             self.globals[gv.name] = (addr, gty)
+            if gv.name == "stdin":
+                self.global_inits.append(f"mmu_st_u32({addr}u32, 1u32)")
+            elif gv.name == "stdout":
+                self.global_inits.append(f"mmu_st_u32({addr}u32, 2u32)")
+            elif gv.name == "stderr":
+                self.global_inits.append(f"mmu_st_u32({addr}u32, 3u32)")
+        _used_stdio: Set[str] = set()
+        for _fn in self.funcs.values():
+            if _fn.body is not None:
+                for _e in _walk_exprs(_fn.body):
+                    if isinstance(_e, CIdent) and _e.name in ("stdin", "stdout", "stderr"):
+                        _used_stdio.add(_e.name)
+        for _gv in self.unit.globals:
+            if isinstance(_gv.init, CIdent) and _gv.init.name in ("stdin", "stdout", "stderr"):
+                _used_stdio.add(_gv.init.name)
+        for _stdio_nm, _stdio_h in (("stdin", 1), ("stdout", 2), ("stderr", 3)):
+            if _stdio_nm in _used_stdio and _stdio_nm not in self.globals:
+                _s_addr = _align_up(self.static_cursor, 4)
+                self.static_cursor = _align_up(_s_addr + 4, 8)
+                self.globals[_stdio_nm] = (_s_addr, CType(kind="struct", name="_IO_FILE", ptr_depth=1))
+                self.global_inits.append(f"mmu_st_u32({_s_addr}u32, {_stdio_h}u32)")
         # Ensure all string literals are interned before computing dynamic arena sizes
         body_blocks: List[str] = []
         for scc_fn, members, slot_types, scc_ret in self.scc_groups:
@@ -3575,7 +4521,7 @@ class FlatLifter:
             _mmu_use_re.search(blk) is not None for blk in body_blocks
         )
         uses_heap = any(
-            re.search(r"\b_zc_flat_(?:malloc|calloc|realloc|free)\b", blk) is not None for blk in body_blocks
+            re.search(r"\b_zc_flat_(?:malloc|calloc|realloc|free|fopen|fclose)\b", blk) is not None for blk in body_blocks
         )
         if not uses_heap:
             init_heap_sz = 0
@@ -3637,6 +4583,10 @@ class FlatLifter:
         imports = ['import "std/io"']
         if "FmtBuf" in combined or "fmt_" in combined:
             imports.append('import "std/fmt"')
+        if "now_ns(" in combined:
+            imports.append('import "std/time"')
+        if "fs_file_size(" in combined or "fs_read_file_into(" in combined:
+            imports.append('import "std/fs"')
 
         parts = [
             f"// Lifted from `{self.unit.filename}` by `zc lift --flat` (Agnostic Linear-Memory ZC, zero raw blocks, zero malloc)",
@@ -6286,10 +7236,25 @@ class _FlatFnEmitter:
         if isinstance(expr, CComma) and expr.exprs:
             return self._infer_ctype(expr.exprs[-1])
         if isinstance(expr, CCall) and isinstance(expr.callee, CIdent):
-            if expr.callee.name in ("__builtin_va_arg", "va_arg") and len(expr.args) == 2 and isinstance(expr.args[1], CCast):
+            cn = expr.callee.name
+            if cn in ("__builtin_va_arg", "va_arg") and len(expr.args) == 2 and isinstance(expr.args[1], CCast):
                 return expr.args[1].target_type
-            if expr.callee.name in self.L.funcs:
-                return self.L.funcs[expr.callee.name].ret_type
+            if cn in self.L.funcs:
+                return self.L.funcs[cn].ret_type
+            if cn == "__errno_location":
+                return CType.prim("i32", ptr_depth=1)
+            if cn == "__ctype_b_loc":
+                return CType.prim("u16", ptr_depth=2)
+            if cn == "localeconv":
+                return CType(kind="struct", name="lconv", ptr_depth=1)
+            if cn in ("gmtime", "localtime"):
+                return CType(kind="struct", name="tm", ptr_depth=1)
+            if cn == "memchr":
+                return CType.prim("void", ptr_depth=1)
+            if cn in ("strpbrk", "strstr", "strchr", "setlocale", "strerror", "getenv", "fgets", "tmpnam"):
+                return CType.prim("i8", ptr_depth=1)
+            if cn in ("fopen", "freopen", "tmpfile"):
+                return CType(kind="struct", name="_IO_FILE", ptr_depth=1)
         return None
 
     def _emit_addr(self, expr: CExpr) -> Tuple[str, CType]:
@@ -8833,6 +9798,27 @@ class _FlatFnEmitter:
             raise _PEAbort()
         return None
 
+    def _marshal_varargs(self, extras: Sequence[CExpr]) -> Tuple[Optional[str], str]:
+        if not extras:
+            return None, "0u32"
+        eval_ex = [self._emit_expr(ex) for ex in extras]
+        va_sp = self.L.fresh("_vasp")
+        va_ptr = self.L.fresh("_va")
+        self.pre.append(f"{va_sp}: u32 := _m.sp")
+        self.pre.append(f"{va_ptr}: u32 := _zc_flat_alloca({self.m_arg}, {len(extras) * 8}u32, 8u32)")
+        for ei, (ev, et) in enumerate(eval_ex):
+            if et in ("f32", "f64"):
+                u64_val = f"f64_to_bits(f64({ev}))"
+            elif et in ("i8", "i16", "i32", "i64"):
+                u64_val = f"u64(i64({ev}))"
+            elif et == "bool":
+                u64_val = f"({ev} ? 1u64 : 0u64)"
+            else:
+                u64_val = f"u64({ev})"
+            off_e = f"{va_ptr} +% {ei * 8}u32" if ei > 0 else va_ptr
+            self.pre.append(f"mmu_st_u64({off_e}, {u64_val})")
+        return va_sp, va_ptr
+
     def _emit_call(self, expr: CCall, sret_dest: Optional[str] = None) -> Tuple[str, str]:
         if isinstance(expr.callee, CIdent):
             cname = expr.callee.name
@@ -9066,6 +10052,202 @@ class _FlatFnEmitter:
                 s, st = self._emit_expr(expr.args[0])
                 c, ct = self._emit_expr(expr.args[1])
                 return f"_zc_flat_strchr({self.m_arg}, {self._coerce(s, st, 'u32')}, {self._coerce(c, ct, 'i32')})", "u32"
+            if cname == "memchr" and cname not in self.L.funcs and len(expr.args) == 3:
+                s, st = self._emit_expr(expr.args[0])
+                c, ct = self._emit_expr(expr.args[1])
+                n, nt = self._emit_expr(expr.args[2])
+                return f"_zc_flat_memchr({self.m_arg}, {self._coerce(s, st, 'u32')}, {self._coerce(c, ct, 'i32')}, {self._coerce(n, nt, 'u64')})", "u32"
+            if cname in ("strspn", "strcspn") and cname not in self.L.funcs and len(expr.args) == 2:
+                s, st = self._emit_expr(expr.args[0])
+                acc, at = self._emit_expr(expr.args[1])
+                return f"_zc_flat_{cname}({self.m_arg}, {self._coerce(s, st, 'u32')}, {self._coerce(acc, at, 'u32')})", "u64"
+            if cname in ("strpbrk", "strstr") and cname not in self.L.funcs and len(expr.args) == 2:
+                a, at = self._emit_expr(expr.args[0])
+                b, bt = self._emit_expr(expr.args[1])
+                return f"_zc_flat_{cname}({self.m_arg}, {self._coerce(a, at, 'u32')}, {self._coerce(b, bt, 'u32')})", "u32"
+            if cname == "strcoll" and cname not in self.L.funcs and len(expr.args) == 2:
+                a, at = self._emit_expr(expr.args[0])
+                b, bt = self._emit_expr(expr.args[1])
+                return f"_zc_flat_strcmp({self.m_arg}, {self._coerce(a, at, 'u32')}, {self._coerce(b, bt, 'u32')})", "i32"
+            if cname == "__errno_location" and cname not in self.L.funcs:
+                return f"{self.L.ensure_errno_addr()}u32", "u32"
+            if cname == "__ctype_b_loc" and cname not in self.L.funcs:
+                return f"{self.L.ensure_ctype_b_loc_addr()}u32", "u32"
+            if cname == "localeconv" and cname not in self.L.funcs:
+                return f"{self.L.ensure_lconv_addr()}u32", "u32"
+            if cname == "setlocale" and cname not in self.L.funcs:
+                for _a in expr.args:
+                    _v, _ = self._emit_expr(_a)
+                    self.pre.append(f"_ := {_v}")
+                return f"{self.L.intern_str('C')}u32", "u32"
+            if cname == "strerror" and cname not in self.L.funcs:
+                for _a in expr.args:
+                    _v, _ = self._emit_expr(_a)
+                    self.pre.append(f"_ := {_v}")
+                return f"{self.L.intern_str('error')}u32", "u32"
+            if cname == "abort" and cname not in self.L.funcs:
+                self.pre.append("mmu_trap()")
+                return "0i32", "i32"
+            if cname == "exit" and cname not in self.L.funcs:
+                if expr.args:
+                    _v, _ = self._emit_expr(expr.args[0])
+                    self.pre.append(f"_ := {_v}")
+                self.pre.append("mmu_trap()")
+                return "0i32", "i32"
+            if cname in ("frexp", "frexpf") and cname not in self.L.funcs and len(expr.args) == 2:
+                xv, xt = self._emit_expr(expr.args[0])
+                ep, ept = self._emit_expr(expr.args[1])
+                r = f"_zc_flat_frexp({self.m_arg}, {self._coerce(xv, xt, 'f64')}, {self._coerce(ep, ept, 'u32')})"
+                return (f"f32({r})", "f32") if cname == "frexpf" else (r, "f64")
+            if cname in ("tan", "tanf", "log2", "log2f", "log10", "log10f") and cname not in self.L.funcs and len(expr.args) == 1:
+                base_m = cname[:-1] if cname.endswith("f") else cname
+                av, at = self._emit_expr(expr.args[0])
+                r = f"_zc_flat_{base_m}({self._coerce(av, at, 'f64')})"
+                return (f"f32({r})", "f32") if cname.endswith("f") else (r, "f64")
+            if cname in ("atan2", "atan2f") and cname not in self.L.funcs and len(expr.args) == 2:
+                yv, yt = self._emit_expr(expr.args[0])
+                xv, xt = self._emit_expr(expr.args[1])
+                r = f"_zc_flat_atan2({self._coerce(yv, yt, 'f64')}, {self._coerce(xv, xt, 'f64')})"
+                return (f"f32({r})", "f32") if cname == "atan2f" else (r, "f64")
+            if cname == "difftime" and cname not in self.L.funcs and len(expr.args) == 2:
+                t1, t1t = self._emit_expr(expr.args[0])
+                t0, t0t = self._emit_expr(expr.args[1])
+                return f"({self._coerce(t1, t1t, 'f64')} - {self._coerce(t0, t0t, 'f64')})", "f64"
+            if cname == "snprintf" and cname not in self.L.funcs and len(expr.args) >= 3 and not isinstance(expr.args[2], CStrLit):
+                dv, dt = self._emit_expr(expr.args[0])
+                cv, ct = self._emit_expr(expr.args[1])
+                fv, ft = self._emit_expr(expr.args[2])
+                extras = expr.args[3:]
+                va_sp, va_ptr = self._marshal_varargs(extras)
+                jt = self.L.fresh("_snpr")
+                self.pre.append(f"{jt}: i32 := _zc_flat_snprintf_rt({self.m_arg}, {self._coerce(dv, dt, 'u32')}, {self._coerce(cv, ct, 'u64')}, {self._coerce(fv, ft, 'u32')}, {va_ptr})")
+                if va_sp is not None:
+                    self.pre.append(f"_m.sp = {va_sp}")
+                return jt, "i32"
+            if cname == "sprintf" and cname not in self.L.funcs and len(expr.args) >= 2 and not isinstance(expr.args[1], CStrLit):
+                dv, dt = self._emit_expr(expr.args[0])
+                fv, ft = self._emit_expr(expr.args[1])
+                extras = expr.args[2:]
+                va_sp, va_ptr = self._marshal_varargs(extras)
+                jt = self.L.fresh("_spr")
+                self.pre.append(f"{jt}: i32 := _zc_flat_snprintf_rt({self.m_arg}, {self._coerce(dv, dt, 'u32')}, 4096u64, {self._coerce(fv, ft, 'u32')}, {va_ptr})")
+                if va_sp is not None:
+                    self.pre.append(f"_m.sp = {va_sp}")
+                return jt, "i32"
+            if cname == "vsnprintf" and cname not in self.L.funcs and len(expr.args) == 4:
+                dv, dt = self._emit_expr(expr.args[0])
+                cv, ct = self._emit_expr(expr.args[1])
+                fv, ft = self._emit_expr(expr.args[2])
+                vv, vt = self._emit_expr(expr.args[3])
+                return f"_zc_flat_snprintf_rt({self.m_arg}, {self._coerce(dv, dt, 'u32')}, {self._coerce(cv, ct, 'u64')}, {self._coerce(fv, ft, 'u32')}, {self._coerce(vv, vt, 'u32')})", "i32"
+            if cname == "fprintf" and cname not in self.L.funcs and len(expr.args) >= 2:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                fv, ft = self._emit_expr(expr.args[1])
+                extras = expr.args[2:]
+                va_sp, va_ptr = self._marshal_varargs(extras)
+                jt = self.L.fresh("_fpr")
+                self.pre.append(f"{jt}: i32 := _zc_flat_fprintf_rt({self.m_arg}, {self._coerce(fpv, fpt, 'u32')}, {self._coerce(fv, ft, 'u32')}, {va_ptr})")
+                if va_sp is not None:
+                    self.pre.append(f"_m.sp = {va_sp}")
+                return jt, "i32"
+            if cname == "vfprintf" and cname not in self.L.funcs and len(expr.args) == 3:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                fv, ft = self._emit_expr(expr.args[1])
+                vv, vt = self._emit_expr(expr.args[2])
+                return f"_zc_flat_fprintf_rt({self.m_arg}, {self._coerce(fpv, fpt, 'u32')}, {self._coerce(fv, ft, 'u32')}, {self._coerce(vv, vt, 'u32')})", "i32"
+            if cname == "fopen" and cname not in self.L.funcs and len(expr.args) == 2:
+                pv, pt = self._emit_expr(expr.args[0])
+                mv, mt = self._emit_expr(expr.args[1])
+                return f"_zc_flat_fopen({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self.L.ensure_errno_addr()}u32, {self._coerce(pv, pt, 'u32')}, {self._coerce(mv, mt, 'u32')})", "u32"
+            if cname == "freopen" and cname not in self.L.funcs and len(expr.args) == 3:
+                pv, pt = self._emit_expr(expr.args[0])
+                mv, mt = self._emit_expr(expr.args[1])
+                fpv, fpt = self._emit_expr(expr.args[2])
+                self.pre.append(f"_ := _zc_flat_fclose({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')})")
+                return f"_zc_flat_fopen({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self.L.ensure_errno_addr()}u32, {self._coerce(pv, pt, 'u32')}, {self._coerce(mv, mt, 'u32')})", "u32"
+            if cname == "fclose" and cname not in self.L.funcs and len(expr.args) == 1:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                return f"_zc_flat_fclose({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')})", "i32"
+            if cname == "fread" and cname not in self.L.funcs and len(expr.args) == 4:
+                bv, bt = self._emit_expr(expr.args[0])
+                sv, st = self._emit_expr(expr.args[1])
+                nv, nt = self._emit_expr(expr.args[2])
+                fpv, fpt = self._emit_expr(expr.args[3])
+                return f"_zc_flat_fread({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(bv, bt, 'u32')}, {self._coerce(sv, st, 'u64')}, {self._coerce(nv, nt, 'u64')}, {self._coerce(fpv, fpt, 'u32')})", "u64"
+            if cname == "fwrite" and cname not in self.L.funcs and len(expr.args) == 4:
+                bv, bt = self._emit_expr(expr.args[0])
+                sv, st = self._emit_expr(expr.args[1])
+                nv, nt = self._emit_expr(expr.args[2])
+                fpv, fpt = self._emit_expr(expr.args[3])
+                return f"_zc_flat_fwrite({self.m_arg}, {self._coerce(bv, bt, 'u32')}, {self._coerce(sv, st, 'u64')}, {self._coerce(nv, nt, 'u64')}, {self._coerce(fpv, fpt, 'u32')})", "u64"
+            if cname in ("getc", "fgetc") and cname not in self.L.funcs and len(expr.args) == 1:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                return f"_zc_flat_getc({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')})", "i32"
+            if cname == "ungetc" and cname not in self.L.funcs and len(expr.args) == 2:
+                cv, ct = self._emit_expr(expr.args[0])
+                fpv, fpt = self._emit_expr(expr.args[1])
+                return f"_zc_flat_ungetc({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(cv, ct, 'i32')}, {self._coerce(fpv, fpt, 'u32')})", "i32"
+            if cname == "fgets" and cname not in self.L.funcs and len(expr.args) == 3:
+                bv, bt = self._emit_expr(expr.args[0])
+                nv, nt = self._emit_expr(expr.args[1])
+                fpv, fpt = self._emit_expr(expr.args[2])
+                return f"_zc_flat_fgets({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(bv, bt, 'u32')}, {self._coerce(nv, nt, 'i32')}, {self._coerce(fpv, fpt, 'u32')})", "u32"
+            if cname == "fseek" and cname not in self.L.funcs and len(expr.args) == 3:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                ov, ot = self._emit_expr(expr.args[1])
+                wv, wt = self._emit_expr(expr.args[2])
+                return f"_zc_flat_fseek({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')}, {self._coerce(ov, ot, 'i64')}, {self._coerce(wv, wt, 'i32')})", "i32"
+            if cname == "ftell" and cname not in self.L.funcs and len(expr.args) == 1:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                return f"_zc_flat_ftell({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')})", "i64"
+            if cname == "feof" and cname not in self.L.funcs and len(expr.args) == 1:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                return f"_zc_flat_feof({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')})", "i32"
+            if cname == "ferror" and cname not in self.L.funcs and len(expr.args) == 1:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                return f"_zc_flat_ferror({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')})", "i32"
+            if cname == "clearerr" and cname not in self.L.funcs and len(expr.args) == 1:
+                fpv, fpt = self._emit_expr(expr.args[0])
+                self.pre.append(f"_zc_flat_clearerr({self.m_arg}, {self.L.ensure_file_tab_addr()}u32, {self._coerce(fpv, fpt, 'u32')})")
+                return "0i32", "i32"
+            if cname in ("fflush", "setvbuf") and cname not in self.L.funcs:
+                for _a in expr.args:
+                    _v, _ = self._emit_expr(_a)
+                    self.pre.append(f"_ := {_v}")
+                return "0i32", "i32"
+            if cname in ("tmpfile", "tmpnam", "getenv") and cname not in self.L.funcs:
+                for _a in expr.args:
+                    _v, _ = self._emit_expr(_a)
+                    self.pre.append(f"_ := {_v}")
+                return "0u32", "u32"
+            if cname in ("remove", "rename", "system") and cname not in self.L.funcs:
+                for _a in expr.args:
+                    _v, _ = self._emit_expr(_a)
+                    self.pre.append(f"_ := {_v}")
+                return "-1i32", "i32"
+            if cname == "clock" and cname not in self.L.funcs:
+                return "i64(now_ns() / 1000u64)", "i64"
+            if cname == "time" and cname not in self.L.funcs and len(expr.args) == 1:
+                tv, tt = self._emit_expr(expr.args[0])
+                tu = self.L.fresh("_tp")
+                rv = self.L.fresh("_ts")
+                self.pre.append(f"{tu}: u32 := {self._coerce(tv, tt, 'u32')}")
+                self.pre.append(f"{rv}: i64 := i64(now_ns() / 1000000000u64)")
+                self.pre.append(f"if {tu} != 0u32 {{ mmu_st_u64({tu}, u64({rv})) }}")
+                return rv, "i64"
+            if cname in ("gmtime", "localtime") and cname not in self.L.funcs and len(expr.args) == 1:
+                tpv, tpt = self._emit_expr(expr.args[0])
+                tm_a = self.L.ensure_tm_addr()
+                return f"_zc_flat_gmtime({self.m_arg}, {tm_a}u32, i64(mmu_ld_u64({self._coerce(tpv, tpt, 'u32')})))", "u32"
+            if cname == "mktime" and cname not in self.L.funcs and len(expr.args) == 1:
+                tpv, tpt = self._emit_expr(expr.args[0])
+                return f"_zc_flat_mktime({self.m_arg}, {self._coerce(tpv, tpt, 'u32')})", "i64"
+            if cname == "strftime" and cname not in self.L.funcs and len(expr.args) == 4:
+                dv, dt = self._emit_expr(expr.args[0])
+                cv, ct = self._emit_expr(expr.args[1])
+                fv, ft = self._emit_expr(expr.args[2])
+                tpv, tpt = self._emit_expr(expr.args[3])
+                return f"_zc_flat_strftime({self.m_arg}, {self._coerce(dv, dt, 'u32')}, {self._coerce(cv, ct, 'u64')}, {self._coerce(fv, ft, 'u32')}, {self._coerce(tpv, tpt, 'u32')})", "u64"
             if cname == "printf" and expr.args and isinstance(expr.args[0], CStrLit):
                 return self._emit_printf(expr.args[0].value, expr.args[1:])
             if cname == "sscanf" and len(expr.args) >= 2 and isinstance(expr.args[1], CStrLit):
