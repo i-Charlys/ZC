@@ -10952,6 +10952,23 @@ class _FnEmitter:
             return f"(if ({av_i32}) >= 97i32 && ({av_i32}) <= 122i32 {{ ({av_i32}) - 32i32 }} else {{ {av_i32} }})", "i32"
         # 2d. Pure-ZC slice-based lowering for core mem/str ops (zero `extern "C"`, zero `raw{}`)
         if cname in ("memcpy", "__builtin_memcpy") and len(expr.args) == 3:
+            if (
+                isinstance(expr.args[0], CUnaryOp) and expr.args[0].op == "&" and isinstance(expr.args[0].operand, CIdent)
+                and isinstance(expr.args[1], CUnaryOp) and expr.args[1].op == "&" and isinstance(expr.args[1].operand, CIdent)
+                and L._eval_const_int(expr.args[2]) == 8
+            ):
+                dn = expr.args[0].operand.name
+                sn = expr.args[1].operand.name
+                d_v = self.vars.get(dn)
+                s_v = self.vars.get(sn)
+                if d_v is not None and s_v is not None:
+                    if d_v.zc_type == "f64" and s_v.zc_type in ("u64", "i64"):
+                        self.pre_stmts.append(f"{d_v.zc_name} = f64_from_bits(u64({s_v.zc_name}))")
+                        return d_v.zc_name, "f64"
+                    if d_v.zc_type in ("u64", "i64") and s_v.zc_type == "f64":
+                        rhs = f"f64_to_bits({s_v.zc_name})"
+                        self.pre_stmts.append(f"{d_v.zc_name} = {rhs if d_v.zc_type == 'u64' else f'i64({rhs})'}")
+                        return d_v.zc_name, d_v.zc_type
             L.used_zc_helpers.add("memcpy")
             d, _ = self._emit_byte_region_arg(expr.args[0])
             s, _ = self._emit_byte_region_arg(expr.args[1])

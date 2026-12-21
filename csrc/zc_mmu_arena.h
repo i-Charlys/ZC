@@ -623,6 +623,37 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
             memcpy(d + 8u, &t1, 8u);
             return;
         }
+        if (n == 12u) {
+            uint64_t t0;
+            uint32_t t1;
+            memcpy(&t0, s, 8u);
+            memcpy(&t1, s + 8u, 4u);
+            memcpy(d, &t0, 8u);
+            memcpy(d + 8u, &t1, 4u);
+            return;
+        }
+        if (n == 24u) {
+            uint64_t t0, t1, t2;
+            memcpy(&t0, s, 8u);
+            memcpy(&t1, s + 8u, 8u);
+            memcpy(&t2, s + 16u, 8u);
+            memcpy(d, &t0, 8u);
+            memcpy(d + 8u, &t1, 8u);
+            memcpy(d + 16u, &t2, 8u);
+            return;
+        }
+        if (n == 32u) {
+            uint64_t t0, t1, t2, t3;
+            memcpy(&t0, s, 8u);
+            memcpy(&t1, s + 8u, 8u);
+            memcpy(&t2, s + 16u, 8u);
+            memcpy(&t3, s + 24u, 8u);
+            memcpy(d, &t0, 8u);
+            memcpy(d + 8u, &t1, 8u);
+            memcpy(d + 16u, &t2, 8u);
+            memcpy(d + 24u, &t3, 8u);
+            return;
+        }
         if (n == 4u) {
             uint32_t t0;
             memcpy(&t0, s, 4u);
@@ -770,10 +801,12 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, u
 #endif
     if (val == 0u) {
 #if defined(__GNUC__) || defined(__clang__)
-        if (n == 32u) { memset(p, 0, 32u); return; }
-        if (n == 16u) { memset(p, 0, 16u); return; }
-        if (n == 48u) { memset(p, 0, 48u); return; }
-        if (n == 64u) { memset(p, 0, 64u); return; }
+        if (!__builtin_constant_p(n)) {
+            if (n == 32u) { memset(p, 0, 32u); return; }
+            if (n == 16u) { memset(p, 0, 16u); return; }
+            if (n == 48u) { memset(p, 0, 48u); return; }
+            if (n == 64u) { memset(p, 0, 64u); return; }
+        }
 #else
         if (n == 32u) { memset(p, 0, 32u); return; }
         if (n == 16u) { memset(p, 0, 16u); return; }
