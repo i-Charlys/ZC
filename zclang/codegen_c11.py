@@ -13359,6 +13359,8 @@ class _C11Codegen:
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ) and not self._try_emit_sm_switch_for_loop(
                 stmt, const_lo, const_hi, frame, start_tmp, end_tmp
+            ) and not self._try_emit_unused_var_countdown_for_loop(
+                stmt, const_lo, const_hi, frame, start_tmp, end_tmp
             ):
                 self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
@@ -13659,6 +13661,42 @@ class _C11Codegen:
             self._emit_block_expr(stmt.body, expect_unit=True)
         finally:
             self._sm_ctx = saved_sm
+            self._loop_frames.pop()
+        if frame.cont_used:
+            self._emit_line(f"{frame.cont_label}: ;")
+        self._emit_line(f"if (ZC_RT_UNLIKELY(--{rem_var} == 0u)) {{ break; }}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
+    def _try_emit_unused_var_countdown_for_loop(
+        self,
+        stmt: ForStmt,
+        const_lo: Optional[int],
+        const_hi: Optional[int],
+        frame: _LoopFrame,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> bool:
+        """Emit bounded `for _ in 0..2^32` loops whose induction variable is unused as an exact ISO C11
+        32-bit unsigned wrap countdown (`--rem == 0u`), avoiding 64-bit `movabs` spills while leaving
+        `<= 32-bit` loops as canonical `for (uint32_t i = 0; i < N; ++i)`.
+        """
+        if self.backend == "compcert":
+            return False
+        if stmt.inclusive or const_lo != 0 or const_hi != 0x100000000:
+            return False
+        if stmt.var in self._collect_free_vars(stmt.body, set()):
+            return False
+        rem_var = self._fresh_tmp("cdrem")
+        self._emit_line(f"(void){start_tmp}; (void){end_tmp};")
+        self._emit_line(f"uint32_t {rem_var} = 0u;")
+        self._emit_line("for (;;) {")
+        self._indent += 1
+        self._loop_frames.append(frame)
+        try:
+            self._emit_block_expr(stmt.body, expect_unit=True)
+        finally:
             self._loop_frames.pop()
         if frame.cont_used:
             self._emit_line(f"{frame.cont_label}: ;")
