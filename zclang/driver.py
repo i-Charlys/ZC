@@ -1591,6 +1591,8 @@ def build_cc_compile_flags(
         # Bit-identical IEEE-754 rounding/NaN/Inf/signed-zero, while unlocking
         # GCC/Clang SIMD if-conversion on FP comparisons and hardware sqrt.
         flags.extend(["-fno-trapping-math", "-fno-math-errno"])
+        if not debug_lines and sanitize == "none":
+            flags.extend(["-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fmerge-all-constants"])
     if debug_lines:
         flags.append("-g")
     if flto:

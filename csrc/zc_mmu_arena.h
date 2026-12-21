@@ -105,6 +105,16 @@
 #  endif
 #endif
 
+#ifndef ZC_MMU_SLOW_NOINLINE
+#  if defined(__GNUC__) || defined(__clang__)
+#    define ZC_MMU_SLOW_NOINLINE __attribute__((cold, noinline))
+#  elif defined(_MSC_VER)
+#    define ZC_MMU_SLOW_NOINLINE __declspec(noinline)
+#  else
+#    define ZC_MMU_SLOW_NOINLINE
+#  endif
+#endif
+
 #ifndef ZC_MMU_LIKELY
 #  if defined(__GNUC__) || defined(__clang__)
 #    define ZC_MMU_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -158,7 +168,7 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_meta_hi = 0u;
 #if defined(_WIN32)
 static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_veh_installed = 0;
 
-static ZC_MMU_COLD_NOINLINE LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS ep) {
+static ZC_MMU_SLOW_NOINLINE LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS ep) {
     if (ep != NULL && ep->ExceptionRecord != NULL &&
         ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
         ep->ExceptionRecord->NumberParameters >= 2) {
@@ -182,7 +192,7 @@ static ZC_MMU_COLD_NOINLINE LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS
 #else
 static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_sig_installed = 0;
 
-static ZC_MMU_COLD_NOINLINE void zc_mmu_sig_handler(int sig, siginfo_t *si, void *ucontext) {
+static ZC_MMU_SLOW_NOINLINE void zc_mmu_sig_handler(int sig, siginfo_t *si, void *ucontext) {
     (void)ucontext;
     uintptr_t addr = si ? (uintptr_t)si->si_addr : 0u;
     uintptr_t lo = ZC_MMU_PTR_LOAD(&g_zc_mmu_lo);
@@ -764,7 +774,7 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_meta_st_u32(uint32_t off, uint32_t val) {
     mp[off >> 2] = val;
 }
 
-static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE uint32_t zc_mmu_check_zero_slow(const uint8_t *p, uint64_t n) {
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_SLOW_NOINLINE uint32_t zc_mmu_check_zero_slow(const uint8_t *p, uint64_t n) {
     uint64_t acc = 0u;
     uint64_t i = 0u;
     for (; i + 8u <= n; i += 8u) {

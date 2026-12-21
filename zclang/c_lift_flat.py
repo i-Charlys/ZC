@@ -9123,6 +9123,42 @@ class _FlatFnEmitter:
                     self.pre.append(f"}}")
                 elif spec == "c":
                     self.pre.append(f"if {ok} {{ if mmu_ld_u8({pos}) == 0u8 {{ {ok} = false }} else {{ mmu_st_u8({daddr}, mmu_ld_u8({pos})); {pos} = {pos} +% 1u32; {cnt} = {cnt} + 1i32 }} }}")
+                elif spec in ("f", "F", "e", "E", "g", "G", "a", "A"):
+                    sp0 = self.L.fresh("_ss_sp")
+                    ep = self.L.fresh("_ss_ep")
+                    fv = self.L.fresh("_ss_fv")
+                    np = self.L.fresh("_ss_np")
+                    self.pre.append(f"if {ok} {{")
+                    self.pre.append(f"    {sp0}: u32 := _m.sp")
+                    self.pre.append(f"    {ep}: u32 := _zc_flat_alloca({self.m_arg}, 4u32, 4u32)")
+                    self.pre.append(f"    {fv}: f64 := _zc_flat_strtod({self.m_arg}, {pos}, {ep})")
+                    self.pre.append(f"    {np}: u32 := mmu_ld_u32({ep})")
+                    self.pre.append(f"    _m.sp = {sp0}")
+                    self.pre.append(f"    if {np} == {pos} {{ {ok} = false }} else {{")
+                    if is_long:
+                        self.pre.append(f"        mmu_st_f64({daddr}, {fv})")
+                    else:
+                        self.pre.append(f"        mmu_st_f32({daddr}, f32({fv}))")
+                    self.pre.append(f"        {pos} = {np}")
+                    self.pre.append(f"        {cnt} = {cnt} + 1i32")
+                    self.pre.append(f"    }}")
+                    self.pre.append(f"}}")
+                elif spec == "s":
+                    lp = self.L.fresh("_ss_ws3")
+                    k = self.L.fresh("_ss_sk")
+                    slen = self.L.fresh("_ss_sl")
+                    self.pre.append(f"if {ok} {{")
+                    self.pre.append(f"    for {lp} in 0..4096 {{ _ch: u8 := mmu_ld_u8({pos}); if _ch != 32u8 && _ch != 9u8 && _ch != 10u8 && _ch != 13u8 {{ stop }} {pos} = {pos} +% 1u32 }}")
+                    self.pre.append(f"    {slen}: u32 := 0u32")
+                    self.pre.append(f"    for {k} in 0..{max_w} {{")
+                    self.pre.append(f"        _c: u8 := mmu_ld_u8({pos})")
+                    self.pre.append(f"        if _c == 0u8 || _c == 32u8 || _c == 9u8 || _c == 10u8 || _c == 13u8 {{ stop }}")
+                    self.pre.append(f"        mmu_st_u8({daddr} +% {slen}, _c)")
+                    self.pre.append(f"        {slen} = {slen} +% 1u32")
+                    self.pre.append(f"        {pos} = {pos} +% 1u32")
+                    self.pre.append(f"    }}")
+                    self.pre.append(f"    if {slen} == 0u32 {{ {ok} = false }} else {{ mmu_st_u8({daddr} +% {slen}, 0u8); {cnt} = {cnt} + 1i32 }}")
+                    self.pre.append(f"}}")
                 else:
                     self.pre.append(f"{ok} = false")
             i = j + 1

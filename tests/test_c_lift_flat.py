@@ -2170,6 +2170,67 @@ int main(void) {
     _check_flat_parity("m19_bounded_partial_eval", src)
 
 
+def test_flat_m20_cjson_sscanf_float_and_size() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+int main(void) {
+    double dv = -1.0;
+    float fv = -1.0f;
+    char word[32];
+    word[0] = '\0';
+    int r1 = sscanf("  0.1", "%lg", &dv);
+    int r2 = sscanf("  2.5e-2", "%f", &fv);
+    int r3 = sscanf("  hello world", "%31s", word);
+    double bad = 42.0;
+    int r4 = sscanf("xyz", "%lg", &bad);
+    printf("r1=%d %.17g r2=%d %.6g r3=%d %s r4=%d %.1f\n", r1, dv, r2, (double)fv, r3, word, r4, bad);
+    return 0;
+}
+"""
+    _check_flat_parity("m20_sscanf_float_and_str", src)
+
+    # Full 3,512-line upstream cJSON.c + main.c parity, fmt, strict-syntax, and 0-heap wrap gate
+    cjson_dir = ROOT / "tests" / "fixtures" / "cjson"
+    with tempfile.TemporaryDirectory(prefix="zc_flat_m20_cjson_") as tmp:
+        td = pathlib.Path(tmp)
+        tu = td / "cjson_all.c"
+        tu.write_text('#include "cJSON.c"\n#include "main.c"\n', encoding="utf-8")
+        zf = td / "cjson.zc"
+        ec = td / "cjson.zc.c"
+        cb = td / "cjson_c"
+        zb = td / "cjson_z"
+        wb = td / "cjson_w"
+        wrap_c = td / "wrap_alloc.c"
+        wrap_c.write_text(
+            "#include <stddef.h>\n#include <stdlib.h>\n"
+            "void *__wrap_malloc(size_t n){(void)n;abort();}\n"
+            "void *__wrap_calloc(size_t n,size_t s){(void)n;(void)s;abort();}\n"
+            "void *__wrap_realloc(void *p,size_t n){(void)p;(void)n;abort();}\n"
+            "void __wrap_free(void *p){if(p)abort();}\n",
+            encoding="utf-8",
+        )
+        zc_bin = [sys.executable, "-B", str(ROOT / "bin" / "zc")]
+        subprocess.run(zc_bin + ["lift", "--flat", "--preprocess", "-I", str(cjson_dir), str(tu), "-o", str(zf)], check=True, cwd=str(ROOT), stdout=subprocess.DEVNULL)
+        zc_txt = zf.read_text(encoding="utf-8")
+        assert "raw {" not in zc_txt and "raw{" not in zc_txt, "unexpected raw{} in cJSON.c"
+        assert 'extern "C"' not in zc_txt, 'unexpected extern "C" in cJSON.c'
+        subprocess.run(zc_bin + ["fmt", "--check", str(zf)], check=True, cwd=str(ROOT))
+        subprocess.run(zc_bin + ["--strict-syntax", "--cc", "gcc", "--emit-c", str(ec), str(zf), "-o", str(zb)], check=True, cwd=str(ROOT), stdout=subprocess.DEVNULL)
+        subprocess.run(["gcc", "-std=c11", "-O2", "-I", str(cjson_dir), str(tu), "-lm", "-o", str(cb)], check=True)
+        subprocess.run(
+            ["gcc", "-std=c11", "-O2", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
+             "-Wl,--gc-sections", "-Wl,--wrap=malloc", "-Wl,--wrap=calloc", "-Wl,--wrap=realloc", "-Wl,--wrap=free",
+             "-I", str(ROOT / "csrc"), str(ec), str(ROOT / "csrc" / "zclang_std_shim.c"), str(wrap_c), "-o", str(wb)],
+            check=True,
+        )
+        oc = subprocess.run([str(cb)], check=True, capture_output=True)
+        oz = subprocess.run([str(zb)], check=True, capture_output=True)
+        ow = subprocess.run([str(wb)], check=True, capture_output=True)
+        assert oc.stdout == oz.stdout == ow.stdout, f"cJSON stdout mismatch:\nC={oc.stdout!r}\nZ={oz.stdout!r}\nW={ow.stdout!r}"
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2199,6 +2260,7 @@ def main() -> int:
         test_flat_m15_guarded_three_way_and_rec_entry_peel,
         test_flat_m17_mmu_b_param_threading,
         test_flat_m19_bounded_partial_eval_struct_array,
+        test_flat_m20_cjson_sscanf_float_and_size,
     ]
     for fn in tests:
         fn()

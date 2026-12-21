@@ -4128,7 +4128,7 @@ class _C11Codegen:
             has_nonzero_aara = cert.hwm_bytes_const > 0 or any(
                 v != 0 for v in cert.coeffs_int.values()
             )
-            if not has_nonzero_aara:
+            if not needs_rstack or not has_nonzero_aara:
                 continue
             if cert.degree >= 1 and cert.denom > 0 and cert.coeffs_int.get("H", 0) == 0 and cert.coeffs_int.get("B", 0) == 0:
                 p_vals = [str(cert.coeffs_int.get("n", 0))]
