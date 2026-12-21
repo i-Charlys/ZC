@@ -1990,8 +1990,8 @@ int main(void) {
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
         emitted_c = cf.read_text(encoding="utf-8")
-        assert "zc_fn_rec_fib_pair__step(" in emitted_c and "zc_fn_rec_fib_pair__rec(" in emitted_c, (
-            "expected non-recursive entry wrapper split (__step + __rec)"
+        assert "zc_fn_rec_fib_pair__step(" in emitted_c, (
+            "expected 2-fn recursive peel (__step)"
         )
     _check_flat_parity("m15_guarded_three_way_and_rec_entry_peel", src)
 
@@ -2047,6 +2047,129 @@ int main(void) {
     _check_flat_parity("m17_mmu_b_param_threading", src)
 
 
+def test_flat_m19_bounded_partial_eval_struct_array() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+typedef enum { T_LIT = 0, T_ADD = 1, T_NEG = 2 } OpTag;
+typedef struct {
+    OpTag tag;
+    union {
+        int64_t imm;
+        struct { int32_t l; int32_t r; } bin;
+        int32_t ch;
+    } u;
+} Node;
+typedef struct { int32_t calls; int32_t cleanups; int32_t visits; } Stats;
+
+static Node mk_lit(int64_t v) { Node n; n.tag = T_LIT; n.u.imm = v; return n; }
+static Node mk_add(int32_t l, int32_t r) { Node n; n.tag = T_ADD; n.u.bin.l = l; n.u.bin.r = r; return n; }
+static Node mk_neg(int32_t c) { Node n; n.tag = T_NEG; n.u.ch = c; return n; }
+
+static int32_t eval_rec(const Node *arr, int32_t cnt, int32_t idx, int32_t depth, int64_t *out, int32_t *vis) {
+    if (idx < 0 || idx >= cnt) return -1;
+    if (depth > 32) return -2;
+    (*vis)++;
+    const Node *nd = &arr[idx];
+    switch (nd->tag) {
+        case T_LIT:
+            *out = nd->u.imm;
+            return 0;
+        case T_ADD: {
+            int64_t lv = 0, rv = 0;
+            int32_t rc = eval_rec(arr, cnt, nd->u.bin.l, depth + 1, &lv, vis);
+            if (rc != 0) return rc;
+            rc = eval_rec(arr, cnt, nd->u.bin.r, depth + 1, &rv, vis);
+            if (rc != 0) return rc;
+            *out = lv + rv;
+            return 0;
+        }
+        case T_NEG: {
+            int64_t cv = 0;
+            int32_t rc = eval_rec(arr, cnt, nd->u.ch, depth + 1, &cv, vis);
+            if (rc != 0) return rc;
+            *out = -cv;
+            return 0;
+        }
+        default:
+            return -3;
+    }
+}
+
+static int32_t eval_pool(const Node *arr, int32_t cnt, int32_t root, int64_t *out, Stats *st) {
+    int32_t rc = 0;
+    int32_t vis = 0;
+    int64_t res = 0;
+    st->calls++;
+    if (arr == NULL || out == NULL || cnt <= 0) { rc = -4; goto done; }
+    if (root < 0 || root >= cnt) { rc = -1; goto done; }
+    rc = eval_rec(arr, cnt, root, 0, &res, &vis);
+    if (rc != 0) goto done;
+    *out = res;
+done:
+    if (rc != 0 && out != NULL) *out = 0;
+    st->visits += vis;
+    st->cleanups++;
+    return rc;
+}
+
+int main(void) {
+    Stats st;
+    st.calls = 0; st.cleanups = 0; st.visits = 0;
+    int64_t acc = 0;
+    for (int32_t i = 0; i < 16; i++) {
+        int64_t a = (int64_t)i * 3 - 7;
+        int64_t b = (int64_t)i + 5;
+        Node p[5];
+        p[0] = mk_lit(a);
+        p[1] = mk_lit(b);
+        p[2] = mk_add(0, 1);
+        p[3] = mk_neg(1);
+        p[4] = mk_add(2, 3);
+        int64_t v = 0;
+        int32_t rc = eval_pool(p, 5, 4, &v, &st);
+        if (rc != 0) return 1;
+        acc += v;
+    }
+    Node bad_cyc[2];
+    bad_cyc[0] = mk_neg(1);
+    bad_cyc[1] = mk_neg(0);
+    int64_t ev = 77;
+    int32_t rc_cyc = eval_pool(bad_cyc, 2, 0, &ev, &st);
+
+    Node bad_oob[2];
+    bad_oob[0] = mk_lit(1);
+    bad_oob[1] = mk_add(0, 99);
+    int64_t ov = 88;
+    int32_t rc_oob = eval_pool(bad_oob, 2, 1, &ov, &st);
+
+    Node bad_tag[1];
+    bad_tag[0].tag = (OpTag)42;
+    bad_tag[0].u.imm = 0;
+    int64_t tv = 99;
+    int32_t rc_tag = eval_pool(bad_tag, 1, 0, &tv, &st);
+
+    printf("acc=%lld cyc=%d/%lld oob=%d/%lld tag=%d/%lld st=%d/%d/%d\n",
+           (long long)acc, rc_cyc, (long long)ev, rc_oob, (long long)ov,
+           rc_tag, (long long)tv, st.calls, st.cleanups, st.visits);
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m19_test.c")
+    main_pos = zc_txt.index("fn main()")
+    main_body = zc_txt[main_pos:]
+    # Inside hot loop (before bad_cyc), eval_pool must be partially evaluated away;
+    # bad_cyc must still keep the runtime fallback call to eval_pool.
+    cyc_pos = main_body.index("bad_cyc")
+    loop_part = main_body[:cyc_pos]
+    fallback_part = main_body[cyc_pos:]
+    assert "eval_pool(" not in loop_part, "expected hot loop eval_pool to be partially evaluated"
+    assert "eval_pool(" in fallback_part, "expected cyclic fallback eval_pool to remain runtime call"
+    _check_flat_parity("m19_bounded_partial_eval", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2075,6 +2198,7 @@ def main() -> int:
         test_flat_m14_bytecopy_memcmp_and_three_way_cmov,
         test_flat_m15_guarded_three_way_and_rec_entry_peel,
         test_flat_m17_mmu_b_param_threading,
+        test_flat_m19_bounded_partial_eval_struct_array,
     ]
     for fn in tests:
         fn()

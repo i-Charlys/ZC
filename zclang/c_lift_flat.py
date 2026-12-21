@@ -2325,6 +2325,8 @@ class FlatLifter:
             wkind = _classify_wire_u32_helper(self.funcs[fn_nm], self.layout)
             if wkind is not None:
                 self.inline_mmu_wire_helpers[fn_nm] = wkind
+        self.pure_struct_ctors: Dict[str, Optional[Dict[int, Tuple[str, Any, CType]]]] = {}
+        self._ro_param_cache: Dict[Tuple[str, int], bool] = {}
 
         self.rec_base_cases: Dict[str, Tuple[int, str, str, Optional[str]]] = {}
         for fn_nm in self.self_rec_funcs:
@@ -3518,6 +3520,227 @@ class FlatLifter:
         return em.emit()
 
 
+class _PEAbort(Exception):
+    pass
+
+
+def _resolve_member_chain_offset(
+    expr: CExpr,
+    root_name: str,
+    root_ty: CType,
+    layout: FlatLayout,
+) -> Optional[Tuple[int, CType]]:
+    chain: List[str] = []
+    cur: CExpr = expr
+    while isinstance(cur, CMember) and not cur.is_arrow:
+        chain.append(cur.field)
+        cur = cur.base
+    if not chain or not isinstance(cur, CIdent) or cur.name != root_name:
+        return None
+    chain.reverse()
+    off = 0
+    cty = root_ty
+    for fname in chain:
+        bf = layout.bitfield_info(cty, fname)
+        if bf is None or bf[2] is not None:
+            return None
+        off += bf[0]
+        cty = bf[1]
+    return off, cty
+
+
+def _analyze_pure_struct_ctor(
+    fn: CFuncDecl,
+    layout: FlatLayout,
+) -> Optional[Dict[int, Tuple[Any, ...]]]:
+    if fn.body is None or len(fn.body.stmts) < 2:
+        return None
+    rty = fn.ret_type
+    if rty.kind not in ("struct", "union") or rty.ptr_depth != 0 or rty.array_dims:
+        return None
+    stmts = fn.body.stmts
+    s0 = stmts[0]
+    if not isinstance(s0, CVarDecl) or s0.init is not None or getattr(s0, "is_static", False):
+        return None
+    if s0.type.kind != rty.kind or s0.type.name != rty.name or s0.type.ptr_depth != 0 or s0.type.array_dims:
+        return None
+    slast = stmts[-1]
+    if not isinstance(slast, CReturn) or not isinstance(slast.value, CIdent) or slast.value.name != s0.name:
+        return None
+    param_idx = {p.name: i for i, p in enumerate(fn.params)}
+    summary: Dict[int, Tuple[Any, ...]] = {}
+    for st in stmts[1:-1]:
+        if not isinstance(st, CExprStmt) or not isinstance(st.expr, CAssign) or st.expr.op != "=":
+            return None
+        mc = _resolve_member_chain_offset(st.expr.target, s0.name, rty, layout)
+        if mc is None:
+            return None
+        off, fty = mc
+        if fty.ptr_depth != 0 or fty.array_dims or fty.kind in ("struct", "union"):
+            return None
+        rhs = st.expr.value
+        cv = layout.eval_const(rhs)
+        if cv is not None:
+            summary[off] = ("const", cv, fty)
+        elif isinstance(rhs, CIdent) and rhs.name in param_idx:
+            summary[off] = ("param", param_idx[rhs.name], fty)
+        else:
+            return None
+    return summary if summary else None
+
+
+def _collect_stmt_mutations(stmt: CStmt) -> Set[str]:
+    written: Set[str] = set()
+
+    def _root_ident(e: CExpr) -> Optional[str]:
+        cur = e
+        while True:
+            if isinstance(cur, CIdent):
+                return cur.name
+            if isinstance(cur, (CMember, CIndex)):
+                cur = cur.base
+            elif isinstance(cur, CCast):
+                cur = cur.expr
+            else:
+                return None
+
+    for e in _walk_exprs(stmt):
+        if isinstance(e, CAssign):
+            r = _root_ident(e.target)
+            if r is not None:
+                written.add(r)
+        elif isinstance(e, CUnaryOp) and e.op in ("++", "--", "&"):
+            r = _root_ident(e.operand)
+            if r is not None:
+                written.add(r)
+        elif isinstance(e, CCall):
+            for a in e.args:
+                while isinstance(a, CCast):
+                    a = a.expr
+                if isinstance(a, CIdent):
+                    written.add(a.name)
+    return written
+
+
+def _param_is_readonly_ptr(
+    fn_name: str,
+    param_idx: int,
+    funcs: Dict[str, CFuncDecl],
+    cache: Dict[Tuple[str, int], bool],
+    visiting: Optional[Set[Tuple[str, int]]] = None,
+) -> bool:
+    key = (fn_name, param_idx)
+    if key in cache:
+        return cache[key]
+    if visiting is None:
+        visiting = set()
+    if key in visiting:
+        return True
+    fn = funcs.get(fn_name)
+    if fn is None or fn.body is None or param_idx < 0 or param_idx >= len(fn.params):
+        return False
+    p = fn.params[param_idx]
+    if p.type.ptr_depth < 1 and not p.type.array_dims:
+        return False
+    visiting.add(key)
+    aliases: Set[str] = {p.name}
+    ok = True
+    try:
+        # Collect simple local read-only pointer aliases: T *e = &alias[i]; or T *q = alias;
+        changed = True
+        all_stmts = _walk_stmts(fn.body)
+        while changed:
+            changed = False
+            for st in all_stmts:
+                if isinstance(st, CVarDecl) and st.init is not None and st.name not in aliases:
+                    rhs = st.init
+                    while isinstance(rhs, CCast):
+                        rhs = rhs.expr
+                    if isinstance(rhs, CIdent) and rhs.name in aliases:
+                        aliases.add(st.name)
+                        changed = True
+                    elif (
+                        isinstance(rhs, CUnaryOp)
+                        and rhs.op == "&"
+                        and isinstance(rhs.operand, CIndex)
+                        and isinstance(rhs.operand.base, CIdent)
+                        and rhs.operand.base.name in aliases
+                    ):
+                        aliases.add(st.name)
+                        changed = True
+
+        def _root_of(e: CExpr) -> Optional[str]:
+            cur = e
+            while True:
+                if isinstance(cur, CIdent):
+                    return cur.name
+                if isinstance(cur, (CMember, CIndex)):
+                    cur = cur.base
+                elif isinstance(cur, CCast):
+                    cur = cur.expr
+                else:
+                    return None
+
+        for st in all_stmts:
+            if isinstance(st, CReturn) and st.value is not None:
+                rv = st.value
+                while isinstance(rv, CCast):
+                    rv = rv.expr
+                if isinstance(rv, CIdent) and rv.name in aliases:
+                    ok = False
+                    break
+            if isinstance(st, CVarDecl) and st.init is not None:
+                rhs = st.init
+                while isinstance(rhs, CCast):
+                    rhs = rhs.expr
+                if isinstance(rhs, CIdent) and rhs.name in aliases and st.name not in aliases:
+                    ok = False
+                    break
+        if ok:
+            for e in _walk_exprs(fn.body):
+                if isinstance(e, CAssign):
+                    if _root_of(e.target) in aliases:
+                        ok = False
+                        break
+                    if isinstance(e.target, CUnaryOp) and e.target.op == "*" and _root_of(e.target.operand) in aliases:
+                        ok = False
+                        break
+                    rv = e.value
+                    while isinstance(rv, CCast):
+                        rv = rv.expr
+                    if isinstance(rv, CIdent) and rv.name in aliases:
+                        ok = False
+                        break
+                elif isinstance(e, CUnaryOp) and e.op in ("++", "--"):
+                    if _root_of(e.operand) in aliases:
+                        ok = False
+                        break
+                    if isinstance(e.operand, CUnaryOp) and e.operand.op == "*" and _root_of(e.operand.operand) in aliases:
+                        ok = False
+                        break
+                elif isinstance(e, CCall):
+                    cname = e.callee.name if isinstance(e.callee, CIdent) else None
+                    for ai, a in enumerate(e.args):
+                        av = a
+                        while isinstance(av, CCast):
+                            av = av.expr
+                        if isinstance(av, CUnaryOp) and av.op == "&" and isinstance(av.operand, CIndex):
+                            av = av.operand.base
+                        if isinstance(av, CIdent) and av.name in aliases:
+                            if cname is None or cname not in funcs:
+                                ok = False
+                                break
+                            if not _param_is_readonly_ptr(cname, ai, funcs, cache, visiting):
+                                ok = False
+                                break
+                    if not ok:
+                        break
+    finally:
+        visiting.discard(key)
+    cache[key] = ok
+    return ok
+
+
 class _FlatFnEmitter:
     def __init__(
         self,
@@ -3541,6 +3764,7 @@ class _FlatFnEmitter:
         self._hoisted_member_vals: Dict[int, Tuple[str, str]] = {}
         self._aara_inc_var: Optional[str] = None
         self._hoisted_alloc_names: Set[str] = set()
+        self._known_arrs: Dict[str, Tuple[CType, int, int, Dict[Tuple[int, int], Tuple[Any, ...]]]] = {}
         self.loop_done_var: Dict[str, str] = {}
         self.ret_zc = scc_arm[3] if scc_arm is not None else L.layout.scalar_zc_type(fn.ret_type)
         self.addr_taken: Set[str] = set()
@@ -3939,18 +4163,23 @@ class _FlatFnEmitter:
                     if idx_top + 1 < len(stmts_top) and self._is_redundant_zero_init_for(stmts_top[idx_top], stmts_top[idx_top + 1]):
                         for sl in self._emit_stmt(stmts_top[idx_top]):
                             lines.append(f"{indent}{sl}")
+                        self._update_known_arrs_after_stmt(stmts_top[idx_top])
                         idx_top += 2
                         continue
                     ws = self._try_emit_wire_u32_store_run(stmts_top, idx_top)
                     if ws is not None:
                         for sl in ws:
                             lines.append(f"{indent}{sl}")
+                        for _ws_st in stmts_top[idx_top : idx_top + 4]:
+                            self._update_known_arrs_after_stmt(_ws_st)
                         idx_top += 4
                         continue
                     eic = self._try_emit_exiting_if_member_cse(stmts_top, idx_top)
                     if eic is not None:
                         for sl in eic:
                             lines.append(f"{indent}{sl}")
+                        self._update_known_arrs_after_stmt(stmts_top[idx_top])
+                        self._update_known_arrs_after_stmt(stmts_top[idx_top + 1])
                         idx_top += 2
                         continue
                     cp = self._try_emit_coalesced_printf_run(stmts_top, idx_top)
@@ -3958,10 +4187,13 @@ class _FlatFnEmitter:
                         consumed, c_lines = cp
                         for sl in c_lines:
                             lines.append(f"{indent}{sl}")
+                        for _cp_st in stmts_top[idx_top : idx_top + consumed]:
+                            self._update_known_arrs_after_stmt(_cp_st)
                         idx_top += consumed
                         continue
                     for sl in self._emit_stmt(stmts_top[idx_top]):
                         lines.append(f"{indent}{sl}")
+                    self._update_known_arrs_after_stmt(stmts_top[idx_top])
                     idx_top += 1
 
         if self.ret_zc == "void":
@@ -5928,32 +6160,45 @@ class _FlatFnEmitter:
             return []
         if isinstance(stmt, CBlock):
             out: List[str] = []
-            with self._var_scope():
-                idx_s = 0
-                stmts_b = stmt.stmts
-                while idx_s < len(stmts_b):
-                    if idx_s + 1 < len(stmts_b) and self._is_redundant_zero_init_for(stmts_b[idx_s], stmts_b[idx_s + 1]):
+            prev_known = self._known_arrs
+            self._known_arrs = {}
+            try:
+                with self._var_scope():
+                    idx_s = 0
+                    stmts_b = stmt.stmts
+                    while idx_s < len(stmts_b):
+                        if idx_s + 1 < len(stmts_b) and self._is_redundant_zero_init_for(stmts_b[idx_s], stmts_b[idx_s + 1]):
+                            out.extend(self._emit_stmt(stmts_b[idx_s]))
+                            self._update_known_arrs_after_stmt(stmts_b[idx_s])
+                            idx_s += 2
+                            continue
+                        ws = self._try_emit_wire_u32_store_run(stmts_b, idx_s)
+                        if ws is not None:
+                            out.extend(ws)
+                            for _ws_st in stmts_b[idx_s : idx_s + 4]:
+                                self._update_known_arrs_after_stmt(_ws_st)
+                            idx_s += 4
+                            continue
+                        eic = self._try_emit_exiting_if_member_cse(stmts_b, idx_s)
+                        if eic is not None:
+                            out.extend(eic)
+                            self._update_known_arrs_after_stmt(stmts_b[idx_s])
+                            self._update_known_arrs_after_stmt(stmts_b[idx_s + 1])
+                            idx_s += 2
+                            continue
+                        cp = self._try_emit_coalesced_printf_run(stmts_b, idx_s)
+                        if cp is not None:
+                            consumed, c_lines = cp
+                            out.extend(c_lines)
+                            for _cp_st in stmts_b[idx_s : idx_s + consumed]:
+                                self._update_known_arrs_after_stmt(_cp_st)
+                            idx_s += consumed
+                            continue
                         out.extend(self._emit_stmt(stmts_b[idx_s]))
-                        idx_s += 2
-                        continue
-                    ws = self._try_emit_wire_u32_store_run(stmts_b, idx_s)
-                    if ws is not None:
-                        out.extend(ws)
-                        idx_s += 4
-                        continue
-                    eic = self._try_emit_exiting_if_member_cse(stmts_b, idx_s)
-                    if eic is not None:
-                        out.extend(eic)
-                        idx_s += 2
-                        continue
-                    cp = self._try_emit_coalesced_printf_run(stmts_b, idx_s)
-                    if cp is not None:
-                        consumed, c_lines = cp
-                        out.extend(c_lines)
-                        idx_s += consumed
-                        continue
-                    out.extend(self._emit_stmt(stmts_b[idx_s]))
-                    idx_s += 1
+                        self._update_known_arrs_after_stmt(stmts_b[idx_s])
+                        idx_s += 1
+            finally:
+                self._known_arrs = prev_known
             return out
         if isinstance(stmt, CVarDecl):
             ty = stmt.type
@@ -7544,6 +7789,645 @@ class _FlatFnEmitter:
             return self._emit_call(expr)
         raise CLiftError(f"unsupported expression `{type(expr).__name__}` in flat mode", filename=self.L.unit.filename)
 
+    def _get_pure_struct_ctor(self, fn_name: str) -> Optional[Dict[int, Tuple[Any, ...]]]:
+        if fn_name in self.L.pure_struct_ctors:
+            return self.L.pure_struct_ctors[fn_name]
+        fn = self.L.funcs.get(fn_name)
+        res = _analyze_pure_struct_ctor(fn, self.L.layout) if fn is not None else None
+        self.L.pure_struct_ctors[fn_name] = res
+        return res
+
+    def _invalidate_known_arrs_for_names(self, names: Set[str]) -> None:
+        if not names or not self._known_arrs:
+            return
+        for nm in list(self._known_arrs.keys()):
+            if nm in names:
+                self._known_arrs.pop(nm, None)
+                continue
+            elem_ty, elem_sz, arr_len, fields = self._known_arrs[nm]
+            stale = [k for k, v in fields.items() if v[0] == "sym" and v[3] in names]
+            for k in stale:
+                fields.pop(k, None)
+
+    def _update_known_arrs_after_stmt(self, stmt: CStmt) -> None:
+        if isinstance(stmt, CEmptyStmt):
+            return
+        if isinstance(stmt, CVarDecl):
+            self._invalidate_known_arrs_for_names({stmt.name})
+            ty = stmt.type
+            if (
+                not getattr(stmt, "is_static", False)
+                and len(ty.array_dims) == 1
+                and isinstance(ty.array_dims[0], int)
+                and 1 <= ty.array_dims[0] <= 32
+                and stmt.init is None
+            ):
+                elem_ty = replace(ty, array_dims=())
+                if elem_ty.kind in ("struct", "union") and elem_ty.ptr_depth == 0:
+                    elem_sz = max(1, self.L.layout.sizeof_type(elem_ty))
+                    self._known_arrs[stmt.name] = (elem_ty, elem_sz, ty.array_dims[0], {})
+            return
+        if isinstance(stmt, CExprStmt):
+            inner = stmt.expr
+            if isinstance(inner, CAssign) and inner.op == "=":
+                lhs = inner.target
+                rhs = inner.value
+                if isinstance(lhs, CIndex) and isinstance(lhs.base, CIdent) and lhs.base.name in self._known_arrs:
+                    arr_nm = lhs.base.name
+                    elem_ty, elem_sz, arr_len, fields = self._known_arrs[arr_nm]
+                    idx = self.L.layout.eval_const(lhs.index)
+                    if idx is None or not (0 <= idx < arr_len):
+                        self._known_arrs.pop(arr_nm, None)
+                        return
+                    for k in [k for k in fields if k[0] == idx]:
+                        fields.pop(k, None)
+                    if isinstance(rhs, CCall) and isinstance(rhs.callee, CIdent) and rhs.callee.name in self.L.funcs:
+                        summary = self._get_pure_struct_ctor(rhs.callee.name)
+                        if summary is not None and len(rhs.args) == len(self.L.funcs[rhs.callee.name].params):
+                            for off, spec in summary.items():
+                                if spec[0] == "const":
+                                    fields[(idx, off)] = ("const", spec[1], spec[2])
+                                elif spec[0] == "param":
+                                    a = rhs.args[spec[1]]
+                                    cv = self.L.layout.eval_const(a)
+                                    if cv is not None:
+                                        fields[(idx, off)] = ("const", cv, spec[2])
+                                    elif (
+                                        isinstance(a, CIdent)
+                                        and a.name in self.vars
+                                        and not self.vars[a.name].in_mem
+                                        and self.vars[a.name].native_array_len is None
+                                    ):
+                                        fields[(idx, off)] = ("sym", self.vars[a.name].zc_name, spec[2], a.name)
+                            return
+                    if isinstance(rhs, CIndex) and isinstance(rhs.base, CIdent) and rhs.base.name in self._known_arrs:
+                        src_nm = rhs.base.name
+                        s_ty, _s_sz, s_len, s_fields = self._known_arrs[src_nm]
+                        s_idx = self.L.layout.eval_const(rhs.index)
+                        if s_idx is not None and 0 <= s_idx < s_len and s_ty.kind == elem_ty.kind and s_ty.name == elem_ty.name:
+                            for (ei, off), val in list(s_fields.items()):
+                                if ei == s_idx:
+                                    fields[(idx, off)] = val
+                            return
+                    return
+                # Direct member store: arr[idx].f(.g)* = val
+                cur = lhs
+                chain: List[str] = []
+                while isinstance(cur, CMember) and not cur.is_arrow:
+                    chain.append(cur.field)
+                    cur = cur.base
+                if chain and isinstance(cur, CIndex) and isinstance(cur.base, CIdent) and cur.base.name in self._known_arrs:
+                    arr_nm = cur.base.name
+                    elem_ty, _elem_sz, arr_len, fields = self._known_arrs[arr_nm]
+                    idx = self.L.layout.eval_const(cur.index)
+                    if idx is None or not (0 <= idx < arr_len):
+                        self._known_arrs.pop(arr_nm, None)
+                        return
+                    chain.reverse()
+                    off = 0
+                    cty = elem_ty
+                    for fnm in chain:
+                        bf = self.L.layout.bitfield_info(cty, fnm)
+                        if bf is None or bf[2] is not None:
+                            self._known_arrs.pop(arr_nm, None)
+                            return
+                        off += bf[0]
+                        cty = bf[1]
+                    fields.pop((idx, off), None)
+                    if cty.ptr_depth == 0 and not cty.array_dims and cty.kind not in ("struct", "union"):
+                        cv = self.L.layout.eval_const(rhs)
+                        if cv is not None:
+                            fields[(idx, off)] = ("const", cv, cty)
+                        elif (
+                            isinstance(rhs, CIdent)
+                            and rhs.name in self.vars
+                            and not self.vars[rhs.name].in_mem
+                            and self.vars[rhs.name].native_array_len is None
+                        ):
+                            fields[(idx, off)] = ("sym", self.vars[rhs.name].zc_name, cty, rhs.name)
+                    return
+            # Conservative invalidation for any other expression statement
+            muts = _collect_stmt_mutations(stmt)
+            self._invalidate_known_arrs_for_names(muts)
+            return
+        if isinstance(stmt, (CIf, CFor, CWhile, CDoWhile, CSwitch, CLabel, CGoto, CGotoExpr)):
+            muts = _collect_stmt_mutations(stmt)
+            self._invalidate_known_arrs_for_names(muts)
+            return
+
+    @staticmethod
+    def _pe_int_fits(val: int, zc_ty: str) -> bool:
+        if zc_ty == "i8":
+            return -(1 << 7) <= val < (1 << 7)
+        if zc_ty == "i16":
+            return -(1 << 15) <= val < (1 << 15)
+        if zc_ty == "i32":
+            return -(1 << 31) <= val < (1 << 31)
+        if zc_ty == "i64":
+            return -(1 << 63) <= val < (1 << 63)
+        if zc_ty == "u8":
+            return 0 <= val < (1 << 8)
+        if zc_ty == "u16":
+            return 0 <= val < (1 << 16)
+        if zc_ty == "u32":
+            return 0 <= val < (1 << 32)
+        if zc_ty == "u64":
+            return 0 <= val < (1 << 64)
+        return False
+
+    def _pe_lit(self, val: int, zc_ty: str) -> str:
+        if zc_ty == "bool":
+            return "true" if val != 0 else "false"
+        if not self._pe_int_fits(val, zc_ty):
+            raise _PEAbort()
+        if zc_ty in ("i8", "i16", "i32", "i64"):
+            if val < 0:
+                return f"({val}{zc_ty})"
+            return f"{val}{zc_ty}"
+        if zc_ty in ("u8", "u16", "u32", "u64"):
+            return f"{val}{zc_ty}"
+        raise _PEAbort()
+
+    def _try_partial_eval_call(self, expr: CCall, cname: str) -> Optional[Tuple[str, str]]:
+        callee = self.L.funcs.get(cname)
+        if callee is None or callee.body is None or len(expr.args) != len(callee.params):
+            return None
+        if callee.ret_type.kind in ("struct", "union") and callee.ret_type.ptr_depth == 0 and not callee.ret_type.array_dims:
+            return None
+        ro_arr_idxs: List[int] = []
+        arr_names: Set[str] = set()
+        for ai, a in enumerate(expr.args):
+            if isinstance(a, CIdent) and a.name in self._known_arrs:
+                if _param_is_readonly_ptr(cname, ai, self.L.funcs, self.L._ro_param_cache):
+                    ro_arr_idxs.append(ai)
+                    arr_names.add(a.name)
+        if not ro_arr_idxs:
+            return None
+        # Ensure no arg appears twice as an arr or aliases an arr via &var
+        init_args: List[Tuple[Any, ...]] = []
+        for ai, a in enumerate(expr.args):
+            if ai in ro_arr_idxs:
+                assert isinstance(a, CIdent)
+                elem_ty = self._known_arrs[a.name][0]
+                init_args.append(("arr", a.name, 0, elem_ty))
+                continue
+            if isinstance(a, CIdent) and a.name == "NULL":
+                init_args.append(("null",))
+                continue
+            if isinstance(a, CCast) and a.target_type.ptr_depth > 0 and self.L.layout.eval_const(a.expr) == 0:
+                init_args.append(("null",))
+                continue
+            if isinstance(a, CUnaryOp) and a.op == "&" and isinstance(a.operand, CIdent):
+                vn = a.operand.name
+                if vn in arr_names or vn not in self.vars or not self.vars[vn].in_mem:
+                    return None
+                slot = self.vars[vn]
+                init_args.append(("mem_ptr", slot.zc_name, slot.c_type, True))
+                continue
+            cv = self.L.layout.eval_const(a)
+            if cv is not None:
+                init_args.append(("const", cv))
+                continue
+            if isinstance(a, CIdent) and a.name in self.vars and not self.vars[a.name].in_mem and self.vars[a.name].native_array_len is None:
+                slot = self.vars[a.name]
+                init_args.append(("sym", slot.zc_name, slot.zc_type))
+                continue
+            return None
+
+        pe_stmts: List[str] = []
+        step_budget = [2048]
+        call_budget = [32]
+        try:
+            res_val = self._pe_exec_fn(callee, init_args, pe_stmts, step_budget, call_budget, 0)
+        except _PEAbort:
+            return None
+
+        ret_zc = self.L.layout.scalar_zc_type(callee.ret_type)
+        if ret_zc == "void":
+            self.pre.extend(pe_stmts)
+            return "0i32", "i32"
+        if res_val is None:
+            return None
+        if res_val[0] == "const":
+            out_s = self._pe_lit(res_val[1], ret_zc)
+        elif res_val[0] == "sym":
+            out_s = self._coerce(res_val[1], res_val[2], ret_zc)
+        else:
+            return None
+        self.pre.extend(pe_stmts)
+        return out_s, ret_zc
+
+    def _pe_exec_fn(
+        self,
+        fn: CFuncDecl,
+        arg_vals: List[Tuple[Any, ...]],
+        pe_stmts: List[str],
+        step_budget: List[int],
+        call_budget: List[int],
+        depth: int,
+    ) -> Optional[Tuple[Any, ...]]:
+        if fn.body is None or depth > 16 or call_budget[0] <= 0:
+            raise _PEAbort()
+        call_budget[0] -= 1
+        env: Dict[str, Tuple[Any, ...]] = {}
+        env_types: Dict[str, CType] = {}
+        for p, v in zip(fn.params, arg_vals):
+            env[p.name] = v
+            env_types[p.name] = p.type
+
+        def _common_signed_ty(t1: str, t2: str) -> str:
+            if t1 == "i64" or t2 == "i64":
+                return "i64"
+            if t1 == "i32" and t2 == "i32":
+                return "i32"
+            raise _PEAbort()
+
+        def _to_zc(val: Tuple[Any, ...], dst_ty: str) -> str:
+            if val[0] == "const":
+                return self._pe_lit(val[1], dst_ty)
+            if val[0] == "sym":
+                return self._coerce(val[1], val[2], dst_ty)
+            raise _PEAbort()
+
+        def _is_nonnull_ptr(val: Tuple[Any, ...]) -> bool:
+            if val[0] in ("arr", "local_ref"):
+                return True
+            if val[0] == "mem_ptr":
+                return bool(val[3])
+            return False
+
+        def _is_null_val(val: Tuple[Any, ...]) -> bool:
+            return val[0] == "null" or (val[0] == "const" and val[1] == 0)
+
+        def _load_mem(addr_zc: str, cty: CType) -> Tuple[Any, ...]:
+            lv, lt = self._emit_load_scalar(addr_zc, cty)
+            tmp = self.L.fresh("_pe")
+            pe_stmts.append(f"{tmp}: {lt} := {lv}")
+            return ("sym", tmp, lt)
+
+        def _resolve_mem_member(e: CMember) -> Tuple[str, CType]:
+            base_v = _eval_expr(e.base)
+            if base_v[0] != "mem_ptr":
+                raise _PEAbort()
+            addr_zc, cur_ty, _nn = base_v[1], base_v[2], base_v[3]
+            if cur_ty.ptr_depth > 0 and e.is_arrow:
+                cur_ty = replace(cur_ty, ptr_depth=cur_ty.ptr_depth - 1)
+            bf = self.L.layout.bitfield_info(cur_ty, e.field)
+            if bf is None or bf[2] is not None:
+                raise _PEAbort()
+            foff, fty = bf[0], bf[1]
+            faddr = addr_zc if foff == 0 else f"({addr_zc} +% {foff}u32)"
+            return faddr, fty
+
+        def _write_lvalue(target: CExpr, new_val: Tuple[Any, ...]) -> None:
+            if isinstance(target, CIdent):
+                if target.name not in env:
+                    raise _PEAbort()
+                env[target.name] = new_val
+                return
+            if isinstance(target, CUnaryOp) and target.op == "*":
+                pv = _eval_expr(target.operand)
+                if pv[0] == "local_ref":
+                    pv[1][pv[2]] = new_val
+                    return
+                if pv[0] == "mem_ptr":
+                    addr_zc, cty = pv[1], pv[2]
+                    if cty.ptr_depth > 0:
+                        raise _PEAbort()
+                    dst_ty = self.L.layout.scalar_zc_type(cty)
+                    val_zc = _to_zc(new_val, dst_ty)
+                    self._emit_store_scalar(addr_zc, cty, val_zc, dst_ty, pe_stmts)
+                    return
+                raise _PEAbort()
+            if isinstance(target, CMember):
+                faddr, fty = _resolve_mem_member(target)
+                dst_ty = self.L.layout.scalar_zc_type(fty)
+                val_zc = _to_zc(new_val, dst_ty)
+                self._emit_store_scalar(faddr, fty, val_zc, dst_ty, pe_stmts)
+                return
+            raise _PEAbort()
+
+        def _read_lvalue_and_ty(target: CExpr) -> Tuple[Tuple[Any, ...], str]:
+            if isinstance(target, CIdent):
+                if target.name not in env:
+                    raise _PEAbort()
+                v = env[target.name]
+                ty = self.L.layout.scalar_zc_type(env_types[target.name])
+                return v, ty
+            if isinstance(target, CUnaryOp) and target.op == "*":
+                pv = _eval_expr(target.operand)
+                if pv[0] == "local_ref":
+                    ty = self.L.layout.scalar_zc_type(pv[3])
+                    return pv[1][pv[2]], ty
+                if pv[0] == "mem_ptr":
+                    return _load_mem(pv[1], pv[2]), self.L.layout.scalar_zc_type(pv[2])
+                raise _PEAbort()
+            if isinstance(target, CMember):
+                faddr, fty = _resolve_mem_member(target)
+                return _load_mem(faddr, fty), self.L.layout.scalar_zc_type(fty)
+            raise _PEAbort()
+
+        def _eval_bin_arith(op: str, lv: Tuple[Any, ...], rv: Tuple[Any, ...], ty_hint: Optional[str] = None) -> Tuple[Any, ...]:
+            if lv[0] == "const" and rv[0] == "const":
+                a, b = lv[1], rv[1]
+                if op == "+":
+                    r = a + b
+                elif op == "-":
+                    r = a - b
+                elif op == "*":
+                    r = a * b
+                else:
+                    raise _PEAbort()
+                check_ty = ty_hint if ty_hint is not None else "i64"
+                if not self._pe_int_fits(r, check_ty):
+                    raise _PEAbort()
+                return ("const", r)
+            lt = lv[2] if lv[0] == "sym" else (ty_hint if ty_hint is not None else "i32")
+            rt = rv[2] if rv[0] == "sym" else (ty_hint if ty_hint is not None else "i32")
+            cty = _common_signed_ty(lt, rt)
+            ls = _to_zc(lv, cty)
+            rs = _to_zc(rv, cty)
+            tmp = self.L.fresh("_pe")
+            pe_stmts.append(f"{tmp}: {cty} := ({ls} {op} {rs})")
+            return ("sym", tmp, cty)
+
+        def _eval_expr(e: CExpr) -> Tuple[Any, ...]:
+            step_budget[0] -= 1
+            if step_budget[0] <= 0:
+                raise _PEAbort()
+            if isinstance(e, CIntLit):
+                return ("const", int(e.value))
+            if isinstance(e, CCharLit):
+                return ("const", ord(e.value) if isinstance(e.value, str) else int(e.value))
+            if isinstance(e, CIdent):
+                if e.name == "NULL":
+                    return ("null",)
+                if e.name in env:
+                    return env[e.name]
+                cv = self.L.layout.eval_const(e)
+                if cv is not None:
+                    return ("const", cv)
+                raise _PEAbort()
+            if isinstance(e, CCast):
+                if e.target_type.ptr_depth > 0 and self.L.layout.eval_const(e.expr) == 0:
+                    return ("null",)
+                iv = _eval_expr(e.expr)
+                dst_ty = self.L.layout.scalar_zc_type(e.target_type)
+                if iv[0] == "const":
+                    if not self._pe_int_fits(iv[1], dst_ty):
+                        raise _PEAbort()
+                    return iv
+                if iv[0] == "sym":
+                    return ("sym", self._coerce(iv[1], iv[2], dst_ty), dst_ty)
+                raise _PEAbort()
+            if isinstance(e, CUnaryOp):
+                if e.op == "&":
+                    op = e.operand
+                    if isinstance(op, CIdent) and op.name in env and op.name in env_types:
+                        return ("local_ref", env, op.name, env_types[op.name])
+                    if isinstance(op, CIndex):
+                        bv = _eval_expr(op.base)
+                        iv = _eval_expr(op.index)
+                        if bv[0] == "arr" and iv[0] == "const" and iv[1] >= 0:
+                            arr_nm, off, cur_ty = bv[1], bv[2], bv[3]
+                            elem_sz = self._known_arrs[arr_nm][1]
+                            return ("arr", arr_nm, off + iv[1] * elem_sz, cur_ty)
+                    raise _PEAbort()
+                if e.op == "*":
+                    pv = _eval_expr(e.operand)
+                    if pv[0] == "local_ref":
+                        return pv[1][pv[2]]
+                    if pv[0] == "mem_ptr":
+                        return _load_mem(pv[1], pv[2])
+                    raise _PEAbort()
+                if e.op == "-":
+                    ov = _eval_expr(e.operand)
+                    if ov[0] == "const":
+                        nv = -ov[1]
+                        if not self._pe_int_fits(nv, "i32") and not self._pe_int_fits(nv, "i64"):
+                            raise _PEAbort()
+                        return ("const", nv)
+                    if ov[0] == "sym":
+                        tmp = self.L.fresh("_pe")
+                        pe_stmts.append(f"{tmp}: {ov[2]} := (-{ov[1]})")
+                        return ("sym", tmp, ov[2])
+                    raise _PEAbort()
+                if e.op == "!":
+                    ov = _eval_expr(e.operand)
+                    if ov[0] == "const":
+                        return ("const", 1 if ov[1] == 0 else 0)
+                    if _is_nonnull_ptr(ov):
+                        return ("const", 0)
+                    if ov[0] == "null":
+                        return ("const", 1)
+                    raise _PEAbort()
+                if e.op in ("++", "--"):
+                    cur_v, cty = _read_lvalue_and_ty(e.operand)
+                    delta = ("const", 1)
+                    new_v = _eval_bin_arith("+" if e.op == "++" else "-", cur_v, delta, ty_hint=cty)
+                    _write_lvalue(e.operand, new_v)
+                    return cur_v if e.is_postfix else new_v
+                raise _PEAbort()
+            if isinstance(e, CIndex):
+                bv = _eval_expr(e.base)
+                iv = _eval_expr(e.index)
+                if bv[0] == "arr" and iv[0] == "const" and iv[1] >= 0:
+                    arr_nm, off, cur_ty = bv[1], bv[2], bv[3]
+                    elem_sz = self._known_arrs[arr_nm][1]
+                    return ("arr", arr_nm, off + iv[1] * elem_sz, cur_ty)
+                raise _PEAbort()
+            if isinstance(e, CMember):
+                bv = _eval_expr(e.base)
+                if bv[0] == "arr":
+                    arr_nm, off, cur_ty = bv[1], bv[2], bv[3]
+                    bf = self.L.layout.bitfield_info(cur_ty, e.field)
+                    if bf is None or bf[2] is not None:
+                        raise _PEAbort()
+                    new_off = off + bf[0]
+                    fty = bf[1]
+                    if fty.kind in ("struct", "union") and fty.ptr_depth == 0 and not fty.array_dims:
+                        return ("arr", arr_nm, new_off, fty)
+                    _e_ty, elem_sz, arr_len, fields = self._known_arrs[arr_nm]
+                    eidx, sub_off = divmod(new_off, elem_sz)
+                    if not (0 <= eidx < arr_len):
+                        raise _PEAbort()
+                    entry = fields.get((eidx, sub_off))
+                    if entry is None:
+                        raise _PEAbort()
+                    if entry[0] == "const":
+                        return ("const", entry[1])
+                    return ("sym", entry[1], self.L.layout.scalar_zc_type(fty))
+                if bv[0] == "mem_ptr":
+                    faddr, fty = _resolve_mem_member(e)
+                    if fty.kind in ("struct", "union") and fty.ptr_depth == 0 and not fty.array_dims:
+                        return ("mem_ptr", faddr, fty, True)
+                    return _load_mem(faddr, fty)
+                raise _PEAbort()
+            if isinstance(e, CBinOp):
+                if e.op == "&&":
+                    lv = _eval_expr(e.left)
+                    if lv[0] == "const":
+                        if lv[1] == 0:
+                            return ("const", 0)
+                        rv = _eval_expr(e.right)
+                        if rv[0] == "const":
+                            return ("const", 1 if rv[1] != 0 else 0)
+                    raise _PEAbort()
+                if e.op == "||":
+                    lv = _eval_expr(e.left)
+                    if lv[0] == "const":
+                        if lv[1] != 0:
+                            return ("const", 1)
+                        rv = _eval_expr(e.right)
+                        if rv[0] == "const":
+                            return ("const", 1 if rv[1] != 0 else 0)
+                    raise _PEAbort()
+                lv = _eval_expr(e.left)
+                rv = _eval_expr(e.right)
+                if e.op in ("==", "!="):
+                    if _is_nonnull_ptr(lv) and _is_null_val(rv):
+                        return ("const", 0 if e.op == "==" else 1)
+                    if _is_null_val(lv) and _is_nonnull_ptr(rv):
+                        return ("const", 0 if e.op == "==" else 1)
+                    if _is_null_val(lv) and _is_null_val(rv):
+                        return ("const", 1 if e.op == "==" else 0)
+                if lv[0] == "const" and rv[0] == "const":
+                    a, b = lv[1], rv[1]
+                    if e.op == "==":
+                        return ("const", 1 if a == b else 0)
+                    if e.op == "!=":
+                        return ("const", 1 if a != b else 0)
+                    if e.op == "<":
+                        return ("const", 1 if a < b else 0)
+                    if e.op == "<=":
+                        return ("const", 1 if a <= b else 0)
+                    if e.op == ">":
+                        return ("const", 1 if a > b else 0)
+                    if e.op == ">=":
+                        return ("const", 1 if a >= b else 0)
+                    if e.op in ("+", "-", "*"):
+                        return _eval_bin_arith(e.op, lv, rv)
+                    raise _PEAbort()
+                if e.op in ("+", "-", "*"):
+                    return _eval_bin_arith(e.op, lv, rv)
+                raise _PEAbort()
+            if isinstance(e, CAssign):
+                if e.op == "=":
+                    rv = _eval_expr(e.value)
+                    _write_lvalue(e.target, rv)
+                    return rv
+                if e.op in ("+=", "-="):
+                    cur_v, cty = _read_lvalue_and_ty(e.target)
+                    rv = _eval_expr(e.value)
+                    nv = _eval_bin_arith("+" if e.op == "+=" else "-", cur_v, rv, ty_hint=cty)
+                    _write_lvalue(e.target, nv)
+                    return nv
+                raise _PEAbort()
+            if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+                sub_fn = self.L.funcs.get(e.callee.name)
+                if sub_fn is None or e.callee.name in self.L.fn_to_scc or len(e.args) != len(sub_fn.params):
+                    raise _PEAbort()
+                sub_args = [_eval_expr(a) for a in e.args]
+                res = self._pe_exec_fn(sub_fn, sub_args, pe_stmts, step_budget, call_budget, depth + 1)
+                return res if res is not None else ("const", 0)
+            raise _PEAbort()
+
+        def _exec_stmt(st: CStmt) -> Optional[Tuple[str, Any]]:
+            step_budget[0] -= 1
+            if step_budget[0] <= 0:
+                raise _PEAbort()
+            if isinstance(st, CEmptyStmt):
+                return None
+            if isinstance(st, CBreak):
+                return ("_BREAK", None)
+            if isinstance(st, CGoto):
+                return ("_GOTO", st.label)
+            if isinstance(st, CLabel):
+                return _exec_stmt(st.stmt)
+            if isinstance(st, CBlock):
+                for s in st.stmts:
+                    sig = _exec_stmt(s)
+                    if sig is not None:
+                        return sig
+                return None
+            if isinstance(st, CVarDecl):
+                if getattr(st, "is_static", False):
+                    raise _PEAbort()
+                env_types[st.name] = st.type
+                if st.init is not None:
+                    env[st.name] = _eval_expr(st.init)
+                else:
+                    env[st.name] = ("const", 0)
+                return None
+            if isinstance(st, CExprStmt):
+                _eval_expr(st.expr)
+                return None
+            if isinstance(st, CReturn):
+                if st.value is None:
+                    return ("_RET", None)
+                return ("_RET", _eval_expr(st.value))
+            if isinstance(st, CIf):
+                cv = _eval_expr(st.cond)
+                if cv[0] != "const":
+                    raise _PEAbort()
+                if cv[1] != 0:
+                    return _exec_stmt(st.then_branch)
+                if st.else_branch is not None:
+                    return _exec_stmt(st.else_branch)
+                return None
+            if isinstance(st, CSwitch):
+                sv = _eval_expr(st.expr)
+                if sv[0] != "const":
+                    raise _PEAbort()
+                match_idx: Optional[int] = None
+                def_idx: Optional[int] = None
+                for ci, c in enumerate(st.cases):
+                    if c.value is None or c.is_default:
+                        def_idx = ci
+                    else:
+                        cv = self.L.layout.eval_const(c.value)
+                        if cv is not None and cv == sv[1]:
+                            match_idx = ci
+                            break
+                start_idx = match_idx if match_idx is not None else def_idx
+                if start_idx is None:
+                    return None
+                for ci in range(start_idx, len(st.cases)):
+                    case_obj = st.cases[ci]
+                    for cs in case_obj.stmts:
+                        sig = _exec_stmt(cs)
+                        if sig is not None:
+                            if sig[0] == "_BREAK":
+                                return None
+                            return sig
+                    if not case_obj.falls_through:
+                        return None
+                return None
+            raise _PEAbort()
+
+        top_stmts = list(fn.body.stmts)
+        idx = 0
+        while idx < len(top_stmts):
+            sig = _exec_stmt(top_stmts[idx])
+            if sig is None:
+                idx += 1
+                continue
+            if sig[0] == "_RET":
+                return sig[1]
+            if sig[0] == "_GOTO":
+                lbl = sig[1]
+                found: Optional[int] = None
+                for j in range(idx + 1, len(top_stmts)):
+                    if isinstance(top_stmts[j], CLabel) and top_stmts[j].name == lbl:
+                        found = j
+                        break
+                if found is None:
+                    raise _PEAbort()
+                idx = found
+                continue
+            raise _PEAbort()
+        return None
+
     def _emit_call(self, expr: CCall, sret_dest: Optional[str] = None) -> Tuple[str, str]:
         if isinstance(expr.callee, CIdent):
             cname = expr.callee.name
@@ -7786,6 +8670,10 @@ class _FlatFnEmitter:
                 cname = self.const_fn_params[cname]
             if cname in self.L.funcs:
                 callee = self.L.funcs[cname]
+                if sret_dest is None and cname != "main" and cname not in self.L.fn_to_scc and self._known_arrs:
+                    pe_res = self._try_partial_eval_call(expr, cname)
+                    if pe_res is not None:
+                        return pe_res
                 if self.scc_arm is not None and cname in self.L.fn_to_scc and self.L.fn_to_scc[cname][0] == self.scc_arm[0]:
                     scc_fn, target_tid, slot_types, scc_ret = self.L.fn_to_scc[cname]
                     args_out = [self.m_arg, "(_zc_fuel - 1u64)", f"{target_tid}u32"]
