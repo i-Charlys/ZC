@@ -14,6 +14,7 @@ Think of this as `C -> linear byte-addressable IR -> pure ZC`:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
@@ -271,6 +272,8 @@ class FlatLayout:
             return "i32"
         if ty.kind == "bool":
             return "bool"
+        if ty.kind == "usize":
+            return "u64"
         if ty.kind in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64"):
             return ty.kind
         if ty.kind in ("struct", "union"):
@@ -571,7 +574,6 @@ fn _zc_flat_unlink(m: &_ZcFlatMem, hdr: u32, bin: u32) {
     }
 }
 
-#[noinline]
 fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
     max_span: u64 := u64(m.heap_max -% m.heap_base)
     if size > max_span {
@@ -645,7 +647,6 @@ fn _zc_flat_calloc(m: &_ZcFlatMem, nmemb: u64, size: u64) -> u32 {
     return p
 }
 
-#[noinline]
 fn _zc_flat_free(m: &_ZcFlatMem, paddr: u32) {
     if paddr == 0u32 {
         return
@@ -3607,18 +3608,22 @@ class _FlatFnEmitter:
             elif pt is not None and pt.array_dims:
                 elem = replace(pt, array_dims=pt.array_dims[1:])
             else:
-                elem = CType.prim("u8")
+                raise CLiftError(f"cannot infer pointee type for dereference `{type(expr.operand).__name__}` in flat mode", filename=self.L.unit.filename)
             return self._coerce(av, at, "u32"), elem
         if isinstance(expr, CMember):
             if expr.is_arrow:
                 base_a, base_t = self._emit_expr(expr.base)
                 base_a = self._coerce(base_a, base_t, "u32")
                 bt = self._infer_ctype(expr.base)
-                st_ty = replace(bt, ptr_depth=bt.ptr_depth - 1) if (bt is not None and bt.ptr_depth > 0) else (bt or CType.prim("u8"))
+                if bt is None:
+                    raise CLiftError(f"cannot infer struct pointer type for `->{expr.field}` in flat mode", filename=self.L.unit.filename)
+                st_ty = replace(bt, ptr_depth=bt.ptr_depth - 1) if bt.ptr_depth > 0 else bt
             elif isinstance(expr.base, CCall):
                 base_a, base_t = self._emit_expr(expr.base)
                 base_a = self._coerce(base_a, base_t, "u32")
-                st_ty = self._infer_ctype(expr.base) or CType.prim("u8")
+                st_ty = self._infer_ctype(expr.base)
+                if st_ty is None:
+                    raise CLiftError(f"cannot infer struct return type for `.{expr.field}` in flat mode", filename=self.L.unit.filename)
             else:
                 base_a, st_ty = self._emit_addr(expr.base)
             fi = self.L.layout.field_info(st_ty, expr.field)
@@ -3640,23 +3645,30 @@ class _FlatFnEmitter:
                 elif bt is not None and bt.ptr_depth > 0:
                     elem_ty = replace(bt, ptr_depth=bt.ptr_depth - 1)
                 else:
-                    elem_ty = CType.prim("u8")
+                    raise CLiftError(f"cannot infer element type for index base `{type(expr.base).__name__}` in flat mode", filename=self.L.unit.filename)
             iv, it = self._emit_expr(expr.index)
             esz = max(1, self.L.layout.sizeof_type(elem_ty))
             return f"({base_a} +% (u32({iv}) *% {esz}u32))", elem_ty
         raise CLiftError(f"unsupported lvalue `{type(expr).__name__}` in flat mode", filename=self.L.unit.filename)
+
+    @contextmanager
+    def _var_scope(self):
+        saved = dict(self.vars) if self.goto_sm_lbl is None else None
+        try:
+            yield
+        finally:
+            if saved is not None:
+                self.vars = saved
 
     def _emit_stmt(self, stmt: CStmt) -> List[str]:
         self.pre = []
         if isinstance(stmt, CEmptyStmt):
             return []
         if isinstance(stmt, CBlock):
-            saved_vars = dict(self.vars) if self.goto_sm_lbl is None else None
             out: List[str] = []
-            for s in stmt.stmts:
-                out.extend(self._emit_stmt(s))
-            if saved_vars is not None:
-                self.vars = saved_vars
+            with self._var_scope():
+                for s in stmt.stmts:
+                    out.extend(self._emit_stmt(s))
             return out
         if isinstance(stmt, CVarDecl):
             ty = stmt.type
@@ -3856,21 +3868,20 @@ class _FlatFnEmitter:
                         lp_lbl = self.L.fresh("_wll")
                         lpsp = self.L.fresh("_wlsp")
                         loop_inner: List[str] = []
-                        saved_vars = dict(self.vars)
-                        self.switch_stack.append("")
-                        self.loop_stack.append(lp_lbl)
-                        for idx_s, s_sub in enumerate(w_stmts):
-                            if idx_s == w_step_idx:
-                                if w_dir == "dec":
-                                    loop_inner.append(f"    {w_var.zc_name} = {w_var.zc_name} - {w_k}{w_var.zc_type}")
+                        with self._var_scope():
+                            self.switch_stack.append("")
+                            self.loop_stack.append(lp_lbl)
+                            for idx_s, s_sub in enumerate(w_stmts):
+                                if idx_s == w_step_idx:
+                                    if w_dir == "dec":
+                                        loop_inner.append(f"    {w_var.zc_name} = {w_var.zc_name} - {w_k}{w_var.zc_type}")
+                                    else:
+                                        loop_inner.append(f"    {w_var.zc_name} = {w_var.zc_name} + 1{w_var.zc_type}")
                                 else:
-                                    loop_inner.append(f"    {w_var.zc_name} = {w_var.zc_name} + 1{w_var.zc_type}")
-                            else:
-                                for sl in self._emit_stmt(s_sub):
-                                    loop_inner.append(f"    {sl}")
-                        self.loop_stack.pop()
-                        self.switch_stack.pop()
-                        self.vars = saved_vars
+                                    for sl in self._emit_stmt(s_sub):
+                                        loop_inner.append(f"    {sl}")
+                            self.loop_stack.pop()
+                            self.switch_stack.pop()
                         needs_sp = any("_zc_flat_alloca(" in sl for sl in loop_inner)
                         out = []
                         if needs_sp:

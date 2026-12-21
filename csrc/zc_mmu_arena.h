@@ -116,9 +116,19 @@
 extern "C" {
 #endif
 
+#if (defined(_MSC_VER) && !defined(__clang__)) || defined(__cplusplus)
+#  define ZC_MMU_ATOMIC_PTR volatile uintptr_t
+#  define ZC_MMU_PTR_LOAD(p) (*(p))
+#  define ZC_MMU_PTR_STORE(p, v) (*(p) = (v))
+#else
+#  define ZC_MMU_ATOMIC_PTR _Atomic uintptr_t
+#  define ZC_MMU_PTR_LOAD(p) atomic_load_explicit((p), memory_order_relaxed)
+#  define ZC_MMU_PTR_STORE(p, v) atomic_store_explicit((p), (v), memory_order_release)
+#endif
+
 static ZC_MMU_MAYBE_UNUSED uint8_t *zc_mmu_arena_base_ptr = NULL;
-static ZC_MMU_MAYBE_UNUSED volatile uintptr_t g_zc_mmu_lo = 0u;
-static ZC_MMU_MAYBE_UNUSED volatile uintptr_t g_zc_mmu_hi = 0u;
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_lo = 0u;
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_hi = 0u;
 
 #if defined(_WIN32)
 static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_veh_installed = 0;
@@ -128,8 +138,8 @@ static ZC_MMU_COLD_NOINLINE LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS
         ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
         ep->ExceptionRecord->NumberParameters >= 2) {
         uintptr_t addr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
-        uintptr_t lo = g_zc_mmu_lo;
-        uintptr_t hi = g_zc_mmu_hi;
+        uintptr_t lo = ZC_MMU_PTR_LOAD(&g_zc_mmu_lo);
+        uintptr_t hi = ZC_MMU_PTR_LOAD(&g_zc_mmu_hi);
         if (lo != 0u && addr >= lo && addr < hi) {
             static const char msg[] = "zclang runtime trap: mmu guard fault\n";
             DWORD written = 0u;
@@ -148,8 +158,8 @@ static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_sig_installed = 0;
 static ZC_MMU_COLD_NOINLINE void zc_mmu_sig_handler(int sig, siginfo_t *si, void *ucontext) {
     (void)ucontext;
     uintptr_t addr = si ? (uintptr_t)si->si_addr : 0u;
-    uintptr_t lo = g_zc_mmu_lo;
-    uintptr_t hi = g_zc_mmu_hi;
+    uintptr_t lo = ZC_MMU_PTR_LOAD(&g_zc_mmu_lo);
+    uintptr_t hi = ZC_MMU_PTR_LOAD(&g_zc_mmu_hi);
     if (lo != 0u && addr >= lo && addr < hi) {
         static const char msg[] = "zclang runtime trap: mmu guard fault\n";
         ssize_t w = write(STDERR_FILENO, msg, sizeof(msg) - 1u);
@@ -199,8 +209,8 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_close(void) {
     uint8_t *raw = base - ZC_MMU_UNDERFLOW_GUARD;
     ZC_MMU_SIGNAL_FENCE();
     zc_mmu_arena_base_ptr = NULL;
-    g_zc_mmu_lo = 0u;
-    g_zc_mmu_hi = 0u;
+    ZC_MMU_PTR_STORE(&g_zc_mmu_lo, 0u);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_hi, 0u);
     ZC_MMU_SIGNAL_FENCE();
 #if defined(_WIN32)
     (void)VirtualFree(raw, 0u, MEM_RELEASE);
@@ -244,8 +254,8 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init_sized(uin
         (void)VirtualFree(raw, 0u, MEM_RELEASE);
         zc_mmu_arena_fail("zclang runtime trap: mmu VirtualAlloc commit failed\n");
     }
-    g_zc_mmu_lo = (uintptr_t)raw;
-    g_zc_mmu_hi = (uintptr_t)raw + ZC_MMU_TOTAL_RESERVE;
+    ZC_MMU_PTR_STORE(&g_zc_mmu_lo, (uintptr_t)raw);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_hi, (uintptr_t)raw + ZC_MMU_TOTAL_RESERVE);
     zc_mmu_arena_base_ptr = base;
     ZC_MMU_SIGNAL_FENCE();
 #else
@@ -285,8 +295,8 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init_sized(uin
         (void)munmap(raw, ZC_MMU_TOTAL_RESERVE);
         zc_mmu_arena_fail("zclang runtime trap: mmu mprotect commit failed\n");
     }
-    g_zc_mmu_lo = (uintptr_t)raw;
-    g_zc_mmu_hi = (uintptr_t)raw + ZC_MMU_TOTAL_RESERVE;
+    ZC_MMU_PTR_STORE(&g_zc_mmu_lo, (uintptr_t)raw);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_hi, (uintptr_t)raw + ZC_MMU_TOTAL_RESERVE);
     zc_mmu_arena_base_ptr = base;
     ZC_MMU_SIGNAL_FENCE();
 #endif

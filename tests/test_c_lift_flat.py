@@ -762,7 +762,7 @@ int main(void) {
     zc_sroa = lift_c_flat_source(sroa_src, filename="sroa_nrvo.c")
     assert "u32[16]" in zc_sroa and "&u32[16]" in zc_sroa, "expected native array u32[16] / &u32[16] promotion"
     assert "#[always_inline]" in zc_sroa, "expected #[always_inline] on mix_arr"
-    assert "requires(0i64 <= i and i < 16i64 and 0i64 <= j and j < 16i64)" in zc_sroa, "expected inferred requires() on mix_arr"
+    assert "requires(i < 16u64 and j < 16u64)" in zc_sroa, "expected inferred requires() on mix_arr"
     mp_start = zc_sroa.index("fn make_pair(")
     mp_end = zc_sroa.index("\nfn ", mp_start + 1)
     make_pair_blk = zc_sroa[mp_start:mp_end]
