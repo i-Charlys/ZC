@@ -777,6 +777,7 @@ class _C11Codegen:
         self._parallel_depth: int = 0
         self._hoisted_arrays: Dict[str, _HoistedArrayInfo] = {}
         self._hoisted_soa_fields: Dict[Tuple[str, str], _HoistedArrayInfo] = {}
+        self._mmu_hoisted_ptrs: Dict[int, Tuple[str, str, int]] = {}
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
         self._dynamic_hoist_depth: int = 0
         self._guard_state: _GuardState = _GuardState()
@@ -4556,6 +4557,7 @@ class _C11Codegen:
             self._last_line_directive = (fdef.span.file, fdef.span.start_line)
         self._hoisted_arrays = {}
         self._hoisted_soa_fields = {}
+        self._mmu_hoisted_ptrs = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
         self._guard_state = _GuardState()
@@ -11855,6 +11857,284 @@ class _C11Codegen:
         self._emit_line("}")
         return True
 
+    def _prepare_mmu_for_hoist(
+        self,
+        stmt: ForStmt,
+        eff_idx_ty: Type,
+        end_tmp: str,
+        const_lo: Optional[int],
+        mutated_vars: Set[str],
+    ) -> Dict[int, Tuple[str, str, int]]:
+        if stmt.inclusive or const_lo != 0 or stmt.var in mutated_vars:
+            return {}
+        iv = stmt.var
+        _MMU_LD_SIZES = {
+            "mmu_ld_u8": 1, "mmu_ld_u16": 2, "mmu_ld_u32": 4, "mmu_ld_u64": 8,
+            "mmu_ld_f32": 4, "mmu_ld_f64": 8,
+            "mmu_st_u8": 1, "mmu_st_u16": 2, "mmu_st_u32": 4, "mmu_st_u64": 8,
+            "mmu_st_f32": 4, "mmu_st_f64": 8,
+        }
+        _ARENA_REMAP_BUILTINS = {"mmu_arena_init", "mmu_arena_init_sized", "mmu_arena_close"}
+
+        def _has_forbidden_node_in_expr(e: Optional[Expr]) -> bool:
+            if e is None:
+                return False
+            if isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind == "builtin" and ct.name in _ARENA_REMAP_BUILTINS:
+                    return True
+                for a in e.args:
+                    if _has_forbidden_node_in_expr(a):
+                        return True
+                return _has_forbidden_node_in_expr(e.callee)
+            if isinstance(e, BinExpr):
+                return _has_forbidden_node_in_expr(e.left) or _has_forbidden_node_in_expr(e.right)
+            if isinstance(e, UnaryExpr):
+                return _has_forbidden_node_in_expr(e.operand)
+            if isinstance(e, CastExpr):
+                return _has_forbidden_node_in_expr(e.expr)
+            if isinstance(e, IndexExpr):
+                return _has_forbidden_node_in_expr(e.target) or _has_forbidden_node_in_expr(e.index)
+            if isinstance(e, FieldExpr):
+                return _has_forbidden_node_in_expr(e.target)
+            if isinstance(e, TernaryExpr):
+                return (
+                    _has_forbidden_node_in_expr(e.cond)
+                    or _has_forbidden_node_in_expr(e.then_expr)
+                    or _has_forbidden_node_in_expr(e.else_expr)
+                )
+            if isinstance(e, IfExpr):
+                if any(_has_forbidden_node_in_expr(ci.init) for ci in e.cond_inits):
+                    return True
+                if _has_forbidden_node_in_expr(e.cond) or _has_forbidden_node_in_block(e.then_block):
+                    return True
+                eb = e.else_branch
+                if eb is None:
+                    return False
+                return _has_forbidden_node_in_block(eb) if isinstance(eb, Block) else _has_forbidden_node_in_expr(eb)
+            if isinstance(e, MatchExpr):
+                if _has_forbidden_node_in_expr(e.scrutinee):
+                    return True
+                for arm in e.arms:
+                    if getattr(arm, "guard", None) is not None and _has_forbidden_node_in_expr(arm.guard):
+                        return True
+                    ab = arm.body
+                    if isinstance(ab, Block):
+                        if _has_forbidden_node_in_block(ab):
+                            return True
+                    elif _has_forbidden_node_in_expr(ab):
+                        return True
+                return False
+            if isinstance(e, Block):
+                return _has_forbidden_node_in_block(e)
+            return False
+
+        def _has_forbidden_node_in_block(blk: Optional[Block]) -> bool:
+            if blk is None:
+                return False
+            for s in blk.stmts:
+                if _has_forbidden_node_in_stmt(s):
+                    return True
+            if getattr(blk, "tail_expr", None) is not None:
+                return _has_forbidden_node_in_expr(blk.tail_expr)
+            return False
+
+        def _has_forbidden_node_in_stmt(s: Optional[Stmt]) -> bool:
+            if s is None:
+                return False
+            if isinstance(s, (BreakStmt, ReturnStmt)):
+                return True
+            if isinstance(s, ExprStmt):
+                return _has_forbidden_node_in_expr(s.expr)
+            if isinstance(s, LetStmt):
+                return _has_forbidden_node_in_expr(s.init)
+            if isinstance(s, AssignStmt):
+                return _has_forbidden_node_in_expr(s.target) or _has_forbidden_node_in_expr(s.value)
+            if isinstance(s, WhileStmt):
+                return _has_forbidden_node_in_expr(s.cond) or _has_forbidden_node_in_block(s.body)
+            if isinstance(s, ForStmt):
+                return (
+                    _has_forbidden_node_in_expr(s.start)
+                    or _has_forbidden_node_in_expr(s.end)
+                    or _has_forbidden_node_in_block(s.body)
+                )
+            if isinstance(s, ParForStmt):
+                return True
+            if isinstance(s, Block):
+                return _has_forbidden_node_in_block(s)
+            return False
+
+        if _has_forbidden_node_in_block(stmt.body):
+            return {}
+
+        def _unwrap_u32_u64_cast(e: Expr) -> Expr:
+            while isinstance(e, CastExpr):
+                ct = self.tc.type_of(e)
+                if ct in (U32_TY, U64_TY):
+                    e = e.expr
+                else:
+                    break
+            return e
+
+        def _is_pure_inv(e: Expr) -> bool:
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                return e.name != iv and e.name not in mutated_vars
+            if isinstance(e, CastExpr):
+                return _is_pure_inv(e.expr)
+            if isinstance(e, UnaryExpr):
+                return _is_pure_inv(e.operand)
+            if isinstance(e, BinExpr):
+                return _is_pure_inv(e.left) and _is_pure_inv(e.right)
+            if isinstance(e, FieldExpr):
+                return _is_pure_inv(e.target)
+            return False
+
+        def _match_delta(d: Expr) -> Optional[Tuple[Optional[Expr], int]]:
+            d = _unwrap_u32_u64_cast(d)
+            if isinstance(d, IdentExpr) and d.name == iv:
+                return (None, 1)
+            if isinstance(d, BinExpr) and d.op in ("+", "+%"):
+                l_u = _unwrap_u32_u64_cast(d.left)
+                r_u = _unwrap_u32_u64_cast(d.right)
+                if isinstance(l_u, IdentExpr) and l_u.name == iv and _is_pure_inv(r_u):
+                    return (r_u, 1)
+                if isinstance(r_u, IdentExpr) and r_u.name == iv and _is_pure_inv(l_u):
+                    return (l_u, 1)
+            if isinstance(d, BinExpr) and d.op in ("*", "*%"):
+                l_u = _unwrap_u32_u64_cast(d.left)
+                r_u = _unwrap_u32_u64_cast(d.right)
+                if isinstance(l_u, IdentExpr) and l_u.name == iv:
+                    sv = self._const_int_expr(r_u)
+                    if sv in (1, 2, 4, 8):
+                        return (None, sv)
+                if isinstance(r_u, IdentExpr) and r_u.name == iv:
+                    sv = self._const_int_expr(l_u)
+                    if sv in (1, 2, 4, 8):
+                        return (None, sv)
+            return None
+
+        def _match_linear_mmu_addr(addr_e: Expr) -> Optional[Tuple[Expr, Optional[Expr], int]]:
+            e = _unwrap_u32_u64_cast(addr_e)
+            if not isinstance(e, BinExpr) or e.op not in ("+", "+%"):
+                return None
+            for base_cand, delta_cand in ((e.left, e.right), (e.right, e.left)):
+                md = _match_delta(delta_cand)
+                if md is not None and _is_pure_inv(base_cand):
+                    return (base_cand, md[0], md[1])
+            return None
+
+        uncond_calls: List[Tuple[CallExpr, int]] = []
+
+        def _collect_uncond_expr(e: Optional[Expr]) -> None:
+            if e is None:
+                return
+            if isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind == "builtin" and ct.name in _MMU_LD_SIZES and e.args:
+                    uncond_calls.append((e, _MMU_LD_SIZES[ct.name]))
+                    if ct.name.startswith("mmu_st_") and len(e.args) >= 2:
+                        _collect_uncond_expr(e.args[1])
+                    return
+                for a in e.args:
+                    _collect_uncond_expr(a)
+                return
+            if isinstance(e, BinExpr):
+                _collect_uncond_expr(e.left)
+                if e.op not in ("&&", "||"):
+                    _collect_uncond_expr(e.right)
+                return
+            if isinstance(e, UnaryExpr):
+                _collect_uncond_expr(e.operand)
+                return
+            if isinstance(e, CastExpr):
+                _collect_uncond_expr(e.expr)
+                return
+            if isinstance(e, IndexExpr):
+                _collect_uncond_expr(e.target)
+                _collect_uncond_expr(e.index)
+                return
+            if isinstance(e, FieldExpr):
+                _collect_uncond_expr(e.target)
+                return
+            if isinstance(e, IfExpr):
+                for ci in e.cond_inits:
+                    _collect_uncond_expr(ci.init)
+                _collect_uncond_expr(e.cond)
+                return
+            if isinstance(e, TernaryExpr):
+                _collect_uncond_expr(e.cond)
+                return
+
+        for s in stmt.body.stmts:
+            if isinstance(s, ExprStmt):
+                _collect_uncond_expr(s.expr)
+            elif isinstance(s, LetStmt):
+                _collect_uncond_expr(s.init)
+            elif isinstance(s, AssignStmt):
+                _collect_uncond_expr(s.target)
+                _collect_uncond_expr(s.value)
+        if getattr(stmt.body, "tail_expr", None) is not None:
+            _collect_uncond_expr(stmt.body.tail_expr)
+
+        if not uncond_calls:
+            return {}
+
+        groups: Dict[Tuple[str, Optional[str], int], Tuple[int, List[int]]] = {}
+        group_order: List[Tuple[str, Optional[str], int]] = []
+        for call, esz in uncond_calls:
+            addr_e = call.args[0]
+            if id(addr_e) in self._mmu_hoisted_ptrs:
+                continue
+            m = _match_linear_mmu_addr(addr_e)
+            if m is None:
+                continue
+            base_e, off_e, stride = m
+            base_c = self._emit_expr(base_e)
+            off_c = self._emit_expr(off_e) if off_e is not None else None
+            key = (base_c, off_c, stride)
+            if key not in groups:
+                groups[key] = (esz, [id(addr_e)])
+                group_order.append(key)
+            else:
+                prev_sz, ids = groups[key]
+                if esz > prev_sz:
+                    groups[key] = (esz, ids)
+                ids.append(id(addr_e))
+
+        if not group_order:
+            return {}
+
+        self.uses_mmu_arena = True
+        mcnt_tmp = self._fresh_tmp("mcnt")
+        if is_unsigned_int_type(eff_idx_ty):
+            self._emit_line(f"uint64_t {mcnt_tmp} = (uint64_t)({end_tmp});")
+        else:
+            self._emit_line(f"uint64_t {mcnt_tmp} = ({end_tmp} > 0) ? (uint64_t)({end_tmp}) : 0ULL;")
+
+        result: Dict[int, Tuple[str, str, int]] = {}
+        for base_c, off_c, stride in group_order:
+            max_esz, addr_ids = groups[(base_c, off_c, stride)]
+            mb_tmp = self._fresh_tmp("mb")
+            mp_tmp = self._fresh_tmp("mp")
+            if off_c is None:
+                self._emit_line(f"uint32_t {mb_tmp} = (uint32_t)({base_c});")
+            else:
+                self._emit_line(f"uint32_t {mb_tmp} = (uint32_t)((uint32_t)({base_c}) + (uint32_t)({off_c}));")
+            self._emit_line(
+                f"if (ZC_RT_UNLIKELY({mcnt_tmp} > 0ULL && ({mcnt_tmp} > (UINT64_C(0xFFFFFFFF) / {stride}ULL) || "
+                f"(uint64_t){mb_tmp} + ({mcnt_tmp} - 1ULL) * {stride}ULL + {max_esz}ULL > UINT64_C(0x100000000)))) {{"
+            )
+            self._indent += 1
+            self._emit_line("zc_mmu_trap();")
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"uint8_t *{mp_tmp} = zc_mmu_b + (uint64_t){mb_tmp};")
+            for aid in addr_ids:
+                result[aid] = (mp_tmp, iv, stride)
+        return result
+
     def _emit_for_stmt(self, stmt: ForStmt) -> None:
         idx_ty = self.tc.type_of(stmt.start)
         eff_idx_ty = idx_ty if is_int_type(idx_ty) else I64_TY
@@ -12009,8 +12289,15 @@ class _C11Codegen:
                     }
                 )
 
+        mmu_hoist = self._prepare_mmu_for_hoist(stmt, eff_idx_ty, end_tmp, const_lo, mutated_vars)
+        saved_mmu_hoist = self._mmu_hoisted_ptrs
+        if mmu_hoist:
+            self._mmu_hoisted_ptrs = dict(saved_mmu_hoist)
+            self._mmu_hoisted_ptrs.update(mmu_hoist)
+
         if not candidates and not soa_plans:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+            self._mmu_hoisted_ptrs = saved_mmu_hoist
             return
 
         # Compute bounds checks for each candidate
@@ -12319,6 +12606,7 @@ class _C11Codegen:
         # Avoid exponential code duplication only on deeply nested dynamic if/else splits (#16: lifted from >= 1 to >= 2, and never blocks trap-elided or static hoists!)
         if needs_runtime_guard and not can_trap_elide_else and self._dynamic_hoist_depth >= 2:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+            self._mmu_hoisted_ptrs = saved_mmu_hoist
             return
 
         def _emit_hoist_soa_ptrs() -> None:
@@ -12409,6 +12697,7 @@ class _C11Codegen:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
             self._hoisted_arrays = saved_hoisted
             self._hoisted_soa_fields = saved_soa_hoisted
+            self._mmu_hoisted_ptrs = saved_mmu_hoist
             self._indent -= 1
             self._emit_line("}")
             return
@@ -12514,6 +12803,7 @@ class _C11Codegen:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
             self._hoisted_arrays = saved_hoisted
             self._hoisted_soa_fields = saved_soa_hoisted
+            self._mmu_hoisted_ptrs = saved_mmu_hoist
             self._indent -= 1
             self._emit_line("}")
             return
@@ -12584,6 +12874,7 @@ class _C11Codegen:
         self._dynamic_hoist_depth -= 1
         self._hoisted_arrays = saved_hoisted
         self._hoisted_soa_fields = saved_soa_hoisted
+        self._mmu_hoisted_ptrs = saved_mmu_hoist
         self._indent -= 1
         self._emit_line("}")
         self._indent -= 1
@@ -17111,6 +17402,16 @@ class _C11Codegen:
 
         if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
             self.uses_mmu_arena = True
+            mh = self._mmu_hoisted_ptrs.get(id(expr.args[0]))
+            if mh is not None:
+                ptr_c, iv_name, stride = mh
+                iv_vb = self._lookup_var(iv_name)
+                if iv_vb is not None:
+                    iv_c = iv_vb.c_name
+                    off_c = f"(size_t)({iv_c})" if stride == 1 else f"((size_t)({iv_c}) * (size_t){stride}u)"
+                    if bname == "mmu_ld_u8":
+                        return f"({ptr_c}[{off_c}])"
+                    return f"zc_{bname}_ptr({ptr_c} + {off_c})"
             res = self._resolve_mmu_addr_disp(expr.args[0])
             if res is not None:
                 base_c, disp = res
@@ -17120,6 +17421,19 @@ class _C11Codegen:
 
         if bname in ("mmu_st_u8", "mmu_st_u16", "mmu_st_u32", "mmu_st_u64", "mmu_st_f32", "mmu_st_f64"):
             self.uses_mmu_arena = True
+            mh = self._mmu_hoisted_ptrs.get(id(expr.args[0]))
+            if mh is not None:
+                ptr_c, iv_name, stride = mh
+                iv_vb = self._lookup_var(iv_name)
+                if iv_vb is not None:
+                    iv_c = iv_vb.c_name
+                    off_c = f"(size_t)({iv_c})" if stride == 1 else f"((size_t)({iv_c}) * (size_t){stride}u)"
+                    val_c = self._emit_expr(expr.args[1])
+                    if bname == "mmu_st_u8":
+                        self._emit_line(f"{ptr_c}[{off_c}] = (uint8_t)({val_c});")
+                    else:
+                        self._emit_line(f"zc_{bname}_ptr({ptr_c} + {off_c}, ({val_c}));")
+                    return "0u"
             res = self._resolve_mmu_addr_disp(expr.args[0])
             if res is not None:
                 base_c, disp = res

@@ -1193,6 +1193,192 @@ int main(void) {
     _check_flat_parity("m5_bytecopy_zeroinit_bce", src)
 
 
+def test_flat_m7_mmu_hoist_wire_inline_and_if_cse() -> None:
+    src = """
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+static uint8_t g_in[64];
+static uint8_t g_out[64];
+
+struct Node {
+    int64_t val;
+    struct Node *next;
+};
+static struct Node g_nodes[3];
+
+static uint32_t ld32_le(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void st32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void copy_words(const uint8_t *in_p, uint8_t *out_p, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t w = ld32_le(in_p + i * 4u);
+        st32_le(out_p + i * 4u, w ^ 0xA5A5A5A5u);
+    }
+}
+
+static int64_t walk_sum(struct Node *head) {
+    struct Node *cur = head;
+    int64_t acc = 0;
+    for (int i = 0; i < 16; i++) {
+        acc += cur->val;
+        if (cur->next == NULL) {
+            return acc;
+        }
+        cur = cur->next;
+    }
+    return acc;
+}
+
+int main(void) {
+    for (size_t i = 0u; i < 64u; i++) {
+        g_in[i] = (uint8_t)(i + 3u);
+    }
+    copy_words(g_in, g_out, 16u);
+    g_nodes[0].val = 10; g_nodes[0].next = &g_nodes[1];
+    g_nodes[1].val = 20; g_nodes[1].next = &g_nodes[2];
+    g_nodes[2].val = 30; g_nodes[2].next = NULL;
+    printf("w=%u s=%lld\\n", ld32_le(g_out + 8u), (long long)walk_sum(&g_nodes[0]));
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m7_test.c")
+    assert "mmu_ld_u32(" in zc_txt and "mmu_st_u32(" in zc_txt, "expected 1-stmt wire u32 helpers inlined"
+    assert "fn copy_words(" in zc_txt
+    cw_block = zc_txt[zc_txt.index("fn copy_words("):zc_txt.index("fn walk_sum(")]
+    assert "ld32_le(" not in cw_block and "st32_le(" not in cw_block, "expected wire calls removed inside copy_words"
+    ws_block = zc_txt[zc_txt.index("fn walk_sum("):zc_txt.index("fn main(")]
+    assert "_ifc_" in ws_block, "expected exiting-if member load hoisted in walk_sum"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m7.zc"
+        cf = d / "m7.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        assert "zc_mp_" in emitted_c, "expected hoisted linear MMU pointer in counted for-loop"
+        assert "zc_mmu_ld_u32_ptr(" in emitted_c and "zc_mmu_st_u32_ptr(" in emitted_c, "expected _ptr helpers emitted"
+        assert "UINT64_C(0x100000000)" in emitted_c, "expected non-wrap MMU guard emitted"
+        # Verify hoisted MMU loop guard traps on 4 GiB wraparound
+        trap_zf = d / "m7_trap.zc"
+        trap_bin = d / "m7_trap"
+        trap_zf.write_text(
+            "fn f(base: u32, n: u64) -> u64 {\n"
+            "    s: u64 := 0u64\n"
+            "    for i in 0u64..n {\n"
+            "        s = s +% u64(mmu_ld_u8(base +% u32(i)))\n"
+            "    }\n"
+            "    return s\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "    mmu_arena_init_sized(65536u32, 0u32)\n"
+            "    r: u64 := f(0xFFFFFFF0u32, 64u64)\n"
+            "    mmu_arena_close()\n"
+            "    return i32(r)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), str(trap_zf), "-o", str(trap_bin)], check=True, cwd=str(ROOT))
+        tr = subprocess.run([str(trap_bin)], capture_output=True, text=True)
+        assert tr.returncode != 0, f"expected trap on 4 GiB wrap, got rc={tr.returncode}"
+    _check_flat_parity("m7_mmu_hoist_wire_inline_and_if_cse", src)
+
+
+def test_flat_m8_multipath_aara_while_and_rec_base_guard() -> None:
+    src = """
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+static uint8_t g_buf[32];
+
+struct TNode {
+    int64_t val;
+    struct TNode *left;
+    struct TNode *right;
+};
+static struct TNode g_t[3];
+
+static int64_t scan_mp(const uint8_t *p, size_t n) {
+    const uint8_t *end = p + n - 1u;
+    const uint8_t *matchlim = p + n;
+    int64_t acc = 0;
+    while (p <= end) {
+        if ((*p & 1u) == 0u) {
+            p++;
+            continue;
+        }
+        acc += (int64_t)(*p);
+        p += 2;
+        while (p < matchlim && *p == 0xAAu) {
+            p++;
+        }
+    }
+    return acc;
+}
+
+static int64_t tree_sum(const struct TNode *n) {
+    if (n == NULL) {
+        return 0;
+    }
+    return n->val + tree_sum(n->left) + tree_sum(n->right);
+}
+
+static uint64_t count_even(const uint8_t *p, size_t n) {
+    uint64_t c = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        if ((p[i] & 1u) == 0u) {
+            c++;
+        }
+    }
+    return c;
+}
+
+int main(void) {
+    for (size_t i = 0u; i < 32u; i++) {
+        g_buf[i] = (i % 5u == 0u) ? 0xAAu : (uint8_t)(i + 1u);
+    }
+    g_t[0].val = 5; g_t[0].left = &g_t[1]; g_t[0].right = &g_t[2];
+    g_t[1].val = 7; g_t[1].left = NULL; g_t[1].right = NULL;
+    g_t[2].val = 9; g_t[2].left = NULL; g_t[2].right = NULL;
+    printf("mp=%lld ts=%lld ce=%llu\\n",
+           (long long)scan_mp(g_buf, 32u),
+           (long long)tree_sum(&g_t[0]),
+           (unsigned long long)count_even(g_buf, 32u));
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m8_test.c")
+    mp_blk = zc_txt[zc_txt.index("fn scan_mp("):zc_txt.index("fn tree_sum(")]
+    assert "16777216u32" not in mp_blk, f"expected multipath AARA while (no 16M cap):\n{mp_blk}"
+    assert "while " in mp_blk
+    ts_blk = zc_txt[zc_txt.index("fn tree_sum("):zc_txt.index("fn count_even(")]
+    assert "_rc_" in ts_blk, f"expected recursive base-case guard in tree_sum:\n{ts_blk}"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m8.zc"
+        cf = d / "m8.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        ce_idx = next(i for i, ln in enumerate(emitted_c.splitlines()) if "zc_fn_count_even(" in ln and ln.endswith("{"))
+        ce_body = "\n".join(emitted_c.splitlines()[ce_idx:ce_idx + 30])
+        assert "zc_mp_" in ce_body, "expected IfExpr.cond MMU hoist in count_even"
+    _check_flat_parity("m8_multipath_aara_while_and_rec_base_guard", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1212,6 +1398,8 @@ def main() -> int:
         test_flat_rang4_ool_meta_canary_and_waf,
         test_flat_m4_wire_hoist_zero_heap_printf,
         test_flat_m5_bytecopy_zeroinit_bce,
+        test_flat_m7_mmu_hoist_wire_inline_and_if_cse,
+        test_flat_m8_multipath_aara_while_and_rec_base_guard,
     ]
     for fn in tests:
         fn()
