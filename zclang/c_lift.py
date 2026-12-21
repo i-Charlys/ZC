@@ -9334,7 +9334,19 @@ class _FnEmitter:
             callee = self.L.funcs_by_name.get(expr.callee.name)
             if callee is not None and callee.ret_type is not None:
                 return callee.ret_type
-            if expr.callee.name in ("isnan", "isinf", "isfinite", "signbit", "__isnan", "__isinf", "__isfinite", "__signbit", "__fpclassify"):
+            if expr.callee.name in (
+                "isnan", "isinf", "isfinite", "signbit", "fpclassify",
+                "__isnan", "__isnanf", "__isnand", "__isnanl",
+                "__inline_isnanf", "__inline_isnand", "__inline_isnanl",
+                "__isinf", "__isinff", "__isinfd", "__isinfl",
+                "__inline_isinff", "__inline_isinfd", "__inline_isinfl",
+                "__isfinite", "__isfinitef", "__isfinited", "__isfinitel",
+                "__inline_isfinitef", "__inline_isfinited", "__inline_isfinitel",
+                "__signbit", "__signbitf", "__signbitd", "__signbitl",
+                "__inline_signbitf", "__inline_signbitd", "__inline_signbitl",
+                "__fpclassify", "__fpclassifyf", "__fpclassifyd", "__fpclassifyl",
+                "__inline_fpclassifyf", "__inline_fpclassifyd", "__inline_fpclassifyl",
+            ):
                 return CType.prim("i32", c_name="int")
             return None
         if isinstance(expr, CIntLit) or isinstance(expr, CCharLit):
@@ -10827,16 +10839,40 @@ class _FnEmitter:
             return f"(({av}) != ({av}))", "bool"
         if cname == "__builtin_constant_p" and len(expr.args) == 1:
             return "false", "bool"
-        if cname in ("__isnan", "__isnanf", "__isnanl", "__builtin_isnan", "isnan") and len(expr.args) == 1:
+        if cname in (
+            "__isnan", "__isnanf", "__isnand", "__isnanl",
+            "__inline_isnanf", "__inline_isnand", "__inline_isnanl",
+            "__builtin_isnan", "isnan",
+        ) and len(expr.args) == 1:
             av, _ = self._emit_expr(expr.args[0])
             return f"(if ({av}) != ({av}) {{ 1i64 }} else {{ 0i64 }})", "i64"
-        if cname in ("__signbit", "__signbitf", "__signbitl", "signbit") and len(expr.args) == 1:
+        if cname in (
+            "__isinf", "__isinff", "__isinfd", "__isinfl",
+            "__inline_isinff", "__inline_isinfd", "__inline_isinfl",
+        ) and len(expr.args) == 1:
+            av, _ = self._emit_expr(expr.args[0])
+            return f"(if (({av}) != ({av})) || ((({av}) - ({av})) == 0.0) {{ 0i64 }} else {{ 1i64 }})", "i64"
+        if cname in (
+            "__isfinite", "__isfinitef", "__isfinited", "__isfinitel",
+            "__inline_isfinitef", "__inline_isfinited", "__inline_isfinitel",
+        ) and len(expr.args) == 1:
+            av, _ = self._emit_expr(expr.args[0])
+            return f"(if ((({av}) - ({av})) == 0.0) {{ 1i64 }} else {{ 0i64 }})", "i64"
+        if cname in (
+            "__signbit", "__signbitf", "__signbitd", "__signbitl",
+            "__inline_signbitf", "__inline_signbitd", "__inline_signbitl",
+            "signbit",
+        ) and len(expr.args) == 1:
             av, _ = self._emit_expr(expr.args[0])
             return (
                 f"(if ({av}) < 0.0 {{ 1i64 }} else {{ if ({av}) == 0.0 && (1.0 / ({av})) < 0.0 {{ 1i64 }} else {{ 0i64 }} }})",
                 "i64",
             )
-        if cname in ("__fpclassify", "__fpclassifyf", "__fpclassifyl", "fpclassify") and len(expr.args) == 1:
+        if cname in (
+            "__fpclassify", "__fpclassifyf", "__fpclassifyd", "__fpclassifyl",
+            "__inline_fpclassifyf", "__inline_fpclassifyd", "__inline_fpclassifyl",
+            "fpclassify",
+        ) and len(expr.args) == 1:
             av, _ = self._emit_expr(expr.args[0])
             c = _FP_CLASS_CODES
             return (

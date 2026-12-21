@@ -10056,20 +10056,36 @@ class _FlatFnEmitter:
             }
             if cname in _MATH_LITS:
                 return _MATH_LITS[cname]
-            if cname in ("__builtin_isnan", "isnan") and len(expr.args) == 1:
+            if cname in (
+                "__builtin_isnan", "isnan",
+                "__isnan", "__isnanf", "__isnand", "__isnanl",
+                "__inline_isnanf", "__inline_isnand", "__inline_isnanl",
+            ) and len(expr.args) == 1:
                 av, _ = self._emit_expr(expr.args[0])
                 return f"(if ({av}) != ({av}) {{ 1i32 }} else {{ 0i32 }})", "i32"
-            if cname in ("__builtin_isinf", "__builtin_isinf_sign", "isinf") and len(expr.args) == 1:
+            if cname in (
+                "__builtin_isinf", "__builtin_isinf_sign", "isinf",
+                "__isinf", "__isinff", "__isinfd", "__isinfl",
+                "__inline_isinff", "__inline_isinfd", "__inline_isinfl",
+            ) and len(expr.args) == 1:
                 av, _ = self._emit_expr(expr.args[0])
                 t = self.L.fresh("_inf")
                 self.pre.append(f"{t}: f64 := f64({av})")
                 return f"(if ({t} != {t}) || (({t} - {t}) == 0.0) {{ 0i32 }} else {{ if {t} < 0.0 {{ -1i32 }} else {{ 1i32 }} }})", "i32"
-            if cname in ("__builtin_isfinite", "isfinite") and len(expr.args) == 1:
+            if cname in (
+                "__builtin_isfinite", "isfinite",
+                "__isfinite", "__isfinitef", "__isfinited", "__isfinitel",
+                "__inline_isfinitef", "__inline_isfinited", "__inline_isfinitel",
+            ) and len(expr.args) == 1:
                 av, _ = self._emit_expr(expr.args[0])
                 t = self.L.fresh("_fin")
                 self.pre.append(f"{t}: f64 := f64({av})")
                 return f"(if (({t} - {t}) == 0.0) {{ 1i32 }} else {{ 0i32 }})", "i32"
-            if cname in ("__builtin_signbit", "signbit") and len(expr.args) == 1:
+            if cname in (
+                "__builtin_signbit", "signbit",
+                "__signbit", "__signbitf", "__signbitd", "__signbitl",
+                "__inline_signbitf", "__inline_signbitd", "__inline_signbitl",
+            ) and len(expr.args) == 1:
                 av, _ = self._emit_expr(expr.args[0])
                 return f"(if f64({av}) < 0.0 {{ 1i32 }} else {{ 0i32 }})", "i32"
             if cname in ("floor", "floorf") and len(expr.args) == 1:
