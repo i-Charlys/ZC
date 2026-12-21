@@ -613,9 +613,23 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
             memcpy(d + n - 16u, s + n - 16u, 16u);
             return;
         }
-        memcpy(d, s, (size_t)n);
+        size_t i = 0u;
+        for (; i + 32u < (size_t)n; i += 32u) {
+            memcpy(d + i, s + i, 32u);
+        }
+        memcpy(d + (size_t)n - 32u, s + (size_t)n - 32u, 32u);
     } else {
-        memmove(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
+        uint8_t *d = b + (uint64_t)dst;
+        const uint8_t *s = b + (uint64_t)src;
+        if (dst < src) {
+            for (size_t i = 0u; i < (size_t)n; i++) {
+                d[i] = s[i];
+            }
+        } else {
+            for (size_t i = (size_t)n; i > 0u; i--) {
+                d[i - 1u] = s[i - 1u];
+            }
+        }
     }
 }
 

@@ -580,6 +580,7 @@ fn _zc_flat_push_free(m: &_ZcFlatMem, paddr: u32, bsz: u32) {
     mmu_meta_st_u32(hoff, paddr)
 }
 
+#[noinline]
 fn _zc_flat_q_evict(m: &_ZcFlatMem) {
     q_head: u32 := mmu_meta_ld_u32(320u32)
     q_cnt: u32 := mmu_meta_ld_u32(324u32)
@@ -660,7 +661,6 @@ fn _zc_flat_malloc_slow(m: &_ZcFlatMem, size: u64, asz: u64, bin: u32) -> u32 {
     return paddr
 }
 
-#[always_inline]
 fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
     max_span: u64 := u64(m.heap_max -% m.heap_base)
     if size > max_span {
@@ -2429,6 +2429,8 @@ class FlatLifter:
         # Step 4B: Non-escaped immutable 1D global scalar arrays -> native ZC `.rodata` const arrays
         self.ro_const_arrays: Dict[str, Tuple[str, int, str, CType]] = {}
         self.ro_const_decls: List[str] = []
+        self.ro_const_u32_256: Dict[str, Tuple[int, ...]] = {}
+        self._gf2_slice4_cache: Dict[str, Optional[Tuple[str, str, str, str]]] = {}
         _ro_scalar_bits = {
             "u8": (8, False),
             "i8": (8, True),
@@ -2537,6 +2539,8 @@ class FlatLifter:
             ro_name = f"_ro_{_safe_id(gv.name)}"
             self.ro_const_arrays[gv.name] = (ro_name, arr_len, elem_zc, replace(gv.type, array_dims=(arr_len,)))
             self.ro_const_decls.append(f"const {ro_name}: {elem_zc}[{arr_len}] := [{', '.join(lits)}]")
+            if elem_zc == "u32" and arr_len == 256:
+                self.ro_const_u32_256[gv.name] = tuple((rv & 0xFFFFFFFF) for rv in raw_vals) + (0,) * (256 - len(raw_vals))
 
         # Step 4G: Non-escaping scalar by-ref `&T` promotion
         self.ref_scalar_params: Set[Tuple[str, int]] = set()
@@ -3225,6 +3229,24 @@ class FlatLifter:
         self.str_pool[s] = addr
         self.layout.pack_bytes_init(addr, raw, self.global_inits, "")
         return addr
+
+    def _get_gf2_slice4_tables(self, gv_name: str) -> Optional[Tuple[str, str, str, str]]:
+        if gv_name in self._gf2_slice4_cache:
+            return self._gf2_slice4_cache[gv_name]
+        t0 = self.ro_const_u32_256.get(gv_name)
+        if t0 is None or t0[0] != 0 or not all(t0[x] == (t0[x & (x - 1)] ^ t0[x & -x]) for x in range(1, 256)):
+            self._gf2_slice4_cache[gv_name] = None
+            return None
+        t1 = tuple(((v >> 8) ^ t0[v & 0xFF]) & 0xFFFFFFFF for v in t0)
+        t2 = tuple(((v >> 8) ^ t0[v & 0xFF]) & 0xFFFFFFFF for v in t1)
+        t3 = tuple(((v >> 8) ^ t0[v & 0xFF]) & 0xFFFFFFFF for v in t2)
+        ro0 = self.ro_const_arrays[gv_name][0]
+        ro1, ro2, ro3 = f"{ro0}_s1", f"{ro0}_s2", f"{ro0}_s3"
+        for rok, tk in ((ro1, t1), (ro2, t2), (ro3, t3)):
+            self.ro_const_decls.append(f"const {rok}: u32[256] := [{', '.join(f'{v}u32' for v in tk)}]")
+        res = (ro0, ro1, ro2, ro3)
+        self._gf2_slice4_cache[gv_name] = res
+        return res
 
     def lift(self) -> str:
         for gv in self.unit.globals:
@@ -5945,6 +5967,104 @@ class _FlatFnEmitter:
                             ev_nm = stmt.cond.right.name
                             ev_zc = self.vars[ev_nm].zc_name
                             pv_zc = w_var.zc_name
+                            # Algebraic F2-linear Slicing-by-4 promotion for `c = (c >> 8) ^ T[(c ^ *p) & 0xFF]`
+                            def _unwrap_cast(e: CExpr) -> CExpr:
+                                while isinstance(e, CCast):
+                                    e = e.expr
+                                return e
+
+                            def _is_deref_ident(e: CExpr, nm: str) -> bool:
+                                e = _unwrap_cast(e)
+                                return isinstance(e, CUnaryOp) and e.op == "*" and isinstance(_unwrap_cast(e.operand), CIdent) and _unwrap_cast(e.operand).name == nm  # type: ignore[union-attr]
+
+                            def _match_gf2_idx(e: CExpr, c_name: str, p_name: str) -> bool:
+                                e = _unwrap_cast(e)
+                                if not isinstance(e, CBinOp) or e.op != "&":
+                                    return False
+                                for lhs, rhs in ((e.left, e.right), (e.right, e.left)):
+                                    if self.L.layout.eval_const(rhs) == 0xFF:
+                                        x = _unwrap_cast(lhs)
+                                        if isinstance(x, CBinOp) and x.op == "^":
+                                            xl, xr = _unwrap_cast(x.left), _unwrap_cast(x.right)
+                                            if (isinstance(xl, CIdent) and xl.name == c_name and _is_deref_ident(xr, p_name)) or (
+                                                isinstance(xr, CIdent) and xr.name == c_name and _is_deref_ident(xl, p_name)
+                                            ):
+                                                return True
+                                return False
+
+                            def _match_gf2_byte_step(stmts_p: List[CStmt], p_name: str) -> Optional[Tuple[str, str]]:
+                                idx_var: Optional[str] = None
+                                idx_expr: Optional[CExpr] = None
+                                assign_stmt: Optional[CStmt] = None
+                                if len(stmts_p) == 2 and isinstance(stmts_p[0], CVarDecl) and stmts_p[0].init is not None:
+                                    idx_var = stmts_p[0].name
+                                    idx_expr = stmts_p[0].init
+                                    assign_stmt = stmts_p[1]
+                                elif len(stmts_p) == 1:
+                                    assign_stmt = stmts_p[0]
+                                else:
+                                    return None
+                                if not (isinstance(assign_stmt, CExprStmt) and isinstance(assign_stmt.expr, CAssign) and assign_stmt.expr.op == "=" and isinstance(assign_stmt.expr.target, CIdent)):
+                                    return None
+                                c_name = assign_stmt.expr.target.name
+                                if c_name not in self.vars or c_name in (p_name, ev_nm) or self.vars[c_name].zc_type != "u32" or self.vars[c_name].in_mem:
+                                    return None
+                                rhs_e = _unwrap_cast(assign_stmt.expr.value)
+                                if not isinstance(rhs_e, CBinOp) or rhs_e.op != "^":
+                                    return None
+                                for sh_cand, tb_cand in ((rhs_e.left, rhs_e.right), (rhs_e.right, rhs_e.left)):
+                                    sh_u = _unwrap_cast(sh_cand)
+                                    tb_u = _unwrap_cast(tb_cand)
+                                    if (
+                                        isinstance(sh_u, CBinOp) and sh_u.op == ">>"
+                                        and isinstance(_unwrap_cast(sh_u.left), CIdent) and _unwrap_cast(sh_u.left).name == c_name  # type: ignore[union-attr]
+                                        and self.L.layout.eval_const(sh_u.right) == 8
+                                        and isinstance(tb_u, CIndex) and isinstance(tb_u.base, CIdent)
+                                    ):
+                                        t_name = tb_u.base.name
+                                        if t_name in self.vars or t_name not in self.L.ro_const_u32_256:
+                                            continue
+                                        if idx_var is not None and idx_expr is not None:
+                                            t_iu = _unwrap_cast(tb_u.index)
+                                            if isinstance(t_iu, CIdent) and t_iu.name == idx_var and _match_gf2_idx(idx_expr, c_name, p_name):
+                                                return (c_name, t_name)
+                                        elif _match_gf2_idx(tb_u.index, c_name, p_name):
+                                            return (c_name, t_name)
+                                return None
+
+                            gf2_m = _match_gf2_byte_step(w_stmts[:-1], w_vname)
+                            if gf2_m is not None:
+                                c_nm, t_gv = gf2_m
+                                tabs = self.L._get_gf2_slice4_tables(t_gv)
+                                if tabs is not None:
+                                    ro0, ro1, ro2, ro3 = tabs
+                                    c_zc = self.vars[c_nm].zc_name
+                                    wb_v = self.L.fresh("_wb")
+                                    wn_v = self.L.fresh("_wn")
+                                    wn4_v = self.L.fresh("_wn4")
+                                    wi4_v = self.L.fresh("_wi4")
+                                    fl4_lbl = self.L.fresh("_gf4")
+                                    wtb_v = self.L.fresh("_wtb")
+                                    wtn_v = self.L.fresh("_wtn")
+                                    wit_v = self.L.fresh("_wit")
+                                    flt_lbl = self.L.fresh("_gft")
+                                    return [
+                                        f"if {pv_zc} < {ev_zc} {{",
+                                        f"    {wb_v}: u32 := {pv_zc}",
+                                        f"    {wn_v}: u32 := {ev_zc} -% {pv_zc}",
+                                        f"    {wn4_v}: u32 := {wn_v} >> 2u32",
+                                        f"    {fl4_lbl}: for {wi4_v} in 0u32..{wn4_v} {{",
+                                        f"        {c_zc} = {c_zc} ^ mmu_ld_u32(({wb_v} +% ({wi4_v} *% 4u32)))",
+                                        f"        {c_zc} = {ro3}[{c_zc} & 255u32] ^ {ro2}[({c_zc} >> 8u32) & 255u32] ^ {ro1}[({c_zc} >> 16u32) & 255u32] ^ {ro0}[({c_zc} >> 24u32) & 255u32]",
+                                        "    }",
+                                        f"    {wtb_v}: u32 := {wb_v} +% ({wn4_v} *% 4u32)",
+                                        f"    {wtn_v}: u32 := {wn_v} & 3u32",
+                                        f"    {flt_lbl}: for {wit_v} in 0u32..{wtn_v} {{",
+                                        f"        {c_zc} = ({c_zc} >> 8u32) ^ {ro0}[({c_zc} ^ u32(mmu_ld_u8(({wtb_v} +% {wit_v})))) & 255u32]",
+                                        "    }",
+                                        f"    {pv_zc} = {ev_zc}",
+                                        "}",
+                                    ]
                             wb_v = self.L.fresh("_wb")
                             wi_v = self.L.fresh("_wi")
                             wn_v = self.L.fresh("_wn")

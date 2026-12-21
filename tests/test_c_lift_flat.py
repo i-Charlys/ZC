@@ -1669,7 +1669,8 @@ int main(void) {
 }
 """
     zc_txt = lift_c_flat_source(src, filename="m11_test.c")
-    assert "#[always_inline]\nfn _zc_flat_malloc(" in zc_txt
+    assert "#[noinline]\nfn _zc_flat_q_evict(" in zc_txt
+    assert "bsz != u32(asz)" in zc_txt
     s_blk = zc_txt[zc_txt.index("fn sum8_roll("):zc_txt.index("fn pure_rec6(")]
     assert "_swf_" in s_blk or ": for " in s_blk, f"expected strided countdown for-loop:\n{s_blk}"
     assert "fn pure_rec6(_zc_fuel: u64," in zc_txt or "fn pure_rec6(_aara_" in zc_txt, f"expected _m dropped from pure_rec6:\n{zc_txt[:3500]}"
@@ -1687,7 +1688,7 @@ int main(void) {
         assert "zc_mp_" in w_body and "7u" in w_body, f"expected hoisted zc_mp_ with +7u disp:\n{w_body}"
     _check_flat_parity("m11_strided_hoist_dead_m_and_malloc_inline", src)
 
-    # 32-byte (asz=48) WAF trap must still fire when _zc_flat_malloc is #[always_inline]
+    # 32-byte (asz=48) WAF trap must still fire when _zc_flat_q_evict is #[noinline]
     waf_src = """
 #include <stdint.h>
 #include <stdlib.h>
@@ -1703,6 +1704,89 @@ int main(void) {
 }
 """
     _check_flat_trap("m11_malloc_inline_48b_waf_trap", waf_src)
+
+
+def test_flat_m12_gf2_slice4_rec_peel_and_callfree_memcpy() -> None:
+    # Build Castagnoli (CRC32C, poly 0x82F63B78) GF(2)-linear table + a non-linear table
+    def _crc32c_tab():
+        out = []
+        for i in range(256):
+            c = i
+            for _ in range(8):
+                c = (c >> 1) ^ 0x82F63B78 if (c & 1) else (c >> 1)
+            out.append(c & 0xFFFFFFFF)
+        return out
+
+    lin_vals = ", ".join(f"0x{v:08X}u" for v in _crc32c_tab())
+    nonlin_vals = ", ".join(f"{(i * i + 1) & 0xFFFFFFFF}u" for i in range(256))
+    src = f"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+static const uint32_t CRC32C_TAB[256] = {{ {lin_vals} }};
+static const uint32_t NONLIN_TAB[256] = {{ {nonlin_vals} }};
+static uint8_t g_data[256];
+
+static uint32_t crc32c_run(const uint8_t *buf, size_t len) {{
+    uint32_t c = 0xFFFFFFFFu;
+    const uint8_t *p = buf;
+    const uint8_t *end = buf + len;
+    while (p < end) {{
+        uint32_t idx = (c ^ (uint32_t)(*p)) & 0xFFu;
+        c = (c >> 8) ^ CRC32C_TAB[idx];
+        p++;
+    }}
+    return c ^ 0xFFFFFFFFu;
+}}
+
+static uint32_t nonlin_run(const uint8_t *buf, size_t len) {{
+    uint32_t c = 0x12345678u;
+    const uint8_t *p = buf;
+    const uint8_t *end = buf + len;
+    while (p < end) {{
+        c = (c >> 8) ^ NONLIN_TAB[(c ^ (uint32_t)(*p)) & 0xFFu];
+        p++;
+    }}
+    return c;
+}}
+
+static int64_t tree_eval(int64_t n) {{
+    if (n <= 1) return n;
+    int64_t a = tree_eval(n - 1);
+    int64_t b = tree_eval(n - 2);
+    return a + b + 1;
+}}
+
+int main(void) {{
+    for (size_t i = 0u; i < 256u; i++) g_data[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    uint32_t acc = 0u;
+    for (size_t n = 0u; n <= 128u; n += 13u) {{
+        acc ^= crc32c_run(g_data, n);
+        acc ^= nonlin_run(g_data, n);
+    }}
+    uint8_t buf[256];
+    memcpy(buf, g_data, 128u);
+    memcpy(buf + 128u, g_data, 127u);
+    memmove(buf + 7u, buf + 3u, 65u);
+    memmove(buf + 11u, buf + 19u, 65u);
+    printf("acc=%u tr=%lld c=%u\\n", acc, (long long)tree_eval(10), crc32c_run(buf, 255u));
+    return 0;
+}}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m12_test.c")
+    assert "_ro_CRC32C_TAB_s1" in zc_txt and "_ro_CRC32C_TAB_s3" in zc_txt, "expected Castagnoli GF(2) slice4 tables"
+    assert "_ro_NONLIN_TAB_s1" not in zc_txt, "non-linear table must NOT be sliced"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m12.zc"
+        cf = d / "m12.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        assert "zc_fn_tree_eval__step(" in emitted_c, "expected 1-level recursion peel __step"
+    _check_flat_parity("m12_gf2_slice4_rec_peel_and_callfree_memcpy", src)
 
 
 def main() -> int:
@@ -1729,6 +1813,7 @@ def main() -> int:
         test_flat_m9_match_u8_tail_rec_and_hoisted_memset,
         test_flat_m10_signed_accum_ptr_for_and_as_needed,
         test_flat_m11_strided_hoist_dead_m_and_malloc_inline,
+        test_flat_m12_gf2_slice4_rec_peel_and_callfree_memcpy,
     ]
     for fn in tests:
         fn()

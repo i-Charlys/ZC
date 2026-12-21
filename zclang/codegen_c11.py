@@ -4740,6 +4740,7 @@ class _C11Codegen:
             for a in f_attrs
         )
         rec_stmts_25 = self._count_ast_stmts(fdef.body, 40)
+        rec_peel_stmts = self._count_ast_stmts(fdef.body, 56) if self._cur_is_recursive else 999
         use_inline = memo_split or (
             not self._cur_is_recursive
             and fdef.name != "main"
@@ -5023,8 +5024,29 @@ class _C11Codegen:
             combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
-            fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
-            self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+            body_c = "\n".join(self._stmts)
+            fn_c_name = f"zc_fn_{_mangle_ident(fdef.name)}"
+            if (
+                self._cur_is_recursive
+                and not has_noinline
+                and not fn_needs_env
+                and fdef.name != "main"
+                and fdef.extern_abi is None
+                and fdef.name not in self._first_class_fns
+                and self.backend != "compcert"
+                and rec_peel_stmts <= 52
+                and "static " not in body_c
+                and "goto " not in body_c
+                and len(re.findall(rf"\b{re.escape(fn_c_name)}\(", body_c)) >= 2
+            ):
+                step_name = f"{fn_c_name}__step"
+                step_sig = f"ZC_MAYBE_UNUSED static ZC_ALWAYS_INLINE {ret_c} {step_name}({param_list_str})"
+                peeled_body = re.sub(rf"\b{re.escape(fn_c_name)}\(", f"{step_name}(", body_c)
+                combined_c = step_sig + " {\n" + body_c + "\n}\n" + sig + " {\n" + peeled_body + "\n}"
+                self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
+            else:
+                fn_def_c = sig + " {\n" + body_c + "\n}"
+                self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:
