@@ -524,6 +524,7 @@ fn _zc_flat_alloca(m: &_ZcFlatMem, size: u32, align: u32) -> u32 {
     return aligned
 }
 
+#[always_inline]
 fn _zc_flat_bin_for(asz: u64) -> u32 {
     if asz <= 16u64 { return 0u32 }
     if asz <= 32u64 { return 1u32 }
@@ -543,6 +544,7 @@ fn _zc_flat_bin_for(asz: u64) -> u32 {
     return 15u32
 }
 
+#[always_inline]
 fn _zc_flat_class_size(asz: u64) -> u64 {
     if asz <= 16u64 { return 16u64 }
     if asz <= 32u64 { return 32u64 }
@@ -562,10 +564,12 @@ fn _zc_flat_class_size(asz: u64) -> u64 {
     return asz
 }
 
+#[always_inline]
 fn _zc_flat_canary(paddr: u32) -> u64 {
     return ((u64(paddr) *% 0x9E3779B97F4A7C15u64) ^ 0x5A4343414E415259u64) & 0xFFFFFFFFFFFFFF00u64
 }
 
+#[always_inline]
 fn _zc_flat_push_free(m: &_ZcFlatMem, paddr: u32, bsz: u32) {
     moff: u32 := paddr -% m.heap_base
     bin: u32 := _zc_flat_bin_for(u64(bsz))
@@ -3215,6 +3219,7 @@ class _FlatFnEmitter:
         self._ld_cache_on: bool = False
         self._hoisted_member_vals: Dict[int, Tuple[str, str]] = {}
         self._hoisted_alloc_names: Set[str] = set()
+        self.loop_done_var: Dict[str, str] = {}
         self.ret_zc = scc_arm[3] if scc_arm is not None else L.layout.scalar_zc_type(fn.ret_type)
         self.addr_taken: Set[str] = set()
         self.sp_saved: Optional[str] = None
@@ -3389,6 +3394,7 @@ class _FlatFnEmitter:
                 params_out.append(f"{pz}: {pt}")
             self.vars[p.name] = _VarSlot(zc_name=pz, zc_type=pt, c_type=p.type, in_mem=False)
 
+        _skip_first_stmt = False
         if self.scc_arm is not None:
             scc_fn, tag_id, slot_types, scc_ret = self.scc_arm
             indent = "            "
@@ -3452,6 +3458,7 @@ class _FlatFnEmitter:
             lines = attr_prefix + [f"fn {fn_name}({', '.join(params_out)}){ret_sig}{req_clause} {{"]
 
             self.m_arg = "&_m" if is_main else "_m"
+            _skip_first_stmt = False
             if is_main:
                 lines.append("    __ZC_FLAT_MMU_INIT__")
                 lines.append("    __ZC_FLAT_MEM_INIT__")
@@ -3462,6 +3469,38 @@ class _FlatFnEmitter:
                         self.pre = []
                         self._emit_init_into_mem(gaddr, gty, gv.init, lines, "    ")
             else:
+                if (
+                    use_fuel
+                    and self.scc_arm is None
+                    and self.fn.body is not None
+                    and len(self.fn.body.stmts) >= 2
+                    and _find_tail_cleanup_goto(self.fn.body) is None
+                    and not any(isinstance(s, (CGoto, CGotoExpr)) for s in _walk_stmts(self.fn.body))
+                    and isinstance(self.fn.body.stmts[0], CIf)
+                    and self.fn.body.stmts[0].else_branch is None
+                ):
+                    _s0 = self.fn.body.stmts[0]
+                    _s0_body = _s0.then_branch.stmts if isinstance(_s0.then_branch, CBlock) else [_s0.then_branch]
+                    _s0_ids = {e.name for e in _walk_exprs(_s0) if isinstance(e, CIdent)}
+                    _s0_unsafe_p = self.addr_taken | mutated_params
+                    if (
+                        self._expr_is_load_cse_safe(_s0.cond)
+                        and bool(_s0_body)
+                        and isinstance(_s0_body[-1], CReturn)
+                        and not any(isinstance(ss, (CVarDecl, CWhile, CDoWhile, CFor, CGoto, CGotoExpr)) for ss in _walk_stmts(_s0.then_branch))
+                        and not any(isinstance(ee, (CCall, CAssign)) for ee in _walk_exprs(_s0.then_branch))
+                        and not (_s0_ids & _s0_unsafe_p)
+                        and all(
+                            not (p.type.kind in ("struct", "union") and p.type.ptr_depth == 0 and not p.type.array_dims and p.name in _s0_ids)
+                            for p in self.fn.params
+                        )
+                    ):
+                        saved_sp_early = self.sp_saved
+                        self.sp_saved = None
+                        for _sl in self._emit_stmt(_s0):
+                            lines.append(f"    {_sl}")
+                        self.sp_saved = saved_sp_early
+                        _skip_first_stmt = True
                 if use_fuel:
                     if self.ret_zc == "void":
                         lines.append("    if _zc_fuel == 0u64 { mmu_trap(); return }")
@@ -3541,7 +3580,7 @@ class _FlatFnEmitter:
                         lines.extend(body_tmp)
             else:
                 stmts_top = self.fn.body.stmts
-                idx_top = 0
+                idx_top = 1 if _skip_first_stmt else 0
                 while idx_top < len(stmts_top):
                     if idx_top + 1 < len(stmts_top) and self._is_redundant_zero_init_for(stmts_top[idx_top], stmts_top[idx_top + 1]):
                         for sl in self._emit_stmt(stmts_top[idx_top]):
@@ -4779,16 +4818,94 @@ class _FlatFnEmitter:
                     out.append(f"    {sl}")
                 out.append("}")
                 return out
-            cv, ct = self._emit_expr(stmt.cond)
-            out = list(self.pre)
-            self.pre = []
+            elif_stmt: Optional[CIf] = None
+            if isinstance(stmt.else_branch, CIf):
+                elif_stmt = stmt.else_branch
+            elif isinstance(stmt.else_branch, CBlock) and len(stmt.else_branch.stmts) == 1 and isinstance(stmt.else_branch.stmts[0], CIf):
+                elif_stmt = stmt.else_branch.stmts[0]
+            out = []
+            shared_hm: Dict[int, Tuple[str, str]] = {}
+            elif_hm: Dict[int, Tuple[str, str]] = {}
+            if (
+                elif_stmt is not None
+                and self._expr_is_load_cse_safe(stmt.cond)
+                and self._expr_is_load_cse_safe(elif_stmt.cond)
+            ):
+                c_mut = _collect_local_mutated_vars(CExprStmt(stmt.cond))
+                m1 = [
+                    e for e in _walk_exprs(CExprStmt(stmt.cond))
+                    if isinstance(e, CMember) and e.is_arrow and isinstance(e.base, CIdent)
+                    and e.base.name not in c_mut and e.base.name not in self.addr_taken
+                ]
+                m2 = [
+                    e for e in _walk_exprs(CExprStmt(elif_stmt.cond))
+                    if isinstance(e, CMember) and e.is_arrow and isinstance(e.base, CIdent)
+                    and e.base.name not in c_mut and e.base.name not in self.addr_taken
+                ]
+                k1 = {(m.base.name, m.field) for m in m1}  # type: ignore[union-attr]
+                k2 = {(m.base.name, m.field) for m in m2}  # type: ignore[union-attr]
+                common_k = k1 & k2
+                if common_k:
+                    cached_k: Dict[Tuple[str, str], Tuple[str, str]] = {}
+                    for m in m1:
+                        assert isinstance(m.base, CIdent)
+                        kk = (m.base.name, m.field)
+                        if kk not in common_k:
+                            continue
+                        if kk not in cached_k:
+                            self.pre = []
+                            addr, fty = self._emit_addr(m)
+                            lv, lt = self._emit_load_scalar(addr, fty)
+                            out.extend(self.pre)
+                            self.pre = []
+                            tmp = self.L.fresh("_ifc")
+                            out.append(f"{tmp}: {lt} := {lv}")
+                            cached_k[kk] = (tmp, lt)
+                        shared_hm[id(m)] = cached_k[kk]
+                    for m in m2:
+                        assert isinstance(m.base, CIdent)
+                        kk = (m.base.name, m.field)
+                        if kk in cached_k:
+                            elif_hm[id(m)] = cached_k[kk]
+            saved_hm = self._hoisted_member_vals
+            if shared_hm:
+                self._hoisted_member_vals = dict(saved_hm)
+                self._hoisted_member_vals.update(shared_hm)
+            try:
+                cv, ct = self._emit_expr(stmt.cond)
+                out.extend(self.pre)
+                self.pre = []
+            finally:
+                self._hoisted_member_vals = saved_hm
             out.append(f"if {self._coerce(cv, ct, 'bool')} {{")
             for sl in self._emit_stmt(stmt.then_branch):
                 out.append(f"    {sl}")
             if stmt.else_branch is not None:
                 out.append("} else {")
-                for sl in self._emit_stmt(stmt.else_branch):
-                    out.append(f"    {sl}")
+                if elif_hm and elif_stmt is not None:
+                    # Emit elif_stmt directly with hoisted condition loads (NOT kept inside branches)
+                    saved_hm2 = self._hoisted_member_vals
+                    self._hoisted_member_vals = dict(saved_hm2)
+                    self._hoisted_member_vals.update(elif_hm)
+                    try:
+                        ecv, ect = self._emit_expr(elif_stmt.cond)
+                        e_pre = list(self.pre)
+                        self.pre = []
+                    finally:
+                        self._hoisted_member_vals = saved_hm2
+                    for pl in e_pre:
+                        out.append(f"    {pl}")
+                    out.append(f"    if {self._coerce(ecv, ect, 'bool')} {{")
+                    for sl in self._emit_stmt(elif_stmt.then_branch):
+                        out.append(f"        {sl}")
+                    if elif_stmt.else_branch is not None:
+                        out.append("    } else {")
+                        for sl in self._emit_stmt(elif_stmt.else_branch):
+                            out.append(f"        {sl}")
+                    out.append("    }")
+                else:
+                    for sl in self._emit_stmt(stmt.else_branch):
+                        out.append(f"    {sl}")
             out.append("}")
             return out
         if isinstance(stmt, (CWhile, CDoWhile)):
@@ -4836,11 +4953,10 @@ class _FlatFnEmitter:
                         if needs_sp:
                             out.append(f"_m.sp = {lpsp}")
                         return out
-            # 2-level HotSpot-C2 Loop Strip Mining (4096 * 4096 = 16.7M cap, 0 fuel branch in inner loop)
-            lpe = self.L.fresh("_lpe")
-            lpi = self.L.fresh("_lpi")
-            ext_lbl = self.L.fresh("_lpel")
-            inn_lbl = self.L.fresh("_lpil")
+            # Single-level AARA-bounded loop (16.7M cap, 0 outer counter, 0 inner fuel branch)
+            lp_v = self.L.fresh("_lp")
+            lp_lbl = self.L.fresh("_lpl")
+            done_v = self.L.fresh("_lpd")
             lpsp = self.L.fresh("_lpsp")
             dw_has_cont = isinstance(stmt, CDoWhile) and self._has_direct_continue(stmt.body)
             dw_ff = self.L.fresh("_dwf") if dw_has_cont else ""
@@ -4849,47 +4965,47 @@ class _FlatFnEmitter:
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
                 for p in self.pre:
-                    loop_inner.append(f"        {p}")
+                    loop_inner.append(f"    {p}")
                 self.pre = []
-                loop_inner.append(f"        if !({self._coerce(cv, ct, 'bool')}) {{ stop {ext_lbl} }}")
+                loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ {done_v} = true; stop {lp_lbl} }}")
             elif dw_has_cont:
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
                 c_pre = list(self.pre)
                 self.pre = []
-                loop_inner.append(f"        if !{dw_ff} {{")
+                loop_inner.append(f"    if !{dw_ff} {{")
                 for p in c_pre:
-                    loop_inner.append(f"            {p}")
-                loop_inner.append(f"            if !({self._coerce(cv, ct, 'bool')}) {{ stop {ext_lbl} }}")
-                loop_inner.append("        }")
-                loop_inner.append(f"        {dw_ff} = false")
-            self.switch_stack.append(ext_lbl)
-            self.loop_stack.append(inn_lbl)
+                    loop_inner.append(f"        {p}")
+                loop_inner.append(f"        if !({self._coerce(cv, ct, 'bool')}) {{ {done_v} = true; stop {lp_lbl} }}")
+                loop_inner.append("    }")
+                loop_inner.append(f"    {dw_ff} = false")
+            self.loop_done_var[lp_lbl] = done_v
+            self.switch_stack.append(lp_lbl)
+            self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
-                loop_inner.append(f"        {sl}")
+                loop_inner.append(f"    {sl}")
             self.loop_stack.pop()
             self.switch_stack.pop()
+            self.loop_done_var.pop(lp_lbl, None)
             if isinstance(stmt, CDoWhile) and not dw_has_cont:
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
                 for p in self.pre:
-                    loop_inner.append(f"        {p}")
+                    loop_inner.append(f"    {p}")
                 self.pre = []
-                loop_inner.append(f"        if !({self._coerce(cv, ct, 'bool')}) {{ stop {ext_lbl} }}")
+                loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ {done_v} = true; stop {lp_lbl} }}")
             needs_sp = any("_zc_flat_alloca(" in sl for sl in loop_inner)
-            out = []
+            out = [f"{done_v}: bool := false"]
             if dw_has_cont:
                 out.append(f"{dw_ff}: bool := true")
             if needs_sp:
                 out.append(f"{lpsp}: u32 := _m.sp")
-            out.append(f"{ext_lbl}: for {lpe} in 0u32..4096u32 {{")
-            out.append(f"    {inn_lbl}: for {lpi} in 0u32..4096u32 {{")
+            out.append(f"{lp_lbl}: for {lp_v} in 0u32..16777216u32 {{")
             if needs_sp:
-                out.append(f"        _m.sp = {lpsp}")
+                out.append(f"    _m.sp = {lpsp}")
             out.extend(loop_inner)
-            out.append("    }")
-            out.append(f"    if {lpe} == 4095u32 {{ mmu_trap() }}")
             out.append("}")
+            out.append(f"if !{done_v} {{ mmu_trap() }}")
             if needs_sp:
                 out.append(f"_m.sp = {lpsp}")
             return out
@@ -4968,49 +5084,49 @@ class _FlatFnEmitter:
                 out.extend(self._emit_stmt(stmt.init))
             elif isinstance(stmt.init, CExpr):
                 out.extend(self._emit_stmt(CExprStmt(stmt.init)))
-            lpe = self.L.fresh("_fre")
-            lpi = self.L.fresh("_fri")
-            ext_lbl = self.L.fresh("_frel")
-            inn_lbl = self.L.fresh("_fril")
+            lp_v = self.L.fresh("_fri")
+            lp_lbl = self.L.fresh("_frel")
+            done_v = self.L.fresh("_frd")
             lpsp = self.L.fresh("_frsp")
             has_cont = stmt.step is not None and stmt.body is not None and self._has_direct_continue(stmt.body)
             ff = self.L.fresh("_ff") if has_cont else ""
+            out.append(f"{done_v}: bool := false")
             if has_cont:
                 out.append(f"{ff}: bool := true")
             loop_inner = []
             if has_cont:
-                loop_inner.append(f"        if !{ff} {{")
+                loop_inner.append(f"    if !{ff} {{")
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
-                    loop_inner.append(f"            {sl}")
-                loop_inner.append("        }")
-                loop_inner.append(f"        {ff} = false")
+                    loop_inner.append(f"        {sl}")
+                loop_inner.append("    }")
+                loop_inner.append(f"    {ff} = false")
             if stmt.cond is not None:
                 self.pre = []
                 cv, ct = self._emit_expr(stmt.cond)
                 for p in self.pre:
-                    loop_inner.append(f"        {p}")
+                    loop_inner.append(f"    {p}")
                 self.pre = []
-                loop_inner.append(f"        if !({self._coerce(cv, ct, 'bool')}) {{ stop {ext_lbl} }}")
-            self.switch_stack.append(ext_lbl)
-            self.loop_stack.append(inn_lbl)
+                loop_inner.append(f"    if !({self._coerce(cv, ct, 'bool')}) {{ {done_v} = true; stop {lp_lbl} }}")
+            self.loop_done_var[lp_lbl] = done_v
+            self.switch_stack.append(lp_lbl)
+            self.loop_stack.append(lp_lbl)
             for sl in self._emit_stmt(stmt.body):
-                loop_inner.append(f"        {sl}")
+                loop_inner.append(f"    {sl}")
             self.loop_stack.pop()
             self.switch_stack.pop()
+            self.loop_done_var.pop(lp_lbl, None)
             if stmt.step is not None and not has_cont:
                 for sl in self._emit_stmt(CExprStmt(stmt.step)):
-                    loop_inner.append(f"        {sl}")
+                    loop_inner.append(f"    {sl}")
             needs_sp = any("_zc_flat_alloca(" in sl for sl in loop_inner)
             if needs_sp:
                 out.append(f"{lpsp}: u32 := _m.sp")
-            out.append(f"{ext_lbl}: for {lpe} in 0u32..4096u32 {{")
-            out.append(f"    {inn_lbl}: for {lpi} in 0u32..4096u32 {{")
+            out.append(f"{lp_lbl}: for {lp_v} in 0u32..16777216u32 {{")
             if needs_sp:
-                out.append(f"        _m.sp = {lpsp}")
+                out.append(f"    _m.sp = {lpsp}")
             out.extend(loop_inner)
-            out.append("    }")
-            out.append(f"    if {lpe} == 4095u32 {{ mmu_trap() }}")
             out.append("}")
+            out.append(f"if !{done_v} {{ mmu_trap() }}")
             if needs_sp:
                 out.append("_m.sp = " + lpsp)
             return out
@@ -5140,7 +5256,11 @@ class _FlatFnEmitter:
             return out
         if isinstance(stmt, CBreak):
             if self.switch_stack and self.switch_stack[-1]:
-                return [f"stop {self.switch_stack[-1]}"]
+                tgt = self.switch_stack[-1]
+                dv = self.loop_done_var.get(tgt)
+                if dv is not None:
+                    return [f"{dv} = true", f"stop {tgt}"]
+                return [f"stop {tgt}"]
             return ["stop"]
         if isinstance(stmt, CContinue):
             if self.switch_stack and self.switch_stack[-1] and self.loop_stack:

@@ -850,7 +850,7 @@ int main(void) {
 }
 """
     zc_strip = lift_c_flat_source(strip_src, filename="strip_bc.c")
-    assert "4096u32" in zc_strip, "expected 2-level strip mining on unproven loops"
+    assert "16777216u32" in zc_strip, "expected single-level 16M bounded loop on unproven loops"
     _check_flat_parity("strip_mining_break_continue", strip_src)
 
     # 5. Post-SROA RuntimeCaps: pure native program emits zero MMU arena init/close
