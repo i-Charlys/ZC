@@ -9420,12 +9420,13 @@ class _FlatFnEmitter:
         self._sm_hoist_total = 0
         self._sm_hoist_max_al = 1
         self._sm_loop_depth = 0
+        sm_arms: List[Tuple[int, List[str]]] = []
         sm_body: List[str] = []
         try:
             for bpc, bstms, next_pc, b_brk, b_cont in blocks:
                 self.sm_break_pc = b_brk
                 self.sm_continue_pc = b_cont
-                sm_body.append(f"                {bpc}i32 => {{")
+                arm_lines: List[str] = []
                 ends_with_term = False
                 for st in bstms:
                     if isinstance(st, tuple) and st[0] == "_BR":
@@ -9433,37 +9434,37 @@ class _FlatFnEmitter:
                         self.pre = []
                         cv, ct = self._emit_expr(cond_e)
                         for pl in self.pre:
-                            sm_body.append(f"                    {pl}")
+                            arm_lines.append(f"                    {pl}")
                         self.pre = []
                         cb = self._coerce(cv, ct, "bool")
-                        sm_body.append(f"                    if {cb} {{ _zc_pc = {t_pc}i32 }} else {{ _zc_pc = {f_pc}i32 }}")
-                        sm_body.append(f"                    next {sm_lbl}")
+                        arm_lines.append(f"                    if {cb} {{ _zc_pc = {t_pc}i32 }} else {{ _zc_pc = {f_pc}i32 }}")
+                        arm_lines.append(f"                    next {sm_lbl}")
                         ends_with_term = True
                     elif isinstance(st, tuple) and st[0] == "_SW":
                         _, scrut_e, case_pairs, def_pc = st
                         self.pre = []
                         sv, st_z = self._emit_expr(scrut_e)
                         for pl in self.pre:
-                            sm_body.append(f"                    {pl}")
+                            arm_lines.append(f"                    {pl}")
                         self.pre = []
                         sw_v = self.L.fresh("_smsw")
-                        sm_body.append(f"                    {sw_v}: i64 := {self._coerce(sv, st_z, 'i64')}")
+                        arm_lines.append(f"                    {sw_v}: i64 := {self._coerce(sv, st_z, 'i64')}")
                         for ve, cpc in case_pairs:
                             self.pre = []
                             vv, vt = self._emit_expr(ve)
                             for pl in self.pre:
-                                sm_body.append(f"                    {pl}")
+                                arm_lines.append(f"                    {pl}")
                             self.pre = []
-                            sm_body.append(f"                    if {sw_v} == {self._coerce(vv, vt, 'i64')} {{ _zc_pc = {cpc}i32; next {sm_lbl} }}")
-                        sm_body.append(f"                    _zc_pc = {def_pc}i32")
-                        sm_body.append(f"                    next {sm_lbl}")
+                            arm_lines.append(f"                    if {sw_v} == {self._coerce(vv, vt, 'i64')} {{ _zc_pc = {cpc}i32; next {sm_lbl} }}")
+                        arm_lines.append(f"                    _zc_pc = {def_pc}i32")
+                        arm_lines.append(f"                    next {sm_lbl}")
                         ends_with_term = True
                     else:
                         for sl in self._emit_stmt(st):
-                            sm_body.append(f"                    {sl}")
+                            arm_lines.append(f"                    {sl}")
                 if not ends_with_term:
-                    sm_body.append(f"                    _zc_pc = {next_pc}i32")
-                sm_body.append("                }")
+                    arm_lines.append(f"                    _zc_pc = {next_pc}i32")
+                sm_arms.append((bpc, arm_lines))
             _hoisted_items = self._sm_hoist_items
             _hoist_total = self._sm_hoist_total
             _hoist_max_al = self._sm_hoist_max_al
@@ -9472,6 +9473,128 @@ class _FlatFnEmitter:
             self._sm_hoist_total = 0
             self._sm_hoist_max_al = 1
             self._sm_loop_depth = 0
+        # Agnostic common-tail hoisting: factor the single most profitable
+        # identical suffix ending in `next <sm_lbl>` out of >= 3 switch arms to
+        # the bottom of the SM loop (zero extra branch, zero extra dispatch).
+        _shared_tail: Optional[List[str]] = None
+        _next_tok = f"next {sm_lbl}"
+        _stop_tok = f"stop {sm_lbl}"
+        _fresh_re = re.compile(r"\b(_(?:jc|post|ldc|la|lptr|fndisp|smsw|t|tmp|cond|br|cast|retv|sret|cb|pf|arr|idx|off|sp0|hb)_\d+)\b")
+        _decl_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^=]+:=")
+        _ident_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+        _str_lit_re = re.compile(r'b?"(?:\\.|[^"\\])*"')
+
+        def _strip_dead_after_next(al: List[str]) -> List[str]:
+            if len(al) >= 2 and al[-2].strip() == _next_tok and al[-1].strip().startswith("_zc_pc = "):
+                return al[:-1]
+            return al
+
+        def _canon_tail(tl: List[str]) -> Tuple[str, ...]:
+            mapping: Dict[str, str] = {}
+            out: List[str] = []
+            for ln in tl:
+                def _sub(m: "re.Match[str]") -> str:
+                    nm = m.group(1)
+                    if nm not in mapping:
+                        mapping[nm] = f"__T{len(mapping)}"
+                    return mapping[nm]
+                out.append(_fresh_re.sub(_sub, ln.strip()))
+            return tuple(out)
+
+        def _tail_is_self_contained(prefix: List[str], tail: List[str]) -> bool:
+            # Verify brace balance and that tail doesn't reference prefix-local vars
+            # or emit `stop`/`next` targeting anything other than sm_lbl.
+            depth = 0
+            tail_decls: Set[str] = set()
+            tail_ids: Set[str] = set()
+            for ln in tail:
+                ns = _str_lit_re.sub("", ln)
+                if _stop_tok in ns or re.search(r"\b(?:stop|next)\s+(?!" + re.escape(sm_lbl) + r"\b)", ns):
+                    return False
+                depth += ns.count("{") - ns.count("}")
+                if depth < 0:
+                    return False
+                dm = _decl_re.match(ns)
+                if dm:
+                    tail_decls.add(dm.group(1))
+                for im in _ident_re.finditer(ns):
+                    tail_ids.add(im.group(1))
+            if depth != 0:
+                return False
+            # Also require prefix itself to be brace-balanced (tail starts at arm top level)
+            pdepth = 0
+            prefix_decls: Set[str] = set()
+            for ln in prefix:
+                ns = _str_lit_re.sub("", ln)
+                pdepth += ns.count("{") - ns.count("}")
+                dm = _decl_re.match(ns)
+                if dm:
+                    prefix_decls.add(dm.group(1))
+            if pdepth != 0:
+                return False
+            # Exclude fresh temps declared inside tail from shadowing check
+            bad_refs = (tail_ids - tail_decls) & prefix_decls
+            return not bad_refs
+
+        if len(sm_arms) >= 3:
+            _trimmed: List[Tuple[int, List[str], bool]] = []
+            for bpc, al in sm_arms:
+                al2 = _strip_dead_after_next(al)
+                has_next = bool(al2) and al2[-1].strip() == _next_tok
+                _trimmed.append((bpc, al2, has_next))
+            _n_with_next = sum(1 for _, _, hn in _trimmed if hn)
+            if _n_with_next >= 3:
+                _max_k = min(28, max(len(al2) for _, al2, hn in _trimmed if hn))
+                _best_score = 0
+                _best_canon: Optional[Tuple[str, ...]] = None
+                _best_k = 0
+                _best_raw: Optional[List[str]] = None
+                for k in range(_max_k, 2, -1):
+                    # Fast upper bound prune
+                    if k * _n_with_next <= _best_score:
+                        break
+                    groups: Dict[Tuple[str, ...], Tuple[int, List[str]]] = {}
+                    for _bpc, al2, hn in _trimmed:
+                        if not hn or len(al2) < k:
+                            continue
+                        tail = al2[-k:]
+                        if not _tail_is_self_contained(al2[:-k], tail):
+                            continue
+                        ct_key = _canon_tail(tail)
+                        if ct_key in groups:
+                            groups[ct_key] = (groups[ct_key][0] + 1, groups[ct_key][1])
+                        else:
+                            groups[ct_key] = (1, tail)
+                    for ct_key, (cnt, sample_tail) in groups.items():
+                        if cnt >= 3:
+                            score = cnt * k
+                            if score > _best_score:
+                                _best_score = score
+                                _best_canon = ct_key
+                                _best_k = k
+                                _best_raw = sample_tail
+                if _best_canon is not None and _best_raw is not None:
+                    # Emit hoisted tail right after `switch` (strip trailing `next sm_lbl`).
+                    _shared_tail = []
+                    for ln in _best_raw[:-1]:
+                        _shared_tail.append(ln[12:] if ln.startswith("            ") else ln)
+                    _new_arms: List[Tuple[int, List[str]]] = []
+                    for bpc, al2, hn in _trimmed:
+                        if hn and len(al2) >= _best_k and _canon_tail(al2[-_best_k:]) == _best_canon and _tail_is_self_contained(al2[:-_best_k], al2[-_best_k:]):
+                            # Falls through out of `switch` directly into `_shared_tail`!
+                            _new_arms.append((bpc, al2[:-_best_k]))
+                        else:
+                            # Skip `_shared_tail` by jumping directly to next loop iteration.
+                            last_s = al2[-1].strip() if al2 else ""
+                            if last_s != _next_tok and last_s != _stop_tok and not last_s.startswith("return"):
+                                al2 = al2 + [f"                    {_next_tok}"]
+                            _new_arms.append((bpc, al2))
+                    sm_arms = _new_arms
+
+        for bpc, al in sm_arms:
+            sm_body.append(f"                {bpc}i32 => {{")
+            sm_body.extend(al)
+            sm_body.append("                }")
         if _hoisted_items:
             _hbase = self.L.fresh("_hb")
             lines.append(f"    {_hbase}: u32 := _zc_flat_alloca({self.m_arg}, {_hoist_total}u32, {_hoist_max_al}u32)")
@@ -9481,7 +9604,8 @@ class _FlatFnEmitter:
                 else:
                     lines.append(f"    {_ha}: u32 := {_hbase} +% {_off}u32")
         sp_sm: Optional[str] = None
-        if any("_zc_flat_alloca(" in sl for sl in sm_body):
+        _all_sm_lines = sm_body + (_shared_tail or [])
+        if any("_zc_flat_alloca(" in sl for sl in _all_sm_lines):
             sp_sm = self.L.fresh("_sp_sm")
             lines.append(f"    {sp_sm}: u32 := {self.m_arg}.sp")
         lines.append("    _zc_pc: i32 := 0i32")
@@ -9494,6 +9618,8 @@ class _FlatFnEmitter:
         lines.extend(sm_body)
         lines.append(f"            _ => {{ {_sm_done} = true; stop {sm_lbl} }}")
         lines.append("        }")
+        if _shared_tail is not None:
+            lines.extend(_shared_tail)
         lines.append("    }")
         lines.append(f"    if !{_sm_done} {{ mmu_trap() }}")
         if sp_sm is not None:
