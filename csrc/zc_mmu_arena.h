@@ -642,15 +642,10 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst,
             else { d[0] = s[0]; }
             return;
         }
-        if (total <= 32u) {
-            memcpy(d, s, 16u);
-            memcpy(d + total - 16u, s + total - 16u, 16u);
-            return;
+        for (size_t i = 0u; i + 16u <= total; i += 16u) {
+            memcpy(d + i, s + i, 16u);
         }
-        for (size_t i = 0u; i + 32u <= total; i += 32u) {
-            memcpy(d + i, s + i, 32u);
-        }
-        memcpy(d + total - 32u, s + total - 32u, 32u);
+        memcpy(d + total - 16u, s + total - 16u, 16u);
     } else {
         size_t i = 0u;
         if (dst > src && (size_t)(dst - src) >= 16u) {
@@ -724,26 +719,33 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_match_u8(const uint8_t * ZC_RESTRICT m, uin
     if (a >= lim) {
         return 0u;
     }
-    uint32_t p = a;
-    uint32_t q = b;
+    uint32_t rem = lim - a;
+    uint32_t i = 0u;
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    while (lim - p >= 8u && ((p | q) & 65535u) <= 65528u) {
+    uint32_t rem_a = 65536u - (a & 65535u);
+    uint32_t rem_b = 65536u - (b & 65535u);
+    uint32_t max_w = rem < rem_a ? rem : rem_a;
+    if (rem_b < max_w) {
+        max_w = rem_b;
+    }
+    uint32_t wend = max_w & ~7u;
+    const uint8_t *pa = m + (uint64_t)a;
+    const uint8_t *pb = m + (uint64_t)b;
+    while (i < wend) {
         uint64_t w1, w2;
-        memcpy(&w1, m + (uint64_t)p, 8u);
-        memcpy(&w2, m + (uint64_t)q, 8u);
+        memcpy(&w1, pa + i, 8u);
+        memcpy(&w2, pb + i, 8u);
         uint64_t diff = w1 ^ w2;
         if (diff != 0u) {
-            return (p - a) + (uint32_t)(__builtin_ctzll(diff) >> 3);
+            return i + (uint32_t)(__builtin_ctzll(diff) >> 3);
         }
-        p += 8u;
-        q += 8u;
+        i += 8u;
     }
 #endif
-    while (p < lim && m[(uint64_t)p] == m[(uint64_t)q]) {
-        p++;
-        q++;
+    while (i < rem && m[(uint64_t)a + (uint64_t)i] == m[(uint64_t)b + (uint64_t)i]) {
+        i++;
     }
-    return p - a;
+    return i;
 }
 
 ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_meta_ld_u32(uint32_t off) {

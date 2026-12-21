@@ -4818,6 +4818,7 @@ class _C11Codegen:
                 else ""
             )
         sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
+        fn_proto_idx = len(self._fn_protos)
         self._fn_protos.append(sig + ";")
 
         self._push_scope()
@@ -5097,11 +5098,13 @@ class _C11Codegen:
                 rec_body = re.sub(rf"\b{re.escape(fn_c_name)}\(", f"{step_name}(", body_c)
                 call_args = ", ".join((["zc_mmu_b"] if fn_takes_mmu_b else []) + [vb.c_name for vb in param_vbs])
                 entry_call = f"{step_name}({call_args});" if ret_c == "void" else f"return {step_name}({call_args});"
+                entry_sig = f"ZC_MAYBE_UNUSED static ZC_ALWAYS_INLINE {ret_c} {fn_c_name}({param_list_str})"
+                self._fn_protos[fn_proto_idx] = entry_sig + ";"
                 combined_c = (
                     rec_proto + "\n"
                     + step_sig + " {\n" + step_body + "\n}\n"
                     + rec_sig + " {\n" + rec_body + "\n}\n"
-                    + sig + " {\n    " + entry_call + "\n}"
+                    + entry_sig + " {\n    " + entry_call + "\n}"
                 )
                 self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
             else:
