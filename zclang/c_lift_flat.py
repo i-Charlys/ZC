@@ -4866,6 +4866,8 @@ class _FlatFnEmitter:
         self.loop_stack: List[str] = []
         self.label_pc: Dict[str, int] = {}
         self.goto_sm_lbl: Optional[str] = None
+        self.sm_break_pc: Optional[int] = None
+        self.sm_continue_pc: Optional[int] = None
         self.cleanup_goto_target: Optional[Tuple[str, str]] = None
         self.active_setjmp_lbl: Optional[str] = None
         self.bounded_rec_info: Optional[Tuple[int, str, int, CStmt, bool]] = None
@@ -8458,10 +8460,14 @@ class _FlatFnEmitter:
                 if dv is not None:
                     return [f"{dv} = true", f"stop {tgt}"]
                 return [f"stop {tgt}"]
+            if self.goto_sm_lbl is not None and self.sm_break_pc is not None:
+                return [f"_zc_pc = {self.sm_break_pc}i32", f"next {self.goto_sm_lbl}"]
             return ["stop"]
         if isinstance(stmt, CContinue):
             if self.switch_stack and self.switch_stack[-1] and self.loop_stack:
                 return [f"next {self.loop_stack[-1]}"]
+            if self.goto_sm_lbl is not None and self.sm_continue_pc is not None and not self.loop_stack:
+                return [f"_zc_pc = {self.sm_continue_pc}i32", f"next {self.goto_sm_lbl}"]
             return ["next"]
         if isinstance(stmt, CLabel):
             return self._emit_stmt(stmt.stmt) if stmt.stmt is not None else []
@@ -8510,6 +8516,9 @@ class _FlatFnEmitter:
                 return cv is not None and cv != 0
             return False
 
+        def _as_seq(st: CStmt) -> Sequence[CStmt]:
+            return st.stmts if isinstance(st, CBlock) else [st]
+
         # 1. Assign PC to every CLabel
         pc_next = 1
         for s in _walk_stmts(self.fn.body):
@@ -8523,31 +8532,110 @@ class _FlatFnEmitter:
             synth_pc[0] += 1
             return v
 
-        # 2. Flatten label-containing CBlocks and infinite loops into (pc, stmts, fallthrough_pc)
-        blocks: List[List[Any]] = [[0, [], None]]
+        # 2. Flatten label-containing blocks, branches, loops, and switches into
+        #    [pc, items, fallthrough_pc, break_pc, continue_pc]
+        blocks: List[List[Any]] = [[0, [], None, None, None]]
         hoist_decls: List[CVarDecl] = []
 
-        def _flatten_seq(seq: Sequence[CStmt]) -> None:
+        def _flatten_seq(
+            seq: Sequence[CStmt],
+            break_pc: Optional[int] = None,
+            continue_pc: Optional[int] = None,
+        ) -> None:
             for st in seq:
                 if isinstance(st, CLabel):
                     lpc = self.label_pc[st.name]
                     if blocks[-1][2] is None:
                         blocks[-1][2] = lpc
-                    blocks.append([lpc, [], None])
+                    blocks.append([lpc, [], None, break_pc, continue_pc])
                     if st.stmt is not None:
-                        _flatten_seq([st.stmt])
+                        _flatten_seq([st.stmt], break_pc, continue_pc)
                 elif isinstance(st, CBlock) and _contains_label(st):
-                    _flatten_seq(st.stmts)
-                elif _is_inf_loop(st) and _contains_label(st.body):
+                    _flatten_seq(st.stmts, break_pc, continue_pc)
+                elif isinstance(st, CIf) and _contains_label(st):
+                    then_pc = _alloc_pc()
+                    else_pc = _alloc_pc() if st.else_branch is not None else None
+                    after_pc = _alloc_pc()
+                    blocks[-1][1].append(("_BR", st.cond, then_pc, else_pc if else_pc is not None else after_pc))
+                    blocks[-1][2] = after_pc
+                    blocks.append([then_pc, [], None, break_pc, continue_pc])
+                    _flatten_seq(_as_seq(st.then_branch), break_pc, continue_pc)
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = after_pc
+                    if else_pc is not None and st.else_branch is not None:
+                        blocks.append([else_pc, [], None, break_pc, continue_pc])
+                        _flatten_seq(_as_seq(st.else_branch), break_pc, continue_pc)
+                        if blocks[-1][2] is None:
+                            blocks[-1][2] = after_pc
+                    blocks.append([after_pc, [], None, break_pc, continue_pc])
+                elif isinstance(st, CWhile) and _contains_label(st.body):
                     head_pc = _alloc_pc()
+                    after_pc = _alloc_pc()
                     if blocks[-1][2] is None:
                         blocks[-1][2] = head_pc
-                    blocks.append([head_pc, [], None])
-                    b_stmts = st.body.stmts if isinstance(st.body, CBlock) else [st.body]
-                    _flatten_seq(b_stmts)
+                    if _is_inf_loop(st):
+                        blocks.append([head_pc, [], None, after_pc, head_pc])
+                    else:
+                        body_pc = _alloc_pc()
+                        blocks.append([head_pc, [("_BR", st.cond, body_pc, after_pc)], after_pc, after_pc, head_pc])
+                        blocks.append([body_pc, [], None, after_pc, head_pc])
+                    _flatten_seq(_as_seq(st.body), break_pc=after_pc, continue_pc=head_pc)
                     if blocks[-1][2] is None:
                         blocks[-1][2] = head_pc
-                    blocks.append([_alloc_pc(), [], None])
+                    blocks.append([after_pc, [], None, break_pc, continue_pc])
+                elif isinstance(st, CDoWhile) and _contains_label(st.body):
+                    body_pc = _alloc_pc()
+                    cond_pc = _alloc_pc()
+                    after_pc = _alloc_pc()
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = body_pc
+                    blocks.append([body_pc, [], None, after_pc, cond_pc])
+                    _flatten_seq(_as_seq(st.body), break_pc=after_pc, continue_pc=cond_pc)
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = cond_pc
+                    blocks.append([cond_pc, [("_BR", st.cond, body_pc, after_pc)], after_pc, after_pc, cond_pc])
+                    blocks.append([after_pc, [], None, break_pc, continue_pc])
+                elif isinstance(st, CFor) and _contains_label(st.body):
+                    if st.init is not None:
+                        if isinstance(st.init, CStmt):
+                            _flatten_seq([st.init], break_pc, continue_pc)
+                        else:
+                            blocks[-1][1].append(CExprStmt(st.init))
+                    head_pc = _alloc_pc()
+                    step_pc = _alloc_pc()
+                    after_pc = _alloc_pc()
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = head_pc
+                    if st.cond is not None:
+                        body_pc = _alloc_pc()
+                        blocks.append([head_pc, [("_BR", st.cond, body_pc, after_pc)], after_pc, after_pc, step_pc])
+                        blocks.append([body_pc, [], None, after_pc, step_pc])
+                    else:
+                        blocks.append([head_pc, [], None, after_pc, step_pc])
+                    _flatten_seq(_as_seq(st.body), break_pc=after_pc, continue_pc=step_pc)
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = step_pc
+                    step_items: List[Any] = [CExprStmt(st.step)] if st.step is not None else []
+                    blocks.append([step_pc, step_items, head_pc, after_pc, step_pc])
+                    blocks.append([after_pc, [], None, break_pc, continue_pc])
+                elif isinstance(st, CSwitch) and _contains_label(st):
+                    after_pc = _alloc_pc()
+                    case_pcs = [_alloc_pc() for _ in st.cases]
+                    case_pairs = [
+                        (c.value, cpc)
+                        for c, cpc in zip(st.cases, case_pcs)
+                        if not c.is_default and c.value is not None
+                    ]
+                    default_pc = next(
+                        (cpc for c, cpc in zip(st.cases, case_pcs) if c.is_default or c.value is None),
+                        after_pc,
+                    )
+                    blocks[-1][1].append(("_SW", st.expr, case_pairs, default_pc))
+                    blocks[-1][2] = after_pc
+                    for c, cpc in zip(st.cases, case_pcs):
+                        blocks.append([cpc, [], None, after_pc, continue_pc])
+                        _flatten_seq(c.stmts, break_pc=after_pc, continue_pc=continue_pc)
+                    blocks.append([after_pc, [], None, break_pc, continue_pc])
                 else:
                     if isinstance(st, CVarDecl) and not getattr(st, "is_static", False):
                         hoist_decls.append(st)
@@ -8584,18 +8672,55 @@ class _FlatFnEmitter:
         lines.append(f"    {ext_lbl}: for _zc_stepe in 0u32..65536u32 {{")
         lines.append(f"        {sm_lbl}: for _zc_stepi in 0u32..65536u32 {{")
         lines.append("            switch _zc_pc {")
-        for bpc, bstms, next_pc in blocks:
+        for bpc, bstms, next_pc, b_brk, b_cont in blocks:
+            self.sm_break_pc = b_brk
+            self.sm_continue_pc = b_cont
             lines.append(f"                {bpc}i32 => {{")
+            ends_with_term = False
             for st in bstms:
-                for sl in self._emit_stmt(st):
-                    lines.append(f"                    {sl}")
-            lines.append(f"                    _zc_pc = {next_pc}i32")
+                if isinstance(st, tuple) and st[0] == "_BR":
+                    _, cond_e, t_pc, f_pc = st
+                    self.pre = []
+                    cv, ct = self._emit_expr(cond_e)
+                    for pl in self.pre:
+                        lines.append(f"                    {pl}")
+                    self.pre = []
+                    cb = self._coerce(cv, ct, "bool")
+                    lines.append(f"                    if {cb} {{ _zc_pc = {t_pc}i32 }} else {{ _zc_pc = {f_pc}i32 }}")
+                    lines.append(f"                    next {sm_lbl}")
+                    ends_with_term = True
+                elif isinstance(st, tuple) and st[0] == "_SW":
+                    _, scrut_e, case_pairs, def_pc = st
+                    self.pre = []
+                    sv, st_z = self._emit_expr(scrut_e)
+                    for pl in self.pre:
+                        lines.append(f"                    {pl}")
+                    self.pre = []
+                    sw_v = self.L.fresh("_smsw")
+                    lines.append(f"                    {sw_v}: i64 := {self._coerce(sv, st_z, 'i64')}")
+                    for ve, cpc in case_pairs:
+                        self.pre = []
+                        vv, vt = self._emit_expr(ve)
+                        for pl in self.pre:
+                            lines.append(f"                    {pl}")
+                        self.pre = []
+                        lines.append(f"                    if {sw_v} == {self._coerce(vv, vt, 'i64')} {{ _zc_pc = {cpc}i32; next {sm_lbl} }}")
+                    lines.append(f"                    _zc_pc = {def_pc}i32")
+                    lines.append(f"                    next {sm_lbl}")
+                    ends_with_term = True
+                else:
+                    for sl in self._emit_stmt(st):
+                        lines.append(f"                    {sl}")
+            if not ends_with_term:
+                lines.append(f"                    _zc_pc = {next_pc}i32")
             lines.append("                }")
         lines.append(f"                _ => {{ stop {ext_lbl} }}")
         lines.append("            }")
         lines.append("        }")
         lines.append("        if _zc_stepe == 65535u32 { mmu_trap() }")
         lines.append("    }")
+        self.sm_break_pc = None
+        self.sm_continue_pc = None
         self.goto_sm_lbl = None
 
     def _emit_dyn_init(self, addr_expr: str, ty: CType, init: CExpr, out: List[str]) -> None:

@@ -2783,6 +2783,64 @@ int main(void) {
     _check_flat_parity("m27_mem_ptr_compound_assign", src)
 
 
+def test_flat_m28_goto_inside_while_switch() -> None:
+    src = r"""
+#include <stdio.h>
+
+static int decode(const char *s, char *out) {
+    int n = 0;
+    const char *p = s;
+    while (*p != '\0') {
+        switch (*p) {
+            case '\\': {
+                int c = 0;
+                p++;
+                switch (*p) {
+                    case 'n': c = '\n'; goto read_save;
+                    case 't': c = '\t'; goto read_save;
+                    case '\\': c = '\\'; goto read_save;
+                    case 'z':
+                        p++;
+                        while (*p == ' ') {
+                            p++;
+                        }
+                        goto no_save;
+                    default:
+                        c = *p;
+                        goto only_save;
+                }
+            read_save:
+                p++;
+            only_save:
+                out[n++] = (char)c;
+            no_save:
+                break;
+            }
+            case '!':
+                p++;
+                continue;
+            case '#':
+                out[n++] = *p++;
+                break;
+            default:
+                out[n++] = *p++;
+                break;
+        }
+    }
+    out[n] = '\0';
+    return n;
+}
+
+int main(void) {
+    char buf[64];
+    int n = decode("a\\nb!\\tc\\z   d\\\\e\\Xf#g", buf);
+    printf("n=%d\n%s\n", n, buf);
+    return 0;
+}
+"""
+    _check_flat_parity("m28_goto_inside_while_switch", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2820,6 +2878,7 @@ def main() -> int:
         test_flat_m25_local_shadowing_and_sizeof_var_array,
         test_flat_m26_fnptr_deref_and_cast_self_cmp,
         test_flat_m27_mem_ptr_compound_assign,
+        test_flat_m28_goto_inside_while_switch,
     ]
     for fn in tests:
         fn()
