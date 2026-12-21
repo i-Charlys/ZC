@@ -7171,6 +7171,35 @@ class _FlatFnEmitter:
             return _raw_ld(zc_ty), zc_ty
         return f"mmu_ld_u32({addr})", "u32"
 
+    def _emit_mmu_copy_const(self, dst: str, src: str, sz: int, out: List[str], indent: str = "") -> None:
+        # Fixed small offsets inside the 4 GiB PROT_NONE-guarded MMU arena trap in hardware on OOB;
+        # staging into local temps makes every copy 100% overlap-safe with zero software branches.
+        if sz == 1:
+            out.append(f"{indent}mmu_st_u8({dst}, mmu_ld_u8({src}))")
+        elif sz == 2:
+            out.append(f"{indent}mmu_st_u16({dst}, mmu_ld_u16({src}))")
+        elif sz == 4:
+            out.append(f"{indent}mmu_st_u32({dst}, mmu_ld_u32({src}))")
+        elif sz == 8:
+            out.append(f"{indent}mmu_st_u64({dst}, mmu_ld_u64({src}))")
+        elif sz in (16, 24):
+            nw = sz // 8
+            sv = self.L.fresh("_cps")
+            dv = self.L.fresh("_cpd")
+            out.append(f"{indent}{sv}: u32 := {src}")
+            out.append(f"{indent}{dv}: u32 := {dst}")
+            ts = []
+            for wi in range(nw):
+                tn = self.L.fresh("_cpw")
+                ts.append(tn)
+                off_s = f"({sv} +% {wi * 8}u32)" if wi else sv
+                out.append(f"{indent}{tn}: u64 := mmu_ld_u64({off_s})")
+            for wi, tn in enumerate(ts):
+                off_d = f"({dv} +% {wi * 8}u32)" if wi else dv
+                out.append(f"{indent}mmu_st_u64({off_d}, {tn})")
+        else:
+            out.append(f"{indent}mmu_memcpy({dst}, {src}, {sz}u64)")
+
     def _emit_store_scalar(self, addr: str, ty: CType, val: str, val_ty: str, out: List[str], indent: str = "") -> None:
         zc_ty = self.L.layout.scalar_zc_type(ty)
         if zc_ty == "bool":
@@ -7179,7 +7208,8 @@ class _FlatFnEmitter:
             return
         if ty.kind in ("struct", "union") and ty.ptr_depth == 0 and not ty.array_dims:
             sz = max(1, self.L.layout.sizeof_type(ty))
-            out.append(f"{indent}mmu_memcpy({addr}, {self._coerce(val, val_ty, 'u32')}, {sz}u64)")
+            src_u = self._coerce(val, val_ty, "u32")
+            self._emit_mmu_copy_const(addr, src_u, sz, out, indent)
             return
         if zc_ty in ("u8", "u16", "u32", "u64"):
             cv = self._coerce(val, val_ty, zc_ty)
@@ -7745,7 +7775,7 @@ class _FlatFnEmitter:
                 if getattr(self, "is_sret", False):
                     if ret_expr != "_sret":
                         sz = max(1, self.L.layout.sizeof_type(self.fn.ret_type))
-                        out.append(f"mmu_memcpy(_sret, {ret_expr}, {sz}u64)")
+                        self._emit_mmu_copy_const("_sret", ret_expr, sz, out)
                     if self.sp_saved is not None:
                         out.append(f"_m.sp = {self.sp_saved}")
                     out.append("return _sret")
@@ -9462,7 +9492,11 @@ class _FlatFnEmitter:
                 if expr.op == "-" and l_is_ptr and r_is_ptr:
                     esz = max(1, self.L.layout.sizeof_type(replace(lpt, array_dims=()) if lpt.array_dims else lpt.pointee()))
                     diff_e = f"(i64(u32({self._coerce(lv, lt, 'u32')})) - i64(u32({self._coerce(rv, rt, 'u32')})))"
-                    return (diff_e if esz == 1 else f"({diff_e} / {esz}i64)"), "i64"
+                    if esz == 1:
+                        return diff_e, "i64"
+                    if (esz & (esz - 1)) == 0:
+                        return f"({diff_e} >> {esz.bit_length() - 1}i64)", "i64"
+                    return f"({diff_e} / {esz}i64)", "i64"
                 if l_is_ptr:
                     esz = max(1, self.L.layout.sizeof_type(replace(lpt, array_dims=()) if lpt.array_dims else lpt.pointee()))
                     op_s = "+%" if expr.op == "+" else "-%"
