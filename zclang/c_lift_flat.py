@@ -2392,6 +2392,55 @@ class FlatLifter:
             elif is_self_rec:
                 self.self_rec_funcs.add(comp[0])
 
+        self.setjmp_callers: Set[str] = set()
+        self.may_longjmp: Set[str] = set()
+        self.uses_setjmp: bool = False
+        _call_indirect_cands: Dict[str, List[Set[str]]] = {fn_nm: [] for fn_nm in self.func_order}
+        for fn_nm in self.func_order:
+            fn = self.funcs[fn_nm]
+            if fn.body is None:
+                continue
+            for e in _walk_exprs(fn.body):
+                if isinstance(e, CCall):
+                    if isinstance(e.callee, CIdent):
+                        cnm = e.callee.name
+                        if cnm in ("longjmp", "_longjmp"):
+                            self.may_longjmp.add(fn_nm)
+                            self.uses_setjmp = True
+                        elif cnm in ("setjmp", "_setjmp"):
+                            self.setjmp_callers.add(fn_nm)
+                            self.uses_setjmp = True
+                        elif cnm not in self.funcs:
+                            pass
+                    else:
+                        cands_i = {
+                            cand for cand in self.addr_taken_funcs
+                            if len(self.funcs[cand].params) == len(e.args) and cand != "main"
+                        }
+                        if cands_i:
+                            _call_indirect_cands[fn_nm].append(cands_i)
+        if self.may_longjmp:
+            _changed_lj = True
+            while _changed_lj:
+                _changed_lj = False
+                for fn_nm in self.func_order:
+                    if fn_nm in self.may_longjmp:
+                        continue
+                    if any(cal in self.may_longjmp for cal in call_adj.get(fn_nm, ())):
+                        self.may_longjmp.add(fn_nm)
+                        _changed_lj = True
+                        continue
+                    if any(cset & self.may_longjmp for cset in _call_indirect_cands.get(fn_nm, ())):
+                        self.may_longjmp.add(fn_nm)
+                        _changed_lj = True
+                        continue
+                for _s_fn, s_members, _st, _sr in self.scc_groups:
+                    if any(m in self.may_longjmp for m in s_members):
+                        for m in s_members:
+                            if m not in self.may_longjmp:
+                                self.may_longjmp.add(m)
+                                _changed_lj = True
+
         self.inline_mmu_wire_helpers: Dict[str, Tuple[str, ...]] = {}
         for fn_nm in self.func_order:
             if fn_nm in self.self_rec_funcs or fn_nm in self.fn_to_scc or fn_nm in self.addr_taken_funcs:
@@ -2404,7 +2453,7 @@ class FlatLifter:
 
         self.rec_base_cases: Dict[str, Tuple[int, str, str, Optional[str]]] = {}
         for fn_nm in self.self_rec_funcs:
-            if fn_nm in self.fn_to_scc:
+            if fn_nm in self.fn_to_scc or fn_nm in self.may_longjmp or fn_nm in self.setjmp_callers or self.funcs[fn_nm].is_variadic:
                 continue
             rfn = self.funcs[fn_nm]
             if rfn.body is None or not rfn.body.stmts:
@@ -3422,6 +3471,9 @@ class FlatLifter:
             {"main"}
             | {_safe_id(fn) for fn in self.addr_taken_funcs}
             | {_safe_id(fn) for fn in self.fn_to_scc}
+            | {_safe_id(fn) for fn in self.may_longjmp}
+            | {_safe_id(fn) for fn in self.setjmp_callers}
+            | {_safe_id(fn) for fn in self.func_order if self.funcs[fn].is_variadic}
         )
         m_cands: Dict[str, Tuple[int, int]] = {}
         for bi, blk in enumerate(body_blocks):
@@ -3533,10 +3585,11 @@ class FlatLifter:
 
         # Patch `main()` arena init/close placeholders with final dynamic sizes (or strip if pure)
         init_stmt = f"mmu_arena_init_sized({stack_sz}u32, {init_heap_sz}u32)" if uses_mmu else ""
+        _sj_init = ", jmp_target: 0u32, jmp_val: 0i32" if self.uses_setjmp else ""
         mem_init = (
             f"_m: _ZcFlatMem := _ZcFlatMem {{ sp: {self.static_cursor}u32, stack_limit: {stack_limit}u32, "
             f"heap_base: {heap_base}u32, heap_ptr: {heap_base + (512 if uses_heap else 0)}u32, "
-            f"heap_end: {heap_end}u32, heap_max: {heap_max}u32 }}"
+            f"heap_end: {heap_end}u32, heap_max: {heap_max}u32{_sj_init} }}"
         )
         patched_blocks: List[str] = []
         for blk in body_blocks:
@@ -3574,6 +3627,12 @@ class FlatLifter:
         ro_block = ("\n".join(self.ro_const_decls) + "\n\n") if self.ro_const_decls else ""
         user_code = ro_block + init_block + "\n\n".join(body_blocks)
         pruned_rt = _prune_flat_runtime(user_code)
+        if self.uses_setjmp:
+            pruned_rt = pruned_rt.replace(
+                "    heap_max: u32,\n}",
+                "    heap_max: u32,\n    jmp_target: u32,\n    jmp_val: i32,\n}",
+                1,
+            )
         combined = pruned_rt + "\n" + user_code
         imports = ['import "std/io"']
         if "FmtBuf" in combined or "fmt_" in combined:
@@ -3848,6 +3907,7 @@ class _FlatFnEmitter:
         self.label_pc: Dict[str, int] = {}
         self.goto_sm_lbl: Optional[str] = None
         self.cleanup_goto_target: Optional[Tuple[str, str]] = None
+        self.active_setjmp_lbl: Optional[str] = None
         self.bounded_rec_info: Optional[Tuple[int, str, int, CStmt, bool]] = None
         self.nrvo_var: Optional[str] = None
         self.nrvo_write_only: bool = False
@@ -3859,6 +3919,28 @@ class _FlatFnEmitter:
                         op = op.expr
                     if isinstance(op, CIdent) and (fn.name, op.name) not in L.promoted_ref_locals:
                         self.addr_taken.add(op.name)
+
+    def _emit_unwind_stmt(self) -> List[str]:
+        if self.active_setjmp_lbl is not None:
+            return [f"stop {self.active_setjmp_lbl}"]
+        out: List[str] = []
+        if self.sp_saved is not None:
+            out.append(f"_m.sp = {self.sp_saved}")
+        if self.fn.name == "main":
+            out.append("__ZC_FLAT_MMU_CLOSE__")
+        if self.ret_zc == "void":
+            out.append("return")
+        elif getattr(self, "is_sret", False):
+            out.append("return _sret")
+        else:
+            out.append(f"return {self._zero_val(self.ret_zc)}")
+        return out
+
+    def _append_unwind_check(self) -> None:
+        self.pre.append(f"if _m.jmp_target != 0u32 {{")
+        for ul in self._emit_unwind_stmt():
+            self.pre.append(f"    {ul}")
+        self.pre.append("}")
 
     @staticmethod
     def _is_nrvo_write_only(body: CBlock, nrvo_name: str) -> bool:
@@ -4013,6 +4095,9 @@ class _FlatFnEmitter:
             else:
                 params_out.append(f"{pz}: {pt}")
             self.vars[p.name] = _VarSlot(zc_name=pz, zc_type=pt, c_type=p.type, in_mem=False)
+
+        if self.fn.is_variadic and not is_main and self.scc_arm is None:
+            params_out.append("_va_base: u32")
 
         _skip_first_stmt = False
         if self.scc_arm is not None:
@@ -6138,6 +6223,8 @@ class _FlatFnEmitter:
     def _infer_ctype(self, expr: CExpr) -> Optional[CType]:
         if isinstance(expr, CStrLit):
             return CType.prim("i8", array_dims=(len(expr.value.encode("utf-8")) + 1,))
+        if isinstance(expr, CAddrOfLabel):
+            return CType.prim("void", ptr_depth=1)
         if isinstance(expr, CCast):
             return expr.target_type
         if isinstance(expr, CIdent):
@@ -6198,11 +6285,16 @@ class _FlatFnEmitter:
             return self._infer_ctype(expr.target)
         if isinstance(expr, CComma) and expr.exprs:
             return self._infer_ctype(expr.exprs[-1])
-        if isinstance(expr, CCall) and isinstance(expr.callee, CIdent) and expr.callee.name in self.L.funcs:
-            return self.L.funcs[expr.callee.name].ret_type
+        if isinstance(expr, CCall) and isinstance(expr.callee, CIdent):
+            if expr.callee.name in ("__builtin_va_arg", "va_arg") and len(expr.args) == 2 and isinstance(expr.args[1], CCast):
+                return expr.args[1].target_type
+            if expr.callee.name in self.L.funcs:
+                return self.L.funcs[expr.callee.name].ret_type
         return None
 
     def _emit_addr(self, expr: CExpr) -> Tuple[str, CType]:
+        if isinstance(expr, CStrLit):
+            return f"{self.L.intern_str(expr.value)}u32", CType.prim("i8", ptr_depth=1)
         if isinstance(expr, CIdent):
             if expr.name in self.vars:
                 v = self.vars[expr.name]
@@ -6212,6 +6304,13 @@ class _FlatFnEmitter:
             if expr.name in self.L.globals:
                 gaddr, gty = self.L.globals[expr.name]
                 return f"{gaddr}u32", gty
+            if expr.name in self.L.fn_tags:
+                if expr.name in self.L.funcs:
+                    cf = self.L.funcs[expr.name]
+                    f_ct = CType.fn_ptr(ret=cf.ret_type, params=tuple(p.type for p in cf.params), is_variadic=cf.is_variadic, ptr_depth=1)
+                else:
+                    f_ct = CType.prim("void", ptr_depth=1)
+                return f"{self.L.fn_tags[expr.name]}u32", f_ct
         if isinstance(expr, CUnaryOp) and expr.op == "*":
             av, at = self._emit_expr(expr.operand)
             pt = self._infer_ctype(expr.operand)
@@ -6268,12 +6367,11 @@ class _FlatFnEmitter:
 
     @contextmanager
     def _var_scope(self):
-        saved = dict(self.vars) if self.goto_sm_lbl is None else None
+        saved = dict(self.vars)
         try:
             yield
         finally:
-            if saved is not None:
-                self.vars = saved
+            self.vars = saved
 
     def _emit_stmt(self, stmt: CStmt) -> List[str]:
         self.pre = []
@@ -6484,6 +6582,68 @@ class _FlatFnEmitter:
             out.append("return")
             return out
         if isinstance(stmt, CIf):
+            def _match_setjmp_cond(cond: CExpr) -> Optional[Tuple[CExpr, bool]]:
+                # Returns (env_expr, try_is_then)
+                u = cond
+                while isinstance(u, CCast):
+                    u = u.expr
+                if isinstance(u, CCall) and isinstance(u.callee, CIdent) and u.callee.name in ("setjmp", "_setjmp") and len(u.args) == 1:
+                    return (u.args[0], False)
+                if isinstance(u, CUnaryOp) and u.op == "!":
+                    op = u.operand
+                    while isinstance(op, CCast):
+                        op = op.expr
+                    if isinstance(op, CCall) and isinstance(op.callee, CIdent) and op.callee.name in ("setjmp", "_setjmp") and len(op.args) == 1:
+                        return (op.args[0], True)
+                if isinstance(u, CBinOp) and u.op in ("==", "!="):
+                    for lhs, rhs in ((u.left, u.right), (u.right, u.left)):
+                        ul = lhs
+                        while isinstance(ul, CCast):
+                            ul = ul.expr
+                        if (
+                            isinstance(ul, CCall)
+                            and isinstance(ul.callee, CIdent)
+                            and ul.callee.name in ("setjmp", "_setjmp")
+                            and len(ul.args) == 1
+                            and self.L.layout.eval_const(rhs) == 0
+                        ):
+                            return (ul.args[0], u.op == "==")
+                return None
+
+            sj_m = _match_setjmp_cond(stmt.cond)
+            if sj_m is not None:
+                env_ex, try_is_then = sj_m
+                try_br = stmt.then_branch if try_is_then else stmt.else_branch
+                catch_br = stmt.else_branch if try_is_then else stmt.then_branch
+                self.pre = []
+                ev, et = self._emit_expr(env_ex)
+                out = list(self.pre)
+                self.pre = []
+                sj_env = self.L.fresh("_sj_env")
+                sj_sp = self.L.fresh("_sj_sp")
+                sj_lbl = self.L.fresh("_sj_lbl")
+                sj_it = self.L.fresh("_sji")
+                out.append(f"{sj_env}: u32 := {self._coerce(ev, et, 'u32')}")
+                out.append(f"{sj_sp}: u32 := _m.sp")
+                saved_sj = self.active_setjmp_lbl
+                self.active_setjmp_lbl = sj_lbl
+                out.append(f"{sj_lbl}: for {sj_it} in 0..1 {{")
+                if try_br is not None:
+                    for sl in self._emit_stmt(try_br):
+                        out.append(f"    {sl}")
+                out.append("}")
+                self.active_setjmp_lbl = saved_sj
+                out.append(f"if _m.jmp_target == {sj_env} {{")
+                out.append(f"    _m.jmp_target = 0u32")
+                out.append(f"    _m.sp = {sj_sp}")
+                if catch_br is not None:
+                    for sl in self._emit_stmt(catch_br):
+                        out.append(f"    {sl}")
+                out.append(f"}} else if _m.jmp_target != 0u32 {{")
+                for ul in self._emit_unwind_stmt():
+                    out.append(f"    {ul}")
+                out.append("}")
+                return out
             if self.bounded_rec_info is not None and stmt is self.bounded_rec_info[3]:
                 bp_idx, b_ty, _b_lim, _b_st, _b_rd = self.bounded_rec_info
                 bp_nm = _safe_id(self.fn.params[bp_idx].name)
@@ -7346,46 +7506,108 @@ class _FlatFnEmitter:
         raise CLiftError(f"unsupported statement `{type(stmt).__name__}` in flat mode", filename=self.L.unit.filename)
 
     def _emit_body_with_goto_sm(self, stmts: Sequence[CStmt], lines: List[str]) -> None:
-        # 1. Assign PC to every CLabel and hoist all CVarDecl slots
+        def _contains_label(st: Optional[CStmt]) -> bool:
+            if st is None:
+                return False
+            if isinstance(st, CLabel):
+                return True
+            if isinstance(st, CBlock):
+                return any(_contains_label(x) for x in st.stmts)
+            if isinstance(st, (CFor, CWhile, CDoWhile)):
+                return _contains_label(st.body)
+            if isinstance(st, CIf):
+                return _contains_label(st.then_branch) or _contains_label(st.else_branch)
+            if isinstance(st, CSwitch):
+                return any(_contains_label(cs) for c in st.cases for cs in c.stmts)
+            return False
+
+        def _is_inf_loop(st: CStmt) -> bool:
+            if isinstance(st, CFor):
+                if st.init is None and st.step is None:
+                    if st.cond is None:
+                        return True
+                    cv = self.L.layout.eval_const(st.cond)
+                    return cv is not None and cv != 0
+            if isinstance(st, CWhile):
+                cv = self.L.layout.eval_const(st.cond)
+                return cv is not None and cv != 0
+            return False
+
+        # 1. Assign PC to every CLabel
         pc_next = 1
         for s in _walk_stmts(self.fn.body):
             if isinstance(s, CLabel) and s.name not in self.label_pc:
                 self.label_pc[s.name] = pc_next
                 pc_next += 1
-        for s in _walk_stmts(self.fn.body):
-            if isinstance(s, CVarDecl) and s.name not in self.vars:
-                ty = s.type
-                sz = max(1, self.L.layout.sizeof_type(ty))
-                al = max(1, self.L.layout.align_of(ty))
-                if s.name in self.addr_taken or ty.array_dims or ty.kind in ("struct", "union"):
-                    addr_v = _safe_id(s.name)
-                    lines.append(f"    {addr_v}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
-                    lines.append(f"    mmu_memset({addr_v}, 0u8, {sz}u64)")
-                    self.vars[s.name] = _VarSlot(zc_name=addr_v, zc_type="u32", c_type=ty, in_mem=True)
-                else:
-                    zc_ty = self.L.layout.scalar_zc_type(ty)
-                    zv = _safe_id(s.name)
-                    lines.append(f"    {zv}: {zc_ty} := {self._zero_val(zc_ty)}")
-                    self.vars[s.name] = _VarSlot(zc_name=zv, zc_type=zc_ty, c_type=ty, in_mem=False)
+        synth_pc = [pc_next]
 
-        # 2. Split top-level stmts at CLabels into state blocks
-        blocks: List[Tuple[int, List[CStmt]]] = [(0, [])]
-        for st in stmts:
-            if isinstance(st, CLabel):
-                lpc = self.label_pc[st.name]
-                blocks.append((lpc, [st.stmt] if st.stmt is not None else []))
+        def _alloc_pc() -> int:
+            v = synth_pc[0]
+            synth_pc[0] += 1
+            return v
+
+        # 2. Flatten label-containing CBlocks and infinite loops into (pc, stmts, fallthrough_pc)
+        blocks: List[List[Any]] = [[0, [], None]]
+        hoist_decls: List[CVarDecl] = []
+
+        def _flatten_seq(seq: Sequence[CStmt]) -> None:
+            for st in seq:
+                if isinstance(st, CLabel):
+                    lpc = self.label_pc[st.name]
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = lpc
+                    blocks.append([lpc, [], None])
+                    if st.stmt is not None:
+                        _flatten_seq([st.stmt])
+                elif isinstance(st, CBlock) and _contains_label(st):
+                    _flatten_seq(st.stmts)
+                elif _is_inf_loop(st) and _contains_label(st.body):
+                    head_pc = _alloc_pc()
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = head_pc
+                    blocks.append([head_pc, [], None])
+                    b_stmts = st.body.stmts if isinstance(st.body, CBlock) else [st.body]
+                    _flatten_seq(b_stmts)
+                    if blocks[-1][2] is None:
+                        blocks[-1][2] = head_pc
+                    blocks.append([_alloc_pc(), [], None])
+                else:
+                    if isinstance(st, CVarDecl) and not getattr(st, "is_static", False):
+                        hoist_decls.append(st)
+                    blocks[-1][1].append(st)
+
+        _flatten_seq(stmts)
+        # Assign default sequential fallthrough PCs
+        for idx in range(len(blocks)):
+            if blocks[idx][2] is None:
+                blocks[idx][2] = blocks[idx + 1][0] if idx + 1 < len(blocks) else -1
+
+        # 3. Hoist only CVarDecls from flattened label-containing scopes (skip static & label-free blocks)
+        for s in hoist_decls:
+            if s.name in self.vars:
+                continue
+            ty = s.type
+            sz = max(1, self.L.layout.sizeof_type(ty))
+            al = max(1, self.L.layout.align_of(ty))
+            if s.name in self.addr_taken or ty.array_dims or ty.kind in ("struct", "union"):
+                addr_v = _safe_id(s.name)
+                lines.append(f"    {addr_v}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
+                lines.append(f"    mmu_memset({addr_v}, 0u8, {sz}u64)")
+                self.vars[s.name] = _VarSlot(zc_name=addr_v, zc_type="u32", c_type=ty, in_mem=True)
             else:
-                blocks[-1][1].append(st)
+                zc_ty = self.L.layout.scalar_zc_type(ty)
+                zv = _safe_id(s.name)
+                lines.append(f"    {zv}: {zc_ty} := {self._zero_val(zc_ty)}")
+                self.vars[s.name] = _VarSlot(zc_name=zv, zc_type=zc_ty, c_type=ty, in_mem=False)
 
         ext_lbl = self.L.fresh("_zc_sme")
         sm_lbl = self.L.fresh("_zc_sm")
         self.goto_sm_lbl = sm_lbl
         lines.append("    _zc_pc: i32 := 0i32")
-        lines.append(f"    {ext_lbl}: for _zc_stepe in 0u32..4096u32 {{")
-        lines.append(f"        {sm_lbl}: for _zc_stepi in 0u32..4096u32 {{")
+        lines.append(f"    {ext_lbl}: for _zc_stepe in 0u32..65536u32 {{")
+        lines.append(f"        {sm_lbl}: for _zc_stepi in 0u32..65536u32 {{")
         lines.append("            switch _zc_pc {")
-        for idx, (bpc, bstms) in enumerate(blocks):
-            next_pc = blocks[idx + 1][0] if idx + 1 < len(blocks) else -1
+        for bpc, bstms, next_pc in blocks:
             lines.append(f"                {bpc}i32 => {{")
             for st in bstms:
                 for sl in self._emit_stmt(st):
@@ -7395,7 +7617,7 @@ class _FlatFnEmitter:
         lines.append(f"                _ => {{ stop {ext_lbl} }}")
         lines.append("            }")
         lines.append("        }")
-        lines.append("        if _zc_stepe == 4095u32 { mmu_trap() }")
+        lines.append("        if _zc_stepe == 65535u32 { mmu_trap() }")
         lines.append("    }")
         self.goto_sm_lbl = None
 
@@ -7542,6 +7764,10 @@ class _FlatFnEmitter:
         if isinstance(expr, CStrLit):
             addr = self.L.intern_str(expr.value)
             return f"{addr}u32", "u32"
+        if isinstance(expr, CAddrOfLabel):
+            if expr.label in self.label_pc:
+                return f"{self.label_pc[expr.label]}u32", "u32"
+            raise CLiftError(f"unresolved label address `&&{expr.label}` in flat mode", filename=self.L.unit.filename)
         if isinstance(expr, CIdent):
             if expr.name == "NULL":
                 return "0u32", "u32"
@@ -8844,17 +9070,80 @@ class _FlatFnEmitter:
                 return self._emit_printf(expr.args[0].value, expr.args[1:])
             if cname == "sscanf" and len(expr.args) >= 2 and isinstance(expr.args[1], CStrLit):
                 return self._emit_sscanf(expr.args[0], expr.args[1].value, expr.args[2:])
+            if cname in ("__builtin_va_start", "va_start") and len(expr.args) >= 1:
+                ap_ex = expr.args[0]
+                if isinstance(ap_ex, CIdent) and ap_ex.name in self.vars and not self.vars[ap_ex.name].in_mem:
+                    self.pre.append(f"{self.vars[ap_ex.name].zc_name} = _va_base")
+                else:
+                    ap_a, _ = self._emit_addr(ap_ex)
+                    self.pre.append(f"mmu_st_u32({ap_a}, _va_base)")
+                return "0i32", "i32"
+            if cname in ("__builtin_va_end", "va_end"):
+                return "0i32", "i32"
+            if cname in ("__builtin_va_copy", "va_copy") and len(expr.args) >= 2:
+                sv, st = self._emit_expr(expr.args[1])
+                s_u32 = self._coerce(sv, st, "u32")
+                ap_ex = expr.args[0]
+                if isinstance(ap_ex, CIdent) and ap_ex.name in self.vars and not self.vars[ap_ex.name].in_mem:
+                    self.pre.append(f"{self.vars[ap_ex.name].zc_name} = {s_u32}")
+                else:
+                    ap_a, _ = self._emit_addr(ap_ex)
+                    self.pre.append(f"mmu_st_u32({ap_a}, {s_u32})")
+                return "0i32", "i32"
+            if cname in ("__builtin_va_arg", "va_arg") and len(expr.args) == 2:
+                ap_ex = expr.args[0]
+                t_arg = expr.args[1]
+                target_ty = t_arg.target_type if isinstance(t_arg, CCast) else CType.prim("i64")
+                zc_ty = self.L.layout.scalar_zc_type(target_ty)
+                cur_v = self.L.fresh("_vacur")
+                raw_v = self.L.fresh("_varaw")
+                if isinstance(ap_ex, CIdent) and ap_ex.name in self.vars and not self.vars[ap_ex.name].in_mem:
+                    ap_nm = self.vars[ap_ex.name].zc_name
+                    self.pre.append(f"{cur_v}: u32 := {ap_nm}")
+                    self.pre.append(f"{ap_nm} = {cur_v} +% 8u32")
+                else:
+                    ap_a, _ = self._emit_addr(ap_ex)
+                    self.pre.append(f"{cur_v}: u32 := mmu_ld_u32({ap_a})")
+                    self.pre.append(f"mmu_st_u32({ap_a}, {cur_v} +% 8u32)")
+                self.pre.append(f"{raw_v}: u64 := mmu_ld_u64({cur_v})")
+                if zc_ty == "f64":
+                    return f"f64_from_bits({raw_v})", "f64"
+                if zc_ty == "f32":
+                    return f"f32(f64_from_bits({raw_v}))", "f32"
+                if zc_ty in ("i8", "i16", "i32", "i64"):
+                    return f"{zc_ty}(i64({raw_v}))", zc_ty
+                if zc_ty == "bool":
+                    return f"({raw_v} != 0u64)", "bool"
+                return f"{zc_ty}({raw_v})", zc_ty
+            if cname in ("longjmp", "_longjmp") and len(expr.args) == 2:
+                ev, et = self._emit_expr(expr.args[0])
+                vv, vt = self._emit_expr(expr.args[1])
+                env_u32 = self._coerce(ev, et, "u32")
+                val_i32 = self._coerce(vv, vt, "i32")
+                self.pre.append(f"_m.jmp_target = {env_u32}")
+                self.pre.append(f"_m.jmp_val = ({val_i32} == 0i32) ? 1i32 : {val_i32}")
+                self.pre.extend(self._emit_unwind_stmt())
+                return "0i32", "i32"
             # Devirtualize calls through specialized constant function-pointer parameters
             if cname in self.const_fn_params:
                 cname = self.const_fn_params[cname]
             if cname in self.L.funcs:
                 callee = self.L.funcs[cname]
-                if sret_dest is None and cname != "main" and cname not in self.L.fn_to_scc and self._known_arrs:
+                if (
+                    sret_dest is None
+                    and cname != "main"
+                    and cname not in self.L.fn_to_scc
+                    and cname not in self.L.may_longjmp
+                    and cname not in self.L.setjmp_callers
+                    and not callee.is_variadic
+                    and self._known_arrs
+                ):
                     pe_res = self._try_partial_eval_call(expr, cname)
                     if pe_res is not None:
                         return pe_res
                 if self.scc_arm is not None and cname in self.L.fn_to_scc and self.L.fn_to_scc[cname][0] == self.scc_arm[0]:
                     scc_fn, target_tid, slot_types, scc_ret = self.L.fn_to_scc[cname]
+                    scc_may_lj = cname in self.L.may_longjmp
                     args_out = [self.m_arg, "(_zc_fuel - 1u64)", f"{target_tid}u32"]
                     for k, st in enumerate(slot_types):
                         if k < len(expr.args):
@@ -8867,11 +9156,18 @@ class _FlatFnEmitter:
                     call_s = f"{scc_fn}({', '.join(args_out)})"
                     if orig_rt == "void":
                         self.pre.append(call_s)
+                        if scc_may_lj:
+                            self._append_unwind_check()
                         return "0i32", "i32"
+                    if scc_may_lj:
+                        jt = self.L.fresh("_jc")
+                        self.pre.append(f"{jt}: {orig_rt} := {self._coerce(call_s, scc_ret, orig_rt)}")
+                        self._append_unwind_check()
+                        return jt, orig_rt
                     return self._coerce(call_s, scc_ret, orig_rt), orig_rt
                 # Request closed-world specialization for constant fn-ptr and immutable struct vtable params
                 call_zc_name = _safe_id(cname)
-                if cname != "main" and cname not in self.L.fn_to_scc and cname not in self.L.self_rec_funcs:
+                if cname != "main" and cname not in self.L.fn_to_scc and cname not in self.L.self_rec_funcs and not callee.is_variadic:
                     fp_idxs = self.L.fnptr_param_indices(cname)
                     vt_idxs = self.L.vtable_param_indices(cname)
                     if fp_idxs or vt_idxs:
@@ -8913,7 +9209,9 @@ class _FlatFnEmitter:
                 b_info = self.L.bounded_rec_params.get(cname) if cname in self.L.self_rec_funcs else None
                 if cname in self.L.self_rec_funcs and b_info is None:
                     args_out.append("(_zc_fuel - 1u64)" if cname == self.fn.name else "4096u64")
-                for ai, a in enumerate(expr.args):
+                n_fixed = len(callee.params) if callee.is_variadic else len(expr.args)
+                for ai in range(min(n_fixed, len(expr.args))):
+                    a = expr.args[ai]
                     if b_info is not None and ai == b_info[0]:
                         bp_idx, b_ty, b_lim, _b_st, _b_rd = b_info
                         if cname == self.fn.name:
@@ -8950,8 +9248,36 @@ class _FlatFnEmitter:
                     av, at = self._emit_expr(a)
                     pt = self.L.layout.scalar_zc_type(callee.params[ai].type) if ai < len(callee.params) else at
                     args_out.append(self._coerce(av, at, pt))
+                va_sp: Optional[str] = None
+                if callee.is_variadic:
+                    extras = expr.args[len(callee.params):]
+                    if not extras:
+                        args_out.append("0u32")
+                    else:
+                        eval_ex = [self._emit_expr(ex) for ex in extras]
+                        va_sp = self.L.fresh("_vasp")
+                        va_ptr = self.L.fresh("_va")
+                        self.pre.append(f"{va_sp}: u32 := _m.sp")
+                        self.pre.append(f"{va_ptr}: u32 := _zc_flat_alloca({self.m_arg}, {len(extras) * 8}u32, 8u32)")
+                        for ei, (ev, et) in enumerate(eval_ex):
+                            if et in ("f32", "f64"):
+                                u64_val = f"f64_to_bits(f64({ev}))"
+                            elif et in ("i8", "i16", "i32", "i64"):
+                                u64_val = f"u64(i64({ev}))"
+                            elif et == "bool":
+                                u64_val = f"({ev} ? 1u64 : 0u64)"
+                            else:
+                                u64_val = f"u64({ev})"
+                            off_e = f"{va_ptr} +% {ei * 8}u32" if ei > 0 else va_ptr
+                            self.pre.append(f"mmu_st_u64({off_e}, {u64_val})")
+                        args_out.append(va_ptr)
                 rt = self.L.layout.scalar_zc_type(callee.ret_type)
-                rbc = self.L.rec_base_cases.get(cname) if (cname == self.fn.name and sret_dest is None and len(expr.args) == len(callee.params)) else None
+                need_unwind = cname in self.L.may_longjmp
+                rbc = (
+                    self.L.rec_base_cases.get(cname)
+                    if (cname == self.fn.name and sret_dest is None and len(expr.args) == len(callee.params) and not need_unwind and not callee.is_variadic)
+                    else None
+                )
                 if rbc is not None:
                     pidx, p_ty, guard_c, ret_c = rbc
                     arg_base = 1 + (1 if (cname in self.L.self_rec_funcs and b_info is None) else 0)
@@ -8970,7 +9296,19 @@ class _FlatFnEmitter:
                 call_s = f"{call_zc_name}({', '.join(args_out)})"
                 if rt == "void":
                     self.pre.append(call_s)
+                    if va_sp is not None:
+                        self.pre.append(f"_m.sp = {va_sp}")
+                    if need_unwind:
+                        self._append_unwind_check()
                     return "0i32", "i32"
+                if va_sp is not None or need_unwind:
+                    jt = self.L.fresh("_jc")
+                    self.pre.append(f"{jt}: {rt} := {call_s}")
+                    if va_sp is not None:
+                        self.pre.append(f"_m.sp = {va_sp}")
+                    if need_unwind:
+                        self._append_unwind_check()
+                    return jt, rt
                 return call_s, rt
         # Devirtualize `cb->fld(...)` when `cb` is a specialized immutable const vtable param
         if (
@@ -9006,6 +9344,7 @@ class _FlatFnEmitter:
             and len(self.L.funcs[fn].params) == len(expr.args) and fn != "main"
             and (want_ret is None or (self.L.layout.scalar_zc_type(self.L.funcs[fn].ret_type) == "void") == (want_ret == "void"))
         ]
+        ind_may_lj = any(fn in self.L.may_longjmp for fn in cands)
         ret_zc = want_ret if want_ret is not None else (self.L.layout.scalar_zc_type(self.L.funcs[cands[0]].ret_type) if cands else "i32")
         tmp = self.L.fresh("_fndisp")
         builtin_arms: List[Tuple[int, str]] = []
@@ -9075,6 +9414,8 @@ class _FlatFnEmitter:
                 self.pre.append(f"    {t_id}u32 => {{ {t_body} }}")
             self.pre.append("    _ => { mmu_trap() }")
             self.pre.append("}")
+        if ind_may_lj:
+            self._append_unwind_check()
         return (tmp, ret_zc) if ret_zc != "void" else ("0i32", "i32")
 
     def _append_printf_to_buf(self, fb: str, fmt: str, args: Sequence[CExpr]) -> None:

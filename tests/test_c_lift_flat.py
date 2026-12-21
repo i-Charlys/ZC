@@ -2333,6 +2333,165 @@ int main(void) {
     _check_flat_parity("m21_exact_strtod_fmt", fp_src)
 
 
+def test_flat_m22_c11_lang_va_setjmp_computed_goto() -> None:
+    # 1. Pointer param `L1`, `&fn`, `CStrLit` indexing/addr-of
+    misc_src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+struct Box { int v; };
+
+static int add_boxes(struct Box *L, struct Box *L1) {
+    return L->v + L1->v;
+}
+
+static int apply_fn(int (*fn)(struct Box *, struct Box *), struct Box *a, struct Box *b) {
+    return fn(a, b);
+}
+
+int main(void) {
+    struct Box x = {17};
+    struct Box y = {25};
+    const char *p = &"hello"[1];
+    int (*fp)(struct Box *, struct Box *) = &add_boxes;
+    printf("sum=%d ch=%c:%c\n", apply_fn(fp, &x, &y), "abc"[2], *p);
+    return 0;
+}
+"""
+    _check_flat_parity("m22_l1_fnaddr_strlit", misc_src)
+
+    # 2. Computed goto table inside for(;;) with sibling blocks reusing same local name with different types
+    cg_src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+static int vm_run(const uint8_t *code, int len) {
+    static const void *const disptab[4] = { &&L0, &&L1, &&L2, &&L3 };
+    int pc = 0;
+    int acc = 0;
+    for (;;) {
+        if (pc >= len) return acc;
+        uint8_t op = code[pc++];
+        {
+            L0: {
+                int tmp = 10;
+                acc += tmp;
+                if (pc >= len) return acc;
+                op = code[pc++];
+                goto *disptab[op & 3u];
+            }
+            L1: {
+                const char *tmp = "XY";
+                acc += (int)tmp[pc & 1];
+                if (pc >= len) return acc;
+                op = code[pc++];
+                goto *disptab[op & 3u];
+            }
+            L2: {
+                acc *= 2;
+                if (pc >= len) return acc;
+                op = code[pc++];
+                goto *disptab[op & 3u];
+            }
+            L3: {
+                return acc + 7;
+            }
+        }
+    }
+}
+
+int main(void) {
+    uint8_t prog[5] = {0u, 1u, 2u, 0u, 3u};
+    printf("vm=%d\n", vm_run(prog, 5));
+    return 0;
+}
+"""
+    _check_flat_parity("m22_computed_goto_for_inf", cg_src)
+
+    # 3. Pure-ZC variadic va_list passed to helper + va_copy
+    va_src = r"""
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static void consume_va(va_list ap, int kind) {
+    va_list cp;
+    va_copy(cp, ap);
+    if (kind == 1) {
+        int a = va_arg(cp, int);
+        long long b = va_arg(cp, long long);
+        double c = va_arg(cp, double);
+        const char *s = va_arg(cp, const char *);
+        void *p = va_arg(cp, void *);
+        printf("va=%d:%lld:%.2f:%s:%d\n", a, b, c, s, p == NULL ? 0 : 1);
+    }
+    va_end(cp);
+}
+
+static void dispatch_va(int kind, ...) {
+    va_list ap;
+    va_start(ap, kind);
+    consume_va(ap, kind);
+    va_end(ap);
+}
+
+int main(void) {
+    int x = 1;
+    dispatch_va(1, -42, 1234567890123LL, 3.25, "lua54", (void *)&x);
+    return 0;
+}
+"""
+    _check_flat_parity("m22_varargs_va_list", va_src)
+
+    # 4. Nested setjmp/longjmp across 3 frames with stack restore
+    sj_src = r"""
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+
+struct Env {
+    jmp_buf b;
+    int tag;
+};
+
+static int leaf_throw(struct Env *e, int code) {
+    longjmp(e->b, code);
+    return 999;
+}
+
+static int mid_call(struct Env *e, int depth, int code) {
+    uint8_t pad[32];
+    pad[0] = (uint8_t)depth;
+    if (depth == 0) {
+        return leaf_throw(e, code) + (int)pad[0];
+    }
+    return mid_call(e, depth - 1, code) + 1;
+}
+
+int main(void) {
+    struct Env outer;
+    outer.tag = 1;
+    int out_r = 0;
+    if (setjmp(outer.b) == 0) {
+        struct Env inner;
+        inner.tag = 2;
+        if (setjmp(inner.b) == 0) {
+            out_r = mid_call(&inner, 2, 11);
+        } else {
+            printf("inner_caught\n");
+            mid_call(&outer, 2, 22);
+        }
+    } else {
+        out_r = 77;
+        printf("outer_caught\n");
+    }
+    printf("out=%d\n", out_r);
+    return 0;
+}
+"""
+    _check_flat_parity("m22_nested_setjmp_longjmp", sj_src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2364,6 +2523,7 @@ def main() -> int:
         test_flat_m19_bounded_partial_eval_struct_array,
         test_flat_m20_cjson_sscanf_float_and_size,
         test_flat_m21_fast_overlap_strtod_and_leading_exit,
+        test_flat_m22_c11_lang_va_setjmp_computed_goto,
     ]
     for fn in tests:
         fn()

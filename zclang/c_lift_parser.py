@@ -2071,7 +2071,7 @@ class _CParser:
                 continue
             nxt = self.peek(1)
             if self._is_macro_prefix_ident(tok) and (
-                (nxt.kind == "OP" and nxt.value in ("*", ")"))
+                (nxt.kind == "OP" and (nxt.value == "*" or (not before_ident and nxt.value == ")")))
                 or (
                     before_ident
                     and (nxt.kind == "IDENT" or (nxt.kind == "KW" and nxt.value in _QUAL_KWS))
@@ -3601,6 +3601,18 @@ class _CParser:
                     self.expect("OP", ")")
                     expr = CBuiltinChooseExpr(
                         cond=cond, then_expr=then_expr, else_expr=else_expr, span=self._span(start)
+                    )
+                    continue
+                if callee_name in ("__builtin_va_arg", "va_arg"):
+                    ap_expr = self._parse_assignment_expr()
+                    self.expect("OP", ",")
+                    ty = self._parse_abstract_type_name()
+                    self.expect("OP", ")")
+                    sp = self._span(start)
+                    expr = CCall(
+                        callee=expr,
+                        args=(ap_expr, CCast(target_type=ty, expr=CIntLit(value=0, span=sp), span=sp)),
+                        span=sp,
                     )
                     continue
                 args: List[CExpr] = []
