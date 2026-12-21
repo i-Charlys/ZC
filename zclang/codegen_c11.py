@@ -3309,6 +3309,8 @@ class _C11Codegen:
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
         lines.append('#include "zclang_rt.h"')
+        lines.append("ZC_MAYBE_UNUSED static inline uint64_t zc_f64_to_bits(double x) { uint64_t b = 0u; memcpy(&b, &x, sizeof(b)); return b; }")
+        lines.append("ZC_MAYBE_UNUSED static inline double zc_f64_from_bits(uint64_t b) { double x = 0.0; memcpy(&x, &b, sizeof(x)); return x; }")
         if self.uses_mmu_arena:
             lines.append('#include "zc_mmu_arena.h"')
         if self.uses_dag_wire_validator:
@@ -16979,6 +16981,14 @@ class _C11Codegen:
             a1 = self._emit_expr(expr.args[1])
             a2 = self._emit_expr(expr.args[2])
             return f"zc_mmu_memcmp(zc_mmu_b, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}))"
+
+        if bname == "f64_to_bits":
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_f64_to_bits((double)({a0}))"
+
+        if bname == "f64_from_bits":
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_f64_from_bits((uint64_t)({a0}))"
 
         if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
             self.uses_mmu_arena = True

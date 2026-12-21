@@ -878,6 +878,206 @@ fn _zc_flat_floor(x: f64) -> f64 {
     return d
 }
 
+fn _zc_bu_zero(a: &u32[128]) {
+    for i in 0..128 {
+        a[i] = 0u32
+    }
+}
+
+fn _zc_bu_is_zero(a: &u32[128]) -> bool {
+    for i in 0..128 {
+        if a[i] != 0u32 { return false }
+    }
+    return true
+}
+
+fn _zc_bu_copy(dst: &u32[128], src: &u32[128]) {
+    for i in 0..128 {
+        dst[i] = src[i]
+    }
+}
+
+fn _zc_bu_bitlen(a: &u32[128]) -> i64 {
+    for k in 0..128 {
+        idx: i64 := 127i64 - i64(k)
+        w: u32 := a[idx]
+        if w != 0u32 {
+            bl: i64 := 0i64
+            tmp: u32 := w
+            for _b in 0..32 {
+                if tmp == 0u32 { stop }
+                tmp = tmp >> 1u32
+                bl = bl + 1i64
+            }
+            return idx * 32i64 + bl
+        }
+    }
+    return 0i64
+}
+
+fn _zc_bu_cmp(a: &u32[128], b: &u32[128]) -> i32 {
+    for k in 0..128 {
+        idx: i64 := 127i64 - i64(k)
+        if a[idx] > b[idx] { return 1i32 }
+        if a[idx] < b[idx] { return -1i32 }
+    }
+    return 0i32
+}
+
+fn _zc_bu_sub(a: &u32[128], b: &u32[128]) {
+    borrow: u64 := 0u64
+    for i in 0..128 {
+        av: u64 := u64(a[i])
+        bv: u64 := u64(b[i]) +% borrow
+        if av < bv {
+            a[i] = u32((av +% 4294967296u64) -% bv)
+            borrow = 1u64
+        } else {
+            a[i] = u32(av -% bv)
+            borrow = 0u64
+        }
+    }
+}
+
+fn _zc_bu_mul_add_u32(a: &u32[128], mul: u32, add_v: u32) {
+    carry: u64 := u64(add_v)
+    m64: u64 := u64(mul)
+    for i in 0..128 {
+        prod: u64 := u64(a[i]) *% m64 +% carry
+        a[i] = u32(prod & 0xFFFFFFFFu64)
+        carry = prod >> 32u64
+    }
+}
+
+fn _zc_bu_mul_pow10(a: &u32[128], exp10: i64) {
+    rem: i64 := exp10
+    for _c in 0..160 {
+        if rem < 9i64 { stop }
+        _zc_bu_mul_add_u32(a, 1000000000u32, 0u32)
+        rem = rem - 9i64
+    }
+    p: u32 := 1u32
+    for _r in 0..9 {
+        if rem <= 0i64 { stop }
+        p = p *% 10u32
+        rem = rem - 1i64
+    }
+    if p > 1u32 {
+        _zc_bu_mul_add_u32(a, p, 0u32)
+    }
+}
+
+fn _zc_bu_div_u32(a: &u32[128], d: u32) -> u32 {
+    rem: u64 := 0u64
+    d64: u64 := u64(d)
+    for k in 0..128 {
+        idx: i64 := 127i64 - i64(k)
+        cur: u64 := (rem << 32u64) | u64(a[idx])
+        q: u64 := cur / d64
+        rem = cur -% (q *% d64)
+        a[idx] = u32(q)
+    }
+    return u32(rem)
+}
+
+fn _zc_bu_shl(a: &u32[128], shift: i64) {
+    if shift <= 0i64 { return }
+    wshift: i64 := shift / 32i64
+    bshift: u32 := u32(shift % 32i64)
+    if wshift >= 128i64 {
+        _zc_bu_zero(a)
+        return
+    }
+    if wshift > 0i64 {
+        for k in 0..128 {
+            dst: i64 := 127i64 - i64(k)
+            src: i64 := dst - wshift
+            if src >= 0i64 { a[dst] = a[src] } else { a[dst] = 0u32 }
+        }
+    }
+    if bshift > 0u32 {
+        rshift: u32 := 32u32 -% bshift
+        carry: u32 := 0u32
+        for i in 0..128 {
+            cur: u32 := a[i]
+            a[i] = (cur << bshift) | carry
+            carry = cur >> rshift
+        }
+    }
+}
+
+fn _zc_bu_shr1(a: &u32[128]) {
+    carry: u32 := 0u32
+    for k in 0..128 {
+        idx: i64 := 127i64 - i64(k)
+        cur: u32 := a[idx]
+        a[idx] = (cur >> 1u32) | carry
+        carry = cur << 31u32
+    }
+}
+
+fn _zc_bu_div_digit(rem: &u32[128], den: &u32[128]) -> u8 {
+    _zc_bu_mul_add_u32(rem, 10u32, 0u32)
+    d: u8 := 0u8
+    for _t in 0..9 {
+        if _zc_bu_cmp(rem, den) < 0i32 { stop }
+        _zc_bu_sub(rem, den)
+        d = d + 1u8
+    }
+    return d
+}
+
+fn _zc_bu_round_bits(sign: u64, num: &u32[128], den: &u32[128]) -> f64 {
+    bl_n: i64 := _zc_bu_bitlen(num)
+    bl_d: i64 := _zc_bu_bitlen(den)
+    if bl_n == 0i64 { return f64_from_bits(sign) }
+    e2: i64 := bl_n - bl_d
+    if e2 > 1025i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
+    if e2 < -1076i64 { return f64_from_bits(sign) }
+    lhs: u32[128] := [0; 128]
+    rhs: u32[128] := [0; 128]
+    _zc_bu_copy(&lhs, num)
+    _zc_bu_copy(&rhs, den)
+    if e2 < 0i64 { _zc_bu_shl(&lhs, -e2) } else if e2 > 0i64 { _zc_bu_shl(&rhs, e2) }
+    e2_exact: i64 := (_zc_bu_cmp(&lhs, &rhs) < 0i32) ? (e2 - 1i64) : e2
+    if e2_exact >= 1024i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
+    if e2_exact < -1075i64 { return f64_from_bits(sign) }
+    scale_pow: i64 := (e2_exact >= -1022i64) ? (52i64 - e2_exact) : 1074i64
+    num_s: u32[128] := [0; 128]
+    den_s: u32[128] := [0; 128]
+    _zc_bu_copy(&num_s, num)
+    _zc_bu_copy(&den_s, den)
+    if scale_pow > 0i64 { _zc_bu_shl(&num_s, scale_pow) } else if scale_pow < 0i64 { _zc_bu_shl(&den_s, -scale_pow) }
+    d_sh: u32[128] := [0; 128]
+    _zc_bu_copy(&d_sh, &den_s)
+    _zc_bu_shl(&d_sh, 52i64)
+    q: u64 := 0u64
+    for k in 0..53 {
+        q = q << 1u64
+        if _zc_bu_cmp(&num_s, &d_sh) >= 0i32 {
+            _zc_bu_sub(&num_s, &d_sh)
+            q = q | 1u64
+        }
+        if k < 52 { _zc_bu_shr1(&d_sh) }
+    }
+    _zc_bu_shl(&num_s, 1i64)
+    cr: i32 := _zc_bu_cmp(&num_s, &den_s)
+    if cr > 0i32 || (cr == 0i32 && (q & 1u64) != 0u64) {
+        q = q + 1u64
+    }
+    if e2_exact >= -1022i64 {
+        biased: i64 := e2_exact + 1023i64
+        if q == (1u64 << 53u64) {
+            q = q >> 1u64
+            biased = biased + 1i64
+        }
+        if biased >= 2047i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
+        return f64_from_bits(sign | (u64(biased) << 52u64) | (q & 0x000FFFFFFFFFFFFFu64))
+    }
+    return f64_from_bits(sign | q)
+}
+
+// shortcut: single exact BigUInt path (0 B .rodata, no 10 KiB Eisel-Lemire LUT); add Eisel-Lemire fast-path if strtod becomes hot
 #[noinline]
 fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u32, endptr: u32) -> f64 {
     i: u32 := 0u32
@@ -888,9 +1088,9 @@ fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u32, endptr: u32) -> f64 {
         }
         i = i +% 1u32
     }
-    neg: bool := false
+    sign: u64 := 0u64
     if mmu_ld_u8(nptr +% i) == 45u8 {
-        neg = true
+        sign = 0x8000000000000000u64
         i = i +% 1u32
     } else if mmu_ld_u8(nptr +% i) == 43u8 {
         i = i +% 1u32
@@ -917,47 +1117,60 @@ fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u32, endptr: u32) -> f64 {
             i = i +% 5u32
         }
         if endptr != 0u32 { mmu_st_u32(endptr, nptr +% i) }
-        return (neg) ? (-1.0 / 0.0) : (1.0 / 0.0)
+        return f64_from_bits(sign | 0x7FF0000000000000u64)
     }
     if c0l == 110u8 && c1l == 97u8 && c2l == 110u8 {
         i = i +% 3u32
+        if mmu_ld_u8(nptr +% i) == 40u8 {
+            pi: u32 := i +% 1u32
+            for _nc in 0..256 {
+                nc: u8 := mmu_ld_u8(nptr +% pi)
+                if nc == 41u8 {
+                    i = pi +% 1u32
+                    stop
+                }
+                if !((nc >= 48u8 && nc <= 57u8) || (nc >= 65u8 && nc <= 90u8) || (nc >= 97u8 && nc <= 122u8) || nc == 95u8) {
+                    stop
+                }
+                pi = pi +% 1u32
+            }
+        }
         if endptr != 0u32 { mmu_st_u32(endptr, nptr +% i) }
-        return 0.0 / 0.0
+        return f64_from_bits(sign | 0x7FF8000000000000u64)
     }
     if c0 == 48u8 && (c1 == 120u8 || c1 == 88u8) {
         i = i +% 2u32
-        hval: f64 := 0.0
-        hdigs: i64 := 0i64
-        for _h1 in 0..1024 {
-            c: u8 := mmu_ld_u8(nptr +% i)
-            d: i32 := -1i32
-            if c >= 48u8 && c <= 57u8 { d = i32(c - 48u8) }
-            else if c >= 97u8 && c <= 102u8 { d = i32(c - 87u8) }
-            else if c >= 65u8 && c <= 70u8 { d = i32(c - 55u8) }
-            if d < 0i32 { stop }
-            hval = hval * 16.0 + f64(d)
-            hdigs = hdigs + 1i64
-            i = i +% 1u32
-        }
-        if mmu_ld_u8(nptr +% i) == 46u8 {
-            i = i +% 1u32
-            hscale: f64 := 0.0625
-            for _h2 in 0..1024 {
-                c: u8 := mmu_ld_u8(nptr +% i)
-                d: i32 := -1i32
-                if c >= 48u8 && c <= 57u8 { d = i32(c - 48u8) }
-                else if c >= 97u8 && c <= 102u8 { d = i32(c - 87u8) }
-                else if c >= 65u8 && c <= 70u8 { d = i32(c - 55u8) }
-                if d < 0i32 { stop }
-                hval = hval + f64(d) * hscale
-                hscale = hscale * 0.0625
-                hdigs = hdigs + 1i64
+        hmant: u64 := 0u64
+        hseen: bool := false
+        hdot: bool := false
+        hexp2: i64 := 0i64
+        for _h1 in 0..16384 {
+            ch: u8 := mmu_ld_u8(nptr +% i)
+            if ch == 46u8 && !hdot {
+                hdot = true
                 i = i +% 1u32
+                next
             }
+            d: i32 := -1i32
+            if ch >= 48u8 && ch <= 57u8 { d = i32(ch - 48u8) }
+            else if ch >= 97u8 && ch <= 102u8 { d = i32(ch - 87u8) }
+            else if ch >= 65u8 && ch <= 70u8 { d = i32(ch - 55u8) }
+            if d < 0i32 { stop }
+            hseen = true
+            if hmant == 0u64 && d == 0i32 {
+                if hdot { hexp2 = hexp2 - 4i64 }
+            } else if hmant < (1u64 << 56u64) {
+                hmant = (hmant << 4u64) | u64(d)
+                if hdot { hexp2 = hexp2 - 4i64 }
+            } else {
+                if d != 0i32 { hmant = hmant | 1u64 }
+                if !hdot { hexp2 = hexp2 + 4i64 }
+            }
+            i = i +% 1u32
         }
-        if hdigs == 0i64 {
-            if endptr != 0u32 { mmu_st_u32(endptr, nptr) }
-            return 0.0
+        if !hseen {
+            if endptr != 0u32 { mmu_st_u32(endptr, nptr +% i -% 1u32) }
+            return f64_from_bits(sign)
         }
         cp: u8 := mmu_ld_u8(nptr +% i)
         if cp == 112u8 || cp == 80u8 {
@@ -972,48 +1185,87 @@ fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u32, endptr: u32) -> f64 {
             pexp: i64 := 0i64
             pdig: i64 := 0i64
             for _h3 in 0..64 {
-                c: u8 := mmu_ld_u8(nptr +% pi)
-                if c < 48u8 || c > 57u8 { stop }
-                if pexp < 2000i64 { pexp = pexp * 10i64 + i64(c - 48u8) }
+                ch: u8 := mmu_ld_u8(nptr +% pi)
+                if ch < 48u8 || ch > 57u8 { stop }
+                if pexp < 1000000i64 { pexp = pexp * 10i64 + i64(ch - 48u8) }
                 pdig = pdig + 1i64
                 pi = pi +% 1u32
             }
             if pdig > 0i64 {
                 i = pi
-                for _hp in 0..2048 {
-                    if pexp <= 0i64 { stop }
-                    if pneg { hval = hval * 0.5 } else { hval = hval * 2.0 }
-                    pexp = pexp - 1i64
-                }
+                if pneg { hexp2 = hexp2 - pexp } else { hexp2 = hexp2 + pexp }
             }
         }
         if endptr != 0u32 { mmu_st_u32(endptr, nptr +% i) }
-        return (neg) ? (-hval) : hval
-    }
-    val: f64 := 0.0
-    digits: i64 := 0i64
-    for _d1 in 0..1024 {
-        c: u8 := mmu_ld_u8(nptr +% i)
-        if c < 48u8 || c > 57u8 { stop }
-        val = val * 10.0 + f64(c - 48u8)
-        digits = digits + 1i64
-        i = i +% 1u32
-    }
-    if mmu_ld_u8(nptr +% i) == 46u8 {
-        i = i +% 1u32
-        scale: f64 := 0.1
-        for _d2 in 0..1024 {
-            c: u8 := mmu_ld_u8(nptr +% i)
-            if c < 48u8 || c > 57u8 { stop }
-            val = val + f64(c - 48u8) * scale
-            scale = scale * 0.1
-            digits = digits + 1i64
-            i = i +% 1u32
+        if hmant == 0u64 { return f64_from_bits(sign) }
+        bl_h: i64 := 0i64
+        th: u64 := hmant
+        for _hb in 0..64 {
+            if th == 0u64 { stop }
+            th = th >> 1u64
+            bl_h = bl_h + 1i64
         }
+        e2h: i64 := hexp2 + bl_h - 1i64
+        if e2h >= 1024i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
+        if e2h < -1075i64 { return f64_from_bits(sign) }
+        target_exp: i64 := (e2h >= -1022i64) ? (e2h - 52i64) : -1074i64
+        rsh: i64 := target_exp - hexp2
+        qh: u64 := hmant
+        if rsh > 0i64 {
+            if rsh >= 64i64 { return f64_from_bits(sign) }
+            sticky_h: u64 := 0u64
+            if rsh > 1i64 {
+                mask_s: u64 := (1u64 << u64(rsh - 1i64)) -% 1u64
+                if (qh & mask_s) != 0u64 { sticky_h = 1u64 }
+            }
+            rbit: u64 := (qh >> u64(rsh - 1i64)) & 1u64
+            qh = qh >> u64(rsh)
+            if rbit != 0u64 && (sticky_h != 0u64 || (qh & 1u64) != 0u64) { qh = qh + 1u64 }
+        } else if rsh < 0i64 {
+            qh = qh << u64(-rsh)
+        }
+        if e2h >= -1022i64 {
+            bh: i64 := e2h + 1023i64
+            if qh == (1u64 << 53u64) {
+                qh = qh >> 1u64
+                bh = bh + 1i64
+            }
+            if bh >= 2047i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
+            return f64_from_bits(sign | (u64(bh) << 52u64) | (qh & 0x000FFFFFFFFFFFFFu64))
+        }
+        return f64_from_bits(sign | qh)
     }
-    if digits == 0i64 {
+    digs: u8[772] := [0u8; 772]
+    ndig: i64 := 0i64
+    seen_any: bool := false
+    seen_dot: bool := false
+    sticky_nz: bool := false
+    exp10: i64 := 0i64
+    for _d1 in 0..65536 {
+        c: u8 := mmu_ld_u8(nptr +% i)
+        if c == 46u8 && !seen_dot {
+            seen_dot = true
+            i = i +% 1u32
+            next
+        }
+        if c < 48u8 || c > 57u8 { stop }
+        seen_any = true
+        d: u8 := c - 48u8
+        if ndig == 0i64 && d == 0u8 {
+            if seen_dot { exp10 = exp10 - 1i64 }
+        } else if ndig < 768i64 {
+            digs[ndig] = d
+            ndig = ndig + 1i64
+            if seen_dot { exp10 = exp10 - 1i64 }
+        } else {
+            if d != 0u8 { sticky_nz = true }
+            if !seen_dot { exp10 = exp10 + 1i64 }
+        }
+        i = i +% 1u32
+    }
+    if !seen_any {
         if endptr != 0u32 { mmu_st_u32(endptr, nptr) }
-        return 0.0
+        return f64_from_bits(0u64)
     }
     c_e: u8 := mmu_ld_u8(nptr +% i)
     if c_e == 101u8 || c_e == 69u8 {
@@ -1030,121 +1282,276 @@ fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u32, endptr: u32) -> f64 {
         for _d3 in 0..64 {
             c: u8 := mmu_ld_u8(nptr +% ei)
             if c < 48u8 || c > 57u8 { stop }
-            if exp_v < 1000i64 { exp_v = exp_v * 10i64 + i64(c - 48u8) }
+            if exp_v < 1000000i64 { exp_v = exp_v * 10i64 + i64(c - 48u8) }
             edig = edig + 1i64
             ei = ei +% 1u32
         }
         if edig > 0i64 {
             i = ei
-            for _ep in 0..1024 {
-                if exp_v <= 0i64 { stop }
-                if eneg { val = val * 0.1 } else { val = val * 10.0 }
-                exp_v = exp_v - 1i64
-            }
+            if eneg { exp10 = exp10 - exp_v } else { exp10 = exp10 + exp_v }
         }
     }
     if endptr != 0u32 {
         mmu_st_u32(endptr, nptr +% i)
     }
-    return (neg) ? (-val) : val
+    if ndig == 0i64 { return f64_from_bits(sign) }
+    if !sticky_nz {
+        for _tz in 0..768 {
+            if ndig <= 0i64 || digs[ndig - 1i64] != 0u8 { stop }
+            ndig = ndig - 1i64
+            exp10 = exp10 + 1i64
+        }
+    } else {
+        digs[768] = 1u8
+        ndig = 769i64
+        exp10 = exp10 - 1i64
+    }
+    if exp10 + ndig > 310i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
+    if exp10 + ndig < -326i64 { return f64_from_bits(sign) }
+    num: u32[128] := [0; 128]
+    den: u32[128] := [0; 128]
+    den[0] = 1u32
+    pos: i64 := 0i64
+    for _ch in 0..90 {
+        if pos >= ndig { stop }
+        chunk: u32 := 0u32
+        cmul: u32 := 1u32
+        for _cd in 0..9 {
+            if pos >= ndig { stop }
+            chunk = chunk *% 10u32 +% u32(digs[pos])
+            cmul = cmul *% 10u32
+            pos = pos + 1i64
+        }
+        _zc_bu_mul_add_u32(&num, cmul, chunk)
+    }
+    if exp10 > 0i64 {
+        _zc_bu_mul_pow10(&num, exp10)
+    } else if exp10 < 0i64 {
+        _zc_bu_mul_pow10(&den, -exp10)
+    }
+    return _zc_bu_round_bits(sign, &num, &den)
 }
 
+// shortcut: prec capped at 64 digits; raise buffer if wider precision is needed
+// mode: 0=%f, 1=%e, 2=%g, 3=%E, 4=%G, 5=%F
 #[noinline]
-fn _zc_flat_fmt_f64(buf: &FmtBuf, val_in: f64, prec: i64, is_g: bool) -> bool {
-    if val_in != val_in {
-        return fmt_push_bytes(buf, b"nan")
-    }
-    v: f64 := val_in
-    if v < 0.0 {
-        _ := fmt_push_byte(buf, 45u8)
-        v = -v
-    }
-    if (v - v) != 0.0 {
+fn _zc_flat_fmt_f64(buf: &FmtBuf, val_in: f64, prec: i64, mode: i32) -> bool {
+    upper: bool := (mode == 3i32 || mode == 4i32 || mode == 5i32)
+    is_e: bool := (mode == 1i32 || mode == 3i32)
+    is_g: bool := (mode == 2i32 || mode == 4i32)
+    bits: u64 := f64_to_bits(val_in)
+    sign: u64 := bits >> 63u64
+    exp_raw: i64 := i64((bits >> 52u64) & 0x7FFu64)
+    frac: u64 := bits & 0x000FFFFFFFFFFFFFu64
+    if exp_raw == 2047i64 {
+        if frac != 0u64 {
+            if upper { return fmt_push_bytes(buf, b"NAN") }
+            return fmt_push_bytes(buf, b"nan")
+        }
+        if sign != 0u64 { _ := fmt_push_byte(buf, 45u8) }
+        if upper { return fmt_push_bytes(buf, b"INF") }
         return fmt_push_bytes(buf, b"inf")
     }
-    if v == 0.0 {
+    if sign != 0u64 { _ := fmt_push_byte(buf, 45u8) }
+    p: i64 := (prec < 0i64) ? 6i64 : ((prec > 64i64) ? 64i64 : prec)
+    if exp_raw == 0i64 && frac == 0u64 {
         _ := fmt_push_byte(buf, 48u8)
-        if !is_g && prec > 0i64 {
+        if !is_g && p > 0i64 {
             _ := fmt_push_byte(buf, 46u8)
-            for _zi in 0..prec {
-                _ := fmt_push_byte(buf, 48u8)
-            }
+            for _zi in 0..p { _ := fmt_push_byte(buf, 48u8) }
+        }
+        if is_e {
+            _ := fmt_push_byte(buf, upper ? 69u8 : 101u8)
+            _ := fmt_push_bytes(buf, b"+00")
         }
         return true
     }
-    p: i64 := prec
-    if p < 1i64 && is_g { p = 1i64 }
-    if p > 15i64 { p = 15i64 }
-    if is_g {
-        // Compute base-10 exponent
-        exp10: i64 := 0i64
-        s: f64 := v
-        for _ei in 0..320 {
-            if s < 10.0 { stop }
-            s = s * 0.1
-            exp10 = exp10 + 1i64
+    mant: u64 := (exp_raw == 0i64) ? frac : (frac | (1u64 << 52u64))
+    e2: i64 := (exp_raw == 0i64) ? -1074i64 : (exp_raw - 1075i64)
+    int_digs: u8[320] := [0u8; 320]
+    int_len: i64 := 0i64
+    rem: u32[128] := [0; 128]
+    den: u32[128] := [0; 128]
+    den[0] = 1u32
+    if e2 >= 0i64 {
+        val_b: u32[128] := [0; 128]
+        val_b[0] = u32(mant & 0xFFFFFFFFu64)
+        val_b[1] = u32(mant >> 32u64)
+        _zc_bu_shl(&val_b, e2)
+        rev: u8[320] := [0u8; 320]
+        rlen: i64 := 0i64
+        for _g in 0..40 {
+            if _zc_bu_is_zero(&val_b) { stop }
+            chunk: u32 := _zc_bu_div_u32(&val_b, 1000000000u32)
+            more: bool := !_zc_bu_is_zero(&val_b)
+            for _d in 0..9 {
+                if !more && chunk == 0u32 { stop }
+                rev[rlen] = u8(chunk % 10u32)
+                chunk = chunk / 10u32
+                rlen = rlen + 1i64
+            }
         }
-        for _ei2 in 0..320 {
-            if s >= 1.0 { stop }
-            s = s * 10.0
+        int_len = rlen
+        for k in 0..rlen { int_digs[k] = rev[rlen - 1i64 - k] }
+    } else {
+        sh: i64 := -e2
+        ip: u64 := (sh >= 53i64) ? 0u64 : (mant >> u64(sh))
+        rev2: u8[32] := [0u8; 32]
+        rlen2: i64 := 0i64
+        t_ip: u64 := ip
+        for _d2 in 0..24 {
+            if t_ip == 0u64 { stop }
+            rev2[rlen2] = u8(t_ip % 10u64)
+            t_ip = t_ip / 10u64
+            rlen2 = rlen2 + 1i64
+        }
+        int_len = rlen2
+        for k in 0..rlen2 { int_digs[k] = rev2[rlen2 - 1i64 - k] }
+        _zc_bu_shl(&den, sh)
+        rem_u: u64 := (sh >= 53i64) ? mant : (mant & ((1u64 << u64(sh)) -% 1u64))
+        rem[0] = u32(rem_u & 0xFFFFFFFFu64)
+        rem[1] = u32(rem_u >> 32u64)
+    }
+    if !is_e && !is_g {
+        frac_d: u8[68] := [0u8; 68]
+        for fi in 0..p { frac_d[fi] = _zc_bu_div_digit(&rem, &den) }
+        _zc_bu_shl(&rem, 1i64)
+        cr: i32 := _zc_bu_cmp(&rem, &den)
+        last_odd: bool := (p > 0i64) ? ((frac_d[p - 1i64] & 1u8) != 0u8) : ((int_len > 0i64) && ((int_digs[int_len - 1i64] & 1u8) != 0u8))
+        if cr > 0i32 || (cr == 0i32 && last_odd) {
+            carry: u8 := 1u8
+            for fi in 0..p {
+                if carry == 0u8 { stop }
+                idx: i64 := p - 1i64 - fi
+                nv: u8 := frac_d[idx] + 1u8
+                if nv == 10u8 { frac_d[idx] = 0u8 } else { frac_d[idx] = nv; carry = 0u8 }
+            }
+            for ii in 0..int_len {
+                if carry == 0u8 { stop }
+                idx: i64 := int_len - 1i64 - ii
+                nv: u8 := int_digs[idx] + 1u8
+                if nv == 10u8 { int_digs[idx] = 0u8 } else { int_digs[idx] = nv; carry = 0u8 }
+            }
+            if carry != 0u8 {
+                _ := fmt_push_byte(buf, 49u8)
+                for ii in 0..int_len { _ := fmt_push_byte(buf, 48u8) }
+            } else if int_len == 0i64 {
+                _ := fmt_push_byte(buf, 48u8)
+            } else {
+                for ii in 0..int_len { _ := fmt_push_byte(buf, 48u8 + int_digs[ii]) }
+            }
+        } else if int_len == 0i64 {
+            _ := fmt_push_byte(buf, 48u8)
+        } else {
+            for ii in 0..int_len { _ := fmt_push_byte(buf, 48u8 + int_digs[ii]) }
+        }
+        if p > 0i64 {
+            _ := fmt_push_byte(buf, 46u8)
+            for fi in 0..p { _ := fmt_push_byte(buf, 48u8 + frac_d[fi]) }
+        }
+        return true
+    }
+    g_p: i64 := (prec == 0i64) ? 1i64 : p
+    sig: i64 := is_e ? (p + 1i64) : g_p
+    sd: u8[72] := [0u8; 72]
+    exp10: i64 := 0i64
+    round_up: bool := false
+    if int_len > 0i64 {
+        exp10 = int_len - 1i64
+        take: i64 := (sig < int_len) ? sig : int_len
+        for si in 0..take { sd[si] = int_digs[si] }
+        if sig > int_len {
+            need: i64 := sig - int_len
+            for si in 0..need { sd[int_len + si] = _zc_bu_div_digit(&rem, &den) }
+            _zc_bu_shl(&rem, 1i64)
+            cr2: i32 := _zc_bu_cmp(&rem, &den)
+            round_up = cr2 > 0i32 || (cr2 == 0i32 && (sd[sig - 1i64] & 1u8) != 0u8)
+        } else if sig < int_len {
+            nxt: u8 := int_digs[sig]
+            if nxt > 5u8 {
+                round_up = true
+            } else if nxt == 5u8 {
+                has_more: bool := !_zc_bu_is_zero(&rem)
+                for ri in (sig + 1i64)..int_len {
+                    if int_digs[ri] != 0u8 { has_more = true; stop }
+                }
+                round_up = has_more || ((sd[sig - 1i64] & 1u8) != 0u8)
+            }
+        } else {
+            _zc_bu_shl(&rem, 1i64)
+            cr3: i32 := _zc_bu_cmp(&rem, &den)
+            round_up = cr3 > 0i32 || (cr3 == 0i32 && (sd[sig - 1i64] & 1u8) != 0u8)
+        }
+    } else {
+        exp10 = -1i64
+        for _lz in 0..340 {
+            d0: u8 := _zc_bu_div_digit(&rem, &den)
+            if d0 != 0u8 {
+                sd[0] = d0
+                stop
+            }
             exp10 = exp10 - 1i64
         }
-        if exp10 >= -4i64 && exp10 < p {
-            frac_d: i64 := p - 1i64 - exp10
-            if frac_d < 0i64 { frac_d = 0i64 }
-            // Round v at frac_d decimal places
-            scale: f64 := 1.0
-            for _si in 0..frac_d { scale = scale * 10.0 }
-            rounded: f64 := v * scale + 0.5
-            ip_f: f64 := _zc_flat_floor(rounded / scale)
-            ip: u64 := u64(ip_f)
-            _ := fmt_push_u64(buf, ip)
-            if frac_d > 0i64 {
-                rem_f: f64 := rounded - ip_f * scale
-                rem: u64 := u64(_zc_flat_floor(rem_f))
-                if rem > 0u64 {
-                    _ := fmt_push_byte(buf, 46u8)
-                    // Emit frac_d digits, trimming trailing zeros
-                    digs: [u8; 20] := [0u8; 20]
-                    cur: u64 := rem
-                    for _di in 0..frac_d {
-                        idx: i64 := frac_d - 1i64 - _di
-                        digs[idx] = u8(48u64 + (cur % 10u64))
-                        cur = cur / 10u64
-                    }
-                    last_nz: i64 := frac_d - 1i64
-                    for _ti in 0..frac_d {
-                        if digs[last_nz] != 48u8 { stop }
-                        last_nz = last_nz - 1i64
-                    }
-                    for _oi in 0..(last_nz + 1i64) {
-                        _ := fmt_push_byte(buf, digs[_oi])
-                    }
-                }
+        for si in 1..sig { sd[si] = _zc_bu_div_digit(&rem, &den) }
+        _zc_bu_shl(&rem, 1i64)
+        cr4: i32 := _zc_bu_cmp(&rem, &den)
+        round_up = cr4 > 0i32 || (cr4 == 0i32 && (sd[sig - 1i64] & 1u8) != 0u8)
+    }
+    if round_up {
+        carry2: u8 := 1u8
+        for si in 0..sig {
+            if carry2 == 0u8 { stop }
+            idx: i64 := sig - 1i64 - si
+            nv: u8 := sd[idx] + 1u8
+            if nv == 10u8 { sd[idx] = 0u8 } else { sd[idx] = nv; carry2 = 0u8 }
+        }
+        if carry2 != 0u8 {
+            sd[0] = 1u8
+            for si in 1..sig { sd[si] = 0u8 }
+            exp10 = exp10 + 1i64
+        }
+    }
+    eff_len: i64 := sig
+    if is_g {
+        for _tr in 0..64 {
+            if eff_len <= 1i64 || sd[eff_len - 1i64] != 0u8 { stop }
+            eff_len = eff_len - 1i64
+        }
+    }
+    if is_g && exp10 >= -4i64 && exp10 < g_p {
+        if exp10 >= 0i64 {
+            ip_n: i64 := exp10 + 1i64
+            for ii in 0..ip_n {
+                _ := fmt_push_byte(buf, 48u8 + ((ii < eff_len) ? sd[ii] : 0u8))
             }
-            return true
+            if eff_len > ip_n {
+                _ := fmt_push_byte(buf, 46u8)
+                for fi in ip_n..eff_len { _ := fmt_push_byte(buf, 48u8 + sd[fi]) }
+            }
+        } else {
+            _ := fmt_push_bytes(buf, b"0.")
+            zs: i64 := -exp10 - 1i64
+            for _z in 0..zs { _ := fmt_push_byte(buf, 48u8) }
+            for fi in 0..eff_len { _ := fmt_push_byte(buf, 48u8 + sd[fi]) }
         }
+        return true
     }
-    // Fixed %f or fallback scientific
-    ip_f2: f64 := _zc_flat_floor(v)
-    _ := fmt_push_u64(buf, u64(ip_f2))
-    frac_d2: i64 := prec
-    if frac_d2 > 0i64 {
-        scale2: f64 := 1.0
-        for _si2 in 0..frac_d2 { scale2 = scale2 * 10.0 }
-        rem2: u64 := u64(_zc_flat_floor((v - ip_f2) * scale2 + 0.5))
+    _ := fmt_push_byte(buf, 48u8 + sd[0])
+    if eff_len > 1i64 {
         _ := fmt_push_byte(buf, 46u8)
-        digs2: [u8; 20] := [0u8; 20]
-        cur2: u64 := rem2
-        for _di2 in 0..frac_d2 {
-            idx2: i64 := frac_d2 - 1i64 - _di2
-            digs2[idx2] = u8(48u64 + (cur2 % 10u64))
-            cur2 = cur2 / 10u64
-        }
-        for _oi2 in 0..frac_d2 {
-            _ := fmt_push_byte(buf, digs2[_oi2])
-        }
+        for fi in 1..eff_len { _ := fmt_push_byte(buf, 48u8 + sd[fi]) }
     }
+    _ := fmt_push_byte(buf, upper ? 69u8 : 101u8)
+    if exp10 < 0i64 {
+        _ := fmt_push_byte(buf, 45u8)
+        exp10 = -exp10
+    } else {
+        _ := fmt_push_byte(buf, 43u8)
+    }
+    if exp10 < 10i64 {
+        _ := fmt_push_byte(buf, 48u8)
+    }
+    _ := fmt_push_u64(buf, u64(exp10))
     return true
 }
 
@@ -5236,15 +5643,16 @@ class _FlatFnEmitter:
                         width_s = "".join(ch for ch in fmt[i + 1 : j] if ch.isdigit())
                         min_d = int(width_s) if width_s else 1
                         self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
-                    elif spec in ("f", "g", "e"):
+                    elif spec in ("f", "F", "e", "E", "g", "G"):
                         f_spec = fmt[i + 1 : j]
                         prec = 6
                         if "." in f_spec:
                             p_str = "".join(ch for ch in f_spec.split(".", 1)[1] if ch.isdigit())
                             if p_str:
                                 prec = int(p_str)
-                        is_g = "true" if spec == "g" else "false"
-                        self.pre.append(f"_ := _zc_flat_fmt_f64(&{fb}, f64({av}), {prec}i64, {is_g})")
+                        mode_map = {"f": 0, "e": 1, "g": 2, "E": 3, "G": 4, "F": 5}
+                        f_mode = mode_map[spec]
+                        self.pre.append(f"_ := _zc_flat_fmt_f64(&{fb}, f64({av}), {prec}i64, {f_mode}i32)")
                     elif spec == "c":
                         self.pre.append(f"_ := fmt_push_byte(&{fb}, u8({av}))")
                     elif spec == "s":
@@ -5302,15 +5710,16 @@ class _FlatFnEmitter:
                         width_s = "".join(ch for ch in fmt[i + 1 : j] if ch.isdigit())
                         min_d = int(width_s) if width_s else 1
                         self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
-                    elif spec in ("f", "g", "e"):
+                    elif spec in ("f", "F", "e", "E", "g", "G"):
                         f_spec = fmt[i + 1 : j]
                         prec = 6
                         if "." in f_spec:
                             p_str = "".join(ch for ch in f_spec.split(".", 1)[1] if ch.isdigit())
                             if p_str:
                                 prec = int(p_str)
-                        is_g = "true" if spec == "g" else "false"
-                        self.pre.append(f"_ := _zc_flat_fmt_f64(&{fb}, f64({av}), {prec}i64, {is_g})")
+                        mode_map = {"f": 0, "e": 1, "g": 2, "E": 3, "G": 4, "F": 5}
+                        f_mode = mode_map[spec]
+                        self.pre.append(f"_ := _zc_flat_fmt_f64(&{fb}, f64({av}), {prec}i64, {f_mode}i32)")
                     elif spec == "c":
                         self.pre.append(f"_ := fmt_push_byte(&{fb}, u8({av}))")
                     elif spec == "s":

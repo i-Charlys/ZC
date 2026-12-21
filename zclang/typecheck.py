@@ -474,6 +474,8 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "mmu_memmove",
         "mmu_memset",
         "mmu_memcmp",
+        "f64_to_bits",
+        "f64_from_bits",
     }
     | set(_SIMD_LOAD_BUILTINS.keys())
     | set(_SIMD_STORE_BUILTINS.keys())
@@ -6979,6 +6981,19 @@ class TypeChecker:
                 self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], U64_TY))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, I32_TY)
+
+            if name in ("f64_to_bits", "f64_from_bits"):
+                if len(expr.args) != 1:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 1 argument, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                in_ty = F64_TY if name == "f64_to_bits" else U64_TY
+                out_ty = U64_TY if name == "f64_to_bits" else F64_TY
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], in_ty))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, out_ty)
 
             if name in _MMU_LD_BUILTINS:
                 r_ty = _MMU_LD_BUILTINS[name]

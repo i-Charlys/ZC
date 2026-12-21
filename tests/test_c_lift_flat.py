@@ -1012,6 +1012,50 @@ int main(void) {
     _check_flat_parity("p0_typed_ptr_deref_stores", ptr_deref_src)
 
 
+def test_flat_ieee754_exact_strtod_and_fmt() -> None:
+    long_800 = "1" + ("0" * 790) + "5"
+    src = f"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static uint64_t bits_of(double d) {{
+    uint64_t b = 0u;
+    memcpy(&b, &d, 8);
+    return b;
+}}
+int main(void) {{
+    const char *cases[] = {{
+        "-0.0", "+0.0", "inf", "-INFINITY", "nan",
+        "0x1p-1074", "0x1.fffffffffffffp1023", "0x1.8p+1",
+        "5e-324", "2.4703282292062328e-324", "2.2250738585072011e-308",
+        "9007199254740993.0", "1.7976931348623157e308", "1.7976931348623159e308",
+        "0.1", "1e-20", "1e20",
+        "{long_800}e-791"
+    }};
+    for (int i = 0; i < 18; i++) {{
+        char *ep = 0;
+        double v = strtod(cases[i], &ep);
+        uint64_t b = bits_of(v);
+        if (i == 4) b = (b >> 52u) & 0x7FFu; /* NaN payload is impl-defined */
+        printf("s%d=%016llx:%d\\n", i, (unsigned long long)b, (int)(ep - cases[i]));
+    }}
+    double inf_v = strtod("inf", 0);
+    double ninf_v = strtod("-inf", 0);
+    double nan_v = strtod("nan", 0);
+    double fcases[] = {{
+        -0.0, 0.0, 1.5, 2.5, 1e-5, 1e-4, 1e6, 1e-300, 1e300, inf_v, ninf_v, nan_v
+    }};
+    for (int i = 0; i < 12; i++) {{
+        double x = fcases[i];
+        printf("f%d=%f|%.0f|%.17f|%e|%E|%g|%G\\n", i, x, x, x, x, x, x, x);
+    }}
+    return 0;
+}}
+"""
+    _check_flat_parity("m2_ieee754_exact_strtod_fmt", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1027,6 +1071,7 @@ def main() -> int:
         test_flat_v2_optimizations_and_scaling,
         test_flat_wave1_rangs_1_2_3,
         test_flat_p0_fail_closed_and_bitcasts,
+        test_flat_ieee754_exact_strtod_and_fmt,
     ]
     for fn in tests:
         fn()
