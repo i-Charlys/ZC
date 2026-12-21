@@ -1146,6 +1146,53 @@ int main(void) {
     _check_flat_parity("m4_wire_hoist_zero_heap_printf", src)
 
 
+def test_flat_m5_bytecopy_zeroinit_bce() -> None:
+    src = """
+#include <stdint.h>
+#include <stdio.h>
+static uint32_t hash12(uint32_t v) {
+    return (v * 2654435761u) >> 20u;
+}
+static void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
+    while (n > 0u) {
+        *dst++ = *src++;
+        n--;
+    }
+}
+static uint8_t g_buf[64];
+static uint8_t g_out[64];
+int main(void) {
+    uint32_t ht[4096];
+    for (size_t i = 0u; i < 4096u; i++) {
+        ht[i] = 0u;
+    }
+    uint32_t h = hash12(123456u);
+    ht[h] = 77u;
+    for (size_t i = 0u; i < 16u; i++) {
+        g_buf[i] = (uint8_t)(i + 1u);
+    }
+    copy_bytes(g_out, g_buf, 16u);
+    /* Overlapping RLE copy offset=1 */
+    g_out[16] = 0x5Au;
+    copy_bytes(g_out + 17, g_out + 16, 10u);
+    printf("ht=%u out=%u,%u,%u\\n", ht[h], (unsigned)g_out[15], (unsigned)g_out[16], (unsigned)g_out[26]);
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m5_test.c")
+    assert "mmu_memcpy(" in zc_txt, "expected overlap-guarded mmu_memcpy lowering"
+    assert "_frl_" not in zc_txt or "ht[u64(i)] = 0u32" not in zc_txt, "expected redundant zero-init loop skipped"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m5.zc"
+        cf = d / "m5.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        assert 'zc_rt_check_idx((uint64_t)(((uint64_t)(zv_h))), (uint64_t)4096u' not in emitted_c, "expected shift-bounded hash12 index check elided"
+    _check_flat_parity("m5_bytecopy_zeroinit_bce", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1164,6 +1211,7 @@ def main() -> int:
         test_flat_ieee754_exact_strtod_and_fmt,
         test_flat_rang4_ool_meta_canary_and_waf,
         test_flat_m4_wire_hoist_zero_heap_printf,
+        test_flat_m5_bytecopy_zeroinit_bce,
     ]
     for fn in tests:
         fn()

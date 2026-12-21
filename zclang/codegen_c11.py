@@ -7609,6 +7609,86 @@ class _C11Codegen:
                     if t_lo <= nlo and nhi <= t_hi:
                         return (nlo, nhi)
                 return (t_lo, t_hi)
+        if isinstance(expr, CallExpr) and _depth < 4:
+            ct_fn = self.tc.call_targets.get(id(expr))
+            if ct_fn is not None and ct_fn.kind == "fn":
+                fdef = self._all_fn_defs_by_name.get(ct_fn.name)
+                if fdef is not None and fdef.body is not None:
+                    ret_expr: Optional[Expr] = None
+                    if len(fdef.body.stmts) == 1 and isinstance(fdef.body.stmts[0], ReturnStmt) and fdef.body.stmts[0].value is not None and fdef.body.tail_expr is None:
+                        ret_expr = fdef.body.stmts[0].value
+                    elif not fdef.body.stmts and fdef.body.tail_expr is not None:
+                        ret_expr = fdef.body.tail_expr
+                    elif (
+                        len(fdef.body.stmts) == 2
+                        and isinstance(fdef.body.stmts[0], LetStmt)
+                        and fdef.body.stmts[0].init is not None
+                        and isinstance(fdef.body.stmts[1], ReturnStmt)
+                        and isinstance(fdef.body.stmts[1].value, IdentExpr)
+                        and fdef.body.stmts[1].value.name == getattr(fdef.body.stmts[0].bind, "name", None)
+                        and fdef.body.tail_expr is None
+                    ):
+                        ret_expr = fdef.body.stmts[0].init
+                    if ret_expr is not None:
+                        def _eval_pure_ret(e: Expr, d_i: int) -> Optional[Tuple[int, Optional[int]]]:
+                            rt_e = self.tc.type_of(e)
+                            if not is_int_type(rt_e) or not isinstance(rt_e, PrimTy):
+                                return None
+                            r_lo, r_hi = _INT_TYPE_BOUNDS[rt_e.name]
+                            if d_i > 6:
+                                return (r_lo, r_hi)
+                            cv_r = self._const_int_expr(e)
+                            if cv_r is not None and r_lo <= cv_r <= r_hi:
+                                return (cv_r, cv_r)
+                            if isinstance(e, IdentExpr):
+                                return (r_lo, r_hi)
+                            if isinstance(e, CastExpr):
+                                src_t = self.tc.type_of(e.expr)
+                                ir_s = _eval_pure_ret(e.expr, d_i + 1)
+                                if ir_s is not None and is_int_type(src_t) and ir_s[1] is not None and r_lo <= ir_s[0] and ir_s[1] <= r_hi:
+                                    return ir_s
+                                return (r_lo, r_hi)
+                            if isinstance(e, BinExpr):
+                                if e.op == "&":
+                                    rm_r = self._const_int_expr(e.right)
+                                    if rm_r is not None and 0 <= rm_r <= (1 << 31) - 1:
+                                        return (0, min(rm_r, r_hi))
+                                    lm_r = self._const_int_expr(e.left)
+                                    if lm_r is not None and 0 <= lm_r <= (1 << 31) - 1:
+                                        return (0, min(lm_r, r_hi))
+                                elif e.op == ">>":
+                                    lt_r = self.tc.type_of(e.left)
+                                    sh_r = self._const_int_expr(e.right)
+                                    if sh_r is None:
+                                        rr_s = _eval_pure_ret(e.right, d_i + 1)
+                                        if rr_s is not None and rr_s[1] is not None and rr_s[0] == rr_s[1]:
+                                            sh_r = rr_s[0]
+                                    if is_unsigned_int_type(lt_r) and sh_r is not None and 0 <= sh_r < 64:
+                                        lr_r = _eval_pure_ret(e.left, d_i + 1)
+                                        if lr_r is not None and lr_r[0] >= 0 and lr_r[1] is not None:
+                                            return (lr_r[0] >> sh_r, lr_r[1] >> sh_r)
+                                elif e.op == "-":
+                                    lr_m = _eval_pure_ret(e.left, d_i + 1)
+                                    rr_m = _eval_pure_ret(e.right, d_i + 1)
+                                    if lr_m is not None and rr_m is not None and lr_m[1] is not None and rr_m[1] is not None:
+                                        nlo_m, nhi_m = lr_m[0] - rr_m[1], lr_m[1] - rr_m[0]
+                                        if r_lo <= nlo_m and nhi_m <= r_hi:
+                                            return (nlo_m, nhi_m)
+                                elif e.op == "%":
+                                    rm_r = self._const_int_expr(e.right)
+                                    if rm_r is not None and 1 <= rm_r <= (1 << 31) - 1 and is_unsigned_int_type(self.tc.type_of(e.left)):
+                                        return (0, min(rm_r - 1, r_hi))
+                                elif e.op == "/":
+                                    rm_r = self._const_int_expr(e.right)
+                                    if rm_r is not None and rm_r >= 1 and is_unsigned_int_type(self.tc.type_of(e.left)):
+                                        lr_r = _eval_pure_ret(e.left, d_i + 1)
+                                        if lr_r is not None and lr_r[0] >= 0 and lr_r[1] is not None:
+                                            return (lr_r[0] // rm_r, min(r_hi, lr_r[1] // rm_r))
+                                return (r_lo, r_hi)
+                            return None
+                        pr = _eval_pure_ret(ret_expr, 0)
+                        if pr is not None and pr[1] is not None:
+                            return (max(t_lo, pr[0]), min(t_hi, pr[1]))
         return (t_lo, t_hi)
 
     def _match_arr_len_minus_k(self, expr: Expr) -> Optional[Tuple[str, int]]:
@@ -14565,8 +14645,8 @@ class _C11Codegen:
                             src_ii = parse_int_prim_name(eff_src_ty.name) if isinstance(eff_src_ty, PrimTy) else None
                             if src_ii is not None and src_ii[1] < width:
                                 return f"(({c_t})({val}))"
-                            if width == 64 and src_ii is not None and src_ii[1] == 64:
-                                return f"(({c_t})(uint64_t)({val}))"
+                            if src_ii is not None and src_ii[1] == width and width in (8, 16, 32, 64):
+                                return f"(({c_t})(uint{width}_t)({val}))"
                             return f"(({c_t})zc_rt_sext_i64((uint64_t)({val}), {width}u))"
                         return f"(({c_t})({val}))"
                     if signed:
