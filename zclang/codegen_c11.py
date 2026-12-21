@@ -12701,6 +12701,8 @@ class _C11Codegen:
                     len_c = f"{plan['fixed_n']}u"
                     if already_restr_param and vb.is_fixed_array_ptr:
                         ptr_tmp = vb.c_name
+                    elif not vb.is_fixed_array_ptr and not plan["is_byte_ptr"]:
+                        ptr_tmp = src_ptr
                     else:
                         ptr_tmp = self._fresh_tmp("hp")
                         ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
@@ -12827,6 +12829,8 @@ class _C11Codegen:
                 fh_f = self._get_fn_hoisted_slice(plan["vb"].c_name) if plan["is_dual_slice"] else None
                 if fh_f is not None and not plan["is_byte_ptr"]:
                     ptr_tmp = fh_f[0]
+                elif plan["is_fixed"] and not plan["vb"].is_fixed_array_ptr and not plan["is_byte_ptr"]:
+                    ptr_tmp = plan["raw_ptr_c"]
                 else:
                     ptr_tmp = self._fresh_tmp("hp")
                     restr = "ZC_RESTRICT " if plan["allow_restrict"] else ""
@@ -12866,6 +12870,8 @@ class _C11Codegen:
             fh_f2 = self._get_fn_hoisted_slice(plan["vb"].c_name) if plan["is_dual_slice"] else None
             if fh_f2 is not None and not plan["is_byte_ptr"]:
                 ptr_tmp = fh_f2[0]
+            elif plan["is_fixed"] and not plan["vb"].is_fixed_array_ptr and not plan["is_byte_ptr"]:
+                ptr_tmp = plan["raw_ptr_c"]
             else:
                 ptr_tmp = self._fresh_tmp("hp")
                 restr = "ZC_RESTRICT " if plan["allow_restrict"] else ""

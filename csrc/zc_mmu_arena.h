@@ -105,16 +105,6 @@
 #  endif
 #endif
 
-#ifndef ZC_MMU_NOINLINE
-#  if defined(__GNUC__) || defined(__clang__)
-#    define ZC_MMU_NOINLINE __attribute__((noinline))
-#  elif defined(_MSC_VER)
-#    define ZC_MMU_NOINLINE __declspec(noinline)
-#  else
-#    define ZC_MMU_NOINLINE
-#  endif
-#endif
-
 #ifndef ZC_MMU_LIKELY
 #  if defined(__GNUC__) || defined(__clang__)
 #    define ZC_MMU_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -629,28 +619,6 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
     }
 }
 
-static ZC_MMU_MAYBE_UNUSED ZC_MMU_NOINLINE void zc_mmu_bytecopy_overlap(uint8_t *d, const uint8_t *s, uint32_t dst, uint32_t src, size_t n) {
-    if (dst < src) {
-        memmove(d, s, n);
-        return;
-    }
-    size_t dist = (size_t)(dst - src);
-    if (dist == 1u) {
-        memset(d, s[0], n);
-        return;
-    }
-    memcpy(d, s, dist);
-    size_t done = dist;
-    while (done < n) {
-        size_t chunk = n - done;
-        if (chunk > done) {
-            chunk = done;
-        }
-        memcpy(d + done, d, chunk);
-        done += chunk;
-    }
-}
-
 ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst, uint32_t src, uint64_t n) {
     if (n == 0u) {
         return;
@@ -665,22 +633,45 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst,
     }
     uint8_t *d = b + (uint64_t)dst;
     const uint8_t *s = b + (uint64_t)src;
+    size_t total = (size_t)n;
     if (ZC_MMU_LIKELY((uint64_t)dst + n <= (uint64_t)src || (uint64_t)src + n <= (uint64_t)dst)) {
-        if (n <= 16u) {
-            if (n >= 8u) { memcpy(d, s, 8u); memcpy(d + n - 8u, s + n - 8u, 8u); }
-            else if (n >= 4u) { memcpy(d, s, 4u); memcpy(d + n - 4u, s + n - 4u, 4u); }
-            else if (n >= 2u) { memcpy(d, s, 2u); d[n - 1u] = s[n - 1u]; }
+        if (total <= 16u) {
+            if (total >= 8u) { memcpy(d, s, 8u); memcpy(d + total - 8u, s + total - 8u, 8u); }
+            else if (total >= 4u) { memcpy(d, s, 4u); memcpy(d + total - 4u, s + total - 4u, 4u); }
+            else if (total >= 2u) { memcpy(d, s, 2u); d[total - 1u] = s[total - 1u]; }
             else { d[0] = s[0]; }
             return;
         }
-        if (n <= 32u) {
+        if (total <= 32u) {
             memcpy(d, s, 16u);
-            memcpy(d + n - 16u, s + n - 16u, 16u);
+            memcpy(d + total - 16u, s + total - 16u, 16u);
             return;
         }
-        memcpy(d, s, (size_t)n);
+        for (size_t i = 0u; i + 32u <= total; i += 32u) {
+            memcpy(d + i, s + i, 32u);
+        }
+        memcpy(d + total - 32u, s + total - 32u, 32u);
+    } else if (dst < src) {
+        size_t rem = total;
+        while (rem-- > 0u) {
+            *d++ = *s++;
+        }
     } else {
-        zc_mmu_bytecopy_overlap(d, s, dst, src, (size_t)n);
+        size_t dist = (size_t)(dst - src);
+        if (dist >= 16u) {
+            size_t i = 0u;
+            for (; i + 16u <= total; i += 16u) {
+                memcpy(d + i, s + i, 16u);
+            }
+            for (; i < total; i++) {
+                d[i] = s[i];
+            }
+        } else {
+            size_t rem = total;
+            while (rem-- > 0u) {
+                *d++ = *s++;
+            }
+        }
     }
 }
 
