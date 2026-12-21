@@ -561,17 +561,38 @@ fn _zc_flat_class_size(asz: u64) -> u64 {
     return asz
 }
 
-fn _zc_flat_unlink(m: &_ZcFlatMem, hdr: u32, bin: u32) {
-    nxt: u32 := mmu_ld_u32(hdr +% 16u32)
-    prv: u32 := mmu_ld_u32(hdr +% 20u32)
-    if prv != 0u32 {
-        mmu_st_u32(prv +% 16u32, nxt)
-    } else {
-        mmu_st_u32(m.heap_base +% (bin << 2u32), nxt)
+fn _zc_flat_canary(paddr: u32) -> u64 {
+    return ((u64(paddr) *% 0x9E3779B97F4A7C15u64) ^ 0x5A4343414E415259u64) & 0xFFFFFFFFFFFFFF00u64
+}
+
+fn _zc_flat_push_free(m: &_ZcFlatMem, paddr: u32, bsz: u32) {
+    moff: u32 := paddr -% m.heap_base
+    bin: u32 := _zc_flat_bin_for(u64(bsz))
+    hoff: u32 := bin << 2u32
+    old_h: u32 := mmu_meta_ld_u32(hoff)
+    mmu_meta_st_u32(moff +% 8u32, 0x46524545u32)
+    mmu_meta_st_u32(moff +% 12u32, old_h)
+    mmu_meta_st_u32(hoff, paddr)
+}
+
+fn _zc_flat_q_evict(m: &_ZcFlatMem) {
+    q_head: u32 := mmu_meta_ld_u32(320u32)
+    q_cnt: u32 := mmu_meta_ld_u32(324u32)
+    q_bytes: u32 := mmu_meta_ld_u32(328u32)
+    if q_cnt == 0u32 {
+        return
     }
-    if nxt != 0u32 {
-        mmu_st_u32(nxt +% 20u32, prv)
+    vp: u32 := mmu_meta_ld_u32(64u32 +% (q_head << 2u32))
+    mmu_meta_st_u32(320u32, (q_head +% 1u32) & 63u32)
+    mmu_meta_st_u32(324u32, q_cnt -% 1u32)
+    voff: u32 := vp -% m.heap_base
+    vbsz: u32 := mmu_meta_ld_u32(voff)
+    if mmu_meta_ld_u32(voff +% 8u32) != 0x51554152u32 || mmu_check_zero(vp, u64(vbsz)) == 0u32 {
+        mmu_trap()
+        return
     }
+    mmu_meta_st_u32(328u32, q_bytes -% vbsz)
+    _zc_flat_push_free(m, vp, vbsz)
 }
 
 fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
@@ -579,36 +600,65 @@ fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
     if size > max_span {
         return 0u32
     }
-    req: u64 := (size > 0u64) ? size : 1u64
-    asz: u64 := (req +% 15u64) & (~15u64)
-    if asz < req || asz > max_span {
+    need: u64 := size +% 8u64
+    if need < size || need > max_span {
+        return 0u32
+    }
+    asz: u64 := (need +% 15u64) & (~15u64)
+    if asz < need || asz > max_span {
         return 0u32
     }
     bin: u32 := _zc_flat_bin_for(asz)
     if bin < 15u32 {
         asz = _zc_flat_class_size(asz)
-        head: u32 := mmu_ld_u32(m.heap_base +% (bin << 2u32))
+        hoff: u32 := bin << 2u32
+        head: u32 := mmu_meta_ld_u32(hoff)
         if head != 0u32 {
-            _zc_flat_unlink(m, head, bin)
-            mmu_st_u64(head +% 8u32, 0x5A43414C4C4F4331u64)
-            return head +% 16u32
+            moff: u32 := head -% m.heap_base
+            bsz: u32 := mmu_meta_ld_u32(moff)
+            if mmu_meta_ld_u32(moff +% 8u32) != 0x46524545u32 || mmu_check_zero(head, u64(bsz)) == 0u32 {
+                mmu_trap()
+                return 0u32
+            }
+            nxt: u32 := mmu_meta_ld_u32(moff +% 12u32)
+            mmu_meta_st_u32(hoff, nxt)
+            mmu_meta_st_u32(moff +% 4u32, u32(size))
+            mmu_meta_st_u32(moff +% 8u32, 0x4C495645u32)
+            mmu_meta_st_u32(moff +% 12u32, 0u32)
+            mmu_st_u64(head +% u32(size), _zc_flat_canary(head))
+            return head
         }
     } else {
-        cur: u32 := mmu_ld_u32(m.heap_base +% 60u32)
+        prev_p: u32 := 0u32
+        cur: u32 := mmu_meta_ld_u32(60u32)
         for _lf in 0..64 {
             if cur == 0u32 {
                 stop
             }
-            bsz: u64 := mmu_ld_u64(cur)
-            if bsz >= asz {
-                _zc_flat_unlink(m, cur, 15u32)
-                mmu_st_u64(cur +% 8u32, 0x5A43414C4C4F4331u64)
-                return cur +% 16u32
+            moff: u32 := cur -% m.heap_base
+            bsz: u32 := mmu_meta_ld_u32(moff)
+            nxt: u32 := mmu_meta_ld_u32(moff +% 12u32)
+            if u64(bsz) >= asz {
+                if mmu_meta_ld_u32(moff +% 8u32) != 0x46524545u32 || mmu_check_zero(cur, u64(bsz)) == 0u32 {
+                    mmu_trap()
+                    return 0u32
+                }
+                if prev_p == 0u32 {
+                    mmu_meta_st_u32(60u32, nxt)
+                } else {
+                    mmu_meta_st_u32((prev_p -% m.heap_base) +% 12u32, nxt)
+                }
+                mmu_meta_st_u32(moff +% 4u32, u32(size))
+                mmu_meta_st_u32(moff +% 8u32, 0x4C495645u32)
+                mmu_meta_st_u32(moff +% 12u32, 0u32)
+                mmu_st_u64(cur +% u32(size), _zc_flat_canary(cur))
+                return cur
             }
-            cur = mmu_ld_u32(cur +% 16u32)
+            prev_p = cur
+            cur = nxt
         }
     }
-    next_end: u64 := u64(m.heap_ptr) +% 16u64 +% asz
+    next_end: u64 := u64(m.heap_ptr) +% asz
     if next_end < u64(m.heap_ptr) || next_end > u64(m.heap_max) {
         return 0u32
     }
@@ -625,11 +675,15 @@ fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
         }
         m.heap_end = u32(grow_to)
     }
-    hdr: u32 := m.heap_ptr
-    mmu_st_u64(hdr, asz)
-    mmu_st_u64(hdr +% 8u32, 0x5A43414C4C4F4331u64)
+    paddr: u32 := m.heap_ptr
+    moff: u32 := paddr -% m.heap_base
     m.heap_ptr = u32(next_end)
-    return hdr +% 16u32
+    mmu_meta_st_u32(moff, u32(asz))
+    mmu_meta_st_u32(moff +% 4u32, u32(size))
+    mmu_meta_st_u32(moff +% 8u32, 0x4C495645u32)
+    mmu_meta_st_u32(moff +% 12u32, 0u32)
+    mmu_st_u64(paddr +% u32(size), _zc_flat_canary(paddr))
+    return paddr
 }
 
 #[noinline]
@@ -651,51 +705,44 @@ fn _zc_flat_free(m: &_ZcFlatMem, paddr: u32) {
     if paddr == 0u32 {
         return
     }
-    min_hdr: u32 := m.heap_base +% 64u32
-    min_p: u32 := min_hdr +% 16u32
+    min_p: u32 := m.heap_base +% 512u32
     if paddr < min_p || paddr >= m.heap_ptr || (paddr & 15u32) != 0u32 {
         mmu_trap()
         return
     }
-    hdr: u32 := paddr -% 16u32
-    bsz: u64 := mmu_ld_u64(hdr)
-    tag: u64 := mmu_ld_u64(hdr +% 8u32)
-    if tag != 0x5A43414C4C4F4331u64 || bsz < 16u64 || (bsz & 15u64) != 0u64 || (u64(paddr) +% bsz) > u64(m.heap_ptr) {
+    moff: u32 := paddr -% m.heap_base
+    bsz: u32 := mmu_meta_ld_u32(moff)
+    req: u32 := mmu_meta_ld_u32(moff +% 4u32)
+    st: u32 := mmu_meta_ld_u32(moff +% 8u32)
+    if st != 0x4C495645u32 || bsz < 16u32 || (bsz & 15u32) != 0u32 || req > (bsz -% 8u32) || (u64(paddr) +% u64(bsz)) > u64(m.heap_ptr) {
         mmu_trap()
         return
     }
-    mmu_st_u64(hdr +% 8u32, 0x5A43465245453030u64)
-    if (u64(paddr) +% bsz) == u64(m.heap_ptr) {
-        m.heap_ptr = hdr
-        for _rw in 0..256 {
-            if m.heap_ptr <= min_hdr {
-                stop
-            }
-            prev_bsz: u64 := mmu_ld_u64(m.heap_ptr -% 8u32)
-            avail: u64 := u64(m.heap_ptr -% min_hdr)
-            if prev_bsz < 16u64 || (prev_bsz & 15u64) != 0u64 || (prev_bsz +% 16u64) > avail {
-                stop
-            }
-            prev_hdr: u32 := m.heap_ptr -% 16u32 -% u32(prev_bsz)
-            if mmu_ld_u64(prev_hdr) == prev_bsz && mmu_ld_u64(prev_hdr +% 8u32) == 0x5A43465245453030u64 {
-                _zc_flat_unlink(m, prev_hdr, _zc_flat_bin_for(prev_bsz))
-                m.heap_ptr = prev_hdr
-            } else {
-                stop
-            }
-        }
+    if mmu_ld_u64(paddr +% req) != _zc_flat_canary(paddr) {
+        mmu_trap()
         return
     }
-    mmu_st_u64(paddr +% u32(bsz) -% 8u32, bsz)
-    bin: u32 := _zc_flat_bin_for(bsz)
-    head_off: u32 := m.heap_base +% (bin << 2u32)
-    old_head: u32 := mmu_ld_u32(head_off)
-    mmu_st_u32(paddr, old_head)
-    mmu_st_u32(paddr +% 4u32, 0u32)
-    if old_head != 0u32 {
-        mmu_st_u32(old_head +% 20u32, hdr)
+    mmu_memset(paddr, 0u8, u64(bsz))
+    if bsz > 4194304u32 {
+        _zc_flat_push_free(m, paddr, bsz)
+        return
     }
-    mmu_st_u32(head_off, hdr)
+    for _ev in 0..64 {
+        q_cnt: u32 := mmu_meta_ld_u32(324u32)
+        q_bytes: u32 := mmu_meta_ld_u32(328u32)
+        if q_cnt < 64u32 && (u64(q_bytes) +% u64(bsz)) <= 4194304u64 {
+            stop
+        }
+        _zc_flat_q_evict(m)
+    }
+    q_head: u32 := mmu_meta_ld_u32(320u32)
+    q_cnt2: u32 := mmu_meta_ld_u32(324u32)
+    q_bytes2: u32 := mmu_meta_ld_u32(328u32)
+    tail: u32 := (q_head +% q_cnt2) & 63u32
+    mmu_meta_st_u32(moff +% 8u32, 0x51554152u32)
+    mmu_meta_st_u32(64u32 +% (tail << 2u32), paddr)
+    mmu_meta_st_u32(324u32, q_cnt2 +% 1u32)
+    mmu_meta_st_u32(328u32, q_bytes2 +% bsz)
 }
 
 #[noinline]
@@ -711,29 +758,37 @@ fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u32, new_size: u64) -> u32 {
     if new_size > max_span {
         return 0u32
     }
-    min_p: u32 := m.heap_base +% 80u32
+    min_p: u32 := m.heap_base +% 512u32
     if paddr < min_p || paddr >= m.heap_ptr || (paddr & 15u32) != 0u32 {
         mmu_trap()
         return 0u32
     }
-    hdr: u32 := paddr -% 16u32
-    old_sz: u64 := mmu_ld_u64(hdr)
-    tag: u64 := mmu_ld_u64(hdr +% 8u32)
-    if tag != 0x5A43414C4C4F4331u64 || old_sz < 16u64 || (old_sz & 15u64) != 0u64 || (u64(paddr) +% old_sz) > u64(m.heap_ptr) {
+    moff: u32 := paddr -% m.heap_base
+    bsz: u32 := mmu_meta_ld_u32(moff)
+    old_req: u32 := mmu_meta_ld_u32(moff +% 4u32)
+    st: u32 := mmu_meta_ld_u32(moff +% 8u32)
+    if st != 0x4C495645u32 || bsz < 16u32 || (bsz & 15u32) != 0u32 || old_req > (bsz -% 8u32) || (u64(paddr) +% u64(bsz)) > u64(m.heap_ptr) {
         mmu_trap()
         return 0u32
     }
-    if new_size <= old_sz {
+    if mmu_ld_u64(paddr +% old_req) != _zc_flat_canary(paddr) {
+        mmu_trap()
+        return 0u32
+    }
+    need: u64 := new_size +% 8u64
+    if need >= new_size && need <= u64(bsz) {
+        mmu_meta_st_u32(moff +% 4u32, u32(new_size))
+        mmu_st_u64(paddr +% u32(new_size), _zc_flat_canary(paddr))
         return paddr
     }
-    if (u64(paddr) +% old_sz) == u64(m.heap_ptr) {
-        asz: u64 := (new_size +% 15u64) & (~15u64)
+    if need >= new_size && need <= max_span && (u64(paddr) +% u64(bsz)) == u64(m.heap_ptr) {
+        asz: u64 := (need +% 15u64) & (~15u64)
         bin: u32 := _zc_flat_bin_for(asz)
         if bin < 15u32 {
             asz = _zc_flat_class_size(asz)
         }
-        next_end: u64 := u64(hdr) +% 16u64 +% asz
-        if asz >= new_size && next_end >= u64(hdr) && next_end <= u64(m.heap_max) {
+        next_end: u64 := u64(paddr) +% asz
+        if asz >= need && next_end >= u64(paddr) && next_end <= u64(m.heap_max) {
             if next_end > u64(m.heap_end) {
                 grow_to: u64 := (next_end +% 65535u64) & (~65535u64)
                 if grow_to < next_end {
@@ -747,8 +802,10 @@ fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u32, new_size: u64) -> u32 {
                 }
                 m.heap_end = u32(grow_to)
             }
-            mmu_st_u64(hdr, asz)
+            mmu_meta_st_u32(moff, u32(asz))
+            mmu_meta_st_u32(moff +% 4u32, u32(new_size))
             m.heap_ptr = u32(next_end)
+            mmu_st_u64(paddr +% u32(new_size), _zc_flat_canary(paddr))
             return paddr
         }
     }
@@ -756,7 +813,7 @@ fn _zc_flat_realloc(m: &_ZcFlatMem, paddr: u32, new_size: u64) -> u32 {
     if dst == 0u32 {
         return 0u32
     }
-    n: u64 := (old_sz < new_size) ? old_sz : new_size
+    n: u64 := (u64(old_req) < new_size) ? u64(old_req) : new_size
     mmu_memcpy(dst, paddr, n)
     _zc_flat_free(m, paddr)
     return dst
@@ -3057,7 +3114,7 @@ class FlatLifter:
 
         # Post-SROA RuntimeCaps: omit MMU arena init/close if no emitted body accesses linear memory
         _mmu_use_re = re.compile(
-            r"\b(?:mmu_(?:ld_|st_|memcpy|memmove|memset|memcmp)"
+            r"\b(?:mmu_(?:ld_|st_|memcpy|memmove|memset|memcmp|meta_|check_zero)"
             r"|_zc_flat_(?:alloca|malloc|calloc|realloc|free|memcpy|memmove|memset|memcmp|str|ld_|st_|fmt_))"
         )
         uses_mmu = bool(self.globals or self.global_inits or self.str_pool) or any(
@@ -3069,7 +3126,7 @@ class FlatLifter:
         init_stmt = f"mmu_arena_init_sized({stack_sz}u32, {init_heap_sz}u32)" if uses_mmu else ""
         mem_init = (
             f"_m: _ZcFlatMem := _ZcFlatMem {{ sp: {self.static_cursor}u32, stack_limit: {stack_limit}u32, "
-            f"heap_base: {heap_base}u32, heap_ptr: {heap_base + 64}u32, "
+            f"heap_base: {heap_base}u32, heap_ptr: {heap_base + 512}u32, "
             f"heap_end: {heap_end}u32, heap_max: {heap_max}u32 }}"
         )
         patched_blocks: List[str] = []

@@ -111,6 +111,7 @@
 #define ZC_MMU_STACK_SIZE      ((size_t)196608u)               /* 192 KiB -> 0x40000 */
 #define ZC_MMU_HEAP_BASE       ((size_t)327680u)               /* 0x00050000 */
 #define ZC_MMU_HEAP_SIZE       ((size_t)720896u)               /* 704 KiB -> 0x100000 */
+#define ZC_MMU_META_RESERVE    ((size_t)UINT64_C(536870912))   /* 512 MiB out-of-line metadata */
 
 #ifdef __cplusplus
 extern "C" {
@@ -127,8 +128,12 @@ extern "C" {
 #endif
 
 static ZC_MMU_MAYBE_UNUSED uint8_t *zc_mmu_arena_base_ptr = NULL;
+static ZC_MMU_MAYBE_UNUSED uint8_t *zc_mmu_meta_ptr = NULL;
+static ZC_MMU_MAYBE_UNUSED uint32_t g_zc_mmu_heap_base = 0u;
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_lo = 0u;
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_hi = 0u;
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_meta_lo = 0u;
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_meta_hi = 0u;
 
 #if defined(_WIN32)
 static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_veh_installed = 0;
@@ -140,7 +145,9 @@ static ZC_MMU_COLD_NOINLINE LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS
         uintptr_t addr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
         uintptr_t lo = ZC_MMU_PTR_LOAD(&g_zc_mmu_lo);
         uintptr_t hi = ZC_MMU_PTR_LOAD(&g_zc_mmu_hi);
-        if (lo != 0u && addr >= lo && addr < hi) {
+        uintptr_t mlo = ZC_MMU_PTR_LOAD(&g_zc_mmu_meta_lo);
+        uintptr_t mhi = ZC_MMU_PTR_LOAD(&g_zc_mmu_meta_hi);
+        if ((lo != 0u && addr >= lo && addr < hi) || (mlo != 0u && addr >= mlo && addr < mhi)) {
             static const char msg[] = "zclang runtime trap: mmu guard fault\n";
             DWORD written = 0u;
             HANDLE herr = GetStdHandle(STD_ERROR_HANDLE);
@@ -160,7 +167,9 @@ static ZC_MMU_COLD_NOINLINE void zc_mmu_sig_handler(int sig, siginfo_t *si, void
     uintptr_t addr = si ? (uintptr_t)si->si_addr : 0u;
     uintptr_t lo = ZC_MMU_PTR_LOAD(&g_zc_mmu_lo);
     uintptr_t hi = ZC_MMU_PTR_LOAD(&g_zc_mmu_hi);
-    if (lo != 0u && addr >= lo && addr < hi) {
+    uintptr_t mlo = ZC_MMU_PTR_LOAD(&g_zc_mmu_meta_lo);
+    uintptr_t mhi = ZC_MMU_PTR_LOAD(&g_zc_mmu_meta_hi);
+    if ((lo != 0u && addr >= lo && addr < hi) || (mlo != 0u && addr >= mlo && addr < mhi)) {
         static const char msg[] = "zclang runtime trap: mmu guard fault\n";
         ssize_t w = write(STDERR_FILENO, msg, sizeof(msg) - 1u);
         if (w < 0) {
@@ -202,29 +211,37 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NORETURN void zc_mmu_trap(void) {
 }
 
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_close(void) {
-    if (zc_mmu_arena_base_ptr == NULL) {
+    if (zc_mmu_arena_base_ptr == NULL && zc_mmu_meta_ptr == NULL) {
         return;
     }
     uint8_t *base = zc_mmu_arena_base_ptr;
-    uint8_t *raw = base - ZC_MMU_UNDERFLOW_GUARD;
+    uint8_t *meta = zc_mmu_meta_ptr;
+    uint8_t *raw = base ? (base - ZC_MMU_UNDERFLOW_GUARD) : NULL;
     ZC_MMU_SIGNAL_FENCE();
     zc_mmu_arena_base_ptr = NULL;
+    zc_mmu_meta_ptr = NULL;
+    g_zc_mmu_heap_base = 0u;
     ZC_MMU_PTR_STORE(&g_zc_mmu_lo, 0u);
     ZC_MMU_PTR_STORE(&g_zc_mmu_hi, 0u);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_lo, 0u);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_hi, 0u);
     ZC_MMU_SIGNAL_FENCE();
 #if defined(_WIN32)
-    (void)VirtualFree(raw, 0u, MEM_RELEASE);
+    if (meta != NULL) { (void)VirtualFree(meta, 0u, MEM_RELEASE); }
+    if (raw != NULL) { (void)VirtualFree(raw, 0u, MEM_RELEASE); }
 #else
-    (void)munmap(raw, ZC_MMU_TOTAL_RESERVE);
+    if (meta != NULL) { (void)munmap(meta, ZC_MMU_META_RESERVE); }
+    if (raw != NULL) { (void)munmap(raw, ZC_MMU_TOTAL_RESERVE); }
 #endif
 }
 
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init_sized(uint32_t stack_bytes, uint32_t heap_bytes) {
-    if (zc_mmu_arena_base_ptr != NULL) {
+    if (zc_mmu_arena_base_ptr != NULL || zc_mmu_meta_ptr != NULL) {
         zc_mmu_arena_close();
     }
     if (stack_bytes < 65536u || heap_bytes < 65536u ||
-        (stack_bytes & 0xFFFFu) != 0u || (heap_bytes & 0xFFFFu) != 0u) {
+        (stack_bytes & 0xFFFFu) != 0u || (heap_bytes & 0xFFFFu) != 0u ||
+        (size_t)heap_bytes > ZC_MMU_META_RESERVE) {
         zc_mmu_arena_fail("zclang runtime trap: invalid mmu arena section sizes\n");
     }
     uint64_t heap_base64 = (uint64_t)ZC_MMU_STACK_BASE + (uint64_t)stack_bytes + (uint64_t)65536u;
@@ -247,16 +264,28 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init_sized(uin
     if (p == NULL) {
         zc_mmu_arena_fail("zclang runtime trap: mmu VirtualAlloc reserve failed\n");
     }
+    void *mp = VirtualAlloc(NULL, ZC_MMU_META_RESERVE, MEM_RESERVE, PAGE_NOACCESS);
+    if (mp == NULL) {
+        (void)VirtualFree(p, 0u, MEM_RELEASE);
+        zc_mmu_arena_fail("zclang runtime trap: mmu metadata VirtualAlloc reserve failed\n");
+    }
     uint8_t *raw = (uint8_t *)p;
     uint8_t *base = raw + ZC_MMU_UNDERFLOW_GUARD;
+    uint8_t *meta = (uint8_t *)mp;
     if (VirtualAlloc(base + ZC_MMU_STACK_BASE, (size_t)stack_bytes, MEM_COMMIT, PAGE_READWRITE) == NULL ||
-        VirtualAlloc(base + heap_base, (size_t)heap_bytes, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        VirtualAlloc(base + heap_base, (size_t)heap_bytes, MEM_COMMIT, PAGE_READWRITE) == NULL ||
+        VirtualAlloc(meta, (size_t)heap_bytes, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        (void)VirtualFree(meta, 0u, MEM_RELEASE);
         (void)VirtualFree(raw, 0u, MEM_RELEASE);
         zc_mmu_arena_fail("zclang runtime trap: mmu VirtualAlloc commit failed\n");
     }
+    g_zc_mmu_heap_base = (uint32_t)heap_base;
     ZC_MMU_PTR_STORE(&g_zc_mmu_lo, (uintptr_t)raw);
     ZC_MMU_PTR_STORE(&g_zc_mmu_hi, (uintptr_t)raw + ZC_MMU_TOTAL_RESERVE);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_lo, (uintptr_t)meta);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_hi, (uintptr_t)meta + ZC_MMU_META_RESERVE);
     zc_mmu_arena_base_ptr = base;
+    zc_mmu_meta_ptr = meta;
     ZC_MMU_SIGNAL_FENCE();
 #else
     long raw_pgsz = sysconf(_SC_PAGESIZE);
@@ -288,16 +317,35 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init_sized(uin
     if (p == MAP_FAILED) {
         zc_mmu_arena_fail("zclang runtime trap: mmu mmap reserve failed\n");
     }
+    void *mp = mmap(
+        NULL,
+        ZC_MMU_META_RESERVE,
+        PROT_NONE,
+        MAP_PRIVATE | ZC_MMU_MAP_ANON | ZC_MMU_MAP_NORESERVE,
+        -1,
+        0
+    );
+    if (mp == MAP_FAILED) {
+        (void)munmap(p, ZC_MMU_TOTAL_RESERVE);
+        zc_mmu_arena_fail("zclang runtime trap: mmu metadata mmap reserve failed\n");
+    }
     uint8_t *raw = (uint8_t *)p;
     uint8_t *base = raw + ZC_MMU_UNDERFLOW_GUARD;
+    uint8_t *meta = (uint8_t *)mp;
     if (mprotect(base + ZC_MMU_STACK_BASE, (size_t)stack_bytes, PROT_READ | PROT_WRITE) != 0 ||
-        mprotect(base + heap_base, (size_t)heap_bytes, PROT_READ | PROT_WRITE) != 0) {
+        mprotect(base + heap_base, (size_t)heap_bytes, PROT_READ | PROT_WRITE) != 0 ||
+        mprotect(meta, (size_t)heap_bytes, PROT_READ | PROT_WRITE) != 0) {
+        (void)munmap(meta, ZC_MMU_META_RESERVE);
         (void)munmap(raw, ZC_MMU_TOTAL_RESERVE);
         zc_mmu_arena_fail("zclang runtime trap: mmu mprotect commit failed\n");
     }
+    g_zc_mmu_heap_base = (uint32_t)heap_base;
     ZC_MMU_PTR_STORE(&g_zc_mmu_lo, (uintptr_t)raw);
     ZC_MMU_PTR_STORE(&g_zc_mmu_hi, (uintptr_t)raw + ZC_MMU_TOTAL_RESERVE);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_lo, (uintptr_t)meta);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_hi, (uintptr_t)meta + ZC_MMU_META_RESERVE);
     zc_mmu_arena_base_ptr = base;
+    zc_mmu_meta_ptr = meta;
     ZC_MMU_SIGNAL_FENCE();
 #endif
 }
@@ -307,26 +355,23 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init(void) {
 }
 
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE uint32_t zc_mmu_arena_grow_heap(uint32_t cur_end, uint32_t new_end) {
-    if (zc_mmu_arena_base_ptr == NULL || new_end <= cur_end ||
+    if (zc_mmu_arena_base_ptr == NULL || zc_mmu_meta_ptr == NULL ||
+        new_end <= cur_end || cur_end < g_zc_mmu_heap_base ||
         (cur_end & 0xFFFFu) != 0u || (new_end & 0xFFFFu) != 0u ||
-        (uint64_t)new_end > UINT64_C(0xFFFF0000)) {
+        (uint64_t)new_end > UINT64_C(0xFFFF0000) ||
+        (size_t)(new_end - g_zc_mmu_heap_base) > ZC_MMU_META_RESERVE) {
         return 0u;
     }
+    size_t mcur = (size_t)(cur_end - g_zc_mmu_heap_base);
+    size_t delta = (size_t)(new_end - cur_end);
 #if defined(_WIN32)
-    return VirtualAlloc(
-               zc_mmu_arena_base_ptr + (size_t)cur_end,
-               (size_t)(new_end - cur_end),
-               MEM_COMMIT,
-               PAGE_READWRITE
-           ) != NULL
+    return (VirtualAlloc(zc_mmu_arena_base_ptr + (size_t)cur_end, delta, MEM_COMMIT, PAGE_READWRITE) != NULL &&
+            VirtualAlloc(zc_mmu_meta_ptr + mcur, delta, MEM_COMMIT, PAGE_READWRITE) != NULL)
                ? 1u
                : 0u;
 #else
-    return mprotect(
-               zc_mmu_arena_base_ptr + (size_t)cur_end,
-               (size_t)(new_end - cur_end),
-               PROT_READ | PROT_WRITE
-           ) == 0
+    return (mprotect(zc_mmu_arena_base_ptr + (size_t)cur_end, delta, PROT_READ | PROT_WRITE) == 0 &&
+            mprotect(zc_mmu_meta_ptr + mcur, delta, PROT_READ | PROT_WRITE) == 0)
                ? 1u
                : 0u;
 #endif
@@ -511,6 +556,43 @@ ZC_MMU_ALWAYS_INLINE int32_t zc_mmu_memcmp(const uint8_t * ZC_RESTRICT b, uint32
         zc_mmu_trap();
     }
     return (int32_t)memcmp(b + (uint64_t)a, b + (uint64_t)c, (size_t)n);
+}
+
+ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_meta_ld_u32(uint32_t off) {
+    if (zc_mmu_meta_ptr == NULL || (uint64_t)off + 4u > (uint64_t)ZC_MMU_META_RESERVE) {
+        zc_mmu_trap();
+    }
+    uint32_t v;
+    memcpy(&v, zc_mmu_meta_ptr + (uint64_t)off, sizeof(v));
+    return v;
+}
+
+ZC_MMU_ALWAYS_INLINE void zc_mmu_meta_st_u32(uint32_t off, uint32_t val) {
+    if (zc_mmu_meta_ptr == NULL || (uint64_t)off + 4u > (uint64_t)ZC_MMU_META_RESERVE) {
+        zc_mmu_trap();
+    }
+    memcpy(zc_mmu_meta_ptr + (uint64_t)off, &val, sizeof(val));
+}
+
+ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, uint32_t off, uint64_t n) {
+    if (n == 0u) {
+        return 1u;
+    }
+    if (n > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)off) {
+        zc_mmu_trap();
+    }
+    const uint8_t *p = b + (uint64_t)off;
+    uint64_t acc = 0u;
+    uint64_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t w;
+        memcpy(&w, p + i, sizeof(w));
+        acc |= w;
+    }
+    for (; i < n; i++) {
+        acc |= (uint64_t)p[i];
+    }
+    return acc == 0u ? 1u : 0u;
 }
 
 #ifdef __cplusplus

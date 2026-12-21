@@ -4466,7 +4466,7 @@ class _C11Codegen:
                 if ct is not None and ct.kind == "builtin" and (
                     ct.name.startswith("mmu_ld_")
                     or ct.name.startswith("mmu_st_")
-                    or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_memset", "mmu_memcmp")
+                    or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_memset", "mmu_memcmp", "mmu_meta_ld_u32", "mmu_meta_st_u32", "mmu_check_zero")
                 ):
                     return True
                 stack.append(cur.callee)
@@ -16981,6 +16981,24 @@ class _C11Codegen:
             a1 = self._emit_expr(expr.args[1])
             a2 = self._emit_expr(expr.args[2])
             return f"zc_mmu_memcmp(zc_mmu_b, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}))"
+
+        if bname == "mmu_meta_ld_u32":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_mmu_meta_ld_u32((uint32_t)({a0}))"
+
+        if bname == "mmu_meta_st_u32":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_meta_st_u32((uint32_t)({a0}), (uint32_t)({a1}));")
+            return "0u"
+
+        if bname == "mmu_check_zero":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mmu_check_zero(zc_mmu_b, (uint32_t)({a0}), (uint64_t)({a1}))"
 
         if bname == "f64_to_bits":
             a0 = self._emit_expr(expr.args[0])

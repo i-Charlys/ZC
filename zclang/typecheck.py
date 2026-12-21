@@ -474,6 +474,9 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "mmu_memmove",
         "mmu_memset",
         "mmu_memcmp",
+        "mmu_meta_ld_u32",
+        "mmu_meta_st_u32",
+        "mmu_check_zero",
         "f64_to_bits",
         "f64_from_bits",
     }
@@ -6981,6 +6984,41 @@ class TypeChecker:
                 self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], U64_TY))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, I32_TY)
+
+            if name == "mmu_meta_ld_u32":
+                if len(expr.args) != 1:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 1 argument (off: u32), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U32_TY)
+
+            if name == "mmu_meta_st_u32":
+                if len(expr.args) != 2:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 2 arguments (off: u32, val: u32), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U32_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, UNIT_TY)
+
+            if name == "mmu_check_zero":
+                if len(expr.args) != 2:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 2 arguments (off: u32, n: u64), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U32_TY)
 
             if name in ("f64_to_bits", "f64_from_bits"):
                 if len(expr.args) != 1:

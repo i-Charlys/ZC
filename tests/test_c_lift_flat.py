@@ -1056,6 +1056,52 @@ int main(void) {{
     _check_flat_parity("m2_ieee754_exact_strtod_fmt", src)
 
 
+def test_flat_rang4_ool_meta_canary_and_waf() -> None:
+    _check_flat_trap(
+        "rang4_1byte_heap_oob_canary",
+        """
+#include <stdlib.h>
+int main(void) {
+    unsigned char *p = (unsigned char *)malloc(10);
+    p[10] = 0x41u;
+    free(p);
+    return 0;
+}
+""",
+    )
+    _check_flat_trap(
+        "rang4_waf_quarantine_eviction",
+        """
+#include <stdlib.h>
+int main(void) {
+    unsigned char *victim = (unsigned char *)malloc(32);
+    free(victim);
+    victim[3] = 0x5Au;
+    for (int i = 0; i < 70; i++) {
+        void *tmp = malloc(32);
+        free(tmp);
+    }
+    return 0;
+}
+""",
+    )
+    _check_flat_trap(
+        "rang4_forged_inline_header_rejected",
+        """
+#include <stdint.h>
+#include <stdlib.h>
+int main(void) {
+    unsigned char *p = (unsigned char *)malloc(32);
+    uint64_t *fake = (uint64_t *)(p + 16);
+    fake[-2] = 16u;
+    fake[-1] = 0x5A43414C4C4F4331ULL;
+    free(fake);
+    return 0;
+}
+""",
+    )
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1072,6 +1118,7 @@ def main() -> int:
         test_flat_wave1_rangs_1_2_3,
         test_flat_p0_fail_closed_and_bitcasts,
         test_flat_ieee754_exact_strtod_and_fmt,
+        test_flat_rang4_ool_meta_canary_and_waf,
     ]
     for fn in tests:
         fn()
