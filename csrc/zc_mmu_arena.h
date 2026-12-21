@@ -717,6 +717,20 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_meta_st_u32(uint32_t off, uint32_t val) {
     mp[off >> 2] = val;
 }
 
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE uint32_t zc_mmu_check_zero_slow(const uint8_t *p, uint64_t n) {
+    uint64_t acc = 0u;
+    uint64_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t w;
+        memcpy(&w, p + i, sizeof(w));
+        acc |= w;
+    }
+    for (; i < n; i++) {
+        acc |= (uint64_t)p[i];
+    }
+    return acc == 0u ? 1u : 0u;
+}
+
 ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, uint32_t off, uint64_t n) {
     if (n == 0u) {
         return 1u;
@@ -736,6 +750,16 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, u
         return ((w0 | w1) | (w2 | w3) | (w4 | w5) | (w6 | w7)) == 0u ? 1u : 0u;
     }
 #endif
+    if (n == 48u) {
+        uint64_t w0, w1, w2, w3, w4, w5;
+        memcpy(&w0, p + 0u, 8u);
+        memcpy(&w1, p + 8u, 8u);
+        memcpy(&w2, p + 16u, 8u);
+        memcpy(&w3, p + 24u, 8u);
+        memcpy(&w4, p + 32u, 8u);
+        memcpy(&w5, p + 40u, 8u);
+        return ((w0 | w1) | (w2 | w3) | (w4 | w5)) == 0u ? 1u : 0u;
+    }
     if (n == 32u) {
         uint64_t w0, w1, w2, w3;
         memcpy(&w0, p + 0u, 8u);
@@ -744,17 +768,25 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, u
         memcpy(&w3, p + 24u, 8u);
         return ((w0 | w1) | (w2 | w3)) == 0u ? 1u : 0u;
     }
-    uint64_t acc = 0u;
-    uint64_t i = 0u;
-    for (; i + 8u <= n; i += 8u) {
-        uint64_t w;
-        memcpy(&w, p + i, sizeof(w));
-        acc |= w;
+    if (n == 16u) {
+        uint64_t w0, w1;
+        memcpy(&w0, p + 0u, 8u);
+        memcpy(&w1, p + 8u, 8u);
+        return (w0 | w1) == 0u ? 1u : 0u;
     }
-    for (; i < n; i++) {
-        acc |= (uint64_t)p[i];
+    if (n == 64u) {
+        uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+        memcpy(&w0, p + 0u, 8u);
+        memcpy(&w1, p + 8u, 8u);
+        memcpy(&w2, p + 16u, 8u);
+        memcpy(&w3, p + 24u, 8u);
+        memcpy(&w4, p + 32u, 8u);
+        memcpy(&w5, p + 40u, 8u);
+        memcpy(&w6, p + 48u, 8u);
+        memcpy(&w7, p + 56u, 8u);
+        return ((w0 | w1) | (w2 | w3) | (w4 | w5) | (w6 | w7)) == 0u ? 1u : 0u;
     }
-    return acc == 0u ? 1u : 0u;
+    return zc_mmu_check_zero_slow(p, n);
 }
 
 #ifdef __cplusplus

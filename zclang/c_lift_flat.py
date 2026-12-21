@@ -660,6 +660,7 @@ fn _zc_flat_malloc_slow(m: &_ZcFlatMem, size: u64, asz: u64, bin: u32) -> u32 {
     return paddr
 }
 
+#[always_inline]
 fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
     max_span: u64 := u64(m.heap_max -% m.heap_base)
     if size > max_span {
@@ -681,7 +682,7 @@ fn _zc_flat_malloc(m: &_ZcFlatMem, size: u64) -> u32 {
         if head != 0u32 {
             moff: u32 := head -% m.heap_base
             bsz: u32 := mmu_meta_ld_u32(moff)
-            if mmu_meta_ld_u32(moff +% 8u32) != 0x46524545u32 || mmu_check_zero(head, u64(bsz)) == 0u32 {
+            if bsz != u32(asz) || mmu_meta_ld_u32(moff +% 8u32) != 0x46524545u32 || mmu_check_zero(head, asz) == 0u32 {
                 mmu_trap()
                 return 0u32
             }
@@ -3307,6 +3308,94 @@ class FlatLifter:
             em = _FlatFnEmitter(self, orig_fn, const_fn_params=cfp, const_vtable_params=cvt, spec_name=sf_name)
             body_blocks.append(em.emit())
 
+        # Dead `_m: &_ZcFlatMem` parameter elimination (pure non-address-taken non-SCC functions)
+        def _strip_quoted(txt: str) -> str:
+            return re.sub(r'b?"(?:\\.|[^"\\])*"', '""', txt)
+
+        def _split_fn_header(blk: str) -> Tuple[int, Optional[str]]:
+            ls = blk.splitlines()
+            for hi, ln in enumerate(ls):
+                m_fn = re.match(r"^fn\s+([A-Za-z_][A-Za-z0-9_]*)\(_m:\s*&_ZcFlatMem\b", ln)
+                if m_fn is not None:
+                    return hi, m_fn.group(1)
+            return -1, None
+
+        excluded_m = (
+            {"main"}
+            | {_safe_id(fn) for fn in self.addr_taken_funcs}
+            | {_safe_id(fn) for fn in self.fn_to_scc}
+        )
+        m_cands: Dict[str, Tuple[int, int]] = {}
+        for bi, blk in enumerate(body_blocks):
+            hi, fn_nm = _split_fn_header(blk)
+            if (
+                fn_nm is not None
+                and fn_nm not in excluded_m
+                and not fn_nm.startswith("_zc_flat_")
+                and not fn_nm.startswith("_zc_scc_")
+            ):
+                m_cands[fn_nm] = (bi, hi)
+        if m_cands:
+            m_edges: Dict[str, Set[str]] = {fn_nm: set() for fn_nm in m_cands}
+            needs_m: Set[str] = set()
+            _call_m_re = re.compile(r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\(\s*&?_m\s*(?:,|\))")
+            _m_tok_re = re.compile(r"\b_m\b")
+            for fn_nm, (bi, hi) in m_cands.items():
+                body_lines = body_blocks[bi].splitlines()[hi + 1 :]
+                body_no_q = _strip_quoted("\n".join(body_lines))
+                stripped_parts: List[str] = []
+                last_pos = 0
+                for cm in _call_m_re.finditer(body_no_q):
+                    callee_nm = cm.group(1)
+                    if callee_nm in m_cands:
+                        m_edges[fn_nm].add(callee_nm)
+                        stripped_parts.append(body_no_q[last_pos : cm.start()])
+                        stripped_parts.append(f"{callee_nm}(")
+                        last_pos = cm.end()
+                stripped_parts.append(body_no_q[last_pos:])
+                if _m_tok_re.search("".join(stripped_parts)) is not None:
+                    needs_m.add(fn_nm)
+            changed_m = True
+            while changed_m:
+                changed_m = False
+                for fn_nm, callees in m_edges.items():
+                    if fn_nm not in needs_m and any(c in needs_m for c in callees):
+                        needs_m.add(fn_nm)
+                        changed_m = True
+            drop_m = set(m_cands.keys()) - needs_m
+            if drop_m:
+                _drop_alt = "|".join(re.escape(nm) for nm in sorted(drop_m, key=len, reverse=True))
+                _drop_call_comma_re = re.compile(rf"(?<![.\w])({_drop_alt})\(\s*&?_m\s*,\s*")
+                _drop_call_solo_re = re.compile(rf"(?<![.\w])({_drop_alt})\(\s*&?_m\s*\)")
+                _q_split_re = re.compile(r'(b?"(?:\\.|[^"\\])*")')
+
+                def _rewrite_call_line(line: str) -> str:
+                    parts = _q_split_re.split(line)
+                    for pi in range(0, len(parts), 2):
+                        seg = parts[pi]
+                        seg = _drop_call_comma_re.sub(r"\1(", seg)
+                        seg = _drop_call_solo_re.sub(r"\1()", seg)
+                        parts[pi] = seg
+                    return "".join(parts)
+
+                new_blocks: List[str] = []
+                for bi, blk in enumerate(body_blocks):
+                    hi, fn_nm = _split_fn_header(blk)
+                    ls = blk.splitlines()
+                    for li, ln in enumerate(ls):
+                        if li == hi and fn_nm in drop_m:
+                            ln = re.sub(
+                                rf"^(fn\s+{re.escape(fn_nm)}\()_m:\s*&_ZcFlatMem(?:,\s*)?",
+                                r"\1",
+                                ln,
+                                count=1,
+                            )
+                            ls[li] = ln
+                        elif li > hi or hi == -1:
+                            ls[li] = _rewrite_call_line(ln)
+                    new_blocks.append("\n".join(ls))
+                body_blocks = new_blocks
+
         # Compute dynamic MMU arena layout (64 KiB aligned sections inside 4 GiB reservation)
         static_size = max(0, self.static_cursor - 65536)
         if static_size <= 65536:
@@ -5885,6 +5974,115 @@ class _FlatFnEmitter:
                                         "}",
                                     ]
                                 )
+                        # Promote exit-free strided countdown `while (cnt >= K) { ...; p += S; cnt -= K; }` to counted `for`.
+                        if (
+                            w_dir == "dec"
+                            and w_k >= 1
+                            and w_var.zc_type in ("u32", "u64")
+                            and not w_var.in_mem
+                            and isinstance(stmt.cond, CBinOp)
+                            and stmt.cond.op == ">="
+                            and isinstance(stmt.cond.left, CIdent)
+                            and stmt.cond.left.name == w_vname
+                            and self.L.layout.eval_const(stmt.cond.right) == w_k
+                            and len(w_stmts) >= 3
+                            and w_step_idx in (len(w_stmts) - 1, len(w_stmts) - 2)
+                        ):
+                            ptr_step_idx = len(w_stmts) - 2 if w_step_idx == len(w_stmts) - 1 else len(w_stmts) - 1
+                            ps_stmt = w_stmts[ptr_step_idx]
+                            p_stride = None
+                            p_nm = None
+                            if (
+                                isinstance(ps_stmt, CExprStmt)
+                                and isinstance(ps_stmt.expr, CAssign)
+                                and ps_stmt.expr.op == "+="
+                                and isinstance(ps_stmt.expr.target, CIdent)
+                            ):
+                                p_cand = ps_stmt.expr.target.name
+                                p_st_cand = self.L.layout.eval_const(ps_stmt.expr.value)
+                                if p_cand != w_vname and p_cand in self.vars and p_st_cand in (1, 2, 4, 8):
+                                    p_v = self.vars[p_cand]
+                                    if (
+                                        not p_v.in_mem
+                                        and p_v.native_array_len is None
+                                        and p_v.zc_type == "u32"
+                                        and self._is_u8_ptr_ctype(p_v.c_type)
+                                    ):
+                                        p_nm = p_cand
+                                        p_stride = p_st_cand
+                            if p_nm is not None and p_stride is not None:
+                                body_prefix = w_stmts[:-2]
+                                has_ctrl = any(
+                                    isinstance(xs, (CBreak, CReturn, CGoto, CGotoExpr, CContinue, CWhile, CDoWhile, CFor))
+                                    for s_sub in body_prefix
+                                    for xs in _walk_stmts(s_sub)
+                                )
+                                p_mut = set()
+                                if not has_ctrl:
+                                    for s_sub in body_prefix:
+                                        p_mut.update(_collect_local_mutated_vars(s_sub))
+                                has_addr_or_cnt_use = (
+                                    has_ctrl
+                                    or w_vname in p_mut
+                                    or p_nm in p_mut
+                                    or w_vname in self.addr_taken
+                                    or p_nm in self.addr_taken
+                                    or any(
+                                        (isinstance(xe, CIdent) and xe.name == w_vname)
+                                        or (isinstance(xe, CUnaryOp) and xe.op == "&" and isinstance(xe.operand, CIdent) and xe.operand.name in (w_vname, p_nm))
+                                        for s_sub in body_prefix
+                                        for xe in _walk_exprs(s_sub)
+                                    )
+                                )
+                                if not has_addr_or_cnt_use:
+                                    p_var = self.vars[p_nm]
+                                    cnt_ty = w_var.zc_type
+                                    cnt_zc = w_var.zc_name
+                                    old_p_zc = p_var.zc_name
+                                    wb_v = self.L.fresh("_swb")
+                                    wi_v = self.L.fresh("_swi")
+                                    wn_v = self.L.fresh("_swn")
+                                    fl_lbl = self.L.fresh("_swf")
+                                    if (w_k & (w_k - 1)) == 0:
+                                        _sh = w_k.bit_length() - 1
+                                        trips_expr = cnt_zc if _sh == 0 else f"({cnt_zc} >> {_sh}{cnt_ty})"
+                                    else:
+                                        trips_expr = f"({cnt_zc} / {w_k}{cnt_ty})"
+                                    p_var.zc_name = (
+                                        f"({wb_v} +% u32({wi_v}))"
+                                        if p_stride == 1
+                                        else f"({wb_v} +% (u32({wi_v}) *% {p_stride}u32))"
+                                    )
+                                    sw_inner: List[str] = []
+                                    try:
+                                        with self._var_scope():
+                                            for s_sub in body_prefix:
+                                                for sl in self._emit_stmt(s_sub):
+                                                    sw_inner.append(f"        {sl}")
+                                    finally:
+                                        p_var.zc_name = old_p_zc
+                                    if not any("_zc_flat_alloca(" in sl for sl in sw_inner):
+                                        p_adv = (
+                                            f"{wb_v} +% u32({wn_v})"
+                                            if p_stride == 1
+                                            else f"{wb_v} +% (u32({wn_v}) *% {p_stride}u32)"
+                                        )
+                                        c_adv = wn_v if w_k == 1 else f"({wn_v} *% {w_k}{cnt_ty})"
+                                        return (
+                                            [
+                                                f"if {cnt_zc} >= {w_k}{cnt_ty} {{",
+                                                f"    {wb_v}: u32 := {old_p_zc}",
+                                                f"    {wn_v}: {cnt_ty} := {trips_expr}",
+                                                f"    {fl_lbl}: for {wi_v} in 0{cnt_ty}..{wn_v} {{",
+                                            ]
+                                            + sw_inner
+                                            + [
+                                                "    }",
+                                                f"    {old_p_zc} = {p_adv}",
+                                                f"    {cnt_zc} = {cnt_zc} - {c_adv}",
+                                                "}",
+                                            ]
+                                        )
                         lp_lbl = self.L.fresh("_wll")
                         lpsp = self.L.fresh("_wlsp")
                         loop_inner: List[str] = []

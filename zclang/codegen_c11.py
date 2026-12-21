@@ -777,7 +777,7 @@ class _C11Codegen:
         self._parallel_depth: int = 0
         self._hoisted_arrays: Dict[str, _HoistedArrayInfo] = {}
         self._hoisted_soa_fields: Dict[Tuple[str, str], _HoistedArrayInfo] = {}
-        self._mmu_hoisted_ptrs: Dict[int, Tuple[str, str, int]] = {}
+        self._mmu_hoisted_ptrs: Dict[int, Tuple[str, str, int, int]] = {}
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
         self._dynamic_hoist_depth: int = 0
         self._guard_state: _GuardState = _GuardState()
@@ -11864,7 +11864,7 @@ class _C11Codegen:
         end_tmp: str,
         const_lo: Optional[int],
         mutated_vars: Set[str],
-    ) -> Dict[int, Tuple[str, str, int]]:
+    ) -> Dict[int, Tuple[str, str, int, int]]:
         if stmt.inclusive or const_lo != 0 or stmt.var in mutated_vars:
             return {}
         iv = stmt.var
@@ -12015,7 +12015,7 @@ class _C11Codegen:
                         return (None, sv)
             return None
 
-        def _match_linear_mmu_addr(addr_e: Expr) -> Optional[Tuple[Expr, Optional[Expr], int]]:
+        def _match_linear_base(addr_e: Expr) -> Optional[Tuple[Expr, Optional[Expr], int]]:
             e = _unwrap_u32_u64_cast(addr_e)
             if not isinstance(e, BinExpr) or e.op not in ("+", "+%"):
                 return None
@@ -12023,6 +12023,21 @@ class _C11Codegen:
                 md = _match_delta(delta_cand)
                 if md is not None and _is_pure_inv(base_cand):
                     return (base_cand, md[0], md[1])
+            return None
+
+        def _match_linear_mmu_addr(addr_e: Expr) -> Optional[Tuple[Expr, Optional[Expr], int, int]]:
+            mb = _match_linear_base(addr_e)
+            if mb is not None:
+                return (mb[0], mb[1], mb[2], 0)
+            e = _unwrap_u32_u64_cast(addr_e)
+            if not isinstance(e, BinExpr) or e.op not in ("+", "+%"):
+                return None
+            for other_cand, disp_cand in ((e.left, e.right), (e.right, e.left)):
+                k = self._const_int_expr(_unwrap_u32_u64_cast(disp_cand))
+                if k is not None and 0 <= k <= 255:
+                    mb2 = _match_linear_base(other_cand)
+                    if mb2 is not None:
+                        return (mb2[0], mb2[1], mb2[2], k)
             return None
 
         uncond_calls: List[Tuple[CallExpr, int]] = []
@@ -12081,7 +12096,7 @@ class _C11Codegen:
         if not uncond_calls:
             return {}
 
-        groups: Dict[Tuple[str, Optional[str], int], Tuple[int, List[int]]] = {}
+        groups: Dict[Tuple[str, Optional[str], int], Tuple[int, List[Tuple[int, int]]]] = {}
         group_order: List[Tuple[str, Optional[str], int]] = []
         for call, esz in uncond_calls:
             addr_e = call.args[0]
@@ -12090,18 +12105,19 @@ class _C11Codegen:
             m = _match_linear_mmu_addr(addr_e)
             if m is None:
                 continue
-            base_e, off_e, stride = m
+            base_e, off_e, stride, disp = m
             base_c = self._emit_expr(base_e)
             off_c = self._emit_expr(off_e) if off_e is not None else None
             key = (base_c, off_c, stride)
+            end_off = disp + esz
             if key not in groups:
-                groups[key] = (esz, [id(addr_e)])
+                groups[key] = (end_off, [(id(addr_e), disp)])
                 group_order.append(key)
             else:
-                prev_sz, ids = groups[key]
-                if esz > prev_sz:
-                    groups[key] = (esz, ids)
-                ids.append(id(addr_e))
+                prev_end, ids = groups[key]
+                if end_off > prev_end:
+                    groups[key] = (end_off, ids)
+                ids.append((id(addr_e), disp))
 
         if not group_order:
             return {}
@@ -12113,9 +12129,9 @@ class _C11Codegen:
         else:
             self._emit_line(f"uint64_t {mcnt_tmp} = ({end_tmp} > 0) ? (uint64_t)({end_tmp}) : 0ULL;")
 
-        result: Dict[int, Tuple[str, str, int]] = {}
+        result: Dict[int, Tuple[str, str, int, int]] = {}
         for base_c, off_c, stride in group_order:
-            max_esz, addr_ids = groups[(base_c, off_c, stride)]
+            max_end, addr_entries = groups[(base_c, off_c, stride)]
             mb_tmp = self._fresh_tmp("mb")
             mp_tmp = self._fresh_tmp("mp")
             if off_c is None:
@@ -12124,15 +12140,15 @@ class _C11Codegen:
                 self._emit_line(f"uint32_t {mb_tmp} = (uint32_t)((uint32_t)({base_c}) + (uint32_t)({off_c}));")
             self._emit_line(
                 f"if (ZC_RT_UNLIKELY({mcnt_tmp} > 0ULL && ({mcnt_tmp} > (UINT64_C(0xFFFFFFFF) / {stride}ULL) || "
-                f"(uint64_t){mb_tmp} + ({mcnt_tmp} - 1ULL) * {stride}ULL + {max_esz}ULL > UINT64_C(0x100000000)))) {{"
+                f"(uint64_t){mb_tmp} + ({mcnt_tmp} - 1ULL) * {stride}ULL + {max_end}ULL > UINT64_C(0x100000000)))) {{"
             )
             self._indent += 1
             self._emit_line("zc_mmu_trap();")
             self._indent -= 1
             self._emit_line("}")
             self._emit_line(f"uint8_t *{mp_tmp} = zc_mmu_b + (uint64_t){mb_tmp};")
-            for aid in addr_ids:
-                result[aid] = (mp_tmp, iv, stride)
+            for aid, disp in addr_entries:
+                result[aid] = (mp_tmp, iv, stride, disp)
         return result
 
     def _emit_for_stmt(self, stmt: ForStmt) -> None:
@@ -17411,11 +17427,13 @@ class _C11Codegen:
             self.uses_mmu_arena = True
             mh = self._mmu_hoisted_ptrs.get(id(expr.args[0]))
             if mh is not None:
-                ptr_c, iv_name, stride = mh
+                ptr_c, iv_name, stride, disp = mh
                 iv_vb = self._lookup_var(iv_name)
                 if iv_vb is not None:
                     iv_c = iv_vb.c_name
                     off_c = f"(size_t)({iv_c})" if stride == 1 else f"((size_t)({iv_c}) * (size_t){stride}u)"
+                    if disp != 0:
+                        off_c = f"({off_c} + (size_t){disp}u)"
                     if bname == "mmu_ld_u8":
                         return f"({ptr_c}[{off_c}])"
                     return f"zc_{bname}_ptr({ptr_c} + {off_c})"
@@ -17430,11 +17448,13 @@ class _C11Codegen:
             self.uses_mmu_arena = True
             mh = self._mmu_hoisted_ptrs.get(id(expr.args[0]))
             if mh is not None:
-                ptr_c, iv_name, stride = mh
+                ptr_c, iv_name, stride, disp = mh
                 iv_vb = self._lookup_var(iv_name)
                 if iv_vb is not None:
                     iv_c = iv_vb.c_name
                     off_c = f"(size_t)({iv_c})" if stride == 1 else f"((size_t)({iv_c}) * (size_t){stride}u)"
+                    if disp != 0:
+                        off_c = f"({off_c} + (size_t){disp}u)"
                     val_c = self._emit_expr(expr.args[1])
                     if bname == "mmu_st_u8":
                         self._emit_line(f"{ptr_c}[{off_c}] = (uint8_t)({val_c});")

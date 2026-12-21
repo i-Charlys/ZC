@@ -1607,6 +1607,104 @@ int main(void) {
     _check_flat_trap("m10_signed_accum_ovf_trap", ovf_src)
 
 
+def test_flat_m11_strided_hoist_dead_m_and_malloc_inline() -> None:
+    src = """
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static uint8_t g_buf[128];
+
+static uint32_t sum8_roll(const uint8_t *buf, size_t len) {
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    const uint8_t *p = buf;
+    size_t rem = len;
+    while (rem >= 8u) {
+        s1 += (uint32_t)p[0]; s2 += s1;
+        s1 += (uint32_t)p[1]; s2 += s1;
+        s1 += (uint32_t)p[2]; s2 += s1;
+        s1 += (uint32_t)p[3]; s2 += s1;
+        s1 += (uint32_t)p[4]; s2 += s1;
+        s1 += (uint32_t)p[5]; s2 += s1;
+        s1 += (uint32_t)p[6]; s2 += s1;
+        s1 += (uint32_t)p[7]; s2 += s1;
+        p += 8;
+        rem -= 8u;
+    }
+    while (rem > 0u) {
+        s1 += (uint32_t)(*p);
+        s2 += s1;
+        p++;
+        rem--;
+    }
+    return (s2 << 16) ^ s1;
+}
+
+static int64_t pure_rec6(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t n) {
+    if (n <= 0) return a + b + c + d + e;
+    return pure_rec6(a + 1, b, c, d, e, n - 1);
+}
+
+typedef int64_t (*Cb)(int64_t x, void *ctx);
+static int64_t cb_add(int64_t x, void *ctx) {
+    (void)ctx;
+    return x + 5;
+}
+static int64_t run_cb(Cb fn, int64_t x, void *ctx) {
+    return fn(x, ctx);
+}
+
+static void *alloc_32(void) {
+    return malloc(32u);
+}
+
+int main(void) {
+    for (size_t i = 0u; i < 128u; i++) g_buf[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+    void *p = alloc_32();
+    free(p);
+    printf("s=%u r=%lld c=%lld\\n", sum8_roll(g_buf, 125u), (long long)pure_rec6(1, 2, 3, 4, 5, 6), (long long)run_cb(cb_add, 10, NULL));
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m11_test.c")
+    assert "#[always_inline]\nfn _zc_flat_malloc(" in zc_txt
+    s_blk = zc_txt[zc_txt.index("fn sum8_roll("):zc_txt.index("fn pure_rec6(")]
+    assert "_swf_" in s_blk or ": for " in s_blk, f"expected strided countdown for-loop:\n{s_blk}"
+    assert "fn pure_rec6(_zc_fuel: u64," in zc_txt or "fn pure_rec6(_aara_" in zc_txt, f"expected _m dropped from pure_rec6:\n{zc_txt[:3500]}"
+    assert "fn cb_add(_m: &_ZcFlatMem" in zc_txt, "address-taken callback must keep _m"
+    assert "fn alloc_32(_m: &_ZcFlatMem" in zc_txt, "allocating helper must keep _m"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m11.zc"
+        cf = d / "m11.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        w_idx = next(i for i, ln in enumerate(emitted_c.splitlines()) if "zc_fn_sum8_roll(" in ln and ln.endswith("{"))
+        w_body = "\n".join(emitted_c.splitlines()[w_idx:w_idx + 45])
+        assert "zc_mp_" in w_body and "7u" in w_body, f"expected hoisted zc_mp_ with +7u disp:\n{w_body}"
+    _check_flat_parity("m11_strided_hoist_dead_m_and_malloc_inline", src)
+
+    # 32-byte (asz=48) WAF trap must still fire when _zc_flat_malloc is #[always_inline]
+    waf_src = """
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+int main(void) {
+    uint8_t *ptrs[70];
+    for (int i = 0; i < 65; i++) ptrs[i] = (uint8_t *)malloc(32u);
+    for (int i = 0; i < 65; i++) free(ptrs[i]);
+    ptrs[0][15] = 0x5Au;
+    uint8_t *q = (uint8_t *)malloc(32u);
+    printf("%p\\n", (void *)q);
+    return 0;
+}
+"""
+    _check_flat_trap("m11_malloc_inline_48b_waf_trap", waf_src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1630,6 +1728,7 @@ def main() -> int:
         test_flat_m8_multipath_aara_while_and_rec_base_guard,
         test_flat_m9_match_u8_tail_rec_and_hoisted_memset,
         test_flat_m10_signed_accum_ptr_for_and_as_needed,
+        test_flat_m11_strided_hoist_dead_m_and_malloc_inline,
     ]
     for fn in tests:
         fn()
