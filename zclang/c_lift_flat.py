@@ -4226,7 +4226,7 @@ class FlatLifter:
     def intern_str(self, s: str) -> int:
         if s in self.str_pool:
             return self.str_pool[s]
-        raw = s.encode("utf-8") + b"\x00"
+        raw = s.encode("latin-1") + b"\x00"
         addr = self.static_cursor
         self.static_cursor = _align_up(addr + len(raw), 8)
         self.str_pool[s] = addr
@@ -4310,7 +4310,7 @@ class FlatLifter:
                 if isinstance(gv.init, CInitList):
                     gty = replace(gty, array_dims=(len(gv.init.items),) + gty.array_dims[1:])
                 elif isinstance(gv.init, CStrLit):
-                    gty = replace(gty, array_dims=(len(gv.init.value.encode("utf-8")) + 1,) + gty.array_dims[1:])
+                    gty = replace(gty, array_dims=(len(gv.init.value.encode("latin-1")) + 1,) + gty.array_dims[1:])
             sz = max(1, self.layout.sizeof_type(gty))
             al = max(1, self.layout.align_of(gty))
             addr = _align_up(self.static_cursor, al)
@@ -4379,7 +4379,7 @@ class FlatLifter:
                 for k, st in enumerate(slot_types):
                     if k < len(fn.params):
                         pt = self.layout.scalar_zc_type(fn.params[k].type)
-                        c_args.append(dummy_em._coerce(_safe_id(fn.params[k].name), pt, st))
+                        c_args.append(dummy_em._scc_pack(_safe_id(fn.params[k].name), pt, st))
                     else:
                         c_args.append(dummy_em._zero_val(st))
                 if scc_fn in self.scc_has_va:
@@ -4389,7 +4389,7 @@ class FlatLifter:
                     void_call = f"_ := {call_s}" if scc_ret != "void" else call_s
                     body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}) {{\n    {void_call}\n}}")
                 else:
-                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}){w_ret_sig} {{\n    return {dummy_em._coerce(call_s, scc_ret, orig_ret)}\n}}")
+                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}){w_ret_sig} {{\n    return {dummy_em._scc_unpack(call_s, scc_ret, orig_ret)}\n}}")
             else:
                 body_blocks.append(self._emit_function(self.funcs[fname]))
 
@@ -5072,7 +5072,7 @@ class _FlatFnEmitter:
             for k, p in enumerate(self.fn.params):
                 pz = _safe_id(p.name)
                 pt = self.L.layout.scalar_zc_type(p.type)
-                lines.append(f"{indent}{pz}: {pt} := {self._coerce(f'_scc_a{k}', slot_types[k], pt)}")
+                lines.append(f"{indent}{pz}: {pt} := {self._scc_unpack(f'_scc_a{k}', slot_types[k], pt)}")
         else:
             indent = "    "
             ret_sig = f" -> {self.ret_zc}" if self.ret_zc != "void" else ""
@@ -5591,6 +5591,24 @@ class _FlatFnEmitter:
         if dst_ty in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64"):
             return f"{dst_ty}({val})"
         return val
+
+    def _scc_pack(self, val: str, src_ty: str, slot_ty: str) -> str:
+        if src_ty == slot_ty:
+            return val
+        if slot_ty == "u64" and src_ty == "f64":
+            return f"f64_to_bits({val})"
+        if slot_ty == "u64" and src_ty == "f32":
+            return f"f64_to_bits(f64({val}))"
+        return self._coerce(val, src_ty, slot_ty)
+
+    def _scc_unpack(self, val: str, slot_ty: str, dst_ty: str) -> str:
+        if slot_ty == dst_ty:
+            return val
+        if slot_ty == "u64" and dst_ty == "f64":
+            return f"f64_from_bits({val})"
+        if slot_ty == "u64" and dst_ty == "f32":
+            return f"f32(f64_from_bits({val}))"
+        return self._coerce(val, slot_ty, dst_ty)
 
     @staticmethod
     def _expr_is_load_cse_safe(expr: Optional[CExpr]) -> bool:
@@ -7066,7 +7084,7 @@ class _FlatFnEmitter:
 
     def _emit_init_into_mem(self, base_addr: int, ty: CType, init: CExpr, out: List[str], indent: str) -> None:
         if isinstance(init, CStrLit) and ty.array_dims and ty.ptr_depth == 0:
-            raw = init.value.encode("utf-8") + b"\x00"
+            raw = init.value.encode("latin-1") + b"\x00"
             max_n = self.L.layout.sizeof_type(ty)
             if max_n > 0:
                 raw = raw[:max_n]
@@ -7184,7 +7202,7 @@ class _FlatFnEmitter:
 
     def _infer_ctype(self, expr: CExpr) -> Optional[CType]:
         if isinstance(expr, CStrLit):
-            return CType.prim("i8", array_dims=(len(expr.value.encode("utf-8")) + 1,))
+            return CType.prim("i8", array_dims=(len(expr.value.encode("latin-1")) + 1,))
         if isinstance(expr, CAddrOfLabel):
             return CType.prim("void", ptr_depth=1)
         if isinstance(expr, CCast):
@@ -7404,7 +7422,7 @@ class _FlatFnEmitter:
                 if isinstance(stmt.init, CInitList):
                     ty = replace(ty, array_dims=(len(stmt.init.items),) + ty.array_dims[1:])
                 elif isinstance(stmt.init, CStrLit):
-                    ty = replace(ty, array_dims=(len(stmt.init.value.encode("utf-8")) + 1,) + ty.array_dims[1:])
+                    ty = replace(ty, array_dims=(len(stmt.init.value.encode("latin-1")) + 1,) + ty.array_dims[1:])
             sz = max(1, self.L.layout.sizeof_type(ty))
             al = max(1, self.L.layout.align_of(ty))
             if getattr(stmt, "is_static", False):
@@ -7534,7 +7552,17 @@ class _FlatFnEmitter:
                         out.append("__ZC_FLAT_MMU_CLOSE__")
                     out.append("return")
                     return out
-                ret_expr = self._coerce(rv, rt, self.ret_zc)
+                if self.scc_arm is not None:
+                    orig_ret = self.L.layout.scalar_zc_type(self.fn.ret_type)
+                    if orig_ret == "void":
+                        out.append(f"_ := {rv}")
+                        if self.sp_saved is not None:
+                            out.append(f"_m.sp = {self.sp_saved}")
+                        out.append(f"return {self._zero_val(self.ret_zc)}")
+                        return out
+                    ret_expr = self._scc_pack(self._coerce(rv, rt, orig_ret), orig_ret, self.ret_zc)
+                else:
+                    ret_expr = self._coerce(rv, rt, self.ret_zc)
                 if getattr(self, "is_sret", False):
                     if ret_expr != "_sret":
                         sz = max(1, self.L.layout.sizeof_type(self.fn.ret_type))
@@ -8668,14 +8696,11 @@ class _FlatFnEmitter:
         ext_lbl = self.L.fresh("_zc_sme")
         sm_lbl = self.L.fresh("_zc_sm")
         self.goto_sm_lbl = sm_lbl
-        lines.append("    _zc_pc: i32 := 0i32")
-        lines.append(f"    {ext_lbl}: for _zc_stepe in 0u32..65536u32 {{")
-        lines.append(f"        {sm_lbl}: for _zc_stepi in 0u32..65536u32 {{")
-        lines.append("            switch _zc_pc {")
+        sm_body: List[str] = []
         for bpc, bstms, next_pc, b_brk, b_cont in blocks:
             self.sm_break_pc = b_brk
             self.sm_continue_pc = b_cont
-            lines.append(f"                {bpc}i32 => {{")
+            sm_body.append(f"                {bpc}i32 => {{")
             ends_with_term = False
             for st in bstms:
                 if isinstance(st, tuple) and st[0] == "_BR":
@@ -8683,49 +8708,62 @@ class _FlatFnEmitter:
                     self.pre = []
                     cv, ct = self._emit_expr(cond_e)
                     for pl in self.pre:
-                        lines.append(f"                    {pl}")
+                        sm_body.append(f"                    {pl}")
                     self.pre = []
                     cb = self._coerce(cv, ct, "bool")
-                    lines.append(f"                    if {cb} {{ _zc_pc = {t_pc}i32 }} else {{ _zc_pc = {f_pc}i32 }}")
-                    lines.append(f"                    next {sm_lbl}")
+                    sm_body.append(f"                    if {cb} {{ _zc_pc = {t_pc}i32 }} else {{ _zc_pc = {f_pc}i32 }}")
+                    sm_body.append(f"                    next {sm_lbl}")
                     ends_with_term = True
                 elif isinstance(st, tuple) and st[0] == "_SW":
                     _, scrut_e, case_pairs, def_pc = st
                     self.pre = []
                     sv, st_z = self._emit_expr(scrut_e)
                     for pl in self.pre:
-                        lines.append(f"                    {pl}")
+                        sm_body.append(f"                    {pl}")
                     self.pre = []
                     sw_v = self.L.fresh("_smsw")
-                    lines.append(f"                    {sw_v}: i64 := {self._coerce(sv, st_z, 'i64')}")
+                    sm_body.append(f"                    {sw_v}: i64 := {self._coerce(sv, st_z, 'i64')}")
                     for ve, cpc in case_pairs:
                         self.pre = []
                         vv, vt = self._emit_expr(ve)
                         for pl in self.pre:
-                            lines.append(f"                    {pl}")
+                            sm_body.append(f"                    {pl}")
                         self.pre = []
-                        lines.append(f"                    if {sw_v} == {self._coerce(vv, vt, 'i64')} {{ _zc_pc = {cpc}i32; next {sm_lbl} }}")
-                    lines.append(f"                    _zc_pc = {def_pc}i32")
-                    lines.append(f"                    next {sm_lbl}")
+                        sm_body.append(f"                    if {sw_v} == {self._coerce(vv, vt, 'i64')} {{ _zc_pc = {cpc}i32; next {sm_lbl} }}")
+                    sm_body.append(f"                    _zc_pc = {def_pc}i32")
+                    sm_body.append(f"                    next {sm_lbl}")
                     ends_with_term = True
                 else:
                     for sl in self._emit_stmt(st):
-                        lines.append(f"                    {sl}")
+                        sm_body.append(f"                    {sl}")
             if not ends_with_term:
-                lines.append(f"                    _zc_pc = {next_pc}i32")
-            lines.append("                }")
+                sm_body.append(f"                    _zc_pc = {next_pc}i32")
+            sm_body.append("                }")
+        sp_sm: Optional[str] = None
+        if any("_zc_flat_alloca(" in sl for sl in sm_body):
+            sp_sm = self.L.fresh("_sp_sm")
+            lines.append(f"    {sp_sm}: u32 := {self.m_arg}.sp")
+        lines.append("    _zc_pc: i32 := 0i32")
+        lines.append(f"    {ext_lbl}: for _zc_stepe in 0u32..65536u32 {{")
+        lines.append(f"        {sm_lbl}: for _zc_stepi in 0u32..65536u32 {{")
+        if sp_sm is not None:
+            lines.append(f"            {self.m_arg}.sp = {sp_sm}")
+        lines.append("            switch _zc_pc {")
+        lines.extend(sm_body)
         lines.append(f"                _ => {{ stop {ext_lbl} }}")
         lines.append("            }")
         lines.append("        }")
         lines.append("        if _zc_stepe == 65535u32 { mmu_trap() }")
         lines.append("    }")
+        if sp_sm is not None:
+            lines.append(f"    {self.m_arg}.sp = {sp_sm}")
         self.sm_break_pc = None
         self.sm_continue_pc = None
         self.goto_sm_lbl = None
 
     def _emit_dyn_init(self, addr_expr: str, ty: CType, init: CExpr, out: List[str]) -> None:
         if isinstance(init, CStrLit) and ty.array_dims and ty.ptr_depth == 0:
-            raw = init.value.encode("utf-8") + b"\x00"
+            raw = init.value.encode("latin-1") + b"\x00"
             max_n = self.L.layout.sizeof_type(ty)
             if max_n > 0:
                 raw = raw[:max_n]
@@ -10504,7 +10542,7 @@ class _FlatFnEmitter:
                         if k < len(callee.params) and k < len(expr.args):
                             av, at = self._emit_expr(expr.args[k])
                             pt = self.L.layout.scalar_zc_type(callee.params[k].type)
-                            args_out.append(self._coerce(self._coerce(av, at, pt), pt, st))
+                            args_out.append(self._scc_pack(self._coerce(av, at, pt), pt, st))
                         else:
                             args_out.append(self._zero_val(st))
                     va_sp: Optional[str] = None
@@ -10524,13 +10562,13 @@ class _FlatFnEmitter:
                         return "0i32", "i32"
                     if scc_may_lj or va_sp is not None:
                         jt = self.L.fresh("_jc")
-                        self.pre.append(f"{jt}: {orig_rt} := {self._coerce(call_s, scc_ret, orig_rt)}")
+                        self.pre.append(f"{jt}: {orig_rt} := {self._scc_unpack(call_s, scc_ret, orig_rt)}")
                         if va_sp is not None:
                             self.pre.append(f"_m.sp = {va_sp}")
                         if scc_may_lj:
                             self._append_unwind_check()
                         return jt, orig_rt
-                    return self._coerce(call_s, scc_ret, orig_rt), orig_rt
+                    return self._scc_unpack(call_s, scc_ret, orig_rt), orig_rt
                 # Request closed-world specialization for constant fn-ptr and immutable struct vtable params
                 call_zc_name = _safe_id(cname)
                 if cname != "main" and cname not in self.L.fn_to_scc and cname not in self.L.self_rec_funcs and not callee.is_variadic:
@@ -10744,17 +10782,18 @@ class _FlatFnEmitter:
                 scc_fn, target_tid, slot_types, scc_ret = self.L.fn_to_scc[fn_nm]
                 c_args = [self.m_arg, "(_zc_fuel - 1u64)", f"{target_tid}u32"]
                 for k, st in enumerate(slot_types):
-                    if k < len(args_eval):
+                    if k < len(args_eval) and k < len(cf.params):
                         av, at = args_eval[k]
                         pt = self.L.layout.scalar_zc_type(cf.params[k].type)
-                        c_args.append(self._coerce(self._coerce(av, at, pt), pt, st))
+                        c_args.append(self._scc_pack(self._coerce(av, at, pt), pt, st))
                     else:
                         c_args.append(self._zero_val(st))
                 if scc_fn in self.L.scc_has_va:
                     c_args.append("0u32")
                 cs_raw = f"{scc_fn}({', '.join(c_args)})"
-                cs = self._coerce(cs_raw, scc_ret, self.L.layout.scalar_zc_type(cf.ret_type)) if self.L.layout.scalar_zc_type(cf.ret_type) != "void" else cs_raw
-                cs_is_nonvoid = (scc_ret != "void") or (self.L.layout.scalar_zc_type(cf.ret_type) != "void")
+                cf_rt = self.L.layout.scalar_zc_type(cf.ret_type)
+                cs = self._scc_unpack(cs_raw, scc_ret, cf_rt) if cf_rt != "void" else cs_raw
+                cs_is_nonvoid = (scc_ret != "void") or (cf_rt != "void")
                 ap = ""
             else:
                 c_args = [self.m_arg]

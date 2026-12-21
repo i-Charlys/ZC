@@ -707,7 +707,11 @@ def _unescape_c_string(raw_inner: str) -> str:
             out.append(chr(code))
             i = nxt
         else:
-            out.append(raw_inner[i])
+            ch = raw_inner[i]
+            if ord(ch) > 127:
+                out.extend(chr(b) for b in ch.encode("utf-8"))
+            else:
+                out.append(ch)
             i += 1
     return "".join(out)
 

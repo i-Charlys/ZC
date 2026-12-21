@@ -2882,6 +2882,118 @@ int main(void) {
     _check_flat_parity("m29_ternary_c11_promotions", src)
 
 
+def test_flat_m30_goto_sm_alloca_reclaim() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+static int64_t bump(const int64_t *a, const int64_t *b) {
+    return *a + *b;
+}
+
+static int64_t run_sm(int n) {
+    int64_t acc = 0;
+    int i = 0;
+    while (i < n) {
+        switch (i & 1) {
+            case 0: {
+                if (i >= 0) {
+                    int64_t x = (int64_t)i;
+                    int64_t y = (int64_t)(i + 3);
+                    acc += bump(&x, &y);
+                }
+                i++;
+                goto next_step;
+            }
+            default: {
+                int64_t z = (int64_t)(i * 2);
+                acc += bump(&z, &acc) - acc;
+                i++;
+                goto next_step;
+            }
+        }
+next_step:
+        ;
+    }
+    return acc;
+}
+
+int main(void) {
+    printf("sm=%lld\n", (long long)run_sm(50000));
+    return 0;
+}
+"""
+    _check_flat_parity("m30_goto_sm_alloca_reclaim", src)
+
+
+def test_flat_m31_scc_float_bit_marshaling() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+typedef double (*DFn)(double x, int n);
+
+static int64_t scc_int(int64_t v, int n);
+static float scc_f32(float f, int n);
+static double scc_d64(double x, int n);
+
+static double scc_d64(double x, int n) {
+    if (n <= 0) return x;
+    if (n == 1) return 1;
+    DFn fp = (n & 1) ? scc_d64 : scc_d64;
+    if (n == 4) return fp(x + 0.5, n - 1);
+    return (double)scc_f32((float)(x * 0.5), n - 1) + (double)scc_int((int64_t)n, 0);
+}
+
+static float scc_f32(float f, int n) {
+    if (n <= 0) return f;
+    return (float)scc_d64((double)f - 12.75, n - 1);
+}
+
+static int64_t scc_int(int64_t v, int n) {
+    if (n <= 0) return v * 2;
+    return (int64_t)scc_d64((double)v + 0.125, n - 1);
+}
+
+int main(void) {
+    double a = scc_d64(370.5, 0);
+    double b = scc_d64(-12.75, 1);
+    double c = scc_d64(10.5, 4);
+    float d = scc_f32(0.125f, 0);
+    int64_t e = scc_int(21, 2);
+    printf("a=%.4f b=%.4f c=%.4f d=%.4f e=%lld\n", a, b, c, (double)d, (long long)e);
+    return 0;
+}
+"""
+    _check_flat_parity("m31_scc_float_bit_marshaling", src)
+
+
+def test_flat_m32_c_str_raw_bytes() -> None:
+    src = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char g_arr[] = "caf\\xc3\\xa9";
+
+int main(void) {
+    const char *p_hex = "caf\\xc3\\xa9";
+    const char *p_oct = "caf\\303\\251";
+    const char *p_lit = "caf\u00e9";
+    char loc[] = "a\\xffz";
+    printf("sz=%zu,%zu,%zu,%zu,%zu b=%u,%u,%u,%u,%u\\n",
+           sizeof(g_arr), strlen(p_hex), strlen(p_oct), strlen(p_lit), sizeof(loc),
+           (unsigned)(unsigned char)p_hex[3],
+           (unsigned)(unsigned char)p_hex[4],
+           (unsigned)(unsigned char)p_oct[3],
+           (unsigned)(unsigned char)p_lit[3],
+           (unsigned)(unsigned char)loc[1]);
+    return 0;
+}
+"""
+    _check_flat_parity("m32_c_str_raw_bytes", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2921,6 +3033,9 @@ def main() -> int:
         test_flat_m27_mem_ptr_compound_assign,
         test_flat_m28_goto_inside_while_switch,
         test_flat_m29_ternary_c11_promotions,
+        test_flat_m30_goto_sm_alloca_reclaim,
+        test_flat_m31_scc_float_bit_marshaling,
+        test_flat_m32_c_str_raw_bytes,
     ]
     for fn in tests:
         fn()
