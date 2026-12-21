@@ -239,6 +239,139 @@ fn is_some_ptr(p: ?*i64) -> i64 {
     }
 }
 
+fn check_combined_pillars(
+    _prot: &OptProtectedI64,
+    _chdr: &OptCompactHdr,
+) -> i64 {
+    // 1. OptProtectedI64: SECDED(73,65) + provenance site_id + catalytic borrow
+    orig_val: i64 := -123456789012345i64
+    p := opt_prot_i64_some(orig_val, 0xA5u8, 7u8, 0x12345678u32)
+    (st0, r0) := opt_prot_i64_read(&p)
+    if st0 != 0u8 || (r0 ?? 0i64) != orig_val => return 101
+
+    // All 64 single-bit flips in `val`
+    for b in 0u64..64u64 {
+        pf := p
+        pf.val = i64(u64(pf.val) ^ (1u64 << b))
+        (stf, rf) := opt_prot_i64_read(&pf)
+        if stf != 1u8 || (rf ?? 0i64) != orig_val => return 102
+        (st2, r2) := opt_prot_i64_read(&pf)
+        if st2 != 0u8 || (r2 ?? 0i64) != orig_val => return 103
+    }
+    // Single-bit flip in `is_some`
+    ps := p
+    ps.is_some = ps.is_some ^ 1u8
+    (sts, rs) := opt_prot_i64_read(&ps)
+    if sts != 1u8 || (rs ?? 0i64) != orig_val => return 104
+    // All 8 single-bit flips in `ecc`
+    for k in 0u8..8u8 {
+        pe := p
+        pe.ecc = pe.ecc ^ (1u8 << k)
+        (ste, re) := opt_prot_i64_read(&pe)
+        if ste != 1u8 || (re ?? 0i64) != orig_val => return 105
+    }
+    // Double-bit flips must be detected (status == 2)
+    pd1 := p
+    pd1.val = i64(u64(pd1.val) ^ 0x9u64)
+    (std1, _) := opt_prot_i64_read(&pd1)
+    if std1 != 2u8 => return 106
+    pd2 := p
+    pd2.val = i64(u64(pd2.val) ^ 1u64)
+    pd2.is_some = pd2.is_some ^ 1u8
+    (std2, _) := opt_prot_i64_read(&pd2)
+    if std2 != 2u8 => return 107
+    pd3 := p
+    pd3.val = i64(u64(pd3.val) ^ (1u64 << 19u64))
+    pd3.ecc = pd3.ecc ^ 0x80u8
+    (std3, _) := opt_prot_i64_read(&pd3)
+    if std3 != 2u8 => return 108
+
+    // `none` provenance site_id stored in `gen`
+    pn := opt_prot_i64_none(1u8, 2u8, 4242u32)
+    if pn.gen != 4242u32 => return 109
+    (stn, rn) := opt_prot_i64_read(&pn)
+    if stn != 0u8 || (rn ?? 999i64) != 999i64 => return 110
+    pn.is_some = pn.is_some ^ 1u8
+    (stnf, rnf) := opt_prot_i64_read(&pn)
+    if stnf != 1u8 || (rnf ?? 999i64) != 999i64 => return 111
+
+    // Catalytic XOR borrow on `gen` preserves SECDED and restores verbatim
+    saved_gen := p.gen
+    opt_prot_i64_cat_xor_gen(&p, 0xDEADBEEFu32)
+    if p.gen == saved_gen => return 112
+    (stc, rc) := opt_prot_i64_read(&p)
+    if stc != 0u8 || (rc ?? 0i64) != orig_val => return 113
+    opt_prot_i64_cat_xor_gen(&p, 0xDEADBEEFu32)
+    if p.gen != saved_gen => return 114
+
+    // 2. OptCompactHdr: rank1 sparse block + SECDED bitmap repair
+    blk: OptBlock64I64 := uninit
+    opt_b64_i64_init(&blk)
+    opt_b64_i64_set_some(&blk, 0u64, 11i64)
+    opt_b64_i64_set_some(&blk, 7u64, -22i64)
+    opt_b64_i64_set_some(&blk, 31u64, 333i64)
+    opt_b64_i64_set_some(&blk, 63u64, 4444i64)
+    slab: i64[8] := [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    hdr: OptCompactHdr := uninit
+    cnt := opt_compact_pack_i64(&blk, &hdr, slab, 2u32, 9u16, 3u8)
+    if cnt != 4u64 => return 120
+    if opt_compact_sum_i64(&hdr, slab) != 4766i64 => return 121
+    for i in 0u64..64u64 {
+        g := opt_compact_get_i64(&hdr, slab, i)
+        e := opt_b64_i64_get(&blk, i)
+        if (g ?? -77777i64) != (e ?? -77777i64) => return 122
+    }
+    // Single-bit bitmap flip repaired cleanly
+    orig_valid := hdr.valid
+    hdr.valid = hdr.valid ^ (1u64 << 15u64)
+    if opt_compact_verify_repair_hdr(&hdr) != 1u8 => return 123
+    if hdr.valid != orig_valid => return 124
+    if opt_compact_sum_i64(&hdr, slab) != 4766i64 => return 125
+    // Double-bit bitmap flip detected
+    hdr.valid = hdr.valid ^ 0x3u64
+    if opt_compact_verify_repair_hdr(&hdr) != 2u8 => return 126
+    // Overflow guard: base_off=6 with k=4 > slab.len=8 returns 0
+    hdr_ov: OptCompactHdr := uninit
+    if opt_compact_pack_i64(&blk, &hdr_ov, slab, 6u32, 1u16, 0u8) != 0u64 => return 127
+
+    // 3. Mixed-radix 5 x ?bool per byte (all 243 valid codes + 13 leftover niches)
+    for t4 in 0u64..3u64 {
+        for t3 in 0u64..3u64 {
+            for t2 in 0u64..3u64 {
+                for t1 in 0u64..3u64 {
+                    for t0 in 0u64..3u64 {
+                        b0 := opt_trit_to_bool(u8(t0))
+                        b1 := opt_trit_to_bool(u8(t1))
+                        b2 := opt_trit_to_bool(u8(t2))
+                        b3 := opt_trit_to_bool(u8(t3))
+                        b4 := opt_trit_to_bool(u8(t4))
+                        pk := opt_bool5_pack(b0, b1, b2, b3, b4)
+                        if !opt_bool5_is_valid(pk) => return 130
+                        if opt_bool_to_trit(opt_bool5_get(pk, 0u64)) != u8(t0) => return 131
+                        if opt_bool_to_trit(opt_bool5_get(pk, 1u64)) != u8(t1) => return 132
+                        if opt_bool_to_trit(opt_bool5_get(pk, 2u64)) != u8(t2) => return 133
+                        if opt_bool_to_trit(opt_bool5_get(pk, 3u64)) != u8(t3) => return 134
+                        if opt_bool_to_trit(opt_bool5_get(pk, 4u64)) != u8(t4) => return 135
+                    }
+                }
+            }
+        }
+    }
+    for n in 243u64..256u64 {
+        if opt_bool5_is_valid(u8(n)) => return 136
+        if opt_bool_to_trit(opt_bool5_get(u8(n), 0u64)) != 0u8 => return 137
+    }
+    buf3: u8[3] := [0u8, 0u8, 0u8]
+    if !opt_bool5_bytes_set(buf3, 0u64, Some(false)) => return 138
+    if !opt_bool5_bytes_set(buf3, 6u64, Some(true)) => return 139
+    if !opt_bool5_bytes_set(buf3, 14u64, Some(false)) => return 140
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 0u64)) != 1u8 => return 141
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 5u64)) != 0u8 => return 142
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 6u64)) != 2u8 => return 143
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 14u64)) != 1u8 => return 144
+    return 0
+}
+
 fn probe_sizes(
     _ob: ?bool,
     _obb: ? ?bool,
@@ -252,6 +385,8 @@ fn probe_sizes(
     _of64: ?f64,
     _optr: ?*i64,
     _blk: &OptBlock64I64,
+    _prot: &OptProtectedI64,
+    _chdr: &OptCompactHdr,
 ) -> i64 {
     return 0
 }
@@ -333,7 +468,12 @@ fn main() -> i64 {
     if opt_b64_i64_count_some(&blk) != 64u64 => return 38
     if opt_b64_i64_sum_valid(&blk) != 2080i64 => return 39
 
-    return probe_sizes(ob1, obb1, ot1, oc1, occ1, ou8, ou16, ou32, oi64, of64, optr, &blk)
+    prot := opt_prot_i64_none(0u8, 0u8, 0u32)
+    chdr := OptCompactHdr { valid: 0u64, base_off: 0u32, gen: 0u16, ecc_valid: 0u8, flags: 0u8 }
+    crc := check_combined_pillars(&prot, &chdr)
+    if crc != 0 => return crc
+
+    return probe_sizes(ob1, obb1, ot1, oc1, occ1, ou8, ou16, ou32, oi64, of64, optr, &blk, &prot, &chdr)
 }
 """
     with tempfile.TemporaryDirectory(prefix="zc_opt_repr_") as tmp:
@@ -357,9 +497,13 @@ fn main() -> i64 {
         assert m_sig is not None, "could not find zc_fn_probe_sizes signature in emitted C"
         params = [p.strip() for p in m_sig.group(1).split(",") if p.strip()]
         ptypes = [re.sub(r"\s+[A-Za-z_][A-Za-z0-9_]*$", "", p).strip() for p in params]
-        assert len(ptypes) == 12, f"expected 12 params in probe_sizes, got {len(ptypes)}: {ptypes}"
-        t_ob, t_obb, t_ot, t_oc, t_occ, t_ou8, t_ou16, t_ou32, t_oi64, t_of64, t_optr, t_blk_ptr = ptypes
-        t_blk = re.sub(r"\bZC_RESTRICT\b|\bconst\b|\brestrict\b", "", t_blk_ptr).replace("*", " ").strip().split()[0]
+        assert len(ptypes) == 14, f"expected 14 params in probe_sizes, got {len(ptypes)}: {ptypes}"
+        t_ob, t_obb, t_ot, t_oc, t_occ, t_ou8, t_ou16, t_ou32, t_oi64, t_of64, t_optr, t_blk_ptr, t_prot_ptr, t_chdr_ptr = ptypes
+        def _strip_ptr(p: str) -> str:
+            return re.sub(r"\bZC_RESTRICT\b|\bconst\b|\brestrict\b", "", p).replace("*", " ").strip().split()[0]
+        t_blk = _strip_ptr(t_blk_ptr)
+        t_prot = _strip_ptr(t_prot_ptr)
+        t_chdr = _strip_ptr(t_chdr_ptr)
 
         c11_checks = f"""
 #include <stddef.h>
@@ -376,10 +520,14 @@ _Static_assert(sizeof({t_oi64}) == 16, "sizeof(?i64) != 16");
 _Static_assert(sizeof({t_of64}) == 16, "sizeof(?f64) != 16");
 _Static_assert(sizeof({t_optr}) == 16, "sizeof(?*i64) != 16");
 _Static_assert(sizeof({t_blk}) == 520, "sizeof(OptBlock64I64) != 520");
+_Static_assert(sizeof({t_prot}) == 16, "sizeof(OptProtectedI64) != 16");
+_Static_assert(sizeof({t_chdr}) == 16, "sizeof(OptCompactHdr) != 16");
 _Static_assert(offsetof({t_ou32}, val) == 0, "offsetof(?u32, val) != 0");
 _Static_assert(offsetof({t_oi64}, val) == 0, "offsetof(?i64, val) != 0");
 _Static_assert(offsetof({t_of64}, val) == 0, "offsetof(?f64, val) != 0");
 _Static_assert(offsetof({t_optr}, val) == 0, "offsetof(?*i64, val) != 0");
+_Static_assert(offsetof({t_prot}, val) == 0, "offsetof(OptProtectedI64, val) != 0");
+_Static_assert(offsetof({t_chdr}, valid) == 0, "offsetof(OptCompactHdr, valid) != 0");
 
 static int zc_check_some_null_ptr(void) {{
     {t_optr} p = {{ .val = NULL, .is_some = true }};

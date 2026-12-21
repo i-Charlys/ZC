@@ -231,3 +231,336 @@ fn opt_b64_f64_sum_valid(b: &OptBlock64F64) -> f64 {
     }
     return acc
 }
+
+// =========================================================================
+// Combined Pillar 1: Exact SECDED(73, 65) + 48-Bit Metadata + Catalytic Borrow
+//   OptProtectedI64 has exact sizeof = 16 B == sizeof(?i64) (0 extra bytes!):
+//     - octets 0..7:  val (payload-first, offset 0)
+//     - octet  8:     is_some (0 = none, 1 = Some)
+//     - octet  9:     ecc (7 Hamming parity bits + 1 overall even-parity bit)
+//     - octet  10:    flags (free metadata)
+//     - octet  11:    tag   (free metadata)
+//     - octets 12..15: gen  (generation counter / none-origin site_id / catalytic scratch)
+//   Corrects ANY 1-bit flip across all 73 bits (val + is_some + ecc) and
+//   detects ANY 2-bit flip. Catalytic XOR borrow on `gen` mirrors
+//   `lean4/ZcUltraMemCert.lean` (`catalytic_xor_restores`).
+// =========================================================================
+
+struct OptProtectedI64 {
+    val: i64,
+    is_some: u8,
+    ecc: u8,
+    flags: u8,
+    tag: u8,
+    gen: u32,
+}
+
+fn opt_secded73_pos(i: u64) -> u64 {
+    p := i +% 3u64
+    if p >= 4u64 {
+        p = p +% 1u64
+    }
+    if p >= 8u64 {
+        p = p +% 1u64
+    }
+    if p >= 16u64 {
+        p = p +% 1u64
+    }
+    if p >= 32u64 {
+        p = p +% 1u64
+    }
+    if p >= 64u64 {
+        p = p +% 1u64
+    }
+    return p
+}
+
+fn opt_secded73_encode(val_u64: u64, is_some: u8) -> u8 {
+    h: u8 := 0u8
+    ones: u8 := 0u8
+    for i in 0u64..64u64 {
+        if ((val_u64 >> i) & 1u64) != 0u64 {
+            pos := opt_secded73_pos(i)
+            h = h ^ u8(pos)
+            ones = ones ^ 1u8
+        }
+    }
+    if (is_some & 1u8) != 0u8 {
+        h = h ^ u8(72u64)
+        ones = ones ^ 1u8
+    }
+    for k in 0u64..7u64 {
+        ones = ones ^ (u8((u64(h) >> k) & 1u64))
+    }
+    return (h & 0x7Fu8) | (ones << 7u8)
+}
+
+// Returns `(status, repaired_val_u64, repaired_is_some)`:
+//   status == 0: clean, status == 1: 1-bit error repaired, status == 2: 2-bit error detected.
+fn opt_secded73_verify_repair(val_u64: u64, is_some: u8, ecc: u8) -> (u8, u64, u8) {
+    syn: u64 := 0u64
+    tot: u8 := 0u8
+    for i in 0u64..64u64 {
+        if ((val_u64 >> i) & 1u64) != 0u64 {
+            syn = syn ^ opt_secded73_pos(i)
+            tot = tot ^ 1u8
+        }
+    }
+    if (is_some & 1u8) != 0u8 {
+        syn = syn ^ 72u64
+        tot = tot ^ 1u8
+    }
+    for k in 0u64..7u64 {
+        if ((u64(ecc) >> k) & 1u64) != 0u64 {
+            syn = syn ^ (1u64 << k)
+            tot = tot ^ 1u8
+        }
+    }
+    tot = tot ^ ((ecc >> 7u8) & 1u8)
+    if syn == 0u64 && tot == 0u8 {
+        return (0u8, val_u64, is_some)
+    }
+    if tot == 1u8 {
+        if syn == 0u64 {
+            return (1u8, val_u64, is_some)
+        }
+        if syn <= 72u64 {
+            if (syn & (syn -% 1u64)) == 0u64 {
+                return (1u8, val_u64, is_some)
+            }
+            if syn == 72u64 {
+                return (1u8, val_u64, is_some ^ 1u8)
+            }
+            for i in 0u64..64u64 {
+                if opt_secded73_pos(i) == syn {
+                    return (1u8, val_u64 ^ (1u64 << i), is_some)
+                }
+            }
+        }
+        return (2u8, val_u64, is_some)
+    }
+    return (2u8, val_u64, is_some)
+}
+
+fn opt_prot_i64_some(val: i64, flags: u8, tag: u8, gen: u32) -> OptProtectedI64 {
+    ecc := opt_secded73_encode(u64(val), 1u8)
+    return OptProtectedI64 { val: val, is_some: 1u8, ecc: ecc, flags: flags, tag: tag, gen: gen }
+}
+
+fn opt_prot_i64_none(flags: u8, tag: u8, site_id: u32) -> OptProtectedI64 {
+    ecc := opt_secded73_encode(0u64, 0u8)
+    return OptProtectedI64 { val: 0i64, is_some: 0u8, ecc: ecc, flags: flags, tag: tag, gen: site_id }
+}
+
+fn opt_prot_i64_read(p: &OptProtectedI64) -> (u8, ?i64) {
+    (st, rv, rs) := opt_secded73_verify_repair(u64(p.val), p.is_some, p.ecc)
+    if st == 2u8 {
+        return (2u8, none)
+    }
+    if st == 1u8 {
+        p.val = i64(rv)
+        p.is_some = rs
+        p.ecc = opt_secded73_encode(rv, rs)
+    }
+    if (rs & 1u8) == 0u8 {
+        return (st, none)
+    }
+    return (st, Some(i64(rv)))
+}
+
+// Reversible catalytic borrow over the 4-byte `gen` field (exclusive owner required).
+// Applying twice with the exact same `mask` restores `gen` bit-for-bit verbatim.
+fn opt_prot_i64_cat_xor_gen(p: &OptProtectedI64, mask: u32) {
+    p.gen = p.gen ^ mask
+}
+
+// =========================================================================
+// Combined Pillar 2: Rank1-Compacted Sparse Option<i64> Block (OptCompactHdr)
+//   Exact sizeof(OptCompactHdr) = 16 B + 8*k B in caller-owned slab (`k = popcount(valid)`):
+//     - k = 1/64:  24 B total (vs 1,024 B AoS = 42.7x, vs 520 B OptBlock64 = 21.7x)
+//     - k = 8/64:  80 B total (vs 1,024 B AoS = 12.8x, vs 520 B OptBlock64 =  6.5x)
+//     - k = 32/64: 272 B total (vs 1,024 B AoS = 3.8x, vs 520 B OptBlock64 =  1.9x)
+//   Random access `get(idx)` is O(1) via `rank1` popcount. `ecc_valid` protects
+//   `valid` with exact SECDED(73,65) (corrects any 1-bit flip in the validity bitmap).
+// =========================================================================
+
+struct OptCompactHdr {
+    valid: u64,
+    base_off: u32,
+    gen: u16,
+    ecc_valid: u8,
+    flags: u8,
+}
+
+fn opt_rank1_before(mask: u64, idx: u64) -> u64 {
+    if idx == 0u64 {
+        return 0u64
+    }
+    if idx >= 64u64 {
+        return opt_popcount_u64(mask)
+    }
+    return opt_popcount_u64(mask & ((1u64 << idx) -% 1u64))
+}
+
+fn opt_compact_pack_i64(
+    src: &OptBlock64I64,
+    h: &OptCompactHdr,
+    slab: i64[],
+    base_off: u32,
+    gen: u16,
+    flags: u8,
+) -> u64 {
+    mask := src.valid
+    k := opt_popcount_u64(mask)
+    start := u64(base_off)
+    if start +% k > u64(slab.len) {
+        h.valid = 0u64
+        h.base_off = base_off
+        h.gen = gen
+        h.ecc_valid = opt_secded73_encode(0u64, 0u8)
+        h.flags = flags
+        return 0u64
+    }
+    w: u64 := 0u64
+    for i in 0u64..64u64 {
+        if ((mask >> i) & 1u64) != 0u64 {
+            slab[start +% w] = src.vals[i]
+            w = w +% 1u64
+        }
+    }
+    h.valid = mask
+    h.base_off = base_off
+    h.gen = gen
+    h.ecc_valid = opt_secded73_encode(mask, 0u8)
+    h.flags = flags
+    return w
+}
+
+fn opt_compact_verify_repair_hdr(h: &OptCompactHdr) -> u8 {
+    (st, rv, _) := opt_secded73_verify_repair(h.valid, 0u8, h.ecc_valid)
+    if st == 1u8 {
+        h.valid = rv
+        h.ecc_valid = opt_secded73_encode(rv, 0u8)
+    }
+    return st
+}
+
+fn opt_compact_get_i64(h: &OptCompactHdr, slab: const i64[], idx: u64) -> ?i64 {
+    if idx >= 64u64 {
+        return none
+    }
+    if ((h.valid >> idx) & 1u64) == 0u64 {
+        return none
+    }
+    pos := u64(h.base_off) +% opt_rank1_before(h.valid, idx)
+    if pos >= u64(slab.len) {
+        return none
+    }
+    return Some(slab[pos])
+}
+
+fn opt_compact_sum_i64(h: &OptCompactHdr, slab: const i64[]) -> i64 {
+    k := opt_popcount_u64(h.valid)
+    start := u64(h.base_off)
+    if start +% k > u64(slab.len) {
+        return 0i64
+    }
+    acc: i64 := 0i64
+    for j in 0u64..k {
+        acc = acc +% slab[start +% j]
+    }
+    return acc
+}
+
+// =========================================================================
+// Combined Pillar 3: Mixed-Radix 5 x ?bool per Byte (3^5 = 243 <= 256)
+//   Exact bijection (`1.60 bits/elem`, 5x denser than 1 B niche-packed ?bool!),
+//   mirroring `lean4/ZcSubBitCodec.lean`. Values 243..255 remain 13 free niches!
+// =========================================================================
+
+fn opt_bool_to_trit(x: ?bool) -> u8 {
+    return switch x {
+        None => 0u8
+        Some(false) => 1u8
+        Some(true) => 2u8
+    }
+}
+
+fn opt_trit_to_bool(t: u8) -> ?bool {
+    if t == 1u8 {
+        return Some(false)
+    }
+    if t == 2u8 {
+        return Some(true)
+    }
+    return none
+}
+
+fn opt_bool5_pow3(idx: u64) -> u64 {
+    if idx == 0u64 {
+        return 1u64
+    }
+    if idx == 1u64 {
+        return 3u64
+    }
+    if idx == 2u64 {
+        return 9u64
+    }
+    if idx == 3u64 {
+        return 27u64
+    }
+    return 81u64
+}
+
+fn opt_bool5_pack(b0: ?bool, b1: ?bool, b2: ?bool, b3: ?bool, b4: ?bool) -> u8 {
+    t0 := u64(opt_bool_to_trit(b0))
+    t1 := u64(opt_bool_to_trit(b1))
+    t2 := u64(opt_bool_to_trit(b2))
+    t3 := u64(opt_bool_to_trit(b3))
+    t4 := u64(opt_bool_to_trit(b4))
+    return u8(t0 +% t1 *% 3u64 +% t2 *% 9u64 +% t3 *% 27u64 +% t4 *% 81u64)
+}
+
+fn opt_bool5_is_valid(packed: u8) -> bool {
+    return packed < 243u8
+}
+
+fn opt_bool5_get(packed: u8, idx: u64) -> ?bool {
+    if idx >= 5u64 || packed >= 243u8 {
+        return none
+    }
+    p := opt_bool5_pow3(idx)
+    t := u8((u64(packed) / p) % 3u64)
+    return opt_trit_to_bool(t)
+}
+
+fn opt_bool5_set(packed: u8, idx: u64, v: ?bool) -> u8 {
+    if idx >= 5u64 || packed >= 243u8 {
+        return packed
+    }
+    p := opt_bool5_pow3(idx)
+    old_t := (u64(packed) / p) % 3u64
+    new_t := u64(opt_bool_to_trit(v))
+    return u8((u64(packed) -% (old_t *% p)) +% (new_t *% p))
+}
+
+fn opt_bool5_bytes_get(buf: const u8[], idx: u64) -> ?bool {
+    byte_idx := idx / 5u64
+    if byte_idx >= u64(buf.len) {
+        return none
+    }
+    return opt_bool5_get(buf[byte_idx], idx % 5u64)
+}
+
+fn opt_bool5_bytes_set(buf: u8[], idx: u64, v: ?bool) -> bool {
+    byte_idx := idx / 5u64
+    if byte_idx >= u64(buf.len) {
+        return false
+    }
+    cur := buf[byte_idx]
+    if cur >= 243u8 {
+        return false
+    }
+    buf[byte_idx] = opt_bool5_set(cur, idx % 5u64, v)
+    return true
+}
