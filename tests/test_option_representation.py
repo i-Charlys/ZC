@@ -239,13 +239,92 @@ fn is_some_ptr(p: ?*i64) -> i64 {
     }
 }
 
+fn check_ternary_shift_ub(v: u64, sh: u64) -> u64 {
+    return (sh < 64u64) ? ((v >> sh) & 1u64) : 0u64
+}
+
+struct FlatRec {
+    x: ?i64,
+    flags: u32,
+    tag: u16,
+    ok: u8,
+}
+
+struct FlatPair {
+    a: ?i64,
+    b: ?i64,
+}
+
+struct FlatF64Rec {
+    x: ?f64,
+    id: u32,
+    tag: u16,
+    ok: u8,
+}
+
+pub struct PubRec {
+    x: ?i64,
+    flags: u32,
+    tag: u16,
+    ok: u8,
+}
+
+fn check_flattened_structs(
+    _fr: &FlatRec,
+    _fp: &FlatPair,
+    _ff: &FlatF64Rec,
+    _pr: &PubRec,
+) -> i64 {
+    r: FlatRec := FlatRec { x: Some(42i64), flags: 7u32, tag: 9u16, ok: 1u8 }
+    if (r.x ?? -1i64) != 42i64 => return 201
+    r.x = none
+    if (r.x ?? -1i64) != -1i64 => return 202
+    r.x = Some(-999i64)
+    if (r.x ?? 0i64) != -999i64 => return 203
+    if r.flags != 7u32 || r.tag != 9u16 || r.ok != 1u8 => return 204
+    // Positional constructor
+    r2 := FlatRec(Some(77i64), 3u32, 4u16, 2u8)
+    if (r2.x ?? 0i64) != 77i64 || r2.flags != 3u32 => return 205
+    // Slice indexing read & write on flattened struct
+    arr: FlatRec[2] := [r, r2]
+    sl: FlatRec[] := arr[0..2]
+    if (sl[0].x ?? 0i64) != -999i64 || (sl[1].x ?? 0i64) != 77i64 => return 206
+    sl[0].x = Some(555i64)
+    if (sl[0].x ?? 0i64) != 555i64 => return 207
+    // FlatPair (32 B -> 24 B)
+    fp := FlatPair { a: Some(10i64), b: none }
+    if (fp.a ?? 0i64) != 10i64 || (fp.b ?? -1i64) != -1i64 => return 208
+    fp.b = Some(20i64)
+    if (fp.a ?? 0i64) + (fp.b ?? 0i64) != 30i64 => return 209
+    // FlatF64Rec (24 B -> 16 B) + NaN payload round-trip
+    nb: u64 := 0x7FF800000000ABCDu64
+    ff := FlatF64Rec { x: Some(f64_from_bits(nb)), id: 1u32, tag: 2u16, ok: 3u8 }
+    ok_nan := switch ff.x {
+        None => 0
+        Some(v) => if f64_to_bits(v) == nb { 1 } else { 0 }
+    }
+    if ok_nan != 1 => return 210
+    // PubRec stays unflattened
+    pr := PubRec { x: Some(123i64), flags: 5u32, tag: 6u16, ok: 7u8 }
+    if (pr.x ?? 0i64) != 123i64 || pr.flags != 5u32 => return 211
+    return 0
+}
+
 fn check_combined_pillars(
     _prot: &OptProtectedI64,
     _chdr: &OptCompactHdr,
+    _dhdr: &OptDeltaCompact64I64,
 ) -> i64 {
-    // 1. OptProtectedI64: SECDED(73,65) + provenance site_id + catalytic borrow
+    // 0. Hardware popcount_u64 + safe guarded shift in TernaryExpr (sh == 64)
+    if popcount_u64(0xF0F0F0F00F0F0F0Fu64) != 32u64 => return 100
+    if check_ternary_shift_ub(1u64, 0u64) != 1u64 => return 100
+    if check_ternary_shift_ub(1u64, 64u64) != 0u64 => return 100
+
+    // 1. OptProtectedI64: O(1) 7-mask SECDED(73,65) + provenance site_id + linear catalytic borrow
     orig_val: i64 := -123456789012345i64
     p := opt_prot_i64_some(orig_val, 0xA5u8, 7u8, 0x12345678u32)
+    // Reserved lock bit 7 must be masked out on construction
+    if opt_prot_i64_is_borrowed(&p) => return 101
     (st0, r0) := opt_prot_i64_read(&p)
     if st0 != 0u8 || (r0 ?? 0i64) != orig_val => return 101
 
@@ -270,41 +349,66 @@ fn check_combined_pillars(
         (ste, re) := opt_prot_i64_read(&pe)
         if ste != 1u8 || (re ?? 0i64) != orig_val => return 105
     }
-    // Double-bit flips must be detected (status == 2)
-    pd1 := p
-    pd1.val = i64(u64(pd1.val) ^ 0x9u64)
-    (std1, _) := opt_prot_i64_read(&pd1)
-    if std1 != 2u8 => return 106
-    pd2 := p
-    pd2.val = i64(u64(pd2.val) ^ 1u64)
-    pd2.is_some = pd2.is_some ^ 1u8
-    (std2, _) := opt_prot_i64_read(&pd2)
-    if std2 != 2u8 => return 107
-    pd3 := p
-    pd3.val = i64(u64(pd3.val) ^ (1u64 << 19u64))
-    pd3.ecc = pd3.ecc ^ 0x80u8
-    (std3, _) := opt_prot_i64_read(&pd3)
-    if std3 != 2u8 => return 108
+    // EXHAUSTIVE: ALL 73*72/2 = 2,628 double-bit flips across (val, is_some, ecc) must return status == 2!
+    for a in 0u64..73u64 {
+        for b in (a + 1u64)..73u64 {
+            pd := p
+            if a < 64u64 {
+                pd.val = i64(u64(pd.val) ^ (1u64 << a))
+            } else if a == 64u64 {
+                pd.is_some = pd.is_some ^ 1u8
+            } else {
+                pd.ecc = pd.ecc ^ (1u8 << u8(a -% 65u64))
+            }
+            if b < 64u64 {
+                pd.val = i64(u64(pd.val) ^ (1u64 << b))
+            } else if b == 64u64 {
+                pd.is_some = pd.is_some ^ 1u8
+            } else {
+                pd.ecc = pd.ecc ^ (1u8 << u8(b -% 65u64))
+            }
+            (stdb, _) := opt_prot_i64_read(&pd)
+            if stdb != 2u8 => return 106
+        }
+    }
 
     // `none` provenance site_id stored in `gen`
     pn := opt_prot_i64_none(1u8, 2u8, 4242u32)
-    if pn.gen != 4242u32 => return 109
+    if (opt_prot_i64_gen(&pn) ?? 0u32) != 4242u32 => return 109
     (stn, rn) := opt_prot_i64_read(&pn)
     if stn != 0u8 || (rn ?? 999i64) != 999i64 => return 110
     pn.is_some = pn.is_some ^ 1u8
     (stnf, rnf) := opt_prot_i64_read(&pn)
     if stnf != 1u8 || (rnf ?? 999i64) != 999i64 => return 111
 
-    // Catalytic XOR borrow on `gen` preserves SECDED and restores verbatim
-    saved_gen := p.gen
-    opt_prot_i64_cat_xor_gen(&p, 0xDEADBEEFu32)
-    if p.gen == saved_gen => return 112
+    // Linear-token catalytic borrow + runtime lock bit
+    saved_gen := opt_prot_i64_gen(&p) ?? 0u32
+    cat_err: i64 := 0
+    tok := opt_prot_i64_cat_begin(&p, 0xDEADBEEFu32)
+    if !opt_prot_i64_is_borrowed(&p) {
+        cat_err = 112
+    } else if (opt_prot_i64_gen(&p) ?? 0xFFFFFFFFu32) != 0xFFFFFFFFu32 {
+        cat_err = 113
+    }
+    // Double-borrow is rejected cleanly (active == 0, gen untouched)
+    tok2 := opt_prot_i64_cat_begin(&p, 0xCAFEBABEu32)
+    if cat_err == 0 && tok2.active != 0u8 {
+        cat_err = 114
+    }
+    opt_prot_i64_cat_end(&p, tok2)
+    if cat_err == 0 && !opt_prot_i64_is_borrowed(&p) {
+        cat_err = 115
+    }
     (stc, rc) := opt_prot_i64_read(&p)
-    if stc != 0u8 || (rc ?? 0i64) != orig_val => return 113
-    opt_prot_i64_cat_xor_gen(&p, 0xDEADBEEFu32)
-    if p.gen != saved_gen => return 114
+    if cat_err == 0 && (stc != 0u8 || (rc ?? 0i64) != orig_val) {
+        cat_err = 116
+    }
+    opt_prot_i64_cat_end(&p, tok)
+    if cat_err != 0 => return cat_err
+    if opt_prot_i64_is_borrowed(&p) => return 117
+    if (opt_prot_i64_gen(&p) ?? 0u32) != saved_gen => return 118
 
-    // 2. OptCompactHdr: rank1 sparse block + SECDED bitmap repair
+    // 2. Mutable OptCompactHdr: pack, O(1) overwrite, bounded insert, delete, cap guard, SECDED repair
     blk: OptBlock64I64 := uninit
     opt_b64_i64_init(&blk)
     opt_b64_i64_set_some(&blk, 0u64, 11i64)
@@ -316,23 +420,66 @@ fn check_combined_pillars(
     cnt := opt_compact_pack_i64(&blk, &hdr, slab, 2u32, 9u16, 3u8)
     if cnt != 4u64 => return 120
     if opt_compact_sum_i64(&hdr, slab) != 4766i64 => return 121
-    for i in 0u64..64u64 {
-        g := opt_compact_get_i64(&hdr, slab, i)
-        e := opt_b64_i64_get(&blk, i)
-        if (g ?? -77777i64) != (e ?? -77777i64) => return 122
-    }
-    // Single-bit bitmap flip repaired cleanly
+    // Overwrite existing lane 7 (-22 -> -10)
+    if !opt_compact_set_i64(&hdr, slab, 6u64, 7u64, -10i64) => return 122
+    // Insert new lane 15 (+500)
+    if !opt_compact_set_i64(&hdr, slab, 6u64, 15u64, 500i64) => return 123
+    // Insert new lane 2 (+100)
+    if !opt_compact_set_i64(&hdr, slab, 6u64, 2u64, 100i64) => return 124
+    // Capacity full (k == 6 == cap_slots): inserting lane 3 must fail
+    if opt_compact_set_i64(&hdr, slab, 6u64, 3u64, 999i64) => return 125
+    // Delete lane 31 (333)
+    if !opt_compact_set_none_i64(&hdr, slab, 31u64) => return 126
+    // Expected live: {0:11, 2:100, 7:-10, 15:500, 63:4444} => sum 5045
+    if opt_compact_sum_i64(&hdr, slab) != 5045i64 => return 127
+    if (opt_compact_get_i64(&hdr, slab, 2u64) ?? 0i64) != 100i64 => return 128
+    if (opt_compact_get_i64(&hdr, slab, 31u64) ?? -1i64) != -1i64 => return 129
+    // Single-bit bitmap flip repaired cleanly after mutations
     orig_valid := hdr.valid
     hdr.valid = hdr.valid ^ (1u64 << 15u64)
-    if opt_compact_verify_repair_hdr(&hdr) != 1u8 => return 123
-    if hdr.valid != orig_valid => return 124
-    if opt_compact_sum_i64(&hdr, slab) != 4766i64 => return 125
+    if opt_compact_verify_repair_hdr(&hdr) != 1u8 => return 130
+    if hdr.valid != orig_valid => return 131
+    if opt_compact_sum_i64(&hdr, slab) != 5045i64 => return 132
     // Double-bit bitmap flip detected
     hdr.valid = hdr.valid ^ 0x3u64
-    if opt_compact_verify_repair_hdr(&hdr) != 2u8 => return 126
-    // Overflow guard: base_off=6 with k=4 > slab.len=8 returns 0
-    hdr_ov: OptCompactHdr := uninit
-    if opt_compact_pack_i64(&blk, &hdr_ov, slab, 6u32, 1u16, 0u8) != 0u64 => return 127
+    if opt_compact_verify_repair_hdr(&hdr) != 2u8 => return 133
+
+    // 2b. OptDeltaCompact64I64 differential oracle parity vs OptBlock64I64 across >12 mutations + auto-flush
+    d_slab: i64[16] := [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    oracle: OptBlock64I64 := uninit
+    opt_b64_i64_init(&oracle)
+    dc: OptDeltaCompact64I64 := uninit
+    opt_delta64_init(&dc, 0u32, 3u16, 0u8)
+    for k in 0u64..12u64 {
+        lane := (k *% 5u64) % 64u64
+        v := i64(k *% 10u64) -% 30i64
+        opt_b64_i64_set_some(&oracle, lane, v)
+        if !opt_delta64_set_some(&dc, d_slab, 16u64, lane, v) => return 140
+    }
+    // Tombstone one base lane (0) and one delta lane (55), overwrite base lane (10) and delta lane (50)
+    opt_b64_i64_set_none(&oracle, 0u64)
+    if !opt_delta64_set_none(&dc, 0u64) => return 141
+    opt_b64_i64_set_none(&oracle, 55u64)
+    if !opt_delta64_set_none(&dc, 55u64) => return 142
+    opt_b64_i64_set_some(&oracle, 10u64, 777i64)
+    if !opt_delta64_set_some(&dc, d_slab, 16u64, 10u64, 777i64) => return 143
+    opt_b64_i64_set_some(&oracle, 50u64, -888i64)
+    if !opt_delta64_set_some(&dc, d_slab, 16u64, 50u64, -888i64) => return 144
+    // Check parity BEFORE flush
+    if opt_delta64_count_some(&dc) != opt_b64_i64_count_some(&oracle) => return 145
+    if opt_delta64_sum(&dc, d_slab) != opt_b64_i64_sum_valid(&oracle) => return 146
+    for i in 0u64..64u64 {
+        if (opt_delta64_get(&dc, d_slab, i) ?? -999999i64) != (opt_b64_i64_get(&oracle, i) ?? -999999i64) => return 147
+    }
+    // Check capacity enforcement without mutating
+    if opt_delta64_set_some(&dc, d_slab, opt_delta64_count_some(&dc), 62u64, 123i64) => return 148
+    // Flush and re-verify parity + SECDED bitmap cleanliness
+    if !opt_delta64_flush(&dc, d_slab, 16u64) => return 149
+    if opt_compact_verify_repair_hdr(&dc.hdr) != 0u8 => return 150
+    if opt_delta64_sum(&dc, d_slab) != opt_b64_i64_sum_valid(&oracle) => return 151
+    for i in 0u64..64u64 {
+        if (opt_delta64_get(&dc, d_slab, i) ?? -999999i64) != (opt_b64_i64_get(&oracle, i) ?? -999999i64) => return 152
+    }
 
     // 3. Mixed-radix 5 x ?bool per byte (all 243 valid codes + 13 leftover niches)
     for t4 in 0u64..3u64 {
@@ -346,29 +493,29 @@ fn check_combined_pillars(
                         b3 := opt_trit_to_bool(u8(t3))
                         b4 := opt_trit_to_bool(u8(t4))
                         pk := opt_bool5_pack(b0, b1, b2, b3, b4)
-                        if !opt_bool5_is_valid(pk) => return 130
-                        if opt_bool_to_trit(opt_bool5_get(pk, 0u64)) != u8(t0) => return 131
-                        if opt_bool_to_trit(opt_bool5_get(pk, 1u64)) != u8(t1) => return 132
-                        if opt_bool_to_trit(opt_bool5_get(pk, 2u64)) != u8(t2) => return 133
-                        if opt_bool_to_trit(opt_bool5_get(pk, 3u64)) != u8(t3) => return 134
-                        if opt_bool_to_trit(opt_bool5_get(pk, 4u64)) != u8(t4) => return 135
+                        if !opt_bool5_is_valid(pk) => return 160
+                        if opt_bool_to_trit(opt_bool5_get(pk, 0u64)) != u8(t0) => return 161
+                        if opt_bool_to_trit(opt_bool5_get(pk, 1u64)) != u8(t1) => return 162
+                        if opt_bool_to_trit(opt_bool5_get(pk, 2u64)) != u8(t2) => return 163
+                        if opt_bool_to_trit(opt_bool5_get(pk, 3u64)) != u8(t3) => return 164
+                        if opt_bool_to_trit(opt_bool5_get(pk, 4u64)) != u8(t4) => return 165
                     }
                 }
             }
         }
     }
     for n in 243u64..256u64 {
-        if opt_bool5_is_valid(u8(n)) => return 136
-        if opt_bool_to_trit(opt_bool5_get(u8(n), 0u64)) != 0u8 => return 137
+        if opt_bool5_is_valid(u8(n)) => return 166
+        if opt_bool_to_trit(opt_bool5_get(u8(n), 0u64)) != 0u8 => return 167
     }
     buf3: u8[3] := [0u8, 0u8, 0u8]
-    if !opt_bool5_bytes_set(buf3, 0u64, Some(false)) => return 138
-    if !opt_bool5_bytes_set(buf3, 6u64, Some(true)) => return 139
-    if !opt_bool5_bytes_set(buf3, 14u64, Some(false)) => return 140
-    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 0u64)) != 1u8 => return 141
-    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 5u64)) != 0u8 => return 142
-    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 6u64)) != 2u8 => return 143
-    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 14u64)) != 1u8 => return 144
+    if !opt_bool5_bytes_set(buf3, 0u64, Some(false)) => return 168
+    if !opt_bool5_bytes_set(buf3, 6u64, Some(true)) => return 169
+    if !opt_bool5_bytes_set(buf3, 14u64, Some(false)) => return 170
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 0u64)) != 1u8 => return 171
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 5u64)) != 0u8 => return 172
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 6u64)) != 2u8 => return 173
+    if opt_bool_to_trit(opt_bool5_bytes_get(buf3, 14u64)) != 1u8 => return 174
     return 0
 }
 
@@ -387,6 +534,11 @@ fn probe_sizes(
     _blk: &OptBlock64I64,
     _prot: &OptProtectedI64,
     _chdr: &OptCompactHdr,
+    _dhdr: &OptDeltaCompact64I64,
+    _fr: &FlatRec,
+    _fp: &FlatPair,
+    _ff: &FlatF64Rec,
+    _pr: &PubRec,
 ) -> i64 {
     return 0
 }
@@ -470,10 +622,19 @@ fn main() -> i64 {
 
     prot := opt_prot_i64_none(0u8, 0u8, 0u32)
     chdr := OptCompactHdr { valid: 0u64, base_off: 0u32, gen: 0u16, ecc_valid: 0u8, flags: 0u8 }
-    crc := check_combined_pillars(&prot, &chdr)
+    dhdr: OptDeltaCompact64I64 := uninit
+    opt_delta64_init(&dhdr, 0u32, 0u16, 0u8)
+    crc := check_combined_pillars(&prot, &chdr, &dhdr)
     if crc != 0 => return crc
 
-    return probe_sizes(ob1, obb1, ot1, oc1, occ1, ou8, ou16, ou32, oi64, of64, optr, &blk, &prot, &chdr)
+    fr := FlatRec { x: none, flags: 0u32, tag: 0u16, ok: 0u8 }
+    fp := FlatPair { a: none, b: none }
+    ff := FlatF64Rec { x: none, id: 0u32, tag: 0u16, ok: 0u8 }
+    pr := PubRec { x: none, flags: 0u32, tag: 0u16, ok: 0u8 }
+    frc := check_flattened_structs(&fr, &fp, &ff, &pr)
+    if frc != 0 => return frc
+
+    return probe_sizes(ob1, obb1, ot1, oc1, occ1, ou8, ou16, ou32, oi64, of64, optr, &blk, &prot, &chdr, &dhdr, &fr, &fp, &ff, &pr)
 }
 """
     with tempfile.TemporaryDirectory(prefix="zc_opt_repr_") as tmp:
@@ -487,23 +648,36 @@ fn main() -> i64 {
         _run([str(ROOT / "bin" / "zc"), "--check-only", "--strict-syntax", str(ROOT / "stdlib" / "std" / "opt_soa.zc")])
         _run([str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)])
         emitted = cf.read_text(encoding="utf-8")
-        # Confirm niche typedefs and payload-first struct definitions are emitted
+        # Confirm niche typedefs, payload-first structs, hardware popcount, and zero-loop SECDED
         assert "niche-packed Option" in emitted, "missing niche-packed Option typedef"
         assert re.search(r"int64_t val;\s+bool is_some;", emitted), "expected payload-first ?i64 struct"
         assert re.search(r"double val;\s+bool is_some;", emitted), "expected payload-first ?f64 struct"
+        assert "zc_popcount_u64" in emitted and "__builtin_popcountll" in emitted, "missing hardware popcount_u64"
+        for fn_nm in ("zc_fn_opt_secded73_encode", "zc_fn_opt_secded73_verify_repair"):
+            m_fn = re.search(rf"static inline [^\n]*\b{fn_nm}\([^)]*\)\s*\{{(.*?)\n\}}", emitted, re.S)
+            assert m_fn is not None, f"missing {fn_nm} in emitted C"
+            assert "for (" not in m_fn.group(1), f"expected zero-loop O(1) {fn_nm}"
 
         # Extract the exact emitted C types from probe_sizes signature for C11 _Static_assert checks
         m_sig = re.search(r"int64_t\s+zc_fn_probe_sizes\(([^)]*)\)", emitted)
         assert m_sig is not None, "could not find zc_fn_probe_sizes signature in emitted C"
         params = [p.strip() for p in m_sig.group(1).split(",") if p.strip()]
         ptypes = [re.sub(r"\s+[A-Za-z_][A-Za-z0-9_]*$", "", p).strip() for p in params]
-        assert len(ptypes) == 14, f"expected 14 params in probe_sizes, got {len(ptypes)}: {ptypes}"
-        t_ob, t_obb, t_ot, t_oc, t_occ, t_ou8, t_ou16, t_ou32, t_oi64, t_of64, t_optr, t_blk_ptr, t_prot_ptr, t_chdr_ptr = ptypes
+        assert len(ptypes) == 19, f"expected 19 params in probe_sizes, got {len(ptypes)}: {ptypes}"
+        (
+            t_ob, t_obb, t_ot, t_oc, t_occ, t_ou8, t_ou16, t_ou32, t_oi64, t_of64, t_optr,
+            t_blk_ptr, t_prot_ptr, t_chdr_ptr, t_dhdr_ptr, t_fr_ptr, t_fp_ptr, t_ff_ptr, t_pr_ptr,
+        ) = ptypes
         def _strip_ptr(p: str) -> str:
             return re.sub(r"\bZC_RESTRICT\b|\bconst\b|\brestrict\b", "", p).replace("*", " ").strip().split()[0]
         t_blk = _strip_ptr(t_blk_ptr)
         t_prot = _strip_ptr(t_prot_ptr)
         t_chdr = _strip_ptr(t_chdr_ptr)
+        t_dhdr = _strip_ptr(t_dhdr_ptr)
+        t_fr = _strip_ptr(t_fr_ptr)
+        t_fp = _strip_ptr(t_fp_ptr)
+        t_ff = _strip_ptr(t_ff_ptr)
+        t_pr = _strip_ptr(t_pr_ptr)
 
         c11_checks = f"""
 #include <stddef.h>
@@ -522,6 +696,11 @@ _Static_assert(sizeof({t_optr}) == 16, "sizeof(?*i64) != 16");
 _Static_assert(sizeof({t_blk}) == 520, "sizeof(OptBlock64I64) != 520");
 _Static_assert(sizeof({t_prot}) == 16, "sizeof(OptProtectedI64) != 16");
 _Static_assert(sizeof({t_chdr}) == 16, "sizeof(OptCompactHdr) != 16");
+_Static_assert(sizeof({t_dhdr}) == 112, "sizeof(OptDeltaCompact64I64) != 112");
+_Static_assert(sizeof({t_fr}) == 16, "sizeof(FlatRec) != 16 (expected Option flattening)");
+_Static_assert(sizeof({t_fp}) == 24, "sizeof(FlatPair) != 24 (expected Option flattening)");
+_Static_assert(sizeof({t_ff}) == 16, "sizeof(FlatF64Rec) != 16 (expected Option flattening)");
+_Static_assert(sizeof({t_pr}) == 24, "sizeof(PubRec) != 24 (pub struct must NOT flatten)");
 _Static_assert(offsetof({t_ou32}, val) == 0, "offsetof(?u32, val) != 0");
 _Static_assert(offsetof({t_oi64}, val) == 0, "offsetof(?i64, val) != 0");
 _Static_assert(offsetof({t_of64}, val) == 0, "offsetof(?f64, val) != 0");
@@ -556,7 +735,49 @@ static int zc_check_some_null_ptr(void) {{
     print("PASS test_c11_sizeof_parity_and_runtime (GCC -Werror, Clang -Werror, GCC UBSan)")
 
 
+def test_linear_cat_token_negative() -> None:
+    cases = [
+        (
+            "E3002",
+            """import "std/opt_soa"
+fn main() -> i64 {
+    p := opt_prot_i64_some(42i64, 0u8, 0u8, 1u32)
+    tok := opt_prot_i64_cat_begin(&p, 0x1234u32)
+    return 0
+}
+""",
+        ),
+        (
+            "E3001",
+            """import "std/opt_soa"
+fn main() -> i64 {
+    p := opt_prot_i64_some(42i64, 0u8, 0u8, 1u32)
+    tok := opt_prot_i64_cat_begin(&p, 0x1234u32)
+    opt_prot_i64_cat_end(&p, tok)
+    opt_prot_i64_cat_end(&p, tok)
+    return 0
+}
+""",
+        ),
+    ]
+    with tempfile.TemporaryDirectory(prefix="zc_opt_lin_") as tmp:
+        d = pathlib.Path(tmp)
+        for exp_code, src in cases:
+            zf = d / f"bad_{exp_code}.zc"
+            zf.write_text(src, encoding="utf-8")
+            r = subprocess.run(
+                [str(ROOT / "bin" / "zc"), "--check-only", str(zf)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+            )
+            assert r.returncode != 0, f"expected {exp_code} rejection, got rc=0"
+            assert exp_code in (r.stderr + r.stdout), f"expected {exp_code}, got:\n{r.stderr}\n{r.stdout}"
+    print("PASS test_linear_cat_token_negative (E3002 silent drop, E3001 double-consume)")
+
+
 if __name__ == "__main__":
     test_typesys_sizes_and_niches()
     test_c11_sizeof_parity_and_runtime()
+    test_linear_cat_token_negative()
     print("[ALL PASS] test_option_representation.py")

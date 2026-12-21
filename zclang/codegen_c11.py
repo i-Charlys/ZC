@@ -151,6 +151,7 @@ from zclang.typesys import (
     option_niche_info,
     parse_int_prim_name,
     soa_conflict_free_stride_bytes,
+    struct_physical_members,
 )
 
 # Load Brique 9 exact-integer Farkas certificate synthesizer & independent verifier
@@ -3460,6 +3461,25 @@ class _C11Codegen:
         lines.append('#include "zclang_rt.h"')
         lines.append("ZC_MAYBE_UNUSED static inline uint64_t zc_f64_to_bits(double x) { uint64_t b = 0u; memcpy(&b, &x, sizeof(b)); return b; }")
         lines.append("ZC_MAYBE_UNUSED static inline double zc_f64_from_bits(uint64_t b) { double x = 0.0; memcpy(&x, &b, sizeof(x)); return x; }")
+        lines.extend(
+            [
+                "#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                "#  include <intrin.h>",
+                "#endif",
+                "ZC_MAYBE_UNUSED static inline uint64_t zc_popcount_u64(uint64_t x) {",
+                "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                "    return (uint64_t)__builtin_popcountll((unsigned long long)x);",
+                "#elif defined(_MSC_VER) && defined(_M_X64)",
+                "    return (uint64_t)__popcnt64(x);",
+                "#else",
+                "    x = x - ((x >> 1u) & UINT64_C(0x5555555555555555));",
+                "    x = (x & UINT64_C(0x3333333333333333)) + ((x >> 2u) & UINT64_C(0x3333333333333333));",
+                "    x = (x + (x >> 4u)) & UINT64_C(0x0F0F0F0F0F0F0F0F);",
+                "    return (x * UINT64_C(0x0101010101010101)) >> 56u;",
+                "#endif",
+                "}",
+            ]
+        )
         if self.uses_mmu_arena:
             lines.append('#include "zc_mmu_arena.h"')
         if self.uses_dag_wire_validator:
@@ -4091,6 +4111,46 @@ class _C11Codegen:
                 self._helper_defs.append(
                     f"static inline ZC_RT_UNUSED void zc_pset_{sm}_{fm}({cname} *p, {fc} v) {{\n"
                     f"    zc_rt_bits_set_u64(p->bytes, {bo}u, {bw}u, {set_arg});\n"
+                    f"}}"
+                )
+            return
+
+        if sinfo.flattened_opt_fields:
+            flat_set = set(sinfo.flattened_opt_fields)
+            members = struct_physical_members(sinfo, self.tc.enums, self.tc.structs)
+            fields = []
+            for mname, msub, mty in members:
+                mm = _mangle_ident(mname)
+                if msub == "val":
+                    cname_f = f"{mm}__zc_ov"
+                elif msub == "some":
+                    cname_f = f"{mm}__zc_os"
+                else:
+                    cname_f = mm
+                fields.append(f"    {self._c_val_type(mty)} {cname_f};")
+            if not fields:
+                fields.append("    uint8_t _dummy;")
+            self._type_defs.append(
+                f"typedef struct {cname} {{\n" + "\n".join(fields) + f"\n}} {cname};"
+            )
+            for f in sinfo.fields:
+                if f.name not in flat_set or not isinstance(f.ty, OptionTy):
+                    continue
+                fm = _mangle_ident(f.name)
+                opt_c = self._c_val_type(f.ty)
+                self._helper_defs.append(
+                    f"static inline ZC_RT_UNUSED {opt_c} zc_fopt_get_{sm}_{fm}(const {cname} *p) {{\n"
+                    f"    {opt_c} out;\n"
+                    f"    memset(&out, 0, sizeof(out));\n"
+                    f"    out.val = p->{fm}__zc_ov;\n"
+                    f"    out.is_some = p->{fm}__zc_os;\n"
+                    f"    return out;\n"
+                    f"}}"
+                )
+                self._helper_defs.append(
+                    f"static inline ZC_RT_UNUSED void zc_fopt_set_{sm}_{fm}({cname} *p, {opt_c} v) {{\n"
+                    f"    p->{fm}__zc_ov = v.val;\n"
+                    f"    p->{fm}__zc_os = v.is_some;\n"
                     f"}}"
                 )
             return
@@ -14299,6 +14359,7 @@ class _C11Codegen:
                     and isinstance(arr_ty.elem, StructTy)
                     and arr_ty.elem.name in self.tc.structs
                     and self.tc.structs[arr_ty.elem.name].layout != "packed"
+                    and target.field not in self.tc.structs[arr_ty.elem.name].flattened_opt_fields
                 ):
                     fld_ty = self.tc.type_of(target)
                     if not isinstance(fld_ty, FixedArrayTy):
@@ -14379,6 +14440,28 @@ class _C11Codegen:
                         _bc()
 
                 return f"&{fld_tmp}", _commit_packed
+            if isinstance(recv_ty, StructTy) and target.field in self.tc.structs[recv_ty.name].flattened_opt_fields:
+                sm = _mangle_ident(recv_ty.name)
+                fm = _mangle_ident(target.field)
+                base_ptr, base_commit = self._acquire_lvalue_ptr(target.target)
+                bptmp = self._fresh_tmp("lvfop")
+                self._emit_line(f"{self._c_val_type(recv_ty)} *{bptmp} = {base_ptr};")
+                fld_ty = self.tc.type_of(target)
+                fld_tmp = self._fresh_tmp("lvfov")
+                self._emit_line(f"{self._c_val_type(fld_ty)} {fld_tmp} = zc_fopt_get_{sm}_{fm}({bptmp});")
+
+                def _commit_fopt(
+                    _bp: str = bptmp,
+                    _fv: str = fld_tmp,
+                    _sm: str = sm,
+                    _fm: str = fm,
+                    _bc: Optional[Callable[[], None]] = base_commit,
+                ) -> None:
+                    self._emit_line(f"zc_fopt_set_{_sm}_{_fm}({_bp}, {_fv});")
+                    if _bc is not None:
+                        _bc()
+
+                return f"&{fld_tmp}", _commit_fopt
             base_ptr, commit = self._acquire_lvalue_ptr(target.target)
             return f"(&({base_ptr})->{_mangle_ident(target.field)})", commit
 
@@ -15006,6 +15089,14 @@ class _C11Codegen:
                 if commit_fn is not None:
                     commit_fn()
                 return
+            if isinstance(recv_ty, StructTy) and stmt.target.field in self.tc.structs[recv_ty.name].flattened_opt_fields:
+                sm = _mangle_ident(recv_ty.name)
+                fm = _mangle_ident(stmt.target.field)
+                base_ptr, commit_fn = self._acquire_lvalue_ptr(stmt.target.target)
+                self._emit_line(f"zc_fopt_set_{sm}_{fm}({base_ptr}, {rhs_val});")
+                if commit_fn is not None:
+                    commit_fn()
+                return
         target_ptr, commit_fn = self._acquire_lvalue_ptr(stmt.target)
         self._emit_line(f"(*({target_ptr})) = {rhs_val};")
         if commit_fn is not None:
@@ -15031,7 +15122,7 @@ class _C11Codegen:
             recv_ty = self.tc.type_of(expr.target)
             if isinstance(recv_ty, StructTy):
                 sinfo = self.tc.structs.get(recv_ty.name)
-                if sinfo is not None and sinfo.layout == "packed":
+                if sinfo is not None and (sinfo.layout == "packed" or expr.field in sinfo.flattened_opt_fields):
                     return False
                 return self._is_direct_addressable_lvalue(expr.target)
             return False
@@ -15259,7 +15350,7 @@ class _C11Codegen:
                     return _is_cheap_pure_branch(e.operand)
                 if isinstance(e, CastExpr):
                     return _is_cheap_pure_branch(e.expr)
-                if isinstance(e, BinExpr) and e.op not in ("/", "%", "&&", "||", "??"):
+                if isinstance(e, BinExpr) and e.op not in ("/", "%", "<<", ">>", "&&", "||", "??"):
                     return _is_cheap_pure_branch(e.left) and _is_cheap_pure_branch(e.right)
                 return False
             c_val = self._emit_expr(expr.cond)
@@ -15604,6 +15695,18 @@ class _C11Codegen:
                 for f in sinfo.fields:
                     self._emit_line(f"zc_pset_{sm}_{_mangle_ident(f.name)}(&{tmp}, {eval_map[f.name]});")
                 return tmp
+            if sinfo.flattened_opt_fields:
+                flat_set = set(sinfo.flattened_opt_fields)
+                inits_list: List[str] = []
+                for f in sinfo.fields:
+                    fm = _mangle_ident(f.name)
+                    ev = eval_map[f.name]
+                    if f.name in flat_set:
+                        inits_list.append(f".{fm}__zc_ov = {ev}.val, .{fm}__zc_os = {ev}.is_some")
+                    else:
+                        inits_list.append(f".{fm} = {ev}")
+                self._emit_line(f"{cname} {tmp} = {{ {', '.join(inits_list)} }};")
+                return tmp
             inits = ", ".join(
                 f".{_mangle_ident(f.name)} = {eval_map[f.name]}" for f in sinfo.fields
             )
@@ -15732,6 +15835,7 @@ class _C11Codegen:
                     and isinstance(arr_ty.elem, StructTy)
                     and arr_ty.elem.name in self.tc.structs
                     and self.tc.structs[arr_ty.elem.name].layout != "packed"
+                    and expr.field not in self.tc.structs[arr_ty.elem.name].flattened_opt_fields
                 ):
                     fld_ty = self.tc.type_of(expr)
                     if not isinstance(fld_ty, FixedArrayTy):
@@ -15786,6 +15890,17 @@ class _C11Codegen:
                 ttmp = self._fresh_tmp("pkr")
                 self._emit_line(f"{self._c_val_type(recv_ty)} {ttmp} = {tval};")
                 return f"zc_pget_{sm}_{fm}(&{ttmp})"
+            if isinstance(recv_ty, StructTy) and expr.field in self.tc.structs[recv_ty.name].flattened_opt_fields:
+                sm = _mangle_ident(recv_ty.name)
+                fm = _mangle_ident(expr.field)
+                if isinstance(expr.target, IdentExpr):
+                    vb = self._lookup_var(expr.target.name)
+                    if vb is not None:
+                        return f"zc_fopt_get_{sm}_{fm}({self._var_ptr_expr(vb)})"
+                tval = self._emit_expr(expr.target)
+                ttmp = self._fresh_tmp("for")
+                self._emit_line(f"{self._c_val_type(recv_ty)} {ttmp} = {tval};")
+                return f"zc_fopt_get_{sm}_{fm}(&{ttmp})"
             if self._is_cimport_raw_array_field(expr):
                 fty = self.tc.type_of(expr)
                 assert isinstance(fty, FixedArrayTy)
@@ -17037,6 +17152,19 @@ class _C11Codegen:
                 for f, v in zip(sinfo.fields, arg_vals):
                     self._emit_line(f"zc_pset_{sm}_{_mangle_ident(f.name)}(&{tmp}, {v});")
                 return tmp
+            if sinfo.flattened_opt_fields:
+                flat_set = set(sinfo.flattened_opt_fields)
+                inits_list: List[str] = []
+                for f, v in zip(sinfo.fields, arg_vals):
+                    fm = _mangle_ident(f.name)
+                    if f.name in flat_set:
+                        ftmp = self._fresh_tmp("fof")
+                        self._emit_line(f"{self._c_val_type(f.ty)} {ftmp} = {v};")
+                        inits_list.append(f".{fm}__zc_ov = {ftmp}.val, .{fm}__zc_os = {ftmp}.is_some")
+                    else:
+                        inits_list.append(f".{fm} = {v}")
+                self._emit_line(f"{cname} {tmp} = {{ {', '.join(inits_list)} }};")
+                return tmp
             if sinfo.fields:
                 inits = ", ".join(
                     f".{_mangle_ident(f.name)} = {v}"
@@ -18064,6 +18192,10 @@ class _C11Codegen:
         if bname == "f64_from_bits":
             a0 = self._emit_expr(expr.args[0])
             return f"zc_f64_from_bits((uint64_t)({a0}))"
+
+        if bname == "popcount_u64":
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_popcount_u64((uint64_t)({a0}))"
 
         if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
             self.uses_mmu_arena = True

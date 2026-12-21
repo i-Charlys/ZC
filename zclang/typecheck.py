@@ -186,6 +186,7 @@ from zclang.typesys import (
     c_size_estimate,
     contains_ptr_type,
     contains_slice_type,
+    contains_vararray_type,
     int_type_bounds,
     int_type_info,
     is_copyable_value,
@@ -202,8 +203,10 @@ from zclang.typesys import (
     is_unit_or_void,
     is_unsigned_int_type,
     mult_from_qual,
+    option_niche_info,
     parse_int_prim_name,
     resolve_type_expr,
+    struct_physical_members,
 )
 
 
@@ -481,6 +484,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "mmu_match_u8",
         "f64_to_bits",
         "f64_from_bits",
+        "popcount_u64",
     }
     | set(_SIMD_LOAD_BUILTINS.keys())
     | set(_SIMD_STORE_BUILTINS.keys())
@@ -2110,31 +2114,42 @@ class TypeChecker:
         # Collect structs reachable from C-ABI signatures (`extern "C"` / `pub extern "C" fn`)
         c_abi_structs: Set[str] = set()
 
-        def _mark_c_abi_structs(ty: Type) -> None:
+        def _mark_reachable_structs(ty: Type, out_set: Set[str]) -> None:
             if isinstance(ty, StructTy) and ty.name in self.structs:
-                if ty.name in c_abi_structs:
+                if ty.name in out_set:
                     return
-                c_abi_structs.add(ty.name)
+                out_set.add(ty.name)
                 for fld in self.structs[ty.name].fields:
-                    _mark_c_abi_structs(fld.ty)
+                    _mark_reachable_structs(fld.ty, out_set)
             elif isinstance(ty, (PtrTy, SliceTy, FixedArrayTy, OptionTy, VarArrayTy, ChanTy)):
-                _mark_c_abi_structs(ty.elem)
+                _mark_reachable_structs(ty.elem, out_set)
             elif isinstance(ty, ResultTy):
-                _mark_c_abi_structs(ty.ok)
-                _mark_c_abi_structs(ty.err)
+                _mark_reachable_structs(ty.ok, out_set)
+                _mark_reachable_structs(ty.err, out_set)
             elif isinstance(ty, TupleTy):
                 for el in ty.elems:
-                    _mark_c_abi_structs(el)
+                    _mark_reachable_structs(el, out_set)
 
         for efn_i in self.extern_fns.values():
             for p_i in efn_i.params:
-                _mark_c_abi_structs(p_i.ty)
-            _mark_c_abi_structs(efn_i.return_type)
+                _mark_reachable_structs(p_i.ty, c_abi_structs)
+            _mark_reachable_structs(efn_i.return_type, c_abi_structs)
         for fn_i in self.fns.values():
             if fn_i.extern_abi == "C":
                 for p_i in fn_i.params:
-                    _mark_c_abi_structs(p_i.ty)
-                _mark_c_abi_structs(fn_i.return_type)
+                    _mark_reachable_structs(p_i.ty, c_abi_structs)
+                _mark_reachable_structs(fn_i.return_type, c_abi_structs)
+
+        # Collect structs reachable from public module API so external callers never see `__zc_ov`/`__zc_os`
+        pub_structs: Set[str] = set()
+        for sname, sinfo in self.structs.items():
+            if sinfo.is_pub or any(f.is_pub for f in sinfo.fields):
+                _mark_reachable_structs(StructTy(sname), pub_structs)
+        for fn_i in self.fns.values():
+            if fn_i.is_pub:
+                for p_i in fn_i.params:
+                    _mark_reachable_structs(p_i.ty, pub_structs)
+                _mark_reachable_structs(fn_i.return_type, pub_structs)
 
         # Compute struct field ordering (`auto` descending alignment vs `extern`/C-ABI vs `packed`)
         # and C size & alignment estimates
@@ -2167,6 +2182,53 @@ class TypeChecker:
                 cimport_header=sinfo.cimport_header,
                 is_linear=sinfo.is_linear,
             )
+
+        # Automatically flatten non-niche Option fields inside internal `auto` structs
+        # strictly when physical size shrinks (`flat_size < unflat_size`).
+        for sname, sinfo in list(self.structs.items()):
+            if (
+                sinfo.layout != "auto"
+                or sname in c_abi_structs
+                or sname in pub_structs
+                or sinfo.cimport_header is not None
+                or any(a.name == "wire" for a in sinfo.attrs)
+            ):
+                continue
+            cand = tuple(
+                f.name
+                for f in sinfo.fields
+                if isinstance(f.ty, OptionTy)
+                and option_niche_info(f.ty, self.enums) is None
+                and not is_unit_or_void(f.ty.elem)
+                and not isinstance(f.ty.elem, FixedArrayTy)
+                and not contains_vararray_type(f.ty.elem, self.enums, self.structs)
+                and c_align_of(f.ty.elem, self.enums, self.structs) >= 2
+            )
+            if not cand:
+                continue
+            unflat_sz = c_size_estimate(StructTy(sname), self.enums, self.structs)
+            flat_info = StructDefInfo(
+                name=sinfo.name,
+                fields=sinfo.fields,
+                field_map=sinfo.field_map,
+                c_size=0,
+                c_align=1,
+                attrs=sinfo.attrs,
+                ast_node=sinfo.ast_node,
+                layout=sinfo.layout,
+                emitted_fields=sinfo.emitted_fields,
+                total_bits=sinfo.total_bits,
+                is_pub=sinfo.is_pub,
+                cimport_header=sinfo.cimport_header,
+                is_linear=sinfo.is_linear,
+                flattened_opt_fields=cand,
+            )
+            trial_structs = dict(self.structs)
+            trial_structs[sname] = flat_info
+            flat_sz = c_size_estimate(StructTy(sname), self.enums, trial_structs)
+            if flat_sz < unflat_sz:
+                self.structs[sname] = flat_info
+
         for sname, sinfo in list(self.structs.items()):
             self.structs[sname] = StructDefInfo(
                 name=sinfo.name,
@@ -2182,6 +2244,7 @@ class TypeChecker:
                 is_pub=sinfo.is_pub,
                 cimport_header=sinfo.cimport_header,
                 is_linear=sinfo.is_linear,
+                flattened_opt_fields=sinfo.flattened_opt_fields,
             )
         # Wall 3B: validate `#[wire(...)]` attributes on structs
         for sname, sinfo in self.structs.items():
@@ -7046,6 +7109,17 @@ class TypeChecker:
                 self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], in_ty))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, out_ty)
+
+            if name == "popcount_u64":
+                if len(expr.args) != 1:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`popcount_u64` expects 1 argument, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U64_TY)
 
             if name in _MMU_LD_BUILTINS:
                 r_ty = _MMU_LD_BUILTINS[name]

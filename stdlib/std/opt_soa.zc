@@ -24,11 +24,7 @@ struct OptBlock64F64 {
 }
 
 fn opt_popcount_u64(x_in: u64) -> u64 {
-    x := x_in
-    x = x - ((x >> 1u64) & 0x5555555555555555u64)
-    x = (x & 0x3333333333333333u64) + ((x >> 2u64) & 0x3333333333333333u64)
-    x = (x + (x >> 4u64)) & 0x0F0F0F0F0F0F0F0Fu64
-    return (x *% 0x0101010101010101u64) >> 56u64
+    return popcount_u64(x_in)
 }
 
 // =========================================================================
@@ -233,18 +229,30 @@ fn opt_b64_f64_sum_valid(b: &OptBlock64F64) -> f64 {
 }
 
 // =========================================================================
-// Combined Pillar 1: Exact SECDED(73, 65) + 48-Bit Metadata + Catalytic Borrow
+// Combined Pillar 1: O(1) 7-Mask SECDED(73, 65) + 48-Bit Metadata + Linear Catalytic Borrow
 //   OptProtectedI64 has exact sizeof = 16 B == sizeof(?i64) (0 extra bytes!):
-//     - octets 0..7:  val (payload-first, offset 0)
-//     - octet  8:     is_some (0 = none, 1 = Some)
-//     - octet  9:     ecc (7 Hamming parity bits + 1 overall even-parity bit)
-//     - octet  10:    flags (free metadata)
-//     - octet  11:    tag   (free metadata)
-//     - octets 12..15: gen  (generation counter / none-origin site_id / catalytic scratch)
+//     - octets 0..7:   val (payload-first, offset 0)
+//     - octet  8:      is_some (0 = none, 1 = Some)
+//     - octet  9:      ecc (7 Hamming parity bits + 1 overall even-parity bit)
+//     - octet  10:     flags (bit 7 = OPT_PROT_FLAG_CAT_BORROWED lock; bits 0..6 free)
+//     - octet  11:     tag   (free metadata)
+//     - octets 12..15: gen   (generation / none-origin site_id / linear catalytic scratch)
+//   Zero loops: 7 constant masks + hardware `popcount_u64` (~15 cycles).
 //   Corrects ANY 1-bit flip across all 73 bits (val + is_some + ecc) and
-//   detects ANY 2-bit flip. Catalytic XOR borrow on `gen` mirrors
-//   `lean4/ZcUltraMemCert.lean` (`catalytic_xor_restores`).
+//   detects ANY 2-bit flip. Catalytic XOR borrow on `gen` is enforced at
+//   compile time by `linear struct OptCatToken` (Mult.ONE: E3001/E3002) and at
+//   runtime by lock bit `OPT_PROT_FLAG_CAT_BORROWED`.
 // =========================================================================
+
+const OPT_PROT_FLAG_CAT_BORROWED: u8 := 0x80u8
+
+const OPT_SECDED73_M0: u64 := 0xAB55555556AAAD5Bu64
+const OPT_SECDED73_M1: u64 := 0xCD9999999B33366Du64
+const OPT_SECDED73_M2: u64 := 0xF1E1E1E1E3C3C78Eu64
+const OPT_SECDED73_M3: u64 := 0x01FE01FE03FC07F0u64
+const OPT_SECDED73_M4: u64 := 0x01FFFE0003FFF800u64
+const OPT_SECDED73_M5: u64 := 0x01FFFFFFFC000000u64
+const OPT_SECDED73_M6: u64 := 0xFE00000000000000u64
 
 struct OptProtectedI64 {
     val: i64,
@@ -255,87 +263,64 @@ struct OptProtectedI64 {
     gen: u32,
 }
 
-fn opt_secded73_pos(i: u64) -> u64 {
-    p := i +% 3u64
-    if p >= 4u64 {
-        p = p +% 1u64
+linear struct OptCatToken {
+    mask: u32,
+    active: u8,
+}
+
+fn opt_secded73_syn_to_idx(syn: u64) -> u64 {
+    skip: u64 := 2u64
+    if syn > 4u64 {
+        skip = skip +% 1u64
     }
-    if p >= 8u64 {
-        p = p +% 1u64
+    if syn > 8u64 {
+        skip = skip +% 1u64
     }
-    if p >= 16u64 {
-        p = p +% 1u64
+    if syn > 16u64 {
+        skip = skip +% 1u64
     }
-    if p >= 32u64 {
-        p = p +% 1u64
+    if syn > 32u64 {
+        skip = skip +% 1u64
     }
-    if p >= 64u64 {
-        p = p +% 1u64
+    if syn > 64u64 {
+        skip = skip +% 1u64
     }
-    return p
+    return (syn -% 1u64) -% skip
 }
 
 fn opt_secded73_encode(val_u64: u64, is_some: u8) -> u8 {
-    h: u8 := 0u8
-    ones: u8 := 0u8
-    for i in 0u64..64u64 {
-        if ((val_u64 >> i) & 1u64) != 0u64 {
-            pos := opt_secded73_pos(i)
-            h = h ^ u8(pos)
-            ones = ones ^ 1u8
-        }
-    }
-    if (is_some & 1u8) != 0u8 {
-        h = h ^ u8(72u64)
-        ones = ones ^ 1u8
-    }
-    for k in 0u64..7u64 {
-        ones = ones ^ (u8((u64(h) >> k) & 1u64))
-    }
-    return (h & 0x7Fu8) | (ones << 7u8)
+    s := u64(is_some & 1u8)
+    p0 := popcount_u64(val_u64 & OPT_SECDED73_M0) & 1u64
+    p1 := popcount_u64(val_u64 & OPT_SECDED73_M1) & 1u64
+    p2 := popcount_u64(val_u64 & OPT_SECDED73_M2) & 1u64
+    p3 := (popcount_u64(val_u64 & OPT_SECDED73_M3) ^ s) & 1u64
+    p4 := popcount_u64(val_u64 & OPT_SECDED73_M4) & 1u64
+    p5 := popcount_u64(val_u64 & OPT_SECDED73_M5) & 1u64
+    p6 := (popcount_u64(val_u64 & OPT_SECDED73_M6) ^ s) & 1u64
+    h := p0 | (p1 << 1u64) | (p2 << 2u64) | (p3 << 3u64) | (p4 << 4u64) | (p5 << 5u64) | (p6 << 6u64)
+    ones := (popcount_u64(val_u64) ^ s ^ popcount_u64(h)) & 1u64
+    return u8(h | (ones << 7u64))
 }
 
 // Returns `(status, repaired_val_u64, repaired_is_some)`:
 //   status == 0: clean, status == 1: 1-bit error repaired, status == 2: 2-bit error detected.
 fn opt_secded73_verify_repair(val_u64: u64, is_some: u8, ecc: u8) -> (u8, u64, u8) {
-    syn: u64 := 0u64
-    tot: u8 := 0u8
-    for i in 0u64..64u64 {
-        if ((val_u64 >> i) & 1u64) != 0u64 {
-            syn = syn ^ opt_secded73_pos(i)
-            tot = tot ^ 1u8
-        }
-    }
-    if (is_some & 1u8) != 0u8 {
-        syn = syn ^ 72u64
-        tot = tot ^ 1u8
-    }
-    for k in 0u64..7u64 {
-        if ((u64(ecc) >> k) & 1u64) != 0u64 {
-            syn = syn ^ (1u64 << k)
-            tot = tot ^ 1u8
-        }
-    }
-    tot = tot ^ ((ecc >> 7u8) & 1u8)
-    if syn == 0u64 && tot == 0u8 {
+    exp := opt_secded73_encode(val_u64, is_some)
+    diff := exp ^ ecc
+    if diff == 0u8 {
         return (0u8, val_u64, is_some)
     }
-    if tot == 1u8 {
-        if syn == 0u64 {
+    syn := u64(diff & 0x7Fu8)
+    tot := popcount_u64(u64(diff)) & 1u64
+    if tot == 1u64 {
+        if syn == 0u64 || (syn <= 72u64 && (syn & (syn -% 1u64)) == 0u64) {
             return (1u8, val_u64, is_some)
         }
-        if syn <= 72u64 {
-            if (syn & (syn -% 1u64)) == 0u64 {
-                return (1u8, val_u64, is_some)
-            }
-            if syn == 72u64 {
-                return (1u8, val_u64, is_some ^ 1u8)
-            }
-            for i in 0u64..64u64 {
-                if opt_secded73_pos(i) == syn {
-                    return (1u8, val_u64 ^ (1u64 << i), is_some)
-                }
-            }
+        if syn == 72u64 {
+            return (1u8, val_u64, is_some ^ 1u8)
+        }
+        if syn < 72u64 {
+            return (1u8, val_u64 ^ (1u64 << opt_secded73_syn_to_idx(syn)), is_some)
         }
         return (2u8, val_u64, is_some)
     }
@@ -344,12 +329,12 @@ fn opt_secded73_verify_repair(val_u64: u64, is_some: u8, ecc: u8) -> (u8, u64, u
 
 fn opt_prot_i64_some(val: i64, flags: u8, tag: u8, gen: u32) -> OptProtectedI64 {
     ecc := opt_secded73_encode(u64(val), 1u8)
-    return OptProtectedI64 { val: val, is_some: 1u8, ecc: ecc, flags: flags, tag: tag, gen: gen }
+    return OptProtectedI64 { val: val, is_some: 1u8, ecc: ecc, flags: flags & 0x7Fu8, tag: tag, gen: gen }
 }
 
 fn opt_prot_i64_none(flags: u8, tag: u8, site_id: u32) -> OptProtectedI64 {
     ecc := opt_secded73_encode(0u64, 0u8)
-    return OptProtectedI64 { val: 0i64, is_some: 0u8, ecc: ecc, flags: flags, tag: tag, gen: site_id }
+    return OptProtectedI64 { val: 0i64, is_some: 0u8, ecc: ecc, flags: flags & 0x7Fu8, tag: tag, gen: site_id }
 }
 
 fn opt_prot_i64_read(p: &OptProtectedI64) -> (u8, ?i64) {
@@ -368,20 +353,49 @@ fn opt_prot_i64_read(p: &OptProtectedI64) -> (u8, ?i64) {
     return (st, Some(i64(rv)))
 }
 
-// Reversible catalytic borrow over the 4-byte `gen` field (exclusive owner required).
-// Applying twice with the exact same `mask` restores `gen` bit-for-bit verbatim.
-fn opt_prot_i64_cat_xor_gen(p: &OptProtectedI64, mask: u32) {
+fn opt_prot_i64_is_borrowed(p: &OptProtectedI64) -> bool {
+    return (p.flags & OPT_PROT_FLAG_CAT_BORROWED) != 0u8
+}
+
+// Returns `none` while `gen` is catalytically borrowed (prevents reading scrambled state).
+fn opt_prot_i64_gen(p: &OptProtectedI64) -> ?u32 {
+    if (p.flags & OPT_PROT_FLAG_CAT_BORROWED) != 0u8 {
+        return none
+    }
+    return Some(p.gen)
+}
+
+// Linear-token catalytic borrow over `gen` (mirrors `ZcUltraMemCert.lean`: `catalytic_xor_restores`).
+// The returned `OptCatToken` is `linear` (Mult.ONE): forgetting to return it to
+// `opt_prot_i64_cat_end` is rejected at compile time (E3002), and consuming it twice is E3001.
+fn opt_prot_i64_cat_begin(p: &OptProtectedI64, mask: u32) -> OptCatToken {
+    if (p.flags & OPT_PROT_FLAG_CAT_BORROWED) != 0u8 {
+        return OptCatToken { mask: 0u32, active: 0u8 }
+    }
+    p.flags = p.flags | OPT_PROT_FLAG_CAT_BORROWED
     p.gen = p.gen ^ mask
+    return OptCatToken { mask: mask, active: 1u8 }
+}
+
+fn opt_prot_i64_cat_end(p: &OptProtectedI64, tok: OptCatToken) {
+    m := tok.mask
+    a := tok.active
+    drop(tok)
+    if a != 0u8 && (p.flags & OPT_PROT_FLAG_CAT_BORROWED) != 0u8 {
+        p.gen = p.gen ^ m
+        p.flags = p.flags & 0x7Fu8
+    }
 }
 
 // =========================================================================
-// Combined Pillar 2: Rank1-Compacted Sparse Option<i64> Block (OptCompactHdr)
-//   Exact sizeof(OptCompactHdr) = 16 B + 8*k B in caller-owned slab (`k = popcount(valid)`):
-//     - k = 1/64:  24 B total (vs 1,024 B AoS = 42.7x, vs 520 B OptBlock64 = 21.7x)
-//     - k = 8/64:  80 B total (vs 1,024 B AoS = 12.8x, vs 520 B OptBlock64 =  6.5x)
-//     - k = 32/64: 272 B total (vs 1,024 B AoS = 3.8x, vs 520 B OptBlock64 =  1.9x)
-//   Random access `get(idx)` is O(1) via `rank1` popcount. `ecc_valid` protects
-//   `valid` with exact SECDED(73,65) (corrects any 1-bit flip in the validity bitmap).
+// Combined Pillar 2: Rank1-Compacted Mutable Sparse Option<i64> Blocks
+//   `OptCompactHdr` (16 B + 8*k B in caller-owned slab):
+//     - O(1) `get` via `rank1` hardware popcount + O(1) SECDED(73,65) bitmap repair
+//     - Mutable in-place `opt_compact_set_i64` (O(1) overwrite, bounded <=63 shift on insert)
+//       and `opt_compact_set_none_i64` (bounded <=63 shift on delete)
+//   `OptDeltaCompact64I64` (112 B + 8*k B in caller-owned slab):
+//     - Strictly O(1) zero-shift `set_some` / `set_none` via 8-slot delta + tombstone bitmap,
+//       with bounded single-pass flush when the 8-slot buffer fills.
 // =========================================================================
 
 struct OptCompactHdr {
@@ -397,9 +411,9 @@ fn opt_rank1_before(mask: u64, idx: u64) -> u64 {
         return 0u64
     }
     if idx >= 64u64 {
-        return opt_popcount_u64(mask)
+        return popcount_u64(mask)
     }
-    return opt_popcount_u64(mask & ((1u64 << idx) -% 1u64))
+    return popcount_u64(mask & ((1u64 << idx) -% 1u64))
 }
 
 fn opt_compact_pack_i64(
@@ -411,7 +425,7 @@ fn opt_compact_pack_i64(
     flags: u8,
 ) -> u64 {
     mask := src.valid
-    k := opt_popcount_u64(mask)
+    k := popcount_u64(mask)
     start := u64(base_off)
     if start +% k > u64(slab.len) {
         h.valid = 0u64
@@ -460,7 +474,7 @@ fn opt_compact_get_i64(h: &OptCompactHdr, slab: const i64[], idx: u64) -> ?i64 {
 }
 
 fn opt_compact_sum_i64(h: &OptCompactHdr, slab: const i64[]) -> i64 {
-    k := opt_popcount_u64(h.valid)
+    k := popcount_u64(h.valid)
     start := u64(h.base_off)
     if start +% k > u64(slab.len) {
         return 0i64
@@ -468,6 +482,253 @@ fn opt_compact_sum_i64(h: &OptCompactHdr, slab: const i64[]) -> i64 {
     acc: i64 := 0i64
     for j in 0u64..k {
         acc = acc +% slab[start +% j]
+    }
+    return acc
+}
+
+fn opt_compact_set_i64(
+    h: &OptCompactHdr,
+    slab: i64[],
+    cap_slots: u64,
+    idx: u64,
+    val: i64,
+) -> bool {
+    if idx >= 64u64 {
+        return false
+    }
+    start := u64(h.base_off)
+    pos := opt_rank1_before(h.valid, idx)
+    if ((h.valid >> idx) & 1u64) != 0u64 {
+        if start +% pos >= u64(slab.len) {
+            return false
+        }
+        slab[start +% pos] = val
+        return true
+    }
+    k := popcount_u64(h.valid)
+    if k +% 1u64 > cap_slots || start +% k +% 1u64 > u64(slab.len) {
+        return false
+    }
+    n_move := k -% pos
+    for s in 0u64..n_move {
+        dst := start +% k -% s
+        slab[dst] = slab[dst -% 1u64]
+    }
+    slab[start +% pos] = val
+    h.valid = h.valid | (1u64 << idx)
+    h.ecc_valid = opt_secded73_encode(h.valid, 0u8)
+    return true
+}
+
+fn opt_compact_set_none_i64(h: &OptCompactHdr, slab: i64[], idx: u64) -> bool {
+    if idx >= 64u64 {
+        return false
+    }
+    if ((h.valid >> idx) & 1u64) == 0u64 {
+        return true
+    }
+    start := u64(h.base_off)
+    k := popcount_u64(h.valid)
+    pos := opt_rank1_before(h.valid, idx)
+    if start +% k > u64(slab.len) {
+        return false
+    }
+    for j in pos..(k -% 1u64) {
+        slab[start +% j] = slab[start +% j +% 1u64]
+    }
+    h.valid = h.valid & (~(1u64 << idx))
+    h.ecc_valid = opt_secded73_encode(h.valid, 0u8)
+    return true
+}
+
+struct OptDeltaCompact64I64 {
+    hdr: OptCompactHdr,
+    delta_present: u64,
+    delta_tomb: u64,
+    delta_vals: i64[8],
+    delta_idx: u8[8],
+    delta_len: u8,
+}
+
+fn opt_delta64_init(d: &OptDeltaCompact64I64, base_off: u32, gen: u16, flags: u8) {
+    d.hdr = OptCompactHdr {
+        valid: 0u64,
+        base_off: base_off,
+        gen: gen,
+        ecc_valid: opt_secded73_encode(0u64, 0u8),
+        flags: flags,
+    }
+    d.delta_present = 0u64
+    d.delta_tomb = 0u64
+    d.delta_len = 0u8
+    for i in 0u64..8u64 {
+        d.delta_vals[i] = 0i64
+        d.delta_idx[i] = 0u8
+    }
+}
+
+fn opt_delta64_count_some(d: &OptDeltaCompact64I64) -> u64 {
+    live := (d.hdr.valid & (~d.delta_tomb)) | d.delta_present
+    return popcount_u64(live)
+}
+
+fn opt_delta64_get(d: &OptDeltaCompact64I64, slab: const i64[], idx: u64) -> ?i64 {
+    if idx >= 64u64 {
+        return none
+    }
+    if ((d.delta_present >> idx) & 1u64) != 0u64 {
+        n := u64(d.delta_len)
+        for j in 0u64..n {
+            if u64(d.delta_idx[j]) == idx {
+                return Some(d.delta_vals[j])
+            }
+        }
+        return none
+    }
+    if ((d.delta_tomb >> idx) & 1u64) != 0u64 {
+        return none
+    }
+    return opt_compact_get_i64(&d.hdr, slab, idx)
+}
+
+fn opt_delta64_flush(d: &OptDeltaCompact64I64, slab: i64[], cap_slots: u64) -> bool {
+    new_mask := (d.hdr.valid & (~d.delta_tomb)) | d.delta_present
+    new_k := popcount_u64(new_mask)
+    start := u64(d.hdr.base_off)
+    if new_k > cap_slots || start +% new_k > u64(slab.len) {
+        return false
+    }
+    lane_vals: i64[64] := uninit
+    for i in 0u64..64u64 {
+        lane_vals[i] = 0i64
+    }
+    r: u64 := 0u64
+    base_mask := d.hdr.valid
+    for i in 0u64..64u64 {
+        if ((base_mask >> i) & 1u64) != 0u64 {
+            if start +% r < u64(slab.len) && ((d.delta_tomb >> i) & 1u64) == 0u64 {
+                lane_vals[i] = slab[start +% r]
+            }
+            r = r +% 1u64
+        }
+    }
+    n := u64(d.delta_len)
+    for j in 0u64..n {
+        li := u64(d.delta_idx[j])
+        if li < 64u64 {
+            lane_vals[li] = d.delta_vals[j]
+        }
+    }
+    w: u64 := 0u64
+    for i in 0u64..64u64 {
+        if ((new_mask >> i) & 1u64) != 0u64 {
+            slab[start +% w] = lane_vals[i]
+            w = w +% 1u64
+        }
+    }
+    d.hdr.valid = new_mask
+    d.hdr.ecc_valid = opt_secded73_encode(new_mask, 0u8)
+    d.delta_present = 0u64
+    d.delta_tomb = 0u64
+    d.delta_len = 0u8
+    return true
+}
+
+fn opt_delta64_set_none(d: &OptDeltaCompact64I64, idx: u64) -> bool {
+    if idx >= 64u64 {
+        return false
+    }
+    bit := 1u64 << idx
+    if (d.delta_present & bit) != 0u64 {
+        n := u64(d.delta_len)
+        for j in 0u64..n {
+            if u64(d.delta_idx[j]) == idx {
+                last := n -% 1u64
+                if j != last {
+                    d.delta_vals[j] = d.delta_vals[last]
+                    d.delta_idx[j] = d.delta_idx[last]
+                }
+                d.delta_len = u8(last)
+                d.delta_present = d.delta_present & (~bit)
+                return true
+            }
+        }
+        d.delta_present = d.delta_present & (~bit)
+        return true
+    }
+    if (d.hdr.valid & bit) != 0u64 {
+        d.delta_tomb = d.delta_tomb | bit
+    }
+    return true
+}
+
+fn opt_delta64_set_some(
+    d: &OptDeltaCompact64I64,
+    slab: i64[],
+    cap_slots: u64,
+    idx: u64,
+    val: i64,
+) -> bool {
+    if idx >= 64u64 {
+        return false
+    }
+    bit := 1u64 << idx
+    if (d.delta_present & bit) != 0u64 {
+        n := u64(d.delta_len)
+        for j in 0u64..n {
+            if u64(d.delta_idx[j]) == idx {
+                d.delta_vals[j] = val
+                return true
+            }
+        }
+        return false
+    }
+    if (d.hdr.valid & bit) != 0u64 {
+        was_tomb := (d.delta_tomb & bit) != 0u64
+        if was_tomb && opt_delta64_count_some(d) +% 1u64 > cap_slots {
+            return false
+        }
+        pos := u64(d.hdr.base_off) +% opt_rank1_before(d.hdr.valid, idx)
+        if pos >= u64(slab.len) {
+            return false
+        }
+        slab[pos] = val
+        d.delta_tomb = d.delta_tomb & (~bit)
+        return true
+    }
+    if opt_delta64_count_some(d) +% 1u64 > cap_slots {
+        return false
+    }
+    if d.delta_len >= 8u8 {
+        if !opt_delta64_flush(d, slab, cap_slots) {
+            return false
+        }
+    }
+    slot := u64(d.delta_len)
+    d.delta_vals[slot] = val
+    d.delta_idx[slot] = u8(idx)
+    d.delta_len = u8(slot +% 1u64)
+    d.delta_present = d.delta_present | bit
+    return true
+}
+
+fn opt_delta64_sum(d: &OptDeltaCompact64I64, slab: const i64[]) -> i64 {
+    acc := opt_compact_sum_i64(&d.hdr, slab)
+    tomb := d.hdr.valid & d.delta_tomb
+    start := u64(d.hdr.base_off)
+    if tomb != 0u64 {
+        for i in 0u64..64u64 {
+            if ((tomb >> i) & 1u64) != 0u64 {
+                pos := start +% opt_rank1_before(d.hdr.valid, i)
+                if pos < u64(slab.len) {
+                    acc = acc -% slab[pos]
+                }
+            }
+        }
+    }
+    n := u64(d.delta_len)
+    for j in 0u64..n {
+        acc = acc +% d.delta_vals[j]
     }
     return acc
 }

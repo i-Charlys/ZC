@@ -553,6 +553,7 @@ class StructDefInfo:
     is_pub: bool = False
     cimport_header: Optional[str] = None
     is_linear: bool = False
+    flattened_opt_fields: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1301,6 +1302,71 @@ def option_niche_info(
     return None
 
 
+def contains_vararray_type(
+    ty: Type,
+    enums: Optional[Mapping[str, EnumDefInfo]] = None,
+    structs: Optional[Mapping[str, StructDefInfo]] = None,
+    _seen: Optional[Set[str]] = None,
+) -> bool:
+    """Return True if `ty` directly or transitively contains a dynamic `VarArrayTy`."""
+    if isinstance(ty, VarArrayTy):
+        return True
+    if isinstance(ty, (OptionTy, FixedArrayTy)):
+        return contains_vararray_type(ty.elem, enums, structs, _seen)
+    if isinstance(ty, ResultTy):
+        return contains_vararray_type(ty.ok, enums, structs, _seen) or contains_vararray_type(
+            ty.err, enums, structs, _seen
+        )
+    if isinstance(ty, TupleTy):
+        return any(contains_vararray_type(e, enums, structs, _seen) for e in ty.elems)
+    seen = set(_seen) if _seen is not None else set()
+    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
+        key = f"S:{ty.name}"
+        if key in seen:
+            return False
+        seen.add(key)
+        return any(contains_vararray_type(f.ty, enums, structs, seen) for f in structs[ty.name].fields)
+    if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
+        key = f"E:{ty.name}"
+        if key in seen:
+            return False
+        seen.add(key)
+        return any(
+            contains_vararray_type(pt, enums, structs, seen)
+            for v in enums[ty.name].variants
+            for pt in v.payload_types
+        )
+    return False
+
+
+def struct_physical_members(
+    sinfo: StructDefInfo,
+    enums: Optional[Mapping[str, EnumDefInfo]] = None,
+    structs: Optional[Mapping[str, StructDefInfo]] = None,
+    _seen: Optional[Set[str]] = None,
+) -> List[Tuple[str, str, Type]]:
+    """Return physical C11 struct members as `(field_name, sub_kind, ty)`.
+
+    `sub_kind` is `""` for regular fields, or `"val"` / `"some"` for non-niche
+    `OptionTy` fields flattened into the parent struct to eliminate dead padding.
+    """
+    ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
+    if not sinfo.flattened_opt_fields:
+        return [(f.name, "", f.ty) for f in ordered]
+    flat_set = set(sinfo.flattened_opt_fields)
+    expanded: List[Tuple[int, int, str, str, Type]] = []
+    for f in sinfo.fields:
+        if f.name in flat_set and isinstance(f.ty, OptionTy):
+            expanded.append((f.index, 0, f.name, "val", f.ty.elem))
+            expanded.append((f.index, 1, f.name, "some", BOOL_TY))
+        else:
+            expanded.append((f.index, 0, f.name, "", f.ty))
+    expanded.sort(
+        key=lambda item: (-c_align_of(item[4], enums, structs, _seen), item[0], item[1])
+    )
+    return [(name, sub, mty) for _, _, name, sub, mty in expanded]
+
+
 def c_align_of(
     ty: Type,
     enums: Optional[Mapping[str, EnumDefInfo]] = None,
@@ -1469,12 +1535,12 @@ def c_size_estimate(
         if key in seen:
             return 0
         seen.add(key)
-        ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
+        members = struct_physical_members(sinfo, enums, structs, seen)
         offset = 0
         max_align = 1
-        for f in ordered:
-            a = c_align_of(f.ty, enums, structs, seen)
-            s = c_size_estimate(f.ty, enums, structs, seen)
+        for _, _, mty in members:
+            a = c_align_of(mty, enums, structs, seen)
+            s = c_size_estimate(mty, enums, structs, seen)
             max_align = max(max_align, a)
             offset = _align_up(offset, a) + s
         return _align_up(offset, max_align)
@@ -1968,7 +2034,9 @@ __all__ = [
     "is_flat_value_enum",
     "contains_ptr_type",
     "contains_slice_type",
+    "contains_vararray_type",
     "option_niche_info",
+    "struct_physical_members",
     "c_align_of",
     "c_size_estimate",
     "resolve_type_expr",
