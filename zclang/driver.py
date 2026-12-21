@@ -751,7 +751,8 @@ def _raise_backend_compile_error(
 
 def _which_c_compiler(name: str) -> Optional[str]:
     """Resolve a C compiler on PATH, skipping Lean 4's internal `.elan/toolchains` clang (lacks `<stdalign.h>`)."""
-    if name == "clang":
+    first = shutil.which(name)
+    if name == "clang" and first is not None and ".elan/toolchains" in first.replace("\\", "/"):
         raw_path = os.environ.get("PATH", "")
         if raw_path:
             filtered = [
@@ -762,7 +763,7 @@ def _which_c_compiler(name: str) -> Optional[str]:
             found = shutil.which("clang", path=os.pathsep.join(filtered))
             if found is not None:
                 return found
-    return shutil.which(name)
+    return first
 
 
 def detect_c_compiler(preference: str = "auto") -> str:

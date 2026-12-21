@@ -369,7 +369,9 @@ static V add1(V a) { V r = {a.x + 1, a.y + 1}; return r; }
 static V mul2(V a) { V r = {a.x * 2, a.y * 2}; return r; }
 
 int main(void) {
-    void *ov = calloc((size_t)1 << 33, (size_t)1 << 31);
+    volatile size_t big_n = (size_t)1 << 33;
+    volatile size_t big_s = (size_t)1 << 31;
+    void *ov = calloc(big_n, big_s);
     uint32_t sub_bits = 1u;
     float sub = 0.0f;
     memcpy(&sub, &sub_bits, 4);
@@ -391,6 +393,7 @@ int main(void) {
     printf("ov=%d sub=%08x bf=%x,%x,%u,%zu ds=%d,%d,%d n=%d,%d,%d buf=%s v=%d,%d\\n",
            ov == 0, out, bf.a, bf.b, bf.c, sizeof(bf),
            ds.a, ds.b, ds.c, nested.x, nested.y, nx, buf, v.x, v.y);
+    if (ov) free(ov);
     return 0;
 }
 """,

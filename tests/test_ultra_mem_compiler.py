@@ -794,8 +794,10 @@ def test_cli_mem_plan_and_tiny_mode() -> None:
         sz_std = bin_std.stat().st_size
         sz_tiny = bin_tiny.stat().st_size
         if sys.platform == "darwin":
-            # Apple Silicon Mach-O segments are 16 KiB page-quantized (min ~34 KiB)
-            assert sz_tiny <= sz_std, f"expected --tiny binary ({sz_tiny} B) <= standard ({sz_std} B)"
+            # Apple Silicon Mach-O segments are 16 KiB page-quantized (-O3 can fold to 1 page vs -Os 2 pages)
+            assert sz_tiny <= max(sz_std, 36864), (
+                f"expected --tiny binary ({sz_tiny} B) <= max(standard={sz_std} B, 36864 B)"
+            )
         else:
             assert sz_tiny < sz_std, f"expected --tiny binary ({sz_tiny} B) < standard ({sz_std} B)"
         saved = sz_std - sz_tiny

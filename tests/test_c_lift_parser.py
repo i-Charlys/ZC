@@ -791,6 +791,11 @@ def test_control_flow_and_operators_torture() -> None:
     }
     """
     unit = parse_c_source(src, filename="torture.c")
+    macos_sfile = parse_c_source(
+        "struct __sFILE_like { int (* _Nullable _close)(void *); char * _Nonnull _p; };",
+        filename="macos_stdio_nullability.c",
+    )
+    assert macos_sfile.get_struct("__sFILE_like") is not None
     fn = unit.get_func("torture")
     assert fn is not None and fn.body is not None
 

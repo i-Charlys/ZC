@@ -6591,18 +6591,33 @@ class _C11Codegen:
                 return
 
             is_any = False
-            if isinstance(ty, VarArrayTy):
-                val_expr = self._emit_vararray_as_any(stmt.init, invalidate_src=True)
-                is_any = True
-            elif isinstance(ty, SliceTy):
-                val_expr = self._emit_buf_as_slice(stmt.init, ty)
+            is_direct_zeroed = (
+                isinstance(stmt.init, CallExpr)
+                and (ct_z := self.tc.call_targets.get(id(stmt.init))) is not None
+                and ct_z.kind == "builtin"
+                and ct_z.name == "zeroed"
+                and self.tc.type_of(stmt.init) == ty
+                and not isinstance(ty, (VarArrayTy, SliceTy))
+            )
+            if is_direct_zeroed:
+                c_name = self._fresh_c_var(stmt.bind.name)
+                c_ty = self._c_val_type(ty)
+                self._emit_line(f"{c_ty} {c_name};")
+                self._emit_line(f"memset(&{c_name}, 0, sizeof({c_name}));")
+                self._emit_line(f"(void){c_name};")
             else:
-                val_expr = self._emit_expr(stmt.init)
+                if isinstance(ty, VarArrayTy):
+                    val_expr = self._emit_vararray_as_any(stmt.init, invalidate_src=True)
+                    is_any = True
+                elif isinstance(ty, SliceTy):
+                    val_expr = self._emit_buf_as_slice(stmt.init, ty)
+                else:
+                    val_expr = self._emit_expr(stmt.init)
 
-            c_name = self._fresh_c_var(stmt.bind.name)
-            c_ty = self._c_val_type(ty)
-            self._emit_line(f"{c_ty} {c_name} = {val_expr};")
-            self._emit_line(f"(void){c_name};")
+                c_name = self._fresh_c_var(stmt.bind.name)
+                c_ty = self._c_val_type(ty)
+                self._emit_line(f"{c_ty} {c_name} = {val_expr};")
+                self._emit_line(f"(void){c_name};")
 
             if is_any:
                 self._cleanup_stack[-1].append(_ScopeCleanup(kind="any_arr", c_expr=c_name))

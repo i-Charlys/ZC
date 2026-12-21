@@ -630,6 +630,11 @@ _C_KEYWORDS: Set[str] = {
     "__alignof",
     "_Static_assert",
     "static_assert",
+    "_Nullable",
+    "_Nonnull",
+    "_Null_unspecified",
+    "__nullable",
+    "__nonnull",
 }
 
 _THREE_CHAR_OPS = {"<<=", ">>=", "..."}
@@ -1825,6 +1830,11 @@ _QUAL_KWS = {
     "__restrict",
     "__restrict__",
     "_Atomic",
+    "_Nullable",
+    "_Nonnull",
+    "_Null_unspecified",
+    "__nullable",
+    "__nonnull",
 }
 _TYPE_SPEC_KWS = {
     "void",
@@ -2843,6 +2853,15 @@ class _CParser:
                     self.advance()
                 elif self.cur.kind == "KW" and self.cur.value in ("volatile", "__volatile", "__volatile__"):
                     p_volatile = True
+                    self.advance()
+                elif self.cur.kind == "KW" and self.cur.value in (
+                    "_Nullable",
+                    "_Nonnull",
+                    "_Null_unspecified",
+                    "__nullable",
+                    "__nonnull",
+                    "_Atomic",
+                ):
                     self.advance()
                 else:
                     break
