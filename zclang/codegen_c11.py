@@ -798,6 +798,8 @@ class _C11Codegen:
         }
         self._exported_reachable_fns: Set[str] = set()
         self._fns_needing_env: Set[str] = set()
+        self._fns_using_mmu_trans: Set[str] = set()
+        self._mmu_b_param_fns: Set[str] = set()
         self._fn_param_views: Dict[Tuple[str, int], str] = {}  # (fn_name, param_idx) -> "ro" | "rw"
         self._fn_param_disjoint: Set[Tuple[str, int, int]] = set()
         self._closure_env_bytes: int = self._compute_closure_env_bytes()
@@ -1235,6 +1237,37 @@ class _C11Codegen:
                     changed = True
 
         self._fns_needing_env = needs_env
+
+        mmu_trans: Set[str] = set()
+        mmu_mut: Set[str] = set()
+        prog_fns: List[FnDef] = [it for it in self.prog.items if isinstance(it, FnDef)]
+        for it in prog_fns:
+            if self._fn_uses_mmu_ops(it):
+                mmu_trans.add(it.name)
+            if self._fn_mutates_mmu_ptr(it):
+                mmu_mut.add(it.name)
+        changed = True
+        while changed:
+            changed = False
+            for caller, callees in call_graph.items():
+                if caller not in mmu_trans and any(c in mmu_trans for c in callees):
+                    mmu_trans.add(caller)
+                    changed = True
+        self._fns_using_mmu_trans = mmu_trans
+        self._mmu_b_param_fns = {
+            it.name
+            for it in prog_fns
+            if it.name in mmu_trans
+            and it.name != "main"
+            and it.extern_abi is None
+            and it.name not in self._first_class_fns
+            and it.name not in self._exported_fns
+            and it.name not in self._fns_in_parallel
+            and it.name not in mmu_mut
+            and not (self.lib_mode and it.is_pub)
+            and self._get_fn_memo_attr(it) is None
+            and (1 if it.name in needs_env else 0) + len(it.params) <= 5
+        }
 
     def _collect_pat_var_names(self, pat: Pattern, out: Set[str]) -> None:
         if isinstance(pat, VarPat) and id(pat) not in self.tc.varpat_ctors:
@@ -4457,6 +4490,12 @@ class _C11Codegen:
         return count
 
     def _fn_uses_mmu_ops(self, fdef: FnDef) -> bool:
+        return self._fn_calls_mmu_builtins(fdef, mut_only=False)
+
+    def _fn_mutates_mmu_ptr(self, fdef: FnDef) -> bool:
+        return self._fn_calls_mmu_builtins(fdef, mut_only=True)
+
+    def _fn_calls_mmu_builtins(self, fdef: FnDef, mut_only: bool) -> bool:
         stack: List[Any] = [fdef.body]
         while stack:
             cur = stack.pop()
@@ -4464,12 +4503,16 @@ class _C11Codegen:
                 continue
             if isinstance(cur, CallExpr):
                 ct = self.tc.call_targets.get(id(cur))
-                if ct is not None and ct.kind == "builtin" and (
-                    ct.name.startswith("mmu_ld_")
-                    or ct.name.startswith("mmu_st_")
-                    or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy", "mmu_memset", "mmu_memcmp", "mmu_meta_ld_u32", "mmu_meta_st_u32", "mmu_check_zero", "mmu_match_u8")
-                ):
-                    return True
+                if ct is not None and ct.kind == "builtin":
+                    if mut_only:
+                        if ct.name in ("mmu_arena_init", "mmu_arena_init_sized", "mmu_arena_close"):
+                            return True
+                    elif (
+                        ct.name.startswith("mmu_ld_")
+                        or ct.name.startswith("mmu_st_")
+                        or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy", "mmu_memset", "mmu_memcmp", "mmu_meta_ld_u32", "mmu_meta_st_u32", "mmu_check_zero", "mmu_match_u8")
+                    ):
+                        return True
                 stack.append(cur.callee)
                 stack.extend(cur.args)
             elif isinstance(cur, Block):
@@ -4579,7 +4622,10 @@ class _C11Codegen:
 
         ret_c = self._c_type(finfo.return_type)
         fn_needs_env = fdef.name in self._fns_needing_env
+        fn_takes_mmu_b = fdef.name in self._mmu_b_param_fns
         c_params: List[str] = ["ZcRtEnv *zc_env"] if fn_needs_env else []
+        if fn_takes_mmu_b:
+            c_params.append("uint8_t *zc_mmu_b")
         param_vbs: List[_VarBinding] = []
         for pidx, p in enumerate(finfo.params):
             pc_name = self._fresh_c_var(p.name)
@@ -4783,10 +4829,13 @@ class _C11Codegen:
             if isinstance(vb.ty, VarArrayTy) and vb.mult == Mult.ONE and vb.unboxed_view_mode is None and not vb.is_pointer_param:
                 self._cleanup_stack[0].append(_ScopeCleanup(kind="any_arr", c_expr=vb.c_name))
 
-        self._cur_fn_has_mmu_b = self._fn_uses_mmu_ops(fdef)
-        if self._cur_fn_has_mmu_b:
+        self._cur_fn_has_mmu_b = fn_takes_mmu_b or (fdef.name in self._fns_using_mmu_trans) or self._fn_uses_mmu_ops(fdef)
+        if fn_takes_mmu_b:
             self.uses_mmu_arena = True
-            self._emit_line("uint8_t * ZC_RESTRICT zc_mmu_b = zc_mmu_arena_base_ptr;")
+            self._emit_line("(void)zc_mmu_b;")
+        elif self._cur_fn_has_mmu_b:
+            self.uses_mmu_arena = True
+            self._emit_line("uint8_t *zc_mmu_b = zc_mmu_arena_base_ptr;")
             self._emit_line("(void)zc_mmu_b;")
 
         self._fn_caller_reg_var = None
@@ -5046,7 +5095,7 @@ class _C11Codegen:
                 rec_sig = f"ZC_MAYBE_UNUSED static ZC_NOINLINE {ret_c} {rec_name}({param_list_str})"
                 step_body = re.sub(rf"\b{re.escape(fn_c_name)}\(", f"{rec_name}(", body_c)
                 rec_body = re.sub(rf"\b{re.escape(fn_c_name)}\(", f"{step_name}(", body_c)
-                call_args = ", ".join(vb.c_name for vb in param_vbs)
+                call_args = ", ".join((["zc_mmu_b"] if fn_takes_mmu_b else []) + [vb.c_name for vb in param_vbs])
                 entry_call = f"{step_name}({call_args});" if ret_c == "void" else f"return {step_name}({call_args});"
                 combined_c = (
                     rec_proto + "\n"
@@ -16510,6 +16559,8 @@ class _C11Codegen:
         if ct.kind == "fn":
             finfo = self.tc.fns[ct.name]
             emit_args: List[str] = ["zc_env"] if ct.name in self._fns_needing_env else []
+            if ct.name in self._mmu_b_param_fns:
+                emit_args.append("zc_mmu_b" if self._cur_fn_has_mmu_b else "zc_mmu_arena_base_ptr")
             post_call_commits: List[Callable[[], None]] = []
             for pidx, (a, p) in enumerate(zip(expr.args, finfo.params)):
                 view_mode = self._fn_param_views.get((ct.name, pidx))
@@ -21782,6 +21833,8 @@ class _C11Codegen:
                     call_args.append(extra_tmps[e_idx])
             callee_c = f"zc_fn_{_mangle_ident(ainfo.fn_name)}"
             fn_ret = self.tc.fns[ainfo.fn_name].return_type
+            if ainfo.fn_name in self._mmu_b_param_fns:
+                call_args.insert(0, "zc_mmu_arena_base_ptr")
             call_str = f"{callee_c}({', '.join(call_args)})"
             if is_unit_or_void(fn_ret):
                 self._emit_line(f"{call_str};")

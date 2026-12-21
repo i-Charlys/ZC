@@ -1996,6 +1996,57 @@ int main(void) {
     _check_flat_parity("m15_guarded_three_way_and_rec_entry_peel", src)
 
 
+def test_flat_m17_mmu_b_param_threading() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+
+typedef struct {
+    int64_t divisor;
+    int64_t rem;
+} ModCtx;
+
+static int64_t g_vals[64];
+
+static int pred_mod(int64_t x, const ModCtx *m) {
+    int64_t r = x % m->divisor;
+    if (r < 0) r += m->divisor;
+    return r == m->rem ? 1 : 0;
+}
+
+static size_t count_mod(const int64_t *arr, size_t n, const ModCtx *m) {
+    size_t c = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        if (pred_mod(arr[i], m)) c++;
+    }
+    return c;
+}
+
+int main(void) {
+    for (size_t i = 0u; i < 64u; i++) {
+        g_vals[i] = (int64_t)(i * 13u) - 200;
+    }
+    ModCtx mc;
+    mc.divisor = 7;
+    mc.rem = 3;
+    printf("cnt=%zu\n", count_mod(g_vals, 64u, &mc));
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m17_test.c")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m17.zc"
+        cf = d / "m17.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        assert "zc_fn_pred_mod(uint8_t *zc_mmu_b," in emitted_c, "expected zc_mmu_b param on pred_mod"
+        assert "zc_fn_count_mod(uint8_t *zc_mmu_b," in emitted_c, "expected zc_mmu_b param on count_mod"
+    _check_flat_parity("m17_mmu_b_param_threading", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2023,6 +2074,7 @@ def main() -> int:
         test_flat_m12_gf2_slice4_rec_peel_and_callfree_memcpy,
         test_flat_m14_bytecopy_memcmp_and_three_way_cmov,
         test_flat_m15_guarded_three_way_and_rec_entry_peel,
+        test_flat_m17_mmu_b_param_threading,
     ]
     for fn in tests:
         fn()

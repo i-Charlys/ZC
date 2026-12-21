@@ -651,26 +651,15 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst,
             memcpy(d + i, s + i, 32u);
         }
         memcpy(d + total - 32u, s + total - 32u, 32u);
-    } else if (dst < src) {
-        size_t rem = total;
-        while (rem-- > 0u) {
-            *d++ = *s++;
-        }
     } else {
-        size_t dist = (size_t)(dst - src);
-        if (dist >= 16u) {
-            size_t i = 0u;
+        size_t i = 0u;
+        if (dst > src && (size_t)(dst - src) >= 16u) {
             for (; i + 16u <= total; i += 16u) {
                 memcpy(d + i, s + i, 16u);
             }
-            for (; i < total; i++) {
-                d[i] = s[i];
-            }
-        } else {
-            size_t rem = total;
-            while (rem-- > 0u) {
-                *d++ = *s++;
-            }
+        }
+        for (; i < total; i++) {
+            d[i] = s[i];
         }
     }
 }
