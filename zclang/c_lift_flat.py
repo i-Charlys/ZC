@@ -3226,16 +3226,22 @@ class FlatLifter:
                         elif e.name in _builtin_names:
                             self.addr_taken_builtins.add(e.name)
         # Merge mutually-recursive SCCs of size >= 2 into single self-recursive dispatchers for AARA E5001
+        global_var_names = {gv.name for gv in unit.globals}
         call_adj: Dict[str, Set[str]] = {fn_nm: set() for fn_nm in self.func_order}
         for fn_nm in self.func_order:
             fn = self.funcs[fn_nm]
             if fn.body is None:
                 continue
+            fn_var_names = (
+                global_var_names
+                | {p.name for p in fn.params}
+                | {s.name for s in _walk_stmts(fn.body) if isinstance(s, CVarDecl)}
+            )
             for e in _walk_exprs(fn.body):
                 if isinstance(e, CCall):
                     if isinstance(e.callee, CIdent) and e.callee.name in self.funcs:
                         call_adj[fn_nm].add(e.callee.name)
-                    elif not isinstance(e.callee, CIdent) or e.callee.name not in self.funcs:
+                    elif not isinstance(e.callee, CIdent) or e.callee.name in fn_var_names:
                         for cand in self.addr_taken_funcs:
                             if len(self.funcs[cand].params) == len(e.args) and cand != "main":
                                 call_adj[fn_nm].add(cand)
@@ -4345,34 +4351,14 @@ class FlatLifter:
         # Ensure all string literals are interned before computing dynamic arena sizes
         body_blocks: List[str] = []
         for scc_fn, members, slot_types, scc_ret in self.scc_groups:
-            scc_params = ["_m: &_ZcFlatMem", "_zc_fuel: u64", "_scc_tag: u32"] + [
-                f"_scc_a{k}: {st}" for k, st in enumerate(slot_types)
-            ]
-            if scc_fn in self.scc_has_va:
-                scc_params.append("_va_base: u32")
-            scc_ret_sig = f" -> {scc_ret}" if scc_ret != "void" else ""
-            scc_lines: List[str] = ["#[aara(n = _zc_fuel)]", f"fn {scc_fn}({', '.join(scc_params)}){scc_ret_sig} {{"]
-            dummy_em = _FlatFnEmitter(self, self.funcs[members[0]])
-            if scc_ret == "void":
-                scc_lines.append("    if _zc_fuel == 0u64 { mmu_trap(); return }")
-            else:
-                scc_lines.append(f"    if _zc_fuel == 0u64 {{ mmu_trap(); return {dummy_em._zero_val(scc_ret)} }}")
-            scc_lines.append("    switch _scc_tag {")
             for tid, m in enumerate(members):
                 em = _FlatFnEmitter(self, self.funcs[m], scc_arm=(scc_fn, tid, slot_types, scc_ret))
-                scc_lines.append(em.emit())
-            scc_lines.append("        _ => { mmu_trap() }")
-            scc_lines.append("    }")
-            if scc_ret != "void":
-                scc_lines.append(f"    return {dummy_em._zero_val(scc_ret)}")
-            scc_lines.append("}")
-            body_blocks.append("\n".join(scc_lines))
+                body_blocks.append(em.emit())
 
         for fname in self.func_order:
             if fname in self.fn_to_scc:
-                scc_fn, tid, slot_types, scc_ret = self.fn_to_scc[fname]
+                scc_fn, _tid, _slot_types, _scc_ret = self.fn_to_scc[fname]
                 fn = self.funcs[fname]
-                dummy_em = _FlatFnEmitter(self, fn)
                 w_params = ["_m: &_ZcFlatMem"] + [
                     f"{_safe_id(p.name)}: {self.layout.scalar_zc_type(p.type)}" for p in fn.params
                 ]
@@ -4380,21 +4366,14 @@ class FlatLifter:
                     w_params.append("_va_base: u32")
                 orig_ret = self.layout.scalar_zc_type(fn.ret_type)
                 w_ret_sig = f" -> {orig_ret}" if orig_ret != "void" else ""
-                c_args = ["_m", "4096u64", f"{tid}u32"]
-                for k, st in enumerate(slot_types):
-                    if k < len(fn.params):
-                        pt = self.layout.scalar_zc_type(fn.params[k].type)
-                        c_args.append(dummy_em._scc_pack(_safe_id(fn.params[k].name), pt, st))
-                    else:
-                        c_args.append(dummy_em._zero_val(st))
-                if scc_fn in self.scc_has_va:
-                    c_args.append("_va_base" if fn.is_variadic else "0u32")
-                call_s = f"{scc_fn}({', '.join(c_args)})"
+                c_args = ["_m", "4096u64"] + [_safe_id(p.name) for p in fn.params]
+                if fn.is_variadic:
+                    c_args.append("_va_base")
+                call_s = f"_zcscc_{_safe_id(fname)}({', '.join(c_args)})"
                 if orig_ret == "void":
-                    void_call = f"_ := {call_s}" if scc_ret != "void" else call_s
-                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}) {{\n    {void_call}\n}}")
+                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}) {{\n    {call_s}\n}}")
                 else:
-                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}){w_ret_sig} {{\n    return {dummy_em._scc_unpack(call_s, scc_ret, orig_ret)}\n}}")
+                    body_blocks.append(f"fn {_safe_id(fname)}({', '.join(w_params)}){w_ret_sig} {{\n    return {call_s}\n}}")
             else:
                 body_blocks.append(self._emit_function(self.funcs[fname]))
 
@@ -4574,14 +4553,82 @@ class FlatLifter:
         body_blocks = patched_blocks
 
         if has_global_inits:
+            _st_re = re.compile(r"^mmu_st_u(8|16|32|64)\((\d+)u32, (\d+)u\1\)$")
+            def _esc_blob(bs: bytearray) -> str:
+                out_c: List[str] = []
+                for bv in bs:
+                    if 32 <= bv <= 126 and bv not in (34, 92):
+                        out_c.append(chr(bv))
+                    else:
+                        out_c.append(f"\\x{bv:02x}")
+                return 'b"' + "".join(out_c) + '"'
+
+            def _flush_run(run_base: int, run_buf: bytearray, dst: List[str], used_blob: List[bool]) -> None:
+                if len(run_buf) < 16:
+                    # Emit small runs directly to avoid helper overhead
+                    off_i = 0
+                    while off_i < len(run_buf):
+                        dst.append(f"mmu_st_u8({run_base + off_i}u32, {run_buf[off_i]}u8)")
+                        off_i += 1
+                    return
+                used_blob[0] = True
+                pos = 0
+                while pos < len(run_buf):
+                    chunk = run_buf[pos : pos + 2048]
+                    dst.append(f"_zc_flat_copy_ro({run_base + pos}u32, {_esc_blob(chunk)})")
+                    pos += len(chunk)
+
+            used_blob_flag = [False]
             init_lines = [
                 "fn _zc_flat_init_globals(_m: &_ZcFlatMem) {",
                 f"    _m.sp = {self.static_cursor}u32",
             ]
+            run_base = -1
+            run_buf = bytearray()
             for ln in self.global_inits:
+                m_st = _st_re.match(ln.strip())
+                if m_st is not None:
+                    bits = int(m_st.group(1))
+                    addr = int(m_st.group(2))
+                    val = int(m_st.group(3))
+                    nbytes = bits // 8
+                    raw_b = val.to_bytes(nbytes, "little", signed=False)
+                    if run_base < 0:
+                        run_base = addr
+                        run_buf = bytearray(raw_b)
+                        continue
+                    end_addr = run_base + len(run_buf)
+                    gap = addr - end_addr
+                    if 0 <= gap <= 8:
+                        if gap > 0:
+                            run_buf.extend(bytes(gap))
+                        run_buf.extend(raw_b)
+                        continue
+                    _flush_run(run_base, run_buf, init_lines, used_blob_flag)
+                    run_base = addr
+                    run_buf = bytearray(raw_b)
+                    continue
+                if run_base >= 0:
+                    _flush_run(run_base, run_buf, init_lines, used_blob_flag)
+                    run_base = -1
+                    run_buf = bytearray()
                 init_lines.append(f"    {ln}")
+            if run_base >= 0:
+                _flush_run(run_base, run_buf, init_lines, used_blob_flag)
+            init_lines = [init_lines[0], init_lines[1]] + [
+                (ln if ln.startswith("    ") else f"    {ln}") for ln in init_lines[2:]
+            ]
             init_lines.append("}")
-            init_block = "\n".join(init_lines) + "\n\n"
+            blob_helper = ""
+            if used_blob_flag[0]:
+                blob_helper = (
+                    "fn _zc_flat_copy_ro(dst: u32, src: const u8[]) {\n"
+                    "    for _bi in 0..src.len {\n"
+                    "        mmu_st_u8(dst +% u32(_bi), src[_bi])\n"
+                    "    }\n"
+                    "}\n\n"
+                )
+            init_block = blob_helper + "\n".join(init_lines) + "\n\n"
         else:
             init_block = ""
 
@@ -4864,7 +4911,7 @@ class _FlatFnEmitter:
         self._hoisted_alloc_names: Set[str] = set()
         self._known_arrs: Dict[str, Tuple[CType, int, int, Dict[Tuple[int, int], Tuple[Any, ...]]]] = {}
         self.loop_done_var: Dict[str, str] = {}
-        self.ret_zc = scc_arm[3] if scc_arm is not None else L.layout.scalar_zc_type(fn.ret_type)
+        self.ret_zc = L.layout.scalar_zc_type(fn.ret_type)
         self.addr_taken: Set[str] = set()
         self.sp_saved: Optional[str] = None
         self.switch_stack: List[str] = []
@@ -5013,7 +5060,7 @@ class _FlatFnEmitter:
         is_self_rec = (self.scc_arm is None) and (self.fn.name in self.L.self_rec_funcs)
         bounded_info = self.L.bounded_rec_params.get(self.fn.name) if (self.scc_arm is None and is_self_rec) else None
         self.bounded_rec_info = bounded_info
-        use_fuel = is_self_rec and bounded_info is None
+        use_fuel = (is_self_rec and bounded_info is None) or (self.scc_arm is not None)
         is_sret = (not is_main) and (self.scc_arm is None) and (self.fn.ret_type.kind in ("struct", "union") and self.fn.ret_type.ptr_depth == 0 and not self.fn.ret_type.array_dims)
         self.is_sret = is_sret
         if is_sret:
@@ -5034,6 +5081,8 @@ class _FlatFnEmitter:
                     mutated_params.add(e.target.name)
                 elif isinstance(e, CUnaryOp) and e.op in ("++", "--") and isinstance(e.operand, CIdent):
                     mutated_params.add(e.operand.name)
+                elif isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name in ("__builtin_va_arg", "va_arg") and e.args and isinstance(e.args[0], CIdent):
+                    mutated_params.add(e.args[0].name)
 
         for p_idx, p in enumerate(self.fn.params):
             pz = _safe_id(p.name)
@@ -5063,25 +5112,18 @@ class _FlatFnEmitter:
                 params_out.append(f"{pz}: {pt}")
             self.vars[p.name] = _VarSlot(zc_name=pz, zc_type=pt, c_type=p.type, in_mem=False)
 
-        if self.fn.is_variadic and not is_main and self.scc_arm is None:
+        if self.fn.is_variadic and not is_main:
             params_out.append("_va_base: u32")
 
         _skip_first_stmt = False
-        if self.scc_arm is not None:
-            scc_fn, tag_id, slot_types, scc_ret = self.scc_arm
-            indent = "            "
-            lines: List[str] = [f"        {tag_id}u32 => {{"]
-            self.m_arg = "_m"
-            self.sp_saved = self.L.fresh("_sp0")
-            lines.append(f"{indent}{self.sp_saved}: u32 := _m.sp")
-            for k, p in enumerate(self.fn.params):
-                pz = _safe_id(p.name)
-                pt = self.L.layout.scalar_zc_type(p.type)
-                lines.append(f"{indent}{pz}: {pt} := {self._scc_unpack(f'_scc_a{k}', slot_types[k], pt)}")
-        else:
+        if True:
             indent = "    "
             ret_sig = f" -> {self.ret_zc}" if self.ret_zc != "void" else ""
-            fn_name = self.spec_name if self.spec_name is not None else ("main" if is_main else _safe_id(self.fn.name))
+            fn_name = (
+                f"_zcscc_{_safe_id(self.fn.name)}"
+                if self.scc_arm is not None
+                else (self.spec_name if self.spec_name is not None else ("main" if is_main else _safe_id(self.fn.name)))
+            )
             attr_prefix: List[str] = []
             if bounded_info is not None:
                 bp_nm = _safe_id(self.fn.params[bounded_info[0]].name)
@@ -5337,7 +5379,7 @@ class _FlatFnEmitter:
             sp_decl = f"{self.sp_saved}: u32 := _m.sp"
             sp_rest = f"_m.sp = {self.sp_saved}"
             lines = [ln for ln in lines if ln.strip() not in (sp_decl, sp_rest)]
-        lines.append("        }" if self.scc_arm is not None else "}")
+        lines.append("}")
         return "\n".join(lines)
 
     def _try_emit_tail_or_accum_rec(self, mutated_params: Set[str]) -> Optional[List[str]]:
@@ -7557,17 +7599,7 @@ class _FlatFnEmitter:
                         out.append("__ZC_FLAT_MMU_CLOSE__")
                     out.append("return")
                     return out
-                if self.scc_arm is not None:
-                    orig_ret = self.L.layout.scalar_zc_type(self.fn.ret_type)
-                    if orig_ret == "void":
-                        out.append(f"_ := {rv}")
-                        if self.sp_saved is not None:
-                            out.append(f"_m.sp = {self.sp_saved}")
-                        out.append(f"return {self._zero_val(self.ret_zc)}")
-                        return out
-                    ret_expr = self._scc_pack(self._coerce(rv, rt, orig_ret), orig_ret, self.ret_zc)
-                else:
-                    ret_expr = self._coerce(rv, rt, self.ret_zc)
+                ret_expr = self._coerce(rv, rt, self.ret_zc)
                 if getattr(self, "is_sret", False):
                     if ret_expr != "_sret":
                         sz = max(1, self.L.layout.sizeof_type(self.fn.ret_type))
@@ -10092,7 +10124,7 @@ class _FlatFnEmitter:
                 "__inline_signbitf", "__inline_signbitd", "__inline_signbitl",
             ) and len(expr.args) == 1:
                 av, _ = self._emit_expr(expr.args[0])
-                return f"(if f64({av}) < 0.0 {{ 1i32 }} else {{ 0i32 }})", "i32"
+                return f"i32(f64_to_bits(f64({av})) >> 63u64)", "i32"
             if cname in ("floor", "floorf") and len(expr.args) == 1:
                 av, at = self._emit_expr(expr.args[0])
                 r = f"_zc_flat_floor({self._coerce(av, at, 'f64')})"
@@ -10575,26 +10607,23 @@ class _FlatFnEmitter:
                     if pe_res is not None:
                         return pe_res
                 if self.scc_arm is not None and cname in self.L.fn_to_scc and self.L.fn_to_scc[cname][0] == self.scc_arm[0]:
-                    scc_fn, target_tid, slot_types, scc_ret = self.L.fn_to_scc[cname]
                     scc_may_lj = cname in self.L.may_longjmp
-                    args_out = [self.m_arg, "(_zc_fuel - 1u64)", f"{target_tid}u32"]
-                    for k, st in enumerate(slot_types):
-                        if k < len(callee.params) and k < len(expr.args):
+                    args_out = [self.m_arg, "(_zc_fuel - 1u64)"]
+                    for k, p_def in enumerate(callee.params):
+                        if k < len(expr.args):
                             av, at = self._emit_expr(expr.args[k])
-                            pt = self.L.layout.scalar_zc_type(callee.params[k].type)
-                            args_out.append(self._scc_pack(self._coerce(av, at, pt), pt, st))
+                            pt = self.L.layout.scalar_zc_type(p_def.type)
+                            args_out.append(self._coerce(av, at, pt))
                         else:
-                            args_out.append(self._zero_val(st))
+                            args_out.append(self._zero_val(self.L.layout.scalar_zc_type(p_def.type)))
                     va_sp: Optional[str] = None
                     if callee.is_variadic:
                         va_sp, va_base = self._marshal_varargs(expr.args[len(callee.params):])
                         args_out.append(va_base)
-                    elif scc_fn in self.L.scc_has_va:
-                        args_out.append("0u32")
                     orig_rt = self.L.layout.scalar_zc_type(callee.ret_type)
-                    call_s = f"{scc_fn}({', '.join(args_out)})"
+                    call_s = f"_zcscc_{_safe_id(cname)}({', '.join(args_out)})"
                     if orig_rt == "void":
-                        self.pre.append(f"_ := {call_s}" if scc_ret != "void" else call_s)
+                        self.pre.append(call_s)
                         if va_sp is not None:
                             self.pre.append(f"_m.sp = {va_sp}")
                         if scc_may_lj:
@@ -10602,13 +10631,13 @@ class _FlatFnEmitter:
                         return "0i32", "i32"
                     if scc_may_lj or va_sp is not None:
                         jt = self.L.fresh("_jc")
-                        self.pre.append(f"{jt}: {orig_rt} := {self._scc_unpack(call_s, scc_ret, orig_rt)}")
+                        self.pre.append(f"{jt}: {orig_rt} := {call_s}")
                         if va_sp is not None:
                             self.pre.append(f"_m.sp = {va_sp}")
                         if scc_may_lj:
                             self._append_unwind_check()
                         return jt, orig_rt
-                    return self._scc_unpack(call_s, scc_ret, orig_rt), orig_rt
+                    return call_s, orig_rt
                 # Request closed-world specialization for constant fn-ptr and immutable struct vtable params
                 call_zc_name = _safe_id(cname)
                 if cname != "main" and cname not in self.L.fn_to_scc and cname not in self.L.self_rec_funcs and not callee.is_variadic:
@@ -10819,21 +10848,19 @@ class _FlatFnEmitter:
         for fn_nm in cands:
             cf = self.L.funcs[fn_nm]
             if self.scc_arm is not None and fn_nm in self.L.fn_to_scc and self.L.fn_to_scc[fn_nm][0] == self.scc_arm[0]:
-                scc_fn, target_tid, slot_types, scc_ret = self.L.fn_to_scc[fn_nm]
-                c_args = [self.m_arg, "(_zc_fuel - 1u64)", f"{target_tid}u32"]
-                for k, st in enumerate(slot_types):
-                    if k < len(args_eval) and k < len(cf.params):
+                c_args = [self.m_arg, "(_zc_fuel - 1u64)"]
+                for k, p_def in enumerate(cf.params):
+                    pt = self.L.layout.scalar_zc_type(p_def.type)
+                    if k < len(args_eval):
                         av, at = args_eval[k]
-                        pt = self.L.layout.scalar_zc_type(cf.params[k].type)
-                        c_args.append(self._scc_pack(self._coerce(av, at, pt), pt, st))
+                        c_args.append(self._coerce(av, at, pt))
                     else:
-                        c_args.append(self._zero_val(st))
-                if scc_fn in self.L.scc_has_va:
+                        c_args.append(self._zero_val(pt))
+                if cf.is_variadic:
                     c_args.append("0u32")
-                cs_raw = f"{scc_fn}({', '.join(c_args)})"
                 cf_rt = self.L.layout.scalar_zc_type(cf.ret_type)
-                cs = self._scc_unpack(cs_raw, scc_ret, cf_rt) if cf_rt != "void" else cs_raw
-                cs_is_nonvoid = (scc_ret != "void") or (cf_rt != "void")
+                cs = f"_zcscc_{_safe_id(fn_nm)}({', '.join(c_args)})"
+                cs_is_nonvoid = cf_rt != "void"
                 ap = ""
             else:
                 c_args = [self.m_arg]

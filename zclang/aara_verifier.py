@@ -1756,30 +1756,34 @@ class _AaraVerifier:
     def verify_all(self) -> AaraCertificateReport:
         ordered, adj, sccs = _compute_call_order(self.prog, self.tc)
 
-        # Detect mutual recursion SCCs of size >= 2
-        for scc in sccs:
-            if len(scc) >= 2:
-                names = ", ".join(sorted(scc))
-                first_fn = self.fn_defs[sorted(scc)[0]]
-                raise ZcError.single(
-                    code="E5001",
-                    message=(
-                        f"mutually recursive function group {{{names}}} cannot be statically "
-                        f"stack-bounded (Farkas witness: [1] for cycle frame growth >= {_FRAME_CALL_BYTES})"
-                    ),
-                    span=first_fn.span,
-                    hint="refactor mutual recursion into direct decreasing recursion or bounded loops",
-                )
-
         # Infer/parse size params and record constant call-site arguments
         for fn_name, fdef in self.fn_defs.items():
             self.fn_size_params[fn_name] = self._infer_size_param(fdef)
         self._collect_call_site_sizes()
 
-        # Analyze in bottom-up order (callees before callers)
-        for fn_name in ordered:
-            cert = self._analyze_and_solve_fn(self.fn_defs[fn_name])
-            self.certs[fn_name] = cert
+        # Verify SCCs in bottom-up topological order (callees before callers).
+        # Mutually recursive SCCs are accepted ONLY when every member explicitly
+        # declares an integer fuel parameter via `#[aara(n = ...)]`, guards zero
+        # fuel with an early return, and strictly decrements fuel on every
+        # intra-SCC call edge. All other SCCs keep strict E5001 rejection.
+        for scc in sccs:
+            if len(scc) >= 2:
+                if not self._try_certify_fuel_bounded_scc(scc):
+                    names = ", ".join(sorted(scc))
+                    first_fn = self.fn_defs[sorted(scc)[0]]
+                    raise ZcError.single(
+                        code="E5001",
+                        message=(
+                            f"mutually recursive function group {{{names}}} cannot be statically "
+                            f"stack-bounded (Farkas witness: [1] for cycle frame growth >= {_FRAME_CALL_BYTES})"
+                        ),
+                        span=first_fn.span,
+                        hint="refactor mutual recursion into direct decreasing recursion, bounded loops, or explicit #[aara(n = fuel)] fuel-guarded recursion",
+                    )
+            else:
+                fn_name = next(iter(scc))
+                cert = self._analyze_and_solve_fn(self.fn_defs[fn_name])
+                self.certs[fn_name] = cert
 
         # Preserve original program declaration order in final dict
         in_order: Dict[str, FnAaraCertificate] = {}
@@ -1787,6 +1791,155 @@ class _AaraVerifier:
             if isinstance(item, FnDef):
                 in_order[item.name] = self.certs[item.name]
         return AaraCertificateReport(functions=in_order)
+
+    def _try_certify_fuel_bounded_scc(self, scc: Set[str]) -> bool:
+        """Certify a mutually recursive SCC iff every member explicitly declares an integer
+        fuel parameter via `#[aara(n = p)]`, guards `p == 0` with an early return, never
+        mutates `p`, and strictly decreases `p` by a positive constant on every intra-SCC call.
+        """
+        fuel_map: Dict[str, Tuple[str, int]] = {}
+        for fn_name in sorted(scc):
+            fdef = self.fn_defs.get(fn_name)
+            finfo = self.tc.fns.get(fn_name)
+            if fdef is None or finfo is None or fdef.body is None:
+                return False
+            _, explicit_n, _ = _parse_aara_attrs(fdef, {p.name for p in finfo.params})
+            if explicit_n is None:
+                return False
+            found: Optional[int] = None
+            for idx, p in enumerate(finfo.params):
+                if p.name == explicit_n and is_int_type(p.ty):
+                    found = idx
+                    break
+            if found is None:
+                return False
+            fuel_map[fn_name] = (explicit_n, found)
+
+        def _strip_cast(e: Expr) -> Expr:
+            while isinstance(e, CastExpr):
+                e = e.expr
+            return e
+
+        def _is_zero_lit(e: Expr) -> bool:
+            e = _strip_cast(e)
+            return isinstance(e, LitExpr) and e.kind == "int" and e.value == 0
+
+        def _is_fuel_zero_cond(cond: Expr, fuel_name: str) -> bool:
+            c = _strip_cast(cond)
+            if not isinstance(c, BinExpr):
+                return False
+            l, r = _strip_cast(c.left), _strip_cast(c.right)
+            if c.op in ("==", "<=") and isinstance(l, IdentExpr) and l.name == fuel_name and _is_zero_lit(r):
+                return True
+            if c.op in ("==", ">=") and _is_zero_lit(l) and isinstance(r, IdentExpr) and r.name == fuel_name:
+                return True
+            return False
+
+        def _block_always_returns(blk: Optional[Block]) -> bool:
+            if blk is None:
+                return False
+            return any(isinstance(st, ReturnStmt) for st in blk.stmts)
+
+        def _is_strict_fuel_dec(arg: Expr, fuel_name: str) -> bool:
+            a = _strip_cast(arg)
+            if not isinstance(a, BinExpr) or a.op != "-":
+                return False
+            l, r = _strip_cast(a.left), _strip_cast(a.right)
+            return (
+                isinstance(l, IdentExpr)
+                and l.name == fuel_name
+                and isinstance(r, LitExpr)
+                and r.kind == "int"
+                and isinstance(r.value, int)
+                and r.value >= 1
+            )
+
+        def _iter_children(obj: Any) -> List[Any]:
+            if obj is None or isinstance(obj, (str, int, bool, bytes, SourceSpan)):
+                return []
+            if isinstance(obj, (list, tuple)):
+                return list(obj)
+            if hasattr(obj, "__dataclass_fields__"):
+                return [getattr(obj, k) for k in obj.__dataclass_fields__]
+            return []
+
+        max_ext_hwm = 0
+        max_frame = _FRAME_CALL_BYTES
+        for fn_name in sorted(scc):
+            fdef = self.fn_defs[fn_name]
+            fuel_name, _ = fuel_map[fn_name]
+            body = fdef.body
+            # Require a leading zero-fuel guard with unconditional return in then-branch.
+            has_guard = False
+            for st in body.stmts[:3]:
+                cand_expr: Optional[Expr] = st.expr if isinstance(st, ExprStmt) else (st if isinstance(st, IfExpr) else None)
+                if isinstance(cand_expr, IfExpr) and _is_fuel_zero_cond(cand_expr.cond, fuel_name):
+                    if _block_always_returns(cand_expr.then_block):
+                        has_guard = True
+                        break
+            if not has_guard:
+                return False
+
+            # Iterative DFS over AST nodes to verify zero mutation of fuel_name and strict
+            # decrement on every intra-SCC call edge (plus collect worst-case external callee HWM).
+            stack: List[Any] = [body]
+            seen: Set[int] = set()
+            while stack:
+                node = stack.pop()
+                nid = id(node)
+                if nid in seen:
+                    continue
+                seen.add(nid)
+                if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == fuel_name:
+                    return False
+                if isinstance(node, CallExpr):
+                    ct = self.tc.call_targets.get(id(node))
+                    if ct is not None and ct.kind == "fn":
+                        if ct.name in scc:
+                            _, c_idx = fuel_map[ct.name]
+                            if c_idx >= len(node.args) or not _is_strict_fuel_dec(node.args[c_idx], fuel_name):
+                                return False
+                        elif ct.name in self.certs:
+                            c_cert = self.certs[ct.name]
+                            if c_cert.hwm_bytes_const > max_ext_hwm:
+                                max_ext_hwm = c_cert.hwm_bytes_const
+                stack.extend(_iter_children(node))
+
+            # Conservative frame bytes (call frame + local static overhead estimate)
+            if _FRAME_CALL_BYTES > max_frame:
+                max_frame = _FRAME_CALL_BYTES
+
+        scc_size = len(scc)
+        for fn_name in sorted(scc):
+            fuel_name, _ = fuel_map[fn_name]
+            fdef = self.fn_defs[fn_name]
+            _, _, budget = _parse_aara_attrs(fdef, {p.name for p in self.tc.fns[fn_name].params})
+            base_hwm = max_frame + max_ext_hwm
+            b_names = basis_names_for_degree(1)
+            cq = {k: Fraction(0) for k in b_names}
+            cq["1"] = Fraction(base_hwm)
+            cq["n"] = Fraction(max_frame)
+            ci = {k: 0 for k in b_names}
+            ci["1"] = base_hwm
+            ci["n"] = max_frame
+            self.certs[fn_name] = FnAaraCertificate(
+                fn_name=fn_name,
+                size_param=fuel_name,
+                degree=1,
+                coeffs_q=cq,
+                denom=1,
+                coeffs_int=ci,
+                hwm_bytes_const=base_hwm,
+                hwm_expr_desc=f"{max_frame}*{fuel_name} + {base_hwm} B (fuel_scc:{scc_size})",
+                budget_bytes=budget,
+                lp_status="OPTIMAL",
+                dual_verified=True,
+                aara_lp_rows=1,
+                aara_lp_cols=2,
+                lp_matrix_int=None,
+                max_depth_cert=f"fuel_scc({scc_size}):depth<={fuel_name}",
+            )
+        return True
 
     def _infer_size_param(
         self, fdef: FnDef

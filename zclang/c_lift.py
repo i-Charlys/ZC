@@ -10864,10 +10864,7 @@ class _FnEmitter:
             "signbit",
         ) and len(expr.args) == 1:
             av, _ = self._emit_expr(expr.args[0])
-            return (
-                f"(if ({av}) < 0.0 {{ 1i64 }} else {{ if ({av}) == 0.0 && (1.0 / ({av})) < 0.0 {{ 1i64 }} else {{ 0i64 }} }})",
-                "i64",
-            )
+            return f"i64(f64_to_bits(f64({av})) >> 63u64)", "i64"
         if cname in (
             "__fpclassify", "__fpclassifyf", "__fpclassifyd", "__fpclassifyl",
             "__inline_fpclassifyf", "__inline_fpclassifyd", "__inline_fpclassifyl",
@@ -10918,7 +10915,7 @@ class _FnEmitter:
             return f"((({av}) - ({av})) == 0.0)", "bool"
         if cname in ("__builtin_signbit", "signbit") and len(expr.args) == 1:
             av, _ = self._emit_expr(expr.args[0])
-            return f"(({av}) < 0.0)", "bool"
+            return f"((f64_to_bits(f64({av})) >> 63u64) != 0u64)", "bool"
         if cname in ("__builtin_fabs", "fabs") and len(expr.args) == 1:
             av, at = self._emit_expr(expr.args[0])
             av = self._coerce(av, at, "f64")

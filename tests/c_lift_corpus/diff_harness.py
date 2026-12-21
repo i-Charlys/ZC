@@ -919,14 +919,91 @@ def _inspect_elf_metrics(bin_path: Path) -> Dict[str, object]:
     }
 
 
+_RSS_LAUNCHER_SRC = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static long long now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    int dn = open("/dev/null", O_WRONLY);
+    if (dn < 0) return 2;
+    long long t0 = now_ns();
+    pid_t pid = fork();
+    if (pid < 0) return 2;
+    if (pid == 0) {
+        dup2(dn, 1);
+        dup2(dn, 2);
+        close(dn);
+        execv(argv[1], &argv[1]);
+        _exit(127);
+    }
+    close(dn);
+    int status = 0;
+    struct rusage ru;
+    if (wait4(pid, &status, 0, &ru) < 0) return 2;
+    long long t1 = now_ns();
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
+    printf("%lld %ld\n", t1 - t0, (long)ru.ru_maxrss);
+    return 0;
+}
+"""
+
+_RSS_LAUNCHER_CACHE: Optional[Tuple[tempfile.TemporaryDirectory[str], Path]] = None
+
+
+def _get_rss_launcher() -> Optional[Path]:
+    global _RSS_LAUNCHER_CACHE
+    if os.name != "posix":
+        return None
+    if _RSS_LAUNCHER_CACHE is not None and _RSS_LAUNCHER_CACHE[1].exists():
+        return _RSS_LAUNCHER_CACHE[1]
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc is None:
+        return None
+    td = tempfile.TemporaryDirectory(prefix="zc_rss_launch_")
+    src = Path(td.name) / "launch.c"
+    exe = Path(td.name) / "launch"
+    src.write_text(_RSS_LAUNCHER_SRC, encoding="utf-8")
+    r = subprocess.run([cc, "-O2", str(src), "-o", str(exe)], capture_output=True, text=True)
+    if r.returncode != 0 or not exe.exists():
+        td.cleanup()
+        return None
+    _RSS_LAUNCHER_CACHE = (td, exe)
+    return exe
+
+
 def _measure_startup_and_rss(bin_path: Path, runs: int) -> Tuple[int, int]:
-    """Measure median execve->exit nanoseconds and max peak RSS (KiB on Linux) via wait4."""
+    """Measure median execve->exit nanoseconds and true child peak RSS (KiB on Linux)."""
     count = max(1, runs)
-    devnull_fd = os.open(os.devnull, os.O_WRONLY)
     times_ns: List[int] = []
     peak_rss_kb = 0
+    launcher = _get_rss_launcher()
+    if launcher is not None:
+        subprocess.run([str(launcher), str(bin_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        for _ in range(count):
+            r = subprocess.run([str(launcher), str(bin_path)], capture_output=True, text=True, check=True)
+            dt_s, rss_s = r.stdout.strip().split()
+            times_ns.append(int(dt_s))
+            rss_val = int(rss_s)
+            if rss_val > peak_rss_kb:
+                peak_rss_kb = rss_val
+        return median_int(times_ns), peak_rss_kb
+
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
     try:
-        # 1 warmup
         if hasattr(os, "posix_spawn") and hasattr(os, "wait4"):
             f_acts = [
                 (os.POSIX_SPAWN_DUP2, devnull_fd, 1),
@@ -939,30 +1016,6 @@ def _measure_startup_and_rss(bin_path: Path, runs: int) -> Tuple[int, int]:
             for _ in range(count):
                 t0 = time.perf_counter_ns()
                 pid = os.posix_spawn(str(bin_path), [str(bin_path)], os.environ, file_actions=f_acts)
-                _, status, ru = os.wait4(pid, 0)
-                t1 = time.perf_counter_ns()
-                if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-                    raise RuntimeError(f"{bin_path} failed run (status={status})")
-                times_ns.append(t1 - t0)
-                rss_val = int(ru.ru_maxrss)
-                if rss_val > peak_rss_kb:
-                    peak_rss_kb = rss_val
-        elif hasattr(os, "fork") and hasattr(os, "wait4"):
-            pid = os.fork()
-            if pid == 0:
-                os.dup2(devnull_fd, 1)
-                os.dup2(devnull_fd, 2)
-                os.execv(str(bin_path), [str(bin_path)])
-            _, status, _ = os.wait4(pid, 0)
-            if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-                raise RuntimeError(f"{bin_path} failed warmup (status={status})")
-            for _ in range(count):
-                t0 = time.perf_counter_ns()
-                pid = os.fork()
-                if pid == 0:
-                    os.dup2(devnull_fd, 1)
-                    os.dup2(devnull_fd, 2)
-                    os.execv(str(bin_path), [str(bin_path)])
                 _, status, ru = os.wait4(pid, 0)
                 t1 = time.perf_counter_ns()
                 if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
