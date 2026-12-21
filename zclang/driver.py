@@ -5245,6 +5245,10 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_mem_plan(raw_argv[1:], prog=cli_prog)
         if sub == "audit":
             return cmd_audit(raw_argv[1:], prog=cli_prog)
+        if sub == "devtools":
+            from zclang.devtools import cmd_devtools
+
+            return cmd_devtools(raw_argv[1:], prog=cli_prog)
         if sub == "lift":
             return cmd_lift(raw_argv[1:], prog=cli_prog)
         if sub == "selfhost":

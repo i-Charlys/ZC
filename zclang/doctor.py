@@ -17,6 +17,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO
 from zclang.driver import ZC_VERSION, resolve_zc_home
 
 
+def _collect_devtools_summary() -> Dict[str, Any]:
+    """Return compact devtools discovery summary without failing core doctor checks."""
+    try:
+        from zclang.devtools import probe_all_devtools_summary
+
+        return probe_all_devtools_summary()
+    except Exception as exc:
+        return {"found_count": 0, "total_count": 0, "error": str(exc), "tools": {}}
+
+
 def _detect_page_size() -> int:
     """Return real OS virtual-memory page size (`SC_PAGESIZE` on POSIX, 4096 on Win32)."""
     if os.name == "nt":
@@ -317,6 +327,7 @@ def collect_doctor_report(
             "vscode_ext_dir": str(vscode_dir),
             "vscode_ext_present": vscode_present,
         },
+        "devtools": _collect_devtools_summary(),
         "missing": missing,
         "install_hints": install_hints,
     }
