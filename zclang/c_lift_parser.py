@@ -28,7 +28,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.c_lift_ast import (
     CAssign,
@@ -385,6 +385,7 @@ def _c_rem_trunc(a: int, b: int) -> int:
 def _eval_const_int_expr(
     expr: CExpr,
     const_env: Dict[str, int],
+    var_type_lookup: Optional[Callable[[str], Optional[CType]]] = None,
 ) -> Optional[Tuple[int, bool, int]]:
     """Evaluate a pure integer constant C expression.
 
@@ -420,14 +421,14 @@ def _eval_const_int_expr(
             "UINTMAX_C": (True, 64),
         }
         if cname in c_macros:
-            inner = _eval_const_int_expr(expr.args[0], const_env)
+            inner = _eval_const_int_expr(expr.args[0], const_env, var_type_lookup)
             if inner is None:
                 return None
             is_u, bw = c_macros[cname]
             return (inner[0], is_u, bw)
         return None
     if isinstance(expr, CUnaryOp) and not expr.is_postfix:
-        inner = _eval_const_int_expr(expr.operand, const_env)
+        inner = _eval_const_int_expr(expr.operand, const_env, var_type_lookup)
         if inner is None:
             return None
         val, is_u, bw = inner
@@ -445,7 +446,7 @@ def _eval_const_int_expr(
         return None
     if isinstance(expr, CCast):
         if expr.target_type.is_integer:
-            inner = _eval_const_int_expr(expr.expr, const_env)
+            inner = _eval_const_int_expr(expr.expr, const_env, var_type_lookup)
             if inner is None:
                 return None
             val = inner[0]
@@ -456,8 +457,8 @@ def _eval_const_int_expr(
             return (val, is_u, bw)
         return None
     if isinstance(expr, CBinOp):
-        lv = _eval_const_int_expr(expr.left, const_env)
-        rv = _eval_const_int_expr(expr.right, const_env)
+        lv = _eval_const_int_expr(expr.left, const_env, var_type_lookup)
+        rv = _eval_const_int_expr(expr.right, const_env, var_type_lookup)
         if lv is None or rv is None:
             return None
         a, lu, lbw = lv
@@ -512,14 +513,21 @@ def _eval_const_int_expr(
             return (1 if (a != 0 or b != 0) else 0, False, 32)
         return None
     if isinstance(expr, CTernary):
-        cv = _eval_const_int_expr(expr.cond, const_env)
+        cv = _eval_const_int_expr(expr.cond, const_env, var_type_lookup)
         if cv is None:
             return None
-        return _eval_const_int_expr(expr.then_expr if cv[0] != 0 else expr.else_expr, const_env)
-    if isinstance(expr, CSizeof) and expr.target_type is not None:
-        sz = expr.target_type.sizeof_bytes()
-        if sz is not None:
-            return (sz, True, 64)
+        return _eval_const_int_expr(expr.then_expr if cv[0] != 0 else expr.else_expr, const_env, var_type_lookup)
+    if isinstance(expr, CSizeof):
+        if expr.target_type is not None:
+            sz = expr.target_type.sizeof_bytes()
+            if sz is not None:
+                return (sz, True, 64)
+        elif isinstance(expr.expr, CIdent) and var_type_lookup is not None:
+            vt = var_type_lookup(expr.expr.name)
+            if vt is not None:
+                sz = vt.sizeof_bytes()
+                if sz is not None:
+                    return (sz, True, 64)
     return None
 
 
@@ -1879,6 +1887,7 @@ class _CParser:
         for k, v in (typedefs if typedefs is not None else default_c11_typedefs()).items():
             base_td[k] = v
         self.scopes: List[Dict[str, Optional[CType]]] = [base_td]
+        self.var_type_scopes: List[Dict[str, CType]] = [{}]
         self.const_env: Dict[str, int] = dict(const_env) if const_env else {}
 
         # Collected top-level declarations
@@ -1935,18 +1944,28 @@ class _CParser:
 
     def push_scope(self) -> None:
         self.scopes.append({})
+        self.var_type_scopes.append({})
 
     def pop_scope(self) -> None:
         if len(self.scopes) > 1:
             self.scopes.pop()
+            self.var_type_scopes.pop()
 
     def register_typedef(self, name: str, ctype: CType) -> None:
         self.scopes[-1][name] = ctype
 
-    def register_local_var(self, name: str) -> None:
+    def register_local_var(self, name: str, ctype: Optional[CType] = None) -> None:
         # Shadow any outer typedef of the same name in inner block scopes
         if len(self.scopes) > 1:
             self.scopes[-1][name] = None
+        if ctype is not None:
+            self.var_type_scopes[-1][name] = ctype
+
+    def _lookup_var_type(self, name: str) -> Optional[CType]:
+        for scope in reversed(self.var_type_scopes):
+            if name in scope:
+                return scope[name]
+        return None
 
     def lookup_typedef(self, name: str) -> Optional[CType]:
         for scope in reversed(self.scopes):
@@ -2216,7 +2235,7 @@ class _CParser:
             self.push_scope()
             for p in fn_params:
                 if p.name:
-                    self.register_local_var(p.name)
+                    self.register_local_var(p.name, p.type)
             body = self._parse_block_no_scope()
             self.pop_scope()
             self.functions.append(
@@ -2277,6 +2296,8 @@ class _CParser:
                 if self.match("OP", "="):
                     init_expr = self._parse_initializer()
                     self._skip_gnu_junk()
+                if name:
+                    self.var_type_scopes[0][name] = final_type
                 self.globals.append(
                     CGlobalVar(
                         name=name,
@@ -2857,7 +2878,7 @@ class _CParser:
                     arr_len = None
                 elif not (self.cur.kind == "OP" and self.cur.value == "]"):
                     len_expr = self._parse_assignment_expr()
-                    ev = _eval_const_int_expr(len_expr, self.const_env)
+                    ev = _eval_const_int_expr(len_expr, self.const_env, self._lookup_var_type)
                     arr_len = ev[0] if ev is not None else None
                 self.expect("OP", "]")
                 suffix_mods.append(_ArrayMod(length=arr_len))
@@ -3073,7 +3094,7 @@ class _CParser:
             name, ftype, _, _ = self._parse_declarator(specs.base_type, allow_abstract=False)
             self.expect("OP", ")")
             self.expect("OP", ";")
-            self.register_local_var(name)
+            self.register_local_var(name, ftype)
             return [
                 CVarDecl(
                     name=name,
@@ -3116,7 +3137,7 @@ class _CParser:
                 if self.match("OP", "="):
                     init_expr = self._parse_initializer()
                     self._skip_gnu_junk()
-                self.register_local_var(name)
+                self.register_local_var(name, ftype)
                 decls.append(
                     CVarDecl(
                         name=name,

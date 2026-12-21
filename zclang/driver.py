@@ -1579,6 +1579,7 @@ def build_cc_compile_flags(
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wno-type-limits",
             "-UNDEBUG",
             f"-I{eff_csrc}",
         ]

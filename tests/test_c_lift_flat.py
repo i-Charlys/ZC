@@ -2638,6 +2638,61 @@ int main(void) {
     _check_flat_parity("m24_scc_void_return_and_variadic", src)
 
 
+def test_flat_m25_local_shadowing_and_sizeof_var_array() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+enum { VAL_TAG = 99 };
+
+struct Box {
+    int x;
+};
+
+static int cond(struct Box *b) {
+    return b->x + 1;
+}
+
+static int block(int k) {
+    return k * 3;
+}
+
+static int VAL_TAG_helper(void) {
+    int VAL_TAG = 7;
+    return VAL_TAG * 2;
+}
+
+int main(void) {
+    struct Box b = { 10 };
+    int cond = 1;
+    struct Box *block = &b;
+    int r1 = (cond != 0) ? block->x : 0;
+    int r2 = VAL_TAG_helper();
+
+    uint64_t c = 0x0102030405060708ULL;
+    uint64_t t = 0x1112131415161718ULL;
+    unsigned int buff[(sizeof(c) / sizeof(unsigned int)) + (sizeof(t) / sizeof(unsigned int))];
+    memcpy(buff, &c, (sizeof(c) / sizeof(unsigned int)) * sizeof(unsigned int));
+    memcpy(buff + (sizeof(c) / sizeof(unsigned int)), &t, (sizeof(t) / sizeof(unsigned int)) * sizeof(unsigned int));
+    unsigned int acc = 0;
+    for (unsigned int i = 0; i < (sizeof(buff) / sizeof(unsigned int)); i++) {
+        acc += buff[i];
+    }
+
+    int64_t tv = 42;
+    int eq = (tv == tv) ? 1 : 0;
+    int ne = (tv != tv) ? 1 : 0;
+    uint32_t lim = 16u;
+    int ok = ((uint64_t)lim <= (~(uint64_t)0 / 24u)) ? 1 : 0;
+
+    printf("r1=%d r2=%d sz=%zu acc=%u eq=%d ne=%d ok=%d\n", r1, r2, sizeof(buff), acc, eq, ne, ok);
+    return 0;
+}
+"""
+    _check_flat_parity("m25_local_shadowing_and_sizeof_var_array", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2672,6 +2727,7 @@ def main() -> int:
         test_flat_m22_c11_lang_va_setjmp_computed_goto,
         test_flat_m23_stdlib_stdio_ctype_errno_rtfmt,
         test_flat_m24_scc_void_return_and_variadic,
+        test_flat_m25_local_shadowing_and_sizeof_var_array,
     ]
     for fn in tests:
         fn()

@@ -8744,8 +8744,20 @@ class _FlatFnEmitter:
                 return f"{self.label_pc[expr.label]}u32", "u32"
             raise CLiftError(f"unresolved label address `&&{expr.label}` in flat mode", filename=self.L.unit.filename)
         if isinstance(expr, CIdent):
+            if expr.name in self.vars:
+                v = self.vars[expr.name]
+                if v.in_mem:
+                    if v.c_type.array_dims:
+                        return v.zc_name, "u32"
+                    return self._emit_load_scalar(v.zc_name, v.c_type)
+                return v.zc_name, v.zc_type
             if expr.name == "NULL":
                 return "0u32", "u32"
+            if expr.name in self.L.globals:
+                gaddr, gty = self.L.globals[expr.name]
+                if gty.array_dims:
+                    return f"{gaddr}u32", "u32"
+                return self._emit_load_scalar(f"{gaddr}u32", gty)
             if expr.name in self.L.layout.enum_consts:
                 ev = self.L.layout.enum_consts[expr.name]
                 if 2147483647 < ev <= 0xFFFFFFFF:
@@ -8757,18 +8769,6 @@ class _FlatFnEmitter:
                 return f"{ev}i32", "i32"
             if expr.name in self.L.fn_tags:
                 return f"{self.L.fn_tags[expr.name]}u32", "u32"
-            if expr.name in self.vars:
-                v = self.vars[expr.name]
-                if v.in_mem:
-                    if v.c_type.array_dims:
-                        return v.zc_name, "u32"
-                    return self._emit_load_scalar(v.zc_name, v.c_type)
-                return v.zc_name, v.zc_type
-            if expr.name in self.L.globals:
-                gaddr, gty = self.L.globals[expr.name]
-                if gty.array_dims:
-                    return f"{gaddr}u32", "u32"
-                return self._emit_load_scalar(f"{gaddr}u32", gty)
             raise CLiftError(f"unknown identifier `{expr.name}` in flat mode", filename=self.L.unit.filename)
         if isinstance(expr, CCast):
             ev, et = self._emit_expr(expr.expr)
@@ -9002,6 +9002,15 @@ class _FlatFnEmitter:
             self._emit_store_scalar(addr, lcty, new_e, ct, self.pre)
             return new_e, ct
         if isinstance(expr, CBinOp):
+            if expr.op in ("==", "!=") and isinstance(expr.left, CIdent) and isinstance(expr.right, CIdent) and expr.left.name == expr.right.name:
+                saved_pre_eq = self.pre
+                self.pre = []
+                lv, lt = self._emit_expr(expr.left)
+                if lt not in ("f32", "f64"):
+                    self.pre = saved_pre_eq
+                    return ("true" if expr.op == "==" else "false"), "bool"
+                self.pre = saved_pre_eq + self.pre
+                return f"({lv} {expr.op} {lv})", "bool"
             if expr.op in ("&&", "||"):
                 hoist = self._try_hoist_same_struct_loads(expr.left, expr.right)
                 if hoist is not None:
