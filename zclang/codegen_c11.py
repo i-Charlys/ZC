@@ -262,8 +262,8 @@ def _paren_operand(s: str) -> str:
     return f"({s})"
 
 
-_STATIC_BUF_THRESHOLD = 4096
-_NONSTATIC_RSTACK_THRESHOLD = 16384
+_STATIC_BUF_THRESHOLD = 32768
+_NONSTATIC_RSTACK_THRESHOLD = 32768
 
 _INT_TYPE_BOUNDS: Dict[str, Tuple[int, int]] = {
     **{f"u{w}": (0, (1 << w) - 1) for w in range(1, 65)},
@@ -4739,7 +4739,7 @@ class _C11Codegen:
             a.name == "always_inline" or (a.name == "inline" and any(ar.value == "always" for ar in a.args))
             for a in f_attrs
         )
-        rec_stmts_25 = self._count_ast_stmts(fdef.body, 40)
+        rec_stmts_25 = self._count_ast_stmts(fdef.body, 52)
         rec_peel_stmts = self._count_ast_stmts(fdef.body, 56) if self._cur_is_recursive else 999
         use_inline = memo_split or (
             not self._cur_is_recursive
@@ -4747,7 +4747,7 @@ class _C11Codegen:
             and fdef.extern_abi is None
             and fdef.name not in self._first_class_fns
             and (
-                (not fn_needs_env and rec_stmts_25 <= 36)
+                (not fn_needs_env and rec_stmts_25 <= 48)
                 or (not needs_reg and rec_stmts_25 <= 8)
             )
         )
