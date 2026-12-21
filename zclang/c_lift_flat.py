@@ -7212,6 +7212,8 @@ class _FlatFnEmitter:
         if isinstance(expr, CUnaryOp) and expr.op == "*":
             bt = self._infer_ctype(expr.operand)
             if bt is not None:
+                if bt.kind == "fn_ptr" and bt.ptr_depth <= 1 and not bt.array_dims:
+                    return bt
                 if bt.ptr_depth > 0:
                     return replace(bt, ptr_depth=bt.ptr_depth - 1)
                 if bt.array_dims:
@@ -8792,8 +8794,11 @@ class _FlatFnEmitter:
                 if isinstance(expr.operand, CIdent) and expr.operand.name in self.vars and self.vars[expr.operand.name].is_ref_scalar:
                     rv = self.vars[expr.operand.name]
                     return rv.zc_name, rv.zc_type
+                op_ty = self._infer_ctype(expr.operand)
+                if op_ty is not None and op_ty.kind == "fn_ptr" and op_ty.ptr_depth <= 1 and not op_ty.array_dims:
+                    return self._emit_expr(expr.operand)
                 addr, elem_ty = self._emit_addr(expr)
-                if elem_ty.ptr_depth == 0 and (elem_ty.array_dims or elem_ty.kind in ("struct", "union")):
+                if elem_ty.ptr_depth == 0 and (elem_ty.array_dims or elem_ty.kind in ("struct", "union", "fn_ptr")):
                     return addr, "u32"
                 return self._emit_load_scalar(addr, elem_ty)
             if expr.op == "!":
@@ -9111,7 +9116,11 @@ class _FlatFnEmitter:
                 return f"({lv} {expr.op} {self._coerce(rv, rt, lt)})", lt
             cty = lt if _RANK.get(lt, 0) >= _RANK.get(rt, 0) else rt
             if expr.op in ("==", "!=", "<", "<=", ">", ">="):
-                return f"({self._coerce(lv, lt, cty)} {expr.op} {self._coerce(rv, rt, cty)})", "bool"
+                lc = self._coerce(lv, lt, cty)
+                rc = self._coerce(rv, rt, cty)
+                if expr.op in ("==", "!=") and cty not in ("f32", "f64") and lc == rc and lc.isidentifier():
+                    return ("true" if expr.op == "==" else "false"), "bool"
+                return f"({lc} {expr.op} {rc})", "bool"
             if lt != rt:
                 return f"({self._coerce(lv, lt, cty)} {expr.op} {self._coerce(rv, rt, cty)})", cty
             return f"({lv} {expr.op} {rv})", lt

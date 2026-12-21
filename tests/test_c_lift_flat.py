@@ -2693,6 +2693,53 @@ int main(void) {
     _check_flat_parity("m25_local_shadowing_and_sizeof_var_array", src)
 
 
+def test_flat_m26_fnptr_deref_and_cast_self_cmp() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef void *(*AllocFn)(void *ud, size_t sz);
+
+struct Ctx {
+    AllocFn alloc;
+    void *ud;
+};
+
+static void *my_alloc(void *ud, size_t sz) {
+    int *tag = (int *)ud;
+    *tag += (int)sz;
+    return malloc(sz);
+}
+
+static void *call_param(AllocFn f, void *ud, size_t sz) {
+    return (*f)(ud, sz);
+}
+
+static void *call_field(struct Ctx *c, size_t sz) {
+    return (*c->alloc)(c->ud, sz);
+}
+
+int main(void) {
+    int acc = 0;
+    void *p1 = call_param(my_alloc, &acc, 16u);
+    struct Ctx ctx = { my_alloc, &acc };
+    void *p2 = call_field(&ctx, 24u);
+    free(p1);
+    free(p2);
+
+    int64_t t = 123456789LL;
+    int64_t big = (1LL << 40) + 7LL;
+    int eq1 = ((int64_t)t == t) ? 1 : 0;
+    int ne1 = (t != (int64_t)(int64_t)t) ? 1 : 0;
+    int tr1 = ((int32_t)big == big) ? 1 : 0;
+    printf("acc=%d eq=%d ne=%d tr=%d\n", acc, eq1, ne1, tr1);
+    return 0;
+}
+"""
+    _check_flat_parity("m26_fnptr_deref_and_cast_self_cmp", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2728,6 +2775,7 @@ def main() -> int:
         test_flat_m23_stdlib_stdio_ctype_errno_rtfmt,
         test_flat_m24_scc_void_return_and_variadic,
         test_flat_m25_local_shadowing_and_sizeof_var_array,
+        test_flat_m26_fnptr_deref_and_cast_self_cmp,
     ]
     for fn in tests:
         fn()
