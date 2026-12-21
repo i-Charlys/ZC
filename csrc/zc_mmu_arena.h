@@ -605,6 +605,42 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
         n > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)src)) {
         zc_mmu_trap();
     }
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(n)) {
+        const uint8_t *s = b + (uint64_t)src;
+        uint8_t *d = b + (uint64_t)dst;
+        if (n == 8u) {
+            uint64_t t0;
+            memcpy(&t0, s, 8u);
+            memcpy(d, &t0, 8u);
+            return;
+        }
+        if (n == 16u) {
+            uint64_t t0, t1;
+            memcpy(&t0, s, 8u);
+            memcpy(&t1, s + 8u, 8u);
+            memcpy(d, &t0, 8u);
+            memcpy(d + 8u, &t1, 8u);
+            return;
+        }
+        if (n == 4u) {
+            uint32_t t0;
+            memcpy(&t0, s, 4u);
+            memcpy(d, &t0, 4u);
+            return;
+        }
+        if (n == 2u) {
+            uint16_t t0;
+            memcpy(&t0, s, 2u);
+            memcpy(d, &t0, 2u);
+            return;
+        }
+        if (n == 1u) {
+            d[0] = s[0];
+            return;
+        }
+    }
+#endif
     if (dst == src) {
         return;
     }
@@ -726,19 +762,18 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, u
         zc_mmu_trap();
     }
     uint8_t *p = b + (uint64_t)dst;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(n) && (n <= 16u || (val == 0u && n <= 64u))) {
+        memset(p, (int)val, (size_t)n);
+        return;
+    }
+#endif
     if (val == 0u) {
 #if defined(__GNUC__) || defined(__clang__)
-        if (__builtin_constant_p(n)) {
-            if (n == 16u) { memset(p, 0, 16u); return; }
-            if (n == 32u) { memset(p, 0, 32u); return; }
-            if (n == 48u) { memset(p, 0, 48u); return; }
-            if (n == 64u) { memset(p, 0, 64u); return; }
-        } else {
-            if (n == 32u) { memset(p, 0, 32u); return; }
-            if (n == 16u) { memset(p, 0, 16u); return; }
-            if (n == 48u) { memset(p, 0, 48u); return; }
-            if (n == 64u) { memset(p, 0, 64u); return; }
-        }
+        if (n == 32u) { memset(p, 0, 32u); return; }
+        if (n == 16u) { memset(p, 0, 16u); return; }
+        if (n == 48u) { memset(p, 0, 48u); return; }
+        if (n == 64u) { memset(p, 0, 64u); return; }
 #else
         if (n == 32u) { memset(p, 0, 32u); return; }
         if (n == 16u) { memset(p, 0, 16u); return; }

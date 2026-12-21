@@ -3313,12 +3313,6 @@ class FlatLifter:
                         self.may_longjmp.add(fn_nm)
                         _changed_lj = True
                         continue
-                for _s_fn, s_members, _st, _sr in self.scc_groups:
-                    if any(m in self.may_longjmp for m in s_members):
-                        for m in s_members:
-                            if m not in self.may_longjmp:
-                                self.may_longjmp.add(m)
-                                _changed_lj = True
 
         self.inline_mmu_wire_helpers: Dict[str, Tuple[str, ...]] = {}
         for fn_nm in self.func_order:
@@ -4578,13 +4572,42 @@ class FlatLifter:
                     dst.append(f"_zc_flat_copy_ro({run_base + pos}u32, {_esc_blob(chunk)})")
                     pos += len(chunk)
 
+            def _emit_const_seg(seg: List[Tuple[int, int, bytes, str]], dst: List[str], used_blob: List[bool]) -> None:
+                if not seg:
+                    return
+                # Only reorder when every byte range in this segment is pairwise disjoint.
+                ordered = sorted(seg, key=lambda x: (x[0], x[1]))
+                disjoint = True
+                for _i in range(1, len(ordered)):
+                    if ordered[_i][0] < ordered[_i - 1][0] + ordered[_i - 1][1]:
+                        disjoint = False
+                        break
+                items = ordered if disjoint else seg
+                rb = -1
+                rbuf = bytearray()
+                for addr, nbytes, raw_b, _orig in items:
+                    if rb < 0:
+                        rb = addr
+                        rbuf = bytearray(raw_b)
+                        continue
+                    gap = addr - (rb + len(rbuf))
+                    if 0 <= gap <= 8:
+                        if gap > 0:
+                            rbuf.extend(bytes(gap))
+                        rbuf.extend(raw_b)
+                        continue
+                    _flush_run(rb, rbuf, dst, used_blob)
+                    rb = addr
+                    rbuf = bytearray(raw_b)
+                if rb >= 0:
+                    _flush_run(rb, rbuf, dst, used_blob)
+
             used_blob_flag = [False]
             init_lines = [
                 "fn _zc_flat_init_globals(_m: &_ZcFlatMem) {",
                 f"    _m.sp = {self.static_cursor}u32",
             ]
-            run_base = -1
-            run_buf = bytearray()
+            const_seg: List[Tuple[int, int, bytes, str]] = []
             for ln in self.global_inits:
                 m_st = _st_re.match(ln.strip())
                 if m_st is not None:
@@ -4593,28 +4616,14 @@ class FlatLifter:
                     val = int(m_st.group(3))
                     nbytes = bits // 8
                     raw_b = val.to_bytes(nbytes, "little", signed=False)
-                    if run_base < 0:
-                        run_base = addr
-                        run_buf = bytearray(raw_b)
-                        continue
-                    end_addr = run_base + len(run_buf)
-                    gap = addr - end_addr
-                    if 0 <= gap <= 8:
-                        if gap > 0:
-                            run_buf.extend(bytes(gap))
-                        run_buf.extend(raw_b)
-                        continue
-                    _flush_run(run_base, run_buf, init_lines, used_blob_flag)
-                    run_base = addr
-                    run_buf = bytearray(raw_b)
+                    const_seg.append((addr, nbytes, raw_b, ln))
                     continue
-                if run_base >= 0:
-                    _flush_run(run_base, run_buf, init_lines, used_blob_flag)
-                    run_base = -1
-                    run_buf = bytearray()
+                if const_seg:
+                    _emit_const_seg(const_seg, init_lines, used_blob_flag)
+                    const_seg = []
                 init_lines.append(f"    {ln}")
-            if run_base >= 0:
-                _flush_run(run_base, run_buf, init_lines, used_blob_flag)
+            if const_seg:
+                _emit_const_seg(const_seg, init_lines, used_blob_flag)
             init_lines = [init_lines[0], init_lines[1]] + [
                 (ln if ln.startswith("    ") else f"    {ln}") for ln in init_lines[2:]
             ]
@@ -5141,6 +5150,29 @@ class _FlatFnEmitter:
                         req_parts.append(f"0{rp_ty} <= {rs} and {rs} < {rp_n}{rp_ty}")
                 if req_parts:
                     req_clause = f" requires({' and '.join(req_parts)})"
+            if (
+                self.scc_arm is not None
+                and not is_main
+                and not is_self_rec
+                and self.fn.body is not None
+            ):
+                _all_st = _walk_stmts(self.fn.body)
+                if len(_all_st) <= 20 and not any(isinstance(s, (CWhile, CDoWhile, CFor, CGoto, CGotoExpr)) for s in _all_st):
+                    _all_ex = list(_walk_exprs(self.fn.body))
+                    _n_calls = sum(1 for e in _all_ex if isinstance(e, CCall))
+                    _no_heavy = not any(
+                        isinstance(e, CCall)
+                        and isinstance(e.callee, CIdent)
+                        and e.callee.name in ("malloc", "calloc", "realloc", "free", "printf", "puts", "fprintf")
+                        for e in _all_ex
+                    )
+                    _no_agg = not any(
+                        isinstance(s, CVarDecl)
+                        and (s.type.array_dims or (s.type.kind in ("struct", "union") and s.type.ptr_depth == 0))
+                        for s in _all_st
+                    )
+                    if _n_calls <= 2 and _no_heavy and _no_agg:
+                        attr_prefix = ["#[inline]"] + attr_prefix
             if (
                 self.scc_arm is None
                 and not is_main
@@ -8719,7 +8751,7 @@ class _FlatFnEmitter:
             ty = s.type
             sz = max(1, self.L.layout.sizeof_type(ty))
             al = max(1, self.L.layout.align_of(ty))
-            if s.name in self.addr_taken or ty.array_dims or ty.kind in ("struct", "union"):
+            if s.name in self.addr_taken or ty.array_dims or (ty.kind in ("struct", "union") and ty.ptr_depth == 0):
                 addr_v = _safe_id(s.name)
                 lines.append(f"    {addr_v}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
                 lines.append(f"    mmu_memset({addr_v}, 0u8, {sz}u64)")
@@ -8776,6 +8808,50 @@ class _FlatFnEmitter:
             if not ends_with_term:
                 sm_body.append(f"                    _zc_pc = {next_pc}i32")
             sm_body.append("                }")
+        # Hoist non-loop constant-size allocas out of SM arms (up to 4 KiB) to
+        # avoid per-dispatch `_m.sp = _sp_sm` stores and hot alloca calls.
+        _sm_al_re = re.compile(
+            r"^(\s+)([A-Za-z_][A-Za-z0-9_]*): u32 := _zc_flat_alloca\(([^,]+),\s*(\d+)u32,\s*(\d+)u32\)$"
+        )
+        _hoist_budget = 4096
+        _hoisted_items: List[Tuple[str, int, int]] = []
+        _hoist_total = 0
+        _hoist_max_al = 1
+        _brace_depth = 0
+        _loop_depths: List[int] = []
+        for _idx, _sl in enumerate(sm_body):
+            _s = _sl.strip()
+            if not _loop_depths and _s:
+                _m_al = _sm_al_re.match(_sl)
+                if _m_al is not None:
+                    _ind, _vn, _marg, _sz_s, _al_s = _m_al.groups()
+                    _sz_i = int(_sz_s)
+                    _al_i = max(1, int(_al_s))
+                    _aligned_off = ((_hoist_total + _al_i - 1) // _al_i) * _al_i
+                    _new_total = _aligned_off + _sz_i
+                    if 0 < _sz_i and _new_total <= _hoist_budget:
+                        _ha = self.L.fresh("_ha")
+                        _hoisted_items.append((_ha, _aligned_off, _al_i))
+                        _hoist_total = _new_total
+                        if _al_i > _hoist_max_al:
+                            _hoist_max_al = _al_i
+                        sm_body[_idx] = f"{_ind}{_vn}: u32 := {_ha}"
+                        continue
+            _opens = _s.count("{")
+            _closes = _s.count("}")
+            if re.search(r"\b(?:for|while)\b", _s) and _opens > _closes:
+                _loop_depths.append(_brace_depth)
+            _brace_depth += _opens - _closes
+            while _loop_depths and _brace_depth <= _loop_depths[-1]:
+                _loop_depths.pop()
+        if _hoisted_items:
+            _hbase = self.L.fresh("_hb")
+            lines.append(f"    {_hbase}: u32 := _zc_flat_alloca({self.m_arg}, {_hoist_total}u32, {_hoist_max_al}u32)")
+            for _ha, _off, _al_i in _hoisted_items:
+                if _off == 0:
+                    lines.append(f"    {_ha}: u32 := {_hbase}")
+                else:
+                    lines.append(f"    {_ha}: u32 := {_hbase} +% {_off}u32")
         sp_sm: Optional[str] = None
         if any("_zc_flat_alloca(" in sl for sl in sm_body):
             sp_sm = self.L.fresh("_sp_sm")
@@ -10937,6 +11013,13 @@ class _FlatFnEmitter:
                         mode_map = {"f": 0, "e": 1, "g": 2, "E": 3, "G": 4, "F": 5}
                         f_mode = mode_map[spec]
                         self.pre.append(f"_ := _zc_flat_fmt_f64(&{fb}, f64({av}), {prec}i64, {f_mode}i32)")
+                    elif spec == "p":
+                        pv = self.L.fresh("_pv")
+                        self.pre.append(f"{pv}: u64 := u64({av})")
+                        self.pre.append(
+                            f"if {pv} == 0u64 {{ _ := fmt_push_byte(&{fb}, 40u8); _ := fmt_push_byte(&{fb}, 110u8); _ := fmt_push_byte(&{fb}, 105u8); _ := fmt_push_byte(&{fb}, 108u8); _ := fmt_push_byte(&{fb}, 41u8) }} "
+                            f"else {{ _ := fmt_push_byte(&{fb}, 48u8); _ := fmt_push_byte(&{fb}, 120u8); _ := fmt_push_hex(&{fb}, {pv}, 1i64) }}"
+                        )
                     elif spec == "c":
                         self.pre.append(f"_ := fmt_push_byte(&{fb}, u8({av}))")
                     elif spec == "s":
@@ -11010,6 +11093,13 @@ class _FlatFnEmitter:
                         mode_map = {"f": 0, "e": 1, "g": 2, "E": 3, "G": 4, "F": 5}
                         f_mode = mode_map[spec]
                         self.pre.append(f"_ := _zc_flat_fmt_f64(&{fb}, f64({av}), {prec}i64, {f_mode}i32)")
+                    elif spec == "p":
+                        pv = self.L.fresh("_pv")
+                        self.pre.append(f"{pv}: u64 := u64({av})")
+                        self.pre.append(
+                            f"if {pv} == 0u64 {{ _ := fmt_push_byte(&{fb}, 40u8); _ := fmt_push_byte(&{fb}, 110u8); _ := fmt_push_byte(&{fb}, 105u8); _ := fmt_push_byte(&{fb}, 108u8); _ := fmt_push_byte(&{fb}, 41u8) }} "
+                            f"else {{ _ := fmt_push_byte(&{fb}, 48u8); _ := fmt_push_byte(&{fb}, 120u8); _ := fmt_push_hex(&{fb}, {pv}, 1i64) }}"
+                        )
                     elif spec == "c":
                         self.pre.append(f"_ := fmt_push_byte(&{fb}, u8({av}))")
                     elif spec == "s":

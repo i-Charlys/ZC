@@ -4785,6 +4785,10 @@ class _C11Codegen:
             a.name == "always_inline" or (a.name == "inline" and any(ar.value == "always" for ar in a.args))
             for a in f_attrs
         )
+        has_inline_hint = any(
+            a.name == "inline" and not any(ar.value == "always" for ar in a.args)
+            for a in f_attrs
+        )
         rec_stmts_25 = self._count_ast_stmts(fdef.body, 52)
         rec_peel_stmts = self._count_ast_stmts(fdef.body, 56) if self._cur_is_recursive else 999
         use_inline = memo_split or (
@@ -4810,6 +4814,15 @@ class _C11Codegen:
         ):
             noinline_kw = ""
             inline_kw = "ZC_ALWAYS_INLINE "
+        elif (
+            has_inline_hint
+            and fdef.name != "main"
+            and fdef.extern_abi is None
+            and fdef.name not in self._first_class_fns
+            and self.backend != "compcert"
+        ):
+            noinline_kw = ""
+            inline_kw = "inline "
         else:
             inline_kw = "inline " if use_inline else ""
             noinline_kw = (
