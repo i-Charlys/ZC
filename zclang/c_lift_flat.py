@@ -3186,8 +3186,560 @@ def _compute_sccs(nodes: Sequence[str], adj: Dict[str, Set[str]]) -> List[List[s
     return sccs
 
 
+# 4-state unwind/trap effect lattice (report §4.1.3):
+# NoUnwind (0) allows omitting `_m.jmp_target != 0u32` checks; MayTrap (1) is
+# orthogonal to longjmp unwinding; MayUnwind (2) and Unknown (4) force checks.
+EFF_NO_UNWIND = 0
+EFF_MAY_TRAP = 1
+EFF_MAY_UNWIND = 2
+EFF_UNKNOWN = 4
+
+_TRAP_CALLEE_NAMES = frozenset({"abort", "exit", "_exit", "_Exit", "mmu_trap"})
+
+
+def _canon_sig_kind(ct: Optional[CType]) -> Optional[Any]:
+    if ct is None:
+        return None
+    if ct.kind == "fn_ptr":
+        return (
+            "fn",
+            _canon_sig_kind(ct.ret),
+            tuple(_canon_sig_kind(p) for p in ct.params),
+            bool(ct.is_variadic),
+        )
+    if ct.ptr_depth > 0 or ct.array_dims:
+        if ct.kind == "void":
+            return ("ptr", "void", None, ct.ptr_depth)
+        if ct.kind in ("struct", "union"):
+            return ("ptr", ct.kind, ct.name, ct.ptr_depth)
+        if ct.kind in ("i8", "u8"):
+            return ("ptr", "char", None, ct.ptr_depth)
+        return ("ptr", ct.kind, None, ct.ptr_depth)
+    if ct.kind == "void":
+        return ("void",)
+    if ct.kind in ("struct", "union"):
+        return ("agg", ct.name)
+    if ct.kind == "prim" and ct.name in ("f32", "f64"):
+        return (ct.name,)
+    if ct.kind in ("f32", "f64"):
+        return (ct.kind,)
+    return ("int",)
+
+
+def _sig_kind_compatible(want: Optional[Any], got: Optional[Any], *, allow_int_to_ptr: bool = False) -> bool:
+    if want is None or got is None or want == got:
+        return True
+    if want[0] == "ptr" and got[0] == "ptr":
+        # Conservative C11 void* / object-ptr compatibility at equal indirection depth
+        # (points-to refinement narrows actual assigned callback targets below).
+        if want[3] == got[3] and (want[1] == "void" or got[1] == "void"):
+            return True
+        if want[3] == got[3] and want[1] == "char" and got[1] == "char":
+            return True
+        return False
+    if allow_int_to_ptr and want[0] == "ptr" and got[0] == "int":
+        return True
+    return False
+
+
+def _fn_ptr_sig_matches(
+    fp_ct: Optional[CType],
+    fn: CFuncDecl,
+    n_args: int,
+    arg_kinds: Optional[Sequence[Optional[Any]]] = None,
+    want_ret_void: Optional[bool] = None,
+) -> bool:
+    if fn.is_variadic:
+        if n_args < len(fn.params):
+            return False
+    elif len(fn.params) != n_args:
+        return False
+    fn_ret_k = _canon_sig_kind(fn.ret_type)
+    if want_ret_void is not None and fn_ret_k is not None:
+        if (fn_ret_k == ("void",)) != want_ret_void:
+            return False
+    if fp_ct is not None and fp_ct.kind == "fn_ptr":
+        if not fp_ct.is_variadic and len(fp_ct.params) != len(fn.params):
+            return False
+        if fp_ct.ret is not None and fn_ret_k is not None:
+            want_rk = _canon_sig_kind(fp_ct.ret)
+            # In C, a caller ignoring a non-void return (or typed fn_ptr) still matches
+            # only when void-ness agrees with the declared function-pointer type.
+            if want_rk is not None and not _sig_kind_compatible(want_rk, fn_ret_k):
+                return False
+        for pt, fp in zip(fp_ct.params, fn.params):
+            if not _sig_kind_compatible(_canon_sig_kind(pt), _canon_sig_kind(fp.type)):
+                return False
+        return True
+    if arg_kinds is not None:
+        for ak, fp in zip(arg_kinds, fn.params):
+            if not _sig_kind_compatible(_canon_sig_kind(fp.type), ak, allow_int_to_ptr=True):
+                return False
+    return True
+
+
+def _lookup_field_type(bt: Optional[CType], fname: str, layout: FlatLayout) -> Optional[CType]:
+    if bt is None:
+        return None
+    for f in layout._fields_of(bt):
+        if f.name == fname:
+            return f.type
+    return None
+
+
+def _resolve_expr_ctype_shallow(
+    expr: CExpr,
+    pmap: Dict[str, CType],
+    vmap: Dict[str, CType],
+    gmap: Dict[str, CType],
+    layout: FlatLayout,
+) -> Optional[CType]:
+    if isinstance(expr, CUnaryOp) and expr.op == "*":
+        op_t = _resolve_expr_ctype_shallow(expr.operand, pmap, vmap, gmap, layout)
+        if op_t is None:
+            return None
+        if op_t.kind == "fn_ptr":
+            return op_t
+        if op_t.ptr_depth > 0:
+            return replace(op_t, ptr_depth=op_t.ptr_depth - 1)
+        return op_t
+    if isinstance(expr, CUnaryOp) and expr.op == "&":
+        op_t = _resolve_expr_ctype_shallow(expr.operand, pmap, vmap, gmap, layout)
+        if op_t is None:
+            return None
+        return replace(op_t, ptr_depth=op_t.ptr_depth + 1)
+    if isinstance(expr, CIdent):
+        if expr.name in vmap:
+            return vmap[expr.name]
+        if expr.name in pmap:
+            return pmap[expr.name]
+        return gmap.get(expr.name)
+    if isinstance(expr, CMember):
+        bt = _resolve_expr_ctype_shallow(expr.base, pmap, vmap, gmap, layout)
+        return _lookup_field_type(bt, expr.field, layout)
+    if isinstance(expr, CIndex):
+        bt = _resolve_expr_ctype_shallow(expr.base, pmap, vmap, gmap, layout)
+        if bt is None:
+            return None
+        if bt.array_dims:
+            return replace(bt, array_dims=bt.array_dims[1:])
+        if bt.ptr_depth > 0:
+            return replace(bt, ptr_depth=bt.ptr_depth - 1)
+        return None
+    if isinstance(expr, CCast):
+        return expr.target_type
+    if isinstance(expr, CTernary):
+        t1 = _resolve_expr_ctype_shallow(expr.then_expr, pmap, vmap, gmap, layout)
+        t2 = _resolve_expr_ctype_shallow(expr.else_expr, pmap, vmap, gmap, layout)
+        return t1 if t1 is not None else t2
+    return None
+
+
+def _pts_node_for_expr(
+    expr: CExpr,
+    fn_nm: Optional[str],
+    pmap: Dict[str, CType],
+    vmap: Dict[str, CType],
+    gmap: Dict[str, CType],
+    layout: FlatLayout,
+) -> Optional[Tuple[str, ...]]:
+    while isinstance(expr, CUnaryOp) and expr.op == "*":
+        expr = expr.operand
+    if isinstance(expr, CCast):
+        # Preserve node only if cast keeps fn_ptr kind (ignore int-to-fnptr casts).
+        if expr.target_type.kind != "fn_ptr":
+            return None
+        return _pts_node_for_expr(expr.expr, fn_nm, pmap, vmap, gmap, layout)
+    if isinstance(expr, CIdent):
+        if fn_nm is not None and (expr.name in vmap or expr.name in pmap):
+            return ("var", fn_nm, expr.name)
+        if expr.name in gmap:
+            return ("glob", expr.name)
+        return None
+    if isinstance(expr, CMember):
+        bt = _resolve_expr_ctype_shallow(expr.base, pmap, vmap, gmap, layout)
+        owner = bt.name if (bt is not None and bt.kind in ("struct", "union") and bt.name) else None
+        if owner is not None:
+            return ("field", owner, expr.field)
+        return ("anyfield", expr.field)
+    return None
+
+
+def _iter_pts_rhs_exprs(expr: CExpr) -> List[CExpr]:
+    if isinstance(expr, CTernary):
+        return _iter_pts_rhs_exprs(expr.then_expr) + _iter_pts_rhs_exprs(expr.else_expr)
+    if isinstance(expr, CCast) and expr.target_type.kind == "fn_ptr":
+        return _iter_pts_rhs_exprs(expr.expr)
+    if isinstance(expr, CUnaryOp) and expr.op == "&":
+        return _iter_pts_rhs_exprs(expr.operand)
+    return [expr]
+
+
+def _solve_fnptr_points_to(
+    unit: CLiftUnit,
+    func_order: List[str],
+    funcs: Dict[str, CFuncDecl],
+    addr_taken_funcs: Set[str],
+    layout: FlatLayout,
+    gmap: Dict[str, CType],
+) -> Tuple[Dict[Tuple[str, ...], int], Set[Tuple[str, ...]], List[str]]:
+    """Sparse field-sensitive Andersen points-to over function pointers.
+
+    Uses pure Python arbitrary-precision `int` bitmasks (zero floats) and an
+    on-the-fly worklist fixed point. A node's mask is only allowed to narrow
+    an indirect call when the node is NOT in `tainted` and its mask is != 0.
+    """
+    at_list = sorted(addr_taken_funcs)
+    fn_bit: Dict[str, int] = {nm: (1 << i) for i, nm in enumerate(at_list)}
+    pts: Dict[Tuple[str, ...], int] = {}
+    edges: Dict[Tuple[str, ...], Set[Tuple[str, ...]]] = {}
+    tainted: Set[Tuple[str, ...]] = set()
+    tainted_structs: Set[str] = set()
+    anyfield_tainted: Set[str] = set()
+    # Indirect call sites deferred for on-the-fly call-edge instantiation:
+    # (callee_node, arg_rhs_list, ret_dst_node, fp_ct, n_args)
+    ind_sites: List[Tuple[Tuple[str, ...], List[Optional[Tuple[str, ...]]], Optional[Tuple[str, ...]], Optional[CType], int, List[int]]] = []
+    # Also remember direct arg bitmasks for each indirect site
+    # Each entry in `ind_sites` stores: (callee_node, arg_nodes, ret_dst, fp_ct, n_args, arg_bits)
+
+    def _add_bits(node: Tuple[str, ...], bits: int) -> None:
+        if bits:
+            pts[node] = pts.get(node, 0) | bits
+
+    def _add_edge(src: Tuple[str, ...], dst: Tuple[str, ...]) -> None:
+        if src == dst:
+            return
+        edges.setdefault(src, set()).add(dst)
+
+    def _taint(node: Optional[Tuple[str, ...]]) -> None:
+        if node is None:
+            return
+        tainted.add(node)
+        if node[0] == "field":
+            anyfield_tainted.add(node[2])
+
+    def _is_null_ptr_const(ex: CExpr) -> bool:
+        while isinstance(ex, CCast) and (ex.target_type.kind == "fn_ptr" or (ex.target_type.kind == "void" and ex.target_type.ptr_depth == 1)):
+            ex = ex.expr
+        return (isinstance(ex, CIdent) and ex.name == "NULL") or (isinstance(ex, CIntLit) and ex.value == 0)
+
+    def _bind_init_to_type(init: CExpr, ty: Optional[CType], fallback_node: Optional[Tuple[str, ...]]) -> None:
+        if isinstance(init, CInitList):
+            fields = layout._fields_of(ty) if (ty is not None and ty.kind in ("struct", "union") and not ty.array_dims and ty.ptr_depth == 0) else ()
+            elem_ty = replace(ty, array_dims=ty.array_dims[1:]) if (ty is not None and ty.array_dims) else None
+            owner = ty.name if (ty is not None and ty.kind in ("struct", "union") and ty.name and not ty.array_dims) else None
+            pos = 0
+            for idx, item in enumerate(init.items):
+                des = init.designators[idx] if idx < len(init.designators) else None
+                fty: Optional[CType] = None
+                fnode: Optional[Tuple[str, ...]] = None
+                if elem_ty is not None and not (des and des.startswith(".")):
+                    fty = elem_ty
+                    fnode = fallback_node
+                elif fields:
+                    fld = None
+                    if des and des.startswith("."):
+                        fn_s = des[1:]
+                        for f in fields:
+                            if f.name == fn_s:
+                                fld = f
+                                break
+                    elif pos < len(fields):
+                        fld = fields[pos]
+                        pos += 1
+                    if fld is not None:
+                        fty = fld.type
+                        if fty.kind == "fn_ptr":
+                            fnode = ("field", owner, fld.name) if owner else ("anyfield", fld.name)
+                _bind_init_to_type(item, fty, fnode)
+            return
+        if ty is not None and ty.kind == "fn_ptr" and fallback_node is not None:
+            for re_i in _iter_pts_rhs_exprs(init):
+                if _is_null_ptr_const(re_i):
+                    continue
+                if isinstance(re_i, CIdent) and re_i.name in fn_bit:
+                    _add_bits(fallback_node, fn_bit[re_i.name])
+                    continue
+                rn = _pts_node_for_expr(re_i, None, {}, {}, gmap, layout)
+                if rn is not None:
+                    _add_edge(rn, fallback_node)
+                else:
+                    _taint(fallback_node)
+        elif fallback_node is None and isinstance(init, CIdent) and init.name in fn_bit:
+            # Untyped init referencing a fn_ptr inside an unknown aggregate: stay safe
+            pass
+
+    def _handle_rhs_to_dst(
+        rhs: CExpr,
+        dst: Tuple[str, ...],
+        fn_nm: str,
+        pmap: Dict[str, CType],
+        vmap: Dict[str, CType],
+    ) -> None:
+        for re_i in _iter_pts_rhs_exprs(rhs):
+            if _is_null_ptr_const(re_i):
+                continue
+            if isinstance(re_i, CIdent):
+                if re_i.name in fn_bit:
+                    _add_bits(dst, fn_bit[re_i.name])
+                    continue
+                rn = _pts_node_for_expr(re_i, fn_nm, pmap, vmap, gmap, layout)
+                if rn is not None:
+                    _add_edge(rn, dst)
+                else:
+                    _taint(dst)
+                continue
+            if isinstance(re_i, CCall):
+                if isinstance(re_i.callee, CIdent) and re_i.callee.name in funcs:
+                    _add_edge(("ret", re_i.callee.name), dst)
+                else:
+                    _taint(dst)
+                continue
+            rn = _pts_node_for_expr(re_i, fn_nm, pmap, vmap, gmap, layout)
+            if rn is not None:
+                _add_edge(rn, dst)
+            else:
+                _taint(dst)
+
+    # 1. Global initializers
+    for gv in unit.globals:
+        if gv.init is not None:
+            gnode: Optional[Tuple[str, ...]] = ("glob", gv.name) if gv.type.kind == "fn_ptr" else None
+            _bind_init_to_type(gv.init, gv.type, gnode)
+
+    # 2. Function bodies
+    for fn_nm in func_order:
+        fn = funcs[fn_nm]
+        if fn.body is None:
+            continue
+        pmap = {p.name: p.type for p in fn.params}
+        stmts = _walk_stmts(fn.body)
+        vmap = {s.name: s.type for s in stmts if isinstance(s, CVarDecl)}
+        fn_vars = set(pmap) | set(vmap) | set(gmap)
+        fn_ret_is_fp = fn.ret_type.kind == "fn_ptr"
+        ret_node = ("ret", fn_nm)
+
+        for st in stmts:
+            if isinstance(st, CVarDecl) and st.init is not None:
+                if st.type.kind == "fn_ptr":
+                    _handle_rhs_to_dst(st.init, ("var", fn_nm, st.name), fn_nm, pmap, vmap)
+                elif isinstance(st.init, CInitList):
+                    _bind_init_to_type(st.init, st.type, None)
+            elif isinstance(st, CReturn) and st.value is not None and fn_ret_is_fp:
+                _handle_rhs_to_dst(st.value, ret_node, fn_nm, pmap, vmap)
+
+        for e in _walk_exprs(fn.body):
+            # Taking the address of a fn-ptr variable allows indirect mutation -> taint it.
+            if isinstance(e, CUnaryOp) and e.op == "&":
+                op_t = _resolve_expr_ctype_shallow(e.operand, pmap, vmap, gmap, layout)
+                if op_t is not None and op_t.kind == "fn_ptr":
+                    _taint(_pts_node_for_expr(e.operand, fn_nm, pmap, vmap, gmap, layout))
+            elif isinstance(e, CAssign) and e.op == "=":
+                lt = _resolve_expr_ctype_shallow(e.target, pmap, vmap, gmap, layout)
+                if lt is not None and lt.kind == "fn_ptr":
+                    dst = _pts_node_for_expr(e.target, fn_nm, pmap, vmap, gmap, layout)
+                    if dst is not None:
+                        _handle_rhs_to_dst(e.value, dst, fn_nm, pmap, vmap)
+                elif isinstance(e.value, CIdent) and e.value.name in fn_bit:
+                    dst = _pts_node_for_expr(e.target, fn_nm, pmap, vmap, gmap, layout)
+                    if dst is not None:
+                        _add_bits(dst, fn_bit[e.value.name])
+            elif isinstance(e, CCall):
+                # Conservative taint when memcpy/memmove copies opaque bytes into a struct
+                if isinstance(e.callee, CIdent) and e.callee.name in ("memcpy", "memmove", "__builtin_memcpy", "__builtin_memmove") and len(e.args) >= 1:
+                    dt = _resolve_expr_ctype_shallow(e.args[0], pmap, vmap, gmap, layout)
+                    if dt is not None and dt.kind in ("struct", "union") and dt.name:
+                        tainted_structs.add(dt.name)
+                elif isinstance(e.callee, CIdent) and e.callee.name in funcs:
+                    cf = funcs[e.callee.name]
+                    for ai, aexpr in enumerate(e.args):
+                        if ai < len(cf.params) and cf.params[ai].type.kind == "fn_ptr":
+                            _handle_rhs_to_dst(aexpr, ("var", cf.name, cf.params[ai].name), fn_nm, pmap, vmap)
+                        else:
+                            # If a function pointer is passed into a void*/untyped param of a known fn,
+                            # we still track direct arg flow if it matches a fn_ptr param in another site.
+                            pass
+                elif not isinstance(e.callee, CIdent) or e.callee.name in fn_vars:
+                    cnode = _pts_node_for_expr(e.callee, fn_nm, pmap, vmap, gmap, layout)
+                    fp_ct = _resolve_expr_ctype_shallow(e.callee, pmap, vmap, gmap, layout)
+                    if cnode is not None:
+                        arg_nodes: List[Optional[Tuple[str, ...]]] = []
+                        arg_bits: List[int] = []
+                        for aexpr in e.args:
+                            an: Optional[Tuple[str, ...]] = None
+                            ab = 0
+                            for re_i in _iter_pts_rhs_exprs(aexpr):
+                                if isinstance(re_i, CIdent) and re_i.name in fn_bit:
+                                    ab |= fn_bit[re_i.name]
+                                elif isinstance(re_i, CIdent) and re_i.name == "NULL":
+                                    pass
+                                else:
+                                    cand_an = _pts_node_for_expr(re_i, fn_nm, pmap, vmap, gmap, layout)
+                                    if cand_an is not None:
+                                        an = cand_an
+                            arg_nodes.append(an)
+                            arg_bits.append(ab)
+                        ind_sites.append((cnode, arg_nodes, None, fp_ct, len(e.args), arg_bits))
+
+    # Propagate taint across copy edges and taint fields of memcpy-written structs
+    for st_nm in tainted_structs:
+        for node in list(pts.keys()) + list(edges.keys()):
+            if node[0] == "field" and node[1] == st_nm:
+                tainted.add(node)
+    for node in list(pts.keys()) + list(edges.keys()):
+        if node[0] == "field" and node[2] in anyfield_tainted:
+            tainted.add(node)
+        elif node[0] == "anyfield":
+            # Keep anyfield conservatively tainted if any struct with same field is tainted
+            if node[1] in anyfield_tainted:
+                tainted.add(node)
+
+    # 3. Iterative worklist propagation (pure int bitmasks)
+    changed = True
+    iters = 0
+    while changed and iters < 64:
+        changed = False
+        iters += 1
+        for src, dsts in list(edges.items()):
+            sb = pts.get(src, 0)
+            src_t = src in tainted
+            for dst in dsts:
+                if src_t and dst not in tainted:
+                    tainted.add(dst)
+                    changed = True
+                if sb:
+                    old = pts.get(dst, 0)
+                    new = old | sb
+                    if new != old:
+                        pts[dst] = new
+                        changed = True
+        # On-the-fly instantiation for resolved indirect call arguments
+        for cnode, arg_nodes, _ret_dst, fp_ct, n_args, arg_bits in ind_sites:
+            if cnode in tainted:
+                continue
+            cbits = pts.get(cnode, 0)
+            rem = cbits
+            while rem:
+                lsb = rem & -rem
+                idx = lsb.bit_length() - 1
+                rem ^= lsb
+                cnm = at_list[idx]
+                cf = funcs[cnm]
+                if not _fn_ptr_sig_matches(fp_ct, cf, n_args):
+                    continue
+                for ai, p_def in enumerate(cf.params):
+                    if p_def.type.kind == "fn_ptr" and ai < len(arg_nodes):
+                        pnode = ("var", cnm, p_def.name)
+                        ab = arg_bits[ai]
+                        if ab:
+                            old = pts.get(pnode, 0)
+                            if (old | ab) != old:
+                                pts[pnode] = old | ab
+                                changed = True
+                        an = arg_nodes[ai]
+                        if an is not None:
+                            _add_edge(an, pnode)
+                            sb = pts.get(an, 0)
+                            if an in tainted and pnode not in tainted:
+                                tainted.add(pnode)
+                                changed = True
+                            if sb:
+                                old = pts.get(pnode, 0)
+                                if (old | sb) != old:
+                                    pts[pnode] = old | sb
+                                    changed = True
+
+    return pts, tainted, at_list
+
+
 class FlatLifter:
     """Agnostic C -> Flat Linear-Memory ZC emitter."""
+
+    def _indirect_call_cands(
+        self,
+        fn_nm: str,
+        call_expr: CCall,
+        callee_ct: Optional[CType] = None,
+        *,
+        want_ret_void: Optional[bool] = None,
+    ) -> Tuple[List[str], bool]:
+        """Single unified indirect-call target resolver shared by call_adj,
+        effect/may_longjmp propagation, and `_emit_call` dispatch emission.
+
+        Returns `(candidates_in_func_order, is_unknown_target)`.
+        """
+        fn = self.funcs.get(fn_nm)
+        pmap = {p.name: p.type for p in fn.params} if fn is not None else {}
+        vmap = self._fn_vmaps.get(fn_nm, {})
+        if callee_ct is None:
+            callee_ct = _resolve_expr_ctype_shallow(call_expr.callee, pmap, vmap, self._gmap, self.layout)
+        if want_ret_void is None and callee_ct is not None and callee_ct.kind == "fn_ptr" and callee_ct.ret is not None:
+            want_ret_void = _canon_sig_kind(callee_ct.ret) == ("void",)
+
+        def _arg_kind(ae: CExpr) -> Optional[Any]:
+            if isinstance(ae, CIdent):
+                if ae.name == "NULL":
+                    return ("ptr", "void", None, 1)
+                if ae.name in vmap:
+                    return _canon_sig_kind(vmap[ae.name])
+                if ae.name in pmap:
+                    return _canon_sig_kind(pmap[ae.name])
+                if ae.name in self._gmap:
+                    return _canon_sig_kind(self._gmap[ae.name])
+                return None
+            if isinstance(ae, CStrLit):
+                return ("ptr", "char", None, 1)
+            if isinstance(ae, CUnaryOp) and ae.op == "&":
+                ot = _resolve_expr_ctype_shallow(ae.operand, pmap, vmap, self._gmap, self.layout)
+                if ot is not None:
+                    return _canon_sig_kind(replace(ot, ptr_depth=ot.ptr_depth + 1))
+                return ("ptr", "void", None, 1)
+            if isinstance(ae, CCast):
+                return _canon_sig_kind(ae.target_type)
+            if isinstance(ae, CFloatLit):
+                return ("f32",) if getattr(ae, "is_float", False) else ("f64",)
+            if isinstance(ae, (CIntLit, CCharLit)):
+                return ("int",)
+            return None
+
+        arg_kinds = None if (callee_ct is not None and callee_ct.kind == "fn_ptr") else [_arg_kind(a) for a in call_expr.args]
+        n_args = len(call_expr.args)
+
+        # Narrow via sparse field-sensitive points-to when the callee node is
+        # untainted and non-empty (always intersected with signature compatibility).
+        cnode = _pts_node_for_expr(call_expr.callee, fn_nm, pmap, vmap, self._gmap, self.layout)
+        pts_mask = 0
+        use_pts = False
+        if cnode is not None and cnode not in self._fnptr_tainted:
+            pts_mask = self._fnptr_pts.get(cnode, 0)
+            if pts_mask != 0:
+                use_pts = True
+
+        if use_pts:
+            pts_set: Set[str] = set()
+            rem = pts_mask
+            while rem:
+                lsb = rem & -rem
+                pts_set.add(self._fnptr_at_list[lsb.bit_length() - 1])
+                rem ^= lsb
+            cands = [
+                cand for cand in self.func_order
+                if cand in pts_set
+                and cand != "main"
+                and _fn_ptr_sig_matches(callee_ct, self.funcs[cand], n_args, arg_kinds, want_ret_void)
+            ]
+            if cands:
+                return cands, False
+
+        cands = [
+            cand for cand in self.func_order
+            if cand in self.addr_taken_funcs
+            and cand != "main"
+            and _fn_ptr_sig_matches(callee_ct, self.funcs[cand], n_args, arg_kinds, want_ret_void)
+        ]
+        # Only mark Unknown if the callee has no declared fn_ptr signature AND is tainted.
+        is_unknown = (callee_ct is None or callee_ct.kind != "fn_ptr") and (cnode is None or cnode in self._fnptr_tainted)
+        return cands, is_unknown
 
     def __init__(self, unit: CLiftUnit) -> None:
         self.unit = unit
@@ -3225,9 +3777,23 @@ class FlatLifter:
                             self.addr_taken_funcs.add(e.name)
                         elif e.name in _builtin_names:
                             self.addr_taken_builtins.add(e.name)
-        # Merge mutually-recursive SCCs of size >= 2 into single self-recursive dispatchers for AARA E5001
-        global_var_names = {gv.name for gv in unit.globals}
+        # Precompute type maps and sparse field-sensitive function-pointer points-to
+        self._gmap: Dict[str, CType] = {gv.name: gv.type for gv in unit.globals}
+        self._fn_vmaps: Dict[str, Dict[str, CType]] = {}
+        for fn_nm in self.func_order:
+            fn = self.funcs[fn_nm]
+            if fn.body is not None:
+                self._fn_vmaps[fn_nm] = {s.name: s.type for s in _walk_stmts(fn.body) if isinstance(s, CVarDecl)}
+        self._fnptr_pts, self._fnptr_tainted, self._fnptr_at_list = _solve_fnptr_points_to(
+            unit, self.func_order, self.funcs, self.addr_taken_funcs, self.layout, self._gmap
+        )
+        # Build unified call graph & indirect candidate map (shared across SCC, effects, and emit)
+        global_var_names = set(self._gmap)
         call_adj: Dict[str, Set[str]] = {fn_nm: set() for fn_nm in self.func_order}
+        self._call_indirect_cands: Dict[str, List[Set[str]]] = {fn_nm: [] for fn_nm in self.func_order}
+        self.fn_effects: Dict[str, int] = {fn_nm: EFF_NO_UNWIND for fn_nm in self.func_order}
+        self.uses_setjmp: bool = False
+        self.setjmp_callers: Set[str] = set()
         for fn_nm in self.func_order:
             fn = self.funcs[fn_nm]
             if fn.body is None:
@@ -3235,16 +3801,29 @@ class FlatLifter:
             fn_var_names = (
                 global_var_names
                 | {p.name for p in fn.params}
-                | {s.name for s in _walk_stmts(fn.body) if isinstance(s, CVarDecl)}
+                | set(self._fn_vmaps.get(fn_nm, ()))
             )
             for e in _walk_exprs(fn.body):
                 if isinstance(e, CCall):
                     if isinstance(e.callee, CIdent) and e.callee.name in self.funcs:
                         call_adj[fn_nm].add(e.callee.name)
+                    elif isinstance(e.callee, CIdent) and e.callee.name in ("longjmp", "_longjmp"):
+                        self.fn_effects[fn_nm] |= EFF_MAY_UNWIND
+                        self.uses_setjmp = True
+                    elif isinstance(e.callee, CIdent) and e.callee.name in ("setjmp", "_setjmp"):
+                        self.setjmp_callers.add(fn_nm)
+                        self.uses_setjmp = True
+                    elif isinstance(e.callee, CIdent) and e.callee.name in _TRAP_CALLEE_NAMES:
+                        self.fn_effects[fn_nm] |= EFF_MAY_TRAP
                     elif not isinstance(e.callee, CIdent) or e.callee.name in fn_var_names:
-                        for cand in self.addr_taken_funcs:
-                            if len(self.funcs[cand].params) == len(e.args) and cand != "main":
-                                call_adj[fn_nm].add(cand)
+                        cands_list, is_unk = self._indirect_call_cands(fn_nm, e)
+                        if cands_list:
+                            cset = set(cands_list)
+                            call_adj[fn_nm].update(cset)
+                            self._call_indirect_cands[fn_nm].append(cset)
+                        if is_unk:
+                            self.fn_effects[fn_nm] |= EFF_UNKNOWN
+        # Merge mutually-recursive SCCs of size >= 2 into single self-recursive dispatchers for AARA E5001
         self.fn_to_scc: Dict[str, Tuple[str, int, List[str], str]] = {}
         self.scc_groups: List[Tuple[str, List[str], List[str], str]] = []
         self.scc_has_va: Set[str] = set()
@@ -3259,8 +3838,8 @@ class FlatLifter:
                 max_arity = max(len(self.funcs[m].params) for m in members)
                 slot_types: List[str] = []
                 for k in range(max_arity):
-                    pts = {self.layout.scalar_zc_type(self.funcs[m].params[k].type) for m in members if len(self.funcs[m].params) > k}
-                    slot_types.append(next(iter(pts)) if len(pts) == 1 else "u64")
+                    pts_t = {self.layout.scalar_zc_type(self.funcs[m].params[k].type) for m in members if len(self.funcs[m].params) > k}
+                    slot_types.append(next(iter(pts_t)) if len(pts_t) == 1 else "u64")
                 nv_rets = {self.layout.scalar_zc_type(self.funcs[m].ret_type) for m in members if self.layout.scalar_zc_type(self.funcs[m].ret_type) != "void"}
                 scc_ret = next(iter(nv_rets)) if len(nv_rets) == 1 else ("void" if not nv_rets else "u64")
                 if any(self.funcs[m].is_variadic for m in members):
@@ -3271,88 +3850,21 @@ class FlatLifter:
             elif is_self_rec:
                 self.self_rec_funcs.add(comp[0])
 
-        self.setjmp_callers: Set[str] = set()
-        self.may_longjmp: Set[str] = set()
-        self.uses_setjmp: bool = False
-        _call_indirect_cands: Dict[str, List[Set[str]]] = {fn_nm: [] for fn_nm in self.func_order}
-        for fn_nm in self.func_order:
-            fn = self.funcs[fn_nm]
-            if fn.body is None:
-                continue
-            for e in _walk_exprs(fn.body):
-                if isinstance(e, CCall):
-                    if isinstance(e.callee, CIdent):
-                        cnm = e.callee.name
-                        if cnm in ("longjmp", "_longjmp"):
-                            self.may_longjmp.add(fn_nm)
-                            self.uses_setjmp = True
-                        elif cnm in ("setjmp", "_setjmp"):
-                            self.setjmp_callers.add(fn_nm)
-                            self.uses_setjmp = True
-                        elif cnm not in self.funcs:
-                            pass
-                    else:
-                        _pmap = {p.name: p.type for p in fn.params}
-
-                        def _lj_ct_kind(ct: CType) -> Any:
-                            if ct.ptr_depth > 0 or ct.array_dims:
-                                return "ptr"
-                            if ct.kind == "void":
-                                return "void"
-                            if ct.kind in ("struct", "union"):
-                                return ("agg", ct.name)
-                            if ct.kind == "prim" and ct.name in ("f32", "f64"):
-                                return ct.name
-                            return "int"
-
-                        def _lj_arg_kind(ae: CExpr) -> Optional[Any]:
-                            if isinstance(ae, CIdent):
-                                if ae.name == "NULL":
-                                    return "ptr"
-                                if ae.name in _pmap:
-                                    return _lj_ct_kind(_pmap[ae.name])
-                                return None
-                            if isinstance(ae, CStrLit):
-                                return "ptr"
-                            if isinstance(ae, CUnaryOp) and ae.op == "&":
-                                return "ptr"
-                            if isinstance(ae, CCast):
-                                return _lj_ct_kind(ae.target_type)
-                            if isinstance(ae, CFloatLit):
-                                return "f32" if getattr(ae, "is_float", False) else "f64"
-                            if isinstance(ae, (CIntLit, CCharLit)):
-                                return "int"
-                            return None
-
-                        _arg_ks = [_lj_arg_kind(a) for a in e.args]
-                        cands_i = {
-                            cand for cand in self.addr_taken_funcs
-                            if cand != "main"
-                            and len(self.funcs[cand].params) == len(e.args)
-                            and all(
-                                ak is None
-                                or ak == _lj_ct_kind(p.type)
-                                or (ak == "int" and _lj_ct_kind(p.type) == "ptr")
-                                for ak, p in zip(_arg_ks, self.funcs[cand].params)
-                            )
-                        }
-                        if cands_i:
-                            _call_indirect_cands[fn_nm].append(cands_i)
-        if self.may_longjmp:
-            _changed_lj = True
-            while _changed_lj:
-                _changed_lj = False
-                for fn_nm in self.func_order:
-                    if fn_nm in self.may_longjmp:
-                        continue
-                    if any(cal in self.may_longjmp for cal in call_adj.get(fn_nm, ())):
-                        self.may_longjmp.add(fn_nm)
-                        _changed_lj = True
-                        continue
-                    if any(cset & self.may_longjmp for cset in _call_indirect_cands.get(fn_nm, ())):
-                        self.may_longjmp.add(fn_nm)
-                        _changed_lj = True
-                        continue
+        # Fixed-point propagation of the 4-state effect lattice over unified call_adj
+        _changed_eff = True
+        while _changed_eff:
+            _changed_eff = False
+            for fn_nm in self.func_order:
+                old_eff = self.fn_effects[fn_nm]
+                new_eff = old_eff
+                for cal in call_adj.get(fn_nm, ()):
+                    new_eff |= self.fn_effects.get(cal, 0)
+                if new_eff != old_eff:
+                    self.fn_effects[fn_nm] = new_eff
+                    _changed_eff = True
+        self.may_longjmp: Set[str] = {
+            fn_nm for fn_nm, eff in self.fn_effects.items() if eff & (EFF_MAY_UNWIND | EFF_UNKNOWN)
+        }
 
         self.inline_mmu_wire_helpers: Dict[str, Tuple[str, ...]] = {}
         for fn_nm in self.func_order:
@@ -11007,13 +11519,13 @@ class _FlatFnEmitter:
         args_eval = [self._emit_expr(a) for a in expr.args]
         callee_ct = self._infer_ctype(expr.callee)
         want_ret = self.L.layout.scalar_zc_type(callee_ct.ret) if (callee_ct is not None and callee_ct.ret is not None) else None
-        cands = [
-            fn for fn in self.L.func_order
-            if fn in self.L.addr_taken_funcs
-            and len(self.L.funcs[fn].params) == len(expr.args) and fn != "main"
-            and (want_ret is None or (self.L.layout.scalar_zc_type(self.L.funcs[fn].ret_type) == "void") == (want_ret == "void"))
-        ]
-        ind_may_lj = any(fn in self.L.may_longjmp for fn in cands)
+        cands, _ind_unk = self.L._indirect_call_cands(
+            self.fn.name,
+            expr,
+            callee_ct,
+            want_ret_void=(want_ret == "void") if want_ret is not None else None,
+        )
+        ind_may_lj = _ind_unk or any(fn in self.L.may_longjmp for fn in cands)
         ret_zc = want_ret if want_ret is not None else (self.L.layout.scalar_zc_type(self.L.funcs[cands[0]].ret_type) if cands else "i32")
         tmp = self.L.fresh("_fndisp")
         builtin_arms: List[Tuple[int, str]] = []
