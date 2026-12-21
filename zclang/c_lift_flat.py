@@ -8995,15 +8995,26 @@ class _FlatFnEmitter:
                         else:
                             self.pre.append(f"{v.zc_name} = {v.zc_name} {bop}% (u32({rhs}) *% {step}u32)")
                     else:
-                        self.pre.append(f"{v.zc_name} = {v.zc_name} {bop} {val}")
+                        bop_w = f"{bop}%" if (v.zc_type.startswith("u") and bop in ("+", "-", "*")) else bop
+                        self.pre.append(f"{v.zc_name} = {v.zc_name} {bop_w} {val}")
                 return v.zc_name, v.zc_type
             addr, lcty = self._emit_addr(expr.target)
             if expr.op == "=":
                 self._emit_store_scalar(addr, lcty, rhs, rt, self.pre)
                 return self._coerce(rhs, rt, self.L.layout.scalar_zc_type(lcty)), self.L.layout.scalar_zc_type(lcty)
+            if not _IDENT_RE.fullmatch(addr) and not addr.endswith("u32"):
+                la_tmp = self.L.fresh("_la")
+                self.pre.append(f"{la_tmp}: u32 := {addr}")
+                addr = la_tmp
             cur, ct = self._emit_load_scalar(addr, lcty)
             bop = expr.op[:-1]
-            new_e = f"({cur} {bop} {self._coerce(rhs, rt, ct)})"
+            if lcty.is_pointer and bop in ("+", "-"):
+                step = max(1, self.L.layout.sizeof_type(lcty.pointee()))
+                delta = f"u32({rhs})" if step == 1 else f"(u32({rhs}) *% {step}u32)"
+                new_e = f"({cur} {bop}% {delta})"
+            else:
+                bop_w = f"{bop}%" if (ct.startswith("u") and bop in ("+", "-", "*")) else bop
+                new_e = f"({cur} {bop_w} {self._coerce(rhs, rt, ct)})"
             self._emit_store_scalar(addr, lcty, new_e, ct, self.pre)
             return new_e, ct
         if isinstance(expr, CBinOp):

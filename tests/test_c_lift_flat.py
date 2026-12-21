@@ -2740,6 +2740,49 @@ int main(void) {
     _check_flat_parity("m26_fnptr_deref_and_cast_self_cmp", src)
 
 
+def test_flat_m27_mem_ptr_compound_assign() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+struct Slot {
+    int64_t a;
+    int64_t b;
+};
+
+struct State {
+    struct Slot *p;
+    uint32_t u;
+};
+
+static void step_deref(struct Slot **pp, int k) {
+    (*pp) += k;
+    (*pp) -= 1;
+}
+
+int main(void) {
+    struct Slot arr[8];
+    for (int i = 0; i < 8; i++) {
+        arr[i].a = i * 10 + 1;
+        arr[i].b = i * 100 + 2;
+    }
+    struct State s = { &arr[0], 0xFFFFFFF0u };
+    s.p += 3;
+    int64_t v1 = s.p->a;
+    s.p -= 2;
+    int64_t v2 = s.p->b;
+    step_deref(&s.p, 4);
+    int64_t v3 = s.p->a;
+    s.u += 0x20u;
+    uint32_t u1 = s.u;
+    printf("v1=%lld v2=%lld v3=%lld idx=%ld u=%u\n",
+           (long long)v1, (long long)v2, (long long)v3, (long)(s.p - arr), u1);
+    return 0;
+}
+"""
+    _check_flat_parity("m27_mem_ptr_compound_assign", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2776,6 +2819,7 @@ def main() -> int:
         test_flat_m24_scc_void_return_and_variadic,
         test_flat_m25_local_shadowing_and_sizeof_var_array,
         test_flat_m26_fnptr_deref_and_cast_self_cmp,
+        test_flat_m27_mem_ptr_compound_assign,
     ]
     for fn in tests:
         fn()
