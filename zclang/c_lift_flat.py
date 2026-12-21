@@ -94,6 +94,153 @@ def _align_up(val: int, align: int) -> int:
     return val if rem == 0 else val + (align - rem)
 
 
+_ZC_INT_INFO: Dict[str, Tuple[int, bool]] = {
+    "i8": (8, True),
+    "i16": (16, True),
+    "i32": (32, True),
+    "i64": (64, True),
+    "u8": (8, False),
+    "u16": (16, False),
+    "u32": (32, False),
+    "u64": (64, False),
+}
+
+_ZC_INT_LIT_RE = re.compile(r"^\(?(-?\d+)(i8|i16|i32|i64|u8|u16|u32|u64)\)?$")
+
+
+def _parse_zc_int_lit(val: str, ty: str) -> Optional[int]:
+    if ty not in _ZC_INT_INFO:
+        return None
+    m = _ZC_INT_LIT_RE.match(val.strip())
+    if not m or m.group(2) != ty:
+        return None
+    return int(m.group(1), 10)
+
+
+def _wrap_zc_int(v: int, ty: str) -> int:
+    bits, is_signed = _ZC_INT_INFO[ty]
+    mask = (1 << bits) - 1
+    w = v & mask
+    if is_signed and (w & (1 << (bits - 1))):
+        w -= 1 << bits
+    return w
+
+
+def _fmt_zc_int(v: int, ty: str) -> str:
+    w = _wrap_zc_int(v, ty)
+    if w < 0:
+        return f"({w}{ty})"
+    return f"{w}{ty}"
+
+
+def _fits_zc_int(v: int, ty: str) -> bool:
+    bits, is_signed = _ZC_INT_INFO[ty]
+    if is_signed:
+        lo = -(1 << (bits - 1))
+        hi = (1 << (bits - 1)) - 1
+        return lo <= v <= hi
+    return 0 <= v <= ((1 << bits) - 1)
+
+
+def _fold_zc_unary(op: str, val: str, ty: str) -> Optional[str]:
+    v = _parse_zc_int_lit(val, ty)
+    if v is None:
+        return None
+    bits, is_signed = _ZC_INT_INFO[ty]
+    if op == "~":
+        return _fmt_zc_int(~v, ty)
+    if op == "-":
+        if is_signed and v == -(1 << (bits - 1)):
+            return None
+        return _fmt_zc_int(-v, ty)
+    return None
+
+
+def _fold_zc_binop(op: str, lv: str, rv: str, ty: str) -> Optional[str]:
+    if ty not in _ZC_INT_INFO:
+        return None
+    bits, is_signed = _ZC_INT_INFO[ty]
+    mask = (1 << bits) - 1
+    l_lit = _parse_zc_int_lit(lv, ty)
+    r_lit = _parse_zc_int_lit(rv, ty)
+    if l_lit is not None and r_lit is not None:
+        if op in ("+%", "-%", "*%"):
+            if op == "+%":
+                return _fmt_zc_int(l_lit + r_lit, ty)
+            if op == "-%":
+                return _fmt_zc_int(l_lit - r_lit, ty)
+            return _fmt_zc_int(l_lit * r_lit, ty)
+        if op in ("+", "-", "*"):
+            res = (l_lit + r_lit) if op == "+" else ((l_lit - r_lit) if op == "-" else (l_lit * r_lit))
+            return _fmt_zc_int(res, ty) if _fits_zc_int(res, ty) else None
+        if op == "&":
+            return _fmt_zc_int((l_lit & r_lit) & mask, ty)
+        if op == "|":
+            return _fmt_zc_int((l_lit | r_lit) & mask, ty)
+        if op == "^":
+            return _fmt_zc_int((l_lit ^ r_lit) & mask, ty)
+        if op == "<<":
+            if 0 <= r_lit < bits:
+                if not is_signed:
+                    return _fmt_zc_int((l_lit << r_lit) & mask, ty)
+                if l_lit >= 0 and r_lit < bits - 1 and _fits_zc_int(l_lit << r_lit, ty):
+                    return _fmt_zc_int(l_lit << r_lit, ty)
+            return None
+        if op == ">>":
+            if 0 <= r_lit < bits:
+                if not is_signed:
+                    return _fmt_zc_int((l_lit & mask) >> r_lit, ty)
+                if l_lit >= 0:
+                    return _fmt_zc_int(l_lit >> r_lit, ty)
+            return None
+        if op in ("/", "%") and r_lit != 0:
+            if is_signed and l_lit == -(1 << (bits - 1)) and r_lit == -1:
+                return None
+            q = abs(l_lit) // abs(r_lit)
+            if (l_lit < 0) != (r_lit < 0):
+                q = -q
+            res = q if op == "/" else (l_lit - q * r_lit)
+            return _fmt_zc_int(res, ty) if _fits_zc_int(res, ty) else None
+        return None
+    # Single-side algebraic identities (exact, trap-preserving)
+    if op in ("<<", ">>") and r_lit == 0:
+        return lv
+    if op in ("+", "+%", "-", "-%", "|", "^") and r_lit == 0:
+        return lv
+    if op in ("+", "+%", "|", "^") and l_lit == 0:
+        return rv
+    if op in ("*", "*%") and r_lit == 1:
+        return lv
+    if op in ("*", "*%") and l_lit == 1:
+        return rv
+    if op == "&" and r_lit is not None and (r_lit & mask) == mask:
+        return lv
+    if op == "&" and l_lit is not None and (l_lit & mask) == mask:
+        return rv
+    if op == "/" and r_lit == 1:
+        return lv
+    return None
+
+
+def _strip_bool_ternary(val: str, src_ty: str) -> Optional[str]:
+    suffix = f") ? 1{src_ty} : 0{src_ty})"
+    if not (val.startswith("((") and val.endswith(suffix)):
+        return None
+    inner = val[2 : -len(suffix)]
+    depth = 0
+    for ch in inner:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+    if depth != 0:
+        return None
+    return inner
+
+
+
 def _walk_stmts(stmt: Optional[CStmt]) -> List[CStmt]:
     out: List[CStmt] = []
     if stmt is None:
@@ -5514,6 +5661,8 @@ class _FlatFnEmitter:
         self.switch_stack: List[str] = []
         self.loop_stack: List[str] = []
         self.label_pc: Dict[str, int] = {}
+        self.label_tables: Dict[str, Tuple[int, ...]] = {}
+        self.folded_label_table_names: Set[str] = set()
         self.goto_sm_lbl: Optional[str] = None
         self.sm_break_pc: Optional[int] = None
         self.sm_continue_pc: Optional[int] = None
@@ -6257,9 +6406,20 @@ class _FlatFnEmitter:
         if src_ty == dst_ty or dst_ty == "void":
             return val
         if dst_ty == "bool":
+            if src_ty in _ZC_INT_INFO:
+                unwrapped = _strip_bool_ternary(val, src_ty)
+                if unwrapped is not None:
+                    return unwrapped
+                lit = _parse_zc_int_lit(val, src_ty)
+                if lit is not None:
+                    return "true" if lit != 0 else "false"
             return f"({val} != {self._zero_val(src_ty)})"
         if src_ty == "bool":
             return f"(({val}) ? 1{dst_ty} : 0{dst_ty})" if dst_ty[0] in ("i", "u") else val
+        if dst_ty in _ZC_INT_INFO and src_ty in _ZC_INT_INFO:
+            lit = _parse_zc_int_lit(val, src_ty)
+            if lit is not None:
+                return _fmt_zc_int(lit, dst_ty)
         if dst_ty in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64"):
             return f"{dst_ty}({val})"
         return val
@@ -8137,6 +8297,8 @@ class _FlatFnEmitter:
             sz = max(1, self.L.layout.sizeof_type(ty))
             al = max(1, self.L.layout.align_of(ty))
             if getattr(stmt, "is_static", False):
+                if stmt.name in self.folded_label_table_names:
+                    return []
                 addr = _align_up(self.L.static_cursor, al)
                 self.L.static_cursor = _align_up(addr + sz, 8)
                 self.vars[stmt.name] = _VarSlot(zc_name=f"{addr}u32", zc_type="u32", c_type=ty, in_mem=True)
@@ -9228,6 +9390,34 @@ class _FlatFnEmitter:
             raise CLiftError(f"unresolved goto `{stmt.label}` in flat mode", filename=self.L.unit.filename)
         if isinstance(stmt, CGotoExpr):
             if self.goto_sm_lbl is not None:
+                if (
+                    isinstance(stmt.target, CIndex)
+                    and isinstance(stmt.target.base, CIdent)
+                    and stmt.target.base.name in self.label_tables
+                ):
+                    pcs = self.label_tables[stmt.target.base.name]
+                    iv, it = self._emit_expr(stmt.target.index)
+                    out = list(self.pre)
+                    self.pre = []
+                    n_pcs = len(pcs)
+                    base_pc = pcs[0]
+                    if all(pcs[k] == base_pc + k for k in range(n_pcs)):
+                        lt_v = self.L.fresh("_lt")
+                        idx_u = self._coerce(iv, it, "u32")
+                        out.append(f"{lt_v}: u32 := {idx_u}")
+                        target_expr = lt_v if base_pc == 0 else f"({lt_v} +% {base_pc}u32)"
+                        out.append(f"if {lt_v} < {n_pcs}u32 {{ _zc_pc = i32({target_expr}) }} else {{ mmu_trap(); _zc_pc = -1i32 }}")
+                    else:
+                        lt_v = self.L.fresh("_lt")
+                        idx_i = self._coerce(iv, it, "i32")
+                        out.append(f"{lt_v}: i32 := {idx_i}")
+                        out.append(f"switch {lt_v} {{")
+                        for k, tpc in enumerate(pcs):
+                            out.append(f"    {k}i32 => {{ _zc_pc = {tpc}i32 }}")
+                        out.append("    _ => { mmu_trap(); _zc_pc = -1i32 }")
+                        out.append("}")
+                    out.append(f"next {self.goto_sm_lbl}")
+                    return out
                 tv, _ = self._emit_expr(stmt.target)
                 out = list(self.pre)
                 self.pre = []
@@ -9268,12 +9458,127 @@ class _FlatFnEmitter:
         def _as_seq(st: CStmt) -> Sequence[CStmt]:
             return st.stmts if isinstance(st, CBlock) else [st]
 
-        # 1. Assign PC to every CLabel
+        def _only_used_in_goto_index(root: Optional[CStmt], tbl_name: str) -> bool:
+            # Verify tbl_name is only ever referenced as CIndex(CIdent(tbl_name), idx)
+            # directly inside CGotoExpr.target (and never inside idx itself or anywhere else).
+            def _bad_expr(e: Optional[CExpr]) -> bool:
+                if e is None:
+                    return False
+                if isinstance(e, CIdent):
+                    return e.name == tbl_name
+                if isinstance(e, CUnaryOp):
+                    return _bad_expr(e.operand)
+                if isinstance(e, CBinOp):
+                    return _bad_expr(e.left) or _bad_expr(e.right)
+                if isinstance(e, CAssign):
+                    return _bad_expr(e.target) or _bad_expr(e.value)
+                if isinstance(e, CCast):
+                    return _bad_expr(e.expr)
+                if isinstance(e, CCall):
+                    return _bad_expr(e.callee) or any(_bad_expr(a) for a in e.args)
+                if isinstance(e, CMember):
+                    return _bad_expr(e.base)
+                if isinstance(e, CIndex):
+                    return _bad_expr(e.base) or _bad_expr(e.index)
+                if isinstance(e, CTernary):
+                    return _bad_expr(e.cond) or _bad_expr(e.then_expr) or _bad_expr(e.else_expr)
+                if isinstance(e, CComma):
+                    return any(_bad_expr(sub) for sub in e.exprs)
+                if isinstance(e, CInitList):
+                    return any(_bad_expr(it) for it in e.items)
+                if isinstance(e, CSizeof):
+                    return _bad_expr(e.expr)
+                if isinstance(e, CStmtExpr):
+                    return _bad_stmt(e.body)
+                return False
+
+            def _bad_stmt(st: Optional[CStmt]) -> bool:
+                if st is None:
+                    return False
+                if isinstance(st, CBlock):
+                    return any(_bad_stmt(x) for x in st.stmts)
+                if isinstance(st, CVarDecl):
+                    if st.name == tbl_name:
+                        return False  # checked separately for uniqueness
+                    return _bad_expr(st.init)
+                if isinstance(st, CExprStmt):
+                    return _bad_expr(st.expr)
+                if isinstance(st, CReturn):
+                    return _bad_expr(st.value)
+                if isinstance(st, CIf):
+                    return _bad_expr(st.cond) or _bad_stmt(st.then_branch) or _bad_stmt(st.else_branch)
+                if isinstance(st, (CWhile, CDoWhile)):
+                    return _bad_expr(st.cond) or _bad_stmt(st.body)
+                if isinstance(st, CFor):
+                    init_bad = _bad_stmt(st.init) if isinstance(st.init, CStmt) else _bad_expr(st.init)
+                    return init_bad or _bad_expr(st.cond) or _bad_expr(st.step) or _bad_stmt(st.body)
+                if isinstance(st, CSwitch):
+                    return _bad_expr(st.expr) or any(
+                        _bad_expr(c.value) or any(_bad_stmt(cs) for cs in c.stmts) for c in st.cases
+                    )
+                if isinstance(st, CLabel):
+                    return _bad_stmt(st.stmt)
+                if isinstance(st, CGotoExpr):
+                    if (
+                        isinstance(st.target, CIndex)
+                        and isinstance(st.target.base, CIdent)
+                        and st.target.base.name == tbl_name
+                    ):
+                        return _bad_expr(st.target.index)
+                    return _bad_expr(st.target)
+                return False
+
+            return not _bad_stmt(root)
+
+        # 1. Detect foldable static const label-PC jump tables, then assign PCs
+        #    (table order first so computed-goto dispatch collapses to O(1) add+bounds-check).
+        all_fn_stmts = _walk_stmts(self.fn.body)
+        all_label_names = {s.name for s in all_fn_stmts if isinstance(s, CLabel)}
+        param_names = {p.name for p in self.fn.params}
+        decl_counts: Dict[str, int] = {}
+        for s in all_fn_stmts:
+            if isinstance(s, CVarDecl):
+                decl_counts[s.name] = decl_counts.get(s.name, 0) + 1
+        cand_label_tables: Dict[str, List[str]] = {}
+        for s in all_fn_stmts:
+            if (
+                isinstance(s, CVarDecl)
+                and getattr(s, "is_static", False)
+                and len(s.type.array_dims) == 1
+                and isinstance(s.init, CInitList)
+                and len(s.init.items) >= 2
+                and all(isinstance(it, CAddrOfLabel) and it.label in all_label_names for it in s.init.items)
+                and s.name not in param_names
+                and decl_counts.get(s.name, 0) == 1
+                and _only_used_in_goto_index(self.fn.body, s.name)
+            ):
+                cand_label_tables[s.name] = [it.label for it in s.init.items]  # type: ignore[union-attr]
+
         pc_next = 1
-        for s in _walk_stmts(self.fn.body):
+        if cand_label_tables:
+            primary_tbl = max(cand_label_tables.values(), key=lambda ls: len(set(ls)))
+            for lname in primary_tbl:
+                if lname not in self.label_pc:
+                    self.label_pc[lname] = pc_next
+                    pc_next += 1
+        for s in all_fn_stmts:
             if isinstance(s, CLabel) and s.name not in self.label_pc:
                 self.label_pc[s.name] = pc_next
                 pc_next += 1
+        for tname, tlabels in cand_label_tables.items():
+            if all(ln in self.label_pc for ln in tlabels):
+                self.label_tables[tname] = tuple(self.label_pc[ln] for ln in tlabels)
+                self.folded_label_table_names.add(tname)
+        _has_unfolded_goto_expr = any(
+            isinstance(s, CGotoExpr)
+            and not (
+                isinstance(s.target, CIndex)
+                and isinstance(s.target.base, CIdent)
+                and s.target.base.name in self.label_tables
+            )
+            for s in all_fn_stmts
+        )
+        _has_any_goto_expr = any(isinstance(s, CGotoExpr) for s in all_fn_stmts)
         synth_pc = [pc_next]
 
         def _alloc_pc() -> int:
@@ -9479,7 +9784,7 @@ class _FlatFnEmitter:
         _shared_tail: Optional[List[str]] = None
         _next_tok = f"next {sm_lbl}"
         _stop_tok = f"stop {sm_lbl}"
-        _fresh_re = re.compile(r"\b(_(?:jc|post|ldc|la|lptr|fndisp|smsw|t|tmp|cond|br|cast|retv|sret|cb|pf|arr|idx|off|sp0|hb)_\d+)\b")
+        _fresh_re = re.compile(r"\b(_(?:jc|post|ldc|la|lptr|fndisp|smsw|lt|t|tmp|cond|br|cast|retv|sret|cb|pf|arr|idx|off|sp0|hb)_\d+)\b")
         _decl_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^=]+:=")
         _ident_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
         _str_lit_re = re.compile(r'b?"(?:\\.|[^"\\])*"')
@@ -9591,6 +9896,189 @@ class _FlatFnEmitter:
                             _new_arms.append((bpc, al2))
                     sm_arms = _new_arms
 
+        # Agnostic empty-trampoline folding (synthetic non-user PCs only, incl. entry PC 0).
+        _user_pcs = set(self.label_pc.values())
+        _pc_assign_re = re.compile(r"^_zc_pc = (-?\d+)i32$")
+        _pc_subst_re = re.compile(r"\b_zc_pc = (-?\d+)i32\b")
+        _tramp_map: Dict[int, int] = {}
+        for _bpc, _al in sm_arms:
+            if _bpc in _user_pcs:
+                continue
+            _st = [ln.strip() for ln in _al if ln.strip()]
+            if len(_st) == 1:
+                _m1 = _pc_assign_re.match(_st[0])
+                if _m1 and int(_m1.group(1)) != _bpc:
+                    _tramp_map[_bpc] = int(_m1.group(1))
+            elif len(_st) == 2 and _st[1] == _next_tok:
+                _m1 = _pc_assign_re.match(_st[0])
+                if _m1 and int(_m1.group(1)) != _bpc:
+                    _tramp_map[_bpc] = int(_m1.group(1))
+
+        def _resolve_pc(_p: int) -> int:
+            _seen: Set[int] = set()
+            while _p in _tramp_map and _p not in _seen:
+                _seen.add(_p)
+                _p = _tramp_map[_p]
+            return _p
+
+        init_pc = _resolve_pc(0)
+        if _tramp_map:
+            _folded_arms: List[Tuple[int, List[str]]] = []
+            for _bpc, _al in sm_arms:
+                if _bpc in _tramp_map and _resolve_pc(_bpc) != _bpc:
+                    continue
+                _new_al = [
+                    _pc_subst_re.sub(lambda m: f"_zc_pc = {_resolve_pc(int(m.group(1)))}i32", ln)
+                    for ln in _al
+                ]
+                _folded_arms.append((_bpc, _new_al))
+            sm_arms = _folded_arms
+            if _shared_tail is not None:
+                _shared_tail = [
+                    _pc_subst_re.sub(lambda m: f"_zc_pc = {_resolve_pc(int(m.group(1)))}i32", ln)
+                    for ln in _shared_tail
+                ]
+
+        # Agnostic 1-statement pure forwarding-arm inline:
+        # e.g. `B => { x = expr; _zc_pc = T; next sm }` -> inline `x = expr; _zc_pc = T; next sm`
+        # at every jump site (eliminates a wasted dispatch hop on hot call transitions).
+        _hoisted_entry_stmts: List[str] = []
+        if not _has_unfolded_goto_expr:
+            _tbl_pcs_all: Set[int] = set()
+            for _tpcs in self.label_tables.values():
+                _tbl_pcs_all.update(_tpcs)
+            _fwd_1: Dict[int, Tuple[str, int]] = {}
+            for _bpc, _al in sm_arms:
+                if _bpc in _tbl_pcs_all:
+                    continue
+                _st = [ln.strip() for ln in _al if ln.strip()]
+                if len(_st) == 3 and _st[2] == _next_tok:
+                    _s0 = _st[0]
+                    _m_t = _pc_assign_re.match(_st[1])
+                    if (
+                        _m_t
+                        and int(_m_t.group(1)) != _bpc
+                        and not any(tok in _s0 for tok in ("{", "}", ":=", "return", "stop", "next", "_zc_pc"))
+                    ):
+                        _fwd_1[_bpc] = (_s0, int(_m_t.group(1)))
+            _fwd_1 = {k: v for k, v in _fwd_1.items() if v[1] not in _fwd_1}
+            if _fwd_1:
+                _new_sm_arms: List[Tuple[int, List[str]]] = []
+                for _bpc, _al in sm_arms:
+                    _out_al: List[str] = []
+                    _idx_l = 0
+                    while _idx_l < len(_al):
+                        if _idx_l + 1 < len(_al) and _al[_idx_l + 1].strip() == _next_tok:
+                            _mf = _pc_assign_re.match(_al[_idx_l].strip())
+                            if _mf and int(_mf.group(1)) in _fwd_1:
+                                _fs, _ft = _fwd_1[int(_mf.group(1))]
+                                _find = _al[_idx_l][: len(_al[_idx_l]) - len(_al[_idx_l].lstrip())]
+                                _out_al.append(f"{_find}{_fs}")
+                                _out_al.append(f"{_find}_zc_pc = {_ft}i32")
+                                _out_al.append(_al[_idx_l + 1])
+                                _idx_l += 2
+                                continue
+                        _out_al.append(_al[_idx_l])
+                        _idx_l += 1
+                    _new_sm_arms.append((_bpc, _out_al))
+                sm_arms = _new_sm_arms
+                if init_pc in _fwd_1:
+                    _es, _et = _fwd_1[init_pc]
+                    _hoisted_entry_stmts.append(f"    {_es}")
+                    init_pc = _et
+                # Drop forwarded arms that are no longer referenced anywhere.
+                _fref: Set[int] = {init_pc}
+                _fref.update(_tbl_pcs_all)
+                for _bpc, _al in sm_arms:
+                    for _ln in _al:
+                        for _mref in _pc_subst_re.finditer(_ln):
+                            _fref.add(int(_mref.group(1)))
+                if _shared_tail is not None:
+                    for _ln in _shared_tail:
+                        for _mref in _pc_subst_re.finditer(_ln):
+                            _fref.add(int(_mref.group(1)))
+                sm_arms = [
+                    (_bpc, _al) for _bpc, _al in sm_arms if _bpc not in _fwd_1 or _bpc in _fref
+                ]
+
+        # Agnostic empty fallthrough-arm bypass: if an arm is completely empty and
+        # falls straight into `_shared_tail`, any arm ending with `_zc_pc = ft; next`
+        # at top-level brace depth falls straight into `_shared_tail` instead.
+        if _shared_tail is not None:
+            _empty_ft_pcs = {
+                _bpc for _bpc, _al in sm_arms if not any(ln.strip() for ln in _al)
+            }
+            if _empty_ft_pcs:
+                _bypassed_arms: List[Tuple[int, List[str]]] = []
+                for _bpc, _al in sm_arms:
+                    _trimmed_al = list(_al)
+                    while _trimmed_al and not _trimmed_al[-1].strip():
+                        _trimmed_al.pop()
+                    if len(_trimmed_al) >= 2 and _trimmed_al[-1].strip() == _next_tok:
+                        _mft = _pc_assign_re.match(_trimmed_al[-2].strip())
+                        if _mft and int(_mft.group(1)) in _empty_ft_pcs:
+                            _pref = _trimmed_al[:-2]
+                            _pd = 0
+                            for _ln in _pref:
+                                _ns = _str_lit_re.sub("", _ln)
+                                _pd += _ns.count("{") - _ns.count("}")
+                            if _pd == 0:
+                                _bypassed_arms.append((_bpc, _pref))
+                                continue
+                    _bypassed_arms.append((_bpc, _al))
+                sm_arms = _bypassed_arms
+                # Drop empty fallthrough arms that are no longer referenced anywhere.
+                if not _has_unfolded_goto_expr:
+                    _ref_pcs: Set[int] = {init_pc}
+                    for _t_pcs in self.label_tables.values():
+                        _ref_pcs.update(_t_pcs)
+                    for _bpc, _al in sm_arms:
+                        for _ln in _al:
+                            for _mref in _pc_subst_re.finditer(_ln):
+                                _ref_pcs.add(int(_mref.group(1)))
+                    if _shared_tail is not None:
+                        for _ln in _shared_tail:
+                            for _mref in _pc_subst_re.finditer(_ln):
+                                _ref_pcs.add(int(_mref.group(1)))
+                    sm_arms = [
+                        (_bpc, _al)
+                        for _bpc, _al in sm_arms
+                        if _bpc not in _empty_ft_pcs or _bpc in _ref_pcs
+                    ]
+
+        # Agnostic single-arm SM collapse (e.g. tail-retry loops like `retry: switch { ... default: goto retry }`).
+        _collapsed_single_lines: Optional[List[str]] = None
+        if (
+            len(sm_arms) == 1
+            and sm_arms[0][0] == init_pc
+            and _shared_tail is None
+            and not _has_any_goto_expr
+        ):
+            _raw_single = [ln[8:] if ln.startswith("        ") else ln for ln in sm_arms[0][1]]
+            _cand_single: List[str] = []
+            _si = 0
+            while _si < len(_raw_single):
+                _st_cur = _raw_single[_si].strip()
+                _ind_cur = _raw_single[_si][: len(_raw_single[_si]) - len(_raw_single[_si].lstrip())]
+                _mcur = _pc_assign_re.match(_st_cur)
+                if _mcur:
+                    _tgt = int(_mcur.group(1))
+                    if _tgt == init_pc and _si + 1 < len(_raw_single) and _raw_single[_si + 1].strip() == _next_tok:
+                        _cand_single.append(_raw_single[_si + 1])
+                        _si += 2
+                        continue
+                    if _tgt == -1:
+                        _cand_single.append(f"{_ind_cur}stop {sm_lbl}")
+                        if _si + 1 < len(_raw_single) and _raw_single[_si + 1].strip() == _next_tok:
+                            _si += 2
+                        else:
+                            _si += 1
+                        continue
+                _cand_single.append(_raw_single[_si])
+                _si += 1
+            if not any("_zc_pc" in ln for ln in _cand_single):
+                _collapsed_single_lines = _cand_single
+
         for bpc, al in sm_arms:
             sm_body.append(f"                {bpc}i32 => {{")
             sm_body.extend(al)
@@ -9608,20 +10096,42 @@ class _FlatFnEmitter:
         if any("_zc_flat_alloca(" in sl for sl in _all_sm_lines):
             sp_sm = self.L.fresh("_sp_sm")
             lines.append(f"    {sp_sm}: u32 := {self.m_arg}.sp")
-        lines.append("    _zc_pc: i32 := 0i32")
-        _sm_done = self.L.fresh("_smd")
-        lines.append(f"    {_sm_done}: bool := false")
-        lines.append(f"    {sm_lbl}: for _zc_step in 0u64..4294967296u64 {{")
-        if sp_sm is not None:
-            lines.append(f"        {self.m_arg}.sp = {sp_sm}")
-        lines.append("        switch _zc_pc {")
-        lines.extend(sm_body)
-        lines.append(f"            _ => {{ {_sm_done} = true; stop {sm_lbl} }}")
-        lines.append("        }")
-        if _shared_tail is not None:
-            lines.extend(_shared_tail)
-        lines.append("    }")
-        lines.append(f"    if !{_sm_done} {{ mmu_trap() }}")
+        if _hoisted_entry_stmts:
+            lines.extend(_hoisted_entry_stmts)
+        if _collapsed_single_lines is not None:
+            _has_loop_jmp = any(_next_tok in ln or _stop_tok in ln for ln in _collapsed_single_lines)
+            if _has_loop_jmp:
+                _sm_done = self.L.fresh("_smd")
+                lines.append(f"    {_sm_done}: bool := false")
+                lines.append(f"    {sm_lbl}: for _zc_step in 0u64..4294967296u64 {{")
+                if sp_sm is not None:
+                    lines.append(f"        {self.m_arg}.sp = {sp_sm}")
+                for _cln in _collapsed_single_lines:
+                    if _cln.strip() == _stop_tok:
+                        _cind = _cln[: len(_cln) - len(_cln.lstrip())]
+                        lines.append(f"{_cind}{_sm_done} = true; {_stop_tok}")
+                    else:
+                        lines.append(_cln)
+                lines.append("    }")
+                lines.append(f"    if !{_sm_done} {{ mmu_trap() }}")
+            else:
+                for _cln in _collapsed_single_lines:
+                    lines.append(_cln[4:] if _cln.startswith("    ") else _cln)
+        else:
+            lines.append(f"    _zc_pc: i32 := {init_pc}i32")
+            _sm_done = self.L.fresh("_smd")
+            lines.append(f"    {_sm_done}: bool := false")
+            lines.append(f"    {sm_lbl}: for _zc_step in 0u64..4294967296u64 {{")
+            if sp_sm is not None:
+                lines.append(f"        {self.m_arg}.sp = {sp_sm}")
+            lines.append("        switch _zc_pc {")
+            lines.extend(sm_body)
+            lines.append(f"            _ => {{ {_sm_done} = true; stop {sm_lbl} }}")
+            lines.append("        }")
+            if _shared_tail is not None:
+                lines.extend(_shared_tail)
+            lines.append("    }")
+            lines.append(f"    if !{_sm_done} {{ mmu_trap() }}")
         if sp_sm is not None:
             lines.append(f"    {self.m_arg}.sp = {sp_sm}")
         self.sm_break_pc = None
@@ -9836,9 +10346,15 @@ class _FlatFnEmitter:
                 return f"!({self._coerce(ev, et, 'bool')})", "bool"
             if expr.op == "-":
                 ev, et = self._emit_expr(expr.operand)
+                folded = _fold_zc_unary("-", ev, et)
+                if folded is not None:
+                    return folded, et
                 return (f"(0{et} -% {ev})", et) if et.startswith("u") else (f"(-{ev})", et)
             if expr.op == "~":
                 ev, et = self._emit_expr(expr.operand)
+                folded = _fold_zc_unary("~", ev, et)
+                if folded is not None:
+                    return folded, et
                 return f"(~{ev})", et
             if expr.op == "+":
                 return self._emit_expr(expr.operand)
@@ -10142,7 +10658,12 @@ class _FlatFnEmitter:
                     r_const = self.L.layout.eval_const(expr.right)
                     if r_const == 0:
                         return l_u, "u32"
-                    step_e = f"u32({rv})" if esz == 1 else f"(u32({rv}) *% {esz}u32)"
+                    r_lit_p = _parse_zc_int_lit(rv, rt)
+                    if r_lit_p is not None:
+                        step_e = _fmt_zc_int((r_lit_p & 0xFFFFFFFF) * esz, "u32")
+                    else:
+                        r_u_s = self._coerce(rv, rt, "u32")
+                        step_e = r_u_s if esz == 1 else f"({r_u_s} *% {esz}u32)"
                     return f"({l_u} {op_s} {step_e})", "u32"
                 if r_is_ptr and expr.op == "+":
                     esz = max(1, self.L.layout.sizeof_type(replace(rpt, array_dims=()) if rpt.array_dims else rpt.pointee()))
@@ -10150,7 +10671,12 @@ class _FlatFnEmitter:
                     l_const = self.L.layout.eval_const(expr.left)
                     if l_const == 0:
                         return r_u, "u32"
-                    step_e = f"u32({lv})" if esz == 1 else f"(u32({lv}) *% {esz}u32)"
+                    l_lit_p = _parse_zc_int_lit(lv, lt)
+                    if l_lit_p is not None:
+                        step_e = _fmt_zc_int((l_lit_p & 0xFFFFFFFF) * esz, "u32")
+                    else:
+                        l_u_s = self._coerce(lv, lt, "u32")
+                        step_e = l_u_s if esz == 1 else f"({l_u_s} *% {esz}u32)"
                     return f"({r_u} +% {step_e})", "u32"
             if lt in ("bool", "u8", "i8", "u16", "i16"):
                 lv, lt = self._coerce(lv, lt, "i32"), "i32"
@@ -10158,17 +10684,34 @@ class _FlatFnEmitter:
                 rv, rt = self._coerce(rv, rt, "i32"), "i32"
             _RANK = {"i32": 1, "u32": 2, "i64": 3, "u64": 4, "f32": 5, "f64": 6}
             if expr.op in ("<<", ">>"):
-                return f"({lv} {expr.op} {self._coerce(rv, rt, lt)})", lt
+                rc = self._coerce(rv, rt, lt)
+                folded = _fold_zc_binop(expr.op, lv, rc, lt)
+                return (folded if folded is not None else f"({lv} {expr.op} {rc})"), lt
             cty = lt if _RANK.get(lt, 0) >= _RANK.get(rt, 0) else rt
             if expr.op in ("==", "!=", "<", "<=", ">", ">="):
                 lc = self._coerce(lv, lt, cty)
                 rc = self._coerce(rv, rt, cty)
+                if expr.op in ("==", "!=") and cty in _ZC_INT_INFO:
+                    r_zero = _parse_zc_int_lit(rc, cty) == 0
+                    l_zero = _parse_zc_int_lit(lc, cty) == 0
+                    if r_zero:
+                        unw = _strip_bool_ternary(lc, cty)
+                        if unw is not None:
+                            return (unw if expr.op == "!=" else f"!({unw})"), "bool"
+                    if l_zero:
+                        unw = _strip_bool_ternary(rc, cty)
+                        if unw is not None:
+                            return (unw if expr.op == "!=" else f"!({unw})"), "bool"
                 if expr.op in ("==", "!=") and cty not in ("f32", "f64") and lc == rc and lc.isidentifier():
                     return ("true" if expr.op == "==" else "false"), "bool"
                 return f"({lc} {expr.op} {rc})", "bool"
             if lt != rt:
-                return f"({self._coerce(lv, lt, cty)} {expr.op} {self._coerce(rv, rt, cty)})", cty
-            return f"({lv} {expr.op} {rv})", lt
+                lc = self._coerce(lv, lt, cty)
+                rc = self._coerce(rv, rt, cty)
+                folded = _fold_zc_binop(expr.op, lc, rc, cty)
+                return (folded if folded is not None else f"({lc} {expr.op} {rc})"), cty
+            folded = _fold_zc_binop(expr.op, lv, rv, lt)
+            return (folded if folded is not None else f"({lv} {expr.op} {rv})"), lt
         if isinstance(expr, CTernary):
             cv, ct = self._emit_expr(expr.cond)
             cb = self._coerce(cv, ct, "bool")

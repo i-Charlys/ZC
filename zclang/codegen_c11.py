@@ -800,6 +800,9 @@ class _C11Codegen:
         self._fns_needing_env: Set[str] = set()
         self._fns_using_mmu_trans: Set[str] = set()
         self._mmu_b_param_fns: Set[str] = set()
+        self._mmu_b_restrict_fns: Set[str] = set()
+        self._sm_ctx: Optional[Dict[str, Any]] = None
+        self._cold_if_expr_ids: Set[int] = set()
         self._fn_param_views: Dict[Tuple[str, int], str] = {}  # (fn_name, param_idx) -> "ro" | "rw"
         self._fn_param_disjoint: Set[Tuple[str, int, int]] = set()
         self._closure_env_bytes: int = self._compute_closure_env_bytes()
@@ -932,7 +935,11 @@ class _C11Codegen:
 
         def _walk_e(fn_name: str, e: Expr, in_par: bool) -> None:
             if isinstance(e, IdentExpr):
-                if e.name in self.tc.fns and id(e) not in self.tc.ident_ctors:
+                if (
+                    e.name in self.tc.fns
+                    and id(e) not in self.tc.ident_ctors
+                    and isinstance(self.tc.expr_types.get(id(e)), FnTy)
+                ):
                     first_class.add(e.name)
             elif isinstance(e, ParallelExpr):
                 _walk_e(fn_name, e.shared, in_par)
@@ -1102,7 +1109,11 @@ class _C11Codegen:
             if isinstance(e, ArrayLitExpr) and isinstance(self.tc.type_of(e), VarArrayTy):
                 return True
             if isinstance(e, IdentExpr):
-                if e.name in self.tc.fns and id(e) not in self.tc.ident_ctors:
+                if (
+                    e.name in self.tc.fns
+                    and id(e) not in self.tc.ident_ctors
+                    and isinstance(self.tc.expr_types.get(id(e)), FnTy)
+                ):
                     return True
                 ctor = self.tc.ident_ctors.get(id(e))
                 if ctor is not None and ctor.enum_name in self.fbip_enums:
@@ -1266,8 +1277,50 @@ class _C11Codegen:
             and it.name not in mmu_mut
             and not (self.lib_mode and it.is_pub)
             and self._get_fn_memo_attr(it) is None
-            and (1 if it.name in needs_env else 0) + len(it.params) <= 5
         }
+
+        def _fn_may_escape_mmu_base(fn_def: FnDef) -> bool:
+            check_ext = bool(self._exported_fns)
+            stack_e: List[Any] = [fn_def.body]
+            while stack_e:
+                cur_e = stack_e.pop()
+                if cur_e is None:
+                    continue
+                if isinstance(cur_e, RawBlockExpr):
+                    return True
+                if isinstance(cur_e, CallExpr):
+                    ct_e = self.tc.call_targets.get(id(cur_e))
+                    if ct_e is None or ct_e.kind in ("closure", "local"):
+                        return True
+                    if check_ext and ct_e.kind == "extern":
+                        return True
+                for v_e in getattr(cur_e, "__dict__", {}).values():
+                    if hasattr(v_e, "__dict__"):
+                        stack_e.append(v_e)
+                    elif isinstance(v_e, (list, tuple)):
+                        for item_e in v_e:
+                            if hasattr(item_e, "__dict__"):
+                                stack_e.append(item_e)
+            return False
+
+        bad_mmu_r: Set[str] = set()
+        mmu_b_fns = self._mmu_b_param_fns
+        for it in prog_fns:
+            if it.name not in mmu_b_fns:
+                continue
+            if _fn_may_escape_mmu_base(it) or any(
+                (c in mmu_trans and c not in mmu_b_fns) for c in call_graph.get(it.name, ())
+            ):
+                bad_mmu_r.add(it.name)
+        changed_r = True
+        while changed_r:
+            changed_r = False
+            for it in prog_fns:
+                if it.name in mmu_b_fns and it.name not in bad_mmu_r:
+                    if any(c in bad_mmu_r for c in call_graph.get(it.name, ())):
+                        bad_mmu_r.add(it.name)
+                        changed_r = True
+        self._mmu_b_restrict_fns = mmu_b_fns - bad_mmu_r
 
     def _collect_pat_var_names(self, pat: Pattern, out: Set[str]) -> None:
         if isinstance(pat, VarPat) and id(pat) not in self.tc.varpat_ctors:
@@ -2882,8 +2935,15 @@ class _C11Codegen:
             if (fn_name, pa, pb) not in self._fn_param_disjoint:
                 return False
         # For `by_ref` (`mut` struct) parameters, require >= 2 pointer-like parameters
+        # (the implicit disjoint `uint8_t * ZC_RESTRICT zc_mmu_b` counts as the second).
         if p.by_ref and other_ptr_count == 0:
-            return False
+            if not (
+                fn_name in self._mmu_b_restrict_fns
+                and isinstance(p.ty, StructTy)
+                and not self._type_contains_vararray(p.ty)
+                and not self.tc.tables
+            ):
+                return False
         # Soundness: if this function accesses module const/table/raw state that could alias
         # a single slice parameter, never blindly emit ZC_RESTRICT on it!
         if other_ptr_count == 0 and (self.tc.consts or self.tc.tables):
@@ -4625,7 +4685,8 @@ class _C11Codegen:
         fn_takes_mmu_b = fdef.name in self._mmu_b_param_fns
         c_params: List[str] = ["ZcRtEnv *zc_env"] if fn_needs_env else []
         if fn_takes_mmu_b:
-            c_params.append("uint8_t *zc_mmu_b")
+            mb_restr = " ZC_RESTRICT" if fdef.name in self._mmu_b_restrict_fns else ""
+            c_params.append(f"uint8_t *{mb_restr} zc_mmu_b")
         param_vbs: List[_VarBinding] = []
         for pidx, p in enumerate(finfo.params):
             pc_name = self._fresh_c_var(p.name)
@@ -6330,10 +6391,54 @@ class _C11Codegen:
                     self._emit_fused_loop_group(fgrp)
                     st_idx = fgrp.end_stmt_idx
                     continue
+                sm = self._sm_ctx
+                if (
+                    sm is not None
+                    and st_idx + 1 < n_stmts
+                    and isinstance(st, AssignStmt)
+                    and st.op in (None, "=")
+                    and isinstance(st.target, IdentExpr)
+                    and st.target.name == sm["pc_var"]
+                ):
+                    next_st = block.stmts[st_idx + 1]
+                    if isinstance(next_st, ContinueStmt) and self._loop_frames:
+                        targets_sm = (
+                            (next_st.label is not None and next_st.label == sm["loop_label"])
+                            or (next_st.label is None and len(self._loop_frames) == sm["loop_depth"])
+                        )
+                        if targets_sm:
+                            k_val = self._const_int_expr(st.value)
+                            if k_val is not None:
+                                target_lbl = sm["case_labels"].get(k_val, sm["default_label"])
+                                if target_lbl is not None and target_lbl in sm["used_labels"]:
+                                    if sm["pc_read_in_arms"]:
+                                        self._emit_stmt(st)
+                                    sm_frame = self._loop_frames[sm["loop_depth"] - 1]
+                                    self._emit_cleanups_down_to(sm_frame.cleanup_depth)
+                                    sm_frame.brk_used = True
+                                    self._emit_line(
+                                        f"if (ZC_RT_UNLIKELY(--{sm['rem_var']} == 0u)) {{ goto {sm_frame.brk_label}; }}"
+                                    )
+                                    self._emit_line(f"goto {target_lbl};")
+                                    st_idx += 2
+                                    continue
+                if (
+                    st_idx > 0
+                    and isinstance(st, ExprStmt)
+                    and isinstance(st.expr, IfExpr)
+                    and self._is_cold_post_call_flag_return(block.stmts[st_idx - 1], st.expr)
+                ):
+                    self._cold_if_expr_ids.add(id(st.expr))
                 self._emit_stmt(st)
                 st_idx += 1
 
             if block.tail_expr is not None:
+                if (
+                    n_stmts > 0
+                    and isinstance(block.tail_expr, IfExpr)
+                    and self._is_cold_post_call_flag_return(block.stmts[n_stmts - 1], block.tail_expr)
+                ):
+                    self._cold_if_expr_ids.add(id(block.tail_expr))
                 self._emit_line_directive(block.tail_expr.span)
                 tail_ty = eff_blk_ty if isinstance(eff_blk_ty, SliceTy) else self.tc.type_of(block.tail_expr)
                 if isinstance(tail_ty, VarArrayTy) and not expect_unit:
@@ -13197,6 +13302,8 @@ class _C11Codegen:
         else:
             if not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
+            ) and not self._try_emit_sm_switch_for_loop(
+                stmt, const_lo, const_hi, frame, start_tmp, end_tmp
             ):
                 self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
@@ -13214,6 +13321,296 @@ class _C11Codegen:
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _is_cold_post_call_flag_return(self, prev_stmt: Stmt, if_expr: IfExpr) -> bool:
+        """Detect agnostic C/ZC post-call error/unwind checks: `call(...); if s.flag != 0 { ... return }`."""
+        if if_expr.branch_hint is not None or if_expr.else_branch is not None or if_expr.cond_inits:
+            return False
+        if not self._block_definitely_exits(if_expr.then_block):
+            return False
+        if len(if_expr.then_block.stmts) > 4:
+            return False
+        if any(isinstance(s, (ForStmt, WhileStmt, ParForStmt)) for s in if_expr.then_block.stmts):
+            return False
+        cond = if_expr.cond
+        if not (
+            isinstance(cond, BinExpr)
+            and cond.op == "!="
+            and isinstance(cond.left, FieldExpr)
+            and isinstance(cond.left.target, IdentExpr)
+            and self._const_int_expr(cond.right) == 0
+        ):
+            return False
+        state_name = cond.left.target.name
+        vb = self._lookup_var(state_name)
+        if vb is None or not vb.is_pointer_param:
+            return False
+        call_e: Optional[Expr] = None
+        if isinstance(prev_stmt, ExprStmt) and isinstance(prev_stmt.expr, CallExpr):
+            call_e = prev_stmt.expr
+        elif isinstance(prev_stmt, LetStmt) and isinstance(prev_stmt.init, CallExpr):
+            call_e = prev_stmt.init
+        elif isinstance(prev_stmt, AssignStmt) and isinstance(prev_stmt.value, CallExpr):
+            call_e = prev_stmt.value
+        if not isinstance(call_e, CallExpr):
+            return False
+        ct = self.tc.call_targets.get(id(call_e))
+        if ct is None or ct.kind not in ("fn", "closure", "local"):
+            return False
+        for a in call_e.args:
+            if isinstance(a, IdentExpr) and a.name == state_name:
+                return True
+            if isinstance(a, UnaryExpr) and a.op == "&" and isinstance(a.operand, IdentExpr) and a.operand.name == state_name:
+                return True
+        return False
+
+    def _try_emit_sm_switch_for_loop(
+        self,
+        stmt: ForStmt,
+        const_lo: Optional[int],
+        const_hi: Optional[int],
+        frame: _LoopFrame,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> bool:
+        """Emit bounded state-machine `for step in 0..N { switch pc { ... } }` loops with
+        a 32-bit countdown guard (`--rem == 0u`, avoiding 64-bit `movabs` spills) and direct
+        `goto` threading for constant `pc = K; next` transitions (strict ISO C11).
+        """
+        if self.backend == "compcert":
+            return False
+        if stmt.inclusive or const_lo != 0 or const_hi is None or not (1 <= const_hi <= 0x100000000):
+            return False
+        if not stmt.body.stmts:
+            return False
+        if stmt.body.tail_expr is not None and not is_unit_or_void(self.tc.type_of(stmt.body.tail_expr)):
+            return False
+        first_st = stmt.body.stmts[0]
+        if not (isinstance(first_st, ExprStmt) and isinstance(first_st.expr, MatchExpr)):
+            return False
+        mexpr = first_st.expr
+        if not isinstance(mexpr.scrutinee, IdentExpr):
+            return False
+        pc_name = mexpr.scrutinee.name
+        pc_vb = self._lookup_var(pc_name)
+        if (
+            pc_vb is None
+            or not is_int_type(pc_vb.ty)
+            or pc_vb.is_pointer_param
+            or pc_vb.is_chan_scalar
+            or pc_vb.is_chan_mpsc
+        ):
+            return False
+        if stmt.var in self._collect_free_vars(stmt.body, set()):
+            return False
+        if len(mexpr.arms) < 3 or not is_unit_or_void(self.tc.type_of(mexpr)):
+            return False
+
+        case_vals: List[Optional[int]] = []
+        seen_vals: Set[int] = set()
+        default_idx: Optional[int] = None
+        for ai, arm in enumerate(mexpr.arms):
+            pat = arm.pattern
+            is_last = ai == len(mexpr.arms) - 1
+            if isinstance(pat, LitPat) and pat.kind in ("int", "byte") and isinstance(pat.value, int):
+                if pat.value in seen_vals:
+                    return False
+                seen_vals.add(pat.value)
+                case_vals.append(pat.value)
+            elif is_last and isinstance(pat, WildcardPat):
+                default_idx = ai
+                case_vals.append(None)
+            else:
+                return False
+
+        sm_tag = self._fresh_tmp("sml")
+        case_labels: Dict[int, str] = {
+            cv: f"{sm_tag}_{cv if cv >= 0 else 'n' + str(-cv)}"
+            for cv in case_vals
+            if cv is not None
+        }
+        default_label = f"{sm_tag}_def" if default_idx is not None else None
+        used_labels: Set[str] = set()
+        pc_read_in_arms = False
+
+        def _scan_read_pc(node: Any) -> None:
+            nonlocal pc_read_in_arms
+            if pc_read_in_arms or node is None:
+                return
+            if isinstance(node, IdentExpr):
+                if node.name == pc_name:
+                    pc_read_in_arms = True
+                return
+            if isinstance(node, AssignStmt):
+                if not (isinstance(node.target, IdentExpr) and node.target.name == pc_name and node.op in (None, "=")):
+                    _scan_read_pc(node.target)
+                _scan_read_pc(node.value)
+                return
+            if isinstance(node, LetStmt):
+                _scan_read_pc(node.init)
+                return
+            if isinstance(node, Block):
+                for s in node.stmts:
+                    _scan_read_pc(s)
+                _scan_read_pc(node.tail_expr)
+                return
+            if isinstance(node, ExprStmt):
+                _scan_read_pc(node.expr)
+                return
+            if isinstance(node, ReturnStmt):
+                _scan_read_pc(node.value)
+                return
+            if isinstance(node, IfExpr):
+                for ci in node.cond_inits:
+                    _scan_read_pc(ci.init)
+                _scan_read_pc(node.cond)
+                _scan_read_pc(node.then_block)
+                _scan_read_pc(node.else_branch)
+                return
+            if isinstance(node, MatchExpr):
+                _scan_read_pc(node.scrutinee)
+                for a in node.arms:
+                    _scan_read_pc(a.body)
+                return
+            if isinstance(node, (ForStmt, WhileStmt)):
+                if isinstance(node, WhileStmt):
+                    for ci in node.cond_inits:
+                        _scan_read_pc(ci.init)
+                    _scan_read_pc(node.cond)
+                else:
+                    _scan_read_pc(node.start)
+                    _scan_read_pc(node.end)
+                _scan_read_pc(node.body)
+                return
+            if isinstance(node, CallExpr):
+                _scan_read_pc(node.callee)
+                for a in node.args:
+                    _scan_read_pc(a)
+                return
+            if isinstance(node, BinExpr):
+                _scan_read_pc(node.left)
+                _scan_read_pc(node.right)
+                return
+            if isinstance(node, UnaryExpr):
+                _scan_read_pc(node.operand)
+                return
+            if isinstance(node, CastExpr):
+                _scan_read_pc(node.expr)
+                return
+            if isinstance(node, TernaryExpr):
+                _scan_read_pc(node.cond)
+                _scan_read_pc(node.then_expr)
+                _scan_read_pc(node.else_expr)
+                return
+            if isinstance(node, (FieldExpr, TupleIndexExpr)):
+                _scan_read_pc(node.target)
+                return
+            if isinstance(node, (LitExpr, BreakStmt, ContinueStmt)):
+                return
+            if isinstance(node, IndexExpr):
+                _scan_read_pc(node.target)
+                _scan_read_pc(node.index)
+                return
+            if isinstance(node, SubSliceExpr):
+                _scan_read_pc(node.target)
+                _scan_read_pc(node.start)
+                _scan_read_pc(node.end)
+                return
+            if isinstance(node, (TupleExpr, ArrayLitExpr, VarArrayLitExpr)):
+                for el in node.elems:
+                    _scan_read_pc(el)
+                return
+            if isinstance(node, StructLitExpr):
+                for _, fe in node.fields:
+                    _scan_read_pc(fe)
+                return
+            if isinstance(node, ChainedCmpExpr):
+                for opnd in node.operands:
+                    _scan_read_pc(opnd)
+                return
+            pc_read_in_arms = True
+
+        def _scan_transitions(node: Any, inner_loop_depth: int) -> None:
+            if node is None:
+                return
+            if isinstance(node, Block):
+                bs = node.stmts
+                for bi in range(len(bs)):
+                    s = bs[bi]
+                    if (
+                        bi + 1 < len(bs)
+                        and isinstance(s, AssignStmt)
+                        and s.op in (None, "=")
+                        and isinstance(s.target, IdentExpr)
+                        and s.target.name == pc_name
+                    ):
+                        ns = bs[bi + 1]
+                        if isinstance(ns, ContinueStmt):
+                            hits_sm = (
+                                (ns.label is not None and ns.label == stmt.label)
+                                or (ns.label is None and inner_loop_depth == 0)
+                            )
+                            if hits_sm:
+                                kv = self._const_int_expr(s.value)
+                                if kv is not None:
+                                    tl = case_labels.get(kv, default_label)
+                                    if tl is not None:
+                                        used_labels.add(tl)
+                    _scan_transitions(s, inner_loop_depth)
+                _scan_transitions(node.tail_expr, inner_loop_depth)
+                return
+            if isinstance(node, IfExpr):
+                _scan_transitions(node.then_block, inner_loop_depth)
+                _scan_transitions(node.else_branch, inner_loop_depth)
+                return
+            if isinstance(node, MatchExpr):
+                for a in node.arms:
+                    _scan_transitions(a.body, inner_loop_depth)
+                return
+            if isinstance(node, (ForStmt, WhileStmt)):
+                _scan_transitions(node.body, inner_loop_depth + 1)
+                return
+
+        for arm in mexpr.arms:
+            _scan_read_pc(arm.body)
+            _scan_transitions(arm.body, 0)
+        for ts in stmt.body.stmts[1:]:
+            _scan_read_pc(ts)
+            _scan_transitions(ts, 0)
+        if stmt.body.tail_expr is not None:
+            _scan_read_pc(stmt.body.tail_expr)
+            _scan_transitions(stmt.body.tail_expr, 0)
+
+        rem_var = self._fresh_tmp("smrem")
+        rem_init = const_hi & 0xFFFFFFFF
+        self._emit_line(f"(void){start_tmp}; (void){end_tmp};")
+        self._emit_line(f"uint32_t {rem_var} = {rem_init}u;")
+        self._emit_line("for (;;) {")
+        self._indent += 1
+        self._loop_frames.append(frame)
+        saved_sm = self._sm_ctx
+        self._sm_ctx = {
+            "match_id": id(mexpr),
+            "pc_var": pc_name,
+            "loop_label": stmt.label,
+            "loop_depth": len(self._loop_frames),
+            "rem_var": rem_var,
+            "case_labels": case_labels,
+            "default_label": default_label,
+            "used_labels": used_labels,
+            "pc_read_in_arms": pc_read_in_arms,
+        }
+        try:
+            self._emit_block_expr(stmt.body, expect_unit=True)
+        finally:
+            self._sm_ctx = saved_sm
+            self._loop_frames.pop()
+        if frame.cont_used:
+            self._emit_line(f"{frame.cont_label}: ;")
+        self._emit_line(f"if (ZC_RT_UNLIKELY(--{rem_var} == 0u)) {{ break; }}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
 
     def _try_emit_pairwise_i64_reduction(
         self,
@@ -15787,7 +16184,7 @@ class _C11Codegen:
             cond_val = self._emit_expr(expr.cond)
             cond_inner = _strip_outer_parens(cond_val)
 
-        if expr.branch_hint == "cold":
+        if expr.branch_hint == "cold" or id(expr) in self._cold_if_expr_ids:
             cond_c = f"ZC_RT_UNLIKELY({cond_inner})"
         elif expr.branch_hint == "hot":
             cond_c = f"ZC_RT_LIKELY({cond_inner})"
@@ -15810,6 +16207,29 @@ class _C11Codegen:
             )
         ):
             cond_c = f"ZC_RT_UNLIKELY({cond_inner})"
+        elif (
+            expr.else_branch is not None
+            and isinstance(expr.else_branch, Block)
+            and any(
+                (
+                    isinstance(st, ExprStmt)
+                    and isinstance(st.expr, CallExpr)
+                    and isinstance(st.expr.callee, IdentExpr)
+                    and st.expr.callee.name == "mmu_trap"
+                )
+                for st in expr.else_branch.stmts
+            )
+            and not any(
+                (
+                    isinstance(st, ExprStmt)
+                    and isinstance(st.expr, CallExpr)
+                    and isinstance(st.expr.callee, IdentExpr)
+                    and st.expr.callee.name == "mmu_trap"
+                )
+                for st in expr.then_block.stmts
+            )
+        ):
+            cond_c = f"ZC_RT_LIKELY({cond_inner})"
         else:
             cond_c = cond_inner
 
@@ -16021,15 +16441,31 @@ class _C11Codegen:
             )
             self._emit_line(f"switch ({sw_expr}) {{")
             self._indent += 1
+            sm_active = (
+                self._sm_ctx
+                if (self._sm_ctx is not None and self._sm_ctx["match_id"] == id(expr))
+                else None
+            )
             has_default = False
             for i, arm in enumerate(expr.arms):
                 case_lbl = switch_cases[i]
+                sm_lbl_to_emit: Optional[str] = None
                 if case_lbl is None:
                     has_default = True
                     self._emit_line("default: {")
+                    if sm_active is not None:
+                        dl = sm_active["default_label"]
+                        if dl is not None and dl in sm_active["used_labels"]:
+                            sm_lbl_to_emit = dl
                 else:
                     self._emit_line(f"case {case_lbl}: {{")
+                    if sm_active is not None and isinstance(arm.pattern, LitPat) and isinstance(arm.pattern.value, int):
+                        cl = sm_active["case_labels"].get(arm.pattern.value)
+                        if cl is not None and cl in sm_active["used_labels"]:
+                            sm_lbl_to_emit = cl
                 self._indent += 1
+                if sm_lbl_to_emit is not None:
+                    self._emit_line(f"{sm_lbl_to_emit}: ;")
                 self._push_scope()
                 self._guard_state = pre_match_gs.copy()
                 arm_muts: Set[str] = set()

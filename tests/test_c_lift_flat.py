@@ -2052,8 +2052,8 @@ int main(void) {
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
         emitted_c = cf.read_text(encoding="utf-8")
-        assert "zc_fn_pred_mod(uint8_t *zc_mmu_b," in emitted_c, "expected zc_mmu_b param on pred_mod"
-        assert "zc_fn_count_mod(uint8_t *zc_mmu_b," in emitted_c, "expected zc_mmu_b param on count_mod"
+        assert "zc_fn_pred_mod(uint8_t * ZC_RESTRICT zc_mmu_b," in emitted_c, "expected ZC_RESTRICT zc_mmu_b param on pred_mod"
+        assert "zc_fn_count_mod(uint8_t * ZC_RESTRICT zc_mmu_b," in emitted_c, "expected ZC_RESTRICT zc_mmu_b param on count_mod"
     _check_flat_parity("m17_mmu_b_param_threading", src)
 
 

@@ -35,6 +35,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#  include <immintrin.h>
+#  define ZC_MMU_HAS_AVX2 1
+#elif defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#  include <emmintrin.h>
+#  define ZC_MMU_HAS_SSE2 1
+#elif defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
+#  include <arm_neon.h>
+#  define ZC_MMU_HAS_NEON 1
+#endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #  include <intrin.h>
 #  define ZC_MMU_SIGNAL_FENCE() _ReadWriteBarrier()
@@ -794,7 +804,22 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, u
     }
     uint8_t *p = b + (uint64_t)dst;
 #if defined(__GNUC__) || defined(__clang__)
-    if (__builtin_constant_p(n) && (n <= 16u || (val == 0u && n <= 64u))) {
+#  if defined(ZC_MMU_HAS_AVX2)
+    if (__builtin_constant_p(n) && val == 0u && n >= 32u && n <= 256u) {
+        __m256i z = _mm256_setzero_si256();
+        memcpy(p, &z, 32u);
+        if (n >= 64u)  { memcpy(p + 32u,  &z, 32u); }
+        if (n >= 96u)  { memcpy(p + 64u,  &z, 32u); }
+        if (n >= 128u) { memcpy(p + 96u,  &z, 32u); }
+        if (n >= 160u) { memcpy(p + 128u, &z, 32u); }
+        if (n >= 192u) { memcpy(p + 160u, &z, 32u); }
+        if (n >= 224u) { memcpy(p + 192u, &z, 32u); }
+        if (n == 256u) { memcpy(p + 224u, &z, 32u); }
+        if ((n & 31u) != 0u) { memcpy(p + (n - 32u), &z, 32u); }
+        return;
+    }
+#  endif
+    if (__builtin_constant_p(n) && (n <= 32u || (val == 0u && n <= 128u))) {
         memset(p, (int)val, (size_t)n);
         return;
     }
@@ -806,12 +831,16 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, u
             if (n == 16u) { memset(p, 0, 16u); return; }
             if (n == 48u) { memset(p, 0, 48u); return; }
             if (n == 64u) { memset(p, 0, 64u); return; }
+            if (n == 96u) { memset(p, 0, 96u); return; }
+            if (n == 128u) { memset(p, 0, 128u); return; }
         }
 #else
         if (n == 32u) { memset(p, 0, 32u); return; }
         if (n == 16u) { memset(p, 0, 16u); return; }
         if (n == 48u) { memset(p, 0, 48u); return; }
         if (n == 64u) { memset(p, 0, 64u); return; }
+        if (n == 96u) { memset(p, 0, 96u); return; }
+        if (n == 128u) { memset(p, 0, 128u); return; }
 #endif
     }
     zc_mmu_memset_large(p, val, (size_t)n);
@@ -862,33 +891,163 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_match_u8(const uint8_t * ZC_RESTRICT m, uin
 }
 
 ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_meta_ld_u32(uint32_t off) {
-    uint32_t *mp = (uint32_t *)(void *)zc_mmu_meta_ptr;
+    const uint8_t *mp = zc_mmu_meta_ptr;
     if (ZC_MMU_UNLIKELY(mp == NULL || (off & 0xE0000003u) != 0u)) {
         zc_mmu_trap();
     }
-    return mp[off >> 2];
+    uint32_t v;
+    memcpy(&v, mp + (uint64_t)off, sizeof(v));
+    return v;
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_meta_st_u32(uint32_t off, uint32_t val) {
-    uint32_t *mp = (uint32_t *)(void *)zc_mmu_meta_ptr;
+    uint8_t *mp = zc_mmu_meta_ptr;
     if (ZC_MMU_UNLIKELY(mp == NULL || (off & 0xE0000003u) != 0u)) {
         zc_mmu_trap();
     }
-    mp[off >> 2] = val;
+    memcpy(mp + (uint64_t)off, &val, sizeof(val));
 }
 
-static ZC_MMU_MAYBE_UNUSED ZC_MMU_SLOW_NOINLINE uint32_t zc_mmu_check_zero_slow(const uint8_t *p, uint64_t n) {
-    uint64_t acc = 0u;
-    uint64_t i = 0u;
-    for (; i + 8u <= n; i += 8u) {
-        uint64_t w;
-        memcpy(&w, p + i, sizeof(w));
-        acc |= w;
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE uint32_t zc_mmu_check_zero_slow(const uint8_t *p, uint64_t n) {
+    if (n == 0u) {
+        return 1u;
     }
-    for (; i < n; i++) {
-        acc |= (uint64_t)p[i];
+#if defined(ZC_MMU_HAS_AVX2)
+    if (n >= 32u) {
+        __m256i acc0 = _mm256_setzero_si256();
+        __m256i acc1 = _mm256_setzero_si256();
+        uint64_t i = 0u;
+        for (; i + 128u <= n; i += 128u) {
+            __m256i v0, v1, v2, v3;
+            memcpy(&v0, p + i, 32u);
+            memcpy(&v1, p + i + 32u, 32u);
+            memcpy(&v2, p + i + 64u, 32u);
+            memcpy(&v3, p + i + 96u, 32u);
+            acc0 = _mm256_or_si256(acc0, _mm256_or_si256(v0, v1));
+            acc1 = _mm256_or_si256(acc1, _mm256_or_si256(v2, v3));
+        }
+        for (; i + 32u <= n; i += 32u) {
+            __m256i v0;
+            memcpy(&v0, p + i, 32u);
+            acc0 = _mm256_or_si256(acc0, v0);
+        }
+        if (i < n) {
+            __m256i vt;
+            memcpy(&vt, p + (n - 32u), 32u);
+            acc0 = _mm256_or_si256(acc0, vt);
+        }
+        __m256i acc = _mm256_or_si256(acc0, acc1);
+        return _mm256_testz_si256(acc, acc) ? 1u : 0u;
     }
-    return acc == 0u ? 1u : 0u;
+    if (n >= 16u) {
+        __m128i v0, v1;
+        memcpy(&v0, p, 16u);
+        memcpy(&v1, p + (n - 16u), 16u);
+        __m128i acc = _mm_or_si128(v0, v1);
+        return _mm_testz_si128(acc, acc) ? 1u : 0u;
+    }
+#elif defined(ZC_MMU_HAS_SSE2)
+    if (n >= 16u) {
+        __m128i acc0 = _mm_setzero_si128();
+        __m128i acc1 = _mm_setzero_si128();
+        uint64_t i = 0u;
+        for (; i + 64u <= n; i += 64u) {
+            __m128i v0, v1, v2, v3;
+            memcpy(&v0, p + i, 16u);
+            memcpy(&v1, p + i + 16u, 16u);
+            memcpy(&v2, p + i + 32u, 16u);
+            memcpy(&v3, p + i + 48u, 16u);
+            acc0 = _mm_or_si128(acc0, _mm_or_si128(v0, v1));
+            acc1 = _mm_or_si128(acc1, _mm_or_si128(v2, v3));
+        }
+        for (; i + 16u <= n; i += 16u) {
+            __m128i v0;
+            memcpy(&v0, p + i, 16u);
+            acc0 = _mm_or_si128(acc0, v0);
+        }
+        if (i < n) {
+            __m128i vt;
+            memcpy(&vt, p + (n - 16u), 16u);
+            acc0 = _mm_or_si128(acc0, vt);
+        }
+        __m128i acc = _mm_or_si128(acc0, acc1);
+        return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) == 0xFFFF ? 1u : 0u;
+    }
+#elif defined(ZC_MMU_HAS_NEON)
+    if (n >= 16u) {
+        uint8x16_t acc0 = vdupq_n_u8(0);
+        uint8x16_t acc1 = vdupq_n_u8(0);
+        uint64_t i = 0u;
+        for (; i + 64u <= n; i += 64u) {
+            uint8x16_t v0, v1, v2, v3;
+            memcpy(&v0, p + i, 16u);
+            memcpy(&v1, p + i + 16u, 16u);
+            memcpy(&v2, p + i + 32u, 16u);
+            memcpy(&v3, p + i + 48u, 16u);
+            acc0 = vorrq_u8(acc0, vorrq_u8(v0, v1));
+            acc1 = vorrq_u8(acc1, vorrq_u8(v2, v3));
+        }
+        for (; i + 16u <= n; i += 16u) {
+            uint8x16_t v0;
+            memcpy(&v0, p + i, 16u);
+            acc0 = vorrq_u8(acc0, v0);
+        }
+        if (i < n) {
+            uint8x16_t vt;
+            memcpy(&vt, p + (n - 16u), 16u);
+            acc0 = vorrq_u8(acc0, vt);
+        }
+        uint64x2_t acc64 = vreinterpretq_u64_u8(vorrq_u8(acc0, acc1));
+        return (vgetq_lane_u64(acc64, 0) | vgetq_lane_u64(acc64, 1)) == 0u ? 1u : 0u;
+    }
+#else
+    if (n >= 32u) {
+        uint64_t acc0 = 0u, acc1 = 0u;
+        uint64_t i = 0u;
+        for (; i + 32u <= n; i += 32u) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, p + i, 8u);
+            memcpy(&w1, p + i + 8u, 8u);
+            memcpy(&w2, p + i + 16u, 8u);
+            memcpy(&w3, p + i + 24u, 8u);
+            acc0 |= (w0 | w1);
+            acc1 |= (w2 | w3);
+        }
+        if (i < n) {
+            uint64_t w0, w1, w2, w3;
+            const uint8_t *t = p + (n - 32u);
+            memcpy(&w0, t, 8u);
+            memcpy(&w1, t + 8u, 8u);
+            memcpy(&w2, t + 16u, 8u);
+            memcpy(&w3, t + 24u, 8u);
+            acc0 |= (w0 | w1);
+            acc1 |= (w2 | w3);
+        }
+        return (acc0 | acc1) == 0u ? 1u : 0u;
+    }
+    if (n >= 16u) {
+        uint64_t w0, w1, w2, w3;
+        const uint8_t *t = p + (n - 16u);
+        memcpy(&w0, p, 8u);
+        memcpy(&w1, p + 8u, 8u);
+        memcpy(&w2, t, 8u);
+        memcpy(&w3, t + 8u, 8u);
+        return ((w0 | w1) | (w2 | w3)) == 0u ? 1u : 0u;
+    }
+#endif
+    if (n >= 8u) {
+        uint64_t w0, w1;
+        memcpy(&w0, p, 8u);
+        memcpy(&w1, p + (n - 8u), 8u);
+        return (w0 | w1) == 0u ? 1u : 0u;
+    }
+    if (n >= 4u) {
+        uint32_t w0, w1;
+        memcpy(&w0, p, 4u);
+        memcpy(&w1, p + (n - 4u), 4u);
+        return (w0 | w1) == 0u ? 1u : 0u;
+    }
+    return ((uint32_t)p[0] | (uint32_t)p[n >> 1] | (uint32_t)p[n - 1u]) == 0u ? 1u : 0u;
 }
 
 ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, uint32_t off, uint64_t n) {
@@ -899,6 +1058,51 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, u
         zc_mmu_trap();
     }
     const uint8_t *p = b + (uint64_t)off;
+#if defined(ZC_MMU_HAS_AVX2)
+    if (n == 32u) {
+        __m256i v0;
+        memcpy(&v0, p, 32u);
+        return _mm256_testz_si256(v0, v0) ? 1u : 0u;
+    }
+    if (n == 48u) {
+        __m256i v0, v1;
+        memcpy(&v0, p, 32u);
+        memcpy(&v1, p + 16u, 32u);
+        __m256i acc = _mm256_or_si256(v0, v1);
+        return _mm256_testz_si256(acc, acc) ? 1u : 0u;
+    }
+    if (n == 16u) {
+        uint64_t w0, w1;
+        memcpy(&w0, p + 0u, 8u);
+        memcpy(&w1, p + 8u, 8u);
+        return (w0 | w1) == 0u ? 1u : 0u;
+    }
+    if (n == 64u) {
+        __m256i v0, v1;
+        memcpy(&v0, p, 32u);
+        memcpy(&v1, p + 32u, 32u);
+        __m256i acc = _mm256_or_si256(v0, v1);
+        return _mm256_testz_si256(acc, acc) ? 1u : 0u;
+    }
+    if (n == 96u) {
+        __m256i v0, v1, v2;
+        memcpy(&v0, p, 32u);
+        memcpy(&v1, p + 32u, 32u);
+        memcpy(&v2, p + 64u, 32u);
+        __m256i acc = _mm256_or_si256(_mm256_or_si256(v0, v1), v2);
+        return _mm256_testz_si256(acc, acc) ? 1u : 0u;
+    }
+    if (n == 128u) {
+        __m256i v0, v1, v2, v3;
+        memcpy(&v0, p, 32u);
+        memcpy(&v1, p + 32u, 32u);
+        memcpy(&v2, p + 64u, 32u);
+        memcpy(&v3, p + 96u, 32u);
+        __m256i acc = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+        return _mm256_testz_si256(acc, acc) ? 1u : 0u;
+    }
+    return zc_mmu_check_zero_slow(p, n);
+#else
 #if defined(__GNUC__) || defined(__clang__)
     if (__builtin_constant_p(n) && (n == 16u || n == 32u || n == 48u || n == 64u)) {
         uint64_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u, w4 = 0u, w5 = 0u, w6 = 0u, w7 = 0u;
@@ -947,6 +1151,7 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, u
         return ((w0 | w1) | (w2 | w3) | (w4 | w5) | (w6 | w7)) == 0u ? 1u : 0u;
     }
     return zc_mmu_check_zero_slow(p, n);
+#endif
 }
 
 #ifdef __cplusplus
