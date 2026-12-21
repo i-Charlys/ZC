@@ -417,6 +417,8 @@ _MMU_LD_BUILTINS: Dict[str, Type] = {
     "mmu_ld_u16": U16_TY,
     "mmu_ld_u32": U32_TY,
     "mmu_ld_u64": U64_TY,
+    "mmu_ld_f32": F32_TY,
+    "mmu_ld_f64": F64_TY,
 }
 
 _MMU_ST_BUILTINS: Dict[str, Type] = {
@@ -424,6 +426,8 @@ _MMU_ST_BUILTINS: Dict[str, Type] = {
     "mmu_st_u16": U16_TY,
     "mmu_st_u32": U32_TY,
     "mmu_st_u64": U64_TY,
+    "mmu_st_f32": F32_TY,
+    "mmu_st_f64": F64_TY,
 }
 
 _RESERVED_BUILTIN_NAMES = frozenset(

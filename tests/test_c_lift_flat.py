@@ -317,7 +317,7 @@ int main(void) {
         """
 int main(void) {
     long long s = 0;
-    for (int i = 0; i < 1100000; i++) s += 1;
+    while (1) { s += 1; }
     return (int)s;
 }
 """,
@@ -669,6 +669,349 @@ int main(void) {
     )
 
 
+def test_flat_wave1_rangs_1_2_3() -> None:
+    # 1. Large counted `for` + monotone `while` loops (> 1,048,576 iters, 0 1M cap)
+    large_loop_src = """
+#include <stdint.h>
+#include <stdio.h>
+static uint8_t g_buf[200000];
+int main(void) {
+    int64_t s1 = 0;
+    for (int32_t i = 0; i < 2000000; i++) {
+        s1 += (int64_t)(i & 7);
+    }
+    uint64_t rem = 2000000u;
+    int64_t s2 = 0;
+    while (rem > 0u) {
+        s2 += 1;
+        rem -= 1u;
+    }
+    uint64_t rem2 = 5000u;
+    int64_t s3 = 0;
+    while (rem2 >= 255u) {
+        s3 += 1;
+        rem2 -= 255u;
+    }
+    for (size_t i = 0u; i < 200000u; i++) {
+        g_buf[i] = (uint8_t)(i & 0xFFu);
+    }
+    const uint8_t *p = g_buf;
+    const uint8_t *const end = g_buf + 200000u;
+    uint64_t s4 = 0u;
+    while (p < end && *p != 0xFEu) {
+        s4 += (uint64_t)*p;
+        p++;
+    }
+    printf("s1=%lld s2=%lld s3=%lld s4=%llu rem2=%llu\\n",
+           (long long)s1, (long long)s2, (long long)s3,
+           (unsigned long long)s4, (unsigned long long)rem2);
+    return 0;
+}
+"""
+    zc_loops = lift_c_flat_source(large_loop_src, filename="large_loops.c")
+    assert "1048576" not in zc_loops, "expected zero 1048576 cap in counted/monotone loops"
+    assert "while (rem > u64(0u32))" in zc_loops or "while (rem > 0u64)" in zc_loops
+    _check_flat_parity("large_counted_and_monotone_loops", large_loop_src)
+
+    # 2. SROA native array promotion + NRVO/direct-sret + aliasing safety
+    sroa_src = """
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef struct {
+    int64_t a;
+    int64_t b;
+} Pair;
+static void mix_arr(uint32_t *st, size_t i, size_t j) {
+    st[i] += st[j];
+    st[j] ^= st[i];
+}
+static Pair make_pair(int64_t x, int64_t y) {
+    Pair p;
+    p.a = x;
+    p.b = y;
+    return p;
+}
+static Pair swap_by_ptr(const Pair *in) {
+    Pair out;
+    out.a = in->b;
+    out.b = in->a;
+    return out;
+}
+int main(void) {
+    uint32_t w[16] = { 1u, 2u, 3u, 4u };
+    for (size_t i = 4u; i < 16u; i++) {
+        w[i] = (uint32_t)(i * 3u + 1u);
+    }
+    mix_arr(w, 0u, 4u);
+    mix_arr(w, 1u, 5u);
+    Pair p = make_pair(10, 20);
+    Pair arr[4];
+    arr[0] = make_pair(1, 2);
+    arr[1] = make_pair(3, 4);
+    p = swap_by_ptr(&p);
+    arr[0] = swap_by_ptr(&arr[0]);
+    printf("w=%u,%u,%u,%u p=%lld,%lld a0=%lld,%lld a1=%lld,%lld\\n",
+           w[0], w[4], w[1], w[5],
+           (long long)p.a, (long long)p.b,
+           (long long)arr[0].a, (long long)arr[0].b,
+           (long long)arr[1].a, (long long)arr[1].b);
+    return 0;
+}
+"""
+    zc_sroa = lift_c_flat_source(sroa_src, filename="sroa_nrvo.c")
+    assert "u32[16]" in zc_sroa and "&u32[16]" in zc_sroa, "expected native array u32[16] / &u32[16] promotion"
+    assert "#[always_inline]" in zc_sroa, "expected #[always_inline] on mix_arr"
+    assert "requires(0i64 <= i and i < 16i64 and 0i64 <= j and j < 16i64)" in zc_sroa, "expected inferred requires() on mix_arr"
+    mp_start = zc_sroa.index("fn make_pair(")
+    mp_end = zc_sroa.index("\nfn ", mp_start + 1)
+    make_pair_blk = zc_sroa[mp_start:mp_end]
+    assert "_zc_flat_alloca(" not in make_pair_blk, "expected NRVO to eliminate make_pair _zc_flat_alloca"
+    assert "mmu_memcpy(_sret" not in make_pair_blk, "expected NRVO to eliminate make_pair mmu_memcpy(_sret, ...)"
+    assert "_sret_buf" in zc_sroa, "expected aliasing swap_by_ptr to conservatively retain _sret_buf"
+    assert zc_sroa.count("_sret_buf") <= 4, f"expected direct-dest sret on make_pair calls, got {zc_sroa.count('_sret_buf')} _sret_buf refs"
+    _check_flat_parity("sroa_native_array_and_nrvo", sroa_src)
+
+    # 3. Proved bounded self-recursion (zero _zc_fuel)
+    rec_src = """
+#include <stdint.h>
+#include <stdio.h>
+static int32_t rec_sum(int32_t n, int32_t depth, int32_t *out) {
+    if (depth > 64) {
+        return -2;
+    }
+    if (n <= 0) {
+        *out = 0;
+        return 0;
+    }
+    int32_t sub = 0;
+    int32_t rc = rec_sum(n - 1, depth + 1, &sub);
+    if (rc != 0) {
+        return rc;
+    }
+    *out = sub + n;
+    return 0;
+}
+int main(void) {
+    int32_t ok_v = 0;
+    int32_t rc_ok = rec_sum(20, 0, &ok_v);
+    int32_t ov_v = 99;
+    int32_t rc_ov = rec_sum(100, 0, &ov_v);
+    printf("ok=%d:%d ov=%d:%d\\n", rc_ok, ok_v, rc_ov, ov_v);
+    return 0;
+}
+"""
+    zc_rec = lift_c_flat_source(rec_src, filename="bounded_rec.c")
+    assert "_zc_fuel" not in zc_rec, "expected bounded recursion to eliminate _zc_fuel"
+    assert "#[aara(n = _aara_depth)]" in zc_rec, "expected #[aara(n = _aara_depth)]"
+    _check_flat_parity("bounded_recursion_no_fuel", rec_src)
+
+    # 4. Strip mining break/continue/switch across 4096 strip boundary
+    strip_src = """
+#include <stdint.h>
+#include <stdio.h>
+int main(void) {
+    int32_t x = 0;
+    int64_t acc = 0;
+    while (1) {
+        x += 1;
+        if (x > 9000) {
+            break;
+        }
+        if ((x % 3) == 0) {
+            continue;
+        }
+        switch (x & 3) {
+            case 0:
+                acc += 1;
+                break;
+            case 1:
+                acc += 2;
+                break;
+            default:
+                acc += 3;
+                break;
+        }
+    }
+    int32_t y = 0;
+    int64_t dacc = 0;
+    do {
+        y += 1;
+        if (y == 5000) {
+            break;
+        }
+        if ((y & 1) == 0) {
+            continue;
+        }
+        dacc += y;
+    } while (y < 6000);
+    printf("x=%d acc=%lld y=%d dacc=%lld\\n", x, (long long)acc, y, (long long)dacc);
+    return 0;
+}
+"""
+    zc_strip = lift_c_flat_source(strip_src, filename="strip_bc.c")
+    assert "4096u32" in zc_strip, "expected 2-level strip mining on unproven loops"
+    _check_flat_parity("strip_mining_break_continue", strip_src)
+
+    # 5. Post-SROA RuntimeCaps: pure native program emits zero MMU arena init/close
+    pure_src = """
+#include <stdint.h>
+static uint32_t compute(uint32_t seed) {
+    uint32_t w[8] = { seed, 1u, 2u, 3u, 4u, 5u, 6u, 7u };
+    for (size_t i = 0u; i < 8u; i++) {
+        w[i] = (w[i] * 1664525u) + 1013904223u;
+    }
+    return w[0] ^ w[7];
+}
+int main(void) {
+    uint32_t v = compute(42u);
+    return (int)(v & 0x7Fu);
+}
+"""
+    zc_pure = lift_c_flat_source(pure_src, filename="pure_no_mmu.c")
+    assert "mmu_arena_init_sized" not in zc_pure, "expected zero MMU arena init for pure post-SROA program"
+    assert "mmu_arena_close" not in zc_pure, "expected zero MMU arena close for pure post-SROA program"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        c_p = d / "pure.c"
+        z_p = d / "pure.zc"
+        c_o = d / "pure_c"
+        z_o = d / "pure_z"
+        c_p.write_text(pure_src, encoding="utf-8")
+        z_p.write_text(zc_pure, encoding="utf-8")
+        subprocess.run(["gcc", "-std=c11", "-O3", "-include", "stddef.h", str(c_p), "-o", str(c_o)], check=True)
+        r_zc = subprocess.run([str(ROOT / "bin" / "zc"), "--strict-syntax", str(z_p), "-o", str(z_o)], capture_output=True, text=True)
+        assert r_zc.returncode == 0, f"pure_no_mmu failed:\n{r_zc.stderr}"
+        rc_c = subprocess.run([str(c_o)]).returncode
+        rc_z = subprocess.run([str(z_o)]).returncode
+        assert rc_c == rc_z, f"pure_no_mmu rc mismatch: c={rc_c} z={rc_z}"
+
+    # 6. Sibling AARA-certified while loops declaring same name `c` with different types
+    sibling_scope_src = """
+#include <stdint.h>
+#include <stdio.h>
+static uint64_t sibling_while_scope(uint64_t n, uint64_t m) {
+    uint64_t acc = 0u;
+    while (n > 0u) {
+        uint64_t c = n * 3u;
+        acc += c;
+        n -= 1u;
+    }
+    while (m > 0u) {
+        char c = (char)(m & 0x7Fu);
+        acc += (uint64_t)c;
+        m -= 1u;
+    }
+    return acc;
+}
+int main(void) {
+    printf("sw=%llu\\n", (unsigned long long)sibling_while_scope(7u, 11u));
+    return 0;
+}
+"""
+    zc_sib = lift_c_flat_source(sibling_scope_src, filename="sibling_aara_scope.c")
+    assert zc_sib.count("while (") >= 2, "expected both sibling loops to use AARA while fast-path"
+    assert "c: u64 :=" in zc_sib and "c: i8 :=" in zc_sib, "expected distinct block-scoped declarations for c"
+    _check_flat_parity("sibling_aara_while_scope", sibling_scope_src)
+
+
+def test_flat_p0_fail_closed_and_bitcasts() -> None:
+    bitcast_src = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static uint32_t rt_f32(uint32_t bits) {
+    float f = 0.0f;
+    uint32_t out = 0u;
+    memcpy(&f, &bits, 4);
+    float g = f;
+    memcpy(&out, &g, 4);
+    return out;
+}
+static uint64_t rt_f64(uint64_t bits) {
+    double d = 0.0;
+    uint64_t out = 0u;
+    memcpy(&d, &bits, 8);
+    double e = d;
+    memcpy(&out, &e, 8);
+    return out;
+}
+static char g_big1[70005];
+static char g_big2[70005];
+int main(void) {
+    uint32_t f_neg0 = rt_f32(0x80000000u);
+    uint32_t f_nan = rt_f32(0x7fc12345u);
+    uint32_t f_sub = rt_f32(1u);
+    uint64_t d_neg0 = rt_f64(0x8000000000000000ULL);
+    uint64_t d_nan = rt_f64(0x7ff80123456789abULL);
+    uint64_t d_sub = rt_f64(1ULL);
+    memset(g_big1, 'a', 70000u);
+    g_big1[70000] = 0;
+    memset(g_big2, 'a', 70000u);
+    g_big2[69999] = 'b';
+    g_big2[70000] = 0;
+    size_t sl = strlen(g_big1);
+    int sc_eq = strcmp(g_big1, g_big1);
+    int sc_lt = strcmp(g_big1, g_big2);
+    printf("f32=%08x,%08x,%08x f64=%016llx,%016llx,%016llx sl=%zu sc=%d,%d\\n",
+           f_neg0, f_nan, f_sub,
+           (unsigned long long)d_neg0, (unsigned long long)d_nan, (unsigned long long)d_sub,
+           sl, sc_eq, sc_lt);
+    return 0;
+}
+"""
+    _check_flat_parity("p0_bitcast_and_long_str", bitcast_src)
+
+    _check_flat_trap(
+        "p0_null_indirect_call",
+        """
+int main(void) {
+    void (*fp)(void) = 0;
+    fp();
+    return 0;
+}
+""",
+    )
+    _check_flat_trap(
+        "p0_builtin_unreachable",
+        """
+int main(void) {
+    __builtin_unreachable();
+    return 0;
+}
+""",
+    )
+
+    ptr_deref_src = """
+#include <stdint.h>
+#include <stdio.h>
+static uint16_t g_u16[4];
+static uint32_t g_u32[4];
+static uint64_t g_u64[4];
+static void write_typed(uint16_t *p16, uint16_t *p16_b, uint32_t *p32, uint64_t *p64, uint64_t *q64, int cond) {
+    *p16++ = 0x1234u;
+    *p32++ = 0x12345678u;
+    *p64++ = 0x0123456789ABCDEFULL;
+    *(p32 + 1) = 0xCAFEBABEu;
+    *(cond ? p16 : p16_b) = 0xBEEFu;
+    *(p64 = q64) = 0x1122334455667788ULL;
+}
+int main(void) {
+    write_typed(g_u16, g_u16 + 2, g_u32, g_u64, g_u64 + 2, 1);
+    printf("u16=%04x,%04x,%04x u32=%08x,%08x u64=%016llx,%016llx\\n",
+           (unsigned)g_u16[0], (unsigned)g_u16[1], (unsigned)g_u16[2],
+           g_u32[0], g_u32[2],
+           (unsigned long long)g_u64[0], (unsigned long long)g_u64[2]);
+    return 0;
+}
+"""
+    zc_pd = lift_c_flat_source(ptr_deref_src, filename="typed_ptr_deref.c")
+    assert "mmu_st_u16(" in zc_pd, "expected mmu_st_u16 for uint16_t* deref stores"
+    assert "mmu_st_u32(" in zc_pd, "expected mmu_st_u32 for uint32_t* deref stores"
+    assert "mmu_st_u64(" in zc_pd, "expected mmu_st_u64 for uint64_t* deref stores"
+    _check_flat_parity("p0_typed_ptr_deref_stores", ptr_deref_src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -682,6 +1025,8 @@ def main() -> int:
         test_flat_audit3_switch_continue_and_local_static,
         test_flat_mmu_null_and_oob_traps,
         test_flat_v2_optimizations_and_scaling,
+        test_flat_wave1_rangs_1_2_3,
+        test_flat_p0_fail_closed_and_bitcasts,
     ]
     for fn in tests:
         fn()

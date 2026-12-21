@@ -101,6 +101,7 @@ MALLOC_TRAP_C = """\
 void *__wrap_malloc(size_t n) { (void)n; abort(); }
 void *__wrap_calloc(size_t a, size_t b) { (void)a; (void)b; abort(); }
 void *__wrap_realloc(void *p, size_t n) { (void)p; (void)n; abort(); }
+void __wrap_free(void *p) { (void)p; abort(); }
 """
 
 
@@ -617,7 +618,7 @@ def verify_pair(
                     "--opt",
                     "O3",
                     "--strict-syntax",
-                    "--cflag=-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc",
+                    "--cflag=-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free",
                 ],
                 cwd=REPO_ROOT,
             )

@@ -4626,6 +4626,14 @@ class _FnBodyWalker:
                         candidates.append((vname, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
                         candidates.append((vname, "up", None))
+                    elif (
+                        allow_untracked_slice_len
+                        and isinstance(rhs, IdentExpr)
+                        and rhs.name not in mut_set
+                        and (rhs_ty := self.tc.type_of(rhs)) is not None
+                        and is_int_type(rhs_ty)
+                    ):
+                        candidates.append((vname, "up", None))
             elif (
                 op in ("<", "<=")
                 and isinstance(lhs, BinExpr)

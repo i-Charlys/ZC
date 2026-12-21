@@ -2,11 +2,12 @@
  * zc_mmu_arena.h - Hardware MMU Guard-Page 4 GiB Sandbox Arena
  *                  for zero-check, strict-aliasing-safe 32-bit offsets.
  *
- * Strictly ISO C11 header-only implementation:
+ * Platform VM HAL (POSIX mmap/mprotect/sigaction or Win32 VirtualAlloc/VEH)
+ * + ISO C11 libc memcpy/memset/memcmp/strlen helpers:
  *   - ZERO dynamic C heap allocation (no malloc/calloc/realloc/free)
- *   - ZERO floating-point types or operations
+ *   - ZERO floating-point arithmetic (IEEE-754 f32/f64 loads/stores are exact memcpy bitcasts)
  *   - Strict-aliasing safe under -O3 -Wall -Wextra -Werror -Wpedantic
- *     and UBSan (uses memcpy for 16/32/64-bit loads/stores)
+ *     and UBSan (uses memcpy for 16/32/64-bit integer and f32/f64 loads/stores)
  *   - Dynamic OS page-size check (<= 65536 B; covers 4 KiB x86-64,
  *     16 KiB Apple Silicon, and 64 KiB ARM64/Win32 granularity)
  *
@@ -93,6 +94,16 @@
 #  endif
 #endif
 
+#ifndef ZC_MMU_COLD_NOINLINE
+#  if defined(__GNUC__) || defined(__clang__)
+#    define ZC_MMU_COLD_NOINLINE __attribute__((cold, noinline))
+#  elif defined(_MSC_VER)
+#    define ZC_MMU_COLD_NOINLINE __declspec(noinline)
+#  else
+#    define ZC_MMU_COLD_NOINLINE
+#  endif
+#endif
+
 #define ZC_MMU_UNDERFLOW_GUARD ((size_t)65536u)                /* 64 KiB below base */
 #define ZC_MMU_RESERVE_SIZE    ((size_t)UINT64_C(4295032832))  /* 4 GiB + 64 KiB */
 #define ZC_MMU_TOTAL_RESERVE   (ZC_MMU_UNDERFLOW_GUARD + ZC_MMU_RESERVE_SIZE)
@@ -112,7 +123,7 @@ static ZC_MMU_MAYBE_UNUSED volatile uintptr_t g_zc_mmu_hi = 0u;
 #if defined(_WIN32)
 static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_veh_installed = 0;
 
-static LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS ep) {
+static ZC_MMU_COLD_NOINLINE LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS ep) {
     if (ep != NULL && ep->ExceptionRecord != NULL &&
         ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
         ep->ExceptionRecord->NumberParameters >= 2) {
@@ -134,7 +145,7 @@ static LONG CALLBACK zc_mmu_veh_handler(PEXCEPTION_POINTERS ep) {
 #else
 static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_sig_installed = 0;
 
-static void zc_mmu_sig_handler(int sig, siginfo_t *si, void *ucontext) {
+static ZC_MMU_COLD_NOINLINE void zc_mmu_sig_handler(int sig, siginfo_t *si, void *ucontext) {
     (void)ucontext;
     uintptr_t addr = si ? (uintptr_t)si->si_addr : 0u;
     uintptr_t lo = g_zc_mmu_lo;
@@ -180,7 +191,7 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NORETURN void zc_mmu_trap(void) {
     zc_mmu_arena_fail("zclang runtime trap: flat runtime guard fault\n");
 }
 
-static ZC_MMU_MAYBE_UNUSED void zc_mmu_arena_close(void) {
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_close(void) {
     if (zc_mmu_arena_base_ptr == NULL) {
         return;
     }
@@ -198,7 +209,7 @@ static ZC_MMU_MAYBE_UNUSED void zc_mmu_arena_close(void) {
 #endif
 }
 
-static ZC_MMU_MAYBE_UNUSED void zc_mmu_arena_init_sized(uint32_t stack_bytes, uint32_t heap_bytes) {
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init_sized(uint32_t stack_bytes, uint32_t heap_bytes) {
     if (zc_mmu_arena_base_ptr != NULL) {
         zc_mmu_arena_close();
     }
@@ -281,11 +292,11 @@ static ZC_MMU_MAYBE_UNUSED void zc_mmu_arena_init_sized(uint32_t stack_bytes, ui
 #endif
 }
 
-static ZC_MMU_MAYBE_UNUSED void zc_mmu_arena_init(void) {
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init(void) {
     zc_mmu_arena_init_sized((uint32_t)ZC_MMU_STACK_SIZE, (uint32_t)ZC_MMU_HEAP_SIZE);
 }
 
-static ZC_MMU_MAYBE_UNUSED uint32_t zc_mmu_arena_grow_heap(uint32_t cur_end, uint32_t new_end) {
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE uint32_t zc_mmu_arena_grow_heap(uint32_t cur_end, uint32_t new_end) {
     if (zc_mmu_arena_base_ptr == NULL || new_end <= cur_end ||
         (cur_end & 0xFFFFu) != 0u || (new_end & 0xFFFFu) != 0u ||
         (uint64_t)new_end > UINT64_C(0xFFFF0000)) {
@@ -396,6 +407,46 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_st_u32_off(uint8_t * ZC_RESTRICT b, uint32_t of
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_st_u64_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, uint64_t v) {
+    memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
+}
+
+ZC_MMU_ALWAYS_INLINE float zc_mmu_ld_f32(const uint8_t * ZC_RESTRICT b, uint32_t off) {
+    float v;
+    memcpy(&v, b + (uint64_t)off, sizeof(v));
+    return v;
+}
+
+ZC_MMU_ALWAYS_INLINE double zc_mmu_ld_f64(const uint8_t * ZC_RESTRICT b, uint32_t off) {
+    double v;
+    memcpy(&v, b + (uint64_t)off, sizeof(v));
+    return v;
+}
+
+ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f32(uint8_t * ZC_RESTRICT b, uint32_t off, float v) {
+    memcpy(b + (uint64_t)off, &v, sizeof(v));
+}
+
+ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f64(uint8_t * ZC_RESTRICT b, uint32_t off, double v) {
+    memcpy(b + (uint64_t)off, &v, sizeof(v));
+}
+
+ZC_MMU_ALWAYS_INLINE float zc_mmu_ld_f32_off(const uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp) {
+    float v;
+    memcpy(&v, b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), sizeof(v));
+    return v;
+}
+
+ZC_MMU_ALWAYS_INLINE double zc_mmu_ld_f64_off(const uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp) {
+    double v;
+    memcpy(&v, b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), sizeof(v));
+    return v;
+}
+
+ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f32_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, float v) {
+    memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
+}
+
+ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f64_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, double v) {
     memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
 }
 

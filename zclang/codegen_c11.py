@@ -3260,14 +3260,17 @@ class _C11Codegen:
             "#  define ZC_MAYBE_UNUSED __attribute__((unused))",
             "#  define ZC_COLD_NOINLINE __attribute__((cold, noinline))",
             "#  define ZC_NOINLINE __attribute__((noinline))",
+            "#  define ZC_ALWAYS_INLINE inline __attribute__((always_inline))",
             "#elif defined(_MSC_VER)",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE __declspec(noinline)",
             "#  define ZC_NOINLINE __declspec(noinline)",
+            "#  define ZC_ALWAYS_INLINE __forceinline",
             "#else",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE",
             "#  define ZC_NOINLINE",
+            "#  define ZC_ALWAYS_INLINE inline",
             "#endif",
             "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L && !defined(__cplusplus)",
             "#  define ZC_RESTRICT restrict",
@@ -4726,6 +4729,12 @@ class _C11Codegen:
             and self.backend != "compcert"
         )
 
+        f_attrs = getattr(fdef, "attrs", ()) or ()
+        has_noinline = any(a.name == "noinline" for a in f_attrs)
+        has_always_inline = any(
+            a.name == "always_inline" or (a.name == "inline" and any(ar.value == "always" for ar in a.args))
+            for a in f_attrs
+        )
         rec_stmts_25 = self._count_ast_stmts(fdef.body, 25)
         use_inline = memo_split or (
             not self._cur_is_recursive
@@ -4737,12 +4746,26 @@ class _C11Codegen:
                 or (not needs_reg and rec_stmts_25 <= 8)
             )
         )
-        inline_kw = "inline " if use_inline else ""
-        noinline_kw = (
-            "ZC_NOINLINE "
-            if (fdef.name == "main" and not self.lib_mode and self.backend != "compcert")
-            else ""
-        )
+        if has_noinline and self.backend != "compcert":
+            noinline_kw = "ZC_NOINLINE "
+            inline_kw = ""
+        elif (
+            has_always_inline
+            and not self._cur_is_recursive
+            and fdef.name != "main"
+            and fdef.extern_abi is None
+            and fdef.name not in self._first_class_fns
+            and self.backend != "compcert"
+        ):
+            noinline_kw = ""
+            inline_kw = "ZC_ALWAYS_INLINE "
+        else:
+            inline_kw = "inline " if use_inline else ""
+            noinline_kw = (
+                "ZC_NOINLINE "
+                if (fdef.name == "main" and not self.lib_mode and self.backend != "compcert")
+                else ""
+            )
         sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
         self._fn_protos.append(sig + ";")
 
@@ -16957,7 +16980,7 @@ class _C11Codegen:
             a2 = self._emit_expr(expr.args[2])
             return f"zc_mmu_memcmp(zc_mmu_b, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}))"
 
-        if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64"):
+        if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
             self.uses_mmu_arena = True
             res = self._resolve_mmu_addr_disp(expr.args[0])
             if res is not None:
@@ -16966,7 +16989,7 @@ class _C11Codegen:
             off_c = self._emit_expr(expr.args[0])
             return f"zc_{bname}(zc_mmu_b, (uint32_t)({off_c}))"
 
-        if bname in ("mmu_st_u8", "mmu_st_u16", "mmu_st_u32", "mmu_st_u64"):
+        if bname in ("mmu_st_u8", "mmu_st_u16", "mmu_st_u32", "mmu_st_u64", "mmu_st_f32", "mmu_st_f64"):
             self.uses_mmu_arena = True
             res = self._resolve_mmu_addr_disp(expr.args[0])
             if res is not None:

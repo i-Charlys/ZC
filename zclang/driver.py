@@ -1579,7 +1579,7 @@ def build_cc_compile_flags(
             f"-I{eff_csrc}",
         ]
     )
-    if tiny:
+    if tiny or (cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0"):
         flags.extend(["-ffunction-sections", "-fdata-sections"])
     if cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0":
         # ZC follows exact non-trapping IEEE-754 semantics (like Rust/LLVM/Zig:
