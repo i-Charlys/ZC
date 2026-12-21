@@ -629,6 +629,47 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
     }
 }
 
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_bytecopy_overlap(uint8_t *d, const uint8_t *s, size_t total) {
+    if (d > s) {
+        size_t off = (size_t)(d - s);
+        if (off == 1u) {
+            memset(d, s[0], total);
+            return;
+        }
+        if (off < 16u && total >= 32u) {
+            for (size_t k = 0u; k < off; k++) {
+                d[k] = s[k];
+            }
+            size_t period = off;
+            while (period < 16u) {
+                memcpy(d + period, d, period);
+                period <<= 1;
+            }
+            size_t i = period;
+            for (; i + 16u <= total; i += 16u) {
+                memcpy(d + i, d + i - period, 16u);
+            }
+            for (; i < total; i++) {
+                d[i] = d[i - period];
+            }
+            return;
+        }
+        if (off >= 16u) {
+            size_t i = 0u;
+            for (; i + 16u <= total; i += 16u) {
+                memcpy(d + i, s + i, 16u);
+            }
+            for (; i < total; i++) {
+                d[i] = s[i];
+            }
+            return;
+        }
+    }
+    for (size_t i = 0u; i < total; i++) {
+        d[i] = s[i];
+    }
+}
+
 ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst, uint32_t src, uint64_t n) {
     if (n == 0u) {
         return;
@@ -652,20 +693,14 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst,
             else { d[0] = s[0]; }
             return;
         }
-        for (size_t i = 0u; i + 16u <= total; i += 16u) {
-            memcpy(d + i, s + i, 16u);
+        if (total <= 32u) {
+            memcpy(d, s, 16u);
+            memcpy(d + total - 16u, s + total - 16u, 16u);
+            return;
         }
-        memcpy(d + total - 16u, s + total - 16u, 16u);
+        memcpy(d, s, total);
     } else {
-        size_t i = 0u;
-        if (dst > src && (size_t)(dst - src) >= 16u) {
-            for (; i + 16u <= total; i += 16u) {
-                memcpy(d + i, s + i, 16u);
-            }
-        }
-        for (; i < total; i++) {
-            d[i] = s[i];
-        }
+        zc_mmu_bytecopy_overlap(d, s, total);
     }
 }
 

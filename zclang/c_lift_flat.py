@@ -986,57 +986,72 @@ fn _zc_flat_floor(x: f64) -> f64 {
     return d
 }
 
-fn _zc_bu_zero(a: &u32[128]) {
-    for i in 0..128 {
-        a[i] = 0u32
+fn _zc_bu_zero(a: &u32[129]) {
+    a[128] = 0u32
+}
+
+fn _zc_bu_set_u64(a: &u32[129], v: u64) {
+    if v == 0u64 {
+        a[128] = 0u32
+        return
+    }
+    a[0] = u32(v & 0xFFFFFFFFu64)
+    hi: u32 := u32(v >> 32u64)
+    if hi != 0u32 {
+        a[1] = hi
+        a[128] = 2u32
+    } else {
+        a[128] = 1u32
     }
 }
 
-fn _zc_bu_is_zero(a: &u32[128]) -> bool {
-    for i in 0..128 {
-        if a[i] != 0u32 { return false }
-    }
-    return true
+fn _zc_bu_is_zero(a: &u32[129]) -> bool {
+    return a[128] == 0u32
 }
 
-fn _zc_bu_copy(dst: &u32[128], src: &u32[128]) {
-    for i in 0..128 {
+fn _zc_bu_copy(dst: &u32[129], src: &u32[129]) {
+    n: i64 := i64(src[128])
+    for i in 0..n {
         dst[i] = src[i]
     }
+    dst[128] = src[128]
 }
 
-fn _zc_bu_bitlen(a: &u32[128]) -> i64 {
-    for k in 0..128 {
-        idx: i64 := 127i64 - i64(k)
-        w: u32 := a[idx]
-        if w != 0u32 {
-            bl: i64 := 0i64
-            tmp: u32 := w
-            for _b in 0..32 {
-                if tmp == 0u32 { stop }
-                tmp = tmp >> 1u32
-                bl = bl + 1i64
-            }
-            return idx * 32i64 + bl
-        }
+fn _zc_bu_bitlen(a: &u32[129]) -> i64 {
+    n: i64 := i64(a[128])
+    if n == 0i64 { return 0i64 }
+    idx: i64 := n - 1i64
+    tmp: u32 := a[idx]
+    bl: i64 := 0i64
+    for _b in 0..32 {
+        if tmp == 0u32 { stop }
+        tmp = tmp >> 1u32
+        bl = bl + 1i64
     }
-    return 0i64
+    return idx * 32i64 + bl
 }
 
-fn _zc_bu_cmp(a: &u32[128], b: &u32[128]) -> i32 {
-    for k in 0..128 {
-        idx: i64 := 127i64 - i64(k)
+fn _zc_bu_cmp(a: &u32[129], b: &u32[129]) -> i32 {
+    na: u32 := a[128]
+    nb: u32 := b[128]
+    if na > nb { return 1i32 }
+    if na < nb { return -1i32 }
+    n: i64 := i64(na)
+    for k in 0..n {
+        idx: i64 := n - 1i64 - k
         if a[idx] > b[idx] { return 1i32 }
         if a[idx] < b[idx] { return -1i32 }
     }
     return 0i32
 }
 
-fn _zc_bu_sub(a: &u32[128], b: &u32[128]) {
+fn _zc_bu_sub(a: &u32[129], b: &u32[129]) {
+    na: i64 := i64(a[128])
+    nb: i64 := i64(b[128])
     borrow: u64 := 0u64
-    for i in 0..128 {
+    for i in 0..na {
         av: u64 := u64(a[i])
-        bv: u64 := u64(b[i]) +% borrow
+        bv: u64 := ((i < nb) ? u64(b[i]) : 0u64) +% borrow
         if av < bv {
             a[i] = u32((av +% 4294967296u64) -% bv)
             borrow = 1u64
@@ -1045,19 +1060,35 @@ fn _zc_bu_sub(a: &u32[128], b: &u32[128]) {
             borrow = 0u64
         }
     }
+    for _t in 0..128 {
+        if na <= 0i64 || a[na - 1i64] != 0u32 { stop }
+        na = na - 1i64
+    }
+    a[128] = u32(na)
 }
 
-fn _zc_bu_mul_add_u32(a: &u32[128], mul: u32, add_v: u32) {
+fn _zc_bu_mul_add_u32(a: &u32[129], mul: u32, add_v: u32) {
+    n: i64 := i64(a[128])
     carry: u64 := u64(add_v)
     m64: u64 := u64(mul)
-    for i in 0..128 {
+    for i in 0..n {
         prod: u64 := u64(a[i]) *% m64 +% carry
         a[i] = u32(prod & 0xFFFFFFFFu64)
         carry = prod >> 32u64
     }
+    if carry != 0u64 && n < 128i64 {
+        a[n] = u32(carry)
+        n = n + 1i64
+    }
+    for _t in 0..128 {
+        if n <= 0i64 || a[n - 1i64] != 0u32 { stop }
+        n = n - 1i64
+    }
+    a[128] = u32(n)
 }
 
-fn _zc_bu_mul_pow10(a: &u32[128], exp10: i64) {
+fn _zc_bu_mul_pow10(a: &u32[129], exp10: i64) {
+    if a[128] == 0u32 { return }
     rem: i64 := exp10
     for _c in 0..160 {
         if rem < 9i64 { stop }
@@ -1075,30 +1106,39 @@ fn _zc_bu_mul_pow10(a: &u32[128], exp10: i64) {
     }
 }
 
-fn _zc_bu_div_u32(a: &u32[128], d: u32) -> u32 {
+fn _zc_bu_div_u32(a: &u32[129], d: u32) -> u32 {
+    n: i64 := i64(a[128])
     rem: u64 := 0u64
     d64: u64 := u64(d)
-    for k in 0..128 {
-        idx: i64 := 127i64 - i64(k)
+    for k in 0..n {
+        idx: i64 := n - 1i64 - k
         cur: u64 := (rem << 32u64) | u64(a[idx])
         q: u64 := cur / d64
         rem = cur -% (q *% d64)
         a[idx] = u32(q)
     }
+    for _t in 0..128 {
+        if n <= 0i64 || a[n - 1i64] != 0u32 { stop }
+        n = n - 1i64
+    }
+    a[128] = u32(n)
     return u32(rem)
 }
 
-fn _zc_bu_shl(a: &u32[128], shift: i64) {
-    if shift <= 0i64 { return }
+fn _zc_bu_shl(a: &u32[129], shift: i64) {
+    n: i64 := i64(a[128])
+    if n == 0i64 || shift <= 0i64 { return }
     wshift: i64 := shift / 32i64
     bshift: u32 := u32(shift % 32i64)
     if wshift >= 128i64 {
-        _zc_bu_zero(a)
+        a[128] = 0u32
         return
     }
+    new_n: i64 := n + wshift
+    if new_n > 128i64 { new_n = 128i64 }
     if wshift > 0i64 {
-        for k in 0..128 {
-            dst: i64 := 127i64 - i64(k)
+        for k in 0..new_n {
+            dst: i64 := new_n - 1i64 - k
             src: i64 := dst - wshift
             if src >= 0i64 { a[dst] = a[src] } else { a[dst] = 0u32 }
         }
@@ -1106,25 +1146,39 @@ fn _zc_bu_shl(a: &u32[128], shift: i64) {
     if bshift > 0u32 {
         rshift: u32 := 32u32 -% bshift
         carry: u32 := 0u32
-        for i in 0..128 {
+        for i in 0..new_n {
             cur: u32 := a[i]
             a[i] = (cur << bshift) | carry
             carry = cur >> rshift
         }
+        if carry != 0u32 && new_n < 128i64 {
+            a[new_n] = carry
+            new_n = new_n + 1i64
+        }
     }
+    for _t in 0..128 {
+        if new_n <= 0i64 || a[new_n - 1i64] != 0u32 { stop }
+        new_n = new_n - 1i64
+    }
+    a[128] = u32(new_n)
 }
 
-fn _zc_bu_shr1(a: &u32[128]) {
+fn _zc_bu_shr1(a: &u32[129]) {
+    n: i64 := i64(a[128])
     carry: u32 := 0u32
-    for k in 0..128 {
-        idx: i64 := 127i64 - i64(k)
+    for k in 0..n {
+        idx: i64 := n - 1i64 - k
         cur: u32 := a[idx]
         a[idx] = (cur >> 1u32) | carry
         carry = cur << 31u32
     }
+    if n > 0i64 && a[n - 1i64] == 0u32 {
+        n = n - 1i64
+    }
+    a[128] = u32(n)
 }
 
-fn _zc_bu_div_digit(rem: &u32[128], den: &u32[128]) -> u8 {
+fn _zc_bu_div_digit(rem: &u32[129], den: &u32[129]) -> u8 {
     _zc_bu_mul_add_u32(rem, 10u32, 0u32)
     d: u8 := 0u8
     for _t in 0..9 {
@@ -1135,15 +1189,15 @@ fn _zc_bu_div_digit(rem: &u32[128], den: &u32[128]) -> u8 {
     return d
 }
 
-fn _zc_bu_round_bits(sign: u64, num: &u32[128], den: &u32[128]) -> f64 {
+fn _zc_bu_round_bits(sign: u64, num: &u32[129], den: &u32[129]) -> f64 {
     bl_n: i64 := _zc_bu_bitlen(num)
     bl_d: i64 := _zc_bu_bitlen(den)
     if bl_n == 0i64 { return f64_from_bits(sign) }
     e2: i64 := bl_n - bl_d
     if e2 > 1025i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
     if e2 < -1076i64 { return f64_from_bits(sign) }
-    lhs: u32[128] := [0; 128]
-    rhs: u32[128] := [0; 128]
+    lhs: u32[129] := [0; 129]
+    rhs: u32[129] := [0; 129]
     _zc_bu_copy(&lhs, num)
     _zc_bu_copy(&rhs, den)
     if e2 < 0i64 { _zc_bu_shl(&lhs, -e2) } else if e2 > 0i64 { _zc_bu_shl(&rhs, e2) }
@@ -1151,12 +1205,12 @@ fn _zc_bu_round_bits(sign: u64, num: &u32[128], den: &u32[128]) -> f64 {
     if e2_exact >= 1024i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
     if e2_exact < -1075i64 { return f64_from_bits(sign) }
     scale_pow: i64 := (e2_exact >= -1022i64) ? (52i64 - e2_exact) : 1074i64
-    num_s: u32[128] := [0; 128]
-    den_s: u32[128] := [0; 128]
+    num_s: u32[129] := [0; 129]
+    den_s: u32[129] := [0; 129]
     _zc_bu_copy(&num_s, num)
     _zc_bu_copy(&den_s, den)
     if scale_pow > 0i64 { _zc_bu_shl(&num_s, scale_pow) } else if scale_pow < 0i64 { _zc_bu_shl(&den_s, -scale_pow) }
-    d_sh: u32[128] := [0; 128]
+    d_sh: u32[129] := [0; 129]
     _zc_bu_copy(&d_sh, &den_s)
     _zc_bu_shl(&d_sh, 52i64)
     q: u64 := 0u64
@@ -1185,7 +1239,7 @@ fn _zc_bu_round_bits(sign: u64, num: &u32[128], den: &u32[128]) -> f64 {
     return f64_from_bits(sign | q)
 }
 
-// shortcut: single exact BigUInt path (0 B .rodata, no 10 KiB Eisel-Lemire LUT); add Eisel-Lemire fast-path if strtod becomes hot
+// Clinger (PLDI 1990) exact IEEE-754 fast-path + normalized-length exact BigUInt fallback (0 B .rodata)
 #[noinline]
 fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u32, endptr: u32) -> f64 {
     i: u32 := 0u32
@@ -1416,9 +1470,22 @@ fn _zc_flat_strtod(m: &_ZcFlatMem, nptr: u32, endptr: u32) -> f64 {
     }
     if exp10 + ndig > 310i64 { return f64_from_bits(sign | 0x7FF0000000000000u64) }
     if exp10 + ndig < -326i64 { return f64_from_bits(sign) }
-    num: u32[128] := [0; 128]
-    den: u32[128] := [0; 128]
-    den[0] = 1u32
+    if !sticky_nz && ndig <= 15i64 && exp10 >= -22i64 && exp10 <= 22i64 {
+        m64: u64 := 0u64
+        for fi in 0..ndig {
+            m64 = m64 *% 10u64 +% u64(digs[fi])
+        }
+        p10: f64 := 1.0
+        ae: i64 := (exp10 < 0i64) ? -exp10 : exp10
+        for _p in 0..ae {
+            p10 = p10 * 10.0
+        }
+        mag: f64 := (exp10 >= 0i64) ? (f64(m64) * p10) : (f64(m64) / p10)
+        return f64_from_bits(sign | f64_to_bits(mag))
+    }
+    num: u32[129] := [0; 129]
+    den: u32[129] := [0; 129]
+    _zc_bu_set_u64(&den, 1u64)
     pos: i64 := 0i64
     for _ch in 0..90 {
         if pos >= ndig { stop }
@@ -1478,13 +1545,12 @@ fn _zc_flat_fmt_f64(buf: &FmtBuf, val_in: f64, prec: i64, mode: i32) -> bool {
     e2: i64 := (exp_raw == 0i64) ? -1074i64 : (exp_raw - 1075i64)
     int_digs: u8[320] := [0u8; 320]
     int_len: i64 := 0i64
-    rem: u32[128] := [0; 128]
-    den: u32[128] := [0; 128]
-    den[0] = 1u32
+    rem: u32[129] := [0; 129]
+    den: u32[129] := [0; 129]
+    _zc_bu_set_u64(&den, 1u64)
     if e2 >= 0i64 {
-        val_b: u32[128] := [0; 128]
-        val_b[0] = u32(mant & 0xFFFFFFFFu64)
-        val_b[1] = u32(mant >> 32u64)
+        val_b: u32[129] := [0; 129]
+        _zc_bu_set_u64(&val_b, mant)
         _zc_bu_shl(&val_b, e2)
         rev: u8[320] := [0u8; 320]
         rlen: i64 := 0i64
@@ -1517,8 +1583,7 @@ fn _zc_flat_fmt_f64(buf: &FmtBuf, val_in: f64, prec: i64, mode: i32) -> bool {
         for k in 0..rlen2 { int_digs[k] = rev2[rlen2 - 1i64 - k] }
         _zc_bu_shl(&den, sh)
         rem_u: u64 := (sh >= 53i64) ? mant : (mant & ((1u64 << u64(sh)) -% 1u64))
-        rem[0] = u32(rem_u & 0xFFFFFFFFu64)
-        rem[1] = u32(rem_u >> 32u64)
+        _zc_bu_set_u64(&rem, rem_u)
     }
     if !is_e && !is_g {
         frac_d: u8[68] := [0u8; 68]
@@ -1592,6 +1657,15 @@ fn _zc_flat_fmt_f64(buf: &FmtBuf, val_in: f64, prec: i64, mode: i32) -> bool {
         }
     } else {
         exp10 = -1i64
+        bl_r: i64 := _zc_bu_bitlen(&rem)
+        gap: i64 := (-e2) - bl_r
+        if gap > 3i64 {
+            skip: i64 := (gap * 78913i64) >> 18i64
+            if skip > 0i64 {
+                _zc_bu_mul_pow10(&rem, skip)
+                exp10 = exp10 - skip
+            }
+        }
         for _lz in 0..340 {
             d0: u8 := _zc_bu_div_digit(&rem, &den)
             if d0 != 0u8 {
@@ -5797,6 +5871,53 @@ class _FlatFnEmitter:
             return None
         return (vname, c0.op, max_step, end_nm)
 
+    def _match_aara_while_leading_exit(
+        self, stmt: CWhile
+    ) -> Optional[Tuple[str, str, int, Optional[str], CIf, List[CStmt]]]:
+        """Match `while (pure_cond) { if (v >= end) { ...; goto/return/break; } rest... }`."""
+        if self.goto_sm_lbl is not None or not isinstance(stmt.body, CBlock):
+            return None
+        stmts = stmt.body.stmts
+        if len(stmts) < 2 or not isinstance(stmts[0], CIf):
+            return None
+        exit_if = stmts[0]
+        if exit_if.else_branch is not None:
+            return None
+        ec = exit_if.cond
+        if not (isinstance(ec, CBinOp) and ec.op in (">=", ">") and isinstance(ec.left, CIdent)):
+            return None
+        tb_stmts = exit_if.then_branch.stmts if isinstance(exit_if.then_branch, CBlock) else [exit_if.then_branch]
+        if not tb_stmts or not isinstance(tb_stmts[-1], (CReturn, CGoto, CBreak)):
+            return None
+        if _collect_local_mutated_vars(CExprStmt(stmt.cond)):
+            return None
+        if any(isinstance(e, CCall) for e in _walk_exprs(CExprStmt(stmt.cond))):
+            return None
+
+        def _has_direct_break(node: Optional[CStmt]) -> bool:
+            if node is None:
+                return False
+            if isinstance(node, CBreak):
+                return True
+            if isinstance(node, CBlock):
+                return any(_has_direct_break(x) for x in node.stmts)
+            if isinstance(node, CIf):
+                return _has_direct_break(node.then_branch) or _has_direct_break(node.else_branch)
+            return False
+
+        rest = list(stmts[1:])
+        if any(_has_direct_break(s) for s in rest):
+            return None
+        if any(_has_direct_break(s) for s in tb_stmts[:-1]):
+            return None
+        loop_op = "<" if ec.op == ">=" else "<="
+        synth = CWhile(CBinOp(loop_op, ec.left, ec.right), CBlock(rest))
+        mp = self._match_aara_while_multipath(synth)
+        if mp is None:
+            return None
+        vname, _, max_step, end_nm = mp
+        return (vname, loop_op, max_step, end_nm, exit_if, rest)
+
     def _emit_load_scalar(self, addr: str, ty: CType) -> Tuple[str, str]:
         if ty.ptr_depth == 0 and (ty.array_dims or ty.kind in ("struct", "union")):
             return addr, "u32"
@@ -6815,6 +6936,64 @@ class _FlatFnEmitter:
                         out.append("}")
                         if needs_sp:
                             out.append(f"_m.sp = {lpsp}")
+                        return out
+                aara_le = self._match_aara_while_leading_exit(stmt)
+                if aara_le is not None:
+                    le_vname, le_op, le_max_step, le_end_nm, le_exit_if, le_rest = aara_le
+                    self.pre = []
+                    cv, ct = self._emit_expr(stmt.cond)
+                    c_pre = list(self.pre)
+                    self.pre = []
+                    ev_c, et_c = self._emit_expr(le_exit_if.cond)
+                    e_pre = list(self.pre)
+                    self.pre = []
+                    if not c_pre and not e_pre:
+                        cond_b = self._coerce(cv, ct, "bool")
+                        exit_cond_b = self._coerce(ev_c, et_c, "bool")
+                        le_var = self.vars[le_vname]
+                        _max_ty = {"i32": 2147483647, "u32": 0xFFFFFFFF, "i64": 0x7FFFFFFFFFFFFFFF, "u64": 0xFFFFFFFFFFFFFFFF}
+                        lp_lbl = self.L.fresh("_wll")
+                        lpsp = self.L.fresh("_wlsp")
+                        loop_inner = []
+                        saved_inc = self._aara_inc_var
+                        self._aara_inc_var = le_vname
+                        try:
+                            with self._var_scope():
+                                self.switch_stack.append("")
+                                self.loop_stack.append(lp_lbl)
+                                for s_sub in le_rest:
+                                    for sl in self._emit_stmt(s_sub):
+                                        loop_inner.append(f"    {sl}")
+                                self.loop_stack.pop()
+                                self.switch_stack.pop()
+                        finally:
+                            self._aara_inc_var = saved_inc
+                        needs_sp = any("_zc_flat_alloca(" in sl for sl in loop_inner)
+                        end_zc = (
+                            self.vars[le_end_nm].zc_name
+                            if le_end_nm is not None
+                            else f"{self.L.layout.eval_const(le_exit_if.cond.right)}{le_var.zc_type}"
+                        )
+                        out = []
+                        if le_end_nm is not None and (le_op == "<=" or le_max_step > 1):
+                            guard_lim = _max_ty[le_var.zc_type] - le_max_step
+                            out.append(f"if {end_zc} > {guard_lim}{le_var.zc_type} {{ mmu_trap() }}")
+                        if needs_sp:
+                            out.append(f"{lpsp}: u32 := _m.sp")
+                        out.append(f"{lp_lbl}: while {le_var.zc_name} {le_op} {end_zc} && ({cond_b}) {{")
+                        if needs_sp:
+                            out.append(f"    _m.sp = {lpsp}")
+                        out.extend(loop_inner)
+                        out.append("}")
+                        if needs_sp:
+                            out.append(f"_m.sp = {lpsp}")
+                        tb_stmts = le_exit_if.then_branch.stmts if isinstance(le_exit_if.then_branch, CBlock) else [le_exit_if.then_branch]
+                        ep_stmts = tb_stmts[:-1] if isinstance(tb_stmts[-1], CBreak) else tb_stmts
+                        out.append(f"if ({exit_cond_b}) && ({cond_b}) {{")
+                        for s_ep in ep_stmts:
+                            for sl in self._emit_stmt(s_ep):
+                                out.append(f"    {sl}")
+                        out.append("}")
                         return out
             # Single-level AARA-bounded loop (16.7M cap, 0 outer counter, 0 inner fuel branch)
             lp_v = self.L.fresh("_lp")

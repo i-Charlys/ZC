@@ -2231,6 +2231,108 @@ int main(void) {
         assert oc.stdout == oz.stdout == ow.stdout, f"cJSON stdout mismatch:\nC={oc.stdout!r}\nZ={oz.stdout!r}\nW={ow.stdout!r}"
 
 
+def test_flat_m21_fast_overlap_strtod_and_leading_exit() -> None:
+    # 1. Overlapping forward byte-copy across periods & lengths
+    ov_src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+static void ov_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    while (n > 0u) {
+        *dst++ = *src++;
+        n--;
+    }
+}
+
+int main(void) {
+    const uint32_t periods[8] = {1u, 2u, 3u, 4u, 7u, 15u, 16u, 17u};
+    const uint32_t lens[8] = {1u, 7u, 16u, 31u, 32u, 33u, 64u, 137u};
+    uint8_t buf[256];
+    uint64_t h = 14695981039346656037ULL;
+    for (int pi = 0; pi < 8; pi++) {
+        uint32_t p = periods[pi];
+        for (int li = 0; li < 8; li++) {
+            uint32_t n = lens[li];
+            for (uint32_t k = 0u; k < 256u; k++) buf[k] = (uint8_t)(k * 37u + (uint32_t)pi * 13u + 5u);
+            ov_copy(buf + p, buf, n);
+            for (uint32_t k = 0u; k < p + n + 4u; k++) {
+                h ^= (uint64_t)buf[k];
+                h *= 1099511628211ULL;
+            }
+        }
+    }
+    printf("ov=%016llx\n", (unsigned long long)h);
+    return 0;
+}
+"""
+    _check_flat_parity("m21_fast_overlap_bytecopy", ov_src)
+
+    # 2. Leading-exit monotonic while loop (must eliminate 16777216u32 fuel loop)
+    le_src = r"""
+#include <stdint.h>
+#include <stdio.h>
+
+static int decode_ext(const uint8_t *buf, uint32_t len, uint32_t *out) {
+    const uint8_t *ip = buf;
+    const uint8_t *end = buf + len;
+    uint32_t acc = 0u;
+    uint8_t extra = 255u;
+    while (extra == 255u) {
+        if (ip >= end) {
+            goto err;
+        }
+        extra = *ip++;
+        acc += (uint32_t)extra;
+    }
+    *out = acc;
+    return 0;
+err:
+    *out = 9999u;
+    return -1;
+}
+
+int main(void) {
+    uint8_t ok1[4] = {255u, 255u, 17u, 99u};
+    uint8_t ok2[1] = {42u};
+    uint8_t bad[2] = {255u, 255u};
+    uint32_t o1 = 0u, o2 = 0u, o3 = 0u;
+    int r1 = decode_ext(ok1, 4u, &o1);
+    int r2 = decode_ext(ok2, 1u, &o2);
+    int r3 = decode_ext(bad, 2u, &o3);
+    printf("r1=%d:%u r2=%d:%u r3=%d:%u\n", r1, o1, r2, o2, r3, o3);
+    return 0;
+}
+"""
+    le_zc = lift_c_flat_source(le_src, filename="m21_le.c")
+    assert "16777216u32" not in le_zc, "expected leading-exit AARA proof to eliminate 16777216u32 fuel loop"
+    _check_flat_parity("m21_leading_exit_aara", le_src)
+
+    # 3. Exact IEEE-754 strtod (Clinger fast-path + normalized BigUInt + fmt_f64 bitlen skip)
+    fp_src = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    const char *cases[] = {
+        "0.1", "-0.0", "3.141592653589793", "1e22", "1e-22",
+        "9007199254740991", "1e23", "1e-23", "9007199254740993",
+        "5e-324", "2.2250738585072014e-308", "2.225073858507201e-308",
+        "1e-300", "1e300", "1.7976931348623157e308", "-1e-300"
+    };
+    char buf[128];
+    for (int i = 0; i < 16; i++) {
+        char *ep = NULL;
+        double v = strtod(cases[i], &ep);
+        snprintf(buf, sizeof(buf), "%1.15g|%1.17g|%.6e|%.6f", v, v, v, v);
+        printf("%d:%s\n", i, buf);
+    }
+    return 0;
+}
+"""
+    _check_flat_parity("m21_exact_strtod_fmt", fp_src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -2261,6 +2363,7 @@ def main() -> int:
         test_flat_m17_mmu_b_param_threading,
         test_flat_m19_bounded_partial_eval_struct_array,
         test_flat_m20_cjson_sscanf_float_and_size,
+        test_flat_m21_fast_overlap_strtod_and_leading_exit,
     ]
     for fn in tests:
         fn()
