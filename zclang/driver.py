@@ -984,10 +984,14 @@ def link_libs_for_compiler(compiler: str, *, target: Optional[str] = None) -> Li
             return []
         if "windows" in t_low or "mingw" in t_low:
             return ["-lm"]
+        if "linux" in t_low:
+            return ["-Wl,--as-needed", "-lpthread", "-lm"]
         return ["-lpthread", "-lm"]
     cc_stem = Path(compiler).stem.lower()
     if cc_stem in ("cl", "clang-cl"):
         return []
+    if sys.platform.startswith("linux") and cc_stem != "ccomp":
+        return ["-Wl,--as-needed", "-lpthread", "-lm"]
     return ["-lpthread", "-lm"]
 
 
@@ -1116,7 +1120,7 @@ def build_linker_tail_args(
             tail.extend(["-L", ld])
 
     for lb in deduped_libs:
-        tail.append(f"-l{lb}")
+        tail.append(lb if lb.startswith("-Wl,") else f"-l{lb}")
     return tail
 
 

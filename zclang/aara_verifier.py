@@ -5856,7 +5856,12 @@ class _FnBodyWalker:
         if ife.else_branch is None:
             # One-armed if: if it modifies vname negatively or continues without progressing, reject
             if p_then is None and (
-                self._mentions_assign(ife.then_block, vname)
+                (
+                    self._mentions_assign(ife.then_block, vname)
+                    and not self._all_assigns_monotone(
+                        ife.then_block, vname, direction, pos_step_vars=then_pos
+                    )
+                )
                 or (
                     not already_progressed
                     and self._contains_continue(ife.then_block, target_label=loop_label)
@@ -5891,7 +5896,12 @@ class _FnBodyWalker:
         if (
             p_then is None
             and (
-                self._mentions_assign(ife.then_block, vname)
+                (
+                    self._mentions_assign(ife.then_block, vname)
+                    and not self._all_assigns_monotone(
+                        ife.then_block, vname, direction, pos_step_vars=then_pos
+                    )
+                )
                 or (
                     not already_progressed
                     and self._contains_continue(ife.then_block, target_label=loop_label)
@@ -5900,7 +5910,12 @@ class _FnBodyWalker:
         ) or (
             p_else is None
             and (
-                self._mentions_assign(ife.else_branch, vname)
+                (
+                    self._mentions_assign(ife.else_branch, vname)
+                    and not self._all_assigns_monotone(
+                        ife.else_branch, vname, direction, pos_step_vars=pos_step_vars
+                    )
+                )
                 or (
                     not already_progressed
                     and self._contains_continue(ife.else_branch, target_label=loop_label)
@@ -6012,6 +6027,19 @@ class _FnBodyWalker:
         if isinstance(node, (RegionExpr, RawBlockExpr)):
             return _FnBodyWalker._all_assigns_monotone(node.body, vname, direction, pos_step_vars=pos_step_vars)
         if isinstance(node, IfExpr):
+            then_pos = pos_step_vars
+            if (
+                isinstance(node.cond, BinExpr)
+                and isinstance(node.cond.left, IdentExpr)
+                and isinstance(node.cond.right, LitExpr)
+                and node.cond.right.kind == "int"
+                and isinstance(node.cond.right.value, int)
+            ):
+                _s_nm = node.cond.left.name
+                _rv = node.cond.right.value
+                if (node.cond.op == ">" and _rv >= 0) or (node.cond.op == ">=" and _rv >= 1):
+                    if not _FnBodyWalker._mentions_assign(node.then_block, _s_nm):
+                        then_pos = (set(pos_step_vars) if pos_step_vars is not None else set()) | {_s_nm}
             return (
                 all(
                     (ci.is_decl or ci.name != vname)
@@ -6019,7 +6047,7 @@ class _FnBodyWalker:
                     for ci in node.cond_inits
                 )
                 and _FnBodyWalker._all_assigns_monotone(node.cond, vname, direction, pos_step_vars=pos_step_vars)
-                and _FnBodyWalker._all_assigns_monotone(node.then_block, vname, direction, pos_step_vars=pos_step_vars)
+                and _FnBodyWalker._all_assigns_monotone(node.then_block, vname, direction, pos_step_vars=then_pos)
                 and (
                     node.else_branch is None
                     or _FnBodyWalker._all_assigns_monotone(node.else_branch, vname, direction, pos_step_vars=pos_step_vars)

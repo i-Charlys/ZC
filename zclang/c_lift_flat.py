@@ -3667,7 +3667,7 @@ class _FlatFnEmitter:
                     and not any(isinstance(s, (CGoto, CGotoExpr)) for s in _all_st)
                 )
                 _is_small_tail_cln = (
-                    len(_all_st) <= 24
+                    len(_all_st) <= 32
                     and _no_heavy_calls
                     and _no_mem_agg
                     and not any(isinstance(s, (CWhile, CDoWhile, CFor)) for s in _all_st)
@@ -3901,21 +3901,22 @@ class _FlatFnEmitter:
             for nm, old_z in saved_names.items():
                 self.vars[nm].zc_name = old_z
 
-        # Pattern B: Right-linear unsigned accumulator recursion:
+        # Pattern B: Right-linear additive accumulator recursion:
         #   if (p == 0/NULL) return 0;
-        #   return K + f(a) + f(b);   (any parenthesization, ret_zc in {u32, u64})
+        #   [T a = f(arg0);] [T b = f(arg1);]
+        #   return K + expr(p) + f(arg0) + f(arg1);  (ret_zc in {u32, u64, i32, i64})
         if (
-            self.ret_zc in ("u32", "u64")
-            and len(stmts) == 2
+            self.ret_zc in ("u32", "u64", "i32", "i64")
+            and 2 <= len(stmts) <= 4
             and len(self.fn.params) == 1
             and (self.fn.name, 0) not in self.L.ref_scalar_params
             and (self.fn.name, 0) not in self.L.native_array_params
             and isinstance(stmts[0], CIf)
             and stmts[0].else_branch is None
-            and isinstance(stmts[1], CReturn)
-            and stmts[1].value is not None
+            and isinstance(stmts[-1], CReturn)
+            and stmts[-1].value is not None
         ):
-            s0, s1 = stmts[0], stmts[1]
+            s0, s_ret = stmts[0], stmts[-1]
             p0 = self.fn.params[0]
             p0_ty = self.vars[p0.name].zc_type
             cond0 = s0.cond
@@ -3933,76 +3934,117 @@ class _FlatFnEmitter:
                     or (isinstance(cond0.right, CIdent) and cond0.right.name == p0.name and _is_zero_or_null(cond0.left))
                 )
             ):
-                add_terms: List[CExpr] = []
-
-                def _flatten_add(e: CExpr) -> None:
-                    while isinstance(e, CCast):
-                        e = e.expr
-                    if isinstance(e, CBinOp) and e.op == "+":
-                        _flatten_add(e.left)
-                        _flatten_add(e.right)
-                    else:
-                        add_terms.append(e)
-
-                _flatten_add(s1.value)
-                rec_args: List[CExpr] = []
-                k_sum = 0
+                local_recs: Dict[str, CExpr] = {}
                 ok_b = True
-                for term in add_terms:
-                    if isinstance(term, CCall) and isinstance(term.callee, CIdent) and term.callee.name == fn_nm and len(term.args) == 1:
-                        if self._expr_is_load_cse_safe(term.args[0]):
-                            rec_args.append(term.args[0])
-                        else:
-                            ok_b = False
-                            break
+                for mid_s in stmts[1:-1]:
+                    if (
+                        isinstance(mid_s, CVarDecl)
+                        and not mid_s.is_static
+                        and isinstance(mid_s.init, CCall)
+                        and isinstance(mid_s.init.callee, CIdent)
+                        and mid_s.init.callee.name == fn_nm
+                        and len(mid_s.init.args) == 1
+                        and mid_s.name not in local_recs
+                        and mid_s.name != p0.name
+                        and self._expr_is_load_cse_safe(mid_s.init.args[0])
+                        and self.L.layout.scalar_zc_type(mid_s.type) == self.ret_zc
+                    ):
+                        local_recs[mid_s.name] = mid_s.init.args[0]
                     else:
-                        kv = self.L.layout.eval_const(term)
-                        if kv is not None and kv >= 0:
-                            k_sum += kv
+                        ok_b = False
+                        break
+
+                if ok_b:
+                    add_terms: List[CExpr] = []
+
+                    def _flatten_add(e: CExpr) -> None:
+                        while isinstance(e, CCast):
+                            e = e.expr
+                        if isinstance(e, CBinOp) and e.op == "+":
+                            _flatten_add(e.left)
+                            _flatten_add(e.right)
                         else:
-                            ok_b = False
-                            break
-                if ok_b and len(rec_args) == 2:
-                    cur_v = self.L.fresh("_tc_cur")
-                    acc_v = self.L.fresh("_tc_acc")
-                    rem_v = self.L.fresh("_tc_rem")
-                    lbl_v = self.L.fresh("_tcl")
-                    la_v = self.L.fresh("_tc_la")
-                    ra_v = self.L.fresh("_tc_ra")
-                    self.vars[p0.name].zc_name = cur_v
-                    try:
-                        self.pre = []
-                        lv_s, lv_t = self._emit_expr(rec_args[0])
-                        l_pre = list(self.pre)
-                        self.pre = []
-                        rv_s, rv_t = self._emit_expr(rec_args[1])
-                        r_pre = list(self.pre)
-                        self.pre = []
-                    finally:
-                        _restore_names()
-                    out_b = [
-                        f"    {cur_v}: {p0_ty} := {saved_names[p0.name]}",
-                        f"    {acc_v}: {self.ret_zc} := 0{self.ret_zc}",
-                        f"    {rem_v}: u64 := _zc_fuel",
-                        f"    {lbl_v}: while {rem_v} > 0u64 {{",
-                        f"        if {cur_v} == 0{p0_ty} {{ return {acc_v} }}",
-                    ]
-                    for pl in l_pre:
-                        out_b.append(f"        {pl}")
-                    out_b.append(f"        {la_v}: {p0_ty} := {self._coerce(lv_s, lv_t, p0_ty)}")
-                    for pl in r_pre:
-                        out_b.append(f"        {pl}")
-                    out_b.append(f"        {ra_v}: {p0_ty} := {self._coerce(rv_s, rv_t, p0_ty)}")
-                    if k_sum:
-                        out_b.append(f"        {acc_v} = {acc_v} +% {k_sum}{self.ret_zc}")
-                    out_b.append(f"        if {la_v} != 0{p0_ty} {{ {acc_v} = {acc_v} +% {_safe_id(fn_nm)}(_m, _zc_fuel - 1u64, {la_v}) }}")
-                    out_b.append(f"        {cur_v} = {ra_v}")
-                    out_b.append(f"        {rem_v} = {rem_v} - 1u64")
-                    out_b.append("    }")
-                    out_b.append(f"    if {cur_v} == 0{p0_ty} {{ return {acc_v} }}")
-                    out_b.append("    mmu_trap()")
-                    out_b.append(f"    return 0{self.ret_zc}")
-                    return out_b
+                            add_terms.append(e)
+
+                    _flatten_add(s_ret.value)
+                    rec_args: List[CExpr] = []
+                    used_locals: Set[str] = set()
+                    pure_terms: List[CExpr] = []
+                    k_sum = 0
+                    for term in add_terms:
+                        if isinstance(term, CCall) and isinstance(term.callee, CIdent) and term.callee.name == fn_nm and len(term.args) == 1:
+                            if self._expr_is_load_cse_safe(term.args[0]):
+                                rec_args.append(term.args[0])
+                            else:
+                                ok_b = False
+                                break
+                        elif isinstance(term, CIdent) and term.name in local_recs and term.name not in used_locals:
+                            used_locals.add(term.name)
+                            rec_args.append(local_recs[term.name])
+                        else:
+                            kv = self.L.layout.eval_const(term)
+                            if kv is not None and kv >= 0:
+                                k_sum += kv
+                            elif self._expr_is_load_cse_safe(term) and not any(
+                                isinstance(x, CCall) or (isinstance(x, CIdent) and x.name in local_recs)
+                                for x in _walk_exprs(CExprStmt(term))
+                            ):
+                                pure_terms.append(term)
+                            else:
+                                ok_b = False
+                                break
+                    if ok_b and len(rec_args) == 2 and used_locals == set(local_recs.keys()):
+                        cur_v = self.L.fresh("_tc_cur")
+                        acc_v = self.L.fresh("_tc_acc")
+                        rem_v = self.L.fresh("_tc_rem")
+                        lbl_v = self.L.fresh("_tcl")
+                        la_v = self.L.fresh("_tc_la")
+                        ra_v = self.L.fresh("_tc_ra")
+                        # shortcut: reassociating signed `+` assumes no intermediate signed overflow; traps remain checked.
+                        add_op = "+%" if self.ret_zc.startswith("u") else "+"
+                        self.vars[p0.name].zc_name = cur_v
+                        pure_emitted: List[Tuple[List[str], str]] = []
+                        try:
+                            self.pre = []
+                            lv_s, lv_t = self._emit_expr(rec_args[0])
+                            l_pre = list(self.pre)
+                            self.pre = []
+                            rv_s, rv_t = self._emit_expr(rec_args[1])
+                            r_pre = list(self.pre)
+                            self.pre = []
+                            for pt_e in pure_terms:
+                                pvs, pvt = self._emit_expr(pt_e)
+                                pure_emitted.append((list(self.pre), self._coerce(pvs, pvt, self.ret_zc)))
+                                self.pre = []
+                        finally:
+                            _restore_names()
+                        out_b = [
+                            f"    {cur_v}: {p0_ty} := {saved_names[p0.name]}",
+                            f"    {acc_v}: {self.ret_zc} := 0{self.ret_zc}",
+                            f"    {rem_v}: u64 := _zc_fuel",
+                            f"    {lbl_v}: while {rem_v} > 0u64 {{",
+                            f"        if {cur_v} == 0{p0_ty} {{ return {acc_v} }}",
+                        ]
+                        for pl in l_pre:
+                            out_b.append(f"        {pl}")
+                        out_b.append(f"        {la_v}: {p0_ty} := {self._coerce(lv_s, lv_t, p0_ty)}")
+                        for pl in r_pre:
+                            out_b.append(f"        {pl}")
+                        out_b.append(f"        {ra_v}: {p0_ty} := {self._coerce(rv_s, rv_t, p0_ty)}")
+                        if k_sum:
+                            out_b.append(f"        {acc_v} = {acc_v} {add_op} {k_sum}{self.ret_zc}")
+                        for p_pre, p_expr in pure_emitted:
+                            for pl in p_pre:
+                                out_b.append(f"        {pl}")
+                            out_b.append(f"        {acc_v} = {acc_v} {add_op} {p_expr}")
+                        out_b.append(f"        if {la_v} != 0{p0_ty} {{ {acc_v} = {acc_v} {add_op} {_safe_id(fn_nm)}(_m, _zc_fuel - 1u64, {la_v}) }}")
+                        out_b.append(f"        {cur_v} = {ra_v}")
+                        out_b.append(f"        {rem_v} = {rem_v} - 1u64")
+                        out_b.append("    }")
+                        out_b.append(f"    if {cur_v} == 0{p0_ty} {{ return {acc_v} }}")
+                        out_b.append("    mmu_trap()")
+                        out_b.append(f"    return 0{self.ret_zc}")
+                        return out_b
 
         # Pattern A: Direct tail-call recursion: final statement is `return self(args...)`
         last = stmts[-1]
@@ -4523,19 +4565,36 @@ class _FlatFnEmitter:
         # For signed rem != 0 with negative value we'd wrap; only fast-path `>` or unsigned `!=`.
         if cond.op == "!=" and not rt.startswith("u"):
             return None
+        dn_inc = dn == self._aara_inc_var
+        sn_inc = sn == self._aara_inc_var
+        dn_op = "+" if dn_inc else "+%"
+        sn_op = "+" if sn_inc else "+%"
+        if dn_inc or sn_inc:
+            bcs = self.L.fresh("_bcs")
+            fast_adv = [
+                f"        {bcs}: u32 := u32({bcl})",
+                f"        if {bcs} > 0u32 {{",
+                f"            {dn} = {dn} {dn_op} {bcs}",
+                f"            {sn} = {sn} {sn_op} {bcs}",
+                "        }",
+            ]
+        else:
+            fast_adv = [
+                f"        {dn} = {dn} +% u32({bcl})",
+                f"        {sn} = {sn} +% u32({bcl})",
+            ]
         return [
             f"if {rn} > 0{rt} {{",
             f"    {bcl}: u64 := u64({rn})",
             f"    if {bcl} <= 0xFFFFFFFFu64 && ((u64({dn}) +% {bcl} <= u64({sn})) || (u64({sn}) +% {bcl} <= u64({dn}))) {{",
             f"        mmu_memcpy({dn}, {sn}, {bcl})",
-            f"        {dn} = {dn} +% u32({bcl})",
-            f"        {sn} = {sn} +% u32({bcl})",
+            *fast_adv,
             f"        {rn} = 0{rt}",
             "    } else {",
             f"        {lp}: while {rn} > 0{rt} {{",
             f"            mmu_st_u8({dn}, mmu_ld_u8({sn}))",
-            f"            {dn} = {dn} +% 1u32",
-            f"            {sn} = {sn} +% 1u32",
+            f"            {dn} = {dn} {dn_op} 1u32",
+            f"            {sn} = {sn} {sn_op} 1u32",
             f"            {rn} = {rn} - 1{rt}",
             "        }",
             "    }",
@@ -4952,6 +5011,71 @@ class _FlatFnEmitter:
                 return _has_direct_cont(node.then_branch) or _has_direct_cont(node.else_branch)
             return False
 
+        def _uncond_postinc_count(ex: Optional[CExpr]) -> Optional[int]:
+            """Return count of unconditional `vname++` / `++vname` mutations in `ex`, or None if any other mutation occurs."""
+            if ex is None:
+                return 0
+            if isinstance(ex, CUnaryOp) and ex.op in ("++", "post++") and isinstance(ex.operand, CIdent) and ex.operand.name == vname:
+                return 1
+            if isinstance(ex, CUnaryOp):
+                if ex.op in ("--", "post--") and isinstance(ex.operand, CIdent) and ex.operand.name == vname:
+                    return None
+                return _uncond_postinc_count(ex.operand)
+            if isinstance(ex, CCast):
+                return _uncond_postinc_count(ex.expr)
+            if isinstance(ex, CBinOp):
+                if ex.op in ("&&", "||"):
+                    if vname in _collect_local_mutated_vars(CExprStmt(ex)):
+                        return None
+                    return 0
+                lc = _uncond_postinc_count(ex.left)
+                rc = _uncond_postinc_count(ex.right)
+                return (lc + rc) if (lc is not None and rc is not None) else None
+            if isinstance(ex, CTernary):
+                if vname in _collect_local_mutated_vars(CExprStmt(ex)):
+                    return None
+                return 0
+            if isinstance(ex, CAssign):
+                if isinstance(ex.target, CIdent) and ex.target.name == vname:
+                    return None
+                lc = _uncond_postinc_count(ex.target)
+                rc = _uncond_postinc_count(ex.value)
+                return (lc + rc) if (lc is not None and rc is not None) else None
+            if isinstance(ex, CIndex):
+                bc = _uncond_postinc_count(ex.base)
+                ic = _uncond_postinc_count(ex.index)
+                return (bc + ic) if (bc is not None and ic is not None) else None
+            if isinstance(ex, CMember):
+                return _uncond_postinc_count(ex.base)
+            if isinstance(ex, CCall):
+                if vname in _collect_local_mutated_vars(CExprStmt(ex)):
+                    return None
+                return 0
+            if vname in _collect_local_mutated_vars(CExprStmt(ex)):
+                return None
+            return 0
+
+        def _inner_while_monotone_inc(ws: CWhile) -> bool:
+            if vname in _collect_local_mutated_vars(CExprStmt(ws.cond)):
+                return False
+            w_muts = _collect_local_mutated_vars(ws.body)
+            if vname not in w_muts:
+                return True
+            for e in _walk_exprs(ws.body):
+                if isinstance(e, CAssign) and isinstance(e.target, CIdent) and e.target.name == vname:
+                    if e.op != "+=":
+                        return False
+                    kv = self.L.layout.eval_const(e.value)
+                    if kv is None or kv < 1 or kv > 65536:
+                        return False
+                elif isinstance(e, CUnaryOp) and e.op in ("--", "post--") and isinstance(e.operand, CIdent) and e.operand.name == vname:
+                    return False
+                elif isinstance(e, CUnaryOp) and e.op in ("++", "post++") and isinstance(e.operand, CIdent) and e.operand.name == vname:
+                    continue
+                elif isinstance(e, CUnaryOp) and e.op == "&" and isinstance(e.operand, CIdent) and e.operand.name == vname:
+                    return False
+            return True
+
         def _check_paths(stmts_in: Sequence[CStmt], already_prog: bool) -> Tuple[bool, bool, int]:
             prog = already_prog
             step_acc = 0
@@ -4980,6 +5104,11 @@ class _FlatFnEmitter:
                             step_acc += kv
                             continue
                         return (False, False, 0)
+                    pc = _uncond_postinc_count(ex)
+                    if pc is not None and pc >= 1:
+                        prog = True
+                        step_acc += pc
+                        continue
                     if vname in _collect_local_mutated_vars(s):
                         return (False, False, 0)
                     continue
@@ -5008,11 +5137,19 @@ class _FlatFnEmitter:
                     bm_m = self._match_bytematch_word_scan(s)
                     if bm_m is not None and bm_m[0] == vname:
                         continue
+                    if prog and _inner_while_monotone_inc(s):
+                        continue
                     return (False, False, 0)
+                if isinstance(s, CVarDecl):
+                    pc = _uncond_postinc_count(s.init)
+                    if pc is None:
+                        return (False, False, 0)
+                    if pc >= 1:
+                        prog = True
+                        step_acc += pc
+                    continue
                 if vname in _collect_local_mutated_vars(s):
                     return (False, False, 0)
-                if not prog and isinstance(s, (CVarDecl,)):
-                    continue
             return (True, prog, step_acc)
 
         body_stmts = stmt.body.stmts if isinstance(stmt.body, CBlock) else ([stmt.body] if stmt.body is not None else [])
@@ -5693,6 +5830,61 @@ class _FlatFnEmitter:
                         cond_b = self._coerce(cv, ct, "bool")
                         w_var = self.vars[w_vname]
                         w_stmts = stmt.body.stmts if isinstance(stmt.body, CBlock) else [stmt.body]
+                        # Promote exit-free u8* `while (p < end) { ...; p++; }` to counted `for` so codegen hoists `zc_mp_`.
+                        if (
+                            w_dir == "inc"
+                            and w_k == 1
+                            and w_step_idx == len(w_stmts) - 1
+                            and w_var.c_type.is_pointer
+                            and w_var.zc_type == "u32"
+                            and max(1, self.L.layout.sizeof_type(w_var.c_type.pointee())) == 1
+                            and isinstance(stmt.cond, CBinOp)
+                            and stmt.cond.op == "<"
+                            and isinstance(stmt.cond.left, CIdent)
+                            and stmt.cond.left.name == w_vname
+                            and isinstance(stmt.cond.right, CIdent)
+                            and stmt.cond.right.name in self.vars
+                            and stmt.cond.right.name != w_vname
+                            and self.vars[stmt.cond.right.name].zc_type == "u32"
+                            and not self.vars[stmt.cond.right.name].in_mem
+                            and not any(
+                                isinstance(xs, (CBreak, CReturn, CGoto, CGotoExpr, CContinue, CWhile, CDoWhile, CFor))
+                                for s_sub in w_stmts[:-1]
+                                for xs in _walk_stmts(s_sub)
+                            )
+                        ):
+                            ev_nm = stmt.cond.right.name
+                            ev_zc = self.vars[ev_nm].zc_name
+                            pv_zc = w_var.zc_name
+                            wb_v = self.L.fresh("_wb")
+                            wi_v = self.L.fresh("_wi")
+                            wn_v = self.L.fresh("_wn")
+                            fl_lbl = self.L.fresh("_pwf")
+                            old_p_zc = w_var.zc_name
+                            w_var.zc_name = f"({wb_v} +% {wi_v})"
+                            pw_inner: List[str] = []
+                            try:
+                                with self._var_scope():
+                                    for s_sub in w_stmts[:-1]:
+                                        for sl in self._emit_stmt(s_sub):
+                                            pw_inner.append(f"        {sl}")
+                            finally:
+                                w_var.zc_name = old_p_zc
+                            if not any("_zc_flat_alloca(" in sl for sl in pw_inner):
+                                return (
+                                    [
+                                        f"if {pv_zc} < {ev_zc} {{",
+                                        f"    {wb_v}: u32 := {pv_zc}",
+                                        f"    {wn_v}: u32 := {ev_zc} -% {pv_zc}",
+                                        f"    {fl_lbl}: for {wi_v} in 0u32..{wn_v} {{",
+                                    ]
+                                    + pw_inner
+                                    + [
+                                        "    }",
+                                        f"    {pv_zc} = {ev_zc}",
+                                        "}",
+                                    ]
+                                )
                         lp_lbl = self.L.fresh("_wll")
                         lpsp = self.L.fresh("_wlsp")
                         loop_inner: List[str] = []
@@ -6409,7 +6601,7 @@ class _FlatFnEmitter:
                     v = self.vars[expr.operand.name]
                     if v.c_type.is_pointer:
                         step = max(1, self.L.layout.sizeof_type(v.c_type.pointee()))
-                    use_aara_plus = (expr.op == "++" and self._aara_inc_var == expr.operand.name and step == 1)
+                    use_aara_plus = (expr.op in ("++", "post++") and self._aara_inc_var == expr.operand.name and step == 1)
                     op_s = "+" if use_aara_plus else (("+" if expr.op == "++" else "-") + ("%" if v.zc_type.startswith("u") else ""))
                     if expr.is_postfix:
                         tmp = self.L.fresh("_post")

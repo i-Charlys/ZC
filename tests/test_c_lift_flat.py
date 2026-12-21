@@ -1365,7 +1365,7 @@ int main(void) {
     assert "16777216u32" not in mp_blk, f"expected multipath AARA while (no 16M cap):\n{mp_blk}"
     assert "while " in mp_blk
     ts_blk = zc_txt[zc_txt.index("fn tree_sum("):zc_txt.index("fn count_even(")]
-    assert "_rc_" in ts_blk, f"expected recursive base-case guard in tree_sum:\n{ts_blk}"
+    assert ("_rc_" in ts_blk) or ("while " in ts_blk and "!= 0u32 {" in ts_blk), f"expected recursive base-case guard in tree_sum:\n{ts_blk}"
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
         zf = d / "m8.zc"
@@ -1489,6 +1489,124 @@ int main(void) {
     _check_flat_parity("m9_match_u8_tail_rec_and_hoisted_memset", src)
 
 
+def test_flat_m10_signed_accum_ptr_for_and_as_needed() -> None:
+    from zclang.driver import link_libs_for_compiler
+    if sys.platform.startswith("linux"):
+        assert "-Wl,--as-needed" in link_libs_for_compiler("clang")
+        assert "-Wl,--as-needed" in link_libs_for_compiler("gcc", target="x86_64-linux-gnu")
+    assert "-Wl,--as-needed" not in link_libs_for_compiler("clang", target="aarch64-apple-darwin")
+
+    src = """
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct SNode {
+    int64_t val;
+    struct SNode *left;
+    struct SNode *right;
+} SNode;
+
+static uint8_t g_bytes[64];
+
+static int64_t s_sum(const SNode *n) {
+    if (n == NULL) return 0;
+    int64_t ls = s_sum(n->left);
+    int64_t rs = s_sum(n->right);
+    return ls + n->val + rs;
+}
+
+static uint32_t walk_sum(const uint8_t *buf, size_t len) {
+    uint32_t acc = 0u;
+    const uint8_t *p = buf;
+    const uint8_t *end = buf + len;
+    while (p < end) {
+        acc = (acc * 131u) + (uint32_t)(*p);
+        p++;
+    }
+    return acc;
+}
+
+static uint32_t decode_stream(const uint8_t *src, size_t len) {
+    const uint8_t *ip = src;
+    const uint8_t *end = src + len;
+    uint32_t acc = 0u;
+    while (ip < end) {
+        uint8_t tok = *ip++;
+        if (tok == 255u) {
+            uint8_t ex = 255u;
+            while (ex == 255u) {
+                if (ip >= end) return acc;
+                ex = *ip++;
+                acc += (uint32_t)ex;
+            }
+        } else {
+            acc ^= (uint32_t)tok;
+        }
+    }
+    return acc;
+}
+
+int main(void) {
+    for (size_t i = 0; i < 64u; i++) g_bytes[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    g_bytes[5] = 255u; g_bytes[6] = 255u; g_bytes[7] = 19u;
+    SNode *a = (SNode *)malloc(sizeof(SNode));
+    SNode *b = (SNode *)malloc(sizeof(SNode));
+    SNode *c = (SNode *)malloc(sizeof(SNode));
+    a->val = 100; a->left = b; a->right = c;
+    b->val = -25; b->left = NULL; b->right = NULL;
+    c->val = 42; c->left = NULL; c->right = NULL;
+    int64_t sm = s_sum(a);
+    free(b); free(c); free(a);
+    printf("sm=%lld w=%u d=%u\\n", (long long)sm, walk_sum(g_bytes, 64u), decode_stream(g_bytes, 64u));
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m10_test.c")
+    ss_blk = zc_txt[zc_txt.index("fn s_sum("):zc_txt.index("fn walk_sum(")]
+    assert "while " in ss_blk and " + " in ss_blk, f"expected checked signed accumulator loop:\n{ss_blk}"
+    ws_blk = zc_txt[zc_txt.index("fn walk_sum("):zc_txt.index("fn decode_stream(")]
+    assert ": for " in ws_blk, f"expected counted for-loop promotion in walk_sum:\n{ws_blk}"
+    ds_blk = zc_txt[zc_txt.index("fn decode_stream("):zc_txt.index("fn main(")]
+    assert "while (ip < end)" in ds_blk or "while ip < end" in ds_blk, f"expected AARA while in decode_stream:\n{ds_blk}"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m10.zc"
+        cf = d / "m10.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        w_idx = next(i for i, ln in enumerate(emitted_c.splitlines()) if "zc_fn_walk_sum(" in ln and ln.endswith("{"))
+        w_body = "\n".join(emitted_c.splitlines()[w_idx:w_idx + 35])
+        assert "zc_mp_" in w_body, "expected zc_mp_ linear pointer hoist in promoted walk_sum"
+    _check_flat_parity("m10_signed_accum_ptr_for_and_as_needed", src)
+
+    # Signed overflow inside accumulated s_sum must still trap!
+    ovf_src = """
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef struct SNode { int64_t val; struct SNode *left; struct SNode *right; } SNode;
+static int64_t s_sum(const SNode *n) {
+    if (n == NULL) return 0;
+    int64_t ls = s_sum(n->left);
+    int64_t rs = s_sum(n->right);
+    return ls + n->val + rs;
+}
+int main(void) {
+    SNode *a = (SNode *)malloc(sizeof(SNode));
+    SNode *b = (SNode *)malloc(sizeof(SNode));
+    a->val = 9223372036854775807LL; a->left = b; a->right = NULL;
+    b->val = 10LL; b->left = NULL; b->right = NULL;
+    printf("%lld\\n", (long long)s_sum(a));
+    return 0;
+}
+"""
+    _check_flat_trap("m10_signed_accum_ovf_trap", ovf_src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1511,6 +1629,7 @@ def main() -> int:
         test_flat_m7_mmu_hoist_wire_inline_and_if_cse,
         test_flat_m8_multipath_aara_while_and_rec_base_guard,
         test_flat_m9_match_u8_tail_rec_and_hoisted_memset,
+        test_flat_m10_signed_accum_ptr_for_and_as_needed,
     ]
     for fn in tests:
         fn()

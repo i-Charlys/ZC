@@ -583,14 +583,6 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f64_ptr(uint8_t *p, double v) {
     memcpy(p, &v, sizeof(v));
 }
 
-static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memcpy_large(uint8_t *d, const uint8_t *s, size_t n) {
-    memcpy(d, s, n);
-}
-
-static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memmove_large(uint8_t *d, const uint8_t *s, size_t n) {
-    memmove(d, s, n);
-}
-
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_memset_large(uint8_t *p, uint8_t val, size_t n) {
     memset(p, (int)val, n);
 }
@@ -621,9 +613,9 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
             memcpy(d + n - 16u, s + n - 16u, 16u);
             return;
         }
-        zc_mmu_memcpy_large(d, s, (size_t)n);
+        memcpy(d, s, (size_t)n);
     } else {
-        zc_mmu_memmove_large(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
+        memmove(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
     }
 }
 
@@ -638,7 +630,7 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memmove(uint8_t * ZC_RESTRICT b, uint32_t dst, 
     if (dst == src) {
         return;
     }
-    zc_mmu_memmove_large(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
+    memmove(b + (uint64_t)dst, b + (uint64_t)src, (size_t)n);
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, uint8_t val, uint64_t n) {
@@ -690,26 +682,16 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_match_u8(const uint8_t * ZC_RESTRICT m, uin
     uint32_t p = a;
     uint32_t q = b;
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    if (ZC_MMU_LIKELY((uint64_t)q + (uint64_t)(lim - a) <= (uint64_t)ZC_MMU_RESERVE_SIZE)) {
-        while (lim - p >= 8u) {
-            if (ZC_MMU_UNLIKELY((p & 4095u) > 4088u || (q & 4095u) > 4088u)) {
-                if (m[(uint64_t)p] != m[(uint64_t)q]) {
-                    return p - a;
-                }
-                p++;
-                q++;
-                continue;
-            }
-            uint64_t w1, w2;
-            memcpy(&w1, m + (uint64_t)p, 8u);
-            memcpy(&w2, m + (uint64_t)q, 8u);
-            uint64_t diff = w1 ^ w2;
-            if (diff != 0u) {
-                return (p - a) + (uint32_t)(__builtin_ctzll(diff) >> 3);
-            }
-            p += 8u;
-            q += 8u;
+    while (lim - p >= 8u && (p & 4095u) < 4088u && (q & 4095u) < 4088u) {
+        uint64_t w1, w2;
+        memcpy(&w1, m + (uint64_t)p, 8u);
+        memcpy(&w2, m + (uint64_t)q, 8u);
+        uint64_t diff = w1 ^ w2;
+        if (diff != 0u) {
+            return (p - a) + (uint32_t)(__builtin_ctzll(diff) >> 3);
         }
+        p += 8u;
+        q += 8u;
     }
 #endif
     while (p < lim && m[(uint64_t)p] == m[(uint64_t)q]) {

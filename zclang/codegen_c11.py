@@ -4739,14 +4739,14 @@ class _C11Codegen:
             a.name == "always_inline" or (a.name == "inline" and any(ar.value == "always" for ar in a.args))
             for a in f_attrs
         )
-        rec_stmts_25 = self._count_ast_stmts(fdef.body, 25)
+        rec_stmts_25 = self._count_ast_stmts(fdef.body, 40)
         use_inline = memo_split or (
             not self._cur_is_recursive
             and fdef.name != "main"
             and fdef.extern_abi is None
             and fdef.name not in self._first_class_fns
             and (
-                (not fn_needs_env and rec_stmts_25 <= 24)
+                (not fn_needs_env and rec_stmts_25 <= 36)
                 or (not needs_reg and rec_stmts_25 <= 8)
             )
         )
