@@ -1686,7 +1686,7 @@ def _preprocess_c_source_internal(
         tmp_path = os.path.join(tmpdir, base_name)
         with open(tmp_path, "w", encoding="utf-8") as fh:
             fh.write(source)
-        cmd: List[str] = [cc, "-E", "-std=c11"]
+        cmd: List[str] = [cc, "-E", "-std=c11", "-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"]
         for inc in resolved_incs:
             cmd.extend(["-I", str(inc)])
         for d in defines:

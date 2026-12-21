@@ -29,7 +29,7 @@ def _check_flat_parity(name: str, c_src: str, *, preprocess: bool = False, link_
         assert "raw {" not in zc_src and "raw{" not in zc_src
         assert 'extern "C"' not in zc_src
         zc_file.write_text(zc_src, encoding="utf-8")
-        gcc_cmd = ["gcc", "-O2", str(c_file), "-o", str(c_bin)]
+        gcc_cmd = ["gcc", "-O2", "-fno-builtin-calloc", str(c_file), "-o", str(c_bin)]
         if link_m:
             gcc_cmd.append("-lm")
         subprocess.run(gcc_cmd, check=True)

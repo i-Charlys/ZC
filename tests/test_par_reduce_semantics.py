@@ -29,27 +29,23 @@ def _run_par_reduce_program(code: str) -> str:
 def test_par_reduce_int_and_float_across_threads_and_boundaries() -> None:
     sizes = [0, 1, 127, 128, 129, 1023, 1024, 1025]
     threads_list = [1, 2, 4, 8]
+    blocks: list[str] = []
     for n in sizes:
         expected_int = sum((i * 3 + 1) for i in range(n))
-        outputs_i: list[str] = []
-        outputs_f: list[str] = []
         for t in threads_list:
-            code = f"""
-import "std/io"
-
-fn main() -> i64 {{
-    si := par(cpu, threads = {t}) reduce(+) i in 0..{n} {{ i * 3 + 1 }}
-    if si != {expected_int} {{ return 1 }}
-    sf := par(cpu, threads = {t}) reduce(+) i in 0..{n} {{ f64(i + 1) * 0.1 }}
-    print_i64("si", si)
-    print_i64("sf_scaled", (sf * 1000000.0) as i64)
-    0
-}}
-"""
-            out = _run_par_reduce_program(code)
-            lines = dict(ln.split(": ", 1) for ln in out.splitlines() if ": " in ln)
-            outputs_i.append(lines["si"])
-            outputs_f.append(lines["sf_scaled"])
+            blocks.append(f"""
+    si_{n}_{t} := par(cpu, threads = {t}) reduce(+) i in 0..{n} {{ i * 3 + 1 }}
+    if si_{n}_{t} != {expected_int} {{ return 1 }}
+    sf_{n}_{t} := par(cpu, threads = {t}) reduce(+) i in 0..{n} {{ f64(i + 1) * 0.1 }}
+    print_i64("si_{n}_{t}", si_{n}_{t})
+    print_i64("sf_{n}_{t}", (sf_{n}_{t} * 1000000.0) as i64)
+""")
+    code = 'import "std/io"\n\nfn main() -> i64 {\n' + "".join(blocks) + "\n    0\n}\n"
+    out = _run_par_reduce_program(code)
+    lines = dict(ln.split(": ", 1) for ln in out.splitlines() if ": " in ln)
+    for n in sizes:
+        outputs_i = [lines[f"si_{n}_{t}"] for t in threads_list]
+        outputs_f = [lines[f"sf_{n}_{t}"] for t in threads_list]
         assert len(set(outputs_i)) == 1, f"n={n}: int par reduce mismatch across threads: {outputs_i}"
         assert len(set(outputs_f)) == 1, f"n={n}: float par reduce mismatch across threads: {outputs_f}"
         print(f"  [OK] n={n:4d}: int={outputs_i[0]} float_scaled={outputs_f[0]} (1T==2T==4T==8T)")
