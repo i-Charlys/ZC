@@ -5465,8 +5465,8 @@ fn main() -> i64 {
         name="qtt_erased_runtime_use",
         source="""
 fn main() -> i64 {
-    let erased ghost: i64 = 42;
-    ghost + 1
+    let erased gval: i64 = 42;
+    gval + 1
 }
 """,
         expected_exit=4,

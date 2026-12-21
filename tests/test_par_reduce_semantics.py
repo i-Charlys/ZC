@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -15,7 +16,7 @@ def _run_par_reduce_program(code: str) -> str:
         src = pathlib.Path(td) / "pr.zc"
         src.write_text(code, encoding="utf-8")
         r = subprocess.run(
-            [str(ZC_BIN), str(src), "--run", "--opt", "O2"],
+            [sys.executable, "-B", str(ZC_BIN), str(src), "--run", "--opt", "O2"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,

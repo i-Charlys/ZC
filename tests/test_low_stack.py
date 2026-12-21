@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import pathlib
-import resource
 import subprocess
+import sys
 import tempfile
+
+if sys.platform != "win32":
+    import resource
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ZC_BIN = ROOT / "bin" / "zc"
@@ -19,6 +22,9 @@ def _limit_stack() -> None:
 
 
 def test_examples_run_under_256kib_stack() -> None:
+    if sys.platform == "win32":
+        print("  [SKIP] test_low_stack.py (POSIX RLIMIT_STACK only)")
+        return
     examples = sorted((ROOT / "examples").glob("0[1-7]_*.zc"))
     assert len(examples) == 7
     with tempfile.TemporaryDirectory(prefix="zc_lowstk_") as td:
@@ -26,7 +32,7 @@ def test_examples_run_under_256kib_stack() -> None:
         for ex in examples:
             exe = tdp / ex.stem
             b = subprocess.run(
-                [str(ZC_BIN), str(ex), "-o", str(exe), "--opt", "O2"],
+                [sys.executable, "-B", str(ZC_BIN), str(ex), "-o", str(exe), "--opt", "O2"],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,

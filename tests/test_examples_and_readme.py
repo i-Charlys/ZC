@@ -17,7 +17,7 @@ def test_examples_01_to_07_run_without_manual_flags() -> None:
     assert len(examples) == 7, f"expected 7 examples, found {len(examples)}"
     for ex in examples:
         res = subprocess.run(
-            [str(ZC_BIN), str(ex), "--run"],
+            [sys.executable, "-B", str(ZC_BIN), str(ex), "--run"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,
@@ -41,7 +41,7 @@ def test_readme_ingest_frame_snippet_compiles_with_errdefer() -> None:
         src = pathlib.Path(td) / "readme_snippet.zc"
         src.write_text(snippet + "\nfn main() -> i64 { 0 }\n", encoding="utf-8")
         res = subprocess.run(
-            [str(ZC_BIN), str(src), "--check"],
+            [sys.executable, "-B", str(ZC_BIN), str(src), "--check"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,

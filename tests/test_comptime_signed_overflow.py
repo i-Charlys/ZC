@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -22,7 +23,7 @@ def test_comptime_signed_overflow_rejected() -> None:
             p = pathlib.Path(td) / f"{name}.zc"
             p.write_text(code, encoding="utf-8")
             r = subprocess.run(
-                [str(ZC_BIN), str(p), "--check-only"],
+                [sys.executable, "-B", str(ZC_BIN), str(p), "--check-only"],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,
@@ -39,7 +40,7 @@ def test_comptime_wrapping_allowed() -> None:
         p = pathlib.Path(td) / "wrap.zc"
         p.write_text(code, encoding="utf-8")
         r = subprocess.run(
-            [str(ZC_BIN), str(p), "--run"],
+            [sys.executable, "-B", str(ZC_BIN), str(p), "--run"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,

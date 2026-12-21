@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -12,7 +13,7 @@ ZC_BIN = ROOT / "bin" / "zc"
 
 def _emit_c(src: pathlib.Path, out_c: pathlib.Path, *extra_flags: str) -> str:
     res = subprocess.run(
-        [str(ZC_BIN), str(src), "--emit-c", str(out_c), *extra_flags],
+        [sys.executable, "-B", str(ZC_BIN), str(src), "--emit-c", str(out_c), *extra_flags],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
@@ -68,7 +69,7 @@ fn main() -> i64 {
 
         for flags in [("--contracts=debug",), ("--opt=O0",)]:
             res = subprocess.run(
-                [str(ZC_BIN), str(src), "--run", *flags],
+                [sys.executable, "-B", str(ZC_BIN), str(src), "--run", *flags],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,
