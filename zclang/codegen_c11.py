@@ -5039,10 +5039,21 @@ class _C11Codegen:
                 and "goto " not in body_c
                 and len(re.findall(rf"\b{re.escape(fn_c_name)}\(", body_c)) >= 2
             ):
+                rec_name = f"{fn_c_name}__rec"
                 step_name = f"{fn_c_name}__step"
+                rec_proto = f"ZC_MAYBE_UNUSED static ZC_NOINLINE {ret_c} {rec_name}({param_list_str});"
                 step_sig = f"ZC_MAYBE_UNUSED static ZC_ALWAYS_INLINE {ret_c} {step_name}({param_list_str})"
-                peeled_body = re.sub(rf"\b{re.escape(fn_c_name)}\(", f"{step_name}(", body_c)
-                combined_c = step_sig + " {\n" + body_c + "\n}\n" + sig + " {\n" + peeled_body + "\n}"
+                rec_sig = f"ZC_MAYBE_UNUSED static ZC_NOINLINE {ret_c} {rec_name}({param_list_str})"
+                step_body = re.sub(rf"\b{re.escape(fn_c_name)}\(", f"{rec_name}(", body_c)
+                rec_body = re.sub(rf"\b{re.escape(fn_c_name)}\(", f"{step_name}(", body_c)
+                call_args = ", ".join(vb.c_name for vb in param_vbs)
+                entry_call = f"{step_name}({call_args});" if ret_c == "void" else f"return {step_name}({call_args});"
+                combined_c = (
+                    rec_proto + "\n"
+                    + step_sig + " {\n" + step_body + "\n}\n"
+                    + rec_sig + " {\n" + rec_body + "\n}\n"
+                    + sig + " {\n    " + entry_call + "\n}"
+                )
                 self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
             else:
                 fn_def_c = sig + " {\n" + body_c + "\n}"

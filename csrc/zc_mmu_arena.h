@@ -105,6 +105,16 @@
 #  endif
 #endif
 
+#ifndef ZC_MMU_NOINLINE
+#  if defined(__GNUC__) || defined(__clang__)
+#    define ZC_MMU_NOINLINE __attribute__((noinline))
+#  elif defined(_MSC_VER)
+#    define ZC_MMU_NOINLINE __declspec(noinline)
+#  else
+#    define ZC_MMU_NOINLINE
+#  endif
+#endif
+
 #ifndef ZC_MMU_LIKELY
 #  if defined(__GNUC__) || defined(__clang__)
 #    define ZC_MMU_LIKELY(x) __builtin_expect(!!(x), 1)
@@ -619,6 +629,28 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
     }
 }
 
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_NOINLINE void zc_mmu_bytecopy_overlap(uint8_t *d, const uint8_t *s, uint32_t dst, uint32_t src, size_t n) {
+    if (dst < src) {
+        memmove(d, s, n);
+        return;
+    }
+    size_t dist = (size_t)(dst - src);
+    if (dist == 1u) {
+        memset(d, s[0], n);
+        return;
+    }
+    memcpy(d, s, dist);
+    size_t done = dist;
+    while (done < n) {
+        size_t chunk = n - done;
+        if (chunk > done) {
+            chunk = done;
+        }
+        memcpy(d + done, d, chunk);
+        done += chunk;
+    }
+}
+
 ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst, uint32_t src, uint64_t n) {
     if (n == 0u) {
         return;
@@ -647,25 +679,8 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst,
             return;
         }
         memcpy(d, s, (size_t)n);
-    } else if (dst < src) {
-        memmove(d, s, (size_t)n);
     } else {
-        size_t dist = (size_t)(dst - src);
-        if (dist == 1u) {
-            memset(d, s[0], (size_t)n);
-            return;
-        }
-        memcpy(d, s, dist);
-        size_t done = dist;
-        size_t total = (size_t)n;
-        while (done < total) {
-            size_t chunk = total - done;
-            if (chunk > done) {
-                chunk = done;
-            }
-            memcpy(d + done, d, chunk);
-            done += chunk;
-        }
+        zc_mmu_bytecopy_overlap(d, s, dst, src, (size_t)n);
     }
 }
 
@@ -732,7 +747,7 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_match_u8(const uint8_t * ZC_RESTRICT m, uin
     uint32_t p = a;
     uint32_t q = b;
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    while (lim - p >= 8u && ((p | q) & 4095u) < 4088u) {
+    while (lim - p >= 8u && ((p | q) & 65535u) <= 65528u) {
         uint64_t w1, w2;
         memcpy(&w1, m + (uint64_t)p, 8u);
         memcpy(&w2, m + (uint64_t)q, 8u);

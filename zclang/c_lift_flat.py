@@ -4837,23 +4837,61 @@ class _FlatFnEmitter:
         if not (self._expr_is_load_cse_safe(a_expr) and self._expr_is_load_cse_safe(b_expr)):
             return None
 
-        def _unwrap_assign(br: Optional[CStmt]) -> Optional[Tuple[str, CExpr]]:
-            cur = br
-            if isinstance(cur, CBlock):
-                if len(cur.stmts) != 1:
+        def _stmt_always_exits(st: Optional[CStmt]) -> bool:
+            if isinstance(st, (CReturn, CBreak, CContinue, CGoto)):
+                return True
+            if isinstance(st, CBlock):
+                return bool(st.stmts) and _stmt_always_exits(st.stmts[-1])
+            if isinstance(st, CIf):
+                return _stmt_always_exits(st.then_branch) and _stmt_always_exits(st.else_branch)
+            return False
+
+        def _is_const_null_or_int(ex: CExpr) -> bool:
+            if isinstance(ex, CIntLit):
+                return True
+            if isinstance(ex, CIdent) and ex.name == "NULL":
+                return True
+            if isinstance(ex, CCast):
+                return _is_const_null_or_int(ex.expr)
+            return False
+
+        def _unwrap_branch(br: Optional[CStmt]) -> Optional[Tuple[str, CExpr, Optional[Tuple[str, CExpr, CStmt]]]]:
+            stmts = br.stmts if isinstance(br, CBlock) else ([br] if br is not None else [])
+            if len(stmts) == 1:
+                cur = stmts[0]
+                if isinstance(cur, CExprStmt) and isinstance(cur.expr, CAssign):
+                    if cur.expr.op == "=" and isinstance(cur.expr.target, CIdent):
+                        return (cur.expr.target.name, cur.expr.value, None)
+                return None
+            if len(stmts) == 2:
+                g_st, a_st = stmts[0], stmts[1]
+                if not (isinstance(a_st, CExprStmt) and isinstance(a_st.expr, CAssign)):
                     return None
-                cur = cur.stmts[0]
-            if isinstance(cur, CExprStmt) and isinstance(cur.expr, CAssign):
-                if cur.expr.op == "=" and isinstance(cur.expr.target, CIdent):
-                    return (cur.expr.target.name, cur.expr.value)
+                if not (a_st.expr.op == "=" and isinstance(a_st.expr.target, CIdent)):
+                    return None
+                dst_n, ev = a_st.expr.target.name, a_st.expr.value
+                if not (isinstance(g_st, CIf) and g_st.else_branch is None and isinstance(g_st.cond, CBinOp)):
+                    return None
+                if g_st.cond.op not in ("==", "!=") or not _stmt_always_exits(g_st.then_branch):
+                    return None
+                xl, xr = g_st.cond.left, g_st.cond.right
+                if self._ast_expr_eq(xl, ev) and _is_const_null_or_int(xr):
+                    return (dst_n, ev, (g_st.cond.op, xr, g_st.then_branch))
+                if self._ast_expr_eq(xr, ev) and _is_const_null_or_int(xl):
+                    return (dst_n, ev, (g_st.cond.op, xl, g_st.then_branch))
             return None
 
-        lt_a = _unwrap_assign(lt_br)
-        gt_a = _unwrap_assign(gt_br)
+        lt_a = _unwrap_branch(lt_br)
+        gt_a = _unwrap_branch(gt_br)
         if lt_a is None or gt_a is None or lt_a[0] != gt_a[0]:
             return None
-        dst_nm, e_lt = lt_a
-        _, e_gt = gt_a
+        dst_nm, e_lt, lt_guard = lt_a
+        _, e_gt, gt_guard = gt_a
+        if (lt_guard is None) != (gt_guard is None):
+            return None
+        if lt_guard is not None and gt_guard is not None:
+            if lt_guard[0] != gt_guard[0] or not self._ast_expr_eq(lt_guard[1], gt_guard[1]):
+                return None
         if dst_nm not in self.vars or dst_nm in self.addr_taken:
             return None
         dst_v = self.vars[dst_nm]
@@ -4894,6 +4932,9 @@ class _FlatFnEmitter:
         _RANK = {"i32": 1, "u32": 2, "i64": 3, "u64": 4}
         saved_pre = self.pre
         self.pre = []
+        k_val = ""
+        k_ty = ""
+        pre_k: List[str] = []
         try:
             av, ta = self._emit_expr(a_expr)
             pre_a = list(self.pre)
@@ -4914,6 +4955,12 @@ class _FlatFnEmitter:
             self.pre = []
             if tl == "void" or tg == "void":
                 return None
+            if lt_guard is not None:
+                k_val, k_ty = self._emit_expr(lt_guard[1])
+                pre_k = list(self.pre)
+                self.pre = []
+                if k_ty == "void":
+                    return None
         finally:
             self.pre = saved_pre
 
@@ -4935,9 +4982,27 @@ class _FlatFnEmitter:
             out.append(f"    {pl}")
         for pl in pre_g:
             out.append(f"    {pl}")
-        out.append(f"    {twl}: {dst_ty} := {self._coerce(vl, tl, dst_ty)}")
-        out.append(f"    {twg}: {dst_ty} := {self._coerce(vg, tg, dst_ty)}")
-        out.append(f"    {dst_v.zc_name} = ((({twa} < {twb})) ? ({twl}) : ({twg}))")
+        if lt_guard is not None and gt_guard is not None:
+            for pl in pre_k:
+                out.append(f"    {pl}")
+            twn = self.L.fresh("_twn")
+            out.append(f"    {twl}: {dst_ty} := {self._coerce(vl, tl, dst_ty)}")
+            out.append(f"    {twg}: {dst_ty} := {self._coerce(vg, tg, dst_ty)}")
+            out.append(f"    {twn}: {dst_ty} := ((({twa} < {twb})) ? ({twl}) : ({twg}))")
+            out.append(f"    if ({twn} {lt_guard[0]} {self._coerce(k_val, k_ty, dst_ty)}) {{")
+            out.append(f"        if ({twa} < {twb}) {{")
+            for sl in self._emit_stmt(lt_guard[2]):
+                out.append(f"            {sl}")
+            out.append("        } else {")
+            for sl in self._emit_stmt(gt_guard[2]):
+                out.append(f"            {sl}")
+            out.append("        }")
+            out.append("    }")
+            out.append(f"    {dst_v.zc_name} = {twn}")
+        else:
+            out.append(f"    {twl}: {dst_ty} := {self._coerce(vl, tl, dst_ty)}")
+            out.append(f"    {twg}: {dst_ty} := {self._coerce(vg, tg, dst_ty)}")
+            out.append(f"    {dst_v.zc_name} = ((({twa} < {twb})) ? ({twl}) : ({twg}))")
         out.append("}")
         return out
 

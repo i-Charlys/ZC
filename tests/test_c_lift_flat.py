@@ -1902,6 +1902,100 @@ int main(void) {
     _check_flat_parity("m14_bytecopy_memcmp_and_three_way_cmov", src)
 
 
+def test_flat_m15_guarded_three_way_and_rec_entry_peel() -> None:
+    src = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct N {
+    int64_t key;
+    int64_t val;
+    struct N *left;
+    struct N *right;
+} N;
+
+static N *ins(N *root, int64_t k, int64_t v) {
+    if (root == NULL) {
+        N *n = (N *)malloc(sizeof(N));
+        if (n == NULL) return NULL;
+        n->key = k; n->val = v; n->left = NULL; n->right = NULL;
+        return n;
+    }
+    N *cur = root;
+    while (1) {
+        if (k < cur->key) {
+            if (cur->left == NULL) {
+                N *n = (N *)malloc(sizeof(N));
+                if (n == NULL) return root;
+                n->key = k; n->val = v; n->left = NULL; n->right = NULL;
+                cur->left = n;
+                return root;
+            }
+            cur = cur->left;
+        } else if (k > cur->key) {
+            if (cur->right == NULL) {
+                N *n = (N *)malloc(sizeof(N));
+                if (n == NULL) return root;
+                n->key = k; n->val = v; n->left = NULL; n->right = NULL;
+                cur->right = n;
+                return root;
+            }
+            cur = cur->right;
+        } else {
+            cur->val = v;
+            return root;
+        }
+    }
+}
+
+static int64_t tree_sum(const N *r) {
+    if (r == NULL) return 0;
+    return tree_sum(r->left) + r->val + tree_sum(r->right);
+}
+
+static int64_t rec_fib_pair(int32_t d, int64_t x) {
+    if (d <= 0) return x;
+    return rec_fib_pair(d - 1, x + 1) + rec_fib_pair(d - 1, x + 2);
+}
+
+static void free_tree(N *r) {
+    if (r == NULL) return;
+    free_tree(r->left);
+    free_tree(r->right);
+    free(r);
+}
+
+int main(void) {
+    N *root = NULL;
+    static const int64_t ks[10] = { 50, 20, 80, 10, 30, 70, 90, 25, 30, 75 };
+    for (int i = 0; i < 10; i++) {
+        root = ins(root, ks[i], ks[i] * 3 + i);
+    }
+    int64_t s = tree_sum(root);
+    int64_t rf = rec_fib_pair(4, 1);
+    free_tree(root);
+    printf("s=%lld rf=%lld\n", (long long)s, (long long)rf);
+    return 0;
+}
+"""
+    zc_txt = lift_c_flat_source(src, filename="m15_test.c")
+    ins_fn = zc_txt.split("fn ins(", 1)[1].split("\nfn ", 1)[0]
+    assert " ? " in ins_fn, "expected guarded 3-way branchless ternary in ins()"
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+        zf = d / "m15.zc"
+        cf = d / "m15.c"
+        zf.write_text(zc_txt, encoding="utf-8")
+        subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
+        emitted_c = cf.read_text(encoding="utf-8")
+        assert "zc_fn_rec_fib_pair__step(" in emitted_c and "zc_fn_rec_fib_pair__rec(" in emitted_c, (
+            "expected non-recursive entry wrapper split (__step + __rec)"
+        )
+    _check_flat_parity("m15_guarded_three_way_and_rec_entry_peel", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -1928,6 +2022,7 @@ def main() -> int:
         test_flat_m11_strided_hoist_dead_m_and_malloc_inline,
         test_flat_m12_gf2_slice4_rec_peel_and_callfree_memcpy,
         test_flat_m14_bytecopy_memcmp_and_three_way_cmov,
+        test_flat_m15_guarded_three_way_and_rec_entry_peel,
     ]
     for fn in tests:
         fn()
