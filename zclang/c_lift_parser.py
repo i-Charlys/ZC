@@ -2070,7 +2070,10 @@ class _CParser:
             or nxt.value in _QUAL_KWS
             or nxt.value in _STORAGE_KWS
             or nxt.value in _FUNC_SPEC_KWS
-            or nxt.value in _DECL_DECORATOR_KWS
+            or (
+                nxt.value in _DECL_DECORATOR_KWS
+                and not (has_type and nxt.value in ("__asm__", "__asm", "asm", "__attribute__", "__attribute"))
+            )
         ):
             return True
         if has_type:

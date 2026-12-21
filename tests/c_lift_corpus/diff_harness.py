@@ -880,6 +880,191 @@ def _run_differential(args: argparse.Namespace) -> int:
             temp_lift_dir.cleanup()
 
 
+_RELOC_ENTRY_RE = re.compile(r"^0[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+R_")
+_NEEDED_LIB_RE = re.compile(r"\(NEEDED\).*\[([^\]]+)\]")
+
+
+def _inspect_elf_metrics(bin_path: Path) -> Dict[str, object]:
+    file_bytes = bin_path.stat().st_size
+    text_bytes = 0
+    reloc_count = 0
+    needed_libs: List[str] = []
+    if shutil.which("size") is not None:
+        res_sz = _run_cmd(["size", str(bin_path)])
+        if res_sz.returncode == 0:
+            lines = res_sz.stdout.decode("utf-8", "replace").splitlines()
+            if len(lines) >= 2:
+                parts = lines[1].split()
+                if parts and parts[0].isdigit():
+                    text_bytes = int(parts[0])
+    if shutil.which("readelf") is not None:
+        res_rel = _run_cmd(["readelf", "-r", str(bin_path)])
+        if res_rel.returncode == 0:
+            reloc_count = sum(
+                1
+                for ln in res_rel.stdout.decode("utf-8", "replace").splitlines()
+                if _RELOC_ENTRY_RE.match(ln.strip())
+            )
+        res_dyn = _run_cmd(["readelf", "-d", str(bin_path)])
+        if res_dyn.returncode == 0:
+            for ln in res_dyn.stdout.decode("utf-8", "replace").splitlines():
+                m = _NEEDED_LIB_RE.search(ln)
+                if m:
+                    needed_libs.append(m.group(1))
+    return {
+        "file_bytes": file_bytes,
+        "text_bytes": text_bytes,
+        "reloc_count": reloc_count,
+        "needed_libs": needed_libs,
+    }
+
+
+def _measure_startup_and_rss(bin_path: Path, runs: int) -> Tuple[int, int]:
+    """Measure median execve->exit nanoseconds and max peak RSS (KiB on Linux) via wait4."""
+    count = max(1, runs)
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    times_ns: List[int] = []
+    peak_rss_kb = 0
+    try:
+        # 1 warmup
+        if hasattr(os, "posix_spawn") and hasattr(os, "wait4"):
+            f_acts = [
+                (os.POSIX_SPAWN_DUP2, devnull_fd, 1),
+                (os.POSIX_SPAWN_DUP2, devnull_fd, 2),
+            ]
+            pid = os.posix_spawn(str(bin_path), [str(bin_path)], os.environ, file_actions=f_acts)
+            _, status, _ = os.wait4(pid, 0)
+            if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                raise RuntimeError(f"{bin_path} failed warmup (status={status})")
+            for _ in range(count):
+                t0 = time.perf_counter_ns()
+                pid = os.posix_spawn(str(bin_path), [str(bin_path)], os.environ, file_actions=f_acts)
+                _, status, ru = os.wait4(pid, 0)
+                t1 = time.perf_counter_ns()
+                if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                    raise RuntimeError(f"{bin_path} failed run (status={status})")
+                times_ns.append(t1 - t0)
+                rss_val = int(ru.ru_maxrss)
+                if rss_val > peak_rss_kb:
+                    peak_rss_kb = rss_val
+        elif hasattr(os, "fork") and hasattr(os, "wait4"):
+            pid = os.fork()
+            if pid == 0:
+                os.dup2(devnull_fd, 1)
+                os.dup2(devnull_fd, 2)
+                os.execv(str(bin_path), [str(bin_path)])
+            _, status, _ = os.wait4(pid, 0)
+            if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                raise RuntimeError(f"{bin_path} failed warmup (status={status})")
+            for _ in range(count):
+                t0 = time.perf_counter_ns()
+                pid = os.fork()
+                if pid == 0:
+                    os.dup2(devnull_fd, 1)
+                    os.dup2(devnull_fd, 2)
+                    os.execv(str(bin_path), [str(bin_path)])
+                _, status, ru = os.wait4(pid, 0)
+                t1 = time.perf_counter_ns()
+                if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                    raise RuntimeError(f"{bin_path} failed run (status={status})")
+                times_ns.append(t1 - t0)
+                rss_val = int(ru.ru_maxrss)
+                if rss_val > peak_rss_kb:
+                    peak_rss_kb = rss_val
+        else:
+            subprocess.run([str(bin_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            for _ in range(count):
+                t0 = time.perf_counter_ns()
+                subprocess.run([str(bin_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                t1 = time.perf_counter_ns()
+                times_ns.append(t1 - t0)
+    finally:
+        os.close(devnull_fd)
+    return median_int(times_ns), peak_rss_kb
+
+
+def _run_startup_bench(args: argparse.Namespace) -> int:
+    pairs: List[Tuple[str, Path, Path]] = []
+    temp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+    try:
+        if args.startup_pair:
+            for c_str, zc_str in args.startup_pair:
+                cp = Path(c_str).resolve()
+                zp = Path(zc_str).resolve()
+                pairs.append((f"{cp.name} vs {zp.name}", cp, zp))
+        elif args.lift_cmd or args.zc_dir:
+            cc = shutil.which(args.cc)
+            zc_bin = Path(args.zc_bin).resolve()
+            if cc is None:
+                print(f"ERROR: C compiler not found on PATH: {args.cc}", file=sys.stderr)
+                return 2
+            temp_dir = tempfile.TemporaryDirectory(prefix="zc_startup_")
+            td = Path(temp_dir.name)
+            for fname in CORPUS_FILES:
+                c_src = CORPUS_DIR / fname
+                if args.zc_dir:
+                    zc_src = Path(args.zc_dir).resolve() / (c_src.stem + ".zc")
+                else:
+                    zc_src = td / (c_src.stem + ".zc")
+                    zc_cmd_str = " ".join(shlex.quote(tok) for tok in _zc_cmd_prefix(zc_bin))
+                    cmd_str = args.lift_cmd.format(
+                        zc=zc_cmd_str,
+                        src=shlex.quote(str(c_src)),
+                        dst=shlex.quote(str(zc_src)),
+                    )
+                    lr = _run_cmd(shlex.split(cmd_str), cwd=REPO_ROOT)
+                    if lr.returncode != 0:
+                        print(f"[FAIL] Lift failed for {fname}", file=sys.stderr)
+                        return 1
+                c_out = td / f"{c_src.stem}_c"
+                zc_out = td / f"{c_src.stem}_zc"
+                rc_c = _run_cmd([cc, "-std=c11", "-O3", "-march=native", str(c_src), "-o", str(c_out)], cwd=REPO_ROOT)
+                if rc_c.returncode != 0:
+                    print(f"[FAIL] C compile failed for {fname}", file=sys.stderr)
+                    return 1
+                rc_zc = _run_cmd(
+                    [*_zc_cmd_prefix(zc_bin), "--opt", "O3", "--march", "native", "--strict-syntax", str(zc_src), "-o", str(zc_out)],
+                    cwd=REPO_ROOT,
+                )
+                if rc_zc.returncode != 0:
+                    print(f"[FAIL] ZC compile failed for {fname}", file=sys.stderr)
+                    return 1
+                pairs.append((fname, c_out, zc_out))
+        else:
+            print("ERROR: --startup requires --startup-pair C_BIN ZC_BIN, --zc-dir, or --lift-cmd", file=sys.stderr)
+            return 2
+
+        print("=== ELF Startup, Relocation & Peak-RSS Benchmark ===")
+        json_rows: List[Dict[str, object]] = []
+        for label, c_bin, zc_bin in pairs:
+            c_meta = _inspect_elf_metrics(c_bin)
+            zc_meta = _inspect_elf_metrics(zc_bin)
+            c_ns, c_rss = _measure_startup_and_rss(c_bin, args.runs)
+            zc_ns, zc_rss = _measure_startup_and_rss(zc_bin, args.runs)
+            ratio = format_fraction_2dp(c_ns, zc_ns)
+            print(
+                f"[PAIR] {label}\n"
+                f"  C : {format_ns_as_ms(c_ns)} | rss={c_rss} KiB | .text={c_meta['text_bytes']} B | "
+                f"relocs={c_meta['reloc_count']} | needed={c_meta['needed_libs']}\n"
+                f"  ZC: {format_ns_as_ms(zc_ns)} | rss={zc_rss} KiB | .text={zc_meta['text_bytes']} B | "
+                f"relocs={zc_meta['reloc_count']} | needed={zc_meta['needed_libs']} | C/ZC={ratio}"
+            )
+            json_rows.append(
+                {
+                    "label": label,
+                    "c": {**c_meta, "startup_median_ns": c_ns, "peak_rss_kib": c_rss},
+                    "zc": {**zc_meta, "startup_median_ns": zc_ns, "peak_rss_kib": zc_rss},
+                    "startup_ratio_c_over_zc": ratio,
+                }
+            )
+        if args.json:
+            Path(args.json).write_text(json.dumps({"mode": "startup", "pairs": json_rows}, indent=2) + "\n", encoding="utf-8")
+        return 0
+    finally:
+        if temp_dir is not None:
+            temp_dir.cleanup()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="C-vs-ZC Differential Equivalence & Benchmark Harness (Zero-float exact)."
@@ -888,6 +1073,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--self-check-c",
         action="store_true",
         help="Compile and verify all 5 reference C11 corpus files under -O3 -Werror and UBSan.",
+    )
+    parser.add_argument(
+        "--startup",
+        action="store_true",
+        help="Measure execve->exit startup latency, peak RSS (wait4), ELF relocations, and DT_NEEDED libs.",
+    )
+    parser.add_argument(
+        "--startup-pair",
+        nargs=2,
+        action="append",
+        metavar=("C_BIN", "ZC_BIN"),
+        help="Compare two prebuilt binaries in startup/relocation/RSS mode (repeatable; implies --startup).",
     )
     parser.add_argument(
         "--check-asan",
@@ -948,6 +1145,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.self_check_c:
         return _run_self_check_c(args)
+    if args.startup or args.startup_pair:
+        return _run_startup_bench(args)
     return _run_differential(args)
 
 

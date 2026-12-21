@@ -150,6 +150,7 @@ def _assert_bounded_stack_usage(c_path: Path, max_bytes: int = 32768) -> None:
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wno-psabi",
             stack_flag,
             "-UNDEBUG",
             "-I",
@@ -3385,11 +3386,14 @@ fn main() -> i64 {
             }
         }
     }
-    let o_ok = match try_option_chain(true, true) {
+    let has_first: bool = true;
+    let has_second: bool = true;
+    let missing_second: bool = false;
+    let o_ok = match try_option_chain(has_first, has_second) {
         Some(v) => v,
         None => -1,
     };
-    let o_no = match try_option_chain(true, false) {
+    let o_no = match try_option_chain(has_first, missing_second) {
         Some(v) => v,
         None => 7,
     };
@@ -4829,7 +4833,7 @@ fn main() -> i32 {
         std_shim_c = REPO_ROOT / "csrc" / "zclang_std_shim.c"
         proc_ex10_be = subprocess.run(
             [
-                host_cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-UNDEBUG",
+                host_cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wno-psabi", "-UNDEBUG",
                 "-DZC_RT_FORCE_SCALAR_SIMD", "-DZC_RT_LITTLE_ENDIAN=0",
                 f"-I{REPO_ROOT / 'csrc'}", str(ex10_c), str(std_shim_c), "-o", str(ex10_be_bin),
             ] + link_libs_for_compiler(host_cc),
@@ -7587,7 +7591,7 @@ fn main() -> i32 {
     }
     acc := 0i64
     for i in 0..13 {
-        acc = acc * 31 + i64(p[i].x * 100000.0f32) + i64(p[i].vx * 100000.0f32)
+        acc = acc *% 31 +% i64(p[i].x * 100000.0f32) +% i64(p[i].vx * 100000.0f32)
     }
     zc_ffi_print_i64("soa13", acc)
     0i32

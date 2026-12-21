@@ -116,8 +116,46 @@ fn main() -> i64 {
             )
 
 
+def test_which_c_compiler_skips_elan_clang() -> None:
+    import os
+    import stat
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+    from zclang.driver import _which_c_compiler
+
+    with tempfile.TemporaryDirectory() as td:
+        elan_bin = pathlib.Path(td) / ".elan" / "toolchains" / "leanprover--lean4" / "bin"
+        sys_bin = pathlib.Path(td) / "sysbin"
+        elan_bin.mkdir(parents=True)
+        sys_bin.mkdir(parents=True)
+        fake_elan = elan_bin / "clang"
+        fake_sys = sys_bin / "clang"
+        for p in (fake_elan, fake_sys):
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+        old_path = os.environ.get("PATH", "")
+        try:
+            os.environ["PATH"] = os.pathsep.join([str(elan_bin), str(sys_bin)])
+            got = _which_c_compiler("clang")
+            assert got is not None and pathlib.Path(got).resolve() == fake_sys.resolve(), (
+                f"expected system clang {fake_sys}, got {got}"
+            )
+            os.environ["PATH"] = str(elan_bin)
+            got_fb = _which_c_compiler("clang")
+            assert got_fb is not None and pathlib.Path(got_fb).resolve() == fake_elan.resolve(), (
+                f"expected fallback elan clang {fake_elan}, got {got_fb}"
+            )
+        finally:
+            os.environ["PATH"] = old_path
+
+
 if __name__ == "__main__":
-    for fn in [test_signed_overflow_traps_across_cc_and_opt, test_wrapping_ops_wrap_cleanly]:
+    for fn in [
+        test_signed_overflow_traps_across_cc_and_opt,
+        test_wrapping_ops_wrap_cleanly,
+        test_which_c_compiler_skips_elan_clang,
+    ]:
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 2/2 PASSED")
+    print("ALL 3/3 PASSED")

@@ -749,6 +749,22 @@ def _raise_backend_compile_error(
     )
 
 
+def _which_c_compiler(name: str) -> Optional[str]:
+    """Resolve a C compiler on PATH, skipping Lean 4's internal `.elan/toolchains` clang (lacks `<stdalign.h>`)."""
+    if name == "clang":
+        raw_path = os.environ.get("PATH", "")
+        if raw_path:
+            filtered = [
+                entry
+                for entry in raw_path.split(os.pathsep)
+                if ".elan/toolchains" not in entry.replace("\\", "/")
+            ]
+            found = shutil.which("clang", path=os.pathsep.join(filtered))
+            if found is not None:
+                return found
+    return shutil.which(name)
+
+
 def detect_c_compiler(preference: str = "auto") -> str:
     """Detect available C11 backend compiler (`gcc`, `clang`, `clang-cl`, `cl`, `zig`, or `ccomp`)."""
     pref = " ".join(preference.strip().split())
@@ -764,7 +780,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
             )
         return path
     if pref_low == "clang":
-        path = shutil.which("clang")
+        path = _which_c_compiler("clang")
         if path is None:
             raise ZcError.single(
                 code="E6002",
@@ -804,7 +820,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
             )
         return path
     for cand in ("gcc", "clang", "cc", "clang-cl", "cl"):
-        path = shutil.which(cand)
+        path = _which_c_compiler(cand)
         if path is not None:
             return path
     raise ZcError.single(
@@ -882,7 +898,7 @@ def resolve_cc_kind_and_prefix(
         zig_path = shutil.which("zig")
         if zig_path is not None:
             return "zig", ([zig_path, "cc"] if resolve_in_path else ["zig", "cc"]), "c11"
-        clang_path = shutil.which("clang")
+        clang_path = _which_c_compiler("clang")
         if clang_path is not None:
             return "clang", ([clang_path] if resolve_in_path else ["clang"]), "c11"
         if is_msvc_target(eff_target):
@@ -903,7 +919,7 @@ def resolve_cc_kind_and_prefix(
 
     if resolve_in_path:
         for cand in ("gcc", "clang", "cc"):
-            auto_bin = shutil.which(cand)
+            auto_bin = _which_c_compiler(cand)
             if auto_bin is not None:
                 stem = Path(auto_bin).stem.lower()
                 kind = "clang" if "clang" in stem else ("gcc" if "gcc" in stem else "cc")
@@ -1580,6 +1596,7 @@ def build_cc_compile_flags(
             "-Wextra",
             "-Werror",
             "-Wno-type-limits",
+            "-Wno-psabi",
             "-UNDEBUG",
             f"-I{eff_csrc}",
         ]
@@ -1736,6 +1753,17 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
+    if (
+        eff_plat.startswith("linux")
+        and eff_backend != "compcert"
+        and not compile_only
+        and any(
+            fl in ("-fuse-ld=lld", "-fuse-ld=mold")
+            or fl.endswith(("/ld.lld", "/mold"))
+            for fl in compile_flags
+        )
+    ):
+        cmd.append("-Wl,-z,rodynamic")
     if tiny and eff_backend != "compcert" and eff_plat != "darwin":
         if not debug_lines and sanitize == "none":
             cmd.append("-s")

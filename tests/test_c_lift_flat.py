@@ -2994,6 +2994,30 @@ int main(void) {
     _check_flat_parity("m32_c_str_raw_bytes", src)
 
 
+def test_driver_rodynamic_flag_policy() -> None:
+    from zclang.driver import build_cc_command
+
+    linux_gnu = build_cc_command(
+        ["in.c"], "out", cc="clang", target="x86_64-linux-gnu", resolve_in_path=False
+    )
+    assert "-Wl,-z,rodynamic" not in linux_gnu, f"default ld must not get rodynamic: {linux_gnu}"
+
+    linux_lld = build_cc_command(
+        ["in.c"], "out", cc="clang", target="x86_64-linux-gnu", extra_cflags=["-fuse-ld=lld"], resolve_in_path=False
+    )
+    assert "-Wl,-z,rodynamic" in linux_lld, f"Linux lld must get rodynamic: {linux_lld}"
+
+    linux_mold = build_cc_command(
+        ["in.c"], "out", cc="clang", target="x86_64-linux-gnu", extra_cflags=["-fuse-ld=mold"], resolve_in_path=False
+    )
+    assert "-Wl,-z,rodynamic" in linux_mold, f"Linux mold must get rodynamic: {linux_mold}"
+
+    macos_lld = build_cc_command(
+        ["in.c"], "out", cc="clang", target="aarch64-apple-darwin", extra_cflags=["-fuse-ld=lld"], resolve_in_path=False
+    )
+    assert "-Wl,-z,rodynamic" not in macos_lld, f"macOS must not get rodynamic: {macos_lld}"
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -3036,6 +3060,7 @@ def main() -> int:
         test_flat_m30_goto_sm_alloca_reclaim,
         test_flat_m31_scc_float_bit_marshaling,
         test_flat_m32_c_str_raw_bytes,
+        test_driver_rodynamic_flag_policy,
     ]
     for fn in tests:
         fn()

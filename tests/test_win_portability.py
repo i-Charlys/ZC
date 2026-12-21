@@ -235,7 +235,10 @@ uint32_t decode_header(const ZcUdpFrame *f, mingw_custom_sys_t salt) {
     cleaned, sys_tds = _filter_gcc_e_output_with_sys_typedefs(
         pp_stream, target_path=r"C:\Users\dev\zcrudp\src\codec.c"
     )
-    assert "_iobuf" not in cleaned, f"MinGW stdio.h leaked into filtered output:\n{cleaned}"
+    assert "printf(" not in cleaned and "__declspec" not in cleaned, (
+        f"MinGW stdio.h function decl leaked into filtered output:\n{cleaned}"
+    )
+    assert "FILE" in cleaned, "System FILE typedef must be preserved for downstream lifting"
     assert "mingw_printf" not in cleaned
     assert "mingw_custom_sys_t" in sys_tds, f"Expected harvested system typedef, got {sys_tds}"
     assert "ZcUdpFrame" in cleaned, "User header struct ZcUdpFrame must be preserved"

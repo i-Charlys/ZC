@@ -262,8 +262,8 @@ def _paren_operand(s: str) -> str:
     return f"({s})"
 
 
-_STATIC_BUF_THRESHOLD = 32768
-_NONSTATIC_RSTACK_THRESHOLD = 32768
+_STATIC_BUF_THRESHOLD = 4096
+_NONSTATIC_RSTACK_THRESHOLD = 16384
 
 _INT_TYPE_BOUNDS: Dict[str, Tuple[int, int]] = {
     **{f"u{w}": (0, (1 << w) - 1) for w in range(1, 65)},
@@ -4128,7 +4128,7 @@ class _C11Codegen:
             has_nonzero_aara = cert.hwm_bytes_const > 0 or any(
                 v != 0 for v in cert.coeffs_int.values()
             )
-            if not needs_rstack or not has_nonzero_aara:
+            if (self.uses_mmu_arena and not needs_rstack) or not has_nonzero_aara:
                 continue
             if cert.degree >= 1 and cert.denom > 0 and cert.coeffs_int.get("H", 0) == 0 and cert.coeffs_int.get("B", 0) == 0:
                 p_vals = [str(cert.coeffs_int.get("n", 0))]
