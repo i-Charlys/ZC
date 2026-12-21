@@ -1269,6 +1269,38 @@ def soa_conflict_free_stride_bytes(raw_bytes: int, line_bytes: int = 128) -> int
     return odd_lines * line_bytes
 
 
+def option_niche_info(
+    ty: OptionTy,
+    enums: Optional[Mapping[str, EnumDefInfo]] = None,
+) -> Optional[Tuple[str, int, int, int, int, int]]:
+    """Return `(c_backing_ty, byte_size, align, none_val_int, remaining_niches, step_dir)`
+    when `OptionTy` has a lossless 1-byte niche encoding, or `None` otherwise.
+
+    Strictly conservative: never niche-packs raw `PtrTy` (C `*T` allows `Some(NULL)`),
+    never NaN-boxes `f32`/`f64` (preserves bit-exact NaN payloads and `-ffast-math` safety),
+    and never stores tags inside struct padding.
+    """
+    elem = ty.elem
+    if elem == BOOL_TY:
+        return ("uint8_t", 1, 1, 2, 253, 1)
+    if isinstance(elem, EnumTy) and enums is not None:
+        einfo = enums.get(elem.name)
+        if (
+            einfo is not None
+            and einfo.underlying_type == U8_TY
+            and not einfo.is_recursive
+            and len(einfo.variants) <= 255
+            and all((not v.payload_types) and 0 <= v.tag <= 254 for v in einfo.variants)
+        ):
+            max_tag = max((v.tag for v in einfo.variants), default=-1)
+            return ("uint8_t", 1, 1, 255, 254 - max_tag, -1)
+    if isinstance(elem, OptionTy):
+        inner = option_niche_info(elem, enums)
+        if inner is not None and inner[4] >= 1:
+            return (inner[0], inner[1], inner[2], inner[3] + inner[5], inner[4] - 1, inner[5])
+    return None
+
+
 def c_align_of(
     ty: Type,
     enums: Optional[Mapping[str, EnumDefInfo]] = None,
@@ -1305,7 +1337,10 @@ def c_align_of(
             return 1
         return max(c_align_of(e, enums, structs, _seen) for e in ty.elems)
     if isinstance(ty, OptionTy):
-        return max(4, c_align_of(ty.elem, enums, structs, _seen))
+        niche = option_niche_info(ty, enums)
+        if niche is not None:
+            return niche[2]
+        return max(1, c_align_of(ty.elem, enums, structs, _seen))
     if isinstance(ty, ResultTy):
         return max(
             4,
@@ -1408,11 +1443,13 @@ def c_size_estimate(
             offset = _align_up(offset, a) + s
         return _align_up(offset, max_align)
     if isinstance(ty, OptionTy):
+        niche = option_niche_info(ty, enums)
+        if niche is not None:
+            return niche[1]
         elem_align = c_align_of(ty.elem, enums, structs, _seen)
         elem_size = c_size_estimate(ty.elem, enums, structs, _seen)
-        max_align = max(4, elem_align)
-        offset = _align_up(4, elem_align) + elem_size
-        return _align_up(offset, max_align)
+        max_align = max(1, elem_align)
+        return _align_up(elem_size + 1, max_align)
     if isinstance(ty, ResultTy):
         ok_align = c_align_of(ty.ok, enums, structs, _seen)
         err_align = c_align_of(ty.err, enums, structs, _seen)
@@ -1931,6 +1968,7 @@ __all__ = [
     "is_flat_value_enum",
     "contains_ptr_type",
     "contains_slice_type",
+    "option_niche_info",
     "c_align_of",
     "c_size_estimate",
     "resolve_type_expr",

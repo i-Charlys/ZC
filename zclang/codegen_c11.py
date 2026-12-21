@@ -148,6 +148,7 @@ from zclang.typesys import (
     is_simd_type,
     is_unit_or_void,
     is_unsigned_int_type,
+    option_niche_info,
     parse_int_prim_name,
     soa_conflict_free_stride_bytes,
 )
@@ -3051,13 +3052,67 @@ class _C11Codegen:
             f"typedef struct {{\n" + "\n".join(fields) + f"\n}} {cname};"
         )
 
+    def _option_niche_info(self, ty: OptionTy) -> Optional[Tuple[str, str, str]]:
+        """Return `(c_backing_ty, none_val_c, inner_val_c_ty)` if `ty` has a 1-byte niche encoding."""
+        cur: Type = ty.elem
+        while isinstance(cur, OptionTy):
+            cur = cur.elem
+        if isinstance(cur, EnumTy) and cur.name in self.fbip_enums:
+            return None
+        info = option_niche_info(ty, self.tc.enums)
+        if info is None:
+            return None
+        return (info[0], f"UINT8_C({info[3]})", self._c_val_type(ty.elem))
+
+    def _opt_is_some_expr(self, expr_c: str, ty: OptionTy) -> str:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            return f"(({expr_c}) != {niche[1]})"
+        return f"({expr_c}).is_some"
+
+    def _opt_val_expr(self, expr_c: str, ty: OptionTy) -> str:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            return f"(({niche[2]})({expr_c}))"
+        return f"({expr_c}).val"
+
+    def _opt_emit_some(self, c_ty: str, tmp: str, val_c: str, ty: OptionTy) -> None:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            self._emit_line(f"{c_ty} {tmp} = ({niche[0]})({val_c});")
+            return
+        self._emit_line(f"{c_ty} {tmp}; memset(&{tmp}, 0, sizeof({tmp})); {tmp}.val = {val_c}; {tmp}.is_some = true;")
+
+    def _opt_emit_none(self, c_ty: str, tmp: str, ty: OptionTy) -> None:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            self._emit_line(f"{c_ty} {tmp} = {niche[1]};")
+            return
+        self._emit_line(f"{c_ty} {tmp}; memset(&{tmp}, 0, sizeof({tmp})); {tmp}.is_some = false;")
+
+    def _opt_assign_some(self, lhs_c: str, val_c: str, ty: OptionTy) -> str:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            return f"{lhs_c} = ({niche[0]})({val_c});"
+        return f"{lhs_c}.val = {val_c}; {lhs_c}.is_some = true;"
+
+    def _opt_assign_none(self, lhs_c: str, ty: OptionTy) -> str:
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            return f"{lhs_c} = {niche[1]};"
+        return f"memset(&({lhs_c}), 0, sizeof({lhs_c})); {lhs_c}.is_some = false;"
+
     def _register_option_type(self, ty: OptionTy, key: str) -> None:
         self._registered_type_keys.add(key)
         cname = f"Zc_{key}"
         self._type_names[key] = cname
+        niche = self._option_niche_info(ty)
+        if niche is not None:
+            self._type_defs.append(f"typedef {niche[0]} {cname}; /* niche-packed Option */")
+            return
         val_c = self._c_val_type(ty.elem)
         self._type_defs.append(
-            f"typedef struct {{\n    bool is_some;\n    {val_c} val;\n}} {cname};"
+            f"typedef struct {{\n    {val_c} val;\n    bool is_some;\n}} {cname};"
         )
 
     def _register_result_type(self, ty: ResultTy, key: str) -> None:
@@ -6602,7 +6657,7 @@ class _C11Codegen:
                 if isinstance(ret_ty, ResultTy):
                     err_cond = f"!{ret_tmp}.is_ok"
                 elif isinstance(ret_ty, OptionTy):
-                    err_cond = f"!{ret_tmp}.is_some"
+                    err_cond = f"!{self._opt_is_some_expr(ret_tmp, ret_ty)}"
                 self._emit_all_cleanups_to_fn_root(err_cond=err_cond)
                 self._emit_line(f"return {ret_tmp};")
             return
@@ -9734,7 +9789,7 @@ class _C11Codegen:
                 opt_val = self._emit_expr(ci.init)
                 opt_tmp = self._fresh_tmp("wopt")
                 self._emit_line(f"{self._c_val_type(opt_ty)} {opt_tmp} = {opt_val};")
-                self._emit_line(f"if (!{opt_tmp}.is_some) {{")
+                self._emit_line(f"if (!{self._opt_is_some_expr(opt_tmp, opt_ty)}) {{")
                 self._indent += 1
                 if has_inits:
                     self._emit_cleanup_list(self._cleanup_stack[-1])
@@ -9743,7 +9798,7 @@ class _C11Codegen:
                 self._emit_line("}")
                 c_name = self._fresh_c_var(ci.name)
                 elem_c = self._c_val_type(opt_ty.elem)
-                self._emit_line(f"{elem_c} {c_name} = {opt_tmp}.val;")
+                self._emit_line(f"{elem_c} {c_name} = {self._opt_val_expr(opt_tmp, opt_ty)};")
                 self._emit_line(f"(void){c_name};")
                 is_any = isinstance(opt_ty.elem, VarArrayTy)
                 if is_any:
@@ -15263,9 +15318,9 @@ class _C11Codegen:
                 self._emit_line(f"{self._c_val_type(opt_ty)} {opt_tmp} = {opt_val};")
                 res_tmp = self._fresh_tmp("ncres")
                 self._emit_line(f"{self._c_val_type(res_ty)} {res_tmp};")
-                self._emit_line(f"if ({opt_tmp}.is_some) {{")
+                self._emit_line(f"if ({self._opt_is_some_expr(opt_tmp, opt_ty)}) {{")
                 self._indent += 1
-                self._emit_line(f"{res_tmp} = {opt_tmp}.val;")
+                self._emit_line(f"{res_tmp} = {self._opt_val_expr(opt_tmp, opt_ty)};")
                 self._indent -= 1
                 self._emit_line("} else {")
                 self._indent += 1
@@ -15542,19 +15597,18 @@ class _C11Codegen:
                     return "0u"
                 return f"({try_tmp}).u.ok"
             assert isinstance(inner_ty, OptionTy)
-            self._emit_line(f"if (ZC_RT_UNLIKELY(!{try_tmp}.is_some)) {{")
+            self._emit_line(f"if (ZC_RT_UNLIKELY(!{self._opt_is_some_expr(try_tmp, inner_ty)})) {{")
             self._indent += 1
             rtmp = self._fresh_tmp("try_none")
-            self._emit_line(f"{ret_c} {rtmp};")
-            self._emit_line(f"memset(&{rtmp}, 0, sizeof({rtmp}));")
-            self._emit_line(f"{rtmp}.is_some = false;")
+            assert isinstance(self._cur_ret_type, OptionTy)
+            self._opt_emit_none(ret_c, rtmp, self._cur_ret_type)
             self._emit_all_cleanups_to_fn_root(is_err=True)
             self._emit_line(f"return {rtmp};")
             self._indent -= 1
             self._emit_line("}")
             if is_unit_or_void(inner_ty.elem):
                 return "0u"
-            return f"({try_tmp}).val"
+            return self._opt_val_expr(try_tmp, inner_ty)
 
         if isinstance(expr, FieldExpr):
             fref = self.tc.flags_member_refs.get(id(expr))
@@ -15999,9 +16053,10 @@ class _C11Codegen:
     ) -> str:
         if is_option:
             ty = self.tc.type_of(expr)
+            assert isinstance(ty, OptionTy)
             c_ty = self._c_val_type(ty)
             tmp = self._fresh_tmp("opt")
-            self._emit_line(f"{c_ty} {tmp}; memset(&{tmp}, 0, sizeof({tmp})); {tmp}.is_some = false;")
+            self._opt_emit_none(c_ty, tmp, ty)
             return tmp
 
         ename_m = _mangle_ident(enum_name)
@@ -16177,7 +16232,7 @@ class _C11Codegen:
             if isinstance(opt_ty.elem, VarArrayTy):
                 self._emit_invalidate_opt_res_vararray(ci.init, opt_ty)
                 self._cleanup_stack[-1].append(_ScopeCleanup(kind="opt_any_arr", c_expr=opt_tmp))
-            cond_inner = f"{opt_tmp}.is_some"
+            cond_inner = self._opt_is_some_expr(opt_tmp, opt_ty)
         else:
             for ci in expr.cond_inits:
                 self._emit_cond_init_bind(ci)
@@ -16251,7 +16306,7 @@ class _C11Codegen:
                 self._push_scope()
                 c_name = self._fresh_c_var(ci.name)
                 elem_c = self._c_val_type(opt_ty.elem)
-                self._emit_line(f"{elem_c} {c_name} = {opt_tmp}.val;")
+                self._emit_line(f"{elem_c} {c_name} = {self._opt_val_expr(opt_tmp, opt_ty)};")
                 self._emit_line(f"(void){c_name};")
                 is_any = isinstance(opt_ty.elem, VarArrayTy)
                 if is_any:
@@ -16606,7 +16661,8 @@ class _C11Codegen:
             vc = self.tc.varpat_ctors.get(id(pat))
             if vc is not None:
                 if vc.is_option:
-                    return f"!({scrut_expr}).is_some"
+                    assert isinstance(ty, OptionTy)
+                    return f"!{self._opt_is_some_expr(scrut_expr, ty)}"
                 ename_m = _mangle_ident(vc.enum_name)
                 vname_m = _mangle_ident(vc.ctor_name)
                 if vc.enum_name in self.fbip_enums:
@@ -16639,11 +16695,12 @@ class _C11Codegen:
         if isinstance(pat, CtorPat):
             if isinstance(ty, OptionTy):
                 if pat.ctor_name == "None":
-                    return f"!({scrut_expr}).is_some"
-                sub_c = self._pattern_cond(pat.args[0], f"({scrut_expr}).val", ty.elem)
+                    return f"!{self._opt_is_some_expr(scrut_expr, ty)}"
+                sub_c = self._pattern_cond(pat.args[0], self._opt_val_expr(scrut_expr, ty), ty.elem)
+                is_some_c = self._opt_is_some_expr(scrut_expr, ty)
                 if sub_c == "true":
-                    return f"({scrut_expr}).is_some"
-                return f"(({scrut_expr}).is_some && {sub_c})"
+                    return is_some_c
+                return f"({is_some_c} && {sub_c})"
             if isinstance(ty, ResultTy):
                 if pat.ctor_name == "Ok":
                     sub_c = self._pattern_cond(pat.args[0], f"({scrut_expr}).u.ok", ty.ok)
@@ -16724,7 +16781,7 @@ class _C11Codegen:
         if isinstance(pat, CtorPat):
             if isinstance(ty, OptionTy):
                 if pat.ctor_name == "Some":
-                    self._emit_pattern_binds(pat.args[0], f"({scrut_expr}).val", ty.elem)
+                    self._emit_pattern_binds(pat.args[0], self._opt_val_expr(scrut_expr, ty), ty.elem)
                 return
             if isinstance(ty, ResultTy):
                 if pat.ctor_name == "Ok":
@@ -16897,7 +16954,7 @@ class _C11Codegen:
             )
             c_ty = self._c_val_type(opt_ty)
             tmp = self._fresh_tmp("some")
-            self._emit_line(f"{c_ty} {tmp} = {{ .is_some = true, .val = {val} }};")
+            self._opt_emit_some(c_ty, tmp, val, opt_ty)
             return tmp
 
         if ct.kind in ("result_ok", "result_err"):
@@ -17709,9 +17766,13 @@ class _C11Codegen:
         if mode == "sat":
             return sat_expr
         otmp = self._fresh_tmp("tryc")
+        assert isinstance(res_ty, OptionTy)
         c_opt = self._c_val_type(res_ty)
         self._emit_line(f"{c_opt} {otmp};")
-        self._emit_line(f"if ({cond}) {{ {otmp}.is_some = true; {otmp}.val = ({c_dst}){tmp}; }} else {{ {otmp}.is_some = false; {otmp}.val = ({c_dst})0; }}")
+        self._emit_line(
+            f"if ({cond}) {{ {self._opt_assign_some(otmp, f'({c_dst}){tmp}', res_ty)} }} "
+            f"else {{ {self._opt_assign_none(otmp, res_ty)} }}"
+        )
         return otmp
 
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
@@ -18391,7 +18452,8 @@ class _C11Codegen:
             elem_c = self._c_val_type(ch_ty.elem)
             ch_ref = ch_vb.c_name if ch_vb.is_pointer_param else f"&{ch_vb.c_name}"
             out_opt = self._fresh_tmp("ropt")
-            self._emit_line(f"{opt_c} {out_opt}; memset(&{out_opt}, 0, sizeof({out_opt}));")
+            assert isinstance(opt_ty, OptionTy)
+            self._opt_emit_none(opt_c, out_opt, opt_ty)
 
             if ch_vb.is_chan_scalar:
                 wtmp = self._fresh_tmp("rw")
@@ -18399,23 +18461,23 @@ class _C11Codegen:
                     if bname == "recv":
                         self._emit_line(f"uint64_t {wtmp} = zc_rt_spsc_recv_u64(({ch_ref})->spsc);")
                         self._emit_line(f"{elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
-                        self._emit_line(f"{out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
+                        self._emit_line(self._opt_assign_some(out_opt, f"zc_rv_{wtmp}", opt_ty))
                     else:
                         self._emit_line(f"uint64_t {wtmp} = 0u;")
                         self._emit_line(f"if (zc_rt_spsc_try_recv_u64(({ch_ref})->spsc, &{wtmp})) {{")
                         self._emit_line(f"    {elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
-                        self._emit_line(f"    {out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
+                        self._emit_line(f"    {self._opt_assign_some(out_opt, f'zc_rv_{wtmp}', opt_ty)}")
                         self._emit_line("}")
                 else:
                     if bname == "recv":
                         self._emit_line(f"uint64_t {wtmp} = zc_rt_mpsc_recv_u64(({ch_ref})->mpsc, NULL);")
                         self._emit_line(f"{elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
-                        self._emit_line(f"{out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
+                        self._emit_line(self._opt_assign_some(out_opt, f"zc_rv_{wtmp}", opt_ty))
                     else:
                         self._emit_line(f"uint64_t {wtmp} = 0u;")
                         self._emit_line(f"if (zc_rt_mpsc_try_recv_u64(({ch_ref})->mpsc, NULL, &{wtmp})) {{")
                         self._emit_line(f"    {elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
-                        self._emit_line(f"    {out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
+                        self._emit_line(f"    {self._opt_assign_some(out_opt, f'zc_rv_{wtmp}', opt_ty)}")
                         self._emit_line("}")
             else:
                 vtmp = self._fresh_tmp("rbytes")
@@ -18425,24 +18487,24 @@ class _C11Codegen:
                         self._emit_line(
                             f"(void)zc_rt_spsc_recv_bytes(({ch_ref})->spsc, ({ch_ref})->pool, &{vtmp}, (uint16_t)sizeof({vtmp}));"
                         )
-                        self._emit_line(f"{out_opt}.is_some = true; {out_opt}.val = {vtmp};")
+                        self._emit_line(self._opt_assign_some(out_opt, vtmp, opt_ty))
                     else:
                         self._emit_line(
                             f"if (zc_rt_spsc_try_recv_bytes(({ch_ref})->spsc, ({ch_ref})->pool, &{vtmp}, (uint16_t)sizeof({vtmp}), NULL)) {{"
                         )
-                        self._emit_line(f"    {out_opt}.is_some = true; {out_opt}.val = {vtmp};")
+                        self._emit_line(f"    {self._opt_assign_some(out_opt, vtmp, opt_ty)}")
                         self._emit_line("}")
                 else:
                     if bname == "recv":
                         self._emit_line(
                             f"(void)zc_rt_mpsc_recv_bytes(({ch_ref})->mpsc, ({ch_ref})->pool, NULL, &{vtmp}, (uint16_t)sizeof({vtmp}));"
                         )
-                        self._emit_line(f"{out_opt}.is_some = true; {out_opt}.val = {vtmp};")
+                        self._emit_line(self._opt_assign_some(out_opt, vtmp, opt_ty))
                     else:
                         self._emit_line(
                             f"if (zc_rt_mpsc_try_recv_bytes(({ch_ref})->mpsc, ({ch_ref})->pool, NULL, &{vtmp}, (uint16_t)sizeof({vtmp}), NULL)) {{"
                         )
-                        self._emit_line(f"    {out_opt}.is_some = true; {out_opt}.val = {vtmp};")
+                        self._emit_line(f"    {self._opt_assign_some(out_opt, vtmp, opt_ty)}")
                         self._emit_line("}")
             return out_opt
 

@@ -1,0 +1,233 @@
+// std/opt_soa.zc — Explicit 64-Element AoSoA Validity-Bitmap Option Blocks
+//
+// Canonical pure-ZC implementation (0 malloc, 0 recursion, 0 raw {}, AARA-clean):
+//   Stores 64 optional 64-bit values as `vals: T[64]` + `valid: u64` bitmap
+//   (bit `1u64 << i` = Some, `0` = none), matching Arrow / DuckDB / Velox:
+//     - 520 B per 64 elements (8.125 B/elem) vs 1,024 B AoS { T val; bool is_some; }[64]
+//     - 1.969x memory & L1d density, preserving full 64-bit domain (incl. NaN payloads).
+//   Concurrency (ISO C11 §3.14): lanes share the `valid: u64` word, so distinct threads must
+//   not concurrently mutate lanes of the same `OptBlock64*` without external synchronization.
+
+struct OptBlock64I64 {
+    vals: i64[64],
+    valid: u64,
+}
+
+struct OptBlock64U64 {
+    vals: u64[64],
+    valid: u64,
+}
+
+struct OptBlock64F64 {
+    vals: f64[64],
+    valid: u64,
+}
+
+fn opt_popcount_u64(x_in: u64) -> u64 {
+    x := x_in
+    x = x - ((x >> 1u64) & 0x5555555555555555u64)
+    x = (x & 0x3333333333333333u64) + ((x >> 2u64) & 0x3333333333333333u64)
+    x = (x + (x >> 4u64)) & 0x0F0F0F0F0F0F0F0Fu64
+    return (x *% 0x0101010101010101u64) >> 56u64
+}
+
+// =========================================================================
+// OptBlock64I64
+// =========================================================================
+
+fn opt_b64_i64_init(b: &OptBlock64I64) {
+    b.valid = 0u64
+    for i in 0u64..64u64 {
+        b.vals[i] = 0i64
+    }
+}
+
+fn opt_b64_i64_is_some(b: &OptBlock64I64, idx: u64) -> bool {
+    if idx >= 64u64 {
+        return false
+    }
+    return ((b.valid >> idx) & 1u64) != 0u64
+}
+
+fn opt_b64_i64_set_some(b: &OptBlock64I64, idx: u64, val: i64) {
+    if idx >= 64u64 {
+        return
+    }
+    b.vals[idx] = val
+    b.valid = b.valid | (1u64 << idx)
+}
+
+fn opt_b64_i64_set_none(b: &OptBlock64I64, idx: u64) {
+    if idx >= 64u64 {
+        return
+    }
+    b.valid = b.valid & (~(1u64 << idx))
+}
+
+fn opt_b64_i64_get(b: &OptBlock64I64, idx: u64) -> ?i64 {
+    if idx >= 64u64 {
+        return none
+    }
+    if ((b.valid >> idx) & 1u64) == 0u64 {
+        return none
+    }
+    return Some(b.vals[idx])
+}
+
+fn opt_b64_i64_count_some(b: &OptBlock64I64) -> u64 {
+    return opt_popcount_u64(b.valid)
+}
+
+fn opt_b64_i64_sum_valid(b: &OptBlock64I64) -> i64 {
+    mask: u64 := b.valid
+    if mask == 0u64 {
+        return 0i64
+    }
+    acc: i64 := 0i64
+    if mask == 0xFFFFFFFFFFFFFFFFu64 {
+        for i in 0u64..64u64 {
+            acc = acc +% b.vals[i]
+        }
+        return acc
+    }
+    for i in 0u64..64u64 {
+        if ((mask >> i) & 1u64) != 0u64 {
+            acc = acc +% b.vals[i]
+        }
+    }
+    return acc
+}
+
+// =========================================================================
+// OptBlock64U64
+// =========================================================================
+
+fn opt_b64_u64_init(b: &OptBlock64U64) {
+    b.valid = 0u64
+    for i in 0u64..64u64 {
+        b.vals[i] = 0u64
+    }
+}
+
+fn opt_b64_u64_is_some(b: &OptBlock64U64, idx: u64) -> bool {
+    if idx >= 64u64 {
+        return false
+    }
+    return ((b.valid >> idx) & 1u64) != 0u64
+}
+
+fn opt_b64_u64_set_some(b: &OptBlock64U64, idx: u64, val: u64) {
+    if idx >= 64u64 {
+        return
+    }
+    b.vals[idx] = val
+    b.valid = b.valid | (1u64 << idx)
+}
+
+fn opt_b64_u64_set_none(b: &OptBlock64U64, idx: u64) {
+    if idx >= 64u64 {
+        return
+    }
+    b.valid = b.valid & (~(1u64 << idx))
+}
+
+fn opt_b64_u64_get(b: &OptBlock64U64, idx: u64) -> ?u64 {
+    if idx >= 64u64 {
+        return none
+    }
+    if ((b.valid >> idx) & 1u64) == 0u64 {
+        return none
+    }
+    return Some(b.vals[idx])
+}
+
+fn opt_b64_u64_count_some(b: &OptBlock64U64) -> u64 {
+    return opt_popcount_u64(b.valid)
+}
+
+fn opt_b64_u64_sum_valid(b: &OptBlock64U64) -> u64 {
+    mask: u64 := b.valid
+    if mask == 0u64 {
+        return 0u64
+    }
+    acc: u64 := 0u64
+    if mask == 0xFFFFFFFFFFFFFFFFu64 {
+        for i in 0u64..64u64 {
+            acc = acc +% b.vals[i]
+        }
+        return acc
+    }
+    for i in 0u64..64u64 {
+        if ((mask >> i) & 1u64) != 0u64 {
+            acc = acc +% b.vals[i]
+        }
+    }
+    return acc
+}
+
+// =========================================================================
+// OptBlock64F64
+// =========================================================================
+
+fn opt_b64_f64_init(b: &OptBlock64F64) {
+    b.valid = 0u64
+    for i in 0u64..64u64 {
+        b.vals[i] = 0.0
+    }
+}
+
+fn opt_b64_f64_is_some(b: &OptBlock64F64, idx: u64) -> bool {
+    if idx >= 64u64 {
+        return false
+    }
+    return ((b.valid >> idx) & 1u64) != 0u64
+}
+
+fn opt_b64_f64_set_some(b: &OptBlock64F64, idx: u64, val: f64) {
+    if idx >= 64u64 {
+        return
+    }
+    b.vals[idx] = val
+    b.valid = b.valid | (1u64 << idx)
+}
+
+fn opt_b64_f64_set_none(b: &OptBlock64F64, idx: u64) {
+    if idx >= 64u64 {
+        return
+    }
+    b.valid = b.valid & (~(1u64 << idx))
+}
+
+fn opt_b64_f64_get(b: &OptBlock64F64, idx: u64) -> ?f64 {
+    if idx >= 64u64 {
+        return none
+    }
+    if ((b.valid >> idx) & 1u64) == 0u64 {
+        return none
+    }
+    return Some(b.vals[idx])
+}
+
+fn opt_b64_f64_count_some(b: &OptBlock64F64) -> u64 {
+    return opt_popcount_u64(b.valid)
+}
+
+fn opt_b64_f64_sum_valid(b: &OptBlock64F64) -> f64 {
+    mask: u64 := b.valid
+    if mask == 0u64 {
+        return 0.0
+    }
+    acc: f64 := 0.0
+    if mask == 0xFFFFFFFFFFFFFFFFu64 {
+        for i in 0u64..64u64 {
+            acc = acc + b.vals[i]
+        }
+        return acc
+    }
+    for i in 0u64..64u64 {
+        if ((mask >> i) & 1u64) != 0u64 {
+            acc = acc + b.vals[i]
+        }
+    }
+    return acc
+}
