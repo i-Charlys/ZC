@@ -14665,13 +14665,38 @@ class _C11Codegen:
         )
         self._emit_line(f"uint64_t {ra0_tmp} = UINT64_C(0);")
         self._emit_line(f"uint64_t {ra1_tmp} = UINT64_C(0);")
+        batch_i64_mul = (
+            isinstance(rhs, BinExpr)
+            and rhs.op == "*"
+            and self.tc.type_of(rhs) == I64_TY
+            and self.tc.type_of(rhs.left) == I64_TY
+            and self.tc.type_of(rhs.right) == I64_TY
+        )
         self._emit_line(f"for (; {c_var} < {end4_tmp}; {c_var} += {lit_macro}(4)) {{")
         self._indent += 1
         try:
-            for k in range(4):
-                iv_vb.c_name = c_var if k == 0 else f"({c_var} + {lit_macro}({k}))"
-                ek = self._emit_expr(rhs)
-                self._emit_line(f"uint64_t {rt_tmps[k]} = (uint64_t)({ek});")
+            if batch_i64_mul:
+                assert isinstance(rhs, BinExpr)
+                ovf_tmp = self._fresh_tmp("ovf")
+                self._emit_line(f"bool {ovf_tmp} = false;")
+                for k in range(4):
+                    iv_vb.c_name = c_var if k == 0 else f"({c_var} + {lit_macro}({k}))"
+                    lk = self._emit_expr(rhs.left)
+                    rk = self._emit_expr(rhs.right)
+                    pk = self._fresh_tmp(f"pm{k}")
+                    self._emit_line(f"int64_t {pk} = 0;")
+                    self._emit_line(
+                        f"{ovf_tmp} = (bool)({ovf_tmp} | __builtin_mul_overflow((int64_t)({lk}), (int64_t)({rk}), &{pk}));"
+                    )
+                    self._emit_line(f"uint64_t {rt_tmps[k]} = (uint64_t){pk};")
+                self._emit_line(
+                    f'if (ZC_RT_UNLIKELY({ovf_tmp})) {{ zc_rt_trap("signed integer overflow in *", 0u, 0u); }}'
+                )
+            else:
+                for k in range(4):
+                    iv_vb.c_name = c_var if k == 0 else f"({c_var} + {lit_macro}({k}))"
+                    ek = self._emit_expr(rhs)
+                    self._emit_line(f"uint64_t {rt_tmps[k]} = (uint64_t)({ek});")
         finally:
             iv_vb.c_name = c_var
         self._emit_line(f"{ra0_tmp} += ({rt_tmps[0]} + {rt_tmps[1]});")
