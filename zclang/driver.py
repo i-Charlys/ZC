@@ -2198,6 +2198,7 @@ def compile_source(
     dump_dbsp: bool = False,
     dump_phases: bool = False,
     contracts_mode: str = "check",
+    require_proofs: bool = False,
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
@@ -2241,7 +2242,13 @@ def compile_source(
         fusion_rep.elided_let_ids if fusion_rep is not None and fusion_rep.elided_let_ids else None
     )
     sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
-    contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
+    contract_rep = verify_contracts(
+        prog,
+        tc,
+        strict=(contracts_mode == "strict" or require_proofs),
+        require_proofs=require_proofs,
+        primary_filename=filename,
+    )
     aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
     dbsp_rep: Optional[DbspPlanReport] = (
         analyze_dbsp_views(prog, tc) if tc.incremental_views else None
@@ -2854,6 +2861,13 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Wall 4 contract enforcement mode for Tier-3 unproved contracts (`check`, `debug`, `assume`, `strict`)",
     )
     parser.add_argument(
+        "--require-proofs",
+        "--ai-proofs",
+        dest="require_proofs",
+        action="store_true",
+        help="AI-proof mode: require every user function to carry statically proved mathematical `requires`/`ensures` contracts (E5206 on missing, E5205 on unproved)",
+    )
+    parser.add_argument(
         "--ram-budget",
         dest="ram_budget",
         type=int,
@@ -3277,6 +3291,13 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
         help="Reject Tier-3 non-linear/unproved contracts with E5205 instead of W5205",
     )
     parser.add_argument(
+        "--require-proofs",
+        "--ai-proofs",
+        dest="require_proofs",
+        action="store_true",
+        help="Require every user function to carry statically proved mathematical contracts (E5206/E5205)",
+    )
+    parser.add_argument(
         "--strict-syntax",
         dest="strict_syntax",
         action="store_true",
@@ -3351,7 +3372,13 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
             fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
         )
         sc = analyze_storage_coloring(ast_prog, tc, qr, elided_let_ids=elided_lets)
-        contract_rep = verify_contracts(ast_prog, tc, strict=bool(ns.strict))
+        contract_rep = verify_contracts(
+            ast_prog,
+            tc,
+            strict=(bool(ns.strict) or bool(ns.require_proofs)),
+            require_proofs=bool(ns.require_proofs),
+            primary_filename=str(zc_path),
+        )
         aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
         dbsp_rep = analyze_dbsp_views(ast_prog, tc) if tc.incremental_views else None
         phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
@@ -4564,6 +4591,13 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser.add_argument("--ram-budget", dest="ram_budget", type=int, default=None, help="Enforce static RAM budget in bytes (E5601)")
     parser.add_argument("--emit-cert", "--emit-proof-cert", dest="emit_cert", default=None, help="Write unified v2 Farkas/contract/AARA proof certificate bundle JSON")
     parser.add_argument("--strict", action="store_true", help="Reject Tier-3 non-linear/unproved contracts with E5205")
+    parser.add_argument(
+        "--require-proofs",
+        "--ai-proofs",
+        dest="require_proofs",
+        action="store_true",
+        help="Require every user function (except parameterless main and #[test]) to declare statically proved requires/ensures contracts (E5206 + strict E5205)",
+    )
     parser.add_argument("--strict-syntax", dest="strict_syntax", action="store_true", help="Enforce canonical ZC syntax (E4002)")
     parser.add_argument(
         "--diag",
@@ -4610,7 +4644,13 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
             fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
         )
         sc = analyze_storage_coloring(ast_prog, tc, qr, elided_let_ids=elided_lets)
-        contract_rep = verify_contracts(ast_prog, tc, strict=bool(ns.strict))
+        contract_rep = verify_contracts(
+            ast_prog,
+            tc,
+            strict=(bool(ns.strict) or bool(ns.require_proofs)),
+            require_proofs=bool(ns.require_proofs),
+            primary_filename=str(zc_path),
+        )
         aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
         phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
         dbsp_rep = analyze_dbsp_views(ast_prog, tc) if tc.incremental_views else None
@@ -5445,6 +5485,7 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 dump_dbsp=ns.dump_dbsp,
                 dump_phases=ns.dump_phases,
                 contracts_mode=ns.contracts_mode,
+                require_proofs=ns.require_proofs,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
                 ram_budget=ns.ram_budget,

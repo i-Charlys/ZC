@@ -1949,10 +1949,20 @@ def synthesize_decoupled_potentials_lp(
 
 
 class _ContractVerifier:
-    def __init__(self, prog: Program, tc: TypeCheckResult, *, strict: bool = False) -> None:
+    def __init__(
+        self,
+        prog: Program,
+        tc: TypeCheckResult,
+        *,
+        strict: bool = False,
+        require_proofs: bool = False,
+        primary_filename: Optional[str] = None,
+    ) -> None:
         self.prog = prog
         self.tc = tc
-        self.strict = strict
+        self.strict = strict or require_proofs
+        self.require_proofs = require_proofs
+        self.primary_filename = primary_filename
         self.fn_defs: Dict[str, FnDef] = {
             item.name: item for item in prog.items if isinstance(item, FnDef)
         }
@@ -2238,8 +2248,39 @@ class _ContractVerifier:
             decoupled_invariants=tuple(self.decoupled_invariants),
         )
 
+    def _is_primary_user_fn(self, fdef: FnDef) -> bool:
+        if fdef.name == "main" and not fdef.params:
+            return False
+        if getattr(fdef, "is_test", False):
+            return False
+        if self.primary_filename is not None and fdef.span is not None:
+            fn_file = getattr(fdef.span, "file", None)
+            if fn_file and fn_file != self.primary_filename:
+                try:
+                    if Path(fn_file).resolve() != Path(self.primary_filename).resolve():
+                        return False
+                except OSError:
+                    return False
+        return True
+
     def _verify_fn(self, fdef: FnDef) -> None:
         finfo = self.tc.fns[fdef.name]
+        if self.require_proofs and self._is_primary_user_fn(fdef):
+            if not fdef.requires and not fdef.ensures:
+                self.errors.error(
+                    code="E5206",
+                    message=(
+                        f"function `{fdef.name}` is missing a mathematical contract under `--require-proofs`"
+                    ),
+                    span=fdef.span,
+                    hint=(
+                        "add at least one statically provable `requires(...)` or `ensures(...)` "
+                        "mathematical contract (e.g. `requires(x >= 0) ensures(result >= x)`)"
+                    ),
+                    kind="contract_missing",
+                    facts={"fn_name": fdef.name, "require_proofs": True},
+                )
+                return
         # Skip functions with zero contracts AND zero calls to contracted callees AND zero loop contracts
         if not self._fn_has_any_contracts(fdef):
             return
@@ -4267,9 +4308,17 @@ def verify_contracts(
     tc: TypeCheckResult,
     *,
     strict: bool = False,
+    require_proofs: bool = False,
+    primary_filename: Optional[str] = None,
 ) -> ContractVerificationReport:
     """Run Wall 4 static Farkas + Chvátal-Gomory contract verification pass."""
-    return _ContractVerifier(prog, tc, strict=strict).verify_all()
+    return _ContractVerifier(
+        prog,
+        tc,
+        strict=strict,
+        require_proofs=require_proofs,
+        primary_filename=primary_filename,
+    ).verify_all()
 
 
 # ---------------------------------------------------------------------------

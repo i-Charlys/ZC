@@ -519,6 +519,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         fix="Express the contract using linear integer arithmetic (`+`, `-`, `* const`, `min`, `max`, `abs`), or compile without `--strict` to use honest checked runtime guards.",
     ),
     ErrorExplanation(
+        code="E5206",
+        title="Missing mathematical contract under `--require-proofs` / `--ai-proofs`",
+        category="Static Contracts",
+        cause="Under `--require-proofs` (AI-proof enforcement mode), every user-defined function (other than parameterless `main` and `#[test]` functions) must declare at least one statically provable mathematical contract (`requires(...)` and/or `ensures(...)`). Tier-3 runtime fallbacks are also forbidden (`E5205`).",
+        bad="fn clamp_pos(x: i64) -> i64 { if x < 0 { 0 } else { x } } // under --require-proofs",
+        good="fn clamp_pos(x: i64) -> i64 ensures(result >= 0) { if x < 0 { 0 } else { x } }",
+        fix="Add a statically provable `requires(...)` and/or `ensures(...)` clause expressing the function's mathematical specification.",
+    ),
+    ErrorExplanation(
         code="E5301",
         title="Non-deterministic effect forbidden inside `#[deterministic]` function",
         category="Determinism & DST",
