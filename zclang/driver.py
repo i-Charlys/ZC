@@ -2199,6 +2199,7 @@ def compile_source(
     dump_phases: bool = False,
     contracts_mode: str = "check",
     require_proofs: bool = False,
+    memcheck: bool = False,
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
@@ -2308,19 +2309,25 @@ def compile_source(
         sc,
         aara,
         lib_mode=emit_lib,
-        cert_sink=farkas_certs if (emit_proof_cert_path is not None or emit_lean_cert_path is not None or verify_lean_cert or print_stats) else None,
-        emit_line_directives=debug_lines,
+        cert_sink=farkas_certs if (emit_proof_cert_path is not None or emit_lean_cert_path is not None or verify_lean_cert or print_stats or memcheck) else None,
+        emit_line_directives=(debug_lines or memcheck),
         backend=eff_backend,
         fusion_report=fusion_rep,
         contract_report=contract_rep,
         contracts_mode=contracts_mode,
-        trap_assumes=(contracts_mode == "debug" or opt == "O0" or sanitize != "none"),
+        trap_assumes=(contracts_mode == "debug" or opt == "O0" or sanitize != "none" or memcheck),
         emit_gpu=emit_gpu,
         gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
         ram_budget_rep=ram_budget_rep,
     )
+    if memcheck:
+        mc_inject = '#define ZC_MEMCHECK 1\n#include "zc_memcheck.h"\n'
+        if "#include <stdlib.h>\n" in c_code:
+            c_code = c_code.replace("#include <stdlib.h>\n", "#include <stdlib.h>\n" + mc_inject, 1)
+        else:
+            c_code = mc_inject + c_code
 
     if print_stats:
         from zclang.ast import Block, GhostStmt, IfExpr, ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt, FnDef
@@ -2866,6 +2873,12 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="require_proofs",
         action="store_true",
         help="AI-proof mode: require every user function to carry statically proved mathematical `requires`/`ensures` contracts (E5206 on missing, E5205 on unproved)",
+    )
+    parser.add_argument(
+        "--memcheck",
+        dest="memcheck",
+        action="store_true",
+        help="Enable embedded Valgrind-style shadow-memory runtime (`zc_memcheck.h`: redzones, shadow V-bits, UAF, double-free, leak summary)",
     )
     parser.add_argument(
         "--ram-budget",
@@ -5150,6 +5163,98 @@ def compile_via_selfhost(
         return EXIT_OK
 
 
+def cmd_memcheck(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Handle `zc memcheck <file.zc> [--valgrind] [--diag=human|ai|json] [-- args...]`."""
+    tokens = list(argv)
+    prog_args: List[str] = []
+    if "--" in tokens:
+        sep = tokens.index("--")
+        prog_args = tokens[sep + 1 :]
+        tokens = tokens[:sep]
+
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} memcheck",
+        description="Run a ZC program under ZC's embedded Valgrind-style shadow-memory checker (redzones, shadow V-bits, UAF, double-free, leak summary) + optional system Valgrind.",
+    )
+    parser.add_argument("file", help="Path to `.zc` file to compile and memcheck")
+    parser.add_argument("--valgrind", action="store_true", help="Also run system `valgrind --leak-check=full --track-origins=yes` if installed")
+    parser.add_argument("--diag", "--error-format", dest="diag", choices=["human", "ai", "json"], default="human", help="Output format (`human`, `ai`, `json`)")
+    parser.add_argument("--require-proofs", "--ai-proofs", dest="require_proofs", action="store_true", help="Also enforce mandatory mathematical contracts (E5206)")
+    parser.add_argument("--strict-syntax", dest="strict_syntax", action="store_true", help="Enforce canonical ZC syntax (E4002)")
+    parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory")
+    parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition")
+    parser.add_argument("--cc", default="auto", help="C11 compiler override")
+    try:
+        ns = parser.parse_args(tokens)
+    except SystemExit as exc:
+        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
+
+    zc_path = Path(ns.file)
+    try:
+        source = zc_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"{prog} memcheck: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    with tempfile.TemporaryDirectory(prefix="zc_memcheck_") as td:
+        exe_path = Path(td) / ("zc_mc_bin.exe" if sys.platform == "win32" else "zc_mc_bin")
+        try:
+            rc, _, _, _ = compile_source(
+                source,
+                filename=str(zc_path),
+                out_bin=str(exe_path),
+                opt="O1",
+                debug_lines=True,
+                memcheck=True,
+                require_proofs=ns.require_proofs,
+                strict_syntax=ns.strict_syntax,
+                include_dirs=ns.include_dirs,
+                defines=ns.defines,
+                cc=ns.cc,
+            )
+        except ZcError as err:
+            for d in err.diagnostics:
+                print(format_diagnostic_human(d, source), file=sys.stderr)
+            return err.exit_code
+        if rc != EXIT_OK:
+            return rc
+
+        run_env = dict(os.environ)
+        run_env["ZC_MEMCHECK_EXIT_ON_ERR"] = "1"
+        if ns.diag in ("ai", "json"):
+            run_env["ZC_MEMCHECK_JSON"] = "1"
+        proc = subprocess.run([str(exe_path), *prog_args], env=run_env)
+        if proc.returncode != 0:
+            return proc.returncode
+
+        if ns.valgrind:
+            vg_bin = shutil.which("valgrind")
+            if not vg_bin:
+                print(f"{prog} memcheck: warning: `valgrind` not found on PATH; skipped external Valgrind pass", file=sys.stderr)
+                return EXIT_OK
+            vg_exe = Path(td) / "zc_vg_bin"
+            rc2, _, _, _ = compile_source(
+                source,
+                filename=str(zc_path),
+                out_bin=str(vg_exe),
+                opt="O0",
+                debug_lines=True,
+                memcheck=False,
+                require_proofs=ns.require_proofs,
+                strict_syntax=ns.strict_syntax,
+                include_dirs=ns.include_dirs,
+                defines=ns.defines,
+                cc=ns.cc,
+            )
+            if rc2 != EXIT_OK:
+                return rc2
+            vg_proc = subprocess.run(
+                [vg_bin, "--leak-check=full", "--track-origins=yes", "--error-exitcode=66", str(vg_exe), *prog_args]
+            )
+            return vg_proc.returncode
+    return EXIT_OK
+
+
 def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Self-hosted ZC v1.0 native compiler commands (`verify`, `build`, `version`)."""
     parser = argparse.ArgumentParser(
@@ -5164,7 +5269,7 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         help="Action: `verify` (3-stage SHA-256 bootstrap fixed point), `build` (emit native zc1 binary), or `version`.",
     )
     parser.add_argument("-o", "--output", dest="out_bin", default=None, help="Output path for `selfhost build`")
-    parser.add_argument("--cc", default=None, help="C11 compiler override")
+    parser.add_argument("--cc", default="auto", help="C11 compiler override")
     try:
         ns = parser.parse_args(list(argv))
     except SystemExit as exc:
@@ -5316,6 +5421,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             from zclang.pkg_manager import cmd_pkg
 
             return cmd_pkg(raw_argv[1:], prog=cli_prog)
+        if sub == "memcheck":
+            return cmd_memcheck(raw_argv[1:], prog=cli_prog)
         if sub == "selfhost":
             return cmd_selfhost(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
@@ -5490,6 +5597,7 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 dump_phases=ns.dump_phases,
                 contracts_mode=ns.contracts_mode,
                 require_proofs=ns.require_proofs,
+                memcheck=ns.memcheck,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
                 ram_budget=ns.ram_budget,
