@@ -56,6 +56,15 @@ def exact_mod3_weighted_sum(n: int, mod: int) -> int:
     return dp[0]
 
 
+def exact_ising_tilted_sum(n: int, mod: int, lambdas: list[int]) -> int:
+    dp0, dp1 = 1, (2 * lambdas[0]) % mod
+    for k in range(1, n):
+        ndp0 = (dp0 * 3 + dp1 * 2) % mod
+        ndp1 = ((dp0 * 2 + dp1 * 3) * 2 * lambdas[k]) % mod
+        dp0, dp1 = ndp0, ndp1
+    return (dp0 + dp1) % mod
+
+
 def exact_signed_diff_prod_plus_sq(n: int, mod: int) -> int:
     # sum_{x in {0,1}^n} ( prod(1 + 3*x_i) - prod(1 + 2*x_i) + (sum (i+1)*x_i)^2 )
     p3 = pow(5, n, mod)  # (1 + 4)^n
@@ -150,6 +159,27 @@ static uint64_t bb_c4_kron2(const uint8_t *x, size_t n) {{
     int e1 = (c1 == r1) || (c1 == ((r1 + 1u) & 3u));
     int e2 = (c2 == r2) || (c2 == ((r2 + 1u) & 3u));
     return (e1 && e2) ? 1ULL : 0ULL;
+}}
+
+static uint64_t bb_clifford_parity_mix(const uint8_t *x, size_t n) {{
+    /* 3-sparse XOR/parity mixture on n=12 bits (4096 nonzero outputs in standard basis!).
+     * f(x) = 7 * chi_{0x155}(x) + 11 * chi_{0xaaa}(x) + 13 * chi_{0xfff}(x) (mod p). */
+    const uint64_t masks[3] = {{0x155ULL, 0xaaaULL, 0xfffULL}};
+    const uint64_t coefs[3] = {{7ULL, 11ULL, 13ULL}};
+    uint64_t acc = 0ULL;
+    size_t t, i;
+    for (t = 0u; t < 3u; ++t) {{
+        uint64_t par = 0ULL;
+        for (i = 0u; i < n; ++i) {{
+            if (((masks[t] >> i) & 1ULL) && x[i]) par ^= 1ULL;
+        }}
+        if (par == 0ULL) {{
+            acc = (acc + coefs[t]) % MOD_NTT;
+        }} else {{
+            acc = (acc + MOD_NTT - coefs[t]) % MOD_NTT;
+        }}
+    }}
+    return acc;
 }}
 
 static uint64_t bb_splitmix_hash(const uint8_t *x, size_t n) {{
@@ -255,7 +285,50 @@ int main(void) {{
     }}
     printf("PASS %-24s | cleanly rejected (ZC_WFA_ERR_NOT_LOW_RANK)\\n", "adversary_splitmix20");
 
-    printf("\\nALL SIGNED HANKEL / TENSOR-TRAIN CHECKS PASSED\\n");
+    printf("\\n=== [E] Cross-Domain Bridges (Folding + Tilting + Clifford/Walsh) ===\\n");
+    {{
+        uint64_t tr[4] = {{10ULL, 20ULL, 30ULL, 40ULL}};
+        uint64_t pr_ok[4] = {{10ULL, 20ULL, 30ULL, 40ULL}};
+        uint64_t pr_bad[4] = {{10ULL, 20ULL, 31ULL, 40ULL}};
+        uint64_t folded = 0ULL;
+        if (!zc_wfa_folded_verify_residuals_mod(tr, pr_ok, 4u, 1234567ULL, MOD_NTT, &folded) || folded != 0ULL) {{
+            fprintf(stderr, "FAIL folding clean check\\n");
+            return 4;
+        }}
+        if (zc_wfa_folded_verify_residuals_mod(tr, pr_bad, 4u, 1234567ULL, MOD_NTT, &folded) || folded == 0ULL) {{
+            fprintf(stderr, "FAIL folding defect check\\n");
+            return 5;
+        }}
+        printf("PASS %-24s | clean=0, 1-bit defect caught (folded=%" PRIu64 ")\\n", "bridge_folding_sz", folded);
+    }}
+    {{
+        uint64_t lambdas[40];
+        size_t idx;
+        for (idx = 0u; idx < 40u; ++idx) lambdas[idx] = 2ULL + (uint64_t)(idx % 3u);
+        st = zc_wfa_learn_and_sum_tilted_mod(bb_ising, 40u, MOD_NTT, 16u, 32u, lambdas, &res);
+        if (st != ZC_WFA_OK || res.total_sum != {expected['ising_tilt_40']}ULL || res.max_bond_rank != 2u) {{
+            fprintf(stderr, "FAIL tilted_ising_40: st=%d sum=%" PRIu64 "(want {expected['ising_tilt_40']}) r=%zu\\n",
+                    (int)st, res.total_sum, res.max_bond_rank);
+            return 6;
+        }}
+        printf("PASS %-24s | n=40 (2^40) | r=%zu | q=%" PRIu64 " | Z(lam)=%" PRIu64 "\\n",
+               "bridge_tilt_ising_40", res.max_bond_rank, res.queries_used, res.total_sum);
+    }}
+    {{
+        uint64_t csum = 0ULL;
+        size_t csparse = 0u;
+        uint64_t ctop = 0ULL;
+        st = zc_wfa_clifford_walsh_collapse_mod(bb_clifford_parity_mix, 12u, MOD_NTT, &csum, &csparse, &ctop);
+        if (st != ZC_WFA_OK || csum != 0ULL || csparse != 3u) {{
+            fprintf(stderr, "FAIL clifford_walsh_12: st=%d sum=%" PRIu64 " sparsity=%zu(want 3)\\n",
+                    (int)st, csum, csparse);
+            return 7;
+        }}
+        printf("PASS %-24s | 4096 dense -> %zu sparse (%.1fx compression), sum=%" PRIu64 "\\n",
+               "bridge_clifford_walsh_12", csparse, 4096.0 / (double)csparse, csum);
+    }}
+
+    printf("\\nALL SIGNED HANKEL / TENSOR-TRAIN + BRIDGE CHECKS PASSED\\n");
     return 0;
 }}
 """
@@ -269,6 +342,7 @@ def main() -> int:
         "ising_60": exact_ising_sum(60, MOD_NTT),
         "mod3_60": exact_mod3_weighted_sum(60, MOD_NTT),
         "sdiff_60": exact_signed_diff_prod_plus_sq(60, MOD_NTT),
+        "ising_tilt_40": exact_ising_tilted_sum(40, MOD_NTT, [2 + (k % 3) for k in range(40)]),
     }
 
     tmpdir = tempfile.mkdtemp(prefix="zc_wfa_test_")

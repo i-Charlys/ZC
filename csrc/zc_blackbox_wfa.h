@@ -552,6 +552,362 @@ cleanup:
     return status;
 }
 
+/* -------------------------------------------------------------------------
+ * Bridge 1 (`proximity_expanders`): Random Linear Folding Check over F_p
+ *   Folds residuals delta_j = (truth_j - pred_j) with challenge powers r^j:
+ *   By Schwartz-Zippel / `folding_nonzero_at_most_one_bad_challenge`, any
+ *   nonzero defect polynomial of degree < d vanishes on at most (d-1)/p of F_p.
+ * ------------------------------------------------------------------------- */
+
+static inline int zc_wfa_folded_verify_residuals_mod(
+    const uint64_t *truths,
+    const uint64_t *preds,
+    size_t d,
+    uint64_t challenge_r,
+    uint64_t mod_p,
+    uint64_t *out_folded_sum
+) {
+    uint64_t r_pow = 1ULL;
+    uint64_t folded = 0ULL;
+    int all_zero = 1;
+    size_t j;
+
+    for (j = 0u; j < d; ++j) {
+        uint64_t delta = zc_wfa_sub_mod(truths[j] % mod_p, preds[j] % mod_p, mod_p);
+        if (delta != 0ULL) {
+            all_zero = 0;
+        }
+        folded = zc_wfa_add_mod(folded, zc_wfa_mul_mod(delta, r_pow, mod_p), mod_p);
+        r_pow = zc_wfa_mul_mod(r_pow, challenge_r % mod_p, mod_p);
+    }
+
+    if (out_folded_sum != NULL) {
+        *out_folded_sum = folded;
+    }
+    return (all_zero && folded == 0ULL) ? 1 : 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Bridge 2 (`exponential` / `tilt`): Tilted Partition-Function Collapse
+ *   Learns the Signed Tensor-Train of opaque `fn` and computes:
+ *     Z(lambda) = sum_{x in {0,1}^n} (prod_k lambda[k]^{x_k}) * fn(x) (mod p)
+ *   in O(n r^2) by collapsing (A_k[0] + lambda[k] * A_k[1]) per layer.
+ * ------------------------------------------------------------------------- */
+
+static inline zc_wfa_status_t zc_wfa_learn_and_sum_tilted_mod(
+    zc_wfa_fn_t fn,
+    size_t n,
+    uint64_t mod_p,
+    size_t max_rank,
+    size_t holdout_k,
+    const uint64_t *lambdas,
+    zc_wfa_result_t *out_res
+) {
+    /* First verify learnability with the standard engine, then collapse tilted. */
+    zc_wfa_status_t st;
+    zc_wfa_layer_tensor_t *layers = NULL;
+    uint64_t w_term[ZC_WFA_MAX_RANK][2];
+    uint8_t prev_pref[ZC_WFA_MAX_RANK][ZC_WFA_MAX_N];
+    uint8_t cur_pref[ZC_WFA_MAX_RANK][ZC_WFA_MAX_N];
+    uint8_t cand_pref[2u * ZC_WFA_MAX_RANK][ZC_WFA_MAX_N];
+    uint8_t probes[ZC_WFA_NUM_PROBES][ZC_WFA_MAX_N];
+    uint8_t full_in[ZC_WFA_MAX_N];
+    uint64_t h_mat[2u * ZC_WFA_MAX_RANK][ZC_WFA_NUM_PROBES];
+    uint64_t rref[2u * ZC_WFA_MAX_RANK][ZC_WFA_NUM_PROBES];
+    size_t piv_rows[ZC_WFA_MAX_RANK];
+    size_t piv_cols[ZC_WFA_MAX_RANK];
+    uint64_t b_piv[ZC_WFA_MAX_RANK * ZC_WFA_MAX_RANK];
+    uint64_t b_inv[ZC_WFA_MAX_RANK * ZC_WFA_MAX_RANK];
+    size_t r_prev = 1u;
+    size_t max_bond = 1u;
+    uint64_t queries = 0ULL;
+    size_t k, i, j, col, b;
+
+    if (lambdas == NULL) {
+        return zc_wfa_learn_and_sum_mod(fn, n, mod_p, max_rank, holdout_k, out_res);
+    }
+    if (fn == NULL || out_res == NULL || n == 0u || n > ZC_WFA_MAX_N ||
+        mod_p < 3ULL || mod_p >= (1ULL << 31u) ||
+        max_rank == 0u || max_rank > ZC_WFA_MAX_RANK) {
+        return ZC_WFA_ERR_INVALID_ARG;
+    }
+
+    layers = (zc_wfa_layer_tensor_t *)calloc(n, sizeof(zc_wfa_layer_tensor_t));
+    if (layers == NULL) {
+        return ZC_WFA_ERR_INVALID_ARG;
+    }
+    memset(prev_pref, 0, sizeof(prev_pref));
+    memset(w_term, 0, sizeof(w_term));
+
+    if (n == 1u) {
+        uint8_t b0 = 0u, b1 = 1u;
+        uint64_t v0 = fn(&b0, 1u) % mod_p;
+        uint64_t v1 = zc_wfa_mul_mod(lambdas[0] % mod_p, fn(&b1, 1u) % mod_p, mod_p);
+        out_res->total_sum = zc_wfa_add_mod(v0, v1, mod_p);
+        out_res->max_bond_rank = 1u;
+        out_res->queries_used = 2ULL;
+        out_res->holdout_passed = 0u;
+        free(layers);
+        return ZC_WFA_OK;
+    }
+
+    st = ZC_WFA_ERR_NOT_LOW_RANK;
+    for (k = 0u; k + 1u < n; ++k) {
+        size_t pref_len = k + 1u;
+        size_t suf_len = n - pref_len;
+        size_t m_rows = 2u * r_prev;
+        size_t num_probes = zc_wfa_build_suffix_probes(suf_len, ZC_WFA_NUM_PROBES, probes);
+        size_t r_cur = 0u;
+        size_t orig_row[2u * ZC_WFA_MAX_RANK];
+
+        for (i = 0u; i < r_prev; ++i) {
+            for (b = 0u; b < 2u; ++b) {
+                size_t row = 2u * i + b;
+                if (k > 0u) memcpy(cand_pref[row], prev_pref[i], k);
+                cand_pref[row][k] = (uint8_t)b;
+                memcpy(full_in, cand_pref[row], pref_len);
+                for (col = 0u; col < num_probes; ++col) {
+                    memcpy(full_in + pref_len, probes[col], suf_len);
+                    h_mat[row][col] = fn(full_in, n) % mod_p;
+                    rref[row][col] = h_mat[row][col];
+                    ++queries;
+                }
+            }
+        }
+        for (i = 0u; i < m_rows; ++i) orig_row[i] = i;
+        for (col = 0u; col < num_probes && r_cur < m_rows; ++col) {
+            size_t piv = m_rows;
+            uint64_t inv_p;
+            for (i = r_cur; i < m_rows; ++i) {
+                if (rref[i][col] != 0ULL) { piv = i; break; }
+            }
+            if (piv == m_rows) continue;
+            if (r_cur >= max_rank) goto tilt_cleanup;
+            if (piv != r_cur) {
+                size_t tmp_idx = orig_row[r_cur];
+                orig_row[r_cur] = orig_row[piv];
+                orig_row[piv] = tmp_idx;
+                for (j = col; j < num_probes; ++j) {
+                    uint64_t tmp = rref[r_cur][j];
+                    rref[r_cur][j] = rref[piv][j];
+                    rref[piv][j] = tmp;
+                }
+            }
+            piv_rows[r_cur] = orig_row[r_cur];
+            piv_cols[r_cur] = col;
+            inv_p = zc_wfa_inv_mod(rref[r_cur][col], mod_p);
+            for (j = col; j < num_probes; ++j) {
+                rref[r_cur][j] = zc_wfa_mul_mod(rref[r_cur][j], inv_p, mod_p);
+            }
+            for (i = r_cur + 1u; i < m_rows; ++i) {
+                if (rref[i][col] != 0ULL) {
+                    uint64_t fac = rref[i][col];
+                    for (j = col; j < num_probes; ++j) {
+                        uint64_t sub = zc_wfa_mul_mod(fac, rref[r_cur][j], mod_p);
+                        rref[i][j] = zc_wfa_sub_mod(rref[i][j], sub, mod_p);
+                    }
+                }
+            }
+            ++r_cur;
+        }
+        if (r_cur == 0u) {
+            out_res->total_sum = 0ULL;
+            out_res->max_bond_rank = 0u;
+            out_res->queries_used = queries;
+            out_res->holdout_passed = 0u;
+            free(layers);
+            return ZC_WFA_OK;
+        }
+        if (r_cur > max_bond) max_bond = r_cur;
+        for (i = 0u; i < r_cur; ++i) {
+            memcpy(cur_pref[i], cand_pref[piv_rows[i]], pref_len);
+        }
+        for (i = 0u; i < r_cur; ++i) {
+            for (j = 0u; j < r_cur; ++j) {
+                b_piv[i * r_cur + j] = h_mat[piv_rows[i]][piv_cols[j]];
+            }
+        }
+        if (!zc_wfa_invert_mat_mod(b_piv, r_cur, mod_p, b_inv)) goto tilt_cleanup;
+
+        layers[k].r_in = r_prev;
+        layers[k].r_out = r_cur;
+        for (i = 0u; i < r_prev; ++i) {
+            for (b = 0u; b < 2u; ++b) {
+                size_t row = 2u * i + b;
+                size_t q;
+                for (q = 0u; q < r_cur; ++q) {
+                    uint64_t acc = 0ULL;
+                    for (j = 0u; j < r_cur; ++j) {
+                        acc = zc_wfa_add_mod(
+                            acc,
+                            zc_wfa_mul_mod(h_mat[row][piv_cols[j]], b_inv[j * r_cur + q], mod_p),
+                            mod_p
+                        );
+                    }
+                    layers[k].mat[b][i][q] = acc;
+                }
+            }
+        }
+        for (i = 0u; i < r_cur; ++i) memcpy(prev_pref[i], cur_pref[i], pref_len);
+        r_prev = r_cur;
+    }
+
+    for (i = 0u; i < r_prev; ++i) {
+        memcpy(full_in, prev_pref[i], n - 1u);
+        for (b = 0u; b < 2u; ++b) {
+            full_in[n - 1u] = (uint8_t)b;
+            w_term[i][b] = fn(full_in, n) % mod_p;
+            ++queries;
+        }
+    }
+
+    /* Folded holdout verification (`proximity_expanders` bridge). */
+    if (holdout_k > 0u) {
+        uint64_t truths[64];
+        uint64_t preds[64];
+        uint64_t rng = 0xd00dbeefcafe1234ULL ^ ((uint64_t)n * 0x2545f4914f6cdd1dULL);
+        uint64_t challenge = (zc_wfa_splitmix64(&rng) % (mod_p - 2ULL)) + 2ULL;
+        size_t hk = (holdout_k < 64u) ? holdout_k : 64u;
+        size_t h_idx;
+        for (h_idx = 0u; h_idx < hk; ++h_idx) {
+            uint64_t vec[ZC_WFA_MAX_RANK];
+            uint64_t vnext[ZC_WFA_MAX_RANK];
+            uint64_t pred = 0ULL;
+            for (j = 0u; j < n; ++j) {
+                full_in[j] = (uint8_t)(zc_wfa_splitmix64(&rng) & 1ULL);
+            }
+            truths[h_idx] = fn(full_in, n) % mod_p;
+            vec[0] = 1ULL;
+            for (k = 0u; k + 1u < n; ++k) {
+                size_t ri = layers[k].r_in, ro = layers[k].r_out, bit = (size_t)full_in[k], q;
+                for (q = 0u; q < ro; ++q) {
+                    uint64_t acc = 0ULL;
+                    for (i = 0u; i < ri; ++i) {
+                        acc = zc_wfa_add_mod(acc, zc_wfa_mul_mod(vec[i], layers[k].mat[bit][i][q], mod_p), mod_p);
+                    }
+                    vnext[q] = acc;
+                }
+                for (q = 0u; q < ro; ++q) vec[q] = vnext[q];
+            }
+            for (i = 0u; i < r_prev; ++i) {
+                pred = zc_wfa_add_mod(pred, zc_wfa_mul_mod(vec[i], w_term[i][(size_t)full_in[n - 1u]], mod_p), mod_p);
+            }
+            preds[h_idx] = pred;
+        }
+        if (!zc_wfa_folded_verify_residuals_mod(truths, preds, hk, challenge, mod_p, NULL)) {
+            goto tilt_cleanup;
+        }
+    }
+
+    /* Tilted collapse: sum_x (prod_k lambda[k]^{x_k}) * fn(x) in O(n r^2). */
+    {
+        uint64_t vec[ZC_WFA_MAX_RANK];
+        uint64_t vnext[ZC_WFA_MAX_RANK];
+        uint64_t total = 0ULL;
+        vec[0] = 1ULL;
+        for (k = 0u; k + 1u < n; ++k) {
+            size_t ri = layers[k].r_in, ro = layers[k].r_out, q;
+            uint64_t lam = lambdas[k] % mod_p;
+            for (q = 0u; q < ro; ++q) {
+                uint64_t acc = 0ULL;
+                for (i = 0u; i < ri; ++i) {
+                    uint64_t tilted_a = zc_wfa_add_mod(
+                        layers[k].mat[0][i][q],
+                        zc_wfa_mul_mod(lam, layers[k].mat[1][i][q], mod_p),
+                        mod_p
+                    );
+                    acc = zc_wfa_add_mod(acc, zc_wfa_mul_mod(vec[i], tilted_a, mod_p), mod_p);
+                }
+                vnext[q] = acc;
+            }
+            for (q = 0u; q < ro; ++q) vec[q] = vnext[q];
+        }
+        {
+            uint64_t lam_last = lambdas[n - 1u] % mod_p;
+            for (i = 0u; i < r_prev; ++i) {
+                uint64_t tw = zc_wfa_add_mod(
+                    w_term[i][0],
+                    zc_wfa_mul_mod(lam_last, w_term[i][1], mod_p),
+                    mod_p
+                );
+                total = zc_wfa_add_mod(total, zc_wfa_mul_mod(vec[i], tw, mod_p), mod_p);
+            }
+        }
+        out_res->total_sum = total;
+        out_res->max_bond_rank = max_bond;
+        out_res->queries_used = queries;
+        out_res->holdout_passed = holdout_k;
+        st = ZC_WFA_OK;
+    }
+
+tilt_cleanup:
+    free(layers);
+    return st;
+}
+
+/* -------------------------------------------------------------------------
+ * Bridge 3 (`physlib` / `clifford`): Walsh-Hadamard Spectral Collapse
+ *   Transforms a boolean black-box function into the Clifford/Walsh basis
+ *   via exact FWHT over F_p. Parity/XOR mixtures collapse to tiny sparsity.
+ * ------------------------------------------------------------------------- */
+
+static inline zc_wfa_status_t zc_wfa_clifford_walsh_collapse_mod(
+    zc_wfa_fn_t fn,
+    size_t n,
+    uint64_t mod_p,
+    uint64_t *out_total_sum,
+    size_t *out_sparsity,
+    uint64_t *out_top_coeff
+) {
+    size_t dim;
+    uint64_t *buf = NULL;
+    uint8_t bits[ZC_WFA_MAX_N];
+    size_t mask, i, step;
+    size_t sparsity = 0u;
+    uint64_t top = 0ULL;
+
+    if (fn == NULL || n == 0u || n > 18u || mod_p < 3ULL || mod_p >= (1ULL << 31u)) {
+        return ZC_WFA_ERR_INVALID_ARG;
+    }
+    dim = (size_t)1u << n;
+    buf = (uint64_t *)malloc(dim * sizeof(uint64_t));
+    if (buf == NULL) {
+        return ZC_WFA_ERR_INVALID_ARG;
+    }
+
+    for (mask = 0u; mask < dim; ++mask) {
+        for (i = 0u; i < n; ++i) {
+            bits[i] = (uint8_t)((mask >> i) & 1u);
+        }
+        buf[mask] = fn(bits, n) % mod_p;
+    }
+
+    /* In-place Fast Walsh-Hadamard Transform over F_p. */
+    for (step = 1u; step < dim; step <<= 1u) {
+        for (mask = 0u; mask < dim; mask += (step << 1u)) {
+            for (i = 0u; i < step; ++i) {
+                uint64_t u = buf[mask + i];
+                uint64_t v = buf[mask + i + step];
+                buf[mask + i] = zc_wfa_add_mod(u, v, mod_p);
+                buf[mask + i + step] = zc_wfa_sub_mod(u, v, mod_p);
+            }
+        }
+    }
+
+    for (mask = 0u; mask < dim; ++mask) {
+        if (buf[mask] != 0ULL) {
+            ++sparsity;
+            if (buf[mask] > top) top = buf[mask];
+        }
+    }
+
+    if (out_total_sum != NULL) *out_total_sum = buf[0];
+    if (out_sparsity != NULL) *out_sparsity = sparsity;
+    if (out_top_coeff != NULL) *out_top_coeff = top;
+    free(buf);
+    return ZC_WFA_OK;
+}
+
 #ifdef __cplusplus
 }
 #endif
