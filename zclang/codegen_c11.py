@@ -7,6 +7,7 @@ import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport
+from zclang.agnostic_complexity import detect_auto_memo_spec
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.ast import (
     ArrayFillExpr,
@@ -5237,6 +5238,7 @@ class _C11Codegen:
             )
 
         # Guaranteed O(1)-stack Tail-Call Elimination (TCE) & Tail-Recursion Modulo Associative Op (TRMC)
+        auto_memo_spec = None
         if apa_plan is not None:
             self._apa_certs[fdef.name] = apa_plan.cert
             self._apa_helpers_needed.update(apa_plan.required_helpers)
@@ -5269,6 +5271,19 @@ class _C11Codegen:
                 self._emit_line("}")
             self._cur_tce_ctx = None
         else:
+            if (
+                memo_info is None
+                and not needs_reg
+                and not fn_needs_env
+                and self._cur_memo_ctx is None
+                and self.backend != "compcert"
+            ):
+                auto_memo_spec = detect_auto_memo_spec(
+                    fdef,
+                    finfo,
+                    [vb.ty for vb in param_vbs],
+                    finfo.return_type,
+                )
             body_val = self._emit_block_expr(
                 fdef.body,
                 expect_unit=is_unit_or_void(finfo.return_type),
@@ -5293,6 +5308,61 @@ class _C11Codegen:
             miss_def_c = memo_miss_sig + " {\n" + "\n".join(self._stmts) + "\n}"
             wrap_def_c = sig + " {\n" + "\n".join(memo_wrapper_body) + "\n}"
             combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
+            self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
+        elif auto_memo_spec is not None:
+            am_kind, am_cap = auto_memo_spec
+            fn_c_name = f"zc_fn_{_mangle_ident(fdef.name)}"
+            inner_name = f"{fn_c_name}__am_body"
+            inner_sig = f"static ZC_NOINLINE {ret_c} {inner_name}({param_list_str})"
+            body_c = "\n".join(self._stmts)
+            inner_def_c = inner_sig + " {\n" + body_c + "\n}"
+            if am_kind == "auto_memo_1d":
+                p0 = param_vbs[0].c_name
+                p0_unsigned = is_unsigned_int_type(param_vbs[0].ty)
+                guard = (
+                    f"((uint64_t){p0} < UINT64_C({am_cap}))"
+                    if p0_unsigned
+                    else f"({p0} >= 0 && (uint64_t){p0} < UINT64_C({am_cap}))"
+                )
+                am_decls = [
+                    f"/* [ZC Agnostic Auto-Memo 1D] {fdef.name} (cap={am_cap}, zero-malloc) */",
+                    f"static uint8_t {fn_c_name}__am_vis[{am_cap}];",
+                    f"static {ret_c} {fn_c_name}__am_val[{am_cap}];",
+                ]
+                am_wrap = [
+                    f"    if (ZC_RT_LIKELY({guard})) {{",
+                    f"        if ({fn_c_name}__am_vis[(size_t){p0}]) return {fn_c_name}__am_val[(size_t){p0}];",
+                    f"        {ret_c} zc_am_r = {inner_name}({p0});",
+                    f"        {fn_c_name}__am_val[(size_t){p0}] = zc_am_r;",
+                    f"        {fn_c_name}__am_vis[(size_t){p0}] = 1u;",
+                    "        return zc_am_r;",
+                    "    }",
+                    f"    return {inner_name}({p0});",
+                ]
+            else:
+                p0 = param_vbs[0].c_name
+                p1 = param_vbs[1].c_name
+                p0_u = is_unsigned_int_type(param_vbs[0].ty)
+                p1_u = is_unsigned_int_type(param_vbs[1].ty)
+                g0 = f"((uint64_t){p0} < UINT64_C({am_cap}))" if p0_u else f"({p0} >= 0 && (uint64_t){p0} < UINT64_C({am_cap}))"
+                g1 = f"((uint64_t){p1} < UINT64_C({am_cap}))" if p1_u else f"({p1} >= 0 && (uint64_t){p1} < UINT64_C({am_cap}))"
+                am_decls = [
+                    f"/* [ZC Agnostic Auto-Memo 2D] {fdef.name} (cap={am_cap}x{am_cap}, zero-malloc) */",
+                    f"static uint8_t {fn_c_name}__am_vis[{am_cap}][{am_cap}];",
+                    f"static {ret_c} {fn_c_name}__am_val[{am_cap}][{am_cap}];",
+                ]
+                am_wrap = [
+                    f"    if (ZC_RT_LIKELY({g0} && {g1})) {{",
+                    f"        if ({fn_c_name}__am_vis[(size_t){p0}][(size_t){p1}]) return {fn_c_name}__am_val[(size_t){p0}][(size_t){p1}];",
+                    f"        {ret_c} zc_am_r = {inner_name}({p0}, {p1});",
+                    f"        {fn_c_name}__am_val[(size_t){p0}][(size_t){p1}] = zc_am_r;",
+                    f"        {fn_c_name}__am_vis[(size_t){p0}][(size_t){p1}] = 1u;",
+                    "        return zc_am_r;",
+                    "    }",
+                    f"    return {inner_name}({p0}, {p1});",
+                ]
+            wrap_def_c = sig + " {\n" + "\n".join(am_wrap) + "\n}"
+            combined_c = "\n".join(am_decls + [inner_def_c, wrap_def_c])
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
             body_c = "\n".join(self._stmts)

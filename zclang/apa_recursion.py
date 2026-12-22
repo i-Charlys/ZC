@@ -3798,4 +3798,17 @@ def analyze_fn_apa(
     if plan is not None:
         return plan
 
+    # 4. Universal domain-agnostic symbolic loop-operator lift (affine & tropical max/min-plus -> O(log n))
+    from zclang.agnostic_complexity import analyze_agnostic_loop_fn
+
+    ag_plan = analyze_agnostic_loop_fn(fdef, param_c_names, param_types, ret_ty)
+    if ag_plan is not None:
+        return ApaPlan(
+            kind=ag_plan.kind,
+            complexity=ag_plan.complexity,
+            cert=ag_plan.cert,
+            c_body_lines=ag_plan.c_body_lines,
+            required_helpers=ag_plan.required_helpers,
+        )
+
     return None
