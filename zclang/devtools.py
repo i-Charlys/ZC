@@ -1252,7 +1252,7 @@ def _lift_and_run_c(c_file: Path, inc_dirs: Sequence[str], wd: Path) -> tuple[st
     gcc_bin = _find_tool(("gcc",))
     if gcc_bin is None:
         return "zc_compile_fail", None, -1
-    cmd = [gcc_bin, "-std=c11", "-O2", "-I", str(_CSRC_DIR), str(cf)]
+    cmd = [gcc_bin, "-std=c11", "-O2", "-fno-tree-ch", "-I", str(_CSRC_DIR), str(cf)]
     if "zc_std_" in cf.read_text(encoding="utf-8", errors="replace") and _STD_SHIM.is_file():
         cmd.append(str(_STD_SHIM))
     cmd.extend(["-pthread", "-lm", "-o", str(bf)])
@@ -1316,7 +1316,33 @@ def _sub_fuzz_diff(argv: Sequence[str]) -> int:
                         skipped += 1
                         continue
                     cf.write_text(rg.stdout, encoding="utf-8")
-                    incs = ("/usr/include/csmith",)
+                    if Path("/usr/include/csmith/csmith.h").is_file():
+                        incs = ("/usr/include/csmith",)
+                    elif Path("/usr/include/csmith.h").is_file():
+                        csmith_inc = wd / "_csmith_inc"
+                        if not csmith_inc.is_dir():
+                            csmith_inc.mkdir(exist_ok=True)
+                            for hdr_nm in (
+                                "csmith.h",
+                                "csmith_minimal.h",
+                                "custom_limits.h",
+                                "custom_stdint_x86.h",
+                                "platform_generic.h",
+                                "platform_avr.h",
+                                "platform_msp430.h",
+                                "random_inc.h",
+                                "safe_math.h",
+                                "safe_math_macros.h",
+                                "safe_math_macros_notmp.h",
+                                "windows_stdint.h",
+                            ):
+                                src_h = Path("/usr/include") / hdr_nm
+                                dst_h = csmith_inc / hdr_nm
+                                if src_h.is_file() and not dst_h.exists():
+                                    dst_h.symlink_to(src_h)
+                        incs = (str(csmith_inc),)
+                    else:
+                        incs = ("/usr/include/csmith",)
                 else:
                     yd = wd / f"yp_{seed}"
                     yd.mkdir(exist_ok=True)

@@ -10109,6 +10109,7 @@ class _FlatFnEmitter:
                     out.append(f"_m.sp = {lpsp}")
                 return out
             out = []
+            saved_for_vars = dict(self.vars)
             if isinstance(stmt.init, CStmt):
                 out.extend(self._emit_stmt(stmt.init))
             elif isinstance(stmt.init, CExpr):
@@ -10158,6 +10159,7 @@ class _FlatFnEmitter:
             out.append(f"if !{done_v} {{ mmu_trap() }}")
             if needs_sp:
                 out.append("_m.sp = " + lpsp)
+            self.vars = saved_for_vars
             return out
         if isinstance(stmt, CSwitch):
             sv, _ = self._emit_expr(stmt.expr)
@@ -10665,6 +10667,7 @@ class _FlatFnEmitter:
         sm_body: List[str] = []
         try:
             for bpc, bstms, next_pc, b_brk, b_cont in blocks:
+                arm_saved_vars = dict(self.vars)
                 self.sm_break_pc = b_brk
                 self.sm_continue_pc = b_cont
                 arm_lines: List[str] = []
@@ -10705,6 +10708,7 @@ class _FlatFnEmitter:
                             arm_lines.append(f"                    {sl}")
                 if not ends_with_term:
                     arm_lines.append(f"                    _zc_pc = {next_pc}i32")
+                self.vars = arm_saved_vars
                 sm_arms.append((bpc, arm_lines))
             _hoisted_items = self._sm_hoist_items
             _hoist_total = self._sm_hoist_total

@@ -962,7 +962,8 @@ int main(void) {
     g_big2[70000] = 0;
     size_t sl = strlen(g_big1);
     int sc_eq = strcmp(g_big1, g_big1);
-    int sc_lt = strcmp(g_big1, g_big2);
+    int sc_lt_raw = strcmp(g_big1, g_big2);
+    int sc_lt = (sc_lt_raw < 0) ? -1 : (sc_lt_raw > 0 ? 1 : 0);
     printf("f32=%08x,%08x,%08x f64=%016llx,%016llx,%016llx sl=%zu sc=%d,%d\\n",
            f_neg0, f_nan, f_sub,
            (unsigned long long)d_neg0, (unsigned long long)d_nan, (unsigned long long)d_sub,

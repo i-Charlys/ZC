@@ -48,6 +48,9 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #  include <intrin.h>
 #  define ZC_MMU_SIGNAL_FENCE() _ReadWriteBarrier()
+#elif defined(__cplusplus)
+#  include <atomic>
+#  define ZC_MMU_SIGNAL_FENCE() std::atomic_signal_fence(std::memory_order_seq_cst)
 #else
 #  include <stdatomic.h>
 #  define ZC_MMU_SIGNAL_FENCE() atomic_signal_fence(memory_order_seq_cst)
