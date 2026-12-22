@@ -3243,6 +3243,33 @@ class _CParser:
                 self.advance()
                 self.expect("OP", ";")
                 return CContinue(span=self._span(tok))
+            if tok.value == "case":
+                c_tok = self.advance()
+                c_val = self._parse_conditional_expr()
+                self.expect("OP", ":")
+                lbl_name = f"__case_{c_tok.line}_{c_tok.col}"
+                if isinstance(c_val, CIntLit):
+                    lbl_name = f"__case_{c_val.value}"
+                if self.cur.kind == "OP" and self.cur.value == "}":
+                    return CLabel(name=lbl_name, stmt=CEmptyStmt(span=self._span(c_tok)), span=self._span(c_tok))
+                if self._is_decl_start():
+                    decls = self._parse_local_decl()
+                    inner_c: CStmt = decls[0] if len(decls) == 1 else CBlock(stmts=tuple(decls), span=self._span(c_tok))
+                else:
+                    inner_c = self._parse_stmt()
+                return CLabel(name=lbl_name, stmt=inner_c, span=self._span(c_tok))
+            if tok.value == "default":
+                d_tok = self.advance()
+                self.expect("OP", ":")
+                lbl_d = f"__default_{d_tok.line}_{d_tok.col}"
+                if self.cur.kind == "OP" and self.cur.value == "}":
+                    return CLabel(name=lbl_d, stmt=CEmptyStmt(span=self._span(d_tok)), span=self._span(d_tok))
+                if self._is_decl_start():
+                    decls = self._parse_local_decl()
+                    inner_d: CStmt = decls[0] if len(decls) == 1 else CBlock(stmts=tuple(decls), span=self._span(d_tok))
+                else:
+                    inner_d = self._parse_stmt()
+                return CLabel(name=lbl_d, stmt=inner_d, span=self._span(d_tok))
             if tok.value == "goto":
                 self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "*":

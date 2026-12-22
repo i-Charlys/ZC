@@ -1314,9 +1314,46 @@ class _CHeaderParser:
                     p_quals.add("restrict")
                 elif qt == "const":
                     p_quals.add("const")
-            # Reject function-pointer parameters `void (*cb)(int)` gracefully
+            # Function-pointer parameter `ret (*cb)(args...)` or `ret (*)(args...)` -> opaque `*u8`
             if self._peek_val() == "(":
-                valid = False
+                self._adv()  # '('
+                while self._peek_val() in ("*", "const", "volatile", "restrict", "__restrict", "__restrict__", "__cdecl", "__stdcall"):
+                    self._adv()
+                pname = f"_arg{pidx}"
+                if self._peek() is not None and self._peek()[0] == "IDENT":
+                    pname = self._adv()[1]
+                # Skip closing `)` of `(*cb)`
+                fp_depth = 1
+                while not self._at_end() and fp_depth > 0:
+                    fv = self._adv()[1]
+                    if fv == "(":
+                        fp_depth += 1
+                    elif fv == ")":
+                        fp_depth -= 1
+                # Skip parameter list `(args...)` of the function pointer
+                if self._peek_val() == "(":
+                    self._adv()
+                    fp_depth = 1
+                    while not self._at_end() and fp_depth > 0:
+                        fv = self._adv()[1]
+                        if fv == "(":
+                            fp_depth += 1
+                        elif fv == ")":
+                            fp_depth -= 1
+                params.append(
+                    Param(
+                        mult=None,
+                        is_mut=False,
+                        name=pname,
+                        type_expr=PtrType(elem=PrimType(name="u8", span=self.span), span=self.span, is_const=False),
+                        span=self.span,
+                    )
+                )
+                param_quals.append(frozenset())
+                pidx += 1
+                if self._peek_val() == ",":
+                    self._adv()
+                    continue
                 break
             pname = f"_arg{pidx}"
             if self._peek() is not None and self._peek()[0] == "IDENT":
