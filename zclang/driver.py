@@ -2323,7 +2323,7 @@ def compile_source(
         ram_budget_rep=ram_budget_rep,
     )
     if memcheck:
-        mc_inject = '#define ZC_MEMCHECK 1\n#include "zc_memcheck.h"\n'
+        mc_inject = '#define ZC_MEMCHECK 1\n#include "zc_memcheck.h"\n#include "zc_memcheck_cpu.h"\n'
         if "#include <stdlib.h>\n" in c_code:
             c_code = c_code.replace("#include <stdlib.h>\n", "#include <stdlib.h>\n" + mc_inject, 1)
         else:
