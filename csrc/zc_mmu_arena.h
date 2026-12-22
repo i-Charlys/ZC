@@ -481,36 +481,36 @@ ZC_MMU_ALWAYS_INLINE uint8_t zc_mmu_ld_u8_off(const uint8_t * ZC_RESTRICT b, uin
 
 ZC_MMU_ALWAYS_INLINE uint16_t zc_mmu_ld_u16_off(const uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp) {
     uint16_t v;
-    memcpy(&v, b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), sizeof(v));
+    memcpy(&v, (b + (uint64_t)off) + (ptrdiff_t)disp, sizeof(v));
     return v;
 }
 
 ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_ld_u32_off(const uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp) {
     uint32_t v;
-    memcpy(&v, b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), sizeof(v));
+    memcpy(&v, (b + (uint64_t)off) + (ptrdiff_t)disp, sizeof(v));
     return v;
 }
 
 ZC_MMU_ALWAYS_INLINE uint64_t zc_mmu_ld_u64_off(const uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp) {
     uint64_t v;
-    memcpy(&v, b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), sizeof(v));
+    memcpy(&v, (b + (uint64_t)off) + (ptrdiff_t)disp, sizeof(v));
     return v;
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_st_u8_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, uint8_t v) {
-    b[(ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp] = v;
+    ((b + (uint64_t)off) + (ptrdiff_t)disp)[0] = v;
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_st_u16_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, uint16_t v) {
-    memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
+    memcpy((b + (uint64_t)off) + (ptrdiff_t)disp, &v, sizeof(v));
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_st_u32_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, uint32_t v) {
-    memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
+    memcpy((b + (uint64_t)off) + (ptrdiff_t)disp, &v, sizeof(v));
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_st_u64_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, uint64_t v) {
-    memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
+    memcpy((b + (uint64_t)off) + (ptrdiff_t)disp, &v, sizeof(v));
 }
 
 ZC_MMU_ALWAYS_INLINE float zc_mmu_ld_f32(const uint8_t * ZC_RESTRICT b, uint32_t off) {
@@ -535,22 +535,22 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f64(uint8_t * ZC_RESTRICT b, uint32_t off, d
 
 ZC_MMU_ALWAYS_INLINE float zc_mmu_ld_f32_off(const uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp) {
     float v;
-    memcpy(&v, b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), sizeof(v));
+    memcpy(&v, (b + (uint64_t)off) + (ptrdiff_t)disp, sizeof(v));
     return v;
 }
 
 ZC_MMU_ALWAYS_INLINE double zc_mmu_ld_f64_off(const uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp) {
     double v;
-    memcpy(&v, b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), sizeof(v));
+    memcpy(&v, (b + (uint64_t)off) + (ptrdiff_t)disp, sizeof(v));
     return v;
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f32_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, float v) {
-    memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
+    memcpy((b + (uint64_t)off) + (ptrdiff_t)disp, &v, sizeof(v));
 }
 
 ZC_MMU_ALWAYS_INLINE void zc_mmu_st_f64_off(uint8_t * ZC_RESTRICT b, uint32_t off, int32_t disp, double v) {
-    memcpy(b + ((ptrdiff_t)(uint64_t)off + (ptrdiff_t)disp), &v, sizeof(v));
+    memcpy((b + (uint64_t)off) + (ptrdiff_t)disp, &v, sizeof(v));
 }
 
 ZC_MMU_ALWAYS_INLINE uint16_t zc_mmu_ld_u16_ptr(const uint8_t *p) {
@@ -706,38 +706,100 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memcpy(uint8_t * ZC_RESTRICT b, uint32_t dst, u
     }
 }
 
-static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_bytecopy_overlap(uint8_t *d, const uint8_t *s, size_t total) {
+static ZC_MMU_MAYBE_UNUSED inline void zc_mmu_bytecopy_overlap(uint8_t *d, const uint8_t *s, size_t total) {
     if (d > s) {
         size_t off = (size_t)(d - s);
+        if (off >= 16u) {
+            if (total >= 16u) {
+                size_t i = 0u;
+                for (; i + 16u <= total; i += 16u) {
+                    memcpy(d + i, s + i, 16u);
+                }
+                if (i < total) {
+                    memcpy(d + total - 16u, s + total - 16u, 16u);
+                }
+                return;
+            }
+            if (total >= 8u) {
+                memcpy(d, s, 8u);
+                memcpy(d + total - 8u, s + total - 8u, 8u);
+                return;
+            }
+            for (size_t i = 0u; i < total; i++) {
+                d[i] = s[i];
+            }
+            return;
+        }
+        if (off >= 8u) {
+            if (total >= 8u) {
+                size_t i = 0u;
+                for (; i + 8u <= total; i += 8u) {
+                    memcpy(d + i, s + i, 8u);
+                }
+                if (i < total) {
+                    memcpy(d + total - 8u, s + total - 8u, 8u);
+                }
+                return;
+            }
+            for (size_t i = 0u; i < total; i++) {
+                d[i] = s[i];
+            }
+            return;
+        }
         if (off == 1u) {
             memset(d, s[0], total);
             return;
         }
-        if (off < 16u && total >= 32u) {
+        if (off == 2u && total >= 8u) {
+            uint16_t p2;
+            memcpy(&p2, s, 2u);
+            uint64_t pat = (uint64_t)p2;
+            pat |= pat << 16;
+            pat |= pat << 32;
+            size_t i = 0u;
+            for (; i + 8u <= total; i += 8u) {
+                memcpy(d + i, &pat, 8u);
+            }
+            for (; i < total; i++) {
+                d[i] = d[i - 2u];
+            }
+            return;
+        }
+        if (off == 4u && total >= 8u) {
+            uint32_t p4;
+            memcpy(&p4, s, 4u);
+            uint64_t pat = (uint64_t)p4 | ((uint64_t)p4 << 32);
+            size_t i = 0u;
+            for (; i + 8u <= total; i += 8u) {
+                memcpy(d + i, &pat, 8u);
+            }
+            for (; i < total; i++) {
+                d[i] = d[i - 4u];
+            }
+            return;
+        }
+        if (off < 8u && total >= 8u) {
             for (size_t k = 0u; k < off; k++) {
                 d[k] = s[k];
             }
             size_t period = off;
-            while (period < 16u) {
-                memcpy(d + period, d, period);
-                period <<= 1;
+            while (period < 8u) {
+                size_t cpy = period;
+                if (period + cpy > total) {
+                    cpy = total - period;
+                }
+                memcpy(d + period, d, cpy);
+                period += cpy;
+                if (period >= total) {
+                    return;
+                }
             }
             size_t i = period;
-            for (; i + 16u <= total; i += 16u) {
-                memcpy(d + i, d + i - period, 16u);
+            for (; i + 8u <= total; i += 8u) {
+                memcpy(d + i, d + i - period, 8u);
             }
             for (; i < total; i++) {
                 d[i] = d[i - period];
-            }
-            return;
-        }
-        if (off >= 16u) {
-            size_t i = 0u;
-            for (; i + 16u <= total; i += 16u) {
-                memcpy(d + i, s + i, 16u);
-            }
-            for (; i < total; i++) {
-                d[i] = s[i];
             }
             return;
         }
@@ -751,8 +813,7 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst,
     if (n == 0u) {
         return;
     }
-    if (ZC_MMU_UNLIKELY(n > UINT64_C(0xFFFFFFFF) ||
-        n > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)dst ||
+    if (ZC_MMU_UNLIKELY(n > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)dst ||
         n > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)src)) {
         zc_mmu_trap();
     }
@@ -762,7 +823,7 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_bytecopy(uint8_t * ZC_RESTRICT b, uint32_t dst,
     uint8_t *d = b + (uint64_t)dst;
     const uint8_t *s = b + (uint64_t)src;
     size_t total = (size_t)n;
-    if (ZC_MMU_LIKELY((uint64_t)dst + n <= (uint64_t)src || (uint64_t)src + n <= (uint64_t)dst)) {
+    if ((uint64_t)dst + n <= (uint64_t)src || (uint64_t)src + n <= (uint64_t)dst) {
         if (total <= 16u) {
             if (total >= 8u) { memcpy(d, s, 8u); memcpy(d + total - 8u, s + total - 8u, 8u); }
             else if (total >= 4u) { memcpy(d, s, 4u); memcpy(d + total - 4u, s + total - 4u, 4u); }
@@ -825,7 +886,56 @@ ZC_MMU_ALWAYS_INLINE void zc_mmu_memset(uint8_t * ZC_RESTRICT b, uint32_t dst, u
     }
 #endif
     if (val == 0u) {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(ZC_MMU_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+        if (n == 32u) {
+            uint8x16_t z = vdupq_n_u8(0);
+            memcpy(p, &z, 16u);
+            memcpy(p + 16u, &z, 16u);
+            return;
+        }
+        if (n == 16u) {
+            uint8x16_t z = vdupq_n_u8(0);
+            memcpy(p, &z, 16u);
+            return;
+        }
+        if (n == 48u) {
+            uint8x16_t z = vdupq_n_u8(0);
+            memcpy(p, &z, 16u);
+            memcpy(p + 16u, &z, 16u);
+            memcpy(p + 32u, &z, 16u);
+            return;
+        }
+        if (n == 64u) {
+            uint8x16_t z = vdupq_n_u8(0);
+            memcpy(p, &z, 16u);
+            memcpy(p + 16u, &z, 16u);
+            memcpy(p + 32u, &z, 16u);
+            memcpy(p + 48u, &z, 16u);
+            return;
+        }
+        if (n == 96u) {
+            uint8x16_t z = vdupq_n_u8(0);
+            memcpy(p, &z, 16u);
+            memcpy(p + 16u, &z, 16u);
+            memcpy(p + 32u, &z, 16u);
+            memcpy(p + 48u, &z, 16u);
+            memcpy(p + 64u, &z, 16u);
+            memcpy(p + 80u, &z, 16u);
+            return;
+        }
+        if (n == 128u) {
+            uint8x16_t z = vdupq_n_u8(0);
+            memcpy(p, &z, 16u);
+            memcpy(p + 16u, &z, 16u);
+            memcpy(p + 32u, &z, 16u);
+            memcpy(p + 48u, &z, 16u);
+            memcpy(p + 64u, &z, 16u);
+            memcpy(p + 80u, &z, 16u);
+            memcpy(p + 96u, &z, 16u);
+            memcpy(p + 112u, &z, 16u);
+            return;
+        }
+#elif defined(__GNUC__) || defined(__clang__)
         if (!__builtin_constant_p(n)) {
             if (n == 32u) { memset(p, 0, 32u); return; }
             if (n == 16u) { memset(p, 0, 16u); return; }
@@ -903,6 +1013,24 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_meta_ld_u32(uint32_t off) {
 ZC_MMU_ALWAYS_INLINE void zc_mmu_meta_st_u32(uint32_t off, uint32_t val) {
     uint8_t *mp = zc_mmu_meta_ptr;
     if (ZC_MMU_UNLIKELY(mp == NULL || (off & 0xE0000003u) != 0u)) {
+        zc_mmu_trap();
+    }
+    memcpy(mp + (uint64_t)off, &val, sizeof(val));
+}
+
+ZC_MMU_ALWAYS_INLINE uint64_t zc_mmu_meta_ld_u64(uint32_t off) {
+    const uint8_t *mp = zc_mmu_meta_ptr;
+    if (ZC_MMU_UNLIKELY(mp == NULL || (off & 0xE0000007u) != 0u)) {
+        zc_mmu_trap();
+    }
+    uint64_t v;
+    memcpy(&v, mp + (uint64_t)off, sizeof(v));
+    return v;
+}
+
+ZC_MMU_ALWAYS_INLINE void zc_mmu_meta_st_u64(uint32_t off, uint64_t val) {
+    uint8_t *mp = zc_mmu_meta_ptr;
+    if (ZC_MMU_UNLIKELY(mp == NULL || (off & 0xE0000007u) != 0u)) {
         zc_mmu_trap();
     }
     memcpy(mp + (uint64_t)off, &val, sizeof(val));
@@ -1102,6 +1230,62 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, u
         return _mm256_testz_si256(acc, acc) ? 1u : 0u;
     }
     return zc_mmu_check_zero_slow(p, n);
+#elif defined(ZC_MMU_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    if (n == 32u) {
+        uint8x16_t v0, v1;
+        memcpy(&v0, p, 16u);
+        memcpy(&v1, p + 16u, 16u);
+        uint8x16_t acc = vorrq_u8(v0, v1);
+        return vmaxvq_u32(vreinterpretq_u32_u8(acc)) == 0u ? 1u : 0u;
+    }
+    if (n == 48u) {
+        uint8x16_t v0, v1, v2;
+        memcpy(&v0, p, 16u);
+        memcpy(&v1, p + 16u, 16u);
+        memcpy(&v2, p + 32u, 16u);
+        uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), v2);
+        return vmaxvq_u32(vreinterpretq_u32_u8(acc)) == 0u ? 1u : 0u;
+    }
+    if (n == 16u) {
+        uint8x16_t v0;
+        memcpy(&v0, p, 16u);
+        return vmaxvq_u32(vreinterpretq_u32_u8(v0)) == 0u ? 1u : 0u;
+    }
+    if (n == 64u) {
+        uint8x16_t v0, v1, v2, v3;
+        memcpy(&v0, p, 16u);
+        memcpy(&v1, p + 16u, 16u);
+        memcpy(&v2, p + 32u, 16u);
+        memcpy(&v3, p + 48u, 16u);
+        uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+        return vmaxvq_u32(vreinterpretq_u32_u8(acc)) == 0u ? 1u : 0u;
+    }
+    if (n == 96u) {
+        uint8x16_t v0, v1, v2, v3, v4, v5;
+        memcpy(&v0, p, 16u);
+        memcpy(&v1, p + 16u, 16u);
+        memcpy(&v2, p + 32u, 16u);
+        memcpy(&v3, p + 48u, 16u);
+        memcpy(&v4, p + 64u, 16u);
+        memcpy(&v5, p + 80u, 16u);
+        uint8x16_t acc = vorrq_u8(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)), vorrq_u8(v4, v5));
+        return vmaxvq_u32(vreinterpretq_u32_u8(acc)) == 0u ? 1u : 0u;
+    }
+    if (n == 128u) {
+        uint8x16_t v0, v1, v2, v3, v4, v5, v6, v7;
+        memcpy(&v0, p, 16u);
+        memcpy(&v1, p + 16u, 16u);
+        memcpy(&v2, p + 32u, 16u);
+        memcpy(&v3, p + 48u, 16u);
+        memcpy(&v4, p + 64u, 16u);
+        memcpy(&v5, p + 80u, 16u);
+        memcpy(&v6, p + 96u, 16u);
+        memcpy(&v7, p + 112u, 16u);
+        uint8x16_t a0 = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+        uint8x16_t a1 = vorrq_u8(vorrq_u8(v4, v5), vorrq_u8(v6, v7));
+        return vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(a0, a1))) == 0u ? 1u : 0u;
+    }
+    return zc_mmu_check_zero_slow(p, n);
 #else
 #if defined(__GNUC__) || defined(__clang__)
     if (__builtin_constant_p(n) && (n == 16u || n == 32u || n == 48u || n == 64u)) {
@@ -1153,6 +1337,208 @@ ZC_MMU_ALWAYS_INLINE uint32_t zc_mmu_check_zero(const uint8_t * ZC_RESTRICT b, u
     return zc_mmu_check_zero_slow(p, n);
 #endif
 }
+
+static ZC_MMU_MAYBE_UNUSED inline uint32_t zc_mmu_cc20_rotl32(uint32_t x, uint32_t n) {
+    return (x << n) | (x >> (32u - n));
+}
+
+static ZC_MMU_MAYBE_UNUSED inline uint32_t zc_mmu_cc20_ld32_le(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static ZC_MMU_MAYBE_UNUSED inline void zc_mmu_cc20_st32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+#define ZC_MMU_CC20_QRS(a, b, c, d) do { \
+    (a) += (b); (d) ^= (a); (d) = zc_mmu_cc20_rotl32((d), 16u); \
+    (c) += (d); (b) ^= (c); (b) = zc_mmu_cc20_rotl32((b), 12u); \
+    (a) += (b); (d) ^= (a); (d) = zc_mmu_cc20_rotl32((d), 8u);  \
+    (c) += (d); (b) ^= (c); (b) = zc_mmu_cc20_rotl32((b), 7u);  \
+} while (0)
+
+static ZC_MMU_MAYBE_UNUSED void zc_mmu_chacha20_xor(
+    uint8_t * ZC_RESTRICT b,
+    uint32_t key_off,
+    uint32_t ctr,
+    uint32_t nonce_off,
+    uint32_t in_off,
+    uint32_t out_off,
+    uint64_t len
+) {
+    if (len == 0u) {
+        return;
+    }
+    if (ZC_MMU_UNLIKELY(
+            32u > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)key_off ||
+            12u > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)nonce_off ||
+            len > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)in_off ||
+            len > (uint64_t)ZC_MMU_RESERVE_SIZE - (uint64_t)out_off)) {
+        zc_mmu_trap();
+    }
+    const uint8_t *kp = b + (uint64_t)key_off;
+    const uint8_t *np = b + (uint64_t)nonce_off;
+    const uint8_t *ip = b + (uint64_t)in_off;
+    uint8_t *op = b + (uint64_t)out_off;
+    size_t total = (size_t)len;
+    size_t off = 0u;
+
+#if defined(ZC_MMU_HAS_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(ZC_MMU_CHACHA20_SCALAR_ONLY) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    int safe_vec =
+        (out_off == in_off ||
+         (uint64_t)out_off + len <= (uint64_t)in_off ||
+         (uint64_t)in_off + len <= (uint64_t)out_off) &&
+        ((uint64_t)out_off + len <= (uint64_t)key_off || (uint64_t)key_off + 32u <= (uint64_t)out_off) &&
+        ((uint64_t)out_off + len <= (uint64_t)nonce_off || (uint64_t)nonce_off + 12u <= (uint64_t)out_off);
+    if (safe_vec && total >= 320u) {
+        uint32_t k[8], n[3];
+        for (size_t i = 0u; i < 8u; i++) {
+            k[i] = zc_mmu_cc20_ld32_le(kp + i * 4u);
+        }
+        n[0] = zc_mmu_cc20_ld32_le(np + 0u);
+        n[1] = zc_mmu_cc20_ld32_le(np + 4u);
+        n[2] = zc_mmu_cc20_ld32_le(np + 8u);
+        static const uint32_t c0123[4] = { 0u, 1u, 2u, 3u };
+        static const uint8_t k_rot8[16] = {
+            3u, 0u, 1u, 2u, 7u, 4u, 5u, 6u,
+            11u, 8u, 9u, 10u, 15u, 12u, 13u, 14u
+        };
+        uint32x4_t inc = vld1q_u32(c0123);
+        uint8x16_t m8 = vld1q_u8(k_rot8);
+
+#define ZC_MMU_CC20_QR4(a, bv, c, d) do { \
+    (a) = vaddq_u32((a), (bv)); (d) = veorq_u32((d), (a)); \
+    (d) = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(d))); \
+    (c) = vaddq_u32((c), (d)); (bv) = veorq_u32((bv), (c)); \
+    (bv) = veorq_u32(vshlq_n_u32((bv), 12), vshrq_n_u32((bv), 20)); \
+    (a) = vaddq_u32((a), (bv)); (d) = veorq_u32((d), (a)); \
+    (d) = vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(d), m8)); \
+    (c) = vaddq_u32((c), (d)); (bv) = veorq_u32((bv), (c)); \
+    (bv) = veorq_u32(vshlq_n_u32((bv), 7), vshrq_n_u32((bv), 25)); \
+} while (0)
+
+#define ZC_MMU_CC20_STORE4(r0, r1, r2, r3, boff) do { \
+    uint32x4x2_t t0 = vtrnq_u32((r0), (r1)); \
+    uint32x4x2_t t1 = vtrnq_u32((r2), (r3)); \
+    uint32x4_t b0 = vcombine_u32(vget_low_u32(t0.val[0]), vget_low_u32(t1.val[0])); \
+    uint32x4_t b1 = vcombine_u32(vget_low_u32(t0.val[1]), vget_low_u32(t1.val[1])); \
+    uint32x4_t b2 = vcombine_u32(vget_high_u32(t0.val[0]), vget_high_u32(t1.val[0])); \
+    uint32x4_t b3 = vcombine_u32(vget_high_u32(t0.val[1]), vget_high_u32(t1.val[1])); \
+    vst1q_u8(op + off + 0u + (boff),   veorq_u8(vld1q_u8(ip + off + 0u + (boff)),   vreinterpretq_u8_u32(b0))); \
+    vst1q_u8(op + off + 64u + (boff),  veorq_u8(vld1q_u8(ip + off + 64u + (boff)),  vreinterpretq_u8_u32(b1))); \
+    vst1q_u8(op + off + 128u + (boff), veorq_u8(vld1q_u8(ip + off + 128u + (boff)), vreinterpretq_u8_u32(b2))); \
+    vst1q_u8(op + off + 192u + (boff), veorq_u8(vld1q_u8(ip + off + 192u + (boff)), vreinterpretq_u8_u32(b3))); \
+} while (0)
+
+        for (; off + 320u <= total; off += 320u, ctr += 5u) {
+            uint32x4_t x0 = vdupq_n_u32(0x61707865u), x1 = vdupq_n_u32(0x3320646Eu);
+            uint32x4_t x2 = vdupq_n_u32(0x79622D32u), x3 = vdupq_n_u32(0x6B206574u);
+            uint32x4_t x4 = vdupq_n_u32(k[0]), x5 = vdupq_n_u32(k[1]);
+            uint32x4_t x6 = vdupq_n_u32(k[2]), x7 = vdupq_n_u32(k[3]);
+            uint32x4_t x8 = vdupq_n_u32(k[4]), x9 = vdupq_n_u32(k[5]);
+            uint32x4_t x10 = vdupq_n_u32(k[6]), x11 = vdupq_n_u32(k[7]);
+            uint32x4_t x12 = vaddq_u32(vdupq_n_u32(ctr), inc);
+            uint32x4_t x13 = vdupq_n_u32(n[0]), x14 = vdupq_n_u32(n[1]), x15 = vdupq_n_u32(n[2]);
+
+            uint32_t y0 = 0x61707865u, y1 = 0x3320646Eu, y2 = 0x79622D32u, y3 = 0x6B206574u;
+            uint32_t y4 = k[0], y5 = k[1], y6 = k[2], y7 = k[3];
+            uint32_t y8 = k[4], y9 = k[5], y10 = k[6], y11 = k[7];
+            uint32_t y12 = ctr + 4u, y13 = n[0], y14 = n[1], y15 = n[2];
+
+            for (int r = 0; r < 10; r++) {
+                ZC_MMU_CC20_QR4(x0, x4, x8, x12); ZC_MMU_CC20_QRS(y0, y4, y8, y12);
+                ZC_MMU_CC20_QR4(x1, x5, x9, x13); ZC_MMU_CC20_QRS(y1, y5, y9, y13);
+                ZC_MMU_CC20_QR4(x2, x6, x10, x14); ZC_MMU_CC20_QRS(y2, y6, y10, y14);
+                ZC_MMU_CC20_QR4(x3, x7, x11, x15); ZC_MMU_CC20_QRS(y3, y7, y11, y15);
+                ZC_MMU_CC20_QR4(x0, x5, x10, x15); ZC_MMU_CC20_QRS(y0, y5, y10, y15);
+                ZC_MMU_CC20_QR4(x1, x6, x11, x12); ZC_MMU_CC20_QRS(y1, y6, y11, y12);
+                ZC_MMU_CC20_QR4(x2, x7, x8, x13); ZC_MMU_CC20_QRS(y2, y7, y8, y13);
+                ZC_MMU_CC20_QR4(x3, x4, x9, x14); ZC_MMU_CC20_QRS(y3, y4, y9, y14);
+            }
+            x0 = vaddq_u32(x0, vdupq_n_u32(0x61707865u));
+            x1 = vaddq_u32(x1, vdupq_n_u32(0x3320646Eu));
+            x2 = vaddq_u32(x2, vdupq_n_u32(0x79622D32u));
+            x3 = vaddq_u32(x3, vdupq_n_u32(0x6B206574u));
+            x4 = vaddq_u32(x4, vdupq_n_u32(k[0]));
+            x5 = vaddq_u32(x5, vdupq_n_u32(k[1]));
+            x6 = vaddq_u32(x6, vdupq_n_u32(k[2]));
+            x7 = vaddq_u32(x7, vdupq_n_u32(k[3]));
+            x8 = vaddq_u32(x8, vdupq_n_u32(k[4]));
+            x9 = vaddq_u32(x9, vdupq_n_u32(k[5]));
+            x10 = vaddq_u32(x10, vdupq_n_u32(k[6]));
+            x11 = vaddq_u32(x11, vdupq_n_u32(k[7]));
+            x12 = vaddq_u32(x12, vaddq_u32(vdupq_n_u32(ctr), inc));
+            x13 = vaddq_u32(x13, vdupq_n_u32(n[0]));
+            x14 = vaddq_u32(x14, vdupq_n_u32(n[1]));
+            x15 = vaddq_u32(x15, vdupq_n_u32(n[2]));
+
+            ZC_MMU_CC20_STORE4(x0, x1, x2, x3, 0u);
+            ZC_MMU_CC20_STORE4(x4, x5, x6, x7, 16u);
+            ZC_MMU_CC20_STORE4(x8, x9, x10, x11, 32u);
+            ZC_MMU_CC20_STORE4(x12, x13, x14, x15, 48u);
+
+            uint32_t yb[16];
+            yb[0] = y0 + 0x61707865u; yb[1] = y1 + 0x3320646Eu;
+            yb[2] = y2 + 0x79622D32u; yb[3] = y3 + 0x6B206574u;
+            yb[4] = y4 + k[0]; yb[5] = y5 + k[1]; yb[6] = y6 + k[2]; yb[7] = y7 + k[3];
+            yb[8] = y8 + k[4]; yb[9] = y9 + k[5]; yb[10] = y10 + k[6]; yb[11] = y11 + k[7];
+            yb[12] = y12 + (ctr + 4u); yb[13] = y13 + n[0]; yb[14] = y14 + n[1]; yb[15] = y15 + n[2];
+            for (size_t i = 0u; i < 4u; i++) {
+                uint8x16_t iv = vld1q_u8(ip + off + 256u + i * 16u);
+                uint8x16_t kv = vreinterpretq_u8_u32(vld1q_u32(yb + i * 4u));
+                vst1q_u8(op + off + 256u + i * 16u, veorq_u8(iv, kv));
+            }
+        }
+#undef ZC_MMU_CC20_QR4
+#undef ZC_MMU_CC20_STORE4
+    }
+#endif
+
+    while (off < total) {
+        uint32_t s[16], w[16];
+        s[0] = 0x61707865u; s[1] = 0x3320646Eu; s[2] = 0x79622D32u; s[3] = 0x6B206574u;
+        for (size_t i = 0u; i < 8u; i++) {
+            s[4u + i] = zc_mmu_cc20_ld32_le(kp + i * 4u);
+        }
+        s[12] = ctr;
+        s[13] = zc_mmu_cc20_ld32_le(np + 0u);
+        s[14] = zc_mmu_cc20_ld32_le(np + 4u);
+        s[15] = zc_mmu_cc20_ld32_le(np + 8u);
+        for (size_t i = 0u; i < 16u; i++) {
+            w[i] = s[i];
+        }
+        for (int r = 0; r < 10; r++) {
+            ZC_MMU_CC20_QRS(w[0], w[4], w[8], w[12]);
+            ZC_MMU_CC20_QRS(w[1], w[5], w[9], w[13]);
+            ZC_MMU_CC20_QRS(w[2], w[6], w[10], w[14]);
+            ZC_MMU_CC20_QRS(w[3], w[7], w[11], w[15]);
+            ZC_MMU_CC20_QRS(w[0], w[5], w[10], w[15]);
+            ZC_MMU_CC20_QRS(w[1], w[6], w[11], w[12]);
+            ZC_MMU_CC20_QRS(w[2], w[7], w[8], w[13]);
+            ZC_MMU_CC20_QRS(w[3], w[4], w[9], w[14]);
+        }
+        uint8_t ks[64];
+        for (size_t i = 0u; i < 16u; i++) {
+            zc_mmu_cc20_st32_le(ks + i * 4u, w[i] + s[i]);
+        }
+        size_t chunk = total - off;
+        if (chunk > 64u) {
+            chunk = 64u;
+        }
+        for (size_t i = 0u; i < chunk; i++) {
+            op[off + i] = (uint8_t)(ip[off + i] ^ ks[i]);
+        }
+        ctr += 1u;
+        off += chunk;
+    }
+}
+#undef ZC_MMU_CC20_QRS
 
 #ifdef __cplusplus
 }

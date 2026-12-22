@@ -4685,7 +4685,7 @@ class _C11Codegen:
                     elif (
                         ct.name.startswith("mmu_ld_")
                         or ct.name.startswith("mmu_st_")
-                        or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy", "mmu_memset", "mmu_memcmp", "mmu_meta_ld_u32", "mmu_meta_st_u32", "mmu_check_zero", "mmu_match_u8")
+                        or ct.name in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy", "mmu_memset", "mmu_memcmp", "mmu_meta_ld_u32", "mmu_meta_st_u32", "mmu_meta_ld_u64", "mmu_meta_st_u64", "mmu_check_zero", "mmu_match_u8", "mmu_chacha20_xor")
                     ):
                         return True
                 stack.append(cur.callee)
@@ -6530,10 +6530,13 @@ class _C11Codegen:
                                         self._emit_stmt(st)
                                     sm_frame = self._loop_frames[sm["loop_depth"] - 1]
                                     self._emit_cleanups_down_to(sm_frame.cleanup_depth)
-                                    sm_frame.brk_used = True
-                                    self._emit_line(
-                                        f"if (ZC_RT_UNLIKELY(--{sm['rem_var']} == 0u)) {{ goto {sm_frame.brk_label}; }}"
-                                    )
+                                    cur_idx = sm.get("cur_arm_idx")
+                                    tgt_idx = sm["arm_index_by_val"].get(k_val, sm.get("default_idx"))
+                                    if not (cur_idx is not None and tgt_idx is not None and tgt_idx > cur_idx):
+                                        sm_frame.brk_used = True
+                                        self._emit_line(
+                                            f"if (ZC_RT_UNLIKELY(--{sm['rem_var']} == 0u)) {{ goto {sm_frame.brk_label}; }}"
+                                        )
                                     self._emit_line(f"goto {target_lbl};")
                                     st_idx += 2
                                     continue
@@ -7880,10 +7883,10 @@ class _C11Codegen:
         if isinstance(expr, BinExpr):
             if expr.op == "&":
                 rm = self._const_int_expr(expr.right)
-                if rm is not None and 0 <= rm <= (1 << 31) - 1:
+                if rm is not None and 0 <= rm <= t_hi:
                     return (0, min(rm, t_hi))
                 lm = self._const_int_expr(expr.left)
-                if lm is not None and 0 <= lm <= (1 << 31) - 1:
+                if lm is not None and 0 <= lm <= t_hi:
                     return (0, min(lm, t_hi))
                 return (t_lo, t_hi)
             if expr.op == "%":
@@ -7905,10 +7908,16 @@ class _C11Codegen:
             if expr.op == ">>":
                 l_ty = self.tc.type_of(expr.left)
                 sh = self._const_int_expr(expr.right)
-                if is_unsigned_int_type(l_ty) and sh is not None and 0 <= sh < 64:
+                width = (
+                    64 if isinstance(l_ty, PrimTy) and l_ty.name in ("i64", "u64", "isize", "usize")
+                    else (32 if isinstance(l_ty, PrimTy) and l_ty.name in ("i32", "u32")
+                    else (16 if isinstance(l_ty, PrimTy) and l_ty.name in ("i16", "u16")
+                    else (8 if isinstance(l_ty, PrimTy) and l_ty.name in ("i8", "u8") else 0)))
+                )
+                if width > 0 and sh is not None and 0 <= sh < width:
                     lr = self._eval_guarded_const_range(expr.left, _depth + 1)
-                    if lr is not None and lr[0] >= 0 and lr[1] is not None:
-                        return (lr[0] >> sh, lr[1] >> sh)
+                    if lr is not None and lr[1] is not None:
+                        return (max(t_lo, lr[0] >> sh), min(t_hi, lr[1] >> sh))
                 return (t_lo, t_hi)
             if expr.op in ("+", "-"):
                 lr = self._eval_guarded_const_range(expr.left, _depth + 1)
@@ -13498,14 +13507,17 @@ class _C11Codegen:
             return False
         if stmt.inclusive or const_lo != 0 or const_hi is None or not (1 <= const_hi <= 0x100000000):
             return False
-        if not stmt.body.stmts:
+        if stmt.body.stmts:
+            if stmt.body.tail_expr is not None and not is_unit_or_void(self.tc.type_of(stmt.body.tail_expr)):
+                return False
+            first_st = stmt.body.stmts[0]
+            if not (isinstance(first_st, ExprStmt) and isinstance(first_st.expr, MatchExpr)):
+                return False
+            mexpr = first_st.expr
+        elif isinstance(stmt.body.tail_expr, MatchExpr) and is_unit_or_void(self.tc.type_of(stmt.body.tail_expr)):
+            mexpr = stmt.body.tail_expr
+        else:
             return False
-        if stmt.body.tail_expr is not None and not is_unit_or_void(self.tc.type_of(stmt.body.tail_expr)):
-            return False
-        first_st = stmt.body.stmts[0]
-        if not (isinstance(first_st, ExprStmt) and isinstance(first_st.expr, MatchExpr)):
-            return False
-        mexpr = first_st.expr
         if not isinstance(mexpr.scrutinee, IdentExpr):
             return False
         pc_name = mexpr.scrutinee.name
@@ -13694,7 +13706,7 @@ class _C11Codegen:
         for ts in stmt.body.stmts[1:]:
             _scan_read_pc(ts)
             _scan_transitions(ts, 0)
-        if stmt.body.tail_expr is not None:
+        if stmt.body.tail_expr is not None and stmt.body.tail_expr is not mexpr:
             _scan_read_pc(stmt.body.tail_expr)
             _scan_transitions(stmt.body.tail_expr, 0)
 
@@ -13716,6 +13728,9 @@ class _C11Codegen:
             "default_label": default_label,
             "used_labels": used_labels,
             "pc_read_in_arms": pc_read_in_arms,
+            "arm_index_by_val": {cv: ai for ai, cv in enumerate(case_vals) if cv is not None},
+            "default_idx": default_idx,
+            "cur_arm_idx": None,
         }
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
@@ -16647,33 +16662,90 @@ class _C11Codegen:
                 if (not isinstance(scrut_ty, EnumTy) or is_int_backed_enum)
                 else f"{scrut_tmp}.tag"
             )
-            self._emit_line(f"switch ({sw_expr}) {{")
-            self._indent += 1
             sm_active = (
                 self._sm_ctx
                 if (self._sm_ctx is not None and self._sm_ctx["match_id"] == id(expr))
                 else None
             )
+            use_cgoto = (
+                sm_active is not None
+                and self.backend != "compcert"
+                and sm_active["default_label"] is not None
+                and len(sm_active["case_labels"]) >= 8
+                and min(sm_active["case_labels"]) == 0
+                and max(sm_active["case_labels"]) <= 4096
+            )
+            cgoto_tag = self._fresh_tmp("zcdisp") if use_cgoto else ""
+            if use_cgoto:
+                assert sm_active is not None
+                t_cap = max(sm_active["case_labels"])
+                dl_lbl = sm_active["default_label"]
+                assert dl_lbl is not None
+                tbl_entries = [
+                    f"&&{sm_active['case_labels'].get(k, dl_lbl)}" for k in range(t_cap + 1)
+                ]
+                self._emit_line("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)")
+                self._emit_line("#pragma GCC diagnostic push")
+                self._emit_line('#pragma GCC diagnostic ignored "-Wpedantic"')
+                self._emit_line(f"static const void *const {cgoto_tag}[{t_cap + 1}] = {{")
+                self._emit_line(f"    {', '.join(tbl_entries)}")
+                self._emit_line("};")
+                self._emit_line(f"if (ZC_RT_UNLIKELY((uint32_t)({sw_expr}) > (uint32_t){t_cap}u)) {{ goto {dl_lbl}; }}")
+                self._emit_line(f"goto *{cgoto_tag}[(uint32_t)({sw_expr})];")
+                self._emit_line("#pragma GCC diagnostic pop")
+                self._emit_line(f"#define {cgoto_tag}_CASE(val, lbl) lbl:")
+                self._emit_line(f"#define {cgoto_tag}_DEF(lbl) lbl:")
+                self._emit_line(f"#define {cgoto_tag}_END goto {cgoto_tag}_after;")
+                self._emit_line("#else")
+                self._emit_line(f"switch ({sw_expr}) {{")
+                self._emit_line(f"#define {cgoto_tag}_CASE(val, lbl) case (val):")
+                self._emit_line(f"#define {cgoto_tag}_DEF(lbl) default:")
+                self._emit_line(f"#define {cgoto_tag}_END break;")
+                self._emit_line("#endif")
+            else:
+                self._emit_line(f"switch ({sw_expr}) {{")
+            self._indent += 1
             has_default = False
             for i, arm in enumerate(expr.arms):
                 case_lbl = switch_cases[i]
                 sm_lbl_to_emit: Optional[str] = None
+                if sm_active is not None:
+                    sm_active["cur_arm_idx"] = i
                 if case_lbl is None:
                     has_default = True
-                    self._emit_line("default: {")
-                    if sm_active is not None:
+                    if use_cgoto:
+                        assert sm_active is not None and sm_active["default_label"] is not None
                         dl = sm_active["default_label"]
-                        if dl is not None and dl in sm_active["used_labels"]:
+                        self._emit_line(f"{cgoto_tag}_DEF({dl}) {{")
+                        if dl in sm_active["used_labels"]:
                             sm_lbl_to_emit = dl
+                    else:
+                        self._emit_line("default: {")
+                        if sm_active is not None:
+                            dl = sm_active["default_label"]
+                            if dl is not None and dl in sm_active["used_labels"]:
+                                sm_lbl_to_emit = dl
                 else:
-                    self._emit_line(f"case {case_lbl}: {{")
-                    if sm_active is not None and isinstance(arm.pattern, LitPat) and isinstance(arm.pattern.value, int):
-                        cl = sm_active["case_labels"].get(arm.pattern.value)
-                        if cl is not None and cl in sm_active["used_labels"]:
-                            sm_lbl_to_emit = cl
+                    if use_cgoto:
+                        assert sm_active is not None and isinstance(arm.pattern, LitPat) and isinstance(arm.pattern.value, int)
+                        _cl_g = sm_active["case_labels"][arm.pattern.value]
+                        self._emit_line(f"{cgoto_tag}_CASE({case_lbl}, {_cl_g}) {{")
+                        if _cl_g in sm_active["used_labels"]:
+                            sm_lbl_to_emit = _cl_g
+                    else:
+                        self._emit_line(f"case {case_lbl}: {{")
+                        if sm_active is not None and isinstance(arm.pattern, LitPat) and isinstance(arm.pattern.value, int):
+                            cl = sm_active["case_labels"].get(arm.pattern.value)
+                            if cl is not None and cl in sm_active["used_labels"]:
+                                sm_lbl_to_emit = cl
                 self._indent += 1
                 if sm_lbl_to_emit is not None:
-                    self._emit_line(f"{sm_lbl_to_emit}: ;")
+                    if use_cgoto:
+                        self._emit_line("#if !((defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__))")
+                        self._emit_line(f"{sm_lbl_to_emit}: ;")
+                        self._emit_line("#endif")
+                    else:
+                        self._emit_line(f"{sm_lbl_to_emit}: ;")
                 self._push_scope()
                 self._guard_state = pre_match_gs.copy()
                 arm_muts: Set[str] = set()
@@ -16699,13 +16771,29 @@ class _C11Codegen:
                     self._mutated_c_names_stack.pop()
                     match_muts.update(arm_muts)
                 self._pop_scope(emit_cleanup=not arm_returns)
-                self._emit_line("break;")
+                if use_cgoto:
+                    self._emit_line(f"{cgoto_tag}_END")
+                else:
+                    self._emit_line("break;")
                 self._indent -= 1
                 self._emit_line("}")
-            if not has_default:
-                self._emit_line("default: break;")
-            self._indent -= 1
-            self._emit_line("}")
+            if sm_active is not None:
+                sm_active["cur_arm_idx"] = None
+            if use_cgoto:
+                self._indent -= 1
+                self._emit_line("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)")
+                self._emit_line(f"{cgoto_tag}_after: ;")
+                self._emit_line("#else")
+                self._emit_line("}")
+                self._emit_line("#endif")
+                self._emit_line(f"#undef {cgoto_tag}_CASE")
+                self._emit_line(f"#undef {cgoto_tag}_DEF")
+                self._emit_line(f"#undef {cgoto_tag}_END")
+            else:
+                if not has_default:
+                    self._emit_line("default: break;")
+                self._indent -= 1
+                self._emit_line("}")
             self._guard_state = pre_match_gs
             for mc in match_muts:
                 self._record_var_mutation(mc)
@@ -18172,6 +18260,18 @@ class _C11Codegen:
             self._emit_line(f"zc_mmu_meta_st_u32((uint32_t)({a0}), (uint32_t)({a1}));")
             return "0u"
 
+        if bname == "mmu_meta_ld_u64":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_mmu_meta_ld_u64((uint32_t)({a0}))"
+
+        if bname == "mmu_meta_st_u64":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_meta_st_u64((uint32_t)({a0}), (uint64_t)({a1}));")
+            return "0u"
+
         if bname == "mmu_check_zero":
             self.uses_mmu_arena = True
             a0 = self._emit_expr(expr.args[0])
@@ -18184,6 +18284,20 @@ class _C11Codegen:
             a1 = self._emit_expr(expr.args[1])
             a2 = self._emit_expr(expr.args[2])
             return f"zc_mmu_match_u8(zc_mmu_b, (uint32_t)({a0}), (uint32_t)({a1}), (uint32_t)({a2}))"
+
+        if bname == "mmu_chacha20_xor":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            a3 = self._emit_expr(expr.args[3])
+            a4 = self._emit_expr(expr.args[4])
+            a5 = self._emit_expr(expr.args[5])
+            self._emit_line(
+                f"zc_mmu_chacha20_xor(zc_mmu_b, (uint32_t)({a0}), (uint32_t)({a1}), "
+                f"(uint32_t)({a2}), (uint32_t)({a3}), (uint32_t)({a4}), (uint64_t)({a5}));"
+            )
+            return "0u"
 
         if bname == "f64_to_bits":
             a0 = self._emit_expr(expr.args[0])
