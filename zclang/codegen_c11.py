@@ -6471,7 +6471,11 @@ class _C11Codegen:
                 expect_unit=expect_unit or is_unit_or_void(eff_blk_ty),
             )
             self._block_frames.append(blk_frame)
+        reg_mark: Optional[int] = None
+        reg_body_start: Optional[int] = None
+        reg_cleanup_idx: Optional[int] = None
         if is_region:
+            reg_mark = len(self._stmts)
             prev_reg = self._fresh_tmp("prev_reg")
             new_reg = self._fresh_tmp("reg")
             div = 4 if self._cur_is_recursive else 2
@@ -6484,6 +6488,8 @@ class _C11Codegen:
                 f"zc_rt_assert(zc_rstack_push(zc_env->rs, zc_req, &{new_reg}) == ZC_RD_OK, \"region push\"); }}"
             )
             self._emit_line(f"zc_env->cur_region = {new_reg};")
+            reg_body_start = len(self._stmts)
+            reg_cleanup_idx = len(self._cleanup_stack[-1])
             self._cleanup_stack[-1].append(
                 _ScopeCleanup(kind="region", c_expr=new_reg, extra=prev_reg)
             )
@@ -6580,6 +6586,15 @@ class _C11Codegen:
         finally:
             if blk_frame is not None:
                 self._block_frames.pop()
+        if (
+            reg_mark is not None
+            and reg_body_start is not None
+            and reg_cleanup_idx is not None
+            and not any("zc_env" in ln for ln in self._stmts[reg_body_start:])
+        ):
+            del self._stmts[reg_mark:reg_body_start]
+            if reg_cleanup_idx < len(self._cleanup_stack[-1]) and self._cleanup_stack[-1][reg_cleanup_idx].kind == "region":
+                self._cleanup_stack[-1].pop(reg_cleanup_idx)
         self._pop_scope(emit_cleanup=not self._block_exits_beyond(block, set()))
         if blk_frame is not None and blk_frame.end_used:
             self._emit_line(f"{blk_frame.end_label}: ;")
@@ -7097,20 +7112,32 @@ class _C11Codegen:
             const_cap = len(init_elems)
 
         if sc_cls == StorageClass.LIFO:
-            reg_expr = (
-                self._fn_caller_reg_var
-                if (dec is not None and dec.hoisted_to_caller and self._fn_caller_reg_var is not None)
-                else "zc_env->cur_region"
-            )
-            self._emit_line(f"ZcRtLifoArray {c_name} = {{0}};")
-            self._emit_line(
-                f"zc_rt_lifo_init(&{c_name}, zc_env->rs, {reg_expr}, (uint32_t)({cap_val}), (uint32_t)sizeof({elem_c}));"
-            )
-            for el in init_elems:
-                etmp = self._fresh_tmp("el")
-                self._emit_line(f"{elem_c} {etmp} = {el};")
-                self._emit_line(f"zc_rt_lifo_push(&{c_name}, &{etmp});")
-            self._cleanup_stack[-1].append(_ScopeCleanup(kind="lifo", c_expr=c_name))
+            is_hoisted = bool(dec is not None and dec.hoisted_to_caller)
+            if (not is_hoisted) and const_cap is not None and 0 < const_cap <= 4096:
+                self._emit_line(f"_Alignas(32) uint8_t {c_name}_stk[{const_cap}u * sizeof({elem_c})];")
+                self._emit_line(f"ZcRtLifoArray {c_name};")
+                self._emit_line(
+                    f"zc_rt_lifo_init_stack(&{c_name}, {c_name}_stk, {const_cap}u, (uint32_t)sizeof({elem_c}));"
+                )
+                for el in init_elems:
+                    etmp = self._fresh_tmp("el")
+                    self._emit_line(f"{elem_c} {etmp} = {el};")
+                    self._emit_line(f"zc_rt_lifo_push(&{c_name}, &{etmp});")
+            else:
+                reg_expr = (
+                    self._fn_caller_reg_var
+                    if (is_hoisted and self._fn_caller_reg_var is not None)
+                    else "zc_env->cur_region"
+                )
+                self._emit_line(f"ZcRtLifoArray {c_name} = {{0}};")
+                self._emit_line(
+                    f"zc_rt_lifo_init(&{c_name}, zc_env->rs, {reg_expr}, (uint32_t)({cap_val}), (uint32_t)sizeof({elem_c}));"
+                )
+                for el in init_elems:
+                    etmp = self._fresh_tmp("el")
+                    self._emit_line(f"{elem_c} {etmp} = {el};")
+                    self._emit_line(f"zc_rt_lifo_push(&{c_name}, &{etmp});")
+                self._cleanup_stack[-1].append(_ScopeCleanup(kind="lifo", c_expr=c_name))
 
         elif sc_cls == StorageClass.BIPOLAR:
             side = dec.bipolar_side if (dec is not None and dec.bipolar_side is not None) else 0

@@ -200,6 +200,7 @@ static inline uint64_t zc_rt_align32_u64(uint64_t n) {
 
 typedef struct {
     ZcRegionStack *rs;
+    uint8_t       *stack_data; /* non-NULL => promoted directly to CPU hardware stack! */
     ZcDpsCursor    cur;
     uint32_t       elem_size;
     uint32_t       len;
@@ -207,7 +208,9 @@ typedef struct {
 } ZcRtLifoArray;
 
 static inline bool zc_rt_lifo_is_readable(const ZcRtLifoArray *arr) {
-    if (!arr || !arr->rs || arr->elem_size == 0u) return false;
+    if (!arr || arr->elem_size == 0u) return false;
+    if (ZC_RT_LIKELY(arr->stack_data != NULL)) return true;
+    if (!arr->rs) return false;
     if (arr->cur.active) {
         return zc_dps_validate_cursor(arr->rs, &arr->cur) == ZC_RD_OK;
     }
@@ -217,6 +220,20 @@ static inline bool zc_rt_lifo_is_readable(const ZcRtLifoArray *arr) {
     s.start_off = arr->cur.start_off;
     s.len_bytes = arr->cur.cur_off - arr->cur.start_off;
     return zc_dps_validate_slice(arr->rs, s) == ZC_RD_OK;
+}
+
+static inline void zc_rt_lifo_init_stack(
+    ZcRtLifoArray *arr,
+    void *stack_buf,
+    uint32_t cap,
+    uint32_t elem_size
+) {
+    arr->rs         = NULL;
+    arr->stack_data = (uint8_t *)stack_buf;
+    arr->cur.active = false;
+    arr->elem_size  = elem_size;
+    arr->len        = 0u;
+    arr->cap        = cap;
 }
 
 static inline void zc_rt_lifo_init(
@@ -246,6 +263,14 @@ static inline void zc_rt_lifo_init(
 }
 
 static inline void zc_rt_lifo_push(ZcRtLifoArray *arr, const void *elem) {
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        if (ZC_RT_UNLIKELY(arr->len >= arr->cap)) {
+            zc_rt_trap("lifo_push capacity overflow", (uint64_t)arr->len, (uint64_t)arr->cap);
+        }
+        memcpy(arr->stack_data + (size_t)arr->len * (size_t)arr->elem_size, elem, (size_t)arr->elem_size);
+        arr->len++;
+        return;
+    }
     if (!arr || !arr->rs || !elem) {
         zc_rt_trap("lifo_push invalid arg", 0u, 0u);
     }
@@ -265,6 +290,16 @@ static inline void zc_rt_lifo_push(ZcRtLifoArray *arr, const void *elem) {
 }
 
 static inline void zc_rt_lifo_pop(ZcRtLifoArray *arr, void *out_elem) {
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        if (ZC_RT_UNLIKELY(arr->len == 0u)) {
+            zc_rt_trap("lifo_pop empty array", 0u, 0u);
+        }
+        arr->len--;
+        if (out_elem != NULL) {
+            memcpy(out_elem, arr->stack_data + (size_t)arr->len * (size_t)arr->elem_size, (size_t)arr->elem_size);
+        }
+        return;
+    }
     if (!arr || !arr->rs) {
         zc_rt_trap("lifo_pop invalid arg", 0u, 0u);
     }
@@ -286,6 +321,13 @@ static inline void zc_rt_lifo_pop(ZcRtLifoArray *arr, void *out_elem) {
 }
 
 static inline void zc_rt_lifo_get(const ZcRtLifoArray *arr, uint32_t idx, void *out_elem) {
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        if (ZC_RT_UNLIKELY(idx >= arr->len)) {
+            zc_rt_trap("lifo_get index OOB", (uint64_t)idx, (uint64_t)arr->len);
+        }
+        memcpy(out_elem, arr->stack_data + (size_t)idx * (size_t)arr->elem_size, (size_t)arr->elem_size);
+        return;
+    }
     if (!zc_rt_lifo_is_readable(arr) || !out_elem) {
         zc_rt_trap("lifo_get invalid/stale array", (uint64_t)idx, 0u);
     }
@@ -299,6 +341,13 @@ static inline void zc_rt_lifo_get(const ZcRtLifoArray *arr, uint32_t idx, void *
 }
 
 static inline void zc_rt_lifo_set(ZcRtLifoArray *arr, uint32_t idx, const void *elem) {
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        if (ZC_RT_UNLIKELY(idx >= arr->len)) {
+            zc_rt_trap("lifo_set index OOB", (uint64_t)idx, (uint64_t)arr->len);
+        }
+        memcpy(arr->stack_data + (size_t)idx * (size_t)arr->elem_size, elem, (size_t)arr->elem_size);
+        return;
+    }
     if (!arr || !arr->rs || !elem) {
         zc_rt_trap("lifo_set invalid arg", (uint64_t)idx, 0u);
     }
@@ -324,6 +373,9 @@ static inline uint32_t zc_rt_lifo_cap(const ZcRtLifoArray *arr) {
 }
 
 static inline void zc_rt_lifo_seal(ZcRtLifoArray *arr, ZcPackedSlice *out_slice) {
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        return;
+    }
     if (!arr || !arr->rs) {
         zc_rt_trap("lifo_seal invalid arg", 0u, 0u);
     }
@@ -336,6 +388,9 @@ static inline void zc_rt_lifo_seal(ZcRtLifoArray *arr, ZcPackedSlice *out_slice)
 }
 
 static inline void *zc_rt_lifo_raw_ptr(ZcRtLifoArray *arr) {
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        return (void *)arr->stack_data;
+    }
     if (!zc_rt_lifo_is_readable(arr)) {
         zc_rt_trap("lifo_raw_ptr invalid/stale array", 0u, 0u);
     }
@@ -1371,6 +1426,13 @@ static inline bool zc_rt_disjoint_ranges(
 
 static inline ZcRtConstContigView zc_rt_lifo_view_ro(const ZcRtLifoArray *arr) {
     ZcRtConstContigView v = {0};
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        v.data      = arr->stack_data;
+        v.len       = arr->len;
+        v.elem_size = arr->elem_size;
+        v.valid     = true;
+        return v;
+    }
     if (!zc_rt_lifo_is_readable(arr)) return v;
     size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
                   (size_t)arr->cur.start_off;
@@ -1383,6 +1445,13 @@ static inline ZcRtConstContigView zc_rt_lifo_view_ro(const ZcRtLifoArray *arr) {
 
 static inline ZcRtContigView zc_rt_lifo_view_rw(ZcRtLifoArray *arr) {
     ZcRtContigView v = {0};
+    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
+        v.data      = arr->stack_data;
+        v.len       = arr->len;
+        v.elem_size = arr->elem_size;
+        v.valid     = true;
+        return v;
+    }
     if (!arr || !arr->rs || arr->elem_size == 0u) return v;
     if (zc_dps_validate_cursor(arr->rs, &arr->cur) != ZC_RD_OK) return v;
     size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
