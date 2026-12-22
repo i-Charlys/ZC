@@ -12,22 +12,29 @@
 extern "C" {
 #endif
 
-#define ZCVID_CAPSULE_MAGIC      UINT32_C(0x5A434350)
-#define ZCVID_CAPSULE_VERSION    UINT16_C(1)
-#define ZCVID_CAPSULE_HDR_BYTES  ((size_t)64u)
-#define ZCVID_CAPSULE_NODE_BYTES ((size_t)16u)
-#define ZCVID_CAPSULE_MAX_NODES  ((uint16_t)256u)
-#define ZCVID_CAPSULE_SEAL_OFF   ((size_t)48u)
+#define ZCVID_CAPSULE_MAGIC         UINT32_C(0x5A434350)
+#define ZCVID_CAPSULE_VERSION       UINT16_C(1)
+#define ZCVID_CAPSULE_HDR_BYTES     ((size_t)64u)
+#define ZCVID_CAPSULE_NODE_BYTES    ((size_t)16u)
+#define ZCVID_CAPSULE_MAX_NODES     ((uint16_t)256u)
+#define ZCVID_CAPSULE_MAX_DATA_POOL ((uint32_t)4096u)
+#define ZCVID_CAPSULE_SEAL_OFF      ((size_t)48u)
 
 enum {
-    ZCVID_CAP_OP_ARG_X      = 0u,
-    ZCVID_CAP_OP_ARG_Y      = 1u,
-    ZCVID_CAP_OP_CONST_I64  = 2u,
-    ZCVID_CAP_OP_ADD        = 3u,
-    ZCVID_CAP_OP_SUB        = 4u,
-    ZCVID_CAP_OP_MUL        = 5u,
-    ZCVID_CAP_OP_POW_CONST  = 6u,
-    ZCVID_CAP_OP_REPEAT_MUL = 7u
+    ZCVID_CAP_OP_ARG_X         = 0u,
+    ZCVID_CAP_OP_ARG_Y         = 1u,
+    ZCVID_CAP_OP_CONST_I64     = 2u,
+    ZCVID_CAP_OP_ADD           = 3u,
+    ZCVID_CAP_OP_SUB           = 4u,
+    ZCVID_CAP_OP_MUL           = 5u,
+    ZCVID_CAP_OP_POW_CONST     = 6u,
+    ZCVID_CAP_OP_REPEAT_MUL    = 7u,
+    ZCVID_CAP_OP_LOOP_SUM      = 8u,
+    ZCVID_CAP_OP_LOOP_AFFINE   = 9u,
+    ZCVID_CAP_OP_LOOP_POLY_SUM = 10u,
+    ZCVID_CAP_OP_STR_CONST     = 11u,
+    ZCVID_CAP_OP_STR_REPEAT    = 12u,
+    ZCVID_CAP_OP_OBJ_GET_FIELD = 13u
 };
 
 enum {
@@ -43,7 +50,9 @@ enum {
     ZCVID_CAP_PERM_ARITH      = 1u << 0,
     ZCVID_CAP_PERM_FIBER      = 1u << 1,
     ZCVID_CAP_PERM_POW_ASSOC  = 1u << 2,
-    ZCVID_CAP_PERM_DUALMAP_RX = 1u << 3
+    ZCVID_CAP_PERM_DUALMAP_RX = 1u << 3,
+    ZCVID_CAP_PERM_DYN_OBJ    = 1u << 4,
+    ZCVID_CAP_PERM_LOOP       = 1u << 5
 };
 
 typedef struct ZcvidCapsuleHeader {
@@ -57,7 +66,8 @@ typedef struct ZcvidCapsuleHeader {
     uint32_t aara_budget_bytes;
     uint64_t mod_prime;
     uint64_t step_budget;
-    uint64_t aux_param;
+    uint32_t data_pool_bytes;
+    uint32_t aux_flags;
     uint64_t witness_hash;
     uint64_t reserved2;
 } ZcvidCapsuleHeader;
@@ -127,6 +137,10 @@ static inline void zcvid_cap_decode_node(const uint8_t *buf, uint16_t idx, Zcvid
     out->imm   = zcvid_cap_rd_i64(p + 8u);
 }
 
+static inline size_t zcvid_capsule_data_pool_offset(const ZcvidCapsuleHeader *h) {
+    return ZCVID_CAPSULE_HDR_BYTES + ((size_t)h->node_count * ZCVID_CAPSULE_NODE_BYTES);
+}
+
 /* FNV-1a 64-bit integrity seal over [0..len), zeroing bytes [48..55]. */
 static inline uint64_t zcvid_capsule_fnv1a64(const uint8_t *buf, size_t len) {
     uint64_t h = UINT64_C(14695981039346656037);
@@ -138,8 +152,8 @@ static inline uint64_t zcvid_capsule_fnv1a64(const uint8_t *buf, size_t len) {
     return h;
 }
 
-/* Linear O(n), zero-allocation, strict-aliasing-safe capsule validator.
- * Returns 0 on success, or non-zero error code (1..10) on rejection. */
+/* Linear O(n), zero-allocation, strict-aliasing-safe capsule validator (v2).
+ * Returns 0 on success, or non-zero error code (1..11) on rejection. */
 static inline int zcvid_capsule_validate(
     const uint8_t *buf,
     size_t len,
@@ -158,14 +172,18 @@ static inline int zcvid_capsule_validate(
     h.aara_budget_bytes = zcvid_cap_rd_u32(buf + 20u);
     h.mod_prime         = zcvid_cap_rd_u64(buf + 24u);
     h.step_budget       = zcvid_cap_rd_u64(buf + 32u);
-    h.aux_param         = zcvid_cap_rd_u64(buf + 40u);
+    h.data_pool_bytes   = zcvid_cap_rd_u32(buf + 40u);
+    h.aux_flags         = zcvid_cap_rd_u32(buf + 44u);
     h.witness_hash      = zcvid_cap_rd_u64(buf + 48u);
     h.reserved2         = zcvid_cap_rd_u64(buf + 56u);
 
     if (h.magic != ZCVID_CAPSULE_MAGIC) return 2;
     if (h.version != ZCVID_CAPSULE_VERSION) return 3;
     if (h.node_count == 0u || h.node_count > ZCVID_CAPSULE_MAX_NODES) return 4;
-    size_t expected_len = ZCVID_CAPSULE_HDR_BYTES + ((size_t)h.node_count * ZCVID_CAPSULE_NODE_BYTES);
+    if (h.data_pool_bytes > ZCVID_CAPSULE_MAX_DATA_POOL) return 11;
+    size_t expected_len = ZCVID_CAPSULE_HDR_BYTES
+                        + ((size_t)h.node_count * ZCVID_CAPSULE_NODE_BYTES)
+                        + (size_t)h.data_pool_bytes;
     if (len != expected_len) return 5;
     if (h.root_idx >= h.node_count) return 6;
     if ((h.req_caps & granted_caps) != h.req_caps) return 7;
@@ -192,6 +210,36 @@ static inline int zcvid_capsule_validate(
                 if (n.lhs >= i || n.rhs >= i) return 9;
                 if ((h.req_caps & ZCVID_CAP_PERM_POW_ASSOC) == 0u ||
                     (h.law_mask & ZCVID_CAP_LAW_ASSOC) == 0u) return 8;
+                break;
+            case ZCVID_CAP_OP_LOOP_SUM:
+                if (n.lhs >= i || n.rhs >= i) return 9;
+                if ((h.req_caps & ZCVID_CAP_PERM_LOOP) == 0u) return 8;
+                break;
+            case ZCVID_CAP_OP_LOOP_AFFINE:
+                if (n.lhs >= i || n.rhs >= i) return 9;
+                if ((h.req_caps & ZCVID_CAP_PERM_LOOP) == 0u ||
+                    (h.req_caps & ZCVID_CAP_PERM_POW_ASSOC) == 0u ||
+                    (h.law_mask & ZCVID_CAP_LAW_ASSOC) == 0u) return 8;
+                break;
+            case ZCVID_CAP_OP_LOOP_POLY_SUM:
+                if (n.lhs >= i || n.rhs >= i) return 9;
+                if ((h.req_caps & ZCVID_CAP_PERM_LOOP) == 0u) return 8;
+                if (n.imm < 0 || n.imm > 2) return 8;
+                break;
+            case ZCVID_CAP_OP_STR_CONST:
+                if ((h.req_caps & ZCVID_CAP_PERM_DYN_OBJ) == 0u) return 8;
+                if ((uint32_t)n.lhs > h.data_pool_bytes ||
+                    (uint32_t)n.rhs > h.data_pool_bytes - (uint32_t)n.lhs) return 11;
+                break;
+            case ZCVID_CAP_OP_STR_REPEAT:
+                if (n.lhs >= i || n.rhs >= i) return 9;
+                if ((h.req_caps & ZCVID_CAP_PERM_DYN_OBJ) == 0u ||
+                    (h.req_caps & ZCVID_CAP_PERM_POW_ASSOC) == 0u ||
+                    (h.law_mask & ZCVID_CAP_LAW_ASSOC) == 0u) return 8;
+                break;
+            case ZCVID_CAP_OP_OBJ_GET_FIELD:
+                if ((h.req_caps & ZCVID_CAP_PERM_DYN_OBJ) == 0u) return 8;
+                if (n.rhs > 2u) return 8;
                 break;
             default:
                 return 8;

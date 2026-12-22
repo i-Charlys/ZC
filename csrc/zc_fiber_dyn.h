@@ -657,6 +657,54 @@ static inline bool zc_dyn_arena_free_str(ZcDynArena *a, ZcDynVal v) {
     return true;
 }
 
+static inline bool zc_dyn_arena_grow_shape(ZcDynArena *a) {
+    if (a->shape_len < a->shape_cap) return true;
+    size_t ncap = a->shape_cap ? a->shape_cap * 2u : 64u;
+    double *nx = (double *)realloc(a->shape_x, ncap * sizeof(double));
+    double *ny = (double *)realloc(a->shape_y, ncap * sizeof(double));
+    double *nz = (double *)realloc(a->shape_z, ncap * sizeof(double));
+    uint16_t *ng = (uint16_t *)realloc(a->shape_gen, ncap * sizeof(uint16_t));
+    uint8_t *na = (uint8_t *)realloc(a->shape_alive, ncap * sizeof(uint8_t));
+    if (!nx || !ny || !nz || !ng || !na) {
+        if (nx) a->shape_x = nx;
+        if (ny) a->shape_y = ny;
+        if (nz) a->shape_z = nz;
+        if (ng) a->shape_gen = ng;
+        if (na) a->shape_alive = na;
+        return false;
+    }
+    memset(nx + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(double));
+    memset(ny + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(double));
+    memset(nz + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(double));
+    memset(ng + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(uint16_t));
+    memset(na + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(uint8_t));
+    a->shape_x = nx; a->shape_y = ny; a->shape_z = nz;
+    a->shape_gen = ng; a->shape_alive = na;
+    a->shape_cap = ncap;
+    return true;
+}
+
+static inline ZcDynVal zc_dyn_arena_new_shape(ZcDynArena *a, double x, double y, double z) {
+    if (!zc_dyn_arena_grow_shape(a)) return zc_dyn_err(13u);
+    uint32_t slot = (uint32_t)(a->shape_len++);
+    a->shape_x[slot] = x;
+    a->shape_y[slot] = y;
+    a->shape_z[slot] = z;
+    a->shape_gen[slot] = (uint16_t)((a->shape_gen[slot] + 1u) & 0xFFFu);
+    a->shape_alive[slot] = 1u;
+    return zc_dyn_make_handle(ZC_DYN_TID_SHAPE, a->shape_gen[slot], slot);
+}
+
+static inline bool zc_dyn_arena_get_shape_field(const ZcDynArena *a, uint32_t slot, uint32_t field_id, double *out) {
+    if (!a || (size_t)slot >= a->shape_len || !a->shape_alive[slot] || field_id > 2u) return false;
+    if (out) {
+        *out = (field_id == 0u) ? a->shape_x[slot]
+             : (field_id == 1u) ? a->shape_y[slot]
+                                : a->shape_z[slot];
+    }
+    return true;
+}
+
 /* Ringed-Space Arena Multiply & O(log n) Repeat-Multiply Collapse */
 static inline ZcDynVal zc_dyn_arena_mul(ZcDynArena *a, ZcDynVal lhs, ZcDynVal rhs) {
     uint32_t tl = zc_dyn_tid(lhs);

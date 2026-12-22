@@ -23,9 +23,16 @@
 #include <time.h>
 
 static double now_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, ctr;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&ctr);
+    return (double)ctr.QuadPart * 1e9 / (double)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+#endif
 }
 
 static volatile int64_t g_sink = 0;
@@ -67,14 +74,15 @@ int main(void) {
     /* ----------------------------------------------------------------------
      * Test 1: Pillar 1a — MMU PROT_NONE Zero-Instruction Guard
      * ---------------------------------------------------------------------- */
+    size_t fault_stride = (ps < 65536u) ? 65536u : ps; /* distinct pages on 4K, 16K, and 64K host kernels */
     ZcMmuGuardRegion guard;
-    assert(zc_mmu_guard_init(&guard, ps * 8u, 4u));
+    assert(zc_mmu_guard_init(&guard, fault_stride * 4u, 4u));
     assert(guard.fault_count == 0u);
-    /* Zero software bounds/tag checks: silicon promotes pages 0, 1, 2 on demand! */
+    /* Zero software bounds/tag checks: silicon promotes pages on demand! */
     int64_t sentinel = 0x5A430001;
     memcpy(guard.base, &sentinel, sizeof(sentinel));
-    memcpy(guard.base + ps, &sentinel, sizeof(sentinel));
-    memcpy(guard.base + ps * 2u, &sentinel, sizeof(sentinel));
+    memcpy(guard.base + fault_stride, &sentinel, sizeof(sentinel));
+    memcpy(guard.base + fault_stride * 2u, &sentinel, sizeof(sentinel));
     assert(guard.fault_count == 3u);
     assert(guard.committed_pages == 3u);
 
@@ -130,13 +138,14 @@ int main(void) {
     uint16_t n_out = zc_capsule_add_node(&cb, ZCVID_CAP_OP_MUL, n_l, n_r, 0);
     size_t cap_len = zc_capsule_finalize(&cb, n_out);
 
-    /* Positive validation via Lean 4-generated validator */
+    /* Positive validation via Lean 4-generated validator (v2 caps) */
     uint32_t granted = ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_FIBER |
-                       ZCVID_CAP_PERM_POW_ASSOC | ZCVID_CAP_PERM_DUALMAP_RX;
+                       ZCVID_CAP_PERM_POW_ASSOC | ZCVID_CAP_PERM_DUALMAP_RX |
+                       ZCVID_CAP_PERM_DYN_OBJ | ZCVID_CAP_PERM_LOOP;
     ZcvidCapsuleHeader vh;
     assert(zcvid_capsule_validate(cb.buf, cap_len, granted, &vh) == 0);
 
-    /* 5 Negative controls against Lean 4 validator */
+    /* 6 Negative controls against Lean 4 v2 validator (incl. OOB string pool slice) */
     assert(zcvid_capsule_validate(cb.buf, 12u, granted, NULL) == 1); /* truncated */
     uint8_t bad[sizeof(cb.buf)];
     memcpy(bad, cb.buf, cap_len);
@@ -151,7 +160,88 @@ int main(void) {
     (void)zc_capsule_add_node(&cyc, ZCVID_CAP_OP_ADD, 0u, 0u, 0); /* self-cycle lhs == i */
     size_t cyc_len = zc_capsule_finalize(&cyc, 0u);
     assert(zcvid_capsule_validate(cyc.buf, cyc_len, granted, NULL) == 9); /* DAG cycle rejected */
-    printf("[PASS] 2. Lean 4 ZcCapsule Validator: 1 valid + 5/5 negative controls rejected (1,2,7,9,10)\n");
+    ZcCapsuleBuilder oob;
+    zc_capsule_builder_init(&oob, ZCVID_CAP_LAW_PURE, ZCVID_CAP_PERM_DYN_OBJ, 0u);
+    uint16_t s_off = 0u;
+    assert(zc_capsule_add_data(&oob, (const uint8_t *)"zc", 2u, &s_off));
+    (void)zc_capsule_add_node(&oob, ZCVID_CAP_OP_STR_CONST, s_off, 10u, 0); /* len 10 > pool 2 */
+    size_t oob_len = zc_capsule_finalize(&oob, 0u);
+    assert(zcvid_capsule_validate(oob.buf, oob_len, granted, NULL) == 11); /* OOB str slice rejected */
+    printf("[PASS] 2. Lean 4 ZcCapsule v2 Validator: 1 valid + 6/6 negative controls rejected (1,2,7,9,10,11)\n");
+
+    /* v2 opcodes: LOOP_SUM O(1), LOOP_AFFINE O(log N) n=1e9, Faulhaber POLY_SUM O(1), STR_REPEAT, SHAPE SoA */
+    {
+        ZcCapsuleBuilder lb;
+        zc_capsule_builder_init(&lb, ZCVID_CAP_LAW_ASSOC | ZCVID_CAP_LAW_PURE,
+                                ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_LOOP | ZCVID_CAP_PERM_POW_ASSOC, 0u);
+        uint16_t lx = zc_capsule_add_node(&lb, ZCVID_CAP_OP_ARG_X, 0u, 0u, 0);
+        uint16_t ly = zc_capsule_add_node(&lb, ZCVID_CAP_OP_ARG_Y, 0u, 0u, 0);
+        uint16_t ls = zc_capsule_add_node(&lb, ZCVID_CAP_OP_LOOP_SUM, lx, ly, 10);
+        size_t ll = zc_capsule_finalize(&lb, ls);
+        int64_t lout = 0;
+        assert(zc_capsule_eval_scalar(lb.buf, ll, granted, 50000, 7, &lout) == 0);
+        assert(lout == 350010);
+
+        ZcCapsuleBuilder ab;
+        zc_capsule_builder_init(&ab, ZCVID_CAP_LAW_ASSOC | ZCVID_CAP_LAW_PURE,
+                                ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_LOOP | ZCVID_CAP_PERM_POW_ASSOC, UINT64_C(1000000007));
+        uint16_t ax = zc_capsule_add_node(&ab, ZCVID_CAP_OP_ARG_X, 0u, 0u, 0);
+        uint16_t ay = zc_capsule_add_node(&ab, ZCVID_CAP_OP_ARG_Y, 0u, 0u, 0);
+        uint64_t packed = (uint64_t)UINT32_C(3) | ((uint64_t)UINT32_C(5) << 32u);
+        uint16_t af = zc_capsule_add_node(&ab, ZCVID_CAP_OP_LOOP_AFFINE, ax, ay, zc_cap_i64_from_u64(packed));
+        size_t al = zc_capsule_finalize(&ab, af);
+        int64_t aout = 0;
+        assert(zc_capsule_eval_scalar(ab.buf, al, granted, 1000000000, 7, &aout) == 0);
+        assert(aout == 241426611);
+
+        ZcCapsuleBuilder fb;
+        zc_capsule_builder_init(&fb, ZCVID_CAP_LAW_PURE, ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_LOOP, 0u);
+        uint16_t fx = zc_capsule_add_node(&fb, ZCVID_CAP_OP_ARG_X, 0u, 0u, 0);
+        uint16_t fc = zc_capsule_add_node(&fb, ZCVID_CAP_OP_CONST_I64, 0u, 0u, 1);
+        uint16_t fp = zc_capsule_add_node(&fb, ZCVID_CAP_OP_LOOP_POLY_SUM, fx, fc, 2);
+        size_t fl = zc_capsule_finalize(&fb, fp);
+        int64_t fout = 0;
+        assert(zc_capsule_eval_scalar(fb.buf, fl, granted, 100000, 0, &fout) == 0);
+        assert(fout == INT64_C(333328333350000));
+
+        ZcDynArena da;
+        assert(zc_dyn_arena_init(&da));
+        ZcDynVal sh = zc_dyn_arena_new_shape(&da, 10.0, 20.0, 30.0);
+        uint32_t sh_slot = zc_dyn_slot(sh);
+
+        ZcCapsuleBuilder sb_cap;
+        zc_capsule_builder_init(&sb_cap, ZCVID_CAP_LAW_ASSOC | ZCVID_CAP_LAW_PURE,
+                                ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_DYN_OBJ | ZCVID_CAP_PERM_POW_ASSOC, 0u);
+        uint16_t off_z = 0u;
+        assert(zc_capsule_add_data(&sb_cap, (const uint8_t *)"zc", 2u, &off_z));
+        uint16_t sn = zc_capsule_add_node(&sb_cap, ZCVID_CAP_OP_STR_CONST, off_z, 2u, 0);
+        uint16_t sx = zc_capsule_add_node(&sb_cap, ZCVID_CAP_OP_ARG_X, 0u, 0u, 0);
+        uint16_t sr = zc_capsule_add_node(&sb_cap, ZCVID_CAP_OP_STR_REPEAT, sn, sx, 0);
+        size_t sl_cap = zc_capsule_finalize(&sb_cap, sr);
+        ZcDynVal dstr;
+        assert(zc_capsule_eval_dyn(sb_cap.buf, sl_cap, granted, &da, 1024, 0, &dstr) == 0);
+        const char *sp = NULL;
+        size_t slen = 0u;
+        assert(zc_dyn_arena_get_str(&da, dstr, &sp, &slen));
+        assert(slen == 2048u && sp[0] == 'z' && sp[2047] == 'c');
+
+        ZcCapsuleBuilder ob_cap;
+        zc_capsule_builder_init(&ob_cap, ZCVID_CAP_LAW_PURE, ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_DYN_OBJ, 0u);
+        uint16_t ox = zc_capsule_add_node(&ob_cap, ZCVID_CAP_OP_OBJ_GET_FIELD, (uint16_t)sh_slot, 0u, 0);
+        uint16_t oy = zc_capsule_add_node(&ob_cap, ZCVID_CAP_OP_OBJ_GET_FIELD, (uint16_t)sh_slot, 1u, 0);
+        uint16_t oc3 = zc_capsule_add_node(&ob_cap, ZCVID_CAP_OP_CONST_I64, 0u, 0u, 3);
+        uint16_t oc5 = zc_capsule_add_node(&ob_cap, ZCVID_CAP_OP_CONST_I64, 0u, 0u, 5);
+        uint16_t om1 = zc_capsule_add_node(&ob_cap, ZCVID_CAP_OP_MUL, ox, oc3, 0);
+        uint16_t om2 = zc_capsule_add_node(&ob_cap, ZCVID_CAP_OP_MUL, oy, oc5, 0);
+        uint16_t oad = zc_capsule_add_node(&ob_cap, ZCVID_CAP_OP_ADD, om1, om2, 0);
+        size_t ol_cap = zc_capsule_finalize(&ob_cap, oad);
+        ZcDynVal dobj;
+        assert(zc_capsule_eval_dyn(ob_cap.buf, ol_cap, granted, &da, 0, 0, &dobj) == 0);
+        assert(zc_dyn_is_int(dobj) && zc_dyn_as_i64(dobj) == 130); /* 10*3 + 20*5 */
+        zc_dyn_arena_free(&da);
+        printf("[PASS] 2d. v2 opcodes: LOOP_SUM=%lld, LOOP_AFFINE(1e9)=%lld, Faulhaber=%lld, STR*1024=%zuB, ShapeSoA=%lld\n",
+               (long long)lout, (long long)aout, (long long)fout, slen, (long long)zc_dyn_as_i64(dobj));
+    }
 
     /* Law-guarded O(log n) collapse on 7^1,000,000 mod (10^9+7) = 880007888 */
     ZcCapsuleBuilder pb;
@@ -205,9 +295,16 @@ int main(void) {
 
     assert(sb == sn && sn == sc);
     g_sink = (int64_t)sn;
-    printf("[PASS] 1b. Dual-Map memfd RW!=RX (0 mprotect, emit=%.2f us), 10k parity OK\n", emit_us);
-    printf("       5M evals: Bytecode switch=%.2f ms | ARM64 Dual-Map=%.2f ms (%.2fx vs switch) | C -O3=%.2f ms\n",
-           bc_ms, nat_ms, nat_ms > 0.0 ? bc_ms / nat_ms : 0.0, c_ms);
+#if defined(__aarch64__)
+    const char *arch_label = "ARM64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    const char *arch_label = "x86-64";
+#else
+    const char *arch_label = "native";
+#endif
+    printf("[PASS] 1b. Dual-Map RW!=RX [%s] (0 mprotect, emit=%.2f us), 10k parity OK\n", arch_label, emit_us);
+    printf("       5M evals: Bytecode switch=%.2f ms | %s Dual-Map=%.2f ms (%.2fx vs switch) | C -O3=%.2f ms\n",
+           bc_ms, arch_label, nat_ms, nat_ms > 0.0 ? bc_ms / nat_ms : 0.0, c_ms);
 
     /* Path C: L1-Tile Homomorphic Fiber Evaluation (0 PROT_EXEC) */
     ZcDynSeq seq;
@@ -226,8 +323,13 @@ int main(void) {
     /* ----------------------------------------------------------------------
      * Test 4: Pillars 3 & 4 — Persistent ZcLivingFiber vs Tower-of-Babel JSON
      * ---------------------------------------------------------------------- */
+#if defined(_WIN32)
+    const char *lf_path = "zc_sovereign_test.zclf";
+    const char *js_path = "zc_sovereign_test.json";
+#else
     const char *lf_path = "/tmp/zc_sovereign_test.zclf";
     const char *js_path = "/tmp/zc_sovereign_test.json";
+#endif
     remove(lf_path);
     remove(js_path);
 

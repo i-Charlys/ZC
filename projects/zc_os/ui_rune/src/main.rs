@@ -352,7 +352,7 @@ fn view(s: &OsState, _: &mut Cx<OsState>) -> El {
                         .color(t.text),
                 )
                 .child(
-                    text("Linux parser stress: 1,077 files / 805,083 lines • 84,061 lines/s • QEMU ARM64 5/5 BOOT OK")
+                    text("Linux parser stress: 1,077 files / 805,083 lines • 84,061 lines/s • QEMU ARM64 7/7 EL1 MMU DUAL-MAP OK")
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary),
                 ),
