@@ -107,6 +107,7 @@ from zclang.errors import (
 from zclang.typesys import (
     BOOL_TY,
     CSTR_TY,
+    DYN_TY,
     ERROR_TY,
     F32_TY,
     F64_TY,
@@ -239,6 +240,7 @@ _RESERVED_TYPE_NAMES = frozenset(
         "void",
         "cstr",
         "usize",
+        "dyn",
     }
     | set(_INT_LITERAL_BOUNDS.keys())
 )
@@ -320,6 +322,28 @@ _SIMD_PURE_BUILTINS: Dict[str, Tuple[Tuple[Type, ...], Type]] = {
     "u32x8_hsum": ((U32X8_TY,), U32_TY),
     "u32x8_div_const": ((U32X8_TY, U32_TY), U32X8_TY),
     "u32x8_mod_const": ((U32X8_TY, U32_TY), U32X8_TY),
+}
+
+_DYN_PURE_BUILTINS: Dict[str, Tuple[Tuple[Type, ...], Type]] = {
+    "dyn_null": ((), DYN_TY),
+    "dyn_bool": ((BOOL_TY,), DYN_TY),
+    "dyn_int": ((I64_TY,), DYN_TY),
+    "dyn_f64": ((F64_TY,), DYN_TY),
+    "dyn_tid": ((DYN_TY,), U32_TY),
+    "dyn_laws": ((DYN_TY,), U32_TY),
+    "dyn_is_null": ((DYN_TY,), BOOL_TY),
+    "dyn_is_bool": ((DYN_TY,), BOOL_TY),
+    "dyn_is_int": ((DYN_TY,), BOOL_TY),
+    "dyn_is_f64": ((DYN_TY,), BOOL_TY),
+    "dyn_is_err": ((DYN_TY,), BOOL_TY),
+    "dyn_as_i64": ((DYN_TY,), I64_TY),
+    "dyn_as_f64": ((DYN_TY,), F64_TY),
+    "dyn_as_bool": ((DYN_TY,), BOOL_TY),
+    "dyn_add": ((DYN_TY, DYN_TY), DYN_TY),
+    "dyn_sub": ((DYN_TY, DYN_TY), DYN_TY),
+    "dyn_mul": ((DYN_TY, DYN_TY), DYN_TY),
+    "dyn_pow": ((DYN_TY, U64_TY), DYN_TY),
+    "dyn_eq": ((DYN_TY, DYN_TY), BOOL_TY),
 }
 
 _SIMD_VEC_SCALAR: Dict[str, Type] = {
@@ -492,6 +516,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
     | set(_SIMD_LOAD_BUILTINS.keys())
     | set(_SIMD_STORE_BUILTINS.keys())
     | set(_SIMD_PURE_BUILTINS.keys())
+    | set(_DYN_PURE_BUILTINS.keys())
     | set(_WIRE_READ_BUILTINS.keys())
     | set(_WIRE_WRITE_BUILTINS.keys())
     | set(_MMU_LD_BUILTINS.keys())
@@ -1497,6 +1522,19 @@ class TypeChecker:
             table_apply_calls=self.table_apply_calls,
             table_move_state_calls=self.table_move_state_calls,
         )
+        from dataclasses import replace as _dc_replace
+        from zclang.dyn_lattice import check_program_dyn_lattice
+        dyn_rep = check_program_dyn_lattice(self.prog, typed)
+        if dyn_rep.used_dyn:
+            typed = _dc_replace(
+                typed,
+                dyn_fast_int_call_ids=set(dyn_rep.fast_int_call_ids),
+                dyn_lattice_summary={
+                    "fast_int_ops": dyn_rep.fast_int_ops_count,
+                    "narrowed_guards": dyn_rep.narrowed_guards_count,
+                    "checked_calls": dyn_rep.checked_calls_count,
+                },
+            )
         return TypeCheckResult(typed_program=typed, warnings=tuple(self.warnings))
 
     # ------------------------------------------------------------------
@@ -6833,8 +6871,12 @@ class TypeChecker:
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, UNIT_TY)
 
-            if name in _SIMD_PURE_BUILTINS:
-                p_tys, r_ty = _SIMD_PURE_BUILTINS[name]
+            if name in _SIMD_PURE_BUILTINS or name in _DYN_PURE_BUILTINS:
+                p_tys, r_ty = (
+                    _SIMD_PURE_BUILTINS[name]
+                    if name in _SIMD_PURE_BUILTINS
+                    else _DYN_PURE_BUILTINS[name]
+                )
                 if len(expr.args) != len(p_tys):
                     raise ZcError.single(
                         code="E2001",

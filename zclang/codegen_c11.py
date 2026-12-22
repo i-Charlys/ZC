@@ -352,6 +352,34 @@ _SIMD_PURE_C_FN: Dict[str, str] = {
     "u32x8_mod_const": "zc_rt_u32x8_mod_const",
 }
 
+_DYN_PURE_C_FN: Dict[str, str] = {
+    "dyn_null": "zc_dyn_null",
+    "dyn_bool": "zc_dyn_from_bool",
+    "dyn_int": "zc_dyn_from_i64",
+    "dyn_f64": "zc_dyn_from_f64",
+    "dyn_tid": "zc_dyn_tid",
+    "dyn_laws": "zc_dyn_laws",
+    "dyn_is_null": "zc_dyn_is_null",
+    "dyn_is_bool": "zc_dyn_is_bool",
+    "dyn_is_int": "zc_dyn_is_int",
+    "dyn_is_f64": "zc_dyn_is_f64",
+    "dyn_is_err": "zc_dyn_is_err",
+    "dyn_as_i64": "zc_dyn_as_i64",
+    "dyn_as_f64": "zc_dyn_as_f64",
+    "dyn_as_bool": "zc_dyn_as_bool",
+    "dyn_add": "zc_dyn_add",
+    "dyn_sub": "zc_dyn_sub",
+    "dyn_mul": "zc_dyn_mul",
+    "dyn_pow": "zc_dyn_pow",
+    "dyn_eq": "zc_dyn_eq",
+}
+
+_DYN_FAST_INT_C_FN: Dict[str, str] = {
+    "dyn_add": "zc_dyn_add_int_fast",
+    "dyn_sub": "zc_dyn_sub_int_fast",
+    "dyn_mul": "zc_dyn_mul_int_fast",
+}
+
 _EXPLICIT_CAST_C_SPEC: Dict[str, Tuple[str, bool, int, int, str]] = {
     "sat_u8": ("sat", False, 0, 255, "uint8_t"),
     "sat_i8": ("sat", True, -128, 127, "int8_t"),
@@ -713,6 +741,7 @@ class _C11Codegen:
         self._wire_helpers_emitted: Set[str] = set()
         self.uses_magic_div_simd: bool = False
         self.uses_mmu_arena: bool = False
+        self.uses_fiber_dyn: bool = False
         self._cur_fn_has_mmu_b: bool = False
         self._apa_helpers_needed: Set[str] = set()
         self._apa_certs: Dict[str, Dict[str, Any]] = {}
@@ -2846,6 +2875,9 @@ class _C11Codegen:
                 return "void"
             if ty.name == "cstr":
                 return "const char *"
+            if ty.name == "dyn":
+                self.uses_fiber_dyn = True
+                return "ZcDynVal"
         if isinstance(ty, OpaqueTy):
             return f"ZcOpaque_{_mangle_ident(ty.name)}"
         if isinstance(ty, PtrTy):
@@ -3648,6 +3680,11 @@ class _C11Codegen:
                 if _ln == '#include "zclang_rt.h"':
                     lines.insert(_idx + 1, '#include "zc_magic_div_simd.h"')
                     break
+        if self.uses_fiber_dyn:
+            for _idx, _ln in enumerate(lines):
+                if _ln == '#include "zclang_rt.h"':
+                    lines.insert(_idx + 1, '#include "zc_fiber_dyn.h"')
+                    break
 
         return "\n".join(lines) + "\n"
 
@@ -3677,6 +3714,9 @@ class _C11Codegen:
                 return "void"
             if ty.name == "cstr":
                 return "const char *"
+            if ty.name == "dyn":
+                self.uses_fiber_dyn = True
+                return "ZcDynVal"
         if isinstance(ty, OpaqueTy):
             if for_header:
                 oinfo = self.tc.opaques.get(ty.name)
@@ -19637,6 +19677,16 @@ class _C11Codegen:
                 c_rptr = "const void *" if p_ty.is_const else "void *"
                 return f"(({c_rptr})(({c_bptr})({p_val}) + (ptrdiff_t)({off_val})))"
             return f"(({p_val}) + (ptrdiff_t)({off_val}))"
+
+        if bname in _DYN_PURE_C_FN:
+            self.uses_fiber_dyn = True
+            arg_vals = [self._emit_expr(a) for a in expr.args]
+            fast_ids = getattr(self.tc, "dyn_fast_int_call_ids", set())
+            if id(expr) in fast_ids and bname in _DYN_FAST_INT_C_FN:
+                c_fn = _DYN_FAST_INT_C_FN[bname]
+            else:
+                c_fn = _DYN_PURE_C_FN[bname]
+            return f"{c_fn}(" + ", ".join(arg_vals) + ")"
 
         if bname in _SIMD_PURE_C_FN:
             arg_vals = [self._emit_expr(a) for a in expr.args]

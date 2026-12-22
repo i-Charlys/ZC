@@ -384,6 +384,7 @@ BOOL_TY = PrimTy("bool")
 UNIT_TY = PrimTy("unit")
 VOID_TY = PrimTy("void")
 CSTR_TY = PrimTy("cstr")
+DYN_TY = PrimTy("dyn")
 UNKNOWN_TY = UnknownTy()
 
 SIGNED_INT_TYPES: Tuple[PrimTy, ...] = (I8_TY, I16_TY, I32_TY, I64_TY)
@@ -803,6 +804,8 @@ class TypedProgram:
     run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
     table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
+    dyn_fast_int_call_ids: Set[int] = field(default_factory=set)
+    dyn_lattice_summary: Dict[str, int] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -927,6 +930,14 @@ class TypeCheckResult:
         return self.typed_program.run_phases_calls
 
     @property
+    def dyn_fast_int_call_ids(self) -> Set[int]:
+        return self.typed_program.dyn_fast_int_call_ids
+
+    @property
+    def dyn_lattice_summary(self) -> Dict[str, int]:
+        return self.typed_program.dyn_lattice_summary
+
+    @property
     def table_apply_calls(self) -> Dict[int, TableApplyInfo]:
         return self.typed_program.table_apply_calls
 
@@ -985,6 +996,7 @@ def is_scalar(ty: Type) -> bool:
             "unit",
             "void",
             "cstr",
+            "dyn",
         )
     if isinstance(ty, (PtrTy, FlagsTy, RowHandleTy)):
         return True
@@ -1382,7 +1394,7 @@ def c_align_of(
             return 32
         if ty.name in ("u8x16", "i32x4", "u32x4", "f32x4"):
             return 16
-        if ty.name in ("f64", "cstr"):
+        if ty.name in ("f64", "cstr", "dyn"):
             return 8
         if ty.name == "f32":
             return 4
@@ -1462,7 +1474,7 @@ def c_size_estimate(
             return 32
         if ty.name in ("u8x16", "i32x4", "u32x4", "f32x4"):
             return 16
-        if ty.name in ("f64", "cstr"):
+        if ty.name in ("f64", "cstr", "dyn"):
             return 8
         if ty.name == "f32":
             return 4
@@ -1981,6 +1993,7 @@ __all__ = [
     "UNIT_TY",
     "VOID_TY",
     "CSTR_TY",
+    "DYN_TY",
     "UNKNOWN_TY",
     "SIGNED_INT_TYPES",
     "UNSIGNED_INT_TYPES",

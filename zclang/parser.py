@@ -193,6 +193,7 @@ _CONTEXTUAL_PRIM_TYPE_NAMES = frozenset(
         "u32x8",
         "f32x8",
         "usize",
+        "dyn",
     }
 )
 
