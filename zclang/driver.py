@@ -2164,6 +2164,8 @@ def compile_source(
     emit_lib: bool = False,
     emit_header_path: Optional[str] = None,
     emit_proof_cert_path: Optional[str] = None,
+    emit_lean_cert_path: Optional[str] = None,
+    verify_lean_cert: bool = False,
     keep_c: bool = False,
     check_only: bool = False,
     dump_analysis: bool = False,
@@ -2287,7 +2289,7 @@ def compile_source(
         rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
         print(rep_p.format_human())
 
-    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats:
+    if check_only and emit_proof_cert_path is None and emit_lean_cert_path is None and not verify_lean_cert and emit_gpu is None and not print_stats:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
@@ -2299,7 +2301,7 @@ def compile_source(
         sc,
         aara,
         lib_mode=emit_lib,
-        cert_sink=farkas_certs if (emit_proof_cert_path is not None or print_stats) else None,
+        cert_sink=farkas_certs if (emit_proof_cert_path is not None or emit_lean_cert_path is not None or verify_lean_cert or print_stats) else None,
         emit_line_directives=debug_lines,
         backend=eff_backend,
         fusion_report=fusion_rep,
@@ -2363,7 +2365,7 @@ def compile_source(
                     print(f"// === GPU KERNEL {b.kernel_name} ({d_name}) ===")
                     print(d_src)
 
-    if emit_proof_cert_path is not None:
+    if emit_proof_cert_path is not None or emit_lean_cert_path is not None or verify_lean_cert:
         all_certs = list(farkas_certs) + list(contract_rep.certificates)
         cert_bundle = {
             "kind": "bundle",
@@ -2371,9 +2373,26 @@ def compile_source(
             "file": filename,
             "certificates": all_certs,
         }
-        cert_path = Path(emit_proof_cert_path)
-        cert_path.parent.mkdir(parents=True, exist_ok=True)
-        cert_path.write_text(json.dumps(cert_bundle, indent=2) + "\n", encoding="utf-8")
+        if emit_proof_cert_path is not None:
+            cert_path = Path(emit_proof_cert_path)
+            cert_path.parent.mkdir(parents=True, exist_ok=True)
+            cert_path.write_text(json.dumps(cert_bundle, indent=2) + "\n", encoding="utf-8")
+        if emit_lean_cert_path is not None or verify_lean_cert:
+            from .lean_cert import emit_lean_cert_source, verify_lean_cert_file
+            lean_src, n_ob = emit_lean_cert_source(cert_bundle)
+            if emit_lean_cert_path is not None:
+                lp = Path(emit_lean_cert_path)
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_text(lean_src, encoding="utf-8")
+            else:
+                lp = Path(tempfile.mkdtemp(prefix="zc_leancert_")) / "ZcCert.lean"
+                lp.write_text(lean_src, encoding="utf-8")
+            if verify_lean_cert:
+                ok_lean, lean_msg = verify_lean_cert_file(lp)
+                if not ok_lean:
+                    raise ZCError(f"Lean 4.36.0 kernel verification failed for {n_ob} Farkas obligations:\n{lean_msg}")
+                if print_stats or check_only:
+                    print(f"[zc --verify-lean] PASS: {n_ob} Farkas obligations kernel-verified by Lean 4.36.0 Core")
 
     if check_only:
         return EXIT_OK, None, analysis_dict, warnings
@@ -2788,6 +2807,8 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument("--emit-lib", action="store_true", help="Compile in library mode (no main required; emits C-ABI exports + .h header)")
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
     parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
+    parser.add_argument("--emit-lean-cert", dest="emit_lean_cert", default=None, help="Emit Pure Lean 4.36.0 Core (zero Mathlib) proof file certifying all static Farkas obligations")
+    parser.add_argument("--verify-lean", dest="verify_lean", action="store_true", help="Compile emitted Pure Lean 4.36.0 Core Farkas certificates through the Lean 4 kernel")
     parser.add_argument(
         "--emit-gpu",
         dest="emit_gpu",
@@ -5329,6 +5350,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
         and ns.emit_c is None
         and ns.emit_header is None
         and ns.emit_proof_cert is None
+        and ns.emit_lean_cert is None
+        and not ns.verify_lean
         and ns.emit_gpu is None
     ):
         if ns.emit_lib:
@@ -5389,6 +5412,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 emit_lib=ns.emit_lib,
                 emit_header_path=ns.emit_header,
                 emit_proof_cert_path=ns.emit_proof_cert,
+                emit_lean_cert_path=ns.emit_lean_cert,
+                verify_lean_cert=ns.verify_lean,
                 keep_c=ns.keep_c,
                 check_only=ns.check_only,
                 dump_analysis=ns.dump_analysis,

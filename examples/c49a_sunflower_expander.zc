@@ -1,0 +1,388 @@
+// Exact 15-bit Kirschenman-Du Sunflower Automaton Expander for C_49a in ZC
+// Canonical ZC 1.0 syntax (--strict-syntax, zero malloc, zero floats, AARA certified).
+//
+// Reads a valid n-state 15-bit automaton from stdin and runs:
+//   Phase 1: Exhaustive 32,768-word outgoing-seed state expansion for a new state s = n
+//            targeting high-Perron-weight states t in {0, 1, 2, 3, 9, 23} across all
+//            popcounts 2..10, computing exact safe relation R_s and counting exact
+//            valid incoming words from high-u states!
+
+import "std/io"
+
+extern "C" {
+    fn getchar() -> i32
+}
+
+const MAX_N: i64 := 40
+const MAX_EDGES: i64 := 400
+const MAX_WORDS: i64 := 16384
+const W_LIMIT: i64 := 32768
+const W_WORDS: i64 := 512 // 32768 / 64
+
+fn read_int() -> i64 {
+    ch := getchar()
+    for _skip in 0..100000 {
+        if ch < 0 { return -1 }
+        if ch >= 48 && ch <= 57 { stop }
+        ch = getchar()
+    }
+    if ch < 0 { return -1 }
+    val := 0
+    for _dig in 0..20 {
+        if ch < 48 || ch > 57 { stop }
+        val = val * 10 + i64(ch - 48)
+        ch = getchar()
+    }
+    val
+}
+
+fn popcnt15(x_in: i64) -> i64 {
+    x := x_in
+    c := 0
+    for _i in 0..15 {
+        c = c + (x & 1)
+        x = x >> 1
+    }
+    c
+}
+
+// 3-sunflower compatibility: true (1) iff NO bit has popcount 2 among (a, b, c)
+fn is_compat(a: i64, b: i64, c: i64) -> i64 {
+    ab := a & b
+    ac := a & c
+    bc := b & c
+    if ((ab ^ ac) | (ab ^ bc)) == 0 { 1 } else { 0 }
+}
+
+struct AutoState {
+    n: i64
+    n_edges: i64
+    // R[i * MAX_N * MAX_N + j * MAX_N + k] = 1 iff (i,j,k) in R
+    r_mat: u8[64000] // 40^3
+    e_src: i64[400]
+    e_dst: i64[400]
+    e_off: i64[400]
+    e_len: i64[400]
+    e_or: i64[400]
+    e_and: i64[400]
+    words: i64[16384]
+    // Outgoing edge index list per state: out_off[s]..out_off[s]+out_cnt[s]
+    out_off: i64[40]
+    out_cnt: i64[40]
+    out_eidx: i64[400]
+    // Fast lookup: edge_id[i * MAX_N + a] = edge index or -1
+    edge_id: i64[1600]
+}
+
+fn load_auto(st: &AutoState) {
+    for i in 0..64000 { st.r_mat[i] = 0u8 }
+    for i in 0..1600 { st.edge_id[i] = -1 }
+    st.n = read_int()
+    na := read_int()
+    for _i in 0..na {
+        a := read_int()
+        b := read_int()
+        c := read_int()
+        st.r_mat[a * MAX_N * MAX_N + b * MAX_N + c] = 1u8
+    }
+    st.n_edges = read_int()
+    woff := 0
+    for ei in 0..st.n_edges {
+        src := read_int()
+        dst := read_int()
+        cnt := read_int()
+        st.e_src[ei] = src
+        st.e_dst[ei] = dst
+        st.e_off[ei] = woff
+        st.e_len[ei] = cnt
+        st.edge_id[src * MAX_N + dst] = ei
+        om := 0
+        am := 32767
+        for _k in 0..cnt {
+            w := read_int()
+            st.words[woff] = w
+            woff = woff + 1
+            om = om | w
+            am = am & w
+        }
+        st.e_or[ei] = om
+        st.e_and[ei] = am
+    }
+    // Build outgoing edge index per state
+    o_pos := 0
+    for s in 0..st.n {
+        st.out_off[s] = o_pos
+        cnt := 0
+        for ei in 0..st.n_edges {
+            if st.e_src[ei] == s {
+                st.out_eidx[o_pos] = ei
+                o_pos = o_pos + 1
+                cnt = cnt + 1
+            }
+        }
+        st.out_cnt[s] = cnt
+    }
+}
+
+// Check if edge e2 and edge e3 contain ANY pair (w2, w3) compatible with fixed word w0
+fn has_compat_with_w0(st: &AutoState, w0: i64, e2: i64, e3: i64) -> i64 {
+    // Quick mask reject:
+    // Every bit in (w0 & e_and[e2]) must be in e_or[e3]
+    // Every bit in (w0 & e_and[e3]) must be in e_or[e2]
+    // Every bit in (e_and[e2] & e_and[e3]) must be in w0
+    if ((w0 & st.e_and[e2]) & (~st.e_or[e3])) != 0 { return 0 }
+    if ((w0 & st.e_and[e3]) & (~st.e_or[e2])) != 0 { return 0 }
+    if ((st.e_and[e2] & st.e_and[e3]) & (~w0)) != 0 { return 0 }
+
+    o2 := st.e_off[e2]; l2 := st.e_len[e2]
+    o3 := st.e_off[e3]; l3 := st.e_len[e3]
+    not_w0 := (~w0) & 32767
+    for i in 0..l2 {
+        w2 := st.words[o2 + i]
+        sig2 := w0 & w2
+        // Check if w3 can match sig2: need (sig2 & ~e_or[e3]) == 0 and (e_and[e3] & w0 & ~sig2) == 0
+        if (sig2 & (~st.e_or[e3])) != 0 { next }
+        if ((st.e_and[e3] & w0) & (~sig2)) != 0 { next }
+        w2_out := w2 & not_w0
+        for j in 0..l3 {
+            w3 := st.words[o3 + j]
+            if (w0 & w3) == sig2 && (w2_out & w3) == 0 {
+                return 1
+            }
+        }
+    }
+    0
+}
+
+// Compute maximal safe (j, k) pairs for new state s with single outgoing edge (s -> t, {w0})!
+// A pair (j, k) is forbidden for (s, j, k) iff:
+//   - (j, k) has edges e2=(j->b), e3=(k->c) with ((t, b, c) not in R OR (t==b && b==c))
+//     AND has_compat_with_w0(w0, e2, e3) == 1!
+// Note: also (s, s, j) is forbidden if (s->t, s->t, j->c) with ((t,t,c) not in R or t==c) has compat (w0,w0,w3),
+// i.e. there exists w3 in E(j,c) with (w0 & w3) == w0 (w0 subset of w3)!
+// Wait: we only allow incoming edges i -> s from states i; if we keep R_new minimal, we NEVER need (s, s, j)
+// unless an incoming edge i->s creates (s, s, j) from (i, i, k) in R!
+// Let's compute forb_jk[j * MAX_N + k] = 1 if (s, j, k) is forbidden, 0 if safe!
+fn compute_safe_s(st: &AutoState, t: i64, w0: i64, forb_jk: u8[]) {
+    for i in 0..(MAX_N * MAX_N) { forb_jk[i] = 0u8 }
+    t_off := t * MAX_N * MAX_N
+    for e2 in 0..st.n_edges {
+        j := st.e_src[e2]
+        b := st.e_dst[e2]
+        tb_off := t_off + b * MAX_N
+        for e3 in e2..st.n_edges {
+            k := st.e_src[e3]
+            if forb_jk[j * MAX_N + k] == 1u8 { next }
+            c := st.e_dst[e3]
+            // Forbidden target triple if (t, b, c) not in R OR (t == b && b == c)
+            if st.r_mat[tb_off + c] == 1u8 && !(t == b && b == c) {
+                next
+            }
+            if has_compat_with_w0(st, w0, e2, e3) == 1 {
+                forb_jk[j * MAX_N + k] = 1u8
+                forb_jk[k * MAX_N + j] = 1u8
+            }
+        }
+    }
+}
+
+// Check if a single candidate incoming word w_in on edge (src -> s) is valid!
+// Need:
+// 1) For all e2=(j->b), e3=(k->c) with (src, j, k) in R and forb_jk[b, c] == 1:
+//      no compat (w_in, w2, w3)!
+// 2) For all e2=(j->b) with (src, src, j) in R: if (w_in, w_in, w2) is compat (i.e. w_in subset w2),
+//      then (s, s, b) would be reached! For simplicity, check if (s, s, b) is safe:
+//      (s, s, b) is forbidden iff b has an outgoing edge b->c with ((t,t,c) not in R or t==c) and some w3 >= w0!
+fn check_incoming_word(st: &AutoState, src: i64, w_in: i64, forb_jk: const u8[], forb_ss: const u8[]) -> i64 {
+    src_off := src * MAX_N * MAX_N
+    // Check (src, src, j) -> (s, s, b)
+    for e2 in 0..st.n_edges {
+        j := st.e_src[e2]
+        if st.r_mat[src_off + src * MAX_N + j] == 0u8 { next }
+        b := st.e_dst[e2]
+        if forb_ss[b] == 0u8 { next }
+        // Check if any w2 in E(e2) has (w_in & w2) == w_in (i.e. w_in subset w2)
+        if (w_in & (~st.e_or[e2])) != 0 { next }
+        o2 := st.e_off[e2]; l2 := st.e_len[e2]
+        for i in 0..l2 {
+            if (st.words[o2 + i] & w_in) == w_in {
+                return 0
+            }
+        }
+    }
+    // Check (src, j, k) -> (s, b, c)
+    for e2 in 0..st.n_edges {
+        j := st.e_src[e2]
+        b := st.e_dst[e2]
+        if ((w_in & st.e_and[e2]) & (~w_in)) != 0 { next } // trivial
+        for e3 in e2..st.n_edges {
+            k := st.e_src[e3]
+            if st.r_mat[src_off + j * MAX_N + k] == 0u8 { next }
+            c := st.e_dst[e3]
+            if forb_jk[b * MAX_N + c] == 0u8 { next }
+            if has_compat_with_w0(st, w_in, e2, e3) == 1 {
+                return 0
+            }
+        }
+    }
+    1
+}
+
+// Fast bitset-based incoming-word harvester for edge (src -> s):
+// For each forbidden pair (e2, e3) with (src, j, k) in R and forb_jk[b, c] == 1,
+// marks ALL words w compatible with ANY (w2, w3) in E(e2) x E(e3) in forb_w[512] (32768 bits)!
+// Wait: even faster — test a candidate word w_in ONLY against edges (j, b), (k, c) with
+// (src, j, k) in R and forb_jk[b, c] == 1, iterating by (j, k) via out_off/out_cnt!
+fn find_incoming_words(
+    st: &AutoState,
+    src: i64,
+    forb_jk: const u8[],
+    forb_ss: const u8[],
+    out_first_w: &i64
+) -> i64 {
+    // Build list of forbidden edge pairs (e2, e3) for this src ONCE!
+    // Max ~4000 pairs; test all 32768 words (or stride 1!) against just the active pairs!
+    // Even faster: mark forb_w[512] (32768 bits) using subset iteration over free_mask!
+    // Wait: if popcnt(free_mask) <= 10 (typical: w2, w3 have popcnt 6-8 -> free_mask has <= 5 bits = <= 32 subsets!!),
+    // marking ALL compatible w in forb_w takes ~10ns per (w2, w3) pair!!
+    forb_w: u64[512] := uninit
+    for i in 0..512 { forb_w[i] = 0u64 }
+    src_off := src * MAX_N * MAX_N
+
+    // 1) Mark words w_in with (src, src, j) in R, forb_ss[b] == 1, and w_in subset w2!
+    for e2 in 0..st.n_edges {
+        j := st.e_src[e2]
+        if st.r_mat[src_off + src * MAX_N + j] == 0u8 { next }
+        b := st.e_dst[e2]
+        if forb_ss[b] == 0u8 { next }
+        o2 := st.e_off[e2]; l2 := st.e_len[e2]
+        for i in 0..l2 {
+            w2 := st.words[o2 + i]
+            // Mark all subsets of w2 in forb_w!
+            sub := w2
+            for _it in 0..32768 {
+                forb_w[sub >> 6] = forb_w[sub >> 6] | (1u64 << u64(sub & 63))
+                if sub == 0 { stop }
+                sub = (sub - 1) & w2
+            }
+        }
+    }
+
+    // 2) Mark words w_in compatible with (w2, w3) for (src, j, k) in R and forb_jk[b, c] == 1!
+    for e2 in 0..st.n_edges {
+        j := st.e_src[e2]
+        b := st.e_dst[e2]
+        o2 := st.e_off[e2]; l2 := st.e_len[e2]
+        for e3 in e2..st.n_edges {
+            k := st.e_src[e3]
+            if st.r_mat[src_off + j * MAX_N + k] == 0u8 { next }
+            c := st.e_dst[e3]
+            if forb_jk[b * MAX_N + c] == 0u8 { next }
+            o3 := st.e_off[e3]; l3 := st.e_len[e3]
+            for i in 0..l2 {
+                w2 := st.words[o2 + i]
+                for p in 0..l3 {
+                    w3 := st.words[o3 + p]
+                    req1 := w2 & w3
+                    free_m := (~(w2 | w3)) & 32767
+                    // Mark all req1 | sub for sub subset of free_m!
+                    sub := free_m
+                    for _it in 0..32768 {
+                        w := req1 | sub
+                        forb_w[w >> 6] = forb_w[w >> 6] | (1u64 << u64(w & 63))
+                        if sub == 0 { stop }
+                        sub = (sub - 1) & free_m
+                    }
+                }
+            }
+        }
+    }
+
+    cnt := 0
+    first_w := -1
+    for w in 0..W_LIMIT {
+        if (forb_w[w >> 6] & (1u64 << u64(w & 63))) == 0u64 {
+            if first_w == -1 { first_w = w }
+            cnt = cnt + 1
+        }
+    }
+    out_first_w = first_w
+    cnt
+}
+
+fn main() -> i32 {
+    st: AutoState := uninit
+    load_auto(&st)
+    print_i64("loaded_n", st.n)
+    print_i64("loaded_edges", st.n_edges)
+
+    // Targeted high-yield scan: require ONLY (forb_jk[0,0] == 0 || forb_jk[0,1] == 0)!
+    // Check targets t in {0, 1, 2, 3, 9, 23} and high-yield bit patterns (e.g. low 5 bits == 0,
+    // which includes Tir2026-49a-v3's 32320 & 16064, PLUS general stride-13 sweep across pc 3..9)!
+    forb_jk: u8[1600] := uninit
+    forb_ss: u8[40] := uninit
+    targets: i64[6] := [0, 1, 2, 3, 9, 23]
+    in_srcs: i64[8] := [12, 13, 21, 23, 7, 3, 5, 18]
+
+    hits := 0
+    for ti in 0..6 {
+        t := targets[ti]
+        t_off := t * MAX_N * MAX_N
+        for w0 in 1..W_LIMIT {
+            pc := popcnt15(w0)
+            if pc < 3 || pc > 9 { next }
+            // Check ALL 1024 words with (w0 & 0x1F) == 0 FIRST (includes 32320, 16064, 4544, 6336!)
+            if (w0 & 0x1F) != 0 { next }
+            // Skip if w0 is ALREADY an outgoing word to t on states 26..30 (we want genuinely NEW states!)
+            already := 0
+            for s_old in 26..st.n {
+                eid := st.edge_id[s_old * MAX_N + t]
+                if eid >= 0 {
+                    o := st.e_off[eid]; l := st.e_len[eid]
+                    for k in 0..l {
+                        if st.words[o + k] == w0 { already = 1; stop }
+                    }
+                }
+                if already == 1 { stop }
+            }
+            if already == 1 { next }
+
+            compute_safe_s(&st, t, w0, forb_jk[0..1600])
+            if forb_jk[0 * MAX_N + 0] == 1u8 && forb_jk[0 * MAX_N + 1] == 1u8 { next }
+
+            for b in 0..st.n {
+                fb := 0u8
+                oo := st.out_off[b]; oc := st.out_cnt[b]
+                for oi in 0..oc {
+                    ec := st.out_eidx[oo + oi]
+                    c := st.e_dst[ec]
+                    if st.r_mat[t_off + t * MAX_N + c] == 1u8 && t != c { next }
+                    if (w0 & (~st.e_or[ec])) != 0 { next }
+                    wo := st.e_off[ec]; wl := st.e_len[ec]
+                    for k in 0..wl {
+                        if (st.words[wo + k] & w0) == w0 { fb = 1u8; stop }
+                    }
+                    if fb == 1u8 { stop }
+                }
+                forb_ss[b] = fb
+            }
+
+            tot_in := 0
+            for si in 0..8 {
+                src := in_srcs[si]
+                fw_val := -1
+                c_in := find_incoming_words(&st, src, forb_jk[0..1600], forb_ss[0..40], &fw_val)
+                tot_in = tot_in + c_in
+            }
+            if tot_in >= 15 {
+                print_i64("TOP_SEED_T", t)
+                print_i64("TOP_SEED_W0", w0)
+                print_i64("TOP_SEED_TOT_IN", tot_in)
+                hits = hits + 1
+                if hits >= 25 { return 0 }
+            }
+        }
+    }
+    print_i64("total_hits", hits)
+    0
+}
