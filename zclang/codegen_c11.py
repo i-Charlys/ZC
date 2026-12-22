@@ -15362,10 +15362,18 @@ class _C11Codegen:
                 if isinstance(e, (LitExpr, IdentExpr)):
                     return True
                 if isinstance(e, UnaryExpr):
+                    if e.op == "-":
+                        et = self.tc.type_of(e)
+                        if isinstance(et, PrimTy) and et.name in ("i8", "i16", "i32", "i64"):
+                            return False
                     return _is_cheap_pure_branch(e.operand)
                 if isinstance(e, CastExpr):
                     return _is_cheap_pure_branch(e.expr)
                 if isinstance(e, BinExpr) and e.op not in ("/", "%", "<<", ">>", "&&", "||", "??"):
+                    if e.op in ("+", "-", "*"):
+                        et = self.tc.type_of(e)
+                        if isinstance(et, PrimTy) and et.name in ("i8", "i16", "i32", "i64"):
+                            return False
                     return _is_cheap_pure_branch(e.left) and _is_cheap_pure_branch(e.right)
                 return False
             c_val = self._emit_expr(expr.cond)
