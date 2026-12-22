@@ -3919,6 +3919,8 @@ class TypeChecker:
         preferred: Optional[Type] = None,
         *,
         allow_float: bool = False,
+        pre_lt: Optional[Type] = None,
+        pre_rt: Optional[Type] = None,
     ) -> Type:
         """Synthesize/check a pair of expressions expecting matching numeric types."""
         pred = is_numeric_type if allow_float else is_int_type
@@ -3954,7 +3956,7 @@ class TypeChecker:
         r_unflt = allow_float and self._is_unsuffixed_float_lit(right)
 
         if l_unint and not r_unint:
-            rt = self._synth_expr(right)
+            rt = pre_rt if pre_rt is not None else self._synth_expr(right)
             if is_error_type(rt):
                 return ERROR_TY
             if not is_int_type(rt):
@@ -3966,7 +3968,7 @@ class TypeChecker:
             self._check_expr(left, rt)
             return rt
         if r_unint and not l_unint:
-            lt = self._synth_expr(left)
+            lt = pre_lt if pre_lt is not None else self._synth_expr(left)
             if is_error_type(lt):
                 return ERROR_TY
             if not is_int_type(lt):
@@ -3978,7 +3980,7 @@ class TypeChecker:
             self._check_expr(right, lt)
             return lt
         if l_unflt and not r_unflt:
-            rt = self._synth_expr(right)
+            rt = pre_rt if pre_rt is not None else self._synth_expr(right)
             if is_error_type(rt):
                 return ERROR_TY
             if not is_float_type(rt):
@@ -3990,7 +3992,7 @@ class TypeChecker:
             self._check_expr(left, rt)
             return rt
         if r_unflt and not l_unflt:
-            lt = self._synth_expr(left)
+            lt = pre_lt if pre_lt is not None else self._synth_expr(left)
             if is_error_type(lt):
                 return ERROR_TY
             if not is_float_type(lt):
@@ -4010,7 +4012,7 @@ class TypeChecker:
             self._check_expr(right, preferred)
             return preferred
 
-        lt = self._synth_expr(left)
+        lt = pre_lt if pre_lt is not None else self._synth_expr(left)
         if is_error_type(lt):
             return ERROR_TY
         if not pred(lt):
@@ -4019,7 +4021,10 @@ class TypeChecker:
                 message=f"expected {kind_desc} type, found `{lt.pretty()}`",
                 span=left.span,
             )
-        rt = self._check_expr(right, lt)
+        if pre_rt is not None and (pre_rt == lt or is_error_type(pre_rt)):
+            rt = pre_rt
+        else:
+            rt = self._check_expr(right, lt)
         return ERROR_TY if is_error_type(rt) else rt
 
     def _check_cond_inits_and_cond(
@@ -5640,9 +5645,11 @@ class TypeChecker:
             return self._record_expr(expr, BOOL_TY)
 
         if op in ("+", "-", "*", "/"):
+            lt_probe: Optional[Type] = None
+            rt_probe: Optional[Type] = None
             if op != "/":
-                l_is_lit = self._is_unsuffixed_int_lit(expr.left)
-                r_is_lit = self._is_unsuffixed_int_lit(expr.right)
+                l_is_lit = self._is_unsuffixed_int_lit(expr.left) or self._is_unsuffixed_float_lit(expr.left)
+                r_is_lit = self._is_unsuffixed_int_lit(expr.right) or self._is_unsuffixed_float_lit(expr.right)
                 lt_probe = None if l_is_lit else self._synth_expr(expr.left)
                 if (
                     isinstance(lt_probe, PrimTy)
@@ -5680,7 +5687,9 @@ class TypeChecker:
                                 message=f"expected `{rt_probe.pretty()}` or `{scalar_ty.pretty()}` for vector `{op}`, found `{lt_probe.pretty()}`",
                             )
                         return self._record_expr(expr, rt_probe)
-            ty = self._unify_numeric_pair(expr.left, expr.right, allow_float=True)
+            ty = self._unify_numeric_pair(
+                expr.left, expr.right, allow_float=True, pre_lt=lt_probe, pre_rt=rt_probe
+            )
             return self._record_expr(expr, ty)
 
         if op in ("&", "|", "^"):
