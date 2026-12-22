@@ -44,11 +44,13 @@ from zclang.ast import (
     CastExpr,
     Expr,
     ExprStmt,
+    FieldExpr,
     FnDef,
     ForStmt,
     IdentBind,
     IdentExpr,
     IfExpr,
+    IndexExpr,
     LetStmt,
     LitExpr,
     RawBlockExpr,
@@ -64,7 +66,9 @@ from zclang.typesys import (
     U64_TY,
     FnTypeInfo,
     PrimTy,
+    SliceTy,
     Type,
+    is_unit_or_void,
     is_unsigned_int_type,
 )
 
@@ -1103,6 +1107,12 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
         )
 
     lines.append("")
+    if "ntt_conv" in required:
+        lines.append('#include "zc_ntt_conv.h"')
+
+    if "ntt_conv" in required:
+        lines.append('#include "zc_ntt_conv.h"')
+
     return lines
 
 
@@ -3525,6 +3535,219 @@ def _analyze_iterative_loop_fn(
 
 
 # ============================================================================
+# Class 1f — Automatic Exact Integer Convolution Lift (O(N*M) -> O((N+M) log (N+M)))
+# ============================================================================
+
+
+def _is_zero_lit(e: Expr) -> bool:
+    u = _unwrap_cast(e)
+    return isinstance(u, LitExpr) and u.kind == "int" and u.value == 0
+
+
+def _match_len_expr(e: Expr, target_name: str, int_param_names: Set[str]) -> Optional[str]:
+    """Match a loop bound `n` (param name) or `<slice>.len` (for `target_name`)."""
+    u = _unwrap_cast(e)
+    if isinstance(u, IdentExpr) and u.name in int_param_names:
+        return u.name
+    if (
+        isinstance(u, FieldExpr)
+        and u.field == "len"
+        and isinstance(u.target, IdentExpr)
+        and u.target.name == target_name
+    ):
+        return f"len:{target_name}"
+    return None
+
+
+def _match_index_pair(e: Expr, arr_name: str) -> Optional[Tuple[str, Optional[str]]]:
+    """Match `arr[i]` -> `(i, None)` or `arr[i + j]` -> `(i, j)`."""
+    if not isinstance(e, IndexExpr):
+        return None
+    if not (isinstance(e.target, IdentExpr) and e.target.name == arr_name):
+        return None
+    idx = _unwrap_cast(e.index)
+    if isinstance(idx, IdentExpr):
+        return (idx.name, None)
+    if isinstance(idx, BinExpr) and idx.op in ("+", "+%"):
+        l = _unwrap_cast(idx.left)
+        r = _unwrap_cast(idx.right)
+        if isinstance(l, IdentExpr) and isinstance(r, IdentExpr):
+            return (l.name, r.name)
+    return None
+
+
+def _match_conv_mul_expr(
+    e: Expr, a_name: str, b_name: str, iv_i: str, iv_j: str
+) -> bool:
+    """Match `a[i] * b[j]` or `a[i] *% b[j]` (in either operand order)."""
+    u = _unwrap_cast(e)
+    if not isinstance(u, BinExpr) or u.op not in ("*", "*%"):
+        return False
+    m1 = _match_index_pair(u.left, a_name)
+    m2 = _match_index_pair(u.right, b_name)
+    if m1 == (iv_i, None) and m2 == (iv_j, None):
+        return True
+    m1s = _match_index_pair(u.left, b_name)
+    m2s = _match_index_pair(u.right, a_name)
+    if m1s == (iv_j, None) and m2s == (iv_i, None):
+        return True
+    return False
+
+
+def _try_lift_convolution_loop(
+    fdef: FnDef,
+    param_c_names: Sequence[str],
+    param_types: Sequence[Type],
+    ret_ty: Type,
+) -> Optional[ApaPlan]:
+    """Detect exact integer Cauchy convolution loops and lift O(N*M) -> O((N+M) log(N+M)) NTT."""
+    if not is_unit_or_void(ret_ty):
+        return None
+    if len(fdef.params) not in (3, 5) or len(param_c_names) != len(fdef.params):
+        return None
+
+    # Find exactly 2 const read-only slices (a, b) and 1 mutable slice (c) of identical i64/u64 element type.
+    slice_indices: List[int] = []
+    int_param_names: Dict[str, str] = {}
+    for idx, (p, pt, pc) in enumerate(zip(fdef.params, param_types, param_c_names)):
+        if isinstance(pt, SliceTy) and pt.elem in (I64_TY, U64_TY):
+            slice_indices.append(idx)
+        elif pt in (I64_TY, U64_TY):
+            int_param_names[p.name] = pc
+        else:
+            return None
+    if len(slice_indices) != 3:
+        return None
+
+    ro_idxs = [i for i in slice_indices if not param_types[i].is_mut]  # type: ignore[attr-defined]
+    rw_idxs = [i for i in slice_indices if param_types[i].is_mut]  # type: ignore[attr-defined]
+    if len(ro_idxs) != 2 or len(rw_idxs) != 1:
+        return None
+
+    a_idx, b_idx = ro_idxs[0], ro_idxs[1]
+    c_idx = rw_idxs[0]
+    elem_ty = param_types[c_idx].elem  # type: ignore[attr-defined]
+    if param_types[a_idx].elem != elem_ty or param_types[b_idx].elem != elem_ty:  # type: ignore[attr-defined]
+        return None
+
+    a_name, a_c = fdef.params[a_idx].name, param_c_names[a_idx]
+    b_name, b_c = fdef.params[b_idx].name, param_c_names[b_idx]
+    c_name, c_c = fdef.params[c_idx].name, param_c_names[c_idx]
+
+    body = fdef.body
+    if body.tail_expr is not None or len(body.stmts) not in (1, 2):
+        return None
+
+    has_zero_loop = False
+    nest_stmt = body.stmts[-1]
+    if len(body.stmts) == 2:
+        zst = body.stmts[0]
+        if not isinstance(zst, ForStmt) or zst.inclusive or zst.body.tail_expr is not None:
+            return None
+        if len(zst.body.stmts) != 1 or not _is_zero_lit(zst.start):
+            return None
+        asg = zst.body.stmts[0]
+        if not isinstance(asg, AssignStmt) or asg.op not in (None, "="):
+            return None
+        if _match_index_pair(asg.target, c_name) != (zst.var, None):
+            return None
+        if not _is_zero_lit(asg.value):
+            return None
+        has_zero_loop = True
+
+    if not isinstance(nest_stmt, ForStmt) or nest_stmt.inclusive:
+        return None
+    if not _is_zero_lit(nest_stmt.start) or nest_stmt.body.tail_expr is not None:
+        return None
+    if len(nest_stmt.body.stmts) != 1 or not isinstance(nest_stmt.body.stmts[0], ForStmt):
+        return None
+
+    inner = nest_stmt.body.stmts[0]
+    if inner.inclusive or not _is_zero_lit(inner.start) or inner.body.tail_expr is not None:
+        return None
+    if len(inner.body.stmts) != 1 or not isinstance(inner.body.stmts[0], AssignStmt):
+        return None
+
+    acc_asg = inner.body.stmts[0]
+    iv_i, iv_j = nest_stmt.var, inner.var
+    if iv_i == iv_j:
+        return None
+
+    tgt_pair = _match_index_pair(acc_asg.target, c_name)
+    if tgt_pair not in ((iv_i, iv_j), (iv_j, iv_i)):
+        return None
+
+    n_spec = _match_len_expr(nest_stmt.end, a_name, set(int_param_names.keys()))
+    m_spec = _match_len_expr(inner.end, b_name, set(int_param_names.keys()))
+    if n_spec is None or m_spec is None:
+        # Check swapped (outer loops over b, inner loops over a)
+        n_spec_sw = _match_len_expr(nest_stmt.end, b_name, set(int_param_names.keys()))
+        m_spec_sw = _match_len_expr(inner.end, a_name, set(int_param_names.keys()))
+        if n_spec_sw is not None and m_spec_sw is not None:
+            a_name, b_name = b_name, a_name
+            a_c, b_c = b_c, a_c
+            n_spec, m_spec = n_spec_sw, m_spec_sw
+        else:
+            return None
+
+    # Validate RHS matches `c[i + j] (+|+%)= a[i] (*|*%) b[j]` or `c[i + j] = c[i + j] (+|+%) a[i] (*|*%) b[j]`
+    ok_rhs = False
+    if acc_asg.op in ("+=", "+%="):
+        ok_rhs = _match_conv_mul_expr(acc_asg.value, a_name, b_name, iv_i, iv_j)
+    elif acc_asg.op in (None, "="):
+        rhs = _unwrap_cast(acc_asg.value)
+        if isinstance(rhs, BinExpr) and rhs.op in ("+", "+%"):
+            lp = _match_index_pair(rhs.left, c_name)
+            rp = _match_index_pair(rhs.right, c_name)
+            if lp in ((iv_i, iv_j), (iv_j, iv_i)) and _match_conv_mul_expr(rhs.right, a_name, b_name, iv_i, iv_j):
+                ok_rhs = True
+            elif rp in ((iv_i, iv_j), (iv_j, iv_i)) and _match_conv_mul_expr(rhs.left, a_name, b_name, iv_i, iv_j):
+                ok_rhs = True
+    if not ok_rhs:
+        return None
+
+    n_expr_c = f"{a_c}.len" if n_spec.startswith("len:") else f"(size_t){int_param_names[n_spec]}"
+    m_expr_c = f"{b_c}.len" if m_spec.startswith("len:") else f"(size_t){int_param_names[m_spec]}"
+    is_u64 = elem_ty == U64_TY
+    fn_call = "zc_ntt_conv_add_u64" if is_u64 else "zc_ntt_conv_add_i64"
+    c_elem = "uint64_t" if is_u64 else "int64_t"
+
+    body_lines: List[str] = [
+        "/* [ZC Wave 6 APA Class 1f] Exact 3-Prime NTT + Garner CRT Convolution Lift: O(N*M) -> O((N+M) log(N+M)) */",
+        f"size_t zc_ntt_n = {n_expr_c};",
+        f"size_t zc_ntt_m = {m_expr_c};",
+        f"if (zc_ntt_n > {a_c}.len || zc_ntt_m > {b_c}.len) {{ zc_rt_trap(\"ntt_conv input slice OOB\", (uint64_t)zc_ntt_n, (uint64_t)zc_ntt_m); }}",
+        "if (zc_ntt_n > 0u && zc_ntt_m > 0u) {",
+        "    size_t zc_ntt_out = zc_ntt_n + zc_ntt_m - 1u;",
+        f"    if (zc_ntt_out > {c_c}.len) {{ zc_rt_trap(\"ntt_conv output slice OOB\", (uint64_t)zc_ntt_out, (uint64_t){c_c}.len); }}",
+    ]
+    if has_zero_loop:
+        body_lines.append(f"    memset({c_c}.data, 0, zc_ntt_out * sizeof({c_elem}));")
+    body_lines.extend(
+        [
+            f"    {fn_call}(({c_elem} *){c_c}.data, (size_t){c_c}.len, (const {c_elem} *){a_c}.data, zc_ntt_n, (const {c_elem} *){b_c}.data, zc_ntt_m);",
+            "}",
+        ]
+    )
+
+    cert = {
+        "kind": "ntt_convolution_1f",
+        "complexity": "O((N+M) log(N+M))",
+        "primes": [998244353, 1004535809, 469762049],
+        "domain": "u64" if is_u64 else "i64",
+        "has_zero_init": has_zero_loop,
+        "fn_name": fdef.name,
+    }
+    return ApaPlan(
+        kind="ntt_convolution_1f",
+        complexity="O((N+M) log(N+M))",
+        cert=cert,
+        c_body_lines=tuple(body_lines),
+        required_helpers=frozenset({"ntt_conv"}),
+    )
+
+
+# ============================================================================
 # Top-Level Entry Point Called by `zclang/codegen_c11.py`
 # ============================================================================
 
@@ -3538,7 +3761,7 @@ def analyze_fn_apa(
     program_fns: Optional[Dict[str, FnDef]] = None,
     tce_ctx: Optional[Dict[str, Any]] = None,
 ) -> Optional[ApaPlan]:
-    """Analyze a ZC `FnDef` for Certified Algebraic Recursion Lifting (Classes 1a–1e).
+    """Analyze a ZC `FnDef` for Certified Algebraic Recursion Lifting (Classes 1a–1f).
 
     Returns an `ApaPlan` (with structured certificate + portable ISO C11 body)
     when exact algebraic lifting is sound, or `None` otherwise.
@@ -3546,6 +3769,13 @@ def analyze_fn_apa(
     _ = finfo
     if fdef.name == "main" or fdef.extern_abi is not None:
         return None
+
+    # 0. Class 1f: Exact integer Cauchy convolution loop -> 3-Prime NTT + Garner CRT O((N+M) log(N+M))
+    if is_unit_or_void(ret_ty):
+        conv_plan = _try_lift_convolution_loop(fdef, param_c_names, param_types, ret_ty)
+        if conv_plan is not None:
+            return conv_plan
+
     if not isinstance(ret_ty, PrimTy) or ret_ty not in (I64_TY, U64_TY, F64_TY):
         return None
     if any(not isinstance(pt, PrimTy) or pt not in (I64_TY, U64_TY, F64_TY) for pt in param_types):
