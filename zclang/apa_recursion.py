@@ -1109,9 +1109,8 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
     lines.append("")
     if "ntt_conv" in required:
         lines.append('#include "zc_ntt_conv.h"')
-
-    if "ntt_conv" in required:
-        lines.append('#include "zc_ntt_conv.h"')
+    if "blackbox_accel" in required:
+        lines.append('#include "zc_blackbox_accel.h"')
 
     return lines
 
@@ -3748,6 +3747,201 @@ def _try_lift_convolution_loop(
 
 
 # ============================================================================
+# Class 1g — Statically-Certified Holonomic Order-1 Product Lift
+#            (O(N) -> O(sqrt(N) log N) via 3-Prime NTT BSGS for ANY prime < 2^31)
+# ============================================================================
+
+
+def _is_prime_u31(p: int) -> bool:
+    """Exact deterministic primality test for 3 <= p < 2^31 (pure int)."""
+    if p < 3 or p >= (1 << 31) or (p & 1) == 0:
+        return False
+    d = 3
+    while d * d <= p:
+        if p % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _match_linear_iter_expr(e: Expr, iv: str) -> Optional[Tuple[int, int]]:
+    """Match `a * iv + b`, `iv + b`, `a * iv`, `iv`, or integer constant `b`.
+
+    Returns `(a, b)` as exact Python ints, or `None`.
+    """
+    u = _unwrap_cast(e)
+    if isinstance(u, LitExpr) and u.kind == "int":
+        return (0, int(u.value))
+    if isinstance(u, IdentExpr) and u.name == iv:
+        return (1, 0)
+    if isinstance(u, BinExpr) and u.op in ("*", "*%"):
+        l = _unwrap_cast(u.left)
+        r = _unwrap_cast(u.right)
+        if isinstance(l, LitExpr) and l.kind == "int" and isinstance(r, IdentExpr) and r.name == iv:
+            return (int(l.value), 0)
+        if isinstance(r, LitExpr) and r.kind == "int" and isinstance(l, IdentExpr) and l.name == iv:
+            return (int(r.value), 0)
+        return None
+    if isinstance(u, BinExpr) and u.op in ("+", "+%"):
+        l_lin = _match_linear_iter_expr(u.left, iv)
+        r_lin = _match_linear_iter_expr(u.right, iv)
+        if l_lin is not None and r_lin is not None:
+            return (l_lin[0] + r_lin[0], l_lin[1] + r_lin[1])
+        return None
+    return None
+
+
+def _try_lift_holonomic_order1_loop(
+    fdef: FnDef,
+    param_c_names: Sequence[str],
+    param_types: Sequence[Type],
+    ret_ty: Type,
+) -> Optional[ApaPlan]:
+    """Match pure scalar `.zc` order-1 holonomic product loops:
+
+        mut acc: u64 := <init_const>;
+        for i in <lo>..<n> {
+            acc = (acc * (<a> * i + <b>)) % <P>;
+        }
+        return acc;
+
+    Statically proves rank=1, deg=1, zero side effects, and prime `3 <= P < 2^31`
+    directly from the complete AST (`STATIC_AST_PROVED`), then emits exact
+    O(sqrt(N) log N) 3-Prime NTT Bostan–Gaudry–Schost BSGS evaluation backed by
+    the Lean 4-generated `zcvid_blackbox_core_gen.h` arithmetic core.
+    """
+    if len(param_types) != 1 or param_types[0] not in (U64_TY, I64_TY):
+        return None
+    if ret_ty not in (U64_TY, I64_TY):
+        return None
+    if fdef.body is None or not fdef.params:
+        return None
+
+    n_param_name = fdef.params[0].name
+    n_c_name = param_c_names[0]
+    body = fdef.body
+
+    stmts = body.stmts
+    if len(stmts) == 2 and body.tail_expr is not None:
+        init_stmt, loop_stmt = stmts[0], stmts[1]
+        ret_expr: Expr = body.tail_expr
+    elif len(stmts) == 3 and isinstance(stmts[2], ReturnStmt) and stmts[2].value is not None:
+        init_stmt, loop_stmt = stmts[0], stmts[1]
+        ret_expr = stmts[2].value
+    else:
+        return None
+
+    if not isinstance(init_stmt, LetStmt) or not isinstance(init_stmt.bind, IdentBind) or init_stmt.init is None:
+        return None
+    if not isinstance(loop_stmt, ForStmt):
+        return None
+
+    acc_name = init_stmt.bind.name
+    iv_name = loop_stmt.var
+    if acc_name == iv_name or acc_name == n_param_name or iv_name == n_param_name:
+        return None
+
+    init_u = _unwrap_cast(init_stmt.init)
+    if not (isinstance(init_u, LitExpr) and init_u.kind == "int" and int(init_u.value) >= 0):
+        return None
+    init_val = int(init_u.value)
+
+    ret_u = _unwrap_cast(ret_expr)
+    if not (isinstance(ret_u, IdentExpr) and ret_u.name == acc_name):
+        return None
+
+    lo_u = _unwrap_cast(loop_stmt.start)
+    end_u = _unwrap_cast(loop_stmt.end)
+    if not (isinstance(lo_u, LitExpr) and lo_u.kind == "int" and int(lo_u.value) >= 0):
+        return None
+    if not (isinstance(end_u, IdentExpr) and end_u.name == n_param_name):
+        return None
+    lo_val = int(lo_u.value)
+    inclusive = bool(getattr(loop_stmt, "inclusive", False))
+
+    if loop_stmt.body.tail_expr is not None or len(loop_stmt.body.stmts) != 1:
+        return None
+    asg = loop_stmt.body.stmts[0]
+    if not isinstance(asg, AssignStmt) or asg.op not in (None, "="):
+        return None
+    lhs_u = _unwrap_cast(asg.target)
+    if not (isinstance(lhs_u, IdentExpr) and lhs_u.name == acc_name):
+        return None
+
+    rhs_u = _unwrap_cast(asg.value)
+    if not (isinstance(rhs_u, BinExpr) and rhs_u.op in ("%", "%%")):
+        return None
+    mod_u = _unwrap_cast(rhs_u.right)
+    if not (isinstance(mod_u, LitExpr) and mod_u.kind == "int"):
+        return None
+    mod_p = int(mod_u.value)
+    if not _is_prime_u31(mod_p):
+        return None
+
+    mul_u = _unwrap_cast(rhs_u.left)
+    if not (isinstance(mul_u, BinExpr) and mul_u.op in ("*", "*%")):
+        return None
+    ml = _unwrap_cast(mul_u.left)
+    mr = _unwrap_cast(mul_u.right)
+    if isinstance(ml, IdentExpr) and ml.name == acc_name:
+        lin = _match_linear_iter_expr(mr, iv_name)
+    elif isinstance(mr, IdentExpr) and mr.name == acc_name:
+        lin = _match_linear_iter_expr(ml, iv_name)
+    else:
+        return None
+    if lin is None:
+        return None
+
+    a_coef, b_coef = lin
+    a_mod = a_coef % mod_p
+    b_mod = (a_mod * (lo_val % mod_p) + (b_coef % mod_p)) % mod_p
+    init_mod = init_val % mod_p
+    c_ret = "uint64_t" if ret_ty == U64_TY else "int64_t"
+
+    if param_types[0] == U64_TY:
+        if inclusive:
+            guard = f"if ({n_c_name} < UINT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
+            steps_expr = f"({n_c_name} - UINT64_C({lo_val})) + UINT64_C(1)"
+        else:
+            guard = f"if ({n_c_name} <= UINT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
+            steps_expr = f"{n_c_name} - UINT64_C({lo_val})"
+    else:
+        if inclusive:
+            guard = f"if ({n_c_name} < INT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
+            steps_expr = f"((uint64_t){n_c_name} - UINT64_C({lo_val})) + UINT64_C(1)"
+        else:
+            guard = f"if ({n_c_name} <= INT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
+            steps_expr = f"(uint64_t){n_c_name} - UINT64_C({lo_val})"
+
+    body_lines = (
+        "/* [ZC Wave 6 APA Class 1g — STATIC_AST_PROVED] Holonomic Order-1 BSGS NTT Lift: O(N) -> O(sqrt(N) log N) */",
+        guard,
+        f"uint64_t zc_h_steps = {steps_expr};",
+        f"uint64_t zc_h_prod = zc_bb_linear_prod_bsgs_mod(UINT64_C({a_mod}), UINT64_C({b_mod}), zc_h_steps, UINT64_C({mod_p}));",
+        f"return ({c_ret})zcvid_bb_gen_mul_mod(UINT64_C({init_mod}), zc_h_prod, UINT64_C({mod_p}));",
+    )
+    cert = {
+        "kind": "holonomic_bsgs_1g",
+        "cert_level": "STATIC_AST_PROVED",
+        "complexity": "O(sqrt(N) log N)",
+        "alpha": a_mod,
+        "beta": b_mod,
+        "mod_p": mod_p,
+        "init_val": init_mod,
+        "loop_lo": lo_val,
+        "inclusive": inclusive,
+        "fn_name": fdef.name,
+    }
+    return ApaPlan(
+        kind="holonomic_bsgs_1g",
+        complexity="O(sqrt(N) log N)",
+        cert=cert,
+        c_body_lines=body_lines,
+        required_helpers=frozenset({"blackbox_accel"}),
+    )
+
+
+# ============================================================================
 # Top-Level Entry Point Called by `zclang/codegen_c11.py`
 # ============================================================================
 
@@ -3798,7 +3992,12 @@ def analyze_fn_apa(
     if plan is not None:
         return plan
 
-    # 4. Universal domain-agnostic symbolic loop-operator lift (affine & tropical max/min-plus -> O(log n))
+    # 4. Class 1g: Statically-certified Holonomic Order-1 product loop -> O(sqrt(N) log N) BSGS NTT
+    hol_plan = _try_lift_holonomic_order1_loop(fdef, param_c_names, param_types, ret_ty)
+    if hol_plan is not None:
+        return hol_plan
+
+    # 5. Universal domain-agnostic symbolic loop-operator lift (affine & tropical max/min-plus -> O(log n))
     from zclang.agnostic_complexity import analyze_agnostic_loop_fn
 
     ag_plan = analyze_agnostic_loop_fn(fdef, param_c_names, param_types, ret_ty)

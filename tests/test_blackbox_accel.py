@@ -183,6 +183,27 @@ static uint64_t bb_factorial_ntt(uint64_t n) {{
     return r;
 }}
 
+static uint64_t bb_factorial_1e9_7(uint64_t n) {{
+    uint64_t r = 1ULL;
+    uint64_t i;
+    for (i = 2ULL; i <= n; ++i) {{
+        r = (r * (i % MOD_1E9_7)) % MOD_1E9_7;
+    }}
+    return r;
+}}
+
+static uint64_t bb_catalan_1e9_7(uint64_t n) {{
+    uint64_t c = 1ULL;
+    uint64_t i;
+    for (i = 0ULL; i < n; ++i) {{
+        uint64_t num = (4ULL * i + 2ULL) % MOD_1E9_7;
+        uint64_t den = (i + 2ULL) % MOD_1E9_7;
+        c = (c * num) % MOD_1E9_7;
+        c = (c * zc_bb_inv_mod(den, MOD_1E9_7)) % MOD_1E9_7;
+    }}
+    return c;
+}}
+
 static uint64_t bb_catalan_ntt(uint64_t n) {{
     uint64_t c = 1ULL;
     uint64_t i;
@@ -323,7 +344,9 @@ int main(void) {{
     run_bench_one("fib^2(50M) [Koopman]",bb_fib_sq_mod,    MOD_1E9_7, 50000000ULL, 500, ZC_BB_TIER_CFINITE);
     run_bench_one("mobius(50M) [Riccati]",bb_mobius_mod,   MOD_NTT,   50000000ULL, 500, ZC_BB_TIER_MOBIUS);
     run_bench_one("factorial(50M) [NTT]",bb_factorial_ntt, MOD_NTT,   50000000ULL,  10, ZC_BB_TIER_HOLONOMIC);
+    run_bench_one("fact(50M) [1e9+7 3P]",bb_factorial_1e9_7,MOD_1E9_7,50000000ULL,   5, ZC_BB_TIER_HOLONOMIC);
     run_bench_one("catalan(20M) [NTT]",  bb_catalan_ntt,   MOD_NTT,   20000000ULL,  10, ZC_BB_TIER_HOLONOMIC);
+    run_bench_one("cat(20M) [1e9+7 3P]", bb_catalan_1e9_7, MOD_1E9_7, 20000000ULL,   5, ZC_BB_TIER_HOLONOMIC);
     return 0;
 }}
 #else
@@ -399,6 +422,13 @@ int main(void) {{
     st = zc_bb_auto_accelerate_mod(bb_central_binom_ntt, MOD_NTT, 16u, 8u, 100000ULL, &val, &rank, &tier);
     expect_ok("central_binom_ntt(1e5)", st, val, {expected['cbinom_1e5']}ULL, rank, 1u, tier, ZC_BB_TIER_HOLONOMIC);
 
+    /* Tier 3 on NON-NTT prime 10^9 + 7 via 3-Prime NTT + Lean-verified Garner CRT */
+    st = zc_bb_auto_accelerate_mod(bb_factorial_1e9_7, MOD_1E9_7, 16u, 8u, 100000ULL, &val, &rank, &tier);
+    expect_ok("factorial_1e9_7(1e5)", st, val, {expected['fact_1e9_7_1e5']}ULL, rank, 1u, tier, ZC_BB_TIER_HOLONOMIC);
+
+    st = zc_bb_auto_accelerate_mod(bb_catalan_1e9_7, MOD_1E9_7, 16u, 8u, 100000ULL, &val, &rank, &tier);
+    expect_ok("catalan_1e9_7(1e5)", st, val, {expected['cat_1e9_7_1e5']}ULL, rank, 1u, tier, ZC_BB_TIER_HOLONOMIC);
+
     /* Tier 0: Adversarial non-structured black-box */
     st = zc_bb_auto_accelerate_mod(bb_splitmix64_ntt, MOD_NTT, 16u, 8u, 100000ULL, &val, &rank, &tier);
     expect_reject("adversary_splitmix64", st, tier);
@@ -415,7 +445,7 @@ int main(void) {{
                "safety_needle_cert_flag", rep.samples_used);
     }}
 
-    printf("ALL 14 THREE-TIER BLACK-BOX CHECKS PASSED\\n");
+    printf("ALL 16 THREE-TIER BLACK-BOX CHECKS PASSED\\n");
     return 0;
 }}
 #endif
@@ -437,6 +467,8 @@ def main() -> int:
         "fact_1e5": exact_fact_mod(100_000, MOD_NTT),
         "cat_1e5": exact_catalan_mod(100_000, MOD_NTT),
         "cbinom_1e5": exact_central_binom_mod(100_000, MOD_NTT),
+        "fact_1e9_7_1e5": exact_fact_mod(100_000, MOD_1E9_7),
+        "cat_1e9_7_1e5": exact_catalan_mod(100_000, MOD_1E9_7),
     }
 
     tmpdir = tempfile.mkdtemp(prefix="zc_bb3_test_")

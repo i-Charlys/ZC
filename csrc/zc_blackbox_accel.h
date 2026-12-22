@@ -33,6 +33,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "zcvid_blackbox_core_gen.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,11 +43,11 @@ extern "C" {
 #define ZC_BB_MAX_HOLDOUT 16u
 #define ZC_BB_MAX_SAMPLE (2u * ZC_BB_MAX_RANK + ZC_BB_MAX_HOLDOUT)
 
-/* 3 NTT primes, all < 2^30, so (a * b) fits strictly in uint64_t. */
-#define ZC_BB_PRIME_1 998244353ULL
-#define ZC_BB_PRIME_2 1004535809ULL
-#define ZC_BB_PRIME_3 469762049ULL
-#define ZC_BB_NTT_ROOT_1 3ULL
+/* 3 NTT primes, all < 2^30, emitted & proved by Lean 4 (`ZcvidBlackBoxGen.lean`). */
+#define ZC_BB_PRIME_1 ZCVID_BB_GEN_PRIME_1
+#define ZC_BB_PRIME_2 ZCVID_BB_GEN_PRIME_2
+#define ZC_BB_PRIME_3 ZCVID_BB_GEN_PRIME_3
+#define ZC_BB_NTT_ROOT_1 ZCVID_BB_GEN_NTT_ROOT
 
 typedef uint64_t (*zc_bb_fn_t)(uint64_t);
 
@@ -66,11 +68,11 @@ typedef enum zc_bb_tier {
  * - ZC_BB_CERT_EMPIRICAL_ONLY: discovered from finite samples + holdout only.
  *   By `blackbox_adversary_lower_bound`, an unqueried discontinuity (e.g.
  *   n >= 1000) CANNOT be ruled out without an external proof of rank bound.
- * - ZC_BB_CERT_ASSUMED_RANK_BOUND: caller asserts the true recurrence obeys
- *   the rank bound statically; Lean 4 theorems then guarantee exactness. */
+ * - ZC_BB_CERT_STATIC_AST_PROVED: compiler statically proved exact rank/order
+ *   bound from the full `.zc` AST (zero unqueried discontinuities possible). */
 typedef enum zc_bb_cert {
     ZC_BB_CERT_EMPIRICAL_ONLY = 0,
-    ZC_BB_CERT_ASSUMED_RANK_BOUND = 1
+    ZC_BB_CERT_STATIC_AST_PROVED = 1
 } zc_bb_cert_t;
 
 typedef struct zc_bb_report {
@@ -84,37 +86,28 @@ typedef struct zc_bb_report {
 } zc_bb_report_t;
 
 /* -------------------------------------------------------------------------
- * Exact modular arithmetic over F_p (for p < 2^31)
+ * Exact modular arithmetic delegated verbatim to Lean 4-generated header
+ * (`csrc/zcvid_blackbox_core_gen.h`, byte-exact parity with Lean 4.36.0 Core).
  * ------------------------------------------------------------------------- */
 
 static inline uint64_t zc_bb_add_mod(uint64_t a, uint64_t b, uint64_t mod_p) {
-    uint64_t s = a + b;
-    return (s >= mod_p) ? (s - mod_p) : s;
+    return zcvid_bb_gen_add_mod(a, b, mod_p);
 }
 
 static inline uint64_t zc_bb_sub_mod(uint64_t a, uint64_t b, uint64_t mod_p) {
-    return (a >= b) ? (a - b) : (a + mod_p - b);
+    return zcvid_bb_gen_sub_mod(a, b, mod_p);
 }
 
 static inline uint64_t zc_bb_mul_mod(uint64_t a, uint64_t b, uint64_t mod_p) {
-    return (a * b) % mod_p;
+    return zcvid_bb_gen_mul_mod(a, b, mod_p);
 }
 
 static inline uint64_t zc_bb_pow_mod(uint64_t base, uint64_t exp, uint64_t mod_p) {
-    uint64_t res = 1ULL % mod_p;
-    uint64_t cur = base % mod_p;
-    while (exp > 0ULL) {
-        if ((exp & 1ULL) != 0ULL) {
-            res = zc_bb_mul_mod(res, cur, mod_p);
-        }
-        cur = zc_bb_mul_mod(cur, cur, mod_p);
-        exp >>= 1u;
-    }
-    return res;
+    return zcvid_bb_gen_pow_mod(base, exp, mod_p);
 }
 
 static inline uint64_t zc_bb_inv_mod(uint64_t a, uint64_t mod_p) {
-    return zc_bb_pow_mod(a, mod_p - 2ULL, mod_p);
+    return zcvid_bb_gen_inv_mod(a, mod_p);
 }
 
 /* -------------------------------------------------------------------------
@@ -381,19 +374,7 @@ static inline zc_bb_status_t zc_bb_discover_and_eval_mod(
  * ------------------------------------------------------------------------- */
 
 static inline uint64_t zc_bb_garner_u64(uint64_t r1, uint64_t r2, uint64_t r3) {
-    const uint64_t p1 = ZC_BB_PRIME_1;
-    const uint64_t p2 = ZC_BB_PRIME_2;
-    const uint64_t p3 = ZC_BB_PRIME_3;
-    const uint64_t inv_p1_mod_p2 = zc_bb_inv_mod(p1 % p2, p2);
-    const uint64_t inv_p1p2_mod_p3 = zc_bb_inv_mod(zc_bb_mul_mod(p1 % p3, p2 % p3, p3), p3);
-
-    uint64_t x1 = r1 % p1;
-    uint64_t x2 = zc_bb_mul_mod(zc_bb_sub_mod(r2 % p2, x1 % p2, p2), inv_p1_mod_p2, p2);
-    uint64_t cur_mod_p3 = zc_bb_add_mod(x1 % p3, zc_bb_mul_mod(x2 % p3, p1 % p3, p3), p3);
-    uint64_t x3 = zc_bb_mul_mod(zc_bb_sub_mod(r3 % p3, cur_mod_p3, p3), inv_p1p2_mod_p3, p3);
-
-    /* Unsigned wrap-around modulo 2^64 is exact for any true value in [0, 2^64 - 1]. */
-    return x1 + p1 * x2 + (p1 * p2) * x3;
+    return zcvid_bb_gen_garner_u64(r1, r2, r3);
 }
 
 static inline zc_bb_status_t zc_bb_discover_and_eval_u64(
@@ -642,12 +623,18 @@ static inline zc_bb_status_t zc_bb_discover_and_eval_mobius_mod(
 }
 
 /* -------------------------------------------------------------------------
- * Tier 3 — Iterative Radix-2 NTT (p = 998244353, g = 3) & Bostan–Gaudry–Schost
- * Holonomic Order-1 Product Evaluator in O(sqrt(N) log N)
+ * Tier 3 — General-Prime Iterative Radix-2 NTT (1-Prime Fast Path or
+ * 3-Prime NTT + Lean-Verified Garner CRT for ANY Prime 3 <= p < 2^31,
+ * including 10^9 + 7) & Bostan–Gaudry–Schost Holonomic Evaluator O(sqrt(N) log N)
  * ------------------------------------------------------------------------- */
 
-static inline void zc_bb_ntt_998(uint64_t *a, size_t n, int invert) {
-    const uint64_t p = ZC_BB_PRIME_1;
+static inline void zc_bb_ntt_prime(
+    uint64_t *a,
+    size_t n,
+    int invert,
+    uint64_t ntt_p,
+    uint64_t root
+) {
     size_t i;
     size_t j = 0u;
     size_t len;
@@ -666,126 +653,195 @@ static inline void zc_bb_ntt_998(uint64_t *a, size_t n, int invert) {
     }
 
     for (len = 2u; len <= n; len <<= 1u) {
-        uint64_t wlen = zc_bb_pow_mod(ZC_BB_NTT_ROOT_1, (p - 1ULL) / (uint64_t)len, p);
+        uint64_t wlen = zc_bb_pow_mod(root, (ntt_p - 1ULL) / (uint64_t)len, ntt_p);
         if (invert) {
-            wlen = zc_bb_inv_mod(wlen, p);
+            wlen = zc_bb_inv_mod(wlen, ntt_p);
         }
         for (i = 0u; i < n; i += len) {
             uint64_t w = 1ULL;
             size_t half = len >> 1u;
             for (j = 0u; j < half; ++j) {
                 uint64_t u = a[i + j];
-                uint64_t v = zc_bb_mul_mod(a[i + j + half], w, p);
-                a[i + j] = zc_bb_add_mod(u, v, p);
-                a[i + j + half] = zc_bb_sub_mod(u, v, p);
-                w = zc_bb_mul_mod(w, wlen, p);
+                uint64_t v = zc_bb_mul_mod(a[i + j + half], w, ntt_p);
+                a[i + j] = zc_bb_add_mod(u, v, ntt_p);
+                a[i + j + half] = zc_bb_sub_mod(u, v, ntt_p);
+                w = zc_bb_mul_mod(w, wlen, ntt_p);
             }
         }
     }
 
     if (invert) {
-        uint64_t inv_n = zc_bb_inv_mod((uint64_t)n, p);
+        uint64_t inv_n = zc_bb_inv_mod((uint64_t)n, ntt_p);
         for (i = 0u; i < n; ++i) {
-            a[i] = zc_bb_mul_mod(a[i], inv_n, p);
+            a[i] = zc_bb_mul_mod(a[i], inv_n, ntt_p);
         }
     }
 }
 
+static inline int zc_bb_poly_conv_single_ntt(
+    const uint64_t *a,
+    size_t na,
+    const uint64_t *b,
+    size_t nb,
+    size_t fft_n,
+    uint64_t ntt_p,
+    uint64_t *out_buf
+) {
+    uint64_t *fa = (uint64_t *)calloc(fft_n, sizeof(uint64_t));
+    uint64_t *fb = (uint64_t *)calloc(fft_n, sizeof(uint64_t));
+    size_t i;
+    if (!fa || !fb) {
+        free(fa);
+        free(fb);
+        return 0;
+    }
+    for (i = 0u; i < na; ++i) fa[i] = a[i] % ntt_p;
+    for (i = 0u; i < nb; ++i) fb[i] = b[i] % ntt_p;
+    zc_bb_ntt_prime(fa, fft_n, 0, ntt_p, ZC_BB_NTT_ROOT_1);
+    zc_bb_ntt_prime(fb, fft_n, 0, ntt_p, ZC_BB_NTT_ROOT_1);
+    for (i = 0u; i < fft_n; ++i) fa[i] = zc_bb_mul_mod(fa[i], fb[i], ntt_p);
+    zc_bb_ntt_prime(fa, fft_n, 1, ntt_p, ZC_BB_NTT_ROOT_1);
+    for (i = 0u; i < na + nb - 1u; ++i) out_buf[i] = fa[i];
+    free(fa);
+    free(fb);
+    return 1;
+}
+
+/* Exact polynomial convolution modulo ANY prime `mod_p` in [3, 2^31 - 1].
+ * Single NTT fast path for the 3 NTT primes; 3-Prime NTT + Lean-verified
+ * `zcvid_bb_gen_garner_mod_p` for arbitrary primes such as 10^9 + 7. */
+static inline int zc_bb_poly_conv_mod(
+    const uint64_t *a,
+    size_t na,
+    const uint64_t *b,
+    size_t nb,
+    uint64_t mod_p,
+    uint64_t *out
+) {
+    size_t out_len = na + nb - 1u;
+    size_t fft_n = 1u;
+    size_t i;
+
+    if (na == 0u || nb == 0u) return 0;
+    while (fft_n < out_len) fft_n <<= 1u;
+
+    if (mod_p == ZC_BB_PRIME_1 || mod_p == ZC_BB_PRIME_2 || mod_p == ZC_BB_PRIME_3) {
+        return zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, mod_p, out);
+    }
+
+    /* Soundness guard matching `ZcvidBlackBoxGen.garner_3prime_covers_conv`. */
+    if (((na < nb) ? na : nb) > 65536u || mod_p >= (1ULL << 31u)) {
+        return 0;
+    }
+
+    {
+        uint64_t *r1 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
+        uint64_t *r2 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
+        uint64_t *r3 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
+        int ok = 0;
+        if (r1 && r2 && r3) {
+            if (zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, ZC_BB_PRIME_1, r1) &&
+                zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, ZC_BB_PRIME_2, r2) &&
+                zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, ZC_BB_PRIME_3, r3)) {
+                for (i = 0u; i < out_len; ++i) {
+                    out[i] = zcvid_bb_gen_garner_mod_p(r1[i], r2[i], r3[i], mod_p);
+                }
+                ok = 1;
+            }
+        }
+        free(r1);
+        free(r2);
+        free(r3);
+        return ok;
+    }
+}
+
 /*
- * Lagrange shift of evaluation points (mod 998244353):
+ * Lagrange shift of evaluation points modulo ANY prime 3 <= mod_p < 2^31:
  * Given y[0..m] = G(0), ..., G(m) for deg(G) <= m, computes
  *   out[t] = G(delta + t) for t = 0 .. m
- * in O(m log m) using a single NTT convolution + Montgomery batch inverse.
- * Returns 1 on success, 0 if a denominator hits 0 mod P or OOM.
+ * in O(m log m) using exact convolution + Montgomery batch inverse.
  */
-static inline int zc_bb_shift_evals_998(
+static inline int zc_bb_shift_evals_mod(
     const uint64_t *y,
     size_t m,
     uint64_t delta,
+    uint64_t mod_p,
     uint64_t *out
 ) {
-    const uint64_t p = ZC_BB_PRIME_1;
     size_t den_len = 2u * m + 1u;
-    size_t fft_n = 1u;
+    size_t conv_len = (m + 1u) + den_len - 1u;
     uint64_t *fact = NULL;
     uint64_t *invf = NULL;
     uint64_t *den = NULL;
     uint64_t *pref = NULL;
     uint64_t *inv_den = NULL;
     uint64_t *fa = NULL;
-    uint64_t *fb = NULL;
+    uint64_t *conv = NULL;
     uint64_t inv_all;
     uint64_t cur_prod;
     size_t i;
     int ok = 0;
-
-    while (fft_n < 3u * m + 2u) {
-        fft_n <<= 1u;
-    }
 
     fact = (uint64_t *)malloc((m + 1u) * sizeof(uint64_t));
     invf = (uint64_t *)malloc((m + 1u) * sizeof(uint64_t));
     den = (uint64_t *)malloc(den_len * sizeof(uint64_t));
     pref = (uint64_t *)malloc(den_len * sizeof(uint64_t));
     inv_den = (uint64_t *)malloc(den_len * sizeof(uint64_t));
-    fa = (uint64_t *)calloc(fft_n, sizeof(uint64_t));
-    fb = (uint64_t *)calloc(fft_n, sizeof(uint64_t));
-    if (!fact || !invf || !den || !pref || !inv_den || !fa || !fb) {
+    fa = (uint64_t *)malloc((m + 1u) * sizeof(uint64_t));
+    conv = (uint64_t *)malloc(conv_len * sizeof(uint64_t));
+    if (!fact || !invf || !den || !pref || !inv_den || !fa || !conv) {
         goto cleanup;
     }
 
     fact[0] = 1ULL;
     for (i = 1u; i <= m; ++i) {
-        fact[i] = zc_bb_mul_mod(fact[i - 1u], (uint64_t)i, p);
+        fact[i] = zc_bb_mul_mod(fact[i - 1u], (uint64_t)i % mod_p, mod_p);
     }
-    invf[m] = zc_bb_inv_mod(fact[m], p);
+    invf[m] = zc_bb_inv_mod(fact[m], mod_p);
     for (i = m; i > 0u; --i) {
-        invf[i - 1u] = zc_bb_mul_mod(invf[i], (uint64_t)i, p);
+        invf[i - 1u] = zc_bb_mul_mod(invf[i], (uint64_t)i % mod_p, mod_p);
     }
 
-    /* den[k] = delta - m + k (mod p) for k = 0 .. 2m. */
+    /* den[k] = delta - m + k (mod mod_p) for k = 0 .. 2m. */
     for (i = 0u; i < den_len; ++i) {
-        uint64_t d = zc_bb_sub_mod(zc_bb_add_mod(delta, (uint64_t)i, p), (uint64_t)m % p, p);
+        uint64_t d = zc_bb_sub_mod(
+            zc_bb_add_mod(delta % mod_p, (uint64_t)i % mod_p, mod_p),
+            (uint64_t)m % mod_p,
+            mod_p
+        );
         if (d == 0ULL) {
             goto cleanup;
         }
         den[i] = d;
-        pref[i] = (i == 0u) ? d : zc_bb_mul_mod(pref[i - 1u], d, p);
+        pref[i] = (i == 0u) ? d : zc_bb_mul_mod(pref[i - 1u], d, mod_p);
     }
-    inv_all = zc_bb_inv_mod(pref[den_len - 1u], p);
+    inv_all = zc_bb_inv_mod(pref[den_len - 1u], mod_p);
     for (i = den_len; i > 0u; --i) {
         size_t idx = i - 1u;
         uint64_t prev = (idx == 0u) ? 1ULL : pref[idx - 1u];
-        inv_den[idx] = zc_bb_mul_mod(inv_all, prev, p);
-        inv_all = zc_bb_mul_mod(inv_all, den[idx], p);
+        inv_den[idx] = zc_bb_mul_mod(inv_all, prev, mod_p);
+        inv_all = zc_bb_mul_mod(inv_all, den[idx], mod_p);
     }
 
     for (i = 0u; i <= m; ++i) {
-        uint64_t coef = zc_bb_mul_mod(y[i], zc_bb_mul_mod(invf[i], invf[m - i], p), p);
+        uint64_t coef = zc_bb_mul_mod(y[i] % mod_p, zc_bb_mul_mod(invf[i], invf[m - i], mod_p), mod_p);
         if (((m - i) & 1u) != 0u && coef != 0ULL) {
-            coef = p - coef;
+            coef = mod_p - coef;
         }
         fa[i] = coef;
     }
-    for (i = 0u; i < den_len; ++i) {
-        fb[i] = inv_den[i];
+
+    if (!zc_bb_poly_conv_mod(fa, m + 1u, inv_den, den_len, mod_p, conv)) {
+        goto cleanup;
     }
 
-    zc_bb_ntt_998(fa, fft_n, 0);
-    zc_bb_ntt_998(fb, fft_n, 0);
-    for (i = 0u; i < fft_n; ++i) {
-        fa[i] = zc_bb_mul_mod(fa[i], fb[i], p);
-    }
-    zc_bb_ntt_998(fa, fft_n, 1);
-
-    /* Prefix product P_0 = prod_{j=0}^{m} (delta - j) = prod_{k=0}^{m} den[k]. */
     cur_prod = pref[m];
     for (i = 0u; i <= m; ++i) {
-        out[i] = zc_bb_mul_mod(fa[m + i], cur_prod, p);
+        out[i] = zc_bb_mul_mod(conv[m + i], cur_prod, mod_p);
         if (i < m) {
-            /* P_{i+1} = P_i * den[m + i + 1] * inv_den[i]. */
-            cur_prod = zc_bb_mul_mod(cur_prod, den[m + i + 1u], p);
-            cur_prod = zc_bb_mul_mod(cur_prod, inv_den[i], p);
+            cur_prod = zc_bb_mul_mod(cur_prod, den[m + i + 1u], mod_p);
+            cur_prod = zc_bb_mul_mod(cur_prod, inv_den[i], mod_p);
         }
     }
     ok = 1;
@@ -797,22 +853,23 @@ cleanup:
     free(pref);
     free(inv_den);
     free(fa);
-    free(fb);
+    free(conv);
     return ok;
 }
 
 /*
- * Computes prod_{k=0}^{N-1} (alpha * k + beta) mod 998244353
+ * Computes prod_{k=0}^{N-1} (alpha * k + beta) mod `mod_p`
+ * for ANY prime 3 <= mod_p < 2^31 (including 998244353 and 10^9 + 7)
  * in O(sqrt(N) log N) via Bostan–Gaudry–Schost Baby-Step Giant-Step.
  */
-static inline uint64_t zc_bb_linear_prod_bsgs_998(
+static inline uint64_t zc_bb_linear_prod_bsgs_mod(
     uint64_t alpha,
     uint64_t beta,
-    uint64_t N
+    uint64_t N,
+    uint64_t mod_p
 ) {
-    const uint64_t p = ZC_BB_PRIME_1;
-    uint64_t a = alpha % p;
-    uint64_t b = beta % p;
+    uint64_t a = alpha % mod_p;
+    uint64_t b = beta % mod_p;
     uint64_t c;
     uint64_t B = 0ULL;
     uint64_t inv_B;
@@ -831,7 +888,7 @@ static inline uint64_t zc_bb_linear_prod_bsgs_998(
         return 1ULL;
     }
     if (a == 0ULL) {
-        return zc_bb_pow_mod(b, N, p);
+        return zc_bb_pow_mod(b, N, mod_p);
     }
 
     /* Integer square root B = floor(sqrt(N)). */
@@ -853,18 +910,18 @@ static inline uint64_t zc_bb_linear_prod_bsgs_998(
         while ((B + 1ULL) * (B + 1ULL) <= N) ++B;
     }
 
-    if (B < 32ULL || B * B >= p) {
+    if (B < 32ULL || B * B >= mod_p) {
         uint64_t direct = 1ULL;
         for (i = 0ULL; i < N; ++i) {
-            uint64_t term = zc_bb_add_mod(zc_bb_mul_mod(a, i % p, p), b, p);
-            direct = zc_bb_mul_mod(direct, term, p);
+            uint64_t term = zc_bb_add_mod(zc_bb_mul_mod(a, i % mod_p, mod_p), b, mod_p);
+            direct = zc_bb_mul_mod(direct, term, mod_p);
             if (direct == 0ULL) return 0ULL;
         }
         return direct;
     }
 
-    c = zc_bb_mul_mod(b, zc_bb_inv_mod(a, p), p);
-    inv_B = zc_bb_inv_mod(B % p, p);
+    c = zc_bb_mul_mod(b, zc_bb_inv_mod(a, mod_p), mod_p);
+    inv_B = zc_bb_inv_mod(B % mod_p, mod_p);
 
     y = (uint64_t *)malloc((size_t)(B + 1ULL) * sizeof(uint64_t));
     tmp1 = (uint64_t *)malloc((size_t)(B + 1ULL) * sizeof(uint64_t));
@@ -876,39 +933,37 @@ static inline uint64_t zc_bb_linear_prod_bsgs_998(
         return 0ULL;
     }
 
-    /* Base k = 1: h_1(0) = c, h_1(1) = B + c. */
     y[0] = c;
-    y[1] = zc_bb_add_mod(B % p, c, p);
+    y[1] = zc_bb_add_mod(B % mod_p, c, mod_p);
 
     while ((1ULL << (msb + 1)) <= B) {
         ++msb;
     }
 
     for (bit = msb - 1; bit >= 0; --bit) {
-        uint64_t d1 = (k + 1ULL) % p;
-        uint64_t d2 = zc_bb_mul_mod(k % p, inv_B, p);
-        uint64_t d3 = zc_bb_add_mod(d2, d1, p);
+        uint64_t d1 = (k + 1ULL) % mod_p;
+        uint64_t d2 = zc_bb_mul_mod(k % mod_p, inv_B, mod_p);
+        uint64_t d3 = zc_bb_add_mod(d2, d1, mod_p);
         size_t ks = (size_t)k;
         size_t t;
-        int ok = zc_bb_shift_evals_998(y, ks, d1, tmp1) &&
-                 zc_bb_shift_evals_998(y, ks, d2, tmp2) &&
-                 zc_bb_shift_evals_998(y, ks, d3, tmp3);
+        int ok = zc_bb_shift_evals_mod(y, ks, d1, mod_p, tmp1) &&
+                 zc_bb_shift_evals_mod(y, ks, d2, mod_p, tmp2) &&
+                 zc_bb_shift_evals_mod(y, ks, d3, mod_p, tmp3);
         if (!ok) {
-            /* Safe exact fallback if a shift lands on a zero denominator mod p. */
             uint64_t direct = 1ULL;
             free(y); free(tmp1); free(tmp2); free(tmp3); free(ny);
             for (i = 0ULL; i < N; ++i) {
-                uint64_t term = zc_bb_add_mod(zc_bb_mul_mod(a, i % p, p), b, p);
-                direct = zc_bb_mul_mod(direct, term, p);
+                uint64_t term = zc_bb_add_mod(zc_bb_mul_mod(a, i % mod_p, mod_p), b, mod_p);
+                direct = zc_bb_mul_mod(direct, term, mod_p);
                 if (direct == 0ULL) return 0ULL;
             }
             return direct;
         }
         for (t = 0u; t <= ks; ++t) {
-            ny[t] = zc_bb_mul_mod(y[t], tmp2[t], p);
+            ny[t] = zc_bb_mul_mod(y[t], tmp2[t], mod_p);
         }
         for (t = 0u; t < ks; ++t) {
-            ny[ks + 1u + t] = zc_bb_mul_mod(tmp1[t], tmp3[t], p);
+            ny[ks + 1u + t] = zc_bb_mul_mod(tmp1[t], tmp3[t], mod_p);
         }
         k <<= 1u;
         for (t = 0u; t <= (size_t)k; ++t) {
@@ -917,14 +972,14 @@ static inline uint64_t zc_bb_linear_prod_bsgs_998(
         if (((B >> (unsigned)bit) & 1ULL) != 0ULL) {
             uint64_t last = 1ULL;
             for (t = 0u; t <= (size_t)k; ++t) {
-                uint64_t f = zc_bb_add_mod(zc_bb_mul_mod((uint64_t)t, B % p, p),
-                                           zc_bb_add_mod(k % p, c, p), p);
-                y[t] = zc_bb_mul_mod(y[t], f, p);
+                uint64_t f = zc_bb_add_mod(zc_bb_mul_mod((uint64_t)t, B % mod_p, mod_p),
+                                           zc_bb_add_mod(k % mod_p, c, mod_p), mod_p);
+                y[t] = zc_bb_mul_mod(y[t], f, mod_p);
             }
             for (t = 0u; t <= (size_t)k; ++t) {
-                uint64_t f = zc_bb_add_mod(zc_bb_mul_mod((k + 1ULL) % p, B % p, p),
-                                           zc_bb_add_mod((uint64_t)t, c, p), p);
-                last = zc_bb_mul_mod(last, f, p);
+                uint64_t f = zc_bb_add_mod(zc_bb_mul_mod((k + 1ULL) % mod_p, B % mod_p, mod_p),
+                                           zc_bb_add_mod((uint64_t)t, c, mod_p), mod_p);
+                last = zc_bb_mul_mod(last, f, mod_p);
             }
             ++k;
             y[k] = last;
@@ -932,13 +987,13 @@ static inline uint64_t zc_bb_linear_prod_bsgs_998(
     }
 
     for (i = 0ULL; i < B; ++i) {
-        prod = zc_bb_mul_mod(prod, y[i], p);
+        prod = zc_bb_mul_mod(prod, y[i], mod_p);
     }
     for (i = B * B; i < N; ++i) {
-        uint64_t term = zc_bb_add_mod(i % p, c, p);
-        prod = zc_bb_mul_mod(prod, term, p);
+        uint64_t term = zc_bb_add_mod(i % mod_p, c, mod_p);
+        prod = zc_bb_mul_mod(prod, term, mod_p);
     }
-    prod = zc_bb_mul_mod(prod, zc_bb_pow_mod(a, N, p), p);
+    prod = zc_bb_mul_mod(prod, zc_bb_pow_mod(a, N, mod_p), mod_p);
 
     free(y);
     free(tmp1);
@@ -946,6 +1001,14 @@ static inline uint64_t zc_bb_linear_prod_bsgs_998(
     free(tmp3);
     free(ny);
     return prod;
+}
+
+static inline uint64_t zc_bb_linear_prod_bsgs_998(
+    uint64_t alpha,
+    uint64_t beta,
+    uint64_t N
+) {
+    return zc_bb_linear_prod_bsgs_mod(alpha, beta, N, ZC_BB_PRIME_1);
 }
 
 static inline zc_bb_status_t zc_bb_discover_and_eval_holonomic_mod(
@@ -963,8 +1026,8 @@ static inline zc_bb_status_t zc_bb_discover_and_eval_holonomic_mod(
     size_t sample_n;
     size_t i;
 
-    if (fn == NULL || out_val == NULL || mod_p != ZC_BB_PRIME_1) {
-        return ZC_BB_ERR_NOT_LOW_RANK;
+    if (fn == NULL || out_val == NULL || mod_p < 3ULL || mod_p >= (1ULL << 31u)) {
+        return ZC_BB_ERR_INVALID_ARG;
     }
     if (holdout_k > ZC_BB_MAX_HOLDOUT) {
         return ZC_BB_ERR_INVALID_ARG;
@@ -1013,8 +1076,8 @@ static inline zc_bb_status_t zc_bb_discover_and_eval_holonomic_mod(
     if (target_n < (uint64_t)sample_n) {
         *out_val = s[target_n];
     } else {
-        uint64_t num = zc_bb_linear_prod_bsgs_998(p1, p0, target_n);
-        uint64_t den = zc_bb_linear_prod_bsgs_998(q1, q0, target_n);
+        uint64_t num = zc_bb_linear_prod_bsgs_mod(p1, p0, target_n, mod_p);
+        uint64_t den = zc_bb_linear_prod_bsgs_mod(q1, q0, target_n, mod_p);
         if (den == 0ULL) {
             return ZC_BB_ERR_NOT_LOW_RANK;
         }
