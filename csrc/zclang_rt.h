@@ -228,12 +228,17 @@ static inline void zc_rt_lifo_init_stack(
     uint32_t cap,
     uint32_t elem_size
 ) {
-    arr->rs         = NULL;
-    arr->stack_data = (uint8_t *)stack_buf;
-    arr->cur.active = false;
-    arr->elem_size  = elem_size;
-    arr->len        = 0u;
-    arr->cap        = cap;
+    arr->rs            = NULL;
+    arr->stack_data    = (uint8_t *)stack_buf;
+    arr->cur.region    = 0u;
+    arr->cur.gen       = 0u;
+    arr->cur.start_off = 0u;
+    arr->cur.cur_off   = 0u;
+    arr->cur.lim_off   = 0u;
+    arr->cur.active    = false;
+    arr->elem_size     = elem_size;
+    arr->len           = 0u;
+    arr->cap           = cap;
 }
 
 static inline void zc_rt_lifo_init(

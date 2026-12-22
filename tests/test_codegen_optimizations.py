@@ -961,6 +961,269 @@ fn main() -> i32 {
     print(f"  BENCH Wave 2 combined TBAA+SoA+FloatParReduce compile+run (-O3): {dt_ms:.1f} ms")
 
 
+def test_29_lifo_push_hoist_accum_ovf_and_push_fusion() -> None:
+    # 1. Hoisted LIFO push + overflow-free positive-const rem + multi-stmt & conditional accumulators
+    src_hoist = """
+fn val_fn(i: i64) -> i64 {
+    return (i * 17 + 31) & 1023;
+}
+
+fn main() -> i32 {
+    ids := i32[..2000];
+    vals := u16[..2000];
+    expected_sum: i64 := 0;
+    for i in 0..2000 {
+        v := val_fn(i);
+        expected_sum = expected_sum + v;
+        ids.push(i as i32);
+        vals.push(v as u16);
+    }
+    lookup_sum: i64 := 0;
+    for i in 0..500 {
+        key := (i * 7) % 2000;
+        lookup_sum = lookup_sum + (vals[key] as i64);
+    }
+    write_pos: i64 := 0;
+    for i in 0..2000 {
+        if (ids[i] & 1) == 0 {
+            ids[write_pos] = ids[i];
+            write_pos = write_pos + 1;
+        }
+    }
+    if write_pos != 1000 || expected_sum <= 0 || lookup_sum <= 0 {
+        return 1;
+    }
+    return 0;
+}
+"""
+    c_hoist, _ = _compile_and_run(src_hoist, "lifo_push_hoist_accum", run_ubsan=True)
+    main_h = _extract_c_fn(c_hoist, "zc_fn_main")
+    assert "zc_rt_lifo_push_begin" in main_h and "zc_rt_lifo_push_commit" in main_h, (
+        f"expected hoisted LIFO push view in main:\n{main_h}"
+    )
+    assert "zc_rt_i64_rem_chk" not in main_h, f"expected overflow-free positive-const rem:\n{main_h}"
+    assert "zc_rt_i64_add_chk" not in main_h, f"expected overflow-free accumulators in main:\n{main_h}"
+
+    # 2. Producer-consumer VarArray.push + buf[j] Wall 1A contraction + zero add_chk
+    src_fuse = """
+fn step_v(r: i64, j: i64) -> i64 {
+    return (r + j) & 255;
+}
+
+fn main() -> i32 {
+    total: i64 := 0;
+    for r in 0..1000 {
+        region {
+            buf := i64[..64];
+            for j in 0..64 {
+                buf.push(step_v(r, j));
+            }
+            acc: i64 := 0;
+            for j in 0..64 {
+                acc = acc + buf[j];
+            }
+            total = total + acc;
+        }
+    }
+    if total <= 0 {
+        return 1;
+    }
+    return 0;
+}
+"""
+    c_fuse, _ = _compile_and_run(src_fuse, "push_fusion_contract", run_ubsan=True)
+    main_f = _extract_c_fn(c_fuse, "zc_fn_main")
+    assert "contracted dead temp `buf`" in main_f, f"expected Wall 1A contraction of buf:\n{main_f}"
+    assert "zc_rt_i64_add_chk" not in main_f, f"expected 0 add_chk in fused main:\n{main_f}"
+
+    # 3. Soundness / trap-preservation: cap < n_iters MUST NOT contract away capacity trap
+    src_cap_trap = """
+fn main() -> i32 {
+    total: i64 := 0;
+    region {
+        buf := i64[..16];
+        for j in 0..32 {
+            buf.push(j & 255);
+        }
+        acc: i64 := 0;
+        for j in 0..32 {
+            acc = acc + buf[j];
+        }
+        total = total + acc;
+    }
+    return if total > 0 { 0 } else { 1 };
+}
+"""
+    rc_ct, c_ct, _, _ = compile_source(src_cap_trap, filename="cap_trap.zc")
+    assert rc_ct == 0
+    assert "contracted dead temp `buf`" not in c_ct, "MUST NOT contract buf when loop end > cap"
+
+    # 4. Soundness: unbounded element pushed into buf MUST keep add_chk on acc = acc + buf[j]
+    src_unbounded = """
+fn sum_unbounded(x: i64) -> i64 {
+    buf := i64[..8];
+    for j in 0..8 {
+        buf.push(x);
+    }
+    acc: i64 := 0;
+    for j in 0..8 {
+        acc = acc + buf[j];
+    }
+    return acc;
+}
+
+fn main() -> i32 {
+    if sum_unbounded(10) != 80 {
+        return 1;
+    }
+    return 0;
+}
+"""
+    c_unb, _ = _compile_and_run(src_unbounded, "unbounded_elem_ovf", run_ubsan=True)
+    fn_unb = _extract_c_fn(c_unb, "zc_fn_sum_unbounded")
+    assert "zc_rt_i64_add_chk" in fn_unb, f"MUST preserve add_chk for unbounded element sum:\n{fn_unb}"
+
+    # 5. Soundness: overflowing accumulator MUST keep add_chk
+    src_ovf_acc = """
+fn main() -> i32 {
+    acc: i64 := 9223372036854775800;
+    for i in 0..20 {
+        acc = acc + 1;
+    }
+    return if acc > 0 { 0 } else { 1 };
+}
+"""
+    rc_oa, c_oa, _, _ = compile_source(src_ovf_acc, filename="ovf_acc.zc")
+    assert rc_oa == 0
+    assert "zc_rt_i64_add_chk" in _extract_c_fn(c_oa, "zc_fn_main"), "MUST preserve add_chk on overflowing accumulator"
+
+    # 6. Soundness: two sequential push loops on the same VarArray MUST NOT fuse/interleave
+    src_two_push = """
+fn main() -> i32 {
+    region {
+        buf := i64[..32];
+        for i in 0..4 {
+            buf.push(i);
+        }
+        for i in 0..4 {
+            buf.push(i + 100);
+        }
+        if buf[1] != 1 || buf[4] != 100 {
+            return 1;
+        }
+    }
+    return 0;
+}
+"""
+    _compile_and_run(src_two_push, "two_push_no_interleave", run_ubsan=True)
+
+    # 7. Soundness: conditional push & `next` before push MUST NOT emit false pre-loop cap trap
+    src_cond_push = """
+fn main() -> i32 {
+    region {
+        a := i64[..10];
+        c: i64 := 0;
+        for i in 0..100 {
+            if i < 5 {
+                a.push(i);
+            }
+            c = c + 1;
+        }
+        b := i64[..10];
+        for i in 0..100 {
+            if i >= 5 {
+                next;
+            }
+            b.push(i);
+        }
+        if a.len() != 5 || b.len() != 5 || c != 100 {
+            return 1;
+        }
+    }
+    return 0;
+}
+"""
+    _compile_and_run(src_cond_push, "cond_and_next_push_no_false_trap", run_ubsan=True)
+
+    # 8. Soundness: interleaved scalar let shadowing a loop domain var MUST NOT be hoisted
+    src_dom_shadow = """
+fn main() -> i32 {
+    region {
+        a := i64[..16];
+        b := i64[..16];
+        for i in 0..10 {
+            a.push(0);
+            b.push(0);
+        }
+        n: i64 := 10;
+        for i in 0..n {
+            a[i] = i + 1;
+        }
+        n: i64 := 0;
+        for i in 0..n {
+            b[i] = a[i];
+        }
+        if a[5] != 6 || b[5] != 0 {
+            return 1;
+        }
+    }
+    return 0;
+}
+"""
+    _compile_and_run(src_dom_shadow, "interleaved_let_domain_shadow", run_ubsan=True)
+
+    # 9. Soundness: else-branch local var mutation & nested-for local VarArray mutation MUST keep add_chk
+    src_else_mut = """
+fn main() -> i32 {
+    acc: i64 := 0;
+    for i in 0..2 {
+        x: i64 := 1;
+        y: i64 := 0;
+        if i == 0 {
+            y = 2;
+        } else {
+            x = 9223372036854775800;
+        }
+        acc = acc + x;
+        if y == 999 { return 9; }
+    }
+    acc = acc + 100;
+    return if acc == 0 { 1 } else { 0 };
+}
+"""
+    rc_em, c_em, _, _ = compile_source(src_else_mut, filename="else_mut_ovf.zc")
+    assert rc_em == 0
+    assert "zc_rt_i64_add_chk" in _extract_c_fn(c_em, "zc_fn_main"), (
+        "MUST preserve add_chk when else-branch mutates local var"
+    )
+
+    src_nested_larr = """
+fn main() -> i32 {
+    total: i64 := 0;
+    for r in 0..1 {
+        region {
+            buf := i64[..4];
+            for j in 0..2 {
+                buf.push(1);
+                buf[0] = 9223372036854775800;
+            }
+            for j in 0..2 {
+                total = total + buf[j];
+            }
+        }
+    }
+    total = total + 100;
+    return if total == 0 { 1 } else { 0 };
+}
+"""
+    rc_nl, c_nl, _, _ = compile_source(src_nested_larr, filename="nested_larr_ovf.zc", no_fusion=True)
+    assert rc_nl == 0
+    assert "zc_rt_i64_add_chk" in _extract_c_fn(c_nl, "zc_fn_main"), (
+        "MUST preserve add_chk when nested loop mutates local VarArray via index write"
+    )
+    print("  PASS  #29 Hoisted LIFO push view, generalized accumulator overflow elision & push-consumer fusion")
+
+
 def main() -> int:
     print(f"Running Wave 2 Codegen & Static Analysis Tests (CC={CC})...")
     test_15_tbaa_typed_views()
@@ -971,8 +1234,9 @@ def main() -> int:
     test_22_generalized_soa_hoisting()
     test_27_fbip_sentinel_and_storage_coloring()
     test_28_comptime_floats_and_cimport_qualifiers()
+    test_29_lifo_push_hoist_accum_ovf_and_push_fusion()
     run_wave2_benchmarks()
-    print("ALL 8 WAVE 2 CODEGEN & STATIC ANALYSIS TESTS PASSED!")
+    print("ALL 9 WAVE 2 CODEGEN & STATIC ANALYSIS TESTS PASSED!")
     return 0
 
 

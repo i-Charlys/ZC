@@ -23,7 +23,7 @@ Algorithm:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 import importlib.util
 from math import gcd
@@ -100,6 +100,7 @@ from zclang.egraph_opt import (
 from zclang.qtt_regions import QttRegionReport
 from zclang.typesys import (
     FixedArrayTy,
+    PrimTy,
     SliceTy,
     Type,
     TypeCheckResult,
@@ -185,6 +186,7 @@ class FusedLoopGroup:
     dram_bytes_before_per_elem: int
     dram_bytes_after_per_elem: int
     farkas_proved: bool
+    pre_stmts: Tuple[Stmt, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -535,12 +537,55 @@ class _LoopSummary:
     escaped_arrays: Set[str]
     reduce_expr: Optional[ParReduceExpr] = None
     reduce_target_var: Optional[str] = None
+    push_written_arrays: Set[str] = field(default_factory=set)
+
+
+def _collect_pure_scalar_fns(prog: Program, tc: TypeCheckResult) -> Set[str]:
+    """Identify pure single-expression scalar functions safe to call inside fused loops."""
+    pure: Set[str] = set()
+
+    def _is_pure_expr(e: Expr) -> bool:
+        if isinstance(e, (IdentExpr, LitExpr)):
+            return True
+        if isinstance(e, BinExpr):
+            return _is_pure_expr(e.left) and _is_pure_expr(e.right)
+        if isinstance(e, UnaryExpr):
+            return e.op not in ("&", "&mut", "*") and _is_pure_expr(e.operand)
+        if isinstance(e, CastExpr):
+            return _is_pure_expr(e.expr)
+        if isinstance(e, TernaryExpr):
+            return _is_pure_expr(e.cond) and _is_pure_expr(e.then_expr) and _is_pure_expr(e.else_expr)
+        if isinstance(e, CallExpr):
+            ct = tc.call_targets.get(id(e))
+            if ct is not None and ct.kind == "builtin" and ct.name in _PURE_SCALAR_BUILTINS:
+                return all(_is_pure_expr(a) for a in e.args)
+        return False
+
+    for item in prog.items:
+        if not isinstance(item, FnDef) or item.body is None:
+            continue
+        finfo = tc.fns.get(item.name)
+        if finfo is None:
+            continue
+        if not isinstance(finfo.return_type, PrimTy):
+            continue
+        if not all(isinstance(pt, PrimTy) for pt in finfo.fn_type.params):
+            continue
+        ret_e: Optional[Expr] = None
+        if len(item.body.stmts) == 1 and isinstance(item.body.stmts[0], ReturnStmt) and item.body.stmts[0].value is not None and item.body.tail_expr is None:
+            ret_e = item.body.stmts[0].value
+        elif not item.body.stmts and item.body.tail_expr is not None:
+            ret_e = item.body.tail_expr
+        if ret_e is not None and _is_pure_expr(ret_e):
+            pure.add(item.name)
+    return pure
 
 
 def _summarize_loop(
     stmt_idx: int,
     stmt: Stmt,
     tc: TypeCheckResult,
+    pure_fns: Optional[Set[str]] = None,
 ) -> Optional[_LoopSummary]:
     """Extract fusibility and affine array access summary for a loop or trailing par-reduce stmt."""
     reduce_expr: Optional[ParReduceExpr] = None
@@ -660,10 +705,12 @@ def _summarize_loop(
     scalar_reads: Set[str] = set()
     scalar_writes: Set[str] = set()
     escaped_arrays: Set[str] = set()
+    push_written_arrays: Set[str] = set()
     domain_idents: Set[str] = set()
     _collect_expr_idents(start, domain_idents)
     _collect_expr_idents(end, domain_idents)
     ineligible: List[str] = []
+    _pure_fns = pure_fns if pure_fns is not None else set()
 
     def _is_array_ty(ty: Type) -> bool:
         return isinstance(ty, (FixedArrayTy, VarArrayTy, SliceTy))
@@ -690,6 +737,27 @@ def _summarize_loop(
             return
         if isinstance(e, CallExpr):
             ct = tc.call_targets.get(id(e))
+            if ct is not None and ct.kind == "fn" and ct.name in _pure_fns:
+                for a in e.args:
+                    _walk_expr(a, locals_set, in_cond)
+                return
+            if (
+                ct is not None
+                and ct.kind == "builtin"
+                and ct.name == "push"
+                and len(e.args) == 2
+                and isinstance(e.args[0], IdentExpr)
+                and e.args[0].name not in locals_set
+                and not in_cond
+                and kind == "for"
+                and not inclusive
+                and _const_int_expr(start) == 0
+                and e.args[0].name not in push_written_arrays
+            ):
+                push_written_arrays.add(e.args[0].name)
+                array_accesses.append((e.args[0].name, True, (1, 0), True))
+                _walk_expr(e.args[1], locals_set, in_cond)
+                return
             if ct is None or ct.kind not in ("builtin",) or ct.name not in _PURE_SCALAR_BUILTINS:
                 ineligible.append("side_effect_or_call")
                 return
@@ -819,6 +887,7 @@ def _summarize_loop(
         escaped_arrays=escaped_arrays,
         reduce_expr=reduce_expr,
         reduce_target_var=reduce_target,
+        push_written_arrays=push_written_arrays,
     )
 
 
@@ -1025,6 +1094,19 @@ def _find_contractable_temps(
         # Must not escape inside the group
         if any(arr_name in s.escaped_arrays for s in group_summaries):
             continue
+
+        # If written via `push`, verify trap-preservation: empty VarArrayNewExpr with cap >= end
+        push_loops = [s for s in group_summaries if arr_name in s.push_written_arrays]
+        if push_loops:
+            if len(push_loops) != 1:
+                continue
+            if not isinstance(decl_stmt.init, VarArrayNewExpr):
+                continue
+            cap_c = _const_int_expr(decl_stmt.init.cap)
+            lo_c = _const_int_expr(push_loops[0].start)
+            hi_c = _const_int_expr(push_loops[0].end)
+            if cap_c is None or lo_c != 0 or hi_c is None or hi_c < 0 or hi_c > cap_c:
+                continue
 
         # Inspect all accesses to arr_name in iteration order across the group:
         # Must be strictly pointwise (a=1, b=0), must have an unconditional write BEFORE first read,
@@ -1301,7 +1383,42 @@ def _partition_fusible_run(
             if not ok:
                 break
             cost_info = _eval_group_cost(block, run[s:e], tc)
-            _, _, streams, _ = cost_info
+            _, _, streams, contracted = cost_info
+            # Push soundness gate: any array pushed in run[s:e] that is also accessed
+            # by another loop in run[s:e] MUST be contracted (empty VarArray, cap >= end,
+            # single push loop, pointwise reads after push); otherwise fusing would either
+            # interleave pushes or misalign push indices on a non-empty VarArray.
+            contracted_names = {c.var_name for c in contracted}
+            push_conflict = False
+            for p_idx in range(s, e):
+                for p_arr in run[p_idx].push_written_arrays:
+                    if p_arr in contracted_names:
+                        continue
+                    for o_idx in range(s, e):
+                        if o_idx == p_idx:
+                            continue
+                        other = run[o_idx]
+                        if (
+                            p_arr in other.push_written_arrays
+                            or p_arr in other.escaped_arrays
+                            or any(a[0] == p_arr for a in other.array_accesses)
+                        ):
+                            push_conflict = True
+                            break
+                    if push_conflict:
+                        break
+                if push_conflict:
+                    break
+            if push_conflict:
+                if e == s + 2:
+                    rejections.append(
+                        FusionRejection(
+                            fn_name=fn_name,
+                            stmt_indices=(run[s].stmt_idx, run[e - 1].stmt_idx),
+                            reason="push_order_or_non_empty_vararray",
+                        )
+                    )
+                continue
             # Rule P2: resource-infeasible prune (live streams > R_max)
             if len(streams) > r_max:
                 if e == s + 2:
@@ -1373,6 +1490,12 @@ def _partition_fusible_run(
             continue
         sub = run[s:e]
         dram_before, dram_after, streams, contracted = span_info[(s, e)]
+        # Collect any interleaved pure scalar LetStmts between sub[0] and sub[-1]
+        sub_indices = {x.stmt_idx for x in sub}
+        pre_stmts_list: List[Stmt] = []
+        for mid_i in range(sub[0].stmt_idx, sub[-1].stmt_idx):
+            if mid_i not in sub_indices:
+                pre_stmts_list.append(block.stmts[mid_i])
         has_red = sub[-1].kind == "par_reduce_stmt"
         if has_red:
             g_kind = "par_for_reduce"
@@ -1404,6 +1527,7 @@ def _partition_fusible_run(
                 dram_bytes_before_per_elem=dram_before,
                 dram_bytes_after_per_elem=dram_after,
                 farkas_proved=True,
+                pre_stmts=tuple(pre_stmts_list),
             )
         )
     return out_groups
@@ -1414,6 +1538,35 @@ def _partition_fusible_run(
 # ---------------------------------------------------------------------------
 
 
+def _is_hoistable_interleaved_scalar_let(
+    st: Stmt, run: Sequence[_LoopSummary], tc: TypeCheckResult
+) -> bool:
+    """True iff `st` is a pure scalar `let x := const;` independent of all preceding loops in `run`."""
+    if not (isinstance(st, LetStmt) and isinstance(st.bind, IdentBind) and st.init is not None):
+        return False
+    bty = tc.bind_types.get(id(st.bind))
+    if not isinstance(bty, PrimTy):
+        return False
+    if not isinstance(st.init, LitExpr):
+        return False
+    nm = st.bind.name
+    for s in run:
+        dom_ids: Set[str] = set()
+        _collect_expr_idents(s.start, dom_ids)
+        _collect_expr_idents(s.end, dom_ids)
+        if (
+            nm == s.loop_var
+            or nm in s.scalar_reads
+            or nm in s.scalar_writes
+            or nm in dom_ids
+            or nm in s.escaped_arrays
+            or nm in s.push_written_arrays
+            or any(a[0] == nm for a in s.array_accesses)
+        ):
+            return False
+    return True
+
+
 def _analyze_block(
     fn_name: str,
     block: Block,
@@ -1422,25 +1575,35 @@ def _analyze_block(
     groups: List[FusedLoopGroup],
     rejections: List[FusionRejection],
     egraph_certs: List[FusionRunEGraphCert],
+    pure_fns: Optional[Set[str]] = None,
 ) -> None:
     # Collect contiguous runs of loops/par-reduces in block.stmts
     n = len(block.stmts)
     idx = 0
     while idx < n:
-        summ = _summarize_loop(idx, block.stmts[idx], tc)
+        summ = _summarize_loop(idx, block.stmts[idx], tc, pure_fns)
         if summ is None:
             # Still recurse into nested blocks inside control-flow statements
-            _recurse_stmt(fn_name, block.stmts[idx], tc, r_max, groups, rejections, egraph_certs)
+            _recurse_stmt(fn_name, block.stmts[idx], tc, r_max, groups, rejections, egraph_certs, pure_fns)
             idx += 1
             continue
         run: List[_LoopSummary] = [summ]
         j = idx + 1
         while j < n:
-            nxt = _summarize_loop(j, block.stmts[j], tc)
-            if nxt is None:
-                break
-            run.append(nxt)
-            j += 1
+            nxt = _summarize_loop(j, block.stmts[j], tc, pure_fns)
+            if nxt is not None:
+                run.append(nxt)
+                j += 1
+                continue
+            # Allow hoisting a pure scalar constant `let acc := 0;` between fusible loops
+            if (
+                _is_hoistable_interleaved_scalar_let(block.stmts[j], run, tc)
+                and j + 1 < n
+                and _summarize_loop(j + 1, block.stmts[j + 1], tc, pure_fns) is not None
+            ):
+                j += 1
+                continue
+            break
         if len(run) >= 2:
             # Record explicit rejections for #[no_fuse] adjacent pairs
             for k in range(len(run) - 1):
@@ -1476,11 +1639,11 @@ def _analyze_block(
                 sub_start = sub_end
         # Recurse into loop bodies for any inner block fusion opportunities
         for item in run:
-            _analyze_block(fn_name, item.body, tc, r_max, groups, rejections, egraph_certs)
+            _analyze_block(fn_name, item.body, tc, r_max, groups, rejections, egraph_certs, pure_fns)
         idx = j
 
     if block.tail_expr is not None:
-        _recurse_expr(fn_name, block.tail_expr, tc, r_max, groups, rejections, egraph_certs)
+        _recurse_expr(fn_name, block.tail_expr, tc, r_max, groups, rejections, egraph_certs, pure_fns)
 
 
 def _recurse_stmt(
@@ -1491,17 +1654,18 @@ def _recurse_stmt(
     groups: List[FusedLoopGroup],
     rejections: List[FusionRejection],
     egraph_certs: List[FusionRunEGraphCert],
+    pure_fns: Optional[Set[str]] = None,
 ) -> None:
     if isinstance(st, WhileStmt):
-        _analyze_block(fn_name, st.body, tc, r_max, groups, rejections, egraph_certs)
+        _analyze_block(fn_name, st.body, tc, r_max, groups, rejections, egraph_certs, pure_fns)
     elif isinstance(st, ExprStmt):
-        _recurse_expr(fn_name, st.expr, tc, r_max, groups, rejections, egraph_certs)
+        _recurse_expr(fn_name, st.expr, tc, r_max, groups, rejections, egraph_certs, pure_fns)
     elif isinstance(st, LetStmt) and st.init is not None:
-        _recurse_expr(fn_name, st.init, tc, r_max, groups, rejections, egraph_certs)
+        _recurse_expr(fn_name, st.init, tc, r_max, groups, rejections, egraph_certs, pure_fns)
     elif isinstance(st, AssignStmt):
-        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections, egraph_certs)
+        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections, egraph_certs, pure_fns)
     elif isinstance(st, ReturnStmt) and st.value is not None:
-        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections, egraph_certs)
+        _recurse_expr(fn_name, st.value, tc, r_max, groups, rejections, egraph_certs, pure_fns)
 
 
 def _recurse_expr(
@@ -1512,20 +1676,21 @@ def _recurse_expr(
     groups: List[FusedLoopGroup],
     rejections: List[FusionRejection],
     egraph_certs: List[FusionRunEGraphCert],
+    pure_fns: Optional[Set[str]] = None,
 ) -> None:
     if isinstance(expr, Block):
-        _analyze_block(fn_name, expr, tc, r_max, groups, rejections, egraph_certs)
+        _analyze_block(fn_name, expr, tc, r_max, groups, rejections, egraph_certs, pure_fns)
     elif isinstance(expr, IfExpr):
-        _analyze_block(fn_name, expr.then_block, tc, r_max, groups, rejections, egraph_certs)
+        _analyze_block(fn_name, expr.then_block, tc, r_max, groups, rejections, egraph_certs, pure_fns)
         if isinstance(expr.else_branch, Block):
-            _analyze_block(fn_name, expr.else_branch, tc, r_max, groups, rejections, egraph_certs)
+            _analyze_block(fn_name, expr.else_branch, tc, r_max, groups, rejections, egraph_certs, pure_fns)
         elif expr.else_branch is not None:
-            _recurse_expr(fn_name, expr.else_branch, tc, r_max, groups, rejections, egraph_certs)
+            _recurse_expr(fn_name, expr.else_branch, tc, r_max, groups, rejections, egraph_certs, pure_fns)
     elif isinstance(expr, (RegionExpr, RawBlockExpr, ComptimeBlockExpr)):
-        _analyze_block(fn_name, expr.body, tc, r_max, groups, rejections, egraph_certs)
+        _analyze_block(fn_name, expr.body, tc, r_max, groups, rejections, egraph_certs, pure_fns)
     elif isinstance(expr, MatchExpr):
         for arm in expr.arms:
-            _recurse_expr(fn_name, arm.body, tc, r_max, groups, rejections, egraph_certs)
+            _recurse_expr(fn_name, arm.body, tc, r_max, groups, rejections, egraph_certs, pure_fns)
 
 
 def analyze_loop_fusion(
@@ -1546,10 +1711,11 @@ def analyze_loop_fusion(
     groups: List[FusedLoopGroup] = []
     rejections: List[FusionRejection] = []
     egraph_certs: List[FusionRunEGraphCert] = []
+    pure_fns = _collect_pure_scalar_fns(prog, tc)
 
     for item in prog.items:
         if isinstance(item, FnDef):
-            _analyze_block(item.name, item.body, tc, eff_r_max, groups, rejections, egraph_certs)
+            _analyze_block(item.name, item.body, tc, eff_r_max, groups, rejections, egraph_certs, pure_fns)
 
     groups_by_block: Dict[int, Dict[int, FusedLoopGroup]] = {}
     elided_let_ids: Set[int] = set()
