@@ -9247,6 +9247,8 @@ class _FlatFnEmitter:
             return out
         if isinstance(stmt, CVarDecl):
             ty = self._resolve_typeof(stmt.type)
+            if ty.kind == "struct" and ty.name == "__auto_type" and ty.ptr_depth == 0 and stmt.init is not None:
+                ty = self._infer_ctype(stmt.init)
             self._assert_known_value_type(ty)
             if ty.array_dims and (ty.array_dims[0] is None or ty.array_dims[0] == 0):
                 if isinstance(stmt.init, CInitList):

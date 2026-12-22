@@ -3110,9 +3110,10 @@ int main(void) {
     int o9 = __builtin_mul_overflow(0x100000000ULL, 0x100000000ULL, &u64r);
     int o10 = __builtin_mul_overflow((-9223372036854775807LL - 1LL), (int64_t)-1, &i64r);
     int o11 = __builtin_add_overflow((int64_t)100, (int64_t)23, &i64r);
+    __auto_type ax = (int64_t)42 + 8;
     __builtin_prefetch(&i64r, 0, 1);
-    printf("m34=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%lld\n",
-           o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, (long long)i64r);
+    printf("m34=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%lld\n",
+           o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, (long long)i64r, (long long)ax);
     return 0;
 }
 """
