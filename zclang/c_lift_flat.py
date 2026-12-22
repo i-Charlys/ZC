@@ -12771,6 +12771,133 @@ class _FlatFnEmitter:
                         self.pre.append(f"{st_fn}({rp}, {dst_u}({ri}))")
                         self.pre.append(f"{ov}: bool := ({ri} < {min_i}) || ({ri} > {max_i})")
                 return ov, "bool"
+            if cname == "__atomic_load" and len(expr.args) == 3:
+                pv, pt = self._emit_expr(expr.args[0])
+                rv, rt = self._emit_expr(expr.args[1])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                sz = max(1, self.L.layout.sizeof_type(pt_ct))
+                self.pre.append(f"mmu_memcpy({self._coerce(rv, rt, 'u32')}, {self._coerce(pv, pt, 'u32')}, {sz}u64)")
+                return "0i32", "i32"
+            if cname == "__atomic_store" and len(expr.args) == 3:
+                pv, pt = self._emit_expr(expr.args[0])
+                vv, vt = self._emit_expr(expr.args[1])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                sz = max(1, self.L.layout.sizeof_type(pt_ct))
+                self.pre.append(f"mmu_memcpy({self._coerce(pv, pt, 'u32')}, {self._coerce(vv, vt, 'u32')}, {sz}u64)")
+                return "0i32", "i32"
+            if cname == "__atomic_load_n" and len(expr.args) == 2:
+                pv, pt = self._emit_expr(expr.args[0])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                ap = self.L.fresh("_atp")
+                self.pre.append(f"{ap}: u32 := {self._coerce(pv, pt, 'u32')}")
+                lv, lt = self._emit_load_scalar(ap, pt_ct)
+                res_v = self.L.fresh("_atl")
+                self.pre.append(f"{res_v}: {lt} := {lv}")
+                return res_v, lt
+            if cname == "__atomic_store_n" and len(expr.args) == 3:
+                pv, pt = self._emit_expr(expr.args[0])
+                vv, vt = self._emit_expr(expr.args[1])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                ap = self.L.fresh("_atp")
+                self.pre.append(f"{ap}: u32 := {self._coerce(pv, pt, 'u32')}")
+                self._emit_store_scalar(ap, pt_ct, vv, vt, self.pre)
+                return "0i32", "i32"
+            if cname == "__atomic_exchange_n" and len(expr.args) == 3:
+                pv, pt = self._emit_expr(expr.args[0])
+                vv, vt = self._emit_expr(expr.args[1])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                ap = self.L.fresh("_atp")
+                old_v = self.L.fresh("_ato")
+                self.pre.append(f"{ap}: u32 := {self._coerce(pv, pt, 'u32')}")
+                lv, lt = self._emit_load_scalar(ap, pt_ct)
+                self.pre.append(f"{old_v}: {lt} := {lv}")
+                self._emit_store_scalar(ap, pt_ct, vv, vt, self.pre)
+                return old_v, lt
+            if cname == "__atomic_exchange" and len(expr.args) == 4:
+                pv, pt = self._emit_expr(expr.args[0])
+                vv, vt = self._emit_expr(expr.args[1])
+                rv, rt = self._emit_expr(expr.args[2])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                sz = max(1, self.L.layout.sizeof_type(pt_ct))
+                ap = self.L.fresh("_atp")
+                vp = self.L.fresh("_atv")
+                rp = self.L.fresh("_atr")
+                self.pre.append(f"{ap}: u32 := {self._coerce(pv, pt, 'u32')}")
+                self.pre.append(f"{vp}: u32 := {self._coerce(vv, vt, 'u32')}")
+                self.pre.append(f"{rp}: u32 := {self._coerce(rv, rt, 'u32')}")
+                self.pre.append(f"mmu_memcpy({rp}, {ap}, {sz}u64)")
+                self.pre.append(f"mmu_memcpy({ap}, {vp}, {sz}u64)")
+                return "0i32", "i32"
+            if cname in ("__atomic_compare_exchange_n", "__atomic_compare_exchange") and len(expr.args) == 6:
+                pv, pt = self._emit_expr(expr.args[0])
+                epv, ept = self._emit_expr(expr.args[1])
+                dv, dt = self._emit_expr(expr.args[2])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                sz = max(1, self.L.layout.sizeof_type(pt_ct))
+                ap = self.L.fresh("_atp")
+                ep = self.L.fresh("_ate")
+                ok_v = self.L.fresh("_atok")
+                self.pre.append(f"{ap}: u32 := {self._coerce(pv, pt, 'u32')}")
+                self.pre.append(f"{ep}: u32 := {self._coerce(epv, ept, 'u32')}")
+                if cname == "__atomic_compare_exchange_n":
+                    cur_v = self.L.fresh("_atc")
+                    exp_v = self.L.fresh("_atx")
+                    clv, clt = self._emit_load_scalar(ap, pt_ct)
+                    elv, elt = self._emit_load_scalar(ep, pt_ct)
+                    self.pre.append(f"{cur_v}: {clt} := {clv}")
+                    self.pre.append(f"{exp_v}: {elt} := {elv}")
+                    self.pre.append(f"{ok_v}: bool := {cur_v} == {exp_v}")
+                    self.pre.append(f"if {ok_v} {{")
+                    self._emit_store_scalar(ap, pt_ct, dv, dt, self.pre, "    ")
+                    self.pre.append("} else {")
+                    self._emit_store_scalar(ep, pt_ct, cur_v, clt, self.pre, "    ")
+                    self.pre.append("}")
+                else:
+                    dp = self.L.fresh("_atd")
+                    self.pre.append(f"{dp}: u32 := {self._coerce(dv, dt, 'u32')}")
+                    self.pre.append(f"{ok_v}: bool := mmu_memcmp({ap}, {ep}, {sz}u64) == 0i32")
+                    self.pre.append(f"if {ok_v} {{")
+                    self.pre.append(f"    mmu_memcpy({ap}, {dp}, {sz}u64)")
+                    self.pre.append("} else {")
+                    self.pre.append(f"    mmu_memcpy({ep}, {ap}, {sz}u64)")
+                    self.pre.append("}")
+                return ok_v, "bool"
+            if cname in (
+                "__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_and",
+                "__atomic_fetch_or", "__atomic_fetch_xor", "__atomic_fetch_nand",
+                "__atomic_fetch_min", "__atomic_fetch_max",
+            ) and len(expr.args) == 3:
+                pv, pt = self._emit_expr(expr.args[0])
+                vv, vt = self._emit_expr(expr.args[1])
+                pt_ct = self._infer_ctype(expr.args[0]).pointee()
+                ap = self.L.fresh("_atp")
+                old_v = self.L.fresh("_ato")
+                arg_v = self.L.fresh("_ata")
+                new_v = self.L.fresh("_atn")
+                self.pre.append(f"{ap}: u32 := {self._coerce(pv, pt, 'u32')}")
+                lv, lt = self._emit_load_scalar(ap, pt_ct)
+                self.pre.append(f"{old_v}: {lt} := {lv}")
+                self.pre.append(f"{arg_v}: {lt} := {self._coerce(vv, vt, lt)}")
+                ak = cname[len("__atomic_fetch_"):]
+                if ak == "add":
+                    nexpr = f"{old_v} +% {arg_v}"
+                elif ak == "sub":
+                    nexpr = f"{old_v} -% {arg_v}"
+                elif ak == "and":
+                    nexpr = f"{old_v} & {arg_v}"
+                elif ak == "or":
+                    nexpr = f"{old_v} | {arg_v}"
+                elif ak == "xor":
+                    nexpr = f"{old_v} ^ {arg_v}"
+                elif ak == "nand":
+                    nexpr = f"~({old_v} & {arg_v})"
+                elif ak == "min":
+                    nexpr = f"(({old_v} < {arg_v}) ? {old_v} : {arg_v})"
+                else:
+                    nexpr = f"(({old_v} > {arg_v}) ? {old_v} : {arg_v})"
+                self.pre.append(f"{new_v}: {lt} := {nexpr}")
+                self._emit_store_scalar(ap, pt_ct, new_v, lt, self.pre)
+                return old_v, lt
             if cname in ("abs", "__builtin_abs", "labs", "llabs") and len(expr.args) == 1:
                 ity = "i32" if cname in ("abs", "__builtin_abs") else "i64"
                 av, at = self._emit_expr(expr.args[0])

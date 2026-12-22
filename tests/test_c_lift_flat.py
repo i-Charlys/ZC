@@ -3120,6 +3120,41 @@ int main(void) {
     _check_flat_parity("m34_overflow_and_prune", src)
 
 
+def test_flat_m35_atomic_builtins() -> None:
+    """Regression suite for single-threaded GCC/Clang __atomic_* builtin lowering."""
+    src = r"""
+#include <stdio.h>
+#include <stdint.h>
+
+int main(void) {
+    uint32_t x = 10u;
+    uint32_t y = 0u;
+    __atomic_store_n(&x, 25u, __ATOMIC_SEQ_CST);
+    uint32_t l1 = __atomic_load_n(&x, __ATOMIC_SEQ_CST);
+    __atomic_load(&x, &y, __ATOMIC_ACQUIRE);
+    uint32_t z = 40u;
+    __atomic_store(&x, &z, __ATOMIC_RELEASE);
+    uint32_t ex1 = __atomic_exchange_n(&x, 100u, __ATOMIC_SEQ_CST);
+    uint32_t ex_in = 7u, ex_out = 0u;
+    __atomic_exchange(&x, &ex_in, &ex_out, __ATOMIC_SEQ_CST);
+    uint32_t exp = 999u;
+    int cas_fail = __atomic_compare_exchange_n(&x, &exp, 50u, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    int cas_ok = __atomic_compare_exchange_n(&x, &exp, 50u, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    uint32_t des = 16u;
+    int cas_ptr_ok = __atomic_compare_exchange(&x, &exp, &des, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    uint32_t fa = __atomic_fetch_add(&x, 10u, __ATOMIC_SEQ_CST);
+    uint32_t fs = __atomic_fetch_sub(&x, 6u, __ATOMIC_SEQ_CST);
+    uint32_t fo = __atomic_fetch_or(&x, 1u, __ATOMIC_SEQ_CST);
+    uint32_t fx = __atomic_fetch_xor(&x, 3u, __ATOMIC_SEQ_CST);
+    uint32_t fn = __atomic_fetch_and(&x, 0x0Fu, __ATOMIC_SEQ_CST);
+    printf("m35=%u,%u,%u,%u,%u,%d,%d,%u,%d,%u,%u,%u,%u,%u,%u\n",
+           l1, y, ex1, ex_out, exp, cas_fail, cas_ok, x, cas_ptr_ok, fa, fs, fo, fx, fn, __atomic_load_n(&x, __ATOMIC_RELAXED));
+    return 0;
+}
+"""
+    _check_flat_parity("m35_atomics", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -3164,6 +3199,7 @@ def main() -> int:
         test_flat_m32_c_str_raw_bytes,
         test_flat_m33_ternary_raii_and_unknown_type,
         test_flat_m34_overflow_builtins_and_dead_static_prune,
+        test_flat_m35_atomic_builtins,
         test_driver_rodynamic_flag_policy,
     ]
     for fn in tests:
