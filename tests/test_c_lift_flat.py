@@ -3147,8 +3147,9 @@ int main(void) {
     uint32_t fo = __atomic_fetch_or(&x, 1u, __ATOMIC_SEQ_CST);
     uint32_t fx = __atomic_fetch_xor(&x, 3u, __ATOMIC_SEQ_CST);
     uint32_t fn = __atomic_fetch_and(&x, 0x0Fu, __ATOMIC_SEQ_CST);
-    printf("m35=%u,%u,%u,%u,%u,%d,%d,%u,%d,%u,%u,%u,%u,%u,%u\n",
-           l1, y, ex1, ex_out, exp, cas_fail, cas_ok, x, cas_ptr_ok, fa, fs, fo, fx, fn, __atomic_load_n(&x, __ATOMIC_RELAXED));
+    uint32_t se_val = ({ uint32_t __at_tmp = 0u; __atomic_load(&x, &__at_tmp, __ATOMIC_SEQ_CST); __at_tmp; });
+    printf("m35=%u,%u,%u,%u,%u,%d,%d,%u,%d,%u,%u,%u,%u,%u,%u,%u\n",
+           l1, y, ex1, ex_out, exp, cas_fail, cas_ok, x, cas_ptr_ok, fa, fs, fo, fx, fn, __atomic_load_n(&x, __ATOMIC_RELAXED), se_val);
     return 0;
 }
 """

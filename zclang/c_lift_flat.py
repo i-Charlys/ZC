@@ -9302,7 +9302,7 @@ class _FlatFnEmitter:
                 elif not self.nrvo_write_only:
                     out.append(f"mmu_memset(_sret, 0u8, {sz}u64)")
                 return out
-            if (not in_stmt_expr and stmt.name in self.addr_taken) or ty.array_dims or (ty.kind in ("struct", "union") and ty.ptr_depth == 0):
+            if (stmt.name in self.addr_taken) or ty.array_dims or (ty.kind in ("struct", "union") and ty.ptr_depth == 0):
                 addr_v = (
                     self.L.fresh(f"_sev_{_safe_id(stmt.name)}")
                     if in_stmt_expr
