@@ -52,12 +52,36 @@ typedef enum zc_wfa_status {
     ZC_WFA_ERR_INVALID_ARG = 2
 } zc_wfa_status_t;
 
+/* Explicit epistemic certification level (safety-critical honesty):
+ * Without an external proof that rank(H_f) <= max_rank (or sparsity <= max_k),
+ * a needle-in-a-haystack point function returning 0 on all probes and holdouts
+ * CANNOT be distinguished from the zero function. */
+typedef enum zc_wfa_cert {
+    ZC_WFA_CERT_EMPIRICAL_ONLY = 0,
+    ZC_WFA_CERT_ASSUMED_RANK_BOUND = 1
+} zc_wfa_cert_t;
+
 typedef struct zc_wfa_result {
     uint64_t total_sum;
     size_t max_bond_rank;
     uint64_t queries_used;
     size_t holdout_passed;
+    zc_wfa_cert_t cert;
 } zc_wfa_result_t;
+
+typedef struct zc_wfa_sparse_walsh_term {
+    uint64_t mask;   /* 64-bit frequency mask s (supports up to n = 64 bits!) */
+    int64_t coeff;   /* exact signed integer coefficient c_s */
+} zc_wfa_sparse_walsh_term_t;
+
+typedef struct zc_wfa_sparse_walsh_result {
+    size_t num_terms;
+    zc_wfa_sparse_walsh_term_t terms[32];
+    uint64_t total_sum_mod;
+    uint64_t queries_used;
+    size_t holdout_passed;
+    zc_wfa_cert_t cert;
+} zc_wfa_sparse_walsh_result_t;
 
 /* -------------------------------------------------------------------------
  * Exact modular arithmetic over F_p (for p < 2^31)
@@ -544,6 +568,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_mod(
         out_res->max_bond_rank = max_bond;
         out_res->queries_used = queries;
         out_res->holdout_passed = holdout_k;
+        out_res->cert = ZC_WFA_CERT_EMPIRICAL_ONLY;
         status = ZC_WFA_OK;
     }
 
@@ -837,6 +862,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_tilted_mod(
         out_res->max_bond_rank = max_bond;
         out_res->queries_used = queries;
         out_res->holdout_passed = holdout_k;
+        out_res->cert = ZC_WFA_CERT_EMPIRICAL_ONLY;
         st = ZC_WFA_OK;
     }
 
@@ -846,9 +872,261 @@ tilt_cleanup:
 }
 
 /* -------------------------------------------------------------------------
- * Bridge 3 (`physlib` / `clifford`): Walsh-Hadamard Spectral Collapse
- *   Transforms a boolean black-box function into the Clifford/Walsh basis
- *   via exact FWHT over F_p. Parity/XOR mixtures collapse to tiny sparsity.
+ * Bridge 3A (SUBLINEAR): Kushilevitz-Mansour / Goldreich-Levin Sparse
+ *   Walsh-Hadamard Recovery on up to n = 64 bits (2^64 states!) WITHOUT
+ *   enumerating 2^n inputs.
+ *
+ * Uses an unbiased cross-product Parseval prefix-energy estimator:
+ *   E_y [ (E_{x_A} chi_p(x_A) f(x_A||y)) * (E_{x_B} chi_p(x_B) f(x_B||y)) ]
+ * followed by exact linear solve over F_p for the surviving frequency masks
+ * and strict out-of-sample holdout verification.
+ * ------------------------------------------------------------------------- */
+
+static inline int64_t zc_wfa_to_signed(uint64_t v, uint64_t mod_p) {
+    uint64_t m = v % mod_p;
+    return (m > mod_p / 2ULL) ? ((int64_t)m - (int64_t)mod_p) : (int64_t)m;
+}
+
+static inline int64_t zc_wfa_parity_sign_u64(uint64_t mask, uint64_t x_bits) {
+    /* Return +1 if popcount(mask & x_bits) is even, -1 if odd. */
+    uint64_t v = mask & x_bits;
+    int p = 0;
+    while (v != 0ULL) {
+        v &= (v - 1ULL);
+        p ^= 1;
+    }
+    return p ? -1 : 1;
+}
+
+static inline void zc_wfa_u64_to_bits(uint64_t v, uint8_t *bits, size_t n) {
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        bits[i] = (uint8_t)((v >> i) & 1ULL);
+    }
+}
+
+static inline uint64_t zc_wfa_eval_sparse_walsh(
+    const zc_wfa_sparse_walsh_term_t *terms,
+    size_t num_terms,
+    uint64_t x_bits,
+    uint64_t mod_p
+) {
+    uint64_t acc = 0ULL;
+    size_t i;
+    for (i = 0u; i < num_terms; ++i) {
+        int64_t c = terms[i].coeff;
+        uint64_t c_mod = (c >= 0) ? ((uint64_t)c % mod_p)
+                                  : (mod_p - ((uint64_t)(-c) % mod_p)) % mod_p;
+        if (zc_wfa_parity_sign_u64(terms[i].mask, x_bits) > 0) {
+            acc = zc_wfa_add_mod(acc, c_mod, mod_p);
+        } else {
+            acc = zc_wfa_sub_mod(acc, c_mod, mod_p);
+        }
+    }
+    return acc;
+}
+
+static inline zc_wfa_status_t zc_wfa_sparse_walsh_km_mod(
+    zc_wfa_fn_t fn,
+    size_t n,
+    uint64_t mod_p,
+    size_t max_k,
+    size_t holdout_k,
+    zc_wfa_sparse_walsh_result_t *out_res
+) {
+    const size_t MY = 20u;
+    const size_t MX = 16u;
+    const size_t MAX_BEAM = 12u;
+    uint64_t rng = 0x71b39e5d4a2c8f01ULL ^ ((uint64_t)n * 0x9e3779b97f4a7c15ULL);
+    uint64_t cur_masks[24];
+    size_t cur_len = 1u;
+    uint64_t nxt_masks[48];
+    int64_t nxt_scores[48];
+    uint8_t bits[ZC_WFA_MAX_N];
+    uint64_t queries = 0ULL;
+    size_t d, i, j, y_idx, x_idx;
+    size_t beam = (2u * max_k < MAX_BEAM) ? (2u * max_k) : MAX_BEAM;
+
+    if (fn == NULL || out_res == NULL || n == 0u || n > 63u ||
+        max_k == 0u || max_k > 8u || mod_p < 3ULL || mod_p >= (1ULL << 31u)) {
+        return ZC_WFA_ERR_INVALID_ARG;
+    }
+
+    memset(out_res, 0, sizeof(*out_res));
+    out_res->cert = ZC_WFA_CERT_EMPIRICAL_ONLY;
+    cur_masks[0] = 0ULL;
+
+    /* Level-by-level Kushilevitz-Mansour prefix splitting on bits 0 .. n-1. */
+    for (d = 0u; d < n; ++d) {
+        size_t n_cand = 0u;
+        uint64_t pref_mask = ((d + 1u) == 64u) ? ~0ULL : ((1ULL << (d + 1u)) - 1ULL);
+        uint64_t suf_mask = ~pref_mask;
+        uint64_t bit_d = 1ULL << d;
+        size_t ci;
+
+        /* Pre-sample suffixes y and two independent prefix batches x_A, x_B for this level. */
+        uint64_t ys[20];
+        uint64_t xA[20][16];
+        uint64_t xB[20][16];
+        int64_t fA[20][16];
+        int64_t fB[20][16];
+
+        for (y_idx = 0u; y_idx < MY; ++y_idx) {
+            uint64_t y = zc_wfa_splitmix64(&rng) & suf_mask;
+            ys[y_idx] = y;
+            for (x_idx = 0u; x_idx < MX; ++x_idx) {
+                uint64_t xa = zc_wfa_splitmix64(&rng) & pref_mask;
+                uint64_t xb = zc_wfa_splitmix64(&rng) & pref_mask;
+                uint64_t full_a = xa | y;
+                uint64_t full_b = xb | y;
+                xA[y_idx][x_idx] = xa;
+                xB[y_idx][x_idx] = xb;
+                zc_wfa_u64_to_bits(full_a, bits, n);
+                fA[y_idx][x_idx] = zc_wfa_to_signed(fn(bits, n), mod_p);
+                zc_wfa_u64_to_bits(full_b, bits, n);
+                fB[y_idx][x_idx] = zc_wfa_to_signed(fn(bits, n), mod_p);
+                queries += 2ULL;
+            }
+        }
+
+        for (ci = 0u; ci < cur_len; ++ci) {
+            uint64_t b;
+            for (b = 0ULL; b < 2ULL; ++b) {
+                uint64_t cand = cur_masks[ci] | (b ? bit_d : 0ULL);
+                int64_t score = 0;
+                for (y_idx = 0u; y_idx < MY; ++y_idx) {
+                    int64_t ga = 0;
+                    int64_t gb = 0;
+                    for (x_idx = 0u; x_idx < MX; ++x_idx) {
+                        ga += zc_wfa_parity_sign_u64(cand, xA[y_idx][x_idx]) * fA[y_idx][x_idx];
+                        gb += zc_wfa_parity_sign_u64(cand, xB[y_idx][x_idx]) * fB[y_idx][x_idx];
+                    }
+                    score += ga * gb;
+                }
+                if (score > 0 && n_cand < 48u) {
+                    nxt_masks[n_cand] = cand;
+                    nxt_scores[n_cand] = score;
+                    ++n_cand;
+                }
+            }
+        }
+
+        if (n_cand == 0u) {
+            out_res->num_terms = 0u;
+            out_res->total_sum_mod = 0ULL;
+            out_res->queries_used = queries;
+            return ZC_WFA_ERR_NOT_LOW_RANK;
+        }
+
+        /* Sort descending by unbiased Parseval cross-energy score and keep top `beam`. */
+        for (i = 0u; i < n_cand; ++i) {
+            size_t best = i;
+            for (j = i + 1u; j < n_cand; ++j) {
+                if (nxt_scores[j] > nxt_scores[best]) best = j;
+            }
+            if (best != i) {
+                uint64_t tm = nxt_masks[i];
+                int64_t ts = nxt_scores[i];
+                nxt_masks[i] = nxt_masks[best];
+                nxt_scores[i] = nxt_scores[best];
+                nxt_masks[best] = tm;
+                nxt_scores[best] = ts;
+            }
+        }
+        cur_len = (n_cand < beam) ? n_cand : beam;
+        for (i = 0u; i < cur_len; ++i) {
+            cur_masks[i] = nxt_masks[i];
+        }
+        (void)ys;
+    }
+
+    /* Exact linear solve over F_p for the surviving candidate masks (up to cur_len). */
+    {
+        uint64_t mat[ZC_WFA_MAX_RANK * ZC_WFA_MAX_RANK];
+        uint64_t inv_mat[ZC_WFA_MAX_RANK * ZC_WFA_MAX_RANK];
+        uint64_t rhs[ZC_WFA_MAX_RANK];
+        size_t attempt;
+        int solved = 0;
+
+        if (cur_len > ZC_WFA_MAX_RANK) {
+            return ZC_WFA_ERR_NOT_LOW_RANK;
+        }
+
+        for (attempt = 0u; attempt < 8u && !solved; ++attempt) {
+            for (i = 0u; i < cur_len; ++i) {
+                uint64_t xs = zc_wfa_splitmix64(&rng) & ((1ULL << n) - 1ULL);
+                zc_wfa_u64_to_bits(xs, bits, n);
+                rhs[i] = fn(bits, n) % mod_p;
+                ++queries;
+                for (j = 0u; j < cur_len; ++j) {
+                    mat[i * cur_len + j] =
+                        (zc_wfa_parity_sign_u64(cur_masks[j], xs) > 0) ? 1ULL : (mod_p - 1ULL);
+                }
+            }
+            if (zc_wfa_invert_mat_mod(mat, cur_len, mod_p, inv_mat)) {
+                solved = 1;
+            }
+        }
+        if (!solved) {
+            return ZC_WFA_ERR_NOT_LOW_RANK;
+        }
+
+        /* Extract nonzero terms. */
+        out_res->num_terms = 0u;
+        for (i = 0u; i < cur_len; ++i) {
+            uint64_t acc = 0ULL;
+            int64_t sc;
+            for (j = 0u; j < cur_len; ++j) {
+                acc = zc_wfa_add_mod(acc, zc_wfa_mul_mod(inv_mat[i * cur_len + j], rhs[j], mod_p), mod_p);
+            }
+            sc = zc_wfa_to_signed(acc, mod_p);
+            if (sc != 0) {
+                out_res->terms[out_res->num_terms].mask = cur_masks[i];
+                out_res->terms[out_res->num_terms].coeff = sc;
+                ++out_res->num_terms;
+            }
+        }
+    }
+
+    if (out_res->num_terms > max_k) {
+        return ZC_WFA_ERR_NOT_LOW_RANK;
+    }
+
+    /* Strict out-of-sample holdout verification on `holdout_k` fresh inputs. */
+    for (i = 0u; i < holdout_k; ++i) {
+        uint64_t xs = zc_wfa_splitmix64(&rng) & ((1ULL << n) - 1ULL);
+        uint64_t truth;
+        uint64_t pred;
+        zc_wfa_u64_to_bits(xs, bits, n);
+        truth = fn(bits, n) % mod_p;
+        pred = zc_wfa_eval_sparse_walsh(out_res->terms, out_res->num_terms, xs, mod_p);
+        ++queries;
+        if (pred != truth) {
+            return ZC_WFA_ERR_NOT_LOW_RANK;
+        }
+    }
+
+    /* Exact global sum = 2^n * c_0 (mod p). */
+    out_res->total_sum_mod = 0ULL;
+    for (i = 0u; i < out_res->num_terms; ++i) {
+        if (out_res->terms[i].mask == 0ULL) {
+            uint64_t c_mod = (out_res->terms[i].coeff >= 0)
+                ? ((uint64_t)out_res->terms[i].coeff % mod_p)
+                : (mod_p - ((uint64_t)(-out_res->terms[i].coeff) % mod_p)) % mod_p;
+            out_res->total_sum_mod = zc_wfa_mul_mod(
+                zc_wfa_pow_mod(2ULL, (uint64_t)n, mod_p), c_mod, mod_p);
+        }
+    }
+    out_res->queries_used = queries;
+    out_res->holdout_passed = holdout_k;
+    out_res->cert = ZC_WFA_CERT_EMPIRICAL_ONLY;
+    return ZC_WFA_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Bridge 3B [EXACT_ENUM n<=18]: Dense Full-Table Walsh-Hadamard Transform
+ *   (Queries ALL 2^n inputs; NOT sublinear. Use `zc_wfa_sparse_walsh_km_mod`
+ *    above for sublinear recovery on n up to 63 bits.)
  * ------------------------------------------------------------------------- */
 
 static inline zc_wfa_status_t zc_wfa_clifford_walsh_collapse_mod(

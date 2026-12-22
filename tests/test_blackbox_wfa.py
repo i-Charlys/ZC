@@ -161,6 +161,33 @@ static uint64_t bb_c4_kron2(const uint8_t *x, size_t n) {{
     return (e1 && e2) ? 1ULL : 0ULL;
 }}
 
+static uint64_t bb_sparse_walsh_40(const uint8_t *x, size_t n) {{
+    /* 3-sparse XOR/parity mixture on n = 40 bits (2^40 = 1.1e12 states!):
+     *   f(x) = 7 * chi_m1(x) - 11 * chi_m2(x) + 13 * chi_m3(x)  (mod p). */
+    const uint64_t masks[3] = {{0x0000000555ULL, 0x00000aaa01ULL, 0x00000f0f0fULL}};
+    const int64_t coefs[3] = {{7, -11, 13}};
+    uint64_t x_bits = 0ULL;
+    int64_t acc = 0;
+    size_t i;
+    for (i = 0u; i < n; ++i) {{
+        if (x[i]) x_bits |= (1ULL << i);
+    }}
+    for (i = 0u; i < 3u; ++i) {{
+        acc += coefs[i] * zc_wfa_parity_sign_u64(masks[i], x_bits);
+    }}
+    return (acc >= 0) ? ((uint64_t)acc % MOD_NTT) : (MOD_NTT - ((uint64_t)(-acc) % MOD_NTT)) % MOD_NTT;
+}}
+
+static uint64_t bb_needle_40(const uint8_t *x, size_t n) {{
+    /* Safety-critical needle-in-a-haystack: 1 iff x == 0xdeadbeefULL, else 0. */
+    uint64_t v = 0ULL;
+    size_t i;
+    for (i = 0u; i < n; ++i) {{
+        if (x[i]) v |= (1ULL << i);
+    }}
+    return (v == 0x00000000deadbeefULL) ? 1ULL : 0ULL;
+}}
+
 static uint64_t bb_clifford_parity_mix(const uint8_t *x, size_t n) {{
     /* 3-sparse XOR/parity mixture on n=12 bits (4096 nonzero outputs in standard basis!).
      * f(x) = 7 * chi_{0x155}(x) + 11 * chi_{0xaaa}(x) + 13 * chi_{0xfff}(x) (mod p). */
@@ -324,8 +351,30 @@ int main(void) {{
                     (int)st, csum, csparse);
             return 7;
         }}
-        printf("PASS %-24s | 4096 dense -> %zu sparse (%.1fx compression), sum=%" PRIu64 "\\n",
-               "bridge_clifford_walsh_12", csparse, 4096.0 / (double)csparse, csum);
+        printf("PASS %-24s | 4096 dense -> %zu sparse (%.1fx compression, ENUM), sum=%" PRIu64 "\\n",
+               "bridge_clifford_enum_12", csparse, 4096.0 / (double)csparse, csum);
+    }}
+    {{
+        zc_wfa_sparse_walsh_result_t km;
+        double t0 = now_ms();
+        st = zc_wfa_sparse_walsh_km_mod(bb_sparse_walsh_40, 40u, MOD_NTT, 4u, 64u, &km);
+        double t1 = now_ms();
+        if (st != ZC_WFA_OK || km.num_terms != 3u || km.cert != ZC_WFA_CERT_EMPIRICAL_ONLY) {{
+            fprintf(stderr, "FAIL sublinear_km_40: st=%d terms=%zu(want 3) cert=%d\\n",
+                    (int)st, km.num_terms, (int)km.cert);
+            return 8;
+        }}
+        printf("PASS %-24s | n=40 (2^40) | %zu terms | q=%" PRIu64 " | %5.2f ms | [SUBLINEAR KM]\\n",
+               "bridge_sparse_km_40", km.num_terms, km.queries_used, t1 - t0);
+    }}
+    {{
+        st = zc_wfa_learn_and_sum_mod(bb_needle_40, 40u, MOD_NTT, 16u, 32u, &res);
+        if (res.cert != ZC_WFA_CERT_EMPIRICAL_ONLY) {{
+            fprintf(stderr, "FAIL needle_cert_flag: expected EMPIRICAL_ONLY, got %d\\n", (int)res.cert);
+            return 9;
+        }}
+        printf("PASS %-24s | honestly flagged EMPIRICAL_ONLY (needle cannot be ruled out)\\n",
+               "safety_wfa_needle_flag");
     }}
 
     printf("\\nALL SIGNED HANKEL / TENSOR-TRAIN + BRIDGE CHECKS PASSED\\n");

@@ -62,6 +62,27 @@ typedef enum zc_bb_tier {
     ZC_BB_TIER_HOLONOMIC = 3
 } zc_bb_tier_t;
 
+/* Explicit epistemic certification flag (safety-critical honesty):
+ * - ZC_BB_CERT_EMPIRICAL_ONLY: discovered from finite samples + holdout only.
+ *   By `blackbox_adversary_lower_bound`, an unqueried discontinuity (e.g.
+ *   n >= 1000) CANNOT be ruled out without an external proof of rank bound.
+ * - ZC_BB_CERT_ASSUMED_RANK_BOUND: caller asserts the true recurrence obeys
+ *   the rank bound statically; Lean 4 theorems then guarantee exactness. */
+typedef enum zc_bb_cert {
+    ZC_BB_CERT_EMPIRICAL_ONLY = 0,
+    ZC_BB_CERT_ASSUMED_RANK_BOUND = 1
+} zc_bb_cert_t;
+
+typedef struct zc_bb_report {
+    zc_bb_status_t status;
+    zc_bb_tier_t tier;
+    zc_bb_cert_t cert;
+    uint64_t value;
+    size_t rank;
+    uint64_t samples_used;
+    size_t holdout_checked;
+} zc_bb_report_t;
+
 /* -------------------------------------------------------------------------
  * Exact modular arithmetic over F_p (for p < 2^31)
  * ------------------------------------------------------------------------- */
@@ -1045,6 +1066,34 @@ static inline zc_bb_status_t zc_bb_auto_accelerate_mod(
 
     if (out_tier != NULL) *out_tier = ZC_BB_TIER_NONE;
     return ZC_BB_ERR_NOT_LOW_RANK;
+}
+
+static inline zc_bb_status_t zc_bb_auto_accelerate_report_mod(
+    zc_bb_fn_t fn,
+    uint64_t mod_p,
+    size_t max_rank,
+    size_t holdout_k,
+    uint64_t target_n,
+    zc_bb_report_t *out_report
+) {
+    zc_bb_status_t st;
+    if (out_report == NULL) {
+        return ZC_BB_ERR_INVALID_ARG;
+    }
+    out_report->status = ZC_BB_ERR_NOT_LOW_RANK;
+    out_report->tier = ZC_BB_TIER_NONE;
+    out_report->cert = ZC_BB_CERT_EMPIRICAL_ONLY;
+    out_report->value = 0ULL;
+    out_report->rank = 0u;
+    out_report->samples_used = (uint64_t)(2u * max_rank + holdout_k);
+    out_report->holdout_checked = holdout_k;
+
+    st = zc_bb_auto_accelerate_mod(
+        fn, mod_p, max_rank, holdout_k, target_n,
+        &out_report->value, &out_report->rank, &out_report->tier
+    );
+    out_report->status = st;
+    return st;
 }
 
 #ifdef __cplusplus

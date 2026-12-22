@@ -176,7 +176,8 @@ def discover_higher_order_laws(gens: dict[str, Mat], mod: int = MOD_P) -> list[s
                     for xc, xk in zip(flat_c, flat_k):
                         if xk != 0:
                             sc = (xc * pow(xk, mod - 2, mod)) % mod
-                            c_str = "" if sc == 1 else ("-" if sc == mod - 1 else f"{sc}*")
+                            neg = sc - mod if sc > mod - 1024 else None
+                            c_str = "" if sc == 1 else ("-" if sc == mod - 1 else (f"{neg}*" if neg is not None else f"{sc}*"))
                             laws.append(f"  [BRACKET]     [{a}, {b}] = {c_str}{k}")
                             break
                     break
@@ -234,15 +235,26 @@ def superoptimize_word(
 
 
 def fmt_proj(scalar: int, word: list[str], mod: int = MOD_P) -> str:
+    scalar %= mod
     if scalar == 0:
         return "0"
     if scalar == 1:
         p = ""
-    elif scalar == mod - 1:
-        p = "-"
+    elif scalar > mod - 1024:
+        neg = scalar - mod  # e.g. mod - 2 -> -2
+        p = "-" if neg == -1 else f"{neg}*"
     else:
         p = f"{scalar}*"
     return f"{p}{' * '.join(word) if word else 'I'}"
+
+
+def learn_opaque_operator_matrix(op_fn, dim: int, mod: int = MOD_P) -> Mat:
+    """Black-box matrix extraction: probes ONLY `op_fn(e_j)` (ZERO matrix access!)."""
+    cols = []
+    for j in range(dim):
+        ej = [1 if i == j else 0 for i in range(dim)]
+        cols.append([x % mod for x in op_fn(ej)])
+    return [[cols[j][i] for j in range(dim)] for i in range(dim)]
 
 
 def main() -> None:
@@ -304,6 +316,20 @@ def main() -> None:
     sc, min_w, explored = superoptimize_word(quat, w_q, max_depth=4)
     assert mat_scale(sc, eval_word(quat, min_w)) == eval_word(quat, w_q)
     print(f"  Superopt: {len(w_q)} ops -> {len(min_w)} ops ({fmt_proj(sc, min_w)}) [{explored} states]")
+
+    print("\n=== 4. CLOSED-LOOP FROM OPAQUE FUNCTIONS (ZERO MATRICES PASSED!) ===")
+    # Only Python lambdas/functions are given — NO matrices!
+    opaque_ops = {
+        "X": lambda v: [v[1], v[0]],
+        "Z": lambda v: [v[0], (MOD_P - v[1]) % MOD_P],
+        "H": lambda v: [(v[0] + v[1]) % MOD_P, (v[0] - v[1]) % MOD_P],
+    }
+    learned = {name: learn_opaque_operator_matrix(fn, 2) for name, fn in opaque_ops.items()}
+    for line in discover_higher_order_laws(learned):
+        print(line)
+    sc, min_w, explored = superoptimize_word(learned, w_cl, max_depth=4)
+    assert mat_scale(sc, eval_word(learned, min_w)) == eval_word(learned, w_cl)
+    print(f"  Closed-loop Superopt: 9 ops -> {len(min_w)} ops ({fmt_proj(sc, min_w)}) [{explored} states]")
 
     print("\nALL SELF-SUPEROPTIMIZER & O(1) GOOGOL-LOOP CHECKS PASSED.")
 

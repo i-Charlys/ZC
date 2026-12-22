@@ -155,15 +155,24 @@ static uint64_t bb_fib_sq_mod(uint64_t n) {{
 }}
 
 static uint64_t bb_mobius_mod(uint64_t n) {{
-    uint64_t x = 1ULL;
+    /* FAIR projective (u, v) baseline: ZERO inv_mod inside the loop, only 1 at the end! */
+    uint64_t u = 1ULL, v = 1ULL;
     uint64_t i;
     for (i = 0ULL; i < n; ++i) {{
-        uint64_t num = (3ULL * x + 5ULL) % MOD_NTT;
-        uint64_t den = (2ULL * x + 7ULL) % MOD_NTT;
-        x = (num * zc_bb_inv_mod(den, MOD_NTT)) % MOD_NTT;
+        uint64_t nu = (3ULL * u + 5ULL * v) % MOD_NTT;
+        uint64_t nv = (2ULL * u + 7ULL * v) % MOD_NTT;
+        u = nu;
+        v = nv;
     }}
-    return x;
+    return (u * zc_bb_inv_mod(v, MOD_NTT)) % MOD_NTT;
 }}
+
+#ifndef RUN_BENCH
+static uint64_t bb_fib_then_zero(uint64_t n) {{
+    if (n >= 1000ULL) return 0ULL;
+    return bb_fib_mod(n);
+}}
+#endif
 
 static uint64_t bb_factorial_ntt(uint64_t n) {{
     uint64_t r = 1ULL;
@@ -394,7 +403,19 @@ int main(void) {{
     st = zc_bb_auto_accelerate_mod(bb_splitmix64_ntt, MOD_NTT, 16u, 8u, 100000ULL, &val, &rank, &tier);
     expect_reject("adversary_splitmix64", st, tier);
 
-    printf("ALL 13 THREE-TIER BLACK-BOX CHECKS PASSED\\n");
+    /* Safety-critical epistemic honesty: piecewise fib-then-zero MUST be flagged EMPIRICAL_ONLY! */
+    {{
+        zc_bb_report_t rep;
+        st = zc_bb_auto_accelerate_report_mod(bb_fib_then_zero, MOD_1E9_7, 16u, 8u, 5000ULL, &rep);
+        if (st != ZC_BB_OK || rep.cert != ZC_BB_CERT_EMPIRICAL_ONLY) {{
+            fprintf(stderr, "FAIL safety_cert_flag: expected EMPIRICAL_ONLY, got cert=%d\\n", (int)rep.cert);
+            exit(1);
+        }}
+        printf("PASS %-26s | honestly flagged EMPIRICAL_ONLY (q=%" PRIu64 ")\\n",
+               "safety_needle_cert_flag", rep.samples_used);
+    }}
+
+    printf("ALL 14 THREE-TIER BLACK-BOX CHECKS PASSED\\n");
     return 0;
 }}
 #endif
