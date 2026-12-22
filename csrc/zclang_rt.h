@@ -262,31 +262,77 @@ static inline void zc_rt_lifo_init(
     arr->cap       = cap;
 }
 
-static inline void zc_rt_lifo_push(ZcRtLifoArray *arr, const void *elem) {
+static inline void zc_rt_lifo_push_sz(ZcRtLifoArray *arr, const void *elem, size_t esz) {
     if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
         if (ZC_RT_UNLIKELY(arr->len >= arr->cap)) {
             zc_rt_trap("lifo_push capacity overflow", (uint64_t)arr->len, (uint64_t)arr->cap);
         }
-        memcpy(arr->stack_data + (size_t)arr->len * (size_t)arr->elem_size, elem, (size_t)arr->elem_size);
+        memcpy(arr->stack_data + (size_t)arr->len * esz, elem, esz);
         arr->len++;
         return;
     }
-    if (!arr || !arr->rs || !elem) {
+    if (ZC_RT_UNLIKELY(!arr || !arr->rs || !elem)) {
         zc_rt_trap("lifo_push invalid arg", 0u, 0u);
     }
     ZcRdStatus st = zc_dps_validate_cursor(arr->rs, &arr->cur);
-    if (st != ZC_RD_OK) {
+    if (ZC_RT_UNLIKELY(st != ZC_RD_OK)) {
         zc_rt_trap("lifo_push inactive/stale cursor", (uint64_t)(int64_t)st, 0u);
     }
-    if (arr->len >= arr->cap) {
+    if (ZC_RT_UNLIKELY(arr->len >= arr->cap)) {
         zc_rt_trap("lifo_push capacity overflow", (uint64_t)arr->len, (uint64_t)arr->cap);
     }
     size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
                   (size_t)arr->cur.start_off;
-    size_t off  = base + (size_t)arr->len * (size_t)arr->elem_size;
-    memcpy(arr->rs->buf + off, elem, (size_t)arr->elem_size);
+    size_t off  = base + (size_t)arr->len * esz;
+    memcpy(arr->rs->buf + off, elem, esz);
     arr->len++;
-    arr->cur.cur_off = arr->cur.start_off + arr->len * arr->elem_size;
+    arr->cur.cur_off = arr->cur.start_off + arr->len * (uint32_t)esz;
+}
+
+typedef struct {
+    uint8_t *data;
+    uint32_t len;
+    uint32_t cap;
+    bool     valid;
+} ZcRtLifoPushView;
+
+static inline ZcRtLifoPushView zc_rt_lifo_push_begin(ZcRtLifoArray *arr) {
+    ZcRtLifoPushView v;
+    v.data  = NULL;
+    v.len   = 0u;
+    v.cap   = 0u;
+    v.valid = false;
+    if (ZC_RT_UNLIKELY(!arr || arr->elem_size == 0u)) return v;
+    if (ZC_RT_LIKELY(arr->stack_data != NULL)) {
+        v.data  = arr->stack_data;
+        v.len   = arr->len;
+        v.cap   = arr->cap;
+        v.valid = true;
+        return v;
+    }
+    if (ZC_RT_UNLIKELY(!arr->rs)) return v;
+    if (ZC_RT_UNLIKELY(zc_dps_validate_cursor(arr->rs, &arr->cur) != ZC_RD_OK)) return v;
+    size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
+                  (size_t)arr->cur.start_off;
+    v.data  = arr->rs->buf + base;
+    v.len   = arr->len;
+    v.cap   = arr->cap;
+    v.valid = true;
+    return v;
+}
+
+static inline void zc_rt_lifo_push_commit(ZcRtLifoArray *arr, uint32_t new_len) {
+    arr->len = new_len;
+    if (arr->stack_data == NULL) {
+        arr->cur.cur_off = arr->cur.start_off + new_len * arr->elem_size;
+    }
+}
+
+static inline void zc_rt_lifo_push(ZcRtLifoArray *arr, const void *elem) {
+    if (ZC_RT_UNLIKELY(!arr)) {
+        zc_rt_trap("lifo_push invalid arg", 0u, 0u);
+    }
+    zc_rt_lifo_push_sz(arr, elem, (size_t)arr->elem_size);
 }
 
 static inline void zc_rt_lifo_pop(ZcRtLifoArray *arr, void *out_elem) {

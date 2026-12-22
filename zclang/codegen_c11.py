@@ -408,6 +408,18 @@ class _HoistedArrayInfo:
     is_byte_ptr: bool = False
 
 
+@dataclass
+class _HoistedPushInfo:
+    zc_name: str
+    var_c_name: str
+    arr_ptr_c: str
+    elem_c: str
+    ptr_c: str
+    len_c: str
+    cap_c: str
+    cap_checked: bool
+
+
 class _GuardState:
     """Flow-sensitive sound bounds & length facts for guard-dominated elimination."""
 
@@ -429,6 +441,8 @@ class _GuardState:
         self.disjoint_pairs: Set[Tuple[str, str]] = set()
         # Inductive loop nonnegativity invariants: c_names proven >= 0 across the active loop body
         self.nonneg_invariants: Set[str] = set()
+        # Sound per-array element value bounds: arr_c_name -> (lo, hi), or None if empty-initialized
+        self.arr_elem_bounds: Dict[str, Optional[Tuple[int, int]]] = {}
 
     def copy(self) -> _GuardState:
         g = _GuardState()
@@ -449,11 +463,13 @@ class _GuardState:
         }
         g.disjoint_pairs = set(self.disjoint_pairs)
         g.nonneg_invariants = set(self.nonneg_invariants)
+        g.arr_elem_bounds = dict(self.arr_elem_bounds)
         return g
 
     def invalidate_var(self, c_name: str) -> None:
         self.var_bounds.pop(c_name, None)
         self.arr_min_len.pop(c_name, None)
+        self.arr_elem_bounds.pop(c_name, None)
         self.len_aliases.pop(c_name, None)
         for k in [k for k, v in self.len_aliases.items() if v == c_name]:
             del self.len_aliases[k]
@@ -536,6 +552,20 @@ class _GuardState:
         prev = self.arr_min_len.get(arr_c, 0)
         if min_l > prev:
             self.arr_min_len[arr_c] = min_l
+
+    def record_arr_elem_write(
+        self, arr_c: str, rng: Optional[Tuple[int, Optional[int]]]
+    ) -> None:
+        if arr_c not in self.arr_elem_bounds:
+            return
+        if rng is None or rng[1] is None:
+            self.arr_elem_bounds.pop(arr_c, None)
+            return
+        cur = self.arr_elem_bounds[arr_c]
+        if cur is None:
+            self.arr_elem_bounds[arr_c] = (rng[0], rng[1])
+        else:
+            self.arr_elem_bounds[arr_c] = (min(cur[0], rng[0]), max(cur[1], rng[1]))
 
     def add_expr_margin(
         self, canon_key: Any, arr_c: str, margin: int, deps: FrozenSet[str]
@@ -778,6 +808,7 @@ class _C11Codegen:
         self._in_parallel_branch: bool = False
         self._parallel_depth: int = 0
         self._hoisted_arrays: Dict[str, _HoistedArrayInfo] = {}
+        self._hoisted_push_arrays: Dict[str, _HoistedPushInfo] = {}
         self._hoisted_soa_fields: Dict[Tuple[str, str], _HoistedArrayInfo] = {}
         self._mmu_hoisted_ptrs: Dict[int, Tuple[str, str, int, int]] = {}
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
@@ -4775,6 +4806,7 @@ class _C11Codegen:
         if fn_line_dir is not None and fdef.span is not None:
             self._last_line_directive = (fdef.span.file, fdef.span.start_line)
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._mmu_hoisted_ptrs = {}
         self._loop_var_ranges = {}
@@ -7122,7 +7154,7 @@ class _C11Codegen:
                 for el in init_elems:
                     etmp = self._fresh_tmp("el")
                     self._emit_line(f"{elem_c} {etmp} = {el};")
-                    self._emit_line(f"zc_rt_lifo_push(&{c_name}, &{etmp});")
+                    self._emit_line(f"zc_rt_lifo_push_sz(&{c_name}, &{etmp}, sizeof({elem_c}));")
             else:
                 reg_expr = (
                     self._fn_caller_reg_var
@@ -7136,7 +7168,7 @@ class _C11Codegen:
                 for el in init_elems:
                     etmp = self._fresh_tmp("el")
                     self._emit_line(f"{elem_c} {etmp} = {el};")
-                    self._emit_line(f"zc_rt_lifo_push(&{c_name}, &{etmp});")
+                    self._emit_line(f"zc_rt_lifo_push_sz(&{c_name}, &{etmp}, sizeof({elem_c}));")
                 self._cleanup_stack[-1].append(_ScopeCleanup(kind="lifo", c_expr=c_name))
 
         elif sc_cls == StorageClass.BIPOLAR:
@@ -7260,6 +7292,15 @@ class _C11Codegen:
                 is_mut=bind.is_mut,
             )
         )
+        if is_int_type(ty.elem):
+            if isinstance(init_expr, VarArrayNewExpr):
+                self._guard_state.arr_elem_bounds[c_name] = None
+            elif isinstance(init_expr, (VarArrayLitExpr, ArrayLitExpr)):
+                self._guard_state.arr_elem_bounds[c_name] = None
+                for e_init in init_expr.elems:
+                    self._guard_state.record_arr_elem_write(
+                        c_name, self._eval_guarded_const_range(e_init)
+                    )
 
     @staticmethod
     def _is_zero_lit_expr(expr: Expr) -> bool:
@@ -7895,6 +7936,14 @@ class _C11Codegen:
             lo = max(t_lo, g[0])
             hi = min(t_hi, g[1]) if g[1] is not None else t_hi
             return (lo, hi)
+
+        if isinstance(expr, IndexExpr) and isinstance(expr.target, IdentExpr):
+            vb = self._lookup_var(expr.target.name)
+            if vb is not None:
+                eb = self._guard_state.arr_elem_bounds.get(vb.c_name)
+                if eb is not None:
+                    return (max(t_lo, eb[0]), min(t_hi, eb[1]))
+            return (t_lo, t_hi)
 
         if isinstance(expr, CastExpr):
             src_ty = self.tc.type_of(expr.expr)
@@ -13341,62 +13390,12 @@ class _C11Codegen:
                 const_lo,
                 (const_hi if stmt.inclusive else const_hi - 1) if const_hi is not None else None,
             )
-        # Prove inductive accumulator bounds for simple constant-range `for` loops
-        # (`acc = acc + rhs` / `acc = acc - rhs`) so safe signed arithmetic elides trap checks.
-        if (
-            const_lo is not None
-            and const_hi is not None
-            and stmt.body.tail_expr is None
-            and len(stmt.body.stmts) == 1
-        ):
-            n_iters = (const_hi - const_lo) + (1 if stmt.inclusive else 0)
-            s0 = stmt.body.stmts[0]
-            if (
-                n_iters >= 0
-                and isinstance(s0, AssignStmt)
-                and isinstance(s0.target, IdentExpr)
-                and s0.target.name != stmt.var
-            ):
-                acc_vb = self._lookup_var(s0.target.name)
-                if acc_vb is not None and is_int_type(acc_vb.ty) and isinstance(acc_vb.ty, PrimTy):
-                    acc_ii = parse_int_prim_name(acc_vb.ty.name)
-                    acc_bounds_ty = _INT_TYPE_BOUNDS.get(acc_vb.ty.name)
-                    if acc_ii is not None and acc_ii[0] and acc_bounds_ty is not None:
-                        init_b = pre_for_gs.var_bounds.get(acc_vb.c_name)
-                        step_op: Optional[str] = None
-                        step_rhs: Optional[Expr] = None
-                        if (
-                            s0.op in (None, "=")
-                            and isinstance(s0.value, BinExpr)
-                            and s0.value.op in ("+", "-")
-                            and isinstance(s0.value.left, IdentExpr)
-                            and s0.value.left.name == s0.target.name
-                        ):
-                            step_op = s0.value.op
-                            step_rhs = s0.value.right
-                        elif s0.op in ("+=", "-="):
-                            step_op = s0.op[0]
-                            step_rhs = s0.value
-                        if (
-                            init_b is not None
-                            and init_b[1] is not None
-                            and step_op is not None
-                            and step_rhs is not None
-                            and s0.target.name not in self._collect_free_vars(step_rhs, set())
-                        ):
-                            rr = self._eval_guarded_const_range(step_rhs)
-                            if rr is not None and rr[1] is not None:
-                                r_lo, r_hi = rr
-                                if step_op == "-":
-                                    r_lo, r_hi = -r_hi, -r_lo
-                                t_lo, t_hi = acc_bounds_ty
-                                # Bound valid before AND after each iteration (conservative: n_iters steps).
-                                end_lo = init_b[0] + n_iters * min(0, r_lo)
-                                end_hi = init_b[1] + n_iters * max(0, r_hi)
-                                if t_lo <= end_lo and end_hi <= t_hi:
-                                    # Also verify the final step `end_hi + max(0, r_hi)` fits so `_is_proved_no_signed_overflow` succeeds cleanly.
-                                    if t_lo <= end_lo + min(0, r_lo) and end_hi + max(0, r_hi) <= t_hi:
-                                        self._guard_state.refine_bound(acc_vb.c_name, end_lo, end_hi)
+        # Prove inductive accumulator bounds & preserve array element bounds for constant-range `for` loops
+        # so safe signed arithmetic elides trap checks (both inside the loop and after it).
+        if const_lo is not None and const_hi is not None:
+            self._analyze_for_loop_bounds_and_arrays(
+                stmt, const_lo, const_hi, pre_for_gs, saved_gs
+            )
         # Brique 9: Add exact affine loop bounds `start <= c_var <= end - 1` (or `<= end` if inclusive)
         s_aff = self._extract_affine(stmt.start)
         e_aff = self._extract_affine(stmt.end)
@@ -13459,22 +13458,674 @@ class _C11Codegen:
             ) and not self._try_emit_unused_var_countdown_for_loop(
                 stmt, const_lo, const_hi, frame, start_tmp, end_tmp
             ):
-                self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
-                self._indent += 1
-                self._loop_frames.append(frame)
-                try:
-                    self._emit_block_expr(stmt.body, expect_unit=True)
-                finally:
-                    self._loop_frames.pop()
-                if frame.cont_used:
-                    self._emit_line(f"{frame.cont_label}: ;")
-                self._indent -= 1
-                self._emit_line("}")
+                push_hoists = self._collect_hoistable_lifo_push_arrays(
+                    stmt, const_lo, const_hi
+                )
+                if push_hoists:
+                    self._emit_line(f"if ({start_tmp} < {end_tmp}) {{")
+                    self._indent += 1
+                    saved_push = dict(self._hoisted_push_arrays)
+                    active_hoists: List[_HoistedPushInfo] = []
+                    n_const_iters = (
+                        (const_hi - const_lo)
+                        if (const_lo is not None and const_hi is not None and const_hi >= const_lo)
+                        else None
+                    )
+                    for ph_vb, max_pushes_per_iter, elem_c in push_hoists:
+                        arr_ptr = self._var_ptr_expr(ph_vb)
+                        pv_tmp = self._fresh_tmp("hpv")
+                        ptr_tmp = self._fresh_tmp("hpp")
+                        len_tmp = self._fresh_tmp("hpl")
+                        self._emit_line(f"ZcRtLifoPushView {pv_tmp} = zc_rt_lifo_push_begin({arr_ptr});")
+                        self._emit_line(
+                            f"if (ZC_RT_UNLIKELY(!{pv_tmp}.valid)) {{ zc_rt_trap(\"lifo_push inactive/stale cursor\", 0u, 0u); }}"
+                        )
+                        self._emit_line(f"uint8_t * ZC_RESTRICT {ptr_tmp} = {pv_tmp}.data;")
+                        self._emit_line(f"uint32_t {len_tmp} = {pv_tmp}.len;")
+                        cap_checked = False
+                        if (
+                            n_const_iters is not None
+                            and max_pushes_per_iter is not None
+                            and n_const_iters * max_pushes_per_iter <= 0xFFFFFFFF
+                        ):
+                            total_need = n_const_iters * max_pushes_per_iter
+                            self._emit_line(
+                                f"if (ZC_RT_UNLIKELY((uint64_t){len_tmp} + {total_need}ULL > (uint64_t){pv_tmp}.cap)) {{ "
+                                f"zc_rt_trap(\"lifo_push capacity overflow\", (uint64_t){len_tmp}, (uint64_t){pv_tmp}.cap); }}"
+                            )
+                            cap_checked = True
+                        hp_info = _HoistedPushInfo(
+                            zc_name=ph_vb.zc_name,
+                            var_c_name=ph_vb.c_name,
+                            arr_ptr_c=arr_ptr,
+                            elem_c=elem_c,
+                            ptr_c=ptr_tmp,
+                            len_c=len_tmp,
+                            cap_c=f"{pv_tmp}.cap",
+                            cap_checked=cap_checked,
+                        )
+                        self._hoisted_push_arrays[ph_vb.c_name] = hp_info
+                        active_hoists.append(hp_info)
+                    self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+                    self._indent += 1
+                    self._loop_frames.append(frame)
+                    try:
+                        self._emit_block_expr(stmt.body, expect_unit=True)
+                    finally:
+                        self._loop_frames.pop()
+                        self._hoisted_push_arrays = saved_push
+                    if frame.cont_used:
+                        self._emit_line(f"{frame.cont_label}: ;")
+                    self._indent -= 1
+                    self._emit_line("}")
+                    for hp_info in active_hoists:
+                        self._emit_line(f"zc_rt_lifo_push_commit({hp_info.arr_ptr_c}, {hp_info.len_c});")
+                    self._indent -= 1
+                    self._emit_line("}")
+                else:
+                    self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+                    self._indent += 1
+                    self._loop_frames.append(frame)
+                    try:
+                        self._emit_block_expr(stmt.body, expect_unit=True)
+                    finally:
+                        self._loop_frames.pop()
+                    if frame.cont_used:
+                        self._emit_line(f"{frame.cont_label}: ;")
+                    self._indent -= 1
+                    self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _analyze_for_loop_bounds_and_arrays(
+        self,
+        stmt: ForStmt,
+        const_lo: int,
+        const_hi: int,
+        pre_for_gs: _GuardState,
+        saved_gs: _GuardState,
+    ) -> None:
+        """Prove inductive accumulator bounds & preserve array element bounds for constant-range `for` loops."""
+        n_iters = (const_hi - const_lo) + (1 if stmt.inclusive else 0)
+        if n_iters < 0:
+            return
+
+        mut_names, _ = self._collect_mutated_in_block(stmt.body)
+        if not mut_names:
+            return
+
+        # Candidate outer signed-integer accumulators with finite pre-loop bounds
+        outer_accs: Dict[str, Tuple[_VarBinding, Tuple[int, int], Tuple[int, int]]] = {}
+        # Candidate outer tracked integer VarArrays
+        outer_arrs: Dict[str, Tuple[_VarBinding, Optional[Tuple[int, int]]]] = {}
+        for nm in mut_names:
+            if nm == stmt.var:
+                continue
+            vb = self._lookup_var(nm)
+            if vb is None or vb.is_pointer_param:
+                continue
+            if is_int_type(vb.ty) and isinstance(vb.ty, PrimTy):
+                ii = parse_int_prim_name(vb.ty.name)
+                ty_b = _INT_TYPE_BOUNDS.get(vb.ty.name)
+                init_b = pre_for_gs.var_bounds.get(vb.c_name)
+                if (
+                    ii is not None
+                    and ii[0]
+                    and ty_b is not None
+                    and init_b is not None
+                    and init_b[1] is not None
+                ):
+                    outer_accs[nm] = (vb, (init_b[0], init_b[1]), ty_b)
+            elif isinstance(vb.ty, VarArrayTy) and is_int_type(vb.ty.elem):
+                if vb.c_name in pre_for_gs.arr_elem_bounds:
+                    outer_arrs[nm] = (vb, pre_for_gs.arr_elem_bounds[vb.c_name])
+
+        if not outer_accs and not outer_arrs:
+            return
+
+        def _eval_rng(
+            expr: Expr,
+            lvars: Dict[str, Tuple[int, int]],
+            larrs: Dict[str, Optional[Tuple[int, int]]],
+            depth: int = 0,
+        ) -> Optional[Tuple[int, int]]:
+            ety = self.tc.type_of(expr)
+            if not is_int_type(ety) or not isinstance(ety, PrimTy):
+                return None
+            t_lo, t_hi = _INT_TYPE_BOUNDS[ety.name]
+            if depth > 8:
+                return (t_lo, t_hi)
+            cv = self._const_int_expr(expr)
+            if cv is not None and t_lo <= cv <= t_hi:
+                return (cv, cv)
+            if isinstance(expr, IdentExpr):
+                if expr.name in lvars:
+                    lo, hi = lvars[expr.name]
+                    return (max(t_lo, lo), min(t_hi, hi))
+                r = self._eval_guarded_const_range(expr)
+                if r is not None and r[1] is not None:
+                    return (r[0], r[1])
+                return (t_lo, t_hi)
+            if isinstance(expr, IndexExpr) and isinstance(expr.target, IdentExpr):
+                anm = expr.target.name
+                if anm in larrs:
+                    eb = larrs[anm]
+                    if eb is not None:
+                        return (max(t_lo, eb[0]), min(t_hi, eb[1]))
+                    return (t_lo, t_hi)
+                r = self._eval_guarded_const_range(expr)
+                if r is not None and r[1] is not None:
+                    return (r[0], r[1])
+                return (t_lo, t_hi)
+            if isinstance(expr, CastExpr):
+                src_ty = self.tc.type_of(expr.expr)
+                if is_int_type(src_ty):
+                    ir = _eval_rng(expr.expr, lvars, larrs, depth + 1)
+                    if ir is not None:
+                        if self._is_lossless_widening_cast(src_ty, ety) or (
+                            t_lo <= ir[0] and ir[1] <= t_hi
+                        ):
+                            return ir
+                return (t_lo, t_hi)
+            if isinstance(expr, BinExpr):
+                if expr.op == "&":
+                    rm = self._const_int_expr(expr.right)
+                    if rm is not None and 0 <= rm <= t_hi:
+                        return (0, min(rm, t_hi))
+                    lm = self._const_int_expr(expr.left)
+                    if lm is not None and 0 <= lm <= t_hi:
+                        return (0, min(lm, t_hi))
+                elif expr.op in ("+", "-"):
+                    lr = _eval_rng(expr.left, lvars, larrs, depth + 1)
+                    rr = _eval_rng(expr.right, lvars, larrs, depth + 1)
+                    if lr is not None and rr is not None:
+                        nlo = lr[0] + rr[0] if expr.op == "+" else lr[0] - rr[1]
+                        nhi = lr[1] + rr[1] if expr.op == "+" else lr[1] - rr[0]
+                        if t_lo <= nlo and nhi <= t_hi:
+                            return (nlo, nhi)
+                elif expr.op == "*":
+                    lr = _eval_rng(expr.left, lvars, larrs, depth + 1)
+                    rr = _eval_rng(expr.right, lvars, larrs, depth + 1)
+                    if lr is not None and rr is not None:
+                        prods = (lr[0] * rr[0], lr[0] * rr[1], lr[1] * rr[0], lr[1] * rr[1])
+                        nlo, nhi = min(prods), max(prods)
+                        if t_lo <= nlo and nhi <= t_hi:
+                            return (nlo, nhi)
+            r = self._eval_guarded_const_range(expr)
+            if r is not None and r[1] is not None:
+                return (r[0], r[1])
+            return (t_lo, t_hi)
+
+        def _union_opt_rng(
+            a: Optional[Tuple[int, int]], b: Optional[Tuple[int, int]]
+        ) -> Optional[Tuple[int, int]]:
+            if a is None:
+                return b
+            if b is None:
+                return a
+            return (min(a[0], b[0]), max(a[1], b[1]))
+
+        def _scan_expr_invalidations(
+            e: Optional[Expr],
+            bad_accs: Set[str],
+            bad_arrs: Set[str],
+            shadowed: Set[str],
+        ) -> None:
+            if e is None:
+                return
+            if isinstance(e, UnaryExpr) and e.op in ("&", "&mut"):
+                if isinstance(e.operand, IdentExpr) and e.operand.name not in shadowed:
+                    bad_accs.add(e.operand.name)
+                    bad_arrs.add(e.operand.name)
+                _scan_expr_invalidations(e.operand, bad_accs, bad_arrs, shadowed)
+            elif isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                is_push = ct is not None and ct.kind == "builtin" and ct.name == "push" and len(e.args) == 2
+                for idx_a, arg in enumerate(e.args):
+                    if is_push and idx_a == 0 and isinstance(arg, IdentExpr):
+                        continue
+                    if isinstance(arg, IdentExpr) and arg.name not in shadowed:
+                        bad_arrs.add(arg.name)
+                    _scan_expr_invalidations(arg, bad_accs, bad_arrs, shadowed)
+                _scan_expr_invalidations(e.callee, bad_accs, bad_arrs, shadowed)
+            elif isinstance(e, BinExpr):
+                _scan_expr_invalidations(e.left, bad_accs, bad_arrs, shadowed)
+                _scan_expr_invalidations(e.right, bad_accs, bad_arrs, shadowed)
+            elif isinstance(e, (UnaryExpr, CastExpr)):
+                sub = e.operand if isinstance(e, UnaryExpr) else e.expr
+                _scan_expr_invalidations(sub, bad_accs, bad_arrs, shadowed)
+            elif isinstance(e, IndexExpr):
+                _scan_expr_invalidations(e.target, bad_accs, bad_arrs, shadowed)
+                _scan_expr_invalidations(e.index, bad_accs, bad_arrs, shadowed)
+            elif isinstance(e, FieldExpr):
+                _scan_expr_invalidations(e.target, bad_accs, bad_arrs, shadowed)
+
+        def _analyze_block(
+            blk: Block,
+            lvars: Dict[str, Tuple[int, int]],
+            larrs: Dict[str, Optional[Tuple[int, int]]],
+            shadowed: Set[str],
+            bad_accs: Set[str],
+            bad_arrs: Set[str],
+        ) -> Tuple[Dict[str, Tuple[int, int]], Dict[str, Tuple[int, int]]]:
+            deltas: Dict[str, Tuple[int, int]] = {}
+            arr_pushes: Dict[str, Tuple[int, int]] = {}
+            cur_lvars = dict(lvars)
+            cur_larrs = dict(larrs)
+            cur_shad = set(shadowed)
+
+            def _add_delta(nm: str, d_lo: int, d_hi: int) -> None:
+                p_lo, p_hi = deltas.get(nm, (0, 0))
+                deltas[nm] = (p_lo + min(0, d_lo), p_hi + max(0, d_hi))
+
+            def _merge_push(nm: str, w_lo: int, w_hi: int) -> None:
+                if nm in arr_pushes:
+                    p_lo, p_hi = arr_pushes[nm]
+                    arr_pushes[nm] = (min(p_lo, w_lo), max(p_hi, w_hi))
+                else:
+                    arr_pushes[nm] = (w_lo, w_hi)
+
+            def _visit_stmt(s: Stmt) -> None:
+                if isinstance(s, LetStmt):
+                    _scan_expr_invalidations(s.init, bad_accs, bad_arrs, cur_shad)
+                    if isinstance(s.bind, IdentBind):
+                        bnm = s.bind.name
+                        cur_shad.add(bnm)
+                        cur_lvars.pop(bnm, None)
+                        cur_larrs.pop(bnm, None)
+                        if s.init is not None:
+                            ity = self.tc.type_of(s.init)
+                            if isinstance(ity, VarArrayTy) and is_int_type(ity.elem):
+                                if isinstance(s.init, VarArrayNewExpr):
+                                    cur_larrs[bnm] = None
+                                elif isinstance(s.init, (VarArrayLitExpr, ArrayLitExpr)):
+                                    eb_u: Optional[Tuple[int, int]] = None
+                                    ok_u = True
+                                    for el_e in s.init.elems:
+                                        er = _eval_rng(el_e, cur_lvars, cur_larrs)
+                                        if er is None:
+                                            ok_u = False
+                                            break
+                                        eb_u = _union_opt_rng(eb_u, er)
+                                    if ok_u:
+                                        cur_larrs[bnm] = eb_u
+                            elif is_int_type(ity):
+                                vr = _eval_rng(s.init, cur_lvars, cur_larrs)
+                                if vr is not None:
+                                    cur_lvars[bnm] = vr
+                    return
+
+                if isinstance(s, AssignStmt):
+                    _scan_expr_invalidations(s.value, bad_accs, bad_arrs, cur_shad)
+                    if isinstance(s.target, IdentExpr):
+                        tnm = s.target.name
+                        step_op: Optional[str] = None
+                        step_rhs: Optional[Expr] = None
+                        if (
+                            s.op in (None, "=")
+                            and isinstance(s.value, BinExpr)
+                            and s.value.op in ("+", "-")
+                            and isinstance(s.value.left, IdentExpr)
+                            and s.value.left.name == tnm
+                        ):
+                            step_op = s.value.op
+                            step_rhs = s.value.right
+                        elif s.op in ("+=", "-="):
+                            step_op = s.op[0]
+                            step_rhs = s.value
+                        if tnm not in cur_shad and tnm in outer_accs:
+                            if (
+                                step_op is not None
+                                and step_rhs is not None
+                                and tnm not in self._collect_free_vars(step_rhs, set())
+                            ):
+                                rr = _eval_rng(step_rhs, cur_lvars, cur_larrs)
+                                if rr is not None:
+                                    r_lo, r_hi = (-rr[1], -rr[0]) if step_op == "-" else rr
+                                    _add_delta(tnm, r_lo, r_hi)
+                                    return
+                            bad_accs.add(tnm)
+                        elif tnm in cur_shad and tnm in cur_lvars:
+                            if (
+                                step_op is not None
+                                and step_rhs is not None
+                                and tnm not in self._collect_free_vars(step_rhs, set())
+                            ):
+                                rr = _eval_rng(step_rhs, cur_lvars, cur_larrs)
+                                if rr is not None:
+                                    r_lo, r_hi = (-rr[1], -rr[0]) if step_op == "-" else rr
+                                    _add_delta(f"__loc:{tnm}", r_lo, r_hi)
+                                    c_lo, c_hi = cur_lvars[tnm]
+                                    cur_lvars[tnm] = (c_lo + r_lo, c_hi + r_hi)
+                                    return
+                            cur_lvars.pop(tnm, None)
+                        elif tnm not in cur_shad and tnm in outer_arrs:
+                            bad_arrs.add(tnm)
+                    elif isinstance(s.target, IndexExpr) and isinstance(s.target.target, IdentExpr):
+                        anm = s.target.target.name
+                        if anm not in cur_shad:
+                            bad_arrs.add(anm)
+                        else:
+                            cur_larrs.pop(anm, None)
+                    return
+
+                if isinstance(s, ExprStmt):
+                    e = s.expr
+                    if isinstance(e, RegionExpr):
+                        sub_d, sub_p = _analyze_block(
+                            e.body, cur_lvars, cur_larrs, cur_shad, bad_accs, bad_arrs
+                        )
+                        for k, (d_lo, d_hi) in sub_d.items():
+                            _add_delta(k, d_lo, d_hi)
+                        for k, (w_lo, w_hi) in sub_p.items():
+                            _merge_push(k, w_lo, w_hi)
+                        return
+                    if isinstance(e, Block):
+                        sub_d, sub_p = _analyze_block(
+                            e, cur_lvars, cur_larrs, cur_shad, bad_accs, bad_arrs
+                        )
+                        for k, (d_lo, d_hi) in sub_d.items():
+                            _add_delta(k, d_lo, d_hi)
+                        for k, (w_lo, w_hi) in sub_p.items():
+                            _merge_push(k, w_lo, w_hi)
+                        return
+                    if isinstance(e, IfExpr):
+                        _scan_expr_invalidations(e.cond, bad_accs, bad_arrs, cur_shad)
+                        th_d, th_p = _analyze_block(
+                            e.then_block, cur_lvars, cur_larrs, cur_shad, bad_accs, bad_arrs
+                        )
+                        el_d: Dict[str, Tuple[int, int]] = {}
+                        el_p: Dict[str, Tuple[int, int]] = {}
+                        if isinstance(e.else_branch, Block):
+                            el_d, el_p = _analyze_block(
+                                e.else_branch, cur_lvars, cur_larrs, cur_shad, bad_accs, bad_arrs
+                            )
+                        elif isinstance(e.else_branch, IfExpr):
+                            tmp_blk = Block(
+                                span=e.else_branch.span,
+                                stmts=[ExprStmt(span=e.else_branch.span, expr=e.else_branch)],
+                                tail_expr=None,
+                            )
+                            el_d, el_p = _analyze_block(
+                                tmp_blk, cur_lvars, cur_larrs, cur_shad, bad_accs, bad_arrs
+                            )
+                        for k in set(th_d.keys()) | set(el_d.keys()):
+                            t_lo, t_hi = th_d.get(k, (0, 0))
+                            e_lo, e_hi = el_d.get(k, (0, 0))
+                            _add_delta(k, min(t_lo, e_lo), max(t_hi, e_hi))
+                        for k in set(th_p.keys()) | set(el_p.keys()):
+                            if k in th_p:
+                                _merge_push(k, th_p[k][0], th_p[k][1])
+                            if k in el_p:
+                                _merge_push(k, el_p[k][0], el_p[k][1])
+                        # Invalidate local vars mutated inside conditional branches
+                        sub_muts, _ = self._collect_mutated_in_block(e.then_block)
+                        for sm in sub_muts:
+                            cur_lvars.pop(sm, None)
+                        return
+                    if isinstance(e, CallExpr):
+                        ct = self.tc.call_targets.get(id(e))
+                        if (
+                            ct is not None
+                            and ct.kind == "builtin"
+                            and ct.name == "push"
+                            and len(e.args) == 2
+                            and isinstance(e.args[0], IdentExpr)
+                        ):
+                            _scan_expr_invalidations(e.args[1], bad_accs, bad_arrs, cur_shad)
+                            anm = e.args[0].name
+                            vr = _eval_rng(e.args[1], cur_lvars, cur_larrs)
+                            if anm in cur_shad:
+                                if anm in cur_larrs:
+                                    if vr is None:
+                                        cur_larrs.pop(anm, None)
+                                    else:
+                                        cur_larrs[anm] = _union_opt_rng(cur_larrs[anm], vr)
+                            elif anm in outer_arrs:
+                                if vr is None:
+                                    bad_arrs.add(anm)
+                                else:
+                                    _merge_push(anm, vr[0], vr[1])
+                            return
+                    _scan_expr_invalidations(e, bad_accs, bad_arrs, cur_shad)
+                    return
+
+                if isinstance(s, ForStmt):
+                    i_lo = self._const_int_expr(s.start)
+                    i_hi = self._const_int_expr(s.end)
+                    i_muts, _ = self._collect_mutated_in_block(s.body)
+                    if i_lo is not None and i_hi is not None:
+                        n_in = (i_hi - i_lo) + (1 if s.inclusive else 0)
+                        if n_in >= 0:
+                            in_lvars = dict(cur_lvars)
+                            in_lvars[s.var] = (i_lo, i_hi if s.inclusive else i_hi - 1)
+                            in_shad = set(cur_shad)
+                            in_shad.add(s.var)
+                            in_larrs = dict(cur_larrs)
+                            sub_d, sub_p = _analyze_block(
+                                s.body, in_lvars, in_larrs, in_shad, bad_accs, bad_arrs
+                            )
+                            # Propagate inner local array pushes & inner local accumulator bounds
+                            for anm_l in list(cur_larrs.keys()):
+                                if anm_l in i_muts:
+                                    # Check if inner loop only pushed bounded values to anm_l
+                                    sub_la_p: Optional[Tuple[int, int]] = None
+                                    ok_la = True
+                                    for st_in in s.body.stmts:
+                                        if (
+                                            isinstance(st_in, ExprStmt)
+                                            and isinstance(st_in.expr, CallExpr)
+                                            and len(st_in.expr.args) == 2
+                                            and isinstance(st_in.expr.args[0], IdentExpr)
+                                            and st_in.expr.args[0].name == anm_l
+                                        ):
+                                            ct_in = self.tc.call_targets.get(id(st_in.expr))
+                                            if ct_in is not None and ct_in.kind == "builtin" and ct_in.name == "push":
+                                                vr_in = _eval_rng(st_in.expr.args[1], in_lvars, in_larrs)
+                                                if vr_in is not None:
+                                                    sub_la_p = _union_opt_rng(sub_la_p, vr_in)
+                                                    continue
+                                        # Any other statement referencing anm_l disqualifies
+                                        if anm_l in self._collect_free_vars(st_in, set()):
+                                            ok_la = False
+                                            break
+                                    if ok_la and sub_la_p is not None:
+                                        cur_larrs[anm_l] = _union_opt_rng(cur_larrs[anm_l], sub_la_p)
+                                    else:
+                                        cur_larrs.pop(anm_l, None)
+                            for lv_nm in list(cur_lvars.keys()):
+                                if lv_nm in i_muts:
+                                    loc_k = f"__loc:{lv_nm}"
+                                    if loc_k in sub_d:
+                                        dl, dh = sub_d[loc_k]
+                                        c0, c1 = cur_lvars[lv_nm]
+                                        cur_lvars[lv_nm] = (
+                                            c0 + n_in * min(0, dl),
+                                            c1 + n_in * max(0, dh),
+                                        )
+                                    else:
+                                        cur_lvars.pop(lv_nm, None)
+                            for k, (dl, dh) in sub_d.items():
+                                if not k.startswith("__loc:"):
+                                    _add_delta(k, n_in * min(0, dl), n_in * max(0, dh))
+                            for k, (wl, wh) in sub_p.items():
+                                _merge_push(k, wl, wh)
+                            return
+                    for m in i_muts:
+                        if m not in cur_shad:
+                            bad_accs.add(m)
+                            bad_arrs.add(m)
+                        cur_lvars.pop(m, None)
+                        cur_larrs.pop(m, None)
+                    return
+
+                # Any other statement (WhileStmt, ParForStmt, ReturnStmt, etc.)
+                if isinstance(s, (WhileStmt, ParForStmt)):
+                    w_muts, _ = self._collect_mutated_in_block(s.body)
+                    for m in w_muts:
+                        if m not in cur_shad:
+                            bad_accs.add(m)
+                            bad_arrs.add(m)
+                        cur_lvars.pop(m, None)
+                        cur_larrs.pop(m, None)
+
+            for st in blk.stmts:
+                _visit_stmt(st)
+            if blk.tail_expr is not None:
+                _visit_stmt(ExprStmt(span=blk.tail_expr.span, expr=blk.tail_expr))
+            return deltas, arr_pushes
+
+        bad_accs: Set[str] = set()
+        bad_arrs: Set[str] = set()
+        deltas, arr_pushes = _analyze_block(
+            stmt.body, {}, {}, set(), bad_accs, bad_arrs
+        )
+
+        for nm, (acc_vb, init_b, (t_lo, t_hi)) in outer_accs.items():
+            if nm in bad_accs or nm not in deltas:
+                continue
+            d_lo, d_hi = deltas[nm]
+            end_lo = init_b[0] + n_iters * min(0, d_lo)
+            end_hi = init_b[1] + n_iters * max(0, d_hi)
+            if (
+                t_lo <= end_lo
+                and end_hi <= t_hi
+                and t_lo <= end_lo + min(0, d_lo)
+                and end_hi + max(0, d_hi) <= t_hi
+            ):
+                self._guard_state.refine_bound(acc_vb.c_name, end_lo, end_hi)
+                saved_gs.refine_bound(acc_vb.c_name, end_lo, end_hi)
+
+        for nm, (arr_vb, prev_eb) in outer_arrs.items():
+            if nm in bad_arrs or nm not in arr_pushes:
+                continue
+            w_lo, w_hi = arr_pushes[nm]
+            saved_gs.arr_elem_bounds[arr_vb.c_name] = _union_opt_rng(prev_eb, (w_lo, w_hi))
+
+    def _collect_hoistable_lifo_push_arrays(
+        self,
+        stmt: ForStmt,
+        const_lo: Optional[int],
+        const_hi: Optional[int],
+    ) -> List[Tuple[_VarBinding, Optional[int], str]]:
+        """Collect outer local LIFO VarArrays that are ONLY pushed inside a straight-line `for` loop."""
+        if stmt.inclusive or stmt.body.tail_expr is not None:
+            return []
+
+        push_counts: Dict[str, int] = {}
+        disqualified: Set[str] = set()
+        shadowed: Set[str] = {stmt.var}
+        abort = False
+
+        def _scan_expr(e: Optional[Expr]) -> None:
+            nonlocal abort
+            if e is None or abort:
+                return
+            if isinstance(e, IdentExpr):
+                if e.name not in shadowed:
+                    disqualified.add(e.name)
+                return
+            if isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if (
+                    ct is not None
+                    and ct.kind == "builtin"
+                    and ct.name == "push"
+                    and len(e.args) == 2
+                    and isinstance(e.args[0], IdentExpr)
+                    and e.args[0].name not in shadowed
+                ):
+                    anm = e.args[0].name
+                    push_counts[anm] = push_counts.get(anm, 0) + 1
+                    _scan_expr(e.args[1])
+                    return
+                _scan_expr(e.callee)
+                for a in e.args:
+                    _scan_expr(a)
+                return
+            if isinstance(e, BinExpr):
+                _scan_expr(e.left)
+                _scan_expr(e.right)
+            elif isinstance(e, UnaryExpr):
+                _scan_expr(e.operand)
+            elif isinstance(e, CastExpr):
+                _scan_expr(e.expr)
+            elif isinstance(e, IndexExpr):
+                _scan_expr(e.target)
+                _scan_expr(e.index)
+            elif isinstance(e, FieldExpr):
+                _scan_expr(e.target)
+            elif isinstance(e, IfExpr):
+                _scan_expr(e.cond)
+                _scan_block(e.then_block)
+                if isinstance(e.else_branch, Block):
+                    _scan_block(e.else_branch)
+                elif isinstance(e.else_branch, IfExpr):
+                    _scan_expr(e.else_branch)
+            elif isinstance(e, Block):
+                _scan_block(e)
+            elif isinstance(e, (RegionExpr, ClosureExpr, MatchExpr, ParallelExpr, ParReduceExpr)):
+                abort = True
+
+        def _scan_block(blk: Block) -> None:
+            nonlocal abort
+            if abort:
+                return
+            prev_shad = set(shadowed)
+            for s in blk.stmts:
+                if abort:
+                    break
+                if isinstance(s, (BreakStmt, ReturnStmt, WhileStmt, ForStmt, ParForStmt)):
+                    abort = True
+                    break
+                if isinstance(s, LetStmt):
+                    _scan_expr(s.init)
+                    if isinstance(s.bind, IdentBind):
+                        shadowed.add(s.bind.name)
+                elif isinstance(s, AssignStmt):
+                    _scan_expr(s.target)
+                    _scan_expr(s.value)
+                elif isinstance(s, ExprStmt):
+                    _scan_expr(s.expr)
+                elif isinstance(s, ContinueStmt):
+                    continue
+                else:
+                    abort = True
+                    break
+            _scan_expr(blk.tail_expr)
+            shadowed.clear()
+            shadowed.update(prev_shad)
+
+        _scan_block(stmt.body)
+        if abort or not push_counts:
+            return []
+
+        result: List[Tuple[_VarBinding, Optional[int], str]] = []
+        seen_c: Set[str] = set()
+        for nm, max_p in push_counts.items():
+            if nm in disqualified:
+                continue
+            vb = self._lookup_var(nm)
+            if vb is None or vb.c_name in seen_c:
+                continue
+            if (
+                vb.c_name in self._hoisted_push_arrays
+                or nm in self._hoisted_arrays
+                or vb.is_any_array
+                or vb.unboxed_view_mode is not None
+                or not isinstance(vb.ty, VarArrayTy)
+            ):
+                continue
+            sc_cls = vb.storage.storage_class if vb.storage is not None else StorageClass.LIFO
+            if sc_cls != StorageClass.LIFO:
+                continue
+            seen_c.add(vb.c_name)
+            elem_c = self._c_val_type(vb.ty.elem)
+            result.append((vb, max_p, elem_c))
+        return result
 
     def _is_cold_post_call_flag_return(self, prev_stmt: Stmt, if_expr: IfExpr) -> bool:
         """Detect agnostic C/ZC post-call error/unwind checks: `call(...); if s.flag != 0 { ... return }`."""
@@ -14255,7 +14906,7 @@ class _C11Codegen:
         self, op: str, left_e: Expr, right_e: Expr, res_ty: Type
     ) -> bool:
         """True iff exact interval arithmetic proves signed `op` cannot overflow `res_ty`."""
-        if op not in ("+", "-", "*") or not isinstance(res_ty, PrimTy):
+        if op not in ("+", "-", "*", "/", "%") or not isinstance(res_ty, PrimTy):
             return False
         ii = parse_int_prim_name(res_ty.name)
         if ii is None or not ii[0]:
@@ -14264,6 +14915,20 @@ class _C11Codegen:
         if bounds is None:
             return False
         t_lo, t_hi = bounds
+        if op in ("/", "%"):
+            rr = self._eval_guarded_const_range(right_e)
+            if rr is None:
+                return False
+            r_lo, r_hi = rr
+            if r_lo >= 1:
+                return True
+            if r_hi is not None and r_hi <= -2:
+                return True
+            if r_hi is not None and r_hi <= -1:
+                lr = self._eval_guarded_const_range(left_e)
+                if lr is not None and lr[0] > t_lo:
+                    return True
+            return False
         lr = self._eval_guarded_const_range(left_e)
         rr = self._eval_guarded_const_range(right_e)
         if lr is None or rr is None or lr[1] is None or rr[1] is None:
@@ -18638,15 +19303,39 @@ class _C11Codegen:
                 return f"(({elem_c} *){fn_map[sc_cls]}({arr_ptr}))"
 
             if bname == "push":
+                had_eb = arr_vb.c_name in self._guard_state.arr_elem_bounds
+                prev_eb = self._guard_state.arr_elem_bounds.get(arr_vb.c_name)
+                val_rng = (
+                    self._eval_guarded_const_range(expr.args[1])
+                    if had_eb
+                    else None
+                )
                 self._record_var_mutation(arr_vb.c_name)
+                if had_eb:
+                    self._guard_state.arr_elem_bounds[arr_vb.c_name] = prev_eb
+                    self._guard_state.record_arr_elem_write(arr_vb.c_name, val_rng)
                 v_expr = self._emit_expr(expr.args[1])
                 etmp = self._fresh_tmp("pv")
                 self._emit_line(f"{elem_c} {etmp} = {v_expr};")
+                hp_push = self._hoisted_push_arrays.get(arr_vb.c_name)
+                if hp_push is not None:
+                    if not hp_push.cap_checked:
+                        self._emit_line(
+                            f"if (ZC_RT_UNLIKELY({hp_push.len_c} >= {hp_push.cap_c})) {{ "
+                            f"zc_rt_trap(\"lifo_push capacity overflow\", (uint64_t){hp_push.len_c}, (uint64_t){hp_push.cap_c}); }}"
+                        )
+                    self._emit_line(
+                        f"memcpy({hp_push.ptr_c} + (size_t){hp_push.len_c} * sizeof({elem_c}), &{etmp}, sizeof({elem_c}));"
+                    )
+                    self._emit_line(f"{hp_push.len_c}++;")
+                    return "0u"
                 if arr_vb.is_any_array:
                     self._emit_line(f"zc_rt_any_push({arr_ptr}, &{etmp});")
                     return "0u"
+                if sc_cls == StorageClass.LIFO:
+                    self._emit_line(f"zc_rt_lifo_push_sz({arr_ptr}, &{etmp}, sizeof({elem_c}));")
+                    return "0u"
                 fn_map = {
-                    StorageClass.LIFO: "zc_rt_lifo_push",
                     StorageClass.BIPOLAR: "zc_rt_bip_push",
                     StorageClass.BIPOLAR_LANE: "zc_rt_mb_push",
                     StorageClass.RING: "zc_rt_ring_push_back",
@@ -18947,6 +19636,7 @@ class _C11Codegen:
         self._cleanup_stack = [[]]
         self._cur_ret_type = fn_ty.return_type
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
@@ -19333,6 +20023,7 @@ class _C11Codegen:
         self._in_parallel_branch = True
         self._parallel_depth = saved_par_depth + 1
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
@@ -20191,6 +20882,7 @@ class _C11Codegen:
         self._in_parallel_branch = True
         self._parallel_depth = saved_par_depth + 1
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
@@ -20344,6 +21036,7 @@ class _C11Codegen:
         self._in_parallel_branch = True
         self._parallel_depth = saved_par_depth + 1
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
@@ -20661,6 +21354,7 @@ class _C11Codegen:
         self._in_parallel_branch = True
         self._parallel_depth = saved_par_depth + 1
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
@@ -21325,6 +22019,7 @@ class _C11Codegen:
             self._in_parallel_branch = True
             self._parallel_depth = saved_state[6] + 1
             self._hoisted_arrays = {}
+            self._hoisted_push_arrays = {}
             self._hoisted_soa_fields = {}
             self._loop_var_ranges = {}
             self._dynamic_hoist_depth = 0
@@ -21599,6 +22294,7 @@ class _C11Codegen:
         self._in_parallel_branch = True
         self._parallel_depth = saved_state[6] + 1
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
@@ -21718,6 +22414,7 @@ class _C11Codegen:
         self._in_parallel_branch = True
         self._parallel_depth = saved_state[6] + 1
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._dynamic_hoist_depth = 0
@@ -22436,6 +23133,7 @@ class _C11Codegen:
         self._block_frames = []
         self._c_names_in_fn = set()
         self._hoisted_arrays = {}
+        self._hoisted_push_arrays = {}
         self._hoisted_soa_fields = {}
         self._loop_var_ranges = {}
         self._guard_state = _GuardState()
