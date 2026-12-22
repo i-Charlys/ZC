@@ -4271,11 +4271,12 @@ class _C11Codegen:
                 max_hwm = cert.hwm_bytes_const
 
         aux_bytes = 512 * self.max_fbip_aux_fields * 8 if self.uses_fbip_aux_tuples else 0
-        rs_cap = max(1048576, max_hwm * 16 + aux_bytes + 65536)
-        rs_cap = min(rs_cap, 2097152)
+        min_needed = max_hwm * 2 + aux_bytes + 65536
+        rs_cap = max(1048576, min_needed)
+        rs_cap = min(rs_cap, 536870912)
         rs_cap = (rs_cap + 31) & ~31
 
-        main_root_cap = min(rs_cap // 4, max(65536, aux_bytes + 32768))
+        main_root_cap = min(rs_cap - 65536, max(65536, max_hwm + aux_bytes + 65536))
         main_root_cap = (main_root_cap + 31) & ~31
 
         uses_std_env = (
