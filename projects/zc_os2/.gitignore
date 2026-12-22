@@ -1,0 +1,6 @@
+build/
+*.o
+*.elf
+*.ppm
+*.png
+__pycache__/

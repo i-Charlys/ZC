@@ -73,12 +73,14 @@ class CLiftError(Exception):
     def __init__(self, message: str, filename: str = "<input>") -> None:
         super().__init__(f"{filename}: {message}")
 
+from zclang.lexer import KEYWORDS as _ZC_LEX_KEYWORDS
+
 _RESERVED_ZC = frozenset({
     "fn", "let", "mut", "const", "struct", "enum", "if", "else", "for", "in",
     "while", "switch", "match", "break", "continue", "stop", "next", "return",
     "import", "true", "false", "uninit", "raw", "extern", "requires", "ensures",
     "invariant", "as", "ptr", "pub", "type", "impl", "trait", "self", "Self",
-})
+}) | frozenset(_ZC_LEX_KEYWORDS.keys())
 
 
 def _safe_id(name: str) -> str:
@@ -361,6 +363,9 @@ class FlatLayout:
                         val = c
                 self.enum_consts[nm] = val
                 val += 1
+        self._align_cache: Dict[CType, int] = {}
+        self._sizeof_cache: Dict[CType, int] = {}
+        self._layout_cache: Dict[CType, Tuple[int, int, Dict[str, Tuple[int, CType, Optional[int], Optional[int]]]]] = {}
 
     def eval_const(self, expr: Optional[CExpr]) -> Optional[int]:
         if expr is None:
@@ -455,6 +460,14 @@ class FlatLayout:
         return "i64"
 
     def align_of(self, ty: CType) -> int:
+        cached = self._align_cache.get(ty)
+        if cached is not None:
+            return cached
+        res = self._align_of_uncached(ty)
+        self._align_cache[ty] = res
+        return res
+
+    def _align_of_uncached(self, ty: CType) -> int:
         if ty.array_dims:
             return self.align_of(replace(ty, array_dims=ty.array_dims[1:]))
         if ty.ptr_depth > 0 or ty.kind == "fn_ptr":
@@ -484,6 +497,14 @@ class FlatLayout:
         return ()
 
     def sizeof_type(self, ty: CType) -> int:
+        cached = self._sizeof_cache.get(ty)
+        if cached is not None:
+            return cached
+        res = self._sizeof_type_uncached(ty)
+        self._sizeof_cache[ty] = res
+        return res
+
+    def _sizeof_type_uncached(self, ty: CType) -> int:
         if ty.array_dims:
             total = 1
             for d in ty.array_dims:
@@ -516,6 +537,14 @@ class FlatLayout:
         return 8
 
     def _compute_struct_layout(self, ty: CType) -> Tuple[int, int, Dict[str, Tuple[int, CType, Optional[int], Optional[int]]]]:
+        cached = self._layout_cache.get(ty)
+        if cached is not None:
+            return cached
+        res = self._compute_struct_layout_uncached(ty)
+        self._layout_cache[ty] = res
+        return res
+
+    def _compute_struct_layout_uncached(self, ty: CType) -> Tuple[int, int, Dict[str, Tuple[int, CType, Optional[int], Optional[int]]]]:
         """Compute System V ABI struct layout including packed bitfields."""
         fields = self._fields_of(ty)
         if not fields:
@@ -5213,6 +5242,19 @@ class FlatLifter:
                     new_blocks.append("\n".join(ls))
                 body_blocks = new_blocks
 
+        # Emit all file-scope global initializers into _zc_flat_init_globals (works for both main() and libraries)
+        _inited_globals = [gv for gv in self.unit.globals if gv.init is not None and gv.name in self.globals]
+        if _inited_globals:
+            _init_fn = CFuncDecl(name="_zc_flat_init_globals", ret_type=CType(kind="void"), params=[], body=None)
+            _init_em = _FlatFnEmitter(self, _init_fn)
+            _init_em.m_arg = "_m"
+            for gv in _inited_globals:
+                gaddr, gty = self.globals[gv.name]
+                _init_em.pre = []
+                _init_em._emit_init_into_mem(gaddr, gty, gv.init, self.global_inits, "")
+                if _init_em.pre:
+                    self.global_inits.extend(_init_em.pre)
+
         # Compute dynamic MMU arena layout (64 KiB aligned sections inside 4 GiB reservation)
         static_size = max(0, self.static_cursor - 65536)
         if static_size <= 65536:
@@ -6135,11 +6177,6 @@ class _FlatFnEmitter:
                 lines.append("    __ZC_FLAT_MMU_INIT__")
                 lines.append("    __ZC_FLAT_MEM_INIT__")
                 lines.append("    __ZC_FLAT_INIT_GLOBALS__")
-                for gv in self.L.unit.globals:
-                    if gv.init is not None and gv.name in self.L.globals:
-                        gaddr, gty = self.L.globals[gv.name]
-                        self.pre = []
-                        self._emit_init_into_mem(gaddr, gty, gv.init, lines, "    ")
                 if self.fn.params:
                     for p_idx, p in enumerate(self.fn.params):
                         pz = _safe_id(p.name)
@@ -6283,7 +6320,8 @@ class _FlatFnEmitter:
                 al = max(1, self.L.layout.align_of(p.type))
                 slot = self.L.fresh(f"_paddr_{pz}")
                 lines.append(f"{indent}{slot}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
-                self._emit_store_scalar(slot, p.type, pz, self.L.layout.scalar_zc_type(p.type), lines, indent)
+                src_param = f"_pin_{pz}" if (p.name in mutated_params and p.name not in self.addr_taken) else pz
+                self._emit_store_scalar(slot, p.type, src_param, self.L.layout.scalar_zc_type(p.type), lines, indent)
                 self.vars[p.name] = _VarSlot(zc_name=slot, zc_type="u32", c_type=p.type, in_mem=True)
 
         if self.fn.body is not None:

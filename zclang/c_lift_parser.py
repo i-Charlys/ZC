@@ -3637,10 +3637,11 @@ class _CParser:
                 ty = self._try_parse_paren_type_name()
                 if ty is not None:
                     return CSizeof(target_type=ty, expr=None, span=self._span(start))
-                # `sizeof(expr)`
+                # `sizeof(expr)` (including ISO C `sizeof(arr)[0]`)
                 self.expect("OP", "(")
                 inner_expr = self._parse_expr()
                 self.expect("OP", ")")
+                inner_expr = self._parse_postfix_tail(inner_expr, start)
                 return CSizeof(target_type=None, expr=inner_expr, span=self._span(start))
             operand = self._parse_unary()
             return CSizeof(target_type=None, expr=operand, span=self._span(start))
