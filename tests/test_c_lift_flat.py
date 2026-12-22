@@ -3082,6 +3082,43 @@ int main(void) {
         raise AssertionError("expected CLiftError for unresolved value type UnknownTypedef")
 
 
+def test_flat_m34_overflow_builtins_and_dead_static_prune() -> None:
+    """Regression suite for __builtin_{add,sub,mul}_overflow and unreachable static function pruning."""
+    src = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <limits.h>
+
+extern uint32_t nonexistent_extern_helper(uint32_t n);
+static inline uint32_t unused_wasm_helper(uint32_t n) {
+    return nonexistent_extern_helper(n);
+}
+
+int main(void) {
+    uint32_t u32r = 0u;
+    int32_t i32r = 0;
+    uint64_t u64r = 0u;
+    int64_t i64r = 0;
+    int o1 = __builtin_add_overflow(0xFFFFFFFFu, 1u, &u32r);
+    int o2 = __builtin_sub_overflow(0u, 1u, &u32r);
+    int o3 = __builtin_mul_overflow(0x10000u, 0x10000u, &u32r);
+    int o4 = __builtin_add_overflow(2147483647, 1, &i32r);
+    int o5 = __builtin_sub_overflow((-2147483647 - 1), 1, &i32r);
+    int o6 = __builtin_mul_overflow(-826591510, 5, &i32r);
+    int o7 = __builtin_add_overflow(18446744073709551615ULL, 2ULL, &u64r);
+    int o8 = __builtin_sub_overflow(10ULL, 3ULL, &u64r);
+    int o9 = __builtin_mul_overflow(0x100000000ULL, 0x100000000ULL, &u64r);
+    int o10 = __builtin_mul_overflow((-9223372036854775807LL - 1LL), (int64_t)-1, &i64r);
+    int o11 = __builtin_add_overflow((int64_t)100, (int64_t)23, &i64r);
+    __builtin_prefetch(&i64r, 0, 1);
+    printf("m34=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%lld\n",
+           o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, (long long)i64r);
+    return 0;
+}
+"""
+    _check_flat_parity("m34_overflow_and_prune", src)
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -3125,6 +3162,7 @@ def main() -> int:
         test_flat_m31_scc_float_bit_marshaling,
         test_flat_m32_c_str_raw_bytes,
         test_flat_m33_ternary_raii_and_unknown_type,
+        test_flat_m34_overflow_builtins_and_dead_static_prune,
         test_driver_rodynamic_flag_policy,
     ]
     for fn in tests:

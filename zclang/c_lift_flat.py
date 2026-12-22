@@ -3979,6 +3979,30 @@ class FlatLifter:
                             self._call_indirect_cands[fn_nm].append(cset)
                         if is_unk:
                             self.fn_effects[fn_nm] |= EFF_UNKNOWN
+        # Prune unreachable `static` functions (e.g. unused `static inline` helpers from headers like zig.h)
+        if "main" in self.funcs:
+            _reach_work: List[str] = ["main"] + [
+                fn_nm
+                for fn_nm in self.func_order
+                if fn_nm != "main" and (fn_nm in self.addr_taken_funcs or not self.funcs[fn_nm].is_static)
+            ]
+            _reachable: Set[str] = set()
+            while _reach_work:
+                _cur_fn = _reach_work.pop()
+                if _cur_fn in _reachable or _cur_fn not in self.funcs:
+                    continue
+                _reachable.add(_cur_fn)
+                for _callee_fn in call_adj.get(_cur_fn, ()):
+                    if _callee_fn not in _reachable:
+                        _reach_work.append(_callee_fn)
+            if len(_reachable) < len(self.func_order):
+                self.func_order = [fn_nm for fn_nm in self.func_order if fn_nm in _reachable]
+                self.funcs = {k: v for k, v in self.funcs.items() if k in _reachable}
+                call_adj = {
+                    k: (v & _reachable)
+                    for k, v in call_adj.items()
+                    if k in _reachable
+                }
         # Merge mutually-recursive SCCs of size >= 2 into single self-recursive dispatchers for AARA E5001
         self.fn_to_scc: Dict[str, Tuple[str, int, List[str], str]] = {}
         self.scc_groups: List[Tuple[str, List[str], List[str], str]] = []
@@ -8716,7 +8740,7 @@ class _FlatFnEmitter:
     def _emit_store_scalar(self, addr: str, ty: CType, val: str, val_ty: str, out: List[str], indent: str = "") -> None:
         zc_ty = self.L.layout.scalar_zc_type(ty)
         if zc_ty == "bool":
-            cv = f"(({val}) ? 1u8 : 0u8)"
+            cv = f"(({self._coerce(val, val_ty, 'bool')}) ? 1u8 : 0u8)"
             out.append(f"{indent}mmu_st_u8({addr}, {cv})")
             return
         if ty.kind in ("struct", "union") and ty.ptr_depth == 0 and not ty.array_dims:
@@ -12669,9 +12693,82 @@ class _FlatFnEmitter:
                 self.pre.append(f"{c}: i32 := 0i32")
                 self.pre.append(f"for {i} in 0..{bits} {{ if (({t} >> {uty}({i})) & 1{uty}) != 0{uty} {{ {c} = {c} + 1i32 }} }}")
                 return c, "i32"
-            if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert", "__builtin_trap"):
+            if cname in ("__assert_fail", "__assert", "__assert_rtn", "_wassert", "__builtin_trap", "__builtin_debugtrap"):
                 self.pre.append("mmu_trap()")
                 return "0i32", "i32"
+            if cname == "__builtin_prefetch":
+                for _pa in expr.args:
+                    self._emit_expr(_pa)
+                return "0i32", "i32"
+            if cname in ("__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow") and len(expr.args) == 3:
+                av, at = self._emit_expr(expr.args[0])
+                bv, bt = self._emit_expr(expr.args[1])
+                pv, pt = self._emit_expr(expr.args[2])
+                res_ct = self._infer_ctype(expr.args[2]).pointee()
+                dst_zc = self.L.layout.scalar_zc_type(res_ct)
+                if dst_zc not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):
+                    raise CLiftError(f"unsupported target type `{dst_zc}` for `{cname}`", filename=self.L.unit.filename)
+                op_kind = "add" if "add" in cname else ("sub" if "sub" in cname else "mul")
+                wrap_op = "+%" if op_kind == "add" else ("-%" if op_kind == "sub" else "*%")
+                st_fn = {"i8": "mmu_st_u8", "u8": "mmu_st_u8", "i16": "mmu_st_u16", "u16": "mmu_st_u16", "i32": "mmu_st_u32", "u32": "mmu_st_u32", "i64": "mmu_st_u64", "u64": "mmu_st_u64"}[dst_zc]
+                dst_u = "u" + dst_zc[1:]
+                rp = self.L.fresh("_ovp")
+                ov = self.L.fresh("_ov")
+                self.pre.append(f"{rp}: u32 := {self._coerce(pv, pt, 'u32')}")
+                if dst_zc in ("u8", "u16", "u32", "u64"):
+                    au = self.L.fresh("_ova")
+                    bu = self.L.fresh("_ovb")
+                    ru = self.L.fresh("_ovr")
+                    self.pre.append(f"{au}: u64 := {self._coerce(av, at, 'u64')}")
+                    self.pre.append(f"{bu}: u64 := {self._coerce(bv, bt, 'u64')}")
+                    self.pre.append(f"{ru}: u64 := {au} {wrap_op} {bu}")
+                    self.pre.append(f"{st_fn}({rp}, {dst_u}({ru}))")
+                    if dst_zc == "u64":
+                        if op_kind == "add":
+                            self.pre.append(f"{ov}: bool := {ru} < {au}")
+                        elif op_kind == "sub":
+                            self.pre.append(f"{ov}: bool := {au} < {bu}")
+                        else:
+                            self.pre.append(f"{ov}: bool := ({au} != 0u64) && (({ru} / {au}) != {bu})")
+                    else:
+                        max_u = {"u8": "255u64", "u16": "65535u64", "u32": "4294967295u64"}[dst_zc]
+                        if op_kind == "sub":
+                            self.pre.append(f"{ov}: bool := {au} < {bu}")
+                        else:
+                            self.pre.append(f"{ov}: bool := {ru} > {max_u}")
+                else:
+                    ai = self.L.fresh("_ova")
+                    bi = self.L.fresh("_ovb")
+                    self.pre.append(f"{ai}: i64 := {self._coerce(av, at, 'i64')}")
+                    self.pre.append(f"{bi}: i64 := {self._coerce(bv, bt, 'i64')}")
+                    if dst_zc == "i64":
+                        ru = self.L.fresh("_ovr")
+                        self.pre.append(f"{ru}: u64 := u64({ai}) {wrap_op} u64({bi})")
+                        self.pre.append(f"{st_fn}({rp}, {ru})")
+                        i64_max = "9223372036854775807i64"
+                        i64_min = "(-9223372036854775807i64 - 1i64)"
+                        if op_kind == "add":
+                            self.pre.append(f"{ov}: bool := (({bi} > 0i64) && ({ai} > ({i64_max} - {bi}))) || (({bi} < 0i64) && ({ai} < ({i64_min} - {bi})))")
+                        elif op_kind == "sub":
+                            self.pre.append(f"{ov}: bool := (({bi} < 0i64) && ({ai} > ({i64_max} + {bi}))) || (({bi} > 0i64) && ({ai} < ({i64_min} + {bi})))")
+                        else:
+                            self.pre.append(
+                                f"{ov}: bool := if ({ai} == 0i64) || ({bi} == 0i64) {{ false }} else {{ "
+                                f"if (({ai} == {i64_min}) && ({bi} == -1i64)) || (({bi} == {i64_min}) && ({ai} == -1i64)) {{ true }} "
+                                f"else {{ (i64({ru}) / {ai}) != {bi} }} }}"
+                            )
+                    else:
+                        ri = self.L.fresh("_ovr")
+                        bin_op = "+" if op_kind == "add" else ("-" if op_kind == "sub" else "*")
+                        min_i, max_i = {
+                            "i8": ("(-128i64)", "127i64"),
+                            "i16": ("(-32768i64)", "32767i64"),
+                            "i32": ("(-2147483648i64)", "2147483647i64"),
+                        }[dst_zc]
+                        self.pre.append(f"{ri}: i64 := {ai} {bin_op} {bi}")
+                        self.pre.append(f"{st_fn}({rp}, {dst_u}({ri}))")
+                        self.pre.append(f"{ov}: bool := ({ri} < {min_i}) || ({ri} > {max_i})")
+                return ov, "bool"
             if cname in ("abs", "__builtin_abs", "labs", "llabs") and len(expr.args) == 1:
                 ity = "i32" if cname in ("abs", "__builtin_abs") else "i64"
                 av, at = self._emit_expr(expr.args[0])
