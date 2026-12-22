@@ -3030,6 +3030,58 @@ def test_driver_rodynamic_flag_policy() -> None:
     assert "-Wl,-z,rodynamic" not in macos_lld, f"macOS must not get rodynamic: {macos_lld}"
 
 
+def test_flat_m33_ternary_raii_and_unknown_type() -> None:
+    """Regression suite for TernaryExpr signed-overflow short-circuit, RAII goto-SM/CFor scope, and fail-closed unknown types."""
+    src_ok = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+static int32_t guarded_mul5(int32_t a) {
+    return (a < -429496729) ? a : (a * 5);
+}
+
+static int64_t raii_goto_loops(int fail_at) {
+    int64_t *v1 = (int64_t *)malloc(16u * sizeof(int64_t));
+    int64_t *v2 = (int64_t *)malloc(16u * sizeof(int64_t));
+    size_t n1 = 0u, n2 = 0u;
+    int64_t res = 0;
+    for (int i = 0; i < 8; i++) {
+        v1[n1++] = (int64_t)i * 3;
+        if (i == fail_at) { res = -100; goto cleanup2; }
+        v2[n2++] = (int64_t)i * 5;
+    }
+    for (size_t i = 0; i < n2; i++) res += v2[i];
+cleanup2:
+    for (size_t i = 0; i < n1; i++) res += v1[i];
+    free(v2);
+    free(v1);
+    return res;
+}
+
+int main(void) {
+    printf("m33=%d,%d,%lld,%lld\n",
+           guarded_mul5(-826591510),
+           guarded_mul5(10),
+           (long long)raii_goto_loops(-1),
+           (long long)raii_goto_loops(3));
+    return 0;
+}
+"""
+    _check_flat_parity("m33_ternary_raii", src_ok)
+
+    # Fail-closed check: unresolved value type (missing typedef/header) must raise CLiftError.
+    from zclang.c_lift_flat import CLiftError
+
+    bad_src = "int main(void) { UnknownTypedef x = 100; return (int)x; }\n"
+    try:
+        lift_c_flat_source(bad_src, filename="m33_bad_typedef.c")
+    except CLiftError as exc:
+        assert "unknown type" in str(exc) and "UnknownTypedef" in str(exc), f"unexpected error: {exc}"
+    else:
+        raise AssertionError("expected CLiftError for unresolved value type UnknownTypedef")
+
+
 def main() -> int:
     tests = [
         test_zero_float_zero_div_ast_audit,
@@ -3072,6 +3124,7 @@ def main() -> int:
         test_flat_m30_goto_sm_alloca_reclaim,
         test_flat_m31_scc_float_bit_marshaling,
         test_flat_m32_c_str_raw_bytes,
+        test_flat_m33_ternary_raii_and_unknown_type,
         test_driver_rodynamic_flag_policy,
     ]
     for fn in tests:

@@ -5419,6 +5419,15 @@ class FlatLifter:
         return em.emit()
 
 
+_KNOWN_OPAQUE_VALUE_TYPES = frozenset({
+    "jmp_buf", "__jmp_buf_tag", "sigjmp_buf",
+    "va_list", "__builtin_va_list", "__gnuc_va_list",
+    "fpos_t", "mbstate_t", "div_t", "ldiv_t", "lldiv_t", "imaxdiv_t",
+    "timespec", "timeval", "tm", "stat", "FILE", "_IO_FILE",
+    "pthread_mutex_t", "pthread_t",
+})
+
+
 class _PEAbort(Exception):
     pass
 
@@ -5917,8 +5926,23 @@ class _FlatFnEmitter:
             return None, False
         return cand, self._is_nrvo_write_only(self.fn.body, cand)
 
+    def _assert_known_value_type(self, ty: CType) -> None:
+        base = replace(ty, array_dims=()) if ty.array_dims else ty
+        if base.ptr_depth == 0 and base.kind in ("struct", "union") and not base.inline_fields:
+            nm = base.name or ""
+            if nm in _KNOWN_OPAQUE_VALUE_TYPES:
+                return
+            if base.kind == "struct" and nm not in self.L.layout.structs:
+                raise CLiftError(f"unknown type `{nm}` in flat mode (missing typedef/header?)", filename=self.L.unit.filename)
+            if base.kind == "union" and nm not in self.L.layout.unions:
+                raise CLiftError(f"unknown type `{nm}` in flat mode (missing typedef/header?)", filename=self.L.unit.filename)
+
     def emit(self) -> str:
         is_main = self.fn.name == "main"
+        if self.fn.ret_type.kind != "void":
+            self._assert_known_value_type(self.fn.ret_type)
+        for _pp in self.fn.params:
+            self._assert_known_value_type(_pp.type)
         is_self_rec = (self.scc_arm is None) and (self.fn.name in self.L.self_rec_funcs)
         bounded_info = self.L.bounded_rec_params.get(self.fn.name) if (self.scc_arm is None and is_self_rec) else None
         self.bounded_rec_info = bounded_info
@@ -9199,6 +9223,7 @@ class _FlatFnEmitter:
             return out
         if isinstance(stmt, CVarDecl):
             ty = self._resolve_typeof(stmt.type)
+            self._assert_known_value_type(ty)
             if ty.array_dims and (ty.array_dims[0] is None or ty.array_dims[0] == 0):
                 if isinstance(stmt.init, CInitList):
                     ty = replace(ty, array_dims=(len(stmt.init.items),) + ty.array_dims[1:])
