@@ -1,0 +1,80 @@
+{
+  "packages": {
+    "zc_chacha_c": {
+      "files": [
+        {
+          "mode": "c_lift_flat",
+          "upstream": "chacha.c",
+          "zc": "src/zc_chacha_c/chacha.zc"
+        }
+      ],
+      "import_root": ".zc_packages/zc_chacha_c/src",
+      "install_dir": ".zc_packages/zc_chacha_c",
+      "lang": "c",
+      "name": "zc_chacha_c",
+      "origin": "/home/kylian/workspace/ZC/projects/zc_os/vendor_libs/zc_chacha_c",
+      "sha256": "b1dc9d1c2a7510934028ae6363f5b519f965735da9806f3b3a83fd82cccc0f8f"
+    },
+    "zc_lz4_c": {
+      "files": [
+        {
+          "mode": "c_lift_flat",
+          "upstream": "lz4_block.c",
+          "zc": "src/zc_lz4_c/lz4_block.zc"
+        }
+      ],
+      "import_root": ".zc_packages/zc_lz4_c/src",
+      "install_dir": ".zc_packages/zc_lz4_c",
+      "lang": "c",
+      "name": "zc_lz4_c",
+      "origin": "/home/kylian/workspace/ZC/projects/zc_os/vendor_libs/zc_lz4_c",
+      "sha256": "6f5902f172ab1d732cc910ec1d8f1f15d92fb7a18bfec3b7304b0bc1f8ac2896"
+    },
+    "zc_sched_cpp": {
+      "files": [
+        {
+          "mode": "c_lift_flat",
+          "upstream": "sched.cpp",
+          "zc": "src/zc_sched_cpp/sched.zc"
+        }
+      ],
+      "import_root": ".zc_packages/zc_sched_cpp/src",
+      "install_dir": ".zc_packages/zc_sched_cpp",
+      "lang": "cpp",
+      "name": "zc_sched_cpp",
+      "origin": "/home/kylian/workspace/ZC/projects/zc_os/vendor_libs/zc_sched_cpp",
+      "sha256": "6bf3ff953c5852a65df836cbf6b0cd7849cf1f115c416c81503488987ce660d3"
+    },
+    "zc_slab_c": {
+      "files": [
+        {
+          "mode": "c_lift_flat",
+          "upstream": "slab.c",
+          "zc": "src/zc_slab_c/slab.zc"
+        }
+      ],
+      "import_root": ".zc_packages/zc_slab_c/src",
+      "install_dir": ".zc_packages/zc_slab_c",
+      "lang": "c",
+      "name": "zc_slab_c",
+      "origin": "/home/kylian/workspace/ZC/projects/zc_os/vendor_libs/zc_slab_c",
+      "sha256": "d4b7e7c727ac758eb55ed97b287a3ede689a2e9f99b18aa1a72b300d5acdff18"
+    },
+    "zc_vfs_c": {
+      "files": [
+        {
+          "mode": "c_lift_flat",
+          "upstream": "vfs.c",
+          "zc": "src/zc_vfs_c/vfs.zc"
+        }
+      ],
+      "import_root": ".zc_packages/zc_vfs_c/src",
+      "install_dir": ".zc_packages/zc_vfs_c",
+      "lang": "c",
+      "name": "zc_vfs_c",
+      "origin": "/home/kylian/workspace/ZC/projects/zc_os/vendor_libs/zc_vfs_c",
+      "sha256": "afaa595be3b4accc6ac5b305b7bbb086b9f0acc981997cb39d8ae3573b486ad8"
+    }
+  },
+  "version": 1
+}

@@ -1,0 +1,203 @@
+// Lifted from `/home/kylian/workspace/ZC/projects/zc_os/.zc_packages/zc_sched_cpp/upstream/sched.cpp` by `zc lift --flat` (Agnostic Linear-Memory ZC, zero raw blocks, zero malloc)
+import "std/io"
+
+fn sched_init() {
+    i: i32 := 0i32
+    mmu_st_u32(66088u32, u32(1i32))
+    mmu_st_u32(66096u32, u32((-1i32)))
+    mmu_st_u64(66104u32, 0u64)
+    i = 0i32
+    _frd_4: bool := false
+    _frel_3: for _fri_2 in 0u32..16777216u32 {
+        if !((i < i32(mmu_ld_u32(65536u32)))) { _frd_4 = true; stop _frel_3 }
+        mmu_st_u32((65576u32 +% (u32(i) *% 4u32)), u32(0i32))
+        _asg_6: i32 := i32(mmu_ld_u32(65544u32))
+        mmu_st_u32((65704u32 +% (u32(i) *% 4u32)), u32(_asg_6))
+        mmu_st_u32((65832u32 +% (u32(i) *% 4u32)), u32(0i32))
+        mmu_st_u32((65960u32 +% (u32(i) *% 4u32)), u32(0i32))
+        i = i + 1i32
+    }
+    if !_frd_4 { mmu_trap() }
+}
+
+fn sched_spawn(prio: i32, _pin_work_units: i32) -> i32 {
+    work_units: i32 := _pin_work_units
+    i: i32 := 0i32
+    pid: i32 := 0i32
+    if (work_units <= 0i32) {
+        work_units = 1i32
+    }
+    i = 0i32
+    _frd_10: bool := false
+    _frel_9: for _fri_8 in 0u32..16777216u32 {
+        if !((i < i32(mmu_ld_u32(65536u32)))) { _frd_10 = true; stop _frel_9 }
+        if ((i32(mmu_ld_u32((65704u32 +% (u32(i) *% 4u32)))) == i32(mmu_ld_u32(65544u32))) || (i32(mmu_ld_u32((65704u32 +% (u32(i) *% 4u32)))) == i32(mmu_ld_u32(65568u32)))) {
+            pid = i32(mmu_ld_u32(66088u32))
+            _asg_12: i32 := (i32(mmu_ld_u32(66088u32)) + 1i32)
+            mmu_st_u32(66088u32, u32(_asg_12))
+            mmu_st_u32((65576u32 +% (u32(i) *% 4u32)), u32(pid))
+            _asg_13: i32 := i32(mmu_ld_u32(65552u32))
+            mmu_st_u32((65704u32 +% (u32(i) *% 4u32)), u32(_asg_13))
+            mmu_st_u32((65832u32 +% (u32(i) *% 4u32)), u32(prio))
+            mmu_st_u32((65960u32 +% (u32(i) *% 4u32)), u32(work_units))
+            _retv_14: i32 := pid
+            return _retv_14
+        }
+        i = i + 1i32
+    }
+    if !_frd_10 { mmu_trap() }
+    _retv_15: i32 := (-1i32)
+    return _retv_15
+}
+
+fn sched_tick() -> i32 {
+    i: i32 := 0i32
+    best: i32 := (-1i32)
+    best_prio: i32 := (-1000000i32)
+    start: i32 := (((i32(mmu_ld_u32(66096u32)) >= 0i32)) ? ((i32(mmu_ld_u32(66096u32)) + 1i32)) : (0i32))
+    _asg_17: u64 := (mmu_ld_u64(66104u32) + 1u64)
+    mmu_st_u64(66104u32, _asg_17)
+    if ((i32(mmu_ld_u32(66096u32)) >= 0i32) && (i32(mmu_ld_u32((65704u32 +% (u32(i32(mmu_ld_u32(66096u32))) *% 4u32)))) == i32(mmu_ld_u32(65560u32)))) {
+        _asg_18: i32 := i32(mmu_ld_u32(65552u32))
+        mmu_st_u32((65704u32 +% (u32(i32(mmu_ld_u32(66096u32))) *% 4u32)), u32(_asg_18))
+    }
+    i = 0i32
+    _frd_21: bool := false
+    _frel_20: for _fri_19 in 0u32..16777216u32 {
+        if !((i < i32(mmu_ld_u32(65536u32)))) { _frd_21 = true; stop _frel_20 }
+        _ldc_23: i32 := i32(mmu_ld_u32(65536u32))
+        idx: i32 := ((start + i) % _ldc_23)
+        if (i32(mmu_ld_u32((65704u32 +% (u32(idx) *% 4u32)))) == i32(mmu_ld_u32(65552u32))) {
+            if (i32(mmu_ld_u32((65832u32 +% (u32(idx) *% 4u32)))) > best_prio) {
+                best_prio = i32(mmu_ld_u32((65832u32 +% (u32(idx) *% 4u32))))
+                best = idx
+            }
+        }
+        i = i + 1i32
+    }
+    if !_frd_21 { mmu_trap() }
+    if (best < 0i32) {
+        mmu_st_u32(66096u32, u32((-1i32)))
+        _retv_24: i32 := 0i32
+        return _retv_24
+    }
+    mmu_st_u32(66096u32, u32(best))
+    _asg_25: i32 := i32(mmu_ld_u32(65560u32))
+    mmu_st_u32((65704u32 +% (u32(best) *% 4u32)), u32(_asg_25))
+    _asg_26: i32 := (i32(mmu_ld_u32((65960u32 +% (u32(best) *% 4u32)))) - 1i32)
+    mmu_st_u32((65960u32 +% (u32(best) *% 4u32)), u32(_asg_26))
+    if (i32(mmu_ld_u32((65960u32 +% (u32(best) *% 4u32)))) <= 0i32) {
+        _asg_27: i32 := i32(mmu_ld_u32(65568u32))
+        mmu_st_u32((65704u32 +% (u32(best) *% 4u32)), u32(_asg_27))
+    }
+    _ldc_28: i32 := i32(mmu_ld_u32((65576u32 +% (u32(best) *% 4u32))))
+    _retv_29: i32 := _ldc_28
+    return _retv_29
+}
+
+fn sched_kill(pid: i32) -> i32 {
+    i: i32 := 0i32
+    i = 0i32
+    _frd_33: bool := false
+    _frel_32: for _fri_31 in 0u32..16777216u32 {
+        if !((i < i32(mmu_ld_u32(65536u32)))) { _frd_33 = true; stop _frel_32 }
+        if ((i32(mmu_ld_u32((65576u32 +% (u32(i) *% 4u32)))) == pid) && (i32(mmu_ld_u32((65704u32 +% (u32(i) *% 4u32)))) != i32(mmu_ld_u32(65544u32)))) {
+            _asg_35: i32 := i32(mmu_ld_u32(65568u32))
+            mmu_st_u32((65704u32 +% (u32(i) *% 4u32)), u32(_asg_35))
+            mmu_st_u32((65960u32 +% (u32(i) *% 4u32)), u32(0i32))
+            if (i32(mmu_ld_u32(66096u32)) == i) {
+                mmu_st_u32(66096u32, u32((-1i32)))
+            }
+            _retv_36: i32 := 0i32
+            return _retv_36
+        }
+        i = i + 1i32
+    }
+    if !_frd_33 { mmu_trap() }
+    _retv_37: i32 := (-1i32)
+    return _retv_37
+}
+
+fn sched_task_count() -> i32 {
+    i: i32 := 0i32
+    cnt: i32 := 0i32
+    i = 0i32
+    _frd_41: bool := false
+    _frel_40: for _fri_39 in 0u32..16777216u32 {
+        if !((i < i32(mmu_ld_u32(65536u32)))) { _frd_41 = true; stop _frel_40 }
+        if ((i32(mmu_ld_u32((65704u32 +% (u32(i) *% 4u32)))) == i32(mmu_ld_u32(65552u32))) || (i32(mmu_ld_u32((65704u32 +% (u32(i) *% 4u32)))) == i32(mmu_ld_u32(65560u32)))) {
+            cnt = (cnt + 1i32)
+        }
+        i = i + 1i32
+    }
+    if !_frd_41 { mmu_trap() }
+    _retv_43: i32 := cnt
+    return _retv_43
+}
+
+#[always_inline]
+fn sched_running_pid() -> i32 {
+    if (i32(mmu_ld_u32(66096u32)) < 0i32) {
+        _retv_45: i32 := 0i32
+        return _retv_45
+    }
+    _ldc_46: i32 := i32(mmu_ld_u32(66096u32))
+    _ldc_47: i32 := i32(mmu_ld_u32((65576u32 +% (u32(_ldc_46) *% 4u32))))
+    _retv_48: i32 := _ldc_47
+    return _retv_48
+}
+
+#[always_inline]
+fn sched_total_ticks() -> u64 {
+    _ldc_50: u64 := mmu_ld_u64(66104u32)
+    _retv_51: u64 := _ldc_50
+    return _retv_51
+}
+
+#[always_inline]
+fn sched_task_state(idx: i32) -> i32 {
+    if ((idx < 0i32) || (idx >= i32(mmu_ld_u32(65536u32)))) {
+        _retv_53: i32 := 0i32
+        return _retv_53
+    }
+    _ldc_54: i32 := i32(mmu_ld_u32((65704u32 +% (u32(idx) *% 4u32))))
+    _retv_55: i32 := _ldc_54
+    return _retv_55
+}
+
+#[always_inline]
+fn sched_task_prio(idx: i32) -> i32 {
+    if ((idx < 0i32) || (idx >= i32(mmu_ld_u32(65536u32)))) {
+        _retv_57: i32 := 0i32
+        return _retv_57
+    }
+    _ldc_58: i32 := i32(mmu_ld_u32((65832u32 +% (u32(idx) *% 4u32))))
+    _retv_59: i32 := _ldc_58
+    return _retv_59
+}
+
+fn sched_selftest() -> i32 {
+    p1: i32 := 0i32
+    p2: i32 := 0i32
+    sched_init()
+    p1 = sched_spawn(1i32, 3i32)
+    p2 = sched_spawn(10i32, 2i32)
+    if ((p1 <= 0i32) || (p2 <= 0i32)) {
+        _retv_61: i32 := 0i32
+        return _retv_61
+    }
+    if (sched_tick() != p2) {
+        _retv_62: i32 := 0i32
+        return _retv_62
+    }
+    if (sched_tick() != p2) {
+        _retv_63: i32 := 0i32
+        return _retv_63
+    }
+    if (sched_tick() != p1) {
+        _retv_64: i32 := 0i32
+        return _retv_64
+    }
+    _retv_65: i32 := 1i32
+    return _retv_65
+}

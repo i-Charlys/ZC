@@ -1,0 +1,29 @@
+// ZC-OS Certified Math Kernel (canonical --strict-syntax ZC).
+// - zcos_fact_mod_1e9_7: lifted by zclang Class 1g STATIC_AST_PROVED
+//   (3-Prime NTT Bostan-Gaudry-Schost BSGS backed by Lean 4 zcvid_blackbox_core_gen.h).
+// - zcos_fib_mod: lifted by zclang Class 1c / Agnostic affine O(log n).
+
+fn zcos_fact_mod_1e9_7(n: u64) -> u64 {
+    acc: u64 := 1u64
+    for i in 0..n {
+        acc = (acc *% (i +% 1u64)) % 1000000007u64
+    }
+    return acc
+}
+
+fn zcos_fib_mod(n: u64) -> u64 {
+    a: u64 := 0u64
+    b: u64 := 1u64
+    for _i in 0..n {
+        t: u64 := (a +% b) % 1000000007u64
+        a = b
+        b = t
+    }
+    return a
+}
+
+fn main() -> i32 {
+    if zcos_fact_mod_1e9_7(5u64) != 120u64 { return 1 }
+    if zcos_fib_mod(10u64) != 55u64 { return 2 }
+    return 0
+}

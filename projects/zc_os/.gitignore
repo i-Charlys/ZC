@@ -1,0 +1,7 @@
+build/
+ui_rune/target/
+*.a
+*.o
+*.elf
+*.png
+__pycache__/

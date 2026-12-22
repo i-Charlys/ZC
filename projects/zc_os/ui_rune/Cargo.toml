@@ -1,0 +1,7 @@
+[package]
+name = "zcos-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "40136003ab4c760e5d263c3012b86f27c5916b60", default-features = false, features = ["full-runtime", "cpu-boot", "headless", "png", "embedded-fonts", "desktop-shell", "tooling"] }

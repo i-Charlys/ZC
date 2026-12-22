@@ -1,0 +1,6 @@
+[package]
+name = "zc_lz4_c"
+version = "0.1.0"
+kind = "lib"
+source_lang = "c"
+origin = "/home/kylian/workspace/ZC/projects/zc_os/vendor_libs/zc_lz4_c"

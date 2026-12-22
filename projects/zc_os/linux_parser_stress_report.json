@@ -1,0 +1,97 @@
+{
+  "linux_root": "/tmp/linux_kernel_stress",
+  "subsystems": [
+    "lib",
+    "mm",
+    "kernel/sched",
+    "crypto",
+    "fs/ramfs"
+  ],
+  "total_c_files": 1077,
+  "total_lines": 805083,
+  "total_bytes": 22571571,
+  "parsed_ok": 365,
+  "parsed_fail": 712,
+  "parse_ok_pct": 33.89,
+  "elapsed_sec": 9.58,
+  "lines_per_sec": 84061,
+  "top_5_failure_categories": [
+    {
+      "category": "expected_token_macro_or_gnu",
+      "count": 711
+    },
+    {
+      "category": "lexer_literal_or_macro",
+      "count": 1
+    }
+  ],
+  "sample_kernel_primitives": [
+    {
+      "file": "lib/kfifo.c",
+      "lines": 596,
+      "parse_ok": false,
+      "flat_lift_ok": false,
+      "error": "lib/kfifo.c:190:20: Expected OP(')'), got OP('*')"
+    },
+    {
+      "file": "lib/lz4/lz4_decompress.c",
+      "lines": 720,
+      "parse_ok": true,
+      "flat_lift_ok": false
+    },
+    {
+      "file": "lib/rbtree.c",
+      "lines": 619,
+      "parse_ok": true,
+      "flat_lift_ok": false
+    }
+  ],
+  "ok_examples": [
+    "crypto/asymmetric_keys/mscode_parser.c",
+    "crypto/asymmetric_keys/pkcs7_trust.c",
+    "crypto/asymmetric_keys/pkcs7_verify.c",
+    "crypto/asymmetric_keys/public_key.c",
+    "crypto/asymmetric_keys/signature.c",
+    "crypto/asymmetric_keys/verify_pefile_test.c",
+    "crypto/async_tx/async_memcpy.c",
+    "crypto/async_tx/async_xor.c",
+    "crypto/cast_common.c",
+    "crypto/cipher.c",
+    "crypto/crypto_engine.c",
+    "crypto/dh_helper.c"
+  ],
+  "fail_examples": [
+    {
+      "file": "crypto/842.c",
+      "error": "crypto/842.c:71:19: Expected OP(';'), got IDENT('crypto842_mod_init')"
+    },
+    {
+      "file": "crypto/acompress.c",
+      "error": "crypto/acompress.c:51:27: Expected OP(';'), got IDENT('crypto_acomp_report')"
+    },
+    {
+      "file": "crypto/adiantum.c",
+      "error": "crypto/adiantum.c:357:13: Expected OP(';'), got OP('*')"
+    },
+    {
+      "file": "crypto/aead.c",
+      "error": "crypto/aead.c:136:27: Expected OP(';'), got IDENT('crypto_aead_report')"
+    },
+    {
+      "file": "crypto/aegis128-core.c",
+      "error": "crypto/aegis128-core.c:288:12: Expected OP(';'), got OP('*')"
+    },
+    {
+      "file": "crypto/aegis128-neon-inner.c",
+      "error": "crypto/aegis128-neon-inner.c:214:32: Expected OP(';'), got IDENT('__aligned')"
+    },
+    {
+      "file": "crypto/aegis128-neon.c",
+      "error": "crypto/aegis128-neon.c:12:28: Expected OP(';'), got IDENT('__ro_after_init')"
+    },
+    {
+      "file": "crypto/aes.c",
+      "error": "crypto/aes.c:52:27: Expected OP(';'), got IDENT('crypto_aes_cmac_setkey')"
+    }
+  ]
+}
