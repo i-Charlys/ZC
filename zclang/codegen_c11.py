@@ -13732,11 +13732,22 @@ class _C11Codegen:
             "default_idx": default_idx,
             "cur_arm_idx": None,
         }
+        sm_stmt_start = len(self._stmts)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
         finally:
             self._sm_ctx = saved_sm
             self._loop_frames.pop()
+        if used_labels and sm_stmt_start < len(self._stmts):
+            emitted_tail = self._stmts[sm_stmt_start:]
+            unused_lbls = {
+                lbl
+                for lbl in used_labels
+                if not any(f"goto {lbl};" in ln or f"&&{lbl}" in ln for ln in emitted_tail)
+            }
+            if unused_lbls:
+                drop_defs = {f"{lbl}: ;" for lbl in unused_lbls}
+                self._stmts[sm_stmt_start:] = [ln for ln in emitted_tail if ln.strip() not in drop_defs]
         if frame.cont_used:
             self._emit_line(f"{frame.cont_label}: ;")
         self._emit_line(f"if (ZC_RT_UNLIKELY(--{rem_var} == 0u)) {{ break; }}")
