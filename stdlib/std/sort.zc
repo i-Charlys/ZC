@@ -332,10 +332,10 @@ fn sort_le8_i64(s: i64[]) {
 }
 
 fn bidir_merge_i64(a: i64[], lo: i64, mid: i64, hi: i64) {
-    n := hi - lo
-    if lo < 0 || hi > a.len || n <= 1 || n > 32 || mid <= 0 || mid >= n {
+    if lo < 0 || hi > a.len || lo >= hi || hi - lo <= 1 || hi - lo > 32 || mid <= 0 || mid >= hi - lo {
         return
     }
+    n := hi - lo
     buf: i64[32] := uninit
     for i in 0..n {
         buf[i & 31] = a[lo + i]
@@ -651,13 +651,16 @@ fn partition_lomuto_i64(a: i64[], lo: i64, hi: i64) -> i64 {
     p
 }
 
-pub fn sort_i64(a: i64[]) {
-    total := a.len
+fn pdqsort_range_i64(a: i64[], init_lo: i64, init_hi: i64) {
+    if init_lo < 0 || init_hi > a.len {
+        return
+    }
+    total := init_hi - init_lo
     if total <= 1 {
         return
     }
     if total <= SORT_SMALL_CUTOFF {
-        sort_small_i64(a, 0, total)
+        sort_small_i64(a, init_lo, init_hi)
         return
     }
     st_lo: i64[64] := uninit
@@ -665,8 +668,8 @@ pub fn sort_i64(a: i64[]) {
     st_bad: i64[64] := uninit
     st_left: bool[64] := uninit
     sp := 0
-    lo := 0
-    hi := total
+    lo := init_lo
+    hi := init_hi
     bad_allowed := 2 * floor_log2(total) + 2
     leftmost := true
 
@@ -685,7 +688,7 @@ pub fn sort_i64(a: i64[]) {
             leftmost = st_left[sp & 63]
             next
         }
-        check_presorted := n > SORT_SAMPLE_THRESHOLD || (lo == 0 && hi == total)
+        check_presorted := n > SORT_SAMPLE_THRESHOLD || (lo == init_lo && hi == init_hi)
         if check_presorted && is_sample_sorted_i64(a, lo, hi) {
             if partial_insertion_sort_i64(a, lo, hi) {
                 if sp <= 0 {
@@ -818,6 +821,243 @@ pub fn sort_i64(a: i64[]) {
                 sp += 1
             }
             hi = p
+        }
+    }
+}
+
+// Level-2 L1-resident 7-bit MSB Radix Scatter + branchless register networks (0 malloc)
+fn radix_l2_i64(a: i64[], bs: i64, be: i64, shift: u64) {
+    if bs < 0 || be > a.len {
+        return
+    }
+    bn := be - bs
+    if bn <= SORT_SMALL_CUTOFF {
+        sort_small_i64(a, bs, be)
+        return
+    }
+    if bn > 2048 {
+        pdqsort_range_i64(a, bs, be)
+        return
+    }
+    sign_bit := 0x8000000000000000u64
+    shift2 := shift >= 7u64 ? shift - 7u64 : 0u64
+    counts: u32[128] := [0u32; 128]
+    for i in 0..bn {
+        b := ((u64(a[bs + i]) ^ sign_bit) >> shift2) & 127u64
+        counts[b & 127u64] += 1u32
+    }
+    starts: u32[128] := uninit
+    cur: u32[128] := uninit
+    ends: u32[128] := uninit
+    acc := 0u32
+    for b in 0..128 {
+        starts[b] = acc
+        cur[b] = acc
+        acc += counts[b]
+        ends[b] = acc
+    }
+    aux: i64[2048] := uninit
+    for i in 0..bn {
+        v := a[bs + i]
+        b := ((u64(v) ^ sign_bit) >> shift2) & 127u64
+        pos := cur[b & 127u64]
+        cur[b & 127u64] = pos + 1u32
+        aux[u64(pos) & 2047u64] = v
+    }
+    if shift2 == 0u64 {
+        for i in 0..bn {
+            a[bs + i] = aux[i & 2047]
+        }
+        return
+    }
+    for i in 0..bn {
+        a[bs + i] = aux[i & 2047]
+    }
+    for b in 0..128 {
+        s2 := i64(starts[b])
+        e2 := i64(ends[b])
+        sz := e2 - s2
+        if sz == 2 {
+            p0 := bs + s2
+            if p0 >= 0 && p0 + 1 < a.len {
+                x0 := a[p0]
+                x1 := a[p0 + 1]
+                lt := x0 < x1
+                a[p0] = lt ? x0 : x1
+                a[p0 + 1] = lt ? x1 : x0
+            }
+        } else if sz == 3 {
+            p0 := bs + s2
+            if p0 >= 0 && p0 + 2 < a.len {
+                x0 := a[p0]
+                x1 := a[p0 + 1]
+                x2 := a[p0 + 2]
+                t := x0 < x1 ? x0 : x1
+                x1 = x0 < x1 ? x1 : x0
+                x0 = t
+                t = x1 < x2 ? x1 : x2
+                x2 = x1 < x2 ? x2 : x1
+                x1 = t
+                t = x0 < x1 ? x0 : x1
+                x1 = x0 < x1 ? x1 : x0
+                x0 = t
+                a[p0] = x0
+                a[p0 + 1] = x1
+                a[p0 + 2] = x2
+            }
+        } else if sz == 4 {
+            p0 := bs + s2
+            if p0 >= 0 && p0 + 3 < a.len {
+                x0 := a[p0]
+                x1 := a[p0 + 1]
+                x2 := a[p0 + 2]
+                x3 := a[p0 + 3]
+                t := x0 < x1 ? x0 : x1
+                x1 = x0 < x1 ? x1 : x0
+                x0 = t
+                t = x2 < x3 ? x2 : x3
+                x3 = x2 < x3 ? x3 : x2
+                x2 = t
+                t = x0 < x2 ? x0 : x2
+                x2 = x0 < x2 ? x2 : x0
+                x0 = t
+                t = x1 < x3 ? x1 : x3
+                x3 = x1 < x3 ? x3 : x1
+                x1 = t
+                t = x1 < x2 ? x1 : x2
+                x2 = x1 < x2 ? x2 : x1
+                x1 = t
+                a[p0] = x0
+                a[p0 + 1] = x1
+                a[p0 + 2] = x2
+                a[p0 + 3] = x3
+            }
+        } else if sz > 4 {
+            if sz <= SORT_SMALL_CUTOFF {
+                sort_small_i64(a, bs + s2, bs + e2)
+            } else {
+                pdqsort_range_i64(a, bs + s2, bs + e2)
+            }
+        }
+    }
+}
+
+// In-place 8-bit MSB Radix (American Flag / SkaSort) + L1-hot 7-bit Scatter + PDQSort hybrid (0 malloc).
+// Preserves full general i64 semantics across [-2^63, 2^63 - 1] via sign-bit flip bijection.
+pub fn sort_i64(a: i64[]) {
+    total := a.len
+    if total <= 1 {
+        return
+    }
+    if total <= SORT_SMALL_CUTOFF {
+        sort_small_i64(a, 0, total)
+        return
+    }
+    if total < 4096 || total > 2147483647 {
+        pdqsort_range_i64(a, 0, total)
+        return
+    }
+    if is_sample_sorted_i64(a, 0, total) {
+        if partial_insertion_sort_i64(a, 0, total) {
+            return
+        }
+    } else if is_sample_rev_sorted_i64(a, 0, total) {
+        reverse_range_i64(a, 0, total)
+        if partial_insertion_sort_i64(a, 0, total) {
+            return
+        }
+    }
+
+    // 1. Find exact unsigned key span [k_min, k_max] to select the top 8 differing bits
+    sign_bit := 0x8000000000000000u64
+    k_min := u64(a[0]) ^ sign_bit
+    k_max := k_min
+    for i in 1..total {
+        k := u64(a[i]) ^ sign_bit
+        if k < k_min {
+            k_min = k
+        }
+        if k > k_max {
+            k_max = k
+        }
+    }
+    diff := k_min ^ k_max
+    if diff == 0u64 {
+        return
+    }
+    top_bit := 0u64
+    tmp_d := diff
+    for _b in 0..63 {
+        tmp_d = tmp_d >> 1u64
+        if tmp_d == 0u64 {
+            stop
+        }
+        top_bit += 1u64
+    }
+    shift := top_bit >= 7u64 ? top_bit - 7u64 : 0u64
+
+    // 2. Histogram pass (256 u32 buckets on stack = 1 KiB, 0 malloc)
+    counts: u32[256] := [0u32; 256]
+    for i in 0..total {
+        b := ((u64(a[i]) ^ sign_bit) >> shift) & 255u64
+        counts[b & 255u64] += 1u32
+    }
+
+    // 3. Prefix sums (u32 arrays = 3 KiB total L1 footprint)
+    starts: u32[256] := uninit
+    cur: u32[256] := uninit
+    ends: u32[256] := uninit
+    acc := 0u32
+    for b in 0..256 {
+        starts[b] = acc
+        cur[b] = acc
+        acc += counts[b]
+        ends[b] = acc
+    }
+
+    // 4. In-place American Flag / SkaSort cycle-leader permutation (0 overflow traps)
+    u_len := u64(a.len)
+    for b in 0..256 {
+        end_b := u64(ends[b])
+        bu := u64(b)
+        for _step in 0..total {
+            idx := u64(cur[b])
+            if idx >= end_b || idx >= u_len {
+                stop
+            }
+            val := a[idx]
+            dst := ((u64(val) ^ sign_bit) >> shift) & 255u64
+            if dst == bu {
+                cur[b] = u32(idx + 1u64)
+            } else {
+                for _cyc in 0..total {
+                    d_idx := u64(cur[dst & 255u64])
+                    cur[dst & 255u64] = u32(d_idx + 1u64)
+                    if d_idx >= u_len {
+                        stop
+                    }
+                    nxt := a[d_idx]
+                    a[d_idx] = val
+                    val = nxt
+                    dst = ((u64(val) ^ sign_bit) >> shift) & 255u64
+                    if dst == bu {
+                        a[idx] = val
+                        cur[b] = u32(idx + 1u64)
+                        stop
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Sort each L1-resident bucket via Level-2 7-bit scatter + sorting networks (or PDQSort fallback)
+    if shift > 0u64 {
+        for b in 0..256 {
+            bs := i64(starts[b])
+            be := i64(ends[b])
+            if be - bs > 1 {
+                radix_l2_i64(a, bs, be, shift)
+            }
         }
     }
 }

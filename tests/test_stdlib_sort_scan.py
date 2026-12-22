@@ -243,6 +243,77 @@ fn main() -> i32 {
         cold if !verify_sorted_u64(u[0..8192], sum_u, xor_u) => return i32(20 + pat)
     }
 
+    // 4. MSB Radix + L1 Scatter edge cases (skewed >2048/<=2048 buckets, shift==0 near INT64_MIN/MAX, shift==1..15)
+    st_r := 0xDEADBEEFCAFEBABEu64
+    // 4a. Skewed: 3000 in bucket 0 (> 2048 -> pdqsort), 2000 in bucket 1 (<= 2048 -> radix_l2)
+    sum_i := 0u64
+    xor_i := 0u64
+    for i in 0..5000 {
+        st_r = st_r *% 6364136223846793005u64 +% 1442695040888963407u64
+        v := i < 3000 ? i64(st_r & 0x00FFFFFFu64) : i64((1u64 << 30u64) | (st_r & 0x00FFFFFFu64))
+        a[i] = v
+        sum_i = sum_i +% u64(v)
+        xor_i = xor_i ^ u64(v)
+    }
+    sort_i64(a[0..5000])
+    cold if !verify_sorted_i64(a[0..5000], sum_i, xor_i) => return 30i32
+
+    // 4b. Exact boundary bn == 2048 & bn == 2049
+    sum_i = 0u64
+    xor_i = 0u64
+    for i in 0..4097 {
+        st_r = st_r *% 6364136223846793005u64 +% 1442695040888963407u64
+        v := i < 2048 ? i64(st_r & 0xFFFFu64) : i64((1u64 << 24u64) | (st_r & 0xFFFFu64))
+        a[i] = v
+        sum_i = sum_i +% u64(v)
+        xor_i = xor_i ^ u64(v)
+    }
+    sort_i64(a[0..4097])
+    cold if !verify_sorted_i64(a[0..4097], sum_i, xor_i) => return 31i32
+
+    // 4c. shift == 0 near INT64_MIN (diff <= 255) & shift == 0 near INT64_MAX
+    imin_r := -9223372036854775807 - 1
+    imax_r := 9223372036854775807
+    sum_i = 0u64
+    xor_i = 0u64
+    for i in 0..4500 {
+        st_r = st_r *% 6364136223846793005u64 +% 1442695040888963407u64
+        v := imin_r + i64(st_r & 255u64)
+        a[i] = v
+        sum_i = sum_i +% u64(v)
+        xor_i = xor_i ^ u64(v)
+    }
+    sort_i64(a[0..4500])
+    cold if !verify_sorted_i64(a[0..4500], sum_i, xor_i) => return 32i32
+
+    sum_i = 0u64
+    xor_i = 0u64
+    for i in 0..4500 {
+        st_r = st_r *% 6364136223846793005u64 +% 1442695040888963407u64
+        v := imax_r - i64(st_r & 255u64)
+        a[i] = v
+        sum_i = sum_i +% u64(v)
+        xor_i = xor_i ^ u64(v)
+    }
+    sort_i64(a[0..4500])
+    cold if !verify_sorted_i64(a[0..4500], sum_i, xor_i) => return 33i32
+
+    // 4d. All bit-width shifts (shift == 1..15 covering shift2 == 0 and shift2 > 0)
+    for bits in 8..24 {
+        mask := (1u64 << u64(bits)) - 1u64
+        sum_i = 0u64
+        xor_i = 0u64
+        for i in 0..4500 {
+            st_r = st_r *% 6364136223846793005u64 +% 1442695040888963407u64
+            v := i64(st_r & mask) - i64(mask >> 1u64)
+            a[i] = v
+            sum_i = sum_i +% u64(v)
+            xor_i = xor_i ^ u64(v)
+        }
+        sort_i64(a[0..4500])
+        cold if !verify_sorted_i64(a[0..4500], sum_i, xor_i) => return i32(40 + bits)
+    }
+
     print_i64("sort_ok", 1)
     0i32
 }
@@ -547,13 +618,61 @@ fn main() -> i32 {
     cold if !expect_err(b"fals", JSON_ERR_SYNTAX) => return 35i32
     cold if !expect_err(b"nul", JSON_ERR_SYNTAX) => return 36i32
 
-    // 4. Depth overflow (> 32 nested arrays)
-    deep: u8[68] := [0u8; 68]
-    for i in 0..34 {
-        deep[i] = '['
-        deep[67 - i] = ']'
+    // 4. Depth boundary (32 ok, 33 err) & RFC 8259 uXXXX hex validation
+    d32: u8[64] := [0u8; 64]
+    for i in 0..32 {
+        d32[i] = '['
+        d32[63 - i] = ']'
     }
-    cold if !expect_err(deep[0..68], JSON_ERR_DEPTH) => return 37i32
+    cold if !expect_ok(d32[0..64], 64) => return 37i32
+    deep: u8[66] := [0u8; 66]
+    for i in 0..33 {
+        deep[i] = '['
+        deep[65 - i] = ']'
+    }
+    cold if !expect_err(deep[0..66], JSON_ERR_DEPTH) => return 38i32
+
+    cold if !expect_ok(b"\\"\\\\u0041\\\\u00Af\\"", 1) => return 39i32
+    cold if !expect_err(b"\\"\\\\uZZZZ\\"", JSON_ERR_SYNTAX) => return 40i32
+    cold if !expect_err(b"\\"\\\\u\\"a\\"", JSON_ERR_SYNTAX) => return 41i32
+    cold if !expect_err(b"{\\"\\\\uGGGG\\":1}", JSON_ERR_SYNTAX) => return 42i32
+
+    // 5. Control chars < 0x20 outside strings (must reject, never loop)
+    ctrl1: u8[3] := [0x01u8, '{', '}']
+    cold if !expect_err(ctrl1[0..3], JSON_ERR_SYNTAX) => return 43i32
+    ctrl2: u8[3] := ['{', 0x0bu8, '}']
+    cold if !expect_err(ctrl2[0..3], JSON_ERR_SYNTAX) => return 44i32
+    ctrl3: u8[3] := ['{', '}', 0x0cu8]
+    cold if !expect_err(ctrl3[0..3], JSON_ERR_TRAILING) => return 45i32
+    ctrl4: u8[4] := ['[', '1', 0x1fu8, ']']
+    cold if !expect_err(ctrl4[0..4], JSON_ERR_SYNTAX) => return 46i32
+
+    // 6. n > 512 with <= 512 tokens, exact 512 tokens, and 513-token overflow
+    big_ws: u8[700] := [32u8; 700]
+    big_ws[600] = '{'
+    big_ws[601] = '\"'
+    big_ws[602] = 'a'
+    big_ws[603] = '\"'
+    big_ws[604] = ':'
+    big_ws[605] = '1'
+    big_ws[606] = '}'
+    cold if !expect_ok(big_ws[0..700], 4) => return 47i32
+
+    arr512: u8[1021] := [44u8; 1021]
+    arr512[0] = '['
+    for i in 0..510 {
+        arr512[1 + i * 2] = '1'
+    }
+    arr512[1020] = ']'
+    cold if !expect_ok(arr512[0..1021], 512) => return 48i32
+
+    arr513: u8[1023] := [44u8; 1023]
+    arr513[0] = '['
+    for i in 0..511 {
+        arr513[1 + i * 2] = '1'
+    }
+    arr513[1022] = ']'
+    cold if !expect_err(arr513[0..1023], JSON_ERR_OVERFLOW) => return 49i32
 
     print_i64("json_ok", 1)
     0i32

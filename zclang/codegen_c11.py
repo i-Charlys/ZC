@@ -6067,13 +6067,61 @@ class _C11Codegen:
         orig_n_c = n_vb.c_name
         pre_len = len(self._stmts)
         lane_k_tmps = [self._fresh_tmp(f"tce_k{u}") for u in range(8)]
+
+        # Sound monotone linear-endpoint overflow hoist for `n * CONST` (or `CONST * n`) on i64:
+        # Since `k` steps monotonically over `[lo_k, orig_n]`, `k * C` fits in i64 for ALL `k`
+        # iff `lo_k >= k_min` and `orig_n <= k_max` where `[k_min, k_max]` is the exact safe
+        # domain of `k * C` in `[-2^63, 2^63 - 1]`.
+        tce_mul_const_bounds: Optional[Tuple[int, int, int]] = None
+        if (
+            n_vb.ty == I64_TY
+            and isinstance(step_expr, BinExpr)
+            and step_expr.op == "*"
+            and self.tc.type_of(step_expr) == I64_TY
+        ):
+            c_mul: Optional[int] = None
+            if (
+                isinstance(step_expr.left, IdentExpr)
+                and step_expr.left.name == n_vb.zc_name
+            ):
+                c_mul = self._const_int_expr(step_expr.right)
+            elif (
+                isinstance(step_expr.right, IdentExpr)
+                and step_expr.right.name == n_vb.zc_name
+            ):
+                c_mul = self._const_int_expr(step_expr.left)
+            if c_mul is not None and -(1 << 63) <= c_mul <= (1 << 63) - 1:
+                if c_mul == 0:
+                    tce_mul_const_bounds = (0, -(1 << 63), (1 << 63) - 1)
+                elif c_mul > 0:
+                    k_min = -((1 << 63) // c_mul)
+                    k_max = ((1 << 63) - 1) // c_mul
+                    tce_mul_const_bounds = (c_mul, k_min, k_max)
+                elif c_mul == -1:
+                    tce_mul_const_bounds = (-1, -(1 << 63) + 1, (1 << 63) - 1)
+                else:
+                    a_mul = -c_mul
+                    k_min = -(((1 << 63) - 1) // a_mul)
+                    k_max = (1 << 63) // a_mul
+                    tce_mul_const_bounds = (c_mul, k_min, k_max)
+
         lane_step_cs: List[str] = []
         try:
             base_c = self._emit_expr(base_expr)
             scalar_step_c = self._emit_expr(step_expr)
-            for u in range(8):
-                n_vb.c_name = lane_k_tmps[u]
-                lane_step_cs.append(self._emit_expr(step_expr))
+            if tce_mul_const_bounds is not None:
+                c_val_m = tce_mul_const_bounds[0]
+                c_lit_m = (
+                    "(INT64_MIN)"
+                    if c_val_m == -(1 << 63)
+                    else f"INT64_C({c_val_m})"
+                )
+                for u in range(8):
+                    lane_step_cs.append(f"(int64_t)({lane_k_tmps[u]} * {c_lit_m})")
+            else:
+                for u in range(8):
+                    n_vb.c_name = lane_k_tmps[u]
+                    lane_step_cs.append(self._emit_expr(step_expr))
         finally:
             n_vb.c_name = orig_n_c
         if len(self._stmts) != pre_len:
@@ -6115,21 +6163,53 @@ class _C11Codegen:
         self._emit_line("}")
         self._emit_line(f"const uint64_t {dist_tmp} = {dist_expr};")
         self._emit_line(f"const uint64_t {chunks_tmp} = {dist_tmp} >> 3;")
-        self._emit_line(f"if ({chunks_tmp} > 0u) {{")
+        chunk_cond = f"{chunks_tmp} > 0u"
+        if tce_mul_const_bounds is not None:
+            _, k_min_m, k_max_m = tce_mul_const_bounds
+            lo_k_tmp = self._fresh_tmp("tce_lok")
+            self._emit_line(
+                f"const int64_t {lo_k_tmp} = (int64_t)((uint64_t){orig_n_c} - (({chunks_tmp} << 3) - UINT64_C(1)));"
+            )
+            k_min_c = "INT64_MIN" if k_min_m == -(1 << 63) else f"INT64_C({k_min_m})"
+            k_max_c = f"INT64_C({k_max_m})"
+            chunk_cond = (
+                f"({chunks_tmp} > 0u) && ZC_RT_LIKELY(({lo_k_tmp} >= {k_min_c}) && ({orig_n_c} <= {k_max_c}))"
+            )
+        self._emit_line(f"if ({chunk_cond}) {{")
         self._indent += 1
         self._emit_line(f"{acc_c_ty} {acc_tmps[0]} = {acc_vb.c_name};")
         for u in range(1, 8):
             self._emit_line(f"{acc_c_ty} {acc_tmps[u]} = {id_c};")
-        self._emit_line(f"for (uint64_t {it_tmp} = 0u; {it_tmp} < {chunks_tmp}; ++{it_tmp}) {{")
-        self._indent += 1
-        self._emit_line(f"const {n_c_ty} {lane_k_tmps[0]} = {orig_n_c};")
-        for u in range(1, 8):
-            self._emit_line(f"const {n_c_ty} {lane_k_tmps[u]} = ({n_c_ty})({orig_n_c} - ({n_c_ty}){u});")
-        for u in range(8):
-            self._emit_line(f"{acc_tmps[u]} = ({acc_c_ty})({acc_tmps[u]} {acc_op} ({lane_step_cs[u]}));")
-        self._emit_line(f"{orig_n_c} = ({n_c_ty})({orig_n_c} - ({n_c_ty})8);")
-        self._indent -= 1
-        self._emit_line("}")
+        if tce_mul_const_bounds is not None:
+            c_val_m = tce_mul_const_bounds[0]
+            c_u64_m = c_val_m & 0xFFFFFFFFFFFFFFFF
+            step8_u64_m = (c_val_m * 8) & 0xFFFFFFFFFFFFFFFF
+            p_iv_tmp = self._fresh_tmp("tce_p")
+            self._emit_line(f"uint64_t {p_iv_tmp} = (uint64_t){orig_n_c} * UINT64_C({c_u64_m});")
+            self._emit_line(f"for (uint64_t {it_tmp} = 0u; {it_tmp} < {chunks_tmp}; ++{it_tmp}) {{")
+            self._indent += 1
+            for u in range(8):
+                lane_p_expr = (
+                    p_iv_tmp
+                    if u == 0
+                    else f"({p_iv_tmp} - UINT64_C({(c_val_m * u) & 0xFFFFFFFFFFFFFFFF}))"
+                )
+                self._emit_line(f"{acc_tmps[u]} = ({acc_c_ty})({acc_tmps[u]} {acc_op} ((int64_t){lane_p_expr}));")
+            self._emit_line(f"{p_iv_tmp} -= UINT64_C({step8_u64_m});")
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"{orig_n_c} = ({n_c_ty})((uint64_t){orig_n_c} - ({chunks_tmp} << 3));")
+        else:
+            self._emit_line(f"for (uint64_t {it_tmp} = 0u; {it_tmp} < {chunks_tmp}; ++{it_tmp}) {{")
+            self._indent += 1
+            self._emit_line(f"const {n_c_ty} {lane_k_tmps[0]} = {orig_n_c};")
+            for u in range(1, 8):
+                self._emit_line(f"const {n_c_ty} {lane_k_tmps[u]} = ({n_c_ty})({orig_n_c} - ({n_c_ty}){u});")
+            for u in range(8):
+                self._emit_line(f"{acc_tmps[u]} = ({acc_c_ty})({acc_tmps[u]} {acc_op} ({lane_step_cs[u]}));")
+            self._emit_line(f"{orig_n_c} = ({n_c_ty})({orig_n_c} - ({n_c_ty})8);")
+            self._indent -= 1
+            self._emit_line("}")
         c01 = f"({acc_c_ty})({acc_tmps[0]} {acc_op} {acc_tmps[1]})"
         c23 = f"({acc_c_ty})({acc_tmps[2]} {acc_op} {acc_tmps[3]})"
         c45 = f"({acc_c_ty})({acc_tmps[4]} {acc_op} {acc_tmps[5]})"
@@ -7950,6 +8030,21 @@ class _C11Codegen:
                     return (max(t_lo, eb[0]), min(t_hi, eb[1]))
             return (t_lo, t_hi)
 
+        if isinstance(expr, FieldExpr) and expr.field == "len":
+            tty = self.tc.type_of(expr.target)
+            if isinstance(tty, FixedArrayTy):
+                return (max(t_lo, tty.size), min(t_hi, tty.size))
+            if isinstance(tty, (SliceTy, VarArrayTy)) or (isinstance(tty, PrimTy) and tty.name == "str"):
+                return (max(t_lo, 0), min(t_hi, 0xFFFFFFFF))
+            return (t_lo, t_hi)
+
+        if isinstance(expr, TernaryExpr):
+            tr = self._eval_guarded_const_range(expr.then_expr, _depth + 1)
+            er = self._eval_guarded_const_range(expr.else_expr, _depth + 1)
+            if tr is not None and er is not None and tr[1] is not None and er[1] is not None:
+                return (max(t_lo, min(tr[0], er[0])), min(t_hi, max(tr[1], er[1])))
+            return (t_lo, t_hi)
+
         if isinstance(expr, CastExpr):
             src_ty = self.tc.type_of(expr.expr)
             if not is_int_type(src_ty):
@@ -7970,6 +8065,12 @@ class _C11Codegen:
                 lm = self._const_int_expr(expr.left)
                 if lm is not None and 0 <= lm <= t_hi:
                     return (0, min(lm, t_hi))
+                rr = self._eval_guarded_const_range(expr.right, _depth + 1)
+                if rr is not None and rr[0] >= 0 and rr[1] is not None and rr[1] <= t_hi:
+                    return (0, min(rr[1], t_hi))
+                lr = self._eval_guarded_const_range(expr.left, _depth + 1)
+                if lr is not None and lr[0] >= 0 and lr[1] is not None and lr[1] <= t_hi:
+                    return (0, min(lr[1], t_hi))
                 return (t_lo, t_hi)
             if expr.op == "%":
                 rm = self._const_int_expr(expr.right)
@@ -8262,6 +8363,57 @@ class _C11Codegen:
                             gs.refine_bound(vb.c_name, c_lhs, None)
                         else:
                             gs.refine_bound(vb.c_name, c_lhs, c_lhs)
+
+                # 1b. Propagate finite guarded bounds across `<, <=, ==` (e.g. `hi <= a.len`, `lo < hi`, `hi - lo > 1`)
+                saved_gs_1b = self._guard_state
+                self._guard_state = gs
+                try:
+                    if isinstance(lhs_core, IdentExpr) and c_rhs is None:
+                        vb_l = self._lookup_var(lhs_core.name)
+                        if vb_l is not None and is_int_type(vb_l.ty):
+                            r_rng = self._eval_guarded_const_range(rhs)
+                            if r_rng is not None and r_rng[1] is not None:
+                                if op == "<":
+                                    gs.refine_bound(vb_l.c_name, None, r_rng[1] - 1)
+                                elif op == "<=":
+                                    gs.refine_bound(vb_l.c_name, None, r_rng[1])
+                                else:
+                                    gs.refine_bound(vb_l.c_name, r_rng[0], r_rng[1])
+                    if isinstance(rhs_core, IdentExpr) and c_lhs is None:
+                        vb_r = self._lookup_var(rhs_core.name)
+                        if vb_r is not None and is_int_type(vb_r.ty):
+                            l_rng = self._eval_guarded_const_range(lhs)
+                            if l_rng is not None:
+                                if op == "<":
+                                    gs.refine_bound(vb_r.c_name, l_rng[0] + 1, None)
+                                elif op == "<=":
+                                    gs.refine_bound(vb_r.c_name, l_rng[0], None)
+                                elif l_rng[1] is not None:
+                                    gs.refine_bound(vb_r.c_name, l_rng[0], l_rng[1])
+                    # `C {<, <=} (a - b)` => `b <= a - C - (1 if < else 0)` and `a >= b + C + (1 if < else 0)`
+                    # Sound ONLY for signed integer subtraction (which traps on overflow in ZC);
+                    # unsigned subtraction wraps mod 2^W so `C < (a - b)` does NOT imply `b <= a - C - 1`.
+                    if (
+                        c_lhs is not None
+                        and isinstance(rhs_core, BinExpr)
+                        and rhs_core.op == "-"
+                        and is_signed_int_type(self.tc.type_of(rhs_core))
+                    ):
+                        a_core = self._strip_widening_casts(rhs_core.left)
+                        b_core = self._strip_widening_casts(rhs_core.right)
+                        delta = c_lhs + (1 if op == "<" else 0)
+                        a_rng = self._eval_guarded_const_range(rhs_core.left)
+                        b_rng = self._eval_guarded_const_range(rhs_core.right)
+                        if isinstance(b_core, IdentExpr) and a_rng is not None and a_rng[1] is not None:
+                            vb_b = self._lookup_var(b_core.name)
+                            if vb_b is not None and is_int_type(vb_b.ty):
+                                gs.refine_bound(vb_b.c_name, None, a_rng[1] - delta)
+                        if isinstance(a_core, IdentExpr) and b_rng is not None:
+                            vb_a = self._lookup_var(a_core.name)
+                            if vb_a is not None and is_int_type(vb_a.ty):
+                                gs.refine_bound(vb_a.c_name, b_rng[0] + delta, None)
+                finally:
+                    self._guard_state = saved_gs_1b
 
                 # 2. Array length lower bound: C {<, <=, ==} arr.len()
                 rhs_len = self._match_arr_len_minus_k(rhs)
@@ -10191,7 +10343,7 @@ class _C11Codegen:
         guards.append(f"((uint64_t){step_tmp} <= (uint64_t){sz_rem_tmp})")
         guard_expr = " && ".join(guards)
 
-        self._emit_line("/* [ZC STRIDE-FILL 4x] overflow-safe unrolled fill + scalar tail */")
+        self._emit_line("/* [ZC STRIDE-FILL 4x] (8x unrolled + SWAR s==2) overflow-safe unrolled fill + scalar tail */")
         self._emit_line("{")
         self._indent += 1
         self._emit_line(f"const {iv_c_ty} {lim_tmp} = {lim_c};")
@@ -10209,19 +10361,77 @@ class _C11Codegen:
         self._emit_line(f"size_t {j_tmp} = (size_t){iv_vb.c_name};")
         self._emit_line(f"const size_t {end_tmp} = (size_t){lim_tmp};")
         self._emit_line(f"const size_t {s_tmp} = (size_t){step_tmp};")
-        self._emit_line(f"if ({s_tmp} <= ({end_tmp} >> 2)) {{")
+        if elem_c == "uint8_t":
+            vrep_tmp = self._fresh_tmp("sf_vrep")
+            w_tmp = self._fresh_tmp("sf_w")
+            self._emit_line("#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_WIN32)")
+            self._emit_line(f"if ({s_tmp} == (size_t)2u) {{")
+            self._indent += 1
+            self._emit_line(f"while ({j_tmp} < {end_tmp} && ({j_tmp} & (size_t)6u) != (size_t)0u) {{")
+            self._indent += 1
+            self._emit_line(f"{p_tmp}[{j_tmp}] = {val_tmp};")
+            self._emit_line(f"{j_tmp} += (size_t)2u;")
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"const uint64_t {vrep_tmp} = (uint64_t){val_tmp} * UINT64_C(0x0101010101010101);")
+            self._emit_line(f"if (({j_tmp} & (size_t)1u) == (size_t)0u) {{")
+            self._indent += 1
+            self._emit_line(f"while ({j_tmp} + (size_t)8u <= {end_tmp}) {{")
+            self._indent += 1
+            self._emit_line(f"uint64_t {w_tmp};")
+            self._emit_line(f"memcpy(&{w_tmp}, {p_tmp} + {j_tmp}, 8u);")
+            self._emit_line(
+                f"{w_tmp} = ({w_tmp} & UINT64_C(0xFF00FF00FF00FF00)) | ({vrep_tmp} & UINT64_C(0x00FF00FF00FF00FF));"
+            )
+            self._emit_line(f"memcpy({p_tmp} + {j_tmp}, &{w_tmp}, 8u);")
+            self._emit_line(f"{j_tmp} += (size_t)8u;")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("} else {")
+            self._indent += 1
+            self._emit_line(f"while ({j_tmp} + (size_t)7u <= {end_tmp}) {{")
+            self._indent += 1
+            self._emit_line(f"uint64_t {w_tmp};")
+            self._emit_line(f"memcpy(&{w_tmp}, {p_tmp} + ({j_tmp} - (size_t)1u), 8u);")
+            self._emit_line(
+                f"{w_tmp} = ({w_tmp} & UINT64_C(0x00FF00FF00FF00FF)) | ({vrep_tmp} & UINT64_C(0xFF00FF00FF00FF00));"
+            )
+            self._emit_line(f"memcpy({p_tmp} + ({j_tmp} - (size_t)1u), &{w_tmp}, 8u);")
+            self._emit_line(f"{j_tmp} += (size_t)8u;")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("} else")
+            self._emit_line("#endif")
+        s5_tmp = self._fresh_tmp("sf_s5")
+        s6_tmp = self._fresh_tmp("sf_s6")
+        s7_tmp = self._fresh_tmp("sf_s7")
+        s8_tmp = self._fresh_tmp("sf_s8")
+        end8_tmp = self._fresh_tmp("sf_end8")
+        self._emit_line(f"if ({s_tmp} <= ({end_tmp} >> 3)) {{")
         self._indent += 1
         self._emit_line(f"const size_t {s2_tmp} = {s_tmp} + {s_tmp};")
         self._emit_line(f"const size_t {s3_tmp} = {s2_tmp} + {s_tmp};")
         self._emit_line(f"const size_t {s4_tmp} = {s2_tmp} + {s2_tmp};")
-        self._emit_line(f"const size_t {end4_tmp} = {end_tmp} - {s4_tmp};")
-        self._emit_line(f"while ({j_tmp} <= {end4_tmp}) {{")
+        self._emit_line(f"const size_t {s5_tmp} = {s4_tmp} + {s_tmp};")
+        self._emit_line(f"const size_t {s6_tmp} = {s4_tmp} + {s2_tmp};")
+        self._emit_line(f"const size_t {s7_tmp} = {s4_tmp} + {s3_tmp};")
+        self._emit_line(f"const size_t {s8_tmp} = {s4_tmp} + {s4_tmp};")
+        self._emit_line(f"const size_t {end8_tmp} = {end_tmp} - {s8_tmp};")
+        self._emit_line(f"while ({j_tmp} <= {end8_tmp}) {{")
         self._indent += 1
         self._emit_line(f"{p_tmp}[{j_tmp}] = {val_tmp};")
         self._emit_line(f"{p_tmp}[{j_tmp} + {s_tmp}] = {val_tmp};")
         self._emit_line(f"{p_tmp}[{j_tmp} + {s2_tmp}] = {val_tmp};")
         self._emit_line(f"{p_tmp}[{j_tmp} + {s3_tmp}] = {val_tmp};")
-        self._emit_line(f"{j_tmp} += {s4_tmp};")
+        self._emit_line(f"{p_tmp}[{j_tmp} + {s4_tmp}] = {val_tmp};")
+        self._emit_line(f"{p_tmp}[{j_tmp} + {s5_tmp}] = {val_tmp};")
+        self._emit_line(f"{p_tmp}[{j_tmp} + {s6_tmp}] = {val_tmp};")
+        self._emit_line(f"{p_tmp}[{j_tmp} + {s7_tmp}] = {val_tmp};")
+        self._emit_line(f"{j_tmp} += {s8_tmp};")
         self._indent -= 1
         self._emit_line("}")
         self._indent -= 1
@@ -13367,6 +13577,167 @@ class _C11Codegen:
             if self._var_preserves_nonneg_in_loop(stmt.body, nm, pre_for_gs, mut_names, w_s):
                 preserve_for_inductive_nonneg.add(vb_s.c_name)
 
+        # Preserve bitmask-bounded loop-invariant ranges (e.g., `slot = (slot + 1) & 262143`):
+        # if `nm` starts in `[0, init_hi]` and every assignment to `nm` in `stmt.body` assigns
+        # `expr & mask` with `0 <= mask <= mask_hi` (and `nm` is never address-taken), then
+        # `nm` stays in `[0, max(init_hi, mask_hi)]` both inside the loop and after it.
+        preserve_for_masked: Dict[str, Tuple[int, int]] = {}
+        for nm in mut_names:
+            if nm == stmt.var:
+                continue
+            vb_k = self._lookup_var(nm)
+            if vb_k is None or not is_int_type(vb_k.ty) or vb_k.is_pointer_param:
+                continue
+            g_k = pre_for_gs.var_bounds.get(vb_k.c_name)
+            if g_k is None or g_k[0] < 0 or g_k[1] is None:
+                continue
+            mask_hi_found = g_k[1]
+            ok_mask = True
+
+            def _mask_expr_is_loop_invariant(e_inv: Expr, shad_inv: Set[str]) -> bool:
+                if isinstance(e_inv, LitExpr):
+                    return True
+                if isinstance(e_inv, IdentExpr):
+                    return e_inv.name not in mut_names and e_inv.name not in shad_inv
+                if isinstance(e_inv, UnaryExpr):
+                    return e_inv.op in ("-", "+", "~") and _mask_expr_is_loop_invariant(e_inv.operand, shad_inv)
+                if isinstance(e_inv, BinExpr):
+                    return _mask_expr_is_loop_invariant(e_inv.left, shad_inv) and _mask_expr_is_loop_invariant(e_inv.right, shad_inv)
+                if isinstance(e_inv, CastExpr):
+                    return _mask_expr_is_loop_invariant(e_inv.expr, shad_inv)
+                if isinstance(e_inv, FieldExpr):
+                    return _mask_expr_is_loop_invariant(e_inv.target, shad_inv)
+                if isinstance(e_inv, TernaryExpr):
+                    return (
+                        _mask_expr_is_loop_invariant(e_inv.cond, shad_inv)
+                        and _mask_expr_is_loop_invariant(e_inv.then_expr, shad_inv)
+                        and _mask_expr_is_loop_invariant(e_inv.else_expr, shad_inv)
+                    )
+                return False
+
+            def _check_mask_block(blk_m: Block, shad_m: Set[str]) -> None:
+                nonlocal mask_hi_found, ok_mask
+                if not ok_mask:
+                    return
+                ns_m = set(shad_m)
+                for st_m in blk_m.stmts:
+                    if not ok_mask:
+                        return
+                    if isinstance(st_m, LetStmt):
+                        _check_mask_expr(st_m.init, ns_m)
+                        if isinstance(st_m.bind, IdentBind):
+                            ns_m.add(st_m.bind.name)
+                        else:
+                            ok_mask = False
+                            return
+                    elif isinstance(st_m, AssignStmt):
+                        _check_mask_expr(st_m.value, ns_m)
+                        if isinstance(st_m.target, IdentExpr) and st_m.target.name == nm and nm not in ns_m:
+                            if st_m.op not in (None, "="):
+                                ok_mask = False
+                                return
+                            saved_gs_m = self._guard_state
+                            self._guard_state = pre_for_gs
+                            try:
+                                val_e = st_m.value
+                                m_hi: Optional[int] = None
+                                if isinstance(val_e, BinExpr) and val_e.op == "&":
+                                    rm_m = self._const_int_expr(val_e.right)
+                                    lm_m = self._const_int_expr(val_e.left)
+                                    if rm_m is not None and rm_m >= 0:
+                                        m_hi = rm_m
+                                    elif lm_m is not None and lm_m >= 0:
+                                        m_hi = lm_m
+                                    else:
+                                        if _mask_expr_is_loop_invariant(val_e.right, ns_m):
+                                            rr_m = self._eval_guarded_const_range(val_e.right)
+                                            if rr_m is not None and rr_m[0] >= 0 and rr_m[1] is not None:
+                                                m_hi = rr_m[1]
+                                        if m_hi is None and _mask_expr_is_loop_invariant(val_e.left, ns_m):
+                                            lr_m = self._eval_guarded_const_range(val_e.left)
+                                            if lr_m is not None and lr_m[0] >= 0 and lr_m[1] is not None:
+                                                m_hi = lr_m[1]
+                                if m_hi is None:
+                                    ok_mask = False
+                                    return
+                                if m_hi > mask_hi_found:
+                                    mask_hi_found = m_hi
+                            finally:
+                                self._guard_state = saved_gs_m
+                        elif isinstance(st_m.target, IndexExpr):
+                            _check_mask_expr(st_m.target.target, ns_m)
+                            _check_mask_expr(st_m.target.index, ns_m)
+                    elif isinstance(st_m, ExprStmt):
+                        _check_mask_expr(st_m.expr, ns_m)
+                    elif isinstance(st_m, ReturnStmt):
+                        _check_mask_expr(st_m.value, ns_m)
+                    elif isinstance(st_m, ForStmt):
+                        _check_mask_expr(st_m.start, ns_m)
+                        _check_mask_expr(st_m.end, ns_m)
+                        _check_mask_block(st_m.body, ns_m | {st_m.var})
+                    elif isinstance(st_m, WhileStmt):
+                        _check_mask_expr(st_m.cond, ns_m)
+                        _check_mask_block(st_m.body, ns_m)
+                    elif isinstance(st_m, (BreakStmt, ContinueStmt)):
+                        pass
+                    else:
+                        ok_mask = False
+                if blk_m.tail_expr is not None:
+                    _check_mask_expr(blk_m.tail_expr, ns_m)
+
+            def _check_mask_expr(e_m: Optional[Expr], shad_m: Set[str]) -> None:
+                nonlocal ok_mask
+                if e_m is None or not ok_mask:
+                    return
+                if isinstance(e_m, (LitExpr, IdentExpr)):
+                    return
+                if isinstance(e_m, UnaryExpr):
+                    if e_m.op in ("&", "&mut") and isinstance(e_m.operand, IdentExpr) and e_m.operand.name == nm and nm not in shad_m:
+                        ok_mask = False
+                        return
+                    _check_mask_expr(e_m.operand, shad_m)
+                elif isinstance(e_m, BinExpr):
+                    _check_mask_expr(e_m.left, shad_m)
+                    _check_mask_expr(e_m.right, shad_m)
+                elif isinstance(e_m, CastExpr):
+                    _check_mask_expr(e_m.expr, shad_m)
+                elif isinstance(e_m, IndexExpr):
+                    _check_mask_expr(e_m.target, shad_m)
+                    _check_mask_expr(e_m.index, shad_m)
+                elif isinstance(e_m, FieldExpr):
+                    _check_mask_expr(e_m.target, shad_m)
+                elif isinstance(e_m, TernaryExpr):
+                    _check_mask_expr(e_m.cond, shad_m)
+                    _check_mask_expr(e_m.then_expr, shad_m)
+                    _check_mask_expr(e_m.else_expr, shad_m)
+                elif isinstance(e_m, IfExpr):
+                    _check_mask_expr(e_m.cond, shad_m)
+                    _check_mask_block(e_m.then_block, shad_m)
+                    if e_m.else_branch is not None:
+                        if isinstance(e_m.else_branch, Block):
+                            _check_mask_block(e_m.else_branch, shad_m)
+                        else:
+                            _check_mask_expr(e_m.else_branch, shad_m)
+                elif isinstance(e_m, Block):
+                    _check_mask_block(e_m, shad_m)
+                elif isinstance(e_m, CallExpr):
+                    _check_mask_expr(e_m.callee, shad_m)
+                    for a_m in e_m.args:
+                        _check_mask_expr(a_m, shad_m)
+                else:
+                    ok_mask = False
+
+            _check_mask_block(stmt.body, {stmt.var})
+            if ok_mask:
+                preserve_for_masked[vb_k.c_name] = (0, mask_hi_found)
+
+        saved_gs_rng = self._guard_state
+        self._guard_state = pre_for_gs
+        try:
+            s_rng = self._eval_guarded_const_range(stmt.start)
+            e_rng = self._eval_guarded_const_range(stmt.end)
+        finally:
+            self._guard_state = saved_gs_rng
         saved_ranges = self._loop_var_ranges
         saved_gs = self._guard_state
         self._loop_var_ranges = next_ranges
@@ -13375,6 +13746,9 @@ class _C11Codegen:
             self._guard_state.refine_bound(cn, 0, 0xFFFFFFFF + 1000000)
         for cn in preserve_for_inductive_nonneg:
             self._guard_state.nonneg_invariants.add(cn)
+        for cn, (m_lo, m_hi) in preserve_for_masked.items():
+            self._guard_state.refine_bound(cn, m_lo, m_hi)
+            saved_gs.refine_bound(cn, m_lo, m_hi)
         self._push_scope()
         c_var = self._fresh_c_var(stmt.var)
         eff_var_ty = idx_ty if is_int_type(idx_ty) else I64_TY
@@ -13389,17 +13763,19 @@ class _C11Codegen:
         )
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
-        if const_lo is not None or const_hi is not None:
+        eff_lo = const_lo if const_lo is not None else (s_rng[0] if s_rng is not None else None)
+        eff_hi = const_hi if const_hi is not None else (e_rng[1] if (e_rng is not None and e_rng[1] is not None) else None)
+        if eff_lo is not None or eff_hi is not None:
             self._guard_state.refine_bound(
                 c_var,
-                const_lo,
-                (const_hi if stmt.inclusive else const_hi - 1) if const_hi is not None else None,
+                eff_lo,
+                (eff_hi if stmt.inclusive else eff_hi - 1) if eff_hi is not None else None,
             )
-        # Prove inductive accumulator bounds & preserve array element bounds for constant-range `for` loops
+        # Prove inductive accumulator bounds & preserve array element bounds for bounded `for` loops
         # so safe signed arithmetic elides trap checks (both inside the loop and after it).
-        if const_lo is not None and const_hi is not None:
+        if eff_lo is not None and eff_hi is not None and (eff_hi - eff_lo) <= 0x100000000:
             self._analyze_for_loop_bounds_and_arrays(
-                stmt, const_lo, const_hi, pre_for_gs, saved_gs
+                stmt, eff_lo, eff_hi, pre_for_gs, saved_gs
             )
         # Brique 9: Add exact affine loop bounds `start <= c_var <= end - 1` (or `<= end` if inclusive)
         s_aff = self._extract_affine(stmt.start)
@@ -13457,6 +13833,8 @@ class _C11Codegen:
             self._emit_line("}")
         else:
             if not self._try_emit_pairwise_i64_reduction(
+                stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
+            ) and not self._try_emit_branchless_count_for(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ) and not self._try_emit_sm_switch_for_loop(
                 stmt, const_lo, const_hi, frame, start_tmp, end_tmp
@@ -13624,6 +14002,12 @@ class _C11Codegen:
                 r = self._eval_guarded_const_range(expr)
                 if r is not None and r[1] is not None:
                     return (r[0], r[1])
+                return (t_lo, t_hi)
+            if isinstance(expr, TernaryExpr):
+                tr = _eval_rng(expr.then_expr, lvars, larrs, depth + 1)
+                er = _eval_rng(expr.else_expr, lvars, larrs, depth + 1)
+                if tr is not None and er is not None:
+                    return (max(t_lo, min(tr[0], er[0])), min(t_hi, max(tr[1], er[1])))
                 return (t_lo, t_hi)
             if isinstance(expr, CastExpr):
                 src_ty = self.tc.type_of(expr.expr)
@@ -13813,7 +14197,7 @@ class _C11Codegen:
                         ):
                             step_op = s.value.op
                             step_rhs = s.value.right
-                        elif s.op in ("+=", "-="):
+                        elif s.op in ("+", "-", "+=", "-="):
                             step_op = s.op[0]
                             step_rhs = s.value
                         if tnm not in cur_shad and tnm in outer_accs:
@@ -14655,8 +15039,78 @@ class _C11Codegen:
         rt_tmps = [self._fresh_tmp(f"rt{k}") for k in range(4)]
 
         self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+        batch_i64_mul = (
+            isinstance(rhs, BinExpr)
+            and rhs.op == "*"
+            and self.tc.type_of(rhs) == I64_TY
+            and self.tc.type_of(rhs.left) == I64_TY
+            and self.tc.type_of(rhs.right) == I64_TY
+        )
+
+        def _is_trap_free_mul_leaf(e_lf: Expr) -> bool:
+            if isinstance(e_lf, (LitExpr, IdentExpr)):
+                return True
+            if isinstance(e_lf, IndexExpr) and isinstance(e_lf.target, IdentExpr):
+                h_lf = self._hoisted_arrays.get(e_lf.target.name)
+                if h_lf is not None and not h_lf.is_byte_ptr and id(e_lf) in h_lf.unchecked_node_ids:
+                    if isinstance(e_lf.index, (LitExpr, IdentExpr)):
+                        return True
+            return False
+
         self._emit_line(f"if ({start_tmp} < {end_tmp}) {{")
         self._indent += 1
+        if batch_i64_mul and _is_trap_free_mul_leaf(rhs.left) and _is_trap_free_mul_leaf(rhs.right):
+            assert isinstance(rhs, BinExpr)
+            ra_w_tmp = self._fresh_tmp("ra_w")
+            or_hi_tmp = self._fresh_tmp("or_hi")
+            ml_tmp = self._fresh_tmp("ml")
+            mr_tmp = self._fresh_tmp("mr")
+            fb_i_tmp = self._fresh_tmp("fb_i")
+            self._emit_line(f"uint64_t {ra_w_tmp} = UINT64_C(0);")
+            self._emit_line(f"uint64_t {or_hi_tmp} = UINT64_C(0);")
+            self._emit_line(f"for (; {c_var} < {end_tmp}; ++{c_var}) {{")
+            self._indent += 1
+            lk_s = self._emit_expr(rhs.left)
+            rk_s = self._emit_expr(rhs.right)
+            self._emit_line(f"int64_t {ml_tmp} = (int64_t)({lk_s});")
+            self._emit_line(f"int64_t {mr_tmp} = (int64_t)({rk_s});")
+            self._emit_line(
+                f"{or_hi_tmp} |= ((uint64_t){ml_tmp} + UINT64_C(0x80000000)) | ((uint64_t){mr_tmp} + UINT64_C(0x80000000));"
+            )
+            self._emit_line(
+                f"{ra_w_tmp} += (uint64_t)((int64_t)(int32_t){ml_tmp} * (int64_t)(int32_t){mr_tmp});"
+            )
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"if (ZC_RT_UNLIKELY(({or_hi_tmp} >> 32) != UINT64_C(0))) {{")
+            self._indent += 1
+            self._emit_line(f"{ra_w_tmp} = UINT64_C(0);")
+            self._emit_line(f"for ({idx_c_ty} {fb_i_tmp} = {start_tmp}; {fb_i_tmp} < {end_tmp}; ++{fb_i_tmp}) {{")
+            self._indent += 1
+            try:
+                iv_vb.c_name = fb_i_tmp
+                lk_fb = self._emit_expr(rhs.left)
+                rk_fb = self._emit_expr(rhs.right)
+            finally:
+                iv_vb.c_name = c_var
+            self._emit_line(
+                f"{ra_w_tmp} += (uint64_t)zc_rt_i64_mul_chk((int64_t)({lk_fb}), (int64_t)({rk_fb}));"
+            )
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+            comb_op = "-" if is_sub else "+"
+            if acc_vb.ty == I64_TY:
+                self._emit_line(
+                    f"{acc_vb.c_name} = (int64_t)((uint64_t){acc_vb.c_name} {comb_op} {ra_w_tmp});"
+                )
+            else:
+                self._emit_line(f"{acc_vb.c_name} {comb_op}= {ra_w_tmp};")
+            self._indent -= 1
+            self._emit_line("}")
+            return True
+
         self._emit_line(f"uint64_t {rn_tmp} = (uint64_t){end_tmp} - (uint64_t){start_tmp};")
         self._emit_line(f"if ({rn_tmp} >= UINT64_C(4)) {{")
         self._indent += 1
@@ -14665,13 +15119,6 @@ class _C11Codegen:
         )
         self._emit_line(f"uint64_t {ra0_tmp} = UINT64_C(0);")
         self._emit_line(f"uint64_t {ra1_tmp} = UINT64_C(0);")
-        batch_i64_mul = (
-            isinstance(rhs, BinExpr)
-            and rhs.op == "*"
-            and self.tc.type_of(rhs) == I64_TY
-            and self.tc.type_of(rhs.left) == I64_TY
-            and self.tc.type_of(rhs.right) == I64_TY
-        )
         self._emit_line(f"for (; {c_var} < {end4_tmp}; {c_var} += {lit_macro}(4)) {{")
         self._indent += 1
         try:
@@ -14719,6 +15166,142 @@ class _C11Codegen:
         self._emit_line(f"{acc_vb.c_name} = {tail_expr};")
         self._indent -= 1
         self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
+    def _try_emit_branchless_count_for(
+        self,
+        stmt: ForStmt,
+        eff_var_ty: Type,
+        idx_c_ty: str,
+        c_var: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> bool:
+        """Emit a branchless, vectorizable count loop for `for i in s..e { if pure_cond { cnt += 1 } }`."""
+        if stmt.inclusive or stmt.label is not None or eff_var_ty not in (I64_TY, U64_TY):
+            return False
+        if_e: Optional[IfExpr] = None
+        if stmt.body.tail_expr is None and len(stmt.body.stmts) == 1:
+            st0 = stmt.body.stmts[0]
+            if isinstance(st0, ExprStmt) and isinstance(st0.expr, IfExpr):
+                if_e = st0.expr
+        elif len(stmt.body.stmts) == 0 and isinstance(stmt.body.tail_expr, IfExpr):
+            if_e = stmt.body.tail_expr
+        if if_e is None:
+            return False
+        if if_e.cond_inits or if_e.else_branch is not None:
+            return False
+        if if_e.then_block.tail_expr is not None or len(if_e.then_block.stmts) != 1:
+            return False
+        asgn = if_e.then_block.stmts[0]
+        if not isinstance(asgn, AssignStmt) or not isinstance(asgn.target, IdentExpr):
+            return False
+        acc_name = asgn.target.name
+        if acc_name == stmt.var:
+            return False
+        acc_vb = self._lookup_var(acc_name)
+        if (
+            acc_vb is None
+            or acc_vb.ty not in (I64_TY, U64_TY)
+            or acc_vb.is_pointer_param
+            or acc_vb.is_fixed_array_ptr
+            or acc_vb.is_chan_scalar
+            or acc_vb.is_chan_mpsc
+        ):
+            return False
+        is_inc1 = False
+        if asgn.op == "+" and self._const_int_expr(asgn.value) == 1:
+            is_inc1 = True
+        elif (
+            asgn.op in (None, "=")
+            and isinstance(asgn.value, BinExpr)
+            and asgn.value.op == "+"
+            and isinstance(asgn.value.left, IdentExpr)
+            and asgn.value.left.name == acc_name
+            and self._const_int_expr(asgn.value.right) == 1
+        ):
+            is_inc1 = True
+        if not is_inc1:
+            return False
+
+        # Verify `if_e.cond` is pure, side-effect-free, trap-free, and uses hoisted unchecked array reads
+        has_hoisted = False
+
+        def _is_pure_cond(e: Expr) -> bool:
+            nonlocal has_hoisted
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                return e.name != acc_name
+            if isinstance(e, IndexExpr):
+                if not isinstance(e.target, IdentExpr):
+                    return False
+                h = self._hoisted_arrays.get(e.target.name)
+                if h is None or id(e) not in h.unchecked_node_ids:
+                    return False
+                vb_t = self._lookup_var(e.target.name)
+                if vb_t is None or vb_t.c_name != h.var_c_name:
+                    return False
+                has_hoisted = True
+                return isinstance(e.index, (LitExpr, IdentExpr))
+            if isinstance(e, UnaryExpr):
+                return e.op in ("!", "~") and _is_pure_cond(e.operand)
+            if isinstance(e, BinExpr):
+                return e.op in ("==", "!=", "<", "<=", ">", ">=", "&", "|", "^") and _is_pure_cond(e.left) and _is_pure_cond(e.right)
+            if isinstance(e, CastExpr):
+                return is_int_type(self.tc.type_of(e)) and is_int_type(self.tc.type_of(e.expr)) and _is_pure_cond(e.expr)
+            return False
+
+        if not _is_pure_cond(if_e.cond) or not has_hoisted:
+            return False
+
+        pre_len = len(self._stmts)
+        cond_c = self._emit_expr(if_e.cond)
+        if len(self._stmts) != pre_len:
+            del self._stmts[pre_len:]
+            return False
+
+        bc_tmp = self._fresh_tmp("bcnt")
+        self._emit_line(f"if ({start_tmp} < {end_tmp}) {{")
+        self._indent += 1
+        if acc_vb.ty == U64_TY:
+            self._emit_line(f"uint64_t {bc_tmp} = UINT64_C(0);")
+            self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+            self._indent += 1
+            self._emit_line(f"{bc_tmp} += (uint64_t)(({cond_c}) ? UINT64_C(1) : UINT64_C(0));")
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"{acc_vb.c_name} += {bc_tmp};")
+        else:
+            span_tmp = self._fresh_tmp("bspan")
+            self._emit_line(f"uint64_t {span_tmp} = (uint64_t){end_tmp} - (uint64_t){start_tmp};")
+            self._emit_line(
+                f"if (ZC_RT_LIKELY(({acc_vb.c_name} >= INT64_C(0)) && ({span_tmp} <= ((uint64_t)INT64_MAX - (uint64_t){acc_vb.c_name})))) {{"
+            )
+            self._indent += 1
+            self._emit_line(f"int64_t {bc_tmp} = INT64_C(0);")
+            self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+            self._indent += 1
+            self._emit_line(f"{bc_tmp} += (int64_t)(({cond_c}) ? INT64_C(1) : INT64_C(0));")
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"{acc_vb.c_name} += {bc_tmp};")
+            self._indent -= 1
+            self._emit_line("} else {")
+            self._indent += 1
+            self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+            self._indent += 1
+            self._emit_line(f"if ({cond_c}) {{")
+            self._indent += 1
+            self._emit_line(f"{acc_vb.c_name} = zc_rt_i64_add_chk((int64_t){acc_vb.c_name}, INT64_C(1));")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
         self._indent -= 1
         self._emit_line("}")
         return True
@@ -15626,6 +16209,7 @@ class _C11Codegen:
                 op, stmt.target, stmt.value, lhs_ty, lhs_c_override=lhs_lval
             )
             rhs_val = "" if fast_divmod is not None else self._emit_expr(stmt.value)
+            no_ovf_ca = self._is_proved_no_signed_overflow(op, stmt.target, stmt.value, lhs_ty)
             vb_lhs = self._lookup_var(stmt.target.name)
             if vb_lhs is not None:
                 prev_rng = (
@@ -15633,23 +16217,31 @@ class _C11Codegen:
                     if is_int_type(vb_lhs.ty)
                     else None
                 )
-                step_k = self._const_int_expr(stmt.value) if op == "+" else None
+                step_rng = (
+                    self._eval_guarded_const_range(stmt.value)
+                    if op in ("+", "-") and prev_rng is not None
+                    else None
+                )
                 self._record_var_mutation(vb_lhs.c_name)
                 if (
                     prev_rng is not None
                     and prev_rng[0] is not None
                     and prev_rng[1] is not None
-                    and step_k is not None
-                    and 0 <= step_k <= 1000000
+                    and step_rng is not None
+                    and step_rng[1] is not None
                 ):
-                    lo = prev_rng[0] + step_k
-                    hi = prev_rng[1] + step_k
+                    if op == "+":
+                        lo = prev_rng[0] + step_rng[0]
+                        hi = prev_rng[1] + step_rng[1]
+                    else:
+                        lo = prev_rng[0] - step_rng[1]
+                        hi = prev_rng[1] - step_rng[0]
                     if self._fits_int_type(lo, vb_lhs.ty) and self._fits_int_type(hi, vb_lhs.ty):
                         self._guard_state.refine_bound(vb_lhs.c_name, lo, hi)
             expr_c = (
                 fast_divmod
                 if fast_divmod is not None
-                else self._emit_bin_c_expr(op, lhs_lval, rhs_val, lhs_ty)
+                else self._emit_bin_c_expr(op, lhs_lval, rhs_val, lhs_ty, no_ovf_proved=no_ovf_ca)
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
             return

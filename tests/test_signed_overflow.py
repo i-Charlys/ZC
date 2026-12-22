@@ -150,12 +150,78 @@ def test_which_c_compiler_skips_elan_clang() -> None:
             os.environ["PATH"] = old_path
 
 
+def test_codegen_guard_and_mask_soundness_exploits() -> None:
+    """Regression tests for 4 codegen range-refinement & masked-loop soundness bugs:
+    - exploit1_u64_sub: unsigned subtraction wraps mod 2^64, so `C < (a - b)` must NOT refine `b`.
+    - exploit2b_shadow_mask_ovf: inner `m := ...` shadowing a bounded outer mask must NOT preserve mask range.
+    - exploit2c_iv_shadow: `for i in ...` induction var shadowing a bounded outer var must NOT preserve mask range.
+    - exploit2d_mut_mask_ovf: loop-mutated mask variable `m = ...` must NOT inherit pre-loop mask bound.
+    """
+    exploits = {
+        "exploit1_u64_sub": """
+fn trigger(a: u64, b: u64) -> i64 {
+    if a <= 10u64 && (a - b) > 5u64 {
+        x := i64(b)
+        return x + 9223372036854775750
+    }
+    return 0
+}
+fn main() -> i64 {
+    trigger(0u64, 100u64)
+}
+""",
+        "exploit2b_shadow_mask_ovf": """
+fn main() -> i64 {
+    m := 7
+    slot := 0
+    for i in 0..1 {
+        m := 9223372036854775807
+        slot = (slot + 9223372036854775800) & m
+    }
+    return slot + 100
+}
+""",
+        "exploit2c_iv_shadow": """
+fn main() -> i64 {
+    i := 7
+    slot := 0
+    for i in 9223372036854775800..9223372036854775801 {
+        slot = i & i
+    }
+    return slot + 100
+}
+""",
+        "exploit2d_mut_mask_ovf": """
+fn main() -> i64 {
+    m := 7
+    slot := 0
+    for i in 0..2 {
+        if i == 1 {
+            m = 9223372036854775807
+        }
+        slot = 9223372036854775800 & m
+    }
+    return slot + 100
+}
+""",
+    }
+    for cc in ("gcc", "clang"):
+        for opt in ("O0", "O3"):
+            for name, code in exploits.items():
+                res = _run_zc(code, cc, opt)
+                assert res.returncode != 0 and "overflow" in res.stderr, (
+                    f"{name} ({cc} -{opt}) MUST trap on signed overflow!\n"
+                    f"rc={res.returncode}\nSTDERR:\n{res.stderr}\nSTDOUT:\n{res.stdout}"
+                )
+
+
 if __name__ == "__main__":
     for fn in [
         test_signed_overflow_traps_across_cc_and_opt,
         test_wrapping_ops_wrap_cleanly,
         test_which_c_compiler_skips_elan_clang,
+        test_codegen_guard_and_mask_soundness_exploits,
     ]:
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 3/3 PASSED")
+    print("ALL 4/4 PASSED")
