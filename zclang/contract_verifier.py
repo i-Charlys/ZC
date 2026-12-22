@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from fractions import Fraction
+import hashlib
 import importlib.util
 from itertools import product
 from math import floor, gcd
@@ -516,7 +517,62 @@ def _linearize_arith(
             if _prove_aff_in_range(premises, cand, o_min, o_max):
                 return cand
             return None
+        if expr.op == "<<":
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if l is not None and r is not None and r.is_const() and 0 <= r.const < 63:
+                cand = l.scale(1 << r.const)
+                op_bounds = _wrapping_op_bounds(expr, tc)
+                if op_bounds is not None:
+                    if premises is None or not _prove_aff_in_range(premises, cand, op_bounds[0], op_bounds[1]):
+                        return None
+                return cand
+            return None
+        if expr.op == ">>":
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if l is not None and r is not None and l.is_const() and r.is_const() and l.const >= 0 and 0 <= r.const < 63:
+                return _Aff.lit(l.const >> r.const)
+            return None
+        if expr.op == "&":
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if l is not None and r is not None:
+                if l.is_const() and r.is_const() and l.const >= 0 and r.const >= 0:
+                    return _Aff.lit(l.const & r.const)
+                const_side, var_side = (r, l) if r.is_const() else ((l, r) if l.is_const() else (None, None))
+                if const_side is not None and var_side is not None and const_side.const >= 0:
+                    m = const_side.const
+                    if m == 0:
+                        return _Aff.zero()
+                    if (m & (m + 1)) == 0 and _prove_aff_in_range(premises, var_side, 0, m):
+                        return var_side
+            return None
+        if expr.op in ("|", "^"):
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if l is not None and r is not None:
+                if l.is_const() and r.is_const() and l.const >= 0 and r.const >= 0:
+                    return _Aff.lit(l.const | r.const) if expr.op == "|" else _Aff.lit(l.const ^ r.const)
+                if r.is_const() and r.const == 0:
+                    return l
+                if l.is_const() and l.const == 0:
+                    return r
+            return None
+        if expr.op in ("/", "%"):
+            l = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if l is not None and r is not None and l.is_const() and r.is_const() and l.const >= 0 and r.const > 0:
+                return _Aff.lit(l.const // r.const) if expr.op == "/" else _Aff.lit(l.const % r.const)
+            return None
     return None
+
+
+def _canonical_euclid_q_name(la: _Aff, d: int) -> str:
+    """Deterministic canonical variable name for `floor(la / d)` so `x / d`, `x % d`, `x >> k`, `x & (2^k-1)` share the exact same quotient!"""
+    key = f"{d}:{la.const}:" + ",".join(f"{k}={v}" for k, v in la.coeffs)
+    h = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return f"__euclid_q_{h}"
 
 
 def _linearize_arith_branches(
@@ -526,10 +582,171 @@ def _linearize_arith_branches(
     tc: Optional[TypeCheckResult] = None,
     premises: Sequence[_Ineq] = (),
 ) -> Optional[List[Tuple[List[_Ineq], _Aff]]]:
-    """Linearize arithmetic expr supporting `min`/`max`/`abs`/ternary via bounded case splits."""
+    """Linearize arithmetic expr supporting `min`/`max`/`abs`/ternary and exact bitwise/div/mod."""
     direct = _linearize_arith(expr, env, tc=tc, premises=premises)
     if direct is not None:
         return [([], direct)]
+    if isinstance(expr, BinExpr):
+        # Recursive composition for `+`, `-`, `*`, `<<` over branched/bitwise subexpressions
+        if expr.op in ("+", "-", "*", "<<"):
+            lv = _linearize_arith_branches(expr.left, env, tc=tc, premises=premises)
+            rv = _linearize_arith_branches(expr.right, env, tc=tc, premises=premises)
+            if lv is not None and rv is not None:
+                out_bin: List[Tuple[List[_Ineq], _Aff]] = []
+                for lg, la in lv:
+                    for rg, ra in rv:
+                        eff_prem = list(premises) + lg + rg
+                        if expr.op == "+":
+                            cand = la.add(ra)
+                        elif expr.op == "-":
+                            cand = la.sub(ra)
+                        elif expr.op == "*":
+                            if la.is_const():
+                                cand = ra.scale(la.const)
+                            elif ra.is_const():
+                                cand = la.scale(ra.const)
+                            else:
+                                return None
+                        else:  # "<<"
+                            if not (ra.is_const() and 0 <= ra.const < 63):
+                                return None
+                            cand = la.scale(1 << ra.const)
+                        if expr.op == "<<" or (
+                            tc is not None
+                            and (
+                                (tc.expr_types.get(id(expr)) or tc.expr_types.get(id(expr.left)) or tc.expr_types.get(id(expr.right)))
+                                is not None
+                                and is_unsigned_int_type(
+                                    tc.expr_types.get(id(expr)) or tc.expr_types.get(id(expr.left)) or tc.expr_types.get(id(expr.right))
+                                )
+                            )
+                        ):
+                            op_bounds = _wrapping_op_bounds(expr, tc)
+                            if op_bounds is not None and not _prove_aff_in_range(eff_prem, cand, op_bounds[0], op_bounds[1]):
+                                return None
+                        out_bin.append((lg + rg, cand))
+                return out_bin if len(out_bin) <= MAX_DNF_BRANCHES else None
+        # Exact Euclidean division / shift right: `x >> k` or `x / d` (x >= 0, d > 0)
+        if expr.op in (">>", "/"):
+            lv = _linearize_arith_branches(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if lv is not None and r is not None and r.is_const():
+                if expr.op == ">>":
+                    if not (0 <= r.const < 63):
+                        return None
+                    d = 1 << r.const
+                else:
+                    if r.const <= 0:
+                        return None
+                    d = r.const
+                out_div: List[Tuple[List[_Ineq], _Aff]] = []
+                for idx_b, (lg, la) in enumerate(lv):
+                    eff_prem = list(premises) + lg
+                    if not _prove_aff_in_range(eff_prem, la, 0, 0, skip_hi=True):
+                        return None
+                    q = _Aff.var(_canonical_euclid_q_name(la, d))
+                    # Unique integer quotient: d*q <= la <= d*q + (d - 1), q >= 0
+                    ax = [
+                        _Ineq.le(q.scale(d), la),
+                        _Ineq.le(la, q.scale(d).add(_Aff.lit(d - 1))),
+                        _Ineq.ge(q, _Aff.zero()),
+                    ]
+                    out_div.append((lg + ax, q))
+                return out_div if len(out_div) <= MAX_DNF_BRANCHES else None
+        # Exact Euclidean remainder: `x % d` (x >= 0, d > 0)
+        if expr.op == "%":
+            lv = _linearize_arith_branches(expr.left, env, tc=tc, premises=premises)
+            r = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if lv is not None and r is not None and r.is_const() and r.const > 0:
+                d = r.const
+                out_mod: List[Tuple[List[_Ineq], _Aff]] = []
+                for idx_b, (lg, la) in enumerate(lv):
+                    eff_prem = list(premises) + lg
+                    if not _prove_aff_in_range(eff_prem, la, 0, 0, skip_hi=True):
+                        return None
+                    q = _Aff.var(_canonical_euclid_q_name(la, d))
+                    rem = la.sub(q.scale(d))
+                    ax = [
+                        _Ineq.le(q.scale(d), la),
+                        _Ineq.le(la, q.scale(d).add(_Aff.lit(d - 1))),
+                        _Ineq.ge(q, _Aff.zero()),
+                    ]
+                    out_mod.append((lg + ax, rem))
+                return out_mod if len(out_mod) <= MAX_DNF_BRANCHES else None
+        # Bitwise AND with nonnegative constant mask `x & M` (exact if M = 2^k - 1, sound interval otherwise)
+        if expr.op == "&":
+            l_const = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r_const = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if r_const is not None and r_const.is_const() and r_const.const >= 0:
+                m = r_const.const
+                var_branches = _linearize_arith_branches(expr.left, env, tc=tc, premises=premises)
+            elif l_const is not None and l_const.is_const() and l_const.const >= 0:
+                m = l_const.const
+                var_branches = _linearize_arith_branches(expr.right, env, tc=tc, premises=premises)
+            else:
+                m = -1
+                var_branches = None
+            if var_branches is not None and m >= 0:
+                out_and: List[Tuple[List[_Ineq], _Aff]] = []
+                is_pow2_mask = (m > 0) and ((m & (m + 1)) == 0)
+                for idx_b, (lg, la) in enumerate(var_branches):
+                    eff_prem = list(premises) + lg
+                    if not _prove_aff_in_range(eff_prem, la, 0, 0, skip_hi=True):
+                        return None
+                    if is_pow2_mask:
+                        d = m + 1
+                        q = _Aff.var(_canonical_euclid_q_name(la, d))
+                        rem = la.sub(q.scale(d))
+                        ax = [
+                            _Ineq.le(q.scale(d), la),
+                            _Ineq.le(la, q.scale(d).add(_Aff.lit(m))),
+                            _Ineq.ge(q, _Aff.zero()),
+                        ]
+                        out_and.append((lg + ax, rem))
+                    else:
+                        v = _Aff.var(f"__bw_approx_and_{id(expr)}_{idx_b}")
+                        ax = [
+                            _Ineq.ge(v, _Aff.zero()),
+                            _Ineq.le(v, _Aff.lit(m)),
+                            _Ineq.le(v, la),
+                        ]
+                        out_and.append((lg + ax, v))
+                return out_and if len(out_and) <= MAX_DNF_BRANCHES else None
+        # Bitwise OR / XOR with nonnegative constant mask (sound exact interval bounds)
+        if expr.op in ("|", "^"):
+            l_const = _linearize_arith(expr.left, env, tc=tc, premises=premises)
+            r_const = _linearize_arith(expr.right, env, tc=tc, premises=premises)
+            if r_const is not None and r_const.is_const() and r_const.const >= 0:
+                m = r_const.const
+                var_branches = _linearize_arith_branches(expr.left, env, tc=tc, premises=premises)
+            elif l_const is not None and l_const.is_const() and l_const.const >= 0:
+                m = l_const.const
+                var_branches = _linearize_arith_branches(expr.right, env, tc=tc, premises=premises)
+            else:
+                m = -1
+                var_branches = None
+            if var_branches is not None and m >= 0:
+                out_ox: List[Tuple[List[_Ineq], _Aff]] = []
+                for idx_b, (lg, la) in enumerate(var_branches):
+                    eff_prem = list(premises) + lg
+                    if not _prove_aff_in_range(eff_prem, la, 0, 0, skip_hi=True):
+                        return None
+                    v = _Aff.var(f"__bw_approx_{'or' if expr.op == '|' else 'xor'}_{id(expr)}_{idx_b}")
+                    if expr.op == "|":
+                        ax = [
+                            _Ineq.ge(v, la),
+                            _Ineq.ge(v, _Aff.lit(m)),
+                            _Ineq.le(v, la.add(_Aff.lit(m))),
+                        ]
+                    else:
+                        ax = [
+                            _Ineq.ge(v, _Aff.zero()),
+                            _Ineq.le(v, la.add(_Aff.lit(m))),
+                            _Ineq.ge(v, la.sub(_Aff.lit(m))),
+                            _Ineq.ge(v, _Aff.lit(m).sub(la)),
+                        ]
+                    out_ox.append((lg + ax, v))
+                return out_ox if len(out_ox) <= MAX_DNF_BRANCHES else None
     if isinstance(expr, TernaryExpr):
         t_br = _linearize_bool_dnf(expr.cond, env, negated=False, tc=tc, premises=premises)
         f_br = _linearize_bool_dnf(expr.cond, env, negated=True, tc=tc, premises=premises)
@@ -1602,7 +1819,11 @@ def _prove_implication(
             neg_vars: Set[str] = set()
             for inq in neg_conj:
                 neg_vars.update(inq.vars())
-            if (sys_vars & havoc_syms) or (result_abstracted and "result" in neg_vars):
+            if (
+                (sys_vars & havoc_syms)
+                or (result_abstracted and "result" in neg_vars)
+                or any(v.startswith("__bw_approx_") for v in sys_vars)
+            ):
                 sos_res = _try_prove_implication_sos(
                     premises,
                     goal_expr,

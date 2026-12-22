@@ -5312,6 +5312,10 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_devtools(raw_argv[1:], prog=cli_prog)
         if sub == "lift":
             return cmd_lift(raw_argv[1:], prog=cli_prog)
+        if sub == "pkg":
+            from zclang.pkg_manager import cmd_pkg
+
+            return cmd_pkg(raw_argv[1:], prog=cli_prog)
         if sub == "selfhost":
             return cmd_selfhost(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):

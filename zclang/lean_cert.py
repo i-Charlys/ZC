@@ -95,6 +95,32 @@ theorem dot_matVecT (ncols : Nat) : ∀ (p : List Int) (A : List (List Int)) (x 
       simp only [matVecT, matVec] at ih
       rw [ih]
 
+theorem dot_le_of_leVec : ∀ (p u v : List Int),
+    u.length = v.length → allNonneg p = true → leVec u v → dot p u ≤ dot p v
+  | [], _, _, _, _, _ => by simp [dot]
+  | a :: ps, u, v, huv_len, hp0, hle => by
+      cases u with
+      | nil => cases v with | nil => simp [dot] | cons _ _ => cases huv_len
+      | cons u0 us =>
+        cases v with
+        | nil => cases huv_len
+        | cons v0 vs =>
+          simp only [allNonneg, Bool.and_eq_true, decide_eq_true_eq] at hp0
+          simp only [leVec] at hle
+          simp only [dot]
+          have h_head : a * u0 ≤ a * v0 := Int.mul_le_mul_of_nonneg_left hle.1 hp0.1
+          have h_tail : dot ps us ≤ dot ps vs :=
+            dot_le_of_leVec ps us vs (Nat.succ.inj huv_len) hp0.2 hle.2
+          omega
+
+theorem leVec_append_one : ∀ (u v : List Int) (a b : Int),
+    u.length = v.length → leVec u v → a ≤ b → leVec (u ++ [a]) (v ++ [b])
+  | [], [], _, _, _, _, hab => ⟨hab, trivial⟩
+  | _ :: _, [], _, _, hlen, _, _ => by cases hlen
+  | [], _ :: _, _, _, hlen, _, _ => by cases hlen
+  | u0 :: us, v0 :: vs, a, b, hlen, hle, hab =>
+      ⟨hle.1, leVec_append_one us vs a b (Nat.succ.inj hlen) hle.2 hab⟩
+
 /-- Universal Farkas Upper-Bound Soundness Theorem (Pure Lean 4.36.0 Core).
     If `p ≥ 0`, `q > 0`, `p^T A = q c^T`, and `p^T b + q c0 ≤ q U`, then
     for every integer vector `x` satisfying `A x ≤ b` (with `A.length = b.length`),
@@ -108,26 +134,8 @@ theorem farkas_upper_sound (ncols : Nat) (A : List (List Int)) (b c : List Int)
     (h_bound : dot p b + q * c0 ≤ q * U) :
     ∀ x : List Int, leVec (matVec A x) b → dot c x + c0 ≤ U := by
   intro x hAx
-  have h_le : dot p (matVec A x) ≤ dot p b := by
-    have h1 : ∀ (p u v : List Int), u.length = v.length → allNonneg p = true → leVec u v → dot p u ≤ dot p v := by
-      intro p0
-      induction p0 with
-      | nil => intro _ _ _ _ _; simp [dot]
-      | cons a ps ih =>
-        intro u v huv_len hp0 hle
-        cases u with
-        | nil => cases v with | nil => simp [dot] | cons _ _ => cases huv_len
-        | cons u0 us =>
-          cases v with
-          | nil => cases huv_len
-          | cons v0 vs =>
-            simp only [allNonneg, Bool.and_eq_true, decide_eq_true_eq] at hp0
-            simp only [leVec] at hle
-            simp only [dot]
-            have h_head : a * u0 ≤ a * v0 := Int.mul_le_mul_of_nonneg_left hle.1 hp0.1
-            have h_tail : dot ps us ≤ dot ps vs := ih us vs (Nat.succ.inj huv_len) hp0.2 hle.2
-            omega
-    exact h1 p (matVec A x) b (by simp [matVec, h_len]) hp hAx
+  have h_le : dot p (matVec A x) ≤ dot p b :=
+    dot_le_of_leVec p (matVec A x) b (by simp [matVec, h_len]) hp hAx
   have h_eq : q * dot c x = dot p (matVec A x) := by
     rw [← dot_scaleVec, ← h_dual, dot_matVecT]
   have h_mul : q * (dot c x + c0) ≤ q * U := by
@@ -139,6 +147,49 @@ theorem farkas_upper_sound (ncols : Nat) (A : List (List Int)) (b c : List Int)
     have h_qgt : q * (U + 1) ≤ q * (dot c x + c0) := Int.mul_le_mul_of_nonneg_left h_gt (by omega)
     rw [Int.mul_add, Int.mul_one] at h_qgt
     omega
+
+/-- Universal Farkas Infeasibility Theorem (Pure Lean 4.36.0 Core).
+    Certifies `requires`/`ensures`/loop contracts & bitwise/Euclidean proofs:
+    if `p ≥ 0`, `p^T A = 0`, and `p^T b < 0`, then `A x ≤ b` has no integer solution. -/
+theorem farkas_infeas_sound (ncols : Nat) (A : List (List Int)) (b p : List Int)
+    (h_len : A.length = b.length)
+    (hp : allNonneg p = true)
+    (h_dual : matVecT p A ncols = zeros ncols)
+    (h_neg : dot p b < 0) :
+    ∀ x : List Int, ¬ leVec (matVec A x) b := by
+  intro x hAx
+  have h_le : dot p (matVec A x) ≤ dot p b :=
+    dot_le_of_leVec p (matVec A x) b (by simp [matVec, h_len]) hp hAx
+  have h_zero : dot p (matVec A x) = 0 := by
+    rw [← dot_matVecT ncols p A x, h_dual, dot_zeros]
+  omega
+
+/-- Universal Chvátal-Gomory Integer Cut Soundness Theorem (Pure Lean 4.36.0 Core).
+    If `q > 0`, `p ≥ 0`, `p^T A = q a^T`, and `p^T b < q (rhs + 1)`, then every integer
+    solution of `A x ≤ b` also satisfies the strengthened system `(A ++ [a]) x ≤ (b ++ [rhs])`. -/
+theorem cg_cut_append (ncols : Nat) (A : List (List Int)) (b a : List Int)
+    (rhs : Int) (p : List Int) (q : Int)
+    (h_len : A.length = b.length)
+    (hq : 0 < q)
+    (hp : allNonneg p = true)
+    (h_dual : matVecT p A ncols = scaleVec q a)
+    (h_bound : dot p b < q * (rhs + 1)) :
+    ∀ x : List Int, leVec (matVec A x) b → leVec (matVec (A ++ [a]) x) (b ++ [rhs]) := by
+  intro x hAx
+  have h_le : dot p (matVec A x) ≤ dot p b :=
+    dot_le_of_leVec p (matVec A x) b (by simp [matVec, h_len]) hp hAx
+  have h_eq : q * dot a x = dot p (matVec A x) := by
+    rw [← dot_scaleVec, ← h_dual, dot_matVecT]
+  have h_ax : dot a x ≤ rhs := by
+    by_cases h_ok : dot a x ≤ rhs
+    · exact h_ok
+    · have h_gt : rhs + 1 ≤ dot a x := by omega
+      have h_qgt : q * (rhs + 1) ≤ q * dot a x := Int.mul_le_mul_of_nonneg_left h_gt (by omega)
+      omega
+  have h_map : matVec (A ++ [a]) x = matVec A x ++ [dot a x] := by
+    simp [matVec, List.map_append]
+  rw [h_map]
+  exact leVec_append_one (matVec A x) b (dot a x) rhs (by simp [matVec, h_len]) hAx h_ax
 
 end ZcFarkasCert
 """
@@ -213,6 +264,38 @@ def _extract_obligations(cert_bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
             _push("row_hi", rc_vec, rc0, H - 1, rc.get("hi", {}).get("p", []), rc.get("hi", {}).get("q", 1))
             _push("col_lo", [-x for x in cc_vec], -cc0, 0, cc.get("lo", {}).get("p", []), cc.get("lo", {}).get("q", 1))
             _push("col_hi", cc_vec, cc0, W - 1, cc.get("hi", {}).get("p", []), cc.get("hi", {}).get("q", 1))
+        elif kind in (
+            "contract_requires",
+            "contract_ensures",
+            "loop_invariant_init",
+            "loop_invariant_step",
+            "loop_decreases",
+        ):
+            c_info = cert.get("cert", {})
+            p_vec = c_info.get("p") if isinstance(c_info, dict) else None
+            if p_vec is None:
+                continue
+            cg_cuts = cert.get("cg_cuts", []) or []
+            obligations.append({
+                "mode": "infeas",
+                "name": f"cert_{idx}_{kind}",
+                "fn_name": cert.get("fn", fn_name),
+                "site": cert.get("obligation", kind),
+                "ncols": ncols,
+                "A": [[int(x) for x in row] for row in A],
+                "b": [int(x) for x in b],
+                "p": [int(x) for x in p_vec],
+                "cg_cuts": [
+                    {
+                        "a": [int(x) for x in cut.get("a", [])],
+                        "rhs": int(cut.get("rhs", 0)),
+                        "p": [int(x) for x in cut.get("p", [])],
+                        "q": int(cut.get("q", 1)),
+                    }
+                    for cut in cg_cuts
+                    if isinstance(cut, dict) and cut.get("kind") == "cg_cut"
+                ],
+            })
     return obligations
 
 
@@ -229,10 +312,46 @@ def emit_lean_cert_source(cert_bundle: Dict[str, Any]) -> Tuple[str, int]:
         ncols = ob["ncols"]
         A_s = _fmt_int_mat(ob["A"])
         b_s = _fmt_int_list(ob["b"])
+        p_s = _fmt_int_list(ob["p"])
+        if ob.get("mode") == "infeas":
+            cg_cuts = ob.get("cg_cuts", [])
+            lines.append(f"/-- Static Contract/Loop Farkas obligation `{ob['fn_name']}` : `{ob['site']}`. -/")
+            if not cg_cuts:
+                lines.append(
+                    f"theorem {name}_sound : ∀ x : List Int, ¬ leVec (matVec {A_s} x) {b_s} :="
+                )
+                lines.append(
+                    f"  farkas_infeas_sound {ncols} {A_s} {b_s} {p_s} (by decide) (by decide) (by decide) (by decide)"
+                )
+            else:
+                lines.append(
+                    f"theorem {name}_sound : ∀ x : List Int, ¬ leVec (matVec {A_s} x) {b_s} := by"
+                )
+                lines.append("  intro x h0")
+                cur_A = [list(r) for r in ob["A"]]
+                cur_b = list(ob["b"])
+                for ci, cut in enumerate(cg_cuts):
+                    cA_s = _fmt_int_mat(cur_A)
+                    cb_s = _fmt_int_list(cur_b)
+                    ca_s = _fmt_int_list(cut["a"])
+                    crhs_s = _fmt_int(cut["rhs"])
+                    cp_s = _fmt_int_list(cut["p"])
+                    cq_s = _fmt_int(cut["q"])
+                    lines.append(
+                        f"  have h{ci + 1} := cg_cut_append {ncols} {cA_s} {cb_s} {ca_s} {crhs_s} {cp_s} {cq_s} (by decide) (by decide) (by decide) (by decide) (by decide) x h{ci}"
+                    )
+                    cur_A.append(list(cut["a"]))
+                    cur_b.append(int(cut["rhs"]))
+                fA_s = _fmt_int_mat(cur_A)
+                fb_s = _fmt_int_list(cur_b)
+                lines.append(
+                    f"  exact farkas_infeas_sound {ncols} {fA_s} {fb_s} {p_s} (by decide) (by decide) (by decide) (by decide) x h{len(cg_cuts)}"
+                )
+            lines.append("")
+            continue
         c_s = _fmt_int_list(ob["c"])
         c0_s = _fmt_int(ob["c0"])
         U_s = _fmt_int(ob["U"])
-        p_s = _fmt_int_list(ob["p"])
         q_s = _fmt_int(ob["q"])
         lines.append(f"/-- Static Farkas obligation `{ob['fn_name']}` @ `{ob['site']}`. -/")
         lines.append(

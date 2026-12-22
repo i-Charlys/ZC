@@ -710,6 +710,10 @@ def load_manifest(manifest_path: Path) -> ZcManifest:
     include_dirs = _as_str_list(build_tbl.get("include_dirs"), "build.include_dirs", mpath)
     if "include_dirs" in data:
         include_dirs.extend(_as_str_list(data.get("include_dirs"), "include_dirs", mpath))
+    from zclang.pkg_manager import discover_package_include_dirs
+    for pkg_inc in discover_package_include_dirs(mpath.parent):
+        if pkg_inc not in include_dirs:
+            include_dirs.append(pkg_inc)
 
     lib_dirs = _as_str_list(build_tbl.get("lib_dirs"), "build.lib_dirs", mpath)
     if "lib_dirs" in data:
