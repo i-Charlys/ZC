@@ -29,6 +29,15 @@ unsafe extern "C" {
     fn zcos_get_fact_100k() -> u64;
     fn zcos_get_fib_1m() -> u64;
     fn zcos_get_selftest_mask() -> u32;
+
+    fn zcos_sovereign_delta_push(val: i64) -> i32;
+    fn zcos_sovereign_get_fiber_len() -> u64;
+    fn zcos_sovereign_get_dbsp_sum() -> i64;
+    fn zcos_sovereign_get_dbsp_gen() -> u64;
+    fn zcos_sovereign_get_mmu_faults() -> u64;
+    fn zcos_sovereign_get_dualmap_emits() -> u64;
+    fn zcos_sovereign_get_capsule_val() -> i64;
+    fn zcos_sovereign_get_capsule_ok() -> u32;
 }
 
 struct OsState {
@@ -46,6 +55,13 @@ struct OsState {
     fact_100k: u64,
     fib_1m: u64,
     selftest_mask: u32,
+    fiber_len: u64,
+    dbsp_sum: i64,
+    dbsp_gen: u64,
+    mmu_faults: u64,
+    dualmap_emits: u64,
+    capsule_val: i64,
+    capsule_ok: u32,
 }
 
 impl OsState {
@@ -65,6 +81,13 @@ impl OsState {
             self.fact_100k = zcos_get_fact_100k();
             self.fib_1m = zcos_get_fib_1m();
             self.selftest_mask = zcos_get_selftest_mask();
+            self.fiber_len = zcos_sovereign_get_fiber_len();
+            self.dbsp_sum = zcos_sovereign_get_dbsp_sum();
+            self.dbsp_gen = zcos_sovereign_get_dbsp_gen();
+            self.mmu_faults = zcos_sovereign_get_mmu_faults();
+            self.dualmap_emits = zcos_sovereign_get_dualmap_emits();
+            self.capsule_val = zcos_sovereign_get_capsule_val();
+            self.capsule_ok = zcos_sovereign_get_capsule_ok();
         }
     }
 
@@ -89,6 +112,13 @@ impl OsState {
             fact_100k: 0,
             fib_1m: 0,
             selftest_mask: 0,
+            fiber_len: 0,
+            dbsp_sum: 0,
+            dbsp_gen: 0,
+            mmu_faults: 0,
+            dualmap_emits: 0,
+            capsule_val: 0,
+            capsule_ok: 0,
         };
         s.sync_from_kernel();
         s
@@ -328,6 +358,67 @@ fn view(s: &OsState, _: &mut Cx<OsState>) -> El {
                 ),
         );
 
+    let sovereign_card = col()
+        .key("card_sovereign")
+        .w(920.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(t.card)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Sovereign 0.01% Stack  (File = RAM = DBSP = Rune)")
+                        .font(type_::BODY)
+                        .color(t.text),
+                )
+                .child(
+                    text(if s.capsule_ok == 1 {
+                        "Lean 4 Capsule Validator: OK  •  DualMap RW/RX"
+                    } else {
+                        "Lean 4 Capsule Validator: FAIL"
+                    })
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            text(format!(
+                                "LivingFiber: {} elems  •  DBSP O(1) sum = {} (gen {})",
+                                s.fiber_len, s.dbsp_sum, s.dbsp_gen
+                            ))
+                            .font(type_::BODY)
+                            .color(t.text),
+                        )
+                        .child(
+                            text(format!(
+                                "MMU 0-branch traps: {}  •  DualMap emits: {}  •  Capsule f(10) = {}",
+                                s.mmu_faults, s.dualmap_emits, s.capsule_val
+                            ))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                        ),
+                )
+                .child(action_btn("btn_dbsp_delta", "+42 DBSP Δ", true, |st| {
+                    unsafe {
+                        zcos_sovereign_delta_push(42);
+                    }
+                    st.sync_from_kernel();
+                })),
+        );
+
     col()
         .w_full()
         .h_full()
@@ -337,18 +428,19 @@ fn view(s: &OsState, _: &mut Cx<OsState>) -> El {
             col()
                 .w_full()
                 .px(20.0)
-                .py(20.0)
-                .gap(14.0)
+                .py(18.0)
+                .gap(12.0)
                 .child(row().w_full().gap(14.0).child(sched_card).child(mem_card))
                 .child(row().w_full().gap(14.0).child(vfs_card).child(io_card))
-                .child(math_card),
+                .child(math_card)
+                .child(sovereign_card),
         )
 }
 
 fn main() {
     rune::run(AppSpec::<OsState>::new(
         "ZC-OS 1.0 Desktop",
-        (960.0, 560.0),
+        (960.0, 690.0),
         OsState::default,
         view,
     ));
@@ -365,14 +457,20 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(OsState::default(), view, (960.0, 560.0), env);
+        let mut rt = Runtime::new(OsState::default(), view, (960.0, 690.0), env);
         rt.frame(0.0);
 
         assert_eq!(rt.state.selftest_mask, 0b11_1111);
         assert_eq!(rt.state.fact_100k, 457_992_974);
+        assert_eq!(rt.state.capsule_ok, 1);
+        assert_eq!(rt.state.capsule_val, 296);
+        assert!(rt.state.mmu_faults >= 1);
+        assert!(rt.state.dualmap_emits >= 1);
         let tasks0 = rt.state.tasks;
         let used0 = rt.state.used_pages;
         let files0 = rt.state.vfs_files;
+        let flen0 = rt.state.fiber_len;
+        let fsum0 = rt.state.dbsp_sum;
 
         let (x, y) = rt.find("btn_spawn").unwrap();
         rt.pointer_down(x, y);
@@ -391,5 +489,12 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.vfs_files, files0 + 1);
+
+        let (x, y) = rt.find("btn_dbsp_delta").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.fiber_len, flen0 + 1);
+        assert_eq!(rt.state.dbsp_sum, fsum0 + 42);
     }
 }

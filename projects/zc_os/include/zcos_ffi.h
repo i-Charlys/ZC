@@ -31,6 +31,16 @@ uint64_t zcos_get_fact_100k(void);
 uint64_t zcos_get_fib_1m(void);
 uint32_t zcos_get_selftest_mask(void);
 
+/* 0.01% Sovereign Stack (Host mmap ZcLivingFiber + MMU Guard + DualMap + Lean Capsule) */
+int      zcos_sovereign_delta_push(int64_t val);
+uint64_t zcos_sovereign_get_fiber_len(void);
+int64_t  zcos_sovereign_get_dbsp_sum(void);
+uint64_t zcos_sovereign_get_dbsp_gen(void);
+uint64_t zcos_sovereign_get_mmu_faults(void);
+uint64_t zcos_sovereign_get_dualmap_emits(void);
+int64_t  zcos_sovereign_get_capsule_val(void);
+uint32_t zcos_sovereign_get_capsule_ok(void);
+
 #ifdef __cplusplus
 }
 #endif

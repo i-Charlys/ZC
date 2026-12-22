@@ -1,6 +1,11 @@
 /* zcos_kernel_ffi.c: Unified C ABI gluing all 5 lifted ZC-OS subsystems
  * (Slab, Scheduler, VFS/Pipe, LZ4, ChaCha20) with the ZC-compiled math kernel
- * (STATIC_AST_PROVED Class 1g BSGS NTT + O(log n) Fibonacci). */
+ * (STATIC_AST_PROVED Class 1g BSGS NTT + O(log n) Fibonacci) and the 0.01%
+ * Sovereign Stack (MMU Guard + Dual-Map RW/RX + Lean 4 ZcCapsule + ZcLivingFiber). */
+#if !defined(ZCOS_BAREMETAL)
+#  include "zc_capsule.h"
+#  include "zc_living_fiber.h"
+#endif
 #include <stdint.h>
 #include "../include/zcos_ffi.h"
 
@@ -46,6 +51,83 @@ static uint64_t g_fact_100k = 0ULL;
 static uint64_t g_fib_1m = 0ULL;
 static uint32_t g_selftest_mask = 0U;
 
+#if !defined(ZCOS_BAREMETAL)
+static int              g_sov_ready = 0;
+static ZcMmuGuardRegion g_sov_guard;
+static ZcDualCodeArena  g_sov_dual;
+static ZcLivingFiber    g_sov_fiber;
+static int64_t          g_sov_capsule_val = 0;
+static uint32_t         g_sov_capsule_ok = 0U;
+
+static void zcos_sovereign_init_once(void) {
+    if (g_sov_ready) return;
+    g_sov_ready = 1;
+
+    /* 1. MMU PROT_NONE Zero-Instruction Guard: trigger 1 real Data Abort promotion */
+    if (zc_mmu_guard_init(&g_sov_guard, zc_sov_page_size() * 4u, 2u)) {
+        int64_t magic = 0x5A434F53;
+        memcpy(g_sov_guard.base, &magic, sizeof(magic));
+    }
+
+    /* 2. Build & seal ZcCapsule f(x)=(3*x+7)*(x-2), validate via Lean 4, emit ARM64 RW->RX */
+    ZcCapsuleBuilder cb;
+    zc_capsule_builder_init(
+        &cb,
+        ZCVID_CAP_LAW_ASSOC | ZCVID_CAP_LAW_COMM | ZCVID_CAP_LAW_DISTRIB |
+        ZCVID_CAP_LAW_PURE | ZCVID_CAP_LAW_POD | ZCVID_CAP_LAW_ABELIAN,
+        ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_FIBER | ZCVID_CAP_PERM_DUALMAP_RX,
+        0u
+    );
+    uint16_t nx = zc_capsule_add_node(&cb, ZCVID_CAP_OP_ARG_X, 0u, 0u, 0);
+    uint16_t c3 = zc_capsule_add_node(&cb, ZCVID_CAP_OP_CONST_I64, 0u, 0u, 3);
+    uint16_t t1 = zc_capsule_add_node(&cb, ZCVID_CAP_OP_MUL, c3, nx, 0);
+    uint16_t c7 = zc_capsule_add_node(&cb, ZCVID_CAP_OP_CONST_I64, 0u, 0u, 7);
+    uint16_t l1 = zc_capsule_add_node(&cb, ZCVID_CAP_OP_ADD, t1, c7, 0);
+    uint16_t c2 = zc_capsule_add_node(&cb, ZCVID_CAP_OP_CONST_I64, 0u, 0u, 2);
+    uint16_t r1 = zc_capsule_add_node(&cb, ZCVID_CAP_OP_SUB, nx, c2, 0);
+    uint16_t rt = zc_capsule_add_node(&cb, ZCVID_CAP_OP_MUL, l1, r1, 0);
+    size_t clen = zc_capsule_finalize(&cb, rt);
+
+    uint32_t granted = ZCVID_CAP_PERM_ARITH | ZCVID_CAP_PERM_FIBER |
+                       ZCVID_CAP_PERM_POW_ASSOC | ZCVID_CAP_PERM_DUALMAP_RX;
+    if (zcvid_capsule_validate(cb.buf, clen, granted, NULL) == 0) {
+        g_sov_capsule_ok = 1U;
+        if (zc_dual_arena_init(&g_sov_dual, zc_sov_page_size())) {
+            ZcCapsuleNativeFn fn = NULL;
+            if (zc_capsule_compile_native(cb.buf, clen, granted, &g_sov_dual, &fn) == 0 && fn) {
+                g_sov_capsule_val = fn(10, 0); /* (3*10+7)*(10-2) = 296 */
+            } else {
+                (void)zc_capsule_eval_scalar(cb.buf, clen, granted, 10, 0, &g_sov_capsule_val);
+            }
+        } else {
+            (void)zc_capsule_eval_scalar(cb.buf, clen, granted, 10, 0, &g_sov_capsule_val);
+        }
+    }
+
+    /* 3. Persistent Living Fiber (File = RAM = DBSP = Rune UI State, 0 serialization!) */
+#if defined(_WIN32)
+    const char *lf_path = "zcos_living_state.zclf";
+#else
+    const char *lf_path = "/tmp/zcos_living_state.zclf";
+#endif
+    if (zc_living_open(&g_sov_fiber, lf_path, 4096u, 1024u)) {
+        ZcLivingHeader h;
+        zc_living_read_hdr(&g_sov_fiber, &h);
+        if (h.len_i64 == 0u) {
+            (void)zc_living_push_i64(&g_sov_fiber, 10);
+            (void)zc_living_push_i64(&g_sov_fiber, 20);
+            (void)zc_living_push_i64(&g_sov_fiber, 30);
+            zc_living_read_hdr(&g_sov_fiber, &h);
+        }
+        h.last_capsule_out = g_sov_capsule_val;
+        h.mmu_guard_faults = g_sov_guard.fault_count;
+        h.dualmap_emits = g_sov_dual.emit_count;
+        h.capsule_validator_ok = g_sov_capsule_ok;
+        zc_living_write_hdr(&g_sov_fiber, &h);
+    }
+}
+#endif
+
 void zcos_boot(uint64_t page_size) {
     slab_init(page_size);
     sched_init();
@@ -67,6 +149,9 @@ void zcos_boot(uint64_t page_size) {
     g_fact_100k = zcos_call_fact_mod_1e9_7(100000ULL);
     g_fib_1m = zcos_call_fib_mod(1000000ULL);
     g_selftest_mask = 0U;
+#if !defined(ZCOS_BAREMETAL)
+    zcos_sovereign_init_once();
+#endif
 }
 
 int zcos_tick(void) {
@@ -131,3 +216,79 @@ int      zcos_get_lz4_ratio_pct(void) { return g_lz4_ratio_pct; }
 uint64_t zcos_get_fact_100k(void)     { return g_fact_100k; }
 uint64_t zcos_get_fib_1m(void)        { return g_fib_1m; }
 uint32_t zcos_get_selftest_mask(void) { return g_selftest_mask; }
+
+int zcos_sovereign_delta_push(int64_t val) {
+#if !defined(ZCOS_BAREMETAL)
+    if (g_sov_fiber.active) {
+        return zc_living_push_i64(&g_sov_fiber, val) ? 1 : 0;
+    }
+#else
+    (void)val;
+#endif
+    return 0;
+}
+
+uint64_t zcos_sovereign_get_fiber_len(void) {
+#if !defined(ZCOS_BAREMETAL)
+    if (g_sov_fiber.active) {
+        ZcLivingHeader h;
+        zc_living_read_hdr(&g_sov_fiber, &h);
+        return h.len_i64;
+    }
+#endif
+    return 0u;
+}
+
+int64_t zcos_sovereign_get_dbsp_sum(void) {
+#if !defined(ZCOS_BAREMETAL)
+    if (g_sov_fiber.active) {
+        ZcLivingHeader h;
+        zc_living_read_hdr(&g_sov_fiber, &h);
+        return h.dbsp_sum_i64;
+    }
+#endif
+    return 0;
+}
+
+uint64_t zcos_sovereign_get_dbsp_gen(void) {
+#if !defined(ZCOS_BAREMETAL)
+    if (g_sov_fiber.active) {
+        ZcLivingHeader h;
+        zc_living_read_hdr(&g_sov_fiber, &h);
+        return h.dbsp_generation;
+    }
+#endif
+    return 0u;
+}
+
+uint64_t zcos_sovereign_get_mmu_faults(void) {
+#if !defined(ZCOS_BAREMETAL)
+    return g_sov_guard.fault_count;
+#else
+    return 0u;
+#endif
+}
+
+uint64_t zcos_sovereign_get_dualmap_emits(void) {
+#if !defined(ZCOS_BAREMETAL)
+    return g_sov_dual.emit_count;
+#else
+    return 0u;
+#endif
+}
+
+int64_t zcos_sovereign_get_capsule_val(void) {
+#if !defined(ZCOS_BAREMETAL)
+    return g_sov_capsule_val;
+#else
+    return 0;
+#endif
+}
+
+uint32_t zcos_sovereign_get_capsule_ok(void) {
+#if !defined(ZCOS_BAREMETAL)
+    return g_sov_capsule_ok;
+#else
+    return 0u;
+#endif
+}
