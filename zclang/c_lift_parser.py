@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -1559,6 +1560,7 @@ def _resolve_include_dirs(filename: str, include_dirs: Sequence[str]) -> List[st
 def _filter_gcc_e_output_with_sys_typedefs(
     pp_text: str,
     target_path: Optional[str] = None,
+    user_include_dirs: Sequence[str] = (),
 ) -> Tuple[str, Set[str]]:
     """Filter `gcc -E` output using GCC/MinGW linemarker include-stack flags (`1`=enter, `2`=return, `3`=system).
 
@@ -1575,6 +1577,13 @@ def _filter_gcc_e_output_with_sys_typedefs(
     sys_keep_active = False
     sys_keep_depth = 0
     target_norm: Optional[str] = _norm_fs_path(target_path) if target_path else None
+    _sys_roots = {"/usr/include", "/usr/local/include"}
+    explicit_user_prefixes: Tuple[str, ...] = tuple(
+        pref
+        for d in user_include_dirs
+        for pref in (_norm_fs_path(str(d)).rstrip("/"),)
+        if pref and pref not in _sys_roots
+    )
 
     for line in pp_text.replace("\r\n", "\n").split("\n"):
         m = _LINEMARKER_RE.match(line)
@@ -1583,11 +1592,16 @@ def _filter_gcc_e_output_with_sys_typedefs(
             norm_hdr_path = _normalize_linemarker_path(raw_hdr_path)
             flags = m.group(3).split()
             is_pseudo = _is_pseudo_linemarker_path(norm_hdr_path)
-            is_sys_path = (not is_pseudo) and _is_system_header_path(norm_hdr_path)
+            cur_hdr_norm = _norm_fs_path(norm_hdr_path) if (not is_pseudo and explicit_user_prefixes) else ""
+            is_explicit_user = bool(
+                cur_hdr_norm
+                and any(cur_hdr_norm == pref or cur_hdr_norm.startswith(pref + "/") for pref in explicit_user_prefixes)
+            )
+            is_sys_path = (not is_pseudo) and (not is_explicit_user) and _is_system_header_path(norm_hdr_path)
             # Always process include push/pop flags first — even on `<command-line> 2`
             # returning from implicit `-include /usr/include/stdc-predef.h`!
             if "1" in flags:
-                is_sys = "3" in flags or is_pseudo or is_sys_path
+                is_sys = is_pseudo if is_explicit_user else ("3" in flags or is_pseudo or is_sys_path)
                 include_stack.append(is_sys)
                 in_current_sys_marker = is_sys
             elif "2" in flags:
@@ -1610,7 +1624,7 @@ def _filter_gcc_e_output_with_sys_typedefs(
                     and "3" not in flags
                     and not is_sys_path
                 ):
-                    cur_norm = _norm_fs_path(norm_hdr_path)
+                    cur_norm = cur_hdr_norm or _norm_fs_path(norm_hdr_path)
                     if cur_norm == target_norm:
                         include_stack.clear()
                         in_current_sys_marker = False
@@ -1698,7 +1712,9 @@ def _preprocess_c_source_internal(
                 f"Preprocessor failed ({cc} -E exited {proc.returncode}): {proc.stderr.strip()}",
                 filename=filename,
             )
-        return _filter_gcc_e_output_with_sys_typedefs(proc.stdout, target_path=tmp_path)
+        return _filter_gcc_e_output_with_sys_typedefs(
+            proc.stdout, target_path=tmp_path, user_include_dirs=include_dirs
+        )
 
 
 def preprocess_c_source(
@@ -3998,6 +4014,7 @@ def parse_c_source(
     2. When `preprocess=True`, runs `gcc -E -std=c11` (filtering system-header clutter).
        When `preprocess=False`, parses directly with standard C11/POSIX typedefs pre-seeded.
     """
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
     includes, macro_consts = harvest_macro_constants(
         source, filename=filename, extra_typedefs=extra_typedefs
     )

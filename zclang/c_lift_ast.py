@@ -253,6 +253,7 @@ class CType:
             ret=self.ret,
             is_variadic=self.is_variadic,
             c_name=self.c_name,
+            typeof_expr=self.typeof_expr,
         )
 
     def with_array(self, length: Optional[int]) -> "CType":
@@ -274,6 +275,7 @@ class CType:
             ret=self.ret,
             is_variadic=self.is_variadic,
             c_name=self.c_name,
+            typeof_expr=self.typeof_expr,
         )
 
     def with_qualifiers(
@@ -301,6 +303,7 @@ class CType:
             ret=self.ret,
             is_variadic=self.is_variadic,
             c_name=self.c_name,
+            typeof_expr=self.typeof_expr,
         )
 
     def pointee(self) -> "CType":
@@ -323,6 +326,7 @@ class CType:
                 ret=self.ret,
                 is_variadic=self.is_variadic,
                 c_name=self.c_name,
+                typeof_expr=self.typeof_expr,
             )
         if self.ptr_depth <= 0:
             raise ValueError(f"Cannot dereference non-pointer CType: {self!r}")
@@ -345,6 +349,7 @@ class CType:
             ret=self.ret,
             is_variadic=self.is_variadic,
             c_name=self.c_name,
+            typeof_expr=self.typeof_expr,
         )
 
     # --- Query properties ---------------------------------------------------

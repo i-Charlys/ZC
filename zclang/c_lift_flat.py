@@ -5001,6 +5001,7 @@ class FlatLifter:
         return res
 
     def lift(self) -> str:
+        sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
         for gv in self.unit.globals:
             if gv.name in self.ro_const_arrays:
                 continue
@@ -5630,6 +5631,102 @@ def _param_is_readonly_ptr(
     return ok
 
 
+def _pack_ieee_bits(sign: int, mant: int, exp2: int, is_f32: bool) -> int:
+    """Pack exact `(sign, mant * 2^exp2)` into IEEE-754 binary32 or binary64 bits (zero floats)."""
+    if is_f32:
+        prec, emin, bias, exp_bits = 24, -126, 127, 8
+    else:
+        prec, emin, bias, exp_bits = 53, -1022, 1023, 11
+    total = 1 + exp_bits + (prec - 1)
+    sign_bit = (sign & 1) << (total - 1)
+    exp_max = (1 << exp_bits) - 1
+    if mant == 0:
+        return sign_bit
+    bl = mant.bit_length()
+    e_unb = exp2 + bl - 1
+    if e_unb >= emin:
+        drop = bl - prec
+        if drop <= 0:
+            sig = mant << (-drop)
+        else:
+            q = mant >> drop
+            rem = mant & ((1 << drop) - 1)
+            half = 1 << (drop - 1)
+            if rem > half or (rem == half and (q & 1) == 1):
+                q += 1
+            if q == (1 << prec):
+                q >>= 1
+                e_unb += 1
+            sig = q
+        exp_field = e_unb + bias
+        if exp_field >= exp_max:
+            return sign_bit | (exp_max << (prec - 1))
+        return sign_bit | (exp_field << (prec - 1)) | (sig & ((1 << (prec - 1)) - 1))
+    # Subnormal / underflow
+    drop = (emin - (prec - 1)) - exp2
+    if drop <= 0:
+        q = mant << (-drop)
+    elif drop > bl + 1:
+        return sign_bit
+    else:
+        q = mant >> drop
+        rem = mant & ((1 << drop) - 1)
+        half = 1 << (drop - 1)
+        if rem > half or (rem == half and (q & 1) == 1):
+            q += 1
+    if q >= (1 << (prec - 1)):
+        return sign_bit | (1 << (prec - 1))
+    return sign_bit | q
+
+
+def _f32_bits_to_f64_bits(b32: int) -> int:
+    s = (b32 >> 31) & 1
+    e32 = (b32 >> 23) & 0xFF
+    f32 = b32 & 0x7FFFFF
+    if e32 == 0xFF:
+        return (s << 63) | (0x7FF << 52) | (f32 << 29)
+    if e32 == 0:
+        if f32 == 0:
+            return s << 63
+        shift = 24 - f32.bit_length()
+        e64 = 1023 - 126 - shift
+        frac64 = ((f32 << shift) & 0x7FFFFF) << 29
+        return (s << 63) | (e64 << 52) | frac64
+    return (s << 63) | ((e32 - 127 + 1023) << 52) | (f32 << 29)
+
+
+def _hex_float_to_zc_bits_expr(raw: str, is_f32: bool) -> Tuple[str, str]:
+    s = raw.strip()
+    sign = 0
+    if s.startswith("-"):
+        sign = 1
+        s = s[1:]
+    elif s.startswith("+"):
+        s = s[1:]
+    s = s.rstrip("lLfF")
+    if "p" in s or "P" in s:
+        idx_p = s.lower().index("p")
+        mant_s = s[:idx_p]
+        exp_dec = int(s[idx_p + 1 :])
+    else:
+        mant_s = s
+        exp_dec = 0
+    if mant_s.startswith(("0x", "0X")):
+        mant_s = mant_s[2:]
+    if "." in mant_s:
+        int_h, frac_h = mant_s.split(".", 1)
+    else:
+        int_h, frac_h = mant_s, ""
+    hex_digits = (int_h + frac_h).replace("'", "") or "0"
+    mant = int(hex_digits, 16)
+    exp2 = exp_dec - 4 * len(frac_h.replace("'", ""))
+    if is_f32:
+        b64 = _f32_bits_to_f64_bits(_pack_ieee_bits(sign, mant, exp2, True))
+        return f"f32(f64_from_bits(0x{b64:016x}u64))", "f32"
+    b64 = _pack_ieee_bits(sign, mant, exp2, False)
+    return f"f64_from_bits(0x{b64:016x}u64)", "f64"
+
+
 class _FlatFnEmitter:
     def __init__(
         self,
@@ -5667,6 +5764,7 @@ class _FlatFnEmitter:
         self.sm_break_pc: Optional[int] = None
         self.sm_continue_pc: Optional[int] = None
         self._sm_loop_depth: int = 0
+        self._stmt_expr_depth: int = 0
         self._sm_hoist_items: Optional[List[Tuple[str, int, int]]] = None
         self._sm_hoist_total: int = 0
         self._sm_hoist_max_al: int = 1
@@ -5837,6 +5935,10 @@ class _FlatFnEmitter:
 
         for p_idx, p in enumerate(self.fn.params):
             pz = _safe_id(p.name)
+            if is_main:
+                pt = self.L.layout.scalar_zc_type(p.type)
+                self.vars[p.name] = _VarSlot(zc_name=pz, zc_type=pt, c_type=p.type, in_mem=False)
+                continue
             if bounded_info is not None and p_idx == bounded_info[0]:
                 b_ty = bounded_info[1]
                 aara_p = f"_aara_{pz}"
@@ -5976,6 +6078,19 @@ class _FlatFnEmitter:
                         gaddr, gty = self.L.globals[gv.name]
                         self.pre = []
                         self._emit_init_into_mem(gaddr, gty, gv.init, lines, "    ")
+                if self.fn.params:
+                    for p_idx, p in enumerate(self.fn.params):
+                        pz = _safe_id(p.name)
+                        pt = self.L.layout.scalar_zc_type(p.type)
+                        if p_idx == 0 and pt.startswith(("i", "u")):
+                            lines.append(f"    {pz}: {pt} := 1{pt}")
+                        elif p_idx == 1 and pt == "u32":
+                            prog_addr = self.L.intern_str("prog")
+                            lines.append(f"    {pz}: u32 := _zc_flat_alloca(&_m, 8u32, 4u32)")
+                            lines.append(f"    mmu_st_u32({pz}, {prog_addr}u32)")
+                            lines.append(f"    mmu_st_u32({pz} +% 4u32, 0u32)")
+                        else:
+                            lines.append(f"    {pz}: {pt} := {self._zero_val(pt)}")
             else:
                 if (
                     use_fuel
@@ -6033,16 +6148,17 @@ class _FlatFnEmitter:
                 self.sp_saved = self.L.fresh("_sp0")
                 lines.append(f"    {self.sp_saved}: u32 := _m.sp")
 
-            for p_idx, p in enumerate(self.fn.params):
-                if bounded_info is not None and p_idx == bounded_info[0]:
-                    continue
-                if (self.fn.name, p_idx) in self.L.ref_scalar_params or (self.fn.name, p_idx) in self.L.native_array_params:
-                    continue
-                is_byval_agg = p.type.kind in ("struct", "union") and p.type.ptr_depth == 0 and not p.type.array_dims
-                if p.name in mutated_params and p.name not in self.addr_taken and not is_byval_agg:
-                    pz = _safe_id(p.name)
-                    pt = self.L.layout.scalar_zc_type(p.type)
-                    lines.append(f"    {pz}: {pt} := _pin_{pz}")
+            if not is_main:
+                for p_idx, p in enumerate(self.fn.params):
+                    if bounded_info is not None and p_idx == bounded_info[0]:
+                        continue
+                    if (self.fn.name, p_idx) in self.L.ref_scalar_params or (self.fn.name, p_idx) in self.L.native_array_params:
+                        continue
+                    is_byval_agg = p.type.kind in ("struct", "union") and p.type.ptr_depth == 0 and not p.type.array_dims
+                    if p.name in mutated_params and p.name not in self.addr_taken and not is_byval_agg:
+                        pz = _safe_id(p.name)
+                        pt = self.L.layout.scalar_zc_type(p.type)
+                        lines.append(f"    {pz}: {pt} := _pin_{pz}")
 
         # Promote address-taken or by-value struct/union parameters into stack copy slots
         for p_idx, p in enumerate(self.fn.params):
@@ -8063,19 +8179,64 @@ class _FlatFnEmitter:
         self._emit_store_scalar(f"{base_addr}u32", ty, v, vt, out, indent)
 
     def _infer_ctype(self, expr: CExpr) -> Optional[CType]:
+        def _promote_int(t: Optional[CType]) -> Optional[CType]:
+            if t is None or t.ptr_depth > 0 or t.array_dims:
+                return t
+            if t.kind in ("bool", "i8", "u8", "i16", "u16"):
+                return CType.prim("i32")
+            if t.kind == "enum":
+                return CType.prim("i32")
+            return t
+
+        def _usual_arith(a: Optional[CType], b: Optional[CType]) -> Optional[CType]:
+            pa, pb = _promote_int(a), _promote_int(b)
+            if pa is None:
+                return pb
+            if pb is None:
+                return pa
+            _rk = {"i32": 1, "u32": 2, "i64": 3, "u64": 4, "f32": 5, "f64": 6}
+            ra, rb = _rk.get(pa.kind, 0), _rk.get(pb.kind, 0)
+            if ra and rb:
+                return pa if ra >= rb else pb
+            return pa
+
+        if isinstance(expr, CIntLit):
+            suf_l = "l" in (expr.suffix or "").lower()
+            if expr.is_unsigned:
+                if expr.bit_width >= 64 or suf_l or expr.value > 0xFFFFFFFF:
+                    return CType.prim("u64")
+                return CType.prim("u32")
+            if expr.value > 0x7FFFFFFFFFFFFFFF:
+                return CType.prim("u64")
+            if expr.bit_width >= 64 or suf_l or expr.value < -2147483648 or expr.value > 2147483647:
+                return CType.prim("i64")
+            return CType.prim("i32")
+        if isinstance(expr, CFloatLit):
+            return CType.prim("f32" if expr.is_f32 else "f64")
+        if isinstance(expr, CCharLit):
+            return CType.prim("i32")
         if isinstance(expr, CStrLit):
             return CType.prim("i8", array_dims=(len(expr.value.encode("latin-1")) + 1,))
         if isinstance(expr, CAddrOfLabel):
             return CType.prim("void", ptr_depth=1)
         if isinstance(expr, CCast):
-            return expr.target_type
+            return self._resolve_typeof(expr.target_type)
         if isinstance(expr, CIdent):
             if expr.name in self.vars:
-                return self.vars[expr.name].c_type
+                return self._resolve_typeof(self.vars[expr.name].c_type)
             if expr.name in self.L.ro_const_arrays:
                 return self.L.ro_const_arrays[expr.name][3]
             if expr.name in self.L.globals:
                 return self.L.globals[expr.name][1]
+            if expr.name in self.L.layout.enum_consts:
+                ev = self.L.layout.enum_consts[expr.name]
+                if 2147483647 < ev <= 0xFFFFFFFF:
+                    return CType.prim("u32")
+                if ev > 0x7FFFFFFFFFFFFFFF:
+                    return CType.prim("u64")
+                if ev < -2147483648 or ev > 2147483647:
+                    return CType.prim("i64")
+                return CType.prim("i32")
         if isinstance(expr, CMember):
             bt = self._infer_ctype(expr.base)
             if bt is not None:
@@ -8104,19 +8265,29 @@ class _FlatFnEmitter:
             bt = self._infer_ctype(expr.operand)
             if bt is not None:
                 return replace(bt, ptr_depth=bt.ptr_depth + 1)
-        if isinstance(expr, CUnaryOp) and expr.op in ("++", "--", "post++", "post--", "+", "-"):
+        if isinstance(expr, CUnaryOp) and expr.op == "!":
+            return CType.prim("i32")
+        if isinstance(expr, CUnaryOp) and expr.op in ("~", "+", "-"):
+            return _promote_int(self._infer_ctype(expr.operand))
+        if isinstance(expr, CUnaryOp) and expr.op in ("++", "--", "post++", "post--"):
             return self._infer_ctype(expr.operand)
-        if isinstance(expr, CBinOp) and expr.op in ("+", "-"):
+        if isinstance(expr, CBinOp):
+            if expr.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+                return CType.prim("i32")
             lt = self._infer_ctype(expr.left)
+            if expr.op in ("<<", ">>"):
+                return _promote_int(lt)
             rt = self._infer_ctype(expr.right)
-            l_is_ptr = lt is not None and (lt.ptr_depth > 0 or bool(lt.array_dims))
-            r_is_ptr = rt is not None and (rt.ptr_depth > 0 or bool(rt.array_dims))
-            if expr.op == "-" and l_is_ptr and r_is_ptr:
-                return CType.prim("i64")
-            if l_is_ptr and not r_is_ptr:
-                return replace(lt, ptr_depth=lt.ptr_depth + 1, array_dims=()) if len(lt.array_dims) == 1 else lt
-            if expr.op == "+" and r_is_ptr and not l_is_ptr:
-                return replace(rt, ptr_depth=rt.ptr_depth + 1, array_dims=()) if len(rt.array_dims) == 1 else rt
+            if expr.op in ("+", "-"):
+                l_is_ptr = lt is not None and (lt.ptr_depth > 0 or bool(lt.array_dims))
+                r_is_ptr = rt is not None and (rt.ptr_depth > 0 or bool(rt.array_dims))
+                if expr.op == "-" and l_is_ptr and r_is_ptr:
+                    return CType.prim("i64")
+                if l_is_ptr and not r_is_ptr:
+                    return replace(lt, ptr_depth=lt.ptr_depth + 1, array_dims=()) if len(lt.array_dims) == 1 else lt
+                if expr.op == "+" and r_is_ptr and not l_is_ptr:
+                    return replace(rt, ptr_depth=rt.ptr_depth + 1, array_dims=()) if len(rt.array_dims) == 1 else rt
+            return _usual_arith(lt, rt)
         if isinstance(expr, CTernary):
             tt = self._infer_ctype(expr.then_expr)
             et = self._infer_ctype(expr.else_expr)
@@ -8124,7 +8295,7 @@ class _FlatFnEmitter:
                 return tt
             if et is not None and (et.ptr_depth > 0 or bool(et.array_dims)):
                 return et
-            return tt if tt is not None else et
+            return _usual_arith(tt, et)
         if isinstance(expr, CAssign):
             return self._infer_ctype(expr.target)
         if isinstance(expr, CComma) and expr.exprs:
@@ -8149,7 +8320,44 @@ class _FlatFnEmitter:
                 return CType.prim("i8", ptr_depth=1)
             if cn in ("fopen", "freopen", "tmpfile"):
                 return CType(kind="struct", name="_IO_FILE", ptr_depth=1)
+        if isinstance(expr, CStmtExpr) and expr.block is not None and expr.block.stmts:
+            last_st = expr.block.stmts[-1]
+            if isinstance(last_st, CExprStmt):
+                saved_v = dict(self.vars)
+                try:
+                    for st_i in expr.block.stmts[:-1]:
+                        if isinstance(st_i, CVarDecl):
+                            rty_i = self._resolve_typeof(st_i.type)
+                            self.vars[st_i.name] = _VarSlot(
+                                zc_name=st_i.name,
+                                zc_type=self.L.layout.scalar_zc_type(rty_i),
+                                c_type=rty_i,
+                                in_mem=False,
+                            )
+                    return self._infer_ctype(last_st.expr)
+                finally:
+                    self.vars = saved_v
         return None
+
+    def _resolve_typeof(self, ty: CType) -> CType:
+        cur = ty
+        extra_ptr = cur.ptr_depth
+        extra_dims = cur.array_dims
+        steps = 0
+        while cur.kind == "typeof" and cur.typeof_expr is not None and steps < 8:
+            inner = self._infer_ctype(cur.typeof_expr)
+            if inner is None:
+                return CType.prim("i32", ptr_depth=extra_ptr, array_dims=extra_dims)
+            if inner.kind == "typeof":
+                extra_ptr += inner.ptr_depth
+                extra_dims = extra_dims + inner.array_dims
+                cur = inner
+                steps += 1
+                continue
+            return replace(inner, ptr_depth=inner.ptr_depth + extra_ptr, array_dims=extra_dims + inner.array_dims)
+        if cur.kind == "typeof":
+            return CType.prim("i32", ptr_depth=extra_ptr, array_dims=extra_dims)
+        return cur
 
     def _emit_addr(self, expr: CExpr) -> Tuple[str, CType]:
         if isinstance(expr, CStrLit):
@@ -8220,7 +8428,8 @@ class _FlatFnEmitter:
             esz = max(1, self.L.layout.sizeof_type(elem_ty))
             if self.L.layout.eval_const(expr.index) == 0:
                 return base_a, elem_ty
-            step_e = f"u32({iv})" if esz == 1 else f"(u32({iv}) *% {esz}u32)"
+            idx_u32 = self._coerce(iv, it, "u32")
+            step_e = idx_u32 if esz == 1 else f"({idx_u32} *% {esz}u32)"
             return f"({base_a} +% {step_e})", elem_ty
         raise CLiftError(f"unsupported lvalue `{type(expr).__name__}` in flat mode", filename=self.L.unit.filename)
 
@@ -8288,7 +8497,7 @@ class _FlatFnEmitter:
                 self._known_arrs = prev_known
             return out
         if isinstance(stmt, CVarDecl):
-            ty = stmt.type
+            ty = self._resolve_typeof(stmt.type)
             if ty.array_dims and (ty.array_dims[0] is None or ty.array_dims[0] == 0):
                 if isinstance(stmt.init, CInitList):
                     ty = replace(ty, array_dims=(len(stmt.init.items),) + ty.array_dims[1:])
@@ -8311,8 +8520,9 @@ class _FlatFnEmitter:
                     self.m_arg = saved_m
                     self.pre = saved_pre
                 return []
-            already = stmt.name in self.vars
-            if not already and (self.fn.name, stmt.name) in self.L.native_array_locals:
+            in_stmt_expr = self._stmt_expr_depth > 0
+            already = False if in_stmt_expr else (stmt.name in self.vars)
+            if not already and (self.fn.name, stmt.name) in self.L.native_array_locals and not in_stmt_expr:
                 elem_zc, arr_n = self.L.native_array_locals[(self.fn.name, stmt.name)]
                 zv = _safe_id(stmt.name)
                 out = [f"{zv}: {elem_zc}[{arr_n}] := [{self._zero_val(elem_zc)}; {arr_n}]"]
@@ -8330,7 +8540,7 @@ class _FlatFnEmitter:
                         self.pre = []
                         out.append(f"{zv}[{idx_i}u64] = {self._coerce(iv, it, elem_zc)}")
                 return out
-            if not already and self.nrvo_var == stmt.name:
+            if not already and self.nrvo_var == stmt.name and not in_stmt_expr:
                 self.vars[stmt.name] = _VarSlot(zc_name="_sret", zc_type="u32", c_type=ty, in_mem=True)
                 out = []
                 if stmt.init is not None:
@@ -8340,8 +8550,12 @@ class _FlatFnEmitter:
                 elif not self.nrvo_write_only:
                     out.append(f"mmu_memset(_sret, 0u8, {sz}u64)")
                 return out
-            if stmt.name in self.addr_taken or ty.array_dims or (ty.kind in ("struct", "union") and ty.ptr_depth == 0):
-                addr_v = self.vars[stmt.name].zc_name if already else _safe_id(stmt.name)
+            if (not in_stmt_expr and stmt.name in self.addr_taken) or ty.array_dims or (ty.kind in ("struct", "union") and ty.ptr_depth == 0):
+                addr_v = (
+                    self.L.fresh(f"_sev_{_safe_id(stmt.name)}")
+                    if in_stmt_expr
+                    else (self.vars[stmt.name].zc_name if already else _safe_id(stmt.name))
+                )
                 if already:
                     out = []
                 elif (
@@ -8388,7 +8602,11 @@ class _FlatFnEmitter:
                     out.append(f"mmu_memset({addr_v}, 0u8, {sz}u64)")
                 return out
             zc_ty = self.L.layout.scalar_zc_type(ty)
-            zv = self.vars[stmt.name].zc_name if already else _safe_id(stmt.name)
+            zv = (
+                self.L.fresh(f"_sev_{_safe_id(stmt.name)}")
+                if in_stmt_expr
+                else (self.vars[stmt.name].zc_name if already else _safe_id(stmt.name))
+            )
             self.vars[stmt.name] = _VarSlot(zc_name=zv, zc_type=zc_ty, c_type=ty, in_mem=False)
             if stmt.init is None:
                 return [] if already else [f"{zv}: {zc_ty} := {self._zero_val(zc_ty)}"]
@@ -10267,7 +10485,10 @@ class _FlatFnEmitter:
                 return f"{expr.value}i64", "i64"
             return f"{expr.value}i32", "i32"
         if isinstance(expr, CFloatLit):
-            raw_f = expr.raw.rstrip("lLfF")
+            raw_clean = expr.raw.strip()
+            if raw_clean.startswith(("0x", "0X", "+0x", "+0X", "-0x", "-0X")) or "p" in raw_clean or "P" in raw_clean:
+                return _hex_float_to_zc_bits_expr(raw_clean, expr.is_f32)
+            raw_f = raw_clean.rstrip("lLfF")
             if raw_f.startswith("."):
                 raw_f = "0" + raw_f
             if raw_f.endswith("."):
@@ -10314,13 +10535,13 @@ class _FlatFnEmitter:
             raise CLiftError(f"unknown identifier `{expr.name}` in flat mode", filename=self.L.unit.filename)
         if isinstance(expr, CCast):
             ev, et = self._emit_expr(expr.expr)
-            dt = self.L.layout.scalar_zc_type(expr.target_type)
+            dt = self.L.layout.scalar_zc_type(self._resolve_typeof(expr.target_type))
             return self._coerce(ev, et, dt), dt
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
-                return f"{self.L.layout.sizeof_type(expr.target_type)}u64", "u64"
+                return f"{self.L.layout.sizeof_type(self._resolve_typeof(expr.target_type))}u64", "u64"
             ct = self._infer_ctype(expr.expr) if expr.expr is not None else None
-            return f"{self.L.layout.sizeof_type(ct) if ct is not None else 8}u64", "u64"
+            return f"{self.L.layout.sizeof_type(self._resolve_typeof(ct)) if ct is not None else 8}u64", "u64"
         if isinstance(expr, COffsetof):
             fi = self.L.layout.field_info(expr.target_type, expr.field)
             if fi is None:
@@ -10346,18 +10567,25 @@ class _FlatFnEmitter:
                 return f"!({self._coerce(ev, et, 'bool')})", "bool"
             if expr.op == "-":
                 ev, et = self._emit_expr(expr.operand)
+                if et in ("bool", "u8", "i8", "u16", "i16"):
+                    ev, et = self._coerce(ev, et, "i32"), "i32"
                 folded = _fold_zc_unary("-", ev, et)
                 if folded is not None:
                     return folded, et
                 return (f"(0{et} -% {ev})", et) if et.startswith("u") else (f"(-{ev})", et)
             if expr.op == "~":
                 ev, et = self._emit_expr(expr.operand)
+                if et in ("bool", "u8", "i8", "u16", "i16"):
+                    ev, et = self._coerce(ev, et, "i32"), "i32"
                 folded = _fold_zc_unary("~", ev, et)
                 if folded is not None:
                     return folded, et
                 return f"(~{ev})", et
             if expr.op == "+":
-                return self._emit_expr(expr.operand)
+                ev, et = self._emit_expr(expr.operand)
+                if et in ("bool", "u8", "i8", "u16", "i16"):
+                    return self._coerce(ev, et, "i32"), "i32"
+                return ev, et
             if expr.op in ("++", "--"):
                 step = 1
                 if (
@@ -10499,6 +10727,10 @@ class _FlatFnEmitter:
                 idx_u64 = self._coerce(iv, it, "u64")
                 val = self._coerce(rhs, rt, v.zc_type)
                 if expr.op == "=":
+                    if not _IDENT_RE.fullmatch(val) and _parse_zc_int_lit(val, v.zc_type) is None:
+                        atmp = self.L.fresh("_asg")
+                        self.pre.append(f"{atmp}: {v.zc_type} := {val}")
+                        val = atmp
                     self.pre.append(f"{v.zc_name}[{idx_u64}] = {val}")
                     return val, v.zc_type
                 if isinstance(expr.target.index, (CIdent, CIntLit)) and not (
@@ -10510,22 +10742,44 @@ class _FlatFnEmitter:
                     idx_e = self.L.fresh("_aix")
                     self.pre.append(f"{idx_e}: u64 := {idx_u64}")
                 bop = expr.op[:-1]
-                if v.zc_type.startswith("u") and bop in ("+", "-", "*"):
+                if v.zc_type == "bool":
+                    cur_i = self._coerce(f"{v.zc_name}[{idx_e}]", "bool", "i32")
+                    rhs_i = self._coerce(rhs, rt, "i32")
+                    atmp = self.L.fresh("_asg")
+                    self.pre.append(f"{atmp}: bool := (({cur_i} {bop} {rhs_i}) != 0i32)")
+                    self.pre.append(f"{v.zc_name}[{idx_e}] = {atmp}")
+                    return atmp, v.zc_type
+                if (v.zc_type.startswith("u") or v.zc_type in ("i8", "i16")) and bop in ("+", "-", "*"):
                     bop = bop + "%"
-                self.pre.append(f"{v.zc_name}[{idx_e}] = ({v.zc_name}[{idx_e}] {bop} {val})")
-                return f"{v.zc_name}[{idx_e}]", v.zc_type
+                atmp = self.L.fresh("_asg")
+                self.pre.append(f"{atmp}: {v.zc_type} := ({v.zc_name}[{idx_e}] {bop} {val})")
+                self.pre.append(f"{v.zc_name}[{idx_e}] = {atmp}")
+                return atmp, v.zc_type
             if isinstance(expr.target, CMember):
                 bf = self._member_bitfield_info(expr.target)
                 if bf is not None:
                     baddr, bfty, bit_off, bit_w = bf
                     if expr.op == "=":
-                        self._emit_bitfield_store(baddr, bfty, bit_off, bit_w, rhs, rt, self.pre)
-                        return self._emit_bitfield_load(baddr, bfty, bit_off, bit_w)
+                        rhs_t = self.L.fresh("_asg")
+                        self.pre.append(f"{rhs_t}: {rt} := {rhs}")
+                        self._emit_bitfield_store(baddr, bfty, bit_off, bit_w, rhs_t, rt, self.pre)
+                        bfv, bft = self._emit_bitfield_load(baddr, bfty, bit_off, bit_w)
+                        res_t = self.L.fresh("_asg")
+                        self.pre.append(f"{res_t}: {bft} := {bfv}")
+                        return res_t, bft
                     cur, ct = self._emit_bitfield_load(baddr, bfty, bit_off, bit_w)
                     bop = expr.op[:-1]
-                    new_e = f"({cur} {bop} {self._coerce(rhs, rt, ct)})"
-                    self._emit_bitfield_store(baddr, bfty, bit_off, bit_w, new_e, ct, self.pre)
-                    return new_e, ct
+                    if ct == "bool":
+                        new_e = f"(({self._coerce(cur, 'bool', 'i32')} {bop} {self._coerce(rhs, rt, 'i32')}) != 0i32)"
+                    else:
+                        new_e = f"({cur} {bop} {self._coerce(rhs, rt, ct)})"
+                    rhs_t = self.L.fresh("_asg")
+                    self.pre.append(f"{rhs_t}: {ct} := {new_e}")
+                    self._emit_bitfield_store(baddr, bfty, bit_off, bit_w, rhs_t, ct, self.pre)
+                    bfv, bft = self._emit_bitfield_load(baddr, bfty, bit_off, bit_w)
+                    res_t = self.L.fresh("_asg")
+                    self.pre.append(f"{res_t}: {bft} := {bfv}")
+                    return res_t, bft
             if isinstance(expr.target, CIdent) and expr.target.name in self.vars and not self.vars[expr.target.name].in_mem:
                 v = self.vars[expr.target.name]
                 val = self._coerce(rhs, rt, v.zc_type)
@@ -10539,15 +10793,26 @@ class _FlatFnEmitter:
                         if kv_inc is not None and 1 <= kv_inc <= 65536:
                             self.pre.append(f"{v.zc_name} = {v.zc_name} + {kv_inc}{v.zc_type}")
                         else:
-                            self.pre.append(f"{v.zc_name} = {v.zc_name} {bop}% (u32({rhs}) *% {step}u32)")
+                            rhs_u32 = self._coerce(rhs, rt, "u32")
+                            self.pre.append(f"{v.zc_name} = {v.zc_name} {bop}% ({rhs_u32} *% {step}u32)")
+                    elif v.zc_type == "bool":
+                        cur_i = self._coerce(v.zc_name, "bool", "i32")
+                        rhs_i = self._coerce(rhs, rt, "i32")
+                        self.pre.append(f"{v.zc_name} = (({cur_i} {bop} {rhs_i}) != 0i32)")
                     else:
-                        bop_w = f"{bop}%" if (v.zc_type.startswith("u") and bop in ("+", "-", "*")) else bop
+                        bop_w = f"{bop}%" if ((v.zc_type.startswith("u") or v.zc_type in ("i8", "i16")) and bop in ("+", "-", "*")) else bop
                         self.pre.append(f"{v.zc_name} = {v.zc_name} {bop_w} {val}")
                 return v.zc_name, v.zc_type
             addr, lcty = self._emit_addr(expr.target)
             if expr.op == "=":
-                self._emit_store_scalar(addr, lcty, rhs, rt, self.pre)
-                return self._coerce(rhs, rt, self.L.layout.scalar_zc_type(lcty)), self.L.layout.scalar_zc_type(lcty)
+                dst_ty = self.L.layout.scalar_zc_type(lcty)
+                val_c = self._coerce(rhs, rt, dst_ty)
+                if not _IDENT_RE.fullmatch(val_c) and _parse_zc_int_lit(val_c, dst_ty) is None:
+                    atmp = self.L.fresh("_asg")
+                    self.pre.append(f"{atmp}: {dst_ty} := {val_c}")
+                    val_c = atmp
+                self._emit_store_scalar(addr, lcty, val_c, dst_ty, self.pre)
+                return val_c, dst_ty
             if not _IDENT_RE.fullmatch(addr) and not addr.endswith("u32"):
                 la_tmp = self.L.fresh("_la")
                 self.pre.append(f"{la_tmp}: u32 := {addr}")
@@ -10556,13 +10821,20 @@ class _FlatFnEmitter:
             bop = expr.op[:-1]
             if lcty.is_pointer and bop in ("+", "-"):
                 step = max(1, self.L.layout.sizeof_type(lcty.pointee()))
-                delta = f"u32({rhs})" if step == 1 else f"(u32({rhs}) *% {step}u32)"
+                rhs_u32 = self._coerce(rhs, rt, "u32")
+                delta = rhs_u32 if step == 1 else f"({rhs_u32} *% {step}u32)"
                 new_e = f"({cur} {bop}% {delta})"
+            elif ct == "bool":
+                cur_i = self._coerce(cur, "bool", "i32")
+                rhs_i = self._coerce(rhs, rt, "i32")
+                new_e = f"(({cur_i} {bop} {rhs_i}) != 0i32)"
             else:
-                bop_w = f"{bop}%" if (ct.startswith("u") and bop in ("+", "-", "*")) else bop
+                bop_w = f"{bop}%" if ((ct.startswith("u") or ct in ("i8", "i16")) and bop in ("+", "-", "*")) else bop
                 new_e = f"({cur} {bop_w} {self._coerce(rhs, rt, ct)})"
-            self._emit_store_scalar(addr, lcty, new_e, ct, self.pre)
-            return new_e, ct
+            atmp = self.L.fresh("_asg")
+            self.pre.append(f"{atmp}: {ct} := {new_e}")
+            self._emit_store_scalar(addr, lcty, atmp, ct, self.pre)
+            return atmp, ct
         if isinstance(expr, CBinOp):
             if expr.op in ("==", "!=") and isinstance(expr.left, CIdent) and isinstance(expr.right, CIdent) and expr.left.name == expr.right.name:
                 saved_pre_eq = self.pre
@@ -10758,14 +11030,30 @@ class _FlatFnEmitter:
                     self.pre.append(f"_ := {sv}")
             return self._emit_expr(expr.exprs[-1])
         if isinstance(expr, CStmtExpr) and expr.block is not None:
+            outer_pre = list(self.pre)
+            se_lines: List[str] = []
             stmts = expr.block.stmts
-            for st in stmts[:-1]:
-                self.pre.extend(self._emit_stmt(st))
-            if stmts and isinstance(stmts[-1], CExprStmt):
-                return self._emit_expr(stmts[-1].expr)
-            if stmts:
-                self.pre.extend(self._emit_stmt(stmts[-1]))
-            return "0i32", "i32"
+            self._stmt_expr_depth += 1
+            try:
+                with self._var_scope():
+                    for st in stmts[:-1]:
+                        se_lines.extend(self._emit_stmt(st))
+                    if stmts and isinstance(stmts[-1], CExprStmt):
+                        self.pre = []
+                        rv, rt = self._emit_expr(stmts[-1].expr)
+                        tail_pre = list(self.pre)
+                        if rt != "void":
+                            res_tmp = self.L.fresh("_se")
+                            tail_pre.append(f"{res_tmp}: {rt} := {rv}")
+                            rv = res_tmp
+                        self.pre = outer_pre + se_lines + tail_pre
+                        return rv, rt
+                    if stmts:
+                        se_lines.extend(self._emit_stmt(stmts[-1]))
+                    self.pre = outer_pre + se_lines
+                    return "0i32", "i32"
+            finally:
+                self._stmt_expr_depth -= 1
         if isinstance(expr, CInitList):
             if expr.target_type is not None:
                 sz = max(1, self.L.layout.sizeof_type(expr.target_type))
@@ -12303,7 +12591,14 @@ class _FlatFnEmitter:
                     elif spec in ("x", "X"):
                         width_s = "".join(ch for ch in fmt[i + 1 : j] if ch.isdigit())
                         min_d = int(width_s) if width_s else 1
-                        self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
+                        if spec == "X":
+                            hx0 = self.L.fresh("_hx0")
+                            hxi = self.L.fresh("_hxi")
+                            self.pre.append(f"{hx0}: i64 := {fb}.len")
+                            self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
+                            self.pre.append(f"for {hxi} in {hx0}..{fb}.len {{ if {fb}.data[{hxi}] >= 97u8 && {fb}.data[{hxi}] <= 102u8 {{ {fb}.data[{hxi}] = {fb}.data[{hxi}] - 32u8 }} }}")
+                        else:
+                            self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
                     elif spec in ("f", "F", "e", "E", "g", "G"):
                         f_spec = fmt[i + 1 : j]
                         prec = 6
@@ -12387,7 +12682,14 @@ class _FlatFnEmitter:
                     elif spec in ("x", "X"):
                         width_s = "".join(ch for ch in fmt[i + 1 : j] if ch.isdigit())
                         min_d = int(width_s) if width_s else 1
-                        self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
+                        if spec == "X":
+                            hx0 = self.L.fresh("_hx0")
+                            hxi = self.L.fresh("_hxi")
+                            self.pre.append(f"{hx0}: i64 := {fb}.len")
+                            self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
+                            self.pre.append(f"for {hxi} in {hx0}..{fb}.len {{ if {fb}.data[{hxi}] >= 97u8 && {fb}.data[{hxi}] <= 102u8 {{ {fb}.data[{hxi}] = {fb}.data[{hxi}] - 32u8 }} }}")
+                        else:
+                            self.pre.append(f"_ := fmt_push_hex(&{fb}, u64({av}), {min_d}i64)")
                     elif spec in ("f", "F", "e", "E", "g", "G"):
                         f_spec = fmt[i + 1 : j]
                         prec = 6

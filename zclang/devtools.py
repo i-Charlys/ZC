@@ -1302,7 +1302,6 @@ def _sub_fuzz_diff(argv: Sequence[str]) -> int:
                             "--no-packed-struct",
                             "--no-volatiles",
                             "--no-volatile-pointers",
-                            "--no-safe-math",
                             "--max-funcs",
                             "3",
                             "--max-block-depth",
@@ -1334,7 +1333,11 @@ def _sub_fuzz_diff(argv: Sequence[str]) -> int:
                     cf.write_text("\n".join(parts), encoding="utf-8")
                     incs = ()
                 b_ref = wd / f"ref_{eng}_{seed}"
-                cb = _run_cmd([gcc_bin, "-std=c11", "-O2", *(f"-I{i}" for i in incs), str(cf), "-o", str(b_ref)], timeout=30)
+                try:
+                    cb = _run_cmd([gcc_bin, "-std=c11", "-O2", *(f"-I{i}" for i in incs), str(cf), "-o", str(b_ref)], timeout=30)
+                except subprocess.TimeoutExpired:
+                    skipped += 1
+                    continue
                 if cb.returncode != 0:
                     skipped += 1
                     continue
