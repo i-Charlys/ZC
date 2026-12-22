@@ -10,6 +10,7 @@
 
 #include "font8x8.h"
 #include "zcos2_abi.h"
+#include "zcvid_silicon_dialect_gen.h"
 
 /* Exported by zcos_core_wrap.c (compiled from os_zc/zcos_core.zc) */
 extern uint32_t zcos2_bg_px(int32_t x, int32_t y);
@@ -17,6 +18,8 @@ extern int32_t  zcos2_clamp(int32_t v, int32_t lo, int32_t hi);
 extern int64_t  zcos2_calc(int64_t a, int64_t b, int32_t op_char);
 extern int32_t  zcos2_next_tasks(int32_t cur, int32_t max_t);
 extern int32_t  zcos2_mem_kib(int32_t tasks, int32_t files);
+extern uint32_t zcos2_crc32_byte(uint32_t acc, uint8_t b);
+extern uint32_t zcos2_mix_assoc(uint32_t a, uint32_t b);
 
 /* Exported by zcos_nk_wrap.c (compiled from lifted upstream nuklear.h -> .zc) */
 extern int32_t   zcos2_nk_boot(void);
@@ -179,12 +182,41 @@ static void exec_shell_cmd(ZcosNkIo *io, const char *cmd) {
 
     if (cmd[0] == '\0') return;
     if (s_eq(cmd, "help")) {
-        term_push(io, "Commands: help uname ls cat <f> touch <f> ps mem nuklear clear calc");
+        term_push(io, "Commands: help uname ls cat <f> touch <f> ps mem nuklear silicon clear calc");
+    } else if (s_eq(cmd, "silicon")) {
+        ZcSiliconOpDesc d;
+        const char *tag = "ZC-OS-2.0";
+        uint32_t crc = 0xFFFFFFFFu;
+        for (int i = 0; tag[i] != '\0'; ++i) crc = zcos2_crc32_byte(crc, (uint8_t)tag[i]);
+        crc = ~crc;
+        d.magic = ZC_SILICON_MAGIC;
+        d.version = ZC_SILICON_VERSION;
+        d.op_id = 3001u;
+        d.arch_id = g_arch_id == 0 ? ZC_ARCH_X86_64 : ZC_ARCH_AARCH64;
+        d.effect_mask = ZC_EFF_PURE;
+        d.law_mask = ZC_SLAW_PURE | ZC_SLAW_ASSOC | ZC_SLAW_COMM;
+        d.reads_bytes = 1u;
+        d.writes_bytes = 0u;
+        d.aara_pages = 0u;
+        d.priv_required = 0u;
+        d.flags = 0u;
+        d.seal = zc_silicon_op_seal(&d);
+        int vr = zc_silicon_op_validate(&d, ZC_EFF_PURE, 4u);
+        int dr = zc_silicon_frame_disjoint(0u, 64u, 64u, 64u);
+        uint32_t mx = zcos2_mix_assoc(0x1234u, 0x00FFu);
+        p = 0;
+        p = s_append(buf, p, ZCOS2_TERM_COLS, "Lean4 seal OK=");
+        p = s_append_u32(buf, p, ZCOS2_TERM_COLS, (uint32_t)(vr == 0 && dr == 1 && mx == 0x12CBu));
+        p = s_append(buf, p, ZCOS2_TERM_COLS, " seal=");
+        p = s_append_u32(buf, p, ZCOS2_TERM_COLS, d.seal);
+        p = s_append(buf, p, ZCOS2_TERM_COLS, " crc=");
+        s_append_u32(buf, p, ZCOS2_TERM_COLS, crc);
+        term_push(io, buf);
     } else if (s_eq(cmd, "uname")) {
         if (g_arch_id == 0) term_push(io, "ZC-OS 2.0 x86_64 LongMode (LFB 1024x768, PS/2, Nuklear .zc)");
         else                term_push(io, "ZC-OS 2.0 aarch64 BareMetal (ramfb 1024x768, Virtio, Nuklear .zc)");
     } else if (s_eq(cmd, "nuklear")) {
-        term_push(io, "Upstream Immediate-Mode-UI/Nuklear: 31,773 C lines -> 22,725 .zc lines");
+        term_push(io, "Upstream Immediate-Mode-UI/Nuklear: 31,773 C lines -> 22,841 .zc lines");
         term_push(io, "Compiled by bin/zc inside ZC 4MiB static flat arena (0 malloc, 0 libc)");
     } else if (s_eq(cmd, "ls")) {
         p = 0; buf[0] = '\0';
@@ -426,7 +458,7 @@ void zcos2_init(int32_t arch_id) {
     g_file_count = 0;
     fs_add("os-release", "ZC-OS 2.0 Sovereign Bare-Metal (1024x768 + Nuklear .zc)");
     fs_add("README.zc", "Real upstream Nuklear (31,773 C lines) lifted by c_lift_flat to .zc.");
-    fs_add("nuklear.info", "22,725 .zc lines compiled by bin/zc inside a 4 MiB static arena.");
+    fs_add("nuklear.info", "22,841 .zc lines compiled by bin/zc inside a 4 MiB static arena.");
     fs_add("arch.txt", arch_id == 0 ? "Target: x86-64 Long Mode (Bochs LFB + PS/2)"
                                     : "Target: ARM64 AArch64 (ramfb + Virtio-Input)");
     g_selected_file = 0;
@@ -441,10 +473,10 @@ void zcos2_init(int32_t arch_id) {
     g_io->used_kib = zcos2_mem_kib(g_task_count, g_file_count);
 
     term_push(g_io, "Welcome to ZC-OS 2.0 Bare-Metal Desktop!");
-    term_push(g_io, "GUI: Immediate-Mode-UI/Nuklear (31,773 C lines -> 22,725 .zc lines)");
+    term_push(g_io, "GUI: Immediate-Mode-UI/Nuklear (31,773 C lines -> 22,841 .zc lines)");
     term_push(g_io, arch_id == 0 ? "HAL: x86-64 Bochs VGA 1024x768 + PS/2 Kbd/Mouse"
                                  : "HAL: ARM64 ramfb 1024x768 + Virtio Kbd/Tablet");
-    term_push(g_io, "Type 'help', 'uname', 'ls', 'nuklear', 'ps', 'mem', 'touch <f>'...");
+    term_push(g_io, "Type 'help', 'silicon', 'uname', 'ls', 'nuklear', 'ps', 'touch <f>'...");
     g_io->term_input[0] = '\0';
     g_io->term_input_len = 0;
 }

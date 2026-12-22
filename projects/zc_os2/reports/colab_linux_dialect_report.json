@@ -1,0 +1,170 @@
+{
+  "linux_tag": "v6.12",
+  "colab_cpus": 2,
+  "compile_commands_total": 600,
+  "sampled_kbuild_units": 40,
+  "kbuild_preproc_total_lines": 1490599,
+  "parse_ok": 30,
+  "parse_fail": 10,
+  "parse_ok_pct": 75.0,
+  "audit_elapsed_sec": 290.11,
+  "asm_stmts_classified": {
+    "opaque_asm": 4162,
+    "compiler_barrier": 3177,
+    "known_silicon_op": 343
+  },
+  "fail_categories": {
+    "expected_token": 10
+  },
+  "ok_examples": [
+    "lib/bsearch.c",
+    "lib/crc32.c",
+    "lib/hexdump.c",
+    "lib/kfifo.c",
+    "lib/rbtree.c",
+    "lib/sort.c",
+    "lib/string.c",
+    "fs/anon_inodes.c",
+    "fs/attr.c",
+    "fs/bad_inode.c",
+    "fs/char_dev.c",
+    "fs/dcache.c",
+    "fs/devpts/inode.c",
+    "fs/file_table.c",
+    "fs/filesystems.c",
+    "fs/fs-writeback.c",
+    "fs/fs_context.c",
+    "fs/fs_parser.c",
+    "fs/fs_pin.c",
+    "fs/fs_struct.c"
+  ],
+  "fail_examples": [
+    {
+      "file": "fs/d_path.c",
+      "stage": "parse",
+      "error": "fs/d_path.c:44604:124: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/exec.c",
+      "stage": "parse",
+      "error": "fs/exec.c:51478:130: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/fcntl.c",
+      "stage": "parse",
+      "error": "fs/fcntl.c:46038:129: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/file.c",
+      "stage": "parse",
+      "error": "fs/file.c:62106:128: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/fsopen.c",
+      "stage": "parse",
+      "error": "fs/fsopen.c:44703:130: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/ioctl.c",
+      "stage": "parse",
+      "error": "fs/ioctl.c:47353:129: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/namei.c",
+      "stage": "parse",
+      "error": "fs/namei.c:57962:122: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/namespace.c",
+      "stage": "parse",
+      "error": "fs/namespace.c:50057:124: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/open.c",
+      "stage": "parse",
+      "error": "fs/open.c:49922:132: Expected OP(')'), got OP('||')"
+    },
+    {
+      "file": "fs/pipe.c",
+      "stage": "parse",
+      "error": "fs/pipe.c:47467:122: Expected OP(')'), got OP('||')"
+    }
+  ],
+  "first_fail_context": "44600:   *root = fs->root;\n44601:   *pwd = fs->pwd;\n44602:  } while (do_read_seqcount_retry(_Generic(*(&fs->seq), seqcount_t: __seqprop_const_ptr, seqcount_raw_spinlock_t: __seqprop_raw_spinlock_const_ptr, seqcount_spinlock_t: __seqprop_spinlock_const_ptr, seqcount_rwlock_t: __seqprop_rwlock_const_ptr, seqcount_mutex_t: __seqprop_mutex_const_ptr)(&fs->seq), seq));\n44603: }\n44604:  static long __se_sys_getcwd(__typeof(__builtin_choose_expr((__builtin_types_compatible_p(typeof(( char *)0), typeof(0LL)) || __builtin_types_compatible_p(typeof(( char *)0), typeof(0ULL))), 0LL, 0L)) buf, __typeof(__builtin_choose_expr((__builtin_types_compatible_p(typeof(( unsigned long)0), typeof(0LL)) || __builtin_types_compatible_p(typeof(( unsigned long)0), typeof(0ULL))), 0LL, 0L)) size); static inline __attribute__((__gnu_inline__)) __attribute__((__unused__)) __attribute__((no_instrument_function)) long __do_sys_getcwd(char * buf, unsigned long size); long __x64_sys_getcwd(const struct pt_regs *regs); ; long __x64_sys_getcwd(const struct pt_regs *regs) { return __se_sys_getcwd(regs->di, regs->si); } static long __se_sys_getcwd(__typeof(__builtin_choose_expr((__builtin_types_compatible_p(typeof(( char *)0), typeof(0LL)) || __builtin_types_compatible_p(typeof(( char *)0), typeof(0ULL))), 0LL, 0L)) buf, __typeof(__builtin_choose_expr((__builtin_types_compatible_p(typeof(( unsigned long)0), typeof(0LL)) || __builtin_types_compatible_p(typeof(( unsigned long)0), typeof(0ULL))), 0LL, 0L)) size) { long ret = __do_sys_getcwd(( char *) buf, ( unsigned long) size); (void)((int)(sizeof(struct { int:(-!!(!(__builtin_types_compatible_p(typeof(( char *)0), typeof(0LL)) || __builtin_types_compatible_p(typeof(( char *)0), typeof(0ULL))) && sizeof(char *) > sizeof(long))); }))), (void)((int)(sizeof(struct { int:(-!!(!(__builtin_types_compatible_p(typeof(( unsigned long)0), typeof(0LL)) || __builtin_types_compatible_p(typeof(( unsigned long)0), typeof(0ULL))) && sizeof(unsigned long) > sizeof(long))); }))); do { } while (0); return ret; } static inline __attribute__((__gnu_inline__)) __attribute__((__unused__)) __attribute__((no_instrument_function)) long __do_sys_getcwd(char * buf, unsigned long size)\n44605: {\n44606:  int error;\n44607:  struct path pwd, root;\n44608:  char *page = ({ ; ({ struct alloc_tag * __attribute__((__unused__)) _old = ((void *)0); typeof(kmem_cache_alloc_noprof(names_cachep, ((( gfp_t)(((((1UL))) << (___GFP_DIRECT_RECLAIM_BIT))|((((1UL))) << (___GFP_KSWAPD_RECLAIM_BIT)))) | (( gfp_t)((((1UL))) << (___GFP_IO_BIT))) | (( gfp_t)((((1UL))) << (___GFP_FS_BIT)))))) _res = kmem_cache_alloc_noprof(names_cachep, ((( gfp_t)(((((1UL))) << (___GFP_DIRECT_RECLAIM_BIT))|((((1UL))) << (___GFP_KSWAPD_RECLAIM_BIT)))) | (( gfp_t)((((1UL))) << (___GFP_IO_BIT))) | (( gfp_t)((((1UL))) << (___GFP_FS_BIT))))); do {} while (0); _res; }); });",
+  "priority_lift_trials": [
+    {
+      "file": "lib/bsearch.c",
+      "parse_ok": true,
+      "pre_lines": 31245,
+      "asm_stmts": 265,
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "lift_err": "lib/bsearch.c: unknown field `current_task` in flat layout"
+    },
+    {
+      "file": "lib/crc32.c",
+      "parse_ok": true,
+      "pre_lines": 20448,
+      "asm_stmts": 179,
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "lift_err": "lib/crc32.c: unknown identifier `int_sqrt` in flat mode"
+    },
+    {
+      "file": "lib/hexdump.c",
+      "parse_ok": true,
+      "pre_lines": 1933,
+      "asm_stmts": 29,
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "lift_err": "lib/hexdump.c: cannot infer element type for index base `CIdent` in flat mode"
+    },
+    {
+      "file": "lib/kfifo.c",
+      "parse_ok": true,
+      "pre_lines": 32465,
+      "asm_stmts": 296,
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "lift_err": "lib/kfifo.c: unknown identifier `memdup_user` in flat mode"
+    },
+    {
+      "file": "lib/rbtree.c",
+      "parse_ok": true,
+      "pre_lines": 9675,
+      "asm_stmts": 114,
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "lift_err": "lib/rbtree.c: unknown identifier `__xadd_wrong_size` in flat mode"
+    },
+    {
+      "file": "lib/sort.c",
+      "parse_ok": true,
+      "pre_lines": 394,
+      "asm_stmts": 1,
+      "flat_lift_ok": true,
+      "zc_lines": 376,
+      "dialect_rewrites": 0,
+      "lift_err": ""
+    },
+    {
+      "file": "lib/string.c",
+      "parse_ok": true,
+      "pre_lines": 5734,
+      "asm_stmts": 60,
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "lift_err": "lib/string.c: unknown identifier `memdup_user` in flat mode"
+    }
+  ],
+  "vmlinux_bzimage_bytes": 832512,
+  "qemu_boot_has_linux_banner": true,
+  "qemu_boot_has_zc_ok": true,
+  "qemu_zc_line": "[ZC_IN_LINUX_VMLINUX_OK] lean_seal=0xd03d99c0 valid=0 disj=1 mix=0x12cb sum_sq=55 crc32=0xd1d9302b"
+}

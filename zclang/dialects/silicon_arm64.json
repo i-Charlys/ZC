@@ -1,0 +1,151 @@
+{
+  "dialect": "silicon_arm64",
+  "version": 1,
+  "arch": "aarch64",
+  "silicon_ops": [
+    {
+      "name": "dsb_sy",
+      "op_id": 2001,
+      "effects": ["barrier"],
+      "laws": ["idempotent"],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["dsb sy", "dsb ish", "dsb ishst", "dsb ishld", "dmb ish", "dmb sy"],
+      "zc_hint": "memory_barrier"
+    },
+    {
+      "name": "isb",
+      "op_id": 2002,
+      "effects": ["barrier"],
+      "laws": ["idempotent"],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["isb"],
+      "zc_hint": "inst_barrier"
+    },
+    {
+      "name": "wfe",
+      "op_id": 2003,
+      "effects": ["barrier"],
+      "laws": ["idempotent"],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["wfe", "wfi"],
+      "zc_hint": "cpu_wait_event"
+    },
+    {
+      "name": "yield",
+      "op_id": 2004,
+      "effects": ["barrier"],
+      "laws": ["idempotent"],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["yield", "nop"],
+      "zc_hint": "cpu_relax"
+    },
+    {
+      "name": "cntvct",
+      "op_id": 2005,
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["mrs %0, cntvct_el0", "cntvct_el0"],
+      "zc_hint": "hw_clock"
+    },
+    {
+      "name": "crc32cb",
+      "op_id": 2006,
+      "effects": ["pure"],
+      "laws": ["pure"],
+      "reads_bytes": 1,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["crc32cb"],
+      "emit_c": "__builtin_aarch64_crc32cb"
+    },
+    {
+      "name": "crc32cw",
+      "op_id": 2007,
+      "effects": ["pure"],
+      "laws": ["pure"],
+      "reads_bytes": 4,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["crc32cw"],
+      "emit_c": "__builtin_aarch64_crc32cw"
+    },
+    {
+      "name": "rbit64",
+      "op_id": 2008,
+      "effects": ["pure"],
+      "laws": ["pure"],
+      "reads_bytes": 8,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["rbit"],
+      "zc_hint": "bit_reverse"
+    },
+    {
+      "name": "rev32",
+      "op_id": 2009,
+      "effects": ["pure"],
+      "laws": ["pure"],
+      "reads_bytes": 4,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["rev "],
+      "emit_c": "__builtin_bswap32"
+    },
+    {
+      "name": "cas64",
+      "op_id": 2010,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 8,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["ldxr", "stxr", "casal"],
+      "zc_hint": "atomic_cas"
+    },
+    {
+      "name": "mmio_r32",
+      "op_id": 2011,
+      "effects": ["mmio"],
+      "laws": [],
+      "reads_bytes": 4,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 1,
+      "asm_patterns": ["ldr %w"],
+      "zc_hint": "mmio_read32"
+    },
+    {
+      "name": "mmio_w32",
+      "op_id": 2012,
+      "effects": ["mmio"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 4,
+      "aara_pages": 0,
+      "priv_required": 1,
+      "asm_patterns": ["str %w"],
+      "zc_hint": "mmio_write32"
+    }
+  ]
+}

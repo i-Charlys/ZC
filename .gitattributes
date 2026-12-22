@@ -4,3 +4,4 @@ csrc/zc_farkas_cert_gen.h text eol=lf
 csrc/zc_magic_div_gen.h text eol=lf
 csrc/zcvid_blackbox_core_gen.h text eol=lf
 csrc/zcvid_capsule_validator_gen.h text eol=lf
+csrc/zcvid_silicon_dialect_gen.h text eol=lf

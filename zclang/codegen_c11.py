@@ -3471,10 +3471,10 @@ class _C11Codegen:
             "#  endif",
             "#endif",
             "#if defined(__GNUC__) || defined(__clang__)",
-            "#  define ZC_MAYBE_UNUSED __attribute__((unused))",
-            "#  define ZC_COLD_NOINLINE __attribute__((cold, noinline))",
-            "#  define ZC_NOINLINE __attribute__((noinline))",
-            "#  define ZC_ALWAYS_INLINE inline __attribute__((always_inline))",
+            "#  define ZC_MAYBE_UNUSED __attribute__((__unused__))",
+            "#  define ZC_COLD_NOINLINE __attribute__((__cold__, __noinline__))",
+            "#  define ZC_NOINLINE __attribute__((__noinline__))",
+            "#  define ZC_ALWAYS_INLINE inline __attribute__((__always_inline__))",
             "#elif defined(_MSC_VER)",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE __declspec(noinline)",
@@ -5427,6 +5427,15 @@ class _C11Codegen:
                 self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
             else:
                 fn_def_c = sig + " {\n" + body_c + "\n}"
+                sili_meta = getattr(self.tc.typed_program, "silicon_ops", {}).get(fdef.name)
+                if sili_meta is not None:
+                    sili_hdr = (
+                        f"/* [ZC @silicon_op seal=0x{int(sili_meta['seal']):08x} "
+                        f"arch={sili_meta['arch']} effects={','.join(sili_meta['effects'])} "
+                        f"laws={','.join(sili_meta['laws']) or 'none'} "
+                        f"aara_pages={int(sili_meta['aara_pages'])}] */"
+                    )
+                    fn_def_c = sili_hdr + "\n" + fn_def_c
                 self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
 
     @staticmethod

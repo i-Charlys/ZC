@@ -32,6 +32,7 @@ import tempfile
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.c_lift_ast import (
+    CAsmStmt,
     CAssign,
     CAddrOfLabel,
     CBinOp,
@@ -627,6 +628,9 @@ _C_KEYWORDS: Set[str] = {
     "asm",
     "__typeof__",
     "typeof",
+    "typeof_unqual",
+    "__typeof_unqual__",
+    "_Generic",
     "__alignof__",
     "__alignof",
     "_Static_assert",
@@ -1834,7 +1838,7 @@ _DECL_DECORATOR_KWS = {
     "__asm__",
     "__asm",
 }
-_TYPEOF_KWS = {"typeof", "__typeof", "__typeof__"}
+_TYPEOF_KWS = {"typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"}
 _QUAL_KWS = {
     "const",
     "__const",
@@ -2008,11 +2012,22 @@ class _CParser:
 
     # --- GNU / MinGW / MSVC Extensions & Skip Helpers -----------------------
 
-    def _skip_gnu_junk(self) -> None:
-        """Skip GNU/MinGW/MSVC decorators: `__extension__`, `__attribute__((...))`, `__declspec(...)`,
-        calling conventions (`__cdecl`, `__stdcall`, `__fastcall`, etc.), `_Alignas(...)`, and `__asm__(...)`."""
+    def _skip_gnu_junk(self, *, keep_asm: bool = False) -> None:
+        """Skip GNU/MinGW/MSVC/Linux decorators: `__extension__`, `__attribute__((...))`, `__declspec(...)`,
+        calling conventions, `_Alignas(...)`, optional kernel section tags, and (unless `keep_asm=True`) `__asm__(...)`."""
+        _LINUX_DECOR = {
+            "__init", "__exit", "__user", "__kernel", "__iomem", "__percpu",
+            "__rcu", "__force", "__bitwise", "__must_check", "__always_inline",
+            "noinline", "asmlinkage", "notrace", "__cold", "__hot", "__initdata",
+            "__read_mostly", "__ro_after_init", "__ref", "__latent_entropy",
+        }
         while True:
             tok = self.cur
+            if tok.kind == "IDENT" and tok.value in _LINUX_DECOR:
+                nxt = self.peek(1)
+                if nxt.kind in ("KW", "IDENT") or (nxt.kind == "OP" and nxt.value == "*"):
+                    self.advance()
+                    continue
             if tok.kind == "KW" and tok.value in (
                 "__extension__",
                 "__cdecl",
@@ -2039,7 +2054,7 @@ class _CParser:
                 if self.cur.kind == "OP" and self.cur.value == "(":
                     self._skip_balanced_parens()
                 continue
-            if tok.kind == "KW" and tok.value in ("__asm__", "__asm", "asm"):
+            if not keep_asm and tok.kind == "KW" and tok.value in ("__asm__", "__asm", "asm"):
                 self.advance()
                 while self.cur.kind == "KW" and self.cur.value in (
                     "volatile",
@@ -3087,7 +3102,7 @@ class _CParser:
         open_tok = self.expect("OP", "{")
         stmts: List[CStmt] = []
         while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
-            self._skip_gnu_junk()
+            self._skip_gnu_junk(keep_asm=True)
             if self.cur.kind == "OP" and self.cur.value == "}":
                 break
             if self.cur.kind == "KW" and self.cur.value in ("_Static_assert", "static_assert"):
@@ -3197,9 +3212,68 @@ class _CParser:
             break
         return decls
 
+    def _parse_asm_stmt(self) -> CAsmStmt:
+        start = self.advance()  # asm / __asm / __asm__
+        is_volatile = False
+        is_goto = False
+        while self.cur.kind == "KW" and self.cur.value in (
+            "volatile", "__volatile", "__volatile__", "inline", "__inline", "__inline__", "goto"
+        ):
+            qv = self.advance().value
+            if "volatile" in qv:
+                is_volatile = True
+            if qv == "goto":
+                is_goto = True
+        tpl_parts: List[str] = []
+        raw_parts: List[str] = []
+        if self.cur.kind == "OP" and self.cur.value == "(":
+            self.advance()
+            depth = 1
+            in_tpl = True
+            while depth > 0 and self.cur.kind != "EOF":
+                t = self.advance()
+                if t.kind == "OP" and t.value == "(":
+                    depth += 1
+                    raw_parts.append("(")
+                elif t.kind == "OP" and t.value == ")":
+                    depth -= 1
+                    if depth > 0:
+                        raw_parts.append(")")
+                else:
+                    if in_tpl and depth == 1:
+                        if t.kind == "STR":
+                            sv = str(t.value)
+                            if len(sv) >= 2 and sv[0] == '"' and sv[-1] == '"':
+                                sv = sv[1:-1]
+                            tpl_parts.append(sv)
+                        elif t.kind == "OP" and t.value == ":":
+                            in_tpl = False
+                    raw_parts.append(str(t.value))
+        elif self.cur.kind == "OP" and self.cur.value == "{":
+            self.advance()
+            depth = 1
+            while depth > 0 and self.cur.kind != "EOF":
+                t = self.advance()
+                if t.kind == "OP" and t.value == "{":
+                    depth += 1
+                elif t.kind == "OP" and t.value == "}":
+                    depth -= 1
+                else:
+                    raw_parts.append(str(t.value))
+        self.match("OP", ";")
+        return CAsmStmt(
+            template="".join(tpl_parts),
+            is_volatile=is_volatile,
+            is_goto=is_goto,
+            raw_body=" ".join(raw_parts)[:240],
+            span=self._span(start),
+        )
+
     def _parse_stmt(self) -> CStmt:
-        self._skip_gnu_junk()
+        self._skip_gnu_junk(keep_asm=True)
         tok = self.cur
+        if tok.kind == "KW" and tok.value in ("__asm__", "__asm", "asm"):
+            return self._parse_asm_stmt()
 
         if tok.kind == "OP" and tok.value == "{":
             return self._parse_block()
@@ -3382,12 +3456,31 @@ class _CParser:
         preamble_stmts: List[CStmt] = []
 
         while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
-            self._skip_gnu_junk()
+            self._skip_gnu_junk(keep_asm=True)
             if self.cur.kind == "OP" and self.cur.value == "}":
                 break
             if self.cur.kind == "KW" and self.cur.value == "case":
                 c_tok = self.advance()
                 val = self._parse_conditional_expr()
+                if self.match("OP", "..."):
+                    hi_val = self._parse_conditional_expr()
+                    self.expect("OP", ":")
+                    def _const_i(e: CExpr) -> Optional[int]:
+                        if isinstance(e, CIntLit):
+                            return e.value
+                        if isinstance(e, CCharLit):
+                            return int(e.value) if isinstance(e.value, int) else (ord(e.value[0]) if e.value else 0)
+                        if isinstance(e, CUnaryOp) and e.op == "-":
+                            iv = _const_i(e.operand)
+                            return -iv if iv is not None else None
+                        return None
+                    lo_i, hi_i = _const_i(val), _const_i(hi_val)
+                    if lo_i is not None and hi_i is not None and 0 <= (hi_i - lo_i) <= 255:
+                        for kv in range(lo_i, hi_i + 1):
+                            raw_cases.append((CIntLit(value=kv, span=self._span(c_tok)), False, [], c_tok))
+                    else:
+                        raw_cases.append((val, False, [], c_tok))
+                    continue
                 self.expect("OP", ":")
                 raw_cases.append((val, False, [], c_tok))
                 continue
@@ -3522,6 +3615,10 @@ class _CParser:
         start = self.cur
         cond = self._parse_logical_or()
         if self.match("OP", "?"):
+            if self.match("OP", ":"):
+                # GNU C Elvis ternary `a ?: b`
+                else_expr = self._parse_conditional_expr()
+                return CTernary(cond=cond, then_expr=cond, else_expr=else_expr, span=self._span(start))
             then_expr = self._parse_expr()
             self.expect("OP", ":")
             else_expr = self._parse_conditional_expr()
@@ -3770,6 +3867,27 @@ class _CParser:
             )
         if tok.kind == "STR":
             return self._parse_string_lit()
+        if tok.kind == "KW" and tok.value == "_Generic":
+            self.advance()
+            self.expect("OP", "(")
+            ctrl_expr = self._parse_assignment_expr()
+            default_expr: Optional[CExpr] = None
+            first_expr: Optional[CExpr] = None
+            while self.match("OP", ","):
+                self._skip_gnu_junk()
+                if self.cur.kind == "KW" and self.cur.value == "default":
+                    self.advance()
+                    self.expect("OP", ":")
+                    default_expr = self._parse_assignment_expr()
+                else:
+                    # Parse C11 association type-name up to `:`
+                    _ = self._parse_abstract_type_name()
+                    self.expect("OP", ":")
+                    arm_expr = self._parse_assignment_expr()
+                    if first_expr is None:
+                        first_expr = arm_expr
+            self.expect("OP", ")")
+            return default_expr if default_expr is not None else (first_expr if first_expr is not None else ctrl_expr)
         if tok.kind == "IDENT":
             # Support `<inttypes.h>` format macros adjacent to strings (e.g. `PRId64 "\n"`)
             if tok.value in _INTTYPES_FMT_MACROS and self.peek(1).kind == "STR":
@@ -3782,8 +3900,19 @@ class _CParser:
                 _, ty, _, _ = self._parse_declarator(specs.base_type, allow_abstract=True)
                 self.expect("OP", ",")
                 fld = self.expect("IDENT")
+                fld_parts = [fld.value]
+                while True:
+                    if self.match("OP", "."):
+                        sub_f = self.expect("IDENT")
+                        fld_parts.append(sub_f.value)
+                        fld = sub_f
+                    elif self.match("OP", "["):
+                        _ = self._parse_expr()
+                        self.expect("OP", "]")
+                    else:
+                        break
                 self.expect("OP", ")")
-                return COffsetof(target_type=ty, field=fld.value, span=self._span(tok, fld))
+                return COffsetof(target_type=ty, field=".".join(fld_parts), span=self._span(tok, fld))
             self.advance()
             return CIdent(name=tok.value, span=self._span(tok, tok))
         if tok.kind == "OP" and tok.value == "(":

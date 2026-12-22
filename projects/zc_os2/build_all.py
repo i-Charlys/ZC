@@ -113,11 +113,13 @@ void *zcos2_nk_io_ptr(void) {{
 #include "zcos_core_gen.c"
 #undef main
 
-uint32_t zcos2_bg_px(int32_t x, int32_t y) { return zc_fn_zcos2_desktop_bg_pixel(x, y); }
-int32_t  zcos2_clamp(int32_t v, int32_t lo, int32_t hi) { return zc_fn_zcos2_clamp_i32(v, lo, hi); }
-int64_t  zcos2_calc(int64_t a, int64_t b, int32_t op_char) { return zc_fn_zcos2_calc_eval(a, b, op_char); }
-int32_t  zcos2_next_tasks(int32_t cur, int32_t max_t) { return zc_fn_zcos2_sched_next_tasks(cur, max_t); }
-int32_t  zcos2_mem_kib(int32_t tasks, int32_t files) { return zc_fn_zcos2_mem_used_kib(tasks, files); }
+uint32_t zcos2_bg_px(int32_t x, int32_t y) {{ return zc_fn_zcos2_desktop_bg_pixel(x, y); }}
+int32_t  zcos2_clamp(int32_t v, int32_t lo, int32_t hi) {{ return zc_fn_zcos2_clamp_i32(v, lo, hi); }}
+int64_t  zcos2_calc(int64_t a, int64_t b, int32_t op_char) {{ return zc_fn_zcos2_calc_eval(a, b, op_char); }}
+int32_t  zcos2_next_tasks(int32_t cur, int32_t max_t) {{ return zc_fn_zcos2_sched_next_tasks(cur, max_t); }}
+int32_t  zcos2_mem_kib(int32_t tasks, int32_t files) {{ return zc_fn_zcos2_mem_used_kib(tasks, files); }}
+uint32_t zcos2_crc32_byte(uint32_t acc, uint8_t b) {{ return zc_fn_zcos2_hw_crc32_byte(acc, b); }}
+uint32_t zcos2_mix_assoc(uint32_t a, uint32_t b) {{ return zc_fn_zcos2_hw_mix_assoc(a, b); }}
 """,
         encoding="utf-8",
     )
@@ -130,7 +132,7 @@ def build_x86_64(nk_wrap: Path, core_wrap: Path) -> None:
     cflags = [
         "zig", "cc", "-target", "x86_64-freestanding", "-std=c11", "-O2",
         "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-mno-red-zone",
-        f"-I{SHIM}", f"-I{BM}", f"-I{BUILD}",
+        f"-I{SHIM}", f"-I{BM}", f"-I{BUILD}", f"-I{ZC_ROOT / 'csrc'}",
     ]
     objs = []
     boot_o = BUILD / "x64_boot.o"
@@ -167,7 +169,7 @@ def build_arm64(nk_wrap: Path, core_wrap: Path) -> None:
     cflags = [
         cc, "-std=c11", "-O2",
         "-ffreestanding", "-fno-stack-protector", "-mstrict-align",
-        f"-I{SHIM}", f"-I{BM}", f"-I{BUILD}",
+        f"-I{SHIM}", f"-I{BM}", f"-I{BUILD}", f"-I{ZC_ROOT / 'csrc'}",
     ]
     objs = []
     boot_o = BUILD / "a64_boot.o"

@@ -2487,7 +2487,26 @@ class _ContractVerifier:
     def _verify_fn(self, fdef: FnDef) -> None:
         finfo = self.tc.fns[fdef.name]
         if self.require_proofs and self._is_primary_user_fn(fdef):
-            if not fdef.requires and not fdef.ensures:
+            sili_meta = getattr(self.tc, "silicon_ops", {}).get(fdef.name)
+            if sili_meta is not None:
+                from zclang.silicon_dialect import IMPURE_EFFECT_MASK
+                is_impure_sili = (int(sili_meta["effect_mask"]) & IMPURE_EFFECT_MASK) != 0
+                if not sili_meta.get("has_effects") or (
+                    is_impure_sili and not sili_meta.get("has_reads_or_writes") and int(sili_meta.get("aara_pages", 0)) == 0
+                ):
+                    self.errors.error(
+                        code="E5206",
+                        message=(
+                            f"`#[silicon_op]` function `{fdef.name}` is missing explicit Frame Rule footprint "
+                            "(`effects` and `reads`/`writes`/`aara_pages`) under `--require-proofs`"
+                        ),
+                        span=fdef.span,
+                        hint='specify e.g. `#[silicon_op(effects = "mmio", writes = "dst[0..1]", aara_pages = 0)]`',
+                        kind="contract_missing",
+                        facts={"fn_name": fdef.name, "require_proofs": True, "silicon_op": True},
+                    )
+                    return
+            elif not fdef.requires and not fdef.ensures:
                 self.errors.error(
                     code="E5206",
                     message=(

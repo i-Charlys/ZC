@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from zclang.c_lift_ast import (
     CAddrOfLabel,
+    CAsmStmt,
     CAssign,
     CBinOp,
     CBlock,
@@ -3926,8 +3927,13 @@ class FlatLifter:
         is_unknown = (callee_ct is None or callee_ct.kind != "fn_ptr") and (cnode is None or cnode in self._fnptr_tainted)
         return cands, is_unknown
 
-    def __init__(self, unit: CLiftUnit) -> None:
+    def __init__(self, unit: CLiftUnit, dialect_paths: Optional[Sequence[str]] = None) -> None:
+        from zclang.silicon_dialect import load_default_dialects
         self.unit = unit
+        self.dialect = load_default_dialects(dialect_paths)
+        self.silicon_asm_hits: List[Dict[str, object]] = []
+        self.dialect_rewrites_used: List[str] = []
+        self.dialect_helpers_needed: Set[str] = set()
         self.layout = FlatLayout(unit)
         self.funcs: Dict[str, CFuncDecl] = {}
         self.func_order: List[str] = []
@@ -5453,7 +5459,13 @@ class FlatLifter:
             init_block = ""
 
         ro_block = ("\n".join(self.ro_const_decls) + "\n\n") if self.ro_const_decls else ""
-        user_code = ro_block + init_block + "\n\n".join(body_blocks)
+        if self.dialect_helpers_needed:
+            from zclang.silicon_dialect import GNU_DIALECT_HELPERS
+            h_snips = [GNU_DIALECT_HELPERS[hk] for hk in sorted(self.dialect_helpers_needed) if hk in GNU_DIALECT_HELPERS]
+            helper_block = ("\n\n".join(h_snips) + "\n\n") if h_snips else ""
+        else:
+            helper_block = ""
+        user_code = ro_block + helper_block + init_block + "\n\n".join(body_blocks)
         pruned_rt = _prune_flat_runtime(user_code)
         if self.uses_setjmp:
             pruned_rt = pruned_rt.replace(
@@ -9241,6 +9253,16 @@ class _FlatFnEmitter:
         self.pre = []
         if isinstance(stmt, CEmptyStmt):
             return []
+        if isinstance(stmt, CAsmStmt):
+            am = self.L.dialect.match_asm_template(stmt.template, is_volatile=stmt.is_volatile, is_goto=stmt.is_goto)
+            self.L.silicon_asm_hits.append({
+                "kind": am.kind,
+                "op_name": am.op_name,
+                "effect_mask": am.effect_mask,
+                "seal": f"0x{am.seal:08x}",
+                "template": stmt.template[:80],
+            })
+            return [f"// [silicon_op: {am.kind} op={am.op_name} eff=0x{am.effect_mask:x} seal=0x{am.seal:08x}]"]
         if isinstance(stmt, CBlock):
             out: List[str] = []
             prev_known = self._known_arrs
@@ -12740,6 +12762,28 @@ class _FlatFnEmitter:
                 for _pa in expr.args:
                     self._emit_expr(_pa)
                 return "0i32", "i32"
+            # Open declarative GNU / silicon dialect rewrite rules (zero hardcoded compiler edits)
+            if cname not in self.L.funcs and cname not in self.vars and cname in self.L.dialect.gnu_rewrites:
+                d_args: List[str] = []
+                d_first_ty = "i32"
+                for d_idx, d_ex in enumerate(expr.args):
+                    dv, dt = self._emit_expr(d_ex)
+                    if d_idx == 0:
+                        d_first_ty = dt
+                    if dt == "bool" and cname in ("likely", "unlikely", "WARN_ON", "WARN_ON_ONCE", "BUG_ON"):
+                        dv = self._coerce(dv, dt, "i64")
+                    d_args.append(dv)
+                d_match = self.L.dialect.match_gnu_call(cname, d_args)
+                if d_match is not None:
+                    rendered, d_ty, d_helper = d_match
+                    if d_helper:
+                        self.L.dialect_helpers_needed.add(d_helper)
+                    self.L.dialect_rewrites_used.append(cname)
+                    if d_ty == "void":
+                        self.pre.append(f"_ := ({rendered})" if "=" not in rendered else rendered)
+                        return "0i32", "i32"
+                    eff_ty = d_first_ty if d_ty == "auto" else d_ty
+                    return rendered, eff_ty
             if cname in ("__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow") and len(expr.args) == 3:
                 av, at = self._emit_expr(expr.args[0])
                 bv, bt = self._emit_expr(expr.args[1])
@@ -13928,11 +13972,24 @@ class _FlatFnEmitter:
         return cnt, "i32"
 
 
-def lift_c_flat_source(source: str, *, filename: str = "<input>", preprocess: bool = False) -> str:
+def lift_c_flat_source(
+    source: str,
+    *,
+    filename: str = "<input>",
+    preprocess: bool = False,
+    dialect_paths: Optional[Sequence[str]] = None,
+) -> str:
     unit = parse_c_source(source, filename=filename)
-    return FlatLifter(unit).lift()
+    return FlatLifter(unit, dialect_paths=dialect_paths).lift()
 
 
-def lift_c_flat_file(path: str, *, preprocess: bool = True, defines: Sequence[str] = (), include_dirs: Sequence[str] = ()) -> str:
+def lift_c_flat_file(
+    path: str,
+    *,
+    preprocess: bool = True,
+    defines: Sequence[str] = (),
+    include_dirs: Sequence[str] = (),
+    dialect_paths: Optional[Sequence[str]] = None,
+) -> str:
     unit = parse_c_file(path, preprocess=preprocess, defines=defines, include_dirs=include_dirs)
-    return FlatLifter(unit).lift()
+    return FlatLifter(unit, dialect_paths=dialect_paths).lift()

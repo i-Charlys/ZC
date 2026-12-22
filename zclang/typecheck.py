@@ -1037,6 +1037,7 @@ class TypeChecker:
         self.run_phases_calls: Dict[int, RunPhasesInfo] = {}
         self.table_apply_calls: Dict[int, TableApplyInfo] = {}
         self.table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = {}
+        self.silicon_ops: Dict[str, Dict[str, Any]] = {}
         self.warnings: List[Diagnostic] = []
         self.errors: ErrorCollector = ErrorCollector(max_errors=50)
         self.holes: List[HoleInfo] = []
@@ -1521,6 +1522,7 @@ class TypeChecker:
             run_phases_calls=self.run_phases_calls,
             table_apply_calls=self.table_apply_calls,
             table_move_state_calls=self.table_move_state_calls,
+            silicon_ops=self.silicon_ops,
         )
         from dataclasses import replace as _dc_replace
         from zclang.dyn_lattice import check_program_dyn_lattice
@@ -2720,6 +2722,105 @@ class TypeChecker:
                     message=f"`#[{ma.name}({cap_n})]` on `{fdef.name}` requires a non-void scalar return type, found `{ret_ty.pretty()}`",
                     span=ma.span,
                 )
+
+        # Validate `#[silicon_op(...)]` open hardware dialect contracts (E5401 / E5402)
+        sili_attrs = [a for a in fdef.attrs if a.name == "silicon_op"]
+        if len(sili_attrs) > 1:
+            raise ZcError.single(
+                code="E5401",
+                message=f"function `{fdef.name}` cannot have multiple `#[silicon_op]` attributes",
+                span=sili_attrs[1].span,
+            )
+        if sili_attrs:
+            sa = sili_attrs[0]
+            from zclang.silicon_dialect import (
+                ARCH_IDS,
+                IMPURE_EFFECT_MASK,
+                compute_silicon_op_seal,
+                parse_effect_mask,
+                parse_law_mask,
+            )
+            allowed_keys = {"effects", "laws", "arch", "reads", "writes", "emit", "aara_pages"}
+            effects_list: List[str] = []
+            laws_list: List[str] = []
+            arch_s = "any"
+            reads_s = ""
+            writes_s = ""
+            emit_s = ""
+            aara_pages = 0
+            has_effects = False
+            has_reads_or_writes = False
+            for arg in sa.args:
+                if arg.key is None or arg.key not in allowed_keys:
+                    raise ZcError.single(
+                        code="E5401",
+                        message=f"unknown `#[silicon_op]` argument `{arg.key or arg.value}` on `{fdef.name}`",
+                        span=arg.span,
+                        hint="allowed keys: effects, laws, arch, reads, writes, emit, aara_pages",
+                    )
+                if arg.key == "effects":
+                    if not isinstance(arg.value, str):
+                        raise ZcError.single(code="E5401", message="`#[silicon_op(effects = \"...\")]` requires a string", span=arg.span)
+                    effects_list = [x.strip().lower() for x in arg.value.split(",") if x.strip()]
+                    has_effects = True
+                elif arg.key == "laws":
+                    if not isinstance(arg.value, str):
+                        raise ZcError.single(code="E5401", message="`#[silicon_op(laws = \"...\")]` requires a string", span=arg.span)
+                    laws_list = [x.strip().lower() for x in arg.value.split(",") if x.strip()]
+                elif arg.key == "arch":
+                    if not isinstance(arg.value, str) or arg.value.lower() not in ARCH_IDS:
+                        raise ZcError.single(code="E5401", message=f"unsupported `#[silicon_op]` arch `{arg.value}` (expected any/x86_64/aarch64/riscv64)", span=arg.span)
+                    arch_s = arg.value.lower()
+                elif arg.key == "reads":
+                    reads_s = str(arg.value)
+                    has_reads_or_writes = True
+                elif arg.key == "writes":
+                    writes_s = str(arg.value)
+                    has_reads_or_writes = True
+                elif arg.key == "emit":
+                    emit_s = str(arg.value)
+                elif arg.key == "aara_pages":
+                    if not isinstance(arg.value, int) or arg.value < 0:
+                        raise ZcError.single(code="E5401", message="`#[silicon_op(aara_pages = N)]` requires a non-negative integer", span=arg.span)
+                    aara_pages = arg.value
+            try:
+                eff_mask = parse_effect_mask(effects_list or ["pure"])
+                law_mask = parse_law_mask(laws_list)
+            except ValueError as ve:
+                raise ZcError.single(code="E5401", message=str(ve), span=sa.span)
+            if law_mask != 0 and (eff_mask & IMPURE_EFFECT_MASK) != 0:
+                raise ZcError.single(
+                    code="E5402",
+                    message=(
+                        f"`#[silicon_op]` on `{fdef.name}` cannot claim algebraic laws "
+                        f"`{','.join(laws_list)}` together with impure effects `{','.join(effects_list)}`"
+                    ),
+                    span=sa.span,
+                    hint="remove algebraic laws or isolate side effects outside pure `@silicon_op` kernels",
+                )
+            # Deterministic FNV-derived op_id (stable across Python hash seeds)
+            _hid = 2166136261
+            for _ch in fdef.name.encode("utf-8"):
+                _hid = ((_hid ^ _ch) * 16777619) & 0xFFFFFFFF
+            op_id = 3000 + (_hid % 60000)
+            arch_id = ARCH_IDS[arch_s]
+            seal = compute_silicon_op_seal(op_id, arch_id, eff_mask, law_mask, 0, 0, aara_pages, 0, 0)
+            self.silicon_ops[fdef.name] = {
+                "op_id": op_id,
+                "arch": arch_s,
+                "arch_id": arch_id,
+                "effects": tuple(effects_list or ["pure"]),
+                "effect_mask": eff_mask,
+                "laws": tuple(laws_list),
+                "law_mask": law_mask,
+                "reads": reads_s,
+                "writes": writes_s,
+                "emit": emit_s,
+                "aara_pages": aara_pages,
+                "has_effects": has_effects,
+                "has_reads_or_writes": has_reads_or_writes,
+                "seal": seal,
+            }
 
         fn_ty = FnTy(params=tuple(p.ty for p in params), return_type=ret_ty)
         return FnTypeInfo(
@@ -9544,6 +9645,17 @@ class TypeChecker:
             if any(a.name in ("memo", "memo_ring") for a in fi.attrs):
                 impure_fn_cache[fn_name] = f"`#[memo]` / `#[memo_ring]` function `{fn_name}` (non-atomic static cache)"
                 return impure_fn_cache[fn_name]
+            sili_meta = self.silicon_ops.get(fn_name)
+            if sili_meta is not None:
+                from zclang.silicon_dialect import IMPURE_EFFECT_MASK
+                if (int(sili_meta["effect_mask"]) & IMPURE_EFFECT_MASK) != 0:
+                    impure_fn_cache[fn_name] = (
+                        f"impure `#[silicon_op]` function `{fn_name}` "
+                        f"(effects={','.join(sili_meta['effects'])})"
+                    )
+                    return impure_fn_cache[fn_name]
+                impure_fn_cache[fn_name] = None
+                return None
             reason: Optional[str] = None
 
             def _scan_body(n: object) -> None:
@@ -10632,6 +10744,22 @@ class TypeChecker:
                                 facts={"fn": root_fn, "callee": ct.name},
                             )
                         elif ct.kind == "fn" and ct.name in self.fns:
+                            sili_meta = self.silicon_ops.get(ct.name)
+                            if sili_meta is not None:
+                                from zclang.silicon_dialect import IMPURE_EFFECT_MASK
+                                if (int(sili_meta["effect_mask"]) & IMPURE_EFFECT_MASK) != 0:
+                                    self.errors.error(
+                                        code="E5301",
+                                        message=(
+                                            f"impure `#[silicon_op]` call `{ct.name}` "
+                                            f"(effects={','.join(sili_meta['effects'])}) is forbidden inside "
+                                            f"`#[deterministic]` function `{root_fn}`"
+                                        ),
+                                        span=nd.span,
+                                        hint="restrict `#[deterministic]` kernels to pure `#[silicon_op(effects = \"pure\")]` operations",
+                                        kind="nondeterministic_effect",
+                                        facts={"fn": root_fn, "callee": ct.name},
+                                    )
                             _scan_fn(self.fns[ct.name].ast_node, root_fn, visited)
                     stack.extend(nd.args)
                 elif isinstance(nd, Block):

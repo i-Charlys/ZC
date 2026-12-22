@@ -806,6 +806,7 @@ class TypedProgram:
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
     dyn_fast_int_call_ids: Set[int] = field(default_factory=set)
     dyn_lattice_summary: Dict[str, int] = field(default_factory=dict)
+    silicon_ops: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)

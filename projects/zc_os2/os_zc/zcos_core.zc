@@ -49,9 +49,28 @@ fn zcos2_mem_used_kib(task_count: i32, file_count: i32) -> i32 {
     return 256i32 +% (task_count *% 24i32) +% (file_count *% 8i32)
 }
 
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zcos2_hw_crc32_byte(acc: u32, b: u8) -> u32 {
+    c: u32 := acc ^ (b as u32)
+    for _k in 0..8 {
+        if (c & 1u32) != 0u32 {
+            c = (c >> 1u32) ^ 0xEDB88320u32
+        } else {
+            c = c >> 1u32
+        }
+    }
+    return c
+}
+
+#[silicon_op(effects = "pure", laws = "assoc,comm", arch = "any", aara_pages = 0)]
+fn zcos2_hw_mix_assoc(a: u32, b: u32) -> u32 {
+    return a ^ b
+}
+
 fn main() -> i32 {
     if zcos2_clamp_i32(2000i32, 0i32, 1023i32) != 1023i32 { return 1 }
     if zcos2_calc_eval(21i64, 2i64, 42i32) != 42i64 { return 2 }
     if zcos2_mem_used_kib(4i32, 4i32) != 384i32 { return 3 }
+    if zcos2_hw_mix_assoc(0x1234u32, 0x00FFu32) != 0x12CBu32 { return 4 }
     return 0
 }

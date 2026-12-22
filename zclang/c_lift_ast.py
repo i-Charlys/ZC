@@ -789,6 +789,17 @@ class CExprStmt(CStmt):
     span: CSpan = field(default_factory=CSpan)
 
 
+@dataclass(frozen=True)
+class CAsmStmt(CStmt):
+    """Inline assembly statement `asm [volatile|goto] ( ... );` classified via open dialects."""
+
+    template: str
+    is_volatile: bool = False
+    is_goto: bool = False
+    raw_body: str = ""
+    span: CSpan = field(default_factory=CSpan)
+
+
 # ---------------------------------------------------------------------------
 # Declarations & Translation Unit (`CLiftUnit`)
 # ---------------------------------------------------------------------------
