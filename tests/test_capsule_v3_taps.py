@@ -508,6 +508,109 @@ class TestCapsuleV3Taps(unittest.TestCase):
                 )
                 self.assertEqual(fmt.returncode, 0, f"{label} fmt:\n{rendered}\n{fmt.stdout}{fmt.stderr}")
 
+    def test_cli_4lang_pullback_atlas_and_sovereign_audit(self) -> None:
+        import json
+
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+        zc_src = (
+            "fn mix_key(k: i64) -> i64 {\n"
+            "    return (k * 5i64) ^ 19i64\n"
+            "}\n\n"
+            '#[link_section(section = ".sched.text")]\n'
+            "fn slice_pipeline(x: i64, n: i64, dst: i64[], src: i64[]) -> i64 {\n"
+            "    seed: i64 := mix_key(x)\n"
+            "    acc: i64 := seed\n"
+            "    i: i64 := 0i64\n"
+            "    while i < n {\n"
+            "        v: i64 := src[i] * 3i64 + seed\n"
+            "        dst[i] = v\n"
+            "        acc = acc ^ v\n"
+            "        i = i + 1i64\n"
+            "    }\n"
+            "    if n > 0i64 {\n"
+            "        return acc\n"
+            "    } else {\n"
+            "        return seed + 1i64\n"
+            "    }\n"
+            "}\n"
+        )
+        # 1. Sovereign codebase audit gate via CLI
+        aud = subprocess.run([zc_bin, "capsule", "audit"], capture_output=True, text=True, check=False)
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+        aud_j = json.loads(aud.stdout)
+        self.assertTrue(aud_j["ok"], aud_j)
+        self.assertEqual(aud_j["sovereign_orphans"], [])
+        self.assertEqual(aud_j["sovereign_float_or_div_violations"], {})
+
+        # 2. Ingest ALL 4 languages (.zc, .c, .rs, .py) via `bin/zc capsule ingest`
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            f_zc = tdp.joinpath("k.zc")
+            f_c = tdp.joinpath("k.c")
+            f_rs = tdp.joinpath("k.rs")
+            f_py = tdp.joinpath("k.py")
+            f_zc.write_text(zc_src, encoding="utf-8")
+            f_c.write_text(GNU_C_KERNEL, encoding="utf-8")
+            f_rs.write_text(RUST_KERNEL, encoding="utf-8")
+            f_py.write_text(PY_KERNEL, encoding="utf-8")
+
+            c_zc = tdp.joinpath("k_zc.zcv3")
+            c_c = tdp.joinpath("k_c.zcv3")
+            c_rs = tdp.joinpath("k_rs.zcv3")
+            c_py = tdp.joinpath("k_py.zcv3")
+            for cmd in (
+                [zc_bin, "capsule", "ingest", str(f_zc), "--fn", "slice_pipeline", "-o", str(c_zc)],
+                [zc_bin, "capsule", "ingest", str(f_c), "--fn", "sovereign_kernel", "-o", str(c_c)],
+                [zc_bin, "capsule", "ingest", str(f_rs), "--fn", "sovereign_kernel", "-o", str(c_rs)],
+                [zc_bin, "capsule", "ingest", str(f_py), "--fn", "sovereign_kernel", "--mem", "dst:rw,src:ro", "-o", str(c_py)],
+            ):
+                p = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                self.assertEqual(p.returncode, 0, f"{cmd}\n{p.stdout}{p.stderr}")
+
+            # 3. Inspect metadata + lens projection check
+            ins = subprocess.run([zc_bin, "capsule", "inspect", str(c_zc)], capture_output=True, text=True, check=False)
+            self.assertEqual(ins.returncode, 0, ins.stderr)
+            ins_j = json.loads(ins.stdout)
+            self.assertEqual(ins_j["version"], 3)
+            self.assertEqual(ins_j["link_section"], ".sched.text")
+
+            lens_out = tdp.joinpath("lens_zc.zc")
+            ln_p = subprocess.run(
+                [zc_bin, "capsule", "lens", str(c_zc), "--fn", "proj_entry", "-o", str(lens_out)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ln_p.returncode, 0, ln_p.stderr)
+            self.assertEqual(subprocess.run([zc_bin, "--strict-syntax", "--check-only", str(lens_out)], capture_output=True).returncode, 0)
+            self.assertEqual(subprocess.run([zc_bin, "fmt", "--check", str(lens_out)], capture_output=True).returncode, 0)
+
+            # 4. Run `.zc` slice capsule natively via Dual-Map RW->RX (with Chordal RegAlloc + Farkas hoist!)
+            runner_c = tdp.joinpath("runner.c")
+            runner_c.write_text(C_UNIFIED_RUNNER, encoding="utf-8")
+            exe = tdp.joinpath("runner_o3")
+            comp = subprocess.run(
+                ["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", f"-I{ZC_ROOT.joinpath('csrc')}", str(runner_c), "-o", str(exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            seed = (11 * 5) ^ 19
+            exp_acc = seed
+            exp_d15 = 0
+            for i in range(16):
+                v = (i * 7 + 3) * 3 + seed
+                exp_d15 = v
+                exp_acc ^= v
+            r_zc = subprocess.run([str(exe), "native_slice", str(c_zc), "11"], capture_output=True, text=True, check=False)
+            self.assertEqual(r_zc.returncode, 0, r_zc.stdout + r_zc.stderr)
+            self.assertEqual(r_zc.stdout.strip(), f"NAT_RET:{exp_acc}:DST15:{exp_d15}")
+
+            # 5. Cross-language 3-way parity on `.c`, `.rs`, `.py` capsules ingested through CLI
+            exp_ret, exp_dst = _expected_kernel(13, 25, 1000)
+            for cap_f in (c_c, c_rs, c_py):
+                rr = subprocess.run([str(exe), str(cap_f), "13", "25"], capture_output=True, text=True, check=False)
+                self.assertEqual(rr.returncode, 0, rr.stdout + rr.stderr)
+                parts = rr.stdout.strip().split(":")
+                self.assertEqual((int(parts[1]), int(parts[3])), (exp_ret, exp_dst))
+
 
 if __name__ == "__main__":
     unittest.main()

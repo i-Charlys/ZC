@@ -987,3 +987,443 @@ def render_capsule_v3_as_zc(blob: bytes, *, fn_name: str = "capsule_entry") -> s
     lines.append(f"    return {res_name}")
     lines.append("}")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# ZC Source Frontend Chart -> ZcCapsule v3 (4th language on the Pullback Atlas)
+# ---------------------------------------------------------------------------
+
+
+def pack_capsule_v3_from_zc_fn(
+    zc_src: str,
+    fn_name: str,
+    *,
+    mod_prime: int = 0,
+    step_budget: int = 1000000000,
+) -> bytes:
+    """Lift a canonical `.zc` function (incl. helpers, slices, `#[link_section]`, `if/else`,
+    and bounded `while` loops) directly into a sealed binary `ZcCapsule v3`."""
+    from zclang.ast import (
+        AssignStmt,
+        BinExpr,
+        Block,
+        CallExpr,
+        ExprStmt,
+        FnDef,
+        IdentExpr,
+        IfExpr,
+        IndexExpr,
+        LetStmt,
+        LitExpr,
+        ReturnStmt,
+        SliceType,
+        UnaryExpr,
+        WhileStmt,
+    )
+    from zclang.parser import parse_source
+
+    prog = parse_source(zc_src, "<capsule.zc>")
+    fn_defs: Dict[str, FnDef] = {}
+    for item in prog.items:
+        if isinstance(item, FnDef):
+            fn_defs[item.name] = item
+    if fn_name not in fn_defs:
+        raise ValueError(f"ZC function `{fn_name}` not found")
+    target_fn = fn_defs[fn_name]
+
+    def _collect_writes(node: object, writes: set[str]) -> None:
+        if isinstance(node, AssignStmt) and isinstance(node.target, IndexExpr):
+            if isinstance(node.target.target, IdentExpr):
+                writes.add(node.target.target.name)
+        if hasattr(node, "stmts"):
+            for s in getattr(node, "stmts"):
+                _collect_writes(s, writes)
+        if hasattr(node, "body"):
+            _collect_writes(getattr(node, "body"), writes)
+        if isinstance(node, IfExpr):
+            _collect_writes(node.then_block, writes)
+            if node.else_branch is not None:
+                _collect_writes(node.else_branch, writes)
+        if isinstance(node, ExprStmt):
+            _collect_writes(node.expr, writes)
+
+    def _collect_callees(node: object, out_order: List[str], seen: set[str]) -> None:
+        if isinstance(node, CallExpr) and isinstance(node.callee, IdentExpr):
+            cn = node.callee.name
+            if cn in fn_defs and cn != fn_name and cn not in seen:
+                seen.add(cn)
+                _collect_callees(fn_defs[cn].body, out_order, seen)
+                out_order.append(cn)
+            for a in node.args:
+                _collect_callees(a, out_order, seen)
+            return
+        if isinstance(node, Block):
+            for s in node.stmts:
+                _collect_callees(s, out_order, seen)
+            if node.tail_expr is not None:
+                _collect_callees(node.tail_expr, out_order, seen)
+        elif isinstance(node, LetStmt) and node.init is not None:
+            _collect_callees(node.init, out_order, seen)
+        elif isinstance(node, AssignStmt):
+            _collect_callees(node.target, out_order, seen)
+            _collect_callees(node.value, out_order, seen)
+        elif isinstance(node, ReturnStmt) and node.value is not None:
+            _collect_callees(node.value, out_order, seen)
+        elif isinstance(node, ExprStmt):
+            _collect_callees(node.expr, out_order, seen)
+        elif isinstance(node, IfExpr):
+            _collect_callees(node.cond, out_order, seen)
+            _collect_callees(node.then_block, out_order, seen)
+            if node.else_branch is not None:
+                _collect_callees(node.else_branch, out_order, seen)
+        elif isinstance(node, WhileStmt):
+            _collect_callees(node.cond, out_order, seen)
+            _collect_callees(node.body, out_order, seen)
+        elif isinstance(node, BinExpr):
+            _collect_callees(node.left, out_order, seen)
+            _collect_callees(node.right, out_order, seen)
+        elif isinstance(node, UnaryExpr):
+            _collect_callees(node.operand, out_order, seen)
+        elif isinstance(node, IndexExpr):
+            _collect_callees(node.target, out_order, seen)
+            _collect_callees(node.index, out_order, seen)
+
+    def _zc_expr_to_ir(expr: object, allowed: set[str]) -> Optional[IRTerm]:
+        if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
+            return ir_const(expr.value)
+        if isinstance(expr, IdentExpr) and expr.name in allowed:
+            return ir_var(expr.name)
+        if isinstance(expr, BinExpr):
+            l = _zc_expr_to_ir(expr.left, allowed)
+            r = _zc_expr_to_ir(expr.right, allowed)
+            if l is None or r is None:
+                return None
+            mp = {
+                "+": ir_add,
+                "-": ir_sub,
+                "*": ir_mul,
+                "^": ir_xor,
+                "<<": ir_shl,
+                "&": ir_and,
+                "|": ir_or,
+            }
+            if expr.op in mp:
+                return mp[expr.op](l, r)
+        return None
+
+    def _zc_match_affine(stmt: object, acc_name: str) -> Optional[Tuple[int, int]]:
+        if not (isinstance(stmt, AssignStmt) and isinstance(stmt.target, IdentExpr)):
+            return None
+        if stmt.target.name != acc_name or not isinstance(stmt.value, BinExpr):
+            return None
+        rhs = stmt.value
+        if rhs.op != "+" or not (isinstance(rhs.right, LitExpr) and rhs.right.kind == "int"):
+            return None
+        b_val = int(rhs.right.value)  # type: ignore[arg-type]
+        if not (isinstance(rhs.left, BinExpr) and rhs.left.op == "*"):
+            return None
+        ml, mr = rhs.left.left, rhs.left.right
+        if isinstance(ml, IdentExpr) and ml.name == acc_name and isinstance(mr, LitExpr) and mr.kind == "int":
+            return int(mr.value), b_val  # type: ignore[arg-type]
+        if isinstance(mr, IdentExpr) and mr.name == acc_name and isinstance(ml, LitExpr) and ml.kind == "int":
+            return int(ml.value), b_val  # type: ignore[arg-type]
+        return None
+
+    link_section = ""
+    for at in target_fn.attrs:
+        if at.name == "link_section" and at.args:
+            val = at.args[0].value
+            if isinstance(val, str):
+                link_section = val
+
+    written_slices: set[str] = set()
+    _collect_writes(target_fn.body, written_slices)
+    helper_order: List[str] = []
+    _collect_callees(target_fn.body, helper_order, set())
+
+    scalar_params: Dict[str, int] = {}
+    mem_map: Dict[str, Tuple[int, bool]] = {}
+    rw_mask = 0
+    ro_mask = 0
+    ptr_count = 0
+    for p in target_fn.params:
+        if isinstance(p.type_expr, SliceType):
+            rid = ptr_count
+            ptr_count += 1
+            writable = p.name in written_slices
+            mem_map[p.name] = (rid, writable)
+            if writable:
+                rw_mask |= 1 << rid
+            else:
+                ro_mask |= 1 << rid
+        else:
+            scalar_params[p.name] = len(scalar_params)
+
+    law_mask = LAW_PURE | LAW_ASSOC | LAW_COMM | LAW_DISTRIB | LAW_MONOID
+    if rw_mask and ro_mask:
+        law_mask |= LAW_EXCLUSIVE
+    req_caps = PERM_ARITH | PERM_FIBER | (PERM_MEM_REGION if ptr_count > 0 else 0)
+
+    b = CapsuleV3Builder(
+        param_count=len(scalar_params),
+        mem_region_count=ptr_count,
+        law_mask=law_mask,
+        req_caps=req_caps,
+        mod_prime=mod_prime,
+        step_budget=step_budget,
+        tap_id=TAP_ZC_PY,
+    )
+    if link_section:
+        b.set_link_section(link_section)
+
+    compiled_helpers: Dict[str, int] = {}
+
+    def emit_expr(reg: int, expr: object, cur_env: Dict[str, NodeRef]) -> NodeRef:
+        if mod_prime == 0 and isinstance(expr, BinExpr):
+            ir = _zc_expr_to_ir(expr, set(cur_env.keys()))
+            if ir is not None:
+                opt, chash, steps = optimize_ir_with_egraph(ir, bitwidth=64, prev_hash=b.egraph_cert_hash)
+                if steps > 0:
+                    b.record_egraph_cert(chash, steps)
+                return emit_ir_term_into_builder(b, reg, opt, cur_env)
+        if isinstance(expr, IfExpr):
+            return emit_if(reg, expr, cur_env)
+        if isinstance(expr, LitExpr) and expr.kind == "int" and isinstance(expr.value, int):
+            return b.add_node(reg, OP_CONST_I64, imm=expr.value)
+        if isinstance(expr, IdentExpr):
+            if expr.name not in cur_env:
+                raise ValueError(f"unknown ZC identifier `{expr.name}` in capsule v3")
+            return cur_env[expr.name]
+        if isinstance(expr, UnaryExpr) and expr.op == "-":
+            z = b.add_node(reg, OP_CONST_I64, imm=0)
+            return b.add_node(reg, OP_SUB, lhs=z, rhs=emit_expr(reg, expr.operand, cur_env))
+        if isinstance(expr, IndexExpr) and isinstance(expr.target, IdentExpr) and expr.target.name in mem_map:
+            rid, _w = mem_map[expr.target.name]
+            return b.add_node(reg, OP_MEM_LOAD, region_id=rid, lhs=emit_expr(reg, expr.index, cur_env))
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr):
+            cn = expr.callee.name
+            if cn in compiled_helpers and len(expr.args) == 1:
+                return b.add_node(reg, OP_LAMBDA_CALL, lhs=emit_expr(reg, expr.args[0], cur_env), aux=compiled_helpers[cn])
+            raise ValueError(f"unsupported ZC call `{cn}` in capsule v3")
+        if isinstance(expr, BinExpr):
+            l = emit_expr(reg, expr.left, cur_env)
+            r = emit_expr(reg, expr.right, cur_env)
+            op_mp = {
+                "+": OP_ADD,
+                "-": OP_SUB,
+                "*": OP_MUL,
+                "^": OP_XOR,
+                "<<": OP_SHL,
+                "&": OP_AND,
+                "|": OP_OR,
+                ">>": OP_SHR,
+                "<": OP_CMP_LT,
+                "<=": OP_CMP_LE,
+                "==": OP_CMP_EQ,
+                ">": OP_CMP_GT,
+            }
+            if expr.op not in op_mp:
+                raise ValueError(f"unsupported ZC binop `{expr.op}`")
+            return b.add_node(reg, op_mp[expr.op], lhs=l, rhs=r)
+        raise ValueError(f"unsupported ZC expr `{type(expr).__name__}`")
+
+    def emit_if(reg: int, node: IfExpr, cur_env: Dict[str, NodeRef]) -> NodeRef:
+        pred = emit_expr(reg, node.cond, cur_env)
+        b.req_caps |= PERM_BRANCH_GAMMA
+        then_reg = b.begin_region(REG_GAMMA_THEN, reg, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
+        then_env = dict(cur_env)
+        t_ret = emit_block(then_reg, node.then_block, then_env)
+        if t_ret is None:
+            t_ret = b.add_node(then_reg, OP_CONST_I64, imm=0)
+        b.end_region(then_reg, t_ret)
+
+        else_reg = b.begin_region(REG_GAMMA_ELSE, reg, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
+        else_env = dict(cur_env)
+        if isinstance(node.else_branch, Block):
+            e_ret = emit_block(else_reg, node.else_branch, else_env)
+        elif isinstance(node.else_branch, IfExpr):
+            e_ret = emit_if(else_reg, node.else_branch, else_env)
+        else:
+            e_ret = None
+        if e_ret is None:
+            e_ret = b.add_node(else_reg, OP_CONST_I64, imm=0)
+        b.end_region(else_reg, e_ret)
+        return b.add_node(reg, OP_GAMMA, lhs=pred, rhs=then_reg, aux=else_reg)
+
+    def emit_block(reg: int, blk: Block, cur_env: Dict[str, NodeRef]) -> Optional[NodeRef]:
+        ret_ref: Optional[NodeRef] = None
+        for st in blk.stmts:
+            if isinstance(st, LetStmt) and hasattr(st.bind, "name"):
+                vname = getattr(st.bind, "name")
+                cur_env[vname] = emit_expr(reg, st.init, cur_env) if st.init is not None else b.add_node(reg, OP_CONST_I64, imm=0)
+            elif isinstance(st, AssignStmt):
+                if isinstance(st.target, IdentExpr):
+                    cur_env[st.target.name] = emit_expr(reg, st.value, cur_env)
+                elif isinstance(st.target, IndexExpr) and isinstance(st.target.target, IdentExpr) and st.target.target.name in mem_map:
+                    rid, writable = mem_map[st.target.target.name]
+                    if not writable:
+                        raise ValueError(f"write to read-only slice `{st.target.target.name}`")
+                    ret_ref = b.add_node(
+                        reg,
+                        OP_MEM_STORE,
+                        region_id=rid,
+                        lhs=emit_expr(reg, st.target.index, cur_env),
+                        rhs=emit_expr(reg, st.value, cur_env),
+                    )
+                else:
+                    raise ValueError("unsupported ZC assign target")
+            elif isinstance(st, WhileStmt):
+                if not (isinstance(st.cond, BinExpr) and st.cond.op == "<" and isinstance(st.cond.left, IdentExpr)):
+                    raise ValueError("ZC capsule while loop requires `i < n`")
+                idx_nm = st.cond.left.name
+                cnt_ref = emit_expr(reg, st.cond.right, cur_env)
+                b.req_caps |= PERM_LOOP_THETA
+                body_stmts = [
+                    bs for bs in st.body.stmts
+                    if not (
+                        isinstance(bs, AssignStmt)
+                        and isinstance(bs.target, IdentExpr)
+                        and bs.target.name == idx_nm
+                    )
+                ]
+                acc_nm: Optional[str] = None
+                for bs in body_stmts:
+                    if isinstance(bs, AssignStmt) and isinstance(bs.target, IdentExpr) and bs.target.name in cur_env:
+                        acc_nm = bs.target.name
+                if acc_nm is None:
+                    raise ValueError("ZC capsule while loop requires accumulator variable")
+                if len(body_stmts) == 1:
+                    aff = _zc_match_affine(body_stmts[0], acc_nm)
+                    if aff is not None:
+                        b.req_caps |= PERM_POW_ASSOC
+                        b.law_mask |= LAW_ASSOC
+                        cur_env[acc_nm] = b.add_node(
+                            reg,
+                            OP_LOOP_AFFINE_CLOSED,
+                            lhs=cnt_ref,
+                            rhs=cur_env[acc_nm],
+                            imm=pack_affine_ab(aff[0], aff[1]),
+                        )
+                        continue
+                body_reg = b.begin_region(
+                    REG_THETA_BODY, reg, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask, rank_witness=1
+                )
+                body_env = dict(cur_env)
+                body_env[acc_nm] = b.add_node(body_reg, OP_LOOP_ACC)
+                body_env[idx_nm] = b.add_node(body_reg, OP_LOOP_IDX)
+                for bs in body_stmts:
+                    if isinstance(bs, LetStmt) and hasattr(bs.bind, "name"):
+                        body_env[getattr(bs.bind, "name")] = emit_expr(body_reg, bs.init, body_env) if bs.init is not None else b.add_node(body_reg, OP_CONST_I64, imm=0)
+                    elif isinstance(bs, AssignStmt) and isinstance(bs.target, IdentExpr):
+                        body_env[bs.target.name] = emit_expr(body_reg, bs.value, body_env)
+                    elif isinstance(bs, AssignStmt) and isinstance(bs.target, IndexExpr) and isinstance(bs.target.target, IdentExpr):
+                        rid, _w = mem_map[bs.target.target.name]
+                        b.add_node(
+                            body_reg,
+                            OP_MEM_STORE,
+                            region_id=rid,
+                            lhs=emit_expr(body_reg, bs.target.index, body_env),
+                            rhs=emit_expr(body_reg, bs.value, body_env),
+                        )
+                b.end_region(body_reg, body_env[acc_nm])
+                cur_env[acc_nm] = b.add_node(reg, OP_THETA, lhs=cur_env[acc_nm], rhs=cnt_ref, aux=body_reg)
+            elif isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
+                ret_ref = emit_if(reg, st.expr, cur_env)
+            elif isinstance(st, ReturnStmt):
+                ret_ref = emit_expr(reg, st.value, cur_env) if st.value is not None else b.add_node(reg, OP_CONST_I64, imm=0)
+            else:
+                raise ValueError(f"unsupported ZC stmt `{type(st).__name__}` in capsule v3")
+        if blk.tail_expr is not None:
+            ret_ref = emit_expr(reg, blk.tail_expr, cur_env)
+        return ret_ref
+
+    for hname in helper_order:
+        hfn = fn_defs[hname]
+        if len(hfn.params) != 1:
+            raise ValueError(f"ZC helper `{hname}` must take 1 scalar param")
+        hreg = b.begin_region(REG_LAMBDA, mem_rw_mask=0, mem_ro_mask=0)
+        henv: Dict[str, NodeRef] = {hfn.params[0].name: b.add_node(hreg, OP_PARAM, lhs=0)}
+        hret = emit_block(hreg, hfn.body, henv)
+        if hret is None:
+            hret = b.add_node(hreg, OP_CONST_I64, imm=0)
+        b.end_region(hreg, hret)
+        compiled_helpers[hname] = hreg
+
+    root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
+    env: Dict[str, NodeRef] = {pn: b.add_node(root, OP_PARAM, lhs=pidx) for pn, pidx in scalar_params.items()}
+    final_ref = emit_block(root, target_fn.body, env)
+    if final_ref is None:
+        final_ref = b.add_node(root, OP_CONST_I64, imm=0)
+    b.end_region(root, final_ref)
+    return b.finalize(entry_region=root)
+
+
+# ---------------------------------------------------------------------------
+# Sovereign Codebase Audit Gate (`bin/zc capsule audit`)
+# ---------------------------------------------------------------------------
+
+
+def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
+    """Audit live reachability from `driver.py`, zero-float/Div purity of sovereign modules,
+    and repository layout health."""
+    from pathlib import Path
+
+    root = Path(str(zc_root))
+    zclang_dir = root.joinpath("zclang")
+    py_files = sorted(zclang_dir.glob("*.py"))
+    mod_names = {p.stem for p in py_files}
+    imports: Dict[str, List[str]] = {}
+    line_counts: Dict[str, int] = {}
+    sovereign_core = ("capsule_v3", "tap_clang_ast", "tap_rust_mir", "silicon_dialect", "egraph_opt")
+    float_div_violations: Dict[str, List[str]] = {}
+
+    for pf in py_files:
+        src = pf.read_text(encoding="utf-8", errors="replace")
+        mod = pf.stem
+        line_counts[mod] = len(src.splitlines())
+        tree = ast.parse(src, filename=str(pf))
+        imps: set[str] = set()
+        viols: List[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name.startswith("zclang."):
+                        imps.add(a.name.split(".")[1])
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and node.module.startswith("zclang."):
+                    imps.add(node.module.split(".")[1])
+                elif node.level >= 1 and node.module:
+                    imps.add(node.module.split(".")[0])
+            elif mod in sovereign_core:
+                if isinstance(node, ast.Constant) and isinstance(node.value, float):
+                    viols.append(f"float:{getattr(node, 'lineno', 0)}")
+                elif isinstance(node, ast.Div):
+                    viols.append(f"div:{getattr(node, 'lineno', 0)}")
+        imports[mod] = sorted(m for m in imps if m in mod_names and m != mod)
+        if viols:
+            float_div_violations[mod] = viols
+
+    seen = {"driver"}
+    q = ["driver"]
+    while q:
+        cur = q.pop(0)
+        for nxt in imports.get(cur, []):
+            if nxt not in seen:
+                seen.add(nxt)
+                q.append(nxt)
+
+    sovereign_orphans = [m for m in sovereign_core if m not in seen]
+    all_mods = sorted(mod_names - {"__init__", "__main__"})
+    unreachable_all = sorted(m for m in all_mods if m not in seen)
+    csrc_headers = sorted(p.name for p in root.joinpath("csrc").glob("*.h"))
+    return {
+        "ok": (len(sovereign_orphans) == 0 and len(float_div_violations) == 0),
+        "zclang_module_count": len(all_mods),
+        "zclang_total_lines": sum(line_counts.values()),
+        "driver_reachable_count": len(seen & set(all_mods)),
+        "sovereign_core_modules": list(sovereign_core),
+        "sovereign_orphans": sovereign_orphans,
+        "sovereign_float_or_div_violations": float_div_violations,
+        "other_unreachable_modules": unreachable_all,
+        "csrc_header_count": len(csrc_headers),
+    }

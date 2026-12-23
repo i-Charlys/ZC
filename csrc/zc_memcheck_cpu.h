@@ -248,7 +248,6 @@ static inline ZcMcU64 zc_mc_op_bswap64(ZcMcU64 a) {
 
 /* CTZ64: result is 100% DEFINED if every bit below the first defined `1` is defined `0`! */
 static inline ZcMcU64 zc_mc_op_ctz64(ZcMcU64 a) {
-    unsigned cnt = 0u;
     int def = 1;
     for (unsigned k = 0u; k < 64u; ++k) {
         uint64_t bit_v = (a.v >> k) & 1ULL;
@@ -260,7 +259,6 @@ static inline ZcMcU64 zc_mc_op_ctz64(ZcMcU64 a) {
         if (bit_v) {
             break;
         }
-        cnt++;
     }
     /* Compute actual ctz on a.v */
     unsigned actual = 0u;

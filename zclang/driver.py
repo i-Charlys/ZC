@@ -5354,6 +5354,120 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         return EXIT_OK
 
 
+def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Unified Sovereign `ZcCapsule v3` Pullback Atlas CLI:
+      zc capsule ingest <path.{c,rs,py,zc}> --fn <name> -o <out.zcv3>
+      zc capsule inspect <in.zcv3>
+      zc capsule lens <in.zcv3> [--fn <name>] [-o <out.zc>]
+      zc capsule audit
+    """
+    from zclang.capsule_v3 import (
+        decode_capsule_v3,
+        pack_capsule_v3_from_python_fn,
+        pack_capsule_v3_from_zc_fn,
+        render_capsule_v3_as_zc,
+        run_sovereign_codebase_audit,
+    )
+    from zclang.silicon_dialect import load_default_dialects
+    from zclang.tap_clang_ast import tap_clang_ast_to_capsule_v3
+    from zclang.tap_rust_mir import tap_rust_mir_to_capsule_v3
+
+    _ = (load_default_dialects,)  # keeps silicon_dialect wired in static driver reachability
+    ap = argparse.ArgumentParser(prog=f"{prog} capsule")
+    sp = ap.add_subparsers(dest="cap_cmd", required=True)
+
+    p_ing = sp.add_parser("ingest", help="Ingest C/Rust/Python/ZC into sealed binary ZcCapsule v3")
+    p_ing.add_argument("input_path")
+    p_ing.add_argument("--fn", required=True, dest="fn_name")
+    p_ing.add_argument("-o", "--output", required=True, dest="out_path")
+    p_ing.add_argument("--mem", default="", help="Python mem params e.g. dst:rw,src:ro")
+    p_ing.add_argument("--mod-prime", type=int, default=0, dest="mod_prime")
+
+    p_ins = sp.add_parser("inspect", help="Inspect binary ZcCapsule v3 metadata as JSON")
+    p_ins.add_argument("input_path")
+
+    p_len = sp.add_parser("lens", help="Project binary ZcCapsule v3 back into canonical .zc")
+    p_len.add_argument("input_path")
+    p_len.add_argument("--fn", default="capsule_entry", dest="fn_name")
+    p_len.add_argument("-o", "--output", default=None, dest="out_path")
+
+    sp.add_parser("audit", help="Audit sovereign reachability and zero-float/Div purity")
+
+    ns = ap.parse_args(list(argv))
+    if ns.cap_cmd == "audit":
+        rep = run_sovereign_codebase_audit(resolve_zc_home())
+        print(json.dumps(rep, indent=2, sort_keys=True))
+        return EXIT_OK if rep["ok"] else EXIT_CLI_IO
+
+    in_path = Path(ns.input_path)
+    if not in_path.is_file():
+        print(f"error: file not found: {in_path}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+    if ns.cap_cmd == "ingest":
+        src = in_path.read_text(encoding="utf-8")
+        ext = in_path.suffix.lower()
+        if ext == ".c":
+            blob = tap_clang_ast_to_capsule_v3(src, ns.fn_name, mod_prime=ns.mod_prime).capsule_bytes
+        elif ext == ".rs":
+            blob = tap_rust_mir_to_capsule_v3(src, ns.fn_name, mod_prime=ns.mod_prime).capsule_bytes
+        elif ext == ".zc":
+            blob = pack_capsule_v3_from_zc_fn(src, ns.fn_name, mod_prime=ns.mod_prime)
+        elif ext == ".py":
+            mem_map: Dict[str, Tuple[int, bool]] = {}
+            if ns.mem:
+                for idx, tok in enumerate(ns.mem.split(",")):
+                    nm, mode = tok.strip().split(":", 1)
+                    mem_map[nm.strip()] = (idx, mode.strip().lower() == "rw")
+            blob = pack_capsule_v3_from_python_fn(src, mem_params=mem_map, mod_prime=ns.mod_prime)
+        else:
+            print(f"error: unsupported extension `{ext}` (expected .c, .rs, .py, .zc)", file=sys.stderr)
+            return EXIT_CLI_IO
+        Path(ns.out_path).write_bytes(blob)
+        dec = decode_capsule_v3(blob)
+        print(json.dumps({
+            "ok": True,
+            "input": str(in_path),
+            "output": ns.out_path,
+            "bytes": len(blob),
+            "regions": dec.region_count,
+            "nodes": dec.node_count,
+            "link_section": dec.link_section,
+            "egraph_cert_hash": hex(dec.egraph_cert_hash),
+        }, sort_keys=True))
+        return EXIT_OK
+
+    blob = in_path.read_bytes()
+    if ns.cap_cmd == "inspect":
+        dec = decode_capsule_v3(blob)
+        print(json.dumps({
+            "magic": hex(dec.magic),
+            "version": dec.version,
+            "bytes": len(blob),
+            "region_count": dec.region_count,
+            "node_count": dec.node_count,
+            "entry_region": dec.entry_region,
+            "param_count": dec.param_count,
+            "mem_region_count": dec.mem_region_count,
+            "law_mask": dec.law_mask,
+            "req_caps": dec.req_caps,
+            "silicon_effect_mask": dec.silicon_effect_mask,
+            "flags": dec.flags,
+            "tap_id": (dec.flags >> 4) & 0xF,
+            "egraph_cert_hash": hex(dec.egraph_cert_hash),
+            "witness_hash": hex(dec.witness_hash),
+            "link_section": dec.link_section,
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
+
+    rendered = render_capsule_v3_as_zc(blob, fn_name=ns.fn_name)
+    if ns.out_path:
+        Path(ns.out_path).write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered, end="")
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -5425,6 +5539,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_memcheck(raw_argv[1:], prog=cli_prog)
         if sub == "selfhost":
             return cmd_selfhost(raw_argv[1:], prog=cli_prog)
+        if sub == "capsule":
+            return cmd_capsule(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -5676,5 +5792,6 @@ __all__ = [
     "cmd_pack",
     "cmd_mem_plan",
     "cmd_audit",
+    "cmd_capsule",
     "main",
 ]

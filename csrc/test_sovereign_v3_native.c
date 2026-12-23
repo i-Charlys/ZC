@@ -148,9 +148,11 @@ static void test_native_dualmap_v3(void) {
     size_t len_a = zc_cap3_finalize(&ba, e0);
 
     ZcCap3NativeFn fn_a = NULL;
-    size_t bytes_a = 0u;
-    assert(zc_cold_promote_hot_capsule(&dual, ba.buf, len_a, perms, ZCVID_CAP3_EFF_BARRIER, &fn_a, &bytes_a) == 0);
-    assert(fn_a != NULL && bytes_a > 0u);
+    ZcCap3NativeStats st_a;
+    memset(&st_a, 0, sizeof(st_a));
+    assert(zc_cap3_compile_native_ex(ba.buf, len_a, perms, ZCVID_CAP3_EFF_BARRIER, &dual, &fn_a, &st_a) == 0);
+    assert(fn_a != NULL && st_a.code_bytes > 0u);
+    size_t bytes_a = st_a.code_bytes;
 
     ZcCap3EvalCtx ctx_a;
     zc_cap3_ctx_init(&ctx_a, perms, ZCVID_CAP3_EFF_BARRIER);
@@ -239,8 +241,11 @@ static void test_native_dualmap_v3(void) {
     size_t len_b = zc_cap3_finalize(&bb, br0);
 
     ZcCap3NativeFn fn_b = NULL;
-    size_t bytes_b = 0u;
-    assert(zc_cold_promote_hot_capsule(&dual, bb.buf, len_b, perms, 0u, &fn_b, &bytes_b) == 0);
+    ZcCap3NativeStats st_b;
+    memset(&st_b, 0, sizeof(st_b));
+    assert(zc_cap3_compile_native_ex(bb.buf, len_b, perms, 0u, &dual, &fn_b, &st_b) == 0);
+    assert(st_b.farkas_hoisted_loops >= 1u);
+    size_t bytes_b = st_b.code_bytes;
 
     ZcCap3EvalCtx ctx_b;
     zc_cap3_ctx_init(&ctx_b, perms, 0u);
@@ -257,13 +262,22 @@ static void test_native_dualmap_v3(void) {
 
     memset(dp, 0, SLICE_N * 8u);
     double ltn0 = now_ns();
-    assert(zc_cap3_exec_native(fn_b, bb.buf, len_b, &ctx_b, &r_nat) == 0);
-    double l_nat_us = (now_ns() - ltn0) / 1e3;
+    for (int rep = 0; rep < 20; ++rep) {
+        assert(zc_cap3_exec_native(fn_b, bb.buf, len_b, &ctx_b, &r_nat) == 0);
+        g_sink ^= r_nat;
+    }
+    double l_nat_us = (now_ns() - ltn0) / (1e3 * 20.0);
 
-    int64_t r_c = c_ref_slice_loop(17, (int64_t)SLICE_N, dp, sp, dl);
+    int64_t r_c = 0;
+    double ltc0 = now_ns();
+    for (int rep = 0; rep < 20; ++rep) {
+        r_c = c_ref_slice_loop(17, (int64_t)SLICE_N, dp, sp, dl);
+        g_sink ^= r_c;
+    }
+    double l_c_us = (now_ns() - ltc0) / (1e3 * 20.0);
     assert(r_ev == r_nat && r_nat == r_c);
 
-    /* Bounds-guard test: pass n = SLICE_N + 16, verify native loop stays safe & matches C ref */
+    /* Bounds-guard test: pass n = SLICE_N + 16, verify native slow-path stays safe & matches C ref */
     ctx_b.params[1] = (int64_t)(SLICE_N + 16u);
     int64_t r_oob_nat = 0;
     assert(zc_cap3_exec_native(fn_b, bb.buf, len_b, &ctx_b, &r_oob_nat) == 0);
@@ -276,12 +290,13 @@ static void test_native_dualmap_v3(void) {
 #else
     const char *arch = "native";
 #endif
-    printf("[PASS] 2. Dual-Map RW->RX Native v3 [%s] (A=%zu B, B=%zu B, 0 mprotect, W^X safe, 100%% parity)\n",
-           arch, bytes_a, bytes_b);
+    printf("[PASS] 2. Dual-Map RW->RX Native v3 [%s] (A=%zu B regs=%u spills=%u | B=%zu B regs=%u spills=%u farkas=%u)\n",
+           arch, bytes_a, st_a.reg_allocated_nodes, st_a.spilled_nodes,
+           bytes_b, st_b.reg_allocated_nodes, st_b.spilled_nodes, st_b.farkas_hoisted_loops);
     printf("       500k scalar/affine/gamma: eval=%.2f ms | Native=%.2f ms (%.2fx vs eval) | C -O3=%.2f ms\n",
            eval_ms, nat_ms, nat_ms > 0.0 ? eval_ms / nat_ms : 0.0, c_ms);
-    printf("       16K slice THETA loop:     eval=%.1f us | Native=%.1f us (%.2fx vs eval)\n",
-           l_eval_us, l_nat_us, l_nat_us > 0.0 ? l_eval_us / l_nat_us : 0.0);
+    printf("       16K slice THETA loop:     eval=%.1f us | Native=%.1f us (%.2fx vs eval) | C -O3=%.1f us\n",
+           l_eval_us, l_nat_us, l_nat_us > 0.0 ? l_eval_us / l_nat_us : 0.0, l_c_us);
 
     zc_living_close(&f_src);
     zc_living_close(&f_dst);
