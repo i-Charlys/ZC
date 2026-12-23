@@ -1,0 +1,65 @@
+// ZC Sovereign Turbo — O(log N) Exact Integer Modular Affine Monoid Telemetry Filter
+// Backed by Lean 4.36.0 Core proofs in `zcmath/lean4/ZcvidSchedO1Proof.lean`:
+//   - monoid_filter_ologn_equiv
+//   - mod_affine_filter_ologn_equiv
+// Fixed-point modulus P = 1000000007 (< 2^30), so every intermediate u64 product
+// fits strictly below 2^60 with zero __int128 and zero floating point.
+
+const ZC_FILTER_MOD: u64 := 1000000007u64
+
+struct ZcModAffine {
+    a: u64,
+    b: u64,
+}
+
+fn zc_aff_id() -> ZcModAffine {
+    return ZcModAffine { a: 1u64, b: 0u64 }
+}
+
+// Associative composition (f o g)(x) = f(g(x)) mod P.
+// Corresponds 1-to-1 with ZcvidSchedO1Proof.affComp.
+#[silicon_op(effects = "pure", laws = "assoc", arch = "any", aara_pages = 0)]
+fn zc_aff_comp(f: ZcModAffine, g: ZcModAffine) -> ZcModAffine {
+    na: u64 := (f.a *% g.a) % ZC_FILTER_MOD
+    nb: u64 := ((f.a *% g.b) +% f.b) % ZC_FILTER_MOD
+    return ZcModAffine { a: na, b: nb }
+}
+
+// O(log N) iterative binary exponentiation matching ZcvidSchedO1Proof.powFastAux.
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_aff_pow_fast(step: ZcModAffine, n: u64) -> ZcModAffine {
+    acc: ZcModAffine := zc_aff_id()
+    base: ZcModAffine := ZcModAffine { a: step.a % ZC_FILTER_MOD, b: step.b % ZC_FILTER_MOD }
+    rem: u64 := n
+    while rem > 0u64 {
+        if (rem & 1u64) != 0u64 {
+            acc = zc_aff_comp(acc, base)
+        }
+        base = zc_aff_comp(base, base)
+        rem = rem >> 1u64
+    }
+    return acc
+}
+
+// Naive O(N) sequential composition for parity self-checks.
+fn zc_aff_pow_linear(step: ZcModAffine, n: u64) -> ZcModAffine {
+    acc: ZcModAffine := zc_aff_id()
+    norm: ZcModAffine := ZcModAffine { a: step.a % ZC_FILTER_MOD, b: step.b % ZC_FILTER_MOD }
+    for _i in 0..n {
+        acc = zc_aff_comp(norm, acc)
+    }
+    return acc
+}
+
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_aff_apply(f: ZcModAffine, x0: u64) -> u64 {
+    return ((f.a *% (x0 % ZC_FILTER_MOD)) +% f.b) % ZC_FILTER_MOD
+}
+
+// Exact integer EMA/EWMA step in Z / 1000000007 Z:
+//   x_{k+1} = (alpha * x_k + beta) mod P
+fn zc_telemetry_filter_ologn(alpha: u64, beta: u64, x0: u64, steps: u64) -> u64 {
+    f: ZcModAffine := ZcModAffine { a: alpha % ZC_FILTER_MOD, b: beta % ZC_FILTER_MOD }
+    fn_pow: ZcModAffine := zc_aff_pow_fast(f, steps)
+    return zc_aff_apply(fn_pow, x0)
+}

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import re
 import sys
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from zclang.c_lift_ast import (
     CAddrOfLabel,
@@ -41,6 +41,7 @@ from zclang.c_lift_ast import (
     CFloatLit,
     CFor,
     CFuncDecl,
+    CGlobalVar,
     CGoto,
     CGotoExpr,
     CIdent,
@@ -82,6 +83,149 @@ _RESERVED_ZC = frozenset({
     "import", "true", "false", "uninit", "raw", "extern", "requires", "ensures",
     "invariant", "as", "ptr", "pub", "type", "impl", "trait", "self", "Self",
 }) | frozenset(_ZC_LEX_KEYWORDS.keys())
+
+
+_VALID_EXTERN_MODES = frozenset({"strict", "abi"})
+_LINK_SECTION_RE = re.compile(r"^[A-Za-z0-9_.$@-]+$")
+_ZC_EXTERN_COLLIDE = frozenset({
+    "Some", "None", "Ok", "Err", "len", "cap", "push", "pop", "get", "set",
+    "send", "recv", "try_send", "try_recv", "as_ptr", "zeroed",
+    "as_bytes_ptr", "as_mut_bytes_ptr", "slice", "mut_slice", "parallel",
+    "region", "select", "min", "max", "clamp", "abs", "raw_read", "raw_write",
+    "ptr_add", "sizeof", "f64_to_bits", "f64_from_bits", "popcount_u64",
+    "print", "println", "eprint", "eprintln", "main",
+})
+
+
+def _global_def_rank(gv: CGlobalVar) -> Tuple[int, int, int]:
+    sized = 1 if (not gv.type.array_dims or gv.type.array_dims[0] not in (None, 0)) else 0
+    return (1 if gv.init is not None else 0, 0 if gv.is_extern else 1, sized)
+
+
+def _dedup_globals(globals_seq: Sequence[CGlobalVar], filename: str = "<input>", *, check_conflicts: bool = False) -> Tuple[CGlobalVar, ...]:
+    best_idx: Dict[str, int] = {}
+    out: List[CGlobalVar] = []
+    for gv in globals_seq:
+        sec = getattr(gv, "link_section", "") or ""
+        if gv.name not in best_idx:
+            best_idx[gv.name] = len(out)
+            out.append(gv)
+            continue
+        idx = best_idx[gv.name]
+        cur = out[idx]
+        cur_sec = getattr(cur, "link_section", "") or ""
+        cur_rank = _global_def_rank(cur)
+        new_rank = _global_def_rank(gv)
+        if check_conflicts and not cur.is_static and not gv.is_static and cur.init is not None and gv.init is not None and cur.init != gv.init:
+            raise CLiftError(f"duplicate conflicting global definition `{gv.name}` across units", filename=filename)
+        if new_rank > cur_rank:
+            winner = gv
+            if not sec and cur_sec and hasattr(winner, "link_section"):
+                winner = replace(winner, link_section=cur_sec)
+            out[idx] = winner
+        elif not cur_sec and sec and hasattr(cur, "link_section"):
+            out[idx] = replace(cur, link_section=sec)
+    return tuple(out)
+
+
+def _merge_c_units(units: Sequence[CLiftUnit]) -> CLiftUnit:
+    if not units:
+        return CLiftUnit(filename="<empty>")
+    if len(units) == 1:
+        return units[0]
+    filename = "+".join(u.filename for u in units)
+    includes: List[str] = []
+    seen_inc: Set[str] = set()
+    macro_consts = []
+    seen_mc: Set[str] = set()
+    fn_macros = []
+    seen_fm: Set[str] = set()
+    typedefs = []
+    seen_td: Set[str] = set()
+    enums = []
+    enum_idx: Dict[str, int] = {}
+    structs = []
+    struct_idx: Dict[str, int] = {}
+    unions = []
+    union_idx: Dict[str, int] = {}
+    raw_globals: List[CGlobalVar] = []
+    funcs = []
+    func_idx: Dict[str, int] = {}
+
+    for u in units:
+        for inc in u.includes:
+            if inc not in seen_inc:
+                seen_inc.add(inc)
+                includes.append(inc)
+        for mc in u.macro_consts:
+            if mc.name not in seen_mc:
+                seen_mc.add(mc.name)
+                macro_consts.append(mc)
+        for fm in u.fn_macros:
+            if fm.name not in seen_fm:
+                seen_fm.add(fm.name)
+                fn_macros.append(fm)
+        for td in u.typedefs:
+            if td.name not in seen_td:
+                seen_td.add(td.name)
+                typedefs.append(td)
+        for ed in u.enums:
+            if ed.name not in enum_idx:
+                enum_idx[ed.name] = len(enums)
+                enums.append(ed)
+            elif ed.items and not enums[enum_idx[ed.name]].items:
+                enums[enum_idx[ed.name]] = ed
+        for sd in u.structs:
+            if sd.name not in struct_idx:
+                struct_idx[sd.name] = len(structs)
+                structs.append(sd)
+            elif not sd.is_forward and structs[struct_idx[sd.name]].is_forward:
+                structs[struct_idx[sd.name]] = sd
+        for ud in u.unions:
+            if ud.name not in union_idx:
+                union_idx[ud.name] = len(unions)
+                unions.append(ud)
+            elif not ud.is_forward and unions[union_idx[ud.name]].is_forward:
+                unions[union_idx[ud.name]] = ud
+        raw_globals.extend(u.globals)
+        for fn in u.functions:
+            fn_sec = getattr(fn, "link_section", "") or ""
+            if fn.name not in func_idx:
+                func_idx[fn.name] = len(funcs)
+                funcs.append(fn)
+                continue
+            idx = func_idx[fn.name]
+            cur = funcs[idx]
+            cur_sec = getattr(cur, "link_section", "") or ""
+            if cur.body is None and fn.body is not None:
+                winner = fn
+                if not fn_sec and cur_sec and hasattr(winner, "link_section"):
+                    winner = replace(winner, link_section=cur_sec)
+                funcs[idx] = winner
+            elif cur.body is not None and fn.body is None:
+                if not cur_sec and fn_sec and hasattr(cur, "link_section"):
+                    funcs[idx] = replace(cur, link_section=fn_sec)
+            elif cur.body is not None and fn.body is not None:
+                if not (cur.is_static or cur.is_inline or fn.is_static or fn.is_inline) and cur.body != fn.body:
+                    raise CLiftError(f"duplicate conflicting function definition `{fn.name}` across units", filename=filename)
+                if not cur_sec and fn_sec and hasattr(cur, "link_section"):
+                    funcs[idx] = replace(cur, link_section=fn_sec)
+            elif not cur_sec and fn_sec and hasattr(cur, "link_section"):
+                funcs[idx] = replace(cur, link_section=fn_sec)
+
+    dedup_g = _dedup_globals(raw_globals, filename=filename, check_conflicts=True)
+    return CLiftUnit(
+        filename=filename,
+        includes=tuple(includes),
+        macro_consts=tuple(macro_consts),
+        fn_macros=tuple(fn_macros),
+        typedefs=tuple(typedefs),
+        enums=tuple(enums),
+        structs=tuple(structs),
+        unions=tuple(unions),
+        globals=dedup_g,
+        functions=tuple(funcs),
+    )
 
 
 def _safe_id(name: str) -> str:
@@ -3927,9 +4071,28 @@ class FlatLifter:
         is_unknown = (callee_ct is None or callee_ct.kind != "fn_ptr") and (cnode is None or cnode in self._fnptr_tainted)
         return cands, is_unknown
 
-    def __init__(self, unit: CLiftUnit, dialect_paths: Optional[Sequence[str]] = None) -> None:
+    def __init__(
+        self,
+        unit: CLiftUnit,
+        dialect_paths: Optional[Sequence[str]] = None,
+        extern_mode: str = "strict",
+    ) -> None:
         from zclang.silicon_dialect import load_default_dialects
+        if extern_mode not in _VALID_EXTERN_MODES:
+            raise ValueError(f"unsupported extern_mode `{extern_mode}` (expected 'strict' or 'abi')")
         self.unit = unit
+        self.extern_mode = extern_mode
+        self.extern_symbols_bound: List[Dict[str, Any]] = []
+        self._extern_bound_keys: Set[Tuple[str, str]] = set()
+        self.link_sections_preserved: Dict[str, str] = {}
+        self.extern_fn_protos: Dict[str, CFuncDecl] = {}
+        self.extern_fn_stubs: Dict[str, Tuple[str, List[Tuple[str, str]], str, bool]] = {}
+        self.extern_global_slots: Dict[str, Tuple[int, CType]] = {}
+        self.extern_field_slots: Dict[Tuple[str, str], Tuple[int, CType]] = {}
+        self._dedup_globals: Tuple[CGlobalVar, ...] = _dedup_globals(unit.globals, filename=unit.filename)
+        self._extern_global_names: Set[str] = {
+            gv.name for gv in self._dedup_globals if gv.is_extern and gv.init is None
+        }
         self.dialect = load_default_dialects(dialect_paths)
         self.silicon_asm_hits: List[Dict[str, object]] = []
         self.dialect_rewrites_used: List[str] = []
@@ -3937,11 +4100,27 @@ class FlatLifter:
         self.layout = FlatLayout(unit)
         self.funcs: Dict[str, CFuncDecl] = {}
         self.func_order: List[str] = []
+        _proto_secs: Dict[str, str] = {}
         for fn in unit.functions:
+            fsec = getattr(fn, "link_section", "") or ""
+            if fsec and fn.name not in _proto_secs:
+                _proto_secs[fn.name] = fsec
             if fn.body is not None:
                 if fn.name not in self.funcs:
                     self.func_order.append(fn.name)
+                if not fsec and fn.name in _proto_secs and hasattr(fn, "link_section"):
+                    fn = replace(fn, link_section=_proto_secs[fn.name])
                 self.funcs[fn.name] = fn
+            else:
+                if fn.name not in self.extern_fn_protos:
+                    self.extern_fn_protos[fn.name] = fn
+                elif not (getattr(self.extern_fn_protos[fn.name], "link_section", "") or "") and fsec and hasattr(fn, "link_section"):
+                    self.extern_fn_protos[fn.name] = fn
+        for _fn_nm in list(self.funcs.keys()):
+            if _fn_nm in self.extern_fn_protos:
+                del self.extern_fn_protos[_fn_nm]
+            if not (getattr(self.funcs[_fn_nm], "link_section", "") or "") and _fn_nm in _proto_secs and hasattr(self.funcs[_fn_nm], "link_section"):
+                self.funcs[_fn_nm] = replace(self.funcs[_fn_nm], link_section=_proto_secs[_fn_nm])
         self.fn_tags: Dict[str, int] = {name: i + 1 for i, name in enumerate(self.func_order)}
         for bname, btag in _BUILTIN_ALLOC_TAGS:
             if bname not in self.fn_tags:
@@ -3969,7 +4148,7 @@ class FlatLifter:
                         elif e.name in _builtin_names:
                             self.addr_taken_builtins.add(e.name)
         # Precompute type maps and sparse field-sensitive function-pointer points-to
-        self._gmap: Dict[str, CType] = {gv.name: gv.type for gv in unit.globals}
+        self._gmap: Dict[str, CType] = {gv.name: gv.type for gv in self._dedup_globals}
         self._fn_vmaps: Dict[str, Dict[str, CType]] = {}
         for fn_nm in self.func_order:
             fn = self.funcs[fn_nm]
@@ -5068,9 +5247,106 @@ class FlatLifter:
         self._gf2_slice4_cache[gv_name] = res
         return res
 
+    def record_extern_symbol(self, kind: str, name: str, **meta: Any) -> None:
+        key = (kind, name)
+        if key in self._extern_bound_keys:
+            return
+        self._extern_bound_keys.add(key)
+        entry: Dict[str, Any] = {"kind": kind, "name": name}
+        entry.update(meta)
+        self.extern_symbols_bound.append(entry)
+
+    def ensure_extern_fn_stub(
+        self,
+        cname: str,
+        arg_zc_types: Sequence[str],
+    ) -> Tuple[str, List[Tuple[str, str]], str, bool]:
+        existing = self.extern_fn_stubs.get(cname)
+        if existing is not None:
+            return existing
+        safe_nm = _safe_id(cname)
+        proto = self.extern_fn_protos.get(cname)
+        if proto is not None:
+            ret_zc = self.layout.scalar_zc_type(proto.ret_type)
+            raw_params = [
+                p for p in proto.params
+                if not (len(proto.params) == 1 and p.type.kind == "void" and p.type.ptr_depth == 0 and not p.type.array_dims)
+            ]
+            params_out: List[Tuple[str, str]] = []
+            seen_p: Set[str] = set()
+            for pi, p in enumerate(raw_params):
+                pnm = _safe_id(p.name) if p.name else f"_p{pi}"
+                if pnm in seen_p:
+                    pnm = f"{pnm}_{pi}"
+                seen_p.add(pnm)
+                params_out.append((pnm, self.layout.scalar_zc_type(p.type)))
+            is_var = proto.is_variadic
+            has_proto = True
+            psec = getattr(proto, "link_section", "") or ""
+            if psec:
+                self.link_sections_preserved[cname] = psec
+        else:
+            ret_zc = "u64"
+            params_out = [(f"_p{pi}", t if t != "void" else "u64") for pi, t in enumerate(arg_zc_types)]
+            is_var = False
+            has_proto = False
+        stub = (safe_nm, params_out, ret_zc, is_var)
+        self.extern_fn_stubs[cname] = stub
+        if cname not in self.fn_tags:
+            self.fn_tags[cname] = 2000000 + len(self.fn_tags)
+        self.record_extern_symbol(
+            "fn",
+            cname,
+            ret=ret_zc,
+            params=[t for _, t in params_out],
+            variadic=is_var,
+            has_proto=has_proto,
+        )
+        return stub
+
+    def bind_extern_global(self, name: str) -> Tuple[int, CType]:
+        if name in self.extern_global_slots:
+            return self.extern_global_slots[name]
+        if name in self.globals:
+            gaddr, gty = self.globals[name]
+            self.extern_global_slots[name] = (gaddr, gty)
+            self.record_extern_symbol("global", name, addr=gaddr, ctype=self.layout.scalar_zc_type(gty))
+            return gaddr, gty
+        addr = _align_up(self.static_cursor, 8)
+        self.static_cursor = _align_up(addr + 8, 8)
+        gty = CType.prim("u64")
+        self.globals[name] = (addr, gty)
+        self.extern_global_slots[name] = (addr, gty)
+        self._extern_global_names.add(name)
+        self.record_extern_symbol("global", name, addr=addr, ctype="u64")
+        return addr, gty
+
+    def bind_extern_field(self, st_ty: Optional[CType], field_name: str) -> Tuple[int, CType]:
+        st_name = st_ty.name if (st_ty is not None and st_ty.name) else ""
+        key = (st_name, field_name)
+        if key in self.extern_field_slots:
+            return self.extern_field_slots[key]
+        addr = _align_up(self.static_cursor, 8)
+        self.static_cursor = _align_up(addr + 8, 8)
+        fty = CType.prim("u8", ptr_depth=1)
+        self.extern_field_slots[key] = (addr, fty)
+        self.record_extern_symbol("field", field_name, struct=(st_name or "<anon>"), addr=addr, ctype="u8*")
+        return addr, fty
+
     def lift(self) -> str:
         sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
-        for gv in self.unit.globals:
+        _global_sec_comments: List[str] = []
+        _ro_sec_map: Dict[str, str] = {}
+        for gv in self._dedup_globals:
+            gsec = getattr(gv, "link_section", "") or ""
+            if gsec:
+                self.link_sections_preserved[gv.name] = gsec
+                if gv.name in self.ro_const_arrays and _LINK_SECTION_RE.fullmatch(gsec):
+                    _ro_sec_map[gv.name] = gsec
+                elif _LINK_SECTION_RE.fullmatch(gsec):
+                    _global_sec_comments.append(f'// #[link_section(section = "{gsec}")] global {gv.name}')
+                else:
+                    _global_sec_comments.append(f"// #[link_section(invalid)] global {gv.name}")
             if gv.name in self.ro_const_arrays:
                 continue
             gty = gv.type
@@ -5090,6 +5366,17 @@ class FlatLifter:
                 self.global_inits.append(f"mmu_st_u32({addr}u32, 2u32)")
             elif gv.name in ("stderr", "__stderrp"):
                 self.global_inits.append(f"mmu_st_u32({addr}u32, 3u32)")
+        if _ro_sec_map:
+            _new_ro_decls: List[str] = []
+            _ro_name_to_sec = {
+                self.ro_const_arrays[gn][0]: gs for gn, gs in _ro_sec_map.items()
+            }
+            for decl in self.ro_const_decls:
+                m_ro = re.match(r"^const\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", decl)
+                if m_ro is not None and m_ro.group(1) in _ro_name_to_sec:
+                    _new_ro_decls.append(f'#[link_section(section = "{_ro_name_to_sec[m_ro.group(1)]}")]')
+                _new_ro_decls.append(decl)
+            self.ro_const_decls = _new_ro_decls
         _stdio_map = {
             "stdin": 1, "__stdinp": 1,
             "stdout": 2, "__stdoutp": 2,
@@ -5249,7 +5536,7 @@ class FlatLifter:
                 body_blocks = new_blocks
 
         # Emit all file-scope global initializers into _zc_flat_init_globals (works for both main() and libraries)
-        _inited_globals = [gv for gv in self.unit.globals if gv.init is not None and gv.name in self.globals]
+        _inited_globals = [gv for gv in self._dedup_globals if gv.init is not None and gv.name in self.globals]
         if _inited_globals:
             _init_fn = CFuncDecl(name="_zc_flat_init_globals", ret_type=CType(kind="void"), params=[], body=None)
             _init_em = _FlatFnEmitter(self, _init_fn)
@@ -5286,7 +5573,7 @@ class FlatLifter:
             r"\b(?:mmu_(?:ld_|st_|memcpy|memmove|memset|memcmp|meta_|check_zero)"
             r"|_zc_flat_(?:alloca|malloc|calloc|realloc|free|memcpy|memmove|memset|memcmp|str|ld_|st_|fmt_))"
         )
-        uses_mmu = bool(self.globals or self.global_inits or self.str_pool) or any(
+        uses_mmu = bool(self.globals or self.global_inits or self.str_pool or self.extern_global_slots or self.extern_field_slots) or any(
             _mmu_use_re.search(blk) is not None for blk in body_blocks
         )
         uses_heap = any(
@@ -5459,13 +5746,34 @@ class FlatLifter:
             init_block = ""
 
         ro_block = ("\n".join(self.ro_const_decls) + "\n\n") if self.ro_const_decls else ""
+        gsec_block = ("\n".join(_global_sec_comments) + "\n\n") if _global_sec_comments else ""
+        ext_c_decls: List[str] = []
+        ext_wrap_decls: List[str] = []
+        for ext_cname, (ext_safe, ext_params, ext_ret, ext_var) in self.extern_fn_stubs.items():
+            p_sig = ", ".join(f"{pn}: {pt}" for pn, pt in ext_params)
+            ret_sig = f" -> {ext_ret}" if ext_ret != "void" else " -> void"
+            if ext_var or ext_cname in _ZC_EXTERN_COLLIDE or ext_cname in _RESERVED_ZC or ext_cname.startswith("_zc_") or ext_safe != ext_cname:
+                ext_wrap_decls.append(f"// extern ABI stub for `{ext_cname}` (variadic={ext_var})")
+                ret_body = "    mmu_trap()\n" + (f"    return 0{ext_ret}\n" if ext_ret != "void" else "")
+                ret_w = f" -> {ext_ret}" if ext_ret != "void" else ""
+                if ext_var:
+                    ext_wrap_decls.append(f"fn _zc_ext_{ext_safe}() {ret_w}{{\n{ret_body}}}")
+                else:
+                    ext_wrap_decls.append(f"fn _zc_ext_{ext_safe}({p_sig}){ret_w} {{\n{ret_body}}}")
+            else:
+                ext_c_decls.append(f"    fn {ext_cname}({p_sig}){ret_sig}")
+        ext_parts: List[str] = []
+        if ext_c_decls:
+            ext_parts.append('extern "C" {\n' + "\n".join(ext_c_decls) + "\n}")
+        ext_parts.extend(ext_wrap_decls)
+        extern_block = ("\n\n".join(ext_parts) + "\n\n") if ext_parts else ""
         if self.dialect_helpers_needed:
             from zclang.silicon_dialect import GNU_DIALECT_HELPERS
             h_snips = [GNU_DIALECT_HELPERS[hk] for hk in sorted(self.dialect_helpers_needed) if hk in GNU_DIALECT_HELPERS]
             helper_block = ("\n\n".join(h_snips) + "\n\n") if h_snips else ""
         else:
             helper_block = ""
-        user_code = ro_block + helper_block + init_block + "\n\n".join(body_blocks)
+        user_code = gsec_block + extern_block + ro_block + helper_block + init_block + "\n\n".join(body_blocks)
         pruned_rt = _prune_flat_runtime(user_code)
         if self.uses_setjmp:
             pruned_rt = pruned_rt.replace(
@@ -6441,6 +6749,13 @@ class _FlatFnEmitter:
             sp_rest = f"_m.sp = {self.sp_saved}"
             lines = [ln for ln in lines if ln.strip() not in (sp_decl, sp_rest)]
         lines.append("}")
+        fsec = getattr(self.fn, "link_section", "") or ""
+        if fsec:
+            self.L.link_sections_preserved[self.fn.name] = fsec
+            if _LINK_SECTION_RE.fullmatch(fsec):
+                lines.insert(0, f'#[link_section(section = "{fsec}")]')
+            else:
+                lines.insert(0, "// #[link_section(invalid)]")
         return "\n".join(lines)
 
     def _try_emit_rfc8439_chacha20_xor(self) -> Optional[List[str]]:
@@ -9027,6 +9342,9 @@ class _FlatFnEmitter:
                 return self.L.ro_const_arrays[expr.name][3]
             if expr.name in self.L.globals:
                 return self.L.globals[expr.name][1]
+            if self.L.extern_mode == "abi" and expr.name in self.L.extern_fn_protos:
+                pf = self.L.extern_fn_protos[expr.name]
+                return CType.fn_ptr(ret=pf.ret_type, params=tuple(p.type for p in pf.params), is_variadic=pf.is_variadic, ptr_depth=1)
             if expr.name in self.L.layout.enum_consts:
                 ev = self.L.layout.enum_consts[expr.name]
                 if 2147483647 < ev <= 0xFFFFFFFF:
@@ -9044,13 +9362,29 @@ class _FlatFnEmitter:
                 fi = self.L.layout.field_info(bt, expr.field)
                 if fi is not None:
                     return fi[1]
+            if self.L.extern_mode == "abi":
+                return CType.prim("u8", ptr_depth=1)
         if isinstance(expr, CIndex):
             bt = self._infer_ctype(expr.base)
+            if bt is not None and bt.kind == "typeof":
+                bt = self._resolve_typeof(bt)
+            if (bt is None or (not bt.array_dims and bt.ptr_depth == 0)) and isinstance(expr.base, CIdent) and expr.base.name in self.L._gmap:
+                bt = self._resolve_typeof(self.L._gmap[expr.base.name])
             if bt is not None:
                 if bt.array_dims:
                     return replace(bt, array_dims=bt.array_dims[1:])
                 if bt.ptr_depth > 0:
                     return replace(bt, ptr_depth=bt.ptr_depth - 1)
+            it_ct = self._infer_ctype(expr.index)
+            if it_ct is not None and it_ct.kind == "typeof":
+                it_ct = self._resolve_typeof(it_ct)
+            if it_ct is not None:
+                if it_ct.array_dims:
+                    return replace(it_ct, array_dims=it_ct.array_dims[1:])
+                if it_ct.ptr_depth > 0:
+                    return replace(it_ct, ptr_depth=it_ct.ptr_depth - 1)
+            if self.L.extern_mode == "abi":
+                return CType.prim("u8")
         if isinstance(expr, CUnaryOp) and expr.op == "*":
             bt = self._infer_ctype(expr.operand)
             if bt is not None:
@@ -9105,6 +9439,8 @@ class _FlatFnEmitter:
                 return expr.args[1].target_type
             if cn in self.L.funcs:
                 return self.L.funcs[cn].ret_type
+            if self.L.extern_mode == "abi" and cn in self.L.extern_fn_protos:
+                return self.L.extern_fn_protos[cn].ret_type
             if cn in ("__errno_location", "__error", "_errno"):
                 return CType.prim("i32", ptr_depth=1)
             if cn == "__ctype_b_loc":
@@ -9169,6 +9505,8 @@ class _FlatFnEmitter:
                 raise CLiftError(f"cannot take address of register `{expr.name}`", filename=self.L.unit.filename)
             if expr.name in self.L.globals:
                 gaddr, gty = self.L.globals[expr.name]
+                if self.L.extern_mode == "abi" and expr.name in self.L._extern_global_names:
+                    self.L.record_extern_symbol("global", expr.name, addr=gaddr, ctype=self.L.layout.scalar_zc_type(gty))
                 return f"{gaddr}u32", gty
             if expr.name in self.L.fn_tags:
                 if expr.name in self.L.funcs:
@@ -9177,6 +9515,14 @@ class _FlatFnEmitter:
                 else:
                     f_ct = CType.prim("void", ptr_depth=1)
                 return f"{self.L.fn_tags[expr.name]}u32", f_ct
+            if self.L.extern_mode == "abi":
+                if expr.name in self.L.extern_fn_protos:
+                    pf = self.L.extern_fn_protos[expr.name]
+                    self.L.ensure_extern_fn_stub(expr.name, [self.L.layout.scalar_zc_type(p.type) for p in pf.params])
+                    f_ct = CType.fn_ptr(ret=pf.ret_type, params=tuple(p.type for p in pf.params), is_variadic=pf.is_variadic, ptr_depth=1)
+                    return f"{self.L.fn_tags[expr.name]}u32", f_ct
+                gaddr, gty = self.L.bind_extern_global(expr.name)
+                return f"{gaddr}u32", gty
         if isinstance(expr, CUnaryOp) and expr.op == "*":
             av, at = self._emit_expr(expr.operand)
             pt = self._infer_ctype(expr.operand)
@@ -9188,11 +9534,15 @@ class _FlatFnEmitter:
                 raise CLiftError(f"cannot infer pointee type for dereference `{type(expr.operand).__name__}` in flat mode", filename=self.L.unit.filename)
             return self._coerce(av, at, "u32"), elem
         if isinstance(expr, CMember):
+            st_ty: Optional[CType] = None
             if expr.is_arrow:
                 base_a, base_t = self._emit_expr(expr.base)
                 base_a = self._coerce(base_a, base_t, "u32")
                 bt = self._infer_ctype(expr.base)
                 if bt is None:
+                    if self.L.extern_mode == "abi":
+                        e_addr, e_fty = self.L.bind_extern_field(None, expr.field)
+                        return f"{e_addr}u32", e_fty
                     raise CLiftError(f"cannot infer struct pointer type for `->{expr.field}` in flat mode", filename=self.L.unit.filename)
                 st_ty = replace(bt, ptr_depth=bt.ptr_depth - 1) if bt.ptr_depth > 0 else bt
             elif isinstance(expr.base, CCall):
@@ -9200,16 +9550,32 @@ class _FlatFnEmitter:
                 base_a = self._coerce(base_a, base_t, "u32")
                 st_ty = self._infer_ctype(expr.base)
                 if st_ty is None:
+                    if self.L.extern_mode == "abi":
+                        e_addr, e_fty = self.L.bind_extern_field(None, expr.field)
+                        return f"{e_addr}u32", e_fty
                     raise CLiftError(f"cannot infer struct return type for `.{expr.field}` in flat mode", filename=self.L.unit.filename)
             else:
                 base_a, st_ty = self._emit_addr(expr.base)
             fi = self.L.layout.field_info(st_ty, expr.field)
             if fi is None:
+                if self.L.extern_mode == "abi":
+                    e_addr, e_fty = self.L.bind_extern_field(st_ty, expr.field)
+                    return f"{e_addr}u32", e_fty
                 raise CLiftError(f"unknown field `{expr.field}` in flat layout", filename=self.L.unit.filename)
             off, fty = fi
             return (f"({base_a} +% {off}u32)" if off else base_a), fty
         if isinstance(expr, CIndex):
             bt = self._infer_ctype(expr.base)
+            if bt is not None and bt.kind == "typeof":
+                bt = self._resolve_typeof(bt)
+            if (bt is None or (not bt.array_dims and bt.ptr_depth == 0)) and isinstance(expr.base, CIdent) and expr.base.name in self.L._gmap:
+                bt = self._resolve_typeof(self.L._gmap[expr.base.name])
+            if bt is None or (not bt.array_dims and bt.ptr_depth == 0):
+                it_ct = self._infer_ctype(expr.index)
+                if it_ct is not None and it_ct.kind == "typeof":
+                    it_ct = self._resolve_typeof(it_ct)
+                if it_ct is not None and (it_ct.array_dims or it_ct.ptr_depth > 0):
+                    return self._emit_addr(CIndex(base=expr.index, index=expr.base))
             is_reg_param = isinstance(expr.base, CIdent) and expr.base.name in self.vars and not self.vars[expr.base.name].in_mem
             if bt is not None and bt.array_dims and not is_reg_param:
                 base_a, _ = self._emit_addr(expr.base)
@@ -9221,6 +9587,8 @@ class _FlatFnEmitter:
                     elem_ty = replace(bt, array_dims=bt.array_dims[1:])
                 elif bt is not None and bt.ptr_depth > 0:
                     elem_ty = replace(bt, ptr_depth=bt.ptr_depth - 1)
+                elif self.L.extern_mode == "abi":
+                    elem_ty = CType.prim("u8")
                 else:
                     raise CLiftError(f"cannot infer element type for index base `{type(expr.base).__name__}` in flat mode", filename=self.L.unit.filename)
             iv, it = self._emit_expr(expr.index)
@@ -11375,6 +11743,8 @@ class _FlatFnEmitter:
                 return "0u32", "u32"
             if expr.name in self.L.globals:
                 gaddr, gty = self.L.globals[expr.name]
+                if self.L.extern_mode == "abi" and expr.name in self.L._extern_global_names:
+                    self.L.record_extern_symbol("global", expr.name, addr=gaddr, ctype=self.L.layout.scalar_zc_type(gty))
                 if gty.array_dims:
                     return f"{gaddr}u32", "u32"
                 return self._emit_load_scalar(f"{gaddr}u32", gty)
@@ -11389,6 +11759,13 @@ class _FlatFnEmitter:
                 return f"{ev}i32", "i32"
             if expr.name in self.L.fn_tags:
                 return f"{self.L.fn_tags[expr.name]}u32", "u32"
+            if self.L.extern_mode == "abi":
+                if expr.name in self.L.extern_fn_protos:
+                    pf = self.L.extern_fn_protos[expr.name]
+                    self.L.ensure_extern_fn_stub(expr.name, [self.L.layout.scalar_zc_type(p.type) for p in pf.params])
+                    return f"{self.L.fn_tags[expr.name]}u32", "u32"
+                gaddr, gty = self.L.bind_extern_global(expr.name)
+                return self._emit_load_scalar(f"{gaddr}u32", gty)
             raise CLiftError(f"unknown identifier `{expr.name}` in flat mode", filename=self.L.unit.filename)
         if isinstance(expr, CCast):
             ev, et = self._emit_expr(expr.expr)
@@ -13529,6 +13906,35 @@ class _FlatFnEmitter:
                         self._append_unwind_check(_ptr_g)
                     return jt, rt
                 return call_s, rt
+            if self.L.extern_mode == "abi" and cname not in self.vars and cname not in self.L.globals:
+                args_eval = [self._emit_expr(a) for a in expr.args]
+                ext_safe, ext_params, ext_ret, ext_var = self.L.ensure_extern_fn_stub(
+                    cname, [t for _, t in args_eval]
+                )
+                is_wrapped = (
+                    ext_var
+                    or cname in _ZC_EXTERN_COLLIDE
+                    or cname in _RESERVED_ZC
+                    or cname.startswith("_zc_")
+                    or ext_safe != cname
+                )
+                if ext_var:
+                    for av, _at in args_eval:
+                        self.pre.append(f"_ := {av}")
+                    self.pre.append(f"_ := _zc_ext_{ext_safe}()")
+                    return (self._zero_val(ext_ret), ext_ret) if ext_ret != "void" else ("0i32", "i32")
+                if len(args_eval) == len(ext_params):
+                    c_args = [self._coerce(av, at, pt) for (av, at), (_, pt) in zip(args_eval, ext_params)]
+                    callee_zc = f"_zc_ext_{ext_safe}" if is_wrapped else cname
+                    call_s = f"{callee_zc}({', '.join(c_args)})"
+                    if ext_ret == "void":
+                        self.pre.append(call_s)
+                        return "0i32", "i32"
+                    return call_s, ext_ret
+                for av, _at in args_eval:
+                    self.pre.append(f"_ := {av}")
+                self.pre.append("mmu_trap()")
+                return (self._zero_val(ext_ret), ext_ret) if ext_ret != "void" else ("0i32", "i32")
         # Devirtualize `cb->fld(...)` when `cb` is a specialized immutable const vtable param
         if (
             isinstance(expr.callee, CMember)
@@ -13978,9 +14384,10 @@ def lift_c_flat_source(
     filename: str = "<input>",
     preprocess: bool = False,
     dialect_paths: Optional[Sequence[str]] = None,
+    extern_mode: str = "strict",
 ) -> str:
     unit = parse_c_source(source, filename=filename)
-    return FlatLifter(unit, dialect_paths=dialect_paths).lift()
+    return FlatLifter(unit, dialect_paths=dialect_paths, extern_mode=extern_mode).lift()
 
 
 def lift_c_flat_file(
@@ -13990,6 +14397,16 @@ def lift_c_flat_file(
     defines: Sequence[str] = (),
     include_dirs: Sequence[str] = (),
     dialect_paths: Optional[Sequence[str]] = None,
+    extern_mode: str = "strict",
 ) -> str:
     unit = parse_c_file(path, preprocess=preprocess, defines=defines, include_dirs=include_dirs)
-    return FlatLifter(unit, dialect_paths=dialect_paths).lift()
+    return FlatLifter(unit, dialect_paths=dialect_paths, extern_mode=extern_mode).lift()
+
+
+def lift_c_flat_units(
+    units: Sequence[CLiftUnit],
+    extern_mode: str = "abi",
+    dialect_paths: Optional[Sequence[str]] = None,
+) -> str:
+    merged = _merge_c_units(units)
+    return FlatLifter(merged, dialect_paths=dialect_paths, extern_mode=extern_mode).lift()

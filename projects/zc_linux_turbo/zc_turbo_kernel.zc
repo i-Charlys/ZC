@@ -1,0 +1,170 @@
+// ZC Sovereign Turbo — Unified Freestanding Kernel Entry Wrapper
+// Aggregates all 4 Lean-backed ZC subsystems for Linux v6.12 `init/` and host benchmarks.
+// Zero malloc, zero syscalls, zero floating point, strict ISO C11 `-nostdinc` safe.
+
+import "zc_sched_o1.zc"
+import "zc_slab_lockfree.zc"
+import "zc_crc32_turbo.zc"
+import "zc_capsule_filter.zc"
+
+fn zc_turbo_sched_init(rq: &ZcSchedRq) {
+    zc_sched_init(rq)
+}
+
+fn zc_turbo_sched_enqueue(rq: &ZcSchedRq, tid: u32, prio: u32, nice_idx: u32) -> u32 {
+    return zc_sched_enqueue(rq, tid, prio, nice_idx)
+}
+
+fn zc_turbo_sched_pick_next(rq: &ZcSchedRq) -> i32 {
+    return zc_sched_pick_next(rq)
+}
+
+fn zc_turbo_sched_account_exec(rq: &ZcSchedRq, tid: u32, delta_ns: u64) -> u64 {
+    return zc_sched_account_exec(rq, tid, delta_ns)
+}
+
+fn zc_turbo_slab_init(pool: &ZcSlabPool) {
+    zc_slab_init(pool)
+}
+
+fn zc_turbo_slab_alloc(pool: &ZcSlabPool, initial_val: u64) -> ZcSlabHandle {
+    return zc_slab_alloc(pool, initial_val)
+}
+
+fn zc_turbo_slab_read(pool: &ZcSlabPool, h: ZcSlabHandle) -> ZcSlabReadRes {
+    return zc_slab_read(pool, h)
+}
+
+fn zc_turbo_slab_write(pool: &ZcSlabPool, h: ZcSlabHandle, new_val: u64) -> u32 {
+    return zc_slab_write(pool, h, new_val)
+}
+
+fn zc_turbo_slab_free(pool: &ZcSlabPool, h: ZcSlabHandle) -> u32 {
+    return zc_slab_free(pool, h)
+}
+
+fn zc_turbo_crc32(data: u8[]) -> u32 {
+    return zc_crc32_ieee(data)
+}
+
+fn zc_turbo_telemetry_ologn(alpha: u64, beta: u64, x0: u64, steps: u64) -> u64 {
+    return zc_telemetry_filter_ologn(alpha, beta, x0, steps)
+}
+
+fn zc_turbo_selftest() -> i32 {
+    // 1. O(1) 64-level bitmap scheduler + exact magic-div vruntime across all 40 weights
+    if zc_sched_ctz64(0u64) != 64u32 {
+        return 1
+    }
+    if zc_sched_ctz64(1u64 << 63u64) != 63u32 {
+        return 2
+    }
+    if zc_sched_ctz64((1u64 << 37u64) | (1u64 << 19u64)) != 19u32 {
+        return 3
+    }
+    for idx in 0..40 {
+        w: u64 := SCHED_NICE_TO_WEIGHT[idx] as u64
+        delta: u64 := 1234567u64
+        got: u64 := zc_sched_calc_delta_fair(delta, idx as u32)
+        want: u64 := (delta *% 1024u64) / w
+        if got != want {
+            return 4
+        }
+    }
+    rq: ZcSchedRq := ZcSchedRq {
+        bitmap: 0u64,
+        head: [-1i32; 64],
+        tail: [-1i32; 64],
+        tasks: [ZcSchedTask { next: -1i32, active: 0u32, prio: 0u32, nice_idx: 20u32, vruntime: 0u64, exec_ns: 0u64 }; 256],
+        count: 0u32,
+        min_vruntime: 0u64,
+    }
+    zc_turbo_sched_init(&rq)
+    if zc_turbo_sched_enqueue(&rq, 5u32, 42u32, 21u32) != 1u32 {
+        return 5
+    }
+    if zc_turbo_sched_enqueue(&rq, 9u32, 7u32, 0u32) != 1u32 {
+        return 6
+    }
+    if zc_turbo_sched_enqueue(&rq, 12u32, 7u32, 39u32) != 1u32 {
+        return 7
+    }
+    if zc_turbo_sched_pick_next(&rq) != 9i32 {
+        return 8
+    }
+    if zc_turbo_sched_pick_next(&rq) != 12i32 {
+        return 9
+    }
+    if zc_turbo_sched_pick_next(&rq) != 5i32 {
+        return 10
+    }
+    if zc_turbo_sched_pick_next(&rq) != -1i32 {
+        return 11
+    }
+
+    // 2. Generational slab UAF & double-free rejection (even after realloc!)
+    pool: ZcSlabPool := ZcSlabPool {
+        slots: [ZcSlabSlot { gen: 0u32, alive: 0u32, val: 0u64, tag: 0u64 }; 256],
+        freelist: [0u32; 256],
+        top: 0u32,
+        live_count: 0u32,
+        uaf_rejected: 0u32,
+        retired_count: 0u32,
+    }
+    zc_turbo_slab_init(&pool)
+    h1: ZcSlabHandle := zc_turbo_slab_alloc(&pool, 0xCAFEBABEu64)
+    r1: ZcSlabReadRes := zc_turbo_slab_read(&pool, h1)
+    if r1.ok != 1u32 || r1.val != 0xCAFEBABEu64 {
+        return 12
+    }
+    if zc_turbo_slab_free(&pool, h1) != 1u32 {
+        return 13
+    }
+    // Double free must fail
+    if zc_turbo_slab_free(&pool, h1) != 0u32 {
+        return 14
+    }
+    // Realloc reuses same index with incremented generation
+    h2: ZcSlabHandle := zc_turbo_slab_alloc(&pool, 0x12345678u64)
+    if h2.idx != h1.idx || h2.gen <= h1.gen {
+        return 15
+    }
+    // Stale handle h1 must still be rejected!
+    r_stale: ZcSlabReadRes := zc_turbo_slab_read(&pool, h1)
+    if r_stale.ok != 0u32 {
+        return 16
+    }
+    r2: ZcSlabReadRes := zc_turbo_slab_read(&pool, h2)
+    if r2.ok != 1u32 || r2.val != 0x12345678u64 {
+        return 17
+    }
+    if pool.uaf_rejected != 2u32 {
+        return 18
+    }
+
+    // 3. Slice-by-8 CRC32 vectors: "123456789" and "ZC-OS-2.0"
+    v1: u8[9] := [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+    if zc_turbo_crc32(v1[0..9]) != 0xCBF43926u32 {
+        return 19
+    }
+    v2: u8[9] := [90u8, 67u8, 45u8, 79u8, 83u8, 45u8, 50u8, 46u8, 48u8]
+    if zc_turbo_crc32(v2[0..9]) != 0xD1D9302Bu32 {
+        return 20
+    }
+
+    // 4. O(log N) vs O(N) modular affine telemetry filter equivalence
+    step: ZcModAffine := ZcModAffine { a: 48271u64, b: 12345u64 }
+    p_fast: ZcModAffine := zc_aff_pow_fast(step, 137u64)
+    p_lin: ZcModAffine := zc_aff_pow_linear(step, 137u64)
+    if p_fast.a != p_lin.a || p_fast.b != p_lin.b {
+        return 21
+    }
+    if zc_aff_apply(p_fast, 99u64) != zc_turbo_telemetry_ologn(48271u64, 12345u64, 99u64, 137u64) {
+        return 22
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    return zc_turbo_selftest()
+}

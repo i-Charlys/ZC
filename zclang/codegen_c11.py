@@ -267,6 +267,7 @@ def _paren_operand(s: str) -> str:
 
 _STATIC_BUF_THRESHOLD = 4096
 _NONSTATIC_RSTACK_THRESHOLD = 16384
+_LINK_SECTION_RE = re.compile(r"^[A-Za-z0-9_.$@-]+$")
 
 _INT_TYPE_BOUNDS: Dict[str, Tuple[int, int]] = {
     **{f"u{w}": (0, (1 << w) - 1) for w in range(1, 65)},
@@ -3397,6 +3398,12 @@ class _C11Codegen:
 
         # Emit top-level `const` fixed arrays and byte slices as file-scope `static const` data (0 ns runtime init)
         for cname, cinfo in self.tc.consts.items():
+            c_sec = self._get_link_section_attr(cinfo.attrs)
+            c_sec_kw = (
+                f"ZC_LINK_SECTION({_c_string_literal(c_sec)}) "
+                if (c_sec is not None and self.backend != "compcert")
+                else ""
+            )
             if isinstance(cinfo.ty, FixedArrayTy):
                 init_c = self._const_fixed_array_init_c(cinfo.ast_node.init, cinfo.ty)
                 if init_c is not None:
@@ -3405,7 +3412,7 @@ class _C11Codegen:
                     align_prefix = "_Alignas(32) " if total_bytes >= 32 else ("_Alignas(16) " if total_bytes >= 16 else "")
                     c_var = f"zc_const_{_mangle_ident(cname)}"
                     self._const_defs.append(
-                        f"static const ZC_MAYBE_UNUSED {align_prefix}{c_ty} {c_var} = {init_c};"
+                        f"static const ZC_MAYBE_UNUSED {c_sec_kw}{align_prefix}{c_ty} {c_var} = {init_c};"
                     )
                     self._const_bindings[cname] = _VarBinding(
                         zc_name=cname,
@@ -3424,7 +3431,7 @@ class _C11Codegen:
                 typed_init = f", .typed = {bname}" if self._slice_has_typed_field(U8_TY) else ""
                 c_var = f"zc_const_{_mangle_ident(cname)}"
                 self._const_defs.append(
-                    f"static const ZC_MAYBE_UNUSED {c_ty} {c_var} = {{ .data = {bname}{typed_init}, .len = {len(cinfo.ast_node.init.value)}u }};"
+                    f"static const ZC_MAYBE_UNUSED {c_sec_kw}{c_ty} {c_var} = {{ .data = {bname}{typed_init}, .len = {len(cinfo.ast_node.init.value)}u }};"
                 )
                 self._const_bindings[cname] = _VarBinding(
                     zc_name=cname,
@@ -3434,6 +3441,12 @@ class _C11Codegen:
                     storage=None,
                     is_mut=False,
                     slice_c_type=c_ty,
+                )
+            elif c_sec is not None and is_scalar(cinfo.ty) and cinfo.const_int is not None:
+                c_ty = self._c_val_type(cinfo.ty)
+                c_var = f"zc_const_{_mangle_ident(cname)}"
+                self._const_defs.append(
+                    f"static const ZC_MAYBE_UNUSED {c_sec_kw}{c_ty} {c_var} = ({c_ty}){int(cinfo.const_int)};"
                 )
 
         extern_protos: List[str] = []
@@ -3475,16 +3488,19 @@ class _C11Codegen:
             "#  define ZC_COLD_NOINLINE __attribute__((__cold__, __noinline__))",
             "#  define ZC_NOINLINE __attribute__((__noinline__))",
             "#  define ZC_ALWAYS_INLINE inline __attribute__((__always_inline__))",
+            "#  define ZC_LINK_SECTION(s) __attribute__((__section__(s)))",
             "#elif defined(_MSC_VER)",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE __declspec(noinline)",
             "#  define ZC_NOINLINE __declspec(noinline)",
             "#  define ZC_ALWAYS_INLINE __forceinline",
+            "#  define ZC_LINK_SECTION(s)",
             "#else",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE",
             "#  define ZC_NOINLINE",
             "#  define ZC_ALWAYS_INLINE inline",
+            "#  define ZC_LINK_SECTION(s)",
             "#endif",
             "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L && !defined(__cplusplus)",
             "#  define ZC_RESTRICT restrict",
@@ -5080,7 +5096,13 @@ class _C11Codegen:
                 if (fdef.name == "main" and not self.lib_mode and self.backend != "compcert")
                 else ""
             )
-        sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
+        link_sec = self._get_link_section_attr(f_attrs)
+        sec_kw = (
+            f"ZC_LINK_SECTION({_c_string_literal(link_sec)}) "
+            if (link_sec is not None and self.backend != "compcert")
+            else ""
+        )
+        sig = f"ZC_MAYBE_UNUSED static {sec_kw}{noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
         self._fn_protos.append(sig + ";")
 
         self._push_scope()
@@ -5437,6 +5459,16 @@ class _C11Codegen:
                     )
                     fn_def_c = sili_hdr + "\n" + fn_def_c
                 self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+
+    @staticmethod
+    def _get_link_section_attr(attrs: Any) -> Optional[str]:
+        for a in attrs or ():
+            if a.name == "link_section" and len(a.args) == 1:
+                arg = a.args[0]
+                if arg.key in (None, "section") and isinstance(arg.value, str):
+                    if _LINK_SECTION_RE.fullmatch(arg.value):
+                        return arg.value
+        return None
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:

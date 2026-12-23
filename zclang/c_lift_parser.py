@@ -627,6 +627,7 @@ _C_KEYWORDS: Set[str] = {
     "__asm",
     "asm",
     "__typeof__",
+    "__typeof",
     "typeof",
     "typeof_unqual",
     "__typeof_unqual__",
@@ -1896,6 +1897,7 @@ class _DeclSpecs:
     anon_enum_items: Optional[Tuple[CEnumItem, ...]] = None
     tag_name: Optional[str] = None
     defined_aggregate: bool = False
+    link_section: str = ""
 
 
 class _CParser:
@@ -2012,7 +2014,52 @@ class _CParser:
 
     # --- GNU / MinGW / MSVC Extensions & Skip Helpers -----------------------
 
-    def _skip_gnu_junk(self, *, keep_asm: bool = False) -> None:
+    def _consume_section_attr_arg(self, section_out: Optional[List[str]] = None) -> bool:
+        """Consume `("sec" ...)` string literal argument of a section attribute."""
+        if not (self.cur.kind == "OP" and self.cur.value == "("):
+            return False
+        saved = self.pos
+        self.advance()  # '('
+        parts: List[str] = []
+        while self.cur.kind == "STR":
+            parts.append(_unescape_c_string(self.advance().value))
+        if not parts or not self.match("OP", ")"):
+            self.pos = saved
+            return False
+        if section_out is not None:
+            section_out.append("".join(parts))
+        return True
+
+    def _skip_attribute_parens(self, section_out: Optional[List[str]] = None) -> None:
+        """Skip balanced `(...)` after `__attribute__`/`__attribute`, harvesting any `section(...)` name."""
+        self.expect("OP", "(")
+        depth = 1
+        while depth > 0 and self.cur.kind != "EOF":
+            tok = self.cur
+            if tok.kind == "OP" and tok.value == "(":
+                depth += 1
+                self.advance()
+                continue
+            if tok.kind == "OP" and tok.value == ")":
+                depth -= 1
+                self.advance()
+                continue
+            if (
+                depth == 2
+                and tok.kind in ("IDENT", "KW")
+                and tok.value in ("section", "__section", "__section__")
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "("
+            ):
+                self.advance()
+                if self._consume_section_attr_arg(section_out):
+                    continue
+                continue
+            self.advance()
+
+    def _skip_gnu_junk(
+        self, *, keep_asm: bool = False, section_out: Optional[List[str]] = None
+    ) -> None:
         """Skip GNU/MinGW/MSVC/Linux decorators: `__extension__`, `__attribute__((...))`, `__declspec(...)`,
         calling conventions, `_Alignas(...)`, optional kernel section tags, and (unless `keep_asm=True`) `__asm__(...)`."""
         _LINUX_DECOR = {
@@ -2023,6 +2070,18 @@ class _CParser:
         }
         while True:
             tok = self.cur
+            if (
+                tok.kind == "IDENT"
+                and tok.value in ("__section__", "__section")
+                and not self.is_typedef_name(tok.value)
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "("
+            ):
+                saved_sec = self.pos
+                self.advance()
+                if self._consume_section_attr_arg(section_out):
+                    continue
+                self.pos = saved_sec
             if tok.kind == "IDENT" and tok.value in _LINUX_DECOR:
                 nxt = self.peek(1)
                 if nxt.kind in ("KW", "IDENT") or (nxt.kind == "OP" and nxt.value == "*"):
@@ -2050,9 +2109,13 @@ class _CParser:
                 "__declspec",
                 "__declspec__",
             ):
+                is_attr = tok.value in ("__attribute__", "__attribute")
                 self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
-                    self._skip_balanced_parens()
+                    if is_attr:
+                        self._skip_attribute_parens(section_out=section_out)
+                    else:
+                        self._skip_balanced_parens()
                 continue
             if not keep_asm and tok.kind == "KW" and tok.value in ("__asm__", "__asm", "asm"):
                 self.advance()
@@ -2080,19 +2143,19 @@ class _CParser:
                 continue
             break
 
-    def _skip_trailing_attr_macros(self) -> None:
+    def _skip_trailing_attr_macros(self, *, section_out: Optional[List[str]] = None) -> None:
         """Skip trailing ALL_CAPS attribute macros after a declarator (e.g. `MA_ATTRIBUTE_FORMAT(3, 4)`, `XXH_ALIASING`)."""
-        self._skip_gnu_junk()
+        self._skip_gnu_junk(section_out=section_out)
         while self._is_macro_prefix_ident(self.cur):
             nxt = self.peek(1)
             if nxt.kind == "OP" and nxt.value in (";", ",", "{", "=", ")"):
                 self.advance()
-                self._skip_gnu_junk()
+                self._skip_gnu_junk(section_out=section_out)
                 continue
             if nxt.kind == "OP" and nxt.value == "(":
                 self.advance()
                 self._skip_balanced_parens()
-                self._skip_gnu_junk()
+                self._skip_gnu_junk(section_out=section_out)
                 continue
             break
 
@@ -2174,7 +2237,8 @@ class _CParser:
             return True
         self.advance()
         while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
-            self._skip_gnu_junk()
+            leading_sec: List[str] = []
+            self._skip_gnu_junk(section_out=leading_sec)
             if self.cur.kind == "EOF" or (self.cur.kind == "OP" and self.cur.value == "}"):
                 break
             if self.match("OP", ";"):
@@ -2182,7 +2246,7 @@ class _CParser:
             if self.cur.kind == "KW" and self.cur.value in ("_Static_assert", "static_assert"):
                 self._skip_static_assert()
                 continue
-            self._parse_external_decl()
+            self._parse_external_decl(leading_section=leading_sec[-1] if leading_sec else "")
         self.match("OP", "}")
         return True
 
@@ -2253,7 +2317,8 @@ class _CParser:
 
     def parse_translation_unit(self) -> None:
         while self.cur.kind != "EOF":
-            self._skip_gnu_junk()
+            leading_sec: List[str] = []
+            self._skip_gnu_junk(section_out=leading_sec)
             if self.cur.kind == "EOF":
                 break
             if self.match("OP", ";"):
@@ -2263,9 +2328,9 @@ class _CParser:
                 continue
             if self._match_extern_linkage_block():
                 continue
-            self._parse_external_decl()
+            self._parse_external_decl(leading_section=leading_sec[-1] if leading_sec else "")
 
-    def _parse_external_decl(self) -> None:
+    def _parse_external_decl(self, *, leading_section: str = "") -> None:
         start_tok = self.cur
         specs = self._parse_decl_specifiers(is_top_level=True)
 
@@ -2275,8 +2340,12 @@ class _CParser:
 
         # Parse first declarator (may be a function definition if followed by `{`)
         first_decl_start = self.cur
-        name, final_type, fn_params, is_variadic = self._parse_declarator(specs.base_type, allow_abstract=False)
-        self._skip_trailing_attr_macros()
+        decl_sec: List[str] = []
+        name, final_type, fn_params, is_variadic = self._parse_declarator(
+            specs.base_type, allow_abstract=False, section_out=decl_sec
+        )
+        self._skip_trailing_attr_macros(section_out=decl_sec)
+        decl_link_section = decl_sec[-1] if decl_sec else (specs.link_section or leading_section)
 
         # Function definition: `ret fn(params) { ... }`
         if fn_params is not None and self.cur.kind == "OP" and self.cur.value == "{":
@@ -2297,6 +2366,7 @@ class _CParser:
                     is_extern=specs.is_extern,
                     is_variadic=is_variadic,
                     span=self._span(start_tok),
+                    link_section=decl_link_section,
                 )
             )
             return
@@ -2306,10 +2376,12 @@ class _CParser:
         while True:
             if not is_first:
                 first_decl_start = self.cur
+                decl_sec = []
                 name, final_type, fn_params, is_variadic = self._parse_declarator(
-                    specs.base_type, allow_abstract=False
+                    specs.base_type, allow_abstract=False, section_out=decl_sec
                 )
-                self._skip_trailing_attr_macros()
+                self._skip_trailing_attr_macros(section_out=decl_sec)
+                decl_link_section = decl_sec[-1] if decl_sec else (specs.link_section or leading_section)
             is_first = False
 
             if specs.is_typedef:
@@ -2337,6 +2409,7 @@ class _CParser:
                         is_extern=specs.is_extern,
                         is_variadic=is_variadic,
                         span=self._span(start_tok),
+                        link_section=decl_link_section,
                     )
                 )
             else:
@@ -2355,6 +2428,7 @@ class _CParser:
                         is_extern=specs.is_extern,
                         is_const=specs.is_const or final_type.is_const,
                         span=self._span(start_tok),
+                        link_section=decl_link_section,
                     )
                 )
 
@@ -2495,12 +2569,13 @@ class _CParser:
         anon_enum_items: Optional[Tuple[CEnumItem, ...]] = None
         tag_name: Optional[str] = None
         defined_agg = False
+        sec_out: List[str] = []
 
         while True:
             self._skip_decl_macro_prefixes(
                 has_type=(resolved_type is not None or bool(spec_words))
             )
-            self._skip_gnu_junk()
+            self._skip_gnu_junk(section_out=sec_out)
             tok = self.cur
             if tok.kind == "KW":
                 w = tok.value
@@ -2633,6 +2708,7 @@ class _CParser:
             anon_enum_items=anon_enum_items,
             tag_name=tag_name,
             defined_aggregate=defined_agg,
+            link_section=sec_out[-1] if sec_out else "",
         )
 
     @staticmethod
@@ -2859,15 +2935,24 @@ class _CParser:
     # --- Declarators (Pointers, Arrays, Function Pointers, Abstract) --------
 
     def _parse_declarator(
-        self, base_type: CType, *, allow_abstract: bool
+        self,
+        base_type: CType,
+        *,
+        allow_abstract: bool,
+        section_out: Optional[List[str]] = None,
     ) -> Tuple[str, CType, Optional[Tuple[CParam, ...]], bool]:
-        name, mods = self._parse_declarator_mods(allow_abstract=allow_abstract)
+        name, mods = self._parse_declarator_mods(allow_abstract=allow_abstract, section_out=section_out)
         final_type, fn_params, is_variadic = _apply_declarator_mods(base_type, mods)
         return (name, final_type, fn_params, is_variadic)
 
-    def _parse_declarator_mods(self, *, allow_abstract: bool) -> Tuple[str, List[_DeclMod]]:
+    def _parse_declarator_mods(
+        self,
+        *,
+        allow_abstract: bool,
+        section_out: Optional[List[str]] = None,
+    ) -> Tuple[str, List[_DeclMod]]:
         # 1. Leading pointer qualifiers: `[__cdecl|__attribute__]* * [const|volatile|restrict]*`
-        self._skip_gnu_junk()
+        self._skip_gnu_junk(section_out=section_out)
         ptr_mods: List[_DeclMod] = []
         while self.match("OP", "*"):
             self._skip_declarator_convention_macros(before_ident=True)
@@ -2875,7 +2960,7 @@ class _CParser:
             p_restrict = False
             p_volatile = False
             while True:
-                self._skip_gnu_junk()
+                self._skip_gnu_junk(section_out=section_out)
                 if self.cur.kind == "KW" and self.cur.value in ("const", "__const", "__const__"):
                     p_const = True
                     self.advance()
@@ -2898,7 +2983,7 @@ class _CParser:
                     break
             ptr_mods.append(_PtrMod(is_const=p_const, is_restrict=p_restrict, is_volatile=p_volatile))
 
-        self._skip_gnu_junk()
+        self._skip_gnu_junk(section_out=section_out)
 
         # 2. Direct-declarator core: `(` inner-declarator `)` | IDENT | empty (abstract)
         inner_name = ""
@@ -2909,7 +2994,9 @@ class _CParser:
             if self._is_grouped_declarator_paren(allow_abstract=allow_abstract):
                 self.advance()  # '('
                 self._skip_declarator_convention_macros()
-                inner_name, inner_mods = self._parse_declarator_mods(allow_abstract=allow_abstract)
+                inner_name, inner_mods = self._parse_declarator_mods(
+                    allow_abstract=allow_abstract, section_out=section_out
+                )
                 self.expect("OP", ")")
         elif self.cur.kind == "IDENT":
             inner_name = self.advance().value
@@ -2925,7 +3012,7 @@ class _CParser:
         # 3. Postfix suffixes: `[len?]` and `(params)`
         suffix_mods: List[_DeclMod] = []
         while True:
-            self._skip_gnu_junk()
+            self._skip_gnu_junk(section_out=section_out)
             if self.match("OP", "["):
                 # Optional C99 `static` / type qualifiers inside array declarator `[static const 4]`
                 while self.cur.kind == "KW" and (self.cur.value == "static" or self.cur.value in _QUAL_KWS):
@@ -3021,7 +3108,7 @@ class _CParser:
     def _parse_abstract_type_name(self) -> CType:
         """Parse a bare type-name (`double`, `long double`, `uint8_t`) used as a builtin argument."""
         self._skip_gnu_junk()
-        specs = self._parse_decl_specifiers(is_top_level=False)
+        specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
         _, ty, _, _ = self._parse_declarator(specs.base_type, allow_abstract=True)
         return ty
 
@@ -3917,7 +4004,9 @@ class _CParser:
             return CIdent(name=tok.value, span=self._span(tok, tok))
         if tok.kind == "OP" and tok.value == "(":
             self.advance()
-            # GNU statement expression `({ ... })`
+            # GNU statement expression `({ ... })` (also allow `(__extension__ ({ ... }))`)
+            if self.cur.kind == "KW" and self.cur.value == "__extension__":
+                self.advance()
             if self.cur.kind == "OP" and self.cur.value == "{":
                 blk = self._parse_block()
                 self.expect("OP", ")")

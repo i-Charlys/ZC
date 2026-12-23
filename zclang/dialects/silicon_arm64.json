@@ -12,7 +12,12 @@
       "writes_bytes": 0,
       "aara_pages": 0,
       "priv_required": 0,
-      "asm_patterns": ["dsb sy", "dsb ish", "dsb ishst", "dsb ishld", "dmb ish", "dmb sy"],
+      "asm_patterns": [
+        "dsb sy", "dsb ish", "dsb ishst", "dsb ishld", "dsb nsh", "dsb nshst", "dsb nshld",
+        "dsb osh", "dsb oshst", "dsb oshld", "dsb ld", "dsb st", "dsb",
+        "dmb sy", "dmb ish", "dmb ishst", "dmb ishld", "dmb nsh", "dmb nshst", "dmb nshld",
+        "dmb osh", "dmb oshst", "dmb oshld", "dmb ld", "dmb st", "dmb"
+      ],
       "zc_hint": "memory_barrier"
     },
     {
@@ -24,7 +29,7 @@
       "writes_bytes": 0,
       "aara_pages": 0,
       "priv_required": 0,
-      "asm_patterns": ["isb"],
+      "asm_patterns": ["isb", "isb sy"],
       "zc_hint": "inst_barrier"
     },
     {
@@ -60,7 +65,7 @@
       "writes_bytes": 0,
       "aara_pages": 0,
       "priv_required": 0,
-      "asm_patterns": ["mrs %0, cntvct_el0", "cntvct_el0"],
+      "asm_patterns": ["mrs %0, cntvct_el0", "cntvct_el0", "cntfrq_el0"],
       "zc_hint": "hw_clock"
     },
     {
@@ -120,7 +125,11 @@
       "writes_bytes": 8,
       "aara_pages": 0,
       "priv_required": 0,
-      "asm_patterns": ["ldxr", "stxr", "casal"],
+      "asm_patterns": [
+        "cas", "casb", "cash", "casa", "casab", "casah",
+        "casl", "caslb", "caslh", "casal", "casalb", "casalh",
+        "casp", "caspa", "caspl", "caspal"
+      ],
       "zc_hint": "atomic_cas"
     },
     {
@@ -146,6 +155,301 @@
       "priv_required": 1,
       "asm_patterns": ["str %w"],
       "zc_hint": "mmio_write32"
+    },
+    {
+      "name": "ldxr",
+      "op_id": 2013,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["ldxr", "ldxrb", "ldxrh", "ldxp", "ldaxr", "ldaxrb", "ldaxrh", "ldaxp"],
+      "zc_hint": "atomic_load_excl"
+    },
+    {
+      "name": "stxr",
+      "op_id": 2014,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 8,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["stxr", "stxrb", "stxrh", "stxp", "stlxr", "stlxrb", "stlxrh", "stlxp"],
+      "zc_hint": "atomic_store_excl"
+    },
+    {
+      "name": "swp",
+      "op_id": 2015,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 8,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": [
+        "swp", "swpb", "swph", "swpa", "swpab", "swpah",
+        "swpl", "swplb", "swplh", "swpal", "swpalb", "swpalh"
+      ],
+      "zc_hint": "atomic_swap"
+    },
+    {
+      "name": "ldadd",
+      "op_id": 2016,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 8,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": [
+        "ldadd", "ldaddb", "ldaddh", "ldadda", "ldaddab", "ldaddah",
+        "ldaddl", "ldaddlb", "ldaddlh", "ldaddal", "ldaddalb", "ldaddalh",
+        "stadd", "staddb", "staddh", "staddl", "staddlb", "staddlh"
+      ],
+      "zc_hint": "atomic_fetch_add"
+    },
+    {
+      "name": "stset",
+      "op_id": 2017,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 8,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": [
+        "stset", "stsetb", "stseth", "stsetl", "stsetlb", "stsetlh",
+        "ldset", "ldsetb", "ldseth", "ldseta", "ldsetab", "ldsetah",
+        "ldsetl", "ldsetlb", "ldsetlh", "ldsetal", "ldsetalb", "ldsetalh"
+      ],
+      "zc_hint": "atomic_or"
+    },
+    {
+      "name": "stclr",
+      "op_id": 2018,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 8,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": [
+        "stclr", "stclrb", "stclrh", "stclrl", "stclrlb", "stclrlh",
+        "ldclr", "ldclrb", "ldclrh", "ldclra", "ldclrab", "ldclrah",
+        "ldclrl", "ldclrlb", "ldclrlh", "ldclral", "ldclralb", "ldclralh"
+      ],
+      "zc_hint": "atomic_andnot"
+    },
+    {
+      "name": "clrex",
+      "op_id": 2019,
+      "effects": ["atomic"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["clrex"],
+      "zc_hint": "atomic_clear_excl"
+    },
+    {
+      "name": "tpidr_el1",
+      "op_id": 2020,
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 1,
+      "asm_patterns": ["tpidr_el1"],
+      "zc_hint": "percpu_ptr"
+    },
+    {
+      "name": "tpidr_el0",
+      "op_id": 2021,
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["tpidr_el0", "tpidrro_el0"],
+      "zc_hint": "tls_ptr"
+    },
+    {
+      "name": "sp_el0",
+      "op_id": 2022,
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 1,
+      "asm_patterns": ["sp_el0"],
+      "zc_hint": "current_task_ptr"
+    },
+    {
+      "name": "mrs_sysreg",
+      "op_id": 2023,
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 8,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["mrs"],
+      "zc_hint": "sysreg_read"
+    },
+    {
+      "name": "msr_sysreg",
+      "op_id": 2024,
+      "effects": ["irq"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 8,
+      "aara_pages": 0,
+      "priv_required": 1,
+      "asm_patterns": ["msr"],
+      "zc_hint": "sysreg_write"
+    },
+    {
+      "name": "tlbi",
+      "op_id": 2025,
+      "effects": ["pagetable"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 1,
+      "priv_required": 1,
+      "asm_patterns": ["tlbi"],
+      "zc_hint": "tlb_invalidate"
+    },
+    {
+      "name": "dc_cache",
+      "op_id": 2026,
+      "effects": ["dma", "barrier"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 64,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["dc"],
+      "zc_hint": "dcache_maint"
+    },
+    {
+      "name": "ic_cache",
+      "op_id": 2027,
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["ic"],
+      "zc_hint": "icache_maint"
+    },
+    {
+      "name": "brk",
+      "op_id": 2028,
+      "effects": ["irq"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["brk"],
+      "zc_hint": "trap_brk"
+    },
+    {
+      "name": "arm64_hlt",
+      "op_id": 2029,
+      "effects": ["irq"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 1,
+      "asm_patterns": ["hlt"],
+      "zc_hint": "cpu_halt"
+    },
+    {
+      "name": "sev",
+      "op_id": 2030,
+      "effects": ["barrier"],
+      "laws": ["idempotent"],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["sev", "sevl"],
+      "zc_hint": "cpu_send_event"
+    },
+    {
+      "name": "eret",
+      "op_id": 2031,
+      "effects": ["irq", "pagetable"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 1,
+      "asm_patterns": ["eret"],
+      "zc_hint": "exception_return"
+    },
+    {
+      "name": "altinstructions",
+      "op_id": 2032,
+      "kind": "alt_metadata",
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": [".altinstructions", ".altinstr_replacement"],
+      "zc_hint": "kernel_alt_metadata"
+    },
+    {
+      "name": "jump_table",
+      "op_id": 2033,
+      "kind": "alt_metadata",
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["__jump_table"],
+      "zc_hint": "kernel_jump_table_metadata"
+    },
+    {
+      "name": "ex_table",
+      "op_id": 2034,
+      "kind": "alt_metadata",
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["__ex_table", "_asm_extable"],
+      "zc_hint": "kernel_extable_metadata"
+    },
+    {
+      "name": "bug_table",
+      "op_id": 2035,
+      "kind": "alt_metadata",
+      "effects": ["barrier"],
+      "laws": [],
+      "reads_bytes": 0,
+      "writes_bytes": 0,
+      "aara_pages": 0,
+      "priv_required": 0,
+      "asm_patterns": ["__bug_table"],
+      "zc_hint": "kernel_bug_table_metadata"
     }
   ]
 }

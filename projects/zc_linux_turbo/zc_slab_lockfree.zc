@@ -1,0 +1,124 @@
+// ZC Sovereign Turbo — O(1) Generational Pointerless Slab Allocator
+// Backed by Lean 4.36.0 Core proofs in `zcmath/lean4/ZcvidSchedO1Proof.lean`:
+//   - gen_handle_free_invalidates
+//   - gen_handle_uaf_impossible
+//   - gen_handle_free_then_realloc_rejected
+//   - gen_handle_other_slot_preserved
+// Freestanding: zero raw pointers inside pool, zero malloc, zero locks (per-CPU).
+
+struct ZcSlabHandle {
+    idx: u32,
+    gen: u32,
+}
+
+struct ZcSlabSlot {
+    gen: u32,
+    alive: u32,
+    val: u64,
+    tag: u64,
+}
+
+struct ZcSlabPool {
+    slots: ZcSlabSlot[256],
+    freelist: u32[256],
+    top: u32,
+    live_count: u32,
+    uaf_rejected: u32,
+    retired_count: u32,
+}
+
+fn zc_slab_null_handle() -> ZcSlabHandle {
+    return ZcSlabHandle { idx: 0xFFFFFFFFu32, gen: 0u32 }
+}
+
+fn zc_slab_init(pool: &ZcSlabPool) {
+    pool.top = 256u32
+    pool.live_count = 0u32
+    pool.uaf_rejected = 0u32
+    pool.retired_count = 0u32
+    for i in 0..256 {
+        pool.slots[i].gen = 1u32
+        pool.slots[i].alive = 0u32
+        pool.slots[i].val = 0u64
+        pool.slots[i].tag = 0u64
+        // Push in reverse so slot 0 is allocated first.
+        pool.freelist[i] = (255u32 -% (i as u32))
+    }
+}
+
+fn zc_slab_alloc(pool: &ZcSlabPool, initial_val: u64) -> ZcSlabHandle {
+    if pool.top == 0u32 {
+        return zc_slab_null_handle()
+    }
+    pool.top = pool.top -% 1u32
+    idx: u32 := pool.freelist[pool.top as usize]
+    s_idx: usize := idx as usize
+    g: u32 := pool.slots[s_idx].gen
+    pool.slots[s_idx].alive = 1u32
+    pool.slots[s_idx].val = initial_val
+    pool.slots[s_idx].tag = (g as u64) ^ initial_val
+    pool.live_count = pool.live_count +% 1u32
+    return ZcSlabHandle { idx: idx, gen: g }
+}
+
+fn zc_slab_valid(pool: &ZcSlabPool, h: ZcSlabHandle) -> u32 {
+    if h.idx >= 256u32 {
+        return 0u32
+    }
+    s_idx: usize := h.idx as usize
+    if pool.slots[s_idx].alive == 0u32 {
+        return 0u32
+    }
+    if pool.slots[s_idx].gen != h.gen {
+        return 0u32
+    }
+    return 1u32
+}
+
+struct ZcSlabReadRes {
+    ok: u32,
+    val: u64,
+}
+
+fn zc_slab_read(pool: &ZcSlabPool, h: ZcSlabHandle) -> ZcSlabReadRes {
+    if zc_slab_valid(pool, h) == 0u32 {
+        pool.uaf_rejected = pool.uaf_rejected +% 1u32
+        return ZcSlabReadRes { ok: 0u32, val: 0u64 }
+    }
+    return ZcSlabReadRes { ok: 1u32, val: pool.slots[h.idx as usize].val }
+}
+
+fn zc_slab_write(pool: &ZcSlabPool, h: ZcSlabHandle, new_val: u64) -> u32 {
+    if zc_slab_valid(pool, h) == 0u32 {
+        pool.uaf_rejected = pool.uaf_rejected +% 1u32
+        return 0u32
+    }
+    s_idx: usize := h.idx as usize
+    pool.slots[s_idx].val = new_val
+    pool.slots[s_idx].tag = (h.gen as u64) ^ new_val
+    return 1u32
+}
+
+// Freeing strictly clears alive and increments gen (matching Lean slabFree).
+// If gen saturates at 0xFFFFFFFFu32, the slot is permanently retired rather than
+// wrapping back to 0, guaranteeing zero ABA/UAF aliasing even at 2^32 cycles.
+fn zc_slab_free(pool: &ZcSlabPool, h: ZcSlabHandle) -> u32 {
+    if zc_slab_valid(pool, h) == 0u32 {
+        pool.uaf_rejected = pool.uaf_rejected +% 1u32
+        return 0u32
+    }
+    s_idx: usize := h.idx as usize
+    cur_gen: u32 := pool.slots[s_idx].gen
+    pool.slots[s_idx].alive = 0u32
+    pool.slots[s_idx].val = 0u64
+    pool.slots[s_idx].tag = 0u64
+    pool.live_count = pool.live_count -% 1u32
+    if cur_gen == 0xFFFFFFFFu32 {
+        pool.retired_count = pool.retired_count +% 1u32
+    } else {
+        pool.slots[s_idx].gen = cur_gen +% 1u32
+        pool.freelist[pool.top as usize] = h.idx
+        pool.top = pool.top +% 1u32
+    }
+    return 1u32
+}

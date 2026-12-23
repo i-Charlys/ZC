@@ -1,0 +1,125 @@
+{
+  "host": {
+    "platform": "Linux-6.19.14-400.asahi.fc42.aarch64+16k-aarch64-with-glibc2.41",
+    "machine": "aarch64",
+    "page_size_bytes": 16384,
+    "compiler": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "cpu_count": 8
+  },
+  "workloads": {
+    "sched": "200,000 enqueue/pick/account ops (64-prio bitmap + nice -20..+19 vruntime)",
+    "slab": "200,000 alloc/write/read/free cycles + periodic stale UAF rejection checks",
+    "crc64k": "64 KiB buffer (1 byte perturbed/iter anti-LICM) x 2,000 iters IEEE 0xEDB88320 CRC32",
+    "tel4k": "4,096..4,127 affine steps mod 1,000,000,007 (varying alpha & steps anti-LICM) x 50,000 iters"
+  },
+  "parity_checks": {
+    "crc_123456789": "0xcbf43926",
+    "crc_zcos2": "0xd1d9302b",
+    "sched_chk": "0x100b1f15e2360173",
+    "slab_chk": "0x0000025e8bb432a0",
+    "crc64k_chk": "0x0661a694",
+    "tel4k_chk": "0x00000000396d1a76"
+  },
+  "results": [
+    {
+      "label": "stock_o2",
+      "crc_123456789": "0xcbf43926",
+      "crc_zcos2": "0xd1d9302b",
+      "sched_ns_op": 15.897,
+      "sched_chk": "0x100b1f15e2360173",
+      "slab_ns_op": 27.176,
+      "slab_chk": "0x0000025e8bb432a0",
+      "crc64k_ns_op": 175726.846,
+      "crc64k_chk": "0x0661a694",
+      "tel4k_ns_op": 13747.227,
+      "tel4k_chk": "0x00000000396d1a76"
+    },
+    {
+      "label": "cachyos_o3_native_lto",
+      "crc_123456789": "0xcbf43926",
+      "crc_zcos2": "0xd1d9302b",
+      "sched_ns_op": 9.33,
+      "sched_chk": "0x100b1f15e2360173",
+      "slab_ns_op": 25.286,
+      "slab_chk": "0x0000025e8bb432a0",
+      "crc64k_ns_op": 175729.179,
+      "crc64k_chk": "0x0661a694",
+      "tel4k_ns_op": 13746.068,
+      "tel4k_chk": "0x00000000396d1a76"
+    },
+    {
+      "label": "cachyos_o3_algo_parity",
+      "crc_123456789": "0xcbf43926",
+      "crc_zcos2": "0xd1d9302b",
+      "sched_ns_op": 3.267,
+      "sched_chk": "0x100b1f15e2360173",
+      "slab_ns_op": 1.85,
+      "slab_chk": "0x0000025e8bb432a0",
+      "crc64k_ns_op": 32653.26,
+      "crc64k_chk": "0x0661a694",
+      "tel4k_ns_op": 33.368,
+      "tel4k_chk": "0x00000000396d1a76"
+    },
+    {
+      "label": "zc_turbo_o3",
+      "crc_123456789": "0xcbf43926",
+      "crc_zcos2": "0xd1d9302b",
+      "sched_ns_op": 11.419,
+      "sched_chk": "0x100b1f15e2360173",
+      "slab_ns_op": 4.423,
+      "slab_chk": "0x0000025e8bb432a0",
+      "crc64k_ns_op": 31194.643,
+      "crc64k_chk": "0x0661a694",
+      "tel4k_ns_op": 35.343,
+      "tel4k_chk": "0x00000000396d1a76"
+    },
+    {
+      "label": "zc_turbo_o3_native_lto",
+      "crc_123456789": "0xcbf43926",
+      "crc_zcos2": "0xd1d9302b",
+      "sched_ns_op": 8.567,
+      "sched_chk": "0x100b1f15e2360173",
+      "slab_ns_op": 3.785,
+      "slab_chk": "0x0000025e8bb432a0",
+      "crc64k_ns_op": 30813.692,
+      "crc64k_chk": "0x0661a694",
+      "tel4k_ns_op": 33.0,
+      "tel4k_chk": "0x00000000396d1a76"
+    }
+  ],
+  "speedups": {
+    "sched_ns_op": {
+      "zc_o3_vs_stock_o2": 1.39,
+      "zc_lto_vs_stock_o2": 1.86,
+      "zc_lto_vs_cachyos_baseline": 1.09,
+      "zc_lto_vs_cachyos_algo_parity": 0.38
+    },
+    "slab_ns_op": {
+      "zc_o3_vs_stock_o2": 6.14,
+      "zc_lto_vs_stock_o2": 7.18,
+      "zc_lto_vs_cachyos_baseline": 6.68,
+      "zc_lto_vs_cachyos_algo_parity": 0.49
+    },
+    "crc64k_ns_op": {
+      "zc_o3_vs_stock_o2": 5.63,
+      "zc_lto_vs_stock_o2": 5.7,
+      "zc_lto_vs_cachyos_baseline": 5.7,
+      "zc_lto_vs_cachyos_algo_parity": 1.06
+    },
+    "tel4k_ns_op": {
+      "zc_o3_vs_stock_o2": 388.97,
+      "zc_lto_vs_stock_o2": 416.58,
+      "zc_lto_vs_cachyos_baseline": 416.55,
+      "zc_lto_vs_cachyos_algo_parity": 1.01
+    }
+  },
+  "honest_notes": [
+    "Speedups vs stock_o2 and cachyos_o3_native_lto come primarily from ALGORITHMIC improvements: O(1) ctz64 bitmap + magic-div vs linear scan + div64, lock-free per-CPU generational slab vs atomic spinlock slab, Slice-by-8 vs byte-by-byte CRC32, and O(log N) monoid exponentiation vs O(N) sequential loop.",
+    "cachyos_o3_algo_parity implements the EXACT same turbo algorithms in hand-written C under -O3 -march=native -flto -funroll-loops (using __builtin_ctzll for sched) so ZC codegen overhead is measured honestly without strawmanning CachyOS flags."
+  ],
+  "verification": {
+    "freestanding": "PASS",
+    "selftest_ubsan_pedantic": "PASS",
+    "bench_ubsan_pedantic": "PASS"
+  }
+}

@@ -1,0 +1,9 @@
+build/
+*.o
+*.obj
+*.elf
+bzImage
+bench_bin*
+__pycache__/
+*.pyc
+*.core

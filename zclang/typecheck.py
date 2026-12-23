@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -209,6 +210,9 @@ from zclang.typesys import (
     resolve_type_expr,
     struct_physical_members,
 )
+
+
+_LINK_SECTION_RE = re.compile(r"^[A-Za-z0-9_.$@-]+$")
 
 
 _INT_LITERAL_BOUNDS: Dict[str, Tuple[int, int]] = {
@@ -2368,6 +2372,7 @@ class TypeChecker:
                         message=f"duplicate top-level constant `{item.name}`",
                         span=item.span,
                     )
+                self._validate_link_section_attrs(item.attrs, f"constant `{item.name}`")
                 self._push_scope()
                 try:
                     if item.type_expr is not None:
@@ -2621,6 +2626,7 @@ class TypeChecker:
                     span=efn.return_type.span,
                 )
 
+        self._validate_link_section_attrs(getattr(efn, "attrs", ()), f"extern function `{efn.name}`")
         fn_ty = FnTy(params=tuple(p.ty for p in params), return_type=ret_ty)
         return ExternFnInfo(
             name=efn.name,
@@ -2822,6 +2828,8 @@ class TypeChecker:
                 "seal": seal,
             }
 
+        self._validate_link_section_attrs(fdef.attrs, f"function `{fdef.name}`")
+
         fn_ty = FnTy(params=tuple(p.ty for p in params), return_type=ret_ty)
         return FnTypeInfo(
             name=fdef.name,
@@ -2833,6 +2841,50 @@ class TypeChecker:
             is_pub=fdef.is_pub,
             extern_abi=fdef.extern_abi,
         )
+
+    def _validate_link_section_attrs(self, attrs: Sequence[Any], owner_desc: str) -> Optional[str]:
+        """Validate `#[link_section(section = "...")]` (or positional string AST) (`E5403`)."""
+        sec_attrs = [a for a in attrs if a.name == "link_section"]
+        if not sec_attrs:
+            return None
+        if len(sec_attrs) > 1:
+            raise ZcError.single(
+                code="E5403",
+                message=f"{owner_desc} cannot have multiple `#[link_section]` attributes",
+                span=sec_attrs[1].span,
+            )
+        sa = sec_attrs[0]
+        if len(sa.args) != 1:
+            raise ZcError.single(
+                code="E5403",
+                message=f"`#[link_section]` on {owner_desc} requires exactly one section string argument",
+                span=sa.span,
+                hint='use `#[link_section(section = ".init.text")]`',
+            )
+        arg = sa.args[0]
+        if arg.key is not None and arg.key != "section":
+            raise ZcError.single(
+                code="E5403",
+                message=f"unknown `#[link_section]` argument `{arg.key}` on {owner_desc}",
+                span=arg.span,
+                hint='use `#[link_section(section = ".init.text")]`',
+            )
+        if not isinstance(arg.value, str):
+            raise ZcError.single(
+                code="E5403",
+                message=f"`#[link_section]` on {owner_desc} requires a string literal section name",
+                span=arg.span,
+                hint='use `#[link_section(section = ".init.text")]`',
+            )
+        sec = arg.value
+        if not sec or _LINK_SECTION_RE.fullmatch(sec) is None:
+            raise ZcError.single(
+                code="E5403",
+                message=f"invalid ELF section name `{sec!r}` in `#[link_section]` on {owner_desc}",
+                span=arg.span,
+                hint="section name must be non-empty and match [A-Za-z0-9_.$@-]+",
+            )
+        return sec
 
     # ------------------------------------------------------------------
     # Scope Helpers

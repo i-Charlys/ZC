@@ -11,9 +11,10 @@ Computes exact FNV-1a 32-bit seals matching the Lean 4.36.0 generated header
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Pattern, Sequence, Tuple
 
 SILICON_MAGIC = 0x5A43534F  # "ZCSO"
 SILICON_VERSION = 1
@@ -54,7 +55,7 @@ ARCH_IDS: Dict[str, int] = {
     "riscv64": 3,
 }
 
-DEFAULT_DIALECT_DIR = Path(__file__).resolve().parent / "dialects"
+DEFAULT_DIALECT_DIR = Path(__file__).resolve().parent.joinpath("dialects")
 
 
 def _fnv1a32_u32(h: int, v: int) -> int:
@@ -119,6 +120,167 @@ def parse_law_mask(items: Sequence[str]) -> int:
     return mask
 
 
+_VALID_OP_KINDS = ("known_silicon_op", "alt_metadata", "compiler_barrier")
+
+_ASM_DIRECTIVE_PREFIXES = (
+    ".long",
+    ".quad",
+    ".byte",
+    ".word",
+    ".short",
+    ".2byte",
+    ".4byte",
+    ".8byte",
+    ".balign",
+    ".align",
+    ".p2align",
+    ".type",
+    ".size",
+    ".globl",
+    ".global",
+    ".ascii",
+    ".asciz",
+    ".string",
+    ".section",
+    ".previous",
+    ".pushsection",
+    ".popsection",
+    ".if",
+    ".ifdef",
+    ".ifndef",
+    ".else",
+    ".endif",
+    ".rept",
+    ".irp",
+    ".endr",
+    ".fill",
+    ".skip",
+    ".space",
+    ".zero",
+    ".equiv",
+    ".set",
+    ".cfi_",
+    "_asm_extable",
+)
+
+_LOCAL_LABEL_RE = re.compile(r"^(?:[0-9]+|\.[a-z_][a-z0-9_]*|[a-z_][a-z0-9_]*)\s*:")
+_JUMP_BRANCH_RE = re.compile(r"^(?:jmp|b|nop|nopw|nopl|data16\s+nop)\b")
+
+
+def _normalize_asm_text(template: str) -> str:
+    """Normalize GCC inline asm template string (handles escaped and literal newlines/tabs/quotes)."""
+    return (
+        template.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\t", " ")
+        .replace('\\"', '"')
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\t", " ")
+        .lower()
+    )
+
+
+def _normalize_asm_for_match(text: str) -> str:
+    """Collapse whitespace, unescape GCC `%%` register prefixes, and normalize `lock;`/`rep;` prefixes."""
+    s = " ".join(text.replace(";", " ; ").split()).lower()
+    s = s.replace("%%", "%")
+    s = re.sub(r"\block\s*;\s*", "lock ", s)
+    s = re.sub(r"\brep\s*;\s*", "rep ", s)
+    return " ".join(s.split())
+
+
+def _compile_asm_pattern(pat: str) -> Pattern[str]:
+    """Compile a boundary-safe regex for an asm pattern (prevents `dc` matching `rdtsc`, `ic` matching `static`)."""
+    norm_pat = _normalize_asm_for_match(_normalize_asm_text(pat))
+    if not norm_pat:
+        return re.compile(r"(?!)")
+    escaped = re.escape(norm_pat)
+    prefix = r"(?<![a-z0-9_])" if (norm_pat[0].isalnum() or norm_pat[0] == "_") else ""
+    suffix = r"(?![a-z0-9_])" if (norm_pat[-1].isalnum() or norm_pat[-1] == "_") else ""
+    return re.compile(prefix + escaped + suffix)
+
+
+def _split_asm_statements(norm_text: str) -> List[str]:
+    """Split normalized asm text into individual statements on newlines and semicolons outside quotes."""
+    stmts: List[str] = []
+    cur: List[str] = []
+    in_quote = False
+    for ch in norm_text:
+        if ch == '"':
+            in_quote = not in_quote
+            cur.append(ch)
+        elif not in_quote and ch in ("\n", ";"):
+            piece = " ".join("".join(cur).split())
+            if piece:
+                stmts.append(piece)
+            cur = []
+        else:
+            cur.append(ch)
+    piece = " ".join("".join(cur).split())
+    if piece:
+        stmts.append(piece)
+    return stmts
+
+
+def _split_pushsection_blocks(norm_text: str) -> Tuple[List[str], List[str]]:
+    """Separate primary-section statements from `.pushsection ... .popsection` metadata blocks."""
+    primary: List[str] = []
+    meta: List[str] = []
+    depth = 0
+    for stmt in _split_asm_statements(norm_text):
+        if stmt.startswith(".pushsection"):
+            depth += 1
+            meta.append(stmt)
+        elif stmt.startswith(".popsection") or stmt.startswith(".previous"):
+            if depth > 0:
+                depth -= 1
+            meta.append(stmt)
+        elif depth > 0:
+            meta.append(stmt)
+        else:
+            primary.append(stmt)
+    return primary, meta
+
+
+def _strip_labels_and_comment(stmt: str) -> str:
+    s = stmt.strip()
+    if s.startswith("#") or s.startswith("//"):
+        return ""
+    while True:
+        m = _LOCAL_LABEL_RE.match(s)
+        if not m:
+            break
+        s = s[m.end() :].strip()
+    return s
+
+
+def _is_metadata_only_asm(primary_stmts: Sequence[str], *, allow_jump_stub: bool = False) -> bool:
+    """Return True only when no non-directive instruction remains in primary text."""
+    for raw in primary_stmts:
+        s = _strip_labels_and_comment(raw)
+        if not s:
+            continue
+        if any(s.startswith(p) for p in _ASM_DIRECTIVE_PREFIXES):
+            continue
+        if allow_jump_stub and _JUMP_BRANCH_RE.match(s):
+            continue
+        return False
+    return True
+
+
+def _effect_severity(spec: "SiliconOpSpec") -> int:
+    if (spec.effect_mask & IMPURE_EFFECT_MASK) != 0:
+        return 4
+    if (spec.effect_mask & EFFECT_BITS["atomic"]) != 0:
+        return 3
+    if (spec.effect_mask & EFFECT_BITS["barrier"]) != 0 and spec.law_mask == 0:
+        return 2
+    if (spec.effect_mask & EFFECT_BITS["barrier"]) != 0:
+        return 1
+    return 0
+
+
 @dataclass(frozen=True)
 class SiliconOpSpec:
     name: str
@@ -137,6 +299,7 @@ class SiliconOpSpec:
     emit_c: str = ""
     zc_hint: str = ""
     seal: int = 0
+    kind: str = "known_silicon_op"
 
 
 @dataclass(frozen=True)
@@ -152,7 +315,7 @@ class GnuRewriteRule:
 
 @dataclass(frozen=True)
 class AsmMatch:
-    kind: str  # "compiler_barrier" | "known_silicon_op" | "opaque_asm"
+    kind: str  # "compiler_barrier" | "known_silicon_op" | "alt_metadata" | "opaque_asm"
     op_name: str
     effect_mask: int
     law_mask: int
@@ -236,6 +399,7 @@ GNU_DIALECT_HELPERS: Dict[str, str] = {
 class DialectRegistry:
     silicon_ops: Dict[str, SiliconOpSpec] = field(default_factory=dict)
     asm_index: List[Tuple[str, SiliconOpSpec]] = field(default_factory=list)
+    _asm_compiled: List[Tuple[str, Pattern[str], SiliconOpSpec]] = field(default_factory=list)
     gnu_rewrites: Dict[str, GnuRewriteRule] = field(default_factory=dict)
     loaded_files: List[str] = field(default_factory=list)
 
@@ -249,6 +413,9 @@ class DialectRegistry:
             if arch not in ARCH_IDS:
                 raise ValueError(f"unknown arch `{arch}` in {path}")
             arch_id = ARCH_IDS[arch]
+            kind = str(entry.get("kind", "known_silicon_op"))
+            if kind not in _VALID_OP_KINDS:
+                raise ValueError(f"unknown silicon op kind `{kind}` for `{name}` in {path}")
             effects = tuple(str(x).lower() for x in entry.get("effects", ["pure"]))
             laws = tuple(str(x).lower() for x in entry.get("laws", []))
             eff_mask = parse_effect_mask(effects)
@@ -283,6 +450,7 @@ class DialectRegistry:
                 emit_c=str(entry.get("emit_c", "")),
                 zc_hint=str(entry.get("zc_hint", "")),
                 seal=seal,
+                kind=kind,
             )
             key = f"{arch}:{name}"
             self.silicon_ops[key] = spec
@@ -290,6 +458,7 @@ class DialectRegistry:
             for pat in pats:
                 if pat:
                     self.asm_index.append((pat, spec))
+                    self._asm_compiled.append((pat, _compile_asm_pattern(pat), spec))
 
         for entry in data.get("gnu_rewrites", []):
             rule = GnuRewriteRule(
@@ -303,15 +472,17 @@ class DialectRegistry:
             )
             self.gnu_rewrites[rule.name] = rule
 
-        # Keep longer asm patterns first for deterministic most-specific matching
+        # Keep most-specific / highest-severity patterns first for deterministic matching
         self.asm_index.sort(key=lambda pair: (-len(pair[0]), pair[1].op_id))
+        self._asm_compiled.sort(key=lambda tri: (-_effect_severity(tri[2]), -len(tri[0]), tri[2].op_id))
         self.loaded_files.append(str(path))
 
     def match_asm_template(
         self, template: str, is_volatile: bool = False, is_goto: bool = False
     ) -> AsmMatch:
-        norm = " ".join(template.replace("\\n", " ").replace("\\t", " ").split()).lower()
-        if norm == "" or norm == '""':
+        norm_text = _normalize_asm_text(template)
+        compact = " ".join(norm_text.split())
+        if compact == "" or compact == '""':
             return AsmMatch(
                 kind="compiler_barrier",
                 op_name="compiler_barrier",
@@ -321,9 +492,32 @@ class DialectRegistry:
                 zc_hint="compiler_barrier",
                 template=template,
             )
-        if not is_goto:
-            for pat, spec in self.asm_index:
-                if pat in norm:
+
+        primary_stmts, meta_stmts = _split_pushsection_blocks(norm_text)
+        primary_norm = _normalize_asm_for_match("\n".join(primary_stmts))
+        full_norm = _normalize_asm_for_match(norm_text)
+
+        meta_match: Optional[SiliconOpSpec] = None
+        if meta_stmts or any(p in full_norm for p in (".altinstructions", ".smp_locks", "__jump_table", "__ex_table", "__bug_table", "_asm_extable")):
+            for _pat, rx, spec in self._asm_compiled:
+                if spec.kind == "alt_metadata" and rx.search(full_norm):
+                    meta_match = spec
+                    break
+
+        if meta_match is not None and _is_metadata_only_asm(primary_stmts, allow_jump_stub=is_goto):
+            return AsmMatch(
+                kind="alt_metadata",
+                op_name=f"{meta_match.arch}:{meta_match.name}",
+                effect_mask=meta_match.effect_mask,
+                law_mask=meta_match.law_mask,
+                seal=meta_match.seal,
+                zc_hint=meta_match.zc_hint or meta_match.name,
+                template=template,
+            )
+
+        if not is_goto and primary_norm:
+            for _pat, rx, spec in self._asm_compiled:
+                if spec.kind == "known_silicon_op" and rx.search(primary_norm):
                     return AsmMatch(
                         kind="known_silicon_op",
                         op_name=f"{spec.arch}:{spec.name}",
@@ -333,7 +527,7 @@ class DialectRegistry:
                         zc_hint=spec.zc_hint or spec.name,
                         template=template,
                     )
-        _ = is_volatile
+
         opaque_eff = EFFECT_BITS["opaque_asm"] | (EFFECT_BITS["barrier"] if is_volatile else 0)
         return AsmMatch(
             kind="opaque_asm",

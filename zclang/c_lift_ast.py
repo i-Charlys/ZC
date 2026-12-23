@@ -920,6 +920,7 @@ class CGlobalVar:
     is_extern: bool = False
     is_const: bool = False
     span: CSpan = field(default_factory=CSpan)
+    link_section: str = ""
 
 
 @dataclass(frozen=True)
@@ -944,6 +945,7 @@ class CFuncDecl:
     is_extern: bool = False
     is_variadic: bool = False
     span: CSpan = field(default_factory=CSpan)
+    link_section: str = ""
 
 
 @dataclass(frozen=True)
