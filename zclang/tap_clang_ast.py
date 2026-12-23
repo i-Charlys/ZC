@@ -32,6 +32,7 @@ from zclang.capsule_v3 import (
     OP_CMP_LT,
     OP_CONST_I64,
     OP_GAMMA,
+    OP_LAMBDA_CALL,
     OP_LOOP_AFFINE_CLOSED,
     OP_LOOP_ACC,
     OP_LOOP_IDX,
@@ -282,14 +283,36 @@ def tap_clang_ast_to_capsule_v3(
             f"clang AST dump failed ({proc.returncode}):\n{proc.stderr.decode('utf-8', errors='replace')}"
         )
     tu = json.loads(proc.stdout.decode("utf-8"))
-    target_fn: Optional[Dict[str, Any]] = None
+    fn_defs: Dict[str, Dict[str, Any]] = {}
     for decl in tu.get("inner", []):
-        if decl.get("kind") == "FunctionDecl" and decl.get("name") == fn_name:
+        if decl.get("kind") == "FunctionDecl" and decl.get("name"):
             if any(c.get("kind") == "CompoundStmt" for c in decl.get("inner", [])):
-                target_fn = decl
-                break
+                fn_defs[str(decl["name"])] = decl
+    target_fn = fn_defs.get(fn_name)
     if target_fn is None:
         raise ValueError(f"function definition `{fn_name}` not found in Clang AST")
+
+    def _call_name(call_node: Dict[str, Any]) -> Optional[str]:
+        c_in = call_node.get("inner") or []
+        if not c_in:
+            return None
+        return _declref_name(c_in[0])
+
+    def _collect_callees(decl: Dict[str, Any], out_order: List[str], seen: set[str]) -> None:
+        def walk(n: Any) -> None:
+            if isinstance(n, dict):
+                if n.get("kind") == "CallExpr":
+                    cn = _call_name(n)
+                    if cn and cn != "__builtin_expect" and cn in fn_defs and cn != fn_name and cn not in seen:
+                        seen.add(cn)
+                        _collect_callees(fn_defs[cn], out_order, seen)
+                        out_order.append(cn)
+                for c in n.get("inner") or []:
+                    walk(c)
+        walk(decl)
+
+    helper_order: List[str] = []
+    _collect_callees(target_fn, helper_order, set())
 
     link_section = ""
     params: List[Dict[str, Any]] = []
@@ -355,14 +378,20 @@ def tap_clang_ast_to_capsule_v3(
 
     silicon_ops: List[AsmMatch] = []
     affine_collapsed = False
-    root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
-    env: Dict[str, NodeRef] = {}
-    for pname, pidx in scalar_params.items():
-        env[pname] = b.add_node(root, OP_PARAM, lhs=pidx)
+    compiled_helpers: Dict[str, int] = {}
 
     def emit_expr(reg: int, node: Dict[str, Any], cur_env: Dict[str, NodeRef]) -> NodeRef:
         u = _unwrap(node)
         k = u.get("kind")
+        if k == "CallExpr":
+            cn = _call_name(u)
+            args = (u.get("inner") or [])[1:]
+            if cn == "__builtin_expect" and len(args) >= 1:
+                return emit_expr(reg, args[0], cur_env)
+            if cn and cn in compiled_helpers and len(args) == 1:
+                arg_ref = emit_expr(reg, args[0], cur_env)
+                return b.add_node(reg, OP_LAMBDA_CALL, lhs=arg_ref, aux=compiled_helpers[cn])
+            raise ValueError(f"unsupported Clang CallExpr `{cn}`")
         if mod_prime == 0 and k in ("BinaryOperator",):
             ir = _clang_expr_to_ir(u, set(cur_env.keys()))
             if ir is not None:
@@ -489,7 +518,6 @@ def tap_clang_ast_to_capsule_v3(
                 then_env = dict(cur_env)
                 t_ret = emit_stmts(then_reg, [then_node], then_env)
                 if t_ret is None:
-                    # Pick updated var if branch assigned instead of returning
                     changed = [k for k in cur_env if then_env.get(k) != cur_env[k]]
                     t_ret = then_env[changed[0]] if changed else b.add_node(then_reg, OP_CONST_I64, imm=0)
                 b.end_region(then_reg, t_ret)
@@ -529,7 +557,7 @@ def tap_clang_ast_to_capsule_v3(
                     )
                     affine_collapsed = True
                     continue
-                # General bounded for loop -> theta
+                # General bounded for loop -> theta (supports MEM_LOAD & MEM_STORE!)
                 f_in = st.get("inner") or []
                 init_n, cond_n, body_n = f_in[0], f_in[2], f_in[4]
                 idx_nm = str((init_n.get("inner") or [{}])[0]["name"])
@@ -537,19 +565,24 @@ def tap_clang_ast_to_capsule_v3(
                 cnt_ref = emit_expr(reg, (cu.get("inner") or [])[1], cur_env)
                 b.req_caps |= PERM_LOOP_THETA
                 b_stmts = body_n.get("inner") or [] if body_n.get("kind") == "CompoundStmt" else [body_n]
-                if len(b_stmts) == 1 and b_stmts[0].get("kind") == "BinaryOperator" and b_stmts[0].get("opcode") == "=":
-                    lhs_v = _declref_name((b_stmts[0].get("inner") or [])[0])
-                    if lhs_v and lhs_v in cur_env:
-                        body_reg = b.begin_region(
-                            REG_THETA_BODY, reg, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask, rank_witness=1
-                        )
-                        body_env = dict(cur_env)
-                        body_env[lhs_v] = b.add_node(body_reg, OP_LOOP_ACC)
-                        body_env[idx_nm] = b.add_node(body_reg, OP_LOOP_IDX)
-                        next_acc = emit_expr(body_reg, (b_stmts[0].get("inner") or [])[1], body_env)
-                        b.end_region(body_reg, next_acc)
-                        cur_env[lhs_v] = b.add_node(reg, OP_THETA, lhs=cur_env[lhs_v], rhs=cnt_ref, aux=body_reg)
-                        continue
+                # Identify accumulator variable mutated inside the body
+                acc_var: Optional[str] = None
+                for bs in b_stmts:
+                    if bs.get("kind") == "BinaryOperator" and bs.get("opcode") in ("=", "+=", "-=", "*=", "^="):
+                        cand = _declref_name((bs.get("inner") or [])[0])
+                        if cand and cand in cur_env and cand != idx_nm:
+                            acc_var = cand
+                if acc_var is not None:
+                    body_reg = b.begin_region(
+                        REG_THETA_BODY, reg, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask, rank_witness=1
+                    )
+                    body_env = dict(cur_env)
+                    body_env[acc_var] = b.add_node(body_reg, OP_LOOP_ACC)
+                    body_env[idx_nm] = b.add_node(body_reg, OP_LOOP_IDX)
+                    emit_stmts(body_reg, b_stmts, body_env)
+                    b.end_region(body_reg, body_env[acc_var])
+                    cur_env[acc_var] = b.add_node(reg, OP_THETA, lhs=cur_env[acc_var], rhs=cnt_ref, aux=body_reg)
+                    continue
                 raise ValueError("unsupported general ForStmt body in Clang AST tap")
             elif sk == "ReturnStmt":
                 r_in = st.get("inner") or []
@@ -559,6 +592,26 @@ def tap_clang_ast_to_capsule_v3(
             else:
                 raise ValueError(f"unsupported Clang AST stmt kind `{sk}`")
         return ret_ref
+
+    # Pre-compile 1-arg scalar helpers BEFORE entry lambda so `helper_reg < entry_reg`
+    for hname in helper_order:
+        hdecl = fn_defs[hname]
+        hparams = [c for c in hdecl.get("inner", []) if c.get("kind") == "ParmVarDecl"]
+        hbody = next((c for c in hdecl.get("inner", []) if c.get("kind") == "CompoundStmt"), None)
+        if len(hparams) != 1 or hbody is None:
+            raise ValueError(f"helper `{hname}` must take exactly 1 scalar parameter")
+        hreg = b.begin_region(REG_LAMBDA, mem_rw_mask=0, mem_ro_mask=0)
+        henv: Dict[str, NodeRef] = {str(hparams[0]["name"]): b.add_node(hreg, OP_PARAM, lhs=0)}
+        hret = emit_stmts(hreg, hbody.get("inner") or [], henv)
+        if hret is None:
+            hret = b.add_node(hreg, OP_CONST_I64, imm=0)
+        b.end_region(hreg, hret)
+        compiled_helpers[hname] = hreg
+
+    root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
+    env: Dict[str, NodeRef] = {}
+    for pname, pidx in scalar_params.items():
+        env[pname] = b.add_node(root, OP_PARAM, lhs=pidx)
 
     final_ref = emit_stmts(root, body_stmt.get("inner") or [], env)
     if final_ref is None:

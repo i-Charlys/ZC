@@ -845,15 +845,20 @@ def render_capsule_v3_as_zc(blob: bytes, *, fn_name: str = "capsule_entry") -> s
     """Project a sealed binary `ZcCapsule v3` back into canonical ZC source (`--strict-syntax` & `fmt --check`)."""
     dec = decode_capsule_v3(blob)
     lines: List[str] = []
-    if dec.link_section:
-        lines.append(f'#[link_section(section = "{dec.link_section}")]')
 
-    params_sig: List[str] = [f"p{i}: i64" for i in range(dec.param_count)]
-    for m in range(dec.mem_region_count):
-        params_sig.append(f"r{m}: i64[]")
-    lines.append(f"fn {fn_name}({', '.join(params_sig)}) -> i64 {{")
+    helper_lambdas = [
+        ridx for ridx, rg in enumerate(dec.regions)
+        if rg[0] == REG_LAMBDA and ridx != dec.entry_region
+    ]
 
-    def emit_region(reg_idx: int, indent: str, acc_expr: str = "0i64", idx_expr: str = "0i64") -> str:
+    def emit_region(
+        reg_idx: int,
+        indent: str,
+        acc_expr: str = "0i64",
+        idx_expr: str = "0i64",
+        *,
+        is_helper: bool = False,
+    ) -> str:
         rg = dec.regions[reg_idx]
         start = rg[2]
         cnt = rg[3]
@@ -862,7 +867,10 @@ def render_capsule_v3_as_zc(blob: bytes, *, fn_name: str = "capsule_entry") -> s
             op, rid, lhs, rhs, aux, imm, _own, nflags = dec.nodes[i]
             v = f"v{i}"
             if op == OP_PARAM:
-                lines.append(f"{indent}{v}: i64 := p{lhs}")
+                if is_helper:
+                    lines.append(f"{indent}{v}: i64 := p0")
+                else:
+                    lines.append(f"{indent}{v}: i64 := p{lhs}")
             elif op == OP_CONST_I64:
                 lines.append(f"{indent}{v}: i64 := {imm}i64")
             elif op == OP_LOOP_ACC:
@@ -908,17 +916,17 @@ def render_capsule_v3_as_zc(blob: bytes, *, fn_name: str = "capsule_entry") -> s
             elif op == OP_GAMMA:
                 lines.append(f"{indent}{v}: i64 := 0i64")
                 lines.append(f"{indent}if v{lhs} != 0i64 {{")
-                t_res = emit_region(rhs, indent + "    ", acc_expr, idx_expr)
+                t_res = emit_region(rhs, indent + "    ", acc_expr, idx_expr, is_helper=is_helper)
                 lines.append(f"{indent}    {v} = {t_res}")
                 lines.append(f"{indent}}} else {{")
-                e_res = emit_region(aux, indent + "    ", acc_expr, idx_expr)
+                e_res = emit_region(aux, indent + "    ", acc_expr, idx_expr, is_helper=is_helper)
                 lines.append(f"{indent}    {v} = {e_res}")
                 lines.append(f"{indent}}}")
             elif op == OP_THETA:
                 lines.append(f"{indent}{v}: i64 := v{lhs}")
                 lines.append(f"{indent}it_{i}: i64 := 0i64")
                 lines.append(f"{indent}while it_{i} < v{rhs} {{")
-                b_res = emit_region(aux, indent + "    ", v, f"it_{i}")
+                b_res = emit_region(aux, indent + "    ", v, f"it_{i}", is_helper=is_helper)
                 lines.append(f"{indent}    {v} = {b_res}")
                 lines.append(f"{indent}    it_{i} = it_{i} + 1i64")
                 lines.append(f"{indent}}}")
@@ -957,11 +965,24 @@ def render_capsule_v3_as_zc(blob: bytes, *, fn_name: str = "capsule_entry") -> s
                 else:
                     lines.append(f"{indent}{v}: i64 := {imm}i64")
             elif op == OP_LAMBDA_CALL:
-                lines.append(f"{indent}{v}: i64 := v{lhs}")
+                lines.append(f"{indent}{v}: i64 := _cap3_fn_{aux}(v{lhs})")
             else:
                 lines.append(f"{indent}{v}: i64 := 0i64")
         return f"v{res_node}"
 
+    for hidx in helper_lambdas:
+        lines.append(f"fn _cap3_fn_{hidx}(p0: i64) -> i64 {{")
+        hres = emit_region(hidx, "    ", is_helper=True)
+        lines.append(f"    return {hres}")
+        lines.append("}")
+        lines.append("")
+
+    if dec.link_section:
+        lines.append(f'#[link_section(section = "{dec.link_section}")]')
+    params_sig: List[str] = [f"p{i}: i64" for i in range(dec.param_count)]
+    for m in range(dec.mem_region_count):
+        params_sig.append(f"r{m}: i64[]")
+    lines.append(f"fn {fn_name}({', '.join(params_sig)}) -> i64 {{")
     res_name = emit_region(dec.entry_region, "    ")
     lines.append(f"    return {res_name}")
     lines.append("}")

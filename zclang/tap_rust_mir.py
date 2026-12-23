@@ -37,6 +37,7 @@ from zclang.capsule_v3 import (
     OP_CMP_LT,
     OP_CONST_I64,
     OP_GAMMA,
+    OP_LAMBDA_CALL,
     OP_LOOP_ACC,
     OP_LOOP_AFFINE_CLOSED,
     OP_LOOP_IDX,
@@ -156,6 +157,18 @@ def _bb_num(bb: str) -> int:
     return int(bb[2:]) if bb.startswith("bb") else 0
 
 
+def _parse_all_mir_functions(mir_text: str) -> Dict[str, RustMirFunction]:
+    fns: Dict[str, RustMirFunction] = {}
+    sig_re = re.compile(r"^\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)")
+    for ln in mir_text.splitlines():
+        m = sig_re.match(ln)
+        if m:
+            nm = m.group(1)
+            if nm not in fns:
+                fns[nm] = _parse_mir_function(mir_text, nm)
+    return fns
+
+
 def _parse_operand(tok: str) -> Tuple[str, str]:
     tok = tok.strip()
     m = re.match(r"^(?:copy|move)\s+(.+)$", tok)
@@ -253,6 +266,11 @@ def _sym_eval_block(
             rid, _w = mem_map[base_l]
             sym[dst] = ("load", rid, get_op(ldm.group(2)))
             continue
+        # Cast: `copy _6 as usize (IntToInt)`
+        cm_cast = re.match(r"^(?:copy|move)\s+(.+?)\s+as\s+[iu](?:size|\d+)\s+\([^)]+\)$", rhs)
+        if cm_cast:
+            sym[dst] = get_op(cm_cast.group(1))
+            continue
         # wrapping_* call: `core::num::<impl i64>::wrapping_mul(move _11, const 3_i64) -> [return: bb3, ...]`
         wm = re.match(
             r"^core::num::<impl [iu]\d+>::wrapping_(add|sub|mul)\(([^,]+),\s*([^)]+)\)\s*->\s*\[return:\s*(bb\d+)",
@@ -262,6 +280,12 @@ def _sym_eval_block(
             op_name = {"add": "add", "sub": "sub", "mul": "mul"}[wm.group(1)]
             sym[dst] = (op_name, get_op(wm.group(2)), get_op(wm.group(3)))
             goto_bb = wm.group(4)
+            break
+        # 1-arg helper function call: `mix_key(move _x) -> [return: bbN, ...]`
+        fcm = re.match(r"^([A-Za-z_][A-Za-z0-9_:]*)\(([^,)]+)\)\s*->\s*\[return:\s*(bb\d+)", rhs)
+        if fcm and not fcm.group(1).startswith("core::"):
+            sym[dst] = ("call", fcm.group(1), get_op(fcm.group(2)))
+            goto_bb = fcm.group(3)
             break
         # Binary ops (incl. overflow-checked)
         bm = re.match(
@@ -375,7 +399,26 @@ def tap_rust_mir_to_capsule_v3(
         raise RuntimeError(
             f"rustc MIR emit failed ({proc.returncode}):\n{proc.stderr.decode('utf-8', errors='replace')}"
         )
-    mir = _parse_mir_function(proc.stdout.decode("utf-8"), fn_name)
+    mir_text = proc.stdout.decode("utf-8")
+    all_fns = _parse_all_mir_functions(mir_text)
+    if fn_name not in all_fns:
+        raise ValueError(f"Rust MIR function `{fn_name}` not found")
+    mir = all_fns[fn_name]
+
+    def _find_mir_callees(fn_obj: RustMirFunction, out_order: List[str], seen: set[str]) -> None:
+        call_re = re.compile(r"=\s*([A-Za-z_][A-Za-z0-9_]*)\([^,)]+\)\s*->\s*\[return:")
+        for bstmts in fn_obj.blocks.values():
+            for st in bstmts:
+                cm = call_re.search(st)
+                if cm:
+                    cn = cm.group(1)
+                    if cn in all_fns and cn != fn_name and cn not in seen:
+                        seen.add(cn)
+                        _find_mir_callees(all_fns[cn], out_order, seen)
+                        out_order.append(cn)
+
+    helper_order: List[str] = []
+    _find_mir_callees(mir, helper_order, set())
 
     scalar_params: Dict[str, int] = {}
     mem_map: Dict[str, Tuple[int, bool]] = {}
@@ -414,12 +457,8 @@ def tap_rust_mir_to_capsule_v3(
     )
     b.flags |= FLAG_RUST_MIR_PROVEN
 
-    root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
-    env: Dict[str, NodeRef] = {}
-    for lid, pidx in scalar_params.items():
-        env[lid] = b.add_node(root, OP_PARAM, lhs=pidx)
-
     affine_collapsed = False
+    compiled_helpers: Dict[str, int] = {}
 
     def emit_sym(reg: int, expr: Any, cur_env: Dict[str, NodeRef]) -> NodeRef:
         if mod_prime == 0:
@@ -439,6 +478,12 @@ def tap_rust_mir_to_capsule_v3(
         if tag == "load":
             idx_r = emit_sym(reg, expr[2], cur_env)
             return b.add_node(reg, OP_MEM_LOAD, region_id=int(expr[1]), lhs=idx_r)
+        if tag == "call":
+            cname = str(expr[1])
+            if cname not in compiled_helpers:
+                raise ValueError(f"unresolved Rust MIR helper `{cname}`")
+            arg_r = emit_sym(reg, expr[2], cur_env)
+            return b.add_node(reg, OP_LAMBDA_CALL, lhs=arg_r, aux=compiled_helpers[cname])
         op_map = {
             "add": OP_ADD,
             "sub": OP_SUB,
@@ -458,6 +503,26 @@ def tap_rust_mir_to_capsule_v3(
             r = emit_sym(reg, expr[2], cur_env)
             return b.add_node(reg, op_map[tag], lhs=l, rhs=r)
         raise ValueError(f"unsupported MIR symbolic expr `{tag}`")
+
+    # Pre-compile 1-arg scalar helpers BEFORE entry lambda so `helper_reg < entry_reg`
+    for hname in helper_order:
+        hmir = all_fns[hname]
+        if len(hmir.params) != 1:
+            raise ValueError(f"Rust helper `{hname}` must take exactly 1 scalar parameter")
+        hreg = b.begin_region(REG_LAMBDA, mem_rw_mask=0, mem_ro_mask=0)
+        hlid = hmir.params[0][0]
+        henv: Dict[str, NodeRef] = {hlid: b.add_node(hreg, OP_PARAM, lhs=0)}
+        hsym: Dict[str, Any] = {hlid: ("var", hlid)}
+        hs, _hstores, _hn, _hsw, htk = _collect_linear_chain(hmir, "bb0", set(), hsym, {})
+        if htk != "return":
+            raise ValueError(f"Rust helper `{hname}` must be single-path straight-line")
+        b.end_region(hreg, emit_sym(hreg, hs["_0"], henv))
+        compiled_helpers[hname] = hreg
+
+    root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
+    env: Dict[str, NodeRef] = {}
+    for lid, pidx in scalar_params.items():
+        env[lid] = b.add_node(root, OP_PARAM, lhs=pidx)
 
     # Walk structured MIR regions from bb0
     sym_state: Dict[str, Any] = {lid: ("var", lid) for lid in scalar_params}
@@ -485,7 +550,7 @@ def tap_rust_mir_to_capsule_v3(
         _b_sym, b_stores, back_bb, b_sw, _b_tk = _collect_linear_chain(
             mir, oth_bb, {cur_bb, zero_bb}, probe_sym, mem_map
         )
-        if back_bb == cur_bb and b_sw is None and not b_stores:
+        if back_bb == cur_bb and b_sw is None:
             # Structured loop! Match `cond_expr == ('lt', idx_expr, count_expr)`
             if cond_expr[0] != "lt":
                 raise ValueError(f"unsupported MIR loop predicate `{cond_expr}`")
@@ -512,7 +577,7 @@ def tap_rust_mir_to_capsule_v3(
             init_ref = emit_sym(root, sym_state[acc_local], env)
             b.req_caps |= PERM_LOOP_THETA
 
-            aff = _match_sym_affine(_b_sym[acc_local], acc_local)
+            aff = _match_sym_affine(_b_sym[acc_local], acc_local) if not b_stores else None
             if aff is not None:
                 a_val, b_val = aff
                 b.req_caps |= PERM_POW_ASSOC
@@ -526,12 +591,26 @@ def tap_rust_mir_to_capsule_v3(
                 )
                 affine_collapsed = True
             else:
+                # Hoist immutable loop-invariant locals (e.g. `seed = mix_key(x)`) into `root` once
+                for k, v in list(sym_state.items()):
+                    if k not in env and k != acc_local and k != idx_local and k in mir.debug_names:
+                        if isinstance(v, tuple) and v[0] != "lt":
+                            env[k] = emit_sym(root, v, env)
+                            sym_state[k] = ("var", k)
                 body_reg = b.begin_region(
                     REG_THETA_BODY, root, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask, rank_witness=1
                 )
                 body_env = dict(env)
                 body_env[acc_local] = b.add_node(body_reg, OP_LOOP_ACC)
                 body_env[idx_local] = b.add_node(body_reg, OP_LOOP_IDX)
+                for rid, idx_e, val_e in b_stores:
+                    b.add_node(
+                        body_reg,
+                        OP_MEM_STORE,
+                        region_id=rid,
+                        lhs=emit_sym(body_reg, idx_e, body_env),
+                        rhs=emit_sym(body_reg, val_e, body_env),
+                    )
                 next_acc = emit_sym(body_reg, _b_sym[acc_local], body_env)
                 b.end_region(body_reg, next_acc)
                 res_ref = b.add_node(root, OP_THETA, lhs=init_ref, rhs=cnt_ref, aux=body_reg)

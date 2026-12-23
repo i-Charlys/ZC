@@ -108,11 +108,61 @@ def sovereign_kernel(x, n, dst, src):
         return acc + 1
 """
 
+GNU_C_MULTIFN_SLICE = r"""
+static long long mix_key(long long k) {
+    return (k * 5) ^ 19;
+}
+
+__attribute__((section(".sched.text")))
+long long slice_pipeline(
+    long long x,
+    long long n,
+    long long * restrict dst,
+    const long long * restrict src
+) {
+    long long seed = mix_key(x);
+    long long acc = seed;
+    for (long long i = 0; i < n; ++i) {
+        long long v = src[i] * 3 + seed;
+        dst[i] = v;
+        acc = acc ^ v;
+    }
+    if (__builtin_expect(n > 0, 1)) {
+        return acc;
+    } else {
+        return seed + 1;
+    }
+}
+"""
+
+RUST_MULTIFN_SLICE = r"""
+fn mix_key(k: i64) -> i64 {
+    k.wrapping_mul(5) ^ 19
+}
+
+pub fn slice_pipeline(x: i64, n: i64, dst: &mut [i64], src: &[i64]) -> i64 {
+    let seed: i64 = mix_key(x);
+    let mut acc: i64 = seed;
+    let mut i: i64 = 0;
+    while i < n {
+        let v: i64 = src[i as usize].wrapping_mul(3).wrapping_add(seed);
+        dst[i as usize] = v;
+        acc = acc ^ v;
+        i = i.wrapping_add(1);
+    }
+    if n > 0 {
+        acc
+    } else {
+        seed.wrapping_add(1)
+    }
+}
+"""
+
 C_UNIFIED_RUNNER = r"""
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #  define _GNU_SOURCE
 #endif
-#include "zc_capsule_v3.h"
+#include "zc_capsule_v3_native.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -143,6 +193,60 @@ int main(int argc, char **argv) {
         free(cbuf);
         printf("OPAQUE_RC:%d\n", rc);
         return (rc == 8) ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "native_slice") == 0) {
+        size_t clen = 0u;
+        uint8_t *cbuf = load_file(argv[2], &clen);
+        int64_t x = strtoll(argv[3], NULL, 10);
+        int64_t n = 16;
+        const char *p_dst = "/tmp/zc_unify_nat_dst.zclf";
+        const char *p_src = "/tmp/zc_unify_nat_src.zclf";
+        remove(p_dst);
+        remove(p_src);
+        ZcLivingFiber f_dst, f_src;
+        assert(zc_living_open_region(&f_dst, p_dst, 64u, 8u, 34u));
+        assert(zc_living_open_region(&f_src, p_src, 64u, 8u, 35u));
+        int64_t *dst_p = NULL, *src_p = NULL;
+        size_t dst_l = 0u, src_l = 0u;
+        assert(zc_living_i64_view(&f_dst, &dst_p, &dst_l));
+        assert(zc_living_i64_view(&f_src, &src_p, &src_l));
+        for (int64_t i = 0; i < n; ++i) {
+            int64_t sv = i * 7 + 3;
+            memcpy((uint8_t *)(void *)src_p + (size_t)i * 8u, &sv, 8u);
+        }
+        uint32_t perms = ZCVID_CAP3_PERM_ARITH | ZCVID_CAP3_PERM_FIBER |
+                         ZCVID_CAP3_PERM_POW_ASSOC | ZCVID_CAP3_PERM_DUALMAP_RX |
+                         ZCVID_CAP3_PERM_LOOP_THETA | ZCVID_CAP3_PERM_BRANCH_GAMMA |
+                         ZCVID_CAP3_PERM_MEM_REGION | ZCVID_CAP3_PERM_SILICON_OP |
+                         ZCVID_CAP3_PERM_EGRAPH_CERT;
+        ZcDualCodeArena dual;
+        assert(zc_dual_arena_init(&dual, zc_sov_page_size()));
+        ZcCap3NativeFn nfn = NULL;
+        assert(zc_cap3_compile_native(cbuf, clen, perms, ZCVID_CAP3_EFF_BARRIER, &dual, &nfn, NULL) == 0);
+        ZcCap3EvalCtx ctx;
+        zc_cap3_ctx_init(&ctx, perms, ZCVID_CAP3_EFF_BARRIER);
+        ctx.params[0] = x;
+        ctx.params[1] = n;
+        ctx.regions[0] = zc_cap3_mem_from_living(&f_dst, true, NULL);
+        ctx.regions[1] = zc_cap3_mem_from_living(&f_src, false, NULL);
+        ctx.region_count = 2u;
+        int64_t r_ev = 0, r_nat = 0;
+        assert(zc_cap3_eval(cbuf, clen, &ctx, &r_ev) == 0);
+        int64_t d_ev = 0, d_nat = 0;
+        memcpy(&d_ev, (uint8_t *)(void *)dst_p + 15u * 8u, 8u);
+        memset(dst_p, 0, (size_t)n * 8u);
+        assert(zc_cap3_exec_native(nfn, cbuf, clen, &ctx, &r_nat) == 0);
+        memcpy(&d_nat, (uint8_t *)(void *)dst_p + 15u * 8u, 8u);
+        assert(r_ev == r_nat && d_ev == d_nat);
+        printf("NAT_RET:%lld:DST15:%lld\n", (long long)r_nat, (long long)d_nat);
+        zc_dual_arena_free(&dual);
+        zc_living_close(&f_dst);
+        zc_living_close(&f_src);
+        remove(p_dst);
+        remove(p_src);
+        free(cbuf);
+        return 0;
     }
 
     size_t clen = 0u;
@@ -335,6 +439,61 @@ class TestCapsuleV3Taps(unittest.TestCase):
         r_blob = tap_rust_mir_to_capsule_v3(RUST_KERNEL, "sovereign_kernel").capsule_bytes
         with tempfile.TemporaryDirectory() as td:
             for label, blob in (("clang_lens", c_blob), ("rust_lens", r_blob)):
+                rendered = render_capsule_v3_as_zc(blob, fn_name=label)
+                out_zc = Path(td).joinpath(f"{label}.zc")
+                out_zc.write_text(rendered, encoding="utf-8")
+                chk = subprocess.run(
+                    [zc_bin, "--strict-syntax", "--check-only", str(out_zc)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(chk.returncode, 0, f"{label}:\n{rendered}\n{chk.stdout}{chk.stderr}")
+                fmt = subprocess.run(
+                    [zc_bin, "fmt", "--check", str(out_zc)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(fmt.returncode, 0, f"{label} fmt:\n{rendered}\n{fmt.stdout}{fmt.stderr}")
+
+    def test_multifn_slice_loop_native_dualmap_and_lens(self) -> None:
+        c_res = tap_clang_ast_to_capsule_v3(GNU_C_MULTIFN_SLICE, "slice_pipeline")
+        r_res = tap_rust_mir_to_capsule_v3(RUST_MULTIFN_SLICE, "slice_pipeline")
+        self.assertEqual(c_res.link_section, ".sched.text")
+        self.assertEqual(r_res.rw_regions, ("dst",))
+        self.assertEqual(r_res.ro_regions, ("src",))
+
+        seed = (11 * 5) ^ 19
+        exp_acc = seed
+        exp_d15 = 0
+        for i in range(16):
+            v = (i * 7 + 3) * 3 + seed
+            exp_d15 = v
+            exp_acc ^= v
+
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+        with tempfile.TemporaryDirectory() as td:
+            c_src = Path(td).joinpath("runner.c")
+            c_src.write_text(C_UNIFIED_RUNNER, encoding="utf-8")
+            exe_o3 = Path(td).joinpath("runner_o3")
+            exe_ub = Path(td).joinpath("runner_ub")
+            for exe, extra in (
+                (exe_o3, ["-O3"]),
+                (exe_ub, ["-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-Wpedantic"]),
+            ):
+                comp = subprocess.run(
+                    ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", *extra, f"-I{ZC_ROOT.joinpath('csrc')}", str(c_src), "-o", str(exe)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+
+            for label, blob in (("clang_slice", c_res.capsule_bytes), ("rust_slice", r_res.capsule_bytes)):
+                cf = Path(td).joinpath(f"{label}.zcv3")
+                cf.write_bytes(blob)
+                for exe in (exe_o3, exe_ub):
+                    run = subprocess.run(
+                        [str(exe), "native_slice", str(cf), "11"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(run.returncode, 0, f"{label}: {run.stdout}{run.stderr}")
+                    self.assertEqual(run.stdout.strip(), f"NAT_RET:{exp_acc}:DST15:{exp_d15}", label)
                 rendered = render_capsule_v3_as_zc(blob, fn_name=label)
                 out_zc = Path(td).joinpath(f"{label}.zc")
                 out_zc.write_text(rendered, encoding="utf-8")
