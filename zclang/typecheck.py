@@ -1046,6 +1046,7 @@ class TypeChecker:
         self.table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = {}
         self.silicon_ops: Dict[str, Dict[str, Any]] = {}
         self.sovereign_fns: Dict[str, Dict[str, Any]] = {}
+        self.holographic_laws: Dict[str, Dict[str, Any]] = {}
         self.warnings: List[Diagnostic] = []
         self.errors: ErrorCollector = ErrorCollector(max_errors=50)
         self.holes: List[HoleInfo] = []
@@ -1532,6 +1533,7 @@ class TypeChecker:
             table_move_state_calls=self.table_move_state_calls,
             silicon_ops=self.silicon_ops,
             sovereign_fns=self.sovereign_fns,
+            holographic_laws=self.holographic_laws,
         )
         from dataclasses import replace as _dc_replace
         from zclang.dyn_lattice import check_program_dyn_lattice
@@ -2844,6 +2846,7 @@ class TypeChecker:
 
         self._validate_link_section_attrs(fdef.attrs, f"function `{fdef.name}`")
         self._validate_sovereign_attrs(fdef, params, ret_ty)
+        self._validate_holographic_attrs(fdef, params, ret_ty)
 
         fn_ty = FnTy(params=tuple(p.ty for p in params), return_type=ret_ty)
         return FnTypeInfo(
@@ -2945,6 +2948,121 @@ class TypeChecker:
             "fn_name": fdef.name,
             "param_count": sum(1 for p in params if p.ty == I64_TY),
             "mem_region_count": sum(1 for p in params if isinstance(p.ty, SliceTy)),
+        }
+
+    def _validate_holographic_attrs(
+        self, fdef: FnDef, params: Sequence[FnParamInfo], ret_ty: Type
+    ) -> None:
+        """Validate `#[holographic_law(...)]`, `#[entropy_event]`, and `#[holographic_observer]` (`E5406`)."""
+        _ = params, ret_ty
+        law_attrs = [a for a in fdef.attrs if a.name == "holographic_law"]
+        ev_attrs = [a for a in fdef.attrs if a.name == "entropy_event"]
+        obs_attrs = [a for a in fdef.attrs if a.name == "holographic_observer"]
+        if not law_attrs and not ev_attrs and not obs_attrs:
+            return
+        if len(law_attrs) > 1:
+            raise ZcError.single(
+                code="E5406",
+                message=f"function `{fdef.name}` cannot have multiple `#[holographic_law]` attributes",
+                span=law_attrs[1].span,
+            )
+        if len(ev_attrs) > 1:
+            raise ZcError.single(
+                code="E5406",
+                message=f"function `{fdef.name}` cannot have multiple `#[entropy_event]` attributes",
+                span=ev_attrs[1].span,
+            )
+        if len(obs_attrs) > 1:
+            raise ZcError.single(
+                code="E5406",
+                message=f"function `{fdef.name}` cannot have multiple `#[holographic_observer]` attributes",
+                span=obs_attrs[1].span,
+            )
+        roles = int(bool(law_attrs)) + int(bool(ev_attrs)) + int(bool(obs_attrs))
+        if roles > 1:
+            span = (law_attrs + ev_attrs + obs_attrs)[0].span
+            raise ZcError.single(
+                code="E5406",
+                message=(
+                    f"function `{fdef.name}` cannot combine multiple holographic role attributes "
+                    "(`#[holographic_law]`, `#[entropy_event]`, `#[holographic_observer]`)"
+                ),
+                span=span,
+                hint="assign exactly one holographic role per function",
+            )
+        if ev_attrs:
+            if ev_attrs[0].args:
+                raise ZcError.single(
+                    code="E5406",
+                    message=f"`#[entropy_event]` on `{fdef.name}` does not accept arguments",
+                    span=ev_attrs[0].span,
+                )
+            self.holographic_laws[fdef.name] = {
+                "fn_name": fdef.name,
+                "role": "entropy_event",
+                "regime": "event",
+                "c_sim": 0,
+            }
+            return
+        if obs_attrs:
+            if obs_attrs[0].args:
+                raise ZcError.single(
+                    code="E5406",
+                    message=f"`#[holographic_observer]` on `{fdef.name}` does not accept arguments",
+                    span=obs_attrs[0].span,
+                )
+            self.holographic_laws[fdef.name] = {
+                "fn_name": fdef.name,
+                "role": "holographic_observer",
+                "regime": "observe",
+                "c_sim": 0,
+            }
+            return
+
+        la = law_attrs[0]
+        allowed_keys = {"regime", "c_sim"}
+        valid_regimes = ("semigroup", "abelian", "lightcone", "collapse")
+        regime_s: Optional[str] = None
+        c_sim = 0
+        for arg in la.args:
+            if arg.key is None or arg.key not in allowed_keys:
+                raise ZcError.single(
+                    code="E5406",
+                    message=f"unknown `#[holographic_law]` argument `{arg.key or arg.value}` on `{fdef.name}`",
+                    span=arg.span,
+                    hint="allowed keys: regime, c_sim",
+                )
+            if arg.key == "regime":
+                if not isinstance(arg.value, str) or arg.value.lower() not in valid_regimes:
+                    raise ZcError.single(
+                        code="E5406",
+                        message=(
+                            f"invalid `#[holographic_law]` regime `{arg.value}` on `{fdef.name}` "
+                            "(expected \"semigroup\", \"abelian\", \"lightcone\", or \"collapse\")"
+                        ),
+                        span=arg.span,
+                    )
+                regime_s = arg.value.lower()
+            elif arg.key == "c_sim":
+                if isinstance(arg.value, bool) or not isinstance(arg.value, int) or arg.value < 0:
+                    raise ZcError.single(
+                        code="E5406",
+                        message=f"`#[holographic_law(c_sim = N)]` on `{fdef.name}` requires a non-negative integer",
+                        span=arg.span,
+                    )
+                c_sim = arg.value
+        if regime_s is None:
+            raise ZcError.single(
+                code="E5406",
+                message=f"`#[holographic_law]` on `{fdef.name}` requires `regime = \"...\"`",
+                span=la.span,
+                hint="specify regime = \"semigroup\", \"abelian\", \"lightcone\", or \"collapse\"",
+            )
+        self.holographic_laws[fdef.name] = {
+            "fn_name": fdef.name,
+            "role": "holographic_law",
+            "regime": regime_s,
+            "c_sim": c_sim,
         }
 
     # ------------------------------------------------------------------

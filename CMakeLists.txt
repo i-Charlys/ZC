@@ -96,7 +96,8 @@ foreach(t IN ITEMS
     test_frame_sync_v1
     test_late_reproj_v2
     test_nnue_q20
-    test_blackbox_pacer_mmu)
+    test_blackbox_pacer_mmu
+    test_holographic_eval)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -134,7 +135,8 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_clifford_vq" OR t STREQUAL "test_leech_vq"
        OR t STREQUAL "test_walsh_delsarte"
        OR t STREQUAL "test_frame_sync_v1" OR t STREQUAL "test_late_reproj_v2"
-       OR t STREQUAL "test_nnue_q20" OR t STREQUAL "test_blackbox_pacer_mmu")
+       OR t STREQUAL "test_nnue_q20" OR t STREQUAL "test_blackbox_pacer_mmu"
+       OR t STREQUAL "test_holographic_eval")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()

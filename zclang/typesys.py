@@ -808,6 +808,7 @@ class TypedProgram:
     dyn_lattice_summary: Dict[str, int] = field(default_factory=dict)
     silicon_ops: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     sovereign_fns: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    holographic_laws: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)

@@ -1,0 +1,140 @@
+// std/holographic.zc — ZC 0.01% Holographic Lazy Semigroup Evaluator Helpers
+//
+// Canonical ZC syntax (zero floats, zero heap allocation, overflow-safe exact integer math).
+// Mirrors `lean4/ZcvidHolographicEvalProof.lean` and `csrc/zc_holographic_eval.h`.
+
+cimport "zc_holographic_eval.h"
+
+pub const HOLO_REGIME_SEMIGROUP: u16 := 0u16
+pub const HOLO_REGIME_ABELIAN: u16 := 1u16
+pub const HOLO_REGIME_LIGHTCONE: u16 := 2u16
+pub const HOLO_REGIME_COLLAPSE: u16 := 3u16
+
+pub fn holo_add_mod(a: u64, b: u64, m: u64) -> u64 {
+    if m == 0u64 {
+        return a +% b
+    }
+    x := a % m
+    y := b % m
+    if x >= m - y {
+        return x - (m - y)
+    }
+    return x + y
+}
+
+pub fn holo_mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    if m == 0u64 {
+        return a *% b
+    }
+    x := a % m
+    y := b % m
+    if m <= 0xFFFFFFFFu64 {
+        return (x *% y) % m
+    }
+    res := 0u64
+    for _step in 0..64 {
+        if y == 0u64 {
+            stop
+        }
+        if (y & 1u64) != 0u64 {
+            res = holo_add_mod(res, x, m)
+        }
+        x = holo_add_mod(x, x, m)
+        y = y >> 1u64
+    }
+    return res
+}
+
+pub fn holo_pow_mod(base: u64, exp: u64, m: u64) -> u64 {
+    if m == 1u64 {
+        return 0u64
+    }
+    res := 1u64
+    b := base
+    if m != 0u64 {
+        b = base % m
+    }
+    e := exp
+    for _step in 0..64 {
+        if e == 0u64 {
+            stop
+        }
+        if (e & 1u64) != 0u64 {
+            res = holo_mul_mod(res, b, m)
+        }
+        e = e >> 1u64
+        if e != 0u64 {
+            b = holo_mul_mod(b, b, m)
+        }
+    }
+    return res
+}
+
+// O(log dt) exact affine semigroup jump for x_{t+1} = (a * x_t + b) mod m.
+pub fn holo_affine_jump_mod(x0: u64, a: u64, b: u64, dt: u64, m: u64) -> u64 {
+    if m == 1u64 {
+        return 0u64
+    }
+    res_a := 1u64
+    res_b := 0u64
+    cur_a := a
+    cur_b := b
+    if m != 0u64 {
+        cur_a = a % m
+        cur_b = b % m
+    }
+    e := dt
+    for _step in 0..64 {
+        if e == 0u64 {
+            stop
+        }
+        if (e & 1u64) != 0u64 {
+            res_b = holo_add_mod(holo_mul_mod(cur_a, res_b, m), cur_b, m)
+            res_a = holo_mul_mod(cur_a, res_a, m)
+        }
+        e = e >> 1u64
+        if e != 0u64 {
+            cur_b = holo_add_mod(holo_mul_mod(cur_a, cur_b, m), cur_b, m)
+            cur_a = holo_mul_mod(cur_a, cur_a, m)
+        }
+    }
+    return holo_add_mod(holo_mul_mod(res_a, x0, m), res_b, m)
+}
+
+pub fn holo_abelian_merge(base: i64, d1: i64, d2: i64) -> i64 {
+    return (base +% d1) +% d2
+}
+
+pub fn holo_abelian_retract(val: i64, delta: i64) -> i64 {
+    return val -% delta
+}
+
+pub fn holo_in_past_lightcone(obs_x: i64, obs_t: u64, ev_x: i64, ev_t: u64, c_sim: u64) -> bool {
+    if ev_t > obs_t {
+        return false
+    }
+    dt := obs_t - ev_t
+    dist := 0u64
+    if obs_x >= ev_x {
+        dist = (obs_x as u64) -% (ev_x as u64)
+    } else {
+        dist = (ev_x as u64) -% (obs_x as u64)
+    }
+    if c_sim == 0u64 {
+        return dist == 0u64
+    }
+    // Overflow-safe check: dist <= c_sim * dt <=> dist / c_sim <= dt (with ceiling).
+    q := dist / c_sim
+    r := dist % c_sim
+    if r != 0u64 {
+        return q < dt
+    }
+    return q <= dt
+}
+
+pub fn holo_causal_rank_lt(t_a: u64, id_a: u32, t_b: u64, id_b: u32) -> bool {
+    if t_a != t_b {
+        return t_a < t_b
+    }
+    return id_a < id_b
+}
