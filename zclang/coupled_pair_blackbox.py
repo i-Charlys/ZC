@@ -26,24 +26,12 @@ MOD_NTT = 998_244_353
 ZC_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSRC_DIR = os.path.join(ZC_ROOT, "csrc")
 
-
-def _load_simplifier():
-    path = os.path.join(ZC_ROOT, "zclang", "loop_pair_simplifier.py")
-    spec = importlib.util.spec_from_file_location("loop_pair_simplifier", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-simp = _load_simplifier()
-op, var, ast_size, fmt_expr, simplify_fixpoint = (
-    simp.op,
-    simp.var,
-    simp.ast_size,
-    simp.fmt_expr,
-    simp.simplify_fixpoint,
-)
+try:
+    from zclang.loop_pair_simplifier import ast_size, fmt_expr, op, simplify_fixpoint, var
+except ImportError:
+    if ZC_ROOT not in sys.path:
+        sys.path.insert(0, ZC_ROOT)
+    from zclang.loop_pair_simplifier import ast_size, fmt_expr, op, simplify_fixpoint, var
 
 
 def extract_outer_scale(expr: tuple) -> tuple[int, tuple]:

@@ -428,5 +428,53 @@ def main() -> None:
     print("\nTOUS LES TESTS DE POINT FIXE ONT CONVERGÉ.")
 
 
+def simplify_ir_term_fixpoint(term: Any, *, bitwidth: int = 64) -> Any:
+    """Bridge `loop_pair_simplifier` directly onto `zclang.egraph_opt.IRTerm`."""
+    from zclang.egraph_opt import IRTerm, ir_add, ir_const, ir_mul, ir_neg, ir_sub, ir_var, ir_xor
+
+    def _to_pair(t: IRTerm) -> Any:
+        if t.op == "const":
+            return int(t.value) if t.value is not None else 0
+        if t.op == "var":
+            return var(str(t.name))
+        if t.op == "neg" and len(t.args) == 1:
+            return op("neg", _to_pair(t.args[0]))
+        if t.op in ("add", "sub", "mul", "xor") and len(t.args) == 2:
+            return op(t.op, _to_pair(t.args[0]), _to_pair(t.args[1]))
+        return None
+
+    def _from_pair(e: Any) -> Any:
+        if isinstance(e, int):
+            return ir_const(e, bitwidth=bitwidth)
+        if not isinstance(e, tuple):
+            return None
+        tag = e[0]
+        if tag == "var":
+            return ir_var(str(e[1]))
+        if tag == "neg" and len(e) == 2:
+            a = _from_pair(e[1])
+            return ir_neg(a) if a is not None else None
+        if tag in ("add", "sub", "mul", "xor") and len(e) == 3:
+            l = _from_pair(e[1])
+            r = _from_pair(e[2])
+            if l is None or r is None:
+                return None
+            if tag == "add":
+                return ir_add(l, r)
+            if tag == "sub":
+                return ir_sub(l, r)
+            if tag == "mul":
+                return ir_mul(l, r)
+            return ir_xor(l, r)
+        return None
+
+    pe = _to_pair(term)
+    if pe is None or not isinstance(pe, tuple):
+        return term
+    simp_pe, _ = simplify_fixpoint(pe)
+    out = _from_pair(simp_pe)
+    return out if out is not None else term
+
+
 if __name__ == "__main__":
     main()

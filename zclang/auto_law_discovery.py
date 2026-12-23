@@ -308,12 +308,12 @@ def run_algebra_demo(title: str, gens: dict[str, Mat], word: list[str], loop_n: 
     print(f"Normal form ({len(simp_word):2d} ops): {fmt_signed(scalar, simp_word)}  [EXACT MATCH VERIFIED]")
 
     # Periodic loop collapse: w^{50,000,000}
-    t0 = time.perf_counter()
+    t0 = time.perf_counter_ns()
     pow_orig = mat_pow(orig_mat, loop_n)
     pow_simp = mat_pow(simp_mat, loop_n)
-    t1 = time.perf_counter()
+    t1 = time.perf_counter_ns()
     assert pow_orig == pow_simp
-    print(f"Periodic loop w^{loop_n:,} collapsed in {(t1 - t0) * 1e6:.1f} us  [EXACT]")
+    print(f"Periodic loop w^{loop_n:,} collapsed in {(t1 - t0) // 1000} us  [EXACT]")
 
 
 def main() -> None:

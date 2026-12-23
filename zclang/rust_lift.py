@@ -928,6 +928,24 @@ def verify_rust_lifted_equivalence(
         )
 
 
+def lift_rust_to_capsule_v3(
+    rust_src: str,
+    fn_name: str,
+    *,
+    mod_prime: int = 0,
+    step_budget: int = 1000000000,
+) -> object:
+    """Bridge Rust lifter straight into the sovereign `tap_rust_mir` -> `ZcCapsule v3` pipeline."""
+    from zclang.tap_rust_mir import tap_rust_mir_to_capsule_v3
+
+    return tap_rust_mir_to_capsule_v3(
+        rust_src,
+        fn_name,
+        mod_prime=mod_prime,
+        step_budget=step_budget,
+    )
+
+
 __all__ = [
     "RustLiftError",
     "RustLiftReport",
@@ -936,5 +954,6 @@ __all__ = [
     "format_rust_lift_report",
     "lift_rust_file",
     "lift_rust_source",
+    "lift_rust_to_capsule_v3",
     "verify_rust_lifted_equivalence",
 ]

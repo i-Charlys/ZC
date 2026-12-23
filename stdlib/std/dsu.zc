@@ -15,13 +15,13 @@
 //      - `rdsu_same(parent, a, b)`
 //      - `rdsu_rollback(parent, rank, trail_idx, trail_parent, trail_rank, trail_top, saved_top)`
 
-const DSU_NONE: u32 := 0xFFFFFFFFu32
+pub const DSU_NONE: u32 := 0xFFFFFFFFu32
 
 // =========================================================================
 // 1. Fast Path-Halving DSU (Union by Size, O(alpha(n)) amortized)
 // =========================================================================
 
-fn dsu_init(parent: u32[], size: u32[], n: u32) {
+pub fn dsu_init(parent: u32[], size: u32[], n: u32) {
     lim := u64(n)
     if lim > u64(parent.len) {
         lim = u64(parent.len)
@@ -35,7 +35,7 @@ fn dsu_init(parent: u32[], size: u32[], n: u32) {
     }
 }
 
-fn dsu_find(parent: u32[], x_in: u32) -> u32 {
+pub fn dsu_find(parent: u32[], x_in: u32) -> u32 {
     if u64(x_in) >= u64(parent.len) {
         return DSU_NONE
     }
@@ -53,7 +53,7 @@ fn dsu_find(parent: u32[], x_in: u32) -> u32 {
     return x
 }
 
-fn dsu_union(parent: u32[], size: u32[], a: u32, b: u32) -> u32 {
+pub fn dsu_union(parent: u32[], size: u32[], a: u32, b: u32) -> u32 {
     ra: u32 := dsu_find(parent, a)
     rb: u32 := dsu_find(parent, b)
     if ra == DSU_NONE || rb == DSU_NONE {
@@ -75,7 +75,7 @@ fn dsu_union(parent: u32[], size: u32[], a: u32, b: u32) -> u32 {
     return ra
 }
 
-fn dsu_same(parent: u32[], a: u32, b: u32) -> bool {
+pub fn dsu_same(parent: u32[], a: u32, b: u32) -> bool {
     ra: u32 := dsu_find(parent, a)
     rb: u32 := dsu_find(parent, b)
     if ra == DSU_NONE || rb == DSU_NONE {
@@ -84,7 +84,7 @@ fn dsu_same(parent: u32[], a: u32, b: u32) -> bool {
     return ra == rb
 }
 
-fn dsu_component_size(parent: u32[], size: const u32[], x: u32) -> u32 {
+pub fn dsu_component_size(parent: u32[], size: const u32[], x: u32) -> u32 {
     r: u32 := dsu_find(parent, x)
     if r == DSU_NONE || u64(r) >= u64(size.len) {
         return 0u32
@@ -96,7 +96,7 @@ fn dsu_component_size(parent: u32[], size: const u32[], x: u32) -> u32 {
 // 2. Versioned Rollback DSU (Union by Rank + Undo Trail, O(delta) rollback)
 // =========================================================================
 
-fn rdsu_init(parent: u32[], rank: u32[], n: u32) {
+pub fn rdsu_init(parent: u32[], rank: u32[], n: u32) {
     lim := u64(n)
     if lim > u64(parent.len) {
         lim = u64(parent.len)
@@ -111,7 +111,7 @@ fn rdsu_init(parent: u32[], rank: u32[], n: u32) {
 }
 
 // Read-only O(log n) canonical representative (preserves exact undo history).
-fn rdsu_find(parent: const u32[], x_in: u32) -> u32 {
+pub fn rdsu_find(parent: const u32[], x_in: u32) -> u32 {
     if u64(x_in) >= u64(parent.len) {
         return DSU_NONE
     }
@@ -126,7 +126,7 @@ fn rdsu_find(parent: const u32[], x_in: u32) -> u32 {
     return x
 }
 
-fn rdsu_same(parent: const u32[], a: u32, b: u32) -> bool {
+pub fn rdsu_same(parent: const u32[], a: u32, b: u32) -> bool {
     ra: u32 := rdsu_find(parent, a)
     rb: u32 := rdsu_find(parent, b)
     if ra == DSU_NONE || rb == DSU_NONE {
@@ -137,7 +137,7 @@ fn rdsu_same(parent: const u32[], a: u32, b: u32) -> bool {
 
 // Union by rank with undo-trail recording.
 // Returns the new `trail_top` (unchanged if already merged or out of bounds / trail full).
-fn rdsu_union(
+pub fn rdsu_union(
     parent: u32[],
     rank: u32[],
     trail_idx: u32[],
@@ -182,7 +182,7 @@ fn rdsu_union(
 }
 
 // Restore DSU state exactly back to `saved_top` in O(trail_top - saved_top).
-fn rdsu_rollback(
+pub fn rdsu_rollback(
     parent: u32[],
     rank: u32[],
     trail_idx: const u32[],

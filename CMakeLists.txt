@@ -94,7 +94,9 @@ foreach(t IN ITEMS
     test_leech_vq
     test_walsh_delsarte
     test_frame_sync_v1
-    test_late_reproj_v2)
+    test_late_reproj_v2
+    test_nnue_q20
+    test_blackbox_pacer_mmu)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -131,7 +133,8 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_tree_monoid" OR t STREQUAL "test_trop_lens"
        OR t STREQUAL "test_clifford_vq" OR t STREQUAL "test_leech_vq"
        OR t STREQUAL "test_walsh_delsarte"
-       OR t STREQUAL "test_frame_sync_v1" OR t STREQUAL "test_late_reproj_v2")
+       OR t STREQUAL "test_frame_sync_v1" OR t STREQUAL "test_late_reproj_v2"
+       OR t STREQUAL "test_nnue_q20" OR t STREQUAL "test_blackbox_pacer_mmu")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()
@@ -146,7 +149,12 @@ if(NOT WIN32)
   foreach(t IN ITEMS
       test_memory_arenas
       test_bridge_shm
-      test_plat_state)
+      test_plat_state
+      test_capsule_v3
+      test_fiber_dyn
+      test_silicon_dialect
+      test_sovereign_stack
+      test_sovereign_v3_native)
     add_executable(${t} "csrc/${t}.c")
     target_link_libraries(${t} PRIVATE zc_runtime_headers Threads::Threads m)
     target_compile_options(${t} PRIVATE -UNDEBUG -Wpedantic)

@@ -42,6 +42,13 @@
 #    define ZC_SHIM_HAVE_DATAPLANE_HEADER 0
 #  endif
 #endif
+#ifndef ZC_SHIM_HAVE_NUMA_HEADER
+#  if !defined(__STDC_NO_ATOMICS__) && !defined(__COMPCERT__) && !defined(ZC_SHIM_FORCE_NO_NUMA_HEADER)
+#    define ZC_SHIM_HAVE_NUMA_HEADER 1
+#  else
+#    define ZC_SHIM_HAVE_NUMA_HEADER 0
+#  endif
+#endif
 #if ZC_SHIM_HAVE_URING_HEADER
 #include "zc_io_uring.h"
 #endif
@@ -80,6 +87,10 @@ typedef SOCKET zc_os_sock_t;
 #include <unistd.h>
 typedef int zc_os_sock_t;
 #define ZC_OS_INVALID_SOCK (-1)
+#endif
+
+#if ZC_SHIM_HAVE_NUMA_HEADER
+#include "zc_numa_pool.h"
 #endif
 
 #define ZC_SHIM_IMPL_TU 1
@@ -137,6 +148,16 @@ int64_t zc_std_umem_recv_batch(void *h, uint8_t *flat_buf, int64_t flat_len,
 int32_t zc_std_umem_close(void *h);
 int32_t zc_std_af_xdp_probe_errno(void);
 int32_t zc_std_pin_core(uint32_t core_id);
+uint32_t zc_std_cpu_logical_cpus(void);
+uint32_t zc_std_cpu_p_cores(void);
+uint32_t zc_std_cpu_e_cores(void);
+uint32_t zc_std_cpu_cgroup_quota_cpus(void);
+uint32_t zc_std_cpu_effective_cpus(void);
+uint32_t zc_std_cpu_numa_nodes(void);
+uint32_t zc_std_cpu_cacheline_bytes(void);
+uint32_t zc_std_cpu_page_size_bytes(void);
+int32_t zc_std_cpu_pin_thread(uint32_t cpu_id);
+int32_t zc_std_cpu_first_touch_numa(uint8_t *base, uint64_t len_bytes, uint32_t max_threads);
 void *zc_std_mmap_open_ro(const uint8_t *path, int64_t path_len, int32_t *out_err);
 void *zc_std_mmap_open_rw(const uint8_t *path, int64_t path_len, uint64_t size_bytes, int32_t *out_err);
 bool zc_std_mmap_is_valid(void *h);
@@ -4280,3 +4301,94 @@ void zc_std_seqlock_close(void *h) {
     slot->in_use          = 0u;
     zc_spinlock_unlock(&g_zc_seqlock_pool_lock);
 }
+
+/* -------------------------------------------------------------------------
+ * std/cpu.zc — Multi-CPU NUMA topology & first-touch wrappers (`zc_numa_pool.h`)
+ * ------------------------------------------------------------------------- */
+#if ZC_SHIM_HAVE_NUMA_HEADER
+uint32_t zc_std_cpu_logical_cpus(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.logical_cpus;
+}
+
+uint32_t zc_std_cpu_p_cores(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.physical_p_cores;
+}
+
+uint32_t zc_std_cpu_e_cores(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.physical_e_cores;
+}
+
+uint32_t zc_std_cpu_cgroup_quota_cpus(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.cgroup_quota_cpus;
+}
+
+uint32_t zc_std_cpu_effective_cpus(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.effective_cpus;
+}
+
+uint32_t zc_std_cpu_numa_nodes(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.numa_nodes;
+}
+
+uint32_t zc_std_cpu_cacheline_bytes(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.cacheline_bytes;
+}
+
+uint32_t zc_std_cpu_page_size_bytes(void) {
+    ZcCpuTopology topo;
+    zc_numa_discover_topology(&topo);
+    return topo.page_size_bytes;
+}
+
+int32_t zc_std_cpu_pin_thread(uint32_t cpu_id) {
+    return zc_numa_pin_current_thread(cpu_id) ? 0 : -1;
+}
+
+int32_t zc_std_cpu_first_touch_numa(uint8_t *base, uint64_t len_bytes, uint32_t max_threads) {
+    if (base == NULL || len_bytes == 0u || len_bytes > (uint64_t)SIZE_MAX) {
+        return -22; /* -EINVAL */
+    }
+    zc_numa_first_touch_par((void *)base, (size_t)len_bytes, max_threads);
+    return 0;
+}
+#else
+uint32_t zc_std_cpu_logical_cpus(void) { return 1u; }
+uint32_t zc_std_cpu_p_cores(void) { return 1u; }
+uint32_t zc_std_cpu_e_cores(void) { return 0u; }
+uint32_t zc_std_cpu_cgroup_quota_cpus(void) { return 0u; }
+uint32_t zc_std_cpu_effective_cpus(void) { return 1u; }
+uint32_t zc_std_cpu_numa_nodes(void) { return 1u; }
+uint32_t zc_std_cpu_cacheline_bytes(void) { return 64u; }
+uint32_t zc_std_cpu_page_size_bytes(void) {
+#  ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (si.dwPageSize > 0u) ? (uint32_t)si.dwPageSize : 4096u;
+#  else
+    long ps = sysconf(_SC_PAGESIZE);
+    return (ps > 0) ? (uint32_t)ps : 4096u;
+#  endif
+}
+int32_t zc_std_cpu_pin_thread(uint32_t cpu_id) { (void)cpu_id; return -38; /* -ENOSYS */ }
+int32_t zc_std_cpu_first_touch_numa(uint8_t *base, uint64_t len_bytes, uint32_t max_threads) {
+    (void)max_threads;
+    if (base == NULL || len_bytes == 0u) {
+        return -22; /* -EINVAL */
+    }
+    return 0;
+}
+#endif

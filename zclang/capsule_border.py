@@ -348,3 +348,20 @@ def pack_capsule_from_python_fn(
                     )
 
     raise ValueError("unsupported Python function shape at capsule border (no unbounded while/eval/import allowed)")
+
+
+def pack_capsule_v3_from_border_python(
+    fn_src: str,
+    fn_name: Optional[str] = None,
+    *,
+    mod_prime: int = 0,
+) -> bytes:
+    """Unified v2->v3 border bridge delegating to `zclang.capsule_v3.pack_capsule_v3_from_python_fn`."""
+    from zclang.capsule_v3 import pack_capsule_v3_from_python_fn
+
+    if fn_name is not None:
+        tree = ast.parse(fn_src)
+        defs = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+        if defs != [fn_name]:
+            raise ValueError(f"expected single function {fn_name!r}, found {defs!r}")
+    return pack_capsule_v3_from_python_fn(fn_src, mod_prime=mod_prime)

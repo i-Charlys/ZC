@@ -22,49 +22,20 @@ from collections import deque
 import time
 from typing import Any
 
-MOD_P = 998_244_353
-Mat = list[list[int]]
-
-
-def mat_id(r: int) -> Mat:
-    return [[1 if i == j else 0 for j in range(r)] for i in range(r)]
-
-
-def mat_scale(s: int, a: Mat, mod: int = MOD_P) -> Mat:
-    s %= mod
-    return [[(s * x) % mod for x in row] for row in a]
+from zclang.auto_law_discovery import (
+    MOD_P,
+    Mat,
+    is_scalar_multiple_of_id as is_scalar_id,
+    mat_id,
+    mat_mul,
+    mat_neg,
+    mat_scale,
+)
 
 
 def mat_sub(a: Mat, b: Mat, mod: int = MOD_P) -> Mat:
     r = len(a)
     return [[(a[i][j] - b[i][j]) % mod for j in range(r)] for i in range(r)]
-
-
-def mat_mul(a: Mat, b: Mat, mod: int = MOD_P) -> Mat:
-    r = len(a)
-    out = [[0] * r for _ in range(r)]
-    for i in range(r):
-        for k in range(r):
-            aik = a[i][k]
-            if aik == 0:
-                continue
-            for j in range(r):
-                out[i][j] = (out[i][j] + aik * b[k][j]) % mod
-    return out
-
-
-def mat_neg(a: Mat, mod: int = MOD_P) -> Mat:
-    return [[(mod - x) % mod for x in row] for row in a]
-
-
-def is_scalar_id(m: Mat, mod: int = MOD_P) -> int | None:
-    r = len(m)
-    c = m[0][0] % mod
-    for i in range(r):
-        for j in range(r):
-            if m[i][j] % mod != (c if i == j else 0):
-                return None
-    return c
 
 
 def mat_key(m: Mat, mod: int = MOD_P) -> tuple[int, ...]:
@@ -276,11 +247,11 @@ def main() -> None:
     m_rot = mat_mul(s3["s1"], s3["s2"])
     ord_rot = discover_projective_order(m_rot)
     assert ord_rot is not None
-    t0 = time.perf_counter()
+    t0 = time.perf_counter_ns()
     res_googol = eval_pow_o1(m_rot, googol, ord_rot)
-    t1 = time.perf_counter()
+    t1 = time.perf_counter_ns()
     assert res_googol == eval_pow_o1(m_rot, googol % ord_rot[0], ord_rot)
-    print(f"  O(1) Loop: (s1*s2)^(10^100) [order={ord_rot[0]}] evaluated in {(t1 - t0) * 1e6:.2f} us [EXACT]")
+    print(f"  O(1) Loop: (s1*s2)^(10^100) [order={ord_rot[0]}] evaluated in {(t1 - t0) // 1000} us [EXACT]")
 
     # --- 2. Signed Clifford / Pauli Algebra (X, Z, H) ---
     clifford = {
@@ -298,10 +269,10 @@ def main() -> None:
     m_cl = eval_word(clifford, w_cl)
     ord_cl = discover_projective_order(m_cl)
     assert ord_cl is not None
-    t0 = time.perf_counter()
+    t0 = time.perf_counter_ns()
     res_cl_googol = eval_pow_o1(m_cl, googol, ord_cl)
-    t1 = time.perf_counter()
-    print(f"  O(1) Loop: w_cl^(10^100) [order={ord_cl[0]}, c={ord_cl[1]}] evaluated in {(t1 - t0) * 1e6:.2f} us [EXACT]")
+    t1 = time.perf_counter_ns()
+    print(f"  O(1) Loop: w_cl^(10^100) [order={ord_cl[0]}, c={ord_cl[1]}] evaluated in {(t1 - t0) // 1000} us [EXACT]")
 
     # --- 3. 3D Rotation / Quaternion-like Algebra (i, j, k = i*j) ---
     quat = {

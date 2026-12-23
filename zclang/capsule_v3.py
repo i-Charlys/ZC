@@ -12,6 +12,7 @@ Matches `lean4/ZcvidCapsuleV3Gen.lean` / `csrc/zcvid_capsule_v3_gen.h` byte-for-
 from __future__ import annotations
 
 import ast
+import re
 import struct
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -1488,6 +1489,68 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         and ('\\".zc.capsule\\"' in zc1_src or '".zc.capsule"' in zc1_src)
     )
 
+    # Anti-isolation gates across CMake/csrc, stdlib, and zclang tests
+    cmake_path = root.joinpath("CMakeLists.txt")
+    cmake_txt = cmake_path.read_text(encoding="utf-8", errors="replace") if cmake_path.is_file() else ""
+    csrc_dir = root.joinpath("csrc")
+    c_tests = sorted(p.stem for p in csrc_dir.glob("test_*.c"))
+    csrc_cmake_missing_tests = [
+        t for t in c_tests if re.search(rf"\b{re.escape(t)}\b", cmake_txt) is None
+    ]
+
+    hdr_set = set(csrc_headers)
+    hdr_edges: Dict[str, List[str]] = {}
+    for hname in csrc_headers:
+        htxt = csrc_dir.joinpath(hname).read_text(encoding="utf-8", errors="replace")
+        hdr_edges[hname] = [h2 for h2 in csrc_headers if h2 != hname and f'"{h2}"' in htxt]
+    c_test_texts = "\n".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in list(csrc_dir.glob("test_*.c")) + list(csrc_dir.glob("zclang_std_shim.c"))
+    )
+    covered_hdrs = {hname for hname in csrc_headers if f'"{hname}"' in c_test_texts}
+    hq = list(covered_hdrs)
+    while hq:
+        cur_h = hq.pop()
+        for nxt_h in hdr_edges.get(cur_h, []):
+            if nxt_h not in covered_hdrs and nxt_h in hdr_set:
+                covered_hdrs.add(nxt_h)
+                hq.append(nxt_h)
+    csrc_untested_headers = sorted(hdr_set - covered_hdrs)
+
+    ref_parts: List[str] = []
+    for sub_name in ("tests", "python", "examples", "projects", "compiler_zc"):
+        sub_dir = root.joinpath(sub_name)
+        if not sub_dir.is_dir():
+            continue
+        for rp in sub_dir.rglob("*"):
+            if not rp.is_file() or rp.suffix not in (".py", ".zc", ".c"):
+                continue
+            if "build" in rp.parts or "__pycache__" in rp.parts:
+                continue
+            ref_parts.append(rp.read_text(encoding="utf-8", errors="replace"))
+    ref_corpus = "\n".join(ref_parts)
+    std_dir = root.joinpath("stdlib")
+    stdlib_untested_modules: List[str] = []
+    if std_dir.is_dir():
+        for sp in sorted(std_dir.rglob("*.zc")):
+            rel_std = sp.relative_to(std_dir).as_posix()
+            stem_std = rel_std[:-3]
+            short_std = stem_std[4:] if stem_std.startswith("std/") else stem_std
+            if f"std/{short_std}" not in ref_corpus and f'"{short_std}"' not in ref_corpus:
+                stdlib_untested_modules.append(rel_std)
+
+    test_py_parts: List[str] = []
+    for sub_name in ("tests", "python"):
+        sub_dir = root.joinpath(sub_name)
+        if not sub_dir.is_dir():
+            continue
+        for tp in sorted(sub_dir.glob("*.py")):
+            test_py_parts.append(tp.read_text(encoding="utf-8", errors="replace"))
+    test_py_corpus = "\n".join(test_py_parts)
+    zclang_untested_modules = sorted(
+        m for m in all_mods if re.search(rf"\b{re.escape(m)}\b", test_py_corpus) is None
+    )
+
     return {
         "ok": (
             len(sovereign_orphans) == 0
@@ -1500,6 +1563,10 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
             and selfhost_zc1_emits_capsule_v3
             and selfhost_zc1_full_v3_parity
             and elf_capsule_section_wired
+            and len(csrc_cmake_missing_tests) == 0
+            and len(csrc_untested_headers) == 0
+            and len(stdlib_untested_modules) == 0
+            and len(zclang_untested_modules) == 0
         ),
         "zclang_module_count": len(all_mods),
         "zclang_total_lines": sum(line_counts.values()),
@@ -1518,4 +1585,8 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         "selfhost_zc1_emits_capsule_v3": selfhost_zc1_emits_capsule_v3,
         "selfhost_zc1_full_v3_parity": selfhost_zc1_full_v3_parity,
         "elf_capsule_section_wired": elf_capsule_section_wired,
+        "csrc_cmake_missing_tests": csrc_cmake_missing_tests,
+        "csrc_untested_headers": csrc_untested_headers,
+        "stdlib_untested_modules": stdlib_untested_modules,
+        "zclang_untested_modules": zclang_untested_modules,
     }
