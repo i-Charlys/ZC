@@ -3570,6 +3570,58 @@ class _C11Codegen:
                 "    return (x * UINT64_C(0x0101010101010101)) >> 56u;",
                 "#endif",
                 "}",
+                "ZC_MAYBE_UNUSED static inline uint32_t zc_ctz_u64(uint64_t x) {",
+                "    if (x == UINT64_C(0)) return 64u;",
+                "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                "    return (uint32_t)__builtin_ctzll((unsigned long long)x);",
+                "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                "    unsigned long idx = 0;",
+                "    _BitScanForward64(&idx, x);",
+                "    return (uint32_t)idx;",
+                "#else",
+                "    uint32_t n = 0u;",
+                "    if ((x & UINT64_C(0xFFFFFFFF)) == UINT64_C(0)) { n += 32u; x >>= 32u; }",
+                "    if ((x & UINT64_C(0xFFFF)) == UINT64_C(0)) { n += 16u; x >>= 16u; }",
+                "    if ((x & UINT64_C(0xFF)) == UINT64_C(0)) { n += 8u; x >>= 8u; }",
+                "    if ((x & UINT64_C(0xF)) == UINT64_C(0)) { n += 4u; x >>= 4u; }",
+                "    if ((x & UINT64_C(0x3)) == UINT64_C(0)) { n += 2u; x >>= 2u; }",
+                "    if ((x & UINT64_C(0x1)) == UINT64_C(0)) { n += 1u; }",
+                "    return n;",
+                "#endif",
+                "}",
+                "ZC_MAYBE_UNUSED static inline uint32_t zc_clz_u64(uint64_t x) {",
+                "    if (x == UINT64_C(0)) return 64u;",
+                "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                "    return (uint32_t)__builtin_clzll((unsigned long long)x);",
+                "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                "    unsigned long idx = 0;",
+                "    _BitScanReverse64(&idx, x);",
+                "    return (uint32_t)(63u - idx);",
+                "#else",
+                "    uint32_t n = 0u;",
+                "    if ((x & UINT64_C(0xFFFFFFFF00000000)) == UINT64_C(0)) { n += 32u; x <<= 32u; }",
+                "    if ((x & UINT64_C(0xFFFF000000000000)) == UINT64_C(0)) { n += 16u; x <<= 16u; }",
+                "    if ((x & UINT64_C(0xFF00000000000000)) == UINT64_C(0)) { n += 8u; x <<= 8u; }",
+                "    if ((x & UINT64_C(0xF000000000000000)) == UINT64_C(0)) { n += 4u; x <<= 4u; }",
+                "    if ((x & UINT64_C(0xC000000000000000)) == UINT64_C(0)) { n += 2u; x <<= 2u; }",
+                "    if ((x & UINT64_C(0x8000000000000000)) == UINT64_C(0)) { n += 1u; }",
+                "    return n;",
+                "#endif",
+                "}",
+                "ZC_MAYBE_UNUSED static inline uint64_t zc_mulhi_u64(uint64_t a, uint64_t b) {",
+                "#if defined(__SIZEOF_INT128__) && !defined(__COMPCERT__)",
+                "    __extension__ typedef unsigned __int128 zc_u128_t;",
+                "    return (uint64_t)(((zc_u128_t)a * (zc_u128_t)b) >> 64u);",
+                "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                "    return __umulh(a, b);",
+                "#else",
+                "    uint64_t a0 = a & UINT64_C(0xFFFFFFFF), a1 = a >> 32u;",
+                "    uint64_t b0 = b & UINT64_C(0xFFFFFFFF), b1 = b >> 32u;",
+                "    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;",
+                "    uint64_t mid = (p00 >> 32u) + (p01 & UINT64_C(0xFFFFFFFF)) + (p10 & UINT64_C(0xFFFFFFFF));",
+                "    return p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);",
+                "#endif",
+                "}",
             ]
         )
         if self.uses_mmu_arena:
@@ -8345,11 +8397,11 @@ class _C11Codegen:
                     if lr is not None and lr[1] is not None:
                         return (max(t_lo, lr[0] >> sh), min(t_hi, lr[1] >> sh))
                 return (t_lo, t_hi)
-            if expr.op in ("+", "-"):
+            if expr.op in ("+", "-", "+%", "-%"):
                 lr = self._eval_guarded_const_range(expr.left, _depth + 1)
                 rr = self._eval_guarded_const_range(expr.right, _depth + 1)
                 if lr is not None and rr is not None and lr[1] is not None and rr[1] is not None:
-                    if expr.op == "+":
+                    if expr.op in ("+", "+%"):
                         nlo, nhi = lr[0] + rr[0], lr[1] + rr[1]
                     else:
                         nlo, nhi = lr[0] - rr[1], lr[1] - rr[0]
@@ -8367,6 +8419,8 @@ class _C11Codegen:
                 return (t_lo, t_hi)
         if isinstance(expr, CallExpr) and _depth < 4:
             ct_fn = self.tc.call_targets.get(id(expr))
+            if ct_fn is not None and ct_fn.kind == "builtin" and ct_fn.name in ("ctz_u64", "clz_u64"):
+                return (max(t_lo, 0), min(t_hi, 64))
             if ct_fn is not None and ct_fn.kind == "fn":
                 fdef = self._all_fn_defs_by_name.get(ct_fn.name)
                 if fdef is not None and fdef.body is not None:
@@ -8574,6 +8628,18 @@ class _C11Codegen:
                     }
                     op = flip[op]
                 if op == "!=":
+                    c_rhs_ne = self._const_int_expr(cond.right)
+                    c_lhs_ne = self._const_int_expr(cond.left)
+                    lc_ne = self._strip_widening_casts(cond.left)
+                    rc_ne = self._strip_widening_casts(cond.right)
+                    if isinstance(lc_ne, IdentExpr) and c_rhs_ne == 0:
+                        vb_ne = self._lookup_var(lc_ne.name)
+                        if vb_ne is not None and is_unsigned_int_type(vb_ne.ty):
+                            gs.refine_bound(vb_ne.c_name, 1, None)
+                    elif isinstance(rc_ne, IdentExpr) and c_lhs_ne == 0:
+                        vb_ne = self._lookup_var(rc_ne.name)
+                        if vb_ne is not None and is_unsigned_int_type(vb_ne.ty):
+                            gs.refine_bound(vb_ne.c_name, 1, None)
                     return
                 lhs, rhs = cond.left, cond.right
                 if op in (">", ">="):
@@ -16601,6 +16667,8 @@ class _C11Codegen:
                 elif self._is_cimport_raw_array_field(stmt.target.target):
                     base_ptr, fa_assign_commit = self._acquire_lvalue_ptr(stmt.target.target)
                     data_expr = f"(*({base_ptr}))"
+                elif self._is_direct_addressable_lvalue(stmt.target.target):
+                    data_expr = f"({self._emit_lvalue(stmt.target.target)}).data"
                 else:
                     base_ptr, fa_assign_commit = self._acquire_lvalue_ptr(stmt.target.target)
                     bptmp = self._fresh_tmp("as_fap")
@@ -16746,6 +16814,10 @@ class _C11Codegen:
                 if commit_fn is not None:
                     commit_fn()
                 return
+        if self._is_direct_addressable_lvalue(stmt.target):
+            lhs_lval = self._emit_lvalue(stmt.target)
+            self._emit_line(f"{lhs_lval} = {rhs_val};")
+            return
         target_ptr, commit_fn = self._acquire_lvalue_ptr(stmt.target)
         self._emit_line(f"(*({target_ptr})) = {rhs_val};")
         if commit_fn is not None:
@@ -16759,15 +16831,17 @@ class _C11Codegen:
                 return False
             if vb.is_fixed_array_byte_ptr or vb.is_any_array or vb.unboxed_view_mode is not None:
                 return False
+            if vb.storage is not None and vb.storage.storage_class in (
+                StorageClass.PACKED_COMPACT,
+                StorageClass.VM_LANE,
+            ):
+                return False
             return True
         if isinstance(expr, FieldExpr):
-            fref = self.tc.flags_member_refs.get(id(expr))
-            if fref is not None:
-                fname, mname, _ = fref
-                return f"ZC_FLAG_{_mangle_ident(fname)}_{_mangle_ident(mname)}"
-            ic_f = self.tc.ident_ctors.get(id(expr))
-            if ic_f is not None:
-                return self._emit_nullary_ctor(ic_f.enum_name, ic_f.ctor_name, ic_f.is_option, expr, fbip_reuse)
+            if self.tc.flags_member_refs.get(id(expr)) is not None:
+                return False
+            if self.tc.ident_ctors.get(id(expr)) is not None:
+                return False
             recv_ty = self.tc.type_of(expr.target)
             if isinstance(recv_ty, StructTy):
                 sinfo = self.tc.structs.get(recv_ty.name)
@@ -16788,6 +16862,10 @@ class _C11Codegen:
             assert vb is not None
             return f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
         if isinstance(target, FieldExpr):
+            if isinstance(target.target, IdentExpr):
+                vb_t = self._lookup_var(target.target.name)
+                if vb_t is not None and vb_t.is_pointer_param:
+                    return f"{vb_t.c_name}->{_mangle_ident(target.field)}"
             if isinstance(target.target, (IdentExpr, FieldExpr, IndexExpr)):
                 base = self._emit_lvalue(target.target)
             else:
@@ -17125,6 +17203,9 @@ class _C11Codegen:
                 self._emit_line("}")
                 return res_tmp
             if expr.op in ("&&", "||"):
+                rhs_gs_probe = self._guard_state.copy()
+                self._extract_cond_facts(expr.left, expr.op == "&&", rhs_gs_probe)
+
                 def _is_pure_simple_bool(e: Expr) -> bool:
                     if isinstance(e, (LitExpr, IdentExpr)):
                         return True
@@ -17132,15 +17213,32 @@ class _C11Codegen:
                         return _is_pure_simple_bool(e.operand)
                     if isinstance(e, CastExpr):
                         return _is_pure_simple_bool(e.expr)
+                    if isinstance(e, FieldExpr):
+                        bt = self.tc.type_of(e.target)
+                        if isinstance(bt, StructTy) and bt.name in self.tc.structs:
+                            si = self.tc.structs[bt.name]
+                            if si.layout == "packed" or e.field in si.flattened_opt_fields:
+                                return False
+                        return _is_pure_simple_bool(e.target)
+                    if isinstance(e, IndexExpr):
+                        arr_t = self.tc.type_of(e.target)
+                        if not isinstance(arr_t, FixedArrayTy) or self._soa_struct_of(arr_t) is not None:
+                            return False
+                        if not (_is_pure_simple_bool(e.target) and _is_pure_simple_bool(e.index)):
+                            return False
+                        sv_gs = self._guard_state
+                        self._guard_state = rhs_gs_probe
+                        try:
+                            return self._can_elide_bounds_check(e.target, e.index, width=1)
+                        finally:
+                            self._guard_state = sv_gs
                     if isinstance(e, BinExpr) and e.op not in ("/", "%", "??"):
                         return _is_pure_simple_bool(e.left) and _is_pure_simple_bool(e.right)
                     return False
                 if _is_pure_simple_bool(expr.right):
                     lhs = self._emit_expr(expr.left)
                     saved_gs = self._guard_state
-                    rhs_gs = saved_gs.copy()
-                    self._extract_cond_facts(expr.left, expr.op == "&&", rhs_gs)
-                    self._guard_state = rhs_gs
+                    self._guard_state = rhs_gs_probe
                     try:
                         rhs = self._emit_expr(expr.right)
                     finally:
@@ -18144,9 +18242,12 @@ class _C11Codegen:
                 self._emit_line(f"{res_tmp} = {t_val};")
             if opt_unwrap_name is not None:
                 self._pop_scope(emit_cleanup=not then_returns)
+            then_post_gs = self._guard_state.copy()
         finally:
             self._mutated_c_names_stack.pop()
         self._indent -= 1
+        else_returns = False
+        else_post_gs: Optional[_GuardState] = None
         if expr.else_branch is not None:
             self._emit_line("} else {")
             self._indent += 1
@@ -18156,13 +18257,14 @@ class _C11Codegen:
             self._mutated_c_names_stack.append(else_muts)
             try:
                 if isinstance(expr.else_branch, Block):
+                    else_returns = self._block_definitely_exits(expr.else_branch)
                     e_val = self._emit_block_expr(
                         expr.else_branch,
                         expect_unit=is_unit,
                         fbip_reuse=fbip_reuse,
                         return_target_ty=ty if isinstance(ty, SliceTy) else None,
                     )
-                    if not is_unit and not self._block_definitely_exits(expr.else_branch):
+                    if not is_unit and not else_returns:
                         self._emit_line(f"{res_tmp} = {e_val};")
                 else:
                     if isinstance(ty, VarArrayTy):
@@ -18175,6 +18277,7 @@ class _C11Codegen:
                         self._emit_line(f"{res_tmp} = {e_val};")
                         if self._type_contains_vararray(ty) and not isinstance(ty, VarArrayTy):
                             self._emit_invalidate_opt_res_vararray(expr.else_branch, ty)
+                else_post_gs = self._guard_state.copy()
             finally:
                 self._mutated_c_names_stack.pop()
             self._indent -= 1
@@ -18186,13 +18289,37 @@ class _C11Codegen:
             self._emit_line("}")
 
         # Merge post-if guard state soundly
-        self._guard_state = pre_gs
         if expr.else_branch is None and then_returns and opt_unwrap_name is None and not has_inits:
             # Early exit in `then`: negated condition holds after `if`!
+            self._guard_state = pre_gs
             self._extract_cond_facts(expr.cond, False, self._guard_state)
-        else:
+        elif expr.else_branch is not None and else_returns and not then_returns and opt_unwrap_name is None and not has_inits:
+            # Early exit in `else`: `then` post-state holds after `if`!
+            self._guard_state = then_post_gs
             for cn in then_muts | else_muts:
+                for ms in self._mutated_c_names_stack:
+                    ms.add(cn)
+        else:
+            if expr.else_branch is None and opt_unwrap_name is None and not has_inits:
+                else_post_gs = pre_gs.copy()
+                self._extract_cond_facts(expr.cond, False, else_post_gs)
+            self._guard_state = pre_gs
+            mut_all = then_muts | else_muts
+            for cn in mut_all:
                 self._record_var_mutation(cn)
+                if not then_returns and not else_returns and else_post_gs is not None and opt_unwrap_name is None and not has_inits:
+                    tb = then_post_gs.var_bounds.get(cn)
+                    eb = else_post_gs.var_bounds.get(cn)
+                    if tb is not None and eb is not None and tb[1] is not None and eb[1] is not None:
+                        self._guard_state.var_bounds[cn] = (min(tb[0], eb[0]), max(tb[1], eb[1]))
+                elif then_returns and not else_returns and else_post_gs is not None and opt_unwrap_name is None and not has_inits:
+                    eb = else_post_gs.var_bounds.get(cn)
+                    if eb is not None:
+                        self._guard_state.var_bounds[cn] = eb
+                elif else_returns and not then_returns and opt_unwrap_name is None and not has_inits:
+                    tb = then_post_gs.var_bounds.get(cn)
+                    if tb is not None:
+                        self._guard_state.var_bounds[cn] = tb
         return res_tmp
 
     # ------------------------------------------------------------------
@@ -19962,6 +20089,19 @@ class _C11Codegen:
         if bname == "popcount_u64":
             a0 = self._emit_expr(expr.args[0])
             return f"zc_popcount_u64((uint64_t)({a0}))"
+
+        if bname == "ctz_u64":
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_ctz_u64((uint64_t)({a0}))"
+
+        if bname == "clz_u64":
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_clz_u64((uint64_t)({a0}))"
+
+        if bname == "mulhi_u64":
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mulhi_u64((uint64_t)({a0}), (uint64_t)({a1}))"
 
         if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
             self.uses_mmu_arena = True

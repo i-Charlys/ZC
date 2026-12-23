@@ -23,7 +23,13 @@
 #ifndef ZC_MMU_ARENA_H
 #define ZC_MMU_ARENA_H
 
-#if !defined(_WIN32)
+#if defined(__KERNEL__) || defined(ZC_MMU_FREESTANDING) || (defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 0)
+#  define ZC_MMU_FREESTANDING_MODE 1
+#else
+#  define ZC_MMU_FREESTANDING_MODE 0
+#endif
+
+#if !ZC_MMU_FREESTANDING_MODE && !defined(_WIN32)
 #  if !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
 #    define _DEFAULT_SOURCE
 #  endif
@@ -34,48 +40,62 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
-#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
-#  include <immintrin.h>
-#  define ZC_MMU_HAS_AVX2 1
-#elif defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
-#  include <emmintrin.h>
-#  define ZC_MMU_HAS_SSE2 1
-#elif defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
-#  include <arm_neon.h>
-#  define ZC_MMU_HAS_NEON 1
-#endif
-#if defined(_MSC_VER) && !defined(__clang__)
-#  include <intrin.h>
-#  define ZC_MMU_SIGNAL_FENCE() _ReadWriteBarrier()
-#elif defined(__cplusplus)
-#  include <atomic>
-#  define ZC_MMU_SIGNAL_FENCE() std::atomic_signal_fence(std::memory_order_seq_cst)
-#else
-#  include <stdatomic.h>
-#  define ZC_MMU_SIGNAL_FENCE() atomic_signal_fence(memory_order_seq_cst)
-#endif
-
-#if defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
+#if ZC_MMU_FREESTANDING_MODE
+#  if !defined(__KERNEL__)
+extern void *memcpy(void *dst, const void *src, size_t n);
+extern void *memmove(void *dst, const void *src, size_t n);
+extern void *memset(void *dst, int c, size_t n);
+extern int memcmp(const void *a, const void *b, size_t n);
+extern size_t strlen(const char *s);
 #  endif
-#  include <windows.h>
-#else
-#  include <signal.h>
-#  include <sys/mman.h>
-#  include <unistd.h>
-#  if defined(MAP_ANONYMOUS)
-#    define ZC_MMU_MAP_ANON MAP_ANONYMOUS
-#  elif defined(MAP_ANON)
-#    define ZC_MMU_MAP_ANON MAP_ANON
+#  if defined(__GNUC__) || defined(__clang__)
+#    define ZC_MMU_SIGNAL_FENCE() __asm__ __volatile__("" ::: "memory")
 #  else
-#    error "zc_mmu_arena.h: MAP_ANONYMOUS / MAP_ANON unavailable"
+#    define ZC_MMU_SIGNAL_FENCE() ((void)0)
 #  endif
-#  if defined(MAP_NORESERVE)
-#    define ZC_MMU_MAP_NORESERVE MAP_NORESERVE
+#else
+#  include <string.h>
+#  if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#    include <immintrin.h>
+#    define ZC_MMU_HAS_AVX2 1
+#  elif defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#    include <emmintrin.h>
+#    define ZC_MMU_HAS_SSE2 1
+#  elif defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
+#    include <arm_neon.h>
+#    define ZC_MMU_HAS_NEON 1
+#  endif
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    include <intrin.h>
+#    define ZC_MMU_SIGNAL_FENCE() _ReadWriteBarrier()
+#  elif defined(__cplusplus)
+#    include <atomic>
+#    define ZC_MMU_SIGNAL_FENCE() std::atomic_signal_fence(std::memory_order_seq_cst)
 #  else
-#    define ZC_MMU_MAP_NORESERVE 0
+#    include <stdatomic.h>
+#    define ZC_MMU_SIGNAL_FENCE() atomic_signal_fence(memory_order_seq_cst)
+#  endif
+#  if defined(_WIN32)
+#    ifndef WIN32_LEAN_AND_MEAN
+#      define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
+#  else
+#    include <signal.h>
+#    include <sys/mman.h>
+#    include <unistd.h>
+#    if defined(MAP_ANONYMOUS)
+#      define ZC_MMU_MAP_ANON MAP_ANONYMOUS
+#    elif defined(MAP_ANON)
+#      define ZC_MMU_MAP_ANON MAP_ANON
+#    else
+#      error "zc_mmu_arena.h: MAP_ANONYMOUS / MAP_ANON unavailable"
+#    endif
+#    if defined(MAP_NORESERVE)
+#      define ZC_MMU_MAP_NORESERVE MAP_NORESERVE
+#    else
+#      define ZC_MMU_MAP_NORESERVE 0
+#    endif
 #  endif
 #endif
 
@@ -160,7 +180,11 @@ _Static_assert(ZC_MMU_META_RESERVE == UINT64_C(0x20000000), "meta reserve bitmas
 extern "C" {
 #endif
 
-#if (defined(_MSC_VER) && !defined(__clang__)) || defined(__cplusplus)
+#if ZC_MMU_FREESTANDING_MODE
+#  define ZC_MMU_ATOMIC_PTR volatile uintptr_t
+#  define ZC_MMU_PTR_LOAD(p) (*(p))
+#  define ZC_MMU_PTR_STORE(p, v) (*(p) = (v))
+#elif (defined(_MSC_VER) && !defined(__clang__)) || defined(__cplusplus)
 #  define ZC_MMU_ATOMIC_PTR volatile uintptr_t
 #  define ZC_MMU_PTR_LOAD(p) (*(p))
 #  define ZC_MMU_PTR_STORE(p, v) (*(p) = (v))
@@ -178,6 +202,64 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_hi = 0u;
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_meta_lo = 0u;
 static ZC_MMU_MAYBE_UNUSED ZC_MMU_ATOMIC_PTR g_zc_mmu_meta_hi = 0u;
 
+#if ZC_MMU_FREESTANDING_MODE
+#  ifndef ZC_MMU_FS_ARENA_BYTES
+#    define ZC_MMU_FS_ARENA_BYTES ((size_t)262144u)
+#  endif
+#  ifndef ZC_MMU_FS_META_BYTES
+#    define ZC_MMU_FS_META_BYTES ((size_t)65536u)
+#  endif
+static ZC_MMU_MAYBE_UNUSED _Alignas(64) uint8_t zc_mmu_fs_backing[ZC_MMU_FS_ARENA_BYTES];
+static ZC_MMU_MAYBE_UNUSED _Alignas(64) uint8_t zc_mmu_fs_meta[ZC_MMU_FS_META_BYTES];
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NORETURN void zc_mmu_arena_fail(const char *msg) {
+    (void)msg;
+#  if defined(__GNUC__) || defined(__clang__)
+    __builtin_trap();
+#  else
+    for (;;) {}
+#  endif
+}
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NORETURN void zc_mmu_trap(void) {
+    zc_mmu_arena_fail("zclang runtime trap: flat runtime guard fault\n");
+}
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_close(void) {
+    ZC_MMU_SIGNAL_FENCE();
+    zc_mmu_arena_base_ptr = NULL;
+    zc_mmu_meta_ptr = NULL;
+    g_zc_mmu_heap_base = 0u;
+    ZC_MMU_PTR_STORE(&g_zc_mmu_lo, 0u);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_hi, 0u);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_lo, 0u);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_hi, 0u);
+    ZC_MMU_SIGNAL_FENCE();
+}
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init_sized(uint32_t stack_bytes, uint32_t heap_bytes) {
+    (void)stack_bytes;
+    (void)heap_bytes;
+    zc_mmu_arena_base_ptr = zc_mmu_fs_backing;
+    zc_mmu_meta_ptr = zc_mmu_fs_meta;
+    g_zc_mmu_heap_base = (uint32_t)(ZC_MMU_FS_ARENA_BYTES / 2u);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_lo, (uintptr_t)zc_mmu_fs_backing);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_hi, (uintptr_t)zc_mmu_fs_backing + ZC_MMU_FS_ARENA_BYTES);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_lo, (uintptr_t)zc_mmu_fs_meta);
+    ZC_MMU_PTR_STORE(&g_zc_mmu_meta_hi, (uintptr_t)zc_mmu_fs_meta + ZC_MMU_FS_META_BYTES);
+    ZC_MMU_SIGNAL_FENCE();
+}
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE void zc_mmu_arena_init(void) {
+    zc_mmu_arena_init_sized((uint32_t)ZC_MMU_STACK_SIZE, (uint32_t)ZC_MMU_HEAP_SIZE);
+}
+
+static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE uint32_t zc_mmu_arena_grow_heap(uint32_t cur_end, uint32_t new_end) {
+    (void)cur_end;
+    (void)new_end;
+    return 0u;
+}
+#else
 #if defined(_WIN32)
 static ZC_MMU_MAYBE_UNUSED int g_zc_mmu_veh_installed = 0;
 
@@ -427,6 +509,7 @@ static ZC_MMU_MAYBE_UNUSED ZC_MMU_COLD_NOINLINE uint32_t zc_mmu_arena_grow_heap(
                : 0u;
 #endif
 }
+#endif /* !ZC_MMU_FREESTANDING_MODE */
 
 /* Zero-branch Data Plane accessors (u32 offset bounded to [0, 4 GiB - 1]). */
 

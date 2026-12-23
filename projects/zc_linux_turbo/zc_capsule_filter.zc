@@ -18,6 +18,7 @@ fn zc_aff_id() -> ZcModAffine {
 
 // Associative composition (f o g)(x) = f(g(x)) mod P.
 // Corresponds 1-to-1 with ZcvidSchedO1Proof.affComp.
+// Uses native `% ZC_FILTER_MOD` which GCC lowers to branchless 3-op `umulh + lsr #29 + msub`.
 #[silicon_op(effects = "pure", laws = "assoc", arch = "any", aara_pages = 0)]
 fn zc_aff_comp(f: ZcModAffine, g: ZcModAffine) -> ZcModAffine {
     na: u64 := (f.a *% g.a) % ZC_FILTER_MOD
@@ -27,9 +28,9 @@ fn zc_aff_comp(f: ZcModAffine, g: ZcModAffine) -> ZcModAffine {
 
 // O(log N) iterative binary exponentiation matching ZcvidSchedO1Proof.powFastAux.
 #[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
-fn zc_aff_pow_fast(step: ZcModAffine, n: u64) -> ZcModAffine {
+fn zc_aff_pow_fast_reduced(step: ZcModAffine, n: u64) -> ZcModAffine {
     acc: ZcModAffine := zc_aff_id()
-    base: ZcModAffine := ZcModAffine { a: step.a % ZC_FILTER_MOD, b: step.b % ZC_FILTER_MOD }
+    base: ZcModAffine := step
     rem: u64 := n
     while rem > 0u64 {
         if (rem & 1u64) != 0u64 {
@@ -39,6 +40,12 @@ fn zc_aff_pow_fast(step: ZcModAffine, n: u64) -> ZcModAffine {
         rem = rem >> 1u64
     }
     return acc
+}
+
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_aff_pow_fast(step: ZcModAffine, n: u64) -> ZcModAffine {
+    norm: ZcModAffine := ZcModAffine { a: step.a % ZC_FILTER_MOD, b: step.b % ZC_FILTER_MOD }
+    return zc_aff_pow_fast_reduced(norm, n)
 }
 
 // Naive O(N) sequential composition for parity self-checks.
@@ -60,6 +67,6 @@ fn zc_aff_apply(f: ZcModAffine, x0: u64) -> u64 {
 //   x_{k+1} = (alpha * x_k + beta) mod P
 fn zc_telemetry_filter_ologn(alpha: u64, beta: u64, x0: u64, steps: u64) -> u64 {
     f: ZcModAffine := ZcModAffine { a: alpha % ZC_FILTER_MOD, b: beta % ZC_FILTER_MOD }
-    fn_pow: ZcModAffine := zc_aff_pow_fast(f, steps)
+    fn_pow: ZcModAffine := zc_aff_pow_fast_reduced(f, steps)
     return zc_aff_apply(fn_pow, x0)
 }

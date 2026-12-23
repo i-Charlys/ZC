@@ -1484,6 +1484,9 @@ sort_note = "not_compiled_in_zc"
 sort_lifted_c = Path("/tmp/zc_lifted/lib_sort_gen.c")
 if sort_trial.get("zc_compile_ok") and sort_lifted_c.is_file():
     shutil.copy2(sort_lifted_c, init_dir / "zc_lifted_sort_gen.c")
+    zc_mmu_hdr = Path(zc_root) / "csrc" / "zc_mmu_arena.h"
+    if zc_mmu_hdr.is_file():
+        shutil.copy2(zc_mmu_hdr, init_dir / "zc_mmu_arena.h")
     # Quick syntax check against init/ shims using real Linux Kbuild flags from lib/sort.c
     sort_ent = next((e for r, e in sample_80 if r == "lib/sort.c"), None)
     if sort_ent:

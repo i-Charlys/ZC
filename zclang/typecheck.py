@@ -516,6 +516,9 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "f64_to_bits",
         "f64_from_bits",
         "popcount_u64",
+        "ctz_u64",
+        "clz_u64",
+        "mulhi_u64",
     }
     | set(_SIMD_LOAD_BUILTINS.keys())
     | set(_SIMD_STORE_BUILTINS.keys())
@@ -2213,7 +2216,16 @@ class TypeChecker:
                 emitted = tuple(
                     sorted(
                         sinfo.fields,
-                        key=lambda f: (-c_align_of(f.ty, self.enums, self.structs), f.index),
+                        key=lambda f: (
+                            1 if isinstance(f.ty, FixedArrayTy) and f.ty.size >= 16 else 0,
+                            (
+                                f.ty.size * max(1, c_align_of(f.ty.elem, self.enums, self.structs))
+                                if isinstance(f.ty, FixedArrayTy) and f.ty.size >= 16
+                                else 0
+                            ),
+                            -c_align_of(f.ty, self.enums, self.structs),
+                            f.index,
+                        ),
                     )
                 )
             self.structs[sname] = StructDefInfo(
@@ -7410,6 +7422,29 @@ class TypeChecker:
                         span=expr.span,
                     )
                 self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U64_TY)
+
+            if name in ("ctz_u64", "clz_u64"):
+                if len(expr.args) != 1:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{name}` expects 1 argument, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U32_TY)
+
+            if name == "mulhi_u64":
+                if len(expr.args) != 2:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`mulhi_u64` expects 2 arguments, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U64_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U64_TY))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, U64_TY)
 

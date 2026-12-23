@@ -12,19 +12,19 @@ struct ZcSlabHandle {
 }
 
 struct ZcSlabSlot {
-    gen: u32,
-    alive: u32,
+    meta: u64,
     val: u64,
-    tag: u64,
 }
 
 struct ZcSlabPool {
-    slots: ZcSlabSlot[256],
-    freelist: u32[256],
     top: u32,
     live_count: u32,
     uaf_rejected: u32,
     retired_count: u32,
+    cached_slot: u32,
+    freelist: u8[256],
+    slots: ZcSlabSlot[256],
+    tags: u64[256],
 }
 
 fn zc_slab_null_handle() -> ZcSlabHandle {
@@ -36,43 +36,48 @@ fn zc_slab_init(pool: &ZcSlabPool) {
     pool.live_count = 0u32
     pool.uaf_rejected = 0u32
     pool.retired_count = 0u32
+    pool.cached_slot = 0xFFFFFFFFu32
     for i in 0..256 {
-        pool.slots[i].gen = 1u32
-        pool.slots[i].alive = 0u32
+        // Packed meta = (alive << 32) | gen; initial alive = 0, gen = 1.
+        pool.slots[i].meta = 1u64
         pool.slots[i].val = 0u64
-        pool.slots[i].tag = 0u64
+        pool.tags[i] = 0u64
         // Push in reverse so slot 0 is allocated first.
-        pool.freelist[i] = (255u32 -% (i as u32))
+        pool.freelist[i] = (255u32 -% (i as u32)) as u8
     }
 }
 
 fn zc_slab_alloc(pool: &ZcSlabPool, initial_val: u64) -> ZcSlabHandle {
-    if pool.top == 0u32 {
-        return zc_slab_null_handle()
+    idx: u32 := 0u32
+    cs: u32 := pool.cached_slot
+    if cs < 256u32 {
+        idx = cs
+        pool.cached_slot = 0xFFFFFFFFu32
+    } else {
+        t: u32 := pool.top
+        if t == 0u32 {
+            return zc_slab_null_handle()
+        }
+        nt: u32 := t -% 1u32
+        pool.top = nt
+        idx = pool.freelist[(nt & 255u32) as usize] as u32
     }
-    pool.top = pool.top -% 1u32
-    idx: u32 := pool.freelist[pool.top as usize]
     s_idx: usize := idx as usize
-    g: u32 := pool.slots[s_idx].gen
-    pool.slots[s_idx].alive = 1u32
+    g: u32 := (pool.slots[s_idx].meta & 0xFFFFFFFFu64) as u32
+    pool.slots[s_idx].meta = (1u64 << 32u64) | (g as u64)
     pool.slots[s_idx].val = initial_val
-    pool.slots[s_idx].tag = (g as u64) ^ initial_val
+    pool.tags[s_idx] = (g as u64) ^ initial_val
     pool.live_count = pool.live_count +% 1u32
     return ZcSlabHandle { idx: idx, gen: g }
 }
 
 fn zc_slab_valid(pool: &ZcSlabPool, h: ZcSlabHandle) -> u32 {
-    if h.idx >= 256u32 {
-        return 0u32
+    idx: u32 := h.idx
+    expected: u64 := (1u64 << 32u64) | (h.gen as u64)
+    if idx < 256u32 && pool.slots[idx as usize].meta == expected {
+        return 1u32
     }
-    s_idx: usize := h.idx as usize
-    if pool.slots[s_idx].alive == 0u32 {
-        return 0u32
-    }
-    if pool.slots[s_idx].gen != h.gen {
-        return 0u32
-    }
-    return 1u32
+    return 0u32
 }
 
 struct ZcSlabReadRes {
@@ -81,44 +86,54 @@ struct ZcSlabReadRes {
 }
 
 fn zc_slab_read(pool: &ZcSlabPool, h: ZcSlabHandle) -> ZcSlabReadRes {
-    if zc_slab_valid(pool, h) == 0u32 {
-        pool.uaf_rejected = pool.uaf_rejected +% 1u32
-        return ZcSlabReadRes { ok: 0u32, val: 0u64 }
+    idx: u32 := h.idx
+    expected: u64 := (1u64 << 32u64) | (h.gen as u64)
+    if idx < 256u32 && pool.slots[idx as usize].meta == expected {
+        return ZcSlabReadRes { ok: 1u32, val: pool.slots[idx as usize].val }
     }
-    return ZcSlabReadRes { ok: 1u32, val: pool.slots[h.idx as usize].val }
+    pool.uaf_rejected = pool.uaf_rejected +% 1u32
+    return ZcSlabReadRes { ok: 0u32, val: 0u64 }
 }
 
 fn zc_slab_write(pool: &ZcSlabPool, h: ZcSlabHandle, new_val: u64) -> u32 {
-    if zc_slab_valid(pool, h) == 0u32 {
-        pool.uaf_rejected = pool.uaf_rejected +% 1u32
-        return 0u32
+    idx: u32 := h.idx
+    expected: u64 := (1u64 << 32u64) | (h.gen as u64)
+    if idx < 256u32 && pool.slots[idx as usize].meta == expected {
+        s_idx: usize := idx as usize
+        pool.slots[s_idx].val = new_val
+        pool.tags[s_idx] = (h.gen as u64) ^ new_val
+        return 1u32
     }
-    s_idx: usize := h.idx as usize
-    pool.slots[s_idx].val = new_val
-    pool.slots[s_idx].tag = (h.gen as u64) ^ new_val
-    return 1u32
+    pool.uaf_rejected = pool.uaf_rejected +% 1u32
+    return 0u32
 }
 
 // Freeing strictly clears alive and increments gen (matching Lean slabFree).
 // If gen saturates at 0xFFFFFFFFu32, the slot is permanently retired rather than
 // wrapping back to 0, guaranteeing zero ABA/UAF aliasing even at 2^32 cycles.
 fn zc_slab_free(pool: &ZcSlabPool, h: ZcSlabHandle) -> u32 {
-    if zc_slab_valid(pool, h) == 0u32 {
-        pool.uaf_rejected = pool.uaf_rejected +% 1u32
-        return 0u32
+    idx: u32 := h.idx
+    expected: u64 := (1u64 << 32u64) | (h.gen as u64)
+    if idx < 256u32 && pool.slots[idx as usize].meta == expected {
+        s_idx: usize := idx as usize
+        pool.slots[s_idx].val = 0u64
+        pool.tags[s_idx] = 0u64
+        pool.live_count = pool.live_count -% 1u32
+        if h.gen == 0xFFFFFFFFu32 {
+            pool.slots[s_idx].meta = h.gen as u64
+            pool.retired_count = pool.retired_count +% 1u32
+        } else {
+            pool.slots[s_idx].meta = (h.gen +% 1u32) as u64
+            if pool.cached_slot >= 256u32 {
+                pool.cached_slot = idx
+            } else {
+                top_u: u32 := pool.top
+                pool.freelist[(top_u & 255u32) as usize] = idx as u8
+                pool.top = top_u +% 1u32
+            }
+        }
+        return 1u32
     }
-    s_idx: usize := h.idx as usize
-    cur_gen: u32 := pool.slots[s_idx].gen
-    pool.slots[s_idx].alive = 0u32
-    pool.slots[s_idx].val = 0u64
-    pool.slots[s_idx].tag = 0u64
-    pool.live_count = pool.live_count -% 1u32
-    if cur_gen == 0xFFFFFFFFu32 {
-        pool.retired_count = pool.retired_count +% 1u32
-    } else {
-        pool.slots[s_idx].gen = cur_gen +% 1u32
-        pool.freelist[pool.top as usize] = h.idx
-        pool.top = pool.top +% 1u32
-    }
-    return 1u32
+    pool.uaf_rejected = pool.uaf_rejected +% 1u32
+    return 0u32
 }

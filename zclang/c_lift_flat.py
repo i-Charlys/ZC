@@ -27,6 +27,8 @@ from zclang.c_lift_ast import (
     CBinOp,
     CBlock,
     CBreak,
+    CBuiltinChooseExpr,
+    CBuiltinTypesCompatible,
     CCall,
     CCast,
     CCharLit,
@@ -93,6 +95,7 @@ _ZC_EXTERN_COLLIDE = frozenset({
     "as_bytes_ptr", "as_mut_bytes_ptr", "slice", "mut_slice", "parallel",
     "region", "select", "min", "max", "clamp", "abs", "raw_read", "raw_write",
     "ptr_add", "sizeof", "f64_to_bits", "f64_from_bits", "popcount_u64",
+    "ctz_u64", "clz_u64", "mulhi_u64",
     "print", "println", "eprint", "eprintln", "main",
 })
 
@@ -454,6 +457,12 @@ def _walk_exprs(stmt: Optional[CStmt]) -> List[CExpr]:
                 _visit(it)
         elif isinstance(e, CSizeof) and e.expr is not None:
             _visit(e.expr)
+        elif isinstance(e, CBuiltinTypesCompatible):
+            pass
+        elif isinstance(e, CBuiltinChooseExpr):
+            _visit(e.cond)
+            _visit(e.then_expr)
+            _visit(e.else_expr)
         elif isinstance(e, CStmtExpr):
             for st in _walk_stmts(e.block):
                 _visit_stmt(st)
@@ -575,6 +584,19 @@ class FlatLayout:
                 if (l < 0) != (r < 0):
                     q = -q
                 return q if expr.op == "/" else (l - q * r)
+        if isinstance(expr, CBuiltinTypesCompatible):
+            return CType.prim("i32")
+        if isinstance(expr, CBuiltinChooseExpr):
+            c_val = self._eval_const_in_fn(expr.cond)
+            if c_val is not None:
+                return self._infer_ctype(expr.then_expr if c_val else expr.else_expr)
+            tt = self._infer_ctype(expr.then_expr)
+            et = self._infer_ctype(expr.else_expr)
+            if tt is not None and (tt.ptr_depth > 0 or bool(tt.array_dims)):
+                return tt
+            if et is not None and (et.ptr_depth > 0 or bool(et.array_dims)):
+                return et
+            return _usual_arith(tt, et)
         if isinstance(expr, CTernary):
             c = self.eval_const(expr.cond)
             if c is not None:
@@ -583,9 +605,55 @@ class FlatLayout:
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
                 return self.sizeof_type(expr.target_type)
+        if isinstance(expr, CBuiltinTypesCompatible):
+            return 1 if self.types_compatible(expr.type_a, expr.type_b) else 0
+        if isinstance(expr, CBuiltinChooseExpr):
+            c = self.eval_const(expr.cond)
+            if c is not None:
+                return self.eval_const(expr.then_expr if c else expr.else_expr)
+            return None
         if isinstance(expr, CCast):
             return self.eval_const(expr.expr)
         return None
+
+    def types_compatible(self, t1: CType, t2: CType, *, _top: bool = True) -> bool:
+        """GCC `__builtin_types_compatible_p` static equivalence (ignores top-level qualifiers)."""
+        if t1.kind == "typeof" or t2.kind == "typeof":
+            return False
+        if not _top and (t1.is_const != t2.is_const or t1.is_volatile != t2.is_volatile):
+            return False
+        if t1.ptr_depth != t2.ptr_depth:
+            return False
+        if t1.ptr_depth > 0:
+            if t1.ptr_const != t2.ptr_const or t1.ptr_restrict != t2.ptr_restrict:
+                return False
+            base1 = replace(t1, ptr_depth=0, ptr_const=(), ptr_restrict=())
+            base2 = replace(t2, ptr_depth=0, ptr_const=(), ptr_restrict=())
+            return self.types_compatible(base1, base2, _top=False)
+        if len(t1.array_dims) != len(t2.array_dims):
+            return False
+        for d1, d2 in zip(t1.array_dims, t2.array_dims):
+            if d1 is not None and d2 is not None and d1 != d2:
+                return False
+        if t1.kind != t2.kind:
+            return False
+        if t1.kind in ("struct", "union", "enum"):
+            if t1.name and t2.name:
+                return t1.name == t2.name
+            return t1.inline_fields == t2.inline_fields
+        if t1.kind == "fn_ptr":
+            if t1.is_variadic != t2.is_variadic or len(t1.params) != len(t2.params):
+                return False
+            if (t1.ret is None) != (t2.ret is None):
+                return False
+            if t1.ret is not None and t2.ret is not None and not self.types_compatible(t1.ret, t2.ret, _top=True):
+                return False
+            return all(self.types_compatible(p1, p2, _top=True) for p1, p2 in zip(t1.params, t2.params))
+        c1 = (t1.c_name or "").replace("const", "").replace("volatile", "").strip()
+        c2 = (t2.c_name or "").replace("const", "").replace("volatile", "").strip()
+        if c1 and c2 and ((c1 == "char") != (c2 == "char")) and t1.bit_width == 8:
+            return False
+        return t1.bit_width == t2.bit_width and t1.is_signed == t2.is_signed
 
     def scalar_zc_type(self, ty: CType) -> str:
         if ty.is_pointer or ty.is_array or ty.kind == "fn_ptr":
@@ -3384,6 +3452,12 @@ def _collect_ident_uses_with_parent(stmt: Optional[CStmt]) -> List[Tuple[str, Op
         elif isinstance(e, CSizeof):
             if e.expr is not None:
                 _ve(e.expr, e, "sizeof")
+        elif isinstance(e, CBuiltinTypesCompatible):
+            pass
+        elif isinstance(e, CBuiltinChooseExpr):
+            _ve(e.cond, e, "choose_cond")
+            _ve(e.then_expr, e, "choose_then")
+            _ve(e.else_expr, e, "choose_else")
         elif isinstance(e, CComma):
             for sub in e.exprs:
                 _ve(sub, e, "comma")
@@ -5350,6 +5424,13 @@ class FlatLifter:
             if gv.name in self.ro_const_arrays:
                 continue
             gty = gv.type
+            if gty.kind == "void" and gty.ptr_depth == 0 and not gty.array_dims:
+                if gv.is_extern and self.extern_mode == "abi" and gv.name not in self.funcs:
+                    self.extern_fn_protos.setdefault(
+                        gv.name,
+                        CFuncDecl(name=gv.name, ret_type=CType.prim("void"), params=(), body=None),
+                    )
+                continue
             if gty.array_dims and (gty.array_dims[0] is None or gty.array_dims[0] == 0):
                 if isinstance(gv.init, CInitList):
                     gty = replace(gty, array_dims=(len(gv.init.items),) + gty.array_dims[1:])
@@ -6246,6 +6327,10 @@ class _FlatFnEmitter:
                 return _walk_e(e.cond, False) and _walk_e(e.then_expr, False) and _walk_e(e.else_expr, False)
             if isinstance(e, CSizeof):
                 return _walk_e(e.expr, False) if e.expr is not None else True
+            if isinstance(e, CBuiltinTypesCompatible):
+                return True
+            if isinstance(e, CBuiltinChooseExpr):
+                return _walk_e(e.cond, False) and _walk_e(e.then_expr, False) and _walk_e(e.else_expr, False)
             if isinstance(e, CComma):
                 return all(_walk_e(x, False) for x in e.exprs)
             if isinstance(e, CInitList):
@@ -9421,6 +9506,19 @@ class _FlatFnEmitter:
                 if expr.op == "+" and r_is_ptr and not l_is_ptr:
                     return replace(rt, ptr_depth=rt.ptr_depth + 1, array_dims=()) if len(rt.array_dims) == 1 else rt
             return _usual_arith(lt, rt)
+        if isinstance(expr, CBuiltinTypesCompatible):
+            return CType.prim("i32")
+        if isinstance(expr, CBuiltinChooseExpr):
+            c_val = self._eval_const_in_fn(expr.cond)
+            if c_val is not None:
+                return self._infer_ctype(expr.then_expr if c_val else expr.else_expr)
+            tt = self._infer_ctype(expr.then_expr)
+            et = self._infer_ctype(expr.else_expr)
+            if tt is not None and (tt.ptr_depth > 0 or bool(tt.array_dims)):
+                return tt
+            if et is not None and (et.ptr_depth > 0 or bool(et.array_dims)):
+                return et
+            return _usual_arith(tt, et)
         if isinstance(expr, CTernary):
             tt = self._infer_ctype(expr.then_expr)
             et = self._infer_ctype(expr.else_expr)
@@ -9677,6 +9775,19 @@ class _FlatFnEmitter:
             ty = self._resolve_typeof(stmt.type)
             if ty.kind == "struct" and ty.name == "__auto_type" and ty.ptr_depth == 0 and stmt.init is not None:
                 ty = self._infer_ctype(stmt.init)
+            if ty.kind == "void" and ty.ptr_depth == 0 and not ty.array_dims:
+                if self.L.extern_mode == "abi" and stmt.name not in self.L.funcs:
+                    self.L.extern_fn_protos.setdefault(
+                        stmt.name,
+                        CFuncDecl(name=stmt.name, ret_type=CType.prim("void"), params=(), body=None),
+                    )
+                out = []
+                if stmt.init is not None:
+                    self.pre = []
+                    self._emit_expr(stmt.init)
+                    out.extend(self.pre)
+                    self.pre = []
+                return out
             self._assert_known_value_type(ty)
             if ty.array_dims and (ty.array_dims[0] is None or ty.array_dims[0] == 0):
                 if isinstance(stmt.init, CInitList):
@@ -9812,9 +9923,11 @@ class _FlatFnEmitter:
                 inner = inner.expr
             if isinstance(inner, (CIdent, CIntLit, CFloatLit, CCharLit, CStrLit)):
                 return []
-            v, _ = self._emit_expr(inner)
+            v, vt = self._emit_expr(inner)
             out = list(self.pre)
             self.pre = []
+            if vt == "void":
+                return out
             if isinstance(inner, (CAssign, CCall, CUnaryOp, CTernary)) and not out:
                 out.append(f"_ := {v}")
             elif isinstance(inner, CCall) and "(" in v and not any(v in ln for ln in out):
@@ -10902,6 +11015,10 @@ class _FlatFnEmitter:
                     return any(_bad_expr(it) for it in e.items)
                 if isinstance(e, CSizeof):
                     return _bad_expr(e.expr)
+                if isinstance(e, CBuiltinTypesCompatible):
+                    return False
+                if isinstance(e, CBuiltinChooseExpr):
+                    return _bad_expr(e.cond) or _bad_expr(e.then_expr) or _bad_expr(e.else_expr)
                 if isinstance(e, CStmtExpr):
                     return _bad_stmt(e.body)
                 return False
@@ -11697,7 +11814,103 @@ class _FlatFnEmitter:
         self.pre = saved_pre
         self._emit_store_scalar(addr_expr, ty, v, vt, out)
 
+    def _eval_const_in_fn(self, expr: Optional[CExpr], _depth: int = 0) -> Optional[int]:
+        if expr is None or _depth > 32:
+            return None
+        if isinstance(expr, CBuiltinTypesCompatible):
+            ta = self._resolve_typeof(expr.type_a)
+            tb = self._resolve_typeof(expr.type_b)
+            return 1 if self.L.layout.types_compatible(ta, tb) else 0
+        if isinstance(expr, CSizeof):
+            if expr.target_type is not None:
+                return self.L.layout.sizeof_type(self._resolve_typeof(expr.target_type))
+            if expr.expr is not None:
+                ct = self._infer_ctype(expr.expr)
+                if ct is not None:
+                    return self.L.layout.sizeof_type(self._resolve_typeof(ct))
+            return None
+        if isinstance(expr, CBuiltinChooseExpr):
+            cv = self._eval_const_in_fn(expr.cond, _depth + 1)
+            if cv is not None:
+                return self._eval_const_in_fn(expr.then_expr if cv else expr.else_expr, _depth + 1)
+            return None
+        if isinstance(expr, CTernary):
+            cv = self._eval_const_in_fn(expr.cond, _depth + 1)
+            if cv is not None:
+                return self._eval_const_in_fn(expr.then_expr if cv else expr.else_expr, _depth + 1)
+            return None
+        if isinstance(expr, CCast):
+            return self._eval_const_in_fn(expr.expr, _depth + 1)
+        if isinstance(expr, CUnaryOp):
+            v = self._eval_const_in_fn(expr.operand, _depth + 1)
+            if v is not None:
+                if expr.op == "!":
+                    return 0 if v else 1
+                if expr.op == "~":
+                    return ~v
+                if expr.op == "-":
+                    return -v
+                if expr.op == "+":
+                    return v
+            return None
+        if isinstance(expr, CBinOp):
+            l = self._eval_const_in_fn(expr.left, _depth + 1)
+            if expr.op == "&&" and l == 0:
+                return 0
+            if expr.op == "||" and l is not None and l != 0:
+                return 1
+            r = self._eval_const_in_fn(expr.right, _depth + 1)
+            if l is not None and r is not None:
+                if expr.op == "&&":
+                    return 1 if (l and r) else 0
+                if expr.op == "||":
+                    return 1 if (l or r) else 0
+                if expr.op == "==":
+                    return 1 if l == r else 0
+                if expr.op == "!=":
+                    return 1 if l != r else 0
+                if expr.op == "<":
+                    return 1 if l < r else 0
+                if expr.op == "<=":
+                    return 1 if l <= r else 0
+                if expr.op == ">":
+                    return 1 if l > r else 0
+                if expr.op == ">=":
+                    return 1 if l >= r else 0
+                if expr.op == "+":
+                    return l + r
+                if expr.op == "-":
+                    return l - r
+                if expr.op == "*":
+                    return l * r
+                if expr.op == "&":
+                    return l & r
+                if expr.op == "|":
+                    return l | r
+                if expr.op == "^":
+                    return l ^ r
+                if expr.op == "<<":
+                    return l << r
+                if expr.op == ">>":
+                    return l >> r
+                if expr.op in ("/", "%") and r != 0:
+                    q = abs(l) // abs(r)
+                    if (l < 0) != (r < 0):
+                        q = -q
+                    return q if expr.op == "/" else (l - q * r)
+            return None
+        return self.L.layout.eval_const(expr)
+
     def _emit_expr(self, expr: CExpr) -> Tuple[str, str]:
+        if isinstance(expr, CBuiltinTypesCompatible):
+            ta = self._resolve_typeof(expr.type_a)
+            tb = self._resolve_typeof(expr.type_b)
+            return ("1i32" if self.L.layout.types_compatible(ta, tb) else "0i32"), "i32"
+        if isinstance(expr, CBuiltinChooseExpr):
+            cv = self._eval_const_in_fn(expr.cond)
+            if cv is not None:
+                return self._emit_expr(expr.then_expr if cv else expr.else_expr)
+            return self._emit_expr(CTernary(cond=expr.cond, then_expr=expr.then_expr, else_expr=expr.else_expr))
         if isinstance(expr, CIntLit):
             suf_l = "l" in (expr.suffix or "").lower()
             if expr.is_unsigned:
@@ -12218,6 +12431,19 @@ class _FlatFnEmitter:
                 return (folded if folded is not None else f"({lc} {expr.op} {rc})"), cty
             folded = _fold_zc_binop(expr.op, lv, rv, lt)
             return (folded if folded is not None else f"({lv} {expr.op} {rv})"), lt
+        if isinstance(expr, CBuiltinTypesCompatible):
+            return CType.prim("i32")
+        if isinstance(expr, CBuiltinChooseExpr):
+            c_val = self._eval_const_in_fn(expr.cond)
+            if c_val is not None:
+                return self._infer_ctype(expr.then_expr if c_val else expr.else_expr)
+            tt = self._infer_ctype(expr.then_expr)
+            et = self._infer_ctype(expr.else_expr)
+            if tt is not None and (tt.ptr_depth > 0 or bool(tt.array_dims)):
+                return tt
+            if et is not None and (et.ptr_depth > 0 or bool(et.array_dims)):
+                return et
+            return _usual_arith(tt, et)
         if isinstance(expr, CTernary):
             cv, ct = self._emit_expr(expr.cond)
             cb = self._coerce(cv, ct, "bool")

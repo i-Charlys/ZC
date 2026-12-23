@@ -4,7 +4,8 @@
     "machine": "aarch64",
     "page_size_bytes": 16384,
     "compiler": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
-    "cpu_count": 8
+    "cpu_count": 8,
+    "pinned_cpu": 4
   },
   "workloads": {
     "sched": "200,000 enqueue/pick/account ops (64-prio bitmap + nice -20..+19 vruntime)",
@@ -25,91 +26,91 @@
       "label": "stock_o2",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 15.897,
+      "sched_ns_op": 16.493,
       "sched_chk": "0x100b1f15e2360173",
-      "slab_ns_op": 27.176,
+      "slab_ns_op": 24.812,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 175726.846,
+      "crc64k_ns_op": 175671.258,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 13747.227,
+      "tel4k_ns_op": 13745.859,
       "tel4k_chk": "0x00000000396d1a76"
     },
     {
       "label": "cachyos_o3_native_lto",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 9.33,
+      "sched_ns_op": 6.81,
       "sched_chk": "0x100b1f15e2360173",
-      "slab_ns_op": 25.286,
+      "slab_ns_op": 24.583,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 175729.179,
+      "crc64k_ns_op": 175727.069,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 13746.068,
+      "tel4k_ns_op": 13745.889,
       "tel4k_chk": "0x00000000396d1a76"
     },
     {
       "label": "cachyos_o3_algo_parity",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 3.267,
+      "sched_ns_op": 3.256,
       "sched_chk": "0x100b1f15e2360173",
       "slab_ns_op": 1.85,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 32653.26,
+      "crc64k_ns_op": 32660.373,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 33.368,
+      "tel4k_ns_op": 33.378,
       "tel4k_chk": "0x00000000396d1a76"
     },
     {
       "label": "zc_turbo_o3",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 11.419,
+      "sched_ns_op": 3.001,
       "sched_chk": "0x100b1f15e2360173",
-      "slab_ns_op": 4.423,
+      "slab_ns_op": 1.59,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 31194.643,
+      "crc64k_ns_op": 30864.452,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 35.343,
+      "tel4k_ns_op": 35.315,
       "tel4k_chk": "0x00000000396d1a76"
     },
     {
       "label": "zc_turbo_o3_native_lto",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 8.567,
+      "sched_ns_op": 3.082,
       "sched_chk": "0x100b1f15e2360173",
-      "slab_ns_op": 3.785,
+      "slab_ns_op": 1.591,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 30813.692,
+      "crc64k_ns_op": 30968.199,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 33.0,
+      "tel4k_ns_op": 33.084,
       "tel4k_chk": "0x00000000396d1a76"
     }
   ],
   "speedups": {
     "sched_ns_op": {
-      "zc_o3_vs_stock_o2": 1.39,
-      "zc_lto_vs_stock_o2": 1.86,
-      "zc_lto_vs_cachyos_baseline": 1.09,
-      "zc_lto_vs_cachyos_algo_parity": 0.38
-    },
-    "slab_ns_op": {
-      "zc_o3_vs_stock_o2": 6.14,
-      "zc_lto_vs_stock_o2": 7.18,
-      "zc_lto_vs_cachyos_baseline": 6.68,
-      "zc_lto_vs_cachyos_algo_parity": 0.49
-    },
-    "crc64k_ns_op": {
-      "zc_o3_vs_stock_o2": 5.63,
-      "zc_lto_vs_stock_o2": 5.7,
-      "zc_lto_vs_cachyos_baseline": 5.7,
+      "zc_o3_vs_stock_o2": 5.5,
+      "zc_lto_vs_stock_o2": 5.35,
+      "zc_lto_vs_cachyos_baseline": 2.21,
       "zc_lto_vs_cachyos_algo_parity": 1.06
     },
+    "slab_ns_op": {
+      "zc_o3_vs_stock_o2": 15.61,
+      "zc_lto_vs_stock_o2": 15.6,
+      "zc_lto_vs_cachyos_baseline": 15.45,
+      "zc_lto_vs_cachyos_algo_parity": 1.16
+    },
+    "crc64k_ns_op": {
+      "zc_o3_vs_stock_o2": 5.69,
+      "zc_lto_vs_stock_o2": 5.67,
+      "zc_lto_vs_cachyos_baseline": 5.67,
+      "zc_lto_vs_cachyos_algo_parity": 1.05
+    },
     "tel4k_ns_op": {
-      "zc_o3_vs_stock_o2": 388.97,
-      "zc_lto_vs_stock_o2": 416.58,
-      "zc_lto_vs_cachyos_baseline": 416.55,
+      "zc_o3_vs_stock_o2": 389.24,
+      "zc_lto_vs_stock_o2": 415.48,
+      "zc_lto_vs_cachyos_baseline": 415.48,
       "zc_lto_vs_cachyos_algo_parity": 1.01
     }
   },

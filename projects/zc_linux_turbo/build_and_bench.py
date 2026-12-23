@@ -147,6 +147,31 @@ def verify_freestanding_and_ubsan(kernel_c: Path, cc: str) -> dict[str, str]:
     return {"freestanding": "PASS", "selftest_ubsan_pedantic": "PASS", "bench_ubsan_pedantic": "PASS"}
 
 
+def _detect_pcore_pin() -> tuple[int | None, list[str]]:
+    taskset = shutil.which("taskset")
+    if not taskset:
+        return None, []
+    best_cpu: int | None = None
+    best_freq = -1
+    cpu_dir = Path("/sys/devices/system/cpu")
+    if cpu_dir.is_dir():
+        for entry in sorted(cpu_dir.glob("cpu[0-9]*")):
+            freq_file = entry / "cpufreq" / "cpuinfo_max_freq"
+            if not freq_file.is_file():
+                continue
+            try:
+                freq = int(freq_file.read_text(encoding="utf-8").strip())
+                cpu_id = int(entry.name[3:])
+            except ValueError:
+                continue
+            if freq > best_freq or (freq == best_freq and (best_cpu is None or cpu_id < best_cpu)):
+                best_freq = freq
+                best_cpu = cpu_id
+    if best_cpu is None:
+        return None, []
+    return best_cpu, [taskset, "-c", str(best_cpu)]
+
+
 def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
     configs = [
         ("stock_o2", 0, ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]),
@@ -154,6 +179,7 @@ def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
         ("zc_turbo_o3", 2, ["-std=c11", "-O3", "-Wall", "-Wextra", "-Werror"]),
         ("zc_turbo_o3_native_lto", 2, ["-std=c11", "-O3", "-march=native", "-flto", "-Wall", "-Wextra", "-Werror"]),
     ]
+    pinned_cpu, pin_prefix = _detect_pcore_pin()
     rows: list[dict[str, object]] = []
     for label, mode, flags in configs:
         out_bin = BUILD / f"bench_{label}"
@@ -164,7 +190,7 @@ def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
             str(PROJ / "bench_vs_cachyos.c"), "-o", str(out_bin),
         ]
         run(cmd)
-        proc = run([str(out_bin)], capture=True)
+        proc = run([*pin_prefix, str(out_bin)], capture=True)
         for line in proc.stdout.strip().splitlines():
             rows.append(json.loads(line))
 
@@ -201,6 +227,7 @@ def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
             "page_size_bytes": os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else None,
             "compiler": cc_ver,
             "cpu_count": os.cpu_count(),
+            "pinned_cpu": pinned_cpu,
         },
         "workloads": {
             "sched": "200,000 enqueue/pick/account ops (64-prio bitmap + nice -20..+19 vruntime)",

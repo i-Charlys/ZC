@@ -540,6 +540,15 @@ static uint32_t zc_crc32_wrap(uint8_t *buf, uint32_t len) {
 #endif /* BENCH_MODE */
 
 int main(void) {
+    /* Shared 150 ms CPU DVFS warmup for ALL modes so short ~0.5 ms loops measure steady-state clock. */
+    {
+        uint64_t t_end = now_ns() + UINT64_C(150000000);
+        uint64_t x = UINT64_C(1);
+        while (now_ns() < t_end) {
+            x = x * UINT64_C(6364136223846793005) + UINT64_C(1);
+        }
+        g_sink ^= x;
+    }
     static uint8_t buf[CRC_BUF_LEN];
     fill_crc_buf(buf, CRC_BUF_LEN);
 #if BENCH_MODE != 2

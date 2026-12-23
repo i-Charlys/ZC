@@ -104,12 +104,14 @@ fn zc_turbo_selftest() -> i32 {
 
     // 2. Generational slab UAF & double-free rejection (even after realloc!)
     pool: ZcSlabPool := ZcSlabPool {
-        slots: [ZcSlabSlot { gen: 0u32, alive: 0u32, val: 0u64, tag: 0u64 }; 256],
-        freelist: [0u32; 256],
         top: 0u32,
         live_count: 0u32,
         uaf_rejected: 0u32,
         retired_count: 0u32,
+        cached_slot: 0xFFFFFFFFu32,
+        freelist: [0u8; 256],
+        slots: [ZcSlabSlot { meta: 0u64, val: 0u64 }; 256],
+        tags: [0u64; 256],
     }
     zc_turbo_slab_init(&pool)
     h1: ZcSlabHandle := zc_turbo_slab_alloc(&pool, 0xCAFEBABEu64)
