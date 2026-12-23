@@ -857,11 +857,15 @@ class Native64CEmitter:
             return expr.raw
         if isinstance(expr, CStrLit):
             if expr.raw:
-                return expr.raw
+                if len(expr.raw) >= 2 and expr.raw[0] == '"' and expr.raw[-1] == '"':
+                    return expr.raw
+                return f'"{expr.raw}"'
             return f'"{_escape_c_string(expr.value)}"'
         if isinstance(expr, CCharLit):
             if expr.raw:
-                return expr.raw
+                if len(expr.raw) >= 2 and expr.raw[0] == "'" and expr.raw[-1] == "'":
+                    return expr.raw
+                return f"'{expr.raw}'"
             return f"((int){expr.value})"
         if isinstance(expr, CIdent):
             return expr.name

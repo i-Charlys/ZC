@@ -99,7 +99,8 @@ foreach(t IN ITEMS
     test_blackbox_pacer_mmu
     test_holographic_eval
     test_interaction_swarm
-    test_virtio_vrooom)
+    test_virtio_vrooom
+    test_module_cjo)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"

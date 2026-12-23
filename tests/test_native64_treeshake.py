@@ -614,6 +614,32 @@ unsigned long call_save_fl(void) {
             self.assertEqual(stats["funcs_after"], 2)
             self.assertEqual(stats["funcs_pruned"], 1)
 
+    def test_char_and_str_literal_quoting(self) -> None:
+        src = r"""
+unsigned long my_strlen(const char *s) {
+    const char *sc;
+    for (sc = s; *sc != '\0'; ++sc) {}
+    return (unsigned long)(sc - s);
+}
+const char *my_fmt(void) {
+    return "%s%s%p: %s\n";
+}
+"""
+        lifted_c = lift_c_native64_source(src, filename="str_char_lit.c", emit="c")
+        self.assertIn(r"'\0'", lifted_c)
+        self.assertIn(r'"%s%s%p: %s\n"', lifted_c)
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            c_p = tdir / "str_char_lit.c"
+            o_p = tdir / "str_char_lit.o"
+            c_p.write_text(lifted_c, encoding="utf-8")
+            r = subprocess.run(
+                ["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(c_p), "-o", str(o_p)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+
 
 if __name__ == "__main__":
     unittest.main()

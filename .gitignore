@@ -13,3 +13,4 @@ __pycache__/
 *.pyc
 .mathlib4/
 .research-venv/
+projects/zc_cachyos_plasma/dist/
