@@ -3630,6 +3630,37 @@ class _C11Codegen:
                 "    return p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);",
                 "#endif",
                 "}",
+                "ZC_MAYBE_UNUSED static inline bool zc_has_hw_crc32_ieee(void) {",
+                "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                "    return true;",
+                "#else",
+                "    return false;",
+                "#endif",
+                "}",
+                "ZC_MAYBE_UNUSED static inline uint32_t zc_crc32_ieee_u8(uint32_t crc, uint8_t b) {",
+                "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                '    __asm__("crc32b %w0, %w0, %w1" : "+r"(crc) : "r"((uint32_t)b));',
+                "    return crc;",
+                "#else",
+                "    crc ^= (uint32_t)b;",
+                "    for (int i = 0; i < 8; ++i) {",
+                "        uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));",
+                "        crc = (crc >> 1u) ^ (UINT32_C(0xEDB88320) & mask);",
+                "    }",
+                "    return crc;",
+                "#endif",
+                "}",
+                "ZC_MAYBE_UNUSED static inline uint32_t zc_crc32_ieee_u64(uint32_t crc, uint64_t v) {",
+                "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                '    __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v));',
+                "    return crc;",
+                "#else",
+                "    for (int i = 0; i < 8; ++i) {",
+                "        crc = zc_crc32_ieee_u8(crc, (uint8_t)((v >> (uint32_t)(i * 8)) & UINT64_C(0xFF)));",
+                "    }",
+                "    return crc;",
+                "#endif",
+                "}",
             ]
         )
         if self.uses_mmu_arena:
@@ -20168,6 +20199,19 @@ class _C11Codegen:
             a0 = self._emit_expr(expr.args[0])
             a1 = self._emit_expr(expr.args[1])
             return f"zc_mulhi_u64((uint64_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "has_hw_crc32_ieee":
+            return "zc_has_hw_crc32_ieee()"
+
+        if bname == "crc32_ieee_u64":
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_crc32_ieee_u64((uint32_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "crc32_ieee_u8":
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_crc32_ieee_u8((uint32_t)({a0}), (uint8_t)({a1}))"
 
         if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
             self.uses_mmu_arena = True

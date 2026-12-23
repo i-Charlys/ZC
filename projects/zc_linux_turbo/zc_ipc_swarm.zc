@@ -56,26 +56,38 @@ pub fn zc_ipc_1way_capsule_exec(
     return ZcIpcRes { out_val: acc ^ seal, sender_bal: sender_bal, ok: 1u32 }
 }
 
-// Disjoint active-pair batch reduction with fused 4-step hot-motif myelination.
+// Disjoint active-pair batch reduction with fused hot-motif myelination.
+// Uses i64 strided affine indices (`p * 2`, `p * 2 + 1`) so ZC BCE hoists all
+// bounds checks out of the hot loop (zero per-iteration `zc_rt_check_idx`).
 pub fn zc_swarm_pair_batch(vals: u64[], n_pairs: u32, fused_iters: u32) -> u64 {
     chk: u64 := 0u64
-    p_cnt: u64 := n_pairs as u64
-    if vals.len < 0 || p_cnt *% 2u64 > (vals.len as u64) {
+    p_cnt: i64 := n_pairs as i64
+    if vals.len < 0 || p_cnt * 2 > (vals.len as i64) {
         return 0u64
     }
+    q4: u32 := fused_iters >> 2u32
+    r4: u32 := fused_iters & 3u32
     for p in 0..p_cnt {
-        idx_a: u64 := p *% 2u64
-        idx_b: u64 := idx_a +% 1u64
-        a: u64 := vals[idx_a]
-        b: u64 := vals[idx_b]
-        for _k in 0..fused_iters {
+        a: u64 := vals[p * 2]
+        b: u64 := vals[p * 2 + 1]
+        for _k4 in 0..q4 {
+            na0: u64 := zc_kernel_pair_interact(a, b)
+            nb0: u64 := zc_kernel_pair_interact(b, a)
+            na1: u64 := zc_kernel_pair_interact(na0, nb0)
+            nb1: u64 := zc_kernel_pair_interact(nb0, na0)
+            na2: u64 := zc_kernel_pair_interact(na1, nb1)
+            nb2: u64 := zc_kernel_pair_interact(nb1, na1)
+            a = zc_kernel_pair_interact(na2, nb2)
+            b = zc_kernel_pair_interact(nb2, na2)
+        }
+        for _kr in 0..r4 {
             na: u64 := zc_kernel_pair_interact(a, b)
             nb: u64 := zc_kernel_pair_interact(b, a)
             a = na
             b = nb
         }
-        vals[idx_a] = a
-        vals[idx_b] = b
+        vals[p * 2] = a
+        vals[p * 2 + 1] = b
         chk = chk ^ a ^ b
     }
     return chk

@@ -48,11 +48,43 @@ typedef struct ZcRtIdxRange { int64_t lo; int64_t hi; bool ok; } ZcRtIdxRange;
 #ifndef ZC_RT_UNLIKELY
 #  define ZC_RT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
-static inline void zc_rt_trap(void) { __builtin_trap(); }
+static inline void zc_rt_trap(const char *msg, uint32_t line, uint32_t col) {
+    (void)msg; (void)line; (void)col;
+    __builtin_trap();
+}
 static inline uint64_t zc_rt_check_idx(uint64_t idx, uint64_t len, const char *msg) {
-    (void)msg;
-    if (ZC_RT_UNLIKELY(idx >= len)) zc_rt_trap();
+    if (ZC_RT_UNLIKELY(idx >= len)) zc_rt_trap(msg, 0u, 0u);
     return idx;
+}
+static inline void zc_rt_check_subslice(uint64_t start, uint64_t end, uint64_t len, const char *msg) {
+    if (ZC_RT_UNLIKELY(start > end || end > len)) zc_rt_trap(msg, 0u, 0u);
+}
+static inline uint64_t zc_rt_read_u64_le_u(const uint8_t *p) {
+    uint64_t v = 0u;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static inline ZcRtIdxRange zc_rt_irange_const(int64_t v) {
+    ZcRtIdxRange r = { v, v, true };
+    return r;
+}
+static inline ZcRtIdxRange zc_rt_irange_span(int64_t lo, int64_t hi) {
+    ZcRtIdxRange r = { lo, hi, lo <= hi };
+    return r;
+}
+static inline ZcRtIdxRange zc_rt_irange_add(ZcRtIdxRange a, ZcRtIdxRange b) {
+    ZcRtIdxRange r = { 0, 0, false };
+    if (!a.ok || !b.ok) return r;
+    if (__builtin_add_overflow(a.lo, b.lo, &r.lo) || __builtin_add_overflow(a.hi, b.hi, &r.hi)) return r;
+    r.ok = true;
+    return r;
+}
+static inline ZcRtIdxRange zc_rt_irange_mul_pos(ZcRtIdxRange a, int64_t k) {
+    ZcRtIdxRange r = { 0, 0, false };
+    if (!a.ok || k <= 0) return r;
+    if (__builtin_mul_overflow(a.lo, k, &r.lo) || __builtin_mul_overflow(a.hi, k, &r.hi)) return r;
+    r.ok = true;
+    return r;
 }
 static inline ZcRtIdxRange zc_rt_irange_u64_span(uint64_t lo, uint64_t hi_excl) {
     ZcRtIdxRange r = { 0, 0, false };

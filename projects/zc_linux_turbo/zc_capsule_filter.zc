@@ -27,19 +27,35 @@ fn zc_aff_comp(f: ZcModAffine, g: ZcModAffine) -> ZcModAffine {
 }
 
 // O(log N) iterative binary exponentiation matching ZcvidSchedO1Proof.powFastAux.
+// Algebraic fast-path: skips trailing zeros, skips identity multiply on first set bit,
+// skips dead final squaring, and factors bb' = ((ba + 1) * bb) % P for 2-way ILP.
 #[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
 fn zc_aff_pow_fast_reduced(step: ZcModAffine, n: u64) -> ZcModAffine {
-    acc: ZcModAffine := zc_aff_id()
-    base: ZcModAffine := step
+    if n == 0u64 {
+        return zc_aff_id()
+    }
+    ba: u64 := step.a
+    bb: u64 := step.b
     rem: u64 := n
+    tz: u32 := ctz_u64(rem)
+    for _z in 0..tz {
+        bb = ((ba +% 1u64) *% bb) % ZC_FILTER_MOD
+        ba = (ba *% ba) % ZC_FILTER_MOD
+    }
+    rem = rem >> (tz as u64)
+    aa: u64 := ba
+    ab: u64 := bb
+    rem = rem >> 1u64
     while rem > 0u64 {
+        bb = ((ba +% 1u64) *% bb) % ZC_FILTER_MOD
+        ba = (ba *% ba) % ZC_FILTER_MOD
         if (rem & 1u64) != 0u64 {
-            acc = zc_aff_comp(acc, base)
+            ab = ((aa *% bb) +% ab) % ZC_FILTER_MOD
+            aa = (aa *% ba) % ZC_FILTER_MOD
         }
-        base = zc_aff_comp(base, base)
         rem = rem >> 1u64
     }
-    return acc
+    return ZcModAffine { a: aa, b: ab }
 }
 
 #[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]

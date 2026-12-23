@@ -161,7 +161,7 @@ fn zc_turbo_selftest() -> i32 {
         return 18
     }
 
-    // 3. Slice-by-8 CRC32 vectors: "123456789" and "ZC-OS-2.0"
+    // 3. Slice-by-8 / HW CRC32 vectors: "123456789", "ZC-OS-2.0", and GF(2) linearity
     v1: u8[9] := [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
     if zc_turbo_crc32(v1[0..9]) != 0xCBF43926u32 {
         return 19
@@ -170,9 +170,25 @@ fn zc_turbo_selftest() -> i32 {
     if zc_turbo_crc32(v2[0..9]) != 0xD1D9302Bu32 {
         return 20
     }
+    if zc_crc32_gf2_mul_4096(0u32) != 0u32 || zc_crc32_gf2_mul_4096(0x12345678u32 ^ 0x9ABCDEF0u32) != (zc_crc32_gf2_mul_4096(0x12345678u32) ^ zc_crc32_gf2_mul_4096(0x9ABCDEF0u32)) {
+        return 26
+    }
 
-    // 4. O(log N) vs O(N) modular affine telemetry filter equivalence
+    // 4. O(log N) vs O(N) modular affine telemetry filter equivalence (edge cases n = 0, 1, 16, 137)
     step: ZcModAffine := ZcModAffine { a: 48271u64, b: 12345u64 }
+    p0: ZcModAffine := zc_aff_pow_fast(step, 0u64)
+    if p0.a != 1u64 || p0.b != 0u64 {
+        return 27
+    }
+    p1: ZcModAffine := zc_aff_pow_fast(step, 1u64)
+    if p1.a != 48271u64 || p1.b != 12345u64 {
+        return 28
+    }
+    p16_f: ZcModAffine := zc_aff_pow_fast(step, 16u64)
+    p16_l: ZcModAffine := zc_aff_pow_linear(step, 16u64)
+    if p16_f.a != p16_l.a || p16_f.b != p16_l.b {
+        return 29
+    }
     p_fast: ZcModAffine := zc_aff_pow_fast(step, 137u64)
     p_lin: ZcModAffine := zc_aff_pow_linear(step, 137u64)
     if p_fast.a != p_lin.a || p_fast.b != p_lin.b {

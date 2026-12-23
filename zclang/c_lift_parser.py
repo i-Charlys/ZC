@@ -3991,15 +3991,19 @@ class _CParser:
                 while True:
                     if self.match("OP", "."):
                         sub_f = self.expect("IDENT")
-                        fld_parts.append(sub_f.value)
+                        fld_parts.append("." + sub_f.value)
                         fld = sub_f
                     elif self.match("OP", "["):
-                        _ = self._parse_expr()
+                        idx_expr = self._parse_expr()
                         self.expect("OP", "]")
+                        if isinstance(idx_expr, CIntLit):
+                            fld_parts.append(f"[{idx_expr.value}]")
+                        else:
+                            fld_parts.append("[0]")
                     else:
                         break
                 self.expect("OP", ")")
-                return COffsetof(target_type=ty, field=".".join(fld_parts), span=self._span(tok, fld))
+                return COffsetof(target_type=ty, field="".join(fld_parts), span=self._span(tok, fld))
             self.advance()
             return CIdent(name=tok.value, span=self._span(tok, tok))
         if tok.kind == "OP" and tok.value == "(":

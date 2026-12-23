@@ -521,6 +521,9 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "ctz_u64",
         "clz_u64",
         "mulhi_u64",
+        "has_hw_crc32_ieee",
+        "crc32_ieee_u64",
+        "crc32_ieee_u8",
     }
     | set(_SIMD_LOAD_BUILTINS.keys())
     | set(_SIMD_STORE_BUILTINS.keys())
@@ -7625,6 +7628,40 @@ class TypeChecker:
                 self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U64_TY))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
                 return self._record_expr(expr, U64_TY)
+
+            if name == "has_hw_crc32_ieee":
+                if len(expr.args) != 0:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`has_hw_crc32_ieee` expects 0 arguments, found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, BOOL_TY)
+
+            if name == "crc32_ieee_u64":
+                if len(expr.args) != 2:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`crc32_ieee_u64` expects 2 arguments (crc: u32, v: u64), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U64_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U32_TY)
+
+            if name == "crc32_ieee_u8":
+                if len(expr.args) != 2:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`crc32_ieee_u8` expects 2 arguments (crc: u32, b: u8), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], U32_TY))
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], U8_TY))
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+                return self._record_expr(expr, U32_TY)
 
             if name in _MMU_LD_BUILTINS:
                 r_ty = _MMU_LD_BUILTINS[name]

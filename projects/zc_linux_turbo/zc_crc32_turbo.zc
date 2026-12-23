@@ -24,20 +24,85 @@ fn zc_crc32_byte_step(acc: u32, b: u8) -> u32 {
     return (acc >> 8u32) ^ ZC_CRC_T0[idx as usize]
 }
 
+// Exact compile-time GF(2) zero-shift matrix M^{4096} for IEEE 0xEDB88320 CRC32.
+// Combines 4 parallel 4096-byte hardware crc32x streams in 3 x 32 integer ops (~15 ns).
+const ZC_CRC_GF2_4096: u32[32] := [0x5AD8A92Cu32, 0xB5B15258u32, 0xB013A2F1u32, 0xBB5643A3u32, 0xADDD8107u32, 0x80CA044Fu32, 0xDAE50EDFu32, 0x6EBB1BFFu32, 0xDD7637FEu32, 0x619D69BDu32, 0xC33AD37Au32, 0x5D04A0B5u32, 0xBA09416Au32, 0xAF638495u32, 0x85B60F6Bu32, 0xD01D1897u32, 0x7B4B376Fu32, 0xF6966EDEu32, 0x365DDBFDu32, 0x6CBBB7FAu32, 0xD9776FF4u32, 0x699FD9A9u32, 0xD33FB352u32, 0x7D0E60E5u32, 0xFA1CC1CAu32, 0x2F4885D5u32, 0x5E910BAAu32, 0xBD221754u32, 0xA13528E9u32, 0x991B5793u32, 0xE947A967u32, 0x09FE548Fu32]
+
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_crc32_gf2_mul_4096(vec: u32) -> u32 {
+    sum: u32 := 0u32
+    v: u32 := vec
+    for i in 0..32 {
+        if (v & 1u32) != 0u32 {
+            sum = sum ^ ZC_CRC_GF2_4096[i]
+        }
+        v = v >> 1u32
+    }
+    return sum
+}
+
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_crc32_hw_stripe16k(seed: u32, stripe: u8[]) -> u32 {
+    if stripe.len < 16384 {
+        return seed
+    }
+    c0: u32 := seed
+    c1: u32 := 0u32
+    c2: u32 := 0u32
+    c3: u32 := 0u32
+    for q in 0..512 {
+        w0: u64 := read_u64_le(stripe, q * 8)
+        w1: u64 := read_u64_le(stripe, q * 8 + 4096)
+        w2: u64 := read_u64_le(stripe, q * 8 + 8192)
+        w3: u64 := read_u64_le(stripe, q * 8 + 12288)
+        c0 = crc32_ieee_u64(c0, w0)
+        c1 = crc32_ieee_u64(c1, w1)
+        c2 = crc32_ieee_u64(c2, w2)
+        c3 = crc32_ieee_u64(c3, w3)
+    }
+    c0 = zc_crc32_gf2_mul_4096(c0) ^ c1
+    c0 = zc_crc32_gf2_mul_4096(c0) ^ c2
+    return zc_crc32_gf2_mul_4096(c0) ^ c3
+}
+
 #[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
 fn zc_crc32_le_slice8(seed: u32, data: u8[]) -> u32 {
+    if data.len <= 0 {
+        return seed
+    }
     crc: u32 := seed
     n: usize := data.len as usize
-    chunks: usize := n >> 3u64
+    if has_hw_crc32_ieee() {
+        stripes: usize := n >> 14u64
+        for st in 0..stripes {
+            off: usize := st << 14u64
+            crc = zc_crc32_hw_stripe16k(crc, data[off..(off +% 16384u64)])
+        }
+        done: usize := stripes << 14u64
+        tail_sl: u8[] := data[done..n]
+        rem_len: i64 := tail_sl.len as i64
+        rem_q: i64 := ((tail_sl.len as usize) >> 3u64) as i64
+        for rc in 0..rem_q {
+            w: u64 := read_u64_le(tail_sl, rc * 8)
+            crc = crc32_ieee_u64(crc, w)
+        }
+        hw_tail: i64 := rem_q * 8
+        for j in hw_tail..rem_len {
+            crc = crc32_ieee_u8(crc, tail_sl[j])
+        }
+        return crc
+    }
+    n_i64: i64 := data.len as i64
+    chunks: i64 := (n >> 3u64) as i64
     for c in 0..chunks {
-        i: usize := c << 3u64
-        w0: u32 := (data[i] as u32) | ((data[i + 1] as u32) << 8u32) | ((data[i + 2] as u32) << 16u32) | ((data[i + 3] as u32) << 24u32)
-        w1: u32 := (data[i + 4] as u32) | ((data[i + 5] as u32) << 8u32) | ((data[i + 6] as u32) << 16u32) | ((data[i + 7] as u32) << 24u32)
+        w: u64 := read_u64_le(data, c * 8)
+        w0: u32 := (w & 0xFFFFFFFFu64) as u32
+        w1: u32 := (w >> 32u64) as u32
         one: u32 := w0 ^ crc
         crc = ZC_CRC_T7[(one & 0xFFu32) as usize] ^ ZC_CRC_T6[((one >> 8u32) & 0xFFu32) as usize] ^ ZC_CRC_T5[((one >> 16u32) & 0xFFu32) as usize] ^ ZC_CRC_T4[((one >> 24u32) & 0xFFu32) as usize] ^ ZC_CRC_T3[(w1 & 0xFFu32) as usize] ^ ZC_CRC_T2[((w1 >> 8u32) & 0xFFu32) as usize] ^ ZC_CRC_T1[((w1 >> 16u32) & 0xFFu32) as usize] ^ ZC_CRC_T0[((w1 >> 24u32) & 0xFFu32) as usize]
     }
-    tail_start: usize := chunks << 3u64
-    for j in tail_start..n {
+    tail_start: i64 := chunks * 8
+    for j in tail_start..n_i64 {
         crc = zc_crc32_byte_step(crc, data[j])
     }
     return crc

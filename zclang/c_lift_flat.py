@@ -96,6 +96,7 @@ _ZC_EXTERN_COLLIDE = frozenset({
     "region", "select", "min", "max", "clamp", "abs", "raw_read", "raw_write",
     "ptr_add", "sizeof", "f64_to_bits", "f64_from_bits", "popcount_u64",
     "ctz_u64", "clz_u64", "mulhi_u64",
+    "has_hw_crc32_ieee", "crc32_ieee_u64", "crc32_ieee_u8",
     "print", "println", "eprint", "eprintln", "main",
 })
 
@@ -503,6 +504,9 @@ class FlatLayout:
         for u in unit.unions:
             if not u.is_forward or u.name not in self.unions:
                 self.unions[u.name] = u
+        self._align_cache: Dict[CType, int] = {}
+        self._sizeof_cache: Dict[CType, int] = {}
+        self._layout_cache: Dict[CType, Tuple[int, int, Dict[str, Tuple[int, CType, Optional[int], Optional[int]]]]] = {}
         self.enum_consts: Dict[str, int] = {}
         for mc in unit.macro_consts:
             if isinstance(mc.value, int):
@@ -517,9 +521,6 @@ class FlatLayout:
                         val = c
                 self.enum_consts[nm] = val
                 val += 1
-        self._align_cache: Dict[CType, int] = {}
-        self._sizeof_cache: Dict[CType, int] = {}
-        self._layout_cache: Dict[CType, Tuple[int, int, Dict[str, Tuple[int, CType, Optional[int], Optional[int]]]]] = {}
 
     def eval_const(self, expr: Optional[CExpr]) -> Optional[int]:
         if expr is None:
@@ -605,6 +606,8 @@ class FlatLayout:
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
                 return self.sizeof_type(expr.target_type)
+        if isinstance(expr, COffsetof):
+            return self.offsetof_field(expr.target_type, expr.field)
         if isinstance(expr, CBuiltinTypesCompatible):
             return 1 if self.types_compatible(expr.type_a, expr.type_b) else 0
         if isinstance(expr, CBuiltinChooseExpr):
@@ -790,14 +793,31 @@ class FlatLayout:
                 if f.name:
                     entries[f.name] = (byte_off, f.type, None, None)
                 if f.is_anonymous and f.type.kind in ("struct", "union"):
-                    sub_fields = self._fields_of(f.type)
-                    for sf in sub_fields:
-                        sub_bf = self.bitfield_info(f.type, sf.name)
-                        if sub_bf is not None and sf.name:
-                            entries[sf.name] = (byte_off + sub_bf[0], sub_bf[1], sub_bf[2], sub_bf[3])
+                    self._collect_anon_entries(f.type, byte_off, entries)
                 bit_cursor = (byte_off + fs) * 8
         total_sz = _align_up((bit_cursor + 7) // 8, max_al)
         return total_sz, max_al, entries
+
+    def _collect_anon_entries(
+        self,
+        ty: CType,
+        base_off: int,
+        out: Dict[str, Tuple[int, CType, Optional[int], Optional[int]]],
+    ) -> None:
+        """Recursively flatten arbitrarily nested anonymous struct/union members."""
+        if ty.kind == "struct":
+            _sz, _al, sub_entries = self._compute_struct_layout(ty)
+            for name, (off, fty, bo, bw) in sub_entries.items():
+                out[name] = (base_off + off, fty, bo, bw)
+            return
+        if ty.kind == "union":
+            for sf in self._fields_of(ty):
+                if sf.name:
+                    bw = sf.bitfield_width
+                    bo = 0 if bw is not None else None
+                    out[sf.name] = (base_off, sf.type, bo, bw)
+                if sf.is_anonymous and sf.type.kind in ("struct", "union"):
+                    self._collect_anon_entries(sf.type, base_off, out)
 
     def bitfield_info(self, ty: CType, field_name: str) -> Optional[Tuple[int, CType, Optional[int], Optional[int]]]:
         """Return `(byte_offset, field_ctype, bit_offset, bit_width)` for `field_name`."""
@@ -824,6 +844,15 @@ class FlatLayout:
         if info is None:
             return None
         return info[0], info[1]
+
+    def offsetof_field(self, ty: CType, field: str) -> Optional[int]:
+        """Resolve `offsetof(ty, field)` including nested anon structs/unions and designator chains."""
+        if "." in field or "[" in field:
+            desig = field if field.startswith((".", "[")) else ("." + field)
+            rd = self.resolve_designator_chain(ty, desig)
+            return rd[0] if rd is not None else None
+        fi = self.field_info(ty, field)
+        return fi[0] if fi is not None else None
 
     def resolve_struct_init_items(self, ty: CType, init: CInitList) -> List[Tuple[str, CExpr]]:
         fields = [f for f in self._fields_of(ty) if f.name or f.bitfield_width is None]
@@ -11829,6 +11858,9 @@ class _FlatFnEmitter:
                 if ct is not None:
                     return self.L.layout.sizeof_type(self._resolve_typeof(ct))
             return None
+        if isinstance(expr, COffsetof):
+            tty = self._resolve_typeof(expr.target_type)
+            return self.L.layout.offsetof_field(tty, expr.field)
         if isinstance(expr, CBuiltinChooseExpr):
             cv = self._eval_const_in_fn(expr.cond, _depth + 1)
             if cv is not None:
@@ -11990,10 +12022,11 @@ class _FlatFnEmitter:
             ct = self._infer_ctype(expr.expr) if expr.expr is not None else None
             return f"{self.L.layout.sizeof_type(self._resolve_typeof(ct)) if ct is not None else 8}u64", "u64"
         if isinstance(expr, COffsetof):
-            fi = self.L.layout.field_info(expr.target_type, expr.field)
-            if fi is None:
+            tty = self._resolve_typeof(expr.target_type)
+            off = self.L.layout.offsetof_field(tty, expr.field)
+            if off is None:
                 raise CLiftError(f"offsetof unknown field `{expr.field}`", filename=self.L.unit.filename)
-            return f"{fi[0]}u64", "u64"
+            return f"{off}u64", "u64"
         if isinstance(expr, CUnaryOp):
             if expr.op == "&":
                 addr, _ = self._emit_addr(expr.operand)
