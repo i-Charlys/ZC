@@ -434,6 +434,75 @@ int main(void) {{
             out = subprocess.run([str(b_p)], capture_output=True, text=True, check=True).stdout.strip()
             self.assertEqual(int(out), len(specs))
 
+    def test_compound_literal_lvalue_and_offsetof(self) -> None:
+        from zclang.c_lift_flat import lift_c_flat_source
+
+        src = r"""
+struct Inner { int x; int y; };
+struct Outer {
+    int tag;
+    union {
+        struct { int a; int b; };
+        struct Inner inr;
+    };
+};
+int test_addr_struct(int x) {
+    struct Inner *p = &(struct Inner){ .x = x, .y = x + 1 };
+    return p->x + p->y;
+}
+int test_member_struct(int x) {
+    return ((struct Inner){ .x = x, .y = 7 }).y + ((struct Inner){ .x = x, .y = 7 }).x;
+}
+int test_unsized_arr(int i) {
+    return ((int[]){ 10, 20, 30 })[i];
+}
+int test_addr_scalar(int x) {
+    int *p = &(int){ x + 5 };
+    return *p;
+}
+int test_addr_ptr(struct Inner *s) {
+    struct Inner **pp = &(struct Inner *){ s };
+    return (*pp)->x;
+}
+int test_rval_scalar(int x) {
+    return (int){ x + 5 };
+}
+int test_rval_ptr(struct Inner *s) {
+    struct Inner *q = (struct Inner *){ s };
+    return q->y;
+}
+int test_empty_clit(void) {
+    struct Inner *p = &(struct Inner){};
+    return p->x + p->y;
+}
+int test_offsetof_nested(void) {
+    return (int)__builtin_offsetof(struct Outer, b) + (int)__builtin_offsetof(struct Outer, inr.y);
+}
+int main(void) {
+    struct Inner s = { 11, 22 };
+    if (test_addr_struct(10) != 21) return 1;
+    if (test_member_struct(5) != 12) return 2;
+    if (test_unsized_arr(0) != 10) return 3;
+    if (test_unsized_arr(1) != 20) return 4;
+    if (test_unsized_arr(2) != 30) return 5;
+    if (test_addr_scalar(7) != 12) return 6;
+    if (test_addr_ptr(&s) != 11) return 7;
+    if (test_rval_scalar(9) != 14) return 8;
+    if (test_rval_ptr(&s) != 22) return 9;
+    if (test_empty_clit() != 0) return 10;
+    if (test_offsetof_nested() != 16) return 11;
+    return 0;
+}
+"""
+        zc = lift_c_flat_source(src, filename="clit_offsetof_e2e.c")
+        with tempfile.TemporaryDirectory() as td:
+            zc_p = Path(td) / "clit_offsetof_e2e.zc"
+            bin_p = Path(td) / "clit_offsetof_e2e"
+            zc_p.write_text(zc, encoding="utf-8")
+            subprocess.run([str(REPO_ROOT / "bin" / "zc"), str(zc_p), "-o", str(bin_p)], check=True)
+            res = subprocess.run([str(bin_p)], check=False)
+            self.assertEqual(res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

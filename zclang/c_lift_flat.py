@@ -9339,7 +9339,7 @@ class _FlatFnEmitter:
                         self._emit_init_into_mem(base_addr + arr_idx * esz, elem_ty, item, out, indent)
                     arr_idx += 1
                 return
-            if ty.kind in ("struct", "union"):
+            if ty.kind in ("struct", "union") and ty.ptr_depth == 0:
                 if has_desig:
                     fields = [f for f in self.L.layout._fields_of(ty) if f.name or f.bitfield_width is None]
                     name_to_idx = {f.name: i for i, f in enumerate(fields) if f.name}
@@ -9449,6 +9449,8 @@ class _FlatFnEmitter:
             return CType.prim("void", ptr_depth=1)
         if isinstance(expr, CCast):
             return self._resolve_typeof(expr.target_type)
+        if isinstance(expr, CInitList) and expr.target_type is not None:
+            return self._compound_literal_type(expr)
         if isinstance(expr, CIdent):
             if expr.name in self.vars:
                 return self._resolve_typeof(self.vars[expr.name].c_type)
@@ -9621,9 +9623,52 @@ class _FlatFnEmitter:
             return CType.prim("i32", ptr_depth=extra_ptr, array_dims=extra_dims)
         return cur
 
+    def _compound_literal_type(self, expr: CInitList) -> CType:
+        assert expr.target_type is not None
+        ty = self._resolve_typeof(expr.target_type)
+        if ty.array_dims and (ty.array_dims[0] is None or ty.array_dims[0] <= 0):
+            arr_len = 0
+            cur_idx = 0
+            for idx, _item in enumerate(expr.items):
+                desig = expr.designators[idx] if idx < len(expr.designators) else ""
+                if desig and desig.startswith("["):
+                    rb = desig.find("]")
+                    if rb > 1:
+                        try:
+                            cur_idx = int(desig[1:rb].strip(), 0)
+                        except ValueError:
+                            pass
+                cur_idx += 1
+                if cur_idx > arr_len:
+                    arr_len = cur_idx
+            ty = replace(ty, array_dims=(max(1, arr_len),) + ty.array_dims[1:])
+        return ty
+
+    def _materialize_compound_literal(self, expr: CInitList) -> Tuple[str, CType]:
+        ty = self._compound_literal_type(expr)
+        sz = max(1, self.L.layout.sizeof_type(ty))
+        al = max(1, self.L.layout.align_of(ty))
+        slot = self.L.fresh("_clit")
+        self.pre.append(f"{slot}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
+        self.pre.append(f"mmu_memset({slot}, 0u8, {sz}u64)")
+        init_lines: List[str] = []
+        self._emit_dyn_init(slot, ty, expr, init_lines)
+        self.pre.extend(init_lines)
+        return slot, ty
+
     def _emit_addr(self, expr: CExpr) -> Tuple[str, CType]:
         if isinstance(expr, CStrLit):
             return f"{self.L.intern_str(expr.value)}u32", CType.prim("i8", ptr_depth=1)
+        if isinstance(expr, CInitList):
+            if expr.target_type is not None:
+                return self._materialize_compound_literal(expr)
+            if len(expr.items) == 1:
+                return self._emit_addr(expr.items[0])
+            if self.L.extern_mode == "abi":
+                slot = self.L.fresh("_clit")
+                self.pre.append(f"{slot}: u32 := _zc_flat_alloca({self.m_arg}, 8u32, 8u32)")
+                self.pre.append(f"mmu_memset({slot}, 0u8, 8u64)")
+                return slot, CType.prim("u8", ptr_depth=1)
         if isinstance(expr, CIdent):
             if expr.name in self.vars:
                 v = self.vars[expr.name]
@@ -11774,7 +11819,7 @@ class _FlatFnEmitter:
                     arr_idx += 1
                 self.pre = saved_pre
                 return
-            if ty.kind in ("struct", "union"):
+            if ty.kind in ("struct", "union") and ty.ptr_depth == 0:
                 if has_desig:
                     fields = [f for f in self.L.layout._fields_of(ty) if f.name or f.bitfield_width is None]
                     name_to_idx = {f.name: i for i, f in enumerate(fields) if f.name}
@@ -11837,6 +11882,15 @@ class _FlatFnEmitter:
                             self._emit_dyn_init(faddr, fty, item, out)
                 self.pre = saved_pre
                 return
+            if init.items:
+                self.pre = []
+                v, vt = self._emit_expr(init.items[0])
+                out.extend(self.pre)
+                self.pre = saved_pre
+                self._emit_store_scalar(addr_expr, ty, v, vt, out)
+            else:
+                self.pre = saved_pre
+            return
         self.pre = []
         v, vt = self._emit_expr(init)
         out.extend(self.pre)
@@ -12549,15 +12603,16 @@ class _FlatFnEmitter:
                 self._stmt_expr_depth -= 1
         if isinstance(expr, CInitList):
             if expr.target_type is not None:
-                sz = max(1, self.L.layout.sizeof_type(expr.target_type))
-                al = max(1, self.L.layout.align_of(expr.target_type))
-                slot = self.L.fresh("_clit")
-                self.pre.append(f"{slot}: u32 := _zc_flat_alloca({self.m_arg}, {sz}u32, {al}u32)")
-                self.pre.append(f"mmu_memset({slot}, 0u8, {sz}u64)")
-                init_lines: List[str] = []
-                self._emit_dyn_init(slot, expr.target_type, expr, init_lines)
-                self.pre.extend(init_lines)
-                return slot, "u32"
+                ty = self._compound_literal_type(expr)
+                is_agg = bool(ty.array_dims) or (ty.kind in ("struct", "union") and ty.ptr_depth == 0)
+                if is_agg:
+                    slot, _ = self._materialize_compound_literal(expr)
+                    return slot, "u32"
+                zt = self.L.layout.scalar_zc_type(ty)
+                if expr.items:
+                    v, vt = self._emit_expr(expr.items[0])
+                    return self._coerce(v, vt, zt), zt
+                return self._coerce("0i32", "i32", zt), zt
             if len(expr.items) == 1:
                 return self._emit_expr(expr.items[0])
             return "0i32", "i32"

@@ -3,12 +3,12 @@
   "colab_cpus": 2,
   "cpu_model": "Intel(R) Xeon(R) CPU @ 2.20GHz",
   "gcc_version": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
-  "baseline_build_sec": 342.42,
-  "total_remote_sec": 1074.86,
+  "baseline_build_sec": 287.4,
+  "total_remote_sec": 1009.35,
   "part_a": {
     "linux_tag": "v6.12",
     "compile_commands_total": 600,
-    "audit_elapsed_sec": 585.67,
+    "audit_elapsed_sec": 605.77,
     "dir_breakdown_80": {
       "lib": 16,
       "fs": 41,
@@ -143,18 +143,41 @@
           "known_silicon_op": 41,
           "alt_metadata": 8
         },
-        "flat_lift_ok": false,
-        "zc_lines": 0,
-        "dialect_rewrites": 0,
-        "extern_symbols_bound_count": 0,
-        "extern_symbols_bound_sample": [],
-        "link_sections_preserved_count": 0,
-        "link_sections_preserved_sample": [],
-        "lift_err": "lib/bsearch.c: unsupported lvalue `CInitList` in flat mode",
-        "zc_fmt_ok": false,
+        "flat_lift_ok": true,
+        "zc_lines": 43858,
+        "dialect_rewrites": 577,
+        "extern_symbols_bound_count": 620,
+        "extern_symbols_bound_sample": [
+          "__compiletime_assert_0",
+          "__compiletime_assert_1",
+          "__compiletime_assert_2",
+          "__compiletime_assert_3",
+          "__compiletime_assert_4",
+          "__compiletime_assert_5",
+          "__compiletime_assert_6",
+          "__compiletime_assert_7",
+          "__compiletime_assert_8",
+          "__compiletime_assert_9"
+        ],
+        "link_sections_preserved_count": 52,
+        "link_sections_preserved_sample": [
+          "this_cpu_off->.data..read_mostly",
+          "pcpu_hot->.data..shared_aligned",
+          "const_pcpu_hot->.data..shared_aligned",
+          "boot_command_line->.init.data",
+          "x86_spec_ctrl_current->.data",
+          "tlb_lli_4k->.data..read_mostly",
+          "tlb_lli_2m->.data..read_mostly",
+          "tlb_lli_4m->.data..read_mostly",
+          "tlb_lld_4k->.data..read_mostly",
+          "tlb_lld_2m->.data..read_mostly"
+        ],
+        "lift_err": "",
+        "zc_fmt_ok": true,
         "zc_compile_ok": false,
-        "zc_compile_err": "",
-        "zc_emitted_c_lines": 0
+        "zc_compile_err": "| ^^^^^^^^^",
+        "zc_emitted_c_lines": 0,
+        "zc_compile_err_tail": "/tmp/zc_lifted/lib_bsearch.zc:38935:1: error[E1005]: expected top-level item (`import`, `cimport`, `csource`, `link`, `comptime`, `enum`, `flags`, `struct`, `packed struct`, `extern struct`, `const`, `contract`, `impl`, `opaque`, `table`, `incremental view`, `phase`, `extern`, `pub`, or `fn`), found `_fb_13283`\n|\n38935 | _fb_13283: FmtBuf := uninit\n| ^^^^^^^^^"
       },
       {
         "file": "lib/crc32.c",
@@ -249,18 +272,41 @@
           "known_silicon_op": 47,
           "alt_metadata": 8
         },
-        "flat_lift_ok": false,
-        "zc_lines": 0,
-        "dialect_rewrites": 0,
-        "extern_symbols_bound_count": 0,
-        "extern_symbols_bound_sample": [],
-        "link_sections_preserved_count": 0,
-        "link_sections_preserved_sample": [],
-        "lift_err": "lib/kfifo.c: unsupported lvalue `CInitList` in flat mode",
-        "zc_fmt_ok": false,
+        "flat_lift_ok": true,
+        "zc_lines": 44904,
+        "dialect_rewrites": 596,
+        "extern_symbols_bound_count": 637,
+        "extern_symbols_bound_sample": [
+          "memdup_user",
+          "vmemdup_user",
+          "__xadd_wrong_size",
+          "__cmpxchg_wrong_size",
+          "__xchg_wrong_size",
+          "__compiletime_assert_0",
+          "__compiletime_assert_1",
+          "__compiletime_assert_2",
+          "__compiletime_assert_3",
+          "panic_timeout"
+        ],
+        "link_sections_preserved_count": 50,
+        "link_sections_preserved_sample": [
+          "boot_command_line->.init.data",
+          "this_cpu_off->.data..read_mostly",
+          "pcpu_hot->.data..shared_aligned",
+          "const_pcpu_hot->.data..shared_aligned",
+          "x86_spec_ctrl_current->.data",
+          "tlb_lli_4k->.data..read_mostly",
+          "tlb_lli_2m->.data..read_mostly",
+          "tlb_lli_4m->.data..read_mostly",
+          "tlb_lld_4k->.data..read_mostly",
+          "tlb_lld_2m->.data..read_mostly"
+        ],
+        "lift_err": "",
+        "zc_fmt_ok": true,
         "zc_compile_ok": false,
-        "zc_compile_err": "",
-        "zc_emitted_c_lines": 0
+        "zc_compile_err": "| ^^^^^^^^^",
+        "zc_emitted_c_lines": 0,
+        "zc_compile_err_tail": "/tmp/zc_lifted/lib_kfifo.zc:40617:1: error[E1005]: expected top-level item (`import`, `cimport`, `csource`, `link`, `comptime`, `enum`, `flags`, `struct`, `packed struct`, `extern struct`, `const`, `contract`, `impl`, `opaque`, `table`, `incremental view`, `phase`, `extern`, `pub`, or `fn`), found `_fb_13809`\n|\n40617 | _fb_13809: FmtBuf := uninit\n| ^^^^^^^^^"
       },
       {
         "file": "lib/rbtree.c",
@@ -378,20 +424,20 @@
         "zc_emitted_c_lines": 15355
       }
     ],
-    "priority_lib7_flat_lift_ok_count": 5,
+    "priority_lib7_flat_lift_ok_count": 7,
     "priority_lib7_zc_compile_ok_count": 5
   },
   "part_b": {
     "status": "ok",
     "localversion": "-zc-sovereign",
     "vmlinux_bzimage_bytes": 848896,
-    "zc_build_sec": 12.83,
-    "qemu_boot_sec": 4.51,
+    "zc_build_sec": 10.6,
+    "qemu_boot_sec": 3.94,
     "qemu_boot_has_linux_banner": true,
     "qemu_boot_has_localversion": true,
     "qemu_boot_has_ok": true,
     "qemu_boot_has_fail": false,
-    "linux_banner": "Booting from ROM..\u001bc\u001b[?7l\u001b[2JLinux version 6.12.0-zc-sovereign-dirty (root@2ce124daeea8) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #2 Wed Dec 23 14:51:34 UTC 2026",
+    "linux_banner": "Booting from ROM..\u001bc\u001b[?7l\u001b[2JLinux version 6.12.0-zc-sovereign-dirty (root@09d5be19bd7b) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #2 Wed Dec 23 15:15:39 UTC 2026",
     "ok_line": "[ZC_LINUX_SOVEREIGN_OK] kernel=6.12.0-zc-sovereign-dirty lean_seal=0xd03d99c0 valid=0 disj=1 crc_123456789=0xcbf43926 crc_zcos2=0xd1d9302b uaf_rejected=4992 sched_o1_parity=1 tel_ologn_parity=1 bench_parity=4/4",
     "fail_line": "",
     "lifted_lib_sort_c": {
@@ -434,18 +480,18 @@
       {
         "variant": "stock_o2",
         "flags": "-O2",
-        "sched_ns_x100": 28189,
-        "sched_cyc_x100": 61897,
-        "slab_ns_x100": 12229,
-        "slab_cyc_x100": 26896,
-        "crc16k_ns_x100": 14355027,
-        "crc16k_cyc_x100": 31578042,
-        "tel4k_ns_x100": 2505915,
-        "tel4k_cyc_x100": 5509960,
-        "ipc_ns_x100": 178796,
-        "ipc_cyc_x100": 393241,
-        "swarm_ns_x100": 302067,
-        "swarm_cyc_x100": 664346,
+        "sched_ns_x100": 34851,
+        "sched_cyc_x100": 76660,
+        "slab_ns_x100": 12595,
+        "slab_cyc_x100": 27548,
+        "crc16k_ns_x100": 14519826,
+        "crc16k_cyc_x100": 31939001,
+        "tel4k_ns_x100": 2537330,
+        "tel4k_cyc_x100": 5581429,
+        "ipc_ns_x100": 189160,
+        "ipc_cyc_x100": 416008,
+        "swarm_ns_x100": 312687,
+        "swarm_cyc_x100": 687738,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
@@ -457,18 +503,18 @@
       {
         "variant": "cachyos_o3_baselines",
         "flags": "-O3 -funroll-loops",
-        "sched_ns_x100": 16648,
-        "sched_cyc_x100": 36621,
-        "slab_ns_x100": 10002,
-        "slab_cyc_x100": 21878,
-        "crc16k_ns_x100": 11786107,
-        "crc16k_cyc_x100": 25911771,
-        "tel4k_ns_x100": 2058837,
-        "tel4k_cyc_x100": 4529058,
-        "ipc_ns_x100": 56467,
-        "ipc_cyc_x100": 124199,
-        "swarm_ns_x100": 290730,
-        "swarm_cyc_x100": 639459,
+        "sched_ns_x100": 17512,
+        "sched_cyc_x100": 38366,
+        "slab_ns_x100": 10557,
+        "slab_cyc_x100": 23094,
+        "crc16k_ns_x100": 12334698,
+        "crc16k_cyc_x100": 27113012,
+        "tel4k_ns_x100": 2133040,
+        "tel4k_cyc_x100": 4692026,
+        "ipc_ns_x100": 60378,
+        "ipc_cyc_x100": 132782,
+        "swarm_ns_x100": 305000,
+        "swarm_cyc_x100": 670784,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
@@ -480,18 +526,18 @@
       {
         "variant": "cachyos_o3_algo_parity",
         "flags": "-O3 -funroll-loops",
-        "sched_ns_x100": 4728,
-        "sched_cyc_x100": 10237,
-        "slab_ns_x100": 4130,
-        "slab_cyc_x100": 8950,
-        "crc16k_ns_x100": 6093962,
-        "crc16k_cyc_x100": 13402189,
-        "tel4k_ns_x100": 10200,
-        "tel4k_cyc_x100": 22421,
-        "ipc_ns_x100": 772,
-        "ipc_cyc_x100": 1676,
-        "swarm_ns_x100": 59025,
-        "swarm_cyc_x100": 129568,
+        "sched_ns_x100": 4620,
+        "sched_cyc_x100": 10161,
+        "slab_ns_x100": 4356,
+        "slab_cyc_x100": 9579,
+        "crc16k_ns_x100": 7417057,
+        "crc16k_cyc_x100": 16315182,
+        "tel4k_ns_x100": 10791,
+        "tel4k_cyc_x100": 23720,
+        "ipc_ns_x100": 794,
+        "ipc_cyc_x100": 1734,
+        "swarm_ns_x100": 58036,
+        "swarm_cyc_x100": 127520,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
@@ -503,18 +549,18 @@
       {
         "variant": "zc_turbo_o3",
         "flags": "-O3",
-        "sched_ns_x100": 4820,
-        "sched_cyc_x100": 10599,
-        "slab_ns_x100": 4811,
-        "slab_cyc_x100": 10547,
-        "crc16k_ns_x100": 4077041,
-        "crc16k_cyc_x100": 8968439,
-        "tel4k_ns_x100": 8360,
-        "tel4k_cyc_x100": 18371,
-        "ipc_ns_x100": 846,
-        "ipc_cyc_x100": 1845,
-        "swarm_ns_x100": 70487,
-        "swarm_cyc_x100": 154960,
+        "sched_ns_x100": 4973,
+        "sched_cyc_x100": 10937,
+        "slab_ns_x100": 4737,
+        "slab_cyc_x100": 10418,
+        "crc16k_ns_x100": 4208245,
+        "crc16k_cyc_x100": 9256439,
+        "tel4k_ns_x100": 9598,
+        "tel4k_cyc_x100": 21093,
+        "ipc_ns_x100": 714,
+        "ipc_cyc_x100": 1560,
+        "swarm_ns_x100": 78358,
+        "swarm_cyc_x100": 172235,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
@@ -526,64 +572,64 @@
     ],
     "speedups": {
       "sched_ns_x100": {
-        "zc_vs_stock_o2": 5.85,
-        "zc_vs_cachyos_baselines": 3.45,
-        "zc_vs_cachyos_algo_parity": 0.98
+        "zc_vs_stock_o2": 7.01,
+        "zc_vs_cachyos_baselines": 3.52,
+        "zc_vs_cachyos_algo_parity": 0.93
       },
       "slab_ns_x100": {
-        "zc_vs_stock_o2": 2.54,
-        "zc_vs_cachyos_baselines": 2.08,
-        "zc_vs_cachyos_algo_parity": 0.86
+        "zc_vs_stock_o2": 2.66,
+        "zc_vs_cachyos_baselines": 2.23,
+        "zc_vs_cachyos_algo_parity": 0.92
       },
       "crc16k_ns_x100": {
-        "zc_vs_stock_o2": 3.52,
-        "zc_vs_cachyos_baselines": 2.89,
-        "zc_vs_cachyos_algo_parity": 1.49
+        "zc_vs_stock_o2": 3.45,
+        "zc_vs_cachyos_baselines": 2.93,
+        "zc_vs_cachyos_algo_parity": 1.76
       },
       "tel4k_ns_x100": {
-        "zc_vs_stock_o2": 299.75,
-        "zc_vs_cachyos_baselines": 246.27,
-        "zc_vs_cachyos_algo_parity": 1.22
+        "zc_vs_stock_o2": 264.36,
+        "zc_vs_cachyos_baselines": 222.24,
+        "zc_vs_cachyos_algo_parity": 1.12
       },
       "ipc_ns_x100": {
-        "zc_vs_stock_o2": 211.34,
-        "zc_vs_cachyos_baselines": 66.75,
-        "zc_vs_cachyos_algo_parity": 0.91
+        "zc_vs_stock_o2": 264.93,
+        "zc_vs_cachyos_baselines": 84.56,
+        "zc_vs_cachyos_algo_parity": 1.11
       },
       "swarm_ns_x100": {
-        "zc_vs_stock_o2": 4.29,
-        "zc_vs_cachyos_baselines": 4.12,
-        "zc_vs_cachyos_algo_parity": 0.84
+        "zc_vs_stock_o2": 3.99,
+        "zc_vs_cachyos_baselines": 3.89,
+        "zc_vs_cachyos_algo_parity": 0.74
       },
       "sched_cyc_x100": {
-        "zc_vs_stock_o2": 5.84,
-        "zc_vs_cachyos_baselines": 3.46,
-        "zc_vs_cachyos_algo_parity": 0.97
+        "zc_vs_stock_o2": 7.01,
+        "zc_vs_cachyos_baselines": 3.51,
+        "zc_vs_cachyos_algo_parity": 0.93
       },
       "slab_cyc_x100": {
-        "zc_vs_stock_o2": 2.55,
-        "zc_vs_cachyos_baselines": 2.07,
-        "zc_vs_cachyos_algo_parity": 0.85
+        "zc_vs_stock_o2": 2.64,
+        "zc_vs_cachyos_baselines": 2.22,
+        "zc_vs_cachyos_algo_parity": 0.92
       },
       "crc16k_cyc_x100": {
-        "zc_vs_stock_o2": 3.52,
-        "zc_vs_cachyos_baselines": 2.89,
-        "zc_vs_cachyos_algo_parity": 1.49
+        "zc_vs_stock_o2": 3.45,
+        "zc_vs_cachyos_baselines": 2.93,
+        "zc_vs_cachyos_algo_parity": 1.76
       },
       "tel4k_cyc_x100": {
-        "zc_vs_stock_o2": 299.93,
-        "zc_vs_cachyos_baselines": 246.53,
-        "zc_vs_cachyos_algo_parity": 1.22
+        "zc_vs_stock_o2": 264.61,
+        "zc_vs_cachyos_baselines": 222.44,
+        "zc_vs_cachyos_algo_parity": 1.12
       },
       "ipc_cyc_x100": {
-        "zc_vs_stock_o2": 213.14,
-        "zc_vs_cachyos_baselines": 67.32,
-        "zc_vs_cachyos_algo_parity": 0.91
+        "zc_vs_stock_o2": 266.67,
+        "zc_vs_cachyos_baselines": 85.12,
+        "zc_vs_cachyos_algo_parity": 1.11
       },
       "swarm_cyc_x100": {
-        "zc_vs_stock_o2": 4.29,
-        "zc_vs_cachyos_baselines": 4.13,
-        "zc_vs_cachyos_algo_parity": 0.84
+        "zc_vs_stock_o2": 3.99,
+        "zc_vs_cachyos_baselines": 3.89,
+        "zc_vs_cachyos_algo_parity": 0.74
       }
     },
     "honest_notes": [
@@ -595,10 +641,10 @@
   "colab_billing": {
     "session_name": "zc_linux_sovereign",
     "accelerator": "CPU_ONLY",
-    "balance_before": 2516.6,
-    "balance_after": 2516.57,
-    "compute_units_spent": 0.03,
-    "wall_time_sec": 1089.73
+    "balance_before": 2516.57,
+    "balance_after": 2516.56,
+    "compute_units_spent": 0.01,
+    "wall_time_sec": 1024.22
   },
   "baseline_comparison_vs_zc_os2": {
     "baseline_report": "projects/zc_os2/reports/colab_linux_dialect_report.json",
