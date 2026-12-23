@@ -370,9 +370,13 @@ static inline int zcvid_capsule_v3_validate(
         if (n.owner_region != own) return 10;
         const ZcvidCap3Region *rg = &regs[own];
         switch (n.op) {
-            case ZCVID_CAP3_OP_PARAM:
-                if (n.lhs >= h.param_count) return 10;
+            case ZCVID_CAP3_OP_PARAM: {
+                uint16_t max_p = (own != h.entry_region &&
+                    (ancestors_mask[own] & (UINT64_C(1) << h.entry_region)) == 0u)
+                    ? (uint16_t)2u : h.param_count;
+                if (n.lhs >= max_p) return 10;
                 break;
+            }
             case ZCVID_CAP3_OP_CONST_I64:
                 break;
             case ZCVID_CAP3_OP_LOOP_ACC:
@@ -446,6 +450,9 @@ static inline int zcvid_capsule_v3_validate(
                 if (n.aux >= h.region_count || regs[n.aux].kind != ZCVID_CAP3_REG_LAMBDA) return 11;
                 if (n.aux >= own) return 11; /* acyclic lambda call graph */
                 if (!zcvid_cap3_operand_ok(n.lhs, i, own, h.node_count, node_owner, ancestors_mask)) return 10;
+                if ((n.node_flags & 1u) != 0u) {
+                    if (!zcvid_cap3_operand_ok(n.rhs, i, own, h.node_count, node_owner, ancestors_mask)) return 10;
+                }
                 break;
             default:
                 return 10;

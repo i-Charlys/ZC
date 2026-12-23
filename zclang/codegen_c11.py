@@ -7398,15 +7398,73 @@ class _C11Codegen:
                                 if (lhs_rng is not None and lhs_rng[1] is not None)
                                 else None
                             )
+                            if hi_q is None:
+                                lhs_ty = self.tc.type_of(stmt.init.left)
+                                for cand_ty in (lhs_ty, ty):
+                                    if isinstance(cand_ty, PrimTy) and cand_ty.name in (
+                                        "u8", "u16", "u32", "u64", "usize",
+                                    ):
+                                        bw = {"u8": 8, "u16": 16, "u32": 32, "u64": 64, "usize": 64}[cand_ty.name]
+                                        hi_q = ((1 << bw) - 1) // k_div
+                                        break
                             self._guard_state.refine_bound(c_name, 0, hi_q)
                             self._guard_state.add_poly_le({c_name: -1}, 0)
+                            if hi_q is not None:
+                                self._guard_state.add_poly_le({c_name: 1}, hi_q)
                             if lhs_aff is not None:
                                 cm = {k: -v for k, v in lhs_aff[0].items()}
                                 cm[c_name] = cm.get(c_name, 0) + k_div
                                 self._guard_state.add_poly_le(cm, lhs_aff[1])
+                elif isinstance(stmt.init, BinExpr) and stmt.init.op == "<<":
+                    # Non-overflowing left shift by constant `sh`: exact equality `c_name == (1 << sh) * lhs`
+                    sh = self._const_int_expr(stmt.init.right)
+                    ty_hi_map = {
+                        "u8": (1 << 8) - 1, "u16": (1 << 16) - 1,
+                        "u32": (1 << 32) - 1, "u64": (1 << 64) - 1, "usize": (1 << 64) - 1,
+                        "i8": (1 << 7) - 1, "i16": (1 << 15) - 1,
+                        "i32": (1 << 31) - 1, "i64": (1 << 63) - 1, "isize": (1 << 63) - 1,
+                    }
+                    ty_hi = ty_hi_map.get(ty.name) if isinstance(ty, PrimTy) else None
+                    if sh is not None and 0 <= sh <= 30 and ty_hi is not None:
+                        k_mul = 1 << sh
+                        max_lhs = ty_hi // k_mul
+                        lhs_rng = self._eval_guarded_const_range(stmt.init.left)
+                        lhs_aff = self._extract_affine(stmt.init.left)
+                        lhs_nonneg = (lhs_rng is not None and lhs_rng[0] >= 0) or (
+                            lhs_aff is not None
+                            and self._farkas_try_upper_const(
+                                ({k: -v for k, v in lhs_aff[0].items()}, -lhs_aff[1]), 0
+                            )
+                        )
+                        no_ovf = (
+                            lhs_rng is not None and lhs_rng[1] is not None and lhs_rng[1] <= max_lhs
+                        ) or (
+                            lhs_aff is not None and self._farkas_try_upper_const(lhs_aff, max_lhs)
+                        )
+                        if lhs_nonneg and no_ovf:
+                            if lhs_aff is not None:
+                                am, ac = self._aff_scale(lhs_aff, k_mul)
+                                c_le = dict(am)
+                                c_le[c_name] = c_le.get(c_name, 0) - 1
+                                self._guard_state.add_poly_le(c_le, -ac)
+                                c_ge = {k: -v for k, v in am.items()}
+                                c_ge[c_name] = c_ge.get(c_name, 0) + 1
+                                self._guard_state.add_poly_le(c_ge, ac)
+                            lo_s = (lhs_rng[0] * k_mul) if (lhs_rng is not None and lhs_rng[0] >= 0) else 0
+                            hi_s = (
+                                (lhs_rng[1] * k_mul)
+                                if (lhs_rng is not None and lhs_rng[1] is not None)
+                                else ty_hi
+                            )
+                            self._guard_state.refine_bound(c_name, lo_s, hi_s)
+                            self._guard_state.add_poly_le({c_name: -1}, -lo_s)
+                            self._guard_state.add_poly_le({c_name: 1}, hi_s)
                 len_arr = self._match_arr_len_minus_k(stmt.init)
                 if len_arr is not None and len_arr[1] == 0:
                     self._guard_state.len_aliases[c_name] = len_arr[0]
+                    len_v = f"__len:{len_arr[0]}"
+                    self._guard_state.add_poly_le({c_name: 1, len_v: -1}, 0)
+                    self._guard_state.add_poly_le({c_name: -1, len_v: 1}, 0)
             elif isinstance(ty, SliceTy):
                 if isinstance(stmt.init, SubSliceExpr):
                     c_start = self._const_int_expr(stmt.init.start)

@@ -344,6 +344,9 @@ static inline int zc_cap3_eval_region(
                 uint64_t sub_params[ZCVID_CAP3_MAX_PARAMS];
                 memset(sub_params, 0, sizeof(sub_params));
                 sub_params[0] = vals[n.lhs];
+                if ((n.node_flags & 1u) != 0u) {
+                    sub_params[1] = vals[n.rhs];
+                }
                 uint64_t sub_res = 0u;
                 int rc = zc_cap3_eval_region(
                     buf, h, regs, n.aux, ctx, sub_params, vals,
@@ -617,8 +620,13 @@ static inline size_t zc_cap3_finalize(ZcCap3Builder *b, uint16_t entry_region) {
                 break;
             case ZCVID_CAP3_OP_GAMMA:
             case ZCVID_CAP3_OP_MEM_LOAD:
+                if (nd->lhs < b->node_count) nd->lhs = old_to_new[nd->lhs];
+                break;
             case ZCVID_CAP3_OP_LAMBDA_CALL:
                 if (nd->lhs < b->node_count) nd->lhs = old_to_new[nd->lhs];
+                if ((nd->node_flags & 1u) != 0u && nd->rhs < b->node_count) {
+                    nd->rhs = old_to_new[nd->rhs];
+                }
                 break;
             case ZCVID_CAP3_OP_SILICON_OP:
                 if ((nd->node_flags & 1u) != 0u && nd->lhs < b->node_count) {

@@ -49,6 +49,9 @@ CERTIFIED_RULES: Dict[str, str] = {
     "xor_self": "ZcCoreIRCert.aegraph_xor_self",
     "sub_self": "ZcCoreIRCert.aegraph_sub_self",
     "sub_zero": "ZcCoreIRCert.aegraph_sub_zero",
+    "add_shl_mul_right": "ZcvidBinaryLiftProof.bv64_add_shl_eq_mul_pow2_plus_1",
+    "add_shl_mul_left": "ZcvidBinaryLiftProof.bv64_shl_add_eq_mul_pow2_plus_1",
+    "sub_shl_mul": "ZcvidBinaryLiftProof.bv64_sub_shl_eq_mul_pow2_minus_1",
     "const_fold": "ZcCoreIRCert.aegraph_const_fold",
     "cse_ref": "ZcCoreIRCert.aegraph_cse_reflexive",
 }
@@ -439,6 +442,78 @@ def _check_local_rule(
             and rhs == lhs.args[0]
         )
 
+    if rule_id == "add_shl_mul_right":
+        # x + (x << k) -> x * (2^k + 1), 1 <= k < bitwidth
+        if (
+            lhs.op != "add"
+            or len(lhs.args) != 2
+            or lhs.args[1].op != "shl"
+            or len(lhs.args[1].args) != 2
+            or lhs.args[1].args[0] != lhs.args[0]
+            or lhs.args[1].args[1].op != "const"
+            or lhs.args[1].args[1].value is None
+        ):
+            return False
+        k = lhs.args[1].args[1].value
+        if not (1 <= k < bitwidth):
+            return False
+        factor = ((1 << k) + 1) & mask
+        return (
+            rhs.op == "mul"
+            and len(rhs.args) == 2
+            and rhs.args[0] == lhs.args[0]
+            and rhs.args[1].op == "const"
+            and rhs.args[1].value == factor
+        )
+
+    if rule_id == "add_shl_mul_left":
+        # (x << k) + x -> x * (2^k + 1), 1 <= k < bitwidth
+        if (
+            lhs.op != "add"
+            or len(lhs.args) != 2
+            or lhs.args[0].op != "shl"
+            or len(lhs.args[0].args) != 2
+            or lhs.args[0].args[0] != lhs.args[1]
+            or lhs.args[0].args[1].op != "const"
+            or lhs.args[0].args[1].value is None
+        ):
+            return False
+        k = lhs.args[0].args[1].value
+        if not (1 <= k < bitwidth):
+            return False
+        factor = ((1 << k) + 1) & mask
+        return (
+            rhs.op == "mul"
+            and len(rhs.args) == 2
+            and rhs.args[0] == lhs.args[1]
+            and rhs.args[1].op == "const"
+            and rhs.args[1].value == factor
+        )
+
+    if rule_id == "sub_shl_mul":
+        # (x << k) - x -> x * (2^k - 1), 2 <= k < bitwidth
+        if (
+            lhs.op != "sub"
+            or len(lhs.args) != 2
+            or lhs.args[0].op != "shl"
+            or len(lhs.args[0].args) != 2
+            or lhs.args[0].args[0] != lhs.args[1]
+            or lhs.args[0].args[1].op != "const"
+            or lhs.args[0].args[1].value is None
+        ):
+            return False
+        k = lhs.args[0].args[1].value
+        if not (2 <= k < bitwidth):
+            return False
+        factor = ((1 << k) - 1) & mask
+        return (
+            rhs.op == "mul"
+            and len(rhs.args) == 2
+            and rhs.args[0] == lhs.args[1]
+            and rhs.args[1].op == "const"
+            and rhs.args[1].value == factor
+        )
+
     if rule_id == "const_fold":
         if rhs.op != "const" or rhs.value is None:
             return False
@@ -611,12 +686,30 @@ class AEGraph:
                 return l_id, "add_zero"
             if lv == 0:
                 return r_id, "zero_add"
+            r_node = self.nodes[r_id]
+            if r_node.op == "shl" and len(r_node.children) == 2 and r_node.children[0] == l_id:
+                kv = self._node_const_val(r_node.children[1])
+                if kv is not None and 1 <= kv < self.bitwidth:
+                    mul_id = self.add_op("mul", (l_id, self.add_const((1 << kv) + 1)))
+                    return mul_id, "add_shl_mul_right"
+            l_node = self.nodes[l_id]
+            if l_node.op == "shl" and len(l_node.children) == 2 and l_node.children[0] == r_id:
+                kv = self._node_const_val(l_node.children[1])
+                if kv is not None and 1 <= kv < self.bitwidth:
+                    mul_id = self.add_op("mul", (r_id, self.add_const((1 << kv) + 1)))
+                    return mul_id, "add_shl_mul_left"
 
         elif nd.op == "sub":
             if l_id == r_id:
                 return self.add_const(0), "sub_self"
             if rv == 0:
                 return l_id, "sub_zero"
+            l_node = self.nodes[l_id]
+            if l_node.op == "shl" and len(l_node.children) == 2 and l_node.children[0] == r_id:
+                kv = self._node_const_val(l_node.children[1])
+                if kv is not None and 2 <= kv < self.bitwidth:
+                    mul_id = self.add_op("mul", (r_id, self.add_const((1 << kv) - 1)))
+                    return mul_id, "sub_shl_mul"
 
         elif nd.op == "mul":
             if rv == 0:

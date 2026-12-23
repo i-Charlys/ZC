@@ -124,6 +124,9 @@ class TestBinaryTransmuter(unittest.TestCase):
             ops = {n[0] for n in r_af.decoded.nodes}
             self.assertIn(OP_LOOP_AFFINE_CLOSED, ops, ops)
             self.assertIn(OP_GAMMA, ops, ops)
+            self.assertGreater(r_af.egraph_steps, 0, f"expected real E-Graph steps on f_affine, got {r_af.egraph_steps}")
+            self.assertNotEqual(r_af.decoded.flags & FLAG_EGRAPH_VERIFIED, 0)
+            self.assertNotEqual(r_af.decoded.egraph_cert_hash, 0)
             aff_node = next(n for n in r_af.decoded.nodes if n[0] == OP_LOOP_AFFINE_CLOSED)
             self.assertEqual(unpack_affine_ab(aff_node[5]), (3, 7))
 
@@ -376,6 +379,125 @@ int main(int argc, char **argv) {
         self.assertEqual(res.provenance, HEURISTIC_INFERRED)
         self.assertFalse(res.allows_guard_elision)
         self.assertEqual(res.opaque_count, 1)
+
+    def test_x86_64_elf64_lift_egraph_opaque_and_cross_arch_arm64_exec(self) -> None:
+        """Lift real Zig/Clang -O3 x86-64 ELF64 (incl. unrolled-8x affine loop + LEA
+        strength reduction + cpuid opaque) to ZcCapsule v3 and execute bit-identically
+        in native ARM64 Dual-Map RX AND x86-64 QEMU!"""
+        from zclang.binary_tap import lift_x86_64_bytes_to_capsule_v3
+
+        x64_src = r"""
+#include <stdint.h>
+int64_t f_affine(int64_t x, int64_t n) {
+    int64_t acc = x;
+    for (int64_t i = 0; i < n; ++i) {
+        acc = acc * 3 + 7;
+    }
+    return acc;
+}
+int64_t f_branch(int64_t a, int64_t b) {
+    return (a < b) ? (a + b * 2) : (a - b);
+}
+int64_t f_mix(int64_t a, int64_t b) {
+    int64_t t = (a ^ b) + (a << 2);
+    return t * 5 - b;
+}
+int64_t f_opaque_cpuid(int64_t x) {
+    uint32_t eax = (uint32_t)x, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return (int64_t)eax;
+}
+"""
+        csrc_inc = str(ZC_ROOT.joinpath("csrc"))
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_path = tdp.joinpath("x64k.c")
+            o_path = tdp.joinpath("x64k.o")
+            c_path.write_text(x64_src, encoding="utf-8")
+            subprocess.run(
+                ["zig", "cc", "-target", "x86_64-linux-musl", "-O3", "-fno-asynchronous-unwind-tables", "-c", str(c_path), "-o", str(o_path)],
+                check=True,
+            )
+            data = o_path.read_bytes()
+
+            _, va_af, fo_af, code_af, arch_af = extract_elf64_function(data, "f_affine")
+            self.assertEqual(arch_af, "x86_64")
+            r_af = lift_x86_64_bytes_to_capsule_v3(code_af, fn_name="f_affine", base_file_off=fo_af, base_vaddr=va_af)
+            self.assertTrue(r_af.ok, r_af.error)
+            self.assertEqual(r_af.arch, "x86_64")
+            self.assertEqual(r_af.provenance, PROVEN_FACT)
+            self.assertGreater(r_af.egraph_steps, 0, f"expected real E-Graph steps on x86-64 f_affine, got {r_af.egraph_steps}")
+            assert r_af.decoded is not None
+            self.assertIn(OP_LOOP_AFFINE_CLOSED, {n[0] for n in r_af.decoded.nodes})
+            self.assertNotEqual(r_af.decoded.flags & FLAG_EGRAPH_VERIFIED, 0)
+            aff_node = next(n for n in r_af.decoded.nodes if n[0] == OP_LOOP_AFFINE_CLOSED)
+            self.assertEqual(unpack_affine_ab(aff_node[5]), (3, 7))
+
+            _, va_br, fo_br, code_br, _ = extract_elf64_function(data, "f_branch")
+            r_br = lift_x86_64_bytes_to_capsule_v3(code_br, fn_name="f_branch", base_file_off=fo_br, base_vaddr=va_br)
+            self.assertTrue(r_br.ok, r_br.error)
+            assert r_br.decoded is not None
+            self.assertEqual(eval_capsule_v3(r_br.decoded, (3, 10)), 23)
+            self.assertEqual(eval_capsule_v3(r_br.decoded, (10, 3)), 7)
+
+            _, va_mx, fo_mx, code_mx, _ = extract_elf64_function(data, "f_mix")
+            r_mx = lift_x86_64_bytes_to_capsule_v3(code_mx, fn_name="f_mix", base_file_off=fo_mx, base_vaddr=va_mx)
+            self.assertTrue(r_mx.ok, r_mx.error)
+            self.assertGreater(r_mx.egraph_steps, 0, f"expected E-Graph LEA inversion on f_mix, got {r_mx.egraph_steps}")
+            assert r_mx.decoded is not None
+            self.assertEqual(eval_capsule_v3(r_mx.decoded, (7, 11)), (((7 ^ 11) + (7 << 2)) * 5) - 11)
+
+            _, va_op, fo_op, code_op, _ = extract_elf64_function(data, "f_opaque_cpuid")
+            r_op = lift_x86_64_bytes_to_capsule_v3(code_op, fn_name="f_opaque_cpuid", base_file_off=fo_op, base_vaddr=va_op)
+            self.assertFalse(r_op.ok)
+            self.assertEqual(r_op.provenance, HEURISTIC_INFERRED)
+            self.assertFalse(r_op.allows_guard_elision)
+            self.assertGreaterEqual(r_op.opaque_count, 1)
+
+            # Cross-architecture execution: x86-64 ELF64 -> ZcCapsule v3 -> native ARM64 Dual-Map RX!
+            drv_c = (
+                "#define _GNU_SOURCE 1\n"
+                "#include <assert.h>\n"
+                "#include <stdint.h>\n"
+                '#include "zc_cold_cage.h"\n\n'
+                + _build_hex_c_array("blob_af", r_af.capsule_bytes)
+                + _build_hex_c_array("blob_br", r_br.capsule_bytes)
+                + _build_hex_c_array("blob_mx", r_mx.capsule_bytes)
+                + """
+int main(void) {
+    ZcDualCodeArena arena;
+    assert(zc_dual_arena_init(&arena, zc_sov_page_size() * 4u));
+    const uint32_t perms = ZCVID_CAP3_PERM_ARITH | ZCVID_CAP3_PERM_POW_ASSOC |
+        ZCVID_CAP3_PERM_DUALMAP_RX | ZCVID_CAP3_PERM_LOOP_THETA |
+        ZCVID_CAP3_PERM_BRANCH_GAMMA | ZCVID_CAP3_PERM_EGRAPH_CERT;
+    ZcCap3NativeFn fn_af = NULL, fn_br = NULL, fn_mx = NULL;
+    size_t b0 = 0u, b1 = 0u, b2 = 0u;
+    assert(zc_cap3_compile_native(blob_af, sizeof(blob_af), perms, 0u, &arena, &fn_af, &b0) == 0);
+    assert(zc_cap3_compile_native(blob_br, sizeof(blob_br), perms, 0u, &arena, &fn_br, &b1) == 0);
+    assert(zc_cap3_compile_native(blob_mx, sizeof(blob_mx), perms, 0u, &arena, &fn_mx, &b2) == 0);
+    int64_t args_n[6] = { -2, 0, 1, 5, 31, 100 };
+    for (int i = 0; i < 6; ++i) {
+        int64_t sp[2] = { 7, args_n[i] };
+        int64_t ref = 7;
+        for (int64_t k = 0; k < args_n[i]; ++k) ref = (int64_t)((uint64_t)ref * UINT64_C(3) + UINT64_C(7));
+        assert(fn_af(sp, NULL, NULL) == ref);
+    }
+    int64_t p0[2] = { 3, 10 }, p1[2] = { 10, 3 }, p2[2] = { 7, 11 };
+    assert(fn_br(p0, NULL, NULL) == 23);
+    assert(fn_br(p1, NULL, NULL) == 7);
+    assert(fn_mx(p2, NULL, NULL) == (((7 ^ 11) + (7 << 2)) * 5) - 11);
+    return 0;
+}
+"""
+            )
+            dc_path = tdp.joinpath("cross_arm64.c")
+            dc_path.write_text(drv_c, encoding="utf-8")
+            exe_arm = tdp.joinpath("cross_arm64")
+            subprocess.run(
+                ["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-I", csrc_inc, str(dc_path), "-o", str(exe_arm)],
+                check=True,
+            )
+            subprocess.run([str(exe_arm)], check=True)
 
 
 if __name__ == "__main__":

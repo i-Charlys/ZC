@@ -311,6 +311,33 @@ void tiny_sort(int *arr, int n) {
             ])
             self.assertTrue(obj.is_file() and obj.stat().st_size > 0)
 
+    def test_crc32_turbo_zero_bounds_checks_and_driver_exit_constants(self) -> None:
+        import ast
+        from zclang import errors as zc_errors
+
+        with tempfile.TemporaryDirectory() as td:
+            out_c = Path(td) / "zc_crc32_turbo.c"
+            _run([
+                sys.executable, str(ZC_BIN), "--strict-syntax", "--emit-lib",
+                "--emit-c", str(out_c), str(TURBO_DIR / "zc_crc32_turbo.zc"),
+            ])
+            c_txt = out_c.read_text(encoding="utf-8")
+            self.assertEqual(
+                c_txt.count("zc_rt_check_idx"),
+                0,
+                f"Expected 0 zc_rt_check_idx in zc_crc32_turbo.zc, found {c_txt.count('zc_rt_check_idx')}",
+            )
+
+        drv_src = (REPO_ROOT / "zclang" / "driver.py").read_text(encoding="utf-8")
+        tree = ast.parse(drv_src)
+        defined_exits = {nm for nm in dir(zc_errors) if nm.startswith("EXIT_")}
+        # Also include module-level imported/assigned EXIT_* names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id.startswith("EXIT_"):
+                self.assertIn(node.id, defined_exits, f"undefined EXIT_* constant in driver.py: {node.id}")
+        self.assertNotIn("EXIT_PARSE_OR_SYNTAX", drv_src)
+        self.assertNotIn("EXIT_CC_FAIL", drv_src)
+
 
 if __name__ == "__main__":
     unittest.main()

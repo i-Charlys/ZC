@@ -5057,6 +5057,7 @@ struct Cap3Build {
     mem_count: i32
     helper_hashes: u64[4]
     helper_regs: i32[4]
+    helper_arity: i32[4]
     helper_is_id_barrier: bool[4]
     helper_silicon_eff: u32[4]
     helper_count: i32
@@ -5617,7 +5618,7 @@ fn cap3_lift_expr(src: const u8[], lex: &LexBuf, ast: &AstArena, cb: &Cap3Build,
             return ref
         }
         NodeKind.Call => {
-            if nd.a < 0i32 || ast.nodes[nd.a].kind != NodeKind.Ident || nd.aux != 1i32 || nd.b < 0i32 {
+            if nd.a < 0i32 || ast.nodes[nd.a].kind != NodeKind.Ident || (nd.aux != 1i32 && nd.aux != 2i32) || nd.b < 0i32 {
                 cb.ok = false
                 return -1i32
             }
@@ -5628,10 +5629,45 @@ fn cap3_lift_expr(src: const u8[], lex: &LexBuf, ast: &AstArena, cb: &Cap3Build,
                 cb.ok = false
                 return -1i32
             }
+            if nd.aux != cb.helper_arity[hi] {
+                cb.ok = false
+                return -1i32
+            }
             arg_n := cap3_lift_expr(src, &lex, &ast, &cb, reg, nd.b, fuel - 1)
             if !cb.ok || arg_n < 0i32 {
                 cb.ok = false
                 return -1i32
+            }
+            if nd.aux == 2i32 {
+                arg1_ast := ast.nodes[nd.b].next_sib
+                if arg1_ast < 0i32 {
+                    cb.ok = false
+                    return -1i32
+                }
+                arg1_n := cap3_lift_expr(src, &lex, &ast, &cb, reg, arg1_ast, fuel - 1)
+                if !cb.ok || arg1_n < 0i32 {
+                    cb.ok = false
+                    return -1i32
+                }
+                eff2 := cb.helper_silicon_eff[hi]
+                if eff2 != 0u32 {
+                    cb.req_caps |= CAP3_PERM_SILICON_OP
+                    cb.silicon_effect_mask |= eff2
+                    sop2 := cap3_add_node(&cb, reg, CAP3_OP_SILICON_OP, 0u8, arg_n, 0i32, u16(eff2), 0u64)
+                    if !cb.ok || sop2 < 0i32 {
+                        cb.ok = false
+                        return -1i32
+                    }
+                    cb.nodes[sop2].node_flags = 1u32
+                    arg_n = sop2
+                }
+                cn2 := cap3_add_node(&cb, reg, CAP3_OP_LAMBDA_CALL, 0u8, arg_n, arg1_n, u16(cb.helper_regs[hi]), 0u64)
+                if !cb.ok || cn2 < 0i32 {
+                    cb.ok = false
+                    return -1i32
+                }
+                cb.nodes[cn2].node_flags = 1u32
+                return cn2
             }
             eff := cb.helper_silicon_eff[hi]
             if eff != 0u32 || cb.helper_is_id_barrier[hi] {
@@ -6138,7 +6174,11 @@ fn cap3_finalize(cb: &Cap3Build) -> bool {
             rhs_u16 = 0u16
         } else if n.op == CAP3_OP_LAMBDA_CALL {
             lhs_u16 = cb.remap[n.lhs]
-            rhs_u16 = 0u16
+            if (n.node_flags & 1u32) != 0u32 {
+                rhs_u16 = cb.remap[n.rhs]
+            } else {
+                rhs_u16 = 0u16
+            }
         } else if n.op == CAP3_OP_GAMMA {
             lhs_u16 = cb.remap[n.lhs]
             rhs_u16 = u16(n.rhs)
@@ -6245,7 +6285,7 @@ fn cap3_lift_fn(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, fn
             next
         }
         hfd := syms.fns[h_idx]
-        if hfd.is_extern || hfd.is_sovereign || hfd.param_count != 1i32 {
+        if hfd.is_extern || hfd.is_sovereign || (hfd.param_count != 1i32 && hfd.param_count != 2i32) {
             cb.ok = false
             next
         }
@@ -6257,6 +6297,15 @@ fn cap3_lift_fn(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, fn
         if hp0.ty.base != BaseType.I64 || hp0.ty.tflags != TypeFlags.None {
             cb.ok = false
             next
+        }
+        hp1_hash := 0u64
+        if hfd.param_count == 2i32 {
+            hp1 := syms.params[i64(hfd.param_start) + 1]
+            if hp1.ty.base != BaseType.I64 || hp1.ty.tflags != TypeFlags.None {
+                cb.ok = false
+                next
+            }
+            hp1_hash = hp1.name_hash
         }
         if hfd.is_silicon_op && (hfd.silicon_eff_mask & ~CAP3_EFF_BARRIER) != 0u32 {
             cb.ok = false
@@ -6271,7 +6320,7 @@ fn cap3_lift_fn(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, fn
         ast.depth = 0i32
         h_body := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, 64)
         is_id_bar := false
-        if hfd.is_silicon_op && h_body >= 0i32 && ast.nodes[h_body].kind == NodeKind.Block {
+        if hfd.is_silicon_op && hfd.param_count == 1i32 && h_body >= 0i32 && ast.nodes[h_body].kind == NodeKind.Block {
             s0 := ast.nodes[h_body].a
             if s0 >= 0i32 && ast.nodes[s0].next_sib < 0i32 {
                 sn0 := ast.nodes[s0]
@@ -6289,6 +6338,7 @@ fn cap3_lift_fn(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, fn
         if is_id_bar {
             cb.helper_hashes[hc] = ch
             cb.helper_regs[hc] = -1i32
+            cb.helper_arity[hc] = 1i32
             cb.helper_is_id_barrier[hc] = true
             cb.helper_silicon_eff[hc] = hfd.silicon_eff_mask
             cb.helper_count = hc + 1i32
@@ -6300,6 +6350,10 @@ fn cap3_lift_fn(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, fn
                 cb.env_count = 0i32
                 hp_node := cap3_add_node(&cb, hreg, CAP3_OP_PARAM, 0u8, 0i32, 0i32, 0u16, 0u64)
                 cap3_env_set(&cb, hp0.name_hash, hp_node)
+                if hfd.param_count == 2i32 {
+                    hp1_node := cap3_add_node(&cb, hreg, CAP3_OP_PARAM, 0u8, 1i32, 0i32, 0u16, 0u64)
+                    cap3_env_set(&cb, hp1_hash, hp1_node)
+                }
                 h_ret := cap3_lift_block(src, &lex, &ast, &cb, hreg, h_body, 16)
                 if !cb.ok || h_ret < 0i32 {
                     cb.ok = false
@@ -6307,6 +6361,7 @@ fn cap3_lift_fn(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, fn
                     cb.regs[hreg].result_raw = cap3_ensure_local(&cb, hreg, h_ret)
                     cb.helper_hashes[hc] = ch
                     cb.helper_regs[hc] = hreg
+                    cb.helper_arity[hc] = hfd.param_count
                     cb.helper_is_id_barrier[hc] = false
                     if hfd.is_silicon_op {
                         cb.helper_silicon_eff[hc] = hfd.silicon_eff_mask
@@ -7826,7 +7881,9 @@ fn main() -> i32 {
 
     if cflags.has(CompileFlags.IncrementalMem) {
         // Step 1: Cold compile base input & commit cache
-        _ := compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], false, true, strict_syn)
+        inc_cold_incremental := false
+        inc_cold_emit := true
+        _ := compile_module(src_buf[0..src_len], &lex[0], &syms[0], &ast[0], &out[0], &cache[0], inc_cold_incremental, inc_cold_emit, strict_syn)
         cache_commit(&cache[0], &syms[0], &out[0])
 
         // Step 2: Load edited file into src_buf and run incremental compile (timed)

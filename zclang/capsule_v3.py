@@ -863,14 +863,18 @@ def render_capsule_v3_as_zc(blob: bytes, *, fn_name: str = "capsule_entry") -> s
         start = rg[2]
         cnt = rg[3]
         res_node = rg[4]
+        def _has_param1(r_idx: int) -> bool:
+            rg = dec.regions[r_idx]
+            for j in range(rg[2], rg[2] + rg[3]):
+                if dec.nodes[j][0] == OP_PARAM and dec.nodes[j][2] == 1:
+                    return True
+            return False
+
         for i in range(start, start + cnt):
             op, rid, lhs, rhs, aux, imm, _own, nflags = dec.nodes[i]
             v = f"v{i}"
             if op == OP_PARAM:
-                if is_helper:
-                    lines.append(f"{indent}{v}: i64 := p0")
-                else:
-                    lines.append(f"{indent}{v}: i64 := p{lhs}")
+                lines.append(f"{indent}{v}: i64 := p{lhs}")
             elif op == OP_CONST_I64:
                 lines.append(f"{indent}{v}: i64 := {imm}i64")
             elif op == OP_LOOP_ACC:
@@ -965,13 +969,22 @@ def render_capsule_v3_as_zc(blob: bytes, *, fn_name: str = "capsule_entry") -> s
                 else:
                     lines.append(f"{indent}{v}: i64 := {imm}i64")
             elif op == OP_LAMBDA_CALL:
-                lines.append(f"{indent}{v}: i64 := _cap3_fn_{aux}(v{lhs})")
+                if (nflags & 1) != 0:
+                    lines.append(f"{indent}{v}: i64 := _cap3_fn_{aux}(v{lhs}, v{rhs})")
+                else:
+                    lines.append(f"{indent}{v}: i64 := _cap3_fn_{aux}(v{lhs})")
             else:
                 lines.append(f"{indent}{v}: i64 := 0i64")
         return f"v{res_node}"
 
     for hidx in helper_lambdas:
-        lines.append(f"fn _cap3_fn_{hidx}(p0: i64) -> i64 {{")
+        hrg = dec.regions[hidx]
+        has_p1 = any(
+            dec.nodes[j][0] == OP_PARAM and dec.nodes[j][2] == 1
+            for j in range(hrg[2], hrg[2] + hrg[3])
+        )
+        hsig = "p0: i64, p1: i64" if has_p1 else "p0: i64"
+        lines.append(f"fn _cap3_fn_{hidx}({hsig}) -> i64 {{")
         hres = emit_region(hidx, "    ", is_helper=True)
         lines.append(f"    return {hres}")
         lines.append("}")
@@ -1188,7 +1201,7 @@ def pack_capsule_v3_from_ast_program(
     if link_section:
         b.set_link_section(link_section)
 
-    compiled_helpers: Dict[str, int] = {}
+    compiled_helpers: Dict[str, Tuple[int, int]] = {}
 
     def emit_expr(reg: int, expr: object, cur_env: Dict[str, NodeRef]) -> NodeRef:
         if mod_prime == 0 and isinstance(expr, BinExpr):
@@ -1214,8 +1227,14 @@ def pack_capsule_v3_from_ast_program(
             return b.add_node(reg, OP_MEM_LOAD, region_id=rid, lhs=emit_expr(reg, expr.index, cur_env))
         if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr):
             cn = expr.callee.name
-            if cn in compiled_helpers and len(expr.args) == 1:
-                return b.add_node(reg, OP_LAMBDA_CALL, lhs=emit_expr(reg, expr.args[0], cur_env), aux=compiled_helpers[cn])
+            if cn in compiled_helpers:
+                hreg, harity = compiled_helpers[cn]
+                if harity == 1 and len(expr.args) == 1:
+                    return b.add_node(reg, OP_LAMBDA_CALL, lhs=emit_expr(reg, expr.args[0], cur_env), aux=hreg)
+                if harity == 2 and len(expr.args) == 2:
+                    a0 = emit_expr(reg, expr.args[0], cur_env)
+                    a1 = emit_expr(reg, expr.args[1], cur_env)
+                    return b.add_node(reg, OP_LAMBDA_CALL, lhs=a0, rhs=a1, aux=hreg, node_flags=1)
             raise ValueError(f"unsupported ZC call `{cn}` in capsule v3")
         if isinstance(expr, BinExpr):
             l = emit_expr(reg, expr.left, cur_env)
@@ -1351,15 +1370,18 @@ def pack_capsule_v3_from_ast_program(
 
     for hname in helper_order:
         hfn = fn_defs[hname]
-        if len(hfn.params) != 1:
-            raise ValueError(f"ZC helper `{hname}` must take 1 scalar param")
+        if len(hfn.params) not in (1, 2):
+            raise ValueError(f"ZC helper `{hname}` must take 1 or 2 scalar params")
         hreg = b.begin_region(REG_LAMBDA, mem_rw_mask=0, mem_ro_mask=0)
-        henv: Dict[str, NodeRef] = {hfn.params[0].name: b.add_node(hreg, OP_PARAM, lhs=0)}
+        henv: Dict[str, NodeRef] = {
+            hp.name: b.add_node(hreg, OP_PARAM, lhs=hp_idx)
+            for hp_idx, hp in enumerate(hfn.params)
+        }
         hret = emit_block(hreg, hfn.body, henv)
         if hret is None:
             hret = b.add_node(hreg, OP_CONST_I64, imm=0)
         b.end_region(hreg, hret)
-        compiled_helpers[hname] = hreg
+        compiled_helpers[hname] = (hreg, len(hfn.params))
 
     root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
     env: Dict[str, NodeRef] = {pn: b.add_node(root, OP_PARAM, lhs=pidx) for pn, pidx in scalar_params.items()}

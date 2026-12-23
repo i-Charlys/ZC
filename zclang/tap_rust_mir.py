@@ -281,11 +281,14 @@ def _sym_eval_block(
             sym[dst] = (op_name, get_op(wm.group(2)), get_op(wm.group(3)))
             goto_bb = wm.group(4)
             break
-        # 1-arg helper function call: `mix_key(move _x) -> [return: bbN, ...]`
-        fcm = re.match(r"^([A-Za-z_][A-Za-z0-9_:]*)\(([^,)]+)\)\s*->\s*\[return:\s*(bb\d+)", rhs)
+        # 1- or 2-arg helper function call: `mix_key(move _x[, move _y]) -> [return: bbN, ...]`
+        fcm = re.match(r"^([A-Za-z_][A-Za-z0-9_:]*)\(([^,)]+)(?:,\s*([^,)]+))?\)\s*->\s*\[return:\s*(bb\d+)", rhs)
         if fcm and not fcm.group(1).startswith("core::"):
-            sym[dst] = ("call", fcm.group(1), get_op(fcm.group(2)))
-            goto_bb = fcm.group(3)
+            if fcm.group(3) is not None:
+                sym[dst] = ("call2", fcm.group(1), get_op(fcm.group(2)), get_op(fcm.group(3)))
+            else:
+                sym[dst] = ("call", fcm.group(1), get_op(fcm.group(2)))
+            goto_bb = fcm.group(4)
             break
         # Binary ops (incl. overflow-checked)
         bm = re.match(
@@ -406,7 +409,7 @@ def tap_rust_mir_to_capsule_v3(
     mir = all_fns[fn_name]
 
     def _find_mir_callees(fn_obj: RustMirFunction, out_order: List[str], seen: set[str]) -> None:
-        call_re = re.compile(r"=\s*([A-Za-z_][A-Za-z0-9_]*)\([^,)]+\)\s*->\s*\[return:")
+        call_re = re.compile(r"=\s*([A-Za-z_][A-Za-z0-9_]*)\([^)]+\)\s*->\s*\[return:")
         for bstmts in fn_obj.blocks.values():
             for st in bstmts:
                 cm = call_re.search(st)
@@ -458,7 +461,7 @@ def tap_rust_mir_to_capsule_v3(
     b.flags |= FLAG_RUST_MIR_PROVEN
 
     affine_collapsed = False
-    compiled_helpers: Dict[str, int] = {}
+    compiled_helpers: Dict[str, Tuple[int, int]] = {}
 
     def emit_sym(reg: int, expr: Any, cur_env: Dict[str, NodeRef]) -> NodeRef:
         if mod_prime == 0:
@@ -482,8 +485,21 @@ def tap_rust_mir_to_capsule_v3(
             cname = str(expr[1])
             if cname not in compiled_helpers:
                 raise ValueError(f"unresolved Rust MIR helper `{cname}`")
+            hreg, harity = compiled_helpers[cname]
+            if harity != 1:
+                raise ValueError(f"Rust MIR helper `{cname}` expects {harity} args, got 1")
             arg_r = emit_sym(reg, expr[2], cur_env)
-            return b.add_node(reg, OP_LAMBDA_CALL, lhs=arg_r, aux=compiled_helpers[cname])
+            return b.add_node(reg, OP_LAMBDA_CALL, lhs=arg_r, aux=hreg)
+        if tag == "call2":
+            cname = str(expr[1])
+            if cname not in compiled_helpers:
+                raise ValueError(f"unresolved Rust MIR helper `{cname}`")
+            hreg, harity = compiled_helpers[cname]
+            if harity != 2:
+                raise ValueError(f"Rust MIR helper `{cname}` expects {harity} args, got 2")
+            a0_r = emit_sym(reg, expr[2], cur_env)
+            a1_r = emit_sym(reg, expr[3], cur_env)
+            return b.add_node(reg, OP_LAMBDA_CALL, lhs=a0_r, rhs=a1_r, aux=hreg, node_flags=1)
         op_map = {
             "add": OP_ADD,
             "sub": OP_SUB,
@@ -504,20 +520,22 @@ def tap_rust_mir_to_capsule_v3(
             return b.add_node(reg, op_map[tag], lhs=l, rhs=r)
         raise ValueError(f"unsupported MIR symbolic expr `{tag}`")
 
-    # Pre-compile 1-arg scalar helpers BEFORE entry lambda so `helper_reg < entry_reg`
+    # Pre-compile 1- or 2-arg scalar helpers BEFORE entry lambda so `helper_reg < entry_reg`
     for hname in helper_order:
         hmir = all_fns[hname]
-        if len(hmir.params) != 1:
-            raise ValueError(f"Rust helper `{hname}` must take exactly 1 scalar parameter")
+        if len(hmir.params) not in (1, 2):
+            raise ValueError(f"Rust helper `{hname}` must take 1 or 2 scalar parameters")
         hreg = b.begin_region(REG_LAMBDA, mem_rw_mask=0, mem_ro_mask=0)
-        hlid = hmir.params[0][0]
-        henv: Dict[str, NodeRef] = {hlid: b.add_node(hreg, OP_PARAM, lhs=0)}
-        hsym: Dict[str, Any] = {hlid: ("var", hlid)}
+        henv: Dict[str, NodeRef] = {}
+        hsym: Dict[str, Any] = {}
+        for hp_idx, (hlid, _hty) in enumerate(hmir.params):
+            henv[hlid] = b.add_node(hreg, OP_PARAM, lhs=hp_idx)
+            hsym[hlid] = ("var", hlid)
         hs, _hstores, _hn, _hsw, htk = _collect_linear_chain(hmir, "bb0", set(), hsym, {})
         if htk != "return":
             raise ValueError(f"Rust helper `{hname}` must be single-path straight-line")
         b.end_region(hreg, emit_sym(hreg, hs["_0"], henv))
-        compiled_helpers[hname] = hreg
+        compiled_helpers[hname] = (hreg, len(hmir.params))
 
     root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
     env: Dict[str, NodeRef] = {}

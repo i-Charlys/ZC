@@ -137,7 +137,7 @@ typedef struct ZcCap3HelperPlan {
     bool     ok;
     uint16_t start;
     uint16_t count;
-    int8_t   slot[24];      /* >=0 scratch slot, -2 param0 mapped directly to arg_reg */
+    int8_t   slot[24];      /* >=0 scratch slot, -2 param0, -3 param1 */
     uint32_t last_use[24];
     uint8_t  is_used[24];
 } ZcCap3HelperPlan;
@@ -148,7 +148,8 @@ static inline ZcCap3HelperPlan zc_cap3_plan_inline_helper(
     const ZcvidCap3Region *regs,
     uint16_t hreg,
     uint32_t max_scratch,
-    bool param_uses_slot
+    bool param_uses_slot,
+    bool allow_param1
 ) {
     ZcCap3HelperPlan hp;
     memset(&hp, 0, sizeof(hp));
@@ -171,7 +172,7 @@ static inline ZcCap3HelperPlan zc_cap3_plan_inline_helper(
         zcvid_cap3_decode_node(buf, h, (uint16_t)(start + k), &n);
         switch (n.op) {
             case ZCVID_CAP3_OP_PARAM:
-                if (n.lhs != 0u) return hp;
+                if (n.lhs > (allow_param1 ? 1u : 0u)) return hp;
                 break;
             case ZCVID_CAP3_OP_CONST_I64:
                 break;
@@ -215,7 +216,7 @@ static inline ZcCap3HelperPlan zc_cap3_plan_inline_helper(
         ZcvidCap3Node n;
         zcvid_cap3_decode_node(buf, h, (uint16_t)(start + k), &n);
         if (n.op == ZCVID_CAP3_OP_PARAM && !param_uses_slot) {
-            hp.slot[k] = -2;
+            hp.slot[k] = (n.lhs == 0u) ? -2 : -3;
             continue;
         }
         if (n.op == ZCVID_CAP3_OP_SILICON_OP && !hp.is_used[k]) {
@@ -245,9 +246,10 @@ static inline bool zc_cap3_helper_is_pure_inlineable(
     const ZcvidCap3Header *h,
     const ZcvidCap3Region *regs,
     uint16_t hreg,
-    uint32_t max_scratch
+    uint32_t max_scratch,
+    bool allow_param1
 ) {
-    ZcCap3HelperPlan hp = zc_cap3_plan_inline_helper(buf, h, regs, hreg, max_scratch, false);
+    ZcCap3HelperPlan hp = zc_cap3_plan_inline_helper(buf, h, regs, hreg, max_scratch, false, allow_param1);
     return hp.ok;
 }
 
@@ -269,6 +271,8 @@ typedef struct ZcCap3RegPlan {
     uint32_t max_pool_used;
     uint32_t reg_allocated_nodes;
     uint32_t spilled_nodes;
+    uint8_t  x64_pool[8];
+    uint32_t x64_pool_len;
 } ZcCap3RegPlan;
 
 static inline void zc_regplan_mark_use(ZcCap3RegPlan *rp, uint16_t op_idx, uint32_t use_pos, uint16_t node_count) {
@@ -332,6 +336,9 @@ static inline void zc_regplan_walk(
             case ZCVID_CAP3_OP_LAMBDA_CALL:
                 rp->has_lambda_call = true;
                 zc_regplan_mark_use(rp, n.lhs, cur_pos, h->node_count);
+                if ((n.node_flags & 1u) != 0u) {
+                    zc_regplan_mark_use(rp, n.rhs, cur_pos, h->node_count);
+                }
                 break;
             case ZCVID_CAP3_OP_SILICON_OP:
                 if ((n.node_flags & 1u) != 0u) zc_regplan_mark_use(rp, n.lhs, cur_pos, h->node_count);
@@ -416,7 +423,7 @@ static inline void zc_regplan_build(
         ZcvidCap3Node n;
         zcvid_cap3_decode_node(buf, h, i, &n);
         if (n.op == ZCVID_CAP3_OP_LAMBDA_CALL) {
-            if (!zc_cap3_helper_is_pure_inlineable(buf, h, regs, n.aux, helper_max_scratch)) {
+            if (!zc_cap3_helper_is_pure_inlineable(buf, h, regs, n.aux, helper_max_scratch, (n.node_flags & 1u) != 0u)) {
                 rp->all_helpers_reg_inlineable = false;
             }
         }
@@ -440,12 +447,22 @@ static inline void zc_regplan_build(
 
     uint32_t avail_k = max_pool;
 #if defined(__x86_64__) || defined(_M_X64)
+    uint32_t plen = 0u;
+    rp->x64_pool[plen++] = 6u;  /* rsi */
+    rp->x64_pool[plen++] = 7u;  /* rdi */
     if (!rp->has_theta) {
-        avail_k = rp->has_affine_closed ? 4u : 5u; /* {rsi, rdi, rbx, r15 [, r11]} */
-    } else {
-        avail_k = rp->has_affine_closed ? 2u : 3u; /* {rsi, rdi [, r11]} */
+        rp->x64_pool[plen++] = 3u;  /* rbx */
+        rp->x64_pool[plen++] = 15u; /* r15 */
     }
-    if (avail_k > max_pool) avail_k = max_pool;
+    if (!rp->has_mem_ops) {
+        rp->x64_pool[plen++] = 13u; /* r13 */
+        rp->x64_pool[plen++] = 14u; /* r14 */
+    }
+    if (!rp->has_affine_closed) {
+        rp->x64_pool[plen++] = 11u; /* r11 */
+    }
+    rp->x64_pool_len = plen;
+    avail_k = (plen < max_pool) ? plen : max_pool;
 #endif
     int active_node[16];
     for (uint32_t k = 0u; k < 16u; ++k) active_node[k] = -1;
@@ -602,6 +619,7 @@ typedef struct ZcA64EmitCtx {
     size_t                  cap;
     size_t                  pos;
     uint32_t                param0_slot;
+    uint32_t                param1_slot;
     uint32_t                scratch_base;
     uint32_t                scratch_next;
     uint32_t                depth;
@@ -641,14 +659,24 @@ static inline void zc_a64_commit_dst(ZcA64EmitCtx *ec, uint32_t node_idx, uint32
     }
 }
 
+static inline uint32_t zc_a64_hreg_resolve(int8_t slot, uint32_t arg0_reg, uint32_t arg1_reg) {
+    if (slot == -2) return arg0_reg;
+    if (slot == -3) return arg1_reg;
+    return g_zc_a64_hscratch[slot];
+}
+
 static inline bool zc_a64_emit_inline_helper_reg(
     ZcA64EmitCtx *ec,
     uint16_t hreg,
-    uint32_t arg_reg,
+    uint32_t arg0_reg,
+    uint32_t arg1_reg,
+    bool has_arg1,
     uint32_t dst_reg
 ) {
-    bool arg_in_scratch = (arg_reg >= 9u && arg_reg <= 14u);
-    ZcCap3HelperPlan hp = zc_cap3_plan_inline_helper(ec->buf, ec->h, ec->regs, hreg, 6u, arg_in_scratch);
+    bool arg_in_scratch = (arg0_reg >= 9u && arg0_reg <= 14u) ||
+                          (has_arg1 && arg1_reg >= 9u && arg1_reg <= 14u);
+    if (has_arg1 && arg_in_scratch) return false;
+    ZcCap3HelperPlan hp = zc_cap3_plan_inline_helper(ec->buf, ec->h, ec->regs, hreg, 6u, arg_in_scratch, has_arg1);
     if (!hp.ok) return false;
     const ZcvidCap3Region *hr = &ec->regs[hreg];
     uint16_t start = hp.start;
@@ -662,13 +690,15 @@ static inline bool zc_a64_emit_inline_helper_reg(
             ec->pos = zc_emit_u32_le(ec->rw, ec->pos, ec->cap, ins);
             continue;
         }
-        uint32_t rd = (k == res_k) ? dst_reg : ((hp.slot[k] == -2) ? arg_reg : g_zc_a64_hscratch[hp.slot[k]]);
+        uint32_t rd = (k == res_k) ? dst_reg : zc_a64_hreg_resolve(hp.slot[k], arg0_reg, arg1_reg);
         switch (n.op) {
-            case ZCVID_CAP3_OP_PARAM:
-                if (rd != arg_reg) {
-                    ec->pos = zc_emit_u32_le(ec->rw, ec->pos, ec->cap, zc_arm64_mov_reg(rd, arg_reg));
+            case ZCVID_CAP3_OP_PARAM: {
+                uint32_t areg = (n.lhs == 0u) ? arg0_reg : arg1_reg;
+                if (rd != areg) {
+                    ec->pos = zc_emit_u32_le(ec->rw, ec->pos, ec->cap, zc_arm64_mov_reg(rd, areg));
                 }
                 break;
+            }
             case ZCVID_CAP3_OP_CONST_I64:
                 ec->pos = zc_a64_mov_imm64(ec->rw, ec->pos, ec->cap, rd, zc_cap3_u64_from_i64(n.imm));
                 break;
@@ -682,8 +712,8 @@ static inline bool zc_a64_emit_inline_helper_reg(
             case ZCVID_CAP3_OP_SHR: {
                 uint16_t lk = (uint16_t)(n.lhs - start);
                 uint16_t rk = (uint16_t)(n.rhs - start);
-                uint32_t rl = (hp.slot[lk] == -2) ? arg_reg : g_zc_a64_hscratch[hp.slot[lk]];
-                uint32_t rr = (hp.slot[rk] == -2) ? arg_reg : g_zc_a64_hscratch[hp.slot[rk]];
+                uint32_t rl = zc_a64_hreg_resolve(hp.slot[lk], arg0_reg, arg1_reg);
+                uint32_t rr = zc_a64_hreg_resolve(hp.slot[rk], arg0_reg, arg1_reg);
                 ec->pos = zc_emit_u32_le(ec->rw, ec->pos, ec->cap, zc_a64_alu_insn(n.op, rd, rl, rr));
                 break;
             }
@@ -693,8 +723,8 @@ static inline bool zc_a64_emit_inline_helper_reg(
             case ZCVID_CAP3_OP_CMP_GT: {
                 uint16_t lk = (uint16_t)(n.lhs - start);
                 uint16_t rk = (uint16_t)(n.rhs - start);
-                uint32_t rl = (hp.slot[lk] == -2) ? arg_reg : g_zc_a64_hscratch[hp.slot[lk]];
-                uint32_t rr = (hp.slot[rk] == -2) ? arg_reg : g_zc_a64_hscratch[hp.slot[rk]];
+                uint32_t rl = zc_a64_hreg_resolve(hp.slot[lk], arg0_reg, arg1_reg);
+                uint32_t rr = zc_a64_hreg_resolve(hp.slot[rk], arg0_reg, arg1_reg);
                 ec->pos = zc_a64_cmp_rr(ec->rw, ec->pos, ec->cap, rl, rr);
                 uint32_t cond = (n.op == ZCVID_CAP3_OP_CMP_LT) ? 11u :
                                 (n.op == ZCVID_CAP3_OP_CMP_LE) ? 13u :
@@ -707,7 +737,7 @@ static inline bool zc_a64_emit_inline_helper_reg(
                 ec->pos = zc_emit_u32_le(ec->rw, ec->pos, ec->cap, ins);
                 if ((n.node_flags & 1u) != 0u) {
                     uint16_t lk = (uint16_t)(n.lhs - start);
-                    uint32_t lr = (hp.slot[lk] == -2) ? arg_reg : g_zc_a64_hscratch[hp.slot[lk]];
+                    uint32_t lr = zc_a64_hreg_resolve(hp.slot[lk], arg0_reg, arg1_reg);
                     if (rd != lr) ec->pos = zc_emit_u32_le(ec->rw, ec->pos, ec->cap, zc_arm64_mov_reg(rd, lr));
                 } else {
                     ec->pos = zc_a64_mov_imm64(ec->rw, ec->pos, ec->cap, rd, zc_cap3_u64_from_i64(n.imm));
@@ -984,6 +1014,8 @@ static inline int zc_a64_emit_region(ZcA64EmitCtx *ec, uint16_t reg_idx, uint32_
                 uint32_t rd = zc_a64_dst_reg(ec, i);
                 if (n.lhs == 0u && ec->param0_slot != UINT32_MAX) {
                     ec->pos = zc_a64_ld_slot(ec->rw, ec->pos, ec->cap, rd, ec->param0_slot);
+                } else if (n.lhs == 1u && ec->param1_slot != UINT32_MAX) {
+                    ec->pos = zc_a64_ld_slot(ec->rw, ec->pos, ec->cap, rd, ec->param1_slot);
                 } else {
                     ec->pos = zc_a64_ld_base_imm(ec->rw, ec->pos, ec->cap, rd, 0u, n.lhs); /* x0=params */
                 }
@@ -1396,26 +1428,39 @@ static inline int zc_a64_emit_region(ZcA64EmitCtx *ec, uint16_t reg_idx, uint32_
                 }
                 break;
             case ZCVID_CAP3_OP_LAMBDA_CALL: {
+                bool has_arg1 = ((n.node_flags & 1u) != 0u);
                 ZcvidCap3Node ln;
                 zcvid_cap3_decode_node(ec->buf, ec->h, n.lhs, &ln);
                 uint32_t lr = zc_a64_get_op(ec, n.lhs, 9u, ln.op);
+                uint32_t rr = 0u;
+                if (has_arg1) {
+                    ZcvidCap3Node rn;
+                    zcvid_cap3_decode_node(ec->buf, ec->h, n.rhs, &rn);
+                    rr = zc_a64_get_op(ec, n.rhs, 10u, rn.op);
+                }
                 uint32_t rd = zc_a64_dst_reg(ec, i);
-                if (!ec->in_helper && zc_a64_emit_inline_helper_reg(ec, n.aux, lr, rd)) {
+                if (!ec->in_helper && zc_a64_emit_inline_helper_reg(ec, n.aux, lr, rr, has_arg1, rd)) {
                     zc_a64_commit_dst(ec, i, rd);
                     break;
                 }
-                if (ec->scratch_next + 1u > 32u) { ec->depth -= 1u; return -4; }
-                uint32_t arg_slot = ec->scratch_base + ec->scratch_next++;
+                uint32_t nslots = has_arg1 ? 2u : 1u;
+                if (ec->scratch_next + nslots > 32u) { ec->depth -= 1u; return -4; }
+                uint32_t arg0_slot = ec->scratch_base + ec->scratch_next++;
+                uint32_t arg1_slot = has_arg1 ? (ec->scratch_base + ec->scratch_next++) : UINT32_MAX;
                 uint32_t prev_p0 = ec->param0_slot;
+                uint32_t prev_p1 = ec->param1_slot;
                 bool prev_h = ec->in_helper;
-                ec->pos = zc_a64_st_slot(ec->rw, ec->pos, ec->cap, lr, arg_slot);
-                ec->param0_slot = arg_slot;
+                ec->pos = zc_a64_st_slot(ec->rw, ec->pos, ec->cap, lr, arg0_slot);
+                if (has_arg1) ec->pos = zc_a64_st_slot(ec->rw, ec->pos, ec->cap, rr, arg1_slot);
+                ec->param0_slot = arg0_slot;
+                ec->param1_slot = arg1_slot;
                 ec->in_helper = true;
                 uint32_t h_slot = 0u, h_reg = 9u;
                 int rc = zc_a64_emit_region(ec, n.aux, &h_slot, &h_reg);
                 ec->in_helper = prev_h;
                 ec->param0_slot = prev_p0;
-                ec->scratch_next -= 1u;
+                ec->param1_slot = prev_p1;
+                ec->scratch_next -= nslots;
                 if (rc != 0) { ec->depth -= 1u; return rc; }
                 if (rd != h_reg) ec->pos = zc_emit_u32_le(ec->rw, ec->pos, ec->cap, zc_arm64_mov_reg(rd, h_reg));
                 zc_a64_commit_dst(ec, i, rd);
@@ -1500,6 +1545,7 @@ typedef struct ZcX64EmitCtx {
     size_t                  cap;
     size_t                  pos;
     uint32_t                param0_slot;
+    uint32_t                param1_slot;
     uint32_t                scratch_base;
     uint32_t                scratch_next;
     uint32_t                depth;
@@ -1515,29 +1561,22 @@ typedef struct ZcX64EmitCtx {
     uint32_t                lut_count;
 } ZcX64EmitCtx;
 
-/* Pool mapping: !has_theta -> {rsi, rdi, rbx, r15, r11}; has_theta -> {rsi, rdi, r11} */
+/* Dynamic x86-64 pool mapping driven by ec->rp->x64_pool[] */
 static inline void zc_x64_pool_to_rax(ZcX64EmitCtx *ec, int8_t pr) {
-    if (pr == 0) { static const uint8_t m[] = { 0x48u, 0x89u, 0xF0u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else if (pr == 1) { static const uint8_t m[] = { 0x48u, 0x89u, 0xF8u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else if (!ec->rp->has_theta && pr == 2) { static const uint8_t m[] = { 0x48u, 0x89u, 0xD8u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else if (!ec->rp->has_theta && pr == 3) { static const uint8_t m[] = { 0x4Cu, 0x89u, 0xF8u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else { static const uint8_t m[] = { 0x4Cu, 0x89u, 0xD8u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
+    uint8_t reg = ec->rp->x64_pool[(uint32_t)pr];
+    uint8_t m[3] = { (reg < 8u) ? 0x48u : 0x4Cu, 0x89u, (uint8_t)(0xC0u | ((reg & 7u) << 3u)) };
+    ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u);
 }
 static inline void zc_x64_pool_to_rcx(ZcX64EmitCtx *ec, int8_t pr) {
-    if (pr == 0) { static const uint8_t m[] = { 0x48u, 0x89u, 0xF1u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else if (pr == 1) { static const uint8_t m[] = { 0x48u, 0x89u, 0xF9u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else if (!ec->rp->has_theta && pr == 2) { static const uint8_t m[] = { 0x48u, 0x89u, 0xD9u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else if (!ec->rp->has_theta && pr == 3) { static const uint8_t m[] = { 0x4Cu, 0x89u, 0xF9u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-    else { static const uint8_t m[] = { 0x4Cu, 0x89u, 0xD9u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
+    uint8_t reg = ec->rp->x64_pool[(uint32_t)pr];
+    uint8_t m[3] = { (reg < 8u) ? 0x48u : 0x4Cu, 0x89u, (uint8_t)(0xC1u | ((reg & 7u) << 3u)) };
+    ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u);
 }
 static inline void zc_x64_rax_to_node(ZcX64EmitCtx *ec, uint32_t node_idx) {
     if (!ec->in_helper && ec->rp->phys[node_idx] >= 0) {
-        int8_t pr = ec->rp->phys[node_idx];
-        if (pr == 0) { static const uint8_t m[] = { 0x48u, 0x89u, 0xC6u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-        else if (pr == 1) { static const uint8_t m[] = { 0x48u, 0x89u, 0xC7u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-        else if (!ec->rp->has_theta && pr == 2) { static const uint8_t m[] = { 0x48u, 0x89u, 0xC3u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-        else if (!ec->rp->has_theta && pr == 3) { static const uint8_t m[] = { 0x49u, 0x89u, 0xC7u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
-        else { static const uint8_t m[] = { 0x49u, 0x89u, 0xC3u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u); }
+        uint8_t reg = ec->rp->x64_pool[(uint32_t)ec->rp->phys[node_idx]];
+        uint8_t m[3] = { (reg < 8u) ? 0x48u : 0x49u, 0x89u, (uint8_t)(0xC0u | (reg & 7u)) };
+        ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u);
         return;
     }
     ec->pos = zc_x64_st_slot(ec->rw, ec->pos, ec->cap, 0x85u, node_idx);
@@ -1563,13 +1602,15 @@ static inline void zc_x64_node_to_rcx(ZcX64EmitCtx *ec, uint16_t node_idx) {
     ec->pos = zc_x64_ld_slot(ec->rw, ec->pos, ec->cap, 0x8Du, node_idx);
 }
 
-static inline void zc_x64_hslot_to_rax(ZcX64EmitCtx *ec, int8_t s, uint16_t arg_node_idx) {
-    if (s == -2) { zc_x64_node_to_rax(ec, arg_node_idx); return; }
+static inline void zc_x64_hslot_to_rax(ZcX64EmitCtx *ec, int8_t s, uint16_t arg0_node_idx, uint16_t arg1_node_idx) {
+    if (s == -2) { zc_x64_node_to_rax(ec, arg0_node_idx); return; }
+    if (s == -3) { zc_x64_node_to_rax(ec, arg1_node_idx); return; }
     uint8_t m[3] = { 0x4Cu, 0x89u, (uint8_t)(0xC0u | ((uint8_t)s << 3u)) }; /* r8/r9/r10 -> rax */
     ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u);
 }
-static inline void zc_x64_hslot_to_rcx(ZcX64EmitCtx *ec, int8_t s, uint16_t arg_node_idx) {
-    if (s == -2) { zc_x64_node_to_rcx(ec, arg_node_idx); return; }
+static inline void zc_x64_hslot_to_rcx(ZcX64EmitCtx *ec, int8_t s, uint16_t arg0_node_idx, uint16_t arg1_node_idx) {
+    if (s == -2) { zc_x64_node_to_rcx(ec, arg0_node_idx); return; }
+    if (s == -3) { zc_x64_node_to_rcx(ec, arg1_node_idx); return; }
     uint8_t m[3] = { 0x4Cu, 0x89u, (uint8_t)(0xC1u | ((uint8_t)s << 3u)) }; /* r8/r9/r10 -> rcx */
     ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, m, 3u);
 }
@@ -1581,10 +1622,12 @@ static inline void zc_x64_rax_to_hslot(ZcX64EmitCtx *ec, int8_t s) {
 static inline bool zc_x64_emit_inline_helper_reg(
     ZcX64EmitCtx *ec,
     uint16_t hreg,
-    uint16_t arg_node_idx,
+    uint16_t arg0_node_idx,
+    uint16_t arg1_node_idx,
+    bool has_arg1,
     uint32_t dst_node_idx
 ) {
-    ZcCap3HelperPlan hp = zc_cap3_plan_inline_helper(ec->buf, ec->h, ec->regs, hreg, 3u, false);
+    ZcCap3HelperPlan hp = zc_cap3_plan_inline_helper(ec->buf, ec->h, ec->regs, hreg, 3u, false, has_arg1);
     if (!hp.ok) return false;
     const ZcvidCap3Region *hr = &ec->regs[hreg];
     uint16_t start = hp.start;
@@ -1596,7 +1639,7 @@ static inline bool zc_x64_emit_inline_helper_reg(
         switch (n.op) {
             case ZCVID_CAP3_OP_PARAM:
                 if (k == res_k) {
-                    zc_x64_node_to_rax(ec, arg_node_idx);
+                    zc_x64_node_to_rax(ec, (n.lhs == 0u) ? arg0_node_idx : arg1_node_idx);
                     zc_x64_rax_to_node(ec, dst_node_idx);
                 }
                 break;
@@ -1616,8 +1659,8 @@ static inline bool zc_x64_emit_inline_helper_reg(
             case ZCVID_CAP3_OP_OR:
             case ZCVID_CAP3_OP_SHL:
             case ZCVID_CAP3_OP_SHR: {
-                zc_x64_hslot_to_rax(ec, hp.slot[n.lhs - start], arg_node_idx);
-                zc_x64_hslot_to_rcx(ec, hp.slot[n.rhs - start], arg_node_idx);
+                zc_x64_hslot_to_rax(ec, hp.slot[n.lhs - start], arg0_node_idx, arg1_node_idx);
+                zc_x64_hslot_to_rcx(ec, hp.slot[n.rhs - start], arg0_node_idx, arg1_node_idx);
                 if (n.op == ZCVID_CAP3_OP_ADD) { static const uint8_t op[] = { 0x48u, 0x01u, 0xC8u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, op, 3u); }
                 else if (n.op == ZCVID_CAP3_OP_SUB) { static const uint8_t op[] = { 0x48u, 0x29u, 0xC8u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, op, 3u); }
                 else if (n.op == ZCVID_CAP3_OP_MUL) { static const uint8_t op[] = { 0x48u, 0x0Fu, 0xAFu, 0xC1u }; ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, op, 4u); }
@@ -1638,8 +1681,8 @@ static inline bool zc_x64_emit_inline_helper_reg(
                                 (n.op == ZCVID_CAP3_OP_CMP_LE) ? 0x9Eu :
                                 (n.op == ZCVID_CAP3_OP_CMP_EQ) ? 0x94u : 0x9Fu;
                 uint8_t tail[6] = { 0x0Fu, setcc, 0xC0u, 0x0Fu, 0xB6u, 0xC0u };
-                zc_x64_hslot_to_rax(ec, hp.slot[n.lhs - start], arg_node_idx);
-                zc_x64_hslot_to_rcx(ec, hp.slot[n.rhs - start], arg_node_idx);
+                zc_x64_hslot_to_rax(ec, hp.slot[n.lhs - start], arg0_node_idx, arg1_node_idx);
+                zc_x64_hslot_to_rcx(ec, hp.slot[n.rhs - start], arg0_node_idx, arg1_node_idx);
                 ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, cmp, 3u);
                 ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, tail, 6u);
                 if (k == res_k) zc_x64_rax_to_node(ec, dst_node_idx);
@@ -1655,7 +1698,7 @@ static inline bool zc_x64_emit_inline_helper_reg(
                     ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, np, 1u);
                 }
                 if (hp.is_used[k]) {
-                    if ((n.node_flags & 1u) != 0u) zc_x64_hslot_to_rax(ec, hp.slot[n.lhs - start], arg_node_idx);
+                    if ((n.node_flags & 1u) != 0u) zc_x64_hslot_to_rax(ec, hp.slot[n.lhs - start], arg0_node_idx, arg1_node_idx);
                     else {
                         static const uint8_t mv[] = { 0x48u, 0xB8u };
                         ec->pos = zc_emit_bytes(ec->rw, ec->pos, ec->cap, mv, 2u);
@@ -1690,6 +1733,8 @@ static inline int zc_x64_emit_region(ZcX64EmitCtx *ec, uint16_t reg_idx, uint32_
             case ZCVID_CAP3_OP_PARAM:
                 if (n.lhs == 0u && ec->param0_slot != UINT32_MAX) {
                     ec->pos = zc_x64_ld_slot(ec->rw, ec->pos, ec->cap, 0x85u, ec->param0_slot);
+                } else if (n.lhs == 1u && ec->param1_slot != UINT32_MAX) {
+                    ec->pos = zc_x64_ld_slot(ec->rw, ec->pos, ec->cap, 0x85u, ec->param1_slot);
                 } else {
                     ec->pos = zc_x64_ld_r12_idx(ec->rw, ec->pos, ec->cap, n.lhs);
                 }
@@ -2158,22 +2203,32 @@ static inline int zc_x64_emit_region(ZcX64EmitCtx *ec, uint16_t reg_idx, uint32_
                 }
                 break;
             case ZCVID_CAP3_OP_LAMBDA_CALL: {
-                if (!ec->in_helper && zc_x64_emit_inline_helper_reg(ec, n.aux, n.lhs, i)) {
+                bool has_arg1 = ((n.node_flags & 1u) != 0u);
+                if (!ec->in_helper && zc_x64_emit_inline_helper_reg(ec, n.aux, n.lhs, has_arg1 ? n.rhs : n.lhs, has_arg1, i)) {
                     break;
                 }
-                if (ec->scratch_next + 1u > 32u) { ec->depth -= 1u; return -4; }
-                uint32_t arg_slot = ec->scratch_base + ec->scratch_next++;
+                uint32_t nslots = has_arg1 ? 2u : 1u;
+                if (ec->scratch_next + nslots > 32u) { ec->depth -= 1u; return -4; }
+                uint32_t arg0_slot = ec->scratch_base + ec->scratch_next++;
+                uint32_t arg1_slot = has_arg1 ? (ec->scratch_base + ec->scratch_next++) : UINT32_MAX;
                 uint32_t prev_p0 = ec->param0_slot;
+                uint32_t prev_p1 = ec->param1_slot;
                 bool prev_h = ec->in_helper;
                 zc_x64_node_to_rax(ec, n.lhs);
-                ec->pos = zc_x64_st_slot(ec->rw, ec->pos, ec->cap, 0x85u, arg_slot);
-                ec->param0_slot = arg_slot;
+                ec->pos = zc_x64_st_slot(ec->rw, ec->pos, ec->cap, 0x85u, arg0_slot);
+                if (has_arg1) {
+                    zc_x64_node_to_rax(ec, n.rhs);
+                    ec->pos = zc_x64_st_slot(ec->rw, ec->pos, ec->cap, 0x85u, arg1_slot);
+                }
+                ec->param0_slot = arg0_slot;
+                ec->param1_slot = arg1_slot;
                 ec->in_helper = true;
                 uint32_t h_res = 0u;
                 int rc = zc_x64_emit_region(ec, n.aux, &h_res);
                 ec->in_helper = prev_h;
                 ec->param0_slot = prev_p0;
-                ec->scratch_next -= 1u;
+                ec->param1_slot = prev_p1;
+                ec->scratch_next -= nslots;
                 if (rc != 0) { ec->depth -= 1u; return rc; }
                 ec->pos = zc_x64_ld_slot(ec->rw, ec->pos, ec->cap, 0x85u, h_res);
                 zc_x64_rax_to_node(ec, i);
@@ -2259,6 +2314,7 @@ static inline int zc_cap3_compile_native_ex(
     ec.buf = buf; ec.h = &h; ec.regs = regs; ec.rp = &rp;
     ec.rw = rw; ec.cap = cap; ec.pos = pos;
     ec.param0_slot = UINT32_MAX;
+    ec.param1_slot = UINT32_MAX;
     ec.scratch_base = (uint32_t)h.node_count;
 
     uint32_t res_slot = 0u, res_reg = 0u;
@@ -2303,12 +2359,20 @@ static inline int zc_cap3_compile_native_ex(
 
 #elif defined(__x86_64__) || defined(_M_X64)
     ZcCap3RegPlan rp;
-    zc_regplan_build(buf, &h, regs, &rp, 5u, 3u);
+    zc_regplan_build(buf, &h, regs, &rp, 7u, 3u);
     bool needs_stack = (rp.spilled_nodes > 0u) || rp.has_theta ||
                        (rp.has_lambda_call && !rp.all_helpers_reg_inlineable);
-    bool save_rbx = needs_stack || rp.has_theta || (!rp.has_theta && rp.max_pool_used > 2u);
-    bool save_r13_r14 = needs_stack || rp.has_mem_ops;
-    bool save_r15 = needs_stack || rp.has_theta || (!rp.has_theta && rp.max_pool_used > 3u);
+    bool pool_uses_rbx = false, pool_uses_r13 = false, pool_uses_r14 = false, pool_uses_r15 = false;
+    for (uint32_t pk = 0u; pk < rp.max_pool_used && pk < rp.x64_pool_len; ++pk) {
+        if (rp.x64_pool[pk] == 3u)  pool_uses_rbx = true;
+        if (rp.x64_pool[pk] == 13u) pool_uses_r13 = true;
+        if (rp.x64_pool[pk] == 14u) pool_uses_r14 = true;
+        if (rp.x64_pool[pk] == 15u) pool_uses_r15 = true;
+    }
+    bool save_rbx = needs_stack || rp.has_theta || pool_uses_rbx;
+    bool save_r13 = needs_stack || rp.has_mem_ops || pool_uses_r13;
+    bool save_r14 = needs_stack || rp.has_mem_ops || pool_uses_r14;
+    bool save_r15 = needs_stack || rp.has_theta || pool_uses_r15;
     size_t pos = 0u;
     if (needs_stack) {
         static const uint8_t pro_full[] = {
@@ -2323,17 +2387,18 @@ static inline int zc_cap3_compile_native_ex(
         pos = zc_emit_u32_le(rw, pos, cap, frame);
     } else {
         /* Shrunk leaf prologue: skip rbp/sub rsp and save ONLY used callee-saved regs */
-        if (save_rbx)     { static const uint8_t p[] = { 0x53u }; pos = zc_emit_bytes(rw, pos, cap, p, 1u); }
+        if (save_rbx) { static const uint8_t p[] = { 0x53u }; pos = zc_emit_bytes(rw, pos, cap, p, 1u); }
         { static const uint8_t p[] = { 0x41u, 0x54u }; pos = zc_emit_bytes(rw, pos, cap, p, 2u); } /* r12 */
-        if (save_r13_r14) { static const uint8_t p[] = { 0x41u, 0x55u, 0x41u, 0x56u }; pos = zc_emit_bytes(rw, pos, cap, p, 4u); }
-        if (save_r15)     { static const uint8_t p[] = { 0x41u, 0x57u }; pos = zc_emit_bytes(rw, pos, cap, p, 2u); }
+        if (save_r13) { static const uint8_t p[] = { 0x41u, 0x55u }; pos = zc_emit_bytes(rw, pos, cap, p, 2u); }
+        if (save_r14) { static const uint8_t p[] = { 0x41u, 0x56u }; pos = zc_emit_bytes(rw, pos, cap, p, 2u); }
+        if (save_r15) { static const uint8_t p[] = { 0x41u, 0x57u }; pos = zc_emit_bytes(rw, pos, cap, p, 2u); }
     }
 #  if defined(_WIN32)
     { static const uint8_t a0[] = { 0x49u, 0x89u, 0xCCu }; pos = zc_emit_bytes(rw, pos, cap, a0, 3u); } /* rcx -> r12 */
-    if (save_r13_r14) { static const uint8_t a12[] = { 0x49u, 0x89u, 0xD5u, 0x4Du, 0x89u, 0xC6u }; pos = zc_emit_bytes(rw, pos, cap, a12, 6u); }
+    if (rp.has_mem_ops) { static const uint8_t a12[] = { 0x49u, 0x89u, 0xD5u, 0x4Du, 0x89u, 0xC6u }; pos = zc_emit_bytes(rw, pos, cap, a12, 6u); }
 #  else
     { static const uint8_t a0[] = { 0x49u, 0x89u, 0xFCu }; pos = zc_emit_bytes(rw, pos, cap, a0, 3u); } /* rdi -> r12 */
-    if (save_r13_r14) { static const uint8_t a12[] = { 0x49u, 0x89u, 0xF5u, 0x49u, 0x89u, 0xD6u }; pos = zc_emit_bytes(rw, pos, cap, a12, 6u); }
+    if (rp.has_mem_ops) { static const uint8_t a12[] = { 0x49u, 0x89u, 0xF5u, 0x49u, 0x89u, 0xD6u }; pos = zc_emit_bytes(rw, pos, cap, a12, 6u); }
 #  endif
     if (rp.has_theta) {
         static const uint8_t z_th[] = { 0x31u, 0xDBu, 0x45u, 0x31u, 0xFFu };
@@ -2345,6 +2410,7 @@ static inline int zc_cap3_compile_native_ex(
     ec.buf = buf; ec.h = &h; ec.regs = regs; ec.rp = &rp;
     ec.rw = rw; ec.cap = cap; ec.pos = pos;
     ec.param0_slot = UINT32_MAX;
+    ec.param1_slot = UINT32_MAX;
     ec.scratch_base = (uint32_t)h.node_count;
 
     uint32_t res_slot = 0u;
@@ -2360,10 +2426,11 @@ static inline int zc_cap3_compile_native_ex(
         };
         ec.pos = zc_emit_bytes(rw, ec.pos, cap, epi_full, sizeof(epi_full));
     } else {
-        if (save_r15)     { static const uint8_t p[] = { 0x41u, 0x5Fu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 2u); }
-        if (save_r13_r14) { static const uint8_t p[] = { 0x41u, 0x5Eu, 0x41u, 0x5Du }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 4u); }
+        if (save_r15) { static const uint8_t p[] = { 0x41u, 0x5Fu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 2u); }
+        if (save_r14) { static const uint8_t p[] = { 0x41u, 0x5Eu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 2u); }
+        if (save_r13) { static const uint8_t p[] = { 0x41u, 0x5Du }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 2u); }
         { static const uint8_t p[] = { 0x41u, 0x5Cu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 2u); } /* r12 */
-        if (save_rbx)     { static const uint8_t p[] = { 0x5Bu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 1u); }
+        if (save_rbx) { static const uint8_t p[] = { 0x5Bu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 1u); }
         { static const uint8_t r[] = { 0xC3u }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, r, 1u); }
     }
     if (ec.pos == (size_t)-1) return -4;

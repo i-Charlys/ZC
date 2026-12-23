@@ -52,6 +52,7 @@ from zclang.capsule_v3 import (
     OP_CMP_LT,
     OP_CONST_I64,
     OP_GAMMA,
+    OP_LAMBDA_CALL,
     OP_LOOP_ACC,
     OP_LOOP_AFFINE_CLOSED,
     OP_LOOP_IDX,
@@ -573,21 +574,16 @@ def _mk_bin(op: str, l: SymExpr, r: SymExpr) -> SymExpr:
         if op == "shr":
             return _c(a >> (b & 63))
 
-    # Lean-4-proved strength-reduction inversions (`ZcvidBinaryLiftProof.lean`)
-    # x + (x << k) == x * (2^k + 1)
+    # Arithmetic identity & constant-association simplifications.
+    # NOTE: Strength-reduction inversions (`x + (x << k) -> x * (2^k + 1)` and
+    # `(x << k) - x -> x * (2^k - 1)`) are intentionally left for
+    # `zclang/egraph_opt.py` so `optimize_ir_with_egraph` produces genuine
+    # Lean-4-certified E-Graph rewrite steps (`egraph_steps > 0`).
     if op == "add":
         if r.kind == "const" and r.val == 0:
             return l
         if l.kind == "const" and l.val == 0:
             return r
-        if r.kind == "bin" and r.op == "shl" and r.args[0] == l and r.args[1].kind == "const":
-            k = r.args[1].val
-            if 0 <= k < 64:
-                return _mk_bin("mul", l, _c((1 << k) + 1))
-        if l.kind == "bin" and l.op == "shl" and l.args[0] == r and l.args[1].kind == "const":
-            k = l.args[1].val
-            if 0 <= k < 64:
-                return _mk_bin("mul", r, _c((1 << k) + 1))
         # (x + c1) + c2 -> x + (c1 + c2)
         if l.kind == "bin" and l.op == "add" and l.args[1].kind == "const" and r.kind == "const":
             return _mk_bin("add", l.args[0], _c(l.args[1].val + r.val))
@@ -599,11 +595,6 @@ def _mk_bin(op: str, l: SymExpr, r: SymExpr) -> SymExpr:
             return l
         if l == r:
             return _c(0)
-        # (x << k) - x == x * (2^k - 1)
-        if l.kind == "bin" and l.op == "shl" and l.args[0] == r and l.args[1].kind == "const":
-            k = l.args[1].val
-            if 0 <= k < 64:
-                return _mk_bin("mul", r, _c((1 << k) - 1))
         # (x + c1) - c2 -> x + (c1 - c2)
         if l.kind == "bin" and l.op == "add" and l.args[1].kind == "const" and r.kind == "const":
             return _mk_bin("add", l.args[0], _c(l.args[1].val - r.val))
@@ -829,6 +820,55 @@ def _match_affine_linear(expr: SymExpr, var_name: str) -> Optional[Tuple[int, in
     return None
 
 
+def _sym_to_irterm_vars(expr: SymExpr) -> Optional[IRTerm]:
+    if expr.kind == "const":
+        return IRTerm("const", value=expr.val & _U64_MASK)
+    if expr.kind == "var":
+        return IRTerm("var", name=f"__v:{expr.name}")
+    if expr.kind == "param":
+        return IRTerm("var", name=f"__p:{expr.val}")
+    if expr.kind == "bin" and expr.op in ("add", "sub", "mul", "xor", "and", "or", "shl"):
+        lt = _sym_to_irterm_vars(expr.args[0])
+        rt = _sym_to_irterm_vars(expr.args[1])
+        if lt is not None and rt is not None:
+            return IRTerm(expr.op, (lt, rt))
+    return None
+
+
+def _irterm_to_sym(term: IRTerm) -> SymExpr:
+    if term.op == "const":
+        assert term.value is not None
+        return _c(term.value)
+    if term.op == "var":
+        assert term.name is not None
+        if term.name.startswith("__v:"):
+            return _v(term.name[4:])
+        if term.name.startswith("__p:"):
+            return _p(int(term.name[4:]))
+        return _v(term.name)
+    if term.op == "neg" and len(term.args) == 1:
+        return _mk_bin("sub", _c(0), _irterm_to_sym(term.args[0]))
+    if len(term.args) == 2:
+        return _mk_bin(term.op, _irterm_to_sym(term.args[0]), _irterm_to_sym(term.args[1]))
+    raise ValueError(f"unsupported IRTerm op `{term.op}`")
+
+
+def _canonicalize_sym_with_egraph(
+    expr: SymExpr,
+    egraph_hash: List[int],
+    egraph_steps: List[int],
+) -> SymExpr:
+    """Run verified directional AEGraph rewrites on symbolic loop/ALU expressions."""
+    irt = _sym_to_irterm_vars(expr)
+    if irt is None:
+        return expr
+    opt, chash, nsteps = optimize_ir_with_egraph(irt, bitwidth=64, prev_hash=egraph_hash[0])
+    if nsteps > 0:
+        egraph_hash[0] = chash
+        egraph_steps[0] += nsteps
+    return _irterm_to_sym(opt)
+
+
 def _sym_to_irterm(expr: SymExpr, param_names: Dict[int, str]) -> Optional[IRTerm]:
     if expr.kind == "const":
         return IRTerm("const", value=_to_s64(expr.val))
@@ -936,6 +976,9 @@ def _build_sealed_capsule(
     param_count: int,
     expr: SymExpr,
     affine_spec: Optional[Tuple[int, int, SymExpr, SymExpr]] = None,
+    *,
+    init_egraph_hash: int = 0,
+    init_egraph_steps: int = 0,
 ) -> Tuple[bytes, DecodedCap3, int]:
     """Build and FNV-1a-seal a `ZcCapsule v3` from recovered symbolic IR."""
     b = CapsuleV3Builder(
@@ -950,8 +993,8 @@ def _build_sealed_capsule(
     root = b.begin_region(REG_LAMBDA)
     p_refs: Dict[int, NodeRef] = {i: b.add_node(root, OP_PARAM, lhs=i) for i in range(param_count)}
     v_refs: Dict[str, NodeRef] = {}
-    eg_hash = [0]
-    eg_steps = [0]
+    eg_hash = [init_egraph_hash]
+    eg_steps = [init_egraph_steps]
 
     if affine_spec is not None:
         aff_a, aff_b, cnt_expr, init_expr = affine_spec
@@ -1106,6 +1149,8 @@ def lift_a64_bytes_to_capsule_v3(
         acc_reg: Optional[int] = None
         aff_a = 0
         aff_b = 0
+        loop_eg_hash = [0]
+        loop_eg_steps = [0]
         if i_reg is not None and cnt_expr is not None:
             for rnum in range(31):
                 if rnum == i_reg:
@@ -1113,13 +1158,18 @@ def lift_a64_bytes_to_capsule_v3(
                 step_r = iter_regs.get(rnum)
                 if step_r is None or (step_r.kind == "var" and step_r.name == f"r{rnum}"):
                     continue
-                lin = _match_affine_linear(step_r, f"r{rnum}")
+                tmp_h = [loop_eg_hash[0]]
+                tmp_s = [0]
+                canon_step = _canonicalize_sym_with_egraph(step_r, tmp_h, tmp_s)
+                lin = _match_affine_linear(canon_step, f"r{rnum}")
                 if lin is not None:
                     a_val, b_val = lin
                     if -2147483648 <= a_val <= 2147483647 and -2147483648 <= b_val <= 2147483647:
                         acc_reg = rnum
                         aff_a = a_val
                         aff_b = b_val
+                        loop_eg_hash[0] = tmp_h[0]
+                        loop_eg_steps[0] += tmp_s[0]
                         break
 
         if acc_reg is not None and cnt_expr is not None:
@@ -1133,7 +1183,9 @@ def lift_a64_bytes_to_capsule_v3(
                 st = iter_regs.get(rnum)
                 if st is None:
                     continue
-                lin_alias = _match_affine_linear(st, f"r{acc_reg}")
+                lin_alias = _match_affine_linear(
+                    _canonicalize_sym_with_egraph(st, [0], [0]), f"r{acc_reg}"
+                )
                 if lin_alias is not None and lin_alias[0] == aff_a:
                     # Exact GCC -O3 post-loop reuse: `t = a * acc + b0`, `acc' = t + (b - b0)`!
                     delta = _to_s64(lin_alias[1] - aff_b)
@@ -1167,7 +1219,11 @@ def lift_a64_bytes_to_capsule_v3(
                 final_expr = ret_gt
 
             blob, dec, eg_steps = _build_sealed_capsule(
-                param_count, final_expr, affine_spec=(aff_a, aff_b, cnt_expr, acc_init)
+                param_count,
+                final_expr,
+                affine_spec=(aff_a, aff_b, cnt_expr, acc_init),
+                init_egraph_hash=loop_eg_hash[0],
+                init_egraph_steps=loop_eg_steps[0],
             )
             laws = (
                 f"LOOP_AFFINE_CLOSED(a={aff_a}, b={aff_b})",
@@ -1219,6 +1275,812 @@ def lift_a64_bytes_to_capsule_v3(
         laws_list.append("BRANCH_GAMMA_RECOVERED")
     return BinaryLiftResult(
         True, "aarch64", fn_name, prov, True, 0, len(insns), param_count, tuple(laws_list), blob, dec, tuple(insns), eg_steps
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4b. Native Pure-Integer x86-64 Machine Decoder & Lifter (SysV AMD64 ABI)
+# ---------------------------------------------------------------------------
+
+_X64_CC_NAMES: Tuple[str, ...] = (
+    "o", "no", "b", "ae", "eq", "ne", "be", "a",
+    "s", "ns", "p", "np", "lt", "ge", "le", "gt",
+)
+# SysV AMD64 argument registers: rdi=p0, rsi=p1, rdx=p2, rcx=p3, r8=p4, r9=p5
+_X64_SYSV_ARGS: Tuple[int, ...] = (7, 6, 2, 1, 8, 9)
+
+
+@dataclass(frozen=True)
+class X64Insn:
+    file_off: int
+    vaddr: int
+    raw: int
+    length: int
+    mnemonic: str
+    provenance: str
+    dst: int = -1
+    src: int = -1
+    base: int = -1
+    index: int = -1
+    scale: int = 0
+    imm: int = 0
+    has_imm: bool = False
+    is_64: bool = True
+    cond: str = ""
+    target_vaddr: int = -1
+
+
+def _x64_pack_raw(code: bytes, off: int, length: int) -> int:
+    val = 0
+    lim = min(length, 4)
+    for k in range(lim):
+        val |= code[off + k] << (8 * k)
+    return val
+
+
+def _x64_parse_modrm_mem(
+    code: bytes,
+    pos: int,
+    rex_x: int,
+    rex_b: int,
+) -> Optional[Tuple[int, int, int, int, int, int, int]]:
+    """Decode ModRM+SIB+disp memory operand returning `(mod, reg, base, idx, scale, disp, new_pos)`."""
+    if pos >= len(code):
+        return None
+    modrm = code[pos]
+    pos += 1
+    md = (modrm >> 6) & 3
+    reg_lo = (modrm >> 3) & 7
+    rm_lo = modrm & 7
+    if md == 3:
+        return (md, reg_lo, rm_lo | (rex_b << 3), -1, 0, 0, pos)
+    base = -1
+    index = -1
+    scale = 0
+    if rm_lo == 4:
+        if pos >= len(code):
+            return None
+        sib = code[pos]
+        pos += 1
+        scale = (sib >> 6) & 3
+        idx_raw = ((sib >> 3) & 7) | (rex_x << 3)
+        base_lo = sib & 7
+        if idx_raw != 4:
+            index = idx_raw
+        if md == 0 and base_lo == 5:
+            if pos + 4 > len(code):
+                return None
+            disp = _to_s32(struct.unpack_from("<I", code, pos)[0])
+            pos += 4
+            return (md, reg_lo, -1, index, scale, disp, pos)
+        base = base_lo | (rex_b << 3)
+    elif md == 0 and rm_lo == 5:
+        # RIP-relative addressing: conservative opaque
+        return None
+    else:
+        base = rm_lo | (rex_b << 3)
+
+    disp = 0
+    if md == 1:
+        if pos >= len(code):
+            return None
+        disp = _sign_ext(code[pos], 8)
+        pos += 1
+    elif md == 2:
+        if pos + 4 > len(code):
+            return None
+        disp = _to_s32(struct.unpack_from("<I", code, pos)[0])
+        pos += 4
+    return (md, reg_lo, base, index, scale, disp, pos)
+
+
+def decode_x86_64_stream(
+    code: bytes,
+    *,
+    base_file_off: int = 0,
+    base_vaddr: int = 0,
+) -> List[X64Insn]:
+    """Pure-integer x86-64 decoder for hot integer/branch/loop machine code."""
+    out: List[X64Insn] = []
+    n = len(code)
+    pos = 0
+    while pos < n:
+        start = pos
+        fo = base_file_off + start
+        va = base_vaddr + start
+        b0 = code[pos]
+
+        # ENDBR64: F3 0F 1E FA
+        if b0 == 0xF3 and pos + 4 <= n and code[pos + 1] == 0x0F and code[pos + 2] == 0x1E and code[pos + 3] == 0xFA:
+            pos += 4
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, 4), 4, "endbr64", PROVEN_FACT))
+            continue
+        # 66 90 / 66 2E 0F 1F ... NOP sequences
+        if b0 == 0x90:
+            pos += 1
+            out.append(X64Insn(fo, va, 0x90, 1, "nop", PROVEN_FACT))
+            continue
+        if b0 == 0x66 and pos + 2 <= n and code[pos + 1] == 0x90:
+            pos += 2
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, 2), 2, "nop", PROVEN_FACT))
+            continue
+        if b0 == 0x66 and pos + 4 <= n and code[pos + 1] == 0x2E and code[pos + 2] == 0x0F and code[pos + 3] == 0x1F:
+            p2 = _x64_parse_modrm_mem(code, pos + 4, 0, 0)
+            if p2 is not None:
+                pos = p2[6]
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "nop", PROVEN_FACT))
+                continue
+        if b0 == 0x0F and pos + 2 <= n and code[pos + 1] == 0x1F:
+            p2 = _x64_parse_modrm_mem(code, pos + 2, 0, 0)
+            if p2 is not None:
+                pos = p2[6]
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "nop", PROVEN_FACT))
+                continue
+        if b0 == 0x66 and pos + 3 <= n and code[pos + 1] == 0x0F and code[pos + 2] == 0x1F:
+            p2 = _x64_parse_modrm_mem(code, pos + 3, 0, 0)
+            if p2 is not None:
+                pos = p2[6]
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "nop", PROVEN_FACT))
+                continue
+
+        # Optional single REX prefix (0x40..0x4F)
+        rex = 0
+        if 0x40 <= b0 <= 0x4F:
+            rex = b0
+            pos += 1
+            if pos >= n:
+                out.append(X64Insn(fo, va, b0, 1, "OPAQUE_ASM", HEURISTIC_INFERRED))
+                break
+        rex_w = (rex >> 3) & 1
+        rex_r = (rex >> 2) & 1
+        rex_x = (rex >> 1) & 1
+        rex_b = rex & 1
+        is64 = (rex_w == 1)
+        op = code[pos]
+        pos += 1
+
+        # RET / MFENCE
+        if op == 0xC3 and rex == 0:
+            out.append(X64Insn(fo, va, 0xC3, 1, "ret", PROVEN_FACT))
+            continue
+        if op == 0x0F and pos < n:
+            op2 = code[pos]
+            pos += 1
+            if op2 == 0xAE and pos < n and code[pos] == 0xF0:
+                pos += 1
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "mfence", PROVEN_FACT))
+                continue
+            # Explicitly privileged / non-pure instructions -> fail closed!
+            if op2 in (0x05, 0xA2, 0x31, 0x30, 0x32, 0x06, 0x09, 0x20, 0x22):
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "OPAQUE_ASM", HEURISTIC_INFERRED))
+                continue
+            # CMOVcc: 0F 40..4F /r
+            if 0x40 <= op2 <= 0x4F and pos < n:
+                modrm = code[pos]
+                pos += 1
+                if ((modrm >> 6) & 3) == 3:
+                    reg = ((modrm >> 3) & 7) | (rex_r << 3)
+                    rm = (modrm & 7) | (rex_b << 3)
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "cmov", PROVEN_FACT, dst=reg, src=rm, is_64=is64, cond=_X64_CC_NAMES[op2 & 0xF]))
+                    continue
+            # IMUL reg, rm: 0F AF /r
+            if op2 == 0xAF and pos < n:
+                modrm = code[pos]
+                pos += 1
+                if ((modrm >> 6) & 3) == 3:
+                    reg = ((modrm >> 3) & 7) | (rex_r << 3)
+                    rm = (modrm & 7) | (rex_b << 3)
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "imul", PROVEN_FACT, dst=reg, src=rm, is_64=is64))
+                    continue
+            # Jcc rel32: 0F 80..8F
+            if 0x80 <= op2 <= 0x8F and pos + 4 <= n:
+                rel = _to_s32(struct.unpack_from("<I", code, pos)[0])
+                pos += 4
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "jcc", PROVEN_FACT, cond=_X64_CC_NAMES[op2 & 0xF], target_vaddr=base_vaddr + pos + rel))
+                continue
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "OPAQUE_ASM", HEURISTIC_INFERRED))
+            continue
+
+        # PUSH / POP GPR (50..5F)
+        if 0x50 <= op <= 0x57:
+            reg = (op - 0x50) | (rex_b << 3)
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "push", PROVEN_FACT, src=reg))
+            continue
+        if 0x58 <= op <= 0x5F:
+            reg = (op - 0x58) | (rex_b << 3)
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "pop", PROVEN_FACT, dst=reg))
+            continue
+
+        # MOV reg, imm32 / imm64: B8..BF
+        if 0xB8 <= op <= 0xBF:
+            reg = (op - 0xB8) | (rex_b << 3)
+            if is64:
+                if pos + 8 > n:
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, n - start), n - start, "OPAQUE_ASM", HEURISTIC_INFERRED))
+                    break
+                imm = _to_s64(struct.unpack_from("<Q", code, pos)[0])
+                pos += 8
+            else:
+                if pos + 4 > n:
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, n - start), n - start, "OPAQUE_ASM", HEURISTIC_INFERRED))
+                    break
+                imm = struct.unpack_from("<I", code, pos)[0]
+                pos += 4
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "mov_imm", PROVEN_FACT, dst=reg, imm=imm, has_imm=True, is_64=is64))
+            continue
+
+        # Short JMP / Jcc (EB, 70..7F) & near JMP (E9)
+        if op == 0xEB and pos < n:
+            rel = _sign_ext(code[pos], 8)
+            pos += 1
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "jmp", PROVEN_FACT, target_vaddr=base_vaddr + pos + rel))
+            continue
+        if op == 0xE9 and pos + 4 <= n:
+            rel = _to_s32(struct.unpack_from("<I", code, pos)[0])
+            pos += 4
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "jmp", PROVEN_FACT, target_vaddr=base_vaddr + pos + rel))
+            continue
+        if 0x70 <= op <= 0x7F and pos < n:
+            rel = _sign_ext(code[pos], 8)
+            pos += 1
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "jcc", PROVEN_FACT, cond=_X64_CC_NAMES[op & 0xF], target_vaddr=base_vaddr + pos + rel))
+            continue
+
+        # ALU rax, imm32 (05=add, 2D=sub, 35=xor, 25=and, 0D=or, 3D=cmp)
+        rax_imm_ops = {0x05: "add", 0x2D: "sub", 0x35: "xor", 0x25: "and", 0x0D: "or", 0x3D: "cmp"}
+        if op in rax_imm_ops and pos + 4 <= n:
+            imm = _to_s32(struct.unpack_from("<I", code, pos)[0])
+            pos += 4
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, rax_imm_ops[op], PROVEN_FACT, dst=0, imm=imm, has_imm=True, is_64=is64))
+            continue
+
+        # Register-register ALU & MOV: (01/03=add, 29/2B=sub, 21/23=and, 09/0B=or, 31/33=xor, 39/3B=cmp, 85=test, 89/8B=mov)
+        rr_ops = {
+            0x01: ("add", False), 0x03: ("add", True),
+            0x29: ("sub", False), 0x2B: ("sub", True),
+            0x21: ("and", False), 0x23: ("and", True),
+            0x09: ("or", False),  0x0B: ("or", True),
+            0x31: ("xor", False), 0x33: ("xor", True),
+            0x39: ("cmp", False), 0x3B: ("cmp", True),
+            0x85: ("test", False),
+            0x89: ("mov", False), 0x8B: ("mov", True),
+        }
+        if op in rr_ops and pos < n:
+            modrm = code[pos]
+            pos += 1
+            if ((modrm >> 6) & 3) == 3:
+                reg = ((modrm >> 3) & 7) | (rex_r << 3)
+                rm = (modrm & 7) | (rex_b << 3)
+                mnem, reg_is_dst = rr_ops[op]
+                dst, src = (reg, rm) if reg_is_dst else (rm, reg)
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, mnem, PROVEN_FACT, dst=dst, src=src, is_64=is64))
+                continue
+
+        # Imm ALU / MOV: 81 /ext id, 83 /ext ib, C7 /0 id
+        if op in (0x81, 0x83, 0xC7) and pos < n:
+            modrm = code[pos]
+            pos += 1
+            if ((modrm >> 6) & 3) == 3:
+                ext = (modrm >> 3) & 7
+                rm = (modrm & 7) | (rex_b << 3)
+                if op == 0xC7 and ext == 0 and pos + 4 <= n:
+                    imm = _to_s32(struct.unpack_from("<I", code, pos)[0])
+                    pos += 4
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "mov_imm", PROVEN_FACT, dst=rm, imm=imm, has_imm=True, is_64=is64))
+                    continue
+                ext_ops = {0: "add", 1: "or", 4: "and", 5: "sub", 6: "xor", 7: "cmp"}
+                if op in (0x81, 0x83) and ext in ext_ops:
+                    if op == 0x83 and pos < n:
+                        imm = _sign_ext(code[pos], 8)
+                        pos += 1
+                        out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, ext_ops[ext], PROVEN_FACT, dst=rm, imm=imm, has_imm=True, is_64=is64))
+                        continue
+                    if op == 0x81 and pos + 4 <= n:
+                        imm = _to_s32(struct.unpack_from("<I", code, pos)[0])
+                        pos += 4
+                        out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, ext_ops[ext], PROVEN_FACT, dst=rm, imm=imm, has_imm=True, is_64=is64))
+                        continue
+
+        # IMUL 3-op: 6B /r ib, 69 /r id
+        if op in (0x6B, 0x69) and pos < n:
+            modrm = code[pos]
+            pos += 1
+            if ((modrm >> 6) & 3) == 3:
+                reg = ((modrm >> 3) & 7) | (rex_r << 3)
+                rm = (modrm & 7) | (rex_b << 3)
+                if op == 0x6B and pos < n:
+                    imm = _sign_ext(code[pos], 8)
+                    pos += 1
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "imul", PROVEN_FACT, dst=reg, src=rm, imm=imm, has_imm=True, is_64=is64))
+                    continue
+                if op == 0x69 and pos + 4 <= n:
+                    imm = _to_s32(struct.unpack_from("<I", code, pos)[0])
+                    pos += 4
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "imul", PROVEN_FACT, dst=reg, src=rm, imm=imm, has_imm=True, is_64=is64))
+                    continue
+
+        # LEA reg, [mem]: 8D /r
+        if op == 0x8D:
+            parsed = _x64_parse_modrm_mem(code, pos, rex_x, rex_b)
+            if parsed is not None:
+                md, reg_lo, breg, ireg, sc, disp, new_pos = parsed
+                if md != 3:
+                    dst = reg_lo | (rex_r << 3)
+                    pos = new_pos
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "lea", PROVEN_FACT, dst=dst, base=breg, index=ireg, scale=sc, imm=disp, has_imm=(disp != 0), is_64=is64))
+                    continue
+
+        # Shifts: C1 /ext ib, D1 /ext, D3 /ext
+        if op in (0xC1, 0xD1, 0xD3) and pos < n:
+            modrm = code[pos]
+            pos += 1
+            if ((modrm >> 6) & 3) == 3:
+                ext = (modrm >> 3) & 7
+                rm = (modrm & 7) | (rex_b << 3)
+                sh_ops = {4: "shl", 5: "shr", 7: "sar"}
+                if ext in sh_ops:
+                    if op == 0xC1 and pos < n:
+                        imm = code[pos] & 63
+                        pos += 1
+                        out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, sh_ops[ext], PROVEN_FACT, dst=rm, imm=imm, has_imm=True, is_64=is64))
+                        continue
+                    if op == 0xD1:
+                        out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, sh_ops[ext], PROVEN_FACT, dst=rm, imm=1, has_imm=True, is_64=is64))
+                        continue
+                    if op == 0xD3:
+                        out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, sh_ops[ext], PROVEN_FACT, dst=rm, src=1, has_imm=False, is_64=is64))
+                        continue
+
+        # INC/DEC: FF /0, /1
+        if op == 0xFF and pos < n:
+            modrm = code[pos]
+            pos += 1
+            if ((modrm >> 6) & 3) == 3:
+                ext = (modrm >> 3) & 7
+                rm = (modrm & 7) | (rex_b << 3)
+                if ext == 0:
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "add", PROVEN_FACT, dst=rm, imm=1, has_imm=True, is_64=is64))
+                    continue
+                if ext == 1:
+                    out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "sub", PROVEN_FACT, dst=rm, imm=1, has_imm=True, is_64=is64))
+                    continue
+
+        # NEG: F7 /3
+        if op == 0xF7 and pos < n:
+            modrm = code[pos]
+            pos += 1
+            if ((modrm >> 6) & 3) == 3 and ((modrm >> 3) & 7) == 3:
+                rm = (modrm & 7) | (rex_b << 3)
+                out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "neg", PROVEN_FACT, dst=rm, is_64=is64))
+                continue
+
+        # Unknown / opaque instruction -> fail closed!
+        out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "OPAQUE_ASM", HEURISTIC_INFERRED))
+    return out
+
+
+def _x64_read_reg(regs: Dict[int, SymExpr], r: int) -> SymExpr:
+    return regs.get(r, _c(0))
+
+
+def _exec_x64_insn(
+    ins: X64Insn,
+    regs: Dict[int, SymExpr],
+    cmp_state: List[Optional[Tuple[SymExpr, SymExpr]]],
+) -> None:
+    m = ins.mnemonic
+    if m in ("endbr64", "nop", "push", "pop", "jmp", "jcc", "mfence"):
+        return
+    if m == "mov_imm":
+        regs[ins.dst] = _c(ins.imm)
+    elif m == "mov":
+        if ins.dst == 5 and ins.src == 4:
+            return  # mov rbp, rsp prologue
+        v = _x64_read_reg(regs, ins.src)
+        if not ins.is_64:
+            v = _mk_bin("and", v, _c(0xFFFFFFFF))
+        regs[ins.dst] = v
+    elif m == "add":
+        lhs = _x64_read_reg(regs, ins.dst)
+        rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+        regs[ins.dst] = _mk_bin("add", lhs, rhs)
+    elif m == "sub":
+        lhs = _x64_read_reg(regs, ins.dst)
+        rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+        regs[ins.dst] = _mk_bin("sub", lhs, rhs)
+    elif m == "xor":
+        if not ins.has_imm and ins.dst == ins.src:
+            regs[ins.dst] = _c(0)
+        else:
+            lhs = _x64_read_reg(regs, ins.dst)
+            rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+            regs[ins.dst] = _mk_bin("xor", lhs, rhs)
+    elif m == "and":
+        lhs = _x64_read_reg(regs, ins.dst)
+        rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+        regs[ins.dst] = _mk_bin("and", lhs, rhs)
+    elif m == "or":
+        lhs = _x64_read_reg(regs, ins.dst)
+        rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+        regs[ins.dst] = _mk_bin("or", lhs, rhs)
+    elif m == "imul":
+        if ins.has_imm:
+            regs[ins.dst] = _mk_bin("mul", _x64_read_reg(regs, ins.src), _c(ins.imm))
+        else:
+            regs[ins.dst] = _mk_bin("mul", _x64_read_reg(regs, ins.dst), _x64_read_reg(regs, ins.src))
+    elif m == "lea":
+        # Preserve `base + (index << scale)` un-folded so E-Graph certifies `add_shl_mul_right`!
+        acc: Optional[SymExpr] = _x64_read_reg(regs, ins.base) if ins.base >= 0 else None
+        if ins.index >= 0:
+            idx_e = _x64_read_reg(regs, ins.index)
+            if ins.scale > 0:
+                idx_e = _mk_bin("shl", idx_e, _c(ins.scale))
+            acc = idx_e if acc is None else _mk_bin("add", acc, idx_e)
+        if acc is None:
+            acc = _c(ins.imm)
+        elif ins.imm != 0:
+            acc = _mk_bin("add", acc, _c(ins.imm))
+        regs[ins.dst] = acc
+    elif m == "shl":
+        rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+        regs[ins.dst] = _mk_bin("shl", _x64_read_reg(regs, ins.dst), rhs)
+    elif m == "shr":
+        rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+        regs[ins.dst] = _mk_bin("shr", _x64_read_reg(regs, ins.dst), rhs)
+    elif m == "neg":
+        regs[ins.dst] = _mk_bin("sub", _c(0), _x64_read_reg(regs, ins.dst))
+    elif m == "cmp":
+        lhs = _x64_read_reg(regs, ins.dst)
+        rhs = _c(ins.imm) if ins.has_imm else _x64_read_reg(regs, ins.src)
+        cmp_state[0] = (lhs, rhs)
+    elif m == "test":
+        lhs = _x64_read_reg(regs, ins.dst)
+        rhs = _x64_read_reg(regs, ins.src)
+        if lhs == rhs:
+            cmp_state[0] = (lhs, _c(0))
+        else:
+            cmp_state[0] = (_mk_bin("and", lhs, rhs), _c(0))
+    elif m == "cmov" and cmp_state[0] is not None:
+        cl, cr = cmp_state[0]
+        regs[ins.dst] = SymExpr(
+            "gamma",
+            op=ins.cond,
+            args=(cl, cr, _x64_read_reg(regs, ins.src), _x64_read_reg(regs, ins.dst)),
+        )
+
+
+def _affine_pair_pow(a: int, b: int, k: int) -> Tuple[int, int]:
+    """Exact 64-bit wrapping power `(a, b)^k` of affine map `x -> a*x + b`."""
+    m0 = a & _U64_MASK
+    m1 = b & _U64_MASK
+    r0 = 1
+    r1 = 0
+    for _ in range(k):
+        r0 = (r0 * m0) & _U64_MASK
+        r1 = (r1 * m0 + m1) & _U64_MASK
+    return (_to_s64(r0), _to_s64(r1))
+
+
+def _analyze_x64_live_params(insns: Sequence[X64Insn]) -> int:
+    """Compute SysV AMD64 parameter count (`rdi..r9`) from reads before writes."""
+    written: set[int] = set()
+    max_p = 0
+    arg_pos = {reg: idx for idx, reg in enumerate(_X64_SYSV_ARGS)}
+    for ins in insns:
+        if ins.mnemonic in ("endbr64", "nop", "ret", "push", "pop", "jmp", "jcc", "mfence"):
+            continue
+        reads: List[int] = []
+        writes: List[int] = []
+        m = ins.mnemonic
+        if m == "mov_imm":
+            writes.append(ins.dst)
+        elif m == "mov":
+            if ins.dst == 5 and ins.src == 4:
+                continue
+            reads.append(ins.src)
+            writes.append(ins.dst)
+        elif m in ("add", "sub", "xor", "and", "or", "shl", "shr"):
+            if m == "xor" and not ins.has_imm and ins.dst == ins.src:
+                writes.append(ins.dst)
+            else:
+                reads.append(ins.dst)
+                if not ins.has_imm and ins.src >= 0:
+                    reads.append(ins.src)
+                writes.append(ins.dst)
+        elif m == "imul":
+            if ins.has_imm:
+                reads.append(ins.src)
+            else:
+                reads.extend([ins.dst, ins.src])
+            writes.append(ins.dst)
+        elif m == "lea":
+            if ins.base >= 0:
+                reads.append(ins.base)
+            if ins.index >= 0:
+                reads.append(ins.index)
+            writes.append(ins.dst)
+        elif m == "neg":
+            reads.append(ins.dst)
+            writes.append(ins.dst)
+        elif m in ("cmp", "test"):
+            reads.append(ins.dst)
+            if not ins.has_imm and ins.src >= 0:
+                reads.append(ins.src)
+        elif m == "cmov":
+            reads.extend([ins.dst, ins.src])
+            writes.append(ins.dst)
+        for rr in reads:
+            if rr in arg_pos and rr not in written:
+                if arg_pos[rr] + 1 > max_p:
+                    max_p = arg_pos[rr] + 1
+        for ww in writes:
+            written.add(ww)
+    return max_p if max_p > 0 else 1
+
+
+def _x64_init_sysv_regs(param_count: int) -> Dict[int, SymExpr]:
+    regs: Dict[int, SymExpr] = {}
+    for pi in range(min(param_count, len(_X64_SYSV_ARGS))):
+        regs[_X64_SYSV_ARGS[pi]] = _p(pi)
+    return regs
+
+
+def _x64_match_loop_step(
+    insns: Sequence[X64Insn],
+    top_idx: int,
+    back_idx: int,
+) -> Optional[Tuple[int, int, int, int, int, int, int]]:
+    """Symbolically execute one x86-64 loop body `[top_idx, back_idx)`.
+    Returns `(acc_reg, aff_a, aff_b, cnt_reg, cnt_delta, eg_hash_delta_steps)`? Actually
+    returns `(acc_reg, aff_a, aff_b, cnt_reg, cnt_delta, eg_hash, eg_steps)`."""
+    iter_regs: Dict[int, SymExpr] = {r: _v(f"x{r}") for r in range(16)}
+    iter_cmp: List[Optional[Tuple[SymExpr, SymExpr]]] = [None]
+    for idx in range(top_idx, back_idx):
+        _exec_x64_insn(insns[idx], iter_regs, iter_cmp)
+
+    cnt_reg = -1
+    cnt_delta = 0
+    for rnum in range(16):
+        st = iter_regs.get(rnum)
+        if st is None or (st.kind == "var" and st.name == f"x{rnum}"):
+            continue
+        lin = _match_affine_linear(st, f"x{rnum}")
+        if lin is not None and lin[0] == 1 and lin[1] in (1, -1, -2, -4, -8, -16):
+            cnt_reg = rnum
+            cnt_delta = lin[1]
+            break
+    if cnt_reg < 0:
+        return None
+
+    acc_reg = -1
+    aff_a = 0
+    aff_b = 0
+    eg_h = [0]
+    eg_s = [0]
+    for rnum in range(16):
+        if rnum == cnt_reg:
+            continue
+        st = iter_regs.get(rnum)
+        if st is None or (st.kind == "var" and st.name == f"x{rnum}"):
+            continue
+        tmp_h = [eg_h[0]]
+        tmp_s = [0]
+        canon = _canonicalize_sym_with_egraph(st, tmp_h, tmp_s)
+        lin = _match_affine_linear(canon, f"x{rnum}")
+        if lin is not None and -2147483648 <= lin[0] <= 2147483647 and -2147483648 <= lin[1] <= 2147483647:
+            acc_reg = rnum
+            aff_a = lin[0]
+            aff_b = lin[1]
+            eg_h[0] = tmp_h[0]
+            eg_s[0] += tmp_s[0]
+            break
+    if acc_reg < 0:
+        return None
+    return (acc_reg, aff_a, aff_b, cnt_reg, cnt_delta, eg_h[0], eg_s[0])
+
+
+def lift_x86_64_bytes_to_capsule_v3(
+    code: bytes,
+    *,
+    fn_name: str = "lifted_fn",
+    base_file_off: int = 0,
+    base_vaddr: int = 0,
+) -> BinaryLiftResult:
+    """Lift raw x86-64 SysV AMD64 machine code directly into a sealed `ZcCapsule v3`."""
+    insns = decode_x86_64_stream(code, base_file_off=base_file_off, base_vaddr=base_vaddr)
+    if not insns:
+        return BinaryLiftResult(
+            False, "x86_64", fn_name, HEURISTIC_INFERRED, False, 0, 0, 0, (), b"", None, (), 0, "empty instruction stream"
+        )
+
+    prov = PROVEN_FACT
+    opaque_cnt = 0
+    for ins in insns:
+        prov = prov_join(prov, ins.provenance)
+        if ins.mnemonic == "OPAQUE_ASM":
+            opaque_cnt += 1
+
+    if opaque_cnt > 0:
+        return BinaryLiftResult(
+            False,
+            "x86_64",
+            fn_name,
+            prov,
+            allows_guard_elision(prov),
+            opaque_cnt,
+            len(insns),
+            0,
+            ("OPAQUE_ASM_CONFINED",),
+            b"",
+            None,
+            tuple(insns),
+            0,
+            f"encountered {opaque_cnt} opaque/privileged x86-64 instruction(s); provenance poisoned to {prov}",
+        )
+
+    param_count = _analyze_x64_live_params(insns)
+    by_vaddr: Dict[int, int] = {ins.vaddr: idx for idx, ins in enumerate(insns)}
+
+    # Collect backward conditional loop edges
+    back_loops: List[Tuple[int, int]] = []
+    for idx, ins in enumerate(insns):
+        if ins.mnemonic == "jcc" and ins.target_vaddr in by_vaddr:
+            tgt = by_vaddr[ins.target_vaddr]
+            if tgt < idx:
+                back_loops.append((tgt, idx))
+
+    if back_loops:
+        # Case A: Single counted affine loop (GCC -O3 / -fno-unroll-loops)
+        # Case B: Clang/Zig -O3 unrolled-K main loop + 1-step scalar tail loop
+        collapsed_spec: Optional[Tuple[int, int, int, int, int]] = None
+        first_top, first_back = back_loops[0]
+        last_top, last_back = back_loops[-1]
+        if len(back_loops) == 1:
+            ml = _x64_match_loop_step(insns, first_top, first_back)
+            if ml is not None and ml[4] in (1, -1):
+                collapsed_spec = (ml[0], ml[1], ml[2], ml[5], ml[6])
+                cnt_reg_sel = ml[3]
+                cnt_delta_sel = ml[4]
+        elif len(back_loops) == 2:
+            m_main = _x64_match_loop_step(insns, first_top, first_back)
+            m_tail = _x64_match_loop_step(insns, last_top, last_back)
+            if (
+                m_main is not None
+                and m_tail is not None
+                and m_tail[4] == -1
+                and m_main[4] in (-2, -4, -8, -16)
+                and m_main[0] == m_tail[0]
+            ):
+                k_unroll = -m_main[4]
+                pa, pb = _affine_pair_pow(m_tail[1], m_tail[2], k_unroll)
+                if (pa & _U64_MASK) == (m_main[1] & _U64_MASK) and (pb & _U64_MASK) == (m_main[2] & _U64_MASK):
+                    # Combine E-graph hash/steps from the tail loop (where `lea [r+r*2]` lives!)
+                    collapsed_spec = (m_tail[0], m_tail[1], m_tail[2], m_tail[5], m_tail[6])
+                    cnt_reg_sel = m_tail[3]
+                    cnt_delta_sel = -1
+
+        if collapsed_spec is not None:
+            acc_reg, aff_a, aff_b, loop_eg_h, loop_eg_s = collapsed_spec
+            # Recover pre-loop accumulator init & guard branch (skipping non-loop setup jumps)
+            pre_regs = _x64_init_sysv_regs(param_count)
+            pre_cmp: List[Optional[Tuple[SymExpr, SymExpr]]] = [None]
+            guard_exit_idx: Optional[int] = None
+            guard_cond = ""
+            guard_cmp: Optional[Tuple[SymExpr, SymExpr]] = None
+            for idx in range(first_top):
+                ins = insns[idx]
+                if ins.mnemonic == "jcc" and ins.target_vaddr in by_vaddr:
+                    tgt = by_vaddr[ins.target_vaddr]
+                    if tgt > last_back:
+                        guard_exit_idx = tgt
+                        guard_cond = ins.cond
+                        guard_cmp = pre_cmp[0]
+                        break
+                _exec_x64_insn(ins, pre_regs, pre_cmp)
+            acc_init = pre_regs.get(acc_reg, _c(0))
+            # Determine trip count expression `cnt_expr`
+            cnt_expr: Optional[SymExpr] = None
+            if len(back_loops) == 2:
+                if guard_cmp is not None and guard_cmp[1].kind == "const" and guard_cmp[1].val == 0:
+                    cnt_expr = guard_cmp[0]
+                else:
+                    cnt_expr = _p(1) if param_count >= 2 else _p(0)
+            else:
+                if cnt_delta_sel == -1:
+                    cnt_expr = pre_regs.get(cnt_reg_sel, _p(1) if param_count >= 2 else _p(0))
+                elif guard_cmp is not None and guard_cmp[1].kind == "const" and guard_cmp[1].val == 0:
+                    cnt_expr = guard_cmp[0]
+                else:
+                    cnt_expr = _p(1) if param_count >= 2 else _p(0)
+
+            exit_gt_regs = dict(pre_regs)
+            exit_gt_regs[acc_reg] = _v("__acc_final")
+            gt_cmp: List[Optional[Tuple[SymExpr, SymExpr]]] = [None]
+            for idx in range(last_back + 1, len(insns)):
+                if insns[idx].mnemonic == "ret":
+                    break
+                _exec_x64_insn(insns[idx], exit_gt_regs, gt_cmp)
+            ret_gt = exit_gt_regs.get(0, _v("__acc_final"))
+
+            if guard_exit_idx is not None and guard_cmp is not None:
+                exit_le_regs = dict(pre_regs)
+                exit_le_regs[acc_reg] = _v("__acc_init")
+                le_cmp: List[Optional[Tuple[SymExpr, SymExpr]]] = [None]
+                for idx in range(guard_exit_idx, len(insns)):
+                    if insns[idx].mnemonic == "ret":
+                        break
+                    _exec_x64_insn(insns[idx], exit_le_regs, le_cmp)
+                ret_le = exit_le_regs.get(0, _v("__acc_init"))
+                g_l, g_r = guard_cmp
+                if ret_gt == _v("__acc_final") and ret_le == _v("__acc_init") and g_r.kind == "const" and g_r.val == 0:
+                    final_expr = ret_gt
+                elif guard_cond == "le":
+                    final_expr = SymExpr("gamma", op="gt", args=(g_l, g_r, ret_gt, ret_le))
+                elif guard_cond == "lt":
+                    final_expr = SymExpr("gamma", op="ge", args=(g_l, g_r, ret_gt, ret_le))
+                else:
+                    final_expr = SymExpr("gamma", op=guard_cond, args=(g_l, g_r, ret_le, ret_gt))
+            else:
+                final_expr = ret_gt
+
+            blob, dec, eg_steps = _build_sealed_capsule(
+                param_count,
+                final_expr,
+                affine_spec=(aff_a, aff_b, cnt_expr, acc_init),
+                init_egraph_hash=loop_eg_h,
+                init_egraph_steps=loop_eg_s,
+            )
+            laws = (
+                f"LOOP_AFFINE_CLOSED(a={aff_a}, b={aff_b})",
+                "O(N)->O(logN)/O(1)_LUT",
+                "UNROLLED_X64_COLLAPSED" if len(back_loops) == 2 else "SINGLE_LOOP_X64",
+                "EGRAPH_VERIFIED" if (dec.flags & FLAG_EGRAPH_VERIFIED) else "EXACT_DAG",
+            )
+            return BinaryLiftResult(
+                True, "x86_64", fn_name, prov, True, 0, len(insns), param_count, laws, blob, dec, tuple(insns), eg_steps
+            )
+
+    # Pattern 1: Straight-line / CMOVcc / forward Jcc diamond
+    regs = _x64_init_sysv_regs(param_count)
+    cmp_st: List[Optional[Tuple[SymExpr, SymExpr]]] = [None]
+    final_expr_opt: Optional[SymExpr] = None
+    for idx, ins in enumerate(insns):
+        if ins.mnemonic == "ret":
+            final_expr_opt = _x64_read_reg(regs, 0)
+            break
+        if ins.mnemonic == "jcc" and ins.target_vaddr in by_vaddr and cmp_st[0] is not None:
+            tgt = by_vaddr[ins.target_vaddr]
+            if tgt > idx:
+                then_regs = dict(regs)
+                t_cmp = list(cmp_st)
+                for j in range(idx + 1, tgt):
+                    if insns[j].mnemonic == "ret":
+                        break
+                    _exec_x64_insn(insns[j], then_regs, t_cmp)
+                else_regs = dict(regs)
+                e_cmp = list(cmp_st)
+                for j in range(tgt, len(insns)):
+                    if insns[j].mnemonic == "ret":
+                        break
+                    _exec_x64_insn(insns[j], else_regs, e_cmp)
+                cl, cr = cmp_st[0]
+                final_expr_opt = SymExpr(
+                    "gamma",
+                    op=ins.cond,
+                    args=(cl, cr, _x64_read_reg(else_regs, 0), _x64_read_reg(then_regs, 0)),
+                )
+                break
+        _exec_x64_insn(ins, regs, cmp_st)
+
+    if final_expr_opt is None:
+        final_expr_opt = _x64_read_reg(regs, 0)
+
+    blob, dec, eg_steps = _build_sealed_capsule(param_count, final_expr_opt)
+    laws_list = ["EGRAPH_VERIFIED" if (dec.flags & FLAG_EGRAPH_VERIFIED) else "EXACT_DAG"]
+    if any(n[0] == OP_GAMMA for n in dec.nodes):
+        laws_list.append("BRANCH_GAMMA_RECOVERED")
+    return BinaryLiftResult(
+        True, "x86_64", fn_name, prov, True, 0, len(insns), param_count, tuple(laws_list), blob, dec, tuple(insns), eg_steps
     )
 
 
@@ -1302,7 +2164,48 @@ def eval_capsule_v3(dec: DecodedCap3, scalar_args: Sequence[int]) -> int:
                     acc_v = (r0 * acc_v + r1) & _U64_MASK
                 vals[ni] = _to_s64(acc_v)
             elif op == OP_SILICON_OP:
-                vals[ni] = vals[lhs] if (nf & 1) else _to_s64(imm)
+                vals[ni] = vals[lhs] if (_nf & 1) else _to_s64(imm)
+            elif op == OP_LAMBDA_CALL:
+                sub_args = [vals[lhs]]
+                if _nf & 1:
+                    sub_args.append(vals[rhs])
+                hrg = regs[aux]
+                hvals = dict(vals)
+                for hni in range(hrg[2], hrg[2] + hrg[3]):
+                    hop, _hrid, hlhs, hrhs, haux, himm, _hown, hnf = nodes[hni]
+                    if hop == OP_PARAM:
+                        hvals[hni] = _to_s64(sub_args[hlhs]) if hlhs < len(sub_args) else 0
+                    elif hop == OP_CONST_I64:
+                        hvals[hni] = _to_s64(himm)
+                    elif hop == OP_ADD:
+                        hvals[hni] = _to_s64(hvals[hlhs] + hvals[hrhs])
+                    elif hop == OP_SUB:
+                        hvals[hni] = _to_s64(hvals[hlhs] - hvals[hrhs])
+                    elif hop == OP_MUL:
+                        hvals[hni] = _to_s64(hvals[hlhs] * hvals[hrhs])
+                    elif hop == OP_XOR:
+                        hvals[hni] = _to_s64((hvals[hlhs] & _U64_MASK) ^ (hvals[hrhs] & _U64_MASK))
+                    elif hop == OP_AND:
+                        hvals[hni] = _to_s64((hvals[hlhs] & _U64_MASK) & (hvals[hrhs] & _U64_MASK))
+                    elif hop == OP_OR:
+                        hvals[hni] = _to_s64((hvals[hlhs] & _U64_MASK) | (hvals[hrhs] & _U64_MASK))
+                    elif hop == OP_SHL:
+                        hvals[hni] = _to_s64((hvals[hlhs] & _U64_MASK) << (hvals[hrhs] & 63))
+                    elif hop == OP_SHR:
+                        hvals[hni] = _to_s64((hvals[hlhs] & _U64_MASK) >> (hvals[hrhs] & 63))
+                    elif hop == OP_CMP_LT:
+                        hvals[hni] = 1 if _to_s64(hvals[hlhs]) < _to_s64(hvals[hrhs]) else 0
+                    elif hop == OP_CMP_LE:
+                        hvals[hni] = 1 if _to_s64(hvals[hlhs]) <= _to_s64(hvals[hrhs]) else 0
+                    elif hop == OP_CMP_EQ:
+                        hvals[hni] = 1 if _to_s64(hvals[hlhs]) == _to_s64(hvals[hrhs]) else 0
+                    elif hop == OP_CMP_GT:
+                        hvals[hni] = 1 if _to_s64(hvals[hlhs]) > _to_s64(hvals[hrhs]) else 0
+                    elif hop == OP_SILICON_OP:
+                        hvals[hni] = hvals[hlhs] if (hnf & 1) else _to_s64(himm)
+                    else:
+                        raise ValueError(f"unsupported helper op {hop} in eval_capsule_v3")
+                vals[ni] = hvals[hrg[4]]
             elif op == OP_MEM_LOAD:
                 raise ValueError("eval_capsule_v3 supports scalar capsules only")
             else:
@@ -1452,13 +2355,16 @@ def inspect_binary_or_capsule(
                 "capsules": caps_json,
             }
 
-    # Case C: Foreign stripped ELF64 AArch64 binary -> Sovereign Binary Lift
+    # Case C: Foreign stripped ELF64 AArch64 / x86-64 binary -> Sovereign Binary Lift
     if not fn_name:
         raise ValueError("`--fn <name>` is required when lifting an ELF64 without `.zc.capsule`")
     matched, vaddr, foff, code, arch = extract_elf64_function(data, fn_name)
-    if arch != "aarch64":
-        raise ValueError(f"unsupported ELF64 architecture `{arch}` (currently supports aarch64)")
-    lres = lift_a64_bytes_to_capsule_v3(code, fn_name=matched, base_file_off=foff, base_vaddr=vaddr)
+    if arch == "aarch64":
+        lres = lift_a64_bytes_to_capsule_v3(code, fn_name=matched, base_file_off=foff, base_vaddr=vaddr)
+    elif arch == "x86_64":
+        lres = lift_x86_64_bytes_to_capsule_v3(code, fn_name=matched, base_file_off=foff, base_vaddr=vaddr)
+    else:
+        raise ValueError(f"unsupported ELF64 architecture `{arch}` (supports aarch64, x86_64)")
     out_rep: Dict[str, object] = {
         "ok": lres.ok,
         "mode": "SOVEREIGN_BINARY_LIFT",

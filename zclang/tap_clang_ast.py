@@ -378,7 +378,7 @@ def tap_clang_ast_to_capsule_v3(
 
     silicon_ops: List[AsmMatch] = []
     affine_collapsed = False
-    compiled_helpers: Dict[str, int] = {}
+    compiled_helpers: Dict[str, Tuple[int, int]] = {}
 
     def emit_expr(reg: int, node: Dict[str, Any], cur_env: Dict[str, NodeRef]) -> NodeRef:
         u = _unwrap(node)
@@ -388,9 +388,15 @@ def tap_clang_ast_to_capsule_v3(
             args = (u.get("inner") or [])[1:]
             if cn == "__builtin_expect" and len(args) >= 1:
                 return emit_expr(reg, args[0], cur_env)
-            if cn and cn in compiled_helpers and len(args) == 1:
-                arg_ref = emit_expr(reg, args[0], cur_env)
-                return b.add_node(reg, OP_LAMBDA_CALL, lhs=arg_ref, aux=compiled_helpers[cn])
+            if cn and cn in compiled_helpers:
+                hreg, harity = compiled_helpers[cn]
+                if harity == 1 and len(args) == 1:
+                    arg_ref = emit_expr(reg, args[0], cur_env)
+                    return b.add_node(reg, OP_LAMBDA_CALL, lhs=arg_ref, aux=hreg)
+                if harity == 2 and len(args) == 2:
+                    a0_ref = emit_expr(reg, args[0], cur_env)
+                    a1_ref = emit_expr(reg, args[1], cur_env)
+                    return b.add_node(reg, OP_LAMBDA_CALL, lhs=a0_ref, rhs=a1_ref, aux=hreg, node_flags=1)
             raise ValueError(f"unsupported Clang CallExpr `{cn}`")
         if mod_prime == 0 and k in ("BinaryOperator",):
             ir = _clang_expr_to_ir(u, set(cur_env.keys()))
@@ -593,20 +599,23 @@ def tap_clang_ast_to_capsule_v3(
                 raise ValueError(f"unsupported Clang AST stmt kind `{sk}`")
         return ret_ref
 
-    # Pre-compile 1-arg scalar helpers BEFORE entry lambda so `helper_reg < entry_reg`
+    # Pre-compile 1- or 2-arg scalar helpers BEFORE entry lambda so `helper_reg < entry_reg`
     for hname in helper_order:
         hdecl = fn_defs[hname]
         hparams = [c for c in hdecl.get("inner", []) if c.get("kind") == "ParmVarDecl"]
         hbody = next((c for c in hdecl.get("inner", []) if c.get("kind") == "CompoundStmt"), None)
-        if len(hparams) != 1 or hbody is None:
-            raise ValueError(f"helper `{hname}` must take exactly 1 scalar parameter")
+        if len(hparams) not in (1, 2) or hbody is None:
+            raise ValueError(f"helper `{hname}` must take 1 or 2 scalar parameters")
         hreg = b.begin_region(REG_LAMBDA, mem_rw_mask=0, mem_ro_mask=0)
-        henv: Dict[str, NodeRef] = {str(hparams[0]["name"]): b.add_node(hreg, OP_PARAM, lhs=0)}
+        henv: Dict[str, NodeRef] = {
+            str(hp["name"]): b.add_node(hreg, OP_PARAM, lhs=hp_idx)
+            for hp_idx, hp in enumerate(hparams)
+        }
         hret = emit_stmts(hreg, hbody.get("inner") or [], henv)
         if hret is None:
             hret = b.add_node(hreg, OP_CONST_I64, imm=0)
         b.end_region(hreg, hret)
-        compiled_helpers[hname] = hreg
+        compiled_helpers[hname] = (hreg, len(hparams))
 
     root = b.begin_region(REG_LAMBDA, mem_rw_mask=rw_mask, mem_ro_mask=ro_mask)
     env: Dict[str, NodeRef] = {}

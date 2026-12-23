@@ -21,6 +21,7 @@ from zclang.errors import (
     EXIT_C11_BACKEND,
     EXIT_CLI_IO,
     EXIT_OK,
+    EXIT_SYNTAX,
     Diagnostic,
     DiagnosticFix,
     SourceSpan,
@@ -5139,7 +5140,7 @@ def compile_via_selfhost(
         if proc.returncode != 0:
             msg = (proc.stderr.strip() or proc.stdout.strip() or f"zc1 exited with code {proc.returncode}")
             print(msg, file=sys.stderr)
-            return EXIT_PARSE_OR_SYNTAX
+            return EXIT_SYNTAX
         if check_only or (emit_c_path and out_bin is None):
             return EXIT_OK
 
@@ -5159,7 +5160,7 @@ def compile_via_selfhost(
         )
         if cc_res.returncode != 0:
             print(cc_res.stderr or cc_res.stdout, file=sys.stderr)
-            return EXIT_CC_FAIL
+            return EXIT_C11_BACKEND
         return EXIT_OK
 
 
@@ -5346,7 +5347,7 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         sha3 = hashlib.sha256(zc3_c.read_bytes()).hexdigest()
         if sha2 != sha3:
             print(f"[FAIL] Bootstrap fixed-point mismatch!\n  SHA256(zc2.c) = {sha2}\n  SHA256(zc3.c) = {sha3}", file=sys.stderr)
-            return EXIT_CC_FAIL
+            return EXIT_C11_BACKEND
 
         print(f"[PASS] Stage-1 zc1 -> zc2.c: {r1.stdout.strip()}")
         print(f"[PASS] Stage-2 zc2 -> zc3.c: {r2.stdout.strip()}")

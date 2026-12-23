@@ -1118,6 +1118,135 @@ class TestCapsuleV3Taps(unittest.TestCase):
             self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
             self.assertEqual([ln.strip() for ln in ru.stdout.splitlines() if ln.strip()], py_lines)
 
+    def test_two_arg_helper_lambda_call_all_taps_and_x64_zero_spill(self) -> None:
+        """End-to-end 2-arg pure helper (`OP_LAMBDA_CALL` with `node_flags & 1`):
+        Clang AST tap, Rust MIR tap, ZC Python tap, ZC lens, self-hosted `zc1`,
+        ARM64 Dual-Map RX, AND x86-64 Dual-Map RX + zero-spill regalloc in QEMU!"""
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+        zc1_src = str(ZC_ROOT.joinpath("compiler_zc", "zc1.zc"))
+        csrc_inc = str(ZC_ROOT.joinpath("csrc"))
+
+        c_src = (
+            "#include <stdint.h>\n"
+            "int64_t combine(int64_t a, int64_t b) { return (a * 3 + b) ^ (a + 7); }\n"
+            "int64_t entry2(int64_t x, int64_t y) {\n"
+            "    int64_t t1 = combine(x, y);\n"
+            "    int64_t t2 = combine(t1, x);\n"
+            "    return t2 + y;\n"
+            "}\n"
+        )
+        rust_src = (
+            "pub fn combine(a: i64, b: i64) -> i64 { (a.wrapping_mul(3).wrapping_add(b)) ^ (a.wrapping_add(7)) }\n"
+            "pub fn entry2(x: i64, y: i64) -> i64 {\n"
+            "    let t1 = combine(x, y);\n"
+            "    let t2 = combine(t1, x);\n"
+            "    t2.wrapping_add(y)\n"
+            "}\n"
+        )
+        zc_src = (
+            'import "std/io"\n\n'
+            "fn combine(a: i64, b: i64) -> i64 {\n"
+            "    return (a * 3i64 + b) ^ (a + 7i64)\n"
+            "}\n\n"
+            "#[sovereign]\n"
+            "fn entry2(x: i64, y: i64) -> i64 {\n"
+            "    t1: i64 := combine(x, y)\n"
+            "    t2: i64 := combine(t1, x)\n"
+            "    return t2 + y\n"
+            "}\n\n"
+            "fn main() -> i32 {\n"
+            '    print_i64("r", entry2(5i64, 11i64))\n'
+            "    return 0i32\n"
+            "}\n"
+        )
+
+        def ref_entry2(x: int, y: int) -> int:
+            def comb(a: int, b: int) -> int:
+                return ((a * 3 + b) ^ (a + 7))
+            return comb(comb(x, y), x) + y
+
+        want = ref_entry2(5, 11)
+        from zclang.capsule_v3 import OP_LAMBDA_CALL, pack_capsule_v3_from_zc_fn, render_capsule_v3_as_zc
+        clang_blob = tap_clang_ast_to_capsule_v3(c_src, "entry2").capsule_bytes
+        rust_blob = tap_rust_mir_to_capsule_v3(rust_src, "entry2").capsule_bytes
+        zc_blob = pack_capsule_v3_from_zc_fn(zc_src, "entry2")
+
+        for label, blob in (("clang", clang_blob), ("rust", rust_blob), ("zc_py", zc_blob)):
+            dec = decode_capsule_v3(blob)
+            lcalls = [n for n in dec.nodes if n[0] == OP_LAMBDA_CALL]
+            self.assertEqual(len(lcalls), 2, f"{label}: expected 2 OP_LAMBDA_CALL")
+            for lc in lcalls:
+                self.assertEqual(lc[7] & 1, 1, f"{label}: expected 2-arg flag on {lc}")
+            from zclang.binary_tap import eval_capsule_v3
+            self.assertEqual(eval_capsule_v3(dec, (5, 11)), want, label)
+            self.assertEqual(eval_capsule_v3(dec, (-3, 9)), ref_entry2(-3, 9), label)
+
+        # Verify ZC lens roundtrip formatting & strict syntax
+        lens = render_capsule_v3_as_zc(zc_blob, fn_name="entry2_lens")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            lp = tdp.joinpath("entry2_lens.zc")
+            lp.write_text(lens, encoding="utf-8")
+            self.assertEqual(
+                subprocess.run([zc_bin, "--strict-syntax", "--check-only", str(lp)], capture_output=True, text=True).returncode,
+                0,
+            )
+
+            # Verify self-hosted zc1 emits valid 2-arg OP_LAMBDA_CALL binary capsule
+            in_zc = tdp.joinpath("two_arg.zc")
+            in_zc.write_text(zc_src, encoding="utf-8")
+            zc1_bin = tdp.joinpath("zc1")
+            subprocess.run([zc_bin, "--cc", "gcc", "--opt", "O2", "-o", str(zc1_bin), zc1_src], check=True)
+            out_c = tdp.joinpath("two_arg.c")
+            subprocess.run([str(zc1_bin), str(in_zc), str(out_c)], check=True)
+            exe = tdp.joinpath("two_arg_exe")
+            subprocess.run(
+                ["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-DZC1_SOVEREIGN_STRICT=1", "-I", csrc_inc, str(out_c), "-o", str(exe)],
+                check=True,
+            )
+            r_exe = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            self.assertIn(str(want), r_exe.stdout)
+
+            # Native Dual-Map RX test (ARM64 host + x86-64 QEMU zero-spill check)
+            hex_rows = "\n".join(
+                "    " + ", ".join(f"0x{b:02x}u" for b in zc_blob[off : off + 16]) + ","
+                for off in range(0, len(zc_blob), 16)
+            )
+            nat_c = f"""#define _GNU_SOURCE 1
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "zc_cold_cage.h"
+static const uint8_t k_blob[{len(zc_blob)}u] = {{
+{hex_rows}
+}};
+int main(void) {{
+    ZcDualCodeArena arena;
+    assert(zc_dual_arena_init(&arena, zc_sov_page_size() * 4u));
+    const uint32_t perms = ZCVID_CAP3_PERM_ARITH | ZCVID_CAP3_PERM_FIBER | ZCVID_CAP3_PERM_DUALMAP_RX | ZCVID_CAP3_PERM_EGRAPH_CERT;
+    ZcCap3NativeFn fn = NULL;
+    ZcCap3NativeStats st;
+    assert(zc_cap3_compile_native_ex(k_blob, sizeof(k_blob), perms, 0u, &arena, &fn, &st) == 0);
+    int64_t p0[2] = {{ 5, 11 }};
+    int64_t p1[2] = {{ -3, 9 }};
+    assert(fn(p0, NULL, NULL) == INT64_C({want}));
+    assert(fn(p1, NULL, NULL) == INT64_C({ref_entry2(-3, 9)}));
+    printf("SPILLED=%u LEAF=%u INLINE=%u\\n", st.spilled_nodes, st.leaf_frame_elided, st.inline_reg_helpers);
+    assert(st.spilled_nodes == 0u);
+    assert(st.leaf_frame_elided == 1u);
+    assert(st.inline_reg_helpers == 2u);
+    return 0;
+}}
+"""
+            nc_p = tdp.joinpath("nat2.c")
+            nc_p.write_text(nat_c, encoding="utf-8")
+            n_arm = tdp.joinpath("nat2_arm")
+            subprocess.run(["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-I", csrc_inc, str(nc_p), "-o", str(n_arm)], check=True)
+            subprocess.run([str(n_arm)], check=True)
+            n_x64 = tdp.joinpath("nat2_x64")
+            subprocess.run(["zig", "cc", "-target", "x86_64-linux-musl", "-static", "-std=c11", "-O3", "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-I", csrc_inc, str(nc_p), "-o", str(n_x64)], check=True)
+            subprocess.run(["qemu-x86_64-static", str(n_x64)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
