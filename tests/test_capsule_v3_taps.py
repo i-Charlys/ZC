@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""E2E Multi-Language Unification Suite for `ZcCapsule v3` (RVSDG) + Semantic Taps.
+
+Proves:
+  1. Zero-float & zero-`ast.Div` audit of `capsule_v3.py`, `tap_clang_ast.py`, `tap_rust_mir.py`.
+  2. Clang AST Tap preserves GNU C (`__section__`, `SYSCALL_DEFINE`-style `__typeof(__builtin_choose_expr(...))`,
+     `restrict`, inline asm barriers, unknown `opaque_asm` honesty, e-graph certification, affine collapse).
+  3. Rust MIR Tap preserves `&mut [i64]`/`&[i64]` borrow-checker exclusivity (`LAW_EXCLUSIVE` +
+     `FLAG_RUST_MIR_PROVEN`), branches (`OP_GAMMA`), affine collapse, and e-graph certification.
+  4. ZERO-FFI CROSS-LANGUAGE UNIFICATION: identical algorithm compiled from GNU C (Clang AST Tap),
+     Rust (Rust MIR Tap), and Python (`capsule_v3.py`) executes directly on the SAME persistent
+     64-bit `RegionID`-partitioned `ZcLivingFiber` pages with bit-exact identical outputs under
+     both `-std=c11 -O3 -Wall -Wextra -Werror` and UBSan `-Wpedantic`.
+  5. Bidirectional Syntax Lens (Inversion 4): renders binary `.zcv3` back to canonical `.zc` passing
+     `bin/zc --strict-syntax --check-only` and `bin/zc fmt --check`.
+"""
+
+from __future__ import annotations
+
+import ast
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ZC_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ZC_ROOT))
+
+from zclang.capsule_v3 import (
+    EFF_BARRIER,
+    EFF_OPAQUE_ASM,
+    FLAG_CLANG_AST_RESTRICT,
+    FLAG_EGRAPH_VERIFIED,
+    FLAG_RUST_MIR_PROVEN,
+    LAW_EXCLUSIVE,
+    OP_GAMMA,
+    OP_LOOP_AFFINE_CLOSED,
+    OP_SILICON_OP,
+    decode_capsule_v3,
+    pack_capsule_v3_from_python_fn,
+    render_capsule_v3_as_zc,
+)
+from zclang.tap_clang_ast import tap_clang_ast_to_capsule_v3
+from zclang.tap_rust_mir import tap_rust_mir_to_capsule_v3
+
+# Shared kernel algorithm across GNU C, Rust, and Python (with redundant algebra for e-graph!)
+GNU_C_KERNEL = r"""
+typedef __typeof(__builtin_choose_expr(
+    (__builtin_types_compatible_p(typeof((char *)0), typeof(0LL)) ||
+     __builtin_types_compatible_p(typeof((char *)0), typeof(0ULL))),
+    0LL, 0L)) kern_i64_t;
+
+__attribute__((section(".init.text")))
+long long sovereign_kernel(
+    long long x,
+    long long n,
+    long long * restrict dst,
+    const long long * restrict src
+) {
+    kern_i64_t acc = ((x * 8) + 0) ^ x ^ x;
+    for (long long i = 0; i < n; ++i) {
+        acc = acc * 3 + 7;
+    }
+    __asm__ __volatile__("" ::: "memory");
+    if (n > 0) {
+        dst[0] = acc + src[0];
+        return acc;
+    } else {
+        return acc + 1;
+    }
+}
+"""
+
+GNU_C_OPAQUE_ASM = r"""
+long long opaque_probe(long long x) {
+    __asm__ __volatile__("foobar_secret %0" :: "r"(x) : "memory");
+    return x + 1;
+}
+"""
+
+RUST_KERNEL = r"""
+pub fn sovereign_kernel(x: i64, n: i64, dst: &mut [i64], src: &[i64]) -> i64 {
+    let mut acc: i64 = ((x.wrapping_mul(8)).wrapping_add(0)) ^ x ^ x;
+    let mut i: i64 = 0;
+    while i < n {
+        acc = acc.wrapping_mul(3).wrapping_add(7);
+        i = i.wrapping_add(1);
+    }
+    if n > 0 {
+        dst[0] = acc.wrapping_add(src[0]);
+        acc
+    } else {
+        acc.wrapping_add(1)
+    }
+}
+"""
+
+PY_KERNEL = r"""
+def sovereign_kernel(x, n, dst, src):
+    acc = ((x * 8) + 0) ^ x ^ x
+    for i in range(n):
+        acc = acc * 3 + 7
+    if n > 0:
+        dst[0] = acc + src[0]
+        return acc
+    else:
+        return acc + 1
+"""
+
+C_UNIFIED_RUNNER = r"""
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
+#include "zc_capsule_v3.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint8_t *load_file(const char *path, size_t *len_out) {
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    assert(sz > 0);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(buf != NULL);
+    assert(fread(buf, 1u, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+    *len_out = (size_t)sz;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3 || argc == 4);
+    if (strcmp(argv[1], "check_opaque") == 0) {
+        size_t clen = 0u;
+        uint8_t *cbuf = load_file(argv[2], &clen);
+        uint32_t perms = ZCVID_CAP3_PERM_ARITH | ZCVID_CAP3_PERM_FIBER | ZCVID_CAP3_PERM_SILICON_OP;
+        int rc = zcvid_capsule_v3_validate(cbuf, clen, perms, ZCVID_CAP3_EFF_BARRIER, NULL);
+        free(cbuf);
+        printf("OPAQUE_RC:%d\n", rc);
+        return (rc == 8) ? 0 : 1;
+    }
+
+    size_t clen = 0u;
+    uint8_t *cbuf = load_file(argv[1], &clen);
+    int64_t x = strtoll(argv[2], NULL, 10);
+    int64_t n = strtoll(argv[3], NULL, 10);
+
+    const char *p_dst = "/tmp/zc_unify_dst.zclf";
+    const char *p_src = "/tmp/zc_unify_src.zclf";
+    remove(p_dst);
+    remove(p_src);
+
+    ZcLivingFiber f_dst, f_src;
+    assert(zc_living_open_region(&f_dst, p_dst, 256u, 16u, 30u));
+    assert(zc_living_open_region(&f_src, p_src, 256u, 16u, 31u));
+    int64_t *dst_p = NULL, *src_p = NULL;
+    size_t dst_l = 0u, src_l = 0u;
+    assert(zc_living_i64_view(&f_dst, &dst_p, &dst_l));
+    assert(zc_living_i64_view(&f_src, &src_p, &src_l));
+    int64_t src_v = 1000;
+    memcpy(src_p, &src_v, sizeof(src_v));
+
+    uint32_t perms = ZCVID_CAP3_PERM_ARITH | ZCVID_CAP3_PERM_FIBER |
+                     ZCVID_CAP3_PERM_POW_ASSOC | ZCVID_CAP3_PERM_LOOP_THETA |
+                     ZCVID_CAP3_PERM_BRANCH_GAMMA | ZCVID_CAP3_PERM_MEM_REGION |
+                     ZCVID_CAP3_PERM_SILICON_OP | ZCVID_CAP3_PERM_EGRAPH_CERT;
+    ZcCap3EvalCtx ctx;
+    zc_cap3_ctx_init(&ctx, perms, ZCVID_CAP3_EFF_BARRIER);
+    ctx.params[0] = x;
+    ctx.params[1] = n;
+    ctx.regions[0] = zc_cap3_mem_from_living(&f_dst, true, NULL);
+    ctx.regions[1] = zc_cap3_mem_from_living(&f_src, false, NULL);
+    ctx.region_count = 2u;
+
+    int64_t ret = 0;
+    int rc = zc_cap3_eval(cbuf, clen, &ctx, &ret);
+    if (rc != 0) {
+        fprintf(stderr, "eval failed rc=%d\n", rc);
+        zc_living_close(&f_dst);
+        zc_living_close(&f_src);
+        free(cbuf);
+        return 2;
+    }
+    int64_t dst_v = 0;
+    memcpy(&dst_v, dst_p, sizeof(dst_v));
+    printf("RET:%lld:DST:%lld:R1CYC:%llu:INT2CYC:%llu\n",
+           (long long)ret, (long long)dst_v,
+           (unsigned long long)ctx.alias_tier_counts[ZC_ALIAS_REGION_ID_1CYCLE],
+           (unsigned long long)ctx.alias_tier_counts[ZC_ALIAS_INTERVAL_2CYCLE]);
+
+    zc_living_close(&f_dst);
+    zc_living_close(&f_src);
+    remove(p_dst);
+    remove(p_src);
+    free(cbuf);
+    return 0;
+}
+"""
+
+
+def _expected_kernel(x: int, n: int, src0: int = 1000) -> tuple[int, int]:
+    acc = ((x * 8) + 0) ^ x ^ x
+    for _ in range(n):
+        acc = (acc * 3 + 7) & ((1 << 64) - 1)
+    if acc >= (1 << 63):
+        acc -= 1 << 64
+    if n > 0:
+        return acc, acc + src0
+    return acc + 1, 0
+
+
+class TestCapsuleV3Taps(unittest.TestCase):
+    def test_zero_float_and_div_audit(self) -> None:
+        for rel in ("zclang/capsule_v3.py", "zclang/tap_clang_ast.py", "zclang/tap_rust_mir.py"):
+            path = ZC_ROOT.joinpath(rel)
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, float):
+                    self.fail(f"float literal {node.value!r} found in {rel}")
+                if isinstance(node, ast.Div):
+                    self.fail(f"ast.Div found in {rel}:{getattr(node, 'lineno', '?')}")
+
+    def test_clang_ast_tap_gnu_semantics_and_opaque_gate(self) -> None:
+        res = tap_clang_ast_to_capsule_v3(GNU_C_KERNEL, "sovereign_kernel")
+        self.assertEqual(res.link_section, ".init.text")
+        self.assertEqual(res.restrict_params, ("dst", "src"))
+        self.assertEqual(res.rw_regions, ("dst",))
+        self.assertEqual(res.ro_regions, ("src",))
+        self.assertTrue(res.affine_collapsed)
+        self.assertGreater(res.egraph_steps, 0)
+        self.assertNotEqual(res.egraph_cert_hash, 0)
+        self.assertEqual(res.silicon_effect_mask, EFF_BARRIER)
+
+        dec = decode_capsule_v3(res.capsule_bytes)
+        self.assertEqual(dec.link_section, ".init.text")
+        self.assertTrue(dec.flags & FLAG_CLANG_AST_RESTRICT)
+        self.assertTrue(dec.flags & FLAG_EGRAPH_VERIFIED)
+        self.assertTrue(dec.law_mask & LAW_EXCLUSIVE)
+        ops = [nd[0] for nd in dec.nodes]
+        self.assertIn(OP_LOOP_AFFINE_CLOSED, ops)
+        self.assertIn(OP_GAMMA, ops)
+        self.assertIn(OP_SILICON_OP, ops)
+
+        # Negative honesty test: unknown asm must stay EFF_OPAQUE_ASM and be rejected
+        bad = tap_clang_ast_to_capsule_v3(GNU_C_OPAQUE_ASM, "opaque_probe")
+        self.assertTrue(bad.silicon_effect_mask & EFF_OPAQUE_ASM)
+        with tempfile.TemporaryDirectory() as td:
+            c_src = Path(td).joinpath("runner.c")
+            exe = Path(td).joinpath("runner")
+            cap = Path(td).joinpath("opaque.zcv3")
+            c_src.write_text(C_UNIFIED_RUNNER, encoding="utf-8")
+            cap.write_bytes(bad.capsule_bytes)
+            comp = subprocess.run(
+                ["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", f"-I{ZC_ROOT.joinpath('csrc')}", str(c_src), "-o", str(exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe), "check_opaque", str(cap)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip(), "OPAQUE_RC:8")
+
+    def test_rust_mir_tap_exclusivity_and_collapse(self) -> None:
+        res = tap_rust_mir_to_capsule_v3(RUST_KERNEL, "sovereign_kernel")
+        self.assertEqual(res.rw_regions, ("dst",))
+        self.assertEqual(res.ro_regions, ("src",))
+        self.assertTrue(res.affine_collapsed)
+        self.assertGreater(res.egraph_steps, 0)
+        self.assertNotEqual(res.egraph_cert_hash, 0)
+
+        dec = decode_capsule_v3(res.capsule_bytes)
+        self.assertTrue(dec.flags & FLAG_RUST_MIR_PROVEN)
+        self.assertTrue(dec.flags & FLAG_EGRAPH_VERIFIED)
+        self.assertTrue(dec.law_mask & LAW_EXCLUSIVE)
+        self.assertEqual(dec.regions[0][6], 1)  # mem_rw_mask = bit 0 (`dst`)
+        self.assertEqual(dec.regions[0][7], 2)  # mem_ro_mask = bit 1 (`src`)
+        ops = [nd[0] for nd in dec.nodes]
+        self.assertIn(OP_LOOP_AFFINE_CLOSED, ops)
+        self.assertIn(OP_GAMMA, ops)
+
+    def test_zero_ffi_cross_language_unification_and_ubsan(self) -> None:
+        c_cap = tap_clang_ast_to_capsule_v3(GNU_C_KERNEL, "sovereign_kernel").capsule_bytes
+        r_cap = tap_rust_mir_to_capsule_v3(RUST_KERNEL, "sovereign_kernel").capsule_bytes
+        p_cap = pack_capsule_v3_from_python_fn(
+            PY_KERNEL, mem_params={"dst": (0, True), "src": (1, False)}, link_section=".init.text"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            c_src = Path(td).joinpath("runner.c")
+            c_src.write_text(C_UNIFIED_RUNNER, encoding="utf-8")
+            exe_o3 = Path(td).joinpath("runner_o3")
+            exe_ub = Path(td).joinpath("runner_ub")
+            for exe, extra in (
+                (exe_o3, ["-O3"]),
+                (exe_ub, ["-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-Wpedantic"]),
+            ):
+                comp = subprocess.run(
+                    ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", *extra, f"-I{ZC_ROOT.joinpath('csrc')}", str(c_src), "-o", str(exe)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+
+            caps = {"clang_c": c_cap, "rust_mir": r_cap, "python": p_cap}
+            for x_val, n_val in ((5, 10), (7, 0), (13, 25)):
+                exp_ret, exp_dst = _expected_kernel(x_val, n_val, 1000)
+                for exe in (exe_o3, exe_ub):
+                    results = {}
+                    for label, blob in caps.items():
+                        cf = Path(td).joinpath(f"{label}.zcv3")
+                        cf.write_bytes(blob)
+                        run = subprocess.run(
+                            [str(exe), str(cf), str(x_val), str(n_val)],
+                            capture_output=True, text=True, check=False,
+                        )
+                        self.assertEqual(run.returncode, 0, f"{label}: {run.stderr}")
+                        parts = run.stdout.strip().split(":")
+                        got_ret = int(parts[1])
+                        got_dst = int(parts[3])
+                        r1c = int(parts[5])
+                        i2c = int(parts[7])
+                        self.assertEqual(got_ret, exp_ret, (label, x_val, n_val))
+                        self.assertEqual(got_dst, exp_dst, (label, x_val, n_val))
+                        self.assertEqual(r1c + i2c, 1)
+                        results[label] = (got_ret, got_dst)
+                    self.assertEqual(results["clang_c"], results["rust_mir"])
+                    self.assertEqual(results["rust_mir"], results["python"])
+
+    def test_bidirectional_lens_to_canonical_zc(self) -> None:
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+        c_blob = tap_clang_ast_to_capsule_v3(GNU_C_KERNEL, "sovereign_kernel").capsule_bytes
+        r_blob = tap_rust_mir_to_capsule_v3(RUST_KERNEL, "sovereign_kernel").capsule_bytes
+        with tempfile.TemporaryDirectory() as td:
+            for label, blob in (("clang_lens", c_blob), ("rust_lens", r_blob)):
+                rendered = render_capsule_v3_as_zc(blob, fn_name=label)
+                out_zc = Path(td).joinpath(f"{label}.zc")
+                out_zc.write_text(rendered, encoding="utf-8")
+                chk = subprocess.run(
+                    [zc_bin, "--strict-syntax", "--check-only", str(out_zc)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(chk.returncode, 0, f"{label}:\n{rendered}\n{chk.stdout}{chk.stderr}")
+                fmt = subprocess.run(
+                    [zc_bin, "fmt", "--check", str(out_zc)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(fmt.returncode, 0, f"{label} fmt:\n{rendered}\n{fmt.stdout}{fmt.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

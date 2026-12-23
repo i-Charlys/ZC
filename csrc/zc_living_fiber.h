@@ -58,13 +58,15 @@ typedef struct ZcLivingHeader {
     uint64_t mmu_guard_faults;
     uint64_t dualmap_emits;
     uint32_t capsule_validator_ok;
-    uint32_t reserved;
+    uint32_t region_id;
 } ZcLivingHeader;
 
 typedef struct ZcLivingFiber {
     uint8_t *base;
     size_t   mapped_bytes;
     int      fd;
+    uint32_t region_id;
+    bool     pinned_region_id;
 #if defined(_WIN32)
     HANDLE   h_file;
     HANDLE   h_map;
@@ -80,11 +82,13 @@ static inline void zc_living_write_hdr(ZcLivingFiber *lf, const ZcLivingHeader *
     memcpy(lf->base, h, sizeof(*h));
 }
 
-static inline bool zc_living_open(
+static inline bool zc_living_open_internal(
     ZcLivingFiber *lf,
     const char *path,
     uint64_t cap_i64,
-    uint64_t cap_f64
+    uint64_t cap_f64,
+    bool pin_region,
+    uint32_t requested_region_id
 ) {
     memset(lf, 0, sizeof(*lf));
     lf->fd = -1;
@@ -95,6 +99,8 @@ static inline bool zc_living_open(
     size_t total_bytes = hdr_aligned + i64_bytes + f64_bytes;
 
 #if defined(_WIN32)
+    (void)pin_region;
+    (void)requested_region_id;
     HANDLE hf = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE,
                             NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -120,6 +126,8 @@ static inline bool zc_living_open(
     lf->h_map = hm;
     lf->base = (uint8_t *)p;
     lf->mapped_bytes = total_bytes;
+    lf->region_id = zc_ptr_region_id(p);
+    lf->pinned_region_id = false;
     lf->active = true;
 #else
     int fd = open(path, O_RDWR | O_CREAT, 0644);
@@ -137,14 +145,31 @@ static inline bool zc_living_open(
     } else if ((size_t)st.st_size > total_bytes) {
         total_bytes = (size_t)st.st_size;
     }
-    void *p = mmap(NULL, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (p == MAP_FAILED) {
-        close(fd);
-        return false;
+    void *p = NULL;
+    uint32_t actual_rid = 0u;
+    bool pinned = false;
+    if (pin_region) {
+        p = zc_sov_mmap_in_region(
+            fd, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+            requested_region_id, &actual_rid, &pinned
+        );
+        if (!p) {
+            close(fd);
+            return false;
+        }
+    } else {
+        p = mmap(NULL, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p == MAP_FAILED) {
+            close(fd);
+            return false;
+        }
+        actual_rid = zc_ptr_region_id(p);
     }
     lf->fd = fd;
     lf->base = (uint8_t *)p;
     lf->mapped_bytes = total_bytes;
+    lf->region_id = actual_rid;
+    lf->pinned_region_id = pinned;
     lf->active = true;
 #endif
 
@@ -159,8 +184,49 @@ static inline bool zc_living_open(
         h.cap_i64 = (uint64_t)(i64_bytes / sizeof(int64_t));
         h.off_f64 = (uint64_t)(hdr_aligned + i64_bytes);
         h.cap_f64 = (uint64_t)(f64_bytes / sizeof(double));
+        h.region_id = lf->region_id;
         zc_living_write_hdr(lf, &h);
     }
+    return true;
+}
+
+static inline bool zc_living_open(
+    ZcLivingFiber *lf,
+    const char *path,
+    uint64_t cap_i64,
+    uint64_t cap_f64
+) {
+    return zc_living_open_internal(lf, path, cap_i64, cap_f64, false, 0u);
+}
+
+static inline bool zc_living_open_region(
+    ZcLivingFiber *lf,
+    const char *path,
+    uint64_t cap_i64,
+    uint64_t cap_f64,
+    uint32_t requested_region_id
+) {
+    return zc_living_open_internal(lf, path, cap_i64, cap_f64, true, requested_region_id);
+}
+
+static inline bool zc_living_disjoint_1cycle(const ZcLivingFiber *a, const ZcLivingFiber *b) {
+    if (!a || !b || !a->active || !b->active) return false;
+    return zc_alias_disjoint_region_1cycle_checked(
+        a->base, a->mapped_bytes, b->base, b->mapped_bytes
+    );
+}
+
+static inline bool zc_living_i64_view(
+    ZcLivingFiber *lf,
+    int64_t **ptr_out,
+    size_t *len_out
+) {
+    if (!lf || !lf->active || !ptr_out || !len_out) return false;
+    ZcLivingHeader h;
+    zc_living_read_hdr(lf, &h);
+    if ((size_t)h.off_i64 > lf->mapped_bytes) return false;
+    *ptr_out = (int64_t *)(void *)(lf->base + (size_t)h.off_i64);
+    *len_out = (size_t)h.cap_i64;
     return true;
 }
 

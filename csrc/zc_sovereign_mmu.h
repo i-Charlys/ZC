@@ -433,6 +433,244 @@ static inline size_t zc_x64_load_slot(uint8_t *buf, size_t pos, size_t cap, uint
 }
 #endif
 
+/* --------------------------------------------------------------------------
+ * 3. 64-bit RegionID Virtual Address Partitioning & 3-Tier Aliasing Oracle
+ *
+ * Partitions 64-bit virtual address space into 64 GiB disjoint slices:
+ *   RegionID(p) = ((uint64_t)(uintptr_t)p) >> 36
+ * Realistic silicon aliasing hierarchy (NO page-fault CoW speculation traps!):
+ *   Tier 0: Static proof (Farkas / Rust MIR exclusivity) -> 0 cycles
+ *   Tier 1: RegionID mismatch (a >> 36) != (b >> 36)     -> 1 cycle out-of-loop
+ *   Tier 2: Interval non-overlap (end_a <= b || end_b <= a) -> 2 cycles (same-page safe)
+ *   Tier 3: MAY_ALIAS (conservative sequential fallback; MMU/MTE stays a safety cage)
+ * -------------------------------------------------------------------------- */
+#define ZC_REGION_SHIFT       36u
+#define ZC_REGION_SLICE_BYTES (UINT64_C(1) << ZC_REGION_SHIFT)
+#define ZC_REGION_SLICE_MASK  (ZC_REGION_SLICE_BYTES - UINT64_C(1))
+
+#if defined(__linux__) && !defined(MAP_FIXED_NOREPLACE)
+#  define ZC_MAP_FIXED_NOREPLACE 0x100000
+#elif defined(MAP_FIXED_NOREPLACE)
+#  define ZC_MAP_FIXED_NOREPLACE MAP_FIXED_NOREPLACE
+#endif
+
+typedef enum ZcAliasProof {
+    ZC_ALIAS_MAY_ALIAS        = 0,
+    ZC_ALIAS_STATIC_EXCLUSIVE = 1,
+    ZC_ALIAS_REGION_ID_1CYCLE = 2,
+    ZC_ALIAS_INTERVAL_2CYCLE  = 3
+} ZcAliasProof;
+
+static inline uint32_t zc_ptr_region_id(const void *p) {
+    return (uint32_t)(((uint64_t)(uintptr_t)p) >> ZC_REGION_SHIFT);
+}
+
+static inline bool zc_range_fits_region_slice(const void *p, size_t len) {
+    uint64_t off = ((uint64_t)(uintptr_t)p) & ZC_REGION_SLICE_MASK;
+    return (uint64_t)len <= (ZC_REGION_SLICE_BYTES - off);
+}
+
+static inline bool zc_alias_disjoint_region_1cycle(const void *a, const void *b) {
+    return zc_ptr_region_id(a) != zc_ptr_region_id(b);
+}
+
+static inline bool zc_alias_disjoint_region_1cycle_checked(
+    const void *a,
+    size_t len_a,
+    const void *b,
+    size_t len_b
+) {
+    if (!a || !b) return false;
+    return zc_alias_disjoint_region_1cycle(a, b) &&
+           zc_range_fits_region_slice(a, len_a) &&
+           zc_range_fits_region_slice(b, len_b);
+}
+
+static inline bool zc_alias_disjoint_interval_2cycle(
+    const void *a,
+    size_t len_a,
+    const void *b,
+    size_t len_b
+) {
+    uint64_t pa = (uint64_t)(uintptr_t)a;
+    uint64_t pb = (uint64_t)(uintptr_t)b;
+    uint64_t la = (uint64_t)len_a;
+    uint64_t lb = (uint64_t)len_b;
+    if (UINT64_MAX - pa < la || UINT64_MAX - pb < lb) return false;
+    return (pa + la <= pb) || (pb + lb <= pa);
+}
+
+static inline ZcAliasProof zc_alias_check_hierarchy(
+    bool static_exclusive,
+    const void *a,
+    size_t len_a,
+    const void *b,
+    size_t len_b
+) {
+    if (static_exclusive) return ZC_ALIAS_STATIC_EXCLUSIVE;
+    if (len_a == 0u || len_b == 0u) return ZC_ALIAS_INTERVAL_2CYCLE;
+    if (zc_alias_disjoint_region_1cycle_checked(a, len_a, b, len_b)) {
+        return ZC_ALIAS_REGION_ID_1CYCLE;
+    }
+    if (zc_alias_disjoint_interval_2cycle(a, len_a, b, len_b)) {
+        return ZC_ALIAS_INTERVAL_2CYCLE;
+    }
+    return ZC_ALIAS_MAY_ALIAS;
+}
+
+typedef struct ZcRegionSlice {
+    uint8_t *base;
+    size_t   mapped_bytes;
+    size_t   page_size;
+    uint32_t region_id;
+    bool     pinned_region_id;
+    bool     active;
+} ZcRegionSlice;
+
+static inline void *zc_sov_mmap_in_region(
+    int fd,
+    size_t bytes,
+    int prot,
+    int flags,
+    uint32_t requested_region_id,
+    uint32_t *actual_region_id_out,
+    bool *pinned_out
+) {
+    if (pinned_out) *pinned_out = false;
+#if defined(_WIN32)
+    (void)fd; (void)bytes; (void)prot; (void)flags; (void)requested_region_id;
+    if (actual_region_id_out) *actual_region_id_out = 0u;
+    return NULL;
+#else
+    size_t ps = zc_sov_page_size();
+    size_t sz = zc_sov_align_up_page(bytes > 0u ? bytes : ps, ps);
+    if ((uint64_t)sz > ZC_REGION_SLICE_BYTES) return NULL;
+#  if defined(__linux__) && defined(ZC_MAP_FIXED_NOREPLACE) && (UINTPTR_MAX >= UINT64_C(0xFFFFFFFFFFFFFFFF))
+    uint32_t start_id = (requested_region_id >= 16u) ? requested_region_id : 16u;
+    for (uint32_t step = 0u; step < 240u; ++step) {
+        uint32_t cand = start_id + step;
+        if (cand < 16u || cand >= 2048u) continue;
+        uintptr_t hint = (uintptr_t)((uint64_t)cand << ZC_REGION_SHIFT);
+        void *p = mmap((void *)hint, sz, prot, flags | ZC_MAP_FIXED_NOREPLACE, fd, 0);
+        if (p != MAP_FAILED) {
+            if (zc_ptr_region_id(p) == cand && zc_range_fits_region_slice(p, sz)) {
+                if (actual_region_id_out) *actual_region_id_out = cand;
+                if (pinned_out) *pinned_out = true;
+                return p;
+            }
+            munmap(p, sz);
+        }
+    }
+#  else
+    (void)requested_region_id;
+#  endif
+    /* Graceful fallback on non-Linux POSIX or constrained guest VA (e.g. QEMU user-mode) */
+    void *p = mmap(NULL, sz, prot, flags, fd, 0);
+    if (p == MAP_FAILED) return NULL;
+    if (actual_region_id_out) *actual_region_id_out = zc_ptr_region_id(p);
+    return p;
+#endif
+}
+
+static inline bool zc_region_slice_alloc(
+    ZcRegionSlice *s,
+    size_t min_bytes,
+    uint32_t requested_region_id
+) {
+    memset(s, 0, sizeof(*s));
+    size_t ps = zc_sov_page_size();
+    size_t sz = zc_sov_align_up_page(min_bytes > 0u ? min_bytes : ps, ps);
+#if defined(_WIN32)
+    (void)requested_region_id;
+    void *p = VirtualAlloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) return false;
+    s->base = (uint8_t *)p;
+    s->mapped_bytes = sz;
+    s->page_size = ps;
+    s->region_id = zc_ptr_region_id(p);
+    s->pinned_region_id = false;
+    s->active = true;
+    return true;
+#else
+    uint32_t actual = 0u;
+    bool pinned = false;
+    void *p = zc_sov_mmap_in_region(
+        -1, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+        requested_region_id, &actual, &pinned
+    );
+    if (!p) return false;
+    s->base = (uint8_t *)p;
+    s->mapped_bytes = sz;
+    s->page_size = ps;
+    s->region_id = actual;
+    s->pinned_region_id = pinned;
+    s->active = true;
+    return true;
+#endif
+}
+
+static inline void zc_region_slice_free(ZcRegionSlice *s) {
+    if (!s || !s->active) return;
+#if defined(_WIN32)
+    VirtualFree(s->base, 0, MEM_RELEASE);
+#else
+    munmap(s->base, s->mapped_bytes);
+#endif
+    memset(s, 0, sizeof(*s));
+}
+
+/* --------------------------------------------------------------------------
+ * 4. Userland 1-Store Card-Table (512-byte cards)
+ *
+ * Profile distinction (0.01% hardware honesty):
+ *   - Userland POSIX: 1-store software card-table (`card[off >> 9] = 1`) avoids
+ *     2-10 us global TLB shootdown IPIs triggered by mprotect/userfaultfd(WP).
+ *   - Sovereign kernel mode: Intel PML / ARMv8.1 DBM batch dirty bits eliminate
+ *     even this single store without cross-core TLB shootdowns.
+ * -------------------------------------------------------------------------- */
+#define ZC_CARD_SHIFT 9u
+#define ZC_CARD_BYTES ((size_t)1u << ZC_CARD_SHIFT)
+
+typedef struct ZcCardTable {
+    uint8_t *cards;
+    size_t   num_cards;
+    size_t   tracked_bytes;
+} ZcCardTable;
+
+static inline void zc_card_table_init(
+    ZcCardTable *ct,
+    uint8_t *backing,
+    size_t backing_cards,
+    size_t tracked_bytes
+) {
+    size_t needed = (tracked_bytes + ZC_CARD_BYTES - 1u) >> ZC_CARD_SHIFT;
+    ct->cards = backing;
+    ct->num_cards = (needed < backing_cards) ? needed : backing_cards;
+    ct->tracked_bytes = tracked_bytes;
+    if (ct->cards && ct->num_cards > 0u) {
+        memset(ct->cards, 0, ct->num_cards);
+    }
+}
+
+static inline void zc_card_mark_dirty(ZcCardTable *ct, size_t byte_off) {
+    if (!ct || !ct->cards) return;
+    size_t idx = byte_off >> ZC_CARD_SHIFT;
+    if (idx < ct->num_cards) {
+        ct->cards[idx] = 1u;
+    }
+}
+
+static inline bool zc_card_is_dirty(const ZcCardTable *ct, size_t byte_off) {
+    if (!ct || !ct->cards) return false;
+    size_t idx = byte_off >> ZC_CARD_SHIFT;
+    return (idx < ct->num_cards) ? (ct->cards[idx] != 0u) : false;
+}
+
+static inline void zc_card_clear_all(ZcCardTable *ct) {
+    if (!ct || !ct->cards || ct->num_cards == 0u) return;
+    memset(ct->cards, 0, ct->num_cards);
+}
+
 #ifdef __cplusplus
 }
 #endif
