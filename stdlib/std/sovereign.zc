@@ -1,0 +1,29 @@
+// std/sovereign.zc — Sovereign ZcCapsule v3, 64-bit RegionID & Cold Cage Helpers
+
+cimport "zc_sovereign_mmu.h"
+cimport "zc_cold_cage.h"
+
+pub const REGION_SHIFT: u64 := 36u64
+pub const IOMMU_PERM_READ: u32 := 1u32
+pub const IOMMU_PERM_WRITE: u32 := 2u32
+
+pub fn region_disjoint_1cycle(a_addr: u64, b_addr: u64) -> bool {
+    return (a_addr >> REGION_SHIFT) != (b_addr >> REGION_SHIFT)
+}
+
+pub fn alias_check_1cycle_or_2cycle(
+    a_addr: u64,
+    a_len: u64,
+    b_addr: u64,
+    b_len: u64,
+) -> bool {
+    if (a_addr >> REGION_SHIFT) != (b_addr >> REGION_SHIFT) {
+        return true
+    }
+    if a_len == 0u64 || b_len == 0u64 {
+        return true
+    }
+    a_end := a_addr +% a_len
+    b_end := b_addr +% b_len
+    return a_end <= b_addr || b_end <= a_addr
+}

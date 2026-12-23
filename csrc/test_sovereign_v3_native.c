@@ -154,20 +154,23 @@ static void test_native_dualmap_v3(void) {
     assert(fn_a != NULL && st_a.code_bytes > 0u);
     assert(st_a.spilled_nodes == 0u);
     assert(st_a.inline_reg_helpers >= 1u);
+    assert(st_a.affine_lut_tables >= 1u);
     assert(st_a.leaf_frame_elided == 1u);
     size_t bytes_a = st_a.code_bytes;
 
     ZcCap3EvalCtx ctx_a;
     zc_cap3_ctx_init(&ctx_a, perms, ZCVID_CAP3_EFF_BARRIER);
-    for (int64_t x = -20; x <= 20; ++x) {
-        for (int64_t n = 0; n <= 12; ++n) {
-            ctx_a.params[0] = x;
-            ctx_a.params[1] = n;
+    const int64_t test_xs[] = { -20, 0, 7, 20 };
+    const int64_t test_ns[] = { -10, -1, 0, 1, 2, 15, 31, 32, 33, 64, 1000, 100000 };
+    for (size_t xi = 0u; xi < sizeof(test_xs) / sizeof(test_xs[0]); ++xi) {
+        for (size_t ni = 0u; ni < sizeof(test_ns) / sizeof(test_ns[0]); ++ni) {
+            ctx_a.params[0] = test_xs[xi];
+            ctx_a.params[1] = test_ns[ni];
             int64_t v_eval = 0, v_nat = 0;
             assert(zc_cap3_eval(ba.buf, len_a, &ctx_a, &v_eval) == 0);
             assert(zc_cap3_exec_native(fn_a, ba.buf, len_a, &ctx_a, &v_nat) == 0);
             assert(v_eval == v_nat);
-            assert(v_nat == c_ref_scalar_affine(x, n));
+            assert(v_nat == c_ref_scalar_affine(test_xs[xi], test_ns[ni]));
         }
     }
 
@@ -307,9 +310,9 @@ static void test_native_dualmap_v3(void) {
 #else
     const char *arch = "native";
 #endif
-    printf("[PASS] 2. Dual-Map RW->RX Native v3 [%s] (A=%zu B regs=%u spills=%u inline_h=%u leaf=%u | B=%zu B regs=%u spills=%u farkas=%u unroll2=%u)\n",
+    printf("[PASS] 2. Dual-Map RW->RX Native v3 [%s] (A=%zu B regs=%u spills=%u inline_h=%u lut=%u leaf=%u | B=%zu B regs=%u spills=%u farkas=%u unroll2=%u)\n",
            arch, bytes_a, st_a.reg_allocated_nodes, st_a.spilled_nodes,
-           st_a.inline_reg_helpers, (unsigned)st_a.leaf_frame_elided,
+           st_a.inline_reg_helpers, st_a.affine_lut_tables, (unsigned)st_a.leaf_frame_elided,
            bytes_b, st_b.reg_allocated_nodes, st_b.spilled_nodes,
            st_b.farkas_hoisted_loops, st_b.unroll2_loops);
     printf("       500k scalar/affine/gamma: eval=%.2f ms | Native=%.2f ms (%.2fx vs eval) | C -O3=%.2f ms\n",

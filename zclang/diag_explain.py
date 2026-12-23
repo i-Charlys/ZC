@@ -572,6 +572,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="phase Cull writes(Entities.Alive.hp) transitions(Entities: Alive -> Dead) {\n  Entities.move_state(h, Alive -> Dead, 0.0)\n}",
         fix="Declare `transitions(Table: Src -> Dst)` on the phase, verify all table/state/column names in `incremental view`, and check `run_phases(...)` arguments.",
     ),
+    ErrorExplanation(
+        code="E5405",
+        title="Invalid `#[sovereign]` ZcCapsule v3 native lowering contract",
+        category="Relational & Phases",
+        cause="A function annotated with `#[sovereign]` is lowered directly inside `codegen_c11` into a sealed binary `ZcCapsule v3` executed via Dual-Map RW->RX native codegen. It accepts bare `#[sovereign]`, must return `i64`, and accepts only `i64` scalar and `i64[]` slice parameters.",
+        bad="#[sovereign]\nfn bad_kernel(x: f64) -> f64 { x }",
+        good="#[sovereign]\nfn good_kernel(x: i64, n: i64, dst: i64[], src: const i64[]) -> i64 { ... }",
+        fix="Remove duplicate/unknown arguments on `#[sovereign]` and restrict the signature to `i64` scalars, `i64[]` slices, and an `i64` return type.",
+    ),
     # ------------------------------------------------------------------
     # E55xx: Polyglot Verified ABI Bridge (`zc bridge`)
     # ------------------------------------------------------------------

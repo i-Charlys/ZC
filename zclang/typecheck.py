@@ -1042,6 +1042,7 @@ class TypeChecker:
         self.table_apply_calls: Dict[int, TableApplyInfo] = {}
         self.table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = {}
         self.silicon_ops: Dict[str, Dict[str, Any]] = {}
+        self.sovereign_fns: Dict[str, Dict[str, Any]] = {}
         self.warnings: List[Diagnostic] = []
         self.errors: ErrorCollector = ErrorCollector(max_errors=50)
         self.holes: List[HoleInfo] = []
@@ -1527,6 +1528,7 @@ class TypeChecker:
             table_apply_calls=self.table_apply_calls,
             table_move_state_calls=self.table_move_state_calls,
             silicon_ops=self.silicon_ops,
+            sovereign_fns=self.sovereign_fns,
         )
         from dataclasses import replace as _dc_replace
         from zclang.dyn_lattice import check_program_dyn_lattice
@@ -2829,6 +2831,7 @@ class TypeChecker:
             }
 
         self._validate_link_section_attrs(fdef.attrs, f"function `{fdef.name}`")
+        self._validate_sovereign_attrs(fdef, params, ret_ty)
 
         fn_ty = FnTy(params=tuple(p.ty for p in params), return_type=ret_ty)
         return FnTypeInfo(
@@ -2885,6 +2888,52 @@ class TypeChecker:
                 hint="section name must be non-empty and match [A-Za-z0-9_.$@-]+",
             )
         return sec
+
+    def _validate_sovereign_attrs(
+        self, fdef: FnDef, params: Sequence[FnParamInfo], ret_ty: Type
+    ) -> None:
+        """Validate `#[sovereign]` direct ZcCapsule v3 Dual-Map RW->RX lowering (`E5405`)."""
+        sov_attrs = [a for a in fdef.attrs if a.name == "sovereign"]
+        if not sov_attrs:
+            return
+        if len(sov_attrs) > 1:
+            raise ZcError.single(
+                code="E5405",
+                message=f"function `{fdef.name}` cannot have multiple `#[sovereign]` attributes",
+                span=sov_attrs[1].span,
+            )
+        sa = sov_attrs[0]
+        if sa.args:
+            raise ZcError.single(
+                code="E5405",
+                message=f"`#[sovereign]` on `{fdef.name}` does not accept arguments",
+                span=sa.span,
+                hint="use bare `#[sovereign]` on `fn(...) -> i64` taking `i64` / `i64[]` params",
+            )
+        if ret_ty != I64_TY:
+            raise ZcError.single(
+                code="E5405",
+                message=f"`#[sovereign]` function `{fdef.name}` must return `i64`, got `{ret_ty.pretty()}`",
+                span=fdef.span,
+                hint="change return type to `i64` for ZcCapsule v3 native Dual-Map lowering",
+            )
+        for p in params:
+            ok_p = (p.ty == I64_TY) or (isinstance(p.ty, SliceTy) and p.ty.elem == I64_TY)
+            if not ok_p:
+                raise ZcError.single(
+                    code="E5405",
+                    message=(
+                        f"`#[sovereign]` parameter `{p.name}` on `{fdef.name}` has unsupported type "
+                        f"`{p.ty.pretty()}` (expected `i64`, `const i64[]`, or `i64[]`)"
+                    ),
+                    span=fdef.span,
+                    hint="restrict `#[sovereign]` parameters to `i64` scalars and `i64[]` slices",
+                )
+        self.sovereign_fns[fdef.name] = {
+            "fn_name": fdef.name,
+            "param_count": sum(1 for p in params if p.ty == I64_TY),
+            "mem_region_count": sum(1 for p in params if isinstance(p.ty, SliceTy)),
+        }
 
     # ------------------------------------------------------------------
     # Scope Helpers

@@ -1003,6 +1003,20 @@ def pack_capsule_v3_from_zc_fn(
 ) -> bytes:
     """Lift a canonical `.zc` function (incl. helpers, slices, `#[link_section]`, `if/else`,
     and bounded `while` loops) directly into a sealed binary `ZcCapsule v3`."""
+    from zclang.parser import parse_source
+
+    prog = parse_source(zc_src, "<capsule.zc>")
+    return pack_capsule_v3_from_ast_program(prog, fn_name, mod_prime=mod_prime, step_budget=step_budget)
+
+
+def pack_capsule_v3_from_ast_program(
+    prog: object,
+    fn_name: str,
+    *,
+    mod_prime: int = 0,
+    step_budget: int = 1000000000,
+) -> bytes:
+    """Lift a function directly from an already-parsed ZC AST `Program` (zero re-parse)."""
     from zclang.ast import (
         AssignStmt,
         BinExpr,
@@ -1020,11 +1034,9 @@ def pack_capsule_v3_from_zc_fn(
         UnaryExpr,
         WhileStmt,
     )
-    from zclang.parser import parse_source
 
-    prog = parse_source(zc_src, "<capsule.zc>")
     fn_defs: Dict[str, FnDef] = {}
-    for item in prog.items:
+    for item in getattr(prog, "items"):
         if isinstance(item, FnDef):
             fn_defs[item.name] = item
     if fn_name not in fn_defs:
@@ -1413,21 +1425,52 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
                 q.append(nxt)
 
     sovereign_orphans = [m for m in sovereign_core if m not in seen]
+    core_seeds = [m for m in ("lexer", "parser", "typecheck", "codegen_c11") if m in mod_names]
+    core_seen = set(core_seeds)
+    cq = list(core_seeds)
+    while cq:
+        cur = cq.pop(0)
+        for nxt in imports.get(cur, []):
+            if nxt not in core_seen:
+                core_seen.add(nxt)
+                cq.append(nxt)
+    core_required = {"capsule_v3", "egraph_opt", "silicon_dialect"}
+    core_compile_reaches_sovereign = core_required.issubset(core_seen)
+
     all_mods = sorted(mod_names - {"__init__", "__main__"})
     unreachable_all = sorted(m for m in all_mods if m not in seen)
+
+    from zclang.silicon_dialect import SOVEREIGN_CSRC_CATALOG
+
     csrc_headers = sorted(p.name for p in root.joinpath("csrc").glob("*.h"))
+    csrc_unregistered = sorted(h for h in csrc_headers if h not in SOVEREIGN_CSRC_CATALOG)
+    csrc_stale = sorted(h for h in SOVEREIGN_CSRC_CATALOG if h not in set(csrc_headers))
+    codegen_src = zclang_dir.joinpath("codegen_c11.py").read_text(encoding="utf-8", errors="replace")
+    sov_stdlib = root.joinpath("stdlib", "std", "sovereign.zc")
+    csrc_sovereign_stack_wired = ('"zc_cold_cage.h"' in codegen_src) and sov_stdlib.is_file()
+
     return {
         "ok": (
             len(sovereign_orphans) == 0
             and len(float_div_violations) == 0
             and len(unreachable_all) == 0
+            and core_compile_reaches_sovereign
+            and len(csrc_unregistered) == 0
+            and len(csrc_stale) == 0
+            and csrc_sovereign_stack_wired
         ),
         "zclang_module_count": len(all_mods),
         "zclang_total_lines": sum(line_counts.values()),
         "driver_reachable_count": len(seen & set(all_mods)),
+        "core_compile_reachable_count": len(core_seen & set(all_mods)),
+        "core_compile_reaches_sovereign": core_compile_reaches_sovereign,
         "sovereign_core_modules": list(sovereign_core),
         "sovereign_orphans": sovereign_orphans,
         "sovereign_float_or_div_violations": float_div_violations,
         "other_unreachable_modules": unreachable_all,
         "csrc_header_count": len(csrc_headers),
+        "csrc_registered_count": len(csrc_headers) - len(csrc_unregistered),
+        "csrc_unregistered_headers": csrc_unregistered,
+        "csrc_stale_catalog_entries": csrc_stale,
+        "csrc_sovereign_stack_wired": csrc_sovereign_stack_wired,
     }

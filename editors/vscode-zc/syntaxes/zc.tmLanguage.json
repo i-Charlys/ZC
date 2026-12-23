@@ -47,6 +47,10 @@
         { "include": "#strings" },
         { "include": "#numbers" },
         {
+          "name": "keyword.other.attribute.sovereign.zc",
+          "match": "\\b(sovereign|silicon_op|link_section|deterministic|aara)\\b"
+        },
+        {
           "name": "entity.name.tag.attribute.zc",
           "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
         }

@@ -807,6 +807,7 @@ class TypedProgram:
     dyn_fast_int_call_ids: Set[int] = field(default_factory=set)
     dyn_lattice_summary: Dict[str, int] = field(default_factory=dict)
     silicon_ops: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    sovereign_fns: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)

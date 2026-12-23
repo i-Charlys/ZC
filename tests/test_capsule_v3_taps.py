@@ -543,6 +543,11 @@ class TestCapsuleV3Taps(unittest.TestCase):
         self.assertEqual(aud_j["sovereign_float_or_div_violations"], {})
         self.assertEqual(aud_j["other_unreachable_modules"], [])
         self.assertEqual(aud_j["driver_reachable_count"], aud_j["zclang_module_count"])
+        self.assertTrue(aud_j["core_compile_reaches_sovereign"], aud_j)
+        self.assertEqual(aud_j["csrc_unregistered_headers"], [])
+        self.assertEqual(aud_j["csrc_stale_catalog_entries"], [])
+        self.assertEqual(aud_j["csrc_registered_count"], aud_j["csrc_header_count"])
+        self.assertTrue(aud_j["csrc_sovereign_stack_wired"], aud_j)
 
         # 2. Ingest ALL 4 languages (.zc, .c, .rs, .py) via `bin/zc capsule ingest`
         with tempfile.TemporaryDirectory() as td:
@@ -655,6 +660,134 @@ class TestCapsuleV3Taps(unittest.TestCase):
             self.assertEqual(ig_j["lifted_fn_name"], "f")
             self.assertGreater(ig_j["bytes"], 0)
             self.assertTrue(out_zcc.is_file())
+
+    def test_sovereign_attr_core_zc_compile_and_run(self) -> None:
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+        sov_stdlib = ZC_ROOT.joinpath("stdlib", "std", "sovereign.zc")
+        self.assertEqual(
+            subprocess.run([zc_bin, "--strict-syntax", "--check-only", str(sov_stdlib)], capture_output=True).returncode,
+            0,
+        )
+        self.assertEqual(
+            subprocess.run([zc_bin, "fmt", "--check", str(sov_stdlib)], capture_output=True).returncode,
+            0,
+        )
+
+        zc_src = (
+            'import "std/sovereign"\n'
+            'import "std/io"\n\n'
+            "fn mix_key(k: i64) -> i64 {\n"
+            "    return (k * 5i64) ^ 19i64\n"
+            "}\n\n"
+            "#[sovereign]\n"
+            "fn sov_affine(x: i64, n: i64) -> i64 {\n"
+            "    acc: i64 := mix_key(x)\n"
+            "    i: i64 := 0i64\n"
+            "    while i < n {\n"
+            "        acc = acc * 3i64 + 7i64\n"
+            "        i = i + 1i64\n"
+            "    }\n"
+            "    return if n > 0i64 {\n"
+            "        acc + 11i64\n"
+            "    } else {\n"
+            "        acc + 1i64\n"
+            "    }\n"
+            "}\n\n"
+            "#[sovereign]\n"
+            "fn sov_slice(x: i64, n: i64, dst: i64[], src: const i64[]) -> i64 {\n"
+            "    seed: i64 := mix_key(x)\n"
+            "    acc: i64 := seed\n"
+            "    i: i64 := 0i64\n"
+            "    while i < n {\n"
+            "        v: i64 := src[i] * 3i64 + seed\n"
+            "        dst[i] = v\n"
+            "        acc = acc ^ v\n"
+            "        i = i + 1i64\n"
+            "    }\n"
+            "    return acc\n"
+            "}\n\n"
+            "fn main() -> i32 {\n"
+            "    ns: [i64; 6] := [-3i64, 0i64, 5i64, 31i64, 32i64, 100i64]\n"
+            "    k: i64 := 0i64\n"
+            "    sum: i64 := 0i64\n"
+            "    while k < 6i64 {\n"
+            "        sum = sum ^ sov_affine(7i64, ns[k])\n"
+            "        k = k + 1i64\n"
+            "    }\n"
+            "    src_buf: [i64; 16] := [0i64; 16]\n"
+            "    dst_buf: [i64; 16] := [0i64; 16]\n"
+            "    i: i64 := 0i64\n"
+            "    while i < 16i64 {\n"
+            "        src_buf[i] = i * 7i64 + 3i64\n"
+            "        i = i + 1i64\n"
+            "    }\n"
+            "    sret: i64 := sov_slice(11i64, 16i64, dst_buf, src_buf)\n"
+            "    disj: bool := region_disjoint_1cycle(0x1000000000u64, 0x2000000000u64)\n"
+            "    if disj {\n"
+            '        print_i64("sum", sum)\n'
+            '        print_i64("sret", sret)\n'
+            '        print_i64("d15", dst_buf[15i64])\n'
+            "    }\n"
+            "    return 0i32\n"
+            "}\n"
+        )
+        bad_src = "#[sovereign]\nfn bad(x: f64) -> f64 {\n    return x\n}\n"
+
+        def _exp_aff(x: int, n: int) -> int:
+            acc = ((x * 5) ^ 19) & ((1 << 64) - 1)
+            for _ in range(max(0, n)):
+                acc = (acc * 3 + 7) & ((1 << 64) - 1)
+            acc = (acc + (11 if n > 0 else 1)) & ((1 << 64) - 1)
+            return acc - (1 << 64) if acc >= (1 << 63) else acc
+
+        exp_sum = 0
+        for nv in (-3, 0, 5, 31, 32, 100):
+            exp_sum ^= _exp_aff(7, nv)
+        seed = (11 * 5) ^ 19
+        exp_sret = seed
+        exp_d15 = 0
+        for iv in range(16):
+            vv = (iv * 7 + 3) * 3 + seed
+            exp_d15 = vv
+            exp_sret ^= vv
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            f_bad = tdp.joinpath("bad_sov.zc")
+            f_bad.write_text(bad_src, encoding="utf-8")
+            p_bad = subprocess.run([zc_bin, "--check-only", str(f_bad)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(p_bad.returncode, 0)
+            self.assertIn("E5405", p_bad.stdout + p_bad.stderr)
+
+            f_ok = tdp.joinpath("ok_sov.zc")
+            f_ok.write_text(zc_src, encoding="utf-8")
+            f_c = tdp.joinpath("ok_sov.c")
+            f_exe = tdp.joinpath("ok_sov")
+            self.assertEqual(
+                subprocess.run([zc_bin, "--strict-syntax", "--check-only", str(f_ok)], capture_output=True).returncode,
+                0,
+            )
+            em = subprocess.run(
+                [zc_bin, "--emit-c", str(f_c), str(f_ok)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(em.returncode, 0, em.stdout + em.stderr)
+            c_txt = f_c.read_text(encoding="utf-8")
+            self.assertIn('#include "zc_cold_cage.h"', c_txt)
+            self.assertIn("zc_sov_blob_", c_txt)
+            self.assertIn("zc_cap3_compile_native", c_txt)
+            comp = subprocess.run(
+                [zc_bin, "--cc", "gcc", "--opt", "O3", "-o", str(f_exe), str(f_ok)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+            run = subprocess.run([str(f_exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            out_lines = [ln.strip() for ln in run.stdout.splitlines() if ln.strip()]
+            self.assertEqual(
+                out_lines,
+                [f"sum: {exp_sum}", f"sret: {exp_sret}", f"d15: {exp_d15}"],
+            )
 
 
 if __name__ == "__main__":
