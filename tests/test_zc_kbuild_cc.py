@@ -343,6 +343,89 @@ class TestZcKbuildCc(unittest.TestCase):
             self.assertEqual(events[0]["status"], "lifted")
             self.assertEqual(events[0]["stats"], {"pruned": 12, "kept": 2})
 
+    def test_force_include_stripped_on_lifted_compile(self) -> None:
+        """Kbuild's `-include compiler_types.h` must be stripped when compiling lifted output."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            inc = tdp / "include"
+            lib = tdp / "lib"
+            inc.mkdir()
+            lib.mkdir()
+            # Intentionally no include guard — re-including this into preprocessed output fails.
+            (inc / "compiler_types.h").write_text(
+                "struct ftrace_branch_data { int hit; };\n",
+                encoding="utf-8",
+            )
+            (inc / "macros.h").write_text("#define ZC_FORCE_VAL 9\n", encoding="utf-8")
+            (lib / "gcd.c").write_text(
+                "unsigned int zc_gcd_probe(void) { struct ftrace_branch_data d = { ZC_FORCE_VAL }; return (unsigned int)d.hit; }\n",
+                encoding="utf-8",
+            )
+            obj = lib / "gcd.o"
+            dep = lib / ".gcd.o.d"
+            log_path = tdp / "kbuild.jsonl"
+
+            fake_pkg = tdp / "fake_lifted"
+            fake_zclang = fake_pkg / "zclang"
+            fake_zclang.mkdir(parents=True)
+            (fake_zclang / "__init__.py").write_text("", encoding="utf-8")
+            (fake_zclang / "c_lift_native64.py").write_text(
+                "import argparse, pathlib\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('input')\n"
+                "ap.add_argument('-o', required=True)\n"
+                "ap.add_argument('--format', default='c')\n"
+                "ap.add_argument('--no-prune', action='store_true')\n"
+                "ap.add_argument('--stats-json')\n"
+                "a = ap.parse_args()\n"
+                "pathlib.Path(a.o).write_text(pathlib.Path(a.input).read_text(encoding='utf-8'), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fake_wrapper = tdp / "zc-kbuild-cc-inc"
+            fake_wrapper.write_text(
+                WRAPPER.read_text(encoding="utf-8").replace(
+                    "REPO_ROOT = Path(__file__).resolve().parent.parent",
+                    f"REPO_ROOT = Path({str(fake_pkg)!r})",
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(fake_wrapper, 0o755)
+
+            r = subprocess.run(
+                [
+                    str(fake_wrapper),
+                    "-O2",
+                    "-include",
+                    "include/compiler_types.h",
+                    "-imacros",
+                    "include/macros.h",
+                    "-Wp,-MMD,lib/.gcd.o.d",
+                    "-c",
+                    "lib/gcd.c",
+                    "-o",
+                    "lib/gcd.o",
+                ],
+                cwd=str(tdp),
+                env={
+                    **os.environ,
+                    "REAL_CC": "gcc",
+                    "ZC_ALLOWLIST": "lib/gcd.c",
+                    "ZC_STRICT_CI": "1",
+                    "ZC_KBUILD_LOG": str(log_path),
+                },
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(obj.is_file())
+            dep_txt = dep.read_text(encoding="utf-8")
+            self.assertIn("include/compiler_types.h", dep_txt)
+            self.assertIn("include/macros.h", dep_txt)
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["status"], "lifted")
+
     def test_non_allowlisted_tu_passthrough(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)

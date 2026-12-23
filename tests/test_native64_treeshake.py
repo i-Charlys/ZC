@@ -377,6 +377,87 @@ int main(void) {
             out_lft = subprocess.run([str(tdir / "lft.out")], capture_output=True, text=True, check=True).stdout
             self.assertEqual(out_lft, out_ref)
 
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_typeof_compiletime_assert_and_unique_id_unused(self) -> None:
+        src = """
+unsigned long gcd_sym(unsigned long a, unsigned long b);
+extern __typeof__(gcd_sym) gcd_sym;
+static const unsigned long __UNIQUE_ID___addressable_gcd1 = 0UL;
+
+unsigned long gcd_sym(unsigned long a, unsigned long b) {
+    __typeof__(a) __tmp = a;
+    volatile __typeof__(a) *p = &a;
+    const volatile __typeof__(*p) *q = p;
+    extern void __compiletime_assert_43(void);
+    if (0)
+        __compiletime_assert_43();
+    return __tmp + (unsigned long)(*q) + b;
+}
+"""
+        lifted_c = lift_c_native64_source(src, emit="c", prune=True)
+        self.assertIn("extern __typeof__(gcd_sym) gcd_sym;", lifted_c)
+        self.assertIn("__typeof__(a) __tmp = a;", lifted_c)
+        self.assertIn("volatile __typeof__(a) *p = (&a);", lifted_c)
+        self.assertIn("extern void __compiletime_assert_43(void);", lifted_c)
+        self.assertIn("__attribute__((unused))", lifted_c)
+
+        drv = """
+#include <stdio.h>
+extern unsigned long gcd_sym(unsigned long a, unsigned long b);
+int main(void) {
+    printf("%lu\\n", gcd_sym(10UL, 5UL));
+    return 0;
+}
+"""
+        cflags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"]
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            (tdir / "lft.c").write_text(lifted_c, encoding="utf-8")
+            (tdir / "drv.c").write_text(drv, encoding="utf-8")
+            r = subprocess.run(
+                ["gcc", *cflags, str(tdir / "lft.c"), str(tdir / "drv.c"), "-o", str(tdir / "lft.out")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+            out = subprocess.run([str(tdir / "lft.out")], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out.strip(), "25")
+
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_multidim_incomplete_array_and_fn_returning_ptr_to_array(self) -> None:
+        src = """
+extern unsigned char __x86_indirect_thunk_array[][32];
+struct kmem_cache;
+typedef struct kmem_cache *kmem_buckets[14];
+kmem_buckets *kmem_buckets_create(const char *name, unsigned int flags, void (*ctor)(void *));
+unsigned long use_arr_api(void) {
+    (void)__x86_indirect_thunk_array;
+    (void)kmem_buckets_create;
+    return 1UL;
+}
+"""
+        lifted_c = lift_c_native64_source(src, emit="c", prune=True)
+        self.assertIn("extern unsigned char __x86_indirect_thunk_array[][32];", lifted_c)
+        self.assertNotIn("[32][]", lifted_c)
+        self.assertIn("(*kmem_buckets_create(", lifted_c)
+        self.assertIn("))[14];", lifted_c)
+
+        # Also directly guard reversed AST dims `(32, None)` -> `[][32]`
+        from zclang.c_lift_native64 import _format_c_array_suffix
+        self.assertEqual(_format_c_array_suffix((32, None)), "[][32]")
+        self.assertEqual(_format_c_array_suffix((None, 32)), "[][32]")
+
+        cflags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"]
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            (tdir / "lft.c").write_text(lifted_c, encoding="utf-8")
+            r = subprocess.run(
+                ["gcc", *cflags, str(tdir / "lft.c"), "-o", str(tdir / "lft.o")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+
     def test_cli_invocation_and_stats_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)

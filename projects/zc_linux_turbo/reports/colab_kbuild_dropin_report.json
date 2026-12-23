@@ -1,0 +1,198 @@
+{
+  "kernel_repo": "https://github.com/torvalds/linux.git",
+  "kernel_tag": "v6.12",
+  "kernel_sha": "cdn.kernel.org:linux-6.12.tar.xz",
+  "allowlist": [
+    "lib/hweight.c",
+    "lib/math/gcd.c",
+    "lib/bsearch.c"
+  ],
+  "strict_ci_env": "0",
+  "vm": {
+    "nproc": 2,
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "gcc_version": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "qemu_version": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)"
+  },
+  "build": {
+    "command": "make -j2 CC=/tmp/zc_kbuild_work/bin/zc-kbuild-cc REAL_CC=gcc bzImage",
+    "build_sec": 361.81,
+    "bzimage_bytes": 807936
+  },
+  "telemetry_summary": {
+    "total_events": 2,
+    "lifted_count": 1,
+    "fallback_count": 1,
+    "error_strict_count": 0
+  },
+  "telemetry": [
+    {
+      "cc_ms": 61.54,
+      "dep_file": "lib/math/.gcd.o.d",
+      "elapsed_ms": 2381.31,
+      "input": "lib/math/gcd.c",
+      "lift_ms": 2267.34,
+      "lifted_bytes": 12617,
+      "lifted_lines": 323,
+      "mode": "discovery",
+      "output": "lib/math/gcd.o",
+      "pp_ms": 48.91,
+      "preproc_lines": 2967,
+      "real_cc": "gcc",
+      "stats": {
+        "abi": "native64",
+        "directives": [],
+        "enums_after": 2,
+        "enums_before": 7,
+        "format": "c",
+        "funcs_after": 124,
+        "funcs_before": 351,
+        "funcs_pruned": 227,
+        "globals_after": 61,
+        "globals_before": 61,
+        "globals_pruned": 0,
+        "input": "/tmp/zc_kbuild_31s9kq_0/tu.i",
+        "input_bytes": 105912,
+        "output": "/tmp/zc_kbuild_31s9kq_0/tu.lifted.c",
+        "output_bytes": 12617,
+        "prune": true,
+        "structs_after": 13,
+        "structs_before": 43,
+        "typedefs_after": 18,
+        "typedefs_before": 137,
+        "unions_after": 0,
+        "unions_before": 0
+      },
+      "status": "lifted",
+      "ts": 1798051431.19,
+      "tu": "lib/math/gcd.c"
+    },
+    {
+      "cc_ms": 74.95,
+      "dep_file": "lib/.bsearch.o.d",
+      "error": "/tmp/zc_kbuild_x7gb_50j/tu.lifted.c:818:24: error: array type has incomplete element type \u2018struct cpumask\u2019\n  818 | typedef struct cpumask cpumask_var_t[1];\n      |                        ^~~~~~~~~~~~~\n/tmp/zc_kbuild_x7gb_50j/tu.lifted.c:1262:24: error: field \u2018regs\u2019 has incomplete type\n 1262 |     union fpregs_state regs;\n      |                        ^~~~\n/tmp/zc_kbuild_x7gb_50j/tu.lifted.c:1624:80: error: field \u2018_sifields\u2019 has incomplete type\n 1624 |     union { struct { int si_signo; int si_errno; int si_code; union __sifields _sifields; }; int _si_pad[32]; };\n      |                                                                                ^~~~~~~~~\n/tmp/zc_kbuild_x7gb_50j/tu.lifted.c:1628:72: error: field \u2018_sifields\u2019 has incomplete type\n 1628 |     struct { int si_signo; int si_errno; int si_code; union __sifields _sifields; };\n      |                                                                        ^~~~~~~~~\n",
+      "input": "lib/bsearch.c",
+      "lift_ms": 14590.59,
+      "lifted_bytes": 303154,
+      "lifted_lines": 7131,
+      "mode": "discovery",
+      "output": "lib/bsearch.o",
+      "pp_ms": 349.15,
+      "preproc_lines": 48124,
+      "real_cc": "gcc",
+      "reason": "lifted_compile_failed",
+      "stats": {
+        "abi": "native64",
+        "directives": [],
+        "enums_after": 37,
+        "enums_before": 204,
+        "format": "c",
+        "funcs_after": 2438,
+        "funcs_before": 6785,
+        "funcs_pruned": 4347,
+        "globals_after": 431,
+        "globals_before": 432,
+        "globals_pruned": 1,
+        "input": "/tmp/zc_kbuild_x7gb_50j/tu.i",
+        "input_bytes": 2071402,
+        "output": "/tmp/zc_kbuild_x7gb_50j/tu.lifted.c",
+        "output_bytes": 303154,
+        "prune": true,
+        "structs_after": 635,
+        "structs_before": 958,
+        "typedefs_after": 154,
+        "typedefs_before": 335,
+        "unions_after": 6,
+        "unions_before": 9
+      },
+      "status": "fallback",
+      "ts": 1798051472.706,
+      "tu": "lib/bsearch.c"
+    }
+  ],
+  "symbol_comparison": {
+    "lib/hweight.c": {
+      "ref_obj_bytes": 2352,
+      "zc_obj_bytes": 0,
+      "o_cmd_exists": false,
+      "o_cmd_has_deps": false,
+      "ref_global_symbols": [
+        "__sw_hweight16",
+        "__sw_hweight32",
+        "__sw_hweight64",
+        "__sw_hweight8"
+      ],
+      "zc_global_symbols": [],
+      "missing_in_zc": [
+        "__sw_hweight16",
+        "__sw_hweight32",
+        "__sw_hweight64",
+        "__sw_hweight8"
+      ],
+      "extra_in_zc": [],
+      "global_symbols_exact_match": false,
+      "ref_nm_defined_count": 12,
+      "zc_nm_defined_count": 0,
+      "nm_type_mismatches": {},
+      "global_bind_or_type_mismatches": {}
+    },
+    "lib/math/gcd.c": {
+      "ref_obj_bytes": 1528,
+      "zc_obj_bytes": 1104,
+      "o_cmd_exists": true,
+      "o_cmd_has_deps": true,
+      "ref_global_symbols": [
+        "gcd"
+      ],
+      "zc_global_symbols": [
+        "current_stack_pointer",
+        "gcd"
+      ],
+      "missing_in_zc": [],
+      "extra_in_zc": [
+        "current_stack_pointer"
+      ],
+      "global_symbols_exact_match": false,
+      "ref_nm_defined_count": 3,
+      "zc_nm_defined_count": 2,
+      "nm_type_mismatches": {},
+      "global_bind_or_type_mismatches": {}
+    },
+    "lib/bsearch.c": {
+      "ref_obj_bytes": 1536,
+      "zc_obj_bytes": 1536,
+      "o_cmd_exists": true,
+      "o_cmd_has_deps": true,
+      "ref_global_symbols": [
+        "bsearch"
+      ],
+      "zc_global_symbols": [
+        "bsearch"
+      ],
+      "missing_in_zc": [],
+      "extra_in_zc": [],
+      "global_symbols_exact_match": true,
+      "ref_nm_defined_count": 3,
+      "zc_nm_defined_count": 3,
+      "nm_type_mismatches": {},
+      "global_bind_or_type_mismatches": {}
+    }
+  },
+  "qemu_boot": {
+    "qemu_sec": 2.94,
+    "qemu_rc": 0,
+    "timed_out": false,
+    "saw_linux_banner": true,
+    "saw_kernel_init_stage": true,
+    "boot_log_bytes": 5336
+  },
+  "total_job_sec": 480.35,
+  "colab_billing": {
+    "session_name": "zc_kbuild_dropin",
+    "accelerator": "CPU_ONLY",
+    "balance_before": 2516.45,
+    "balance_after": 2516.45,
+    "compute_units_spent": 0.0,
+    "wall_time_sec": 492.07
+  }
+}

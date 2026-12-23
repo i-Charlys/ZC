@@ -252,7 +252,11 @@ def _rewrite_for_preprocess(
     return out
 
 
-def _strip_dep_flags(args: list[str]) -> list[str]:
+_PREPROC_INCLUDE_WITH_ARG = frozenset({"-include", "-imacros"})
+
+
+def _strip_dep_and_force_include_flags(args: list[str]) -> list[str]:
+    """Strip dependency-generation and forced-include flags when compiling lifted output."""
     out: list[str] = []
     i = 0
     n = len(args)
@@ -261,7 +265,7 @@ def _strip_dep_flags(args: list[str]) -> list[str]:
         if tok in _DEP_STANDALONE:
             i += 1
             continue
-        if tok in _DEP_WITH_ARG:
+        if tok in _DEP_WITH_ARG or tok in _PREPROC_INCLUDE_WITH_ARG:
             i += 2
             continue
         if tok.startswith(("-MF", "-MT", "-MQ")) and len(tok) > 3:
@@ -273,7 +277,7 @@ def _strip_dep_flags(args: list[str]) -> list[str]:
             j = 0
             while j < len(wp_parts):
                 wp = wp_parts[j]
-                if wp in ("-MD", "-MMD", "-MF", "-MT", "-MQ") and j + 1 < len(wp_parts):
+                if wp in ("-MD", "-MMD", "-MF", "-MT", "-MQ", "-include", "-imacros") and j + 1 < len(wp_parts):
                     j += 2
                     continue
                 if wp in _DEP_STANDALONE:
@@ -455,8 +459,9 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             pass
 
-        # 3. Compile lifted C11 -> orig_obj preserving all KBUILD_CFLAGS, dep flags stripped
-        compile_args = _strip_dep_flags(_replace_source_and_output(args, src, tmp_lifted, output_obj))
+        # 3. Compile lifted C11 -> orig_obj preserving all KBUILD_CFLAGS,
+        # stripping dep flags and already-expanded -include/-imacros flags.
+        compile_args = _strip_dep_and_force_include_flags(_replace_source_and_output(args, src, tmp_lifted, output_obj))
         t_cc = time.monotonic()
         cc_res = subprocess.run(cc + compile_args, text=True, capture_output=True)
         record["cc_ms"] = round((time.monotonic() - t_cc) * 1000.0, 2)
