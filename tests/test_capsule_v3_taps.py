@@ -962,6 +962,162 @@ class TestCapsuleV3Taps(unittest.TestCase):
             self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
             self.assertEqual([ln.strip() for ln in ru.stdout.splitlines() if ln.strip()], py_lines)
 
+    def test_selfhosted_zc1_lambda_call_silicon_op_and_egraph_cert(self) -> None:
+        import re
+
+        from zclang.capsule_v3 import (
+            EFF_BARRIER,
+            FLAG_EGRAPH_VERIFIED,
+            OP_GAMMA,
+            OP_LAMBDA_CALL,
+            OP_LOOP_AFFINE_CLOSED,
+            OP_SILICON_OP,
+            decode_capsule_v3,
+        )
+
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+        zc1_src = str(ZC_ROOT.joinpath("compiler_zc", "zc1.zc"))
+        csrc_inc = str(ZC_ROOT.joinpath("csrc"))
+        zc_src = (
+            'import "std/io"\n\n'
+            "fn mix_key(k: i64) -> i64 {\n"
+            "    return (k * 5i64) ^ 19i64\n"
+            "}\n\n"
+            '#[silicon_op(effects = "barrier")]\n'
+            "fn hw_fence(v: i64) -> i64 {\n"
+            "    return v\n"
+            "}\n\n"
+            "#[sovereign]\n"
+            "fn sov_full(x: i64, n: i64) -> i64 {\n"
+            "    acc: i64 := hw_fence(mix_key(x))\n"
+            "    acc = ((acc + 0i64) * 1i64) ^ (x ^ x) + (x * 4i64) - (x * 4i64)\n"
+            "    i: i64 := 0i64\n"
+            "    while i < n {\n"
+            "        acc = acc * 3i64 + 7i64\n"
+            "        i = i + 1i64\n"
+            "    }\n"
+            "    if n > 0i64 {\n"
+            "        return acc + 11i64\n"
+            "    } else {\n"
+            "        return acc + 1i64\n"
+            "    }\n"
+            "}\n\n"
+            "#[sovereign]\n"
+            "fn sov_slice_full(x: i64, n: i64, dst: i64[], src: const i64[]) -> i64 {\n"
+            "    seed: i64 := hw_fence(mix_key(x)) + 0i64\n"
+            "    acc: i64 := seed * 1i64\n"
+            "    i: i64 := 0i64\n"
+            "    while i < n {\n"
+            "        v: i64 := src[i] * 3i64 + seed\n"
+            "        dst[i] = v\n"
+            "        acc = acc ^ v\n"
+            "        i = i + 1i64\n"
+            "    }\n"
+            "    return acc\n"
+            "}\n\n"
+            "fn main() -> i32 {\n"
+            "    ns: i64[6] := [-3i64, 0i64, 5i64, 31i64, 32i64, 100i64]\n"
+            "    k: i64 := 0i64\n"
+            "    sum: i64 := 0i64\n"
+            "    while k < 6i64 {\n"
+            "        sum = sum ^ sov_full(7i64, ns[k])\n"
+            "        k = k + 1i64\n"
+            "    }\n"
+            "    src_buf: i64[16] := [0i64; 16]\n"
+            "    dst_buf: i64[16] := [0i64; 16]\n"
+            "    i: i64 := 0i64\n"
+            "    while i < 16i64 {\n"
+            "        src_buf[i] = i * 7i64 + 3i64\n"
+            "        i = i + 1i64\n"
+            "    }\n"
+            "    sret: i64 := sov_slice_full(11i64, 16i64, dst_buf, src_buf)\n"
+            '    print_i64("sum", sum)\n'
+            '    print_i64("sret", sret)\n'
+            '    print_i64("d15", dst_buf[15i64])\n'
+            "    return 0i32\n"
+            "}\n"
+        )
+
+        def _exp_aff(x: int, n: int) -> int:
+            acc = ((x * 5) ^ 19) & ((1 << 64) - 1)
+            for _ in range(max(0, n)):
+                acc = (acc * 3 + 7) & ((1 << 64) - 1)
+            acc = (acc + (11 if n > 0 else 1)) & ((1 << 64) - 1)
+            return acc - (1 << 64) if acc >= (1 << 63) else acc
+
+        exp_sum = 0
+        for nv in (-3, 0, 5, 31, 32, 100):
+            exp_sum ^= _exp_aff(7, nv)
+        seed = (11 * 5) ^ 19
+        exp_sret = seed
+        exp_d15 = 0
+        for iv in range(16):
+            vv = (iv * 7 + 3) * 3 + seed
+            exp_d15 = vv
+            exp_sret ^= vv
+        expected_lines = [f"sum: {exp_sum}", f"sret: {exp_sret}", f"d15: {exp_d15}"]
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            in_zc = tdp.joinpath("full_v3.zc")
+            in_zc.write_text(zc_src, encoding="utf-8")
+
+            # 1. Python `zclang` compile & run
+            py_exe = tdp.joinpath("full_v3_py")
+            py_b = subprocess.run([zc_bin, "--cc", "gcc", "--opt", "O3", "-o", str(py_exe), str(in_zc)], capture_output=True, text=True, check=False)
+            self.assertEqual(py_b.returncode, 0, py_b.stdout + py_b.stderr)
+            py_r = subprocess.run([str(py_exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(py_r.returncode, 0, py_r.stdout + py_r.stderr)
+            py_lines = [ln.strip() for ln in py_r.stdout.splitlines() if ln.strip()]
+            self.assertEqual(py_lines, expected_lines)
+
+            # 2. Self-hosted native `zc1` emit binary ZcCapsule v3 with lambda_call + silicon_op + egraph cert
+            zc1_bin = tdp.joinpath("zc1")
+            b1 = subprocess.run([zc_bin, "--cc", "gcc", "--opt", "O2", "-o", str(zc1_bin), zc1_src], capture_output=True, text=True, check=False)
+            self.assertEqual(b1.returncode, 0, b1.stdout + b1.stderr)
+            out_c = tdp.joinpath("full_v3_zc1.c")
+            c1 = subprocess.run([str(zc1_bin), str(in_zc), str(out_c)], capture_output=True, text=True, check=False)
+            self.assertEqual(c1.returncode, 0, c1.stdout + c1.stderr)
+            c_txt = out_c.read_text(encoding="utf-8")
+            self.assertIn("zc1_sov_blob_sov_full", c_txt)
+            self.assertIn("zc1_sov_blob_sov_slice_full", c_txt)
+
+            # Extract & decode zc1's raw binary blob for `sov_full`
+            m = re.search(r"zc1_sov_blob_sov_full\[\d+u\]\s*=\s*\{([^}]+)\};", c_txt)
+            self.assertIsNotNone(m, "missing zc1_sov_blob_sov_full byte array")
+            assert m is not None
+            blob = bytes(int(tok, 16) for tok in re.findall(r"0x[0-9a-fA-F]+", m.group(1)))
+            dec = decode_capsule_v3(blob)
+            self.assertNotEqual(dec.flags & FLAG_EGRAPH_VERIFIED, 0, dec)
+            self.assertNotEqual(dec.egraph_cert_hash, 0, dec)
+            self.assertEqual(dec.silicon_effect_mask, EFF_BARRIER, dec)
+            self.assertGreater(dec.entry_region, 0, dec)
+            ops = {n[0] for n in dec.nodes}
+            for req_op in (OP_LAMBDA_CALL, OP_SILICON_OP, OP_LOOP_AFFINE_CLOSED, OP_GAMMA):
+                self.assertIn(req_op, ops, ops)
+
+            # Strict GCC -O3 -Werror -Wpedantic + ZC1_SOVEREIGN_STRICT=1
+            exe_o3 = tdp.joinpath("full_v3_zc1_o3")
+            g3 = subprocess.run(
+                ["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-DZC1_SOVEREIGN_STRICT=1", "-I", csrc_inc, str(out_c), "-o", str(exe_o3)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(g3.returncode, 0, g3.stderr)
+            r3 = subprocess.run([str(exe_o3)], capture_output=True, text=True, check=False)
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertEqual([ln.strip() for ln in r3.stdout.splitlines() if ln.strip()], py_lines)
+
+            # Strict UBSan + ZC1_SOVEREIGN_STRICT=1
+            exe_ub = tdp.joinpath("full_v3_zc1_ub")
+            gu = subprocess.run(
+                ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-fsanitize=undefined", "-fno-sanitize-recover=all", "-DZC1_SOVEREIGN_STRICT=1", "-I", csrc_inc, str(out_c), "-o", str(exe_ub)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(gu.returncode, 0, gu.stderr)
+            ru = subprocess.run([str(exe_ub)], capture_output=True, text=True, check=False)
+            self.assertEqual(ru.returncode, 0, ru.stdout + ru.stderr)
+            self.assertEqual([ln.strip() for ln in ru.stdout.splitlines() if ln.strip()], py_lines)
+
 
 if __name__ == "__main__":
     unittest.main()

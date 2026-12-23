@@ -358,6 +358,7 @@ struct FnDef {
     link_sec_len: u32
     is_sovereign: bool
     is_silicon_op: bool
+    silicon_eff_mask: u32
 }
 
 struct SymTab {
@@ -1844,6 +1845,50 @@ fn preregister_types(src: const u8[], lex: &LexBuf, syms: &SymTab) {
 }
 
 // Pass 2b: Parse all top-level item declarations & function signatures (skipping fn bodies!).
+fn parse_silicon_eff_mask(src: const u8[], start: i64, length: i64) -> u32 {
+    mask := 0u32
+    end := start + length
+    i := start
+    for _tok in 0..32 {
+        if i >= end {
+            stop
+        }
+        c := src[i]
+        if c == '"' || c == ',' || c == ' ' || c == '\t' {
+            i += 1
+            next
+        }
+        w_start := i
+        for _wc in 0..32 {
+            if i >= end {
+                stop
+            }
+            ch := src[i]
+            if ch == '"' || ch == ',' || ch == ' ' || ch == '\t' {
+                stop
+            }
+            i += 1
+        }
+        w_len := i - w_start
+        if span_eq_lit(src, w_start, w_len, b"mmio") {
+            mask |= 1u32
+        } else if span_eq_lit(src, w_start, w_len, b"dma") {
+            mask |= 2u32
+        } else if span_eq_lit(src, w_start, w_len, b"irq") {
+            mask |= 4u32
+        } else if span_eq_lit(src, w_start, w_len, b"pagetable") {
+            mask |= 8u32
+        } else if span_eq_lit(src, w_start, w_len, b"barrier") {
+            mask |= 16u32
+        } else if span_eq_lit(src, w_start, w_len, b"atomic") {
+            mask |= 32u32
+        } else if span_eq_lit(src, w_start, w_len, b"opaque_asm") {
+            mask |= 64u32
+        }
+    }
+    mask
+}
+
 fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
     preregister_types(src, &lex, &syms)
     p := 0i32
@@ -1852,6 +1897,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
     cur_flags := 0i32
     pend_sovereign := false
     pend_silicon_op := false
+    pend_silicon_eff := 0u32
     pend_sec_start := 0u32
     pend_sec_len := 0u32
 
@@ -1870,6 +1916,16 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                         pend_sovereign = true
                     } else if span_eq_lit(src, i64(nt_a.start), i64(nt_a.len), b"silicon_op") {
                         pend_silicon_op = true
+                        for _ao in 0..16 {
+                            ai := name_tok + 1i32 + i32(_ao)
+                            if ai >= attr_end {
+                                stop
+                            }
+                            if lex.toks[ai].kind == TokKind.StrLit {
+                                st_tok := lex.toks[ai]
+                                pend_silicon_eff |= parse_silicon_eff_mask(src, i64(st_tok.start), i64(st_tok.len))
+                            }
+                        }
                     } else if span_eq_lit(src, i64(nt_a.start), i64(nt_a.len), b"link_section") {
                         for _ao in 0..16 {
                             ai := name_tok + 1i32 + i32(_ao)
@@ -1891,6 +1947,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
         if lex.toks[p].kind == TokKind.KwImport {
             pend_sovereign = false
             pend_silicon_op = false
+            pend_silicon_eff = 0u32
             pend_sec_start = 0u32
             pend_sec_len = 0u32
             p += 1i32
@@ -2006,6 +2063,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                                     link_sec_len: 0u32,
                                     is_sovereign: false,
                                     is_silicon_op: false,
+                                    silicon_eff_mask: 0u32,
                                 }
                                 syms.fn_count += 1i32
                                 next
@@ -2022,6 +2080,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
         if k != TokKind.KwFn {
             pend_sovereign = false
             pend_silicon_op = false
+            pend_silicon_eff = 0u32
             pend_sec_start = 0u32
             pend_sec_len = 0u32
         }
@@ -2327,6 +2386,7 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                 }
                 if pend_silicon_op {
                     sig_h = (sig_h ^ 0x53494C49u64) *% FNV_PRIME
+                    sig_h = (sig_h ^ u64(pend_silicon_eff)) *% FNV_PRIME
                 }
                 if pend_sec_len > 0u32 {
                     sec_h := fnv1a_span(src, i64(pend_sec_start), i64(pend_sec_len))
@@ -2360,9 +2420,11 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     link_sec_len: pend_sec_len,
                     is_sovereign: pend_sovereign,
                     is_silicon_op: pend_silicon_op,
+                    silicon_eff_mask: pend_silicon_eff,
                 }
                 pend_sovereign = false
                 pend_silicon_op = false
+                pend_silicon_eff = 0u32
                 pend_sec_start = 0u32
                 pend_sec_len = 0u32
                 syms.fn_count += 1i32
@@ -4928,6 +4990,8 @@ const CAP3_OP_LOOP_IDX: u8 := 17u8
 const CAP3_OP_LOOP_AFFINE_CLOSED: u8 := 18u8
 const CAP3_OP_MEM_LOAD: u8 := 19u8
 const CAP3_OP_MEM_STORE: u8 := 20u8
+const CAP3_OP_SILICON_OP: u8 := 21u8
+const CAP3_OP_LAMBDA_CALL: u8 := 22u8
 
 const CAP3_LAW_ASSOC: u32 := 1u32
 const CAP3_LAW_PURE: u32 := 8u32
@@ -4938,6 +5002,11 @@ const CAP3_PERM_DUALMAP_RX: u32 := 8u32
 const CAP3_PERM_LOOP_THETA: u32 := 16u32
 const CAP3_PERM_BRANCH_GAMMA: u32 := 32u32
 const CAP3_PERM_MEM_REGION: u32 := 64u32
+const CAP3_PERM_SILICON_OP: u32 := 128u32
+const CAP3_PERM_EGRAPH_CERT: u32 := 256u32
+
+const CAP3_EFF_BARRIER: u32 := 16u32
+const CAP3_FLAG_EGRAPH_VERIFIED: u32 := 2u32
 
 struct Cap3RegDraft {
     kind: u8
@@ -4968,10 +5037,14 @@ struct Cap3EnvEntry {
 
 struct Cap3Build {
     ok: bool
+    entry_region: u16
     param_count: u16
     mem_region_count: u16
     law_mask: u32
     req_caps: u32
+    silicon_effect_mask: u32
+    cap_flags: u32
+    egraph_cert_hash: u64
     reg_count: i32
     node_count: i32
     regs: Cap3RegDraft[16]
@@ -4982,6 +5055,11 @@ struct Cap3Build {
     mem_hashes: u64[8]
     mem_is_rw: bool[8]
     mem_count: i32
+    helper_hashes: u64[4]
+    helper_regs: i32[4]
+    helper_is_id_barrier: bool[4]
+    helper_silicon_eff: u32[4]
+    helper_count: i32
     blob: u8[4096]
     blob_len: i64
 }
@@ -5014,15 +5092,267 @@ fn cap3_pack_i32_to_u32(v: i64) -> u32 {
 
 fn cap3_init(cb: &Cap3Build) {
     cb.ok = true
+    cb.entry_region = 0u16
     cb.param_count = 0u16
     cb.mem_region_count = 0u16
     cb.law_mask = CAP3_LAW_PURE
     cb.req_caps = CAP3_PERM_ARITH | CAP3_PERM_DUALMAP_RX
+    cb.silicon_effect_mask = 0u32
+    cb.cap_flags = 0u32
+    cb.egraph_cert_hash = 0u64
     cb.reg_count = 0i32
     cb.node_count = 0i32
     cb.env_count = 0i32
     cb.mem_count = 0i32
+    cb.helper_count = 0i32
     cb.blob_len = 0
+}
+
+fn cap3_record_egraph_step(cb: &Cap3Build, rule_id: u64, lhs: i32, rhs: i32, res: i32) {
+    h := cb.egraph_cert_hash
+    if h == 0u64 {
+        h = FNV_OFFSET
+    }
+    h = fnv1a_mix_u64(h, rule_id)
+    h = fnv1a_mix_u64(h, u64(lhs))
+    h = fnv1a_mix_u64(h, u64(rhs))
+    h = fnv1a_mix_u64(h, u64(res))
+    if h == 0u64 {
+        h = 1u64
+    }
+    cb.egraph_cert_hash = h
+    cb.cap_flags |= CAP3_FLAG_EGRAPH_VERIFIED
+    cb.req_caps |= CAP3_PERM_EGRAPH_CERT
+}
+
+fn cap3_add_const(cb: &Cap3Build, owner: i32, val: u64) -> i32 {
+    if !cb.ok || owner < 0i32 {
+        cb.ok = false
+        return -1i32
+    }
+    ncnt := i64(cb.node_count)
+    for idx in 0..128 {
+        if idx >= ncnt {
+            stop
+        }
+        n := cb.nodes[idx]
+        if n.owner_region == u8(owner) && n.op == CAP3_OP_CONST_I64 && n.imm_u64 == val {
+            return i32(idx)
+        }
+    }
+    cap3_add_node(&cb, owner, CAP3_OP_CONST_I64, 0u8, 0i32, 0i32, 0u16, val)
+}
+
+fn cap3_is_comm_op(op: u8) -> bool {
+    op == CAP3_OP_ADD || op == CAP3_OP_MUL || op == CAP3_OP_XOR || op == CAP3_OP_AND || op == CAP3_OP_OR || op == CAP3_OP_CMP_EQ
+}
+
+fn cap3_pow2_shift(v: u64) -> u64 {
+    if v == 2u64 {
+        return 1u64
+    }
+    if v == 4u64 {
+        return 2u64
+    }
+    if v == 8u64 {
+        return 3u64
+    }
+    0u64
+}
+
+fn cap3_add_alu(cb: &Cap3Build, owner: i32, op: u8, lhs: i32, rhs: i32) -> i32 {
+    if !cb.ok || owner < 0i32 || lhs < 0i32 || rhs < 0i32 {
+        cb.ok = false
+        return -1i32
+    }
+    ln := cb.nodes[lhs]
+    rn := cb.nodes[rhs]
+    l_is_c := ln.op == CAP3_OP_CONST_I64
+    r_is_c := rn.op == CAP3_OP_CONST_I64
+    lc := ln.imm_u64
+    rc := rn.imm_u64
+
+    // 1. Exact constant folding (rule 1)
+    if l_is_c && r_is_c {
+        folded := 0u64
+        ok_fold := true
+        ls := lc ^ 0x8000000000000000u64
+        rs := rc ^ 0x8000000000000000u64
+        if op == CAP3_OP_ADD {
+            folded = lc +% rc
+        } else if op == CAP3_OP_SUB {
+            folded = lc -% rc
+        } else if op == CAP3_OP_MUL {
+            folded = lc *% rc
+        } else if op == CAP3_OP_XOR {
+            folded = lc ^ rc
+        } else if op == CAP3_OP_AND {
+            folded = lc & rc
+        } else if op == CAP3_OP_OR {
+            folded = lc | rc
+        } else if op == CAP3_OP_SHL {
+            folded = lc << (rc & 63u64)
+        } else if op == CAP3_OP_SHR {
+            folded = lc >> (rc & 63u64)
+        } else if op == CAP3_OP_CMP_LT {
+            if ls < rs {
+                folded = 1u64
+            } else {
+                folded = 0u64
+            }
+        } else if op == CAP3_OP_CMP_LE {
+            if ls <= rs {
+                folded = 1u64
+            } else {
+                folded = 0u64
+            }
+        } else if op == CAP3_OP_CMP_EQ {
+            if lc == rc {
+                folded = 1u64
+            } else {
+                folded = 0u64
+            }
+        } else if op == CAP3_OP_CMP_GT {
+            if ls > rs {
+                folded = 1u64
+            } else {
+                folded = 0u64
+            }
+        } else {
+            ok_fold = false
+        }
+        if ok_fold {
+            res := cap3_add_const(&cb, owner, folded)
+            cap3_record_egraph_step(&cb, 1u64, lhs, rhs, res)
+            return res
+        }
+    }
+
+    // 2. Proved BitVec 64 identity / annihilator / idempotence / strength-reduction rules
+    if op == CAP3_OP_ADD {
+        if r_is_c && rc == 0u64 {
+            cap3_record_egraph_step(&cb, 2u64, lhs, rhs, lhs)
+            return lhs
+        }
+        if l_is_c && lc == 0u64 {
+            cap3_record_egraph_step(&cb, 2u64, lhs, rhs, rhs)
+            return rhs
+        }
+    } else if op == CAP3_OP_SUB {
+        if r_is_c && rc == 0u64 {
+            cap3_record_egraph_step(&cb, 3u64, lhs, rhs, lhs)
+            return lhs
+        }
+        if lhs == rhs {
+            res := cap3_add_const(&cb, owner, 0u64)
+            cap3_record_egraph_step(&cb, 4u64, lhs, rhs, res)
+            return res
+        }
+    } else if op == CAP3_OP_MUL {
+        if r_is_c && rc == 1u64 {
+            cap3_record_egraph_step(&cb, 5u64, lhs, rhs, lhs)
+            return lhs
+        }
+        if l_is_c && lc == 1u64 {
+            cap3_record_egraph_step(&cb, 5u64, lhs, rhs, rhs)
+            return rhs
+        }
+        if (r_is_c && rc == 0u64) || (l_is_c && lc == 0u64) {
+            res := cap3_add_const(&cb, owner, 0u64)
+            cap3_record_egraph_step(&cb, 6u64, lhs, rhs, res)
+            return res
+        }
+        if r_is_c {
+            sh := cap3_pow2_shift(rc)
+            if sh > 0u64 {
+                sh_n := cap3_add_const(&cb, owner, sh)
+                res := cap3_add_node(&cb, owner, CAP3_OP_SHL, 0u8, lhs, sh_n, 0u16, 0u64)
+                cap3_record_egraph_step(&cb, 7u64, lhs, rhs, res)
+                return res
+            }
+        }
+        if l_is_c {
+            sh := cap3_pow2_shift(lc)
+            if sh > 0u64 {
+                sh_n := cap3_add_const(&cb, owner, sh)
+                res := cap3_add_node(&cb, owner, CAP3_OP_SHL, 0u8, rhs, sh_n, 0u16, 0u64)
+                cap3_record_egraph_step(&cb, 7u64, lhs, rhs, res)
+                return res
+            }
+        }
+    } else if op == CAP3_OP_XOR {
+        if r_is_c && rc == 0u64 {
+            cap3_record_egraph_step(&cb, 8u64, lhs, rhs, lhs)
+            return lhs
+        }
+        if l_is_c && lc == 0u64 {
+            cap3_record_egraph_step(&cb, 8u64, lhs, rhs, rhs)
+            return rhs
+        }
+        if lhs == rhs {
+            res := cap3_add_const(&cb, owner, 0u64)
+            cap3_record_egraph_step(&cb, 9u64, lhs, rhs, res)
+            return res
+        }
+    } else if op == CAP3_OP_OR {
+        if r_is_c && rc == 0u64 {
+            cap3_record_egraph_step(&cb, 10u64, lhs, rhs, lhs)
+            return lhs
+        }
+        if l_is_c && lc == 0u64 {
+            cap3_record_egraph_step(&cb, 10u64, lhs, rhs, rhs)
+            return rhs
+        }
+        if lhs == rhs {
+            cap3_record_egraph_step(&cb, 11u64, lhs, rhs, lhs)
+            return lhs
+        }
+    } else if op == CAP3_OP_AND {
+        if (r_is_c && rc == 0u64) || (l_is_c && lc == 0u64) {
+            res := cap3_add_const(&cb, owner, 0u64)
+            cap3_record_egraph_step(&cb, 12u64, lhs, rhs, res)
+            return res
+        }
+        if lhs == rhs {
+            cap3_record_egraph_step(&cb, 13u64, lhs, rhs, lhs)
+            return lhs
+        }
+    } else if op == CAP3_OP_SHL || op == CAP3_OP_SHR {
+        if r_is_c && rc == 0u64 {
+            cap3_record_egraph_step(&cb, 14u64, lhs, rhs, lhs)
+            return lhs
+        }
+    }
+
+    // 3. Intra-region hash-consing / CSE (including commutative match, rule 15)
+    is_comm := cap3_is_comm_op(op)
+    ncnt := i64(cb.node_count)
+    for idx in 0..128 {
+        if idx >= ncnt {
+            stop
+        }
+        en := cb.nodes[idx]
+        if en.owner_region == u8(owner) && en.op == op {
+            if (en.lhs == lhs && en.rhs == rhs) || (is_comm && en.lhs == rhs && en.rhs == lhs) {
+                cap3_record_egraph_step(&cb, 15u64, lhs, rhs, i32(idx))
+                return i32(idx)
+            }
+        }
+    }
+    cap3_add_node(&cb, owner, op, 0u8, lhs, rhs, 0u16, 0u64)
+}
+
+fn cap3_helper_find(cb: &Cap3Build, h: u64) -> i32 {
+    cnt := i64(cb.helper_count)
+    for i in 0..4 {
+        if i >= cnt {
+            stop
+        }
+        if cb.helper_hashes[i] == h {
+            return i32(i)
+        }
+    }
+    -1i32
 }
 
 fn cap3_begin_reg(cb: &Cap3Build, kind: u8, parent: u8, rw_mask: u16, ro_mask: u16, rank: u16) -> i32 {
@@ -5275,7 +5605,7 @@ fn cap3_lift_expr(src: const u8[], lex: &LexBuf, ast: &AstArena, cb: &Cap3Build,
     switch nd.kind {
         NodeKind.IntLit => {
             uv := parse_int_tok_val(src, lex.toks[nd.tok])
-            return cap3_add_node(&cb, reg, CAP3_OP_CONST_I64, 0u8, 0i32, 0i32, 0u16, uv)
+            return cap3_add_const(&cb, reg, uv)
         }
         NodeKind.Ident => {
             tok := lex.toks[nd.tok]
@@ -5286,15 +5616,49 @@ fn cap3_lift_expr(src: const u8[], lex: &LexBuf, ast: &AstArena, cb: &Cap3Build,
             }
             return ref
         }
+        NodeKind.Call => {
+            if nd.a < 0i32 || ast.nodes[nd.a].kind != NodeKind.Ident || nd.aux != 1i32 || nd.b < 0i32 {
+                cb.ok = false
+                return -1i32
+            }
+            ctok := lex.toks[ast.nodes[nd.a].tok]
+            ch := fnv1a_span(src, i64(ctok.start), i64(ctok.len))
+            hi := cap3_helper_find(&cb, ch)
+            if hi < 0i32 {
+                cb.ok = false
+                return -1i32
+            }
+            arg_n := cap3_lift_expr(src, &lex, &ast, &cb, reg, nd.b, fuel - 1)
+            if !cb.ok || arg_n < 0i32 {
+                cb.ok = false
+                return -1i32
+            }
+            eff := cb.helper_silicon_eff[hi]
+            if eff != 0u32 || cb.helper_is_id_barrier[hi] {
+                cb.req_caps |= CAP3_PERM_SILICON_OP
+                cb.silicon_effect_mask |= eff
+                sop := cap3_add_node(&cb, reg, CAP3_OP_SILICON_OP, 0u8, arg_n, 0i32, u16(eff), 0u64)
+                if !cb.ok || sop < 0i32 {
+                    cb.ok = false
+                    return -1i32
+                }
+                cb.nodes[sop].node_flags = 1u32
+                if cb.helper_is_id_barrier[hi] {
+                    return sop
+                }
+                return cap3_add_node(&cb, reg, CAP3_OP_LAMBDA_CALL, 0u8, sop, 0i32, u16(cb.helper_regs[hi]), 0u64)
+            }
+            return cap3_add_node(&cb, reg, CAP3_OP_LAMBDA_CALL, 0u8, arg_n, 0i32, u16(cb.helper_regs[hi]), 0u64)
+        }
         NodeKind.Unary => {
             if nd.op == TokKind.Minus && nd.a >= 0i32 {
                 if ast.nodes[nd.a].kind == NodeKind.IntLit {
                     uv := 0u64 -% parse_int_tok_val(src, lex.toks[ast.nodes[nd.a].tok])
-                    return cap3_add_node(&cb, reg, CAP3_OP_CONST_I64, 0u8, 0i32, 0i32, 0u16, uv)
+                    return cap3_add_const(&cb, reg, uv)
                 }
-                z := cap3_add_node(&cb, reg, CAP3_OP_CONST_I64, 0u8, 0i32, 0i32, 0u16, 0u64)
+                z := cap3_add_const(&cb, reg, 0u64)
                 sub := cap3_lift_expr(src, &lex, &ast, &cb, reg, nd.a, fuel - 1)
-                return cap3_add_node(&cb, reg, CAP3_OP_SUB, 0u8, z, sub, 0u16, 0u64)
+                return cap3_add_alu(&cb, reg, CAP3_OP_SUB, z, sub)
             }
             cb.ok = false
             return -1i32
@@ -5307,7 +5671,7 @@ fn cap3_lift_expr(src: const u8[], lex: &LexBuf, ast: &AstArena, cb: &Cap3Build,
                 return -1i32
             }
             if nd.op == TokKind.GtEq {
-                return cap3_add_node(&cb, reg, CAP3_OP_CMP_LE, 0u8, rhs, lhs, 0u16, 0u64)
+                return cap3_add_alu(&cb, reg, CAP3_OP_CMP_LE, rhs, lhs)
             }
             op := CAP3_OP_ADD
             switch nd.op {
@@ -5331,7 +5695,7 @@ fn cap3_lift_expr(src: const u8[], lex: &LexBuf, ast: &AstArena, cb: &Cap3Build,
                     return -1i32
                 }
             }
-            return cap3_add_node(&cb, reg, op, 0u8, lhs, rhs, 0u16, 0u64)
+            return cap3_add_alu(&cb, reg, op, lhs, rhs)
         }
         NodeKind.Index => {
             if nd.a < 0i32 || ast.nodes[nd.a].kind != NodeKind.Ident {
@@ -5430,7 +5794,7 @@ fn cap3_lift_simple_stmt(src: const u8[], lex: &LexBuf, ast: &AstArena, cb: &Cap
                     cb.ok = false
                     return -1i32
                 }
-                final_v = cap3_add_node(&cb, reg, cop, 0u8, prev, rhs, 0u16, 0u64)
+                final_v = cap3_add_alu(&cb, reg, cop, prev, rhs)
             }
             cap3_env_set(&cb, th, final_v)
             return -1i32
@@ -5714,18 +6078,18 @@ fn cap3_finalize(cb: &Cap3Build) -> bool {
     put_u16_le(cb.blob[0..total_len], 4, CAP3_VERSION)
     put_u16_le(cb.blob[0..total_len], 6, u16(cb.reg_count))
     put_u16_le(cb.blob[0..total_len], 8, u16(cb.node_count))
-    put_u16_le(cb.blob[0..total_len], 10, 0u16)
+    put_u16_le(cb.blob[0..total_len], 10, cb.entry_region)
     put_u16_le(cb.blob[0..total_len], 12, cb.param_count)
     put_u16_le(cb.blob[0..total_len], 14, cb.mem_region_count)
     put_u32_le(cb.blob[0..total_len], 16, cb.law_mask)
     put_u32_le(cb.blob[0..total_len], 20, cb.req_caps | CAP3_PERM_DUALMAP_RX)
-    put_u32_le(cb.blob[0..total_len], 24, 0u32)
+    put_u32_le(cb.blob[0..total_len], 24, cb.silicon_effect_mask)
     put_u32_le(cb.blob[0..total_len], 28, 256u32)
     put_u64_le(cb.blob[0..total_len], 32, 0u64)
     put_u64_le(cb.blob[0..total_len], 40, 1000000000u64)
     put_u32_le(cb.blob[0..total_len], 48, 0u32)
-    put_u32_le(cb.blob[0..total_len], 52, 0u32)
-    put_u64_le(cb.blob[0..total_len], 56, 0u64)
+    put_u32_le(cb.blob[0..total_len], 52, cb.cap_flags)
+    put_u64_le(cb.blob[0..total_len], 56, cb.egraph_cert_hash)
     put_u64_le(cb.blob[0..total_len], 64, 0u64)
     put_u32_le(cb.blob[0..total_len], 72, 0u32)
     put_u32_le(cb.blob[0..total_len], 76, 0u32)
@@ -5767,6 +6131,14 @@ fn cap3_finalize(cb: &Cap3Build) -> bool {
         } else if n.op == CAP3_OP_MEM_LOAD {
             lhs_u16 = cb.remap[n.lhs]
             aux_u16 = 0u16
+        } else if n.op == CAP3_OP_SILICON_OP {
+            if (n.node_flags & 1u32) != 0u32 {
+                lhs_u16 = cb.remap[n.lhs]
+            }
+            rhs_u16 = 0u16
+        } else if n.op == CAP3_OP_LAMBDA_CALL {
+            lhs_u16 = cb.remap[n.lhs]
+            rhs_u16 = 0u16
         } else if n.op == CAP3_OP_GAMMA {
             lhs_u16 = cb.remap[n.lhs]
             rhs_u16 = u16(n.rhs)
@@ -5842,10 +6214,125 @@ fn cap3_lift_fn(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, fn
     cb.param_count = sp_cnt
     cb.mem_region_count = u16(mp_cnt)
     cb.mem_count = mp_cnt
+
+    // Pre-lift any 1-arg pure or barrier-only #[silicon_op] helpers BEFORE root
+    // so every helper REG_LAMBDA satisfies `hreg < entry_region <= own`.
+    scan_limit := i64(ast.count)
+    if scan_limit > 2048 {
+        scan_limit = 2048
+    }
+    saved_ast_cnt := ast.count
+    saved_ast_pos := ast.pos
+    saved_ast_end := ast.end_pos
+    saved_ast_depth := ast.depth
+    saved_ast_err := ast.err_count
+    for ni in 0..2048 {
+        if ni >= scan_limit || !cb.ok {
+            stop
+        }
+        cnd := ast.nodes[ni]
+        if cnd.kind != NodeKind.Call || cnd.a < 0i32 || ast.nodes[cnd.a].kind != NodeKind.Ident {
+            next
+        }
+        ctok := lex.toks[ast.nodes[cnd.a].tok]
+        ch := fnv1a_span(src, i64(ctok.start), i64(ctok.len))
+        if cap3_helper_find(&cb, ch) >= 0i32 {
+            next
+        }
+        h_idx := find_fn(&syms, ch)
+        if h_idx < 0i32 || h_idx == fn_idx {
+            cb.ok = false
+            next
+        }
+        hfd := syms.fns[h_idx]
+        if hfd.is_extern || hfd.is_sovereign || hfd.param_count != 1i32 {
+            cb.ok = false
+            next
+        }
+        if hfd.ret_ty.base != BaseType.I64 || hfd.ret_ty.tflags != TypeFlags.None {
+            cb.ok = false
+            next
+        }
+        hp0 := syms.params[i64(hfd.param_start)]
+        if hp0.ty.base != BaseType.I64 || hp0.ty.tflags != TypeFlags.None {
+            cb.ok = false
+            next
+        }
+        if hfd.is_silicon_op && (hfd.silicon_eff_mask & ~CAP3_EFF_BARRIER) != 0u32 {
+            cb.ok = false
+            next
+        }
+        if i64(cb.helper_count) >= 4 || i64(ast.count) + 256 >= MAX_NODES {
+            cb.ok = false
+            next
+        }
+        ast.pos = hfd.body_tok_start
+        ast.end_pos = hfd.body_tok_end
+        ast.depth = 0i32
+        h_body := parse_dispatch(src, &lex, &syms, &ast, ParseMode.Block, 0i32, 64)
+        is_id_bar := false
+        if hfd.is_silicon_op && h_body >= 0i32 && ast.nodes[h_body].kind == NodeKind.Block {
+            s0 := ast.nodes[h_body].a
+            if s0 >= 0i32 && ast.nodes[s0].next_sib < 0i32 {
+                sn0 := ast.nodes[s0]
+                if (sn0.kind == NodeKind.ReturnStmt || sn0.kind == NodeKind.ExprStmt) && sn0.a >= 0i32 {
+                    if ast.nodes[sn0.a].kind == NodeKind.Ident {
+                        itok := lex.toks[ast.nodes[sn0.a].tok]
+                        if fnv1a_span(src, i64(itok.start), i64(itok.len)) == hp0.name_hash {
+                            is_id_bar = true
+                        }
+                    }
+                }
+            }
+        }
+        hc := cb.helper_count
+        if is_id_bar {
+            cb.helper_hashes[hc] = ch
+            cb.helper_regs[hc] = -1i32
+            cb.helper_is_id_barrier[hc] = true
+            cb.helper_silicon_eff[hc] = hfd.silicon_eff_mask
+            cb.helper_count = hc + 1i32
+        } else {
+            hreg := cap3_begin_reg(&cb, CAP3_REG_LAMBDA, CAP3_NO_PARENT, 0u16, 0u16, 0u16)
+            if !cb.ok || hreg < 0i32 {
+                cb.ok = false
+            } else {
+                cb.env_count = 0i32
+                hp_node := cap3_add_node(&cb, hreg, CAP3_OP_PARAM, 0u8, 0i32, 0i32, 0u16, 0u64)
+                cap3_env_set(&cb, hp0.name_hash, hp_node)
+                h_ret := cap3_lift_block(src, &lex, &ast, &cb, hreg, h_body, 16)
+                if !cb.ok || h_ret < 0i32 {
+                    cb.ok = false
+                } else {
+                    cb.regs[hreg].result_raw = cap3_ensure_local(&cb, hreg, h_ret)
+                    cb.helper_hashes[hc] = ch
+                    cb.helper_regs[hc] = hreg
+                    cb.helper_is_id_barrier[hc] = false
+                    if hfd.is_silicon_op {
+                        cb.helper_silicon_eff[hc] = hfd.silicon_eff_mask
+                    } else {
+                        cb.helper_silicon_eff[hc] = 0u32
+                    }
+                    cb.helper_count = hc + 1i32
+                }
+                cb.env_count = 0i32
+            }
+        }
+        ast.count = saved_ast_cnt
+        ast.pos = saved_ast_pos
+        ast.end_pos = saved_ast_end
+        ast.depth = saved_ast_depth
+        ast.err_count = saved_ast_err
+    }
+    if !cb.ok {
+        return false
+    }
+
     root := cap3_begin_reg(&cb, CAP3_REG_LAMBDA, CAP3_NO_PARENT, rw_mask, ro_mask, 0u16)
     if root < 0i32 {
         return false
     }
+    cb.entry_region = u16(root)
     sp_idx := 0i32
     for pi in 0..16 {
         if pi >= pcnt {

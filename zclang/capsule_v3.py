@@ -1455,6 +1455,12 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         and ("zc_cap3_compile_native" in zc1_src)
         and ('\\"zc_cold_cage.h\\"' in zc1_src or '"zc_cold_cage.h"' in zc1_src)
     )
+    selfhost_zc1_full_v3_parity = (
+        selfhost_zc1_emits_capsule_v3
+        and ("CAP3_OP_LAMBDA_CALL" in zc1_src)
+        and ("CAP3_OP_SILICON_OP" in zc1_src)
+        and ("CAP3_FLAG_EGRAPH_VERIFIED" in zc1_src)
+    )
 
     return {
         "ok": (
@@ -1466,6 +1472,7 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
             and len(csrc_stale) == 0
             and csrc_sovereign_stack_wired
             and selfhost_zc1_emits_capsule_v3
+            and selfhost_zc1_full_v3_parity
         ),
         "zclang_module_count": len(all_mods),
         "zclang_total_lines": sum(line_counts.values()),
@@ -1482,4 +1489,5 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         "csrc_stale_catalog_entries": csrc_stale,
         "csrc_sovereign_stack_wired": csrc_sovereign_stack_wired,
         "selfhost_zc1_emits_capsule_v3": selfhost_zc1_emits_capsule_v3,
+        "selfhost_zc1_full_v3_parity": selfhost_zc1_full_v3_parity,
     }
