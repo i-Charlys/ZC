@@ -1386,7 +1386,7 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
     mod_names = {p.stem for p in py_files}
     imports: Dict[str, List[str]] = {}
     line_counts: Dict[str, int] = {}
-    sovereign_core = ("capsule_v3", "tap_clang_ast", "tap_rust_mir", "silicon_dialect", "egraph_opt")
+    sovereign_core = ("capsule_v3", "tap_clang_ast", "tap_rust_mir", "silicon_dialect", "egraph_opt", "binary_tap")
     float_div_violations: Dict[str, List[str]] = {}
 
     for pf in py_files:
@@ -1461,6 +1461,10 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         and ("CAP3_OP_SILICON_OP" in zc1_src)
         and ("CAP3_FLAG_EGRAPH_VERIFIED" in zc1_src)
     )
+    elf_capsule_section_wired = (
+        ('".zc.capsule"' in codegen_src or '\\".zc.capsule\\"' in codegen_src)
+        and ('\\".zc.capsule\\"' in zc1_src or '".zc.capsule"' in zc1_src)
+    )
 
     return {
         "ok": (
@@ -1473,6 +1477,7 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
             and csrc_sovereign_stack_wired
             and selfhost_zc1_emits_capsule_v3
             and selfhost_zc1_full_v3_parity
+            and elf_capsule_section_wired
         ),
         "zclang_module_count": len(all_mods),
         "zclang_total_lines": sum(line_counts.values()),
@@ -1490,4 +1495,5 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         "csrc_sovereign_stack_wired": csrc_sovereign_stack_wired,
         "selfhost_zc1_emits_capsule_v3": selfhost_zc1_emits_capsule_v3,
         "selfhost_zc1_full_v3_parity": selfhost_zc1_full_v3_parity,
+        "elf_capsule_section_wired": elf_capsule_section_wired,
     }

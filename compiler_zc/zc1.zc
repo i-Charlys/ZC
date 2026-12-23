@@ -6361,7 +6361,7 @@ fn emit_sovereign_v3_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &A
     fd := syms.fns[fn_idx]
     ns := i64(fd.name_start)
     nl := i64(fd.name_len)
-    out_bytes(&out, b"static ZC1_UNUSED const uint8_t zc1_sov_blob_")
+    out_bytes(&out, b"static ZC1_UNUSED ZC1_CAPSULE_SECTION const uint8_t zc1_sov_blob_")
     out_span(&out, src, ns, nl)
     out_byte(&out, '[')
     out_i64(&out, cb.blob_len)
@@ -6627,6 +6627,7 @@ fn emit_preamble(out: &OutBuf, has_sovereign: bool) {
     out_bytes(&out, b"static ZC1_UNUSED void zc1_mmap_close(void *h) {\n")
     out_bytes(&out, b"    if (h) { fclose((FILE *)h); }\n}\n\n")
     if has_sovereign {
+        out_bytes(&out, b"#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))\n#define ZC1_CAPSULE_SECTION __attribute__((section(\".zc.capsule\"), used, aligned(8)))\n#else\n#define ZC1_CAPSULE_SECTION\n#endif\n")
         out_bytes(&out, b"#ifdef __has_include\n#if __has_include(\"zc_cold_cage.h\")\n#include \"zc_cold_cage.h\"\n#define ZC1_HAS_SOVEREIGN_V3 1\n#endif\n#endif\n")
         out_bytes(&out, b"#ifndef ZC1_HAS_SOVEREIGN_V3\n#define ZC1_HAS_SOVEREIGN_V3 0\n#endif\n")
         out_bytes(&out, b"#if defined(ZC1_SOVEREIGN_STRICT) && !ZC1_HAS_SOVEREIGN_V3\n#error \"ZC1_SOVEREIGN_STRICT requires zc_cold_cage.h (-I csrc)\"\n#endif\n\n")

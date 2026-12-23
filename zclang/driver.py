@@ -5326,12 +5326,12 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         )
         if r1.returncode != 0:
             print(f"[FAIL] Stage-1 zc1 self-compile failed:\n{r1.stdout}\n{r1.stderr}", file=sys.stderr)
-            return EXIT_PARSE_OR_SYNTAX
+            return EXIT_CLI_IO
 
         cc_res = _selfhost_cc_compile_c(cc_bin, zc2_c, zc2_bin, opt="O3")
         if cc_res.returncode != 0:
             print(f"[FAIL] Stage-2 C11 link failed:\n{cc_res.stderr}", file=sys.stderr)
-            return EXIT_CC_FAIL
+            return EXIT_C11_BACKEND
 
         r2 = subprocess.run(
             [str(zc2_bin), str(zc1_src), str(zc3_c), "--strict-syntax", "--stdlib-dir", str(stdlib_dir)],
@@ -5340,7 +5340,7 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         )
         if r2.returncode != 0:
             print(f"[FAIL] Stage-2 zc2 self-compile failed:\n{r2.stdout}\n{r2.stderr}", file=sys.stderr)
-            return EXIT_PARSE_OR_SYNTAX
+            return EXIT_CLI_IO
 
         sha2 = hashlib.sha256(zc2_c.read_bytes()).hexdigest()
         sha3 = hashlib.sha256(zc3_c.read_bytes()).hexdigest()
@@ -5352,6 +5352,34 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         print(f"[PASS] Stage-2 zc2 -> zc3.c: {r2.stdout.strip()}")
         print(f"[PASS] 3-STAGE BIT-IDENTICAL FIXED POINT VERIFIED: SHA256 = {sha2}")
         return EXIT_OK
+
+
+def cmd_inspect(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Agent-first Sovereign Binary & `.zc.capsule` inspector (`zc inspect`)."""
+    from zclang.binary_tap import inspect_binary_or_capsule
+
+    ap = argparse.ArgumentParser(prog=f"{prog} inspect")
+    ap.add_argument("input_path")
+    ap.add_argument("--fn", default=None, dest="fn_name")
+    ap.add_argument("--force-lift", action="store_true", dest="force_lift")
+    ap.add_argument("--lens", action="store_true", dest="emit_lens")
+    ap.add_argument("-o", "--output", default=None, dest="out_zcv3")
+    ap.add_argument("--validate-roundtrip", default=None, dest="validate_src")
+    ns = ap.parse_args(list(argv))
+    try:
+        rep = inspect_binary_or_capsule(
+            ns.input_path,
+            fn_name=ns.fn_name,
+            force_lift=ns.force_lift,
+            emit_lens=ns.emit_lens,
+            out_zcv3=ns.out_zcv3,
+            validate_src=ns.validate_src,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True))
+        return EXIT_CLI_IO
+    print(json.dumps(rep, indent=2, sort_keys=True))
+    return EXIT_OK if rep.get("ok") else EXIT_CLI_IO
 
 
 def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
@@ -5684,6 +5712,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_selfhost(raw_argv[1:], prog=cli_prog)
         if sub == "capsule":
             return cmd_capsule(raw_argv[1:], prog=cli_prog)
+        if sub == "inspect":
+            return cmd_inspect(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
