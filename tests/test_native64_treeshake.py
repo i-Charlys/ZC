@@ -640,6 +640,190 @@ const char *my_fmt(void) {
             )
             self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
 
+    def test_fail_closed_unsupported_stmt_and_expr(self) -> None:
+        from zclang.c_lift_ast import CBlock, CExpr, CExprStmt, CStmt
+        from zclang.c_lift_native64 import emit_native64_c, emit_native64_zc
+
+        class _UnknownStmt(CStmt):
+            pass
+
+        class _UnknownExpr(CExpr):
+            pass
+
+        u_stmt = CLiftUnit(
+            filename="bad_stmt.c",
+            functions=(
+                CFuncDecl(
+                    name="f",
+                    ret_type=CType.prim("void"),
+                    params=(),
+                    body=CBlock(stmts=(_UnknownStmt(),)),
+                ),
+            ),
+        )
+        with self.assertRaises(NotImplementedError):
+            emit_native64_c(u_stmt)
+        with self.assertRaises(NotImplementedError):
+            emit_native64_zc(u_stmt)
+
+        u_expr = CLiftUnit(
+            filename="bad_expr.c",
+            functions=(
+                CFuncDecl(
+                    name="f",
+                    ret_type=CType.prim("void"),
+                    params=(),
+                    body=CBlock(stmts=(CExprStmt(expr=_UnknownExpr()),)),
+                ),
+            ),
+        )
+        with self.assertRaises(NotImplementedError):
+            emit_native64_c(u_expr)
+        with self.assertRaises(NotImplementedError):
+            emit_native64_zc(u_expr)
+
+    def test_zc_emitter_real_code_no_commented_out_c(self) -> None:
+        src = """
+int clamp_pos(int x, int hi) {
+    if (x < 0) return 0;
+    if (x > hi) return hi;
+    return x;
+}
+"""
+        zc_out = lift_c_native64_source(src, emit="zc", prune=True)
+        self.assertIn("pub fn clamp_pos(", zc_out)
+        self.assertIn("return 0", zc_out)
+        self.assertNotIn("// return", zc_out)
+        self.assertNotIn("// if", zc_out)
+
+        asm_src = "int asm_fn(int x) { __asm__ volatile(\"\" : \"+r\"(x)); return x; }\n"
+        with self.assertRaises(NotImplementedError):
+            lift_c_native64_source(asm_src, emit="zc", prune=True)
+
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_ptr_to_array_vs_array_of_ptrs_crc32_pattern(self) -> None:
+        src = """
+static inline unsigned int crc32_le_generic(
+    unsigned int crc,
+    const unsigned char *p,
+    unsigned long len,
+    const unsigned int (*tab)[256],
+    unsigned int polynomial
+) {
+    (void)polynomial;
+    for (unsigned long i = 0; i < len; i++) {
+        crc = (*tab)[(crc ^ p[i]) & 0xffu];
+    }
+    return crc;
+}
+static const unsigned int crc32table_le[4][256] = { { 1u, 2u, 3u } };
+unsigned int crc32_le_call(unsigned int crc, const unsigned char *p, unsigned long len) {
+    return crc32_le_generic(crc, p, len, crc32table_le, 0xedb88320u);
+}
+"""
+        lifted_c = lift_c_native64_source(src, filename="crc_pta.c", emit="c", prune=True)
+        self.assertIn("const unsigned int (*tab)[256]", lifted_c)
+        self.assertNotIn("const unsigned int *tab[256]", lifted_c)
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            c_p = tdir / "crc_pta.c"
+            o_p = tdir / "crc_pta.o"
+            c_p.write_text(lifted_c, encoding="utf-8")
+            r = subprocess.run(
+                ["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(c_p), "-o", str(o_p)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_preserve_kernel_gcc_attributes(self) -> None:
+        src = """
+struct __attribute__((packed)) p_hdr {
+    unsigned char a;
+    unsigned int b __attribute__((aligned(8)));
+};
+struct __attribute__((__aligned__(16))) a_box {
+    int x;
+};
+typedef int __attribute__((__may_alias__)) alias_i32;
+static __attribute__((always_inline)) inline int ai_helper(int x __attribute__((unused))) {
+    return x + 1;
+}
+static __attribute__((noinline)) int ni_helper(int x) {
+    return ai_helper(x);
+}
+static void dummy_cleanup(int *p) { (void)p; }
+__attribute__((noreturn)) void die_forever(void) {
+    for (;;) {}
+}
+__attribute__((section(".init.text"))) int init_entry(void) {
+    int v __attribute__((cleanup(dummy_cleanup))) = ni_helper(41);
+    alias_i32 a = (alias_i32)v;
+    return (int)sizeof(struct p_hdr) + (int)sizeof(struct a_box) + a;
+}
+"""
+        lifted_c = lift_c_native64_source(src, filename="attrs_full.c", emit="c", prune=False)
+        for attr_tok in (
+            "packed",
+            "aligned(8)",
+            "aligned(16)",
+            "may_alias",
+            "always_inline",
+            "noinline",
+            "noreturn",
+            'section(".init.text")',
+            "cleanup(dummy_cleanup)",
+            "unused",
+        ):
+            self.assertIn(attr_tok, lifted_c, msg=f"missing attr {attr_tok} in:\n{lifted_c}")
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            c_p = tdir / "attrs_full.c"
+            o_p = tdir / "attrs_full.o"
+            c_p.write_text(lifted_c, encoding="utf-8")
+            r = subprocess.run(
+                ["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(c_p), "-o", str(o_p)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_stmt_expr_auto_type_unique_id_min(self) -> None:
+        src = """
+int linux_min_auto(int remaining, int rowsize) {
+    return ({
+        __auto_type __UNIQUE_ID_x_8 = (remaining);
+        __auto_type __UNIQUE_ID_y_9 = (rowsize);
+        __UNIQUE_ID_x_8 < __UNIQUE_ID_y_9 ? __UNIQUE_ID_x_8 : __UNIQUE_ID_y_9;
+    });
+}
+"""
+        lifted_c = lift_c_native64_source(src, filename="min_auto.c", emit="c", prune=True)
+        self.assertIn("__auto_type __UNIQUE_ID_x_8", lifted_c)
+        self.assertNotIn("struct __auto_type", lifted_c)
+        drv = """
+#include <stdio.h>
+extern int linux_min_auto(int remaining, int rowsize);
+int main(void) {
+    printf("%d:%d\\n", linux_min_auto(12, 16), linux_min_auto(32, 16));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            (tdir / "lft.c").write_text(lifted_c, encoding="utf-8")
+            (tdir / "drv.c").write_text(drv, encoding="utf-8")
+            r = subprocess.run(
+                ["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", str(tdir / "lft.c"), str(tdir / "drv.c"), "-o", str(tdir / "out")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+            out = subprocess.run([str(tdir / "out")], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out.strip(), "12:16")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -214,3 +214,25 @@ fn zc_tile_commit_frame(sched: &ZcTileScheduler) -> u32 {
     sched.frame_seq = sched.frame_seq +% 1u64
     return 1u32
 }
+
+// Public wrapper: validate a wl_shm buffer descriptor against kernel-verified fstat size.
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_plasma_validate_shm_buffer(spec: ZcShmBufferSpec, actual_fd_size: u64) -> u32 {
+    if actual_fd_size == 0u64 || spec.pool_size > actual_fd_size {
+        return ZC_SHM_ERR_BOUNDS
+    }
+    verified: ZcShmBufferSpec := ZcShmBufferSpec {
+        width: spec.width,
+        height: spec.height,
+        stride: spec.stride,
+        bytes_per_pixel: spec.bytes_per_pixel,
+        offset: spec.offset,
+        pool_size: actual_fd_size,
+    }
+    return zc_validate_wl_shm(verified)
+}
+
+// Public wrapper: acquire and lay out a tile slot in the bounded generational scheduler.
+fn zc_plasma_layout_tile(sched: &ZcTileScheduler, x: u32, y: u32, w: u32, h: u32) -> u32 {
+    return zc_tile_acquire(sched, x, y, w, h)
+}

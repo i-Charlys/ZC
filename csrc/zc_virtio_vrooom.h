@@ -22,6 +22,7 @@
 #define ZC_VIRTIO_VROOOM_H
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -66,7 +67,15 @@ static inline size_t zc_vv_page_size(void) {
 }
 
 static inline uint32_t zc_vv_next_gen(uint32_t g) {
-    return (g == 0u || g >= 65535u) ? 1u : (g + 1u);
+    return (g == 0u || g == UINT32_MAX) ? 1u : (g + 1u);
+}
+
+static inline bool zc_vv_is_pow2_u32(uint32_t v) {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+static inline bool zc_vv_is_valid_qsize(uint16_t qsize) {
+    return qsize >= 1u && qsize <= 32768u && (qsize & (uint16_t)(qsize - 1u)) == 0u;
 }
 
 /* =========================================================================
@@ -89,7 +98,7 @@ typedef struct ZcVirtioQueue {
 } ZcVirtioQueue;
 
 static inline int zc_virtio_queue_init(ZcVirtioQueue *q, uint16_t qsize) {
-    if (!q || qsize == 0u) {
+    if (!q || !zc_vv_is_valid_qsize(qsize)) {
         return ZC_VV_ERR_ARG;
     }
     q->qsize = qsize;
@@ -104,7 +113,7 @@ static inline uint16_t zc_virtio_pending(const ZcVirtioQueue *q) {
 }
 
 static inline int zc_virtio_publish(ZcVirtioQueue *q, uint16_t *out_slot) {
-    if (!q) {
+    if (!q || !zc_vv_is_valid_qsize(q->qsize)) {
         return ZC_VV_ERR_ARG;
     }
     uint16_t pending = zc_virtio_pending(q);
@@ -112,7 +121,7 @@ static inline int zc_virtio_publish(ZcVirtioQueue *q, uint16_t *out_slot) {
         return ZC_VV_ERR_FULL;
     }
     if (out_slot) {
-        *out_slot = (uint16_t)(q->avail_idx % q->qsize);
+        *out_slot = (uint16_t)(q->avail_idx & (uint16_t)(q->qsize - 1u));
     }
     q->avail_idx = (uint16_t)(q->avail_idx + 1u);
     q->in_flight = (uint16_t)(q->in_flight + 1u);
@@ -120,14 +129,14 @@ static inline int zc_virtio_publish(ZcVirtioQueue *q, uint16_t *out_slot) {
 }
 
 static inline int zc_virtio_consume(ZcVirtioQueue *q, uint16_t *out_slot) {
-    if (!q) {
+    if (!q || !zc_vv_is_valid_qsize(q->qsize)) {
         return ZC_VV_ERR_ARG;
     }
     if (zc_virtio_pending(q) == 0u || q->in_flight == 0u) {
         return ZC_VV_ERR_EMPTY;
     }
     if (out_slot) {
-        *out_slot = (uint16_t)(q->used_idx % q->qsize);
+        *out_slot = (uint16_t)(q->used_idx & (uint16_t)(q->qsize - 1u));
     }
     q->used_idx = (uint16_t)(q->used_idx + 1u);
     q->in_flight = (uint16_t)(q->in_flight - 1u);
@@ -160,6 +169,12 @@ static inline int zc_virtio_walk_chain(
     uint64_t total = 0u;
     while (steps < qsize) {
         const ZcVirtioDesc d = descs[cur];
+        if ((d.flags & ZC_VV_DESC_F_INDIRECT) != 0u) {
+            return ZC_VV_ERR_ARG;
+        }
+        if (d.addr > UINT64_MAX - (uint64_t)d.len) {
+            return ZC_VV_ERR_OOB;
+        }
         if (total > UINT64_MAX - (uint64_t)d.len) {
             return ZC_VV_ERR_OOB;
         }
@@ -230,11 +245,14 @@ static inline int zc_vrooom_pool_init(
 }
 
 static inline int zc_vrooom_pool_alloc(ZcVrooomPool *pool, ZcVrooomHandle *out) {
-    if (!pool || !out) {
+    if (!pool || !pool->slots || !out) {
         return ZC_VV_ERR_ARG;
     }
     if (pool->free_head == ZC_VV_FREE_END || pool->in_use >= pool->cap) {
         return ZC_VV_ERR_FULL; /* "No OOM": bounded pool cleanly rejects when full */
+    }
+    if (pool->free_head >= pool->cap) {
+        return ZC_VV_ERR_OOB;
     }
     uint32_t idx = pool->free_head;
     ZcVrooomPoolSlot *s = &pool->slots[idx];
@@ -248,11 +266,11 @@ static inline int zc_vrooom_pool_alloc(ZcVrooomPool *pool, ZcVrooomHandle *out) 
 }
 
 static inline int zc_vrooom_pool_free(ZcVrooomPool *pool, ZcVrooomHandle h) {
-    if (!pool || h.idx >= pool->cap) {
+    if (!pool || !pool->slots || h.idx >= pool->cap) {
         return ZC_VV_ERR_ARG;
     }
     ZcVrooomPoolSlot *s = &pool->slots[h.idx];
-    if (s->in_use == 0u || s->gen != h.gen) {
+    if (s->in_use == 0u || s->gen != h.gen || pool->in_use == 0u) {
         return ZC_VV_ERR_STALE;
     }
     s->in_use = 0u;
@@ -264,7 +282,7 @@ static inline int zc_vrooom_pool_free(ZcVrooomPool *pool, ZcVrooomHandle h) {
 }
 
 static inline bool zc_vrooom_pool_valid(const ZcVrooomPool *pool, ZcVrooomHandle h) {
-    if (!pool || h.idx >= pool->cap) {
+    if (!pool || !pool->slots || h.idx >= pool->cap) {
         return false;
     }
     return pool->slots[h.idx].in_use != 0u && pool->slots[h.idx].gen == h.gen;
@@ -285,14 +303,15 @@ _Static_assert(sizeof(ZcVrooomCmd) == 64u, "ZcVrooomCmd must be exactly 64 bytes
 
 /* 128-byte cache-line-separated SPSC ring metadata (zero false sharing). */
 typedef struct ZcVrooomSpscMeta {
-    uint32_t head;
-    uint8_t  pad_head[ZC_VV_CACHELINE_PAD - sizeof(uint32_t)];
-    uint32_t tail;
-    uint8_t  pad_tail[ZC_VV_CACHELINE_PAD - sizeof(uint32_t)];
-    uint32_t mask;
-    uint32_t reserved;
+    _Atomic uint32_t head;
+    uint8_t          pad_head[ZC_VV_CACHELINE_PAD - sizeof(_Atomic uint32_t)];
+    _Atomic uint32_t tail;
+    uint8_t          pad_tail[ZC_VV_CACHELINE_PAD - sizeof(_Atomic uint32_t)];
+    uint32_t         mask;
+    uint32_t         reserved;
 } ZcVrooomSpscMeta;
 
+_Static_assert(sizeof(_Atomic uint32_t) <= ZC_VV_CACHELINE_PAD, "_Atomic uint32_t must fit inside 128B slot");
 _Static_assert(offsetof(ZcVrooomSpscMeta, tail) == 128u, "SPSC tail must be 128B separated from head");
 
 typedef struct ZcVrooomSpscRing {
@@ -305,37 +324,44 @@ static inline int zc_vrooom_spsc_init(
     ZcVrooomCmd *cmds,
     uint32_t cap_pow2
 ) {
-    if (!r || !cmds || cap_pow2 == 0u || (cap_pow2 & (cap_pow2 - 1u)) != 0u) {
+    if (!r || !cmds || !zc_vv_is_pow2_u32(cap_pow2)) {
         return ZC_VV_ERR_ARG;
     }
     memset(&r->meta, 0, sizeof(r->meta));
+    atomic_init(&r->meta.head, 0u);
+    atomic_init(&r->meta.tail, 0u);
     r->meta.mask = cap_pow2 - 1u;
+    r->meta.reserved = 0u;
     r->cmds = cmds;
     return ZC_VV_OK;
 }
 
 static inline int zc_vrooom_spsc_push(ZcVrooomSpscRing *r, const ZcVrooomCmd *cmd) {
-    if (!r || !cmd) {
+    if (!r || !cmd || !r->cmds) {
         return ZC_VV_ERR_ARG;
     }
     uint32_t cap = r->meta.mask + 1u;
-    if ((uint32_t)(r->meta.head - r->meta.tail) >= cap) {
+    uint32_t head = atomic_load_explicit(&r->meta.head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&r->meta.tail, memory_order_acquire);
+    if ((uint32_t)(head - tail) >= cap) {
         return ZC_VV_ERR_FULL;
     }
-    r->cmds[r->meta.head & r->meta.mask] = *cmd;
-    r->meta.head += 1u;
+    r->cmds[head & r->meta.mask] = *cmd;
+    atomic_store_explicit(&r->meta.head, head + 1u, memory_order_release);
     return ZC_VV_OK;
 }
 
 static inline int zc_vrooom_spsc_pop(ZcVrooomSpscRing *r, ZcVrooomCmd *out) {
-    if (!r || !out) {
+    if (!r || !out || !r->cmds) {
         return ZC_VV_ERR_ARG;
     }
-    if (r->meta.head == r->meta.tail) {
+    uint32_t tail = atomic_load_explicit(&r->meta.tail, memory_order_relaxed);
+    uint32_t head = atomic_load_explicit(&r->meta.head, memory_order_acquire);
+    if (head == tail) {
         return ZC_VV_ERR_EMPTY;
     }
-    *out = r->cmds[r->meta.tail & r->meta.mask];
-    r->meta.tail += 1u;
+    *out = r->cmds[tail & r->meta.mask];
+    atomic_store_explicit(&r->meta.tail, tail + 1u, memory_order_release);
     return ZC_VV_OK;
 }
 
@@ -347,18 +373,29 @@ typedef struct ZcSuperTileRect {
     uint32_t y1;
 } ZcSuperTileRect;
 
-static inline ZcSuperTileRect zc_supertile_rect(
+static inline int zc_supertile_rect(
     uint32_t tile_w,
     uint32_t tile_h,
     uint32_t tx,
-    uint32_t ty
+    uint32_t ty,
+    ZcSuperTileRect *out
 ) {
-    ZcSuperTileRect r;
-    r.x0 = tx * tile_w;
-    r.y0 = ty * tile_h;
-    r.x1 = (tx + 1u) * tile_w;
-    r.y1 = (ty + 1u) * tile_h;
-    return r;
+    if (!out || tile_w == 0u || tile_h == 0u) {
+        return ZC_VV_ERR_ARG;
+    }
+    uint64_t x0 = (uint64_t)tx * (uint64_t)tile_w;
+    uint64_t y0 = (uint64_t)ty * (uint64_t)tile_h;
+    uint64_t x1 = ((uint64_t)tx + 1u) * (uint64_t)tile_w;
+    uint64_t y1 = ((uint64_t)ty + 1u) * (uint64_t)tile_h;
+    if (x0 > (uint64_t)UINT32_MAX || y0 > (uint64_t)UINT32_MAX ||
+        x1 > (uint64_t)UINT32_MAX || y1 > (uint64_t)UINT32_MAX) {
+        return ZC_VV_ERR_OOB;
+    }
+    out->x0 = (uint32_t)x0;
+    out->y0 = (uint32_t)y0;
+    out->x1 = (uint32_t)x1;
+    out->y1 = (uint32_t)y1;
+    return ZC_VV_OK;
 }
 
 static inline bool zc_supertile_disjoint(ZcSuperTileRect a, ZcSuperTileRect b) {
@@ -418,6 +455,9 @@ static inline int zc_wuffs_subslice(
 /* Fast loop-invariant checksum: single entry check eliminates per-byte bounds checks. */
 static inline uint32_t zc_wuffs_fnv1a32(ZcWuffsSlice s) {
     uint32_t h = 2166136261u;
+    if (s.len == 0u || s.base == NULL) {
+        return h;
+    }
     const uint8_t *p = s.base + s.off;
     for (size_t i = 0u; i < s.len; ++i) {
         h ^= (uint32_t)p[i];
@@ -445,12 +485,17 @@ static inline bool zc_mm_space_overlap(ZcMmBuffer a, ZcMmBuffer b) {
     return ((uint64_t)a.off < b_end) && ((uint64_t)b.off < a_end);
 }
 
-static inline uint32_t zc_mm_align_up(uint32_t v, uint32_t align) {
-    if (align <= 1u) {
-        return v;
+static inline bool zc_mm_align_up(uint32_t v, uint32_t align, uint32_t *out) {
+    if (!out || !zc_vv_is_pow2_u32(align)) {
+        return false;
     }
-    uint32_t rem = v % align;
-    return (rem == 0u) ? v : (v + (align - rem));
+    uint64_t a = (uint64_t)align;
+    uint64_t rounded = ((uint64_t)v + (a - 1u)) & ~(a - 1u);
+    if (rounded > (uint64_t)UINT32_MAX) {
+        return false;
+    }
+    *out = (uint32_t)rounded;
+    return true;
 }
 
 /* Offline greedy first-fit interval packer (zero heap allocation, O(n^2) deterministic). */
@@ -464,9 +509,14 @@ static inline int zc_mm_pack(ZcMmBuffer *bufs, size_t n, uint32_t *out_peak_byte
             return ZC_VV_ERR_ARG;
         }
         uint32_t align = (bufs[i].align == 0u) ? 1u : bufs[i].align;
+        if (!zc_vv_is_pow2_u32(align)) {
+            return ZC_VV_ERR_ARG;
+        }
         uint32_t cand = 0u;
         for (;;) {
-            cand = zc_mm_align_up(cand, align);
+            if (!zc_mm_align_up(cand, align, &cand)) {
+                return ZC_VV_ERR_OOB;
+            }
             if (cand > UINT32_MAX - bufs[i].size) {
                 return ZC_VV_ERR_OOB;
             }
@@ -475,11 +525,11 @@ static inline int zc_mm_pack(ZcMmBuffer *bufs, size_t n, uint32_t *out_peak_byte
             for (size_t j = 0u; j < i; ++j) {
                 if (zc_mm_time_overlap(bufs[i], bufs[j]) &&
                     zc_mm_space_overlap(bufs[i], bufs[j])) {
-                    uint32_t jump = bufs[j].off + bufs[j].size;
-                    if (jump <= cand) {
+                    uint64_t jump = (uint64_t)bufs[j].off + (uint64_t)bufs[j].size;
+                    if (jump > (uint64_t)UINT32_MAX || jump <= (uint64_t)cand) {
                         return ZC_VV_ERR_OOB;
                     }
-                    cand = jump;
+                    cand = (uint32_t)jump;
                     conflict = true;
                     break;
                 }

@@ -214,6 +214,113 @@ def _extract_kernel_directives(source: str) -> Tuple[List[str], List[Tuple[str, 
     return defines, directives
 
 
+_PRESERVED_ATTR_NAMES: frozenset[str] = frozenset({
+    "packed",
+    "aligned",
+    "noreturn",
+    "always_inline",
+    "noinline",
+    "cleanup",
+    "section",
+    "unused",
+    "may_alias",
+})
+
+_ATTR_KW_RE = re.compile(r"\b(?:__attribute__|__attribute)\s*\(\s*\(")
+
+
+def _canon_attr_name(raw_name: str) -> str:
+    s = raw_name.strip()
+    if len(s) >= 4 and s.startswith("__") and s.endswith("__"):
+        s = s[2:-2]
+    return s
+
+
+def _split_top_level_commas(text: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    in_str: Optional[str] = None
+    start = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        elif ch in ('"', "'"):
+            in_str = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i].strip())
+            start = i + 1
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_gcc_attrs_from_text(text: str) -> List[str]:
+    """Extract preserved GCC/kernel attributes from `__attribute__((...))` groups in `text`."""
+    if not text or "__attribute" not in text:
+        return []
+    found: List[str] = []
+    seen: Set[str] = set()
+    cleaned = text
+    n = len(cleaned)
+    pos = 0
+    while pos < n:
+        m = _ATTR_KW_RE.search(cleaned, pos)
+        if m is None:
+            break
+        i = m.end()
+        depth = 2
+        in_str: Optional[str] = None
+        while i < n and depth > 0:
+            ch = cleaned[i]
+            if in_str is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            elif ch in ('"', "'"):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            inner = cleaned[m.end() : i - 2].strip()
+            for item in _split_top_level_commas(inner):
+                if not item:
+                    continue
+                paren = item.find("(")
+                raw_name = item[:paren] if paren != -1 else item
+                cname = _canon_attr_name(raw_name)
+                if cname in _PRESERVED_ATTR_NAMES:
+                    norm = f"{cname}{item[paren:]}" if paren != -1 else cname
+                    if norm not in seen:
+                        seen.add(norm)
+                        found.append(norm)
+        pos = i
+    return found
+
+
+def _format_attr_list(attrs: Sequence[str]) -> str:
+    if not attrs:
+        return ""
+    return f"__attribute__(({', '.join(attrs)}))"
+
+
 def _extract_span_text(lines: Sequence[str], span: CSpan) -> Optional[str]:
     if not lines or span.line < 1 or span.end_line < span.line or span.end_line > len(lines):
         return None
@@ -232,6 +339,17 @@ def _extract_span_text(lines: Sequence[str], span: CSpan) -> Optional[str]:
     last = lines[span.end_line - 1]
     parts.append(last[: max(0, span.end_col - 1)])
     return "\n".join(parts)
+
+
+def _text_is_ptr_to_array(text: Optional[str], name: str = "") -> bool:
+    """Return True if raw C declarator text represents a pointer-to-array `(*name)[N]` or `(*)[N]`."""
+    if not text:
+        return False
+    if name:
+        pat = re.compile(r"\(\s*\*[^)]*\b" + re.escape(name) + r"\s*\)\s*\[")
+        return pat.search(text) is not None
+    pat = re.compile(r"\(\s*\*[^)]*\)\s*\[")
+    return pat.search(text) is not None
 
 
 def _escape_c_string(val: str) -> str:
@@ -284,6 +402,8 @@ def _format_c_base_type(ty: CType, *, expr_fn=None) -> str:
         return (" ".join(quals + ["__builtin_va_list"])).strip()
 
     if ty.kind == "struct":
+        if (ty.name or "") == "__auto_type" or c_name == "__auto_type":
+            return " ".join(quals + ["__auto_type"])
         if ty.inline_fields:
             inner = " ".join(_format_c_field(f, expr_fn=expr_fn) for f in ty.inline_fields)
             base = f"struct {{ {inner} }}"
@@ -351,8 +471,9 @@ def _format_c_decl(
     *,
     typedef_names: Optional[Set[str]] = None,
     expr_fn=None,
+    is_ptr_to_array: bool = False,
 ) -> str:
-    """Format a full C11 declarator (`T name`, `T (*fp)(...)`, `T arr[N]`, etc.)."""
+    """Format a full C11 declarator (`T name`, `T (*fp)(...)`, `T (*tab)[N]`, `T arr[N]`, etc.)."""
     if ty.kind == "fn_ptr":
         ret_t = ty.ret if ty.ret is not None else CType.prim("void")
         param_strs = [
@@ -384,22 +505,26 @@ def _format_c_decl(
     stars = _format_c_ptr_stars(ty)
     arr_suf = _format_c_array_suffix(ty.array_dims)
     if stars:
-        decl = f"{stars}{name}{arr_suf}" if name or arr_suf else stars
+        if arr_suf and is_ptr_to_array:
+            decl = f"({stars}{name}){arr_suf}"
+        else:
+            decl = f"{stars}{name}{arr_suf}" if name or arr_suf else stars
         return f"{base} {decl}".strip()
     if name:
         return f"{base} {name}{arr_suf}"
     return f"{base}{arr_suf}".strip()
 
 
-def _format_c_field(f: CField, *, expr_fn=None) -> str:
+def _format_c_field(f: CField, *, expr_fn=None, is_ptr_to_array: bool = False, attrs: Sequence[str] = ()) -> str:
+    attr_s = f" {_format_attr_list(attrs)}" if attrs else ""
     if f.bitfield_width is not None:
-        base = _format_c_decl(f.type, f.name, expr_fn=expr_fn)
+        base = _format_c_decl(f.type, f.name, expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array)
         if not f.name:
-            return f"{base} : {f.bitfield_width};"
-        return f"{base} : {f.bitfield_width};"
+            return f"{base} : {f.bitfield_width}{attr_s};"
+        return f"{base} : {f.bitfield_width}{attr_s};"
     if f.is_anonymous and not f.name:
-        return f"{_format_c_decl(f.type, '', expr_fn=expr_fn)};"
-    return f"{_format_c_decl(f.type, f.name, expr_fn=expr_fn)};"
+        return f"{_format_c_decl(f.type, '', expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array)}{attr_s};"
+    return f"{_format_c_decl(f.type, f.name, expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array)}{attr_s};"
 
 
 def _collect_by_value_deps(
@@ -503,6 +628,112 @@ class Native64CEmitter:
         self.typedef_names: Set[str] = {td.name for td in unit.typedefs}
         self.defines, self.directives = _extract_kernel_directives(source)
 
+    def _span_text(self, span: CSpan) -> Optional[str]:
+        return _extract_span_text(self.source_lines, span)
+
+    def _span_is_ptr_to_array(self, span: CSpan, name: str = "") -> bool:
+        return _text_is_ptr_to_array(self._span_text(span), name)
+
+    def _span_attrs(self, span: CSpan) -> List[str]:
+        txt = self._span_text(span)
+        if not txt:
+            return []
+        return _extract_gcc_attrs_from_text(txt)
+
+    def _dedup_attrs(self, attrs: Sequence[str], *, skip_names: Set[str] = frozenset()) -> List[str]:
+        out: List[str] = []
+        seen: Set[str] = set()
+        for a in attrs:
+            paren = a.find("(")
+            aname = a[:paren] if paren != -1 else a
+            if aname in skip_names:
+                continue
+            if a not in seen:
+                seen.add(a)
+                out.append(a)
+        return out
+
+    def _leading_attrs_before(self, span: CSpan) -> List[str]:
+        """Scan text immediately preceding `span` on the same line (and up to 2 prior lines) for leading attrs."""
+        if not self.source_lines or span.line < 1 or span.line > len(self.source_lines):
+            return []
+        chunks: List[str] = []
+        start_ln = max(1, span.line - 2)
+        for ln_no in range(start_ln, span.line):
+            ln_txt = self.source_lines[ln_no - 1]
+            if ";" in ln_txt or "}" in ln_txt:
+                cut = max(ln_txt.rfind(";"), ln_txt.rfind("}"))
+                chunks = [ln_txt[cut + 1 :]]
+            else:
+                chunks.append(ln_txt)
+        cur_ln = self.source_lines[span.line - 1]
+        prefix = cur_ln[: max(0, span.col - 1)]
+        if ";" in prefix or "}" in prefix:
+            cut = max(prefix.rfind(";"), prefix.rfind("}"))
+            chunks = [prefix[cut + 1 :]]
+        else:
+            chunks.append(prefix)
+        return _extract_gcc_attrs_from_text(" ".join(chunks))
+
+    def _struct_or_union_attrs(self, decl_span: CSpan, kw: str) -> List[str]:
+        """Extract preserved attributes from a struct/union header (before `{`) or trailing after `}`."""
+        attrs: List[str] = []
+        txt = self._span_text(decl_span)
+        if txt:
+            brace = txt.find("{")
+            if brace != -1:
+                attrs.extend(_extract_gcc_attrs_from_text(txt[:brace]))
+            rbrace = txt.rfind("}")
+            if rbrace != -1 and rbrace + 1 < len(txt):
+                attrs.extend(_extract_gcc_attrs_from_text(txt[rbrace + 1 :]))
+        if self.source_lines and 1 <= decl_span.end_line <= len(self.source_lines):
+            end_ln = self.source_lines[decl_span.end_line - 1]
+            after = end_ln[max(0, decl_span.end_col - 1) :]
+            semi = after.find(";")
+            if semi != -1:
+                attrs.extend(_extract_gcc_attrs_from_text(after[:semi]))
+        _ = kw
+        return self._dedup_attrs(attrs)
+
+    def _func_attrs(self, fn: CFuncDecl) -> List[str]:
+        """Extract preserved GCC/kernel attributes on a function declaration/definition."""
+        attrs: List[str] = []
+        attrs.extend(self._leading_attrs_before(fn.span))
+        txt = self._span_text(fn.span)
+        if txt:
+            sig_end = txt.find("{")
+            header = txt[:sig_end] if sig_end != -1 else txt
+            # Locate the parameter list `(` immediately after `fn.name` so attributes
+            # before the name (e.g. `__attribute__((always_inline))`) are preserved
+            # while attributes inside the parameter list don't leak onto the function.
+            name_m = re.search(r"\b" + re.escape(fn.name) + r"\s*\(", header)
+            p_open = name_m.end() - 1 if name_m is not None else -1
+            if p_open != -1:
+                depth = 0
+                p_close = -1
+                for idx in range(p_open, len(header)):
+                    ch = header[idx]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            p_close = idx
+                            break
+                if p_close != -1:
+                    header_no_params = header[:p_open] + " " + header[p_close + 1 :]
+                else:
+                    header_no_params = header[:p_open]
+            else:
+                header_no_params = header
+            attrs.extend(_extract_gcc_attrs_from_text(header_no_params))
+        return self._dedup_attrs(attrs)
+
+    def _emit_struct_field(self, f: CField) -> str:
+        is_pta = self._span_is_ptr_to_array(f.span, f.name)
+        f_attrs = self._dedup_attrs(self._span_attrs(f.span))
+        return _format_c_field(f, expr_fn=self._emit_expr, is_ptr_to_array=is_pta, attrs=f_attrs)
+
     def emit(self) -> str:
         lines: List[str] = []
         lines.append("/* Generated by zclang.c_lift_native64 (--abi=native64) */")
@@ -557,22 +788,29 @@ class Native64CEmitter:
         for kind, decl in ordered_types:
             if kind == "typedef":
                 td = decl  # type: ignore[assignment]
+                td_pta = self._span_is_ptr_to_array(td.span, td.name)
+                td_attrs = self._dedup_attrs(self._span_attrs(td.span))
+                attr_s = f" {_format_attr_list(td_attrs)}" if td_attrs else ""
                 lines.append(
-                    f"typedef {_format_c_decl(td.target, td.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)};"
+                    f"typedef {_format_c_decl(td.target, td.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr, is_ptr_to_array=td_pta)}{attr_s};"
                 )
                 lines.append("")
             elif kind == "struct":
                 sd = decl  # type: ignore[assignment]
-                lines.append(f"struct {sd.name} {{")
+                s_attrs = self._struct_or_union_attrs(sd.span, "struct")
+                attr_s = f" {_format_attr_list(s_attrs)}" if s_attrs else ""
+                lines.append(f"struct{attr_s} {sd.name} {{")
                 for f in sd.fields:
-                    lines.append(f"    {_format_c_field(f, expr_fn=self._emit_expr)}")
+                    lines.append(f"    {self._emit_struct_field(f)}")
                 lines.append("};")
                 lines.append("")
             elif kind == "union":
                 ud = decl  # type: ignore[assignment]
-                lines.append(f"union {ud.name} {{")
+                u_attrs = self._struct_or_union_attrs(ud.span, "union")
+                attr_s = f" {_format_attr_list(u_attrs)}" if u_attrs else ""
+                lines.append(f"union{attr_s} {ud.name} {{")
                 for f in ud.fields:
-                    lines.append(f"    {_format_c_field(f, expr_fn=self._emit_expr)}")
+                    lines.append(f"    {self._emit_struct_field(f)}")
                 lines.append("};")
                 lines.append("")
 
@@ -625,8 +863,10 @@ class Native64CEmitter:
         elif gv.is_static:
             parts.append("static")
         sec = _validate_link_section(getattr(gv, "link_section", "") or "", self.unit.filename)
+        skip_names: Set[str] = set()
         if sec:
             parts.append(f'__attribute__((section("{sec}")))')
+            skip_names.add("section")
         if gv.is_static and (
             sec
             or gv.name.startswith("__UNIQUE_ID_")
@@ -635,7 +875,18 @@ class Native64CEmitter:
             or gv.name.startswith("___ksymtab")
         ):
             parts.append("__attribute__((unused))")
-        decl = _format_c_decl(gv.type, gv.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)
+            skip_names.add("unused")
+        gv_attrs = self._dedup_attrs(self._span_attrs(gv.span), skip_names=skip_names)
+        if gv_attrs:
+            parts.append(_format_attr_list(gv_attrs))
+        is_pta = self._span_is_ptr_to_array(gv.span, gv.name)
+        decl = _format_c_decl(
+            gv.type,
+            gv.name,
+            typedef_names=self.typedef_names,
+            expr_fn=self._emit_expr,
+            is_ptr_to_array=is_pta,
+        )
         prefix = " ".join(parts)
         stmt = f"{prefix} {decl}".strip()
         if asm_reg:
@@ -661,12 +912,27 @@ class Native64CEmitter:
             if fn.is_inline:
                 quals.append("inline")
         sec = _validate_link_section(getattr(fn, "link_section", "") or "", self.unit.filename)
+        skip_names: Set[str] = set()
         if sec:
             quals.append(f'__attribute__((section("{sec}")))')
-        param_strs = [
-            _format_c_decl(p.type, p.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)
-            for p in fn.params
-        ]
+            skip_names.add("section")
+        fn_attrs = self._dedup_attrs(self._func_attrs(fn), skip_names=skip_names)
+        if fn_attrs:
+            quals.append(_format_attr_list(fn_attrs))
+        param_strs: List[str] = []
+        for p in fn.params:
+            p_pta = self._span_is_ptr_to_array(p.span, p.name)
+            p_attrs = self._dedup_attrs(self._span_attrs(p.span))
+            p_decl = _format_c_decl(
+                p.type,
+                p.name,
+                typedef_names=self.typedef_names,
+                expr_fn=self._emit_expr,
+                is_ptr_to_array=p_pta,
+            )
+            if p_attrs:
+                p_decl = f"{p_decl} {_format_attr_list(p_attrs)}"
+            param_strs.append(p_decl)
         if fn.is_variadic:
             param_strs.append("...")
         elif not param_strs:
@@ -739,15 +1005,24 @@ class Native64CEmitter:
                 prefix = "register "
             elif st.is_static:
                 prefix = "static "
-            decl = _format_c_decl(st.type, st.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)
+            decl_pta = self._span_is_ptr_to_array(st.span, st.name)
+            decl_attrs = self._dedup_attrs(self._span_attrs(st.span))
+            attr_s = f" {_format_attr_list(decl_attrs)}" if decl_attrs else ""
+            decl = _format_c_decl(
+                st.type,
+                st.name,
+                typedef_names=self.typedef_names,
+                expr_fn=self._emit_expr,
+                is_ptr_to_array=decl_pta,
+            )
             if asm_reg:
                 reg_clean = _escape_c_string(str(asm_reg))
                 if st.init is not None:
-                    return [f'{pad}{prefix}{decl} __asm__("{reg_clean}") = {self._emit_expr(st.init)};']
-                return [f'{pad}{prefix}{decl} __asm__("{reg_clean}");']
+                    return [f'{pad}{prefix}{decl}{attr_s} __asm__("{reg_clean}") = {self._emit_expr(st.init)};']
+                return [f'{pad}{prefix}{decl}{attr_s} __asm__("{reg_clean}");']
             if st.init is not None:
-                return [f"{pad}{prefix}{decl} = {self._emit_expr(st.init)};"]
-            return [f"{pad}{prefix}{decl};"]
+                return [f"{pad}{prefix}{decl}{attr_s} = {self._emit_expr(st.init)};"]
+            return [f"{pad}{prefix}{decl}{attr_s};"]
         if isinstance(st, CExprStmt):
             return [f"{pad}{self._emit_expr(st.expr)};"]
         if isinstance(st, CReturn):
@@ -803,7 +1078,14 @@ class Native64CEmitter:
         if isinstance(st, CFor):
             init_s = ""
             if isinstance(st.init, CVarDecl):
-                decl = _format_c_decl(st.init.type, st.init.name, typedef_names=self.typedef_names)
+                init_pta = self._span_is_ptr_to_array(st.init.span, st.init.name)
+                decl = _format_c_decl(
+                    st.init.type,
+                    st.init.name,
+                    typedef_names=self.typedef_names,
+                    expr_fn=self._emit_expr,
+                    is_ptr_to_array=init_pta,
+                )
                 init_s = f"{decl} = {self._emit_expr(st.init.init)}" if st.init.init is not None else decl
             elif isinstance(st.init, CExpr):
                 init_s = self._emit_expr(st.init)
@@ -829,7 +1111,9 @@ class Native64CEmitter:
             return out
         if isinstance(st, CAsmStmt):
             return [f"{pad}{self._emit_asm(st)}"]
-        return [f"{pad}; /* unsupported stmt: {type(st).__name__} */"]
+        raise NotImplementedError(
+            f"native64 C emitter: unsupported statement AST node {type(st).__name__} in {self.unit.filename}"
+        )
 
     def _emit_asm(self, st: CAsmStmt) -> str:
         # Prefer exact verbatim source text from span so every quote/clobber/label is preserved byte-for-byte.
@@ -899,7 +1183,7 @@ class Native64CEmitter:
                 and isinstance(expr.args[1], CCast)
             ):
                 arg0 = self._emit_expr(expr.args[0])
-                ty_s = _format_c_decl(expr.args[1].target_type, "", typedef_names=self.typedef_names)
+                ty_s = _format_c_decl(expr.args[1].target_type, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
                 return f"{expr.callee.name}({arg0}, {ty_s})"
             callee = self._emit_expr(expr.callee, 12)
             args = ", ".join(self._emit_expr(a) for a in expr.args)
@@ -910,11 +1194,25 @@ class Native64CEmitter:
             op = "->" if expr.is_arrow else "."
             return f"{self._emit_expr(expr.base, 12)}{op}{expr.field}"
         if isinstance(expr, CCast):
-            ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
+            cast_pta = self._span_is_ptr_to_array(expr.span)
+            ty_s = _format_c_decl(
+                expr.target_type,
+                "",
+                typedef_names=self.typedef_names,
+                expr_fn=self._emit_expr,
+                is_ptr_to_array=cast_pta,
+            )
             return f"(({ty_s}){self._emit_expr(expr.expr, 11)})"
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
-                ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
+                sz_pta = self._span_is_ptr_to_array(expr.span)
+                ty_s = _format_c_decl(
+                    expr.target_type,
+                    "",
+                    typedef_names=self.typedef_names,
+                    expr_fn=self._emit_expr,
+                    is_ptr_to_array=sz_pta,
+                )
                 return f"sizeof({ty_s})"
             if expr.expr is not None:
                 return f"sizeof({self._emit_expr(expr.expr)})"
@@ -936,12 +1234,12 @@ class Native64CEmitter:
                     items.append(val_s)
             body = "{ " + ", ".join(items) + " }"
             if expr.target_type is not None:
-                ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names)
+                ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
                 return f"(({ty_s}){body})"
             return body
         if isinstance(expr, CBuiltinTypesCompatible):
-            t1 = _format_c_decl(expr.type_a, "", typedef_names=self.typedef_names)
-            t2 = _format_c_decl(expr.type_b, "", typedef_names=self.typedef_names)
+            t1 = _format_c_decl(expr.type_a, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
+            t2 = _format_c_decl(expr.type_b, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
             return f"__builtin_types_compatible_p({t1}, {t2})"
         if isinstance(expr, CBuiltinChooseExpr):
             return f"__builtin_choose_expr({self._emit_expr(expr.cond)}, {self._emit_expr(expr.then_expr)}, {self._emit_expr(expr.else_expr)})"
@@ -950,7 +1248,9 @@ class Native64CEmitter:
         if isinstance(expr, CStmtExpr):
             inner = "\n".join(self._emit_block(expr.block, 0))
             return f"({inner})"
-        return "0"
+        raise NotImplementedError(
+            f"native64 C emitter: unsupported expression AST node {type(expr).__name__} in {self.unit.filename}"
+        )
 
 
 def _format_zc_native64_type(ty: CType) -> str:
@@ -974,14 +1274,120 @@ def _format_zc_native64_type(ty: CType) -> str:
 
 
 class Native64ZCEmitter:
-    """Emit native64 ZC summary/module source (zero `_m: &mut ZcMmuArena`, native `*T`, `#[link_section]`)."""
+    """Emit real native64 ZC module source (fail-closed: raises NotImplementedError on unsupported AST)."""
 
     def __init__(self, unit: CLiftUnit, *, source: str = "") -> None:
         self.unit = unit
         self.source = source
         self.source_lines = source.splitlines() if source else []
         self._defines, self.directives = _extract_kernel_directives(source)
-        self.c_emitter = Native64CEmitter(unit, source=source)
+
+    def _emit_zc_block(self, block: CBlock, indent: int) -> List[str]:
+        pad = "    " * indent
+        lines = [f"{pad}{{"]
+        for st in block.stmts:
+            lines.extend(self._emit_zc_stmt(st, indent + 1))
+        lines.append(f"{pad}}}")
+        return lines
+
+    def _emit_zc_stmt(self, st: CStmt, indent: int) -> List[str]:
+        pad = "    " * indent
+        if isinstance(st, CEmptyStmt):
+            return []
+        if isinstance(st, CBlock):
+            return self._emit_zc_block(st, indent)
+        if isinstance(st, CVarDecl):
+            ty_s = _format_zc_native64_type(st.type)
+            if st.init is not None:
+                return [f"{pad}{st.name}: {ty_s} := {self._emit_zc_expr(st.init)}"]
+            raise NotImplementedError(
+                f"native64 ZC emitter: uninitialized local variable `{st.name}` in {self.unit.filename}"
+            )
+        if isinstance(st, CExprStmt):
+            return [f"{pad}{self._emit_zc_expr(st.expr)}"]
+        if isinstance(st, CReturn):
+            if st.value is None:
+                return [f"{pad}return"]
+            return [f"{pad}return {self._emit_zc_expr(st.value)}"]
+        if isinstance(st, CBreak):
+            return [f"{pad}stop"]
+        if isinstance(st, CContinue):
+            return [f"{pad}next"]
+        if isinstance(st, CIf):
+            out = [f"{pad}if {self._emit_zc_expr(st.cond)} {{"]
+            if isinstance(st.then_branch, CBlock):
+                for sub in st.then_branch.stmts:
+                    out.extend(self._emit_zc_stmt(sub, indent + 1))
+            else:
+                out.extend(self._emit_zc_stmt(st.then_branch, indent + 1))
+            if st.else_branch is None:
+                out.append(f"{pad}}}")
+            elif isinstance(st.else_branch, CIf):
+                sub_lines = self._emit_zc_stmt(st.else_branch, indent)
+                sub_lines[0] = f"{pad}}} else " + sub_lines[0].lstrip()
+                out.extend(sub_lines)
+            elif isinstance(st.else_branch, CBlock):
+                out.append(f"{pad}}} else {{")
+                for sub in st.else_branch.stmts:
+                    out.extend(self._emit_zc_stmt(sub, indent + 1))
+                out.append(f"{pad}}}")
+            else:
+                out.append(f"{pad}}} else {{")
+                out.extend(self._emit_zc_stmt(st.else_branch, indent + 1))
+                out.append(f"{pad}}}")
+            return out
+        if isinstance(st, CWhile):
+            out = [f"{pad}while {self._emit_zc_expr(st.cond)} {{"]
+            if isinstance(st.body, CBlock):
+                for sub in st.body.stmts:
+                    out.extend(self._emit_zc_stmt(sub, indent + 1))
+            else:
+                out.extend(self._emit_zc_stmt(st.body, indent + 1))
+            out.append(f"{pad}}}")
+            return out
+        raise NotImplementedError(
+            f"native64 ZC emitter: unsupported statement AST node {type(st).__name__} in {self.unit.filename}"
+        )
+
+    def _emit_zc_expr(self, expr: CExpr) -> str:
+        if isinstance(expr, CIntLit):
+            return expr.raw if expr.raw else str(expr.value)
+        if isinstance(expr, CStrLit):
+            if expr.raw:
+                if len(expr.raw) >= 2 and expr.raw[0] == '"' and expr.raw[-1] == '"':
+                    return expr.raw
+                return f'"{expr.raw}"'
+            return f'"{_escape_c_string(expr.value)}"'
+        if isinstance(expr, CCharLit):
+            return expr.raw if expr.raw else str(expr.value)
+        if isinstance(expr, CIdent):
+            return expr.name
+        if isinstance(expr, CUnaryOp):
+            inner = self._emit_zc_expr(expr.operand)
+            if expr.is_postfix:
+                return f"({inner}{expr.op})"
+            return f"({expr.op}{inner})"
+        if isinstance(expr, CBinOp):
+            return f"({self._emit_zc_expr(expr.left)} {expr.op} {self._emit_zc_expr(expr.right)})"
+        if isinstance(expr, CAssign):
+            return f"{self._emit_zc_expr(expr.target)} {expr.op} {self._emit_zc_expr(expr.value)}"
+        if isinstance(expr, CCall):
+            callee = self._emit_zc_expr(expr.callee)
+            args = ", ".join(self._emit_zc_expr(a) for a in expr.args)
+            return f"{callee}({args})"
+        if isinstance(expr, CIndex):
+            return f"{self._emit_zc_expr(expr.base)}[{self._emit_zc_expr(expr.index)}]"
+        if isinstance(expr, CMember):
+            op = "->" if expr.is_arrow else "."
+            return f"{self._emit_zc_expr(expr.base)}{op}{expr.field}"
+        if isinstance(expr, CCast):
+            ty_s = _format_zc_native64_type(expr.target_type)
+            return f"({self._emit_zc_expr(expr.expr)} as {ty_s})"
+        if isinstance(expr, CTernary):
+            return f"if {self._emit_zc_expr(expr.cond)} {{ {self._emit_zc_expr(expr.then_expr)} }} else {{ {self._emit_zc_expr(expr.else_expr)} }}"
+        raise NotImplementedError(
+            f"native64 ZC emitter: unsupported expression AST node {type(expr).__name__} in {self.unit.filename}"
+        )
 
     def emit(self) -> str:
         lines: List[str] = []
@@ -999,9 +1405,12 @@ class Native64ZCEmitter:
                 continue
             lines.append(f"struct {sd.name} {{")
             for f in sd.fields:
-                bf = f" /* :{f.bitfield_width} */" if f.bitfield_width is not None else ""
+                if f.bitfield_width is not None:
+                    raise NotImplementedError(
+                        f"native64 ZC emitter: bitfield `{sd.name}.{f.name}` is not supported in ZC emission"
+                    )
                 fname = f.name or "_pad"
-                lines.append(f"    {fname}: {_format_zc_native64_type(f.type)},{bf}")
+                lines.append(f"    {fname}: {_format_zc_native64_type(f.type)},")
             lines.append("}")
             lines.append("")
 
@@ -1020,7 +1429,7 @@ class Native64ZCEmitter:
             vis = "" if fn.is_static else "pub "
             lines.append(f"{vis}fn {fn.name}({params}) -> {ret} {{")
             for st in fn.body.stmts:
-                lines.append(f"    // {self.c_emitter._emit_stmt(st, 0)[0].strip()}")
+                lines.extend(self._emit_zc_stmt(st, 1))
             lines.append("}")
             lines.append("")
 

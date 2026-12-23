@@ -5429,6 +5429,7 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
       zc capsule inspect <in.zcv3>
       zc capsule lens <in.zcv3> [--fn <name>] [-o <out.zc>]
       zc capsule simplify [expr] [--demo] [--fib-n N] [--mod M]
+      zc capsule optimize [--demo] [--souper-shift N] [--arch ARCH]
       zc capsule tournament [--check]
       zc capsule audit
     """
@@ -5439,16 +5440,9 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
         render_capsule_v3_as_zc,
         run_sovereign_codebase_audit,
     )
-    from zclang.google_harvest_opt import (
-        highway_select_target,
-        netkat_optimize,
-        souper_optimize,
-    )
-    from zclang.silicon_dialect import load_default_dialects
     from zclang.tap_clang_ast import tap_clang_ast_to_capsule_v3
     from zclang.tap_rust_mir import tap_rust_mir_to_capsule_v3
 
-    _ = (load_default_dialects, souper_optimize, netkat_optimize, highway_select_target)  # keeps dialects/optimizers wired in static driver reachability
     ap = argparse.ArgumentParser(prog=f"{prog} capsule")
     sp = ap.add_subparsers(dest="cap_cmd", required=True)
 
@@ -5474,6 +5468,11 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
     p_smp.add_argument("--fib-n", type=int, default=10, dest="fib_n")
     p_smp.add_argument("--mod", type=int, default=998244353, dest="mod_val")
 
+    p_opt = sp.add_parser("optimize", help="Run Souper BV, NetKAT policy, Highway SIMD target selection, and silicon dialects")
+    p_opt.add_argument("--demo", action="store_true")
+    p_opt.add_argument("--souper-shift", type=int, default=3, dest="souper_shift")
+    p_opt.add_argument("--arch", default="", help="Override host arch for Highway SIMD target selection")
+
     p_trn = sp.add_parser("tournament", help="Discover native backends and rank deterministically via exact Q20 NNUE")
     p_trn.add_argument("--check", action="store_true")
 
@@ -5485,21 +5484,80 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
         print(json.dumps(rep, indent=2, sort_keys=True))
         return EXIT_OK if rep["ok"] else EXIT_CLI_IO
 
+    if ns.cap_cmd == "optimize":
+        import platform as _platform
+        from zclang.google_harvest_opt import (
+            BvBinary,
+            BvConst,
+            BvVar,
+            Drop,
+            Filter,
+            Modify,
+            Pass,
+            Seq,
+            Union as NetKatUnion,
+            highway_detect_host_capability,
+            highway_select_target,
+            netkat_optimize,
+            souper_optimize,
+        )
+        from zclang.silicon_dialect import load_default_dialects
+
+        # 1. Souper bitvector optimization: x * (2^k) -> x << k, then + 0 -> simplified
+        k = max(0, min(16, int(ns.souper_shift)))
+        bv_in = BvBinary(
+            "add",
+            BvBinary("mul", BvVar("x", 64), BvConst(1 << k, 64), 64),
+            BvConst(0, 64),
+            64,
+        )
+        bv_opt, bv_rules = souper_optimize(bv_in)
+
+        # 2. NetKAT policy optimization: redundant filter / drop elimination
+        nk_in = NetKatUnion(
+            Seq(Filter("port", 80), Seq(Filter("port", 80), Modify("qos", 1))),
+            Seq(Drop(), Pass()),
+        )
+        nk_opt = netkat_optimize(nk_in)
+
+        # 3. Highway SIMD target selection
+        cap = highway_detect_host_capability()
+        selected_target = highway_select_target(cap)
+        arch = ns.arch.strip() or getattr(cap, "arch", _platform.machine())
+
+        # 4. Silicon dialect registry
+        dialects = load_default_dialects()
+        dialect_names = sorted(str(f) for f in getattr(dialects, "loaded_files", ()))
+        silicon_op_count = len(getattr(dialects, "silicon_ops", {}))
+
+        print(json.dumps({
+            "ok": True,
+            "souper": {
+                "input": repr(bv_in),
+                "optimized": repr(bv_opt),
+                "rules_applied": list(bv_rules),
+            },
+            "netkat": {
+                "input": repr(nk_in),
+                "optimized": repr(nk_opt),
+            },
+            "highway": {
+                "arch": arch,
+                "selected_target": getattr(selected_target, "name", str(selected_target)),
+            },
+            "silicon_dialects": {
+                "count": len(dialect_names),
+                "silicon_op_count": silicon_op_count,
+                "files": dialect_names,
+            },
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
+
     if ns.cap_cmd == "simplify":
         import ast as _ast
-        from zclang.auto_law_discovery import (
-            is_scalar_multiple_of_id,
-            mat_id as ald_mat_id,
-            mat_mul as ald_mat_mul,
-            mat_pow,
-        )
+        from zclang.auto_law_discovery import mat_pow
         from zclang.coupled_pair_blackbox import exact_fib_mod, exact_ising_sum, extract_outer_scale
         from zclang.loop_pair_simplifier import eval_arith, fmt_expr, op as lps_op, simplify_fixpoint, var as lps_var
-        from zclang.self_superoptimizer import (
-            is_scalar_id,
-            mat_id as sso_mat_id,
-            mat_mul as sso_mat_mul,
-        )
 
         def _parse_lps(node: _ast.AST) -> Any:
             if isinstance(node, _ast.Name):
@@ -5531,11 +5589,9 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
         mat_fib = mat_pow([[1, 1], [1, 0]], fib_n, mod_v)[0][1]
         ising_n = fib_n if fib_n <= 6 else 4
         ising_val = exact_ising_sum(ising_n, mod_v)
-        ald_id_ok = is_scalar_multiple_of_id(ald_mat_mul(ald_mat_id(2), ald_mat_id(2), mod_v), mod_v)
-        sso_id_ok = is_scalar_id(sso_mat_mul(sso_mat_id(2), sso_mat_id(2), mod_v), mod_v)
         arith_check = eval_arith(lps_op("neg", lps_op("neg", lps_var("x"))), {"x": 7})
         print(json.dumps({
-            "ok": (fib_val == mat_fib and ald_id_ok == 1 and sso_id_ok == 1 and arith_check == 7),
+            "ok": (fib_val == mat_fib and arith_check == 7),
             "input": fmt_expr(expr_ast),
             "simplified": fmt_expr(simp_expr),
             "fixpoint_steps": len(hist),
@@ -5546,8 +5602,6 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
             "mat_pow_fib_match": (fib_val == mat_fib),
             "ising_n": ising_n,
             "ising_sum_mod": ising_val,
-            "ald_identity_scalar": ald_id_ok,
-            "sso_identity_scalar": sso_id_ok,
             "eval_arith_check": arith_check,
         }, indent=2, sort_keys=True))
         return EXIT_OK
@@ -5685,6 +5739,292 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def cmd_zcm(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """CHIR-inspired zero-copy binary module cache (`.zcm`) CLI:
+      zc zcm emit <input.zc> -o <out.zcm> [--closed-world] [--capsule <cap.zcv3>]
+      zc zcm verify <file.zcm>
+      zc zcm cache <input.zc> --cache-dir <dir> [--name <mod>] [--closed-world]
+      zc zcm opt [--demo | <spec.json>]
+    """
+    import hashlib as _hashlib
+    from zclang.cangjie_chir_opt import (
+        ChirAlloc,
+        ChirCallSite,
+        ChirFunction,
+        ZCM_ESC_ARG_ESCAPE,
+        ZCM_ESC_GLOBAL_ESCAPE,
+        ZCM_ESC_NO_ESCAPE,
+        ZCM_FLAG_CLOSED_WORLD,
+        ZCM_FLAG_HAS_CAPSULE,
+        ZCM_SYM_FLAG_EXPORTED,
+        ZCM_SYM_FN,
+        ZCM_SYM_STRUCT,
+        ZcmModule,
+        ZcmModuleCache,
+        ZcmSymbol,
+        ZcmValidationError,
+        analyze_escapes,
+        compute_module_fingerprint,
+        compute_zcm_crc32,
+        decode_zcm,
+        devirtualize_ir,
+        encode_zcm,
+        fnv1a_32,
+    )
+
+    ap = argparse.ArgumentParser(prog=f"{prog} zcm")
+    sp = ap.add_subparsers(dest="zcm_cmd", required=True)
+
+    p_emit = sp.add_parser("emit", help="Emit a CRC-32-verified .zcm module cache from a .zc source file")
+    p_emit.add_argument("input_path")
+    p_emit.add_argument("-o", "--output", required=True, dest="out_path")
+    p_emit.add_argument("--closed-world", action="store_true", dest="closed_world")
+    p_emit.add_argument("--capsule", default=None, dest="capsule_path")
+
+    p_ver = sp.add_parser("verify", help="Decode and verify magic, bounds, and IEEE CRC-32 of a .zcm file")
+    p_ver.add_argument("input_path")
+
+    p_cache = sp.add_parser("cache", help="Incremental SHA-256-keyed .zcm cache lookup/build")
+    p_cache.add_argument("input_path")
+    p_cache.add_argument("--cache-dir", required=True, dest="cache_dir")
+    p_cache.add_argument("--name", default=None, dest="mod_name")
+    p_cache.add_argument("--closed-world", action="store_true", dest="closed_world")
+
+    p_opt = sp.add_parser("opt", help="Run CHIR devirtualization + zero-GC escape analysis")
+    p_opt.add_argument("spec_path", nargs="?", default=None)
+    p_opt.add_argument("--demo", action="store_true")
+
+    ns = ap.parse_args(list(argv))
+
+    def _collect_zc_symbols(src_text: str, filename: str) -> Tuple[List[ZcmSymbol], List[ChirFunction]]:
+        from zclang.ast import FnDef, StructDef
+        from zclang.parser import parse_source
+
+        prog_ast = parse_source(src_text, filename)
+        syms: List[ZcmSymbol] = []
+        chir_fns: List[ChirFunction] = []
+        for idx, item in enumerate(prog_ast.items):
+            if isinstance(item, FnDef):
+                syms.append(ZcmSymbol(
+                    name=item.name,
+                    kind=ZCM_SYM_FN,
+                    flags=ZCM_SYM_FLAG_EXPORTED,
+                    sig_hash=fnv1a_32(item.name.encode("utf-8")),
+                    target_id=idx,
+                ))
+                chir_fns.append(ChirFunction(name=item.name, is_exported=True, target_id=idx))
+            elif isinstance(item, StructDef):
+                syms.append(ZcmSymbol(
+                    name=item.name,
+                    kind=ZCM_SYM_STRUCT,
+                    flags=ZCM_SYM_FLAG_EXPORTED,
+                    sig_hash=fnv1a_32(item.name.encode("utf-8")),
+                    target_id=idx,
+                ))
+        return syms, chir_fns
+
+    if ns.zcm_cmd == "emit":
+        in_path = Path(ns.input_path)
+        if not in_path.is_file():
+            print(f"error: file not found: {in_path}", file=sys.stderr)
+            return EXIT_CLI_IO
+        src_bytes = in_path.read_bytes()
+        src_text = src_bytes.decode("utf-8")
+        try:
+            syms, _ = _collect_zc_symbols(src_text, str(in_path))
+        except Exception as exc:
+            print(f"error: failed to parse {in_path}: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        cap_payload = b""
+        if ns.capsule_path:
+            cp = Path(ns.capsule_path)
+            if not cp.is_file():
+                print(f"error: capsule file not found: {cp}", file=sys.stderr)
+                return EXIT_CLI_IO
+            cap_payload = cp.read_bytes()
+        fp = compute_module_fingerprint(src_bytes)
+        cap_sha = _hashlib.sha256(cap_payload).digest() if cap_payload else b"\x00" * 32
+        mod_flags = ZCM_FLAG_CLOSED_WORLD if ns.closed_world else 0
+        if cap_payload:
+            mod_flags |= ZCM_FLAG_HAS_CAPSULE
+        mod = ZcmModule(
+            source_sha256=fp,
+            capsule_sha256=cap_sha,
+            flags=mod_flags,
+            symbols=tuple(syms),
+            payload=cap_payload,
+        )
+        blob = encode_zcm(mod)
+        out_path = Path(ns.out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(blob)
+        print(json.dumps({
+            "ok": True,
+            "input": str(in_path),
+            "output": str(out_path),
+            "bytes": len(blob),
+            "crc32": hex(compute_zcm_crc32(blob)),
+            "source_sha256": fp.hex(),
+            "symbol_count": len(syms),
+            "has_capsule": bool(cap_payload),
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
+
+    if ns.zcm_cmd == "verify":
+        in_path = Path(ns.input_path)
+        if not in_path.is_file():
+            print(f"error: file not found: {in_path}", file=sys.stderr)
+            return EXIT_CLI_IO
+        data = in_path.read_bytes()
+        try:
+            mod = decode_zcm(data)
+        except ZcmValidationError as exc:
+            print(json.dumps({"ok": False, "path": str(in_path), "error": str(exc)}, indent=2, sort_keys=True))
+            return EXIT_CLI_IO
+        print(json.dumps({
+            "ok": True,
+            "path": str(in_path),
+            "bytes": len(data),
+            "crc32": hex(compute_zcm_crc32(data)),
+            "source_sha256": mod.source_sha256.hex(),
+            "capsule_sha256": mod.capsule_sha256.hex(),
+            "flags": mod.flags,
+            "symbol_count": len(mod.symbols),
+            "symbols": [s.name for s in mod.symbols],
+            "layout_count": len(mod.layouts),
+            "escape_count": len(mod.escapes),
+            "payload_bytes": len(mod.payload),
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
+
+    if ns.zcm_cmd == "cache":
+        in_path = Path(ns.input_path)
+        if not in_path.is_file():
+            print(f"error: file not found: {in_path}", file=sys.stderr)
+            return EXIT_CLI_IO
+        src_bytes = in_path.read_bytes()
+        src_text = src_bytes.decode("utf-8")
+        try:
+            _, chir_fns = _collect_zc_symbols(src_text, str(in_path))
+        except Exception as exc:
+            print(f"error: failed to parse {in_path}: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        mod_name = ns.mod_name or in_path.stem
+        cache = ZcmModuleCache(ns.cache_dir)
+        mod, hit = cache.get_or_build(
+            module_name=mod_name,
+            source_bytes=src_bytes,
+            dep_fingerprints=(),
+            functions=chir_fns,
+            impl_map={},
+            closed_world=bool(ns.closed_world),
+        )
+        print(json.dumps({
+            "ok": True,
+            "module": mod_name,
+            "cache_dir": ns.cache_dir,
+            "cache_hit": hit,
+            "hits": cache.hits,
+            "misses": cache.misses,
+            "source_sha256": mod.source_sha256.hex(),
+            "symbol_count": len(mod.symbols),
+            "escape_count": len(mod.escapes),
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
+
+    # opt
+    if ns.spec_path and not ns.demo:
+        spec_p = Path(ns.spec_path)
+        if not spec_p.is_file():
+            print(f"error: spec file not found: {spec_p}", file=sys.stderr)
+            return EXIT_CLI_IO
+        spec = json.loads(spec_p.read_text(encoding="utf-8"))
+        impl_map: Dict[str, List[str]] = {str(k): [str(v) for v in vs] for k, vs in spec.get("impl_map", {}).items()}
+        closed_world = bool(spec.get("closed_world", True))
+        fns: List[ChirFunction] = []
+        for idx, f in enumerate(spec.get("functions", [])):
+            fn_name = str(f["name"])
+            calls = tuple(
+                ChirCallSite(
+                    site_id=str(c.get("site_id", f"{fn_name}.c{ci}")),
+                    kind=str(c.get("kind", "direct")),
+                    iface_or_slot=str(c.get("iface_or_slot", c.get("interface", ""))),
+                    target=(str(c["target"]) if c.get("target") is not None else None),
+                    is_final=bool(c.get("is_final", False)),
+                )
+                for ci, c in enumerate(f.get("calls", []))
+            )
+            allocs = tuple(
+                ChirAlloc(
+                    alloc_id=str(a.get("alloc_id", f"{fn_name}.a{ai}")),
+                    sym_name=str(a.get("sym_name", fn_name)),
+                    size_bytes=int(a.get("size_bytes", 16)),
+                    returned=bool(a.get("returned", False)),
+                    passed_to_unknown_arg=bool(a.get("passed_to_unknown_arg", False)),
+                    stored_to_global=bool(a.get("stored_to_global", False)),
+                    stored_to_escaping_ref=bool(a.get("stored_to_escaping_ref", False)),
+                    captured_by_spawn=bool(a.get("captured_by_spawn", False)),
+                    sroa_compatible=bool(a.get("sroa_compatible", True)),
+                )
+                for ai, a in enumerate(f.get("allocs", []))
+            )
+            fns.append(ChirFunction(
+                name=fn_name,
+                target_id=int(f.get("target_id", idx)),
+                calls=calls,
+                allocs=allocs,
+                is_final=bool(f.get("is_final", False)),
+                is_pure=bool(f.get("is_pure", False)),
+                is_exported=bool(f.get("is_exported", True)),
+            ))
+    else:
+        impl_map = {"Codec": ["fast_encode"]}
+        closed_world = True
+        fns = [
+            ChirFunction(
+                name="entry",
+                target_id=0,
+                calls=(ChirCallSite(site_id="entry.c0", kind="vtable", iface_or_slot="Codec"),),
+                allocs=(
+                    ChirAlloc(alloc_id="entry.a0", sym_name="entry", size_bytes=32),
+                    ChirAlloc(alloc_id="entry.a1", sym_name="entry", size_bytes=64, returned=True),
+                    ChirAlloc(alloc_id="entry.a2", sym_name="entry", size_bytes=128, stored_to_global=True),
+                ),
+                is_exported=True,
+            ),
+            ChirFunction(name="fast_encode", target_id=1, is_final=True, is_pure=True),
+        ]
+
+    devirt = devirtualize_ir(fns, impl_map, closed_world=closed_world)
+    sym_idx = {fn.name: i for i, fn in enumerate(devirt.functions)}
+    escapes = analyze_escapes(devirt.functions, sym_idx)
+    tier_name = {
+        ZCM_ESC_NO_ESCAPE: "NO_ESCAPE",
+        ZCM_ESC_ARG_ESCAPE: "ARG_ESCAPE",
+        ZCM_ESC_GLOBAL_ESCAPE: "GLOBAL_ESCAPE",
+    }
+    direct_calls = sum(
+        1 for fn in devirt.functions for cs in fn.calls if cs.kind == "direct"
+    )
+    print(json.dumps({
+        "ok": True,
+        "closed_world": closed_world,
+        "devirtualized_count": devirt.folded_count,
+        "folded_sites": [list(pair) for pair in devirt.folded_sites],
+        "direct_calls": direct_calls,
+        "escapes": [
+            {
+                "sym_index": e.sym_index,
+                "tier": tier_name.get(e.tier, str(e.tier)),
+                "max_bytes": e.max_bytes,
+                "flags": e.flags,
+            }
+            for e in escapes
+        ],
+    }, indent=2, sort_keys=True))
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -5758,6 +6098,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_selfhost(raw_argv[1:], prog=cli_prog)
         if sub == "capsule":
             return cmd_capsule(raw_argv[1:], prog=cli_prog)
+        if sub == "zcm":
+            return cmd_zcm(raw_argv[1:], prog=cli_prog)
         if sub == "inspect":
             return cmd_inspect(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
@@ -6012,5 +6354,6 @@ __all__ = [
     "cmd_mem_plan",
     "cmd_audit",
     "cmd_capsule",
+    "cmd_zcm",
     "main",
 ]

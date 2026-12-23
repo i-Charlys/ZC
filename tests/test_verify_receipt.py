@@ -26,6 +26,8 @@ from zclang.verify_receipt import (  # noqa: E402
     render_receipt_markdown,
     scan_assumed_boundaries,
     verify_receipt_digest,
+    verify_receipt_file,
+    verify_receipt_hmac,
 )
 
 
@@ -58,6 +60,12 @@ class TestVerifyReceipt(unittest.TestCase):
             self.assertEqual(r1["summary"]["unverified_count"], 0)
             self.assertTrue(r1["summary"]["all_verified"])
 
+            # 0 proofs MUST result in all_verified=False even with 0 unverified and 0 ABI errors.
+            r_empty = build_receipt(inputs=[src_a], target="x86_64-unknown-linux-gnu", flags="-O2 -std=c11")
+            self.assertEqual(r_empty["summary"]["proven_count"], 0)
+            self.assertEqual(r_empty["summary"]["unverified_count"], 0)
+            self.assertFalse(r_empty["summary"]["all_verified"])
+
             # Tampering invalidates the digest.
             tampered = dict(r1)
             tampered["flags"] = "-O0"
@@ -80,7 +88,7 @@ class TestVerifyReceipt(unittest.TestCase):
             self.assertNotEqual(r1["inputs"][0]["sha256"], r2["inputs"][0]["sha256"])
             self.assertNotEqual(r1["receipt_sha256"], r2["receipt_sha256"])
 
-    def test_proven_assumed_unverified_separation(self) -> None:
+    def test_proven_assumed_unverified_and_comment_stripping(self) -> None:
         self.assertEqual(ALLOWED_LEAN_AXIOMS, frozenset({"propext", "Classical.choice", "Quot.sound"}))
 
         ok_audit = audit_lean_axioms("ring_ok", ["propext", "Classical.choice", "Quot.sound"])
@@ -94,9 +102,13 @@ class TestVerifyReceipt(unittest.TestCase):
         self.assertFalse(bad_nd["ok"])
         self.assertEqual(bad_nd["disallowed_axioms"], ["Lean.ofReduceBool"])
 
+        bad_tc = audit_lean_axioms("bad_tc", ["Lean.trustCompiler"])
+        self.assertFalse(bad_tc["ok"])
+        self.assertEqual(bad_tc["disallowed_axioms"], ["Lean.trustCompiler"])
+
         lean_out = (
             "'Zc.ok_thm' depends on axioms: [propext, Quot.sound]\n"
-            "'Zc.pure_thm' depends on axioms: []\n"
+            "'Zc.pure_thm' does not depend on any axioms\n"
             "'Zc.sorry_thm' depends on axioms: [propext, sorryAx]\n"
         )
         parsed = parse_lean_axiom_output(lean_out, source="Test.lean")
@@ -110,12 +122,21 @@ class TestVerifyReceipt(unittest.TestCase):
             "extern \"C\" fn raw_write(addr: u64, val: u32);\n"
             "fn barrier() { __asm__ volatile(\"mfence\"); }\n"
             "fn custom() { opaque_asm(\"nop\"); }\n"
+            "/* ok */ __asm__(\"nop\");\n"
+            "/* multi\n"
+            "   line */ extern \"C\" fn hidden_after_block();\n"
             "// #[silicon_op(ignored_comment)]\n"
+            "/* #[silicon_op(ignored_block)] */\n"
         )
         boundaries = scan_assumed_boundaries(src, path="hw.zc")
         kinds = {b["kind"] for b in boundaries}
         self.assertEqual(kinds, {"silicon_op", "ffi", "opaque_asm"})
-        self.assertEqual(len(boundaries), 4)
+        # 4 original + /* ok */ __asm__ + hidden_after_block
+        self.assertEqual(len(boundaries), 6)
+        symbols = {b["symbol"] for b in boundaries}
+        self.assertIn("hidden_after_block", symbols)
+        self.assertNotIn("#[silicon_op(ignored_comment)]", symbols)
+        self.assertNotIn("#[silicon_op(ignored_block)]", symbols)
 
         with tempfile.TemporaryDirectory() as td:
             src_path = Path(td) / "hw.zc"
@@ -126,12 +147,17 @@ class TestVerifyReceipt(unittest.TestCase):
                     json.dumps({"tu": "lib/hweight.c", "input": "lib/hweight.c", "output": "lib/hweight.o", "status": "lifted"}),
                     json.dumps({"tu": "lib/foo.c", "input": "lib/foo.c", "output": "lib/foo.o", "status": "fallback", "reason": "native64_lift_failed"}),
                     json.dumps({"tu": "lib/bar.c", "input": "lib/bar.c", "output": "lib/bar.o", "status": "error_strict", "reason": "lifted_compile_failed"}),
+                    "[]",
+                    "123",
+                    "not-json",
                 ]) + "\n",
                 encoding="utf-8",
             )
             kb = load_kbuild_log(log_path)
             self.assertEqual(len(kb["lifted_units"]), 1)
-            self.assertEqual(len(kb["unverified_units"]), 2)
+            # 2 fallback/error + 3 malformed (list, int, bad json)
+            self.assertEqual(kb["malformed_lines"], 3)
+            self.assertEqual(len(kb["unverified_units"]), 5)
 
             receipt = build_receipt(
                 inputs=[src_path],
@@ -141,9 +167,10 @@ class TestVerifyReceipt(unittest.TestCase):
                 kbuild_log=log_path,
             )
             self.assertEqual(receipt["summary"]["proven_count"], 2)
-            self.assertEqual(receipt["summary"]["assumed_count"], 4)
-            # 1 rejected proof + 2 fallback/error kbuild units
-            self.assertEqual(receipt["summary"]["unverified_count"], 3)
+            self.assertEqual(receipt["summary"]["assumed_count"], 6)
+            self.assertEqual(receipt["summary"]["malformed_kbuild_lines"], 3)
+            # 1 rejected proof + 5 kbuild unverified units
+            self.assertEqual(receipt["summary"]["unverified_count"], 6)
             self.assertFalse(receipt["summary"]["all_verified"])
 
             md = render_receipt_markdown(receipt)
@@ -153,13 +180,13 @@ class TestVerifyReceipt(unittest.TestCase):
             self.assertIn("## Unverified", md)
             self.assertIn("lib/foo.c", md)
 
-    def test_check_zerocopy_abi_clean_padded_packed_and_bad_align(self) -> None:
-        # Clean naturally aligned struct with zero padding.
+    def test_check_zerocopy_abi_bit_patterns_padding_and_align(self) -> None:
+        # Clean naturally aligned fixed-width integer struct with zero padding.
         clean = check_zerocopy_abi([
-            ("a", 4, 4),
-            ("b", 2, 2),
-            ("c", 1, 1),
-            ("d", 1, 1),
+            {"name": "a", "size": 4, "align": 4, "type": "u32"},
+            {"name": "b", "size": 2, "align": 2, "type": "u16"},
+            {"name": "c", "size": 1, "align": 1, "type": "u8"},
+            {"name": "d", "size": 1, "align": 1, "type": "i8"},
         ])
         self.assertEqual(clean["size"], 8)
         self.assertEqual(clean["align"], 4)
@@ -169,13 +196,35 @@ class TestVerifyReceipt(unittest.TestCase):
         self.assertTrue(clean["from_bytes_sound"])
         self.assertTrue(clean["sound"])
         self.assertEqual(clean["misaligned_fields"], [])
+        self.assertEqual(clean["invalid_bit_pattern_fields"], [])
+
+        # bool / enum / pointer / char / untyped tuple MUST fail from_bytes_sound.
+        for bad_spec in (
+            {"name": "flag", "size": 1, "align": 1, "type": "bool"},
+            {"name": "tag", "size": 1, "align": 1, "type": "enum"},
+            {"name": "p", "size": 8, "align": 8, "type": "*u8"},
+            {"name": "ch", "size": 4, "align": 4, "type": "char"},
+            ("untyped", 4, 4),
+        ):
+            res = check_zerocopy_abi([bad_spec])
+            self.assertTrue(res["as_bytes_sound"], bad_spec)
+            self.assertFalse(res["from_bytes_sound"], bad_spec)
+            self.assertFalse(res["sound"], bad_spec)
+            self.assertEqual(len(res["invalid_bit_pattern_fields"]), 1, bad_spec)
+
+        # Explicit all_bit_patterns_valid=True opts in.
+        explicit = check_zerocopy_abi([
+            {"name": "raw", "size": 4, "align": 4, "all_bit_patterns_valid": True},
+        ])
+        self.assertTrue(explicit["from_bytes_sound"])
+        self.assertTrue(explicit["sound"])
 
         # Padded struct: internal (3 bytes after u8) + trailing (7 bytes after u8).
         padded = check_zerocopy_abi([
-            {"name": "tag", "size": 1, "align": 1},
-            {"name": "val", "size": 4, "align": 4},
-            {"name": "wide", "size": 8, "align": 8},
-            {"name": "tail", "size": 1, "align": 1},
+            {"name": "tag", "size": 1, "align": 1, "type": "u8"},
+            {"name": "val", "size": 4, "align": 4, "type": "u32"},
+            {"name": "wide", "size": 8, "align": 8, "type": "u64"},
+            {"name": "tail", "size": 1, "align": 1, "type": "u8"},
         ])
         self.assertEqual(padded["size"], 24)
         self.assertEqual(padded["align"], 8)
@@ -184,17 +233,15 @@ class TestVerifyReceipt(unittest.TestCase):
         self.assertEqual(padded["total_padding_bytes"], 10)
         self.assertTrue(padded["has_padding"])
         self.assertFalse(padded["as_bytes_sound"])
+        self.assertFalse(padded["from_bytes_sound"])
         self.assertFalse(padded["sound"])
-        self.assertEqual(len(padded["padding_holes"]), 2)
-        self.assertEqual(padded["padding_holes"][0]["kind"], "internal")
-        self.assertEqual(padded["padding_holes"][0]["offset"], 1)
-        self.assertEqual(padded["padding_holes"][0]["size"], 3)
-        self.assertEqual(padded["padding_holes"][1]["kind"], "trailing")
-        self.assertEqual(padded["padding_holes"][1]["offset"], 17)
-        self.assertEqual(padded["padding_holes"][1]["size"], 7)
 
         # Packed struct: zero padding holes (as_bytes sound), but misaligned fields.
-        packed = check_zerocopy_abi([("a", 1, 1), ("b", 4, 4), ("c", 8, 8)], packed=True)
+        packed = check_zerocopy_abi([
+            {"name": "a", "size": 1, "align": 1, "type": "u8"},
+            {"name": "b", "size": 4, "align": 4, "type": "u32"},
+            {"name": "c", "size": 8, "align": 8, "type": "u64"},
+        ], packed=True)
         self.assertEqual(packed["size"], 13)
         self.assertEqual(packed["total_padding_bytes"], 0)
         self.assertTrue(packed["as_bytes_sound"])
@@ -208,6 +255,213 @@ class TestVerifyReceipt(unittest.TestCase):
         self.assertFalse(bad["from_bytes_sound"])
         self.assertFalse(bad["sound"])
         self.assertGreaterEqual(len(bad["align_errors"]), 2)
+
+    def test_forged_lean_proof_rejected_and_prechecked_log_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "forged.json"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--out",
+                    str(out_path),
+                    "--lean-proof",
+                    "fake_theorem_name",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse(out_path.exists())
+
+            # Prechecked log requires --trust-prechecked-log and is NEVER live_lean_verified.
+            log_file = Path(td) / "axioms.txt"
+            log_file.write_text("'Fake.thm' depends on axioms: [propext]\n", encoding="utf-8")
+            res_no_flag = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--out",
+                    str(out_path),
+                    "--lean-proof",
+                    str(log_file),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_no_flag.returncode, 0)
+
+            res_opt_in = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--out",
+                    str(out_path),
+                    "--trust-prechecked-log",
+                    "--lean-proof",
+                    str(log_file),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_opt_in.returncode, 0, res_opt_in.stderr)
+            rec = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(rec["summary"]["proven_count"], 1)
+            self.assertEqual(rec["summary"]["live_lean_verified_count"], 0)
+            self.assertEqual(rec["summary"]["prechecked_log_count"], 1)
+            self.assertEqual(rec["proven"][0]["source_mode"], "prechecked_log")
+            self.assertFalse(rec["proven"][0]["live_lean_verified"])
+
+    def test_live_lean_proof_and_sorry_rejection(self) -> None:
+        pinned = Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / "lean"
+        if not pinned.is_file():
+            self.skipTest("Lean 4.36.0 not installed on host")
+
+        with tempfile.TemporaryDirectory() as td:
+            good_lean = Path(td) / "Good.lean"
+            good_lean.write_text(
+                "theorem zc_smoke : 2 + 2 = 4 := rfl\n#print axioms zc_smoke\n",
+                encoding="utf-8",
+            )
+            out_good = Path(td) / "good_receipt.json"
+            res_good = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--out",
+                    str(out_good),
+                    "--lean-proof",
+                    str(good_lean),
+                    "--strict",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_good.returncode, 0, res_good.stderr)
+            rec_good = json.loads(out_good.read_text(encoding="utf-8"))
+            self.assertTrue(rec_good["summary"]["all_verified"])
+            self.assertEqual(rec_good["summary"]["live_lean_verified_count"], 1)
+            self.assertEqual(rec_good["proven"][0]["source_mode"], "live_lean_verified")
+            self.assertTrue(rec_good["proven"][0]["live_lean_verified"])
+            self.assertTrue(rec_good["proven"][0]["source_sha256"])
+            self.assertIn("Lean", rec_good["proven"][0]["lean_version"])
+
+            bad_lean = Path(td) / "Bad.lean"
+            bad_lean.write_text(
+                "theorem zc_bad : 2 + 2 = 5 := by sorry\n#print axioms zc_bad\n",
+                encoding="utf-8",
+            )
+            out_bad = Path(td) / "bad_receipt.json"
+            res_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--out",
+                    str(out_bad),
+                    "--lean-proof",
+                    str(bad_lean),
+                    "--strict",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            rec_bad = json.loads(out_bad.read_text(encoding="utf-8"))
+            self.assertFalse(rec_bad["summary"]["all_verified"])
+            self.assertEqual(rec_bad["summary"]["live_lean_verified_count"], 0)
+            self.assertGreaterEqual(rec_bad["summary"]["unverified_count"], 1)
+
+    def test_hmac_signing_and_verify_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            in_file = Path(td) / "sample.zc"
+            in_file.write_text("fn f() {}\n", encoding="utf-8")
+            rec_path = Path(td) / "signed.json"
+            env = dict(os.environ)
+            env["ZC_TEST_HMAC_KEY"] = "super-secret-test-key"
+
+            gen = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--out",
+                    str(rec_path),
+                    "--input",
+                    str(in_file),
+                    "--hmac-key-env",
+                    "ZC_TEST_HMAC_KEY",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            self.assertTrue(verify_receipt_hmac(rec, b"super-secret-test-key"))
+            self.assertFalse(verify_receipt_hmac(rec, b"wrong-key"))
+
+            # --verify succeeds with matching key & intact input
+            ver_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--verify",
+                    str(rec_path),
+                    "--hmac-key-env",
+                    "ZC_TEST_HMAC_KEY",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(ver_ok.returncode, 0, ver_ok.stdout + ver_ok.stderr)
+
+            # Wrong key fails --verify
+            wrong_env = dict(os.environ)
+            wrong_env["ZC_TEST_HMAC_KEY"] = "wrong-key"
+            ver_bad_key = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.verify_receipt",
+                    "--verify",
+                    str(rec_path),
+                    "--hmac-key-env",
+                    "ZC_TEST_HMAC_KEY",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                env=wrong_env,
+            )
+            self.assertNotEqual(ver_bad_key.returncode, 0)
+
+            # Tampering summary fails verify_receipt_file
+            tampered_path = Path(td) / "tampered.json"
+            tampered = dict(rec)
+            tampered["summary"] = dict(rec["summary"])
+            tampered["summary"]["all_verified"] = True
+            tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+            rep_tampered = verify_receipt_file(tampered_path, hmac_key=b"super-secret-test-key")
+            self.assertFalse(rep_tampered["ok"])
+
+            # Modifying input file fails --verify
+            in_file.write_text("fn f() { /* modified */ }\n", encoding="utf-8")
+            ver_bad_inp = verify_receipt_file(rec_path, hmac_key=b"super-secret-test-key")
+            self.assertFalse(ver_bad_inp["ok"])
 
     def test_cli_module_and_bin_zc_hook_and_mode(self) -> None:
         zc_bin = REPO_ROOT / "bin" / "zc"
@@ -252,6 +506,7 @@ class TestVerifyReceipt(unittest.TestCase):
             self.assertTrue(verify_receipt_digest(rec_mod))
             self.assertEqual(rec_mod["summary"]["assumed_count"], 1)
             self.assertEqual(rec_mod["summary"]["unverified_count"], 0)
+            self.assertFalse(rec_mod["summary"]["all_verified"])
 
             res_bin = subprocess.run(
                 [

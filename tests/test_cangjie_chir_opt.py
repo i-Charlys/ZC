@@ -229,6 +229,10 @@ class TestCangjieChirOpt(unittest.TestCase):
                 ],
                 check=True,
             )
+            # First run the C11 self-test suite.
+            subprocess.run([bin_path], capture_output=True, text=True, check=True)
+
+            # Direct Python `encode_zcm` output must pass hardened C11 validation.
             blob = encode_zcm(self._sample_module())
             with open(zcm_path, "wb") as f:
                 f.write(blob)
@@ -238,7 +242,7 @@ class TestCangjieChirOpt(unittest.TestCase):
             self.assertIn("SYM dot kind=1", proc.stdout)
             self.assertIn("SYM scratch kind=1", proc.stdout)
 
-            # Corrupt a byte and verify C11 rejects it.
+            # Corrupt a byte and verify C11 rejects it (CRC mismatch = status 9).
             bad_path = os.path.join(tmpdir, "bad.zcm")
             corrupted = bytearray(blob)
             corrupted[-1] ^= 0x40
@@ -247,6 +251,34 @@ class TestCangjieChirOpt(unittest.TestCase):
             bad_proc = subprocess.run([bin_path, bad_path], capture_output=True, text=True)
             self.assertNotEqual(bad_proc.returncode, 0)
             self.assertIn("INVALID status=9", bad_proc.stderr)
+
+            # Overlapping sections (layouts_off == symbols_off) must be rejected (status 14).
+            ov_path = os.path.join(tmpdir, "overlap.zcm")
+            overlap = bytearray(blob)
+            sym_off = struct.unpack_from("<I", overlap, 80)[0]
+            struct.pack_into("<I", overlap, 88, sym_off)
+            struct.pack_into("<I", overlap, ZCM_CRC_OFFSET, compute_zcm_crc32(bytes(overlap)))
+            with open(ov_path, "wb") as f:
+                f.write(overlap)
+            ov_proc = subprocess.run([bin_path, ov_path], capture_output=True, text=True)
+            self.assertNotEqual(ov_proc.returncode, 0)
+            self.assertIn("INVALID status=14", ov_proc.stderr)
+            with self.assertRaises(ZcmValidationError):
+                decode_zcm(bytes(overlap))
+
+            # Missing NUL terminator must be rejected by both Python and C11.
+            nonul_path = os.path.join(tmpdir, "nonul.zcm")
+            nonul = bytearray(blob)
+            str_off = struct.unpack_from("<I", nonul, 104)[0]
+            nonul[str_off + 3] = ord("X")
+            struct.pack_into("<I", nonul, ZCM_CRC_OFFSET, compute_zcm_crc32(bytes(nonul)))
+            with open(nonul_path, "wb") as f:
+                f.write(nonul)
+            nonul_proc = subprocess.run([bin_path, nonul_path], capture_output=True, text=True)
+            self.assertNotEqual(nonul_proc.returncode, 0)
+            self.assertIn("INVALID status=13", nonul_proc.stderr)
+            with self.assertRaises(ZcmValidationError):
+                decode_zcm(bytes(nonul))
 
 
 if __name__ == "__main__":

@@ -290,6 +290,61 @@ fn main() -> i32 {
         self.assertTrue(any("pick" in n for n in fn_names), fn_names)
         self.assertIn("main", fn_names)
 
+    def test_zc_zcm_cli_roundtrip_and_capsule_optimize_and_audit_tiers(self) -> None:
+        # 1. `zc zcm` real CLI round-trip: emit -> verify -> cache (miss then hit) -> opt --demo
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            zf = tdp / "mod_demo.zc"
+            zcm_out = tdp / "mod_demo.zcm"
+            cache_dir = tdp / "zcm_cache"
+            zf.write_text("struct Pair { a: i32, b: i32 }\nfn add_one(x: i32) -> i32 { return x + 1i32 }\n", encoding="utf-8")
+
+            em = subprocess.run([str(ZC_BIN), "zcm", "emit", str(zf), "-o", str(zcm_out), "--closed-world"], capture_output=True, text=True)
+            self.assertEqual(em.returncode, 0, em.stdout + em.stderr)
+            em_j = json.loads(em.stdout)
+            self.assertTrue(em_j["ok"])
+            self.assertEqual(em_j["symbol_count"], 2)
+
+            ver = subprocess.run([str(ZC_BIN), "zcm", "verify", str(zcm_out)], capture_output=True, text=True)
+            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+            ver_j = json.loads(ver.stdout)
+            self.assertTrue(ver_j["ok"])
+            self.assertEqual(sorted(ver_j["symbols"]), ["Pair", "add_one"])
+
+            c1 = subprocess.run([str(ZC_BIN), "zcm", "cache", str(zf), "--cache-dir", str(cache_dir)], capture_output=True, text=True)
+            self.assertEqual(c1.returncode, 0, c1.stdout + c1.stderr)
+            self.assertFalse(json.loads(c1.stdout)["cache_hit"])
+
+            c2 = subprocess.run([str(ZC_BIN), "zcm", "cache", str(zf), "--cache-dir", str(cache_dir)], capture_output=True, text=True)
+            self.assertEqual(c2.returncode, 0, c2.stdout + c2.stderr)
+            self.assertTrue(json.loads(c2.stdout)["cache_hit"])
+
+            opt = subprocess.run([str(ZC_BIN), "zcm", "opt", "--demo"], capture_output=True, text=True)
+            self.assertEqual(opt.returncode, 0, opt.stdout + opt.stderr)
+            opt_j = json.loads(opt.stdout)
+            self.assertTrue(opt_j["ok"])
+            self.assertEqual(opt_j["devirtualized_count"], 1)
+
+        # 2. `zc capsule optimize --demo` exercises google_harvest_opt + silicon_dialect
+        copt = subprocess.run([str(ZC_BIN), "capsule", "optimize", "--demo"], capture_output=True, text=True)
+        self.assertEqual(copt.returncode, 0, copt.stdout + copt.stderr)
+        copt_j = json.loads(copt.stdout)
+        self.assertTrue(copt_j["ok"])
+        self.assertIn("mul_pow2_to_shl", copt_j["souper"]["rules_applied"])
+        self.assertGreater(copt_j["silicon_dialects"]["silicon_op_count"], 0)
+
+        # 3. `zc capsule audit` reports honest module_tiers
+        aud = subprocess.run([str(ZC_BIN), "capsule", "audit"], capture_output=True, text=True)
+        aud_j = json.loads(aud.stdout)
+        self.assertIn("module_tiers", aud_j)
+        for tier in ("core_compiler", "cli_wired", "experimental_standalone"):
+            self.assertIn(tier, aud_j["module_tiers"])
+        self.assertIn("cangjie_chir_opt", aud_j["module_tiers"]["cli_wired"])
+
+        # 4. Dummy audit-gaming `_ = (load_default_dialects, ...)` line removed from driver.py
+        driver_src = (ZC_ROOT / "zclang" / "driver.py").read_text(encoding="utf-8")
+        self.assertNotIn("_ = (load_default_dialects, souper_optimize, netkat_optimize, highway_select_target)", driver_src)
+
 
 if __name__ == "__main__":
     unittest.main()

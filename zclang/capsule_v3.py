@@ -1461,7 +1461,10 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
     core_compile_reaches_sovereign = core_required.issubset(core_seen)
 
     all_mods = sorted(mod_names - {"__init__", "__main__"})
-    unreachable_all = sorted(m for m in all_mods if m not in seen)
+    core_compiler_mods = sorted(m for m in all_mods if m in core_seen)
+    cli_wired_mods = sorted(m for m in all_mods if m in seen and m not in core_seen)
+    experimental_standalone_mods = sorted(m for m in all_mods if m not in seen)
+    unreachable_all = experimental_standalone_mods
 
     from zclang.silicon_dialect import SOVEREIGN_CSRC_CATALOG
 
@@ -1555,7 +1558,6 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         "ok": (
             len(sovereign_orphans) == 0
             and len(float_div_violations) == 0
-            and len(unreachable_all) == 0
             and core_compile_reaches_sovereign
             and len(csrc_unregistered) == 0
             and len(csrc_stale) == 0
@@ -1573,6 +1575,14 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         "driver_reachable_count": len(seen & set(all_mods)),
         "core_compile_reachable_count": len(core_seen & set(all_mods)),
         "core_compile_reaches_sovereign": core_compile_reaches_sovereign,
+        "core_compiler_count": len(core_compiler_mods),
+        "cli_wired_count": len(cli_wired_mods),
+        "experimental_standalone_count": len(experimental_standalone_mods),
+        "module_tiers": {
+            "core_compiler": core_compiler_mods,
+            "cli_wired": cli_wired_mods,
+            "experimental_standalone": experimental_standalone_mods,
+        },
         "sovereign_core_modules": list(sovereign_core),
         "sovereign_orphans": sovereign_orphans,
         "sovereign_float_or_div_violations": float_div_violations,

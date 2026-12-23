@@ -33,6 +33,7 @@ extern "C" {
 /* Module flags */
 #define ZC_ZCM_FLAG_CLOSED_WORLD    ((uint16_t)(1u << 0))
 #define ZC_ZCM_FLAG_HAS_CAPSULE     ((uint16_t)(1u << 1))
+#define ZC_ZCM_HEADER_FLAGS_MASK    ((uint16_t)(ZC_ZCM_FLAG_CLOSED_WORLD | ZC_ZCM_FLAG_HAS_CAPSULE))
 
 /* Symbol kinds */
 #define ZC_ZCM_SYM_FN               UINT32_C(1)
@@ -46,12 +47,18 @@ extern "C" {
 #define ZC_ZCM_SYM_FLAG_PURE        UINT32_C(1u << 2)
 #define ZC_ZCM_SYM_FLAG_INLINE_HINT UINT32_C(1u << 3)
 #define ZC_ZCM_SYM_FLAG_SINGLE_IMPL UINT32_C(1u << 4)
+#define ZC_ZCM_SYM_FLAGS_MASK \
+    (ZC_ZCM_SYM_FLAG_EXPORTED | ZC_ZCM_SYM_FLAG_FINAL | ZC_ZCM_SYM_FLAG_PURE | \
+     ZC_ZCM_SYM_FLAG_INLINE_HINT | ZC_ZCM_SYM_FLAG_SINGLE_IMPL)
 
 /* Layout repr flags */
 #define ZC_ZCM_LAYOUT_REPR_C        UINT32_C(1u << 0)
 #define ZC_ZCM_LAYOUT_PACKED        UINT32_C(1u << 1)
 #define ZC_ZCM_LAYOUT_TRIVIAL_COPY  UINT32_C(1u << 2)
 #define ZC_ZCM_LAYOUT_NO_RAW_PTR    UINT32_C(1u << 3)
+#define ZC_ZCM_LAYOUT_REPR_FLAGS_MASK \
+    (ZC_ZCM_LAYOUT_REPR_C | ZC_ZCM_LAYOUT_PACKED | \
+     ZC_ZCM_LAYOUT_TRIVIAL_COPY | ZC_ZCM_LAYOUT_NO_RAW_PTR)
 
 /* Escape analysis allocation tiers (Zero-GC) */
 #define ZC_ZCM_ESC_NO_ESCAPE        UINT32_C(0) /* Stack / SROA */
@@ -60,6 +67,7 @@ extern "C" {
 
 #define ZC_ZCM_ESC_FLAG_SROA_OK     UINT32_C(1u << 0)
 #define ZC_ZCM_ESC_FLAG_ZERO_LEAK   UINT32_C(1u << 1)
+#define ZC_ZCM_ESC_FLAGS_MASK       (ZC_ZCM_ESC_FLAG_SROA_OK | ZC_ZCM_ESC_FLAG_ZERO_LEAK)
 
 /* Validation status codes */
 typedef enum ZcZcmStatus {
@@ -76,7 +84,8 @@ typedef enum ZcZcmStatus {
     ZC_ZCM_ERR_BAD_SYMBOL     = 10,
     ZC_ZCM_ERR_BAD_LAYOUT     = 11,
     ZC_ZCM_ERR_BAD_ESCAPE     = 12,
-    ZC_ZCM_ERR_BAD_STRING     = 13
+    ZC_ZCM_ERR_BAD_STRING     = 13,
+    ZC_ZCM_ERR_OVERLAP        = 14
 } ZcZcmStatus;
 
 /* On-disk / zero-copy layout structs (read via memcpy; never cast raw ptrs). */
@@ -164,7 +173,8 @@ static inline void zc_zcm_write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24u) & 0xFFu);
 }
 
-/* Overflow-safe range check: off >= min_off and off + count * elem_size <= total_len. */
+/* Overflow-safe range check: empty section must have off == 0; non-empty must satisfy
+ * off >= min_off and off + count * elem_size <= total_len. */
 static inline int zc_zcm_range_ok(
     uint32_t off,
     uint32_t count,
@@ -173,7 +183,7 @@ static inline int zc_zcm_range_ok(
     size_t   total_len
 ) {
     if (count == 0u) {
-        return (size_t)off <= total_len ? 1 : 0;
+        return off == 0u ? 1 : 0;
     }
     if (elem_size == 0u) {
         return 0;
@@ -192,10 +202,32 @@ static inline int zc_zcm_range_ok(
 }
 
 static inline int zc_zcm_str_range_ok(uint32_t off, uint32_t len, uint32_t strtab_size) {
-    if (off > strtab_size) {
+    if (off >= strtab_size) {
         return 0;
     }
-    return len <= (strtab_size - off) ? 1 : 0;
+    return len < (strtab_size - off) ? 1 : 0;
+}
+
+/* Verify [off, off + len) lies inside strtab, has NO interior NULs, and has a
+ * terminating '\0' byte at strtab[off + len]. */
+static inline int zc_zcm_str_valid_cstr(
+    const uint8_t *buf,
+    uint32_t strtab_off,
+    uint32_t strtab_size,
+    uint32_t off,
+    uint32_t len
+) {
+    if (buf == NULL || !zc_zcm_str_range_ok(off, len, strtab_size)) {
+        return 0;
+    }
+    const uint8_t *s = buf + (size_t)strtab_off + (size_t)off;
+    if (s[len] != 0u) {
+        return 0;
+    }
+    if (len > 0u && memchr(s, 0, (size_t)len) != NULL) {
+        return 0;
+    }
+    return 1;
 }
 
 /* Standard IEEE 802.3 CRC-32 (bitwise, zero global mutable state). */
@@ -298,13 +330,15 @@ static inline ZcZcmStatus zc_zcm_validate(const uint8_t *buf, size_t buf_len, Zc
     if ((size_t)h.total_size != buf_len) {
         return ZC_ZCM_ERR_BAD_SIZE;
     }
-    if (h.section_align != 8u || h.reserved != 0u) {
+    if (h.section_align != 8u || h.reserved != 0u ||
+        (h.flags & (uint16_t)~ZC_ZCM_HEADER_FLAGS_MASK) != 0u) {
         return ZC_ZCM_ERR_BAD_RESERVED;
     }
-    if ((h.symbols_off & 7u) != 0u ||
-        (h.layouts_off & 7u) != 0u ||
-        (h.escapes_off & 7u) != 0u ||
-        (h.payload_off & 7u) != 0u) {
+    if ((h.symbols_count != 0u && (h.symbols_off & 7u) != 0u) ||
+        (h.layouts_count != 0u && (h.layouts_off & 7u) != 0u) ||
+        (h.escapes_count != 0u && (h.escapes_off & 7u) != 0u) ||
+        (h.strtab_size   != 0u && (h.strtab_off  & 7u) != 0u) ||
+        (h.payload_size  != 0u && (h.payload_off & 7u) != 0u)) {
         return ZC_ZCM_ERR_BAD_ALIGN;
     }
 
@@ -324,6 +358,42 @@ static inline ZcZcmStatus zc_zcm_validate(const uint8_t *buf, size_t buf_len, Zc
         return ZC_ZCM_ERR_OOB_RANGE;
     }
 
+    /* Enforce pairwise disjointness across all non-empty sections. */
+    struct { uint64_t start; uint64_t end; } spans[5];
+    size_t nspans = 0u;
+    if (h.symbols_count != 0u) {
+        spans[nspans].start = (uint64_t)h.symbols_off;
+        spans[nspans].end   = (uint64_t)h.symbols_off + (uint64_t)h.symbols_count * (uint64_t)ZC_ZCM_SYMBOL_SIZE;
+        nspans++;
+    }
+    if (h.layouts_count != 0u) {
+        spans[nspans].start = (uint64_t)h.layouts_off;
+        spans[nspans].end   = (uint64_t)h.layouts_off + (uint64_t)h.layouts_count * (uint64_t)ZC_ZCM_LAYOUT_SIZE;
+        nspans++;
+    }
+    if (h.escapes_count != 0u) {
+        spans[nspans].start = (uint64_t)h.escapes_off;
+        spans[nspans].end   = (uint64_t)h.escapes_off + (uint64_t)h.escapes_count * (uint64_t)ZC_ZCM_ESCAPE_SIZE;
+        nspans++;
+    }
+    if (h.strtab_size != 0u) {
+        spans[nspans].start = (uint64_t)h.strtab_off;
+        spans[nspans].end   = (uint64_t)h.strtab_off + (uint64_t)h.strtab_size;
+        nspans++;
+    }
+    if (h.payload_size != 0u) {
+        spans[nspans].start = (uint64_t)h.payload_off;
+        spans[nspans].end   = (uint64_t)h.payload_off + (uint64_t)h.payload_size;
+        nspans++;
+    }
+    for (size_t i = 0u; i < nspans; ++i) {
+        for (size_t j = i + 1u; j < nspans; ++j) {
+            if (spans[i].start < spans[j].end && spans[j].start < spans[i].end) {
+                return ZC_ZCM_ERR_OVERLAP;
+            }
+        }
+    }
+
     uint32_t expected_crc = zc_zcm_compute_crc32(buf, buf_len);
     if (h.crc32 != expected_crc) {
         return ZC_ZCM_ERR_BAD_CRC;
@@ -335,18 +405,37 @@ static inline ZcZcmStatus zc_zcm_validate(const uint8_t *buf, size_t buf_len, Zc
         if (s.kind < ZC_ZCM_SYM_FN || s.kind > ZC_ZCM_SYM_TRAIT_IMPL) {
             return ZC_ZCM_ERR_BAD_SYMBOL;
         }
-        if (!zc_zcm_str_range_ok(s.name_off, s.name_len, h.strtab_size)) {
+        if ((s.flags & ~ZC_ZCM_SYM_FLAGS_MASK) != 0u) {
+            return ZC_ZCM_ERR_BAD_SYMBOL;
+        }
+        if (!zc_zcm_str_valid_cstr(buf, h.strtab_off, h.strtab_size, s.name_off, s.name_len)) {
             return ZC_ZCM_ERR_BAD_STRING;
+        }
+        const uint8_t *name_i = buf + (size_t)h.strtab_off + (size_t)s.name_off;
+        for (uint32_t j = 0; j < i; ++j) {
+            _Alignas(8) ZcZcmSymbolEntry prev;
+            zc_zcm_read_symbol(buf, h.symbols_off, j, &prev);
+            if (prev.name_len == s.name_len &&
+                memcmp(buf + (size_t)h.strtab_off + (size_t)prev.name_off, name_i, (size_t)s.name_len) == 0) {
+                return ZC_ZCM_ERR_BAD_SYMBOL;
+            }
         }
     }
 
     for (uint32_t i = 0; i < h.layouts_count; ++i) {
         _Alignas(8) ZcZcmLayoutEntry l;
         zc_zcm_read_layout(buf, h.layouts_off, i, &l);
+        if ((l.repr_flags & ~ZC_ZCM_LAYOUT_REPR_FLAGS_MASK) != 0u) {
+            return ZC_ZCM_ERR_BAD_LAYOUT;
+        }
         if (l.align_bytes == 0u || (l.align_bytes & (l.align_bytes - 1u)) != 0u) {
             return ZC_ZCM_ERR_BAD_LAYOUT;
         }
-        if (!zc_zcm_str_range_ok(l.name_off, l.name_len, h.strtab_size)) {
+        if ((l.repr_flags & ZC_ZCM_LAYOUT_PACKED) == 0u &&
+            (l.size_bytes % l.align_bytes) != 0u) {
+            return ZC_ZCM_ERR_BAD_LAYOUT;
+        }
+        if (!zc_zcm_str_valid_cstr(buf, h.strtab_off, h.strtab_size, l.name_off, l.name_len)) {
             return ZC_ZCM_ERR_BAD_STRING;
         }
     }
@@ -354,8 +443,16 @@ static inline ZcZcmStatus zc_zcm_validate(const uint8_t *buf, size_t buf_len, Zc
     for (uint32_t i = 0; i < h.escapes_count; ++i) {
         _Alignas(8) ZcZcmEscapeEntry e;
         zc_zcm_read_escape(buf, h.escapes_off, i, &e);
-        if (e.sym_index >= h.symbols_count || e.tier > ZC_ZCM_ESC_GLOBAL_ESCAPE) {
+        if (e.sym_index >= h.symbols_count || e.tier > ZC_ZCM_ESC_GLOBAL_ESCAPE ||
+            (e.flags & ~ZC_ZCM_ESC_FLAGS_MASK) != 0u) {
             return ZC_ZCM_ERR_BAD_ESCAPE;
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            _Alignas(8) ZcZcmEscapeEntry prev;
+            zc_zcm_read_escape(buf, h.escapes_off, j, &prev);
+            if (prev.sym_index == e.sym_index) {
+                return ZC_ZCM_ERR_BAD_ESCAPE;
+            }
         }
     }
 
@@ -367,15 +464,20 @@ static inline ZcZcmStatus zc_zcm_validate(const uint8_t *buf, size_t buf_len, Zc
     return ZC_ZCM_OK;
 }
 
-static inline int zc_zcm_fingerprint_matches(const ZcZcmView *view, const uint8_t source_sha256[32]) {
-    if (view == NULL || source_sha256 == NULL) {
+static inline int zc_zcm_fingerprint_matches(
+    const ZcZcmView *view,
+    const uint8_t source_sha256[32],
+    const uint8_t capsule_sha256[32]
+) {
+    if (view == NULL || source_sha256 == NULL || capsule_sha256 == NULL) {
         return 0;
     }
-    return memcmp(view->hdr.source_sha256, source_sha256, 32u) == 0 ? 1 : 0;
+    return (memcmp(view->hdr.source_sha256, source_sha256, 32u) == 0 &&
+            memcmp(view->hdr.capsule_sha256, capsule_sha256, 32u) == 0) ? 1 : 0;
 }
 
 static inline int zc_zcm_get_symbol(const ZcZcmView *view, uint32_t idx, ZcZcmSymbolEntry *out) {
-    if (view == NULL || out == NULL || idx >= view->hdr.symbols_count) {
+    if (view == NULL || view->buf == NULL || out == NULL || idx >= view->hdr.symbols_count) {
         return 0;
     }
     zc_zcm_read_symbol(view->buf, view->hdr.symbols_off, idx, out);
@@ -383,7 +485,7 @@ static inline int zc_zcm_get_symbol(const ZcZcmView *view, uint32_t idx, ZcZcmSy
 }
 
 static inline int zc_zcm_get_layout(const ZcZcmView *view, uint32_t idx, ZcZcmLayoutEntry *out) {
-    if (view == NULL || out == NULL || idx >= view->hdr.layouts_count) {
+    if (view == NULL || view->buf == NULL || out == NULL || idx >= view->hdr.layouts_count) {
         return 0;
     }
     zc_zcm_read_layout(view->buf, view->hdr.layouts_off, idx, out);
@@ -391,10 +493,28 @@ static inline int zc_zcm_get_layout(const ZcZcmView *view, uint32_t idx, ZcZcmLa
 }
 
 static inline int zc_zcm_get_escape(const ZcZcmView *view, uint32_t idx, ZcZcmEscapeEntry *out) {
-    if (view == NULL || out == NULL || idx >= view->hdr.escapes_count) {
+    if (view == NULL || view->buf == NULL || out == NULL || idx >= view->hdr.escapes_count) {
         return 0;
     }
     zc_zcm_read_escape(view->buf, view->hdr.escapes_off, idx, out);
+    return 1;
+}
+
+static inline int zc_zcm_get_string_slice(
+    const ZcZcmView *view,
+    uint32_t name_off,
+    uint32_t name_len,
+    const char **out_ptr,
+    uint32_t *out_len
+) {
+    if (view == NULL || view->buf == NULL || out_ptr == NULL || out_len == NULL) {
+        return 0;
+    }
+    if (!zc_zcm_str_valid_cstr(view->buf, view->hdr.strtab_off, view->hdr.strtab_size, name_off, name_len)) {
+        return 0;
+    }
+    *out_ptr = (const char *)(view->buf + (size_t)view->hdr.strtab_off + (size_t)name_off);
+    *out_len = name_len;
     return 1;
 }
 
@@ -403,10 +523,12 @@ static inline const char *zc_zcm_get_string(
     uint32_t name_off,
     uint32_t name_len
 ) {
-    if (view == NULL || !zc_zcm_str_range_ok(name_off, name_len, view->hdr.strtab_size)) {
+    const char *ptr = NULL;
+    uint32_t len = 0u;
+    if (!zc_zcm_get_string_slice(view, name_off, name_len, &ptr, &len)) {
         return NULL;
     }
-    return (const char *)(view->buf + (size_t)view->hdr.strtab_off + (size_t)name_off);
+    return ptr;
 }
 
 #ifdef __cplusplus

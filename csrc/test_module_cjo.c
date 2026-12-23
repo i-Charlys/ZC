@@ -17,6 +17,9 @@ static size_t build_sample_zcm(uint8_t *out, size_t cap) {
     uint32_t l0 = (uint32_t)strlen(s0);
     uint32_t l1 = (uint32_t)strlen(s1);
     uint32_t l2 = (uint32_t)strlen(s2);
+    uint32_t o0 = 0u;
+    uint32_t o1 = o0 + l0 + 1u;
+    uint32_t o2 = o1 + l1 + 1u;
 
     uint32_t sym_off = ZC_ZCM_HEADER_SIZE;
     uint32_t sym_cnt = 3u;
@@ -25,7 +28,7 @@ static size_t build_sample_zcm(uint8_t *out, size_t cap) {
     uint32_t esc_off = test_align8(lay_off + lay_cnt * ZC_ZCM_LAYOUT_SIZE);
     uint32_t esc_cnt = 2u;
     uint32_t str_off = test_align8(esc_off + esc_cnt * ZC_ZCM_ESCAPE_SIZE);
-    uint32_t str_sz  = l0 + l1 + l2;
+    uint32_t str_sz  = o2 + l2 + 1u;
     uint32_t pay_off = test_align8(str_off + str_sz);
     uint32_t pay_sz  = 4u;
     uint32_t total   = pay_off + pay_sz;
@@ -35,7 +38,7 @@ static size_t build_sample_zcm(uint8_t *out, size_t cap) {
 
     /* Symbols */
     uint8_t *sp = out + sym_off;
-    zc_zcm_write_u32_le(sp + 0u,  0u);
+    zc_zcm_write_u32_le(sp + 0u,  o0);
     zc_zcm_write_u32_le(sp + 4u,  l0);
     zc_zcm_write_u32_le(sp + 8u,  ZC_ZCM_SYM_FN);
     zc_zcm_write_u32_le(sp + 12u, ZC_ZCM_SYM_FLAG_EXPORTED | ZC_ZCM_SYM_FLAG_FINAL | ZC_ZCM_SYM_FLAG_PURE);
@@ -43,7 +46,7 @@ static size_t build_sample_zcm(uint8_t *out, size_t cap) {
     zc_zcm_write_u32_le(sp + 20u, 42u);
 
     sp += ZC_ZCM_SYMBOL_SIZE;
-    zc_zcm_write_u32_le(sp + 0u,  l0);
+    zc_zcm_write_u32_le(sp + 0u,  o1);
     zc_zcm_write_u32_le(sp + 4u,  l1);
     zc_zcm_write_u32_le(sp + 8u,  ZC_ZCM_SYM_STRUCT);
     zc_zcm_write_u32_le(sp + 12u, ZC_ZCM_SYM_FLAG_EXPORTED);
@@ -51,7 +54,7 @@ static size_t build_sample_zcm(uint8_t *out, size_t cap) {
     zc_zcm_write_u32_le(sp + 20u, 0u);
 
     sp += ZC_ZCM_SYMBOL_SIZE;
-    zc_zcm_write_u32_le(sp + 0u,  l0 + l1);
+    zc_zcm_write_u32_le(sp + 0u,  o2);
     zc_zcm_write_u32_le(sp + 4u,  l2);
     zc_zcm_write_u32_le(sp + 8u,  ZC_ZCM_SYM_FN);
     zc_zcm_write_u32_le(sp + 12u, ZC_ZCM_SYM_FLAG_SINGLE_IMPL);
@@ -60,7 +63,7 @@ static size_t build_sample_zcm(uint8_t *out, size_t cap) {
 
     /* Layout */
     uint8_t *lp = out + lay_off;
-    zc_zcm_write_u32_le(lp + 0u,  l0);
+    zc_zcm_write_u32_le(lp + 0u,  o1);
     zc_zcm_write_u32_le(lp + 4u,  l1);
     zc_zcm_write_u32_le(lp + 8u,  16u);
     zc_zcm_write_u32_le(lp + 12u, 16u);
@@ -80,10 +83,10 @@ static size_t build_sample_zcm(uint8_t *out, size_t cap) {
     zc_zcm_write_u32_le(ep + 8u,  256u);
     zc_zcm_write_u32_le(ep + 12u, ZC_ZCM_ESC_FLAG_ZERO_LEAK);
 
-    /* String table */
-    memcpy(out + str_off, s0, l0);
-    memcpy(out + str_off + l0, s1, l1);
-    memcpy(out + str_off + l0 + l1, s2, l2);
+    /* String table (NUL-terminated entries) */
+    memcpy(out + str_off + o0, s0, l0 + 1u);
+    memcpy(out + str_off + o1, s1, l1 + 1u);
+    memcpy(out + str_off + o2, s2, l2 + 1u);
 
     /* Payload */
     const uint8_t payload[4] = {0xDEu, 0xADu, 0xBEu, 0xEFu};
@@ -183,16 +186,29 @@ static void run_unit_tests(void) {
     assert(view.hdr.layouts_count == 1u);
     assert(view.hdr.escapes_count == 2u);
 
-    uint8_t sha[32];
-    for (size_t i = 0; i < 32u; ++i) sha[i] = (uint8_t)(i + 1u);
-    assert(zc_zcm_fingerprint_matches(&view, sha) == 1);
+    uint8_t sha[32], cap_sha[32];
+    for (size_t i = 0; i < 32u; ++i) {
+        sha[i] = (uint8_t)(i + 1u);
+        cap_sha[i] = (uint8_t)(0xA0u + i);
+    }
+    assert(zc_zcm_fingerprint_matches(&view, sha, cap_sha) == 1);
     sha[0] ^= 1u;
-    assert(zc_zcm_fingerprint_matches(&view, sha) == 0);
+    assert(zc_zcm_fingerprint_matches(&view, sha, cap_sha) == 0);
+    sha[0] ^= 1u;
+    cap_sha[31] ^= 1u;
+    assert(zc_zcm_fingerprint_matches(&view, sha, cap_sha) == 0);
 
     ZcZcmSymbolEntry s0;
     assert(zc_zcm_get_symbol(&view, 0u, &s0) == 1);
     assert(s0.target_id == 42u);
-    assert(memcmp(zc_zcm_get_string(&view, s0.name_off, s0.name_len), "vec_dot", 7u) == 0);
+    const char *s0_ptr = NULL;
+    uint32_t s0_len = 0u;
+    assert(zc_zcm_get_string_slice(&view, s0.name_off, s0.name_len, &s0_ptr, &s0_len) == 1);
+    assert(s0_len == 7u && memcmp(s0_ptr, "vec_dot", 7u) == 0 && s0_ptr[s0_len] == '\0');
+    ZcZcmView null_view = view;
+    null_view.buf = NULL;
+    assert(zc_zcm_get_string_slice(&null_view, s0.name_off, s0.name_len, &s0_ptr, &s0_len) == 0);
+    assert(zc_zcm_get_string(&null_view, s0.name_off, s0.name_len) == NULL);
 
     ZcZcmLayoutEntry l0;
     assert(zc_zcm_get_layout(&view, 0u, &l0) == 1);
@@ -270,6 +286,87 @@ static void run_unit_tests(void) {
     zc_zcm_write_u32_le(bad + sym_off + 8u, 99u);
     zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
     assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_SYMBOL);
+
+    /* Reject overlapping sections (layouts_off == symbols_off). */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + 88u, view.hdr.symbols_off);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_OVERLAP);
+
+    /* Reject unaligned strtab_off when non-empty. */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + 104u, view.hdr.strtab_off + 1u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_ALIGN);
+
+    /* Reject non-zero offset for empty payload section. */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + 116u, 0u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_OOB_RANGE);
+
+    /* Reject non-empty section offset < 128. */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + 112u, 64u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_OOB_RANGE);
+
+    /* Reject missing NUL terminator and interior NUL in strtab. */
+    memcpy(bad, buf, len);
+    bad[view.hdr.strtab_off + 7u] = 'X';
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_STRING);
+
+    memcpy(bad, buf, len);
+    bad[view.hdr.strtab_off + 3u] = '\0';
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_STRING);
+
+    /* Reject unknown flag bits in header, symbol, layout, escape. */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u16_le(bad + 6u, 0x8000u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_RESERVED);
+
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + sym_off + 12u, 0x8000u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_SYMBOL);
+
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + lay_off + 20u, 0x8000u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_LAYOUT);
+
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + esc_off + 12u, 0x8000u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_ESCAPE);
+
+    /* Reject duplicate symbol name. */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + sym_off + ZC_ZCM_SYMBOL_SIZE + 0u, 0u);
+    zc_zcm_write_u32_le(bad + sym_off + ZC_ZCM_SYMBOL_SIZE + 4u, 7u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_SYMBOL);
+
+    /* Reject duplicate escape entry for same sym_index. */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + esc_off + ZC_ZCM_ESCAPE_SIZE + 0u, 0u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_ESCAPE);
+
+    /* Reject non-packed layout with size_bytes % align_bytes != 0, allow when packed. */
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + lay_off + 8u, 20u);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_ERR_BAD_LAYOUT);
+
+    memcpy(bad, buf, len);
+    zc_zcm_write_u32_le(bad + lay_off + 8u, 20u);
+    zc_zcm_write_u32_le(bad + lay_off + 20u, ZC_ZCM_LAYOUT_REPR_C | ZC_ZCM_LAYOUT_PACKED);
+    zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
+    assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_OK);
 
     printf("test_module_cjo: ALL PASSED\n");
 }

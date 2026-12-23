@@ -128,6 +128,7 @@ sh("make tinyconfig", cwd=linux_dir)
 cfg_flags = (
     "--enable CONFIG_64BIT "
     "--enable CONFIG_SMP "
+    "--enable CONFIG_ACPI "
     "--enable CONFIG_PRINTK "
     "--enable CONFIG_EARLY_PRINTK "
     "--enable CONFIG_BUG "
@@ -153,9 +154,18 @@ cfg_flags = (
     "--enable CONFIG_EVENTFD "
     "--enable CONFIG_SHMEM "
     "--enable CONFIG_INOTIFY_USER "
+    "--enable CONFIG_CGROUPS "
+    "--enable CONFIG_NAMESPACES "
+    "--enable CONFIG_NET "
+    "--enable CONFIG_UNIX "
+    "--enable CONFIG_INET "
     "--enable CONFIG_BLOCK "
     "--enable CONFIG_BLK_DEV_LOOP "
+    "--enable CONFIG_SCSI "
+    "--enable CONFIG_BLK_DEV_SR "
+    "--enable CONFIG_ATA "
     "--enable CONFIG_EXT4_FS "
+    "--enable CONFIG_MISC_FILESYSTEMS "
     "--enable CONFIG_SQUASHFS "
     "--enable CONFIG_SQUASHFS_ZSTD "
     "--enable CONFIG_SQUASHFS_XZ "
@@ -164,10 +174,13 @@ cfg_flags = (
     "--enable CONFIG_ISO9660_FS "
     "--enable CONFIG_FUSE_FS "
     "--enable CONFIG_PCI "
+    "--enable CONFIG_USB "
+    "--enable CONFIG_USB_HID "
     "--enable CONFIG_VIRTIO_MENU "
     "--enable CONFIG_VIRTIO "
     "--enable CONFIG_VIRTIO_PCI "
     "--enable CONFIG_VIRTIO_BLK "
+    "--enable CONFIG_VIRTIO_NET "
     "--enable CONFIG_VIRTIO_CONSOLE "
     "--enable CONFIG_VIRTIO_INPUT "
     "--enable CONFIG_INPUT "
@@ -317,7 +330,7 @@ except subprocess.TimeoutExpired:
 boot_sec = round(time.time() - t_boot, 2)
 q_out = q_out or ""
 Path("/tmp/qemu_boot.log").write_text(q_out, encoding="utf-8")
-boot_ok = "[ZC_CACHYOS_DESKTOP_BOOT_OK]" in q_out
+boot_ok = ("[ZC_CACHYOS_DESKTOP_BOOT_OK]" in q_out) and (qp.returncode == 0) and (not q_to)
 print(f"QEMU boot ({boot_sec}s, rc={qp.returncode}, timed_out={q_to}): boot_ok={boot_ok}", flush=True)
 
 # 8. Summarize telemetry + generate Anneal receipt
@@ -350,8 +363,11 @@ sh(
 )
 
 kcfg_keys = (
-    "CONFIG_CACHY", "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3", "CONFIG_DRM_VIRTIO_GPU",
-    "CONFIG_DRM_SIMPLEDRM", "CONFIG_SQUASHFS", "CONFIG_OVERLAY_FS", "CONFIG_ISO9660_FS",
+    "CONFIG_CACHY", "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3", "CONFIG_ACPI", "CONFIG_UNIX",
+    "CONFIG_NET", "CONFIG_INET", "CONFIG_DRM_VIRTIO_GPU", "CONFIG_DRM_SIMPLEDRM",
+    "CONFIG_SQUASHFS", "CONFIG_SQUASHFS_ZSTD", "CONFIG_OVERLAY_FS", "CONFIG_ISO9660_FS",
+    "CONFIG_CGROUPS", "CONFIG_NAMESPACES", "CONFIG_USB", "CONFIG_USB_HID",
+    "CONFIG_SCSI", "CONFIG_BLK_DEV_SR", "CONFIG_ATA",
     "CONFIG_VIRTIO_BLK", "CONFIG_VIRTIO_NET", "CONFIG_VIRTIO_INPUT", "CONFIG_LOCALVERSION",
 )
 kcfg_report = {

@@ -1,7 +1,6 @@
 param(
     [ValidateSet("plasma", "zc-shell")]
     [string]$Mode = "plasma",
-    [switch]$UseZcKernel,
     [string]$IsoPath = "",
     [int]$MemoryMB = 4096,
     [int]$Cpus = 4,
@@ -73,15 +72,7 @@ $ArgsList = @(
     "-boot", "d"
 )
 
-if ($UseZcKernel) {
-    if (-not (Test-Path $BzImage)) {
-        Write-Host "bzImage absent: $BzImage" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "Note: le Live ISO CachyOS officiel contient son propre initramfs; lancement standard du Live ISO avec virtio-gpu." -ForegroundColor Yellow
-    Write-Host "Pour booter directement le noyau hybride ZC: .\launch_cachyos_plasma_qemu.ps1 -Mode zc-shell" -ForegroundColor Yellow
-}
-
-Write-Host "Lancement de CachyOS Desktop (KDE Plasma 6) dans QEMU ($Accel, ${MemoryMB} MiB, $Cpus vCPU)..." -ForegroundColor Cyan
+Write-Host "Lancement de l'ISO officielle CachyOS Desktop (KDE Plasma 6, noyau stock CachyOS) dans QEMU ($Accel, ${MemoryMB} MiB, $Cpus vCPU)..." -ForegroundColor Cyan
+Write-Host "Pour booter le noyau hybride ZC (bzImage + initramfs_zc_shell.cpio.gz): .\launch_cachyos_plasma_qemu.ps1 -Mode zc-shell" -ForegroundColor DarkGray
 & $Qemu.Source @ArgsList
 exit $LASTEXITCODE

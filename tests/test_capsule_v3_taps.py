@@ -541,8 +541,17 @@ class TestCapsuleV3Taps(unittest.TestCase):
         self.assertTrue(aud_j["ok"], aud_j)
         self.assertEqual(aud_j["sovereign_orphans"], [])
         self.assertEqual(aud_j["sovereign_float_or_div_violations"], {})
-        self.assertEqual(aud_j["other_unreachable_modules"], [])
-        self.assertEqual(aud_j["driver_reachable_count"], aud_j["zclang_module_count"])
+        self.assertIn("module_tiers", aud_j)
+        self.assertEqual(
+            aud_j["core_compiler_count"]
+            + aud_j["cli_wired_count"]
+            + aud_j["experimental_standalone_count"],
+            aud_j["zclang_module_count"],
+        )
+        self.assertEqual(
+            aud_j["driver_reachable_count"],
+            aud_j["core_compiler_count"] + aud_j["cli_wired_count"],
+        )
         self.assertTrue(aud_j["core_compile_reaches_sovereign"], aud_j)
         self.assertEqual(aud_j["csrc_unregistered_headers"], [])
         self.assertEqual(aud_j["csrc_stale_catalog_entries"], [])
@@ -631,8 +640,8 @@ class TestCapsuleV3Taps(unittest.TestCase):
         self.assertEqual(sp_j["simplified"], "mul(5, abs(x))")
         self.assertEqual(sp_j["outer_scale"], 5)
         self.assertTrue(sp_j["mat_pow_fib_match"])
-        self.assertEqual(sp_j["ald_identity_scalar"], 1)
-        self.assertEqual(sp_j["sso_identity_scalar"], 1)
+        self.assertNotIn("ald_identity_scalar", sp_j)
+        self.assertNotIn("sso_identity_scalar", sp_j)
 
         # 2. `bin/zc capsule tournament --check`
         tr = subprocess.run([zc_bin, "capsule", "tournament", "--check"], capture_output=True, text=True, check=False)

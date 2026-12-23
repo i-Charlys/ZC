@@ -160,12 +160,31 @@ class ZcmValidationError(ValueError):
     """Raised when a `.zcm` binary buffer fails structural or CRC validation."""
 
 
+_HEADER_FLAGS_MASK = ZCM_FLAG_CLOSED_WORLD | ZCM_FLAG_HAS_CAPSULE
+_SYM_FLAGS_MASK = (
+    ZCM_SYM_FLAG_EXPORTED
+    | ZCM_SYM_FLAG_FINAL
+    | ZCM_SYM_FLAG_PURE
+    | ZCM_SYM_FLAG_INLINE_HINT
+    | ZCM_SYM_FLAG_SINGLE_IMPL
+)
+_LAYOUT_REPR_FLAGS_MASK = (
+    ZCM_LAYOUT_REPR_C
+    | ZCM_LAYOUT_PACKED
+    | ZCM_LAYOUT_TRIVIAL_COPY
+    | ZCM_LAYOUT_NO_RAW_PTR
+)
+_ESC_FLAGS_MASK = ZCM_ESC_FLAG_SROA_OK | ZCM_ESC_FLAG_ZERO_LEAK
+
+
 def encode_zcm(mod: ZcmModule) -> bytes:
     """Encode a `ZcmModule` into a byte-compatible `.zcm` binary image."""
     if len(mod.source_sha256) != 32:
         raise ValueError("source_sha256 must be 32 bytes")
     if len(mod.capsule_sha256) != 32:
         raise ValueError("capsule_sha256 must be 32 bytes")
+    if mod.flags & ~_HEADER_FLAGS_MASK:
+        raise ValueError(f"unknown header flag bits: {mod.flags:#x}")
 
     strtab = bytearray()
     str_cache: Dict[str, Tuple[int, int]] = {}
@@ -174,16 +193,25 @@ def encode_zcm(mod: ZcmModule) -> bytes:
         if s in str_cache:
             return str_cache[s]
         raw = s.encode("utf-8")
+        if b"\x00" in raw:
+            raise ValueError(f"string contains interior NUL byte: {s!r}")
         off = len(strtab)
         strtab.extend(raw)
+        strtab.append(0)
         entry = (off, len(raw))
         str_cache[s] = entry
         return entry
 
     sym_bytes = bytearray()
+    seen_sym_names: set[str] = set()
     for sym in mod.symbols:
         if sym.kind < ZCM_SYM_FN or sym.kind > ZCM_SYM_TRAIT_IMPL:
             raise ValueError(f"invalid symbol kind: {sym.kind}")
+        if sym.flags & ~_SYM_FLAGS_MASK:
+            raise ValueError(f"unknown symbol flag bits: {sym.flags:#x}")
+        if sym.name in seen_sym_names:
+            raise ValueError(f"duplicate symbol name: {sym.name!r}")
+        seen_sym_names.add(sym.name)
         off, slen = intern(sym.name)
         sig = sym.sig_hash if sym.sig_hash else fnv1a_32(sym.name.encode("utf-8"))
         sym_bytes.extend(
@@ -192,8 +220,14 @@ def encode_zcm(mod: ZcmModule) -> bytes:
 
     lay_bytes = bytearray()
     for lay in mod.layouts:
+        if lay.repr_flags & ~_LAYOUT_REPR_FLAGS_MASK:
+            raise ValueError(f"unknown layout repr flags: {lay.repr_flags:#x}")
         if not _is_pow2(lay.align_bytes):
             raise ValueError(f"layout alignment must be power of two, got {lay.align_bytes}")
+        if not (lay.repr_flags & ZCM_LAYOUT_PACKED) and (lay.size_bytes % lay.align_bytes) != 0:
+            raise ValueError(
+                f"non-packed layout {lay.name!r} size {lay.size_bytes} not a multiple of align {lay.align_bytes}"
+            )
         off, slen = intern(lay.name)
         lay_bytes.extend(
             _LAYOUT_STRUCT.pack(
@@ -202,27 +236,47 @@ def encode_zcm(mod: ZcmModule) -> bytes:
         )
 
     esc_bytes = bytearray()
+    seen_esc_syms: set[int] = set()
     for esc in mod.escapes:
         if esc.sym_index < 0 or esc.sym_index >= len(mod.symbols):
             raise ValueError(f"escape sym_index out of range: {esc.sym_index}")
         if esc.tier < ZCM_ESC_NO_ESCAPE or esc.tier > ZCM_ESC_GLOBAL_ESCAPE:
             raise ValueError(f"invalid escape tier: {esc.tier}")
+        if esc.flags & ~_ESC_FLAGS_MASK:
+            raise ValueError(f"unknown escape flag bits: {esc.flags:#x}")
+        if esc.sym_index in seen_esc_syms:
+            raise ValueError(f"duplicate escape entry for sym_index: {esc.sym_index}")
+        seen_esc_syms.add(esc.sym_index)
         esc_bytes.extend(_ESCAPE_STRUCT.pack(esc.sym_index, esc.tier, esc.max_bytes, esc.flags))
 
-    sym_off = ZCM_HEADER_SIZE
-    lay_off = _align8(sym_off + len(sym_bytes))
-    esc_off = _align8(lay_off + len(lay_bytes))
-    str_off = _align8(esc_off + len(esc_bytes))
-    pay_off = _align8(str_off + len(strtab))
-    total_size = pay_off + len(mod.payload)
+    cursor = ZCM_HEADER_SIZE
+
+    def place(data: bytes | bytearray) -> int:
+        nonlocal cursor
+        if not data:
+            return 0
+        cursor = _align8(cursor)
+        off = cursor
+        cursor += len(data)
+        return off
+
+    sym_off = place(sym_bytes)
+    lay_off = place(lay_bytes)
+    esc_off = place(esc_bytes)
+    str_off = place(strtab)
+    pay_off = place(mod.payload)
+    total_size = cursor
 
     buf = bytearray(total_size)
-    buf[sym_off : sym_off + len(sym_bytes)] = sym_bytes
-    buf[lay_off : lay_off + len(lay_bytes)] = lay_bytes
-    buf[esc_off : esc_off + len(esc_bytes)] = esc_bytes
-    buf[str_off : str_off + len(strtab)] = strtab
-    if mod.payload:
-        buf[pay_off : pay_off + len(mod.payload)] = mod.payload
+    for off, sec in (
+        (sym_off, sym_bytes),
+        (lay_off, lay_bytes),
+        (esc_off, esc_bytes),
+        (str_off, strtab),
+        (pay_off, mod.payload),
+    ):
+        if sec:
+            buf[off : off + len(sec)] = sec
 
     flags = mod.flags
     if mod.payload or mod.capsule_sha256 != b"\x00" * 32:
@@ -257,7 +311,7 @@ def encode_zcm(mod: ZcmModule) -> bytes:
 
 def _range_ok(off: int, count: int, elem_size: int, total_len: int) -> bool:
     if count == 0:
-        return 0 <= off <= total_len
+        return off == 0
     if elem_size <= 0 or off < ZCM_HEADER_SIZE:
         return False
     span = count * elem_size
@@ -297,9 +351,15 @@ def decode_zcm(data: bytes) -> ZcmModule:
         raise ZcmValidationError("bad version")
     if total_size != len(data):
         raise ZcmValidationError("total_size mismatch")
-    if section_align != ZCM_SECTION_ALIGN or reserved != 0:
-        raise ZcmValidationError("bad section_align or reserved field")
-    if (sym_off & 7) or (lay_off & 7) or (esc_off & 7) or (pay_off & 7):
+    if section_align != ZCM_SECTION_ALIGN or reserved != 0 or (flags & ~_HEADER_FLAGS_MASK):
+        raise ZcmValidationError("bad section_align, flags, or reserved field")
+    if (
+        (sym_cnt and (sym_off & 7))
+        or (lay_cnt and (lay_off & 7))
+        or (esc_cnt and (esc_off & 7))
+        or (str_sz and (str_off & 7))
+        or (pay_sz and (pay_off & 7))
+    ):
         raise ZcmValidationError("unaligned section offset")
 
     if not (
@@ -311,25 +371,53 @@ def decode_zcm(data: bytes) -> ZcmModule:
     ):
         raise ZcmValidationError("section range out of bounds")
 
+    spans: List[Tuple[int, int]] = []
+    if sym_cnt:
+        spans.append((sym_off, sym_off + sym_cnt * ZCM_SYMBOL_SIZE))
+    if lay_cnt:
+        spans.append((lay_off, lay_off + lay_cnt * ZCM_LAYOUT_SIZE))
+    if esc_cnt:
+        spans.append((esc_off, esc_off + esc_cnt * ZCM_ESCAPE_SIZE))
+    if str_sz:
+        spans.append((str_off, str_off + str_sz))
+    if pay_sz:
+        spans.append((pay_off, pay_off + pay_sz))
+    for i in range(len(spans)):
+        for j in range(i + 1, len(spans)):
+            if spans[i][0] < spans[j][1] and spans[j][0] < spans[i][1]:
+                raise ZcmValidationError("overlapping sections")
+
     expected_crc = compute_zcm_crc32(data)
     if crc_field != expected_crc:
         raise ZcmValidationError("CRC-32 mismatch")
 
     def read_str(off: int, slen: int) -> str:
-        if off > str_sz or slen > str_sz - off:
+        if off >= str_sz or slen >= str_sz - off:
             raise ZcmValidationError("string range out of bounds")
-        return data[str_off + off : str_off + off + slen].decode("utf-8")
+        start = str_off + off
+        end = start + slen
+        if data[end] != 0:
+            raise ZcmValidationError("string missing NUL terminator")
+        raw = data[start:end]
+        if b"\x00" in raw:
+            raise ZcmValidationError("string contains interior NUL")
+        return raw.decode("utf-8")
 
     symbols: List[ZcmSymbol] = []
+    seen_sym_names: set[str] = set()
     for i in range(sym_cnt):
         n_off, n_len, kind, s_flags, sig_hash, target_id = _SYMBOL_STRUCT.unpack_from(
             data, sym_off + i * ZCM_SYMBOL_SIZE
         )
-        if kind < ZCM_SYM_FN or kind > ZCM_SYM_TRAIT_IMPL:
-            raise ZcmValidationError("invalid symbol kind")
+        if kind < ZCM_SYM_FN or kind > ZCM_SYM_TRAIT_IMPL or (s_flags & ~_SYM_FLAGS_MASK):
+            raise ZcmValidationError("invalid symbol kind or flags")
+        name = read_str(n_off, n_len)
+        if name in seen_sym_names:
+            raise ZcmValidationError("duplicate symbol name")
+        seen_sym_names.add(name)
         symbols.append(
             ZcmSymbol(
-                name=read_str(n_off, n_len),
+                name=name,
                 kind=kind,
                 flags=s_flags,
                 sig_hash=sig_hash,
@@ -342,8 +430,10 @@ def decode_zcm(data: bytes) -> ZcmModule:
         n_off, n_len, sz, align, fc, rflags = _LAYOUT_STRUCT.unpack_from(
             data, lay_off + i * ZCM_LAYOUT_SIZE
         )
-        if not _is_pow2(align):
-            raise ZcmValidationError("layout align must be power of two")
+        if (rflags & ~_LAYOUT_REPR_FLAGS_MASK) or not _is_pow2(align):
+            raise ZcmValidationError("invalid layout flags or alignment")
+        if not (rflags & ZCM_LAYOUT_PACKED) and (sz % align) != 0:
+            raise ZcmValidationError("non-packed layout size not aligned")
         layouts.append(
             ZcmLayout(
                 name=read_str(n_off, n_len),
@@ -355,12 +445,16 @@ def decode_zcm(data: bytes) -> ZcmModule:
         )
 
     escapes: List[ZcmEscapeSummary] = []
+    seen_esc_syms: set[int] = set()
     for i in range(esc_cnt):
         s_idx, tier, max_b, e_flags = _ESCAPE_STRUCT.unpack_from(
             data, esc_off + i * ZCM_ESCAPE_SIZE
         )
-        if s_idx >= sym_cnt or tier > ZCM_ESC_GLOBAL_ESCAPE:
+        if s_idx >= sym_cnt or tier > ZCM_ESC_GLOBAL_ESCAPE or (e_flags & ~_ESC_FLAGS_MASK):
             raise ZcmValidationError("invalid escape entry")
+        if s_idx in seen_esc_syms:
+            raise ZcmValidationError("duplicate escape entry")
+        seen_esc_syms.add(s_idx)
         escapes.append(ZcmEscapeSummary(sym_index=s_idx, tier=tier, max_bytes=max_b, flags=e_flags))
 
     payload = data[pay_off : pay_off + pay_sz] if pay_sz > 0 else b""
