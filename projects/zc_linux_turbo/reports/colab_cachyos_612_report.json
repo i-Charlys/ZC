@@ -1,0 +1,491 @@
+{
+  "repo": "https://github.com/CachyOS/linux.git",
+  "branch": "6.12/cachy",
+  "commit_sha": "671807e559481f8d0f545fc4db57987c3b702c7d",
+  "last_commit_subject": "ADIOS v1.5.3",
+  "has_bore_c_file": false,
+  "bore_in_compile_commands": false,
+  "bore_refs": [],
+  "kconfig_status": {
+    "CONFIG_64BIT": "CONFIG_64BIT=y",
+    "CONFIG_LOCALVERSION": "CONFIG_LOCALVERSION=\"-cachyos-zc\"",
+    "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3": "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3=y",
+    "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE": "# CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set",
+    "CONFIG_CC_OPTIMIZE_FOR_SIZE": "# CONFIG_CC_OPTIMIZE_FOR_SIZE is not set",
+    "CONFIG_SCHED_BORE": "absent",
+    "CONFIG_CACHY": "CONFIG_CACHY=y",
+    "CONFIG_SCHED_CLASS_EXT": "absent",
+    "CONFIG_X86_64": "CONFIG_X86_64=y",
+    "CONFIG_LZ4_DECOMPRESS": "absent",
+    "CONFIG_CRC32": "CONFIG_CRC32=y",
+    "CONFIG_ANON_MIN_RATIO": "absent",
+    "CONFIG_CLEAN_LOW_RATIO": "absent",
+    "CONFIG_CLEAN_MIN_RATIO": "absent"
+  },
+  "tinyconfig_kcflags_workaround": [
+    "-DCONFIG_ANON_MIN_RATIO=15",
+    "-DCONFIG_CLEAN_LOW_RATIO=0",
+    "-DCONFIG_CLEAN_MIN_RATIO=15"
+  ],
+  "colab_cpus": 2,
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+  "gcc_version": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "build_sec": 324.3,
+  "bzimage_bytes": 1152000,
+  "compile_commands_total": 601,
+  "total_remote_sec": 1054.85,
+  "audit1_elapsed_sec": 591.97,
+  "dir_breakdown_80": {
+    "lib": 16,
+    "fs": 41,
+    "kernel": 8,
+    "mm": 8,
+    "init": 7
+  },
+  "baseline_40": {
+    "units": 40,
+    "parse_ok": 40,
+    "parse_fail": 0,
+    "parse_ok_pct": 100.0,
+    "preproc_total_lines": 1489216,
+    "asm_total": 10838,
+    "asm_stmts_classified": {
+      "opaque_asm": 4398,
+      "compiler_barrier": 4520,
+      "known_silicon_op": 1634,
+      "alt_metadata": 286
+    },
+    "opaque_asm_total": 4398,
+    "opaque_asm_pct": 40.58,
+    "link_sections_functions": 2083,
+    "link_sections_globals": 1756,
+    "link_sections_total": 3839,
+    "link_sections_unique": 10,
+    "link_sections_top15": {
+      ".init.text": 2083,
+      ".data..read_mostly": 792,
+      ".data": 648,
+      ".data..shared_aligned": 110,
+      ".data..ro_after_init": 102,
+      ".data..page_aligned": 49,
+      ".init.data": 43,
+      ".modinfo": 4,
+      ".init.rodata": 4,
+      ".init.setup": 4
+    },
+    "fail_examples": []
+  },
+  "expanded_80": {
+    "units": 80,
+    "parse_ok": 80,
+    "parse_fail": 0,
+    "parse_ok_pct": 100.0,
+    "preproc_total_lines": 2924981,
+    "asm_total": 21520,
+    "asm_stmts_classified": {
+      "opaque_asm": 8875,
+      "compiler_barrier": 8802,
+      "known_silicon_op": 3284,
+      "alt_metadata": 559
+    },
+    "opaque_asm_total": 8875,
+    "opaque_asm_pct": 41.24,
+    "link_sections_functions": 4244,
+    "link_sections_globals": 3486,
+    "link_sections_total": 7730,
+    "link_sections_unique": 14,
+    "link_sections_top15": {
+      ".init.text": 4241,
+      ".data..read_mostly": 1572,
+      ".data": 1257,
+      ".data..shared_aligned": 219,
+      ".data..ro_after_init": 174,
+      ".data..page_aligned": 105,
+      ".init.data": 93,
+      ".init.rodata": 27,
+      ".init.setup": 27,
+      ".modinfo": 8,
+      ".ref.text": 3,
+      ".note.Linux": 2,
+      "__param": 1,
+      ".data..cacheline_aligned": 1
+    },
+    "fail_examples": []
+  },
+  "orig_10_syscall_define_files": {
+    "fs/d_path.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/exec.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/fcntl.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/file.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/fsopen.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/ioctl.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/namei.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/namespace.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/open.c": {
+      "parse_ok": true,
+      "error": ""
+    },
+    "fs/pipe.c": {
+      "parse_ok": true,
+      "error": ""
+    }
+  },
+  "orig_10_fixed_count": 10,
+  "priority_lib7_abi_lift": [
+    {
+      "file": "lib/bsearch.c",
+      "parse_ok": true,
+      "pre_lines": 31212,
+      "asm_stmts": 264,
+      "asm_kinds": {
+        "opaque_asm": 100,
+        "compiler_barrier": 115,
+        "known_silicon_op": 41,
+        "alt_metadata": 8
+      },
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "extern_symbols_bound_count": 0,
+      "link_sections_preserved_count": 0,
+      "lift_err": "FlatLifter exceeded 60s timeout",
+      "zc_fmt_ok": false,
+      "zc_compile_ok": false,
+      "zc_compile_err": "",
+      "zc_emitted_c_lines": 0
+    },
+    {
+      "file": "lib/crc32.c",
+      "parse_ok": true,
+      "pre_lines": 20448,
+      "asm_stmts": 179,
+      "asm_kinds": {
+        "opaque_asm": 59,
+        "compiler_barrier": 77,
+        "known_silicon_op": 40,
+        "alt_metadata": 3
+      },
+      "flat_lift_ok": true,
+      "zc_lines": 30186,
+      "dialect_rewrites": 431,
+      "extern_symbols_bound_count": 320,
+      "link_sections_preserved_count": 38,
+      "lift_err": "",
+      "zc_fmt_ok": true,
+      "zc_compile_ok": true,
+      "zc_compile_err": "",
+      "zc_emitted_c_lines": 53508
+    },
+    {
+      "file": "lib/hexdump.c",
+      "parse_ok": true,
+      "pre_lines": 1933,
+      "asm_stmts": 29,
+      "asm_kinds": {
+        "opaque_asm": 10,
+        "known_silicon_op": 18,
+        "compiler_barrier": 1
+      },
+      "flat_lift_ok": true,
+      "zc_lines": 2581,
+      "dialect_rewrites": 38,
+      "extern_symbols_bound_count": 21,
+      "link_sections_preserved_count": 1,
+      "lift_err": "",
+      "zc_fmt_ok": true,
+      "zc_compile_ok": true,
+      "zc_compile_err": "",
+      "zc_emitted_c_lines": 5443
+    },
+    {
+      "file": "lib/kfifo.c",
+      "parse_ok": true,
+      "pre_lines": 32429,
+      "asm_stmts": 295,
+      "asm_kinds": {
+        "opaque_asm": 123,
+        "compiler_barrier": 117,
+        "known_silicon_op": 47,
+        "alt_metadata": 8
+      },
+      "flat_lift_ok": false,
+      "zc_lines": 0,
+      "dialect_rewrites": 0,
+      "extern_symbols_bound_count": 0,
+      "link_sections_preserved_count": 0,
+      "lift_err": "FlatLifter exceeded 60s timeout",
+      "zc_fmt_ok": false,
+      "zc_compile_ok": false,
+      "zc_compile_err": "",
+      "zc_emitted_c_lines": 0
+    },
+    {
+      "file": "lib/rbtree.c",
+      "parse_ok": true,
+      "pre_lines": 9675,
+      "asm_stmts": 114,
+      "asm_kinds": {
+        "opaque_asm": 53,
+        "compiler_barrier": 27,
+        "known_silicon_op": 32,
+        "alt_metadata": 2
+      },
+      "flat_lift_ok": true,
+      "zc_lines": 14601,
+      "dialect_rewrites": 137,
+      "extern_symbols_bound_count": 186,
+      "link_sections_preserved_count": 26,
+      "lift_err": "",
+      "zc_fmt_ok": true,
+      "zc_compile_ok": true,
+      "zc_compile_err": "",
+      "zc_emitted_c_lines": 26985
+    },
+    {
+      "file": "lib/sort.c",
+      "parse_ok": true,
+      "pre_lines": 394,
+      "asm_stmts": 1,
+      "asm_kinds": {
+        "opaque_asm": 1
+      },
+      "flat_lift_ok": true,
+      "zc_lines": 376,
+      "dialect_rewrites": 0,
+      "extern_symbols_bound_count": 2,
+      "link_sections_preserved_count": 0,
+      "lift_err": "",
+      "zc_fmt_ok": true,
+      "zc_compile_ok": true,
+      "zc_compile_err": "",
+      "zc_emitted_c_lines": 985
+    },
+    {
+      "file": "lib/string.c",
+      "parse_ok": true,
+      "pre_lines": 5734,
+      "asm_stmts": 60,
+      "asm_kinds": {
+        "opaque_asm": 34,
+        "compiler_barrier": 8,
+        "known_silicon_op": 18
+      },
+      "flat_lift_ok": true,
+      "zc_lines": 8130,
+      "dialect_rewrites": 40,
+      "extern_symbols_bound_count": 49,
+      "link_sections_preserved_count": 10,
+      "lift_err": "",
+      "zc_fmt_ok": true,
+      "zc_compile_ok": true,
+      "zc_compile_err": "",
+      "zc_emitted_c_lines": 15355
+    }
+  ],
+  "priority_lib7_flat_lift_ok_count": 5,
+  "priority_lib7_fmt_ok_count": 5,
+  "priority_lib7_zc_compile_ok_count": 5,
+  "audit2_elapsed_sec": 33.0,
+  "audit2_lift_target": "small_sched_units_le_25k",
+  "kernel_sched_summary": {
+    "units": 4,
+    "parse_ok": 3,
+    "parse_fail": 1,
+    "parse_ok_pct": 75.0,
+    "preproc_total_lines": 222020,
+    "asm_total": 1215,
+    "asm_stmts_classified": {
+      "opaque_asm": 519,
+      "compiler_barrier": 524,
+      "known_silicon_op": 145,
+      "alt_metadata": 27
+    },
+    "opaque_asm_total": 519,
+    "opaque_asm_pct": 42.72,
+    "link_sections_functions": 220,
+    "link_sections_globals": 198,
+    "link_sections_total": 418,
+    "link_sections_unique": 14,
+    "link_sections_top15": {
+      ".init.text": 184,
+      ".data": 90,
+      ".data..read_mostly": 74,
+      ".sched.text": 33,
+      ".data..shared_aligned": 9,
+      ".data..page_aligned": 9,
+      ".data..ro_after_init": 9,
+      ".init.data": 3,
+      ".cpuidle.text": 2,
+      "__idle_sched_class": 1,
+      "__rt_sched_class": 1,
+      "__dl_sched_class": 1,
+      ".noinstr.text": 1,
+      ".data..cacheline_aligned": 1
+    },
+    "fail_examples": [
+      {
+        "file": "kernel/sched/fair.c",
+        "stage": "parse",
+        "error": "kernel/sched/fair.c:35859:34: Expected OP(']'), got OP('...')"
+      }
+    ]
+  },
+  "kernel_sched_units": [
+    {
+      "file": "kernel/sched/build_policy.c",
+      "is_baseline_40": false,
+      "parse_ok": true,
+      "error_stage": "",
+      "error": "",
+      "pre_lines": 54609,
+      "asm_total": 391,
+      "asm_counts": {
+        "opaque_asm": 175,
+        "compiler_barrier": 158,
+        "known_silicon_op": 49,
+        "alt_metadata": 9
+      },
+      "func_sections": 64,
+      "global_sections": 66,
+      "section_names": {
+        ".init.text": 60,
+        ".cpuidle.text": 2,
+        ".sched.text": 2,
+        ".init.data": 1,
+        ".data..read_mostly": 24,
+        ".data..shared_aligned": 3,
+        ".data": 29,
+        ".data..page_aligned": 3,
+        ".data..ro_after_init": 3,
+        "__idle_sched_class": 1,
+        "__rt_sched_class": 1,
+        "__dl_sched_class": 1
+      },
+      "lift": null,
+      "lift_skipped_reason": "skipped_unity_or_large_sched_unit_pre_lines=54609"
+    },
+    {
+      "file": "kernel/sched/build_utility.c",
+      "is_baseline_40": false,
+      "parse_ok": true,
+      "error_stage": "",
+      "error": "",
+      "pre_lines": 52706,
+      "asm_total": 404,
+      "asm_counts": {
+        "opaque_asm": 163,
+        "compiler_barrier": 184,
+        "known_silicon_op": 48,
+        "alt_metadata": 9
+      },
+      "func_sections": 84,
+      "global_sections": 66,
+      "section_names": {
+        ".init.text": 61,
+        ".noinstr.text": 1,
+        ".sched.text": 22,
+        ".init.data": 1,
+        ".data..read_mostly": 25,
+        ".data..shared_aligned": 3,
+        ".data": 30,
+        ".data..page_aligned": 3,
+        ".data..ro_after_init": 3,
+        ".data..cacheline_aligned": 1
+      },
+      "lift": null,
+      "lift_skipped_reason": "skipped_unity_or_large_sched_unit_pre_lines=52706"
+    },
+    {
+      "file": "kernel/sched/core.c",
+      "is_baseline_40": false,
+      "parse_ok": true,
+      "error_stage": "",
+      "error": "",
+      "pre_lines": 62555,
+      "asm_total": 420,
+      "asm_counts": {
+        "opaque_asm": 181,
+        "compiler_barrier": 182,
+        "known_silicon_op": 48,
+        "alt_metadata": 9
+      },
+      "func_sections": 72,
+      "global_sections": 66,
+      "section_names": {
+        ".init.text": 63,
+        ".sched.text": 9,
+        ".data..read_mostly": 25,
+        ".data..shared_aligned": 3,
+        ".init.data": 1,
+        ".data": 31,
+        ".data..page_aligned": 3,
+        ".data..ro_after_init": 3
+      },
+      "lift": null,
+      "lift_skipped_reason": "skipped_unity_or_large_sched_unit_pre_lines=62555"
+    },
+    {
+      "file": "kernel/sched/fair.c",
+      "is_baseline_40": false,
+      "parse_ok": false,
+      "error_stage": "parse",
+      "error": "kernel/sched/fair.c:35859:34: Expected OP(']'), got OP('...')",
+      "pre_lines": 52150,
+      "asm_total": 0,
+      "asm_counts": {},
+      "func_sections": 0,
+      "global_sections": 0,
+      "section_names": {},
+      "lift": null
+    }
+  ],
+  "colab_billing": {
+    "session_name": "zc_parse_cachyos",
+    "accelerator": "CPU_ONLY",
+    "balance_before": 2516.51,
+    "balance_after": 2516.49,
+    "compute_units_spent": 0.02,
+    "wall_time_sec": 1070.62
+  },
+  "comparison_vs_torvalds_v612": {
+    "torvalds_report": "projects/zc_linux_turbo/reports/colab_zc_linux_report.json",
+    "torvalds_build_sec": 287.4,
+    "cachyos_build_sec": 324.3,
+    "torvalds_parse_ok": 80,
+    "cachyos_parse_ok": 80,
+    "torvalds_preproc_lines": 2927781,
+    "cachyos_preproc_lines": 2924981,
+    "torvalds_opaque_asm_pct": 41.41,
+    "cachyos_opaque_asm_pct": 41.24,
+    "torvalds_link_sections_total": 7730,
+    "cachyos_link_sections_total": 7730,
+    "torvalds_lib7_flat_lift_ok": 7,
+    "cachyos_lib7_flat_lift_ok": 5,
+    "torvalds_lib7_zc_compile_ok": 5,
+    "cachyos_lib7_zc_compile_ok": 5
+  }
+}

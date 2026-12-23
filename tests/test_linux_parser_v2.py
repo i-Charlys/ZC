@@ -503,6 +503,40 @@ int main(void) {
             res = subprocess.run([str(bin_p)], check=False)
             self.assertEqual(res.returncode, 0)
 
+    def test_fmtbuf_decl_after_fn_attributes(self) -> None:
+        from zclang.c_lift_flat import lift_c_flat_source
+
+        src = r"""
+#include <stdio.h>
+__attribute__((section(".init.text")))
+int fmt_in_section(char *out, int n, int v) {
+    return snprintf(out, (size_t)n, "v=%d", v);
+}
+"""
+        zc = lift_c_flat_source(src, filename="fmtbuf_attr.c")
+        self.assertIn('#[link_section(section = ".init.text")]', zc)
+        self.assertNotRegex(zc, r"(?m)^_fb_\d+: FmtBuf")
+        with tempfile.TemporaryDirectory() as td:
+            zc_p = Path(td) / "fmtbuf_attr.zc"
+            c_p = Path(td) / "fmtbuf_attr_gen.c"
+            zc_p.write_text(zc, encoding="utf-8")
+            subprocess.run(
+                [str(REPO_ROOT / "bin" / "zc"), "fmt", "--check", str(zc_p)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    str(REPO_ROOT / "bin" / "zc"),
+                    "--strict-syntax",
+                    "--emit-lib",
+                    "--emit-c",
+                    str(c_p),
+                    str(zc_p),
+                ],
+                check=True,
+            )
+            self.assertTrue(c_p.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

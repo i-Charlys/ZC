@@ -6849,8 +6849,14 @@ class _FlatFnEmitter:
             lines.append(f"{indent}return {self._zero_val(self.ret_zc)}")
         if self._fn_fmt_buf is not None:
             _fb_decl = f"{indent}{self._fn_fmt_buf}: FmtBuf := uninit"
-            _insert_at = 1
-            for _li, _ln in enumerate(lines[1:], start=1):
+            _hdr_idx = 0
+            for _li, _ln in enumerate(lines):
+                _st = _ln.strip()
+                if (_st.startswith("fn ") or _st.startswith("pub fn ")) and _st.endswith("{"):
+                    _hdr_idx = _li
+                    break
+            _insert_at = _hdr_idx + 1
+            for _li, _ln in enumerate(lines[_hdr_idx + 1:], start=_hdr_idx + 1):
                 if _ln.strip().startswith("if _zc_fuel == 0u64") or _ln.strip().startswith("_sp0_"):
                     _insert_at = _li
                     break
