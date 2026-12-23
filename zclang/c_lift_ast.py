@@ -82,8 +82,10 @@ class CType:
     is_const: bool = False
     is_restrict: bool = False
     is_volatile: bool = False
+    address_space: Optional[str] = None
     ptr_const: Tuple[bool, ...] = ()
     ptr_restrict: Tuple[bool, ...] = ()
+    ptr_address_space: Tuple[Optional[str], ...] = ()
     array_dims: Tuple[Optional[int], ...] = ()
     name: Optional[str] = None
     inline_fields: Tuple["CField", ...] = ()
@@ -104,6 +106,7 @@ class CType:
         is_const: bool = False,
         is_restrict: bool = False,
         is_volatile: bool = False,
+        address_space: Optional[str] = None,
         array_dims: Tuple[Optional[int], ...] = (),
         c_name: str = "",
     ) -> "CType":
@@ -118,8 +121,10 @@ class CType:
             is_const=is_const,
             is_restrict=is_restrict,
             is_volatile=is_volatile,
+            address_space=address_space,
             ptr_const=(False,) * ptr_depth,
             ptr_restrict=(is_restrict,) + (False,) * (ptr_depth - 1) if ptr_depth > 0 else (),
+            ptr_address_space=(None,) * ptr_depth,
             array_dims=array_dims,
             c_name=c_name or kind,
         )
@@ -132,6 +137,7 @@ class CType:
         ptr_depth: int = 0,
         is_const: bool = False,
         is_restrict: bool = False,
+        address_space: Optional[str] = None,
         inline_fields: Tuple["CField", ...] = (),
         c_name: str = "",
     ) -> "CType":
@@ -142,8 +148,10 @@ class CType:
             ptr_depth=ptr_depth,
             is_const=is_const,
             is_restrict=is_restrict,
+            address_space=address_space,
             ptr_const=(False,) * ptr_depth,
             ptr_restrict=(is_restrict,) + (False,) * (ptr_depth - 1) if ptr_depth > 0 else (),
+            ptr_address_space=(None,) * ptr_depth,
             name=name,
             inline_fields=inline_fields,
             c_name=c_name or (f"struct {name}" if name else "struct"),
@@ -157,6 +165,7 @@ class CType:
         ptr_depth: int = 0,
         is_const: bool = False,
         is_restrict: bool = False,
+        address_space: Optional[str] = None,
         inline_fields: Tuple["CField", ...] = (),
         c_name: str = "",
     ) -> "CType":
@@ -167,8 +176,10 @@ class CType:
             ptr_depth=ptr_depth,
             is_const=is_const,
             is_restrict=is_restrict,
+            address_space=address_space,
             ptr_const=(False,) * ptr_depth,
             ptr_restrict=(is_restrict,) + (False,) * (ptr_depth - 1) if ptr_depth > 0 else (),
+            ptr_address_space=(None,) * ptr_depth,
             name=name,
             inline_fields=inline_fields,
             c_name=c_name or (f"union {name}" if name else "union"),
@@ -182,6 +193,7 @@ class CType:
         ptr_depth: int = 0,
         is_const: bool = False,
         is_restrict: bool = False,
+        address_space: Optional[str] = None,
         c_name: str = "",
     ) -> "CType":
         return cls(
@@ -191,8 +203,10 @@ class CType:
             ptr_depth=ptr_depth,
             is_const=is_const,
             is_restrict=is_restrict,
+            address_space=address_space,
             ptr_const=(False,) * ptr_depth,
             ptr_restrict=(is_restrict,) + (False,) * (ptr_depth - 1) if ptr_depth > 0 else (),
+            ptr_address_space=(None,) * ptr_depth,
             name=name,
             c_name=c_name or (f"enum {name}" if name else "enum"),
         )
@@ -207,6 +221,7 @@ class CType:
         is_variadic: bool = False,
         ptr_depth: int = 1,
         is_const: bool = False,
+        address_space: Optional[str] = None,
         array_dims: Tuple[Optional[int], ...] = (),
         c_name: str = "",
     ) -> "CType":
@@ -216,8 +231,10 @@ class CType:
             is_signed=None,
             ptr_depth=ptr_depth,
             is_const=is_const,
+            address_space=address_space,
             ptr_const=(False,) * ptr_depth,
             ptr_restrict=(False,) * ptr_depth,
+            ptr_address_space=(None,) * ptr_depth,
             array_dims=array_dims,
             name=name,
             params=params,
@@ -234,6 +251,7 @@ class CType:
         is_const: bool = False,
         is_restrict: bool = False,
         is_volatile: bool = False,
+        address_space: Optional[str] = None,
     ) -> "CType":
         """Wrap this type with an additional pointer indirection level."""
         return CType(
@@ -244,8 +262,10 @@ class CType:
             is_const=self.is_const,
             is_restrict=self.is_restrict or is_restrict,
             is_volatile=self.is_volatile or is_volatile,
+            address_space=self.address_space,
             ptr_const=(is_const,) + self.ptr_const,
             ptr_restrict=(is_restrict,) + self.ptr_restrict,
+            ptr_address_space=(address_space,) + self.ptr_address_space,
             array_dims=self.array_dims,
             name=self.name,
             inline_fields=self.inline_fields,
@@ -266,8 +286,10 @@ class CType:
             is_const=self.is_const,
             is_restrict=self.is_restrict,
             is_volatile=self.is_volatile,
+            address_space=self.address_space,
             ptr_const=self.ptr_const,
             ptr_restrict=self.ptr_restrict,
+            ptr_address_space=self.ptr_address_space,
             array_dims=self.array_dims + (length,),
             name=self.name,
             inline_fields=self.inline_fields,
@@ -284,6 +306,7 @@ class CType:
         is_const: bool = False,
         is_restrict: bool = False,
         is_volatile: bool = False,
+        address_space: Optional[str] = None,
     ) -> "CType":
         """Merge qualifiers onto this type."""
         return CType(
@@ -294,8 +317,10 @@ class CType:
             is_const=self.is_const or is_const,
             is_restrict=self.is_restrict or is_restrict,
             is_volatile=self.is_volatile or is_volatile,
+            address_space=address_space if address_space is not None else self.address_space,
             ptr_const=self.ptr_const,
             ptr_restrict=self.ptr_restrict,
+            ptr_address_space=self.ptr_address_space,
             array_dims=self.array_dims,
             name=self.name,
             inline_fields=self.inline_fields,
@@ -317,8 +342,10 @@ class CType:
                 is_const=self.is_const,
                 is_restrict=self.is_restrict,
                 is_volatile=self.is_volatile,
+                address_space=self.address_space,
                 ptr_const=self.ptr_const,
                 ptr_restrict=self.ptr_restrict,
+                ptr_address_space=self.ptr_address_space,
                 array_dims=self.array_dims[1:],
                 name=self.name,
                 inline_fields=self.inline_fields,
@@ -332,6 +359,7 @@ class CType:
             raise ValueError(f"Cannot dereference non-pointer CType: {self!r}")
         new_ptr_const = self.ptr_const[1:] if self.ptr_const else ()
         new_ptr_restrict = self.ptr_restrict[1:] if self.ptr_restrict else ()
+        new_ptr_address_space = self.ptr_address_space[1:] if self.ptr_address_space else ()
         return CType(
             kind=self.kind,
             bit_width=self.bit_width,
@@ -340,8 +368,10 @@ class CType:
             is_const=self.is_const,
             is_restrict=any(new_ptr_restrict),
             is_volatile=self.is_volatile,
+            address_space=self.address_space,
             ptr_const=new_ptr_const,
             ptr_restrict=new_ptr_restrict,
+            ptr_address_space=new_ptr_address_space,
             array_dims=(),
             name=self.name,
             inline_fields=self.inline_fields,
@@ -603,13 +633,19 @@ class CInitList(CExpr):
     """Brace initializer list `{ ... }` or C99 compound literal `(T){ ... }`.
 
     `designators` is either empty (all positional) or aligned 1-to-1 with `items`
-    where each entry is `None` (positional) or a string like `".field"` / `"[0]"`.
+    where each entry is `None` (positional) or a string like `".field"`, `"[0]"`,
+    or a GNU range `"[lo...hi]"`.
+
+    `range_designators` is either empty (no range designators) or aligned 1-to-1 with
+    `items`, storing the exact `(lo_expr, hi_expr)` AST pair for each `[lo ... hi]`
+    entry (and `None` for non-range entries).
     """
 
     items: Tuple[CExpr, ...]
     designators: Tuple[Optional[str], ...] = ()
     target_type: Optional[CType] = None
     span: CSpan = field(default_factory=CSpan)
+    range_designators: Tuple[Optional[Tuple[CExpr, CExpr]], ...] = ()
 
 
 @dataclass(frozen=True)

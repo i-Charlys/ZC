@@ -641,6 +641,12 @@ _C_KEYWORDS: Set[str] = {
     "_Null_unspecified",
     "__nullable",
     "__nonnull",
+    # GCC/Clang named address-space qualifiers & Linux sparse address spaces
+    "__seg_gs",
+    "__seg_fs",
+    "__user",
+    "__iomem",
+    "__rcu",
 }
 
 _THREE_CHAR_OPS = {"<<=", ">>=", "..."}
@@ -922,7 +928,7 @@ def _tokenize_c(src: str, filename: str = "<input>") -> List[_Tok]:
                 j += 2
                 while j < n and (src[j] in "0123456789abcdefABCDEF'"):
                     j += 1
-                if j < n and src[j] == ".":
+                if j < n and src[j] == "." and src[j : j + 3] != "...":
                     is_float = True
                     j += 1
                     while j < n and (src[j] in "0123456789abcdefABCDEF'"):
@@ -941,7 +947,7 @@ def _tokenize_c(src: str, filename: str = "<input>") -> List[_Tok]:
             else:
                 while j < n and (src[j].isdigit() or src[j] == "'"):
                     j += 1
-                if j < n and src[j] == ".":
+                if j < n and src[j] == "." and src[j : j + 3] != "...":
                     is_float = True
                     j += 1
                     while j < n and (src[j].isdigit() or src[j] == "'"):
@@ -1747,6 +1753,7 @@ class _PtrMod:
     is_const: bool = False
     is_restrict: bool = False
     is_volatile: bool = False
+    address_space: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1781,6 +1788,7 @@ def _apply_declarator_mods(
                 is_const=mod.is_const,
                 is_restrict=mod.is_restrict,
                 is_volatile=mod.is_volatile,
+                address_space=mod.address_space,
             )
             i += 1
         elif isinstance(mod, _ArrayMod):
@@ -1840,6 +1848,7 @@ _DECL_DECORATOR_KWS = {
     "__asm",
 }
 _TYPEOF_KWS = {"typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"}
+_ADDR_SPACE_KWS = {"__seg_gs", "__seg_fs", "__user", "__iomem", "__rcu"}
 _QUAL_KWS = {
     "const",
     "__const",
@@ -1856,6 +1865,7 @@ _QUAL_KWS = {
     "_Null_unspecified",
     "__nullable",
     "__nonnull",
+    *_ADDR_SPACE_KWS,
 }
 _TYPE_SPEC_KWS = {
     "void",
@@ -2030,8 +2040,28 @@ class _CParser:
             section_out.append("".join(parts))
         return True
 
-    def _skip_attribute_parens(self, section_out: Optional[List[str]] = None) -> None:
-        """Skip balanced `(...)` after `__attribute__`/`__attribute`, harvesting any `section(...)` name."""
+    def _consume_address_space_attr_arg(self, address_space_out: Optional[List[str]] = None) -> bool:
+        """Consume `(N)` integer constant argument of an `address_space(N)` attribute."""
+        if not (self.cur.kind == "OP" and self.cur.value == "("):
+            return False
+        saved = self.pos
+        self.advance()  # '('
+        if self.cur.kind == "INT":
+            tok = self.advance()
+            lit = _parse_int_literal(tok, self.filename)
+            if self.match("OP", ")"):
+                if address_space_out is not None:
+                    address_space_out.append(f"address_space({lit.value})")
+                return True
+        self.pos = saved
+        return False
+
+    def _skip_attribute_parens(
+        self,
+        section_out: Optional[List[str]] = None,
+        address_space_out: Optional[List[str]] = None,
+    ) -> None:
+        """Skip balanced `(...)` after `__attribute__`/`__attribute`, harvesting `section(...)` and `address_space(N)`."""
         self.expect("OP", "(")
         depth = 1
         while depth > 0 and self.cur.kind != "EOF":
@@ -2055,16 +2085,31 @@ class _CParser:
                 if self._consume_section_attr_arg(section_out):
                     continue
                 continue
+            if (
+                depth == 2
+                and tok.kind in ("IDENT", "KW")
+                and tok.value in ("address_space", "__address_space", "__address_space__")
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "("
+            ):
+                self.advance()
+                if self._consume_address_space_attr_arg(address_space_out):
+                    continue
+                continue
             self.advance()
 
     def _skip_gnu_junk(
-        self, *, keep_asm: bool = False, section_out: Optional[List[str]] = None
+        self,
+        *,
+        keep_asm: bool = False,
+        section_out: Optional[List[str]] = None,
+        address_space_out: Optional[List[str]] = None,
     ) -> None:
         """Skip GNU/MinGW/MSVC/Linux decorators: `__extension__`, `__attribute__((...))`, `__declspec(...)`,
         calling conventions, `_Alignas(...)`, optional kernel section tags, and (unless `keep_asm=True`) `__asm__(...)`."""
         _LINUX_DECOR = {
-            "__init", "__exit", "__user", "__kernel", "__iomem", "__percpu",
-            "__rcu", "__force", "__bitwise", "__must_check", "__always_inline",
+            "__init", "__exit", "__kernel", "__percpu",
+            "__force", "__bitwise", "__must_check", "__always_inline",
             "noinline", "asmlinkage", "notrace", "__cold", "__hot", "__initdata",
             "__read_mostly", "__ro_after_init", "__ref", "__latent_entropy",
         }
@@ -2113,7 +2158,10 @@ class _CParser:
                 self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
                     if is_attr:
-                        self._skip_attribute_parens(section_out=section_out)
+                        self._skip_attribute_parens(
+                            section_out=section_out,
+                            address_space_out=address_space_out,
+                        )
                     else:
                         self._skip_balanced_parens()
                 continue
@@ -2190,14 +2238,27 @@ class _CParser:
             or nxt.kind == "IDENT"
         )
 
-    def _skip_declarator_convention_macros(self, *, before_ident: bool = False) -> None:
+    def _skip_declarator_convention_macros(
+        self,
+        *,
+        before_ident: bool = False,
+        section_out: Optional[List[str]] = None,
+        address_space_out: Optional[List[str]] = None,
+    ) -> None:
         """Drop `CJSON_CDECL` / `__cdecl` decorators inside a declarator (`(*name)`, `* MACRO name`)."""
         while True:
             tok = self.cur
             if tok.kind == "KW" and tok.value in _DECL_DECORATOR_KWS:
+                is_attr = tok.value in ("__attribute__", "__attribute")
                 self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
-                    self._skip_balanced_parens()
+                    if is_attr:
+                        self._skip_attribute_parens(
+                            section_out=section_out,
+                            address_space_out=address_space_out,
+                        )
+                    else:
+                        self._skip_balanced_parens()
                 continue
             nxt = self.peek(1)
             if self._is_macro_prefix_ident(tok) and (
@@ -2561,6 +2622,7 @@ class _CParser:
         is_const = False
         is_volatile = False
         is_restrict = False
+        address_space: Optional[str] = None
 
         spec_words: List[str] = []
         resolved_type: Optional[CType] = None
@@ -2570,12 +2632,16 @@ class _CParser:
         tag_name: Optional[str] = None
         defined_agg = False
         sec_out: List[str] = []
+        as_out: List[str] = []
 
         while True:
             self._skip_decl_macro_prefixes(
                 has_type=(resolved_type is not None or bool(spec_words))
             )
-            self._skip_gnu_junk(section_out=sec_out)
+            self._skip_gnu_junk(section_out=sec_out, address_space_out=as_out)
+            if as_out:
+                address_space = as_out[-1]
+                as_out.clear()
             tok = self.cur
             if tok.kind == "KW":
                 w = tok.value
@@ -2609,6 +2675,10 @@ class _CParser:
                     continue
                 if w in ("restrict", "__restrict", "__restrict__"):
                     is_restrict = True
+                    self.advance()
+                    continue
+                if w in _ADDR_SPACE_KWS:
+                    address_space = w
                     self.advance()
                     continue
                 if w == "_Atomic":
@@ -2695,6 +2765,7 @@ class _CParser:
             is_const=is_const,
             is_restrict=is_restrict,
             is_volatile=is_volatile,
+            address_space=address_space,
         )
         return _DeclSpecs(
             base_type=final_base,
@@ -2955,12 +3026,24 @@ class _CParser:
         self._skip_gnu_junk(section_out=section_out)
         ptr_mods: List[_DeclMod] = []
         while self.match("OP", "*"):
-            self._skip_declarator_convention_macros(before_ident=True)
             p_const = False
             p_restrict = False
             p_volatile = False
+            p_as_out: List[str] = []
+            p_address_space: Optional[str] = None
+            self._skip_declarator_convention_macros(
+                before_ident=True,
+                section_out=section_out,
+                address_space_out=p_as_out,
+            )
+            if p_as_out:
+                p_address_space = p_as_out[-1]
+                p_as_out.clear()
             while True:
-                self._skip_gnu_junk(section_out=section_out)
+                self._skip_gnu_junk(section_out=section_out, address_space_out=p_as_out)
+                if p_as_out:
+                    p_address_space = p_as_out[-1]
+                    p_as_out.clear()
                 if self.cur.kind == "KW" and self.cur.value in ("const", "__const", "__const__"):
                     p_const = True
                     self.advance()
@@ -2969,6 +3052,9 @@ class _CParser:
                     self.advance()
                 elif self.cur.kind == "KW" and self.cur.value in ("volatile", "__volatile", "__volatile__"):
                     p_volatile = True
+                    self.advance()
+                elif self.cur.kind == "KW" and self.cur.value in _ADDR_SPACE_KWS:
+                    p_address_space = self.cur.value
                     self.advance()
                 elif self.cur.kind == "KW" and self.cur.value in (
                     "_Nullable",
@@ -2981,7 +3067,14 @@ class _CParser:
                     self.advance()
                 else:
                     break
-            ptr_mods.append(_PtrMod(is_const=p_const, is_restrict=p_restrict, is_volatile=p_volatile))
+            ptr_mods.append(
+                _PtrMod(
+                    is_const=p_const,
+                    is_restrict=p_restrict,
+                    is_volatile=p_volatile,
+                    address_space=p_address_space,
+                )
+            )
 
         self._skip_gnu_junk(section_out=section_out)
 
@@ -3633,10 +3726,13 @@ class _CParser:
         open_tok = self.expect("OP", "{")
         items: List[CExpr] = []
         designators: List[Optional[str]] = []
+        range_designators: List[Optional[Tuple[CExpr, CExpr]]] = []
         has_any_desig = False
+        has_any_range = False
 
         while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
             desig_parts: List[str] = []
+            item_range: Optional[Tuple[CExpr, CExpr]] = None
             while True:
                 if self.cur.kind == "OP" and self.cur.value == ".":
                     self.advance()
@@ -3645,12 +3741,22 @@ class _CParser:
                 elif self.cur.kind == "OP" and self.cur.value == "[":
                     self.advance()
                     idx_expr = self._parse_conditional_expr()
-                    self.expect("OP", "]")
-                    ev = _eval_const_int_expr(idx_expr, self.const_env)
-                    if ev is not None:
-                        desig_parts.append(f"[{ev[0]}]")
+                    ev_lo = _eval_const_int_expr(idx_expr, self.const_env, self._lookup_var_type)
+                    if self.match("OP", "..."):
+                        hi_expr = self._parse_conditional_expr()
+                        self.expect("OP", "]")
+                        ev_hi = _eval_const_int_expr(hi_expr, self.const_env, self._lookup_var_type)
+                        lo_s = str(ev_lo[0]) if ev_lo is not None else "?"
+                        hi_s = str(ev_hi[0]) if ev_hi is not None else "?"
+                        desig_parts.append(f"[{lo_s}...{hi_s}]")
+                        item_range = (idx_expr, hi_expr)
+                        has_any_range = True
                     else:
-                        desig_parts.append("[?]")
+                        self.expect("OP", "]")
+                        if ev_lo is not None:
+                            desig_parts.append(f"[{ev_lo[0]}]")
+                        else:
+                            desig_parts.append("[?]")
                 else:
                     break
             if desig_parts:
@@ -3659,6 +3765,7 @@ class _CParser:
                 designators.append("".join(desig_parts))
             else:
                 designators.append(None)
+            range_designators.append(item_range)
 
             items.append(self._parse_initializer())
             if not self.match("OP", ","):
@@ -3670,6 +3777,7 @@ class _CParser:
             designators=tuple(designators) if has_any_desig else (),
             target_type=target_type,
             span=self._span(open_tok, close_tok),
+            range_designators=tuple(range_designators) if has_any_range else (),
         )
 
     # --- Expressions (Full C11 Precedence Hierarchy) ------------------------

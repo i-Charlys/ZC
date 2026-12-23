@@ -3299,7 +3299,30 @@ def cmd_fix(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 
 def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Handle `zc verify <file.zc> [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json] [--check-cert c.json]`."""
+    """Handle `zc verify <file.zc> [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json] [--check-cert c.json] [--receipt out.json]`."""
+    raw_argv = list(argv)
+    if any(a == "--receipt" or a.startswith("--receipt=") for a in raw_argv):
+        from zclang.verify_receipt import main as verify_receipt_main
+
+        rest: List[str] = []
+        i = 0
+        while i < len(raw_argv):
+            tok = raw_argv[i]
+            if tok == "--receipt":
+                if i + 1 < len(raw_argv) and not raw_argv[i + 1].startswith("-"):
+                    rest.extend(["--out", raw_argv[i + 1]])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok.startswith("--receipt="):
+                rest.extend(["--out", tok.split("=", 1)[1]])
+                i += 1
+                continue
+            rest.append(tok)
+            i += 1
+        return verify_receipt_main(rest)
+
     _load_compiler_imports()
     import time
 
@@ -5416,11 +5439,16 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
         render_capsule_v3_as_zc,
         run_sovereign_codebase_audit,
     )
+    from zclang.google_harvest_opt import (
+        highway_select_target,
+        netkat_optimize,
+        souper_optimize,
+    )
     from zclang.silicon_dialect import load_default_dialects
     from zclang.tap_clang_ast import tap_clang_ast_to_capsule_v3
     from zclang.tap_rust_mir import tap_rust_mir_to_capsule_v3
 
-    _ = (load_default_dialects,)  # keeps silicon_dialect wired in static driver reachability
+    _ = (load_default_dialects, souper_optimize, netkat_optimize, highway_select_target)  # keeps dialects/optimizers wired in static driver reachability
     ap = argparse.ArgumentParser(prog=f"{prog} capsule")
     sp = ap.add_subparsers(dest="cap_cmd", required=True)
 

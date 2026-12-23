@@ -13,4 +13,26 @@ if _REPO_ROOT not in sys.path:
 from zclang.driver import main  # noqa: E402
 
 if __name__ == "__main__":
+    _argv = sys.argv[1:]
+    if _argv and _argv[0] == "verify" and any(a == "--receipt" or a.startswith("--receipt=") for a in _argv[1:]):
+        from zclang.verify_receipt import main as _receipt_main  # noqa: E402
+
+        _rest: list[str] = []
+        _i = 1
+        while _i < len(_argv):
+            _tok = _argv[_i]
+            if _tok == "--receipt":
+                if _i + 1 < len(_argv) and not _argv[_i + 1].startswith("-"):
+                    _rest.extend(["--out", _argv[_i + 1]])
+                    _i += 2
+                    continue
+                _i += 1
+                continue
+            if _tok.startswith("--receipt="):
+                _rest.extend(["--out", _tok.split("=", 1)[1]])
+                _i += 1
+                continue
+            _rest.append(_tok)
+            _i += 1
+        raise SystemExit(_receipt_main(_rest))
     raise SystemExit(main(prog="zc"))

@@ -1,0 +1,987 @@
+"""Kernel-native 64-bit C ABI lifter (`--abi=native64`) for ZC.
+
+Produces clean, tree-shaken GNU C11 (for drop-in Kbuild / `REAL_CC` compilation)
+or native64 ZC source directly from the typed `CLiftUnit` AST:
+
+- Preserves 64-bit native C pointers (`T*`, `const T*`, function pointers).
+- Preserves exact unprefixed C symbol names for exported/public functions.
+- Preserves exact `struct`/`union`/bitfields/`va_list` C ABI layout.
+- Preserves `EXPORT_SYMBOL*`, `NOKPROBE_SYMBOL`, and `#[link_section(...)]`.
+- Preserves `__asm__ volatile` and `asm goto` verbatim from source spans.
+- Zero private `ZcMmuArena _m` parameter.
+- Zero Python floats and zero true-division operators (`/`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from zclang.c_lift_ast import (
+    CAddrOfLabel,
+    CAsmStmt,
+    CAssign,
+    CBinOp,
+    CBlock,
+    CBreak,
+    CBuiltinChooseExpr,
+    CBuiltinTypesCompatible,
+    CCall,
+    CCase,
+    CCast,
+    CCharLit,
+    CComma,
+    CContinue,
+    CDoWhile,
+    CEmptyStmt,
+    CEnumDecl,
+    CExpr,
+    CExprStmt,
+    CField,
+    CFloatLit,
+    CFor,
+    CFuncDecl,
+    CGlobalVar,
+    CGoto,
+    CGotoExpr,
+    CIdent,
+    CIf,
+    CIndex,
+    CInitList,
+    CIntLit,
+    CLabel,
+    CLiftUnit,
+    CMember,
+    COffsetof,
+    CParam,
+    CReturn,
+    CSpan,
+    CSizeof,
+    CStmt,
+    CStmtExpr,
+    CStrLit,
+    CStructDecl,
+    CSwitch,
+    CTernary,
+    CType,
+    CTypedefDecl,
+    CUnaryOp,
+    CUnionDecl,
+    CVarDecl,
+    CWhile,
+)
+from zclang.c_lift_flat import (
+    CLiftError,
+    _LINK_SECTION_RE,
+    prune_dead_static_inlines,
+    prune_dead_static_inlines_with_stats,
+)
+from zclang.c_lift_parser import parse_c_file, parse_c_source
+
+_DIRECTIVE_RE = re.compile(
+    r"\b(EXPORT_SYMBOL_NS_GPL|EXPORT_SYMBOL_NS|EXPORT_SYMBOL_GPL|EXPORT_SYMBOL|NOKPROBE_SYMBOL)\s*\(\s*([^)]*?)\s*\)\s*;"
+)
+_DEFINE_DIRECTIVE_RE = re.compile(
+    r"^\s*#\s*define\s+(EXPORT_SYMBOL_NS_GPL|EXPORT_SYMBOL_NS|EXPORT_SYMBOL_GPL|EXPORT_SYMBOL|NOKPROBE_SYMBOL)\b.*$",
+    re.MULTILINE,
+)
+
+_PRIM_C_TYPE: Dict[str, str] = {
+    "void": "void",
+    "bool": "_Bool",
+    "i8": "signed char",
+    "u8": "unsigned char",
+    "i16": "short",
+    "u16": "unsigned short",
+    "i32": "int",
+    "u32": "unsigned int",
+    "i64": "long",
+    "u64": "unsigned long",
+    "i128": "__int128",
+    "u128": "unsigned __int128",
+    "usize": "unsigned long",
+    "isize": "long",
+    "f32": "float",
+    "f64": "double",
+}
+
+_PRIM_ZC_TYPE: Dict[str, str] = {
+    "void": "void",
+    "bool": "bool",
+    "i8": "i8",
+    "u8": "u8",
+    "i16": "i16",
+    "u16": "u16",
+    "i32": "i32",
+    "u32": "u32",
+    "i64": "i64",
+    "u64": "u64",
+    "i128": "i128",
+    "u128": "u128",
+    "usize": "u64",
+    "isize": "i64",
+    "f32": "f32",
+    "f64": "f64",
+}
+
+_BINOP_PREC: Dict[str, int] = {
+    "||": 1,
+    "&&": 2,
+    "|": 3,
+    "^": 4,
+    "&": 5,
+    "==": 6,
+    "!=": 6,
+    "<": 7,
+    "<=": 7,
+    ">": 7,
+    ">=": 7,
+    "<<": 8,
+    ">>": 8,
+    "+": 9,
+    "-": 9,
+    "*": 10,
+    "/": 10,
+    "%": 10,
+}
+
+
+def _strip_comments_and_strings(src: str) -> str:
+    """Replace comments and string/char literals with spaces while preserving line layout."""
+    out: List[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\":
+                    out.append(" ")
+                    i += 1
+                    if i < n:
+                        out.append("\n" if src[i] == "\n" else " ")
+                        i += 1
+                    continue
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == quote:
+                    break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _extract_kernel_directives(source: str) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Extract top-level `#define EXPORT_SYMBOL*`/`NOKPROBE_SYMBOL` and call directives."""
+    if not source:
+        return [], []
+    defines = [m.group(0).rstrip() for m in _DEFINE_DIRECTIVE_RE.finditer(source)]
+    cleaned = _strip_comments_and_strings(source)
+    directives: List[Tuple[str, str]] = []
+    for m in _DIRECTIVE_RE.finditer(cleaned):
+        # Skip matches that sit inside a `#define` line itself.
+        line_start = cleaned.rfind("\n", 0, m.start()) + 1
+        line_prefix = cleaned[line_start : m.start()].lstrip()
+        if line_prefix.startswith("#"):
+            continue
+        directives.append((m.group(1), m.group(2).strip()))
+    return defines, directives
+
+
+def _extract_span_text(lines: Sequence[str], span: CSpan) -> Optional[str]:
+    if not lines or span.line < 1 or span.end_line < span.line or span.end_line > len(lines):
+        return None
+    if span.line == span.end_line:
+        ln = lines[span.line - 1]
+        c0 = max(0, span.col - 1)
+        c1 = min(len(ln), span.end_col - 1)
+        if c1 <= c0:
+            return None
+        return ln[c0:c1]
+    parts: List[str] = []
+    first = lines[span.line - 1]
+    parts.append(first[max(0, span.col - 1) :])
+    for idx in range(span.line, span.end_line - 1):
+        parts.append(lines[idx])
+    last = lines[span.end_line - 1]
+    parts.append(last[: max(0, span.end_col - 1)])
+    return "\n".join(parts)
+
+
+def _escape_c_string(val: str) -> str:
+    out: List[str] = []
+    for ch in val:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code == 0:
+            out.append("\\0")
+        elif 32 <= code <= 126:
+            out.append(ch)
+        else:
+            out.append(f"\\x{code:02x}")
+    return "".join(out)
+
+
+def _validate_link_section(sec: str, filename: str) -> str:
+    if not sec:
+        return ""
+    if not _LINK_SECTION_RE.match(sec):
+        raise CLiftError(f"invalid link_section `{sec}`", filename=filename)
+    return sec
+
+
+def _format_c_base_type(ty: CType) -> str:
+    """Format the non-pointer, non-array base specifier of a CType."""
+    quals: List[str] = []
+    if ty.is_const:
+        quals.append("const")
+    if ty.is_volatile:
+        quals.append("volatile")
+
+    c_name = (ty.c_name or "").strip()
+    if c_name in ("va_list", "__builtin_va_list"):
+        return (" ".join(quals + ["__builtin_va_list"])).strip()
+
+    if ty.kind == "struct":
+        if ty.inline_fields:
+            inner = " ".join(_format_c_field(f) for f in ty.inline_fields)
+            base = f"struct {{ {inner} }}"
+        elif ty.name:
+            base = f"struct {ty.name}"
+        else:
+            base = "struct { }"
+    elif ty.kind == "union":
+        if ty.inline_fields:
+            inner = " ".join(_format_c_field(f) for f in ty.inline_fields)
+            base = f"union {{ {inner} }}"
+        elif ty.name:
+            base = f"union {ty.name}"
+        else:
+            base = "union { }"
+    elif ty.kind == "enum":
+        base = f"enum {ty.name}" if ty.name else "int"
+    elif ty.kind == "fn_ptr":
+        ret_t = ty.ret if ty.ret is not None else CType.prim("void")
+        base = _format_c_base_type(ret_t)
+    elif ty.kind in _PRIM_C_TYPE:
+        # Preserve exact `char` vs `signed char` / `unsigned char` when available
+        if ty.kind in ("i8", "u8") and c_name == "char":
+            base = "char"
+        elif ty.kind in ("i64", "u64") and "long long" in c_name:
+            base = "unsigned long long" if ty.kind == "u64" else "long long"
+        else:
+            base = _PRIM_C_TYPE[ty.kind]
+    elif c_name:
+        base = c_name
+    else:
+        base = "long"
+
+    return " ".join(quals + [base])
+
+
+def _format_c_ptr_stars(ty: CType) -> str:
+    """Format pointer indirection stars with per-level `const`/`restrict` qualifiers."""
+    parts: List[str] = []
+    # Outer pointers first (closest to declarator on the right).
+    depth = ty.ptr_depth
+    for idx in range(depth - 1, -1, -1):
+        p = "*"
+        if idx < len(ty.ptr_const) and ty.ptr_const[idx]:
+            p += " const"
+        if idx < len(ty.ptr_restrict) and ty.ptr_restrict[idx]:
+            p += " __restrict"
+        parts.append(p)
+    return " ".join(parts)
+
+
+def _format_c_array_suffix(dims: Tuple[Optional[int], ...]) -> str:
+    parts: List[str] = []
+    for d in dims:
+        parts.append("[]" if d is None else f"[{d}]")
+    return "".join(parts)
+
+
+def _format_c_decl(ty: CType, name: str = "", *, typedef_names: Optional[Set[str]] = None) -> str:
+    """Format a full C11 declarator (`T name`, `T (*fp)(...)`, `T arr[N]`, etc.)."""
+    if ty.kind == "fn_ptr":
+        ret_t = ty.ret if ty.ret is not None else CType.prim("void")
+        param_strs = [_format_c_decl(p, "", typedef_names=typedef_names) for p in ty.params]
+        if ty.is_variadic:
+            param_strs.append("...")
+        elif not param_strs:
+            param_strs.append("void")
+        arr_suf = _format_c_array_suffix(ty.array_dims)
+        stars = "*" * max(1, ty.ptr_depth)
+        inner = f"({stars}{name}{arr_suf})" if name or arr_suf else f"({stars})"
+        return _format_c_decl(ret_t, f"{inner}({', '.join(param_strs)})", typedef_names=typedef_names)
+
+    # Preserve typedef'd `va_list` / `__builtin_va_list` cleanly.
+    if (ty.c_name or "").strip() in ("va_list", "__builtin_va_list") and ty.ptr_depth <= 1 and not ty.array_dims:
+        base = "__builtin_va_list"
+        if ty.is_const:
+            base = f"const {base}"
+        return f"{base} {name}".strip()
+
+    base = _format_c_base_type(ty)
+    stars = _format_c_ptr_stars(ty)
+    arr_suf = _format_c_array_suffix(ty.array_dims)
+    if stars:
+        decl = f"{stars}{name}{arr_suf}" if name or arr_suf else stars
+        return f"{base} {decl}".strip()
+    if name:
+        return f"{base} {name}{arr_suf}"
+    return f"{base}{arr_suf}".strip()
+
+
+def _format_c_field(f: CField) -> str:
+    if f.bitfield_width is not None:
+        base = _format_c_decl(f.type, f.name)
+        if not f.name:
+            return f"{base} : {f.bitfield_width};"
+        return f"{base} : {f.bitfield_width};"
+    if f.is_anonymous and not f.name:
+        return f"{_format_c_decl(f.type, '')};"
+    return f"{_format_c_decl(f.type, f.name)};"
+
+
+class Native64CEmitter:
+    """Emit GNU C11 (`-std=gnu11 -O2 -Wall -Wextra -Werror` clean) with native 64-bit ABI."""
+
+    def __init__(self, unit: CLiftUnit, *, source: str = "") -> None:
+        self.unit = unit
+        self.source = source
+        self.source_lines = source.splitlines() if source else []
+        self.typedef_names: Set[str] = {td.name for td in unit.typedefs}
+        self.defines, self.directives = _extract_kernel_directives(source)
+
+    def emit(self) -> str:
+        lines: List[str] = []
+        lines.append("/* Generated by zclang.c_lift_native64 (--abi=native64) */")
+        for inc in self.unit.includes:
+            inc_s = inc.strip()
+            if inc_s.startswith("<") or inc_s.startswith('"'):
+                lines.append(f"#include {inc_s}")
+            else:
+                lines.append(f"#include <{inc_s}>")
+        if self.unit.includes:
+            lines.append("")
+
+        for dline in self.defines:
+            lines.append(dline)
+        if self.defines:
+            lines.append("")
+
+        # Forward declarations for all structs and unions
+        fwd_seen: Set[Tuple[str, str]] = set()
+        for sd in self.unit.structs:
+            if sd.name and ("struct", sd.name) not in fwd_seen:
+                fwd_seen.add(("struct", sd.name))
+                lines.append(f"struct {sd.name};")
+        for ud in self.unit.unions:
+            if ud.name and ("union", ud.name) not in fwd_seen:
+                fwd_seen.add(("union", ud.name))
+                lines.append(f"union {ud.name};")
+        if fwd_seen:
+            lines.append("")
+
+        # Enums
+        for ed in self.unit.enums:
+            if not ed.items:
+                continue
+            head = f"enum {ed.name} {{" if ed.name else "enum {"
+            body_parts: List[str] = []
+            for item in ed.items:
+                if item.value is not None:
+                    body_parts.append(f"    {item.name} = {self._emit_expr(item.value)}")
+                elif item.resolved_value is not None:
+                    body_parts.append(f"    {item.name} = {item.resolved_value}")
+                else:
+                    body_parts.append(f"    {item.name}")
+            lines.append(head)
+            lines.append(",\n".join(body_parts))
+            lines.append("};")
+            lines.append("")
+
+        # Typedefs (safe after forward declarations)
+        for td in self.unit.typedefs:
+            # Avoid redefining built-in/stdarg va_list in case header already declared it
+            if td.name in ("va_list", "__builtin_va_list"):
+                continue
+            lines.append(f"typedef {_format_c_decl(td.target, td.name, typedef_names=self.typedef_names)};")
+        if self.unit.typedefs:
+            lines.append("")
+
+        # Struct & Union definitions
+        emitted_structs: Set[str] = set()
+        for sd in self.unit.structs:
+            if sd.is_forward or not sd.name or sd.name in emitted_structs:
+                continue
+            emitted_structs.add(sd.name)
+            lines.append(f"struct {sd.name} {{")
+            for f in sd.fields:
+                lines.append(f"    {_format_c_field(f)}")
+            lines.append("};")
+            lines.append("")
+
+        emitted_unions: Set[str] = set()
+        for ud in self.unit.unions:
+            if ud.is_forward or not ud.name or ud.name in emitted_unions:
+                continue
+            emitted_unions.add(ud.name)
+            lines.append(f"union {ud.name} {{")
+            for f in ud.fields:
+                lines.append(f"    {_format_c_field(f)}")
+            lines.append("};")
+            lines.append("")
+
+        # Globals
+        for gv in self.unit.globals:
+            lines.append(self._emit_global(gv))
+        if self.unit.globals:
+            lines.append("")
+
+        # Function prototypes for forward/static visibility
+        emitted_protos: Set[str] = set()
+        for fn in self.unit.functions:
+            if fn.name in emitted_protos:
+                continue
+            if fn.body is None or fn.is_static:
+                emitted_protos.add(fn.name)
+                lines.append(self._emit_func_sig(fn) + ";")
+        if emitted_protos:
+            lines.append("")
+
+        # Function definitions
+        for fn in self.unit.functions:
+            if fn.body is None:
+                continue
+            lines.append(self._emit_func_sig(fn))
+            lines.extend(self._emit_block(fn.body, indent=0))
+            lines.append("")
+
+        # Preserved kernel export / kprobe directives (only when defined or included in source)
+        if self.directives and (self.defines or any("linux/export.h" in inc or "linux/kprobes.h" in inc for inc in self.unit.includes)):
+            defined_macros = {
+                m.group(1) for m in _DEFINE_DIRECTIVE_RE.finditer(self.source)
+            }
+            for macro_name, arg in self.directives:
+                if (
+                    macro_name in defined_macros
+                    or any("linux/export.h" in inc for inc in self.unit.includes)
+                    or any("linux/kprobes.h" in inc for inc in self.unit.includes)
+                ):
+                    lines.append(f"{macro_name}({arg});")
+
+        return "\n".join(lines).rstrip() + "\n"
+
+    def _emit_global(self, gv: CGlobalVar) -> str:
+        parts: List[str] = []
+        if gv.is_extern:
+            parts.append("extern")
+        elif gv.is_static:
+            parts.append("static")
+        sec = _validate_link_section(getattr(gv, "link_section", "") or "", self.unit.filename)
+        if sec:
+            parts.append(f'__attribute__((section("{sec}")))')
+        decl = _format_c_decl(gv.type, gv.name, typedef_names=self.typedef_names)
+        prefix = " ".join(parts)
+        stmt = f"{prefix} {decl}".strip()
+        if gv.init is not None:
+            stmt += f" = {self._emit_expr(gv.init)}"
+        return stmt + ";"
+
+    def _emit_func_sig(self, fn: CFuncDecl) -> str:
+        quals: List[str] = []
+        if fn.is_extern:
+            quals.append("extern")
+        elif fn.is_static:
+            quals.append("static")
+        if fn.is_inline:
+            quals.append("inline")
+        sec = _validate_link_section(getattr(fn, "link_section", "") or "", self.unit.filename)
+        if sec:
+            quals.append(f'__attribute__((section("{sec}")))')
+        param_strs = [_format_c_decl(p.type, p.name, typedef_names=self.typedef_names) for p in fn.params]
+        if fn.is_variadic:
+            param_strs.append("...")
+        elif not param_strs:
+            param_strs.append("void")
+        sig = _format_c_decl(fn.ret_type, f"{fn.name}({', '.join(param_strs)})", typedef_names=self.typedef_names)
+        if quals:
+            return f"{' '.join(quals)} {sig}"
+        return sig
+
+    def _emit_block(self, block: CBlock, indent: int) -> List[str]:
+        pad = "    " * indent
+        lines = [f"{pad}{{"]
+        for st in block.stmts:
+            lines.extend(self._emit_stmt(st, indent + 1))
+        lines.append(f"{pad}}}")
+        return lines
+
+    def _emit_stmt(self, st: CStmt, indent: int) -> List[str]:
+        pad = "    " * indent
+        if isinstance(st, CEmptyStmt):
+            return [f"{pad};"]
+        if isinstance(st, CBlock):
+            return self._emit_block(st, indent)
+        if isinstance(st, CVarDecl):
+            prefix = ""
+            if st.is_static:
+                prefix = "static "
+            decl = _format_c_decl(st.type, st.name, typedef_names=self.typedef_names)
+            if st.init is not None:
+                return [f"{pad}{prefix}{decl} = {self._emit_expr(st.init)};"]
+            return [f"{pad}{prefix}{decl};"]
+        if isinstance(st, CExprStmt):
+            return [f"{pad}{self._emit_expr(st.expr)};"]
+        if isinstance(st, CReturn):
+            if st.value is None:
+                return [f"{pad}return;"]
+            return [f"{pad}return {self._emit_expr(st.value)};"]
+        if isinstance(st, CBreak):
+            return [f"{pad}break;"]
+        if isinstance(st, CContinue):
+            return [f"{pad}continue;"]
+        if isinstance(st, CGoto):
+            return [f"{pad}goto {st.label};"]
+        if isinstance(st, CGotoExpr):
+            return [f"{pad}goto *{self._emit_expr(st.target)};"]
+        if isinstance(st, CLabel):
+            if st.stmt is None:
+                return [f"{pad}{st.name}: ;"]
+            sub = self._emit_stmt(st.stmt, indent)
+            return [f"{pad}{st.name}:"] + sub
+        if isinstance(st, CIf):
+            out = [f"{pad}if ({self._emit_expr(st.cond)})"]
+            if isinstance(st.then_branch, CBlock):
+                out.extend(self._emit_block(st.then_branch, indent))
+            else:
+                out.extend(self._emit_stmt(st.then_branch, indent + 1))
+            if st.else_branch is not None:
+                if isinstance(st.else_branch, CIf):
+                    sub = self._emit_stmt(st.else_branch, indent)
+                    sub[0] = f"{pad}else " + sub[0].lstrip()
+                    out.extend(sub)
+                elif isinstance(st.else_branch, CBlock):
+                    out.append(f"{pad}else")
+                    out.extend(self._emit_block(st.else_branch, indent))
+                else:
+                    out.append(f"{pad}else")
+                    out.extend(self._emit_stmt(st.else_branch, indent + 1))
+            return out
+        if isinstance(st, CWhile):
+            out = [f"{pad}while ({self._emit_expr(st.cond)})"]
+            if isinstance(st.body, CBlock):
+                out.extend(self._emit_block(st.body, indent))
+            else:
+                out.extend(self._emit_stmt(st.body, indent + 1))
+            return out
+        if isinstance(st, CDoWhile):
+            out = [f"{pad}do"]
+            if isinstance(st.body, CBlock):
+                out.extend(self._emit_block(st.body, indent))
+            else:
+                out.extend(self._emit_stmt(st.body, indent + 1))
+            out.append(f"{pad}while ({self._emit_expr(st.cond)});")
+            return out
+        if isinstance(st, CFor):
+            init_s = ""
+            if isinstance(st.init, CVarDecl):
+                decl = _format_c_decl(st.init.type, st.init.name, typedef_names=self.typedef_names)
+                init_s = f"{decl} = {self._emit_expr(st.init.init)}" if st.init.init is not None else decl
+            elif isinstance(st.init, CExpr):
+                init_s = self._emit_expr(st.init)
+            cond_s = self._emit_expr(st.cond) if st.cond is not None else ""
+            step_s = self._emit_expr(st.step) if st.step is not None else ""
+            out = [f"{pad}for ({init_s}; {cond_s}; {step_s})"]
+            if isinstance(st.body, CBlock):
+                out.extend(self._emit_block(st.body, indent))
+            else:
+                out.extend(self._emit_stmt(st.body, indent + 1))
+            return out
+        if isinstance(st, CSwitch):
+            out = [f"{pad}switch ({self._emit_expr(st.expr)}) {{"]
+            for c in st.cases:
+                if c.is_default:
+                    out.append(f"{pad}default:")
+                else:
+                    val_s = self._emit_expr(c.value) if c.value is not None else "0"
+                    out.append(f"{pad}case {val_s}:")
+                for sub in c.stmts:
+                    out.extend(self._emit_stmt(sub, indent + 1))
+            out.append(f"{pad}}}")
+            return out
+        if isinstance(st, CAsmStmt):
+            return [f"{pad}{self._emit_asm(st)}"]
+        return [f"{pad}; /* unsupported stmt: {type(st).__name__} */"]
+
+    def _emit_asm(self, st: CAsmStmt) -> str:
+        # Prefer exact verbatim source text from span so every quote/clobber/label is preserved byte-for-byte.
+        raw_span = _extract_span_text(self.source_lines, st.span)
+        if raw_span and ("asm" in raw_span):
+            txt = raw_span.strip()
+            if not txt.endswith(";"):
+                txt += ";"
+            return txt
+        mods: List[str] = ["__asm__"]
+        if st.is_volatile:
+            mods.append("volatile")
+        if st.is_goto:
+            mods.append("goto")
+        tpl = _escape_c_string(st.template)
+        return f'{" ".join(mods)}("{tpl}");'
+
+    def _emit_expr(self, expr: CExpr, parent_prec: int = 0) -> str:
+        if isinstance(expr, CIntLit):
+            if expr.raw:
+                return expr.raw
+            suf = expr.suffix or ("UL" if expr.is_unsigned else "")
+            return f"{expr.value}{suf}"
+        if isinstance(expr, CFloatLit):
+            return expr.raw
+        if isinstance(expr, CStrLit):
+            if expr.raw:
+                return expr.raw
+            return f'"{_escape_c_string(expr.value)}"'
+        if isinstance(expr, CCharLit):
+            if expr.raw:
+                return expr.raw
+            return f"((int){expr.value})"
+        if isinstance(expr, CIdent):
+            return expr.name
+        if isinstance(expr, CUnaryOp):
+            op = expr.op
+            inner = self._emit_expr(expr.operand, 11)
+            if expr.is_postfix:
+                return f"({inner}{op})"
+            if op in ("++", "--", "*", "&", "~", "!", "+", "-"):
+                return f"({op}{inner})"
+            return f"({op} {inner})"
+        if isinstance(expr, CBinOp):
+            prec = _BINOP_PREC.get(expr.op, 0)
+            lhs = self._emit_expr(expr.left, prec)
+            rhs = self._emit_expr(expr.right, prec + 1)
+            res = f"{lhs} {expr.op} {rhs}"
+            # Avoid GCC -Wparentheses on mixed bitwise/shift/arithmetic trees.
+            if prec < parent_prec or (
+                parent_prec > 0
+                and expr.op in ("+", "-", "<<", ">>", "&", "|", "^", "&&", "||")
+            ):
+                return f"({res})"
+            return res
+        if isinstance(expr, CAssign):
+            return f"({self._emit_expr(expr.target)} {expr.op} {self._emit_expr(expr.value)})"
+        if isinstance(expr, CCall):
+            if (
+                isinstance(expr.callee, CIdent)
+                and expr.callee.name in ("va_arg", "__builtin_va_arg")
+                and len(expr.args) == 2
+                and isinstance(expr.args[1], CCast)
+            ):
+                arg0 = self._emit_expr(expr.args[0])
+                ty_s = _format_c_decl(expr.args[1].target_type, "", typedef_names=self.typedef_names)
+                return f"{expr.callee.name}({arg0}, {ty_s})"
+            callee = self._emit_expr(expr.callee, 12)
+            args = ", ".join(self._emit_expr(a) for a in expr.args)
+            return f"{callee}({args})"
+        if isinstance(expr, CIndex):
+            return f"{self._emit_expr(expr.base, 12)}[{self._emit_expr(expr.index)}]"
+        if isinstance(expr, CMember):
+            op = "->" if expr.is_arrow else "."
+            return f"{self._emit_expr(expr.base, 12)}{op}{expr.field}"
+        if isinstance(expr, CCast):
+            ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names)
+            return f"(({ty_s}){self._emit_expr(expr.expr, 11)})"
+        if isinstance(expr, CSizeof):
+            if expr.target_type is not None:
+                ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names)
+                return f"sizeof({ty_s})"
+            if expr.expr is not None:
+                return f"sizeof({self._emit_expr(expr.expr)})"
+            return "sizeof(int)"
+        if isinstance(expr, COffsetof):
+            ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names)
+            return f"__builtin_offsetof({ty_s}, {expr.field})"
+        if isinstance(expr, CTernary):
+            return f"({self._emit_expr(expr.cond)} ? {self._emit_expr(expr.then_expr)} : {self._emit_expr(expr.else_expr)})"
+        if isinstance(expr, CComma):
+            return f"({', '.join(self._emit_expr(e) for e in expr.exprs)})"
+        if isinstance(expr, CInitList):
+            items: List[str] = []
+            for idx, it in enumerate(expr.items):
+                val_s = self._emit_expr(it)
+                if idx < len(expr.designators) and expr.designators[idx]:
+                    items.append(f"{expr.designators[idx]} = {val_s}")
+                else:
+                    items.append(val_s)
+            body = "{ " + ", ".join(items) + " }"
+            if expr.target_type is not None:
+                ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names)
+                return f"(({ty_s}){body})"
+            return body
+        if isinstance(expr, CBuiltinTypesCompatible):
+            t1 = _format_c_decl(expr.type_a, "", typedef_names=self.typedef_names)
+            t2 = _format_c_decl(expr.type_b, "", typedef_names=self.typedef_names)
+            return f"__builtin_types_compatible_p({t1}, {t2})"
+        if isinstance(expr, CBuiltinChooseExpr):
+            return f"__builtin_choose_expr({self._emit_expr(expr.cond)}, {self._emit_expr(expr.then_expr)}, {self._emit_expr(expr.else_expr)})"
+        if isinstance(expr, CAddrOfLabel):
+            return f"&&{expr.label}"
+        if isinstance(expr, CStmtExpr):
+            inner = "\n".join(self._emit_block(expr.block, 0))
+            return f"({inner})"
+        return "0"
+
+
+def _format_zc_native64_type(ty: CType) -> str:
+    """Format a CType in ZC native64 representation (64-bit native pointers `*T` / `const *T`)."""
+    if ty.kind == "fn_ptr":
+        ret_t = _format_zc_native64_type(ty.ret) if ty.ret is not None else "void"
+        params = ", ".join(_format_zc_native64_type(p) for p in ty.params)
+        return f"fn({params}) -> {ret_t}"
+    if ty.ptr_depth > 0:
+        base = _PRIM_ZC_TYPE.get(ty.kind, ty.name or "u8")
+        if ty.kind == "void":
+            base = "u8"
+        if ty.is_const:
+            return f"const {'*' * ty.ptr_depth}{base}"
+        return f"{'*' * ty.ptr_depth}{base}"
+    if ty.array_dims:
+        base = _PRIM_ZC_TYPE.get(ty.kind, ty.name or "u8")
+        dims = "".join(f"[{d if d is not None else 0}]" for d in ty.array_dims)
+        return f"{base}{dims}"
+    return _PRIM_ZC_TYPE.get(ty.kind, ty.name or "i64")
+
+
+class Native64ZCEmitter:
+    """Emit native64 ZC summary/module source (zero `_m: &mut ZcMmuArena`, native `*T`, `#[link_section]`)."""
+
+    def __init__(self, unit: CLiftUnit, *, source: str = "") -> None:
+        self.unit = unit
+        self.source = source
+        self.source_lines = source.splitlines() if source else []
+        self._defines, self.directives = _extract_kernel_directives(source)
+        self.c_emitter = Native64CEmitter(unit, source=source)
+
+    def emit(self) -> str:
+        lines: List[str] = []
+        lines.append("// Generated by zclang.c_lift_native64 (--abi=native64)")
+        lines.append("// ABI: native 64-bit pointers (*T), unprefixed C symbols, no private arena param")
+        lines.append("")
+
+        dir_by_sym: Dict[str, List[str]] = {}
+        for macro_name, arg in self.directives:
+            sym = arg.split(",", 1)[0].strip()
+            dir_by_sym.setdefault(sym, []).append(f"{macro_name}({arg})")
+
+        for sd in self.unit.structs:
+            if sd.is_forward or not sd.name:
+                continue
+            lines.append(f"struct {sd.name} {{")
+            for f in sd.fields:
+                bf = f" /* :{f.bitfield_width} */" if f.bitfield_width is not None else ""
+                fname = f.name or "_pad"
+                lines.append(f"    {fname}: {_format_zc_native64_type(f.type)},{bf}")
+            lines.append("}")
+            lines.append("")
+
+        for fn in self.unit.functions:
+            if fn.body is None:
+                continue
+            sec = _validate_link_section(getattr(fn, "link_section", "") or "", self.unit.filename)
+            if sec:
+                lines.append(f'#[link_section("{sec}")]')
+            for d in dir_by_sym.get(fn.name, ()):
+                lines.append(f"// {d}")
+            params = ", ".join(f"{p.name}: {_format_zc_native64_type(p.type)}" for p in fn.params)
+            if fn.is_variadic:
+                params = f"{params}, ..." if params else "..."
+            ret = _format_zc_native64_type(fn.ret_type)
+            vis = "" if fn.is_static else "pub "
+            lines.append(f"{vis}fn {fn.name}({params}) -> {ret} {{")
+            for st in fn.body.stmts:
+                lines.append(f"    // {self.c_emitter._emit_stmt(st, 0)[0].strip()}")
+            lines.append("}")
+            lines.append("")
+
+        return "\n".join(lines).rstrip() + "\n"
+
+
+def emit_native64_c(unit: CLiftUnit, *, source: str = "") -> str:
+    """Emit GNU C11 with native 64-bit ABI from a `CLiftUnit`."""
+    return Native64CEmitter(unit, source=source).emit()
+
+
+def emit_native64_zc(unit: CLiftUnit, *, source: str = "") -> str:
+    """Emit native64 ZC module source from a `CLiftUnit`."""
+    return Native64ZCEmitter(unit, source=source).emit()
+
+
+def lift_c_native64_unit(
+    unit: CLiftUnit,
+    *,
+    emit: str = "c",
+    prune: bool = True,
+    source: str = "",
+) -> str:
+    """Lift a parsed `CLiftUnit` using `--abi=native64`."""
+    if prune:
+        unit = prune_dead_static_inlines(unit)
+    if emit == "zc":
+        return emit_native64_zc(unit, source=source)
+    if emit == "c":
+        return emit_native64_c(unit, source=source)
+    raise CLiftError(f"unsupported native64 emit format `{emit}` (expected 'c' or 'zc')", filename=unit.filename)
+
+
+def lift_c_native64_source(
+    source: str,
+    *,
+    filename: str = "<input>",
+    emit: str = "c",
+    prune: bool = True,
+) -> str:
+    """Parse and lift C source text using `--abi=native64`."""
+    unit = parse_c_source(source, filename=filename)
+    return lift_c_native64_unit(unit, emit=emit, prune=prune, source=source)
+
+
+def lift_c_native64_file(
+    path: str,
+    *,
+    preprocess: bool = False,
+    defines: Sequence[str] = (),
+    include_dirs: Sequence[str] = (),
+    emit: str = "c",
+    prune: bool = True,
+) -> str:
+    """Parse and lift a C file using `--abi=native64`."""
+    raw_source = Path(path).read_text(encoding="utf-8", errors="replace")
+    unit = parse_c_file(path, preprocess=preprocess, defines=defines, include_dirs=include_dirs)
+    return lift_c_native64_unit(unit, emit=emit, prune=prune, source=raw_source if not preprocess else "")
+
+
+def _main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m zclang.c_lift_native64",
+        description="Tree-shake and lift C11 translation units using --abi=native64.",
+    )
+    parser.add_argument("input", help="Input C source file")
+    parser.add_argument("-o", "--output", required=True, help="Output file path")
+    parser.add_argument("--format", choices=("c", "zc"), default="c", help="Output format (default: c)")
+    parser.add_argument("--abi", default="native64", help="ABI mode (native64)")
+    parser.add_argument("--preprocess", action="store_true", help="Run preprocessor before parsing")
+    parser.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory")
+    parser.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor define")
+    parser.add_argument("--no-prune", action="store_true", help="Disable prune_dead_static_inlines()")
+    parser.add_argument("--stats-json", default=None, help="Optional JSON telemetry output path")
+    args = parser.parse_args(argv)
+
+    if args.abi != "native64":
+        sys.stderr.write(f"error: unsupported --abi={args.abi} (expected native64)\n")
+        return 2
+
+    in_path = Path(args.input)
+    if not in_path.is_file():
+        sys.stderr.write(f"error: input file not found: {args.input}\n")
+        return 1
+
+    try:
+        raw_source = in_path.read_text(encoding="utf-8", errors="replace")
+        unit = parse_c_file(
+            str(in_path),
+            preprocess=args.preprocess,
+            defines=args.defines,
+            include_dirs=args.include_dirs,
+        )
+        if args.no_prune:
+            pruned_unit = unit
+            stats: Dict[str, object] = {
+                "funcs_before": len(unit.functions),
+                "funcs_after": len(unit.functions),
+                "funcs_pruned": 0,
+                "globals_before": len(unit.globals),
+                "globals_after": len(unit.globals),
+                "globals_pruned": 0,
+                "structs_before": len(unit.structs),
+                "structs_after": len(unit.structs),
+                "unions_before": len(unit.unions),
+                "unions_after": len(unit.unions),
+                "enums_before": len(unit.enums),
+                "enums_after": len(unit.enums),
+                "typedefs_before": len(unit.typedefs),
+                "typedefs_after": len(unit.typedefs),
+            }
+        else:
+            pruned_unit, stats = prune_dead_static_inlines_with_stats(unit)
+
+        src_for_spans = "" if args.preprocess else raw_source
+        if args.format == "zc":
+            out_text = emit_native64_zc(pruned_unit, source=src_for_spans)
+        else:
+            out_text = emit_native64_c(pruned_unit, source=src_for_spans)
+
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(out_text, encoding="utf-8")
+
+        if args.stats_json:
+            _defs, dirs = _extract_kernel_directives(raw_source)
+            stats_payload = dict(stats)
+            stats_payload.update({
+                "input": str(in_path),
+                "output": str(out_path),
+                "format": args.format,
+                "abi": "native64",
+                "prune": not args.no_prune,
+                "input_bytes": len(raw_source.encode("utf-8")),
+                "output_bytes": len(out_text.encode("utf-8")),
+                "directives": [f"{m}({a})" for m, a in dirs],
+            })
+            sp = Path(args.stats_json)
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text(json.dumps(stats_payload, indent=2) + "\n", encoding="utf-8")
+    except Exception as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -98,7 +98,8 @@ foreach(t IN ITEMS
     test_nnue_q20
     test_blackbox_pacer_mmu
     test_holographic_eval
-    test_interaction_swarm)
+    test_interaction_swarm
+    test_virtio_vrooom)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -138,7 +139,8 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_frame_sync_v1" OR t STREQUAL "test_late_reproj_v2"
        OR t STREQUAL "test_nnue_q20" OR t STREQUAL "test_blackbox_pacer_mmu"
        OR t STREQUAL "test_holographic_eval"
-       OR t STREQUAL "test_interaction_swarm")
+       OR t STREQUAL "test_interaction_swarm"
+       OR t STREQUAL "test_virtio_vrooom")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()

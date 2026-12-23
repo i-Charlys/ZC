@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Kbuild drop-in CC wrapper for ZC native64 lifting (modeled on Sparse cgcc).
+
+Usage:
+  make CC=/path/to/bin/zc-kbuild-cc REAL_CC=gcc bzImage
+
+Environment variables:
+  REAL_CC         Underlying C compiler (default: "gcc").
+  ZC_ALLOWLIST    Comma-separated relative `.c` paths to lift (e.g. "lib/hweight.c,lib/math/gcd.c").
+                  When empty/unset, every invocation passes straight through to REAL_CC.
+  ZC_STRICT_CI    "1" for fail-closed mode (nonzero exit on lift/compile failure).
+                  Default "0" (discovery mode: logs fallback and invokes REAL_CC directly).
+  ZC_KBUILD_LOG   Path to append structured JSONL telemetry per allowlisted TU.
+  ZC_KBUILD_NO_PRUNE  "1" to pass --no-prune to zclang.c_lift_native64.
+  ZC_KBUILD_HOSTCC    "1" to force immediate passthrough (never wrap HOSTCC).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Flags that immediately identify a compiler probe / non-compile invocation.
+_PROBE_FLAGS = frozenset({
+    "-v",
+    "--version",
+    "-dumpversion",
+    "-dumpfullversion",
+    "-dumpmachine",
+    "-dumpspecs",
+    "-E",
+    "-S",
+    "-M",
+    "-MM",
+})
+
+# Flags that consume the following argv token as their argument.
+_FLAGS_WITH_ARG = frozenset({
+    "-o",
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-iprefix",
+    "-iwithprefix",
+    "-iwithprefixbefore",
+    "-imacros",
+    "-include",
+    "-D",
+    "-U",
+    "-x",
+    "-MF",
+    "-MT",
+    "-MQ",
+    "-target",
+    "-mllvm",
+    "-aux-info",
+    "-param",
+    "--param",
+    "-T",
+    "-L",
+    "-l",
+    "-b",
+    "-V",
+    "-B",
+})
+
+_DEP_STANDALONE = frozenset({"-MD", "-MMD", "-M", "-MM", "-MP", "-MG"})
+_DEP_WITH_ARG = frozenset({"-MF", "-MT", "-MQ"})
+
+
+def _real_cc_argv() -> list[str]:
+    raw = os.environ.get("REAL_CC", "gcc").strip()
+    return shlex.split(raw) if raw else ["gcc"]
+
+
+def _exec_real_cc(args: list[str]) -> int:
+    cc = _real_cc_argv()
+    cmd = cc + args
+    os.execvp(cmd[0], cmd)
+    return 127  # unreachable
+
+
+def _normalize_rel(path: str) -> str:
+    p = path.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _parse_allowlist() -> list[str]:
+    raw = os.environ.get("ZC_ALLOWLIST", "")
+    items: list[str] = []
+    for part in raw.split(","):
+        s = _normalize_rel(part.strip())
+        if s:
+            items.append(s)
+    return items
+
+
+def _match_allowlist(input_path: str, allowlist: list[str]) -> str | None:
+    if not allowlist:
+        return None
+    norm = _normalize_rel(input_path)
+    candidates = [norm]
+    try:
+        rel = _normalize_rel(os.path.relpath(input_path, os.getcwd()))
+        if not rel.startswith("../") and rel not in candidates:
+            candidates.append(rel)
+    except ValueError:
+        pass
+    for entry in allowlist:
+        for cand in candidates:
+            if cand == entry:
+                return entry
+        if os.path.isabs(input_path) and norm.endswith("/" + entry):
+            return entry
+    return None
+
+
+def _analyze_args(args: list[str]) -> tuple[bool, list[str], str | None, str | None, bool, bool]:
+    """Return (is_passthrough, c_inputs, output_obj, dep_file, has_target_flag, wp_dep_mode)."""
+    if not args:
+        return True, [], None, None, False, False
+    if os.environ.get("ZC_KBUILD_HOSTCC") == "1":
+        return True, [], None, None, False, False
+
+    has_c = False
+    output_obj: str | None = None
+    dep_file: str | None = None
+    has_target_flag = False
+    wp_dep_mode = False
+    inputs: list[str] = []
+
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok in _PROBE_FLAGS or tok.startswith("-print-"):
+            return True, [], None, None, False, False
+        if tok == "-c":
+            has_c = True
+            i += 1
+            continue
+        if tok == "-o" and i + 1 < n:
+            output_obj = args[i + 1]
+            i += 2
+            continue
+        if tok.startswith("-o") and len(tok) > 2:
+            output_obj = tok[2:]
+            i += 1
+            continue
+        if tok in ("-MT", "-MQ"):
+            has_target_flag = True
+            i += 2
+            continue
+        if tok.startswith(("-MT", "-MQ")) and len(tok) > 3:
+            has_target_flag = True
+            i += 1
+            continue
+        if tok == "-MF" and i + 1 < n:
+            dep_file = args[i + 1]
+            i += 2
+            continue
+        if tok.startswith("-MF") and len(tok) > 3:
+            dep_file = tok[3:]
+            i += 1
+            continue
+        if tok.startswith("-Wp,"):
+            wp_parts = tok[4:].split(",")
+            j = 0
+            while j < len(wp_parts):
+                wp = wp_parts[j]
+                if wp in ("-MD", "-MMD", "-MF") and j + 1 < len(wp_parts):
+                    dep_file = wp_parts[j + 1]
+                    if wp in ("-MD", "-MMD"):
+                        wp_dep_mode = True
+                    j += 2
+                    continue
+                if wp in ("-MT", "-MQ") and j + 1 < len(wp_parts):
+                    has_target_flag = True
+                    j += 2
+                    continue
+                j += 1
+            i += 1
+            continue
+        if tok in _FLAGS_WITH_ARG:
+            i += 2
+            continue
+        if tok == "-":
+            return True, [], None, None, False, False
+        if tok.startswith("-"):
+            i += 1
+            continue
+        # Positional input file
+        if tok == "/dev/null" or tok.endswith(".S") or tok.endswith(".s"):
+            return True, [], None, None, False, False
+        inputs.append(tok)
+        i += 1
+
+    if not has_c or len(inputs) != 1 or not output_obj:
+        return True, inputs, output_obj, dep_file, has_target_flag, wp_dep_mode
+    if not inputs[0].endswith(".c"):
+        return True, inputs, output_obj, dep_file, has_target_flag, wp_dep_mode
+
+    return False, inputs, output_obj, dep_file, has_target_flag, wp_dep_mode
+
+
+def _rewrite_for_preprocess(
+    args: list[str],
+    tmp_i: str,
+    orig_obj: str,
+    has_target_flag: bool,
+    wp_dep_mode: bool,
+) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "-c":
+            out.append("-E")
+            i += 1
+            continue
+        if tok == "-o" and i + 1 < n:
+            out.extend(["-o", tmp_i])
+            i += 2
+            continue
+        if tok.startswith("-o") and len(tok) > 2:
+            out.extend(["-o", tmp_i])
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not has_target_flag:
+        default_target = os.path.basename(orig_obj) if wp_dep_mode else orig_obj
+        out.extend(["-MT", default_target])
+    return out
+
+
+def _strip_dep_flags(args: list[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok in _DEP_STANDALONE:
+            i += 1
+            continue
+        if tok in _DEP_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith(("-MF", "-MT", "-MQ")) and len(tok) > 3:
+            i += 1
+            continue
+        if tok.startswith("-Wp,"):
+            wp_parts = tok[4:].split(",")
+            kept: list[str] = []
+            j = 0
+            while j < len(wp_parts):
+                wp = wp_parts[j]
+                if wp in ("-MD", "-MMD", "-MF", "-MT", "-MQ") and j + 1 < len(wp_parts):
+                    j += 2
+                    continue
+                if wp in _DEP_STANDALONE:
+                    j += 1
+                    continue
+                if wp.startswith(("-MF", "-MT", "-MQ")) and len(wp) > 3:
+                    j += 1
+                    continue
+                kept.append(wp)
+                j += 1
+            if kept:
+                out.append("-Wp," + ",".join(kept))
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _replace_source_and_output(args: list[str], orig_src: str, new_src: str, orig_obj: str) -> list[str]:
+    out: list[str] = []
+    replaced_src = False
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok in _FLAGS_WITH_ARG and i + 1 < n:
+            out.extend([tok, args[i + 1]])
+            i += 2
+            continue
+        if not replaced_src and tok == orig_src:
+            out.append(new_src)
+            replaced_src = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced_src:
+        out.append(new_src)
+    # Ensure -o points to orig_obj (already preserved when present).
+    _ = orig_obj
+    return out
+
+
+def _append_log(record: dict[str, Any]) -> None:
+    log_path = os.environ.get("ZC_KBUILD_LOG", "").strip()
+    if not log_path:
+        return
+    try:
+        p = Path(log_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, sort_keys=True) + "\n"
+        with p.open("a", encoding="utf-8") as fh:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.write(line)
+                fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        sys.stderr.write(f"zc-kbuild-cc: warning: failed to write ZC_KBUILD_LOG: {exc}\n")
+
+
+def _fallback_or_fail(
+    *,
+    strict_ci: bool,
+    args: list[str],
+    record: dict[str, Any],
+    reason: str,
+    error_detail: str,
+) -> int:
+    record["reason"] = reason
+    record["error"] = error_detail[-1500:]
+    if strict_ci:
+        record["status"] = "error_strict"
+        _append_log(record)
+        sys.stderr.write(f"zc-kbuild-cc [strict CI]: {record['tu']}: {reason}\n{error_detail}\n")
+        return 1
+    record["status"] = "fallback"
+    _append_log(record)
+    return _exec_real_cc(args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    is_passthrough, inputs, output_obj, dep_file, has_target_flag, wp_dep_mode = _analyze_args(args)
+    if is_passthrough:
+        return _exec_real_cc(args)
+
+    src = inputs[0]
+    assert output_obj is not None
+    allowlist = _parse_allowlist()
+    matched_tu = _match_allowlist(src, allowlist)
+    if matched_tu is None:
+        return _exec_real_cc(args)
+
+    strict_ci = os.environ.get("ZC_STRICT_CI", "0").strip() == "1"
+    cc = _real_cc_argv()
+    t0 = time.monotonic()
+
+    record: dict[str, Any] = {
+        "ts": round(time.time(), 3),
+        "tu": matched_tu,
+        "input": src,
+        "output": output_obj,
+        "dep_file": dep_file,
+        "real_cc": " ".join(cc),
+        "mode": "strict_ci" if strict_ci else "discovery",
+    }
+
+    with tempfile.TemporaryDirectory(prefix="zc_kbuild_") as td:
+        tmp_i = os.path.join(td, "tu.i")
+        tmp_lifted = os.path.join(td, "tu.lifted.c")
+        tmp_stats = os.path.join(td, "stats.json")
+
+        # 1. Preprocess with exact KBUILD_CFLAGS + dep generation for fixdep
+        pp_args = _rewrite_for_preprocess(args, tmp_i, output_obj, has_target_flag, wp_dep_mode)
+        t_pp = time.monotonic()
+        pp_res = subprocess.run(cc + pp_args, text=True, capture_output=True)
+        record["pp_ms"] = round((time.monotonic() - t_pp) * 1000.0, 2)
+        if pp_res.returncode != 0 or not os.path.isfile(tmp_i):
+            return _fallback_or_fail(
+                strict_ci=strict_ci,
+                args=args,
+                record=record,
+                reason="preprocess_failed",
+                error_detail=(pp_res.stderr or pp_res.stdout or ""),
+            )
+        try:
+            with open(tmp_i, "r", encoding="utf-8", errors="replace") as fh:
+                record["preproc_lines"] = sum(1 for _ in fh)
+        except OSError:
+            pass
+
+        # 2. Lift preprocessed TU via python3 -m zclang.c_lift_native64
+        lift_cmd = [
+            sys.executable,
+            "-m",
+            "zclang.c_lift_native64",
+            tmp_i,
+            "-o",
+            tmp_lifted,
+            "--format",
+            "c",
+            "--stats-json",
+            tmp_stats,
+        ]
+        if os.environ.get("ZC_KBUILD_NO_PRUNE", "0").strip() == "1":
+            lift_cmd.append("--no-prune")
+
+        lift_env = os.environ.copy()
+        existing_pp = lift_env.get("PYTHONPATH", "")
+        lift_env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
+
+        t_lift = time.monotonic()
+        lift_res = subprocess.run(lift_cmd, text=True, capture_output=True, env=lift_env)
+        record["lift_ms"] = round((time.monotonic() - t_lift) * 1000.0, 2)
+        if lift_res.returncode != 0 or not os.path.isfile(tmp_lifted):
+            return _fallback_or_fail(
+                strict_ci=strict_ci,
+                args=args,
+                record=record,
+                reason="native64_lift_failed",
+                error_detail=(lift_res.stderr or lift_res.stdout or ""),
+            )
+
+        if os.path.isfile(tmp_stats):
+            try:
+                record["stats"] = json.loads(Path(tmp_stats).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        try:
+            lifted_bytes = os.path.getsize(tmp_lifted)
+            record["lifted_bytes"] = lifted_bytes
+            with open(tmp_lifted, "r", encoding="utf-8", errors="replace") as fh:
+                record["lifted_lines"] = sum(1 for _ in fh)
+        except OSError:
+            pass
+
+        # 3. Compile lifted C11 -> orig_obj preserving all KBUILD_CFLAGS, dep flags stripped
+        compile_args = _strip_dep_flags(_replace_source_and_output(args, src, tmp_lifted, output_obj))
+        t_cc = time.monotonic()
+        cc_res = subprocess.run(cc + compile_args, text=True, capture_output=True)
+        record["cc_ms"] = round((time.monotonic() - t_cc) * 1000.0, 2)
+        if cc_res.returncode != 0:
+            return _fallback_or_fail(
+                strict_ci=strict_ci,
+                args=args,
+                record=record,
+                reason="lifted_compile_failed",
+                error_detail=(cc_res.stderr or cc_res.stdout or ""),
+            )
+
+        if cc_res.stderr:
+            sys.stderr.write(cc_res.stderr)
+
+    record["status"] = "lifted"
+    record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+    _append_log(record)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

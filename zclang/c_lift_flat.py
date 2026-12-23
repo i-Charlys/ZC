@@ -14698,6 +14698,364 @@ class _FlatFnEmitter:
         return cnt, "i32"
 
 
+_IDENT_SCAN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PRESERVED_STATIC_PREFIXES = (
+    "__kstrtab_",
+    "__ksymtab_",
+    "___ksymtab",
+    "__UNIQUE_ID_",
+    "__initcall_",
+    "__exitcall_",
+    "__kprobe_blacklist",
+    "_kprobe_blacklist",
+    "__setup_",
+    "__param_",
+)
+_PRESERVED_ATTR_TOKENS = ("used", "section", "alias", "constructor", "destructor")
+
+
+def _is_preserved_static_decl(decl: Any) -> bool:
+    """Return True if a static function or global must be kept as a linker/ABI root."""
+    if getattr(decl, "link_section", ""):
+        return True
+    if getattr(decl, "is_used", False):
+        return True
+    if getattr(decl, "is_constructor", False) or getattr(decl, "is_destructor", False):
+        return True
+    if getattr(decl, "alias", ""):
+        return True
+    name = getattr(decl, "name", "") or ""
+    if any(name.startswith(pfx) for pfx in _PRESERVED_STATIC_PREFIXES):
+        return True
+    for attr in getattr(decl, "attrs", ()) or ():
+        attr_l = str(attr).lower()
+        if any(tok in attr_l for tok in _PRESERVED_ATTR_TOKENS):
+            return True
+    return False
+
+
+def prune_dead_static_inlines_with_stats(
+    unit: CLiftUnit,
+    *,
+    keep_names: Optional[Set[str]] = None,
+) -> Tuple[CLiftUnit, Dict[str, int]]:
+    """Conservative C11 Mark-and-Sweep AST tree-shaker.
+
+    Roots:
+    - All non-static functions and globals (plus `main`).
+    - All static symbols with `used`, `section`, `alias`, `constructor`, or `destructor`
+      (and Linux kernel export/kprobe/initcall table prefixes).
+    - Any symbol referenced in file-level asm (when present on `unit`).
+    - Any name in `keep_names`.
+
+    Transitive closure:
+    - Calls, address-taken callbacks, struct/global initializers, types/enums/typedefs,
+      and inline-asm operand identifiers.
+    """
+    extra_keep = set(keep_names) if keep_names else set()
+
+    funcs_by_name: Dict[str, List[CFuncDecl]] = {}
+    for fn in unit.functions:
+        funcs_by_name.setdefault(fn.name, []).append(fn)
+
+    globals_by_name: Dict[str, List[CGlobalVar]] = {}
+    for gv in unit.globals:
+        globals_by_name.setdefault(gv.name, []).append(gv)
+
+    structs_by_name: Dict[str, List[CStructDecl]] = {}
+    for sd in unit.structs:
+        structs_by_name.setdefault(sd.name, []).append(sd)
+
+    unions_by_name: Dict[str, List[CUnionDecl]] = {}
+    for ud in unit.unions:
+        unions_by_name.setdefault(ud.name, []).append(ud)
+
+    enums_by_name: Dict[str, List[CEnumDecl]] = {}
+    enum_item_to_enum: Dict[str, List[str]] = {}
+    for ed in unit.enums:
+        enums_by_name.setdefault(ed.name, []).append(ed)
+        for item in ed.items:
+            enum_item_to_enum.setdefault(item.name, []).append(ed.name)
+
+    typedefs_by_name: Dict[str, List[Any]] = {}
+    for td in unit.typedefs:
+        typedefs_by_name.setdefault(td.name, []).append(td)
+
+    marked_funcs: Set[str] = set()
+    marked_globals: Set[str] = set()
+    marked_structs: Set[str] = set()
+    marked_unions: Set[str] = set()
+    marked_enums: Set[str] = set()
+    marked_typedefs: Set[str] = set()
+
+    func_work: List[str] = []
+    global_work: List[str] = []
+    struct_work: List[str] = []
+    union_work: List[str] = []
+    enum_work: List[str] = []
+    typedef_work: List[str] = []
+
+    def _mark_func(name: str) -> None:
+        if name in funcs_by_name and name not in marked_funcs:
+            marked_funcs.add(name)
+            func_work.append(name)
+
+    def _mark_global(name: str) -> None:
+        if name in globals_by_name and name not in marked_globals:
+            marked_globals.add(name)
+            global_work.append(name)
+
+    def _mark_struct(name: str) -> None:
+        if name in structs_by_name and name not in marked_structs:
+            marked_structs.add(name)
+            struct_work.append(name)
+
+    def _mark_union(name: str) -> None:
+        if name in unions_by_name and name not in marked_unions:
+            marked_unions.add(name)
+            union_work.append(name)
+
+    def _mark_enum(name: str) -> None:
+        if name in enums_by_name and name not in marked_enums:
+            marked_enums.add(name)
+            enum_work.append(name)
+
+    def _mark_typedef(name: str) -> None:
+        if name in typedefs_by_name and name not in marked_typedefs:
+            marked_typedefs.add(name)
+            typedef_work.append(name)
+
+    def _mark_ident(name: str) -> None:
+        if not name:
+            return
+        _mark_func(name)
+        _mark_global(name)
+        if name in enum_item_to_enum:
+            for en_name in enum_item_to_enum[name]:
+                _mark_enum(en_name)
+        _mark_typedef(name)
+
+    def _mark_type(ty: Optional[CType]) -> None:
+        if ty is None:
+            return
+        if ty.kind == "struct" and ty.name:
+            _mark_struct(ty.name)
+        elif ty.kind == "union" and ty.name:
+            _mark_union(ty.name)
+        elif ty.kind == "enum" and ty.name:
+            _mark_enum(ty.name)
+        if ty.name and ty.name in typedefs_by_name:
+            _mark_typedef(ty.name)
+        if ty.c_name:
+            for tok in _IDENT_SCAN_RE.findall(ty.c_name):
+                if tok in typedefs_by_name:
+                    _mark_typedef(tok)
+                if tok in structs_by_name and ty.kind == "struct":
+                    _mark_struct(tok)
+                if tok in unions_by_name and ty.kind == "union":
+                    _mark_union(tok)
+                if tok in enums_by_name and ty.kind == "enum":
+                    _mark_enum(tok)
+        for f in ty.inline_fields:
+            _mark_type(f.type)
+        for p in ty.params:
+            _mark_type(p)
+        if ty.ret is not None:
+            _mark_type(ty.ret)
+        if ty.typeof_expr is not None:
+            _mark_expr(ty.typeof_expr)
+
+    def _mark_expr(expr: Optional[CExpr]) -> None:
+        if expr is None:
+            return
+        stack: List[CExpr] = [expr]
+        while stack:
+            e = stack.pop()
+            if isinstance(e, CIdent):
+                _mark_ident(e.name)
+            elif isinstance(e, CUnaryOp):
+                stack.append(e.operand)
+            elif isinstance(e, CBinOp):
+                stack.append(e.left)
+                stack.append(e.right)
+            elif isinstance(e, CAssign):
+                stack.append(e.target)
+                stack.append(e.value)
+            elif isinstance(e, CCast):
+                _mark_type(e.target_type)
+                stack.append(e.expr)
+            elif isinstance(e, CCall):
+                stack.append(e.callee)
+                stack.extend(e.args)
+            elif isinstance(e, CMember):
+                stack.append(e.base)
+            elif isinstance(e, CIndex):
+                stack.append(e.base)
+                stack.append(e.index)
+            elif isinstance(e, CTernary):
+                stack.append(e.cond)
+                stack.append(e.then_expr)
+                stack.append(e.else_expr)
+            elif isinstance(e, CComma):
+                stack.extend(e.exprs)
+            elif isinstance(e, CInitList):
+                if e.target_type is not None:
+                    _mark_type(e.target_type)
+                stack.extend(e.items)
+            elif isinstance(e, CSizeof):
+                if e.target_type is not None:
+                    _mark_type(e.target_type)
+                if e.expr is not None:
+                    stack.append(e.expr)
+            elif isinstance(e, COffsetof):
+                _mark_type(e.target_type)
+            elif isinstance(e, CBuiltinTypesCompatible):
+                _mark_type(e.type_a)
+                _mark_type(e.type_b)
+            elif isinstance(e, CBuiltinChooseExpr):
+                stack.append(e.cond)
+                stack.append(e.then_expr)
+                stack.append(e.else_expr)
+            elif isinstance(e, CStmtExpr):
+                _mark_stmt(e.block)
+
+    def _mark_stmt(stmt: Optional[CStmt]) -> None:
+        for st in _walk_stmts(stmt):
+            if isinstance(st, CVarDecl):
+                _mark_type(st.type)
+                _mark_expr(st.init)
+            elif isinstance(st, CExprStmt):
+                _mark_expr(st.expr)
+            elif isinstance(st, CReturn):
+                _mark_expr(st.value)
+            elif isinstance(st, CIf):
+                _mark_expr(st.cond)
+            elif isinstance(st, (CWhile, CDoWhile)):
+                _mark_expr(st.cond)
+            elif isinstance(st, CFor):
+                if isinstance(st.init, CExpr):
+                    _mark_expr(st.init)
+                _mark_expr(st.cond)
+                _mark_expr(st.step)
+            elif isinstance(st, CSwitch):
+                _mark_expr(st.expr)
+                for c in st.cases:
+                    if c.value is not None:
+                        _mark_expr(c.value)
+            elif isinstance(st, CGotoExpr):
+                _mark_expr(st.target)
+            elif isinstance(st, CAsmStmt):
+                for tok in _IDENT_SCAN_RE.findall(st.raw_body or ""):
+                    _mark_ident(tok)
+                for tok in _IDENT_SCAN_RE.findall(st.template or ""):
+                    _mark_ident(tok)
+
+    # Seed roots
+    for fn in unit.functions:
+        if not fn.is_static or fn.name == "main" or fn.name in extra_keep or _is_preserved_static_decl(fn):
+            _mark_func(fn.name)
+    for gv in unit.globals:
+        if not gv.is_static or gv.name in extra_keep or _is_preserved_static_decl(gv):
+            _mark_global(gv.name)
+    for nm in extra_keep:
+        _mark_ident(nm)
+    for file_asm in getattr(unit, "file_asms", ()) or ():
+        txt = file_asm if isinstance(file_asm, str) else f"{getattr(file_asm, 'template', '')} {getattr(file_asm, 'raw_body', '')}"
+        for tok in _IDENT_SCAN_RE.findall(txt):
+            _mark_ident(tok)
+            if tok in structs_by_name:
+                _mark_struct(tok)
+            if tok in unions_by_name:
+                _mark_union(tok)
+            if tok in enums_by_name:
+                _mark_enum(tok)
+
+    # Transitive closure
+    while func_work or global_work or struct_work or union_work or enum_work or typedef_work:
+        while func_work:
+            fn_name = func_work.pop()
+            for fn in funcs_by_name[fn_name]:
+                _mark_type(fn.ret_type)
+                for p in fn.params:
+                    _mark_type(p.type)
+                if fn.body is not None:
+                    _mark_stmt(fn.body)
+        while global_work:
+            gv_name = global_work.pop()
+            for gv in globals_by_name[gv_name]:
+                _mark_type(gv.type)
+                if gv.init is not None:
+                    _mark_expr(gv.init)
+        while struct_work:
+            st_name = struct_work.pop()
+            for sd in structs_by_name[st_name]:
+                for f in sd.fields:
+                    _mark_type(f.type)
+        while union_work:
+            un_name = union_work.pop()
+            for ud in unions_by_name[un_name]:
+                for f in ud.fields:
+                    _mark_type(f.type)
+        while enum_work:
+            en_name = enum_work.pop()
+            for ed in enums_by_name[en_name]:
+                for item in ed.items:
+                    if item.value is not None:
+                        _mark_expr(item.value)
+        while typedef_work:
+            td_name = typedef_work.pop()
+            for td in typedefs_by_name[td_name]:
+                _mark_type(td.target)
+
+    # Sweep preserving original order
+    kept_funcs = tuple(fn for fn in unit.functions if fn.name in marked_funcs)
+    kept_globals = tuple(gv for gv in unit.globals if gv.name in marked_globals)
+    kept_structs = tuple(sd for sd in unit.structs if sd.name in marked_structs)
+    kept_unions = tuple(ud for ud in unit.unions if ud.name in marked_unions)
+    kept_enums = tuple(ed for ed in unit.enums if ed.name in marked_enums)
+    kept_typedefs = tuple(td for td in unit.typedefs if td.name in marked_typedefs)
+
+    pruned = CLiftUnit(
+        filename=unit.filename,
+        includes=unit.includes,
+        macro_consts=unit.macro_consts,
+        fn_macros=unit.fn_macros,
+        typedefs=kept_typedefs,
+        enums=kept_enums,
+        structs=kept_structs,
+        unions=kept_unions,
+        globals=kept_globals,
+        functions=kept_funcs,
+    )
+    stats: Dict[str, int] = {
+        "funcs_before": len(unit.functions),
+        "funcs_after": len(kept_funcs),
+        "funcs_pruned": len(unit.functions) - len(kept_funcs),
+        "globals_before": len(unit.globals),
+        "globals_after": len(kept_globals),
+        "globals_pruned": len(unit.globals) - len(kept_globals),
+        "structs_before": len(unit.structs),
+        "structs_after": len(kept_structs),
+        "unions_before": len(unit.unions),
+        "unions_after": len(kept_unions),
+        "enums_before": len(unit.enums),
+        "enums_after": len(kept_enums),
+        "typedefs_before": len(unit.typedefs),
+        "typedefs_after": len(kept_typedefs),
+    }
+    return pruned, stats
+
+
+def prune_dead_static_inlines(
+    unit: CLiftUnit,
+    *,
+    keep_names: Optional[Set[str]] = None,
+) -> CLiftUnit:
+    """Conservative C11 Mark-and-Sweep AST tree-shaker (drops unreachable static inlines/types)."""
+    pruned, _stats = prune_dead_static_inlines_with_stats(unit, keep_names=keep_names)
+    return pruned
+
+
 def lift_c_flat_source(
     source: str,
     *,
@@ -14705,8 +15063,15 @@ def lift_c_flat_source(
     preprocess: bool = False,
     dialect_paths: Optional[Sequence[str]] = None,
     extern_mode: str = "strict",
+    abi: str = "flat32",
+    prune: bool = False,
 ) -> str:
+    if abi == "native64":
+        from zclang.c_lift_native64 import lift_c_native64_source
+        return lift_c_native64_source(source, filename=filename, emit="zc", prune=True)
     unit = parse_c_source(source, filename=filename)
+    if prune:
+        unit = prune_dead_static_inlines(unit)
     return FlatLifter(unit, dialect_paths=dialect_paths, extern_mode=extern_mode).lift()
 
 
@@ -14718,8 +15083,22 @@ def lift_c_flat_file(
     include_dirs: Sequence[str] = (),
     dialect_paths: Optional[Sequence[str]] = None,
     extern_mode: str = "strict",
+    abi: str = "flat32",
+    prune: bool = False,
 ) -> str:
+    if abi == "native64":
+        from zclang.c_lift_native64 import lift_c_native64_file
+        return lift_c_native64_file(
+            path,
+            preprocess=preprocess,
+            defines=defines,
+            include_dirs=include_dirs,
+            emit="zc",
+            prune=True,
+        )
     unit = parse_c_file(path, preprocess=preprocess, defines=defines, include_dirs=include_dirs)
+    if prune:
+        unit = prune_dead_static_inlines(unit)
     return FlatLifter(unit, dialect_paths=dialect_paths, extern_mode=extern_mode).lift()
 
 
@@ -14727,6 +15106,13 @@ def lift_c_flat_units(
     units: Sequence[CLiftUnit],
     extern_mode: str = "abi",
     dialect_paths: Optional[Sequence[str]] = None,
+    abi: str = "flat32",
+    prune: bool = False,
 ) -> str:
     merged = _merge_c_units(units)
+    if abi == "native64":
+        from zclang.c_lift_native64 import lift_c_native64_unit
+        return lift_c_native64_unit(merged, emit="zc", prune=True)
+    if prune:
+        merged = prune_dead_static_inlines(merged)
     return FlatLifter(merged, dialect_paths=dialect_paths, extern_mode=extern_mode).lift()
