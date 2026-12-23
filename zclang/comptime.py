@@ -63,6 +63,8 @@ from zclang.ast import (
     ParallelExpr,
     Pattern,
     PhaseDef,
+    SwarmInteractDef,
+    SwarmWireDef,
     PrimType,
     Program,
     RangeExpr,
@@ -1598,6 +1600,28 @@ class _ComptimeLowerer:
                         capacity=new_cap,
                     )
                 )
+            elif isinstance(item, SwarmInteractDef):
+                self.ev._push_scope()
+                self.ev.scopes[-1][item.lhs.name] = _CtVal(_NON_CONST_SENTINEL, None)
+                self.ev.scopes[-1][item.rhs.name] = _CtVal(_NON_CONST_SENTINEL, None)
+                try:
+                    new_body_sw = self._lower_block(item.body)
+                finally:
+                    self.ev._pop_scope()
+                out_items.append(
+                    SwarmInteractDef(
+                        attrs=item.attrs,
+                        name=item.name,
+                        lhs=item.lhs,
+                        rhs=item.rhs,
+                        return_type=item.return_type,
+                        body=new_body_sw,
+                        span=item.span,
+                        is_pub=item.is_pub,
+                    )
+                )
+            elif isinstance(item, SwarmWireDef):
+                out_items.append(item)
             elif isinstance(item, PhaseDef):
                 self.ev._push_scope()
                 for p in item.params:

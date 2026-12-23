@@ -1,0 +1,45 @@
+// std/swarm.zc — ZC Active-Pair Interaction Swarm & Sovereign IPC Helpers
+//
+// Canonical ZC syntax using `swarm interact (a >< b)`, `swarm wire`, and `par(swarm)`.
+// Zero floats, zero heap allocation, mirrors `lean4/ZcvidInteractionSwarmProof.lean`
+// and `csrc/zc_interaction_swarm.h`.
+
+cimport "zc_interaction_swarm.h"
+
+pub const SWARM_IPC_MODE_PAGE_FLIP: u32 := 0u32
+pub const SWARM_IPC_MODE_CAPSULE_1WAY: u32 := 1u32
+pub const SWARM_IPC_MODE_WFE_MIGRANT: u32 := 2u32
+pub const SWARM_IPC_MODE_ZCRUDP: u32 := 3u32
+
+pub const SWARM_IPC_OWNER_A_RW: u32 := 0u32
+pub const SWARM_IPC_IN_TRANSIT: u32 := 1u32
+pub const SWARM_IPC_OWNER_B_RW: u32 := 2u32
+pub const SWARM_IPC_ABORTED: u32 := 3u32
+
+pub swarm wire swarm_ipc_default(payload: u64, escrow: i64, mode: "capsule_1way")
+
+pub swarm interact swarm_pair_mix(a: u64 >< b: u64) -> u64 {
+    x := a ^ (b *% 0x9E3779B97F4A7C15u64)
+    y := x ^ (x >> 27u64)
+    z := y *% 0xBF58476D1CE4E5B9u64
+    return z ^ (z >> 31u64)
+}
+
+pub fn swarm_next_gen(g: u32) -> u32 {
+    if g == 0u32 || g >= 65535u32 {
+        return 1u32
+    }
+    return g + 1u32
+}
+
+pub fn swarm_escrow_begin(sender_balance: i64, delta: i64) -> i64 {
+    return sender_balance -% delta
+}
+
+pub fn swarm_escrow_abort(held_balance: i64, delta: i64) -> i64 {
+    return held_balance +% delta
+}
+
+pub fn swarm_gravity_improves(w_stay_b: u64, w_pull_b: u64) -> bool {
+    return w_pull_b > w_stay_b
+}

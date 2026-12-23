@@ -602,6 +602,7 @@ SOVEREIGN_CSRC_CATALOG: Dict[str, Tuple[str, str, str]] = {
     "zc_dbsp.h": ("L2_DATAPLANE", "dbsp_incremental_zset", "codegen_c11"),
     "zc_frame_sync_v1.h": ("L2_DATAPLANE", "frame_sync_protocol", "csrc_runtime"),
     "zc_holographic_eval.h": ("L2_DATAPLANE", "holographic_lazy_semigroup_eval", "stdlib/holographic"),
+    "zc_interaction_swarm.h": ("L2_DATAPLANE", "interaction_swarm_sovereign_ipc", "stdlib/swarm"),
     "zc_par_for.h": ("L2_DATAPLANE", "fork_join_par_for", "phase_scheduler"),
     "zc_plat_state.h": ("L2_DATAPLANE", "platform_state", "csrc_runtime"),
     "zc_sim_dst.h": ("L2_DATAPLANE", "deterministic_sim_dst", "stdlib/sim"),

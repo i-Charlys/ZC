@@ -45,6 +45,9 @@ int zc_turbo_unused_main(void);
 #define CRC_ITERS   2000
 #define TEL_STEPS   4096u
 #define TEL_ITERS   50000
+#define IPC_ITERS   20000
+#define SWARM_ITERS 4000
+#define SWARM_PAIRS 32u
 #define FILTER_MOD  UINT64_C(1000000007)
 
 static volatile uint64_t g_sink = 0u;
@@ -478,6 +481,150 @@ static uint64_t c_telemetry_ologn(uint64_t alpha, uint64_t beta, uint64_t x0, ui
 }
 #endif /* BENCH_MODE == 1 */
 
+static uint64_t c_ipc_fnv_u64(uint64_t h, uint64_t v) {
+    for (int b = 0; b < 8; ++b) {
+        h ^= (v >> (b * 8)) & UINT64_C(0xFF);
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t c_ipc_seal_u64(uint64_t op_tag, uint64_t payload, uint64_t steps, uint32_t region_id, uint32_t gen) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    h = c_ipc_fnv_u64(h, op_tag);
+    h = c_ipc_fnv_u64(h, payload);
+    h = c_ipc_fnv_u64(h, steps);
+    return c_ipc_fnv_u64(h, ((uint64_t)region_id << 32u) | (uint64_t)gen);
+}
+
+/* Baseline IPC: 16-hop locked ping-pong with atomic spinlock + 64B memcpy + TOCTOU verify per hop. */
+static uint64_t run_ipc_pingpong_locked(uint64_t *out_chk) {
+    _Atomic uint32_t lock = 0u;
+    uint8_t frame_a[64], frame_b[64];
+    memset(frame_a, 0, sizeof(frame_a));
+    memset(frame_b, 0, sizeof(frame_b));
+    uint64_t chk = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)IPC_ITERS; ++i) {
+        uint64_t op_tag = UINT64_C(0x42);
+        uint64_t seed = (uint64_t)i + 1u;
+        uint32_t gen = (i % 65534u) + 1u;
+        int64_t sender_bal = 1000 - 250;
+        uint32_t abort_sim = ((i & 7u) == 0u) ? 1u : 0u;
+        uint64_t acc = seed;
+        uint32_t ok = 0u;
+        if (abort_sim != 0u) {
+            sender_bal += 250;
+        } else {
+            for (uint64_t hop = 0u; hop < 16u; ++hop) {
+                uint32_t expected = 0u;
+                while (!atomic_compare_exchange_weak_explicit(&lock, &expected, 1u, memory_order_acquire, memory_order_relaxed)) {
+                    expected = 0u;
+                }
+                memcpy(frame_a, &acc, sizeof(acc));
+                memcpy(frame_b, frame_a, sizeof(frame_b));
+                g_sink ^= c_ipc_seal_u64(op_tag, acc, hop, 7u, gen);
+                memcpy(&acc, frame_b, sizeof(acc));
+                acc = (acc * UINT64_C(6364136223846793005)) + UINT64_C(1442695040888963407) + op_tag;
+                atomic_store_explicit(&lock, 0u, memory_order_release);
+            }
+            acc ^= c_ipc_seal_u64(op_tag, seed, 16u, 7u, gen);
+            ok = 1u;
+        }
+        chk = (chk * UINT64_C(1315423911)) ^ acc ^ (uint64_t)sender_bal ^ (uint64_t)ok;
+    }
+    *out_chk = chk;
+    return (uint64_t)IPC_ITERS;
+}
+
+/* Baseline Swarm: lock-guarded indirect queue per active-pair step. */
+static uint64_t run_swarm_locked_queue(uint64_t *out_chk) {
+    _Atomic uint32_t lock = 0u;
+    uint64_t vals[SWARM_PAIRS * 2u];
+    uint32_t q_lhs[SWARM_PAIRS], q_rhs[SWARM_PAIRS];
+    uint64_t chk = 0u;
+    for (uint32_t it = 0u; it < (uint32_t)SWARM_ITERS; ++it) {
+        for (uint32_t i = 0u; i < SWARM_PAIRS * 2u; ++i) {
+            vals[i] = (uint64_t)it + (uint64_t)i * UINT64_C(17) + 1u;
+        }
+        for (uint32_t p = 0u; p < SWARM_PAIRS; ++p) {
+            q_lhs[p] = p * 2u;
+            q_rhs[p] = p * 2u + 1u;
+        }
+        uint64_t round_chk = 0u;
+        for (uint32_t p = 0u; p < SWARM_PAIRS; ++p) {
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                uint32_t expected = 0u;
+                while (!atomic_compare_exchange_weak_explicit(&lock, &expected, 1u, memory_order_acquire, memory_order_relaxed)) {
+                    expected = 0u;
+                }
+                uint32_t ia = q_lhs[p], ib = q_rhs[p];
+                uint64_t a = vals[ia], b = vals[ib];
+                uint64_t na = (a * UINT64_C(131)) ^ (b + UINT64_C(17));
+                uint64_t nb = (b * UINT64_C(131)) ^ (a + UINT64_C(17));
+                vals[ia] = na;
+                vals[ib] = nb;
+                atomic_store_explicit(&lock, 0u, memory_order_release);
+            }
+            round_chk ^= vals[q_lhs[p]] ^ vals[q_rhs[p]];
+        }
+        chk ^= round_chk + (uint64_t)it;
+    }
+    *out_chk = chk;
+    return (uint64_t)SWARM_ITERS;
+}
+
+#if BENCH_MODE == 1
+static uint64_t run_ipc_turbo_c(uint64_t *out_chk) {
+    uint64_t chk = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)IPC_ITERS; ++i) {
+        uint64_t op_tag = UINT64_C(0x42);
+        uint64_t seed = (uint64_t)i + 1u;
+        uint32_t gen = (i % 65534u) + 1u;
+        int64_t sender_bal = 1000 - 250;
+        uint64_t acc = seed;
+        uint32_t ok = 0u;
+        if (gen == 0u || ((i & 7u) == 0u)) {
+            sender_bal += 250;
+        } else {
+            uint64_t seal = c_ipc_seal_u64(op_tag, seed, 16u, 7u, gen);
+            for (uint64_t s = 0u; s < 16u; ++s) {
+                acc = (acc * UINT64_C(6364136223846793005)) + UINT64_C(1442695040888963407) + op_tag;
+            }
+            acc ^= seal;
+            ok = 1u;
+        }
+        chk = (chk * UINT64_C(1315423911)) ^ acc ^ (uint64_t)sender_bal ^ (uint64_t)ok;
+    }
+    *out_chk = chk;
+    return (uint64_t)IPC_ITERS;
+}
+
+static uint64_t run_swarm_turbo_c(uint64_t *out_chk) {
+    uint64_t vals[SWARM_PAIRS * 2u];
+    uint64_t chk = 0u;
+    for (uint32_t it = 0u; it < (uint32_t)SWARM_ITERS; ++it) {
+        for (uint32_t i = 0u; i < SWARM_PAIRS * 2u; ++i) {
+            vals[i] = (uint64_t)it + (uint64_t)i * UINT64_C(17) + 1u;
+        }
+        uint64_t round_chk = 0u;
+        for (uint32_t p = 0u; p < SWARM_PAIRS; ++p) {
+            uint64_t a = vals[p * 2u], b = vals[p * 2u + 1u];
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                uint64_t na = (a * UINT64_C(131)) ^ (b + UINT64_C(17));
+                uint64_t nb = (b * UINT64_C(131)) ^ (a + UINT64_C(17));
+                a = na; b = nb;
+            }
+            vals[p * 2u] = a;
+            vals[p * 2u + 1u] = b;
+            round_chk ^= a ^ b;
+        }
+        chk ^= round_chk + (uint64_t)it;
+    }
+    *out_chk = chk;
+    return (uint64_t)SWARM_ITERS;
+}
+#endif
+
 #else /* BENCH_MODE == 2 (ZC Sovereign Turbo) */
 
 static uint64_t run_sched_zc(uint64_t *out_chk) {
@@ -537,6 +684,33 @@ static uint32_t zc_crc32_wrap(uint8_t *buf, uint32_t len) {
     return zc_fn_zc_turbo_crc32(sl);
 }
 
+static uint64_t run_ipc_zc(uint64_t *out_chk) {
+    uint64_t chk = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)IPC_ITERS; ++i) {
+        uint64_t seed = (uint64_t)i + 1u;
+        uint32_t gen = (i % 65534u) + 1u;
+        uint32_t abort_sim = ((i & 7u) == 0u) ? 1u : 0u;
+        ZcStruct_ZcIpcRes r = zc_fn_zc_turbo_ipc_1way(UINT64_C(0x42), seed, 16u, 7u, gen, 250, abort_sim);
+        chk = (chk * UINT64_C(1315423911)) ^ r.out_val ^ (uint64_t)r.sender_bal ^ (uint64_t)r.ok;
+    }
+    *out_chk = chk;
+    return (uint64_t)IPC_ITERS;
+}
+
+static uint64_t run_swarm_zc(uint64_t *out_chk) {
+    uint64_t vals[SWARM_PAIRS * 2u];
+    uint64_t chk = 0u;
+    for (uint32_t it = 0u; it < (uint32_t)SWARM_ITERS; ++it) {
+        for (uint32_t i = 0u; i < SWARM_PAIRS * 2u; ++i) {
+            vals[i] = (uint64_t)it + (uint64_t)i * UINT64_C(17) + 1u;
+        }
+        Zc_SLRW_R_P_u64 sl = { (uint8_t *)vals, vals, SWARM_PAIRS * 2u };
+        chk ^= zc_fn_zc_turbo_swarm_pairs(sl, SWARM_PAIRS, 4u) + (uint64_t)it;
+    }
+    *out_chk = chk;
+    return (uint64_t)SWARM_ITERS;
+}
+
 #endif /* BENCH_MODE */
 
 int main(void) {
@@ -570,8 +744,8 @@ int main(void) {
     }
 
     uint64_t t[RUNS], chk = 0u;
-    double sched_ns = 0.0, slab_ns = 0.0, crc_ns = 0.0, tel_ns = 0.0;
-    uint64_t sched_chk = 0u, slab_chk = 0u, crc_chk = 0u, tel_chk = 0u;
+    double sched_ns = 0.0, slab_ns = 0.0, crc_ns = 0.0, tel_ns = 0.0, ipc_ns = 0.0, swarm_ns = 0.0;
+    uint64_t sched_chk = 0u, slab_chk = 0u, crc_chk = 0u, tel_chk = 0u, ipc_chk = 0u, swarm_chk = 0u;
 
     /* Warmup + measure primary mode */
 #if BENCH_MODE == 2
@@ -616,6 +790,18 @@ int main(void) {
         t[r] = now_ns() - s; g_sink ^= acc; tel_chk = acc;
     }
     tel_ns = median_ns_per_op(t, TEL_ITERS);
+
+    (void)run_ipc_zc(&chk); g_sink ^= chk;
+    for (int r = 0; r < RUNS; ++r) {
+        uint64_t s = now_ns(); (void)run_ipc_zc(&chk); t[r] = now_ns() - s; g_sink ^= chk;
+    }
+    ipc_ns = median_ns_per_op(t, IPC_ITERS); ipc_chk = chk;
+
+    (void)run_swarm_zc(&chk); g_sink ^= chk;
+    for (int r = 0; r < RUNS; ++r) {
+        uint64_t s = now_ns(); (void)run_swarm_zc(&chk); t[r] = now_ns() - s; g_sink ^= chk;
+    }
+    swarm_ns = median_ns_per_op(t, SWARM_ITERS); swarm_chk = chk;
 #else
     (void)run_sched_linear_div64(&chk); g_sink ^= chk;
     for (int r = 0; r < RUNS; ++r) {
@@ -658,23 +844,39 @@ int main(void) {
         t[r] = now_ns() - s; g_sink ^= acc; tel_chk = acc;
     }
     tel_ns = median_ns_per_op(t, TEL_ITERS);
+
+    (void)run_ipc_pingpong_locked(&chk); g_sink ^= chk;
+    for (int r = 0; r < RUNS; ++r) {
+        uint64_t s = now_ns(); (void)run_ipc_pingpong_locked(&chk); t[r] = now_ns() - s; g_sink ^= chk;
+    }
+    ipc_ns = median_ns_per_op(t, IPC_ITERS); ipc_chk = chk;
+
+    (void)run_swarm_locked_queue(&chk); g_sink ^= chk;
+    for (int r = 0; r < RUNS; ++r) {
+        uint64_t s = now_ns(); (void)run_swarm_locked_queue(&chk); t[r] = now_ns() - s; g_sink ^= chk;
+    }
+    swarm_ns = median_ns_per_op(t, SWARM_ITERS); swarm_chk = chk;
 #endif
 
     printf("{\"label\":\"%s\",\"crc_123456789\":\"0x%08x\",\"crc_zcos2\":\"0x%08x\","
            "\"sched_ns_op\":%.3f,\"sched_chk\":\"0x%016llx\","
            "\"slab_ns_op\":%.3f,\"slab_chk\":\"0x%016llx\","
            "\"crc64k_ns_op\":%.3f,\"crc64k_chk\":\"0x%08llx\","
-           "\"tel4k_ns_op\":%.3f,\"tel4k_chk\":\"0x%016llx\"}\n",
+           "\"tel4k_ns_op\":%.3f,\"tel4k_chk\":\"0x%016llx\","
+           "\"ipc_ns_op\":%.3f,\"ipc_chk\":\"0x%016llx\","
+           "\"swarm_ns_op\":%.3f,\"swarm_chk\":\"0x%016llx\"}\n",
            BENCH_LABEL, crc_v1, crc_v2,
            sched_ns, (unsigned long long)sched_chk,
            slab_ns, (unsigned long long)slab_chk,
            crc_ns, (unsigned long long)crc_chk,
-           tel_ns, (unsigned long long)tel_chk);
+           tel_ns, (unsigned long long)tel_chk,
+           ipc_ns, (unsigned long long)ipc_chk,
+           swarm_ns, (unsigned long long)swarm_chk);
 
 #if BENCH_MODE == 1
     /* Also emit fair algorithm-parity C comparators under identical CachyOS flags */
-    double p_sched_ns, p_slab_ns, p_crc_ns, p_tel_ns;
-    uint64_t p_sched_chk, p_slab_chk, p_crc_chk, p_tel_chk;
+    double p_sched_ns, p_slab_ns, p_crc_ns, p_tel_ns, p_ipc_ns, p_swarm_ns;
+    uint64_t p_sched_chk, p_slab_chk, p_crc_chk, p_tel_chk, p_ipc_chk, p_swarm_chk;
 
     (void)run_sched_turbo_c(&chk); g_sink ^= chk;
     for (int r = 0; r < RUNS; ++r) {
@@ -718,16 +920,32 @@ int main(void) {
     }
     p_tel_ns = median_ns_per_op(t, TEL_ITERS);
 
+    (void)run_ipc_turbo_c(&chk); g_sink ^= chk;
+    for (int r = 0; r < RUNS; ++r) {
+        uint64_t s = now_ns(); (void)run_ipc_turbo_c(&chk); t[r] = now_ns() - s; g_sink ^= chk;
+    }
+    p_ipc_ns = median_ns_per_op(t, IPC_ITERS); p_ipc_chk = chk;
+
+    (void)run_swarm_turbo_c(&chk); g_sink ^= chk;
+    for (int r = 0; r < RUNS; ++r) {
+        uint64_t s = now_ns(); (void)run_swarm_turbo_c(&chk); t[r] = now_ns() - s; g_sink ^= chk;
+    }
+    p_swarm_ns = median_ns_per_op(t, SWARM_ITERS); p_swarm_chk = chk;
+
     printf("{\"label\":\"cachyos_o3_algo_parity\",\"crc_123456789\":\"0x%08x\",\"crc_zcos2\":\"0x%08x\","
            "\"sched_ns_op\":%.3f,\"sched_chk\":\"0x%016llx\","
            "\"slab_ns_op\":%.3f,\"slab_chk\":\"0x%016llx\","
            "\"crc64k_ns_op\":%.3f,\"crc64k_chk\":\"0x%08llx\","
-           "\"tel4k_ns_op\":%.3f,\"tel4k_chk\":\"0x%016llx\"}\n",
+           "\"tel4k_ns_op\":%.3f,\"tel4k_chk\":\"0x%016llx\","
+           "\"ipc_ns_op\":%.3f,\"ipc_chk\":\"0x%016llx\","
+           "\"swarm_ns_op\":%.3f,\"swarm_chk\":\"0x%016llx\"}\n",
            c_crc32_slice8(vec1, 9u), c_crc32_slice8(vec2, 9u),
            p_sched_ns, (unsigned long long)p_sched_chk,
            p_slab_ns, (unsigned long long)p_slab_chk,
            p_crc_ns, (unsigned long long)p_crc_chk,
-           p_tel_ns, (unsigned long long)p_tel_chk);
+           p_tel_ns, (unsigned long long)p_tel_chk,
+           p_ipc_ns, (unsigned long long)p_ipc_chk,
+           p_swarm_ns, (unsigned long long)p_swarm_chk);
 #endif
     return 0;
 }

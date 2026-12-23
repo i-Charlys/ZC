@@ -78,6 +78,8 @@ from zclang.ast import (
     PathExpr,
     Pattern,
     PhaseDef,
+    SwarmInteractDef,
+    SwarmWireDef,
     PhaseTransition,
     PrimType,
     Program,
@@ -523,9 +525,18 @@ class Parser:
                 )
             if ntok.kind == TokenKind.IDENT and ntok.lexeme == "phase":
                 return self._parse_phase_def(attrs, is_pub=True, start_span_override=pub_tok.span)
+            if (
+                ntok.kind == TokenKind.IDENT
+                and ntok.lexeme == "swarm"
+                and self._peek(1).kind == TokenKind.IDENT
+                and self._peek(1).lexeme in ("interact", "wire")
+            ):
+                if self._peek(1).lexeme == "interact":
+                    return self._parse_swarm_interact_def(attrs, is_pub=True, start_span_override=pub_tok.span)
+                return self._parse_swarm_wire_def(attrs, is_pub=True, start_span_override=pub_tok.span)
             raise ZcError.single(
                 code="E1005",
-                message=f"expected `fn`, `extern`, `packed struct`, `struct`, `enum`, `flags`, `const`, `contract`, `opaque`, `table`, `incremental view`, or `phase` after `pub`, found `{ntok.lexeme or ntok.kind.value}`",
+                message=f"expected `fn`, `extern`, `packed struct`, `struct`, `enum`, `flags`, `const`, `contract`, `opaque`, `table`, `incremental view`, `phase`, or `swarm` after `pub`, found `{ntok.lexeme or ntok.kind.value}`",
                 span=ntok.span,
             )
         if tok.kind == TokenKind.KW_ENUM:
@@ -604,6 +615,15 @@ class Parser:
             return self._parse_incremental_view_def(attrs)
         if tok.kind == TokenKind.IDENT and tok.lexeme == "phase":
             return self._parse_phase_def(attrs)
+        if (
+            tok.kind == TokenKind.IDENT
+            and tok.lexeme == "swarm"
+            and self._peek(1).kind == TokenKind.IDENT
+            and self._peek(1).lexeme in ("interact", "wire")
+        ):
+            if self._peek(1).lexeme == "interact":
+                return self._parse_swarm_interact_def(attrs)
+            return self._parse_swarm_wire_def(attrs)
         if tok.kind == TokenKind.KW_FN:
             return self._parse_fn_def(attrs)
         raise ZcError.single(
@@ -2875,18 +2895,102 @@ class Parser:
         off = self._par_after_clause_offset()
         return off is not None and self._peek(off).kind == TokenKind.KW_FOR
 
+    def _parse_swarm_interact_def(
+        self,
+        attrs: Tuple[Attr, ...],
+        *,
+        is_pub: bool = False,
+        start_span_override: Optional[SourceSpan] = None,
+    ) -> SwarmInteractDef:
+        sw_tok = self._advance()  # contextual `swarm`
+        self._advance()  # contextual `interact`
+        start_span = attrs[0].span if attrs else (start_span_override or sw_tok.span)
+        name_tok = self._expect_ident_like("expected interaction rule name after `swarm interact`")
+        self._expect(TokenKind.LPAREN, "expected `(` after `swarm interact` rule name")
+        lhs = self._parse_param()
+        if not (self._at(TokenKind.GT) and self._peek(1).kind == TokenKind.LT):
+            raise ZcError.single(
+                code="E1005",
+                message="expected active-pair operator `><` between `swarm interact` endpoints",
+                span=self._cur().span,
+                hint="syntax: swarm interact name(a: T1 >< b: T2) -> Ret { ... }",
+            )
+        self._advance()  # '>'
+        self._advance()  # '<'
+        rhs = self._parse_param()
+        self._expect(TokenKind.RPAREN, "expected `)` after `swarm interact` pair endpoints")
+        ret_type: Optional[TypeExpr] = None
+        if self._at(TokenKind.ARROW):
+            self._advance()
+            ret_type = self._parse_type()
+        body = self._parse_block()
+        return SwarmInteractDef(
+            attrs=attrs,
+            name=name_tok.lexeme,
+            lhs=lhs,
+            rhs=rhs,
+            return_type=ret_type,
+            body=body,
+            span=start_span.merge(body.span),
+            is_pub=is_pub,
+        )
+
+    def _parse_swarm_wire_def(
+        self,
+        attrs: Tuple[Attr, ...],
+        *,
+        is_pub: bool = False,
+        start_span_override: Optional[SourceSpan] = None,
+    ) -> SwarmWireDef:
+        sw_tok = self._advance()  # contextual `swarm`
+        self._advance()  # contextual `wire`
+        start_span = attrs[0].span if attrs else (start_span_override or sw_tok.span)
+        name_tok = self._expect_ident_like("expected wire name after `swarm wire`")
+        self._expect(TokenKind.LPAREN, "expected `(` after `swarm wire` name")
+        p_kw = self._expect_ident_like("expected `payload` field in `swarm wire`")
+        if p_kw.lexeme != "payload":
+            raise ZcError.single(code="E1005", message=f"expected `payload:` in `swarm wire`, found `{p_kw.lexeme}`", span=p_kw.span)
+        self._expect(TokenKind.COLON, "expected `:` after `payload` in `swarm wire`")
+        payload_ty = self._parse_type()
+        self._expect(TokenKind.COMMA, "expected `,` after `payload` type in `swarm wire`")
+        e_kw = self._expect_ident_like("expected `escrow` field in `swarm wire`")
+        if e_kw.lexeme != "escrow":
+            raise ZcError.single(code="E1005", message=f"expected `escrow:` in `swarm wire`, found `{e_kw.lexeme}`", span=e_kw.span)
+        self._expect(TokenKind.COLON, "expected `:` after `escrow` in `swarm wire`")
+        escrow_ty = self._parse_type()
+        self._expect(TokenKind.COMMA, "expected `,` after `escrow` type in `swarm wire`")
+        m_kw = self._expect_ident_like("expected `mode` field in `swarm wire`")
+        if m_kw.lexeme != "mode":
+            raise ZcError.single(code="E1005", message=f"expected `mode:` in `swarm wire`, found `{m_kw.lexeme}`", span=m_kw.span)
+        self._expect(TokenKind.COLON, "expected `:` after `mode` in `swarm wire`")
+        mode_tok = self._expect(TokenKind.STR_LIT, "expected string literal for `mode` in `swarm wire`")
+        end_tok = self._expect(TokenKind.RPAREN, "expected `)` to close `swarm wire` declaration")
+        end_span = end_tok.span
+        if self._at(TokenKind.SEMI):
+            end_span = self._advance().span
+        return SwarmWireDef(
+            attrs=attrs,
+            name=name_tok.lexeme,
+            payload_type=payload_ty,
+            escrow_type=escrow_ty,
+            mode=mode_tok.str_value or "",
+            span=start_span.merge(end_span),
+            is_pub=is_pub,
+        )
+
     def _parse_par_clause(
         self,
-    ) -> Tuple[str, Optional[Expr], Optional[Expr], Optional[Expr], Optional[Expr]]:
-        """Parse optional `(exec_space[, tile=N][, halo=H][, threads=K])` after `par`."""
+    ) -> Tuple[str, Optional[Expr], Optional[Expr], Optional[Expr], Optional[Expr], Optional[Expr]]:
+        """Parse optional `(exec_space[, tile=N][, halo=H][, threads=K][, gravity=G])` after `par`."""
         if not self._at(TokenKind.LPAREN):
-            return "auto", None, None, None, None
+            return "auto", None, None, None, None, None
         self._advance()  # '('
         exec_space = "auto"
         gpu_index: Optional[Expr] = None
         tile: Optional[Expr] = None
         halo: Optional[Expr] = None
         threads: Optional[Expr] = None
+        gravity: Optional[Expr] = None
         seen_space = False
         while not self._at(TokenKind.RPAREN) and not self._at(TokenKind.EOF):
             item_tok = self._expect_ident_like("expected execution space or schedule option inside `par(...)`")
@@ -2900,10 +3004,12 @@ class Parser:
                     halo = val_expr
                 elif key == "threads":
                     threads = val_expr
+                elif key == "gravity":
+                    gravity = val_expr
                 else:
                     raise ZcError.single(
                         code="E1005",
-                        message=f"unknown `par(...)` schedule option `{key}` (expected `tile`, `halo`, or `threads`)",
+                        message=f"unknown `par(...)` schedule option `{key}` (expected `tile`, `halo`, `threads`, or `gravity`)",
                         span=item_tok.span,
                     )
             else:
@@ -2914,7 +3020,7 @@ class Parser:
                         span=item_tok.span,
                     )
                 seen_space = True
-                if key in ("cpu", "numa", "steal", "gpus", "all"):
+                if key in ("cpu", "numa", "steal", "swarm", "gpus", "all"):
                     exec_space = key
                 elif key == "gpu":
                     if self._at(TokenKind.LBRACKET):
@@ -2929,7 +3035,7 @@ class Parser:
                         code="E1005",
                         message=(
                             f"unknown `par(...)` execution space `{key}` "
-                            "(expected `cpu`, `numa`, `steal`, `gpu`, `gpu[idx]`, `gpus`, or `all`)"
+                            "(expected `cpu`, `numa`, `steal`, `swarm`, `gpu`, `gpu[idx]`, `gpus`, or `all`)"
                         ),
                         span=item_tok.span,
                     )
@@ -2938,12 +3044,12 @@ class Parser:
             else:
                 break
         self._expect(TokenKind.RPAREN, "expected `)` to close `par(...)` clause")
-        return exec_space, gpu_index, tile, halo, threads
+        return exec_space, gpu_index, tile, halo, threads, gravity
 
     def _parse_par_for_stmt(self, *, attrs: Tuple[Attr, ...] = ()) -> ParForStmt:
         par_tok = self._advance()  # contextual `par`
         start_span = attrs[0].span if attrs else par_tok.span
-        exec_space, gpu_index, tile, halo, threads = self._parse_par_clause()
+        exec_space, gpu_index, tile, halo, threads, gravity = self._parse_par_clause()
         self._expect(TokenKind.KW_FOR, "expected `for` after `par`")
         var_tok = self._expect_ident_like("expected loop variable after `par for`")
         self._expect(TokenKind.KW_IN, "expected `in` after `par for` loop variable")
@@ -2968,6 +3074,7 @@ class Parser:
             tile=tile,
             halo=halo,
             threads=threads,
+            gravity=gravity,
         )
 
     def _is_par_reduce_start(self) -> bool:
@@ -2981,7 +3088,7 @@ class Parser:
 
     def _parse_par_reduce_expr(self) -> ParReduceExpr:
         par_tok = self._advance()  # contextual `par`
-        exec_space, gpu_index, tile, halo, threads = self._parse_par_clause()
+        exec_space, gpu_index, tile, halo, threads, _gravity = self._parse_par_clause()
         self._advance()  # contextual `reduce`
         self._expect(TokenKind.LPAREN, "expected `(` after `par reduce`")
         op_tok = self._cur()

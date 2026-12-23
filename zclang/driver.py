@@ -2234,6 +2234,23 @@ def compile_source(
     )
     prog = monomorphize_program(prog)
     tc = check_program(prog)
+    from zclang.ast import (
+        Program as _SwarmProgram,
+        SwarmInteractDef as _SwarmInteractDef,
+        SwarmWireDef as _SwarmWireDef,
+    )
+    if any(isinstance(it, (_SwarmInteractDef, _SwarmWireDef)) for it in prog.items):
+        prog = _SwarmProgram(
+            items=tuple(
+                it.to_fn_def() if isinstance(it, _SwarmInteractDef) else it
+                for it in prog.items
+                if not isinstance(it, _SwarmWireDef)
+            ),
+            span=prog.span,
+            cimport_headers=prog.cimport_headers,
+            csource_files=prog.csource_files,
+            link_libs=prog.link_libs,
+        )
     qr = analyze_qtt_regions(prog, tc)
     fusion_rep: Optional[LoopFusionReport] = (
         None

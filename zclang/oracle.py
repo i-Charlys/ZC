@@ -57,6 +57,8 @@ from zclang.ast import (
     MatchExpr,
     ParForStmt,
     PhaseDef,
+    SwarmInteractDef,
+    SwarmWireDef,
     Program,
     RawBlockExpr,
     ReturnStmt,
@@ -569,6 +571,10 @@ def _query_data(path: Path, spec: str) -> Dict[str, Any]:
                 syms.append({"kind": "view", "name": item.name, "pub": item.is_pub, "line": item.span.start_line})
             elif isinstance(item, PhaseDef):
                 syms.append({"kind": "phase", "name": item.name, "pub": item.is_pub, "line": item.span.start_line})
+            elif isinstance(item, SwarmInteractDef):
+                syms.append({"kind": "swarm_interact", "name": item.name, "pub": item.is_pub, "line": item.span.start_line})
+            elif isinstance(item, SwarmWireDef):
+                syms.append({"kind": "swarm_wire", "name": item.name, "pub": item.is_pub, "line": item.span.start_line})
             elif isinstance(item, ConstDef):
                 syms.append({"kind": "const", "name": item.name, "pub": item.is_pub, "line": item.span.start_line})
         return {"query": "symbols", "file": str(path), "results": syms}

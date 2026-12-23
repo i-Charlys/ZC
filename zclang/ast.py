@@ -426,6 +426,45 @@ class PhaseTransition(AstNode):
 
 
 @dataclass(frozen=True)
+class SwarmInteractDef(TopItem):
+    """Active-pair interaction rule `[pub] swarm interact name(a: T1 >< b: T2) [-> Ret] { ... }`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    lhs: Param
+    rhs: Param
+    return_type: Optional[TypeExpr]
+    body: Block
+    span: SourceSpan
+    is_pub: bool = False
+
+    def to_fn_def(self) -> FnDef:
+        return FnDef(
+            attrs=self.attrs,
+            name=self.name,
+            generic_params=(),
+            params=(self.lhs, self.rhs),
+            return_type=self.return_type,
+            body=self.body,
+            span=self.span,
+            is_pub=self.is_pub,
+        )
+
+
+@dataclass(frozen=True)
+class SwarmWireDef(TopItem):
+    """Sovereign IPC wire contract `[pub] swarm wire name(payload: T, escrow: E, mode: "...")`."""
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    payload_type: TypeExpr
+    escrow_type: TypeExpr
+    mode: str
+    span: SourceSpan
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
 class PhaseDef(TopItem):
     """Effect-declared phase `[pub] phase Name[(params)] [reads(...)] [writes(...)] [transitions(...)] [on space] { ... }`."""
 
@@ -705,11 +744,12 @@ class ParForStmt(Stmt):
     span: SourceSpan
     inclusive: bool = False
     attrs: Tuple[Attr, ...] = ()
-    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpu_idx" | "gpus" | "all"
+    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "swarm" | "gpu" | "gpu_idx" | "gpus" | "all"
     gpu_index: Optional[Expr] = None
     tile: Optional[Expr] = None
     halo: Optional[Expr] = None
     threads: Optional[Expr] = None
+    gravity: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
@@ -922,11 +962,12 @@ class ParReduceExpr(Expr):
     body: Block
     span: SourceSpan
     inclusive: bool = False
-    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpu_idx" | "gpus" | "all"
+    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "swarm" | "gpu" | "gpu_idx" | "gpus" | "all"
     gpu_index: Optional[Expr] = None
     tile: Optional[Expr] = None
     halo: Optional[Expr] = None
     threads: Optional[Expr] = None
+    gravity: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
@@ -1256,6 +1297,8 @@ __all__ = [
     "ColumnRef",
     "PhaseTransition",
     "PhaseDef",
+    "SwarmInteractDef",
+    "SwarmWireDef",
     "PrimType",
     "FixedArrayType",
     "NamedType",

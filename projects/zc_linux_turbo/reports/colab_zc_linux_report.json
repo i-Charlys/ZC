@@ -3,13 +3,11 @@
   "colab_cpus": 2,
   "cpu_model": "Intel(R) Xeon(R) CPU @ 2.20GHz",
   "gcc_version": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
-  "baseline_build_sec": 272.14,
-  "total_remote_sec": 382.74,
+  "baseline_build_sec": 274.97,
+  "total_remote_sec": 381.92,
   "part_a": {
     "linux_tag": "v6.12",
-    "audit_source": "run1_full_80_units (0.01 CU) + run3_lib3_zc_compile (0.01 CU) + run5_sort_nostdinc_and_part_b (0.00 CU)",
-    "compile_commands_total": 600,
-    "audit_elapsed_sec": null,
+    "audit_elapsed_sec": 0.0,
     "baseline_40_rerun": {
       "units": 40,
       "parse_ok": 40,
@@ -102,7 +100,7 @@
         "extern_symbols_bound_sample": [],
         "link_sections_preserved_count": 0,
         "link_sections_preserved_sample": [],
-        "lift_err": "lib/bsearch.c: unsupported expression `CBuiltinTypesCompatible` in flat mode",
+        "lift_err": "lib/bsearch.c: offsetof unknown field `entry`",
         "zc_fmt_ok": false,
         "zc_compile_ok": false,
         "zc_compile_err": "",
@@ -126,7 +124,7 @@
         "extern_symbols_bound_sample": [],
         "link_sections_preserved_count": 0,
         "link_sections_preserved_sample": [],
-        "lift_err": "lib/crc32.c: unsupported expression `CBuiltinChooseExpr` in flat mode",
+        "lift_err": "lib/crc32.c: offsetof unknown field `entry`",
         "zc_fmt_ok": false,
         "zc_compile_ok": false,
         "zc_compile_err": "",
@@ -143,11 +141,12 @@
           "compiler_barrier": 1
         },
         "flat_lift_ok": true,
-        "zc_lines": 2583,
+        "zc_lines": 2581,
         "dialect_rewrites": 38,
-        "extern_symbols_bound_count": 19,
+        "extern_symbols_bound_count": 21,
         "extern_symbols_bound_sample": [
           "_ctype",
+          "__compiletime_assert_0",
           "kstrtoull",
           "_kstrtoul",
           "kstrtoll",
@@ -155,8 +154,7 @@
           "kstrtouint",
           "kstrtoint",
           "kstrtoull_from_user",
-          "kstrtoll_from_user",
-          "kstrtouint_from_user"
+          "kstrtoll_from_user"
         ],
         "link_sections_preserved_count": 1,
         "link_sections_preserved_sample": [
@@ -164,10 +162,9 @@
         ],
         "lift_err": "",
         "zc_fmt_ok": true,
-        "zc_compile_ok": false,
-        "zc_compile_err": "/tmp/zc_lifted/lib_hexdump.zc:2523:46: error[E2001]: `void` is only allowed as a return type or inside `ptr<void>`",
-        "zc_emitted_c_lines": 0,
-        "zc_compile_err_tail": "416 |         _sev___compiletime_assert_0_93: void := 0i64\n|                                         ^^^^\n/tmp/zc_lifted/lib_hexdump.zc:2523:46: error[E2001]: `void` is only allowed as a return type or inside `ptr<void>`\n|\n2523 |             _sev___compiletime_assert_9_811: void := 0i64\n|                                              ^^^^"
+        "zc_compile_ok": true,
+        "zc_compile_err": "",
+        "zc_emitted_c_lines": 5412
       },
       {
         "file": "lib/kfifo.c",
@@ -187,7 +184,7 @@
         "extern_symbols_bound_sample": [],
         "link_sections_preserved_count": 0,
         "link_sections_preserved_sample": [],
-        "lift_err": "lib/kfifo.c: unsupported expression `CBuiltinTypesCompatible` in flat mode",
+        "lift_err": "lib/kfifo.c: offsetof unknown field `entry`",
         "zc_fmt_ok": false,
         "zc_compile_ok": false,
         "zc_compile_err": "",
@@ -204,18 +201,40 @@
           "known_silicon_op": 32,
           "alt_metadata": 2
         },
-        "flat_lift_ok": false,
-        "zc_lines": 0,
-        "dialect_rewrites": 0,
-        "extern_symbols_bound_count": 0,
-        "extern_symbols_bound_sample": [],
-        "link_sections_preserved_count": 0,
-        "link_sections_preserved_sample": [],
-        "lift_err": "lib/rbtree.c: unsupported expression `CBuiltinTypesCompatible` in flat mode",
-        "zc_fmt_ok": false,
-        "zc_compile_ok": false,
+        "flat_lift_ok": true,
+        "zc_lines": 14604,
+        "dialect_rewrites": 137,
+        "extern_symbols_bound_count": 189,
+        "extern_symbols_bound_sample": [
+          "__xadd_wrong_size",
+          "__cmpxchg_wrong_size",
+          "__xchg_wrong_size",
+          "__compiletime_assert_0",
+          "__compiletime_assert_1",
+          "__compiletime_assert_2",
+          "__compiletime_assert_3",
+          "panic_timeout",
+          "static_key_initialized",
+          "__func__"
+        ],
+        "link_sections_preserved_count": 26,
+        "link_sections_preserved_sample": [
+          "boot_command_line->.init.data",
+          "this_cpu_off->.data..read_mostly",
+          "pcpu_hot->.data..shared_aligned",
+          "const_pcpu_hot->.data..shared_aligned",
+          "x86_spec_ctrl_current->.data",
+          "tlb_lli_4k->.data..read_mostly",
+          "tlb_lli_2m->.data..read_mostly",
+          "tlb_lli_4m->.data..read_mostly",
+          "tlb_lld_4k->.data..read_mostly",
+          "tlb_lld_2m->.data..read_mostly"
+        ],
+        "lift_err": "",
+        "zc_fmt_ok": true,
+        "zc_compile_ok": true,
         "zc_compile_err": "",
-        "zc_emitted_c_lines": 0
+        "zc_emitted_c_lines": 26958
       },
       {
         "file": "lib/sort.c",
@@ -239,7 +258,7 @@
         "zc_fmt_ok": true,
         "zc_compile_ok": true,
         "zc_compile_err": "",
-        "zc_emitted_c_lines": 900
+        "zc_emitted_c_lines": 954
       },
       {
         "file": "lib/string.c",
@@ -252,9 +271,9 @@
           "known_silicon_op": 18
         },
         "flat_lift_ok": true,
-        "zc_lines": 8135,
+        "zc_lines": 8130,
         "dialect_rewrites": 40,
-        "extern_symbols_bound_count": 44,
+        "extern_symbols_bound_count": 49,
         "extern_symbols_bound_sample": [
           "panic_timeout",
           "_ctype",
@@ -263,9 +282,9 @@
           "__xadd_wrong_size",
           "__cmpxchg_wrong_size",
           "__xchg_wrong_size",
-          "static_key_initialized",
-          "__func__",
-          "_printk"
+          "__compiletime_assert_0",
+          "__compiletime_assert_1",
+          "__compiletime_assert_2"
         ],
         "link_sections_preserved_count": 10,
         "link_sections_preserved_sample": [
@@ -282,14 +301,13 @@
         ],
         "lift_err": "",
         "zc_fmt_ok": true,
-        "zc_compile_ok": false,
-        "zc_compile_err": "/tmp/zc_lifted/lib_string.zc:5871:43: error[E2001]: `void` is only allowed as a return type or inside `ptr<void>`",
-        "zc_emitted_c_lines": 0,
-        "zc_compile_err_tail": "1970 |                     __compiletime_assert_3: void := 0i64\n|                                             ^^^^\n/tmp/zc_lifted/lib_string.zc:5871:43: error[E2001]: `void` is only allowed as a return type or inside `ptr<void>`\n|\n5871 |         _sev___compiletime_assert_4_2086: void := 0i64\n|                                           ^^^^"
+        "zc_compile_ok": true,
+        "zc_compile_err": "",
+        "zc_emitted_c_lines": 15324
       }
     ],
-    "priority_lib7_flat_lift_ok_count": 3,
-    "priority_lib7_zc_compile_ok_count": 1,
+    "priority_lib7_flat_lift_ok_count": 4,
+    "priority_lib7_zc_compile_ok_count": 4,
     "dir_breakdown_80": {
       "lib": 16,
       "fs": 41,
@@ -297,6 +315,7 @@
       "mm": 8,
       "init": 7
     },
+    "compile_commands_total": 600,
     "orig_10_syscall_define_files": {
       "fs/d_path.c": {
         "parse_ok": true,
@@ -343,19 +362,19 @@
   "part_b": {
     "status": "ok",
     "localversion": "-zc-sovereign",
-    "vmlinux_bzimage_bytes": 844800,
-    "zc_build_sec": 8.79,
-    "qemu_boot_sec": 5.15,
+    "vmlinux_bzimage_bytes": 848896,
+    "zc_build_sec": 10.42,
+    "qemu_boot_sec": 4.29,
     "qemu_boot_has_linux_banner": true,
     "qemu_boot_has_localversion": true,
     "qemu_boot_has_ok": true,
     "qemu_boot_has_fail": false,
-    "linux_banner": "\u001bc\u001b[?7l\u001b[2JLinux version 6.12.0-zc-sovereign-dirty (root@de56f17b98a2) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #2 Wed Dec 23 01:00:13 UTC 2026",
+    "linux_banner": "Booting from ROM..\u001bc\u001b[?7l\u001b[2JLinux version 6.12.0-zc-sovereign-dirty (root@073d6117a058) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #2 Wed Dec 23 13:13:02 UTC 2026",
     "ok_line": "[ZC_LINUX_SOVEREIGN_OK] kernel=6.12.0-zc-sovereign-dirty lean_seal=0xd03d99c0 valid=0 disj=1 crc_123456789=0xcbf43926 crc_zcos2=0xd1d9302b uaf_rejected=4992 sched_o1_parity=1 tel_ologn_parity=1 bench_parity=4/4",
     "fail_line": "",
     "lifted_lib_sort_c": {
-      "linked": false,
-      "note": "skipped_nostdinc_error: In file included from init/zc_lifted_sort_probe.c:7: | init/zc_lifted_sort_gen.c:73:10: fatal error: zc_mmu_arena.h: No such file or directory | 73 | #include \"zc_mmu_arena.h\" | |          ^~~~~~~~~~~~~~~~"
+      "linked": true,
+      "note": "linked_cleanly_in_nostdinc_kbuild"
     },
     "workloads": {
       "runs_median": 5,
@@ -365,6 +384,9 @@
       "crc_iters": 256,
       "tel_steps_base": 4096,
       "tel_iters": 4000,
+      "ipc_iters": 4000,
+      "swarm_iters": 800,
+      "swarm_pairs": 32,
       "timing_sources": [
         "ktime_get_ns() (late_initcall, integer ns_x100)",
         "ordered lfence;rdtsc;lfence (integer cyc_x100)"
@@ -382,136 +404,154 @@
       "zc_bench_cachyos.c": "gcc -Wp,-MMD,init/.zc_bench_cachyos.o.d -nostdinc -I./arch/x86/include -I./arch/x86/include/generated  -I./include -I./arch/x86/include/uapi -I./arch/x86/include/generated/uapi -I./include/uapi -I./include/generated/uapi -include ./include/linux/compiler-version.h -include ./include/linux/kconfig.h -include ./include/linux/compiler_types.h -D__KERNEL__ -fmacro-prefix-map=./= -std=gnu11 -fshort-wchar -funsigned-char -fno-common -fno-PIE -fno-strict-aliasing -mno-sse -mno-mmx -mno-sse2 -mno-3dnow -mno-avx -fcf-protection=branch -fno-jump-tables -m64 -falign-jumps=1 -falign-loops=1 -mno-80387 -mno-fp-ret-in-387 -mpreferred-stack-boundary=3 -mskip-rax-setup -mtune=generic -mno-red-zone -mcmodel=kernel -Wno-sign-compare -fno-asynchronous-unwind-tables -fno-delete-null-pointer-checks -Os -fno-allow-store-data-races -fno-stack-protector -fomit-frame-pointer -ftrivial-auto-var-init=zero -fno-stack-clash-protection -falign-functions=16 -fstrict-flex-arrays=3 -fno-strict-overflow -fno-stack-check -fconserve-stack -Wall -Wundef -Werror=implicit-function-declaration -Werror=implicit-int -Werror=return-type -Werror=strict-prototypes -Wno-format-security -Wno-trigraphs -Wno-frame-address -Wno-address-of-packed-member -Wmissing-declarations -Wmissing-prototypes -Wframe-larger-than=1024 -Wno-main -Wno-dangling-pointer -Wvla -Wno-pointer-sign -Wcast-function-type -Wno-stringop-overflow -Wno-array-bounds -Wno-alloc-size-larger-than -Wimplicit-fallthrough=5 -Werror=date-time -Werror=incompatible-pointer-types -Werror=designated-init -Wenum-conversion -Wextra -Wunused -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-packed-not-aligned -Wno-format-overflow -Wno-format-truncation -Wno-stringop-truncation -Wno-override-init -Wno-missing-field-initializers -Wno-type-limits -Wno-shift-negative-value -Wno-maybe-uninitialized -Wno-sign-compare -Wno-unused-parameter -fno-function-sections -fno-data-sections -O3 -funroll-loops -Wno-declaration-after-statement -Wno-unused-function -Wno-missing-prototypes -Wno-missing-declarations -Wno-unused-variable -Wno-unused-label -I./init    -DKBUILD_MODFILE='\"init/zc_bench_cachyos\"' -DKBUILD_BASENAME='\"zc_bench_cachyos\"' -DKBUILD_MODNAME='\"zc_bench_cachyos\"' -D__KBUILD_MODNAME=kmod_zc_bench_cachyos -c -o init/zc_bench_cachyos.o init/zc_bench_cachyos.c",
       "zc_bench_turbo.c": "gcc -Wp,-MMD,init/.zc_bench_turbo.o.d -nostdinc -I./arch/x86/include -I./arch/x86/include/generated  -I./include -I./arch/x86/include/uapi -I./arch/x86/include/generated/uapi -I./include/uapi -I./include/generated/uapi -include ./include/linux/compiler-version.h -include ./include/linux/kconfig.h -include ./include/linux/compiler_types.h -D__KERNEL__ -fmacro-prefix-map=./= -std=gnu11 -fshort-wchar -funsigned-char -fno-common -fno-PIE -fno-strict-aliasing -mno-sse -mno-mmx -mno-sse2 -mno-3dnow -mno-avx -fcf-protection=branch -fno-jump-tables -m64 -falign-jumps=1 -falign-loops=1 -mno-80387 -mno-fp-ret-in-387 -mpreferred-stack-boundary=3 -mskip-rax-setup -mtune=generic -mno-red-zone -mcmodel=kernel -Wno-sign-compare -fno-asynchronous-unwind-tables -fno-delete-null-pointer-checks -Os -fno-allow-store-data-races -fno-stack-protector -fomit-frame-pointer -ftrivial-auto-var-init=zero -fno-stack-clash-protection -falign-functions=16 -fstrict-flex-arrays=3 -fno-strict-overflow -fno-stack-check -fconserve-stack -Wall -Wundef -Werror=implicit-function-declaration -Werror=implicit-int -Werror=return-type -Werror=strict-prototypes -Wno-format-security -Wno-trigraphs -Wno-frame-address -Wno-address-of-packed-member -Wmissing-declarations -Wmissing-prototypes -Wframe-larger-than=1024 -Wno-main -Wno-dangling-pointer -Wvla -Wno-pointer-sign -Wcast-function-type -Wno-stringop-overflow -Wno-array-bounds -Wno-alloc-size-larger-than -Wimplicit-fallthrough=5 -Werror=date-time -Werror=incompatible-pointer-types -Werror=designated-init -Wenum-conversion -Wextra -Wunused -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-packed-not-aligned -Wno-format-overflow -Wno-format-truncation -Wno-stringop-truncation -Wno-override-init -Wno-missing-field-initializers -Wno-type-limits -Wno-shift-negative-value -Wno-maybe-uninitialized -Wno-sign-compare -Wno-unused-parameter -fno-function-sections -fno-data-sections -O3 -Wno-declaration-after-statement -Wno-unused-function -Wno-missing-prototypes -Wno-missing-declarations -Wno-unused-variable -Wno-unused-label -I./init    -DKBUILD_MODFILE='\"init/zc_bench_turbo\"' -DKBUILD_BASENAME='\"zc_bench_turbo\"' -DKBUILD_MODNAME='\"zc_bench_turbo\"' -D__KBUILD_MODNAME=kmod_zc_bench_turbo -c -o init/zc_bench_turbo.o init/zc_bench_turbo.c"
     },
-    "turbo_obj_sections": "init/zc_bench_turbo.o:     file format elf64-x86-64\n\nSections:\nIdx Name          Size      VMA               LMA               File off  Algn\n  0 .text         00002b24  0000000000000000  0000000000000000  00000040  2**4\n                  CONTENTS, ALLOC, LOAD, RELOC, READONLY, CODE\n  1 .data         00000019  0000000000000000  0000000000000000  00002b68  2**3\n                  CONTENTS, ALLOC, LOAD, DATA\n  2 .bss          00007e40  0000000000000000  0000000000000000  00002ba0  2**5\n                  ALLOC\n  3 .rodata       000021e0  0000000000000000  0000000000000000  00002ba0  2**5\n                  CONTENTS, ALLOC, LOAD, READONLY, DATA\n  4 .comment      0000002e  0000000000000000  0000000000000000  00004d80  2**0\n                  CONTENTS, READONLY\n  5 .note.GNU-stack 00000000  0000000000000000  0000000000000000  00004dae  2**0\n                  CONTENTS, READONLY\n  6 .note.gnu.property 00000020  0000000000000000  0000000000000000  00004db0  2**3\n                  CONTENTS, ALLOC, LOAD, READONLY, DATA",
+    "turbo_obj_sections": "init/zc_bench_turbo.o:     file format elf64-x86-64\n\nSections:\nIdx Name          Size      VMA               LMA               File off  Algn\n  0 .text         00003355  0000000000000000  0000000000000000  00000040  2**4\n                  CONTENTS, ALLOC, LOAD, RELOC, READONLY, CODE\n  1 .data         00000059  0000000000000000  0000000000000000  000033a0  2**5\n                  CONTENTS, ALLOC, LOAD, DATA\n  2 .bss          00007d40  0000000000000000  0000000000000000  00003400  2**5\n                  ALLOC\n  3 .rodata       000021e0  0000000000000000  0000000000000000  00003400  2**5\n                  CONTENTS, ALLOC, LOAD, READONLY, DATA\n  4 .comment      0000002e  0000000000000000  0000000000000000  000055e0  2**0\n                  CONTENTS, READONLY\n  5 .note.GNU-stack 00000000  0000000000000000  0000000000000000  0000560e  2**0\n                  CONTENTS, READONLY\n  6 .note.gnu.property 00000020  0000000000000000  0000000000000000  00005610  2**3\n                  CONTENTS, ALLOC, LOAD, READONLY, DATA",
     "turbo_simd_instr_count": 0,
-    "turbo_bmi_instr_count": 0,
+    "turbo_bmi_instr_count": 3,
     "cachy_bmi_instr_count": 2,
     "bench_rows": [
       {
         "variant": "stock_o2",
         "flags": "-O2",
         "sched_ns_x100": 30001,
-        "sched_cyc_x100": 62666,
+        "sched_cyc_x100": 61735,
         "slab_ns_x100": 10000,
-        "slab_cyc_x100": 27382,
+        "slab_cyc_x100": 27862,
         "crc16k_ns_x100": 14063378,
-        "crc16k_cyc_x100": 31617262,
-        "tel4k_ns_x100": 2500156,
-        "tel4k_cyc_x100": 5529739,
+        "crc16k_cyc_x100": 30683873,
+        "tel4k_ns_x100": 2400150,
+        "tel4k_cyc_x100": 5313702,
+        "ipc_ns_x100": 200012,
+        "ipc_cyc_x100": 393990,
+        "swarm_ns_x100": 500031,
+        "swarm_cyc_x100": 664693,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
         "crc16k_chk": "0x179795c4",
-        "tel4k_chk": "0x00000000146b423a"
+        "tel4k_chk": "0x00000000146b423a",
+        "ipc_chk": "0x1e311911c938db40",
+        "swarm_chk": "0x000000ef32f06800"
       },
       {
         "variant": "cachyos_o3_baselines",
         "flags": "-O3 -funroll-loops",
-        "sched_ns_x100": 30001,
-        "sched_cyc_x100": 72699,
-        "slab_ns_x100": 20001,
-        "slab_cyc_x100": 43192,
-        "crc16k_ns_x100": 14063378,
-        "crc16k_cyc_x100": 31024489,
-        "tel4k_ns_x100": 6300393,
-        "tel4k_cyc_x100": 13826392,
+        "sched_ns_x100": 20001,
+        "sched_cyc_x100": 37197,
+        "slab_ns_x100": 10000,
+        "slab_cyc_x100": 22230,
+        "crc16k_ns_x100": 12500781,
+        "crc16k_cyc_x100": 25999400,
+        "tel4k_ns_x100": 2000125,
+        "tel4k_cyc_x100": 4453435,
+        "ipc_ns_x100": 100006,
+        "ipc_cyc_x100": 123387,
+        "swarm_ns_x100": 500031,
+        "swarm_cyc_x100": 642428,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
         "crc16k_chk": "0x179795c4",
-        "tel4k_chk": "0x00000000146b423a"
+        "tel4k_chk": "0x00000000146b423a",
+        "ipc_chk": "0x1e311911c938db40",
+        "swarm_chk": "0x000000ef32f06800"
       },
       {
         "variant": "cachyos_o3_algo_parity",
         "flags": "-O3 -funroll-loops",
-        "sched_ns_x100": 20001,
-        "sched_cyc_x100": 45148,
-        "slab_ns_x100": 10000,
-        "slab_cyc_x100": 20108,
-        "crc16k_ns_x100": 12500781,
-        "crc16k_cyc_x100": 27341378,
+        "sched_ns_x100": 10000,
+        "sched_cyc_x100": 9795,
+        "slab_ns_x100": 0,
+        "slab_cyc_x100": 9150,
+        "crc16k_ns_x100": 6250390,
+        "crc16k_cyc_x100": 13062923,
         "tel4k_ns_x100": 0,
-        "tel4k_cyc_x100": 38308,
+        "tel4k_cyc_x100": 21145,
+        "ipc_ns_x100": 0,
+        "ipc_cyc_x100": 1684,
+        "swarm_ns_x100": 0,
+        "swarm_cyc_x100": 121727,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
         "crc16k_chk": "0x179795c4",
-        "tel4k_chk": "0x00000000146b423a"
+        "tel4k_chk": "0x00000000146b423a",
+        "ipc_chk": "0x1e311911c938db40",
+        "swarm_chk": "0x000000ef32f06800"
       },
       {
         "variant": "zc_turbo_o3",
         "flags": "-O3",
-        "sched_ns_x100": 10000,
-        "sched_cyc_x100": 29584,
-        "slab_ns_x100": 10000,
-        "slab_cyc_x100": 30235,
-        "crc16k_ns_x100": 10938183,
-        "crc16k_cyc_x100": 22808327,
+        "sched_ns_x100": 0,
+        "sched_cyc_x100": 9949,
+        "slab_ns_x100": 0,
+        "slab_cyc_x100": 10225,
+        "crc16k_ns_x100": 4687792,
+        "crc16k_cyc_x100": 11981540,
         "tel4k_ns_x100": 0,
-        "tel4k_cyc_x100": 35217,
+        "tel4k_cyc_x100": 21919,
+        "ipc_ns_x100": 0,
+        "ipc_cyc_x100": 1339,
+        "swarm_ns_x100": 0,
+        "swarm_cyc_x100": 151736,
         "uaf_rejected": 4992,
         "sched_chk": "0xd859a7262c4ae427",
         "slab_chk": "0x00001941a2edf780",
         "crc16k_chk": "0x179795c4",
-        "tel4k_chk": "0x00000000146b423a"
+        "tel4k_chk": "0x00000000146b423a",
+        "ipc_chk": "0x1e311911c938db40",
+        "swarm_chk": "0x000000ef32f06800"
       }
     ],
     "speedups": {
-      "sched_ns_x100": {
-        "zc_vs_stock_o2": 3.0,
-        "zc_vs_cachyos_baselines": 3.0,
-        "zc_vs_cachyos_algo_parity": 2.0
-      },
-      "slab_ns_x100": {
-        "zc_vs_stock_o2": 1.0,
-        "zc_vs_cachyos_baselines": 2.0,
-        "zc_vs_cachyos_algo_parity": 1.0
-      },
       "crc16k_ns_x100": {
-        "zc_vs_stock_o2": 1.29,
-        "zc_vs_cachyos_baselines": 1.29,
-        "zc_vs_cachyos_algo_parity": 1.14
+        "zc_vs_stock_o2": 3.0,
+        "zc_vs_cachyos_baselines": 2.67,
+        "zc_vs_cachyos_algo_parity": 1.33
       },
       "sched_cyc_x100": {
-        "zc_vs_stock_o2": 2.12,
-        "zc_vs_cachyos_baselines": 2.46,
-        "zc_vs_cachyos_algo_parity": 1.53
+        "zc_vs_stock_o2": 6.21,
+        "zc_vs_cachyos_baselines": 3.74,
+        "zc_vs_cachyos_algo_parity": 0.98
       },
       "slab_cyc_x100": {
-        "zc_vs_stock_o2": 0.91,
-        "zc_vs_cachyos_baselines": 1.43,
-        "zc_vs_cachyos_algo_parity": 0.67
+        "zc_vs_stock_o2": 2.72,
+        "zc_vs_cachyos_baselines": 2.17,
+        "zc_vs_cachyos_algo_parity": 0.89
       },
       "crc16k_cyc_x100": {
-        "zc_vs_stock_o2": 1.39,
-        "zc_vs_cachyos_baselines": 1.36,
-        "zc_vs_cachyos_algo_parity": 1.2
+        "zc_vs_stock_o2": 2.56,
+        "zc_vs_cachyos_baselines": 2.17,
+        "zc_vs_cachyos_algo_parity": 1.09
       },
       "tel4k_cyc_x100": {
-        "zc_vs_stock_o2": 157.02,
-        "zc_vs_cachyos_baselines": 392.61,
-        "zc_vs_cachyos_algo_parity": 1.09
+        "zc_vs_stock_o2": 242.42,
+        "zc_vs_cachyos_baselines": 203.18,
+        "zc_vs_cachyos_algo_parity": 0.96
+      },
+      "ipc_cyc_x100": {
+        "zc_vs_stock_o2": 294.24,
+        "zc_vs_cachyos_baselines": 92.15,
+        "zc_vs_cachyos_algo_parity": 1.26
+      },
+      "swarm_cyc_x100": {
+        "zc_vs_stock_o2": 4.38,
+        "zc_vs_cachyos_baselines": 4.23,
+        "zc_vs_cachyos_algo_parity": 0.8
       }
     },
     "honest_notes": [
       "Benchmarks execute inside real booted torvalds/linux v6.12 under QEMU TCG software emulation (no KVM); absolute ns/cycles include TCG overhead, while relative ratios and parity checksums compare identical ring-0 workloads.",
       "Speedups vs stock_o2 and cachyos_o3_baselines are primarily algorithmic (O(1) bitmap+magic-div vs linear scan+div64, lock-free per-CPU slab vs atomic spinlock slab, Slice-by-8 vs byte-by-byte CRC32, O(log N) monoid vs O(N) loop).",
-      "cachyos_o3_algo_parity runs identical turbo algorithms in hand-written C (using __builtin_ctzll) under CachyOS flags to measure ZC codegen overhead honestly without strawmanning.",
-      "In this QEMU TCG boot, PIT calibration failed (`tsc: Unable to calibrate against PIT`), so `clocksource` stayed on `refined-jiffies` (~4 ms tick quantization); `ktime_get_ns()` therefore quantized fast runs (showing 0 for sub-4ms `tel4k`), making ordered `rdtsc` (`*_cyc_x100`) the higher-resolution metric.",
-      "On UP (1-CPU) QEMU TCG, `zc_turbo_o3` slab (`302.35 cyc/op`) trailed `stock_o2` (`273.82 cyc/op`, 0.91x) and `cachyos_o3_algo_parity` (`201.08 cyc/op`, 0.67x) due to zero cross-core lock contention and ZC bounds checks + struct returns, while beating `cachyos_o3_baselines` (`431.92 cyc/op`, 1.43x). Note also `cachy_bmi_instr_count=2` booted cleanly on `qemu64` (consistent with `tzcnt` decoding as `rep bsf` on non-BMI1 x86-64)."
+      "cachyos_o3_algo_parity runs identical turbo algorithms in hand-written C (using __builtin_ctzll) under CachyOS flags to measure ZC codegen overhead honestly without strawmanning."
     ]
   },
   "colab_billing": {
     "session_name": "zc_linux_sovereign",
     "accelerator": "CPU_ONLY",
-    "balance_before": 2516.63,
-    "balance_after": 2516.63,
+    "balance_before": 2516.6,
+    "balance_after": 2516.6,
     "compute_units_spent": 0.0,
-    "wall_time_sec": 398.1,
-    "initial_balance_before_run1": 2516.68,
-    "final_balance_after_run5": 2516.63,
-    "cumulative_compute_units_spent_runs_1_to_5": 0.05,
-    "note": "Run 1 (80-unit Part A): 0.01 CU; Run 2 (header macro diag): 0.01 CU; Run 3 (lib3 diag + -march=native #UD diag): 0.01 CU; Run 4 (hung apt-get/clone, stopped cleanly): 0.02 CU; Run 5 (final complete boot + 4/4 bench): 0.00 CU."
+    "wall_time_sec": 397.76
   },
   "baseline_comparison_vs_zc_os2": {
     "baseline_report": "projects/zc_os2/reports/colab_linux_dialect_report.json",

@@ -809,6 +809,8 @@ class TypedProgram:
     silicon_ops: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     sovereign_fns: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     holographic_laws: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    swarm_rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    swarm_wires: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)

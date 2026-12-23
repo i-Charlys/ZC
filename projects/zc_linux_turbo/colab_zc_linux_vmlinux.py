@@ -570,6 +570,9 @@ static inline bool zc_rt_irange_in_bounds(ZcRtIdxRange r, uint64_t len) {
 #define ZC_KB_CRC_ITERS   256u
 #define ZC_KB_TEL_STEPS   4096u
 #define ZC_KB_TEL_ITERS   4000u
+#define ZC_KB_IPC_ITERS   4000u
+#define ZC_KB_SWARM_ITERS 800u
+#define ZC_KB_SWARM_PAIRS 32u
 #define ZC_KB_FILTER_MOD  UINT64_C(1000000007)
 
 struct zc_kb_bench_res {
@@ -585,6 +588,12 @@ struct zc_kb_bench_res {
     uint64_t tel_ns_x100;
     uint64_t tel_cyc_x100;
     uint64_t tel_chk;
+    uint64_t ipc_ns_x100;
+    uint64_t ipc_cyc_x100;
+    uint64_t ipc_chk;
+    uint64_t swarm_ns_x100;
+    uint64_t swarm_cyc_x100;
+    uint64_t swarm_chk;
     uint32_t crc_v1;
     uint32_t crc_v2;
     uint32_t uaf_rejected;
@@ -969,6 +978,89 @@ static void run_baselines(struct zc_kb_bench_res *out)
     out->tel_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_TEL_ITERS;
     out->tel_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_TEL_ITERS;
     out->tel_chk = chk;
+
+    {
+        uint32_t ipc_lock = 0u;
+        uint8_t frame_a[64], frame_b[64];
+        memset(frame_a, 0, sizeof(frame_a));
+        memset(frame_b, 0, sizeof(frame_b));
+        for (r = 0; r < ZC_KB_RUNS; ++r) {
+            uint64_t acc_chk = 0u, s0 = (uint64_t)ktime_get_ns(), c0 = zc_kb_rdtsc();
+            for (i = 0u; i < ZC_KB_IPC_ITERS; ++i) {
+                uint64_t op_tag = UINT64_C(0x42), seed = (uint64_t)i + 1u, acc = seed;
+                uint32_t gen = (i % 65534u) + 1u, abort_sim = ((i & 7u) == 0u) ? 1u : 0u, ok = 0u;
+                int64_t sender_bal = 1000 - 250;
+                if (abort_sim) {
+                    sender_bal += 250;
+                } else {
+                    uint64_t hop;
+                    uint64_t rg = (UINT64_C(7) << 32) | (uint64_t)gen;
+                    uint64_t h_final = UINT64_C(14695981039346656037);
+                    int b;
+                    for (hop = 0u; hop < 16u; ++hop) {
+                        uint32_t expected = 0u;
+                        uint64_t h = UINT64_C(14695981039346656037);
+                        while (!__atomic_compare_exchange_n(&ipc_lock, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { expected = 0u; }
+                        memcpy(frame_a, &acc, sizeof(acc));
+                        memcpy(frame_b, frame_a, sizeof(frame_b));
+                        for (b = 0; b < 8; ++b) { h ^= (op_tag >> (b * 8)) & 0xFFu; h *= UINT64_C(1099511628211); }
+                        for (b = 0; b < 8; ++b) { h ^= (acc >> (b * 8)) & 0xFFu; h *= UINT64_C(1099511628211); }
+                        for (b = 0; b < 8; ++b) { h ^= (hop >> (b * 8)) & 0xFFu; h *= UINT64_C(1099511628211); }
+                        for (b = 0; b < 8; ++b) { h ^= (rg >> (b * 8)) & 0xFFu; h *= UINT64_C(1099511628211); }
+                        g_sink ^= h;
+                        memcpy(&acc, frame_b, sizeof(acc));
+                        acc = (acc * UINT64_C(6364136223846793005)) + UINT64_C(1442695040888963407) + op_tag;
+                        __atomic_store_n(&ipc_lock, 0u, __ATOMIC_RELEASE);
+                    }
+                    for (b = 0; b < 8; ++b) { h_final ^= (op_tag >> (b * 8)) & 0xFFu; h_final *= UINT64_C(1099511628211); }
+                    for (b = 0; b < 8; ++b) { h_final ^= (seed >> (b * 8)) & 0xFFu; h_final *= UINT64_C(1099511628211); }
+                    for (b = 0; b < 8; ++b) { h_final ^= (UINT64_C(16) >> (b * 8)) & 0xFFu; h_final *= UINT64_C(1099511628211); }
+                    for (b = 0; b < 8; ++b) { h_final ^= (rg >> (b * 8)) & 0xFFu; h_final *= UINT64_C(1099511628211); }
+                    acc ^= h_final;
+                    ok = 1u;
+                }
+                acc_chk = (acc_chk * UINT64_C(1315423911)) ^ acc ^ (uint64_t)sender_bal ^ (uint64_t)ok;
+            }
+            tc[r] = zc_kb_rdtsc() - c0; tn[r] = (uint64_t)ktime_get_ns() - s0; g_sink ^= acc_chk; chk = acc_chk;
+        }
+        out->ipc_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_IPC_ITERS;
+        out->ipc_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_IPC_ITERS;
+        out->ipc_chk = chk;
+    }
+
+    {
+        uint32_t sw_lock = 0u;
+        uint64_t vals[ZC_KB_SWARM_PAIRS * 2u];
+        uint32_t ql[ZC_KB_SWARM_PAIRS], qr[ZC_KB_SWARM_PAIRS];
+        for (r = 0; r < ZC_KB_RUNS; ++r) {
+            uint64_t acc_chk = 0u, s0 = (uint64_t)ktime_get_ns(), c0 = zc_kb_rdtsc();
+            uint32_t it;
+            for (it = 0u; it < ZC_KB_SWARM_ITERS; ++it) {
+                uint32_t k, p, s;
+                uint64_t rc = 0u;
+                for (k = 0u; k < ZC_KB_SWARM_PAIRS * 2u; ++k) vals[k] = (uint64_t)it + (uint64_t)k * UINT64_C(17) + 1u;
+                for (p = 0u; p < ZC_KB_SWARM_PAIRS; ++p) { ql[p] = p * 2u; qr[p] = p * 2u + 1u; }
+                for (p = 0u; p < ZC_KB_SWARM_PAIRS; ++p) {
+                    for (s = 0u; s < 4u; ++s) {
+                        uint32_t expected = 0u, ia, ib;
+                        uint64_t a, b, na, nb;
+                        while (!__atomic_compare_exchange_n(&sw_lock, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { expected = 0u; }
+                        ia = ql[p]; ib = qr[p]; a = vals[ia]; b = vals[ib];
+                        na = (a * UINT64_C(131)) ^ (b + UINT64_C(17));
+                        nb = (b * UINT64_C(131)) ^ (a + UINT64_C(17));
+                        vals[ia] = na; vals[ib] = nb;
+                        __atomic_store_n(&sw_lock, 0u, __ATOMIC_RELEASE);
+                    }
+                    rc ^= vals[ql[p]] ^ vals[qr[p]];
+                }
+                acc_chk ^= rc + (uint64_t)it;
+            }
+            tc[r] = zc_kb_rdtsc() - c0; tn[r] = (uint64_t)ktime_get_ns() - s0; g_sink ^= acc_chk; chk = acc_chk;
+        }
+        out->swarm_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_SWARM_ITERS;
+        out->swarm_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_SWARM_ITERS;
+        out->swarm_chk = chk;
+    }
 }
 
 #ifndef ZC_KB_INCLUDE_PARITY
@@ -1176,6 +1268,62 @@ void zc_kb_run_cachyos(struct zc_kb_bench_res *out_base, struct zc_kb_bench_res 
     out_parity->tel_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_TEL_ITERS;
     out_parity->tel_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_TEL_ITERS;
     out_parity->tel_chk = chk;
+
+    for (r = 0; r < ZC_KB_RUNS; ++r) {
+        uint64_t acc_chk = 0u, s0 = (uint64_t)ktime_get_ns(), c0 = zc_kb_rdtsc();
+        for (i = 0u; i < ZC_KB_IPC_ITERS; ++i) {
+            uint64_t op_tag = UINT64_C(0x42), seed = (uint64_t)i + 1u, acc = seed;
+            uint32_t gen = (i % 65534u) + 1u, ok = 0u;
+            int64_t sender_bal = 1000 - 250;
+            if (gen == 0u || ((i & 7u) == 0u)) {
+                sender_bal += 250;
+            } else {
+                uint64_t h1 = UINT64_C(14695981039346656037), s;
+                uint64_t rg = (UINT64_C(7) << 32) | (uint64_t)gen;
+                int b;
+                for (b = 0; b < 8; ++b) { h1 ^= (op_tag >> (b * 8)) & 0xFFu; h1 *= UINT64_C(1099511628211); }
+                for (b = 0; b < 8; ++b) { h1 ^= (seed >> (b * 8)) & 0xFFu; h1 *= UINT64_C(1099511628211); }
+                for (b = 0; b < 8; ++b) { h1 ^= (UINT64_C(16) >> (b * 8)) & 0xFFu; h1 *= UINT64_C(1099511628211); }
+                for (b = 0; b < 8; ++b) { h1 ^= (rg >> (b * 8)) & 0xFFu; h1 *= UINT64_C(1099511628211); }
+                for (s = 0u; s < 16u; ++s) { acc = (acc * UINT64_C(6364136223846793005)) + UINT64_C(1442695040888963407) + op_tag; }
+                acc ^= h1;
+                ok = 1u;
+            }
+            acc_chk = (acc_chk * UINT64_C(1315423911)) ^ acc ^ (uint64_t)sender_bal ^ (uint64_t)ok;
+        }
+        tc[r] = zc_kb_rdtsc() - c0; tn[r] = (uint64_t)ktime_get_ns() - s0; g_sink ^= acc_chk; chk = acc_chk;
+    }
+    out_parity->ipc_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_IPC_ITERS;
+    out_parity->ipc_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_IPC_ITERS;
+    out_parity->ipc_chk = chk;
+
+    {
+        uint64_t vals[ZC_KB_SWARM_PAIRS * 2u];
+        for (r = 0; r < ZC_KB_RUNS; ++r) {
+            uint64_t acc_chk = 0u, s0 = (uint64_t)ktime_get_ns(), c0 = zc_kb_rdtsc();
+            uint32_t it;
+            for (it = 0u; it < ZC_KB_SWARM_ITERS; ++it) {
+                uint32_t k, p, s;
+                uint64_t rc = 0u;
+                for (k = 0u; k < ZC_KB_SWARM_PAIRS * 2u; ++k) vals[k] = (uint64_t)it + (uint64_t)k * UINT64_C(17) + 1u;
+                for (p = 0u; p < ZC_KB_SWARM_PAIRS; ++p) {
+                    uint64_t a = vals[p * 2u], b = vals[p * 2u + 1u];
+                    for (s = 0u; s < 4u; ++s) {
+                        uint64_t na = (a * UINT64_C(131)) ^ (b + UINT64_C(17));
+                        uint64_t nb = (b * UINT64_C(131)) ^ (a + UINT64_C(17));
+                        a = na; b = nb;
+                    }
+                    vals[p * 2u] = a; vals[p * 2u + 1u] = b;
+                    rc ^= a ^ b;
+                }
+                acc_chk ^= rc + (uint64_t)it;
+            }
+            tc[r] = zc_kb_rdtsc() - c0; tn[r] = (uint64_t)ktime_get_ns() - s0; g_sink ^= acc_chk; chk = acc_chk;
+        }
+        out_parity->swarm_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_SWARM_ITERS;
+        out_parity->swarm_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_SWARM_ITERS;
+        out_parity->swarm_chk = chk;
+    }
 }
 #endif
 '''
@@ -1288,6 +1436,19 @@ static void run_zc_selftest_bss(struct zc_kb_selftest_res *st)
         st->fail_code = 22; return;
     }
     st->tel_ologn_parity = 1;
+    {
+        ZcStruct_ZcIpcRes r_ok = zc_fn_zc_turbo_ipc_1way(UINT64_C(0x42), UINT64_C(12345), UINT64_C(16), 7u, 1u, 250, 0u);
+        ZcStruct_ZcIpcRes r_ab = zc_fn_zc_turbo_ipc_1way(UINT64_C(0x42), UINT64_C(12345), UINT64_C(16), 7u, 2u, 250, 1u);
+        static uint64_t pf[4] = { 11u, 22u, 33u, 44u };
+        static uint64_t pr[4] = { 33u, 44u, 11u, 22u };
+        Zc_SLRW_R_P_u64 sf = { (uint8_t *)pf, pf, 4u }, sr = { (uint8_t *)pr, pr, 4u };
+        uint64_t cf, cr;
+        if (r_ok.ok != 1u || r_ok.sender_bal != 750) { st->fail_code = 23; return; }
+        if (r_ab.ok != 0u || r_ab.sender_bal != 1000 || r_ab.out_val != UINT64_C(12345)) { st->fail_code = 24; return; }
+        cf = zc_fn_zc_turbo_swarm_pairs(sf, 2u, 4u);
+        cr = zc_fn_zc_turbo_swarm_pairs(sr, 2u, 4u);
+        if (cf != cr || pf[0] != pr[2] || pf[1] != pr[3] || pf[2] != pr[0] || pf[3] != pr[1]) { st->fail_code = 25; return; }
+    }
     st->ok = 1;
 }
 
@@ -1405,6 +1566,36 @@ void zc_kb_run_turbo(struct zc_kb_bench_res *out, struct zc_kb_selftest_res *st)
     out->tel_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_TEL_ITERS;
     out->tel_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_TEL_ITERS;
     out->tel_chk = chk;
+
+    for (r = 0; r < ZC_KB_RUNS; ++r) {
+        uint64_t acc_chk = 0u, s0 = (uint64_t)ktime_get_ns(), c0 = zc_kb_rdtsc();
+        for (i = 0u; i < ZC_KB_IPC_ITERS; ++i) {
+            ZcStruct_ZcIpcRes ir = zc_fn_zc_turbo_ipc_1way(UINT64_C(0x42), (uint64_t)i + 1u, UINT64_C(16), 7u, (i % 65534u) + 1u, 250, ((i & 7u) == 0u) ? 1u : 0u);
+            acc_chk = (acc_chk * UINT64_C(1315423911)) ^ ir.out_val ^ (uint64_t)ir.sender_bal ^ (uint64_t)ir.ok;
+        }
+        tc[r] = zc_kb_rdtsc() - c0; tn[r] = (uint64_t)ktime_get_ns() - s0; g_zc_sink ^= acc_chk; chk = acc_chk;
+    }
+    out->ipc_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_IPC_ITERS;
+    out->ipc_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_IPC_ITERS;
+    out->ipc_chk = chk;
+
+    {
+        static uint64_t zvals[ZC_KB_SWARM_PAIRS * 2u];
+        Zc_SLRW_R_P_u64 zsl = { (uint8_t *)zvals, zvals, ZC_KB_SWARM_PAIRS * 2u };
+        for (r = 0; r < ZC_KB_RUNS; ++r) {
+            uint64_t acc_chk = 0u, s0 = (uint64_t)ktime_get_ns(), c0 = zc_kb_rdtsc();
+            uint32_t it;
+            for (it = 0u; it < ZC_KB_SWARM_ITERS; ++it) {
+                uint32_t k;
+                for (k = 0u; k < ZC_KB_SWARM_PAIRS * 2u; ++k) zvals[k] = (uint64_t)it + (uint64_t)k * UINT64_C(17) + 1u;
+                acc_chk ^= zc_fn_zc_turbo_swarm_pairs(zsl, ZC_KB_SWARM_PAIRS, 4u) + (uint64_t)it;
+            }
+            tc[r] = zc_kb_rdtsc() - c0; tn[r] = (uint64_t)ktime_get_ns() - s0; g_zc_sink ^= acc_chk; chk = acc_chk;
+        }
+        out->swarm_ns_x100 = (zc_kb_median_u64(tn) * 100ULL) / ZC_KB_SWARM_ITERS;
+        out->swarm_cyc_x100 = (zc_kb_median_u64(tc) * 100ULL) / ZC_KB_SWARM_ITERS;
+        out->swarm_chk = chk;
+    }
 }
 ''',
     encoding="utf-8",
@@ -1423,21 +1614,28 @@ static void zc_print_bench(const char *variant, const char *flags, const struct 
             "slab_ns_x100=%llu slab_cyc_x100=%llu "
             "crc16k_ns_x100=%llu crc16k_cyc_x100=%llu "
             "tel4k_ns_x100=%llu tel4k_cyc_x100=%llu "
-            "sched_chk=0x%016llx slab_chk=0x%016llx crc16k_chk=0x%08x tel4k_chk=0x%016llx uaf_rejected=%u\\n",
+            "ipc_ns_x100=%llu ipc_cyc_x100=%llu "
+            "swarm_ns_x100=%llu swarm_cyc_x100=%llu "
+            "sched_chk=0x%016llx slab_chk=0x%016llx crc16k_chk=0x%08x tel4k_chk=0x%016llx "
+            "ipc_chk=0x%016llx swarm_chk=0x%016llx uaf_rejected=%u\\n",
             variant, flags,
             (unsigned long long)r->sched_ns_x100, (unsigned long long)r->sched_cyc_x100,
             (unsigned long long)r->slab_ns_x100, (unsigned long long)r->slab_cyc_x100,
             (unsigned long long)r->crc_ns_x100, (unsigned long long)r->crc_cyc_x100,
             (unsigned long long)r->tel_ns_x100, (unsigned long long)r->tel_cyc_x100,
+            (unsigned long long)r->ipc_ns_x100, (unsigned long long)r->ipc_cyc_x100,
+            (unsigned long long)r->swarm_ns_x100, (unsigned long long)r->swarm_cyc_x100,
             (unsigned long long)r->sched_chk, (unsigned long long)r->slab_chk,
-            r->crc_chk, (unsigned long long)r->tel_chk, r->uaf_rejected);
+            r->crc_chk, (unsigned long long)r->tel_chk,
+            (unsigned long long)r->ipc_chk, (unsigned long long)r->swarm_chk, r->uaf_rejected);
 }
 
 static int zc_res_parity(const struct zc_kb_bench_res *a, const struct zc_kb_bench_res *b)
 {
     return a->crc_v1 == b->crc_v1 && a->crc_v2 == b->crc_v2 &&
            a->sched_chk == b->sched_chk && a->slab_chk == b->slab_chk &&
-           a->crc_chk == b->crc_chk && a->tel_chk == b->tel_chk;
+           a->crc_chk == b->crc_chk && a->tel_chk == b->tel_chk &&
+           a->ipc_chk == b->ipc_chk && a->swarm_chk == b->swarm_chk;
 }
 
 static int __init zc_linux_sovereign_late_init(void)
@@ -1484,7 +1682,7 @@ sort_note = "not_compiled_in_zc"
 sort_lifted_c = Path("/tmp/zc_lifted/lib_sort_gen.c")
 if sort_trial.get("zc_compile_ok") and sort_lifted_c.is_file():
     shutil.copy2(sort_lifted_c, init_dir / "zc_lifted_sort_gen.c")
-    zc_mmu_hdr = Path(zc_root) / "csrc" / "zc_mmu_arena.h"
+    zc_mmu_hdr = work / "csrc" / "zc_mmu_arena.h"
     if zc_mmu_hdr.is_file():
         shutil.copy2(zc_mmu_hdr, init_dir / "zc_mmu_arena.h")
     # Quick syntax check against init/ shims using real Linux Kbuild flags from lib/sort.c
@@ -1644,11 +1842,12 @@ for bl in bench_lines:
     if m_f:
         row["flags"] = m_f.group(1)
     for k in ("sched_ns_x100", "sched_cyc_x100", "slab_ns_x100", "slab_cyc_x100",
-              "crc16k_ns_x100", "crc16k_cyc_x100", "tel4k_ns_x100", "tel4k_cyc_x100", "uaf_rejected"):
+              "crc16k_ns_x100", "crc16k_cyc_x100", "tel4k_ns_x100", "tel4k_cyc_x100",
+              "ipc_ns_x100", "ipc_cyc_x100", "swarm_ns_x100", "swarm_cyc_x100", "uaf_rejected"):
         mk = re.search(rf"{k}=(\d+)", bl)
         if mk:
             row[k] = int(mk.group(1))
-    for k in ("sched_chk", "slab_chk", "crc16k_chk", "tel4k_chk"):
+    for k in ("sched_chk", "slab_chk", "crc16k_chk", "tel4k_chk", "ipc_chk", "swarm_chk"):
         mk = re.search(rf"{k}=(0x[0-9a-fA-F]+)", bl)
         if mk:
             row[k] = mk.group(1)
@@ -1658,7 +1857,9 @@ speedups = {}
 by_v = {r.get("variant"): r for r in parsed_bench}
 if all(k in by_v for k in ("stock_o2", "cachyos_o3_baselines", "cachyos_o3_algo_parity", "zc_turbo_o3")):
     for m in ("sched_ns_x100", "slab_ns_x100", "crc16k_ns_x100", "tel4k_ns_x100",
-              "sched_cyc_x100", "slab_cyc_x100", "crc16k_cyc_x100", "tel4k_cyc_x100"):
+              "ipc_ns_x100", "swarm_ns_x100",
+              "sched_cyc_x100", "slab_cyc_x100", "crc16k_cyc_x100", "tel4k_cyc_x100",
+              "ipc_cyc_x100", "swarm_cyc_x100"):
         zt = by_v["zc_turbo_o3"].get(m, 0)
         if zt > 0:
             speedups[m] = {
@@ -1689,6 +1890,9 @@ part_b = {
         "crc_iters": 256,
         "tel_steps_base": 4096,
         "tel_iters": 4000,
+        "ipc_iters": 4000,
+        "swarm_iters": 800,
+        "swarm_pairs": 32,
         "timing_sources": ["ktime_get_ns() (late_initcall, integer ns_x100)", "ordered lfence;rdtsc;lfence (integer cyc_x100)"],
         "stack_safety": "All ZC/C runqueues, slabs, and 16 KiB CRC buffers placed in static BSS (avoids 16 KiB x86-64 kernel stack overflow from stack-local zc_turbo_selftest).",
     },
@@ -1775,6 +1979,8 @@ def main() -> int:
             tf.add(kernel_c, arcname="zc_turbo_kernel_gen.c")
             tf.add(ZC_ROOT / "csrc" / "zcvid_silicon_dialect_gen.h", arcname="csrc/zcvid_silicon_dialect_gen.h")
             tf.add(ZC_ROOT / "csrc" / "zclang_rt.h", arcname="csrc/zclang_rt.h")
+            if (ZC_ROOT / "csrc" / "zc_mmu_arena.h").is_file():
+                tf.add(ZC_ROOT / "csrc" / "zc_mmu_arena.h", arcname="csrc/zc_mmu_arena.h")
             tf.add(ZC_ROOT / "python" / "verify_farkas_cert.py", arcname="python/verify_farkas_cert.py")
             tf.add(ZC_ROOT / "bin" / "zc", arcname="bin/zc")
             stdlib_dir = ZC_ROOT / "stdlib"

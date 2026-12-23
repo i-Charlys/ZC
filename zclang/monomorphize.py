@@ -73,6 +73,8 @@ from zclang.ast import (
     PathExpr,
     Pattern,
     PhaseDef,
+    SwarmInteractDef,
+    SwarmWireDef,
     PrimType,
     Program,
     PtrType,
@@ -2205,6 +2207,27 @@ class _Monomorphizer:
                     continue
                 eff_fn = ufcs_overload_replacements.get(id(item), item)
                 fn_items.append(self._rewrite_fndef(eff_fn))
+            elif isinstance(item, SwarmInteractDef):
+                env_sw: List[Dict[str, Type]] = [{
+                    item.lhs.name: self._resolve_te(item.lhs.type_expr),
+                    item.rhs.name: self._resolve_te(item.rhs.type_expr),
+                }]
+                ret_sw = self._resolve_te(item.return_type) if item.return_type is not None else UNIT_TY
+                new_body_sw, _ = self._rewrite_block(item.body, env_sw, ret_sw)
+                non_fn_items.append(
+                    SwarmInteractDef(
+                        attrs=item.attrs,
+                        name=item.name,
+                        lhs=item.lhs,
+                        rhs=item.rhs,
+                        return_type=item.return_type,
+                        body=new_body_sw,
+                        span=item.span,
+                        is_pub=item.is_pub,
+                    )
+                )
+            elif isinstance(item, SwarmWireDef):
+                non_fn_items.append(item)
             elif isinstance(item, PhaseDef):
                 env_p: List[Dict[str, Type]] = [{}]
                 for p in item.params:

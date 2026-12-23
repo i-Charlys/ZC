@@ -6,8 +6,7 @@ Press Ctrl-B to configure iPXE (PCI 00:03.0)...
                                                                                
 
 
-Booting from ROM...
-c[?7l[2JLinux version 6.12.0-zc-sovereign-dirty (root@de56f17b98a2) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #2 Wed Dec 23 01:00:13 UTC 2026
+Booting from ROM..c[?7l[2JLinux version 6.12.0-zc-sovereign-dirty (root@073d6117a058) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #2 Wed Dec 23 13:13:02 UTC 2026
 Command line: console=ttyS0 earlyprintk=serial panic=-1
 BIOS-provided physical RAM map:
 BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff] usable
@@ -20,7 +19,6 @@ BIOS-e820: [mem 0x000000fd00000000-0x000000ffffffffff] reserved
 printk: legacy bootconsole [earlyser0] enabled
 NX (Execute Disable) protection: active
 APIC: Static calls initialized
-tsc: Fast TSC calibration failed
 last_pfn = 0xffe0 max_arch_pfn = 0x400000000
 x86/PAT: PAT support disabled because CONFIG_X86_PAT is disabled in the kernel.
 x86/PAT: Configuration [0-7]: WB  WT  UC- UC  WB  WT  UC- UC  
@@ -73,7 +71,7 @@ APIC: Switch to symmetric I/O mode setup
 tsc: Unable to calibrate against PIT
 tsc: No reference (HPET/PMTIMER) available
 tsc: Marking TSC unstable due to could not calculate TSC khz
-Calibrating delay loop... 500.22 BogoMIPS (lpj=1000448)
+Calibrating delay loop... 546.30 BogoMIPS (lpj=1092608)
 Last level iTLB entries: 4KB 512, 2MB 255, 4MB 127
 Last level dTLB entries: 4KB 512, 2MB 255, 4MB 127, 1GB 0
 CPU: AMD QEMU Virtual CPU version 2.5+ (family: 0xf, model: 0x6b, stepping: 0x1)
@@ -92,10 +90,10 @@ Serial: 8250/16550 driver, 4 ports, IRQ sharing disabled
 serial8250: ttyS0 at I/O 0x3f8 (irq = 4, base_baud = 115200) is a 16550A
 serio: i8042 KBD port at 0x60,0x64 irq 1
 serio: i8042 AUX port at 0x60,0x64 irq 12
-[ZC_LINUX_SOVEREIGN_BENCH] variant=stock_o2 flags="-O2" sched_ns_x100=30001 sched_cyc_x100=62666 slab_ns_x100=10000 slab_cyc_x100=27382 crc16k_ns_x100=14063378 crc16k_cyc_x100=31617262 tel4k_ns_x100=2500156 tel4k_cyc_x100=5529739 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a uaf_rejected=4992
-[ZC_LINUX_SOVEREIGN_BENCH] variant=cachyos_o3_baselines flags="-O3 -funroll-loops" sched_ns_x100=30001 sched_cyc_x100=72699 slab_ns_x100=20001 slab_cyc_x100=43192 crc16k_ns_x100=14063378 crc16k_cyc_x100=31024489 tel4k_ns_x100=6300393 tel4k_cyc_x100=13826392 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a uaf_rejected=4992
-[ZC_LINUX_SOVEREIGN_BENCH] variant=cachyos_o3_algo_parity flags="-O3 -funroll-loops" sched_ns_x100=20001 sched_cyc_x100=45148 slab_ns_x100=10000 slab_cyc_x100=20108 crc16k_ns_x100=12500781 crc16k_cyc_x100=27341378 tel4k_ns_x100=0 tel4k_cyc_x100=38308 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a uaf_rejected=4992
-[ZC_LINUX_SOVEREIGN_BENCH] variant=zc_turbo_o3 flags="-O3" sched_ns_x100=10000 sched_cyc_x100=29584 slab_ns_x100=10000 slab_cyc_x100=30235 crc16k_ns_x100=10938183 crc16k_cyc_x100=22808327 tel4k_ns_x100=0 tel4k_cyc_x100=35217 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a uaf_rejected=4992
+[ZC_LINUX_SOVEREIGN_BENCH] variant=stock_o2 flags="-O2" sched_ns_x100=30001 sched_cyc_x100=61735 slab_ns_x100=10000 slab_cyc_x100=27862 crc16k_ns_x100=14063378 crc16k_cyc_x100=30683873 tel4k_ns_x100=2400150 tel4k_cyc_x100=5313702 ipc_ns_x100=200012 ipc_cyc_x100=393990 swarm_ns_x100=500031 swarm_cyc_x100=664693 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a ipc_chk=0x1e311911c938db40 swarm_chk=0x000000ef32f06800 uaf_rejected=4992
+[ZC_LINUX_SOVEREIGN_BENCH] variant=cachyos_o3_baselines flags="-O3 -funroll-loops" sched_ns_x100=20001 sched_cyc_x100=37197 slab_ns_x100=10000 slab_cyc_x100=22230 crc16k_ns_x100=12500781 crc16k_cyc_x100=25999400 tel4k_ns_x100=2000125 tel4k_cyc_x100=4453435 ipc_ns_x100=100006 ipc_cyc_x100=123387 swarm_ns_x100=500031 swarm_cyc_x100=642428 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a ipc_chk=0x1e311911c938db40 swarm_chk=0x000000ef32f06800 uaf_rejected=4992
+[ZC_LINUX_SOVEREIGN_BENCH] variant=cachyos_o3_algo_parity flags="-O3 -funroll-loops" sched_ns_x100=10000 sched_cyc_x100=9795 slab_ns_x100=0 slab_cyc_x100=9150 crc16k_ns_x100=6250390 crc16k_cyc_x100=13062923 tel4k_ns_x100=0 tel4k_cyc_x100=21145 ipc_ns_x100=0 ipc_cyc_x100=1684 swarm_ns_x100=0 swarm_cyc_x100=121727 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a ipc_chk=0x1e311911c938db40 swarm_chk=0x000000ef32f06800 uaf_rejected=4992
+[ZC_LINUX_SOVEREIGN_BENCH] variant=zc_turbo_o3 flags="-O3" sched_ns_x100=0 sched_cyc_x100=9949 slab_ns_x100=0 slab_cyc_x100=10225 crc16k_ns_x100=4687792 crc16k_cyc_x100=11981540 tel4k_ns_x100=0 tel4k_cyc_x100=21919 ipc_ns_x100=0 ipc_cyc_x100=1339 swarm_ns_x100=0 swarm_cyc_x100=151736 sched_chk=0xd859a7262c4ae427 slab_chk=0x00001941a2edf780 crc16k_chk=0x179795c4 tel4k_chk=0x00000000146b423a ipc_chk=0x1e311911c938db40 swarm_chk=0x000000ef32f06800 uaf_rejected=4992
 [ZC_LINUX_SOVEREIGN_OK] kernel=6.12.0-zc-sovereign-dirty lean_seal=0xd03d99c0 valid=0 disj=1 crc_123456789=0xcbf43926 crc_zcos2=0xd1d9302b uaf_rejected=4992 sched_o1_parity=1 tel_ologn_parity=1 bench_parity=4/4
 input: AT Translated Set 2 keyboard as /devices/platform/i8042/serio0/input/input0
 input: ImExPS/2 Generic Explorer Mouse as /devices/platform/i8042/serio1/input/input2

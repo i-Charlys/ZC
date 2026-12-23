@@ -61,6 +61,8 @@ from zclang.ast import (
     PathExpr,
     Pattern,
     PhaseDef,
+    SwarmInteractDef,
+    SwarmWireDef,
     PhaseTransition,
     Program,
     RangeExpr,
@@ -1047,6 +1049,8 @@ class TypeChecker:
         self.silicon_ops: Dict[str, Dict[str, Any]] = {}
         self.sovereign_fns: Dict[str, Dict[str, Any]] = {}
         self.holographic_laws: Dict[str, Dict[str, Any]] = {}
+        self.swarm_rules: Dict[str, Dict[str, Any]] = {}
+        self.swarm_wires: Dict[str, Dict[str, Any]] = {}
         self.warnings: List[Diagnostic] = []
         self.errors: ErrorCollector = ErrorCollector(max_errors=50)
         self.holes: List[HoleInfo] = []
@@ -1488,6 +1492,11 @@ class TypeChecker:
                     self._check_fn_def(item)
                 except ZcError as exc:
                     self.errors.extend(exc.diagnostics)
+            elif isinstance(item, SwarmInteractDef):
+                try:
+                    self._check_fn_def(item.to_fn_def())
+                except ZcError as exc:
+                    self.errors.extend(exc.diagnostics)
             elif isinstance(item, PhaseDef):
                 try:
                     self._check_phase_def(item)
@@ -1534,6 +1543,8 @@ class TypeChecker:
             silicon_ops=self.silicon_ops,
             sovereign_fns=self.sovereign_fns,
             holographic_laws=self.holographic_laws,
+            swarm_rules=self.swarm_rules,
+            swarm_wires=self.swarm_wires,
         )
         from dataclasses import replace as _dc_replace
         from zclang.dyn_lattice import check_program_dyn_lattice
@@ -2164,6 +2175,55 @@ class TypeChecker:
                     )
                 seen_fn_names.add(item.name)
                 self.fns[item.name] = self._resolve_fn_sig(item)
+            elif isinstance(item, SwarmInteractDef):
+                if item.name in _RESERVED_BUILTIN_NAMES or item.name in seen_fn_names:
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"duplicate or reserved `swarm interact` rule `{item.name}`",
+                        span=item.span,
+                    )
+                seen_fn_names.add(item.name)
+                fn_view = item.to_fn_def()
+                sig = self._resolve_fn_sig(fn_view)
+                self.fns[item.name] = sig
+                self.swarm_rules[item.name] = {
+                    "name": item.name,
+                    "lhs": item.lhs.name,
+                    "rhs": item.rhs.name,
+                    "return_type": sig.return_type.pretty(),
+                }
+            elif isinstance(item, SwarmWireDef):
+                valid_modes = {
+                    "page_flip": 0,
+                    "capsule_1way": 1,
+                    "wfe_migrant": 2,
+                    "zcrudp": 3,
+                }
+                mode_key = item.mode.lower()
+                if mode_key not in valid_modes:
+                    raise ZcError.single(
+                        code="E5407",
+                        message=(
+                            f"invalid `swarm wire` mode `{item.mode}` on `{item.name}` "
+                            "(expected \"page_flip\", \"capsule_1way\", \"wfe_migrant\", or \"zcrudp\")"
+                        ),
+                        span=item.span,
+                    )
+                if item.name in self.swarm_wires:
+                    raise ZcError.single(
+                        code="E5407",
+                        message=f"duplicate `swarm wire` declaration `{item.name}`",
+                        span=item.span,
+                    )
+                p_ty = self._resolve_te(item.payload_type)
+                e_ty = self._resolve_te(item.escrow_type)
+                self.swarm_wires[item.name] = {
+                    "name": item.name,
+                    "mode": mode_key,
+                    "mode_id": valid_modes[mode_key],
+                    "payload_type": p_ty.pretty(),
+                    "escrow_type": e_ty.pretty(),
+                }
 
         # Collect structs reachable from C-ABI signatures (`extern "C"` / `pub extern "C" fn`)
         c_abi_structs: Set[str] = set()

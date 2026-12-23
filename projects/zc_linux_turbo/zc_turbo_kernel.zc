@@ -6,6 +6,7 @@ import "zc_sched_o1.zc"
 import "zc_slab_lockfree.zc"
 import "zc_crc32_turbo.zc"
 import "zc_capsule_filter.zc"
+import "zc_ipc_swarm.zc"
 
 fn zc_turbo_sched_init(rq: &ZcSchedRq) {
     zc_sched_init(rq)
@@ -49,6 +50,22 @@ fn zc_turbo_crc32(data: u8[]) -> u32 {
 
 fn zc_turbo_telemetry_ologn(alpha: u64, beta: u64, x0: u64, steps: u64) -> u64 {
     return zc_telemetry_filter_ologn(alpha, beta, x0, steps)
+}
+
+fn zc_turbo_ipc_1way(
+    op_tag: u64,
+    seed: u64,
+    steps: u64,
+    region_id: u32,
+    gen: u32,
+    escrow_delta: i64,
+    abort_sim: u32,
+) -> ZcIpcRes {
+    return zc_ipc_1way_capsule_exec(op_tag, seed, steps, region_id, gen, escrow_delta, abort_sim)
+}
+
+fn zc_turbo_swarm_pairs(vals: u64[], n_pairs: u32, fused_iters: u32) -> u64 {
+    return zc_swarm_pair_batch(vals, n_pairs, fused_iters)
 }
 
 fn zc_turbo_selftest() -> i32 {
@@ -163,6 +180,25 @@ fn zc_turbo_selftest() -> i32 {
     }
     if zc_aff_apply(p_fast, 99u64) != zc_turbo_telemetry_ologn(48271u64, 12345u64, 99u64, 137u64) {
         return 22
+    }
+
+    // 5. Sovereign IPC 1-way capsule commit + crash escrow rollback
+    ipc_ok: ZcIpcRes := zc_turbo_ipc_1way(0x42u64, 12345u64, 16u64, 7u32, 1u32, 250i64, 0u32)
+    if ipc_ok.ok != 1u32 || ipc_ok.sender_bal != 750i64 {
+        return 23
+    }
+    ipc_ab: ZcIpcRes := zc_turbo_ipc_1way(0x42u64, 12345u64, 16u64, 7u32, 2u32, 250i64, 1u32)
+    if ipc_ab.ok != 0u32 || ipc_ab.sender_bal != 1000i64 || ipc_ab.out_val != 12345u64 {
+        return 24
+    }
+
+    // 6. Active-pair swarm diamond confluence (forward vs reversed disjoint pairs)
+    pf: u64[4] := [11u64, 22u64, 33u64, 44u64]
+    pr: u64[4] := [33u64, 44u64, 11u64, 22u64]
+    cf: u64 := zc_turbo_swarm_pairs(pf[0..4], 2u32, 4u32)
+    cr: u64 := zc_turbo_swarm_pairs(pr[0..4], 2u32, 4u32)
+    if cf != cr || pf[0] != pr[2] || pf[1] != pr[3] || pf[2] != pr[0] || pf[3] != pr[1] {
+        return 25
     }
     return 0
 }

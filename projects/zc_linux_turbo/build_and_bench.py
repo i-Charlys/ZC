@@ -28,6 +28,7 @@ LIB_MODULES = [
     "zc_slab_lockfree.zc",
     "zc_crc32_turbo.zc",
     "zc_capsule_filter.zc",
+    "zc_ipc_swarm.zc",
 ]
 KERNEL_ENTRY = "zc_turbo_kernel.zc"
 
@@ -91,7 +92,7 @@ def check_and_emit_kernel(out_c: Path) -> None:
         run([sys.executable, str(ZC_BIN), "--strict-syntax", "--emit-lib", "--emit-c", str(tmp_c), str(p)])
     out_c.parent.mkdir(parents=True, exist_ok=True)
     run([sys.executable, str(ZC_BIN), "--strict-syntax", "--emit-c", str(out_c), str(PROJ / KERNEL_ENTRY)])
-    print(f"[PASS] fmt --check + --strict-syntax on 5/5 .zc modules -> {out_c} ({len(out_c.read_text().splitlines())} lines)")
+    print(f"[PASS] fmt --check + --strict-syntax on {len(LIB_MODULES) + 1}/{len(LIB_MODULES) + 1} .zc modules -> {out_c} ({len(out_c.read_text().splitlines())} lines)")
 
 
 def verify_freestanding_and_ubsan(kernel_c: Path, cc: str) -> dict[str, str]:
@@ -195,7 +196,7 @@ def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
             rows.append(json.loads(line))
 
     # Strict bit-exact parity across ALL 5 emitted result rows
-    chk_keys = ["crc_123456789", "crc_zcos2", "sched_chk", "slab_chk", "crc64k_chk", "tel4k_chk"]
+    chk_keys = ["crc_123456789", "crc_zcos2", "sched_chk", "slab_chk", "crc64k_chk", "tel4k_chk", "ipc_chk", "swarm_chk"]
     ref = rows[0]
     for row in rows[1:]:
         for k in chk_keys:
@@ -211,7 +212,7 @@ def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
     zc_lto = by_label["zc_turbo_o3_native_lto"]
 
     speedups = {}
-    for metric in ["sched_ns_op", "slab_ns_op", "crc64k_ns_op", "tel4k_ns_op"]:
+    for metric in ["sched_ns_op", "slab_ns_op", "crc64k_ns_op", "tel4k_ns_op", "ipc_ns_op", "swarm_ns_op"]:
         speedups[metric] = {
             "zc_o3_vs_stock_o2": round(stock[metric] / zc_o3[metric], 2),
             "zc_lto_vs_stock_o2": round(stock[metric] / zc_lto[metric], 2),
@@ -234,27 +235,31 @@ def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
             "slab": "200,000 alloc/write/read/free cycles + periodic stale UAF rejection checks",
             "crc64k": "64 KiB buffer (1 byte perturbed/iter anti-LICM) x 2,000 iters IEEE 0xEDB88320 CRC32",
             "tel4k": "4,096..4,127 affine steps mod 1,000,000,007 (varying alpha & steps anti-LICM) x 50,000 iters",
+            "ipc": "20,000 16-step IPC transfers (locked ping-pong copy vs 1-way FNV-sealed capsule + crash escrow rollback)",
+            "swarm": "4,000 x 32 disjoint active-pairs x 4 fused steps (locked queue vs contiguous pair array + myelination)",
         },
         "parity_checks": {k: ref[k] for k in chk_keys},
         "results": rows,
         "speedups": speedups,
         "honest_notes": [
-            "Speedups vs stock_o2 and cachyos_o3_native_lto come primarily from ALGORITHMIC improvements: O(1) ctz64 bitmap + magic-div vs linear scan + div64, lock-free per-CPU generational slab vs atomic spinlock slab, Slice-by-8 vs byte-by-byte CRC32, and O(log N) monoid exponentiation vs O(N) sequential loop.",
+            "Speedups vs stock_o2 and cachyos_o3_native_lto come primarily from ALGORITHMIC improvements: O(1) ctz64 bitmap + magic-div vs linear scan + div64, lock-free per-CPU generational slab vs atomic spinlock slab, Slice-by-8 vs byte-by-byte CRC32, O(log N) monoid exponentiation vs O(N) sequential loop, 1-way sealed capsule vs 16-hop locked ping-pong IPC, and lock-free active-pair myelination vs locked indirect pair queue.",
             "cachyos_o3_algo_parity implements the EXACT same turbo algorithms in hand-written C under -O3 -march=native -flto -funroll-loops (using __builtin_ctzll for sched) so ZC codegen overhead is measured honestly without strawmanning CachyOS flags.",
         ],
     }
 
     print("\n=== Honest Host Benchmark Table (median of 7 runs, ns/op, lower is better) ===")
-    hdr = f"{'Implementation':<26} {'Sched':>10} {'Slab':>10} {'CRC32-64K':>12} {'Tel-4096':>12}"
+    hdr = f"{'Implementation':<26} {'Sched':>8} {'Slab':>8} {'CRC32-64K':>11} {'Tel-4096':>10} {'IPC-16':>9} {'Swarm-32':>10}"
     print(hdr)
     print("-" * len(hdr))
     for r in rows:
         print(
             f"{r['label']:<26} "
-            f"{r['sched_ns_op']:>10.2f} "
-            f"{r['slab_ns_op']:>10.2f} "
-            f"{r['crc64k_ns_op']:>12.2f} "
-            f"{r['tel4k_ns_op']:>12.2f}"
+            f"{r['sched_ns_op']:>8.2f} "
+            f"{r['slab_ns_op']:>8.2f} "
+            f"{r['crc64k_ns_op']:>11.2f} "
+            f"{r['tel4k_ns_op']:>10.2f} "
+            f"{r['ipc_ns_op']:>9.2f} "
+            f"{r['swarm_ns_op']:>10.2f}"
         )
     print("-" * len(hdr))
     return report

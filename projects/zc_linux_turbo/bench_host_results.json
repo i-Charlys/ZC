@@ -11,7 +11,9 @@
     "sched": "200,000 enqueue/pick/account ops (64-prio bitmap + nice -20..+19 vruntime)",
     "slab": "200,000 alloc/write/read/free cycles + periodic stale UAF rejection checks",
     "crc64k": "64 KiB buffer (1 byte perturbed/iter anti-LICM) x 2,000 iters IEEE 0xEDB88320 CRC32",
-    "tel4k": "4,096..4,127 affine steps mod 1,000,000,007 (varying alpha & steps anti-LICM) x 50,000 iters"
+    "tel4k": "4,096..4,127 affine steps mod 1,000,000,007 (varying alpha & steps anti-LICM) x 50,000 iters",
+    "ipc": "20,000 16-step IPC transfers (locked ping-pong copy vs 1-way FNV-sealed capsule + crash escrow rollback)",
+    "swarm": "4,000 x 32 disjoint active-pairs x 4 fused steps (locked queue vs contiguous pair array + myelination)"
   },
   "parity_checks": {
     "crc_123456789": "0xcbf43926",
@@ -19,103 +21,137 @@
     "sched_chk": "0x100b1f15e2360173",
     "slab_chk": "0x0000025e8bb432a0",
     "crc64k_chk": "0x0661a694",
-    "tel4k_chk": "0x00000000396d1a76"
+    "tel4k_chk": "0x00000000396d1a76",
+    "ipc_chk": "0x64bb6a4972e309a0",
+    "swarm_chk": "0x0000002b8e417400"
   },
   "results": [
     {
       "label": "stock_o2",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 16.497,
+      "sched_ns_op": 10.397,
       "sched_chk": "0x100b1f15e2360173",
-      "slab_ns_op": 24.71,
+      "slab_ns_op": 24.725,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 175670.413,
+      "crc64k_ns_op": 175666.882,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 13743.974,
-      "tel4k_chk": "0x00000000396d1a76"
+      "tel4k_ns_op": 13745.044,
+      "tel4k_chk": "0x00000000396d1a76",
+      "ipc_ns_op": 287.419,
+      "ipc_chk": "0x64bb6a4972e309a0",
+      "swarm_ns_op": 990.011,
+      "swarm_chk": "0x0000002b8e417400"
     },
     {
       "label": "cachyos_o3_native_lto",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 6.816,
+      "sched_ns_op": 6.815,
       "sched_chk": "0x100b1f15e2360173",
-      "slab_ns_op": 24.611,
+      "slab_ns_op": 24.542,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 175704.288,
+      "crc64k_ns_op": 175717.735,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 13744.346,
-      "tel4k_chk": "0x00000000396d1a76"
+      "tel4k_ns_op": 15819.35,
+      "tel4k_chk": "0x00000000396d1a76",
+      "ipc_ns_op": 121.725,
+      "ipc_chk": "0x64bb6a4972e309a0",
+      "swarm_ns_op": 984.636,
+      "swarm_chk": "0x0000002b8e417400"
     },
     {
       "label": "cachyos_o3_algo_parity",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 3.28,
+      "sched_ns_op": 3.315,
       "sched_chk": "0x100b1f15e2360173",
       "slab_ns_op": 1.85,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 32645.944,
+      "crc64k_ns_op": 32908.543,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 33.375,
-      "tel4k_chk": "0x00000000396d1a76"
+      "tel4k_ns_op": 33.422,
+      "tel4k_chk": "0x00000000396d1a76",
+      "ipc_ns_op": 1.927,
+      "ipc_chk": "0x64bb6a4972e309a0",
+      "swarm_ns_op": 80.925,
+      "swarm_chk": "0x0000002b8e417400"
     },
     {
       "label": "zc_turbo_o3",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 3.001,
+      "sched_ns_op": 3.005,
       "sched_chk": "0x100b1f15e2360173",
       "slab_ns_op": 1.59,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 30850.146,
+      "crc64k_ns_op": 31892.294,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 35.308,
-      "tel4k_chk": "0x00000000396d1a76"
+      "tel4k_ns_op": 35.338,
+      "tel4k_chk": "0x00000000396d1a76",
+      "ipc_ns_op": 1.91,
+      "ipc_chk": "0x64bb6a4972e309a0",
+      "swarm_ns_op": 81.54,
+      "swarm_chk": "0x0000002b8e417400"
     },
     {
       "label": "zc_turbo_o3_native_lto",
       "crc_123456789": "0xcbf43926",
       "crc_zcos2": "0xd1d9302b",
-      "sched_ns_op": 2.998,
+      "sched_ns_op": 3.006,
       "sched_chk": "0x100b1f15e2360173",
       "slab_ns_op": 1.59,
       "slab_chk": "0x0000025e8bb432a0",
-      "crc64k_ns_op": 30815.813,
+      "crc64k_ns_op": 31144.226,
       "crc64k_chk": "0x0661a694",
-      "tel4k_ns_op": 33.004,
-      "tel4k_chk": "0x00000000396d1a76"
+      "tel4k_ns_op": 73.438,
+      "tel4k_chk": "0x00000000396d1a76",
+      "ipc_ns_op": 1.802,
+      "ipc_chk": "0x64bb6a4972e309a0",
+      "swarm_ns_op": 80.853,
+      "swarm_chk": "0x0000002b8e417400"
     }
   ],
   "speedups": {
     "sched_ns_op": {
-      "zc_o3_vs_stock_o2": 5.5,
-      "zc_lto_vs_stock_o2": 5.5,
+      "zc_o3_vs_stock_o2": 3.46,
+      "zc_lto_vs_stock_o2": 3.46,
       "zc_lto_vs_cachyos_baseline": 2.27,
-      "zc_lto_vs_cachyos_algo_parity": 1.09
+      "zc_lto_vs_cachyos_algo_parity": 1.1
     },
     "slab_ns_op": {
-      "zc_o3_vs_stock_o2": 15.54,
-      "zc_lto_vs_stock_o2": 15.54,
-      "zc_lto_vs_cachyos_baseline": 15.48,
+      "zc_o3_vs_stock_o2": 15.55,
+      "zc_lto_vs_stock_o2": 15.55,
+      "zc_lto_vs_cachyos_baseline": 15.44,
       "zc_lto_vs_cachyos_algo_parity": 1.16
     },
     "crc64k_ns_op": {
-      "zc_o3_vs_stock_o2": 5.69,
-      "zc_lto_vs_stock_o2": 5.7,
-      "zc_lto_vs_cachyos_baseline": 5.7,
+      "zc_o3_vs_stock_o2": 5.51,
+      "zc_lto_vs_stock_o2": 5.64,
+      "zc_lto_vs_cachyos_baseline": 5.64,
       "zc_lto_vs_cachyos_algo_parity": 1.06
     },
     "tel4k_ns_op": {
-      "zc_o3_vs_stock_o2": 389.26,
-      "zc_lto_vs_stock_o2": 416.43,
-      "zc_lto_vs_cachyos_baseline": 416.44,
-      "zc_lto_vs_cachyos_algo_parity": 1.01
+      "zc_o3_vs_stock_o2": 388.96,
+      "zc_lto_vs_stock_o2": 187.17,
+      "zc_lto_vs_cachyos_baseline": 215.41,
+      "zc_lto_vs_cachyos_algo_parity": 0.46
+    },
+    "ipc_ns_op": {
+      "zc_o3_vs_stock_o2": 150.48,
+      "zc_lto_vs_stock_o2": 159.5,
+      "zc_lto_vs_cachyos_baseline": 67.55,
+      "zc_lto_vs_cachyos_algo_parity": 1.07
+    },
+    "swarm_ns_op": {
+      "zc_o3_vs_stock_o2": 12.14,
+      "zc_lto_vs_stock_o2": 12.24,
+      "zc_lto_vs_cachyos_baseline": 12.18,
+      "zc_lto_vs_cachyos_algo_parity": 1.0
     }
   },
   "honest_notes": [
-    "Speedups vs stock_o2 and cachyos_o3_native_lto come primarily from ALGORITHMIC improvements: O(1) ctz64 bitmap + magic-div vs linear scan + div64, lock-free per-CPU generational slab vs atomic spinlock slab, Slice-by-8 vs byte-by-byte CRC32, and O(log N) monoid exponentiation vs O(N) sequential loop.",
+    "Speedups vs stock_o2 and cachyos_o3_native_lto come primarily from ALGORITHMIC improvements: O(1) ctz64 bitmap + magic-div vs linear scan + div64, lock-free per-CPU generational slab vs atomic spinlock slab, Slice-by-8 vs byte-by-byte CRC32, O(log N) monoid exponentiation vs O(N) sequential loop, 1-way sealed capsule vs 16-hop locked ping-pong IPC, and lock-free active-pair myelination vs locked indirect pair queue.",
     "cachyos_o3_algo_parity implements the EXACT same turbo algorithms in hand-written C under -O3 -march=native -flto -funroll-loops (using __builtin_ctzll for sched) so ZC codegen overhead is measured honestly without strawmanning CachyOS flags."
   ],
   "verification": {

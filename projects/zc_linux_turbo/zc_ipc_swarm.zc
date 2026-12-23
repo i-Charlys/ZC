@@ -1,0 +1,82 @@
+// ZC Sovereign Turbo — Active-Pair Interaction Swarm & Sovereign 1-Way IPC
+// Uses canonical ZC parser syntax (`swarm wire`, `swarm interact (a >< b)`).
+// Zero malloc, zero syscalls, zero floats, strictly `-nostdinc` / `-ffreestanding` safe.
+
+pub swarm wire zc_kernel_ipc_wire(payload: u64, escrow: i64, mode: "capsule_1way")
+
+pub swarm interact zc_kernel_pair_interact(a: u64 >< b: u64) -> u64 {
+    return (a *% 131u64) ^ (b +% 17u64)
+}
+
+pub struct ZcIpcRes {
+    pub out_val: u64,
+    pub sender_bal: i64,
+    pub ok: u32,
+}
+
+fn zc_ipc_fnv_u64(h_in: u64, v: u64) -> u64 {
+    h: u64 := h_in
+    for b in 0..8 {
+        sh: u64 := (b as u64) *% 8u64
+        h = h ^ ((v >> sh) & 0xFFu64)
+        h = h *% 1099511628211u64
+    }
+    return h
+}
+
+pub fn zc_ipc_seal_u64(op_tag: u64, payload: u64, steps: u64, region_id: u32, gen: u32) -> u64 {
+    h: u64 := 14695981039346656037u64
+    h = zc_ipc_fnv_u64(h, op_tag)
+    h = zc_ipc_fnv_u64(h, payload)
+    h = zc_ipc_fnv_u64(h, steps)
+    rg: u64 := ((region_id as u64) << 32u64) | (gen as u64)
+    return zc_ipc_fnv_u64(h, rg)
+}
+
+// 1-way verified capsule transfer with exclusive owner flip & exact `-delta` escrow rollback.
+pub fn zc_ipc_1way_capsule_exec(
+    op_tag: u64,
+    seed: u64,
+    steps: u64,
+    region_id: u32,
+    gen: u32,
+    escrow_delta: i64,
+    abort_sim: u32,
+) -> ZcIpcRes {
+    sender_bal: i64 := 1000i64 -% escrow_delta
+    if gen == 0u32 || steps > 64u64 || abort_sim != 0u32 {
+        // Exact signed anti-delta rollback restores sender_bal bit-identically (1000).
+        return ZcIpcRes { out_val: seed, sender_bal: sender_bal +% escrow_delta, ok: 0u32 }
+    }
+    seal: u64 := zc_ipc_seal_u64(op_tag, seed, steps, region_id, gen)
+    acc: u64 := seed
+    for _s in 0..steps {
+        acc = (acc *% 6364136223846793005u64) +% 1442695040888963407u64 +% op_tag
+    }
+    return ZcIpcRes { out_val: acc ^ seal, sender_bal: sender_bal, ok: 1u32 }
+}
+
+// Disjoint active-pair batch reduction with fused 4-step hot-motif myelination.
+pub fn zc_swarm_pair_batch(vals: u64[], n_pairs: u32, fused_iters: u32) -> u64 {
+    chk: u64 := 0u64
+    p_cnt: u64 := n_pairs as u64
+    if vals.len < 0 || p_cnt *% 2u64 > (vals.len as u64) {
+        return 0u64
+    }
+    for p in 0..p_cnt {
+        idx_a: u64 := p *% 2u64
+        idx_b: u64 := idx_a +% 1u64
+        a: u64 := vals[idx_a]
+        b: u64 := vals[idx_b]
+        for _k in 0..fused_iters {
+            na: u64 := zc_kernel_pair_interact(a, b)
+            nb: u64 := zc_kernel_pair_interact(b, a)
+            a = na
+            b = nb
+        }
+        vals[idx_a] = a
+        vals[idx_b] = b
+        chk = chk ^ a ^ b
+    }
+    return chk
+}
