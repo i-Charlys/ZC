@@ -541,6 +541,8 @@ class TestCapsuleV3Taps(unittest.TestCase):
         self.assertTrue(aud_j["ok"], aud_j)
         self.assertEqual(aud_j["sovereign_orphans"], [])
         self.assertEqual(aud_j["sovereign_float_or_div_violations"], {})
+        self.assertEqual(aud_j["other_unreachable_modules"], [])
+        self.assertEqual(aud_j["driver_reachable_count"], aud_j["zclang_module_count"])
 
         # 2. Ingest ALL 4 languages (.zc, .c, .rs, .py) via `bin/zc capsule ingest`
         with tempfile.TemporaryDirectory() as td:
@@ -610,6 +612,49 @@ class TestCapsuleV3Taps(unittest.TestCase):
                 self.assertEqual(rr.returncode, 0, rr.stdout + rr.stderr)
                 parts = rr.stdout.strip().split(":")
                 self.assertEqual((int(parts[1]), int(parts[3])), (exp_ret, exp_dst))
+
+    def test_cli_capsule_simplify_tournament_and_v2_ingest(self) -> None:
+        import json
+
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+
+        # 1. `bin/zc capsule simplify --demo`
+        sp = subprocess.run([zc_bin, "capsule", "simplify", "--demo"], capture_output=True, text=True, check=False)
+        self.assertEqual(sp.returncode, 0, sp.stdout + sp.stderr)
+        sp_j = json.loads(sp.stdout)
+        self.assertTrue(sp_j["ok"], sp_j)
+        self.assertEqual(sp_j["simplified"], "mul(5, abs(x))")
+        self.assertEqual(sp_j["outer_scale"], 5)
+        self.assertTrue(sp_j["mat_pow_fib_match"])
+        self.assertEqual(sp_j["ald_identity_scalar"], 1)
+        self.assertEqual(sp_j["sso_identity_scalar"], 1)
+
+        # 2. `bin/zc capsule tournament --check`
+        tr = subprocess.run([zc_bin, "capsule", "tournament", "--check"], capture_output=True, text=True, check=False)
+        self.assertEqual(tr.returncode, 0, tr.stdout + tr.stderr)
+        tr_j = json.loads(tr.stdout)
+        self.assertTrue(tr_j["ok"], tr_j)
+        self.assertGreaterEqual(tr_j["backend_count"], 1)
+        self.assertGreaterEqual(len(tr_j["kept_indices"]), 1)
+
+        # 3. `bin/zc capsule ingest --v2 <py> --fn <name> -o <out.zcc>`
+        py_v2 = "def f(x: int, y: int) -> int:\n    return (x + y) * 3 + x\n"
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            f_py = tdp.joinpath("v2.py")
+            out_zcc = tdp.joinpath("v2.zcc")
+            f_py.write_text(py_v2, encoding="utf-8")
+            ig = subprocess.run(
+                [zc_bin, "capsule", "ingest", str(f_py), "--v2", "--fn", "f", "-o", str(out_zcc)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(ig.returncode, 0, ig.stdout + ig.stderr)
+            ig_j = json.loads(ig.stdout)
+            self.assertTrue(ig_j["ok"], ig_j)
+            self.assertEqual(ig_j["version"], 2)
+            self.assertEqual(ig_j["lifted_fn_name"], "f")
+            self.assertGreater(ig_j["bytes"], 0)
+            self.assertTrue(out_zcc.is_file())
 
 
 if __name__ == "__main__":

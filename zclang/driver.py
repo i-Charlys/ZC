@@ -5356,9 +5356,11 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Unified Sovereign `ZcCapsule v3` Pullback Atlas CLI:
-      zc capsule ingest <path.{c,rs,py,zc}> --fn <name> -o <out.zcv3>
+      zc capsule ingest <path.{c,rs,py,zc}> --fn <name> -o <out.zcv3> [--v2]
       zc capsule inspect <in.zcv3>
       zc capsule lens <in.zcv3> [--fn <name>] [-o <out.zc>]
+      zc capsule simplify [expr] [--demo] [--fib-n N] [--mod M]
+      zc capsule tournament [--check]
       zc capsule audit
     """
     from zclang.capsule_v3 import (
@@ -5376,12 +5378,13 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
     ap = argparse.ArgumentParser(prog=f"{prog} capsule")
     sp = ap.add_subparsers(dest="cap_cmd", required=True)
 
-    p_ing = sp.add_parser("ingest", help="Ingest C/Rust/Python/ZC into sealed binary ZcCapsule v3")
+    p_ing = sp.add_parser("ingest", help="Ingest C/Rust/Python/ZC into sealed binary ZcCapsule v3 (or v2 via --v2)")
     p_ing.add_argument("input_path")
     p_ing.add_argument("--fn", required=True, dest="fn_name")
     p_ing.add_argument("-o", "--output", required=True, dest="out_path")
     p_ing.add_argument("--mem", default="", help="Python mem params e.g. dst:rw,src:ro")
     p_ing.add_argument("--mod-prime", type=int, default=0, dest="mod_prime")
+    p_ing.add_argument("--v2", action="store_true", help="Emit ZcCapsule v2 via capsule_border + py_dyn_lift report (.py only)")
 
     p_ins = sp.add_parser("inspect", help="Inspect binary ZcCapsule v3 metadata as JSON")
     p_ins.add_argument("input_path")
@@ -5391,6 +5394,15 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
     p_len.add_argument("--fn", default="capsule_entry", dest="fn_name")
     p_len.add_argument("-o", "--output", default=None, dest="out_path")
 
+    p_smp = sp.add_parser("simplify", help="Run nested loop-pair fixpoint simplification and algebraic law verification")
+    p_smp.add_argument("expr", nargs="?", default=None)
+    p_smp.add_argument("--demo", action="store_true")
+    p_smp.add_argument("--fib-n", type=int, default=10, dest="fib_n")
+    p_smp.add_argument("--mod", type=int, default=998244353, dest="mod_val")
+
+    p_trn = sp.add_parser("tournament", help="Discover native backends and rank deterministically via exact Q20 NNUE")
+    p_trn.add_argument("--check", action="store_true")
+
     sp.add_parser("audit", help="Audit sovereign reachability and zero-float/Div purity")
 
     ns = ap.parse_args(list(argv))
@@ -5398,6 +5410,114 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
         rep = run_sovereign_codebase_audit(resolve_zc_home())
         print(json.dumps(rep, indent=2, sort_keys=True))
         return EXIT_OK if rep["ok"] else EXIT_CLI_IO
+
+    if ns.cap_cmd == "simplify":
+        import ast as _ast
+        from zclang.auto_law_discovery import (
+            is_scalar_multiple_of_id,
+            mat_id as ald_mat_id,
+            mat_mul as ald_mat_mul,
+            mat_pow,
+        )
+        from zclang.coupled_pair_blackbox import exact_fib_mod, exact_ising_sum, extract_outer_scale
+        from zclang.loop_pair_simplifier import eval_arith, fmt_expr, op as lps_op, simplify_fixpoint, var as lps_var
+        from zclang.self_superoptimizer import (
+            is_scalar_id,
+            mat_id as sso_mat_id,
+            mat_mul as sso_mat_mul,
+        )
+
+        def _parse_lps(node: _ast.AST) -> Any:
+            if isinstance(node, _ast.Name):
+                return lps_var(node.id)
+            if isinstance(node, _ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+                return node.value
+            if isinstance(node, _ast.UnaryOp) and isinstance(node.op, _ast.USub):
+                v = _parse_lps(node.operand)
+                if isinstance(v, int):
+                    return -v
+                return lps_op("neg", v)
+            if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name):
+                return lps_op(node.func.id, *(_parse_lps(a) for a in node.args))
+            raise ValueError(f"unsupported simplify expression node: {type(node).__name__}")
+
+        if ns.expr and not ns.demo:
+            expr_ast = _parse_lps(_ast.parse(ns.expr, mode="eval").body)
+        else:
+            expr_ast = lps_op(
+                "mul",
+                5,
+                lps_op("neg", lps_op("neg", lps_op("intt", lps_op("ntt", lps_op("abs", lps_op("abs", lps_var("x"))))))),
+            )
+        simp_expr, hist = simplify_fixpoint(expr_ast)
+        scale, core = extract_outer_scale(simp_expr)
+        fib_n = max(0, int(ns.fib_n))
+        mod_v = int(ns.mod_val)
+        fib_val = exact_fib_mod(fib_n, mod_v)
+        mat_fib = mat_pow([[1, 1], [1, 0]], fib_n, mod_v)[0][1]
+        ising_n = fib_n if fib_n <= 6 else 4
+        ising_val = exact_ising_sum(ising_n, mod_v)
+        ald_id_ok = is_scalar_multiple_of_id(ald_mat_mul(ald_mat_id(2), ald_mat_id(2), mod_v), mod_v)
+        sso_id_ok = is_scalar_id(sso_mat_mul(sso_mat_id(2), sso_mat_id(2), mod_v), mod_v)
+        arith_check = eval_arith(lps_op("neg", lps_op("neg", lps_var("x"))), {"x": 7})
+        print(json.dumps({
+            "ok": (fib_val == mat_fib and ald_id_ok == 1 and sso_id_ok == 1 and arith_check == 7),
+            "input": fmt_expr(expr_ast),
+            "simplified": fmt_expr(simp_expr),
+            "fixpoint_steps": len(hist),
+            "outer_scale": scale,
+            "core": fmt_expr(core),
+            "fib_n": fib_n,
+            "fib_mod": fib_val,
+            "mat_pow_fib_match": (fib_val == mat_fib),
+            "ising_n": ising_n,
+            "ising_sum_mod": ising_val,
+            "ald_identity_scalar": ald_id_ok,
+            "sso_identity_scalar": sso_id_ok,
+            "eval_arith_check": arith_check,
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
+
+    if ns.cap_cmd == "tournament":
+        from zclang.backend_tournament import discover_backends, exact_median, format_ratio_x
+        from zclang.nnue_q20 import NnueQ20Model, NnueQ20State, conformal_prune, eval_q20, pack_4trits
+
+        disc = discover_backends(verify_exec=False)
+        model = NnueQ20Model(
+            n_features=4,
+            n_hidden=1,
+            w1_packed=bytearray([pack_4trits(1, 1, 1, 0)]),
+            b1_q20=[65536],
+            w2_packed=bytearray([pack_4trits(1, 0, 0, 0)]),
+            b2_q20=0,
+        )
+        name_bonus = {"gcc": 32768, "clang": 32768, "zig_cc": 16384}
+        scores_q20: List[int] = []
+        ranked: List[Dict[str, object]] = []
+        for idx, bi in enumerate(disc.backends):
+            bit = 1 << (idx if idx < 4 else 3)
+            st = NnueQ20State(active_mask=bit, acc_q20=[65536 + name_bonus.get(bi.name, 0)])
+            sc = eval_q20(model, st)
+            scores_q20.append(sc)
+            ranked.append({
+                "name": bi.name,
+                "executable": bi.executable,
+                "score_q20": sc,
+            })
+        kept = conformal_prune(scores_q20, 65536) if scores_q20 else []
+        med = exact_median(scores_q20) if scores_q20 else exact_median([0])
+        top_score = max(scores_q20) if scores_q20 else 0
+        ratio = format_ratio_x(top_score, med) if med != 0 else "0.00x"
+        print(json.dumps({
+            "ok": True,
+            "mode": "check" if ns.check else "rank",
+            "backend_count": len(disc.backends),
+            "backends": ranked,
+            "kept_indices": kept,
+            "median_score_q20": str(med),
+            "top_to_median_ratio": ratio,
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
 
     in_path = Path(ns.input_path)
     if not in_path.is_file():
@@ -5407,6 +5527,29 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
     if ns.cap_cmd == "ingest":
         src = in_path.read_text(encoding="utf-8")
         ext = in_path.suffix.lower()
+        if ns.v2:
+            if ext != ".py":
+                print("error: --v2 ingest currently supports .py files only", file=sys.stderr)
+                return EXIT_CLI_IO
+            from zclang.capsule_border import fnv1a64_capsule, pack_capsule_from_python_fn
+            from zclang.py_dyn_lift import lift_python_fn
+
+            blob_v2 = pack_capsule_from_python_fn(src, mod_prime=ns.mod_prime)
+            lift_rep = lift_python_fn(src)
+            Path(ns.out_path).write_bytes(blob_v2)
+            print(json.dumps({
+                "ok": True,
+                "version": 2,
+                "input": str(in_path),
+                "output": ns.out_path,
+                "bytes": len(blob_v2),
+                "fnv1a64": hex(fnv1a64_capsule(blob_v2)),
+                "lifted_fn_name": lift_rep.name,
+                "lifted_mode": lift_rep.mode,
+                "ret_mask": lift_rep.ret_mask,
+                "ringed_pow_collapses": lift_rep.ringed_pow_collapses,
+            }, sort_keys=True))
+            return EXIT_OK
         if ext == ".c":
             blob = tap_clang_ast_to_capsule_v3(src, ns.fn_name, mod_prime=ns.mod_prime).capsule_bytes
         elif ext == ".rs":

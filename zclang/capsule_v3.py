@@ -1417,7 +1417,11 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
     unreachable_all = sorted(m for m in all_mods if m not in seen)
     csrc_headers = sorted(p.name for p in root.joinpath("csrc").glob("*.h"))
     return {
-        "ok": (len(sovereign_orphans) == 0 and len(float_div_violations) == 0),
+        "ok": (
+            len(sovereign_orphans) == 0
+            and len(float_div_violations) == 0
+            and len(unreachable_all) == 0
+        ),
         "zclang_module_count": len(all_mods),
         "zclang_total_lines": sum(line_counts.values()),
         "driver_reachable_count": len(seen & set(all_mods)),
