@@ -469,6 +469,58 @@ def decode_zcm(data: bytes) -> ZcmModule:
     )
 
 
+def is_canonical_zcm_layout(data: bytes) -> bool:
+    """Single-pass sweep-line check matching C11 `zc_zcm_is_canonical_layout`.
+
+    Verifies that a valid `.zcm` buffer places all non-empty sections in strict
+    canonical order (`symbols < layouts < escapes < strtab < payload`) with exact
+    8-byte alignment, zero inter-section slack, and zero trailing bytes.
+    """
+    try:
+        decode_zcm(data)
+    except ZcmValidationError:
+        return False
+    (
+        _magic,
+        _version,
+        _flags,
+        total_size,
+        _section_align,
+        _source_sha,
+        _capsule_sha,
+        sym_off,
+        sym_cnt,
+        lay_off,
+        lay_cnt,
+        esc_off,
+        esc_cnt,
+        str_off,
+        str_sz,
+        pay_off,
+        pay_sz,
+        _reserved,
+        _crc_field,
+    ) = _HEADER_STRUCT.unpack_from(data, 0)
+
+    cursor = ZCM_HEADER_SIZE
+    for off, size in (
+        (sym_off, sym_cnt * ZCM_SYMBOL_SIZE),
+        (lay_off, lay_cnt * ZCM_LAYOUT_SIZE),
+        (esc_off, esc_cnt * ZCM_ESCAPE_SIZE),
+        (str_off, str_sz),
+        (pay_off, pay_sz),
+    ):
+        if size == 0:
+            if off != 0:
+                return False
+            continue
+        aligned = _align8(cursor)
+        if off != aligned:
+            return False
+        cursor = aligned + size
+    return cursor == total_size
+
+
 # ---------------------------------------------------------------------------
 # CHIR-inspired High-Level IR Passes (Devirtualization + Zero-GC Escape Analysis)
 # ---------------------------------------------------------------------------

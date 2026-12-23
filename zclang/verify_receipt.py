@@ -540,6 +540,142 @@ def verify_receipt_hmac(receipt: Mapping[str, Any], key: bytes) -> bool:
     return hmac.compare_digest(recorded_mac, expected)
 
 
+MERKLE_ALGO = "sha256-rfc6962-odd-promote"
+_MERKLE_LEAF_PREFIX = b"\x00"
+_MERKLE_NODE_PREFIX = b"\x01"
+
+
+def _merkle_leaf_digest(payload: bytes) -> bytes:
+    return hashlib.sha256(_MERKLE_LEAF_PREFIX + payload).digest()
+
+
+def _merkle_node_digest(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(_MERKLE_NODE_PREFIX + left + right).digest()
+
+
+def build_merkle_tree(leaves: Sequence[bytes]) -> Dict[str, Any]:
+    """Build a domain-separated RFC 6962-style binary SHA-256 Merkle tree.
+
+    - Empty tree root is `SHA-256(b"")`.
+    - Leaf hash is `SHA-256(0x00 || payload)` (second-preimage safe).
+    - Internal node hash is `SHA-256(0x01 || left || right)`.
+    - Odd trailing nodes are promoted unchanged (no duplicate-leaf malleability).
+    """
+    if not leaves:
+        return {
+            "algorithm": MERKLE_ALGO,
+            "leaf_count": 0,
+            "root": hashlib.sha256(b"").hexdigest(),
+            "leaf_hashes": [],
+            "levels": [],
+        }
+
+    level0 = [_merkle_leaf_digest(bytes(item)) for item in leaves]
+    levels: List[List[bytes]] = [level0]
+    cur = level0
+    while len(cur) > 1:
+        nxt: List[bytes] = []
+        i = 0
+        n = len(cur)
+        while i < n:
+            if i + 1 < n:
+                nxt.append(_merkle_node_digest(cur[i], cur[i + 1]))
+            else:
+                nxt.append(cur[i])
+            i += 2
+        levels.append(nxt)
+        cur = nxt
+
+    return {
+        "algorithm": MERKLE_ALGO,
+        "leaf_count": len(level0),
+        "root": cur[0].hex(),
+        "leaf_hashes": [h.hex() for h in level0],
+        "levels": levels,
+    }
+
+
+def compute_merkle_root(leaves: Sequence[bytes]) -> str:
+    """Return the canonical hex Merkle root for `leaves`."""
+    return str(build_merkle_tree(leaves)["root"])
+
+
+def generate_merkle_inclusion_proof(
+    leaves: Sequence[bytes],
+    index: int,
+) -> List[Dict[str, str]]:
+    """Generate a Merkle inclusion proof for leaf `index` in `leaves`."""
+    if index < 0 or index >= len(leaves):
+        raise IndexError(f"leaf index {index} out of range for {len(leaves)} leaf/leaves")
+    tree = build_merkle_tree(leaves)
+    levels: List[List[bytes]] = tree["levels"]
+    proof: List[Dict[str, str]] = []
+    idx = index
+    for lvl_idx in range(len(levels) - 1):
+        level = levels[lvl_idx]
+        if idx % 2 == 0:
+            if idx + 1 < len(level):
+                proof.append({"sibling": level[idx + 1].hex(), "side": "right"})
+        else:
+            proof.append({"sibling": level[idx - 1].hex(), "side": "left"})
+        idx = idx >> 1
+    return proof
+
+
+def verify_merkle_inclusion_proof(
+    leaf_payload: bytes,
+    proof: Sequence[Mapping[str, str]],
+    expected_root: str,
+) -> bool:
+    """Verify a Merkle inclusion proof in constant time against `expected_root`."""
+    if not isinstance(expected_root, str) or len(expected_root) != 64:
+        return False
+    cur = _merkle_leaf_digest(bytes(leaf_payload))
+    for step in proof:
+        sib_hex = step.get("sibling")
+        side = step.get("side")
+        if not isinstance(sib_hex, str) or len(sib_hex) != 64:
+            return False
+        if side not in ("left", "right"):
+            return False
+        try:
+            sib = bytes.fromhex(sib_hex)
+        except ValueError:
+            return False
+        if side == "left":
+            cur = _merkle_node_digest(sib, cur)
+        else:
+            cur = _merkle_node_digest(cur, sib)
+    return hmac.compare_digest(cur.hex(), expected_root)
+
+
+def build_receipt_merkle_leaves(receipt: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Extract canonical sorted attestation leaves from a receipt dict."""
+    leaves: List[Dict[str, Any]] = []
+    for inp in receipt.get("inputs", []):
+        if isinstance(inp, Mapping):
+            leaf_id = str(inp.get("path", ""))
+            payload = _canonical_json({"kind": "input", "entry": dict(inp)}).encode("utf-8")
+            leaves.append({"kind": "input", "id": leaf_id, "payload": payload})
+    for pr in receipt.get("proven", []):
+        if isinstance(pr, Mapping):
+            leaf_id = str(pr.get("theorem", ""))
+            payload = _canonical_json({"kind": "proven", "entry": dict(pr)}).encode("utf-8")
+            leaves.append({"kind": "proven", "id": leaf_id, "payload": payload})
+    for asm in receipt.get("assumed", []):
+        if isinstance(asm, Mapping):
+            leaf_id = f"{asm.get('path', '')}:{asm.get('line', 0)}:{asm.get('symbol', '')}"
+            payload = _canonical_json({"kind": "assumed", "entry": dict(asm)}).encode("utf-8")
+            leaves.append({"kind": "assumed", "id": leaf_id, "payload": payload})
+    for unv in receipt.get("unverified", []):
+        if isinstance(unv, Mapping):
+            leaf_id = str(unv.get("tu") or unv.get("theorem") or unv.get("kind", ""))
+            payload = _canonical_json({"kind": "unverified", "entry": dict(unv)}).encode("utf-8")
+            leaves.append({"kind": "unverified", "id": leaf_id, "payload": payload})
+    leaves.sort(key=lambda item: (item["kind"], item["id"], item["payload"]))
+    return leaves
+
+
 def _find_lean_compiler() -> Optional[str]:
     pinned = Path.home().joinpath(
         ".elan", "toolchains", "leanprover--lean4---v4.36.0", "bin", "lean"
@@ -763,6 +899,22 @@ def build_receipt(
             "all_verified": all_verified,
         },
     }
+    merkle_leaves = build_receipt_merkle_leaves(receipt)
+    merkle_tree = build_merkle_tree([lf["payload"] for lf in merkle_leaves])
+    receipt["merkle"] = {
+        "algorithm": MERKLE_ALGO,
+        "leaf_count": merkle_tree["leaf_count"],
+        "root": merkle_tree["root"],
+        "leaves": [
+            {
+                "index": idx,
+                "kind": lf["kind"],
+                "id": lf["id"],
+                "leaf_sha256": lh,
+            }
+            for idx, (lf, lh) in enumerate(zip(merkle_leaves, merkle_tree["leaf_hashes"]))
+        ],
+    }
     digest = compute_receipt_digest(receipt)
     receipt["receipt_sha256"] = digest
     if hmac_key is not None:
@@ -847,6 +999,23 @@ def verify_receipt_file(
             if summary.get(k) != exp_v:
                 errors.append(f"summary.{k} mismatch: recorded={summary.get(k)!r}, expected={exp_v!r}")
 
+    merkle_block = receipt.get("merkle")
+    if isinstance(merkle_block, dict):
+        expected_leaves = build_receipt_merkle_leaves(receipt)
+        expected_tree = build_merkle_tree([lf["payload"] for lf in expected_leaves])
+        if merkle_block.get("algorithm") != MERKLE_ALGO:
+            errors.append(f"merkle.algorithm mismatch: {merkle_block.get('algorithm')!r}")
+        if merkle_block.get("leaf_count") != expected_tree["leaf_count"]:
+            errors.append(
+                f"merkle.leaf_count mismatch: recorded={merkle_block.get('leaf_count')!r}, "
+                f"expected={expected_tree['leaf_count']!r}"
+            )
+        recorded_root = str(merkle_block.get("root", ""))
+        if not hmac.compare_digest(recorded_root, str(expected_tree["root"])):
+            errors.append("merkle.root mismatch")
+    elif merkle_block is not None:
+        errors.append("merkle must be an object")
+
     return {
         "ok": len(errors) == 0,
         "path": str(p),
@@ -858,11 +1027,19 @@ def verify_receipt_file(
 def render_receipt_markdown(receipt: Mapping[str, Any]) -> str:
     """Render a verification receipt dict into concise human-readable Markdown."""
     s = receipt.get("summary", {})
+    merkle_block = receipt.get("merkle")
+    merkle_line = (
+        f"- **Merkle Root**: `{merkle_block.get('root', '')}` "
+        f"(`{merkle_block.get('leaf_count', 0)}` leaves, `{merkle_block.get('algorithm', '')}`)"
+        if isinstance(merkle_block, dict)
+        else ""
+    )
     lines: List[str] = [
         "# ZC Verification Receipt",
         "",
         f"- **Schema**: `{receipt.get('schema', RECEIPT_SCHEMA)}`",
         f"- **Receipt SHA-256**: `{receipt.get('receipt_sha256', '')}`",
+        *([merkle_line] if merkle_line else []),
         f"- **Target**: `{receipt.get('target', '')}` (`{receipt.get('target_sha256', '')[:12]}`)",
         f"- **Flags**: `{receipt.get('flags', '')}` (`{receipt.get('flags_sha256', '')[:12]}`)",
         f"- **All Verified**: `{s.get('all_verified', False)}`",

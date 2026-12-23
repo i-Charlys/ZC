@@ -19,12 +19,17 @@ if str(REPO_ROOT) not in sys.path:
 from zclang.verify_receipt import (  # noqa: E402
     ALLOWED_LEAN_AXIOMS,
     audit_lean_axioms,
+    build_merkle_tree,
     build_receipt,
+    build_receipt_merkle_leaves,
     check_zerocopy_abi,
+    compute_merkle_root,
+    generate_merkle_inclusion_proof,
     load_kbuild_log,
     parse_lean_axiom_output,
     render_receipt_markdown,
     scan_assumed_boundaries,
+    verify_merkle_inclusion_proof,
     verify_receipt_digest,
     verify_receipt_file,
     verify_receipt_hmac,
@@ -532,6 +537,72 @@ class TestVerifyReceipt(unittest.TestCase):
             self.assertTrue(out_bin.with_suffix(".md").is_file())
             rec_bin = json.loads(out_bin.read_text(encoding="utf-8"))
             self.assertEqual(rec_mod["receipt_sha256"], rec_bin["receipt_sha256"])
+
+    def test_merkle_root_commitment_and_inclusion_proofs(self) -> None:
+        # 1. Empty and single-leaf trees
+        self.assertEqual(len(compute_merkle_root([])), 64)
+        single = [b"leaf-only"]
+        root_single = compute_merkle_root(single)
+        proof_single = generate_merkle_inclusion_proof(single, 0)
+        self.assertEqual(proof_single, [])
+        self.assertTrue(verify_merkle_inclusion_proof(b"leaf-only", proof_single, root_single))
+        self.assertFalse(verify_merkle_inclusion_proof(b"tampered", proof_single, root_single))
+
+        # 2. Odd leaf count non-malleability (RFC 6962 odd-promote != duplicate last)
+        leaves_3 = [b"a", b"b", b"c"]
+        leaves_4_dup = [b"a", b"b", b"c", b"c"]
+        self.assertNotEqual(compute_merkle_root(leaves_3), compute_merkle_root(leaves_4_dup))
+
+        # 3. Inclusion proof verification & tamper rejection for every leaf
+        leaves_5 = [b"inp:a.zc", b"inp:b.zc", b"thm:t1", b"asm:mmio", b"unv:foo.o"]
+        tree = build_merkle_tree(leaves_5)
+        root = tree["root"]
+        self.assertEqual(tree["leaf_count"], 5)
+        for idx, payload in enumerate(leaves_5):
+            proof = generate_merkle_inclusion_proof(leaves_5, idx)
+            self.assertTrue(verify_merkle_inclusion_proof(payload, proof, root))
+            self.assertFalse(verify_merkle_inclusion_proof(payload + b"!", proof, root))
+            if proof:
+                bad_side = [dict(proof[0], side=("left" if proof[0]["side"] == "right" else "right"))] + proof[1:]
+                self.assertFalse(verify_merkle_inclusion_proof(payload, bad_side, root))
+                bad_sib = [dict(proof[0], sibling="0" * 64)] + proof[1:]
+                self.assertFalse(verify_merkle_inclusion_proof(payload, bad_sib, root))
+
+        # 4. End-to-end receipt Merkle binding & verify_receipt_file rejection on tamper
+        with tempfile.TemporaryDirectory() as td:
+            in_a = Path(td) / "a.zc"
+            in_a.write_text("#[silicon_op(nop)]\nfn a() {}\n", encoding="utf-8")
+            rec = build_receipt(
+                inputs=[in_a],
+                target="aarch64-linux-gnu",
+                flags="-O2",
+                proven=[{"theorem": "ok_thm", "axioms": ["propext"], "source": "Ok.lean"}],
+            )
+            self.assertIn("merkle", rec)
+            self.assertEqual(rec["merkle"]["leaf_count"], 3)  # 1 input + 1 proven + 1 assumed
+            leaves = build_receipt_merkle_leaves(rec)
+            payloads = [lf["payload"] for lf in leaves]
+            for idx, pay in enumerate(payloads):
+                proof = generate_merkle_inclusion_proof(payloads, idx)
+                self.assertTrue(verify_merkle_inclusion_proof(pay, proof, rec["merkle"]["root"]))
+
+            md = render_receipt_markdown(rec)
+            self.assertIn("**Merkle Root**:", md)
+
+            rec_path = Path(td) / "rec.json"
+            rec_path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+            self.assertTrue(verify_receipt_file(rec_path)["ok"])
+
+            # Tampering merkle.root (even after recomputing receipt_sha256) fails verify_receipt_file
+            tampered = dict(rec)
+            tampered["merkle"] = dict(rec["merkle"], root="f" * 64)
+            from zclang.verify_receipt import compute_receipt_digest
+            tampered["receipt_sha256"] = compute_receipt_digest(tampered)
+            bad_path = Path(td) / "bad_merkle.json"
+            bad_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+            ver_bad = verify_receipt_file(bad_path)
+            self.assertFalse(ver_bad["ok"])
+            self.assertIn("merkle.root mismatch", ver_bad["errors"])
 
 
 if __name__ == "__main__":

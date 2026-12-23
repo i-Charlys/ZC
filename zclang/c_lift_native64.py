@@ -383,7 +383,7 @@ def _validate_link_section(sec: str, filename: str) -> str:
     return sec
 
 
-def _format_c_base_type(ty: CType, *, expr_fn=None) -> str:
+def _format_c_base_type(ty: CType, *, expr_fn=None, inline_attrs: Sequence[str] = ()) -> str:
     """Format the non-pointer, non-array base specifier of a CType."""
     quals: List[str] = []
     if ty.is_const:
@@ -401,24 +401,25 @@ def _format_c_base_type(ty: CType, *, expr_fn=None) -> str:
     if c_name in ("va_list", "__builtin_va_list"):
         return (" ".join(quals + ["__builtin_va_list"])).strip()
 
+    attr_s = f" {_format_attr_list(inline_attrs)}" if inline_attrs else ""
     if ty.kind == "struct":
         if (ty.name or "") == "__auto_type" or c_name == "__auto_type":
             return " ".join(quals + ["__auto_type"])
         if ty.inline_fields:
             inner = " ".join(_format_c_field(f, expr_fn=expr_fn) for f in ty.inline_fields)
-            base = f"struct {{ {inner} }}"
+            base = f"struct{attr_s} {{ {inner} }}"
         elif ty.name:
             base = f"struct {ty.name}"
         else:
-            base = "struct { }"
+            base = f"struct{attr_s} {{ }}"
     elif ty.kind == "union":
         if ty.inline_fields:
             inner = " ".join(_format_c_field(f, expr_fn=expr_fn) for f in ty.inline_fields)
-            base = f"union {{ {inner} }}"
+            base = f"union{attr_s} {{ {inner} }}"
         elif ty.name:
             base = f"union {ty.name}"
         else:
-            base = "union { }"
+            base = f"union{attr_s} {{ }}"
     elif ty.kind == "enum":
         base = f"enum {ty.name}" if ty.name else "int"
     elif ty.kind == "fn_ptr":
@@ -472,6 +473,7 @@ def _format_c_decl(
     typedef_names: Optional[Set[str]] = None,
     expr_fn=None,
     is_ptr_to_array: bool = False,
+    inline_attrs: Sequence[str] = (),
 ) -> str:
     """Format a full C11 declarator (`T name`, `T (*fp)(...)`, `T (*tab)[N]`, `T arr[N]`, etc.)."""
     if ty.kind == "fn_ptr":
@@ -501,30 +503,48 @@ def _format_c_decl(
             base = f"const {base}"
         return f"{base} {name}".strip()
 
-    base = _format_c_base_type(ty, expr_fn=expr_fn)
+    base = _format_c_base_type(ty, expr_fn=expr_fn, inline_attrs=inline_attrs)
     stars = _format_c_ptr_stars(ty)
     arr_suf = _format_c_array_suffix(ty.array_dims)
     if stars:
+        sep = " " if (name and (stars[-1].isalnum() or stars[-1] == "_")) else ""
         if arr_suf and is_ptr_to_array:
-            decl = f"({stars}{name}){arr_suf}"
+            decl = f"({stars}{sep}{name}){arr_suf}"
         else:
-            decl = f"{stars}{name}{arr_suf}" if name or arr_suf else stars
+            decl = f"{stars}{sep}{name}{arr_suf}" if name or arr_suf else stars
         return f"{base} {decl}".strip()
     if name:
         return f"{base} {name}{arr_suf}"
     return f"{base}{arr_suf}".strip()
 
 
+def _split_inline_struct_attrs(ty: CType, attrs: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Split `packed` onto inline anonymous struct/union specifiers instead of pointer variables."""
+    if ty.kind in ("struct", "union") and ty.inline_fields and ty.ptr_depth > 0:
+        inline_a: List[str] = []
+        var_a: List[str] = []
+        for a in attrs:
+            paren = a.find("(")
+            aname = a[:paren] if paren != -1 else a
+            if aname == "packed":
+                inline_a.append(a)
+            else:
+                var_a.append(a)
+        return inline_a, var_a
+    return [], list(attrs)
+
+
 def _format_c_field(f: CField, *, expr_fn=None, is_ptr_to_array: bool = False, attrs: Sequence[str] = ()) -> str:
-    attr_s = f" {_format_attr_list(attrs)}" if attrs else ""
+    inline_a, var_a = _split_inline_struct_attrs(f.type, attrs)
+    attr_s = f" {_format_attr_list(var_a)}" if var_a else ""
     if f.bitfield_width is not None:
-        base = _format_c_decl(f.type, f.name, expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array)
+        base = _format_c_decl(f.type, f.name, expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array, inline_attrs=inline_a)
         if not f.name:
             return f"{base} : {f.bitfield_width}{attr_s};"
         return f"{base} : {f.bitfield_width}{attr_s};"
     if f.is_anonymous and not f.name:
-        return f"{_format_c_decl(f.type, '', expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array)}{attr_s};"
-    return f"{_format_c_decl(f.type, f.name, expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array)}{attr_s};"
+        return f"{_format_c_decl(f.type, '', expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array, inline_attrs=inline_a)}{attr_s};"
+    return f"{_format_c_decl(f.type, f.name, expr_fn=expr_fn, is_ptr_to_array=is_ptr_to_array, inline_attrs=inline_a)}{attr_s};"
 
 
 def _collect_by_value_deps(
@@ -877,8 +897,9 @@ class Native64CEmitter:
             parts.append("__attribute__((unused))")
             skip_names.add("unused")
         gv_attrs = self._dedup_attrs(self._span_attrs(gv.span), skip_names=skip_names)
-        if gv_attrs:
-            parts.append(_format_attr_list(gv_attrs))
+        gv_inline_attrs, gv_var_attrs = _split_inline_struct_attrs(gv.type, gv_attrs)
+        if gv_var_attrs:
+            parts.append(_format_attr_list(gv_var_attrs))
         is_pta = self._span_is_ptr_to_array(gv.span, gv.name)
         decl = _format_c_decl(
             gv.type,
@@ -886,6 +907,7 @@ class Native64CEmitter:
             typedef_names=self.typedef_names,
             expr_fn=self._emit_expr,
             is_ptr_to_array=is_pta,
+            inline_attrs=gv_inline_attrs,
         )
         prefix = " ".join(parts)
         stmt = f"{prefix} {decl}".strip()
@@ -1007,13 +1029,15 @@ class Native64CEmitter:
                 prefix = "static "
             decl_pta = self._span_is_ptr_to_array(st.span, st.name)
             decl_attrs = self._dedup_attrs(self._span_attrs(st.span))
-            attr_s = f" {_format_attr_list(decl_attrs)}" if decl_attrs else ""
+            inline_attrs, var_attrs = _split_inline_struct_attrs(st.type, decl_attrs)
+            attr_s = f" {_format_attr_list(var_attrs)}" if var_attrs else ""
             decl = _format_c_decl(
                 st.type,
                 st.name,
                 typedef_names=self.typedef_names,
                 expr_fn=self._emit_expr,
                 is_ptr_to_array=decl_pta,
+                inline_attrs=inline_attrs,
             )
             if asm_reg:
                 reg_clean = _escape_c_string(str(asm_reg))

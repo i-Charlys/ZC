@@ -824,6 +824,43 @@ int main(void) {
             out = subprocess.run([str(tdir / "out")], capture_output=True, text=True, check=True).stdout
             self.assertEqual(out.strip(), "12:16")
 
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_restrict_param_spacing_and_inline_packed_struct_ptr(self) -> None:
+        src = r"""
+extern char *stpcpy(char *__restrict dest, const char *__restrict src);
+char *stpcpy(char *__restrict dest, const char *__restrict src) {
+    while ((*dest++ = *src++) != '\0')
+        ;
+    return --dest;
+}
+int memcmp_packed_ex(const void *cs, const void *ct, unsigned long count) {
+    const unsigned long *u1 = cs;
+    const unsigned long *u2 = ct;
+    const struct { __typeof__(*u1) x; } __attribute__((__packed__)) *__pptr = (__typeof__(__pptr))u1;
+    const struct { __typeof__(*u2) x; } __attribute__((__packed__)) *__pptr2 = (__typeof__(__pptr2))u2;
+    (void)count;
+    return (int)(__pptr->x - __pptr2->x);
+}
+"""
+        lifted_c = lift_c_native64_source(src, filename="string_fix.c", emit="c", prune=True)
+        self.assertNotIn("__restrictdest", lifted_c)
+        self.assertNotIn("__restrictsrc", lifted_c)
+        self.assertIn("__restrict dest", lifted_c)
+        self.assertIn("__restrict src", lifted_c)
+        self.assertIn("struct __attribute__((packed)) {", lifted_c)
+        self.assertNotIn("*__pptr __attribute__((packed))", lifted_c)
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            c_p = tdir / "string_fix.c"
+            o_p = tdir / "string_fix.o"
+            c_p.write_text(lifted_c, encoding="utf-8")
+            r = subprocess.run(
+                ["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(c_p), "-o", str(o_p)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+
 
 if __name__ == "__main__":
     unittest.main()

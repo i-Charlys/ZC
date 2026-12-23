@@ -531,6 +531,45 @@ static inline const char *zc_zcm_get_string(
     return ptr;
 }
 
+/* Single-pass O(1) sweep-line certificate: verifies that all non-empty sections
+ * follow canonical order (symbols < layouts < escapes < strtab < payload), start
+ * at exact 8-byte-aligned cursor boundaries (zero inter-section slack), and end
+ * at exact `total_size` (zero trailing unauthenticated bytes). */
+static inline int zc_zcm_is_canonical_layout(const ZcZcmView *view) {
+    if (view == NULL || view->buf == NULL) {
+        return 0;
+    }
+    const ZcZcmHeader *h = &view->hdr;
+    const uint32_t offs[5] = {
+        h->symbols_off, h->layouts_off, h->escapes_off, h->strtab_off, h->payload_off
+    };
+    const uint64_t sizes[5] = {
+        (uint64_t)h->symbols_count * (uint64_t)ZC_ZCM_SYMBOL_SIZE,
+        (uint64_t)h->layouts_count * (uint64_t)ZC_ZCM_LAYOUT_SIZE,
+        (uint64_t)h->escapes_count * (uint64_t)ZC_ZCM_ESCAPE_SIZE,
+        (uint64_t)h->strtab_size,
+        (uint64_t)h->payload_size
+    };
+    uint64_t cursor = (uint64_t)ZC_ZCM_HEADER_SIZE;
+    for (size_t i = 0u; i < 5u; ++i) {
+        if (sizes[i] == 0u) {
+            if (offs[i] != 0u) {
+                return 0;
+            }
+            continue;
+        }
+        uint64_t aligned = (cursor + 7u) & ~(uint64_t)7u;
+        if ((uint64_t)offs[i] != aligned) {
+            return 0;
+        }
+        if (sizes[i] > UINT64_MAX - aligned) {
+            return 0;
+        }
+        cursor = aligned + sizes[i];
+    }
+    return cursor == (uint64_t)h->total_size ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

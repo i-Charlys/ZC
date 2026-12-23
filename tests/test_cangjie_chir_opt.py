@@ -42,6 +42,7 @@ from zclang.cangjie_chir_opt import (
     decode_zcm,
     devirtualize_ir,
     encode_zcm,
+    is_canonical_zcm_layout,
 )
 
 
@@ -279,6 +280,22 @@ class TestCangjieChirOpt(unittest.TestCase):
             self.assertIn("INVALID status=13", nonul_proc.stderr)
             with self.assertRaises(ZcmValidationError):
                 decode_zcm(bytes(nonul))
+
+    def test_canonical_zcm_layout_sweep_line(self) -> None:
+        blob = encode_zcm(self._sample_module())
+        self.assertTrue(is_canonical_zcm_layout(blob))
+
+        # Adding 8 bytes of trailing dead slack fails the canonical zero-slack certificate.
+        padded = bytearray(blob) + b"\x00" * 8
+        struct.pack_into("<I", padded, 8, len(padded))
+        struct.pack_into("<I", padded, ZCM_CRC_OFFSET, compute_zcm_crc32(bytes(padded)))
+        decode_zcm(bytes(padded))  # structurally valid
+        self.assertFalse(is_canonical_zcm_layout(bytes(padded)))
+
+        # Corrupt CRC fails canonical check as well.
+        bad = bytearray(blob)
+        bad[-1] ^= 0x01
+        self.assertFalse(is_canonical_zcm_layout(bytes(bad)))
 
 
 if __name__ == "__main__":

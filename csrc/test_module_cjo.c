@@ -368,6 +368,21 @@ static void run_unit_tests(void) {
     zc_zcm_write_u32_le(bad + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(bad, len));
     assert(zc_zcm_validate(bad, len, &view) == ZC_ZCM_OK);
 
+    /* Canonical sweep-line zero-slack certificate check. */
+    assert(zc_zcm_validate(buf, len, &view) == ZC_ZCM_OK);
+    assert(zc_zcm_is_canonical_layout(&view) == 1);
+    assert(zc_zcm_is_canonical_layout(NULL) == 0);
+
+    /* Trailing 8 bytes of dead unauthenticated padding still validate structurally
+     * but MUST fail the canonical zero-slack certificate. */
+    _Alignas(8) uint8_t padded[1024];
+    memset(padded, 0, len + 8u);
+    memcpy(padded, buf, len);
+    zc_zcm_write_u32_le(padded + 8u, (uint32_t)(len + 8u));
+    zc_zcm_write_u32_le(padded + ZC_ZCM_CRC_OFFSET, zc_zcm_compute_crc32(padded, len + 8u));
+    assert(zc_zcm_validate(padded, len + 8u, &view) == ZC_ZCM_OK);
+    assert(zc_zcm_is_canonical_layout(&view) == 0);
+
     printf("test_module_cjo: ALL PASSED\n");
 }
 
