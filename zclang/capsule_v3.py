@@ -1448,6 +1448,13 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
     codegen_src = zclang_dir.joinpath("codegen_c11.py").read_text(encoding="utf-8", errors="replace")
     sov_stdlib = root.joinpath("stdlib", "std", "sovereign.zc")
     csrc_sovereign_stack_wired = ('"zc_cold_cage.h"' in codegen_src) and sov_stdlib.is_file()
+    zc1_path = root.joinpath("compiler_zc", "zc1.zc")
+    zc1_src = zc1_path.read_text(encoding="utf-8", errors="replace") if zc1_path.is_file() else ""
+    selfhost_zc1_emits_capsule_v3 = (
+        ("zc1_sov_blob_" in zc1_src)
+        and ("zc_cap3_compile_native" in zc1_src)
+        and ('\\"zc_cold_cage.h\\"' in zc1_src or '"zc_cold_cage.h"' in zc1_src)
+    )
 
     return {
         "ok": (
@@ -1458,6 +1465,7 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
             and len(csrc_unregistered) == 0
             and len(csrc_stale) == 0
             and csrc_sovereign_stack_wired
+            and selfhost_zc1_emits_capsule_v3
         ),
         "zclang_module_count": len(all_mods),
         "zclang_total_lines": sum(line_counts.values()),
@@ -1473,4 +1481,5 @@ def run_sovereign_codebase_audit(zc_root: object) -> Dict[str, object]:
         "csrc_unregistered_headers": csrc_unregistered,
         "csrc_stale_catalog_entries": csrc_stale,
         "csrc_sovereign_stack_wired": csrc_sovereign_stack_wired,
+        "selfhost_zc1_emits_capsule_v3": selfhost_zc1_emits_capsule_v3,
     }
