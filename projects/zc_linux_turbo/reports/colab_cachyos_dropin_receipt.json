@@ -1,0 +1,70 @@
+{
+  "abi_checks": [],
+  "allowed_lean_axioms": [
+    "Classical.choice",
+    "Quot.sound",
+    "propext"
+  ],
+  "assumed": [],
+  "flags": "-O3 -mcmodel=kernel -mno-sse -mno-avx",
+  "flags_sha256": "71bf0eff75992e29dc2e95092bcd77c1777cf9623b96ace1761c74fa0db995b3",
+  "inputs": [],
+  "kbuild": {
+    "lifted_count": 4,
+    "log_path": "/tmp/zc_cachyos_kbuild_telemetry.jsonl",
+    "log_sha256": "65949ed1f8979d91a1ad2112cba9ea6e14b7b282f5534d0e09c62c6fce921582",
+    "malformed_lines": 0,
+    "unverified_count": 4
+  },
+  "proven": [],
+  "receipt_sha256": "072eaefbba689d0ce1ac284329f956c8f5ba6b817ec4afb6de71712057122019",
+  "schema": "zc.verify_receipt.v1",
+  "summary": {
+    "abi_check_count": 0,
+    "abi_unsound_count": 0,
+    "all_verified": false,
+    "assumed_count": 0,
+    "proven_count": 0,
+    "unverified_count": 4
+  },
+  "target": "x86_64-unknown-linux-gnu",
+  "target_sha256": "1bb87e07be9e52fc0dca53a1c0718fac23e8b4202b9c346e12f075762507a544",
+  "unverified": [
+    {
+      "input": "lib/string.c",
+      "kind": "kbuild_tu",
+      "mode": "discovery",
+      "output": "lib/string.o",
+      "reason": "lifted_compile_failed",
+      "status": "fallback",
+      "tu": "lib/string.c"
+    },
+    {
+      "input": "lib/kfifo.c",
+      "kind": "kbuild_tu",
+      "mode": "discovery",
+      "output": "lib/kfifo.o",
+      "reason": "lifted_compile_failed",
+      "status": "fallback",
+      "tu": "lib/kfifo.c"
+    },
+    {
+      "input": "lib/hexdump.c",
+      "kind": "kbuild_tu",
+      "mode": "discovery",
+      "output": "lib/hexdump.o",
+      "reason": "lifted_compile_failed",
+      "status": "fallback",
+      "tu": "lib/hexdump.c"
+    },
+    {
+      "input": "lib/crc32.c",
+      "kind": "kbuild_tu",
+      "mode": "discovery",
+      "output": "lib/crc32.o",
+      "reason": "lifted_compile_failed",
+      "status": "fallback",
+      "tu": "lib/crc32.c"
+    }
+  ]
+}

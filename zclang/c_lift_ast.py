@@ -689,6 +689,8 @@ class CVarDecl(CStmt):
     init: Optional[CExpr] = None
     is_static: bool = False
     is_const: bool = False
+    is_register: bool = False
+    asm_reg: Optional[str] = None
     span: CSpan = field(default_factory=CSpan)
 
 
@@ -955,6 +957,8 @@ class CGlobalVar:
     is_static: bool = False
     is_extern: bool = False
     is_const: bool = False
+    is_register: bool = False
+    asm_reg: Optional[str] = None
     span: CSpan = field(default_factory=CSpan)
     link_section: str = ""
 

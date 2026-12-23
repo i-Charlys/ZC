@@ -1,0 +1,216 @@
+// ZC CachyOS + KDE Plasma 6 Hybrid Supervisor
+// Canonical ZC (--strict-syntax, zero malloc, zero floats).
+//
+// Models the minimal zero-copy Wayland/Plasma cage control plane:
+//   1. wl_shm buffer bounds / stride / overflow validation (Wuffs-style checked arithmetic)
+//   2. VROOOM-style bounded tile frame scheduler with generational slot reuse (no OOM)
+//   3. Strict isolation boundary for unmodified userspace KDE Plasma 6 / Qt 6 / Mesa
+
+const ZC_PLASMA_MAX_TILES: u32 := 16u32
+const ZC_PLASMA_MAX_DIM: u32 := 16384u32
+const ZC_PLASMA_MAX_BPP: u32 := 16u32
+const ZC_PLASMA_MAX_SHM_BYTES: u64 := 268435456u64
+
+// Error / verdict codes (0 = OK, nonzero = rejected without allocation or crash).
+const ZC_SHM_OK: u32 := 0u32
+const ZC_SHM_ERR_DIM: u32 := 1u32
+const ZC_SHM_ERR_STRIDE: u32 := 2u32
+const ZC_SHM_ERR_OVERFLOW: u32 := 3u32
+const ZC_SHM_ERR_BOUNDS: u32 := 4u32
+
+struct ZcShmBufferSpec {
+    width: u32,
+    height: u32,
+    stride: u32,
+    bytes_per_pixel: u32,
+    offset: u64,
+    pool_size: u64,
+}
+
+struct ZcTileSlot {
+    tile_id: u32,
+    gen: u32,
+    in_use: u32,
+    dirty: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+struct ZcTileScheduler {
+    cap: u32,
+    active: u32,
+    frame_seq: u64,
+    dropped_frames: u64,
+    slots: [ZcTileSlot; 16],
+}
+
+// Validate a wl_shm buffer descriptor with zero integer overflow and zero heap allocation.
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_validate_wl_shm(spec: ZcShmBufferSpec) -> u32 {
+    if spec.width == 0u32 || spec.height == 0u32 {
+        return ZC_SHM_ERR_DIM
+    }
+    if spec.width > ZC_PLASMA_MAX_DIM || spec.height > ZC_PLASMA_MAX_DIM {
+        return ZC_SHM_ERR_DIM
+    }
+    if spec.bytes_per_pixel == 0u32 || spec.bytes_per_pixel > ZC_PLASMA_MAX_BPP {
+        return ZC_SHM_ERR_DIM
+    }
+    if spec.pool_size == 0u64 || spec.pool_size > ZC_PLASMA_MAX_SHM_BYTES {
+        return ZC_SHM_ERR_BOUNDS
+    }
+    row_bytes: u64 := (spec.width as u64) *% (spec.bytes_per_pixel as u64)
+    stride64: u64 := spec.stride as u64
+    if stride64 < row_bytes {
+        return ZC_SHM_ERR_STRIDE
+    }
+    height64: u64 := spec.height as u64
+    if height64 > 0u64 && stride64 > (ZC_PLASMA_MAX_SHM_BYTES / height64) {
+        return ZC_SHM_ERR_OVERFLOW
+    }
+    total_bytes: u64 := stride64 *% height64
+    if spec.offset > spec.pool_size {
+        return ZC_SHM_ERR_BOUNDS
+    }
+    avail: u64 := spec.pool_size - spec.offset
+    if total_bytes > avail {
+        return ZC_SHM_ERR_BOUNDS
+    }
+    return ZC_SHM_OK
+}
+
+// Initialize a bounded VROOOM-style tile scheduler with fixed capacity (no OOM).
+fn zc_tile_sched_init() -> ZcTileScheduler {
+    empty: ZcTileSlot := ZcTileSlot {
+        tile_id: 0u32,
+        gen: 1u32,
+        in_use: 0u32,
+        dirty: 0u32,
+        x: 0u32,
+        y: 0u32,
+        w: 0u32,
+        h: 0u32,
+    }
+    return ZcTileScheduler {
+        cap: ZC_PLASMA_MAX_TILES,
+        active: 0u32,
+        frame_seq: 0u64,
+        dropped_frames: 0u64,
+        slots: [empty; 16],
+    }
+}
+
+// Disjoint axis-aligned rectangle check matching VROOOM SuperTile ownership.
+#[silicon_op(effects = "pure", laws = "pure", arch = "any", aara_pages = 0)]
+fn zc_tile_rects_disjoint(a: ZcTileSlot, b: ZcTileSlot) -> u32 {
+    ax2: u64 := (a.x as u64) +% (a.w as u64)
+    ay2: u64 := (a.y as u64) +% (a.h as u64)
+    bx2: u64 := (b.x as u64) +% (b.w as u64)
+    by2: u64 := (b.y as u64) +% (b.h as u64)
+    if ax2 <= (b.x as u64) || bx2 <= (a.x as u64) {
+        return 1u32
+    }
+    if ay2 <= (b.y as u64) || by2 <= (a.y as u64) {
+        return 1u32
+    }
+    return 0u32
+}
+
+// Acquire a bounded tile slot. Returns slot index [0..cap-1] or ZC_PLASMA_MAX_TILES when full.
+fn zc_tile_acquire(sched: &ZcTileScheduler, x: u32, y: u32, w: u32, h: u32) -> u32 {
+    if w == 0u32 || h == 0u32 || sched.active >= sched.cap {
+        sched.dropped_frames = sched.dropped_frames +% 1u64
+        return ZC_PLASMA_MAX_TILES
+    }
+    for i in 0..ZC_PLASMA_MAX_TILES {
+        idx: u32 := i as u32
+        cur: ZcTileSlot := sched.slots[idx as usize]
+        if cur.in_use == 0u32 {
+            sched.slots[idx as usize] = ZcTileSlot {
+                tile_id: idx,
+                gen: cur.gen,
+                in_use: 1u32,
+                dirty: 1u32,
+                x: x,
+                y: y,
+                w: w,
+                h: h,
+            }
+            sched.active = sched.active +% 1u32
+            return idx
+        }
+    }
+    sched.dropped_frames = sched.dropped_frames +% 1u64
+    return ZC_PLASMA_MAX_TILES
+}
+
+// Release a tile slot only if generation matches (anti-ABA guard). Returns 1=released, 0=rejected.
+fn zc_tile_release(sched: &ZcTileScheduler, idx: u32, expected_gen: u32) -> u32 {
+    if idx >= sched.cap {
+        return 0u32
+    }
+    cur: ZcTileSlot := sched.slots[idx as usize]
+    if cur.in_use == 0u32 || cur.gen != expected_gen {
+        return 0u32
+    }
+    next_gen: u32 := cur.gen +% 1u32
+    if next_gen == 0u32 {
+        next_gen = 1u32
+    }
+    sched.slots[idx as usize] = ZcTileSlot {
+        tile_id: idx,
+        gen: next_gen,
+        in_use: 0u32,
+        dirty: 0u32,
+        x: 0u32,
+        y: 0u32,
+        w: 0u32,
+        h: 0u32,
+    }
+    if sched.active > 0u32 {
+        sched.active = sched.active - 1u32
+    }
+    return 1u32
+}
+
+// Commit a frame tick if all active tiles pass pairwise SuperTile disjointness.
+fn zc_tile_commit_frame(sched: &ZcTileScheduler) -> u32 {
+    for i in 0..ZC_PLASMA_MAX_TILES {
+        ai: ZcTileSlot := sched.slots[i as usize]
+        if ai.in_use == 0u32 {
+            next
+        }
+        for j in 0..ZC_PLASMA_MAX_TILES {
+            if j <= i {
+                next
+            }
+            bj: ZcTileSlot := sched.slots[j as usize]
+            if bj.in_use == 0u32 {
+                next
+            }
+            if zc_tile_rects_disjoint(ai, bj) == 0u32 {
+                sched.dropped_frames = sched.dropped_frames +% 1u64
+                return 0u32
+            }
+        }
+    }
+    for k in 0..ZC_PLASMA_MAX_TILES {
+        ck: ZcTileSlot := sched.slots[k as usize]
+        if ck.in_use != 0u32 {
+            sched.slots[k as usize] = ZcTileSlot {
+                tile_id: ck.tile_id,
+                gen: ck.gen,
+                in_use: ck.in_use,
+                dirty: 0u32,
+                x: ck.x,
+                y: ck.y,
+                w: ck.w,
+                h: ck.h,
+            }
+        }
+    }
+    sched.frame_seq = sched.frame_seq +% 1u64
+    return 1u32
+}

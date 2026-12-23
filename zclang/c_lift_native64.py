@@ -402,6 +402,97 @@ def _format_c_field(f: CField, *, expr_fn=None) -> str:
     return f"{_format_c_decl(f.type, f.name, expr_fn=expr_fn)};"
 
 
+def _collect_by_value_deps(
+    ty: CType,
+    struct_names: Set[str],
+    union_names: Set[str],
+    typedef_names: Set[str],
+    out: List[Tuple[str, str]],
+) -> None:
+    """Collect (kind, name) type definitions required as complete types for `ty`."""
+    if ty.kind == "fn_ptr" or ty.ptr_depth > 0:
+        return
+    if ty.inline_fields:
+        for f in ty.inline_fields:
+            _collect_by_value_deps(f.type, struct_names, union_names, typedef_names, out)
+        return
+    if ty.kind == "struct" and ty.name and ty.name in struct_names:
+        out.append(("struct", ty.name))
+    elif ty.kind == "union" and ty.name and ty.name in union_names:
+        out.append(("union", ty.name))
+    c_name = (ty.c_name or "").strip()
+    if c_name and c_name in typedef_names:
+        out.append(("typedef", c_name))
+
+
+def _toposort_type_decls(
+    structs: Sequence[CStructDecl],
+    unions: Sequence[CUnionDecl],
+    typedefs: Sequence[CTypedefDecl],
+) -> List[Tuple[str, object]]:
+    """Topologically order struct/union definitions and typedefs for by-value C completeness."""
+    nodes: Dict[Tuple[str, str], object] = {}
+    order: List[Tuple[str, str]] = []
+    struct_names: Set[str] = set()
+    union_names: Set[str] = set()
+    typedef_names: Set[str] = set()
+
+    for sd in structs:
+        if sd.is_forward or not sd.name:
+            continue
+        key = ("struct", sd.name)
+        if key not in nodes:
+            nodes[key] = sd
+            order.append(key)
+            struct_names.add(sd.name)
+    for ud in unions:
+        if ud.is_forward or not ud.name:
+            continue
+        key = ("union", ud.name)
+        if key not in nodes:
+            nodes[key] = ud
+            order.append(key)
+            union_names.add(ud.name)
+    for td in typedefs:
+        if td.name in ("va_list", "__builtin_va_list"):
+            continue
+        key = ("typedef", td.name)
+        if key not in nodes:
+            nodes[key] = td
+            order.append(key)
+            typedef_names.add(td.name)
+
+    deps: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+    for key in order:
+        kind, _nm = key
+        decl = nodes[key]
+        dlist: List[Tuple[str, str]] = []
+        if kind in ("struct", "union"):
+            for f in decl.fields:  # type: ignore[attr-defined]
+                _collect_by_value_deps(f.type, struct_names, union_names, typedef_names, dlist)
+        elif kind == "typedef":
+            _collect_by_value_deps(decl.target, struct_names, union_names, typedef_names, dlist)  # type: ignore[attr-defined]
+        deps[key] = [d for d in dlist if d in nodes and d != key]
+
+    visited: Set[Tuple[str, str]] = set()
+    visiting: Set[Tuple[str, str]] = set()
+    result: List[Tuple[str, object]] = []
+
+    def _visit(k: Tuple[str, str]) -> None:
+        if k in visited or k in visiting:
+            return
+        visiting.add(k)
+        for dep in deps.get(k, ()):
+            _visit(dep)
+        visiting.discard(k)
+        visited.add(k)
+        result.append((k[0], nodes[k]))
+
+    for key in order:
+        _visit(key)
+    return result
+
+
 class Native64CEmitter:
     """Emit GNU C11 (`-std=gnu11 -O2 -Wall -Wextra -Werror` clean) with native 64-bit ABI."""
 
@@ -460,39 +551,30 @@ class Native64CEmitter:
             lines.append("};")
             lines.append("")
 
-        # Typedefs (safe after forward declarations)
-        for td in self.unit.typedefs:
-            # Avoid redefining built-in/stdarg va_list in case header already declared it
-            if td.name in ("va_list", "__builtin_va_list"):
-                continue
-            lines.append(
-                f"typedef {_format_c_decl(td.target, td.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)};"
-            )
-        if self.unit.typedefs:
-            lines.append("")
-
-        # Struct & Union definitions
-        emitted_structs: Set[str] = set()
-        for sd in self.unit.structs:
-            if sd.is_forward or not sd.name or sd.name in emitted_structs:
-                continue
-            emitted_structs.add(sd.name)
-            lines.append(f"struct {sd.name} {{")
-            for f in sd.fields:
-                lines.append(f"    {_format_c_field(f, expr_fn=self._emit_expr)}")
-            lines.append("};")
-            lines.append("")
-
-        emitted_unions: Set[str] = set()
-        for ud in self.unit.unions:
-            if ud.is_forward or not ud.name or ud.name in emitted_unions:
-                continue
-            emitted_unions.add(ud.name)
-            lines.append(f"union {ud.name} {{")
-            for f in ud.fields:
-                lines.append(f"    {_format_c_field(f, expr_fn=self._emit_expr)}")
-            lines.append("};")
-            lines.append("")
+        # Topologically ordered typedefs, structs, and unions so every by-value
+        # member or array-typedef target is a complete type before its consumer.
+        ordered_types = _toposort_type_decls(self.unit.structs, self.unit.unions, self.unit.typedefs)
+        for kind, decl in ordered_types:
+            if kind == "typedef":
+                td = decl  # type: ignore[assignment]
+                lines.append(
+                    f"typedef {_format_c_decl(td.target, td.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)};"
+                )
+                lines.append("")
+            elif kind == "struct":
+                sd = decl  # type: ignore[assignment]
+                lines.append(f"struct {sd.name} {{")
+                for f in sd.fields:
+                    lines.append(f"    {_format_c_field(f, expr_fn=self._emit_expr)}")
+                lines.append("};")
+                lines.append("")
+            elif kind == "union":
+                ud = decl  # type: ignore[assignment]
+                lines.append(f"union {ud.name} {{")
+                for f in ud.fields:
+                    lines.append(f"    {_format_c_field(f, expr_fn=self._emit_expr)}")
+                lines.append("};")
+                lines.append("")
 
         # Function prototypes BEFORE globals so `extern __typeof__(fn) fn;` sees `fn`.
         emitted_protos: Set[str] = set()
@@ -535,7 +617,10 @@ class Native64CEmitter:
 
     def _emit_global(self, gv: CGlobalVar) -> str:
         parts: List[str] = []
-        if gv.is_extern:
+        asm_reg = getattr(gv, "asm_reg", None) or ""
+        if asm_reg:
+            parts.append("register")
+        elif gv.is_extern:
             parts.append("extern")
         elif gv.is_static:
             parts.append("static")
@@ -553,18 +638,28 @@ class Native64CEmitter:
         decl = _format_c_decl(gv.type, gv.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)
         prefix = " ".join(parts)
         stmt = f"{prefix} {decl}".strip()
-        if gv.init is not None:
+        if asm_reg:
+            reg_clean = _escape_c_string(str(asm_reg))
+            stmt += f' __asm__("{reg_clean}")'
+        elif gv.init is not None:
             stmt += f" = {self._emit_expr(gv.init)}"
         return stmt + ";"
 
     def _emit_func_sig(self, fn: CFuncDecl) -> str:
         quals: List[str] = []
-        if fn.is_extern:
-            quals.append("extern")
-        elif fn.is_static:
+        if fn.is_inline and fn.is_extern and not fn.is_static:
+            # Header `extern inline` (e.g. Linux <asm/irqflags.h> native_save_fl)
+            # uses GNU inline semantics and must NOT emit an external strong symbol
+            # under -std=gnu11.
             quals.append("static")
-        if fn.is_inline:
             quals.append("inline")
+        else:
+            if fn.is_extern:
+                quals.append("extern")
+            elif fn.is_static:
+                quals.append("static")
+            if fn.is_inline:
+                quals.append("inline")
         sec = _validate_link_section(getattr(fn, "link_section", "") or "", self.unit.filename)
         if sec:
             quals.append(f'__attribute__((section("{sec}")))')
@@ -639,9 +734,17 @@ class Native64CEmitter:
             ):
                 return [f"{pad}extern void {st.name}(void);"]
             prefix = ""
-            if st.is_static:
+            asm_reg = getattr(st, "asm_reg", None) or ""
+            if asm_reg:
+                prefix = "register "
+            elif st.is_static:
                 prefix = "static "
             decl = _format_c_decl(st.type, st.name, typedef_names=self.typedef_names, expr_fn=self._emit_expr)
+            if asm_reg:
+                reg_clean = _escape_c_string(str(asm_reg))
+                if st.init is not None:
+                    return [f'{pad}{prefix}{decl} __asm__("{reg_clean}") = {self._emit_expr(st.init)};']
+                return [f'{pad}{prefix}{decl} __asm__("{reg_clean}");']
             if st.init is not None:
                 return [f"{pad}{prefix}{decl} = {self._emit_expr(st.init)};"]
             return [f"{pad}{prefix}{decl};"]

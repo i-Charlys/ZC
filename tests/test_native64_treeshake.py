@@ -458,6 +458,125 @@ unsigned long use_arr_api(void) {
             )
             self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
 
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_register_asm_reg_and_toposort_type_decls(self) -> None:
+        import platform
+        from zclang.c_lift_ast import CBlock, CBinOp, CField, CIdent, CReturn, CStructDecl, CTypedefDecl, CUnionDecl, CVarDecl
+        from zclang.c_lift_native64 import emit_native64_c
+
+        arch = platform.machine().lower()
+        sp_reg = "sp" if arch in ("aarch64", "arm64") else "rsp"
+        callee_reg = "x19" if arch in ("aarch64", "arm64") else "r15"
+
+        # 1. Deliberately reversed type order: outer struct BEFORE union and cpumask,
+        #    array typedef depending on struct cpumask, and self-referential pointer.
+        cpumask_t = CType.struct("cpumask")
+        fpregs_t = CType.union("fpregs_state")
+        sifields_t = CType.union("__sifields")
+        node_ptr_t = CType.struct("list_node", ptr_depth=1)
+
+        gv_sp = CGlobalVar(name="current_stack_pointer", type=CType.prim("u64"))
+        object.__setattr__(gv_sp, "asm_reg", sp_reg)
+        lv_saved = CVarDecl(name="saved_reg", type=CType.prim("u64"))
+        object.__setattr__(lv_saved, "asm_reg", callee_reg)
+
+        unit = CLiftUnit(
+            filename="topo_reg.c",
+            typedefs=(
+                CTypedefDecl(name="cpumask_var_t", target=CType.struct("cpumask").with_array(1)),
+            ),
+            structs=(
+                CStructDecl(
+                    name="task_outer",
+                    fields=(
+                        CField(name="regs", type=fpregs_t),
+                        CField(name="_sifields", type=sifields_t),
+                        CField(name="mask", type=cpumask_t),
+                        CField(name="node", type=node_ptr_t),
+                    ),
+                ),
+                CStructDecl(
+                    name="list_node",
+                    fields=(CField(name="next", type=node_ptr_t),),
+                ),
+                CStructDecl(
+                    name="cpumask",
+                    fields=(CField(name="bits", type=CType.prim("u64").with_array(1)),),
+                ),
+            ),
+            unions=(
+                CUnionDecl(
+                    name="fpregs_state",
+                    fields=(CField(name="x", type=CType.prim("u64")),),
+                ),
+                CUnionDecl(
+                    name="__sifields",
+                    fields=(CField(name="sig", type=CType.prim("i32")),),
+                ),
+            ),
+            globals=(gv_sp,),
+            functions=(
+                CFuncDecl(
+                    name="read_regs_and_size",
+                    ret_type=CType.prim("u64"),
+                    params=(),
+                    body=CBlock(
+                        stmts=(
+                            lv_saved,
+                            CReturn(value=CBinOp(op="+", left=CIdent(name="current_stack_pointer"), right=CIdent(name="saved_reg"))),
+                        )
+                    ),
+                ),
+            ),
+        )
+        lifted_c = emit_native64_c(unit)
+        self.assertIn(f'register unsigned long current_stack_pointer __asm__("{sp_reg}");', lifted_c)
+        self.assertIn(f'register unsigned long saved_reg __asm__("{callee_reg}");', lifted_c)
+
+        # Verify topological ordering in emitted source
+        self.assertLess(lifted_c.index("struct cpumask {"), lifted_c.index("typedef struct cpumask cpumask_var_t[1];"))
+        self.assertLess(lifted_c.index("union fpregs_state {"), lifted_c.index("struct task_outer {"))
+        self.assertLess(lifted_c.index("union __sifields {"), lifted_c.index("struct task_outer {"))
+        self.assertLess(lifted_c.index("struct cpumask {"), lifted_c.index("struct task_outer {"))
+
+        cflags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"]
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            obj = tdir / "topo_reg.o"
+            (tdir / "topo_reg.c").write_text(lifted_c, encoding="utf-8")
+            r = subprocess.run(["gcc", *cflags, str(tdir / "topo_reg.c"), "-o", str(obj)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+            if shutil.which("nm"):
+                nm_out = subprocess.run(["nm", "--defined-only", str(obj)], capture_output=True, text=True, check=True).stdout
+                self.assertNotIn("current_stack_pointer", nm_out)
+                self.assertIn("read_regs_and_size", nm_out)
+
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_extern_inline_no_external_symbol(self) -> None:
+        src = """
+extern __inline__ __attribute__((__gnu_inline__)) unsigned long native_save_fl(void) {
+    return 0x246UL;
+}
+unsigned long call_save_fl(void) {
+    return native_save_fl();
+}
+"""
+        lifted_c = lift_c_native64_source(src, emit="c", prune=True)
+        self.assertIn("static inline unsigned long native_save_fl(void)", lifted_c)
+        self.assertNotIn("extern inline unsigned long native_save_fl", lifted_c)
+
+        cflags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"]
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            obj = tdir / "irq.o"
+            (tdir / "irq.c").write_text(lifted_c, encoding="utf-8")
+            r = subprocess.run(["gcc", *cflags, str(tdir / "irq.c"), "-o", str(obj)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, msg=f"gcc failed: {r.stderr}\n---\n{lifted_c}")
+            if shutil.which("nm"):
+                nm_out = subprocess.run(["nm", "-g", "--defined-only", str(obj)], capture_output=True, text=True, check=True).stdout
+                self.assertNotIn("native_save_fl", nm_out)
+                self.assertIn("call_save_fl", nm_out)
+
     def test_cli_invocation_and_stats_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)

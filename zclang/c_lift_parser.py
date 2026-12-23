@@ -1902,6 +1902,7 @@ class _DeclSpecs:
     is_extern: bool = False
     is_inline: bool = False
     is_const: bool = False
+    is_register: bool = False
     anon_struct_fields: Optional[Tuple[CField, ...]] = None
     anon_union_fields: Optional[Tuple[CField, ...]] = None
     anon_enum_items: Optional[Tuple[CEnumItem, ...]] = None
@@ -2104,6 +2105,7 @@ class _CParser:
         keep_asm: bool = False,
         section_out: Optional[List[str]] = None,
         address_space_out: Optional[List[str]] = None,
+        asm_reg_out: Optional[List[str]] = None,
     ) -> None:
         """Skip GNU/MinGW/MSVC/Linux decorators: `__extension__`, `__attribute__((...))`, `__declspec(...)`,
         calling conventions, `_Alignas(...)`, optional kernel section tags, and (unless `keep_asm=True`) `__asm__(...)`."""
@@ -2178,6 +2180,16 @@ class _CParser:
                 ):
                     self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
+                    if asm_reg_out is not None:
+                        saved_asm = self.pos
+                        self.advance()  # '('
+                        parts: List[str] = []
+                        while self.cur.kind == "STR":
+                            parts.append(_unescape_c_string(self.advance().value))
+                        if parts and self.match("OP", ")"):
+                            asm_reg_out.append("".join(parts))
+                            continue
+                        self.pos = saved_asm
                     self._skip_balanced_parens()
                 elif self.cur.kind == "OP" and self.cur.value == "{":
                     self.advance()
@@ -2191,19 +2203,24 @@ class _CParser:
                 continue
             break
 
-    def _skip_trailing_attr_macros(self, *, section_out: Optional[List[str]] = None) -> None:
+    def _skip_trailing_attr_macros(
+        self,
+        *,
+        section_out: Optional[List[str]] = None,
+        asm_reg_out: Optional[List[str]] = None,
+    ) -> None:
         """Skip trailing ALL_CAPS attribute macros after a declarator (e.g. `MA_ATTRIBUTE_FORMAT(3, 4)`, `XXH_ALIASING`)."""
-        self._skip_gnu_junk(section_out=section_out)
+        self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
         while self._is_macro_prefix_ident(self.cur):
             nxt = self.peek(1)
             if nxt.kind == "OP" and nxt.value in (";", ",", "{", "=", ")"):
                 self.advance()
-                self._skip_gnu_junk(section_out=section_out)
+                self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
                 continue
             if nxt.kind == "OP" and nxt.value == "(":
                 self.advance()
                 self._skip_balanced_parens()
-                self._skip_gnu_junk(section_out=section_out)
+                self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
                 continue
             break
 
@@ -2402,10 +2419,17 @@ class _CParser:
         # Parse first declarator (may be a function definition if followed by `{`)
         first_decl_start = self.cur
         decl_sec: List[str] = []
+        decl_asm_reg: List[str] = []
         name, final_type, fn_params, is_variadic = self._parse_declarator(
-            specs.base_type, allow_abstract=False, section_out=decl_sec
+            specs.base_type,
+            allow_abstract=False,
+            section_out=decl_sec,
+            asm_reg_out=decl_asm_reg if specs.is_register else None,
         )
-        self._skip_trailing_attr_macros(section_out=decl_sec)
+        self._skip_trailing_attr_macros(
+            section_out=decl_sec,
+            asm_reg_out=decl_asm_reg if specs.is_register else None,
+        )
         decl_link_section = decl_sec[-1] if decl_sec else (specs.link_section or leading_section)
 
         # Function definition: `ret fn(params) { ... }`
@@ -2438,10 +2462,17 @@ class _CParser:
             if not is_first:
                 first_decl_start = self.cur
                 decl_sec = []
+                decl_asm_reg = []
                 name, final_type, fn_params, is_variadic = self._parse_declarator(
-                    specs.base_type, allow_abstract=False, section_out=decl_sec
+                    specs.base_type,
+                    allow_abstract=False,
+                    section_out=decl_sec,
+                    asm_reg_out=decl_asm_reg if specs.is_register else None,
                 )
-                self._skip_trailing_attr_macros(section_out=decl_sec)
+                self._skip_trailing_attr_macros(
+                    section_out=decl_sec,
+                    asm_reg_out=decl_asm_reg if specs.is_register else None,
+                )
                 decl_link_section = decl_sec[-1] if decl_sec else (specs.link_section or leading_section)
             is_first = False
 
@@ -2488,6 +2519,8 @@ class _CParser:
                         is_static=specs.is_static,
                         is_extern=specs.is_extern,
                         is_const=specs.is_const or final_type.is_const,
+                        is_register=specs.is_register,
+                        asm_reg=decl_asm_reg[-1] if (specs.is_register and decl_asm_reg) else None,
                         span=self._span(start_tok),
                         link_section=decl_link_section,
                     )
@@ -2622,6 +2655,7 @@ class _CParser:
         is_const = False
         is_volatile = False
         is_restrict = False
+        is_register = False
         address_space: Optional[str] = None
 
         spec_words: List[str] = []
@@ -2658,6 +2692,8 @@ class _CParser:
                     self.advance()
                     continue
                 if w in ("register", "auto", "_Thread_local"):
+                    if w == "register":
+                        is_register = True
                     self.advance()
                     continue
                 if w in _FUNC_SPEC_KWS:
@@ -2774,6 +2810,7 @@ class _CParser:
             is_extern=is_extern,
             is_inline=is_inline,
             is_const=is_const or final_base.is_const,
+            is_register=is_register,
             anon_struct_fields=anon_struct_fields,
             anon_union_fields=anon_union_fields,
             anon_enum_items=anon_enum_items,
@@ -3011,8 +3048,13 @@ class _CParser:
         *,
         allow_abstract: bool,
         section_out: Optional[List[str]] = None,
+        asm_reg_out: Optional[List[str]] = None,
     ) -> Tuple[str, CType, Optional[Tuple[CParam, ...]], bool]:
-        name, mods = self._parse_declarator_mods(allow_abstract=allow_abstract, section_out=section_out)
+        name, mods = self._parse_declarator_mods(
+            allow_abstract=allow_abstract,
+            section_out=section_out,
+            asm_reg_out=asm_reg_out,
+        )
         final_type, fn_params, is_variadic = _apply_declarator_mods(base_type, mods)
         return (name, final_type, fn_params, is_variadic)
 
@@ -3021,6 +3063,7 @@ class _CParser:
         *,
         allow_abstract: bool,
         section_out: Optional[List[str]] = None,
+        asm_reg_out: Optional[List[str]] = None,
     ) -> Tuple[str, List[_DeclMod]]:
         # 1. Leading pointer qualifiers: `[__cdecl|__attribute__]* * [const|volatile|restrict]*`
         self._skip_gnu_junk(section_out=section_out)
@@ -3105,7 +3148,7 @@ class _CParser:
         # 3. Postfix suffixes: `[len?]` and `(params)`
         suffix_mods: List[_DeclMod] = []
         while True:
-            self._skip_gnu_junk(section_out=section_out)
+            self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
             if self.match("OP", "["):
                 # Optional C99 `static` / type qualifiers inside array declarator `[static const 4]`
                 while self.cur.kind == "KW" and (self.cur.value == "static" or self.cur.value in _QUAL_KWS):
@@ -3355,8 +3398,15 @@ class _CParser:
         decls: List[CStmt] = []
         while True:
             decl_tok = self.cur
-            name, ftype, fn_params, fn_var = self._parse_declarator(specs.base_type, allow_abstract=False)
-            self._skip_trailing_attr_macros()
+            decl_asm_reg: List[str] = []
+            name, ftype, fn_params, fn_var = self._parse_declarator(
+                specs.base_type,
+                allow_abstract=False,
+                asm_reg_out=decl_asm_reg if specs.is_register else None,
+            )
+            self._skip_trailing_attr_macros(
+                asm_reg_out=decl_asm_reg if specs.is_register else None,
+            )
             if specs.is_typedef:
                 td_type = self._finalize_typedef_target(name, ftype, specs, decl_tok)
                 if fn_params is not None:
@@ -3382,6 +3432,8 @@ class _CParser:
                         init=init_expr,
                         is_static=specs.is_static,
                         is_const=specs.is_const or ftype.is_const,
+                        is_register=specs.is_register,
+                        asm_reg=decl_asm_reg[-1] if (specs.is_register and decl_asm_reg) else None,
                         span=self._span(start_tok),
                     )
                 )

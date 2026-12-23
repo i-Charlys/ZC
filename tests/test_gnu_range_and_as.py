@@ -16,6 +16,7 @@ from zclang.c_lift_ast import (  # noqa: E402
     CInitList,
     CIntLit,
     CReturn,
+    CVarDecl,
 )
 from zclang.c_lift_parser import parse_c_source  # noqa: E402
 
@@ -193,13 +194,49 @@ def test_address_space_in_func_params_and_casts() -> None:
     assert ret.value.target_type.address_space == "__seg_gs"
 
 
+def test_register_asm_var_global_and_local() -> None:
+    src = """
+    register unsigned long current_stack_pointer asm("rsp");
+    register unsigned long r15_global __asm__("r15");
+    static unsigned long read_regs(void) {
+        register unsigned long sp asm("rsp");
+        register unsigned long r15 __asm__("r15") = r15_global;
+        return sp + r15 + current_stack_pointer;
+    }
+    """
+    unit = parse_c_source(src)
+
+    g_sp = unit.get_global("current_stack_pointer")
+    assert g_sp is not None
+    assert g_sp.is_register is True
+    assert g_sp.asm_reg == "rsp"
+
+    g_r15 = unit.get_global("r15_global")
+    assert g_r15 is not None
+    assert g_r15.is_register is True
+    assert g_r15.asm_reg == "r15"
+
+    fn = unit.get_func("read_regs")
+    assert fn is not None and fn.body is not None
+    l_sp = fn.body.stmts[0]
+    l_r15 = fn.body.stmts[1]
+    assert isinstance(l_sp, CVarDecl)
+    assert l_sp.is_register is True
+    assert l_sp.asm_reg == "rsp"
+    assert isinstance(l_r15, CVarDecl)
+    assert l_r15.is_register is True
+    assert l_r15.asm_reg == "r15"
+    assert l_r15.init is not None
+
+
 def run_all() -> None:
     test_gnu_range_designator_basic()
     test_gnu_range_designator_const_and_symbolic_bounds()
     test_gnu_range_designator_fair_c_style_mixed()
     test_address_space_qualifiers_pointee_and_ptr()
     test_address_space_in_func_params_and_casts()
-    print("OK: all 5 GNU range & address-space tests passed")
+    test_register_asm_var_global_and_local()
+    print("OK: all 6 GNU range, address-space & register-asm tests passed")
 
 
 if __name__ == "__main__":
