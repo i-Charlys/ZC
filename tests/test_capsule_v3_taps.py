@@ -687,10 +687,10 @@ class TestCapsuleV3Taps(unittest.TestCase):
             "        acc = acc * 3i64 + 7i64\n"
             "        i = i + 1i64\n"
             "    }\n"
-            "    return if n > 0i64 {\n"
-            "        acc + 11i64\n"
+            "    if n > 0i64 {\n"
+            "        return acc + 11i64\n"
             "    } else {\n"
-            "        acc + 1i64\n"
+            "        return acc + 1i64\n"
             "    }\n"
             "}\n\n"
             "#[sovereign]\n"
@@ -788,6 +788,52 @@ class TestCapsuleV3Taps(unittest.TestCase):
                 out_lines,
                 [f"sum: {exp_sum}", f"sret: {exp_sret}", f"d15: {exp_d15}"],
             )
+
+    def test_selfhosted_zc1_sovereign_and_link_section_attrs(self) -> None:
+        zc_bin = str(ZC_ROOT.joinpath("bin", "zc"))
+        zc1_src = str(ZC_ROOT.joinpath("compiler_zc", "zc1.zc"))
+        sample = (
+            "#[sovereign]\n"
+            '#[link_section(section = ".sched.text")]\n'
+            "fn sov_k(x: i64) -> i64 {\n"
+            "    return (x * 3i64) + 7i64\n"
+            "}\n\n"
+            '#[silicon_op(effects = "barrier")]\n'
+            "fn bar_k(x: i64) -> i64 {\n"
+            "    return x ^ 19i64\n"
+            "}\n\n"
+            "fn main() -> i32 {\n"
+            "    v: i64 := bar_k(sov_k(11i64))\n"
+            '    print_i64("v", v)\n'
+            "    return 0i32\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            zc1_bin = tdp.joinpath("zc1")
+            b = subprocess.run(
+                [zc_bin, "--cc", "gcc", "--opt", "O2", "-o", str(zc1_bin), zc1_src],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(b.returncode, 0, b.stdout + b.stderr)
+            in_zc = tdp.joinpath("attrs.zc")
+            out_c = tdp.joinpath("attrs.c")
+            out_exe = tdp.joinpath("attrs")
+            in_zc.write_text(sample, encoding="utf-8")
+            c1 = subprocess.run([str(zc1_bin), str(in_zc), str(out_c)], capture_output=True, text=True, check=False)
+            self.assertEqual(c1.returncode, 0, c1.stdout + c1.stderr)
+            c_txt = out_c.read_text(encoding="utf-8")
+            self.assertIn('ZC1_LINK_SECTION(".sched.text")', c_txt)
+            self.assertIn("/* [ZC1 #[sovereign]] */", c_txt)
+            self.assertIn("/* [ZC1 #[silicon_op]] */", c_txt)
+            gc = subprocess.run(
+                ["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", str(out_c), "-o", str(out_exe)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(gc.returncode, 0, gc.stderr)
+            run = subprocess.run([str(out_exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip(), f"v: {((11 * 3) + 7) ^ 19}")
 
 
 if __name__ == "__main__":

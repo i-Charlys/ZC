@@ -6921,7 +6921,9 @@ class _C11Codegen:
                 else:
                     val = self._emit_expr(block.tail_expr, fbip_reuse=fbip_reuse)
                 if not expect_unit and not is_unit_or_void(tail_ty):
-                    if res_tmp is not None:
+                    if self._block_exits_beyond(block, set()):
+                        self._emit_line(f"(void){val};")
+                    elif res_tmp is not None:
                         self._emit_line(f"{res_tmp} = {val};")
                     else:
                         res_tmp = self._fresh_tmp("blk")

@@ -264,6 +264,7 @@ typedef struct ZcCap3RegPlan {
     bool     has_affine_closed;
     bool     has_theta;
     bool     has_lambda_call;
+    bool     has_mem_ops;
     bool     all_helpers_reg_inlineable;
     uint32_t max_pool_used;
     uint32_t reg_allocated_nodes;
@@ -311,7 +312,11 @@ static inline void zc_regplan_walk(
             case ZCVID_CAP3_OP_CMP_LE:
             case ZCVID_CAP3_OP_CMP_EQ:
             case ZCVID_CAP3_OP_CMP_GT:
+                zc_regplan_mark_use(rp, n.lhs, cur_pos, h->node_count);
+                zc_regplan_mark_use(rp, n.rhs, cur_pos, h->node_count);
+                break;
             case ZCVID_CAP3_OP_MEM_STORE:
+                rp->has_mem_ops = true;
                 zc_regplan_mark_use(rp, n.lhs, cur_pos, h->node_count);
                 zc_regplan_mark_use(rp, n.rhs, cur_pos, h->node_count);
                 break;
@@ -321,6 +326,7 @@ static inline void zc_regplan_walk(
                 zc_regplan_mark_use(rp, n.rhs, cur_pos, h->node_count);
                 break;
             case ZCVID_CAP3_OP_MEM_LOAD:
+                rp->has_mem_ops = true;
                 zc_regplan_mark_use(rp, n.lhs, cur_pos, h->node_count);
                 break;
             case ZCVID_CAP3_OP_LAMBDA_CALL:
@@ -2300,25 +2306,35 @@ static inline int zc_cap3_compile_native_ex(
     zc_regplan_build(buf, &h, regs, &rp, 5u, 3u);
     bool needs_stack = (rp.spilled_nodes > 0u) || rp.has_theta ||
                        (rp.has_lambda_call && !rp.all_helpers_reg_inlineable);
-    static const uint8_t pro[] = {
-        0x55u, 0x48u, 0x89u, 0xE5u,
-        0x53u,
-        0x41u, 0x54u, 0x41u, 0x55u,
-        0x41u, 0x56u, 0x41u, 0x57u
-    };
-    size_t pos = zc_emit_bytes(rw, 0u, cap, pro, sizeof(pro));
+    bool save_rbx = needs_stack || rp.has_theta || (!rp.has_theta && rp.max_pool_used > 2u);
+    bool save_r13_r14 = needs_stack || rp.has_mem_ops;
+    bool save_r15 = needs_stack || rp.has_theta || (!rp.has_theta && rp.max_pool_used > 3u);
+    size_t pos = 0u;
     if (needs_stack) {
-        static const uint8_t sub_rsp[] = { 0x48u, 0x81u, 0xECu };
+        static const uint8_t pro_full[] = {
+            0x55u, 0x48u, 0x89u, 0xE5u,
+            0x53u,
+            0x41u, 0x54u, 0x41u, 0x55u,
+            0x41u, 0x56u, 0x41u, 0x57u,
+            0x48u, 0x81u, 0xECu
+        };
         uint32_t frame = (((total_slots * 8u) + 15u) & ~15u) + 8u;
-        pos = zc_emit_bytes(rw, pos, cap, sub_rsp, sizeof(sub_rsp));
+        pos = zc_emit_bytes(rw, pos, cap, pro_full, sizeof(pro_full));
         pos = zc_emit_u32_le(rw, pos, cap, frame);
+    } else {
+        /* Shrunk leaf prologue: skip rbp/sub rsp and save ONLY used callee-saved regs */
+        if (save_rbx)     { static const uint8_t p[] = { 0x53u }; pos = zc_emit_bytes(rw, pos, cap, p, 1u); }
+        { static const uint8_t p[] = { 0x41u, 0x54u }; pos = zc_emit_bytes(rw, pos, cap, p, 2u); } /* r12 */
+        if (save_r13_r14) { static const uint8_t p[] = { 0x41u, 0x55u, 0x41u, 0x56u }; pos = zc_emit_bytes(rw, pos, cap, p, 4u); }
+        if (save_r15)     { static const uint8_t p[] = { 0x41u, 0x57u }; pos = zc_emit_bytes(rw, pos, cap, p, 2u); }
     }
 #  if defined(_WIN32)
-    static const uint8_t args[] = { 0x49u, 0x89u, 0xCCu, 0x49u, 0x89u, 0xD5u, 0x4Du, 0x89u, 0xC6u };
+    { static const uint8_t a0[] = { 0x49u, 0x89u, 0xCCu }; pos = zc_emit_bytes(rw, pos, cap, a0, 3u); } /* rcx -> r12 */
+    if (save_r13_r14) { static const uint8_t a12[] = { 0x49u, 0x89u, 0xD5u, 0x4Du, 0x89u, 0xC6u }; pos = zc_emit_bytes(rw, pos, cap, a12, 6u); }
 #  else
-    static const uint8_t args[] = { 0x49u, 0x89u, 0xFCu, 0x49u, 0x89u, 0xF5u, 0x49u, 0x89u, 0xD6u };
+    { static const uint8_t a0[] = { 0x49u, 0x89u, 0xFCu }; pos = zc_emit_bytes(rw, pos, cap, a0, 3u); } /* rdi -> r12 */
+    if (save_r13_r14) { static const uint8_t a12[] = { 0x49u, 0x89u, 0xF5u, 0x49u, 0x89u, 0xD6u }; pos = zc_emit_bytes(rw, pos, cap, a12, 6u); }
 #  endif
-    pos = zc_emit_bytes(rw, pos, cap, args, sizeof(args));
     if (rp.has_theta) {
         static const uint8_t z_th[] = { 0x31u, 0xDBu, 0x45u, 0x31u, 0xFFu };
         pos = zc_emit_bytes(rw, pos, cap, z_th, sizeof(z_th));
@@ -2336,15 +2352,20 @@ static inline int zc_cap3_compile_native_ex(
     if (rc != 0) return rc;
     zc_x64_node_to_rax(&ec, (uint16_t)res_slot);
     if (needs_stack) {
-        static const uint8_t lea_rsp[] = { 0x48u, 0x8Du, 0x65u, 0xD8u };
-        ec.pos = zc_emit_bytes(rw, ec.pos, cap, lea_rsp, sizeof(lea_rsp));
+        static const uint8_t epi_full[] = {
+            0x48u, 0x8Du, 0x65u, 0xD8u,
+            0x41u, 0x5Fu, 0x41u, 0x5Eu,
+            0x41u, 0x5Du, 0x41u, 0x5Cu,
+            0x5Bu, 0x5Du, 0xC3u
+        };
+        ec.pos = zc_emit_bytes(rw, ec.pos, cap, epi_full, sizeof(epi_full));
+    } else {
+        if (save_r15)     { static const uint8_t p[] = { 0x41u, 0x5Fu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 2u); }
+        if (save_r13_r14) { static const uint8_t p[] = { 0x41u, 0x5Eu, 0x41u, 0x5Du }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 4u); }
+        { static const uint8_t p[] = { 0x41u, 0x5Cu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 2u); } /* r12 */
+        if (save_rbx)     { static const uint8_t p[] = { 0x5Bu }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, p, 1u); }
+        { static const uint8_t r[] = { 0xC3u }; ec.pos = zc_emit_bytes(rw, ec.pos, cap, r, 1u); }
     }
-    static const uint8_t epi[] = {
-        0x41u, 0x5Fu, 0x41u, 0x5Eu,
-        0x41u, 0x5Du, 0x41u, 0x5Cu,
-        0x5Bu, 0x5Du, 0xC3u
-    };
-    ec.pos = zc_emit_bytes(rw, ec.pos, cap, epi, sizeof(epi));
     if (ec.pos == (size_t)-1) return -4;
     for (uint32_t li = 0u; li < ec.lut_count; ++li) {
         static const uint8_t np = 0x90u;

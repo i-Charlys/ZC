@@ -354,6 +354,10 @@ struct FnDef {
     durability: Durability
     is_pub: bool
     is_extern: bool
+    link_sec_start: u32
+    link_sec_len: u32
+    is_sovereign: bool
+    is_silicon_op: bool
 }
 
 struct SymTab {
@@ -1846,6 +1850,10 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
     cur_struct := 0i32
     cur_enum := 0i32
     cur_flags := 0i32
+    pend_sovereign := false
+    pend_silicon_op := false
+    pend_sec_start := 0u32
+    pend_sec_len := 0u32
 
     for _tl in 0..MAX_TOKS {
         if lex.toks[p].kind == TokKind.Eof {
@@ -1854,11 +1862,37 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
         if lex.toks[p].kind == TokKind.Hash {
             p += 1i32
             if lex.toks[p].kind == TokKind.LBracket {
-                p = skip_balanced_brackets(&lex, p) + 1i32
+                attr_end := skip_balanced_brackets(&lex, p)
+                name_tok := p + 1i32
+                if name_tok < attr_end && lex.toks[name_tok].kind == TokKind.Ident {
+                    nt_a := lex.toks[name_tok]
+                    if span_eq_lit(src, i64(nt_a.start), i64(nt_a.len), b"sovereign") {
+                        pend_sovereign = true
+                    } else if span_eq_lit(src, i64(nt_a.start), i64(nt_a.len), b"silicon_op") {
+                        pend_silicon_op = true
+                    } else if span_eq_lit(src, i64(nt_a.start), i64(nt_a.len), b"link_section") {
+                        for _ao in 0..16 {
+                            ai := name_tok + 1i32 + i32(_ao)
+                            if ai >= attr_end {
+                                stop
+                            }
+                            if lex.toks[ai].kind == TokKind.StrLit {
+                                pend_sec_start = lex.toks[ai].start
+                                pend_sec_len = u32(lex.toks[ai].len)
+                                stop
+                            }
+                        }
+                    }
+                }
+                p = attr_end + 1i32
             }
             next
         }
         if lex.toks[p].kind == TokKind.KwImport {
+            pend_sovereign = false
+            pend_silicon_op = false
+            pend_sec_start = 0u32
+            pend_sec_len = 0u32
             p += 1i32
             if lex.toks[p].kind == TokKind.StrLit {
                 p += 1i32
@@ -1968,6 +2002,10 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                                     durability: Durability.High,
                                     is_pub: true,
                                     is_extern: true,
+                                    link_sec_start: 0u32,
+                                    link_sec_len: 0u32,
+                                    is_sovereign: false,
+                                    is_silicon_op: false,
                                 }
                                 syms.fn_count += 1i32
                                 next
@@ -1981,6 +2019,12 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
             }
         }
         k := lex.toks[p].kind
+        if k != TokKind.KwFn {
+            pend_sovereign = false
+            pend_silicon_op = false
+            pend_sec_start = 0u32
+            pend_sec_len = 0u32
+        }
 
         if k == TokKind.KwConst {
             t_start := p
@@ -2278,6 +2322,16 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                 body_start := p
                 body_end := skip_balanced_braces(&lex, body_start)
                 sig_h := hash_tok_range(src, &lex, sig_start, body_start)
+                if pend_sovereign {
+                    sig_h = (sig_h ^ 0x534F5645u64) *% FNV_PRIME
+                }
+                if pend_silicon_op {
+                    sig_h = (sig_h ^ 0x53494C49u64) *% FNV_PRIME
+                }
+                if pend_sec_len > 0u32 {
+                    sec_h := fnv1a_span(src, i64(pend_sec_start), i64(pend_sec_len))
+                    sig_h = (sig_h ^ sec_h) *% FNV_PRIME
+                }
                 body_h := hash_tok_range(src, &lex, body_start, body_end + 1i32)
                 dur := Durability.Medium
                 if is_pub {
@@ -2302,7 +2356,15 @@ fn scan_top_level(src: const u8[], lex: &LexBuf, syms: &SymTab) {
                     durability: dur,
                     is_pub: is_pub,
                     is_extern: false,
+                    link_sec_start: pend_sec_start,
+                    link_sec_len: pend_sec_len,
+                    is_sovereign: pend_sovereign,
+                    is_silicon_op: pend_silicon_op,
                 }
+                pend_sovereign = false
+                pend_silicon_op = false
+                pend_sec_start = 0u32
+                pend_sec_len = 0u32
                 syms.fn_count += 1i32
                 p = body_end + 1i32
                 next
@@ -4828,7 +4890,7 @@ fn emit_preamble(out: &OutBuf) {
     out_bytes(&out, b"#ifndef _CRT_SECURE_NO_WARNINGS\n#define _CRT_SECURE_NO_WARNINGS 1\n#endif\n")
     out_bytes(&out, b"#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n")
     out_bytes(&out, b"#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n\n")
-    out_bytes(&out, b"#if defined(__GNUC__) || defined(__clang__)\n#define ZC1_UNUSED __attribute__((unused))\n#else\n#define ZC1_UNUSED\n#endif\n\n")
+    out_bytes(&out, b"#if defined(__GNUC__) || defined(__clang__)\n#define ZC1_UNUSED __attribute__((unused))\n#define ZC1_LINK_SECTION(s) __attribute__((section(s)))\n#else\n#define ZC1_UNUSED\n#define ZC1_LINK_SECTION(s)\n#endif\n\n")
     out_bytes(&out, b"typedef struct { uint8_t *ptr; int64_t len; } ZcSlice_u8;\n")
     out_bytes(&out, b"typedef struct { const uint8_t *ptr; int64_t len; } ZcConstSlice_u8;\n")
     out_bytes(&out, b"typedef struct { int32_t *ptr; int64_t len; } ZcSlice_i32;\n")
@@ -5165,6 +5227,11 @@ fn emit_top_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, out: &OutBuf) {
             out_bytes(&out, b"int main(int argc, char **argv);\n")
         } else {
             out_bytes(&out, b"static ZC1_UNUSED ")
+            if fd.link_sec_len > 0u32 {
+                out_bytes(&out, b"ZC1_LINK_SECTION(")
+                out_span(&out, src, i64(fd.link_sec_start), i64(fd.link_sec_len))
+                out_bytes(&out, b") ")
+            }
             emit_c_type(src, &syms, &out, fd.ret_ty)
             out_bytes(&out, b" zf_")
             out_span(&out, src, i64(fd.name_start), i64(fd.name_len))
@@ -5204,7 +5271,18 @@ fn emit_fn_body(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena, ou
     if is_main {
         out_bytes(&out, b"int main(int argc, char **argv) {\n    zc1_argc = argc;\n    zc1_argv = argv;\n")
     } else {
+        if fd.is_sovereign {
+            out_bytes(&out, b"/* [ZC1 #[sovereign]] */\n")
+        }
+        if fd.is_silicon_op {
+            out_bytes(&out, b"/* [ZC1 #[silicon_op]] */\n")
+        }
         out_bytes(&out, b"static ZC1_UNUSED ")
+        if fd.link_sec_len > 0u32 {
+            out_bytes(&out, b"ZC1_LINK_SECTION(")
+            out_span(&out, src, i64(fd.link_sec_start), i64(fd.link_sec_len))
+            out_bytes(&out, b") ")
+        }
         emit_c_type(src, &syms, &out, fd.ret_ty)
         out_bytes(&out, b" zf_")
         out_span(&out, src, i64(fd.name_start), i64(fd.name_len))
