@@ -100,7 +100,7 @@ static void test_rect_intersect_overflow_safety(void) {
 static void test_adjacent_batch_merging(void) {
     ZcRnInstance instances[128];
     ZcRnBatch batches[16];
-    ZcRnRect scissors[8];
+    ZcRnRect scissors[8] = {0};
     ZcRnRenderer r;
 
     assert(zc_rn_init(&r, instances, 128u, batches, 16u, scissors, 8u) == ZC_RN_OK);
@@ -126,7 +126,7 @@ static void test_adjacent_batch_merging(void) {
 static void test_batch_breaks(void) {
     ZcRnInstance instances[32];
     ZcRnBatch batches[16];
-    ZcRnRect scissors[8];
+    ZcRnRect scissors[8] = {0};
     ZcRnRenderer r;
 
     assert(zc_rn_init(&r, instances, 32u, batches, 16u, scissors, 8u) == ZC_RN_OK);
@@ -171,7 +171,7 @@ static void test_batch_breaks(void) {
 static void test_scissor_and_damage_culling(void) {
     ZcRnInstance instances[32];
     ZcRnBatch batches[16];
-    ZcRnRect scissors[4];
+    ZcRnRect scissors[4] = {0};
     ZcRnRenderer r;
 
     assert(zc_rn_init(&r, instances, 32u, batches, 16u, scissors, 4u) == ZC_RN_OK);
@@ -283,7 +283,7 @@ static void test_errors_and_limits(void) {
     /* Invalid init arguments. */
     ZcRnInstance instances[2];
     ZcRnBatch batches[1];
-    ZcRnRect scissors[1];
+    ZcRnRect scissors[1] = {0};
     ZcRnRenderer r;
 
     assert(zc_rn_init(NULL, instances, 2u, batches, 1u, scissors, 1u) == ZC_RN_ERR_INVALID_ARG);

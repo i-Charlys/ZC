@@ -265,14 +265,27 @@ bz_bytes = bz.stat().st_size
 shutil.copy2(bz, "/tmp/bzImage")
 print(f"Built desktop CachyOS bzImage ({bz_bytes} B) in {build_sec}s", flush=True)
 
-# 6. Build static ZC plasma supervisor test binary + BusyBox initramfs
+# 6. Build static ZC plasma supervisor + POSIX 0-syscall Data Plane + Runara 2D + BusyBox initramfs
 sup_zc = work / "projects" / "zc_cachyos_plasma" / "zc_plasma_supervisor.zc"
 sup_test_c = work / "projects" / "zc_cachyos_plasma" / "zc_plasma_supervisor_test.c"
 sup_gen_c = Path("/tmp/zc_plasma_supervisor_gen.c")
 sup_bin = Path("/tmp/zc_plasma_supervisor_test")
+posix_c = work / "projects" / "zc_cachyos_plasma" / "zc_posix_dataplane_bench.c"
+posix_bin = Path("/tmp/zc_posix_dataplane_bench")
+runara_c = work / "csrc" / "test_runara_2d.c"
+runara_bin = Path("/tmp/zc_runara_2d_test")
+
 sh(f"{sys.executable} {work}/bin/zc --strict-syntax --emit-lib --emit-c {sup_gen_c} {sup_zc}", cwd=work, timeout=120)
 sh(
     f"gcc -std=c11 -O3 -static -UNDEBUG -Wall -Wextra -Werror -I{work}/csrc -I/tmp {sup_test_c} -o {sup_bin}",
+    timeout=120,
+)
+sh(
+    f"gcc -std=c11 -O3 -static -UNDEBUG -Wall -Wextra -Werror -I{work}/csrc {posix_c} -o {posix_bin}",
+    timeout=120,
+)
+sh(
+    f"gcc -std=c11 -O3 -static -UNDEBUG -Wall -Wextra -Werror -I{work}/csrc {runara_c} -o {runara_bin}",
     timeout=120,
 )
 
@@ -281,10 +294,20 @@ if initrd_dir.exists():
     shutil.rmtree(initrd_dir)
 for d in ("bin", "sbin", "etc", "proc", "sys", "dev", "tmp", "run", "usr/bin", "usr/sbin"):
     (initrd_dir / d).mkdir(parents=True, exist_ok=True)
+os.chmod(initrd_dir / "tmp", 0o1777)
 shutil.copy2("/bin/busybox", initrd_dir / "bin" / "busybox")
 os.chmod(initrd_dir / "bin" / "busybox", 0o755)
-shutil.copy2(sup_bin, initrd_dir / "bin" / "zc_plasma_supervisor_test")
-os.chmod(initrd_dir / "bin" / "zc_plasma_supervisor_test", 0o755)
+for src_b, name in ((sup_bin, "zc_plasma_supervisor_test"), (posix_bin, "zc_posix_dataplane_bench"), (runara_bin, "zc_runara_2d_test")):
+    shutil.copy2(src_b, initrd_dir / "bin" / name)
+    os.chmod(initrd_dir / "bin" / name, 0o755)
+
+bench_helper = initrd_dir / "bin" / "zc-bench"
+bench_helper.write_text(
+    "#!/bin/busybox sh\n"
+    "/bin/zc_plasma_supervisor_test && /bin/zc_posix_dataplane_bench && /bin/zc_runara_2d_test\n",
+    encoding="utf-8",
+)
+os.chmod(bench_helper, 0o755)
 
 init_script = initrd_dir / "init"
 init_script.write_text(
@@ -293,13 +316,18 @@ init_script.write_text(
     "mount -t proc proc /proc\n"
     "mount -t sysfs sysfs /sys\n"
     "mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n"
+    "chmod 1777 /tmp 2>/dev/null || true\n"
     "echo \"\"\n"
     "echo \"=== CachyOS 6.12/cachy Hybrid ZC Desktop Kernel ===\"\n"
     "echo \"KERNEL=$(uname -a)\"\n"
-    "if /bin/zc_plasma_supervisor_test; then\n"
-    "    echo \"[ZC_CACHYOS_DESKTOP_BOOT_OK] uname=$(uname -r) supervisor=PASS\"\n"
+    "SUP=FAIL; PDP=FAIL; RN2D=FAIL\n"
+    "/bin/zc_plasma_supervisor_test && SUP=PASS\n"
+    "/bin/zc_posix_dataplane_bench && PDP=PASS\n"
+    "/bin/zc_runara_2d_test && RN2D=PASS\n"
+    "if [ \"$SUP\" = \"PASS\" ] && [ \"$PDP\" = \"PASS\" ] && [ \"$RN2D\" = \"PASS\" ]; then\n"
+    "    echo \"[ZC_CACHYOS_DESKTOP_BOOT_OK] uname=$(uname -r) supervisor=$SUP posix_dataplane=$PDP runara_2d=$RN2D\"\n"
     "else\n"
-    "    echo \"[ZC_CACHYOS_DESKTOP_BOOT_FAIL] supervisor=FAIL\"\n"
+    "    echo \"[ZC_CACHYOS_DESKTOP_BOOT_FAIL] supervisor=$SUP posix_dataplane=$PDP runara_2d=$RN2D\"\n"
     "fi\n"
     "if grep -q zc_autotest /proc/cmdline; then\n"
     "    poweroff -f\n"
@@ -435,6 +463,8 @@ def build_bundle(dst: Path) -> None:
             "python/verify_farkas_cert.py",
             "projects/zc_cachyos_plasma/zc_plasma_supervisor.zc",
             "projects/zc_cachyos_plasma/zc_plasma_supervisor_test.c",
+            "projects/zc_cachyos_plasma/zc_posix_dataplane_bench.c",
+            "csrc/test_runara_2d.c",
         ):
             p = ZC_ROOT / rel
             if p.is_file():
