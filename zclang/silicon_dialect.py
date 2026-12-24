@@ -604,6 +604,7 @@ SOVEREIGN_CSRC_CATALOG: Dict[str, Tuple[str, str, str]] = {
     "zc_holographic_eval.h": ("L2_DATAPLANE", "holographic_lazy_semigroup_eval", "stdlib/holographic"),
     "zc_interaction_swarm.h": ("L2_DATAPLANE", "interaction_swarm_sovereign_ipc", "stdlib/swarm"),
     "zc_module_cjo.h": ("L3_COMPILER", "chir_zcm_zero_copy_module_cache", "zclang/cangjie_chir_opt"),
+    "zc_posix_fastfork.h": ("L2_DATAPLANE", "posix_isolated_zero_syscall_fork", "zclang/posix_escape_lowering"),
     "zc_posix_fastpipe.h": ("L2_DATAPLANE", "posix_escape_zero_syscall_pipe", "zclang/posix_escape_lowering"),
     "zc_runara_2d.h": ("L2_DATAPLANE", "runara_leif_2d_instanced_batch_atlas", "csrc_runtime"),
     "zc_virtio_vrooom.h": ("L2_DATAPLANE", "virtio14_vrooom_wuffs_minimalloc", "stdlib/virtio_vrooom"),

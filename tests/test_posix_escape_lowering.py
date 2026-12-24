@@ -13,7 +13,7 @@ import unittest
 
 from zclang.c_lift_native64 import lift_c_native64_source
 from zclang.c_lift_parser import parse_c_source
-from zclang.posix_escape_lowering import lower_posix_pipes_unit
+from zclang.posix_escape_lowering import lower_posix_forks_unit, lower_posix_pipes_unit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CSRC_DIR = REPO_ROOT / "csrc"
@@ -204,6 +204,236 @@ int main(void) {
             self.assertEqual(r1.returncode, r2.returncode)
             self.assertEqual(r1.stdout, r2.stdout)
             self.assertEqual(r2.stdout.strip(), "w=12 r=12 eof=0 msg=ZC-FASTPIPE")
+
+    def test_negative_fork_isolation_fallbacks(self) -> None:
+        cases = [
+            (
+                "execve",
+                """
+int f(char *const a[], char *const e[]) {
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        execve(a[0], a, e);
+        _exit(127);
+    }
+    waitpid(pid, &status, 0);
+    return status;
+}
+""",
+                "execve",
+            ),
+            (
+                "chdir",
+                """
+int f(void) {
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        chdir("/tmp");
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    return status;
+}
+""",
+                "chdir",
+            ),
+            (
+                "setuid",
+                """
+int f(void) {
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        setuid(0);
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    return status;
+}
+""",
+                "setuid",
+            ),
+            (
+                "outer_var_write",
+                """
+int f(void) {
+    int outer = 0;
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        outer = 99;
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    return outer + status;
+}
+""",
+                "outer variable",
+            ),
+            (
+                "global_write",
+                """
+int g_flag = 0;
+int f(void) {
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        g_flag = 1;
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    return g_flag + status;
+}
+""",
+                "global variable",
+            ),
+            (
+                "dup2",
+                """
+int f(void) {
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        dup2(1, 2);
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    return status;
+}
+""",
+                "dup2",
+            ),
+            (
+                "signal",
+                """
+int f(void) {
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        signal(15, 0);
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    return status;
+}
+""",
+                "signal",
+            ),
+            (
+                "unknown_call",
+                """
+int ext_helper(int x);
+int f(void) {
+    int status = 0;
+    int pid = fork();
+    if (pid == 0) {
+        ext_helper(7);
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    return status;
+}
+""",
+                "ext_helper",
+            ),
+        ]
+        for label, src, expected_substr in cases:
+            with self.subTest(case=label):
+                unit = parse_c_source(src, filename=f"fork_{label}.c")
+                res = lower_posix_forks_unit(unit)
+                self.assertFalse(res.changed, f"{label} should NOT have been lowered")
+                self.assertEqual(len(res.lowered), 0)
+                self.assertEqual(len(res.kept), 1)
+                self.assertIn(expected_substr, res.kept[0].reason)
+                emitted = lift_c_native64_source(src, posix_zero_syscall=True, prune=False)
+                self.assertIn("fork()", emitted)
+                self.assertNotIn("zc_ff_run_isolated", emitted)
+
+    @unittest.skipUnless(_has_gcc(), "gcc not available")
+    def test_differential_gcc_posix_fork_vs_fastfork_status_and_stdout(self) -> None:
+        src = """
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+    int status = 0;
+    int pid = fork();
+    if (pid < 0) {
+        return 1;
+    }
+    if (pid == 0) {
+        int a = 6;
+        int b = 7;
+        _exit(a * b);
+    }
+    if (waitpid(pid, &status, 0) < 0) {
+        return 2;
+    }
+    printf("exited=%d code=%d\\n", WIFEXITED(status), WEXITSTATUS(status));
+    return WEXITSTATUS(status);
+}
+"""
+        # Default (flag False) leaves fork() untouched
+        default_c = lift_c_native64_source(src, prune=False)
+        self.assertIn("fork()", default_c)
+        self.assertNotIn("zc_ff_run_isolated", default_c)
+
+        with tempfile.TemporaryDirectory(prefix="zc_posix_ff_") as td:
+            tdir = Path(td)
+            orig_c = tdir / "orig.c"
+            lowered_c = tdir / "lowered.c"
+            stats_json = tdir / "stats.json"
+            orig_bin = tdir / "orig_bin"
+            lowered_bin = tdir / "lowered_bin"
+
+            orig_c.write_text(src, encoding="utf-8")
+
+            cli_res = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zclang.c_lift_native64",
+                    str(orig_c),
+                    "-o",
+                    str(lowered_c),
+                    "--no-prune",
+                    "--posix-zero-syscall",
+                    "--stats-json",
+                    str(stats_json),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_res.returncode, 0, msg=cli_res.stderr)
+
+            lowered_text = lowered_c.read_text(encoding="utf-8")
+            self.assertIn('#include "zc_posix_fastfork.h"', lowered_text)
+            self.assertIn("zc_ff_run_isolated", lowered_text)
+            self.assertIn("zc_ff_waitpid", lowered_text)
+            self.assertNotIn("fork()", lowered_text)
+
+            stats = json.loads(stats_json.read_text(encoding="utf-8"))
+            self.assertTrue(stats["posix_zero_syscall"])
+            self.assertEqual(len(stats["posix_forks"]["lowered"]), 1)
+            self.assertEqual(len(stats["posix_forks"]["kept"]), 0)
+
+            gcc_flags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{CSRC_DIR}"]
+            c1 = subprocess.run(["gcc", *gcc_flags, str(orig_c), "-o", str(orig_bin)], capture_output=True, text=True)
+            self.assertEqual(c1.returncode, 0, msg=c1.stderr)
+            c2 = subprocess.run(["gcc", *gcc_flags, str(lowered_c), "-o", str(lowered_bin)], capture_output=True, text=True)
+            self.assertEqual(c2.returncode, 0, msg=c2.stderr)
+
+            r1 = subprocess.run([str(orig_bin)], capture_output=True, text=True)
+            r2 = subprocess.run([str(lowered_bin)], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, r2.returncode)
+            self.assertEqual(r1.stdout, r2.stdout)
+            self.assertEqual(r2.returncode, 42)
+            self.assertEqual(r2.stdout.strip(), "exited=1 code=42")
 
 
 if __name__ == "__main__":
