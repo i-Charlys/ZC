@@ -477,6 +477,20 @@ def main(argv: list[str] | None = None) -> int:
         if cc_res.stderr:
             sys.stderr.write(cc_res.stderr)
 
+    # Optional Zword binary provenance check on the emitted lifted object file.
+    if os.environ.get("ZC_ZWORD_VERIFY", "0").strip() == "1" and os.path.isfile(output_obj):
+        try:
+            sys.path.insert(0, str(REPO_ROOT))
+            from zclang.zword_harvest import sweep_elf64_provenance
+
+            zw_sweep = sweep_elf64_provenance(Path(output_obj).read_bytes())
+            zw_fns = zw_sweep.get("functions", [])
+            record["zword_fn_count"] = len(zw_fns)
+            record["zword_complete_count"] = sum(1 for f in zw_fns if f.get("status") == "COMPLETE")
+            record["zword_partial_count"] = sum(1 for f in zw_fns if f.get("status") == "PARTIAL")
+        except Exception as exc:
+            record["zword_error"] = str(exc)
+
     record["status"] = "lifted"
     record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
     _append_log(record)

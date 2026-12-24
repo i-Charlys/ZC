@@ -2529,6 +2529,32 @@ def cmd_clean(argv: Sequence[str], *, prog: str = "zc") -> int:
         return err.exit_code
 
 
+def cache_target_zcm_interface(
+    cache_dir: Path,
+    module_name: str,
+    source_path: Path,
+    dep_paths: Sequence[Path] = (),
+    capsule_sha256: bytes = b"\x00" * 32,
+) -> dict[str, Any]:
+    """Store or hit a zero-copy `.zcm` incremental module interface cache entry."""
+    from zclang.cangjie_chir_opt import ZcmModule, ZcmModuleCache, ZcmSymbol, compute_module_fingerprint
+
+    src_bytes = Path(source_path).read_bytes()
+    dep_bytes = [Path(p).read_bytes() for p in dep_paths if Path(p).is_file()]
+    fp = compute_module_fingerprint(src_bytes, dep_bytes)
+    cache = ZcmModuleCache(Path(cache_dir))
+    cached = cache.load(module_name, fp, capsule_sha256=capsule_sha256)
+    if cached is not None:
+        return {"hit": True, "fingerprint_hex": fp.hex(), "symbol_count": len(cached.symbols)}
+    mod = ZcmModule(
+        source_sha256=fp,
+        capsule_sha256=capsule_sha256,
+        symbols=[ZcmSymbol(name=module_name, flags=0, type_id=0)],
+    )
+    out_path = cache.store(module_name, mod)
+    return {"hit": False, "fingerprint_hex": fp.hex(), "path": str(out_path), "symbol_count": len(mod.symbols)}
+
+
 __all__ = [
     "parse_toml",
     "_parse_toml_fallback",
@@ -2542,6 +2568,7 @@ __all__ = [
     "TestOutcome",
     "test_project",
     "clean_project",
+    "cache_target_zcm_interface",
     "cmd_init",
     "cmd_build",
     "cmd_run",

@@ -5468,10 +5468,11 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
     p_smp.add_argument("--fib-n", type=int, default=10, dest="fib_n")
     p_smp.add_argument("--mod", type=int, default=998244353, dest="mod_val")
 
-    p_opt = sp.add_parser("optimize", help="Run Souper BV, NetKAT policy, Highway SIMD target selection, and silicon dialects")
+    p_opt = sp.add_parser("optimize", help="Run Souper BV, NetKAT policy, Highway SIMD target selection, self-superoptimizer, and silicon dialects")
     p_opt.add_argument("--demo", action="store_true")
     p_opt.add_argument("--souper-shift", type=int, default=3, dest="souper_shift")
     p_opt.add_argument("--arch", default="", help="Override host arch for Highway SIMD target selection")
+    p_opt.add_argument("--superopt-word", default="S,S,X,S", dest="superopt_word", help="Comma-separated 2x2 generator word for BFS projective superoptimization")
 
     p_trn = sp.add_parser("tournament", help="Discover native backends and rank deterministically via exact Q20 NNUE")
     p_trn.add_argument("--check", action="store_true")
@@ -5530,6 +5531,19 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
         dialect_names = sorted(str(f) for f in getattr(dialects, "loaded_files", ()))
         silicon_op_count = len(getattr(dialects, "silicon_ops", {}))
 
+        # 5. Projective algebraic BFS self-superoptimization (zero floats / exact mod p)
+        from zclang.self_superoptimizer import fmt_proj, superoptimize_word
+
+        sup_mod = 998244353
+        sup_gens = {
+            "S": ((1, 1), (0, 1)),
+            "X": ((0, 1), (1, 0)),
+            "Z": ((1, 0), (0, sup_mod - 1)),
+        }
+        raw_word = [tok.strip() for tok in ns.superopt_word.split(",") if tok.strip()]
+        valid_word = [tok for tok in raw_word if tok in sup_gens] or ["S", "S", "X", "S"]
+        sup_scalar, sup_min_word, sup_explored = superoptimize_word(sup_gens, valid_word, max_depth=4, mod=sup_mod)
+
         print(json.dumps({
             "ok": True,
             "souper": {
@@ -5544,6 +5558,12 @@ def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
             "highway": {
                 "arch": arch,
                 "selected_target": getattr(selected_target, "name", str(selected_target)),
+            },
+            "self_superoptimizer": {
+                "input_word": valid_word,
+                "minimal_word": sup_min_word,
+                "formatted": fmt_proj(sup_scalar, sup_min_word, sup_mod),
+                "states_explored": sup_explored,
             },
             "silicon_dialects": {
                 "count": len(dialect_names),
@@ -6025,6 +6045,28 @@ def cmd_zcm(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def cmd_posix(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """POSIX zero-syscall escape-analysis catalog & classification CLI:
+      zc posix catalog
+    """
+    from zclang.posix_escape_lowering import POSIX_SYSCALL_CATALOG, posix_catalog_summary
+
+    parser = argparse.ArgumentParser(prog=f"{prog} posix", description="Inspect POSIX.1-2017 zero-syscall lowering catalog.")
+    sp = parser.add_subparsers(dest="posix_cmd", required=True)
+    sp.add_parser("catalog", help="Print POSIX_SYSCALL_CATALOG and tier summary as JSON")
+    try:
+        ns = parser.parse_args(list(argv))
+    except SystemExit as exc:
+        return EXIT_OK if exc.code == 0 else EXIT_CLI_IO
+    if ns.posix_cmd == "catalog":
+        print(json.dumps({
+            "summary": posix_catalog_summary(),
+            "catalog": dict(sorted(POSIX_SYSCALL_CATALOG.items())),
+        }, indent=2, sort_keys=True))
+        return EXIT_OK
+    return EXIT_CLI_IO
+
+
 def cmd_zword(argv: Sequence[str], *, prog: str = "zc") -> int:
     """Binary reverse-engineering & concrete execution-verification engines (`zc zword`)."""
     from zclang.zword_harvest import (
@@ -6192,6 +6234,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_zcm(raw_argv[1:], prog=cli_prog)
         if sub == "zword":
             return cmd_zword(raw_argv[1:], prog=cli_prog)
+        if sub == "posix":
+            return cmd_posix(raw_argv[1:], prog=cli_prog)
         if sub == "inspect":
             return cmd_inspect(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
@@ -6448,5 +6492,6 @@ __all__ = [
     "cmd_capsule",
     "cmd_zcm",
     "cmd_zword",
+    "cmd_posix",
     "main",
 ]
