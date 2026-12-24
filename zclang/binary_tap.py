@@ -153,6 +153,7 @@ class ElfSection:
     sh_size: int
     sh_link: int
     sh_entsize: int
+    sh_flags: int = 0
 
 
 @dataclass(frozen=True)
@@ -196,25 +197,25 @@ def parse_elf64(data: bytes) -> Elf64Image:
     e_shstrndx = struct.unpack_from("<H", data, 62)[0]
     arch = "aarch64" if e_machine == EM_AARCH64 else ("x86_64" if e_machine == EM_X86_64 else f"em_{e_machine}")
 
-    raw_secs: List[Tuple[int, int, int, int, int, int, int]] = []
+    raw_secs: List[Tuple[int, int, int, int, int, int, int, int]] = []
     if e_shoff > 0 and e_shentsize >= 64 and e_shnum > 0:
         for i in range(e_shnum):
             off = e_shoff + i * e_shentsize
             if off + 64 > len(data):
                 break
-            sh_name, sh_type, _sh_flags, sh_addr, sh_offset, sh_size, sh_link, _sh_info, _sh_align, sh_entsize = (
+            sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, _sh_info, _sh_align, sh_entsize = (
                 struct.unpack_from("<IIQQQQIIQQ", data, off)
             )
-            raw_secs.append((sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_entsize))
+            raw_secs.append((sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_entsize))
 
     shstr = b""
     if 0 <= e_shstrndx < len(raw_secs):
-        _n, _t, _a, s_off, s_sz, _l, _e = raw_secs[e_shstrndx]
+        _n, _t, _f, _a, s_off, s_sz, _l, _e = raw_secs[e_shstrndx]
         if s_off + s_sz <= len(data):
             shstr = data[s_off : s_off + s_sz]
 
     sections: List[ElfSection] = []
-    for sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_entsize in raw_secs:
+    for sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_entsize in raw_secs:
         sections.append(
             ElfSection(
                 name=_read_cstr(shstr, sh_name),
@@ -224,6 +225,7 @@ def parse_elf64(data: bytes) -> Elf64Image:
                 sh_size=sh_size,
                 sh_link=sh_link,
                 sh_entsize=sh_entsize,
+                sh_flags=sh_flags,
             )
         )
 
@@ -396,10 +398,31 @@ def decode_a64_insn(raw: int, file_off: int = 0, vaddr: int = 0) -> A64Insn:
     if w == 0xD5033BBF:
         return A64Insn(file_off, vaddr, w, "dmb_ish")
 
-    # B (unconditional)
+    # B / BL (unconditional)
     if (w & 0xFC000000) == 0x14000000:
         off = _sign_ext(w & 0x3FFFFFF, 26) * 4
         return A64Insn(file_off, vaddr, w, "b", imm=off, target_vaddr=vaddr + off)
+    if (w & 0xFC000000) == 0x94000000:
+        off = _sign_ext(w & 0x3FFFFFF, 26) * 4
+        return A64Insn(file_off, vaddr, w, "bl", imm=off, target_vaddr=vaddr + off)
+
+    # BR / BLR (indirect branch/call)
+    if (w & 0xFFFFFC1F) == 0xD61F0000:
+        return A64Insn(file_off, vaddr, w, "br", rn=rn)
+    if (w & 0xFFFFFC1F) == 0xD63F0000:
+        return A64Insn(file_off, vaddr, w, "blr", rn=rn)
+
+    # ADR / ADRP (PC-relative address reference)
+    if (w & 0x9F000000) == 0x10000000:
+        immlo = (w >> 29) & 3
+        immhi = (w >> 5) & 0x7FFFF
+        imm = _sign_ext((immhi << 2) | immlo, 21)
+        return A64Insn(file_off, vaddr, w, "adr", rd=rd, imm=imm, target_vaddr=vaddr + imm)
+    if (w & 0x9F000000) == 0x90000000:
+        immlo = (w >> 29) & 3
+        immhi = (w >> 5) & 0x7FFFF
+        imm = _sign_ext((immhi << 2) | immlo, 21) << 12
+        return A64Insn(file_off, vaddr, w, "adrp", rd=rd, imm=imm, target_vaddr=(vaddr & ~0xFFF) + imm)
 
     # B.cond
     if (w & 0xFF000010) == 0x54000000:
@@ -1514,6 +1537,11 @@ def decode_x86_64_stream(
             rel = _sign_ext(code[pos], 8)
             pos += 1
             out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "jmp", PROVEN_FACT, target_vaddr=base_vaddr + pos + rel))
+            continue
+        if op == 0xE8 and pos + 4 <= n:
+            rel = _to_s32(struct.unpack_from("<I", code, pos)[0])
+            pos += 4
+            out.append(X64Insn(fo, va, _x64_pack_raw(code, start, pos - start), pos - start, "call", PROVEN_FACT, target_vaddr=base_vaddr + pos + rel))
             continue
         if op == 0xE9 and pos + 4 <= n:
             rel = _to_s32(struct.unpack_from("<I", code, pos)[0])

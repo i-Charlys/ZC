@@ -6025,6 +6025,96 @@ def cmd_zcm(argv: Sequence[str], *, prog: str = "zc") -> int:
     return EXIT_OK
 
 
+def cmd_zword(argv: Sequence[str], *, prog: str = "zc") -> int:
+    """Binary reverse-engineering & concrete execution-verification engines (`zc zword`)."""
+    from zclang.zword_harvest import (
+        analyze_callee_effects,
+        diff_elf64_binaries,
+        emulate_elf64_function,
+        index_strings_and_sigs,
+        recover_jump_tables,
+        sweep_elf64_provenance,
+    )
+    from zclang.binary_tap import decode_a64_stream, decode_x86_64_stream
+
+    if not argv or argv[0] in ("-h", "--help"):
+        print(
+            f"usage: {prog} zword <inspect|diff|emulate|sigs> ...",
+            file=sys.stderr,
+        )
+        return EXIT_OK if argv else EXIT_CLI_IO
+
+    action = argv[0]
+    rest = list(argv[1:])
+
+    try:
+        if action == "inspect":
+            if len(rest) != 1:
+                print(f"usage: {prog} zword inspect <elf>", file=sys.stderr)
+                return EXIT_CLI_IO
+            data = Path(rest[0]).read_bytes()
+            sweep = sweep_elf64_provenance(data)
+            effects = analyze_callee_effects(sweep)
+            jump_tables: Dict[str, List[Dict[str, Any]]] = {}
+            arch = sweep["arch"]
+            for fn in sweep["functions"]:
+                fo = fn["file_off"]
+                sz = fn["size_bytes"]
+                raw = data[fo : fo + sz]
+                if arch == "aarch64":
+                    insns = decode_a64_stream(raw, base_file_off=fo, base_vaddr=fn["vaddr"])
+                elif arch == "x86_64":
+                    insns = decode_x86_64_stream(raw, base_file_off=fo, base_vaddr=fn["vaddr"])
+                else:
+                    insns = []
+                jts = recover_jump_tables(insns, arch)
+                if jts:
+                    jump_tables[fn["name"]] = jts
+            report = {
+                "effects": effects,
+                "jump_tables": jump_tables,
+                "sweep": sweep,
+            }
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return EXIT_OK
+
+        if action == "diff":
+            if len(rest) != 2:
+                print(f"usage: {prog} zword diff <elf_a> <elf_b>", file=sys.stderr)
+                return EXIT_CLI_IO
+            data_a = Path(rest[0]).read_bytes()
+            data_b = Path(rest[1]).read_bytes()
+            report = diff_elf64_binaries(data_a, data_b)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return EXIT_OK
+
+        if action == "emulate":
+            if len(rest) < 2:
+                print(f"usage: {prog} zword emulate <elf> <fn_name> [arg0 arg1 ...]", file=sys.stderr)
+                return EXIT_CLI_IO
+            data = Path(rest[0]).read_bytes()
+            fn_name = rest[1]
+            fn_args = [int(tok, 0) for tok in rest[2:]]
+            report = emulate_elf64_function(data, fn_name, fn_args)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return EXIT_OK
+
+        if action == "sigs":
+            if len(rest) != 1:
+                print(f"usage: {prog} zword sigs <elf>", file=sys.stderr)
+                return EXIT_CLI_IO
+            data = Path(rest[0]).read_bytes()
+            report = index_strings_and_sigs(data)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return EXIT_OK
+
+        print(f"{prog}: error: unknown zword subcommand `{action}`", file=sys.stderr)
+        return EXIT_CLI_IO
+    except (OSError, ValueError) as exc:
+        print(f"{prog}: error: {exc}", file=sys.stderr)
+        return EXIT_CLI_IO
+
+
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -6100,6 +6190,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_capsule(raw_argv[1:], prog=cli_prog)
         if sub == "zcm":
             return cmd_zcm(raw_argv[1:], prog=cli_prog)
+        if sub == "zword":
+            return cmd_zword(raw_argv[1:], prog=cli_prog)
         if sub == "inspect":
             return cmd_inspect(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
@@ -6355,5 +6447,6 @@ __all__ = [
     "cmd_audit",
     "cmd_capsule",
     "cmd_zcm",
+    "cmd_zword",
     "main",
 ]
