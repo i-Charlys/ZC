@@ -1,13 +1,19 @@
-// ZC Sovereign Clang AST Plugin (zc-sovereign)
+// ZC Sovereign Clang AST Plugin v2 (zc-sovereign)
 // Zero custom GNU C parser maintenance: runs directly inside Clang on the fully
 // typed, macro-expanded GNU C / Linux kernel AST (preserving __packed, __aligned,
 // asm goto, __typeof__, statement expressions, [lo ... hi], etc.).
 //
+// v2 capabilities:
+//   1. Real clang::Rewriter POSIX 0-syscall lowering when ZC_CLANG_REWRITE_OUT is set:
+//        - Non-escaping local `int fds[2];` + `pipe(fds)` -> `ZcPosixFastPipeBuf`
+//        - Isolated `pid_t pid = fork(); if (pid == 0) { ... _exit(expr); } ... waitpid(pid, &st, 0);`
+//          -> `ZcPosixFastFork` (`zc_ff_make_status`)
+//        - Automatically leaves any escaping/macro-expanded/unsupported call untouched!
+//   2. Hot-loop export to JSONL when ZC_CLANG_CAPSULE_OUT is set (ZcCapsule v3 candidates).
+//   3. Per-TU JSONL telemetry when ZC_CLANG_PLUGIN_LOG is set.
+//
 // Compatible with Clang 18 / 19 / 20.
 // Build: make (in tools/zc_clang_plugin/)
-// Use:
-//   ZC_CLANG_PLUGIN_LOG=/tmp/zc_ast.jsonl \
-//     clang -O2 -fplugin=./zc_clang_plugin.so -Xclang -add-plugin -Xclang zc-sovereign -c foo.c
 
 #include "clang/AST/AST.h"
 #include "clang/AST/ASTConsumer.h"
@@ -15,6 +21,9 @@
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
+#include "clang/Lex/Lexer.h"
+#include "clang/Rewrite/Core/Rewriter.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -65,6 +74,27 @@ static std::string jsonEscape(const std::string &s) {
     return out;
 }
 
+static std::string getSourceText(const clang::SourceRange &SR,
+                                 const clang::SourceManager &SM,
+                                 const clang::LangOptions &LO) {
+    if (SR.isInvalid()) return "";
+    if (SR.getBegin().isMacroID() || SR.getEnd().isMacroID()) return "";
+    clang::CharSourceRange CSR = clang::CharSourceRange::getTokenRange(SR);
+    bool Invalid = false;
+    llvm::StringRef Ref = clang::Lexer::getSourceText(CSR, SM, LO, &Invalid);
+    return Invalid ? "" : Ref.str();
+}
+
+static void appendFile(const char *Path, const std::string &Line) {
+    if (!Path || Path[0] == '\0') return;
+    int fd = ::open(Path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        ssize_t wr = ::write(fd, Line.data(), Line.size());
+        (void)wr;
+        ::close(fd);
+    }
+}
+
 struct TuStats {
     uint64_t functions = 0;
     uint64_t packed_structs = 0;
@@ -74,8 +104,11 @@ struct TuStats {
     uint64_t hot_loops = 0;
     uint64_t posix_pipes_proved = 0;
     uint64_t posix_pipes_fallback = 0;
+    uint64_t posix_pipes_rewritten = 0;
     uint64_t posix_forks_proved = 0;
     uint64_t posix_forks_fallback = 0;
+    uint64_t posix_forks_rewritten = 0;
+    uint64_t capsules_exported = 0;
 };
 
 static const clang::Expr *unwrap(const clang::Expr *E) {
@@ -99,6 +132,21 @@ static const clang::VarDecl *getBaseVarDecl(const clang::Expr *E) {
     return nullptr;
 }
 
+static bool getConstantArrayIndex(const clang::Expr *E,
+                                  const clang::VarDecl *Target,
+                                  clang::ASTContext &Ctx,
+                                  int64_t &OutIdx) {
+    E = unwrap(E);
+    const auto *ASE = llvm::dyn_cast_or_null<clang::ArraySubscriptExpr>(E);
+    if (!ASE) return false;
+    const auto *DRE = llvm::dyn_cast_or_null<clang::DeclRefExpr>(unwrap(ASE->getBase()));
+    if (!DRE || DRE->getDecl() != Target) return false;
+    auto Val = ASE->getIdx()->getIntegerConstantExpr(Ctx);
+    if (!Val.has_value()) return false;
+    OutIdx = Val->getExtValue();
+    return OutIdx == 0 || OutIdx == 1;
+}
+
 class HotLoopChecker : public clang::RecursiveASTVisitor<HotLoopChecker> {
 public:
     bool HasCallOrAsm = false;
@@ -109,11 +157,15 @@ public:
 
 class PipeEscapeVisitor : public clang::RecursiveASTVisitor<PipeEscapeVisitor> {
 public:
-    explicit PipeEscapeVisitor(const clang::VarDecl *PipeVar, const clang::CallExpr *InitCall)
-        : PipeVar_(PipeVar), InitCall_(InitCall) {}
+    explicit PipeEscapeVisitor(const clang::VarDecl *PipeVar,
+                               const clang::CallExpr *InitCall,
+                               clang::ASTContext &Ctx)
+        : PipeVar_(PipeVar), InitCall_(InitCall), Ctx_(Ctx) {}
 
     bool Escaped = false;
+    bool HasMacroUse = false;
     std::string Reason;
+    std::vector<clang::CallExpr *> RewriteCalls;
 
     bool VisitCallExpr(clang::CallExpr *CE) {
         if (CE == InitCall_ || Escaped) return true;
@@ -130,7 +182,6 @@ public:
         if (!UsesPipe) return true;
 
         if (CName == "read" || CName == "write" || CName == "close") {
-            // Valid only when pipe var appears strictly as fd arg 0.
             for (unsigned i = 1; i < CE->getNumArgs(); ++i) {
                 if (exprReferencesVar(CE->getArg(i))) {
                     Escaped = true;
@@ -138,6 +189,26 @@ public:
                     return false;
                 }
             }
+            int64_t idx = -1;
+            if (!getConstantArrayIndex(CE->getArg(0), PipeVar_, Ctx_, idx)) {
+                Escaped = true;
+                Reason = "non_constant_pipe_index";
+                return false;
+            }
+            if (CName == "read" && idx != 0) {
+                Escaped = true;
+                Reason = "read_from_write_end";
+                return false;
+            }
+            if (CName == "write" && idx != 1) {
+                Escaped = true;
+                Reason = "write_to_read_end";
+                return false;
+            }
+            if (CE->getBeginLoc().isMacroID() || CE->getEndLoc().isMacroID()) {
+                HasMacroUse = true;
+            }
+            RewriteCalls.push_back(CE);
             return true;
         }
         Escaped = true;
@@ -169,6 +240,7 @@ public:
 private:
     const clang::VarDecl *PipeVar_;
     const clang::CallExpr *InitCall_;
+    clang::ASTContext &Ctx_;
 
     bool exprReferencesVar(const clang::Expr *E) {
         struct RefFinder : clang::RecursiveASTVisitor<RefFinder> {
@@ -196,6 +268,7 @@ public:
     bool SawExit = false;
     std::string Reason;
     std::set<const clang::VarDecl *> LocalDecls;
+    clang::CallExpr *ExitCall = nullptr;
 
     bool VisitDeclStmt(clang::DeclStmt *DS) {
         for (clang::Decl *D : DS->decls()) {
@@ -217,6 +290,7 @@ public:
         std::string Name = Callee->getNameAsString();
         if (Name == "_exit" || Name == "exit" || Name == "_Exit") {
             SawExit = true;
+            ExitCall = CE;
             return true;
         }
         if (isForkSideEffectCall(Name)) {
@@ -272,28 +346,35 @@ public:
 
 class ZcSovereignVisitor : public clang::RecursiveASTVisitor<ZcSovereignVisitor> {
 public:
-    explicit ZcSovereignVisitor(clang::ASTContext &Ctx, TuStats &Stats)
-        : Ctx_(Ctx), SM_(Ctx.getSourceManager()), Stats_(Stats) {}
+    explicit ZcSovereignVisitor(clang::ASTContext &Ctx,
+                                TuStats &Stats,
+                                clang::Rewriter *RW,
+                                const std::string &TuName,
+                                const char *CapsuleLog)
+        : Ctx_(Ctx),
+          SM_(Ctx.getSourceManager()),
+          LO_(Ctx.getLangOpts()),
+          Stats_(Stats),
+          RW_(RW),
+          TuName_(TuName),
+          CapsuleLog_(CapsuleLog) {}
+
+    bool NeedFastPipeHeader = false;
+    bool NeedFastForkHeader = false;
 
     bool VisitRecordDecl(clang::RecordDecl *RD) {
         if (!RD->isCompleteDefinition() || SM_.isInSystemHeader(RD->getLocation())) {
             return true;
         }
-        if (RD->hasAttr<clang::PackedAttr>()) {
-            Stats_.packed_structs++;
-        }
-        if (RD->hasAttr<clang::AlignedAttr>()) {
-            Stats_.aligned_structs++;
-        }
+        if (RD->hasAttr<clang::PackedAttr>()) Stats_.packed_structs++;
+        if (RD->hasAttr<clang::AlignedAttr>()) Stats_.aligned_structs++;
         return true;
     }
 
     bool VisitGCCAsmStmt(clang::GCCAsmStmt *AS) {
         if (SM_.isInSystemHeader(AS->getAsmLoc())) return true;
         Stats_.asm_stmts++;
-        if (AS->getNumLabels() > 0) {
-            Stats_.asm_goto_stmts++;
-        }
+        if (AS->getNumLabels() > 0) Stats_.asm_goto_stmts++;
         return true;
     }
 
@@ -304,6 +385,19 @@ public:
             HC.TraverseStmt(FS->getBody());
             if (!HC.HasCallOrAsm && FS->getCond() && FS->getInc()) {
                 Stats_.hot_loops++;
+                if (CapsuleLog_ && CapsuleLog_[0] != '\0') {
+                    unsigned Line = SM_.getSpellingLineNumber(FS->getForLoc());
+                    std::string Snippet = getSourceText(FS->getSourceRange(), SM_, LO_);
+                    if (Snippet.size() > 240) Snippet.resize(240);
+                    std::ostringstream oss;
+                    oss << "{\"tu\":\"" << jsonEscape(TuName_) << "\""
+                        << ",\"function\":\"" << jsonEscape(CurrentFn_) << "\""
+                        << ",\"line\":" << Line
+                        << ",\"snippet\":\"" << jsonEscape(Snippet) << "\""
+                        << "}\n";
+                    appendFile(CapsuleLog_, oss.str());
+                    Stats_.capsules_exported++;
+                }
             }
         }
         return true;
@@ -313,53 +407,127 @@ public:
         if (!FD->hasBody() || !FD->isThisDeclarationADefinition()) return true;
         if (SM_.isInSystemHeader(FD->getLocation())) return true;
         Stats_.functions++;
-
-        // Inspect pipe() and fork() patterns inside this function body.
+        std::string PrevFn = CurrentFn_;
+        CurrentFn_ = FD->getNameAsString();
         analyzePosixPatterns(FD);
+        CurrentFn_ = PrevFn;
         return true;
     }
 
 private:
     clang::ASTContext &Ctx_;
     clang::SourceManager &SM_;
+    const clang::LangOptions &LO_;
     TuStats &Stats_;
+    clang::Rewriter *RW_;
+    std::string TuName_;
+    const char *CapsuleLog_;
+    std::string CurrentFn_;
 
     void analyzePosixPatterns(clang::FunctionDecl *FD) {
-        struct CallCollector : clang::RecursiveASTVisitor<CallCollector> {
+        struct Collector : clang::RecursiveASTVisitor<Collector> {
             std::vector<clang::CallExpr *> Pipes;
             std::vector<clang::CallExpr *> Forks;
+            std::vector<clang::CallExpr *> Waits;
             std::vector<clang::IfStmt *> Ifs;
+            std::vector<clang::DeclStmt *> DeclStmts;
             bool VisitCallExpr(clang::CallExpr *CE) {
                 if (const clang::FunctionDecl *C = CE->getDirectCallee()) {
                     std::string N = C->getNameAsString();
                     if (N == "pipe" && CE->getNumArgs() == 1) Pipes.push_back(CE);
                     else if (N == "fork" && CE->getNumArgs() == 0) Forks.push_back(CE);
+                    else if (N == "waitpid" && CE->getNumArgs() == 3) Waits.push_back(CE);
                 }
                 return true;
             }
-            bool VisitIfStmt(clang::IfStmt *IS) {
-                Ifs.push_back(IS);
-                return true;
-            }
+            bool VisitIfStmt(clang::IfStmt *IS) { Ifs.push_back(IS); return true; }
+            bool VisitDeclStmt(clang::DeclStmt *DS) { DeclStmts.push_back(DS); return true; }
         } CC;
         CC.TraverseStmt(FD->getBody());
 
+        // 1. POSIX pipe() analysis & real clang::Rewriter lowering
         for (clang::CallExpr *PE : CC.Pipes) {
             const clang::VarDecl *VD = getBaseVarDecl(PE->getArg(0));
             if (!VD || VD->hasGlobalStorage()) {
                 Stats_.posix_pipes_fallback++;
                 continue;
             }
-            PipeEscapeVisitor PV(VD, PE);
+            PipeEscapeVisitor PV(VD, PE, Ctx_);
             PV.TraverseStmt(FD->getBody());
-            if (PV.Escaped) Stats_.posix_pipes_fallback++;
-            else Stats_.posix_pipes_proved++;
+            if (PV.Escaped) {
+                Stats_.posix_pipes_fallback++;
+                continue;
+            }
+            Stats_.posix_pipes_proved++;
+
+            if (RW_ && !PV.HasMacroUse &&
+                !PE->getBeginLoc().isMacroID() &&
+                SM_.isWrittenInMainFile(PE->getBeginLoc()) &&
+                SM_.isWrittenInMainFile(VD->getLocation())) {
+                clang::DeclStmt *PipeDS = nullptr;
+                for (clang::DeclStmt *DS : CC.DeclStmts) {
+                    if (DS->isSingleDecl() && DS->getSingleDecl() == VD) {
+                        PipeDS = DS;
+                        break;
+                    }
+                }
+                if (PipeDS && !PipeDS->getBeginLoc().isMacroID()) {
+                    std::string WrapperName = "__zc_fp_" + VD->getNameAsString();
+                    bool allOk = true;
+                    for (clang::CallExpr *CE : PV.RewriteCalls) {
+                        const clang::FunctionDecl *C = CE->getDirectCallee();
+                        std::string N = C ? C->getNameAsString() : "";
+                        if (N == "read" || N == "write") {
+                            std::string A1 = getSourceText(CE->getArg(1)->getSourceRange(), SM_, LO_);
+                            std::string A2 = getSourceText(CE->getArg(2)->getSourceRange(), SM_, LO_);
+                            if (A1.empty() || A2.empty()) { allOk = false; break; }
+                        }
+                    }
+                    if (allOk) {
+                        RW_->ReplaceText(
+                            PipeDS->getSourceRange(),
+                            "ZcPosixFastPipeBuf " + WrapperName + ";");
+                        RW_->ReplaceText(
+                            PE->getSourceRange(),
+                            "zc_fp_buf_init(&" + WrapperName + ", false)");
+                        for (clang::CallExpr *CE : PV.RewriteCalls) {
+                            const clang::FunctionDecl *C = CE->getDirectCallee();
+                            std::string N = C->getNameAsString();
+                            int64_t idx = -1;
+                            getConstantArrayIndex(CE->getArg(0), VD, Ctx_, idx);
+                            if (N == "write") {
+                                std::string A1 = getSourceText(CE->getArg(1)->getSourceRange(), SM_, LO_);
+                                std::string A2 = getSourceText(CE->getArg(2)->getSourceRange(), SM_, LO_);
+                                RW_->ReplaceText(
+                                    CE->getSourceRange(),
+                                    "zc_fp_buf_write(&" + WrapperName + ", " + A1 + ", " + A2 + ")");
+                            } else if (N == "read") {
+                                std::string A1 = getSourceText(CE->getArg(1)->getSourceRange(), SM_, LO_);
+                                std::string A2 = getSourceText(CE->getArg(2)->getSourceRange(), SM_, LO_);
+                                RW_->ReplaceText(
+                                    CE->getSourceRange(),
+                                    "zc_fp_buf_read(&" + WrapperName + ", " + A1 + ", " + A2 + ")");
+                            } else if (N == "close") {
+                                std::string CloseFn = (idx == 0) ? "zc_fp_buf_close_read" : "zc_fp_buf_close_write";
+                                RW_->ReplaceText(
+                                    CE->getSourceRange(),
+                                    CloseFn + "(&" + WrapperName + ")");
+                            }
+                        }
+                        NeedFastPipeHeader = true;
+                        Stats_.posix_pipes_rewritten++;
+                    }
+                }
+            }
         }
 
+        // 2. POSIX isolated fork() + _exit() + waitpid() analysis & real clang::Rewriter lowering
         for (clang::CallExpr *FE : CC.Forks) {
-            (void)FE;
-            // Match `if (pid == 0) { ... }` child branch inside the same function.
-            bool matched = false;
+            clang::IfStmt *MatchedIf = nullptr;
+            std::string ChildExitExpr;
+            bool Proved = false;
+            clang::CallExpr *ExitCE = nullptr;
+
             for (clang::IfStmt *IS : CC.Ifs) {
                 const clang::Expr *Cond = unwrap(IS->getCond());
                 const auto *BO = llvm::dyn_cast_or_null<clang::BinaryOperator>(Cond);
@@ -371,13 +539,57 @@ private:
                 if (!rhsZero && !lhsZero) continue;
                 ForkIsolationVisitor FV;
                 FV.TraverseStmt(IS->getThen());
-                matched = true;
-                if (FV.Isolated && FV.SawExit) Stats_.posix_forks_proved++;
-                else Stats_.posix_forks_fallback++;
+                MatchedIf = IS;
+                if (FV.Isolated && FV.SawExit) {
+                    Proved = true;
+                    ExitCE = FV.ExitCall;
+                    if (ExitCE && ExitCE->getNumArgs() == 1) {
+                        ChildExitExpr = getSourceText(ExitCE->getArg(0)->getSourceRange(), SM_, LO_);
+                    }
+                }
                 break;
             }
-            if (!matched) {
+
+            if (!Proved) {
                 Stats_.posix_forks_fallback++;
+                continue;
+            }
+            Stats_.posix_forks_proved++;
+
+            if (RW_ && MatchedIf && ExitCE && !ChildExitExpr.empty() &&
+                !FE->getBeginLoc().isMacroID() &&
+                !MatchedIf->getBeginLoc().isMacroID() &&
+                SM_.isWrittenInMainFile(FE->getBeginLoc()) &&
+                SM_.isWrittenInMainFile(MatchedIf->getBeginLoc()) &&
+                !MatchedIf->getElse() &&
+                CC.Waits.size() == 1) {
+                clang::CallExpr *WC = CC.Waits[0];
+                if (!WC->getBeginLoc().isMacroID() && SM_.isWrittenInMainFile(WC->getBeginLoc())) {
+                    std::string StatusPtr = getSourceText(WC->getArg(1)->getSourceRange(), SM_, LO_);
+                    std::string BodyText = getSourceText(MatchedIf->getThen()->getSourceRange(), SM_, LO_);
+                    if (!StatusPtr.empty() && !BodyText.empty() &&
+                        BodyText.front() == '{' && BodyText.back() == '}') {
+                        std::string StatusStore = "__zc_ff_st_" + std::to_string(Stats_.posix_forks_rewritten);
+                        std::string InlineBlock =
+                            "int " + StatusStore + " = 0; { " +
+                            BodyText.substr(1, BodyText.size() - 2);
+                        std::string ExitOrig = getSourceText(ExitCE->getSourceRange(), SM_, LO_);
+                        size_t pos = InlineBlock.find(ExitOrig);
+                        if (pos != std::string::npos) {
+                            InlineBlock.replace(
+                                pos, ExitOrig.size(),
+                                StatusStore + " = zc_ff_make_status(" + ChildExitExpr + ")");
+                            InlineBlock += " }";
+                            RW_->ReplaceText(FE->getSourceRange(), "((pid_t)1001)");
+                            RW_->ReplaceText(MatchedIf->getSourceRange(), InlineBlock);
+                            RW_->ReplaceText(
+                                WC->getSourceRange(),
+                                "((*(" + StatusPtr + ") = " + StatusStore + "), ((pid_t)1001))");
+                            NeedFastForkHeader = true;
+                            Stats_.posix_forks_rewritten++;
+                        }
+                    }
+                }
             }
         }
     }
@@ -389,41 +601,66 @@ public:
         : CI_(CI), Start_(std::chrono::steady_clock::now()) {}
 
     void HandleTranslationUnit(clang::ASTContext &Ctx) override {
-        TuStats Stats;
-        ZcSovereignVisitor V(Ctx, Stats);
-        V.TraverseDecl(Ctx.getTranslationUnitDecl());
-
-        auto End = std::chrono::steady_clock::now();
-        double ElapsedMs = std::chrono::duration<double, std::milli>(End - Start_).count();
-
+        const char *RewriteOut = std::getenv("ZC_CLANG_REWRITE_OUT");
+        const char *CapsuleLog = std::getenv("ZC_CLANG_CAPSULE_OUT");
         const char *LogPath = std::getenv("ZC_CLANG_PLUGIN_LOG");
-        if (!LogPath || LogPath[0] == '\0') return;
 
         std::string TuName;
         auto &FE = CI_.getFrontendOpts();
-        if (!FE.Inputs.empty()) {
-            TuName = FE.Inputs[0].getFile().str();
+        if (!FE.Inputs.empty()) TuName = FE.Inputs[0].getFile().str();
+
+        clang::Rewriter RW;
+        clang::Rewriter *RWPtr = nullptr;
+        if (RewriteOut && RewriteOut[0] != '\0') {
+            RW.setSourceMgr(Ctx.getSourceManager(), Ctx.getLangOpts());
+            RWPtr = &RW;
         }
-        std::ostringstream oss;
-        oss << "{\"tu\":\"" << jsonEscape(TuName) << "\""
-            << ",\"elapsed_ms\":" << static_cast<long long>(ElapsedMs * 100.0) / 100.0
-            << ",\"functions\":" << Stats.functions
-            << ",\"packed_structs\":" << Stats.packed_structs
-            << ",\"aligned_structs\":" << Stats.aligned_structs
-            << ",\"asm_stmts\":" << Stats.asm_stmts
-            << ",\"asm_goto_stmts\":" << Stats.asm_goto_stmts
-            << ",\"hot_loops\":" << Stats.hot_loops
-            << ",\"posix_pipes_proved\":" << Stats.posix_pipes_proved
-            << ",\"posix_pipes_fallback\":" << Stats.posix_pipes_fallback
-            << ",\"posix_forks_proved\":" << Stats.posix_forks_proved
-            << ",\"posix_forks_fallback\":" << Stats.posix_forks_fallback
-            << "}\n";
-        std::string Line = oss.str();
-        int fd = ::open(LogPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd >= 0) {
-            ssize_t wr = ::write(fd, Line.data(), Line.size());
-            (void)wr;
-            ::close(fd);
+
+        TuStats Stats;
+        ZcSovereignVisitor V(Ctx, Stats, RWPtr, TuName, CapsuleLog);
+        V.TraverseDecl(Ctx.getTranslationUnitDecl());
+
+        if (RWPtr && (Stats.posix_pipes_rewritten > 0 || Stats.posix_forks_rewritten > 0)) {
+            clang::SourceManager &SM = Ctx.getSourceManager();
+            clang::FileID MainID = SM.getMainFileID();
+            std::string HeaderPre;
+            if (V.NeedFastPipeHeader) HeaderPre += "#include \"zc_posix_fastpipe.h\"\n";
+            if (V.NeedFastForkHeader) HeaderPre += "#include \"zc_posix_fastfork.h\"\n";
+            if (!HeaderPre.empty()) {
+                RW.InsertTextBefore(SM.getLocForStartOfFile(MainID), HeaderPre);
+            }
+            const clang::RewriteBuffer *Buf = RW.getRewriteBufferFor(MainID);
+            if (Buf) {
+                std::error_code EC;
+                llvm::raw_fd_ostream OS(RewriteOut, EC);
+                if (!EC) {
+                    Buf->write(OS);
+                    OS.flush();
+                }
+            }
+        }
+
+        if (LogPath && LogPath[0] != '\0') {
+            auto End = std::chrono::steady_clock::now();
+            double ElapsedMs = std::chrono::duration<double, std::milli>(End - Start_).count();
+            std::ostringstream oss;
+            oss << "{\"tu\":\"" << jsonEscape(TuName) << "\""
+                << ",\"elapsed_ms\":" << static_cast<long long>(ElapsedMs * 100.0) / 100.0
+                << ",\"functions\":" << Stats.functions
+                << ",\"packed_structs\":" << Stats.packed_structs
+                << ",\"aligned_structs\":" << Stats.aligned_structs
+                << ",\"asm_stmts\":" << Stats.asm_stmts
+                << ",\"asm_goto_stmts\":" << Stats.asm_goto_stmts
+                << ",\"hot_loops\":" << Stats.hot_loops
+                << ",\"capsules_exported\":" << Stats.capsules_exported
+                << ",\"posix_pipes_proved\":" << Stats.posix_pipes_proved
+                << ",\"posix_pipes_fallback\":" << Stats.posix_pipes_fallback
+                << ",\"posix_pipes_rewritten\":" << Stats.posix_pipes_rewritten
+                << ",\"posix_forks_proved\":" << Stats.posix_forks_proved
+                << ",\"posix_forks_fallback\":" << Stats.posix_forks_fallback
+                << ",\"posix_forks_rewritten\":" << Stats.posix_forks_rewritten
+                << "}\n";
+            appendFile(LogPath, oss.str());
         }
     }
 
@@ -452,4 +689,4 @@ protected:
 } // namespace
 
 static clang::FrontendPluginRegistry::Add<ZcSovereignPluginAction>
-    X("zc-sovereign", "ZC Sovereign AST analysis, POSIX escape lowering & capsule telemetry");
+    X("zc-sovereign", "ZC Sovereign v2 AST rewriter (POSIX 0-syscall + ZcCapsule v3 export)");

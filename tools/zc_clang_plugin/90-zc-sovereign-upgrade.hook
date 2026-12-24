@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux-cachyos*
+Target = linux*
+
+[Action]
+Description = ZC Sovereign: re-analyze/rewrite tracked C units with automatic extern "C" fallback...
+When = PostTransaction
+NeedsTargets
+Exec = /usr/local/bin/zc-pacman-upgrade-hook

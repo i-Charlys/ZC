@@ -1,0 +1,137 @@
+{
+  "clang_version": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+  "cachyos_sha": "671807e559481f8d0f545fc4db57987c3b702c7d",
+  "plugin_build_sec": 80.78,
+  "plugin_bytes": 1896312,
+  "userland_v2": {
+    "parity_stdout": "PARITY pipe_sum=200010000 fork_sum=8600 esc_p=7 esc_f=0",
+    "timing_plain": {
+      "pipe_ns": 12842461,
+      "fork_ns": 42101857
+    },
+    "timing_zc_v2": {
+      "pipe_ns": 281624,
+      "fork_ns": 54
+    },
+    "pipe_speedup": 45.6,
+    "fork_speedup": 779664.02,
+    "plugin_stats": {
+      "aligned_structs": 0,
+      "asm_goto_stmts": 0,
+      "asm_stmts": 0,
+      "capsules_exported": 0,
+      "elapsed_ms": 59.64,
+      "functions": 6,
+      "hot_loops": 0,
+      "packed_structs": 0,
+      "posix_forks_fallback": 1,
+      "posix_forks_proved": 1,
+      "posix_forks_rewritten": 1,
+      "posix_pipes_fallback": 1,
+      "posix_pipes_proved": 1,
+      "posix_pipes_rewritten": 1,
+      "tu": "/tmp/zc_plugin_v2/userland_v2_bench.c"
+    }
+  },
+  "fallback_extern_c_test": {
+    "elapsed_ms": 76.9,
+    "real_clang": "clang",
+    "reason": "forced_fallback_test",
+    "status": "fallback_extern_c",
+    "tu": "/tmp/zc_plugin_v2/userland_v2_bench.c"
+  },
+  "pacman_hook_test": {
+    "packages_upgraded": [
+      "linux-cachyos",
+      "linux-cachyos-headers"
+    ],
+    "targets_processed": 1,
+    "rewritten_zc": 1,
+    "fallback_extern_c": 0
+  },
+  "kernel_totals": {
+    "tus_tested": 14,
+    "tus_passed": 14,
+    "functions": 59644,
+    "packed_structs": 378,
+    "aligned_structs": 535,
+    "asm_stmts": 6681,
+    "asm_goto_stmts": 11,
+    "hot_loops": 133,
+    "capsules_exported_jsonl_lines": 133,
+    "total_plugin_ms": 19947.49
+  },
+  "kernel_tus": [
+    {
+      "tu": "lib/math/gcd.o",
+      "ok": true,
+      "wall_ms": 6234.4
+    },
+    {
+      "tu": "lib/bsearch.o",
+      "ok": true,
+      "wall_ms": 2802.7
+    },
+    {
+      "tu": "lib/sort.o",
+      "ok": true,
+      "wall_ms": 1870.0
+    },
+    {
+      "tu": "lib/rbtree.o",
+      "ok": true,
+      "wall_ms": 2049.4
+    },
+    {
+      "tu": "lib/string.o",
+      "ok": true,
+      "wall_ms": 1959.6
+    },
+    {
+      "tu": "lib/kfifo.o",
+      "ok": true,
+      "wall_ms": 3024.2
+    },
+    {
+      "tu": "lib/hexdump.o",
+      "ok": true,
+      "wall_ms": 2423.4
+    },
+    {
+      "tu": "lib/crc32.o",
+      "ok": true,
+      "wall_ms": 2585.2
+    },
+    {
+      "tu": "mm/page_alloc.o",
+      "ok": true,
+      "wall_ms": 3817.8
+    },
+    {
+      "tu": "mm/vmscan.o",
+      "ok": true,
+      "wall_ms": 4138.5
+    },
+    {
+      "tu": "kernel/sched/core.o",
+      "ok": true,
+      "wall_ms": 4852.8
+    },
+    {
+      "tu": "kernel/sched/fair.o",
+      "ok": true,
+      "wall_ms": 4232.3
+    },
+    {
+      "tu": "fs/dcache.o",
+      "ok": true,
+      "wall_ms": 3413.7
+    },
+    {
+      "tu": "fs/ext4/inode.o",
+      "ok": true,
+      "wall_ms": 5572.7
+    }
+  ],
+  "total_sec": 302.15
+}

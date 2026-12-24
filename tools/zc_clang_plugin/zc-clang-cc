@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Drop-in Clang compiler wrapper for Arch/CachyOS (`pacman`, `makepkg`, DKMS, Kbuild).
+
+Runs `zc_clang_plugin.so` (v2) to rewrite proved non-escaping POSIX calls to
+0-syscall ZC Data Plane (`ZcPosixFastPipeBuf`, `ZcPosixFastFork`) and export
+hot-loop candidates for `ZcCapsule v3`.
+
+AUTOMATIC `extern "C"` FALLBACK:
+  If the plugin fails, produces no rewrite, emits C that fails to compile,
+  or `ZC_FORCE_FALLBACK_TEST=1` is set, this wrapper immediately compiles the
+  untouched original `.c` file with native `clang` and logs `status="fallback_extern_c"`.
+  It never breaks a valid C build or `pacman` upgrade.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_DEFAULT_PLUGIN = _SCRIPT_DIR / "zc_clang_plugin.so"
+_DEFAULT_CSRC = _SCRIPT_DIR.parent.parent / "csrc"
+
+_PROBE_FLAGS = frozenset({
+    "-v", "--version", "-dumpversion", "-dumpfullversion", "-dumpmachine",
+    "-E", "-S", "-M", "-MM",
+})
+
+_FLAGS_WITH_ARG = frozenset({
+    "-o", "-I", "-isystem", "-iquote", "-D", "-U", "-x", "-MF", "-MT", "-MQ",
+    "-include", "-imacros", "-target", "-L", "-l",
+})
+
+
+def _real_clang() -> list[str]:
+    raw = os.environ.get("REAL_CLANG", "clang").strip()
+    return shlex.split(raw) if raw else ["clang"]
+
+
+def _exec_passthrough(args: list[str]) -> int:
+    cc = _real_clang()
+    os.execvp(cc[0], cc + args)
+    return 127
+
+
+def _find_c_source(args: list[str]) -> str | None:
+    src: str | None = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in _FLAGS_WITH_ARG:
+            i += 2
+            continue
+        if a == "-" or a == "/dev/null":
+            return None
+        if a.endswith(".c") and os.path.isfile(a):
+            if src is not None:
+                return None  # Multi-source invocation: passthrough safely.
+            src = a
+        i += 1
+    return src
+
+
+def _replace_source(args: list[str], old_src: str, new_src: str) -> list[str]:
+    return [new_src if a == old_src else a for a in args]
+
+
+def _append_log(record: dict[str, object]) -> None:
+    log_path = os.environ.get("ZC_CLANG_CC_LOG", "").strip()
+    if not log_path:
+        return
+    try:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or any(a in _PROBE_FLAGS for a in args):
+        return _exec_passthrough(args)
+
+    src = _find_c_source(args)
+    if src is None:
+        return _exec_passthrough(args)
+
+    t0 = time.monotonic()
+    cc = _real_clang()
+    plugin_so = Path(os.environ.get("ZC_CLANG_PLUGIN_SO", str(_DEFAULT_PLUGIN)))
+    csrc_dir = Path(os.environ.get("ZC_CSRC_DIR", str(_DEFAULT_CSRC)))
+    record: dict[str, object] = {"tu": src, "real_clang": " ".join(cc)}
+
+    if os.environ.get("ZC_FORCE_FALLBACK_TEST", "0").strip() == "1":
+        res = subprocess.run(cc + args)
+        record["status"] = "fallback_extern_c"
+        record["reason"] = "forced_fallback_test"
+        record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+        _append_log(record)
+        return res.returncode
+
+    if not plugin_so.is_file():
+        res = subprocess.run(cc + args)
+        record["status"] = "fallback_extern_c"
+        record["reason"] = "plugin_so_missing"
+        record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+        _append_log(record)
+        return res.returncode
+
+    with tempfile.TemporaryDirectory(prefix="zc_clang_cc_") as td:
+        rewrite_c = Path(td) / "rewritten.c"
+        plugin_log = Path(td) / "plugin.jsonl"
+        env = os.environ.copy()
+        env["ZC_CLANG_REWRITE_OUT"] = str(rewrite_c)
+        env["ZC_CLANG_PLUGIN_LOG"] = str(plugin_log)
+        capsule_out = os.environ.get("ZC_CLANG_CAPSULE_OUT", "").strip()
+        if capsule_out:
+            env["ZC_CLANG_CAPSULE_OUT"] = capsule_out
+
+        plugin_args = [
+            f"-fplugin={plugin_so}",
+            "-Xclang", "-add-plugin", "-Xclang", "zc-sovereign",
+        ]
+        p_res = subprocess.run(cc + plugin_args + args, env=env, text=True, capture_output=True)
+        if p_res.returncode != 0:
+            # Plugin/compile error -> automatic extern "C" fallback to untouched source.
+            fb = subprocess.run(cc + args)
+            record["status"] = "fallback_extern_c"
+            record["reason"] = "plugin_invocation_failed"
+            record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            _append_log(record)
+            return fb.returncode
+
+        p_stats: dict[str, object] = {}
+        if plugin_log.is_file():
+            for ln in plugin_log.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.strip():
+                    try:
+                        p_stats = json.loads(ln)
+                        record["plugin"] = p_stats
+                    except json.JSONDecodeError:
+                        pass
+
+        # Recompile rewritten C if plugin produced POSIX 0-syscall rewrites.
+        if rewrite_c.is_file():
+            rw_args = _replace_source(args, src, str(rewrite_c))
+            if csrc_dir.is_dir():
+                rw_args = [f"-I{csrc_dir}", *rw_args]
+            rw_res = subprocess.run(cc + rw_args, text=True, capture_output=True)
+            if rw_res.returncode == 0:
+                if rw_res.stderr:
+                    sys.stderr.write(rw_res.stderr)
+                record["status"] = "rewritten_zc"
+                record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                _append_log(record)
+                return 0
+            # Rewritten C failed to compile -> automatic extern "C" fallback!
+            fb = subprocess.run(cc + args)
+            record["status"] = "fallback_extern_c"
+            record["reason"] = "rewrite_compile_failed"
+            record["rewrite_stderr_tail"] = (rw_res.stderr or "")[-600:]
+            record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            _append_log(record)
+            return fb.returncode
+
+        if p_res.stderr:
+            sys.stderr.write(p_res.stderr)
+        record["status"] = "analyzed_native"
+        record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+        _append_log(record)
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
