@@ -1,0 +1,28 @@
+LLVM_CONFIG ?= $(shell command -v llvm-config-20 llvm-config-19 llvm-config-18 llvm-config 2>/dev/null | head -n1)
+CXX ?= $(shell command -v clang++-20 clang++-19 clang++-18 clang++ 2>/dev/null | head -n1)
+
+ifeq ($(LLVM_CONFIG),)
+$(error llvm-config not found; install llvm-dev and libclang-dev)
+endif
+
+LLVM_CXXFLAGS := $(shell $(LLVM_CONFIG) --cxxflags)
+LLVM_LDFLAGS  := $(shell $(LLVM_CONFIG) --ldflags)
+LLVM_LIBDIR   := $(shell $(LLVM_CONFIG) --libdir)
+
+LLVM_INCFLAGS := $(subst -I,-isystem ,$(filter -I%,$(LLVM_CXXFLAGS)))
+LLVM_OTHER    := $(filter-out -W% -O% -std=% -I%,$(LLVM_CXXFLAGS))
+CXXFLAGS := -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Werror -fno-rtti $(LLVM_INCFLAGS) $(LLVM_OTHER)
+LDFLAGS  := $(LLVM_LDFLAGS) -Wl,-rpath,$(LLVM_LIBDIR)
+
+TARGET := zc_clang_plugin.so
+SRC    := zc_clang_plugin.cpp
+
+all: $(TARGET)
+
+$(TARGET): $(SRC)
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
+
+clean:
+	rm -f $(TARGET)
+
+.PHONY: all clean
