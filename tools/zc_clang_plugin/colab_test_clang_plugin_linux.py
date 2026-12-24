@@ -68,16 +68,24 @@ clangxx = sh("which clang++-20 clang++-19 clang++-18 clang++ 2>/dev/null | head 
 nproc = os.cpu_count() or 2
 print(f"Colab CPU: {nproc} cores | {clang_ver} | llvm-config={llvm_cfg}", flush=True)
 
-# 3. Build zc_clang_plugin.so v2
+# 3. Build zc_clang_plugin.so v2 + version stamp
 t_p = time.time()
 sh(f'make LLVM_CONFIG="{llvm_cfg}" CXX="{clangxx}"', cwd=plugin_dir, timeout=180)
 plugin_so = plugin_dir / "zc_clang_plugin.so"
+plugin_ver_file = plugin_dir / "zc_clang_plugin.version"
 assert plugin_so.is_file(), "zc_clang_plugin.so missing!"
+assert plugin_ver_file.is_file(), "zc_clang_plugin.version missing!"
+plugin_ver_stamp = plugin_ver_file.read_text(encoding="utf-8").strip()
 plugin_build_sec = round(time.time() - t_p, 2)
 plugin_bytes = plugin_so.stat().st_size
-print(f"Built zc_clang_plugin.so v2 ({plugin_bytes} B) in {plugin_build_sec}s", flush=True)
+print(f"Built zc_clang_plugin.so v2 ({plugin_bytes} B) in {plugin_build_sec}s | stamp={plugin_ver_stamp}", flush=True)
 
 # 4. Differential test & live A/B benchmark: plain clang -O3 vs zc-clang-cc -O3
+#    Exercises local #include "local_helper.h", __FILE__ preservation (#line),
+#    __attribute__((section(".noinstr.text"))) skip, and -MMD/-MF fixdep stripping.
+local_hdr = work / "local_helper.h"
+local_hdr.write_text("#ifndef LOCAL_HELPER_H\n#define LOCAL_HELPER_H\n#define ZC_LOCAL_MUL 3\n#endif\n", encoding="utf-8")
+
 bench_c = work / "userland_v2_bench.c"
 bench_c.write_text(r'''
 #define _POSIX_C_SOURCE 200809L
@@ -86,11 +94,20 @@ bench_c.write_text(r'''
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "local_helper.h"
 
 static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+__attribute__((section(".noinstr.text"))) int zc_noinstr_sample(int x) {
+    int fds[2];
+    if (pipe(fds) != 0) return x;
+    close(fds[0]);
+    close(fds[1]);
+    return x + 1;
 }
 
 int pipe_local_test(int n) {
@@ -124,7 +141,7 @@ int pipe_escaped_test(void) {
 int fork_isolated_test(int x) {
     pid_t pid = fork();
     if (pid == 0) {
-        int r = x * 3 + 1;
+        int r = x * ZC_LOCAL_MUL + 1;
         _exit(r);
     }
     int st = 0;
@@ -147,6 +164,7 @@ int fork_escaped_exec_test(void) {
 int main(void) {
     int esc_p = pipe_escaped_test();
     int esc_f = fork_escaped_exec_test();
+    int ni = zc_noinstr_sample(41);
 
     uint64_t t0 = now_ns();
     int p_sum = pipe_local_test(20000);
@@ -159,7 +177,8 @@ int main(void) {
     }
     uint64_t f_ns = now_ns() - t0;
 
-    printf("PARITY pipe_sum=%d fork_sum=%d esc_p=%d esc_f=%d\n", p_sum, f_sum, esc_p, esc_f);
+    printf("PARITY pipe_sum=%d fork_sum=%d esc_p=%d esc_f=%d ni=%d file=%s\n",
+           p_sum, f_sum, esc_p, esc_f, ni, __FILE__);
     fprintf(stderr, "TIMING pipe_ns=%llu fork_ns=%llu\n", (unsigned long long)p_ns, (unsigned long long)f_ns);
     return 0;
 }
@@ -177,11 +196,17 @@ wrapper_env["ZC_CLANG_PLUGIN_SO"] = str(plugin_so)
 wrapper_env["ZC_CSRC_DIR"] = str(work / "csrc")
 
 sh(f"clang -O3 {bench_c} -o /tmp/bench_plain", timeout=60)
-sh(f"{sys.executable} {plugin_dir}/zc-clang-cc -O3 {bench_c} -o /tmp/bench_zc_v2", env=wrapper_env, timeout=60)
+dep_file = Path("/tmp/bench_zc_v2.d")
+dep_file.unlink(missing_ok=True)
+sh(f"{sys.executable} {plugin_dir}/zc-clang-cc -O3 -MMD -MF {dep_file} {bench_c} -o /tmp/bench_zc_v2", env=wrapper_env, timeout=60)
+assert dep_file.is_file(), "fixdep .d file missing!"
+dep_txt = dep_file.read_text(encoding="utf-8", errors="replace")
+assert "rewritten.c" not in dep_txt and "userland_v2_bench.c" in dep_txt, f"Corrupted .d file: {dep_txt}"
 
 r_plain = sh("/tmp/bench_plain", timeout=60)
 r_zc = sh("/tmp/bench_zc_v2", timeout=60)
 assert r_plain.stdout == r_zc.stdout, f"PARITY MISMATCH: {r_plain.stdout!r} vs {r_zc.stdout!r}"
+assert str(bench_c) in r_zc.stdout, f"__FILE__ not preserved: {r_zc.stdout!r}"
 print("PARITY OK:", r_zc.stdout.strip(), flush=True)
 
 def parse_timing(s):
@@ -205,8 +230,10 @@ assert pstats["posix_pipes_proved"] == 1 and pstats["posix_pipes_rewritten"] == 
 assert pstats["posix_pipes_fallback"] == 1
 assert pstats["posix_forks_proved"] == 1 and pstats["posix_forks_rewritten"] == 1
 assert pstats["posix_forks_fallback"] == 1
+assert pstats.get("noinstr_skipped", 0) >= 1, f"noinstr was not skipped: {pstats}"
+print("NOINSTR SKIP + LOCAL HEADER + #LINE + FIXDEP .D OK:", pstats.get("noinstr_skipped"), flush=True)
 
-# 5. Test automatic extern "C" fallback
+# 5a. Test automatic extern "C" fallback (forced)
 fb_log = Path("/tmp/zc_clang_cc_fb.jsonl")
 fb_log.unlink(missing_ok=True)
 fb_env = wrapper_env.copy()
@@ -217,27 +244,61 @@ fb_ev = json.loads(fb_log.read_text(encoding="utf-8").strip().splitlines()[0])
 assert fb_ev["status"] == "fallback_extern_c" and Path("/tmp/fb_test.o").is_file()
 print("AUTOMATIC EXTERN-C FALLBACK OK:", fb_ev["status"], fb_ev["reason"], flush=True)
 
-# 6. Test Pacman ALPM upgrade hook simulation
+# 5b. Test Clang version mismatch guard (ABI protection)
+saved_ver = plugin_ver_file.read_text(encoding="utf-8")
+vm_log = Path("/tmp/zc_clang_cc_vm.jsonl")
+vm_log.unlink(missing_ok=True)
+vm_env = wrapper_env.copy()
+vm_env["ZC_CLANG_CC_LOG"] = str(vm_log)
+try:
+    plugin_ver_file.write_text("Ubuntu clang version 99.0.0-simulated\n", encoding="utf-8")
+    sh(f"{sys.executable} {plugin_dir}/zc-clang-cc -O2 -c {bench_c} -o /tmp/vm_test.o", env=vm_env, timeout=60)
+finally:
+    plugin_ver_file.write_text(saved_ver, encoding="utf-8")
+vm_ev = json.loads(vm_log.read_text(encoding="utf-8").strip().splitlines()[0])
+assert vm_ev["status"] == "fallback_extern_c" and vm_ev.get("reason") == "clang_version_mismatch", f"Bad vm_ev: {vm_ev}"
+assert Path("/tmp/vm_test.o").is_file()
+print("VERSION MISMATCH GUARD OK:", vm_ev["status"], vm_ev["reason"], flush=True)
+
+# 6. Test Pacman ALPM upgrade hook simulation (clang + linux-cachyos + binary_targets)
 manifest = work / "targets.json"
 manifest.write_text(json.dumps({
     "targets": [
         {"package": "linux-cachyos", "source": str(bench_c), "cflags": ["-O2"]},
-    ]
+    ],
+    "binary_targets": [
+        {"package": "zc-bench", "path": "/tmp/bench_zc_v2"},
+    ],
 }), encoding="utf-8")
 hook_rep_path = Path("/tmp/zc_pacman_hook_report.json")
 hook_env = os.environ.copy()
 hook_env["ZC_CLANG_PLUGIN_SO"] = str(plugin_so)
 hook_env["ZC_CSRC_DIR"] = str(work / "csrc")
 r_hook = sh(
-    f'printf "linux-cachyos\\nlinux-cachyos-headers\\n" | '
+    f'printf "clang\\nlinux-cachyos\\nlinux-cachyos-headers\\n" | '
     f'{sys.executable} {plugin_dir}/zc_pacman_upgrade_hook.py '
-    f'--manifest {manifest} --report {hook_rep_path} --wrapper {plugin_dir}/zc-clang-cc --out-dir /tmp/zc_hook_out',
+    f'--manifest {manifest} --report {hook_rep_path} --wrapper {plugin_dir}/zc-clang-cc '
+    f'--out-dir /tmp/zc_hook_out --plugin-dir {plugin_dir}',
     env=hook_env,
-    timeout=60,
+    timeout=180,
 )
 hook_rep = json.loads(hook_rep_path.read_text(encoding="utf-8"))
 assert hook_rep["targets_processed"] == 1 and hook_rep["rewritten_zc"] == 1
-print("PACMAN ALPM HOOK SIMULATION OK:", json.dumps(hook_rep["packages_upgraded"]), "rewritten_zc=", hook_rep["rewritten_zc"], flush=True)
+assert hook_rep["dual_boot_fallback_policy"] == "keep_stock_cachyos_entry"
+assert hook_rep.get("report_sha256") and len(hook_rep["report_sha256"]) == 64
+assert hook_rep["binary_targets_audited"] == 1
+assert hook_rep["plugin_rebuild"] and hook_rep["plugin_rebuild"]["status"] == "ok", f"Bad plugin_rebuild: {hook_rep['plugin_rebuild']}"
+# Re-verify report_sha256 integrity
+import hashlib
+rep_copy = dict(hook_rep)
+claimed_sha = rep_copy.pop("report_sha256")
+calc_sha = hashlib.sha256(json.dumps(rep_copy, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+assert claimed_sha == calc_sha, f"report_sha256 mismatch: {claimed_sha} vs {calc_sha}"
+print("PACMAN ALPM HOOK SIMULATION OK:", json.dumps(hook_rep["packages_upgraded"]),
+      "rewritten_zc=", hook_rep["rewritten_zc"],
+      "plugin_rebuild=", hook_rep["plugin_rebuild"]["status"],
+      "bin_audit=", hook_rep["binary_audits"][0]["status"],
+      "sha256=", claimed_sha[:16], flush=True)
 
 # 7. Re-verify 14/14 CachyOS 6.12/cachy kernel TUs + hot-loop ZcCapsule v3 JSONL export
 linux_dir = Path("/tmp/linux_cachyos_clang_v2")
@@ -292,11 +353,13 @@ cap_lines = [ln for ln in k_cap.read_text(encoding="utf-8").splitlines() if ln.s
 
 report = {
     "clang_version": clang_ver,
+    "plugin_version_stamp": plugin_ver_stamp,
     "cachyos_sha": cachy_sha,
     "plugin_build_sec": plugin_build_sec,
     "plugin_bytes": plugin_bytes,
     "userland_v2": {
         "parity_stdout": r_zc.stdout.strip(),
+        "fixdep_d_preserved": True,
         "timing_plain": t_plain,
         "timing_zc_v2": t_zc,
         "pipe_speedup": pipe_speedup,
@@ -304,16 +367,23 @@ report = {
         "plugin_stats": pstats,
     },
     "fallback_extern_c_test": fb_ev,
+    "version_mismatch_guard_test": vm_ev,
     "pacman_hook_test": {
         "packages_upgraded": hook_rep["packages_upgraded"],
+        "dual_boot_fallback_policy": hook_rep["dual_boot_fallback_policy"],
+        "plugin_rebuild": hook_rep["plugin_rebuild"],
         "targets_processed": hook_rep["targets_processed"],
+        "binary_targets_audited": hook_rep["binary_targets_audited"],
+        "binary_audits": hook_rep["binary_audits"],
         "rewritten_zc": hook_rep["rewritten_zc"],
         "fallback_extern_c": hook_rep["fallback_extern_c"],
+        "report_sha256": hook_rep["report_sha256"],
     },
     "kernel_totals": {
         "tus_tested": len(results),
         "tus_passed": sum(1 for x in results if x["ok"]),
         "functions": sum(x["functions"] for x in ast_lines),
+        "noinstr_skipped": sum(x.get("noinstr_skipped", 0) for x in ast_lines),
         "packed_structs": sum(x["packed_structs"] for x in ast_lines),
         "aligned_structs": sum(x["aligned_structs"] for x in ast_lines),
         "asm_stmts": sum(x["asm_stmts"] for x in ast_lines),
@@ -361,6 +431,10 @@ def main() -> int:
                 tf.add(PROJ_DIR / name, arcname=f"tools/zc_clang_plugin/{name}")
             for h in ("zc_posix_fastpipe.h", "zc_posix_fastfork.h"):
                 tf.add(ZC_ROOT / "csrc" / h, arcname=f"csrc/{h}")
+            for py_mod in ("binary_tap.py", "zword_harvest.py"):
+                p_mod = ZC_ROOT / "zclang" / py_mod
+                if p_mod.is_file():
+                    tf.add(p_mod, arcname=f"zclang/{py_mod}")
         remote_py.write_text(REMOTE_SCRIPT, encoding="utf-8")
 
         usage_before = run_cmd([COLAB_BIN, "usage"])

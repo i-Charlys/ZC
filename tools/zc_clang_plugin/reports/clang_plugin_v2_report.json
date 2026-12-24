@@ -1,28 +1,31 @@
 {
   "clang_version": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+  "plugin_version_stamp": "Ubuntu clang version 18.1.3 (1ubuntu1)",
   "cachyos_sha": "671807e559481f8d0f545fc4db57987c3b702c7d",
-  "plugin_build_sec": 80.78,
-  "plugin_bytes": 1896312,
+  "plugin_build_sec": 69.74,
+  "plugin_bytes": 1896608,
   "userland_v2": {
-    "parity_stdout": "PARITY pipe_sum=200010000 fork_sum=8600 esc_p=7 esc_f=0",
+    "parity_stdout": "PARITY pipe_sum=200010000 fork_sum=8600 esc_p=7 esc_f=0 ni=42 file=/tmp/zc_plugin_v2/userland_v2_bench.c",
+    "fixdep_d_preserved": true,
     "timing_plain": {
-      "pipe_ns": 12842461,
-      "fork_ns": 42101857
+      "pipe_ns": 15558214,
+      "fork_ns": 40771689
     },
     "timing_zc_v2": {
-      "pipe_ns": 281624,
-      "fork_ns": 54
+      "pipe_ns": 320283,
+      "fork_ns": 60
     },
-    "pipe_speedup": 45.6,
-    "fork_speedup": 779664.02,
+    "pipe_speedup": 48.58,
+    "fork_speedup": 679528.15,
     "plugin_stats": {
       "aligned_structs": 0,
       "asm_goto_stmts": 0,
       "asm_stmts": 0,
       "capsules_exported": 0,
-      "elapsed_ms": 59.64,
+      "elapsed_ms": 52.88,
       "functions": 6,
       "hot_loops": 0,
+      "noinstr_skipped": 1,
       "packed_structs": 0,
       "posix_forks_fallback": 1,
       "posix_forks_proved": 1,
@@ -34,104 +37,131 @@
     }
   },
   "fallback_extern_c_test": {
-    "elapsed_ms": 76.9,
+    "elapsed_ms": 78.7,
     "real_clang": "clang",
     "reason": "forced_fallback_test",
     "status": "fallback_extern_c",
     "tu": "/tmp/zc_plugin_v2/userland_v2_bench.c"
   },
+  "version_mismatch_guard_test": {
+    "elapsed_ms": 109.17,
+    "live_clang_version": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "plugin_version": "Ubuntu clang version 99.0.0-simulated",
+    "real_clang": "clang",
+    "reason": "clang_version_mismatch",
+    "status": "fallback_extern_c",
+    "tu": "/tmp/zc_plugin_v2/userland_v2_bench.c"
+  },
   "pacman_hook_test": {
     "packages_upgraded": [
+      "clang",
       "linux-cachyos",
       "linux-cachyos-headers"
     ],
+    "dual_boot_fallback_policy": "keep_stock_cachyos_entry",
+    "plugin_rebuild": {
+      "plugin_dir": "/tmp/zc_plugin_v2/tools/zc_clang_plugin",
+      "rc": 0,
+      "status": "ok",
+      "stderr_tail": ""
+    },
     "targets_processed": 1,
+    "binary_targets_audited": 1,
+    "binary_audits": [
+      {
+        "error": "No module named 'zclang.c_lift_lattice'",
+        "path": "/tmp/bench_zc_v2",
+        "status": "unavailable"
+      }
+    ],
     "rewritten_zc": 1,
-    "fallback_extern_c": 0
+    "fallback_extern_c": 0,
+    "report_sha256": "56d50a09191dfff63ca8051d1442f91175be7be254077d84bd6f6d1eafd8572c"
   },
   "kernel_totals": {
     "tus_tested": 14,
     "tus_passed": 14,
     "functions": 59644,
+    "noinstr_skipped": 0,
     "packed_structs": 378,
     "aligned_structs": 535,
     "asm_stmts": 6681,
     "asm_goto_stmts": 11,
     "hot_loops": 133,
     "capsules_exported_jsonl_lines": 133,
-    "total_plugin_ms": 19947.49
+    "total_plugin_ms": 18753.54
   },
   "kernel_tus": [
     {
       "tu": "lib/math/gcd.o",
       "ok": true,
-      "wall_ms": 6234.4
+      "wall_ms": 4957.2
     },
     {
       "tu": "lib/bsearch.o",
       "ok": true,
-      "wall_ms": 2802.7
+      "wall_ms": 2485.1
     },
     {
       "tu": "lib/sort.o",
       "ok": true,
-      "wall_ms": 1870.0
+      "wall_ms": 1657.5
     },
     {
       "tu": "lib/rbtree.o",
       "ok": true,
-      "wall_ms": 2049.4
+      "wall_ms": 2717.5
     },
     {
       "tu": "lib/string.o",
       "ok": true,
-      "wall_ms": 1959.6
+      "wall_ms": 2080.1
     },
     {
       "tu": "lib/kfifo.o",
       "ok": true,
-      "wall_ms": 3024.2
+      "wall_ms": 2537.2
     },
     {
       "tu": "lib/hexdump.o",
       "ok": true,
-      "wall_ms": 2423.4
+      "wall_ms": 1758.2
     },
     {
       "tu": "lib/crc32.o",
       "ok": true,
-      "wall_ms": 2585.2
+      "wall_ms": 2425.8
     },
     {
       "tu": "mm/page_alloc.o",
       "ok": true,
-      "wall_ms": 3817.8
+      "wall_ms": 4681.0
     },
     {
       "tu": "mm/vmscan.o",
       "ok": true,
-      "wall_ms": 4138.5
+      "wall_ms": 3816.7
     },
     {
       "tu": "kernel/sched/core.o",
       "ok": true,
-      "wall_ms": 4852.8
+      "wall_ms": 3876.8
     },
     {
       "tu": "kernel/sched/fair.o",
       "ok": true,
-      "wall_ms": 4232.3
+      "wall_ms": 4729.9
     },
     {
       "tu": "fs/dcache.o",
       "ok": true,
-      "wall_ms": 3413.7
+      "wall_ms": 3789.6
     },
     {
       "tu": "fs/ext4/inode.o",
       "ok": true,
-      "wall_ms": 5572.7
+      "wall_ms": 4010.8
     }
   ],
-  "total_sec": 302.15
+  "total_sec": 310.31
 }

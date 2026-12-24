@@ -1,5 +1,7 @@
-LLVM_CONFIG ?= $(shell command -v llvm-config-20 llvm-config-19 llvm-config-18 llvm-config 2>/dev/null | head -n1)
-CXX ?= $(shell command -v clang++-20 clang++-19 clang++-18 clang++ 2>/dev/null | head -n1)
+LLVM_CONFIG ?= $(shell which llvm-config-20 llvm-config-19 llvm-config-18 llvm-config 2>/dev/null | head -n1)
+ifeq ($(origin CXX),default)
+CXX := $(shell which clang++-20 clang++-19 clang++-18 clang++ 2>/dev/null | head -n1)
+endif
 
 ifeq ($(LLVM_CONFIG),)
 $(error llvm-config not found; install llvm-dev and libclang-dev)
@@ -21,8 +23,9 @@ all: $(TARGET)
 
 $(TARGET): $(SRC)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
+	$(CXX) --version | head -n1 > zc_clang_plugin.version
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) zc_clang_plugin.version
 
 .PHONY: all clean

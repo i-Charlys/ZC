@@ -23,6 +23,11 @@ import tempfile
 import time
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_PLUGIN = _SCRIPT_DIR / "zc_clang_plugin.so"
 _DEFAULT_CSRC = _SCRIPT_DIR.parent.parent / "csrc"
@@ -71,6 +76,32 @@ def _replace_source(args: list[str], old_src: str, new_src: str) -> list[str]:
     return [new_src if a == old_src else a for a in args]
 
 
+def _strip_dep_flags(args: list[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-MD", "-MMD"):
+            i += 1
+            continue
+        if a in ("-MF", "-MT", "-MQ"):
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def _clang_version_line(cc: list[str]) -> str:
+    try:
+        r = subprocess.run(cc + ["--version"], text=True, capture_output=True, timeout=10)
+        if r.returncode == 0 and r.stdout:
+            return r.stdout.splitlines()[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
 def _append_log(record: dict[str, object]) -> None:
     log_path = os.environ.get("ZC_CLANG_CC_LOG", "").strip()
     if not log_path:
@@ -78,7 +109,14 @@ def _append_log(record: dict[str, object]) -> None:
     try:
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+                fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     except OSError:
         pass
 
@@ -113,6 +151,20 @@ def main() -> int:
         record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
         _append_log(record)
         return res.returncode
+
+    version_file = plugin_so.with_suffix(".version")
+    if version_file.is_file():
+        built_ver = version_file.read_text(encoding="utf-8", errors="replace").strip()
+        live_ver = _clang_version_line(cc)
+        if built_ver and live_ver and built_ver != live_ver:
+            res = subprocess.run(cc + args)
+            record["status"] = "fallback_extern_c"
+            record["reason"] = "clang_version_mismatch"
+            record["plugin_version"] = built_ver
+            record["live_clang_version"] = live_ver
+            record["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            _append_log(record)
+            return res.returncode
 
     with tempfile.TemporaryDirectory(prefix="zc_clang_cc_") as td:
         rewrite_c = Path(td) / "rewritten.c"
@@ -150,9 +202,12 @@ def main() -> int:
 
         # Recompile rewritten C if plugin produced POSIX 0-syscall rewrites.
         if rewrite_c.is_file():
-            rw_args = _replace_source(args, src, str(rewrite_c))
+            src_dir = Path(src).resolve().parent
+            rw_args = _strip_dep_flags(_replace_source(args, src, str(rewrite_c)))
+            extra_incs = [f"-I{src_dir}"]
             if csrc_dir.is_dir():
-                rw_args = [f"-I{csrc_dir}", *rw_args]
+                extra_incs.append(f"-I{csrc_dir}")
+            rw_args = [*extra_incs, *rw_args]
             rw_res = subprocess.run(cc + rw_args, text=True, capture_output=True)
             if rw_res.returncode == 0:
                 if rw_res.stderr:

@@ -31,6 +31,7 @@
  */
 
 #include <errno.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -206,6 +207,9 @@ static inline ptrdiff_t zc_fp_write(
         return -1;
     }
     if ((flags & ZC_FP_CLOSED_READ) != 0u) {
+#ifdef ZC_FP_RAISE_SIGPIPE
+        raise(SIGPIPE);
+#endif
         errno = EPIPE;
         return -1;
     }
@@ -221,6 +225,9 @@ static inline ptrdiff_t zc_fp_write(
         if (space == 0u) {
             flags = atomic_load_explicit(&fp->closed_flags, memory_order_acquire);
             if ((flags & ZC_FP_CLOSED_READ) != 0u) {
+#ifdef ZC_FP_RAISE_SIGPIPE
+                raise(SIGPIPE);
+#endif
                 errno = EPIPE;
                 return -1;
             }

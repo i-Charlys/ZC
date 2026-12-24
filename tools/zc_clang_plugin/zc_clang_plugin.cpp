@@ -19,6 +19,7 @@
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Basic/Version.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendPluginRegistry.h"
 #include "clang/Lex/Lexer.h"
@@ -31,6 +32,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/file.h>
 #include <unistd.h>
 #include <vector>
 
@@ -89,14 +91,17 @@ static void appendFile(const char *Path, const std::string &Line) {
     if (!Path || Path[0] == '\0') return;
     int fd = ::open(Path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
+        ::flock(fd, LOCK_EX);
         ssize_t wr = ::write(fd, Line.data(), Line.size());
         (void)wr;
+        ::flock(fd, LOCK_UN);
         ::close(fd);
     }
 }
 
 struct TuStats {
     uint64_t functions = 0;
+    uint64_t noinstr_skipped = 0;
     uint64_t packed_structs = 0;
     uint64_t aligned_structs = 0;
     uint64_t asm_stmts = 0;
@@ -181,7 +186,11 @@ public:
         }
         if (!UsesPipe) return true;
 
-        if (CName == "read" || CName == "write" || CName == "close") {
+        if (CName == "read" || CName == "write" || CName == "close" ||
+            CName == "__read_chk" || CName == "__write_chk") {
+            if (CName == "__read_chk" || CName == "__write_chk") {
+                HasMacroUse = true;
+            }
             for (unsigned i = 1; i < CE->getNumArgs(); ++i) {
                 if (exprReferencesVar(CE->getArg(i))) {
                     Escaped = true;
@@ -195,12 +204,12 @@ public:
                 Reason = "non_constant_pipe_index";
                 return false;
             }
-            if (CName == "read" && idx != 0) {
+            if ((CName == "read" || CName == "__read_chk") && idx != 0) {
                 Escaped = true;
                 Reason = "read_from_write_end";
                 return false;
             }
-            if (CName == "write" && idx != 1) {
+            if ((CName == "write" || CName == "__write_chk") && idx != 1) {
                 Escaped = true;
                 Reason = "write_to_read_end";
                 return false;
@@ -208,7 +217,9 @@ public:
             if (CE->getBeginLoc().isMacroID() || CE->getEndLoc().isMacroID()) {
                 HasMacroUse = true;
             }
-            RewriteCalls.push_back(CE);
+            if (CName == "read" || CName == "write" || CName == "close") {
+                RewriteCalls.push_back(CE);
+            }
             return true;
         }
         Escaped = true;
@@ -406,6 +417,12 @@ public:
     bool VisitFunctionDecl(clang::FunctionDecl *FD) {
         if (!FD->hasBody() || !FD->isThisDeclarationADefinition()) return true;
         if (SM_.isInSystemHeader(FD->getLocation())) return true;
+        if (const auto *SA = FD->getAttr<clang::SectionAttr>()) {
+            if (SA->getName().contains("noinstr")) {
+                Stats_.noinstr_skipped++;
+                return true;
+            }
+        }
         Stats_.functions++;
         std::string PrevFn = CurrentFn_;
         CurrentFn_ = FD->getNameAsString();
@@ -627,6 +644,7 @@ public:
             if (V.NeedFastPipeHeader) HeaderPre += "#include \"zc_posix_fastpipe.h\"\n";
             if (V.NeedFastForkHeader) HeaderPre += "#include \"zc_posix_fastfork.h\"\n";
             if (!HeaderPre.empty()) {
+                HeaderPre += "#line 1 \"" + jsonEscape(TuName) + "\"\n";
                 RW.InsertTextBefore(SM.getLocForStartOfFile(MainID), HeaderPre);
             }
             const clang::RewriteBuffer *Buf = RW.getRewriteBufferFor(MainID);
@@ -647,6 +665,7 @@ public:
             oss << "{\"tu\":\"" << jsonEscape(TuName) << "\""
                 << ",\"elapsed_ms\":" << static_cast<long long>(ElapsedMs * 100.0) / 100.0
                 << ",\"functions\":" << Stats.functions
+                << ",\"noinstr_skipped\":" << Stats.noinstr_skipped
                 << ",\"packed_structs\":" << Stats.packed_structs
                 << ",\"aligned_structs\":" << Stats.aligned_structs
                 << ",\"asm_stmts\":" << Stats.asm_stmts
@@ -690,3 +709,7 @@ protected:
 
 static clang::FrontendPluginRegistry::Add<ZcSovereignPluginAction>
     X("zc-sovereign", "ZC Sovereign v2 AST rewriter (POSIX 0-syscall + ZcCapsule v3 export)");
+
+extern "C" const char *zc_clang_plugin_built_version(void) {
+    return CLANG_VERSION_STRING;
+}
