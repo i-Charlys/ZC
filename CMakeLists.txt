@@ -107,7 +107,10 @@ foreach(t IN ITEMS
     test_posix_fastsync
     test_posix_fasttmp
     test_runara_2d
-    test_zword_store)
+    test_zword_store
+    test_qr_oracle
+    test_layered_2d
+    test_slice_qr)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -156,7 +159,10 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_posix_fastsync"
        OR t STREQUAL "test_posix_fasttmp"
        OR t STREQUAL "test_runara_2d"
-       OR t STREQUAL "test_zword_store")
+       OR t STREQUAL "test_zword_store"
+       OR t STREQUAL "test_qr_oracle"
+       OR t STREQUAL "test_layered_2d"
+       OR t STREQUAL "test_slice_qr")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()

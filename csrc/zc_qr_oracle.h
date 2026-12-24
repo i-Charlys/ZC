@@ -30,6 +30,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__aarch64__) && !defined(ZC_QR_ORACLE_FORCE_SCALAR)
+#include <arm_neon.h>
+#endif
+
 #include "zc_gf256_simd.h"
 #include "zc_subbit_codec.h"
 
@@ -716,6 +720,172 @@ static inline int zc_qr_oracle_infer(
 static inline uint32_t zc_qr_oracle_predict(const ZcQrOracle *oracle, const float *x) {
     _Alignas(16) float logits[ZC_QR_ORACLE_MAX_OUT];
     if (zc_qr_oracle_infer(oracle, x, logits) != ZC_QR_ORACLE_OK) {
+        return 0u;
+    }
+    uint32_t best = 0u;
+    float best_val = logits[0];
+    for (uint32_t i = 1u; i < oracle->d_out; ++i) {
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best = i;
+        }
+    }
+    return best;
+}
+
+/* ============================================================================
+ * 16-Wide NEON T-MAC Fast-Path (`vqtbl2q_s8` + `vqtbl1q_s8` + Exact Magic /27)
+ * Evaluates 16 output neurons x 5 ternary weights (80 weights) per iteration
+ * with ZERO scalar gathers and ZERO floating-point multiplications in the LUT.
+ * ============================================================================ */
+
+static inline int8_t zc_qr_round_s8(float v) {
+    int32_t q = (v >= 0.0f) ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    return (int8_t)q;
+}
+
+static inline void zc_qr_bitnet_chunk_gemv_fast(
+    const uint8_t *packed_chunk_major,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t chunks,
+    const float *x,
+    float *acc
+) {
+#if defined(__aarch64__) && !defined(ZC_QR_ORACLE_FORCE_SCALAR)
+    if (rows >= 64u) {
+        const uint8_t (*sp)[2] = zc_qr_split_lut();
+        const uint8x8_t v19 = vdup_n_u8(19u);
+        const uint8x16_t v27 = vdupq_n_u8(27u);
+
+        for (uint32_t i = 0u; i < rows; ++i) {
+            acc[i] = 0.0f;
+        }
+
+        for (uint32_t b = 0u; b < chunks; ++b) {
+            uint32_t base = b * 5u;
+            float x0 = (base + 0u < cols) ? x[base + 0u] : 0.0f;
+            float x1 = (base + 1u < cols) ? x[base + 1u] : 0.0f;
+            float x2 = (base + 2u < cols) ? x[base + 2u] : 0.0f;
+            float x3 = (base + 3u < cols) ? x[base + 3u] : 0.0f;
+            float x4 = (base + 4u < cols) ? x[base + 4u] : 0.0f;
+
+            float ax0 = (x0 < 0.0f) ? -x0 : x0;
+            float ax1 = (x1 < 0.0f) ? -x1 : x1;
+            float ax2 = (x2 < 0.0f) ? -x2 : x2;
+            float ax3 = (x3 < 0.0f) ? -x3 : x3;
+            float ax4 = (x4 < 0.0f) ? -x4 : x4;
+            float m3 = ax0 + ax1 + ax2;
+            float m2 = ax3 + ax4;
+            float m = (m3 > m2) ? m3 : m2;
+            if (m <= 1e-12f) {
+                continue;
+            }
+            float inv_s = 125.0f / m;
+            float s = m * (1.0f / 125.0f);
+
+            int8_t q0 = zc_qr_round_s8(x0 * inv_s);
+            int8_t q1 = zc_qr_round_s8(x1 * inv_s);
+            int8_t q2 = zc_qr_round_s8(x2 * inv_s);
+            int8_t q3 = zc_qr_round_s8(x3 * inv_s);
+            int8_t q4 = zc_qr_round_s8(x4 * inv_s);
+
+            int8_t p0 = (int8_t)(-q0 - q1), p1 = (int8_t)(-q1), p2 = (int8_t)(q0 - q1);
+            int8_t p3 = (int8_t)(-q0),                          p5 = q0;
+            int8_t p6 = (int8_t)(-q0 + q1), p7 =  q1,           p8 = (int8_t)(q0 + q1);
+
+            _Alignas(16) int8_t pv[16] = {
+                p0, p1, p2, p3, 0, p5, p6, p7, p8, 0, 0, 0, 0, 0, 0, 0
+            };
+            int8x16_t vp = vld1q_s8(pv);
+            int8x16_t vq2 = vdupq_n_s8(q2);
+            int8x16_t vm = vsubq_s8(vp, vq2);
+            int8x16_t va = vaddq_s8(vp, vq2);
+
+            _Alignas(16) int8_t t3_q[48];
+            vst1q_s8(t3_q,      vm);
+            vst1q_s8(t3_q + 9,  vp);
+            vst1q_s8(t3_q + 18, va);
+            t3_q[27] = 0; t3_q[28] = 0; t3_q[29] = 0; t3_q[30] = 0; t3_q[31] = 0;
+
+            _Alignas(16) int8_t t2_q[16] = {
+                (int8_t)(-q3 - q4), (int8_t)(-q4), (int8_t)(q3 - q4),
+                (int8_t)(-q3),       0,             q3,
+                (int8_t)(-q3 + q4),  q4,           (int8_t)(q3 + q4),
+                0, 0, 0, 0, 0, 0, 0
+            };
+
+            int8x16x2_t tbl3;
+            tbl3.val[0] = vld1q_s8(t3_q);
+            tbl3.val[1] = vld1q_s8(t3_q + 16);
+            int8x16_t tbl2 = vld1q_s8(t2_q);
+
+            const uint8_t *pc = packed_chunk_major + (size_t)b * (size_t)rows;
+            uint32_t i = 0u;
+            for (; i + 16u <= rows; i += 16u) {
+                uint8x16_t codes = vld1q_u8(pc + i);
+                uint16x8_t lo16 = vmull_u8(vget_low_u8(codes), v19);
+                uint16x8_t hi16 = vmull_u8(vget_high_u8(codes), v19);
+                uint8x16_t hi9 = vshrq_n_u8(vcombine_u8(vshrn_n_u16(lo16, 8), vshrn_n_u16(hi16, 8)), 1);
+                uint8x16_t lo27 = vsubq_u8(codes, vmulq_u8(hi9, v27));
+
+                int8x16_t v3 = vqtbl2q_s8(tbl3, lo27);
+                int8x16_t v2 = vqtbl1q_s8(tbl2, hi9);
+
+                int16x8_t s01 = vaddl_s8(vget_low_s8(v3), vget_low_s8(v2));
+                int16x8_t s23 = vaddl_s8(vget_high_s8(v3), vget_high_s8(v2));
+
+                float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s01)));
+                float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s01)));
+                float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s23)));
+                float32x4_t f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s23)));
+
+                vst1q_f32(acc + i +  0u, vfmaq_n_f32(vld1q_f32(acc + i +  0u), f0, s));
+                vst1q_f32(acc + i +  4u, vfmaq_n_f32(vld1q_f32(acc + i +  4u), f1, s));
+                vst1q_f32(acc + i +  8u, vfmaq_n_f32(vld1q_f32(acc + i +  8u), f2, s));
+                vst1q_f32(acc + i + 12u, vfmaq_n_f32(vld1q_f32(acc + i + 12u), f3, s));
+            }
+            for (; i < rows; ++i) {
+                const uint8_t *sv = sp[pc[i]];
+                acc[i] += (float)((int32_t)t3_q[sv[0]] + (int32_t)t2_q[sv[1]]) * s;
+            }
+        }
+        return;
+    }
+#endif
+    zc_qr_bitnet_chunk_gemv(packed_chunk_major, rows, cols, chunks, x, acc);
+}
+
+static inline int zc_qr_oracle_infer_fast(
+    const ZcQrOracle *oracle,
+    const float *x,
+    float *out_logits
+) {
+    if (!oracle || !x || !out_logits) {
+        return ZC_QR_ORACLE_ERR_ARG;
+    }
+    _Alignas(16) float hid[ZC_QR_ORACLE_MAX_HID];
+    const uint32_t d_hid = oracle->d_hid;
+    const uint32_t d_out = oracle->d_out;
+
+    zc_qr_bitnet_chunk_gemv_fast(oracle->w1_packed, d_hid, oracle->d_in, oracle->w1_chunks, x, hid);
+    for (uint32_t i = 0u; i < d_hid; ++i) {
+        float v = oracle->w1_scale[i] * hid[i] + oracle->b1[i];
+        hid[i] = (v > 0.0f) ? v : 0.0f;
+    }
+
+    zc_qr_bitnet_chunk_gemv_fast(oracle->w2_packed, d_out, d_hid, oracle->w2_chunks, hid, out_logits);
+    for (uint32_t i = 0u; i < d_out; ++i) {
+        out_logits[i] = oracle->w2_scale[i] * out_logits[i] + oracle->b2[i];
+    }
+    return ZC_QR_ORACLE_OK;
+}
+
+static inline uint32_t zc_qr_oracle_predict_fast(const ZcQrOracle *oracle, const float *x) {
+    _Alignas(16) float logits[ZC_QR_ORACLE_MAX_OUT];
+    if (zc_qr_oracle_infer_fast(oracle, x, logits) != ZC_QR_ORACLE_OK) {
         return 0u;
     }
     uint32_t best = 0u;

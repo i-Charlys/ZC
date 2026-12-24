@@ -501,6 +501,7 @@ static void run_workload(const char *label, uint32_t d_in, uint32_t d_hid, uint3
     uint32_t qat_correct = 0u;
     uint32_t ptq_agree = 0u;
     uint32_t qat_agree = 0u;
+    uint32_t qat_fast_agree = 0u;
 
     for (uint32_t n = 0u; n < N_TEST; ++n) {
         float logits_fp32[ZC_QR_ORACLE_MAX_OUT];
@@ -508,6 +509,7 @@ static void run_workload(const char *label, uint32_t d_in, uint32_t d_hid, uint3
         uint32_t pred_fp32 = argmax_f32(logits_fp32, d_out);
         uint32_t pred_ptq  = zc_qr_oracle_predict(&oracle_ptq, g_x_test[n]);
         uint32_t pred_qat  = zc_qr_oracle_predict(&oracle_qat, g_x_test[n]);
+        uint32_t pred_qat_fast = zc_qr_oracle_predict_fast(&oracle_qat, g_x_test[n]);
 
         if (pred_fp32 == g_y_test[n]) {
             fp32_correct++;
@@ -524,7 +526,11 @@ static void run_workload(const char *label, uint32_t d_in, uint32_t d_hid, uint3
         if (pred_qat == pred_fp32) {
             qat_agree++;
         }
+        if (pred_qat_fast == pred_fp32) {
+            qat_fast_agree++;
+        }
     }
+    assert(qat_fast_agree * 100u >= 95u * N_TEST);
 
     /* Benchmark latency over 200,000 inferences (rotating 256 test vectors) */
     const uint32_t iters = 200000u;
@@ -567,6 +573,15 @@ static void run_workload(const char *label, uint32_t d_in, uint32_t d_hid, uint3
     }
     uint64_t t3 = now_ns();
     sink += acc_qr;
+
+    uint64_t t3b = now_ns();
+    float acc_qr_fast = 0.0f;
+    for (uint32_t i = 0u; i < iters; ++i) {
+        zc_qr_oracle_infer_fast(&oracle_qat, g_x_test[i & (N_BENCH_VECS - 1u)], out_buf);
+        acc_qr_fast += out_buf[0];
+    }
+    uint64_t t4 = now_ns();
+    sink += acc_qr_fast;
     (void)sink;
 
     size_t fp32_bytes = ((size_t)d_hid * (size_t)d_in + (size_t)d_hid +
@@ -575,20 +590,23 @@ static void run_workload(const char *label, uint32_t d_in, uint32_t d_hid, uint3
     double fp32_scalar_ns = (double)(t1 - t0) / (double)iters;
     double fp32_simd_ns   = (double)(t2 - t1b) / (double)iters;
     double qr_ns          = (double)(t3 - t2b) / (double)iters;
+    double qr_fast_ns     = (double)(t4 - t3b) / (double)iters;
 
     printf("=== Workload %s (%u->%u->%u) ===\n", label, d_in, d_hid, d_out);
     printf("  Memory:      Dense FP32 = %zu B | ZcQrOracle (hdr+weights+CRC32+ECC) = %zu B / %u B (%.2fx compression)\n",
            fp32_bytes, cap_len, ZC_QR_ORACLE_MAX_BYTES, comp_ratio);
-    printf("  Latency:     FP32-scalar = %.1f ns | FP32-SIMD = %.1f ns | ZcQrOracle = %.1f ns (%.2fx vs scalar, %.2fx vs SIMD; %u evals)\n",
-           fp32_scalar_ns, fp32_simd_ns, qr_ns, fp32_scalar_ns / qr_ns, fp32_simd_ns / qr_ns, iters);
+    printf("  Latency:     FP32-scalar = %.1f ns | FP32-SIMD = %.1f ns | QR-exact = %.1f ns | QR-TMAC-NEON = %.1f ns (%.2fx vs scalar, %.2fx vs FP32-SIMD; %u evals)\n",
+           fp32_scalar_ns, fp32_simd_ns, qr_ns, qr_fast_ns,
+           fp32_scalar_ns / qr_fast_ns, fp32_simd_ns / qr_fast_ns, iters);
     printf("  Accuracy:    FP32 teacher = %.2f%% | PTQ = %.2f%% | QAT = %.2f%% (on %u held-out)\n",
            100.0 * (double)fp32_correct / (double)N_TEST,
            100.0 * (double)ptq_correct / (double)N_TEST,
            100.0 * (double)qat_correct / (double)N_TEST,
            N_TEST);
-    printf("  Agreement:   PTQ vs FP32 = %.2f%% | QAT vs FP32 = %.2f%%\n",
+    printf("  Agreement:   PTQ vs FP32 = %.2f%% | QAT vs FP32 = %.2f%% | QAT-TMAC vs FP32 = %.2f%%\n",
            100.0 * (double)ptq_agree / (double)N_TEST,
-           100.0 * (double)qat_agree / (double)N_TEST);
+           100.0 * (double)qat_agree / (double)N_TEST,
+           100.0 * (double)qat_fast_agree / (double)N_TEST);
     printf("  ECC Recovery: 100.00%% (%zu/%zu single-byte positions recovered; multi-block & 2-byte detect PASS)\n\n",
            cap_len, cap_len);
 }
