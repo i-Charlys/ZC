@@ -1476,10 +1476,15 @@ def lift_c_native64_unit(
     emit: str = "c",
     prune: bool = True,
     source: str = "",
+    posix_zero_syscall: bool = False,
 ) -> str:
     """Lift a parsed `CLiftUnit` using `--abi=native64`."""
     if prune:
         unit = prune_dead_static_inlines(unit)
+    if posix_zero_syscall:
+        from zclang.posix_escape_lowering import lower_posix_pipes_unit
+
+        unit = lower_posix_pipes_unit(unit).unit
     if emit == "zc":
         return emit_native64_zc(unit, source=source)
     if emit == "c":
@@ -1493,10 +1498,17 @@ def lift_c_native64_source(
     filename: str = "<input>",
     emit: str = "c",
     prune: bool = True,
+    posix_zero_syscall: bool = False,
 ) -> str:
     """Parse and lift C source text using `--abi=native64`."""
     unit = parse_c_source(source, filename=filename)
-    return lift_c_native64_unit(unit, emit=emit, prune=prune, source=source)
+    return lift_c_native64_unit(
+        unit,
+        emit=emit,
+        prune=prune,
+        source=source,
+        posix_zero_syscall=posix_zero_syscall,
+    )
 
 
 def lift_c_native64_file(
@@ -1507,11 +1519,18 @@ def lift_c_native64_file(
     include_dirs: Sequence[str] = (),
     emit: str = "c",
     prune: bool = True,
+    posix_zero_syscall: bool = False,
 ) -> str:
     """Parse and lift a C file using `--abi=native64`."""
     raw_source = Path(path).read_text(encoding="utf-8", errors="replace")
     unit = parse_c_file(path, preprocess=preprocess, defines=defines, include_dirs=include_dirs)
-    return lift_c_native64_unit(unit, emit=emit, prune=prune, source=raw_source if not preprocess else "")
+    return lift_c_native64_unit(
+        unit,
+        emit=emit,
+        prune=prune,
+        source=raw_source if not preprocess else "",
+        posix_zero_syscall=posix_zero_syscall,
+    )
 
 
 def _main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1527,6 +1546,12 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("-I", "--include-dir", action="append", default=[], dest="include_dirs", help="Include directory")
     parser.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor define")
     parser.add_argument("--no-prune", action="store_true", help="Disable prune_dead_static_inlines()")
+    parser.add_argument(
+        "--posix-zero-syscall",
+        action="store_true",
+        default=False,
+        help="Lower proved non-escaping local pipe() calls to ZcPosixFastPipe",
+    )
     parser.add_argument("--stats-json", default=None, help="Optional JSON telemetry output path")
     args = parser.parse_args(argv)
 
@@ -1568,6 +1593,23 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             pruned_unit, stats = prune_dead_static_inlines_with_stats(unit)
 
+        posix_info: Optional[Dict[str, object]] = None
+        if args.posix_zero_syscall:
+            from zclang.posix_escape_lowering import lower_posix_pipes_unit
+
+            lowering = lower_posix_pipes_unit(pruned_unit)
+            pruned_unit = lowering.unit
+            posix_info = {
+                "lowered": [
+                    {"func": d.func_name, "var": d.var_name, "fastpipe": d.fastpipe_name, "reason": d.reason}
+                    for d in lowering.lowered
+                ],
+                "kept": [
+                    {"func": d.func_name, "var": d.var_name, "reason": d.reason}
+                    for d in lowering.kept
+                ],
+            }
+
         src_for_spans = "" if args.preprocess else raw_source
         if args.format == "zc":
             out_text = emit_native64_zc(pruned_unit, source=src_for_spans)
@@ -1587,10 +1629,13 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
                 "format": args.format,
                 "abi": "native64",
                 "prune": not args.no_prune,
+                "posix_zero_syscall": bool(args.posix_zero_syscall),
                 "input_bytes": len(raw_source.encode("utf-8")),
                 "output_bytes": len(out_text.encode("utf-8")),
                 "directives": [f"{m}({a})" for m, a in dirs],
             })
+            if posix_info is not None:
+                stats_payload["posix_pipes"] = posix_info
             sp = Path(args.stats_json)
             sp.parent.mkdir(parents=True, exist_ok=True)
             sp.write_text(json.dumps(stats_payload, indent=2) + "\n", encoding="utf-8")

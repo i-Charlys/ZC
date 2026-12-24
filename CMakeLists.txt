@@ -100,14 +100,16 @@ foreach(t IN ITEMS
     test_holographic_eval
     test_interaction_swarm
     test_virtio_vrooom
-    test_module_cjo)
+    test_module_cjo
+    test_posix_fastpipe
+    test_runara_2d)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
      OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for"
      OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
      OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_gguf_llm"
-     OR t STREQUAL "test_supercore")
+     OR t STREQUAL "test_supercore" OR t STREQUAL "test_posix_fastpipe")
     target_link_libraries(${t} PRIVATE Threads::Threads)
   endif()
   if(WIN32 AND (t STREQUAL "test_syscall_batch" OR t STREQUAL "test_io_uring" OR t STREQUAL "test_dataplane"))
@@ -141,7 +143,9 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_nnue_q20" OR t STREQUAL "test_blackbox_pacer_mmu"
        OR t STREQUAL "test_holographic_eval"
        OR t STREQUAL "test_interaction_swarm"
-       OR t STREQUAL "test_virtio_vrooom")
+       OR t STREQUAL "test_virtio_vrooom"
+       OR t STREQUAL "test_posix_fastpipe"
+       OR t STREQUAL "test_runara_2d")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()
