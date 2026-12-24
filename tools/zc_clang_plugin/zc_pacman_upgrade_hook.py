@@ -23,6 +23,20 @@ from pathlib import Path
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_WRAPPER = _SCRIPT_DIR / "zc-clang-cc"
 _COMPILER_PKGS = frozenset({"clang", "llvm-libs"})
+_EAC_PROTECTED_TOKENS = (
+    "linux-cachyos-eac",
+    "easyanticheat",
+    "proton",
+    "wine",
+    "vkd3d",
+    "dxvk",
+    "steam",
+)
+
+
+def _is_eac_protected(package: str, path_str: str) -> bool:
+    hay = f"{package} {path_str}".lower()
+    return any(tok in hay for tok in _EAC_PROTECTED_TOKENS)
 
 
 def _audit_binary_targets(binary_targets: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -39,7 +53,11 @@ def _audit_binary_targets(binary_targets: list[dict[str, object]]) -> list[dict[
             out.append({"path": str(bt.get("path", "")), "status": "unavailable", "error": str(exc)})
         return out
     for bt in binary_targets:
+        pkg = str(bt.get("package", ""))
         p = Path(str(bt.get("path", "")))
+        if _is_eac_protected(pkg, str(p)):
+            out.append({"path": str(p), "package": pkg, "status": "skipped_eac_protected"})
+            continue
         if not p.is_file():
             out.append({"path": str(p), "status": "skipped_missing"})
             continue
@@ -109,6 +127,10 @@ def run_upgrade_hook(
 
     for idx, tgt in enumerate(targets):
         src = str(tgt.get("source", ""))
+        pkg = str(tgt.get("package", ""))
+        if _is_eac_protected(pkg, src):
+            results.append({"source": src, "package": pkg, "status": "skipped_eac_protected"})
+            continue
         if not src or not os.path.isfile(src):
             results.append({"source": src, "status": "skipped_missing"})
             continue
@@ -135,10 +157,15 @@ def run_upgrade_hook(
 
     binary_audits = _audit_binary_targets(binary_targets)
 
+    eac_skipped = sum(1 for r in results if r.get("status") == "skipped_eac_protected") + sum(
+        1 for b in binary_audits if b.get("status") == "skipped_eac_protected"
+    )
+
     report: dict[str, object] = {
         "packages_upgraded": packages,
         "manifest": str(manifest_path) if manifest_path else None,
         "dual_boot_fallback_policy": "keep_stock_cachyos_entry",
+        "eac_protected_skipped": eac_skipped,
         "plugin_rebuild": plugin_rebuild,
         "targets_processed": len(results),
         "binary_targets_audited": len(binary_audits),

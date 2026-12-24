@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""ZC Gaming Control Center — Sovereign 0.01% Gaming & EAC Linux v2 Interface.
+
+Zero external Python dependencies (pure stdlib). Provides 3 unified interfaces:
+  1. `zc-gaming`          — Interactive ANSI TUI Dashboard (TTY)
+  2. `zc-gaming --gui`    — Local Dark-Mode Web Control Center (127.0.0.1:7742)
+  3. `zc-gaming <cmd>`    — Scriptable CLI (`doctor`, `bench`, `launch-env`, `apply`)
+
+100% EAC Linux v2 compliant:
+  - Never modifies `linux-cachyos-eac`, Secure Boot keys, Proton, Wine, or game binaries.
+  - Audits all 8 EAC Linux v2 requirements + eMudhra (`fortnite2shell`) trust-store hygiene.
+  - Orchestrates ZC's external closed-loop C11 engine (`zc_frame_sync_v1` + `zc_late_reproj_v2`
+    + `scx_zc` eBPF pre-emptive P-core evacuation).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import http.server
+import json
+import os
+import platform
+import shutil
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_LOOP_BIN_CANDIDATES = (
+    _SCRIPT_DIR / "zc_gaming_loop",
+    Path.home() / ".local/bin/zc_gaming_loop",
+    Path("/usr/local/bin/zc_gaming_loop"),
+)
+
+_CA_BUNDLE_PATHS = (
+    Path("/etc/ssl/certs/ca-certificates.crt"),
+    Path("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"),
+)
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _find_loop_bin() -> Path | None:
+    for p in _LOOP_BIN_CANDIDATES:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    found = shutil.which("zc_gaming_loop")
+    return Path(found) if found else None
+
+
+def _check_secure_boot() -> tuple[str, str]:
+    efivars = Path("/sys/firmware/efi/efivars")
+    if not efivars.is_dir():
+        return ("FAIL", "UEFI efivars absent (Legacy BIOS or container)")
+    for p in efivars.glob("SecureBoot-*"):
+        try:
+            raw = p.read_bytes()
+            if len(raw) >= 5 and raw[4] == 1:
+                return ("PASS", "Secure Boot enabled in UEFI")
+            return ("FAIL", "Secure Boot disabled in UEFI")
+        except OSError as exc:
+            return ("WARN", f"Cannot read {p.name}: {exc}")
+    return ("WARN", "SecureBoot EFI variable not found")
+
+
+def _check_tpm2() -> tuple[str, str]:
+    if Path("/dev/tpmrm0").exists() or Path("/dev/tpm0").exists():
+        return ("PASS", "TPM 2.0 device present (/dev/tpmrm0)")
+    return ("FAIL", "No /dev/tpmrm0 device (enable fTPM/PTT in BIOS)")
+
+
+def _check_measured_boot() -> tuple[str, str]:
+    log = Path("/sys/kernel/security/tpm0/binary_bios_measurements")
+    if log.exists():
+        return ("PASS", "TPM Measured Boot event log present")
+    if Path("/sys/firmware/efi/efivars").is_dir():
+        return ("WARN", "TPM event log unreadable (normal without root)")
+    return ("FAIL", "Measured Boot unavailable")
+
+
+def _check_iommu() -> tuple[str, str]:
+    cmdline = _read_text(Path("/proc/cmdline"))
+    iommu_dir = Path("/sys/kernel/iommu_groups")
+    groups = list(iommu_dir.iterdir()) if iommu_dir.is_dir() else []
+    if "iommu=pt" in cmdline or "iommu.passthrough=1" in cmdline:
+        return ("FAIL", "IOMMU passthrough enabled (EAC v2 requires passthrough OFF)")
+    if groups:
+        return ("PASS", f"IOMMU active ({len(groups)} groups, passthrough OFF)")
+    return ("FAIL", "No active IOMMU groups (enable VT-d / AMD-Vi in BIOS)")
+
+
+def _check_lockdown() -> tuple[str, str]:
+    txt = _read_text(Path("/sys/kernel/security/lockdown"))
+    if "[integrity]" in txt or "[confidentiality]" in txt:
+        return ("PASS", f"Kernel lockdown active: {txt}")
+    if txt:
+        return ("FAIL", f"Kernel lockdown not in integrity mode: {txt}")
+    return ("WARN", "/sys/kernel/security/lockdown not readable")
+
+
+def _check_kexec() -> tuple[str, str]:
+    val = _read_text(Path("/proc/sys/kernel/kexec_load_disabled"))
+    if val == "1":
+        return ("PASS", "kexec_load_disabled = 1")
+    if val == "0":
+        return ("FAIL", "kexec is enabled (EAC v2 requires kexec disabled)")
+    return ("WARN", "kexec sysctl absent (likely compiled out = OK)")
+
+
+def _check_bpf_lsm() -> tuple[str, str]:
+    lsm = _read_text(Path("/sys/kernel/security/lsm"))
+    if "bpf" in lsm.split(","):
+        return ("PASS", f"BPF LSM active ({lsm})")
+    if lsm:
+        return ("FAIL", f"BPF LSM missing from active LSMs ({lsm})")
+    return ("WARN", "/sys/kernel/security/lsm unreadable")
+
+
+def _check_kernel_eac() -> tuple[str, str]:
+    rel = platform.release()
+    if "eac" in rel.lower():
+        return ("PASS", f"EAC-signed kernel detected: {rel}")
+    return ("WARN", f"Running '{rel}' (install linux-cachyos-eac for Epic-trusted key)")
+
+
+def _check_emudhra() -> tuple[str, str]:
+    checked = 0
+    hits: list[str] = []
+    for p in _CA_BUNDLE_PATHS:
+        if not p.is_file():
+            continue
+        checked += 1
+        try:
+            data = p.read_text(encoding="utf-8", errors="replace").lower()
+            if "emudhra" in data:
+                hits.append(str(p))
+        except OSError:
+            pass
+    if hits:
+        return ("FAIL", f"eMudhra CA still in trust store ({', '.join(hits)}) — update ca-certificates! (fortnite2shell)")
+    if checked == 0:
+        return ("WARN", "No system CA bundle found to inspect")
+    return ("PASS", f"No eMudhra CA found across {checked} trust store(s) (fortnite2shell safe)")
+
+
+def _check_extras() -> dict[str, dict[str, str]]:
+    extras: dict[str, dict[str, str]] = {}
+    # sched_ext
+    if Path("/sys/kernel/sched_ext").is_dir():
+        state = _read_text(Path("/sys/kernel/sched_ext/state")) or "present"
+        ops = _read_text(Path("/sys/kernel/sched_ext/root/ops")) or "none"
+        extras["sched_ext"] = {"status": "PASS", "detail": f"state={state}, ops={ops}"}
+    else:
+        extras["sched_ext"] = {"status": "WARN", "detail": "/sys/kernel/sched_ext absent"}
+    # ntsync
+    if Path("/dev/ntsync").exists():
+        extras["ntsync"] = {"status": "PASS", "detail": "/dev/ntsync active (0-hop Proton sync)"}
+    else:
+        extras["ntsync"] = {"status": "WARN", "detail": "/dev/ntsync absent (modprobe ntsync)"}
+    # THP
+    thp = _read_text(Path("/sys/kernel/mm/transparent_hugepage/enabled"))
+    extras["thp"] = {
+        "status": "PASS" if ("[madvise]" in thp or "[always]" in thp) else "WARN",
+        "detail": thp or "unreadable",
+    }
+    # GPU vendor
+    gpu = "unknown"
+    try:
+        r = subprocess.run(["lspci"], text=True, capture_output=True, timeout=3)
+        out = r.stdout.lower()
+        if "nvidia" in out:
+            gpu = "nvidia"
+        elif "amd" in out or "radeon" in out:
+            gpu = "amd"
+        elif "intel" in out and ("vga" in out or "3d" in out):
+            gpu = "intel"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    extras["gpu_vendor"] = {"status": "INFO", "detail": gpu}
+    # C11 engine binary
+    lb = _find_loop_bin()
+    extras["zc_gaming_loop"] = {
+        "status": "PASS" if lb else "WARN",
+        "detail": str(lb) if lb else "not compiled yet (run install_zc_gaming.sh)",
+    }
+    # Kernel config check for SCHED_CLASS_EXT if /proc/config.gz exists
+    cfg_gz = Path("/proc/config.gz")
+    if cfg_gz.is_file():
+        try:
+            with gzip.open(cfg_gz, "rt", encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+            has_scx = "CONFIG_SCHED_CLASS_EXT=y" in txt
+            extras["kconfig_scx"] = {
+                "status": "PASS" if has_scx else "WARN",
+                "detail": "CONFIG_SCHED_CLASS_EXT=y" if has_scx else "CONFIG_SCHED_CLASS_EXT not =y",
+            }
+        except OSError:
+            pass
+    return extras
+
+
+def run_doctor() -> dict[str, Any]:
+    checks = [
+        ("1_signed_kernel", "Signed EAC Kernel", *_check_kernel_eac()),
+        ("2_tpm2", "TPM 2.0 Hardware", *_check_tpm2()),
+        ("3_secure_boot", "UEFI Secure Boot", *_check_secure_boot()),
+        ("4_measured_boot", "TPM Measured Boot", *_check_measured_boot()),
+        ("5_iommu", "IOMMU (passthrough OFF)", *_check_iommu()),
+        ("6_lockdown", "Kernel Lockdown (integrity)", *_check_lockdown()),
+        ("7_kexec", "kexec Disabled", *_check_kexec()),
+        ("8_bpf_lsm", "BPF LSM Active", *_check_bpf_lsm()),
+        ("sec_emudhra", "eMudhra Revoked (fortnite2shell)", *_check_emudhra()),
+    ]
+    eac_items = [
+        {"id": cid, "label": label, "status": st, "detail": det}
+        for cid, label, st, det in checks
+    ]
+    extras = _check_extras()
+    fails = sum(1 for x in eac_items if x["status"] == "FAIL")
+    warns = sum(1 for x in eac_items if x["status"] == "WARN")
+    return {
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "eac_v2_ready": fails == 0,
+        "fails": fails,
+        "warnings": warns,
+        "eac_checks": eac_items,
+        "zc_stack": extras,
+    }
+
+
+def build_launch_env(
+    nvidia_fix: bool = True,
+    gamescope: bool = True,
+    hz: int = 240,
+    width: int = 1920,
+    height: int = 1080,
+) -> dict[str, Any]:
+    cache_dir = str(Path.home() / ".cache/zc-shaders")
+    env_vars = {
+        "PROTON_USE_NTSYNC": "1",
+        "PROTON_ENABLE_NVAPI": "1" if nvidia_fix else "0",
+        "__GL_SHADER_DISK_CACHE": "1",
+        "__GL_SHADER_DISK_CACHE_SIZE": "10737418240",
+        "__GL_SHADER_DISK_CACHE_PATH": cache_dir,
+        "MESA_SHADER_CACHE_MAX_SIZE": "10G",
+        "MESA_SHADER_CACHE_DIR": cache_dir,
+    }
+    if nvidia_fix:
+        env_vars["VKD3D_DISABLE_EXTENSIONS"] = "VK_NV_raw_access_chains"
+
+    env_prefix = " ".join(f"{k}={v}" for k, v in env_vars.items())
+    if gamescope:
+        cap = max(60, hz - 3)
+        cmd = (
+            f"{env_prefix} gamescope -W {width} -H {height} -r {hz} "
+            f"--adaptive-sync --immediate-flips -f -- %command%"
+        )
+    else:
+        cmd = f"{env_prefix} %command%"
+    return {
+        "shader_cache_dir": cache_dir,
+        "env": env_vars,
+        "launch_command": cmd,
+        "eac_safe_note": "Zero binary injection, zero LD_PRELOAD, zero kernel tampering.",
+    }
+
+
+def run_c11_bench(frames: int = 240) -> dict[str, Any]:
+    lb = _find_loop_bin()
+    if lb is None:
+        return {"ok": False, "error": "zc_gaming_loop binary not found — run install_zc_gaming.sh first"}
+    try:
+        r = subprocess.run(
+            [str(lb), "--bench", "--frames", str(frames), "--json"],
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        if r.returncode != 0:
+            return {"ok": False, "error": (r.stderr or r.stdout or "bench failed").strip()}
+        data = json.loads(r.stdout.strip())
+        data["ok"] = True
+        data["binary"] = str(lb)
+        return data
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def apply_safe_profile(dry_run: bool = False) -> dict[str, Any]:
+    cache_dir = Path.home() / ".cache/zc-shaders"
+    actions: list[dict[str, str]] = []
+    if dry_run:
+        actions.append({"action": "mkdir_shader_cache", "status": "dry_run", "detail": str(cache_dir)})
+    else:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        actions.append({"action": "mkdir_shader_cache", "status": "applied", "detail": str(cache_dir)})
+
+    actions.append({
+        "action": "optional_root_nic_tuning",
+        "status": "manual_cmd",
+        "detail": "sudo ethtool -C <nic> rx-usecs 0 tx-usecs 0 && sudo tc qdisc replace dev <nic> root cake",
+    })
+    actions.append({
+        "action": "optional_root_thp",
+        "status": "manual_cmd",
+        "detail": "echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled",
+    })
+    return {"dry_run": dry_run, "actions": actions}
+
+
+# ---------------------------------------------------------------------------
+# Local Dark-Mode Web Control Center (127.0.0.1 only, zero external deps)
+# ---------------------------------------------------------------------------
+
+_WEB_HTML = """<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ZC Sovereign 0.01% — Gaming &amp; EAC v2 Control Center</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #131924; --border: #232d3f;
+    --text: #e6edf3; --muted: #8b949e; --accent: #38bdf8;
+    --pass: #22c55e; --warn: #f59e0b; --fail: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+         background: var(--bg); color: var(--text); padding: 24px; }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center;
+           border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: .3px; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border);
+          border-radius: 12px; padding: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); text-transform: uppercase; letter-spacing: .6px; }
+  .row { display: flex; justify-content: space-between; align-items: center;
+         padding: 7px 0; border-bottom: 1px solid #1b2230; font-size: 13px; gap: 8px; }
+  .row:last-child { border-bottom: none; }
+  .badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+  .PASS { background: rgba(34,197,94,.16); color: var(--pass); }
+  .WARN { background: rgba(245,158,11,.16); color: var(--warn); }
+  .FAIL { background: rgba(239,68,68,.16); color: var(--fail); }
+  .INFO { background: rgba(56,189,248,.16); color: var(--accent); }
+  .btn { background: var(--accent); color: #06121c; border: none; border-radius: 8px;
+         padding: 9px 14px; font-weight: 700; cursor: pointer; font-size: 13px; }
+  .btn.sec { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
+  .btn:hover { opacity: .9; }
+  pre { background: #080b10; border: 1px solid var(--border); border-radius: 8px;
+        padding: 12px; overflow-x: auto; font-size: 12px; color: #a5f3fc; }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
+  .kpi { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+  .kpi .v { font-size: 20px; font-weight: 800; color: var(--pass); }
+  .kpi .l { font-size: 11px; color: var(--muted); }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; font-size: 13px; }
+  input[type=number] { width: 78px; background: #080b10; color: var(--text);
+                       border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>ZC Sovereign 0.01% — Gaming &amp; EAC Linux v2</h1>
+      <div class="sub" id="sysmeta">Chargement de l'état système...</div>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn sec" onclick="refreshAll()">Rafraîchir</button>
+      <button class="btn" onclick="runBench()">Lancer Benchmark C11</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Audit EAC Linux v2 + Sécurité (fortnite2shell)</h2>
+      <div id="eac-list">Chargement...</div>
+    </div>
+
+    <div class="card">
+      <h2>Boucle Fermée ZC 0.01% (FrameSync + LateReproj + scx_zc eBPF)</h2>
+      <div class="kpis">
+        <div class="kpi"><div class="v" id="k-saved">--</div><div class="l">Latence p99 économisée</div></div>
+        <div class="kpi"><div class="v" id="k-reproj">--</div><div class="l">zc_late_reproj_v2 (Q16)</div></div>
+        <div class="kpi"><div class="v" id="k-bpf">--</div><div class="l">eBPF scx_zc (vérifié)</div></div>
+      </div>
+      <div id="zc-stack">Chargement...</div>
+      <pre id="bench-out">Cliquez sur "Lancer Benchmark C11" pour mesurer la boucle fermée en réel.</pre>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px;">
+    <h2>Commande de lancement Fortnite / Proton (100 % EAC-Safe)</h2>
+    <div class="controls">
+      <label><input type="checkbox" id="opt-nv" checked onchange="loadLaunch()" /> Correctif NVIDIA Xid 109 (VKD3D)</label>
+      <label><input type="checkbox" id="opt-gs" checked onchange="loadLaunch()" /> Gamescope Direct Scanout</label>
+      <label>Hz: <input type="number" id="opt-hz" value="240" min="60" max="540" onchange="loadLaunch()" /></label>
+      <button class="btn sec" onclick="copyCmd()">Copier la commande</button>
+      <button class="btn sec" onclick="applySafe()">Créer dossier cache shaders</button>
+    </div>
+    <pre id="launch-cmd">Chargement...</pre>
+  </div>
+</div>
+<script>
+async function refreshAll() {
+  const d = await (await fetch('/api/doctor')).json();
+  document.getElementById('sysmeta').textContent =
+    `Noyau: ${d.kernel} (${d.arch}) | EAC v2: ${d.eac_v2_ready ? 'PRÊT' : d.fails + ' blocage(s)'}`;
+  document.getElementById('eac-list').innerHTML = d.eac_checks.map(c =>
+    `<div class="row"><div><b>${c.label}</b><div style="color:#8b949e;font-size:11px">${c.detail}</div></div>` +
+    `<span class="badge ${c.status}">${c.status}</span></div>`
+  ).join('');
+  document.getElementById('zc-stack').innerHTML = Object.entries(d.zc_stack).map(([k, v]) =>
+    `<div class="row"><div><b>${k}</b> <span style="color:#8b949e;font-size:11px">${v.detail}</span></div>` +
+    `<span class="badge ${v.status}">${v.status}</span></div>`
+  ).join('');
+  await loadLaunch();
+}
+async function loadLaunch() {
+  const nv = document.getElementById('opt-nv').checked ? 1 : 0;
+  const gs = document.getElementById('opt-gs').checked ? 1 : 0;
+  const hz = document.getElementById('opt-hz').value || 240;
+  const r = await (await fetch(`/api/launch?nvidia_fix=${nv}&gamescope=${gs}&hz=${hz}`)).json();
+  document.getElementById('launch-cmd').textContent = r.launch_command;
+}
+async function runBench() {
+  document.getElementById('bench-out').textContent = 'Benchmark C11 en cours...';
+  const b = await (await fetch('/api/bench')).json();
+  if (!b.ok) {
+    document.getElementById('bench-out').textContent = 'Erreur: ' + b.error;
+    return;
+  }
+  document.getElementById('k-saved').textContent = '-' + b.latency_saved_p99_us + ' us';
+  document.getElementById('k-reproj').textContent = b.reproj_avg_us + ' us';
+  document.getElementById('k-bpf').textContent = b.ebpf_insn_count + ' insns';
+  document.getElementById('bench-out').textContent = JSON.stringify(b, null, 2);
+}
+async function applySafe() {
+  const r = await (await fetch('/api/apply', {method:'POST'})).json();
+  alert('Profil sûr appliqué : ' + JSON.stringify(r.actions.map(a => a.action + '=' + a.status)));
+}
+function copyCmd() {
+  navigator.clipboard.writeText(document.getElementById('launch-cmd').textContent);
+}
+refreshAll();
+</script>
+</body>
+</html>
+"""
+
+
+class _GuiHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, obj: Any, status: int = 200) -> None:
+        body = json.dumps(obj, indent=2, sort_keys=True).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/":
+            body = _WEB_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/api/doctor":
+            self._send_json(run_doctor())
+            return
+        if parsed.path == "/api/bench":
+            self._send_json(run_c11_bench(240))
+            return
+        if parsed.path == "/api/launch":
+            qs = urllib.parse.parse_qs(parsed.query)
+            nv = qs.get("nvidia_fix", ["1"])[0] == "1"
+            gs = qs.get("gamescope", ["1"])[0] == "1"
+            hz = int(qs.get("hz", ["240"])[0])
+            self._send_json(build_launch_env(nvidia_fix=nv, gamescope=gs, hz=hz))
+            return
+        self._send_json({"error": "not_found"}, status=404)
+
+    def do_POST(self) -> None:
+        if self.path == "/api/apply":
+            self._send_json(apply_safe_profile(dry_run=False))
+            return
+        self._send_json({"error": "not_found"}, status=404)
+
+
+def run_gui(port: int = 7742, open_browser: bool = True) -> int:
+    socketserver.TCPServer.allow_reuse_address = True
+    with socketserver.TCPServer(("127.0.0.1", port), _GuiHandler) as httpd:
+        actual_port = httpd.server_address[1]
+        url = f"http://127.0.0.1:{actual_port}/"
+        print(f"[zc-gaming] Web Control Center running at {url} (Ctrl+C to stop)", flush=True)
+        if open_browser:
+            threading.Timer(0.3, lambda: webbrowser.open(url)).start()
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\n[zc-gaming] Stopped.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Interactive ANSI TUI Dashboard
+# ---------------------------------------------------------------------------
+
+def _color_badge(st: str) -> str:
+    colors = {"PASS": "\033[32m", "WARN": "\033[33m", "FAIL": "\033[31m", "INFO": "\033[36m"}
+    return f"{colors.get(st, '')}[{st:4s}]\033[0m"
+
+
+def _print_doctor(doc: dict[str, Any]) -> None:
+    print(f"\n\033[1;36m=== ZC Sovereign 0.01% — EAC Linux v2 & Gaming Doctor ===\033[0m")
+    print(f"Kernel: {doc['kernel']} ({doc['arch']}) | EAC v2 Ready: {doc['eac_v2_ready']} (fails={doc['fails']}, warns={doc['warnings']})\n")
+    for c in doc["eac_checks"]:
+        print(f"  {_color_badge(c['status'])} {c['label']:34s} — {c['detail']}")
+    print("\n  \033[1mZC Programmable Stack:\033[0m")
+    for k, v in doc["zc_stack"].items():
+        print(f"  {_color_badge(v['status'])} {k:34s} — {v['detail']}")
+    print()
+
+
+def run_tui() -> int:
+    while True:
+        doc = run_doctor()
+        _print_doctor(doc)
+        print("  [1] Rafraîchir l'audit EAC v2 + eMudhra")
+        print("  [2] Lancer le benchmark C11 boucle fermée (FrameSync + LateReproj + scx_zc eBPF)")
+        print("  [3] Afficher la commande de lancement Fortnite (Proton + Gamescope + NVIDIA fix)")
+        print("  [4] Appliquer le profil sûr (cache shaders 10 Go + commandes réseau/THP)")
+        print("  [5] Ouvrir l'interface Web Control Center (http://127.0.0.1:7742)")
+        print("  [q] Quitter")
+        try:
+            choice = input("\nChoix > ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice == "q":
+            return 0
+        if choice == "1":
+            continue
+        if choice == "2":
+            b = run_c11_bench(240)
+            print("\n" + json.dumps(b, indent=2) + "\n")
+            input("Entrée pour continuer...")
+        elif choice == "3":
+            le = build_launch_env(nvidia_fix=True, gamescope=True, hz=240)
+            print("\nCommande Heroic / Steam / Epic :\n  " + le["launch_command"] + "\n")
+            input("Entrée pour continuer...")
+        elif choice == "4":
+            res = apply_safe_profile(dry_run=False)
+            print("\n" + json.dumps(res, indent=2) + "\n")
+            input("Entrée pour continuer...")
+        elif choice == "5":
+            return run_gui(port=7742, open_browser=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ZC Sovereign 0.01% Gaming & EAC Linux v2 Control Center.")
+    ap.add_argument("--gui", action="store_true", help="Launch local Web Control Center on 127.0.0.1")
+    ap.add_argument("--port", type=int, default=7742, help="Port for --gui (default: 7742)")
+    ap.add_argument("--no-open", action="store_true", help="Do not auto-open browser in --gui mode")
+
+    sub = ap.add_subparsers(dest="cmd")
+    p_doc = sub.add_parser("doctor", help="Audit all 8 EAC Linux v2 requirements + eMudhra + ZC stack")
+    p_doc.add_argument("--json", action="store_true")
+
+    p_bench = sub.add_parser("bench", help="Run C11 closed-loop FrameSync + LateReproj + scx_zc eBPF benchmark")
+    p_bench.add_argument("--frames", type=int, default=240)
+    p_bench.add_argument("--json", action="store_true")
+
+    p_le = sub.add_parser("launch-env", help="Print safe Fortnite/Proton launch command")
+    p_le.add_argument("--no-nvidia-fix", action="store_true")
+    p_le.add_argument("--no-gamescope", action="store_true")
+    p_le.add_argument("--hz", type=int, default=240)
+    p_le.add_argument("--json", action="store_true")
+
+    p_ap = sub.add_parser("apply", help="Apply safe reversible runtime profile")
+    p_ap.add_argument("--dry-run", action="store_true")
+    p_ap.add_argument("--json", action="store_true")
+
+    args = ap.parse_args()
+
+    if args.gui:
+        return run_gui(port=args.port, open_browser=not args.no_open)
+    if args.cmd == "doctor":
+        doc = run_doctor()
+        if args.json:
+            print(json.dumps(doc, indent=2, sort_keys=True))
+        else:
+            _print_doctor(doc)
+        return 0
+    if args.cmd == "bench":
+        b = run_c11_bench(args.frames)
+        print(json.dumps(b, indent=2, sort_keys=True))
+        return 0 if b.get("ok") else 1
+    if args.cmd == "launch-env":
+        le = build_launch_env(
+            nvidia_fix=not args.no_nvidia_fix,
+            gamescope=not args.no_gamescope,
+            hz=args.hz,
+        )
+        if args.json:
+            print(json.dumps(le, indent=2, sort_keys=True))
+        else:
+            print(le["launch_command"])
+        return 0
+    if args.cmd == "apply":
+        res = apply_safe_profile(dry_run=args.dry_run)
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0
+
+    if sys.stdin.isatty():
+        return run_tui()
+    _print_doctor(run_doctor())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
