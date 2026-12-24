@@ -103,6 +103,9 @@ foreach(t IN ITEMS
     test_module_cjo
     test_posix_fastpipe
     test_posix_fastfork
+    test_posix_fastipc
+    test_posix_fastsync
+    test_posix_fasttmp
     test_runara_2d)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
@@ -110,7 +113,8 @@ foreach(t IN ITEMS
      OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for"
      OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
      OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_gguf_llm"
-     OR t STREQUAL "test_supercore" OR t STREQUAL "test_posix_fastpipe")
+     OR t STREQUAL "test_supercore" OR t STREQUAL "test_posix_fastpipe"
+     OR t STREQUAL "test_posix_fastipc" OR t STREQUAL "test_posix_fastsync")
     target_link_libraries(${t} PRIVATE Threads::Threads)
   endif()
   if(WIN32 AND (t STREQUAL "test_syscall_batch" OR t STREQUAL "test_io_uring" OR t STREQUAL "test_dataplane"))
@@ -147,6 +151,9 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_virtio_vrooom"
        OR t STREQUAL "test_posix_fastpipe"
        OR t STREQUAL "test_posix_fastfork"
+       OR t STREQUAL "test_posix_fastipc"
+       OR t STREQUAL "test_posix_fastsync"
+       OR t STREQUAL "test_posix_fasttmp"
        OR t STREQUAL "test_runara_2d")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()

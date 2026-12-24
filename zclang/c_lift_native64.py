@@ -1482,10 +1482,9 @@ def lift_c_native64_unit(
     if prune:
         unit = prune_dead_static_inlines(unit)
     if posix_zero_syscall:
-        from zclang.posix_escape_lowering import lower_posix_forks_unit, lower_posix_pipes_unit
+        from zclang.posix_escape_lowering import lower_posix_all_unit
 
-        unit = lower_posix_pipes_unit(unit).unit
-        unit = lower_posix_forks_unit(unit).unit
+        unit = lower_posix_all_unit(unit).unit
     if emit == "zc":
         return emit_native64_zc(unit, source=source)
     if emit == "c":
@@ -1594,35 +1593,13 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             pruned_unit, stats = prune_dead_static_inlines_with_stats(unit)
 
-        posix_info: Optional[Dict[str, object]] = None
-        posix_fork_info: Optional[Dict[str, object]] = None
+        posix_all_stats: Optional[Dict[str, object]] = None
         if args.posix_zero_syscall:
-            from zclang.posix_escape_lowering import lower_posix_forks_unit, lower_posix_pipes_unit
+            from zclang.posix_escape_lowering import lower_posix_all_unit
 
-            lowering = lower_posix_pipes_unit(pruned_unit)
-            pruned_unit = lowering.unit
-            posix_info = {
-                "lowered": [
-                    {"func": d.func_name, "var": d.var_name, "fastpipe": d.fastpipe_name, "reason": d.reason}
-                    for d in lowering.lowered
-                ],
-                "kept": [
-                    {"func": d.func_name, "var": d.var_name, "reason": d.reason}
-                    for d in lowering.kept
-                ],
-            }
-            fork_lowering = lower_posix_forks_unit(pruned_unit)
-            pruned_unit = fork_lowering.unit
-            posix_fork_info = {
-                "lowered": [
-                    {"func": d.func_name, "pid_var": d.pid_var, "fastfork": d.fastfork_name, "reason": d.reason}
-                    for d in fork_lowering.lowered
-                ],
-                "kept": [
-                    {"func": d.func_name, "pid_var": d.pid_var, "reason": d.reason}
-                    for d in fork_lowering.kept
-                ],
-            }
+            all_lowering = lower_posix_all_unit(pruned_unit)
+            pruned_unit = all_lowering.unit
+            posix_all_stats = all_lowering.to_stats_dict()
 
         src_for_spans = "" if args.preprocess else raw_source
         if args.format == "zc":
@@ -1648,10 +1625,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
                 "output_bytes": len(out_text.encode("utf-8")),
                 "directives": [f"{m}({a})" for m, a in dirs],
             })
-            if posix_info is not None:
-                stats_payload["posix_pipes"] = posix_info
-            if posix_fork_info is not None:
-                stats_payload["posix_forks"] = posix_fork_info
+            if posix_all_stats is not None:
+                stats_payload.update(posix_all_stats)
             sp = Path(args.stats_json)
             sp.parent.mkdir(parents=True, exist_ok=True)
             sp.write_text(json.dumps(stats_payload, indent=2) + "\n", encoding="utf-8")

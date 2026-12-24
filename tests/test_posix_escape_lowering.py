@@ -13,7 +13,18 @@ import unittest
 
 from zclang.c_lift_native64 import lift_c_native64_source
 from zclang.c_lift_parser import parse_c_source
-from zclang.posix_escape_lowering import lower_posix_forks_unit, lower_posix_pipes_unit
+from zclang.posix_escape_lowering import (
+    POSIX_SYSCALL_CATALOG,
+    lower_posix_all_unit,
+    lower_posix_anon_mmaps_unit,
+    lower_posix_forks_unit,
+    lower_posix_local_mutexes_unit,
+    lower_posix_pid_cache_unit,
+    lower_posix_pipes_unit,
+    lower_posix_socketpairs_unit,
+    lower_posix_tmpfiles_unit,
+    posix_catalog_summary,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CSRC_DIR = REPO_ROOT / "csrc"
@@ -434,6 +445,303 @@ int main(void) {
             self.assertEqual(r1.stdout, r2.stdout)
             self.assertEqual(r2.returncode, 42)
             self.assertEqual(r2.stdout.strip(), "exited=1 code=42")
+
+    def test_posix_syscall_catalog_completeness_and_honesty(self) -> None:
+        valid_tiers = {"ZERO_SYSCALL_PROVED", "HOIST_CONTROL_PLANE", "KERNEL_REQUIRED"}
+        for name, tier in POSIX_SYSCALL_CATALOG.items():
+            self.assertIn(tier, valid_tiers, f"{name} has invalid tier {tier}")
+
+        # Spot-check honest tier classifications
+        for sym in (
+            "pipe", "fork", "waitpid", "_exit", "socketpair", "mmap", "munmap",
+            "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_trylock",
+            "pthread_mutex_unlock", "pthread_mutex_destroy",
+            "getpid", "getuid", "getgid", "mkstemp", "tmpfile",
+            "pread", "pwrite", "lseek", "ftruncate",
+        ):
+            self.assertEqual(POSIX_SYSCALL_CATALOG.get(sym), "ZERO_SYSCALL_PROVED", sym)
+
+        for sym in ("open", "openat", "memfd_create", "shm_open", "clock_gettime", "AF_XDP", "io_uring_setup"):
+            self.assertEqual(POSIX_SYSCALL_CATALOG.get(sym), "HOIST_CONTROL_PLANE", sym)
+
+        for sym in (
+            "execve", "execvp", "dup", "dup2", "dup3", "epoll_ctl", "epoll_wait",
+            "poll", "select", "fcntl", "ioctl", "sendmsg", "recvmsg",
+            "connect", "bind", "listen", "accept", "chdir", "chroot",
+            "setuid", "setgid", "setsid", "signal", "sigaction",
+            "mprotect", "chmod", "chown", "unlink", "rename",
+            "fsync", "fdatasync", "kill",
+        ):
+            self.assertEqual(POSIX_SYSCALL_CATALOG.get(sym), "KERNEL_REQUIRED", sym)
+
+        summary = posix_catalog_summary()
+        self.assertEqual(
+            summary["ZERO_SYSCALL_PROVED"] + summary["HOIST_CONTROL_PLANE"] + summary["KERNEL_REQUIRED"],
+            summary["total"],
+        )
+        self.assertEqual(summary["total"], len(POSIX_SYSCALL_CATALOG))
+
+    def test_socketpair_positive_and_negative(self) -> None:
+        pos_src = """
+int sp_ok(void) {
+    int sv[2];
+    char buf[8];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    send(sv[0], buf, 8, 0);
+    recv(sv[1], buf, 8, 0);
+    close(sv[0]);
+    close(sv[1]);
+    return 0;
+}
+"""
+        unit = parse_c_source(pos_src, filename="sp_ok.c")
+        res = lower_posix_socketpairs_unit(unit)
+        self.assertTrue(res.changed)
+        self.assertEqual(len(res.lowered), 1)
+        emitted = lift_c_native64_source(pos_src, prune=False, posix_zero_syscall=True)
+        self.assertIn('#include "zc_posix_fastipc.h"', emitted)
+        self.assertIn("ZcPosixFastSockPairBuf __zc_fsp_sv", emitted)
+        self.assertIn("zc_fsp_buf_init((&__zc_fsp_sv), 0)", emitted)
+        self.assertIn("zc_fsp_send((&__zc_fsp_sv), 0, buf, 8)", emitted)
+        self.assertIn("zc_fsp_recv((&__zc_fsp_sv), 1, buf, 8)", emitted)
+        self.assertIn("zc_fsp_close((&__zc_fsp_sv), 0)", emitted)
+        self.assertIn("zc_fsp_close((&__zc_fsp_sv), 1)", emitted)
+
+        neg_cases = [
+            ("dup2", "int f(void) { int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); dup2(sv[0], 0); return 0; }", "dup2"),
+            ("sendmsg", "int f(void) { int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); sendmsg(sv[0], 0, 0); return 0; }", "sendmsg"),
+            ("fork", "int f(void) { int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); fork(); close(sv[0]); close(sv[1]); return 0; }", "fork"),
+            ("addr_taken", "int f(void) { int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); int *p = &sv[0]; (void)p; return 0; }", "address taken"),
+            ("epoll", "int f(int ep) { int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); epoll_ctl(ep, 1, sv[0], 0); return 0; }", "epoll_ctl"),
+        ]
+        for label, src, expected in neg_cases:
+            with self.subTest(case=label):
+                u = parse_c_source(src, filename=f"sp_{label}.c")
+                r = lower_posix_socketpairs_unit(u)
+                self.assertFalse(r.changed)
+                self.assertEqual(len(r.kept), 1)
+                self.assertIn(expected, r.kept[0].reason)
+
+    def test_anon_mmap_positive_and_negative(self) -> None:
+        pos_src = """
+int mmap_ok(void) {
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    p[0] = 42;
+    munmap(p, 4096);
+    return 0;
+}
+"""
+        unit = parse_c_source(pos_src, filename="mmap_ok.c")
+        res = lower_posix_anon_mmaps_unit(unit)
+        self.assertTrue(res.changed)
+        self.assertEqual(len(res.lowered), 1)
+        emitted = lift_c_native64_source(pos_src, prune=False, posix_zero_syscall=True)
+        self.assertIn('#include "zc_posix_fastipc.h"', emitted)
+        self.assertIn("ZcPosixFastAnonMmap __zc_fam_p", emitted)
+        self.assertIn("zc_fam_init(", emitted)
+        self.assertIn("zc_fam_mmap(", emitted)
+        self.assertIn("zc_fam_munmap(", emitted)
+
+        neg_cases = [
+            ("mprotect", "int f(void) { char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(p, 4096, PROT_READ); munmap(p, 4096); return 0; }", "mprotect"),
+            ("return_ptr", "void *f(void) { void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p; }", "return"),
+            ("fork", "int f(void) { char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); fork(); munmap(p, 4096); return 0; }", "fork"),
+            ("shared", "int f(void) { char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); munmap(p, 4096); return 0; }", "MAP_PRIVATE"),
+        ]
+        for label, src, expected in neg_cases:
+            with self.subTest(case=label):
+                u = parse_c_source(src, filename=f"mmap_{label}.c")
+                r = lower_posix_anon_mmaps_unit(u)
+                self.assertFalse(r.changed)
+                self.assertEqual(len(r.kept), 1)
+                self.assertIn(expected, r.kept[0].reason)
+
+    def test_local_mutex_positive_and_negative(self) -> None:
+        pos_src = """
+int mtx_ok(void) {
+    pthread_mutex_t m;
+    int x = 0;
+    pthread_mutex_init(&m, NULL);
+    pthread_mutex_lock(&m);
+    x = x + 1;
+    pthread_mutex_unlock(&m);
+    pthread_mutex_trylock(&m);
+    pthread_mutex_unlock(&m);
+    pthread_mutex_destroy(&m);
+    return x;
+}
+"""
+        unit = parse_c_source(pos_src, filename="mtx_ok.c")
+        res = lower_posix_local_mutexes_unit(unit)
+        self.assertTrue(res.changed)
+        self.assertEqual(len(res.lowered), 1)
+        emitted = lift_c_native64_source(pos_src, prune=False, posix_zero_syscall=True)
+        self.assertIn('#include "zc_posix_fastsync.h"', emitted)
+        self.assertIn("ZcPosixFastMutex __zc_fm_m", emitted)
+        self.assertIn("zc_fm_init((&__zc_fm_m), true)", emitted)
+        self.assertIn("zc_fm_lock((&__zc_fm_m))", emitted)
+        self.assertIn("zc_fm_trylock((&__zc_fm_m))", emitted)
+        self.assertIn("zc_fm_unlock((&__zc_fm_m))", emitted)
+        self.assertIn("zc_fm_destroy((&__zc_fm_m))", emitted)
+
+        neg_cases = [
+            ("pthread_create", "int f(void *fn) { pthread_mutex_t m; pthread_mutex_init(&m, NULL); pthread_create(0, 0, fn, &m); pthread_mutex_destroy(&m); return 0; }", "pthread_create"),
+            ("external_call", "int ext(void *p); int f(void) { pthread_mutex_t m; pthread_mutex_init(&m, NULL); ext(&m); pthread_mutex_destroy(&m); return 0; }", "ext"),
+            ("return_ptr", "void *f(void) { pthread_mutex_t m; pthread_mutex_init(&m, NULL); return &m; }", "return"),
+        ]
+        for label, src, expected in neg_cases:
+            with self.subTest(case=label):
+                u = parse_c_source(src, filename=f"mtx_{label}.c")
+                r = lower_posix_local_mutexes_unit(u)
+                self.assertFalse(r.changed)
+                self.assertEqual(len(r.kept), 1)
+                self.assertIn(expected, r.kept[0].reason)
+
+    def test_pid_cache_positive_and_negative(self) -> None:
+        pos_src = """
+int ids_ok(void) {
+    int a = getpid();
+    int b = getuid();
+    int c = getgid();
+    return a + b + c;
+}
+"""
+        unit = parse_c_source(pos_src, filename="ids_ok.c")
+        res = lower_posix_pid_cache_unit(unit)
+        self.assertTrue(res.changed)
+        self.assertEqual(len(res.lowered), 1)
+        emitted = lift_c_native64_source(pos_src, prune=False, posix_zero_syscall=True)
+        self.assertIn('#include "zc_posix_fastsync.h"', emitted)
+        self.assertIn("ZcPosixFastIdCache __zc_fic", emitted)
+        self.assertIn("zc_fic_init((&__zc_fic), getpid(), getuid(), getgid())", emitted)
+        self.assertIn("zc_fic_getpid((&__zc_fic))", emitted)
+        self.assertIn("zc_fic_getuid((&__zc_fic))", emitted)
+        self.assertIn("zc_fic_getgid((&__zc_fic))", emitted)
+
+        loop_src = """
+int ids_loop(int n) {
+    int s = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        s = s + getpid();
+    }
+    return s;
+}
+"""
+        self.assertTrue(lower_posix_pid_cache_unit(parse_c_source(loop_src, filename="ids_loop.c")).changed)
+
+        neg_cases = [
+            ("fork", "int f(void) { int a = getpid(); fork(); return a + getpid(); }", "fork"),
+            ("setuid", "int f(void) { int a = getuid(); setuid(1000); return a + getuid(); }", "setuid"),
+            ("execve", "int f(char *const a[]) { int x = getpid(); execve(a[0], a, 0); return x + getpid(); }", "execve"),
+        ]
+        for label, src, expected in neg_cases:
+            with self.subTest(case=label):
+                u = parse_c_source(src, filename=f"ids_{label}.c")
+                r = lower_posix_pid_cache_unit(u)
+                self.assertFalse(r.changed)
+                self.assertEqual(len(r.kept), 1)
+                self.assertIn(expected, r.kept[0].reason)
+
+    def test_tmpfile_positive_and_negative(self) -> None:
+        pos_src = """
+int tmp_ok(void) {
+    char tmpl[16];
+    char buf[8];
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return -1;
+    write(fd, buf, 8);
+    pwrite(fd, buf, 4, 2);
+    lseek(fd, 0, 0);
+    read(fd, buf, 8);
+    pread(fd, buf, 4, 2);
+    ftruncate(fd, 4);
+    close(fd);
+    unlink(tmpl);
+    return 0;
+}
+"""
+        unit = parse_c_source(pos_src, filename="tmp_ok.c")
+        res = lower_posix_tmpfiles_unit(unit)
+        self.assertTrue(res.changed)
+        self.assertEqual(len(res.lowered), 1)
+        emitted = lift_c_native64_source(pos_src, prune=False, posix_zero_syscall=True)
+        self.assertIn('#include "zc_posix_fasttmp.h"', emitted)
+        self.assertIn("ZcPosixFastTmpFileBuf __zc_ftf_fd", emitted)
+        self.assertIn("zc_ftf_buf_init((&__zc_ftf_fd))", emitted)
+        self.assertIn("zc_ftf_write((&__zc_ftf_fd), buf, 8)", emitted)
+        self.assertIn("zc_ftf_pwrite((&__zc_ftf_fd), buf, 4, 2)", emitted)
+        self.assertIn("zc_ftf_lseek((&__zc_ftf_fd), 0, 0)", emitted)
+        self.assertIn("zc_ftf_read((&__zc_ftf_fd), buf, 8)", emitted)
+        self.assertIn("zc_ftf_pread((&__zc_ftf_fd), buf, 4, 2)", emitted)
+        self.assertIn("zc_ftf_ftruncate((&__zc_ftf_fd), 4)", emitted)
+        self.assertIn("zc_ftf_close((&__zc_ftf_fd))", emitted)
+        self.assertNotIn("unlink(tmpl)", emitted)
+
+        neg_cases = [
+            ("return_fd", "int f(char *t) { int fd = mkstemp(t); return fd; }", "return"),
+            ("dup2", "int f(char *t) { int fd = mkstemp(t); dup2(fd, 1); close(fd); return 0; }", "dup2"),
+            ("fork", "int f(char *t) { int fd = mkstemp(t); fork(); close(fd); return 0; }", "fork"),
+            ("fsync", "int f(char *t) { int fd = mkstemp(t); fsync(fd); close(fd); return 0; }", "fsync"),
+        ]
+        for label, src, expected in neg_cases:
+            with self.subTest(case=label):
+                u = parse_c_source(src, filename=f"tmp_{label}.c")
+                r = lower_posix_tmpfiles_unit(u)
+                self.assertFalse(r.changed)
+                self.assertEqual(len(r.kept), 1)
+                self.assertIn(expected, r.kept[0].reason)
+
+    def test_lower_posix_all_unit_stats_keys(self) -> None:
+        src = """
+int combo(void) {
+    int fds[2];
+    int sv[2];
+    char buf[8];
+    pthread_mutex_t m;
+    char tmpl[16];
+    int fd;
+    pipe(fds);
+    write(fds[1], buf, 8);
+    read(fds[0], buf, 8);
+    close(fds[0]);
+    close(fds[1]);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    send(sv[0], buf, 8, 0);
+    recv(sv[1], buf, 8, 0);
+    close(sv[0]);
+    close(sv[1]);
+    pthread_mutex_init(&m, NULL);
+    pthread_mutex_lock(&m);
+    pthread_mutex_unlock(&m);
+    pthread_mutex_destroy(&m);
+    fd = mkstemp(tmpl);
+    write(fd, buf, 8);
+    close(fd);
+    unlink(tmpl);
+    return getpid() + getuid();
+}
+"""
+        unit = parse_c_source(src, filename="combo.c")
+        res = lower_posix_all_unit(unit)
+        self.assertTrue(res.changed)
+        stats = res.to_stats_dict()
+        for key in (
+            "posix_pipes",
+            "posix_forks",
+            "posix_socketpairs",
+            "posix_anon_mmaps",
+            "posix_local_mutexes",
+            "posix_pid_caches",
+            "posix_tmpfiles",
+            "posix_catalog_summary",
+        ):
+            self.assertIn(key, stats)
+        self.assertEqual(len(stats["posix_pipes"]["lowered"]), 1)
+        self.assertEqual(len(stats["posix_socketpairs"]["lowered"]), 1)
+        self.assertEqual(len(stats["posix_local_mutexes"]["lowered"]), 1)
+        self.assertEqual(len(stats["posix_pid_caches"]["lowered"]), 1)
+        self.assertEqual(len(stats["posix_tmpfiles"]["lowered"]), 1)
 
 
 if __name__ == "__main__":
