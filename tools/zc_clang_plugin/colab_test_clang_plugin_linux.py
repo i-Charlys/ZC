@@ -80,17 +80,19 @@ plugin_build_sec = round(time.time() - t_p, 2)
 plugin_bytes = plugin_so.stat().st_size
 print(f"Built zc_clang_plugin.so v2 ({plugin_bytes} B) in {plugin_build_sec}s | stamp={plugin_ver_stamp}", flush=True)
 
-# 4. Differential test & live A/B benchmark: plain clang -O3 vs zc-clang-cc -O3
-#    Exercises local #include "local_helper.h", __FILE__ preservation (#line),
-#    __attribute__((section(".noinstr.text"))) skip, and -MMD/-MF fixdep stripping.
+# 4. Differential test & live A/B benchmark: plain clang -O3 -D_FORTIFY_SOURCE=3 -pthread
+#    vs zc-clang-cc -O3 -D_FORTIFY_SOURCE=3 -pthread across ALL 4 POSIX families:
+#    pipe, sound multi-fork (PidVar), socketpair(AF_UNIX), and elided pthread_mutex_t.
 local_hdr = work / "local_helper.h"
 local_hdr.write_text("#ifndef LOCAL_HELPER_H\n#define LOCAL_HELPER_H\n#define ZC_LOCAL_MUL 3\n#endif\n", encoding="utf-8")
 
 bench_c = work / "userland_v2_bench.c"
 bench_c.write_text(r'''
 #define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -100,6 +102,12 @@ static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+__attribute__((noinline)) int escape_mutex_helper(pthread_mutex_t *mp) {
+    pthread_mutex_lock(mp);
+    pthread_mutex_unlock(mp);
+    return 5;
 }
 
 __attribute__((section(".noinstr.text"))) int zc_noinstr_sample(int x) {
@@ -138,32 +146,85 @@ int pipe_escaped_test(void) {
     return 7;
 }
 
-int fork_isolated_test(int x) {
-    pid_t pid = fork();
-    if (pid == 0) {
+/* Sound multi-fork in the SAME function: p1 is isolated, p2 escapes via execve. */
+int fork_multi_test(int x, int run_esc) {
+    int esc_rc = 0;
+    if (run_esc) {
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            char *argv[] = { "/bin/true", NULL };
+            execve("/bin/true", argv, NULL);
+            _exit(9);
+        }
+        int st2 = 0;
+        waitpid(p2, &st2, 0);
+        esc_rc = WIFEXITED(st2) ? WEXITSTATUS(st2) : -1;
+    }
+    pid_t p1 = fork();
+    if (p1 == 0) {
         int r = x * ZC_LOCAL_MUL + 1;
         _exit(r);
     }
-    int st = 0;
-    waitpid(pid, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    int st1 = 0;
+    waitpid(p1, &st1, 0);
+    int iso_rc = WIFEXITED(st1) ? WEXITSTATUS(st1) : -1;
+    return iso_rc + esc_rc;
 }
 
-int fork_escaped_exec_test(void) {
-    pid_t pid = fork();
-    if (pid == 0) {
-        char *argv[] = { "/bin/true", NULL };
-        execve("/bin/true", argv, NULL);
-        _exit(9);
+int sockpair_local_test(int n) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    int acc = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t v = (uint32_t)(i + 1);
+        uint32_t o = 0;
+        if (send(sv[0], &v, 4, 0) != 4) return -2;
+        if (recv(sv[1], &o, 4, 0) != 4) return -3;
+        acc += (int)o;
     }
-    int st = 0;
-    waitpid(pid, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    close(sv[0]);
+    close(sv[1]);
+    return acc;
+}
+
+int sockpair_escaped_test(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    int saved = dup(0);
+    dup2(sv[0], 0);
+    dup2(saved, 0);
+    close(saved);
+    close(sv[0]);
+    close(sv[1]);
+    return 11;
+}
+
+int mutex_local_test(int n) {
+    pthread_mutex_t m;
+    if (pthread_mutex_init(&m, NULL) != 0) return -1;
+    volatile int acc = 0;
+    for (int i = 0; i < n; i++) {
+        pthread_mutex_lock(&m);
+        acc += 1;
+        pthread_mutex_unlock(&m);
+    }
+    pthread_mutex_destroy(&m);
+    return (int)acc;
+}
+
+int mutex_escaped_test(void) {
+    pthread_mutex_t m;
+    if (pthread_mutex_init(&m, NULL) != 0) return -1;
+    int r = escape_mutex_helper(&m);
+    pthread_mutex_destroy(&m);
+    return r;
 }
 
 int main(void) {
     int esc_p = pipe_escaped_test();
-    int esc_f = fork_escaped_exec_test();
+    int esc_s = sockpair_escaped_test();
+    int esc_m = mutex_escaped_test();
+    int esc_f = fork_multi_test(14, 1);
     int ni = zc_noinstr_sample(41);
 
     uint64_t t0 = now_ns();
@@ -173,13 +234,23 @@ int main(void) {
     t0 = now_ns();
     int f_sum = 0;
     for (int i = 0; i < 200; i++) {
-        f_sum += fork_isolated_test(14);
+        f_sum += fork_multi_test(14, 0);
     }
     uint64_t f_ns = now_ns() - t0;
 
-    printf("PARITY pipe_sum=%d fork_sum=%d esc_p=%d esc_f=%d ni=%d file=%s\n",
-           p_sum, f_sum, esc_p, esc_f, ni, __FILE__);
-    fprintf(stderr, "TIMING pipe_ns=%llu fork_ns=%llu\n", (unsigned long long)p_ns, (unsigned long long)f_ns);
+    t0 = now_ns();
+    int s_sum = sockpair_local_test(20000);
+    uint64_t s_ns = now_ns() - t0;
+
+    t0 = now_ns();
+    int m_sum = mutex_local_test(200000);
+    uint64_t m_ns = now_ns() - t0;
+
+    printf("PARITY pipe_sum=%d fork_sum=%d sock_sum=%d mtx_sum=%d esc_p=%d esc_f=%d esc_s=%d esc_m=%d ni=%d file=%s\n",
+           p_sum, f_sum, s_sum, m_sum, esc_p, esc_f, esc_s, esc_m, ni, __FILE__);
+    fprintf(stderr, "TIMING pipe_ns=%llu fork_ns=%llu sock_ns=%llu mtx_ns=%llu\n",
+            (unsigned long long)p_ns, (unsigned long long)f_ns,
+            (unsigned long long)s_ns, (unsigned long long)m_ns);
     return 0;
 }
 ''', encoding="utf-8")
@@ -195,10 +266,11 @@ wrapper_env["ZC_CLANG_CAPSULE_OUT"] = str(cap_log)
 wrapper_env["ZC_CLANG_PLUGIN_SO"] = str(plugin_so)
 wrapper_env["ZC_CSRC_DIR"] = str(work / "csrc")
 
-sh(f"clang -O3 {bench_c} -o /tmp/bench_plain", timeout=60)
+cflags = "-O3 -D_FORTIFY_SOURCE=3 -pthread"
+sh(f"clang {cflags} {bench_c} -o /tmp/bench_plain", timeout=60)
 dep_file = Path("/tmp/bench_zc_v2.d")
 dep_file.unlink(missing_ok=True)
-sh(f"{sys.executable} {plugin_dir}/zc-clang-cc -O3 -MMD -MF {dep_file} {bench_c} -o /tmp/bench_zc_v2", env=wrapper_env, timeout=60)
+sh(f"{sys.executable} {plugin_dir}/zc-clang-cc {cflags} -Wp,-MMD,{dep_file} {bench_c} -o /tmp/bench_zc_v2", env=wrapper_env, timeout=60)
 assert dep_file.is_file(), "fixdep .d file missing!"
 dep_txt = dep_file.read_text(encoding="utf-8", errors="replace")
 assert "rewritten.c" not in dep_txt and "userland_v2_bench.c" in dep_txt, f"Corrupted .d file: {dep_txt}"
@@ -221,17 +293,30 @@ t_plain = parse_timing(r_plain.stderr)
 t_zc = parse_timing(r_zc.stderr)
 pipe_speedup = round(t_plain["pipe_ns"] / max(1, t_zc["pipe_ns"]), 2)
 fork_speedup = round(t_plain["fork_ns"] / max(1, t_zc["fork_ns"]), 2)
-print(f"V2 LIVE SPEEDUP: pipe={pipe_speedup}x ({t_plain['pipe_ns']} -> {t_zc['pipe_ns']} ns) | fork={fork_speedup}x ({t_plain['fork_ns']} -> {t_zc['fork_ns']} ns)", flush=True)
+sock_speedup = round(t_plain["sock_ns"] / max(1, t_zc["sock_ns"]), 2)
+mtx_speedup = round(t_plain["mtx_ns"] / max(1, t_zc["mtx_ns"]), 2)
+print(
+    f"V3 LIVE SPEEDUP (-D_FORTIFY_SOURCE=3 -pthread): "
+    f"pipe={pipe_speedup}x ({t_plain['pipe_ns']} -> {t_zc['pipe_ns']} ns) | "
+    f"fork={fork_speedup}x ({t_plain['fork_ns']} -> {t_zc['fork_ns']} ns) | "
+    f"sockpair={sock_speedup}x ({t_plain['sock_ns']} -> {t_zc['sock_ns']} ns) | "
+    f"mutex={mtx_speedup}x ({t_plain['mtx_ns']} -> {t_zc['mtx_ns']} ns)",
+    flush=True,
+)
 
 cc_events = [json.loads(ln) for ln in cc_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
 assert cc_events and cc_events[0]["status"] == "rewritten_zc", f"Unexpected status: {cc_events}"
 pstats = cc_events[0]["plugin"]
-assert pstats["posix_pipes_proved"] == 1 and pstats["posix_pipes_rewritten"] == 1
-assert pstats["posix_pipes_fallback"] == 1
-assert pstats["posix_forks_proved"] == 1 and pstats["posix_forks_rewritten"] == 1
-assert pstats["posix_forks_fallback"] == 1
+assert pstats["posix_pipes_proved"] == 1 and pstats["posix_pipes_rewritten"] == 1, f"pipe stats: {pstats}"
+assert pstats["posix_pipes_fallback"] == 1, f"pipe fb stats: {pstats}"
+assert pstats["posix_forks_proved"] == 1 and pstats["posix_forks_rewritten"] == 1, f"fork stats: {pstats}"
+assert pstats["posix_forks_fallback"] == 1, f"fork fb stats: {pstats}"
+assert pstats["posix_sockpairs_proved"] == 1 and pstats["posix_sockpairs_rewritten"] == 1, f"sockpair stats: {pstats}"
+assert pstats["posix_sockpairs_fallback"] == 1, f"sockpair fb stats: {pstats}"
+assert pstats["posix_mutexes_proved"] == 1 and pstats["posix_mutexes_rewritten"] == 1, f"mutex stats: {pstats}"
+assert pstats["posix_mutexes_fallback"] == 1, f"mutex fb stats: {pstats}"
 assert pstats.get("noinstr_skipped", 0) >= 1, f"noinstr was not skipped: {pstats}"
-print("NOINSTR SKIP + LOCAL HEADER + #LINE + FIXDEP .D OK:", pstats.get("noinstr_skipped"), flush=True)
+print("ALL 4 POSIX FAMILIES + SOUND MULTI-FORK + FORTIFY=3 + NOINSTR + WP,-MMD .D OK!", flush=True)
 
 # 5a. Test automatic extern "C" fallback (forced)
 fb_log = Path("/tmp/zc_clang_cc_fb.jsonl")
@@ -287,6 +372,8 @@ assert hook_rep["targets_processed"] == 1 and hook_rep["rewritten_zc"] == 1
 assert hook_rep["dual_boot_fallback_policy"] == "keep_stock_cachyos_entry"
 assert hook_rep.get("report_sha256") and len(hook_rep["report_sha256"]) == 64
 assert hook_rep["binary_targets_audited"] == 1
+assert hook_rep["binary_audits"][0]["status"] == "audited", f"Bad binary_audits: {hook_rep['binary_audits']}"
+assert hook_rep["binary_audits"][0]["functions_total"] > 0, f"Empty ELF audit: {hook_rep['binary_audits']}"
 assert hook_rep["plugin_rebuild"] and hook_rep["plugin_rebuild"]["status"] == "ok", f"Bad plugin_rebuild: {hook_rep['plugin_rebuild']}"
 # Re-verify report_sha256 integrity
 import hashlib
@@ -298,6 +385,7 @@ print("PACMAN ALPM HOOK SIMULATION OK:", json.dumps(hook_rep["packages_upgraded"
       "rewritten_zc=", hook_rep["rewritten_zc"],
       "plugin_rebuild=", hook_rep["plugin_rebuild"]["status"],
       "bin_audit=", hook_rep["binary_audits"][0]["status"],
+      "bin_fns=", hook_rep["binary_audits"][0]["functions_total"],
       "sha256=", claimed_sha[:16], flush=True)
 
 # 7. Re-verify 14/14 CachyOS 6.12/cachy kernel TUs + hot-loop ZcCapsule v3 JSONL export
@@ -348,6 +436,32 @@ for tu in kernel_tus:
     results.append({"tu": tu, "ok": ok, "wall_ms": round((time.time() - t0) * 1000.0, 1)})
     print(f"  [{'PASS' if ok else 'FAIL'}] {tu:24s} ({results[-1]['wall_ms']:7.1f} ms)", flush=True)
 
+# 7b. Live Kbuild drop-in CC=zc-clang-cc test on 3 kernel TUs
+kbuild_cc_log = Path("/tmp/zc_kbuild_cc.jsonl")
+kbuild_cc_log.unlink(missing_ok=True)
+kb_env = os.environ.copy()
+kb_env["REAL_CLANG"] = "clang"
+kb_env["ZC_CLANG_PLUGIN_SO"] = str(plugin_so)
+kb_env["ZC_CSRC_DIR"] = str(work / "csrc")
+kb_env["ZC_CLANG_CC_LOG"] = str(kbuild_cc_log)
+kb_tus = ["lib/math/gcd.o", "lib/sort.o", "lib/rbtree.o"]
+for tu in kb_tus:
+    (linux_dir / tu).unlink(missing_ok=True)
+sh(
+    f'make CC="{plugin_dir}/zc-clang-cc" KCFLAGS="{" ".join(extra_defs)}" {" ".join(kb_tus)}',
+    cwd=linux_dir,
+    env=kb_env,
+    timeout=240,
+)
+for tu in kb_tus:
+    assert (linux_dir / tu).is_file(), f"Kbuild CC=zc-clang-cc failed to produce {tu}"
+kb_events = [json.loads(ln) for ln in kbuild_cc_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+kb_ok = sum(1 for e in kb_events if e.get("status") == "analyzed_native")
+kb_analyzed_tus = {e.get("tu", "") for e in kb_events if e.get("status") == "analyzed_native"}
+expected_c = {tu[:-2] + ".c" for tu in kb_tus}
+assert expected_c.issubset(kb_analyzed_tus), f"Missing {expected_c - kb_analyzed_tus} in {kb_analyzed_tus}"
+print(f"KBUILD DROP-IN CC=zc-clang-cc OK: {kb_ok} analyzed_native (incl. {len(kb_tus)}/{len(kb_tus)} requested TUs)!", flush=True)
+
 ast_lines = [json.loads(ln) for ln in k_log.read_text(encoding="utf-8").splitlines() if ln.strip()] if k_log.is_file() else []
 cap_lines = [ln for ln in k_cap.read_text(encoding="utf-8").splitlines() if ln.strip()] if k_cap.is_file() else []
 
@@ -359,12 +473,20 @@ report = {
     "plugin_bytes": plugin_bytes,
     "userland_v2": {
         "parity_stdout": r_zc.stdout.strip(),
+        "cflags": cflags,
         "fixdep_d_preserved": True,
         "timing_plain": t_plain,
         "timing_zc_v2": t_zc,
         "pipe_speedup": pipe_speedup,
         "fork_speedup": fork_speedup,
+        "sockpair_speedup": sock_speedup,
+        "mutex_speedup": mtx_speedup,
         "plugin_stats": pstats,
+    },
+    "kbuild_dropin_cc": {
+        "tus": kb_tus,
+        "analyzed_native": kb_ok,
+        "events": kb_events,
     },
     "fallback_extern_c_test": fb_ev,
     "version_mismatch_guard_test": vm_ev,
@@ -389,6 +511,8 @@ report = {
         "asm_stmts": sum(x["asm_stmts"] for x in ast_lines),
         "asm_goto_stmts": sum(x["asm_goto_stmts"] for x in ast_lines),
         "hot_loops": sum(x["hot_loops"] for x in ast_lines),
+        "monoid_loops": sum(x.get("monoid_loops", 0) for x in ast_lines),
+        "farkas_disjoint_loops": sum(x.get("farkas_disjoint_loops", 0) for x in ast_lines),
         "capsules_exported_jsonl_lines": len(cap_lines),
         "total_plugin_ms": round(sum(x["elapsed_ms"] for x in ast_lines), 2),
     },
@@ -429,9 +553,13 @@ def main() -> int:
         with tarfile.open(bundle, "w:gz") as tf:
             for name in ("zc_clang_plugin.cpp", "Makefile", "zc-clang-cc", "zc_pacman_upgrade_hook.py", "90-zc-sovereign-upgrade.hook"):
                 tf.add(PROJ_DIR / name, arcname=f"tools/zc_clang_plugin/{name}")
-            for h in ("zc_posix_fastpipe.h", "zc_posix_fastfork.h"):
+            for h in ("zc_posix_fastpipe.h", "zc_posix_fastfork.h", "zc_posix_fastipc.h", "zc_posix_fastsync.h"):
                 tf.add(ZC_ROOT / "csrc" / h, arcname=f"csrc/{h}")
-            for py_mod in ("binary_tap.py", "zword_harvest.py"):
+            for py_mod in (
+                "ast.py", "binary_tap.py", "c_lift_lattice.py", "capsule_v3.py",
+                "egraph_opt.py", "errors.py", "lexer.py", "parser.py",
+                "silicon_dialect.py", "typesys.py", "zword_harvest.py",
+            ):
                 p_mod = ZC_ROOT / "zclang" / py_mod
                 if p_mod.is_file():
                     tf.add(p_mod, arcname=f"zclang/{py_mod}")

@@ -59,10 +59,17 @@ def _find_c_source(args: list[str]) -> str | None:
     i = 0
     while i < len(args):
         a = args[i]
+        if a == "-x" and i + 1 < len(args):
+            if args[i + 1] in ("assembler", "assembler-with-cpp"):
+                return None
+            i += 2
+            continue
         if a in _FLAGS_WITH_ARG:
             i += 2
             continue
         if a == "-" or a == "/dev/null":
+            return None
+        if a.endswith((".S", ".s")):
             return None
         if a.endswith(".c") and os.path.isfile(a):
             if src is not None:
@@ -86,6 +93,9 @@ def _strip_dep_flags(args: list[str]) -> list[str]:
             continue
         if a in ("-MF", "-MT", "-MQ"):
             i += 2
+            continue
+        if a.startswith("-Wp,") and any(k in a for k in ("-MMD", "-MD", "-MF", "-MT", "-MQ")):
+            i += 1
             continue
         out.append(a)
         i += 1
