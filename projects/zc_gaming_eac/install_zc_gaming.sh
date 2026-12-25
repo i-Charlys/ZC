@@ -26,6 +26,14 @@ CC_BIN="${CC:-$(command -v clang || command -v cc || command -v gcc)}"
 "${BIN_DIR}/zc_gaming_loop" --selftest --frames 64 >/dev/null
 echo "      OK: ${BIN_DIR}/zc_gaming_loop (selftest PASS)"
 
+if command -v clang >/dev/null 2>&1 && [[ -f "${SCRIPT_DIR}/scx_zc_biglittle_bpf.c" ]]; then
+    if clang --target=bpf -O2 -Wall -Wextra -Werror -c \
+        "${SCRIPT_DIR}/scx_zc_biglittle_bpf.c" \
+        -o "${CFG_DIR}/scx_zc_biglittle_bpf.o" 2>/dev/null; then
+        echo "      OK: ${CFG_DIR}/scx_zc_biglittle_bpf.o (real ELF64 eBPF bytecode)"
+    fi
+fi
+
 echo "[2/4] Installing zc-gaming interface (CLI + TUI + Web GUI)..."
 install -m 0755 "${SCRIPT_DIR}/zc-gaming" "${BIN_DIR}/zc-gaming"
 
