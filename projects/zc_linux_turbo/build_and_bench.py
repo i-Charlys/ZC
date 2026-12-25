@@ -113,27 +113,27 @@ def run(cmd: list[str], capture: bool = False) -> subprocess.CompletedProcess[st
     return res
 
 
-def check_and_emit_kernel(out_c: Path) -> None:
+def check_and_emit_kernel(out_c: Path, build_dir: Path = BUILD) -> None:
     for name in [*LIB_MODULES, KERNEL_ENTRY]:
         p = PROJ / name
         run([sys.executable, str(ZC_BIN), "fmt", "--check", str(p)])
     for name in LIB_MODULES:
         p = PROJ / name
-        tmp_c = BUILD / f"{p.stem}_lib.c"
-        BUILD.mkdir(parents=True, exist_ok=True)
+        tmp_c = build_dir / f"{p.stem}_lib.c"
+        build_dir.mkdir(parents=True, exist_ok=True)
         run([sys.executable, str(ZC_BIN), "--strict-syntax", "--emit-lib", "--emit-c", str(tmp_c), str(p)])
     out_c.parent.mkdir(parents=True, exist_ok=True)
     run([sys.executable, str(ZC_BIN), "--strict-syntax", "--emit-c", str(out_c), str(PROJ / KERNEL_ENTRY)])
     print(f"[PASS] fmt --check + --strict-syntax on {len(LIB_MODULES) + 1}/{len(LIB_MODULES) + 1} .zc modules -> {out_c} ({len(out_c.read_text().splitlines())} lines)")
 
 
-def verify_freestanding_and_ubsan(kernel_c: Path, cc: str) -> dict[str, str]:
-    shim_dir = BUILD / "freestanding_shim"
+def verify_freestanding_and_ubsan(kernel_c: Path, cc: str, build_dir: Path = BUILD) -> dict[str, str]:
+    shim_dir = build_dir / "freestanding_shim"
     shim_dir.mkdir(parents=True, exist_ok=True)
     (shim_dir / "zclang_rt.h").write_text(FREESTANDING_RT_SHIM, encoding="utf-8")
 
     # 1. Freestanding compile test (no stdio/stdlib/math, -ffreestanding)
-    wrap = BUILD / "freestanding_wrap.c"
+    wrap = build_dir / "freestanding_wrap.c"
     wrap.write_text(
         '#define main zc_turbo_unused_main\n'
         'int zc_turbo_unused_main(void);\n'
@@ -142,7 +142,7 @@ def verify_freestanding_and_ubsan(kernel_c: Path, cc: str) -> dict[str, str]:
         'int zc_fs_probe(void) { return zc_fn_zc_turbo_selftest(); }\n',
         encoding="utf-8",
     )
-    fs_obj = BUILD / "freestanding_wrap.o"
+    fs_obj = build_dir / "freestanding_wrap.o"
     run([
         cc, "-std=c11", "-O3", "-ffreestanding", "-fno-stack-protector",
         "-Wall", "-Wextra", "-Werror",
@@ -152,7 +152,7 @@ def verify_freestanding_and_ubsan(kernel_c: Path, cc: str) -> dict[str, str]:
     print("[PASS] Freestanding -ffreestanding -O3 -Wall -Wextra -Werror compile")
 
     # 2. ZC selftest under UBSan + -Wpedantic
-    ub_bin = BUILD / "zc_selftest_ubsan"
+    ub_bin = build_dir / "zc_selftest_ubsan"
     run([
         cc, "-std=c11", "-O1", "-g",
         "-fsanitize=undefined", "-fno-sanitize-recover=all",
@@ -163,7 +163,7 @@ def verify_freestanding_and_ubsan(kernel_c: Path, cc: str) -> dict[str, str]:
     print("[PASS] zc_turbo_kernel.zc selftest under UBSan -Wpedantic -Werror")
 
     # 3. Also run benchmark binary (mode 2) under UBSan (with reduced safety check via self-test already covered + full bench run)
-    ub_bench = BUILD / "bench_zc_ubsan"
+    ub_bench = build_dir / "bench_zc_ubsan"
     run([
         cc, "-std=c11", "-O1", "-g",
         "-fsanitize=undefined", "-fno-sanitize-recover=all",
@@ -205,7 +205,7 @@ def _detect_pcore_pin() -> tuple[int | None, list[str]]:
     return best_cpu, [taskset, "-c", str(best_cpu)]
 
 
-def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
+def build_and_run_benchmarks(kernel_c: Path, cc: str, build_dir: Path = BUILD) -> dict[str, object]:
     configs = [
         ("stock_o2", 0, ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]),
         ("cachyos_o3_native_lto", 1, ["-std=c11", "-O3", "-march=native", "-flto", "-funroll-loops", "-Wall", "-Wextra", "-Werror"]),
@@ -215,7 +215,7 @@ def build_and_run_benchmarks(kernel_c: Path, cc: str) -> dict[str, object]:
     pinned_cpu, pin_prefix = _detect_pcore_pin()
     rows: list[dict[str, object]] = []
     for label, mode, flags in configs:
-        out_bin = BUILD / f"bench_{label}"
+        out_bin = build_dir / f"bench_{label}"
         cmd = [
             cc, *flags,
             f"-DBENCH_MODE={mode}", f'-DBENCH_LABEL="{label}"',
@@ -301,20 +301,24 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--emit-kernel", type=Path, help="Only check .zc modules and emit zc_turbo_kernel_gen.c to this path")
     ap.add_argument("--cc", default=shutil.which("gcc") or shutil.which("cc") or "gcc")
+    ap.add_argument("--build-dir", type=Path, default=BUILD)
+    ap.add_argument("--out-json", type=Path, default=PROJ / "bench_host_results.json")
     args = ap.parse_args()
 
+    build_dir = args.build_dir.resolve()
     if args.emit_kernel:
-        check_and_emit_kernel(args.emit_kernel.resolve())
+        check_and_emit_kernel(args.emit_kernel.resolve(), build_dir=build_dir)
         return 0
 
-    BUILD.mkdir(parents=True, exist_ok=True)
-    kernel_c = BUILD / "zc_turbo_kernel_gen.c"
-    check_and_emit_kernel(kernel_c)
-    checks = verify_freestanding_and_ubsan(kernel_c, args.cc)
-    report = build_and_run_benchmarks(kernel_c, args.cc)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    kernel_c = build_dir / "zc_turbo_kernel_gen.c"
+    check_and_emit_kernel(kernel_c, build_dir=build_dir)
+    checks = verify_freestanding_and_ubsan(kernel_c, args.cc, build_dir=build_dir)
+    report = build_and_run_benchmarks(kernel_c, args.cc, build_dir=build_dir)
     report["verification"] = checks
 
-    out_json = PROJ / "bench_host_results.json"
+    out_json = args.out_json.resolve()
+    out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"[PASS] Wrote {out_json}")
     return 0

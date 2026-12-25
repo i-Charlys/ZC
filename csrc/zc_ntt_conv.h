@@ -19,14 +19,61 @@
 #ifndef ZC_NTT_CONV_H
 #define ZC_NTT_CONV_H
 
+#if !defined(_WIN32)
+#  if !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#    define _DEFAULT_SOURCE
+#  endif
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  if defined(MAP_ANONYMOUS)
+#    define ZC_NTT_MAP_ANON MAP_ANONYMOUS
+#  elif defined(MAP_ANON)
+#    define ZC_NTT_MAP_ANON MAP_ANON
+#  elif defined(__linux__)
+#    include <linux/mman.h>
+#    define ZC_NTT_MAP_ANON MAP_ANONYMOUS
+#  else
+#    error "zc_ntt_conv.h: MAP_ANONYMOUS / MAP_ANON unavailable; define _DEFAULT_SOURCE before system headers"
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+static inline void *zc_ntt_vmem_alloc(size_t bytes) {
+    if (bytes == 0u) return NULL;
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | ZC_NTT_MAP_ANON, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+static inline void zc_ntt_vmem_free(void *ptr, size_t bytes) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    (void)bytes;
+    VirtualFree(ptr, 0u, MEM_RELEASE);
+#else
+    if (bytes > 0u) {
+        munmap(ptr, bytes);
+    }
+#endif
+}
 
 #define ZC_NTT_P1 UINT64_C(998244353)
 #define ZC_NTT_P2 UINT64_C(1004535809)
@@ -237,16 +284,24 @@ static inline void zc_ntt_conv_add_u64(
         return;
     }
 
-    uint64_t *fa = (uint64_t *)malloc(fft_n * sizeof(uint64_t));
-    uint64_t *fb = (uint64_t *)malloc(fft_n * sizeof(uint64_t));
-    uint64_t *r1 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-    uint64_t *r2 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-    uint64_t *r3 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-    if (!fa || !fb || !r1 || !r2 || !r3) {
-        free(fa); free(fb); free(r1); free(r2); free(r3);
+    if (out_len > SIZE_MAX / 3u || fft_n > (SIZE_MAX / 2u) ||
+        2u * fft_n > SIZE_MAX - 3u * out_len ||
+        (2u * fft_n + 3u * out_len) > SIZE_MAX / sizeof(uint64_t)) {
         zc_ntt_conv_add_u64_naive(c, c_len, a, n, b, m);
         return;
     }
+
+    size_t scratch_bytes = (2u * fft_n + 3u * out_len) * sizeof(uint64_t);
+    uint64_t *scratch = (uint64_t *)zc_ntt_vmem_alloc(scratch_bytes);
+    if (!scratch) {
+        zc_ntt_conv_add_u64_naive(c, c_len, a, n, b, m);
+        return;
+    }
+    uint64_t *fa = scratch;
+    uint64_t *fb = fa + fft_n;
+    uint64_t *r1 = fb + fft_n;
+    uint64_t *r2 = r1 + out_len;
+    uint64_t *r3 = r2 + out_len;
 
     zc_ntt_conv_single_prime(r1, a, n, b, m, fft_n, ZC_NTT_P1, fa, fb);
     zc_ntt_conv_single_prime(r2, a, n, b, m, fft_n, ZC_NTT_P2, fa, fb);
@@ -260,11 +315,7 @@ static inline void zc_ntt_conv_add_u64(
         c[i] += zc_ntt_garner_mod64(r1[i], r2[i], r3[i], inv_p1_p2, inv_p1p2_p3, 0);
     }
 
-    free(fa);
-    free(fb);
-    free(r1);
-    free(r2);
-    free(r3);
+    zc_ntt_vmem_free(scratch, scratch_bytes);
 }
 
 static inline void zc_ntt_conv_add_i64(
@@ -316,15 +367,18 @@ static inline void zc_ntt_conv_add_i64(
         return;
     }
 
-    uint64_t *au = (uint64_t *)malloc(n * sizeof(uint64_t));
-    uint64_t *bu = (uint64_t *)malloc(m * sizeof(uint64_t));
-    uint64_t *fa = (uint64_t *)malloc(fft_n * sizeof(uint64_t));
-    uint64_t *fb = (uint64_t *)malloc(fft_n * sizeof(uint64_t));
-    uint64_t *r1 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-    uint64_t *r2 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-    uint64_t *r3 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-    if (!au || !bu || !fa || !fb || !r1 || !r2 || !r3) {
-        free(au); free(bu); free(fa); free(fb); free(r1); free(r2); free(r3);
+    uint64_t *scratch = NULL;
+    size_t scratch_bytes = 0u;
+    if (n <= SIZE_MAX - m &&
+        out_len <= SIZE_MAX / 3u &&
+        fft_n <= SIZE_MAX / 2u &&
+        (n + m) <= SIZE_MAX - 2u * fft_n &&
+        (n + m + 2u * fft_n) <= SIZE_MAX - 3u * out_len &&
+        (n + m + 2u * fft_n + 3u * out_len) <= SIZE_MAX / sizeof(uint64_t)) {
+        scratch_bytes = (n + m + 2u * fft_n + 3u * out_len) * sizeof(uint64_t);
+        scratch = (uint64_t *)zc_ntt_vmem_alloc(scratch_bytes);
+    }
+    if (!scratch) {
         for (size_t i = 0u; i < n; ++i) {
             uint64_t ai = (uint64_t)a[i];
             for (size_t j = 0u; j < m; ++j) {
@@ -334,6 +388,14 @@ static inline void zc_ntt_conv_add_i64(
         }
         return;
     }
+
+    uint64_t *au = scratch;
+    uint64_t *bu = au + n;
+    uint64_t *fa = bu + m;
+    uint64_t *fb = fa + fft_n;
+    uint64_t *r1 = fb + fft_n;
+    uint64_t *r2 = r1 + out_len;
+    uint64_t *r3 = r2 + out_len;
 
     /* Map signed int64_t into [0, p_k) via exact two's-complement reduction. */
     const uint64_t primes[3] = { ZC_NTT_P1, ZC_NTT_P2, ZC_NTT_P3 };
@@ -368,13 +430,7 @@ static inline void zc_ntt_conv_add_i64(
         c[i] = (int64_t)((uint64_t)c[i] + delta);
     }
 
-    free(au);
-    free(bu);
-    free(fa);
-    free(fb);
-    free(r1);
-    free(r2);
-    free(r3);
+    zc_ntt_vmem_free(scratch, scratch_bytes);
 }
 
 #ifdef __cplusplus

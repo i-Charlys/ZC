@@ -19,8 +19,10 @@
 #ifndef ZC_FIBER_DYN_H
 #define ZC_FIBER_DYN_H
 
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE) && !defined(_DEFAULT_SOURCE)
-#  define _POSIX_C_SOURCE 200809L
+#if !defined(_WIN32)
+#  if !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#    define _DEFAULT_SOURCE
+#  endif
 #endif
 
 #include <stdbool.h>
@@ -35,7 +37,18 @@
 #  endif
 #  include <windows.h>
 #else
+#  include <sys/mman.h>
 #  include <unistd.h>
+#  if defined(MAP_ANONYMOUS)
+#    define ZC_DYN_MAP_ANON MAP_ANONYMOUS
+#  elif defined(MAP_ANON)
+#    define ZC_DYN_MAP_ANON MAP_ANON
+#  elif defined(__linux__)
+#    include <linux/mman.h>
+#    define ZC_DYN_MAP_ANON MAP_ANONYMOUS
+#  else
+#    error "zc_fiber_dyn.h: MAP_ANONYMOUS / MAP_ANON unavailable; define _DEFAULT_SOURCE before system headers"
+#  endif
 #endif
 
 #ifdef __cplusplus
@@ -57,9 +70,51 @@ static inline size_t zc_dyn_os_page_size(void) {
 }
 
 static inline size_t zc_dyn_align_up_page(size_t bytes, size_t page_size) {
-    if (page_size == 0) return bytes;
+    if (page_size == 0u) return bytes;
     size_t rem = bytes % page_size;
-    return rem == 0 ? bytes : (bytes + (page_size - rem));
+    if (rem == 0u) return bytes;
+    size_t add = page_size - rem;
+    return (bytes > SIZE_MAX - add) ? 0u : (bytes + add);
+}
+
+static inline void *zc_dyn_vmem_alloc(size_t bytes) {
+    if (bytes == 0u) return NULL;
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | ZC_DYN_MAP_ANON, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+static inline void zc_dyn_vmem_free(void *ptr, size_t bytes) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    (void)bytes;
+    VirtualFree(ptr, 0u, MEM_RELEASE);
+#else
+    if (bytes > 0u) {
+        munmap(ptr, bytes);
+    }
+#endif
+}
+
+static inline void *zc_dyn_vmem_realloc(void *old_ptr, size_t old_bytes, size_t new_bytes) {
+    if (new_bytes == 0u) {
+        zc_dyn_vmem_free(old_ptr, old_bytes);
+        return NULL;
+    }
+    if (old_ptr != NULL && new_bytes == old_bytes) {
+        return old_ptr;
+    }
+    void *np = zc_dyn_vmem_alloc(new_bytes);
+    if (!np) return NULL;
+    if (old_ptr != NULL && old_bytes > 0u) {
+        size_t copy_bytes = (old_bytes < new_bytes) ? old_bytes : new_bytes;
+        memcpy(np, old_ptr, copy_bytes);
+        zc_dyn_vmem_free(old_ptr, old_bytes);
+    }
+    return np;
 }
 
 /* --------------------------------------------------------------------------
@@ -486,23 +541,30 @@ static inline bool zc_dyn_arena_init(ZcDynArena *a) {
 }
 
 static inline void zc_dyn_arena_free(ZcDynArena *a) {
-    free(a->modints);
-    free(a->mat2s);
-    free(a->strs);
-    free(a->str_bytes);
-    free(a->shape_x);
-    free(a->shape_y);
-    free(a->shape_z);
-    free(a->shape_gen);
-    free(a->shape_alive);
+    size_t ps = a->page_size ? a->page_size : zc_dyn_os_page_size();
+    if (a->modints)     zc_dyn_vmem_free(a->modints,     zc_dyn_align_up_page(a->modint_cap * sizeof(ZcDynModIntSlot), ps));
+    if (a->mat2s)       zc_dyn_vmem_free(a->mat2s,       zc_dyn_align_up_page(a->mat2_cap * sizeof(ZcDynMat2Slot), ps));
+    if (a->strs)        zc_dyn_vmem_free(a->strs,        zc_dyn_align_up_page(a->str_cap * sizeof(ZcDynStrSlot), ps));
+    if (a->str_bytes)   zc_dyn_vmem_free(a->str_bytes,   zc_dyn_align_up_page(a->str_bytes_cap, ps));
+    if (a->shape_x)     zc_dyn_vmem_free(a->shape_x,     zc_dyn_align_up_page(a->shape_cap * sizeof(double), ps));
+    if (a->shape_y)     zc_dyn_vmem_free(a->shape_y,     zc_dyn_align_up_page(a->shape_cap * sizeof(double), ps));
+    if (a->shape_z)     zc_dyn_vmem_free(a->shape_z,     zc_dyn_align_up_page(a->shape_cap * sizeof(double), ps));
+    if (a->shape_gen)   zc_dyn_vmem_free(a->shape_gen,   zc_dyn_align_up_page(a->shape_cap * sizeof(uint16_t), ps));
+    if (a->shape_alive) zc_dyn_vmem_free(a->shape_alive, zc_dyn_align_up_page(a->shape_cap * sizeof(uint8_t), ps));
     memset(a, 0, sizeof(*a));
 }
 
 static inline bool zc_dyn_arena_grow_modint(ZcDynArena *a) {
     if (a->modint_len < a->modint_cap) return true;
-    size_t min_bytes = zc_dyn_align_up_page((a->modint_cap ? a->modint_cap * 2u : 64u) * sizeof(ZcDynModIntSlot), a->page_size);
-    size_t ncap = min_bytes / sizeof(ZcDynModIntSlot);
-    ZcDynModIntSlot *np = (ZcDynModIntSlot *)realloc(a->modints, ncap * sizeof(ZcDynModIntSlot));
+    size_t ps = a->page_size ? a->page_size : (a->page_size = zc_dyn_os_page_size());
+    size_t req_cap = a->modint_cap ? a->modint_cap * 2u : 64u;
+    if (req_cap < a->modint_cap || req_cap > SIZE_MAX / sizeof(ZcDynModIntSlot)) return false;
+    size_t new_bytes = zc_dyn_align_up_page(req_cap * sizeof(ZcDynModIntSlot), ps);
+    if (new_bytes == 0u) return false;
+    size_t ncap = new_bytes / sizeof(ZcDynModIntSlot);
+    size_t old_bytes = a->modint_cap ? zc_dyn_align_up_page(a->modint_cap * sizeof(ZcDynModIntSlot), ps) : 0u;
+    size_t exact_new_bytes = zc_dyn_align_up_page(ncap * sizeof(ZcDynModIntSlot), ps);
+    ZcDynModIntSlot *np = (ZcDynModIntSlot *)zc_dyn_vmem_realloc(a->modints, old_bytes, exact_new_bytes);
     if (!np) return false;
     memset(np + a->modint_cap, 0, (ncap - a->modint_cap) * sizeof(ZcDynModIntSlot));
     a->modints = np;
@@ -512,9 +574,15 @@ static inline bool zc_dyn_arena_grow_modint(ZcDynArena *a) {
 
 static inline bool zc_dyn_arena_grow_mat2(ZcDynArena *a) {
     if (a->mat2_len < a->mat2_cap) return true;
-    size_t min_bytes = zc_dyn_align_up_page((a->mat2_cap ? a->mat2_cap * 2u : 64u) * sizeof(ZcDynMat2Slot), a->page_size);
-    size_t ncap = min_bytes / sizeof(ZcDynMat2Slot);
-    ZcDynMat2Slot *np = (ZcDynMat2Slot *)realloc(a->mat2s, ncap * sizeof(ZcDynMat2Slot));
+    size_t ps = a->page_size ? a->page_size : (a->page_size = zc_dyn_os_page_size());
+    size_t req_cap = a->mat2_cap ? a->mat2_cap * 2u : 64u;
+    if (req_cap < a->mat2_cap || req_cap > SIZE_MAX / sizeof(ZcDynMat2Slot)) return false;
+    size_t new_bytes = zc_dyn_align_up_page(req_cap * sizeof(ZcDynMat2Slot), ps);
+    if (new_bytes == 0u) return false;
+    size_t ncap = new_bytes / sizeof(ZcDynMat2Slot);
+    size_t old_bytes = a->mat2_cap ? zc_dyn_align_up_page(a->mat2_cap * sizeof(ZcDynMat2Slot), ps) : 0u;
+    size_t exact_new_bytes = zc_dyn_align_up_page(ncap * sizeof(ZcDynMat2Slot), ps);
+    ZcDynMat2Slot *np = (ZcDynMat2Slot *)zc_dyn_vmem_realloc(a->mat2s, old_bytes, exact_new_bytes);
     if (!np) return false;
     memset(np + a->mat2_cap, 0, (ncap - a->mat2_cap) * sizeof(ZcDynMat2Slot));
     a->mat2s = np;
@@ -524,9 +592,15 @@ static inline bool zc_dyn_arena_grow_mat2(ZcDynArena *a) {
 
 static inline bool zc_dyn_arena_grow_str_slots(ZcDynArena *a) {
     if (a->str_len < a->str_cap) return true;
-    size_t min_bytes = zc_dyn_align_up_page((a->str_cap ? a->str_cap * 2u : 64u) * sizeof(ZcDynStrSlot), a->page_size);
-    size_t ncap = min_bytes / sizeof(ZcDynStrSlot);
-    ZcDynStrSlot *np = (ZcDynStrSlot *)realloc(a->strs, ncap * sizeof(ZcDynStrSlot));
+    size_t ps = a->page_size ? a->page_size : (a->page_size = zc_dyn_os_page_size());
+    size_t req_cap = a->str_cap ? a->str_cap * 2u : 64u;
+    if (req_cap < a->str_cap || req_cap > SIZE_MAX / sizeof(ZcDynStrSlot)) return false;
+    size_t new_bytes = zc_dyn_align_up_page(req_cap * sizeof(ZcDynStrSlot), ps);
+    if (new_bytes == 0u) return false;
+    size_t ncap = new_bytes / sizeof(ZcDynStrSlot);
+    size_t old_bytes = a->str_cap ? zc_dyn_align_up_page(a->str_cap * sizeof(ZcDynStrSlot), ps) : 0u;
+    size_t exact_new_bytes = zc_dyn_align_up_page(ncap * sizeof(ZcDynStrSlot), ps);
+    ZcDynStrSlot *np = (ZcDynStrSlot *)zc_dyn_vmem_realloc(a->strs, old_bytes, exact_new_bytes);
     if (!np) return false;
     memset(np + a->str_cap, 0, (ncap - a->str_cap) * sizeof(ZcDynStrSlot));
     a->strs = np;
@@ -535,11 +609,22 @@ static inline bool zc_dyn_arena_grow_str_slots(ZcDynArena *a) {
 }
 
 static inline bool zc_dyn_arena_reserve_str_bytes(ZcDynArena *a, size_t need) {
+    if (need > SIZE_MAX - a->str_bytes_len) return false;
     if (a->str_bytes_len + need <= a->str_bytes_cap) return true;
-    size_t target = a->str_bytes_cap ? a->str_bytes_cap * 2u : a->page_size;
-    while (target < a->str_bytes_len + need) target *= 2u;
-    target = zc_dyn_align_up_page(target, a->page_size);
-    uint8_t *np = (uint8_t *)realloc(a->str_bytes, target);
+    size_t ps = a->page_size ? a->page_size : (a->page_size = zc_dyn_os_page_size());
+    size_t target = a->str_bytes_cap ? a->str_bytes_cap * 2u : ps;
+    size_t req = a->str_bytes_len + need;
+    while (target < req) {
+        if (target > SIZE_MAX / 2u) {
+            target = req;
+            break;
+        }
+        target *= 2u;
+    }
+    target = zc_dyn_align_up_page(target, ps);
+    if (target == 0u) return false;
+    size_t old_bytes = a->str_bytes_cap ? zc_dyn_align_up_page(a->str_bytes_cap, ps) : 0u;
+    uint8_t *np = (uint8_t *)zc_dyn_vmem_realloc(a->str_bytes, old_bytes, target);
     if (!np) return false;
     a->str_bytes = np;
     a->str_bytes_cap = target;
@@ -659,25 +744,39 @@ static inline bool zc_dyn_arena_free_str(ZcDynArena *a, ZcDynVal v) {
 
 static inline bool zc_dyn_arena_grow_shape(ZcDynArena *a) {
     if (a->shape_len < a->shape_cap) return true;
+    size_t ps = a->page_size ? a->page_size : (a->page_size = zc_dyn_os_page_size());
     size_t ncap = a->shape_cap ? a->shape_cap * 2u : 64u;
-    double *nx = (double *)realloc(a->shape_x, ncap * sizeof(double));
-    double *ny = (double *)realloc(a->shape_y, ncap * sizeof(double));
-    double *nz = (double *)realloc(a->shape_z, ncap * sizeof(double));
-    uint16_t *ng = (uint16_t *)realloc(a->shape_gen, ncap * sizeof(uint16_t));
-    uint8_t *na = (uint8_t *)realloc(a->shape_alive, ncap * sizeof(uint8_t));
+    if (ncap < a->shape_cap || ncap > SIZE_MAX / sizeof(double)) return false;
+
+    size_t new_dbl = zc_dyn_align_up_page(ncap * sizeof(double), ps);
+    size_t new_u16 = zc_dyn_align_up_page(ncap * sizeof(uint16_t), ps);
+    size_t new_u8  = zc_dyn_align_up_page(ncap * sizeof(uint8_t), ps);
+    if (new_dbl == 0u || new_u16 == 0u || new_u8 == 0u) return false;
+
+    double   *nx = (double *)zc_dyn_vmem_alloc(new_dbl);
+    double   *ny = nx ? (double *)zc_dyn_vmem_alloc(new_dbl) : NULL;
+    double   *nz = ny ? (double *)zc_dyn_vmem_alloc(new_dbl) : NULL;
+    uint16_t *ng = nz ? (uint16_t *)zc_dyn_vmem_alloc(new_u16) : NULL;
+    uint8_t  *na = ng ? (uint8_t *)zc_dyn_vmem_alloc(new_u8) : NULL;
     if (!nx || !ny || !nz || !ng || !na) {
-        if (nx) a->shape_x = nx;
-        if (ny) a->shape_y = ny;
-        if (nz) a->shape_z = nz;
-        if (ng) a->shape_gen = ng;
-        if (na) a->shape_alive = na;
+        if (nx) zc_dyn_vmem_free(nx, new_dbl);
+        if (ny) zc_dyn_vmem_free(ny, new_dbl);
+        if (nz) zc_dyn_vmem_free(nz, new_dbl);
+        if (ng) zc_dyn_vmem_free(ng, new_u16);
+        if (na) zc_dyn_vmem_free(na, new_u8);
         return false;
     }
-    memset(nx + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(double));
-    memset(ny + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(double));
-    memset(nz + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(double));
-    memset(ng + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(uint16_t));
-    memset(na + a->shape_cap, 0, (ncap - a->shape_cap) * sizeof(uint8_t));
+
+    if (a->shape_cap > 0u) {
+        size_t old_dbl = zc_dyn_align_up_page(a->shape_cap * sizeof(double), ps);
+        size_t old_u16 = zc_dyn_align_up_page(a->shape_cap * sizeof(uint16_t), ps);
+        size_t old_u8  = zc_dyn_align_up_page(a->shape_cap * sizeof(uint8_t), ps);
+        if (a->shape_x)     { memcpy(nx, a->shape_x,     a->shape_cap * sizeof(double));   zc_dyn_vmem_free(a->shape_x, old_dbl); }
+        if (a->shape_y)     { memcpy(ny, a->shape_y,     a->shape_cap * sizeof(double));   zc_dyn_vmem_free(a->shape_y, old_dbl); }
+        if (a->shape_z)     { memcpy(nz, a->shape_z,     a->shape_cap * sizeof(double));   zc_dyn_vmem_free(a->shape_z, old_dbl); }
+        if (a->shape_gen)   { memcpy(ng, a->shape_gen,   a->shape_cap * sizeof(uint16_t)); zc_dyn_vmem_free(a->shape_gen, old_u16); }
+        if (a->shape_alive) { memcpy(na, a->shape_alive, a->shape_cap * sizeof(uint8_t));  zc_dyn_vmem_free(a->shape_alive, old_u8); }
+    }
     a->shape_x = nx; a->shape_y = ny; a->shape_z = nz;
     a->shape_gen = ng; a->shape_alive = na;
     a->shape_cap = ncap;
@@ -842,6 +941,8 @@ typedef struct ZcDynRun {
 } ZcDynRun;
 
 typedef struct ZcDynSeq {
+    size_t    page_size;
+
     int64_t  *fiber_i64;
     size_t    len_i64, cap_i64;
 
@@ -864,14 +965,16 @@ typedef struct ZcDynSeq {
 
 static inline void zc_dynseq_init(ZcDynSeq *s) {
     memset(s, 0, sizeof(*s));
+    s->page_size = zc_dyn_os_page_size();
 }
 
 static inline void zc_dynseq_free(ZcDynSeq *s) {
-    free(s->fiber_i64);
-    free(s->fiber_f64);
-    free(s->fiber_bool);
-    free(s->fiber_other);
-    free(s->runs);
+    size_t ps = s->page_size ? s->page_size : zc_dyn_os_page_size();
+    if (s->fiber_i64)   zc_dyn_vmem_free(s->fiber_i64,   zc_dyn_align_up_page(s->cap_i64 * sizeof(int64_t), ps));
+    if (s->fiber_f64)   zc_dyn_vmem_free(s->fiber_f64,   zc_dyn_align_up_page(s->cap_f64 * sizeof(double), ps));
+    if (s->fiber_bool)  zc_dyn_vmem_free(s->fiber_bool,  zc_dyn_align_up_page(s->cap_bool * sizeof(uint8_t), ps));
+    if (s->fiber_other) zc_dyn_vmem_free(s->fiber_other, zc_dyn_align_up_page(s->cap_other * sizeof(ZcDynVal), ps));
+    if (s->runs)        zc_dyn_vmem_free(s->runs,        zc_dyn_align_up_page(s->cap_runs * sizeof(ZcDynRun), ps));
     memset(s, 0, sizeof(*s));
 }
 
@@ -881,8 +984,15 @@ static inline bool zc_dynseq_record_run(ZcDynSeq *s, uint32_t tid, uint64_t fibe
         return true;
     }
     if (s->len_runs == s->cap_runs) {
-        size_t ncap = s->cap_runs ? s->cap_runs * 2u : 16u;
-        ZcDynRun *np = (ZcDynRun *)realloc(s->runs, ncap * sizeof(ZcDynRun));
+        size_t ps = s->page_size ? s->page_size : (s->page_size = zc_dyn_os_page_size());
+        size_t req_cap = s->cap_runs ? s->cap_runs * 2u : 16u;
+        if (req_cap < s->cap_runs || req_cap > SIZE_MAX / sizeof(ZcDynRun)) return false;
+        size_t min_bytes = zc_dyn_align_up_page(req_cap * sizeof(ZcDynRun), ps);
+        if (min_bytes == 0u) return false;
+        size_t ncap = min_bytes / sizeof(ZcDynRun);
+        size_t old_bytes = s->cap_runs ? zc_dyn_align_up_page(s->cap_runs * sizeof(ZcDynRun), ps) : 0u;
+        size_t new_bytes = zc_dyn_align_up_page(ncap * sizeof(ZcDynRun), ps);
+        ZcDynRun *np = (ZcDynRun *)zc_dyn_vmem_realloc(s->runs, old_bytes, new_bytes);
         if (!np) return false;
         s->runs = np;
         s->cap_runs = ncap;
@@ -897,8 +1007,15 @@ static inline bool zc_dynseq_record_run(ZcDynSeq *s, uint32_t tid, uint64_t fibe
 
 static inline bool zc_dynseq_push_i64(ZcDynSeq *s, int64_t v) {
     if (s->len_i64 == s->cap_i64) {
-        size_t ncap = s->cap_i64 ? s->cap_i64 * 2u : 128u;
-        int64_t *np = (int64_t *)realloc(s->fiber_i64, ncap * sizeof(int64_t));
+        size_t ps = s->page_size ? s->page_size : (s->page_size = zc_dyn_os_page_size());
+        size_t req_cap = s->cap_i64 ? s->cap_i64 * 2u : 128u;
+        if (req_cap < s->cap_i64 || req_cap > SIZE_MAX / sizeof(int64_t)) return false;
+        size_t min_bytes = zc_dyn_align_up_page(req_cap * sizeof(int64_t), ps);
+        if (min_bytes == 0u) return false;
+        size_t ncap = min_bytes / sizeof(int64_t);
+        size_t old_bytes = s->cap_i64 ? zc_dyn_align_up_page(s->cap_i64 * sizeof(int64_t), ps) : 0u;
+        size_t new_bytes = zc_dyn_align_up_page(ncap * sizeof(int64_t), ps);
+        int64_t *np = (int64_t *)zc_dyn_vmem_realloc(s->fiber_i64, old_bytes, new_bytes);
         if (!np) return false;
         s->fiber_i64 = np;
         s->cap_i64 = ncap;
@@ -912,8 +1029,15 @@ static inline bool zc_dynseq_push_i64(ZcDynSeq *s, int64_t v) {
 
 static inline bool zc_dynseq_push_f64(ZcDynSeq *s, double v) {
     if (s->len_f64 == s->cap_f64) {
-        size_t ncap = s->cap_f64 ? s->cap_f64 * 2u : 128u;
-        double *np = (double *)realloc(s->fiber_f64, ncap * sizeof(double));
+        size_t ps = s->page_size ? s->page_size : (s->page_size = zc_dyn_os_page_size());
+        size_t req_cap = s->cap_f64 ? s->cap_f64 * 2u : 128u;
+        if (req_cap < s->cap_f64 || req_cap > SIZE_MAX / sizeof(double)) return false;
+        size_t min_bytes = zc_dyn_align_up_page(req_cap * sizeof(double), ps);
+        if (min_bytes == 0u) return false;
+        size_t ncap = min_bytes / sizeof(double);
+        size_t old_bytes = s->cap_f64 ? zc_dyn_align_up_page(s->cap_f64 * sizeof(double), ps) : 0u;
+        size_t new_bytes = zc_dyn_align_up_page(ncap * sizeof(double), ps);
+        double *np = (double *)zc_dyn_vmem_realloc(s->fiber_f64, old_bytes, new_bytes);
         if (!np) return false;
         s->fiber_f64 = np;
         s->cap_f64 = ncap;
@@ -926,8 +1050,15 @@ static inline bool zc_dynseq_push_f64(ZcDynSeq *s, double v) {
 
 static inline bool zc_dynseq_push_bool(ZcDynSeq *s, bool v) {
     if (s->len_bool == s->cap_bool) {
-        size_t ncap = s->cap_bool ? s->cap_bool * 2u : 64u;
-        uint8_t *np = (uint8_t *)realloc(s->fiber_bool, ncap * sizeof(uint8_t));
+        size_t ps = s->page_size ? s->page_size : (s->page_size = zc_dyn_os_page_size());
+        size_t req_cap = s->cap_bool ? s->cap_bool * 2u : 64u;
+        if (req_cap < s->cap_bool || req_cap > SIZE_MAX / sizeof(uint8_t)) return false;
+        size_t min_bytes = zc_dyn_align_up_page(req_cap * sizeof(uint8_t), ps);
+        if (min_bytes == 0u) return false;
+        size_t ncap = min_bytes / sizeof(uint8_t);
+        size_t old_bytes = s->cap_bool ? zc_dyn_align_up_page(s->cap_bool * sizeof(uint8_t), ps) : 0u;
+        size_t new_bytes = zc_dyn_align_up_page(ncap * sizeof(uint8_t), ps);
+        uint8_t *np = (uint8_t *)zc_dyn_vmem_realloc(s->fiber_bool, old_bytes, new_bytes);
         if (!np) return false;
         s->fiber_bool = np;
         s->cap_bool = ncap;
@@ -944,8 +1075,15 @@ static inline bool zc_dynseq_push_val(ZcDynSeq *s, ZcDynVal v) {
     if (tid == ZC_DYN_TID_F64)  return zc_dynseq_push_f64(s, zc_dyn_as_f64(v));
     if (tid == ZC_DYN_TID_BOOL) return zc_dynseq_push_bool(s, zc_dyn_as_bool(v));
     if (s->len_other == s->cap_other) {
-        size_t ncap = s->cap_other ? s->cap_other * 2u : 64u;
-        ZcDynVal *np = (ZcDynVal *)realloc(s->fiber_other, ncap * sizeof(ZcDynVal));
+        size_t ps = s->page_size ? s->page_size : (s->page_size = zc_dyn_os_page_size());
+        size_t req_cap = s->cap_other ? s->cap_other * 2u : 64u;
+        if (req_cap < s->cap_other || req_cap > SIZE_MAX / sizeof(ZcDynVal)) return false;
+        size_t min_bytes = zc_dyn_align_up_page(req_cap * sizeof(ZcDynVal), ps);
+        if (min_bytes == 0u) return false;
+        size_t ncap = min_bytes / sizeof(ZcDynVal);
+        size_t old_bytes = s->cap_other ? zc_dyn_align_up_page(s->cap_other * sizeof(ZcDynVal), ps) : 0u;
+        size_t new_bytes = zc_dyn_align_up_page(ncap * sizeof(ZcDynVal), ps);
+        ZcDynVal *np = (ZcDynVal *)zc_dyn_vmem_realloc(s->fiber_other, old_bytes, new_bytes);
         if (!np) return false;
         s->fiber_other = np;
         s->cap_other = ncap;

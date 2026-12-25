@@ -1,6 +1,6 @@
-LLVM_CONFIG ?= $(shell which llvm-config-20 llvm-config-19 llvm-config-18 llvm-config 2>/dev/null | head -n1)
+LLVM_CONFIG ?= $(shell for c in llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18 llvm-config; do command -v $$c 2>/dev/null && break; done)
 ifeq ($(origin CXX),default)
-CXX := $(shell which clang++-20 clang++-19 clang++-18 clang++ 2>/dev/null | head -n1)
+CXX := $(shell for c in clang++-21 clang++-20 clang++-19 clang++-18 clang++; do command -v $$c 2>/dev/null && break; done)
 endif
 
 ifeq ($(LLVM_CONFIG),)

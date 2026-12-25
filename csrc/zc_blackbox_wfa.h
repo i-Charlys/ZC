@@ -30,14 +30,61 @@
 #ifndef ZC_BLACKBOX_WFA_H
 #define ZC_BLACKBOX_WFA_H
 
+#if !defined(_WIN32)
+#  if !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#    define _DEFAULT_SOURCE
+#  endif
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  if defined(MAP_ANONYMOUS)
+#    define ZC_WFA_MAP_ANON MAP_ANONYMOUS
+#  elif defined(MAP_ANON)
+#    define ZC_WFA_MAP_ANON MAP_ANON
+#  elif defined(__linux__)
+#    include <linux/mman.h>
+#    define ZC_WFA_MAP_ANON MAP_ANONYMOUS
+#  else
+#    error "zc_blackbox_wfa.h: MAP_ANONYMOUS / MAP_ANON unavailable; define _DEFAULT_SOURCE before system headers"
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+static inline void *zc_wfa_vmem_alloc(size_t bytes) {
+    if (bytes == 0u) return NULL;
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | ZC_WFA_MAP_ANON, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+static inline void zc_wfa_vmem_free(void *ptr, size_t bytes) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    (void)bytes;
+    VirtualFree(ptr, 0u, MEM_RELEASE);
+#else
+    if (bytes > 0u) {
+        munmap(ptr, bytes);
+    }
+#endif
+}
 
 #define ZC_WFA_MAX_N 64u
 #define ZC_WFA_MAX_RANK 24u
@@ -277,6 +324,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_mod(
     zc_wfa_result_t *out_res
 ) {
     zc_wfa_layer_tensor_t *layers = NULL;
+    size_t layers_bytes = 0u;
     uint64_t w_term[ZC_WFA_MAX_RANK][2];
     uint8_t prev_pref[ZC_WFA_MAX_RANK][ZC_WFA_MAX_N];
     uint8_t cur_pref[ZC_WFA_MAX_RANK][ZC_WFA_MAX_N];
@@ -301,7 +349,8 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_mod(
         return ZC_WFA_ERR_INVALID_ARG;
     }
 
-    layers = (zc_wfa_layer_tensor_t *)calloc(n, sizeof(zc_wfa_layer_tensor_t));
+    layers_bytes = n * sizeof(zc_wfa_layer_tensor_t);
+    layers = (zc_wfa_layer_tensor_t *)zc_wfa_vmem_alloc(layers_bytes);
     if (layers == NULL) {
         return ZC_WFA_ERR_INVALID_ARG;
     }
@@ -318,7 +367,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_mod(
         out_res->max_bond_rank = 1u;
         out_res->queries_used = 2ULL;
         out_res->holdout_passed = 0u;
-        free(layers);
+        zc_wfa_vmem_free(layers, layers_bytes);
         return ZC_WFA_OK;
     }
 
@@ -407,7 +456,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_mod(
             out_res->max_bond_rank = 0u;
             out_res->queries_used = queries;
             out_res->holdout_passed = 0u;
-            free(layers);
+            zc_wfa_vmem_free(layers, layers_bytes);
             return ZC_WFA_OK;
         }
 
@@ -573,7 +622,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_mod(
     }
 
 cleanup:
-    free(layers);
+    zc_wfa_vmem_free(layers, layers_bytes);
     return status;
 }
 
@@ -631,6 +680,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_tilted_mod(
     /* First verify learnability with the standard engine, then collapse tilted. */
     zc_wfa_status_t st;
     zc_wfa_layer_tensor_t *layers = NULL;
+    size_t layers_bytes = 0u;
     uint64_t w_term[ZC_WFA_MAX_RANK][2];
     uint8_t prev_pref[ZC_WFA_MAX_RANK][ZC_WFA_MAX_N];
     uint8_t cur_pref[ZC_WFA_MAX_RANK][ZC_WFA_MAX_N];
@@ -657,7 +707,8 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_tilted_mod(
         return ZC_WFA_ERR_INVALID_ARG;
     }
 
-    layers = (zc_wfa_layer_tensor_t *)calloc(n, sizeof(zc_wfa_layer_tensor_t));
+    layers_bytes = n * sizeof(zc_wfa_layer_tensor_t);
+    layers = (zc_wfa_layer_tensor_t *)zc_wfa_vmem_alloc(layers_bytes);
     if (layers == NULL) {
         return ZC_WFA_ERR_INVALID_ARG;
     }
@@ -672,7 +723,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_tilted_mod(
         out_res->max_bond_rank = 1u;
         out_res->queries_used = 2ULL;
         out_res->holdout_passed = 0u;
-        free(layers);
+        zc_wfa_vmem_free(layers, layers_bytes);
         return ZC_WFA_OK;
     }
 
@@ -740,7 +791,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_tilted_mod(
             out_res->max_bond_rank = 0u;
             out_res->queries_used = queries;
             out_res->holdout_passed = 0u;
-            free(layers);
+            zc_wfa_vmem_free(layers, layers_bytes);
             return ZC_WFA_OK;
         }
         if (r_cur > max_bond) max_bond = r_cur;
@@ -867,7 +918,7 @@ static inline zc_wfa_status_t zc_wfa_learn_and_sum_tilted_mod(
     }
 
 tilt_cleanup:
-    free(layers);
+    zc_wfa_vmem_free(layers, layers_bytes);
     return st;
 }
 
@@ -1138,6 +1189,7 @@ static inline zc_wfa_status_t zc_wfa_clifford_walsh_collapse_mod(
     uint64_t *out_top_coeff
 ) {
     size_t dim;
+    size_t buf_bytes;
     uint64_t *buf = NULL;
     uint8_t bits[ZC_WFA_MAX_N];
     size_t mask, i, step;
@@ -1148,7 +1200,8 @@ static inline zc_wfa_status_t zc_wfa_clifford_walsh_collapse_mod(
         return ZC_WFA_ERR_INVALID_ARG;
     }
     dim = (size_t)1u << n;
-    buf = (uint64_t *)malloc(dim * sizeof(uint64_t));
+    buf_bytes = dim * sizeof(uint64_t);
+    buf = (uint64_t *)zc_wfa_vmem_alloc(buf_bytes);
     if (buf == NULL) {
         return ZC_WFA_ERR_INVALID_ARG;
     }
@@ -1182,7 +1235,7 @@ static inline zc_wfa_status_t zc_wfa_clifford_walsh_collapse_mod(
     if (out_total_sum != NULL) *out_total_sum = buf[0];
     if (out_sparsity != NULL) *out_sparsity = sparsity;
     if (out_top_coeff != NULL) *out_top_coeff = top;
-    free(buf);
+    zc_wfa_vmem_free(buf, buf_bytes);
     return ZC_WFA_OK;
 }
 

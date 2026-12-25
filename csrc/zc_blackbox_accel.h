@@ -29,15 +29,63 @@
 #ifndef ZC_BLACKBOX_ACCEL_H
 #define ZC_BLACKBOX_ACCEL_H
 
+#if !defined(_WIN32)
+#  if !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#    define _DEFAULT_SOURCE
+#  endif
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  if defined(MAP_ANONYMOUS)
+#    define ZC_BB_MAP_ANON MAP_ANONYMOUS
+#  elif defined(MAP_ANON)
+#    define ZC_BB_MAP_ANON MAP_ANON
+#  elif defined(__linux__)
+#    include <linux/mman.h>
+#    define ZC_BB_MAP_ANON MAP_ANONYMOUS
+#  else
+#    error "zc_blackbox_accel.h: MAP_ANONYMOUS / MAP_ANON unavailable; define _DEFAULT_SOURCE before system headers"
+#  endif
+#endif
 
 #include "zcvid_blackbox_core_gen.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+static inline void *zc_bb_vmem_alloc(size_t bytes) {
+    if (bytes == 0u) return NULL;
+#if defined(_WIN32)
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | ZC_BB_MAP_ANON, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+static inline void zc_bb_vmem_free(void *ptr, size_t bytes) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    (void)bytes;
+    VirtualFree(ptr, 0u, MEM_RELEASE);
+#else
+    if (bytes > 0u) {
+        munmap(ptr, bytes);
+    }
+#endif
+}
 
 #define ZC_BB_MAX_RANK 64u
 #define ZC_BB_MAX_HOLDOUT 16u
@@ -678,6 +726,29 @@ static inline void zc_bb_ntt_prime(
     }
 }
 
+static inline void zc_bb_poly_conv_single_ntt_buf(
+    const uint64_t *a,
+    size_t na,
+    const uint64_t *b,
+    size_t nb,
+    size_t fft_n,
+    uint64_t ntt_p,
+    uint64_t *out_buf,
+    uint64_t *fa,
+    uint64_t *fb
+) {
+    size_t i;
+    for (i = 0u; i < na; ++i) fa[i] = a[i] % ntt_p;
+    if (fft_n > na) memset(fa + na, 0, (fft_n - na) * sizeof(uint64_t));
+    for (i = 0u; i < nb; ++i) fb[i] = b[i] % ntt_p;
+    if (fft_n > nb) memset(fb + nb, 0, (fft_n - nb) * sizeof(uint64_t));
+    zc_bb_ntt_prime(fa, fft_n, 0, ntt_p, ZC_BB_NTT_ROOT_1);
+    zc_bb_ntt_prime(fb, fft_n, 0, ntt_p, ZC_BB_NTT_ROOT_1);
+    for (i = 0u; i < fft_n; ++i) fa[i] = zc_bb_mul_mod(fa[i], fb[i], ntt_p);
+    zc_bb_ntt_prime(fa, fft_n, 1, ntt_p, ZC_BB_NTT_ROOT_1);
+    for (i = 0u; i < na + nb - 1u; ++i) out_buf[i] = fa[i];
+}
+
 static inline int zc_bb_poly_conv_single_ntt(
     const uint64_t *a,
     size_t na,
@@ -687,23 +758,81 @@ static inline int zc_bb_poly_conv_single_ntt(
     uint64_t ntt_p,
     uint64_t *out_buf
 ) {
-    uint64_t *fa = (uint64_t *)calloc(fft_n, sizeof(uint64_t));
-    uint64_t *fb = (uint64_t *)calloc(fft_n, sizeof(uint64_t));
+    if (fft_n == 0u || fft_n > SIZE_MAX / (2u * sizeof(uint64_t))) return 0;
+    size_t bytes = 2u * fft_n * sizeof(uint64_t);
+    uint64_t *scratch = (uint64_t *)zc_bb_vmem_alloc(bytes);
+    if (!scratch) return 0;
+    zc_bb_poly_conv_single_ntt_buf(a, na, b, nb, fft_n, ntt_p, out_buf, scratch, scratch + fft_n);
+    zc_bb_vmem_free(scratch, bytes);
+    return 1;
+}
+
+static inline int zc_bb_poly_conv_mod_buf(
+    const uint64_t *a,
+    size_t na,
+    const uint64_t *b,
+    size_t nb,
+    uint64_t mod_p,
+    uint64_t *out,
+    uint64_t *scratch,
+    size_t scratch_u64
+) {
+    size_t out_len;
+    size_t fft_n = 1u;
     size_t i;
-    if (!fa || !fb) {
-        free(fa);
-        free(fb);
-        return 0;
+    int is_ntt_prime;
+    size_t need_u64;
+    uint64_t *owned = NULL;
+    size_t owned_bytes = 0u;
+
+    if (na == 0u || nb == 0u || na > SIZE_MAX - nb) return 0;
+    out_len = na + nb - 1u;
+    while (fft_n < out_len) {
+        if (fft_n > SIZE_MAX / 2u) return 0;
+        fft_n <<= 1u;
     }
-    for (i = 0u; i < na; ++i) fa[i] = a[i] % ntt_p;
-    for (i = 0u; i < nb; ++i) fb[i] = b[i] % ntt_p;
-    zc_bb_ntt_prime(fa, fft_n, 0, ntt_p, ZC_BB_NTT_ROOT_1);
-    zc_bb_ntt_prime(fb, fft_n, 0, ntt_p, ZC_BB_NTT_ROOT_1);
-    for (i = 0u; i < fft_n; ++i) fa[i] = zc_bb_mul_mod(fa[i], fb[i], ntt_p);
-    zc_bb_ntt_prime(fa, fft_n, 1, ntt_p, ZC_BB_NTT_ROOT_1);
-    for (i = 0u; i < na + nb - 1u; ++i) out_buf[i] = fa[i];
-    free(fa);
-    free(fb);
+
+    is_ntt_prime = (mod_p == ZC_BB_PRIME_1 || mod_p == ZC_BB_PRIME_2 || mod_p == ZC_BB_PRIME_3);
+    if (!is_ntt_prime) {
+        /* Soundness guard matching `ZcvidBlackBoxGen.garner_3prime_covers_conv`. */
+        if (((na < nb) ? na : nb) > 65536u || mod_p >= (1ULL << 31u)) {
+            return 0;
+        }
+    }
+
+    if (fft_n > SIZE_MAX / 2u) return 0;
+    if (is_ntt_prime) {
+        need_u64 = 2u * fft_n;
+    } else {
+        if (out_len > SIZE_MAX / 3u || 2u * fft_n > SIZE_MAX - 3u * out_len) return 0;
+        need_u64 = 2u * fft_n + 3u * out_len;
+    }
+    if (need_u64 > SIZE_MAX / sizeof(uint64_t)) return 0;
+
+    if (scratch == NULL || scratch_u64 < need_u64) {
+        owned_bytes = need_u64 * sizeof(uint64_t);
+        owned = (uint64_t *)zc_bb_vmem_alloc(owned_bytes);
+        if (!owned) return 0;
+        scratch = owned;
+    }
+
+    if (is_ntt_prime) {
+        zc_bb_poly_conv_single_ntt_buf(a, na, b, nb, fft_n, mod_p, out, scratch, scratch + fft_n);
+    } else {
+        uint64_t *fa = scratch;
+        uint64_t *fb = fa + fft_n;
+        uint64_t *r1 = fb + fft_n;
+        uint64_t *r2 = r1 + out_len;
+        uint64_t *r3 = r2 + out_len;
+        zc_bb_poly_conv_single_ntt_buf(a, na, b, nb, fft_n, ZC_BB_PRIME_1, r1, fa, fb);
+        zc_bb_poly_conv_single_ntt_buf(a, na, b, nb, fft_n, ZC_BB_PRIME_2, r2, fa, fb);
+        zc_bb_poly_conv_single_ntt_buf(a, na, b, nb, fft_n, ZC_BB_PRIME_3, r3, fa, fb);
+        for (i = 0u; i < out_len; ++i) {
+            out[i] = zcvid_bb_gen_garner_mod_p(r1[i], r2[i], r3[i], mod_p);
+        }
+    }
+
+    if (owned) zc_bb_vmem_free(owned, owned_bytes);
     return 1;
 }
 
@@ -718,81 +847,74 @@ static inline int zc_bb_poly_conv_mod(
     uint64_t mod_p,
     uint64_t *out
 ) {
-    size_t out_len = na + nb - 1u;
-    size_t fft_n = 1u;
-    size_t i;
-
-    if (na == 0u || nb == 0u) return 0;
-    while (fft_n < out_len) fft_n <<= 1u;
-
-    if (mod_p == ZC_BB_PRIME_1 || mod_p == ZC_BB_PRIME_2 || mod_p == ZC_BB_PRIME_3) {
-        return zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, mod_p, out);
-    }
-
-    /* Soundness guard matching `ZcvidBlackBoxGen.garner_3prime_covers_conv`. */
-    if (((na < nb) ? na : nb) > 65536u || mod_p >= (1ULL << 31u)) {
-        return 0;
-    }
-
-    {
-        uint64_t *r1 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-        uint64_t *r2 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-        uint64_t *r3 = (uint64_t *)malloc(out_len * sizeof(uint64_t));
-        int ok = 0;
-        if (r1 && r2 && r3) {
-            if (zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, ZC_BB_PRIME_1, r1) &&
-                zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, ZC_BB_PRIME_2, r2) &&
-                zc_bb_poly_conv_single_ntt(a, na, b, nb, fft_n, ZC_BB_PRIME_3, r3)) {
-                for (i = 0u; i < out_len; ++i) {
-                    out[i] = zcvid_bb_gen_garner_mod_p(r1[i], r2[i], r3[i], mod_p);
-                }
-                ok = 1;
-            }
-        }
-        free(r1);
-        free(r2);
-        free(r3);
-        return ok;
-    }
+    return zc_bb_poly_conv_mod_buf(a, na, b, nb, mod_p, out, NULL, 0u);
 }
 
-/*
- * Lagrange shift of evaluation points modulo ANY prime 3 <= mod_p < 2^31:
- * Given y[0..m] = G(0), ..., G(m) for deg(G) <= m, computes
- *   out[t] = G(delta + t) for t = 0 .. m
- * in O(m log m) using exact convolution + Montgomery batch inverse.
- */
-static inline int zc_bb_shift_evals_mod(
+static inline size_t zc_bb_shift_evals_scratch_u64(size_t m) {
+    if (m > (SIZE_MAX / 32u)) return 0u;
+    size_t den_len = 2u * m + 1u;
+    size_t conv_len = 3u * m + 1u;
+    size_t fft_n = 1u;
+    while (fft_n < conv_len) {
+        if (fft_n > SIZE_MAX / 2u) return 0u;
+        fft_n <<= 1u;
+    }
+    /* fact(m+1) + invf(m+1) + fa(m+1) + den(den_len) + pref(den_len) + inv_den(den_len)
+     * + conv(conv_len) + conv_scratch(2*fft_n + 3*conv_len) */
+    size_t head = 3u * (m + 1u) + 3u * den_len + conv_len;
+    size_t conv_scratch = 2u * fft_n + 3u * conv_len;
+    if (head > SIZE_MAX - conv_scratch) return 0u;
+    return head + conv_scratch;
+}
+
+static inline int zc_bb_shift_evals_mod_buf(
     const uint64_t *y,
     size_t m,
     uint64_t delta,
     uint64_t mod_p,
-    uint64_t *out
+    uint64_t *out,
+    uint64_t *scratch,
+    size_t scratch_u64
 ) {
+    size_t need_u64 = zc_bb_shift_evals_scratch_u64(m);
+    if (need_u64 == 0u || need_u64 > SIZE_MAX / sizeof(uint64_t)) return 0;
+
     size_t den_len = 2u * m + 1u;
     size_t conv_len = (m + 1u) + den_len - 1u;
-    uint64_t *fact = NULL;
-    uint64_t *invf = NULL;
-    uint64_t *den = NULL;
-    uint64_t *pref = NULL;
-    uint64_t *inv_den = NULL;
-    uint64_t *fa = NULL;
-    uint64_t *conv = NULL;
+    size_t head_u64 = 3u * (m + 1u) + 3u * den_len + conv_len;
+    uint64_t *owned = NULL;
+    size_t owned_bytes = 0u;
+    uint64_t *fact;
+    uint64_t *invf;
+    uint64_t *den;
+    uint64_t *pref;
+    uint64_t *inv_den;
+    uint64_t *fa;
+    uint64_t *conv;
+    uint64_t *conv_scratch;
+    size_t conv_scratch_u64;
     uint64_t inv_all;
     uint64_t cur_prod;
     size_t i;
     int ok = 0;
 
-    fact = (uint64_t *)malloc((m + 1u) * sizeof(uint64_t));
-    invf = (uint64_t *)malloc((m + 1u) * sizeof(uint64_t));
-    den = (uint64_t *)malloc(den_len * sizeof(uint64_t));
-    pref = (uint64_t *)malloc(den_len * sizeof(uint64_t));
-    inv_den = (uint64_t *)malloc(den_len * sizeof(uint64_t));
-    fa = (uint64_t *)malloc((m + 1u) * sizeof(uint64_t));
-    conv = (uint64_t *)malloc(conv_len * sizeof(uint64_t));
-    if (!fact || !invf || !den || !pref || !inv_den || !fa || !conv) {
-        goto cleanup;
+    if (scratch == NULL || scratch_u64 < need_u64) {
+        owned_bytes = need_u64 * sizeof(uint64_t);
+        owned = (uint64_t *)zc_bb_vmem_alloc(owned_bytes);
+        if (!owned) return 0;
+        scratch = owned;
+        scratch_u64 = need_u64;
     }
+
+    fact = scratch;
+    invf = fact + (m + 1u);
+    fa = invf + (m + 1u);
+    den = fa + (m + 1u);
+    pref = den + den_len;
+    inv_den = pref + den_len;
+    conv = inv_den + den_len;
+    conv_scratch = conv + conv_len;
+    conv_scratch_u64 = scratch_u64 - head_u64;
 
     fact[0] = 1ULL;
     for (i = 1u; i <= m; ++i) {
@@ -832,7 +954,7 @@ static inline int zc_bb_shift_evals_mod(
         fa[i] = coef;
     }
 
-    if (!zc_bb_poly_conv_mod(fa, m + 1u, inv_den, den_len, mod_p, conv)) {
+    if (!zc_bb_poly_conv_mod_buf(fa, m + 1u, inv_den, den_len, mod_p, conv, conv_scratch, conv_scratch_u64)) {
         goto cleanup;
     }
 
@@ -847,14 +969,24 @@ static inline int zc_bb_shift_evals_mod(
     ok = 1;
 
 cleanup:
-    free(fact);
-    free(invf);
-    free(den);
-    free(pref);
-    free(inv_den);
-    free(fa);
-    free(conv);
+    if (owned) zc_bb_vmem_free(owned, owned_bytes);
     return ok;
+}
+
+/*
+ * Lagrange shift of evaluation points modulo ANY prime 3 <= mod_p < 2^31:
+ * Given y[0..m] = G(0), ..., G(m) for deg(G) <= m, computes
+ *   out[t] = G(delta + t) for t = 0 .. m
+ * in O(m log m) using exact convolution + Montgomery batch inverse.
+ */
+static inline int zc_bb_shift_evals_mod(
+    const uint64_t *y,
+    size_t m,
+    uint64_t delta,
+    uint64_t mod_p,
+    uint64_t *out
+) {
+    return zc_bb_shift_evals_mod_buf(y, m, delta, mod_p, out, NULL, 0u);
 }
 
 /*
@@ -873,11 +1005,15 @@ static inline uint64_t zc_bb_linear_prod_bsgs_mod(
     uint64_t c;
     uint64_t B = 0ULL;
     uint64_t inv_B;
+    uint64_t *scratch = NULL;
+    size_t scratch_bytes = 0u;
     uint64_t *y = NULL;
     uint64_t *tmp1 = NULL;
     uint64_t *tmp2 = NULL;
     uint64_t *tmp3 = NULL;
     uint64_t *ny = NULL;
+    uint64_t *shift_scratch = NULL;
+    size_t shift_scratch_u64 = 0u;
     uint64_t k = 1ULL;
     int msb = 0;
     int bit;
@@ -923,14 +1059,25 @@ static inline uint64_t zc_bb_linear_prod_bsgs_mod(
     c = zc_bb_mul_mod(b, zc_bb_inv_mod(a, mod_p), mod_p);
     inv_B = zc_bb_inv_mod(B % mod_p, mod_p);
 
-    y = (uint64_t *)malloc((size_t)(B + 1ULL) * sizeof(uint64_t));
-    tmp1 = (uint64_t *)malloc((size_t)(B + 1ULL) * sizeof(uint64_t));
-    tmp2 = (uint64_t *)malloc((size_t)(B + 1ULL) * sizeof(uint64_t));
-    tmp3 = (uint64_t *)malloc((size_t)(B + 1ULL) * sizeof(uint64_t));
-    ny = (uint64_t *)malloc((size_t)(B + 1ULL) * sizeof(uint64_t));
-    if (!y || !tmp1 || !tmp2 || !tmp3 || !ny) {
-        free(y); free(tmp1); free(tmp2); free(tmp3); free(ny);
-        return 0ULL;
+    {
+        size_t b_stride = (size_t)(B + 1ULL);
+        shift_scratch_u64 = zc_bb_shift_evals_scratch_u64((size_t)B);
+        if (b_stride > SIZE_MAX / 5u || shift_scratch_u64 == 0u ||
+            5u * b_stride > SIZE_MAX - shift_scratch_u64 ||
+            (5u * b_stride + shift_scratch_u64) > SIZE_MAX / sizeof(uint64_t)) {
+            return 0ULL;
+        }
+        scratch_bytes = (5u * b_stride + shift_scratch_u64) * sizeof(uint64_t);
+        scratch = (uint64_t *)zc_bb_vmem_alloc(scratch_bytes);
+        if (!scratch) {
+            return 0ULL;
+        }
+        y = scratch;
+        tmp1 = y + b_stride;
+        tmp2 = tmp1 + b_stride;
+        tmp3 = tmp2 + b_stride;
+        ny = tmp3 + b_stride;
+        shift_scratch = ny + b_stride;
     }
 
     y[0] = c;
@@ -946,12 +1093,12 @@ static inline uint64_t zc_bb_linear_prod_bsgs_mod(
         uint64_t d3 = zc_bb_add_mod(d2, d1, mod_p);
         size_t ks = (size_t)k;
         size_t t;
-        int ok = zc_bb_shift_evals_mod(y, ks, d1, mod_p, tmp1) &&
-                 zc_bb_shift_evals_mod(y, ks, d2, mod_p, tmp2) &&
-                 zc_bb_shift_evals_mod(y, ks, d3, mod_p, tmp3);
+        int ok = zc_bb_shift_evals_mod_buf(y, ks, d1, mod_p, tmp1, shift_scratch, shift_scratch_u64) &&
+                 zc_bb_shift_evals_mod_buf(y, ks, d2, mod_p, tmp2, shift_scratch, shift_scratch_u64) &&
+                 zc_bb_shift_evals_mod_buf(y, ks, d3, mod_p, tmp3, shift_scratch, shift_scratch_u64);
         if (!ok) {
             uint64_t direct = 1ULL;
-            free(y); free(tmp1); free(tmp2); free(tmp3); free(ny);
+            zc_bb_vmem_free(scratch, scratch_bytes);
             for (i = 0ULL; i < N; ++i) {
                 uint64_t term = zc_bb_add_mod(zc_bb_mul_mod(a, i % mod_p, mod_p), b, mod_p);
                 direct = zc_bb_mul_mod(direct, term, mod_p);
@@ -995,11 +1142,7 @@ static inline uint64_t zc_bb_linear_prod_bsgs_mod(
     }
     prod = zc_bb_mul_mod(prod, zc_bb_pow_mod(a, N, mod_p), mod_p);
 
-    free(y);
-    free(tmp1);
-    free(tmp2);
-    free(tmp3);
-    free(ny);
+    zc_bb_vmem_free(scratch, scratch_bytes);
     return prod;
 }
 

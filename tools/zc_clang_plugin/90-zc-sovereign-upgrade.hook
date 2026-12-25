@@ -4,6 +4,8 @@ Operation = Upgrade
 Type = Package
 Target = linux-cachyos*
 Target = linux*
+Target = !linux-cachyos-eac
+Target = !linux-cachyos-eac*
 Target = clang
 Target = llvm-libs
 

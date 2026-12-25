@@ -193,10 +193,15 @@ def gate_zero_malloc_audit() -> bool:
         return False
 
     pat = re.compile(r"\b(malloc|calloc|realloc|free)\s*\(")
+    memcheck_macro_lhs_pat = re.compile(
+        r"(?m)^([ \t]*#\s*define[ \t]+)(?:malloc|calloc|realloc|free)\s*\("
+    )
     violations: list[str] = []
     for path in files:
         raw = path.read_text(encoding="utf-8")
         cleaned = strip_c_comments(raw)
+        if path == CSRC_DIR / "zc_memcheck.h":
+            cleaned = memcheck_macro_lhs_pat.sub(r"\1_zc_mc_lhs_exempt_(", cleaned)
         for m in pat.finditer(cleaned):
             line_no = cleaned[: m.start()].count("\n") + 1
             rel = path.relative_to(REPO_ROOT)
@@ -599,6 +604,10 @@ def gate_run_tests_dir(portable_only: bool = False, timeout_s: int = 180) -> boo
     failed: list[tuple[str, int, str]] = []
     t0_all = time.monotonic()
 
+    test_env = dict(os.environ)
+    existing_pp = test_env.get("PYTHONPATH", "")
+    test_env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
+
     for tf in test_files:
         if portable_only:
             reason = _classify_portable_skip(tf, lean_available)
@@ -614,6 +623,7 @@ def gate_run_tests_dir(portable_only: bool = False, timeout_s: int = 180) -> boo
                 capture_output=True,
                 text=True,
                 cwd=str(REPO_ROOT),
+                env=test_env,
                 timeout=timeout_s,
             )
             dt = time.monotonic() - t0

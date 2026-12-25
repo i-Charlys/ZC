@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Drop-in Clang compiler wrapper for Arch/CachyOS (`pacman`, `makepkg`, DKMS, Kbuild).
 
-Runs `zc_clang_plugin.so` (v2) to rewrite proved non-escaping POSIX calls to
-0-syscall ZC Data Plane (`ZcPosixFastPipeBuf`, `ZcPosixFastFork`) and export
+Runs `zc_clang_plugin.so` v3 to rewrite proved non-escaping POSIX calls across
+4 families (`pipe` -> `ZcPosixFastPipeBuf`, `fork`/`_exit`/`waitpid` ->
+`ZcPosixFastFork`, `socketpair(AF_UNIX)` -> `ZcPosixFastSockPairBuf`,
+`pthread_mutex_t` -> `ZcPosixFastMutex`) to 0-syscall ZC Data Plane and export
 hot-loop candidates for `ZcCapsule v3`.
 
 AUTOMATIC `extern "C"` FALLBACK:
@@ -30,7 +32,9 @@ except ImportError:  # pragma: no cover
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_PLUGIN = _SCRIPT_DIR / "zc_clang_plugin.so"
+_FALLBACK_PLUGIN = Path("/usr/local/lib/zc_clang_plugin/zc_clang_plugin.so")
 _DEFAULT_CSRC = _SCRIPT_DIR.parent.parent / "csrc"
+_FALLBACK_CSRC = Path("/usr/local/include/zc_csrc")
 
 _PROBE_FLAGS = frozenset({
     "-v", "--version", "-dumpversion", "-dumpfullversion", "-dumpmachine",
@@ -142,8 +146,20 @@ def main() -> int:
 
     t0 = time.monotonic()
     cc = _real_clang()
-    plugin_so = Path(os.environ.get("ZC_CLANG_PLUGIN_SO", str(_DEFAULT_PLUGIN)))
-    csrc_dir = Path(os.environ.get("ZC_CSRC_DIR", str(_DEFAULT_CSRC)))
+    env_plugin = os.environ.get("ZC_CLANG_PLUGIN_SO", "").strip()
+    if env_plugin:
+        plugin_so = Path(env_plugin)
+    elif _DEFAULT_PLUGIN.is_file():
+        plugin_so = _DEFAULT_PLUGIN
+    else:
+        plugin_so = _FALLBACK_PLUGIN
+    env_csrc = os.environ.get("ZC_CSRC_DIR", "").strip()
+    if env_csrc:
+        csrc_dir = Path(env_csrc)
+    elif _DEFAULT_CSRC.is_dir():
+        csrc_dir = _DEFAULT_CSRC
+    else:
+        csrc_dir = _FALLBACK_CSRC
     record: dict[str, object] = {"tu": src, "real_clang": " ".join(cc)}
 
     if os.environ.get("ZC_FORCE_FALLBACK_TEST", "0").strip() == "1":
@@ -220,6 +236,8 @@ def main() -> int:
             rw_args = [*extra_incs, *rw_args]
             rw_res = subprocess.run(cc + rw_args, text=True, capture_output=True)
             if rw_res.returncode == 0:
+                if rw_res.stdout:
+                    sys.stdout.write(rw_res.stdout)
                 if rw_res.stderr:
                     sys.stderr.write(rw_res.stderr)
                 record["status"] = "rewritten_zc"
@@ -235,6 +253,8 @@ def main() -> int:
             _append_log(record)
             return fb.returncode
 
+        if p_res.stdout:
+            sys.stdout.write(p_res.stdout)
         if p_res.stderr:
             sys.stderr.write(p_res.stderr)
         record["status"] = "analyzed_native"

@@ -21340,7 +21340,7 @@ class _C11Codegen:
         return captures
 
     def _seal_shared_lifo_in_expr(self, expr: Expr, slice_var: str) -> bool:
-        """Seal any owned LIFO VarArray referenced in `shared`; borrow slice directly if `shared` copy."""
+        """Seal any owned region-backed LIFO VarArray referenced in `shared`; borrow slice directly if `shared` copy."""
         if isinstance(expr, IdentExpr):
             vb_sh = self._lookup_var(expr.name)
             if vb_sh is not None and isinstance(vb_sh.ty, VarArrayTy):
@@ -21349,14 +21349,14 @@ class _C11Codegen:
                     if vb_sh.mult != Mult.ONE:
                         # Borrowed `shared` copy: do NOT mutate `active_cursors` via seal (caller owns cursor).
                         self._emit_line(
-                            f"if (({sh_ptr})->kind == ZC_RT_ARR_LIFO) {{ "
+                            f"if (({sh_ptr})->kind == ZC_RT_ARR_LIFO && ({sh_ptr})->u.lifo.stack_data == NULL) {{ "
                             f"{slice_var}.region = ({sh_ptr})->u.lifo.cur.region; {slice_var}.gen = ({sh_ptr})->u.lifo.cur.gen; "
                             f"{slice_var}.start_off = ({sh_ptr})->u.lifo.cur.start_off; "
                             f"{slice_var}.len_bytes = ({sh_ptr})->u.lifo.cur.cur_off - ({sh_ptr})->u.lifo.cur.start_off; }}"
                         )
                     else:
                         self._emit_line(
-                            f"if (({sh_ptr})->kind == ZC_RT_ARR_LIFO) {{ "
+                            f"if (({sh_ptr})->kind == ZC_RT_ARR_LIFO && ({sh_ptr})->u.lifo.stack_data == NULL) {{ "
                             f"if (({sh_ptr})->u.lifo.cur.active) {{ zc_rt_lifo_seal(&({sh_ptr})->u.lifo, &{slice_var}); }} "
                             f"else {{ {slice_var}.region = ({sh_ptr})->u.lifo.cur.region; {slice_var}.gen = ({sh_ptr})->u.lifo.cur.gen; "
                             f"{slice_var}.start_off = ({sh_ptr})->u.lifo.cur.start_off; {slice_var}.len_bytes = ({sh_ptr})->u.lifo.cur.cur_off - ({sh_ptr})->u.lifo.cur.start_off; }} }}"
@@ -21364,10 +21364,11 @@ class _C11Codegen:
                     return True
                 sc_cls = vb_sh.storage.storage_class if vb_sh.storage else StorageClass.LIFO
                 if sc_cls == StorageClass.LIFO:
-                    self._emit_line(f"if (({sh_ptr})->cur.active) {{ zc_rt_lifo_seal({sh_ptr}, &{slice_var}); }}")
                     self._emit_line(
+                        f"if (({sh_ptr})->stack_data == NULL) {{ "
+                        f"if (({sh_ptr})->cur.active) {{ zc_rt_lifo_seal({sh_ptr}, &{slice_var}); }} "
                         f"else {{ {slice_var}.region = ({sh_ptr})->cur.region; {slice_var}.gen = ({sh_ptr})->cur.gen; "
-                        f"{slice_var}.start_off = ({sh_ptr})->cur.start_off; {slice_var}.len_bytes = ({sh_ptr})->cur.cur_off - ({sh_ptr})->cur.start_off; }}"
+                        f"{slice_var}.start_off = ({sh_ptr})->cur.start_off; {slice_var}.len_bytes = ({sh_ptr})->cur.cur_off - ({sh_ptr})->cur.start_off; }} }}"
                     )
                     return True
             return False
@@ -21396,11 +21397,14 @@ class _C11Codegen:
                 if isinstance(expr.shared, IdentExpr):
                     vb_sh = self._lookup_var(expr.shared.name)
                     if vb_sh is not None and not vb_sh.is_any_array:
-                        has_shared_expr = "true"
-                    elif vb_sh is not None and vb_sh.is_any_array:
-                        # Only valid if kind == LIFO at runtime
                         sh_ptr = self._var_ptr_expr(vb_sh)
-                        has_shared_expr = f"(({sh_ptr})->kind == ZC_RT_ARR_LIFO)"
+                        has_shared_expr = f"(({sh_ptr})->stack_data == NULL)"
+                    elif vb_sh is not None and vb_sh.is_any_array:
+                        # Only valid if kind == LIFO and region-backed (stack_data == NULL) at runtime
+                        sh_ptr = self._var_ptr_expr(vb_sh)
+                        has_shared_expr = (
+                            f"(({sh_ptr})->kind == ZC_RT_ARR_LIFO && ({sh_ptr})->u.lifo.stack_data == NULL)"
+                        )
             elif not isinstance(sh_ty, (VarArrayTy, SliceTy)) and not is_unit_or_void(sh_ty):
                 if isinstance(expr.shared, TupleExpr):
                     # Avoid invalidating VarArray elements inside shared TupleExpr

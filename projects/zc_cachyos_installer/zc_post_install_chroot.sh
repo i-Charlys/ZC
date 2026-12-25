@@ -72,7 +72,14 @@ cp -f "${STAGE_DIR}"/csrc/*.h "${ROOT_DIR}/usr/local/include/zc_csrc/"
 
 # Optional: build zc_clang_plugin.so if llvm-config + clang++ are available in target
 PLUGIN_STATUS="deferred_no_llvm_dev"
-if command -v llvm-config >/dev/null 2>&1 && [[ -f /usr/include/clang/Frontend/FrontendPluginRegistry.h ]]; then
+_HAS_LLVM_CFG=0
+for _lc in llvm-config llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18; do
+    if command -v "${_lc}" >/dev/null 2>&1; then
+        _HAS_LLVM_CFG=1
+        break
+    fi
+done
+if [[ "${_HAS_LLVM_CFG}" -eq 1 && -f /usr/include/clang/Frontend/FrontendPluginRegistry.h ]]; then
     if (cd "${LIB_DIR}" && make >/dev/null 2>&1); then
         PLUGIN_STATUS="ok"
     else

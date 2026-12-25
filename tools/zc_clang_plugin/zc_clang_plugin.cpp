@@ -1175,7 +1175,7 @@ public:
                 HeaderPre += "#line 1 \"" + jsonEscape(TuName) + "\"\n";
                 RW.InsertTextBefore(SM.getLocForStartOfFile(MainID), HeaderPre);
             }
-            const clang::RewriteBuffer *Buf = RW.getRewriteBufferFor(MainID);
+            const auto *Buf = RW.getRewriteBufferFor(MainID);
             if (Buf) {
                 std::error_code EC;
                 llvm::raw_fd_ostream OS(RewriteOut, EC);

@@ -22,6 +22,11 @@ from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_WRAPPER = _SCRIPT_DIR / "zc-clang-cc"
+_DEFAULT_PLUGIN_DIR = (
+    _SCRIPT_DIR
+    if (_SCRIPT_DIR / "Makefile").is_file()
+    else Path("/usr/local/lib/zc_clang_plugin")
+)
 _COMPILER_PKGS = frozenset({"clang", "llvm-libs"})
 _EAC_PROTECTED_TOKENS = (
     "linux-cachyos-eac",
@@ -50,7 +55,12 @@ def _audit_binary_targets(binary_targets: list[dict[str, object]]) -> list[dict[
         from zclang.zword_harvest import sweep_elf64_provenance  # type: ignore[import-not-found]
     except Exception as exc:
         for bt in binary_targets:
-            out.append({"path": str(bt.get("path", "")), "status": "unavailable", "error": str(exc)})
+            pkg = str(bt.get("package", ""))
+            p_str = str(bt.get("path", ""))
+            if _is_eac_protected(pkg, p_str):
+                out.append({"path": p_str, "package": pkg, "status": "skipped_eac_protected"})
+            else:
+                out.append({"path": p_str, "status": "unavailable", "error": str(exc)})
         return out
     for bt in binary_targets:
         pkg = str(bt.get("package", ""))
@@ -100,7 +110,7 @@ def run_upgrade_hook(
     report_path: Path,
     wrapper_bin: Path,
     out_dir: Path,
-    plugin_dir: Path = _SCRIPT_DIR,
+    plugin_dir: Path = _DEFAULT_PLUGIN_DIR,
 ) -> dict[str, object]:
     t0 = time.monotonic()
     plugin_rebuild = _rebuild_plugin_if_needed(packages, plugin_dir)
@@ -190,7 +200,7 @@ def main() -> int:
     ap.add_argument("--report", default="/var/log/zc-sovereign-upgrade.json")
     ap.add_argument("--wrapper", default=str(_DEFAULT_WRAPPER))
     ap.add_argument("--out-dir", default="/tmp/zc_pacman_upgrade")
-    ap.add_argument("--plugin-dir", default=str(_SCRIPT_DIR))
+    ap.add_argument("--plugin-dir", default=str(_DEFAULT_PLUGIN_DIR))
     args = ap.parse_args()
 
     pkgs = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()]

@@ -4345,9 +4345,9 @@ fn bce_keep_nested_while(out: Slice<u8>) -> i64 {
     }
     acc
 }
-fn bce_keep_double_inc(out: MutSlice<u8>) -> i64 {
+fn bce_keep_double_inc(out: MutSlice<u8>, n: i64) -> i64 {
     let mut rev_len: i64 = 0;
-    for i in 0..4 {
+    for i in 0..n {
         if rev_len < out.len() {
             out[rev_len] = 1u8;
             if i >= 0 {
@@ -4360,7 +4360,7 @@ fn bce_keep_double_inc(out: MutSlice<u8>) -> i64 {
 }
 fn main() -> i64 {
     let mut b: [u8; 8] = [1u8; 8];
-    bce_keep_nested_while(b[0..8]) + bce_keep_double_inc(mut b[0..8])
+    bce_keep_nested_while(b[0..8]) + bce_keep_double_inc(mut b[0..8], 4)
 }
 """.lstrip(),
             encoding="utf-8",
