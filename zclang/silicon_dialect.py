@@ -615,6 +615,7 @@ SOVEREIGN_CSRC_CATALOG: Dict[str, Tuple[str, str, str]] = {
     "zc_qr_oracle.h": ("L3_COMPILER", "qr_40l_bitnet_gf256_micro_oracle", "zclang/backend_tournament"),
     "zc_layered_2d.h": ("L3_ALGEBRA", "layered_2d_morton_triplane_dbsp", "csrc_runtime"),
     "zc_slice_qr.h": ("L3_ALGEBRA", "slice_qr_triplane_ternary_lean_cert", "lean4/ZcvidSliceQrProof"),
+    "zc_word_cert_tcb.h": ("L3_COMPILER", "word_packed_tcb_egraph_expl_cert", "lean4/ZcvidBootstrapGateProof"),
     "zc_par_for.h": ("L2_DATAPLANE", "fork_join_par_for", "phase_scheduler"),
     "zc_plat_state.h": ("L2_DATAPLANE", "platform_state", "csrc_runtime"),
     "zc_sim_dst.h": ("L2_DATAPLANE", "deterministic_sim_dst", "stdlib/sim"),

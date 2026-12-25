@@ -110,7 +110,8 @@ foreach(t IN ITEMS
     test_zword_store
     test_qr_oracle
     test_layered_2d
-    test_slice_qr)
+    test_slice_qr
+    test_word_cert_tcb)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -162,7 +163,8 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_zword_store"
        OR t STREQUAL "test_qr_oracle"
        OR t STREQUAL "test_layered_2d"
-       OR t STREQUAL "test_slice_qr")
+       OR t STREQUAL "test_slice_qr"
+       OR t STREQUAL "test_word_cert_tcb")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()
