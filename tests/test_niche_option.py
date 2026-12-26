@@ -36,7 +36,7 @@ fn color_code(c: ?Color) -> i32 {
 fn main() -> i32 {
     a: ?bool := Some(true)
     b: ?bool := Some(false)
-    n: ?bool := None
+    n: ?bool := none
     if !(a ?? false) { return 1 }
     if b ?? true { return 2 }
     if n ?? false { return 3 }
@@ -45,7 +45,7 @@ fn main() -> i32 {
         Some(v) => { if !v { return 4 } }
         None => { return 5 }
     }
-    switch unwrap_or_flip(None) {
+    switch unwrap_or_flip(none) {
         Some(_) => { return 6 }
         None => {}
     }
@@ -53,7 +53,7 @@ fn main() -> i32 {
     if color_code(Some(Color.Red)) != 10 { return 7 }
     if color_code(Some(Color.Green)) != 20 { return 8 }
     if color_code(Some(Color.Blue)) != 30 { return 9 }
-    if color_code(None) != -1 { return 10 }
+    if color_code(none) != -1 { return 10 }
 
     // Non-niche ?i64 still works
     oi: ?i64 := Some(42)
@@ -76,7 +76,7 @@ fn main() -> i32 {
         assert r.returncode == 0, f"compile failed:\n{r.stderr}\n{r.stdout}"
         c_txt = c.read_text(encoding="utf-8")
         assert c_txt.count("niche-packed Option") >= 2, "expected niche-packed typedefs for ?bool and ?Color"
-        assert "typedef struct {\n    bool is_some;\n    int64_t val;\n}" in c_txt
+        assert "typedef struct {\n    int64_t val;\n    bool is_some;\n}" in c_txt
         rr = subprocess.run([str(exe)], capture_output=True, text=True)
         assert rr.returncode == 0, f"run failed rc={rr.returncode}"
     print("  PASS niche_bool_and_enum_options")

@@ -7984,6 +7984,7 @@ class _C11Codegen:
                         self.backend != "compcert"
                         and tce is None
                         and self._cur_fn is not None
+                        and self._cur_fn.name != "main"
                         and not self._cur_fn.ensures
                         and self._cur_memo_ctx is None
                         and not any(self._cleanup_stack)
@@ -7995,7 +7996,16 @@ class _C11Codegen:
                         and not self._fn_body_has_addr_of(self._cur_fn.body)
                     ):
                         callee_fi = self.tc.fns.get(stmt.value.callee.name)
-                        if callee_fi is not None and callee_fi.return_type == ret_ty:
+                        if (
+                            callee_fi is not None
+                            and callee_fi.return_type == ret_ty
+                            and all(
+                                not p.by_ref
+                                and (is_int_type(p.ty) or is_float_type(p.ty) or p.ty == BOOL_TY)
+                                and not self._param_is_const_ref(callee_fi.name, p)
+                                for p in callee_fi.params
+                            )
+                        ):
                             tail_rhs: Optional[str] = None
                             if val.startswith("zc_fn_") and val.endswith(")"):
                                 tail_rhs = val

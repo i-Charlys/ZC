@@ -31,7 +31,7 @@ fn pick_color(flag: bool) -> ?Color {
     if flag {
         return Some(Color.Green)
     }
-    return None
+    return none
 }
 
 fn main() -> i32 {
