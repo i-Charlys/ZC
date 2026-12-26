@@ -3,16 +3,15 @@ set -euo pipefail
 
 # ZC Sovereign 0.01% — CachyOS Live ISO Calamares Patcher
 #
-# Run this directly inside the official CachyOS Live ISO before launching
-# Calamares! You keep 100% of CachyOS's official graphical installer
+# Uses the native ZC installer (`zc_cachyos_installer.zc` compiled to
+# `zc-cachyos-installer`) so 100% of CachyOS's official graphical installer
 # (disk partitioning, Btrfs/LUKS, KDE Plasma / Hyprland / GNOME selection,
-# systemd-boot, chwd, pacstrap), and Calamares automatically installs the
-# ZC Sovereign 0.01% Gaming + Clang Plugin v3 stack into your new OS.
+# systemd-boot, chwd, pacstrap) stays intact and EAC Linux v2 kernels remain untouched.
 #
 # Usage (on CachyOS Live ISO):
-#   sudo bash projects/zc_cachyos_installer/patch_live_calamares.sh
+#   sudo bash projects/zc_cachyos_installer/patch_live_calamares.sh [--launch]
 #
-# Usage (dry-run staging test without modifying host /etc/calamares):
+# Usage (stage-only into a target rootfs / airootfs):
 #   bash projects/zc_cachyos_installer/patch_live_calamares.sh --stage-only --dest /tmp/stage
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,15 +32,22 @@ done
 
 STAGE_DIR="${DEST_ROOT}/usr/share/zc-sovereign-installer"
 CALAMARES_DIR="${DEST_ROOT}/etc/calamares"
+BIN_DIR="${DEST_ROOT}/usr/local/bin"
 
 echo "[1/3] Staging ZC Sovereign payload into ${STAGE_DIR}..."
 mkdir -p "${STAGE_DIR}/projects/zc_gaming_eac" \
+         "${STAGE_DIR}/projects/zc_cachyos_installer" \
          "${STAGE_DIR}/tools/zc_clang_plugin" \
-         "${STAGE_DIR}/csrc"
+         "${STAGE_DIR}/csrc" \
+         "${BIN_DIR}"
 
+install -m 0644 "${SCRIPT_DIR}/zc_cachyos_installer.zc" "${STAGE_DIR}/projects/zc_cachyos_installer/zc_cachyos_installer.zc"
+install -m 0644 "${SCRIPT_DIR}/zc_installer_os_shim.c" "${STAGE_DIR}/projects/zc_cachyos_installer/zc_installer_os_shim.c"
 install -m 0755 "${SCRIPT_DIR}/zc_post_install_chroot.sh" "${STAGE_DIR}/zc_post_install_chroot.sh"
+
 install -m 0755 "${ZC_ROOT}/projects/zc_gaming_eac/zc-gaming" "${STAGE_DIR}/projects/zc_gaming_eac/zc-gaming"
 install -m 0644 "${ZC_ROOT}/projects/zc_gaming_eac/zc_gaming_loop.c" "${STAGE_DIR}/projects/zc_gaming_eac/zc_gaming_loop.c"
+install -m 0644 "${ZC_ROOT}/projects/zc_gaming_eac/scx_zc_biglittle_bpf.c" "${STAGE_DIR}/projects/zc_gaming_eac/scx_zc_biglittle_bpf.c"
 
 for f in zc_clang_plugin.cpp Makefile zc-clang-cc zc_pacman_upgrade_hook.py 90-zc-sovereign-upgrade.hook; do
     cp -a "${ZC_ROOT}/tools/zc_clang_plugin/${f}" "${STAGE_DIR}/tools/zc_clang_plugin/${f}"
@@ -49,10 +55,8 @@ done
 chmod 0755 "${STAGE_DIR}/tools/zc_clang_plugin/zc-clang-cc" \
            "${STAGE_DIR}/tools/zc_clang_plugin/zc_pacman_upgrade_hook.py"
 
-for h in zc_frame_sync_v1.h zc_late_reproj_v2.h zc_ebpf_gen.h \
-         zc_posix_fastpipe.h zc_posix_fastfork.h zc_posix_fastipc.h \
-         zc_posix_fastsync.h zc_posix_fasttmp.h; do
-    install -m 0644 "${ZC_ROOT}/csrc/${h}" "${STAGE_DIR}/csrc/${h}"
+for h in "${ZC_ROOT}"/csrc/*.h; do
+    install -m 0644 "${h}" "${STAGE_DIR}/csrc/$(basename "${h}")"
 done
 
 echo "[2/3] Installing Calamares shellprocess_zc_sovereign.conf..."
@@ -61,31 +65,25 @@ install -m 0644 "${SCRIPT_DIR}/shellprocess_zc_sovereign.conf" \
                 "${CALAMARES_DIR}/modules/shellprocess_zc_sovereign.conf"
 
 if [[ "${STAGE_ONLY}" -eq 1 ]]; then
-    echo "[3/3] Stage-only complete (skipped patching ${CALAMARES_DIR}/settings.conf)."
+    echo "[3/3] Stage-only complete."
     exit 0
 fi
 
-echo "[3/3] Patching ${CALAMARES_DIR}/settings.conf..."
-python3 "${SCRIPT_DIR}/patch_calamares_settings.py" "${CALAMARES_DIR}/settings.conf"
+# Build native zc-cachyos-installer if not already installed
+if [[ ! -x "${BIN_DIR}/zc-cachyos-installer" ]]; then
+    echo "[3/3] Building native zc-cachyos-installer from ZC source..."
+    python3 -m zclang --strict-syntax --opt O3 \
+        "${SCRIPT_DIR}/zc_cachyos_installer.zc" \
+        "${SCRIPT_DIR}/zc_installer_os_shim.c" \
+        -o "${BIN_DIR}/zc-cachyos-installer"
+fi
 
-# Copy staged payload into Calamares's target copy hook if live ISO copies /etc or runs host script.
-# Because `dontChroot: false` executes inside target chroot, we also add a pre-copy helper
-# in shellprocess_zc_sovereign.conf? Better: bind/copy from live ISO `/usr/share/zc-sovereign-installer`
-# via Calamares's `shellprocess` `@@ROOT@@` variable when dontChroot=true!
-cat > "${CALAMARES_DIR}/modules/shellprocess_zc_sovereign.conf" <<'EOF'
-# Copies ZC Sovereign payload from Live ISO into target @@ROOT@@ and runs chroot installer.
-dontChroot: true
-timeout: 300
-script:
-  - "mkdir -p @@ROOT@@/usr/share/zc-sovereign-installer"
-  - "cp -a /usr/share/zc-sovereign-installer/. @@ROOT@@/usr/share/zc-sovereign-installer/"
-  - "chroot @@ROOT@@ /usr/share/zc-sovereign-installer/zc_post_install_chroot.sh"
-EOF
+"${BIN_DIR}/zc-cachyos-installer" --doctor || true
+"${BIN_DIR}/zc-cachyos-installer" --prepare-live --root "${DEST_ROOT}"
 
 echo ""
-echo "Calamares CachyOS patché avec succès !"
-echo "Lance maintenant l'installeur CachyOS normalement, choisis KDE Plasma + ton disque +"
-echo "systemd-boot, et ZC Sovereign 0,01% sera installé automatiquement dans ton nouvel OS."
+echo "Calamares CachyOS patché avec zc-cachyos-installer (écrit en ZC) !"
+echo "Choisis KDE Plasma + systemd-boot dans Calamares, puis lance `eac-setup` apres reboot."
 
 if [[ "${LAUNCH_CALAMARES}" -eq 1 ]]; then
     exec calamares

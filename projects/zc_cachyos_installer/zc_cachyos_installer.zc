@@ -1,0 +1,1109 @@
+// zc_cachyos_installer.zc — CachyOS + Easy Anti-Cheat Linux v2 Sovereign Installer
+//
+// 100% Canonical ZC (--strict-syntax, zero dynamic heap allocation, zero floats).
+// Compiles natively (aarch64/x86_64) and statically to x86_64-linux-musl via `zig cc`.
+//
+// Subcommands:
+//   --doctor                                      8-point EAC Linux v2 + eMudhra pre-flight audit
+//   --patch-calamares <settings.conf> [mods_dir]  Indentation-preserving idempotent YAML patcher
+//   --prepare-live [--root <dir>]                 Live ISO boot hook (patches calamares-online.sh)
+//   --post-install [--root <dir>]                 Target CachyOS provisioner (EAC-safe userland only)
+//   --selftest                                    Self-contained unit test suite
+
+import "std/env"
+import "std/io"
+import "std/string"
+
+extern "C" {
+    fn zc_inst_path_exists(path: *u8, len: i64) -> i32
+    fn zc_inst_is_dir_nonempty(path: *u8, len: i64) -> i32
+    fn zc_inst_mkdir_p(path: *u8, len: i64, mode: u32) -> i32
+    fn zc_inst_read_file(path: *u8, plen: i64, dst: *u8, cap: i64) -> i64
+    fn zc_inst_write_file(path: *u8, plen: i64, data: *u8, dlen: i64, mode: u32) -> i32
+    fn zc_inst_copy_file(src: *u8, slen: i64, dst: *u8, dlen: i64, mode: u32) -> i32
+    fn zc_inst_file_contains(path: *u8, plen: i64, needle: *u8, nlen: i64) -> i32
+    fn zc_inst_run_cmd(cmd: *u8, clen: i64) -> i32
+    fn zc_inst_chown_user(path: *u8, plen: i64, uid: u32, gid: u32) -> i32
+    fn zc_inst_copy_csrc_headers(src_dir: *u8, slen: i64, dst_dir: *u8, dlen: i64) -> i32
+    fn zc_inst_is_host_x86_64() -> i32
+}
+
+const MAX_DOC_CAP: i64 := 65536
+const MAX_PATH_CAP: i64 := 512
+
+// =========================================================================
+// Pure-ZC Fixed-Buffer Byte Helpers (Zero Heap, Zero Overflow)
+// =========================================================================
+
+fn buf_push(dst: u8[], pos: i64, src: const u8[]) -> i64 {
+    if pos < 0 || pos + src.len > dst.len {
+        return -1
+    }
+    for i in 0..src.len {
+        dst[pos + i] = src[i]
+    }
+    pos + src.len
+}
+
+fn buf_push_byte(dst: u8[], pos: i64, b: u8) -> i64 {
+    if pos < 0 || pos + 1 > dst.len {
+        return -1
+    }
+    dst[pos] = b
+    pos + 1
+}
+
+fn buf_push_line(dst: u8[], pos: i64, line: const u8[]) -> i64 {
+    p := buf_push(dst, pos, line)
+    if p < 0 {
+        return -1
+    }
+    buf_push_byte(dst, p, 10u8)
+}
+
+fn buf_push_spaces(dst: u8[], pos: i64, count: i64) -> i64 {
+    p := pos
+    for _i in 0..count {
+        p = buf_push_byte(dst, p, ' ')
+        if p < 0 {
+            return -1
+        }
+    }
+    p
+}
+
+fn buf_push_slice(dst: u8[], pos: i64, src: const u8[], start: i64, len: i64) -> i64 {
+    if start < 0 || len < 0 || start + len > src.len {
+        return -1
+    }
+    if pos < 0 || pos + len > dst.len {
+        return -1
+    }
+    for i in 0..len {
+        dst[pos + i] = src[start + i]
+    }
+    pos + len
+}
+
+fn buf_push_u64(dst: u8[], pos: i64, val: u64) -> i64 {
+    if val == 0u64 {
+        return buf_push_byte(dst, pos, '0')
+    }
+    digits: u8[24] := uninit
+    n := 0
+    v := val
+    for _d in 0..24 {
+        if v == 0u64 {
+            stop
+        }
+        digits[n] = '0' + u8(v % 10u64)
+        v = v / 10u64
+        n += 1
+    }
+    p := pos
+    for k in 0..n {
+        p = buf_push_byte(dst, p, digits[n - 1 - k])
+        if p < 0 {
+            return -1
+        }
+    }
+    p
+}
+
+fn join_root(dst: u8[], root: const u8[], rel: const u8[]) -> i64 {
+    p := 0
+    if root.len > 0 {
+        rlen := root.len
+        for _t in 0..8 {
+            if rlen > 0 && root[rlen - 1] == '/' {
+                rlen -= 1
+            } else {
+                stop
+            }
+        }
+        p = buf_push_slice(dst, p, root, 0, rlen)
+        if p < 0 {
+            return -1
+        }
+    }
+    buf_push(dst, p, rel)
+}
+
+fn bytes_contains(hay: const u8[], needle: const u8[]) -> bool {
+    if needle.len <= 0 {
+        return true
+    }
+    if hay.len < needle.len {
+        return false
+    }
+    limit := hay.len - needle.len + 1
+    for i in 0..limit {
+        matched := true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                matched = false
+                stop
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+fn line_leading_spaces(line: const u8[]) -> i64 {
+    cnt := 0
+    for i in 0..line.len {
+        if line[i] == ' ' {
+            cnt += 1
+        } else {
+            stop
+        }
+    }
+    cnt
+}
+
+fn line_trim_view(line: const u8[]) -> StrSpan {
+    s := 0
+    for i in 0..line.len {
+        c := line[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            s += 1
+        } else {
+            stop
+        }
+    }
+    e := line.len
+    for _k in s..line.len {
+        if e <= s {
+            stop
+        }
+        c := line[e - 1]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            e -= 1
+        } else {
+            stop
+        }
+    }
+    StrSpan { start: s, len: e - s }
+}
+
+fn span_eq(buf: const u8[], sp: StrSpan, lit: const u8[]) -> bool {
+    if sp.len != lit.len {
+        return false
+    }
+    for i in 0..sp.len {
+        if buf[sp.start + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn span_starts_with(buf: const u8[], sp: StrSpan, prefix: const u8[]) -> bool {
+    if sp.len < prefix.len {
+        return false
+    }
+    for i in 0..prefix.len {
+        if buf[sp.start + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn out_str(msg: const u8[]) {
+    _ := stdout_writeln(msg)
+}
+
+fn err_str(msg: const u8[]) {
+    _ := stderr_writeln(msg)
+}
+
+fn path_exists(p: const u8[]) -> bool {
+    zc_inst_path_exists(as_bytes_ptr(p), p.len) != 0i32
+}
+
+fn is_dir_nonempty(p: const u8[]) -> bool {
+    zc_inst_is_dir_nonempty(as_bytes_ptr(p), p.len) != 0i32
+}
+
+fn file_contains(p: const u8[], needle: const u8[]) -> i32 {
+    zc_inst_file_contains(as_bytes_ptr(p), p.len, as_bytes_ptr(needle), needle.len)
+}
+
+fn write_text_file(p: const u8[], data: const u8[], mode: u32) -> bool {
+    zc_inst_write_file(as_bytes_ptr(p), p.len, as_bytes_ptr(data), data.len, mode) == 0i32
+}
+
+fn copy_file_mode(src: const u8[], dst: const u8[], mode: u32) -> bool {
+    zc_inst_copy_file(as_bytes_ptr(src), src.len, as_bytes_ptr(dst), dst.len, mode) == 0i32
+}
+
+fn mkdir_p(p: const u8[], mode: u32) -> bool {
+    zc_inst_mkdir_p(as_bytes_ptr(p), p.len, mode) == 0i32
+}
+
+fn run_shell(cmd: const u8[]) -> i32 {
+    zc_inst_run_cmd(as_bytes_ptr(cmd), cmd.len)
+}
+
+// =========================================================================
+// 1. 8-Point Easy Anti-Cheat Linux v2 + eMudhra Pre-Flight Doctor
+// =========================================================================
+
+fn doctor_line(ok: bool, idx: u64, title: const u8[], detail: const u8[]) {
+    line: u8[256] := [0u8; 256]
+    p := 0
+    if ok {
+        p = buf_push(line[0..256], p, b"[OK]   ")
+    } else {
+        p = buf_push(line[0..256], p, b"[WARN] ")
+    }
+    p = buf_push_u64(line[0..256], p, idx)
+    p = buf_push(line[0..256], p, b"/8 ")
+    p = buf_push(line[0..256], p, title)
+    p = buf_push(line[0..256], p, b" : ")
+    p = buf_push(line[0..256], p, detail)
+    if p > 0 {
+        out_str(line[0..p])
+    }
+}
+
+fn cmd_doctor() -> i32 {
+    out_str(b"=== ZC CachyOS Sovereign Installer — Diagnostic EAC Linux v2 ===")
+    score := 0u64
+
+    // 1. UEFI
+    c1 := path_exists(b"/sys/firmware/efi")
+    if c1 {
+        score += 1u64
+        doctor_line(true, 1u64, b"UEFI", b"/sys/firmware/efi detecte")
+    } else {
+        doctor_line(false, 1u64, b"UEFI", b"mode BIOS/Legacy detecte (activer UEFI pour EAC v2)")
+    }
+
+    // 2. Secure Boot (efivar byte 4 == 1)
+    sb_buf: u8[64] := [0u8; 64]
+    sb_path := b"/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    sb_n := zc_inst_read_file(as_bytes_ptr(sb_path), sb_path.len, as_mut_bytes_ptr(sb_buf[0..64]), 64)
+    c2 := sb_n >= 5 && sb_buf[4] == 1u8
+    if c2 {
+        score += 1u64
+        doctor_line(true, 2u64, b"Secure Boot", b"actif (byte 4 = 1)")
+    } else {
+        doctor_line(false, 2u64, b"Secure Boot", b"desactive ou non lisible (activer dans le BIOS)")
+    }
+
+    // 3. TPM 2.0
+    c3 := path_exists(b"/dev/tpmrm0") || path_exists(b"/dev/tpm0")
+    if c3 {
+        score += 1u64
+        doctor_line(true, 3u64, b"TPM 2.0", b"/dev/tpmrm0 ou /dev/tpm0 present")
+    } else {
+        doctor_line(false, 3u64, b"TPM 2.0", b"absent (activer fTPM/PTT dans le BIOS)")
+    }
+
+    // 4. IOMMU
+    c4 := is_dir_nonempty(b"/sys/kernel/iommu_groups")
+    if c4 {
+        score += 1u64
+        doctor_line(true, 4u64, b"IOMMU", b"groupes VT-d / AMD-Vi detectes")
+    } else {
+        doctor_line(false, 4u64, b"IOMMU", b"vide (activer VT-d / AMD-Vi, sans passthrough)")
+    }
+
+    // 5. Kernel Lockdown (integrity or confidentiality)
+    ld_buf: u8[256] := [0u8; 256]
+    ld_path := b"/sys/kernel/security/lockdown"
+    ld_n := zc_inst_read_file(as_bytes_ptr(ld_path), ld_path.len, as_mut_bytes_ptr(ld_buf[0..256]), 256)
+    c5 := ld_n > 0 && (bytes_contains(ld_buf[0..ld_n], b"[integrity]") || bytes_contains(ld_buf[0..ld_n], b"[confidentiality]"))
+    if c5 {
+        score += 1u64
+        doctor_line(true, 5u64, b"Lockdown", b"mode integrity/confidentiality actif")
+    } else {
+        doctor_line(false, 5u64, b"Lockdown", b"non verrouille (normal sur ISO Live ; activer linux-cachyos-eac apres install)")
+    }
+
+    // 6. BPF LSM
+    lsm_buf: u8[512] := [0u8; 512]
+    lsm_path := b"/sys/kernel/security/lsm"
+    lsm_n := zc_inst_read_file(as_bytes_ptr(lsm_path), lsm_path.len, as_mut_bytes_ptr(lsm_buf[0..512]), 512)
+    c6 := lsm_n > 0 && bytes_contains(lsm_buf[0..lsm_n], b"bpf")
+    if c6 {
+        score += 1u64
+        doctor_line(true, 6u64, b"BPF LSM", b"module bpf charge")
+    } else {
+        doctor_line(false, 6u64, b"BPF LSM", b"bpf absent de /sys/kernel/security/lsm")
+    }
+
+    // 7. kexec disabled
+    kx_buf: u8[64] := [0u8; 64]
+    kx_path := b"/proc/sys/kernel/kexec_load_disabled"
+    kx_n := zc_inst_read_file(as_bytes_ptr(kx_path), kx_path.len, as_mut_bytes_ptr(kx_buf[0..64]), 64)
+    c7 := kx_n > 0 && kx_buf[0] == '1'
+    if c7 {
+        score += 1u64
+        doctor_line(true, 7u64, b"kexec desactive", b"kexec_load_disabled = 1")
+    } else {
+        doctor_line(false, 7u64, b"kexec desactive", b"non verrouille (normal sur ISO Live ; gere par linux-cachyos-eac)")
+    }
+
+    // 8. eMudhra CA check (fortnite2shell mitigation)
+    ca1 := file_contains(b"/etc/ssl/certs/ca-certificates.crt", b"emudhra")
+    ca2 := file_contains(b"/etc/ca-certificates/extracted/tls-ca-bundle.pem", b"emudhra")
+    if ca1 == 1i32 || ca2 == 1i32 {
+        doctor_line(false, 8u64, b"CA eMudhra", b"PRESENTE (risque fortnite2shell : mettre a jour ca-certificates)")
+    } else if ca1 == 0i32 || ca2 == 0i32 {
+        score += 1u64
+        doctor_line(true, 8u64, b"CA eMudhra", b"absente du magasin racine")
+    } else {
+        doctor_line(false, 8u64, b"CA eMudhra", b"bundle CA introuvable")
+    }
+
+    sum_buf: u8[128] := [0u8; 128]
+    sp := buf_push(sum_buf[0..128], 0, b"Score EAC Linux v2 : ")
+    sp = buf_push_u64(sum_buf[0..128], sp, score)
+    sp = buf_push(sum_buf[0..128], sp, b"/8")
+    if sp > 0 {
+        out_str(sum_buf[0..sp])
+    }
+
+    if path_exists(b"/boot/vmlinuz-linux-cachyos-eac") {
+        out_str(b"[INFO] Noyau signe detecte : /boot/vmlinuz-linux-cachyos-eac")
+    } else {
+        out_str(b"[INFO] Apres installation CachyOS : choisir systemd-boot + KDE Plasma, puis lancer `eac-setup`.")
+    }
+    0i32
+}
+
+// =========================================================================
+// 2. Indentation-Preserving Idempotent Calamares YAML Patcher (Pure ZC)
+// =========================================================================
+
+fn emit_shellprocess_conf(dst: u8[]) -> i64 {
+    p := 0
+    p = buf_push_line(dst, p, b"# Generated by zc-cachyos-installer (pure ZC, EAC Linux v2 safe)")
+    p = buf_push_line(dst, p, b"dontChroot: true")
+    p = buf_push_line(dst, p, b"timeout: 300")
+    p = buf_push_line(dst, p, b"script:")
+    p = buf_push_line(dst, p, b"  - \"mkdir -p @@ROOT@@/usr/share/zc-sovereign-installer @@ROOT@@/usr/local/bin\"")
+    p = buf_push_line(dst, p, b"  - \"cp -a /usr/share/zc-sovereign-installer/. @@ROOT@@/usr/share/zc-sovereign-installer/\"")
+    p = buf_push_line(dst, p, b"  - \"install -m 0755 /usr/local/bin/zc-cachyos-installer @@ROOT@@/usr/local/bin/zc-cachyos-installer\"")
+    p = buf_push_line(dst, p, b"  - \"chroot @@ROOT@@ /usr/local/bin/zc-cachyos-installer --post-install\"")
+    p
+}
+
+fn patch_calamares_yaml_buf(src: const u8[], dst: u8[], out_changed: &i32) -> i64 {
+    out_changed = 0i32
+    has_instance := bytes_contains(src, b"id: zc_sovereign") || bytes_contains(src, b"id:       zc_sovereign")
+    has_exec := bytes_contains(src, b"shellprocess@zc_sovereign")
+
+    if has_instance && has_exec {
+        return buf_push(dst, 0, src)
+    }
+
+    // Pass 1: detect exact sibling indentation for `instances:` and `- umount`
+    inst_indent := 0
+    in_instances := false
+    exec_indent := 2
+    ls := 0
+    for i in 0..src.len {
+        if src[i] == '\n' || i == src.len - 1 {
+            le := if src[i] == '\n' { i } else { i + 1 }
+            line := src[ls..le]
+            sp := line_trim_view(line)
+            if in_instances {
+                if span_starts_with(line, sp, b"- ") {
+                    inst_indent = line_leading_spaces(line)
+                    in_instances = false
+                } else if sp.len > 0 && !span_starts_with(line, sp, b"#") && span_starts_with(line, sp, b"sequence:") {
+                    in_instances = false
+                }
+            } else if span_eq(line, sp, b"instances:") {
+                in_instances = true
+            }
+            if span_eq(line, sp, b"- shellprocess@cleanup_calamares") || span_eq(line, sp, b"- umount") {
+                exec_indent = line_leading_spaces(line)
+            }
+            ls = i + 1
+        }
+    }
+
+    // Pass 2: emit patched YAML preserving exact line content & indentation
+    p := 0
+    inserted_inst := has_instance
+    inserted_exec := has_exec
+    ls = 0
+    for i in 0..src.len {
+        if src[i] == '\n' || i == src.len - 1 {
+            has_nl := src[i] == '\n'
+            le := if has_nl { i } else { i + 1 }
+            line := src[ls..le]
+            sp := line_trim_view(line)
+
+            if !inserted_exec && (span_eq(line, sp, b"- shellprocess@cleanup_calamares") || span_eq(line, sp, b"- umount")) {
+                p = buf_push_spaces(dst, p, exec_indent)
+                p = buf_push_line(dst, p, b"- shellprocess@zc_sovereign")
+                if p < 0 {
+                    return -1
+                }
+                inserted_exec = true
+                out_changed = 1i32
+            }
+
+            p = buf_push(dst, p, line)
+            if has_nl {
+                p = buf_push_byte(dst, p, 10u8)
+            }
+            if p < 0 {
+                return -1
+            }
+
+            if !inserted_inst && span_eq(line, sp, b"instances:") {
+                p = buf_push_spaces(dst, p, inst_indent)
+                p = buf_push_line(dst, p, b"- id: zc_sovereign")
+                p = buf_push_spaces(dst, p, inst_indent + 2)
+                p = buf_push_line(dst, p, b"module: shellprocess")
+                p = buf_push_spaces(dst, p, inst_indent + 2)
+                p = buf_push_line(dst, p, b"config: shellprocess_zc_sovereign.conf")
+                if p < 0 {
+                    return -1
+                }
+                inserted_inst = true
+                out_changed = 1i32
+            }
+            ls = i + 1
+        }
+    }
+
+    if !inserted_inst {
+        p = buf_push_byte(dst, p, 10u8)
+        p = buf_push_line(dst, p, b"instances:")
+        p = buf_push_line(dst, p, b"- id: zc_sovereign")
+        p = buf_push_line(dst, p, b"  module: shellprocess")
+        p = buf_push_line(dst, p, b"  config: shellprocess_zc_sovereign.conf")
+        if p < 0 {
+            return -1
+        }
+        out_changed = 1i32
+    }
+
+    if !inserted_exec {
+        // Require explicit anchor (`umount` or `cleanup_calamares`) so we never corrupt YAML.
+        return -2
+    }
+    p
+}
+
+fn cmd_patch_calamares(settings_path: const u8[], mods_dir: const u8[]) -> i32 {
+    if !path_exists(settings_path) {
+        err_str(b"[ERREUR] settings.conf introuvable.")
+        return 1i32
+    }
+
+    // One-time backup <settings_path>.cachyos.bak
+    bak_path: u8[512] := [0u8; 512]
+    bp := buf_push(bak_path[0..512], 0, settings_path)
+    bp = buf_push(bak_path[0..512], bp, b".cachyos.bak")
+    if bp > 0 && !path_exists(bak_path[0..bp]) {
+        _ := copy_file_mode(settings_path, bak_path[0..bp], 0o644u32)
+    }
+
+    src_buf: u8[65536] := [0u8; 65536]
+    dst_buf: u8[65536] := [0u8; 65536]
+    n := zc_inst_read_file(as_bytes_ptr(settings_path), settings_path.len, as_mut_bytes_ptr(src_buf[0..65536]), MAX_DOC_CAP)
+    if n <= 0 {
+        err_str(b"[ERREUR] Lecture settings.conf echouee.")
+        return 1i32
+    }
+
+    changed := 0i32
+    out_n := patch_calamares_yaml_buf(src_buf[0..n], dst_buf[0..65536], &changed)
+    if out_n < 0 {
+        err_str(b"[ERREUR] Ancre Calamares (- umount / - shellprocess@cleanup_calamares) introuvable.")
+        return 2i32
+    }
+    if changed != 0i32 {
+        if !write_text_file(settings_path, dst_buf[0..out_n], 0o644u32) {
+            err_str(b"[ERREUR] Ecriture settings.conf echouee.")
+            return 3i32
+        }
+        out_str(b"[OK] settings.conf patche pour ZC Sovereign.")
+    } else {
+        out_str(b"[OK] settings.conf deja patche (idempotent).")
+    }
+
+    if mods_dir.len > 0 {
+        _ := mkdir_p(mods_dir, 0o755u32)
+        conf_path: u8[512] := [0u8; 512]
+        cp := buf_push(conf_path[0..512], 0, mods_dir)
+        cp = buf_push(conf_path[0..512], cp, b"/shellprocess_zc_sovereign.conf")
+        conf_buf: u8[2048] := [0u8; 2048]
+        cn := emit_shellprocess_conf(conf_buf[0..2048])
+        if cp > 0 && cn > 0 {
+            if !write_text_file(conf_path[0..cp], conf_buf[0..cn], 0o644u32) {
+                err_str(b"[ERREUR] Ecriture shellprocess_zc_sovereign.conf echouee.")
+                return 4i32
+            }
+        }
+    }
+    0i32
+}
+
+// =========================================================================
+// 3. Live ISO Boot Hook (`--prepare-live [--root <dir>]`)
+// =========================================================================
+
+fn patch_calamares_online_buf(src: const u8[], dst: u8[], out_changed: &i32) -> i64 {
+    out_changed = 0i32
+    if bytes_contains(src, b"zc-cachyos-installer --patch-calamares") {
+        return buf_push(dst, 0, src)
+    }
+
+    p := 0
+    inserted := false
+    ls := 0
+    for i in 0..src.len {
+        if src[i] == '\n' || i == src.len - 1 {
+            has_nl := src[i] == '\n'
+            le := if has_nl { i } else { i + 1 }
+            line := src[ls..le]
+            sp := line_trim_view(line)
+
+            if !inserted && span_starts_with(line, sp, b"exec pkexec-wrapper calamares") {
+                ind := line_leading_spaces(line)
+                p = buf_push_spaces(dst, p, ind)
+                p = buf_push_line(dst, p, b"# ZC Sovereign 0.01% hook (re-applies after pacman refreshes settings_online.conf)")
+                p = buf_push_spaces(dst, p, ind)
+                p = buf_push_line(dst, p, b"sudo /usr/local/bin/zc-cachyos-installer --doctor || true")
+                p = buf_push_spaces(dst, p, ind)
+                p = buf_push_line(dst, p, b"sudo /usr/local/bin/zc-cachyos-installer --patch-calamares /etc/calamares/settings.conf /etc/calamares/modules")
+                if p < 0 {
+                    return -1
+                }
+                inserted = true
+                out_changed = 1i32
+            }
+            p = buf_push(dst, p, line)
+            if has_nl {
+                p = buf_push_byte(dst, p, 10u8)
+            }
+            if p < 0 {
+                return -1
+            }
+            ls = i + 1
+        }
+    }
+    p
+}
+
+fn emit_live_desktop_entry(dst: u8[]) -> i64 {
+    p := 0
+    p = buf_push_line(dst, p, b"[Desktop Entry]")
+    p = buf_push_line(dst, p, b"Type=Application")
+    p = buf_push_line(dst, p, b"Name=Install CachyOS + ZC Sovereign (EAC v2)")
+    p = buf_push_line(dst, p, b"Comment=Diagnostic EAC Linux v2 puis installeur officiel CachyOS Calamares")
+    p = buf_push_line(dst, p, b"Exec=/bin/sh -c '/usr/local/bin/zc-cachyos-installer --doctor; exec /usr/local/bin/calamares-online.sh'")
+    p = buf_push_line(dst, p, b"Icon=calamares")
+    p = buf_push_line(dst, p, b"Terminal=true")
+    p = buf_push_line(dst, p, b"Categories=System;")
+    p
+}
+
+fn cmd_prepare_live(root: const u8[]) -> i32 {
+    p1: u8[512] := [0u8; 512]
+    p2: u8[512] := [0u8; 512]
+    src_buf: u8[65536] := [0u8; 65536]
+    dst_buf: u8[65536] := [0u8; 65536]
+
+    // 1. Patch /usr/local/bin/calamares-online.sh if present
+    online_n := join_root(p1[0..512], root, b"/usr/local/bin/calamares-online.sh")
+    patched_online := false
+    if online_n > 0 && path_exists(p1[0..online_n]) {
+        rn := zc_inst_read_file(as_bytes_ptr(p1[0..online_n]), online_n, as_mut_bytes_ptr(src_buf[0..65536]), MAX_DOC_CAP)
+        if rn > 0 {
+            ch := 0i32
+            wn := patch_calamares_online_buf(src_buf[0..rn], dst_buf[0..65536], &ch)
+            if wn > 0 && ch != 0i32 {
+                _ := write_text_file(p1[0..online_n], dst_buf[0..wn], 0o755u32)
+                patched_online = true
+            } else if wn > 0 {
+                patched_online = true
+            }
+        }
+    }
+
+    // 2. Patch /etc/calamares/settings.conf if already present
+    set_n := join_root(p1[0..512], root, b"/etc/calamares/settings.conf")
+    mod_n := join_root(p2[0..512], root, b"/etc/calamares/modules")
+    if set_n > 0 && mod_n > 0 && path_exists(p1[0..set_n]) {
+        _ := cmd_patch_calamares(p1[0..set_n], p2[0..mod_n])
+    } else if mod_n > 0 {
+        _ := mkdir_p(p2[0..mod_n], 0o755u32)
+        cpath: u8[512] := [0u8; 512]
+        cp := join_root(cpath[0..512], root, b"/etc/calamares/modules/shellprocess_zc_sovereign.conf")
+        cbuf: u8[2048] := [0u8; 2048]
+        cn := emit_shellprocess_conf(cbuf[0..2048])
+        if cp > 0 && cn > 0 {
+            _ := write_text_file(cpath[0..cp], cbuf[0..cn], 0o644u32)
+        }
+    }
+
+    // 3. Install clickable launcher on /home/liveuser/Desktop if user dir exists
+    home_n := join_root(p1[0..512], root, b"/home/liveuser")
+    if home_n > 0 && path_exists(p1[0..home_n]) {
+        desk_dir_n := join_root(p2[0..512], root, b"/home/liveuser/Desktop")
+        if desk_dir_n > 0 {
+            _ := mkdir_p(p2[0..desk_dir_n], 0o755u32)
+            _ := zc_inst_chown_user(as_bytes_ptr(p2[0..desk_dir_n]), desk_dir_n, 1000u32, 1000u32)
+        }
+        desk_n := join_root(p2[0..512], root, b"/home/liveuser/Desktop/zc-cachyos-installer.desktop")
+        dbuf: u8[1024] := [0u8; 1024]
+        dn := emit_live_desktop_entry(dbuf[0..1024])
+        if desk_n > 0 && dn > 0 {
+            _ := write_text_file(p2[0..desk_n], dbuf[0..dn], 0o755u32)
+            _ := zc_inst_chown_user(as_bytes_ptr(p2[0..desk_n]), desk_n, 1000u32, 1000u32)
+        }
+    }
+
+    // 4. Write prepare log
+    log_dir_n := join_root(p1[0..512], root, b"/var/log")
+    if log_dir_n > 0 {
+        _ := mkdir_p(p1[0..log_dir_n], 0o755u32)
+    }
+    log_n := join_root(p1[0..512], root, b"/var/log/zc-live-prepare.log")
+    lbuf: u8[256] := [0u8; 256]
+    lp := buf_push(lbuf[0..256], 0, b"zc-live-prepare ok calamares_online_patched=")
+    if patched_online {
+        lp = buf_push_byte(lbuf[0..256], lp, '1')
+    } else {
+        lp = buf_push_byte(lbuf[0..256], lp, '0')
+    }
+    lp = buf_push_byte(lbuf[0..256], lp, 10u8)
+    if log_n > 0 && lp > 0 {
+        _ := write_text_file(p1[0..log_n], lbuf[0..lp], 0o644u32)
+    }
+    out_str(b"[OK] Live ISO prepare termine.")
+    0i32
+}
+
+// =========================================================================
+// 4. Target Post-Install Provisioner (`--post-install [--root <dir>]`)
+// =========================================================================
+
+fn emit_targets_json(dst: u8[]) -> i64 {
+    p := 0
+    p = buf_push_line(dst, p, b"{")
+    p = buf_push_line(dst, p, b"  \"policy\": \"eac_v2_safe_userland_only\",")
+    p = buf_push_line(dst, p, b"  \"dual_boot_fallback_policy\": \"keep_stock_cachyos_entry\",")
+    p = buf_push_line(dst, p, b"  \"excluded_packages\": [")
+    p = buf_push_line(dst, p, b"    \"linux-cachyos-eac\",")
+    p = buf_push_line(dst, p, b"    \"easyanticheat\",")
+    p = buf_push_line(dst, p, b"    \"proton\",")
+    p = buf_push_line(dst, p, b"    \"wine\",")
+    p = buf_push_line(dst, p, b"    \"vkd3d\",")
+    p = buf_push_line(dst, p, b"    \"dxvk\",")
+    p = buf_push_line(dst, p, b"    \"steam\"")
+    p = buf_push_line(dst, p, b"  ],")
+    p = buf_push_line(dst, p, b"  \"targets\": [],")
+    p = buf_push_line(dst, p, b"  \"binary_targets\": []")
+    p = buf_push_line(dst, p, b"}")
+    p
+}
+
+fn emit_gaming_desktop(dst: u8[]) -> i64 {
+    p := 0
+    p = buf_push_line(dst, p, b"[Desktop Entry]")
+    p = buf_push_line(dst, p, b"Type=Application")
+    p = buf_push_line(dst, p, b"Name=ZC Gaming Control Center")
+    p = buf_push_line(dst, p, b"Comment=ZC Sovereign 0.01% Gaming & EAC Linux v2 Dashboard")
+    p = buf_push_line(dst, p, b"Exec=/usr/local/bin/zc-gaming --gui")
+    p = buf_push_line(dst, p, b"Icon=applications-games")
+    p = buf_push_line(dst, p, b"Terminal=false")
+    p = buf_push_line(dst, p, b"Categories=Game;System;Utility;")
+    p
+}
+
+fn emit_thp_conf(dst: u8[]) -> i64 {
+    p := 0
+    p = buf_push_line(dst, p, b"w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise")
+    p = buf_push_line(dst, p, b"w /sys/kernel/mm/transparent_hugepage/defrag - - - - defer+madvise")
+    p
+}
+
+fn emit_sysctl_conf(dst: u8[]) -> i64 {
+    p := 0
+    p = buf_push_line(dst, p, b"# ZC Sovereign 0.01% — Safe lockdown=integrity-compatible gaming defaults")
+    p = buf_push_line(dst, p, b"net.core.default_qdisc = cake")
+    p = buf_push_line(dst, p, b"vm.max_map_count = 2147483642")
+    p
+}
+
+fn copy_staged(root: const u8[], src_rel: const u8[], dst_rel: const u8[], mode: u32) -> bool {
+    sp: u8[512] := [0u8; 512]
+    dp: u8[512] := [0u8; 512]
+    sn := join_root(sp[0..512], root, src_rel)
+    dn := join_root(dp[0..512], root, dst_rel)
+    if sn <= 0 || dn <= 0 || !path_exists(sp[0..sn]) {
+        return false
+    }
+    copy_file_mode(sp[0..sn], dp[0..dn], mode)
+}
+
+fn cmd_post_install(root: const u8[]) -> i32 {
+    out_str(b"[zc-post-install] Installation de la pile ZC Sovereign 0.01% (EAC v2 safe)...")
+    p: u8[512] := [0u8; 512]
+    p2: u8[512] := [0u8; 512]
+    txt: u8[2048] := [0u8; 2048]
+
+    dirs: const i64 := 10
+    _ := dirs
+    n := join_root(p[0..512], root, b"/usr/local/bin")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/usr/local/lib/zc_clang_plugin")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/usr/local/lib/zc_scx")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/usr/local/include/zc_csrc")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/usr/share/applications")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/etc/pacman.d/hooks")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/etc/zc-sovereign")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/etc/sysctl.d")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/etc/tmpfiles.d")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+    n = join_root(p[0..512], root, b"/var/log")
+    if n > 0 {
+        _ := mkdir_p(p[0..n], 0o755u32)
+    }
+
+    // 1. Copy userland tools & plugin sources
+    _ := copy_staged(root, b"/usr/share/zc-sovereign-installer/projects/zc_gaming_eac/zc-gaming", b"/usr/local/bin/zc-gaming", 0o755u32)
+    _ := copy_staged(root, b"/usr/share/zc-sovereign-installer/tools/zc_clang_plugin/zc-clang-cc", b"/usr/local/bin/zc-clang-cc", 0o755u32)
+    _ := copy_staged(root, b"/usr/share/zc-sovereign-installer/tools/zc_clang_plugin/zc_pacman_upgrade_hook.py", b"/usr/local/bin/zc-pacman-upgrade-hook", 0o755u32)
+    _ := copy_staged(root, b"/usr/share/zc-sovereign-installer/tools/zc_clang_plugin/90-zc-sovereign-upgrade.hook", b"/etc/pacman.d/hooks/90-zc-sovereign-upgrade.hook", 0o644u32)
+    _ := copy_staged(root, b"/usr/share/zc-sovereign-installer/tools/zc_clang_plugin/zc_clang_plugin.cpp", b"/usr/local/lib/zc_clang_plugin/zc_clang_plugin.cpp", 0o644u32)
+    _ := copy_staged(root, b"/usr/share/zc-sovereign-installer/tools/zc_clang_plugin/Makefile", b"/usr/local/lib/zc_clang_plugin/Makefile", 0o644u32)
+    _ := copy_staged(root, b"/usr/share/zc-sovereign-installer/projects/zc_gaming_eac/scx_zc_biglittle_bpf.c", b"/usr/local/lib/zc_scx/scx_zc_biglittle_bpf.c", 0o644u32)
+
+    // 2. Copy all staged csrc/*.h headers (includes zc_hetero_mda.h v2)
+    sn := join_root(p[0..512], root, b"/usr/share/zc-sovereign-installer/csrc")
+    dn := join_root(p2[0..512], root, b"/usr/local/include/zc_csrc")
+    hdr_cnt := 0i32
+    if sn > 0 && dn > 0 {
+        hdr_cnt = zc_inst_copy_csrc_headers(as_bytes_ptr(p[0..sn]), sn, as_bytes_ptr(p2[0..dn]), dn)
+        if hdr_cnt < 0i32 {
+            hdr_cnt = 0i32
+        }
+    }
+
+    // 3. Compile zc_gaming_loop.c + selftest (never fails install if cc absent)
+    loop_status: u8[32] := [0u8; 32]
+    ls_len := buf_push(loop_status[0..32], 0, b"skipped")
+    loop_src_n := join_root(p[0..512], root, b"/usr/share/zc-sovereign-installer/projects/zc_gaming_eac/zc_gaming_loop.c")
+    loop_bin_n := join_root(p2[0..512], root, b"/usr/local/bin/zc_gaming_loop")
+    if loop_src_n > 0 && loop_bin_n > 0 && path_exists(p[0..loop_src_n]) {
+        cmd: u8[1536] := [0u8; 1536]
+        cp := buf_push(cmd[0..1536], 0, b"CC=$(command -v clang || command -v gcc || command -v cc || true); ")
+        cp = buf_push(cmd[0..1536], cp, b"test -n \"$CC\" && \"$CC\" -std=c11 -O3 -Wall -Wextra -Werror -UNDEBUG '")
+        cp = buf_push_slice(cmd[0..1536], cp, p[0..512], 0, loop_src_n)
+        cp = buf_push(cmd[0..1536], cp, b"' -o '")
+        cp = buf_push_slice(cmd[0..1536], cp, p2[0..512], 0, loop_bin_n)
+        cp = buf_push(cmd[0..1536], cp, b"' && '")
+        cp = buf_push_slice(cmd[0..1536], cp, p2[0..512], 0, loop_bin_n)
+        cp = buf_push(cmd[0..1536], cp, b"' --selftest --frames 64 >/dev/null 2>&1")
+        if cp > 0 && run_shell(cmd[0..cp]) == 0i32 {
+            ls_len = buf_push(loop_status[0..32], 0, b"ok")
+        }
+    }
+
+    // 4. Optional eBPF build for scx_zc_biglittle_bpf.c (non-fatal)
+    bpf_status: u8[32] := [0u8; 32]
+    bs_len := buf_push(bpf_status[0..32], 0, b"deferred")
+    bpf_src_n := join_root(p[0..512], root, b"/usr/local/lib/zc_scx/scx_zc_biglittle_bpf.c")
+    bpf_obj_n := join_root(p2[0..512], root, b"/usr/local/lib/zc_scx/scx_zc_biglittle_bpf.o")
+    if bpf_src_n > 0 && bpf_obj_n > 0 && path_exists(p[0..bpf_src_n]) {
+        bcmd: u8[1536] := [0u8; 1536]
+        bp := buf_push(bcmd[0..1536], 0, b"command -v clang >/dev/null 2>&1 && clang --target=bpf -O2 -Wall -Wextra -Werror -c '")
+        bp = buf_push_slice(bcmd[0..1536], bp, p[0..512], 0, bpf_src_n)
+        bp = buf_push(bcmd[0..1536], bp, b"' -o '")
+        bp = buf_push_slice(bcmd[0..1536], bp, p2[0..512], 0, bpf_obj_n)
+        bp = buf_push(bcmd[0..1536], bp, b"' >/dev/null 2>&1")
+        if bp > 0 && run_shell(bcmd[0..bp]) == 0i32 {
+            bs_len = buf_push(bpf_status[0..32], 0, b"ok")
+        }
+    }
+
+    // 5. KDE Plasma desktop entry, EAC denylist targets.json, THP & sysctl defaults
+    n = join_root(p[0..512], root, b"/usr/share/applications/zc-gaming.desktop")
+    tn := emit_gaming_desktop(txt[0..2048])
+    if n > 0 && tn > 0 {
+        _ := write_text_file(p[0..n], txt[0..tn], 0o644u32)
+    }
+
+    n = join_root(p[0..512], root, b"/etc/zc-sovereign/targets.json")
+    tn = emit_targets_json(txt[0..2048])
+    if n > 0 && tn > 0 {
+        _ := write_text_file(p[0..n], txt[0..tn], 0o644u32)
+    }
+
+    n = join_root(p[0..512], root, b"/etc/tmpfiles.d/zc-thp.conf")
+    tn = emit_thp_conf(txt[0..2048])
+    if n > 0 && tn > 0 {
+        _ := write_text_file(p[0..n], txt[0..tn], 0o644u32)
+    }
+
+    n = join_root(p[0..512], root, b"/etc/sysctl.d/99-zc-gaming.conf")
+    tn = emit_sysctl_conf(txt[0..2048])
+    if n > 0 && tn > 0 {
+        _ := write_text_file(p[0..n], txt[0..tn], 0o644u32)
+    }
+
+    // 6. Write JSON installation receipt
+    rp := 0
+    rp = buf_push_line(txt[0..2048], rp, b"{")
+    rp = buf_push_line(txt[0..2048], rp, b"  \"installer\": \"zc-cachyos-installer (pure ZC)\",")
+    rp = buf_push(txt[0..2048], rp, b"  \"zc_gaming_loop\": \"")
+    rp = buf_push_slice(txt[0..2048], rp, loop_status[0..32], 0, ls_len)
+    rp = buf_push_line(txt[0..2048], rp, b"\",")
+    rp = buf_push(txt[0..2048], rp, b"  \"scx_zc_bpf\": \"")
+    rp = buf_push_slice(txt[0..2048], rp, bpf_status[0..32], 0, bs_len)
+    rp = buf_push_line(txt[0..2048], rp, b"\",")
+    rp = buf_push(txt[0..2048], rp, b"  \"csrc_headers_installed\": ")
+    rp = buf_push_u64(txt[0..2048], rp, u64(hdr_cnt))
+    rp = buf_push_line(txt[0..2048], rp, b",")
+    rp = buf_push_line(txt[0..2048], rp, b"  \"eac_v2_policy\": \"keep_signed_kernel_untouched\",")
+    rp = buf_push_line(txt[0..2048], rp, b"  \"desktop_entry\": \"/usr/share/applications/zc-gaming.desktop\"")
+    rp = buf_push_line(txt[0..2048], rp, b"}")
+
+    n = join_root(p[0..512], root, b"/var/log/zc-sovereign-install.json")
+    if n > 0 && rp > 0 {
+        _ := write_text_file(p[0..n], txt[0..rp], 0o644u32)
+    }
+
+    out_str(b"[OK] zc-post-install termine (noyau signe EAC v2 intact).")
+    0i32
+}
+
+// =========================================================================
+// 5. Self-Contained Unit Tests (`--selftest`)
+// =========================================================================
+
+fn cmd_selftest() -> i32 {
+    out_str(b"=== zc-cachyos-installer --selftest ===")
+
+    // Test 1: Real CachyOS YAML indentation (0-space instances, 2-space exec)
+    y1: u8[512] := [0u8; 512]
+    yp := 0
+    yp = buf_push_line(y1[0..512], yp, b"instances:")
+    yp = buf_push_line(y1[0..512], yp, b"- id:       online")
+    yp = buf_push_line(y1[0..512], yp, b"  module:   packages")
+    yp = buf_push_line(y1[0..512], yp, b"sequence:")
+    yp = buf_push_line(y1[0..512], yp, b"- exec:")
+    yp = buf_push_line(y1[0..512], yp, b"  - pacstrap")
+    yp = buf_push_line(y1[0..512], yp, b"  - umount")
+
+    o1: u8[1024] := [0u8; 1024]
+    ch1 := 0i32
+    on1 := patch_calamares_yaml_buf(y1[0..yp], o1[0..1024], &ch1)
+    if on1 <= 0 || ch1 != 1i32 {
+        err_str(b"[FAIL] selftest YAML CachyOS 0/2-space patch failed")
+        return 1i32
+    }
+    if !bytes_contains(o1[0..on1], b"\n- id: zc_sovereign\n  module: shellprocess\n") {
+        err_str(b"[FAIL] selftest instance indentation mismatch (expected 0-space)")
+        return 2i32
+    }
+    if !bytes_contains(o1[0..on1], b"\n  - shellprocess@zc_sovereign\n  - umount\n") {
+        err_str(b"[FAIL] selftest exec indentation mismatch (expected 2-space)")
+        return 3i32
+    }
+
+    // Idempotency check on second pass
+    o2: u8[1024] := [0u8; 1024]
+    ch2 := 0i32
+    on2 := patch_calamares_yaml_buf(o1[0..on1], o2[0..1024], &ch2)
+    if on2 != on1 || ch2 != 0i32 {
+        err_str(b"[FAIL] selftest YAML idempotency failed")
+        return 4i32
+    }
+
+    // Test 2: Legacy YAML indentation (2-space instances, 4-space exec)
+    y2: u8[512] := [0u8; 512]
+    yp2 := 0
+    yp2 = buf_push_line(y2[0..512], yp2, b"instances:")
+    yp2 = buf_push_line(y2[0..512], yp2, b"  - id: old")
+    yp2 = buf_push_line(y2[0..512], yp2, b"    module: welcome")
+    yp2 = buf_push_line(y2[0..512], yp2, b"sequence:")
+    yp2 = buf_push_line(y2[0..512], yp2, b"  - exec:")
+    yp2 = buf_push_line(y2[0..512], yp2, b"    - shellprocess@cleanup_calamares")
+    o3: u8[1024] := [0u8; 1024]
+    ch3 := 0i32
+    on3 := patch_calamares_yaml_buf(y2[0..yp2], o3[0..1024], &ch3)
+    if on3 <= 0 || ch3 != 1i32 || !bytes_contains(o3[0..on3], b"\n  - id: zc_sovereign\n    module: shellprocess\n") || !bytes_contains(o3[0..on3], b"\n    - shellprocess@zc_sovereign\n    - shellprocess@cleanup_calamares\n") {
+        err_str(b"[FAIL] selftest legacy 2/4-space indentation failed")
+        return 5i32
+    }
+
+    // Test 3: calamares-online.sh hook patch + idempotency
+    sh1: u8[512] := [0u8; 512]
+    sp1 := 0
+    sp1 = buf_push_line(sh1[0..512], sp1, b"#!/bin/bash")
+    sp1 = buf_push_line(sh1[0..512], sp1, b"    sudo cp /usr/share/calamares/settings_online.conf /etc/calamares/settings.conf")
+    sp1 = buf_push_line(sh1[0..512], sp1, b"    exec pkexec-wrapper calamares -D6 >> $log")
+    so1: u8[1024] := [0u8; 1024]
+    sch1 := 0i32
+    sn1 := patch_calamares_online_buf(sh1[0..sp1], so1[0..1024], &sch1)
+    if sn1 <= 0 || sch1 != 1i32 || !bytes_contains(so1[0..sn1], b"    sudo /usr/local/bin/zc-cachyos-installer --patch-calamares") {
+        err_str(b"[FAIL] selftest calamares-online.sh patch failed")
+        return 6i32
+    }
+    so2: u8[1024] := [0u8; 1024]
+    sch2 := 0i32
+    sn2 := patch_calamares_online_buf(so1[0..sn1], so2[0..1024], &sch2)
+    if sn2 != sn1 || sch2 != 0i32 {
+        err_str(b"[FAIL] selftest calamares-online.sh idempotency failed")
+        return 7i32
+    }
+
+    // Test 4: --prepare-live and --post-install in isolated temp root
+    _ := run_shell(b"rm -rf /tmp/zc_inst_selftest && mkdir -p /tmp/zc_inst_selftest/usr/local/bin /tmp/zc_inst_selftest/etc/calamares /tmp/zc_inst_selftest/home/liveuser")
+    _ := write_text_file(b"/tmp/zc_inst_selftest/usr/local/bin/calamares-online.sh", sh1[0..sp1], 0o755u32)
+    _ := write_text_file(b"/tmp/zc_inst_selftest/etc/calamares/settings.conf", y1[0..yp], 0o644u32)
+    if cmd_prepare_live(b"/tmp/zc_inst_selftest") != 0i32 {
+        err_str(b"[FAIL] selftest cmd_prepare_live failed")
+        return 8i32
+    }
+    if !path_exists(b"/tmp/zc_inst_selftest/home/liveuser/Desktop/zc-cachyos-installer.desktop") || !path_exists(b"/tmp/zc_inst_selftest/etc/calamares/modules/shellprocess_zc_sovereign.conf") {
+        err_str(b"[FAIL] selftest prepare-live outputs missing")
+        return 9i32
+    }
+    _ := run_shell(b"rm -rf /tmp/zc_inst_selftest")
+
+    // Test 5: Post-install dry-run with real staged ZC repo files
+    _ := run_shell(b"mkdir -p /tmp/zc_inst_selftest/usr/share/zc-sovereign-installer/projects/zc_gaming_eac /tmp/zc_inst_selftest/usr/share/zc-sovereign-installer/tools/zc_clang_plugin /tmp/zc_inst_selftest/usr/share/zc-sovereign-installer/csrc")
+    _ := run_shell(b"cp -f projects/zc_gaming_eac/zc-gaming projects/zc_gaming_eac/zc_gaming_loop.c projects/zc_gaming_eac/scx_zc_biglittle_bpf.c /tmp/zc_inst_selftest/usr/share/zc-sovereign-installer/projects/zc_gaming_eac/ && cp -f tools/zc_clang_plugin/zc-clang-cc tools/zc_clang_plugin/zc_pacman_upgrade_hook.py tools/zc_clang_plugin/90-zc-sovereign-upgrade.hook tools/zc_clang_plugin/zc_clang_plugin.cpp tools/zc_clang_plugin/Makefile /tmp/zc_inst_selftest/usr/share/zc-sovereign-installer/tools/zc_clang_plugin/ && cp -f csrc/zc_frame_sync_v1.h csrc/zc_late_reproj_v2.h csrc/zc_ebpf_gen.h csrc/zc_hetero_mda.h /tmp/zc_inst_selftest/usr/share/zc-sovereign-installer/csrc/")
+    if cmd_post_install(b"/tmp/zc_inst_selftest") != 0i32 {
+        err_str(b"[FAIL] selftest cmd_post_install failed")
+        return 10i32
+    }
+    if !path_exists(b"/tmp/zc_inst_selftest/usr/local/bin/zc-gaming") || !path_exists(b"/tmp/zc_inst_selftest/usr/local/bin/zc_gaming_loop") || !path_exists(b"/tmp/zc_inst_selftest/etc/zc-sovereign/targets.json") || !path_exists(b"/tmp/zc_inst_selftest/var/log/zc-sovereign-install.json") {
+        err_str(b"[FAIL] selftest post-install outputs missing")
+        return 11i32
+    }
+    if file_contains(b"/tmp/zc_inst_selftest/etc/zc-sovereign/targets.json", b"linux-cachyos-eac") != 1i32 {
+        err_str(b"[FAIL] selftest EAC denylist missing linux-cachyos-eac")
+        return 12i32
+    }
+    _ := run_shell(b"rm -rf /tmp/zc_inst_selftest")
+
+    out_str(b"[ALL PASS] zc-cachyos-installer --selftest (5/5)")
+    0i32
+}
+
+fn read_arg(idx: i32, dst: u8[]) -> i64 {
+    switch arg_copy(idx, dst) {
+        Ok(n) => i64(n)
+        Err(_) => -1
+    }
+}
+
+fn print_usage() {
+    out_str(b"Usage: zc-cachyos-installer <command>")
+    out_str(b"  --doctor                                      Diagnostic EAC Linux v2 (8 points + eMudhra)")
+    out_str(b"  --patch-calamares <settings.conf> [mods_dir]  Patche Calamares de maniere idempotente")
+    out_str(b"  --prepare-live [--root <dir>]                 Prepare la session Live CachyOS")
+    out_str(b"  --post-install [--root <dir>]                 Installe la pile ZC Sovereign dans @@ROOT@@")
+    out_str(b"  --selftest                                    Auto-tests complets")
+}
+
+fn main() -> i32 {
+    _ := zc_inst_is_host_x86_64()
+    argc := args_count()
+    if argc < 2i32 {
+        print_usage()
+        return 1i32
+    }
+
+    a1: u8[512] := [0u8; 512]
+    n1 := read_arg(1i32, a1[0..512])
+    if n1 <= 0 {
+        print_usage()
+        return 1i32
+    }
+    cmd := a1[0..n1]
+
+    if str_eq(cmd, b"--doctor") {
+        return cmd_doctor()
+    }
+    if str_eq(cmd, b"--selftest") {
+        return cmd_selftest()
+    }
+    if str_eq(cmd, b"--patch-calamares") {
+        if argc < 3i32 {
+            print_usage()
+            return 1i32
+        }
+        a2: u8[512] := [0u8; 512]
+        n2 := read_arg(2i32, a2[0..512])
+        if n2 <= 0 {
+            return 1i32
+        }
+        a3: u8[512] := [0u8; 512]
+        n3 := 0
+        if argc >= 4i32 {
+            rn := read_arg(3i32, a3[0..512])
+            if rn > 0 {
+                n3 = rn
+            }
+        }
+        return cmd_patch_calamares(a2[0..n2], a3[0..n3])
+    }
+
+    root: u8[512] := [0u8; 512]
+    rlen := 0
+    if argc >= 4i32 {
+        flag: u8[32] := [0u8; 32]
+        fn_len := read_arg(2i32, flag[0..32])
+        if fn_len > 0 && str_eq(flag[0..fn_len], b"--root") {
+            rn := read_arg(3i32, root[0..512])
+            if rn > 0 {
+                rlen = rn
+            }
+        }
+    }
+
+    if str_eq(cmd, b"--prepare-live") {
+        return cmd_prepare_live(root[0..rlen])
+    }
+    if str_eq(cmd, b"--post-install") {
+        return cmd_post_install(root[0..rlen])
+    }
+
+    print_usage()
+    1i32
+}

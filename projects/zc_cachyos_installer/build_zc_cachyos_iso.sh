@@ -40,9 +40,10 @@ cat > "${AIROOTFS}/etc/calamares/modules/shellprocess_zc_sovereign.conf" <<'EOF'
 dontChroot: true
 timeout: 300
 script:
-  - "mkdir -p @@ROOT@@/usr/share/zc-sovereign-installer"
+  - "mkdir -p @@ROOT@@/usr/share/zc-sovereign-installer @@ROOT@@/usr/local/bin"
   - "cp -a /usr/share/zc-sovereign-installer/. @@ROOT@@/usr/share/zc-sovereign-installer/"
-  - "chroot @@ROOT@@ /usr/share/zc-sovereign-installer/zc_post_install_chroot.sh"
+  - "install -m 0755 /usr/local/bin/zc-cachyos-installer @@ROOT@@/usr/local/bin/zc-cachyos-installer"
+  - "chroot @@ROOT@@ /usr/local/bin/zc-cachyos-installer --post-install"
 EOF
 
 if [[ -f "${AIROOTFS}/etc/calamares/settings.conf" ]]; then
