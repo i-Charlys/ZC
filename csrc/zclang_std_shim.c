@@ -339,6 +339,8 @@ int32_t zc_std_fs_remove(const uint8_t *path, int64_t path_len);
 int32_t zc_std_fs_rename(const uint8_t *old_p, int64_t old_len, const uint8_t *new_p, int64_t new_len);
 int32_t zc_std_fs_mkdir(const uint8_t *path, int64_t path_len);
 int32_t zc_std_fs_exists(const uint8_t *path, int64_t path_len);
+int64_t zc_std_fs_size(const uint8_t *path, int64_t path_len);
+int64_t zc_std_fs_read_file_into(const uint8_t *path, int64_t path_len, uint8_t *dst, int64_t dst_cap);
 int64_t zc_std_file_open(const uint8_t *path, int64_t path_len, int32_t mode);
 int64_t zc_std_file_read(int64_t handle, uint8_t *buf, int64_t cap);
 int64_t zc_std_file_write(int64_t handle, const uint8_t *buf, int64_t len);
@@ -1285,6 +1287,112 @@ int32_t zc_std_fs_exists(const uint8_t *path, int64_t path_len) {
     }
     return zc_last_fs_err();
 #endif
+}
+
+int64_t zc_std_fs_size(const uint8_t *path, int64_t path_len) {
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return (int64_t)prc;
+    }
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path_buf, GetFileExInfoStandard, &fad)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return -2; /* -ENOENT */
+        }
+        if (err == ERROR_ACCESS_DENIED) {
+            return -13; /* -EACCES */
+        }
+        return -5; /* -EIO */
+    }
+    uint64_t sz = (((uint64_t)fad.nFileSizeHigh) << 32u) | (uint64_t)fad.nFileSizeLow;
+    if (sz > (uint64_t)INT64_MAX) {
+        return -34; /* -ERANGE */
+    }
+    return (int64_t)sz;
+#else
+    struct stat st;
+    if (stat(path_buf, &st) != 0) {
+        return (int64_t)zc_last_fs_err();
+    }
+    if (st.st_size < 0) {
+        return -22; /* -EINVAL */
+    }
+    return (int64_t)st.st_size;
+#endif
+}
+
+int64_t zc_std_fs_read_file_into(const uint8_t *path, int64_t path_len,
+                                 uint8_t *dst, int64_t dst_cap) {
+    if (dst_cap < 0 || (dst_cap > 0 && dst == NULL)) {
+        return -22; /* -EINVAL */
+    }
+    char path_buf[ZC_STD_PATH_MAX];
+    int32_t prc = zc_std_copy_cstr(path, path_len, path_buf, sizeof(path_buf));
+    if (prc != 0) {
+        return (int64_t)prc;
+    }
+    int fd = zc_fs_open_raw(path_buf, 0);
+    if (fd < 0) {
+        return (int64_t)zc_last_fs_err();
+    }
+    int64_t flen = 0;
+#ifdef _WIN32
+    struct __stat64 st;
+    if (_fstat64(fd, &st) != 0) {
+        int32_t err = zc_last_fs_err();
+        (void)zc_fs_close_raw(fd);
+        return (int64_t)err;
+    }
+    flen = (int64_t)st.st_size;
+#else
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int32_t err = zc_last_fs_err();
+        (void)zc_fs_close_raw(fd);
+        return (int64_t)err;
+    }
+    flen = (int64_t)st.st_size;
+#endif
+    if (flen < 0 || flen > dst_cap) {
+        (void)zc_fs_close_raw(fd);
+        return -34; /* -ERANGE */
+    }
+    int64_t total = 0;
+    while (total < flen) {
+        uint64_t rem = (uint64_t)(flen - total);
+        size_t chunk = (rem > (uint64_t)ZC_STD_IO_MAX_CHUNK) ? ZC_STD_IO_MAX_CHUNK : (size_t)rem;
+#ifdef _WIN32
+        int r = _read(fd, dst + total, (unsigned int)chunk);
+        if (r < 0) {
+            int32_t err = zc_last_fs_err();
+            (void)zc_fs_close_raw(fd);
+            return (int64_t)err;
+        }
+        if (r == 0) {
+            break;
+        }
+        total += (int64_t)r;
+#else
+        ssize_t r = read(fd, dst + total, chunk);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int32_t err = zc_last_fs_err();
+            (void)zc_fs_close_raw(fd);
+            return (int64_t)err;
+        }
+        if (r == 0) {
+            break;
+        }
+        total += (int64_t)r;
+#endif
+    }
+    (void)zc_fs_close_raw(fd);
+    return total;
 }
 
 int64_t zc_std_file_open(const uint8_t *path, int64_t path_len, int32_t mode) {

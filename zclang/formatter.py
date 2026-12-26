@@ -851,6 +851,11 @@ def _format_line_tokens(tokens: Sequence[_FmtTok]) -> str:
         if prev.kind == "OP" and prev.text == "@":
             return False
 
+        # Preserve space between consecutive `?` option prefixes (`? ?i64`),
+        # so they never merge into the `??` null-coalescing operator token.
+        if prev.kind == "OP" and prev.text == "?" and cur.kind == "OP" and cur.text == "?":
+            return True
+
         # Never space after opening `(`, `[`, `#[`, `<`(generic), unary ops, closure open `|`, or label `:`
         if prev.kind == "OP":
             if prev.text in ("(", "[", "#["):

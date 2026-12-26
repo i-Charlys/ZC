@@ -24,6 +24,7 @@ from zclang.ast import (
     BinExpr,
     Block,
     ExprStmt,
+    FieldExpr,
     FnDef,
     ForStmt,
     IdentBind,
@@ -52,6 +53,64 @@ def _mentions_var(e: Any, name: str) -> bool:
         if isinstance(n, IdentExpr) and n.name == name:
             return True
     return False
+
+
+def _is_pure_index_expr(e: Any) -> bool:
+    if isinstance(e, (IdentExpr, LitExpr)):
+        return True
+    if isinstance(e, FieldExpr):
+        return _is_pure_index_expr(e.target)
+    if isinstance(e, BinExpr) and e.op in ("+", "-", "*"):
+        return _is_pure_index_expr(e.left) and _is_pure_index_expr(e.right)
+    return False
+
+
+def _same_pure_expr(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, IdentExpr):
+        return a.name == b.name
+    if isinstance(a, LitExpr):
+        return a.kind == b.kind and a.value == b.value and a.suffix == b.suffix
+    if isinstance(a, FieldExpr):
+        return a.field == b.field and _same_pure_expr(a.target, b.target)
+    if isinstance(a, BinExpr):
+        return a.op == b.op and _same_pure_expr(a.left, b.left) and _same_pure_expr(a.right, b.right)
+    return False
+
+
+def _expr_ge_bound(stride: Any, bound: Any) -> bool:
+    if _same_pure_expr(stride, bound):
+        return True
+    s_lit = _int_lit(stride)
+    b_lit = _int_lit(bound)
+    if s_lit is not None and b_lit is not None and b_lit >= 0 and s_lit >= b_lit:
+        return True
+    return False
+
+
+def _match_2d_bijection(
+    idx_expr: Any, y_var: str, x_var: str, outer_end: Any, inner_end: Any
+) -> Optional[str]:
+    """Verify `idx_expr` is an injective 2D affine bijection `x * stride + y` (stride >= outer_end)
+    or `y * stride + x` (stride >= inner_end), rejecting non-injective indices like `x + y`."""
+    if not (isinstance(idx_expr, BinExpr) and idx_expr.op == "+"):
+        return None
+    for a, b in ((idx_expr.left, idx_expr.right), (idx_expr.right, idx_expr.left)):
+        if isinstance(a, IdentExpr) and isinstance(b, BinExpr) and b.op == "*":
+            for m1, m2 in ((b.left, b.right), (b.right, b.left)):
+                if not isinstance(m1, IdentExpr):
+                    continue
+                stride = m2
+                if not _is_pure_index_expr(stride):
+                    continue
+                if _mentions_var(stride, y_var) or _mentions_var(stride, x_var):
+                    continue
+                if a.name == y_var and m1.name == x_var and _expr_ge_bound(stride, outer_end):
+                    return "col_major"
+                if a.name == x_var and m1.name == y_var and _expr_ge_bound(stride, inner_end):
+                    return "row_major"
+    return None
 
 
 def _match_2d_transpose(
@@ -88,6 +147,15 @@ def _match_2d_transpose(
         return None
     if sigs.get(y_var) != {"?"} or sigs.get(x_var) != {"?"}:
         return None
+    if _mentions_var(outer.end, y_var) or _mentions_var(outer.end, x_var):
+        return None
+    if _mentions_var(inner.end, y_var) or _mentions_var(inner.end, x_var):
+        return None
+    # LHS must be a strict 2D bijection (e.g. `x * h + y` with stride >= h) and RHS index pure.
+    if _match_2d_bijection(st.target.index, y_var, x_var, outer.end, inner.end) is None:
+        return None
+    if not _is_pure_index_expr(st.value.index):
+        return None
     # Require the inner loop variable `x` to appear in a multiplication on the LHS
     # (strided column access in the inner loop) or on the RHS (column read in inner loop).
     def _has_mul_of(e: Any, v: str) -> bool:
@@ -99,10 +167,6 @@ def _match_2d_transpose(
         return False
 
     if not (_has_mul_of(st.target.index, x_var) or _has_mul_of(st.value.index, x_var)):
-        return None
-    if _mentions_var(outer.end, y_var) or _mentions_var(outer.end, x_var):
-        return None
-    if _mentions_var(inner.end, y_var) or _mentions_var(inner.end, x_var):
         return None
     return inner, dst_name, src_name
 
@@ -179,16 +243,25 @@ def _rewrite_2d_tile(outer: ForStmt, inner: ForStmt, fresh) -> ExprStmt:
         ),
         span=sp,
     )
-    guarded = ExprStmt(
+    inner_guarded = ExprStmt(
         expr=IfExpr(
-            cond=B("&&", B(">", I(h), lit(0)), B(">", I(w), lit(0))),
+            cond=B(">", I(w), lit(0)),
             then_block=blk([yb_loop]),
             else_branch=None,
             span=sp,
         ),
         span=sp,
     )
-    return ExprStmt(expr=blk([let(h, outer.end), let(w, inner.end), guarded]), span=sp)
+    guarded = ExprStmt(
+        expr=IfExpr(
+            cond=B(">", I(h), lit(0)),
+            then_block=blk([let(w, inner.end), inner_guarded]),
+            else_branch=None,
+            span=sp,
+        ),
+        span=sp,
+    )
+    return ExprStmt(expr=blk([let(h, outer.end), guarded]), span=sp)
 
 
 def tile_2d_loops(items: Sequence[TopItem], fresh) -> Tuple[TopItem, ...]:

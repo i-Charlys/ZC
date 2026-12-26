@@ -5301,8 +5301,8 @@ class _FnBodyWalker:
                 if e.name in env:
                     return env[e.name]
                 cinfo = self.tc.consts.get(e.name)
-                if cinfo is not None and cinfo.int_val is not None:
-                    return _aff_const(cinfo.int_val)
+                if cinfo is not None and cinfo.const_int is not None:
+                    return _aff_const(cinfo.const_int)
                 ty = var_types.get(e.name) or self.tc.type_of(e)
                 if ty is not None and is_int_type(ty):
                     return _aff_var(e.name)

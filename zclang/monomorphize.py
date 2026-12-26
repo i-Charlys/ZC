@@ -2295,17 +2295,19 @@ class _Monomorphizer:
                         used_in_targs.add(te_obj.name)
                         for ta in te_obj.type_args:
                             _collect_targ_names(ta)
-                    elif isinstance(te_obj, ArrayType):
+                    elif isinstance(te_obj, FixedArrayType):
                         _collect_targ_names(te_obj.elem)
                         if isinstance(te_obj.size, str):
                             used_in_targs.add(te_obj.size)
+                    elif isinstance(te_obj, VarArrayType):
+                        _collect_targ_names(te_obj.elem)
                     elif isinstance(te_obj, SliceType):
                         _collect_targ_names(te_obj.elem)
                     elif isinstance(te_obj, OptionType):
                         _collect_targ_names(te_obj.elem)
                     elif isinstance(te_obj, ResultType):
-                        _collect_targ_names(te_obj.ok)
-                        _collect_targ_names(te_obj.err)
+                        _collect_targ_names(te_obj.ok_type)
+                        _collect_targ_names(te_obj.err_type)
                     elif isinstance(te_obj, TupleType):
                         for el in te_obj.elems:
                             _collect_targ_names(el)

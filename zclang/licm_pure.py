@@ -52,6 +52,7 @@ from zclang.ast import (
     Param,
     PrimType,
     TopItem,
+    UnaryExpr,
 )
 
 _DENY = ("Raw", "Region", "Spawn", "ParFor", "Closure", "Chan", "Asm", "Defer", "Select", "Atomic")
@@ -90,7 +91,7 @@ def _binders(fn: FnDef) -> Tuple[Set[str], Set[str]]:
     return names, value_locals
 
 
-def _pure_fns(items: List[TopItem]) -> Set[str]:
+def _pure_fns(items: List[TopItem]) -> Tuple[Set[str], Set[str]]:
     fns = {it.name: it for it in items if isinstance(it, FnDef) and it.extern_abi is None and not it.impl_target}
     consts = {it.name for it in items if isinstance(it, ConstDef)}
     names = list(fns)
@@ -130,7 +131,43 @@ def _pure_fns(items: List[TopItem]) -> Set[str]:
             if not ok:
                 pure.discard(name)
                 changed = True
-    return pure
+    # Track pure functions that take any non-scalar/reference parameter (slice/ptr/array/struct)
+    # and can therefore observe memory mutations in the enclosing loop via aliasing.
+    reads_mem: Set[str] = {
+        name
+        for name in pure
+        if any(not isinstance(p.type_expr, PrimType) or p.by_ref for p in fns[name].params)
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name in pure - reads_mem:
+            for n in _walk(fns[name].body):
+                if isinstance(n, CallExpr) and isinstance(n.callee, IdentExpr) and n.callee.name in reads_mem:
+                    reads_mem.add(name)
+                    changed = True
+                    break
+    return pure, reads_mem
+
+
+def _loop_mutates_memory(body: Block, skip_call: CallExpr, pure: Set[str], enclosing_by_ref: Set[str]) -> bool:
+    for n in _walk(body):
+        if n is skip_call:
+            continue
+        cls = type(n).__name__
+        if any(d in cls for d in _DENY):
+            return True
+        if isinstance(n, AssignStmt):
+            if not isinstance(n.target, IdentExpr):
+                return True
+            if n.target.name in enclosing_by_ref:
+                return True
+        elif isinstance(n, UnaryExpr) and n.op == "&":
+            return True
+        elif isinstance(n, CallExpr):
+            if not (isinstance(n.callee, IdentExpr) and (n.callee.name in pure or n.callee.name in _PRIM_CASTS)):
+                return True
+    return False
 
 
 def _find_first_call(e: Any, pure: Set[str]) -> Optional[CallExpr]:
@@ -151,7 +188,12 @@ def _names_in(node: Any) -> List[str]:
     return [n.name for n in _walk(node) if isinstance(n, IdentExpr)]
 
 
-def _hoistable(stmt: ForStmt, pure: Set[str]) -> Optional[CallExpr]:
+def _hoistable(
+    stmt: ForStmt,
+    pure: Set[str],
+    reads_mem: Set[str],
+    enclosing_by_ref: Set[str],
+) -> Optional[CallExpr]:
     if stmt.label or stmt.attrs or stmt.invariants or not stmt.body.stmts:
         return None
     s0 = stmt.body.stmts[0]
@@ -164,6 +206,9 @@ def _hoistable(stmt: ForStmt, pure: Set[str]) -> Optional[CallExpr]:
     call = _find_first_call(expr, pure) if expr is not None else None
     if call is None:
         return None
+    if isinstance(call.callee, IdentExpr) and call.callee.name in reads_mem:
+        if _loop_mutates_memory(stmt.body, call, pure, enclosing_by_ref):
+            return None
     arg_names: List[str] = []
     for a in call.args:
         if isinstance(a, LitExpr):
@@ -187,38 +232,46 @@ def _replace_node(node: Any, target: Any, repl: Any) -> Any:
 def hoist_pure_calls(items: Tuple[TopItem, ...], fresh) -> Tuple[TopItem, ...]:
     from zclang.desugar import map_node
 
-    pure = _pure_fns(list(items))
+    pure, reads_mem = _pure_fns(list(items))
     if not pure:
         return items
 
-    def fn(node: Any) -> Any:
-        if not isinstance(node, ForStmt):
-            return node
-        call = _hoistable(node, pure)
-        if call is None:
-            return node
-        sp = node.span
-        tmp = fresh("pc")
-        s0 = node.body.stmts[0]
-        new_s0 = _replace_node(s0, call, IdentExpr(name=tmp, span=call.span))
-        body = dataclasses.replace(node.body, stmts=(new_s0, *node.body.stmts[1:]))
-        pre: List[Any] = []
-        lo, hi = node.start, node.end
-        if not isinstance(lo, LitExpr):
-            lo_n = fresh("plo")
-            pre.append(LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=False, name=lo_n, span=sp), type_expr=None, init=lo, span=sp))
-            lo = IdentExpr(name=lo_n, span=sp)
-        if not isinstance(hi, (LitExpr, IdentExpr)):
-            hi_n = fresh("phi")
-            pre.append(LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=False, name=hi_n, span=sp), type_expr=None, init=hi, span=sp))
-            hi = IdentExpr(name=hi_n, span=sp)
-        loop = dataclasses.replace(node, start=lo, end=hi, body=body)
-        let_p = LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=False, name=tmp, span=sp), type_expr=None, init=call, span=sp)
-        cond = BinExpr(op="<=" if node.inclusive else "<", left=lo, right=hi, span=sp)
-        guarded = ExprStmt(
-            expr=IfExpr(cond=cond, then_block=Block(stmts=(let_p, loop), tail_expr=None, span=sp, label=None), else_branch=None, span=sp),
-            span=sp,
-        )
-        return ExprStmt(expr=Block(stmts=(*pre, guarded), tail_expr=None, span=sp, label=None), span=sp)
+    out_items: List[TopItem] = []
+    for it in items:
+        if not isinstance(it, FnDef):
+            out_items.append(it)
+            continue
+        enclosing_by_ref = {p.name for p in it.params if p.by_ref}
 
-    return tuple(map_node(it, fn) if isinstance(it, FnDef) else it for it in items)
+        def fn(node: Any, _by_ref: Set[str] = enclosing_by_ref) -> Any:
+            if not isinstance(node, ForStmt):
+                return node
+            call = _hoistable(node, pure, reads_mem, _by_ref)
+            if call is None:
+                return node
+            sp = node.span
+            tmp = fresh("pc")
+            s0 = node.body.stmts[0]
+            new_s0 = _replace_node(s0, call, IdentExpr(name=tmp, span=call.span))
+            body = dataclasses.replace(node.body, stmts=(new_s0, *node.body.stmts[1:]))
+            pre: List[Any] = []
+            lo, hi = node.start, node.end
+            if not isinstance(lo, LitExpr):
+                lo_n = fresh("plo")
+                pre.append(LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=False, name=lo_n, span=sp), type_expr=None, init=lo, span=sp))
+                lo = IdentExpr(name=lo_n, span=sp)
+            if not isinstance(hi, (LitExpr, IdentExpr)):
+                hi_n = fresh("phi")
+                pre.append(LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=False, name=hi_n, span=sp), type_expr=None, init=hi, span=sp))
+                hi = IdentExpr(name=hi_n, span=sp)
+            loop = dataclasses.replace(node, start=lo, end=hi, body=body)
+            let_p = LetStmt(attrs=(), bind=IdentBind(mult=None, is_mut=False, name=tmp, span=sp), type_expr=None, init=call, span=sp)
+            cond = BinExpr(op="<=" if node.inclusive else "<", left=lo, right=hi, span=sp)
+            guarded = ExprStmt(
+                expr=IfExpr(cond=cond, then_block=Block(stmts=(let_p, loop), tail_expr=None, span=sp, label=None), else_branch=None, span=sp),
+                span=sp,
+            )
+            return ExprStmt(expr=Block(stmts=(*pre, guarded), tail_expr=None, span=sp, label=None), span=sp)
+
+        out_items.append(map_node(it, fn))
+    return tuple(out_items)

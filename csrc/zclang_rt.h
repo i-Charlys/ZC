@@ -101,6 +101,7 @@
 #  define ZC_MD_LITTLE_ENDIAN ZC_RT_LITTLE_ENDIAN
 #endif
 #include "zc_magic_div_simd.h"
+#include "zc_magic_div_gen.h"
 #include "zc_multi_bipolar.h"
 
 #ifdef ZCLANG_USE_PACKED_COMPACT
@@ -113,6 +114,11 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__COMPCERT__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wpsabi"
 #endif
 
 /* =========================================================================
@@ -6797,6 +6803,28 @@ static inline int64_t zc_rt_abs_i64(int64_t x) {
  * 11. Brique 11: Verified Granlund-Montgomery Magic-Div SIMD Runtime Shims
  * ========================================================================= */
 
+static inline uint32_t zc_rt_magic_div_u32_certified(uint32_t x, uint32_t d) {
+    if (ZC_RT_UNLIKELY(d == 0u)) {
+        zc_rt_trap("magic_div_u32_certified division by zero", 0u, 0u);
+    }
+    const ZcMagicGenEntry *gen = zc_magic_gen_lookup(d);
+    if (gen != NULL) {
+        return zc_magic_gen_div_u32(x, *gen);
+    }
+    return zc_magic_u32_div(x, zc_magic_u32_init(d));
+}
+
+static inline uint32_t zc_rt_magic_mod_u32_certified(uint32_t x, uint32_t d) {
+    if (ZC_RT_UNLIKELY(d == 0u)) {
+        zc_rt_trap("magic_mod_u32_certified division by zero", 0u, 0u);
+    }
+    const ZcMagicGenEntry *gen = zc_magic_gen_lookup(d);
+    if (gen != NULL) {
+        return zc_magic_gen_mod_u32(x, *gen);
+    }
+    return zc_magic_u32_mod(x, zc_magic_u32_init(d));
+}
+
 static inline zc_u32x4 zc_rt_u32x4_div_const(zc_u32x4 v, uint32_t d) {
     if (ZC_RT_UNLIKELY(d == 0u)) {
         zc_rt_trap("u32x4_div_const division by zero", 0u, 0u);
@@ -7033,6 +7061,10 @@ static inline zc_f32x8 zc_rt_f32x8_neg(zc_f32x8 a) {
     return r;
 #endif
 }
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__COMPCERT__)
+#  pragma GCC diagnostic pop
+#endif
 
 #ifdef __cplusplus
 }

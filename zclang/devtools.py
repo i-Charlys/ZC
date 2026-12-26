@@ -433,16 +433,26 @@ def _run_cmd(
     env: dict[str, str] | None = None,
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        list(cmd),
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
-        cwd=str(cwd) if cwd is not None else None,
-        env=env,
-        timeout=timeout,
-    )
+    try:
+        return subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return subprocess.CompletedProcess(
+            args=list(cmd),
+            returncode=124,
+            stdout=out_s,
+            stderr=f"{err_s}\n[timeout after {timeout}s]".strip(),
+        )
 
 
 def _extract_fn_asm(bin_path: Path, fn_name: str | None, max_insns: int = 40) -> list[str]:
@@ -881,7 +891,7 @@ def _sub_sanitize(argv: Sequence[str]) -> int:
         ccs = ["clang-20"]
     else:
         flags = ["-fsanitize=thread", "-fno-sanitize-recover=all"]
-        ccs = ["clang-20"]
+        ccs = ["gcc", "clang-20"] if ns.cc == "both" else [ns.cc]
     results: dict[str, Any] = {}
     with tempfile.TemporaryDirectory() as td:
         wd = Path(td)
@@ -1385,8 +1395,11 @@ def _sub_fuzz_diff(argv: Sequence[str]) -> int:
                 else:
                     miscompiles.append({"engine": eng, "seed": seed, "ref_out": ro.stdout[:120], "zc_out": (zo or "")[:120], "status": st})
         report[eng] = {"matched": matched, "unsupported": unsupported, "compile_fail": compile_fail, "skipped": skipped}
-    ok = len(miscompiles) == 0
-    res = {"engines": report, "miscompiles": miscompiles, "ok": ok}
+    total_compile_fail = sum(
+        int(v.get("compile_fail", 0)) for v in report.values() if isinstance(v, dict)
+    )
+    ok = len(miscompiles) == 0 and total_compile_fail == 0
+    res = {"engines": report, "miscompiles": miscompiles, "compile_fail": total_compile_fail, "ok": ok}
     if ns.as_json:
         _emit_json(res)
     else:

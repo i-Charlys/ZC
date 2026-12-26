@@ -1170,7 +1170,7 @@ def _format_fn_sig(finfo: FnTypeInfo) -> str:
         if p.by_ref:
             p_parts.append(f"{p.name}: &{p.ty.pretty()}")
         elif p.is_mut and not isinstance(p.ty, SliceTy):
-            p_parts.append(f"mut {p.name}: {p.ty.pretty()}")
+            p_parts.append(f"{p.name}: &{p.ty.pretty()}")
         else:
             p_parts.append(f"{p.name}: {p.ty.pretty()}")
     params_s = ", ".join(p_parts)
@@ -2345,14 +2345,14 @@ def compute_completion(
                 # Built-in collection/channel dot methods
                 if isinstance(recv_ty, VarArrayTy):
                     _add_item("len", 5, "i64", sort_prefix="0")
-                    _add_item("push", 2, f"fn(mut self, val: {recv_ty.elem.pretty()})", sort_prefix="0")
-                    _add_item("pop", 2, f"fn(mut self) -> {recv_ty.elem.pretty()}", sort_prefix="0")
+                    _add_item("push", 2, f"fn(&self, val: {recv_ty.elem.pretty()})", sort_prefix="0")
+                    _add_item("pop", 2, f"fn(&self) -> {recv_ty.elem.pretty()}", sort_prefix="0")
                 elif isinstance(recv_ty, (SliceTy, FixedArrayTy)):
                     _add_item("len", 5, "i64", sort_prefix="0")
                 elif isinstance(recv_ty, ChanTy):
                     _add_item("send", 2, f"fn(self, val: {recv_ty.elem.pretty()})", sort_prefix="0")
-                    _add_item("recv", 2, f"fn(self) -> Option<{recv_ty.elem.pretty()}>", sort_prefix="0")
-                    _add_item("try_recv", 2, f"fn(self) -> Option<{recv_ty.elem.pretty()}>", sort_prefix="0")
+                    _add_item("recv", 2, f"fn(self) -> ?{recv_ty.elem.pretty()}", sort_prefix="0")
+                    _add_item("try_recv", 2, f"fn(self) -> ?{recv_ty.elem.pretty()}", sort_prefix="0")
 
                 # Associated `impl` functions when receiver is a struct type name (e.g. `FrameHeader.new`)
                 if recv_struct_name is not None and recv == recv_struct_name:

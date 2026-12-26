@@ -252,14 +252,16 @@ def _wrap_int(val: int, ty_name: Optional[str]) -> int:
 def _check_signed_comptime_bounds(
     val: int, ty_name: Optional[str], op: str, span: SourceSpan
 ) -> int:
-    """Reject typed signed integer overflow in comptime with E2010 (matching runtime trap)."""
+    """Reject typed signed integer overflow in comptime with E2010 and wrap unsigned arithmetic mod 2^W."""
     if ty_name is None:
         return val
     info = _int_bounds(ty_name)
     if info is None:
         return val
     lo, hi, is_signed, _bits = info
-    if is_signed and (val < lo or val > hi):
+    if not is_signed:
+        return _wrap_int(val, ty_name)
+    if val < lo or val > hi:
         raise ZcError.single(
             code="E2010",
             message=f"signed integer overflow in comptime `{op}`: {val} is outside `{ty_name}` range [{lo}, {hi}]",
@@ -607,23 +609,33 @@ class ComptimeEvaluator:
             raise _ContinueSignal(stmt.label)
 
         if isinstance(stmt, ForEachStmt):
-            new_iter = self._lower_expr(stmt.iterable)
-            self.ev._push_scope()
-            self.ev.scopes[-1][stmt.var] = _CtVal(_NON_CONST_SENTINEL, None)
-            try:
-                new_invs = tuple(self._lower_expr(inv) for inv in stmt.invariants)
-                new_body = self._lower_block(stmt.body)
-            finally:
-                self.ev._pop_scope()
-            return ForEachStmt(
-                var=stmt.var,
-                iterable=new_iter,
-                body=new_body,
-                span=stmt.span,
-                label=stmt.label,
-                attrs=stmt.attrs,
-                invariants=new_invs,
-            )
+            iter_v = self.eval_expr(stmt.iterable)
+            if isinstance(iter_v.val, list):
+                items_seq = iter_v.val
+            elif isinstance(iter_v.val, (bytes, bytearray)):
+                items_seq = [_CtVal(b, "u8") for b in iter_v.val]
+            else:
+                raise ZcError.single(
+                    code="E2010",
+                    message="comptime `for-in` iterable must be an array or byte slice",
+                    span=stmt.iterable.span,
+                )
+            for elem in items_seq:
+                self._tick(stmt.span)
+                self._push_scope()
+                self.scopes[-1][stmt.var] = _clone_ct(elem)
+                try:
+                    self.eval_block(stmt.body, create_scope=False)
+                except _ContinueSignal as cs:
+                    if cs.label is not None and cs.label != stmt.label:
+                        raise
+                except _BreakSignal as bs:
+                    if bs.label is not None and bs.label != stmt.label:
+                        raise
+                    break
+                finally:
+                    self._pop_scope()
+            return
         if isinstance(stmt, ForStmt):
             start_v = self._expect_int(self.eval_expr(stmt.start), stmt.start.span)
             end_v = self._expect_int(self.eval_expr(stmt.end), stmt.end.span)
@@ -3191,10 +3203,13 @@ def _isolate_module_private_items(
     items: Tuple[TopItem, ...],
     mod_id: int,
     def_file: str,
-) -> Tuple[Tuple[TopItem, ...], List[Tuple[str, str, str, str]]]:
+    type_aliases: Tuple[Tuple[str, Any], ...] = (),
+) -> Tuple[Tuple[TopItem, ...], List[Tuple[str, str, str, str]], Tuple[Tuple[str, Any], ...]]:
     """Mangle non-`pub` items in an imported module that opts into `pub` visibility."""
 
     def _has_any_pub(seq: Sequence[TopItem]) -> bool:
+        if type_aliases:
+            return True
         for it in seq:
             if isinstance(it, ComptimeIfTop):
                 if _has_any_pub(it.then_items) or _has_any_pub(it.else_items):
@@ -3210,7 +3225,7 @@ def _isolate_module_private_items(
         return False
 
     if not _has_any_pub(items):
-        return items, []
+        return items, [], type_aliases
 
     prefix = f"zcm{mod_id}__"
     type_renames: Dict[str, str] = {}
@@ -3287,7 +3302,7 @@ def _isolate_module_private_items(
 
     _collect(items)
     if not (type_renames or const_renames or fn_renames or table_renames):
-        return items, []
+        return items, [], type_aliases
 
     renamer = _ModuleSymbolRenamer(
         type_renames=type_renames,
@@ -3295,7 +3310,10 @@ def _isolate_module_private_items(
         fn_renames=fn_renames,
         table_renames=table_renames,
     )
-    return renamer.rewrite_items(items), origins
+    rewritten_aliases = tuple(
+        (aname, renamer.rewrite_type(atarget)) for aname, atarget in type_aliases
+    )
+    return renamer.rewrite_items(items), origins, rewritten_aliases
 
 
 def expand_imports_cimports_and_comptime(
@@ -3310,8 +3328,11 @@ def expand_imports_cimports_and_comptime(
     cimport_cc: Optional[str] = None,
     cimport_defines: Sequence[str] = (),
     dep_tracker: Optional[Dict[str, List[Path]]] = None,
+    strict_syntax: bool = False,
 ) -> Tuple[Program, Tuple[Path, ...]]:
     """Expand `import`, `cimport`, `csource`, `link`, top-level `comptime if`, `comptime fn`, and `comptime { ... }`."""
+    stdlib_dir = Path(stdlib_dir)
+    csrc_dir = Path(csrc_dir)
     tgt = target if target is not None else resolve_target_info()
     evaluator = ComptimeEvaluator(tgt)
     imported_type_aliases: Dict[str, Any] = {}
@@ -3405,11 +3426,20 @@ def expand_imports_cimports_and_comptime(
                         span=item.span,
                         exit_code=EXIT_CLI_IO,
                     ) from exc
+                if strict_syntax:
+                    from zclang.strict_syntax import check_strict_syntax
+
+                    strict_errs = check_strict_syntax(imp_src, filename=str(target_path))
+                    if strict_errs:
+                        diags = []
+                        for se in strict_errs:
+                            diags.extend(se.diagnostics)
+                        raise ZcError(diags)
                 imp_prog = parse_source(imp_src, filename=str(target_path))
-                imported_type_aliases.update(dict(imp_prog.type_aliases))
-                imp_items, mod_origins = _isolate_module_private_items(
-                    imp_prog.items, next_mod_id, str(target_path)
+                imp_items, mod_origins, imp_aliases = _isolate_module_private_items(
+                    imp_prog.items, next_mod_id, str(target_path), imp_prog.type_aliases
                 )
+                imported_type_aliases.update(dict(imp_aliases))
                 if mod_origins:
                     next_mod_id += 1
                     all_private_origins.extend(mod_origins)

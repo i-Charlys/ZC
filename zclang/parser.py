@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from zclang.ast import (
@@ -277,6 +278,7 @@ class Parser:
         self._bare_decl_expr_ids: Set[int] = set()
         self._in_ternary_then: bool = False
         self._with_counter: int = 0
+        self._open_slice_counter: int = 0
         self._recursion_depth: int = 0
 
     def _enter_recursion(self) -> None:
@@ -668,7 +670,7 @@ class Parser:
             return self._parse_fn_def(attrs)
         raise ZcError.single(
             code="E1005",
-            message=f"expected top-level item (`import`, `cimport`, `csource`, `link`, `comptime`, `enum`, `flags`, `struct`, `packed struct`, `extern struct`, `const`, `contract`, `impl`, `opaque`, `table`, `incremental view`, `phase`, `extern`, `pub`, or `fn`), found `{tok.lexeme or tok.kind.value}`",
+            message=f"expected top-level item (`import`, `cimport`, `csource`, `link`, `comptime`, `enum`, `flags`, `struct`, `packed struct`, `extern struct`, `soa struct`, `linear struct`, `type`, `const`, `contract`, `impl`, `opaque`, `table`, `incremental view`, `phase`, `extern`, `pub`, or `fn`), found `{tok.lexeme or tok.kind.value}`",
             span=tok.span,
         )
 
@@ -3334,6 +3336,21 @@ class Parser:
         elif op_tok.kind == TokenKind.CARET:
             op_str = "^"
             self._advance()
+        elif op_tok.kind == TokenKind.PLUS_PERCENT:
+            op_str = "+%"
+            self._advance()
+        elif op_tok.kind == TokenKind.MINUS_PERCENT:
+            op_str = "-%"
+            self._advance()
+        elif op_tok.kind == TokenKind.STAR_PERCENT:
+            op_str = "*%"
+            self._advance()
+        elif op_tok.kind == TokenKind.AMP:
+            op_str = "&"
+            self._advance()
+        elif op_tok.kind == TokenKind.PIPE:
+            op_str = "|"
+            self._advance()
         elif op_tok.kind == TokenKind.IDENT and op_tok.lexeme in ("min", "max"):
             op_str = op_tok.lexeme
             self._advance()
@@ -3341,7 +3358,7 @@ class Parser:
             raise ZcError.single(
                 code="E1005",
                 message=(
-                    "expected associative reduction operator (`+`, `*`, `^`, `min`, or `max`) "
+                    "expected associative reduction operator (`+`, `*`, `^`, `+%`, `-%`, `*%`, `&`, `|`, `min`, or `max`) "
                     f"inside `par reduce(...)`, found `{op_tok.lexeme or op_tok.kind.value}`"
                 ),
                 span=op_tok.span,
@@ -4327,14 +4344,34 @@ class Parser:
                         right=right,
                         span=left.span.merge(right.span),
                     )
+            elif op_tok.kind == TokenKind.QUESTION_QUESTION:
+                # Right-associative `??` parsed iteratively so flat chains never overflow recursion
+                operands_qq: List[Expr] = [left]
+                prev_sc = self._in_short_circuit_cond
+                self._in_short_circuit_cond = True
+                try:
+                    operands_qq.append(self._parse_bin_expr(prec + 1))
+                    while self._cur().kind == TokenKind.QUESTION_QUESTION:
+                        self._advance()
+                        operands_qq.append(self._parse_bin_expr(prec + 1))
+                finally:
+                    self._in_short_circuit_cond = prev_sc
+                folded = operands_qq[-1]
+                for lhs_qq in reversed(operands_qq[:-1]):
+                    folded = BinExpr(
+                        op="??",
+                        left=lhs_qq,
+                        right=folded,
+                        span=lhs_qq.span.merge(folded.span),
+                    )
+                left = folded
             else:
-                next_min = prec if op_tok.kind == TokenKind.QUESTION_QUESTION else prec + 1
+                next_min = prec + 1
                 is_sc_op = op_tok.kind in (
                     TokenKind.AMP_AMP,
                     TokenKind.KW_AND,
                     TokenKind.PIPE_PIPE,
                     TokenKind.KW_OR,
-                    TokenKind.QUESTION_QUESTION,
                 )
                 prev_sc = self._in_short_circuit_cond
                 if is_sc_op:
@@ -4580,25 +4617,61 @@ class Parser:
                 self._in_ternary_then = False
                 try:
                     if self._cur().kind in (TokenKind.DOT_DOT, TokenKind.DOT_DOT_EQ):
-                        # open-start slice `a[..hi]` / `a[..=hi]`
+                        # open-start slice `a[..hi]`, `a[..=hi]`, or full slice `a[..]`
                         op_tok = self._advance()
-                        hi = self._parse_bin_expr(0)
-                        idx_expr = RangeExpr(
-                            start=LitExpr(kind="int", value=0, suffix=None, span=op_tok.span),
-                            end=hi,
-                            span=op_tok.span.merge(hi.span),
-                            inclusive=op_tok.kind == TokenKind.DOT_DOT_EQ,
-                        )
+                        if op_tok.kind == TokenKind.DOT_DOT and self._at(TokenKind.RBRACKET):
+                            idx_expr = RangeExpr(
+                                start=LitExpr(kind="int", value=0, suffix=None, span=op_tok.span),
+                                end=None,  # type: ignore[arg-type]
+                                span=op_tok.span,
+                                inclusive=False,
+                            )
+                        else:
+                            hi = self._parse_bin_expr(0)
+                            idx_expr = RangeExpr(
+                                start=LitExpr(kind="int", value=0, suffix=None, span=op_tok.span),
+                                end=hi,
+                                span=op_tok.span.merge(hi.span),
+                                inclusive=op_tok.kind == TokenKind.DOT_DOT_EQ,
+                            )
                     else:
                         idx_expr = self._parse_expr_with_struct_lit(True)
                     rb = self._expect(TokenKind.RBRACKET)
                     if isinstance(idx_expr, RangeExpr) and idx_expr.end is None:
-                        idx_expr = RangeExpr(
-                            start=idx_expr.start,
-                            end=FieldExpr(target=expr, field="len", span=rb.span),
-                            span=idx_expr.span.merge(rb.span),
-                        )
-                    if isinstance(idx_expr, RangeExpr):
+                        if isinstance(expr, IdentExpr):
+                            expr = SubSliceExpr(
+                                target=expr,
+                                start=idx_expr.start,
+                                end=FieldExpr(target=expr, field="len", span=rb.span),
+                                is_mut=False,
+                                span=expr.span.merge(rb.span),
+                                inclusive=False,
+                            )
+                        else:
+                            self._open_slice_counter += 1
+                            tmp_name = f"__zc_os_{self._open_slice_counter}"
+                            tmp_ident = IdentExpr(name=tmp_name, span=expr.span)
+                            bind_stmt = LetStmt(
+                                attrs=(),
+                                bind=IdentBind(mult=None, is_mut=False, name=tmp_name, span=expr.span),
+                                type_expr=None,
+                                init=expr,
+                                span=expr.span,
+                            )
+                            sub_expr = SubSliceExpr(
+                                target=tmp_ident,
+                                start=idx_expr.start,
+                                end=FieldExpr(target=tmp_ident, field="len", span=rb.span),
+                                is_mut=False,
+                                span=expr.span.merge(rb.span),
+                                inclusive=False,
+                            )
+                            expr = Block(
+                                stmts=(bind_stmt,),
+                                tail_expr=sub_expr,
+                                span=expr.span.merge(rb.span),
+                            )
+                    elif isinstance(idx_expr, RangeExpr):
                         expr = SubSliceExpr(
                             target=expr,
                             start=idx_expr.start,
@@ -5531,6 +5604,8 @@ def _iter_pats(p: Pattern):
 
 def parse_tokens(tokens: List[Token]) -> Program:
     """Parse a pre-tokenized stream into a `Program` AST."""
+    if sys.getrecursionlimit() < 16384:
+        sys.setrecursionlimit(16384)
     return Parser(tokens).parse_program()
 
 

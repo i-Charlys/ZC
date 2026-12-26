@@ -1,6 +1,6 @@
 # ZC — Agent Guide (`AGENTS.md`)
 
-ZC is an **anti-OOP, data-oriented, zero-heap, formally verified** systems language that compiles to clean C11.
+ZC is an **anti-OOP, data-oriented, zero-heap** systems language compiling to clean ISO C11, backed by pure Lean 4.36.0 Core formally verified mathematical runtime models and SHA-256 generated validators (with a rigorously tested, unverified Stage-0 Python compiler frontend).
 Write the **smallest complete change** that solves the task — never invent abstractions, wrappers, or dependencies nobody asked for.
 
 ## Before You Edit

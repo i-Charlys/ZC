@@ -57,13 +57,22 @@
       ]
     },
     "strings": {
-      "name": "string.quoted.double.zc",
-      "begin": "\"",
-      "end": "\"",
       "patterns": [
         {
-          "name": "constant.character.escape.zc",
-          "match": "\\\\([nrt\\\\\"0]|x[0-9a-fA-F]{2})"
+          "name": "string.quoted.double.raw.zc",
+          "begin": "r\"",
+          "end": "\""
+        },
+        {
+          "name": "string.quoted.double.zc",
+          "begin": "[bc]?\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.zc",
+              "match": "\\\\([nrt\\\\\"0]|x[0-9a-fA-F]{2})"
+            }
+          ]
         }
       ]
     },
@@ -75,7 +84,7 @@
       "patterns": [
         {
           "name": "keyword.control.zc",
-          "match": "\\b(cold|hot|if|else|switch|match|for|in|while|stop|next|break|continue|return|region|parallel|raw|comptime)\\b"
+          "match": "\\b(cold|hot|if|else|guard|switch|for|in|while|stop|next|return|defer|errdefer|ghost|with|region|par|parallel|reduce|raw|comptime)\\b"
         },
         {
           "name": "keyword.operator.logical.zc",
@@ -87,11 +96,15 @@
         },
         {
           "name": "storage.type.zc",
-          "match": "\\b(fn|struct|packed|soa|extern|enum|opaque|impl|pipe|vararray|chan)\\b"
+          "match": "\\b(fn|type|struct|packed|soa|linear|extern|enum|flags|contract|opaque|impl|pipe|table|state|phase|view|incremental|vararray|chan)\\b"
         },
         {
           "name": "storage.modifier.zc",
-          "match": "\\b(pub|const|mut|own|shared|erased|let)\\b"
+          "match": "\\b(pub|const|own|shared|erased|uninit)\\b"
+        },
+        {
+          "name": "keyword.other.contract.zc",
+          "match": "\\b(requires|ensures|invariant|decreases)\\b"
         }
       ]
     },
@@ -107,7 +120,7 @@
         },
         {
           "name": "storage.type.primitive.zc",
-          "match": "\\b(f32|f64|bool|unit|void|cstr|usize|ptr|Option|Result|VarArray|Slice|MutSlice)\\b"
+          "match": "\\b(f32|f64|bool|unit|void|cstr|usize|isize)\\b"
         },
         {
           "name": "entity.name.type.zc",
@@ -135,15 +148,15 @@
       "patterns": [
         {
           "name": "constant.numeric.hex.zc",
-          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4]))?\\b"
+          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4])|[ui]size)?\\b"
         },
         {
           "name": "constant.numeric.binary.zc",
-          "match": "\\b0[bB][01][01_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4]))?\\b"
+          "match": "\\b0[bB][01][01_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4])|[ui]size)?\\b"
         },
         {
           "name": "constant.numeric.octal.zc",
-          "match": "\\b0[oO][0-7][0-7_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4]))?\\b"
+          "match": "\\b0[oO][0-7][0-7_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4])|[ui]size)?\\b"
         },
         {
           "name": "constant.numeric.float.zc",
@@ -151,7 +164,7 @@
         },
         {
           "name": "constant.numeric.integer.zc",
-          "match": "\\b[0-9][0-9_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4])|f32|f64)?\\b"
+          "match": "\\b[0-9][0-9_]*(?:[ui](?:[1-9]|[1-5][0-9]|6[0-4])|[ui]size|f32|f64)?\\b"
         }
       ]
     },
@@ -184,7 +197,7 @@
         },
         {
           "name": "keyword.operator.declaration-arrow.zc",
-          "match": "(:=|=>|->|\\?\\?|\\.\\.|::)"
+          "match": "(:=|=>|->|\\|>|\\?\\?|\\.\\.=|\\.\\.)"
         },
         {
           "name": "keyword.operator.comparison.zc",

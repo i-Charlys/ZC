@@ -146,35 +146,48 @@ class StructTy(Type):
 
 @dataclass(frozen=True)
 class VarArrayTy(Type):
-    """`VarArray<T>` variable-size O(1)-indexed array type."""
+    """`T[..]` variable-size O(1)-indexed array type."""
 
     elem: Type
 
     def pretty(self) -> str:
-        return f"VarArray<{self.elem.pretty()}>"
+        return f"{self.elem.pretty()}[..]"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class SliceTy(Type):
-    """Unboxed borrowed contiguous slice type `Slice<T>` or `MutSlice<T>`."""
+    """Unboxed borrowed contiguous slice type `const T[]` or `T[]`."""
 
     elem: Type
     is_mut: bool = False
 
+    def __init__(
+        self,
+        elem: Type,
+        is_mut: bool = False,
+        *,
+        mutable: Optional[bool] = None,
+    ) -> None:
+        object.__setattr__(self, "elem", elem)
+        object.__setattr__(self, "is_mut", bool(mutable) if mutable is not None else bool(is_mut))
+
+    @property
+    def mutable(self) -> bool:
+        return self.is_mut
+
     def pretty(self) -> str:
-        prefix = "MutSlice" if self.is_mut else "Slice"
-        return f"{prefix}<{self.elem.pretty()}>"
+        return f"{self.elem.pretty()}[]" if self.is_mut else f"const {self.elem.pretty()}[]"
 
 
 @dataclass(frozen=True)
 class FixedArrayTy(Type):
-    """Fixed-size static array type `[T; N]`."""
+    """Fixed-size static array type `T[N]`."""
 
     elem: Type
     size: int
 
     def pretty(self) -> str:
-        return f"[{self.elem.pretty()}; {self.size}]"
+        return f"{self.elem.pretty()}[{self.size}]"
 
 
 @dataclass(frozen=True)
@@ -189,28 +202,30 @@ class ChanTy(Type):
 
 @dataclass(frozen=True)
 class OptionTy(Type):
-    """`Option<T>` built-in sum type (`Some(T)` | `None`)."""
+    """`?T` built-in sum type (`Some(T)` | `none`)."""
 
     elem: Type
 
     def pretty(self) -> str:
-        return f"Option<{self.elem.pretty()}>"
+        if isinstance(self.elem, OptionTy):
+            return f"? {self.elem.pretty()}"
+        return f"?{self.elem.pretty()}"
 
 
 @dataclass(frozen=True)
 class ResultTy(Type):
-    """`Result<T, E>` built-in zero-heap tagged result type (`Ok(T)` | `Err(E)`)."""
+    """`T ! E` built-in zero-heap tagged result type (`Ok(T)` | `Err(E)`)."""
 
     ok: Type
     err: Type
 
     def pretty(self) -> str:
-        return f"Result<{self.ok.pretty()}, {self.err.pretty()}>"
+        return f"{self.ok.pretty()} ! {self.err.pretty()}"
 
 
 @dataclass(frozen=True)
 class PtrTy(Type):
-    """`ptr<T>` or `*T` / `const *T` FFI/raw pointer type."""
+    """`*T` or `const *T` FFI/raw pointer type."""
 
     elem: Type
     is_const: bool = False
@@ -218,7 +233,7 @@ class PtrTy(Type):
     def pretty(self) -> str:
         if self.is_const:
             return f"const *{self.elem.pretty()}"
-        return f"ptr<{self.elem.pretty()}>"
+        return f"*{self.elem.pretty()}"
 
 
 @dataclass(frozen=True)
@@ -375,6 +390,8 @@ I16_TY = PrimTy("i16")
 I32_TY = PrimTy("i32")
 I64_TY = PrimTy("i64")
 U64_TY = PrimTy("u64")
+ISIZE_TY = I64_TY
+USIZE_TY = U64_TY
 F32_TY = PrimTy("f32")
 F64_TY = PrimTy("f64")
 U8X16_TY = PrimTy("u8x16")

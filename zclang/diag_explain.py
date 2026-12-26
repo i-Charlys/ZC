@@ -146,9 +146,24 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good='// common.zc imported by both a.zc and b.zc',
         fix="Extract shared types/functions into a leaf module to break the import cycle.",
     ),
-    # ------------------------------------------------------------------
-    # E2xxx: Typechecking, Contracts, Law of Exclusivity, Definite Assign
-    # ------------------------------------------------------------------
+    ErrorExplanation(
+        code="E1998",
+        title="Comptime or module import failure (LSP analysis)",
+        category="Syntax",
+        cause="An unexpected error occurred during module import expansion, `cimport` parsing, or `comptime` evaluation in the language server.",
+        bad='import "broken_module.zc"',
+        good='import "valid_module.zc"',
+        fix="Run `zc --check <file.zc>` to inspect the full import or `comptime` diagnostic and fix the underlying error.",
+    ),
+    ErrorExplanation(
+        code="E1999",
+        title="Internal parser failure (LSP analysis)",
+        category="Syntax",
+        cause="The parser raised an unexpected syntax exception while analyzing an incomplete or malformed buffer in the language server.",
+        bad="fn broken( {",
+        good="fn ok() -> i32 { 0i32 }",
+        fix="Complete or correct the syntax near the reported cursor location and re-run `zc --check <file.zc>`.",
+    ),
     ErrorExplanation(
         code="E2001",
         title="Type error, unknown symbol/field, or arity mismatch",
@@ -244,7 +259,7 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         title="Law of Exclusivity violation (aliased mutable borrow)",
         category="Types & Exclusivity",
         cause="The same variable or slice root was passed mutably more than once, or both mutably and immutably in the same call, violating ZC's zero-borrow-checker aliasing guarantee.",
-        bad="fn swap_add(mut a: i64[], b: const i64[]) { a[0] = a[0] + b[0] }\n// swap_add(buf, buf)",
+        bad="fn swap_add(a: i64[], b: const i64[]) { a[0] = a[0] + b[0] }\n// swap_add(buf, buf)",
         good="swap_add(buf[0..mid], buf[mid..n])",
         fix="Split into disjoint sub-slices, pass separate buffers, or copy scalar values before calling.",
     ),
@@ -256,6 +271,33 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         bad="fn f(cond: bool) -> i64 {\n  x: i64\n  if cond { x = 1 }\n  return x\n}",
         good="fn f(cond: bool) -> i64 {\n  x: i64\n  if cond { x = 1 } else { x = 0 }\n  return x\n}",
         fix="Assign the variable on every branch (including `else`), give it a default (`x := 0`), or explicitly opt out for I/O buffers with `x: T := uninit`.",
+    ),
+    ErrorExplanation(
+        code="E2016",
+        title="Non-diverging `guard ... else` block",
+        category="Types & Exclusivity",
+        cause="The `else` block of a `guard cond else { ... }` statement can fall through instead of unconditionally diverging via `return`, `stop`, `next`, or labeled block yield.",
+        bad="fn f(x: i64) -> i64 {\n  guard x > 0i64 else { _ := x }\n  x\n}",
+        good="fn f(x: i64) -> i64 {\n  guard x > 0i64 else { return -1i64 }\n  x\n}",
+        fix="End the `guard ... else` block with `return`, `stop`, `next`, or an explicit diverging exit.",
+    ),
+    ErrorExplanation(
+        code="E2050",
+        title="Static out-of-bounds array or slice index",
+        category="Types & Exclusivity",
+        cause="A constant index expression is provably negative or `>= N` for a fixed-size array `T[N]` or slice `T[]`.",
+        bad="arr := [1i64, 2i64]\nx := arr[2]",
+        good="arr := [1i64, 2i64]\nx := arr[1]",
+        fix="Keep constant indices strictly within `0..N` (non-negative and less than the array length).",
+    ),
+    ErrorExplanation(
+        code="E2051",
+        title="Invalid `#[memo(N)]` or `#[memo_ring(N)]` attribute signature",
+        category="Types & Exclusivity",
+        cause="A `#[memo(N)]` or `#[memo_ring(N)]` memoization attribute was duplicated, had a capacity outside `1..=1048576`, or annotated a function that does not take a single by-value integer parameter returning a non-void scalar.",
+        bad="#[memo(0)]\nfn bad(a: i64, b: i64) -> i64 { a + b }",
+        good="#[memo(64)]\nfn fib(n: i64) -> i64 { if n <= 1i64 { n } else { fib(n - 1i64) + fib(n - 2i64) } }",
+        fix="Use a single `#[memo(N)]` / `#[memo_ring(N)]` with `1 <= N <= 1048576` on a single-integer-argument scalar function.",
     ),
     ErrorExplanation(
         code="E2090",
@@ -275,6 +317,24 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="fn next_val(x: i64) -> i64 requires(x >= 0) ensures(result == x + 1) => synth()",
         fix="Resolve contradictory `requires(...)`/`ensures(...)` constraints, inspect bounds with `zc holes <file.zc> --diag=ai`, or write the expression manually.",
     ),
+    ErrorExplanation(
+        code="E2998",
+        title="Internal typecheck failure (LSP analysis)",
+        category="Types & Exclusivity",
+        cause="The typechecker raised an unexpected error while analyzing an incomplete buffer in the language server.",
+        bad="fn f(x: ???) -> i64 { x }",
+        good="fn f(x: i64) -> i64 { x }",
+        fix="Run `zc --check <file.zc>` to inspect the underlying type diagnostic.",
+    ),
+    ErrorExplanation(
+        code="E2999",
+        title="Internal monomorphization failure (LSP analysis)",
+        category="Types & Exclusivity",
+        cause="Generic instantiation raised an unexpected error while analyzing an incomplete buffer in the language server.",
+        bad="struct Box[T] { val: T }\nfn main() -> i32 { _ := Box { val: 1 }; 0i32 }",
+        good="struct Box[T] { val: T }\nfn main() -> i32 { _ := Box[i64] { val: 1i64 }; 0i32 }",
+        fix="Provide valid generic type arguments and run `zc --check <file.zc>` for full diagnostics.",
+    ),
     # ------------------------------------------------------------------
     # E3xxx: QTT Linearity, Regions, Escaping Slices, Concurrency
     # ------------------------------------------------------------------
@@ -285,7 +345,7 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         cause="A linear (`own`) variable was used after being moved/consumed, or moved inside a loop body where multiple iterations would reuse it.",
         bad="fn f(own x: Buf) { drop(x); drop(x) }",
         good="fn f(own x: Buf) { drop(x) }",
-        fix="Consume linear resources exactly once, or pass a borrowed view (`const T[]`/`mut T[]`) instead of moving.",
+        fix="Consume linear resources exactly once, or pass a borrowed view (`const T[]`/`T[]`) instead of moving.",
     ),
     ErrorExplanation(
         code="E3002",
@@ -336,10 +396,10 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         code="E3007",
         title="Escaping slice / region lifetime violation",
         category="QTT & Regions",
-        cause="A non-owning slice (`const T[]`/`mut T[]`) or inner-region reference attempted to escape its declaring scope/region, outlive its backing buffer, or be used after `pop(...)` shrank the backing `VarArray`.",
+        cause="A non-owning slice (`const T[]`/`T[]`) or inner-region reference attempted to escape its declaring scope/region, outlive its backing buffer, or be used after `pop(...)` shrank the backing `T[..]` array.",
         bad="fn bad() -> const i64[] {\n  a: i64[4] := [1, 2, 3, 4]\n  return a[0..4]\n}",
-        good="fn good(out: mut i64[]) -> i64 {\n  out[0] = 1\n  return 1\n}",
-        fix="Never return slices to local/inner-region buffers; pass a caller-owned `mut T[]` output slice (destination-passing style) or return an owned value.",
+        good="fn good(out: i64[]) -> i64 {\n  out[0] = 1\n  return 1\n}",
+        fix="Never return slices to local/inner-region buffers; pass a caller-owned `T[]` output slice (destination-passing style) or return an owned value.",
     ),
     ErrorExplanation(
         code="E3008",
@@ -386,6 +446,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="parallel({ recv(ch) }, { send(ch, 1) }, ch)",
         fix="Avoid blocking `recv` inside nested `parallel` blocks or use `try_recv`.",
     ),
+    ErrorExplanation(
+        code="E3999",
+        title="Internal QTT/region analysis failure (LSP analysis)",
+        category="QTT & Regions",
+        cause="The QTT multiplicity and region escape analyzer raised an unexpected error on an incomplete buffer in the language server.",
+        bad="// malformed region or linear resource usage",
+        good="// well-formed region and linear bindings",
+        fix="Run `zc --check <file.zc>` to inspect the full QTT/region diagnostic.",
+    ),
     # ------------------------------------------------------------------
     # E4xxx: Storage Coloring & Strict Canonical Syntax
     # ------------------------------------------------------------------
@@ -402,10 +471,19 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         code="E4002",
         title="Deprecated legacy syntax rejected under --strict-syntax (or unknown storage hint)",
         category="Storage & Strict Syntax",
-        cause="Legacy pre-canonical syntax (`let`, `Slice<T>`, `MutSlice<T>`, `Result<T, E>`, `ptr<T>`, `match`, `break`, `continue`, `::`) was used under `--strict-syntax`, or an unknown `#[storage(...)]` hint was written.",
+        cause="Legacy pre-canonical syntax (`let`, `Slice<T>`, `MutSlice<T>`, `Result<T, E>`, `Option<T>`, `[T; N]`, `None`, `ptr<T>`, `match`, `break`, `continue`, `::`) was used under `--strict-syntax`, or an unknown `#[storage(...)]` hint was written.",
         bad="let x: Slice<i64> = arr[0..4]; match v { 0 => break, _ => continue }",
         good="x: const i64[] := arr[0..4]; switch v { 0 => stop, _ => next }",
-        fix="Run `zc fix <file.zc>` or `zc fmt` to migrate to ZC's canonical syntax (`:=`, `const T[]`, `mut T[]`, `T ! E`, `?T`, `*T`, `switch`, `stop`, `next`, `.`).",
+        fix="Run `zc fix <file.zc>` or `zc fmt` to migrate to ZC's canonical syntax (`:=`, `const T[]`, `T[]`, `T[N]`, `T ! E`, `?T`, `none`, `*T`, `switch`, `stop`, `next`, `.`).",
+    ),
+    ErrorExplanation(
+        code="E4999",
+        title="Internal storage coloring failure (LSP analysis)",
+        category="Storage & Strict Syntax",
+        cause="The storage coloring pass raised an unexpected error while analyzing an incomplete buffer in the language server.",
+        bad="// invalid storage class combination",
+        good="// valid automatic or explicit storage hints",
+        fix="Run `zc --check <file.zc>` to inspect the full storage coloring diagnostic.",
     ),
     # ------------------------------------------------------------------
     # E5xxx: AARA Stack Bounds & Farkas Disjoint-Write Verification
@@ -581,6 +659,24 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="#[sovereign]\nfn good_kernel(x: i64, n: i64, dst: i64[], src: const i64[]) -> i64 { ... }",
         fix="Remove duplicate/unknown arguments on `#[sovereign]` and restrict the signature to `i64` scalars, `i64[]` slices, and an `i64` return type.",
     ),
+    ErrorExplanation(
+        code="E5406",
+        title="Invalid holographic law / entropy event / observer attribute",
+        category="Relational & Phases",
+        cause="A `#[holographic_law(...)]`, `#[entropy_event]`, or `#[holographic_observer]` attribute was duplicated, given invalid arguments, or applied to an incompatible function signature.",
+        bad="#[holographic_law]\n#[holographic_law]\nfn bad() -> i64 { 0i64 }",
+        good="#[holographic_law(step)]\nfn evolve(x: i64) -> i64 { x + 1i64 }",
+        fix="Attach at most one valid holographic attribute matching the required signature and arguments.",
+    ),
+    ErrorExplanation(
+        code="E5407",
+        title="Invalid or duplicate `swarm wire` declaration",
+        category="Relational & Phases",
+        cause="A `swarm wire` declaration specified an unsupported transport mode or duplicated an existing `swarm wire` name.",
+        bad="swarm wire bus { payload: u64, escrow: 16, mode: invalid }",
+        good="swarm wire bus { payload: u64, escrow: 16, mode: ring }",
+        fix="Use a supported `swarm wire` mode and ensure every `swarm wire` name is unique.",
+    ),
     # ------------------------------------------------------------------
     # E55xx: Polyglot Verified ABI Bridge (`zc bridge`)
     # ------------------------------------------------------------------
@@ -628,7 +724,7 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         title="Impure or mutated-input computation rejected for rematerialization (`@virtual`)",
         category="Ultra-Memory Engine",
         cause="A computation marked `@virtual` (explicit rematerialization) is either non-deterministic/impure (reads RNG, clocks, I/O, or ambient state) or has an input buffer mutated before its last consumer use, violating Lock 1 (Purity & Immutability).",
-        bad="@virtual\nfn sample(mut src: u32[]) -> u32 { /* src mutated before last use or calls rand() */ }",
+        bad="@virtual\nfn sample(src: u32[]) -> u32 { /* src mutated before last use or calls rand() */ }",
         good="@virtual\nfn weight(src: const u32[], i: usize) -> u32 { return src[i] * 3 + 1 }",
         fix="Remove `@virtual` so the result is stored in RAM, or make the computation deterministically pure over inputs that remain immutable until the last consumer finishes.",
     ),
@@ -649,6 +745,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         bad="// catalytic borrow: dst[i] = dst[i] & mask (lossy: cleared bits cannot be recovered)",
         good="// catalytic borrow: dst[i] = dst[i] ^ tmp; ...; dst[i] = dst[i] ^ tmp (exact XOR involution)",
         fix="Restrict catalytic workspace updates to algebraically reversible operations (XOR, modular add/sub, Feistel rounds) paired with their exact inverse before releasing the borrow.",
+    ),
+    ErrorExplanation(
+        code="E5999",
+        title="Internal AARA verification failure (LSP analysis)",
+        category="AARA & Farkas",
+        cause="The AARA stack-bound verifier raised an unexpected error while analyzing an incomplete buffer in the language server.",
+        bad="// malformed stack bound or recursion pattern",
+        good="// well-formed bounded function with #[aara(deg = ...)]",
+        fix="Run `zc --check <file.zc>` to inspect the full AARA verification diagnostic.",
     ),
     # ------------------------------------------------------------------
     # E6xxx: C11 Backend & Codegen
@@ -680,6 +785,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="zc main.zc -lm",
         fix="Inspect the reported C compiler/linker message, check `-I`/`-L`/`-l` flags, or inspect `--emit-c` output.",
     ),
+    ErrorExplanation(
+        code="E6101",
+        title="Static dynamic-type lattice TypeError in lifted Python code",
+        category="Dynamic Lifting",
+        cause="The dynamic tag-set lattice proved that an operation in lifted Python code will unconditionally fail at runtime with a `TypeError` (for example, adding an `int` and a `str`, or indexing a non-container).",
+        bad='x = 1 + "hello"  # provable TypeError',
+        good='x = 1 + 2',
+        fix="Ensure operands have compatible runtime tags across all control-flow paths before lifting.",
+    ),
     # ------------------------------------------------------------------
     # Warnings
     # ------------------------------------------------------------------
@@ -709,6 +823,51 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         bad="open_cfg(path, true, false)",
         good="open_cfg(path, CfgFlags.ReadOnly)",
         fix="Replace bare boolean parameters with typed `flags`, an `enum`, or descriptive local bindings.",
+    ),
+    ErrorExplanation(
+        code="W3001",
+        title="Trivial pass-through wrapper function (`zc lean`)",
+        category="Warnings",
+        cause="A non-entry function does nothing except forward its parameters verbatim to another function.",
+        bad="fn wrap(x: i64) -> i64 { compute(x) }",
+        good="// call compute(x) directly",
+        fix="Call the target function directly or remove the redundant pass-through wrapper.",
+    ),
+    ErrorExplanation(
+        code="W3002",
+        title="Dead private function (`zc lean`)",
+        category="Warnings",
+        cause="A private (non-`pub`, non-entry) function is never called anywhere in the translation unit.",
+        bad="fn unused_helper(x: i64) -> i64 { x + 1i64 }",
+        good="pub fn api_helper(x: i64) -> i64 { x + 1i64 }",
+        fix="Delete the unused private function or mark it `pub` if it is part of the module's public API.",
+    ),
+    ErrorExplanation(
+        code="W3003",
+        title="Non-trivial function without contract, assert, or test (`zc lean`)",
+        category="Warnings",
+        cause="A function with branching, loops, or `raw {}` blocks has no `requires`/`ensures` contract, no `assert(...)`, and no `test_*` caller.",
+        bad="fn clamp(x: i64) -> i64 { if x < 0i64 { 0i64 } else { x } }",
+        good="fn clamp(x: i64) -> i64 ensures(result >= 0i64) { if x < 0i64 { 0i64 } else { x } }",
+        fix="Add a `requires(...)`/`ensures(...)` contract, an `assert(...)`, or a `test_*` unit test.",
+    ),
+    ErrorExplanation(
+        code="W3004",
+        title="Shortcut marker missing upgrade trigger (`zc lean`)",
+        category="Warnings",
+        cause="A `// shortcut: <limit>` technical-debt comment omitted the comma-separated upgrade condition explaining when the shortcut must be replaced.",
+        bad="// shortcut: fixed 64-entry table",
+        good="// shortcut: fixed 64-entry table, upgrade to dynamic hash map when entries > 48",
+        fix="Use the format `// shortcut: <limit>, <when to upgrade>`.",
+    ),
+    ErrorExplanation(
+        code="W3005",
+        title="Single-caller private helper (`zc lean --level=ultra`)",
+        category="Warnings",
+        cause="A private helper function is called from only one call site in the file.",
+        bad="fn step_once(x: i64) -> i64 { x + 1i64 }",
+        good="// inline into the single caller unless isolating real complexity",
+        fix="Inline the helper into its sole caller or keep it only if it isolates distinct complexity.",
     ),
     ErrorExplanation(
         code="W4001",

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
 import math
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     ArrayFillExpr,
@@ -47,6 +48,7 @@ from zclang.ast import (
     IdentBind,
     IdentExpr,
     IfExpr,
+    ImplBlock,
     IncrementalViewDef,
     IndexExpr,
     LetBind,
@@ -411,6 +413,66 @@ _SIMD_VEC_LANES: Dict[str, Tuple[int, str, Type]] = {
     "u32x8": (8, "uint32_t", U32_TY),
     "f32x8": (8, "float", F32_TY),
 }
+
+_SLICE_UNKNOWN_ROOT = "<unknown>"
+_SLICE_RODATA_ROOT = "<rodata>"
+
+_KNOWN_ZC_ATTRS: FrozenSet[str] = frozenset(
+    {
+        "aara",
+        "always_inline",
+        "cold",
+        "deterministic",
+        "entropy_event",
+        "entry",
+        "export",
+        "gpu_kernel",
+        "holographic_law",
+        "holographic_observer",
+        "hot",
+        "inline",
+        "link_section",
+        "memo",
+        "memo_ring",
+        "must_use",
+        "no_fuse",
+        "no_mangle",
+        "noinline",
+        "ram_budget",
+        "repr",
+        "silicon_op",
+        "sovereign",
+        "storage",
+        "test",
+        "wire",
+    }
+)
+
+_VALID_PAR_REDUCE_OPS: FrozenSet[str] = frozenset(
+    {"+", "*", "^", "min", "max", "+%", "-%", "*%", "&", "|"}
+)
+
+
+def _resolve_int_suffix(suffix: str) -> PrimTy:
+    if suffix == "usize":
+        return U64_TY
+    if suffix == "isize":
+        return I64_TY
+    return PrimTy(suffix)
+
+
+def _is_lossless_int_cast(src_ty: Optional[Type], dst_ty: Optional[Type]) -> bool:
+    """Return True iff casting `src_ty` to `dst_ty` preserves every integer value without truncation or wrap."""
+    if src_ty is None or dst_ty is None:
+        return False
+    if not is_int_type(src_ty) or not is_int_type(dst_ty):
+        return False
+    if src_ty == dst_ty:
+        return True
+    s_lo, s_hi = int_type_bounds(src_ty)
+    d_lo, d_hi = int_type_bounds(dst_ty)
+    return d_lo <= s_lo and s_hi <= d_hi
+
 
 # Explicit narrowing/safe integer conversions: name -> (mode, target_ty, is_signed, lo, hi, c_type)
 _EXPLICIT_CAST_BUILTINS: Dict[str, Tuple[str, Type, bool, int, int, str]] = {
@@ -1096,6 +1158,11 @@ class TypeChecker:
         self._used_vars: Set[int] = set()
         self._slice_alias_roots: Dict[int, str] = {}
         self._slice_alias_has_offset: Set[int] = set()
+        self._slice_alias_ranges: Dict[int, Tuple[Optional[int], Optional[int]]] = {}
+        self._tuple_slice_info: Dict[
+            int,
+            Tuple[Optional[Tuple[str, bool, Optional[Tuple[Optional[int], Optional[int]]]]], ...],
+        ] = {}
         self._missing_branch_spans: Dict[int, SourceSpan] = {}
         self._cf_diverged: bool = False
         self._cf_escaped_targets: Set[Optional[int]] = set()
@@ -1674,12 +1741,54 @@ class TypeChecker:
     # Top-level Collection & Validation
     # ------------------------------------------------------------------
 
+    def _validate_known_attrs(self, attrs: Sequence[Any], owner_desc: str) -> None:
+        """Reject unknown/misspelled `#[...]` attributes so typos like `#[ram_budgt(64)]` fail fast."""
+        for attr in attrs:
+            if attr.name not in _KNOWN_ZC_ATTRS:
+                matches = difflib.get_close_matches(attr.name, sorted(_KNOWN_ZC_ATTRS), n=1, cutoff=0.6)
+                hint = (
+                    f"did you mean `#[{matches[0]}]`?"
+                    if matches
+                    else "use a supported ZC attribute (e.g. `#[ram_budget(...)]`, `#[aara(...)]`, `#[storage(...)]`, `#[no_fuse]`, `#[deterministic]`)"
+                )
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"unknown attribute `#[{attr.name}]` on {owner_desc}",
+                    span=attr.span,
+                    hint=hint,
+                    kind="unknown_attribute",
+                    facts={"attribute": attr.name, "owner": owner_desc},
+                )
+
     def _collect_top_items(self) -> None:
         raw_enums: Dict[str, EnumDef] = {}
         raw_structs: Dict[str, StructDef] = {}
         raw_opaques: Dict[str, OpaqueDef] = {}
         raw_flags: Dict[str, FlagsDef] = {}
         seen_fn_names: Set[str] = set()
+
+        # Validate all top-level item attributes against known ZC attributes
+        for item in self.prog.items:
+            item_attrs = getattr(item, "attrs", ())
+            if item_attrs:
+                item_label = getattr(item, "name", type(item).__name__)
+                self._validate_known_attrs(item_attrs, f"`{item_label}`")
+            if isinstance(item, ImplBlock):
+                for meth in item.methods:
+                    if meth.attrs:
+                        self._validate_known_attrs(meth.attrs, f"method `{item.target_name}.{meth.name}`")
+            elif isinstance(item, ExternBlock):
+                for efn in item.fns:
+                    eattrs = getattr(efn, "attrs", ())
+                    if eattrs:
+                        self._validate_known_attrs(eattrs, f"extern function `{efn.name}`")
+            elif isinstance(item, TableDef):
+                for col in item.columns:
+                    if col.attrs:
+                        self._validate_known_attrs(col.attrs, f"column `{item.name}.{col.name}`")
+                for st_def in item.states:
+                    if st_def.attrs:
+                        self._validate_known_attrs(st_def.attrs, f"state `{item.name}.{st_def.name}`")
 
         # Detect modules that opt into module-level `pub` visibility
         for item in self.prog.items:
@@ -3828,6 +3937,9 @@ class TypeChecker:
         return self._record_expr(block, res_ty)
 
     def _check_stmt(self, stmt: Stmt) -> None:
+        stmt_attrs = getattr(stmt, "attrs", ())
+        if stmt_attrs:
+            self._validate_known_attrs(stmt_attrs, "statement")
         if isinstance(stmt, LetStmt):
             ann_ty: Optional[Type] = None
             if stmt.type_expr is not None:
@@ -3943,15 +4055,10 @@ class TypeChecker:
                 is_const_val=decl_const_val,
                 const_val=local_cval,
             )
+            self._record_slice_aliases_for_bind(stmt.bind, init_ty, stmt.init)
             if isinstance(stmt.bind, IdentBind):
                 nb = self._lookup(stmt.bind.name)
                 if nb is not None:
-                    if isinstance(init_ty, SliceTy):
-                        aroot = self._extract_slice_alias_root(stmt.init)
-                        if aroot is not None:
-                            self._slice_alias_roots[nb.var_id] = aroot
-                        if self._slice_expr_has_nonzero_offset(stmt.init):
-                            self._slice_alias_has_offset.add(nb.var_id)
                     if is_int_type(init_ty):
                         aff = self._extract_guard_affine(stmt.init)
                         if aff is not None:
@@ -4093,14 +4200,20 @@ class TypeChecker:
                 self._branch_guards.invalidate_var(binding.var_id)
                 if isinstance(binding.ty, SliceTy):
                     aroot = self._extract_slice_alias_root(stmt.value)
-                    if aroot is not None:
-                        self._slice_alias_roots[binding.var_id] = aroot
-                    else:
-                        self._slice_alias_roots.pop(binding.var_id, None)
+                    self._slice_alias_roots[binding.var_id] = (
+                        aroot if aroot is not None else _SLICE_UNKNOWN_ROOT
+                    )
                     if self._slice_expr_has_nonzero_offset(stmt.value):
                         self._slice_alias_has_offset.add(binding.var_id)
                     else:
                         self._slice_alias_has_offset.discard(binding.var_id)
+                    crng = self._extract_slice_const_range(stmt.value)
+                    if crng is not None:
+                        self._slice_alias_ranges[binding.var_id] = crng
+                    else:
+                        self._slice_alias_ranges.pop(binding.var_id, None)
+                elif isinstance(binding.ty, TupleTy):
+                    self._record_tuple_slice_info(binding.var_id, binding.ty, stmt.value)
                 if is_int_type(binding.ty):
                     aff = self._extract_guard_affine(stmt.value)
                     if aff is not None:
@@ -5139,7 +5252,7 @@ class TypeChecker:
                 return self._record_expr(expr, U8_TY)
             if expr.kind == "int":
                 if expr.suffix is not None:
-                    actual: Type = PrimTy(expr.suffix)
+                    actual: Type = _resolve_int_suffix(expr.suffix)
                     if actual != expected:
                         self._raise_type_mismatch(expected, actual, expr.span)
                     if isinstance(expr.value, int):
@@ -5184,8 +5297,8 @@ class TypeChecker:
                     span=expr.span,
                 )
             if isinstance(expr.operand, LitExpr) and expr.operand.kind == "int" and isinstance(expr.operand.value, int):
-                if expr.operand.suffix is not None and PrimTy(expr.operand.suffix) != expected:
-                    self._raise_type_mismatch(expected, PrimTy(expr.operand.suffix), expr.operand.span)
+                if expr.operand.suffix is not None and _resolve_int_suffix(expr.operand.suffix) != expected:
+                    self._raise_type_mismatch(expected, _resolve_int_suffix(expr.operand.suffix), expr.operand.span)
                 self._check_int_lit_range(-expr.operand.value, expected, expr.span)
                 self._record_expr(expr.operand, expected)
                 return self._record_expr(expr, expected)
@@ -5644,7 +5757,7 @@ class TypeChecker:
             if expr.kind == "byte":
                 return self._record_expr(expr, U8_TY)
             if expr.kind == "int":
-                ty: Type = PrimTy(expr.suffix) if expr.suffix is not None else I64_TY
+                ty: Type = _resolve_int_suffix(expr.suffix) if expr.suffix is not None else I64_TY
                 if isinstance(expr.value, int):
                     self._check_int_lit_range(expr.value, ty, expr.span)
                 return self._record_expr(expr, ty)
@@ -5849,7 +5962,7 @@ class TypeChecker:
                 return self._record_expr(expr, ot)
             if expr.op == "-":
                 if isinstance(expr.operand, LitExpr) and expr.operand.kind == "int" and isinstance(expr.operand.value, int):
-                    ot: Type = PrimTy(expr.operand.suffix) if expr.operand.suffix is not None else I64_TY
+                    ot: Type = _resolve_int_suffix(expr.operand.suffix) if expr.operand.suffix is not None else I64_TY
                     if is_unsigned_int_type(ot):
                         raise ZcError.single(
                             code="E2001",
@@ -8503,6 +8616,13 @@ class TypeChecker:
                                     },
                                 )
                         by_ref_lvalues.append((pinfo, lpath, arg.span))
+                self._check_call_borrow_exclusivity(
+                    name,
+                    finfo.fn_type,
+                    expr.args,
+                    params=finfo.params,
+                    def_span=finfo.ast_node.span,
+                )
                 for arg, pinfo in zip(expr.args, finfo.params):
                     lv_arg = arg.operand if (isinstance(arg, UnaryExpr) and arg.op == "&") else arg
                     if pinfo.by_ref and isinstance(lv_arg, IdentExpr):
@@ -8601,28 +8721,283 @@ class TypeChecker:
         self.call_targets[id(expr)] = CallTargetInfo(kind="closure", name="<closure>")
         return self._record_expr(expr, callee_ty.return_type)
 
+    @staticmethod
+    def _shift_guard_affine(
+        aff: Optional[Tuple[Optional[int], int]], delta: int
+    ) -> Optional[Tuple[Optional[int], int]]:
+        if aff is None:
+            return None
+        return (aff[0], aff[1] + delta)
+
+    def _guard_affine_le(
+        self,
+        a: Optional[Tuple[Optional[int], int]],
+        b: Optional[Tuple[Optional[int], int]],
+    ) -> bool:
+        """Return True iff affine index `a <= b` holds provably under current branch guards."""
+        if a is None or b is None:
+            return False
+        v1, o1 = a
+        v2, o2 = b
+        if v1 is None and v2 is None:
+            return o1 <= o2
+        if v1 is not None and v1 == v2:
+            return o1 <= o2
+        gs = self._branch_guards
+        if v1 is not None and v2 is None:
+            b1 = gs.const_bounds.get(v1)
+            return b1 is not None and b1[1] is not None and (b1[1] + o1) <= o2
+        if v1 is None and v2 is not None:
+            b2 = gs.const_bounds.get(v2)
+            return b2 is not None and b2[0] is not None and o1 <= (b2[0] + o2)
+        assert v1 is not None and v2 is not None
+        if o1 <= o2 and gs.is_le(v1, v2):
+            return True
+        b1 = gs.const_bounds.get(v1)
+        b2 = gs.const_bounds.get(v2)
+        if b1 is not None and b2 is not None:
+            if b1[1] is not None and b2[0] is not None and (b1[1] + o1) <= (b2[0] + o2):
+                return True
+        return False
+
+    def _slice_ranges_provably_disjoint(
+        self,
+        r1: Optional[Tuple[Optional[Tuple[Optional[int], int]], Optional[Tuple[Optional[int], int]]]],
+        r2: Optional[Tuple[Optional[Tuple[Optional[int], int]], Optional[Tuple[Optional[int], int]]]],
+    ) -> bool:
+        """Return True iff half-open ranges `[lo1, hi1)` and `[lo2, hi2)` are provably disjoint."""
+        if r1 is None or r2 is None:
+            return False
+        lo1, hi1 = r1
+        lo2, hi2 = r2
+        if self._guard_affine_le(hi1, lo2):
+            return True
+        if self._guard_affine_le(hi2, lo1):
+            return True
+        return False
+
+    def _is_pure_scalar_root(self, lpath: Optional[Tuple[Any, ...]]) -> bool:
+        """Return True iff `lpath` refers strictly to a local non-aggregate scalar variable."""
+        if lpath is None or len(lpath) != 1:
+            return False
+        b = self._lookup(str(lpath[0]))
+        if b is None:
+            return False
+        return is_scalar(b.ty)
+
+    def _extract_slice_borrow_info(
+        self, arg: Expr
+    ) -> Tuple[
+        Optional[Tuple[Any, ...]],
+        Optional[Tuple[Optional[Tuple[Optional[int], int]], Optional[Tuple[Optional[int], int]]]],
+    ]:
+        """Extract `(base_lvalue_path, half_open_range_or_None)` for a slice argument."""
+        if isinstance(arg, SubSliceExpr):
+            if isinstance(arg.target, IdentExpr):
+                b = self._lookup(arg.target.name)
+                canon = self._canonical_buffer_root(arg.target.name)
+                if canon == _SLICE_UNKNOWN_ROOT:
+                    return ((_SLICE_UNKNOWN_ROOT,), None)
+                if b is not None and b.var_id in self._slice_alias_roots:
+                    base_rng = self._slice_alias_ranges.get(b.var_id)
+                    if base_rng is not None and base_rng[0] is not None:
+                        base_off = base_rng[0]
+                        lo_a = (
+                            (None, base_off)
+                            if arg.start is None
+                            else self._shift_guard_affine(self._extract_guard_affine(arg.start), base_off)
+                        )
+                        hi_raw = None if arg.end is None else self._extract_guard_affine(arg.end)
+                        hi_a = self._shift_guard_affine(
+                            hi_raw, base_off + (1 if arg.inclusive else 0)
+                        )
+                        return ((canon,), (lo_a, hi_a))
+                    return ((canon,), None)
+                lo_a = (None, 0) if arg.start is None else self._extract_guard_affine(arg.start)
+                hi_raw = None if arg.end is None else self._extract_guard_affine(arg.end)
+                hi_a = self._shift_guard_affine(hi_raw, 1) if arg.inclusive else hi_raw
+                return ((canon,), (lo_a, hi_a))
+            if not isinstance(arg.target, SubSliceExpr):
+                root = self._extract_slice_alias_root(arg)
+                if root == _SLICE_UNKNOWN_ROOT:
+                    return ((_SLICE_UNKNOWN_ROOT,), None)
+                base_lp = self._extract_lvalue_path(arg.target)
+                if base_lp is not None:
+                    lo_a = (None, 0) if arg.start is None else self._extract_guard_affine(arg.start)
+                    hi_raw = None if arg.end is None else self._extract_guard_affine(arg.end)
+                    hi_a = self._shift_guard_affine(hi_raw, 1) if arg.inclusive else hi_raw
+                    return (base_lp, (lo_a, hi_a))
+            root = self._extract_slice_alias_root(arg)
+            cr = self._extract_slice_const_range(arg)
+            rng = (
+                (
+                    (None, cr[0]) if cr[0] is not None else None,
+                    (None, cr[1]) if cr[1] is not None else None,
+                )
+                if cr is not None
+                else None
+            )
+            return (((root,) if root is not None else (_SLICE_UNKNOWN_ROOT,)), rng)
+
+        root = self._extract_slice_alias_root(arg)
+        if root == _SLICE_UNKNOWN_ROOT:
+            return ((_SLICE_UNKNOWN_ROOT,), None)
+        cr = self._extract_slice_const_range(arg)
+        rng = (
+            (
+                (None, cr[0]) if cr[0] is not None else None,
+                (None, cr[1]) if cr[1] is not None else None,
+            )
+            if cr is not None
+            else None
+        )
+        lp = self._extract_lvalue_path(arg)
+        if lp is not None:
+            return (lp, rng)
+        return (((root,) if root is not None else (_SLICE_UNKNOWN_ROOT,)), rng)
+
+    def _borrows_may_alias(
+        self,
+        b1: Tuple[
+            str,
+            bool,
+            bool,
+            Optional[Tuple[Any, ...]],
+            Optional[Tuple[Optional[Tuple[Optional[int], int]], Optional[Tuple[Optional[int], int]]]],
+            SourceSpan,
+        ],
+        b2: Tuple[
+            str,
+            bool,
+            bool,
+            Optional[Tuple[Any, ...]],
+            Optional[Tuple[Optional[Tuple[Optional[int], int]], Optional[Tuple[Optional[int], int]]]],
+            SourceSpan,
+        ],
+    ) -> bool:
+        """Check whether two call-argument borrows `(label, is_mut, is_slice, lpath, rng, span)` may alias."""
+        _, m1, sl1, p1, r1, _ = b1
+        _, m2, sl2, p2, r2, _ = b2
+        if not m1 and not m2:
+            return False
+        c1 = self._canonical_buffer_root(str(p1[0])) if (p1 is not None and p1) else _SLICE_UNKNOWN_ROOT
+        c2 = self._canonical_buffer_root(str(p2[0])) if (p2 is not None and p2) else _SLICE_UNKNOWN_ROOT
+        if c1 == _SLICE_RODATA_ROOT or c2 == _SLICE_RODATA_ROOT:
+            return False
+        u1 = p1 is None or not p1 or c1 == _SLICE_UNKNOWN_ROOT
+        u2 = p2 is None or not p2 or c2 == _SLICE_UNKNOWN_ROOT
+        if u1 or u2:
+            # An unknown-origin slice cannot alias a pure local scalar `&x` (non-aggregate)
+            if u1 and sl1 and not sl2 and self._is_pure_scalar_root(p2):
+                return False
+            if u2 and sl2 and not sl1 and self._is_pure_scalar_root(p1):
+                return False
+            return True
+
+        assert p1 is not None and p2 is not None
+        if not sl1 and not sl2:
+            return self._lvalue_paths_may_alias(p1, p2)
+
+        if sl1 and sl2:
+            if not self._lvalue_paths_may_alias(p1, p2):
+                return False
+            if self._slice_ranges_provably_disjoint(r1, r2):
+                return False
+            return True
+
+        # One is a `by_ref` borrow and the other is a slice borrow
+        ref_p, sl_p, sl_r = (p1, p2, r2) if not sl1 else (p2, p1, r1)
+        if not self._lvalue_paths_may_alias(ref_p, sl_p):
+            return False
+        # If `ref_p` indexes into `sl_p` (`buf[idx]` vs `buf[lo..hi]`), check `[idx, idx + 1)` vs `[lo, hi)`
+        if len(ref_p) == len(sl_p) + 1 and ref_p[-1][0] in ("ic", "idyn"):
+            step = ref_p[-1]
+            idx_aff: Optional[Tuple[Optional[int], int]] = (
+                (None, int(step[1]))
+                if step[0] == "ic"
+                else (self._extract_guard_affine(step[1]) if step[1] is not None else None)
+            )
+            if idx_aff is not None:
+                ref_rng = (idx_aff, (idx_aff[0], idx_aff[1] + 1))
+                if self._slice_ranges_provably_disjoint(ref_rng, sl_r):
+                    return False
+        return True
+
+    def _check_call_borrow_exclusivity(
+        self,
+        callee_name: str,
+        fn_ty: FnTy,
+        args: Tuple[Expr, ...],
+        *,
+        params: Optional[Tuple[ParamInfo, ...]] = None,
+        def_span: Optional[SourceSpan] = None,
+    ) -> None:
+        """Enforce Law of Exclusivity (`E2012`) across all `by_ref`, mutable slice, and immutable slice args."""
+        borrows: List[
+            Tuple[
+                str,
+                bool,
+                bool,
+                Optional[Tuple[Any, ...]],
+                Optional[Tuple[Optional[Tuple[Optional[int], int]], Optional[Tuple[Optional[int], int]]]],
+                SourceSpan,
+            ]
+        ] = []
+        for idx_c, (arg_c, pty_c) in enumerate(zip(args, fn_ty.params)):
+            pinfo_c = params[idx_c] if (params is not None and idx_c < len(params)) else None
+            plabel = pinfo_c.name if pinfo_c is not None else f"#{idx_c}"
+            if pinfo_c is not None and pinfo_c.by_ref:
+                lv_c = arg_c.operand if (isinstance(arg_c, UnaryExpr) and arg_c.op == "&") else arg_c
+                borrows.append((plabel, True, False, self._extract_lvalue_path(lv_c), None, arg_c.span))
+            elif isinstance(pty_c, SliceTy):
+                lp_c, rng_c = self._extract_slice_borrow_info(arg_c)
+                borrows.append((plabel, pty_c.is_mut, True, lp_c, rng_c, arg_c.span))
+
+        for i in range(len(borrows)):
+            for j in range(i + 1, len(borrows)):
+                b1 = borrows[i]
+                b2 = borrows[j]
+                if not b1[2] and not b2[2]:
+                    # Pure `by_ref` vs `by_ref` already checked with full guard hint above
+                    continue
+                if self._borrows_may_alias(b1, b2):
+                    root_c = (
+                        str(b2[3][0])
+                        if (b2[3] is not None and b2[3])
+                        else (str(b1[3][0]) if (b1[3] is not None and b1[3]) else "<expr>")
+                    )
+                    rel: List[RelatedSpan] = [
+                        RelatedSpan(
+                            b1[5],
+                            f"first borrow of `{root_c}` passed to `{b1[0]}` here",
+                            role="conflict",
+                        )
+                    ]
+                    if def_span is not None:
+                        rel.append(RelatedSpan(def_span, f"`{callee_name}` defined here", role="definition"))
+                    raise ZcError.single(
+                        code="E2012",
+                        message=(
+                            f"Law of Exclusivity violation: mutable slice/borrow argument `{root_c}` "
+                            f"cannot alias parameter `{b1[0]}` and `{b2[0]}` of `{callee_name}` simultaneously"
+                        ),
+                        span=b2[5],
+                        hint="pass non-overlapping sub-slices (e.g. `buf[0..mid]` and `buf[mid..n]`) or distinct buffers",
+                        kind="exclusivity_violation",
+                        related=tuple(rel),
+                        facts={
+                            "root": root_c,
+                            "callee": callee_name,
+                            "first_param": b1[0],
+                            "second_param": b2[0],
+                        },
+                    )
+
     def _check_callable_mut_slice_exclusivity(
         self, callee_name: str, fn_ty: FnTy, args: Tuple[Expr, ...]
     ) -> None:
-        """Enforce Law of Exclusivity (`E2012`) on mutable slice arguments to closures/local callables."""
-        closure_mut_paths: List[Tuple[int, Optional[Tuple[Any, ...]], SourceSpan]] = []
-        for idx_c, (arg_c, pty_c) in enumerate(zip(args, fn_ty.params)):
-            if isinstance(pty_c, SliceTy) and pty_c.is_mut:
-                lv_c = arg_c.target if isinstance(arg_c, SubSliceExpr) else arg_c
-                lpath_c = self._extract_lvalue_path(lv_c)
-                for prev_idx_c, prev_path_c, _prev_span_c in closure_mut_paths:
-                    if self._lvalue_paths_may_alias(prev_path_c, lpath_c):
-                        root_c = str(lpath_c[0]) if lpath_c else "<expr>"
-                        raise ZcError.single(
-                            code="E2012",
-                            message=(
-                                f"Law of Exclusivity violation: mutable slice argument `{root_c}` "
-                                f"cannot be passed simultaneously to mutable parameters #{prev_idx_c} and #{idx_c} of `{callee_name}`"
-                            ),
-                            span=arg_c.span,
-                            kind="exclusivity_violation",
-                        )
-                closure_mut_paths.append((idx_c, lpath_c, arg_c.span))
+        """Enforce Law of Exclusivity (`E2012`) on mutable/immutable slice arguments to closures/local callables."""
+        self._check_call_borrow_exclusivity(callee_name, fn_ty, args)
 
     def _with_extern_arg(self, flag: bool, fn):  # type: ignore[no-untyped-def]
         saved = self._in_extern_arg
@@ -8811,16 +9186,20 @@ class TypeChecker:
             sub = self._eval_guard_const_int(expr.operand)
             return None if sub is None else -sub
         if isinstance(expr, CastExpr):
-            return self._eval_guard_const_int(expr.expr)
+            dst_ty = self.expr_types.get(id(expr))
+            src_ty = self.expr_types.get(id(expr.expr))
+            if _is_lossless_int_cast(src_ty, dst_ty):
+                return self._eval_guard_const_int(expr.expr)
+            return None
         if isinstance(expr, BinExpr):
             l = self._eval_guard_const_int(expr.left)
             r = self._eval_guard_const_int(expr.right)
             if l is not None and r is not None:
-                if expr.op in ("+", "+%"):
+                if expr.op == "+":
                     return l + r
-                if expr.op in ("-", "-%"):
+                if expr.op == "-":
                     return l - r
-                if expr.op in ("*", "*%"):
+                if expr.op == "*":
                     return l * r
         return None
 
@@ -8849,16 +9228,17 @@ class TypeChecker:
                 off += d
             return (vid, off)
         if isinstance(expr, CastExpr):
-            ty = self.expr_types.get(id(expr))
-            if ty is None or is_int_type(ty):
+            dst_ty = self.expr_types.get(id(expr))
+            src_ty = self.expr_types.get(id(expr.expr))
+            if _is_lossless_int_cast(src_ty, dst_ty):
                 return self._extract_guard_affine(expr.expr, _depth=_depth + 1)
             return None
-        if isinstance(expr, BinExpr) and expr.op in ("+", "-", "+%", "-%"):
+        if isinstance(expr, BinExpr) and expr.op in ("+", "-"):
             la = self._extract_guard_affine(expr.left, _depth=_depth + 1)
             ra = self._extract_guard_affine(expr.right, _depth=_depth + 1)
             if la is None or ra is None:
                 return None
-            sign = 1 if expr.op in ("+", "+%") else -1
+            sign = 1 if expr.op == "+" else -1
             if la[0] is None:
                 if sign == 1:
                     return (ra[0], la[1] + ra[1])
@@ -8955,19 +9335,23 @@ class TypeChecker:
     def _extract_linear_stride(
         self, expr: Expr
     ) -> Optional[Tuple[Optional[int], int, int]]:
-        """Extract `(var_id_or_None, stride, offset)` for `stride * v + offset`."""
+        """Extract `(var_id_or_None, stride, offset)` for `stride * v + offset` over exact integers (rejects wrapping ops)."""
         aff = self._extract_guard_affine(expr)
         if aff is not None:
             return (aff[0], 1 if aff[0] is not None else 0, aff[1])
         if isinstance(expr, CastExpr):
-            return self._extract_linear_stride(expr.expr)
+            dst_ty = self.expr_types.get(id(expr))
+            src_ty = self.expr_types.get(id(expr.expr))
+            if _is_lossless_int_cast(src_ty, dst_ty):
+                return self._extract_linear_stride(expr.expr)
+            return None
         if isinstance(expr, BinExpr):
-            if expr.op in ("+", "-", "+%", "-%"):
+            if expr.op in ("+", "-"):
                 ls = self._extract_linear_stride(expr.left)
                 rs = self._extract_linear_stride(expr.right)
                 if ls is None or rs is None:
                     return None
-                sgn = 1 if expr.op in ("+", "+%") else -1
+                sgn = 1 if expr.op == "+" else -1
                 if ls[0] is None:
                     return (rs[0], sgn * rs[1], ls[2] + sgn * rs[2])
                 if rs[0] is None:
@@ -8975,7 +9359,7 @@ class TypeChecker:
                 if ls[0] == rs[0]:
                     return (ls[0], ls[1] + sgn * rs[1], ls[2] + sgn * rs[2])
                 return None
-            if expr.op in ("*", "*%"):
+            if expr.op == "*":
                 lc = self._eval_guard_const_int(expr.left)
                 rc = self._eval_guard_const_int(expr.right)
                 if lc is not None:
@@ -9059,22 +9443,236 @@ class TypeChecker:
 
     def _canonical_buffer_root(self, name: str) -> str:
         """Resolve a slice variable name to its canonical underlying root buffer name."""
+        if name == _SLICE_UNKNOWN_ROOT:
+            return _SLICE_UNKNOWN_ROOT
         b = self._lookup(name)
         if b is not None and b.var_id in self._slice_alias_roots:
             return self._slice_alias_roots[b.var_id]
         return name
 
-    def _extract_slice_alias_root(self, expr: Expr) -> Optional[str]:
-        """Extract the canonical underlying buffer root name for a slice initializer expression."""
-        cur = expr
-        while isinstance(cur, SubSliceExpr):
-            cur = cur.target
+    def _extract_slice_alias_root(self, expr: Optional[Expr]) -> Optional[str]:
+        """Extract canonical underlying buffer root name for a slice expression (fail-closed `<unknown>`)."""
+        if expr is None:
+            return _SLICE_UNKNOWN_ROOT
+        cur: Expr = expr
+        while isinstance(cur, SubSliceExpr) or (
+            isinstance(cur, CallExpr)
+            and (
+                (
+                    isinstance(cur.callee, IdentExpr)
+                    and cur.callee.name in ("slice", "mut_slice", "as_slice", "as_mut_slice")
+                    and len(cur.args) >= 1
+                )
+                or (
+                    isinstance(cur.callee, FieldExpr)
+                    and cur.callee.field in ("slice", "mut_slice", "subslice", "as_slice", "as_mut_slice")
+                )
+            )
+        ):
+            if isinstance(cur, SubSliceExpr):
+                cur = cur.target
+            elif isinstance(cur.callee, FieldExpr):
+                cur = cur.callee.target
+            else:
+                cur = cur.args[0]
+        if isinstance(cur, BytesLitExpr) or (isinstance(cur, LitExpr) and cur.kind in ("bytes", "str", "cstr")):
+            return _SLICE_RODATA_ROOT
         if isinstance(cur, IdentExpr):
+            if cur.name in self.consts and self._lookup(cur.name) is None:
+                return _SLICE_RODATA_ROOT
             return self._canonical_buffer_root(cur.name)
+        if isinstance(cur, IfExpr):
+            if cur.else_branch is None:
+                return _SLICE_UNKNOWN_ROOT
+            if id(cur.then_block) in self.block_has_yields:
+                return _SLICE_UNKNOWN_ROOT
+            r1 = self._extract_slice_alias_root(cur.then_block.tail_expr)
+            if isinstance(cur.else_branch, Block):
+                if id(cur.else_branch) in self.block_has_yields:
+                    return _SLICE_UNKNOWN_ROOT
+                r2 = self._extract_slice_alias_root(cur.else_branch.tail_expr)
+            else:
+                r2 = self._extract_slice_alias_root(cur.else_branch)
+            if r1 is not None and r1 == r2 and r1 != _SLICE_UNKNOWN_ROOT:
+                return r1
+            return _SLICE_UNKNOWN_ROOT
+        if isinstance(cur, TernaryExpr):
+            r1 = self._extract_slice_alias_root(cur.then_expr)
+            r2 = self._extract_slice_alias_root(cur.else_expr)
+            if r1 is not None and r1 == r2 and r1 != _SLICE_UNKNOWN_ROOT:
+                return r1
+            return _SLICE_UNKNOWN_ROOT
+        if isinstance(cur, MatchExpr):
+            roots: Set[str] = set()
+            for arm in cur.arms:
+                if isinstance(arm.body, Block):
+                    if id(arm.body) in self.block_has_yields:
+                        return _SLICE_UNKNOWN_ROOT
+                    ar = self._extract_slice_alias_root(arm.body.tail_expr)
+                else:
+                    ar = self._extract_slice_alias_root(arm.body)
+                if ar is None or ar == _SLICE_UNKNOWN_ROOT:
+                    return _SLICE_UNKNOWN_ROOT
+                roots.add(ar)
+            if len(roots) == 1:
+                return next(iter(roots))
+            return _SLICE_UNKNOWN_ROOT
+        if isinstance(cur, Block):
+            if id(cur) in self.block_has_yields:
+                return _SLICE_UNKNOWN_ROOT
+            return self._extract_slice_alias_root(cur.tail_expr)
+        if isinstance(cur, TupleIndexExpr):
+            if isinstance(cur.target, TupleExpr) and 0 <= cur.index < len(cur.target.elems):
+                return self._extract_slice_alias_root(cur.target.elems[cur.index])
+            if isinstance(cur.target, IdentExpr):
+                b = self._lookup(cur.target.name)
+                if b is not None and b.var_id in self._tuple_slice_info:
+                    tinfo = self._tuple_slice_info[b.var_id]
+                    if 0 <= cur.index < len(tinfo) and tinfo[cur.index] is not None:
+                        return tinfo[cur.index][0]
+            return _SLICE_UNKNOWN_ROOT
+        if isinstance(cur, FieldExpr):
+            fty = self.expr_types.get(id(cur))
+            if isinstance(fty, SliceTy):
+                # Struct field storing a slice has opaque provenance -> fail-closed
+                return _SLICE_UNKNOWN_ROOT
+            lp = self._extract_lvalue_path(cur)
+            if lp is not None and lp:
+                base_r = self._canonical_buffer_root(str(lp[0]))
+                if base_r == _SLICE_UNKNOWN_ROOT:
+                    return _SLICE_UNKNOWN_ROOT
+                if all(st[0] == "f" for st in lp[1:]):
+                    return ".".join([base_r] + [str(st[1]) for st in lp[1:]])
+                return base_r
+            return _SLICE_UNKNOWN_ROOT
         root, _ = self._lvalue_root_and_first_index(cur)
         if root is not None:
             return self._canonical_buffer_root(root)
+        return _SLICE_UNKNOWN_ROOT
+
+    def _extract_slice_const_range(self, expr: Optional[Expr]) -> Optional[Tuple[Optional[int], Optional[int]]]:
+        """Extract constant `[lo, hi)` slice range relative to canonical root when statically known."""
+        if expr is None:
+            return None
+        if isinstance(expr, SubSliceExpr):
+            if isinstance(expr.target, IdentExpr):
+                b = self._lookup(expr.target.name)
+                if b is not None and b.var_id in self._slice_alias_roots:
+                    base_rng = self._slice_alias_ranges.get(b.var_id)
+                    if base_rng is None or base_rng[0] is None:
+                        return None
+                    base_off = base_rng[0]
+                else:
+                    base_off = 0
+            else:
+                base_rng = self._extract_slice_const_range(expr.target)
+                if base_rng is None or base_rng[0] is None:
+                    return None
+                base_off = base_rng[0]
+            lo = 0 if expr.start is None else self._eval_guard_const_int(expr.start)
+            hi = None if expr.end is None else self._eval_guard_const_int(expr.end)
+            if hi is not None and expr.inclusive:
+                hi = hi + 1
+            eff_lo = (base_off + lo) if lo is not None else None
+            eff_hi = (base_off + hi) if hi is not None else None
+            if eff_lo is None and eff_hi is None:
+                return None
+            return (eff_lo, eff_hi)
+        if isinstance(expr, IdentExpr):
+            b = self._lookup(expr.name)
+            if b is not None and b.var_id in self._slice_alias_ranges:
+                return self._slice_alias_ranges[b.var_id]
+            return None
+        if isinstance(expr, TupleIndexExpr):
+            if isinstance(expr.target, TupleExpr) and 0 <= expr.index < len(expr.target.elems):
+                return self._extract_slice_const_range(expr.target.elems[expr.index])
+            if isinstance(expr.target, IdentExpr):
+                b = self._lookup(expr.target.name)
+                if b is not None and b.var_id in self._tuple_slice_info:
+                    tinfo = self._tuple_slice_info[b.var_id]
+                    if 0 <= expr.index < len(tinfo) and tinfo[expr.index] is not None:
+                        return tinfo[expr.index][2]
         return None
+
+    def _record_tuple_slice_info(
+        self, var_id: int, tup_ty: TupleTy, init_expr: Optional[Expr]
+    ) -> None:
+        if isinstance(init_expr, TupleExpr) and len(init_expr.elems) == len(tup_ty.elems):
+            entries: List[Optional[Tuple[str, bool, Optional[Tuple[Optional[int], Optional[int]]]]]] = []
+            for el_ty, el_e in zip(tup_ty.elems, init_expr.elems):
+                if isinstance(el_ty, SliceTy):
+                    ar = self._extract_slice_alias_root(el_e) or _SLICE_UNKNOWN_ROOT
+                    hoff = self._slice_expr_has_nonzero_offset(el_e)
+                    cr = self._extract_slice_const_range(el_e)
+                    entries.append((ar, hoff, cr))
+                else:
+                    entries.append(None)
+            self._tuple_slice_info[var_id] = tuple(entries)
+            return
+        if isinstance(init_expr, IdentExpr):
+            src_b = self._lookup(init_expr.name)
+            if src_b is not None and src_b.var_id in self._tuple_slice_info:
+                self._tuple_slice_info[var_id] = self._tuple_slice_info[src_b.var_id]
+                return
+        # Opaque tuple containing slices -> mark every slice slot fail-closed `<unknown>`
+        if any(isinstance(el_ty, SliceTy) for el_ty in tup_ty.elems):
+            self._tuple_slice_info[var_id] = tuple(
+                (_SLICE_UNKNOWN_ROOT, True, None) if isinstance(el_ty, SliceTy) else None
+                for el_ty in tup_ty.elems
+            )
+        else:
+            self._tuple_slice_info.pop(var_id, None)
+
+    def _record_slice_aliases_for_bind(
+        self, bind: LetBind, bind_ty: Type, init_expr: Optional[Expr]
+    ) -> None:
+        """Propagate slice alias roots/ranges through `IdentBind` and `TupleBind` destructuring (fail-closed)."""
+        if isinstance(bind, IdentBind):
+            nb = self._lookup(bind.name)
+            if nb is None:
+                return
+            if isinstance(bind_ty, SliceTy):
+                aroot = self._extract_slice_alias_root(init_expr)
+                self._slice_alias_roots[nb.var_id] = (
+                    aroot if aroot is not None else _SLICE_UNKNOWN_ROOT
+                )
+                if init_expr is None or self._slice_expr_has_nonzero_offset(init_expr):
+                    self._slice_alias_has_offset.add(nb.var_id)
+                crng = self._extract_slice_const_range(init_expr)
+                if crng is not None:
+                    self._slice_alias_ranges[nb.var_id] = crng
+            elif isinstance(bind_ty, TupleTy):
+                self._record_tuple_slice_info(nb.var_id, bind_ty, init_expr)
+            return
+        if isinstance(bind, TupleBind) and isinstance(bind_ty, TupleTy):
+            if isinstance(init_expr, TupleExpr) and len(init_expr.elems) == len(bind.elems):
+                for sub_b, sub_ty, sub_e in zip(bind.elems, bind_ty.elems, init_expr.elems):
+                    self._record_slice_aliases_for_bind(sub_b, sub_ty, sub_e)
+                return
+            if isinstance(init_expr, IdentExpr):
+                src_b = self._lookup(init_expr.name)
+                if src_b is not None and src_b.var_id in self._tuple_slice_info:
+                    tinfo = self._tuple_slice_info[src_b.var_id]
+                    if len(tinfo) == len(bind.elems):
+                        for sub_b, sub_ty, slot in zip(bind.elems, bind_ty.elems, tinfo):
+                            if isinstance(sub_b, IdentBind) and isinstance(sub_ty, SliceTy):
+                                nb = self._lookup(sub_b.name)
+                                if nb is not None:
+                                    if slot is not None:
+                                        self._slice_alias_roots[nb.var_id] = slot[0]
+                                        if slot[1]:
+                                            self._slice_alias_has_offset.add(nb.var_id)
+                                        if slot[2] is not None:
+                                            self._slice_alias_ranges[nb.var_id] = slot[2]
+                                    else:
+                                        self._slice_alias_roots[nb.var_id] = _SLICE_UNKNOWN_ROOT
+                                        self._slice_alias_has_offset.add(nb.var_id)
+                            else:
+                                self._record_slice_aliases_for_bind(sub_b, sub_ty, None)
+                        return
+            # Opaque tuple initializer: fail-closed `<unknown>` on every slice element!
+            for sub_b, sub_ty in zip(bind.elems, bind_ty.elems):
+                self._record_slice_aliases_for_bind(sub_b, sub_ty, None)
 
     def _slice_expr_has_nonzero_offset(self, expr: Expr) -> bool:
         """Return True if a slice initializer shifts the base pointer by a non-zero or dynamic offset."""
@@ -9194,6 +9792,8 @@ class TypeChecker:
             return True
         r1 = self._canonical_buffer_root(str(p1[0]))
         r2 = self._canonical_buffer_root(str(p2[0]))
+        if r1 == _SLICE_UNKNOWN_ROOT or r2 == _SLICE_UNKNOWN_ROOT:
+            return True
         if r1 != r2:
             return False
         for s1, s2 in zip(p1[1:], p2[1:]):
@@ -9675,7 +10275,7 @@ class TypeChecker:
                         message=f"integer pattern cannot match type `{ty.pretty()}`",
                         span=pat.span,
                     )
-                if pat.suffix is not None and PrimTy(pat.suffix) != ty:
+                if pat.suffix is not None and _resolve_int_suffix(pat.suffix) != ty:
                     raise ZcError.single(
                         code="E2002",
                         message=f"integer pattern suffix `{pat.suffix}` mismatches `{ty.pretty()}`",
@@ -10020,30 +10620,30 @@ class TypeChecker:
                 return (-sub[0], -sub[1])
             return None
         if isinstance(expr, CastExpr):
-            ty = self.expr_types.get(id(expr))
-            if ty is not None and is_int_type(ty):
+            dst_ty = self.expr_types.get(id(expr))
+            src_ty = self.expr_types.get(id(expr.expr))
+            if _is_lossless_int_cast(src_ty, dst_ty):
                 return self._extract_par_affine(expr.expr, loop_var, local_affine)
             return None
         if isinstance(expr, BinExpr):
+            if expr.op in ("+%", "-%", "*%", "<<", ">>", "&", "|", "^"):
+                return None
             la = self._extract_par_affine(expr.left, loop_var, local_affine)
             ra = self._extract_par_affine(expr.right, loop_var, local_affine)
             if la is None or ra is None:
                 return None
             a1, b1 = la
             a2, b2 = ra
-            if expr.op in ("+", "+%"):
+            if expr.op == "+":
                 return (a1 + a2, b1 + b2)
-            if expr.op in ("-", "-%"):
+            if expr.op == "-":
                 return (a1 - a2, b1 - b2)
-            if expr.op in ("*", "*%"):
+            if expr.op == "*":
                 if a1 == 0:
                     return (b1 * a2, b1 * b2)
                 if a2 == 0:
                     return (a1 * b2, b1 * b2)
                 return None
-            if expr.op == "<<" and a2 == 0 and 0 <= b2 <= 62:
-                scale = 1 << b2
-                return (a1 * scale, b1 * scale)
         return None
 
     @staticmethod
@@ -10188,9 +10788,11 @@ class TypeChecker:
             if depth > 8:
                 return e
             if isinstance(e, CastExpr):
-                ty = self.expr_types.get(id(e))
-                if ty is None or is_int_type(ty):
+                dst_ty = self.expr_types.get(id(e))
+                src_ty = self.expr_types.get(id(e.expr))
+                if _is_lossless_int_cast(src_ty, dst_ty):
                     return _expand(e.expr, depth + 1)
+                return e
             if isinstance(e, IdentExpr) and e.name in local_exprs and local_exprs[e.name] is not None:
                 return _expand(local_exprs[e.name], depth + 1)  # type: ignore[arg-type]
             return e
@@ -10199,9 +10801,9 @@ class TypeChecker:
             e = _expand(e, depth)
             if depth > 12:
                 return [(sign, e)]
-            if isinstance(e, BinExpr) and e.op in ("+", "+%"):
+            if isinstance(e, BinExpr) and e.op == "+":
                 return _flatten_sum(e.left, sign, depth + 1) + _flatten_sum(e.right, sign, depth + 1)
-            if isinstance(e, BinExpr) and e.op in ("-", "-%"):
+            if isinstance(e, BinExpr) and e.op == "-":
                 return _flatten_sum(e.left, sign, depth + 1) + _flatten_sum(e.right, -sign, depth + 1)
             if isinstance(e, UnaryExpr) and e.op == "-":
                 return _flatten_sum(e.operand, -sign, depth + 1)
@@ -10290,7 +10892,7 @@ class TypeChecker:
                 if c is not None:
                     const_off += sgn * c
                     continue
-                if sgn == 1 and isinstance(t, BinExpr) and t.op in ("*", "*%"):
+                if sgn == 1 and isinstance(t, BinExpr) and t.op == "*":
                     tl = _expand(t.left)
                     tr = _expand(t.right)
                     q_side, s_side = None, None
@@ -10328,7 +10930,7 @@ class TypeChecker:
         rem_terms: List[Tuple[int, Expr]] = []
         for sgn, t in terms:
             matched_mul = False
-            if isinstance(t, BinExpr) and t.op in ("*", "*%"):
+            if isinstance(t, BinExpr) and t.op == "*":
                 tl = _expand(t.left)
                 tr = _expand(t.right)
                 la = self._extract_par_affine(tl, loop_var, local_affine)
@@ -10726,7 +11328,7 @@ class TypeChecker:
                     hi_sym is None
                     and st.inclusive
                     and isinstance(st.end, BinExpr)
-                    and st.end.op in ("-", "-%")
+                    and st.end.op == "-"
                     and isinstance(st.end.left, IdentExpr)
                     and st.end.left.name in outer_names
                     and st.end.left.name not in local_names
@@ -11699,6 +12301,17 @@ class TypeChecker:
     def _check_par_reduce_expr(
         self, expr: ParReduceExpr, *, expected: Optional[Type]
     ) -> Type:
+        if expr.op not in _VALID_PAR_REDUCE_OPS:
+            raise ZcError.single(
+                code="E5102",
+                message=(
+                    f"unsupported `par reduce({expr.op})` operator; expected one of "
+                    "`+`, `*`, `+%`, `-%`, `*%`, `&`, `|`, `^`, `min`, `max`"
+                ),
+                span=expr.span,
+                kind="par_reduce_nondeterministic",
+                facts={"op": expr.op},
+            )
         idx_ty = self._unify_numeric_pair(expr.start, expr.end)
         tile_c, halo_c = self._check_par_clause_exprs(
             expr.exec_space, expr.gpu_index, expr.tile, expr.halo, expr.threads

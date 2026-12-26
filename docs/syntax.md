@@ -79,7 +79,8 @@ For general `N`-lane permutation and bank-conflict-free / cache / crypto / DSP i
 0xFF_00         // hex
 0b1010_0101     // binary
 0o755           // octal (leading-zero `010` is a compile error: E1003)
-42u32           // typed integer suffix (`u1`..`u64`, `i1`..`i64`)
+42u32           // typed integer suffix (`u1`..`u64`, `i1`..`i64`, `usize`, `isize`)
+-42isize        // pointer-sized signed integer literal (`42usize` for unsigned)
 3.14f32         // 32-bit float (`3.14` defaults to `f64`)
 ```
 
@@ -168,7 +169,8 @@ out := 5
 | Dynamic bounded array (0 malloc) | `u8[..]`, `u8[..1024]` | Arena-backed array (`LIFO`/`Bipolar`/`Ring`/`Packed`) |
 | Structs | `struct`, `soa struct`, `packed struct`, `extern struct` | Explicit layout (see 4.2) |
 | Enum / Bitflags | `enum E: u8`, `flags F: u8` | Exact-width integer (`uint8_t`) |
-| Option | `?T` (`Some(v)`, `none`, `??`) | `{ bool is_some; T val; }` |
+| Option | `?T` (`Some(v)`, `none`, `??`) | 1-byte niche-packed `uint8_t` for `?bool` (`none = 2`), small fieldless `enum: u8` with tags in `0..=254` (`none = 255`), and nested `? ?T` while niches remain (`sizeof(?bool) == 1`); otherwise `{ T val; bool is_some; }` |
+| Type alias | `type MyInt = i64`, `pub type Exposed = Hidden` | Transparent alias (zero runtime overhead; visibility follows `pub`) |
 | Result | `T ! E` (`Ok(v)`, `Err(e)`, `?`) | `{ bool is_ok; union { T ok; E err; }; }` |
 | Opaque handle | `opaque UdpSocket` | Distinct hidden OS/C handle |
 | Raw pointer | `*u8`, `const *u8`, `*void` | `uint8_t *` (dereferenced only in `raw { ... }`) |
@@ -186,6 +188,8 @@ lut:   u8[256] := [0..4 = 0xFF, 4..=7 = 0xAA, 10 = 1, ..0]  // ranges/indices + 
 // Slices (non-owning window — bounds-checked, elided when statically proven):
 rw: u8[]       := hdr[0..4]     // read-write view `[0, 4)`, `rw.len == 4`
 ro: const u8[] := hdr[0..=3]    // inclusive read-only view (writes -> E2001)
+tail           := hdr[1..]      // open-ended slice `[1, hdr.len)` (base evaluated once)
+full           := hdr[..]       // full slice `[0, hdr.len)`
 
 // Dynamic bounded arrays (0 malloc — compiler auto-selects LIFO, Bipolar, Ring, or Packed arena):
 nums: i64[..] := [1, 2, 3]
@@ -292,8 +296,8 @@ ring.push_slot(42u32)
       fn write_bytes(s: &T, data: const u8[]) -> u32 ! i32
   }
   ```
-- **Modules & Visibility:**
-  `import "std/vmem"` imports a module. Declarations are file-private by default; prefix with `pub` to export. Accessing a private symbol from another file is `E2009`. Dot `.` is used for all member/namespace access (`Status.Ok`, `r.head`, `ring.push_slot(42)`).
+- **Modules, Aliased Imports & Visibility:**
+  `import "std/vmem"` imports a module; `import "std/io" as io` binds a qualified namespace alias (`io.stdout_write(...)`). Top-level `type` aliases (`type MyInt = i64`, `pub type Exposed = ...`) follow the same visibility rules: declarations are file-private by default; prefix with `pub` to export. Accessing a private symbol from another file is `E2009`. Dot `.` is used for all member/namespace access (`Status.Ok`, `r.head`, `ring.push_slot(42)`).
 
 ---
 
@@ -328,7 +332,7 @@ guard x > 0 else {
 
 ### 6.2 Exhaustive `switch` (No Implicit Fallthrough)
 
-Patterns support wildcards (`_`), literals, ranges (`'a'..='z'`), constructors (`Some(v)`, `none`, `Ok(v)`, `Err(e)`), and tuples. Non-exhaustive `switch` is `E2003`; unreachable arm is `W2001`.
+Patterns support wildcards (`_`), literals, or-patterns (`1 | 2 => ...`), ranges (`'a'..='z'`), constructors (`Some(v)`, `none`, `Ok(v)`, `Err(e)`), and tuples. Non-exhaustive `switch` is `E2003`; unreachable arm is `W2001`.
 
 ```zc
 switch kind {
@@ -336,7 +340,7 @@ switch kind {
         log_data()
         handle_data()
     }
-    1 => handle_ack()
+    1 | 2 => handle_ack()
     'a'..='z' => handle_ascii()
     _ => {}                          // explicitly ignore remaining cases
 }
@@ -353,6 +357,7 @@ label := switch status {
 ```zc
 for i in 0..n { ... }          // half-open [0, n)
 for i in 0..=255 { ... }       // inclusive [0, 255] (overflow-safe at type max)
+for v in arr { ... }           // direct element iteration over fixed arrays & slices (also in `comptime`)
 
 outer: for i in 0..rows {
     for j in 0..cols {

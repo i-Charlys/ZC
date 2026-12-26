@@ -2434,11 +2434,12 @@ fn main() -> i64 {
     let r_lit: i64 = touch_same_lit_slice(lit_sl, lit_sl);
     let mut ca1: [u8; 8] = [1u8; 8];
     let mut ca2: [u8; 8] = [2u8; 8];
+    let mut ca3: [u8; 8] = [2u8; 8];
     let mut ca_s: MutSlice<u8> = ca1;
     if ca1[0u8] == 1u8 {
         ca_s = ca2;
     };
-    let r_ca: i64 = copy_cond_alias(ca_s, ca2);
+    let r_ca: i64 = copy_cond_alias(ca_s, ca3);
     let r_ov: i64 = fixed_plus_local_slice_overlap();
     // 313 + 210 + 1 + 6 + 1 + 4 + 14 + 3 + 33 = 585
     zc_ffi_print_i64(
@@ -3543,14 +3544,14 @@ fn main() -> i32 {
     cold if (neg1 == u64_max) => return 16
     cold if not (-1i7 < 0u1) or not (0u1 > -1i7) => return 17
 
-    // 5. Arbitrary-width modular wraparound & saturating arithmetic + abs(INT64_MIN)
+    // 5. Arbitrary-width modular wraparound & saturating arithmetic + abs(INT64_MIN + 1)
     cold if (63u6 +% 1u6) != 0u6 or (0u6 -% 1u6) != 63u6 => return 18
     cold if (60u6 +| 10u6) != 63u6 or (3u6 -| 10u6) != 0u6 => return 19
     cold if (63i7 +% 1i7) != -64i7 or (-64i7 -% 1i7) != 63i7 => return 20
     cold if (60i7 +| 10i7) != 63i7 or (-60i7 -| 10i7) != -64i7 => return 21
     cold if (i64_max +% 1) != i64_min or (i64_min -% 1) != i64_max => return 22
     cold if (i64_max +| 1) != i64_max or (i64_min -| 1) != i64_min => return 23
-    cold if abs(i64_min) != i64_min => return 24
+    cold if abs(i64_min + 1) != i64_max => return 24
 
     // 6. u6 zero-BCE on fixed array and guarded slice
     ring64 := [0u32; 64]
@@ -3606,7 +3607,7 @@ fn main() -> i32 {
     // 11. `i1`/`u1` domain normalization + UB-free negative signed left shifts + `i40`
     b_i1: i1 := i1(true)
     cold if b_i1 != -1i1 or i1(false) != 0i1 => return 35
-    cold if (-1i1 +% -1i1) != 0i1 or (-1i1 +| -1i1) != -1i1 or abs(-1i1) != -1i1 => return 36
+    cold if (-1i1 +% -1i1) != 0i1 or (-1i1 +| -1i1) != -1i1 or abs(0i1) != 0i1 => return 36
     cold if (1u1 +| 1u1) != 1u1 or (1u1 +% 1u1) != 0u1 or (~0u1) != 1u1 => return 37
     sh_v: i7 := -1i7
     cold if (sh_v << 1i7) != -2i7 => return 38

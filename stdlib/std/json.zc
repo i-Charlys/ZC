@@ -641,6 +641,11 @@ pub fn json_parse_tape(src: const u8[], tape: &JsonTape) -> i64 ! i32 {
     Ok(i64(cnt))
 }
 
+// Canonical alias for `json_parse_tape`.
+pub fn json_parse(src: const u8[], tape: &JsonTape) -> i64 ! i32 {
+    json_parse_tape(src, &tape)
+}
+
 // O(1) structural skip over a scalar or an entire nested object/array subtree.
 pub fn json_skip_value(tape: &JsonTape, idx: i64) -> i64 {
     if idx < 0 || idx >= tape.count {
@@ -657,16 +662,135 @@ pub fn json_count_tokens(tape: &JsonTape) -> i64 {
     tape.count
 }
 
+fn json_hex_val(c: u8) -> u32 {
+    if c >= '0' && c <= '9' {
+        u32(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        u32(c - 'a') + 10u32
+    } else if c >= 'A' && c <= 'F' {
+        u32(c - 'A') + 10u32
+    } else {
+        0xFFFFFFFFu32
+    }
+}
+
 fn json_span_eq(src: const u8[], start: i64, length: i64, target: const u8[]) -> bool {
-    if length != target.len {
+    if start < 0 || length < 0 || start + length > src.len {
         return false
     }
-    for i in 0..length {
-        if src[start + i] != target[i] {
-            return false
+    si := 0i64
+    ti := 0i64
+    for _step in 0..length {
+        if si >= length {
+            stop
+        }
+        c := src[start + si]
+        if c != '\\' {
+            if ti >= target.len || c != target[ti] {
+                return false
+            }
+            si += 1
+            ti += 1
+        } else {
+            if si + 1 >= length {
+                return false
+            }
+            esc := src[start + si + 1]
+            if esc == 'u' {
+                if si + 5 >= length {
+                    return false
+                }
+                h0 := json_hex_val(src[start + si + 2])
+                h1 := json_hex_val(src[start + si + 3])
+                h2 := json_hex_val(src[start + si + 4])
+                h3 := json_hex_val(src[start + si + 5])
+                if h0 > 15u32 || h1 > 15u32 || h2 > 15u32 || h3 > 15u32 {
+                    return false
+                }
+                cp := (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+                si += 6
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 && si + 5 < length && src[start + si] == '\\' && src[start + si + 1] == 'u' {
+                    l0 := json_hex_val(src[start + si + 2])
+                    l1 := json_hex_val(src[start + si + 3])
+                    l2 := json_hex_val(src[start + si + 4])
+                    l3 := json_hex_val(src[start + si + 5])
+                    if l0 <= 15u32 && l1 <= 15u32 && l2 <= 15u32 && l3 <= 15u32 {
+                        low := (l0 << 12u32) | (l1 << 8u32) | (l2 << 4u32) | l3
+                        if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                            cp = 0x10000u32 + (((cp - 0xD800u32) << 10u32) | (low - 0xDC00u32))
+                            si += 6
+                        }
+                    }
+                }
+                if cp < 0x80u32 {
+                    if ti >= target.len || target[ti] != u8(cp) {
+                        return false
+                    }
+                    ti += 1
+                } else if cp < 0x800u32 {
+                    if ti + 1 >= target.len {
+                        return false
+                    }
+                    b0 := u8(0xC0u32 | (cp >> 6u32))
+                    b1 := u8(0x80u32 | (cp & 0x3Fu32))
+                    if target[ti] != b0 || target[ti + 1] != b1 {
+                        return false
+                    }
+                    ti += 2
+                } else if cp < 0x10000u32 {
+                    if ti + 2 >= target.len {
+                        return false
+                    }
+                    b0 := u8(0xE0u32 | (cp >> 12u32))
+                    b1 := u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32))
+                    b2 := u8(0x80u32 | (cp & 0x3Fu32))
+                    if target[ti] != b0 || target[ti + 1] != b1 || target[ti + 2] != b2 {
+                        return false
+                    }
+                    ti += 3
+                } else {
+                    if ti + 3 >= target.len {
+                        return false
+                    }
+                    b0 := u8(0xF0u32 | (cp >> 18u32))
+                    b1 := u8(0x80u32 | ((cp >> 12u32) & 0x3Fu32))
+                    b2 := u8(0x80u32 | ((cp >> 6u32) & 0x3Fu32))
+                    b3 := u8(0x80u32 | (cp & 0x3Fu32))
+                    if target[ti] != b0 || target[ti + 1] != b1 || target[ti + 2] != b2 || target[ti + 3] != b3 {
+                        return false
+                    }
+                    ti += 4
+                }
+            } else {
+                dec := 0u8
+                if esc == '\"' {
+                    dec = 0x22u8
+                } else if esc == '\\' {
+                    dec = 0x5Cu8
+                } else if esc == '/' {
+                    dec = 0x2Fu8
+                } else if esc == 'b' {
+                    dec = 0x08u8
+                } else if esc == 'f' {
+                    dec = 0x0Cu8
+                } else if esc == 'n' {
+                    dec = 0x0Au8
+                } else if esc == 'r' {
+                    dec = 0x0Du8
+                } else if esc == 't' {
+                    dec = 0x09u8
+                } else {
+                    return false
+                }
+                if ti >= target.len || dec != target[ti] {
+                    return false
+                }
+                si += 2
+                ti += 1
+            }
         }
     }
-    true
+    si == length && ti == target.len
 }
 
 // O(direct fields) object key lookup using O(1) subtree skipping.

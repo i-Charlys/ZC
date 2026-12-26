@@ -401,8 +401,9 @@ _VALID_MODES = frozenset({"bin", "lib"})
 _VALID_OPTS = frozenset({"O0", "O1", "O2", "O3"})
 _VALID_CCS = frozenset({"auto", "gcc", "clang", "clang-cl", "cl", "zig", "zig cc", "ccomp"})
 _VALID_BACKENDS = frozenset({"auto", "c11", "compcert"})
-_VALID_SIMDS = frozenset({"auto", "scalar", "sse2", "ssse3", "avx2", "neon"})
+_VALID_SIMDS = frozenset({"auto", "scalar", "sse2", "ssse3", "avx2", "avx512", "neon"})
 _VALID_SANITIZERS = frozenset({"none", "ubsan", "asan", "ubasan", "tsan"})
+_VALID_CONTRACTS = frozenset({"check", "debug", "assume", "strict"})
 
 
 @dataclass(frozen=True)
@@ -424,6 +425,9 @@ class ZcManifest:
     march: Optional[str] = None
     simd: str = "auto"
     sanitize: str = "none"
+    contracts: str = "check"
+    ram_budget: Optional[int] = None
+    tiny: bool = False
     cimport_preprocess: bool = False
     strict_syntax: bool = False
     c_sources: Tuple[str, ...] = ()
@@ -433,6 +437,10 @@ class ZcManifest:
     libs: Tuple[str, ...] = ()
     links_by_os: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     defines: Tuple[str, ...] = ()
+
+    @property
+    def build(self) -> "ZcManifest":
+        return self
 
     def c_sources_for_os(self, target_os: str) -> List[str]:
         out = list(self.c_sources)
@@ -547,18 +555,9 @@ def find_manifest(manifest_arg: Optional[str] = None, cwd: Optional[Path] = None
     )
 
 
-def load_manifest(manifest_path: Path) -> ZcManifest:
-    """Read, parse, and strictly validate a `zc.toml` manifest."""
-    mpath = manifest_path.resolve()
-    try:
-        raw_text = mpath.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise ZcError.single(
-            code="E0002",
-            message=f"cannot read manifest `{mpath}`: {exc}",
-            exit_code=EXIT_CLI_IO,
-        ) from exc
-
+def parse_manifest(raw_text: str, manifest_path: Path = Path("zc.toml")) -> ZcManifest:
+    """Parse and strictly validate a `zc.toml` manifest from TOML text."""
+    mpath = Path(manifest_path).resolve()
     try:
         data = parse_toml(raw_text)
     except Exception as exc:
@@ -674,6 +673,27 @@ def load_manifest(manifest_path: Path) -> ZcManifest:
             exit_code=EXIT_CLI_IO,
         )
 
+    contracts = _as_str(build_tbl.get("contracts"), "build.contracts", mpath, default="check") or "check"
+    if contracts not in _VALID_CONTRACTS:
+        raise ZcError.single(
+            code="E0003",
+            message=f"invalid `zc.toml` ({mpath}): `build.contracts` must be one of {sorted(_VALID_CONTRACTS)}, got `{contracts}`",
+            exit_code=EXIT_CLI_IO,
+        )
+
+    ram_budget_raw = build_tbl.get("ram_budget")
+    ram_budget: Optional[int] = None
+    if ram_budget_raw is not None:
+        if isinstance(ram_budget_raw, bool) or not isinstance(ram_budget_raw, int) or ram_budget_raw <= 0:
+            raise ZcError.single(
+                code="E0003",
+                message=f"invalid `zc.toml` ({mpath}): `build.ram_budget` must be a positive integer",
+                exit_code=EXIT_CLI_IO,
+            )
+        ram_budget = ram_budget_raw
+
+    tiny = _as_bool(build_tbl.get("tiny"), "build.tiny", mpath, default=False)
+
     cimport_preprocess = _as_bool(
         build_tbl.get("cimport_preprocess"), "build.cimport_preprocess", mpath, default=False
     )
@@ -776,6 +796,9 @@ def load_manifest(manifest_path: Path) -> ZcManifest:
         march=march,
         simd=simd,
         sanitize=sanitize,
+        contracts=contracts,
+        ram_budget=ram_budget,
+        tiny=tiny,
         cimport_preprocess=cimport_preprocess,
         strict_syntax=strict_syntax,
         c_sources=tuple(c_sources),
@@ -786,6 +809,20 @@ def load_manifest(manifest_path: Path) -> ZcManifest:
         links_by_os=tuple((k, tuple(v)) for k, v in sorted(links_by_os.items())),
         defines=tuple(defines),
     )
+
+
+def load_manifest(manifest_path: Path) -> ZcManifest:
+    """Read, parse, and strictly validate a `zc.toml` manifest."""
+    mpath = manifest_path.resolve()
+    try:
+        raw_text = mpath.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ZcError.single(
+            code="E0002",
+            message=f"cannot read manifest `{mpath}`: {exc}",
+            exit_code=EXIT_CLI_IO,
+        ) from exc
+    return parse_manifest(raw_text, mpath)
 
 
 # ---------------------------------------------------------------------------
@@ -1193,6 +1230,7 @@ def build_project(
         cimport_cc=compiler if cimport_pre else None,
         cimport_defines=manifest.defines,
         dep_tracker=dep_tracker,
+        strict_syntax=manifest.strict_syntax,
     )
     prog = monomorphize_program(prog)
     tc = check_program(prog)
@@ -1202,12 +1240,12 @@ def build_project(
         fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
     )
     sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
-    contract_rep = verify_contracts(prog, tc, strict=False)
+    contract_rep = verify_contracts(prog, tc, strict=(manifest.contracts == "strict"))
     aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
     dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
     phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
     ram_budget_rep = None
-    if extract_program_ram_budgets(prog):
+    if manifest.ram_budget is not None or extract_program_ram_budgets(prog):
         ram_budget_rep = analyze_program_mem_budget(
             prog,
             tc,
@@ -1215,6 +1253,7 @@ def build_project(
             aara,
             phase_rep=phase_rep,
             fusion_rep=fusion_rep,
+            ram_budget_override=manifest.ram_budget,
             enforce=True,
         )
 
@@ -1236,6 +1275,8 @@ def build_project(
         backend=eff_backend,
         fusion_report=fusion_rep,
         contract_report=contract_rep,
+        contracts_mode=manifest.contracts,
+        trap_assumes=(manifest.contracts == "debug" or opt == "O0" or sanitize != "none"),
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
         ram_budget_rep=ram_budget_rep,
@@ -1911,12 +1952,12 @@ def _run_single_discovered_test(
             fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
         )
         sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
-        contract_rep = verify_contracts(prog, tc, strict=False)
+        contract_rep = verify_contracts(prog, tc, strict=(manifest.contracts == "strict"))
         aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
         dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
         phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
         ram_budget_rep_t = None
-        if extract_program_ram_budgets(prog):
+        if manifest.ram_budget is not None or extract_program_ram_budgets(prog):
             ram_budget_rep_t = analyze_program_mem_budget(
                 prog,
                 tc,
@@ -1924,6 +1965,7 @@ def _run_single_discovered_test(
                 aara,
                 phase_rep=phase_rep,
                 fusion_rep=fusion_rep,
+                ram_budget_override=manifest.ram_budget,
                 enforce=True,
             )
         aara_status = f"AARA: OK ({len(aara.functions)} fns)"
@@ -1938,6 +1980,8 @@ def _run_single_discovered_test(
             backend=eff_backend,
             fusion_report=fusion_rep,
             contract_report=contract_rep,
+            contracts_mode=manifest.contracts,
+            trap_assumes=(manifest.contracts == "debug" or opt == "O0" or sanitize != "none"),
             dbsp_report=dbsp_rep,
             phase_report=phase_rep,
             ram_budget_rep=ram_budget_rep_t,

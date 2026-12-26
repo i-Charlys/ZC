@@ -2252,6 +2252,7 @@ def compile_source(
         cimport_preprocess=cimport_preprocess,
         cimport_cc=cimport_cc,
         cimport_defines=defines,
+        strict_syntax=strict_syntax,
     )
     prog = monomorphize_program(prog)
     tc = check_program(prog)
@@ -2695,6 +2696,19 @@ def compile_source(
         return EXIT_OK, c_code, analysis_dict, warnings
 
     assert out_bin is not None
+    out_path_check = Path(out_bin)
+    if (
+        not eff_lib_mode
+        and out_path_check.suffix.lower() not in (".o", ".obj", ".a", ".lib", ".so", ".dylib", ".dll")
+        and "main" not in tc.fns
+        and not eff_extra_c_files
+    ):
+        raise ZcError.single(
+            code="E2001",
+            message=f"no `fn main()` entry point defined in `{filename}`",
+            span=prog.span,
+            hint="define `fn main() -> i32 { ... }` or pass `--emit-lib` to build a library",
+        )
     try:
         if resolved_c_path is None:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="zclang_c_")
@@ -3108,18 +3122,18 @@ def _split_run_argv(raw_argv: Sequence[str]) -> Tuple[List[str], bool, List[str]
 
 def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Namespace:
     desc = (
-        "ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
-        "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
-        "`zc test`, `zc clean`, `zc verify <file.zc>`, `zc bridge <input> [--emit-rust|--emit-header|...]`, "
-        "`zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
-        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
-        "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
-        "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
-        "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
-        "`zc selfhost [verify|build|version]`, `zc lsp`, "
-        "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
-        if prog == "zc"
-        else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
+        f"ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
+        f"(commands: `{prog} doctor [--json]`, `{prog} --version`, `{prog} init`, `{prog} build`, `{prog} run [file.zc]`, "
+        f"`{prog} test`, `{prog} clean`, `{prog} verify <file.zc>`, `{prog} bridge <input> [--emit-rust|--emit-header|...]`, "
+        f"`{prog} query <file.zc> <spec>`, `{prog} inspect-fn <file.zc> <fn>`, `{prog} proof-gate <file.zc> [--strict]`, "
+        f"`{prog} diff-contracts <base.zc> <new.zc>`, `{prog} lean <file.zc>`, `{prog} arxiv <file.zc>`, `{prog} devtools <subcmd>`, "
+        f"`{prog} fmt [--check] [--stdout] <files...>`, `{prog} explain <CODE>|--list`, "
+        f"`{prog} fix <file.zc> [--dry-run]`, `{prog} holes <file.zc>`, `{prog} synth <file.zc> [--apply]`, `{prog} agent-loop <file.zc>`, "
+        f"`{prog} pack <input.json> --emit-c <out.h>`, `{prog} mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
+        f"`{prog} audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
+        f"`{prog} lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
+        f"`{prog} selfhost [verify|build|version]`, `{prog} lsp`, "
+        f"or `{prog} <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
     )
     parser = argparse.ArgumentParser(
         prog=prog,
@@ -3734,6 +3748,7 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
             csrc_dir=_repo_csrc_dir(),
             target=target_info,
             cimport_defines=ns.defines,
+            strict_syntax=ns.strict_syntax,
         )
         ast_prog = monomorphize_program(ast_prog)
         tc = check_program(ast_prog)
@@ -5006,6 +5021,7 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
             csrc_dir=_repo_csrc_dir(),
             target=target_info,
             cimport_defines=ns.defines,
+            strict_syntax=ns.strict_syntax,
         )
         ast_prog = monomorphize_program(ast_prog)
         tc = check_program(ast_prog)

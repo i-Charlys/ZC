@@ -1090,6 +1090,35 @@ fn lex_source(src: const u8[], lex: &LexBuf) {
             next
         }
 
+        // C string literal c"..."
+        if c == 'c' && i + 1 < n && src[i + 1] == '\"' {
+            i += 2
+            col += 2u32
+            for _cs2 in 0..4096 {
+                if i >= n || src[i] == '\"' {
+                    stop
+                }
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                    col += 2u32
+                } else {
+                    if src[i] == '\n' {
+                        line += 1u32
+                        col = 1u32
+                    } else {
+                        col += 1u32
+                    }
+                    i += 1
+                }
+            }
+            if i < n {
+                i += 1
+                col += 1u32
+            }
+            push_tok(&lex, TokKind.StrLit, tok_start + 1, i - tok_start - 1, tok_line, tok_col)
+            next
+        }
+
         // String literal "..."
         if c == '\"' {
             i += 1

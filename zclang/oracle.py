@@ -36,7 +36,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from zclang.aara_verifier import verify_aara_bounds
 from zclang.ast import (
+    BinExpr,
     Block,
+    CImportDecl,
+    CSourceDecl,
     CallExpr,
     ConstDef,
     ContractDecl,
@@ -44,6 +47,7 @@ from zclang.ast import (
     EnumDef,
     Expr,
     ExprStmt,
+    ExternBlock,
     FieldExpr,
     FlagsDef,
     FnDef,
@@ -52,8 +56,10 @@ from zclang.ast import (
     GhostStmt,
     IdentExpr,
     IfExpr,
+    ImplBlock,
     IncrementalViewDef,
     LetStmt,
+    LitExpr,
     MatchExpr,
     ParForStmt,
     PhaseDef,
@@ -65,6 +71,7 @@ from zclang.ast import (
     Stmt,
     StructDef,
     TableDef,
+    UnaryExpr,
     WhileStmt,
 )
 from zclang.codegen_c11 import emit_c11
@@ -151,25 +158,187 @@ def _walk_calls_in_stmt(stmt: Stmt, out: List[Tuple[str, int]]) -> None:
 
 
 def _has_raw_block(node: Any) -> bool:
+    if node is None:
+        return False
     if isinstance(node, RawBlockExpr):
         return True
-    if isinstance(node, Block):
-        return any(_has_raw_block(s) for s in node.stmts) or _has_raw_block(node.tail_expr)
-    if isinstance(node, IfExpr):
-        return (
-            _has_raw_block(node.cond)
-            or _has_raw_block(node.then_block)
-            or (node.else_branch is not None and _has_raw_block(node.else_branch))
-        )
-    if isinstance(node, (ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt)):
-        return _has_raw_block(node.body)
-    if isinstance(node, (LetStmt,)):
-        return _has_raw_block(node.init)
-    if isinstance(node, (ReturnStmt,)):
-        return _has_raw_block(node.value)
-    if isinstance(node, ExprStmt):
-        return _has_raw_block(node.expr)
+    if isinstance(node, (list, tuple)):
+        return any(_has_raw_block(item) for item in node)
+    if isinstance(node, dict):
+        return any(_has_raw_block(v) for v in node.values())
+    if dataclasses.is_dataclass(node) and not isinstance(node, type):
+        for f in dataclasses.fields(node):
+            if f.name == "span":
+                continue
+            if _has_raw_block(getattr(node, f.name)):
+                return True
     return False
+
+
+def _eval_const_bool_or_int(expr: Any) -> Any:
+    """Evaluate simple constant boolean/integer expressions for vacuous precondition detection."""
+    if isinstance(expr, LitExpr):
+        if expr.kind == "bool":
+            return bool(expr.value)
+        if expr.kind == "int":
+            return int(expr.value)
+        return None
+    if isinstance(expr, UnaryExpr):
+        v = _eval_const_bool_or_int(expr.operand)
+        if expr.op == "!" and isinstance(v, bool):
+            return not v
+        if expr.op == "-" and isinstance(v, int) and not isinstance(v, bool):
+            return -v
+        return None
+    if isinstance(expr, BinExpr):
+        lv = _eval_const_bool_or_int(expr.left)
+        rv = _eval_const_bool_or_int(expr.right)
+        if expr.op == "&&":
+            if lv is False or rv is False:
+                return False
+            if lv is True and rv is True:
+                return True
+            return None
+        if expr.op == "||":
+            if lv is True or rv is True:
+                return True
+            if lv is False and rv is False:
+                return False
+            return None
+        if isinstance(lv, int) and not isinstance(lv, bool) and isinstance(rv, int) and not isinstance(rv, bool):
+            if expr.op == "==":
+                return lv == rv
+            if expr.op == "!=":
+                return lv != rv
+            if expr.op == "<":
+                return lv < rv
+            if expr.op == "<=":
+                return lv <= rv
+            if expr.op == ">":
+                return lv > rv
+            if expr.op == ">=":
+                return lv >= rv
+            if expr.op == "+":
+                return lv + rv
+            if expr.op == "-":
+                return lv - rv
+            if expr.op == "*":
+                return lv * rv
+        if isinstance(lv, bool) and isinstance(rv, bool):
+            if expr.op == "==":
+                return lv == rv
+            if expr.op == "!=":
+                return lv != rv
+    return None
+
+
+def _flatten_conjuncts(expr: Any, out: List[Any]) -> None:
+    if isinstance(expr, BinExpr) and expr.op == "&&":
+        _flatten_conjuncts(expr.left, out)
+        _flatten_conjuncts(expr.right, out)
+    else:
+        out.append(expr)
+
+
+def _find_vacuous_preconditions(parsed: Program) -> List[Dict[str, Any]]:
+    """Detect vacuously false or contradictory constant `requires(...)` clauses."""
+    vacuous: List[Dict[str, Any]] = []
+
+    def _check_fn(fn: FnDef, display_name: str) -> None:
+        if not fn.requires:
+            return
+        conjuncts: List[Any] = []
+        for req in fn.requires:
+            _flatten_conjuncts(req, conjuncts)
+
+        bounds: Dict[str, List[Optional[int]]] = {}
+        neqs: Dict[str, Set[int]] = {}
+        bool_vals: Dict[str, bool] = {}
+
+        for c in conjuncts:
+            cv = _eval_const_bool_or_int(c)
+            if cv is False:
+                vacuous.append({
+                    "fn": display_name,
+                    "line": getattr(c, "span", fn.span).start_line,
+                    "reason": "requires clause evaluates to constant `false`",
+                })
+                return
+            if isinstance(c, IdentExpr):
+                if bool_vals.get(c.name) is False:
+                    vacuous.append({
+                        "fn": display_name,
+                        "line": c.span.start_line,
+                        "reason": f"contradictory requires clauses on `{c.name}`",
+                    })
+                    return
+                bool_vals[c.name] = True
+            elif isinstance(c, UnaryExpr) and c.op == "!" and isinstance(c.operand, IdentExpr):
+                nm = c.operand.name
+                if bool_vals.get(nm) is True:
+                    vacuous.append({
+                        "fn": display_name,
+                        "line": c.span.start_line,
+                        "reason": f"contradictory requires clauses on `{nm}`",
+                    })
+                    return
+                bool_vals[nm] = False
+            elif isinstance(c, BinExpr) and c.op in ("<", "<=", ">", ">=", "==", "!="):
+                var_name: Optional[str] = None
+                const_val: Optional[int] = None
+                op = c.op
+                rv = _eval_const_bool_or_int(c.right)
+                lv = _eval_const_bool_or_int(c.left)
+                if isinstance(c.left, IdentExpr) and isinstance(rv, int) and not isinstance(rv, bool):
+                    var_name = c.left.name
+                    const_val = rv
+                elif isinstance(c.right, IdentExpr) and isinstance(lv, int) and not isinstance(lv, bool):
+                    var_name = c.right.name
+                    const_val = lv
+                    flip = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
+                    op = flip[op]
+                if var_name is not None and const_val is not None:
+                    b = bounds.setdefault(var_name, [None, None])
+                    if op == ">":
+                        lo_new = const_val + 1
+                        b[0] = lo_new if b[0] is None else max(b[0], lo_new)
+                    elif op == ">=":
+                        b[0] = const_val if b[0] is None else max(b[0], const_val)
+                    elif op == "<":
+                        hi_new = const_val - 1
+                        b[1] = hi_new if b[1] is None else min(b[1], hi_new)
+                    elif op == "<=":
+                        b[1] = const_val if b[1] is None else min(b[1], const_val)
+                    elif op == "==":
+                        b[0] = const_val if b[0] is None else max(b[0], const_val)
+                        b[1] = const_val if b[1] is None else min(b[1], const_val)
+                    elif op == "!=":
+                        neqs.setdefault(var_name, set()).add(const_val)
+
+        for vname, (lo, hi) in bounds.items():
+            if lo is not None and hi is not None:
+                if lo > hi:
+                    vacuous.append({
+                        "fn": display_name,
+                        "line": fn.span.start_line,
+                        "reason": f"contradictory requires bounds on `{vname}` ({lo} <= {vname} <= {hi})",
+                    })
+                    return
+                if lo == hi and lo in neqs.get(vname, set()):
+                    vacuous.append({
+                        "fn": display_name,
+                        "line": fn.span.start_line,
+                        "reason": f"contradictory requires constraints `{vname} == {lo}` and `{vname} != {lo}`",
+                    })
+                    return
+
+    for item in parsed.items:
+        if isinstance(item, FnDef):
+            _check_fn(item, item.name)
+        elif isinstance(item, ImplBlock):
+            for m in item.methods:
+                _check_fn(m, f"{item.target_name}.{m.name}")
+    return vacuous
 
 
 _SHORTCUT_RE = re.compile(r"//\s*shortcut\s*:\s*(.+)$", re.IGNORECASE)
@@ -283,11 +452,12 @@ def _find_similar_fns(path: Path, prog: Program, tc: Any, term: str) -> List[Dic
 
     stdlib_dir = Path(__file__).resolve().parent.parent / "stdlib"
     if stdlib_dir.is_dir():
-        for zf in sorted(stdlib_dir.glob("*.zc")):
+        for zf in sorted(stdlib_dir.rglob("*.zc")):
             try:
                 text = zf.read_text(encoding="utf-8")
             except OSError:
                 continue
+            rel_scope = f"stdlib/{zf.relative_to(stdlib_dir).as_posix()}"
             for m in _STDLIB_FN_RE.finditer(text):
                 vis = "pub " if m.group(1) else ""
                 fname = m.group(2)
@@ -299,7 +469,7 @@ def _find_similar_fns(path: Path, prog: Program, tc: Any, term: str) -> List[Dic
                     ln = text.count("\n", 0, m.start()) + 1
                     hits.append((sc, {
                         "name": fname,
-                        "scope": f"stdlib/{zf.name}",
+                        "scope": rel_scope,
                         "line": ln,
                         "sig": sig,
                         "score": sc,
@@ -429,8 +599,8 @@ def run_lean_report(path: Path, *, level: str = "full") -> str:
         prog,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     data = _analyze_lean(path, prog, level=level)
@@ -456,8 +626,8 @@ def _compile_context(path: Path) -> Tuple[Program, Any, Any, Any, str, Dict[str,
         prog,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     prog = monomorphize_program(prog)
@@ -485,13 +655,15 @@ def _build_call_graph(prog: Program) -> Tuple[Dict[str, List[Tuple[str, int]]], 
 
 
 def _fmt_fn_sig(fn: FnDef, tc: Any) -> str:
-    finfo = tc.fns.get(fn.name)
+    finfo = tc.fns.get(fn.name) if tc is not None else None
     if finfo is not None:
         ps = ", ".join(f"{p.name}: {p.ty.pretty()}" for p in finfo.params)
         ret = finfo.return_type.pretty()
         vis = "pub " if fn.is_pub else ""
         return f"{vis}fn {fn.name}({ps}) -> {ret}"
-    return f"fn {fn.name}(...)"
+    vis = "pub " if fn.is_pub else ""
+    ps = ", ".join(p.name for p in fn.params)
+    return f"{vis}fn {fn.name}({ps})"
 
 
 def _inspect_fn_data(path: Path, fn_name: str) -> Dict[str, Any]:
@@ -549,6 +721,31 @@ def _inspect_fn_data(path: Path, fn_name: str) -> Dict[str, Any]:
 
 
 def _query_data(path: Path, spec: str) -> Dict[str, Any]:
+    if spec.startswith("similar:"):
+        term = spec.split(":", 1)[1]
+        repo_root = Path(__file__).resolve().parent.parent
+        source = path.read_text(encoding="utf-8")
+        target_info = resolve_target_info()
+        parsed = parse_source(source, filename=str(path))
+        parsed, _ = expand_imports_cimports_and_comptime(
+            parsed,
+            filename=str(path),
+            include_dirs=(),
+            stdlib_dir=repo_root / "stdlib",
+            csrc_dir=repo_root / "csrc",
+            target=target_info,
+        )
+        tc_opt: Any = None
+        try:
+            tc_opt = check_program(monomorphize_program(parsed))
+        except ZcError:
+            tc_opt = None
+        return {
+            "query": spec,
+            "file": str(path),
+            "results": _find_similar_fns(path, parsed, tc_opt, term),
+        }
+
     prog, tc, _, c_rep, _, protos, _ = _compile_context(path)
     callers, callees = _build_call_graph(prog)
 
@@ -664,8 +861,8 @@ def cmd_inspect_fn(argv: Sequence[str], *, prog: str = "zc") -> int:
     ns = ap.parse_args(list(argv))
     try:
         data = _inspect_fn_data(Path(ns.file), ns.fn_name)
-    except ZcError as exc:
-        print(str(exc), file=sys.stderr)
+    except (ZcError, OSError) as exc:
+        print(f"error[E0002]: {exc}" if isinstance(exc, OSError) else str(exc), file=sys.stderr)
         return 1
     if ns.json:
         print(json.dumps(data, indent=2))
@@ -702,8 +899,8 @@ def cmd_query(argv: Sequence[str], *, prog: str = "zc") -> int:
             data = _collect_trust_axioms(Path(ns.file))
         else:
             data = _query_data(Path(ns.file), ns.spec)
-    except ZcError as exc:
-        print(str(exc), file=sys.stderr)
+    except (ZcError, OSError) as exc:
+        print(f"error[E0002]: {exc}" if isinstance(exc, OSError) else str(exc), file=sys.stderr)
         return 1
     if ns.json:
         print(json.dumps(data, indent=2))
@@ -782,13 +979,13 @@ def cmd_lean(argv: Sequence[str], *, prog: str = "zc") -> int:
             parsed,
             filename=str(path),
             include_dirs=(),
-            stdlib_dir=str(repo_root / "stdlib"),
-            csrc_dir=str(repo_root / "csrc"),
+            stdlib_dir=repo_root / "stdlib",
+            csrc_dir=repo_root / "csrc",
             target=target_info,
         )
         data = _analyze_lean(path, parsed, level=ns.level)
-    except ZcError as exc:
-        print(str(exc), file=sys.stderr)
+    except (ZcError, OSError) as exc:
+        print(f"error[E0002]: {exc}" if isinstance(exc, OSError) else str(exc), file=sys.stderr)
         return 1
     if ns.json:
         print(json.dumps(data, indent=2))
@@ -817,8 +1014,8 @@ def cmd_arxiv(argv: Sequence[str], *, prog: str = "zc") -> int:
             parsed,
             filename=str(path),
             include_dirs=(),
-            stdlib_dir=str(repo_root / "stdlib"),
-            csrc_dir=str(repo_root / "csrc"),
+            stdlib_dir=repo_root / "stdlib",
+            csrc_dir=repo_root / "csrc",
             target=target_info,
         )
         facts = [
@@ -831,8 +1028,8 @@ def cmd_arxiv(argv: Sequence[str], *, prog: str = "zc") -> int:
             "super_facts": facts,
             "grammar": grammar,
         }
-    except ZcError as exc:
-        print(str(exc), file=sys.stderr)
+    except (ZcError, OSError) as exc:
+        print(f"error[E0002]: {exc}" if isinstance(exc, OSError) else str(exc), file=sys.stderr)
         return 1
     if ns.json:
         print(json.dumps(data, indent=2))
@@ -849,30 +1046,63 @@ def _collect_trust_axioms(path: Path) -> Dict[str, Any]:
     repo_root = Path(__file__).resolve().parent.parent
     source = path.read_text(encoding="utf-8")
     target_info = resolve_target_info()
-    parsed = parse_source(source, filename=str(path))
+    raw_parsed = parse_source(source, filename=str(path))
     parsed, _ = expand_imports_cimports_and_comptime(
-        parsed,
+        raw_parsed,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     raw_blocks: List[Dict[str, Any]] = []
     extern_fns: List[Dict[str, Any]] = []
+    seen_extern: Set[Tuple[str, int]] = set()
     total_fns = 0
     contracted_fns = 0
+
+    def _add_extern(name: str, line: int, abi: str) -> None:
+        key = (name, line)
+        if key not in seen_extern:
+            seen_extern.add(key)
+            extern_fns.append({"fn": name, "line": line, "abi": abi})
+
+    for item in raw_parsed.items:
+        if isinstance(item, CImportDecl):
+            _add_extern(f'cimport "{item.path}"', item.span.start_line, "C")
+        elif isinstance(item, CSourceDecl):
+            _add_extern(f'csource "{item.path}"', item.span.start_line, "C")
+
+    for hdr in parsed.cimport_headers:
+        if not any(e["fn"] == f'cimport "{hdr}"' for e in extern_fns):
+            _add_extern(f'cimport "{hdr}"', 0, "C")
+    for csrc in parsed.csource_files:
+        if not any(e["fn"] == f'csource "{csrc}"' for e in extern_fns):
+            _add_extern(f'csource "{csrc}"', 0, "C")
+
     for item in parsed.items:
         if isinstance(item, FnDef):
             total_fns += 1
             if item.requires or item.ensures:
                 contracted_fns += 1
             if item.extern_abi:
-                extern_fns.append({"fn": item.name, "line": item.span.start_line, "abi": item.extern_abi})
-            elif _has_raw_block(item.body):
+                _add_extern(item.name, item.span.start_line, item.extern_abi)
+            if _has_raw_block(item.body):
                 raw_blocks.append({"fn": item.name, "line": item.span.start_line})
-        elif type(item).__name__ == "ExternFnDecl":
-            extern_fns.append({"fn": getattr(item, "name", "?"), "line": item.span.start_line, "abi": getattr(item, "abi", "C")})
+        elif isinstance(item, ExternBlock):
+            abi = item.abi or "C"
+            for efn in item.fns:
+                _add_extern(efn.name, efn.span.start_line, abi)
+        elif isinstance(item, ImplBlock):
+            for m in item.methods:
+                total_fns += 1
+                m_name = f"{item.target_name}.{m.name}"
+                if m.requires or m.ensures:
+                    contracted_fns += 1
+                if m.extern_abi:
+                    _add_extern(m_name, m.span.start_line, m.extern_abi)
+                if _has_raw_block(m.body):
+                    raw_blocks.append({"fn": m_name, "line": m.span.start_line})
 
     shortcuts = _scan_shortcuts(path)
     missing_triggers = [s for s in shortcuts if s["missing_trigger"]]
@@ -897,8 +1127,8 @@ def _load_parsed_for_contracts(path: Path) -> Tuple[str, Program]:
         parsed,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     return source, parsed
@@ -962,13 +1192,28 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
     dup_fns: List[str] = []
     seen_fns: Set[str] = set()
     for item in parsed.items:
+        if isinstance(item, ExternBlock):
+            for efn in item.fns:
+                if efn.name in seen_fns:
+                    dup_fns.append(efn.name)
+                seen_fns.add(efn.name)
+                top_defs[efn.name] = efn
+            continue
+        if isinstance(item, ImplBlock):
+            for m in item.methods:
+                m_nm = f"{item.target_name}.{m.name}"
+                if m_nm in seen_fns:
+                    dup_fns.append(m_nm)
+                seen_fns.add(m_nm)
+                top_defs[m_nm] = m
+            continue
         nm = getattr(item, "name", None)
         if isinstance(nm, str) and nm:
-            if isinstance(item, FnDef) or type(item).__name__ == "ExternFnDecl":
+            if isinstance(item, FnDef):
                 if nm in seen_fns:
                     dup_fns.append(nm)
                 seen_fns.add(nm)
-            if type(item).__name__ in ("ConstDef", "ConstDecl", "StructDef", "EnumDef", "FlagsDef", "FnDef", "ExternFnDecl", "ContractDef", "TypeAlias", "TypeAliasDef"):
+            if type(item).__name__ in ("ConstDef", "ConstDecl", "StructDef", "EnumDef", "FlagsDef", "FnDef", "ContractDef", "TypeAlias", "TypeAliasDef"):
                 top_defs[nm] = item
 
     def _transitive_hash(fdef: Any, raw_params: Any, raw_ret: Any, raw_reqs: Any, raw_enss: Any) -> Tuple[str, List[str]]:
@@ -1000,61 +1245,96 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
         blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(blob).hexdigest(), sorted(closure_nodes.keys())
 
+    def _record_fn_snap(item: FnDef, snap_name: str) -> None:
+        params = [
+            f"{p.name}: {_canonical_slice_lines(lines, p.type_expr.span.start_line, p.type_expr.span.end_line)}"
+            if getattr(p, "type_expr", None) is not None and getattr(p.type_expr, "span", None) is not None
+            else p.name
+            for p in item.params
+        ]
+        reqs = [
+            _canonical_slice_lines(lines, r.span.start_line, r.span.end_line)
+            for r in item.requires
+        ]
+        enss = [
+            _canonical_slice_lines(lines, e.span.start_line, e.span.end_line)
+            for e in item.ensures
+        ]
+        t_hash, t_deps = _transitive_hash(
+            item,
+            item.params,
+            item.return_type,
+            item.requires,
+            item.ensures,
+        )
+        snap[snap_name] = {
+            "is_pub": bool(item.is_pub),
+            "line": item.span.start_line,
+            "params": params,
+            "ret": _canonical_slice_lines(lines, item.return_type.span.start_line, item.return_type.span.end_line)
+            if item.return_type is not None and getattr(item.return_type, "span", None) is not None
+            else "",
+            "requires": reqs,
+            "ensures": enss,
+            "uses_raw": _has_raw_block(item.body),
+            "extern_abi": item.extern_abi or "",
+            "transitive_hash": t_hash,
+            "transitive_deps": t_deps,
+            "duplicate_fn": snap_name in dup_fns,
+        }
+
     snap: Dict[str, Dict[str, Any]] = {}
     for item in parsed.items:
         if isinstance(item, FnDef):
-            params = [
-                f"{p.name}: {_canonical_slice_lines(lines, p.type_expr.span.start_line, p.type_expr.span.end_line)}"
-                if getattr(p, "type_expr", None) is not None and getattr(p.type_expr, "span", None) is not None
-                else p.name
-                for p in item.params
-            ]
-            reqs = [
-                _canonical_slice_lines(lines, r.span.start_line, r.span.end_line)
-                for r in item.requires
-            ]
-            enss = [
-                _canonical_slice_lines(lines, e.span.start_line, e.span.end_line)
-                for e in item.ensures
-            ]
-            t_hash, t_deps = _transitive_hash(
-                item,
-                item.params,
-                item.return_type,
-                item.requires,
-                item.ensures,
-            )
-            snap[item.name] = {
-                "is_pub": bool(item.is_pub),
-                "line": item.span.start_line,
-                "params": params,
-                "ret": _canonical_slice_lines(lines, item.return_type.span.start_line, item.return_type.span.end_line)
-                if item.return_type is not None and getattr(item.return_type, "span", None) is not None
-                else "",
-                "requires": reqs,
-                "ensures": enss,
-                "uses_raw": _has_raw_block(item.body),
-                "extern_abi": item.extern_abi or "",
-                "transitive_hash": t_hash,
-                "transitive_deps": t_deps,
-                "duplicate_fn": item.name in dup_fns,
-            }
-        elif type(item).__name__ == "ExternFnDecl":
-            nm = getattr(item, "name", "?")
-            t_hash, t_deps = _transitive_hash(item, getattr(item, "params", ()), getattr(item, "return_type", None), (), ())
-            snap[nm] = {
-                "is_pub": True,
-                "line": item.span.start_line,
-                "params": [],
-                "ret": "",
-                "requires": [],
-                "ensures": [],
-                "uses_raw": False,
-                "extern_abi": getattr(item, "abi", "C") or "C",
-                "transitive_hash": t_hash,
-                "transitive_deps": t_deps,
-                "duplicate_fn": nm in dup_fns,
-            }
+            _record_fn_snap(item, item.name)
+        elif isinstance(item, ImplBlock):
+            for m in item.methods:
+                _record_fn_snap(m, f"{item.target_name}.{m.name}")
+        elif isinstance(item, ExternBlock):
+            abi = item.abi or "C"
+            for efn in item.fns:
+                t_hash, t_deps = _transitive_hash(efn, efn.params, efn.return_type, (), ())
+                snap[efn.name] = {
+                    "is_pub": True,
+                    "line": efn.span.start_line,
+                    "params": [p.name for p in efn.params],
+                    "ret": "",
+                    "requires": [],
+                    "ensures": [],
+                    "uses_raw": False,
+                    "extern_abi": abi,
+                    "transitive_hash": t_hash,
+                    "transitive_deps": t_deps,
+                    "duplicate_fn": efn.name in dup_fns,
+                }
+    for hdr in parsed.cimport_headers:
+        snap[f"__cimport__:{hdr}"] = {
+            "is_pub": True,
+            "line": 0,
+            "params": [],
+            "ret": "",
+            "requires": [],
+            "ensures": [],
+            "uses_raw": False,
+            "extern_abi": "C",
+            "transitive_hash": hashlib.sha256(hdr.encode("utf-8")).hexdigest(),
+            "transitive_deps": [],
+            "duplicate_fn": False,
+        }
+    for csrc in parsed.csource_files:
+        snap[f"__csource__:{csrc}"] = {
+            "is_pub": True,
+            "line": 0,
+            "params": [],
+            "ret": "",
+            "requires": [],
+            "ensures": [],
+            "uses_raw": False,
+            "extern_abi": "C",
+            "transitive_hash": hashlib.sha256(csrc.encode("utf-8")).hexdigest(),
+            "transitive_deps": [],
+            "duplicate_fn": False,
+        }
     return snap
 
 
@@ -1166,16 +1446,18 @@ def cmd_proof_gate(argv: Sequence[str], *, prog: str = "zc") -> int:
     try:
         parsed, tc, aara, c_rep, _, _, _ = _compile_context(path)
         trust = _collect_trust_axioms(path)
-    except ZcError as exc:
+        vacuous = _find_vacuous_preconditions(parsed)
+    except (ZcError, OSError) as exc:
+        err_msg = f"error[E0002]: {exc}" if isinstance(exc, OSError) else str(exc)
         if ns.json:
             print(json.dumps({
                 "file": str(path),
                 "ok": False,
                 "strict": bool(ns.strict),
-                "error": str(exc),
+                "error": err_msg,
             }, indent=2))
         else:
-            print(str(exc), file=sys.stderr)
+            print(err_msg, file=sys.stderr)
         return 1
 
     obligations: List[Dict[str, Any]] = []
@@ -1212,6 +1494,8 @@ def cmd_proof_gate(argv: Sequence[str], *, prog: str = "zc") -> int:
     if violated_count > 0:
         blocking.append(f"{violated_count} violated contract obligation(s)")
     if ns.strict:
+        if vacuous:
+            blocking.append(f"{len(vacuous)} vacuous/unsatisfiable requires(...) precondition(s)")
         if runtime_count > 0:
             blocking.append(f"{runtime_count} unproved obligation(s) falling back to runtime checks")
         if trust["raw_blocks"] and not ns.allow_raw:
@@ -1233,12 +1517,14 @@ def cmd_proof_gate(argv: Sequence[str], *, prog: str = "zc") -> int:
             "proved": proved_count,
             "runtime_checked": runtime_count,
             "violated": violated_count,
+            "vacuous_preconditions": len(vacuous),
             "raw_blocks": len(trust["raw_blocks"]),
             "extern_fns": len(trust["extern_fns"]),
             "missing_triggers": len(trust["missing_triggers"]),
             "uncontracted_nontrivial": len(uncontracted),
         },
         "obligations": obligations,
+        "vacuous_preconditions": vacuous,
         "axioms": {
             "raw_blocks": trust["raw_blocks"],
             "extern_fns": trust["extern_fns"],
@@ -1283,8 +1569,8 @@ def cmd_diff_contracts(argv: Sequence[str], *, prog: str = "zc") -> int:
     try:
         base_snap = _extract_fn_spec_snapshot(base_path)
         new_snap = _extract_fn_spec_snapshot(new_path)
-    except ZcError as exc:
-        print(str(exc), file=sys.stderr)
+    except (ZcError, OSError) as exc:
+        print(f"error[E0002]: {exc}" if isinstance(exc, OSError) else str(exc), file=sys.stderr)
         return 1
 
     violations = _diff_contract_snapshots(base_snap, new_snap)

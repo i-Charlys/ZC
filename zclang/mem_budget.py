@@ -19,20 +19,49 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.ast import (
+    ArrayFillExpr,
+    ArrayLitExpr,
+    ArrayRepeatExpr,
+    AssignStmt,
+    BinExpr,
     Block,
+    BlockYieldStmt,
+    CallExpr,
+    CastExpr,
+    ChainedCmpExpr,
+    ClosureExpr,
+    DeferStmt,
     Expr,
+    ExprStmt,
+    FieldExpr,
     FnDef,
+    ForEachStmt,
     ForStmt,
+    GhostStmt,
     IdentBind,
     IfExpr,
     ImplBlock,
+    IndexExpr,
+    LetBind,
     LetStmt,
     MatchExpr,
     ParForStmt,
+    ParReduceExpr,
+    ParallelExpr,
     Program,
+    RangeExpr,
     RawBlockExpr,
     RegionExpr,
+    ReturnStmt,
     Stmt,
+    StructLitExpr,
+    SubSliceExpr,
+    TernaryExpr,
+    TryExpr,
+    TupleBind,
+    TupleExpr,
+    TupleIndexExpr,
+    UnaryExpr,
     WhileStmt,
 )
 from zclang.errors import EXIT_AARA, Diagnostic, SourceSpan, ZcError
@@ -2131,23 +2160,6 @@ def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, S
     """Collect local variable names bound to `FixedArrayTy` per function."""
     result: Dict[str, Set[str]] = {}
 
-    def _walk_expr(fn_name: str, expr: Optional[Expr]) -> None:
-        if expr is None:
-            return
-        if isinstance(expr, Block):
-            for st in expr.stmts:
-                _walk_stmt(fn_name, st)
-            _walk_expr(fn_name, expr.tail_expr)
-        elif isinstance(expr, (RegionExpr, RawBlockExpr)):
-            _walk_expr(fn_name, expr.body)
-        elif isinstance(expr, IfExpr):
-            _walk_expr(fn_name, expr.then_block)
-            if expr.else_branch is not None:
-                _walk_expr(fn_name, expr.else_branch)
-        elif isinstance(expr, MatchExpr):
-            for arm in expr.arms:
-                _walk_expr(fn_name, arm.body)
-
     def _type_contains_fixed_array(ty: Optional[Type]) -> bool:
         if ty is None:
             return False
@@ -2159,15 +2171,119 @@ def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, S
             return any(_type_contains_fixed_array(f.ty) for f in tc.structs[ty.name].fields)
         return False
 
+    def _walk_bind(fn_name: str, bind: LetBind) -> None:
+        if isinstance(bind, IdentBind):
+            bty = tc.bind_types.get(id(bind))
+            if _type_contains_fixed_array(bty):
+                result.setdefault(fn_name, set()).add(bind.name)
+        elif isinstance(bind, TupleBind):
+            for el in bind.elems:
+                _walk_bind(fn_name, el)
+
+    def _walk_expr(fn_name: str, expr: Optional[Expr]) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, Block):
+            for st in expr.stmts:
+                _walk_stmt(fn_name, st)
+            _walk_expr(fn_name, expr.tail_expr)
+        elif isinstance(expr, (RegionExpr, RawBlockExpr)):
+            _walk_expr(fn_name, expr.body)
+        elif isinstance(expr, IfExpr):
+            for ci in expr.cond_inits:
+                if ci.kind == "decl":
+                    bty = tc.bind_types.get(id(ci))
+                    if _type_contains_fixed_array(bty):
+                        result.setdefault(fn_name, set()).add(ci.name)
+                _walk_expr(fn_name, ci.init)
+            _walk_expr(fn_name, expr.cond)
+            _walk_expr(fn_name, expr.then_block)
+            if expr.else_branch is not None:
+                _walk_expr(fn_name, expr.else_branch)
+        elif isinstance(expr, MatchExpr):
+            _walk_expr(fn_name, expr.scrutinee)
+            for arm in expr.arms:
+                _walk_expr(fn_name, arm.body)
+        elif isinstance(expr, TernaryExpr):
+            _walk_expr(fn_name, expr.cond)
+            _walk_expr(fn_name, expr.then_expr)
+            _walk_expr(fn_name, expr.else_expr)
+        elif isinstance(expr, BinExpr):
+            _walk_expr(fn_name, expr.left)
+            _walk_expr(fn_name, expr.right)
+        elif isinstance(expr, ChainedCmpExpr):
+            for opnd in expr.operands:
+                _walk_expr(fn_name, opnd)
+        elif isinstance(expr, UnaryExpr):
+            _walk_expr(fn_name, expr.operand)
+        elif isinstance(expr, (CastExpr, TryExpr)):
+            _walk_expr(fn_name, expr.expr)
+        elif isinstance(expr, CallExpr):
+            _walk_expr(fn_name, expr.callee)
+            for a in expr.args:
+                _walk_expr(fn_name, a)
+        elif isinstance(expr, (FieldExpr, TupleIndexExpr)):
+            _walk_expr(fn_name, expr.target)
+        elif isinstance(expr, IndexExpr):
+            _walk_expr(fn_name, expr.target)
+            _walk_expr(fn_name, expr.index)
+        elif isinstance(expr, SubSliceExpr):
+            _walk_expr(fn_name, expr.target)
+            _walk_expr(fn_name, expr.start)
+            _walk_expr(fn_name, expr.end)
+        elif isinstance(expr, RangeExpr):
+            _walk_expr(fn_name, expr.start)
+            _walk_expr(fn_name, expr.end)
+        elif isinstance(expr, (TupleExpr, ArrayLitExpr)):
+            for el in expr.elems:
+                _walk_expr(fn_name, el)
+        elif isinstance(expr, StructLitExpr):
+            for _, fexpr in expr.fields:
+                _walk_expr(fn_name, fexpr)
+        elif isinstance(expr, ArrayRepeatExpr):
+            _walk_expr(fn_name, expr.value)
+        elif isinstance(expr, ArrayFillExpr):
+            _walk_expr(fn_name, expr.count)
+            _walk_expr(fn_name, expr.value)
+        elif isinstance(expr, ClosureExpr):
+            _walk_expr(fn_name, expr.body)
+        elif isinstance(expr, ParReduceExpr):
+            _walk_expr(fn_name, expr.start)
+            _walk_expr(fn_name, expr.end)
+            _walk_expr(fn_name, expr.body)
+        elif isinstance(expr, ParallelExpr):
+            _walk_expr(fn_name, expr.left)
+            _walk_expr(fn_name, expr.right)
+
     def _walk_stmt(fn_name: str, stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
-            if isinstance(stmt.bind, IdentBind):
-                bty = tc.bind_types.get(id(stmt.bind))
-                if _type_contains_fixed_array(bty):
-                    result.setdefault(fn_name, set()).add(stmt.bind.name)
+            _walk_bind(fn_name, stmt.bind)
             if stmt.init is not None:
                 _walk_expr(fn_name, stmt.init)
-        elif isinstance(stmt, (ForStmt, ParForStmt, WhileStmt)):
+        elif isinstance(stmt, ExprStmt):
+            _walk_expr(fn_name, stmt.expr)
+        elif isinstance(stmt, AssignStmt):
+            _walk_expr(fn_name, stmt.target)
+            _walk_expr(fn_name, stmt.value)
+        elif isinstance(stmt, (ReturnStmt, BlockYieldStmt)):
+            _walk_expr(fn_name, stmt.value)
+        elif isinstance(stmt, WhileStmt):
+            for ci in stmt.cond_inits:
+                if ci.kind == "decl":
+                    bty = tc.bind_types.get(id(ci))
+                    if _type_contains_fixed_array(bty):
+                        result.setdefault(fn_name, set()).add(ci.name)
+                _walk_expr(fn_name, ci.init)
+            _walk_expr(fn_name, stmt.cond)
+            _walk_expr(fn_name, stmt.body)
+        elif isinstance(stmt, (ForStmt, ParForStmt)):
+            _walk_expr(fn_name, stmt.start)
+            _walk_expr(fn_name, stmt.end)
+            _walk_expr(fn_name, stmt.body)
+        elif isinstance(stmt, ForEachStmt):
+            _walk_expr(fn_name, stmt.iterable)
+            _walk_expr(fn_name, stmt.body)
+        elif isinstance(stmt, (DeferStmt, GhostStmt)):
             _walk_expr(fn_name, stmt.body)
 
     for item in prog.items:

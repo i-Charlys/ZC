@@ -2081,18 +2081,7 @@ class _QttRegionAnalyzer:
             )
 
         if isinstance(expr, TernaryExpr):
-            self._analyze_expr(expr.cond, cur_reg=cur_reg, consume=True)
-            r1 = self._analyze_expr(expr.then_expr, cur_reg=cur_reg, consume=True)
-            r2 = self._analyze_expr(expr.else_expr, cur_reg=cur_reg, consume=True)
-            return _ExprResult(
-                reg=max(r1.reg, r2.reg),
-                mult=Mult.MANY,
-                is_strict_linear=False,
-                is_region_resource=r1.is_region_resource or r2.is_region_resource,
-                captures_inner_reg=max(r1.captures_inner_reg, r2.captures_inner_reg),
-                borrow_scope_depth=max(r1.borrow_scope_depth, r2.borrow_scope_depth),
-                captures_inner_scope=max(r1.captures_inner_scope, r2.captures_inner_scope),
-            )
+            return self._analyze_ternary_expr(expr, cur_reg=cur_reg, allow_hoist=allow_hoist)
 
         if isinstance(expr, SizeofExpr):
             return _ExprResult(
@@ -2289,6 +2278,103 @@ class _QttRegionAnalyzer:
                     span=ci.span,
                     init_res=res,
                 )
+
+    def _analyze_ternary_expr(
+        self, expr: TernaryExpr, *, cur_reg: int, allow_hoist: bool
+    ) -> _ExprResult:
+        self._analyze_expr(expr.cond, cur_reg=cur_reg, consume=True)
+        snap = self._snapshot_rem()
+        borrow_snap = self._snapshot_slice_borrows()
+
+        then_ret = self._expr_always_returns(expr.then_expr)
+        r1 = self._analyze_expr(
+            expr.then_expr, cur_reg=cur_reg, consume=True, allow_hoist=allow_hoist
+        )
+        then_after = self._snapshot_rem()
+        then_borrows = self._snapshot_slice_borrows()
+
+        self._restore_rem(snap)
+        self._restore_slice_borrows(borrow_snap)
+
+        else_ret = self._expr_always_returns(expr.else_expr)
+        r2 = self._analyze_expr(
+            expr.else_expr, cur_reg=cur_reg, consume=True, allow_hoist=allow_hoist
+        )
+        else_after = self._snapshot_rem()
+        else_borrows = self._snapshot_slice_borrows()
+
+        if not then_ret and not else_ret:
+            for vid, _prev_m in snap.items():
+                if then_after[vid] != else_after[vid]:
+                    st = self._all_vars[vid]
+                    if st.is_strict_linear or st.is_region_resource:
+                        raise ZcError.single(
+                            code="E3005",
+                            message=f"inconsistent linear consumption of `{st.name}` across ternary `? :` branches",
+                            span=expr.span,
+                            kind="linear_branch_mismatch",
+                            related=(
+                                RelatedSpan(
+                                    st.span,
+                                    f"linear resource `{st.name}` declared here",
+                                    role="definition",
+                                ),
+                            ),
+                            facts={"variable": st.name, "function": self._fn_name},
+                        )
+            self._restore_rem(then_after)
+            self._merge_slice_borrows((then_borrows, else_borrows))
+        elif then_ret and not else_ret:
+            self._restore_rem(else_after)
+            self._restore_slice_borrows(else_borrows)
+        elif else_ret and not then_ret:
+            self._restore_rem(then_after)
+            self._restore_slice_borrows(then_borrows)
+
+        live_branches: List[_ExprResult] = []
+        if not then_ret:
+            live_branches.append(r1)
+        if not else_ret:
+            live_branches.append(r2)
+
+        merged_sources: List[int] = []
+        for br in live_branches:
+            if br.source_var_ids:
+                merged_sources.extend(br.source_var_ids)
+            elif br.source_var_id is not None:
+                merged_sources.append(br.source_var_id)
+
+        is_strict = r1.is_strict_linear or r2.is_strict_linear
+        is_res = r1.is_region_resource or r2.is_region_resource
+        chan_mpsc = any(br.chan_is_mpsc for br in live_branches)
+        chan_prods = (
+            live_branches[0].chan_producers
+            if live_branches
+            and all(br.chan_producers == live_branches[0].chan_producers for br in live_branches)
+            else None
+        )
+        merged_bvids: Set[int] = set()
+        merged_shrunk: Optional[str] = None
+        for br in live_branches:
+            merged_bvids.update(br.borrowed_var_ids)
+            if br.shrunk_by_var is not None and merged_shrunk is None:
+                merged_shrunk = br.shrunk_by_var
+
+        return _ExprResult(
+            reg=max(r1.reg, r2.reg),
+            mult=Mult.ONE if is_strict else Mult.MANY,
+            is_strict_linear=is_strict,
+            is_region_resource=is_res,
+            source_var_ids=tuple(dict.fromkeys(merged_sources)),
+            captures_inner_reg=max(r1.captures_inner_reg, r2.captures_inner_reg),
+            borrow_scope_depth=max(r1.borrow_scope_depth, r2.borrow_scope_depth),
+            captures_inner_scope=max(r1.captures_inner_scope, r2.captures_inner_scope),
+            elem_results=self._merge_elem_results(live_branches),
+            chan_is_mpsc=chan_mpsc,
+            chan_producers=chan_prods,
+            borrowed_var_ids=tuple(sorted(merged_bvids)),
+            shrunk_by_var=merged_shrunk,
+        )
 
     def _analyze_if_expr(
         self, expr: IfExpr, *, cur_reg: int, allow_hoist: bool

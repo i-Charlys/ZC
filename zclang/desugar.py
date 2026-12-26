@@ -315,7 +315,8 @@ def desugar_file(prog: Program) -> Program:
 
         items = [map_node(it, unqualify) for it in items]
 
-    items = [_lower_defers(it) for it in items]
+    # `defer` / `errdefer` are lowered natively by typecheck + qtt_regions + codegen_c11
+    # so labeled `stop`, value-producing block tails, `?`, and `errdefer` all compose cleanly.
     return dataclasses.replace(
         prog,
         items=tuple(items),

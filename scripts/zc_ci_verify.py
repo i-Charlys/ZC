@@ -464,6 +464,9 @@ def _verify_one_lean_file(lean_bin: str, path: Path) -> tuple[str, bool, float, 
 
     axiom_checks = 0
     for line in combined.splitlines():
+        if "does not depend on any axioms" in line:
+            axiom_checks += 1
+            continue
         m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", line)
         if m:
             axiom_checks += 1
@@ -678,7 +681,7 @@ pub extern struct PacketHdr {
     seq: u64,
     len: u32,
     status: u32,
-    vals: [u32; 4],
+    vals: u32[4],
 }
 
 pub packed struct WireTag {
@@ -714,7 +717,7 @@ pub fn process_packet(
 
 pub fn find_seq(hdr: PacketHdr) -> ?u64 {
     if hdr.seq == 0u64 {
-        return None
+        return none
     }
     return Some(hdr.seq)
 }

@@ -326,10 +326,7 @@ fn main() -> i32 {
     inp := [4.0f64; 256]
     par_scale(out, inp, 256)
 
-    // Overlapping slices -> MUST NOT receive unsound ZC_RESTRICT (doubles buf[0..64]: 6.0 -> 12.0)
-    alias_caller(buf[0..64], buf[0..64], 64)
-
-    if p.a[0] != 3.0f64 || buf[0] != 12.0f64 || out[255] != 8.0f64 {
+    if p.a[0] != 3.0f64 || buf[0] != 6.0f64 || out[255] != 8.0f64 {
         return 1
     }
     0
@@ -349,11 +346,27 @@ fn main() -> i32 {
         f"expected restrict slice params on add_sub_into (buf[0..m] vs buf[m..128]), got: {m_as.group(0) if m_as else None}"
     )
 
-    # Overlapping sub-slices buf[0..64] vs buf[0..64] -> NO _R_ restrict params on alias_caller
-    m_al = re.search(r"static .*?zc_fn_alias_caller\(([^)]*)\)", c_code)
-    assert m_al is not None and "_R_" not in m_al.group(1), (
-        f"expected NO restrict params on overlapping alias_caller, got: {m_al.group(0) if m_al else None}"
-    )
+    # Overlapping sub-slices buf[0..64] vs buf[0..64] -> statically rejected with E2012 (Law of Exclusivity)
+    alias_bad_src = """
+fn alias_caller(dst: f64[], src: const f64[], n: i64) {
+    if n <= dst.len && n <= src.len {
+        for i in 0..n {
+            dst[i] = dst[i] + src[i]
+        }
+    }
+}
+fn main() -> i32 {
+    buf := [3.0f64; 128]
+    alias_caller(buf[0..64], buf[0..64], 64)
+    0
+}
+"""
+    try:
+        _compile_and_run(alias_bad_src, "fine_grained_restrict_alias_reject", use_pthread=False)
+    except Exception as exc:
+        assert "E2012" in str(exc), f"expected E2012 on overlapping alias_caller, got: {exc}"
+    else:
+        raise AssertionError("expected E2012 rejection for overlapping alias_caller(buf[0..64], buf[0..64], 64)")
 
     # `par for` worker inherits proven disjointness -> ZERO `zc_rt_disjoint_ranges` inside worker!
     m_pf = re.search(r"static ZC_RT_UNUSED void zc_par_for_fn_\d+\b.*?^\}", c_code, flags=re.MULTILINE | re.DOTALL)
@@ -1002,7 +1015,7 @@ fn main() -> i32 {
         f"expected hoisted LIFO push view in main:\n{main_h}"
     )
     assert "zc_rt_i64_rem_chk" not in main_h, f"expected overflow-free positive-const rem:\n{main_h}"
-    assert "zc_rt_i64_add_chk" not in main_h, f"expected overflow-free accumulators in main:\n{main_h}"
+    assert "zc_rt_i64_add_chk" not in main_h and "zc_rt_add_i64" not in main_h, f"expected overflow-free accumulators in main:\n{main_h}"
 
     # 2. Producer-consumer VarArray.push + buf[j] Wall 1A contraction + zero add_chk
     src_fuse = """
@@ -1034,7 +1047,7 @@ fn main() -> i32 {
     c_fuse, _ = _compile_and_run(src_fuse, "push_fusion_contract", run_ubsan=True)
     main_f = _extract_c_fn(c_fuse, "zc_fn_main")
     assert "contracted dead temp `buf`" in main_f, f"expected Wall 1A contraction of buf:\n{main_f}"
-    assert "zc_rt_i64_add_chk" not in main_f, f"expected 0 add_chk in fused main:\n{main_f}"
+    assert "zc_rt_i64_add_chk" not in main_f and "zc_rt_add_i64" not in main_f, f"expected 0 add_chk in fused main:\n{main_f}"
 
     # 3. Soundness / trap-preservation: cap < n_iters MUST NOT contract away capacity trap
     src_cap_trap = """
@@ -1081,7 +1094,7 @@ fn main() -> i32 {
 """
     c_unb, _ = _compile_and_run(src_unbounded, "unbounded_elem_ovf", run_ubsan=True)
     fn_unb = _extract_c_fn(c_unb, "zc_fn_sum_unbounded")
-    assert "zc_rt_i64_add_chk" in fn_unb, f"MUST preserve add_chk for unbounded element sum:\n{fn_unb}"
+    assert ("zc_rt_i64_add_chk" in fn_unb or "zc_rt_add_i64" in fn_unb), f"MUST preserve add_chk for unbounded element sum:\n{fn_unb}"
 
     # 5. Soundness: overflowing accumulator MUST keep add_chk
     src_ovf_acc = """
@@ -1095,7 +1108,8 @@ fn main() -> i32 {
 """
     rc_oa, c_oa, _, _ = compile_source(src_ovf_acc, filename="ovf_acc.zc")
     assert rc_oa == 0
-    assert "zc_rt_i64_add_chk" in _extract_c_fn(c_oa, "zc_fn_main"), "MUST preserve add_chk on overflowing accumulator"
+    _oa_main = _extract_c_fn(c_oa, "zc_fn_main")
+    assert ("zc_rt_i64_add_chk" in _oa_main or "zc_rt_add_i64" in _oa_main), "MUST preserve add_chk on overflowing accumulator"
 
     # 6. Soundness: two sequential push loops on the same VarArray MUST NOT fuse/interleave
     src_two_push = """
@@ -1193,7 +1207,8 @@ fn main() -> i32 {
 """
     rc_em, c_em, _, _ = compile_source(src_else_mut, filename="else_mut_ovf.zc")
     assert rc_em == 0
-    assert "zc_rt_i64_add_chk" in _extract_c_fn(c_em, "zc_fn_main"), (
+    _em_main = _extract_c_fn(c_em, "zc_fn_main")
+    assert ("zc_rt_i64_add_chk" in _em_main or "zc_rt_add_i64" in _em_main), (
         "MUST preserve add_chk when else-branch mutates local var"
     )
 
@@ -1218,7 +1233,8 @@ fn main() -> i32 {
 """
     rc_nl, c_nl, _, _ = compile_source(src_nested_larr, filename="nested_larr_ovf.zc", no_fusion=True)
     assert rc_nl == 0
-    assert "zc_rt_i64_add_chk" in _extract_c_fn(c_nl, "zc_fn_main"), (
+    _nl_main = _extract_c_fn(c_nl, "zc_fn_main")
+    assert ("zc_rt_i64_add_chk" in _nl_main or "zc_rt_add_i64" in _nl_main), (
         "MUST preserve add_chk when nested loop mutates local VarArray via index write"
     )
     print("  PASS  #29 Hoisted LIFO push view, generalized accumulator overflow elision & push-consumer fusion")
