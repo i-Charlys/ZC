@@ -7353,6 +7353,21 @@ class _FnEmitter:
                     self.pre_stmts.append(f"{c.idx_var} = {c.idx_var} {op_s} 1u64")
                     return (c.base_expr, c.base_is_fixed_array, c.base_fixed_len, c.elem_zc_type, c.u64_idx_expr())
 
+        # Address-of-indexed expression (`&ptr[k]`, `&ctx->buffer[0]`, `&buf[off]`):
+        # resolve the base cursor and add the element offset so wire casts and slice args stay valid.
+        if isinstance(expr, CUnaryOp) and expr.op == "&" and not expr.is_postfix and isinstance(expr.operand, CIndex):
+            base_cur = self._resolve_cursor_expr(expr.operand.base)
+            if base_cur is not None:
+                base_expr, is_fixed, fixed_len, elem_zc, base_idx = base_cur
+                off_zc, _ = self._emit_expr_coerced(expr.operand.index, "u64")
+                if base_idx == "0u64":
+                    comb_idx = off_zc
+                elif off_zc == "0u64":
+                    comb_idx = base_idx
+                else:
+                    comb_idx = f"({base_idx} +% {off_zc})"
+                return (base_expr, is_fixed, fixed_len, elem_zc, comb_idx)
+
         # Array-yielding member/subscript used as a pointer base (`const uint8_t *iv = ctx->Iv;`):
         # the pointer is a 0-based cursor over that fixed array, so it stays bounds-checked.
         if isinstance(expr, (CMember, CIndex)):
@@ -8967,6 +8982,33 @@ class _FnEmitter:
             op_s = "+" if expr.op == "++" else "-"
         return [f"{lhs_zc} = {lhs_zc} {op_s} {one}"]
 
+    def _try_fold_addr_index(self, expr: CIndex) -> Optional[CIndex]:
+        """Fold `(&arr[k])[i]` into `arr[k + i]`."""
+        if not (isinstance(expr.base, CUnaryOp) and expr.base.op == "&" and not expr.base.is_postfix):
+            return None
+        inner = expr.base.operand
+        if not isinstance(inner, CIndex):
+            return None
+        k, i = inner.index, expr.index
+        if isinstance(k, CIntLit) and isinstance(i, CIntLit):
+            sum_val = k.value + i.value
+            if sum_val >= 0:
+                comb: CExpr = CIntLit(
+                    value=sum_val,
+                    is_unsigned=k.is_unsigned or i.is_unsigned,
+                    bit_width=max(k.bit_width, i.bit_width),
+                    span=expr.span,
+                )
+            else:
+                comb = CBinOp(op="+", left=k, right=i, span=expr.span)
+        elif isinstance(i, CIntLit) and i.value == 0:
+            comb = k
+        elif isinstance(k, CIntLit) and k.value == 0:
+            comb = i
+        else:
+            comb = CBinOp(op="+", left=k, right=i, span=expr.span)
+        return CIndex(base=inner.base, index=comb, span=expr.span)
+
     def _emit_lvalue(self, expr: CExpr) -> Tuple[str, str]:
         if isinstance(expr, CIdent):
             v = self.vars.get(expr.name)
@@ -8996,6 +9038,9 @@ class _FnEmitter:
             return inner_zc, inner_ty
 
         if isinstance(expr, CIndex):
+            folded = self._try_fold_addr_index(expr)
+            if folded is not None:
+                return self._emit_lvalue(folded)
             nd = self._try_flatten_nd_index(expr)
             if nd is not None:
                 return nd
@@ -10153,6 +10198,9 @@ class _FnEmitter:
         return f"{base_zc}[{flat}]", elem_ty
 
     def _emit_index(self, expr: CIndex) -> Tuple[str, str]:
+        folded = self._try_fold_addr_index(expr)
+        if folded is not None:
+            return self._emit_index(folded)
         nd = self._try_flatten_nd_index(expr)
         if nd is not None:
             return nd
@@ -10197,7 +10245,9 @@ class _FnEmitter:
             idx_zc, _ = self._emit_expr_coerced(expr.index, "i64")
             return f"_zc_arena.data[usize(({b_zc}).off + {idx_zc})]", "u8"
         idx_zc, _ = self._emit_expr_coerced(expr.index, "u64")
-        return f"{b_zc}[{idx_zc}]", "u8"
+        ct_b = self._member_or_elem_ctype(expr.base)
+        elem_t = self.L._array_elem_zc_type(ct_b) if (ct_b is not None and (ct_b.is_array or ct_b.is_pointer)) else "u8"
+        return f"{b_zc}[{idx_zc}]", elem_t
 
     def _emit_member_access(self, expr: CMember) -> Tuple[str, str]:
         if self.L.padding_unions:
@@ -10628,6 +10678,47 @@ class _FnEmitter:
             cache = {m.name: m for m in self.L.unit.fn_macros}
             self._fn_macro_cache = cache
         return cache.get(name)
+
+    def _arg_root_ident_name(self, expr: CExpr) -> Optional[str]:
+        """Return the base ZC variable name of a ref/pointer/member argument expression."""
+        u = _unwrap_cast(expr)
+        while True:
+            if isinstance(u, CUnaryOp) and u.op in ("&", "*") and not u.is_postfix:
+                u = _unwrap_cast(u.operand)
+            elif isinstance(u, CMember):
+                u = _unwrap_cast(u.base)
+            elif isinstance(u, CIndex):
+                u = _unwrap_cast(u.base)
+            else:
+                break
+        if isinstance(u, CIdent):
+            v = self.vars.get(u.name)
+            return v.zc_name if v is not None else _safe_ident(u.name)
+        return None
+
+    def _maybe_spill_aliased_slice_arg(
+        self,
+        s_zc: str,
+        pr: ParamRole,
+        mut_ref_roots: Set[str],
+        ro_ref_roots: Set[str],
+    ) -> str:
+        """Spill a fixed-size local copy when a struct field slice aliases a ref argument in the same call (avoids E2012)."""
+        if not mut_ref_roots and not (pr.role == "SLICE_RW" and ro_ref_roots):
+            return s_zc
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\[(.+)\.\.(\d+)\]$", s_zc)
+        if m is None:
+            return s_zc
+        base_expr, lo_expr, hi_str = m.group(1), m.group(2), m.group(3)
+        root = base_expr.split(".", 1)[0]
+        if root not in mut_ref_roots and not (pr.role == "SLICE_RW" and root in ro_ref_roots):
+            return s_zc
+        elem_zc = pr.elem_zc_type or "u8"
+        tmp = self.L._fresh("_zc_tmp_arg")
+        self.pre_stmts.append(f"{tmp}: {elem_zc}[{hi_str}] := {base_expr}")
+        if pr.role == "SLICE_RW":
+            self.post_stmts.append(f"{base_expr} = {tmp}")
+        return f"{tmp}[{lo_expr}..{hi_str}]"
 
     def _emit_call(self, expr: CCall) -> Tuple[str, str]:
         L = self.L
@@ -11317,11 +11408,27 @@ class _FnEmitter:
             else:
                 args_out.append(f"&{zgn}")
 
-        # 3c. Regular arguments (respecting Pass 1 roles & nullable slice flags)
+        # 3c. Regular arguments (respecting Pass 1 roles, nullable slice flags & E2012 exclusivity)
+        mut_ref_roots: Set[str] = set()
+        ro_ref_roots: Set[str] = set()
+        for _ai, _a in enumerate(expr.args):
+            _pr = roles[_ai] if _ai < len(roles) else None
+            if _pr is None:
+                continue
+            if _pr.role in ("REF_RW", "CURSOR_REF", "SPAN_REF", "ARRAY_REF"):
+                _r = self._arg_root_ident_name(_a)
+                if _r is not None:
+                    mut_ref_roots.add(_r)
+            elif _pr.role == "REF_RO":
+                _r = self._arg_root_ident_name(_a)
+                if _r is not None:
+                    ro_ref_roots.add(_r)
+
         for ai, a in enumerate(expr.args):
             pr = roles[ai] if ai < len(roles) else ParamRole("VALUE", L._ctype_to_zc_value(callee.params[ai].type))
             if pr.role in ("SLICE_RO", "SLICE_RW"):
                 s_zc, is_null_zc = self._emit_slice_arg(a, pr.elem_zc_type)
+                s_zc = self._maybe_spill_aliased_slice_arg(s_zc, pr, mut_ref_roots, ro_ref_roots)
                 args_out.append(s_zc)
                 if pr.is_nullable:
                     args_out.append(is_null_zc)
@@ -11401,6 +11508,7 @@ class _FnEmitter:
                 zt = pr.zc_type
                 elem = pr.elem_zc_type or zt.replace("const ", "").strip()[:-2]
                 s_zc, _ = self._emit_slice_arg(a, elem)
+                s_zc = self._maybe_spill_aliased_slice_arg(s_zc, pr, mut_ref_roots, ro_ref_roots)
                 args_out.append(s_zc)
             else:
                 av, _ = self._emit_expr_coerced(a, pr.zc_type)

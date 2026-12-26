@@ -1849,6 +1849,15 @@ _DECL_DECORATOR_KWS = {
 }
 _TYPEOF_KWS = {"typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"}
 _ADDR_SPACE_KWS = {"__seg_gs", "__seg_fs", "__user", "__iomem", "__rcu"}
+_COM_CALLCONV_MACROS = {
+    "STDMETHODCALLTYPE",
+    "WINAPI",
+    "APIENTRY",
+    "CALLBACK",
+    "PASCAL",
+    "CDECL",
+    "CONST_VTBL",
+}
 _QUAL_KWS = {
     "const",
     "__const",
@@ -2203,17 +2212,24 @@ class _CParser:
                 continue
             break
 
+    def _is_counted_by_attr_ident(self, tok: _Tok) -> bool:
+        """GCC/Clang/vkd3d counted-by / sized-by macro attribute annotations (`vkd3d_counted_by(n)`, `__counted_by(n)`)."""
+        if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
+            return False
+        v = tok.value
+        return v.endswith(("_counted_by", "_counted_by_or_null", "_sized_by", "_sized_by_or_null"))
+
     def _skip_trailing_attr_macros(
         self,
         *,
         section_out: Optional[List[str]] = None,
         asm_reg_out: Optional[List[str]] = None,
     ) -> None:
-        """Skip trailing ALL_CAPS attribute macros after a declarator (e.g. `MA_ATTRIBUTE_FORMAT(3, 4)`, `XXH_ALIASING`)."""
+        """Skip trailing ALL_CAPS or `*_counted_by(...)` attribute macros after a declarator."""
         self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
-        while self._is_macro_prefix_ident(self.cur):
+        while self._is_macro_prefix_ident(self.cur) or self._is_counted_by_attr_ident(self.cur):
             nxt = self.peek(1)
-            if nxt.kind == "OP" and nxt.value in (";", ",", "{", "=", ")"):
+            if nxt.kind == "OP" and nxt.value in (";", ",", "{", "=", ")", ":"):
                 self.advance()
                 self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
                 continue
@@ -2233,6 +2249,12 @@ class _CParser:
     def _is_decl_prefix_macro(self, tok: _Tok, nxt: _Tok, *, has_type: bool = False) -> bool:
         """True when `tok` decorates a declaration instead of naming its type."""
         if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
+            return False
+        if self._is_counted_by_attr_ident(tok) and nxt.kind == "OP" and nxt.value == "(":
+            return True
+        if tok.value in _COM_CALLCONV_MACROS:
+            return True
+        if not has_type and nxt.kind == "IDENT" and nxt.value in _COM_CALLCONV_MACROS and not self.is_typedef_name(nxt.value):
             return False
         if nxt.kind == "KW" and (
             nxt.value in _TYPE_SPEC_KWS
@@ -2262,7 +2284,7 @@ class _CParser:
         section_out: Optional[List[str]] = None,
         address_space_out: Optional[List[str]] = None,
     ) -> None:
-        """Drop `CJSON_CDECL` / `__cdecl` decorators inside a declarator (`(*name)`, `* MACRO name`)."""
+        """Drop `CJSON_CDECL` / `STDMETHODCALLTYPE` / `__cdecl` / `*_counted_by(...)` decorators inside a declarator."""
         while True:
             tok = self.cur
             if tok.kind == "KW" and tok.value in _DECL_DECORATOR_KWS:
@@ -2278,6 +2300,13 @@ class _CParser:
                         self._skip_balanced_parens()
                 continue
             nxt = self.peek(1)
+            if self._is_counted_by_attr_ident(tok) and nxt.kind == "OP" and nxt.value == "(":
+                self.advance()
+                self._skip_balanced_parens()
+                continue
+            if tok.kind == "IDENT" and tok.value in _COM_CALLCONV_MACROS and not self.is_typedef_name(tok.value):
+                self.advance()
+                continue
             if self._is_macro_prefix_ident(tok) and (
                 (nxt.kind == "OP" and (nxt.value == "*" or (not before_ident and nxt.value == ")")))
                 or (
@@ -2935,7 +2964,41 @@ class _CParser:
             ty = CType.struct(tag, inline_fields=fields if (tag is None and fields is not None) else ())
         return (ty, fields, tag, defined)
 
+    def _try_parse_stdmethod_field(self) -> Optional[List[CField]]:
+        """Parse COM vtable declarations `STDMETHOD_(ret, name)(params);` and `STDMETHOD(name)(params);`."""
+        tok = self.cur
+        if (
+            tok.kind != "IDENT"
+            or tok.value not in ("STDMETHOD_", "STDMETHOD")
+            or self.peek(1).kind != "OP"
+            or self.peek(1).value != "("
+        ):
+            return None
+        is_typed = tok.value == "STDMETHOD_"
+        self.advance()
+        self.expect("OP", "(")
+        if is_typed:
+            ret_ty = self._parse_abstract_type_name()
+            self.expect("OP", ",")
+        else:
+            ret_ty = CType.prim("i32", c_name="HRESULT")
+        fname = self.expect("IDENT").value
+        self.expect("OP", ")")
+        fn_params, is_var = self._parse_param_list()
+        self._skip_trailing_attr_macros()
+        self.expect("OP", ";")
+        ftype = CType.fn_ptr(
+            ret=ret_ty,
+            params=tuple(p.type for p in fn_params),
+            is_variadic=is_var,
+            ptr_depth=1,
+        )
+        return [CField(name=fname, type=ftype, span=self._span(tok))]
+
     def _parse_struct_field_decl(self) -> List[CField]:
+        std_fields = self._try_parse_stdmethod_field()
+        if std_fields is not None:
+            return std_fields
         start_tok = self.cur
         specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
         # C11 anonymous struct/union field: `union { int a; float b; };`
@@ -2958,6 +3021,7 @@ class _CParser:
                 bf_expr = self._parse_conditional_expr()
                 bf_ev = _eval_const_int_expr(bf_expr, self.const_env)
                 bf_w = bf_ev[0] if bf_ev is not None else None
+                self._skip_trailing_attr_macros()
                 fields.append(
                     CField(name="", type=specs.base_type, bitfield_width=bf_w, is_anonymous=True, span=self._span(start_tok))
                 )
@@ -2970,12 +3034,13 @@ class _CParser:
                         is_variadic=is_var,
                         ptr_depth=1,
                     )
-                self._skip_gnu_junk()
+                self._skip_trailing_attr_macros()
                 bf_w = None
                 if self.match("OP", ":"):
                     bf_expr = self._parse_conditional_expr()
                     bf_ev = _eval_const_int_expr(bf_expr, self.const_env)
                     bf_w = bf_ev[0] if bf_ev is not None else None
+                    self._skip_trailing_attr_macros()
                 fields.append(CField(name=fname, type=ftype, bitfield_width=bf_w, span=self._span(start_tok)))
             if self.match("OP", ","):
                 continue
@@ -3217,6 +3282,20 @@ class _CParser:
             self.advance()
             return ((), False)
 
+        # COM `THIS` / `THIS_` parameter prefix macros
+        if self.cur.kind == "IDENT" and self.cur.value in ("THIS", "THIS_"):
+            this_tok = self.advance()
+            this_ty = CType.prim("void", ptr_depth=1, c_name="void *")
+            params.append(CParam(name=this_tok.value, type=this_ty, span=self._span(this_tok)))
+            if this_tok.value == "THIS":
+                if self.match("OP", ")"):
+                    return (tuple(params), False)
+                self.match("OP", ",")
+            elif self.match("OP", ")"):
+                return (tuple(params), False)
+            else:
+                self.match("OP", ",")
+
         while True:
             self._skip_gnu_junk()
             if self.match("OP", "..."):
@@ -3225,6 +3304,7 @@ class _CParser:
             p_start = self.cur
             p_specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
             p_name, p_type, fn_params, fn_var = self._parse_declarator(p_specs.base_type, allow_abstract=True)
+            self._skip_trailing_attr_macros()
             if fn_params is not None:
                 # Parameter declared with function type decays to function pointer in C11
                 p_type = CType.fn_ptr(
@@ -3279,7 +3359,7 @@ class _CParser:
                 and self.peek(1).value == ")"
                 and (
                     self.peek(2).kind in ("IDENT", "INT", "FLOAT", "CHAR", "STR")
-                    or (self.peek(2).kind == "OP" and self.peek(2).value in ("!", "~"))
+                    or (self.peek(2).kind == "OP" and self.peek(2).value in ("!", "~", "{"))
                     or (self.peek(2).kind == "KW" and self.peek(2).value in ("sizeof", "_Alignof"))
                 )
             )
@@ -3766,7 +3846,7 @@ class _CParser:
             args: List[CExpr] = []
             if not (self.cur.kind == "OP" and self.cur.value == ")"):
                 while True:
-                    args.append(self._parse_assignment_expr())
+                    args.append(self._parse_initializer())
                     if not self.match("OP", ","):
                         break
             self.expect("OP", ")")
@@ -4055,11 +4135,11 @@ class _CParser:
                     while True:
                         arg_tok = self.cur
                         saved_arg = self.pos
-                        try:
-                            args.append(self._parse_assignment_expr())
-                        except CLiftParseError:
-                            self.pos = saved_arg
-                            if arg_tok.kind == "OP" and arg_tok.value == "{":
+                        if arg_tok.kind == "OP" and arg_tok.value == "{":
+                            try:
+                                args.append(self._parse_init_list())
+                            except CLiftParseError:
+                                self.pos = saved_arg
                                 self.advance()
                                 depth = 1
                                 while depth > 0 and self.cur.kind != "EOF":
@@ -4069,15 +4149,20 @@ class _CParser:
                                         depth -= 1
                                     self.advance()
                                 args.append(CIdent(name="__macro_block_arg", span=self._span(arg_tok)))
-                            elif self._is_type_name_start():
-                                ty = self._parse_abstract_type_name()
-                                if self.cur.kind == "OP" and self.cur.value in (",", ")"):
-                                    args.append(CIdent(name=ty.c_name or ty.kind, span=self._span(arg_tok)))
+                        else:
+                            try:
+                                args.append(self._parse_assignment_expr())
+                            except CLiftParseError:
+                                self.pos = saved_arg
+                                if self._is_type_name_start():
+                                    ty = self._parse_abstract_type_name()
+                                    if self.cur.kind == "OP" and self.cur.value in (",", ")"):
+                                        args.append(CIdent(name=ty.c_name or ty.kind, span=self._span(arg_tok)))
+                                    else:
+                                        self.pos = saved_arg
+                                        raise
                                 else:
-                                    self.pos = saved_arg
                                     raise
-                            else:
-                                raise
                         if not self.match("OP", ","):
                             break
                 self.expect("OP", ")")
@@ -4136,8 +4221,9 @@ class _CParser:
             self.expect("OP", ")")
             return default_expr if default_expr is not None else (first_expr if first_expr is not None else ctrl_expr)
         if tok.kind == "IDENT":
-            # Support `<inttypes.h>` format macros adjacent to strings (e.g. `PRId64 "\n"`)
-            if tok.value in _INTTYPES_FMT_MACROS and self.peek(1).kind == "STR":
+            # Support `<inttypes.h>` format macros and UPPER_CASE string macros adjacent to strings
+            # (e.g. `PRId64 "\n"`, `SONAME_D3D12CORE " suffix"`, `PREFIX_STR "fmt" SUFFIX_STR`)
+            if (tok.value in _INTTYPES_FMT_MACROS or self._is_macro_prefix_ident(tok)) and self.peek(1).kind == "STR":
                 return self._parse_string_lit()
             if tok.value in ("__builtin_offsetof", "offsetof") and self.peek(1).kind == "OP" and self.peek(1).value == "(":
                 self.advance()
@@ -4205,16 +4291,33 @@ class _CParser:
         start = self.cur
         parts: List[str] = []
         raw_parts: List[str] = []
+        seen_str = False
         while True:
             if self.cur.kind == "STR":
                 t = self.advance()
                 parts.append(_unescape_c_string(t.value))
                 raw_parts.append(t.value)
+                seen_str = True
             elif self.cur.kind == "IDENT" and self.cur.value in _INTTYPES_FMT_MACROS:
                 t = self.advance()
                 fmt_val = _INTTYPES_FMT_MACROS[t.value]
                 parts.append(fmt_val)
                 raw_parts.append(fmt_val)
+            elif (
+                self.cur.kind == "IDENT"
+                and self._is_macro_prefix_ident(self.cur)
+                and (
+                    self.peek(1).kind == "STR"
+                    or (
+                        seen_str
+                        and self.peek(1).kind == "OP"
+                        and self.peek(1).value in (")", ",", ";", "}", "]", ":")
+                    )
+                )
+            ):
+                t = self.advance()
+                parts.append(t.value)
+                raw_parts.append(t.value)
             else:
                 break
         return CStrLit(value="".join(parts), raw="".join(raw_parts), span=self._span(start))

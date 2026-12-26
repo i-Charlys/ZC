@@ -2405,14 +2405,17 @@ def compile_source(
         print(f"  warnings          : {len(warnings)}")
 
     if emit_gpu is not None:
-        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl"}
+        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl", "spirv": ".spv"}
         if emit_gpu_dir is not None:
             out_dir = Path(emit_gpu_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             for b in gpu_bundles:
                 for d_name, d_src in b.sources.items():
                     ext = _EXT_MAP.get(d_name, f".{d_name}")
-                    (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
+                    if d_name == "spirv" and getattr(b, "spirv_binary", None) is not None:
+                        (out_dir / f"{b.kernel_name}{ext}").write_bytes(b.spirv_binary)
+                    else:
+                        (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
         else:
             # Print emitted GPU shaders cleanly to stdout when no --emit-gpu-dir given
             for b in gpu_bundles:
@@ -3159,15 +3162,15 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument(
         "--emit-gpu",
         dest="emit_gpu",
-        choices=["wgsl", "msl", "opencl", "all"],
+        choices=["wgsl", "msl", "opencl", "spirv", "all"],
         default=None,
-        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, or `all`)",
+        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, `spirv`, or `all`)",
     )
     parser.add_argument(
         "--emit-gpu-dir",
         dest="emit_gpu_dir",
         default=None,
-        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`) into directory",
+        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`/`.spv`) into directory",
     )
     parser.add_argument(
         "--dump-fusion",
