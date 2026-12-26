@@ -114,7 +114,8 @@ foreach(t IN ITEMS
     test_word_cert_tcb
     test_qr_int_transformer_w7
     test_real_ebpf_vm
-    test_mm333_worldrec)
+    test_mm333_worldrec
+    test_hetero_mda)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -122,7 +123,8 @@ foreach(t IN ITEMS
      OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
      OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_gguf_llm"
      OR t STREQUAL "test_supercore" OR t STREQUAL "test_posix_fastpipe"
-     OR t STREQUAL "test_posix_fastipc" OR t STREQUAL "test_posix_fastsync")
+     OR t STREQUAL "test_posix_fastipc" OR t STREQUAL "test_posix_fastsync"
+     OR t STREQUAL "test_hetero_mda")
     target_link_libraries(${t} PRIVATE Threads::Threads)
   endif()
   if(WIN32 AND (t STREQUAL "test_syscall_batch" OR t STREQUAL "test_io_uring" OR t STREQUAL "test_dataplane"))
@@ -170,7 +172,8 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_word_cert_tcb"
        OR t STREQUAL "test_qr_int_transformer_w7"
        OR t STREQUAL "test_real_ebpf_vm"
-       OR t STREQUAL "test_mm333_worldrec")
+       OR t STREQUAL "test_mm333_worldrec"
+       OR t STREQUAL "test_hetero_mda")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()

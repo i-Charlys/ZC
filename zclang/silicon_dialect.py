@@ -623,6 +623,7 @@ SOVEREIGN_CSRC_CATALOG: Dict[str, Tuple[str, str, str]] = {
     "zc_scx_uma_robust.h": ("L2_DATAPLANE", "scx_uma_robust_sched", "csrc_runtime"),
     "zc_uma_3party_mpam.h": ("L2_DATAPLANE", "uma_3party_mpam_qos", "csrc_runtime"),
     "zc_real_ebpf_vm.h": ("L2_DATAPLANE", "real_elf64_ebpf_verifier_and_vm", "lean4/ZcvidRealEbpfIsa"),
+    "zc_hetero_mda.h": ("L2_DATAPLANE", "hetero_mda_sfr_cpu_simplifier_gate", "lean4/ZcvidHeteroMdaProof"),
     "zc_mm333_worldrec.h": ("L3_ALGEBRA", "mm333_ks51_w1_55_world_record_matmul", "lean4/ZcvidMm333WorldRec"),
     "zc_par_for.h": ("L2_DATAPLANE", "fork_join_par_for", "phase_scheduler"),
     "zc_plat_state.h": ("L2_DATAPLANE", "platform_state", "csrc_runtime"),
