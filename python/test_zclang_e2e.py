@@ -2141,7 +2141,7 @@ V35_FEATURES_SOURCE = """
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64);
     fn zc_ffi_gf256_nibble_luts(coeff: u8, lo_lut16: ptr<u8>, hi_lut16: ptr<u8>);
-    fn zc_ffi_zcv_validate_bytes(buf: ptr<u8>, len: i64) -> i32;
+    fn zc_ffi_zcv_validate_bytes(buf: const *u8, len: i64) -> i32;
     fn zc_ffi_sum_i64(arr: ptr<i64>, len: i64) -> i64;
 }
 
@@ -4346,6 +4346,8 @@ fn bce_keep_nested_while(out: Slice<u8>) -> i64 {
     acc
 }
 fn bce_keep_double_inc(out: MutSlice<u8>, n: i64) -> i64 {
+    // dynamic trip count: the whole-function counter range (counter_ranges.py)
+    // cannot bound rev_len, so the guard heuristic alone must keep the check.
     let mut rev_len: i64 = 0;
     for i in 0..n {
         if rev_len < out.len() {

@@ -73,6 +73,8 @@ class Program(AstNode):
     cimport_headers: Tuple[str, ...] = ()
     csource_files: Tuple[str, ...] = ()
     link_libs: Tuple[str, ...] = ()
+    private_symbol_origins: Tuple[Tuple[str, str, str, str], ...] = ()
+    type_aliases: Tuple[Tuple[str, "TypeExpr"], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +133,7 @@ class Field(AstNode):
     type_expr: TypeExpr
     span: SourceSpan
     is_pub: bool = False
+    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +211,7 @@ class Param(AstNode):
     span: SourceSpan
     is_self: bool = False
     by_ref: bool = False
+    is_const_type: bool = False
 
 
 @dataclass(frozen=True)
@@ -233,9 +237,20 @@ class ExternBlock(TopItem):
 
 @dataclass(frozen=True)
 class ImportDecl(TopItem):
-    """Top-level module import declaration `import \"relative/path.zc\";`."""
+    """Top-level module import declaration `import \"relative/path.zc\" [as alias]`."""
 
     path: str
+    span: SourceSpan
+    alias: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class TypeAliasDef(TopItem):
+    """Transparent type alias `[pub] type Name = Type` (resolved away before type checking)."""
+
+    name: str
+    target: TypeExpr
+    is_pub: bool
     span: SourceSpan
 
 
@@ -313,6 +328,7 @@ class ImplBlock(TopItem):
     target_name: str
     methods: Tuple[FnDef, ...]
     span: SourceSpan
+    target_type_args: Tuple[Union[TypeExpr, int], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -500,6 +516,7 @@ class FixedArrayType(TypeExpr):
     elem: TypeExpr
     size: Union[int, str]
     span: SourceSpan
+    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -518,6 +535,7 @@ class VarArrayType(TypeExpr):
     elem: TypeExpr
     span: SourceSpan
     cap: Optional[Union[int, str]] = None
+    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -757,6 +775,14 @@ class ReturnStmt(Stmt):
     """`return [Expr];`."""
 
     value: Optional[Expr]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class DeferStmt(Stmt):
+    """`defer Stmt` / `defer { ... }` — runs at scope exit in LIFO order (lowered away by `desugar`)."""
+
+    body: Block
     span: SourceSpan
 
 
@@ -1183,6 +1209,7 @@ class PathExpr(Expr):
     qualifier: str
     member: str
     span: SourceSpan
+    type_args: Tuple[Union[TypeExpr, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1255,6 +1282,8 @@ def is_lvalue(expr: Expr) -> bool:
 
 
 __all__ = [
+    "DeferStmt",
+    "TypeAliasDef",
     "SourceSpan",
     "AstNode",
     "TopItem",

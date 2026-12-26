@@ -2211,7 +2211,7 @@ static inline float zc_subbit_sqrtf(float x) {
 
 /* Normalized in-place Fast Walsh-Hadamard Transform (`H * H = I`) for power-of-2 `n_pow2`. */
 static inline int zc_littlebit2_fwht_f32(float *vec, uint32_t n_pow2) {
-    uint32_t h;
+    uint32_t h = 1u;
     uint32_t i;
     float    inv_sqrt;
     if (!vec || n_pow2 == 0u || (n_pow2 & (n_pow2 - 1u)) != 0u) {
@@ -2220,7 +2220,29 @@ static inline int zc_littlebit2_fwht_f32(float *vec, uint32_t n_pow2) {
     if (n_pow2 == 1u) {
         return ZC_SUBBIT_OK;
     }
-    for (h = 1u; h < n_pow2; h <<= 1u) {
+    if (n_pow2 >= 8u) {
+        /* Radix-8 register-tiled fusion of stages h = 1, 2, 4. */
+        for (i = 0u; i < n_pow2; i += 8u) {
+            float x0 = vec[i + 0u], x1 = vec[i + 1u];
+            float x2 = vec[i + 2u], x3 = vec[i + 3u];
+            float x4 = vec[i + 4u], x5 = vec[i + 5u];
+            float x6 = vec[i + 6u], x7 = vec[i + 7u];
+            float s0 = x0 + x1, d0 = x0 - x1;
+            float s1 = x2 + x3, d1 = x2 - x3;
+            float s2 = x4 + x5, d2 = x4 - x5;
+            float s3 = x6 + x7, d3 = x6 - x7;
+            x0 = s0 + s1; x2 = s0 - s1;
+            x1 = d0 + d1; x3 = d0 - d1;
+            x4 = s2 + s3; x6 = s2 - s3;
+            x5 = d2 + d3; x7 = d2 - d3;
+            vec[i + 0u] = x0 + x4; vec[i + 4u] = x0 - x4;
+            vec[i + 1u] = x1 + x5; vec[i + 5u] = x1 - x5;
+            vec[i + 2u] = x2 + x6; vec[i + 6u] = x2 - x6;
+            vec[i + 3u] = x3 + x7; vec[i + 7u] = x3 - x7;
+        }
+        h = 8u;
+    }
+    for (; h < n_pow2; h <<= 1u) {
         uint32_t step = h << 1u;
         for (i = 0u; i < n_pow2; i += step) {
             uint32_t j;
@@ -2575,6 +2597,194 @@ static inline int zc_littlebit2_gemv_f32(
     size_t                   scratch_len
 ) {
     return zc_littlebit_gemv_f32(mat, x, y, scratch, scratch_len);
+}
+
+/* ============================================================================
+ * Wave 3: Beyond-Hadamard Structured Orthogonal Transforms (0 malloc!)
+ *   1. ButterflyQuant Continuous Givens Butterfly (`O(n log n)`, exact L2 norm):
+ *      replaces discrete {+1,-1} with learnable (cos theta, sin theta) pairs.
+ *      For theta = pi/4 (c = s = 1/sqrt(2)), equals normalized FWHT.
+ *   2. Monarch / Kronecker Orthogonal Transform (`n = n1 * n2`, arbitrary non-2^k):
+ *      M = P * (I_{n1} x B2) * P^T * (I_{n2} x B1), executed as 2 L1-friendly GEMMs.
+ * ============================================================================ */
+
+static inline int zc_butterfly_givens_f32(
+    float       *vec,
+    uint32_t     n_pow2,
+    const float *cos_thetas,
+    const float *sin_thetas
+) {
+    uint32_t h;
+    uint32_t stage = 0u;
+    uint32_t half_n;
+    if (!vec || !cos_thetas || !sin_thetas || n_pow2 == 0u || (n_pow2 & (n_pow2 - 1u)) != 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    if (n_pow2 == 1u) {
+        return ZC_SUBBIT_OK;
+    }
+    half_n = n_pow2 >> 1u;
+    for (h = 1u; h < n_pow2; h <<= 1u) {
+        uint32_t step = h << 1u;
+        uint32_t k_idx = 0u;
+        const float *cs = cos_thetas + ((size_t)stage * (size_t)half_n);
+        const float *ss = sin_thetas + ((size_t)stage * (size_t)half_n);
+        for (uint32_t i = 0u; i < n_pow2; i += step) {
+            for (uint32_t j = i; j < i + h; ++j) {
+                float a = vec[j];
+                float b = vec[j + h];
+                float c = cs[k_idx];
+                float s = ss[k_idx];
+                vec[j]     = (c * a) + (s * b);
+                vec[j + h] = (s * a) - (c * b);
+                ++k_idx;
+            }
+        }
+        ++stage;
+    }
+    return ZC_SUBBIT_OK;
+}
+
+static inline int zc_butterfly_givens_inv_f32(
+    float       *vec,
+    uint32_t     n_pow2,
+    const float *cos_thetas,
+    const float *sin_thetas
+) {
+    uint32_t log2_n = 0u;
+    uint32_t tmp = n_pow2;
+    uint32_t half_n;
+    if (!vec || !cos_thetas || !sin_thetas || n_pow2 == 0u || (n_pow2 & (n_pow2 - 1u)) != 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    if (n_pow2 == 1u) {
+        return ZC_SUBBIT_OK;
+    }
+    while (tmp > 1u) {
+        tmp >>= 1u;
+        ++log2_n;
+    }
+    half_n = n_pow2 >> 1u;
+    for (uint32_t s_rev = log2_n; s_rev > 0u; --s_rev) {
+        uint32_t stage = s_rev - 1u;
+        uint32_t h = (uint32_t)1u << stage;
+        uint32_t step = h << 1u;
+        uint32_t k_idx = 0u;
+        const float *cs = cos_thetas + ((size_t)stage * (size_t)half_n);
+        const float *ss = sin_thetas + ((size_t)stage * (size_t)half_n);
+        for (uint32_t i = 0u; i < n_pow2; i += step) {
+            for (uint32_t j = i; j < i + h; ++j) {
+                float u = vec[j];
+                float v = vec[j + h];
+                float c = cs[k_idx];
+                float s = ss[k_idx];
+                vec[j]     = (c * u) + (s * v);
+                vec[j + h] = (s * u) - (c * v);
+                ++k_idx;
+            }
+        }
+    }
+    return ZC_SUBBIT_OK;
+}
+
+/*
+ * Monarch / Kronecker Orthogonal Transform for arbitrary composite `n = n1 * n2`:
+ *   b1: [n2][n1][n1] block-diagonal orthogonal factors (or shared if b1_shared != 0)
+ *   b2: [n1][n2][n2] block-diagonal orthogonal factors (or shared if b2_shared != 0)
+ *   scratch: `n` floats (0 malloc).
+ */
+static inline int zc_monarch_ortho_f32(
+    float       *vec,
+    uint32_t     n1,
+    uint32_t     n2,
+    const float *b1,
+    const float *b2,
+    int          b1_shared,
+    int          b2_shared,
+    float       *scratch,
+    size_t       scratch_len
+) {
+    size_t n;
+    if (!vec || !b1 || !b2 || !scratch || n1 == 0u || n2 == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    n = (size_t)n1 * (size_t)n2;
+    if (scratch_len < n) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    /* Stage 1: apply B1 blocks of size n1 x n1 and transpose into scratch[n1][n2] */
+    for (uint32_t blk = 0u; blk < n2; ++blk) {
+        const float *x_blk = vec + ((size_t)blk * (size_t)n1);
+        const float *m1 = b1_shared ? b1 : (b1 + ((size_t)blk * (size_t)n1 * (size_t)n1));
+        for (uint32_t r = 0u; r < n1; ++r) {
+            const float *mrow = m1 + ((size_t)r * (size_t)n1);
+            float acc = 0.0f;
+            for (uint32_t c = 0u; c < n1; ++c) {
+                acc += mrow[c] * x_blk[c];
+            }
+            scratch[(size_t)r * (size_t)n2 + (size_t)blk] = acc;
+        }
+    }
+    /* Stage 2: apply B2 blocks of size n2 x n2 on contiguous rows and transpose back */
+    for (uint32_t blk = 0u; blk < n1; ++blk) {
+        const float *x_blk = scratch + ((size_t)blk * (size_t)n2);
+        const float *m2 = b2_shared ? b2 : (b2 + ((size_t)blk * (size_t)n2 * (size_t)n2));
+        for (uint32_t r = 0u; r < n2; ++r) {
+            const float *mrow = m2 + ((size_t)r * (size_t)n2);
+            float acc = 0.0f;
+            for (uint32_t c = 0u; c < n2; ++c) {
+                acc += mrow[c] * x_blk[c];
+            }
+            vec[(size_t)r * (size_t)n1 + (size_t)blk] = acc;
+        }
+    }
+    return ZC_SUBBIT_OK;
+}
+
+static inline int zc_monarch_inv_f32(
+    float       *vec,
+    uint32_t     n1,
+    uint32_t     n2,
+    const float *b1,
+    const float *b2,
+    int          b1_shared,
+    int          b2_shared,
+    float       *scratch,
+    size_t       scratch_len
+) {
+    size_t n;
+    if (!vec || !b1 || !b2 || !scratch || n1 == 0u || n2 == 0u) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    n = (size_t)n1 * (size_t)n2;
+    if (scratch_len < n) {
+        return ZC_SUBBIT_ERR_ARG;
+    }
+    /* Inverse Stage 2: transpose into scratch[n1][n2] while applying B2^T */
+    for (uint32_t blk = 0u; blk < n1; ++blk) {
+        const float *m2 = b2_shared ? b2 : (b2 + ((size_t)blk * (size_t)n2 * (size_t)n2));
+        for (uint32_t c = 0u; c < n2; ++c) {
+            float acc = 0.0f;
+            for (uint32_t r = 0u; r < n2; ++r) {
+                acc += m2[(size_t)r * (size_t)n2 + (size_t)c] *
+                       vec[(size_t)r * (size_t)n1 + (size_t)blk];
+            }
+            scratch[(size_t)blk * (size_t)n2 + (size_t)c] = acc;
+        }
+    }
+    /* Inverse Stage 1: apply B1^T and write back to vec[n2][n1] */
+    for (uint32_t blk = 0u; blk < n2; ++blk) {
+        const float *m1 = b1_shared ? b1 : (b1 + ((size_t)blk * (size_t)n1 * (size_t)n1));
+        for (uint32_t c = 0u; c < n1; ++c) {
+            float acc = 0.0f;
+            for (uint32_t r = 0u; r < n1; ++r) {
+                acc += m1[(size_t)r * (size_t)n1 + (size_t)c] *
+                       scratch[(size_t)r * (size_t)n2 + (size_t)blk];
+            }
+            vec[(size_t)blk * (size_t)n1 + (size_t)c] = acc;
+        }
+    }
+    return ZC_SUBBIT_OK;
 }
 
 #ifdef __cplusplus

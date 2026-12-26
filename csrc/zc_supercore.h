@@ -54,6 +54,7 @@
 #  endif
 #else
 #  include <pthread.h>
+#  include <sched.h>
 #endif
 
 /* ============================================================================
@@ -91,6 +92,14 @@ static inline void zc_sc_cpu_relax(void) {
     __asm__ __volatile__("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
+#endif
+}
+
+static inline void zc_sc_thread_yield(void) {
+#if defined(_WIN32)
+    (void)SwitchToThread();
+#else
+    (void)sched_yield();
 #endif
 }
 
@@ -363,6 +372,18 @@ static inline void zc_sc_parallel_dispatch(
  * Mechanism 1 — Helper-Thread Run-Ahead Prefetcher ("Ghost Core")
  * ============================================================================ */
 
+static inline void zc_sc_wait_ready(zc_sc_au32 *ready_flag) {
+    uint32_t spins = 0u;
+    while (zc_sc_u32_load_acq(ready_flag) == 0u) {
+        if ((spins & 255u) == 255u) {
+            zc_sc_thread_yield();
+        } else {
+            zc_sc_cpu_relax();
+        }
+        spins += 1u;
+    }
+}
+
 typedef struct {
     uint64_t words[8];
 } ZcScGhostNode;
@@ -433,6 +454,10 @@ typedef struct {
     ZC_SC_ALIGNAS(ZC_SC_CACHELINE) zc_sc_au32 stop_flag;
     uint8_t pad_stop[ZC_SC_CACHELINE - sizeof(zc_sc_au32)];
 
+    /* Acquire/release helper startup handshake on its own 128B line. */
+    ZC_SC_ALIGNAS(ZC_SC_CACHELINE) zc_sc_au32 helper_ready;
+    uint8_t pad_ready[ZC_SC_CACHELINE - sizeof(zc_sc_au32)];
+
     /* Helper-core private diagnostics (read by main ONLY after thread join). */
     ZC_SC_ALIGNAS(ZC_SC_CACHELINE) ZcScGhostStats stats;
 } ZcScGhostSparseCtx;
@@ -449,6 +474,25 @@ static inline void zc_sc_ghost_sparse_helper(void *raw) {
     uint64_t jumps = 0u;
     uint64_t spins = 0u;
     size_t h_idx = 0u;
+
+    /* Bounded initial run-ahead prime before releasing main core. */
+    size_t prime_end = (dist < n) ? dist : n;
+    if (prime_end > 64u) {
+        prime_end = 64u;
+    }
+    while (h_idx < prime_end) {
+        size_t idx = (size_t)indices[h_idx];
+        if (idx >= tlen) {
+            idx %= tlen;
+        }
+        zc_sc_prefetch_ro(&table[idx]);
+        if (h_idx + 16u < n) {
+            zc_sc_prefetch_ro(&indices[h_idx + 16u]);
+        }
+        prefetched += 1u;
+        h_idx += 1u;
+    }
+    zc_sc_u32_store_rel(&ctx->helper_ready, 1u);
 
     while (h_idx < n) {
         if (zc_sc_u32_load_acq(&ctx->stop_flag) != 0u) {
@@ -581,9 +625,13 @@ static inline uint64_t zc_sc_ghost_sparse_walk_forced(
     ctx.lookahead = eff_lookahead;
     zc_sc_u64_store_rlx(&ctx.main_step, 0u);
     zc_sc_u32_store_rlx(&ctx.stop_flag, 0u);
+    zc_sc_u32_store_rlx(&ctx.helper_ready, 0u);
 
     ZcScThread helper;
     bool spawned = zc_sc_thread_spawn(&helper, zc_sc_ghost_sparse_helper, &ctx);
+    if (spawned) {
+        zc_sc_wait_ready(&ctx.helper_ready);
+    }
 
     const size_t pf_dist = 16u;
     size_t pf_limit = (n_steps > pf_dist) ? (n_steps - pf_dist) : 0u;
@@ -702,6 +750,9 @@ typedef struct {
     ZC_SC_ALIGNAS(ZC_SC_CACHELINE) zc_sc_au32 stop_flag;
     uint8_t pad_stop[ZC_SC_CACHELINE - sizeof(zc_sc_au32)];
 
+    ZC_SC_ALIGNAS(ZC_SC_CACHELINE) zc_sc_au32 helper_ready;
+    uint8_t pad_ready[ZC_SC_CACHELINE - sizeof(zc_sc_au32)];
+
     ZC_SC_ALIGNAS(ZC_SC_CACHELINE) ZcScGhostStats stats;
 } ZcScGhostChainCtx;
 
@@ -717,6 +768,21 @@ static inline void zc_sc_ghost_chain_helper(void *raw) {
     size_t h_step = 0u;
     uint64_t prefetched = 0u;
     uint64_t spins = 0u;
+
+    /* Bounded initial run-ahead prime before releasing main core. */
+    size_t prime_end = (dist < n) ? dist : n;
+    if (prime_end > 64u) {
+        prime_end = 64u;
+    }
+    while (h_step < prime_end) {
+        zc_sc_prefetch_ro(&payloads[cur]);
+        size_t nxt = (size_t)next_idx[cur];
+        cur = (nxt < tlen) ? nxt : (nxt % tlen);
+        zc_sc_prefetch_ro(&next_idx[cur]);
+        prefetched += 1u;
+        h_step += 1u;
+    }
+    zc_sc_u32_store_rel(&ctx->helper_ready, 1u);
 
     while (h_step < n) {
         if (zc_sc_u32_load_acq(&ctx->stop_flag) != 0u) {
@@ -773,9 +839,13 @@ static inline uint64_t zc_sc_ghost_chain_walk(
     ctx.start_node = start_node;
     zc_sc_u64_store_rlx(&ctx.main_step, 0u);
     zc_sc_u32_store_rlx(&ctx.stop_flag, 0u);
+    zc_sc_u32_store_rlx(&ctx.helper_ready, 0u);
 
     ZcScThread helper;
     bool spawned = zc_sc_thread_spawn(&helper, zc_sc_ghost_chain_helper, &ctx);
+    if (spawned) {
+        zc_sc_wait_ready(&ctx.helper_ready);
+    }
 
     size_t cur = (size_t)start_node % table_len;
     uint64_t state = init_state;

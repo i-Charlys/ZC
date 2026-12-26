@@ -1523,6 +1523,101 @@ static void run_wave2_benchmarks(void) {
            bc75_bpw, bc75_us, bn_us / (bc75_us > 1e-6 ? bc75_us : 1e-6), bc75_bpw, bn_bpw);
 }
 
+static void test_wave3_butterfly_and_monarch(void) {
+    /* 1. ButterflyQuant Givens: exact match to normalized FWHT at theta=pi/4 + exact L2 norm & inverse at arbitrary angles */
+    float x[16], y_fwht[16], y_bf[16];
+    float cos_t[4 * 8], sin_t[4 * 8];
+    const float inv_sq2 = 0.7071067811865475f;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        x[i] = (float)((int)i - 7) * 0.25f;
+        y_fwht[i] = x[i];
+        y_bf[i] = x[i];
+    }
+    for (uint32_t k = 0u; k < 32u; ++k) {
+        cos_t[k] = inv_sq2;
+        sin_t[k] = inv_sq2;
+    }
+    assert(zc_littlebit2_fwht_f32(y_fwht, 16u) == ZC_SUBBIT_OK);
+    assert(zc_butterfly_givens_f32(y_bf, 16u, cos_t, sin_t) == ZC_SUBBIT_OK);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        float diff = y_fwht[i] - y_bf[i];
+        assert((diff < 0.0f ? -diff : diff) < 1e-5f);
+    }
+    assert(zc_butterfly_givens_inv_f32(y_bf, 16u, cos_t, sin_t) == ZC_SUBBIT_OK);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        float diff = y_bf[i] - x[i];
+        assert((diff < 0.0f ? -diff : diff) < 1e-5f);
+    }
+
+    /* Arbitrary non-pi/4 angles via exact Pythagorean Givens pairs: c^2 + s^2 == 1 */
+    for (uint32_t k = 0u; k < 32u; ++k) {
+        float t = 0.15f + 0.04f * (float)k;
+        float denom = 1.0f + t * t;
+        cos_t[k] = (1.0f - t * t) / denom;
+        sin_t[k] = (2.0f * t) / denom;
+    }
+    double norm_in = 0.0, norm_out = 0.0;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        y_bf[i] = x[i];
+        norm_in += (double)x[i] * (double)x[i];
+    }
+    assert(zc_butterfly_givens_f32(y_bf, 16u, cos_t, sin_t) == ZC_SUBBIT_OK);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        norm_out += (double)y_bf[i] * (double)y_bf[i];
+    }
+    {
+        double ndiff = norm_in - norm_out;
+        assert((ndiff < 0.0 ? -ndiff : ndiff) < 1e-4);
+    }
+    assert(zc_butterfly_givens_inv_f32(y_bf, 16u, cos_t, sin_t) == ZC_SUBBIT_OK);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        float diff = y_bf[i] - x[i];
+        assert((diff < 0.0f ? -diff : diff) < 1e-5f);
+    }
+
+    /* 2. Monarch / Kronecker Orthogonal Transform on non-power-of-2 n = 12 * 16 = 192 */
+    const uint32_t n1 = 12u, n2 = 16u, n = n1 * n2;
+    float b1[12 * 12], b2[16 * 16];
+    float mv[192], mv_orig[192], scratch[192];
+    /* Build orthogonal Householder-like blocks: H = I - 2 * u * u^T / ||u||^2 */
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        uint32_t sz = (d == 0u) ? n1 : n2;
+        float *dst = (d == 0u) ? b1 : b2;
+        float u_vec[16];
+        double uu = 0.0;
+        for (uint32_t i = 0u; i < sz; ++i) {
+            u_vec[i] = (float)(i + 1u) * (d == 0u ? 0.3f : -0.2f);
+            uu += (double)u_vec[i] * (double)u_vec[i];
+        }
+        for (uint32_t r = 0u; r < sz; ++r) {
+            for (uint32_t c = 0u; c < sz; ++c) {
+                dst[r * sz + c] = ((r == c) ? 1.0f : 0.0f) -
+                                  (float)(2.0 * (double)u_vec[r] * (double)u_vec[c] / uu);
+            }
+        }
+    }
+    double m_norm_in = 0.0, m_norm_out = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        mv_orig[i] = (i == 0u) ? 50.0f : ((float)((int)(i % 13u) - 6) * 0.1f);
+        mv[i] = mv_orig[i];
+        m_norm_in += (double)mv_orig[i] * (double)mv_orig[i];
+    }
+    assert(zc_monarch_ortho_f32(mv, n1, n2, b1, b2, 1, 1, scratch, n) == ZC_SUBBIT_OK);
+    for (uint32_t i = 0u; i < n; ++i) {
+        m_norm_out += (double)mv[i] * (double)mv[i];
+    }
+    {
+        double mdiff = m_norm_in - m_norm_out;
+        assert((mdiff < 0.0 ? -mdiff : mdiff) < 1e-2);
+    }
+    assert(zc_monarch_inv_f32(mv, n1, n2, b1, b2, 1, 1, scratch, n) == ZC_SUBBIT_OK);
+    for (uint32_t i = 0u; i < n; ++i) {
+        float diff = mv[i] - mv_orig[i];
+        assert((diff < 0.0f ? -diff : diff) < 1e-4f);
+    }
+    printf("[PASS] Test 10: Wave 3 ButterflyQuant Givens (n=16) + Monarch Kronecker (n=192 non-2^k) exact L2 & inverse\n");
+}
+
 int main(void) {
     printf("=== ZC Sub-1-Bit & Algebraic Operator Codec Test & Benchmark Suite ===\n");
     test_popcnt64();
@@ -1534,6 +1629,7 @@ int main(void) {
     test_wave2_bitcos();
     test_wave2_tmac();
     test_wave2_littlebit2_hadamard_itq();
+    test_wave3_butterfly_and_monarch();
     run_benchmarks();
     run_wave2_benchmarks();
     printf("[ALL PASS] Sub-1-Bit & Algebraic Operator Codec tests & benchmarks passed.\n");

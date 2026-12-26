@@ -69,7 +69,7 @@ def _load_compiler_imports() -> None:
         TopItem,
         UnaryExpr,
     )
-    from zclang.codegen_c11 import emit_c11, emit_c11_header
+    from zclang.codegen_c11 import emit_c11, emit_c11_header, emit_rust_ffi
     from zclang.comptime import (
         TargetInfo,
         expand_imports_cimports_and_comptime,
@@ -124,6 +124,7 @@ def _load_compiler_imports() -> None:
             "UnaryExpr": UnaryExpr,
             "emit_c11": emit_c11,
             "emit_c11_header": emit_c11_header,
+            "emit_rust_ffi": emit_rust_ffi,
             "TargetInfo": TargetInfo,
             "expand_imports_cimports_and_comptime": expand_imports_cimports_and_comptime,
             "resolve_target_info": resolve_target_info,
@@ -178,6 +179,7 @@ _LAZY_DRIVER_NAMES = frozenset(
         "UnaryExpr",
         "emit_c11",
         "emit_c11_header",
+        "emit_rust_ffi",
         "TargetInfo",
         "expand_imports_cimports_and_comptime",
         "resolve_target_info",
@@ -1613,6 +1615,10 @@ def build_cc_compile_flags(
         flags.extend(["-fno-trapping-math", "-fno-math-errno"])
         if not debug_lines and sanitize == "none":
             flags.extend(["-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fmerge-all-constants"])
+        if eff_opt == "O3" and not tiny:
+            flags.append("-funroll-loops")
+            if cc_kind == "gcc":
+                flags.append("-fvect-cost-model=unlimited")
     if debug_lines:
         flags.append("-g")
     if flto:
@@ -1723,7 +1729,7 @@ def build_cc_command(
             compiler=cc_prefix[0],
             platform_name="win32",
         )
-        if tiny:
+        if tiny or opt.upper() in ("O2", "O3"):
             if "/link" not in tail_cl:
                 tail_cl.append("/link")
             tail_cl.extend(["/OPT:REF", "/OPT:ICF"])
@@ -1738,6 +1744,8 @@ def build_cc_command(
         return cmd
 
     eff_plat = _platform_name_for_target(target)
+    if opt.upper() in ("O2", "O3") and cc_kind in ("gcc", "clang") and not emit_lib and eff_plat == "linux":
+        cmd.append("-fno-plt")
     if emit_lib:
         if eff_plat != "win32" and eff_backend != "compcert":
             cmd.append("-fPIC")
@@ -1755,6 +1763,8 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
+            if eff_plat != "win32":
+                cmd.append("-Wl,--as-needed")
     if (
         eff_plat.startswith("linux")
         and eff_backend != "compcert"
@@ -2164,6 +2174,8 @@ def compile_source(
     emit_c_path: Optional[str] = None,
     emit_lib: bool = False,
     emit_header_path: Optional[str] = None,
+    emit_cmake_dir: Optional[str] = None,
+    emit_cargo_dir: Optional[str] = None,
     emit_proof_cert_path: Optional[str] = None,
     emit_lean_cert_path: Optional[str] = None,
     verify_lean_cert: bool = False,
@@ -2204,8 +2216,17 @@ def compile_source(
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
+    pgo: bool = False,
+    pgo_args: str = "",
+    explain_opt: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
+    if pgo and (emit_lib or target is not None):
+        raise ZcError.single(
+            code="E0001",
+            message="`--pgo` requires native gcc or clang executable output (not `--emit-lib` or `--target`)",
+            exit_code=EXIT_CLI_IO,
+        )
     _load_compiler_imports()
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
     target_info = resolve_target_info(
@@ -2320,13 +2341,14 @@ def compile_source(
 
     farkas_certs: List[Dict[str, Any]] = []
     gpu_bundles: List[Any] = []
+    eff_lib_mode = emit_lib or (emit_cmake_dir is not None) or (emit_cargo_dir is not None)
     c_code = emit_c11(
         prog,
         tc,
         qr,
         sc,
         aara,
-        lib_mode=emit_lib,
+        lib_mode=eff_lib_mode,
         cert_sink=farkas_certs if (emit_proof_cert_path is not None or emit_lean_cert_path is not None or verify_lean_cert or print_stats or memcheck) else None,
         emit_line_directives=(debug_lines or memcheck),
         backend=eff_backend,
@@ -2446,6 +2468,115 @@ def compile_source(
         resolved_header_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_header_path.write_text(h_code, encoding="utf-8")
 
+    if emit_cmake_dir is not None or emit_cargo_dir is not None:
+        pkg_stem = (
+            Path(filename).stem if filename and filename != "<input>" else "zc_lib"
+        )
+        pkg_ident = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in pkg_stem)
+        if not pkg_ident or pkg_ident[0].isdigit():
+            pkg_ident = "zc_" + pkg_ident
+        h_code_pkg = emit_c11_header(
+            prog, tc, qr, sc, aara, header_guard=f"ZCLANG_LIB_{pkg_ident.upper()}_H"
+        )
+        csrc_dir_pkg = _repo_csrc_dir()
+
+        def _copy_rt_headers(inc_dir: Path) -> None:
+            inc_dir.mkdir(parents=True, exist_ok=True)
+            for src_h in csrc_dir_pkg.glob("*.h"):
+                if src_h.is_file():
+                    shutil.copyfile(src_h, inc_dir / src_h.name)
+
+        if emit_cmake_dir is not None:
+            cm_dir = Path(emit_cmake_dir)
+            cm_inc = cm_dir / "include"
+            cm_src = cm_dir / "src"
+            _copy_rt_headers(cm_inc)
+            cm_src.mkdir(parents=True, exist_ok=True)
+            (cm_inc / f"{pkg_ident}.h").write_text(h_code_pkg, encoding="utf-8")
+            (cm_src / f"{pkg_ident}.c").write_text(c_code, encoding="utf-8")
+            cm_lists = (
+                "cmake_minimum_required(VERSION 3.16)\n"
+                f"project({pkg_ident}_zc LANGUAGES C)\n\n"
+                f"add_library({pkg_ident} STATIC src/{pkg_ident}.c)\n"
+                f"add_library(zc::{pkg_ident} ALIAS {pkg_ident})\n"
+                f"set_target_properties({pkg_ident} PROPERTIES\n"
+                "  C_STANDARD 11\n"
+                "  C_STANDARD_REQUIRED ON\n"
+                ")\n"
+                f"target_include_directories({pkg_ident} PUBLIC\n"
+                "  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>\n"
+                "  $<INSTALL_INTERFACE:include>\n"
+                ")\n"
+                "if(WIN32)\n"
+                f"  target_link_libraries({pkg_ident} PUBLIC ws2_32)\n"
+                "else()\n"
+                "  find_package(Threads REQUIRED)\n"
+                f"  target_link_libraries({pkg_ident} PUBLIC Threads::Threads m)\n"
+                "endif()\n"
+            )
+            (cm_dir / "CMakeLists.txt").write_text(cm_lists, encoding="utf-8")
+            cm_cfg = (
+                f"# Generated by zclang --emit-cmake\n"
+                f"if(NOT TARGET zc::{pkg_ident})\n"
+                f'  add_subdirectory("${{CMAKE_CURRENT_LIST_DIR}}" "${{CMAKE_CURRENT_BINARY_DIR}}/{pkg_ident}_build" EXCLUDE_FROM_ALL)\n'
+                f"endif()\n"
+            )
+            (cm_dir / f"{pkg_ident}Config.cmake").write_text(cm_cfg, encoding="utf-8")
+
+        if emit_cargo_dir is not None:
+            cg_dir = Path(emit_cargo_dir)
+            cg_inc = cg_dir / "include"
+            cg_csrc = cg_dir / "csrc"
+            cg_rs_src = cg_dir / "src"
+            _copy_rt_headers(cg_inc)
+            cg_csrc.mkdir(parents=True, exist_ok=True)
+            cg_rs_src.mkdir(parents=True, exist_ok=True)
+            (cg_inc / f"{pkg_ident}.h").write_text(h_code_pkg, encoding="utf-8")
+            (cg_csrc / f"{pkg_ident}.c").write_text(c_code, encoding="utf-8")
+            rs_ffi = emit_rust_ffi(prog, tc, qr, sc, aara)
+            (cg_rs_src / "lib.rs").write_text(rs_ffi, encoding="utf-8")
+            crate_name = f"{pkg_ident.replace('_', '-')}-sys"
+            cargo_toml = (
+                "[package]\n"
+                f'name = "{crate_name}"\n'
+                'version = "0.1.0"\n'
+                'edition = "2021"\n'
+                'build = "build.rs"\n'
+            )
+            (cg_dir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+            build_rs = (
+                "use std::env;\n"
+                "use std::path::PathBuf;\n"
+                "use std::process::Command;\n\n"
+                "fn main() {\n"
+                f'    println!("cargo:rerun-if-changed=csrc/{pkg_ident}.c");\n'
+                f'    println!("cargo:rerun-if-changed=include/{pkg_ident}.h");\n'
+                '    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());\n'
+                f'    let obj = out_dir.join("{pkg_ident}.o");\n'
+                f'    let lib = out_dir.join("lib{pkg_ident}.a");\n'
+                '    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());\n'
+                '    let status = Command::new(&cc)\n'
+                '        .args(["-std=c11", "-O3", "-fPIC", "-Iinclude", "-c"])\n'
+                f'        .arg("csrc/{pkg_ident}.c")\n'
+                '        .arg("-o")\n'
+                '        .arg(&obj)\n'
+                '        .status()\n'
+                '        .expect("failed to invoke C compiler");\n'
+                '    assert!(status.success(), "C compilation failed");\n'
+                '    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());\n'
+                '    let ar_status = Command::new(&ar)\n'
+                '        .arg("rcs")\n'
+                '        .arg(&lib)\n'
+                '        .arg(&obj)\n'
+                '        .status()\n'
+                '        .expect("failed to invoke archiver");\n'
+                '    assert!(ar_status.success(), "ar failed");\n'
+                '    println!("cargo:rustc-link-search=native={}", out_dir.display());\n'
+                f'    println!("cargo:rustc-link-lib=static={pkg_ident}");\n'
+                "}\n"
+            )
+            (cg_dir / "build.rs").write_text(build_rs, encoding="utf-8")
+
     # Determine where to write emitted C11
     resolved_c_path: Optional[Path] = None
     temp_dir_obj: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -2457,6 +2588,9 @@ def compile_source(
         resolved_c_path = Path(f"{out_bin}.c")
         resolved_c_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_c_path.write_text(c_code, encoding="utf-8")
+
+    if explain_opt and (out_bin is None or print_cc_cmd):
+        _emit_explain_opt_report(c_code)
 
     # If neither `-o` nor compilation is requested (e.g. `--emit-c` or `--dump-analysis` alone)
     if out_bin is None and not print_cc_cmd:
@@ -2687,49 +2821,214 @@ def compile_source(
                 target=target,
                 for_shared_lib=bool(emit_lib),
             )
-            full_cmd = build_cc_command(
-                [str(resolved_c_path), *src_and_objs],
-                str(out_path),
-                cc=cc,
-                backend=backend,
-                target=target,
-                opt=opt,
-                tiny=tiny,
-                debug_lines=debug_lines,
-                flto=flto,
-                fast_math=fast_math,
-                extra_cflags=extra_cflags,
-                march=march,
-                simd=simd,
-                sanitize=sanitize,
-                include_dirs=all_inc_dirs,
-                defines=defines,
-                emit_lib=emit_lib,
-                compile_only=False,
-                static_archives=static_archives,
-                shared_libs=shared_libs,
-                lib_dirs=lib_dirs,
-                libs=eff_libs,
-                csrc_dir=csrc_dir,
-                resolve_in_path=True,
-            )
-
-            proc = subprocess.run(
-                full_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            if proc.returncode != 0:
-                err_msg = (proc.stderr or proc.stdout or "").strip()
-                _raise_backend_compile_error(
-                    compiler_label, cc_kind, proc.returncode, err_msg, target=target
+            if pgo:
+                if emit_lib or target is not None or cc_kind not in ("gcc", "clang"):
+                    raise ZcError.single(
+                        code="E0001",
+                        message="`--pgo` requires native gcc or clang executable output (not `--emit-lib` or `--target`)",
+                        exit_code=EXIT_CLI_IO,
+                    )
+                with tempfile.TemporaryDirectory(prefix="zclang_pgo_") as pgo_tmp:
+                    pgo_dir = Path(pgo_tmp)
+                    prof_dir = pgo_dir / "prof"
+                    prof_dir.mkdir()
+                    gen_bin = pgo_dir / ("pgo_gen.exe" if os.name == "nt" else "pgo_gen")
+                    if cc_kind == "gcc":
+                        gen_cflags = [*extra_cflags, f"-fprofile-generate={prof_dir}"]
+                    else:
+                        profraw = prof_dir / "default.profraw"
+                        profdata = prof_dir / "default.profdata"
+                        gen_cflags = [*extra_cflags, f"-fprofile-instr-generate={profraw}"]
+                    gen_cmd = build_cc_command(
+                        [str(resolved_c_path), *src_and_objs],
+                        str(gen_bin),
+                        cc=cc,
+                        backend=backend,
+                        target=target,
+                        opt=opt,
+                        tiny=tiny,
+                        debug_lines=debug_lines,
+                        flto=flto,
+                        fast_math=fast_math,
+                        extra_cflags=gen_cflags,
+                        march=march,
+                        simd=simd,
+                        sanitize=sanitize,
+                        include_dirs=all_inc_dirs,
+                        defines=defines,
+                        emit_lib=False,
+                        compile_only=False,
+                        static_archives=static_archives,
+                        shared_libs=shared_libs,
+                        lib_dirs=lib_dirs,
+                        libs=eff_libs,
+                        csrc_dir=csrc_dir,
+                        resolve_in_path=True,
+                    )
+                    p_gen = subprocess.run(gen_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    if p_gen.returncode != 0:
+                        _raise_backend_compile_error(
+                            compiler_label, cc_kind, p_gen.returncode, (p_gen.stderr or p_gen.stdout or "").strip(), target=target
+                        )
+                    run_env = dict(os.environ)
+                    if cc_kind == "clang":
+                        run_env["LLVM_PROFILE_FILE"] = str(profraw)
+                    run_argv = [str(gen_bin), *(shlex.split(pgo_args) if pgo_args.strip() else [])]
+                    p_run = subprocess.run(run_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env)
+                    if p_run.returncode != 0:
+                        raise ZcError.single(
+                            code="E0001",
+                            message=f"`--pgo` training run exited with code {p_run.returncode}",
+                            exit_code=EXIT_CLI_IO,
+                        )
+                    if cc_kind == "gcc":
+                        use_cflags = [*extra_cflags, f"-fprofile-use={prof_dir}", "-fprofile-correction"]
+                    else:
+                        prof_tool = shutil.which("llvm-profdata")
+                        if not prof_tool:
+                            raise ZcError.single(
+                                code="E0001",
+                                message="`--pgo` with `--cc clang` requires `llvm-profdata` in PATH",
+                                exit_code=EXIT_CLI_IO,
+                            )
+                        p_mrg = subprocess.run(
+                            [prof_tool, "merge", f"-output={profdata}", str(profraw)],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        if p_mrg.returncode != 0:
+                            raise ZcError.single(
+                                code="E0001",
+                                message=f"`llvm-profdata merge` failed: {(p_mrg.stderr or p_mrg.stdout).strip()}",
+                                exit_code=EXIT_CLI_IO,
+                            )
+                        use_cflags = [*extra_cflags, f"-fprofile-instr-use={profdata}"]
+                    full_cmd = build_cc_command(
+                        [str(resolved_c_path), *src_and_objs],
+                        str(gen_bin),
+                        cc=cc,
+                        backend=backend,
+                        target=target,
+                        opt=opt,
+                        tiny=tiny,
+                        debug_lines=debug_lines,
+                        flto=flto,
+                        fast_math=fast_math,
+                        extra_cflags=use_cflags,
+                        march=march,
+                        simd=simd,
+                        sanitize=sanitize,
+                        include_dirs=all_inc_dirs,
+                        defines=defines,
+                        emit_lib=False,
+                        compile_only=False,
+                        static_archives=static_archives,
+                        shared_libs=shared_libs,
+                        lib_dirs=lib_dirs,
+                        libs=eff_libs,
+                        csrc_dir=csrc_dir,
+                        resolve_in_path=True,
+                    )
+                    proc = subprocess.run(
+                        full_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    if proc.returncode != 0:
+                        err_msg = (proc.stderr or proc.stdout or "").strip()
+                        _raise_backend_compile_error(
+                            compiler_label, cc_kind, proc.returncode, err_msg, target=target
+                        )
+                    shutil.move(str(gen_bin), str(out_path))
+            else:
+                opt_info_flags: List[str] = []
+                if explain_opt:
+                    if cc_kind == "gcc":
+                        opt_info_flags = ["-fopt-info-vec-optimized"]
+                    elif cc_kind == "clang":
+                        opt_info_flags = ["-Rpass=loop-vectorize"]
+                full_cmd = build_cc_command(
+                    [str(resolved_c_path), *src_and_objs],
+                    str(out_path),
+                    cc=cc,
+                    backend=backend,
+                    target=target,
+                    opt=opt,
+                    tiny=tiny,
+                    debug_lines=debug_lines,
+                    flto=flto,
+                    fast_math=fast_math,
+                    extra_cflags=[*extra_cflags, *opt_info_flags],
+                    march=march,
+                    simd=simd,
+                    sanitize=sanitize,
+                    include_dirs=all_inc_dirs,
+                    defines=defines,
+                    emit_lib=emit_lib,
+                    compile_only=False,
+                    static_archives=static_archives,
+                    shared_libs=shared_libs,
+                    lib_dirs=lib_dirs,
+                    libs=eff_libs,
+                    csrc_dir=csrc_dir,
+                    resolve_in_path=True,
                 )
+
+                proc = subprocess.run(
+                    full_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or proc.stdout or "").strip()
+                    _raise_backend_compile_error(
+                        compiler_label, cc_kind, proc.returncode, err_msg, target=target
+                    )
+                if explain_opt:
+                    _emit_explain_opt_report(
+                        c_code, backend_notes=(proc.stderr or proc.stdout or "")
+                    )
     finally:
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
 
     return EXIT_OK, c_code, analysis_dict, warnings
+
+
+def _emit_explain_opt_report(c_code: str, *, backend_notes: str = "") -> None:
+    counts = [
+        ("Farkas BCE elided", c_code.count("/* [ZC FARKAS PROVED]")),
+        ("Temporal Register-Blocked SoA", c_code.count("/* Temporal Register-Blocked SoA Loop")),
+        ("Conflict-Free SoA SIMD", c_code.count("/* Brique 8: Conflict-Free SoA")),
+        ("2D L1-Tile", c_code.count("/* [ZC 2D L1-TILE")),
+        ("Stride-Fill 4x", c_code.count("/* [ZC STRIDE-FILL 4x]")),
+        ("Butterfly Radix-8 Register-Tile", c_code.count("/* [ZC BUTTERFLY RADIX-8")),
+        ("StreamCursor Coalesced Reads", c_code.count("/* [ZC CURSOR-COALESCE]")),
+        ("Niche Options (1B)", c_code.count("/* niche-packed Option */")),
+        (
+            "Target Clones (SIMD dispatch)",
+            sum(1 for ln in c_code.splitlines() if ln.startswith("ZC_TARGET_CLONES_SIMD ")) // 2,
+        ),
+        ("Guaranteed Tail Calls (musttail)", max(0, c_code.count("ZC_MUSTTAIL return"))),
+        ("ZC_CONST", c_code.count("ZC_CONST")),
+        ("ZC_PURE", c_code.count("ZC_PURE")),
+        ("ZC_RESTRICT", c_code.count("ZC_RESTRICT")),
+        ("ZC_ASSUME_ALIGNED", c_code.count("ZC_ASSUME_ALIGNED")),
+        ("ZC_RT_UNLIKELY", c_code.count("ZC_RT_UNLIKELY")),
+    ]
+    print("[zc explain-opt] ZC -> C11 optimization markers:", file=sys.stderr)
+    for label, count in counts:
+        print(f"  - {label}: {count}", file=sys.stderr)
+    notes = [line.strip() for line in backend_notes.splitlines() if line.strip()]
+    if notes:
+        print(f"[zc explain-opt] Backend vectorization remarks ({len(notes)}):", file=sys.stderr)
+        for line in notes[:20]:
+            print(f"  {line}", file=sys.stderr)
+        if len(notes) > 20:
+            print(f"  ... ({len(notes) - 20} more)", file=sys.stderr)
 
 
 _OPTIONS_WITH_VALUE = frozenset(
@@ -2838,6 +3137,8 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument("--emit-c", dest="emit_c", default=None, help="Write emitted C11 source to path")
     parser.add_argument("--emit-lib", action="store_true", help="Compile in library mode (no main required; emits C-ABI exports + .h header)")
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
+    parser.add_argument("--emit-cmake", dest="emit_cmake", default=None, help="Emit self-contained CMake static-library package (CMakeLists.txt, Config.cmake, .h, .c) into directory")
+    parser.add_argument("--emit-cargo", dest="emit_cargo", default=None, help="Emit self-contained Cargo FFI sys-crate (Cargo.toml, build.rs, src/lib.rs, .h, .c) into directory")
     parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
     parser.add_argument("--emit-lean-cert", dest="emit_lean_cert", default=None, help="Emit Pure Lean 4.36.0 Core (zero Mathlib) proof file certifying all static Farkas obligations")
     parser.add_argument("--verify-lean", dest="verify_lean", action="store_true", help="Compile emitted Pure Lean 4.36.0 Core Farkas certificates through the Lean 4 kernel")
@@ -2963,6 +3264,22 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print exact C compiler command argv and exit without invoking the backend compiler",
     )
     parser.add_argument("--flto", action="store_true", help="Enable -flto")
+    parser.add_argument(
+        "--explain-opt",
+        action="store_true",
+        help="Print ZC & C11 backend optimization summary to stderr",
+    )
+    parser.add_argument(
+        "--pgo",
+        action="store_true",
+        help="Run 2-step Profile-Guided Optimization (instrument, run once, recompile with profile)",
+    )
+    parser.add_argument(
+        "--pgo-args",
+        dest="pgo_args",
+        default="",
+        help="Arguments passed to the training run during `--pgo`",
+    )
     parser.add_argument(
         "--fast-math",
         dest="fast_math",
@@ -6313,6 +6630,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
+        and ns.emit_cmake is None
+        and ns.emit_cargo is None
         and ns.emit_proof_cert is None
         and ns.emit_lean_cert is None
         and not ns.verify_lean
@@ -6375,6 +6694,8 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 emit_c_path=ns.emit_c,
                 emit_lib=ns.emit_lib,
                 emit_header_path=ns.emit_header,
+                emit_cmake_dir=ns.emit_cmake,
+                emit_cargo_dir=ns.emit_cargo,
                 emit_proof_cert_path=ns.emit_proof_cert,
                 emit_lean_cert_path=ns.emit_lean_cert,
                 verify_lean_cert=ns.verify_lean,
@@ -6390,6 +6711,9 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 debug_lines=ns.debug_lines,
                 print_cc_cmd=ns.print_cc_cmd,
                 flto=ns.flto,
+                pgo=ns.pgo,
+                pgo_args=ns.pgo_args,
+                explain_opt=ns.explain_opt,
                 fast_math=ns.fast_math,
                 extra_cflags=ns.extra_cflags,
                 march=ns.march,

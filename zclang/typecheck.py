@@ -37,6 +37,7 @@ from zclang.ast import (
     ExternBlock,
     ExternFn,
     FieldExpr,
+    FixedArrayType,
     FlagMember,
     FlagsDef,
     FnDef,
@@ -54,6 +55,7 @@ from zclang.ast import (
     LitPat,
     MatchArm,
     MatchExpr,
+    NamedType,
     OpaqueDef,
     ParForStmt,
     ParReduceExpr,
@@ -93,12 +95,14 @@ from zclang.ast import (
     UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
+    VarArrayType,
     VarPat,
     WhileStmt,
     WildcardPat,
     is_lvalue,
 )
 from zclang.errors import (
+    EXIT_AARA,
     Diagnostic,
     DiagnosticFix,
     ErrorCollector,
@@ -186,11 +190,14 @@ from zclang.typesys import (
     VarPatCtorInfo,
     ViewRefTy,
     WireStructInfo,
+    MAX_STATIC_OBJECT_BYTES,
     c_align_of,
     c_size_estimate,
+    checked_static_byte_size,
     contains_ptr_type,
     contains_slice_type,
     contains_vararray_type,
+    format_byte_size,
     int_type_bounds,
     int_type_info,
     is_copyable_value,
@@ -247,6 +254,7 @@ _RESERVED_TYPE_NAMES = frozenset(
         "cstr",
         "usize",
         "dyn",
+        "isize",
     }
     | set(_INT_LITERAL_BOUNDS.keys())
 )
@@ -566,6 +574,8 @@ class _VarBinding:
     var_id: int = 0
     decl_span: Optional[SourceSpan] = None
     track_unused: bool = False
+    is_const_val: bool = False
+    const_val: Optional[Union[int, bool]] = None
 
 
 @dataclass
@@ -670,6 +680,11 @@ class _MarangetChecker:
             nid = id(pat)
             if nid in self.varpat_ctors:
                 info = self.varpat_ctors[nid]
+                if info.is_const:
+                    if isinstance(info.const_value, bool):
+                        return _MPatCtor(bool(info.const_value), ())
+                    if isinstance(info.const_value, int):
+                        return _MPatCtor(int(info.const_value), ())
                 return _MPatCtor(info.ctor_name, ())
             return _WILD
         if isinstance(pat, LitPat):
@@ -1071,6 +1086,11 @@ class TypeChecker:
         self._block_frames: List[_BlockYieldFrame] = []
         self._raw_depth: int = 0
         self._strict_pub_modules: Set[str] = set()
+        self._private_by_file: Dict[Tuple[str, str], str] = {}
+        self._private_orig_index: Dict[str, Tuple[str, str]] = {}
+        for orig_n, mangled_n, kind, def_f in self.prog.private_symbol_origins:
+            self._private_by_file[(def_f, orig_n)] = mangled_n
+            self._private_orig_index.setdefault(orig_n, (kind, def_f))
         self._next_var_id: int = 1
         self._assigned: Set[int] = set()
         self._used_vars: Set[int] = set()
@@ -1087,18 +1107,104 @@ class TypeChecker:
         self._active_phase_transitions: Set[Tuple[str, str, str]] = set()
         self._row_field_guards: List[Expr] = []
 
+    def _check_private_orig_access(
+        self,
+        name: str,
+        use_span: SourceSpan,
+        *,
+        allowed_kinds: Optional[Set[str]] = None,
+    ) -> None:
+        entry = self._private_orig_index.get(name)
+        if entry is None:
+            return
+        kind, def_file = entry
+        if (allowed_kinds is None or kind in allowed_kinds) and use_span.file != def_file:
+            raise ZcError.single(
+                code="E2009",
+                message=f"{kind} `{name}` is private to module `{def_file}`",
+                span=use_span,
+                hint=f"prefix `{name}` with `pub` in `{def_file}` to export it across modules",
+            )
+
+    def _check_te_private_names(self, texpr: TypeExpr) -> None:
+        if isinstance(texpr, NamedType):
+            if (
+                texpr.name not in self.enums
+                and texpr.name not in self.structs
+                and texpr.name not in self.flags
+                and texpr.name not in self.opaques
+            ):
+                self._check_private_orig_access(
+                    texpr.name,
+                    texpr.span,
+                    allowed_kinds={"struct", "enum", "flags", "opaque", "contract"},
+                )
+            for a in texpr.type_args:
+                if isinstance(a, TypeExpr):
+                    self._check_te_private_names(a)
+        elif isinstance(texpr, FixedArrayType):
+            if isinstance(texpr.size, str):
+                self._check_private_orig_access(texpr.size, texpr.span, allowed_kinds={"constant"})
+            self._check_te_private_names(texpr.elem)
+        elif isinstance(texpr, VarArrayType):
+            if isinstance(texpr.cap, str):
+                self._check_private_orig_access(texpr.cap, texpr.span, allowed_kinds={"constant"})
+            self._check_te_private_names(texpr.elem)
+        elif hasattr(texpr, "elem") and isinstance(getattr(texpr, "elem"), TypeExpr):
+            self._check_te_private_names(getattr(texpr, "elem"))
+        elif hasattr(texpr, "ok_type") and hasattr(texpr, "err_type"):
+            self._check_te_private_names(getattr(texpr, "ok_type"))
+            self._check_te_private_names(getattr(texpr, "err_type"))
+        elif hasattr(texpr, "elems"):
+            for el in getattr(texpr, "elems"):
+                if isinstance(el, TypeExpr):
+                    self._check_te_private_names(el)
+        elif hasattr(texpr, "params"):
+            for p in getattr(texpr, "params"):
+                if isinstance(p, TypeExpr):
+                    self._check_te_private_names(p)
+            rt = getattr(texpr, "return_type", None)
+            if isinstance(rt, TypeExpr):
+                self._check_te_private_names(rt)
+
+    def _check_static_object_size(
+        self, ty: Type, span: SourceSpan, context: str = "static object"
+    ) -> int:
+        sz = checked_static_byte_size(ty, self.enums, self.structs)
+        if sz > MAX_STATIC_OBJECT_BYTES:
+            raise ZcError.single(
+                code="E5601",
+                message=(
+                    f"{context} `{ty.pretty()}` requires {sz} B ({format_byte_size(sz)}), "
+                    f"exceeding the maximum static object size of {MAX_STATIC_OBJECT_BYTES} B (256 MiB)"
+                ),
+                span=span,
+                exit_code=EXIT_AARA,
+                hint="allocate large buffers (> 256 MiB) via virtual memory (`std/vmem` or `std/mmap`) instead of static stack/BSS arrays",
+                kind="static_bss_overflow",
+                facts={"size_bytes": sz, "limit_bytes": MAX_STATIC_OBJECT_BYTES},
+            )
+        return sz
+
     def _resolve_te(
         self, texpr: TypeExpr, *, allow_void: bool = False, allow_ref: bool = False
     ) -> Type:
-        return resolve_type_expr(
-            texpr,
-            self.enums,
-            self.structs,
-            opaques=self.opaques,
-            flags=self.flags,
-            allow_void=allow_void,
-            allow_ref=allow_ref,
-        )
+        try:
+            ty = resolve_type_expr(
+                texpr,
+                self.enums,
+                self.structs,
+                opaques=self.opaques,
+                flags=self.flags,
+                allow_void=allow_void,
+                allow_ref=allow_ref,
+            )
+        except ZcError:
+            self._check_te_private_names(texpr)
+            raise
+        if isinstance(ty, FixedArrayTy):
+            self._check_static_object_size(ty, texpr.span, "fixed array")
+        return ty
 
     @staticmethod
     def _format_struct_def_summary(sinfo: StructDefInfo) -> str:
@@ -1884,6 +1990,7 @@ class TypeChecker:
                     is_pub=f.is_pub,
                     bit_offset=bit_off,
                     bit_width=bit_w,
+                    is_const=f.is_const,
                 )
                 fields_list.append(finfo)
                 field_map[f.name] = finfo
@@ -1941,6 +2048,7 @@ class TypeChecker:
                     is_pub=f.is_pub,
                     bit_offset=cur_bo,
                     bit_width=bw,
+                    is_const=f.is_const,
                 )
                 cur_bo += bw
                 new_fields.append(nf)
@@ -2123,6 +2231,8 @@ class TypeChecker:
                 is_pub=einfo.is_pub,
                 underlying_type=einfo.underlying_type,
             )
+            if not rec:
+                self._check_static_object_size(EnumTy(ename), einfo.ast_node.span, f"enum `{ename}`")
 
         # Pass 1d: collect & validate extern "C" and fn signatures first so C-ABI structs are known
         for item in self.prog.items:
@@ -2372,6 +2482,8 @@ class TypeChecker:
                 is_linear=sinfo.is_linear,
                 flattened_opt_fields=sinfo.flattened_opt_fields,
             )
+            if sinfo.cimport_header is None:
+                self._check_static_object_size(StructTy(sname), sinfo.ast_node.span, f"struct `{sname}`")
         # Wall 3B: validate `#[wire(...)]` attributes on structs
         for sname, sinfo in self.structs.items():
             for attr in sinfo.attrs:
@@ -2462,6 +2574,8 @@ class TypeChecker:
                 finally:
                     self._pop_scope()
                 cint = self._eval_const_int_expr(item.init)
+                cbool = self._eval_const_bool_expr(item.init)
+                cctor = self.ident_ctors.get(id(item.init))
                 self.consts[item.name] = ConstDefInfo(
                     name=item.name,
                     ty=cty,
@@ -2469,6 +2583,8 @@ class TypeChecker:
                     attrs=item.attrs,
                     ast_node=item,
                     is_pub=item.is_pub,
+                    const_bool=cbool,
+                    const_ctor=cctor,
                 )
 
         # Pass 1f: ZC 2.0 `table`, `incremental view`, and `phase` declarations
@@ -2572,6 +2688,12 @@ class TypeChecker:
         if isinstance(expr, IdentExpr):
             if extra_consts is not None and expr.name in extra_consts:
                 return extra_consts[expr.name]
+            if self._scopes:
+                lb = self._lookup(expr.name)
+                if lb is not None:
+                    if isinstance(lb.const_val, int) and not isinstance(lb.const_val, bool):
+                        return lb.const_val
+                    return None
             if expr.name in self.consts:
                 return self.consts[expr.name].const_int
             return None
@@ -2596,9 +2718,12 @@ class TypeChecker:
             if expr.op == "*":
                 return lv * rv
             if expr.op == "/" and rv != 0:
-                return int(lv / rv) if lv * rv < 0 else lv // rv
+                q = abs(lv) // abs(rv)
+                return -q if (lv < 0) ^ (rv < 0) else q
             if expr.op == "%" and rv != 0:
-                return lv % rv
+                q = abs(lv) // abs(rv)
+                td = -q if (lv < 0) ^ (rv < 0) else q
+                return lv - td * rv
             if expr.op == "<<" and 0 <= rv < 64:
                 return lv << rv
             if expr.op == ">>" and 0 <= rv < 64:
@@ -2610,6 +2735,86 @@ class TypeChecker:
             if expr.op == "^":
                 return lv ^ rv
         return None
+
+    def _eval_const_bool_expr(self, expr: Expr) -> Optional[bool]:
+        if isinstance(expr, LitExpr) and expr.kind == "bool" and isinstance(expr.value, bool):
+            return expr.value
+        if isinstance(expr, IdentExpr):
+            if self._scopes:
+                lb = self._lookup(expr.name)
+                if lb is not None:
+                    if isinstance(lb.const_val, bool):
+                        return lb.const_val
+                    return None
+            if expr.name in self.consts:
+                return self.consts[expr.name].const_bool
+            return None
+        if isinstance(expr, UnaryExpr) and expr.op == "!":
+            v = self._eval_const_bool_expr(expr.operand)
+            return None if v is None else (not v)
+        if isinstance(expr, BinExpr):
+            if expr.op in ("&&", "||"):
+                lv = self._eval_const_bool_expr(expr.left)
+                rv = self._eval_const_bool_expr(expr.right)
+                if lv is None or rv is None:
+                    return None
+                return (lv and rv) if expr.op == "&&" else (lv or rv)
+            if expr.op in ("==", "!=", "<", "<=", ">", ">="):
+                li = self._eval_const_int_expr(expr.left)
+                ri = self._eval_const_int_expr(expr.right)
+                if li is not None and ri is not None:
+                    if expr.op == "==":
+                        return li == ri
+                    if expr.op == "!=":
+                        return li != ri
+                    if expr.op == "<":
+                        return li < ri
+                    if expr.op == "<=":
+                        return li <= ri
+                    if expr.op == ">":
+                        return li > ri
+                    return li >= ri
+        return None
+
+    def _check_static_int_binop_ub(
+        self,
+        op: str,
+        lhs_expr: Expr,
+        rhs_expr: Expr,
+        ty: Type,
+        span: SourceSpan,
+    ) -> None:
+        if not is_int_type(ty):
+            return
+        info = int_type_info(ty)
+        if info is None:
+            return
+        is_signed, width = info
+        lo, _hi = int_type_bounds(ty)
+        rval = self._eval_const_int_expr(rhs_expr)
+        if op in ("/", "%"):
+            op_word = "division" if op == "/" else "modulo"
+            if rval == 0:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"integer {op_word} by zero",
+                    span=rhs_expr.span,
+                )
+            if is_signed and rval == -1:
+                lval = self._eval_const_int_expr(lhs_expr)
+                if lval == lo:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"signed integer {op_word} overflow (`{lo} {op} -1` overflows `{ty.pretty()}`)",
+                        span=span,
+                    )
+        elif op in ("<<", ">>"):
+            if rval is not None and (rval < 0 or rval >= width):
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"shift count `{rval}` is out of bounds for `{ty.pretty()}` (valid range: `0..{width}`)",
+                    span=rhs_expr.span,
+                )
 
     def _check_struct_cycle(
         self, sname: str, visiting: Set[str], span: SourceSpan
@@ -2651,7 +2856,7 @@ class TypeChecker:
             mult = Mult.ONE
         else:
             mult = Mult.MANY
-        eff_is_mut = p.is_mut or is_ref_te
+        eff_is_mut = (p.is_mut or is_ref_te) and not p.is_const_type
         eff_by_ref = is_ref_te or p.by_ref or (allow_struct_by_ref and p.is_mut and isinstance(pty, StructTy))
         return ParamInfo(
             name=p.name,
@@ -2662,6 +2867,7 @@ class TypeChecker:
             ast_node=p,
             is_self=p.is_self,
             by_ref=eff_by_ref,
+            is_const_type=p.is_const_type,
         )
 
     def _resolve_extern_fn(
@@ -2806,6 +3012,23 @@ class TypeChecker:
                     code="E2051",
                     message=f"`#[{ma.name}({cap_n})]` on `{fdef.name}` requires a non-void scalar return type, found `{ret_ty.pretty()}`",
                     span=ma.span,
+                )
+            memo_bytes = cap_n * (
+                max(1, checked_static_byte_size(params[0].ty, self.enums, self.structs))
+                + max(1, checked_static_byte_size(ret_ty, self.enums, self.structs))
+                + 1
+            )
+            if memo_bytes > MAX_STATIC_OBJECT_BYTES:
+                raise ZcError.single(
+                    code="E5601",
+                    message=(
+                        f"`#[{ma.name}({cap_n})]` table on `{fdef.name}` requires {memo_bytes} B ({format_byte_size(memo_bytes)}), "
+                        f"exceeding the maximum static object size of {MAX_STATIC_OBJECT_BYTES} B (256 MiB)"
+                    ),
+                    span=ma.span,
+                    exit_code=EXIT_AARA,
+                    kind="static_bss_overflow",
+                    facts={"size_bytes": memo_bytes, "limit_bytes": MAX_STATIC_OBJECT_BYTES},
                 )
 
         # Validate `#[silicon_op(...)]` open hardware dialect contracts (E5401 / E5402)
@@ -3199,6 +3422,8 @@ class TypeChecker:
         initialized: bool = True,
         decl_span: Optional[SourceSpan] = None,
         track_unused: bool = False,
+        is_const_val: bool = False,
+        const_val: Optional[Union[int, bool]] = None,
     ) -> _VarBinding:
         vid = self._next_var_id
         self._next_var_id += 1
@@ -3211,6 +3436,8 @@ class TypeChecker:
             var_id=vid,
             decl_span=decl_span or span,
             track_unused=track_unused,
+            is_const_val=is_const_val,
+            const_val=const_val,
         )
         prev = self._scopes[-1].get(name)
         if prev is not None:
@@ -3255,7 +3482,15 @@ class TypeChecker:
         self._cf_escaped_targets = set()
         self._branch_guards = _BranchGuardState()
         for p in finfo.params:
-            self._bind(p.name, p.ty, p.is_mut, p.explicit_mult, p.ast_node.span, initialized=True)
+            self._bind(
+                p.name,
+                p.ty,
+                p.is_mut,
+                p.explicit_mult,
+                p.ast_node.span,
+                initialized=True,
+                is_const_val=p.is_const_type,
+            )
         self._current_return_type = finfo.return_type
         self._current_fn_name = fdef.name
         self._current_fn_node = fdef
@@ -3598,6 +3833,14 @@ class TypeChecker:
             if stmt.type_expr is not None:
                 ann_ty = self._resolve_te(stmt.type_expr, allow_void=False)
 
+            decl_const_val = bool(
+                stmt.is_const
+                or (
+                    isinstance(stmt.type_expr, (FixedArrayType, VarArrayType))
+                    and stmt.type_expr.is_const
+                )
+            )
+
             # Case 1: uninitialized declaration `x: T` (definite assignment tracked)
             if stmt.init is None:
                 if stmt.is_const:
@@ -3622,12 +3865,13 @@ class TypeChecker:
                 self._bind(
                     stmt.bind.name,
                     ann_ty,
-                    is_mut=stmt.bind.is_mut,
+                    is_mut=stmt.bind.is_mut and not decl_const_val,
                     mult=mult_from_qual(stmt.bind.mult),
                     span=stmt.bind.span,
                     initialized=False,
                     decl_span=stmt.span,
                     track_unused=True,
+                    is_const_val=decl_const_val,
                 )
                 return
 
@@ -3647,7 +3891,7 @@ class TypeChecker:
                         hint="add `: Type` before `:= uninit`",
                     )
                 self._record_expr(stmt.init, ann_ty)
-                self._bind_let_pattern(stmt.bind, ann_ty, stmt.span)
+                self._bind_let_pattern(stmt.bind, ann_ty, stmt.span, is_const_val=decl_const_val)
                 return
 
             # Case 3: regular initialized declaration
@@ -3687,7 +3931,18 @@ class TypeChecker:
                     init_ty = ann_ty
             else:
                 init_ty = self._synth_expr(stmt.init)
-            self._bind_let_pattern(stmt.bind, init_ty, stmt.span)
+            local_cval: Optional[Union[int, bool]] = None
+            if stmt.is_const:
+                local_cval = self._eval_const_int_expr(stmt.init)
+                if local_cval is None:
+                    local_cval = self._eval_const_bool_expr(stmt.init)
+            self._bind_let_pattern(
+                stmt.bind,
+                init_ty,
+                stmt.span,
+                is_const_val=decl_const_val,
+                const_val=local_cval,
+            )
             if isinstance(stmt.bind, IdentBind):
                 nb = self._lookup(stmt.bind.name)
                 if nb is not None:
@@ -3872,6 +4127,7 @@ class TypeChecker:
                         span=stmt.span,
                     )
                 self._check_expr(stmt.value, lhs_ty)
+                self._check_static_int_binop_ub(stmt.op, stmt.target, stmt.value, lhs_ty, stmt.span)
             elif stmt.op in ("&", "|", "^") and isinstance(lhs_ty, FlagsTy):
                 self._check_expr(stmt.value, lhs_ty)
             elif stmt.op in ("%", "&", "|", "^"):
@@ -3882,6 +4138,7 @@ class TypeChecker:
                         span=stmt.span,
                     )
                 self._check_expr(stmt.value, lhs_ty)
+                self._check_static_int_binop_ub(stmt.op, stmt.target, stmt.value, lhs_ty, stmt.span)
             elif stmt.op in ("<<", ">>"):
                 if not is_int_type(lhs_ty):
                     raise ZcError.single(
@@ -3899,6 +4156,7 @@ class TypeChecker:
                             message=f"compound shift `{stmt.op}=` count must be integer, found `{rty.pretty()}`",
                             span=stmt.value.span,
                         )
+                self._check_static_int_binop_ub(stmt.op, stmt.target, stmt.value, lhs_ty, stmt.span)
             else:
                 raise ZcError.single(
                     code="E2001",
@@ -4167,18 +4425,28 @@ class TypeChecker:
             span=getattr(stmt, "span", None),
         )
 
-    def _bind_let_pattern(self, bind: LetBind, ty: Type, span: SourceSpan) -> None:
+    def _bind_let_pattern(
+        self,
+        bind: LetBind,
+        ty: Type,
+        span: SourceSpan,
+        *,
+        is_const_val: bool = False,
+        const_val: Optional[Union[int, bool]] = None,
+    ) -> None:
         self.bind_types[id(bind)] = ty
         if isinstance(bind, IdentBind):
             self._bind(
                 bind.name,
                 ty,
-                is_mut=bind.is_mut,
+                is_mut=bind.is_mut and not is_const_val,
                 mult=mult_from_qual(bind.mult),
                 span=bind.span,
                 initialized=True,
                 decl_span=span,
                 track_unused=True,
+                is_const_val=is_const_val,
+                const_val=const_val,
             )
             return
         if isinstance(bind, TupleBind):
@@ -4201,6 +4469,18 @@ class TypeChecker:
             for sub_b, sub_t in zip(bind.elems, ty.elems):
                 self._bind_let_pattern(sub_b, sub_t, span)
             return
+
+    def _expr_touches_const_field(self, target: Expr) -> Optional[Tuple[str, str]]:
+        cur: Expr = target
+        while isinstance(cur, (FieldExpr, IndexExpr)):
+            if isinstance(cur, FieldExpr):
+                recv_ty = self.expr_types.get(id(cur.target))
+                if isinstance(recv_ty, StructTy) and recv_ty.name in self.structs:
+                    fld = self.structs[recv_ty.name].field_map.get(cur.field)
+                    if fld is not None and fld.is_const:
+                        return (recv_ty.name, cur.field)
+            cur = cur.target
+        return None
 
     def _check_lvalue(self, target: Expr, stmt_span: SourceSpan) -> Type:
         # Walk to base identifier to verify mutability
@@ -4226,9 +4506,14 @@ class TypeChecker:
             )
         assert binding is not None
         self._used_vars.add(binding.var_id)
-        assert binding is not None
         if is_error_type(binding.ty):
             return ERROR_TY
+        if binding.is_const_val and not (has_index and isinstance(binding.ty, SliceTy) and binding.ty.is_mut):
+            raise ZcError.single(
+                code="E2001",
+                message=f"cannot mutate `const` binding `{cur.name}`",
+                span=stmt_span,
+            )
         if not binding.is_mut and not (has_index and binding.mult == Mult.ONE):
             if has_index and isinstance(binding.ty, SliceTy) and binding.ty.is_mut:
                 pass
@@ -4250,7 +4535,15 @@ class TypeChecker:
                 message=f"cannot mutate element through immutable `{binding.ty.pretty()}` `{cur.name}` (use `MutSlice<{binding.ty.elem.pretty()}>`)",
                 span=stmt_span,
             )
-        return self._synth_expr(target)
+        res_ty = self._synth_expr(target)
+        cf = self._expr_touches_const_field(target)
+        if cf is not None:
+            raise ZcError.single(
+                code="E2001",
+                message=f"cannot mutate `const` field `{cf[0]}.{cf[1]}`",
+                span=stmt_span,
+            )
+        return res_ty
 
     # ------------------------------------------------------------------
     # Bidirectional Expressions
@@ -4726,7 +5019,9 @@ class TypeChecker:
                 entries=tuple(raw_plans),
                 fill=None,
             )
-            return self._record_expr(expr, FixedArrayTy(elem_ty, max_end))
+            arr_ty_fill = FixedArrayTy(elem_ty, max_end)
+            self._check_static_object_size(arr_ty_fill, expr.span, "fixed array")
+            return self._record_expr(expr, arr_ty_fill)
 
         size = expected.size
         elem_ty = expected.elem
@@ -4816,6 +5111,7 @@ class TypeChecker:
             entries=tuple(entry_plans),
             fill=expr.fill,
         )
+        self._check_static_object_size(expected, expr.span, "fixed array")
         return self._record_expr(expr, expected)
 
     def _check_expr(self, expr: Expr, expected: Type) -> Type:
@@ -4901,6 +5197,8 @@ class TypeChecker:
             return self._record_expr(expr, expected)
 
         if isinstance(expr, ArrayRepeatExpr) and isinstance(expected, FixedArrayTy):
+            if isinstance(expr.count, str):
+                self._check_private_orig_access(expr.count, expr.span, allowed_kinds={"constant"})
             if expr.count != expected.size:
                 raise ZcError.single(
                     code="E2001",
@@ -4908,6 +5206,7 @@ class TypeChecker:
                     span=expr.span,
                 )
             self._check_expr(expr.value, expected.elem)
+            self._check_static_object_size(expected, expr.span, "fixed array")
             return self._record_expr(expr, expected)
 
         if isinstance(expr, BytesLitExpr):
@@ -5004,6 +5303,7 @@ class TypeChecker:
                     return self._record_expr(expr, ERROR_TY)
                 if ty != expected:
                     self._raise_type_mismatch(expected, ty, expr.span)
+                self._check_static_int_binop_ub(expr.op, expr.left, expr.right, ty, expr.span)
                 return self._record_expr(expr, ty)
             if expr.op in ("%", "&", "|", "^", "+%", "-%", "*%", "+|", "-|") and is_int_type(expected):
                 ty = self._unify_numeric_pair(
@@ -5013,6 +5313,7 @@ class TypeChecker:
                     return self._record_expr(expr, ERROR_TY)
                 if ty != expected:
                     self._raise_type_mismatch(expected, ty, expr.span)
+                self._check_static_int_binop_ub(expr.op, expr.left, expr.right, ty, expr.span)
                 return self._record_expr(expr, ty)
             if expr.op in ("<<", ">>") and is_int_type(expected):
                 self._check_expr(expr.left, expected)
@@ -5026,6 +5327,7 @@ class TypeChecker:
                             message=f"shift count must be integer, found `{rty.pretty()}`",
                             span=expr.right.span,
                         )
+                self._check_static_int_binop_ub(expr.op, expr.left, expr.right, expected, expr.span)
                 return self._record_expr(expr, expected)
 
         if isinstance(expr, IdentExpr) and expr.name == "None" and self._lookup("None") is None:
@@ -5384,12 +5686,21 @@ class TypeChecker:
                     message="cannot infer type parameter `T` for `None`; add an `Option<T>` type annotation",
                     span=expr.span,
                 )
-            # Check for unambiguous nullary enum variant
+            # Check for unambiguous nullary enum variant (skipping private enums from other modules)
             matches: List[Tuple[str, EnumVariantInfo]] = []
+            hidden_priv_enum: Optional[EnumDefInfo] = None
             for ename, einfo in self.enums.items():
                 if expr.name in einfo.variant_map:
                     vinfo = einfo.variant_map[expr.name]
                     if len(vinfo.payload_types) == 0:
+                        if (
+                            einfo.ast_node.span.file != expr.span.file
+                            and einfo.ast_node.span.file in self._strict_pub_modules
+                            and not einfo.is_pub
+                        ):
+                            if hidden_priv_enum is None:
+                                hidden_priv_enum = einfo
+                            continue
                         matches.append((ename, vinfo))
             if len(matches) == 1:
                 ename, vinfo = matches[0]
@@ -5407,6 +5718,14 @@ class TypeChecker:
                     message=f"ambiguous enum variant `{expr.name}`; qualify with `Enum::{expr.name}`",
                     span=expr.span,
                 )
+            if not matches and hidden_priv_enum is not None:
+                self._check_visibility(
+                    hidden_priv_enum.ast_node.span.file,
+                    hidden_priv_enum.is_pub,
+                    "enum",
+                    hidden_priv_enum.name,
+                    expr.span,
+                )
             if expr.name in self.fns:
                 finfo = self.fns[expr.name]
                 self._check_visibility(
@@ -5419,6 +5738,7 @@ class TypeChecker:
                 return self._record_expr(expr, ViewRefTy(expr.name))
             if expr.name in self.phases:
                 return self._record_expr(expr, PhaseRefTy(expr.name))
+            self._check_private_orig_access(expr.name, expr.span)
             self._raise_unknown_symbol(
                 expr.name,
                 expr.span,
@@ -5473,6 +5793,9 @@ class TypeChecker:
                 self.flags_member_refs[id(expr)] = (flinfo.name, minfo.name, minfo.value)
                 return self._record_expr(expr, FlagsTy(flinfo.name, flinfo.underlying))
             if expr.qualifier not in self.enums:
+                self._check_private_orig_access(
+                    expr.qualifier, expr.span, allowed_kinds={"enum", "flags", "struct"}
+                )
                 raise ZcError.single(
                     code="E2001",
                     message=f"unknown enum `{expr.qualifier}` in path `{expr.qualifier}::{expr.member}`",
@@ -5821,6 +6144,13 @@ class TypeChecker:
             return self._check_subslice_expr(expr, prefer_const=False, expected=None)
 
         if isinstance(expr, ArrayRepeatExpr):
+            if isinstance(expr.count, str):
+                self._check_private_orig_access(expr.count, expr.span, allowed_kinds={"constant"})
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"unresolved array repeat count `{expr.count}`",
+                    span=expr.span,
+                )
             elem_ty = self._synth_expr(expr.value)
             if is_error_type(elem_ty):
                 return self._record_expr(expr, ERROR_TY)
@@ -5834,7 +6164,9 @@ class TypeChecker:
                     message=f"raw pointer / opaque / borrowed slice type `{elem_ty.pretty()}` is forbidden inside fixed array",
                     span=expr.span,
                 )
-            return self._record_expr(expr, FixedArrayTy(elem_ty, expr.count))
+            arr_ty_rep = FixedArrayTy(elem_ty, expr.count)
+            self._check_static_object_size(arr_ty_rep, expr.span, "fixed array")
+            return self._record_expr(expr, arr_ty_rep)
 
         if isinstance(expr, ArrayLitExpr):
             if not expr.elems:
@@ -5996,6 +6328,7 @@ class TypeChecker:
 
         if isinstance(expr, StructLitExpr):
             if expr.name not in self.structs:
+                self._check_private_orig_access(expr.name, expr.span, allowed_kinds={"struct"})
                 raise ZcError.single(
                     code="E2001",
                     message=f"unknown struct `{expr.name}` in struct literal",
@@ -6123,6 +6456,7 @@ class TypeChecker:
             ty = self._unify_numeric_pair(
                 expr.left, expr.right, allow_float=True, pre_lt=lt_probe, pre_rt=rt_probe
             )
+            self._check_static_int_binop_ub(op, expr.left, expr.right, ty, expr.span)
             return self._record_expr(expr, ty)
 
         if op in ("&", "|", "^"):
@@ -6164,6 +6498,7 @@ class TypeChecker:
 
         if op in ("%", "+%", "-%", "*%", "+|", "-|"):
             ty = self._unify_numeric_pair(expr.left, expr.right, allow_float=False)
+            self._check_static_int_binop_ub(op, expr.left, expr.right, ty, expr.span)
             return self._record_expr(expr, ty)
 
         if op in ("<<", ">>"):
@@ -6186,6 +6521,7 @@ class TypeChecker:
                         message=f"shift `{op}` count must be integer, found `{rt.pretty()}`",
                         span=expr.right.span,
                     )
+            self._check_static_int_binop_ub(op, expr.left, expr.right, lt, expr.span)
             return self._record_expr(expr, lt)
 
         if op in ("<", "<=", ">", ">=", "==", "!="):
@@ -7025,6 +7361,7 @@ class TypeChecker:
                             kind="closure", name=callee.field
                         )
                         return self._record_expr(expr, fty.return_type)
+            self._check_private_orig_access(callee.field, callee.span, allowed_kinds={"function"})
             raise ZcError.single(
                 code="E2001",
                 message=f"type `{recv_ty.pretty()}` has no method `{callee.field}`",
@@ -7115,24 +7452,36 @@ class TypeChecker:
                     if not was_extern:
                         if isinstance(arg_ty, SliceTy) and not arg_ty.is_mut:
                             ptr_is_const = True
+                        elif self._expr_touches_const_field(arg_expr) is not None:
+                            ptr_is_const = True
                         elif isinstance(arg_expr, IdentExpr):
                             ab = self._lookup(arg_expr.name)
-                            if ab is not None and (not ab.is_mut) and ab.mult != Mult.ONE:
+                            if ab is not None and (ab.is_const_val or ((not ab.is_mut) and ab.mult != Mult.ONE)):
                                 ptr_is_const = True
                             elif ab is None and arg_expr.name in self.consts:
                                 ptr_is_const = True
+                        else:
+                            root_a: Expr = arg_expr
+                            while isinstance(root_a, (FieldExpr, IndexExpr)):
+                                root_a = root_a.target
+                            if isinstance(root_a, IdentExpr):
+                                ab = self._lookup(root_a.name)
+                                if ab is not None and (ab.is_const_val or ((not ab.is_mut) and ab.mult != Mult.ONE)):
+                                    ptr_is_const = True
+                                elif ab is None and root_a.name in self.consts:
+                                    ptr_is_const = True
                     self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="as_ptr")
                     return self._record_expr(expr, PtrTy(arg_ty.elem, is_const=ptr_is_const))
                 if isinstance(arg_ty, (StructTy, PrimTy)) and is_lvalue(arg_expr):
                     root: Expr = arg_expr
                     while isinstance(root, (FieldExpr, IndexExpr)):
                         root = root.target
-                    ptr_is_const = False
-                    if isinstance(root, IdentExpr):
+                    ptr_is_const = self._expr_touches_const_field(arg_expr) is not None
+                    if not ptr_is_const and isinstance(root, IdentExpr):
                         ab = self._lookup(root.name)
                         if ab is None and root.name in self.consts:
                             ptr_is_const = True
-                        elif ab is not None and (not ab.is_mut) and ab.mult != Mult.ONE:
+                        elif ab is not None and (ab.is_const_val or ((not ab.is_mut) and ab.mult != Mult.ONE)):
                             ptr_is_const = True
                     self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="as_ptr")
                     return self._record_expr(expr, PtrTy(arg_ty, is_const=ptr_is_const))
@@ -7165,8 +7514,11 @@ class TypeChecker:
                     )
                 if name == "as_mut_bytes_ptr":
                     self._check_buf_mut_target(expr.args[0], arg_ty, name, err_code="E2006")
+                    ptr_is_const = False
+                else:
+                    ptr_is_const = (not was_extern) or (not self._is_buf_mutable(expr.args[0], arg_ty))
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
-                return self._record_expr(expr, PtrTy(U8_TY))
+                return self._record_expr(expr, PtrTy(U8_TY, is_const=ptr_is_const))
 
             if name in ("slice", "mut_slice"):
                 if len(expr.args) != 3:
@@ -8183,10 +8535,19 @@ class TypeChecker:
                 )
                 return self._record_expr(expr, StructTy(sinfo.name))
 
-            # Unqualified enum constructor call
+            # Unqualified enum constructor call (skipping private enums from other modules)
             ctor_matches: List[Tuple[str, EnumVariantInfo]] = []
+            hidden_priv_ctor_enum: Optional[EnumDefInfo] = None
             for ename, einfo in self.enums.items():
                 if name in einfo.variant_map:
+                    if (
+                        einfo.ast_node.span.file != expr.span.file
+                        and einfo.ast_node.span.file in self._strict_pub_modules
+                        and not einfo.is_pub
+                    ):
+                        if hidden_priv_ctor_enum is None:
+                            hidden_priv_ctor_enum = einfo
+                        continue
                     ctor_matches.append((ename, einfo.variant_map[name]))
             if len(ctor_matches) == 1:
                 ename, vinfo = ctor_matches[0]
@@ -8208,7 +8569,16 @@ class TypeChecker:
                     message=f"ambiguous constructor `{name}`; qualify with `Enum::{name}`",
                     span=expr.span,
                 )
+            if not ctor_matches and hidden_priv_ctor_enum is not None:
+                self._check_visibility(
+                    hidden_priv_ctor_enum.ast_node.span.file,
+                    hidden_priv_ctor_enum.is_pub,
+                    "enum",
+                    hidden_priv_ctor_enum.name,
+                    callee.span,
+                )
 
+            self._check_private_orig_access(name, callee.span)
             self._raise_unknown_symbol(
                 name,
                 callee.span,
@@ -8859,9 +9229,16 @@ class TypeChecker:
         return "pass distinct non-overlapping mutable lvalues to each `mut` parameter"
 
     def _check_vararray_mut_target(self, target: Expr, op_name: str) -> None:
+        cf = self._expr_touches_const_field(target)
+        if cf is not None:
+            raise ZcError.single(
+                code="E2001",
+                message=f"`{op_name}` cannot mutate `const` field `{cf[0]}.{cf[1]}`",
+                span=target.span,
+            )
         if isinstance(target, IdentExpr):
             b = self._lookup(target.name)
-            if b is not None and not b.is_mut and b.mult != Mult.ONE:
+            if b is not None and (b.is_const_val or (not b.is_mut and b.mult != Mult.ONE)):
                 raise ZcError.single(
                     code="E2001",
                     message=f"`{op_name}` requires a mutable (`mut`) or `own` `VarArray`, `{target.name}` is immutable",
@@ -8879,6 +9256,13 @@ class TypeChecker:
                     span=target.span,
                 )
             return
+        cf = self._expr_touches_const_field(target)
+        if cf is not None:
+            raise ZcError.single(
+                code=err_code,
+                message=f"`{op_name}` cannot mutate `const` field `{cf[0]}.{cf[1]}`",
+                span=target.span,
+            )
         cur: Expr = target
         while isinstance(cur, (FieldExpr, IndexExpr)):
             cur = cur.target
@@ -8897,6 +9281,12 @@ class TypeChecker:
                     span=target.span,
                 )
             return
+        if b.is_const_val:
+            raise ZcError.single(
+                code=err_code,
+                message=f"`{op_name}` requires a mutable buffer, `const` binding `{cur.name}` is immutable",
+                span=target.span,
+            )
         if isinstance(arr_ty, FixedArrayTy):
             if not b.is_mut and b.mult != Mult.ONE:
                 raise ZcError.single(
@@ -8916,6 +9306,8 @@ class TypeChecker:
         """Return True iff `target` is a mutable buffer that yields mutable `T[]` on sub-slicing."""
         if isinstance(buf_ty, SliceTy):
             return buf_ty.is_mut
+        if self._expr_touches_const_field(target) is not None:
+            return False
         cur: Expr = target
         while isinstance(cur, (FieldExpr, IndexExpr)):
             cur = cur.target
@@ -8923,6 +9315,8 @@ class TypeChecker:
             return False
         b = self._lookup(cur.name)
         if b is None:
+            return False
+        if b.is_const_val:
             return False
         return bool(b.is_mut or b.mult == Mult.ONE)
 
@@ -9196,6 +9590,70 @@ class TypeChecker:
                         is_option=False,
                     )
                     return
+            # Check local `const` binding or top-level `const` constant pattern (F08)
+            local_b = self._lookup(pat.name)
+            if local_b is not None and local_b.const_val is not None:
+                if local_b.ty != ty:
+                    raise ZcError.single(
+                        code="E2002",
+                        message=f"constant pattern `{pat.name}` has type `{local_b.ty.pretty()}`, cannot match scrutinee of type `{ty.pretty()}`",
+                        span=pat.span,
+                    )
+                if isinstance(local_b.const_val, int) and not isinstance(local_b.const_val, bool):
+                    self._check_int_lit_range(local_b.const_val, ty, pat.span)
+                self.varpat_ctors[id(pat)] = VarPatCtorInfo(
+                    enum_name="",
+                    ctor_name=pat.name,
+                    tag=0,
+                    is_option=False,
+                    is_const=True,
+                    const_value=local_b.const_val,
+                    const_ty=local_b.ty,
+                )
+                self._used_vars.add(local_b.var_id)
+                return
+            if local_b is None and pat.name in self.consts:
+                cinfo = self.consts[pat.name]
+                self._check_visibility(
+                    cinfo.ast_node.span.file, cinfo.is_pub, "constant", cinfo.name, pat.span
+                )
+                if cinfo.ty != ty:
+                    raise ZcError.single(
+                        code="E2002",
+                        message=f"constant pattern `{pat.name}` has type `{cinfo.ty.pretty()}`, cannot match scrutinee of type `{ty.pretty()}`",
+                        span=pat.span,
+                    )
+                if cinfo.const_int is not None:
+                    self._check_int_lit_range(cinfo.const_int, ty, pat.span)
+                    self.varpat_ctors[id(pat)] = VarPatCtorInfo(
+                        enum_name="",
+                        ctor_name=pat.name,
+                        tag=0,
+                        is_option=False,
+                        is_const=True,
+                        const_value=cinfo.const_int,
+                        const_ty=cinfo.ty,
+                    )
+                    return
+                if cinfo.const_bool is not None:
+                    self.varpat_ctors[id(pat)] = VarPatCtorInfo(
+                        enum_name="",
+                        ctor_name=pat.name,
+                        tag=0,
+                        is_option=False,
+                        is_const=True,
+                        const_value=cinfo.const_bool,
+                        const_ty=cinfo.ty,
+                    )
+                    return
+                if cinfo.const_ctor is not None:
+                    self.varpat_ctors[id(pat)] = cinfo.const_ctor
+                    return
+                raise ZcError.single(
+                    code="E2002",
+                    message=f"constant `{pat.name}` cannot be used as a `switch` pattern (not an integer, bool, or unit enum constant)",
+                    span=pat.span,
+                )
             # Otherwise: pattern variable binding
             mult = Mult.ONE if is_linear_default(ty, self.enums) else Mult.MANY
             self._bind(pat.name, ty, is_mut=False, mult=mult, span=pat.span)
@@ -9229,6 +9687,8 @@ class TypeChecker:
                         message=f"negative integer pattern cannot match `{ty.pretty()}`",
                         span=pat.span,
                     )
+                if isinstance(pat.value, int):
+                    self._check_int_lit_range(pat.value, ty, pat.span)
                 return
 
         if isinstance(pat, RangePat):
@@ -9336,6 +9796,8 @@ class TypeChecker:
                     span=pat.span,
                 )
 
+            if pat.enum_name is not None and pat.enum_name not in self.enums:
+                self._check_private_orig_access(pat.enum_name, pat.span, allowed_kinds={"enum"})
             if not isinstance(ty, EnumTy) or ty.name not in self.enums:
                 raise ZcError.single(
                     code="E2002",
@@ -10360,9 +10822,32 @@ class TypeChecker:
                             ),
                             span=e.span,
                         )
-                    for pinfo, aexpr in zip(callee_info.params, e.args):
+                    for pidx, (pinfo, aexpr) in enumerate(zip(callee_info.params, e.args)):
                         is_mut_param = pinfo.is_mut or pinfo.by_ref or (isinstance(pinfo.ty, SliceTy) and pinfo.ty.is_mut)
                         if is_mut_param:
+                            if (
+                                pidx == 0
+                                and pinfo.name == "self"
+                                and isinstance(aexpr, IndexExpr)
+                                and isinstance(pinfo.ty, StructTy)
+                            ):
+                                recv_root, _ = self._lvalue_root_and_first_index(aexpr.target)
+                                eff_recv, via_alias = _resolve_par_root(recv_root, local_names, local_exprs)
+                                if eff_recv is not None:
+                                    desc = None if via_alias else self._extract_par_index_desc(
+                                        aexpr.index,
+                                        loop_var,
+                                        local_affine,
+                                        local_exprs,
+                                        local_for_bounds,
+                                        local_guard_bounds,
+                                        outer_names,
+                                        local_names,
+                                        start_nonneg,
+                                    )
+                                    write_index_ids.add(id(aexpr))
+                                    accesses.append((eff_recv, True, desc, aexpr.span))
+                                    continue
                             arg_root, _ = self._lvalue_root_and_first_index(aexpr)
                             eff_arg, _ = _resolve_par_root(arg_root, local_names, local_exprs)
                             if eff_arg is None:
@@ -11449,6 +11934,24 @@ class TypeChecker:
                 )
                 state_infos.append(st_info)
                 state_map[sdef.name] = st_info
+
+            table_bytes = cap * sum(
+                max(1, checked_static_byte_size(c.ty, self.enums, self.structs))
+                for st in state_infos
+                for c in st.columns
+            )
+            if table_bytes > MAX_STATIC_OBJECT_BYTES:
+                raise ZcError.single(
+                    code="E5601",
+                    message=(
+                        f"table `{item.name}` requires {table_bytes} B ({format_byte_size(table_bytes)}), "
+                        f"exceeding the maximum static object size of {MAX_STATIC_OBJECT_BYTES} B (256 MiB)"
+                    ),
+                    span=item.span,
+                    exit_code=EXIT_AARA,
+                    kind="static_bss_overflow",
+                    facts={"size_bytes": table_bytes, "limit_bytes": MAX_STATIC_OBJECT_BYTES},
+                )
 
             self.tables[item.name] = TableDefInfo(
                 name=item.name,

@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from zclang.ast import (
+    DeferStmt,
+    TypeAliasDef,
     ArrayFillExpr,
     ArrayInitEntry,
     ArrayLitExpr,
@@ -196,6 +198,7 @@ _CONTEXTUAL_PRIM_TYPE_NAMES = frozenset(
         "f32x8",
         "usize",
         "dyn",
+        "isize",
     }
 )
 
@@ -238,7 +241,26 @@ def _is_prim_type_ident_name(name: str) -> bool:
 
 
 def _is_castable_prim_name(name: str) -> bool:
-    return name in ("f32", "f64", "bool", "usize") or parse_int_prim_name(name) is not None
+    return name in ("f32", "f64", "bool", "usize", "isize") or parse_int_prim_name(name) is not None
+
+
+def _normalize_prim_name(name: str) -> str:
+    if name == "usize":
+        return "u64"
+    if name == "isize":
+        return "i64"
+    return name
+
+
+def _normalize_int_suffix(suffix: Optional[str]) -> Optional[str]:
+    if suffix == "usize":
+        return "u64"
+    if suffix == "isize":
+        return "i64"
+    return suffix
+
+
+_MAX_PARSE_DEPTH: int = 96
 
 
 class Parser:
@@ -255,6 +277,17 @@ class Parser:
         self._bare_decl_expr_ids: Set[int] = set()
         self._in_ternary_then: bool = False
         self._with_counter: int = 0
+        self._recursion_depth: int = 0
+
+    def _enter_recursion(self) -> None:
+        if self._recursion_depth >= _MAX_PARSE_DEPTH:
+            raise ZcError.single(
+                code="E1005",
+                message=f"maximum syntax nesting depth ({_MAX_PARSE_DEPTH}) exceeded",
+                span=self._cur().span,
+                hint="simplify deeply nested expressions, blocks, types, or patterns",
+            )
+        self._recursion_depth += 1
 
     def _is_ident_like(self, tok: Optional[Token] = None) -> bool:
         t = self._cur() if tok is None else tok
@@ -364,7 +397,9 @@ class Parser:
             items.append(self._parse_top_item())
         end_span = items[-1].span if items else start_span
         prog_span = start_span.merge(end_span)
-        return Program(items=tuple(items), span=prog_span)
+        from zclang.desugar import desugar_file
+
+        return desugar_file(Program(items=tuple(items), span=prog_span))
 
     def _parse_attrs(self) -> Tuple[Attr, ...]:
         attrs: List[Attr] = []
@@ -446,6 +481,11 @@ class Parser:
     def _parse_top_item(self) -> TopItem:
         attrs = self._parse_attrs()
         tok = self._cur()
+        if self._is_type_alias_start(0):
+            return self._parse_type_alias(attrs, is_pub=False, start=tok)
+        if tok.kind == TokenKind.KW_PUB and self._is_type_alias_start(1):
+            self._advance()
+            return self._parse_type_alias(attrs, is_pub=True, start=tok)
         if tok.kind == TokenKind.KW_PUB:
             pub_tok = self._advance()
             ntok = self._cur()
@@ -683,8 +723,13 @@ class Parser:
                 message="`import` path string cannot be empty",
                 span=path_tok.span,
             )
+        alias: Optional[str] = None
+        if self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "as" or self._at(TokenKind.KW_AS):
+            self._advance()
+            alias_tok = self._expect(TokenKind.IDENT, "expected module alias identifier after `as`")
+            alias = alias_tok.lexeme
         end_span = self._consume_stmt_term("`import` declaration")
-        return ImportDecl(path=path_tok.str_value, span=kw.span.merge(end_span))
+        return ImportDecl(path=path_tok.str_value, span=kw.span.merge(end_span), alias=alias)
 
     def _parse_cimport_decl(self, attrs: Tuple[Attr, ...]) -> CImportDecl:
         kw = self._expect(TokenKind.KW_CIMPORT)
@@ -1570,13 +1615,14 @@ class Parser:
             if f_start_span is None:
                 f_start_span = f_name.span
             self._expect(TokenKind.COLON)
-            f_type = self._parse_type()
+            f_type, f_is_const = self._parse_type_ex()
             fields.append(
                 Field(
                     name=f_name.lexeme,
                     type_expr=f_type,
                     span=f_start_span.merge(f_type.span),
                     is_pub=f_pub,
+                    is_const=f_is_const,
                 )
             )
             if self._at(TokenKind.COMMA):
@@ -1778,6 +1824,42 @@ class Parser:
         start_span = attrs[0].span if attrs else kw.span
         generic_params = self._parse_generic_params()
         target_tok = self._expect(TokenKind.IDENT, "expected struct/type name after `impl`")
+        target_type_args: Tuple[Union[TypeExpr, int], ...] = ()
+        if self._at(TokenKind.LBRACKET):
+            lb = self._advance()
+            targs_list: List[Union[TypeExpr, int]] = []
+            while not self._at(TokenKind.RBRACKET) and not self._at(TokenKind.EOF):
+                if self._at(TokenKind.INT_LIT):
+                    itok = self._advance()
+                    if (
+                        itok.int_suffix is not None
+                        or itok.int_value is None
+                        or itok.int_value <= 0
+                    ):
+                        raise ZcError.single(
+                            code="E1005",
+                            message="const generic argument in `impl` target must be a positive unsuffixed integer literal",
+                            span=itok.span,
+                        )
+                    targs_list.append(itok.int_value)
+                else:
+                    targs_list.append(self._parse_type())
+                if self._at(TokenKind.COMMA):
+                    self._advance()
+                else:
+                    break
+            rb = self._expect(TokenKind.RBRACKET, "expected `]` to close `impl` target type arguments")
+            if not targs_list:
+                raise ZcError.single(
+                    code="E1005",
+                    message="empty type argument list in `impl` target is not allowed",
+                    span=lb.span.merge(rb.span),
+                )
+            target_type_args = tuple(targs_list)
+        elif self._at(TokenKind.LT):
+            ang = self._try_parse_angle_type_args()
+            if ang is not None:
+                target_type_args = ang[0]
         self._expect(TokenKind.LBRACE, "expected `{` to open `impl` block")
         methods: List[FnDef] = []
         while not self._at(TokenKind.RBRACE) and not self._at(TokenKind.EOF):
@@ -1801,6 +1883,7 @@ class Parser:
                     extern_abi=None,
                     start_span_override=m_start_override,
                     impl_target=target_tok.lexeme,
+                    impl_target_type_args=target_type_args,
                 )
             )
         end_tok = self._expect(TokenKind.RBRACE, "expected `}` to close `impl` block")
@@ -1810,6 +1893,7 @@ class Parser:
             target_name=target_tok.lexeme,
             methods=tuple(methods),
             span=start_span.merge(end_tok.span),
+            target_type_args=target_type_args,
         )
 
     def _parse_fn_def(
@@ -1820,6 +1904,7 @@ class Parser:
         extern_abi: Optional[str] = None,
         start_span_override: Optional[SourceSpan] = None,
         impl_target: Optional[str] = None,
+        impl_target_type_args: Tuple[Union[TypeExpr, int], ...] = (),
         is_comptime: bool = False,
     ) -> FnDef:
         kw = self._expect(TokenKind.KW_FN)
@@ -1833,7 +1918,10 @@ class Parser:
                 span=generic_params[0].span,
             )
         self._expect(TokenKind.LPAREN)
-        params = self._parse_param_list(impl_target=impl_target)
+        params = self._parse_param_list(
+            impl_target=impl_target,
+            impl_target_type_args=impl_target_type_args,
+        )
         self._expect(TokenKind.RPAREN)
         ret_type: Optional[TypeExpr] = None
         if self._at(TokenKind.ARROW):
@@ -1876,11 +1964,22 @@ class Parser:
             ensures=tuple(ensures_list),
         )
 
-    def _parse_param_list(self, *, impl_target: Optional[str] = None) -> Tuple[Param, ...]:
+    def _parse_param_list(
+        self,
+        *,
+        impl_target: Optional[str] = None,
+        impl_target_type_args: Tuple[Union[TypeExpr, int], ...] = (),
+    ) -> Tuple[Param, ...]:
         params: List[Param] = []
         idx = 0
         while not self._at(TokenKind.RPAREN):
-            params.append(self._parse_param(impl_target=impl_target, is_first=(idx == 0)))
+            params.append(
+                self._parse_param(
+                    impl_target=impl_target,
+                    impl_target_type_args=impl_target_type_args,
+                    is_first=(idx == 0),
+                )
+            )
             idx += 1
             if self._at(TokenKind.COMMA):
                 self._advance()
@@ -1889,7 +1988,11 @@ class Parser:
         return tuple(params)
 
     def _parse_param(
-        self, *, impl_target: Optional[str] = None, is_first: bool = False
+        self,
+        *,
+        impl_target: Optional[str] = None,
+        impl_target_type_args: Tuple[Union[TypeExpr, int], ...] = (),
+        is_first: bool = False,
     ) -> Param:
         start_span: Optional[SourceSpan] = None
         mult: Optional[str] = None
@@ -1933,7 +2036,11 @@ class Parser:
                     message="`&self` must be the first parameter of a method",
                     span=amp_tok.span.merge(self_tok.span),
                 )
-            self_ty = NamedType(name=impl_target, span=self_tok.span)
+            self_ty = NamedType(
+                name=impl_target,
+                span=self_tok.span,
+                type_args=impl_target_type_args,
+            )
             return Param(
                 mult=mult,
                 is_mut=True,
@@ -1959,7 +2066,11 @@ class Parser:
                     message="`self` must be the first parameter of a method",
                     span=name_tok.span,
                 )
-            self_ty = NamedType(name=impl_target, span=name_tok.span)
+            self_ty = NamedType(
+                name=impl_target,
+                span=name_tok.span,
+                type_args=impl_target_type_args,
+            )
             return Param(
                 mult=mult,
                 is_mut=is_mut,
@@ -1968,17 +2079,29 @@ class Parser:
                 span=start_span.merge(name_tok.span),
                 is_self=True,
                 by_ref=is_mut,
+                is_const_type=is_const_param,
             )
         self._expect(TokenKind.COLON)
-        ty = self._parse_type()
+        ty, val_is_const = self._parse_type_ex()
+        if (val_is_const or is_const_param) and is_mut:
+            raise ZcError.single(
+                code="E1005",
+                message="cannot combine `mut` with `const` parameter",
+                span=start_span.merge(ty.span),
+            )
         if is_const_param and isinstance(ty, SliceType) and ty.is_mut:
             ty = SliceType(elem=ty.elem, is_mut=False, span=ty.span)
+        elif is_const_param and isinstance(ty, FixedArrayType) and not ty.is_const:
+            ty = FixedArrayType(elem=ty.elem, size=ty.size, span=ty.span, is_const=True)
+        elif is_const_param and isinstance(ty, VarArrayType) and not ty.is_const:
+            ty = VarArrayType(elem=ty.elem, cap=ty.cap, span=ty.span, is_const=True)
         return Param(
             mult=mult,
             is_mut=is_mut,
             name=name_tok.lexeme,
             type_expr=ty,
             span=start_span.merge(ty.span),
+            is_const_type=bool(val_is_const or is_const_param),
         )
 
     # ------------------------------------------------------------------
@@ -2006,110 +2129,159 @@ class Parser:
         )
 
     def _parse_type(self) -> TypeExpr:
-        left = self._parse_prefix_type()
+        ty, _ = self._parse_type_ex()
+        return ty
+
+    def _parse_type_ex(self) -> Tuple[TypeExpr, bool]:
+        left, left_const = self._parse_prefix_type_ex()
         if self._at(TokenKind.BANG):
             self._advance()
             err_ty = self._parse_prefix_type()
-            return ResultType(
-                ok_type=left,
-                err_type=err_ty,
-                span=left.span.merge(err_ty.span),
+            return (
+                ResultType(
+                    ok_type=left,
+                    err_type=err_ty,
+                    span=left.span.merge(err_ty.span),
+                ),
+                False,
             )
-        return left
+        return left, left_const
 
     def _parse_prefix_type(self) -> TypeExpr:
-        tok = self._cur()
-        if tok.kind == TokenKind.QUESTION:
-            self._advance()
-            elem = self._parse_prefix_type()
-            return OptionType(elem=elem, span=tok.span.merge(elem.span))
+        ty, _ = self._parse_prefix_type_ex()
+        return ty
 
-        if tok.kind == TokenKind.KW_PIPE:
-            self._advance()
-            elem = self._parse_atom_type()
-            cap: Optional[Union[int, str]] = None
-            end_span = elem.span
-            if self._at(TokenKind.LBRACKET):
-                self._advance()
-                cap = self._parse_type_dim("pipe T[N]")
-                rb = self._expect(TokenKind.RBRACKET, "expected `]` after `pipe T[N]` capacity")
-                end_span = rb.span
-            return ChanType(elem=elem, cap=cap, span=tok.span.merge(end_span))
-
-        if tok.kind == TokenKind.STAR:
-            self._advance()
-            elem = self._parse_prefix_type()
-            return PtrType(elem=elem, is_const=False, span=tok.span.merge(elem.span))
-
-        if tok.kind == TokenKind.AMP_AMP:
-            raise ZcError.single(
-                code="E1005",
-                message="nested reference type `&&T` is not allowed; references `&T` are single-level non-null parameter refs",
-                span=tok.span,
-                hint="use a single-level reference `&T` instead of `&&T`",
-            )
-
-        if tok.kind == TokenKind.AMP:
-            self._advance()
-            if self._at(TokenKind.AMP) or self._at(TokenKind.AMP_AMP):
-                raise ZcError.single(
-                    code="E1005",
-                    message="nested reference type `&&T` is not allowed; references `&T` are single-level non-null parameter refs",
-                    span=tok.span.merge(self._cur().span),
-                    hint="use a single-level reference `&T` instead of `&&T`",
-                )
-            elem = self._parse_prefix_type()
-            if isinstance(elem, RefType):
-                raise ZcError.single(
-                    code="E1005",
-                    message="nested reference type `&&T` is not allowed; references `&T` are single-level non-null parameter refs",
-                    span=tok.span.merge(elem.span),
-                    hint="use a single-level reference `&T` instead of `&&T`",
-                )
-            return RefType(elem=elem, span=tok.span.merge(elem.span))
-
-        is_const = False
-        const_span: Optional[SourceSpan] = None
-        if tok.kind == TokenKind.KW_CONST:
-            const_span = self._advance().span
-            is_const = True
-            if self._at(TokenKind.STAR):
+    def _parse_prefix_type_ex(self) -> Tuple[TypeExpr, bool]:
+        self._enter_recursion()
+        try:
+            tok = self._cur()
+            if tok.kind == TokenKind.QUESTION:
                 self._advance()
                 elem = self._parse_prefix_type()
-                return PtrType(elem=elem, is_const=True, span=const_span.merge(elem.span))
+                return OptionType(elem=elem, span=tok.span.merge(elem.span)), False
 
-        ty = self._parse_atom_type()
-        start_span = const_span if const_span is not None else ty.span
-        while self._at(TokenKind.LBRACKET):
-            if isinstance(ty, NamedType) and not ty.type_args and not is_const:
-                targs_span = self._try_parse_struct_bracket_type_args()
-                if targs_span is not None:
-                    targs, rb_span = targs_span
-                    ty = NamedType(
-                        name=ty.name,
-                        span=start_span.merge(rb_span),
-                        type_args=targs,
-                    )
-                    continue
-            self._advance()
-            if self._at(TokenKind.RBRACKET):
-                rb = self._advance()
-                ty = SliceType(elem=ty, is_mut=not is_const, span=start_span.merge(rb.span))
-                is_const = False
-            elif self._at(TokenKind.DOT_DOT):
+            if tok.kind == TokenKind.KW_PIPE:
                 self._advance()
-                va_cap: Optional[Union[int, str]] = None
-                if not self._at(TokenKind.RBRACKET):
-                    va_cap = self._parse_type_dim("T[..N]")
-                rb = self._expect(TokenKind.RBRACKET, "expected `]` to close `T[..N]`")
-                ty = VarArrayType(elem=ty, cap=va_cap, span=start_span.merge(rb.span))
-                is_const = False
-            else:
-                arr_size = self._parse_type_dim("T[N]")
-                rb = self._expect(TokenKind.RBRACKET, "expected `]` to close `T[N]`")
-                ty = FixedArrayType(elem=ty, size=arr_size, span=start_span.merge(rb.span))
-                is_const = False
-        return ty
+                elem = self._parse_atom_type()
+                cap: Optional[Union[int, str]] = None
+                end_span = elem.span
+                if self._at(TokenKind.LBRACKET):
+                    self._advance()
+                    cap = self._parse_type_dim("pipe T[N]")
+                    rb = self._expect(TokenKind.RBRACKET, "expected `]` after `pipe T[N]` capacity")
+                    end_span = rb.span
+                return ChanType(elem=elem, cap=cap, span=tok.span.merge(end_span)), False
+
+            if tok.kind == TokenKind.STAR:
+                self._advance()
+                elem = self._parse_prefix_type()
+                return PtrType(elem=elem, is_const=False, span=tok.span.merge(elem.span)), False
+
+            if tok.kind == TokenKind.AMP_AMP:
+                raise ZcError.single(
+                    code="E1005",
+                    message="nested reference type `&&T` is not allowed; references `&T` are single-level non-null parameter refs",
+                    span=tok.span,
+                    hint="use a single-level reference `&T` instead of `&&T`",
+                )
+
+            if tok.kind == TokenKind.AMP:
+                self._advance()
+                if self._at(TokenKind.AMP) or self._at(TokenKind.AMP_AMP):
+                    raise ZcError.single(
+                        code="E1005",
+                        message="nested reference type `&&T` is not allowed; references `&T` are single-level non-null parameter refs",
+                        span=tok.span.merge(self._cur().span),
+                        hint="use a single-level reference `&T` instead of `&&T`",
+                    )
+                elem, elem_is_const = self._parse_prefix_type_ex()
+                if isinstance(elem, RefType):
+                    raise ZcError.single(
+                        code="E1005",
+                        message="nested reference type `&&T` is not allowed; references `&T` are single-level non-null parameter refs",
+                        span=tok.span.merge(elem.span),
+                        hint="use a single-level reference `&T` instead of `&&T`",
+                    )
+                if elem_is_const:
+                    raise ZcError.single(
+                        code="E1005",
+                        message="cannot take mutable reference `&` to `const` type",
+                        span=tok.span.merge(elem.span),
+                    )
+                return RefType(elem=elem, span=tok.span.merge(elem.span)), False
+
+            is_const = False
+            const_span: Optional[SourceSpan] = None
+            if tok.kind == TokenKind.KW_CONST:
+                const_span = self._advance().span
+                is_const = True
+                if self._at(TokenKind.STAR):
+                    self._advance()
+                    elem = self._parse_prefix_type()
+                    return PtrType(elem=elem, is_const=True, span=const_span.merge(elem.span)), False
+
+            ty = self._parse_atom_type()
+            start_span = const_span if const_span is not None else ty.span
+            val_is_const = False
+            while self._at(TokenKind.LBRACKET):
+                if isinstance(ty, NamedType) and not ty.type_args:
+                    targs_span = self._try_parse_struct_bracket_type_args()
+                    if targs_span is not None:
+                        targs, rb_span = targs_span
+                        ty = NamedType(
+                            name=ty.name,
+                            span=ty.span.merge(rb_span),
+                            type_args=targs,
+                        )
+                        continue
+                self._advance()
+                if self._at(TokenKind.RBRACKET):
+                    rb = self._advance()
+                    is_last_bracket = not self._at(TokenKind.LBRACKET)
+                    slice_const = is_const and is_last_bracket
+                    ty = SliceType(elem=ty, is_mut=not slice_const, span=start_span.merge(rb.span))
+                    if slice_const:
+                        is_const = False
+                elif self._at(TokenKind.DOT_DOT):
+                    self._advance()
+                    va_cap: Optional[Union[int, str]] = None
+                    if not self._at(TokenKind.RBRACKET):
+                        va_cap = self._parse_type_dim("T[..N]")
+                    rb = self._expect(TokenKind.RBRACKET, "expected `]` to close `T[..N]`")
+                    is_last_bracket = not self._at(TokenKind.LBRACKET)
+                    va_const = is_const and is_last_bracket
+                    ty = VarArrayType(
+                        elem=ty,
+                        cap=va_cap,
+                        span=start_span.merge(rb.span),
+                        is_const=va_const,
+                    )
+                    if va_const:
+                        is_const = False
+                        val_is_const = True
+                else:
+                    arr_size = self._parse_type_dim("T[N]")
+                    rb = self._expect(TokenKind.RBRACKET, "expected `]` to close `T[N]`")
+                    is_last_bracket = not self._at(TokenKind.LBRACKET)
+                    arr_const = is_const and is_last_bracket
+                    ty = FixedArrayType(
+                        elem=ty,
+                        size=arr_size,
+                        span=start_span.merge(rb.span),
+                        is_const=arr_const,
+                    )
+                    if arr_const:
+                        is_const = False
+                        val_is_const = True
+            if is_const:
+                if isinstance(ty, FixedArrayType) and not ty.is_const:
+                    ty = FixedArrayType(elem=ty.elem, size=ty.size, span=start_span.merge(ty.span), is_const=True)
+                elif isinstance(ty, VarArrayType) and not ty.is_const:
+                    ty = VarArrayType(elem=ty.elem, cap=ty.cap, span=start_span.merge(ty.span), is_const=True)
+                val_is_const = True
+            return ty, val_is_const
+        finally:
+            self._recursion_depth -= 1
 
     def _parse_atom_type(self) -> TypeExpr:
         tok = self._cur()
@@ -2205,10 +2377,8 @@ class Parser:
 
         if self._is_ident_like(tok):
             self._advance()
-            if tok.lexeme == "usize":
-                return PrimType(name="u64", span=tok.span)
             if _is_prim_type_ident_name(tok.lexeme):
-                return PrimType(name=tok.lexeme, span=tok.span)
+                return PrimType(name=_normalize_prim_name(tok.lexeme), span=tok.span)
             if tok.lexeme == "VarArray":
                 self._expect(TokenKind.LT, "expected `<Type>` after `VarArray`")
                 elem = self._parse_type()
@@ -2361,9 +2531,10 @@ class Parser:
         if start_span is None:
             start_span = name_tok.span
         type_expr: Optional[TypeExpr] = None
+        val_is_const = False
         if self._at(TokenKind.COLON):
             self._advance()
-            type_expr = self._parse_type()
+            type_expr, val_is_const = self._parse_type_ex()
         init: Optional[Expr] = None
         is_uninit = False
         if self._at(TokenKind.COLON_EQ):
@@ -2386,7 +2557,7 @@ class Parser:
         end_span = self._consume_stmt_term("variable declaration")
         bind = IdentBind(
             mult=mult,
-            is_mut=True,
+            is_mut=not val_is_const,
             name=name_tok.lexeme,
             span=name_tok.span,
         )
@@ -2472,12 +2643,63 @@ class Parser:
             label=label,
         )
 
+    def _is_defer_start(self) -> bool:
+        tok = self._cur()
+        if tok.kind != TokenKind.IDENT or tok.lexeme != "defer":
+            return False
+        nxt = self._peek(1)
+        if nxt.span.start_line != tok.span.start_line:
+            return False
+        return nxt.kind not in (
+            TokenKind.COLON,
+            TokenKind.COLON_EQ,
+            TokenKind.EQ,
+            TokenKind.DOT,
+            TokenKind.LPAREN,
+            TokenKind.LBRACKET,
+            TokenKind.SEMI,
+            TokenKind.RBRACE,
+        ) and nxt.kind not in _COMPOUND_ASSIGN_OPS
+
+    def _parse_defer_stmt(self) -> DeferStmt:
+        kw = self._advance()  # contextual `defer`
+        if self._at(TokenKind.LBRACE):
+            body = self._parse_block()
+        else:
+            st, _ = self._parse_single_inline_stmt(require_same_line_as=kw)
+            body = Block(stmts=(st,), tail_expr=None, span=st.span)
+        if self._at(TokenKind.SEMI):
+            self._advance()
+        return DeferStmt(body=body, span=kw.span.merge(body.span))
+
+    def _is_type_alias_start(self, off: int) -> bool:
+        t0 = self._peek(off) if off else self._cur()
+        return (
+            t0.kind == TokenKind.IDENT
+            and t0.lexeme == "type"
+            and self._peek(off + 1).kind == TokenKind.IDENT
+            and self._peek(off + 2).kind == TokenKind.EQ
+        )
+
+    def _parse_type_alias(self, attrs: Tuple[Attr, ...], *, is_pub: bool, start: Token) -> TypeAliasDef:
+        if attrs:
+            raise ZcError.single(code="E1007", message="attributes cannot annotate `type` aliases", span=attrs[0].span)
+        self._advance()  # `type`
+        name_tok = self._expect(TokenKind.IDENT, "expected alias name after `type`")
+        self._expect(TokenKind.EQ, "expected `=` after type alias name")
+        target = self._parse_type()
+        end_span = self._consume_stmt_term("`type` alias")
+        return TypeAliasDef(name=name_tok.lexeme, target=target, is_pub=is_pub, span=start.span.merge(end_span))
+
     def _parse_block(
         self,
         *,
         label: Optional[str] = None,
         start_span_override: Optional[SourceSpan] = None,
+        from_expr: bool = False,
     ) -> Block:
+        if not from_expr:
+            self._enter_recursion()
         lb = self._expect(TokenKind.LBRACE)
         prev_allow = self._allow_struct_lit
         prev_pd = self._paren_depth
@@ -2544,6 +2766,8 @@ class Parser:
                             message="attributes inside a block may only annotate `let`, `const`, `:=`, `for`, `while`, or `par for` statements",
                             span=self._cur().span,
                         )
+                elif self._is_defer_start():
+                    stmts.append(self._parse_defer_stmt())
                 elif tok.kind == TokenKind.KW_LET:
                     stmts.append(self._parse_let_stmt(()))
                 elif tok.kind == TokenKind.KW_CONST:
@@ -2678,6 +2902,8 @@ class Parser:
             self._allow_struct_lit = prev_allow
             self._paren_depth = prev_pd
             self._in_ternary_then = prev_tt
+            if not from_expr:
+                self._recursion_depth -= 1
 
         rb = self._expect(TokenKind.RBRACE, "expected `}` to close block")
         return Block(
@@ -2692,9 +2918,16 @@ class Parser:
         start_span = attrs[0].span if attrs else kw.span
         bind = self._parse_let_bind()
         type_expr: Optional[TypeExpr] = None
+        val_is_const = False
         if self._at(TokenKind.COLON):
             self._advance()
-            type_expr = self._parse_type()
+            type_expr, val_is_const = self._parse_type_ex()
+            if val_is_const and isinstance(bind, IdentBind) and bind.is_mut:
+                raise ZcError.single(
+                    code="E1005",
+                    message="cannot declare `mut` variable with `const` type",
+                    span=start_span.merge(type_expr.span),
+                )
         self._expect(TokenKind.EQ, "expected `=` in `let` binding")
         init = self._parse_expr()
         end_span = self._consume_stmt_term("`let` statement")
@@ -2845,7 +3078,7 @@ class Parser:
                 invariants=invariants,
                 decreases=decreases,
             )
-        if isinstance(range_expr, (IdentExpr, FieldExpr)):
+        if isinstance(range_expr, (IdentExpr, FieldExpr, IndexExpr, SubSliceExpr)):
             invariants, decreases = self._parse_loop_contracts()
             if decreases is not None:
                 raise ZcError.single(
@@ -3157,30 +3390,34 @@ class Parser:
     # ------------------------------------------------------------------
 
     def _parse_expr(self) -> Expr:
-        tok = self._cur()
-        if tok.kind in (TokenKind.KW_MATCH, TokenKind.KW_SWITCH):
-            return self._parse_match_expr()
-        if tok.kind == TokenKind.KW_COLD and self._peek(1).kind == TokenKind.KW_IF:
-            ckw = self._advance()
-            return self._parse_if_expr(branch_hint="cold", start_span_override=ckw.span)
-        if tok.kind == TokenKind.KW_HOT and self._peek(1).kind == TokenKind.KW_IF:
-            hkw = self._advance()
-            return self._parse_if_expr(branch_hint="hot", start_span_override=hkw.span)
-        if tok.kind == TokenKind.KW_IF:
-            return self._parse_if_expr()
-        if tok.kind == TokenKind.KW_COMPTIME:
-            return self._parse_comptime_expr()
-        if tok.kind == TokenKind.KW_REGION:
-            return self._parse_region_expr()
-        if tok.kind == TokenKind.KW_RAW and self._peek(1).kind == TokenKind.LBRACE:
-            return self._parse_raw_block_expr()
-        if tok.kind == TokenKind.KW_PARALLEL:
-            return self._parse_parallel_expr()
-        if self._is_par_reduce_start():
-            return self._parse_par_reduce_expr()
-        if tok.kind in (TokenKind.PIPE, TokenKind.PIPE_PIPE):
-            return self._parse_closure_expr()
-        return self._parse_pipe_expr()
+        self._enter_recursion()
+        try:
+            tok = self._cur()
+            if tok.kind in (TokenKind.KW_MATCH, TokenKind.KW_SWITCH):
+                return self._parse_match_expr()
+            if tok.kind == TokenKind.KW_COLD and self._peek(1).kind == TokenKind.KW_IF:
+                ckw = self._advance()
+                return self._parse_if_expr(branch_hint="cold", start_span_override=ckw.span)
+            if tok.kind == TokenKind.KW_HOT and self._peek(1).kind == TokenKind.KW_IF:
+                hkw = self._advance()
+                return self._parse_if_expr(branch_hint="hot", start_span_override=hkw.span)
+            if tok.kind == TokenKind.KW_IF:
+                return self._parse_if_expr()
+            if tok.kind == TokenKind.KW_COMPTIME:
+                return self._parse_comptime_expr()
+            if tok.kind == TokenKind.KW_REGION:
+                return self._parse_region_expr()
+            if tok.kind == TokenKind.KW_RAW and self._peek(1).kind == TokenKind.LBRACE:
+                return self._parse_raw_block_expr()
+            if tok.kind == TokenKind.KW_PARALLEL:
+                return self._parse_parallel_expr()
+            if self._is_par_reduce_start():
+                return self._parse_par_reduce_expr()
+            if tok.kind in (TokenKind.PIPE, TokenKind.PIPE_PIPE):
+                return self._parse_closure_expr()
+            return self._parse_pipe_expr()
+        finally:
+            self._recursion_depth -= 1
 
     def _parse_single_inline_stmt(self, *, require_same_line_as: Optional[Token] = None) -> Tuple[Stmt, bool]:
         """Parse one statement for `if cond => stmt` or `switch` arm; return `(stmt, is_expr_stmt)`."""
@@ -3291,6 +3528,10 @@ class Parser:
         arms: List[MatchArm] = []
         while not self._at(TokenKind.RBRACE):
             pat = self._parse_pattern()
+            alt_pats: List[Pattern] = [pat]
+            while self._at(TokenKind.PIPE):
+                self._advance()
+                alt_pats.append(self._parse_pattern())
             self._expect(TokenKind.FAT_ARROW, f"expected `=>` after `{kw.lexeme}` pattern")
             if self._at(TokenKind.LBRACE):
                 body: Expr = self._parse_block()
@@ -3328,13 +3569,20 @@ class Parser:
                     body = Block(stmts=(astmt,), tail_expr=None, span=astmt.span)
                 else:
                     body = e
-            arms.append(
-                MatchArm(
-                    pattern=pat,
-                    body=body,
-                    span=pat.span.merge(body.span),
+            for alt in alt_pats:
+                if len(alt_pats) > 1 and any(isinstance(n, VarPat) for n in _iter_pats(alt)):
+                    raise ZcError.single(
+                        code="E1005",
+                        message="`|` alternatives in a `switch` arm cannot bind variables",
+                        span=alt.span,
+                    )
+                arms.append(
+                    MatchArm(
+                        pattern=alt,
+                        body=body,
+                        span=alt.span.merge(body.span),
+                    )
                 )
-            )
             if self._at(TokenKind.COMMA):
                 self._advance()
             elif isinstance(body, Block) or self._newline_before_cur():
@@ -3371,7 +3619,7 @@ class Parser:
             return LitPat(
                 kind="int",
                 value=tok.int_value,
-                suffix=tok.int_suffix,
+                suffix=_normalize_int_suffix(tok.int_suffix),
                 span=tok.span,
             )
         if tok.kind == TokenKind.MINUS and self._peek().kind == TokenKind.INT_LIT:
@@ -3381,7 +3629,7 @@ class Parser:
             return LitPat(
                 kind="int",
                 value=-int_tok.int_value,
-                suffix=int_tok.int_suffix,
+                suffix=_normalize_int_suffix(int_tok.int_suffix),
                 span=minus_tok.span.merge(int_tok.span),
             )
         raise ZcError.single(
@@ -3391,111 +3639,108 @@ class Parser:
         )
 
     def _parse_pattern(self) -> Pattern:
-        tok = self._cur()
-        if tok.kind == TokenKind.IDENT and tok.lexeme == "_":
-            self._advance()
-            return WildcardPat(span=tok.span)
-
-        if tok.kind == TokenKind.KW_NONE:
-            self._advance()
-            return VarPat(name="None", span=tok.span)
-
-        if tok.kind in (TokenKind.INT_LIT, TokenKind.CHAR_LIT) or (
-            tok.kind == TokenKind.MINUS and self._peek().kind == TokenKind.INT_LIT
-        ):
-            lit = self._parse_int_lit_pat()
-            if self._cur().kind in (TokenKind.DOT_DOT, TokenKind.DOT_DOT_EQ):
-                op_tok = self._advance()
-                end_lit = self._parse_int_lit_pat()
-                return RangePat(
-                    start=lit,
-                    end=end_lit,
-                    span=lit.span.merge(end_lit.span),
-                    inclusive=(op_tok.kind == TokenKind.DOT_DOT_EQ),
-                )
-            return lit
-
-        if tok.kind == TokenKind.KW_TRUE:
-            self._advance()
-            return LitPat(kind="bool", value=True, suffix=None, span=tok.span)
-
-        if tok.kind == TokenKind.KW_FALSE:
-            self._advance()
-            return LitPat(kind="bool", value=False, suffix=None, span=tok.span)
-
-        if tok.kind == TokenKind.LPAREN:
-            lp = self._advance()
-            if self._at(TokenKind.RPAREN):
-                raise ZcError.single(
-                    code="E1005",
-                    message="empty tuple pattern `()` is not supported",
-                    span=lp.span.merge(self._cur().span),
-                )
-            first = self._parse_pattern()
-            if self._at(TokenKind.COMMA):
+        self._enter_recursion()
+        try:
+            tok = self._cur()
+            if tok.kind == TokenKind.IDENT and tok.lexeme == "_":
                 self._advance()
-                elems: List[Pattern] = [first]
-                while not self._at(TokenKind.RPAREN):
-                    elems.append(self._parse_pattern())
-                    if self._at(TokenKind.COMMA):
-                        self._advance()
-                    else:
-                        break
-                rp = self._expect(TokenKind.RPAREN)
-                if len(elems) < 2:
+                return WildcardPat(span=tok.span)
+
+            if tok.kind == TokenKind.KW_NONE:
+                self._advance()
+                return VarPat(name="None", span=tok.span)
+
+            if tok.kind in (TokenKind.INT_LIT, TokenKind.CHAR_LIT) or (
+                tok.kind == TokenKind.MINUS and self._peek().kind == TokenKind.INT_LIT
+            ):
+                lit = self._parse_int_lit_pat()
+                if self._cur().kind in (TokenKind.DOT_DOT, TokenKind.DOT_DOT_EQ):
+                    op_tok = self._advance()
+                    end_lit = self._parse_int_lit_pat()
+                    return RangePat(
+                        start=lit,
+                        end=end_lit,
+                        span=lit.span.merge(end_lit.span),
+                        inclusive=(op_tok.kind == TokenKind.DOT_DOT_EQ),
+                    )
+                return lit
+
+            if tok.kind == TokenKind.KW_TRUE:
+                self._advance()
+                return LitPat(kind="bool", value=True, suffix=None, span=tok.span)
+
+            if tok.kind == TokenKind.KW_FALSE:
+                self._advance()
+                return LitPat(kind="bool", value=False, suffix=None, span=tok.span)
+
+            if tok.kind == TokenKind.LPAREN:
+                lp = self._advance()
+                if self._at(TokenKind.RPAREN):
                     raise ZcError.single(
                         code="E1005",
-                        message="tuple pattern requires at least two elements",
-                        span=lp.span.merge(rp.span),
+                        message="empty tuple pattern `()` is not supported",
+                        span=lp.span.merge(self._cur().span),
                     )
-                return TuplePat(elems=tuple(elems), span=lp.span.merge(rp.span))
-            self._expect(TokenKind.RPAREN)
-            return first
+                first = self._parse_pattern()
+                if self._at(TokenKind.COMMA):
+                    self._advance()
+                    elems: List[Pattern] = [first]
+                    while not self._at(TokenKind.RPAREN):
+                        elems.append(self._parse_pattern())
+                        if self._at(TokenKind.COMMA):
+                            self._advance()
+                        else:
+                            break
+                    rp = self._expect(TokenKind.RPAREN)
+                    if len(elems) < 2:
+                        raise ZcError.single(
+                            code="E1005",
+                            message="tuple pattern requires at least two elements",
+                            span=lp.span.merge(rp.span),
+                        )
+                    return TuplePat(elems=tuple(elems), span=lp.span.merge(rp.span))
+                self._expect(TokenKind.RPAREN)
+                return first
 
-        if self._is_ident_like(tok) or tok.kind in (TokenKind.KW_OPTION, TokenKind.KW_RESULT):
-            id1 = self._advance()
-            if (
-                not self._in_ternary_then
-                and self._at(TokenKind.COLON)
-                and self._peek(1).kind == TokenKind.LBRACE
-            ):
-                self._advance()  # ':'
-                return self._parse_block(label=id1.lexeme, start_span_override=id1.span)
-            if self._at(TokenKind.COLON_COLON) or self._at(TokenKind.DOT):
-                sep = self._advance()
-                id2 = self._expect_ident_like(f"expected variant name after `{sep.lexeme}`")
-                args: Tuple[Pattern, ...] = ()
-                end_span = id2.span
+            if self._is_ident_like(tok) or tok.kind in (TokenKind.KW_OPTION, TokenKind.KW_RESULT):
+                id1 = self._advance()
+                if self._at(TokenKind.COLON_COLON) or self._at(TokenKind.DOT):
+                    sep = self._advance()
+                    id2 = self._expect_ident_like(f"expected variant name after `{sep.lexeme}`")
+                    args: Tuple[Pattern, ...] = ()
+                    end_span = id2.span
+                    if self._at(TokenKind.LPAREN):
+                        args, rp_span = self._parse_pattern_args()
+                        end_span = rp_span
+                    return CtorPat(
+                        enum_name=id1.lexeme,
+                        ctor_name=id2.lexeme,
+                        args=args,
+                        span=id1.span.merge(end_span),
+                    )
+                if tok.kind in (TokenKind.KW_OPTION, TokenKind.KW_RESULT):
+                    raise ZcError.single(
+                        code="E1005",
+                        message=f"expected `::` or `.` after `{id1.lexeme}` in pattern",
+                        span=self._cur().span,
+                    )
                 if self._at(TokenKind.LPAREN):
                     args, rp_span = self._parse_pattern_args()
-                    end_span = rp_span
-                return CtorPat(
-                    enum_name=id1.lexeme,
-                    ctor_name=id2.lexeme,
-                    args=args,
-                    span=id1.span.merge(end_span),
-                )
-            if tok.kind in (TokenKind.KW_OPTION, TokenKind.KW_RESULT):
-                raise ZcError.single(
-                    code="E1005",
-                    message=f"expected `::` or `.` after `{id1.lexeme}` in pattern",
-                    span=self._cur().span,
-                )
-            if self._at(TokenKind.LPAREN):
-                args, rp_span = self._parse_pattern_args()
-                return CtorPat(
-                    enum_name=None,
-                    ctor_name=id1.lexeme,
-                    args=args,
-                    span=id1.span.merge(rp_span),
-                )
-            return VarPat(name=id1.lexeme, span=id1.span)
+                    return CtorPat(
+                        enum_name=None,
+                        ctor_name=id1.lexeme,
+                        args=args,
+                        span=id1.span.merge(rp_span),
+                    )
+                return VarPat(name=id1.lexeme, span=id1.span)
 
-        raise ZcError.single(
-            code="E1005",
-            message=f"expected pattern, found `{tok.lexeme or tok.kind.value}`",
-            span=tok.span,
-        )
+            raise ZcError.single(
+                code="E1005",
+                message=f"expected pattern, found `{tok.lexeme or tok.kind.value}`",
+                span=tok.span,
+            )
+        finally:
+            self._recursion_depth -= 1
 
     def _parse_pattern_args(self) -> Tuple[Tuple[Pattern, ...], SourceSpan]:
         self._expect(TokenKind.LPAREN)
@@ -3536,12 +3781,24 @@ class Parser:
             else_tok = self._advance()
             if self._at(TokenKind.KW_COLD) and self._peek(1).kind == TokenKind.KW_IF:
                 ckw = self._advance()
-                else_branch = self._parse_if_expr(branch_hint="cold", start_span_override=ckw.span)
+                self._enter_recursion()
+                try:
+                    else_branch = self._parse_if_expr(branch_hint="cold", start_span_override=ckw.span)
+                finally:
+                    self._recursion_depth -= 1
             elif self._at(TokenKind.KW_HOT) and self._peek(1).kind == TokenKind.KW_IF:
                 hkw = self._advance()
-                else_branch = self._parse_if_expr(branch_hint="hot", start_span_override=hkw.span)
+                self._enter_recursion()
+                try:
+                    else_branch = self._parse_if_expr(branch_hint="hot", start_span_override=hkw.span)
+                finally:
+                    self._recursion_depth -= 1
             elif self._at(TokenKind.KW_IF):
-                else_branch = self._parse_if_expr()
+                self._enter_recursion()
+                try:
+                    else_branch = self._parse_if_expr()
+                finally:
+                    self._recursion_depth -= 1
             elif self._at(TokenKind.FAT_ARROW):
                 earrow = self._advance()
                 est, is_eexpr = self._parse_single_inline_stmt(require_same_line_as=earrow)
@@ -3605,9 +3862,17 @@ class Parser:
             self._advance()
             if self._at(TokenKind.KW_COMPTIME) and self._peek(1).kind == TokenKind.KW_IF:
                 ckw = self._advance()
-                else_branch = self._parse_comptime_if_expr(start_span_override=ckw.span)
+                self._enter_recursion()
+                try:
+                    else_branch = self._parse_comptime_if_expr(start_span_override=ckw.span)
+                finally:
+                    self._recursion_depth -= 1
             elif self._at(TokenKind.KW_IF):
-                else_branch = self._parse_comptime_if_expr()
+                self._enter_recursion()
+                try:
+                    else_branch = self._parse_comptime_if_expr()
+                finally:
+                    self._recursion_depth -= 1
             elif self._at(TokenKind.FAT_ARROW):
                 earrow = self._advance()
                 est, is_eexpr = self._parse_single_inline_stmt(require_same_line_as=earrow)
@@ -3854,6 +4119,9 @@ class Parser:
         ):
             op_tok = self._advance()
             inclusive = op_tok.kind == TokenKind.DOT_DOT_EQ
+            if not inclusive and self._at(TokenKind.RBRACKET):
+                # open-ended slice `a[lo..]`; the end is filled in by the index parser
+                return RangeExpr(start=left, end=None, span=left.span.merge(op_tok.span))  # type: ignore[arg-type]
             right = self._parse_bin_expr(0)
             return RangeExpr(
                 start=left,
@@ -3877,7 +4145,11 @@ class Parser:
                 self._in_ternary_then = prev_tt
             try:
                 self._expect(TokenKind.COLON, "expected `:` in ternary expression `cond ? a : b`")
-                else_expr = self._parse_ternary_expr()
+                self._enter_recursion()
+                try:
+                    else_expr = self._parse_ternary_expr()
+                finally:
+                    self._recursion_depth -= 1
             finally:
                 self._in_short_circuit_cond = prev_sc
             return TernaryExpr(
@@ -4085,7 +4357,11 @@ class Parser:
         if tok.kind in (TokenKind.BANG, TokenKind.KW_NOT, TokenKind.MINUS, TokenKind.TILDE, TokenKind.AMP):
             op_tok = self._advance()
             op_str = "!" if op_tok.kind == TokenKind.KW_NOT else op_tok.lexeme
-            operand = self._parse_unary_expr()
+            self._enter_recursion()
+            try:
+                operand = self._parse_unary_expr()
+            finally:
+                self._recursion_depth -= 1
             return UnaryExpr(
                 op=op_str,
                 operand=operand,
@@ -4170,6 +4446,61 @@ class Parser:
             self.idx = saved_idx
             return None
 
+    def _try_parse_generic_type_path_args(
+        self,
+    ) -> Optional[Tuple[Tuple[Union[TypeExpr, int], ...], Token]]:
+        """Speculatively parse `Type[T1, ...].member(` for static associated calls on generic structs.
+
+        Requires either >= 2 args or a single unambiguous type arg (not a bare int or bare
+        unqualified non-primitive identifier) so `arr[i].method()` and `arr[0].method()` are
+        never misparsed as `PathExpr`.
+        """
+        saved_idx = self.idx
+        try:
+            self._expect(TokenKind.LBRACKET)
+            args: List[Union[TypeExpr, int]] = []
+            while not self._at(TokenKind.RBRACKET):
+                if self._at(TokenKind.INT_LIT):
+                    itok = self._advance()
+                    if itok.int_suffix is not None or itok.int_value is None or itok.int_value <= 0:
+                        self.idx = saved_idx
+                        return None
+                    args.append(itok.int_value)
+                else:
+                    args.append(self._parse_type())
+                if self._at(TokenKind.COMMA):
+                    self._advance()
+                else:
+                    break
+            if not args or not self._at(TokenKind.RBRACKET):
+                self.idx = saved_idx
+                return None
+            self._advance()  # ']'
+            if not (self._at(TokenKind.DOT) or self._at(TokenKind.COLON_COLON)):
+                self.idx = saved_idx
+                return None
+            if not self._is_ident_like(self._peek(1)):
+                self.idx = saved_idx
+                return None
+            after_member = self._peek(2).kind
+            if after_member not in (TokenKind.LPAREN, TokenKind.LBRACKET, TokenKind.COLON_COLON):
+                self.idx = saved_idx
+                return None
+            if len(args) == 1:
+                a0 = args[0]
+                if isinstance(a0, int):
+                    self.idx = saved_idx
+                    return None
+                if isinstance(a0, NamedType) and not a0.type_args:
+                    self.idx = saved_idx
+                    return None
+            self._advance()  # '.' or '::'
+            member_tok = self._advance()
+            return tuple(args), member_tok
+        except ZcError:
+            self.idx = saved_idx
+            return None
+
     def _parse_postfix_expr(self) -> Expr:
         expr = self._parse_primary_expr()
         while True:
@@ -4232,13 +4563,41 @@ class Parser:
                             turbofish_args=bg_args,
                         )
                         continue
+                if isinstance(expr, IdentExpr):
+                    gtp = self._try_parse_generic_type_path_args()
+                    if gtp is not None:
+                        gtp_args, member_tok = gtp
+                        expr = PathExpr(
+                            qualifier=expr.name,
+                            member=member_tok.lexeme,
+                            span=expr.span.merge(member_tok.span),
+                            type_args=gtp_args,
+                        )
+                        continue
                 self._advance()
                 self._paren_depth += 1
                 prev_tt = self._in_ternary_then
                 self._in_ternary_then = False
                 try:
-                    idx_expr = self._parse_expr_with_struct_lit(True)
+                    if self._cur().kind in (TokenKind.DOT_DOT, TokenKind.DOT_DOT_EQ):
+                        # open-start slice `a[..hi]` / `a[..=hi]`
+                        op_tok = self._advance()
+                        hi = self._parse_bin_expr(0)
+                        idx_expr = RangeExpr(
+                            start=LitExpr(kind="int", value=0, suffix=None, span=op_tok.span),
+                            end=hi,
+                            span=op_tok.span.merge(hi.span),
+                            inclusive=op_tok.kind == TokenKind.DOT_DOT_EQ,
+                        )
+                    else:
+                        idx_expr = self._parse_expr_with_struct_lit(True)
                     rb = self._expect(TokenKind.RBRACKET)
+                    if isinstance(idx_expr, RangeExpr) and idx_expr.end is None:
+                        idx_expr = RangeExpr(
+                            start=idx_expr.start,
+                            end=FieldExpr(target=expr, field="len", span=rb.span),
+                            span=idx_expr.span.merge(rb.span),
+                        )
                     if isinstance(idx_expr, RangeExpr):
                         expr = SubSliceExpr(
                             target=expr,
@@ -4572,7 +4931,7 @@ class Parser:
             return LitExpr(
                 kind="int",
                 value=tok.int_value,
-                suffix=tok.int_suffix,
+                suffix=_normalize_int_suffix(tok.int_suffix),
                 span=tok.span,
             )
 
@@ -4763,7 +5122,7 @@ class Parser:
                 finally:
                     self._paren_depth -= 1
                 rp = self._expect(TokenKind.RPAREN, f"expected `)` in functional cast `{ptok.lexeme}(expr)`")
-                pname = "u64" if ptok.lexeme == "usize" else ptok.lexeme
+                pname = _normalize_prim_name(ptok.lexeme)
                 return CastExpr(
                     expr=arg,
                     target_type=PrimType(name=pname, span=ptok.span),
@@ -4771,10 +5130,14 @@ class Parser:
                 )
 
             # Bounded VarArray constructor `T[..cap]` or literal `T[..][e0, e1, ...]`
-            if self._peek(1).kind == TokenKind.LBRACKET and self._peek(2).kind == TokenKind.DOT_DOT:
+            if (
+                self._peek(1).kind == TokenKind.LBRACKET
+                and self._peek(2).kind == TokenKind.DOT_DOT
+                and (_is_prim_type_ident_name(tok.lexeme) or tok.lexeme[:1].isupper())
+            ):
                 ttok = self._advance()
                 elem_te = (
-                    PrimType(name="u64" if ttok.lexeme == "usize" else ttok.lexeme, span=ttok.span)
+                    PrimType(name=_normalize_prim_name(ttok.lexeme), span=ttok.span)
                     if _is_prim_type_ident_name(ttok.lexeme)
                     else NamedType(name=ttok.lexeme, span=ttok.span)
                 )
@@ -4787,7 +5150,11 @@ class Parser:
                 and self._peek(1).kind == TokenKind.LBRACE
             ):
                 self._advance()  # ':'
-                return self._parse_block(label=id1.lexeme, start_span_override=id1.span)
+                return self._parse_block(
+                    label=id1.lexeme,
+                    start_span_override=id1.span,
+                    from_expr=True,
+                )
             if self._allow_struct_lit and (
                 self._at(TokenKind.LBRACKET)
                 or (
@@ -5146,13 +5513,20 @@ class Parser:
                 self._in_ternary_then = prev_tt
 
         if tok.kind == TokenKind.LBRACE:
-            return self._parse_block()
+            return self._parse_block(from_expr=True)
 
         raise ZcError.single(
             code="E1005",
             message=f"expected expression, found `{tok.lexeme or tok.kind.value}`",
             span=tok.span,
         )
+
+
+def _iter_pats(p: Pattern):
+    yield p
+    for sub in getattr(p, "args", ()) or getattr(p, "elems", ()) or ():
+        if isinstance(sub, Pattern):
+            yield from _iter_pats(sub)
 
 
 def parse_tokens(tokens: List[Token]) -> Program:

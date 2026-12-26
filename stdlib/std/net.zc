@@ -7,9 +7,9 @@ extern "C" {
     fn zc_std_udp_is_valid(sock: UdpSocket) -> bool
     fn zc_std_udp_local_port(sock: UdpSocket) -> u16
     fn zc_std_udp_set_recv_timeout_ms(sock: UdpSocket, timeout_ms: u32) -> i32
-    fn zc_std_udp_send_loopback(sock: UdpSocket, port: u16, data: *u8, len: i64) -> i64
+    fn zc_std_udp_send_loopback(sock: UdpSocket, port: u16, data: const *u8, len: i64) -> i64
     fn zc_std_udp_recv(sock: UdpSocket, buf: *u8, cap: i64) -> i64
-    fn zc_std_udp_send_batch_loopback(sock: UdpSocket, port: u16, flat_buf: *u8, flat_len: i64, pkt_len: u32, count: u32) -> i64
+    fn zc_std_udp_send_batch_loopback(sock: UdpSocket, port: u16, flat_buf: const *u8, flat_len: i64, pkt_len: u32, count: u32) -> i64
     fn zc_std_udp_recv_batch(sock: UdpSocket, flat_buf: *u8, flat_len: i64, pkt_stride: u32, max_count: u32) -> i64
     fn zc_std_udp_close(sock: UdpSocket)
 }

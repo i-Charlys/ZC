@@ -232,6 +232,27 @@ static int test_mech1_ghost_core(void) {
     CHECK(st_chain.prefetches_issued > 0u, "Ghost chain issued 0 prefetches");
     CHECK(alloc_hits == 0u, "Mechanism 1 performed heap allocation");
 
+    /* 5-round back-to-back warm-cache determinism regression (zero startup race). */
+    const size_t warm_steps = M1_STEPS / 4u;
+    uint64_t warm_ref_sparse = zc_sc_serial_sparse_walk(
+        g_m1_indices, warm_steps, g_m1_table, M1_TABLE_LEN, init_state);
+    uint64_t warm_ref_chain = zc_sc_serial_chain_walk(
+        g_m1_next, g_m1_table, M1_TABLE_LEN, g_m1_perm[0], warm_steps, init_state);
+    for (uint32_t round = 0u; round < 5u; ++round) {
+        ZcScGhostStats ws;
+        ZcScGhostStats wc;
+        uint64_t got_ws = zc_sc_ghost_sparse_walk(
+            g_m1_indices, warm_steps, g_m1_table, M1_TABLE_LEN, init_state, 64u, &ws);
+        uint64_t got_wc = zc_sc_ghost_chain_walk(
+            g_m1_next, g_m1_table, M1_TABLE_LEN, g_m1_perm[0], warm_steps, init_state, 64u, &wc);
+        CHECK(got_ws == warm_ref_sparse, "Warm-cache ghost sparse parity mismatch");
+        CHECK(got_wc == warm_ref_chain, "Warm-cache ghost chain parity mismatch");
+        CHECK(ws.helper_spawned == 1u, "Warm-cache ghost sparse helper failed to spawn");
+        CHECK(wc.helper_spawned == 1u, "Warm-cache ghost chain helper failed to spawn");
+        CHECK(ws.prefetches_issued > 0u, "Warm-cache ghost sparse issued 0 prefetches");
+        CHECK(wc.prefetches_issued > 0u, "Warm-cache ghost chain issued 0 prefetches");
+    }
+
     printf("[PASS] Mechanism 1 (Ghost Core Run-Ahead Prefetcher): bit-exact parity OK "
            "(sparse: serial=%" PRIu64 "us ghost=%" PRIu64 "us prefetches=%" PRIu64 "; "
            "chain: serial=%" PRIu64 "us ghost=%" PRIu64 "us prefetches=%" PRIu64 ")\n",

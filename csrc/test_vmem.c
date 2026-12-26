@@ -376,23 +376,75 @@ static int test_swiss_map(void) {
     }
     ZC_TEST_ASSERT(zc_smap_destroy(&m) == ZC_VMEM_OK, "smap destroy");
 
-    /* Also test dynamic zero-malloc rehash from tiny initial_capacity = 16 -> 5,000 keys */
+    /* Also test dynamic zero-malloc rehash from tiny initial_capacity = 16 -> 5,000 keys
+     * and verify single-region [ctrl | 16B-aligned slots] layout invariants before & after rehash. */
     ZcSwissMap m2;
+    size_t os_page = zc_vmem_os_page_size();
     ZC_TEST_ASSERT(zc_smap_init(&m2, 16u) == ZC_VMEM_OK, "smap2 init 16");
+    ZC_TEST_ASSERT(zc_smap_is_initialized(&m2), "smap2 initialized");
+    ZC_TEST_ASSERT(m2.region.base != NULL, "smap2 single backing region non-NULL");
+    ZC_TEST_ASSERT(m2.ctrl == m2.region.base, "smap2 ctrl starts at region.base");
+    ZC_TEST_ASSERT(m2.slots == m2.region.base + m2.slots_offset, "smap2 slots at slots_offset");
+    ZC_TEST_ASSERT(m2.slots_offset >= m2.capacity && (m2.slots_offset & 15u) == 0u,
+                   "smap2 slots_offset >= cap and 16B-aligned");
+    ZC_TEST_ASSERT(((uintptr_t)m2.slots & (uintptr_t)15u) == 0u, "smap2 slots pointer 16B-aligned");
+    ZC_TEST_ASSERT(m2.slots_offset + m2.capacity * sizeof(ZcSwissSlot) <= m2.region.committed_bytes,
+                   "smap2 ctrl+slots strictly inside single committed region");
+    ZC_TEST_ASSERT(m2.region.reserved_bytes == os_page,
+                   "smap2 cap=16 fits in exactly 1 OS page (4 KiB x86 / 16 KiB ARM64)");
+
     for (uint64_t i = 0u; i < 5000u; ++i) {
         ZC_TEST_ASSERT(zc_smap_put(&m2, i, i * 13u + 5u) == ZC_VMEM_OK, "smap2 grow put");
     }
     ZC_TEST_ASSERT(m2.rehash_count > 0u, "smap2 performed zero-malloc rehashes");
+    ZC_TEST_ASSERT(m2.ctrl == m2.region.base && m2.slots == m2.region.base + m2.slots_offset,
+                   "smap2 single-region layout preserved after rehash");
+    ZC_TEST_ASSERT(m2.slots_offset >= m2.capacity && (m2.slots_offset & 15u) == 0u &&
+                   ((uintptr_t)m2.slots & (uintptr_t)15u) == 0u,
+                   "smap2 16B alignment preserved after rehash");
+    ZC_TEST_ASSERT(m2.slots_offset + m2.capacity * sizeof(ZcSwissSlot) <= m2.region.committed_bytes,
+                   "smap2 committed bounds valid after rehash");
     for (uint64_t i = 0u; i < 5000u; ++i) {
         uint64_t got = 0u;
         ZC_TEST_ASSERT(zc_smap_get(&m2, i, &got) == ZC_VMEM_OK && got == i * 13u + 5u,
                        "smap2 val exact after rehash");
     }
+    /* Update existing key in-place and delete/re-verify */
+    ZC_TEST_ASSERT(zc_smap_put(&m2, 42u, 999999u) == ZC_VMEM_OK, "smap2 update existing");
+    {
+        uint64_t got = 0u;
+        ZC_TEST_ASSERT(zc_smap_get(&m2, 42u, &got) == ZC_VMEM_OK && got == 999999u,
+                       "smap2 updated value exact");
+        ZC_TEST_ASSERT(zc_smap_len(&m2) == 5000u, "smap2 len unchanged on update");
+        ZC_TEST_ASSERT(zc_smap_del(&m2, 42u) == ZC_VMEM_OK, "smap2 del key 42");
+        ZC_TEST_ASSERT(zc_smap_get(&m2, 42u, &got) == ZC_VMEM_ERR_NOT_FOUND, "smap2 key 42 gone");
+    }
     uint64_t rehashes = m2.rehash_count;
     ZC_TEST_ASSERT(zc_smap_destroy(&m2) == ZC_VMEM_OK, "smap2 destroy");
+    ZC_TEST_ASSERT(!zc_smap_is_initialized(&m2), "smap2 uninitialized after destroy");
+    ZC_TEST_ASSERT(zc_smap_destroy(&m2) == ZC_VMEM_OK, "smap2 idempotent double-destroy");
+    {
+        uint64_t dummy = 0u;
+        ZC_TEST_ASSERT(zc_smap_get(&m2, 1u, &dummy) == ZC_VMEM_ERR_INVALID_ARG,
+                       "smap2 get rejected after destroy");
+        ZC_TEST_ASSERT(zc_smap_put(&m2, 1u, 2u) == ZC_VMEM_ERR_INVALID_ARG,
+                       "smap2 put rejected after destroy");
+        ZC_TEST_ASSERT(zc_smap_del(&m2, 1u) == ZC_VMEM_ERR_INVALID_ARG,
+                       "smap2 del rejected after destroy");
+    }
+
+    /* Overflow rejection in layout & init */
+    {
+        size_t cb = 0u, so = 0u, tb = 0u;
+        ZC_TEST_ASSERT(!zc_smap_layout_bytes(0u, &cb, &so, &tb), "layout cap=0 rejected");
+        ZC_TEST_ASSERT(!zc_smap_layout_bytes(24u, &cb, &so, &tb), "layout non-pow2 rejected");
+        ZcSwissMap m_bad;
+        ZC_TEST_ASSERT(zc_smap_init(&m_bad, SIZE_MAX) == ZC_VMEM_ERR_OVERFLOW,
+                       "smap init SIZE_MAX rejected with OVERFLOW");
+    }
 
     printf("  [PASS] test_swiss_map "
-           "(50k put / 25k del / 25k put exact, %" PRIu64 " tombstones reused, %" PRIu64
+           "(single-region layout + 50k put / 25k del / 25k put exact, %" PRIu64 " tombstones reused, %" PRIu64
            " zero-malloc rehashes)\n",
            reused, rehashes);
     return 0;

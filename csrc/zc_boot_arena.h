@@ -196,24 +196,22 @@ static inline ZcBootArenaStatus zc_boot_arena_reserve(ZcBootArena *a, size_t tot
 }
 
 /**
- * Deterministically bump-carve a disjoint sub-slice of `bytes` bytes during boot.
+ * Deterministically bump-carve a disjoint sub-slice of `bytes` bytes during boot
+ * honoring the caller's exact power-of-two alignment (compact single-threaded mode).
  *
  * Alignment policy:
  *   - `align == 0` uses `ZC_BOOT_ARENA_DEFAULT_ALIGN` (128 bytes).
- *   - Non-power-of-two `align` is rejected (`NULL`).
- *   - Power-of-two `align < 128` is promoted to 128 bytes (guarantees >= 128B
- *     cache-line alignment for every carved slice, eliminating false sharing).
- *   - Power-of-two `align > 128` aligns the returned pointer's actual address
- *     to `align` bytes (even if `align > page_size`).
+ *   - Non-power-of-two `align` is rejected (`NULL`) without mutating `*a`.
+ *   - Power-of-two `align` (including `1, 2, 4, 8, 16, 32, 64` as well as
+ *     `>= 128`) is honored verbatim without promoting `< 128` to 128 bytes.
+ *     Use ONLY for single-threaded / thread-local data where cross-core false
+ *     sharing cannot occur; use `zc_boot_arena_carve()` for shared/concurrent
+ *     allocations requiring >= 128B cache-line isolation.
  *
- * Returns `NULL` deterministically if:
- *   - `a == NULL` or `a->base == NULL` (unreserved or already released),
- *   - `a->sealed == true` (hot-path allocation strictly forbidden!),
- *   - `bytes == 0`,
- *   - `align != 0 && !zc_boot_arena_is_pow2(align)`,
- *   - insufficient remaining space (overflow-safe check).
+ * Returns `NULL` deterministically if `a == NULL`, `a->base == NULL`,
+ * `a->sealed == true`, `bytes == 0`, invalid `align`, or insufficient space.
  */
-static inline void *zc_boot_arena_carve(ZcBootArena *a, size_t bytes, size_t align) {
+static inline void *zc_boot_arena_carve_aligned(ZcBootArena *a, size_t bytes, size_t align) {
     if (a == NULL || a->base == NULL || a->sealed || bytes == 0u ||
         a->used_bytes > a->reserved_bytes) {
         return NULL;
@@ -224,9 +222,7 @@ static inline void *zc_boot_arena_carve(ZcBootArena *a, size_t bytes, size_t ali
         if (!zc_boot_arena_is_pow2(align)) {
             return NULL;
         }
-        if (align > eff_align) {
-            eff_align = align;
-        }
+        eff_align = align;
     }
 
     size_t remaining = a->reserved_bytes - a->used_bytes;
@@ -247,6 +243,37 @@ static inline void *zc_boot_arena_carve(ZcBootArena *a, size_t bytes, size_t ali
     a->used_bytes = start + bytes;
     a->carve_count += 1u;
     return (void *)ptr;
+}
+
+/**
+ * Deterministically bump-carve a disjoint sub-slice of `bytes` bytes during boot.
+ *
+ * Alignment policy:
+ *   - `align == 0` uses `ZC_BOOT_ARENA_DEFAULT_ALIGN` (128 bytes).
+ *   - Non-power-of-two `align` is rejected (`NULL`).
+ *   - Power-of-two `align < 128` is promoted to 128 bytes (guarantees >= 128B
+ *     cache-line alignment for every carved slice, eliminating false sharing).
+ *   - Power-of-two `align > 128` aligns the returned pointer's actual address
+ *     to `align` bytes (even if `align > page_size`).
+ *
+ * Returns `NULL` deterministically if:
+ *   - `a == NULL` or `a->base == NULL` (unreserved or already released),
+ *   - `a->sealed == true` (hot-path allocation strictly forbidden!),
+ *   - `bytes == 0`,
+ *   - `align != 0 && !zc_boot_arena_is_pow2(align)`,
+ *   - insufficient remaining space (overflow-safe check).
+ */
+static inline void *zc_boot_arena_carve(ZcBootArena *a, size_t bytes, size_t align) {
+    size_t eff_align = ZC_BOOT_ARENA_DEFAULT_ALIGN;
+    if (align != 0u) {
+        if (!zc_boot_arena_is_pow2(align)) {
+            return NULL;
+        }
+        if (align > eff_align) {
+            eff_align = align;
+        }
+    }
+    return zc_boot_arena_carve_aligned(a, bytes, eff_align);
 }
 
 /**
