@@ -930,11 +930,11 @@ def _tokenize_c(src: str, filename: str = "<input>") -> List[_Tok]:
 def _is_inttypes_fmt_macro(name: str) -> bool:
     if name in _INTTYPES_FMT_MACROS or name in ("PRItime", "SCNt"):
         return True
-    return (
-        len(name) >= 4
-        and (name.startswith("PRI") or name.startswith("SCN"))
-        and name[3] in "diouxX"
-    )
+    if "PRI" in name or "_FMT_" in name or name.startswith(("FMT_", "SCN")):
+        if len(name) >= 4 and (name.startswith("PRI") or name.startswith("SCN")):
+            return name[3] in "diouxX" or "_" in name
+        return True
+    return False
 
 
 def _parse_int_literal(tok: _Tok, filename: str) -> CIntLit:
@@ -2085,9 +2085,11 @@ _LINUX_BARE_ATTRS = frozenset({
     "Py_NO_INLINE", "_Py_HOT_FUNCTION", "Py_COLD_FUNCTION", "Py_EXTERN", "Py_ALWAYS_INLINE",
     "TABLE_CONST", "__stored_key", "__init_memblock",
     "PG_USED_FOR_ASSERTS_ONLY", "internal_function",
-    "ossl_unused",
+    "ossl_unused", "ossl_inline",
     "mi_decl_nodiscard", "mi_decl_export", "mi_decl_noinline", "mi_decl_restrict",
     "_In_", "_Out_", "_Inout_", "_In_opt_", "_Out_opt_", "_Inout_opt_", "_Outptr_", "_Reserved_",
+    "__uninitialized", "ngx_inline", "ngx_cdecl", "ngx_libc_cdecl",
+    "GRAPH_RDLOCK", "GRAPH_WRLOCK", "pTHX_", "aTHX_",
 })
 _LINUX_PAREN_ATTRS = frozenset({
     "__aligned", "__counted_by", "__counted_by_le", "__counted_by_be",
@@ -4703,6 +4705,10 @@ class _CParser:
                 )
             ):
                 return CExprStmt(expr=expr, span=self._span(tok))
+        if isinstance(expr, CIdent) and self.cur.kind == "OP" and self.cur.value == "{":
+            # Bare statement-header macro block: `mi_atomic_do_once { ... }`
+            blk = self._parse_block()
+            return CBlock(stmts=(CExprStmt(expr=expr, span=self._span(tok)), blk), span=self._span(tok))
         self.expect("OP", ";")
         return CExprStmt(expr=expr, span=self._span(tok))
 
@@ -5115,7 +5121,15 @@ class _CParser:
                 args: List[CExpr] = []
                 is_macro_call = isinstance(expr, CIdent) and (
                     expr.name.isupper()
-                    or expr.name in ("check_int", "check_str", "check_uint", "DECLARE_BITMAP")
+                    or expr.name in (
+                        "check_int",
+                        "check_str",
+                        "check_uint",
+                        "DECLARE_BITMAP",
+                        "scoped_cond_guard",
+                        "scoped_guard",
+                        "class_cond_guard",
+                    )
                 )
                 if not (self.cur.kind == "OP" and self.cur.value == ")"):
                     while True:
@@ -5124,6 +5138,19 @@ class _CParser:
                         if arg_tok.kind == "OP" and arg_tok.value in (",", ")") and (is_macro_call or arg_tok.value == ","):
                             # Empty macro argument: `CS_ENTRY(..., , ,)`, `hpel_funcs(avg_no_rnd,, 16)`
                             args.append(CIdent(name="__empty_arg", span=self._span(arg_tok)))
+                            if not self.match("OP", ","):
+                                break
+                            continue
+                        if (
+                            arg_tok.kind == "OP"
+                            and arg_tok.value in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "/", "%", "&", "|", "^")
+                            and self.peek(1).kind == "OP"
+                            and self.peek(1).value in (",", ")")
+                        ):
+                            # Bare operator token passed to assertion/comparison macro:
+                            # `g_assert_cmpuint(a, !=, 0)`, `timercmp(&a, &b, <)`
+                            op_tok = self.advance()
+                            args.append(CIdent(name=op_tok.value, span=self._span(op_tok)))
                             if not self.match("OP", ","):
                                 break
                             continue
@@ -5177,6 +5204,25 @@ class _CParser:
                                     ty = self._parse_abstract_type_name()
                                     if self.cur.kind == "OP" and self.cur.value in (",", ")"):
                                         args.append(CIdent(name=ty.c_name or ty.kind, span=self._span(arg_tok)))
+                                    elif is_macro_call:
+                                        self._restore(saved_arg)
+                                        self._skip_macro_arg_balanced()
+                                        args.append(CIdent(name="__macro_arg", span=self._span(arg_tok)))
+                                    else:
+                                        self._restore(saved_arg)
+                                        raise
+                                elif (
+                                    arg_tok.kind == "IDENT"
+                                    and self.peek(1).kind == "OP"
+                                    and self.peek(1).value == "*"
+                                ):
+                                    # Pointer-type arg with unknown typedef: `PyMem_New(ffi_type *, n)`
+                                    tname = self.advance().value
+                                    while self.match("OP", "*"):
+                                        while self.cur.kind == "KW" and self.cur.value in _QUAL_KWS:
+                                            self.advance()
+                                    if self.cur.kind == "OP" and self.cur.value in (",", ")"):
+                                        args.append(CIdent(name=tname, span=self._span(arg_tok)))
                                     elif is_macro_call:
                                         self._restore(saved_arg)
                                         self._skip_macro_arg_balanced()
@@ -5252,7 +5298,11 @@ class _CParser:
             if (
                 tok.value in self.str_macros
                 or (
-                    (_is_inttypes_fmt_macro(tok.value) or self._is_macro_prefix_ident(tok))
+                    (
+                        _is_inttypes_fmt_macro(tok.value)
+                        or self._is_macro_prefix_ident(tok)
+                        or tok.value.endswith(("_n", "_str", "_fmt"))
+                    )
                     and self.peek(1).kind == "STR"
                 )
             ):
@@ -5374,10 +5424,21 @@ class _CParser:
                     break
             elif (
                 self.cur.kind == "IDENT"
-                and self._is_macro_prefix_ident(self.cur)
+                and (
+                    self._is_macro_prefix_ident(self.cur)
+                    or _is_inttypes_fmt_macro(self.cur.value)
+                    or (seen_str and self.cur.value.endswith(("_n", "_str", "_fmt")))
+                )
                 and (
                     self.peek(1).kind == "STR"
-                    or (self.peek(1).kind == "IDENT" and self.peek(1).value in self.str_macros)
+                    or (
+                        self.peek(1).kind == "IDENT"
+                        and (
+                            self.peek(1).value in self.str_macros
+                            or self._is_macro_prefix_ident(self.peek(1))
+                            or _is_inttypes_fmt_macro(self.peek(1).value)
+                        )
+                    )
                     or (
                         seen_str
                         and self.peek(1).kind == "OP"
