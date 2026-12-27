@@ -23,8 +23,11 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from zclang.c_lift_ast import (
     CAddrOfLabel,
+    CAlignof,
+    CArrayNode,
     CAsmStmt,
     CAssign,
+    CBaseTypeNode,
     CBinOp,
     CBlock,
     CBreak,
@@ -45,6 +48,7 @@ from zclang.c_lift_ast import (
     CFloatLit,
     CFor,
     CFuncDecl,
+    CFuncNode,
     CGlobalVar,
     CGoto,
     CGotoExpr,
@@ -58,6 +62,7 @@ from zclang.c_lift_ast import (
     CMember,
     COffsetof,
     CParam,
+    CPtrNode,
     CReturn,
     CSpan,
     CSizeof,
@@ -442,7 +447,7 @@ def _format_c_base_type(ty: CType, *, expr_fn=None, inline_attrs: Sequence[str] 
 
 
 def _format_c_ptr_stars(ty: CType) -> str:
-    """Format pointer indirection stars with per-level `const`/`restrict` qualifiers."""
+    """Format pointer indirection stars with per-level `const`/`volatile`/`restrict` qualifiers."""
     parts: List[str] = []
     # Outer pointers first (closest to declarator on the right).
     depth = ty.ptr_depth
@@ -450,10 +455,141 @@ def _format_c_ptr_stars(ty: CType) -> str:
         p = "*"
         if idx < len(ty.ptr_const) and ty.ptr_const[idx]:
             p += " const"
+        if idx < len(ty.ptr_volatile) and ty.ptr_volatile[idx]:
+            p += " volatile"
         if idx < len(ty.ptr_restrict) and ty.ptr_restrict[idx]:
             p += " __restrict"
         parts.append(p)
     return " ".join(parts)
+
+
+def _format_c_base_node(
+    node: CBaseTypeNode,
+    *,
+    inline_fields: Tuple[CField, ...] = (),
+    expr_fn=None,
+    inline_attrs: Sequence[str] = (),
+) -> str:
+    quals: List[str] = []
+    if node.is_const:
+        quals.append("const")
+    if node.is_volatile:
+        quals.append("volatile")
+    c_name = (node.c_name or "").strip()
+    if node.kind == "typeof" and node.typeof_expr is not None:
+        inner = expr_fn(node.typeof_expr) if expr_fn is not None else (
+            node.typeof_expr.name if isinstance(node.typeof_expr, CIdent) else "0"
+        )
+        return " ".join(quals + [f"__typeof__({inner})"])
+    if c_name in ("va_list", "__builtin_va_list"):
+        return (" ".join(quals + ["__builtin_va_list"])).strip()
+    attr_s = f" {_format_attr_list(inline_attrs)}" if inline_attrs else ""
+    if node.kind == "struct":
+        if (node.name or "") == "__auto_type" or c_name == "__auto_type":
+            return " ".join(quals + ["__auto_type"])
+        if inline_fields:
+            inner = " ".join(_format_c_field(f, expr_fn=expr_fn) for f in inline_fields)
+            base = f"struct{attr_s} {{ {inner} }}"
+        elif node.name:
+            base = f"struct {node.name}"
+        else:
+            base = f"struct{attr_s} {{ }}"
+    elif node.kind == "union":
+        if inline_fields:
+            inner = " ".join(_format_c_field(f, expr_fn=expr_fn) for f in inline_fields)
+            base = f"union{attr_s} {{ {inner} }}"
+        elif node.name:
+            base = f"union {node.name}"
+        else:
+            base = f"union{attr_s} {{ }}"
+    elif node.kind == "enum":
+        base = f"enum {node.name}" if node.name else "int"
+    elif node.kind in _PRIM_C_TYPE:
+        if node.kind in ("i8", "u8") and c_name == "char":
+            base = "char"
+        elif node.kind in ("i64", "u64") and "long long" in c_name:
+            base = "unsigned long long" if node.kind == "u64" else "long long"
+        else:
+            base = _PRIM_C_TYPE[node.kind]
+    elif c_name:
+        base = c_name
+    else:
+        base = "long"
+    return " ".join(quals + [base])
+
+
+def _format_c_decl_node(
+    node,
+    decl: str,
+    *,
+    parent_is_ptr: bool = False,
+    typedef_names: Optional[Set[str]] = None,
+    inline_fields: Tuple[CField, ...] = (),
+    expr_fn=None,
+    inline_attrs: Sequence[str] = (),
+) -> str:
+    if isinstance(node, CBaseTypeNode):
+        base = _format_c_base_node(
+            node, inline_fields=inline_fields, expr_fn=expr_fn, inline_attrs=inline_attrs
+        )
+        return f"{base} {decl}".strip() if decl else base
+    if isinstance(node, CPtrNode):
+        p = "*"
+        if node.is_const:
+            p += " const"
+        if node.is_volatile:
+            p += " volatile"
+        if node.is_restrict:
+            p += " __restrict"
+        sep = " " if (decl and (p[-1].isalnum() or p[-1] == "_") and not decl.startswith("(")) else ""
+        new_decl = f"{p}{sep}{decl}"
+        return _format_c_decl_node(
+            node.inner,
+            new_decl,
+            parent_is_ptr=True,
+            typedef_names=typedef_names,
+            inline_fields=inline_fields,
+            expr_fn=expr_fn,
+            inline_attrs=inline_attrs,
+        )
+    if isinstance(node, CArrayNode):
+        dim_s = "[]" if node.length is None else f"[{node.length}]"
+        if parent_is_ptr and decl:
+            new_decl = f"({decl}){dim_s}"
+        else:
+            new_decl = f"{decl}{dim_s}"
+        return _format_c_decl_node(
+            node.inner,
+            new_decl,
+            parent_is_ptr=False,
+            typedef_names=typedef_names,
+            inline_fields=inline_fields,
+            expr_fn=expr_fn,
+            inline_attrs=inline_attrs,
+        )
+    if isinstance(node, CFuncNode):
+        param_strs = [
+            _format_c_decl(p, "", typedef_names=typedef_names, expr_fn=expr_fn)
+            for p in node.params
+        ]
+        if node.is_variadic:
+            param_strs.append("...")
+        elif not param_strs:
+            param_strs.append("void")
+        if parent_is_ptr and decl:
+            new_decl = f"({decl})({', '.join(param_strs)})"
+        else:
+            new_decl = f"{decl}({', '.join(param_strs)})"
+        return _format_c_decl_node(
+            node.ret,
+            new_decl,
+            parent_is_ptr=False,
+            typedef_names=typedef_names,
+            inline_fields=inline_fields,
+            expr_fn=expr_fn,
+            inline_attrs=inline_attrs,
+        )
+    return decl
 
 
 def _format_c_array_suffix(dims: Tuple[Optional[int], ...]) -> str:
@@ -476,6 +612,24 @@ def _format_c_decl(
     inline_attrs: Sequence[str] = (),
 ) -> str:
     """Format a full C11 declarator (`T name`, `T (*fp)(...)`, `T (*tab)[N]`, `T arr[N]`, etc.)."""
+    # Preserve typedef'd `va_list` / `__builtin_va_list` cleanly.
+    if (ty.c_name or "").strip() in ("va_list", "__builtin_va_list") and ty.ptr_depth <= 1 and not ty.array_dims:
+        base = "__builtin_va_list"
+        if ty.is_const:
+            base = f"const {base}"
+        return f"{base} {name}".strip()
+
+    if ty.declarator is not None:
+        return _format_c_decl_node(
+            ty.declarator,
+            name,
+            parent_is_ptr=False,
+            typedef_names=typedef_names,
+            inline_fields=ty.inline_fields,
+            expr_fn=expr_fn,
+            inline_attrs=inline_attrs,
+        )
+
     if ty.kind == "fn_ptr":
         ret_t = ty.ret if ty.ret is not None else CType.prim("void")
         param_strs = [
@@ -495,13 +649,6 @@ def _format_c_decl(
             typedef_names=typedef_names,
             expr_fn=expr_fn,
         )
-
-    # Preserve typedef'd `va_list` / `__builtin_va_list` cleanly.
-    if (ty.c_name or "").strip() in ("va_list", "__builtin_va_list") and ty.ptr_depth <= 1 and not ty.array_dims:
-        base = "__builtin_va_list"
-        if ty.is_const:
-            base = f"const {base}"
-        return f"{base} {name}".strip()
 
     base = _format_c_base_type(ty, expr_fn=expr_fn, inline_attrs=inline_attrs)
     stars = _format_c_ptr_stars(ty)
@@ -960,7 +1107,14 @@ class Native64CEmitter:
         elif not param_strs:
             param_strs.append("void")
         ret_ty = fn.ret_type
-        if ret_ty.array_dims:
+        if ret_ty.declarator is not None:
+            sig = _format_c_decl(
+                ret_ty,
+                f"{fn.name}({', '.join(param_strs)})",
+                typedef_names=self.typedef_names,
+                expr_fn=self._emit_expr,
+            )
+        elif ret_ty.array_dims:
             arr_suf = _format_c_array_suffix(ret_ty.array_dims)
             if ret_ty.ptr_depth > 0:
                 from dataclasses import replace as _dc_replace
@@ -1012,8 +1166,30 @@ class Native64CEmitter:
         if isinstance(st, CBlock):
             return self._emit_block(st, indent)
         if isinstance(st, CVarDecl):
-            # In C, `extern void __compiletime_assert_NN(void);` is parsed as a
-            # zero-init `void` local decl; emit it as a function prototype.
+            # In C, block-scope function prototypes (`extern void g(void);`, `int h(int);`)
+            # are represented as `CVarDecl` with `fn_ptr` of `ptr_depth == 0` (or legacy zero-init `void`).
+            if (
+                st.type.kind == "fn_ptr"
+                and st.type.ptr_depth == 0
+                and not st.type.array_dims
+                and st.init is None
+            ):
+                ret_t = st.type.ret if st.type.ret is not None else CType.prim("void")
+                p_strs = [
+                    _format_c_decl(p, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
+                    for p in st.type.params
+                ]
+                if st.type.is_variadic:
+                    p_strs.append("...")
+                elif not p_strs:
+                    p_strs.append("void")
+                proto = _format_c_decl(
+                    ret_t,
+                    f"{st.name}({', '.join(p_strs)})",
+                    typedef_names=self.typedef_names,
+                    expr_fn=self._emit_expr,
+                )
+                return [f"{pad}extern {proto};"]
             if (
                 st.type.kind == "void"
                 and st.type.ptr_depth == 0
@@ -1121,8 +1297,27 @@ class Native64CEmitter:
             else:
                 out.extend(self._emit_stmt(st.body, indent + 1))
             return out
+        if isinstance(st, CCase):
+            if st.is_default:
+                out = [f"{pad}default:"]
+            elif isinstance(st.value, CBinOp) and st.value.op == "...":
+                out = [f"{pad}case {self._emit_expr(st.value.left)} ... {self._emit_expr(st.value.right)}:"]
+            else:
+                val_s = self._emit_expr(st.value) if st.value is not None else "0"
+                out = [f"{pad}case {val_s}:"]
+            if not st.stmts:
+                out.append(f"{pad}    ;")
+            else:
+                if isinstance(st.stmts[0], CVarDecl):
+                    out.append(f"{pad}    ;")
+                for sub in st.stmts:
+                    out.extend(self._emit_stmt(sub, indent + 1))
+            return out
         if isinstance(st, CSwitch):
             out = [f"{pad}switch ({self._emit_expr(st.expr)}) {{"]
+            if st.body is not None:
+                for sub in st.body.stmts:
+                    out.extend(self._emit_stmt(sub, indent + 1))
             for c in st.cases:
                 if c.is_default:
                     out.append(f"{pad}default:")
@@ -1241,6 +1436,20 @@ class Native64CEmitter:
             if expr.expr is not None:
                 return f"sizeof({self._emit_expr(expr.expr)})"
             return "sizeof(int)"
+        if isinstance(expr, CAlignof):
+            if expr.target_type is not None:
+                al_pta = self._span_is_ptr_to_array(expr.span)
+                ty_s = _format_c_decl(
+                    expr.target_type,
+                    "",
+                    typedef_names=self.typedef_names,
+                    expr_fn=self._emit_expr,
+                    is_ptr_to_array=al_pta,
+                )
+                return f"_Alignof({ty_s})"
+            if expr.expr is not None:
+                return f"_Alignof({self._emit_expr(expr.expr)})"
+            return "_Alignof(int)"
         if isinstance(expr, COffsetof):
             ty_s = _format_c_decl(expr.target_type, "", typedef_names=self.typedef_names, expr_fn=self._emit_expr)
             return f"__builtin_offsetof({ty_s}, {expr.field})"

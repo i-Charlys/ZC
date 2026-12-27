@@ -175,6 +175,7 @@ def autotune_local_size_x(
     warmup: int = 1,
     repeats: int = 3,
     force_retune: bool = False,
+    telemetry: Optional[object] = None,
 ) -> AutotuneResult:
     """Tune `local_size_x` over `candidates` (`{32, 64, 128, 256}`), backed by JSON cache.
 
@@ -196,6 +197,14 @@ def autotune_local_size_x(
             raise ValueError(f"candidate local_size_x={c} not in allowed set {AUTOTUNE_CANDIDATES}")
     if warmup < 0 or repeats <= 0:
         raise ValueError("warmup must be >= 0 and repeats must be >= 1")
+
+    if telemetry is not None:
+        from zclang.opt_invariants import audit_kernel_dodge, is_all_passed
+
+        kd_checks = audit_kernel_dodge(telemetry)  # type: ignore[arg-type]
+        if not is_all_passed(kd_checks):
+            bad = ", ".join(c.code for c in kd_checks if not c.passed)
+            raise ValueError(f"KernelDodge anti-reward-hacking check failed: {bad}")
 
     cache = GpuAutotuneCache(cache_path) if cache_path is not None else None
     if cache is not None and not force_retune:
@@ -243,6 +252,44 @@ def autotune_local_size_x(
     if cache is not None:
         cache.put(result, persist=True)
     return result
+
+
+def autotune_with_split_k(
+    vendor_id: int,
+    device_id: int,
+    kernel_hash: str,
+    *,
+    m: int,
+    n: int,
+    k: int,
+    tile_m: int,
+    tile_n: int,
+    num_sms: int,
+    tile_rows: int = 32,
+    tile_cols: int = 32,
+    swizzle_xor: bool = False,
+    bench_fn: Optional[Callable[[int], int]] = None,
+    cache_path: Optional[Union[str, Path]] = None,
+    telemetry: Optional[object] = None,
+) -> Dict[str, object]:
+    """Combine workgroup autotuning with CPU Split-K planning and 32-bank SRAM auditing."""
+    from zclang.gpu_layout_oracle import analyze_sram_banks, plan_split_k
+
+    tune = autotune_local_size_x(
+        vendor_id,
+        device_id,
+        kernel_hash,
+        bench_fn=bench_fn,
+        cache_path=cache_path,
+        telemetry=telemetry,
+    )
+    split_k = plan_split_k(m, n, k, tile_m, tile_n, num_sms)
+    sram = analyze_sram_banks(tile_rows, tile_cols, swizzle_xor=swizzle_xor)
+    return {
+        "autotune": tune,
+        "split_k": split_k,
+        "sram_banks": sram,
+    }
 
 
 __all__ = [

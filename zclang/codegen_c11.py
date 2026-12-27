@@ -20119,6 +20119,166 @@ class _C11Codegen:
     # Expressions
     # ------------------------------------------------------------------
 
+    def _try_emit_byte_load_le(self, expr: BinExpr, res_ty: Type) -> Optional[str]:
+        """Witness-validated `byte_load_opt`: merge 4 (`u32`) or 8 (`u64`) contiguous
+        proved-in-bounds little-endian byte loads into `zc_rt_read_u{32,64}_le_u`.
+
+        Matches any permutation or parenthesization of `|` while preserving checked-add
+        overflow traps and emitting one upfront bounds guard via `zc_rt_trap`.
+        """
+        if expr.op != "|" or self.backend == "compcert":
+            return None
+        if res_ty == U32_TY:
+            width = 4
+            helper = "zc_rt_read_u32_le_u"
+            target_names = ("u32",)
+        elif res_ty == U64_TY:
+            width = 8
+            helper = "zc_rt_read_u64_le_u"
+            target_names = ("u64",)
+        else:
+            return None
+
+        # Flatten `|` tree (zero-alloc early reject on wrong lane count)
+        lanes: List[Expr] = []
+        stack: List[Expr] = [expr]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, BinExpr) and cur.op == "|":
+                stack.append(cur.right)
+                stack.append(cur.left)
+            else:
+                lanes.append(cur)
+                if len(lanes) > width:
+                    return None
+        if len(lanes) != width:
+            return None
+
+        def _unwrap_u_cast(e: Expr) -> Optional[IndexExpr]:
+            if isinstance(e, CastExpr) and self.tc.type_of(e) == res_ty:
+                if isinstance(e.expr, IndexExpr):
+                    return e.expr
+            if (
+                isinstance(e, CallExpr)
+                and isinstance(e.callee, IdentExpr)
+                and e.callee.name in target_names
+                and len(e.args) == 1
+                and isinstance(e.args[0], IndexExpr)
+            ):
+                return e.args[0]
+            return None
+
+        def _parse_idx(idx_e: Expr) -> Optional[Tuple[Optional[str], Optional[Expr], int, bool]]:
+            if isinstance(idx_e, LitExpr) and idx_e.kind in ("int", "byte") and isinstance(idx_e.value, int):
+                return (None, None, int(idx_e.value), False)
+            if isinstance(idx_e, IdentExpr):
+                return (idx_e.name, idx_e, 0, False)
+            if isinstance(idx_e, BinExpr) and idx_e.op in ("+", "+%"):
+                is_chk = idx_e.op == "+"
+                if isinstance(idx_e.left, IdentExpr) and isinstance(idx_e.right, LitExpr) and idx_e.right.kind in ("int", "byte") and isinstance(idx_e.right.value, int):
+                    return (idx_e.left.name, idx_e.left, int(idx_e.right.value), is_chk)
+                if isinstance(idx_e.right, IdentExpr) and isinstance(idx_e.left, LitExpr) and idx_e.left.kind in ("int", "byte") and isinstance(idx_e.left.value, int):
+                    return (idx_e.right.name, idx_e.right, int(idx_e.left.value), is_chk)
+            return None
+
+        # Map byte-lane index k -> (offset, is_checked_add)
+        lane_info: Dict[int, Tuple[int, bool]] = {}
+        buf_name: Optional[str] = None
+        base_name: Optional[str] = None
+        base_expr: Optional[Expr] = None
+        saw_base = False
+
+        for le in lanes:
+            if isinstance(le, BinExpr) and le.op == "<<":
+                if not (isinstance(le.right, LitExpr) and le.right.kind in ("int", "byte") and isinstance(le.right.value, int)):
+                    return None
+                sh = int(le.right.value)
+                if sh < 0 or sh % 8 != 0:
+                    return None
+                k = sh // 8
+                if k < 1 or k >= width or k in lane_info:
+                    return None
+                idx_node = _unwrap_u_cast(le.left)
+            else:
+                k = 0
+                if k in lane_info:
+                    return None
+                idx_node = _unwrap_u_cast(le)
+
+            if idx_node is None or not isinstance(idx_node.target, IdentExpr):
+                return None
+            bn = idx_node.target.name
+            if buf_name is None:
+                buf_name = bn
+            elif bn != buf_name:
+                return None
+
+            parsed = _parse_idx(idx_node.index)
+            if parsed is None:
+                return None
+            vn, ve, off, is_chk = parsed
+            if not saw_base:
+                saw_base = True
+                base_name = vn
+                base_expr = ve
+            elif vn != base_name:
+                return None
+            lane_info[k] = (off, is_chk)
+
+        if len(lane_info) != width or buf_name is None:
+            return None
+        min_off = lane_info[0][0]
+        if any(lane_info[k][0] != min_off + k for k in range(width)):
+            return None
+        # Preserve checked-add semantics: trap if any lane with nonzero offset used checked `+`
+        any_checked_add = any(lane_info[k][1] for k in range(width))
+
+        vb = self._lookup_var(buf_name)
+        if vb is None:
+            return None
+        if isinstance(vb.ty, SliceTy) and vb.ty.elem == U8_TY:
+            buf_ptr = f"{vb.c_name}.data"
+            buf_len = f"(int64_t)({vb.c_name}.len)"
+        elif isinstance(vb.ty, FixedArrayTy) and vb.ty.elem == U8_TY and not vb.is_fixed_array_byte_ptr:
+            buf_ptr = vb.c_name if vb.is_fixed_array_ptr else f"{vb.c_name}.data"
+            buf_len = f"INT64_C({vb.ty.size})"
+        else:
+            return None
+
+        self._emit_line(f"/* [ZC BYTE-LOAD-LE] {width}B witness-validated merge */")
+        base_tmp = self._fresh_tmp("bl_base")
+        if base_expr is None:
+            self._emit_line(f"int64_t {base_tmp} = INT64_C({min_off});")
+        else:
+            idx_val = self._emit_expr(base_expr)
+            v_tmp = self._fresh_tmp("bl_v")
+            self._emit_line(f"int64_t {v_tmp} = (int64_t)({idx_val});")
+            if min_off == 0:
+                self._emit_line(f"int64_t {base_tmp} = {v_tmp};")
+            elif min_off > 0:
+                if any_checked_add:
+                    self._emit_line(
+                        f"if (ZC_RT_UNLIKELY({v_tmp} > (INT64_MAX - INT64_C({min_off})))) "
+                        f'{{ zc_rt_trap("byte_load_opt index overflow", (uint64_t){v_tmp}, (uint64_t){min_off}); }}'
+                    )
+                self._emit_line(f"int64_t {base_tmp} = (int64_t)((uint64_t){v_tmp} + UINT64_C({min_off}));")
+            else:
+                abs_off = -min_off
+                if any_checked_add:
+                    self._emit_line(
+                        f"if (ZC_RT_UNLIKELY({v_tmp} < (INT64_MIN + INT64_C({abs_off})))) "
+                        f'{{ zc_rt_trap("byte_load_opt index underflow", (uint64_t){v_tmp}, (uint64_t){abs_off}); }}'
+                    )
+                self._emit_line(f"int64_t {base_tmp} = (int64_t)((uint64_t){v_tmp} - UINT64_C({abs_off}));")
+
+        len_tmp = self._fresh_tmp("bl_len")
+        self._emit_line(f"int64_t {len_tmp} = {buf_len};")
+        self._emit_line(
+            f"if (ZC_RT_UNLIKELY({len_tmp} < INT64_C({width}) || {base_tmp} < INT64_C(0) || {base_tmp} > ({len_tmp} - INT64_C({width})))) "
+            f'{{ zc_rt_trap("byte_load_opt OOB", (uint64_t){base_tmp}, (uint64_t){len_tmp}); }}'
+        )
+        return f"{helper}({buf_ptr} + (size_t){base_tmp})"
+
     def _emit_expr(
         self, expr: Expr, *, fbip_reuse: Optional[Tuple[str, str]] = None
     ) -> str:
@@ -20525,6 +20685,9 @@ class _C11Codegen:
                             return f"(({rtmp} >= INT64_C(0)) && ({sum_u} {cmp_op} (uint64_t){rtmp}))"
                         return f"(({rtmp} < INT64_C(0)) || ({sum_u} {cmp_op} (uint64_t){rtmp}))"
             res_ty = self.tc.type_of(expr)
+            byte_load_le = self._try_emit_byte_load_le(expr, res_ty)
+            if byte_load_le is not None:
+                return byte_load_le
             fast_divmod = self._try_emit_nonneg_pow2_divmod(
                 expr.op, expr.left, expr.right, res_ty
             )

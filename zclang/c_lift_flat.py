@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from zclang.c_lift_ast import (
     CAddrOfLabel,
     CAsmStmt,
+    CAlignof,
+    CArrayNode,
     CAssign,
     CBinOp,
     CBlock,
@@ -30,6 +32,7 @@ from zclang.c_lift_ast import (
     CBuiltinChooseExpr,
     CBuiltinTypesCompatible,
     CCall,
+    CCase,
     CCast,
     CCharLit,
     CComma,
@@ -43,6 +46,7 @@ from zclang.c_lift_ast import (
     CFloatLit,
     CFor,
     CFuncDecl,
+    CFuncNode,
     CGlobalVar,
     CGoto,
     CGotoExpr,
@@ -55,6 +59,7 @@ from zclang.c_lift_ast import (
     CLiftUnit,
     CMember,
     COffsetof,
+    CPtrNode,
     CReturn,
     CSizeof,
     CStmt,
@@ -415,8 +420,12 @@ def _walk_stmts(stmt: Optional[CStmt]) -> List[CStmt]:
         elif isinstance(s, CSwitch):
             for c in reversed(s.cases):
                 stack.extend(reversed(c.stmts))
+            if s.body is not None:
+                stack.append(s.body)
         elif isinstance(s, CLabel) and s.stmt is not None:
             stack.append(s.stmt)
+        elif isinstance(s, CCase):
+            stack.extend(reversed(s.stmts))
     return out
 
 
@@ -456,7 +465,7 @@ def _walk_exprs(stmt: Optional[CStmt]) -> List[CExpr]:
         elif isinstance(e, CInitList):
             for it in e.items:
                 _visit(it)
-        elif isinstance(e, CSizeof) and e.expr is not None:
+        elif isinstance(e, (CSizeof, CAlignof)) and e.expr is not None:
             _visit(e.expr)
         elif isinstance(e, CBuiltinTypesCompatible):
             pass
@@ -606,6 +615,9 @@ class FlatLayout:
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
                 return self.sizeof_type(expr.target_type)
+        if isinstance(expr, CAlignof):
+            if expr.target_type is not None:
+                return self.align_of(expr.target_type)
         if isinstance(expr, COffsetof):
             return self.offsetof_field(expr.target_type, expr.field)
         if isinstance(expr, CBuiltinTypesCompatible):
@@ -684,6 +696,11 @@ class FlatLayout:
         return res
 
     def _align_of_uncached(self, ty: CType) -> int:
+        if ty.declarator is not None:
+            if isinstance(ty.declarator, (CPtrNode, CFuncNode)):
+                return 4
+            if isinstance(ty.declarator, CArrayNode):
+                return self.align_of(ty.pointee())
         if ty.array_dims:
             return self.align_of(replace(ty, array_dims=ty.array_dims[1:]))
         if ty.ptr_depth > 0 or ty.kind == "fn_ptr":
@@ -721,6 +738,13 @@ class FlatLayout:
         return res
 
     def _sizeof_type_uncached(self, ty: CType) -> int:
+        if ty.declarator is not None:
+            if isinstance(ty.declarator, (CPtrNode, CFuncNode)):
+                return 4
+            if isinstance(ty.declarator, CArrayNode):
+                if ty.declarator.length is None:
+                    return 0
+                return ty.declarator.length * self.sizeof_type(ty.pointee())
         if ty.array_dims:
             total = 1
             for d in ty.array_dims:
@@ -3478,9 +3502,9 @@ def _collect_ident_uses_with_parent(stmt: Optional[CStmt]) -> List[Tuple[str, Op
             _ve(e.cond, e, "tern_cond")
             _ve(e.then_expr, e, "tern_then")
             _ve(e.else_expr, e, "tern_else")
-        elif isinstance(e, CSizeof):
+        elif isinstance(e, (CSizeof, CAlignof)):
             if e.expr is not None:
-                _ve(e.expr, e, "sizeof")
+                _ve(e.expr, e, "sizeof" if isinstance(e, CSizeof) else "alignof")
         elif isinstance(e, CBuiltinTypesCompatible):
             pass
         elif isinstance(e, CBuiltinChooseExpr):
@@ -6354,7 +6378,7 @@ class _FlatFnEmitter:
                 return _walk_e(e.base, False) and _walk_e(e.index, False)
             if isinstance(e, CTernary):
                 return _walk_e(e.cond, False) and _walk_e(e.then_expr, False) and _walk_e(e.else_expr, False)
-            if isinstance(e, CSizeof):
+            if isinstance(e, (CSizeof, CAlignof)):
                 return _walk_e(e.expr, False) if e.expr is not None else True
             if isinstance(e, CBuiltinTypesCompatible):
                 return True
@@ -11093,7 +11117,7 @@ class _FlatFnEmitter:
                     return any(_bad_expr(sub) for sub in e.exprs)
                 if isinstance(e, CInitList):
                     return any(_bad_expr(it) for it in e.items)
-                if isinstance(e, CSizeof):
+                if isinstance(e, (CSizeof, CAlignof)):
                     return _bad_expr(e.expr)
                 if isinstance(e, CBuiltinTypesCompatible):
                     return False
@@ -11910,6 +11934,14 @@ class _FlatFnEmitter:
             ta = self._resolve_typeof(expr.type_a)
             tb = self._resolve_typeof(expr.type_b)
             return 1 if self.L.layout.types_compatible(ta, tb) else 0
+        if isinstance(expr, CAlignof):
+            if expr.target_type is not None:
+                return self.L.layout.align_of(self._resolve_typeof(expr.target_type))
+            if expr.expr is not None:
+                ct = self._infer_ctype(expr.expr)
+                if ct is not None:
+                    return self.L.layout.align_of(self._resolve_typeof(ct))
+            return None
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
                 return self.L.layout.sizeof_type(self._resolve_typeof(expr.target_type))
@@ -12076,6 +12108,11 @@ class _FlatFnEmitter:
             ev, et = self._emit_expr(expr.expr)
             dt = self.L.layout.scalar_zc_type(self._resolve_typeof(expr.target_type))
             return self._coerce(ev, et, dt), dt
+        if isinstance(expr, CAlignof):
+            if expr.target_type is not None:
+                return f"{self.L.layout.align_of(self._resolve_typeof(expr.target_type))}u64", "u64"
+            ct = self._infer_ctype(expr.expr) if expr.expr is not None else None
+            return f"{self.L.layout.align_of(self._resolve_typeof(ct)) if ct is not None else 8}u64", "u64"
         if isinstance(expr, CSizeof):
             if expr.target_type is not None:
                 return f"{self.L.layout.sizeof_type(self._resolve_typeof(expr.target_type))}u64", "u64"
@@ -14902,7 +14939,7 @@ def prune_dead_static_inlines_with_stats(
                 if e.target_type is not None:
                     _mark_type(e.target_type)
                 stack.extend(e.items)
-            elif isinstance(e, CSizeof):
+            elif isinstance(e, (CSizeof, CAlignof)):
                 if e.target_type is not None:
                     _mark_type(e.target_type)
                 if e.expr is not None:

@@ -2113,6 +2113,26 @@ def emit_spirv_par_for(
     )
 
 
+def verify_spirv_workgroup_sram(
+    rows: int,
+    cols: int,
+    *,
+    row_stride: Optional[int] = None,
+    swizzle_xor: bool = False,
+    num_banks: int = 32,
+) -> Any:
+    """Audit SPIR-V workgroup shared-memory tile bank conflicts on CPU (zero GPU required)."""
+    from zclang.gpu_layout_oracle import analyze_sram_banks
+
+    return analyze_sram_banks(
+        rows,
+        cols,
+        row_stride=row_stride,
+        swizzle_xor=swizzle_xor,
+        num_banks=num_banks,
+    )
+
+
 __all__ = [
     "SPIRV_MAGIC",
     "SPIRV_VERSION_1_3",
@@ -2128,4 +2148,5 @@ __all__ = [
     "validate_spirv_binary",
     "fuse_par_for_pair",
     "emit_spirv_par_for",
+    "verify_spirv_workgroup_sram",
 ]

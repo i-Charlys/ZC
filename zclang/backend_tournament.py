@@ -1417,5 +1417,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def verify_tournament_invariants(
+    report: TournamentReport,
+    *,
+    telemetry: object | None = None,
+) -> tuple[object, ...]:
+    """Run anti-reward-hacking verifier invariants on a completed `TournamentReport`."""
+    from zclang.opt_invariants import InvariantCheck, audit_kernel_dodge
+
+    checks: list[InvariantCheck] = []
+    pos_timings = (
+        report.unified_median_ns > 0
+        and all(v > 0 for v in report.pure_candidate_totals_ns.values())
+    )
+    checks.append(
+        InvariantCheck(
+            name="positive_timings",
+            passed=pos_timings,
+            code="OK" if pos_timings else "OPT_INV_ZERO_TIMING",
+            message=(
+                "unified and pure backend timings are strictly positive"
+                if pos_timings
+                else "zero or negative timing observed in tournament report"
+            ),
+            facts={"unified_median_ns": str(report.unified_median_ns)},
+        )
+    )
+    checks.append(
+        InvariantCheck(
+            name="checksum_parity",
+            passed=bool(report.checksum_parity_verified),
+            code="OK" if report.checksum_parity_verified else "OPT_INV_CHECKSUM_MISMATCH",
+            message=(
+                "exact checksum parity verified across all backends"
+                if report.checksum_parity_verified
+                else "checksum parity mismatch across backends"
+            ),
+            facts={"unified_checksum": report.unified_checksum},
+        )
+    )
+    if telemetry is not None:
+        checks.extend(audit_kernel_dodge(telemetry))  # type: ignore[arg-type]
+    return tuple(checks)
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

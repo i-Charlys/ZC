@@ -305,5 +305,27 @@ def main() -> None:
     print("\nALL SELF-SUPEROPTIMIZER & O(1) GOOGOL-LOOP CHECKS PASSED.")
 
 
+def verify_superopt_guarded(
+    gens: dict[str, Mat],
+    target_word: list[str],
+    cand_scalar: int,
+    cand_word: list[str],
+    *,
+    mod: int = MOD_P,
+) -> tuple[bool, str]:
+    """Verify exact projective equivalence and reject trivial/zero/empty cheats."""
+    target_mat = eval_word(gens, target_word, mod)
+    if proj_key(target_mat, mod) is None:
+        return (cand_scalar % mod == 0 and len(cand_word) == 0, "zero_target")
+    if cand_scalar % mod == 0:
+        return (False, "OPT_INV_ZERO_SCALAR_CHEAT")
+    cand_mat = mat_scale(cand_scalar % mod, eval_word(gens, cand_word, mod), mod)
+    if cand_mat != target_mat:
+        return (False, "OPT_INV_MATRIX_MISMATCH")
+    if len(cand_word) > len(target_word):
+        return (False, "OPT_INV_NOT_SHORTER")
+    return (True, "OK")
+
+
 if __name__ == "__main__":
     main()

@@ -34,6 +34,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from zclang.c_lift_ast import (
     CAsmStmt,
+    CAlignof,
     CAssign,
     CBinOp,
     CBlock,
@@ -271,7 +272,7 @@ def _expr_mentions_var(expr: Optional[CExpr], var_name: str) -> bool:
         return _expr_mentions_var(expr.base, var_name)
     if isinstance(expr, CCast):
         return _expr_mentions_var(expr.expr, var_name)
-    if isinstance(expr, CSizeof):
+    if isinstance(expr, (CSizeof, CAlignof)):
         return _expr_mentions_var(expr.expr, var_name)
     if isinstance(expr, CTernary):
         return (
@@ -338,6 +339,10 @@ def _stmt_mentions_var(stmt: Optional[CStmt], var_name: str) -> bool:
         return _stmt_mentions_var(stmt.body, var_name)
     if isinstance(stmt, CLabel):
         return _stmt_mentions_var(stmt.stmt, var_name)
+    if isinstance(stmt, CCase):
+        return _expr_mentions_var(stmt.value, var_name) or any(
+            _stmt_mentions_var(s, var_name) for s in stmt.stmts
+        )
     return False
 
 
@@ -434,6 +439,10 @@ class _PipeEscapeAnalyzer:
             self._scan_stmt(stmt.body)
         elif isinstance(stmt, CLabel):
             self._scan_stmt(stmt.stmt)
+        elif isinstance(stmt, CCase):
+            self._scan_expr(stmt.value)
+            for s in stmt.stmts:
+                self._scan_stmt(s)
 
     def _scan_expr(self, expr: Optional[CExpr]) -> None:
         if expr is None:
@@ -527,7 +536,7 @@ class _PipeEscapeAnalyzer:
             self._scan_expr(expr.base)
         elif isinstance(expr, CCast):
             self._scan_expr(expr.expr)
-        elif isinstance(expr, CSizeof):
+        elif isinstance(expr, (CSizeof, CAlignof)):
             self._scan_expr(expr.expr)
         elif isinstance(expr, CTernary):
             self._scan_expr(expr.cond)
@@ -621,7 +630,7 @@ def _rewrite_expr(expr: CExpr, var_to_fp: Dict[str, str]) -> CExpr:
         return replace(expr, base=_rewrite_expr(expr.base, var_to_fp))
     if isinstance(expr, CCast):
         return replace(expr, expr=_rewrite_expr(expr.expr, var_to_fp))
-    if isinstance(expr, CSizeof) and expr.expr is not None:
+    if isinstance(expr, (CSizeof, CAlignof)) and expr.expr is not None:
         return replace(expr, expr=_rewrite_expr(expr.expr, var_to_fp))
     if isinstance(expr, CTernary):
         return replace(
@@ -720,6 +729,14 @@ def _rewrite_stmt(stmt: CStmt, var_to_fp: Dict[str, str]) -> CStmt:
         )
     if isinstance(stmt, CLabel):
         return replace(stmt, stmt=_rewrite_stmt(stmt.stmt, var_to_fp) if stmt.stmt is not None else None)
+    if isinstance(stmt, CCase):
+        return CCase(
+            value=_rewrite_expr(stmt.value, var_to_fp) if stmt.value is not None else None,
+            stmts=tuple(_rewrite_stmt(s, var_to_fp) for s in stmt.stmts),
+            is_default=stmt.is_default,
+            falls_through=stmt.falls_through,
+            span=stmt.span,
+        )
     return stmt
 
 
@@ -1007,7 +1024,7 @@ def _stmt_has_waitpid(stmt: Optional[CStmt], pid_var: str) -> Tuple[bool, bool]:
             _visit_expr(e.base)
         elif isinstance(e, CCast):
             _visit_expr(e.expr)
-        elif isinstance(e, CSizeof):
+        elif isinstance(e, (CSizeof, CAlignof)):
             _visit_expr(e.expr)
         elif isinstance(e, CTernary):
             _visit_expr(e.cond)
@@ -1073,6 +1090,12 @@ def _stmt_has_waitpid(stmt: Optional[CStmt], pid_var: str) -> Tuple[bool, bool]:
         f, b = _stmt_has_waitpid(stmt.stmt, pid_var)
         found = found or f
         bad_opts = bad_opts or b
+    elif isinstance(stmt, CCase):
+        _visit_expr(stmt.value)
+        for s in stmt.stmts:
+            f, b = _stmt_has_waitpid(s, pid_var)
+            found = found or f
+            bad_opts = bad_opts or b
     return (found, bad_opts)
 
 
@@ -1227,6 +1250,12 @@ class _ForkChildIsolationAnalyzer:
         if isinstance(stmt, CLabel):
             self._scan_stmt(stmt.stmt, locals_set)
             return
+        if isinstance(stmt, CCase):
+            if stmt.value is not None:
+                self._scan_expr(stmt.value, locals_set)
+            for s in stmt.stmts:
+                self._scan_stmt(s, locals_set)
+            return
         self._fail(f"unsupported statement `{type(stmt).__name__}` in fork() child")
 
     def _scan_expr(self, expr: Optional[CExpr], locals_set: Set[str]) -> None:
@@ -1300,7 +1329,7 @@ class _ForkChildIsolationAnalyzer:
                 return
             self._scan_expr(expr.expr, locals_set)
             return
-        if isinstance(expr, CSizeof):
+        if isinstance(expr, (CSizeof, CAlignof)):
             if expr.expr is not None:
                 self._scan_expr(expr.expr, locals_set)
             return
@@ -1373,6 +1402,14 @@ def _rewrite_child_exit_to_return(stmt: CStmt) -> CStmt:
         return replace(
             stmt,
             stmt=_rewrite_child_exit_to_return(stmt.stmt) if stmt.stmt is not None else None,
+        )
+    if isinstance(stmt, CCase):
+        return CCase(
+            value=stmt.value,
+            stmts=tuple(_rewrite_child_exit_to_return(s) for s in stmt.stmts),
+            is_default=stmt.is_default,
+            falls_through=stmt.falls_through,
+            span=stmt.span,
         )
     return stmt
 
@@ -1475,6 +1512,14 @@ def _rewrite_waitpid_stmt(stmt: CStmt, pid_var: str, ff_name: str) -> CStmt:
         return replace(
             stmt,
             stmt=_rewrite_waitpid_stmt(stmt.stmt, pid_var, ff_name) if stmt.stmt is not None else None,
+        )
+    if isinstance(stmt, CCase):
+        return CCase(
+            value=_rewrite_waitpid_expr(stmt.value, pid_var, ff_name) if stmt.value is not None else None,
+            stmts=tuple(_rewrite_waitpid_stmt(s, pid_var, ff_name) for s in stmt.stmts),
+            is_default=stmt.is_default,
+            falls_through=stmt.falls_through,
+            span=stmt.span,
         )
     return stmt
 
@@ -1799,6 +1844,14 @@ def _rewrite_stmt_with_expr_fn(stmt: CStmt, expr_fn) -> CStmt:
         )
     if isinstance(stmt, CLabel):
         return replace(stmt, stmt=_rewrite_stmt_with_expr_fn(stmt.stmt, expr_fn) if stmt.stmt is not None else None)
+    if isinstance(stmt, CCase):
+        return CCase(
+            value=expr_fn(stmt.value) if stmt.value is not None else None,
+            stmts=tuple(_rewrite_stmt_with_expr_fn(s, expr_fn) for s in stmt.stmts),
+            is_default=stmt.is_default,
+            falls_through=stmt.falls_through,
+            span=stmt.span,
+        )
     return stmt
 
 
@@ -1919,6 +1972,10 @@ class _SocketPairEscapeAnalyzer:
             self._scan_stmt(stmt.body)
         elif isinstance(stmt, CLabel):
             self._scan_stmt(stmt.stmt)
+        elif isinstance(stmt, CCase):
+            self._scan_expr(stmt.value)
+            for s in stmt.stmts:
+                self._scan_stmt(s)
 
     def _scan_expr(self, expr: Optional[CExpr]) -> None:
         if expr is None:
@@ -2004,7 +2061,7 @@ class _SocketPairEscapeAnalyzer:
             self._scan_expr(expr.base)
         elif isinstance(expr, CCast):
             self._scan_expr(expr.expr)
-        elif isinstance(expr, CSizeof):
+        elif isinstance(expr, (CSizeof, CAlignof)):
             self._scan_expr(expr.expr)
         elif isinstance(expr, CTernary):
             self._scan_expr(expr.cond)
@@ -2394,6 +2451,10 @@ class _AnonMmapEscapeAnalyzer:
             self._scan_stmt(stmt.body)
         elif isinstance(stmt, CLabel):
             self._scan_stmt(stmt.stmt)
+        elif isinstance(stmt, CCase):
+            self._scan_expr(stmt.value)
+            for s in stmt.stmts:
+                self._scan_stmt(s)
 
     def _scan_expr(self, expr: Optional[CExpr]) -> None:
         if expr is None:
@@ -2796,6 +2857,10 @@ class _MutexEscapeAnalyzer:
             self._scan_stmt(stmt.body)
         elif isinstance(stmt, CLabel):
             self._scan_stmt(stmt.stmt)
+        elif isinstance(stmt, CCase):
+            self._scan_expr(stmt.value)
+            for s in stmt.stmts:
+                self._scan_stmt(s)
 
     def _scan_expr(self, expr: Optional[CExpr]) -> None:
         if expr is None:
@@ -3080,6 +3145,10 @@ class _IdCacheAnalyzer:
             self.scan(stmt.body, loop_depth)
         elif isinstance(stmt, CLabel):
             self.scan(stmt.stmt, loop_depth)
+        elif isinstance(stmt, CCase):
+            self._scan_expr(stmt.value, loop_depth)
+            for s in stmt.stmts:
+                self.scan(s, loop_depth)
 
     def _scan_expr(self, expr: Optional[CExpr], loop_depth: int) -> None:
         if expr is None:
@@ -3371,6 +3440,10 @@ class _TmpFileEscapeAnalyzer:
             self._scan_stmt(stmt.body)
         elif isinstance(stmt, CLabel):
             self._scan_stmt(stmt.stmt)
+        elif isinstance(stmt, CCase):
+            self._scan_expr(stmt.value)
+            for s in stmt.stmts:
+                self._scan_stmt(s)
 
     def _scan_expr(self, expr: Optional[CExpr]) -> None:
         if expr is None:

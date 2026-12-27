@@ -25,10 +25,12 @@ from enum import Enum, auto
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from zclang.c_lift_ast import (
+    CAlignof,
     CAssign,
     CBinOp,
     CBlock,
     CCall,
+    CCase,
     CCast,
     CDoWhile,
     CExpr,
@@ -45,6 +47,7 @@ from zclang.c_lift_ast import (
     CLiftUnit,
     CMember,
     CReturn,
+    CSizeof,
     CStmt,
     CStrLit,
     CSwitch,
@@ -734,11 +737,16 @@ def _walk_stmts_local(stmt: CStmt) -> Iterable[CStmt]:
             yield from _walk_stmts_local(stmt.init)
         yield from _walk_stmts_local(stmt.body)
     elif isinstance(stmt, CSwitch):
+        if stmt.body is not None:
+            yield from _walk_stmts_local(stmt.body)
         for c in stmt.cases:
             for s in c.stmts:
                 yield from _walk_stmts_local(s)
     elif isinstance(stmt, CLabel) and stmt.stmt is not None:
         yield from _walk_stmts_local(stmt.stmt)
+    elif isinstance(stmt, CCase):
+        for s in stmt.stmts:
+            yield from _walk_stmts_local(s)
 
 
 def _walk_exprs_in_expr_local(expr: Optional[CExpr]) -> Iterable[CExpr]:
@@ -771,6 +779,8 @@ def _walk_exprs_in_expr_local(expr: Optional[CExpr]) -> Iterable[CExpr]:
     elif isinstance(expr, CInitList):
         for it in expr.items:
             yield from _walk_exprs_in_expr_local(it)
+    elif isinstance(expr, (CSizeof, CAlignof)):
+        yield from _walk_exprs_in_expr_local(expr.expr)
 
 
 def _walk_exprs_in_stmt(stmt: CStmt) -> Iterable[CExpr]:
@@ -792,6 +802,10 @@ def _walk_exprs_in_stmt(stmt: CStmt) -> Iterable[CExpr]:
             yield from _walk_exprs_in_expr_local(st.step)
         elif isinstance(st, CSwitch):
             yield from _walk_exprs_in_expr_local(st.expr)
+            for c in st.cases:
+                yield from _walk_exprs_in_expr_local(c.value)
+        elif isinstance(st, CCase):
+            yield from _walk_exprs_in_expr_local(st.value)
 
 
 def _unwrap_cast_local(expr: Optional[CExpr]) -> Optional[CExpr]:
@@ -1281,3 +1295,276 @@ def run_field_sensitive_andersen(unit: CLiftUnit) -> AndersenResult:
         else:
             res.fn_targets[node].update(names)
     return res
+
+
+# ---------------------------------------------------------------------------
+# Witness-Validated Little-Endian Byte-Load Merge (`byte_load_opt`, Blood)
+# ---------------------------------------------------------------------------
+
+
+def _bl_match_lane(expr: CExpr) -> Optional[Tuple[int, str, Optional[str], int]]:
+    """Match `((uint{32,64}_t)buf[idx]) << (8*k)` (or unshifted `k=0`).
+
+    Returns `(lane_k, buf_name, base_var_or_none, const_offset)` or `None`.
+    """
+    k = 0
+    inner: CExpr = expr
+    if isinstance(expr, CBinOp) and expr.op == "<<":
+        if not isinstance(expr.right, CIntLit):
+            return None
+        sh = int(expr.right.value)
+        if sh < 8 or sh % 8 != 0 or sh > 56:
+            return None
+        k = sh // 8
+        inner = expr.left
+
+    # Unwrap integer cast(s) around `buf[idx]`
+    while isinstance(inner, CCast) and inner.target_type.is_integer:
+        inner = inner.expr
+    if not isinstance(inner, CIndex) or not isinstance(inner.base, CIdent):
+        return None
+    buf_name = inner.base.name
+    idx = inner.index
+    if isinstance(idx, CIntLit):
+        return (k, buf_name, None, int(idx.value))
+    if isinstance(idx, CIdent):
+        return (k, buf_name, idx.name, 0)
+    if isinstance(idx, CBinOp) and idx.op == "+":
+        if isinstance(idx.left, CIdent) and isinstance(idx.right, CIntLit):
+            return (k, buf_name, idx.left.name, int(idx.right.value))
+        if isinstance(idx.right, CIdent) and isinstance(idx.left, CIntLit):
+            return (k, buf_name, idx.right.name, int(idx.left.value))
+    return None
+
+
+def _try_fold_c_bitor_le(expr: CBinOp) -> Optional[CCall]:
+    if expr.op != "|":
+        return None
+    lanes: List[CExpr] = []
+    stack: List[CExpr] = [expr]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, CBinOp) and cur.op == "|":
+            stack.append(cur.right)
+            stack.append(cur.left)
+        else:
+            lanes.append(cur)
+            if len(lanes) > 8:
+                return None
+    width = len(lanes)
+    if width not in (4, 8):
+        return None
+
+    buf_name: Optional[str] = None
+    base_var: Optional[str] = None
+    saw_base = False
+    offsets: Dict[int, int] = {}
+    for le in lanes:
+        m = _bl_match_lane(le)
+        if m is None:
+            return None
+        k, bn, bv, off = m
+        if k < 0 or k >= width or k in offsets:
+            return None
+        if buf_name is None:
+            buf_name = bn
+        elif bn != buf_name:
+            return None
+        if not saw_base:
+            saw_base = True
+            base_var = bv
+        elif bv != base_var:
+            return None
+        offsets[k] = off
+
+    if len(offsets) != width or buf_name is None:
+        return None
+    min_off = offsets[0]
+    if any(offsets[k] != min_off + k for k in range(width)):
+        return None
+
+    helper = "zc_rt_read_u32_le_u" if width == 4 else "zc_rt_read_u64_le_u"
+    if base_var is None:
+        idx_expr: CExpr = CIntLit(value=min_off, span=expr.span)
+    elif min_off == 0:
+        idx_expr = CIdent(name=base_var, span=expr.span)
+    else:
+        idx_expr = CBinOp(
+            op="+",
+            left=CIdent(name=base_var, span=expr.span),
+            right=CIntLit(value=min_off, span=expr.span),
+            span=expr.span,
+        )
+    ptr_expr = CUnaryOp(
+        op="&",
+        operand=CIndex(
+            base=CIdent(name=buf_name, span=expr.span),
+            index=idx_expr,
+            span=expr.span,
+        ),
+        is_postfix=False,
+        span=expr.span,
+    )
+    return CCall(
+        callee=CIdent(name=helper, span=expr.span),
+        args=(ptr_expr,),
+        span=expr.span,
+    )
+
+
+def fold_c_byte_loads_le(unit: CLiftUnit) -> Tuple[CLiftUnit, int]:
+    """Fold 4/8-byte little-endian `|` shift-or byte-load trees into `zc_rt_read_u{32,64}_le_u`.
+
+    Uses a zero-allocation prefilter (`|` count >= 3) per function and returns `(unit, fold_count)`.
+    """
+    from dataclasses import replace
+
+    total_folds = 0
+
+    def _rw_expr(e: Optional[CExpr]) -> Optional[CExpr]:
+        nonlocal total_folds
+        if e is None:
+            return None
+        if isinstance(e, CBinOp):
+            if e.op == "|":
+                folded = _try_fold_c_bitor_le(e)
+                if folded is not None:
+                    total_folds += 1
+                    return folded
+            nl = _rw_expr(e.left)
+            nr = _rw_expr(e.right)
+            if nl is e.left and nr is e.right:
+                return e
+            assert nl is not None and nr is not None
+            return replace(e, left=nl, right=nr)
+        if isinstance(e, CUnaryOp):
+            no = _rw_expr(e.operand)
+            return e if no is e.operand else replace(e, operand=no)  # type: ignore[arg-type]
+        if isinstance(e, CCast):
+            ne = _rw_expr(e.expr)
+            return e if ne is e.expr else replace(e, expr=ne)  # type: ignore[arg-type]
+        if isinstance(e, CCall):
+            nc = _rw_expr(e.callee)
+            nargs = tuple(_rw_expr(a) for a in e.args)
+            if nc is e.callee and all(na is a for na, a in zip(nargs, e.args)):
+                return e
+            return replace(e, callee=nc, args=nargs)  # type: ignore[arg-type]
+        if isinstance(e, CIndex):
+            nb = _rw_expr(e.base)
+            ni = _rw_expr(e.index)
+            if nb is e.base and ni is e.index:
+                return e
+            return replace(e, base=nb, index=ni)  # type: ignore[arg-type]
+        if isinstance(e, CMember):
+            nb = _rw_expr(e.base)
+            return e if nb is e.base else replace(e, base=nb)  # type: ignore[arg-type]
+        if isinstance(e, CTernary):
+            nc = _rw_expr(e.cond)
+            nt = _rw_expr(e.then_expr)
+            ne = _rw_expr(e.else_expr)
+            if nc is e.cond and nt is e.then_expr and ne is e.else_expr:
+                return e
+            return replace(e, cond=nc, then_expr=nt, else_expr=ne)  # type: ignore[arg-type]
+        if isinstance(e, CAssign):
+            nt = _rw_expr(e.target)
+            nv = _rw_expr(e.value)
+            if nt is e.target and nv is e.value:
+                return e
+            return replace(e, target=nt, value=nv)  # type: ignore[arg-type]
+        if isinstance(e, CInitList):
+            nitems = tuple(_rw_expr(it) for it in e.items)
+            if all(ni is it for ni, it in zip(nitems, e.items)):
+                return e
+            return replace(e, items=nitems)  # type: ignore[arg-type]
+        return e
+
+    def _rw_stmt(st: CStmt) -> CStmt:
+        if isinstance(st, CBlock):
+            ns = tuple(_rw_stmt(s) for s in st.stmts)
+            return st if all(a is b for a, b in zip(ns, st.stmts)) else replace(st, stmts=ns)
+        if isinstance(st, CIf):
+            nc = _rw_expr(st.cond)
+            nt = _rw_stmt(st.then_branch)
+            ne = _rw_stmt(st.else_branch) if st.else_branch is not None else None
+            if nc is st.cond and nt is st.then_branch and ne is st.else_branch:
+                return st
+            return replace(st, cond=nc, then_branch=nt, else_branch=ne)  # type: ignore[arg-type]
+        if isinstance(st, CFor):
+            if isinstance(st.init, CStmt):
+                ninit: object = _rw_stmt(st.init)
+            else:
+                ninit = _rw_expr(st.init)
+            nc = _rw_expr(st.cond)
+            nst = _rw_expr(st.step)
+            nb = _rw_stmt(st.body)
+            if ninit is st.init and nc is st.cond and nst is st.step and nb is st.body:
+                return st
+            return replace(st, init=ninit, cond=nc, step=nst, body=nb)  # type: ignore[arg-type]
+        if isinstance(st, (CWhile, CDoWhile)):
+            nc = _rw_expr(st.cond)
+            nb = _rw_stmt(st.body)
+            if nc is st.cond and nb is st.body:
+                return st
+            return replace(st, cond=nc, body=nb)  # type: ignore[arg-type]
+        if isinstance(st, CSwitch):
+            ne = _rw_expr(st.expr)
+            ncases = tuple(_rw_stmt(c) for c in st.cases)
+            nbody = _rw_stmt(st.body) if st.body is not None else None
+            if ne is st.expr and all(a is b for a, b in zip(ncases, st.cases)) and nbody is st.body:
+                return st
+            return replace(st, expr=ne, cases=ncases, body=nbody)  # type: ignore[arg-type]
+        if isinstance(st, CCase):
+            nv = _rw_expr(st.value)
+            ns = tuple(_rw_stmt(s) for s in st.stmts)
+            if nv is st.value and all(a is b for a, b in zip(ns, st.stmts)):
+                return st
+            return replace(st, value=nv, stmts=ns)  # type: ignore[arg-type]
+        if isinstance(st, CLabel):
+            ns = _rw_stmt(st.stmt)
+            return st if ns is st.stmt else replace(st, stmt=ns)
+        if isinstance(st, CVarDecl):
+            ni = _rw_expr(st.init)
+            return st if ni is st.init else replace(st, init=ni)
+        if isinstance(st, CAssign):
+            nt = _rw_expr(st.target)
+            nv = _rw_expr(st.value)
+            if nt is st.target and nv is st.value:
+                return st
+            return replace(st, target=nt, value=nv)  # type: ignore[arg-type]
+        if isinstance(st, CExprStmt):
+            ne = _rw_expr(st.expr)
+            return st if ne is st.expr else replace(st, expr=ne)  # type: ignore[arg-type]
+        if isinstance(st, CReturn):
+            nv = _rw_expr(st.value)
+            return st if nv is st.value else replace(st, value=nv)
+        return st
+
+    new_funcs: List[CFuncDecl] = []
+    changed_any = False
+    for fn in unit.functions:
+        if fn.body is None:
+            new_funcs.append(fn)
+            continue
+        # Zero-alloc prefilter (Blood `qo_has_byte_load_candidate` analogue)
+        or_count = 0
+        for st in _walk_stmts_local(fn.body):
+            for ex in _walk_exprs_in_stmt(st):
+                if isinstance(ex, CBinOp) and ex.op == "|":
+                    or_count += 1
+                    if or_count >= 3:
+                        break
+            if or_count >= 3:
+                break
+        if or_count < 3:
+            new_funcs.append(fn)
+            continue
+        new_body = _rw_stmt(fn.body)
+        if new_body is fn.body:
+            new_funcs.append(fn)
+        else:
+            changed_any = True
+            new_funcs.append(replace(fn, body=new_body))  # type: ignore[arg-type]
+
+    if not changed_any:
+        return unit, total_folds
+    return replace(unit, functions=tuple(new_funcs)), total_folds

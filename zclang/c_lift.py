@@ -36,6 +36,7 @@ import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.c_lift_ast import (
+    CAlignof,
     CAssign,
     CBinOp,
     CBuiltinChooseExpr,
@@ -665,7 +666,7 @@ def _walk_exprs_in_expr(expr: Optional[CExpr]):
         yield from _walk_exprs_in_expr(expr.base)
     elif isinstance(expr, CCast):
         yield from _walk_exprs_in_expr(expr.expr)
-    elif isinstance(expr, CSizeof):
+    elif isinstance(expr, (CSizeof, CAlignof)):
         if expr.expr is not None:
             yield from _walk_exprs_in_expr(expr.expr)
     elif isinstance(expr, CTernary):
@@ -708,11 +709,16 @@ def _walk_stmts(stmt: Optional[CStmt]):
     elif isinstance(stmt, CDoWhile):
         yield from _walk_stmts(stmt.body)
     elif isinstance(stmt, CSwitch):
+        if stmt.body is not None:
+            yield from _walk_stmts(stmt.body)
         for c in stmt.cases:
             for cs in c.stmts:
                 yield from _walk_stmts(cs)
     elif isinstance(stmt, CLabel):
         yield from _walk_stmts(stmt.stmt)
+    elif isinstance(stmt, CCase):
+        for cs in stmt.stmts:
+            yield from _walk_stmts(cs)
 
 
 def _walk_exprs_in_stmt(stmt: Optional[CStmt]):
@@ -734,6 +740,8 @@ def _walk_exprs_in_stmt(stmt: Optional[CStmt]):
             yield from _walk_exprs_in_expr(s.expr)
             for c in s.cases:
                 yield from _walk_exprs_in_expr(c.value)
+        elif isinstance(s, CCase):
+            yield from _walk_exprs_in_expr(s.value)
         elif isinstance(s, CReturn):
             yield from _walk_exprs_in_expr(s.value)
         elif isinstance(s, CGotoExpr):
@@ -1012,6 +1020,8 @@ class CLifter:
             return self._eval_const_int(expr.expr, local_types)
         if isinstance(expr, CSizeof):
             return self._eval_sizeof(expr, local_types)
+        if isinstance(expr, CAlignof):
+            return self._eval_alignof(expr, local_types)
         if isinstance(expr, CUnaryOp) and not expr.is_postfix:
             sub = self._eval_const_int(expr.operand, local_types)
             if sub is None:
@@ -1142,6 +1152,21 @@ class CLifter:
                         return None
                     elem_sz *= d
                 return elem_sz
+        return None
+
+    def _eval_alignof(self, expr: CAlignof, local_types: Optional[Dict[str, CType]] = None) -> Optional[int]:
+        if expr.target_type is not None:
+            return expr.target_type.alignof_bytes()
+        if expr.expr is None:
+            return None
+        if isinstance(expr.expr, CIdent) and local_types and expr.expr.name in local_types:
+            return local_types[expr.expr.name].alignof_bytes()
+        if isinstance(expr.expr, CIntLit):
+            return 4
+        if isinstance(expr.expr, CFloatLit):
+            return 4 if expr.expr.is_f32 else 8
+        if isinstance(expr.expr, CStrLit):
+            return 1
         return None
 
     def _eval_sizeof(self, expr: CSizeof, local_types: Optional[Dict[str, CType]] = None) -> Optional[int]:
@@ -9538,7 +9563,7 @@ class _FnEmitter:
                 )
             return _safe_ident(expr.name), "i64"
 
-        # 3. `sizeof(...)`
+        # 3. `sizeof(...)` / `_Alignof(...)`
         if isinstance(expr, CSizeof):
             local_ctys = {k: v.c_type for k, v in self.vars.items()}
             for p in self.fn.params:
@@ -9548,6 +9573,19 @@ class _FnEmitter:
                 return f"{sz}u64", "u64"
             raise CLiftError(
                 "sizeof expression could not be resolved to an exact byte size",
+                line=expr.span.line,
+                col=expr.span.col,
+                filename=L.unit.filename,
+            )
+        if isinstance(expr, CAlignof):
+            local_ctys = {k: v.c_type for k, v in self.vars.items()}
+            for p in self.fn.params:
+                local_ctys[p.name] = p.type
+            al = L._eval_alignof(expr, local_ctys)
+            if al is not None:
+                return f"{al}u64", "u64"
+            raise CLiftError(
+                "_Alignof expression could not be resolved to an exact alignment",
                 line=expr.span.line,
                 col=expr.span.col,
                 filename=L.unit.filename,

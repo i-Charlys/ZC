@@ -942,6 +942,14 @@ def compute_c_unit_sha256(
             _hash_chunk(h, "hdr_bytes", hp.read_bytes())
         except OSError:
             _hash_chunk(h, "hdr_bytes", b"<unreadable>")
+    # Blood `AllowSafeLocal` inline-asm policy tag (only when inline asm is present,
+    # keeping SHA-256 keys of asm-free C units 100% unchanged).
+    if b"asm" in source_bytes:
+        from zclang.inc_cache import classify_c_inline_asm
+
+        asm_kind, _ = classify_c_inline_asm(source_bytes.decode("utf-8", errors="replace"))
+        if asm_kind != "none":
+            _hash_chunk(h, "asm_policy", asm_kind.encode("ascii"))
     return h.hexdigest()
 
 
@@ -1003,7 +1011,13 @@ def _compile_c_unit_cached(
     obj_dir = cache_dir / "obj"
     obj_path = obj_dir / f"{safe_stem}_{key[:24]}{obj_ext}"
 
-    if obj_path.is_file():
+    asm_kind = "none"
+    if b"asm" in src_bytes:
+        from zclang.inc_cache import classify_c_inline_asm
+
+        asm_kind, _ = classify_c_inline_asm(src_bytes.decode("utf-8", errors="replace"))
+
+    if obj_path.is_file() and asm_kind != "unsafe_directive":
         if not quiet:
             print(f"[cache hit] {display_name}", file=stream)
         return obj_path, key, True
@@ -2265,6 +2279,45 @@ def test_project(
         file=stream,
     )
     return (EXIT_OK if failed_cnt == 0 else 1), outcomes
+
+
+def filter_incremental_tests(
+    discovered_tests: Sequence[Tuple[str, ...]],
+    source_map: Mapping[str, str],
+    cache_dir: Path,
+    *,
+    test_deps: Optional[Mapping[str, Sequence[str]]] = None,
+    def_deps: Optional[Mapping[str, Sequence[str]]] = None,
+    persist: bool = True,
+) -> Tuple[List[Tuple[str, ...]], List[Tuple[str, ...]]]:
+    """Split `discovered_tests` into `(to_run, skipped)` using definition-hash caching."""
+    from zclang.inc_cache import (
+        IncrementalDefCache,
+        extract_zc_def_hashes,
+        select_affected_tests,
+    )
+
+    cache = IncrementalDefCache(cache_dir / "def_hashes.json")
+    changed_defs: Set[str] = set()
+    for fkey, src in source_map.items():
+        new_h = extract_zc_def_hashes(src)
+        changed_defs.update(cache.update_file(fkey, new_h, persist=False))
+    if persist:
+        cache.save()
+    if not changed_defs:
+        return [], list(discovered_tests)
+    if test_deps is None:
+        return list(discovered_tests), []
+    affected = select_affected_tests(changed_defs, test_deps, def_deps=def_deps)
+    to_run: List[Tuple[str, ...]] = []
+    skipped: List[Tuple[str, ...]] = []
+    for item in discovered_tests:
+        tname = item[0] if item else ""
+        if tname in affected:
+            to_run.append(item)
+        else:
+            skipped.append(item)
+    return to_run, skipped
 
 
 # ---------------------------------------------------------------------------

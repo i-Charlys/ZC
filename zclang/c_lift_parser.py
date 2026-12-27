@@ -32,9 +32,12 @@ import tempfile
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.c_lift_ast import (
+    CAlignof,
+    CArrayNode,
     CAsmStmt,
     CAssign,
     CAddrOfLabel,
+    CBaseTypeNode,
     CBinOp,
     CBuiltinChooseExpr,
     CBuiltinTypesCompatible,
@@ -55,6 +58,7 @@ from zclang.c_lift_ast import (
     CField,
     CFloatLit,
     CFnMacro,
+    CFuncNode,
     subst_macro_idents,
     CFor,
     CFuncDecl,
@@ -72,6 +76,7 @@ from zclang.c_lift_ast import (
     CMember,
     COffsetof,
     CParam,
+    CPtrNode,
     CReturn,
     CSizeof,
     CSpan,
@@ -82,11 +87,13 @@ from zclang.c_lift_ast import (
     CSwitch,
     CTernary,
     CType,
+    CTypeNode,
     CTypedefDecl,
     CUnaryOp,
     CUnionDecl,
     CVarDecl,
     CWhile,
+    rename_declarator_base,
 )
 
 
@@ -457,7 +464,9 @@ def _eval_const_int_expr(
             return (0, False, 8)
         if expr.name in const_env:
             val = const_env[expr.name]
-            return (val, val >= 0 and val >= (1 << 31), 64 if abs(val) >= (1 << 31) else 32)
+            is_u = val >= 0 and val >= (1 << 31)
+            bw = 64 if abs(val) >= (1 << 32) else 32
+            return (val, is_u, bw)
         return None
     if isinstance(expr, CCall) and isinstance(expr.callee, CIdent) and len(expr.args) == 1:
         # Handle <stdint.h> UINT32_C(x), UINT64_C(x), INT64_C(x), etc.
@@ -506,8 +515,11 @@ def _eval_const_int_expr(
             val = inner[0]
             bw = expr.target_type.bit_width or 32
             is_u = expr.target_type.is_signed is False
-            if is_u and bw in (8, 16, 32, 64):
-                val = val & ((1 << bw) - 1)
+            if bw in (8, 16, 32, 64):
+                mask = (1 << bw) - 1
+                val = val & mask
+                if not is_u and (val & (1 << (bw - 1))):
+                    val -= 1 << bw
             return (val, is_u, bw)
         return None
     if isinstance(expr, CBinOp):
@@ -520,47 +532,66 @@ def _eval_const_int_expr(
         op = expr.op
         out_u = lu or ru
         out_bw = max(lbw, rbw)
+        if out_u and out_bw in (8, 16, 32, 64):
+            u_mask = (1 << out_bw) - 1
+            a_u = a & u_mask
+            b_u = b & u_mask
+        else:
+            u_mask = 0
+            a_u = a
+            b_u = b
         if op == "+":
-            return (a + b, out_u, out_bw)
+            res = (a_u + b_u) & u_mask if u_mask else (a + b)
+            return (res, out_u, out_bw)
         if op == "-":
-            return (a - b, out_u, out_bw)
+            res = (a_u - b_u) & u_mask if u_mask else (a - b)
+            return (res, out_u, out_bw)
         if op == "*":
-            return (a * b, out_u, out_bw)
+            res = (a_u * b_u) & u_mask if u_mask else (a * b)
+            return (res, out_u, out_bw)
         if op == "/":
-            if b == 0:
+            if (b_u if u_mask else b) == 0:
                 return None
-            return (_c_div_trunc(a, b), out_u, out_bw)
+            res = (a_u // b_u) if u_mask else _c_div_trunc(a, b)
+            return (res, out_u, out_bw)
         if op == "%":
-            if b == 0:
+            if (b_u if u_mask else b) == 0:
                 return None
-            return (_c_rem_trunc(a, b), out_u, out_bw)
+            res = (a_u % b_u) if u_mask else _c_rem_trunc(a, b)
+            return (res, out_u, out_bw)
         if op == "<<":
             if b < 0 or b > 128:
                 return None
+            if lu and lbw in (8, 16, 32, 64):
+                lmask = (1 << lbw) - 1
+                return (((a & lmask) << b) & lmask, True, lbw)
             res = a << b
             return (res, lu, max(lbw, 64 if abs(res) >= (1 << 31) else lbw))
         if op == ">>":
             if b < 0 or b > 128:
                 return None
+            if lu and lbw in (8, 16, 32, 64):
+                return ((a & ((1 << lbw) - 1)) >> b, True, lbw)
             return (a >> b, lu, lbw)
         if op == "&":
-            return (a & b, out_u, out_bw)
+            return ((a_u & b_u) if u_mask else (a & b), out_u, out_bw)
         if op == "|":
-            return (a | b, out_u, out_bw)
+            return ((a_u | b_u) if u_mask else (a | b), out_u, out_bw)
         if op == "^":
-            return (a ^ b, out_u, out_bw)
+            return ((a_u ^ b_u) if u_mask else (a ^ b), out_u, out_bw)
+        ca, cb = (a_u, b_u) if u_mask else (a, b)
         if op == "==":
-            return (1 if a == b else 0, False, 32)
+            return (1 if ca == cb else 0, False, 32)
         if op == "!=":
-            return (1 if a != b else 0, False, 32)
+            return (1 if ca != cb else 0, False, 32)
         if op == "<":
-            return (1 if a < b else 0, False, 32)
+            return (1 if ca < cb else 0, False, 32)
         if op == "<=":
-            return (1 if a <= b else 0, False, 32)
+            return (1 if ca <= cb else 0, False, 32)
         if op == ">":
-            return (1 if a > b else 0, False, 32)
+            return (1 if ca > cb else 0, False, 32)
         if op == ">=":
-            return (1 if a >= b else 0, False, 32)
+            return (1 if ca >= cb else 0, False, 32)
         if op == "&&":
             return (1 if (a != 0 and b != 0) else 0, False, 32)
         if op == "||":
@@ -582,6 +613,17 @@ def _eval_const_int_expr(
                 sz = vt.sizeof_bytes()
                 if sz is not None:
                     return (sz, True, 64)
+    if isinstance(expr, CAlignof):
+        if expr.target_type is not None:
+            al = expr.target_type.alignof_bytes()
+            if al is not None:
+                return (al, True, 64)
+        elif isinstance(expr.expr, CIdent) and var_type_lookup is not None:
+            vt = var_type_lookup(expr.expr.name)
+            if vt is not None:
+                al = vt.alignof_bytes()
+                if al is not None:
+                    return (al, True, 64)
     return None
 
 
@@ -705,9 +747,9 @@ _C_KEYWORDS: frozenset[str] = frozenset({
     "__nullable",
     "__nonnull",
     # GCC/Clang named address-space qualifiers & Linux sparse address spaces
+    # Note: `__user` is intentionally contextual (IDENT) so local variables named `__user` remain valid.
     "__seg_gs",
     "__seg_fs",
-    "__user",
     "__iomem",
     "__rcu",
 })
@@ -791,8 +833,19 @@ def _unescape_c_string(raw_inner: str) -> str:
     n = len(raw_inner)
     while i < n:
         if raw_inner[i] == "\\" and i + 1 < n:
+            if raw_inner[i + 1] == "\n":
+                i += 2
+                continue
+            if raw_inner[i + 1] == "\r" and i + 2 < n and raw_inner[i + 2] == "\n":
+                i += 3
+                continue
             code, nxt = _decode_c_escape(raw_inner, i + 1)
-            out.append(chr(code))
+            if code < 0 or code > 0x10FFFF:
+                raise CLiftParseError(f"Universal character name out of range: 0x{code:X}")
+            if raw_inner[i + 1] in ("u", "U"):
+                out.extend(chr(b) for b in chr(code).encode("utf-8", errors="surrogatepass"))
+            else:
+                out.append(chr(code))
             i = nxt
         else:
             ch = raw_inner[i]
@@ -807,11 +860,39 @@ def _unescape_c_string(raw_inner: str) -> str:
 def _decode_c_char_lit(raw_inner: str) -> int:
     if not raw_inner:
         return 0
-    if raw_inner[0] == "\\" and len(raw_inner) > 1:
-        code, _ = _decode_c_escape(raw_inner, 1)
-        return code
-    return ord(raw_inner[0])
+    i = 0
+    n = len(raw_inner)
+    val = 0
+    count = 0
+    while i < n:
+        if raw_inner[i] == "\\" and i + 1 < n:
+            if raw_inner[i + 1] == "\n":
+                i += 2
+                continue
+            if raw_inner[i + 1] == "\r" and i + 2 < n and raw_inner[i + 2] == "\n":
+                i += 3
+                continue
+            code, nxt = _decode_c_escape(raw_inner, i + 1)
+            if code < 0 or code > 0x10FFFF:
+                raise CLiftParseError(f"Universal character name out of range: 0x{code:X}")
+            i = nxt
+        else:
+            code = ord(raw_inner[i])
+            i += 1
+        if count == 0:
+            val = code & 0xFF if code <= 0xFF else code
+        else:
+            val = ((val << 8) | (code & 0xFF)) & 0xFFFFFFFF
+        count += 1
+    return val
 
+
+_DIGRAPH_MAP = {
+    "<%": "{",
+    "%>": "}",
+    "<:": "[",
+    ":>": "]",
+}
 
 _C_TOKEN_RE = re.compile(
     r"(?P<WS>[ \t\r\f\v]+)"
@@ -831,20 +912,57 @@ _C_TOKEN_RE = re.compile(
     r"|(?P<DEC_FLOAT>(?:[0-9][0-9']*\.(?!\.\.)[0-9']*(?:[eE][+-]?[0-9]+)?|\.[0-9][0-9']*(?:[eE][+-]?[0-9]+)?|[0-9][0-9']*[eE][+-]?[0-9]+)[A-Za-z0-9_]*)"
     r"|(?P<DEC_INT>[0-9][0-9']*[A-Za-z0-9_]*)"
     r"|(?P<IDENT>[A-Za-z_$][A-Za-z0-9_$]*)"
-    r"|(?P<OP><<=|>>=|\.\.\.|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^]=|[+\-*/%&|^~!<>=?:.,;()\[\]{}])"
+    r"|(?P<OP><<=|>>=|<%|%>|<:|:>|\.\.\.|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^]=|[+\-*/%&|^~!<>=?:.,;()\[\]{}])"
     r"|(?P<BAD>.)"
 )
 
 
+def _splice_phase2_continuations(src: str) -> Tuple[str, Optional[List[int]]]:
+    """Apply C translation phase 2 (`\\\\\\r?\\n` splicing) with exact line-number tracking."""
+    if "\\\n" not in src and "\\\r\n" not in src:
+        return src, None
+    out: List[str] = []
+    # List of spliced positions in the output string (each represents +1 original newline)
+    splice_positions: List[int] = []
+    out_len = 0
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            if src[i + 1] == "\n":
+                splice_positions.append(out_len)
+                i += 2
+                continue
+            if src[i + 1] == "\r" and i + 2 < n and src[i + 2] == "\n":
+                splice_positions.append(out_len)
+                i += 3
+                continue
+        out.append(ch)
+        out_len += 1
+        i += 1
+    return "".join(out), (splice_positions if splice_positions else None)
+
+
 def _tokenize_c(src: str, filename: str = "<input>") -> List[_Tok]:
     """Tokenize cleaned C11 source into `_Tok` list via compiled regex (zero floats)."""
+    src, splice_positions = _splice_phase2_continuations(src)
     tokens: List[_Tok] = []
     append = tokens.append
     kw_set = _C_KEYWORDS
+    digraph_map = _DIGRAPH_MAP
     line = 1
     line_start = 0
+    sp_idx = 0
+    sp_len = len(splice_positions) if splice_positions else 0
 
     for m in _C_TOKEN_RE.finditer(src):
+        if sp_idx < sp_len:
+            ms = m.start()
+            while sp_idx < sp_len and splice_positions[sp_idx] <= ms:  # type: ignore[index]
+                line += 1
+                line_start = splice_positions[sp_idx]  # type: ignore[index]
+                sp_idx += 1
         kind = m.lastgroup
         if kind == "WS" or kind == "LCOMMENT" or kind == "PP":
             continue
@@ -863,6 +981,8 @@ def _tokenize_c(src: str, filename: str = "<input>") -> List[_Tok]:
             continue
         if kind == "OP":
             val = m.group()
+            if val in digraph_map:
+                val = digraph_map[val]
             col = m.start() - line_start + 1
             append(_Tok("OP", val, line, col))
             continue
@@ -982,7 +1102,15 @@ def _parse_int_literal(tok: _Tok, filename: str) -> CIntLit:
                 ) from exc
         else:
             base = 10
-            value = int(digits, 10)
+            try:
+                value = int(digits, 10)
+            except ValueError as exc:
+                raise CLiftParseError(
+                    f"Integer literal exceeds parser limit ({len(digits)} digits)",
+                    line=tok.line,
+                    col=tok.col,
+                    filename=filename,
+                ) from exc
 
     suf_low = suffix.lower()
     is_unsigned = "u" in suf_low
@@ -991,6 +1119,13 @@ def _parse_int_literal(tok: _Tok, filename: str) -> CIntLit:
         bit_width = 64
     elif is_unsigned:
         bit_width = 64 if value >= (1 << 32) else 32
+    elif base in (8, 16) and (1 << 31) <= value < (1 << 32):
+        # C11 6.4.4.1: unsuffixed hex/octal in [2^31, 2^32) is unsigned int (32-bit)
+        is_unsigned = True
+        bit_width = 32
+    elif base in (8, 16) and value >= (1 << 63):
+        is_unsigned = True
+        bit_width = 64
     else:
         bit_width = 64 if value >= (1 << 31) else 0
 
@@ -1057,6 +1192,150 @@ _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]')
 _DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$")
 
 
+_PP_FALSE_COND_RE = re.compile(
+    r"^(?:0|\(\s*0\s*\)|!\s*1|!\s*\(\s*1\s*\))(?:\s*&&|\s*(?:/\*[\s\S]*?\*/|//.*)?$)"
+)
+_PP_TRUE_COND_RE = re.compile(
+    r"^(?:1|\(\s*1\s*\)|!\s*0|!\s*\(\s*0\s*\))(?:\s*(?:/\*[\s\S]*?\*/|//.*)?$)"
+)
+
+
+def _strip_pp_cond_comments_head(cond: str) -> str:
+    """Strip inline `/* ... */` and trailing `//...` comments from a `#if`/`#elif` condition."""
+    c = re.sub(r"/\*[\s\S]*?\*/", " ", cond)
+    # Also handle an unclosed `/*` comment opened on `#if 0 /* start\n*/`
+    open_bc = c.find("/*")
+    if open_bc != -1:
+        c = c[:open_bc]
+    sl = c.find("//")
+    if sl != -1:
+        c = c[:sl]
+    return c.strip()
+
+
+def _pp_is_definitely_false(cond: str) -> bool:
+    c = _strip_pp_cond_comments_head(cond)
+    return bool(_PP_FALSE_COND_RE.match(c))
+
+
+def _pp_is_definitely_true(cond: str) -> bool:
+    c = _strip_pp_cond_comments_head(cond)
+    return bool(_PP_TRUE_COND_RE.match(c))
+
+
+def _pp_strip_leading_block_comments(line: str) -> Tuple[str, int]:
+    """Strip leading whitespace and complete `/* ... */` comments at start of line.
+
+    Returns `(rest, leading_len)` where `rest` starts at the first non-comment char (e.g. `#`).
+    """
+    n = len(line)
+    i = 0
+    while i < n:
+        while i < n and line[i] in " \t":
+            i += 1
+        if i + 1 < n and line[i] == "/" and line[i + 1] == "*":
+            end = line.find("*/", i + 2)
+            if end == -1:
+                break
+            i = end + 2
+            continue
+        break
+    return line[i:], i
+
+
+def _pp_dir_has_cont(s: str) -> bool:
+    return bool(re.search(r"\\[ \t]*$", s))
+
+
+def _pp_dir_strip_cont(s: str) -> str:
+    return re.sub(r"\\[ \t]*$", "", s)
+
+
+def _iter_active_pp_lines(source: str) -> List[Tuple[int, str, bool]]:
+    """Yield `(lineno_1based, joined_line, is_directive)` for active, non-comment lines.
+
+    Tracks `#if 0` / `#if (0)` / `#if !1` / `#elif` / `#else` / `#endif` and block comments
+    (including those opened mid-line or on `#define` lines), preserving original line numbers.
+    """
+    src = source.replace("\r\n", "\n").replace("\r", "\n")
+    lines = src.split("\n")
+    out: List[Tuple[int, str, bool]] = []
+    # (is_active, branch_taken)
+    cond_stack: List[Tuple[bool, bool]] = []
+    in_block_comment = False
+    directive_opened_comment = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if directive_opened_comment:
+            end_idx = line.find("*/")
+            if end_idx == -1:
+                i += 1
+                continue
+            directive_opened_comment = False
+            in_block_comment = False
+            line = line[end_idx + 2 :]
+        if in_block_comment:
+            end_idx = line.find("*/")
+            if end_idx == -1:
+                i += 1
+                continue
+            in_block_comment = False
+            line = line[end_idx + 2 :]
+
+        lead_rest, _ = _pp_strip_leading_block_comments(line)
+        if lead_rest.startswith("#"):
+            joined_count = 1
+            full_dir = lead_rest
+            while _pp_dir_has_cont(full_dir) and i + joined_count < n:
+                full_dir = _pp_dir_strip_cont(full_dir) + lines[i + joined_count]
+                joined_count += 1
+            stripped = full_dir[1:].lstrip()
+            parent_active = all(a for a, _ in cond_stack)
+            if stripped.startswith(("if ", "if\t", "if(")):
+                cond = stripped[2:].lstrip()
+                if not parent_active:
+                    cond_stack.append((False, True))
+                elif _pp_is_definitely_false(cond):
+                    cond_stack.append((False, False))
+                else:
+                    cond_stack.append((True, True))
+            elif re.match(r"^(?:ifdef|ifndef)\b", stripped):
+                cond_stack.append((parent_active, parent_active))
+            elif re.match(r"^elif\b", stripped):
+                if cond_stack:
+                    _, taken = cond_stack.pop()
+                    outer_active = all(a for a, _ in cond_stack)
+                    cond = stripped[4:].lstrip()
+                    if not outer_active or taken:
+                        cond_stack.append((False, True))
+                    elif _pp_is_definitely_false(cond):
+                        cond_stack.append((False, False))
+                    else:
+                        cond_stack.append((True, True))
+            elif re.match(r"^else\b", stripped):
+                if cond_stack:
+                    _, taken = cond_stack.pop()
+                    outer_active = all(a for a, _ in cond_stack)
+                    cond_stack.append((outer_active and not taken, True))
+            elif re.match(r"^endif\b", stripped):
+                if cond_stack:
+                    cond_stack.pop()
+            elif parent_active:
+                out.append((i + 1, full_dir, True))
+
+            in_block_comment = _update_block_comment_state(full_dir, False)
+            if in_block_comment:
+                directive_opened_comment = True
+            i += joined_count
+            continue
+
+        in_block_comment = _update_block_comment_state(line, in_block_comment)
+        i += 1
+    return out
+
+
 def harvest_macro_constants(
     source: str,
     *,
@@ -1068,30 +1347,22 @@ def harvest_macro_constants(
     Runs BEFORE `#` directives are stripped or expanded by `gcc -E` so constants like
     `#define MASK 0xFFFFFFFFu` or `#define SHIFT (1u << 16)` are preserved in `CLiftUnit.macro_consts`.
     """
-    joined = _join_line_continuations_preserve_lines(source)
     includes: List[str] = []
-    macro_consts: List[CMacroConst] = []
+    macro_consts_map: Dict[str, CMacroConst] = {}
     const_env: Dict[str, int] = {}
 
     typedefs = default_c11_typedefs()
     if extra_typedefs:
         typedefs.update(extra_typedefs)
 
-    in_block_comment = False
-    for lineno, raw_line in enumerate(joined.split("\n"), start=1):
-        # Track multi-line block comments outside directives
-        line = raw_line
-        if in_block_comment:
-            end_idx = line.find("*/")
-            if end_idx == -1:
-                continue
-            line = line[end_idx + 2 :]
-            in_block_comment = False
-        # Quick check if line opens an unclosed block comment before '#'
-        stripped = line.lstrip()
-        if stripped.startswith("/*"):
-            if "*/" not in stripped[2:]:
-                in_block_comment = True
+    for lineno, line, is_dir in _iter_active_pp_lines(source):
+        if not is_dir:
+            continue
+        um = _PP_UNDEF_HEAD_RE.match(line)
+        if um:
+            uname = um.group(1)
+            const_env.pop(uname, None)
+            macro_consts_map.pop(uname, None)
             continue
 
         inc_m = _INCLUDE_RE.match(line)
@@ -1119,7 +1390,7 @@ def harvest_macro_constants(
             expr = parser.parse_assignment_expr()
             if parser.cur.kind != "EOF":
                 continue
-        except CLiftParseError:
+        except (CLiftParseError, RecursionError):
             continue
 
         ev = _eval_const_int_expr(expr, const_env)
@@ -1127,19 +1398,17 @@ def harvest_macro_constants(
             continue
         val, is_u, bw = ev
         const_env[name] = val
-        macro_consts.append(
-            CMacroConst(
-                name=name,
-                raw_expr=rhs,
-                value=val,
-                expr=expr,
-                is_unsigned=is_u,
-                bit_width=bw,
-                span=CSpan(lineno, 1, lineno, len(raw_line) + 1, filename),
-            )
+        macro_consts_map[name] = CMacroConst(
+            name=name,
+            raw_expr=rhs,
+            value=val,
+            expr=expr,
+            is_unsigned=is_u,
+            bit_width=bw,
+            span=CSpan(lineno, 1, lineno, len(line) + 1, filename),
         )
 
-    return tuple(includes), tuple(macro_consts)
+    return tuple(includes), tuple(macro_consts_map.values())
 
 
 def _define_type_aliases(source: str) -> Dict[str, CType]:
@@ -1166,15 +1435,32 @@ _STR_LIT_PART_RE = re.compile(r"(?:u8|[LuU])?\"((?:\\.|[^\"\\\n])*)\"")
 
 
 def _define_string_macros(source: str) -> Dict[str, str]:
-    """Harvest object-like `#define NAME "str1" "str2"` string constants."""
+    """Harvest object-like `#define NAME "str1" "str2"` string constants (comment & `#if 0` aware)."""
     macros: Dict[str, str] = {}
-    for match in _STR_MACRO_RE.finditer(source):
-        name = match.group(1)
-        rhs = match.group(2)
+    for _, line, is_dir in _iter_active_pp_lines(source):
+        if not is_dir:
+            continue
+        um = _PP_UNDEF_HEAD_RE.match(line)
+        if um:
+            macros.pop(um.group(1), None)
+            continue
+        def_m = _DEFINE_RE.match(line)
+        if not def_m:
+            continue
+        name = def_m.group(1)
+        rest = def_m.group(2)
+        if rest.startswith("("):
+            continue
+        rhs = _strip_comments_from_line(rest).strip()
+        if not rhs or not _STR_MACRO_RHS_ONLY_RE.match(rhs):
+            continue
         parts = [_unescape_c_string(m.group(1)) for m in _STR_LIT_PART_RE.finditer(rhs)]
         if parts:
             macros[name] = "".join(parts)
     return macros
+
+
+_STR_MACRO_RHS_ONLY_RE = re.compile(r"^(?:(?:u8|[LuU])?\"(?:\\.|[^\"\\\n])*\"[ \t]*)+$")
 
 
 def _macro_body_idents(node: object) -> Set[str]:
@@ -1384,29 +1670,42 @@ def _strip_preprocessor_standalone(source: str) -> str:
     while i < n:
         line = lines[i]
         # Join backslash-continued directive lines while preserving line count
-        if not in_block_comment and line.lstrip().startswith("#"):
+        lead_rest, lead_len = ("", 0) if in_block_comment else _pp_strip_leading_block_comments(line)
+        if not in_block_comment and lead_rest.startswith("#"):
             joined_count = 1
-            full_dir = line
-            while full_dir.endswith("\\") and i + joined_count < n:
-                full_dir = full_dir[:-1] + lines[i + joined_count]
+            full_dir = lead_rest
+            while _pp_dir_has_cont(full_dir) and i + joined_count < n:
+                full_dir = _pp_dir_strip_cont(full_dir) + lines[i + joined_count]
                 joined_count += 1
-            stripped = full_dir.lstrip()[1:].lstrip()
+            stripped = full_dir[1:].lstrip()
             parent_active = all(a for a, _ in cond_stack)
 
-            if re.match(r"^if\s+0(?:\s*&&|\s*(?:/\*.*\*/|//.*)?$)", stripped):
-                cond_stack.append((False, True))
-            elif re.match(r"^(?:if|ifdef|ifndef)\b", stripped):
-                cond_stack.append((parent_active, False))
+            if stripped.startswith(("if ", "if\t", "if(")):
+                cond = stripped[2:].lstrip()
+                if not parent_active:
+                    cond_stack.append((False, True))
+                elif _pp_is_definitely_false(cond):
+                    cond_stack.append((False, False))
+                else:
+                    cond_stack.append((True, True))
+            elif re.match(r"^(?:ifdef|ifndef)\b", stripped):
+                cond_stack.append((parent_active, parent_active))
             elif re.match(r"^else\b", stripped):
                 if cond_stack:
-                    _, was_if_zero = cond_stack.pop()
+                    _, taken = cond_stack.pop()
                     outer_active = all(a for a, _ in cond_stack)
-                    cond_stack.append((outer_active and was_if_zero, False))
+                    cond_stack.append((outer_active and not taken, True))
             elif re.match(r"^elif\b", stripped):
                 if cond_stack:
-                    _, was_if_zero = cond_stack.pop()
+                    _, taken = cond_stack.pop()
                     outer_active = all(a for a, _ in cond_stack)
-                    cond_stack.append((outer_active and was_if_zero, False))
+                    cond = stripped[4:].lstrip()
+                    if not outer_active or taken:
+                        cond_stack.append((False, True))
+                    elif _pp_is_definitely_false(cond):
+                        cond_stack.append((False, False))
+                    else:
+                        cond_stack.append((True, True))
             elif re.match(r"^endif\b", stripped):
                 if cond_stack:
                     cond_stack.pop()
@@ -1491,6 +1790,8 @@ _TOOLCHAIN_SYS_RE = re.compile(
 
 
 _SYS_TYPEDEF_RE = re.compile(r"\btypedef\b[^;{}]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*;")
+_SYS_TYPEDEF_AGG_RE = re.compile(r"\btypedef\s+(?:struct|union|enum)\b[^{;]*\{[^{}]*\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;")
+_SYS_TYPEDEF_FNPTR_RE = re.compile(r"\btypedef\b[^;{}]*?\(\s*\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\([^;]*\)\s*;")
 
 
 def _which_non_elan(name: str) -> Optional[str]:
@@ -1632,6 +1933,7 @@ def _is_pure_tag_decl(joined_stmt: str) -> bool:
     paren_depth = 0
     saw_brace = False
     after_last_brace = False
+    tag_words = 0  # 0: expecting struct/union/enum, 1: got kw, 2: got tag name
     in_q: Optional[str] = None
     while i < n:
         ch = joined_stmt[i]
@@ -1675,6 +1977,14 @@ def _is_pure_tag_decl(joined_stmt: str) -> bool:
                 if after_last_brace:
                     # Declarator identifier after closing `}` (e.g. `struct S { int x; } g;`)
                     return False
+                if not saw_brace:
+                    if tag_words == 0 and word in ("struct", "union", "enum"):
+                        tag_words = 1
+                    elif tag_words == 1:
+                        tag_words = 2
+                    elif tag_words >= 2:
+                        # Declarator identifier without body (e.g. `struct foo bar;`)
+                        return False
             continue
         if ch == "{":
             brace_depth += 1
@@ -1757,22 +2067,24 @@ def _filter_gcc_e_output_with_sys_typedefs(
             norm_hdr_path = _normalize_linemarker_path(raw_hdr_path)
             flags = m.group(3).split()
             is_pseudo = _is_pseudo_linemarker_path(norm_hdr_path)
-            cur_hdr_norm = _norm_fs_path(norm_hdr_path) if (not is_pseudo and explicit_user_prefixes) else ""
-            is_explicit_user = bool(
+            cur_hdr_norm = _norm_fs_path(norm_hdr_path) if not is_pseudo else ""
+            is_target_hdr = bool(target_norm is not None and cur_hdr_norm == target_norm)
+            is_explicit_user = is_target_hdr or bool(
                 cur_hdr_norm
                 and any(cur_hdr_norm == pref or cur_hdr_norm.startswith(pref + "/") for pref in explicit_user_prefixes)
             )
             is_sys_path = (not is_pseudo) and (not is_explicit_user) and _is_system_header_path(norm_hdr_path)
+            has_sys_flag = "3" in flags and not is_explicit_user
             if "1" in flags:
-                is_sys = is_pseudo if is_explicit_user else ("3" in flags or is_pseudo or is_sys_path)
+                is_sys = is_pseudo if is_explicit_user else (has_sys_flag or is_pseudo or is_sys_path)
                 include_stack.append(is_sys)
                 in_current_sys_marker = is_sys
             elif "2" in flags:
                 if include_stack:
                     include_stack.pop()
-                in_current_sys_marker = is_sys_path
+                in_current_sys_marker = has_sys_flag or is_sys_path
             else:
-                in_current_sys_marker = is_sys_path
+                in_current_sys_marker = has_sys_flag or is_sys_path
 
             if is_pseudo:
                 in_builtin = True
@@ -1782,13 +2094,12 @@ def _filter_gcc_e_output_with_sys_typedefs(
                     target_norm is not None
                     and "1" not in flags
                     and "2" not in flags
-                    and "3" not in flags
+                    and not has_sys_flag
                     and not is_sys_path
+                    and is_target_hdr
                 ):
-                    cur_norm = cur_hdr_norm or _norm_fs_path(norm_hdr_path)
-                    if cur_norm == target_norm:
-                        include_stack.clear()
-                        in_current_sys_marker = False
+                    include_stack.clear()
+                    in_current_sys_marker = False
             out_lines.append("")
             continue
         if line.lstrip().startswith("#"):
@@ -1850,10 +2161,11 @@ def _filter_gcc_e_output_with_sys_typedefs(
 
     sys_td_names: Set[str] = set()
     sys_blob = "\n".join(sys_lines)
-    for tm in _SYS_TYPEDEF_RE.finditer(sys_blob):
-        name = tm.group(1)
-        if name not in _C_KEYWORDS:
-            sys_td_names.add(name)
+    for rx in (_SYS_TYPEDEF_RE, _SYS_TYPEDEF_AGG_RE, _SYS_TYPEDEF_FNPTR_RE):
+        for tm in rx.finditer(sys_blob):
+            name = tm.group(1)
+            if name not in _C_KEYWORDS:
+                sys_td_names.add(name)
     return "\n".join(out_lines), sys_td_names
 
 
@@ -1979,8 +2291,12 @@ def _apply_declarator_mods(
                     ret=cur,
                     params=param_types,
                     is_variadic=mod.is_variadic,
-                    ptr_depth=1,
+                    ptr_depth=0,
+                ).with_ptr(
                     is_const=ptr_mod.is_const,
+                    is_restrict=ptr_mod.is_restrict,
+                    is_volatile=ptr_mod.is_volatile,
+                    address_space=ptr_mod.address_space,
                 )
                 i += 2
             elif i == n - 1:
@@ -1996,6 +2312,370 @@ def _apply_declarator_mods(
                 )
                 i += 1
     return (cur, None, False)
+
+
+# ---------------------------------------------------------------------------
+# C11 Type Matching & Lvalue Conversion Engine (for `_Generic`)
+# ---------------------------------------------------------------------------
+
+
+_DISTINCT_CHAR_NAMES = frozenset({"char", "signed char", "unsigned char"})
+_LONG_NAMES = frozenset({"long", "signed long", "long int"})
+_LLONG_NAMES = frozenset({"long long", "signed long long", "long long int"})
+_ULONG_NAMES = frozenset({"unsigned long", "unsigned long int"})
+_ULLONG_NAMES = frozenset({"unsigned long long", "unsigned long long int"})
+
+_FIXED_WIDTH_LP64_CANON: Dict[str, str] = {
+    "int8_t": "signed char",
+    "uint8_t": "unsigned char",
+    "int16_t": "short",
+    "uint16_t": "unsigned short",
+    "int32_t": "int",
+    "uint32_t": "unsigned int",
+    "int64_t": "long",
+    "uint64_t": "unsigned long",
+    "size_t": "unsigned long",
+    "ssize_t": "long",
+    "ptrdiff_t": "long",
+    "intptr_t": "long",
+    "uintptr_t": "unsigned long",
+}
+
+
+def _normalize_c_type_name(raw: str) -> str:
+    """Canonicalize C11 integer specifier word order and LP64 stdint aliases."""
+    s = raw.strip()
+    if s in _FIXED_WIDTH_LP64_CANON:
+        return _FIXED_WIDTH_LP64_CANON[s]
+    if " " not in s:
+        return s
+    parts = s.split()
+    n_long = parts.count("long")
+    has_short = "short" in parts
+    has_unsigned = "unsigned" in parts
+    has_signed = "signed" in parts
+    has_char = "char" in parts
+    has_int = "int" in parts
+    known_only = all(p in ("signed", "unsigned", "short", "long", "int", "char") for p in parts)
+    if not known_only:
+        return s
+    if has_char:
+        if has_unsigned:
+            return "unsigned char"
+        if has_signed:
+            return "signed char"
+        return "char"
+    if has_short:
+        return "unsigned short" if has_unsigned else "short"
+    if n_long >= 2:
+        return "unsigned long long" if has_unsigned else "long long"
+    if n_long == 1:
+        return "unsigned long" if has_unsigned else "long"
+    if has_int or has_signed or has_unsigned:
+        return "unsigned int" if has_unsigned else "int"
+    return s
+
+
+def _c11_strip_top_quals(node: CTypeNode) -> CTypeNode:
+    """Drop top-level qualifiers (used for C11 §6.7.6.3p15 parameter compatibility)."""
+    if isinstance(node, CPtrNode):
+        if not (node.is_const or node.is_volatile or node.is_restrict or node.address_space):
+            return node
+        return CPtrNode(inner=node.inner)
+    if isinstance(node, CBaseTypeNode):
+        if not (node.is_const or node.is_volatile or node.is_restrict or node.address_space):
+            return node
+        return CBaseTypeNode(
+            kind=node.kind,
+            bit_width=node.bit_width,
+            is_signed=node.is_signed,
+            name=node.name,
+            c_name=node.c_name,
+            typeof_expr=node.typeof_expr,
+        )
+    return node
+
+
+def _c11_is_null_ptr_const(expr: CExpr) -> bool:
+    if isinstance(expr, CIntLit) and expr.value == 0:
+        return True
+    if isinstance(expr, CCast) and expr.target_type.is_void_ptr and isinstance(expr.expr, CIntLit) and expr.expr.value == 0:
+        return True
+    return False
+
+
+def _c11_merge_ptr_quals(a: CType, b: CType) -> Optional[CType]:
+    """Composite pointer type for ternary expressions with compatible pointees."""
+    na = a._ensure_declarator()
+    nb = b._ensure_declarator()
+    if not (isinstance(na, CPtrNode) and isinstance(nb, CPtrNode)):
+        return None
+    ia = na.inner
+    ib = nb.inner
+    # Strip top-level qualifiers on the immediate pointee to check compatibility,
+    # then union const/volatile/restrict qualifiers per C11 §6.5.15p6.
+    if isinstance(ia, CBaseTypeNode) and isinstance(ib, CBaseTypeNode):
+        ua = _c11_strip_top_quals(ia)
+        ub = _c11_strip_top_quals(ib)
+        if not _c11_decl_node_compatible(ua, ub):
+            return None
+        merged_inner: CTypeNode = CBaseTypeNode(
+            kind=ia.kind,
+            bit_width=ia.bit_width,
+            is_signed=ia.is_signed,
+            is_const=ia.is_const or ib.is_const,
+            is_volatile=ia.is_volatile or ib.is_volatile,
+            is_restrict=ia.is_restrict or ib.is_restrict,
+            address_space=ia.address_space if ia.address_space is not None else ib.address_space,
+            name=ia.name,
+            c_name=ia.c_name,
+            typeof_expr=ia.typeof_expr,
+        )
+        return replace(
+            a,
+            is_const=a.is_const or b.is_const,
+            is_volatile=a.is_volatile or b.is_volatile,
+            is_restrict=a.is_restrict or b.is_restrict,
+            address_space=a.address_space if a.address_space is not None else b.address_space,
+            declarator=CPtrNode(inner=merged_inner),
+        )
+    if _c11_decl_node_compatible(ia, ib):
+        return a
+    return None
+
+
+def _c11_lvalue_convert(ty: CType) -> CType:
+    """Apply C11 §6.5.1.1p2 lvalue conversion + array/function decay for `_Generic`."""
+    node = ty._ensure_declarator()
+    # Array-to-pointer decay: `T[N]` -> `T *`
+    if isinstance(node, CArrayNode):
+        elem_node = node.inner
+        new_decl: CTypeNode = CPtrNode(inner=elem_node)
+        return CType(
+            kind=ty.kind,
+            bit_width=ty.bit_width,
+            is_signed=ty.is_signed,
+            ptr_depth=ty.ptr_depth + 1,
+            is_const=ty.is_const,
+            is_restrict=ty.is_restrict,
+            is_volatile=ty.is_volatile,
+            address_space=ty.address_space,
+            ptr_const=(False,) + ty.ptr_const,
+            ptr_restrict=(False,) + ty.ptr_restrict,
+            ptr_volatile=(False,) + ty.ptr_volatile,
+            ptr_address_space=(None,) + ty.ptr_address_space,
+            array_dims=ty.array_dims[1:],
+            name=ty.name,
+            inline_fields=ty.inline_fields,
+            params=ty.params,
+            ret=ty.ret,
+            is_variadic=ty.is_variadic,
+            c_name=ty.c_name,
+            typeof_expr=ty.typeof_expr,
+            declarator=new_decl,
+        )
+    # Function-to-pointer decay: `R(P...)` -> `R(*)(P...)`
+    if isinstance(node, CFuncNode):
+        return CType.fn_ptr(
+            ret=ty.ret if ty.ret is not None else CType.prim("void"),
+            params=ty.params,
+            is_variadic=ty.is_variadic,
+            ptr_depth=1,
+        )
+    # Drop top-level qualifiers on pointer itself (NOT on pointee!)
+    if isinstance(node, CPtrNode):
+        if not (node.is_const or node.is_volatile or node.is_restrict or node.address_space):
+            return ty
+        unqual = CPtrNode(inner=node.inner)
+        p_const = (False,) + ty.ptr_const[1:] if ty.ptr_const else (False,)
+        p_restrict = (False,) + ty.ptr_restrict[1:] if ty.ptr_restrict else (False,)
+        p_volatile = (False,) + ty.ptr_volatile[1:] if ty.ptr_volatile else (False,)
+        p_as = (None,) + ty.ptr_address_space[1:] if ty.ptr_address_space else (None,)
+        return replace(
+            ty,
+            ptr_const=p_const,
+            ptr_restrict=p_restrict,
+            ptr_volatile=p_volatile,
+            ptr_address_space=p_as,
+            declarator=unqual,
+        )
+    # Drop top-level qualifiers on scalar/aggregate value
+    if isinstance(node, CBaseTypeNode):
+        if not (node.is_const or node.is_volatile or node.is_restrict or node.address_space):
+            return ty
+        unqual_b = CBaseTypeNode(
+            kind=node.kind,
+            bit_width=node.bit_width,
+            is_signed=node.is_signed,
+            name=node.name,
+            c_name=node.c_name,
+            typeof_expr=node.typeof_expr,
+        )
+        return replace(
+            ty,
+            is_const=False,
+            is_restrict=False,
+            is_volatile=False,
+            address_space=None,
+            declarator=unqual_b,
+        )
+    return ty
+
+
+def _c11_base_compatible(a: CBaseTypeNode, b: CBaseTypeNode) -> bool:
+    if (
+        a.is_const != b.is_const
+        or a.is_volatile != b.is_volatile
+        or a.is_restrict != b.is_restrict
+        or a.address_space != b.address_space
+    ):
+        return False
+    if a.kind != b.kind:
+        return False
+    if a.kind in ("struct", "union", "enum"):
+        if a.name is not None and b.name is not None:
+            return a.name == b.name
+        # Distinct anonymous structs/unions/enums are never compatible in C11.
+        return a is b
+    if a.is_signed != b.is_signed:
+        return False
+    an = _normalize_c_type_name(a.c_name)
+    bn = _normalize_c_type_name(b.c_name)
+    # C11 §6.2.5p15: `char`, `signed char`, and `unsigned char` are three distinct types.
+    if an in _DISTINCT_CHAR_NAMES and bn in _DISTINCT_CHAR_NAMES:
+        return an == bn
+    # C11 §6.2.5: `long` and `long long` are distinct integer types even on LP64.
+    if (an in _LONG_NAMES and bn in _LLONG_NAMES) or (an in _LLONG_NAMES and bn in _LONG_NAMES):
+        return False
+    if (an in _ULONG_NAMES and bn in _ULLONG_NAMES) or (an in _ULLONG_NAMES and bn in _ULONG_NAMES):
+        return False
+    return True
+
+
+def _c11_decl_node_compatible(a: CTypeNode, b: CTypeNode) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, CBaseTypeNode) and isinstance(b, CBaseTypeNode):
+        return _c11_base_compatible(a, b)
+    if isinstance(a, CPtrNode) and isinstance(b, CPtrNode):
+        if (
+            a.is_const != b.is_const
+            or a.is_volatile != b.is_volatile
+            or a.is_restrict != b.is_restrict
+            or a.address_space != b.address_space
+        ):
+            return False
+        return _c11_decl_node_compatible(a.inner, b.inner)
+    if isinstance(a, CArrayNode) and isinstance(b, CArrayNode):
+        if a.length is not None and b.length is not None and a.length != b.length:
+            return False
+        return _c11_decl_node_compatible(a.inner, b.inner)
+    if isinstance(a, CFuncNode) and isinstance(b, CFuncNode):
+        if a.is_variadic != b.is_variadic or len(a.params) != len(b.params):
+            return False
+        if not _c11_decl_node_compatible(a.ret, b.ret):
+            return False
+        for pa, pb in zip(a.params, b.params):
+            # C11 §6.7.6.3p15: top-level qualifiers on parameters do not affect compatibility.
+            if not _c11_decl_node_compatible(
+                _c11_strip_top_quals(pa._ensure_declarator()),
+                _c11_strip_top_quals(pb._ensure_declarator()),
+            ):
+                return False
+        return True
+    return False
+
+
+def _c11_types_compatible(a: CType, b: CType) -> bool:
+    """Return True iff two `CType` objects are compatible under C11 §6.2.7 / §6.5.1.1."""
+    return _c11_decl_node_compatible(a._ensure_declarator(), b._ensure_declarator())
+
+
+def _c11_int_lit_type(lit: CIntLit) -> CType:
+    """Compute exact C11 integer type for an integer literal (LP64)."""
+    suf = lit.suffix.lower()
+    has_u = "u" in suf
+    has_ll = "ll" in suf
+    has_l = (not has_ll) and ("l" in suf)
+    val = lit.value
+    if has_ll:
+        if not has_u and lit.base != 10 and val > 0x7FFFFFFFFFFFFFFF:
+            return CType.prim("u64", c_name="unsigned long long")
+        return CType.prim("u64" if has_u else "i64", c_name="unsigned long long" if has_u else "long long")
+    if has_l:
+        if not has_u and lit.base != 10 and val > 0x7FFFFFFFFFFFFFFF:
+            return CType.prim("u64", c_name="unsigned long")
+        return CType.prim("u64" if has_u else "i64", c_name="unsigned long" if has_u else "long")
+    if has_u:
+        if val <= 0xFFFFFFFF:
+            return CType.prim("u32", c_name="unsigned int")
+        return CType.prim("u64", c_name="unsigned long")
+    if val <= 0x7FFFFFFF:
+        return CType.prim("i32", c_name="int")
+    if lit.base != 10 and val <= 0xFFFFFFFF:
+        return CType.prim("u32", c_name="unsigned int")
+    if lit.base != 10 and val > 0x7FFFFFFFFFFFFFFF:
+        return CType.prim("u64", c_name="unsigned long")
+    return CType.prim("i64", c_name="long")
+
+
+def _c11_int_rank(ty: CType) -> int:
+    an = _normalize_c_type_name(ty.c_name)
+    if ty.kind == "bool":
+        return 1
+    if ty.kind in ("i8", "u8"):
+        return 2
+    if ty.kind in ("i16", "u16"):
+        return 3
+    if ty.kind in ("i32", "u32", "enum"):
+        return 4
+    if ty.kind in ("i64", "u64", "usize", "isize"):
+        if an in _LLONG_NAMES or an in _ULLONG_NAMES:
+            return 6
+        return 5
+    if ty.kind in ("i128", "u128"):
+        return 7
+    return 0
+
+
+def _c11_int_promote(ty: CType) -> CType:
+    if ty.is_integer and ty.bit_width < 32:
+        return CType.prim("i32", c_name="int")
+    if ty.kind == "bool" and not ty.is_pointer and not ty.is_array:
+        return CType.prim("i32", c_name="int")
+    if ty.kind == "enum" and not ty.is_pointer and not ty.is_array:
+        return CType.prim("i32", c_name="int")
+    return ty
+
+
+def _c11_usual_arith_type(left: CType, right: CType) -> CType:
+    """Apply C11 §6.3.1.8 usual arithmetic conversions on lvalue-converted types."""
+    l = _c11_lvalue_convert(left)
+    r = _c11_lvalue_convert(right)
+    if l.is_float or r.is_float:
+        if l.kind == "f64" or r.kind == "f64":
+            return CType.prim("f64", c_name="double")
+        return CType.prim("f32", c_name="float")
+    l = _c11_int_promote(l)
+    r = _c11_int_promote(r)
+    if _c11_types_compatible(l, r):
+        return l
+    l_uns = l.is_unsigned
+    r_uns = r.is_unsigned
+    lr = _c11_int_rank(l)
+    rr = _c11_int_rank(r)
+    if l_uns == r_uns:
+        return l if lr >= rr else r
+    uns_t, sig_t, ur, sr = (l, r, lr, rr) if l_uns else (r, l, rr, lr)
+    if ur >= sr:
+        return uns_t
+    if sig_t.bit_width > uns_t.bit_width:
+        return sig_t
+    # C11 §6.3.1.8: unsigned type corresponding to the signed operand's type (preserves `long long` rank).
+    sig_cn = _normalize_c_type_name(sig_t.c_name)
+    if sig_cn in _LLONG_NAMES:
+        return CType.prim("u64", c_name="unsigned long long")
+    return CType.prim("u64" if sig_t.bit_width >= 64 else "u32", c_name="unsigned long" if sig_t.bit_width >= 64 else "unsigned int")
 
 
 # ---------------------------------------------------------------------------
@@ -2158,7 +2838,7 @@ _BINOP_PREC: Dict[str, int] = {
     "%": 10,
 }
 _TYPEOF_KWS = {"typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"}
-_ADDR_SPACE_KWS = {"__seg_gs", "__seg_fs", "__user", "__iomem", "__rcu"}
+_ADDR_SPACE_KWS = {"__seg_gs", "__seg_fs", "__iomem", "__rcu"}
 _COM_CALLCONV_MACROS = {
     "STDMETHODCALLTYPE",
     "WINAPI",
@@ -2269,6 +2949,9 @@ class _CParser:
         self.scopes: List[Dict[str, Optional[CType]]] = [base_td]
         self.var_type_scopes: List[Dict[str, CType]] = [{}]
         self.const_env: Dict[str, int] = dict(const_env) if const_env else {}
+        self.const_env_scopes: List[List[Tuple[str, bool, int]]] = [[]]
+        self.local_const_scopes: List[Set[str]] = [set()]
+        self._nested_cases_stack: List[List[CCase]] = []
 
         # Collected top-level declarations
         self.typedefs: List[CTypedefDecl] = []
@@ -2326,11 +3009,38 @@ class _CParser:
     def push_scope(self) -> None:
         self.scopes.append({})
         self.var_type_scopes.append({})
+        self.const_env_scopes.append([])
+        self.local_const_scopes.append(set())
 
     def pop_scope(self) -> None:
         if len(self.scopes) > 1:
             self.scopes.pop()
             self.var_type_scopes.pop()
+            undo = self.const_env_scopes.pop()
+            for name, had_prev, prev_val in reversed(undo):
+                if had_prev:
+                    self.const_env[name] = prev_val
+                else:
+                    self.const_env.pop(name, None)
+            self.local_const_scopes.pop()
+
+    def _set_const(self, name: str, val: int) -> None:
+        if len(self.const_env_scopes) > 1:
+            had_prev = name in self.const_env
+            prev_val = self.const_env.get(name, 0)
+            self.const_env_scopes[-1].append((name, had_prev, prev_val))
+            self.local_const_scopes[-1].add(name)
+            # Shadow any outer typedef of the same name in inner block scopes
+            self.scopes[-1][name] = None
+        self.const_env[name] = val
+
+    def _is_shadowed_by_local_const(self, name: str) -> bool:
+        if len(self.local_const_scopes) <= 1:
+            return False
+        for s in reversed(self.local_const_scopes[1:]):
+            if name in s:
+                return True
+        return False
 
     def register_typedef(self, name: str, ctype: CType) -> None:
         self.scopes[-1][name] = ctype
@@ -2462,6 +3172,18 @@ class _CParser:
         while True:
             tok = self.cur
             kind = tok.kind
+            if kind == "OP" and tok.value == "[" and self.peek(1).kind == "OP" and self.peek(1).value == "[":
+                # C23 `[[nodiscard]]`, `[[maybe_unused]]`, `[[gnu::unused]]` attribute specifier
+                self.advance()  # '['
+                self.advance()  # '['
+                depth = 2
+                while depth > 0 and self.cur.kind != "EOF":
+                    if self.cur.kind == "OP" and self.cur.value == "[":
+                        depth += 1
+                    elif self.cur.kind == "OP" and self.cur.value == "]":
+                        depth -= 1
+                    self.advance()
+                continue
             if kind != "KW" and kind != "IDENT":
                 break
             val = tok.value
@@ -2478,8 +3200,13 @@ class _CParser:
                         continue
                     self._restore(saved_sec)
                 if in_decl and val == "alignas" and self.peek(1).kind == "OP" and self.peek(1).value == "(":
+                    saved_al = self.pos
                     self.advance()
                     self._skip_balanced_parens()
+                    after_al = self.cur
+                    if after_al.kind == "OP" and after_al.value in ("{", ";", ",", ":"):
+                        self._restore(saved_al)
+                        break
                     continue
                 if in_decl and val in _LINUX_PAREN_ATTRS and not self.is_typedef_name(val):
                     nxt = self.peek(1)
@@ -2491,8 +3218,10 @@ class _CParser:
                         self.advance()
                         continue
                 if in_decl and val in _LINUX_BARE_ATTRS and not self.is_typedef_name(val):
-                    self.advance()
-                    continue
+                    nxt = self.peek(1)
+                    if not (nxt.kind == "OP" and nxt.value in ("(", "=", ";", ",", ":")):
+                        self.advance()
+                        continue
                 break
             if val in _DECL_NON_ASM_DECORATOR_KWS:
                 self.advance()
@@ -2555,6 +3284,37 @@ class _CParser:
             "_sized_by_be",
         ))
 
+    def _skip_struct_closing_attrs(self, *, is_typedef_ctx: bool) -> None:
+        """Skip GNU/alignment attribute macros right after `}` of a struct/union body
+        without ever swallowing an ALL_CAPS typedef or declarator name."""
+        self._skip_gnu_junk()
+        while True:
+            tok = self.cur
+            nxt = self.peek(1)
+            if (
+                (self._is_counted_by_attr_ident(tok) or self._is_macro_prefix_ident(tok))
+                and nxt.kind == "OP"
+                and nxt.value == "("
+            ):
+                self.advance()
+                self._skip_balanced_parens()
+                self._skip_gnu_junk()
+                continue
+            if (
+                not is_typedef_ctx
+                and self._is_macro_prefix_ident(tok)
+                and tok.value.startswith("__")
+                and (
+                    (nxt.kind == "OP" and nxt.value == ";")
+                    or nxt.kind == "IDENT"
+                    or (nxt.kind == "OP" and nxt.value == "*")
+                )
+            ):
+                self.advance()
+                self._skip_gnu_junk()
+                continue
+            break
+
     def _skip_trailing_attr_macros(
         self,
         *,
@@ -2563,7 +3323,22 @@ class _CParser:
     ) -> None:
         """Skip chained trailing ALL_CAPS, Linux/glibc, or `*_counted_by(...)` attribute macros."""
         self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
-        while self._is_macro_prefix_ident(self.cur) or self._is_counted_by_attr_ident(self.cur):
+        while (
+            self._is_macro_prefix_ident(self.cur)
+            or self._is_counted_by_attr_ident(self.cur)
+            or (
+                self.cur.kind == "IDENT"
+                and self.cur.value in _LINUX_BARE_ATTRS
+                and not self.is_typedef_name(self.cur.value)
+            )
+            or (
+                self.cur.kind == "IDENT"
+                and self.cur.value in _LINUX_PAREN_ATTRS
+                and not self.is_typedef_name(self.cur.value)
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "("
+            )
+        ):
             nxt = self.peek(1)
             if nxt.kind == "OP" and nxt.value in (";", ",", "{", "=", ")", ":"):
                 self.advance()
@@ -2572,6 +3347,10 @@ class _CParser:
             if nxt.kind == "OP" and nxt.value == "(":
                 self.advance()
                 self._skip_balanced_parens()
+                self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
+                continue
+            if self.cur.value in _LINUX_BARE_ATTRS:
+                self.advance()
                 self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
                 continue
             if self._is_macro_prefix_ident(self.cur) and (
@@ -2606,12 +3385,15 @@ class _CParser:
         """True when `tok` decorates a declaration instead of naming its type."""
         if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
             return False
-        if tok.value in _ALIGNED_DECL_MACROS:
+        if tok.value in _ALIGNED_DECL_MACROS or tok.value == "__user":
             return False
         if self._is_counted_by_attr_ident(tok) and nxt.kind == "OP" and nxt.value == "(":
             return True
         if tok.value in _COM_CALLCONV_MACROS:
-            return True
+            return (
+                nxt.kind in ("KW", "IDENT")
+                or (nxt.kind == "OP" and nxt.value == "*")
+            )
         if not has_type and nxt.kind == "IDENT" and nxt.value in _COM_CALLCONV_MACROS and not self.is_typedef_name(nxt.value):
             return False
         if nxt.kind == "KW" and (
@@ -2666,8 +3448,16 @@ class _CParser:
                 self._skip_balanced_parens()
                 continue
             if tok.kind == "IDENT" and tok.value in _COM_CALLCONV_MACROS and not self.is_typedef_name(tok.value):
-                self.advance()
-                continue
+                if (
+                    (nxt.kind == "OP" and nxt.value == "*")
+                    or (
+                        before_ident
+                        and (nxt.kind == "IDENT" or (nxt.kind == "KW" and nxt.value in _QUAL_KWS))
+                    )
+                ):
+                    self.advance()
+                    continue
+                return
             if self._is_macro_prefix_ident(tok) and (
                 (nxt.kind == "OP" and (nxt.value == "*" or (not before_ident and nxt.value == ")")))
                 or (
@@ -2757,9 +3547,15 @@ class _CParser:
             # A label `IDENT :` is never a declaration even if IDENT matches a typedef name!
             if nxt.kind == "OP" and nxt.value == ":":
                 res = False
-            elif tok.value == "alignas" and nxt.kind == "OP" and nxt.value == "(":
+            elif self._is_user_addr_space_spec_pos():
                 res = True
-            elif self.is_typedef_name(tok.value):
+            elif tok.value == "alignas" and nxt.kind == "OP" and nxt.value == "(":
+                self.advance()
+                self._skip_balanced_parens()
+                after_al = self.cur
+                if after_al.kind == "KW" or after_al.kind == "IDENT" or (after_al.kind == "OP" and after_al.value == "*"):
+                    res = True
+            elif self.is_typedef_name(tok.value) and not self._is_shadowed_by_local_const(tok.value):
                 if nxt.kind == "OP" and nxt.value in (
                     ".", "->", "[", "++", "--", "=", "+=", "-=", "*=", "/=", "%=",
                     "&=", "|=", "^=", "<<=", ">>=", "?", ",", ";", "==", "!=", "<",
@@ -2771,6 +3567,7 @@ class _CParser:
                     res = True
             elif self._is_macro_prefix_ident(tok) and nxt.kind == "OP" and nxt.value == "(":
                 # Parameterized ALL_CAPS decl prefix macro: `ZC_NUMA_ALIGNAS(16) uint8_t buf[64];`
+                has_nonempty_args = not (self.peek(2).kind == "OP" and self.peek(2).value == ")")
                 self.advance()
                 self._skip_balanced_parens()
                 self._skip_gnu_junk()
@@ -2784,9 +3581,14 @@ class _CParser:
                     or after.value in ("_Static_assert", "static_assert", "_Alignas")
                 ):
                     res = True
-                elif after.kind == "OP" and after.value == "*":
+                elif after.kind == "OP" and after.value == "*" and has_nonempty_args:
                     # Type-constructor macro pointer decl: `STACK_OF(X509_ATTRIBUTE) *sk;`
-                    res = True
+                    after_star = self.peek(1)
+                    if after_star.kind == "IDENT" and self._is_known_value_ident(after_star.value):
+                        t_after = self.peek(2)
+                        res = t_after.kind == "OP" and t_after.value in ("=", ",")
+                    else:
+                        res = True
                 elif after.kind == "IDENT" and (
                     self.is_typedef_name(after.value)
                     or (after.value == "alignas" and self.peek(1).kind == "OP" and self.peek(1).value == "(")
@@ -2880,13 +3682,49 @@ class _CParser:
         self._restore(saved)
         return res
 
+    def _is_user_addr_space_spec_pos(self, offset: int = 0) -> bool:
+        """Return True iff IDENT `__user` at `offset` is a Linux sparse address-space qualifier."""
+        tok = self.peek(offset)
+        if tok.kind != "IDENT" or tok.value != "__user" or self.is_typedef_name("__user"):
+            return False
+        nxt = self.peek(offset + 1)
+        if nxt.kind == "OP" and nxt.value == "*":
+            if any("__user" in scope for scope in self.var_type_scopes[1:]):
+                return False
+            if any(gv.name == "__user" for gv in self.globals):
+                return False
+            return True
+        if nxt.kind == "OP" and nxt.value == "(" and self.peek(offset + 2).kind == "OP" and self.peek(offset + 2).value == "*":
+            return True
+        if nxt.kind == "KW" and (nxt.value in _QUAL_KWS or nxt.value in _TYPE_SPEC_KWS or nxt.value in _TYPEOF_KWS):
+            return True
+        if nxt.kind == "IDENT" and self.is_typedef_name(nxt.value):
+            return True
+        return False
+
+    def _is_user_addr_space_ptr_pos(self, offset: int = 0) -> bool:
+        """Return True iff IDENT `__user` immediately after `*` qualifies the pointer level."""
+        tok = self.peek(offset)
+        if tok.kind != "IDENT" or tok.value != "__user" or self.is_typedef_name("__user"):
+            return False
+        nxt = self.peek(offset + 1)
+        if nxt.kind == "OP" and nxt.value == "*":
+            return True
+        if nxt.kind == "OP" and nxt.value == "(" and self.peek(offset + 2).kind == "OP" and self.peek(offset + 2).value == "*":
+            return True
+        if nxt.kind == "KW" and nxt.value in _QUAL_KWS:
+            return True
+        if nxt.kind == "IDENT":
+            return True
+        return False
+
     def _is_type_name_start(self) -> bool:
         """Return True if current token can begin a C type-name (inside cast or sizeof)."""
         tok = self.cur
         if tok.kind == "KW":
             return tok.value in _QUAL_KWS or tok.value in _TYPE_SPEC_KWS or tok.value in _TYPEOF_KWS
         if tok.kind == "IDENT":
-            return self.is_typedef_name(tok.value)
+            return self.is_typedef_name(tok.value) or self._is_user_addr_space_spec_pos()
         return False
 
     # --- Top-Level Translation Unit -----------------------------------------
@@ -3186,6 +4024,8 @@ class _CParser:
                     link_section=decl_link_section,
                 )
             )
+            if name:
+                self.var_type_scopes[0].setdefault(name, final_type)
             return
 
         # Otherwise: typedefs, function prototypes, or global variable declarations (possibly comma-separated)
@@ -3275,8 +4115,6 @@ class _CParser:
             specs.anon_struct_fields is not None
             and final_type.kind == "struct"
             and final_type.name is None
-            and final_type.ptr_depth == 0
-            and not final_type.array_dims
         ):
             self.structs.append(
                 CStructDecl(
@@ -3287,17 +4125,39 @@ class _CParser:
                     span=self._span(span_tok),
                 )
             )
-            promoted = CType.struct(td_name, is_const=final_type.is_const, c_name=td_name)
-            specs.base_type = promoted
+            promoted_base = CType.struct(
+                td_name,
+                is_const=specs.base_type.is_const,
+                address_space=specs.base_type.address_space,
+                c_name=td_name,
+            )
+            if specs.base_type.is_volatile:
+                promoted_base = promoted_base.with_qualifiers(is_volatile=True)
+            specs.base_type = promoted_base
             specs.anon_struct_fields = None
-            return promoted
+            return CType(
+                kind="struct",
+                bit_width=final_type.bit_width,
+                is_signed=final_type.is_signed,
+                ptr_depth=final_type.ptr_depth,
+                is_const=final_type.is_const,
+                is_restrict=final_type.is_restrict,
+                is_volatile=final_type.is_volatile,
+                ptr_const=final_type.ptr_const,
+                ptr_restrict=final_type.ptr_restrict,
+                ptr_volatile=final_type.ptr_volatile,
+                array_dims=final_type.array_dims,
+                name=td_name,
+                c_name=td_name,
+                address_space=final_type.address_space,
+                ptr_address_space=final_type.ptr_address_space,
+                declarator=rename_declarator_base(final_type.declarator, name=td_name, c_name=td_name),
+            )
 
         if (
             specs.anon_union_fields is not None
             and final_type.kind == "union"
             and final_type.name is None
-            and final_type.ptr_depth == 0
-            and not final_type.array_dims
         ):
             self.unions.append(
                 CUnionDecl(
@@ -3308,17 +4168,32 @@ class _CParser:
                     span=self._span(span_tok),
                 )
             )
-            promoted = CType.union(td_name, is_const=final_type.is_const, c_name=td_name)
-            specs.base_type = promoted
+            promoted_base = CType.union(td_name, is_const=specs.base_type.is_const, c_name=td_name)
+            specs.base_type = promoted_base
             specs.anon_union_fields = None
-            return promoted
+            return CType(
+                kind="union",
+                bit_width=final_type.bit_width,
+                is_signed=final_type.is_signed,
+                ptr_depth=final_type.ptr_depth,
+                is_const=final_type.is_const,
+                is_restrict=final_type.is_restrict,
+                is_volatile=final_type.is_volatile,
+                ptr_const=final_type.ptr_const,
+                ptr_restrict=final_type.ptr_restrict,
+                ptr_volatile=final_type.ptr_volatile,
+                array_dims=final_type.array_dims,
+                name=td_name,
+                c_name=td_name,
+                address_space=final_type.address_space,
+                ptr_address_space=final_type.ptr_address_space,
+                declarator=rename_declarator_base(final_type.declarator, name=td_name, c_name=td_name),
+            )
 
         if (
             specs.anon_enum_items is not None
             and final_type.kind == "enum"
             and final_type.name is None
-            and final_type.ptr_depth == 0
-            and not final_type.array_dims
         ):
             self.enums.append(
                 CEnumDecl(
@@ -3328,10 +4203,27 @@ class _CParser:
                     span=self._span(span_tok),
                 )
             )
-            promoted = CType.enum(td_name, is_const=final_type.is_const, c_name=td_name)
-            specs.base_type = promoted
+            promoted_base = CType.enum(td_name, is_const=specs.base_type.is_const, c_name=td_name)
+            specs.base_type = promoted_base
             specs.anon_enum_items = None
-            return promoted
+            return CType(
+                kind="enum",
+                bit_width=final_type.bit_width,
+                is_signed=final_type.is_signed,
+                ptr_depth=final_type.ptr_depth,
+                is_const=final_type.is_const,
+                is_restrict=final_type.is_restrict,
+                is_volatile=final_type.is_volatile,
+                ptr_const=final_type.ptr_const,
+                ptr_restrict=final_type.ptr_restrict,
+                ptr_volatile=final_type.ptr_volatile,
+                array_dims=final_type.array_dims,
+                name=td_name,
+                c_name=td_name,
+                address_space=final_type.address_space,
+                ptr_address_space=final_type.ptr_address_space,
+                declarator=rename_declarator_base(final_type.declarator, name=td_name, c_name=td_name),
+            )
 
         if final_type.kind == "fn_ptr" and final_type.name is None:
             return CType(
@@ -3344,12 +4236,16 @@ class _CParser:
                 is_volatile=final_type.is_volatile,
                 ptr_const=final_type.ptr_const,
                 ptr_restrict=final_type.ptr_restrict,
+                ptr_volatile=final_type.ptr_volatile,
                 array_dims=final_type.array_dims,
                 name=td_name,
                 params=final_type.params,
                 ret=final_type.ret,
                 is_variadic=final_type.is_variadic,
                 c_name=td_name,
+                address_space=final_type.address_space,
+                ptr_address_space=final_type.ptr_address_space,
+                declarator=final_type.declarator,
             )
 
         return CType(
@@ -3362,6 +4258,7 @@ class _CParser:
             is_volatile=final_type.is_volatile,
             ptr_const=final_type.ptr_const,
             ptr_restrict=final_type.ptr_restrict,
+            ptr_volatile=final_type.ptr_volatile,
             array_dims=final_type.array_dims,
             name=final_type.name,
             inline_fields=final_type.inline_fields,
@@ -3369,6 +4266,10 @@ class _CParser:
             ret=final_type.ret,
             is_variadic=final_type.is_variadic,
             c_name=td_name,
+            typeof_expr=final_type.typeof_expr,
+            address_space=final_type.address_space,
+            ptr_address_space=final_type.ptr_address_space,
+            declarator=rename_declarator_base(final_type.declarator, c_name=td_name, keep_existing_name=True),
         )
 
     # --- Declaration Specifiers ---------------------------------------------
@@ -3494,6 +4395,16 @@ class _CParser:
                     self.advance()
                     continue
                 break
+
+            # Contextual Linux sparse address-space qualifier `__user` (when not a variable name)
+            if (
+                tok.kind == "IDENT"
+                and tok.value == "__user"
+                and self._is_user_addr_space_spec_pos()
+            ):
+                address_space = "__user"
+                self.advance()
+                continue
 
             # Typedef name ONLY if no type specifier has been seen yet!
             if tok.kind == "IDENT" and resolved_type is None and not spec_words:
@@ -3723,7 +4634,7 @@ class _CParser:
                         self._restore(saved_m)
                 field_list.extend(self._parse_struct_field_decl())
             self.expect("OP", "}")
-            self._skip_trailing_attr_macros()
+            self._skip_struct_closing_attrs(is_typedef_ctx=is_typedef_ctx)
             fields = tuple(field_list)
 
             if tag is not None:
@@ -3866,6 +4777,12 @@ class _CParser:
             tag = self.advance().value
             self._skip_gnu_junk()
 
+        # C23 fixed underlying type: `enum E : unsigned char { ... }`
+        if self.match("OP", ":"):
+            self._skip_gnu_junk()
+            self._parse_decl_specifiers(is_top_level=False)
+            self._skip_gnu_junk()
+
         items: Optional[Tuple[CEnumItem, ...]] = None
         defined = False
         if self.match("OP", "{"):
@@ -3882,7 +4799,7 @@ class _CParser:
                     ev = _eval_const_int_expr(val_expr, self.const_env)
                     resolved_val = ev[0] if ev is not None else None
                 if resolved_val is not None:
-                    self.const_env[it_tok.value] = resolved_val
+                    self._set_const(it_tok.value, resolved_val)
                     next_val = resolved_val + 1
                 else:
                     next_val = None
@@ -3991,6 +4908,13 @@ class _CParser:
                 elif self.cur.kind == "KW" and self.cur.value in _ADDR_SPACE_KWS:
                     p_address_space = self.cur.value
                     self.advance()
+                elif (
+                    self.cur.kind == "IDENT"
+                    and self.cur.value == "__user"
+                    and self._is_user_addr_space_ptr_pos()
+                ):
+                    p_address_space = "__user"
+                    self.advance()
                 elif self.cur.kind == "KW" and self.cur.value in (
                     "_Nullable",
                     "_Nonnull",
@@ -4022,9 +4946,9 @@ class _CParser:
             # Distinguish grouped nested declarator `(*fn)` / `(*arr[4])` from abstract fn param list `(int, void *)`
             if self._is_grouped_declarator_paren(allow_abstract=allow_abstract):
                 self.advance()  # '('
-                self._skip_declarator_convention_macros()
+                self._skip_declarator_convention_macros(before_ident=not allow_abstract)
                 inner_name, inner_mods, inner_kr = self._parse_declarator_mods(
-                    allow_abstract=allow_abstract, allow_kr=False, section_out=section_out
+                    allow_abstract=allow_abstract, allow_kr=allow_kr, section_out=section_out
                 )
                 self.expect("OP", ")")
         elif self.cur.kind == "IDENT":
@@ -4036,9 +4960,11 @@ class _CParser:
                 and self.cur.value == "("
             ):
                 # Macro-constructed declarator name: `const CodedBitstreamType CBS_FUNC(type_apv) = { ... };`
+                # Restrict strictly to `=` / `[` so ALL_CAPS prototypes (`int FOO(int x);`) and
+                # typedefs (`typedef int MY_FN(int);`) keep their parameter lists intact.
                 saved_mn = self.pos
                 self._skip_balanced_parens()
-                if self.cur.kind == "OP" and self.cur.value in ("=", ";", ",", "["):
+                if self.cur.kind == "OP" and self.cur.value in ("=", "["):
                     pass
                 else:
                     self._restore(saved_mn)
@@ -4081,10 +5007,11 @@ class _CParser:
             else:
                 break
 
-        # Combine outermost -> innermost: ptr_mods, then suffix_mods, then inner_mods
+        # Combine base-to-identifier: ptr_mods, then reversed suffix_mods (so `[2][3]` wraps
+        # `[3]` inside `[2]`, matching C11 inside-out array semantics), then inner_mods.
         combined: List[_DeclMod] = []
         combined.extend(ptr_mods)
-        combined.extend(suffix_mods)
+        combined.extend(reversed(suffix_mods))
         combined.extend(inner_mods)
         return (inner_name, combined, is_kr)
 
@@ -4136,6 +5063,14 @@ class _CParser:
         after_rparen = self.pos
         self._skip_trailing_attr_macros()
         is_kr_def = (self.cur.kind == "OP" and self.cur.value == "{") or self._is_decl_start()
+        if not is_kr_def and self.cur.kind == "OP" and self.cur.value == ")":
+            # K&R function returning a function pointer: `int (*kr(a))(int) int a; { ... }`
+            while self.cur.kind == "OP" and self.cur.value == ")":
+                self.advance()
+                while self.cur.kind == "OP" and self.cur.value == "(":
+                    self._skip_balanced_parens()
+                self._skip_trailing_attr_macros()
+            is_kr_def = (self.cur.kind == "OP" and self.cur.value == "{") or self._is_decl_start()
         if not is_kr_def:
             self._restore(saved)
             return None
@@ -4167,7 +5102,7 @@ class _CParser:
             return ((), False, False)
 
         # COM `THIS` / `THIS_` parameter prefix macros
-        if self.cur.kind == "IDENT" and self.cur.value in ("THIS", "THIS_"):
+        if self.cur.kind == "IDENT" and self.cur.value in ("THIS", "THIS_") and not self.is_typedef_name(self.cur.value):
             this_tok = self.advance()
             this_ty = CType.prim("void", ptr_depth=1, c_name="void *")
             params.append(CParam(name=this_tok.value, type=this_ty, span=self._span(this_tok)))
@@ -4246,7 +5181,7 @@ class _CParser:
             self._skip_gnu_junk()
             after_open = self.pos
             # Skip leading qualifiers to detect qualified unknown ptr casts like `(volatile LONG64 *)&a->v`
-            while self.cur.kind == "KW" and self.cur.value in _QUAL_KWS:
+            while (self.cur.kind == "KW" and self.cur.value in _QUAL_KWS) or self._is_user_addr_space_spec_pos():
                 self.advance()
                 self._skip_gnu_junk()
             is_unknown_ptr_cast = (
@@ -4266,7 +5201,19 @@ class _CParser:
                                 and self.peek(3).value == "*"
                             )
                             or (self.peek(2).kind == "KW" and self.peek(2).value in _QUAL_KWS)
+                            or self._is_user_addr_space_ptr_pos(2)
                         )
+                    )
+                    or (
+                        self.peek(1).kind == "KW"
+                        and self.peek(1).value in _QUAL_KWS
+                        and self.peek(2).kind == "OP"
+                        and self.peek(2).value == "*"
+                    )
+                    or (
+                        self._is_user_addr_space_spec_pos(1)
+                        and self.peek(2).kind == "OP"
+                        and self.peek(2).value == "*"
                     )
                     or (
                         self.peek(1).kind == "OP"
@@ -4331,8 +5278,12 @@ class _CParser:
                             is_unknown_scalar_cast = True
                     self._restore(probe)
             if not self._is_type_name_start() and not is_unknown_ptr_cast and not is_unknown_scalar_cast:
-                self._restore(saved)
-                return None
+                # C23 compound-literal storage class specifiers: `(static const int[]){1, 2, 3}`
+                if self.cur.kind == "KW" and self.cur.value in ("static", "constexpr", "thread_local", "register"):
+                    pass
+                else:
+                    self._restore(saved)
+                    return None
             specs = self._parse_decl_specifiers(
                 is_top_level=False,
                 allow_unknown_ptr_typedef=is_unknown_ptr_cast,
@@ -4505,14 +5456,23 @@ class _CParser:
                 if self.match("OP", "="):
                     init_expr = self._parse_initializer()
                     self._skip_gnu_junk()
-                self.register_local_var(name, ftype)
+                decl_type = ftype
+                if fn_params is not None:
+                    decl_type = CType.fn_ptr(
+                        ret=ftype,
+                        params=tuple(p.type for p in fn_params),
+                        is_variadic=fn_var,
+                        ptr_depth=0,
+                        c_name=name,
+                    )
+                self.register_local_var(name, decl_type)
                 decls.append(
                     CVarDecl(
                         name=name,
-                        type=ftype,
+                        type=decl_type,
                         init=init_expr,
                         is_static=specs.is_static,
-                        is_const=specs.is_const or ftype.is_const,
+                        is_const=specs.is_const or decl_type.is_const,
                         is_register=specs.is_register,
                         asm_reg=decl_asm_reg[-1] if (specs.is_register and decl_asm_reg) else None,
                         span=self._span(start_tok),
@@ -4578,7 +5538,7 @@ class _CParser:
             template="".join(tpl_parts),
             is_volatile=is_volatile,
             is_goto=is_goto,
-            raw_body=" ".join(raw_parts)[:240],
+            raw_body=" ".join(raw_parts),
             span=self._span(start),
         )
 
@@ -4633,30 +5593,58 @@ class _CParser:
             if tok.value == "case":
                 c_tok = self.advance()
                 c_val = self._parse_conditional_expr()
+                if self.match("OP", "..."):
+                    hi_val = self._parse_conditional_expr()
+                    c_val = CBinOp(op="...", left=c_val, right=hi_val, span=self._span(c_tok))
                 self.expect("OP", ":")
-                lbl_name = f"__case_{c_tok.line}_{c_tok.col}"
-                if isinstance(c_val, CIntLit):
-                    lbl_name = f"__case_{c_val.value}"
+                # Reserve slot before recursing so stacked `case 1: case 2:` keeps source order.
+                nested_slot: Optional[Tuple[List[CCase], int]] = None
+                if self._nested_cases_stack:
+                    cur_frame = self._nested_cases_stack[-1]
+                    nested_slot = (cur_frame, len(cur_frame))
+                    cur_frame.append(CCase(value=c_val, stmts=(), is_default=False, falls_through=True, span=self._span(c_tok)))
                 if self.cur.kind == "OP" and self.cur.value == "}":
-                    return CLabel(name=lbl_name, stmt=CEmptyStmt(span=self._span(c_tok)), span=self._span(c_tok))
-                if self._is_decl_start():
-                    decls = self._parse_local_decl()
-                    inner_c: CStmt = decls[0] if len(decls) == 1 else CBlock(stmts=tuple(decls), span=self._span(c_tok))
+                    inner_stmts_c: Tuple[CStmt, ...] = ()
+                elif self._is_decl_start():
+                    inner_stmts_c = tuple(self._parse_local_decl())
                 else:
                     inner_c = self._parse_stmt()
-                return CLabel(name=lbl_name, stmt=inner_c, span=self._span(c_tok))
+                    inner_stmts_c = () if isinstance(inner_c, CEmptyStmt) else (inner_c,)
+                case_node = CCase(
+                    value=c_val,
+                    stmts=inner_stmts_c,
+                    is_default=False,
+                    falls_through=not _stmts_terminate(inner_stmts_c),
+                    span=self._span(c_tok),
+                )
+                if nested_slot is not None:
+                    nested_slot[0][nested_slot[1]] = case_node
+                return case_node
             if tok.value == "default":
                 d_tok = self.advance()
                 self.expect("OP", ":")
-                lbl_d = f"__default_{d_tok.line}_{d_tok.col}"
+                nested_d_slot: Optional[Tuple[List[CCase], int]] = None
+                if self._nested_cases_stack:
+                    cur_d_frame = self._nested_cases_stack[-1]
+                    nested_d_slot = (cur_d_frame, len(cur_d_frame))
+                    cur_d_frame.append(CCase(value=None, stmts=(), is_default=True, falls_through=True, span=self._span(d_tok)))
                 if self.cur.kind == "OP" and self.cur.value == "}":
-                    return CLabel(name=lbl_d, stmt=CEmptyStmt(span=self._span(d_tok)), span=self._span(d_tok))
-                if self._is_decl_start():
-                    decls = self._parse_local_decl()
-                    inner_d: CStmt = decls[0] if len(decls) == 1 else CBlock(stmts=tuple(decls), span=self._span(d_tok))
+                    inner_stmts_d: Tuple[CStmt, ...] = ()
+                elif self._is_decl_start():
+                    inner_stmts_d = tuple(self._parse_local_decl())
                 else:
                     inner_d = self._parse_stmt()
-                return CLabel(name=lbl_d, stmt=inner_d, span=self._span(d_tok))
+                    inner_stmts_d = () if isinstance(inner_d, CEmptyStmt) else (inner_d,)
+                def_node = CCase(
+                    value=None,
+                    stmts=inner_stmts_d,
+                    is_default=True,
+                    falls_through=not _stmts_terminate(inner_stmts_d),
+                    span=self._span(d_tok),
+                )
+                if nested_d_slot is not None:
+                    nested_d_slot[0][nested_d_slot[1]] = def_node
+                return def_node
             if tok.value == "goto":
                 self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "*":
@@ -4791,58 +5779,83 @@ class _CParser:
         self.expect("OP", "(")
         expr = self._parse_expr()
         self.expect("OP", ")")
-        open_tok = self.expect("OP", "{")
-        self.push_scope()
-
-        raw_cases: List[Tuple[Optional[CExpr], bool, List[CStmt], _Tok]] = []
-        preamble_stmts: List[CStmt] = []
-
-        while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
-            self._skip_gnu_junk(keep_asm=True)
-            if self.cur.kind == "OP" and self.cur.value == "}":
-                break
-            if self.cur.kind == "KW" and self.cur.value == "case":
-                c_tok = self.advance()
-                val = self._parse_conditional_expr()
-                if self.match("OP", "..."):
-                    hi_val = self._parse_conditional_expr()
+        self._nested_cases_stack.append([])
+        try:
+            if not (self.cur.kind == "OP" and self.cur.value == "{"):
+                # Braceless switch statement: `switch (x) default: return 1;` / `switch (x) case 1: return 1;`
+                self.push_scope()
+                raw_cases_b: List[Tuple[Optional[CExpr], bool, List[CStmt], _Tok]] = []
+                preamble_b: List[CStmt] = []
+                if self.cur.kind == "KW" and self.cur.value == "case":
+                    c_tok = self.advance()
+                    val = self._parse_conditional_expr()
                     self.expect("OP", ":")
-                    def _const_i(e: CExpr) -> Optional[int]:
-                        if isinstance(e, CIntLit):
-                            return e.value
-                        if isinstance(e, CCharLit):
-                            return int(e.value) if isinstance(e.value, int) else (ord(e.value[0]) if e.value else 0)
-                        if isinstance(e, CUnaryOp) and e.op == "-":
-                            iv = _const_i(e.operand)
-                            return -iv if iv is not None else None
-                        return None
-                    lo_i, hi_i = _const_i(val), _const_i(hi_val)
-                    if lo_i is not None and hi_i is not None and 0 <= (hi_i - lo_i) <= 255:
-                        for kv in range(lo_i, hi_i + 1):
-                            raw_cases.append((CIntLit(value=kv, span=self._span(c_tok)), False, [], c_tok))
-                    else:
-                        raw_cases.append((val, False, [], c_tok))
-                    continue
-                self.expect("OP", ":")
-                raw_cases.append((val, False, [], c_tok))
-                continue
-            if self.cur.kind == "KW" and self.cur.value == "default":
-                d_tok = self.advance()
-                self.expect("OP", ":")
-                raw_cases.append((None, True, [], d_tok))
-                continue
-            # Regular statement or declaration inside switch arm
-            if self._is_decl_start():
-                items = self._parse_local_decl()
-            else:
-                items = [self._parse_stmt()]
-            if raw_cases:
-                raw_cases[-1][2].extend(items)
-            else:
-                preamble_stmts.extend(items)
+                    arm_stmt = self._parse_stmt()
+                    raw_cases_b.append((val, False, [arm_stmt], c_tok))
+                elif self.cur.kind == "KW" and self.cur.value == "default":
+                    d_tok = self.advance()
+                    self.expect("OP", ":")
+                    arm_stmt = self._parse_stmt()
+                    raw_cases_b.append((None, True, [arm_stmt], d_tok))
+                else:
+                    preamble_b.append(self._parse_stmt())
+                self.pop_scope()
+                nested_b = tuple(self._nested_cases_stack[-1])
+                cases_b = tuple(
+                    CCase(value=v, stmts=tuple(st), is_default=is_def, falls_through=False, span=self._span(ct))
+                    for v, is_def, st, ct in raw_cases_b
+                )
+                body_b = CBlock(stmts=tuple(preamble_b), span=self._span(start)) if preamble_b else None
+                return CSwitch(expr=expr, cases=cases_b, body=body_b, nested_cases=nested_b, span=self._span(start))
+            open_tok = self.expect("OP", "{")
+            self.push_scope()
 
-        close_tok = self.expect("OP", "}")
-        self.pop_scope()
+            raw_cases: List[Tuple[Optional[CExpr], bool, List[CStmt], _Tok]] = []
+            preamble_stmts: List[CStmt] = []
+
+            while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
+                self._skip_gnu_junk(keep_asm=True)
+                if self.cur.kind == "OP" and self.cur.value == "}":
+                    break
+                if self.cur.kind == "KW" and self.cur.value == "case":
+                    c_tok = self.advance()
+                    val = self._parse_conditional_expr()
+                    if self.match("OP", "..."):
+                        hi_val = self._parse_conditional_expr()
+                        self.expect("OP", ":")
+                        lo_ev = _eval_const_int_expr(val, self.const_env, self._lookup_var_type)
+                        hi_ev = _eval_const_int_expr(hi_val, self.const_env, self._lookup_var_type)
+                        lo_i = lo_ev[0] if lo_ev is not None else None
+                        hi_i = hi_ev[0] if hi_ev is not None else None
+                        if lo_i is not None and hi_i is not None and 0 <= (hi_i - lo_i) <= 255:
+                            for kv in range(lo_i, hi_i + 1):
+                                raw_cases.append((CIntLit(value=kv, span=self._span(c_tok)), False, [], c_tok))
+                        else:
+                            raw_cases.append((CBinOp(op="...", left=val, right=hi_val, span=self._span(c_tok)), False, [], c_tok))
+                        continue
+                    self.expect("OP", ":")
+                    raw_cases.append((val, False, [], c_tok))
+                    continue
+                if self.cur.kind == "KW" and self.cur.value == "default":
+                    d_tok = self.advance()
+                    self.expect("OP", ":")
+                    raw_cases.append((None, True, [], d_tok))
+                    continue
+                # Regular statement or declaration inside switch arm
+                if self._is_decl_start():
+                    items = self._parse_local_decl()
+                else:
+                    items = [self._parse_stmt()]
+                if raw_cases:
+                    raw_cases[-1][2].extend(items)
+                else:
+                    preamble_stmts.extend(items)
+
+            close_tok = self.expect("OP", "}")
+            self.pop_scope()
+            nested = tuple(self._nested_cases_stack[-1])
+        finally:
+            self._nested_cases_stack.pop()
 
         cases: List[CCase] = []
         num_cases = len(raw_cases)
@@ -4861,7 +5874,7 @@ class _CParser:
             )
 
         body_blk = CBlock(stmts=tuple(preamble_stmts), span=self._span(open_tok, close_tok)) if preamble_stmts else None
-        return CSwitch(expr=expr, cases=tuple(cases), body=body_blk, span=self._span(start, close_tok))
+        return CSwitch(expr=expr, cases=tuple(cases), body=body_blk, nested_cases=nested, span=self._span(start, close_tok))
 
     # --- Initializers -------------------------------------------------------
 
@@ -4930,7 +5943,10 @@ class _CParser:
                         break
             if desig_parts:
                 if not gnu_colon_desig:
-                    self.expect("OP", "=")
+                    if desig_parts[-1].endswith("]") and not (self.cur.kind == "OP" and self.cur.value == "="):
+                        pass  # GNU old-style array designator: `{ [2] 5 }`
+                    else:
+                        self.expect("OP", "=")
                 has_any_desig = True
                 designators.append("".join(desig_parts))
             else:
@@ -5043,20 +6059,27 @@ class _CParser:
             and self.cur.value == "alignof"
             and self.peek(1).kind == "OP"
             and self.peek(1).value == "("
+            and not self._is_known_value_ident("alignof")
         ):
-            self.advance()
+            op_tok = self.advance()
+            node_cls = CSizeof if op_tok.value == "sizeof" else CAlignof
             if self.cur.kind == "OP" and self.cur.value == "(":
                 ty = self._try_parse_paren_type_name()
                 if ty is not None:
-                    return CSizeof(target_type=ty, expr=None, span=self._span(start))
-                # `sizeof(expr)` (including ISO C `sizeof(arr)[0]`)
+                    if self.cur.kind == "OP" and self.cur.value == "{":
+                        # Compound literal operand without extra parens: `sizeof(struct S){1}.a`
+                        lit = self._parse_init_list(target_type=ty)
+                        expr = self._parse_postfix_tail(lit, start)
+                        return node_cls(target_type=None, expr=expr, span=self._span(start))
+                    return node_cls(target_type=ty, expr=None, span=self._span(start))
+                # `sizeof(expr)` / `_Alignof(expr)` (including ISO C `sizeof(arr)[0]`)
                 self.expect("OP", "(")
                 inner_expr = self._parse_expr()
                 self.expect("OP", ")")
                 inner_expr = self._parse_postfix_tail(inner_expr, start)
-                return CSizeof(target_type=None, expr=inner_expr, span=self._span(start))
+                return node_cls(target_type=None, expr=inner_expr, span=self._span(start))
             operand = self._parse_unary()
-            return CSizeof(target_type=None, expr=operand, span=self._span(start))
+            return node_cls(target_type=None, expr=operand, span=self._span(start))
 
         if self.cur.kind == "OP" and self.cur.value in ("++", "--"):
             op = self.advance().value
@@ -5275,8 +6298,11 @@ class _CParser:
             self.advance()
             self.expect("OP", "(")
             ctrl_expr = self._parse_assignment_expr()
+            ctrl_ty = self._infer_expr_type(ctrl_expr)
+            ctrl_conv = _c11_lvalue_convert(ctrl_ty) if ctrl_ty is not None else None
             default_expr: Optional[CExpr] = None
             first_expr: Optional[CExpr] = None
+            matched_expr: Optional[CExpr] = None
             while self.match("OP", ","):
                 self._skip_gnu_junk()
                 if self.cur.kind == "KW" and self.cur.value == "default":
@@ -5285,12 +6311,16 @@ class _CParser:
                     default_expr = self._parse_assignment_expr()
                 else:
                     # Parse C11 association type-name up to `:`
-                    _ = self._parse_abstract_type_name()
+                    arm_ty = self._parse_abstract_type_name()
                     self.expect("OP", ":")
                     arm_expr = self._parse_assignment_expr()
                     if first_expr is None:
                         first_expr = arm_expr
+                    if matched_expr is None and ctrl_conv is not None and _c11_types_compatible(ctrl_conv, arm_ty):
+                        matched_expr = arm_expr
             self.expect("OP", ")")
+            if matched_expr is not None:
+                return matched_expr
             return default_expr if default_expr is not None else (first_expr if first_expr is not None else ctrl_expr)
         if tok.kind == "IDENT":
             # Support `<inttypes.h>` format macros, `#define` string macros, and UPPER_CASE string
@@ -5338,8 +6368,10 @@ class _CParser:
                         self.expect("OP", "]")
                         if isinstance(idx_expr, CIntLit):
                             fld_parts.append(f"[{idx_expr.value}]")
+                        elif isinstance(idx_expr, CIdent):
+                            fld_parts.append(f"[{idx_expr.name}]")
                         else:
-                            fld_parts.append("[0]")
+                            fld_parts.append("[?]")
                     else:
                         break
                 self.expect("OP", ")")
@@ -5454,6 +6486,190 @@ class _CParser:
         return CStrLit(value="".join(parts), raw="".join(raw_parts), span=self._span(start))
 
 
+    def _lookup_field_type(self, agg_ty: CType, field_name: str) -> Optional[CType]:
+        fields: Optional[Tuple[CField, ...]] = agg_ty.inline_fields if agg_ty.inline_fields else None
+        if not fields and agg_ty.name:
+            if agg_ty.kind == "struct":
+                for st in reversed(self.structs):
+                    if st.name == agg_ty.name and not st.is_forward:
+                        fields = st.fields
+                        break
+            elif agg_ty.kind == "union":
+                for un in reversed(self.unions):
+                    if un.name == agg_ty.name and not un.is_forward:
+                        fields = un.fields
+                        break
+        if not fields:
+            return None
+        for f in fields:
+            if f.name == field_name:
+                return f.type
+            if f.is_anonymous and f.type.kind in ("struct", "union"):
+                sub = self._lookup_field_type(f.type, field_name)
+                if sub is not None:
+                    return sub
+        return None
+
+    def _infer_expr_type(self, expr: CExpr) -> Optional[CType]:
+        """Infer the C11 static type of an expression for `_Generic` association matching."""
+        if isinstance(expr, CIntLit):
+            return _c11_int_lit_type(expr)
+        if isinstance(expr, CFloatLit):
+            return CType.prim("f32", c_name="float") if expr.is_f32 else CType.prim("f64", c_name="double")
+        if isinstance(expr, CCharLit):
+            return CType.prim("i32", c_name="int")
+        if isinstance(expr, CStrLit):
+            return CType.prim("i8", c_name="char").with_array(len(expr.value) + 1)
+        if isinstance(expr, CIdent):
+            name = expr.name
+            for scope in reversed(self.var_type_scopes[1:]):
+                if name in scope:
+                    return scope[name]
+            if name in self.const_env:
+                return CType.prim("i32", c_name="int")
+            for gv in reversed(self.globals):
+                if gv.name == name:
+                    return gv.type
+            for fn in reversed(self.functions):
+                if fn.name == name:
+                    return CType.fn_ptr(
+                        ret=fn.ret_type,
+                        params=tuple(p.type for p in fn.params),
+                        is_variadic=fn.is_variadic,
+                        ptr_depth=1,
+                    )
+            return self.var_type_scopes[0].get(name)
+        if isinstance(expr, CCast):
+            return expr.target_type
+        if isinstance(expr, CInitList):
+            return expr.target_type
+        if isinstance(expr, (CSizeof, CAlignof, COffsetof)):
+            return CType.prim("u64", c_name="unsigned long")
+        if isinstance(expr, CBuiltinTypesCompatible):
+            return CType.prim("i32", c_name="int")
+        if isinstance(expr, CBuiltinChooseExpr):
+            ev = _eval_const_int_expr(expr.cond, self.const_env, self._lookup_var_type)
+            if ev is not None:
+                return self._infer_expr_type(expr.then_expr if ev[0] != 0 else expr.else_expr)
+            return self._infer_expr_type(expr.then_expr)
+        if isinstance(expr, CUnaryOp):
+            if expr.op == "!":
+                return CType.prim("i32", c_name="int")
+            sub = self._infer_expr_type(expr.operand)
+            if sub is None:
+                return None
+            if expr.op == "&":
+                return sub.with_ptr()
+            if expr.op == "*":
+                conv = _c11_lvalue_convert(sub)
+                if conv.is_pointer or isinstance(conv._ensure_declarator(), CPtrNode):
+                    try:
+                        return conv.pointee()
+                    except ValueError:
+                        return None
+                return None
+            if expr.op in ("+", "-", "~"):
+                return _c11_int_promote(_c11_lvalue_convert(sub))
+            if expr.op in ("++", "--"):
+                return _c11_lvalue_convert(sub)
+            return sub
+        if isinstance(expr, CBinOp):
+            if expr.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+                return CType.prim("i32", c_name="int")
+            lt = self._infer_expr_type(expr.left)
+            rt = self._infer_expr_type(expr.right)
+            if lt is None or rt is None:
+                return None
+            lc = _c11_lvalue_convert(lt)
+            rc = _c11_lvalue_convert(rt)
+            if lc.is_pointer and rc.is_pointer and expr.op == "-":
+                return CType.prim("i64", c_name="long")
+            if lc.is_pointer and expr.op in ("+", "-"):
+                return lc
+            if rc.is_pointer and expr.op == "+":
+                return rc
+            if expr.op in ("<<", ">>"):
+                return _c11_int_promote(lc)
+            return _c11_usual_arith_type(lc, rc)
+        if isinstance(expr, CIndex):
+            bt = self._infer_expr_type(expr.base)
+            if bt is None:
+                return None
+            bc = _c11_lvalue_convert(bt)
+            try:
+                return bc.pointee()
+            except ValueError:
+                return None
+        if isinstance(expr, CMember):
+            bt = self._infer_expr_type(expr.base)
+            if bt is None:
+                return None
+            if expr.is_arrow:
+                bc = _c11_lvalue_convert(bt)
+                try:
+                    bt = bc.pointee()
+                except ValueError:
+                    return None
+            fld_ty = self._lookup_field_type(bt, expr.field)
+            if fld_ty is None:
+                return None
+            # C11 §6.5.2.3p3: member access inherits qualifiers from the aggregate lvalue.
+            if bt.is_const or bt.is_volatile:
+                fld_ty = fld_ty.with_qualifiers(is_const=bt.is_const, is_volatile=bt.is_volatile)
+            return fld_ty
+        if isinstance(expr, CCall):
+            if isinstance(expr.callee, CIdent):
+                for fn in reversed(self.functions):
+                    if fn.name == expr.callee.name:
+                        return fn.ret_type
+                local_t = self._lookup_var_type(expr.callee.name)
+                if local_t is not None and local_t.ret is not None and local_t.kind == "fn_ptr":
+                    return local_t.ret
+            ct = self._infer_expr_type(expr.callee)
+            if ct is not None and ct.ret is not None and ct.kind == "fn_ptr":
+                return ct.ret
+            return None
+        if isinstance(expr, CTernary):
+            tt = self._infer_expr_type(expr.then_expr)
+            et = self._infer_expr_type(expr.else_expr)
+            if tt is None:
+                return et
+            if et is None:
+                return tt
+            tc = _c11_lvalue_convert(tt)
+            ec = _c11_lvalue_convert(et)
+            if _c11_types_compatible(tc, ec):
+                return tc
+            t_null = _c11_is_null_ptr_const(expr.then_expr)
+            e_null = _c11_is_null_ptr_const(expr.else_expr)
+            if tc.is_pointer and e_null:
+                return tc
+            if ec.is_pointer and t_null:
+                return ec
+            if tc.is_pointer and ec.is_pointer:
+                if tc.is_void_ptr:
+                    return tc
+                if ec.is_void_ptr:
+                    return ec
+                merged = _c11_merge_ptr_quals(tc, ec)
+                if merged is not None:
+                    return merged
+                return tc
+            if tc.is_pointer or ec.is_pointer:
+                return tc if tc.is_pointer else ec
+            return _c11_usual_arith_type(tc, ec)
+        if isinstance(expr, CComma):
+            return self._infer_expr_type(expr.exprs[-1]) if expr.exprs else None
+        if isinstance(expr, CAssign):
+            tt = self._infer_expr_type(expr.target)
+            return _c11_lvalue_convert(tt) if tt is not None else None
+        if isinstance(expr, CStmtExpr) and expr.block.stmts:
+            last = expr.block.stmts[-1]
+            if isinstance(last, CExprStmt):
+                return self._infer_expr_type(last.expr)
+        return None
+
+
 def _stmts_terminate(stmts: Tuple[CStmt, ...]) -> bool:
     """Return True if control flow cannot fall through the end of `stmts`."""
     if not stmts:
@@ -5465,6 +6681,8 @@ def _stmts_terminate(stmts: Tuple[CStmt, ...]) -> bool:
         return _stmts_terminate(last.stmts)
     if isinstance(last, CLabel) and last.stmt is not None:
         return _stmts_terminate((last.stmt,))
+    if isinstance(last, CCase):
+        return _stmts_terminate(last.stmts)
     if isinstance(last, CIf) and last.else_branch is not None:
         return _stmts_terminate((last.then_branch,)) and _stmts_terminate((last.else_branch,))
     return False
@@ -5667,6 +6885,11 @@ class _PPMacro:
     params: Optional[Tuple[str, ...]]  # None = object-like
     is_variadic: bool
     body: Tuple[Tuple[str, str], ...]  # tuple of (kind, text) without outer WS
+    named_var_param: Optional[str] = None
+
+
+class _PPBudgetExceeded(Exception):
+    """Raised immediately when Prosser expansion exceeds safety budgets."""
 
 
 def _pp_tokenize(text: str) -> List[Tuple[str, str]]:
@@ -5746,12 +6969,14 @@ def _pp_stringify(toks: Sequence[Tuple[str, str]]) -> Tuple[str, str]:
 def _pp_parse_define_body(name: str, rest: str) -> Optional[_PPMacro]:
     params: Optional[Tuple[str, ...]] = None
     is_variadic = False
+    named_var_param: Optional[str] = None
     body_str = rest
     if rest.startswith("("):
-        close = rest.find(")")
+        clean_rest = _pp_strip_comments_single(rest)
+        close = clean_rest.find(")")
         if close == -1:
             return None
-        raw_params = rest[1:close].strip()
+        raw_params = clean_rest[1:close].strip()
         plist: List[str] = []
         if raw_params:
             for item in raw_params.split(","):
@@ -5762,13 +6987,21 @@ def _pp_parse_define_body(name: str, rest: str) -> Optional[_PPMacro]:
                     is_variadic = True
                     pname = it[:-3].strip()
                     if pname:
-                        plist.append(pname)
+                        named_var_param = pname
                 elif it:
                     plist.append(it)
         params = tuple(plist)
-        body_str = rest[close + 1 :]
-    body_toks = _pp_trim_ws(_pp_tokenize(_pp_strip_comments_single(body_str)))
-    return _PPMacro(name=name, params=params, is_variadic=is_variadic, body=tuple(body_toks))
+        body_str = clean_rest[close + 1 :]
+    else:
+        body_str = _pp_strip_comments_single(body_str)
+    body_toks = _pp_trim_ws(_pp_tokenize(body_str))
+    return _PPMacro(
+        name=name,
+        params=params,
+        is_variadic=is_variadic,
+        body=tuple(body_toks),
+        named_var_param=named_var_param,
+    )
 
 
 def _pp_collect_call_args(
@@ -5805,6 +7038,7 @@ def _expand_local_macros_source(
     *,
     max_expansions: int = 25000,
     max_tokens: int = 400000,
+    max_depth: int = 64,
 ) -> Optional[str]:
     """Streaming single-pass Prosser blue-paint token expander for in-file `#define`s."""
     src = source.replace("\r\n", "\n").replace("\r", "\n")
@@ -5814,20 +7048,26 @@ def _expand_local_macros_source(
     in_block_comment = False
     directive_opened_comment = False
     expansions = 0
+    total_emitted = 0
     out_lines: List[str] = []
+
+    def _check_budget(extra: int = 0) -> None:
+        if expansions > max_expansions or (total_emitted + extra) > max_tokens:
+            raise _PPBudgetExceeded()
 
     def _expand_stream(
         toks: Sequence[Tuple[str, str]],
         disabled: frozenset[str],
+        depth: int = 0,
     ) -> List[Tuple[str, str]]:
-        nonlocal expansions
+        nonlocal expansions, total_emitted
+        if depth > max_depth:
+            raise _PPBudgetExceeded()
         res: List[Tuple[str, str]] = []
         i = 0
         n = len(toks)
         while i < n:
-            if expansions > max_expansions or len(res) > max_tokens:
-                res.extend(toks[i:])
-                break
+            _check_budget(len(res))
             kind, txt = toks[i]
             if kind != "IDENT" or txt in disabled or txt in _PP_SKIP_EXPAND_NAMES or txt not in macros:
                 res.append((kind, txt))
@@ -5836,7 +7076,27 @@ def _expand_local_macros_source(
             mac = macros[txt]
             if mac.params is None:
                 expansions += 1
-                sub = _expand_stream(mac.body, disabled | {txt})
+                _check_budget(len(res))
+                sub = _expand_stream(mac.body, disabled | {txt}, depth + 1)
+                # If object-like macro expanded to a function-like macro name followed by outer `(`,
+                # rescan the trailing identifier together with the remaining outer stream.
+                if sub:
+                    tail_idx = len(sub) - 1
+                    while tail_idx >= 0 and sub[tail_idx][0] == "WS":
+                        tail_idx -= 1
+                    if tail_idx >= 0 and sub[tail_idx][0] == "IDENT":
+                        tail_name = sub[tail_idx][1]
+                        tmac = macros.get(tail_name)
+                        if tmac is not None and tmac.params is not None and tail_name not in disabled:
+                            j = i + 1
+                            while j < n and toks[j][0] == "WS":
+                                j += 1
+                            if j < n and toks[j][1] == "(":
+                                res.extend(sub[:tail_idx])
+                                merged = list(sub[tail_idx:]) + list(toks[i + 1 :])
+                                res.extend(_expand_stream(merged, disabled | {txt}, depth + 1))
+                                total_emitted += len(res)
+                                return res
                 res.extend(sub)
                 i += 1
                 continue
@@ -5855,6 +7115,7 @@ def _expand_local_macros_source(
                 continue
             raw_args, after_idx = collected
             n_fixed = len(mac.params)
+            va_omitted = False
             if not mac.is_variadic:
                 if n_fixed == 0 and len(raw_args) == 1 and not raw_args[0]:
                     raw_args = []
@@ -5868,31 +7129,42 @@ def _expand_local_macros_source(
                     res.append((kind, txt))
                     i += 1
                     continue
-                if len(raw_args) > n_fixed:
+                if len(raw_args) == n_fixed:
+                    va_omitted = True
+                    var_raw = []
+                else:
+                    # Single explicit empty variadic arg `LOG("hi",)` is NOT omitted in GCC
                     var_raw = []
                     for va_i, va in enumerate(raw_args[n_fixed:]):
                         if va_i > 0:
                             var_raw.append(("OP", ","))
                             var_raw.append(("WS", " "))
                         var_raw.extend(va)
-                else:
-                    var_raw = []
+                    if n_fixed == 0 and len(raw_args) == 1 and not raw_args[0]:
+                        va_omitted = True
 
             raw_map: Dict[str, List[Tuple[str, str]]] = {
                 mac.params[k]: raw_args[k] for k in range(n_fixed)
             }
             exp_map: Dict[str, List[Tuple[str, str]]] = {
-                k: _expand_stream(v, disabled) for k, v in raw_map.items()
+                k: _expand_stream(v, disabled, depth + 1) for k, v in raw_map.items()
             }
             if mac.is_variadic:
                 raw_map["__VA_ARGS__"] = var_raw
-                exp_map["__VA_ARGS__"] = _expand_stream(var_raw, disabled)
+                exp_map["__VA_ARGS__"] = _expand_stream(var_raw, disabled, depth + 1)
+                if mac.named_var_param:
+                    raw_map[mac.named_var_param] = var_raw
+                    exp_map[mac.named_var_param] = exp_map["__VA_ARGS__"]
+            va_names = {"__VA_ARGS__"}
+            if mac.named_var_param:
+                va_names.add(mac.named_var_param)
 
-            # Substitute body with `#` stringification and `##` token pasting
+            # Substitute body with `#` stringification and `##` token pasting (placemaker-aware)
             body = mac.body
             blen = len(body)
             bi = 0
             sub_body: List[Tuple[str, str]] = []
+            last_was_placemaker = False
             while bi < blen:
                 bk, bt = body[bi]
                 # `#param` stringification
@@ -5902,31 +7174,45 @@ def _expand_local_macros_source(
                         ni += 1
                     if ni < blen and body[ni][0] == "IDENT" and body[ni][1] in raw_map:
                         sub_body.append(_pp_stringify(raw_map[body[ni][1]]))
+                        last_was_placemaker = False
                         bi = ni + 1
                         continue
                 # `##` token concatenation
                 if bk == "OP" and bt == "##":
+                    ws_before: List[Tuple[str, str]] = []
                     while sub_body and sub_body[-1][0] == "WS":
-                        sub_body.pop()
+                        ws_before.append(sub_body.pop())
                     ni = bi + 1
                     while ni < blen and body[ni][0] == "WS":
                         ni += 1
                     right_raw: List[Tuple[str, str]] = []
+                    right_is_va = False
                     if ni < blen:
                         rk, rt = body[ni]
                         if rk == "IDENT" and rt in raw_map:
                             right_raw = list(raw_map[rt])
+                            right_is_va = rt in va_names
                         else:
                             right_raw = [(rk, rt)]
                         ni += 1
-                    # GCC `, ##__VA_ARGS__` comma elision
+                    # GCC `, ##__VA_ARGS__` comma elision ONLY when variadic arg was omitted
                     if (
-                        not right_raw
+                        right_is_va
+                        and va_omitted
                         and sub_body
                         and sub_body[-1] == ("OP", ",")
                         and ni <= blen
                     ):
                         sub_body.pop()
+                        last_was_placemaker = False
+                        bi = ni
+                        continue
+                    if last_was_placemaker:
+                        last_was_placemaker = False
+                        if ws_before:
+                            sub_body.extend(reversed(ws_before))
+                        if right_raw:
+                            sub_body.extend(right_raw)
                         bi = ni
                         continue
                     left_tok = sub_body.pop() if sub_body else None
@@ -5946,109 +7232,221 @@ def _expand_local_macros_source(
                     while ni < blen and body[ni][0] == "WS":
                         ni += 1
                     if ni < blen and body[ni] == ("OP", "##"):
-                        sub_body.extend(raw_map[bt])
+                        if raw_map[bt]:
+                            sub_body.extend(raw_map[bt])
+                            last_was_placemaker = False
+                        else:
+                            last_was_placemaker = True
                     else:
                         sub_body.extend(exp_map[bt])
+                        last_was_placemaker = False
                     bi += 1
                     continue
+                if bk != "WS":
+                    last_was_placemaker = False
                 sub_body.append((bk, bt))
                 bi += 1
 
             expansions += 1
-            res.extend(_expand_stream(sub_body, disabled | {txt}))
+            _check_budget(len(res) + len(sub_body))
+            res.extend(_expand_stream(sub_body, disabled | {txt}, depth + 1))
             i = after_idx
+        total_emitted += len(res)
         return res
 
-    i = 0
-    n_lines = len(lines)
-    any_expanded = False
-    while i < n_lines:
-        line = lines[i]
-        if not in_block_comment and line.lstrip().startswith("#"):
-            joined_count = 1
-            full_dir = line
-            while full_dir.endswith("\\") and i + joined_count < n_lines:
-                full_dir = full_dir[:-1] + " " + lines[i + joined_count]
-                joined_count += 1
-            stripped = full_dir.lstrip()[1:].lstrip()
-            parent_active = all(a for a, _ in cond_stack)
-            if re.match(r"^if\s+0(?:\s*&&|\s*(?:/\*.*\*/|//.*)?$)", stripped):
-                cond_stack.append((False, True))
-            elif re.match(r"^(?:if|ifdef|ifndef)\b", stripped):
-                cond_stack.append((parent_active, False))
-            elif re.match(r"^else\b", stripped):
-                if cond_stack:
-                    _, was_if_zero = cond_stack.pop()
-                    outer_active = all(a for a, _ in cond_stack)
-                    cond_stack.append((outer_active and was_if_zero, False))
-            elif re.match(r"^elif\b", stripped):
-                if cond_stack:
-                    _, was_if_zero = cond_stack.pop()
-                    outer_active = all(a for a, _ in cond_stack)
-                    cond_stack.append((outer_active and was_if_zero, False))
-            elif re.match(r"^endif\b", stripped):
-                if cond_stack:
-                    cond_stack.pop()
-            elif parent_active:
-                dm = _PP_DEFINE_HEAD_RE.match(full_dir)
-                if dm:
-                    mname = dm.group(1)
-                    if mname not in _C_KEYWORDS and mname not in _PP_SKIP_EXPAND_NAMES:
-                        mac = _pp_parse_define_body(mname, full_dir[dm.end() :])
-                        if mac is not None:
-                            macros[mname] = mac
-                else:
-                    um = _PP_UNDEF_HEAD_RE.match(full_dir)
-                    if um:
-                        macros.pop(um.group(1), None)
+    def _split_line_comment_spans(text: str, start_in_bc: bool) -> Tuple[List[Tuple[bool, str]], bool]:
+        """Split a line into `(is_active_code, chunk)` spans while tracking `/* ... */`."""
+        spans: List[Tuple[bool, str]] = []
+        in_bc = start_in_bc
+        i_s = 0
+        ln = len(text)
+        while i_s < ln:
+            if in_bc:
+                end_i = text.find("*/", i_s)
+                if end_i == -1:
+                    spans.append((False, text[i_s:]))
+                    return spans, True
+                spans.append((False, text[i_s : end_i + 2]))
+                i_s = end_i + 2
+                in_bc = False
+                continue
+            # Scan active code up to next `/*` or `//` (respecting quotes)
+            start_code = i_s
+            in_q: Optional[str] = None
+            while i_s < ln:
+                ch = text[i_s]
+                if in_q is not None:
+                    if ch == "\\" and i_s + 1 < ln:
+                        i_s += 2
+                        continue
+                    if ch == in_q:
+                        in_q = None
+                    i_s += 1
+                    continue
+                if ch in ('"', "'"):
+                    in_q = ch
+                    i_s += 1
+                    continue
+                if ch == "/" and i_s + 1 < ln:
+                    if text[i_s + 1] == "/":
+                        if i_s > start_code:
+                            spans.append((True, text[start_code:i_s]))
+                        spans.append((False, text[i_s:]))
+                        return spans, False
+                    if text[i_s + 1] == "*":
+                        if i_s > start_code:
+                            spans.append((True, text[start_code:i_s]))
+                        in_bc = True
+                        break
+                i_s += 1
+            else:
+                if i_s > start_code:
+                    spans.append((True, text[start_code:i_s]))
+        return spans, in_bc
 
-            in_block_comment = _update_block_comment_state(full_dir, in_block_comment)
-            if in_block_comment:
-                directive_opened_comment = True
-            for _ in range(joined_count):
-                out_lines.append("")
-            i += joined_count
-            continue
+    try:
+        i = 0
+        n_lines = len(lines)
+        any_expanded = False
+        while i < n_lines:
+            line = lines[i]
+            lead_rest, _ = ("", 0) if in_block_comment else _pp_strip_leading_block_comments(line)
+            if not in_block_comment and lead_rest.startswith("#"):
+                joined_count = 1
+                full_dir = lead_rest
+                while _pp_dir_has_cont(full_dir) and i + joined_count < n_lines:
+                    full_dir = _pp_dir_strip_cont(full_dir) + lines[i + joined_count]
+                    joined_count += 1
+                stripped = full_dir[1:].lstrip()
+                parent_active = all(a for a, _ in cond_stack)
+                if stripped.startswith(("if ", "if\t", "if(")):
+                    cond = stripped[2:].lstrip()
+                    if not parent_active:
+                        cond_stack.append((False, True))
+                    elif _pp_is_definitely_false(cond):
+                        cond_stack.append((False, False))
+                    else:
+                        cond_stack.append((True, True))
+                elif re.match(r"^(?:ifdef|ifndef)\b", stripped):
+                    cond_stack.append((parent_active, parent_active))
+                elif re.match(r"^else\b", stripped):
+                    if cond_stack:
+                        _, taken = cond_stack.pop()
+                        outer_active = all(a for a, _ in cond_stack)
+                        cond_stack.append((outer_active and not taken, True))
+                elif re.match(r"^elif\b", stripped):
+                    if cond_stack:
+                        _, taken = cond_stack.pop()
+                        outer_active = all(a for a, _ in cond_stack)
+                        cond = stripped[4:].lstrip()
+                        if not outer_active or taken:
+                            cond_stack.append((False, True))
+                        elif _pp_is_definitely_false(cond):
+                            cond_stack.append((False, False))
+                        else:
+                            cond_stack.append((True, True))
+                elif re.match(r"^endif\b", stripped):
+                    if cond_stack:
+                        cond_stack.pop()
+                elif parent_active:
+                    dm = _PP_DEFINE_HEAD_RE.match(full_dir)
+                    if dm:
+                        mname = dm.group(1)
+                        if mname not in _C_KEYWORDS and mname not in _PP_SKIP_EXPAND_NAMES:
+                            mac = _pp_parse_define_body(mname, full_dir[dm.end() :])
+                            if mac is not None:
+                                macros[mname] = mac
+                    else:
+                        um = _PP_UNDEF_HEAD_RE.match(full_dir)
+                        if um:
+                            macros.pop(um.group(1), None)
 
-        if directive_opened_comment:
-            end_idx = line.find("*/")
-            if end_idx == -1:
+                in_block_comment = _update_block_comment_state(full_dir, in_block_comment)
+                if in_block_comment:
+                    directive_opened_comment = True
+                for _ in range(joined_count):
+                    out_lines.append("")
+                i += joined_count
+                continue
+
+            if directive_opened_comment:
+                end_idx = line.find("*/")
+                if end_idx == -1:
+                    out_lines.append("")
+                    i += 1
+                    continue
+                directive_opened_comment = False
+                in_block_comment = False
+                line = " " * (end_idx + 2) + line[end_idx + 2 :]
+
+            if not all(a for a, _ in cond_stack):
+                if in_block_comment:
+                    in_block_comment = _update_block_comment_state(line, in_block_comment)
                 out_lines.append("")
                 i += 1
                 continue
-            directive_opened_comment = False
-            in_block_comment = False
-            line = " " * (end_idx + 2) + line[end_idx + 2 :]
 
-        if not all(a for a, _ in cond_stack):
-            if in_block_comment:
-                in_block_comment = _update_block_comment_state(line, in_block_comment)
-            out_lines.append("")
-            i += 1
-            continue
-
-        if in_block_comment or "/*" in line:
-            was_in = in_block_comment
-            in_block_comment = _update_block_comment_state(line, in_block_comment)
-            if was_in or in_block_comment:
+            if in_block_comment or "/*" in line:
+                spans, in_block_comment = _split_line_comment_spans(line, in_block_comment)
+                if macros and expansions <= max_expansions:
+                    rebuilt: List[str] = []
+                    changed_line = False
+                    for is_code, chunk in spans:
+                        if not is_code:
+                            rebuilt.append(chunk)
+                            continue
+                        toks = _pp_tokenize(chunk)
+                        before_exp = expansions
+                        expanded = _expand_stream(toks, frozenset())
+                        if expansions != before_exp:
+                            changed_line = True
+                            rebuilt.append("".join(t for _, t in expanded))
+                        else:
+                            rebuilt.append(chunk)
+                    if changed_line:
+                        any_expanded = True
+                        out_lines.append("".join(rebuilt))
+                        i += 1
+                        continue
                 out_lines.append(line)
                 i += 1
                 continue
 
-        if macros and expansions <= max_expansions:
-            # Handle multi-line function-like macro call by joining lines when parens stay open
-            line_clean = _pp_strip_comments_single(line)
-            toks = _pp_tokenize(line_clean)
-            before_exp = expansions
-            expanded = _expand_stream(toks, frozenset())
-            if expansions != before_exp:
-                any_expanded = True
-                out_lines.append("".join(t for _, t in expanded))
-                i += 1
-                continue
+            if macros and expansions <= max_expansions:
+                line_clean = _pp_strip_comments_single(line)
+                toks = _pp_tokenize(line_clean)
+                # Multi-line function-like macro call support: join continuation lines when '(' stays open
+                joined_call_lines = 1
+                p_depth = sum(1 if t == "(" else (-1 if t == ")" else 0) for k, t in toks if k == "OP")
+                has_fn_macro = p_depth > 0 and any(
+                    k == "IDENT" and t in macros and macros[t].params is not None for k, t in toks
+                )
+                if has_fn_macro:
+                    acc_text = line_clean
+                    while p_depth > 0 and (i + joined_call_lines) < n_lines and joined_call_lines < 64:
+                        nxt_l = lines[i + joined_call_lines]
+                        if nxt_l.lstrip().startswith("#"):
+                            break
+                        nxt_clean = _pp_strip_comments_single(nxt_l)
+                        acc_text = acc_text + " " + nxt_clean
+                        nxt_toks = _pp_tokenize(nxt_clean)
+                        p_depth += sum(1 if t == "(" else (-1 if t == ")" else 0) for k, t in nxt_toks if k == "OP")
+                        joined_call_lines += 1
+                    toks = _pp_tokenize(acc_text)
+                before_exp = expansions
+                expanded = _expand_stream(toks, frozenset())
+                if expansions != before_exp:
+                    any_expanded = True
+                    out_lines.append("".join(t for _, t in expanded))
+                    for _ in range(joined_call_lines - 1):
+                        out_lines.append("")
+                    i += joined_call_lines
+                    continue
 
-        out_lines.append(line)
-        i += 1
+            out_lines.append(line)
+            i += 1
+    except _PPBudgetExceeded:
+        return None
 
     if not any_expanded:
         return None
@@ -6141,6 +7539,10 @@ def parse_c_source(
             const_env=const_env,
             preprocess=preprocess,
         )
+    except RecursionError as exc:
+        raise CLiftParseError(
+            "Maximum nesting depth exceeded", filename=filename
+        ) from exc
     except CLiftParseError:
         if preprocess:
             raise
@@ -6156,6 +7558,10 @@ def parse_c_source(
                 const_env=const_env,
                 preprocess=False,
             )
+        except RecursionError as exc:
+            raise CLiftParseError(
+                "Maximum nesting depth exceeded", filename=filename
+            ) from exc
         except CLiftParseError:
             raise
 
