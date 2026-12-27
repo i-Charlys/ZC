@@ -3841,7 +3841,14 @@ class CLifter:
                     raw_stubs.append(f"    // raw fallback: {exc}\n    fn {_safe_ident(fn_name)}() -> i64")
 
         for group_key in sorted(self.dispatch_groups):
-            fn_blocks.append(self._emit_dispatch_group(self.dispatch_groups[group_key]))
+            group = self.dispatch_groups[group_key]
+            try:
+                fn_blocks.append(self._emit_dispatch_group(group))
+            except CLiftError as exc:
+                if not self.allow_raw:
+                    raise
+                self._raw_fallback_fns.append((group.dispatcher_name, str(exc)))
+                raw_stubs.append(f"    // raw fallback: {exc}\n    fn {_safe_ident(group.dispatcher_name)}() -> i64")
 
         if raw_stubs:
             sections.append("extern \"C\" {\n" + "\n".join(raw_stubs) + "\n}")
@@ -5773,7 +5780,7 @@ class _FnEmitter:
             for i, p in enumerate(self.fn.params)
             if (
                 i >= len(roles)
-                or roles[i].role in ("VALUE", "POOL_NODE", "SPAN", "ARRAY_NODE")
+                or roles[i].role in ("VALUE", "POOL_NODE", "SPAN", "ARRAY_NODE", "VOID_CTX")
                 or (roles[i].role == "REF_RO" and not roles[i].is_nullable)
             )
         }
@@ -5946,7 +5953,7 @@ class _FnEmitter:
                     self.null_flag_vars[p.name] = flag_name
                 continue
             if (
-                pr.role in ("VALUE", "POOL_NODE", "SPAN", "ARRAY_NODE")
+                pr.role in ("VALUE", "POOL_NODE", "SPAN", "ARRAY_NODE", "VOID_CTX")
                 or (pr.role == "REF_RO" and not pr.is_nullable)
             ) and p.name in mutated_value_params:
                 in_name = f"_{zpname}_in"

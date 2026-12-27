@@ -443,6 +443,119 @@ def test_lifter_md5_rfc1321_shaped_e2e() -> None:
     print("[PASS] 8. Lifter E2E: RFC 1321 MD5-shaped C snippet passes --strict-syntax --check-only")
 
 
+def test_parser_leading_unused_local_decl() -> None:
+    src = """
+    void foo(void) {
+        VKD3D_UNUSED const char *type;
+        VKD3D_UNUSED unsigned int i;
+        VKD3D_UNUSED int fd;
+        type = "ok";
+        i = 1u;
+        fd = -1;
+    }
+    """
+    unit = parse_c_source(src, filename="vkd3d_unused_local.c")
+    fn = next(f for f in unit.functions if f.name == "foo")
+    names = [s.name for s in fn.body.stmts if hasattr(s, "name")]
+    assert names == ["type", "i", "fd"], f"unexpected local decl names: {names}"
+    print("[PASS] 9. Parser: leading VKD3D_UNUSED local declarations inside block")
+
+
+def test_parser_bare_desig_macro_args() -> None:
+    src = """
+    struct ext_info { int a; };
+    static const struct ext_info exts[] = {
+        VK_EXTENSION_COND(EXT_DEBUG_UTILS, EXT_debug_utils,
+            VKD3D_CONFIG_FLAG_INIT_STATIC(.DEBUG_UTILS = 1, .FAULT = 1)),
+    };
+    void init_flags(void) {
+        vkd3d_config_flag_global_add(
+            VKD3D_CONFIG_FLAG_INIT(.SMALL_VRAM_REBAR = 1, .NO_STAGGERED_SUBMIT = 1));
+    }
+    """
+    unit = parse_c_source(src, filename="vkd3d_bare_desig.c")
+    assert any(f.name == "init_flags" for f in unit.functions)
+    print("[PASS] 10. Parser: bare .FIELD = 1 designated initializers in macro args")
+
+
+def test_parser_mingw_float16_complex_filter() -> None:
+    from zclang.c_lift_parser import _filter_gcc_e_output_with_sys_typedefs
+
+    pp = (
+        '# 1 "user.c"\n'
+        '# 1 "/usr/lib/gcc/x86_64-w64-mingw32/14/include/avx512fp16intrin.h" 1 3\n'
+        "typedef unsigned int uint32_t;\n"
+        "static inline float _helper(_Float16 __A) {\n"
+        "  union { _Float16 _Complex __a; float __b; } __u = { .__a = __A };\n"
+        "  return __u.__b;\n"
+        "}\n"
+        '# 2 "user.c" 2\n'
+        "uint32_t user_fn(uint32_t x) { return x + 1u; }\n"
+    )
+    cleaned, sys_tds = _filter_gcc_e_output_with_sys_typedefs(pp, target_path="user.c")
+    assert "uint32_t" in sys_tds
+    assert "_Float16" not in cleaned
+    from zclang.c_lift_ast import CType
+
+    unit = parse_c_source(
+        cleaned,
+        filename="user.c",
+        extra_typedefs={k: CType.prim("u32", c_name=k) for k in sys_tds},
+    )
+    assert any(f.name == "user_fn" for f in unit.functions)
+    # Also parse `_Float16 _Complex` directly in user code
+    direct = "void f16_test(void) { union { _Float16 _Complex a; float b; } u = { .b = 0.0f }; (void)u; }\n"
+    u2 = parse_c_source(direct, filename="f16_direct.c")
+    assert any(f.name == "f16_test" for f in u2.functions)
+    print("[PASS] 11. Parser: MinGW _Float16 _Complex header filter & direct parse")
+
+
+def test_lifter_void_ctx_reassign_and_dispatch_allow_raw() -> None:
+    # 1. `const void *data` reassigned inside function (MD5_Update pattern)
+    src_md5 = """
+    #include <stdint.h>
+    struct ctx { uint32_t a; uint64_t lo; };
+    static const void *body(struct ctx *c, const void *data, unsigned long size) {
+        const uint8_t *p = (const uint8_t *)data;
+        c->a += (uint32_t)p[0];
+        return (const void *)(p + size);
+    }
+    void update(struct ctx *c, const void *data, unsigned long size) {
+        unsigned long avail = 4ul;
+        if (size > avail) {
+            data = (const unsigned char *)data + avail;
+            size -= avail;
+        }
+        if (size >= 64ul) {
+            data = body(c, data, size);
+        }
+        c->lo += size;
+    }
+    """
+    res_md5 = lift_c_source(src_md5, filename="void_ctx_update.c")
+    assert "_data_in" in res_md5.zc_source or "data: const u8[]" in res_md5.zc_source
+    # Verify immutable param `data` is shadowed into a mutable local binding
+    assert "data: const u8[] := _data_in" in res_md5.zc_source, res_md5.zc_source
+
+    # 2. Mutually recursive functions calling unsupported `vkd3d_free` under allow_raw=True
+    src_rt = """
+    extern void vkd3d_free(void *p);
+    static int b_fn(void *p, int n);
+    static int a_fn(void *p, int n) {
+        if (n <= 0) { vkd3d_free(p); return 0; }
+        return b_fn(p, n - 1);
+    }
+    static int b_fn(void *p, int n) {
+        return a_fn(p, n - 1);
+    }
+    int entry(int x) { return x + 1; }
+    """
+    res_rt = lift_c_source(src_rt, filename="rt_dispatch_raw.c", allow_raw=True)
+    assert res_rt.report.raw_count >= 1
+    assert "fn entry(" in res_rt.zc_source
+    print("[PASS] 12. Lifter: VOID_CTX param shadow & mutual-recursion allow_raw fallback")
+
+
 def main() -> None:
     test_parser_counted_by_and_attr_macros()
     test_parser_adjacent_macro_string_concat()
@@ -452,7 +565,11 @@ def main() -> None:
     test_lifter_ptr_cast_deref_read()
     test_lifter_exclusivity_self_aliasing()
     test_lifter_md5_rfc1321_shaped_e2e()
-    print("\n[ALL PASS] test_c_lift_vkd3d_idioms.py (8/8 suites)")
+    test_parser_leading_unused_local_decl()
+    test_parser_bare_desig_macro_args()
+    test_parser_mingw_float16_complex_filter()
+    test_lifter_void_ctx_reassign_and_dispatch_allow_raw()
+    print("\n[ALL PASS] test_c_lift_vkd3d_idioms.py (12/12 suites)")
 
 
 if __name__ == "__main__":

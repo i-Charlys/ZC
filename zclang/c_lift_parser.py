@@ -331,6 +331,58 @@ def default_c11_typedefs() -> Dict[str, CType]:
         "ushort": CType.prim("u16", c_name="ushort"),
         "uint": CType.prim("u32", c_name="uint"),
         "ulong": CType.prim("u64", c_name="ulong"),
+        # Linux kernel standard __-prefixed and _t-suffixed scalar typedefs
+        "__u8": CType.prim("u8", c_name="__u8"),
+        "__u16": CType.prim("u16", c_name="__u16"),
+        "__u32": CType.prim("u32", c_name="__u32"),
+        "__u64": CType.prim("u64", c_name="__u64"),
+        "__s8": CType.prim("i8", c_name="__s8"),
+        "__s16": CType.prim("i16", c_name="__s16"),
+        "__s32": CType.prim("i32", c_name="__s32"),
+        "__s64": CType.prim("i64", c_name="__s64"),
+        "__le16": CType.prim("u16", c_name="__le16"),
+        "__le32": CType.prim("u32", c_name="__le32"),
+        "__le64": CType.prim("u64", c_name="__le64"),
+        "__be16": CType.prim("u16", c_name="__be16"),
+        "__be32": CType.prim("u32", c_name="__be32"),
+        "__be64": CType.prim("u64", c_name="__be64"),
+        "__kernel_size_t": CType.prim("usize", c_name="__kernel_size_t"),
+        "__kernel_ssize_t": CType.prim("isize", c_name="__kernel_ssize_t"),
+        "__kernel_loff_t": CType.prim("i64", c_name="__kernel_loff_t"),
+        "gfp_t": CType.prim("u32", c_name="gfp_t"),
+        "phys_addr_t": CType.prim("u64", c_name="phys_addr_t"),
+        "dma_addr_t": CType.prim("u64", c_name="dma_addr_t"),
+        "sector_t": CType.prim("u64", c_name="sector_t"),
+        "loff_t": CType.prim("i64", c_name="loff_t"),
+        "umode_t": CType.prim("u16", c_name="umode_t"),
+        "ktime_t": CType.prim("i64", c_name="ktime_t"),
+        "atomic_t": CType.struct("atomic_t", c_name="atomic_t"),
+        "atomic64_t": CType.struct("atomic64_t", c_name="atomic64_t"),
+        # Win32 / MinGW standard scalar & pointer typedefs
+        "LONG64": CType.prim("i64", c_name="LONG64"),
+        "ULONG64": CType.prim("u64", c_name="ULONG64"),
+        "INT64": CType.prim("i64", c_name="INT64"),
+        "UINT64": CType.prim("u64", c_name="UINT64"),
+        "DWORD64": CType.prim("u64", c_name="DWORD64"),
+        "UINT_PTR": CType.prim("usize", c_name="UINT_PTR"),
+        "INT_PTR": CType.prim("isize", c_name="INT_PTR"),
+        "ULONG_PTR": CType.prim("usize", c_name="ULONG_PTR"),
+        "LONG_PTR": CType.prim("isize", c_name="LONG_PTR"),
+        "DWORD_PTR": CType.prim("usize", c_name="DWORD_PTR"),
+        "NTSTATUS": CType.prim("i32", c_name="NTSTATUS"),
+        "BOOLEAN": CType.prim("u8", c_name="BOOLEAN"),
+        "UCHAR": CType.prim("u8", c_name="UCHAR"),
+        "LUID": CType.struct("LUID", c_name="LUID"),
+        "PBYTE": CType.prim("u8", ptr_depth=1, c_name="PBYTE"),
+        "PCHAR": CType.prim("i8", ptr_depth=1, c_name="PCHAR"),
+        "PDWORD": CType.prim("u32", ptr_depth=1, c_name="PDWORD"),
+        "PUINT": CType.prim("u32", ptr_depth=1, c_name="PUINT"),
+        "PULONG": CType.prim("u32", ptr_depth=1, c_name="PULONG"),
+        "PWCHAR": CType.prim("u16", ptr_depth=1, c_name="PWCHAR"),
+        "PCSTR": CType.prim("i8", ptr_depth=1, is_const=True, c_name="PCSTR"),
+        "PCWSTR": CType.prim("u16", ptr_depth=1, is_const=True, c_name="PCWSTR"),
+        "PSTR": CType.prim("i8", ptr_depth=1, c_name="PSTR"),
+        "PWSTR": CType.prim("u16", ptr_depth=1, c_name="PWSTR"),
     }
 
 
@@ -538,7 +590,7 @@ def _eval_const_int_expr(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Tok:
     kind: str
     value: str
@@ -546,7 +598,7 @@ class _Tok:
     col: int
 
 
-_C_KEYWORDS: Set[str] = {
+_C_KEYWORDS: frozenset[str] = frozenset({
     "auto",
     "break",
     "case",
@@ -589,6 +641,7 @@ _C_KEYWORDS: Set[str] = {
     "_Noreturn",
     "_Static_assert",
     "_Thread_local",
+    "__thread",
     # GNU / MinGW / MSVC extensions & calling conventions
     "__const",
     "__const__",
@@ -620,9 +673,19 @@ _C_KEYWORDS: Set[str] = {
     "__int16",
     "__int32",
     "__int64",
+    "_int64",
     "__int128",
     "__int128_t",
     "__uint128_t",
+    "_Float16",
+    "_Float32",
+    "_Float64",
+    "_Float128",
+    "_Float32x",
+    "_Float64x",
+    "_Complex",
+    "__complex__",
+    "_Imaginary",
     "__asm__",
     "__asm",
     "asm",
@@ -647,7 +710,7 @@ _C_KEYWORDS: Set[str] = {
     "__user",
     "__iomem",
     "__rcu",
-}
+})
 
 _THREE_CHAR_OPS = {"<<=", ">>=", "..."}
 _TWO_CHAR_OPS = {
@@ -705,6 +768,14 @@ def _decode_c_escape(s: str, idx: int) -> Tuple[int, int]:
         if j > idx + 1:
             return (int(s[idx + 1 : j], 16) & 0xFF, j)
         return (ord("x"), idx + 1)
+    if ch == "u" and idx + 5 <= n:
+        hex_part = s[idx + 1 : idx + 5]
+        if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+            return (int(hex_part, 16), idx + 5)
+    if ch == "U" and idx + 9 <= n:
+        hex_part = s[idx + 1 : idx + 9]
+        if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+            return (int(hex_part, 16), idx + 9)
     if ch in "01234567":
         j = idx
         end = min(n, idx + 3)
@@ -742,257 +813,128 @@ def _decode_c_char_lit(raw_inner: str) -> int:
     return ord(raw_inner[0])
 
 
+_C_TOKEN_RE = re.compile(
+    r"(?P<WS>[ \t\r\f\v]+)"
+    r"|(?P<NL>\n)"
+    r"|(?P<CONT>\\\r?\n)"
+    r"|(?P<LCOMMENT>//[^\n]*)"
+    r"|(?P<BCOMMENT>/\*[\s\S]*?\*/)"
+    r"|(?P<BAD_BCOMMENT>/\*)"
+    r"|(?P<PP>#[^\n]*)"
+    r"|(?P<STR>(?:u8|[LuU])?\"(?:\\[\s\S]|[^\"\\\n])*\")"
+    r"|(?P<BAD_STR>(?:u8|[LuU])?\")"
+    r"|(?P<CHAR>(?:u8|[LuU])?'(?:\\[\s\S]|[^'\\\n])*')"
+    r"|(?P<BAD_CHAR>(?:u8|[LuU])?')"
+    r"|(?P<HEX_FLOAT>0[xX](?:[0-9a-fA-F']*\.(?!\.\.)[0-9a-fA-F']*(?:[pP][+-]?[0-9]+)?|[0-9a-fA-F']+[pP][+-]?[0-9]+)[A-Za-z0-9_]*)"
+    r"|(?P<HEX_INT>0[xX][0-9a-fA-F']+[A-Za-z0-9_]*)"
+    r"|(?P<BIN_INT>0[bB][01']+[A-Za-z0-9_]*)"
+    r"|(?P<DEC_FLOAT>(?:[0-9][0-9']*\.(?!\.\.)[0-9']*(?:[eE][+-]?[0-9]+)?|\.[0-9][0-9']*(?:[eE][+-]?[0-9]+)?|[0-9][0-9']*[eE][+-]?[0-9]+)[A-Za-z0-9_]*)"
+    r"|(?P<DEC_INT>[0-9][0-9']*[A-Za-z0-9_]*)"
+    r"|(?P<IDENT>[A-Za-z_$][A-Za-z0-9_$]*)"
+    r"|(?P<OP><<=|>>=|\.\.\.|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^]=|[+\-*/%&|^~!<>=?:.,;()\[\]{}])"
+    r"|(?P<BAD>.)"
+)
+
+
 def _tokenize_c(src: str, filename: str = "<input>") -> List[_Tok]:
-    """Tokenize cleaned C11 source into `_Tok` list (zero floats)."""
+    """Tokenize cleaned C11 source into `_Tok` list via compiled regex (zero floats)."""
     tokens: List[_Tok] = []
-    i = 0
-    n = len(src)
+    append = tokens.append
+    kw_set = _C_KEYWORDS
     line = 1
-    col = 1
+    line_start = 0
 
-    while i < n:
-        ch = src[i]
-
-        # Whitespace
-        if ch in " \t\r\f\v":
-            i += 1
-            col += 1
+    for m in _C_TOKEN_RE.finditer(src):
+        kind = m.lastgroup
+        if kind == "WS" or kind == "LCOMMENT" or kind == "PP":
             continue
-        if ch == "\n":
-            i += 1
+        if kind == "NL":
             line += 1
-            col = 1
+            line_start = m.end()
             continue
-
-        # Line comment
-        if ch == "/" and i + 1 < n and src[i + 1] == "/":
-            i += 2
-            col += 2
-            while i < n and src[i] != "\n":
-                i += 1
-                col += 1
+        if kind == "CONT":
+            line += 1
+            line_start = m.end()
             continue
-
-        # Block comment
-        if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            start_line, start_col = line, col
-            i += 2
-            col += 2
-            closed = False
-            while i + 1 < n:
-                if src[i] == "*" and src[i + 1] == "/":
-                    i += 2
-                    col += 2
-                    closed = True
-                    break
-                if src[i] == "\n":
-                    line += 1
-                    col = 1
-                else:
-                    col += 1
-                i += 1
-            if not closed:
-                raise CLiftParseError(
-                    "Unterminated block comment", line=start_line, col=start_col, filename=filename
-                )
+        if kind == "IDENT":
+            val = m.group()
+            col = m.start() - line_start + 1
+            append(_Tok("KW" if val in kw_set else "IDENT", val, line, col))
             continue
-
-        # Preprocessor directive line (skip if any remains)
-        if ch == "#":
-            while i < n and src[i] != "\n":
-                i += 1
-                col += 1
+        if kind == "OP":
+            val = m.group()
+            col = m.start() - line_start + 1
+            append(_Tok("OP", val, line, col))
             continue
-
-        start_line, start_col = line, col
-
-        # Wide / UTF string or char prefixes: L"...", u8"...", u"...", U"...", L'...'
-        if ch in ("L", "u", "U"):
-            pref_len = 0
-            if ch == "u" and i + 2 < n and src[i + 1] == "8" and src[i + 2] in ('"', "'"):
-                pref_len = 2
-            elif i + 1 < n and src[i + 1] in ('"', "'"):
-                pref_len = 1
-            if pref_len > 0:
-                quote = src[i + pref_len]
-                i += pref_len + 1
-                col += pref_len + 1
-                buf: List[str] = []
-                while i < n and src[i] != quote:
-                    if src[i] == "\\" and i + 1 < n:
-                        buf.append(src[i])
-                        buf.append(src[i + 1])
-                        if src[i + 1] == "\n":
-                            line += 1
-                            col = 1
-                        else:
-                            col += 2
-                        i += 2
-                        continue
-                    if src[i] == "\n":
-                        raise CLiftParseError(
-                            "Unterminated string/char literal", line=start_line, col=start_col, filename=filename
-                        )
-                    buf.append(src[i])
-                    i += 1
-                    col += 1
-                if i >= n:
-                    raise CLiftParseError(
-                        "Unterminated string/char literal", line=start_line, col=start_col, filename=filename
-                    )
-                i += 1
-                col += 1
-                kind = "STR" if quote == '"' else "CHAR"
-                tokens.append(_Tok(kind, "".join(buf), start_line, start_col))
-                continue
-
-        # String literal
-        if ch == '"':
-            i += 1
-            col += 1
-            buf = []
-            while i < n and src[i] != '"':
-                if src[i] == "\\" and i + 1 < n:
-                    buf.append(src[i])
-                    buf.append(src[i + 1])
-                    if src[i + 1] == "\n":
-                        line += 1
-                        col = 1
-                    else:
-                        col += 2
-                    i += 2
-                    continue
-                if src[i] == "\n":
-                    raise CLiftParseError(
-                        "Unterminated string literal", line=start_line, col=start_col, filename=filename
-                    )
-                buf.append(src[i])
-                i += 1
-                col += 1
-            if i >= n:
-                raise CLiftParseError(
-                    "Unterminated string literal", line=start_line, col=start_col, filename=filename
-                )
-            i += 1
-            col += 1
-            tokens.append(_Tok("STR", "".join(buf), start_line, start_col))
+        if kind == "DEC_INT":
+            val = m.group()
+            col = m.start() - line_start + 1
+            tok_kind = "FLOAT" if ("f" in val or "F" in val) else "INT"
+            append(_Tok(tok_kind, val, line, col))
             continue
-
-        # Char literal
-        if ch == "'":
-            i += 1
-            col += 1
-            buf = []
-            while i < n and src[i] != "'":
-                if src[i] == "\\" and i + 1 < n:
-                    buf.append(src[i])
-                    buf.append(src[i + 1])
-                    i += 2
-                    col += 2
-                    continue
-                if src[i] == "\n":
-                    raise CLiftParseError(
-                        "Unterminated char literal", line=start_line, col=start_col, filename=filename
-                    )
-                buf.append(src[i])
-                i += 1
-                col += 1
-            if i >= n:
-                raise CLiftParseError(
-                    "Unterminated char literal", line=start_line, col=start_col, filename=filename
-                )
-            i += 1
-            col += 1
-            tokens.append(_Tok("CHAR", "".join(buf), start_line, start_col))
+        if kind == "HEX_INT" or kind == "BIN_INT":
+            val = m.group()
+            col = m.start() - line_start + 1
+            append(_Tok("INT", val, line, col))
             continue
-
-        # Identifiers / Keywords
-        if ch.isalpha() or ch == "_" or ch == "$":
-            j = i + 1
-            while j < n and (src[j].isalnum() or src[j] == "_" or src[j] == "$"):
-                j += 1
-            word = src[i:j]
-            col += j - i
-            i = j
-            if word in _C_KEYWORDS:
-                tokens.append(_Tok("KW", word, start_line, start_col))
-            else:
-                tokens.append(_Tok("IDENT", word, start_line, start_col))
+        if kind == "HEX_FLOAT" or kind == "DEC_FLOAT":
+            val = m.group()
+            col = m.start() - line_start + 1
+            append(_Tok("FLOAT", val, line, col))
             continue
-
-        # Numbers (integer or float — floats kept strictly as raw strings!)
-        if ch.isdigit() or (ch == "." and i + 1 < n and src[i + 1].isdigit()):
-            j = i
-            is_float = False
-            if src[j] == "0" and j + 1 < n and src[j + 1] in ("x", "X"):
-                j += 2
-                while j < n and (src[j] in "0123456789abcdefABCDEF'"):
-                    j += 1
-                if j < n and src[j] == "." and src[j : j + 3] != "...":
-                    is_float = True
-                    j += 1
-                    while j < n and (src[j] in "0123456789abcdefABCDEF'"):
-                        j += 1
-                if j < n and src[j] in ("p", "P"):
-                    is_float = True
-                    j += 1
-                    if j < n and src[j] in ("+", "-"):
-                        j += 1
-                    while j < n and src[j].isdigit():
-                        j += 1
-            elif src[j] == "0" and j + 1 < n and src[j + 1] in ("b", "B"):
-                j += 2
-                while j < n and src[j] in "01'":
-                    j += 1
-            else:
-                while j < n and (src[j].isdigit() or src[j] == "'"):
-                    j += 1
-                if j < n and src[j] == "." and src[j : j + 3] != "...":
-                    is_float = True
-                    j += 1
-                    while j < n and (src[j].isdigit() or src[j] == "'"):
-                        j += 1
-                if j < n and src[j] in ("e", "E"):
-                    is_float = True
-                    j += 1
-                    if j < n and src[j] in ("+", "-"):
-                        j += 1
-                    while j < n and src[j].isdigit():
-                        j += 1
-            # Trailing suffix (u, l, ll, ul, ull, f, F, L, etc.)
-            while j < n and (src[j].isalnum() or src[j] == "_"):
-                if src[j] in ("f", "F") and not (src[i : i + 2] in ("0x", "0X") and not is_float):
-                    is_float = True
-                j += 1
-            raw = src[i:j]
-            col += j - i
-            i = j
-            tokens.append(_Tok("FLOAT" if is_float else "INT", raw, start_line, start_col))
+        if kind == "STR":
+            val = m.group()
+            col = m.start() - line_start + 1
+            qpos = val.find('"')
+            append(_Tok("STR", val[qpos + 1 : -1], line, col))
+            if "\n" in val:
+                line += val.count("\n")
+                line_start = m.end() - (len(val) - val.rfind("\n") - 1)
             continue
-
-        # Multi-char operators
-        if i + 3 <= n and src[i : i + 3] in _THREE_CHAR_OPS:
-            op = src[i : i + 3]
-            tokens.append(_Tok("OP", op, start_line, start_col))
-            i += 3
-            col += 3
+        if kind == "CHAR":
+            val = m.group()
+            col = m.start() - line_start + 1
+            qpos = val.find("'")
+            append(_Tok("CHAR", val[qpos + 1 : -1], line, col))
+            if "\n" in val:
+                line += val.count("\n")
+                line_start = m.end() - (len(val) - val.rfind("\n") - 1)
             continue
-        if i + 2 <= n and src[i : i + 2] in _TWO_CHAR_OPS:
-            op = src[i : i + 2]
-            tokens.append(_Tok("OP", op, start_line, start_col))
-            i += 2
-            col += 2
+        if kind == "BCOMMENT":
+            val = m.group()
+            if "\n" in val:
+                line += val.count("\n")
+                line_start = m.end() - (len(val) - val.rfind("\n") - 1)
             continue
-        if ch in _ONE_CHAR_OPS:
-            tokens.append(_Tok("OP", ch, start_line, start_col))
-            i += 1
-            col += 1
-            continue
+        col = m.start() - line_start + 1
+        if kind == "BAD_BCOMMENT":
+            raise CLiftParseError(
+                "Unterminated block comment", line=line, col=col, filename=filename
+            )
+        if kind == "BAD_STR":
+            raise CLiftParseError(
+                "Unterminated string literal", line=line, col=col, filename=filename
+            )
+        if kind == "BAD_CHAR":
+            raise CLiftParseError(
+                "Unterminated char literal", line=line, col=col, filename=filename
+            )
+        raise CLiftParseError(
+            f"Unexpected character {m.group()!r}", line=line, col=col, filename=filename
+        )
 
-        raise CLiftParseError(f"Unexpected character {ch!r}", line=start_line, col=start_col, filename=filename)
-
-    tokens.append(_Tok("EOF", "", line, col))
+    append(_Tok("EOF", "", line, len(src) - line_start + 1))
     return tokens
+
+
+def _is_inttypes_fmt_macro(name: str) -> bool:
+    if name in _INTTYPES_FMT_MACROS or name in ("PRItime", "SCNt"):
+        return True
+    return (
+        len(name) >= 4
+        and (name.startswith("PRI") or name.startswith("SCN"))
+        and name[3] in "diouxX"
+    )
 
 
 def _parse_int_literal(tok: _Tok, filename: str) -> CIntLit:
@@ -1007,6 +949,10 @@ def _parse_int_literal(tok: _Tok, filename: str) -> CIntLit:
             k += 1
         digits = cleaned[:k]
         suffix = cleaned[k:]
+        if len(digits) <= 2:
+            raise CLiftParseError(
+                f"Invalid hexadecimal literal {raw!r}", line=tok.line, col=tok.col, filename=filename
+            )
         value = int(digits, 16)
     elif cleaned.startswith(("0b", "0B")):
         base = 2
@@ -1015,6 +961,10 @@ def _parse_int_literal(tok: _Tok, filename: str) -> CIntLit:
             k += 1
         digits = cleaned[:k]
         suffix = cleaned[k:]
+        if len(digits) <= 2:
+            raise CLiftParseError(
+                f"Invalid binary literal {raw!r}", line=tok.line, col=tok.col, filename=filename
+            )
         value = int(digits, 2)
     else:
         k = 0
@@ -1206,6 +1156,27 @@ def _define_type_aliases(source: str) -> Dict[str, CType]:
     return aliases
 
 
+_STR_MACRO_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+"
+    r"((?:(?:u8|[LuU])?\"(?:\\.|[^\"\\\n])*\"[ \t]*)+)"
+    r"(?://.*|/\*.*?\*/)?[ \t]*$",
+    flags=re.M,
+)
+_STR_LIT_PART_RE = re.compile(r"(?:u8|[LuU])?\"((?:\\.|[^\"\\\n])*)\"")
+
+
+def _define_string_macros(source: str) -> Dict[str, str]:
+    """Harvest object-like `#define NAME "str1" "str2"` string constants."""
+    macros: Dict[str, str] = {}
+    for match in _STR_MACRO_RE.finditer(source):
+        name = match.group(1)
+        rhs = match.group(2)
+        parts = [_unescape_c_string(m.group(1)) for m in _STR_LIT_PART_RE.finditer(rhs)]
+        if parts:
+            macros[name] = "".join(parts)
+    return macros
+
+
 def _macro_body_idents(node: object) -> Set[str]:
     """Collect every identifier referenced by a parsed macro body."""
     if isinstance(node, CIdent):
@@ -1343,10 +1314,57 @@ def harvest_stmt_macros(
         found[match.group(1)] = CFnMacro(name=match.group(1), params=params, body=body)
     return found
 
+def _update_block_comment_state(text: str, in_block_comment: bool) -> bool:
+    """Track multi-line `/* ... */` comment state across a line or joined directive."""
+    if not in_block_comment and "/*" not in text:
+        return False
+    ln = len(text)
+    j = 0
+    if in_block_comment:
+        end_idx = text.find("*/")
+        if end_idx == -1:
+            return True
+        j = end_idx + 2
+        in_block_comment = False
+    in_str: Optional[str] = None
+    while j < ln:
+        ch = text[j]
+        if in_block_comment:
+            end_idx = text.find("*/", j)
+            if end_idx == -1:
+                return True
+            j = end_idx + 2
+            in_block_comment = False
+            continue
+        if in_str is not None:
+            if ch == "\\" and j + 1 < ln:
+                j += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            j += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            j += 1
+            continue
+        if ch == "/" and j + 1 < ln:
+            nxt = text[j + 1]
+            if nxt == "/":
+                break
+            if nxt == "*":
+                in_block_comment = True
+                j += 2
+                continue
+        j += 1
+    return in_block_comment
+
+
 def _strip_preprocessor_standalone(source: str) -> str:
     """Clean C source for standalone parsing (`preprocess=False`), preserving line numbers.
 
     - Handles `#if 0 ... (#else ...)? #endif` dead blocks cleanly.
+    - Tracks multi-line block comments opened on `#` directive lines.
     - Blanks out remaining `#...` directive lines (preserving newlines so line numbers stay accurate).
     """
     src = source.replace("\r\n", "\n").replace("\r", "\n")
@@ -1356,6 +1374,7 @@ def _strip_preprocessor_standalone(source: str) -> str:
     # Stack entries: (is_active: bool, is_if_zero: bool)
     cond_stack: List[Tuple[bool, bool]] = []
     in_block_comment = False
+    directive_opened_comment = False
     in_objc_block = False
     objc_brace_depth = 0
     in_objc_brace_block = False
@@ -1392,14 +1411,30 @@ def _strip_preprocessor_standalone(source: str) -> str:
                 if cond_stack:
                     cond_stack.pop()
 
+            in_block_comment = _update_block_comment_state(full_dir, in_block_comment)
+            if in_block_comment:
+                directive_opened_comment = True
             for _ in range(joined_count):
                 out_lines.append("")
             i += joined_count
             continue
 
+        # Continuation lines of a `/*` comment opened on a blanked `#` directive line
+        if directive_opened_comment:
+            end_idx = line.find("*/")
+            if end_idx == -1:
+                out_lines.append("")
+                i += 1
+                continue
+            directive_opened_comment = False
+            in_block_comment = False
+            line = " " * (end_idx + 2) + line[end_idx + 2 :]
+
         # Track multi-line comments for non-directive lines
         active = all(a for a, _ in cond_stack)
         if not active:
+            if in_block_comment:
+                in_block_comment = _update_block_comment_state(line, in_block_comment)
             out_lines.append("")
             i += 1
             continue
@@ -1433,37 +1468,9 @@ def _strip_preprocessor_standalone(source: str) -> str:
                 i += 1
                 continue
 
-        # Update block comment state accurately on active code lines
-        j = 0
-        ln = len(line)
-        in_str: Optional[str] = None
-        while j < ln:
-            if in_block_comment:
-                if line[j] == "*" and j + 1 < ln and line[j + 1] == "/":
-                    in_block_comment = False
-                    j += 2
-                    continue
-                j += 1
-                continue
-            if in_str is not None:
-                if line[j] == "\\" and j + 1 < ln:
-                    j += 2
-                    continue
-                if line[j] == in_str:
-                    in_str = None
-                j += 1
-                continue
-            if line[j] in ('"', "'"):
-                in_str = line[j]
-                j += 1
-                continue
-            if line[j] == "/" and j + 1 < ln and line[j + 1] == "/":
-                break
-            if line[j] == "/" and j + 1 < ln and line[j + 1] == "*":
-                in_block_comment = True
-                j += 2
-                continue
-            j += 1
+        # Fast-path block comment state tracking on active code lines
+        if in_block_comment or "/*" in line:
+            in_block_comment = _update_block_comment_state(line, in_block_comment)
 
         out_lines.append(line)
         i += 1
@@ -1568,6 +1575,140 @@ def _resolve_include_dirs(filename: str, include_dirs: Sequence[str]) -> List[st
     return out
 
 
+def _scan_c_line_delims(line: str) -> Tuple[int, int]:
+    """Compute net `(brace_delta, paren_delta)` ignoring characters inside string/char literals."""
+    if '"' not in line and "'" not in line:
+        return (line.count("{") - line.count("}"), line.count("(") - line.count(")"))
+    bd = 0
+    pd = 0
+    in_q: Optional[str] = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_q is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_q:
+                in_q = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+        elif ch == "{":
+            bd += 1
+        elif ch == "}":
+            bd -= 1
+        elif ch == "(":
+            pd += 1
+        elif ch == ")":
+            pd -= 1
+        i += 1
+    return (bd, pd)
+
+
+_PURE_TAG_SKIP_ATTRS = frozenset({
+    "__extension__",
+    "__packed",
+    "__aligned",
+    "__may_alias__",
+    "__transparent_union__",
+    "__designated_init__",
+    "__randomize_layout",
+    "__no_randomize_layout",
+})
+
+
+def _is_pure_tag_decl(joined_stmt: str) -> bool:
+    """Return True iff `joined_stmt` is a pure `struct`/`union`/`enum` definition or forward decl.
+
+    Rejects variable definitions (`struct S s = ...;`, `struct S { int x; } g;`) and function
+    prototypes returning a struct/union/enum (`struct tm *gmtime(...);`).
+    """
+    n = len(joined_stmt)
+    i = 0
+    brace_depth = 0
+    paren_depth = 0
+    saw_brace = False
+    after_last_brace = False
+    in_q: Optional[str] = None
+    while i < n:
+        ch = joined_stmt[i]
+        if in_q is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_q:
+                in_q = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (joined_stmt[j].isalnum() or joined_stmt[j] == "_"):
+                j += 1
+            word = joined_stmt[i:j]
+            i = j
+            if brace_depth == 0 and paren_depth == 0:
+                if word in ("__attribute__", "__attribute", "__declspec", "__declspec__", "_Alignas", "__aligned"):
+                    k = i
+                    while k < n and joined_stmt[k] in " \t\r\n":
+                        k += 1
+                    if k < n and joined_stmt[k] == "(":
+                        d = 1
+                        k += 1
+                        while k < n and d > 0:
+                            c2 = joined_stmt[k]
+                            if c2 == "(":
+                                d += 1
+                            elif c2 == ")":
+                                d -= 1
+                            k += 1
+                        i = k
+                    continue
+                if word in _PURE_TAG_SKIP_ATTRS:
+                    continue
+                if after_last_brace:
+                    # Declarator identifier after closing `}` (e.g. `struct S { int x; } g;`)
+                    return False
+            continue
+        if ch == "{":
+            brace_depth += 1
+            saw_brace = True
+            after_last_brace = False
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            if brace_depth == 0:
+                after_last_brace = True
+            i += 1
+            continue
+        if ch == "(":
+            if brace_depth == 0 and paren_depth == 0 and not saw_brace:
+                return False
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+            continue
+        if brace_depth == 0 and paren_depth == 0:
+            if ch == "=":
+                return False
+            if ch == "*" and not saw_brace:
+                return False
+            if after_last_brace and ch == "*":
+                return False
+        i += 1
+    return True
+
+
 def _filter_gcc_e_output_with_sys_typedefs(
     pp_text: str,
     target_path: Optional[str] = None,
@@ -1576,17 +1717,30 @@ def _filter_gcc_e_output_with_sys_typedefs(
     """Filter `gcc -E` output using GCC/MinGW linemarker include-stack flags (`1`=enter, `2`=return, `3`=system).
 
     Handles POSIX, macOS, and Windows/MSYS2/MinGW drive-letter & backslash paths cleanly.
-    Skips declarations originating from system `#include <...>` headers while preserving
-    all macro expansions (such as `NULL`, `SIZE_MAX`, `true`, `false`) emitted inside user code,
-    and harvests simple system typedef names so user code referencing platform typedefs parses cleanly.
+    Tracks full brace/paren depth inside system headers so multi-line prototypes and inline
+    function bodies never leak middle lines (e.g. `struct file_handle *__handle`,
+    `union { _Float16 _Complex __a; } __u = { ... };`), while keeping pure `typedef` and
+    `struct`/`union`/`enum` definitions/forward declarations for type resolution.
     """
     out_lines: List[str] = []
     sys_lines: List[str] = []
     include_stack: List[bool] = []
     in_builtin = False
     in_current_sys_marker = False
-    sys_keep_active = False
-    sys_keep_depth = 0
+    sys_brace_depth = 0
+    sys_paren_depth = 0
+    sys_state = "idle"  # "idle" | "keep_td" | "cand_tag" | "drop"
+    sys_saw_brace = False
+    sys_cand_indices: List[int] = []
+    sys_cand_lines: List[str] = []
+
+    def _flush_sys_cand(accept: bool) -> None:
+        if accept:
+            for idx, text in zip(sys_cand_indices, sys_cand_lines):
+                out_lines[idx] = text
+        sys_cand_indices.clear()
+        sys_cand_lines.clear()
+
     target_norm: Optional[str] = _norm_fs_path(target_path) if target_path else None
     _sys_roots = {"/usr/include", "/usr/local/include"}
     explicit_user_prefixes: Tuple[str, ...] = tuple(
@@ -1609,8 +1763,6 @@ def _filter_gcc_e_output_with_sys_typedefs(
                 and any(cur_hdr_norm == pref or cur_hdr_norm.startswith(pref + "/") for pref in explicit_user_prefixes)
             )
             is_sys_path = (not is_pseudo) and (not is_explicit_user) and _is_system_header_path(norm_hdr_path)
-            # Always process include push/pop flags first — even on `<command-line> 2`
-            # returning from implicit `-include /usr/include/stdc-predef.h`!
             if "1" in flags:
                 is_sys = is_pseudo if is_explicit_user else ("3" in flags or is_pseudo or is_sys_path)
                 include_stack.append(is_sys)
@@ -1620,8 +1772,6 @@ def _filter_gcc_e_output_with_sys_typedefs(
                     include_stack.pop()
                 in_current_sys_marker = is_sys_path
             else:
-                # Note: GCC emits `# N "user.c" 3 4` (without flag `1`) for system-header
-                # macro expansions like `NULL` / `SIZE_MAX` inside user code — preserve those!
                 in_current_sys_marker = is_sys_path
 
             if is_pseudo:
@@ -1646,31 +1796,57 @@ def _filter_gcc_e_output_with_sys_typedefs(
             continue
         in_system_header = in_builtin or in_current_sys_marker or any(include_stack)
         if not in_system_header:
-            sys_keep_active = False
-            sys_keep_depth = 0
+            if sys_cand_indices:
+                _flush_sys_cand(False)
+            sys_state = "idle"
+            sys_brace_depth = 0
+            sys_paren_depth = 0
+            sys_saw_brace = False
             out_lines.append(line)
             continue
+
         sys_lines.append(line)
         stripped = line.strip()
-        if not sys_keep_active:
-            # System headers contribute type information only: keep `typedef` and
-            # `struct`/`union`/`enum` declarations so `size_t`/`FILE`/`uint8_t` resolve,
-            # drop their function declarations and definitions.
-            if not (stripped.startswith("typedef") or re.match(r"^(struct|union|enum)(?:\s|\{|$)", stripped)):
+        if sys_state == "idle":
+            if not stripped:
                 out_lines.append("")
                 continue
-            sys_keep_active = True
-            sys_keep_depth = 0
-        sys_keep_depth += (
-            line.count("{")
-            - line.count("}")
-            + line.count("(")
-            - line.count(")")
-        )
-        out_lines.append(line)
-        if sys_keep_depth <= 0 and stripped.endswith((";", "}")):
-            sys_keep_active = False
-            sys_keep_depth = 0
+            no_ext = re.sub(r"^(?:__extension__\s+)+", "", stripped)
+            if re.match(r"^typedef\b", no_ext):
+                sys_state = "keep_td"
+                out_lines.append(line)
+            elif re.match(r"^(?:struct|union|enum)\b", no_ext):
+                sys_state = "cand_tag"
+                sys_cand_indices.append(len(out_lines))
+                sys_cand_lines.append(line)
+                out_lines.append("")
+            else:
+                sys_state = "drop"
+                out_lines.append("")
+        elif sys_state == "keep_td":
+            out_lines.append(line)
+        elif sys_state == "cand_tag":
+            sys_cand_indices.append(len(out_lines))
+            sys_cand_lines.append(line)
+            out_lines.append("")
+        else:
+            out_lines.append("")
+
+        bd, pd = _scan_c_line_delims(line)
+        if bd > 0 or "{" in line:
+            sys_saw_brace = True
+        sys_brace_depth = max(0, sys_brace_depth + bd)
+        sys_paren_depth = max(0, sys_paren_depth + pd)
+
+        if sys_brace_depth == 0 and sys_paren_depth == 0:
+            if stripped.endswith(";") or (sys_state == "drop" and sys_saw_brace and stripped.endswith("}")):
+                if sys_state == "cand_tag":
+                    _flush_sys_cand(_is_pure_tag_decl("\n".join(sys_cand_lines)))
+                sys_state = "idle"
+                sys_saw_brace = False
+
+    if sys_cand_indices:
+        _flush_sys_cand(False)
 
     sys_td_names: Set[str] = set()
     sys_blob = "\n".join(sys_lines)
@@ -1827,9 +2003,9 @@ def _apply_declarator_mods(
 # ---------------------------------------------------------------------------
 
 
-_STORAGE_KWS = {"typedef", "extern", "static", "register", "auto", "_Thread_local"}
+_STORAGE_KWS = {"typedef", "extern", "static", "register", "auto", "_Thread_local", "__thread"}
 _FUNC_SPEC_KWS = {"inline", "__inline", "__inline__", "__forceinline", "_Noreturn"}
-_DECL_DECORATOR_KWS = {
+_DECL_DECORATOR_KWS = frozenset({
     "__declspec",
     "__declspec__",
     "__attribute__",
@@ -1846,6 +2022,138 @@ _DECL_DECORATOR_KWS = {
     "__unaligned",
     "__asm__",
     "__asm",
+    "_Alignas",
+    "__nonnull",
+})
+_DECL_NON_ASM_DECORATOR_KWS = frozenset({
+    "__extension__",
+    "__cdecl",
+    "__cdecl__",
+    "__stdcall",
+    "__stdcall__",
+    "__fastcall",
+    "__fastcall__",
+    "__thiscall",
+    "__vectorcall",
+    "__clrcall",
+    "__unaligned",
+})
+_DECL_PAREN_ATTR_KWS = frozenset({
+    "__attribute__",
+    "__attribute",
+    "_Alignas",
+    "__declspec",
+    "__declspec__",
+    "__nonnull",
+})
+_ASM_QUALS = frozenset({
+    "volatile",
+    "__volatile",
+    "__volatile__",
+    "inline",
+    "__inline",
+    "__inline__",
+    "goto",
+})
+_LINUX_BARE_ATTRS = frozenset({
+    "__init", "__exit", "__initdata", "__initconst", "__exitdata", "__exitconst",
+    "__init_or_module", "__initdata_or_module", "__meminit", "__meminitdata",
+    "__kernel", "__percpu", "__force", "__bitwise", "__must_check",
+    "__always_inline", "__always_unused", "__maybe_unused",
+    "noinline", "noinline_for_stack", "__noinline", "asmlinkage", "notrace", "nokprobe_inline",
+    "__cold", "__hot", "__pure", "__weak", "__visible", "__noreturn",
+    "__flatten", "__packed", "__read_mostly", "__ro_after_init",
+    "__cacheline_aligned", "__cacheline_aligned_in_smp",
+    "____cacheline_aligned", "____cacheline_aligned_in_smp",
+    "____cacheline_internodealigned_in_smp",
+    "__page_aligned_data", "__page_aligned_bss",
+    "__ref", "__refdata", "__refconst", "__sched", "__kprobes",
+    "__latent_entropy", "__randomize_layout", "__no_randomize_layout",
+    "__must_be_array", "__fix_address", "__no_sanitize",
+    "__THROW", "__THROWNL", "__LEAF", "__LEAF_ATTR", "__wur",
+    "__attribute_malloc__", "__attribute_pure__", "__attribute_const__",
+    "__attribute_deprecated__", "__attribute_warn_unused_result__",
+    "__attribute_used__", "__attribute_noinline__", "__attribute_artificial__",
+    "__nonstring", "__fallthrough", "__returns_nonnull",
+    "__extern_inline", "__extern_always_inline",
+    "__no_sanitize_address", "__no_sanitize_undefined", "__no_kcsan", "__no_kmsan",
+    # Real-world C library/runtime qualifiers (zlib, redis, FFmpeg, postgres, CPython, mimalloc)
+    "z_const", "redisAtomic",
+    "av_unused", "av_always_inline", "av_cold", "av_pure", "av_const", "av_restrict", "av_noinline",
+    "pg_noreturn", "pg_nodiscard", "pg_noinline", "pg_attribute_cold", "pg_attribute_hot",
+    "mi_attr_noexcept",
+    "Py_NO_INLINE", "_Py_HOT_FUNCTION", "Py_COLD_FUNCTION", "Py_EXTERN", "Py_ALWAYS_INLINE",
+    "TABLE_CONST", "__stored_key", "__init_memblock",
+    "PG_USED_FOR_ASSERTS_ONLY", "internal_function",
+    "ossl_unused",
+    "mi_decl_nodiscard", "mi_decl_export", "mi_decl_noinline", "mi_decl_restrict",
+    "_In_", "_Out_", "_Inout_", "_In_opt_", "_Out_opt_", "_Inout_opt_", "_Outptr_", "_Reserved_",
+})
+_LINUX_PAREN_ATTRS = frozenset({
+    "__aligned", "__counted_by", "__counted_by_le", "__counted_by_be",
+    "__counted_by_expr",
+    "__sized_by", "__sized_by_le", "__sized_by_be",
+    "__free", "__cleanup", "__context_unsafe", "__alias",
+    "__printf", "__scanf", "__acquires", "__releases", "__must_hold",
+    "__must_hold_shared", "__must_hold_exclusive", "__cond_acquires",
+    "__must_not_hold", "__no_context_analysis",
+    "__guarded_by", "__pt_guarded_by", "__counted_by_ptr",
+    "__requires_shared", "__requires_exclusive",
+    "__exclusive_lock_function", "__shared_lock_function", "__unlock_function",
+    "__no_thread_safety_analysis", "__must_hold_read", "__must_hold_write",
+    "__acquires_shared", "__releases_shared", "__acquire_shared", "__release_shared",
+    "__acquire", "__release", "__cond_lock", "__expects", "__guards_lock",
+    "__warnattr",
+    "__attr_access", "__attr_access_none", "__fortified_attr_access",
+    "__attr_dealloc", "__attribute_alloc_size__", "__attribute_alloc_align__",
+    "__attribute_copy__", "__attribute_format_arg__", "__attribute_format_strfmon__",
+    "pg_attribute_printf", "pg_attribute_format_arg", "pg_attribute_aligned",
+    "av_printf_format", "av_alloc_size", "DECLSPEC_ALIGN",
+})
+_ALIGNED_DECL_MACROS = frozenset({
+    "DECLARE_ALIGNED",
+    "DECLARE_ASM_ALIGNED",
+    "DECLARE_ASM_CONST",
+    "DECLARE_ALIGNED_ATOMIC",
+})
+_STMT_STANDALONE_MACROS = frozenset({
+    "Py_BEGIN_ALLOW_THREADS",
+    "Py_END_ALLOW_THREADS",
+    "_PySSL_FIX_ERRNO",
+    "Py_UNREACHABLE",
+    "Py_RETURN_NONE",
+    "Py_RETURN_TRUE",
+    "Py_RETURN_FALSE",
+})
+_STRUCT_EMBED_MACRO_SUFFIXES = (
+    "_HEAD",
+    "_VAR_HEAD",
+    "_FIELDS",
+    "_HEADER",
+    "_MEMBERS",
+    "_BASE",
+    "_BODY",
+    "_MIXIN",
+)
+_BINOP_PREC: Dict[str, int] = {
+    "||": 1,
+    "&&": 2,
+    "|": 3,
+    "^": 4,
+    "&": 5,
+    "==": 6,
+    "!=": 6,
+    "<": 7,
+    "<=": 7,
+    ">": 7,
+    ">=": 7,
+    "<<": 8,
+    ">>": 8,
+    "+": 9,
+    "-": 9,
+    "*": 10,
+    "/": 10,
+    "%": 10,
 }
 _TYPEOF_KWS = {"typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"}
 _ADDR_SPACE_KWS = {"__seg_gs", "__seg_fs", "__user", "__iomem", "__rcu"}
@@ -1893,9 +2201,19 @@ _TYPE_SPEC_KWS = {
     "__int16",
     "__int32",
     "__int64",
+    "_int64",
     "__int128",
     "__int128_t",
     "__uint128_t",
+    "_Float16",
+    "_Float32",
+    "_Float64",
+    "_Float128",
+    "_Float32x",
+    "_Float64x",
+    "_Complex",
+    "__complex__",
+    "_Imaginary",
     "struct",
     "union",
     "enum",
@@ -1918,6 +2236,7 @@ class _DeclSpecs:
     tag_name: Optional[str] = None
     defined_aggregate: bool = False
     link_section: str = ""
+    has_explicit_spec: bool = False
 
 
 class _CParser:
@@ -1932,11 +2251,14 @@ class _CParser:
         const_env: Optional[Dict[str, int]] = None,
         init_macros: Optional[Dict[str, CFnMacro]] = None,
         stmt_macros: Optional[Dict[str, CFnMacro]] = None,
+        str_macros: Optional[Dict[str, str]] = None,
     ) -> None:
         self.tokens = tokens
         self.init_macros: Dict[str, CFnMacro] = init_macros if init_macros is not None else {}
         self.stmt_macros: Dict[str, CFnMacro] = stmt_macros if stmt_macros is not None else {}
+        self.str_macros: Dict[str, str] = str_macros if str_macros is not None else {}
         self.pos = 0
+        self.cur: _Tok = self.tokens[0]
         self.filename = filename
         # Scoped symbol tables: value is CType for typedef, None for shadowed local variable
         base_td: Dict[str, Optional[CType]] = {}
@@ -1956,9 +2278,9 @@ class _CParser:
 
     # --- Token Navigation ---------------------------------------------------
 
-    @property
-    def cur(self) -> _Tok:
-        return self.tokens[self.pos]
+    def _restore(self, pos: int) -> None:
+        self.pos = pos
+        self.cur = self.tokens[pos]
 
     def peek(self, offset: int = 1) -> _Tok:
         idx = self.pos + offset
@@ -1967,9 +2289,10 @@ class _CParser:
         return self.tokens[idx]
 
     def advance(self) -> _Tok:
-        tok = self.tokens[self.pos]
+        tok = self.cur
         if self.pos + 1 < len(self.tokens):
             self.pos += 1
+            self.cur = self.tokens[self.pos]
         return tok
 
     def match(self, kind: str, value: Optional[str] = None) -> Optional[_Tok]:
@@ -2024,10 +2347,24 @@ class _CParser:
         return None
 
     def lookup_typedef(self, name: str) -> Optional[CType]:
+        if len(self.scopes) == 1:
+            return self.scopes[0].get(name)
         for scope in reversed(self.scopes):
             if name in scope:
                 return scope[name]
         return None
+
+    def _is_known_value_ident(self, name: str) -> bool:
+        if name in self.const_env:
+            return True
+        for scope in reversed(self.var_type_scopes):
+            if name in scope:
+                return True
+        if len(self.scopes) > 1:
+            for scope in reversed(self.scopes[1:]):
+                if name in scope and scope[name] is None:
+                    return True
+        return False
 
     def is_typedef_name(self, name: str) -> bool:
         return self.lookup_typedef(name) is not None
@@ -2044,7 +2381,7 @@ class _CParser:
         while self.cur.kind == "STR":
             parts.append(_unescape_c_string(self.advance().value))
         if not parts or not self.match("OP", ")"):
-            self.pos = saved
+            self._restore(saved)
             return False
         if section_out is not None:
             section_out.append("".join(parts))
@@ -2063,7 +2400,7 @@ class _CParser:
                 if address_space_out is not None:
                     address_space_out.append(f"address_space({lit.value})")
                 return True
-        self.pos = saved
+        self._restore(saved)
         return False
 
     def _skip_attribute_parens(
@@ -2112,60 +2449,56 @@ class _CParser:
         self,
         *,
         keep_asm: bool = False,
+        in_decl: bool = True,
         section_out: Optional[List[str]] = None,
         address_space_out: Optional[List[str]] = None,
         asm_reg_out: Optional[List[str]] = None,
     ) -> None:
-        """Skip GNU/MinGW/MSVC/Linux decorators: `__extension__`, `__attribute__((...))`, `__declspec(...)`,
-        calling conventions, `_Alignas(...)`, optional kernel section tags, and (unless `keep_asm=True`) `__asm__(...)`."""
-        _LINUX_DECOR = {
-            "__init", "__exit", "__kernel", "__percpu",
-            "__force", "__bitwise", "__must_check", "__always_inline",
-            "noinline", "asmlinkage", "notrace", "__cold", "__hot", "__initdata",
-            "__read_mostly", "__ro_after_init", "__ref", "__latent_entropy",
-        }
+        """Skip GNU/MinGW/MSVC/Linux/glibc decorators: `__extension__`, `__attribute__((...))`,
+        `__declspec(...)`, calling conventions, `_Alignas(...)`, contextual C23 `alignas(...)`,
+        `__nonnull ((...))`, kernel/glibc attribute macros, and (unless `keep_asm=True`) `__asm__(...)`."""
         while True:
             tok = self.cur
-            if (
-                tok.kind == "IDENT"
-                and tok.value in ("__section__", "__section")
-                and not self.is_typedef_name(tok.value)
-                and self.peek(1).kind == "OP"
-                and self.peek(1).value == "("
-            ):
-                saved_sec = self.pos
-                self.advance()
-                if self._consume_section_attr_arg(section_out):
+            kind = tok.kind
+            if kind != "KW" and kind != "IDENT":
+                break
+            val = tok.value
+            if kind == "IDENT":
+                if (
+                    val in ("__section__", "__section")
+                    and not self.is_typedef_name(val)
+                    and self.peek(1).kind == "OP"
+                    and self.peek(1).value == "("
+                ):
+                    saved_sec = self.pos
+                    self.advance()
+                    if self._consume_section_attr_arg(section_out):
+                        continue
+                    self._restore(saved_sec)
+                if in_decl and val == "alignas" and self.peek(1).kind == "OP" and self.peek(1).value == "(":
+                    self.advance()
+                    self._skip_balanced_parens()
                     continue
-                self.pos = saved_sec
-            if tok.kind == "IDENT" and tok.value in _LINUX_DECOR:
-                nxt = self.peek(1)
-                if nxt.kind in ("KW", "IDENT") or (nxt.kind == "OP" and nxt.value == "*"):
+                if in_decl and val in _LINUX_PAREN_ATTRS and not self.is_typedef_name(val):
+                    nxt = self.peek(1)
+                    if nxt.kind == "OP" and nxt.value == "(":
+                        self.advance()
+                        self._skip_balanced_parens()
+                        continue
+                    if val == "__aligned":
+                        self.advance()
+                        continue
+                if in_decl and val in _LINUX_BARE_ATTRS and not self.is_typedef_name(val):
                     self.advance()
                     continue
-            if tok.kind == "KW" and tok.value in (
-                "__extension__",
-                "__cdecl",
-                "__cdecl__",
-                "__stdcall",
-                "__stdcall__",
-                "__fastcall",
-                "__fastcall__",
-                "__thiscall",
-                "__vectorcall",
-                "__clrcall",
-                "__unaligned",
-            ):
+                break
+            if val in _DECL_NON_ASM_DECORATOR_KWS:
                 self.advance()
                 continue
-            if tok.kind == "KW" and tok.value in (
-                "__attribute__",
-                "__attribute",
-                "_Alignas",
-                "__declspec",
-                "__declspec__",
-            ):
-                is_attr = tok.value in ("__attribute__", "__attribute")
+            if val in _DECL_PAREN_ATTR_KWS:
+                is_attr = val in ("__attribute__", "__attribute")
+                if val == "__nonnull" and not (self.peek(1).kind == "OP" and self.peek(1).value == "("):
+                    break
                 self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
                     if is_attr:
@@ -2176,17 +2509,9 @@ class _CParser:
                     else:
                         self._skip_balanced_parens()
                 continue
-            if not keep_asm and tok.kind == "KW" and tok.value in ("__asm__", "__asm", "asm"):
+            if not keep_asm and val in ("__asm__", "__asm", "asm"):
                 self.advance()
-                while self.cur.kind == "KW" and self.cur.value in (
-                    "volatile",
-                    "__volatile",
-                    "__volatile__",
-                    "inline",
-                    "__inline",
-                    "__inline__",
-                    "goto",
-                ):
+                while self.cur.kind == "KW" and self.cur.value in _ASM_QUALS:
                     self.advance()
                 if self.cur.kind == "OP" and self.cur.value == "(":
                     if asm_reg_out is not None:
@@ -2198,7 +2523,7 @@ class _CParser:
                         if parts and self.match("OP", ")"):
                             asm_reg_out.append("".join(parts))
                             continue
-                        self.pos = saved_asm
+                        self._restore(saved_asm)
                     self._skip_balanced_parens()
                 elif self.cur.kind == "OP" and self.cur.value == "{":
                     self.advance()
@@ -2213,11 +2538,20 @@ class _CParser:
             break
 
     def _is_counted_by_attr_ident(self, tok: _Tok) -> bool:
-        """GCC/Clang/vkd3d counted-by / sized-by macro attribute annotations (`vkd3d_counted_by(n)`, `__counted_by(n)`)."""
+        """GCC/Clang/vkd3d/Linux counted-by / sized-by macro attribute annotations."""
         if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
             return False
         v = tok.value
-        return v.endswith(("_counted_by", "_counted_by_or_null", "_sized_by", "_sized_by_or_null"))
+        return v.endswith((
+            "_counted_by",
+            "_counted_by_or_null",
+            "_counted_by_le",
+            "_counted_by_be",
+            "_sized_by",
+            "_sized_by_or_null",
+            "_sized_by_le",
+            "_sized_by_be",
+        ))
 
     def _skip_trailing_attr_macros(
         self,
@@ -2225,7 +2559,7 @@ class _CParser:
         section_out: Optional[List[str]] = None,
         asm_reg_out: Optional[List[str]] = None,
     ) -> None:
-        """Skip trailing ALL_CAPS or `*_counted_by(...)` attribute macros after a declarator."""
+        """Skip chained trailing ALL_CAPS, Linux/glibc, or `*_counted_by(...)` attribute macros."""
         self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
         while self._is_macro_prefix_ident(self.cur) or self._is_counted_by_attr_ident(self.cur):
             nxt = self.peek(1)
@@ -2238,17 +2572,39 @@ class _CParser:
                 self._skip_balanced_parens()
                 self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
                 continue
+            if self._is_macro_prefix_ident(self.cur) and (
+                (nxt.kind == "KW" and nxt.value in _DECL_DECORATOR_KWS)
+                or (
+                    nxt.kind == "IDENT"
+                    and (
+                        nxt.value in _LINUX_BARE_ATTRS
+                        or nxt.value in _LINUX_PAREN_ATTRS
+                        or self._is_macro_prefix_ident(nxt)
+                        or self._is_counted_by_attr_ident(nxt)
+                    )
+                )
+            ):
+                self.advance()
+                self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
+                continue
             break
 
     def _is_macro_prefix_ident(self, tok: _Tok) -> bool:
         """Uppercase, non-typedef identifiers used as declaration decorators (`STBTT_DEF`, `DRWAV_API`)."""
-        if tok.kind != "IDENT" or len(tok.value) < 2 or self.is_typedef_name(tok.value):
-            return False
-        return all(c.isupper() or c.isdigit() or c == "_" for c in tok.value) and any(c.isalpha() for c in tok.value)
+        v = tok.value
+        return (
+            tok.kind == "IDENT"
+            and len(v) >= 2
+            and v.isupper()
+            and "$" not in v
+            and not self.is_typedef_name(v)
+        )
 
     def _is_decl_prefix_macro(self, tok: _Tok, nxt: _Tok, *, has_type: bool = False) -> bool:
         """True when `tok` decorates a declaration instead of naming its type."""
         if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
+            return False
+        if tok.value in _ALIGNED_DECL_MACROS:
             return False
         if self._is_counted_by_attr_ident(tok) and nxt.kind == "OP" and nxt.value == "(":
             return True
@@ -2271,6 +2627,9 @@ class _CParser:
             return self._is_macro_prefix_ident(tok) and (
                 nxt.kind == "IDENT" or (nxt.kind == "OP" and nxt.value == "*")
             )
+        if nxt.kind == "OP" and nxt.value == "(" and self.peek(2).kind == "OP" and self.peek(2).value == "*":
+            # Function-pointer return type: `OSSL_TIME (*now)(void *arg);`
+            return False
         return self._is_macro_prefix_ident(tok) and (
             (nxt.kind == "OP" and nxt.value == "(")
             or nxt.line > tok.line
@@ -2376,7 +2735,7 @@ class _CParser:
     # --- Lookahead Predicates -----------------------------------------------
 
     def _is_decl_start(self) -> bool:
-        """Return True if current position begins a C11 declaration (typedef-aware!)."""
+        """Return True if current position begins a C11/C23 declaration (typedef-aware!)."""
         saved = self.pos
         self._skip_gnu_junk()
         tok = self.cur
@@ -2388,27 +2747,135 @@ class _CParser:
                 or tok.value in _QUAL_KWS
                 or tok.value in _TYPE_SPEC_KWS
                 or tok.value in _TYPEOF_KWS
-                or tok.value in ("_Static_assert", "static_assert")
+                or tok.value in ("_Static_assert", "static_assert", "_Alignas")
             ):
                 res = True
         elif tok.kind == "IDENT":
+            nxt = self.peek(1)
             # A label `IDENT :` is never a declaration even if IDENT matches a typedef name!
-            if self.peek(1).kind == "OP" and self.peek(1).value == ":":
+            if nxt.kind == "OP" and nxt.value == ":":
                 res = False
+            elif tok.value == "alignas" and nxt.kind == "OP" and nxt.value == "(":
+                res = True
             elif self.is_typedef_name(tok.value):
-                # Guard against calling a function/variable shadowed or casting:
-                # If followed by `(` and NOT `(*` and NOT a declarator like `T (x);`,
-                # check carefully: `MyInt *p;` -> next is `*` (True); `MyInt x;` -> next is IDENT (True).
-                nxt = self.peek(1)
-                if nxt.kind == "OP" and nxt.value in (".", "->", "[", "++", "--", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "?", ",", ";", "==", "!=", "<", "<=", ">", ">=", "+", "-", "/", "%", "&", "|", "^", "&&", "||", "<<", ">>"):
+                if nxt.kind == "OP" and nxt.value in (
+                    ".", "->", "[", "++", "--", "=", "+=", "-=", "*=", "/=", "%=",
+                    "&=", "|=", "^=", "<<=", ">>=", "?", ",", ";", "==", "!=", "<",
+                    "<=", ">", ">=", "+", "-", "/", "%", "&", "|", "^", "&&", "||",
+                    "<<", ">>",
+                ):
                     res = False
                 else:
                     res = True
-            elif self.peek(1).kind == "IDENT" and (
-                not self._is_macro_prefix_ident(tok) or self.peek(1).line == tok.line
+            elif self._is_macro_prefix_ident(tok) and nxt.kind == "OP" and nxt.value == "(":
+                # Parameterized ALL_CAPS decl prefix macro: `ZC_NUMA_ALIGNAS(16) uint8_t buf[64];`
+                self.advance()
+                self._skip_balanced_parens()
+                self._skip_gnu_junk()
+                after = self.cur
+                if after.kind == "KW" and (
+                    after.value in _TYPE_SPEC_KWS
+                    or after.value in _QUAL_KWS
+                    or after.value in _STORAGE_KWS
+                    or after.value in _FUNC_SPEC_KWS
+                    or after.value in _TYPEOF_KWS
+                    or after.value in ("_Static_assert", "static_assert", "_Alignas")
+                ):
+                    res = True
+                elif after.kind == "OP" and after.value == "*":
+                    # Type-constructor macro pointer decl: `STACK_OF(X509_ATTRIBUTE) *sk;`
+                    res = True
+                elif after.kind == "IDENT" and (
+                    self.is_typedef_name(after.value)
+                    or (after.value == "alignas" and self.peek(1).kind == "OP" and self.peek(1).value == "(")
+                    or self.peek(1).kind == "IDENT"
+                ):
+                    res = True
+            elif nxt.kind == "IDENT" and (
+                not self._is_macro_prefix_ident(tok) or nxt.line == tok.line
             ):
                 res = True
-        self.pos = saved
+            elif self._is_decl_prefix_macro(tok, nxt, has_type=False) and (
+                (
+                    nxt.kind == "KW"
+                    and (
+                        nxt.value in _TYPE_SPEC_KWS
+                        or nxt.value in _QUAL_KWS
+                        or nxt.value in _STORAGE_KWS
+                        or nxt.value in _FUNC_SPEC_KWS
+                        or nxt.value in _TYPEOF_KWS
+                        or nxt.value == "_Alignas"
+                    )
+                )
+                or (
+                    nxt.kind == "IDENT"
+                    and (
+                        self.is_typedef_name(nxt.value)
+                        or (nxt.value == "alignas" and self.peek(2).kind == "OP" and self.peek(2).value == "(")
+                        or (self.peek(2).kind == "IDENT" and self.peek(2).line == nxt.line)
+                        or (
+                            self.peek(2).kind == "OP"
+                            and self.peek(2).value == "("
+                            and self.peek(3).kind == "OP"
+                            and self.peek(3).value == "*"
+                        )
+                    )
+                )
+            ):
+                res = True
+            elif (
+                not self._is_known_value_ident(tok.value)
+                and nxt.kind == "OP"
+                and nxt.value == "*"
+            ):
+                # Disambiguate unknown-typedef pointer decl (`Foo *p = ...;`, `Foo *a[3] = { ... };`,
+                # `Foo **pp;`, `Foo *const p;`) from multiplication (`x * y;`).
+                self.advance()  # base type ident
+                star_count = 0
+                has_ptr_qual = False
+                while self.cur.kind == "OP" and self.cur.value == "*":
+                    star_count += 1
+                    self.advance()
+                    while True:
+                        if self.cur.kind == "KW" and self.cur.value in _QUAL_KWS:
+                            has_ptr_qual = True
+                            self.advance()
+                        elif self.cur.kind == "KW" and self.cur.value in ("__attribute__", "__attribute"):
+                            has_ptr_qual = True
+                            self.advance()
+                            if self.cur.kind == "OP" and self.cur.value == "(":
+                                self._skip_balanced_parens()
+                        elif self._is_counted_by_attr_ident(self.cur) and self.peek(1).kind == "OP" and self.peek(1).value == "(":
+                            has_ptr_qual = True
+                            self.advance()
+                            self._skip_balanced_parens()
+                        else:
+                            break
+                if star_count > 0 and self.cur.kind == "IDENT":
+                    self.advance()  # variable name
+                    has_array_dim = False
+                    while self.cur.kind == "OP" and self.cur.value == "[":
+                        has_array_dim = True
+                        self.advance()
+                        depth = 1
+                        while depth > 0 and self.cur.kind != "EOF":
+                            if self.cur.kind == "OP" and self.cur.value == "[":
+                                depth += 1
+                            elif self.cur.kind == "OP" and self.cur.value == "]":
+                                depth -= 1
+                            self.advance()
+                    term = self.cur
+                    if term.kind == "OP" and term.value in ("=", ","):
+                        res = True
+                    elif term.kind == "OP" and term.value == ";" and (
+                        star_count >= 2
+                        or has_ptr_qual
+                        or has_array_dim
+                        or tok.value[0].isupper()
+                        or tok.value.endswith(("_t", "_s"))
+                    ):
+                        res = True
+        self._restore(saved)
         return res
 
     def _is_type_name_start(self) -> bool:
@@ -2437,21 +2904,240 @@ class _CParser:
                 continue
             self._parse_external_decl(leading_section=leading_sec[-1] if leading_sec else "")
 
+    def _skip_balanced_braces(self) -> None:
+        self.expect("OP", "{")
+        depth = 1
+        while depth > 0 and self.cur.kind != "EOF":
+            if self.cur.kind == "OP" and self.cur.value == "{":
+                depth += 1
+            elif self.cur.kind == "OP" and self.cur.value == "}":
+                depth -= 1
+            self.advance()
+
+    def _skip_macro_arg_balanced(self) -> None:
+        """Skip one un-preprocessed macro call argument up to top-level `,` or `)`."""
+        pdepth = 0
+        bdepth = 0
+        sdepth = 0
+        while self.cur.kind != "EOF":
+            if self.cur.kind == "OP":
+                v = self.cur.value
+                if pdepth == 0 and bdepth == 0 and sdepth == 0 and v in (",", ")"):
+                    break
+                if v == "(":
+                    pdepth += 1
+                elif v == ")":
+                    pdepth = max(0, pdepth - 1)
+                elif v == "{":
+                    bdepth += 1
+                elif v == "}":
+                    bdepth = max(0, bdepth - 1)
+                elif v == "[":
+                    sdepth += 1
+                elif v == "]":
+                    sdepth = max(0, sdepth - 1)
+            self.advance()
+
+    def _try_parse_aligned_decl_macro(self) -> Optional[Tuple[CType, str, bool, bool, bool, _Tok]]:
+        """Parse 3-arg aligned decl macros: `DECLARE_ALIGNED(align, type, name)`."""
+        tok = self.cur
+        if (
+            tok.kind != "IDENT"
+            or tok.value not in _ALIGNED_DECL_MACROS
+            or self.peek(1).kind != "OP"
+            or self.peek(1).value != "("
+        ):
+            return None
+        saved = self.pos
+        try:
+            self.advance()  # macro name
+            self.expect("OP", "(")
+            _align_expr = self._parse_assignment_expr()
+            self.expect("OP", ",")
+            inner_specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
+            self.expect("OP", ",")
+            inner_name = self.expect("IDENT").value
+            self.expect("OP", ")")
+            return (
+                inner_specs.base_type,
+                inner_name,
+                inner_specs.is_static,
+                inner_specs.is_const,
+                inner_specs.is_extern,
+                tok,
+            )
+        except CLiftParseError:
+            self._restore(saved)
+            return None
+
+    def _parse_decl_suffix_mods(self, base_type: CType) -> CType:
+        """Apply trailing `[dim]` array suffixes after an aligned-decl macro."""
+        mods: List[_DeclMod] = []
+        while self.match("OP", "["):
+            while self.cur.kind == "KW" and (self.cur.value == "static" or self.cur.value in _QUAL_KWS):
+                self.advance()
+            arr_len: Optional[int] = None
+            if self.match("OP", "*"):
+                arr_len = None
+            elif not (self.cur.kind == "OP" and self.cur.value == "]"):
+                len_expr = self._parse_assignment_expr()
+                ev = _eval_const_int_expr(len_expr, self.const_env, self._lookup_var_type)
+                arr_len = ev[0] if ev is not None else None
+            self.expect("OP", "]")
+            mods.append(_ArrayMod(length=arr_len))
+        if not mods:
+            return base_type
+        ty, _, _ = _apply_declarator_mods(base_type, mods)
+        return ty
+
+    def _try_skip_top_level_macro_call(self, specs: _DeclSpecs) -> bool:
+        """Consume un-preprocessed top-level macro invocations with no explicit return type.
+
+        Handles `module_exit(fn)`, `module_param_cb(a, &b, &c, 0644);`, `kunit_test_suites(&s);`,
+        `ASN1_SEQUENCE_cb(A, b) = { ... } ASN1_SEQUENCE_END_cb(...)`, `StaticAssertDecl(a == b, "m");`,
+        `PyDoc_STRVAR(doc, "a" "b");`, `IMPLEMENT_PEM_rw(...)` (missing trailing `;`).
+        """
+        if specs.has_explicit_spec or self.cur.kind != "IDENT" or self.peek(1).kind != "OP" or self.peek(1).value != "(":
+            return False
+        saved = self.pos
+        macro_tok = self.cur
+        self.advance()  # macro ident
+        self._skip_balanced_parens()
+        after_paren = self.pos
+        self._skip_trailing_attr_macros()
+        nxt = self.cur
+        # Real C/K&R function definition: `foo(int x) { ... }` or `foo(a, b) int a; { ... }`
+        if nxt.kind == "OP" and nxt.value == "{":
+            # Only treat as macro body if macro name is ALL_CAPS (e.g. SYSCALL_DEFINE2)
+            if self._is_macro_prefix_ident(macro_tok):
+                self._skip_balanced_braces()
+                self.match("OP", ";")
+                return True
+            self._restore(saved)
+            return False
+        # Initialized top-level macro: `ASN1_SEQUENCE_cb(...) = { ... } ASN1_SEQUENCE_END_cb(...);`
+        if nxt.kind == "OP" and nxt.value == "=":
+            self.advance()
+            if self.cur.kind == "OP" and self.cur.value == "{":
+                self._skip_balanced_braces()
+            else:
+                while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == ";"):
+                    if self.cur.kind == "OP" and self.cur.value == "(":
+                        self._skip_balanced_parens()
+                    elif self.cur.kind == "OP" and self.cur.value == "{":
+                        self._skip_balanced_braces()
+                    else:
+                        self.advance()
+            # Optional trailing macro such as `ASN1_SEQUENCE_END_cb(A, A)`
+            if self.cur.kind == "IDENT" and self._is_macro_prefix_ident(self.cur):
+                self.advance()
+                if self.cur.kind == "OP" and self.cur.value == "(":
+                    self._skip_balanced_parens()
+            self.match("OP", ";")
+            return True
+        # Semicolon-terminated or EOF-terminated bare call with NO return type is never valid C11
+        if nxt.kind == "OP" and nxt.value == ";":
+            self.advance()
+            return True
+        if nxt.kind == "EOF":
+            return True
+        # Standalone macro without `;` followed by another top-level macro or decl on a new line
+        if nxt.line > macro_tok.line and (
+            macro_tok.value.startswith(("module_", "MODULE_", "EXPORT_", "DECLARE_", "DEFINE_", "IMPLEMENT_", "ASN1_", "PyDoc_", "_Py_"))
+            or self._is_macro_prefix_ident(nxt)
+            or nxt.value.startswith(("module_", "MODULE_", "EXPORT_", "DECLARE_", "DEFINE_"))
+            or (nxt.kind == "KW" and nxt.value in (_STORAGE_KWS | _FUNC_SPEC_KWS | _TYPE_SPEC_KWS))
+            or (nxt.kind == "IDENT" and self.is_typedef_name(nxt.value))
+        ):
+            self._restore(after_paren)
+            return True
+        self._restore(saved)
+        return False
+
     def _parse_external_decl(self, *, leading_section: str = "") -> None:
+        aligned = self._try_parse_aligned_decl_macro()
+        if aligned is not None:
+            a_base, a_name, a_static, a_const, a_extern, a_tok = aligned
+            a_type = self._parse_decl_suffix_mods(a_base)
+            self._skip_trailing_attr_macros()
+            a_init: Optional[CExpr] = None
+            if self.match("OP", "="):
+                a_init = self._parse_initializer()
+            self.match("OP", ";")
+            self.globals.append(
+                CGlobalVar(
+                    name=a_name,
+                    type=a_type,
+                    init=a_init,
+                    is_static=a_static,
+                    is_extern=a_extern,
+                    is_const=a_const or a_type.is_const,
+                    span=self._span(a_tok),
+                    link_section=leading_section,
+                )
+            )
+            return
+
         start_tok = self.cur
         specs = self._parse_decl_specifiers(is_top_level=True)
 
-        # Standalone `struct Foo { ... };` / `enum Kind { ... };` / `union U { ... };`
+        # Trailing standalone macro left us at EOF (e.g. `__END_DECLS`, `__LDBL_REDIR_DECL(fn)`).
+        if self.cur.kind == "EOF":
+            return
+
+        # Standalone `struct Foo { ... };` / `enum Kind { ... };` / `union U { ... };` / `EXPORT_SYMBOL(fn);`
         if self.match("OP", ";"):
+            return
+
+        # Macro-defined per-CPU / global initializer (`DEFINE_PER_CPU(int, x) = 0;`)
+        if self.match("OP", "="):
+            self._parse_initializer()
+            self.match("OP", ";")
+            return
+
+        # Macro-defined function body (`SYSCALL_DEFINE2(...) { ... }`)
+        if self.cur.kind == "OP" and self.cur.value == "{":
+            self._skip_balanced_braces()
+            self.match("OP", ";")
+            return
+
+        # Macro-defined `static const DECLARE_ALIGNED(16, float, name)[N] = { ... };`
+        if self.cur.kind == "IDENT" and self.cur.value in _ALIGNED_DECL_MACROS and self.peek(1).kind == "OP" and self.peek(1).value == "(":
+            aligned2 = self._try_parse_aligned_decl_macro()
+            if aligned2 is not None:
+                a_base, a_name, a_static, a_const, a_extern, a_tok = aligned2
+                a_type = self._parse_decl_suffix_mods(a_base)
+                self._skip_trailing_attr_macros()
+                a_init2: Optional[CExpr] = None
+                if self.match("OP", "="):
+                    a_init2 = self._parse_initializer()
+                self.match("OP", ";")
+                self.globals.append(
+                    CGlobalVar(
+                        name=a_name,
+                        type=a_type,
+                        init=a_init2,
+                        is_static=specs.is_static or a_static,
+                        is_extern=specs.is_extern or a_extern,
+                        is_const=specs.is_const or a_const or a_type.is_const,
+                        span=self._span(a_tok),
+                        link_section=specs.link_section or leading_section,
+                    )
+                )
+                return
+
+        # Un-preprocessed top-level macro call with no explicit return type
+        if self._try_skip_top_level_macro_call(specs):
             return
 
         # Parse first declarator (may be a function definition if followed by `{`)
         first_decl_start = self.cur
         decl_sec: List[str] = []
         decl_asm_reg: List[str] = []
-        name, final_type, fn_params, is_variadic = self._parse_declarator(
+        name, final_type, fn_params, is_variadic, is_kr = self._parse_declarator_ex(
             specs.base_type,
             allow_abstract=False,
+            allow_kr=True,
             section_out=decl_sec,
             asm_reg_out=decl_asm_reg if specs.is_register else None,
         )
@@ -2460,6 +3146,21 @@ class _CParser:
             asm_reg_out=decl_asm_reg if specs.is_register else None,
         )
         decl_link_section = decl_sec[-1] if decl_sec else (specs.link_section or leading_section)
+
+        # K&R old-style function parameter declarations before `{`
+        if fn_params is not None and is_kr and self._is_decl_start():
+            kr_types: Dict[str, CType] = {}
+            while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "{"):
+                if not self._is_decl_start():
+                    break
+                for kd in self._parse_local_decl(consume_semi=True):
+                    if isinstance(kd, CVarDecl) and kd.name:
+                        kr_types[kd.name] = kd.type
+            if kr_types:
+                fn_params = tuple(
+                    CParam(name=p.name, type=kr_types.get(p.name, p.type), span=p.span)
+                    for p in fn_params
+                )
 
         # Function definition: `ret fn(params) { ... }`
         if fn_params is not None and self.cur.kind == "OP" and self.cur.value == "{":
@@ -2720,7 +3421,7 @@ class _CParser:
                     is_extern = True
                     self.advance()
                     continue
-                if w in ("register", "auto", "_Thread_local"):
+                if w in ("register", "auto", "_Thread_local", "__thread"):
                     if w == "register":
                         is_register = True
                     self.advance()
@@ -2794,6 +3495,20 @@ class _CParser:
 
             # Typedef name ONLY if no type specifier has been seen yet!
             if tok.kind == "IDENT" and resolved_type is None and not spec_words:
+                if (
+                    tok.value in ("_Py_ALIGNED_DEF", "ALIGNED_DEF", "AV_ALIGNED")
+                    and self.peek(1).kind == "OP"
+                    and self.peek(1).value == "("
+                ):
+                    # 2-arg alignment + type wrapper macro: `_Py_ALIGNED_DEF(64, unsigned char) buf[];`
+                    self.advance()
+                    self.expect("OP", "(")
+                    _al = self._parse_assignment_expr()
+                    self.expect("OP", ",")
+                    inner_specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
+                    self.expect("OP", ")")
+                    resolved_type = inner_specs.base_type
+                    continue
                 td = self.lookup_typedef(tok.value)
                 if td is not None:
                     resolved_type = td
@@ -2801,12 +3516,36 @@ class _CParser:
                     continue
                 nxt = self.peek(1)
                 if (
+                    self._is_macro_prefix_ident(tok)
+                    and nxt.kind == "OP"
+                    and nxt.value == "("
+                ):
+                    # Type-constructor macro: `STACK_OF(X509_ATTRIBUTE) *sk;`
+                    saved_tc = self.pos
+                    self.advance()
+                    self._skip_balanced_parens()
+                    after_tc = self.cur
+                    if after_tc.kind == "OP" and after_tc.value == "*":
+                        resolved_type = CType.struct(tok.value, c_name=tok.value)
+                        continue
+                    self._restore(saved_tc)
+                if (
                     nxt.kind == "IDENT"
                     or (allow_unknown_scalar_cast and nxt.kind == "OP" and nxt.value == ")")
                     or (
                         (is_top_level or allow_unknown_ptr_typedef)
                         and (
                             (nxt.kind == "OP" and nxt.value == "*")
+                            or (
+                                nxt.kind == "OP"
+                                and nxt.value == "["
+                                and self.peek(2).kind == "OP"
+                                and self.peek(2).value == "]"
+                                and self.peek(3).kind == "OP"
+                                and self.peek(3).value == ")"
+                                and self.peek(4).kind == "OP"
+                                and self.peek(4).value == "{"
+                            )
                             or (
                                 nxt.kind == "OP"
                                 and nxt.value == "("
@@ -2823,6 +3562,18 @@ class _CParser:
                     continue
             break
 
+        has_explicit_spec = (
+            resolved_type is not None
+            or bool(spec_words)
+            or is_typedef
+            or is_static
+            or is_extern
+            or is_inline
+            or is_const
+            or is_volatile
+            or is_restrict
+            or is_register
+        )
         if resolved_type is None:
             resolved_type = self._resolve_builtin_specifiers(spec_words)
 
@@ -2846,6 +3597,7 @@ class _CParser:
             tag_name=tag_name,
             defined_aggregate=defined_agg,
             link_section=sec_out[-1] if sec_out else "",
+            has_explicit_spec=has_explicit_spec,
         )
 
     @staticmethod
@@ -2858,8 +3610,12 @@ class _CParser:
         has_short = "short" in words
         has_char = "char" in words
         has_void = "void" in words
-        has_float = "float" in words
-        has_double = "double" in words
+        has_float = any(
+            w in words for w in ("float", "_Float16", "_Float32", "_Float32x")
+        )
+        has_double = any(
+            w in words for w in ("double", "_Float64", "_Float64x", "_Float128")
+        )
         has_bool = "_Bool" in words
         raw_name = " ".join(words)
 
@@ -2873,7 +3629,7 @@ class _CParser:
             return CType.prim("u16" if has_unsigned else "i16", c_name=raw_name)
         if "__int32" in words:
             return CType.prim("u32" if has_unsigned else "i32", c_name=raw_name)
-        if "__int64" in words:
+        if "__int64" in words or "_int64" in words:
             return CType.prim("u64" if has_unsigned else "i64", c_name=raw_name)
         if "__int128" in words or "__int128_t" in words:
             return CType.prim("u128" if has_unsigned else "i128", c_name=raw_name)
@@ -2921,9 +3677,51 @@ class _CParser:
                 if self.cur.kind == "KW" and self.cur.value in ("_Static_assert", "static_assert"):
                     self._skip_static_assert()
                     continue
+                if (
+                    self.cur.kind == "IDENT"
+                    and self.cur.value.endswith(_STRUCT_EMBED_MACRO_SUFFIXES)
+                    and not self.is_typedef_name(self.cur.value)
+                ):
+                    nxt_em = self.peek(1)
+                    if (nxt_em.kind == "OP" and nxt_em.value == "}") or (
+                        nxt_em.line > self.cur.line
+                        and not (nxt_em.kind == "OP" and nxt_em.value in (";", ",", "*"))
+                    ):
+                        self.advance()
+                        continue
+                    if nxt_em.kind == "OP" and nxt_em.value == "(":
+                        saved_em = self.pos
+                        self.advance()
+                        self._skip_balanced_parens()
+                        after_em = self.cur
+                        if (after_em.kind == "OP" and after_em.value == "}") or (
+                            after_em.line > nxt_em.line
+                            and not (after_em.kind == "OP" and after_em.value in (";", ",", "*", "("))
+                        ):
+                            continue
+                        self._restore(saved_em)
+                if self._is_macro_prefix_ident(self.cur):
+                    nxt_m = self.peek(1)
+                    if (nxt_m.kind == "OP" and nxt_m.value == "}") or (
+                        nxt_m.line > self.cur.line
+                        and not (nxt_m.kind == "OP" and nxt_m.value in (";", ",", "*"))
+                    ):
+                        self.advance()
+                        continue
+                    if nxt_m.kind == "OP" and nxt_m.value == "(":
+                        saved_m = self.pos
+                        self.advance()
+                        self._skip_balanced_parens()
+                        after_m = self.cur
+                        if (after_m.kind == "OP" and after_m.value == "}") or (
+                            after_m.line > nxt_m.line
+                            and not (after_m.kind == "OP" and after_m.value in (";", ",", "*", "("))
+                        ):
+                            continue
+                        self._restore(saved_m)
                 field_list.extend(self._parse_struct_field_decl())
             self.expect("OP", "}")
-            self._skip_gnu_junk()
+            self._skip_trailing_attr_macros()
             fields = tuple(field_list)
 
             if tag is not None:
@@ -2999,6 +3797,13 @@ class _CParser:
         std_fields = self._try_parse_stdmethod_field()
         if std_fields is not None:
             return std_fields
+        aligned = self._try_parse_aligned_decl_macro()
+        if aligned is not None:
+            a_base, a_name, _, _, _, a_tok = aligned
+            a_type = self._parse_decl_suffix_mods(a_base)
+            self._skip_trailing_attr_macros()
+            self.expect("OP", ";")
+            return [CField(name=a_name, type=a_type, span=self._span(a_tok))]
         start_tok = self.cur
         specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
         # C11 anonymous struct/union field: `union { int a; float b; };`
@@ -3115,21 +3920,41 @@ class _CParser:
         section_out: Optional[List[str]] = None,
         asm_reg_out: Optional[List[str]] = None,
     ) -> Tuple[str, CType, Optional[Tuple[CParam, ...]], bool]:
-        name, mods = self._parse_declarator_mods(
+        name, final_type, fn_params, is_variadic, _ = self._parse_declarator_ex(
+            base_type,
             allow_abstract=allow_abstract,
+            allow_kr=False,
+            section_out=section_out,
+            asm_reg_out=asm_reg_out,
+        )
+        return (name, final_type, fn_params, is_variadic)
+
+    def _parse_declarator_ex(
+        self,
+        base_type: CType,
+        *,
+        allow_abstract: bool,
+        allow_kr: bool = False,
+        section_out: Optional[List[str]] = None,
+        asm_reg_out: Optional[List[str]] = None,
+    ) -> Tuple[str, CType, Optional[Tuple[CParam, ...]], bool, bool]:
+        name, mods, is_kr = self._parse_declarator_mods(
+            allow_abstract=allow_abstract,
+            allow_kr=allow_kr,
             section_out=section_out,
             asm_reg_out=asm_reg_out,
         )
         final_type, fn_params, is_variadic = _apply_declarator_mods(base_type, mods)
-        return (name, final_type, fn_params, is_variadic)
+        return (name, final_type, fn_params, is_variadic, is_kr)
 
     def _parse_declarator_mods(
         self,
         *,
         allow_abstract: bool,
+        allow_kr: bool = False,
         section_out: Optional[List[str]] = None,
         asm_reg_out: Optional[List[str]] = None,
-    ) -> Tuple[str, List[_DeclMod]]:
+    ) -> Tuple[str, List[_DeclMod], bool]:
         # 1. Leading pointer qualifiers: `[__cdecl|__attribute__]* * [const|volatile|restrict]*`
         self._skip_gnu_junk(section_out=section_out)
         ptr_mods: List[_DeclMod] = []
@@ -3189,18 +4014,32 @@ class _CParser:
         # 2. Direct-declarator core: `(` inner-declarator `)` | IDENT | empty (abstract)
         inner_name = ""
         inner_mods: List[_DeclMod] = []
+        inner_kr = False
 
         if self.cur.kind == "OP" and self.cur.value == "(":
             # Distinguish grouped nested declarator `(*fn)` / `(*arr[4])` from abstract fn param list `(int, void *)`
             if self._is_grouped_declarator_paren(allow_abstract=allow_abstract):
                 self.advance()  # '('
                 self._skip_declarator_convention_macros()
-                inner_name, inner_mods = self._parse_declarator_mods(
-                    allow_abstract=allow_abstract, section_out=section_out
+                inner_name, inner_mods, inner_kr = self._parse_declarator_mods(
+                    allow_abstract=allow_abstract, allow_kr=False, section_out=section_out
                 )
                 self.expect("OP", ")")
         elif self.cur.kind == "IDENT":
-            inner_name = self.advance().value
+            tok_id = self.advance()
+            inner_name = tok_id.value
+            if (
+                self._is_macro_prefix_ident(tok_id)
+                and self.cur.kind == "OP"
+                and self.cur.value == "("
+            ):
+                # Macro-constructed declarator name: `const CodedBitstreamType CBS_FUNC(type_apv) = { ... };`
+                saved_mn = self.pos
+                self._skip_balanced_parens()
+                if self.cur.kind == "OP" and self.cur.value in ("=", ";", ",", "["):
+                    pass
+                else:
+                    self._restore(saved_mn)
         elif not allow_abstract:
             tok = self.cur
             raise CLiftParseError(
@@ -3210,9 +4049,14 @@ class _CParser:
                 filename=self.filename,
             )
 
-        # 3. Postfix suffixes: `[len?]` and `(params)`
+        # 3. Postfix suffixes: `[len?]`, `__flexarr`, and `(params)`
         suffix_mods: List[_DeclMod] = []
+        is_kr = inner_kr
         while True:
+            if self.cur.kind == "IDENT" and self.cur.value == "__flexarr" and not self.is_typedef_name("__flexarr"):
+                self.advance()
+                suffix_mods.append(_ArrayMod(length=None))
+                continue
             self._skip_gnu_junk(section_out=section_out, asm_reg_out=asm_reg_out)
             if self.match("OP", "["):
                 # Optional C99 `static` / type qualifiers inside array declarator `[static const 4]`
@@ -3228,7 +4072,9 @@ class _CParser:
                 self.expect("OP", "]")
                 suffix_mods.append(_ArrayMod(length=arr_len))
             elif self.cur.kind == "OP" and self.cur.value == "(":
-                params, is_var = self._parse_param_list()
+                params, is_var, fn_kr = self._parse_param_list_ex(allow_kr=allow_kr and not suffix_mods)
+                if fn_kr:
+                    is_kr = True
                 suffix_mods.append(_FuncMod(params=params, is_variadic=is_var))
             else:
                 break
@@ -3238,7 +4084,7 @@ class _CParser:
         combined.extend(ptr_mods)
         combined.extend(suffix_mods)
         combined.extend(inner_mods)
-        return (inner_name, combined)
+        return (inner_name, combined, is_kr)
 
     def _is_grouped_declarator_paren(self, *, allow_abstract: bool) -> bool:
         """Check whether `(` opens a grouped declarator like `(*fp)` or `(__cdecl *fp)` rather than a parameter list."""
@@ -3246,7 +4092,7 @@ class _CParser:
         self.advance()  # '('
         self._skip_gnu_junk()
         nxt = self.cur
-        self.pos = saved
+        self._restore(saved)
         if nxt.kind == "OP" and nxt.value in ("*", "(", "["):
             return True
         if nxt.kind == "OP" and nxt.value == ")":
@@ -3264,12 +4110,48 @@ class _CParser:
         return True
 
     def _parse_param_list(self) -> Tuple[Tuple[CParam, ...], bool]:
+        params, is_var, _ = self._parse_param_list_ex(allow_kr=False)
+        return (params, is_var)
+
+    def _try_parse_kr_param_list(self) -> Optional[Tuple[CParam, ...]]:
+        """Detect K&R identifier-only parameter list `(a, b)` when followed by decls or `{`."""
+        saved = self.pos
+        self.advance()  # '('
+        names: List[_Tok] = []
+        ok = True
+        while True:
+            tok = self.cur
+            if tok.kind != "IDENT" or self.is_typedef_name(tok.value):
+                ok = False
+                break
+            names.append(self.advance())
+            if self.match("OP", ","):
+                continue
+            break
+        if not ok or not names or not self.match("OP", ")"):
+            self._restore(saved)
+            return None
+        after_rparen = self.pos
+        self._skip_trailing_attr_macros()
+        is_kr_def = (self.cur.kind == "OP" and self.cur.value == "{") or self._is_decl_start()
+        if not is_kr_def:
+            self._restore(saved)
+            return None
+        self._restore(after_rparen)
+        i32_ty = CType.prim("i32", c_name="int")
+        return tuple(CParam(name=t.value, type=i32_ty, span=self._span(t)) for t in names)
+
+    def _parse_param_list_ex(self, *, allow_kr: bool = False) -> Tuple[Tuple[CParam, ...], bool, bool]:
+        if allow_kr and self.cur.kind == "OP" and self.cur.value == "(":
+            kr_params = self._try_parse_kr_param_list()
+            if kr_params is not None:
+                return (kr_params, False, True)
         self.expect("OP", "(")
         params: List[CParam] = []
         is_variadic = False
 
         if self.match("OP", ")"):
-            return ((), False)
+            return ((), False, False)
 
         # Single `(void)` means 0 parameters in C11
         if (
@@ -3280,7 +4162,7 @@ class _CParser:
         ):
             self.advance()
             self.advance()
-            return ((), False)
+            return ((), False, False)
 
         # COM `THIS` / `THIS_` parameter prefix macros
         if self.cur.kind == "IDENT" and self.cur.value in ("THIS", "THIS_"):
@@ -3289,10 +4171,10 @@ class _CParser:
             params.append(CParam(name=this_tok.value, type=this_ty, span=self._span(this_tok)))
             if this_tok.value == "THIS":
                 if self.match("OP", ")"):
-                    return (tuple(params), False)
+                    return (tuple(params), False, False)
                 self.match("OP", ",")
             elif self.match("OP", ")"):
-                return (tuple(params), False)
+                return (tuple(params), False, False)
             else:
                 self.match("OP", ",")
 
@@ -3319,7 +4201,7 @@ class _CParser:
             break
 
         self.expect("OP", ")")
-        return (tuple(params), is_variadic)
+        return (tuple(params), is_variadic, False)
 
     def _parse_abstract_type_name(self) -> CType:
         """Parse a bare type-name (`double`, `long double`, `uint8_t`) used as a builtin argument."""
@@ -3339,32 +4221,115 @@ class _CParser:
         try:
             self.advance()  # '('
             self._skip_gnu_junk()
+            # Type-constructor macro cast BEFORE `_skip_decl_macro_prefixes` strips it:
+            # `(STACK_OF(X509_ATTRIBUTE) *)expr`
+            if (
+                self._is_macro_prefix_ident(self.cur)
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "("
+            ):
+                probe_tc = self.pos
+                tc_name = self.advance().value
+                self._skip_balanced_parens()
+                if self.cur.kind == "OP" and self.cur.value == "*":
+                    ptr_depth = 0
+                    while self.match("OP", "*"):
+                        ptr_depth += 1
+                        while self.cur.kind == "KW" and self.cur.value in _QUAL_KWS:
+                            self.advance()
+                    if self.match("OP", ")"):
+                        return CType.struct(tc_name, ptr_depth=ptr_depth, c_name=tc_name)
+                self._restore(probe_tc)
             self._skip_decl_macro_prefixes(has_type=False)
             self._skip_gnu_junk()
+            after_open = self.pos
+            # Skip leading qualifiers to detect qualified unknown ptr casts like `(volatile LONG64 *)&a->v`
+            while self.cur.kind == "KW" and self.cur.value in _QUAL_KWS:
+                self.advance()
+                self._skip_gnu_junk()
             is_unknown_ptr_cast = (
                 self.cur.kind == "IDENT"
                 and not self.is_typedef_name(self.cur.value)
-                and self.peek(1).kind == "OP"
-                and self.peek(1).value == "*"
+                and not self._is_known_value_ident(self.cur.value)
                 and (
-                    (self.peek(2).kind == "OP" and self.peek(2).value in (")", "*"))
-                    or (self.peek(2).kind == "KW" and self.peek(2).value in _QUAL_KWS)
+                    (
+                        self.peek(1).kind == "OP"
+                        and self.peek(1).value == "*"
+                        and (
+                            (self.peek(2).kind == "OP" and self.peek(2).value in (")", "*", "["))
+                            or (
+                                self.peek(2).kind == "OP"
+                                and self.peek(2).value == "("
+                                and self.peek(3).kind == "OP"
+                                and self.peek(3).value == "*"
+                            )
+                            or (self.peek(2).kind == "KW" and self.peek(2).value in _QUAL_KWS)
+                        )
+                    )
+                    or (
+                        self.peek(1).kind == "OP"
+                        and self.peek(1).value == "["
+                        and self.peek(2).kind == "OP"
+                        and self.peek(2).value == "]"
+                        and self.peek(3).kind == "OP"
+                        and self.peek(3).value == ")"
+                        and self.peek(4).kind == "OP"
+                        and self.peek(4).value == "{"
+                    )
                 )
             )
-            is_unknown_scalar_cast = (
+            # Also support qualified unknown scalar casts like `(const sds) key`
+            after_quals = self.pos
+            is_unknown_scalar_cast = False
+            if (
                 allow_unknown_scalar_cast
                 and self.cur.kind == "IDENT"
                 and not self.is_typedef_name(self.cur.value)
+                and not self._is_known_value_ident(self.cur.value)
                 and self.peek(1).kind == "OP"
                 and self.peek(1).value == ")"
-                and (
-                    self.peek(2).kind in ("IDENT", "INT", "FLOAT", "CHAR", "STR")
-                    or (self.peek(2).kind == "OP" and self.peek(2).value in ("!", "~", "{"))
-                    or (self.peek(2).kind == "KW" and self.peek(2).value in ("sizeof", "_Alignof"))
-                )
-            )
+                and after_quals != after_open
+            ):
+                t2 = self.peek(2)
+                if (
+                    t2.kind in ("IDENT", "INT", "FLOAT", "CHAR", "STR")
+                    or (t2.kind == "OP" and t2.value in ("!", "~", "{", "("))
+                    or (t2.kind == "KW" and t2.value in ("sizeof", "_Alignof"))
+                ):
+                    is_unknown_scalar_cast = True
+            self._restore(after_open)
+            if (
+                not is_unknown_scalar_cast
+                and allow_unknown_scalar_cast
+                and self.cur.kind == "IDENT"
+                and not self.is_typedef_name(self.cur.value)
+                and not self._is_known_value_ident(self.cur.value)
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == ")"
+            ):
+                t2 = self.peek(2)
+                if (
+                    t2.kind in ("IDENT", "INT", "FLOAT", "CHAR", "STR")
+                    or (t2.kind == "OP" and t2.value in ("!", "~", "{"))
+                    or (t2.kind == "KW" and t2.value in ("sizeof", "_Alignof"))
+                ):
+                    is_unknown_scalar_cast = True
+                elif t2.kind == "OP" and t2.value == "(":
+                    # Chained cast `(UnknownType)(Type2)expr` (e.g. `(__u64)(uintptr_t)buf`)
+                    probe = self.pos
+                    self.advance()  # ident
+                    self.advance()  # ')'
+                    inner_ty = self._try_parse_paren_type_name(allow_unknown_scalar_cast=True)
+                    if inner_ty is not None:
+                        after_inner = self.cur
+                        if not (
+                            (after_inner.kind == "OP" and after_inner.value in (";", ",", ")", "]", "}"))
+                            or after_inner.kind == "EOF"
+                        ):
+                            is_unknown_scalar_cast = True
+                    self._restore(probe)
             if not self._is_type_name_start() and not is_unknown_ptr_cast and not is_unknown_scalar_cast:
-                self.pos = saved
+                self._restore(saved)
                 return None
             specs = self._parse_decl_specifiers(
                 is_top_level=False,
@@ -3373,7 +4338,7 @@ class _CParser:
             )
             name, ty, fn_params, fn_var = self._parse_declarator(specs.base_type, allow_abstract=True)
             if name != "":
-                self.pos = saved
+                self._restore(saved)
                 return None
             if fn_params is not None:
                 ty = CType.fn_ptr(
@@ -3383,11 +4348,11 @@ class _CParser:
                     ptr_depth=0,
                 )
             if not self.match("OP", ")"):
-                self.pos = saved
+                self._restore(saved)
                 return None
             return ty
         except CLiftParseError:
-            self.pos = saved
+            self._restore(saved)
             del self.structs[saved_structs:]
             del self.unions[saved_unions:]
             del self.enums[saved_enums:]
@@ -3410,6 +4375,19 @@ class _CParser:
                 break
             if self.cur.kind == "KW" and self.cur.value in ("_Static_assert", "static_assert"):
                 self._skip_static_assert()
+                continue
+            if self.cur.kind == "IDENT" and self.cur.value == "__label__":
+                self.advance()
+                while self.cur.kind != "EOF" and not self.match("OP", ";"):
+                    self.advance()
+                continue
+            if (
+                self.cur.kind == "IDENT"
+                and self.cur.value in _STMT_STANDALONE_MACROS
+                and not (self.peek(1).kind == "OP" and self.peek(1).value == "(")
+            ):
+                self.advance()
+                self.match("OP", ";")
                 continue
             if self._is_decl_start():
                 stmts.extend(self._parse_local_decl())
@@ -3466,12 +4444,33 @@ class _CParser:
                 )
             ]
         except CLiftParseError:
-            self.pos = saved
+            self._restore(saved)
             return None
 
     def _parse_local_decl(self, *, consume_semi: bool = True) -> List[CStmt]:
+        aligned = self._try_parse_aligned_decl_macro()
+        if aligned is not None:
+            a_base, a_name, a_static, a_const, _, a_tok = aligned
+            a_type = self._parse_decl_suffix_mods(a_base)
+            self._skip_trailing_attr_macros()
+            a_init: Optional[CExpr] = None
+            if self.match("OP", "="):
+                a_init = self._parse_initializer()
+            if consume_semi:
+                self.expect("OP", ";")
+            self.register_local_var(a_name, a_type)
+            return [
+                CVarDecl(
+                    name=a_name,
+                    type=a_type,
+                    init=a_init,
+                    is_static=a_static,
+                    is_const=a_const or a_type.is_const,
+                    span=self._span(a_tok),
+                )
+            ]
         start_tok = self.cur
-        specs = self._parse_decl_specifiers(is_top_level=False)
+        specs = self._parse_decl_specifiers(is_top_level=False, allow_unknown_ptr_typedef=True)
         if consume_semi and self.match("OP", ";"):
             return []
 
@@ -3680,7 +4679,28 @@ class _CParser:
                         return replace(expanded, body=self._parse_stmt())
                     return expanded  # type: ignore[return-value]
             if isinstance(callee, CIdent) and (
-                callee.name.isupper() or (self.cur.kind == "OP" and self.cur.value == "{")
+                callee.name.isupper()
+                or (self.cur.kind == "OP" and self.cur.value == "{")
+                or (
+                    (
+                        "for_each" in callee.name
+                        or "foreach" in callee.name
+                        or callee.name.startswith((
+                            "run_with_period",
+                            "list_for_each",
+                            "hlist_for_each",
+                            "xa_for_each",
+                            "rb_for_each",
+                            "scoped_guard",
+                            "scoped_cond_guard",
+                        ))
+                    )
+                    and (
+                        (self.cur.kind == "KW" and self.cur.value in ("if", "for", "while", "do", "switch", "return", "goto", "break", "continue"))
+                        or self.cur.kind == "IDENT"
+                        or (self.cur.kind == "OP" and self.cur.value in ("{", "*", "("))
+                    )
+                )
             ):
                 return CExprStmt(expr=expr, span=self._span(tok))
         self.expect("OP", ";")
@@ -3688,9 +4708,13 @@ class _CParser:
 
     def _parse_if(self) -> CIf:
         start = self.expect("KW", "if")
-        self.expect("OP", "(")
-        cond = self._parse_expr()
-        self.expect("OP", ")")
+        if self.cur.kind == "IDENT" and self.peek(1).kind == "OP" and self.peek(1).value == "(":
+            # Support `if mi_unlikely(cond)` / `if likely(cond)` macro wrappers without outer parens
+            cond = self._parse_postfix()
+        else:
+            self.expect("OP", "(")
+            cond = self._parse_expr()
+            self.expect("OP", ")")
         then_br = self._parse_stmt()
         else_br: Optional[CStmt] = None
         if self.match("KW", "else"):
@@ -3865,42 +4889,66 @@ class _CParser:
         while self.cur.kind != "EOF" and not (self.cur.kind == "OP" and self.cur.value == "}"):
             desig_parts: List[str] = []
             item_range: Optional[Tuple[CExpr, CExpr]] = None
-            while True:
-                if self.cur.kind == "OP" and self.cur.value == ".":
-                    self.advance()
-                    fld = self.expect("IDENT")
-                    desig_parts.append("." + fld.value)
-                elif self.cur.kind == "OP" and self.cur.value == "[":
-                    self.advance()
-                    idx_expr = self._parse_conditional_expr()
-                    ev_lo = _eval_const_int_expr(idx_expr, self.const_env, self._lookup_var_type)
-                    if self.match("OP", "..."):
-                        hi_expr = self._parse_conditional_expr()
-                        self.expect("OP", "]")
-                        ev_hi = _eval_const_int_expr(hi_expr, self.const_env, self._lookup_var_type)
-                        lo_s = str(ev_lo[0]) if ev_lo is not None else "?"
-                        hi_s = str(ev_hi[0]) if ev_hi is not None else "?"
-                        desig_parts.append(f"[{lo_s}...{hi_s}]")
-                        item_range = (idx_expr, hi_expr)
-                        has_any_range = True
-                    else:
-                        self.expect("OP", "]")
-                        if ev_lo is not None:
-                            desig_parts.append(f"[{ev_lo[0]}]")
+            gnu_colon_desig = False
+            if self.cur.kind == "IDENT" and self.peek(1).kind == "OP" and self.peek(1).value == ":":
+                fld = self.advance()
+                self.advance()  # ':'
+                desig_parts.append("." + fld.value)
+                gnu_colon_desig = True
+            else:
+                while True:
+                    if self.cur.kind == "OP" and self.cur.value == ".":
+                        self.advance()
+                        fld = self.expect("IDENT")
+                        desig_parts.append("." + fld.value)
+                    elif self.cur.kind == "OP" and self.cur.value == "[":
+                        self.advance()
+                        idx_expr = self._parse_conditional_expr()
+                        ev_lo = _eval_const_int_expr(idx_expr, self.const_env, self._lookup_var_type)
+                        if self.match("OP", "..."):
+                            hi_expr = self._parse_conditional_expr()
+                            self.expect("OP", "]")
+                            ev_hi = _eval_const_int_expr(hi_expr, self.const_env, self._lookup_var_type)
+                            lo_s = str(ev_lo[0]) if ev_lo is not None else "?"
+                            hi_s = str(ev_hi[0]) if ev_hi is not None else "?"
+                            desig_parts.append(f"[{lo_s}...{hi_s}]")
+                            item_range = (idx_expr, hi_expr)
+                            has_any_range = True
                         else:
-                            desig_parts.append("[?]")
-                else:
-                    break
+                            self.expect("OP", "]")
+                            if ev_lo is not None:
+                                desig_parts.append(f"[{ev_lo[0]}]")
+                            else:
+                                desig_parts.append("[?]")
+                    else:
+                        break
             if desig_parts:
-                self.expect("OP", "=")
+                if not gnu_colon_desig:
+                    self.expect("OP", "=")
                 has_any_desig = True
                 designators.append("".join(desig_parts))
             else:
                 designators.append(None)
             range_designators.append(item_range)
 
+            entry_tok = self.cur
             items.append(self._parse_initializer())
             if not self.match("OP", ","):
+                # Un-preprocessed macro entries in initializer lists without commas:
+                # e.g. CPython `_BISECT_BISECT_RIGHT_METHODDEF` or git `FOREACH_FSCK_MSG_ID(MSG_ID)`.
+                if (
+                    entry_tok.kind == "IDENT"
+                    and (
+                        self._is_macro_prefix_ident(entry_tok)
+                        or entry_tok.value.endswith(("_HEAD_INIT", "_METHODDEF", "_ENTRY", "_DEFS"))
+                    )
+                    and (
+                        self.cur.kind == "IDENT"
+                        or self.cur.kind == "STR"
+                        or (self.cur.kind == "OP" and self.cur.value == "{")
+                    )
+                ):
+                    continue
                 break
 
         close_tok = self.expect("OP", "}")
@@ -3940,7 +4988,7 @@ class _CParser:
 
     def _parse_conditional_expr(self) -> CExpr:
         start = self.cur
-        cond = self._parse_logical_or()
+        cond = self._parse_binop(1)
         if self.match("OP", "?"):
             if self.match("OP", ":"):
                 # GNU C Elvis ternary `a ?: b`
@@ -3952,93 +5000,22 @@ class _CParser:
             return CTernary(cond=cond, then_expr=then_expr, else_expr=else_expr, span=self._span(start))
         return cond
 
-    def _parse_logical_or(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_logical_and()
-        while self.match("OP", "||"):
-            rhs = self._parse_logical_and()
-            lhs = CBinOp(op="||", left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_logical_and(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_bit_or()
-        while self.match("OP", "&&"):
-            rhs = self._parse_bit_or()
-            lhs = CBinOp(op="&&", left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_bit_or(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_bit_xor()
-        while self.match("OP", "|"):
-            rhs = self._parse_bit_xor()
-            lhs = CBinOp(op="|", left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_bit_xor(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_bit_and()
-        while self.match("OP", "^"):
-            rhs = self._parse_bit_and()
-            lhs = CBinOp(op="^", left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_bit_and(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_equality()
-        while self.match("OP", "&"):
-            rhs = self._parse_equality()
-            lhs = CBinOp(op="&", left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_equality(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_relational()
-        while self.cur.kind == "OP" and self.cur.value in ("==", "!="):
-            op = self.advance().value
-            rhs = self._parse_relational()
-            lhs = CBinOp(op=op, left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_relational(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_shift()
-        while self.cur.kind == "OP" and self.cur.value in ("<", "<=", ">", ">="):
-            op = self.advance().value
-            rhs = self._parse_shift()
-            lhs = CBinOp(op=op, left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_shift(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_additive()
-        while self.cur.kind == "OP" and self.cur.value in ("<<", ">>"):
-            op = self.advance().value
-            rhs = self._parse_additive()
-            lhs = CBinOp(op=op, left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_additive(self) -> CExpr:
-        start = self.cur
-        lhs = self._parse_multiplicative()
-        while self.cur.kind == "OP" and self.cur.value in ("+", "-"):
-            op = self.advance().value
-            rhs = self._parse_multiplicative()
-            lhs = CBinOp(op=op, left=lhs, right=rhs, span=self._span(start))
-        return lhs
-
-    def _parse_multiplicative(self) -> CExpr:
+    def _parse_binop(self, min_prec: int = 1) -> CExpr:
+        """Table-driven precedence climbing for all C11 binary operators."""
         start = self.cur
         lhs = self._parse_cast()
-        while self.cur.kind == "OP" and self.cur.value in ("*", "/", "%"):
+        prec_table = _BINOP_PREC
+        while self.cur.kind == "OP":
+            prec = prec_table.get(self.cur.value)
+            if prec is None or prec < min_prec:
+                break
             op = self.advance().value
-            rhs = self._parse_cast()
+            rhs = self._parse_binop(prec + 1)
             lhs = CBinOp(op=op, left=lhs, right=rhs, span=self._span(start))
         return lhs
 
     def _parse_cast(self) -> CExpr:
-        self._skip_gnu_junk()
+        self._skip_gnu_junk(in_decl=False)
         start = self.cur
         if self.cur.kind == "OP" and self.cur.value == "(":
             cast_ty = self._try_parse_paren_type_name(allow_unknown_scalar_cast=True)
@@ -4052,10 +5029,15 @@ class _CParser:
         return self._parse_unary()
 
     def _parse_unary(self) -> CExpr:
-        self._skip_gnu_junk()
+        self._skip_gnu_junk(in_decl=False)
         start = self.cur
 
-        if self.cur.kind == "KW" and self.cur.value in ("sizeof", "_Alignof", "__alignof__", "__alignof"):
+        if (self.cur.kind == "KW" and self.cur.value in ("sizeof", "_Alignof", "__alignof__", "__alignof")) or (
+            self.cur.kind == "IDENT"
+            and self.cur.value == "alignof"
+            and self.peek(1).kind == "OP"
+            and self.peek(1).value == "("
+        ):
             self.advance()
             if self.cur.kind == "OP" and self.cur.value == "(":
                 ty = self._try_parse_paren_type_name()
@@ -4131,15 +5113,25 @@ class _CParser:
                     )
                     continue
                 args: List[CExpr] = []
+                is_macro_call = isinstance(expr, CIdent) and (
+                    expr.name.isupper()
+                    or expr.name in ("check_int", "check_str", "check_uint", "DECLARE_BITMAP")
+                )
                 if not (self.cur.kind == "OP" and self.cur.value == ")"):
                     while True:
                         arg_tok = self.cur
                         saved_arg = self.pos
+                        if arg_tok.kind == "OP" and arg_tok.value in (",", ")") and (is_macro_call or arg_tok.value == ","):
+                            # Empty macro argument: `CS_ENTRY(..., , ,)`, `hpel_funcs(avg_no_rnd,, 16)`
+                            args.append(CIdent(name="__empty_arg", span=self._span(arg_tok)))
+                            if not self.match("OP", ","):
+                                break
+                            continue
                         if arg_tok.kind == "OP" and arg_tok.value == "{":
                             try:
                                 args.append(self._parse_init_list())
                             except CLiftParseError:
-                                self.pos = saved_arg
+                                self._restore(saved_arg)
                                 self.advance()
                                 depth = 1
                                 while depth > 0 and self.cur.kind != "EOF":
@@ -4149,18 +5141,52 @@ class _CParser:
                                         depth -= 1
                                     self.advance()
                                 args.append(CIdent(name="__macro_block_arg", span=self._span(arg_tok)))
+                        elif (
+                            arg_tok.kind == "OP"
+                            and arg_tok.value == "."
+                            and self.peek(1).kind == "IDENT"
+                        ):
+                            # Bare designated initializer in macro call arg, e.g.:
+                            # `VKD3D_CONFIG_FLAG_INIT_STATIC(.DEBUG_UTILS = 1, .FAULT = 1)`
+                            desigs: List[str] = []
+                            while self.cur.kind == "OP" and self.cur.value in (".", "["):
+                                if self.match("OP", "."):
+                                    desigs.append("." + self.expect("IDENT").value)
+                                elif self.match("OP", "["):
+                                    idx_e = self._parse_expr()
+                                    self.expect("OP", "]")
+                                    desigs.append(f"[{getattr(idx_e, 'value', 0)}]")
+                            self.expect("OP", "=")
+                            val_e = self._parse_initializer()
+                            args.append(
+                                CInitList(
+                                    items=(val_e,),
+                                    designators=("".join(desigs),),
+                                    span=self._span(arg_tok),
+                                )
+                            )
                         else:
                             try:
-                                args.append(self._parse_assignment_expr())
+                                parsed_arg = self._parse_assignment_expr()
+                                if is_macro_call and not (self.cur.kind == "OP" and self.cur.value in (",", ")")):
+                                    raise CLiftParseError("Unconsumed tokens in macro arg", line=self.cur.line, col=self.cur.col, filename=self.filename)
+                                args.append(parsed_arg)
                             except CLiftParseError:
-                                self.pos = saved_arg
+                                self._restore(saved_arg)
                                 if self._is_type_name_start():
                                     ty = self._parse_abstract_type_name()
                                     if self.cur.kind == "OP" and self.cur.value in (",", ")"):
                                         args.append(CIdent(name=ty.c_name or ty.kind, span=self._span(arg_tok)))
+                                    elif is_macro_call:
+                                        self._restore(saved_arg)
+                                        self._skip_macro_arg_balanced()
+                                        args.append(CIdent(name="__macro_arg", span=self._span(arg_tok)))
                                     else:
-                                        self.pos = saved_arg
+                                        self._restore(saved_arg)
                                         raise
+                                elif is_macro_call:
+                                    self._skip_macro_arg_balanced()
+                                    args.append(CIdent(name="__macro_arg", span=self._span(arg_tok)))
                                 else:
                                     raise
                         if not self.match("OP", ","):
@@ -4221,10 +5247,28 @@ class _CParser:
             self.expect("OP", ")")
             return default_expr if default_expr is not None else (first_expr if first_expr is not None else ctrl_expr)
         if tok.kind == "IDENT":
-            # Support `<inttypes.h>` format macros and UPPER_CASE string macros adjacent to strings
-            # (e.g. `PRId64 "\n"`, `SONAME_D3D12CORE " suffix"`, `PREFIX_STR "fmt" SUFFIX_STR`)
-            if (tok.value in _INTTYPES_FMT_MACROS or self._is_macro_prefix_ident(tok)) and self.peek(1).kind == "STR":
+            # Support `<inttypes.h>` format macros, `#define` string macros, and UPPER_CASE string
+            # macros adjacent to strings (e.g. `PRId64 "\n"`, `PRItime`, `"lib" SONAME_CORE EXT_SO`)
+            if (
+                tok.value in self.str_macros
+                or (
+                    (_is_inttypes_fmt_macro(tok.value) or self._is_macro_prefix_ident(tok))
+                    and self.peek(1).kind == "STR"
+                )
+            ):
                 return self._parse_string_lit()
+            if (
+                (self._is_macro_prefix_ident(tok) or tok.value.lower().endswith(("stringify", "string")) or tok.value == "STR")
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "("
+            ):
+                probe_s = self.pos
+                self.advance()
+                self._skip_balanced_parens()
+                if self.cur.kind == "STR":
+                    self._restore(probe_s)
+                    return self._parse_string_lit()
+                self._restore(probe_s)
             if tok.value in ("__builtin_offsetof", "offsetof") and self.peek(1).kind == "OP" and self.peek(1).value == "(":
                 self.advance()
                 self.expect("OP", "(")
@@ -4298,16 +5342,42 @@ class _CParser:
                 parts.append(_unescape_c_string(t.value))
                 raw_parts.append(t.value)
                 seen_str = True
-            elif self.cur.kind == "IDENT" and self.cur.value in _INTTYPES_FMT_MACROS:
+            elif self.cur.kind == "IDENT" and _is_inttypes_fmt_macro(self.cur.value):
                 t = self.advance()
-                fmt_val = _INTTYPES_FMT_MACROS[t.value]
+                fmt_val = _INTTYPES_FMT_MACROS.get(t.value, t.value)
                 parts.append(fmt_val)
                 raw_parts.append(fmt_val)
+            elif self.cur.kind == "IDENT" and self.cur.value in self.str_macros:
+                t = self.advance()
+                parts.append(self.str_macros[t.value])
+                raw_parts.append(t.value)
+                seen_str = True
+            elif (
+                self.cur.kind == "IDENT"
+                and self.peek(1).kind == "OP"
+                and self.peek(1).value == "("
+                and (
+                    self._is_macro_prefix_ident(self.cur)
+                    or self.cur.value.lower().endswith(("stringify", "string"))
+                    or self.cur.value == "STR"
+                )
+            ):
+                probe_sm = self.pos
+                sm_tok = self.advance()
+                self._skip_balanced_parens()
+                if seen_str or self.cur.kind == "STR":
+                    parts.append(sm_tok.value)
+                    raw_parts.append(sm_tok.value)
+                    seen_str = True
+                else:
+                    self._restore(probe_sm)
+                    break
             elif (
                 self.cur.kind == "IDENT"
                 and self._is_macro_prefix_ident(self.cur)
                 and (
                     self.peek(1).kind == "STR"
+                    or (self.peek(1).kind == "IDENT" and self.peek(1).value in self.str_macros)
                     or (
                         seen_str
                         and self.peek(1).kind == "OP"
@@ -4506,8 +5576,450 @@ def parse_c_with_clang_ast(
 
 
 # ---------------------------------------------------------------------------
+# In-File Token-Level Partial Macro Expander (Prosser Blue-Paint Fallback)
+# ---------------------------------------------------------------------------
+# Inspired by Coccinelle / TypeChef / Dave Prosser's C preprocessor algorithm:
+# Only invoked as an automatic fallback when standalone parsing raises
+# `CLiftParseError`, so the fast path preserves 100% original macro AST names.
+
+_PP_TOK_RE = re.compile(
+    r"(?P<STR>(?:u8|[LuU])?\"(?:\\[\s\S]|[^\"\\\n])*\")"
+    r"|(?P<CHAR>(?:u8|[LuU])?'(?:\\[\s\S]|[^'\\\n])*')"
+    r"|(?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<NUM>(?:0[xX][0-9a-fA-F']+|0[bB][01']+|[0-9][0-9']*(?:\.[0-9']*)?|\.[0-9][0-9']*)(?:[eEpP][+-]?[0-9]+)?[A-Za-z0-9_]*)"
+    r"|(?P<OP>##|<<=|>>=|\.\.\.|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^]=|[+\-*/%&|^~!<>=?:.,;()\[\]{}#])"
+    r"|(?P<WS>[ \t\r\f\v]+)"
+    r"|(?P<OTHER>.)"
+)
+
+_PP_DEFINE_HEAD_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)")
+_PP_UNDEF_HEAD_RE = re.compile(r"^[ \t]*#[ \t]*undef[ \t]+([A-Za-z_][A-Za-z0-9_]*)")
+_PP_SKIP_EXPAND_NAMES = frozenset({
+    "__FILE__", "__LINE__", "__func__", "__FUNCTION__", "__PRETTY_FUNCTION__",
+    "__DATE__", "__TIME__", "__COUNTER__", "NULL", "true", "false",
+})
+
+
+@dataclass(slots=True)
+class _PPMacro:
+    name: str
+    params: Optional[Tuple[str, ...]]  # None = object-like
+    is_variadic: bool
+    body: Tuple[Tuple[str, str], ...]  # tuple of (kind, text) without outer WS
+
+
+def _pp_tokenize(text: str) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    append = out.append
+    for m in _PP_TOK_RE.finditer(text):
+        append((m.lastgroup or "OTHER", m.group()))
+    return out
+
+
+def _pp_strip_comments_single(line: str) -> str:
+    if "//" not in line and "/*" not in line:
+        return line
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    in_q: Optional[str] = None
+    while i < n:
+        ch = line[i]
+        if in_q is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == in_q:
+                in_q = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            if line[i + 1] == "/":
+                break
+            if line[i + 1] == "*":
+                end_i = line.find("*/", i + 2)
+                if end_i == -1:
+                    break
+                out.append(" ")
+                i = end_i + 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _pp_trim_ws(toks: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    s = 0
+    e = len(toks)
+    while s < e and toks[s][0] == "WS":
+        s += 1
+    while e > s and toks[e - 1][0] == "WS":
+        e -= 1
+    return toks[s:e]
+
+
+def _pp_stringify(toks: Sequence[Tuple[str, str]]) -> Tuple[str, str]:
+    parts: List[str] = []
+    prev_ws = False
+    for kind, txt in toks:
+        if kind == "WS":
+            if parts and not prev_ws:
+                parts.append(" ")
+            prev_ws = True
+            continue
+        if kind in ("STR", "CHAR"):
+            parts.append(txt.replace("\\", "\\\\").replace('"', '\\"'))
+        else:
+            parts.append(txt)
+        prev_ws = False
+    return ("STR", '"' + "".join(parts).strip() + '"')
+
+
+def _pp_parse_define_body(name: str, rest: str) -> Optional[_PPMacro]:
+    params: Optional[Tuple[str, ...]] = None
+    is_variadic = False
+    body_str = rest
+    if rest.startswith("("):
+        close = rest.find(")")
+        if close == -1:
+            return None
+        raw_params = rest[1:close].strip()
+        plist: List[str] = []
+        if raw_params:
+            for item in raw_params.split(","):
+                it = item.strip()
+                if it == "...":
+                    is_variadic = True
+                elif it.endswith("..."):
+                    is_variadic = True
+                    pname = it[:-3].strip()
+                    if pname:
+                        plist.append(pname)
+                elif it:
+                    plist.append(it)
+        params = tuple(plist)
+        body_str = rest[close + 1 :]
+    body_toks = _pp_trim_ws(_pp_tokenize(_pp_strip_comments_single(body_str)))
+    return _PPMacro(name=name, params=params, is_variadic=is_variadic, body=tuple(body_toks))
+
+
+def _pp_collect_call_args(
+    toks: Sequence[Tuple[str, str]],
+    open_idx: int,
+) -> Optional[Tuple[List[List[Tuple[str, str]]], int]]:
+    n = len(toks)
+    if open_idx >= n or toks[open_idx][1] != "(":
+        return None
+    idx = open_idx + 1
+    args: List[List[Tuple[str, str]]] = [[]]
+    depth = 0
+    while idx < n:
+        kind, txt = toks[idx]
+        if kind == "OP" and txt == "(":
+            depth += 1
+            args[-1].append((kind, txt))
+        elif kind == "OP" and txt == ")":
+            if depth == 0:
+                cleaned = [_pp_trim_ws(a) for a in args]
+                return (cleaned, idx + 1)
+            depth -= 1
+            args[-1].append((kind, txt))
+        elif kind == "OP" and txt == "," and depth == 0:
+            args.append([])
+        else:
+            args[-1].append((kind, txt))
+        idx += 1
+    return None
+
+
+def _expand_local_macros_source(
+    source: str,
+    *,
+    max_expansions: int = 25000,
+    max_tokens: int = 400000,
+) -> Optional[str]:
+    """Streaming single-pass Prosser blue-paint token expander for in-file `#define`s."""
+    src = source.replace("\r\n", "\n").replace("\r", "\n")
+    lines = src.split("\n")
+    macros: Dict[str, _PPMacro] = {}
+    cond_stack: List[Tuple[bool, bool]] = []
+    in_block_comment = False
+    directive_opened_comment = False
+    expansions = 0
+    out_lines: List[str] = []
+
+    def _expand_stream(
+        toks: Sequence[Tuple[str, str]],
+        disabled: frozenset[str],
+    ) -> List[Tuple[str, str]]:
+        nonlocal expansions
+        res: List[Tuple[str, str]] = []
+        i = 0
+        n = len(toks)
+        while i < n:
+            if expansions > max_expansions or len(res) > max_tokens:
+                res.extend(toks[i:])
+                break
+            kind, txt = toks[i]
+            if kind != "IDENT" or txt in disabled or txt in _PP_SKIP_EXPAND_NAMES or txt not in macros:
+                res.append((kind, txt))
+                i += 1
+                continue
+            mac = macros[txt]
+            if mac.params is None:
+                expansions += 1
+                sub = _expand_stream(mac.body, disabled | {txt})
+                res.extend(sub)
+                i += 1
+                continue
+            # Function-like macro: skip optional whitespace before '('
+            j = i + 1
+            while j < n and toks[j][0] == "WS":
+                j += 1
+            if j >= n or toks[j][1] != "(":
+                res.append((kind, txt))
+                i += 1
+                continue
+            collected = _pp_collect_call_args(toks, j)
+            if collected is None:
+                res.append((kind, txt))
+                i += 1
+                continue
+            raw_args, after_idx = collected
+            n_fixed = len(mac.params)
+            if not mac.is_variadic:
+                if n_fixed == 0 and len(raw_args) == 1 and not raw_args[0]:
+                    raw_args = []
+                if len(raw_args) != n_fixed:
+                    res.append((kind, txt))
+                    i += 1
+                    continue
+                var_raw: List[Tuple[str, str]] = []
+            else:
+                if len(raw_args) < n_fixed:
+                    res.append((kind, txt))
+                    i += 1
+                    continue
+                if len(raw_args) > n_fixed:
+                    var_raw = []
+                    for va_i, va in enumerate(raw_args[n_fixed:]):
+                        if va_i > 0:
+                            var_raw.append(("OP", ","))
+                            var_raw.append(("WS", " "))
+                        var_raw.extend(va)
+                else:
+                    var_raw = []
+
+            raw_map: Dict[str, List[Tuple[str, str]]] = {
+                mac.params[k]: raw_args[k] for k in range(n_fixed)
+            }
+            exp_map: Dict[str, List[Tuple[str, str]]] = {
+                k: _expand_stream(v, disabled) for k, v in raw_map.items()
+            }
+            if mac.is_variadic:
+                raw_map["__VA_ARGS__"] = var_raw
+                exp_map["__VA_ARGS__"] = _expand_stream(var_raw, disabled)
+
+            # Substitute body with `#` stringification and `##` token pasting
+            body = mac.body
+            blen = len(body)
+            bi = 0
+            sub_body: List[Tuple[str, str]] = []
+            while bi < blen:
+                bk, bt = body[bi]
+                # `#param` stringification
+                if bk == "OP" and bt == "#":
+                    ni = bi + 1
+                    while ni < blen and body[ni][0] == "WS":
+                        ni += 1
+                    if ni < blen and body[ni][0] == "IDENT" and body[ni][1] in raw_map:
+                        sub_body.append(_pp_stringify(raw_map[body[ni][1]]))
+                        bi = ni + 1
+                        continue
+                # `##` token concatenation
+                if bk == "OP" and bt == "##":
+                    while sub_body and sub_body[-1][0] == "WS":
+                        sub_body.pop()
+                    ni = bi + 1
+                    while ni < blen and body[ni][0] == "WS":
+                        ni += 1
+                    right_raw: List[Tuple[str, str]] = []
+                    if ni < blen:
+                        rk, rt = body[ni]
+                        if rk == "IDENT" and rt in raw_map:
+                            right_raw = list(raw_map[rt])
+                        else:
+                            right_raw = [(rk, rt)]
+                        ni += 1
+                    # GCC `, ##__VA_ARGS__` comma elision
+                    if (
+                        not right_raw
+                        and sub_body
+                        and sub_body[-1] == ("OP", ",")
+                        and ni <= blen
+                    ):
+                        sub_body.pop()
+                        bi = ni
+                        continue
+                    left_tok = sub_body.pop() if sub_body else None
+                    if left_tok is not None and right_raw:
+                        pasted = left_tok[1] + right_raw[0][1]
+                        sub_body.extend(_pp_tokenize(pasted))
+                        sub_body.extend(right_raw[1:])
+                    elif left_tok is not None:
+                        sub_body.append(left_tok)
+                    elif right_raw:
+                        sub_body.extend(right_raw)
+                    bi = ni
+                    continue
+                if bk == "IDENT" and bt in raw_map:
+                    # Peek ahead for `##` (don't pre-expand LHS of `##`)
+                    ni = bi + 1
+                    while ni < blen and body[ni][0] == "WS":
+                        ni += 1
+                    if ni < blen and body[ni] == ("OP", "##"):
+                        sub_body.extend(raw_map[bt])
+                    else:
+                        sub_body.extend(exp_map[bt])
+                    bi += 1
+                    continue
+                sub_body.append((bk, bt))
+                bi += 1
+
+            expansions += 1
+            res.extend(_expand_stream(sub_body, disabled | {txt}))
+            i = after_idx
+        return res
+
+    i = 0
+    n_lines = len(lines)
+    any_expanded = False
+    while i < n_lines:
+        line = lines[i]
+        if not in_block_comment and line.lstrip().startswith("#"):
+            joined_count = 1
+            full_dir = line
+            while full_dir.endswith("\\") and i + joined_count < n_lines:
+                full_dir = full_dir[:-1] + " " + lines[i + joined_count]
+                joined_count += 1
+            stripped = full_dir.lstrip()[1:].lstrip()
+            parent_active = all(a for a, _ in cond_stack)
+            if re.match(r"^if\s+0(?:\s*&&|\s*(?:/\*.*\*/|//.*)?$)", stripped):
+                cond_stack.append((False, True))
+            elif re.match(r"^(?:if|ifdef|ifndef)\b", stripped):
+                cond_stack.append((parent_active, False))
+            elif re.match(r"^else\b", stripped):
+                if cond_stack:
+                    _, was_if_zero = cond_stack.pop()
+                    outer_active = all(a for a, _ in cond_stack)
+                    cond_stack.append((outer_active and was_if_zero, False))
+            elif re.match(r"^elif\b", stripped):
+                if cond_stack:
+                    _, was_if_zero = cond_stack.pop()
+                    outer_active = all(a for a, _ in cond_stack)
+                    cond_stack.append((outer_active and was_if_zero, False))
+            elif re.match(r"^endif\b", stripped):
+                if cond_stack:
+                    cond_stack.pop()
+            elif parent_active:
+                dm = _PP_DEFINE_HEAD_RE.match(full_dir)
+                if dm:
+                    mname = dm.group(1)
+                    if mname not in _C_KEYWORDS and mname not in _PP_SKIP_EXPAND_NAMES:
+                        mac = _pp_parse_define_body(mname, full_dir[dm.end() :])
+                        if mac is not None:
+                            macros[mname] = mac
+                else:
+                    um = _PP_UNDEF_HEAD_RE.match(full_dir)
+                    if um:
+                        macros.pop(um.group(1), None)
+
+            in_block_comment = _update_block_comment_state(full_dir, in_block_comment)
+            if in_block_comment:
+                directive_opened_comment = True
+            for _ in range(joined_count):
+                out_lines.append("")
+            i += joined_count
+            continue
+
+        if directive_opened_comment:
+            end_idx = line.find("*/")
+            if end_idx == -1:
+                out_lines.append("")
+                i += 1
+                continue
+            directive_opened_comment = False
+            in_block_comment = False
+            line = " " * (end_idx + 2) + line[end_idx + 2 :]
+
+        if not all(a for a, _ in cond_stack):
+            if in_block_comment:
+                in_block_comment = _update_block_comment_state(line, in_block_comment)
+            out_lines.append("")
+            i += 1
+            continue
+
+        if in_block_comment or "/*" in line:
+            was_in = in_block_comment
+            in_block_comment = _update_block_comment_state(line, in_block_comment)
+            if was_in or in_block_comment:
+                out_lines.append(line)
+                i += 1
+                continue
+
+        if macros and expansions <= max_expansions:
+            # Handle multi-line function-like macro call by joining lines when parens stay open
+            line_clean = _pp_strip_comments_single(line)
+            toks = _pp_tokenize(line_clean)
+            before_exp = expansions
+            expanded = _expand_stream(toks, frozenset())
+            if expansions != before_exp:
+                any_expanded = True
+                out_lines.append("".join(t for _, t in expanded))
+                i += 1
+                continue
+
+        out_lines.append(line)
+        i += 1
+
+    if not any_expanded:
+        return None
+    return "\n".join(out_lines)
+
+
+# ---------------------------------------------------------------------------
 # Public Entry Points
 # ---------------------------------------------------------------------------
+
+
+def _run_c_parser_on_cleaned(
+    cleaned: str,
+    source: str,
+    *,
+    filename: str,
+    typedefs: Dict[str, CType],
+    const_env: Dict[str, int],
+    preprocess: bool,
+) -> _CParser:
+    tokens = _tokenize_c(cleaned, filename=filename)
+    parser = _CParser(
+        tokens,
+        filename=filename,
+        typedefs=typedefs,
+        const_env=const_env,
+        init_macros=harvest_init_macros(source, typedefs=typedefs, const_env=const_env),
+        stmt_macros=harvest_stmt_macros(source, typedefs=typedefs, const_env=const_env),
+        str_macros=_define_string_macros(source) if not preprocess else {},
+    )
+    parser.parse_translation_unit()
+    return parser
 
 
 def parse_c_source(
@@ -4526,6 +6038,8 @@ def parse_c_source(
        stripping or preprocessing `#` directives.
     2. When `preprocess=True`, runs `gcc -E -std=c11` (filtering system-header clutter).
        When `preprocess=False`, parses directly with standard C11/POSIX typedefs pre-seeded.
+    3. If standalone parsing fails with `CLiftParseError`, automatically retries once with
+       the in-file Prosser blue-paint token-level macro expander (`#`, `##`, `#undef`).
     """
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
     includes, macro_consts = harvest_macro_constants(
@@ -4557,16 +6071,32 @@ def parse_c_source(
         if mc.value is not None:
             const_env[mc.name] = mc.value
 
-    tokens = _tokenize_c(cleaned, filename=filename)
-    parser = _CParser(
-        tokens,
-        filename=filename,
-        typedefs=typedefs,
-        const_env=const_env,
-        init_macros=harvest_init_macros(source, typedefs=typedefs, const_env=const_env),
-        stmt_macros=harvest_stmt_macros(source, typedefs=typedefs, const_env=const_env),
-    )
-    parser.parse_translation_unit()
+    try:
+        parser = _run_c_parser_on_cleaned(
+            cleaned,
+            source,
+            filename=filename,
+            typedefs=typedefs,
+            const_env=const_env,
+            preprocess=preprocess,
+        )
+    except CLiftParseError:
+        if preprocess:
+            raise
+        expanded_cleaned = _expand_local_macros_source(source)
+        if expanded_cleaned is None:
+            raise
+        try:
+            parser = _run_c_parser_on_cleaned(
+                expanded_cleaned,
+                source,
+                filename=filename,
+                typedefs=typedefs,
+                const_env=const_env,
+                preprocess=False,
+            )
+        except CLiftParseError:
+            raise
 
     return CLiftUnit(
         filename=filename,
