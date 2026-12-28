@@ -115,7 +115,9 @@ foreach(t IN ITEMS
     test_qr_int_transformer_w7
     test_real_ebpf_vm
     test_mm333_worldrec
-    test_hetero_mda)
+    test_hetero_mda
+    test_zc_xmas_accel
+    test_mirror_ring_and_hadamard)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
@@ -173,6 +175,8 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_qr_int_transformer_w7"
        OR t STREQUAL "test_real_ebpf_vm"
        OR t STREQUAL "test_mm333_worldrec"
+       OR t STREQUAL "test_zc_xmas_accel"
+       OR t STREQUAL "test_mirror_ring_and_hadamard"
        OR t STREQUAL "test_hetero_mda")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
