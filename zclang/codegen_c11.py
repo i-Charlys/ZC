@@ -80,6 +80,7 @@ from zclang.ast import (
     WhileStmt,
     WildcardPat,
 )
+from zclang.column_plan import plan_loop, sole_writer_is_setter
 from zclang.errors import SourceSpan, ZcError
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
@@ -707,6 +708,10 @@ class _C11Codegen:
             from zclang.phase_scheduler import analyze_phase_schedules
             self._phase_report = analyze_phase_schedules(prog, tc)
         self._zc20_defs: List[str] = []
+        self._column_bounds_ok = self.uses_zc20_tables and sole_writer_is_setter(prog)
+        self._column_ubs: Set[Tuple[str, int]] = set()
+        self._direct_cols: Dict[Tuple[str, str], str] = {}
+        self._col_bounded_idx: Set[int] = set()
         self._zc20_phase_defs: List[str] = []
         self._zc20_phase_protos: List[str] = []
         self._zc20_wave_defs: List[str] = []
@@ -6326,7 +6331,7 @@ class _C11Codegen:
             return
 
         if isinstance(stmt, ForEachStmt):
-            self._emit_for_each_stmt(stmt)
+            self._emit_table_loop(stmt)
             return
 
         if isinstance(stmt, ForStmt):
@@ -8530,6 +8535,8 @@ class _C11Codegen:
         """Soundly prove `0 <= idx` and `idx + width <= arr.len()` with zero overflow."""
         if width <= 0:
             return False
+        if width == 1 and id(idx_expr) in self._col_bounded_idx:
+            return True
         if self._cert_sink is not None:
             if self._farkas_try_bce(arr_expr, idx_expr, width=width):
                 return True
@@ -8771,6 +8778,11 @@ class _C11Codegen:
                         inc_steps.setdefault(ci.name, []).append(None)
                 _walk_e(s.cond, ns_w)
                 _walk_e(s.body, ns_w)
+            elif isinstance(s, ForEachStmt):
+                _walk_e(s.iterable, shadowed)
+                ns_fe = set(shadowed)
+                ns_fe.add(s.var)
+                _walk_e(s.body, ns_fe)
             elif isinstance(s, (ForStmt, ParForStmt)):
                 _walk_e(s.start, shadowed)
                 _walk_e(s.end, shadowed)
@@ -14632,6 +14644,10 @@ class _C11Codegen:
                 rv_val = self._emit_expr(expr.target)
                 cid = self._table_col_ids[(recv_ty.table_name, recv_ty.state_name, expr.field)]
                 tm = _mangle_ident(recv_ty.table_name)
+                if isinstance(expr.target, IdentExpr):
+                    ptr = self._direct_cols.get((expr.target.name, expr.field))
+                    if ptr is not None:
+                        return f"zc_tbl_{tm}_load_col_{cid}({ptr}, ({rv_val}).dense_idx)"
                 return f"zc_tbl_{tm}_get_col_{cid}(({rv_val}).tbl, ({rv_val}).state, ({rv_val}).dense_idx)"
             if expr.field == "len" and isinstance(recv_ty, (FixedArrayTy, SliceTy, VarArrayTy)):
                 if isinstance(recv_ty, FixedArrayTy):
@@ -20671,8 +20687,22 @@ class _C11Codegen:
                 defs.append("    return v;")
                 defs.append("}")
                 defs.append(
+                    f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_load_col_{cid}(const uint8_t *col, uint32_t di) {{"
+                )
+                defs.append(f"    {c_ty} v;")
+                defs.append("    memcpy(&v, col + (size_t)di * sizeof(v), sizeof(v));")
+                defs.append("    return v;")
+                defs.append("}")
+                tracked = (tname, cid) in self._column_ubs
+                if tracked:
+                    # One bound for every instance and state of the table: rows
+                    # only move, restore or patch values that came through here.
+                    defs.append(f"static {c_ty} zc_tbl_{tm}_ub_{cid};")
+                defs.append(
                     f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
                 )
+                if tracked:
+                    defs.append(f"    if (v > zc_tbl_{tm}_ub_{cid}) {{ zc_tbl_{tm}_ub_{cid} = v; }}")
                 defs.append(
                     f"    (void)zc_table_set_dense_col(tbl, st, {cid}u, di, &v);"
                 )
@@ -21194,6 +21224,69 @@ class _C11Codegen:
         self._zc20_phase_defs.append(
             f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n{body_code}\n}}"
         )
+
+    def _emit_table_loop(self, stmt: ForEachStmt) -> None:
+        """Emit a table loop: drop stale facts, then use its columns directly if it can.
+
+        A loop with a covered `arr[row.col]` is emitted twice, behind one test of
+        the column's upper bound. The second copy keeps the per-row check, so a
+        bad value still traps on the row that holds it.
+        """
+        muts, _ = self._collect_mutated_in_block(stmt.body)
+        for nm in sorted(muts):
+            vb = self._lookup_var(nm)
+            if vb is not None:
+                self._record_var_mutation(vb.c_name)
+        entry = self._guard_state.copy()
+        fe = self.tc.for_each_info[id(stmt)]
+        tm = _mangle_ident(fe.table_name)
+        plan = plan_loop(stmt, self.tc, self._column_bounds_ok and self._cert_sink is None)
+
+        def _loop(bounded: Set[int]) -> None:
+            outer_direct = dict(self._direct_cols)
+            outer_bounded = set(self._col_bounded_idx)
+            if plan is not None:
+                sid = self.tc.tables[fe.table_name].state_map[fe.state_name].state_id
+                tbl_tmp = self._fresh_tmp("coltbl")
+                self._emit_line(f"const ZcStateTable *{tbl_tmp} = {self._emit_expr(stmt.iterable)};")
+                for col in plan.direct:
+                    cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                    ptr = self._fresh_tmp("col")
+                    self._emit_line(
+                        f"const uint8_t *{ptr} = zc_table_col_bytes_cptr({tbl_tmp}, {sid}u, {cid}u);"
+                    )
+                    self._emit_line(f"(void){ptr};")
+                    self._direct_cols[(stmt.var, col)] = ptr
+            self._col_bounded_idx |= bounded
+            self._emit_for_each_stmt(stmt)
+            self._direct_cols = outer_direct
+            self._col_bounded_idx = outer_bounded
+            self._guard_state = entry.copy()
+
+        if plan is None:
+            _loop(set())
+            return
+        self._emit_line("{")
+        self._indent += 1
+        if not plan.limits:
+            _loop(set())
+        else:
+            tests = []
+            for col, limit in sorted(plan.limits.items()):
+                cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                self._column_ubs.add((fe.table_name, cid))
+                tests.append(f"(uint64_t)zc_tbl_{tm}_ub_{cid} < UINT64_C({limit})")
+            self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+            self._indent += 1
+            _loop(plan.bounded_index_ids)
+            self._indent -= 1
+            self._emit_line("} else {")
+            self._indent += 1
+            _loop(set())
+            self._indent -= 1
+            self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
 
     def _emit_for_each_stmt(self, stmt: ForEachStmt) -> None:
         fe = self.tc.for_each_info[id(stmt)]

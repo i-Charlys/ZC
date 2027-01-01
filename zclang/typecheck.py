@@ -3117,6 +3117,96 @@ class TypeChecker:
         return self._record_expr(block, res_ty)
 
     def _check_stmt(self, stmt: Stmt) -> None:
+        """Check one statement, then drop the row-write guards it made stale."""
+        loop = isinstance(stmt, (WhileStmt, ForStmt, ForEachStmt, ParForStmt))
+        if loop:
+            # A later pass sees what an earlier one wrote.
+            self._kill_row_guards(stmt)
+        self._check_stmt_kind(stmt)
+        if not loop:
+            self._kill_row_guards(stmt)
+
+    def _kill_row_guards(self, node: object) -> None:
+        """Forget `if` guards over values that `node` may write.
+
+        A guard proves a table invariant at a write only while the locals and
+        row fields it read still hold what it tested.
+        """
+        if all(g is None for g in self._row_field_guards):
+            return
+        names: Set[str] = set()
+        cols: Set[str] = set()
+        self._collect_writes(node, names, cols, set())
+        if not names and not cols:
+            return
+        for i, guard in enumerate(self._row_field_guards):
+            if guard is not None:
+                self._row_field_guards[i] = self._still_true(guard, names, cols)
+
+    def _still_true(self, guard: Expr, names: Set[str], cols: Set[str]) -> Optional[Expr]:
+        """The conjuncts of `guard` that no write touched, or None."""
+        if isinstance(guard, BinExpr) and guard.op in ("&&", "and"):
+            left = self._still_true(guard.left, names, cols)
+            right = self._still_true(guard.right, names, cols)
+            if left is None or right is None:
+                return left if right is None else right
+            return BinExpr(op=guard.op, left=left, right=right, span=guard.span)
+        return None if self._reads_any(guard, names, cols) else guard
+
+    def _collect_writes(self, node: object, names: Set[str], cols: Set[str], seen: Set[str]) -> None:
+        """Names and row fields `node` may write; `*` in `cols` means any field."""
+        if isinstance(node, (list, tuple)):
+            for child in node:
+                self._collect_writes(child, names, cols, seen)
+            return
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return
+        if isinstance(node, AssignStmt):
+            target: Expr = node.target
+            by_field = False
+            while isinstance(target, (FieldExpr, IndexExpr)):
+                if isinstance(target, FieldExpr):
+                    cols.add(target.field)
+                    by_field = True
+                target = target.target
+            # `row.hp = ...` changes `hp`, not what `row.k` reads.
+            if isinstance(target, IdentExpr) and not by_field:
+                names.add(target.name)
+        elif isinstance(node, CallExpr):
+            callee = node.callee
+            for arg in node.args:
+                if isinstance(arg, UnaryExpr) and arg.op == "&" and isinstance(arg.operand, IdentExpr):
+                    names.add(arg.operand.name)
+            if isinstance(callee, FieldExpr):
+                if callee.field in ("delete", "move_state", "restore", "apply_patch"):
+                    cols.add("*")
+            elif isinstance(callee, IdentExpr):
+                info = self.fns.get(callee.name)
+                if info is not None:
+                    for arg, param in zip(node.args, info.params):
+                        if param.by_ref and isinstance(arg, IdentExpr):
+                            names.add(arg.name)
+                    if callee.name not in seen:
+                        seen.add(callee.name)
+                        self._collect_writes(info.ast_node.body, set(), cols, seen)
+                elif self._lookup(callee.name) is not None:
+                    cols.add("*")  # a closure or function pointer
+        for f in fields(node):
+            if f.name != "span":
+                self._collect_writes(getattr(node, f.name), names, cols, seen)
+
+    def _reads_any(self, node: object, names: Set[str], cols: Set[str]) -> bool:
+        if isinstance(node, (list, tuple)):
+            return any(self._reads_any(child, names, cols) for child in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, IdentExpr):
+            return node.name in names
+        if isinstance(node, FieldExpr) and (node.field in cols or "*" in cols):
+            return True
+        return any(self._reads_any(getattr(node, f.name), names, cols) for f in fields(node) if f.name != "span")
+
+    def _check_stmt_kind(self, stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
             ann_ty: Optional[Type] = None
             if stmt.type_expr is not None:
@@ -7722,6 +7812,14 @@ class TypeChecker:
                                 out.add(b.var_id)
                 for a in n.args:
                     _walk(a)
+            elif isinstance(n, (list, tuple)):
+                for child in n:
+                    _walk(child)
+            elif is_dataclass(n) and not isinstance(n, SourceSpan):
+                # Every other node (table loops among them) can hold a write.
+                for f in fields(n):
+                    if f.name != "span":
+                        _walk(getattr(n, f.name))
 
         _walk(node)
         return out
@@ -11277,7 +11375,7 @@ class TypeChecker:
         if not sinfo.invariants:
             return
         from zclang.contract_verifier import (
-            TIER_VIOLATED,
+            TIER_PROVED,
             _Aff,
             _Ineq,
             _linearize_arith,
@@ -11353,6 +11451,8 @@ class TypeChecker:
                     premises.extend(dnf[0])
             # Active branch guards on `e.col` (e.g. `if e.hp > 10 { e.hp = e.hp - 10 }`)
             for g_expr in self._row_field_guards:
+                if g_expr is None:
+                    continue
                 rew_g = _rewrite_row_fields(g_expr, row_var_name, old_sym_map)
                 g_env = dict(local_env)
                 for onm in old_sym_map.values():
@@ -11408,7 +11508,8 @@ class TypeChecker:
                 kind="table_invariant",
                 obligation_text=inv_txt,
             )
-            if status == TIER_VIOLATED:
+            # Nothing checks a table write at run time, so unproved is refused.
+            if status != TIER_PROVED:
                 clean_cex: Dict[str, int] = {}
                 if cex:
                     for k, v in cex.items():
@@ -11423,7 +11524,8 @@ class TypeChecker:
                 qual_st = f"{tinfo.name}.{sinfo.name}" if tinfo.is_partitioned else tinfo.name
                 self.errors.error(
                     code="E5403",
-                    message=f"table state invariant `{inv_txt}` on `{qual_st}` violated{cex_str}",
+                    message=f"table state invariant `{inv_txt}` on `{qual_st}` violated{cex_str}"
+                    + ("" if cex else " (cannot be proved at this write)"),
                     span=span,
                     hint="supply a value satisfying the invariant, guard with `if`, or transition via `move_state`",
                     kind="table_invariant_violated",
@@ -11533,6 +11635,9 @@ class TypeChecker:
         self._push_scope()
         before_assigned = set(self._assigned)
         before_guards = self._branch_guards.copy()
+        mut_vids = self._collect_mutated_var_ids(stmt.body)
+        for vid in mut_vids:
+            self._branch_guards.invalidate_var(vid)
         self._bind(
             stmt.var,
             RowViewTy(tinfo.name, st_name, is_instance=iter_ty.is_instance),
@@ -11551,6 +11656,8 @@ class TypeChecker:
             self._cf_diverged = False
             self._cf_escaped_targets = set()
             self._branch_guards = before_guards
+            for vid in mut_vids:
+                self._branch_guards.invalidate_var(vid)
             self._loop_labels.pop()
             self._pop_scope()
 
