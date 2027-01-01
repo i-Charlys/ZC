@@ -1,0 +1,43 @@
+// The ordinary way to write it: one task per source waits for its values, then
+// adds its subtotal to its group. The compiler proves the values can be counted
+// in any order and builds no task at all (`zc per_source.zc --walls`).
+cimport "walls.h"
+
+// 8 groups: a table column holds at most 64 bytes.
+table Out [cap 1] { state One { totals: [i64; 8] } }
+
+#[task]
+fn source(id: i64, each: i64) {
+    sum: i64 := 0
+    for _ in 0..each {
+        v: i64 := task_recv()
+        sum += v
+    }
+    for r in Out.One {
+        r.totals[usize(id & 7)] += sum
+    }
+}
+
+fn main() -> i32 {
+    _ := Out.spawn_One([0; 8])
+    for id in 0..w_count() {
+        source_spawn(id, w_per_source())
+    }
+    w_open()
+    for _ in 0..1000000000 {
+        if source_pending() == 0 { stop }
+        n := w_take()
+        for i in 0..n {
+            source_send(w_src(i), w_val(i))
+            w_seen(i)
+        }
+    }
+    checksum: i64 := 0
+    for r in Out.One {
+        for g in 0..8 {
+            checksum += (i64(g) + 1) * r.totals[usize(g)]
+        }
+    }
+    w_report(checksum)
+    0
+}

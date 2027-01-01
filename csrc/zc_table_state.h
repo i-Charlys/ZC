@@ -223,7 +223,6 @@ static inline const uint32_t *zc_table_dense_to_slot_cptr(
     return (const uint32_t *)(const void *)(tbl->arena_base + tbl->states[state].dense_to_slot_off);
 }
 
-#ifdef ZC_TABLE_LAZY
 /*
  * Rows left untouched: while `tbl->lazy` is set, the columns of `group` in one
  * state are not current in the table. Row `i` has the values of row `ids[i]` of
@@ -248,6 +247,8 @@ typedef struct ZcTableLazy {
     uint32_t      backoff;
 } ZcTableLazy;
 
+/* The type stays visible without the flag: `cimport` reads every declaration. */
+#ifdef ZC_TABLE_LAZY
 #  if defined(__GNUC__) || defined(__clang__)
 #    define ZC_TABLE_RARELY(x) __builtin_expect(!!(x), 0)
 #  else

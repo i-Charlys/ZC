@@ -1,0 +1,33 @@
+// The same sleepers as sched_table.zc, written as an ordinary function that waits.
+// The compiler turns it into the table, the view and the loop.
+fn nap(id: i64, left: i64) -> i64 {
+    return (id * 7919 + left * 104729) % 1000 + 1
+}
+
+extern "C" {
+    fn zw_tasks() -> i64
+    fn zw_wake(id: i64, now: i64)
+    fn zw_end()
+}
+csource "task_io.c"
+
+#[task(cap = 16384)]
+fn sleeper(id: i64, rounds: i64) {
+    at: i64 := 0
+    for k in 0..rounds {
+        ms: i64 := nap(id, rounds - k)
+        task_sleep(ms)
+        at += ms
+        zw_wake(id, at)
+    }
+}
+
+fn main() -> i32 {
+    n := zw_tasks()
+    for i in 0..n {
+        sleeper_spawn(i64(i), 10)
+    }
+    sleeper_run_virtual()
+    zw_end()
+    0
+}

@@ -101,6 +101,17 @@
 #  endif
 #endif
 
+/* Indirect reads asked for a few loop rows ahead (zclang/prefetch.py). A hint only:
+ * tables smaller than ZC_PF_MIN_BYTES are taken to be in cache and left alone. */
+#ifndef ZC_PF_MIN_BYTES
+#  define ZC_PF_MIN_BYTES UINT64_C(4194304)
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)
+#  define ZC_PF(p, w) __builtin_prefetch((const void *)(p), (w), 3)
+#else
+#  define ZC_PF(p, w) ((void)(p))
+#endif
+
 #include "zc_region_dps.h"
 #include "zc_aara_stack.h"
 #define zc_zip_init zc_im_zip_init
@@ -3372,6 +3383,53 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
 /* =========================================================================
  * 9B. Portable First-Class 256-Bit SIMD Value Types (AVX2 / Dual-NEON / C11)
  * ========================================================================= */
+
+/* True when `acc` plus or minus `n` products `x*y` cannot leave int64 at any step (n <= 1024).
+ * `bx` and `by` are the OR of `v ^ (v + v)` over each factor: no |v| exceeds the highest
+ * power of two in it (1 when it is zero, so a missing factor is passed as 0).
+ * Without 128-bit integers the caller takes its checked loop. */
+static inline uint64_t zc_rt_mag_bound(uint64_t bits) {
+    bits |= bits >> 1; bits |= bits >> 2; bits |= bits >> 4;
+    bits |= bits >> 8; bits |= bits >> 16; bits |= bits >> 32;
+    uint64_t top = bits - (bits >> 1);
+    return top ? top : 1u;
+}
+
+static inline int zc_rt_i64_sum_fits(int64_t acc, uint64_t bx, uint64_t by, uint64_t n) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 zc_u128;
+    zc_u128 term = (zc_u128)zc_rt_mag_bound(bx) * (zc_u128)zc_rt_mag_bound(by);
+    uint64_t mag = (uint64_t)(acc ^ (acc >> 63)) + 1u;
+    return term <= (zc_u128)INT64_MAX && term * n + mag <= (zc_u128)INT64_MAX;
+#else
+    (void)acc; (void)bx; (void)by; (void)n;
+    return 0;
+#endif
+}
+
+/* 64 trailing zeros for 0, so every input has an answer. */
+static inline uint32_t zc_rt_u64_trailing_zeros(uint64_t x) {
+    if (x == 0u) return 64u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(x);
+#else
+    uint32_t n = 0u;
+    while ((x & 1u) == 0u) { x >>= 1; ++n; }
+    return n;
+#endif
+}
+/* High half of the 128-bit product; the low half is `a *% b`. */
+static inline uint64_t zc_rt_u64_mul_hi(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 zc_rt_u128;
+    return (uint64_t)(((zc_rt_u128)a * b) >> 64);
+#else
+    uint64_t al = a & 0xFFFFFFFFu, ah = a >> 32, bl = b & 0xFFFFFFFFu, bh = b >> 32;
+    uint64_t t = ah * bl + ((al * bl) >> 32);
+    uint64_t u = al * bh + (t & 0xFFFFFFFFu);
+    return ah * bh + (t >> 32) + (u >> 32);
+#endif
+}
 
 #if defined(__AVX2__) && !defined(ZC_RT_FORCE_SCALAR_SIMD)
 #  define ZC_RT_SIMD256_AVX2 1

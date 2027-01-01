@@ -1261,6 +1261,7 @@ def build_project(
         + list(qr.warnings)
         + list(sc.warnings)
         + list(contract_rep.warnings)
+        + list(aara.warnings)
     )
     is_lib = mode == "lib"
     c_code = emit_c11(

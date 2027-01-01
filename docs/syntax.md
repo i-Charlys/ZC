@@ -72,6 +72,10 @@ See [docs/README.md](README.md) for the full documentation index and common gotc
 Operated on directly with `+`, `-`, `*`, `&`, `|`, `^` and automatic scalar broadcast (`2.0f32 * x + 1.0f32`), or via `u8x16_*` / `f32x4_*` / `f32x8_*` intrinsics (compiles cleanly across x86-64 AVX2/SSE and ARM64 NEON, with portable scalar fallback via `--simd scalar`).
 For general `N`-lane permutation and bank-conflict-free / cache / crypto / DSP index mixing (using plain UFCS `(...)` — no extra bracket syntax): `v.swizzle(3, 1, 2, 0)` (compile-time checked lane indices `0..N`) and `idx.swizzle_xor(B, M, S)` (bijective XOR permutation `idx ^ (((idx >> M) & ((1 << B) - 1)) << S)`).
 
+Bytes are searched a vector at a time with `u8x32_eq(a, b)` (a lane is `0xFF` where equal) and `u8x32_movemask(v)` (one bit per lane), likewise for `u8x16`; `u64_trailing_zeros(x)` (64 for 0) gives the first set bit and `u64_mul_hi(a, b)` the high half of the 128-bit product. `std/bytes` packages them: `bytes_find`, `bytes_mismatch`, and `bytes_map(path)`, a whole file as a slice that `par for` can read.
+
+Inside `raw { ... }`, `xs: T[] := raw { raw_slice(p, n) }` views `n` elements at `p` (`*u8` or `*T`) as a slice; the caller vouches for their lifetime and alignment.
+
 ### 1.3 Numeric, Byte & String Literals
 
 ```zc
@@ -406,6 +410,10 @@ fn peek(p: const *u8) -> u8 {
 
 ---
 
+Inside `raw { ... }`, `raw_slice(ptr, len)` makes a slice over memory the program vouches for (a `*T` gives `T[]`, a `const *T` gives `const T[]`), and `raw_cstr(ptr)` reads a `*u8` to NUL-terminated bytes as a `cstr`.
+
+`std/span` (Linux) holds lists on reserved virtual memory: `span_new(room)`, `span_file(path, extra)`, and `span_computed(len, rule, src)`, where a named `#[caps()] fn rule(out: u8[], at: u64, src: const u8[])` fills a block the first time it is read. Appending never moves a list.
+
 ### 7.1 `assert` & Seeded Tests
 
 ```zc
@@ -461,6 +469,11 @@ fn sum_to(n: i64) -> i64
   - **`VIOLATED` (`E5201`–`E5204`):** compile error with exact integer counterexample.
   - **`RUNTIME_CHECKED` (`W5205`, or `E5205` with `--strict`):** degrades to checked runtime assertion.
 - `requires`, `ensures`, `invariant`, `decreases`, `result` are contextual (not reserved keywords).
+- A `while` must be shown to end. In order of preference:
+  - no clause, when the counter's updates or a measure read off the condition (`hi - lo`, `x`) settle it statically (a counter that doubles counts too, once it is proved positive). An unsigned counter that is not obviously safe is checked at run time: it must keep moving in one direction (`loop counter progress failed`);
+  - a condition that assigns a variable (`while (v := ch.try_recv())`) is accepted to drain a stream, with warning `W5001`; `#[may_not_end]` above the loop says this is intended;
+  - `decreases(e)`: proved, or else checked at each iteration (`loop decreases failed`);
+  - `decreases(_)`: no measure. Allowed when the loop changes only integer and `bool` variables, makes no call and has no inner `while`; it traps (`loop repeats a state`) exactly when it would never end, with no bound on how long that takes to notice. Memory the loop reads must not be written by another thread.
 - The solver knows integer constants, the range of a `for` variable whose bounds do not change in the body, what a callee's `ensures` says about its result, and unsigned `%`, `&`, `>>`, `/` by a constant and `min`. Constant bounds from `ensures` also remove array bounds checks at the caller.
 - **`ghost` statements (0 B runtime cost):** `ghost x := ...` and `ghost { ... }` are type-checked normally but completely erased from emitted C11 code.
 
@@ -532,6 +545,8 @@ fn convert(path: const u8[]) -> i32 { ... }
 
 Capabilities: `fs`, `net`, `time`, `env` (arguments, CPU topology, pinning), `stdin`, `stdout` (stderr too) and `ffi` (`raw { ... }` and any other C function; libm and `mem*` are free). A limited function cannot take a function value as a parameter, even inside a struct, unless it declares `ffi`.
 
+`#[sandbox]` on `main`, next to its `#[caps]`, makes the kernel enforce the same list (Linux seccomp, x86-64 and AArch64): without `net` no socket can be opened, without `fs` no file, without `ffi` no `execve`, including from `raw {}` and C code the compiler cannot check. It is a deny list, descriptors already open stay usable, and it limits the whole process, so code that needs different rights goes in different processes.
+
 A project can limit code it did not write, without editing it, under `[caps]` in `zc.toml`:
 
 ```toml
@@ -559,7 +574,11 @@ par(gpus, tile = 256, halo = 1) for i in 1..n - 1 {   // multi-GPU stencil
 s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // deterministic associative reduction (E5102)
 ```
 
+**`--vulkan` (experimental).** With this flag the CPU threads and a Vulkan device work on a `par(gpu)` loop at the same time, and the result is the same as a CPU run. The CPU threads take small runs of rows from the front as they finish, Vulkan takes larger ones from the back, until they meet. A loop is accepted only when it cannot trap: slices of `u32`/`i32`, indices `i` or `i ± constant` (a written slice only at `i`), `u32` arithmetic or `+% -% *%`, bit operations, shifts by a constant, comparisons and `if`. Other loops stay on the CPU and the compiler says why. `libvulkan` is loaded at run time; without it, or when an index would be out of bounds or a written slice overlaps another, every row runs on the CPU. `ZC_VK_SHARE=0..100` fixes the part given to Vulkan instead (default `auto`), `ZC_VK_MIN=rows` the smallest run worth sending in `auto` (default 65536), `ZC_VK_TRACE=1` prints what ran where, `ZC_VK_DEVICE=N` picks a device, `ZC_VK_THREADS=N` sets the CPU threads (default: all cores), `ZC_VK_CHUNK=rows` the piece size for bringing results back while the device still computes (default 262144, 0 off). Test: `python3 tests/test_vulkan_par.py`.
+
+- A write index may add a value that stays the same for the whole loop (`t[half + i]`); every access to that array must add the same one. A cast that can truncate (`t[i as u8]` over a wide range) is not a distinct index.
 - Adjacent `for`/`par for` loops over identical `[lo, hi)` ranges are fused automatically when legal, contracting dead temporaries into registers (`#[no_fuse]`, `--no-fusion`, `--dump-fusion`).
+- A `par for` (or `par reduce`) under 128 iterations stays on one thread unless an iteration can run a loop; then it splits from 2 iterations.
 
 ### `par reduce` Semantics Matrix
 
@@ -568,6 +587,19 @@ s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // deterministic associati
 | Integer ordered (`+`, `*`, `min`, `max`, `&`, `\|`, `^`) | Associative + identity element | Deterministic left-to-right chunk tree | Trapping `+ - *` (strict C11); wrapping `+% -% *%` preserves exact two's-complement monoid |
 | Integer unordered (commutative monoid) | Associative + commutative + identity | Arbitrary worker completion order | Bit-exact only if no intermediate overflow traps or operator is explicitly wrapping/bitwise |
 | Floating-point (`f32` / `f64`) | Non-associative IEEE 754 | Fixed canonical pairwise tree (or sequential) | Reproducible across runs with the same tile/tree shape; never assumed associative under `E5102` |
+
+### Indirect reads are asked for ahead of time
+
+In `acc = f(acc ^ tab[idx[i]])` each row waits on RAM, and `tab[idx[i]]` is only requested once the row before has finished computing. The compiler requests it 16 rows earlier, so the wait overlaps the work (`zclang/prefetch.py`). This is a hint: results, traps and row order are unchanged.
+
+It applies to a `for` or `par for` loop over `a..b` when all of these hold:
+
+- the index can be computed ahead: from the loop variable, integer values the loop does not change, reads of slices or arrays it does not write, and arithmetic (including a helper made only of arithmetic, such as a hash);
+- the index is not simply `a*i + b`, which the processor already follows;
+- a row is slow to finish: its reads form a chain (`big[mid[idx[i]]]`), or it has a nested loop or calls a function that loops;
+- at run time, the table read is larger than 4 MiB (`-DZC_PF_MIN_BYTES=...` to change it).
+
+It does not apply when the next index depends on the row before (`j = next[j]`), nor to `while` loops or table scans. Turn it off with `--no-prefetch`; measure with `python3 benchmarks/prefetch_bench.py`.
 
 ---
 
@@ -581,6 +613,10 @@ ZC replaces heap-allocated OOP object graphs with four flat, contextual primitiv
 | `state` | Disjoint partition inside a `table` (zero-branch iteration, O(1) `move_state`, per-column `invariant`). |
 | `incremental view` | O(\|Δ\|) DBSP-maintained query (`from`, `where`, `group_by`, `join`, `fixpoint reach ... via`). |
 | `phase` | Unit of parallel work with explicit `reads(...)` / `writes(...)` / `transitions(...)` effects (`E5401`–`E5404`). |
+
+A `for` over a state may delete or move rows: each row present when the loop starts, and still in that state when reached, is visited once. After removing the current row, do not use it again.
+
+A `min` view without `group_by` is also an index: `for t in NextDue.upto(now) { ... }` visits only the rows whose value is `<= now` (unordered; call `.sync()` first).
 
 ```zc
 // 1. State-partitioned SoA table:
@@ -645,6 +681,127 @@ results do not change.
 
 ---
 
+### A program with no loop: `run_until_idle`
+
+A frame loop or a server loop does not have to be a `while`. Make it a cycle of table states, give each phase one step of it, and hand them to `run_until_idle`:
+
+```zc
+table Frame [cap 1] {
+    state Start { n: u8 }
+    state Drawn { n: u8 }
+    state Quit { n: u8 }
+}
+
+phase Update reads(Frame.Start.n) transitions(Frame: Start -> Drawn, Frame: Start -> Quit) { ... }
+phase Present reads(Frame.Drawn.n) transitions(Frame: Drawn -> Start) {
+    for f in Frame.Drawn {
+        present()                                  // the wall: a C call, I/O or a wait
+        Frame.move_state(f.handle(), Drawn -> Start, f.n)
+    }
+}
+
+fn main() -> i64 {
+    _f := Frame.spawn_Start(0u8)
+    run_until_idle(Update, Present)                // returns once no phase has rows
+    0
+}
+```
+
+- A phase waits for the source state of its **first** transition and runs when that state has rows. Each round runs, in the order written, the phases that have rows.
+- There is no `stop`: move the row to a state no phase waits for.
+- Every cycle of states must cross a **wall**: a phase that reaches the host on every run (a C call other than libm and `mem*`, I/O, a wait), at top level or in a `for` over its own source state. Otherwise `E5405`. The number of turns has no limit; each turn does.
+- What the declarations miss (a called function that moves or spawns rows) is caught at run time: the program traps after more wall-less rounds than the rows of the scheduled tables times their states.
+- A phase gives back its arrays and runs its `defer` each time it returns, so a turn cannot pile up memory. Rows are bounded by each table's capacity. Handles from the host (files, reservations) are not tracked yet.
+- A search that may never finish does a bounded number of steps per turn and stays in its state. Nothing proves it ends, so the phase says so with `#[may_not_end]`, which also lets it come round without a wall.
+- A phase with parameters is written with its arguments, `run_until_idle(Play(&city), Show(&city))`; they are evaluated each time it runs. `Snapshot<T>` names the type of `T.snapshot()`.
+- Phases alone never sleep: a wall that waits (vsync, a blocking read) is what paces them.
+
+**Waiting without spinning.** List a [`#[task]`](#functions-that-wait-task) beside the phases, by name and without parentheses. Its sleeps and descriptor waits then belong to the same scheduler:
+
+```rust
+#[task(cap = 16)]
+fn listen(fd: i64) {
+    for _ in 0..1000000 {
+        task_readable(fd)
+        take_one(fd)            // files a row that `Handle` picks up
+    }
+}
+
+run_until_idle(Handle, Reply, listen)
+```
+
+Each turn runs the ready phases, then the task rows that are due. When neither has anything to do the program sleeps until the next deadline or descriptor (`epoll` on Linux) and uses no processor meanwhile, apart from a check every 100 ms for a descriptor closed under a waiter. It returns when no phase is ready and no listed task has a row left. A task step counts as a wall. A task that receives values has no rows to wake and cannot be listed.
+
+The rule is Esterel's ban on instantaneous loops and Lustre's "every cycle goes through a delay", applied to table states.
+
+---
+
+### Functions that wait: `#[task]`
+
+A `#[task]` function is written like any function and waits with `task_sleep(ms)` or `task_readable(fd)`. The compiler turns it into one table row per started task, so thousands of them need no thread and no stack:
+
+```zc
+#[task(cap = 64)]
+fn blink(id: i64, times: i64) {
+    for i in 0..times {
+        task_sleep(10)
+        report(id, i)
+    }
+}
+```
+
+`blink_spawn(id, times)` adds a row, `blink_run()` runs until none is left (one blocking call for all of them), `blink_run_virtual()` does the same on a clock that jumps to the next deadline, and `blink_pending()` counts the rows left. Variables that live across a wait must be numbers or bools, with an explicit type. Waits go in the task itself, not in a function it calls.
+
+`task_readable(fd)` returns when `poll(fd, POLLIN)` would report something: data, end of file, a broken stream or a bad number. A regular file is ready at once. Several rows may wait on the same descriptor. Each row is woken from its own event, so rows that keep waiting cost nothing (`epoll` on Linux, `poll` elsewhere). A descriptor closed, or closed and reused, while a row waits on it is noticed within 100 ms. At most 65536 rows wait on descriptors at once, numbered below 65536, in at most 16 task functions.
+
+A task may receive values with `task_recv()`. It is accepted when the compiler can drop the task altogether, because the values can be counted in any order:
+
+```zc
+table Out [cap 1] { state One { totals: [i64; 8] } }
+
+#[task]
+fn source(id: i64, each: i64) {
+    sum: i64 := 0
+    for _ in 0..each {
+        v: i64 := task_recv()
+        sum += v
+    }
+    for r in Out.One {
+        r.totals[usize(id & 7)] += sum
+    }
+}
+```
+
+Accepted shapes, each for values and totals that are `i64`:
+
+| in the task | as written |
+| :--- | :--- |
+| sum, count | `sum += f(v, id)`, `n += 1`, then `r.column += sum` |
+| maximum, minimum | `best = max(best, v)` or `if v > best { best = v }`, then `r.column = max(r.column, best)` |
+| filter | `if test(v, id) { ... }` around any of the above, without `else` |
+| by a key | `for r in T.S { r.column[key(v, id)] += v }` inside the loop |
+| two stages | `next_send(key(id), sum)` at the end, when `next` only adds up (or only takes the maximum of) what it receives, with the same operation |
+
+A test on a running total, a value compared with another value, or a subtotal that is used any other way is refused: it needs all its values first. Overflow checks may trap in a different order when signs are mixed.
+
+`source_spawn(id, each)` only counts the values expected, `source_send(id, v)` adds `v` into `Out` at once, and `source_pending()` is the number of values still expected. The totals are complete only when it is 0: that is the wall, and reading them earlier sees partial sums. A value is not checked against its own source's count. `zc file.zc --walls` says for each wait whether it is a wall, and why. A table column holds at most 64 bytes.
+
+### New code, same tables: `zc_reload`
+
+```zc
+cimport "zc_reload.h"
+
+fn main() -> i32 {
+    if !zc_reloaded() {
+        // set the tables up, once
+    }
+    // ... and when new code is ready, between two batches of work:
+    why := zc_reload("./program-v2") // returns only if it did not happen
+}
+```
+
+The program becomes the new file with every table as it was: rows, handles, views, waiting `#[task]` rows and received totals. Open files and sockets stay open. The new file is read before it is run: if its tables differ in name, capacity, states, column names or types, or if a task's waits are cut differently, `zc_reload` returns 2 and the old code goes on (1: unreadable, 3: could not hand over). Locals of `main`, memory owned by C code, threads and program arguments are not carried: call it from `main`, not from inside a task, once buffered input has been consumed. A waiting task resumes at the wait with the same number, in the new code. POSIX only; under `#[sandbox]` it needs `ffi` among the capabilities of `main`.
+
 ## 12. Toolchain CLI
 
 | Command | Purpose |
@@ -663,12 +820,13 @@ results do not change.
 | `zc arxiv file.zc [--json]` | Deterministic zero-float Super-Analysis facts & constrained-grammar schema export |
 | `zc fix file.zc` (`--dry-run`) | Apply verified quick fixes |
 | `zc holes file.zc` / `zc synth file.zc [--apply]` | Inspect and synthesize typed program holes |
+| `zc ask file.zc <fn>` (`--list`, `--answers`, `--save`) | Questions that separate a function from the variants its contracts accept; answers become `test_*` asserts |
 | `zc bridge <input> [--mode ...] [--auto-plan]` | Verified C / Rust / ZC / Java / C# / Go / Python ABI bridge ([bridge.md](bridge.md)) |
 | `zc lift legacy.c -o out.zc --verify` | Deterministic zero-LLM C11-to-ZC lifter |
 | `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
 | `zc lsp` / `--diag=human\|ai\|json\|sarif` | Language Server Protocol & structured diagnostics |
 
-Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--dump-situations`, `--no-situations`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
+Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--no-prefetch`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--dump-situations`, `--no-situations`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
 
 ---
 

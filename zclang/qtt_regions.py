@@ -69,6 +69,7 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
+from zclang.phase_cycle import with_phase_fns
 from zclang.typesys import (
     ZC_RD_MAX_DEPTH,
     ZCRUDP_PAGE_SIZE,
@@ -3571,6 +3572,7 @@ class _QttRegionAnalyzer:
             "row_method",
             "view_method",
             "run_phases",
+            "run_until_idle",
         ):
             if isinstance(callee, FieldExpr):
                 self._analyze_expr(callee.target, cur_reg=cur_reg, consume=False)
@@ -3752,6 +3754,7 @@ class _QttRegionAnalyzer:
 
 def analyze_qtt_regions(prog: Program, tc: TypeCheckResult) -> QttRegionReport:
     """Run Pass 2 (QTT {0,1,ω}, region inference wfIn d, and structured concurrency)."""
+    prog = with_phase_fns(prog, tc)
     return _QttRegionAnalyzer(prog, tc).analyze()
 
 

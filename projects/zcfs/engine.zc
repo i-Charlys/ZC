@@ -1,0 +1,2028 @@
+// The zcfs daemon, in ZC: a directory where a file is a rule over another file.
+//
+// zcfs.py appends to this file the dispatch over the rules (rule_count, rule_name,
+// rule_kind, rule_filter, rule_map, rule_byte, rule_key) and builds the whole.
+// It speaks the FUSE kernel protocol on /dev/fuse itself, so there is no callback
+// and no C of its own.
+//
+// An input is cut into blocks of whole lines, at places chosen by the content, so
+// that inserting bytes moves only the blocks around the insertion. A rule's answer
+// for a block is kept under the block's SHA-256, in a directory named after the
+// build.
+//
+// Memory: one reserved range of nearly 4 GiB (std/span), laid out in fixed regions
+// below. Nothing is allocated, moved or rehashed; only the pages written cost RAM.
+//
+// shortcut: one request at a time,
+// 256 file names, 32768 blocks a file (about 2 GiB), a line over 32 MiB is cut,
+// SHA-256 on one thread (ZC refuses C calls in `par for`; rules run in forks).
+
+import "std/env"
+import "std/span"
+
+link "crypto"
+
+extern "C" {
+    fn open(path: const *u8, flags: i32, mode: u32) -> i32
+    fn pread(fd: i32, buf: *void, n: u64, off: i64) -> i64
+    fn pwrite(fd: i32, buf: const *void, n: u64, off: i64) -> i64
+    fn read(fd: i32, buf: *void, n: u64) -> i64
+    fn write(fd: i32, buf: const *void, n: u64) -> i64
+    fn close(fd: i32) -> i32
+    fn unlink(path: cstr) -> i32
+    fn rename(a: cstr, b: cstr) -> i32
+    fn truncate(path: cstr, size: i64) -> i32
+    fn statx(dirfd: i32, path: const *u8, flags: i32, mask: u32, buf: *void) -> i32
+    fn utimensat(dirfd: i32, path: const *u8, times: *void, flags: i32) -> i32
+    fn getdents64(fd: i32, buf: *void, n: u64) -> i64
+    fn getrandom(buf: *void, n: u64, flags: u32) -> i64
+    fn getpid() -> i32
+    fn fork() -> i32
+    fn waitpid(pid: i32, status: *i32, options: i32) -> i32
+    fn _exit(code: i32)
+    fn __errno_location() -> *i32
+    fn memcpy(dst: *void, src: const *void, n: u64) -> *void
+    fn memmove(dst: *void, src: const *void, n: u64) -> *void
+    fn memcmp(a: const *void, b: const *void, n: u64) -> i32
+    fn SHA256(data: const *u8, n: u64, md: *u8) -> *u8
+}
+
+const KIND_FILTER := 1u32
+const KIND_COUNT := 2u32
+const KIND_MAP := 3u32
+const KIND_BYTE := 4u32
+const KIND_PRINT := 5u32
+
+const MIN_BLOCK := 16384u64
+const MAX_BLOCK := 262144u64
+const LINE_LIMIT := 33554432u64        // 32 MiB
+const OUT_LIMIT := 67637248u64         // 2 * LINE_LIMIT + 4096 and some
+const EARLY := 8388608u64
+const WORKERS := 4u64
+const PRINT_P := 2305843009213693951u64
+
+const MAX_INPUTS := 256u64
+const MAX_BLOCKS := 32768u64
+const MAX_DIRS := 10u64                // "in", up to 8 rules, "fingerprint"
+const MAX_COUNTS := 16u64              // counted views alive at once
+
+// A table of keys and counts: [used u64][keys_len u64] slots(u32) records(32 B) keys.
+const T_SLOTS := 2097152u64
+const T_RECORDS := 1048576u64
+const T_KEYS := 33554432u64
+const T_SLOT_AT := 16u64
+const T_REC_AT := 16u64 + 2097152u64 * 4u64
+const T_KEY_AT := 16u64 + 2097152u64 * 4u64 + 1048576u64 * 32u64
+const T_SIZE := 16u64 + 2097152u64 * 4u64 + 1048576u64 * 32u64 + 33554432u64
+
+// Regions, one after the other.
+const G := 0u64                                    // counters and settings
+const IDS := 4096u64                               // store, identity
+const INPUTS := 16384u64                           // 256 x 512 B
+const INPUT_SIZE := 512u64
+const VIEWS := 16384u64 + 256u64 * 512u64          // 2560 x 64 B
+const VIEW_SIZE := 64u64
+const FH := 16384u64 + 256u64 * 512u64 + 2560u64 * 64u64
+const PATHS := FH + 4096u64                        // 8 paths of 4 KiB
+const MSG_IN := PATHS + 32768u64
+const MSG_LIMIT := 1114112u64                      // 1 MiB of data and its headers
+const MSG_OUT := MSG_IN + MSG_LIMIT
+const BLOCKS := MSG_OUT + MSG_LIMIT                // 256 x 32768 x 64 B
+const BLOCKS_STRIDE := 32768u64 * 64u64
+const NEW_BLOCKS := BLOCKS + 256u64 * 32768u64 * 64u64
+const ENDS := NEW_BLOCKS + 32768u64 * 64u64        // 2560 x 32768 x 8 B
+const ENDS_STRIDE := 32768u64 * 8u64
+const IO := ENDS + 2560u64 * 32768u64 * 8u64       // a block being read
+const OUT := IO + 33554432u64 + 8192u64            // its answer
+const PART := OUT + OUT_LIMIT                      // one block's table
+const COUNTS := PART + T_SIZE                      // 16 x (hashes, table, text)
+const C_HASHES := 32768u64 * 32u64
+const C_TEXT := 65536u64
+const C_STRIDE := C_HASHES + T_SIZE + C_TEXT
+// Search. For each block, 32768 bits telling which runs of three bytes are in it.
+const MARK_SLOTS := 262144u64                      // blocks that can be marked (about 17 GiB)
+const MARK_SIZE := 4096u64
+const NO_MARK := 262144u64
+const SLOTS := COUNTS + 16u64 * C_STRIDE           // 256 x 32768 x u32: mark slot + 1, or 0
+const SLOTS_STRIDE := 32768u64 * 4u64
+const NEW_SLOTS := SLOTS + 256u64 * 32768u64 * 4u64
+const MARK_STACK := NEW_SLOTS + 32768u64 * 4u64    // freed slots
+const MARKS := MARK_STACK + 262144u64 * 4u64
+const NEEDLES := MARKS + 262144u64 * 4096u64       // 256 x 512 B: name, length, generation
+const FOUND := NEEDLES + 256u64 * 512u64           // 256 x 256 x 32 B: version, size, generation
+const NEEDLE := FOUND + 256u64 * 256u64 * 32u64    // the text being searched
+const TOTAL := NEEDLE + 4096u64
+
+const MAX_NEEDLES := 256u64
+const NEEDLE_BASE := 1048576u64                    // node of find/TEXT: this + its slot
+const FOUND_BASE := 2097152u64                     // node of find/TEXT/NAME: this + slot * 4096 + input
+
+// Counters and settings, by offset in G.
+const G_COMPUTED := 0u64
+const G_REUSED := 8u64
+const G_HASHED := 16u64
+const G_CACHE_BYTES := 24u64
+const G_CACHE_LIMIT := 32u64
+const G_STORE_LEN := 40u64
+const G_NINPUTS := 48u64
+const G_COUNTS := 56u64
+const G_RULE_IN := 64u64                            // 10 x u64
+const G_RULE_OUT := 144u64                          // 10 x u64
+const G_LIVE := 240u64                              // processes working ahead
+const G_OPENED := 384u64                           // blocks a search read
+const G_SKIPPED := 392u64                          // blocks their marks ruled out
+const G_MARK_NEXT := 400u64
+const G_MARK_FREE := 408u64
+const G_NEEDLES := 416u64                          // needles ever named
+const G_OWNERS := 256u64                            // 16 x u64
+const G_POWERS := 512u64                            // r^0 .. r^32
+
+// Input record.
+const I_NAME := 0u64                                // 256 B, NUL terminated
+const I_NAMELEN := 256u64
+const I_SIZE := 264u64
+const I_COUNT := 272u64
+const I_INO := 280u64
+const I_MTIME := 288u64
+const I_CTIME := 296u64
+const I_DIRTY_LO := 304u64
+const I_DIRTY_HI := 312u64
+const I_VERSION := 320u64
+const I_FRESH := 328u64
+const I_KNOWN := 336u64                             // 1 once it was cut
+const I_GEN := 344u64
+const I_MNSEC := 352u64
+const I_CNSEC := 360u64
+
+// View record.
+const V_VERSION := 0u64
+const V_SIZE := 8u64
+const V_NPARTS := 16u64
+const V_SHOWN := 24u64
+const V_COUNT := 32u64                              // counted slot + 1, or 0
+
+const NONE := 0xFFFFFFFFFFFFFFFFu64
+
+fn g64(m: u8[], at: u64) -> u64 { read_u64_le(m, at) }
+fn s64(m: u8[], at: u64, v: u64) { write_u64_le(m, at, v) }
+fn a64(m: u8[], at: u64, v: u64) { write_u64_le(m, at, read_u64_le(m, at) +% v) }
+fn errno() -> u32 { u32(raw { raw_read(__errno_location()) }) }
+
+fn copy(m: u8[], at: u64, src: const u8[]) -> u64 {
+    for i in 0u64..u64(src.len) { m[at + i] = src[i] }
+    at + u64(src.len)
+}
+
+fn decimal(m: u8[], at: u64, v: u64) -> u64 {
+    digits: u8[24] := [..0]
+    n := 0u64
+    x := v
+    for _i in 0u64..20u64 {
+        digits[n] = u8(48u64 + x % 10u64)
+        n += 1u64
+        x /= 10u64
+        if x == 0u64 => stop
+    }
+    for k in 0u64..n { m[at + k] = digits[n - 1u64 - k] }
+    at + n
+}
+
+fn hex(m: u8[], at: u64, v: u64, digits: u64) -> u64 {
+    for i in 0u64..digits {
+        d := (v >> (4u64 * (digits - 1u64 - i))) & 15u64
+        m[at + i] = u8(if d < 10u64 { 48u64 + d } else { 87u64 + d })
+    }
+    at + digits
+}
+
+fn strlen_at(m: u8[], at: u64, limit: u64) -> u64 {
+    for i in 0u64..limit {
+        if m[at + i] == 0u8 => return i
+    }
+    limit
+}
+
+fn fnv(m: u8[], at: u64, n: u64) -> u64 {
+    h := 1469598103934665603u64
+    for i in 0u64..n { h = (h ^ u64(m[at + i])) *% 1099511628211u64 }
+    h
+}
+
+// ------------------------------------------------------------- fingerprint
+
+fn reduce(x: u64) -> u64 {
+    y := (x & PRINT_P) + (x >> 61u64)
+    if y >= PRINT_P { y - PRINT_P } else { y }
+}
+
+// a * b modulo 2^61 - 1, both below it (2^61 = 1, so 2^64 = 8).
+fn mulmod(a: u64, b: u64) -> u64 {
+    ah := a >> 32u64
+    al := a & 0xFFFFFFFFu64
+    bh := b >> 32u64
+    bl := b & 0xFFFFFFFFu64
+    mid := ah *% bl +% al *% bh
+    low := al *% bl
+    sum := reduce(low) +% ((ah *% bh) << 3u64) +% (mid >> 29u64) +% ((mid & 0x1FFFFFFFu64) << 32u64)
+    reduce(sum)
+}
+
+// b = sum of (p[i] + 1) * r^(n-1-i); returns b and leaves r^n for the caller.
+fn print_of(m: u8[], at: u64, n: u64) -> u64 {
+    // The weight of each of 32 bytes, in two halves so that the sums fit.
+    low: u64[32] := [..0]
+    high: u64[32] := [..0]
+    for i in 0u64..32u64 {
+        power := g64(m, G + G_POWERS + (31u64 - i) * 8u64)
+        low[i] = power & 0xFFFFFFFFu64
+        high[i] = power >> 32u64
+    }
+    b := 0u64
+    r32 := g64(m, G + G_POWERS + 32u64 * 8u64)
+    whole := n / 32u64
+    for w in 0u64..whole {
+        lo := 0u64
+        hi := 0u64
+        base := at + w * 32u64
+        piece := m[base..base + 32u64]
+        for i in 0..32 {
+            c := u64(piece[i]) + 1u64
+            lo = lo +% c *% low[i]
+            hi = hi +% c *% high[i]
+        }
+        // lo + hi * 2^32, hi < 2^43: split hi at 2^29 so that 2^61 folds to 1.
+        tail := reduce(lo) +% (hi >> 29u64) +% ((hi & 0x1FFFFFFFu64) << 32u64)
+        b = reduce(mulmod(b, r32) +% reduce(tail))
+    }
+    r := g64(m, G + G_POWERS + 8u64)
+    for k in whole * 32u64..n {
+        b = reduce(mulmod(b, r) +% u64(m[at + k]) + 1u64)
+    }
+    b
+}
+
+fn power_of(m: u8[], n: u64) -> u64 {
+    out := 1u64
+    square := g64(m, G + G_POWERS + 8u64)
+    k := n
+    for _bit in 0u64..64u64 {
+        if k == 0u64 => stop
+        if (k & 1u64) != 0u64 => out = mulmod(out, square)
+        square = mulmod(square, square)
+        k >>= 1u64
+    }
+    out
+}
+
+// ------------------------------------------------------------------ paths
+
+// PATHS slot `slot` = STORE "/" a [ "/" b ], NUL terminated. Returns its offset.
+fn path_in(m: u8[], slot: u64, name_at: u64, name_len: u64) -> u64 {
+    p := PATHS + slot * 4096u64
+    store_len := g64(m, G + G_STORE_LEN)
+    for i in 0u64..store_len { m[p + i] = m[IDS + i] }
+    at := copy(m, p + store_len, "/in")
+    if name_len > 0u64 {
+        m[at] = '/'
+        at += 1u64
+        for i in 0u64..name_len { m[at + i] = m[name_at + i] }
+        at += name_len
+    }
+    m[at] = 0u8
+    p
+}
+
+fn path_cache_dir(m: u8[], slot: u64) -> u64 {
+    p := PATHS + slot * 4096u64
+    store_len := g64(m, G + G_STORE_LEN)
+    for i in 0u64..store_len { m[p + i] = m[IDS + i] }
+    at := copy(m, p + store_len, "/cache/")
+    for i in 0u64..32u64 { m[at + i] = m[IDS + 4096u64 + i] }
+    m[at + 32u64] = 0u8
+    p
+}
+
+// STORE/cache/IDENTITY/RULE-HASH
+fn path_cache(m: u8[], slot: u64, rule: u64, hash_at: u64) -> u64 {
+    p := path_cache_dir(m, slot)
+    at := p + strlen_at(m, p, 4000u64)
+    m[at] = '/'
+    at += 1u64
+    at += rule_name(rule, m[at..at + 64u64])
+    m[at] = '-'
+    at += 1u64
+    for i in 0u64..32u64 { at = hex(m, at, u64(m[hash_at + i]), 2u64) }
+    m[at] = 0u8
+    p
+}
+
+fn stat_path(m: u8[], p: u64, st: u8[]) -> bool {
+    statx(-100, as_ptr(m[p..p + 4096u64]), 0, 0x7ffu32, as_ptr(st)) == 0
+}
+
+fn stat_fd(fd: i32, st: u8[]) -> bool {
+    empty: u8[1] := [..0]
+    statx(fd, as_ptr(empty), 0x1000, 0x7ffu32, as_ptr(st)) == 0
+}
+
+fn remove_at(m: u8[], p: u64) -> i32 {
+    raw { unlink(raw_cstr(as_ptr(m[p..p + 4096u64]))) }
+}
+
+fn move_at(m: u8[], a: u64, b: u64) -> i32 {
+    raw { rename(raw_cstr(as_ptr(m[a..a + 4096u64])), raw_cstr(as_ptr(m[b..b + 4096u64]))) }
+}
+
+fn truncate_at(m: u8[], p: u64, size: u64) -> i32 {
+    raw { truncate(raw_cstr(as_ptr(m[p..p + 4096u64])), i64(size)) }
+}
+
+fn open_at(m: u8[], p: u64, flags: i32, mode: u32) -> i32 {
+    open(as_ptr(m[p..p + 4096u64]), flags, mode)
+}
+
+fn read_full(m: u8[], fd: i32, at: u64, n: u64, off: u64) -> u64 {
+    got := 0u64
+    for _i in 0u64..65536u64 {
+        if got >= n => stop
+        r := pread(fd, as_ptr(m[at + got..at + n]), n - got, i64(off + got))
+        if r <= 0 => stop
+        got += u64(r)
+    }
+    got
+}
+
+// ------------------------------------------------------------------ inputs
+
+fn input_at(i: u64) -> u64 { INPUTS + i * INPUT_SIZE }
+
+fn input_find(m: u8[], name_at: u64, len: u64) -> u64 {
+    for i in 0u64..g64(m, G + G_NINPUTS) {
+        a := input_at(i)
+        if g64(m, a + I_NAMELEN) == len {
+            if memcmp(as_ptr(m[a..a + 256u64]), as_ptr(m[name_at..name_at + len]), len) == 0 => return i
+        }
+    }
+    NONE
+}
+
+// Forget an input's blocks: its name is gone, or its place goes to another.
+fn drop_blocks(m: u8[], i: u64) {
+    a := input_at(i)
+    for b in 0u64..g64(m, a + I_COUNT) { mark_free(m, SLOTS + i * SLOTS_STRIDE + b * 4u64) }
+    s64(m, a + I_COUNT, 0u64)
+    s64(m, a + I_KNOWN, 0u64)
+    s64(m, a + I_NAMELEN, 0u64)
+}
+
+// The slot of a name, a new one if it has none. NONE when they are all taken.
+fn input_get(m: u8[], name_at: u64, len: u64) -> u64 {
+    found := input_find(m, name_at, len)
+    if found != NONE => return found
+    if len == 0u64 or len > 255u64 => return NONE
+    n := g64(m, G + G_NINPUTS)
+    slot := NONE
+    if n < MAX_INPUTS {
+        slot = n
+        s64(m, G + G_NINPUTS, n + 1u64)
+    } else {
+        for i in 0u64..MAX_INPUTS { // a name that is gone
+            if g64(m, input_at(i) + I_NAMELEN) == 0u64 {
+                slot = i
+                stop
+            }
+        }
+    }
+    if slot == NONE => return NONE
+    a := input_at(slot)
+    drop_blocks(m, slot)
+    for i in 0u64..len { m[a + I_NAME + i] = m[name_at + i] }
+    m[a + len] = 0u8
+    s64(m, a + I_NAMELEN, len)
+    s64(m, a + I_KNOWN, 0u64)
+    s64(m, a + I_COUNT, 0u64)
+    s64(m, a + I_DIRTY_LO, NONE)
+    s64(m, a + I_DIRTY_HI, 0u64)
+    s64(m, a + I_FRESH, 0u64)
+    a64(m, a + I_GEN, 1u64)
+    a64(m, a + I_VERSION, 1u64)
+    slot
+}
+
+fn touched(m: u8[], i: u64, lo: u64, hi: u64) {
+    a := input_at(i)
+    if lo < g64(m, a + I_DIRTY_LO) => s64(m, a + I_DIRTY_LO, lo)
+    if hi > g64(m, a + I_DIRTY_HI) => s64(m, a + I_DIRTY_HI, hi)
+}
+
+fn newline_from(m: u8[], from: u64, end: u64) -> u64 {
+    byte_from(m, from, end, '\n')
+}
+
+// The first `c` in m[from..end], or NONE; eight bytes at a time.
+fn byte_from(m: u8[], from: u64, end: u64, c: u8) -> u64 {
+    i := from
+    all := u64(c) *% 0x0101010101010101u64
+    words := if end > from { (end - from) / 8u64 } else { 0u64 }
+    for _w in 0u64..words {
+        x := read_u64_le(m, i) ^ all
+        if ((x -% 0x0101010101010101u64) & ~x & 0x8080808080808080u64) != 0u64 => stop
+        i += 8u64
+    }
+    for k in i..end {
+        if m[k] == c => return k
+    }
+    NONE
+}
+
+fn trigram(t: u32) -> u32 { (t *% 0x9E3779B1u32) >> 17u32 }
+
+fn mark_alloc(m: u8[]) -> u64 {
+    free := g64(m, G + G_MARK_FREE)
+    if free > 0u64 {
+        s64(m, G + G_MARK_FREE, free - 1u64)
+        return u64(read_u32_le(m, MARK_STACK + (free - 1u64) * 4u64))
+    }
+    next_slot := g64(m, G + G_MARK_NEXT)
+    if next_slot >= MARK_SLOTS => return NO_MARK
+    s64(m, G + G_MARK_NEXT, next_slot + 1u64)
+    next_slot
+}
+
+// Give back the mark of the block whose slot entry is at `at`.
+fn mark_free(m: u8[], at: u64) {
+    v := u64(read_u32_le(m, at))
+    if v == 0u64 => return
+    free := g64(m, G + G_MARK_FREE)
+    write_u32_le(m, MARK_STACK + free * 4u64, u32(v - 1u64))
+    s64(m, G + G_MARK_FREE, free + 1u64)
+    write_u32_le(m, at, 0u32)
+}
+
+// Mark the three-byte runs of m[at..at+len] into a slot; the slot entry + 1, or 0
+// when there is none left (such a block is always read).
+fn mark_block(m: u8[], at: u64, len: u64) -> u32 {
+    slot := mark_alloc(m)
+    if slot == NO_MARK => return 0u32
+    bits: u64[512] := [..0]
+    if len >= 3u64 {
+        t := u32(m[at]) | (u32(m[at + 1u64]) << 8u32)
+        for k in at + 2u64..at + len {
+            t |= u32(m[k]) << 16u32
+            h := trigram(t)
+            bits[h >> 6u32] |= 1u64 << (h & 63u32)
+            t >>= 8u32
+        }
+    }
+    out := MARKS + slot * MARK_SIZE
+    for w in 0u64..512u64 { s64(m, out + w * 8u64, bits[w]) }
+    u32(slot + 1u64)
+}
+
+// Length of the block that starts at `p`, out of `n` bytes available; 0: read more.
+fn cut(m: u8[], p: u64, n: u64, at_end: bool) -> u64 {
+    pos := MIN_BLOCK
+    stop_at := min(n, MAX_BLOCK)
+    for _i in 0u64..MAX_BLOCK {
+        if pos >= stop_at => stop
+        nl := newline_from(m, p + pos, p + stop_at)
+        if nl == NONE => stop
+        end := nl - p + 1u64
+        h := 0u64
+        for k in 1u64..5u64 { h = (h ^ read_u64_le(m, p + end - 8u64 * k)) *% 0x9E3779B97F4A7C15u64 }
+        if ((h >> 40u64) & 511u64) == 0u64 => return end
+        pos = end
+    }
+    if n >= MAX_BLOCK {
+        // No chosen place: end after the last whole line. A line is not cut.
+        for back in 0u64..MAX_BLOCK - MIN_BLOCK {
+            k := MAX_BLOCK - 1u64 - back
+            if m[p + k] == '\n' => return k + 1u64
+        }
+        nl := newline_from(m, p + MAX_BLOCK, p + n)
+        if nl != NONE => return nl - p + 1u64
+    }
+    if at_end { n } else { 0u64 }
+}
+
+// Cut and hash again what changed since the input was last looked at. 0, or an errno.
+fn refresh(m: u8[], i: u64) -> u32 {
+    a := input_at(i)
+    st: u8[256] := [..0]
+    p := path_in(m, 0u64, a + I_NAME, g64(m, a + I_NAMELEN))
+    if g64(m, a + I_NAMELEN) == 0u64 or not stat_path(m, p, st) => return 2u32
+    size := read_u64_le(st, 40)
+    ino := read_u64_le(st, 32)
+    ct := read_u64_le(st, 96)
+    cns := u64(read_u32_le(st, 104))
+    mt := read_u64_le(st, 112)
+    mns := u64(read_u32_le(st, 120))
+    known := g64(m, a + I_KNOWN) == 1u64
+    old_size := g64(m, a + I_SIZE)
+    same := known and old_size == size and g64(m, a + I_INO) == ino and g64(m, a + I_MTIME) == mt
+        and g64(m, a + I_MNSEC) == mns and g64(m, a + I_CTIME) == ct and g64(m, a + I_CNSEC) == cns
+    dirty_lo := g64(m, a + I_DIRTY_LO)
+    written := dirty_lo != NONE
+    if same and not written => return 0u32
+    fd := open_at(m, p, 0, 0u32)
+    if fd < 0 => return errno()
+
+    // Blocks before the first change stay. Without a record of the change
+    // (the file was altered behind our back), none do.
+    base := BLOCKS + i * BLOCKS_STRIDE
+    old_count := if known { g64(m, a + I_COUNT) } else { 0u64 }
+    lo := if written { dirty_lo } else { 0u64 }
+    if known and lo > old_size => lo = old_size
+    if known and size < old_size and lo > size => lo = size
+    keep := 0u64
+    for _k in 0u64..MAX_BLOCKS {
+        if keep + 1u64 >= old_count => stop
+        if g64(m, base + keep * 64u64) + g64(m, base + keep * 64u64 + 8u64) >= lo => stop
+        keep += 1u64
+    }
+    pos := if keep < old_count { g64(m, base + keep * 64u64) } else { 0u64 }
+    count := keep
+    fresh_end := keep
+    old := keep
+    for k in 0u64..keep * 64u64 { m[NEW_BLOCKS + k] = m[base + k] }
+    slots := SLOTS + i * SLOTS_STRIDE
+    for k in 0u64..keep * 4u64 { m[NEW_SLOTS + k] = m[slots + k] }
+    gone := g64(m, a + I_COUNT) // the old blocks from `keep` up to here are replaced
+
+    room := 4u64 * MAX_BLOCK
+    have := 0u64
+    at := 0u64
+    dirty_hi := g64(m, a + I_DIRTY_HI)
+    for _step in 0u64..MAX_BLOCKS {
+        if pos >= size or count >= MAX_BLOCKS => stop
+        // Past the last change, an old block boundary ends the work.
+        if written and known and size == old_size and pos >= dirty_hi {
+            for _k in 0u64..MAX_BLOCKS {
+                if old >= old_count or g64(m, base + old * 64u64) >= pos => stop
+                old += 1u64
+            }
+            if old < old_count and g64(m, base + old * 64u64) == pos {
+                rest := min(old_count - old, MAX_BLOCKS - count)
+                _ := memmove(as_ptr(m[NEW_BLOCKS + count * 64u64..NEW_BLOCKS + (count + rest) * 64u64]),
+                    as_ptr(m[base + old * 64u64..base + (old + rest) * 64u64]), rest * 64u64)
+                _ := memmove(as_ptr(m[NEW_SLOTS + count * 4u64..NEW_SLOTS + (count + rest) * 4u64]),
+                    as_ptr(m[slots + old * 4u64..slots + (old + rest) * 4u64]), rest * 4u64)
+                gone = old
+                count += rest
+                stop
+            }
+        }
+        if have - at < MAX_BLOCK and pos + (have - at) < size {
+            _ := memmove(as_ptr(m[IO..IO + room]), as_ptr(m[IO + at..IO + room]), have - at)
+            have -= at
+            at = 0u64
+            have += read_full(m, fd, IO + have, room - have, pos + have)
+        }
+        len := cut(m, IO + at, have - at, pos + (have - at) >= size)
+        if len == 0u64 { // a long line: read on until it ends
+            _ := memmove(as_ptr(m[IO..IO + room]), as_ptr(m[IO + at..IO + room]), have - at)
+            have -= at
+            at = 0u64
+            for _grow in 0u64..16u64 {
+                if have == room and room < LINE_LIMIT => room *= 2u64
+                more := read_full(m, fd, IO + have, room - have, pos + have)
+                have += more
+                len = cut(m, IO, have, more == 0u64 or pos + have >= size)
+                if len != 0u64 or more == 0u64 => stop
+            }
+            if len == 0u64 => len = have
+        }
+        if len == 0u64 => stop // the file shrank under us
+        b := NEW_BLOCKS + count * 64u64
+        s64(m, b, pos)
+        s64(m, b + 8u64, len)
+        _ := SHA256(as_ptr(m[IO + at..IO + at + len]), len, as_ptr(m[b + 16u64..b + 48u64]))
+        s64(m, b + 48u64, print_of(m, IO + at, len))
+        s64(m, b + 56u64, power_of(m, len))
+        write_u32_le(m, NEW_SLOTS + count * 4u64, mark_block(m, IO + at, len))
+        a64(m, G + G_HASHED, len)
+        count += 1u64
+        fresh_end = count
+        pos += len
+        at += len
+    }
+    _ := close(fd)
+    for b in keep..gone { mark_free(m, slots + b * 4u64) }
+    _ := memmove(as_ptr(m[base..base + count * 64u64]), as_ptr(m[NEW_BLOCKS..NEW_BLOCKS + count * 64u64]), count * 64u64)
+    _ := memmove(as_ptr(m[slots..slots + count * 4u64]), as_ptr(m[NEW_SLOTS..NEW_SLOTS + count * 4u64]), count * 4u64)
+    if keep < g64(m, a + I_FRESH) => s64(m, a + I_FRESH, keep)
+    _ := fresh_end
+    s64(m, a + I_COUNT, count)
+    s64(m, a + I_SIZE, size)
+    s64(m, a + I_INO, ino)
+    s64(m, a + I_MTIME, mt)
+    s64(m, a + I_MNSEC, mns)
+    s64(m, a + I_CTIME, ct)
+    s64(m, a + I_CNSEC, cns)
+    s64(m, a + I_KNOWN, 1u64)
+    s64(m, a + I_DIRTY_LO, NONE)
+    s64(m, a + I_DIRTY_HI, 0u64)
+    a64(m, a + I_VERSION, 1u64)
+    0u32
+}
+
+// ------------------------------------------------------------------ tables
+
+fn table_reset(m: u8[], t: u64) {
+    for k in 0u64..g64(m, t) {
+        slot := u64(read_u32_le(m, t + T_REC_AT + k * 32u64 + 24u64))
+        write_u32_le(m, t + T_SLOT_AT + slot * 4u64, 0u32)
+    }
+    s64(m, t, 0u64)
+    s64(m, t + 8u64, 0u64)
+}
+
+// Add `delta` (two's complement) to the count of the key at m[key..key+len].
+fn table_add(m: u8[], t: u64, key: u64, len: u64, delta: u64) {
+    slot := fnv(m, key, len) & (T_SLOTS - 1u64)
+    for _probe in 0u64..T_SLOTS {
+        v := u64(read_u32_le(m, t + T_SLOT_AT + slot * 4u64))
+        if v == 0u64 => stop
+        rec := t + T_REC_AT + (v - 1u64) * 32u64
+        if g64(m, rec + 8u64) == len {
+            where := t + T_KEY_AT + g64(m, rec)
+            if memcmp(as_ptr(m[where..where + len]), as_ptr(m[key..key + len]), len) == 0 {
+                a64(m, rec + 16u64, delta)
+                return
+            }
+        }
+        slot = (slot + 1u64) & (T_SLOTS - 1u64)
+    }
+    used := g64(m, t)
+    keys := g64(m, t + 8u64)
+    // shortcut: a million keys or 32 MiB of them, more are left out
+    if used >= T_RECORDS or keys + len > T_KEYS => return
+    rec := t + T_REC_AT + used * 32u64
+    _ := memcpy(as_ptr(m[t + T_KEY_AT + keys..t + T_KEY_AT + keys + len]), as_ptr(m[key..key + len]), len)
+    s64(m, rec, keys)
+    s64(m, rec + 8u64, len)
+    s64(m, rec + 16u64, delta)
+    write_u32_le(m, rec + 24u64, u32(slot))
+    write_u32_le(m, t + T_SLOT_AT + slot * 4u64, u32(used + 1u64))
+    s64(m, t, used + 1u64)
+    s64(m, t + 8u64, keys + len)
+}
+
+// ----------------------------------------------------------- cached answers
+
+// The rule's answer for the block of `n` bytes at IO, left at OUT. Its length.
+fn apply(m: u8[], rule: u64, n: u64) -> u64 {
+    kind := rule_kind(rule)
+    if kind == KIND_MAP {
+        cap := 2u64 * n + 4096u64
+        len := rule_map(rule, m[IO..IO + n], m[OUT..OUT + cap])
+        return if len < 0 or u64(len) > cap { 0u64 } else { u64(len) }
+    }
+    if kind == KIND_COUNT => table_reset(m, PART)
+    at := 0u64
+    size := 0u64
+    for _line in 0u64..n {
+        if at >= n => stop
+        nl := newline_from(m, IO + at, IO + n)
+        line := if nl == NONE { n - at } else { nl - (IO + at) }
+        if kind == KIND_FILTER {
+            if rule_filter(rule, m[IO + at..IO + at + line]) {
+                whole := line + (if nl == NONE { 0u64 } else { 1u64 })
+                _ := memcpy(as_ptr(m[OUT + size..OUT + size + whole]), as_ptr(m[IO + at..IO + at + whole]), whole)
+                size += whole
+            }
+        } else {
+            // The key is copied after the block, where nothing is being read.
+            k := rule_key(rule, m[IO + at..IO + at + line], m[OUT..OUT + 4096u64])
+            if k > 0u64 => table_add(m, PART, OUT, k, 1u64)
+        }
+        at += line + 1u64
+    }
+    if kind == KIND_COUNT {
+        for r in 0u64..g64(m, PART) {
+            rec := PART + T_REC_AT + r * 32u64
+            len := g64(m, rec + 8u64)
+            write_u32_le(m, OUT + size, u32(len))
+            s64(m, OUT + size + 4u64, g64(m, rec + 16u64))
+            where := PART + T_KEY_AT + g64(m, rec)
+            _ := memcpy(as_ptr(m[OUT + size + 12u64..OUT + size + 12u64 + len]), as_ptr(m[where..where + len]), len)
+            size += 12u64 + len
+        }
+    }
+    size
+}
+
+// Compute the answer for block `b` of input `i` and keep it. False when the input
+// no longer holds the bytes the block was named after.
+fn compute(m: u8[], rule: u64, i: u64, b: u64) -> bool {
+    a := input_at(i)
+    block := BLOCKS + i * BLOCKS_STRIDE + b * 64u64
+    off := g64(m, block)
+    n := g64(m, block + 8u64)
+    p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
+    fd := open_at(m, p, 0, 0u32)
+    if fd < 0 => return false
+    got := read_full(m, fd, IO, n, off)
+    _ := close(fd)
+    check: u8[32] := [..0]
+    _ := SHA256(as_ptr(m[IO..IO + n]), n, as_ptr(check))
+    if got != n or memcmp(as_ptr(check), as_ptr(m[block + 16u64..block + 48u64]), 32u64) != 0 => return false
+    size := apply(m, rule, n)
+    final := path_cache(m, 2u64, rule, block + 16u64)
+    tmp := path_cache(m, 3u64, rule, block + 16u64)
+    end := tmp + strlen_at(m, tmp, 4000u64)
+    m[end] = '.'
+    end = decimal(m, end + 1u64, u64(getpid()))
+    m[end] = 0u8
+    out := open_at(m, tmp, 0o1101, 0o600u32)
+    if out < 0 => return false
+    whole := write(out, as_ptr(m[OUT..OUT + size]), size) == i64(size)
+    _ := close(out)
+    ok := move_at(m, tmp, final) == 0
+    if not whole or not ok {
+        _ := remove_at(m, tmp)
+        return false
+    }
+    true
+}
+
+fn cached_size(m: u8[], rule: u64, i: u64, b: u64) -> u64 {
+    st: u8[256] := [..0]
+    p := path_cache(m, 4u64, rule, BLOCKS + i * BLOCKS_STRIDE + b * 64u64 + 16u64)
+    if stat_path(m, p, st) { read_u64_le(st, 40) } else { NONE }
+}
+
+// Answer the blocks from `from` on that the cache does not have, in processes:
+// each has its own copy of the memory, and the answers meet on disk.
+fn answer_all(m: u8[], rule: u64, i: u64, from: u64) {
+    count := g64(m, input_at(i) + I_COUNT)
+    missing := 0u64
+    only := 0u64
+    for b in from..count {
+        if cached_size(m, rule, i, b) == NONE {
+            missing += 1u64
+            only = b
+        } else {
+            a64(m, G + G_REUSED, 1u64)
+        }
+    }
+    if missing == 0u64 => return
+    if missing == 1u64 {
+        _ := compute(m, rule, i, only)
+    } else {
+        pids := [0i32; 4]
+        for w in 0u64..WORKERS {
+            pid := fork()
+            if pid == 0 {
+                seen := 0u64
+                for b in from..count {
+                    if cached_size(m, rule, i, b) != NONE => next
+                    if seen % WORKERS == w {
+                        _ := compute(m, rule, i, b)
+                    }
+                    seen += 1u64
+                }
+                _exit(0)
+            }
+            pids[w] = pid
+        }
+        status := [0i32; 1]
+        for w in 0u64..WORKERS {
+            if pids[w] > 0 {
+                _ := waitpid(pids[w], as_ptr(status), 0)
+            }
+        }
+    }
+    // Whatever a worker did not manage is done here.
+    for b in from..count {
+        size := cached_size(m, rule, i, b)
+        if size == NONE {
+            if compute(m, rule, i, b) => size = cached_size(m, rule, i, b)
+        }
+        if size != NONE {
+            a64(m, G + G_RULE_IN + rule * 8u64, g64(m, BLOCKS + i * BLOCKS_STRIDE + b * 64u64 + 8u64))
+            a64(m, G + G_RULE_OUT + rule * 8u64, size)
+            a64(m, G + G_CACHE_BYTES, size)
+        }
+    }
+    a64(m, G + G_COMPUTED, missing)
+}
+
+// Count what the cache holds and, over the limit, drop answers until three
+// quarters of it are used. A dropped answer is computed again.
+// shortcut: drops in directory order, not the oldest first.
+fn bound_cache(m: u8[]) {
+    limit := g64(m, G + G_CACHE_LIMIT)
+    dir := path_cache_dir(m, 5u64)
+    dir_len := strlen_at(m, dir, 4000u64)
+    st: u8[256] := [..0]
+    total := 0u64
+    for pass in 0u64..2u64 {
+        fd := open_at(m, dir, 0o200000, 0u32)
+        if fd < 0 => return
+        for _chunk in 0u64..1000000u64 {
+            n := getdents64(fd, as_ptr(m[OUT..OUT + 32768u64]), 32768u64)
+            if n <= 0 => stop
+            at := 0u64
+            for _e in 0u64..2000u64 {
+                if at >= u64(n) => stop
+                name := OUT + at + 19u64
+                len := strlen_at(m, name, 255u64)
+                if m[name] != '.' {
+                    p := PATHS + 6u64 * 4096u64
+                    for k in 0u64..dir_len { m[p + k] = m[dir + k] }
+                    m[p + dir_len] = '/'
+                    for k in 0u64..len + 1u64 { m[p + dir_len + 1u64 + k] = m[name + k] }
+                    if stat_path(m, p, st) {
+                        size := read_u64_le(st, 40)
+                        if pass == 0u64 {
+                            total += size
+                        } else if total > limit / 4u64 * 3u64 {
+                            if remove_at(m, p) == 0 => total -= min(size, total)
+                        }
+                    }
+                }
+                at += u64(read_u16_le(m, OUT + at + 16u64))
+            }
+        }
+        _ := close(fd)
+        if total <= limit => stop
+    }
+    s64(m, G + G_CACHE_BYTES, total)
+}
+
+// ------------------------------------------------------------------- views
+
+fn view_index(rule: u64, i: u64) -> u64 { rule * MAX_INPUTS + i }
+fn view_at(v: u64) -> u64 { VIEWS + v * VIEW_SIZE }
+
+// Wait until the processes working ahead are at most `keep`.
+fn reap(m: u8[], keep: u64) {
+    status := [0i32; 1]
+    for _i in 0u64..WORKERS {
+        live := g64(m, G + G_LIVE)
+        if live <= keep => stop
+        _ := waitpid(-1, as_ptr(status), 0)
+        s64(m, G + G_LIVE, live - 1u64)
+    }
+}
+
+// Do the rules' work on what has arrived, before anyone asks. The first new
+// block is answered here, to learn how much the rule keeps; the rest in a
+// process of its own, while the writing goes on.
+fn ahead(m: u8[], i: u64) {
+    if refresh(m, i) != 0u32 => return
+    a := input_at(i)
+    from := g64(m, a + I_FRESH)
+    count := g64(m, a + I_COUNT)
+    s64(m, a + I_FRESH, count)
+    if from >= count => return
+    worth := 0u64 // one bit per rule
+    for rule in 0u64..rule_count() {
+        kind := rule_kind(rule)
+        if kind == KIND_BYTE or kind == KIND_PRINT => next
+        if cached_size(m, rule, i, from) == NONE {
+            if compute(m, rule, i, from) {
+                a64(m, G + G_RULE_IN + rule * 8u64, g64(m, BLOCKS + i * BLOCKS_STRIDE + from * 64u64 + 8u64))
+                a64(m, G + G_RULE_OUT + rule * 8u64, cached_size(m, rule, i, from))
+                a64(m, G + G_COMPUTED, 1u64)
+            }
+        }
+        // Only answers much smaller than their input are worth storing unasked.
+        if g64(m, G + G_RULE_OUT + rule * 8u64) * 4u64 <= g64(m, G + G_RULE_IN + rule * 8u64) => worth |= 1u64 << rule
+    }
+    if worth == 0u64 => return
+    reap(m, WORKERS - 1u64)
+    pid := fork()
+    if pid == 0 {
+        for rule in 0u64..rule_count() {
+            if (worth & (1u64 << rule)) == 0u64 => next
+            for b in from + 1u64..count {
+                if cached_size(m, rule, i, b) == NONE {
+                    _ := compute(m, rule, i, b)
+                }
+            }
+        }
+        _exit(0)
+    }
+    if pid > 0 => a64(m, G + G_LIVE, 1u64)
+    // The others' answers are counted when somebody asks for them.
+    if g64(m, G + G_CACHE_BYTES) > g64(m, G + G_CACHE_LIMIT) => bound_cache(m)
+}
+
+// Add (sign 1) or take away (sign -1) one block's counts from a view's total.
+fn add_part(m: u8[], rule: u64, hash_at: u64, table: u64, negate: bool) -> bool {
+    p := path_cache(m, 4u64, rule, hash_at)
+    fd := open_at(m, p, 0, 0u32)
+    if fd < 0 => return false
+    st: u8[256] := [..0]
+    if not stat_fd(fd, st) {
+        _ := close(fd)
+        return false
+    }
+    size := read_u64_le(st, 40)
+    got := read_full(m, fd, OUT, size, 0u64)
+    _ := close(fd)
+    if got != size => return false
+    at := 0u64
+    for _e in 0u64..size {
+        if at + 12u64 > size => stop
+        len := u64(read_u32_le(m, OUT + at))
+        count := g64(m, OUT + at + 4u64)
+        if len > size - at - 12u64 => stop
+        table_add(m, table, OUT + at + 12u64, len, if negate { 0u64 -% count } else { count })
+        at += 12u64 + len
+    }
+    true
+}
+
+fn less_hash(m: u8[], x: u64, y: u64) -> bool {
+    memcmp(as_ptr(m[x..x + 32u64]), as_ptr(m[y..y + 32u64]), 32u64) < 0
+}
+
+// Heap sort of `n` 32-byte hashes at `at`.
+fn sort_hashes(m: u8[], at: u64, n: u64) {
+    if n < 2u64 => return
+    for step in 0u64..n + n / 2u64 - 1u64 {
+        root := 0u64
+        last := n
+        if step < n / 2u64 {
+            root = n / 2u64 - 1u64 - step
+        } else {
+            last = n - 1u64 - (step - n / 2u64)
+            swap_hash(m, at, at + last * 32u64)
+        }
+        for _down in 0u64..64u64 {
+            child := 2u64 * root + 1u64
+            if child >= last => stop
+            if child + 1u64 < last and less_hash(m, at + child * 32u64, at + (child + 1u64) * 32u64) => child += 1u64
+            if not less_hash(m, at + root * 32u64, at + child * 32u64) => stop
+            swap_hash(m, at + root * 32u64, at + child * 32u64)
+            root = child
+        }
+    }
+}
+
+fn swap_hash(m: u8[], x: u64, y: u64) {
+    for k in 0u64..4u64 {
+        v := g64(m, x + k * 8u64)
+        s64(m, x + k * 8u64, g64(m, y + k * 8u64))
+        s64(m, y + k * 8u64, v)
+    }
+}
+
+// A key of the table sorts before another: larger count, then bytes.
+fn larger(m: u8[], t: u64, x: u64, y: u64) -> bool {
+    rx := t + T_REC_AT + x * 32u64
+    ry := t + T_REC_AT + y * 32u64
+    cx := g64(m, rx + 16u64)
+    cy := g64(m, ry + 16u64)
+    if cx != cy => return cx > cy
+    lx := g64(m, rx + 8u64)
+    ly := g64(m, ry + 8u64)
+    n := min(lx, ly)
+    kx := t + T_KEY_AT + g64(m, rx)
+    ky := t + T_KEY_AT + g64(m, ry)
+    c := memcmp(as_ptr(m[kx..kx + n]), as_ptr(m[ky..ky + n]), n)
+    if c != 0 { c < 0 } else { lx < ly }
+}
+
+fn print_top(m: u8[], t: u64, text: u64) -> u64 {
+    top := [0u64; 10]
+    n := 0u64
+    for k in 0u64..g64(m, t) {
+        count := g64(m, t + T_REC_AT + k * 32u64 + 16u64)
+        if count == 0u64 or (count >> 63u64) != 0u64 => next
+        if n == 10u64 and not larger(m, t, k, top[9]) => next
+        j := if n < 10u64 { n } else { 9u64 }
+        if n < 10u64 => n += 1u64
+        for _s in 0u64..10u64 {
+            if j == 0u64 or not larger(m, t, k, top[j - 1u64]) => stop
+            top[j] = top[j - 1u64]
+            j -= 1u64
+        }
+        top[j] = k
+    }
+    w := text
+    for e in 0u64..n {
+        rec := t + T_REC_AT + top[e] * 32u64
+        len := min(g64(m, rec + 8u64), 4096u64)
+        w = decimal(m, w, g64(m, rec + 16u64))
+        m[w] = ' '
+        w += 1u64
+        where := t + T_KEY_AT + g64(m, rec)
+        _ := memcpy(as_ptr(m[w..w + len]), as_ptr(m[where..where + len]), len)
+        w += len
+        m[w] = '\n'
+        w += 1u64
+    }
+    w - text
+}
+
+// The counted view's place among the MAX_COUNTS. When all are taken, the one
+// taken longest ago is emptied: its view is counted again if asked.
+fn count_slot(m: u8[], v: u64) -> u64 {
+    va := view_at(v)
+    slot := g64(m, va + V_COUNT)
+    if slot != 0u64 => return slot - 1u64
+    taken := g64(m, G + G_COUNTS)
+    n := taken % MAX_COUNTS
+    s64(m, G + G_COUNTS, taken + 1u64)
+    owner := g64(m, G + G_OWNERS + n * 8u64)
+    if owner != 0u64 {
+        old := view_at(owner - 1u64)
+        s64(m, old + V_COUNT, 0u64)
+        s64(m, old + V_VERSION, 0u64)
+        s64(m, old + V_NPARTS, 0u64)
+        table_reset(m, COUNTS + n * C_STRIDE + C_HASHES)
+    }
+    s64(m, G + G_OWNERS + n * 8u64, v + 1u64)
+    s64(m, va + V_COUNT, n + 1u64)
+    n
+}
+
+// The total of a counted view: take away the blocks that are gone, add the new.
+fn build_count(m: u8[], rule: u64, i: u64, v: u64) -> u32 {
+    va := view_at(v)
+    slot := count_slot(m, v)
+    have := COUNTS + slot * C_STRIDE
+    table := have + C_HASHES
+    text := table + T_SIZE
+    count := g64(m, input_at(i) + I_COUNT)
+    // The wanted hashes, sorted, beside the ones already added.
+    want := NEW_BLOCKS
+    for b in 0u64..count {
+        _ := memcpy(as_ptr(m[want + b * 32u64..want + b * 32u64 + 32u64]),
+            as_ptr(m[BLOCKS + i * BLOCKS_STRIDE + b * 64u64 + 16u64..BLOCKS + i * BLOCKS_STRIDE + b * 64u64 + 48u64]), 32u64)
+    }
+    sort_hashes(m, want, count)
+    nparts := g64(m, va + V_NPARTS)
+    o := 0u64
+    ok := true
+    for k in 0u64..count {
+        wh := want + k * 32u64
+        for _s in 0u64..MAX_BLOCKS {
+            if o >= nparts or not less_hash(m, have + o * 32u64, wh) => stop
+            if not add_part(m, rule, have + o * 32u64, table, true) => ok = false
+            o += 1u64
+        }
+        if o < nparts and memcmp(as_ptr(m[have + o * 32u64..have + o * 32u64 + 32u64]), as_ptr(m[wh..wh + 32u64]), 32u64) == 0 {
+            o += 1u64
+        } else if not add_part(m, rule, wh, table, false) {
+            ok = false
+        }
+    }
+    for _s in 0u64..MAX_BLOCKS {
+        if o >= nparts => stop
+        if not add_part(m, rule, have + o * 32u64, table, true) => ok = false
+        o += 1u64
+    }
+    if not ok { // an answer was evicted or the input changed: start over
+        table_reset(m, table)
+        s64(m, va + V_NPARTS, 0u64)
+        s64(m, va + V_VERSION, 0u64)
+        s64(m, input_at(i) + I_KNOWN, 0u64)
+        return 5u32
+    }
+    _ := memcpy(as_ptr(m[have..have + count * 32u64]), as_ptr(m[want..want + count * 32u64]), count * 32u64)
+    s64(m, va + V_NPARTS, count)
+    s64(m, va + V_SIZE, print_top(m, table, text))
+    0u32
+}
+
+// Bring a view up to date with its input. 0, or an errno.
+fn build(m: u8[], v: u64) -> u32 {
+    rule := v / MAX_INPUTS
+    i := v % MAX_INPUTS
+    err := refresh(m, i)
+    if err != 0u32 => return err
+    va := view_at(v)
+    a := input_at(i)
+    version := g64(m, a + I_VERSION)
+    if g64(m, va + V_VERSION) == version => return 0u32
+    count := g64(m, a + I_COUNT)
+    kind := rule_kind(rule)
+    if kind == KIND_PRINT {
+        all := 0u64
+        for b in 0u64..count {
+            rec := BLOCKS + i * BLOCKS_STRIDE + b * 64u64
+            all = reduce(mulmod(all, g64(m, rec + 56u64)) +% g64(m, rec + 48u64))
+        }
+        t := PATHS + 7u64 * 4096u64
+        w := hex(m, t, all, 16u64)
+        m[w] = ' '
+        w = decimal(m, w + 1u64, g64(m, a + I_SIZE))
+        m[w] = '\n'
+        s64(m, va + V_SIZE, w + 1u64 - t)
+        s64(m, va + V_VERSION, version)
+        return 0u32
+    }
+    reap(m, 0u64) // what is being answered ahead is not answered twice
+    answer_all(m, rule, i, 0u64)
+    if kind == KIND_COUNT {
+        e := build_count(m, rule, i, v)
+        if e != 0u32 => return e
+    } else {
+        end := 0u64
+        for b in 0u64..count {
+            size := cached_size(m, rule, i, b)
+            if size == NONE => return 5u32
+            end += size
+            s64(m, ENDS + v * ENDS_STRIDE + b * 8u64, end)
+        }
+        s64(m, va + V_SIZE, end)
+    }
+    s64(m, va + V_VERSION, version)
+    if g64(m, G + G_CACHE_BYTES) > g64(m, G + G_CACHE_LIMIT) => bound_cache(m)
+    0u32
+}
+
+// Up to `size` bytes of view `v` from `off`, to m[dst..]. Their count, or NONE.
+fn view_read(m: u8[], v: u64, dst: u64, size: u64, off: u64) -> u64 {
+    va := view_at(v)
+    total := g64(m, va + V_SIZE)
+    if off >= total => return 0u64
+    want_total := min(size, total - off)
+    rule := v / MAX_INPUTS
+    i := v % MAX_INPUTS
+    kind := rule_kind(rule)
+    if kind == KIND_COUNT or kind == KIND_PRINT {
+        text := if kind == KIND_PRINT { PATHS + 7u64 * 4096u64 } else {
+            COUNTS + (g64(m, va + V_COUNT) - 1u64) * C_STRIDE + C_HASHES + T_SIZE
+        }
+        _ := memcpy(as_ptr(m[dst..dst + want_total]), as_ptr(m[text + off..text + off + want_total]), want_total)
+        return want_total
+    }
+    count := g64(m, input_at(i) + I_COUNT)
+    ends := ENDS + v * ENDS_STRIDE
+    lo := 0u64
+    hi := count
+    for _s in 0u64..64u64 { // the first block whose output ends after off
+        if lo >= hi => stop
+        mid := (lo + hi) / 2u64
+        if g64(m, ends + mid * 8u64) > off {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    done := 0u64
+    for b in lo..count {
+        if done >= want_total => stop
+        start := if b > 0u64 { g64(m, ends + (b - 1u64) * 8u64) } else { 0u64 }
+        from := off + done - start
+        block_end := g64(m, ends + b * 8u64)
+        if block_end - start <= from => next
+        want := min(block_end - start - from, want_total - done)
+        p := path_cache(m, 4u64, rule, BLOCKS + i * BLOCKS_STRIDE + b * 64u64 + 16u64)
+        fd := open_at(m, p, 0, 0u32)
+        if fd < 0 { // evicted: compute it again
+            _ := compute(m, rule, i, b)
+            p = path_cache(m, 4u64, rule, BLOCKS + i * BLOCKS_STRIDE + b * 64u64 + 16u64)
+            fd = open_at(m, p, 0, 0u32)
+        }
+        if fd < 0 => return NONE
+        got := read_full(m, fd, dst + done, want, from)
+        _ := close(fd)
+        if got != want => return NONE
+        done += got
+    }
+    done
+}
+
+// ------------------------------------------------------------------ search
+// find/TEXT/NAME is what `grep -abF TEXT NAME` prints: "offset:line" for each
+// line that holds TEXT. Only the blocks whose marks have every three bytes of TEXT
+// are read. A block ends with a line, so no text straddles two.
+// "%2F" stands for "/" and "%25" for "%", which a name cannot hold.
+
+fn needle_at(k: u64) -> u64 { NEEDLES + k * 512u64 }
+
+fn needle_get(m: u8[], name: u64, len: u64) -> u64 {
+    if len == 0u64 or len > 255u64 => return NONE
+    taken := g64(m, G + G_NEEDLES)
+    for k in 0u64..min(taken, MAX_NEEDLES) {
+        a := needle_at(k)
+        if g64(m, a + 256u64) == len {
+            if memcmp(as_ptr(m[a..a + len]), as_ptr(m[name..name + len]), len) == 0 => return k
+        }
+    }
+    k := taken % MAX_NEEDLES // the one named longest ago gives its place
+    s64(m, G + G_NEEDLES, taken + 1u64)
+    a := needle_at(k)
+    for j in 0u64..len { m[a + j] = m[name + j] }
+    s64(m, a + 256u64, len)
+    a64(m, a + 264u64, 1u64)
+    k
+}
+
+fn hex_digit(c: u8) -> u32 {
+    if '0' <= c and c <= '9' => return u32(c - '0')
+    if 'A' <= c and c <= 'F' => return u32(c - 'A') + 10u32
+    if 'a' <= c and c <= 'f' => return u32(c - 'a') + 10u32
+    16u32
+}
+
+// The text a needle's name stands for, at NEEDLE; its length, 0 if it cannot be one.
+fn needle_text(m: u8[], k: u64) -> u64 {
+    a := needle_at(k)
+    len := g64(m, a + 256u64)
+    n := 0u64
+    j := 0u64
+    for _s in 0u64..len {
+        if j >= len => stop
+        c := m[a + j]
+        if c == '%' and j + 2u64 < len {
+            x := hex_digit(m[a + j + 1u64])
+            y := hex_digit(m[a + j + 2u64])
+            if x < 16u32 and y < 16u32 {
+                c = u8(x * 16u32 + y)
+                j += 2u64
+            }
+        }
+        if c == '\n' => return 0u64
+        m[NEEDLE + n] = c
+        n += 1u64
+        j += 1u64
+    }
+    n
+}
+
+// Could the block with this slot entry hold the needle?
+fn may_hold(m: u8[], slot: u64, n: u64) -> bool {
+    if slot == 0u64 or n < 3u64 => return true
+    base := MARKS + (slot - 1u64) * MARK_SIZE
+    t := u32(m[NEEDLE]) | (u32(m[NEEDLE + 1u64]) << 8u32)
+    for k in 2u64..n {
+        t |= u32(m[NEEDLE + k]) << 16u32
+        h := trigram(t)
+        if ((g64(m, base + u64(h >> 6u32) * 8u64) >> u64(h & 63u32)) & 1u64) == 0u64 => return false
+        t >>= 8u32
+    }
+    true
+}
+
+fn path_found(m: u8[], slot: u64, k: u64, i: u64) -> u64 {
+    p := path_cache_dir(m, slot)
+    at := copy(m, p + strlen_at(m, p, 4000u64), "/found-")
+    at = decimal(m, at, k)
+    m[at] = '-'
+    at = decimal(m, at + 1u64, i)
+    m[at] = 0u8
+    p
+}
+
+fn found_at(k: u64, i: u64) -> u64 { FOUND + (k * MAX_INPUTS + i) * 32u64 }
+
+// Where in the needle the two neighbouring bytes are that this block shows least
+// often: they are what the scan looks for.
+fn rare_pair(m: u8[], len: u64, n: u64) -> u64 {
+    if n < 3u64 => return 0u64
+    seen: u32[256] := [..0]
+    for i in IO..IO + min(len, 16384u64) { seen[m[i]] = seen[m[i]] +% 1u32 }
+    best := 0u64
+    least := NONE
+    for o in 0u64..n - 1u64 {
+        score := (u64(seen[m[NEEDLE + o]]) + 1u64) * (u64(seen[m[NEEDLE + o + 1u64]]) + 1u64)
+        if score < least {
+            least = score
+            best = o
+        }
+    }
+    best
+}
+
+// The first place in m[from..end] holding the bytes a then b, or NONE. The pair
+// must start before `end`.
+fn pair_from(m: u8[], from: u64, end: u64, a: u8, b: u8) -> u64 {
+    i := from
+    first := u64(a) *% 0x0101010101010101u64
+    second := u64(b) *% 0x0101010101010101u64
+    words := if end > from { (end - from) / 8u64 } else { 0u64 }
+    for _w in 0u64..words {
+        v := (read_u64_le(m, i) ^ first) | (read_u64_le(m, i + 1u64) ^ second)
+        if ((v -% 0x0101010101010101u64) & ~v & 0x8080808080808080u64) != 0u64 => stop
+        i += 8u64
+    }
+    for k in i..end {
+        if m[k] == a and m[k + 1u64] == b => return k
+    }
+    NONE
+}
+
+// Write the lines of the block at IO that hold the needle after OUT + w; the new w.
+fn scan_block(m: u8[], fd: i32, len: u64, n: u64, off: u64, w: u64) -> u64 {
+    pos := IO
+    end := IO + len
+    out := w
+    o := rare_pair(m, len, n)
+    for _m in 0u64..len {
+        if pos + n > end => stop
+        hit := if n == 1u64 {
+            byte_from(m, pos, end, m[NEEDLE])
+        } else {
+            pair := pair_from(m, pos + o, end - n + 1u64 + o, m[NEEDLE + o], m[NEEDLE + o + 1u64])
+            if pair == NONE { NONE } else { pair - o }
+        }
+        if hit == NONE => stop
+        if memcmp(as_ptr(m[hit..hit + n]), as_ptr(m[NEEDLE..NEEDLE + n]), n) != 0 {
+            pos = hit + 1u64
+            next
+        }
+        // The whole line around it. `pos` is a line start or a miss on this line.
+        first := hit
+        for _back in 0u64..LINE_LIMIT {
+            if first == IO or m[first - 1u64] == '\n' => stop
+            first -= 1u64
+        }
+        last := newline_from(m, hit + n, end)
+        if last == NONE => last = end
+        size := last - first
+        if out + size + 32u64 > OUT_LIMIT {
+            _ := write(fd, as_ptr(m[OUT..OUT + out]), out)
+            out = 0u64
+        }
+        out = decimal(m, OUT + out, off + (first - IO)) - OUT
+        m[OUT + out] = ':'
+        out += 1u64
+        _ := memcpy(as_ptr(m[OUT + out..OUT + out + size]), as_ptr(m[first..last]), size)
+        out += size
+        m[OUT + out] = '\n'
+        out += 1u64
+        pos = last + 1u64
+    }
+    out
+}
+
+// Bring find/needle k/input i up to date. 0, or an errno.
+fn search(m: u8[], k: u64, i: u64) -> u32 {
+    err := refresh(m, i)
+    if err != 0u32 => return err
+    n := needle_text(m, k)
+    if n == 0u64 => return 2u32
+    a := input_at(i)
+    rec := found_at(k, i)
+    generation := g64(m, needle_at(k) + 264u64)
+    version := g64(m, a + I_VERSION)
+    st: u8[256] := [..0]
+    final := path_found(m, 2u64, k, i)
+    if g64(m, rec) == version and g64(m, rec + 16u64) == generation and stat_path(m, final, st) => return 0u32
+    // Make room first: the result being made must outlive this request.
+    if g64(m, G + G_CACHE_BYTES) > g64(m, G + G_CACHE_LIMIT) {
+        bound_cache(m)
+        final = path_found(m, 2u64, k, i)
+    }
+    fd := open_at(m, final, 0o1101, 0o600u32)
+    if fd < 0 => return errno()
+    p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
+    input := open_at(m, p, 0, 0u32)
+    if input < 0 {
+        _ := close(fd)
+        return errno()
+    }
+    w := 0u64
+    written := 0u64
+    for b in 0u64..g64(m, a + I_COUNT) {
+        block := BLOCKS + i * BLOCKS_STRIDE + b * 64u64
+        slot := u64(read_u32_le(m, SLOTS + i * SLOTS_STRIDE + b * 4u64))
+        if not may_hold(m, slot, n) {
+            a64(m, G + G_SKIPPED, 1u64)
+            next
+        }
+        len := g64(m, block + 8u64)
+        got := read_full(m, input, IO, len, g64(m, block))
+        w = scan_block(m, fd, got, n, g64(m, block), w)
+        a64(m, G + G_OPENED, 1u64)
+    }
+    _ := write(fd, as_ptr(m[OUT..OUT + w]), w)
+    _ := close(input)
+    _ := close(fd)
+    if not stat_path(m, final, st) => return 5u32
+    written = read_u64_le(st, 40)
+    a64(m, G + G_CACHE_BYTES, written)
+    s64(m, rec, version)
+    s64(m, rec + 8u64, written)
+    s64(m, rec + 16u64, generation)
+    0u32
+}
+
+// ------------------------------------------------------------------- FUSE
+// Requests: [len u32][opcode u32][unique u64][nodeid u64][uid gid pid ...] = 40 B.
+// Nodes: 1 the root, 2 + d a directory, (d + 1) * 4096 + i a file in it.
+
+fn reply(m: u8[], fuse: i32, unique: u64, err: u32, n: u64) {
+    write_u32_le(m, MSG_OUT, u32(16u64 + n))
+    write_u32_le(m, MSG_OUT + 4u64, 0u32 -% err)
+    s64(m, MSG_OUT + 8u64, unique)
+    _ := write(fuse, as_ptr(m[MSG_OUT..MSG_OUT + 16u64 + n]), 16u64 + n)
+}
+
+fn zero(m: u8[], at: u64, n: u64) {
+    for i in 0u64..n { m[at + i] = 0u8 }
+}
+
+fn dir_count() -> u64 { rule_count() + 1u64 } // "in" and the rules (fingerprint is the last rule)
+
+// fuse_attr at m[at..at+88].
+fn attr(m: u8[], at: u64, node: u64, size: u64, mode: u32, st: u8[]) {
+    zero(m, at, 88u64)
+    s64(m, at, node)
+    s64(m, at + 8u64, size)
+    s64(m, at + 16u64, (size + 511u64) / 512u64)
+    s64(m, at + 24u64, read_u64_le(st, 64))
+    s64(m, at + 32u64, read_u64_le(st, 112))
+    s64(m, at + 40u64, read_u64_le(st, 96))
+    write_u32_le(m, at + 48u64, read_u32_le(st, 72))
+    write_u32_le(m, at + 52u64, read_u32_le(st, 120))
+    write_u32_le(m, at + 56u64, read_u32_le(st, 104))
+    write_u32_le(m, at + 60u64, mode)
+    write_u32_le(m, at + 64u64, if (mode & 0o170000u32) == 0o40000u32 { 2u32 } else { 1u32 })
+    write_u32_le(m, at + 68u64, read_u32_le(st, 20))
+    write_u32_le(m, at + 72u64, read_u32_le(st, 24))
+    write_u32_le(m, at + 80u64, 4096u32)
+}
+
+// Fill fuse_attr at m[at..] for a node. 0, or an errno.
+fn node_attr(m: u8[], node: u64, at: u64) -> u32 {
+    st: u8[256] := [..0]
+    if node < 4096u64 or (node >= NEEDLE_BASE and node < FOUND_BASE) {
+        p := path_in(m, 0u64, 0u64, 0u64)
+        if not stat_path(m, p, st) => return 2u32
+        attr(m, at, node, 4096u64, 0o40700u32, st)
+        return 0u32
+    }
+    found := node >= FOUND_BASE
+    d := node / 4096u64 - 1u64
+    i := node % 4096u64
+    if (not found and d >= dir_count()) or i >= g64(m, G + G_NINPUTS) => return 2u32
+    a := input_at(i)
+    len := g64(m, a + I_NAMELEN)
+    if len == 0u64 => return 2u32
+    p := path_in(m, 0u64, a + I_NAME, len)
+    if not stat_path(m, p, st) => return 2u32
+    size := read_u64_le(st, 40)
+    mode := u32(read_u16_le(st, 28))
+    if found {
+        k := (node - FOUND_BASE) / 4096u64
+        if k >= MAX_NEEDLES => return 2u32
+        err := search(m, k, i)
+        if err != 0u32 => return err
+        size = g64(m, found_at(k, i) + 8u64)
+        mode = mode & ~0o222u32
+    } else if d > 0u64 {
+        rule := d - 1u64
+        if rule_kind(rule) != KIND_BYTE { // else: the input's size
+            v := view_index(rule, i)
+            err := build(m, v)
+            if err != 0u32 => return err
+            size = g64(m, view_at(v) + V_SIZE)
+        }
+        mode = mode & ~0o222u32 // derived: read only, never more open than its input
+    }
+    attr(m, at, node, size, mode, st)
+    0u32
+}
+
+// fuse_entry_out at MSG_OUT+16 for a node. 0, or an errno.
+fn entry(m: u8[], node: u64) -> u32 {
+    e := MSG_OUT + 16u64
+    zero(m, e, 40u64) // valid for 0 s: a size changes when its input does
+    err := node_attr(m, node, e + 40u64)
+    if err != 0u32 => return err
+    s64(m, e, node)
+    if node >= FOUND_BASE {
+        s64(m, e + 8u64, g64(m, needle_at((node - FOUND_BASE) / 4096u64) + 264u64))
+    } else if node >= NEEDLE_BASE {
+        s64(m, e + 8u64, g64(m, needle_at(node - NEEDLE_BASE) + 264u64))
+    } else if node >= 4096u64 {
+        s64(m, e + 8u64, g64(m, input_at(node % 4096u64) + I_GEN))
+    }
+    0u32
+}
+
+// The node of `name` under the directory `parent`. NONE when there is none.
+fn lookup(m: u8[], parent: u64, name: u64, len: u64) -> u64 {
+    if parent == 1u64 {
+        if len == 2u64 and m[name] == 'i' and m[name + 1u64] == 'n' => return 2u64
+        if len == 4u64 and m[name] == 'f' and m[name + 1u64] == 'i' and m[name + 2u64] == 'n' and m[name + 3u64] == 'd' {
+            return 2u64 + dir_count()
+        }
+        label: u8[64] := [..0]
+        for rule in 0u64..rule_count() {
+            n := rule_name(rule, label)
+            if n == len {
+                if memcmp(as_ptr(label), as_ptr(m[name..name + len]), len) == 0 => return 3u64 + rule
+            }
+        }
+        return NONE
+    }
+    if parent == 2u64 + dir_count() {
+        k := needle_get(m, name, len)
+        if k == NONE or needle_text(m, k) == 0u64 => return NONE
+        return NEEDLE_BASE + k
+    }
+    searching := parent >= NEEDLE_BASE and parent < NEEDLE_BASE + MAX_NEEDLES
+    if (parent >= 4096u64 and not searching) or len > 255u64 => return NONE
+    st: u8[256] := [..0]
+    p := path_in(m, 0u64, name, len)
+    if not stat_path(m, p, st) or (u32(read_u16_le(st, 28)) & 0o170000u32) != 0o100000u32 => return NONE
+    i := input_get(m, name, len)
+    if i == NONE => return NONE
+    if searching => return FOUND_BASE + (parent - NEEDLE_BASE) * 4096u64 + i
+    (parent - 1u64) * 4096u64 + i
+}
+
+// One fuse_dirent at m[at..]; returns its size, 0 if it does not fit before `end`.
+fn dirent(m: u8[], at: u64, end: u64, next_off: u64, kind: u32, name: u64, len: u64) -> u64 {
+    size := (24u64 + len + 7u64) / 8u64 * 8u64
+    if at + size > end => return 0u64
+    zero(m, at, size)
+    s64(m, at, next_off + 1u64)
+    s64(m, at + 8u64, next_off)
+    write_u32_le(m, at + 16u64, u32(len))
+    write_u32_le(m, at + 20u64, kind)
+    for k in 0u64..len { m[at + 24u64 + k] = m[name + k] }
+    size
+}
+
+fn readdir(m: u8[], node: u64, off: u64, room: u64) -> u64 {
+    out := MSG_OUT + 16u64
+    end := out + min(room, MSG_LIMIT - 16u64)
+    at := out
+    index := 0u64
+    scratch := PATHS + 6u64 * 4096u64
+    fixed := 2u64 + (if node == 1u64 { dir_count() + 1u64 } else { 0u64 })
+    for e in 0u64..fixed {
+        if e >= off {
+            len := 0u64
+            if e == 0u64 {
+                len = copy(m, scratch, ".") - scratch
+            } else if e == 1u64 {
+                len = copy(m, scratch, "..") - scratch
+            } else if e == 2u64 + dir_count() {
+                len = copy(m, scratch, "find") - scratch
+            } else if e == 2u64 {
+                len = copy(m, scratch, "in") - scratch
+            } else {
+                len = rule_name(e - 3u64, m[scratch..scratch + 64u64])
+            }
+            size := dirent(m, at, end, e + 1u64, 4u32, scratch, len)
+            if size == 0u64 => return at - out
+            at += size
+        }
+        index += 1u64
+    }
+    if node == 1u64 or node == 2u64 + dir_count() => return at - out
+    p := path_in(m, 0u64, 0u64, 0u64)
+    fd := open_at(m, p, 0o200000, 0u32)
+    if fd < 0 => return at - out
+    full := false
+    for _chunk in 0u64..100000u64 {
+        if full => stop
+        n := getdents64(fd, as_ptr(m[IO..IO + 32768u64]), 32768u64)
+        if n <= 0 => stop
+        pos := 0u64
+        for _e in 0u64..2000u64 {
+            if pos >= u64(n) or full => stop
+            name := IO + pos + 19u64
+            if m[name] != '.' {
+                if index >= off {
+                    size := dirent(m, at, end, index + 1u64, 8u32, name, strlen_at(m, name, 255u64))
+                    if size == 0u64 { full = true }
+                    at += size
+                }
+                index += 1u64
+            }
+            pos += u64(read_u16_le(m, IO + pos + 16u64))
+        }
+    }
+    _ := close(fd)
+    at - out
+}
+
+// What the input was when a view was last opened: same again, Linux may serve
+// its own cached pages without asking us.
+fn state_of(m: u8[], i: u64) -> u64 {
+    a := input_at(i)
+    st: u8[256] := [..0]
+    p := path_in(m, 0u64, a + I_NAME, g64(m, a + I_NAMELEN))
+    if not stat_path(m, p, st) => return 0u64
+    h := 1469598103934665603u64
+    h = (h ^ read_u64_le(st, 32)) *% 1099511628211u64
+    h = (h ^ read_u64_le(st, 40)) *% 1099511628211u64
+    h = (h ^ read_u64_le(st, 96)) *% 1099511628211u64
+    h = (h ^ u64(read_u32_le(st, 104))) *% 1099511628211u64
+    h = (h ^ read_u64_le(st, 112)) *% 1099511628211u64
+    h = (h ^ u64(read_u32_le(st, 120))) *% 1099511628211u64
+    h | 1u64
+}
+
+// Serve one request of `n` bytes at MSG_IN.
+fn serve(m: u8[], fuse: i32, n: u64) {
+    op := read_u32_le(m, MSG_IN + 4u64)
+    unique := g64(m, MSG_IN + 8u64)
+    node := g64(m, MSG_IN + 16u64)
+    body := MSG_IN + 40u64
+    out := MSG_OUT + 16u64
+    d := if node >= 4096u64 { node / 4096u64 - 1u64 } else { 0u64 }
+    i := node % 4096u64
+    is_input := node >= 4096u64 and d == 0u64
+
+    if op == 26u32 { // INIT
+        zero(m, out, 64u64)
+        write_u32_le(m, out, 7u32)
+        write_u32_le(m, out + 4u64, 31u32)
+        write_u32_le(m, out + 8u64, read_u32_le(m, body + 8u64))
+        // atomic O_TRUNC, big writes, max_pages
+        write_u32_le(m, out + 12u64, read_u32_le(m, body + 12u64) & ((1u32 << 3u32) | (1u32 << 5u32) | (1u32 << 22u32)))
+        write_u16_le(m, out + 16u64, 16u16)
+        write_u16_le(m, out + 18u64, 12u16)
+        write_u32_le(m, out + 20u64, 1048576u32)
+        write_u32_le(m, out + 24u64, 1u32)
+        write_u16_le(m, out + 28u64, 256u16)
+        reply(m, fuse, unique, 0u32, 64u64)
+    } else if op == 2u32 or op == 42u32 or op == 36u32 { // FORGET, BATCH_FORGET, INTERRUPT: no answer
+    } else if op == 1u32 { // LOOKUP
+        len := strlen_at(m, body, n - 40u64)
+        found := lookup(m, node, body, len)
+        if found == NONE {
+            reply(m, fuse, unique, 2u32, 0u64)
+        } else {
+            err := entry(m, found)
+            reply(m, fuse, unique, err, if err == 0u32 { 128u64 } else { 0u64 })
+        }
+    } else if op == 3u32 { // GETATTR
+        zero(m, out, 16u64)
+        err := node_attr(m, node, out + 16u64)
+        reply(m, fuse, unique, err, if err == 0u32 { 104u64 } else { 0u64 })
+    } else if op == 4u32 { // SETATTR
+        if not is_input {
+            reply(m, fuse, unique, 13u32, 0u64)
+            return
+        }
+        valid := read_u32_le(m, body)
+        a := input_at(i)
+        p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
+        err := 0u32
+        if (valid & 8u32) != 0u32 { // size
+            size := g64(m, body + 16u64)
+            if truncate_at(m, p, size) != 0 {
+                err = errno()
+            } else {
+                touched(m, i, size, size)
+            }
+        }
+        if err == 0u32 and (valid & (16u32 | 32u32)) != 0u32 { // times
+            times: u8[32] := [..0]
+            write_u64_le(times, 0, g64(m, body + 32u64))
+            write_u64_le(times, 16, g64(m, body + 40u64))
+            anano := u64(read_u32_le(m, body + 56u64))
+            mnano := u64(read_u32_le(m, body + 60u64))
+            if (valid & 128u32) != 0u32 => anano = 0x3FFFFFFFu64
+            if (valid & 256u32) != 0u32 => mnano = 0x3FFFFFFFu64
+            if (valid & 16u32) == 0u32 => anano = 0x3FFFFFFEu64
+            if (valid & 32u32) == 0u32 => mnano = 0x3FFFFFFEu64
+            write_u64_le(times, 8, anano)
+            write_u64_le(times, 24, mnano)
+            if utimensat(-100, as_ptr(m[p..p + 4096u64]), as_ptr(times), 0) != 0 => err = errno()
+        }
+        zero(m, out, 16u64)
+        if err == 0u32 => err = node_attr(m, node, out + 16u64)
+        reply(m, fuse, unique, err, if err == 0u32 { 104u64 } else { 0u64 })
+    } else if op == 14u32 { // OPEN
+        flags := read_u32_le(m, body)
+        zero(m, out, 16u64)
+        if node >= FOUND_BASE {
+            k := (node - FOUND_BASE) / 4096u64
+            if (flags & 3u32) != 0u32 {
+                reply(m, fuse, unique, 13u32, 0u64)
+                return
+            }
+            err := if k < MAX_NEEDLES and i < g64(m, G + G_NINPUTS) { search(m, k, i) } else { 2u32 }
+            if err != 0u32 {
+                reply(m, fuse, unique, err, 0u64)
+                return
+            }
+            s64(m, out, (g64(m, needle_at(k) + 264u64) << 16u64) | k)
+            reply(m, fuse, unique, 0u32, 16u64)
+        } else if node < 4096u64 or i >= g64(m, G + G_NINPUTS) or d >= dir_count() {
+            reply(m, fuse, unique, 21u32, 0u64)
+        } else if d > 0u64 {
+            if (flags & 3u32) != 0u32 {
+                reply(m, fuse, unique, 13u32, 0u64)
+                return
+            }
+            v := view_index(d - 1u64, i)
+            err := 0u32
+            if rule_kind(d - 1u64) != KIND_BYTE => err = build(m, v)
+            if err != 0u32 {
+                reply(m, fuse, unique, err, 0u64)
+                return
+            }
+            now := state_of(m, i)
+            s64(m, out, v)
+            if g64(m, view_at(v) + V_SHOWN) == now => write_u32_le(m, out + 8u64, 2u32)
+            s64(m, view_at(v) + V_SHOWN, now)
+            reply(m, fuse, unique, 0u32, 16u64)
+        } else {
+            a := input_at(i)
+            p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
+            fd := open_at(m, p, i32(flags & ~0o300u32), 0u32)
+            if fd < 0 {
+                reply(m, fuse, unique, errno(), 0u64)
+                return
+            }
+            if (flags & 0o1000u32) != 0u32 => touched(m, i, 0u64, 0u64)
+            s64(m, out, u64(fd))
+            reply(m, fuse, unique, 0u32, 16u64)
+        }
+    } else if op == 35u32 { // CREATE
+        if node != 2u64 {
+            reply(m, fuse, unique, 13u32, 0u64)
+            return
+        }
+        flags := read_u32_le(m, body)
+        mode := read_u32_le(m, body + 4u64)
+        name := body + 16u64
+        len := strlen_at(m, name, n - 56u64)
+        p := path_in(m, 1u64, name, len)
+        fd := open_at(m, p, i32(flags | 0o100u32), mode)
+        if fd < 0 {
+            reply(m, fuse, unique, errno(), 0u64)
+            return
+        }
+        k := input_get(m, name, len)
+        err := 23u32
+        if k != NONE {
+            touched(m, k, 0u64, 0u64)
+            err = entry(m, 4096u64 + k)
+        }
+        if err != 0u32 {
+            _ := close(fd)
+            reply(m, fuse, unique, err, 0u64)
+            return
+        }
+        zero(m, out + 128u64, 16u64)
+        s64(m, out + 128u64, u64(fd))
+        reply(m, fuse, unique, 0u32, 144u64)
+    } else if op == 15u32 { // READ
+        fh := g64(m, body)
+        off := g64(m, body + 8u64)
+        size := min(u64(read_u32_le(m, body + 16u64)), 1048576u64)
+        if node >= FOUND_BASE {
+            k := fh & 0xFFFFu64
+            if k >= MAX_NEEDLES or g64(m, needle_at(k) + 264u64) != (fh >> 16u64) {
+                reply(m, fuse, unique, 116u32, 0u64) // its place went to another text
+                return
+            }
+            p := path_found(m, 2u64, k, i)
+            fd := open_at(m, p, 0, 0u32)
+            if fd < 0 { // evicted from the cache since it was opened: search again
+                _ := search(m, k, i)
+                p = path_found(m, 2u64, k, i)
+                fd = open_at(m, p, 0, 0u32)
+            }
+            if fd < 0 {
+                reply(m, fuse, unique, errno(), 0u64)
+                return
+            }
+            got := read_full(m, fd, out, size, off)
+            _ := close(fd)
+            reply(m, fuse, unique, 0u32, got)
+        } else if is_input {
+            r := pread(i32(fh), as_ptr(m[out..out + size]), size, i64(off))
+            if r < 0 {
+                reply(m, fuse, unique, errno(), 0u64)
+            } else {
+                reply(m, fuse, unique, 0u32, u64(r))
+            }
+        } else if rule_kind(d - 1u64) == KIND_BYTE {
+            a := input_at(i)
+            p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
+            fd := open_at(m, p, 0, 0u32)
+            if fd < 0 {
+                reply(m, fuse, unique, errno(), 0u64)
+                return
+            }
+            got := read_full(m, fd, out, size, off)
+            _ := close(fd)
+            rule_byte(d - 1u64, m[out..out + got])
+            reply(m, fuse, unique, 0u32, got)
+        } else {
+            err := build(m, fh)
+            done := if err == 0u32 { view_read(m, fh, out, size, off) } else { 0u64 }
+            if done == NONE => err = 5u32
+            reply(m, fuse, unique, err, if err == 0u32 { done } else { 0u64 })
+        }
+    } else if op == 16u32 { // WRITE
+        if not is_input {
+            reply(m, fuse, unique, 13u32, 0u64)
+            return
+        }
+        fd := i32(g64(m, body))
+        off := g64(m, body + 8u64)
+        size := u64(read_u32_le(m, body + 16u64))
+        flags := read_u32_le(m, body + 32u64)
+        st: u8[256] := [..0]
+        if not stat_fd(fd, st) {
+            reply(m, fuse, unique, errno(), 0u64)
+            return
+        }
+        end := read_u64_le(st, 40)
+        if (flags & 0o2000u32) != 0u32 => off = end
+        w := pwrite(fd, as_ptr(m[body + 40u64..body + 40u64 + size]), size, i64(off))
+        if w < 0 {
+            reply(m, fuse, unique, errno(), 0u64)
+            return
+        }
+        touched(m, i, min(off, end), off + u64(w))
+        zero(m, out, 8u64)
+        write_u32_le(m, out, u32(w))
+        a := input_at(i)
+        lo := g64(m, a + I_DIRTY_LO)
+        seen := if g64(m, a + I_KNOWN) == 1u64 { g64(m, a + I_SIZE) } else { 0u64 }
+        reply(m, fuse, unique, 0u32, 8u64)
+        if lo >= seen and g64(m, a + I_DIRTY_HI) >= lo + EARLY => ahead(m, i)
+    } else if op == 18u32 { // RELEASE
+        if is_input {
+            _ := close(i32(g64(m, body)))
+        }
+        reply(m, fuse, unique, 0u32, 0u64)
+        // written: get the answers ready
+        if is_input and g64(m, input_at(i) + I_DIRTY_LO) != NONE => ahead(m, i)
+    } else if op == 27u32 { // OPENDIR
+        zero(m, out, 16u64)
+        reply(m, fuse, unique, 0u32, 16u64)
+    } else if op == 28u32 { // READDIR
+        got := readdir(m, node, g64(m, body + 8u64), u64(read_u32_le(m, body + 16u64)))
+        reply(m, fuse, unique, 0u32, got)
+    } else if op == 10u32 { // UNLINK
+        if node != 2u64 {
+            reply(m, fuse, unique, 13u32, 0u64)
+            return
+        }
+        len := strlen_at(m, body, n - 40u64)
+        p := path_in(m, 1u64, body, len)
+        if remove_at(m, p) != 0 {
+            reply(m, fuse, unique, errno(), 0u64)
+            return
+        }
+        k := input_find(m, body, len)
+        if k != NONE => drop_blocks(m, k)
+        reply(m, fuse, unique, 0u32, 0u64)
+    } else if op == 12u32 or op == 45u32 { // RENAME, RENAME2
+        skip := if op == 45u32 { 16u64 } else { 8u64 }
+        flags := if op == 45u32 { read_u32_le(m, body + 8u64) } else { 0u32 }
+        from := body + skip
+        flen := strlen_at(m, from, n - 40u64 - skip)
+        to := from + flen + 1u64
+        tlen := strlen_at(m, to, n - 40u64 - skip - flen - 1u64)
+        if flags != 0u32 or node != 2u64 or g64(m, body) != 2u64 {
+            reply(m, fuse, unique, 13u32, 0u64)
+            return
+        }
+        x := path_in(m, 1u64, from, flen)
+        y := path_in(m, 2u64, to, tlen)
+        if move_at(m, x, y) != 0 {
+            reply(m, fuse, unique, errno(), 0u64)
+            return
+        }
+        // The kernel keeps the node of the renamed file: its slot takes the name.
+        src := input_find(m, from, flen)
+        dst := input_find(m, to, tlen)
+        if dst != NONE and dst != src => drop_blocks(m, dst)
+        if src != NONE {
+            a := input_at(src)
+            for k in 0u64..tlen { m[a + I_NAME + k] = m[to + k] }
+            m[a + tlen] = 0u8
+            s64(m, a + I_NAMELEN, tlen)
+            s64(m, a + I_KNOWN, 0u64) // another file now: look at all of it
+        }
+        reply(m, fuse, unique, 0u32, 0u64)
+    } else if op == 17u32 { // STATFS
+        zero(m, out, 80u64)
+        write_u32_le(m, out + 40u64, 4096u32)
+        write_u32_le(m, out + 44u64, 255u32)
+        write_u32_le(m, out + 48u64, 4096u32)
+        reply(m, fuse, unique, 0u32, 80u64)
+    } else if op == 20u32 or op == 25u32 or op == 29u32 or op == 30u32 or op == 34u32 or op == 38u32 {
+        reply(m, fuse, unique, 0u32, 0u64) // FSYNC, FLUSH, RELEASEDIR, FSYNCDIR, ACCESS, DESTROY
+    } else {
+        reply(m, fuse, unique, 38u32, 0u64)
+    }
+}
+
+// The fingerprint's r: drawn once for this store, never shown.
+fn secret(m: u8[]) -> u64 {
+    p := PATHS
+    store_len := g64(m, G + G_STORE_LEN)
+    for k in 0u64..store_len { m[p + k] = m[IDS + k] }
+    end := copy(m, p + store_len, "/secret")
+    m[end] = 0u8
+    b: u8[8] := [..0]
+    fd := open_at(m, p, 0, 0u32)
+    if fd >= 0 {
+        got := read(fd, as_ptr(b), 8u64)
+        _ := close(fd)
+        if got == 8 => return read_u64_le(b, 0)
+    }
+    assert(getrandom(as_ptr(b), 8u64, 0u32) == 8, "no randomness")
+    r := read_u64_le(b, 0) % (PRINT_P - 2u64) + 2u64
+    write_u64_le(b, 0, r)
+    fd = open_at(m, p, 0o1101, 0o600u32)
+    assert(fd >= 0, "cannot keep the secret")
+    assert(write(fd, as_ptr(b), 8u64) == 8, "cannot keep the secret")
+    _ := close(fd)
+    r
+}
+
+fn report(m: u8[]) {
+    p := PATHS
+    store_len := g64(m, G + G_STORE_LEN)
+    for k in 0u64..store_len { m[p + k] = m[IDS + k] }
+    end := copy(m, p + store_len, "/last-run.txt")
+    m[end] = 0u8
+    t := PATHS + 4096u64
+    w := copy(m, t, "blocks computed ")
+    w = decimal(m, w, g64(m, G + G_COMPUTED))
+    w = copy(m, w, ", reused ")
+    w = decimal(m, w, g64(m, G + G_REUSED))
+    w = copy(m, w, ", bytes hashed ")
+    w = decimal(m, w, g64(m, G + G_HASHED))
+    w = copy(m, w, ", blocks searched ")
+    w = decimal(m, w, g64(m, G + G_OPENED))
+    w = copy(m, w, ", ruled out ")
+    w = decimal(m, w, g64(m, G + G_SKIPPED))
+    m[w] = '\n'
+    fd := open_at(m, p, 0o1101, 0o600u32)
+    if fd < 0 => return
+    _ := write(fd, as_ptr(m[t..w + 1u64]), w + 1u64 - t)
+    _ := close(fd)
+}
+
+// zcfsd STORE IDENTITY FD CACHE_MB, where FD is the mounted /dev/fuse (zcfs.py).
+fn run(m: u8[]) -> i32 {
+    arg: u8[4096] := [..0]
+    if args_count() != 5 => return 2
+    n := switch arg_copy(1, arg) {
+        Ok(k) => u64(k)
+        Err(_) => 0u64
+    }
+    if n == 0u64 or n > 3500u64 => return 2
+    for k in 0u64..n { m[IDS + k] = arg[k] }
+    s64(m, G + G_STORE_LEN, n)
+    k := switch arg_copy(2, arg) {
+        Ok(x) => u64(x)
+        Err(_) => 0u64
+    }
+    if k != 32u64 => return 2
+    for j in 0u64..32u64 { m[IDS + 4096u64 + j] = arg[j] }
+    mb := switch arg_copy(4, arg) {
+        Ok(x) => u64(x)
+        Err(_) => 0u64
+    }
+    limit := 0u64
+    for j in 0u64..min(mb, 12u64) { limit = limit * 10u64 + u64(arg[j] -% '0') }
+    s64(m, G + G_CACHE_LIMIT, limit << 20u64)
+    bound_cache(m)
+    r := secret(m)
+    power := 1u64
+    for j in 0u64..33u64 {
+        s64(m, G + G_POWERS + j * 8u64, power)
+        power = mulmod(power, r)
+    }
+
+    number: u8[16] := [..0]
+    digits := switch arg_copy(3, number) {
+        Ok(x) => u64(x)
+        Err(_) => 0u64
+    }
+    if digits == 0u64 or digits > 9u64 => return 2
+    fd := 0u64
+    for j in 0u64..digits { fd = fd * 10u64 + u64(number[j] -% '0') }
+    fuse := i32(fd)
+
+    for _request in 0u64..0xFFFFFFFFFFFFu64 {
+        got := read(fuse, as_ptr(m[MSG_IN..MSG_IN + MSG_LIMIT]), MSG_LIMIT)
+        if got < 0 {
+            e := errno()
+            if e == 4u32 or e == 2u32 or e == 11u32 => next
+            stop // unmounted (ENODEV)
+        }
+        if got < 40 => stop
+        serve(m, fuse, u64(got))
+    }
+    reap(m, 0u64)
+    report(m)
+    0
+}
+
+pub fn main() -> i32 {
+    switch span_new(TOTAL) {
+        Ok(s) => {
+            assert(span_widen(s, TOTAL), "memory")
+            run(span_bytes(s))
+        }
+        Err(e) => e
+    }
+}
