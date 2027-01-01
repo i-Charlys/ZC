@@ -3091,6 +3091,31 @@ def _counter_can_stall(tc: Any, cond: Expr, body: Block, vname: str, direction: 
     return True
 
 
+def _variant_candidates(cond: Expr) -> List[Expr]:
+    """Rank functions suggested by the comparisons of a loop condition."""
+    if isinstance(cond, BinExpr) and cond.op == "&&":
+        return _variant_candidates(cond.left) + _variant_candidates(cond.right)
+    if not isinstance(cond, BinExpr) or cond.op not in ("<", "<=", ">", ">=", "!="):
+        return []
+
+    def _is_zero(e: Expr) -> bool:
+        return isinstance(e, LitExpr) and e.value == 0
+
+    def _diff(hi: Expr, lo: Expr) -> Expr:
+        if _is_zero(lo):
+            return hi
+        return BinExpr(op="-", left=hi, right=lo, span=cond.span)
+
+    lhs, rhs = cond.left, cond.right
+    if cond.op in ("<", "<="):
+        return [_diff(rhs, lhs)]
+    if cond.op in (">", ">="):
+        return [_diff(lhs, rhs)]
+    if _is_zero(rhs):
+        return [lhs]
+    return [_diff(rhs, lhs), _diff(lhs, rhs)]
+
+
 class _FnBodyWalker:
     """Walks a function body to extract symbolic stack traces, loop bounds, and recursive calls."""
 
@@ -4627,6 +4652,8 @@ class _FnBodyWalker:
                 and not self._block_has_rec_call(stmt.body)
             ):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+            if zero_net_body and stmt.decreases is None and self._can_infer_decreases(stmt):
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if self.unbounded_loop_span is None:
                 cond_str = _format_expr_short(stmt.cond)
                 self.unbounded_loop_span = stmt.span
@@ -4687,6 +4714,25 @@ class _FnBodyWalker:
 
             self.v._proved_clauses = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
         return all(id(e) in self.v._proved_clauses for e in (stmt.decreases, *stmt.invariants))
+
+    def _can_infer_decreases(self, stmt: WhileStmt) -> bool:
+        """True iff a variant read off the loop condition is statically proved.
+
+        Each candidate is tried as if the programmer had written it. Only a full
+        proof counts, so inference never adds a run-time check or a new trap.
+        """
+        from zclang.contract_verifier import verify_contracts
+
+        for cand in _variant_candidates(stmt.cond):
+            # The AST is frozen; the clause is set only for the duration of the proof.
+            object.__setattr__(stmt, "decreases", cand)
+            try:
+                proved = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
+            finally:
+                object.__setattr__(stmt, "decreases", None)
+            if all(id(e) in proved for e in (cand, *stmt.invariants)):
+                return True
+        return False
 
     @staticmethod
     def _collect_assigned_vars(block: Block) -> Set[str]:
