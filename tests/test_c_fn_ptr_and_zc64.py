@@ -770,11 +770,6 @@ class TestNative64Zc(unittest.TestCase):
             work = Path(d)
             res = _compile_zc(translate_unit(parse_c_source(src), source=src), work)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            if sys.platform == "darwin":
-                # Mach-O has no `.text.fast`, so only the generated C can be checked.
-                public = [l for l in (work / "m.c").read_text().splitlines() if l.endswith("id(uint64_t zc_arg_0) {")]
-                self.assertIn('ZC_LINK_SECTION(".text.fast")', public[0])
-                return
             build = subprocess.run(
                 [CC, "-std=gnu11", "-O2", "-S", f"-I{REPO_ROOT / 'csrc'}", "-o", "-", str(work / "m.c")],
                 capture_output=True, text=True, timeout=120, check=True,
