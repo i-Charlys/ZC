@@ -3394,6 +3394,13 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
  * 9B. Portable First-Class 256-Bit SIMD Value Types (AVX2 / Dual-NEON / C11)
  * ========================================================================= */
 
+/* The compiler proved that no iteration of the next loop depends on another. */
+#if defined(__GNUC__) && !defined(__clang__)
+#  define ZC_IVDEP _Pragma("GCC ivdep")
+#else
+#  define ZC_IVDEP
+#endif
+
 /* True when `acc` plus or minus `n` products `x*y` cannot leave int64 at any step (n <= 1024).
  * `bx` and `by` are the OR of `v ^ (v + v)` over each factor: no |v| exceeds the highest
  * power of two in it (1 when it is zero, so a missing factor is passed as 0).
