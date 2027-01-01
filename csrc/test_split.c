@@ -42,6 +42,10 @@ struct Sim {
     uint64_t real_rows;
     uint64_t dropped; /* trials that outlived their call */
     uint64_t busy_ps; /* a trial given up keeps the device until then */
+    uint64_t busy_until; /* end of the last trial sent */
+    uint64_t ramp;       /* percent added per step of a device that cooled down */
+    uint64_t ramp_left;
+    uint64_t last_ps;    /* when the device last finished */
     uint64_t grain_rows; /* fewer CPU rows than this run on one thread ... */
     uint64_t alone;      /* ... this many times slower */
     uint64_t jitter_ps;  /* random extra launch time, up to this much */
@@ -75,8 +79,10 @@ static void cpu_rows(void *ctx, uint64_t first, uint64_t count) {
     if (s->ticket != 0u && !s->trying && s->disturb != 0u) {
         ps *= s->disturb;
     }
-    if (s->ticket != 0u && s->trying && s->drag) {
-        ps = ps * 13u / 10u;
+    if (s->drag && s->busy_until > s->now_ps) {
+        uint64_t beside = s->busy_until - s->now_ps;
+        uint64_t slowed = ps * 13u / 10u;
+        ps = beside >= slowed ? slowed : beside + (ps - beside * 10u / 13u);
     }
     s->now_ps += ps;
 }
@@ -104,6 +110,17 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
     if (count > s->warm_rows + s->warm_rows / 8u) {
         s->ready_ps += count * s->cold_ps;
         s->warm_rows = count;
+    }
+    if (s->ramp != 0u) {
+        if (s->now_ps > s->last_ps + UINT64_C(20000000000)) {
+            s->ramp_left = 3u; /* idle for 20 ms: it starts slowly again */
+        }
+        s->ready_ps += (s->ready_ps - s->now_ps) * s->ramp * s->ramp_left / 100u;
+        s->ramp_left -= s->ramp_left != 0u ? 1u : 0u;
+        s->last_ps = s->ready_ps;
+    }
+    if (trying) {
+        s->busy_until = s->ready_ps;
     }
     s->ticket = ++s->submits;
     return s->ticket;
@@ -478,8 +495,14 @@ int main(void) {
                 r.sim->seed = seed;
                 r.sim->drag = true;
                 for (int t = 0; t < 12; ++t) {
+                    uint64_t before = r.sim->submits;
                     uint64_t x = run_wave(&r);
                     worst = x > worst ? x : worst;
+                    /* two small runs or one large one */
+                    assert(r.sim->submits - before <= 2u);
+                    if (i == 0u && t >= 2) { /* four times faster: on the card at the third call */
+                        assert(r.work[0].device_rows >= sc->rows[0] / 2u);
+                    }
                 }
                 on_card += r.work[0].device_rows >= sc->rows[0] / 2u; /* alone or with help */
                 free(r.sim);
@@ -489,6 +512,25 @@ int main(void) {
             assert(on_card == 10);
             assert(worst <= cpu + cpu * 2u / 5u);
         }
+    }
+
+    /* A card that starts slowly after sitting idle, and only beats the CPU once
+     * it has had a few calls in a row. */
+    {
+        static const Scenario RAMP = {"M1 bench, card cools", 1, {100000}, {274000}, {234000}, {0}, {2000}, 200000000};
+        Run r;
+        run_init(&r, &RAMP);
+        r.sim->ramp = 20u;
+        r.sim->disturb = 2u; /* shared memory: a split gains nothing */
+        uint64_t cpu = model_ps(&RAMP, 0, 0u);
+        uint64_t last = 0u;
+        for (int t = 0; t < 20; ++t) {
+            last = run_wave(&r);
+        }
+        printf("%-26s CPU %llu, call 20 %llu\n", RAMP.name, (unsigned long long)(cpu / 1000000u),
+               (unsigned long long)(last / 1000000u));
+        assert(r.work[0].device_rows == RAMP.rows[0] && last < cpu - cpu / 10u);
+        free(r.sim);
     }
 
     /* Without trials the probes are real rows, measured with the CPU idle. */
