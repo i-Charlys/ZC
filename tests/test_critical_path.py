@@ -128,6 +128,52 @@ fn main() -> i64 { 0 }
         self.assertTrue(wave_may_share_cores(["Grow", "Quiet"], tc.phase_traits, view))
         self.assertFalse(wave_may_share_cores(["Look", "Quiet"], tc.phase_traits, view))  # one view, two writers
 
+    def test_rhythm_mistakes_are_refused(self):
+        body = "table T [cap 1] { a: i64 }\nphase P every %s writes(T.a) { for r in T { r.a = 1 } }\n"
+        for clause, call, says in (
+            ("0", "run_phases_at(0, P)", "1 <= N"),
+            ("4 after 4", "run_phases_at(0, P)", "0 <= K < N"),
+            ("4", "run_phases(P)", "run_phases_at"),
+            ("4", "run_phases_at(true, P)", "whole number"),
+            ("4", "run_phases_at(0)", "at least one"),
+        ):
+            with self.assertRaises(ZcError) as cm:
+                check_program(parse_source(body % clause + f"fn main() -> i64 {{\n    {call}\n    0\n}}", filename="r.zc"))
+            self.assertIn(says, str(cm.exception), clause + " " + call)
+
+    def test_worst_and_average_instant(self):
+        a = cp.Step("A", 10, every=4)
+        b = cp.Step("B", 30, ((0, "data"),), every=4, after=2)
+        self.assertEqual(cp.rhythm([a, b]), (4, 2, 30, 40))  # never due together
+        self.assertEqual(cp.rhythm([a, cp.Step("B", 30, ((0, "data"),), every=2)]), (4, 0, 40, 70))
+        self.assertIsNone(cp.rhythm([cp.Step("A", 10)]))
+
+    @unittest.skipUnless(shutil.which("cc") or shutil.which("gcc"), "needs a C compiler")
+    def test_phases_run_on_their_instants(self):
+        src = """
+const ECON: i32 = 15
+table T [cap 4] { eco: i64, forge: i64, fast: i64, late: i64 }
+phase Fast writes(T.fast) { for r in T { r.fast = r.fast + 1 } }
+phase Economy every ECON writes(T.eco) { for r in T { r.eco = r.eco + 1 } }
+phase Forge every 45 writes(T.forge) { for r in T { r.forge = r.forge + 1 } }
+phase Late every 15 after 7 writes(T.late) { for r in T { r.late = r.late + 1 } }
+fn main() -> i32 {
+    _h := T.spawn(0, 0, 0, 0)
+    for t in 1i32..91i32 { run_phases_at(t, Fast, Economy, Forge, Late) }
+    for t in (0i32 - 15i32)..0i32 { run_phases_at(t, Economy, Late) }
+    code: i64 := 0
+    for r in T { code = r.fast + r.eco * 1000 + r.forge * 100000 + r.late * 10000000 }
+    if code == 70207090 { 0i32 } else { 1i32 }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "r.zc").write_text(src, encoding="utf-8")
+            for i, min_ns in enumerate(("0u", "1000000000000u")):
+                exe = Path(tmp) / f"r{i}.exe"
+                subprocess.run([sys.executable, "-B", "-m", "zclang", str(Path(tmp) / "r.zc"),
+                                f"--cflag=-DZC_PHASE_PAR_MIN_NS={min_ns}", "-o", str(exe)], cwd=ROOT, check=True)
+                self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+
     @unittest.skipUnless(shutil.which("cc") or shutil.which("gcc"), "needs a C compiler")
     def test_same_result_on_one_core_or_several(self):
         with tempfile.TemporaryDirectory() as tmp:

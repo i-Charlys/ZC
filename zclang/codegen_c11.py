@@ -21584,17 +21584,39 @@ class _C11Codegen:
     def _emit_run_phases_call(self, expr: CallExpr) -> str:
         assert self._phase_report is not None
         plan = self._phase_report.schedule_by_call[id(expr)]
+        due: Dict[str, str] = {}  # C condition of each phase that does not run every time
+        if self.tc.run_phases_calls[id(expr)].timed:
+            instant = self._emit_expr(expr.args[0])
+            ty = self.tc.type_of(expr.args[0])
+            unsigned = isinstance(ty, PrimTy) and ty.name.startswith("u")
+            self._zc20_wave_id += 1
+            tick = f"zc_instant_{self._zc20_wave_id}"
+            self._emit_line(f"const {'uint64_t' if unsigned else 'int64_t'} {tick} = {instant};")
+            self._emit_line(f"(void){tick};")
+            for name in plan.phase_order:
+                info = self.tc.phases[name]
+                if info.every == 1:
+                    continue
+                if unsigned:
+                    due[name] = f"{tick} % UINT64_C({info.every}) == UINT64_C({info.after})"
+                else:
+                    n = f"INT64_C({info.every})"
+                    due[name] = f"({tick} % {n} + {n}) % {n} == INT64_C({info.after})"
+
+        def run(pname: str) -> None:
+            call = f"zc_phase_{_mangle_ident(pname)}();"
+            self._emit_line(f"if ({due[pname]}) {{ {call} }}" if pname in due else call)
+
         for w in plan.waves:
             if len(w.phases) == 1:
-                pm = _mangle_ident(w.phases[0])
-                self._emit_line(f"zc_phase_{pm}();")
+                run(w.phases[0])
             elif not wave_may_share_cores(
                 w.phases,
                 self.tc.phase_traits,
                 self._dbsp_report.subscribers if self._dbsp_report is not None else {},
             ):
                 for pname in w.phases:
-                    self._emit_line(f"zc_phase_{_mangle_ident(pname)}();")
+                    run(pname)
             else:
                 self._zc20_needs_par_preamble = True
                 self._zc20_wave_id += 1
@@ -21607,10 +21629,11 @@ class _C11Codegen:
                     cases.append(f"        case {idx_p}: zc_phase_{pm}(); break;")
                 self._zc20_wave_defs.append(
                     f"static ZC_RT_UNUSED uint64_t zc_wave_ns_{wid}[{n}];\n"
-                    f"static ZC_RT_UNUSED int zc_wave_par_{wid} = 0;\n"
                     f"static ZC_RT_UNUSED void {wfn}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
-                    f"    (void)zc_tid; (void)zc_uctx;\n"
+                    f"    const int *zc_due = (const int *)zc_uctx;\n"
+                    f"    (void)zc_tid;\n"
                     f"    for (int64_t zc_pi = zc_lo; zc_pi < zc_hi; ++zc_pi) {{\n"
+                    f"        if (!zc_due[zc_pi]) {{ continue; }}\n"
                     f"        uint64_t zc_t0 = zc_clock_ns();\n"
                     f"        switch (zc_pi) {{\n"
                     + "\n".join(cases)
@@ -21620,12 +21643,16 @@ class _C11Codegen:
                     f"    }}\n"
                     f"}}"
                 )
-                # First run in order; afterwards the last timings decide.
+                # The last timings of the phases due now decide; the first run is in order.
+                flags = ", ".join(due.get(pname, "1") for pname in w.phases)
+                known = ", ".join(f"zc_due[{i}] ? zc_wave_ns_{wid}[{i}] : 0u" for i in range(n))
+                self._emit_line(f"{{ int zc_due[{n}] = {{ {flags} }};")
+                self._emit_line(f"  const uint64_t zc_known[{n}] = {{ {known} }};")
                 self._emit_line(
-                    f"if (zc_wave_par_{wid}) {{ zc_par_dispatch_min(INT64_C(0), INT64_C({n}), 1u, {wfn}, NULL, NULL); }} "
-                    f"else {{ {wfn}(INT64_C(0), INT64_C({n}), 0u, NULL); }}"
+                    f"  if (zc_wave_pays(zc_known, {n}u)) "
+                    f"{{ zc_par_dispatch_min(INT64_C(0), INT64_C({n}), 1u, {wfn}, zc_due, NULL); }} "
+                    f"else {{ {wfn}(INT64_C(0), INT64_C({n}), 0u, zc_due); }} }}"
                 )
-                self._emit_line(f"zc_wave_par_{wid} = zc_wave_pays(zc_wave_ns_{wid}, {n}u);")
         return "0u"
 
 

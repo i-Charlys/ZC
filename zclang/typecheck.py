@@ -6998,8 +6998,8 @@ class TypeChecker:
                 )
                 return self._record_expr(expr, OptionTy(t))
 
-            if name == "run_phases":
-                return self._check_run_phases_call(expr)
+            if name in ("run_phases", "run_phases_at"):
+                return self._check_run_phases_call(expr, timed=name == "run_phases_at")
 
             if name == "drop":
                 if len(expr.args) != 1:
@@ -11025,7 +11025,21 @@ class TypeChecker:
                             span=tr.span,
                         )
                 exp_trans.append((tr.table, tr.from_state, tr.to_state))
+            every, after = 1, 0
+            if item.every is not None:
+                n = self._eval_const_int_expr(item.every)
+                k = 0 if item.after is None else self._eval_const_int_expr(item.after)
+                if n is None or k is None or not (1 <= n < 2**31 and 0 <= k < n):
+                    raise ZcError.single(
+                        code="E5404",
+                        message=f"phase `{item.name}`: `every N after K` needs constants with 1 <= N and 0 <= K < N",
+                        span=item.every.span,
+                        kind="phase_rhythm",
+                    )
+                every, after = n, k
             self.phases[item.name] = PhaseInfo(
+                every=every,
+                after=after,
                 name=item.name,
                 params=tuple(pinfos),
                 reads=tuple(exp_reads),
@@ -12106,15 +12120,31 @@ class TypeChecker:
             hint="available view methods: `sync()`, `get(key)`, `count()`, `delta_count()`, `min()`, `max()`, `contains(id)`, `has_pair(a, b)`",
         )
 
-    def _check_run_phases_call(self, expr: CallExpr) -> Type:
-        if not expr.args:
+    def _check_run_phases_call(self, expr: CallExpr, timed: bool = False) -> Type:
+        args = expr.args
+        if timed:
+            if len(args) < 2:
+                raise ZcError.single(
+                    code="E5404",
+                    message="`run_phases_at(instant, ...)` needs the instant and at least one `phase`",
+                    span=expr.span,
+                )
+            instant_ty = self._with_extern_arg(False, lambda: self._synth_expr(args[0]))
+            if not is_int_type(instant_ty):
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"the instant of `run_phases_at` must be a whole number, found `{instant_ty.pretty()}`",
+                    span=args[0].span,
+                )
+            args = args[1:]
+        if not args:
             raise ZcError.single(
                 code="E5404",
                 message="`run_phases(...)` requires at least one declared `phase` argument",
                 span=expr.span,
             )
         pnames: List[str] = []
-        for arg in expr.args:
+        for arg in args:
             if not isinstance(arg, IdentExpr) or arg.name not in self.phases:
                 raise ZcError.single(
                     code="E5404",
@@ -12129,9 +12159,16 @@ class TypeChecker:
                     message=f"phase `{pinfo.name}` takes {len(pinfo.params)} parameter(s) and cannot be scheduled without arguments in `run_phases`",
                     span=arg.span,
                 )
+            if pinfo.every > 1 and not timed:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"phase `{pinfo.name}` runs every {pinfo.every}: run it with `run_phases_at(instant, ...)`",
+                    span=arg.span,
+                    kind="phase_rhythm",
+                )
             self._record_expr(arg, PhaseRefTy(pinfo.name))
             pnames.append(pinfo.name)
-        self.run_phases_calls[id(expr)] = RunPhasesInfo(phase_names=tuple(pnames))
+        self.run_phases_calls[id(expr)] = RunPhasesInfo(phase_names=tuple(pnames), timed=timed)
         self.call_targets[id(expr)] = CallTargetInfo(kind="run_phases", name="run_phases")
         return self._record_expr(expr, UNIT_TY)
 

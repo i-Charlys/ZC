@@ -20,6 +20,7 @@ Pure stdlib, integers only (nanoseconds).
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -32,6 +33,8 @@ class Step:
     name: str
     dur: int
     preds: Tuple[Tuple[int, str], ...] = ()  # (index of an earlier step, "data" | "order")
+    every: int = 1  # rhythm: due when instant % every == after
+    after: int = 0
 
 
 @dataclass(frozen=True)
@@ -185,6 +188,30 @@ def gain_if_instant(rep: CriticalPathReport, i: int) -> int:
     return rep.span - max(_spans(rep.steps, durs), default=0)
 
 
+def rhythm(steps: Sequence[Step], limit: int = 100_000) -> Optional[Tuple[int, int, int, int]]:
+    """Longest chain instant by instant, when some phases have `every`.
+
+    Returns (instants before the pattern repeats, worst instant, its chain, all chains added),
+    or None when nothing has a rhythm or the pattern is longer than `limit`."""
+    period = 1
+    for st in steps:
+        period = period * st.every // math.gcd(period, st.every)
+        if period > limit:
+            return None
+    if period == 1:
+        return None
+    seen: Dict[Tuple[bool, ...], int] = {}
+    worst, worst_at, total = -1, 0, 0
+    for t in range(period):
+        due = tuple(t % st.every == st.after for st in steps)
+        if due not in seen:
+            seen[due] = max(_spans(steps, [st.dur if d else 0 for st, d in zip(steps, due)]), default=0)
+        total += seen[due]
+        if seen[due] > worst:
+            worst, worst_at = seen[due], t
+    return period, worst_at, worst, total
+
+
 def steps_of_schedule(
     plan: PhaseSchedulePlan, tc: TypeCheckResult, durations: Optional[Dict[str, int]] = None
 ) -> List[Step]:
@@ -208,7 +235,8 @@ def steps_of_schedule(
         seen[name] = seen.get(name, 0) + 1
         label = name if seen[name] == 1 else f"{name}#{seen[name]}"
         dur = 1 if durations is None else durations.get(name, 0)
-        steps.append(Step(label, dur, tuple(preds)))
+        info = tc.phases[name]
+        steps.append(Step(label, dur, tuple(preds), info.every, info.after))
     return steps
 
 
@@ -277,6 +305,22 @@ def format_report(rep: CriticalPathReport) -> str:
     bound = rep.work // rep.cores + rep.span - rep.span // rep.cores
     lines.append(f"{rep.cores} cores, Graham upper bound:    {_fmt(bound, m)}")
     lines.append("These times leave out the cost of handing a phase to another core.")
+    timed = [st for st in rep.steps if st.every > 1]
+    if timed:
+        lines.append("")
+        lines.append(
+            "rhythms: "
+            + ", ".join(f"{s.name} every {s.every}" + (f" after {s.after}" if s.after else "") for s in timed)
+        )
+        lines.append("(everything above is an instant where every phase is due)")
+        r = rhythm(rep.steps)
+        if r is None:
+            lines.append("the pattern is too long to walk instant by instant")
+        else:
+            period, at, worst, total = r
+            mean = _fmt(total // period, m) if m else f"{total / period:.2f}"
+            lines.append(f"over the {period} instants of the pattern: average chain {mean}")
+            lines.append(f"worst instant: {at} (mod {period}), chain {_fmt(worst, m)}")
     return "\n".join(lines)
 
 

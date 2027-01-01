@@ -749,6 +749,8 @@ class PhaseInfo:
     exec_space: str
     ast_node: PhaseDef
     is_pub: bool = False
+    every: int = 1  # rhythm: due when the instant of `run_phases_at` % every == after
+    after: int = 0
 
 
 @dataclass(frozen=True)
@@ -762,9 +764,10 @@ class ForEachInfo:
 
 @dataclass(frozen=True)
 class RunPhasesInfo:
-    """Resolved `run_phases(P1, P2, ...)` schedule invocation metadata."""
+    """Resolved `run_phases(P1, P2, ...)` or `run_phases_at(t, P1, ...)` metadata."""
 
     phase_names: Tuple[str, ...]
+    timed: bool = False  # the first argument is the instant
 
 
 @dataclass(frozen=True)
