@@ -165,7 +165,7 @@ jobs:
             "test_subbit_codec", "test_ultra_mem",
             "test_region_dps", "test_aara_stack", "test_inplace_mutation",
             "test_recursion_closures", "test_certified_flat_comp",
-            "test_bipolar_zipper_logaara", "test_syscall_math"
+            "test_bipolar_zipper_logaara", "test_syscall_math", "test_split"
           )
           cmake --build build-msvc --config Release --target @msvcTargets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
