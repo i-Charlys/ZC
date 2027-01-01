@@ -75,7 +75,8 @@ Mêmes boucles écrites simplement dans `calcul/k.c`, `k.rs`, `go/k.go` et
 
 Options : `gcc` et `clang` `-O3 -march=native`, Rust `opt-level=3
 target-cpu=native codegen-units=1` (avec contrôle : `-C overflow-checks=on`),
-Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
+Go `GOAMD64=v3`, ZC `--march native` avec `--cc gcc` ou `--cc clang`. Sans
+`--cc`, ZC prend clang quand il est installé, et gcc sinon.
 
 - ZC arrête le programme sur un dépassement d'entier. C, Go et Rust en release
   ne le font pas. À contrôle égal (Rust avec contrôle), ZC est devant sur la
@@ -103,6 +104,12 @@ Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
   boucle, que les bornes et les variables lues sont sous 2^31, ce qui suffit à
   prouver ces calculs sans débordement ; sinon la boucle contrôlée s'exécute.
   Reste 10 contre 6 en C gcc.
+- Lectures dispersées sur 1 Gio (128 M d'entiers, 16 M d'indices au hasard,
+  mesure faite dans un autre travail sur la même VM) : C 1,16 à 1,20 s, Rust
+  1,14 à 1,21 s, ZC 1,20 s. Une version de ZC qui demande des grandes pages
+  (pas encore dans cette branche) descend à 0,53 à 0,56 s, et le C qui les
+  demande lui-même (`madvise(MADV_HUGEPAGE)`, une ligne) fait 0,56 à 0,59 s : le
+  gain vient des pages, pas du langage.
 - Compiler la version ZC du banc prend 2,4 s, contre 0,4 s en C, 2,9 s en Go et
   6 s en Rust (compilations propres). ZC passe par gcc : il ne peut pas être
   plus rapide que C ici.

@@ -13,7 +13,7 @@ name=c_clang;    build clang -O3 -march=native d.c -o "$OUT/$name"
 name=rust;       build rustc -C opt-level=3 -C target-cpu=native -C codegen-units=1 d.rs -o "$OUT/$name"
 name=rust_check; build rustc -C opt-level=3 -C target-cpu=native -C codegen-units=1 -C overflow-checks=on d.rs -o "$OUT/$name"
 name=go;         build env GOAMD64=v3 go build -o "$OUT/$name" go/d.go
-name=zc_gcc;     build "$ZC" d.zc --march native -o "$OUT/$name"
+name=zc_gcc;     build "$ZC" d.zc --march native --cc gcc -o "$OUT/$name"
 name=zc_clang;   build "$ZC" d.zc --march native --cc clang -o "$OUT/$name"
 for n in c_gcc c_clang rust rust_check go zc_gcc zc_clang; do
     for i in 1 2 3 4 5; do "$OUT/$n"; done > "$OUT/$n.out"
