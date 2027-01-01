@@ -20,6 +20,7 @@ import re
 from typing import Dict, List, Optional, Set, Tuple
 
 from zclang.c_lift_native64 import _extract_kernel_directives
+from zclang.c_lift_layout import LayoutError, ask as ask_layout
 from zclang.c_lift_ast import (
     CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
@@ -118,7 +119,7 @@ def _from_ctype(ct: CType, enums: Optional[Dict[str, str]] = None) -> Ty:
     kind = {"usize": "u64", "isize": "i64"}.get(ct.kind, ct.kind)
     if kind == "enum":
         kind = (enums or {}).get(ct.name, "u32")
-    if kind == "struct":
+    if kind in ("struct", "union"):
         if not ct.name:
             raise ZC64Error("anonymous struct types are not supported")
         return Ty("struct", ct.ptr_depth, ct.is_const, ct.name)
@@ -237,7 +238,6 @@ _RAW_ONLY = r"\b(?:raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_pt
 
 
 _PLAIN_NAME_RE = re.compile(r"[A-Za-z_]\w*")
-_LAYOUT_ATTR_RE = re.compile(r"\b(?:__)?(?:aligned|packed|mode|vector_size|transparent_union)(?:__)?\b|\b_Alignas\b")
 
 
 def _ident(name: str) -> str:
@@ -346,6 +346,13 @@ class _Fn:
                 if g is not None and g.type.array_dims:
                     raise ZC64Error(f"`sizeof` of an array is not supported yet (in `{self.fn.name}`)")
             saved = list(self.pre)
+            if isinstance(named, CMember):  # a whole array or struct member
+                _, struct_name, _ = self.member_base(named)
+                self.pre = saved
+                member = self.tr.aggregate(struct_name).members.get(named.field)
+                if member is None or member.bitfield:
+                    raise ZC64Error(f"unsupported `sizeof` in `{self.fn.name}`")
+                return member.size
             ty = self.expr(named)[1]  # sizeof does not evaluate its operand
             self.pre = saved
         if ty.ptr or ty.is_fnptr:
@@ -354,6 +361,8 @@ class _Fn:
             return 1  # GNU C: sizeof(void) is 1
         if ty.base in _INT_BITS:
             return _INT_BITS[ty.base][0] // 8
+        if ty.base == "struct":
+            return self.tr.aggregate(ty.name).size
         raise ZC64Error(f"`sizeof` of `{ty.zc()}` is not supported yet (in `{self.fn.name}`)")
 
     def constant_of(self, e: CExpr) -> Optional[int]:
@@ -429,6 +438,8 @@ class _Fn:
         if isinstance(e, CIdent):
             if e.name in self.scope:
                 ty = self.scope[e.name]
+                if e.name in self.struct_locals:  # the ZC name is a pointer to it
+                    return f"raw_read({_ident(e.name)})", ty, None
                 return _ident(e.name), ty, None
             if e.name in self.tr.globals:
                 return self.global_value(e.name)
@@ -462,13 +473,7 @@ class _Fn:
             s, t = self.element(e.base, e.index)
             return self.load(s, t), t.deref(), None
         if isinstance(e, CMember):
-            ptr, field_ty = self.field_ptr(e)
-            if field_ty.base == "struct" and not field_ty.ptr:
-                raise ZC64Error(f"copying a struct member is not supported yet (in `{self.fn.name}`)")
-            read = f"raw_read({ptr})"
-            if field_ty.is_address:
-                return f"({read} as {field_ty.zc()})", field_ty, None
-            return read, field_ty, None
+            return self.member_value(e)
         if isinstance(e, CTernary):
             known = self.constant_of(e.cond)
             if known is not None:
@@ -654,7 +659,7 @@ class _Fn:
                 return _ident(e.name), pointer_to(ty), None
             return f"as_ptr({_ident(e.name)})", pointer_to(ty), None
         if isinstance(e, CMember):
-            ptr, field_ty = self.field_ptr(e)
+            ptr, field_ty, count = self.field_ptr(e)
             if field_ty.is_address:
                 # The field is stored as u64: say what it points at.
                 return f"({ptr} as {pointer_to(field_ty).zc()})", pointer_to(field_ty), None
@@ -680,24 +685,27 @@ class _Fn:
             self.pre.append(f"{var.name} = {f'({v}) as u64' if var.ty.is_address else v}")
             return self.global_value(t.name)[0]
         if isinstance(t, CIdent):
-            _, ty, _ = self.expr(t)
+            read, ty, _ = self.expr(t)
             v = self.value(value, ty)
-            self.pre.append(f"{_ident(t.name)} = {v}")
-            return _ident(t.name)
+            if t.name in self.struct_locals:
+                self.pre.append(f"raw_write({_ident(t.name)}, {v})")
+            else:
+                self.pre.append(f"{_ident(t.name)} = {v}")
+            return read
         if isinstance(t, CUnaryOp) and t.op == "*":
             ptr, pty, _ = self.expr(t.operand)
         elif isinstance(t, CIndex):
             s, pty = self.element(t.base, t.index)
             ptr = s
         elif isinstance(t, CMember):
-            ptr, field_ty = self.field_ptr(t)
-            if field_ty.base == "struct" and not field_ty.ptr:
-                raise ZC64Error(f"assigning a whole struct member is not supported yet (in `{self.fn.name}`)")
+            ptr, field_ty, count = self.field_ptr(t)
+            if count is not None or field_ty.base == "struct" and not field_ty.ptr:
+                raise ZC64Error(f"assigning a whole struct or array member is not supported yet (in `{self.fn.name}`)")
             if field_ty.is_address:
                 v = self.value(value, field_ty)
                 self.pre.append(f"raw_write({ptr}, ({v}) as u64)")
                 return f"(raw_read({ptr}) as {field_ty.zc()})"
-            pty = Ty(field_ty.base, field_ty.ptr + 1, False, field_ty.name)
+            pty = Ty(field_ty.base, 1, False, field_ty.name)
         else:
             raise ZC64Error(f"unsupported assignment target in `{self.fn.name}`")
         v = self.value(value, pty.deref())
@@ -718,52 +726,69 @@ class _Fn:
     def load(ptr: str, pty: Ty) -> str:
         return f"{'volatile' if pty.volatile else 'raw'}_read({ptr})"
 
-    def field_ptr(self, e: CMember) -> Tuple[str, Ty]:
-        """ZC pointer to the member, and the member's type."""
-        base, field_ty = self.member_base(e)
-        struct_name = self.member_of
-        if struct_name in self.tr.packed.values():
-            if len(self.tr.struct_fields(struct_name)) != 1:
-                raise ZC64Error(f"address of a member of a packed struct is not supported yet (in `{self.fn.name}`)")
-            # The one member starts where the struct does.
-            qual = "const " if self.member_const else ""
-            return f"({base} as {qual}*{field_ty.zc()})", field_ty
-        if not _PLAIN_NAME_RE.fullmatch(base):
-            base = f"({base})"  # no temporary: the access may sit behind `&&` or `||`
-        return f"as_ptr({base}.{_ident(e.field)})", field_ty
-
-    def member_base(self, e: CMember) -> Tuple[str, Ty]:
-        const = False
+    def member_base(self, e: CMember) -> Tuple[str, str, bool]:
+        """(pointer to the containing struct, its name, whether it is const)."""
         if e.is_arrow:
             s, t, _ = self.expr(e.base)
-            if t.base != "struct" or t.ptr != 1:
-                raise ZC64Error(f"`->` on a non struct pointer in `{self.fn.name}`")
-            name = t.name
-            const = t.const
         elif isinstance(e.base, CIdent) and e.base.name in self.struct_locals:
-            s, name = _ident(e.base.name), self.scope[e.base.name].name
+            s, t = _ident(e.base.name), Ty("struct", 1, False, self.scope[e.base.name].name)
+        elif (isinstance(e.base, CIdent) and e.base.name in self.scope
+              and self.scope[e.base.name].base == "struct" and not self.scope[e.base.name].ptr):
+            s, t = f"as_ptr({_ident(e.base.name)})", Ty("struct", 1, False, self.scope[e.base.name].name)
         elif isinstance(e.base, CMember):
-            s, inner = self.field_ptr(e.base)
-            if inner.base != "struct" or inner.ptr:
-                raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
-            name = inner.name
+            s, inner, _ = self.field_ptr(e.base)
+            t = Ty(inner.base, inner.ptr + 1, inner.const, inner.name)
         elif isinstance(e.base, CUnaryOp) and e.base.op == "*":
             s, t, _ = self.expr(e.base.operand)
-            if t.base != "struct" or t.ptr != 1:
-                raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
-            name = t.name
         elif isinstance(e.base, CIndex):
             s, t = self.element(e.base.base, e.base.index)
-            if t.base != "struct" or t.ptr != 1:
-                raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
-            name = t.name
         else:
             raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
-        struct_fields = self.tr.struct_fields(name)
-        if e.field not in struct_fields:
-            raise ZC64Error(f"unknown field `{name}.{e.field}`")
-        self.member_of, self.member_const = name, const
-        return s, struct_fields[e.field]
+        if t.base != "struct" or t.ptr != 1:
+            raise ZC64Error(f"member access on something that is not a struct pointer in `{self.fn.name}`")
+        return s, t.name, t.const
+
+    def field_ptr(self, e: CMember) -> Tuple[str, Ty, Optional[int]]:
+        """(ZC pointer to the member, its type, element count if it is an array)."""
+        base, struct_name, const = self.member_base(e)
+        agg = self.tr.aggregate(struct_name)
+        member = agg.members.get(e.field)
+        if member is None:
+            raise ZC64Error(f"unknown field `{struct_name}.{e.field}`")
+        if member.bitfield:
+            raise ZC64Error(f"bitfields are not supported yet (`{struct_name}.{e.field}`)")
+        ty = self.tr.member_type(agg, e.field)
+        count = None
+        if member.ctype is not None and member.ctype.array_dims:
+            count = member.ctype.array_dims[0] or 0
+        if not _PLAIN_NAME_RE.fullmatch(base):
+            base = f"({base})"  # no temporary: the access may sit behind `&&` or `||`
+        if e.field in agg.named:
+            return f"as_ptr({base}.{_ident(e.field)})", ty, count
+        # Not spelled out in the declaration (array, aggregate, overlap): by offset.
+        qual = "const " if const else ""
+        if ty.base == "struct" and not ty.ptr:
+            core = ty.name
+            self.tr.aggregate(core)
+        else:
+            core = "u64" if ty.is_address else ty.zc()
+        bytes_ = f"({base} as {qual}*u8)"
+        if member.offset:
+            bytes_ = f"ptr_add({bytes_}, {member.offset}u64)"
+        return f"({bytes_} as {qual}*{core})", ty, count
+
+    def member_value(self, e: CMember) -> Tuple[str, Ty, Optional[int]]:
+        ptr, ty, count = self.field_ptr(e)
+        if count is not None:  # an array used as a value is a pointer to its first element
+            if ty.is_address:
+                return f"({ptr} as *{ty.zc()})", Ty(ty.base, ty.ptr + 1, ty.const, ty.name), None
+            return ptr, Ty(ty.base, 1, ty.const, ty.name), None
+        if ty.base == "struct" and not ty.ptr:
+            raise ZC64Error(f"copying a struct member is not supported yet (in `{self.fn.name}`)")
+        read = f"{'volatile' if ty.volatile and not ty.ptr else 'raw'}_read({ptr})"
+        if ty.is_address:
+            return f"({read} as {ty.zc()})", ty, None
+        return read, ty, None
 
     def call(self, e: CCall) -> Tuple[str, Ty, Optional[int]]:
         callee = e.callee
@@ -885,6 +910,36 @@ class _Fn:
         self.emit(f"{name}_mem: u64[{words}] := [0u64; {words}]")
         self.emit(f"{name} := as_ptr({name}_mem) as *{ty.name}")
         self.emit(f"raw_write({name}, {ty.name} {{ {', '.join(values)} }})")
+
+    def declare_struct(self, st: CVarDecl, ty: Ty) -> None:
+        """A local struct is zeroed memory of the C size, then member stores."""
+        agg = self.tr.aggregate(ty.name)
+        if agg.align > 8:
+            raise ZC64Error(f"local struct `{st.name}` needs more than 8-byte alignment: not supported yet")
+        words = max((agg.size + 7) // 8, 1)
+        name = _ident(st.name)
+        stores: List[Tuple[str, CExpr]] = []
+        copy = None
+        if st.init is not None and not isinstance(st.init, CInitList):
+            copy = self.value(st.init, ty)
+        elif st.init is not None:
+            order = list(agg.members)
+            for i, item in enumerate(st.init.items):
+                d = st.init.designators[i] if st.init.designators else None
+                stores.append((d.lstrip(".") if d else order[i], item))
+        self.flush()
+        self.scope[st.name] = ty
+        self.struct_locals.add(st.name)
+        self.emit(f"{name}_mem: u64[{words}] := [0u64; {words}]")
+        self.emit(f"{name} := as_ptr({name}_mem) as *{ty.name}")
+        if copy is not None:
+            self.emit(f"raw_write({name}, {copy})")
+        for field, item in stores:
+            if isinstance(item, CIntLit) and item.value == 0:
+                continue  # the memory is already zero
+            target = CMember(base=CIdent(name=st.name), field=field, is_arrow=False)
+            self.effect(CAssign(op="=", target=target, value=item))
+            self.flush()
 
     def loop(self, cond: Optional[CExpr], body: CStmt, step: Optional[CExpr], test_first: bool) -> None:
         has_continue = any(isinstance(n, CContinue) for n in _walk(body))
@@ -1072,6 +1127,8 @@ class _Fn:
                 assigned.add(target.name)
             if isinstance(node, CUnaryOp) and node.op == "&" and isinstance(node.operand, CIdent):
                 assigned.add(node.operand.name)
+            if isinstance(node, CMember) and not node.is_arrow and isinstance(node.base, CIdent):
+                assigned.add(node.base.name)
             if isinstance(node, CAsmStmt):
                 assigned |= {e.name for _, _, e in node.outputs or () if isinstance(e, CIdent)}
         params = []
@@ -1112,6 +1169,27 @@ _USED_ATTR_RE = re.compile(r"__attribute(?:__)?\s*\(\s*\([^;{]*?\b(?:__)?used(?:
 
 
 @dataclass
+class _Member:
+    offset: int
+    size: int  # 0 for a flexible array member
+    ctype: Optional[CType]
+    bitfield: bool = False
+    ty: Optional["Ty"] = None  # set when known without the C type
+
+
+@dataclass
+class _Agg:
+    """A struct or union as the C compiler lays it out."""
+
+    name: str
+    spelling: str  # how C names it, for `sizeof` / `offsetof`
+    size: int
+    align: int
+    members: Dict[str, _Member]
+    named: Dict[str, "Ty"]  # members the ZC declaration spells out, in offset order
+
+
+@dataclass
 class _Global:
     name: str
     ty: Ty                      # element type for arrays
@@ -1130,8 +1208,12 @@ class Translator:
         self.source_lines = source.splitlines()
         self.directives = _extract_kernel_directives(source)[1]
         self.defined = {f.name: replace(f, body=_prune(f.body)) for f in unit.functions if f.body is not None}
+        self.source = source
         self.structs = {s.name: s for s in unit.structs if not s.is_forward and s.name}
-        self.used_structs: Dict[str, Dict[str, Ty]] = {}
+        self.unions = {u.name: u for u in unit.unions if not u.is_forward and u.name}
+        self.unnamed: Dict[str, Tuple[str, Tuple]] = {}
+        self.laid_out: Dict[str, _Agg] = {}
+        self.mentioned: Set[str] = set()
         self._seq = 0
         # `true` and `false` are enumerators in kernel C.
         self.enum_values = {
@@ -1165,52 +1247,152 @@ class Translator:
         self.prototypes = {f.name: f for f in unit.functions if f.body is None}
 
     def ty(self, ct: CType) -> Ty:
-        return _from_ctype(ct, self.enum_types)
+        result = _from_ctype(ct, self.enum_types)
+        todo = [result]
+        while todo:
+            t = todo.pop()
+            if t.base == "struct":
+                self.mentioned.add(t.name)
+            todo += [*t.params, *([t.ret] if t.ret else [])]
+        return result
 
     def anonymous_struct(self, ct: CType, line: int) -> Ty:
         """`struct { T x; } __packed *`: how the kernel reads unaligned memory."""
         if not 0 < line <= len(self.source_lines) or "packed" not in self.source_lines[line - 1]:
             raise ZC64Error("anonymous struct types are only supported when packed")
-        depth = ct.ptr_depth
-        if depth != 1:
+        if ct.ptr_depth != 1:
             raise ZC64Error("anonymous struct types are only supported behind one pointer")
-        fields_ = {f.name: self.ty(f.type) for f in ct.inline_fields}
-        if any(t.base == "struct" and not t.ptr for t in fields_.values()):
-            raise ZC64Error("nested struct in an anonymous struct is not supported yet")
-        shape = tuple((n, t.zc()) for n, t in fields_.items())
+        members: Dict[str, _Member] = {}
+        offset = 0
+        for f in ct.inline_fields:
+            ty = self.ty(f.type)
+            if ty.base == "struct" and not ty.ptr:
+                raise ZC64Error("nested struct in an anonymous struct is not supported yet")
+            size = 8 if ty.is_address else 1 if ty.base == "bool" else _INT_BITS[ty.base][0] // 8
+            members[f.name] = _Member(offset, size, None, ty=ty)
+            offset += size
+        shape = tuple((n, m.ty.zc()) for n, m in members.items())
         name = self.packed.get(shape)
         if name is None:
             name = self.packed[shape] = f"ZcPacked{len(self.packed) + 1}"
-            self.used_structs[name] = fields_
-        return Ty("struct", depth, ct.is_const, name)
+            # No member is spelled out: ZC has no layout that allows any offset.
+            self.laid_out[name] = _Agg(name, "", offset, 1, members, {})
+        return Ty("struct", ct.ptr_depth, ct.is_const, name)
 
     def by_value(self, ty: Ty) -> Ty:
         """A struct passed or returned by value needs its layout in the module."""
         if ty.base == "struct" and not ty.ptr:
-            self.struct_fields(ty.name)
+            self.aggregate(ty.name)
         return ty
 
     def fresh(self, prefix: str) -> str:
         self._seq += 1
         return f"{prefix}{self._seq}"
 
-    def struct_fields(self, name: str) -> Dict[str, Ty]:
-        if name not in self.used_structs:
-            decl = self.structs.get(name)
-            if decl is None:
-                raise ZC64Error(f"struct `{name}` has no definition in this file")
-            if _LAYOUT_ATTR_RE.search(self.source_of(decl.span)):
-                # The ZC struct carries no attribute: its offsets would differ.
-                raise ZC64Error(f"struct `{name}` changes its layout with an attribute: not supported yet")
-            out: Dict[str, Ty] = {}
-            for f in decl.fields:
-                if f.bitfield_width is not None or not f.name:
-                    raise ZC64Error(f"bitfields and anonymous members are not supported (`{name}`)")
-                out[f.name] = self.ty(f.type)
-                if out[f.name].base == "struct" and not out[f.name].ptr:
-                    self.struct_fields(out[f.name].name)
-            self.used_structs[name] = out
-        return self.used_structs[name]
+    def declaration(self, name: str) -> Tuple[str, Tuple]:
+        """C spelling and fields of the struct or union called `name`."""
+        if name in self.unnamed:
+            return self.unnamed[name]
+        for keyword, table in (("struct", self.structs), ("union", self.unions)):
+            decl = table.get(name)
+            if decl is not None:
+                tagged = re.search(rf"\b{keyword}\s+{re.escape(name)}\b", self.source)
+                return (f"{keyword} {name}" if tagged or not decl.is_typedef else name), decl.fields
+        raise ZC64Error(f"struct `{name}` has no definition in this file")
+
+    def aggregate(self, name: str) -> "_Agg":
+        """Layout of a struct or union, asked from the C compiler once."""
+        agg = self.laid_out.get(name)
+        if agg is not None:
+            return agg
+        spelling, declared = self.declaration(name)
+        if not self.source:
+            raise ZC64Error(f"laying out `{name}` needs the C source (pass `source=`)")
+        flat: List = []
+
+        def collect(items) -> None:
+            for f in items:
+                if f.name and not f.is_anonymous:
+                    flat.append(f)
+                else:  # members of an anonymous struct/union belong to the outer one
+                    collect(f.type.inline_fields or (self.declaration(f.type.name)[1] if f.type.name else ()))
+
+        collect(declared)
+        flexible = {f.name for f in flat if f.type.array_dims and f.type.array_dims[0] in (None, 0)}
+        probe = [f"sizeof({spelling})", f"_Alignof({spelling})"]
+        for f in flat:
+            if f.bitfield_width is None:
+                probe.append(f"__builtin_offsetof({spelling}, {f.name})")
+                probe.append("0" if f.name in flexible else f"sizeof((({spelling} *)0)->{f.name})")
+        try:
+            numbers = iter(ask_layout(self.source, probe))
+        except LayoutError as e:
+            raise ZC64Error(str(e)) from None
+        size, align = next(numbers), next(numbers)
+        members: Dict[str, _Member] = {}
+        for f in flat:
+            if f.bitfield_width is not None:
+                members[f.name] = _Member(-1, 0, f.type, bitfield=True)
+            else:
+                members[f.name] = _Member(next(numbers), next(numbers), f.type)
+        agg = self.laid_out[name] = _Agg(name, spelling, size, align, members, {})
+        end = 0
+        for fname, m in sorted(members.items(), key=lambda kv: kv[1].offset):
+            if m.bitfield or m.offset < end or not m.size or m.ctype.array_dims:
+                continue
+            try:
+                ty = self.member_type(agg, fname)
+            except ZC64Error:
+                continue  # stays padding; an access reports it
+            if ty.base == "struct" and not ty.ptr:
+                continue
+            if m.offset % m.size == 0 and m.size <= align:
+                agg.named[fname] = ty
+                end = m.offset + m.size
+        return agg
+
+    def member_type(self, agg: "_Agg", name: str) -> Ty:
+        """Type of a member; of one element if the member is an array."""
+        m = agg.members[name]
+        if m.ty is not None:
+            return m.ty
+        ct = m.ctype
+        if ct.array_dims:
+            if len(ct.array_dims) > 1:
+                raise ZC64Error(f"multi-dimensional arrays are not supported yet (`{agg.name}.{name}`)")
+            ct = replace(ct, array_dims=())
+        if ct.kind in ("struct", "union") and not ct.name:
+            # Give the unnamed member type a name of its own.
+            inner = f"{agg.name}_{name}"
+            element = "[0]" if m.ctype.array_dims else ""
+            self.unnamed[inner] = (f"__typeof__((({agg.spelling} *)0)->{name}{element})", ct.inline_fields)
+            return Ty("struct", ct.ptr_depth, ct.is_const, inner)
+        return self.ty(ct)
+
+    def struct_declarations(self, body: str) -> List[str]:
+        """ZC declarations of the structs the module mentions."""
+        mentioned = [n for n in dict.fromkeys(re.findall(r"\*(?:const )?\*?([A-Za-z_]\w*)\b", body)) if n in self.mentioned]
+        out: List[str] = []
+        for name in dict.fromkeys([*self.laid_out, *mentioned]):
+            agg = self.laid_out.get(name)
+            out.append(f"extern struct {name} {{")
+            if agg is None:
+                out.append("    _opaque: [u8; 1],  // only ever handled through a pointer")
+            else:
+                end = pads = 0
+                for fname, ty in agg.named.items():
+                    m = agg.members[fname]
+                    if m.offset > end:
+                        out.append(f"    _pad{pads}: [u8; {m.offset - end}],")
+                        pads += 1
+                    stored = f"u64,  // {ty.zc()}" if ty.is_address else f"{ty.zc()},"
+                    out.append(f"    {_ident(fname)}: {stored}")
+                    end = m.offset + m.size
+                if agg.size > end or not agg.named:
+                    out.append(f"    _pad{pads}: [u8; {max(agg.size - end, 1)}],")
+            out.append("}")
+            out.append("")
+        return out
 
     def source_of(self, span) -> str:
         return "\n".join(self.source_lines[span.line - 1 : max(span.end_line, span.line)])
@@ -1386,16 +1568,8 @@ class Translator:
         head += [f"// {macro}({args})" for macro, args in self.directives]
         head += [f"// export: {name}" for name in self.exported()]
         head.append("")
-        for name, struct_fields in self.used_structs.items():
-            kind = "packed" if name in self.packed.values() else "extern"
-            head.append(f"{kind} struct {name} {{")
-            for fname, ty in struct_fields.items():
-                if ty.is_address:
-                    head.append(f"    {_ident(fname)}: u64,  // {ty.zc()}")
-                else:
-                    head.append(f"    {_ident(fname)}: {ty.zc()},")
-            head.append("}")
-            head.append("")
+        head.extend(self.struct_declarations("\n".join(bodies + [str(self.externs)] ) + "\n" + "\n".join(
+            f"*{t.name}" for params, ret in self.externs.values() for t in (*params, ret) if t.base == "struct")))
         # Source order: a linker section keeps the order its entries are emitted in.
         for name in self.globals:
             if name in self.used_globals:

@@ -141,7 +141,7 @@ class TestCFunctionPointers(unittest.TestCase):
 
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
-        zc = translate_unit(parse_c_source(LIB_C))
+        zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
         for name in ("do_cmp", "swap_bytes", "isort"):
             self.assertIn(f"fn {name}(", zc)
 
@@ -364,10 +364,41 @@ class TestNative64Zc(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("->n", gen.read_text())
 
-    def test_struct_with_a_layout_attribute_is_refused(self) -> None:
-        source = "struct s { char a; long b; } __attribute__((packed));\nlong f(struct s *p) { return p->b; }\n"
-        with self.assertRaises(ZC64Error):
-            translate_unit(parse_c_source(source), source=source)
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_struct_layout_comes_from_the_compiler(self) -> None:
+        # Attributes, bitfields, unions and anonymous members move offsets; the
+        # ZC output must read the same bytes as the C.
+        src = (
+            "struct odd { char a; long b; } __attribute__((packed));\n"
+            "struct mix { char tag; long bits : 5; int arr[3]; union { long l; int half; }; struct { short q; } in;\n"
+            "             long far __attribute__((aligned(64))); };\n"
+            "long read_all(struct odd *o, struct mix *m) {\n"
+            "    return o->b + m->tag + m->arr[2] + m->half + m->in.q + m->far + (long)sizeof(struct mix); }\n"
+        )
+        main = (
+            "#include <stdio.h>\n#include <string.h>\n" + src.split("long read_all")[0]
+            + "long read_all(struct odd *o, struct mix *m);\n"
+            "int main(void) { struct odd o; struct mix m; unsigned char *p = (unsigned char *)&m;\n"
+            "  for (unsigned i = 0; i < sizeof m; i++) p[i] = (unsigned char)(i * 7 + 1);\n"
+            "  memcpy(&o, p + 3, sizeof o); printf(\"%ld\\n\", read_all(&o, &m)); return 0; }\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(src), source=src), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "orig.c").write_text(src, encoding="utf-8")
+            (work / "main.c").write_text(main, encoding="utf-8")
+            out = []
+            for lib in ("orig.c", "m.c"):
+                exe = work / lib.replace(".c", "")
+                subprocess.run(
+                    [CC, "-std=gnu11", "-O2", f"-I{REPO_ROOT / 'csrc'}", "-o", str(exe),
+                     str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
+                    capture_output=True, text=True, timeout=120, check=True,
+                )
+                out.append(subprocess.run([str(exe)], capture_output=True, text=True,
+                                          timeout=60, check=True).stdout)
+        self.assertEqual(out[0], out[1])
 
     def test_mutable_global_needs_raw(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -387,7 +418,7 @@ class TestNative64Zc(unittest.TestCase):
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_translation_behaves_like_the_original(self) -> None:
-        zc = translate_unit(parse_c_source(LIB_C))
+        zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
             res = _compile_zc(zc, work)
