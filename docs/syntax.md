@@ -608,23 +608,32 @@ pub phase Physics
 }
 ```
 
-### One computation per distinct situation
+### Work per distinct situation, not per row
 
 A `for e in Table.State` loop whose body depends only on the columns of `e`, its own
 locals and constants (pure functions of scalars allowed) gets the same writes for two
-rows that agree bit for bit on the columns read. When a row is expensive enough (a loop
-or a recursion in it, or about 64 operations), the compiled loop keeps a static cache
-`columns read -> columns written`, so each distinct *situation* is computed once, across
-rows and across calls. Results do not change: this is automatic, with no new syntax.
+rows that agree bit for bit on the columns it reads. Call that tuple of values a
+*situation*. The compiled program uses this on its own, with no new syntax, and the
+results do not change.
 
-* A loop that reads anything else (an outer variable, another row, the world), that
-  prints, calls C, or leaves a row with `break`, is compiled per row as before.
-* While running, a window with fewer than 1 repeat in 8 puts the cache to sleep.
-  All rows different then costs about 5 to 10% more than per row.
-* The cache is static memory (at most 2 MiB per loop). `--tiny`, `--ram-budget` and
-  compilers without GCC/Clang atomics (MSVC, CompCert) keep the per-row loop.
-* `--dump-situations` says which loops qualify and why the others do not;
-  `--no-situations` turns the rewrite off.
+* **Rows left untouched** (loops in a `phase`, tables of 256 rows or more). The table groups its rows by
+  situation once; the loop then runs over one row per situation, and the next calls
+  do not look at the rows at all. A row read from elsewhere is read through its
+  situation; a row written on its own moves to a new one. Spawning, deleting, moving
+  state, snapshot, restore, diff and fork first write the values back to the rows,
+  and a grouping that did not serve enough loops is not retried right away.
+* **Results cached** (a loop or recursion in the body, or about 64 operations). A
+  static cache `columns read -> columns written` serves identical rows across calls,
+  and sleeps when rows hardly repeat.
+* Neither applies to a loop that reads anything else (an outer variable, another row,
+  the world), prints, calls C, or leaves a row with `break`. Rows are not left
+  untouched when a view follows the state, when two phases of one wave use the table,
+  or when a `par` block also runs table loops.
+* When every row differs there is nothing to share, and programs with such loops run
+  about 5 to 10% slower than with `--no-situations`.
+* Both use static memory. `--tiny` and `--ram-budget` keep plain loops; the cache also
+  needs GCC/Clang atomics.
+* `--dump-situations` says which loops qualify and why the others do not.
 
 ---
 

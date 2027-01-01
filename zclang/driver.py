@@ -2299,8 +2299,11 @@ def compile_source(
             print("per-situation loops: no `for e in Table.State` loop looked at")
         for row in situation_rows:
             head = f"line {row['line']} `{row['in']}` over {row['table']}:"
-            if row["per_situation"]:
-                print(f"{head} per situation (reads {', '.join(row['reads'])}; writes {', '.join(row['writes'])})")
+            how = [w for w, on in (("rows left untouched", row["rows_untouched"]), ("results cached", row["cached"])) if on]
+            if how:
+                cols = f"reads {', '.join(row['reads']) or 'nothing'}; writes {', '.join(row['writes'])}"
+                why = f"; not both, because {row['why_not']}" if row["why_not"] else ""
+                print(f"{head} {' and '.join(how)} ({cols}){why}")
             else:
                 print(f"{head} per row, because {row['why_not']}")
 
@@ -2814,7 +2817,7 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "--dump-situations",
         dest="dump_situations",
         action="store_true",
-        help="Say which table loops are computed once per distinct row situation, and why the others are not",
+        help="Say which table loops work per distinct row situation instead of per row, and why the others do not",
     )
     parser.add_argument(
         "--no-situations",

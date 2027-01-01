@@ -90,8 +90,10 @@ from zclang.storage_coloring import (
     StorageColorReport,
     VarStorageDecision,
 )
+from zclang.situations import MIN_COST as SITUATION_MIN_COST
 from zclang.situations import SCALARS as SITUATION_SCALARS
 from zclang.situations import Analyzer as SituationAnalyzer
+from zclang.situations import table_loops_may_run_in_parallel
 from zclang.typesys import (
     BOOL_TY,
     F32_TY,
@@ -730,6 +732,8 @@ class _C11Codegen:
             else None
         )
         self._situation_sink = situation_sink
+        self._threaded_table_loops = situations and table_loops_may_run_in_parallel(prog.items)
+        self.uses_lazy_rows = False
         self._situation_writes: Optional[Tuple[str, Dict[str, int], str]] = None
         self._cur_phase_name: Optional[str] = None
         self._emit_gpu = emit_gpu
@@ -3432,6 +3436,8 @@ class _C11Codegen:
         if self.uses_gpu_runtime:
             lines.append('#include "zc_gpu_runtime.h"')
         if self.uses_zc20_tables:
+            if self.uses_lazy_rows:
+                lines.append("#define ZC_TABLE_LAZY 1")
             lines.append('#include "zc_table_state.h"')
         if self.uses_zc20_dbsp:
             lines.append('#include "zc_dbsp.h"')
@@ -20721,6 +20727,20 @@ class _C11Codegen:
             return val
         return (val + (align - 1)) & ~(align - 1)
 
+    def _zc20_arena_bytes(self, max_rows: int, num_states: int, unified: List[Tuple[str, Type, int, int]]) -> int:
+        """Exact mirror of `zc_table_required_bytes`, plus 256 B of headroom."""
+        dwords = (max_rows + 63) // 64
+        off = 0
+        off = self._zc20_align_up(off, 8) + max_rows * 16  # ZcSlotMeta (12B -> 16B conservative)
+        off = self._zc20_align_up(off, 4) + max_rows * 4   # free_stack
+        for _ in range(num_states):
+            off = self._zc20_align_up(off, 4) + max_rows * 4  # dense_to_slot
+            for _, _, esz, eal in unified:
+                off = self._zc20_align_up(off, max(8, eal)) + max_rows * esz
+            for _ in unified:
+                off = self._zc20_align_up(off, 8) + dwords * 8
+        return self._zc20_align_up(off, 8) + 256
+
     def _init_zc20_table_layouts(self) -> None:
         for tname, tinfo in self.tc.tables.items():
             unified: List[Tuple[str, Type, int, int]] = []
@@ -20740,20 +20760,7 @@ class _C11Codegen:
 
             max_rows = tinfo.capacity
             num_states = len(tinfo.states)
-            dwords = (max_rows + 63) // 64
-            # Exact mirror of zc_table_required_bytes + 256B headroom
-            off = 0
-            off = self._zc20_align_up(off, 8) + max_rows * 16  # ZcSlotMeta (12B -> 16B conservative)
-            off = self._zc20_align_up(off, 4) + max_rows * 4   # free_stack
-            for _ in range(num_states):
-                off = self._zc20_align_up(off, 4) + max_rows * 4  # dense_to_slot
-                for _, _, esz, eal in unified:
-                    al = max(8, eal)
-                    off = self._zc20_align_up(off, al) + max_rows * esz
-                for _ in unified:
-                    off = self._zc20_align_up(off, 8) + dwords * 8
-            off = self._zc20_align_up(off, 8) + 256
-            self._table_arena_bytes[tname] = off
+            self._table_arena_bytes[tname] = self._zc20_arena_bytes(max_rows, num_states, unified)
 
             max_cells = max(64, max_rows * num_states * len(unified))
             self._table_patch_max_cells[tname] = max_cells
@@ -21429,8 +21436,10 @@ class _C11Codegen:
         row_c = self._fresh_c_var(stmt.var)
         self._emit_line(f"ZcStateTable *{tbl_tmp} = {tbl_expr};")
         self._emit_line(f"uint32_t {cnt_tmp} = {tbl_tmp}->states[{sinfo.state_id}u].count;")
-        plan = self._plan_situations(stmt, fe, tinfo, sinfo)
-        sit = self._emit_situation_cache(plan, tinfo) if plan is not None else None
+        plan, cache, lazy = self._plan_situations(stmt, fe, tinfo, sinfo)
+        if lazy:
+            self._emit_lazy_enter(plan, fe, tinfo, sinfo, tbl_tmp, cnt_tmp)
+        sit = self._emit_situation_cache(plan, tinfo) if cache else None
         self._emit_line(f"for (uint32_t {di_tmp} = 0u; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
         self._indent += 1
         self._emit_line(f"ZcRowView {row_c} = {{ {tbl_tmp}, {sinfo.state_id}u, {di_tmp} }};")
@@ -21468,14 +21477,36 @@ class _C11Codegen:
     # One computation per distinct situation (see `zclang/situations.py`)
     # ------------------------------------------------------------------
 
-    def _plan_situations(self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any) -> Optional[Any]:
+    def _plan_situations(self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any) -> Tuple[Optional[Any], bool, bool]:
+        """`(plan, cache, lazy)`: how a `for e in Table.State` loop may avoid per-row work."""
         if self._situations is None:
-            return None
+            return None, False, False
         plan, why = self._situations.plan(stmt, lambda n: self._lookup_var(n) is not None)
+        cache = lazy = False
         if plan is not None:
             odd = [c for c in plan.reads + plan.writes if str(sinfo.col_map[c].ty) not in SITUATION_SCALARS]
             if odd:
                 plan, why = None, f"column `{odd[0]}` is not a plain number or boolean"
+        if plan is not None:
+            why_cache = why_lazy = ""
+            if not plan.reads:
+                why_cache = "it reads no column"
+            elif plan.cost < SITUATION_MIN_COST:
+                why_cache = f"a row costs about {plan.cost} operations, cheaper to compute than to look up"
+            if self._cur_phase_name is None:
+                why_lazy = "the loop is not in a `phase`"
+            elif fe.is_instance:
+                why_lazy = "the table is a copy or a fork"
+            elif self._dbsp_report is not None and self._dbsp_report.subscribers.get((fe.table_name, fe.state_name)):
+                why_lazy = "a view follows every row of this state"
+            elif self._threaded_table_loops:
+                why_lazy = "a `par` block also runs table loops"
+            elif fe.table_name in self._tables_in_parallel_waves():
+                why_lazy = "phases that run at the same time use this table"
+            elif tinfo.capacity < 256:
+                why_lazy = "the table is small"
+            cache, lazy = not why_cache, not why_lazy
+            why = "; ".join(w for w in (why_lazy, why_cache) if w)
         if self._situation_sink is not None:
             where = self._cur_phase_name or (self._cur_fn.name if self._cur_fn is not None else "?")
             self._situation_sink.append(
@@ -21483,13 +21514,74 @@ class _C11Codegen:
                     "in": where,
                     "table": f"{fe.table_name}.{fe.state_name}",
                     "line": stmt.span.start_line,
-                    "per_situation": plan is not None,
+                    "rows_untouched": lazy,
+                    "cached": cache,
                     "reads": list(plan.reads) if plan else [],
                     "writes": list(plan.writes) if plan else [],
                     "why_not": why,
                 }
             )
-        return plan
+        return plan, cache, lazy
+
+    def _tables_in_parallel_waves(self) -> Set[str]:
+        """Tables touched by a phase that shares a wave with another phase on them."""
+        out: Set[str] = set()
+        if self._phase_report is None:
+            return out
+        for sched in self._phase_report.schedules:
+            for wave in sched.waves:
+                seen: Set[str] = set()
+                for name in wave.phases:
+                    info = self.tc.phases[name]
+                    mine = {c[0] for c in info.reads} | {c[0] for c in info.writes} | {t[0] for t in info.transitions}
+                    out |= seen & mine
+                    seen |= mine
+        return out
+
+    def _emit_lazy_enter(
+        self, plan: Any, fe: Any, tinfo: Any, sinfo: Any, tbl_tmp: str, cnt_tmp: str
+    ) -> None:
+        """Let the loop run over one row per situation instead of every table row."""
+        self.uses_lazy_rows = True
+        unified = self._table_unified_cols[fe.table_name]
+        group = 0
+        for name in plan.reads + plan.writes:
+            group |= 1 << self._table_col_ids[(fe.table_name, fe.state_name, name)]
+        limit = min(4096, max(64, tinfo.capacity // 8))
+        rows = 2 * limit
+        index_len = _next_pow2(4 * limit)
+        arena = self._zc20_arena_bytes(rows, len(tinfo.states), unified)
+        # A light row costs about as much as grouping it, so many loops must follow.
+        need = 1 if plan.cost >= SITUATION_MIN_COST else 16
+        tag = self._fresh_tmp("lz")
+        emit = self._emit_line
+        emit(f"static ZcStateTable {tag}_shadow;")
+        emit(f"static _Alignas(8) uint8_t {tag}_arena[{arena}u];")
+        emit(f"static uint32_t {tag}_ids[{tinfo.capacity}u], {tag}_index[{index_len}u];")
+        emit(f"static ZcTableLazy {tag};")
+        emit(f"if ({tag}.shadow == NULL) {{")
+        self._indent += 1
+        emit(f"ZcColDesc {tag}_cols[{len(unified)}u];")
+        for cid, (_cname, cty, _esz, _eal) in enumerate(unified):
+            c_ty = self._c_val_type(cty)
+            emit(f"{tag}_cols[{cid}u].elem_size = (uint32_t)sizeof({c_ty});")
+            emit(f"{tag}_cols[{cid}u].elem_align = (uint32_t)_Alignof({c_ty});")
+        emit(
+            f"zc_rt_assert(zc_table_init(&{tag}_shadow, {rows}u, {len(tinfo.states)}u, {len(unified)}u, "
+            f"{tag}_cols, {tag}_arena, sizeof({tag}_arena)) == ZC_TABLE_OK, \"situation table init\");"
+        )
+        emit(f"{tag}.ids = {tag}_ids; {tag}.ids_len = {tinfo.capacity}u;")
+        emit(f"{tag}.index = {tag}_index; {tag}.index_len = {index_len}u;")
+        emit(f"{tag}.limit = {limit}u; {tag}.need = {need}u;")
+        emit(f"{tag}.group = UINT64_C({group});")
+        emit(f"{tag}.shadow = &{tag}_shadow;")
+        self._indent -= 1
+        emit("}")
+        emit(f"ZcTableLazy *{tag}_in = zc_table_lazy_enter(&{tag}, {tbl_tmp}, {sinfo.state_id}u);")
+        emit(f"if ({tag}_in != NULL) {{")
+        emit(f"    {tbl_tmp} = {tag}_in->shadow;")
+        emit(f"    {cnt_tmp} = {tbl_tmp}->states[{sinfo.state_id}u].count;")
+        emit("}")
 
     def _emit_situation_cache(self, plan: Any, tinfo: Any) -> Dict[str, Any]:
         """Declare the static cache of one loop and try to take it for this call."""

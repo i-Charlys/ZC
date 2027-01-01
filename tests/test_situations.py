@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-situation table loops (`zclang/situations.py`): same results as per row, or no rewrite."""
+"""Per-situation table loops (`zclang/situations.py`): same results as `--no-situations`, or no rewrite."""
 
 from __future__ import annotations
 
@@ -223,6 +223,139 @@ fn main() -> i64 {
     0
 }
 """
+
+
+# Phases that leave the rows untouched, interrupted at random by everything
+# that looks at or changes the table: the totals must match the per-row build.
+UNTOUCHED = """
+import "std/io"
+
+table Units [cap 4096] {
+    state Alive { hp: i32, cd: u8, kind: u8, pos: i64, shield: f32 }
+    state Dead { hp: i32, pos: i64 }
+}
+
+phase Tick
+    reads(Units.Alive.hp, Units.Alive.cd)
+    writes(Units.Alive.hp, Units.Alive.cd)
+{
+    for e in Units.Alive {
+        if e.cd > 0u8 {
+            e.cd = e.cd - 1u8
+        } else {
+            e.cd = 3u8
+            if e.hp > 0 {
+                e.hp = e.hp - 1
+            }
+        }
+    }
+}
+
+phase Regen
+    reads(Units.Alive.hp, Units.Alive.kind)
+    writes(Units.Alive.hp, Units.Alive.shield)
+{
+    for e in Units.Alive {
+        if e.kind == 1u8 && e.hp < 30 {
+            e.hp += 2
+        }
+        acc: i32 := 0
+        for i in 0..24 {
+            acc = (acc + e.hp * 7 + i as i32) % 1009
+        }
+        e.shield = f32(acc % 10)
+    }
+}
+
+fn total() -> i64 {
+    s: i64 := 0
+    i: i64 := 0
+    for e in Units.Alive {
+        i += 1
+        s = (s *% 1000003) +% i64(e.hp) *% 31 +% i64(e.cd) *% 7 +% i64(e.kind) +% e.pos +% i64(e.shield as i32) +% i
+    }
+    for e in Units.Dead {
+        s = (s *% 31) +% i64(e.hp) +% e.pos
+    }
+    s
+}
+
+fn main() -> i64 {
+    first := Units.spawn_Alive(25, 1u8, 1u8, 1000, 0.0f32)
+    second := Units.spawn_Alive(39, 2u8, 2u8, 1001, 0.0f32)
+    for i in 0..2000 {
+        k := (i * 7919) % 120
+        _h := Units.spawn_Alive((k % 40) as i32, (k % 4) as u8, (k % 3) as u8, i as i64, 0.0f32)
+    }
+    r: u64 := 12345u64
+    for t in 0..600 {
+        run_phases(Tick)
+        if t % 3 != 0 {
+            run_phases(Regen)
+        }
+        r = r *% 6364136223846793005u64 +% 1442695040888963407u64
+        what := (r >> 40u64) % 40u64
+        v := ((r >> 20u64) % 50u64) as i32
+        if what == 0u64 {
+            target := ((r >> 8u64) % 2000u64) as i64
+            n: i64 := 0
+            for e in Units.Alive {
+                if n >= target && n < target + 5 {
+                    e.hp = v
+                }
+                n += 1
+            }
+        } else if what == 1u64 {
+            print_i64("read", total())
+        } else if what == 2u64 {
+            if Units.Alive.is_valid(first) {
+                row := Units.Alive.get(first)
+                row.hp = v
+                print_i64("one", i64(row.hp) + i64(row.cd))
+            }
+        } else if what == 3u64 {
+            _n := Units.spawn_Alive(v, 0u8, 1u8, 9000 + t as i64, 0.0f32)
+        } else if what == 4u64 {
+            if Units.Alive.is_valid(second) {
+                Units.move_state(second, Alive -> Dead)
+            }
+        } else if what == 5u64 {
+            before := Units.snapshot()
+            run_phases(Tick)
+            run_phases(Tick)
+            Units.restore(before)
+        } else if what == 6u64 {
+            before := Units.snapshot()
+            run_phases(Tick)
+            patch := Units.diff(before)
+            Units.restore(before)
+            Units.apply_patch(patch)
+        } else if what == 7u64 {
+            other := Units.fork()
+            run_phases(Tick)
+            run_phases(Tick)
+            kept: i64 := 0
+            for e in other.Alive {
+                kept = (kept *% 31) +% i64(e.hp) *% 5 +% i64(e.cd)
+            }
+            print_i64("fork", kept)
+        }
+        if t % 97 == 96 {
+            print_i64("t", total())
+        }
+    }
+    print_i64("end", total())
+    0
+}
+"""
+
+
+def test_rows_left_untouched_through_interruptions() -> None:
+    _same_as_per_row(UNTOUCHED, 1)
+    with tempfile.TemporaryDirectory(prefix="zc_sit_") as d:
+        _build_and_run(UNTOUCHED, Path(d), "lazy")
+        c_code = (Path(d) / "lazy.c").read_text()
+        assert c_code.count("zc_table_lazy_enter(&") == 2  # Tick and Regen
 
 
 def test_mixed_columns_views_and_changing_rows() -> None:
