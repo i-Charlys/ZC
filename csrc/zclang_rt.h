@@ -1655,6 +1655,15 @@ typedef struct {
     bool    ok;
 } ZcRtIdxRange;
 
+static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+/* A recursion that follows indices stored in a slice nests at most once per element:
+ * going deeper means an index came back, and the calls would repeat for ever. */
+static inline uint64_t zc_rt_walk_step(uint64_t left) {
+    if (left == 0u) zc_rt_trap("recursion comes back to an index it is visiting", 0u, 0u);
+    return left - 1u;
+}
+
 static inline ZcRtIdxRange zc_rt_irange_const(int64_t v) {
     ZcRtIdxRange r = { v, v, true };
     return r;

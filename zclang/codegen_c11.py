@@ -987,6 +987,8 @@ class _C11Codegen:
         # Index arithmetic that a hoisted loop's interval test has shown to fit,
         # set only while the body guarded by that test is emitted
         self._irange_safe_ops: Set[int] = set()
+        # The index walk being emitted (`zclang/index_walk.py`): its self-calls count down
+        self._cur_walk_fn: Optional[str] = None
         self._guard_state: _GuardState = _GuardState()
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
@@ -4990,6 +4992,26 @@ class _C11Codegen:
         )
         sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
         self._fn_protos.append(sig + ";")
+        # An index walk is entered through `sig`, which grants one level per slice element.
+        walk_cert = self.aara.functions.get(fdef.name)
+        walk_slices = walk_cert.walk_slices if walk_cert is not None else ()
+        self._cur_walk_fn = fdef.name if walk_slices else None
+        walk_entry = None
+        if walk_slices:
+            lens = []
+            for name in walk_slices:
+                vb_w = next(vb for vb in param_vbs if vb.zc_name == name)
+                ty_w = vb_w.ty
+                lens.append(f"UINT64_C({ty_w.size})" if isinstance(ty_w, FixedArrayTy) else f"(uint64_t){vb_w.c_name}.len")
+            fuel = lens[0]
+            for other in lens[1:]:
+                fuel = f"zc_rt_max_u64({fuel}, {other})"
+            passed = (["zc_env"] if fn_needs_env else []) + [vb.c_name for vb in param_vbs]
+            walk_name = f"zc_fn_{_mangle_ident(fdef.name)}__walk"
+            call_c = f"{walk_name}({', '.join(passed + [fuel])});"
+            walk_entry = f"{sig} {{\n    {'' if is_unit_or_void(finfo.return_type) else 'return '}{call_c}\n}}"
+            sig = f"ZC_MAYBE_UNUSED static {ret_c} {walk_name}({', '.join(c_params + ['uint64_t zc_walk_left'])})"
+            self._fn_protos.append(sig + ";")
 
         self._push_scope()
         if fn_needs_env:
@@ -5168,8 +5190,11 @@ class _C11Codegen:
         # Unipotent O(1), 2-adic & F_p Chebyshev, Standard/Tropical M^n, Carleman, Riccati PGL_2, Rank-1 Monoid
         has_loop_checks = self._has_loop_checks(fdef.body)
         apa_plan = None
+        if walk_entry is not None:
+            tce_ctx = None  # a loop in place of the calls would skip their count
         if (
-            memo_info is None
+            walk_entry is None
+            and memo_info is None
             and not has_loop_checks
             and not needs_reg
             and not fdef.ensures
@@ -5266,7 +5291,12 @@ class _C11Codegen:
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
             fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            if walk_entry is not None:
+                # A call back into the entry would start the count again.
+                assert f"zc_fn_{_mangle_ident(fdef.name)}(" not in "\n".join(self._stmts), fdef.name
+                fn_def_c += "\n" + walk_entry
             self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+        self._cur_walk_fn = None
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:
@@ -17184,7 +17214,11 @@ class _C11Codegen:
                 else:
                     emit_args.append(self._emit_expr(a))
             ret_ty = self.tc.type_of(expr)
-            call_str = f"zc_fn_{_mangle_ident(ct.name)}(" + ", ".join(emit_args) + ")"
+            callee_c = f"zc_fn_{_mangle_ident(ct.name)}"
+            if ct.name == self._cur_walk_fn:
+                callee_c += "__walk"
+                emit_args.append("zc_rt_walk_step(zc_walk_left)")
+            call_str = f"{callee_c}(" + ", ".join(emit_args) + ")"
             if is_unit_or_void(ret_ty):
                 self._emit_line(call_str + ";")
                 for cm in post_call_commits:
