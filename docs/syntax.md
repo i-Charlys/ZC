@@ -106,6 +106,18 @@ const MAGIC: u32 := 0x5A43_4D34   // typed constant
 (a, b) := pair                    // tuple destructuring
 ```
 
+### Global variables
+
+```zc
+static lookup: u8[4] := [1u8, 2u8, 3u8, 4u8]   // private, read-only
+static mut calls: u64                           // private, zero-initialised
+pub extern "C" static mut counter: i32 := 5     // C symbol `counter`
+extern "C" static mut jiffies: u64              // defined elsewhere
+```
+
+A `static` needs an explicit type and a constant initializer. Reading or writing a
+`mut` or foreign global is only allowed inside `raw { ... }` (`E2008`).
+
 - Strict C-style `{ ... }` block scope. Newlines end statements (`;` is optional).
 - **Definite assignment (`E2015`):** reading a declared local if any control-flow path skipped assignment is a compile error.
 - **Unused local (`W2002`):** never reading a local warns; prefix with `_` (`_tmp`) to silence.

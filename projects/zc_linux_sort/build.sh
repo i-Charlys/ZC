@@ -1,32 +1,49 @@
 #!/bin/sh
-# Replace lib/sort.c of a configured Linux tree by its ZC translation.
-# usage: projects/zc_linux_sort/build.sh /path/to/linux [workdir]
+# Replace C files of a configured Linux tree by their ZC translation.
+# usage: projects/zc_linux_sort/build.sh /path/to/linux [workdir] [lib/file.c ...]
+# Without files, lib/sort.c. Originals are kept next to them as *.c.orig.
 set -eu
 zc_root=$(cd "$(dirname "$0")/../.." && pwd)
 linux=$(cd "$1" && pwd)
 work=${2:-$(mktemp -d)}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
+shift
+[ $# -eq 0 ] || shift
+[ $# -gt 0 ] || set -- lib/sort.c
 
-# Keep the original so the script can be run again.
-[ -f "$linux/lib/sort.c.orig" ] || cp "$linux/lib/sort.c" "$linux/lib/sort.c.orig"
-cp "$linux/lib/sort.c.orig" "$linux/lib/sort.c"
+for file in "$@"; do
+	base=${file%.c}
+	name=$(basename "$base")
+	dir=$linux/$(dirname "$file")
+	zc=$work/$(echo "$base" | tr / _).zc
+	gen=${name}_zc_gen.c
 
-make -C "$linux" lib/sort.i >/dev/null
-PYTHONPATH="$zc_root" python3 -m zclang.c_lift_native64 "$linux/lib/sort.i" -o "$work/sort.zc" --format zc
-"$zc_root/bin/zc" --emit-lib --emit-c "$work/sort_zc_gen.c" "$work/sort.zc"
+	# Keep the original so the script can be run again.
+	[ -f "$linux/$file.orig" ] || cp "$linux/$file" "$linux/$file.orig"
+	cp "$linux/$file.orig" "$linux/$file"
 
-cp "$work/sort_zc_gen.c" "$zc_root/projects/zc_linux_sort/zclang_rt.h" "$linux/lib/"
-{
-	echo '// SPDX-License-Identifier: GPL-2.0'
-	echo '#include <linux/export.h>'
-	echo '#include <linux/sort.h>'
-	echo '/* Kernel uint64_t is "unsigned long long"; size_t is "unsigned long". */'
-	echo '#define uint64_t unsigned long'
-	echo '#define int64_t long'
-	echo '#include "sort_zc_gen.c"'
-	# From the original, so that EXPORT_SYMBOL_GPL stays GPL.
-	grep '^EXPORT_SYMBOL' "$linux/lib/sort.c.orig"
-} > "$linux/lib/sort.c"
-echo "ZC source: $work/sort.zc"
-echo "installed: $linux/lib/sort.c (original in lib/sort.c.orig)"
+	make -C "$linux" "$base.i" >/dev/null
+	PYTHONPATH="$zc_root" python3 -m zclang.c_lift_native64 "$linux/$base.i" -o "$zc" --format zc
+	"$zc_root/bin/zc" --emit-lib --emit-c "$dir/$gen" "$zc"
+
+	cp "$zc_root/projects/zc_linux_sort/zclang_rt.h" "$dir/"
+	{
+		echo '// SPDX-License-Identifier: GPL-2.0'
+		echo '#include <linux/export.h>'
+		! grep -q '^NOKPROBE_SYMBOL' "$linux/$file.orig" || echo '#include <linux/kprobes.h>'
+		# ZC has one 64-bit type where C has "long" and "long long", so the
+		# headers cannot be included over the definitions: same ABI, other name.
+		# A file that only re-exports other files' symbols does need them.
+		if ! grep -q '^pub extern "C"' "$zc"; then
+			grep '^#include ' "$linux/$file.orig" | grep -v '<linux/export.h>' || true
+		else
+			echo '#pragma GCC diagnostic ignored "-Wmissing-prototypes"'
+		fi
+		echo "#include \"$gen\""
+		# From the original, so that EXPORT_SYMBOL_GPL stays GPL.
+		grep -E '^(EXPORT_SYMBOL|NOKPROBE_SYMBOL)' "$linux/$file.orig" || true
+	} > "$linux/$file"
+	echo "ZC source: $zc"
+	echo "installed: $linux/$file (original in $file.orig)"
+done

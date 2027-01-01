@@ -121,6 +121,16 @@ class TestCFunctionPointers(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("E5301", res.stdout + res.stderr)
 
+    def test_trailing_if_where_every_branch_returns(self) -> None:
+        src = (
+            "pub fn f(a: u64) -> u64 {\n    raw {\n        if a != 0u64 {\n            return 1u64\n"
+            "        } else {\n            return 2u64\n        }\n    }\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            res = _compile_zc(src, Path(d))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("None", (Path(d) / "m.c").read_text(encoding="utf-8"))
+
     def test_closures_cannot_cross_extern_c(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             res = _compile_zc(
@@ -171,13 +181,59 @@ class TestNative64Zc(unittest.TestCase):
         )
         self.assertNotIn("never", translate_unit(parse_c_source(src), source=src))
 
-    def test_global_definition_is_not_dropped(self) -> None:
+    def test_global_without_a_translation_is_not_dropped(self) -> None:
         with self.assertRaises(ZC64Error):
-            translate_unit(parse_c_source("const unsigned char table[2] = { 1, 2 };"))
+            translate_unit(parse_c_source("int x; int *refs[1] = { &x };"))
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_globals_keep_their_symbols_and_values(self) -> None:
+        src = (
+            "enum { STEP = 3 };\n"
+            "const char hex[] = \"0123456789abcdef\";\n"
+            "unsigned char tbl[6] = { 1, STEP | 4, 250 };\n"
+            "int counter = -5;\n"
+            "static unsigned long calls;\n"
+            "int step(unsigned long i) { calls++; counter += STEP; return counter + tbl[i] + (int)calls; }\n"
+        )
+        main = (
+            "#include <stdio.h>\n"
+            "extern const char hex[17]; extern unsigned char tbl[6]; extern int counter;\n"
+            "int step(unsigned long);\n"
+            "int main(void) { int a = step(1), b = step(2);\n"
+            "  printf(\"%d %d %d %s %d %d\\n\", a, b, counter, hex, tbl[1], tbl[5]); return 0; }\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(src), source=src), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "orig.c").write_text(src, encoding="utf-8")
+            (work / "main.c").write_text(main, encoding="utf-8")
+            out = []
+            for lib in ("orig.c", "m.c"):
+                exe = work / lib.replace(".c", "")
+                subprocess.run(
+                    [CC, "-std=gnu11", "-O2", f"-I{REPO_ROOT / 'csrc'}", "-o", str(exe),
+                     str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
+                    capture_output=True, text=True, timeout=120, check=True,
+                )
+                out.append(subprocess.run([str(exe)], capture_output=True, text=True,
+                                          timeout=60, check=True).stdout)
+        self.assertEqual(out[0], out[1])
+
+    def test_exported_name_is_never_renamed(self) -> None:
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source("int next(int x) { return x; }"))
+
+    def test_mutable_global_needs_raw(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            res = _compile_zc(
+                "static mut x: i32 := 0\npub fn f() -> i32 {\n    return x\n}\n", Path(d))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("E2008", res.stdout + res.stderr)
 
     def test_unsupported_construct_fails_loudly(self) -> None:
         with self.assertRaises(ZC64Error):
-            translate_unit(parse_c_source("int g; int f(void) { return g; }"))
+            translate_unit(parse_c_source("int f(int x) { goto out; out: return x; }"))
 
     def test_flat_lifter_refuses_to_drop_an_external_higher_order_function(self) -> None:
         src = "void each(void *base, void (*fn)(void *)) { fn(base); }\n"

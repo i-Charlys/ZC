@@ -27,6 +27,7 @@ from zclang.ast import (
     ColumnRef,
     CondInit,
     ConstDef,
+    StaticDef,
     ContinueStmt,
     ContractDecl,
     CtorPat,
@@ -1103,6 +1104,8 @@ class TypeChecker:
         self.flags: Dict[str, FlagsDefInfo] = {}
         self.opaques: Dict[str, OpaqueDefInfo] = {}
         self.consts: Dict[str, ConstDefInfo] = {}
+        self.statics: Dict[str, Tuple[Type, StaticDef]] = {}
+        self._static_vids: Set[int] = set()
         self.extern_fns: Dict[str, ExternFnInfo] = {}
         self.fns: Dict[str, FnTypeInfo] = {}
         self.expr_types: Dict[int, Type] = {}
@@ -1700,6 +1703,7 @@ class TypeChecker:
             call_targets=self.call_targets,
             opaques=self.opaques,
             consts=self.consts,
+            statics=self.statics,
             cond_opt_unwraps=self.cond_opt_unwraps,
             sizeof_types=self.sizeof_types,
             flags=self.flags,
@@ -2696,8 +2700,58 @@ class TypeChecker:
                     const_ctor=cctor,
                 )
 
+        # Pass 1e': `static` globals. Initializers are compile-time data, not code.
+        for item in self.prog.items:
+            if isinstance(item, StaticDef):
+                self._collect_static(item, seen_fn_names)
+
         # Pass 1f: ZC 2.0 `table`, `incremental view`, and `phase` declarations
         self._collect_zc20_items()
+
+    def _collect_static(self, item: StaticDef, fn_names: Any) -> None:
+        if item.name in self.statics or item.name in self.consts or item.name in fn_names:
+            raise ZcError.single(
+                code="E2004", message=f"duplicate top-level name `{item.name}`", span=item.span
+            )
+        self._validate_link_section_attrs(item.attrs, f"static `{item.name}`")
+        ty = self._resolve_te(item.type_expr, allow_void=False)
+        declared_elsewhere = item.extern_c and not item.is_pub
+        if declared_elsewhere and item.init is not None:
+            raise ZcError.single(
+                code="E1007",
+                message=f'`extern "C" static {item.name}` is defined elsewhere and takes no initializer',
+                span=item.span,
+                hint='write `pub extern "C" static` to define it here',
+            )
+        if item.init is not None:
+            self._require_constant_data(item.init)
+            saved_scopes, saved_raw = self._scopes, self._raw_depth
+            self._scopes, self._raw_depth = [{}], 1
+            try:
+                self._check_expr(item.init, ty)
+            finally:
+                self._scopes, self._raw_depth = saved_scopes, saved_raw
+        self.statics[item.name] = (ty, item)
+
+    def _require_constant_data(self, expr: Expr) -> None:
+        """A `static` initializer is data: literals, array and struct literals, constants."""
+        if isinstance(expr, (LitExpr, BytesLitExpr)):
+            return
+        if isinstance(expr, IdentExpr) and expr.name in self.consts:
+            return
+        if isinstance(expr, UnaryExpr) and expr.op == "-":
+            return self._require_constant_data(expr.operand)
+        if isinstance(expr, ArrayLitExpr):
+            for el in expr.elems:
+                self._require_constant_data(el)
+            return
+        if isinstance(expr, ArrayRepeatExpr):
+            return self._require_constant_data(expr.value)
+        raise ZcError.single(
+            code="E2004",
+            message="a `static` initializer must be a literal, a constant or an array of those",
+            span=expr.span,
+        )
 
     def _eval_flag_expr(
         self,
@@ -3559,8 +3613,25 @@ class TypeChecker:
     def _lookup(self, name: str) -> Optional[_VarBinding]:
         for scope in reversed(self._scopes):
             if name in scope:
-                return scope[name]
+                found = scope[name]
+                if found.var_id in self._static_vids and self._raw_depth <= 0:
+                    self._check_static_access(name, found)
+                return found
         return None
+
+    def _check_static_access(self, name: str, binding: _VarBinding) -> None:
+        """A mutable or foreign global can change under the checker's feet."""
+        ty_item = self.statics.get(name)
+        if ty_item is None:
+            return
+        item = ty_item[1]
+        if item.is_mut or (item.extern_c and not item.is_pub):
+            raise ZcError.single(
+                code="E2008",
+                message=f"access to global `{name}` is only allowed inside a `raw {{ ... }}` block",
+                span=item.span,
+                hint="wrap the access inside `raw { ... }`",
+            )
 
     # ------------------------------------------------------------------
     # Function Body & Statement Checking
@@ -3590,6 +3661,12 @@ class TypeChecker:
         self._cf_diverged = False
         self._cf_escaped_targets = set()
         self._branch_guards = _BranchGuardState()
+        # Globals sit below the parameters, so any local name shadows them.
+        self._static_vids = {
+            self._bind(name, ty, item.is_mut, None, item.span, initialized=True).var_id
+            for name, (ty, item) in self.statics.items()
+        }
+        self._scopes.append({})
         for p in finfo.params:
             self._bind(
                 p.name,

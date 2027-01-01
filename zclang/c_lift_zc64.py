@@ -15,7 +15,7 @@ Conventions:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -23,7 +23,7 @@ from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_ast import (
     CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
-    CInitList, CIntLit, CLiftUnit, CMember, CReturn, CStmt, CTernary, CType,
+    CInitList, CIntLit, CStrLit, CLiftUnit, CMember, CReturn, CStmt, CTernary, CType,
     CUnaryOp, CVarDecl, CWhile,
 )
 
@@ -97,16 +97,18 @@ BOOL = Ty("bool")
 VOID = Ty("void")
 
 
-def _from_ctype(ct: CType) -> Ty:
+def _from_ctype(ct: CType, enums: Optional[Dict[str, str]] = None) -> Ty:
     if ct.array_dims:
         raise ZC64Error("array types are not supported yet")
     if ct.kind == "fn_ptr" or ct.params or ct.ret is not None:
         return Ty(
             "fn", max(ct.ptr_depth, 1),
-            params=tuple(_from_ctype(p) for p in ct.params),
-            ret=_from_ctype(ct.ret) if ct.ret is not None else VOID,
+            params=tuple(_from_ctype(p, enums) for p in ct.params),
+            ret=_from_ctype(ct.ret, enums) if ct.ret is not None else VOID,
         )
     kind = {"usize": "u64", "isize": "i64"}.get(ct.kind, ct.kind)
+    if kind == "enum":
+        kind = (enums or {}).get(ct.name, "u32")
     if kind == "struct":
         if not ct.name:
             raise ZC64Error("anonymous struct types are not supported")
@@ -130,6 +132,12 @@ def _walk(node):
 
 def _ident(name: str) -> str:
     return name + "_" if name in _ZC_RESERVED else name
+
+
+def _require_symbol(name: str) -> None:
+    """Other files link against this name, so it cannot be renamed around a keyword."""
+    if name in _ZC_RESERVED:
+        raise ZC64Error(f"`{name}` is a ZC keyword and cannot be a C symbol yet")
 
 
 def _lit(value: int, ty: Ty) -> str:
@@ -162,7 +170,7 @@ class _Fn:
     def __init__(self, tr: "Translator", fn: CFuncDecl) -> None:
         self.tr = tr
         self.fn = fn
-        self.ret = _from_ctype(fn.ret_type)
+        self.ret = tr.by_value(tr.ty(fn.ret_type))
         self.scope: Dict[str, Ty] = {}
         self.struct_locals: Set[str] = set()
         self.pre: List[str] = []
@@ -251,7 +259,13 @@ class _Fn:
             if e.name in self.scope:
                 ty = self.scope[e.name]
                 return _ident(e.name), ty, None
-            raise ZC64Error(f"`{e.name}` is not a local or a parameter in `{self.fn.name}` (globals are not supported yet)")
+            if e.name in self.tr.globals:
+                return self.global_value(e.name)
+            if e.name in self.tr.enum_values:
+                value = self.tr.enum_values[e.name]
+                ty = INT if -(1 << 31) <= value < (1 << 31) else Ty("i64" if value < (1 << 63) else "u64")
+                return _lit(value, ty), ty, value
+            raise ZC64Error(f"`{e.name}` is not a local, a parameter or a global in `{self.fn.name}`")
         if isinstance(e, CBinOp):
             return self.binop(e)
         if isinstance(e, CUnaryOp):
@@ -262,7 +276,7 @@ class _Fn:
             if e.target_type.kind == "void" and not e.target_type.ptr_depth:
                 s, _, _ = self.expr(e.expr)
                 return s, VOID, None
-            dst = _from_ctype(e.target_type)
+            dst = self.tr.ty(e.target_type)
             s, t, lit = self.expr(e.expr)
             if dst.is_int and lit is not None:
                 return _lit(lit, dst), dst, lit
@@ -290,7 +304,8 @@ class _Fn:
                 dst = t2
             else:
                 dst = _common(t1, t2)
-            return f"if {c} {{ {self.branch(e.then_expr, dst)} }} else {{ {self.branch(e.else_expr, dst)} }}", dst, None
+            # Parenthesised: ZC does not parse a bare `if` as an operand.
+            return f"(if {c} {{ {self.branch(e.then_expr, dst)} }} else {{ {self.branch(e.else_expr, dst)} }})", dst, None
         if isinstance(e, CComma):
             for sub in e.exprs[:-1]:
                 self.effect(sub)
@@ -302,6 +317,14 @@ class _Fn:
         result = self.expr(e)
         self.pre = saved
         return result
+
+    def global_value(self, name: str) -> Tuple[str, Ty, Optional[int]]:
+        var = self.tr.use_global(name)
+        if var.length is not None:  # an array decays to a pointer to its first element
+            return f"as_ptr({var.name})", Ty(var.ty.base, 1, not var.mutable), None
+        if var.ty.is_address:
+            return f"({var.name} as {var.ty.zc()})", var.ty, None
+        return var.name, var.ty, None
 
     def element(self, base: CExpr, index: CExpr) -> Tuple[str, Ty]:
         s, t, _ = self.expr(base)
@@ -389,6 +412,13 @@ class _Fn:
         if e.op != "=":
             value = CBinOp(op=e.op[:-1], left=e.target, right=e.value)
         t = e.target
+        if isinstance(t, CIdent) and t.name not in self.scope and t.name in self.tr.globals:
+            var = self.tr.use_global(t.name)
+            if var.length is not None:
+                raise ZC64Error(f"cannot assign to `{t.name}` in `{self.fn.name}`")
+            v = self.value(value, var.ty)
+            self.pre.append(f"{var.name} = {f'({v}) as u64' if var.ty.is_address else v}")
+            return self.global_value(t.name)[0]
         if isinstance(t, CIdent):
             _, ty, _ = self.expr(t)
             v = self.value(value, ty)
@@ -429,11 +459,22 @@ class _Fn:
         if isinstance(callee, CIdent) and callee.name not in self.scope:
             if callee.name == "__builtin_expect" and len(e.args) == 2:
                 return self.expr(e.args[0])
+            if callee.name == "__builtin_constant_p" and len(e.args) == 1:
+                # GCC may always answer 0; a literal is the one case that is certain.
+                known = int(isinstance(e.args[0], (CIntLit, CCharLit)))
+                return _lit(known, INT), INT, known
             target = self.tr.defined.get(callee.name)
             if target is None:
-                raise ZC64Error(f"call to `{callee.name}`, which is not defined in this file, is not supported yet")
-            params = [_from_ctype(p.type) for p in target.params]
-            ret = _from_ctype(target.ret_type)
+                target = self.tr.prototypes.get(callee.name)
+                _require_symbol(callee.name)
+                if target is None or callee.name.startswith("__builtin_") or target.is_variadic:
+                    raise ZC64Error(f"call to `{callee.name}`, which is not defined in this file, is not supported yet")
+                self.tr.externs[callee.name] = (
+                    [self.tr.by_value(self.tr.ty(p.type)) for p in target.params],
+                    self.tr.by_value(self.tr.ty(target.ret_type)),
+                )
+            params = [self.tr.ty(p.type) for p in target.params]
+            ret = self.tr.ty(target.ret_type)
             head = _ident(callee.name)
         else:
             s, t, _ = self.expr(callee)
@@ -480,7 +521,7 @@ class _Fn:
     def declare(self, st: CVarDecl) -> None:
         if st.is_static:
             raise ZC64Error(f"static local `{st.name}` in `{self.fn.name}` is not supported yet")
-        ty = _from_ctype(st.type)
+        ty = self.tr.ty(st.type)
         name = _ident(st.name)
         if ty.base == "struct" and not ty.ptr:
             self.declare_struct(st, ty)
@@ -647,7 +688,7 @@ class _Fn:
                 assigned.add(target.name)
         params = []
         for p in fn.params:
-            ty = _from_ctype(p.type)
+            ty = self.tr.by_value(self.tr.ty(p.type))
             self.scope[p.name] = ty
             params.append(f"{'mut ' if p.name in assigned else ''}{_ident(p.name)}: {ty.zc()}")
         ret = "" if self.ret.base == "void" and not self.ret.ptr else f" -> {self.ret.zc()}"
@@ -671,6 +712,19 @@ _LINKAGE_ATTR_RE = re.compile(
 _USED_ATTR_RE = re.compile(r"__attribute(?:__)?\s*\(\s*\([^;{]*?\b(?:__)?used(?:__)?\b")
 
 
+@dataclass
+class _Global:
+    name: str
+    ty: Ty                      # element type for arrays
+    length: Optional[int]       # None for a scalar or a pointer
+    mutable: bool
+    lines: Tuple[str, ...] = ()
+
+
+def _is_defined(g) -> bool:
+    return g.init is not None or not g.is_extern
+
+
 class Translator:
     def __init__(self, unit: CLiftUnit, source: str = "") -> None:
         self.unit = unit
@@ -680,6 +734,44 @@ class Translator:
         self.structs = {s.name: s for s in unit.structs if not s.is_forward and s.name}
         self.used_structs: Dict[str, Dict[str, Ty]] = {}
         self._seq = 0
+        # `true` and `false` are enumerators in kernel C.
+        self.enum_values = {
+            item.name: item.resolved_value
+            for enum in unit.enums
+            for item in enum.items
+            if item.resolved_value is not None
+        }
+
+        # GCC: an enum is `unsigned int` unless it has a negative value.
+        self.enum_types = {}
+        for enum in unit.enums:
+            values = [i.resolved_value for i in enum.items if i.resolved_value is not None]
+            low, high = min(values, default=0), max(values, default=0)
+            if low < 0:
+                base = "i32" if -(1 << 31) <= low and high < (1 << 31) else "i64"
+            else:
+                base = "u32" if high < (1 << 32) else "u64"
+            self.enum_types[enum.name] = base
+        # External functions this module calls, declared once at the top.
+        self.externs: Dict[str, Tuple[List[Ty], Ty]] = {}
+        self.used_globals: Dict[str, _Global] = {}
+        self.globals = {}
+        for g in unit.globals:
+            if g.name.startswith("__UNIQUE_ID___addressable_") or g.is_register or g.asm_reg:
+                continue  # export marker, or a name for a CPU register: no storage
+            seen = self.globals.get(g.name)
+            if seen is None or g.init is not None or (seen.is_extern and not g.is_extern):
+                self.globals[g.name] = g
+        self.prototypes = {f.name: f for f in unit.functions if f.body is None}
+
+    def ty(self, ct: CType) -> Ty:
+        return _from_ctype(ct, self.enum_types)
+
+    def by_value(self, ty: Ty) -> Ty:
+        """A struct passed or returned by value needs its layout in the module."""
+        if ty.base == "struct" and not ty.ptr:
+            self.struct_fields(ty.name)
+        return ty
 
     def fresh(self, prefix: str) -> str:
         self._seq += 1
@@ -694,7 +786,7 @@ class Translator:
             for f in decl.fields:
                 if f.bitfield_width is not None or not f.name:
                     raise ZC64Error(f"bitfields and anonymous members are not supported (`{name}`)")
-                out[f.name] = _from_ctype(f.type)
+                out[f.name] = self.ty(f.type)
                 if out[f.name].base == "struct" and not out[f.name].ptr:
                     raise ZC64Error(f"nested struct `{name}.{f.name}` is not supported yet")
             self.used_structs[name] = out
@@ -716,7 +808,7 @@ class Translator:
         for g in self.unit.globals:
             if g.name.startswith("__UNIQUE_ID___addressable_"):
                 for node in _walk(g.init):
-                    if isinstance(node, CIdent) and node.name in self.defined:
+                    if isinstance(node, CIdent) and (node.name in self.defined or node.name in self.globals):
                         names.append(node.name)
         return names
 
@@ -738,7 +830,7 @@ class Translator:
             name for name, f in self.defined.items()
             if self.emits_symbol(f) or _USED_ATTR_RE.search(self.header_of(f.span))
         ]
-        todo += self.addressable()
+        todo += [name for name in self.addressable() if name in self.defined]
         live: Set[str] = set()
         while todo:
             name = todo.pop()
@@ -750,24 +842,103 @@ class Translator:
                 ]
         return live
 
+    def constant(self, e, name: str) -> int:
+        """Value of an integer constant expression in a global initializer."""
+        if isinstance(e, (CIntLit, CCharLit)):
+            return e.value
+        if isinstance(e, CIdent) and e.name in self.enum_values:
+            return self.enum_values[e.name]
+        if isinstance(e, CUnaryOp) and e.op in ("-", "+", "~", "!"):
+            v = self.constant(e.operand, name)
+            return {"-": -v, "+": v, "~": ~v, "!": int(not v)}[e.op]
+        if isinstance(e, CBinOp) and e.op in ("+", "-", "*", "&", "|", "^", "<<", ">>"):
+            a, b = self.constant(e.left, name), self.constant(e.right, name)
+            ops = {"+": a.__add__, "-": a.__sub__, "*": a.__mul__, "&": a.__and__,
+                   "|": a.__or__, "^": a.__xor__, "<<": a.__lshift__, ">>": a.__rshift__}
+            return ops[e.op](b)
+        raise ZC64Error(f"the initializer of global `{name}` is not supported yet")
+
+    def use_global(self, name: str) -> "_Global":
+        """Translate the declaration of a global the first time something needs it."""
+        if name in self.used_globals:
+            return self.used_globals[name]
+        g = self.globals[name]
+        defined, ct = _is_defined(g), g.type
+        external = not g.is_static
+        if external:
+            _require_symbol(name)
+        length: Optional[int] = None
+        value = ""
+        if ct.array_dims:
+            if len(ct.array_dims) != 1:
+                raise ZC64Error(f"global `{name}`: multi-dimensional arrays are not supported yet")
+            ty = self.ty(replace(ct, array_dims=()))
+            if not ty.is_int:
+                raise ZC64Error(f"global `{name}`: only arrays of integers are supported yet")
+            items: List[int] = []
+            if isinstance(g.init, CStrLit):
+                items = list(g.init.value.encode("latin-1")) + [0]
+            elif isinstance(g.init, CInitList):
+                if any(g.init.designators):
+                    raise ZC64Error(f"global `{name}`: designated initializers are not supported yet")
+                items = [self.constant(item, name) for item in g.init.items]
+            elif g.init is not None:
+                raise ZC64Error(f"the initializer of global `{name}` is not supported yet")
+            length = ct.array_dims[0] if isinstance(ct.array_dims[0], int) else None
+            if length is None:
+                if not items:
+                    raise ZC64Error(f"global `{name}`: an array of unknown size is not supported yet")
+                length = len(items)
+            if items:
+                items = (items + [0] * length)[:length]  # C zero-fills and drops the extra NUL
+                value = "[" + ", ".join(_lit(v, ty) for v in items) + "]"
+            zc_type = f"{ty.base}[{length}]"
+        elif ct.kind in ("struct", "union") and not ct.ptr_depth:
+            raise ZC64Error(f"global {ct.kind} `{name}` is not supported yet")
+        else:
+            ty = self.ty(ct)
+            if ty.is_address:
+                if ty.base == "struct":
+                    self.struct_fields(ty.name)
+                if g.init is not None and self.constant(g.init, name) != 0:
+                    raise ZC64Error(f"the initializer of global `{name}` is not supported yet")
+                zc_type = "u64"
+            else:
+                zc_type = ty.zc()
+                if g.init is not None:
+                    v = self.constant(g.init, name)
+                    value = ("true" if v else "false") if ty.base == "bool" else _lit(v, ty)
+        mutable = not g.is_const or (not ct.array_dims and ct.ptr_depth > 0)
+        words = "" if g.is_static else ('pub extern "C" ' if defined else 'extern "C" ')
+        zname = _ident(name)
+        decl = f"{words}static {'mut ' if mutable else ''}{zname}: {zc_type}"
+        if value:
+            decl += f" := {value}"
+        lines = [decl]
+        if g.link_section:
+            lines.insert(0, f'#[link_section(section = "{g.link_section}")]')
+        var = _Global(zname, ty, length, mutable, tuple(lines))
+        self.used_globals[name] = var
+        return var
+
     def check_module_level(self) -> None:
-        """Only functions are translated: fail on anything else the object would lose."""
-        for g in self.unit.globals:
-            if g.name.startswith("__UNIQUE_ID___addressable_") or g.is_register or g.asm_reg:
-                continue  # export marker, or a name for a CPU register: no storage
-            defined = g.init is not None or not g.is_extern
-            if defined and (not g.is_static or g.link_section):
-                raise ZC64Error(f"global variable `{g.name}` is not supported yet")
+        """Fail on what is neither a function nor a global: the object would lose it."""
         if any(".initcall" in line for line in self.source_lines):
             raise ZC64Error("initcalls are not supported yet")
 
     def translate(self) -> str:
         bodies: List[str] = []
         self.check_module_level()
+        for name, g in self.globals.items():
+            # What other files can see, and what a section collects, must exist.
+            if _is_defined(g) and (not g.is_static or g.link_section):
+                self.use_global(name)
         live = self.live_functions()
         for fn in self.unit.functions:
             if fn.body is not None and fn.name in live:
                 self.check_linkage(fn)
+                if self.emits_symbol(fn):
+                    _require_symbol(fn.name)
                 bodies.extend(_Fn(self, fn).translate())
                 bodies.append("")
         head = [
@@ -784,6 +955,20 @@ class Translator:
                     head.append(f"    {_ident(fname)}: u64,  // {ty.zc()}")
                 else:
                     head.append(f"    {_ident(fname)}: {ty.zc()},")
+            head.append("}")
+            head.append("")
+        # Source order: a linker section keeps the order its entries are emitted in.
+        for name in self.globals:
+            if name in self.used_globals:
+                head.extend(self.used_globals[name].lines)
+        if self.used_globals:
+            head.append("")
+        if self.externs:
+            head.append('extern "C" {')
+            for name, (params, ret) in self.externs.items():
+                args = ", ".join(f"a{i}: {ty.zc()}" for i, ty in enumerate(params))
+                suffix = "" if ret.base == "void" and not ret.ptr else f" -> {ret.zc()}"
+                head.append(f"    fn {_ident(name)}({args}){suffix}")
             head.append("}")
             head.append("")
         return "\n".join(head + bodies).rstrip() + "\n"

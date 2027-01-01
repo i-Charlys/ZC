@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     Attr,
@@ -817,6 +817,7 @@ class TypedProgram:
     call_targets: Dict[int, CallTargetInfo]
     opaques: Dict[str, OpaqueDefInfo] = field(default_factory=dict)
     consts: Dict[str, ConstDefInfo] = field(default_factory=dict)
+    statics: Dict[str, Tuple[Type, Any]] = field(default_factory=dict)  # name -> (type, StaticDef)
     cond_opt_unwraps: Dict[int, Type] = field(default_factory=dict)
     sizeof_types: Dict[int, Type] = field(default_factory=dict)
     flags: Dict[str, FlagsDefInfo] = field(default_factory=dict)
@@ -906,6 +907,10 @@ class TypeCheckResult:
     @property
     def consts(self) -> Dict[str, ConstDefInfo]:
         return self.typed_program.consts
+
+    @property
+    def statics(self) -> Dict[str, Tuple[Type, Any]]:
+        return self.typed_program.statics
 
     @property
     def cond_opt_unwraps(self) -> Dict[int, Type]:

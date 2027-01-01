@@ -164,6 +164,23 @@ class ConstDef(TopItem):
 
 
 @dataclass(frozen=True)
+class StaticDef(TopItem):
+    """Global variable: `[pub extern "C"] static [mut] NAME: Type [:= Expr]`.
+
+    `extern "C" static` without `pub` declares a variable defined elsewhere.
+    """
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    type_expr: TypeExpr
+    init: Optional[Expr]
+    span: SourceSpan
+    is_mut: bool = False
+    is_pub: bool = False
+    extern_c: bool = False
+
+
+@dataclass(frozen=True)
 class GenericParam(AstNode):
     """Generic type parameter `T[: Contract1 [+ Contract2]]` or const parameter `const N: usize`."""
 
@@ -1304,6 +1321,7 @@ __all__ = [
     "Field",
     "StructDef",
     "ConstDef",
+    "StaticDef",
     "GenericParam",
     "ContractMethod",
     "ContractDecl",

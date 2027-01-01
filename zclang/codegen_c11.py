@@ -3541,6 +3541,54 @@ class _C11Codegen:
             return f"ZC_TAG_{_mangle_ident(ic.enum_name)}_{_mangle_ident(ic.ctor_name)}"
         return None
 
+    def _emit_statics(self) -> None:
+        """Emit `static` globals with C storage and bind their names for function bodies."""
+        for name, (ty, item) in self.tc.statics.items():
+            external = item.extern_c
+            declared_elsewhere = external and not item.is_pub
+            c_name = name if external else f"zc_static_{_mangle_ident(name)}"
+            c_ty = self._c_val_type(ty)
+            words = []
+            if declared_elsewhere:
+                words.append("extern")
+            elif not external:
+                words.append("static ZC_MAYBE_UNUSED")
+            section = self._get_link_section_attr(item.attrs)
+            if section is not None and self.backend != "compcert":
+                # Data placed in a section is there to be found: keep it, and do not
+                # let the compiler raise its alignment and leave holes in the section.
+                elem = ty
+                while isinstance(elem, FixedArrayTy):
+                    elem = elem.elem
+                words.append(f"ZC_LINK_SECTION({_c_string_literal(section)})")
+                words.append(f"__attribute__((__used__, __aligned__(_Alignof({self._c_val_type(elem)}))))")
+            if not item.is_mut:
+                words.append("const")
+            init_c = ""
+            if item.init is not None:
+                value = (
+                    self._const_fixed_array_init_c(item.init, ty)
+                    if isinstance(ty, FixedArrayTy)
+                    else self._const_scalar_lit_c(item.init, ty)
+                )
+                if value is None:
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"initializer of `static {name}` is not supported yet",
+                        span=item.span,
+                    )
+                init_c = f" = {value}"
+            self._const_defs.append(" ".join([*words, c_ty, c_name]) + init_c + ";")
+            self._const_bindings[name] = _VarBinding(
+                zc_name=name,
+                c_name=c_name,
+                ty=ty,
+                mult=Mult.MANY,
+                storage=None,
+                is_mut=item.is_mut,
+                is_fixed_array_const=isinstance(ty, FixedArrayTy) and not item.is_mut,
+            )
+
     def _const_fixed_array_init_c(self, init_expr: Expr, ty: FixedArrayTy) -> Optional[str]:
         """Return C11 static-const initializer `{ .data = { ... } }` if `init_expr` is purely constant."""
         if not (is_scalar(ty.elem) or isinstance(ty.elem, FixedArrayTy)):
@@ -3636,6 +3684,8 @@ class _C11Codegen:
         for einfo in self.tc.enums.values():
             if einfo.underlying_type is None:
                 self._emit_enum_def(einfo)
+
+        self._emit_statics()
 
         # Emit top-level `const` fixed arrays and byte slices as file-scope `static const` data (0 ns runtime init)
         for cname, cinfo in self.tc.consts.items():
@@ -7846,7 +7896,8 @@ class _C11Codegen:
                     val = self._emit_expr(block.tail_expr, fbip_reuse=fbip_reuse)
                 if not expect_unit and not is_unit_or_void(tail_ty):
                     if self._block_exits_beyond(block, set()):
-                        self._emit_line(f"(void){val};")
+                        if val is not None:  # every path already left: no value to discard
+                            self._emit_line(f"(void){val};")
                     elif res_tmp is not None:
                         self._emit_line(f"{res_tmp} = {val};")
                     else:
