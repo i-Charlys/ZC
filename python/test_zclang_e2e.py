@@ -3585,7 +3585,7 @@ fn main() -> i32 {
 
     st := EvalCounter { calls: 0, next_val: 5 }
     wsum := 0
-    while (v := st.stream_next()) != 0 {
+    while (v := st.stream_next()) != 0 decreases(st.next_val) {
         wsum += v
     }
     cold if wsum != 15 => return 31
