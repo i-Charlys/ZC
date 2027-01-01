@@ -391,6 +391,41 @@ _WIRE_WRITE_INFO: Dict[str, Tuple[str, str, int]] = {
 }
 
 
+def _ast_children(node: object):
+    if isinstance(node, (tuple, list)):
+        return node
+    if is_dataclass(node):
+        return [getattr(node, f.name) for f in fields(node) if f.name != "span"]
+    return ()
+
+
+def _names_in(node: object, name: str) -> int:
+    """How many fields anywhere under `node` spell `name` (over-counts, never under-counts)."""
+    if isinstance(node, str):
+        return int(node == name)
+    return sum(_names_in(c, name) for c in _ast_children(node))
+
+
+def _assigns(node: object, name: str) -> bool:
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == name:
+        return True
+    return any(_assigns(c, name) for c in _ast_children(node))
+
+
+def _find_step(node: object, name: str) -> Optional[AssignStmt]:
+    """The `name += ...` under `node` that runs at most once per pass (not in a nested loop)."""
+    if isinstance(node, (WhileStmt, ForStmt, ForEachStmt, ParForStmt, ParReduceExpr, ClosureExpr)):
+        return None
+    if isinstance(node, AssignStmt):
+        tgt = node.target
+        return node if node.op == "+" and isinstance(tgt, IdentExpr) and tgt.name == name else None
+    for child in _ast_children(node):
+        found = _find_step(child, name)
+        if found is not None:
+            return found
+    return None
+
+
 @dataclass
 class _HoistedArrayInfo:
     """Loop-invariant hoisted contiguous pointer & bounds for an array variable."""
@@ -786,6 +821,7 @@ class _C11Codegen:
         self._hoisted_soa_fields: Dict[Tuple[str, str], _HoistedArrayInfo] = {}
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
         self._dynamic_hoist_depth: int = 0
+        self._bounded_counter_steps: Set[int] = set()
         self._guard_state: _GuardState = _GuardState()
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
@@ -6078,6 +6114,53 @@ class _C11Codegen:
     # Statements & Blocks
     # ------------------------------------------------------------------
 
+    def _literal_int(self, e: Expr) -> Optional[int]:
+        """An integer written out in the source (a named constant could be shadowed later)."""
+        inner = e.operand if isinstance(e, UnaryExpr) and e.op == "-" else e
+        return self._const_int_expr(e) if isinstance(inner, LitExpr) else None
+
+    def _mark_bounded_counters(self, block: Block) -> None:
+        """Record the `n += 1` steps that cannot overflow, so they need no check.
+
+        Shape: `n := K` then, as the next statement that names `n`, `for i in a..b` with
+        `K <= a`, whose body names `n` only in one `n += 1` (or `n += c ? 1 : 0`) outside
+        any nested loop. Then `n <= i` before the step, and `n + 1 <= b`.
+        """
+        start_of: Dict[str, int] = {}
+        for stmt in block.stmts:
+            if start_of:
+                for name, k in list(start_of.items()):
+                    if not _names_in(stmt, name):
+                        continue
+                    del start_of[name]
+                    if isinstance(stmt, ForStmt):
+                        self._mark_counter_loop(stmt, name, k)
+            if isinstance(stmt, LetStmt) and isinstance(stmt.bind, IdentBind) and stmt.init is not None:
+                k = self._literal_int(stmt.init)
+                if k is not None:
+                    start_of[stmt.bind.name] = k
+
+    def _mark_counter_loop(self, loop: ForStmt, name: str, k: int) -> None:
+        lo = self._literal_int(loop.start)
+        if loop.inclusive or loop.var == name or lo is None or k > lo:
+            return
+        ii = parse_int_prim_name(getattr(self.tc.type_of(loop.start), "name", ""))
+        if ii is None or not (ii[0] or ii[1] < 64):
+            return
+        if _names_in(loop.body, name) != 1 or _assigns(loop.body, loop.var):
+            return
+        step = _find_step(loop.body, name)
+        if step is None:
+            return
+        v = step.value
+        if isinstance(v, TernaryExpr):
+            arms = (self._literal_int(v.then_expr), self._literal_int(v.else_expr))
+            if not all(a in (0, 1) for a in arms):
+                return
+        elif self._literal_int(v) != 1:
+            return
+        self._bounded_counter_steps.add(id(step))
+
     def _emit_block_expr(
         self,
         block: Block,
@@ -6129,6 +6212,7 @@ class _C11Codegen:
             )
 
         res = res_tmp if res_tmp is not None else "0u"
+        self._mark_bounded_counters(block)
         try:
             blk_groups = self._fusion_groups_by_block.get(id(block), {})
             st_idx = 0
@@ -13580,7 +13664,13 @@ class _C11Codegen:
             expr_c = (
                 fast_divmod
                 if fast_divmod is not None
-                else self._emit_bin_c_expr(op, lhs_lval, rhs_val, lhs_ty)
+                else self._emit_bin_c_expr(
+                    op,
+                    lhs_lval,
+                    rhs_val,
+                    lhs_ty,
+                    no_ovf_proved=lhs_ty == I64_TY and id(stmt) in self._bounded_counter_steps,
+                )
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
             return
