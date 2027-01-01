@@ -148,6 +148,44 @@ fn main() -> i32 {
 }
 """)
 
+    def test_linear_value_and_conditional_code(self) -> None:
+        head = """
+linear struct Token { id: i64 }
+fn consume(t: Token) -> i64 {
+    v := t.id
+    drop(t)
+    v
+}
+"""
+        main = "fn main() -> i32 { if f(true) == 7i64 && f(false) == 7i64 { 0i32 } else { 1i32 } }\n"
+        self.runs(head + "fn f(c: bool) -> i64 { t := Token { id: 7i64 }\n c ? consume(t) : consume(t) }\n" + main)
+        for body in ("c ? consume(t) : 0i64", "ok := c && consume(t) > 0i64\n 7i64"):
+            self.rejected(head + "fn f(c: bool) -> i64 { t := Token { id: 7i64 }\n " + body + " }\n" + main, "E3005")
+
+    def test_wrapping_stride_is_not_a_disjointness_proof(self) -> None:
+        swap = "fn swap2(a: &i64, b: &i64) { t := a\n a = b\n b = t }\n"
+        self.rejected(swap + """
+fn main() -> i32 {
+    arr := [0i64; 4]
+    i: u64 := 12297829382473034411u64
+    swap2(&arr[3u64 *% i], &arr[3u64 *% 0u64 + 1u64])
+    0i32
+}
+""", "E2012")
+        self.runs(swap + """
+fn main() -> i32 {
+    arr := [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64]
+    i := 1i64
+    j := 0i64
+    swap2(&arr[3i64 * i], &arr[3i64 * j + 1i64])
+    u: u64 := 1u64
+    v: u64 := 2u64
+    swap2(&arr[2u64 * u], &arr[2u64 * v + 1u64])
+    if arr[3] != 2i64 || arr[5] != 3i64 { return 1i32 }
+    0i32
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()
