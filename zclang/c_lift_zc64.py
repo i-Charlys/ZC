@@ -397,7 +397,7 @@ class _Fn:
         self.pre: List[str] = []
         self.out: List[str] = []
         self.depth = 0
-        self.calls_pointer = False
+        self.unchecked = False  # something only `raw` allows, which the text may not show
         # The loops standing for C loops, `switch`es and `goto`s, innermost last:
         # `["loop", label once needed]`, `["switch", label]`, `["goto", label, C label, word]`.
         self.exits: List[list] = []
@@ -425,6 +425,7 @@ class _Fn:
             if src.base == "bool" and not src.ptr:
                 return f"{dst.base}({s})"
             if src.is_address:
+                self.unchecked = True
                 addr = f"({s} as u64)"
                 return addr if dst.base == "u64" else f"{dst.base}{addr}"
             return f"{dst.base}({s})"
@@ -443,6 +444,7 @@ class _Fn:
         if ty.base == "bool" and not ty.ptr:
             return s
         if ty.is_address:
+            self.unchecked = True
             return f"(({s} as u64) != 0u64)"
         return f"({s} != {_lit(0, ty)})"
 
@@ -729,6 +731,23 @@ class _Fn:
             return f"(ptr_add({self.cast(s, t, byte)}, {off}) as {t.zc()})"
         return f"ptr_add({s}, {off})"
 
+    def difference(self, ls: str, lt: Ty, rs: str, rt: Ty) -> Tuple[str, Ty, None]:
+        """`p - q` counts elements, as a `ptrdiff_t`; on `void *` it counts bytes."""
+        element = lt.deref()
+        if element.ptr or element.is_fnptr:
+            size = 8
+        elif element.base == "struct":
+            size = self.tr.aggregate(element.name).size
+        elif element.base == "void":
+            size = 1
+        else:
+            size = 1 if element.base == "bool" else _INT_BITS[element.base][0] // 8
+        a, b = self.cast(ls, lt, U64), self.cast(rs, rt, U64)
+        result = f"i64({a} -% {b})"
+        if size != 1:
+            result = f"({result} / {size}i64)"
+        return result, Ty("i64"), None
+
     def binop(self, e: CBinOp) -> Tuple[str, Ty, Optional[int]]:
         op = e.op
         if op in ("&&", "||"):
@@ -747,6 +766,10 @@ class _Fn:
         if lt.is_address or rt.is_address:
             if op == "+" and lt.ptr and not rt.is_address:
                 return self.offset(ls, lt, self.cast(rs, rt, U64, rl)), lt, None
+            if op == "+" and rt.ptr and not lt.is_address:
+                return self.offset(rs, rt, self.cast(ls, lt, U64, ll)), rt, None
+            if op == "-" and lt.ptr and rt.ptr and not lt.is_fnptr:
+                return self.difference(ls, lt, rs, rt)
             if op == "-" and lt.ptr and not rt.is_address:
                 return self.offset(ls, lt, f"(0u64 -% {self.cast(rs, rt, U64, rl)})"), lt, None
             raise ZC64Error(f"pointer operator `{op}` is not supported in `{self.fn.name}`")
@@ -1016,7 +1039,7 @@ class _Fn:
             s, t, _ = self.expr(callee)
             if not t.is_fnptr:
                 raise ZC64Error(f"call through a non function pointer in `{self.fn.name}`")
-            self.calls_pointer = True  # only allowed in `raw`, and a bare `f(x)` does not show it
+            self.unchecked = True  # a bare `f(x)` does not show that it is a pointer
             params, ret = list(t.params), t.ret or VOID
             head = s if re.fullmatch(r"\w+", s) else f"({s})"
         if len(params) != len(e.args):
@@ -1556,7 +1579,7 @@ class _Fn:
         words = [name for name in self.tr.externs]
         words += [g.name for g in self.tr.used_globals.values() if g.mutable]
         guarded = _RAW_ONLY + (rf"|\b(?:{'|'.join(map(re.escape, words))})\b" if words else "")
-        return self.calls_pointer or any(re.search(guarded, line) for line in body)
+        return self.unchecked or any(re.search(guarded, line) for line in body)
 
     def address(self, e: CExpr) -> str:
         """ZC pointer to the C lvalue `e`, for an asm operand that lives in memory."""
