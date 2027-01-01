@@ -22,16 +22,20 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "zcfs_print.h"
 #include "zcfs_rule.h"
 
 #define MIN_BLOCK (16 * 1024)
 #define MAX_BLOCK (256 * 1024)
 #define CUT_MASK 511u  /* a line in 512 ends a block, once it is long enough */
 #define THREADS 4
+#define MAX_RULES 60
+#define ZCFS_PRINT 0 /* the built-in view `fingerprint`, not a ZC rule */
 
 typedef struct {
     int64_t off, len;
     uint8_t hash[32];
+    Print print;
 } Block;
 
 typedef struct Input {
@@ -124,7 +128,10 @@ typedef struct View {
 /* Written so much at the end of a file, its blocks are answered at once. */
 #define EARLY (8 * 1024 * 1024)
 
-static const ZcfsRule *rules;
+static ZcfsRule rules[MAX_RULES + 2];
+static uint64_t powers[33]; /* of the store's secret */
+/* Bytes each rule has been given and has answered: what is worth preparing. */
+static uint64_t rule_in[MAX_RULES + 1], rule_out[MAX_RULES + 1];
 static char store[PATH_MAX], identity[64];
 static Input *inputs;
 static View *views;
@@ -187,6 +194,40 @@ static int64_t cut(const uint8_t *p, int64_t n, int at_end) {
     return at_end ? n : 0;
 }
 
+static void in_parallel(void *(*work)(void *), void *job, size_t items) {
+    pthread_t threads[THREADS];
+    int n = items < 2 ? 0 : THREADS;
+    for (int i = 0; i < n; i++) pthread_create(&threads[i], NULL, work, job);
+    if (!n) work(job);
+    for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
+}
+
+typedef struct {
+    int fd;
+    Block *blocks;
+    size_t next, end;
+    int failed;
+} Hashing;
+
+static void *hasher(void *arg) {
+    Hashing *job = arg;
+    uint8_t *buf = NULL;
+    for (;;) {
+        size_t i = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
+        if (i >= job->end) break;
+        Block *b = &job->blocks[i];
+        buf = realloc(buf, (size_t)b->len);
+        if (read_full(job->fd, buf, b->len, b->off) != b->len) {
+            job->failed = 1;
+            break;
+        }
+        SHA256(buf, (size_t)b->len, b->hash);
+        b->print = print_of(buf, (size_t)b->len, powers);
+    }
+    free(buf);
+    return NULL;
+}
+
 /* Cut and hash again what has changed since the input was last looked at. */
 static int refresh(Input *in) {
     char path[PATH_MAX];
@@ -211,6 +252,7 @@ static int refresh(Input *in) {
     Block *blocks = malloc(cap * sizeof *blocks);
     if (keep) memcpy(blocks, in->blocks, keep * sizeof *blocks);
     int64_t pos = keep < in->count ? in->blocks[keep].off : 0;
+    size_t fresh_end = keep; /* blocks[keep..fresh_end) are new */
     int64_t room = 4 * MAX_BLOCK, have = 0, at = 0; /* buf[at..have] is the file from pos */
     uint8_t *buf = malloc((size_t)room);
     while (pos < st.st_size) {
@@ -243,14 +285,20 @@ static int refresh(Input *in) {
         if (len <= 0) break; /* the file shrank under us */
         blocks[count].off = pos;
         blocks[count].len = len;
-        SHA256(buf + at, (size_t)len, blocks[count].hash);
         hashed_bytes += (uint64_t)len;
         count++;
+        fresh_end = count;
         pos += len;
         at += len;
     }
     free(buf);
+    Hashing job = {fd, blocks, keep, fresh_end, 0};
+    in_parallel(hasher, &job, fresh_end - keep);
     close(fd);
+    if (job.failed) { /* cut short while we were looking: look again next time */
+        free(blocks);
+        return -EIO;
+    }
     if (keep < in->fresh) in->fresh = keep;
     free(in->blocks);
     in->blocks = blocks;
@@ -334,6 +382,9 @@ static uint8_t *compute(const ZcfsRule *r, const Input *in, const Block *b, size
     cache_path(path, r, b->hash);
     snprintf(tmp, sizeof tmp, "%s.%lx", path, (unsigned long)pthread_self());
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ptrdiff_t n = r - rules;
+    __atomic_add_fetch(&rule_in[n], (uint64_t)b->len, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&rule_out[n], (uint64_t)*out_len, __ATOMIC_RELAXED);
     if (fd >= 0) {
         int whole = write(fd, out, *out_len) == (ssize_t)*out_len;
         close(fd);
@@ -425,18 +476,16 @@ static void *worker(void *arg) {
 /* Answer the blocks from `from` on that the cache does not have, in parallel. */
 static void answer_all(const ZcfsRule *r, const Input *in, size_t from) {
     Job job = {r, in, from};
-    pthread_t threads[THREADS];
-    int n = in->count - from < 2 ? 0 : THREADS;
-    for (int i = 0; i < n; i++) pthread_create(&threads[i], NULL, worker, &job);
-    if (!n) worker(&job);
-    for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
+    in_parallel(worker, &job, in->count - from);
 }
 
 /* Do the rules' work on what has arrived, before anyone asks. */
 static void ahead(Input *in) {
     if (refresh(in)) return;
+    /* Only answers much smaller than their input are worth storing unasked. */
     for (const ZcfsRule *r = rules; r->name; r++)
-        if (r->kind != ZCFS_BYTE) answer_all(r, in, in->fresh);
+        if (r->kind != ZCFS_BYTE && r->kind != ZCFS_PRINT && rule_out[r - rules] * 4 <= rule_in[r - rules])
+            answer_all(r, in, in->fresh);
     in->fresh = in->count;
     if (cache_bytes > cache_limit) bound_cache();
 }
@@ -491,6 +540,15 @@ static int build(View *v) {
     if (err) return err;
     if (v->version == v->in->version) return 0;
     const Input *in = v->in;
+    if (v->rule->kind == ZCFS_PRINT) {
+        Print all = {0, 1};
+        for (size_t i = 0; i < in->count; i++) all = print_join(all, in->blocks[i].print);
+        free(v->text);
+        v->text = malloc(64);
+        v->size = sprintf(v->text, "%016llx %lld\n", (unsigned long long)all.b, (long long)in->size);
+        v->version = in->version;
+        return 0;
+    }
     answer_all(v->rule, in, 0);
 
     if (v->rule->kind != ZCFS_COUNT) {
@@ -555,7 +613,7 @@ static int build(View *v) {
 static int64_t view_read(View *v, char *dst, int64_t size, int64_t off) {
     if (off >= v->size) return 0;
     if (size > v->size - off) size = v->size - off;
-    if (v->rule->kind == ZCFS_COUNT) {
+    if (v->rule->kind == ZCFS_COUNT || v->rule->kind == ZCFS_PRINT) {
         memcpy(dst, v->text + off, (size_t)size);
         return size;
     }
@@ -837,13 +895,35 @@ int main(int argc, char **argv) {
     if (argc != 5) return fprintf(stderr, "usage: zcfsd rules.so store identity mountpoint\n"), 2;
     void *lib = dlopen(argv[1], RTLD_NOW);
     if (!lib) return fprintf(stderr, "zcfs: %s\n", dlerror()), 1;
-    rules = dlsym(lib, "zcfs_rules");
-    if (!rules) return fprintf(stderr, "zcfs: no rules in %s\n", argv[1]), 1;
+    const ZcfsRule *loaded = dlsym(lib, "zcfs_rules");
+    if (!loaded) return fprintf(stderr, "zcfs: no rules in %s\n", argv[1]), 1;
+    int nrules = 0;
+    for (; loaded[nrules].name; nrules++) {
+        if (nrules == MAX_RULES) return fprintf(stderr, "zcfs: too many rules\n"), 1;
+        rules[nrules] = loaded[nrules];
+    }
+    rules[nrules] = (ZcfsRule){"fingerprint", ZCFS_PRINT, NULL};
     snprintf(store, sizeof store, "%s", argv[2]);
     snprintf(identity, sizeof identity, "%s", argv[3]);
     const char *mb = getenv("ZCFS_CACHE_MB");
     if (mb && atoll(mb) > 0) cache_limit = (int64_t)atoll(mb) << 20;
     bound_cache();
+    /* The fingerprint's r: drawn once for this store, never shown. */
+    char secret[PATH_MAX];
+    snprintf(secret, sizeof secret, "%s/secret", store);
+    uint64_t r = 0;
+    int fd = open(secret, O_RDONLY);
+    if (fd < 0 || read(fd, &r, sizeof r) != sizeof r) {
+        if (fd >= 0) close(fd);
+        int random = open("/dev/urandom", O_RDONLY);
+        if (random < 0 || read(random, &r, sizeof r) != sizeof r) return fprintf(stderr, "zcfs: no randomness\n"), 1;
+        close(random);
+        r = r % (PRINT_P - 2) + 2;
+        fd = open(secret, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || write(fd, &r, sizeof r) != sizeof r) return fprintf(stderr, "zcfs: cannot keep the secret\n"), 1;
+    }
+    close(fd);
+    print_powers(powers, r);
     static const struct fuse_operations ops = {
         .init = fs_init, .getattr = fs_getattr, .readdir = fs_readdir, .open = fs_open,
         .create = fs_create, .read = fs_read, .write = fs_write, .truncate = fs_truncate,

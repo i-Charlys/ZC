@@ -25,19 +25,20 @@ tr use one, so the first read is not a comparison of equals.
 
 | | tool writes a file | zcfs |
 | :-- | --: | --: |
-| copying the input in | 643 ms | 3746 ms |
-| errors (filter), first read | 1860 ms | 130 ms |
-| errors, after 20 bytes changed | 1869 ms | 129 ms |
-| count by status, first read | 2398 ms | 89 ms |
-| count by status, after 20 bytes changed | 2379 ms | 18 ms |
-| capitals (a byte rule), one page never read | 1249 ms | 3 ms |
-| capitals, the whole of it | 1249 ms | 623 ms |
-| reading again an unchanged result | 2 to 123 ms | 2 to 339 ms |
-| reading the input itself (FUSE alone) | 107 ms | 590 ms |
+| copying the input in | 687 ms | 2673 ms |
+| errors (filter), first read | 1849 ms | 125 ms |
+| errors, after 20 bytes changed | 1872 ms | 136 ms |
+| count by status, first read | 2397 ms | 80 ms |
+| count by status, after 20 bytes changed | 2380 ms | 17 ms |
+| fingerprint of the file after the change (`sha256sum`) | 700 ms | 3 ms |
+| capitals (a byte rule), one page never read | 1266 ms | 3 ms |
+| capitals, the whole of it | 1266 ms | 594 ms |
+| reading again an unchanged result | 2 to 114 ms | 2 to 321 ms |
+| reading the input itself (FUSE alone) | 110 ms | 596 ms |
 
 The work does not vanish: it is done while the file is written, which is why the
-copy takes 3 s longer and the first read is short. The reads after a change are
-timed once the daemon has done the write's work. The cache held 795 MB.
+copy takes 2 s longer and the first read is short. The reads after a change are
+timed once the daemon has done the write's work. The cache held 178 MB.
 
 Three things make limits of the first version useful:
 
@@ -45,14 +46,22 @@ Three things make limits of the first version useful:
   reading it again does not go through zcfs.
 - **Byte rules** (`fn(u8) -> u8`) keep the size, so nothing is computed until a
   page is asked for, and nothing is stored.
-- **Answers during the write.** Every 8 MiB appended, and at close, the other
-  rules run on the blocks that arrived.
+- **Answers during the write.** Every 8 MiB appended, and at close, the rules
+  whose answers stay under a quarter of their input run on what arrived.
+
+## Fingerprint
+
+`fingerprint/NAME` is a number made from the blocks' numbers without reading
+them (`zcfs_print.h`): the same bytes give the same number however they were cut.
+Its secret stays in the store, so two stores give different numbers. It tells
+contents apart by accident, not against someone who has seen fingerprints; the
+cache is named by SHA-256, not by it.
 
 ## Limits
 
 - A file changed in the store, not through the mount, is computed in full at the
   first `stat` or read of a view: `stat` needs the size.
-- Every rule runs on what is written, read or not.
+- Those rules run on everything written, read or not.
 - Write through `in/`. A change made straight in `store/in` is noticed by the
   file's size and dates, which is not a proof.
 - A rule that traps (overflow, index out of range) ends the mount.

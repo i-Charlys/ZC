@@ -40,6 +40,8 @@ for v in errors upper status; do eval cmd=\$$v; r=$v; [ $v = status ] && r=by_st
   t "$v: zcfs" "cat $m/$r/big.log"
   cmp "$m/$r/big.log" "$p/$v"
 done
+t "fingerprint: sha256sum the file" "sha256sum $p/big.log"
+t "fingerprint: zcfs" "cat $m/fingerprint/big.log"
 echo "== one line appended, then read again"
 for f in "$p/big.log" "$m/in/big.log"; do echo '2026-01-02T00:00:00.000 10.0.0.1 GET /appended 599 1' >> "$f"; done
 for v in errors status; do eval cmd=\$$v; r=$v; [ $v = status ] && r=by_status

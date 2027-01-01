@@ -84,6 +84,26 @@ for step in range(120):
 for name, d in (("empty.log", b""), ("one.log", b"a b c d 500 e"), ("long.log", b"x" * 700000 + b"\n a b c d 503\n"), ("bin.log", os.urandom(900000))):
     open(f"{mnt}/in/{name}", "wb").write(d)
     check(name, d, name)
+# The fingerprint: against its definition, and the same for the same bytes
+# whatever blocks they went through.
+def fingerprint(name):
+    text = open(f"{mnt}/fingerprint/{name}").read().split()
+    assert len(text) == 2, text
+    return int(text[0], 16), int(text[1])
+
+r, p = int.from_bytes(open(f"{store}/secret", "rb").read(), "little"), (1 << 61) - 1
+small = os.urandom(200000) + b"\n" + bytes(data[:300000]) + b"tail"
+open(f"{mnt}/in/print.log", "wb").write(small)
+want = 0
+for c in small:
+    want = (want * r + c + 1) % p
+assert fingerprint("print.log") == (want, len(small))
+open(f"{mnt}/in/copy.log", "wb").write(bytes(data))
+assert fingerprint("check.log") == fingerprint("copy.log") == fingerprint("check.log")
+with open(f"{mnt}/in/copy.log", "r+b") as f:
+    f.seek(len(data) // 2)
+    f.write(bytes([data[len(data) // 2] ^ 1]))
+assert fingerprint("check.log") != fingerprint("copy.log")
 print("all views match a full pass: 120 changes")
 subprocess.run(["fusermount3", "-u", mnt], check=True)
 daemon.wait()
