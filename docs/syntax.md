@@ -632,6 +632,26 @@ fn blink(id: i64, times: i64) {
 
 `blink_spawn(id, times)` adds a row, `blink_run()` runs until none is left (one blocking call for all of them), `blink_run_virtual()` does the same on a clock that jumps to the next deadline, and `blink_pending()` counts the rows left. Variables that live across a wait must be numbers or bools, with an explicit type. Waits go in the task itself, not in a function it calls.
 
+A task may receive values with `task_recv()`. It is accepted when the compiler can drop the task altogether, because the values can be counted in any order:
+
+```zc
+table Out [cap 1] { state One { totals: [i64; 8] } }
+
+#[task]
+fn source(id: i64, each: i64) {
+    sum: i64 := 0
+    for _ in 0..each {
+        v: i64 := task_recv()
+        sum += v
+    }
+    for r in Out.One {
+        r.totals[usize(id & 7)] += sum
+    }
+}
+```
+
+`source_spawn(id, each)` only counts the values expected, `source_send(id, v)` adds `v` into `Out` at once, and `source_pending()` is the number of values still expected. The totals are complete only when it is 0: that is the wall, and reading them earlier sees partial sums. A value is not checked against its own source's count. `zc file.zc --walls` says for each wait whether it is a wall, and why. A table column holds at most 64 bytes.
+
 ## 12. Toolchain CLI
 
 | Command | Purpose |

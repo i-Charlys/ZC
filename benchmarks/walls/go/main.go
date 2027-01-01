@@ -52,7 +52,7 @@ func main() {
 			lat[nlat.Add(1)-1] = uint32(now() - m.t)
 		}
 	}
-	var totals [64]atomic.Int64
+	var totals [8]atomic.Int64
 	var wg sync.WaitGroup // the wall
 	var send func(msg)
 
@@ -71,7 +71,7 @@ func main() {
 					sum += int64(m.val)
 					seen(m)
 				}
-				totals[s&63].Add(sum)
+				totals[s&7].Add(sum)
 				wg.Done()
 			}(s)
 		}
@@ -81,10 +81,10 @@ func main() {
 		ch := make(chan msg, 65536)
 		wg.Add(1)
 		go func() {
-			var local [64]int64
+			var local [8]int64
 			for range total {
 				m := <-ch
-				local[m.src&63] += int64(m.val)
+				local[m.src&7] += int64(m.val)
 				seen(m)
 			}
 			for g := range local {

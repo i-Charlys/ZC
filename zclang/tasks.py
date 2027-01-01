@@ -19,8 +19,21 @@ turns into a table with one row per started task (its parameters, its locals and
 Nothing else changes: the generated code is ordinary ZC and is checked as such.
 Waits are `task_sleep(ms)` and `task_readable(fd)`, written in the task itself.
 
+A task may instead receive values, with `task_recv()`. It is then accepted only
+when it can run with no row at all: each value is added where the total would
+have gone, as soon as it arrives, and the only wall left is the end.
+
+    for _ in 0..n {                   blink_send(id, value) adds the value
+        v: i64 := task_recv()    =>   straight into `Out.One.total`;
+        sum += v                      blink_pending() is the number of values
+    }                                 still expected.
+    for r in Out.One { r.total += sum }
+
+`walls(program)` says which waits are walls and which are not.
+
 // shortcut: one wait per statement, not inside `switch`, `for x in table` or
-// `defer`, and not in a called function; lift those when a program needs them.
+// `defer`, and not in a called function; a receiving task must have the shape
+// above. Keep a row per task for the other shapes when a program needs it.
 """
 
 from __future__ import annotations
@@ -30,9 +43,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from zclang.ast import (
     AssignStmt,
+    BinExpr,
     Block,
     BreakStmt,
     CallExpr,
+    CastExpr,
     ContinueStmt,
     ExprStmt,
     ExternBlock,
@@ -43,11 +58,13 @@ from zclang.ast import (
     IdentBind,
     IdentExpr,
     IfExpr,
+    IndexExpr,
     LetStmt,
     LitExpr,
     Program,
     ReturnStmt,
     TableDef,
+    UnaryExpr,
     WhileStmt,
 )
 from zclang.errors import SourceSpan, ZcError
@@ -450,6 +467,234 @@ def _lower(fn: FnDef, cap: int) -> List[Any]:
     return items
 
 
+_CASTS = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize")
+
+
+def _receives(node: Any) -> bool:
+    if isinstance(node, CallExpr) and isinstance(node.callee, IdentExpr) and node.callee.name == "task_recv":
+        return True
+    return any(_receives(c) for c in _children(node))
+
+
+def _pure(expr: Any, names: Tuple[str, ...], why: str) -> Any:
+    """`expr` if it is arithmetic on `names` and numbers only: same result in any order."""
+    if isinstance(expr, LitExpr) or (isinstance(expr, IdentExpr) and expr.name in names):
+        return expr
+    if isinstance(expr, BinExpr):
+        _pure(expr.left, names, why)
+        _pure(expr.right, names, why)
+        return expr
+    if isinstance(expr, UnaryExpr):
+        _pure(expr.operand, names, why)
+        return expr
+    if isinstance(expr, CastExpr):
+        _pure(expr.expr, names, why)
+        return expr
+    if (isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr) and expr.callee.name in _CASTS
+            and len(expr.args) == 1):
+        _pure(expr.args[0], names, why)
+        return expr
+    raise _fail(why, expr.span)
+
+
+def _put(node: Any, values: Dict[str, Any]) -> Any:
+    """Replace names by expressions."""
+    if isinstance(node, IdentExpr):
+        return values.get(node.name, node)
+    if isinstance(node, tuple):
+        return tuple(_put(c, values) for c in node)
+    if is_dataclass(node) and not isinstance(node, SourceSpan):
+        changed = {}
+        for f in fields(node):
+            if f.name == "span" or (f.name == "callee" and isinstance(getattr(node, "callee", None), IdentExpr)):
+                continue
+            old = getattr(node, f.name)
+            new = _put(old, values)
+            if new is not old and new != old:
+                changed[f.name] = new
+        return replace(node, **changed) if changed else node
+    return node
+
+
+class _Received:
+    """The shape of a task that can be replaced by deltas, or the reason it cannot."""
+
+    def __init__(self, fn: FnDef) -> None:
+        if not fn.params or getattr(fn.params[0].type_expr, "name", None) != "i64":
+            raise _fail("a receiving `#[task]` takes its address first: `(id: i64, ...)`", fn.span)
+        self.fn = fn
+        self.address = fn.params[0].name
+        params = tuple(p.name for p in fn.params)
+        stmts = list(fn.body.stmts)
+        if fn.body.tail_expr is not None:
+            stmts.append(ExprStmt(expr=fn.body.tail_expr, span=fn.body.tail_expr.span))
+        totals: List[str] = []
+        while stmts and isinstance(stmts[0], LetStmt):
+            st = stmts.pop(0)
+            if not (isinstance(st.bind, IdentBind) and getattr(st.type_expr, "name", None) == "i64"
+                    and isinstance(st.init, LitExpr) and st.init.value == 0):
+                raise _fail("wall: a total must start as `name: i64 := 0`", st.span)
+            totals.append(st.bind.name)
+        if not stmts or not isinstance(stmts[0], ForStmt):
+            raise _fail("wall: a receiving task is its totals, one `for` that receives, then the additions", fn.span)
+        loop = stmts.pop(0)
+        if not (isinstance(loop.start, LitExpr) and loop.start.value == 0 and not loop.inclusive):
+            raise _fail("wall: write the receiving loop as `for _ in 0..n`", loop.span)
+        self.count = _pure(loop.end, params, "wall: the number of values must come from the parameters")
+        body = list(loop.body.stmts)
+        if loop.body.tail_expr is not None:
+            body.append(ExprStmt(expr=loop.body.tail_expr, span=loop.body.tail_expr.span))
+        first = body.pop(0) if body else None
+        if not (isinstance(first, LetStmt) and isinstance(first.bind, IdentBind)
+                and getattr(first.type_expr, "name", None) == "i64" and isinstance(first.init, CallExpr)
+                and getattr(first.init.callee, "name", None) == "task_recv" and not first.init.args):
+            raise _fail("wall: the loop must start with `v: i64 := task_recv()`", loop.span)
+        self.value = first.bind.name
+        adds: Dict[str, Any] = {}
+        for st in body:
+            if not (isinstance(st, AssignStmt) and st.op == "+" and isinstance(st.target, IdentExpr)
+                    and st.target.name in totals and st.target.name not in adds):
+                raise _fail(
+                    "wall: something other than `total += ...` happens to a value, so it cannot be "
+                    "counted in any order", st.span,
+                )
+            adds[st.target.name] = _pure(
+                st.value, (self.value, self.address),
+                "wall: what is added must come from the value and the address alone",
+            )
+        # (the `for x in Table.State { x.column += total }` that follow)
+        self.outputs: List[Tuple[ForEachStmt, AssignStmt, str]] = []
+        for st in stmts:
+            inner: List[Any] = []
+            if isinstance(st, ForEachStmt):
+                inner = list(st.body.stmts)
+                if st.body.tail_expr is not None:
+                    inner.append(ExprStmt(expr=st.body.tail_expr, span=st.body.tail_expr.span))
+            add = inner[0] if len(inner) == 1 else None
+            if not (isinstance(add, AssignStmt) and add.op == "+" and isinstance(add.value, IdentExpr)
+                    and add.value.name in adds):
+                raise _fail(
+                    "wall: a total is used for something else than `for x in T.S { x.column += total }`",
+                    st.span,
+                )
+            place = add.target
+            if isinstance(place, IndexExpr):
+                _pure(place.index, (self.address,), "wall: where a total goes must come from the address alone")
+                place = place.target
+            if not (isinstance(place, FieldExpr) and getattr(place.target, "name", None) == st.var):
+                raise _fail("wall: a total must be added to a column of the row", add.span)
+            self.outputs.append((st, add, add.value.name))
+        if sorted(name for _, _, name in self.outputs) != sorted(adds):
+            raise _fail("wall: every total must be added to a table exactly once", fn.span)
+        self.adds = adds
+
+
+def _lower_received(fn: FnDef) -> List[Any]:
+    shape = _Received(fn)
+    holes: List[Any] = []
+
+    def hole(node: Any, kind: str = "expr") -> str:
+        holes.append(node)
+        return f"zc__{kind}({len(holes) - 1})"
+
+    n = fn.name
+    count = hole(shape.count)
+    address = IdentExpr(name="zc_id", span=fn.span)
+    value = IdentExpr(name="zc_value", span=fn.span)
+    deltas = []
+    for loop, add, total in shape.outputs:
+        delta = _put(shape.adds[total], {shape.value: value, shape.address: address})
+        target = add.target
+        if isinstance(target, IndexExpr):
+            target = replace(target, index=_put(target.index, {shape.address: address}))
+        new = replace(add, target=target, value=delta)
+        deltas.append(replace(loop, body=replace(loop.body, stmts=(new,), tail_expr=None)))
+    source = f"""
+table {n}__wall [cap 1] {{
+state One {{
+left: i64
+}}
+}}
+
+fn {n}_spawn() {{
+if {n}__wall.One.count() == 0 {{
+_ := {n}__wall.spawn_One(0)
+}}
+for zc_w in {n}__wall.One {{
+zc_w.left += {count}
+}}
+}}
+
+fn {n}_send(zc_id: i64, zc_value: i64) {{
+for zc_w in {n}__wall.One {{
+assert(zc_w.left > 0, "a value nobody waits for")
+zc_w.left -= 1
+}}
+{hole(tuple(deltas), "stmts")}
+}}
+
+fn {n}_pending() -> i64 {{
+zc_left: i64 := 0
+for zc_w in {n}__wall.One {{
+zc_left = zc_w.left
+}}
+zc_left
+}}
+"""
+    items = []
+    for item in parse_source(source, filename=f"<task {n}>").items:
+        item = _fill(item, holes)
+        if isinstance(item, FnDef):
+            if item.name == f"{n}_spawn":
+                item = replace(item, params=fn.params)
+            item = replace(item, attrs=tuple(a for a in fn.attrs if a.name != "task"), is_pub=fn.is_pub)
+        items.append(replace(item, span=fn.span))
+    return items
+
+
+def walls(prog: Program) -> List[str]:
+    """One line per wait of each `#[task]`: is it a wall, and why. Doubt means wall."""
+    out: List[str] = []
+    waits = found = 0
+    for fn in prog.items:
+        if not isinstance(fn, FnDef) or _capacity(fn) is None:
+            continue
+
+        def at(span: SourceSpan) -> str:
+            return f"{span.file}:{span.start_line}: {fn.name}:"
+
+        if _receives(fn.body):
+            waits += 1
+            try:
+                shape = _Received(fn)
+            except ZcError as err:
+                found += 1
+                d = err.diagnostics[0]
+                out.append(f"{at(d.span)} {d.message}")
+                continue
+            out.append(f"{at(fn.span)} not a wall: `task_recv` values are added as they arrive, in any order")
+            found += 1
+            where = ", ".join(
+                f"{loop.iterable.target.name}.{loop.iterable.field}" for loop, _, _ in shape.outputs
+            )
+            out.append(f"{at(fn.span)} wall: the end. {where} is complete only when {fn.name}_pending() == 0")
+            continue
+
+        def visit(node: Any) -> None:
+            nonlocal waits, found
+            kind = _wait_of(node)
+            if kind:
+                waits, found = waits + 1, found + 1
+                what = "time" if kind == "task_sleep" else "a descriptor"
+                out.append(f"{at(node.span)} wall: the task stops here for {what}")
+            for c in _children(node):
+                visit(c)
+
+        visit(fn.body)
+    out.append(f"{waits} wait(s) written, {found} wall(s); waits outside `#[task]` are not examined")
+    return out
+
+
 def lower_tasks(prog: Program) -> Program:
     """Replace every `#[task]` function by its table, view and driver functions."""
     tasks = [(it, _capacity(it)) for it in prog.items if isinstance(it, FnDef)]
@@ -466,5 +711,8 @@ def lower_tasks(prog: Program) -> Program:
     items: List[Any] = [replace(clock, cimport_header="zc_task.h")]
     for it in prog.items:
         cap = caps.get(id(it))
-        items.extend(_lower(it, cap) if cap is not None else (it,))
+        if cap is None:
+            items.append(it)
+        else:
+            items.extend(_lower_received(it) if _receives(it.body) else _lower(it, cap))
     return replace(prog, items=tuple(items), cimport_headers=(*prog.cimport_headers, "zc_task.h"))

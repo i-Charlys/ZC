@@ -39,7 +39,7 @@ static inline uint64_t w_now(void) {
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
-static uint32_t w_spin;
+static uint32_t w_spin, w_batch;
 
 static inline void w_relax(void) {
 #if defined(__x86_64__)
@@ -91,6 +91,7 @@ static inline void w_open(void) {
     w_each = (uint32_t)w_env("W_EACH", 400);
     w_interval = (uint64_t)w_env("W_INTERVAL", 0);
     w_spin = (uint32_t)w_env("W_SPIN", 1000);
+    w_batch = (uint32_t)w_env("W_BATCH", 1); /* values worth waiting (a moment) for */
     w_total = (uint64_t)w_sources * w_each;
     w_order = malloc(w_total * sizeof *w_order);
     w_lat = malloc((w_total / W_SAMPLE + 2) * sizeof *w_lat);
@@ -113,7 +114,7 @@ static inline int64_t w_take(void) {
     atomic_store_explicit(&w_tail, w_from, memory_order_release);
     for (uint32_t tries = 0;; tries++) {
         uint32_t head = atomic_load_explicit(&w_head, memory_order_acquire);
-        if (head == w_from && tries < w_spin) { /* Go and Tokio also spin before sleeping */
+        if (head - w_from < w_batch && tries < w_spin) { /* let a batch build up */ /* Go and Tokio also spin before sleeping */
             w_relax();
             continue;
         }
@@ -137,7 +138,8 @@ static inline void w_seen(int64_t i) {
     if (t) w_lat[w_nlat++] = (uint32_t)(w_now() - t);
 }
 static inline int64_t w_expected(void) { return (int64_t)w_total; }
-static inline int64_t w_count(void) { return (int64_t)w_sources; }
+static inline int64_t w_count(void) { return w_env("W_SOURCES", 10000); }
+static inline int64_t w_per_source(void) { return w_env("W_EACH", 400); }
 
 static int w_cmp(const void *a, const void *b) {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;

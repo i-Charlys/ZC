@@ -14,7 +14,7 @@ struct Msg {
 }
 
 struct Shared {
-    totals: [AtomicI64; 64],
+    totals: [AtomicI64; 8],
     lat: Vec<AtomicU32>,
     nlat: AtomicU64,
     base: Instant,
@@ -80,7 +80,7 @@ fn main() {
                     sum += m.val as i64;
                     s.seen(m);
                 }
-                s.totals[src & 63].fetch_add(sum, Relaxed);
+                s.totals[src & 7].fetch_add(sum, Relaxed);
             }));
         }
     } else {
@@ -88,13 +88,13 @@ fn main() {
         fan_in = Some(tx);
         let s = s.clone();
         handles.push(rt.spawn(async move {
-            let mut local = [0i64; 64];
+            let mut local = [0i64; 8];
             let mut left = total;
             let mut batch = Vec::with_capacity(65536);
             while left > 0 {
                 left -= rx.recv_many(&mut batch, 65536).await;
                 for m in batch.drain(..) {
-                    local[(m.src & 63) as usize] += m.val as i64;
+                    local[(m.src & 7) as usize] += m.val as i64;
                     s.seen(m);
                 }
             }

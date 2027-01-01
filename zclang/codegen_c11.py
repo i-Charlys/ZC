@@ -13227,6 +13227,8 @@ class _C11Codegen:
             return self._var_ptr_expr(vb), None
 
         if isinstance(target, FieldExpr):
+            if isinstance(self.tc.type_of(target.target), RowViewTy):
+                return f"(&{self._emit_lvalue(target)})", None
             if isinstance(target.target, IndexExpr):
                 arr_ty = self.tc.type_of(target.target.target)
                 if self._soa_struct_of(arr_ty) is not None:
@@ -14004,6 +14006,8 @@ class _C11Codegen:
             if ic_f is not None:
                 return self._emit_nullary_ctor(ic_f.enum_name, ic_f.ctor_name, ic_f.is_option, expr, fbip_reuse)
             recv_ty = self.tc.type_of(expr.target)
+            if isinstance(recv_ty, RowViewTy):
+                return isinstance(self.tc.type_of(expr), FixedArrayTy)
             if isinstance(recv_ty, StructTy):
                 sinfo = self.tc.structs.get(recv_ty.name)
                 if sinfo is not None and sinfo.layout == "packed":
@@ -14023,6 +14027,12 @@ class _C11Codegen:
             assert vb is not None
             return f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
         if isinstance(target, FieldExpr):
+            rty = self.tc.type_of(target.target)
+            if isinstance(rty, RowViewTy) and isinstance(self.tc.type_of(target), FixedArrayTy):
+                rv = self._emit_expr(target.target)
+                cid = self._table_col_ids[(rty.table_name, rty.state_name, target.field)]
+                tm = _mangle_ident(rty.table_name)
+                return f"(*zc_tbl_{tm}_ref_col_{cid}(({rv}).tbl, ({rv}).state, ({rv}).dense_idx))"
             if isinstance(target.target, (IdentExpr, FieldExpr, IndexExpr)):
                 base = self._emit_lvalue(target.target)
             else:
@@ -20523,6 +20533,12 @@ class _C11Codegen:
                     k = (col.name, col.ty)
                     if k not in key_to_cid:
                         esz = max(1, c_size_estimate(col.ty, self.tc.enums, self.tc.structs))
+                        if esz > 64:  # ZC_TABLE_MAX_ELEM_BYTES in zc_table_state.h
+                            raise ZcError.single(
+                                code="E2001",
+                                message=f"column `{tname}.{col.name}` takes {esz} bytes; a table column holds at most 64",
+                                span=tinfo.ast_node.span,
+                            )
                         eal = max(1, c_align_of(col.ty, self.tc.enums, self.tc.structs))
                         key_to_cid[k] = len(unified)
                         unified.append((col.name, col.ty, esz, eal))
@@ -20682,6 +20698,13 @@ class _C11Codegen:
                     f"    (void)zc_table_set_dense_col(tbl, st, {cid}u, di, &v);"
                 )
                 defs.append("}")
+                if isinstance(cty, FixedArrayTy):
+                    # Element access to an array column, without copying the array.
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED {c_ty} *zc_tbl_{tm}_ref_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                    )
+                    defs.append(f"    return ({c_ty} *)(void *)(zc_table_col_bytes_ptr(tbl, st, {cid}u) + (size_t)di * sizeof({c_ty}));")
+                    defs.append("}")
             defs.append("")
 
             # Table init helper

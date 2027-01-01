@@ -13,6 +13,8 @@ sys.path.insert(0, str(ROOT))
 
 from zclang.driver import compile_source  # noqa: E402
 from zclang.errors import ZcError  # noqa: E402
+from zclang.parser import parse_source  # noqa: E402
+from zclang.tasks import walls  # noqa: E402
 
 PRELUDE = """
 extern "C" {
@@ -74,7 +76,54 @@ fn main() -> i32 {
 }
 """
 
+# Values for 5 sources, 4 each, fed in a scrambled order: no row per source is
+# built, and the totals are those of the per-source program.
+RECEIVE = PRELUDE + """
+table Out [cap 1] { state One { totals: [i64; 2] } }
+
+#[task]
+fn source(id: i64, each: i64) {
+    sum: i64 := 0
+    for _ in 0..each {
+        v: i64 := task_recv()
+        sum += v * 10 + id
+    }
+    for r in Out.One {
+        r.totals[usize(id & 1)] += sum
+    }
+}
+
+fn main() -> i32 {
+    _ := Out.spawn_One([0; 2])
+    for id in 0..5 { source_spawn(id, 4) }
+    check(source_pending() == 20)
+    for m in 0..20 {
+        slot := (m * 7) % 20
+        source_send(slot / 4, slot % 4)
+    }
+    check(source_pending() == 0)
+    for r in Out.One {
+        check(r.totals[0] == 3 * 60 + 4 * (0 + 2 + 4))
+        check(r.totals[1] == 2 * 60 + 4 * (1 + 3))
+    }
+    0
+}
+"""
+
+
+def receiving(loop: str, after: str = "for r in Out.One { r.total += sum }") -> str:
+    return (
+        "table Out [cap 1] { state One { total: i64 } }\n"
+        "#[task]\nfn s(id: i64, each: i64) {\n    sum: i64 := 0\n    for _ in 0..each {\n"
+        f"        v: i64 := task_recv()\n        {loop}\n    }}\n    {after}\n}}\n"
+    )
+
+
 REJECTED = {
+    "a decision on one value": receiving("if v > 0 { sum += v }"),
+    "a total that depends on the order": receiving("sum += v - sum"),
+    "a delta that needs another parameter": receiving("sum += v * each"),
+    "a total overwritten, not added": receiving("sum += v", "for r in Out.One { r.total = sum }"),
     "a returned value": "#[task]\nfn t() -> i64 {\n    task_sleep(1)\n    return 1\n}\n",
     "a wait used as a value": "#[task]\nfn t() { x: i64 := task_sleep(1) }\n",
     "an array kept across a wait": "#[task]\nfn t() {\n    a: [i64; 4] := [0; 4]\n    task_sleep(1)\n}\n",
@@ -93,13 +142,20 @@ def main() -> int:
         build(CONTROL_FLOW, exe)
         run = subprocess.run([str(exe)], input="A", capture_output=True, text=True, timeout=30)
         assert run.returncode == 0, f"task program failed: rc={run.returncode} {run.stderr}"
+        build(RECEIVE, exe)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0, f"receiving program failed: rc={run.returncode} {run.stderr}"
+        listed = "\n".join(walls(parse_source(RECEIVE, filename="t.zc")))
+        assert "not a wall" in listed and "1 wait(s) written, 1 wall(s)" in listed, listed
+        blocked = "\n".join(walls(parse_source(REJECTED["a decision on one value"], filename="t.zc")))
+        assert "wall: something other than" in blocked, blocked
         for what, src in REJECTED.items():
             try:
                 rc, _, _, _ = compile_source(src + "fn main() -> i32 { 0 }\n", filename="t.zc", check_only=True)
             except ZcError:
                 continue
             assert rc != 0, f"accepted {what}"
-    print("OK tasks: control flow on two clocks, a descriptor wait, 4 rejections")
+    print(f"OK tasks: two clocks, a descriptor wait, received values as deltas, {len(REJECTED)} rejections")
     return 0
 
 
