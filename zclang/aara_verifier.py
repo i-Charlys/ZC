@@ -1739,6 +1739,7 @@ class _AaraVerifier:
         self.tc = tc
         self.qr = qr
         self.elided_let_ids: Set[int] = set(elided_let_ids) if elided_let_ids else set()
+        self._proved_clauses: Optional[Set[int]] = None
         self.fn_defs: Dict[str, FnDef] = {}
         for item in prog.items:
             if isinstance(item, FnDef):
@@ -4489,6 +4490,15 @@ class _FnBodyWalker:
             self.pos_vars |= (preserved_pos & mut_outer)
             self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
         if variant is None:
+            # A written `decreases` that the contract verifier proved is a termination
+            # proof. It gives no iteration count, so the body must not grow memory.
+            if (
+                zero_net_body
+                and stmt.decreases is not None
+                and not self._block_has_rec_call(stmt.body)
+                and self._loop_clauses_proved(stmt)
+            ):
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if (
                 stmt.cond_inits
                 and all(nv.is_zero() for nv in t_body.net_vecs)
@@ -4533,6 +4543,14 @@ class _FnBodyWalker:
         if not nets:
             nets = [_SymPoly.zero()]
         return t_cond.seq(_SymTrace(_dedup_polys(hwms), _dedup_polys(nets)))
+
+    def _loop_clauses_proved(self, stmt: WhileStmt) -> bool:
+        """True iff `decreases` and every `invariant` of this loop are statically proved."""
+        if self.v._proved_clauses is None:
+            from zclang.contract_verifier import verify_contracts
+
+            self.v._proved_clauses = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
+        return all(id(e) in self.v._proved_clauses for e in (stmt.decreases, *stmt.invariants))
 
     @staticmethod
     def _collect_assigned_vars(block: Block) -> Set[str]:
