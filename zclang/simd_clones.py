@@ -15,6 +15,7 @@ from dataclasses import fields, is_dataclass
 from typing import Any, Iterator, List, Optional, Sequence
 
 from zclang.ast import (
+    AssignStmt,
     BreakStmt,
     CallExpr,
     FieldExpr,
@@ -23,6 +24,7 @@ from zclang.ast import (
     IdentExpr,
     IndexExpr,
     ParForStmt,
+    RawBlockExpr,
     SourceSpan,
     WhileStmt,
 )
@@ -76,6 +78,15 @@ def _walks_an_array(loop: ForStmt) -> bool:
             return False
         indexes = indexes or isinstance(node, IndexExpr)
     return indexes
+
+
+def may_evaluate_twice(body: Any) -> bool:
+    """Whether running `body` a second time gives the same value and does nothing else."""
+    return not any(
+        isinstance(node, (AssignStmt, WhileStmt, ForStmt, ParForStmt, RawBlockExpr))
+        or (isinstance(node, CallExpr) and not _is_conversion(node))
+        for node in _nodes(body)
+    )
 
 
 def loop_length_param(fdef: FnDef) -> Optional[tuple]:

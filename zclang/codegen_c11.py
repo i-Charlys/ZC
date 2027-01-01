@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
-from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param
+from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param, may_evaluate_twice
 from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address
 from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
@@ -19717,10 +19717,10 @@ class _C11Codegen:
                         }
                     )
 
-        def _emit_red_body_loop() -> None:
+        def _emit_red_body_range(lo_c: str, hi_c: str, combine: Callable[[str, str], str]) -> None:
             iter_c = self._fresh_c_var("zc_iter")
             var_c = self._fresh_c_var(expr.var)
-            self._emit_line(f"for (int64_t {iter_c} = zc_lo; {iter_c} < zc_hi; ++{iter_c}) {{")
+            self._emit_line(f"for (int64_t {iter_c} = {lo_c}; {iter_c} < {hi_c}; ++{iter_c}) {{")
             self._indent += 1
             self._push_scope()
             self._emit_line(f"{idx_c_ty} {var_c} = ({idx_c_ty}){iter_c};")
@@ -19743,9 +19743,43 @@ class _C11Codegen:
             self._loop_var_ranges = saved_lr
             val_tmp = self._fresh_tmp("rval")
             self._emit_line(f"{c_ty} {val_tmp} = ({c_ty})({body_val});")
-            self._emit_line(combine_fn(acc_c, val_tmp))
+            self._emit_line(combine(acc_c, val_tmp))
             self._contracted_temp_scalars = saved_ct
             self._pop_scope(emit_cleanup=True)
+            self._indent -= 1
+            self._emit_line("}")
+
+        # A checked i64 sum cannot use vector registers. When the body may run twice, sum a
+        # block without tests: it cannot overflow if the total so far is within 2**62 and
+        # every term within 2**52. Otherwise redo the block with a test on each addition.
+        block_sum = (
+            expr.op == "+" and res_ty.name == "i64" and prelude is None and may_evaluate_twice(expr.body)
+        )
+
+        def _emit_red_body_loop() -> None:
+            if not block_sum:
+                _emit_red_body_range("zc_lo", "zc_hi", combine_fn)
+                return
+            blk, end, wsum, mag = (self._fresh_tmp(n) for n in ("blk", "blk_end", "wsum", "mag"))
+            self._emit_line(f"for (int64_t {blk} = zc_lo, {end}; {blk} < zc_hi; {blk} = {end}) {{")
+            self._indent += 1
+            self._emit_line(f"{end} = zc_hi - {blk} > 1024 ? {blk} + 1024 : zc_hi;")
+            self._emit_line(f"uint64_t {wsum} = 0u, {mag} = 0u;")
+            _emit_red_body_range(
+                blk,
+                end,
+                lambda _a, v: f"{wsum} += (uint64_t){v}; {mag} |= (uint64_t){v} + (UINT64_C(1) << 52);",
+            )
+            self._emit_line(
+                f"if (ZC_RT_LIKELY({mag} < (UINT64_C(1) << 53) && "
+                f"(uint64_t){acc_c} + (UINT64_C(1) << 62) < (UINT64_C(1) << 63))) {{"
+            )
+            self._emit_line(f"    {acc_c} = (int64_t)((uint64_t){acc_c} + {wsum});")
+            self._emit_line("} else {")
+            self._indent += 1
+            _emit_red_body_range(blk, end, combine_fn)
+            self._indent -= 1
+            self._emit_line("}")
             self._indent -= 1
             self._emit_line("}")
 
