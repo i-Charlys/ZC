@@ -3118,11 +3118,11 @@ class Parser:
         self._advance()  # contextual `reduce`
         self._expect(TokenKind.LPAREN, "expected `(` after `par reduce`")
         op_tok = self._cur()
-        if op_tok.kind == TokenKind.PLUS:
-            op_str = "+"
+        if op_tok.kind in (TokenKind.PLUS, TokenKind.PLUS_PERCENT):
+            op_str = op_tok.lexeme
             self._advance()
-        elif op_tok.kind == TokenKind.STAR:
-            op_str = "*"
+        elif op_tok.kind in (TokenKind.STAR, TokenKind.STAR_PERCENT):
+            op_str = op_tok.lexeme
             self._advance()
         elif op_tok.kind == TokenKind.CARET:
             op_str = "^"
@@ -3134,7 +3134,7 @@ class Parser:
             raise ZcError.single(
                 code="E1005",
                 message=(
-                    "expected associative reduction operator (`+`, `*`, `^`, `min`, or `max`) "
+                    "expected associative reduction operator (`+`, `*`, `+%`, `*%`, `^`, `min`, or `max`) "
                     f"inside `par reduce(...)`, found `{op_tok.lexeme or op_tok.kind.value}`"
                 ),
                 span=op_tok.span,
