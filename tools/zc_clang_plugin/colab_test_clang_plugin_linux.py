@@ -82,7 +82,7 @@ print(f"Built zc_clang_plugin.so v2 ({plugin_bytes} B) in {plugin_build_sec}s | 
 
 # 4. Differential test & live A/B benchmark: plain clang -O3 -D_FORTIFY_SOURCE=3 -pthread
 #    vs zc-clang-cc -O3 -D_FORTIFY_SOURCE=3 -pthread across ALL 4 POSIX families:
-#    pipe, sound multi-fork (PidVar), socketpair(AF_UNIX), and elided pthread_mutex_t.
+#    pipe, real fork, socketpair(AF_UNIX), and elided pthread_mutex_t.
 local_hdr = work / "local_helper.h"
 local_hdr.write_text("#ifndef LOCAL_HELPER_H\n#define LOCAL_HELPER_H\n#define ZC_LOCAL_MUL 3\n#endif\n", encoding="utf-8")
 
@@ -146,7 +146,25 @@ int pipe_escaped_test(void) {
     return 7;
 }
 
-/* Sound multi-fork in the SAME function: p1 is isolated, p2 escapes via execve. */
+/* The child inherits the descriptors, not the memory: this must stay a real pipe. */
+int pipe_fork_test(void) {
+    int fds[2];
+    char c = 0;
+    int st = 0;
+    if (pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (write(fds[1], "x", 1) != 1) _exit(1);
+        _exit(0);
+    }
+    waitpid(pid, &st, 0);
+    if (read(fds[0], &c, 1) != 1) return -2;
+    close(fds[0]);
+    close(fds[1]);
+    return c;
+}
+
+/* fork() is never rewritten: both children are real processes. */
 int fork_multi_test(int x, int run_esc) {
     int esc_rc = 0;
     if (run_esc) {
@@ -221,7 +239,7 @@ int mutex_escaped_test(void) {
 }
 
 int main(void) {
-    int esc_p = pipe_escaped_test();
+    int esc_p = pipe_escaped_test() + pipe_fork_test() - 'x';
     int esc_s = sockpair_escaped_test();
     int esc_m = mutex_escaped_test();
     int esc_f = fork_multi_test(14, 1);
@@ -308,15 +326,15 @@ cc_events = [json.loads(ln) for ln in cc_log.read_text(encoding="utf-8").splitli
 assert cc_events and cc_events[0]["status"] == "rewritten_zc", f"Unexpected status: {cc_events}"
 pstats = cc_events[0]["plugin"]
 assert pstats["posix_pipes_proved"] == 1 and pstats["posix_pipes_rewritten"] == 1, f"pipe stats: {pstats}"
-assert pstats["posix_pipes_fallback"] == 1, f"pipe fb stats: {pstats}"
-assert pstats["posix_forks_proved"] == 1 and pstats["posix_forks_rewritten"] == 1, f"fork stats: {pstats}"
-assert pstats["posix_forks_fallback"] == 1, f"fork fb stats: {pstats}"
+assert pstats["posix_pipes_fallback"] == 2, f"pipe fb stats: {pstats}"
+assert pstats["posix_forks_proved"] == 0 and pstats["posix_forks_rewritten"] == 0, f"fork stats: {pstats}"
+assert pstats["posix_forks_fallback"] == 3, f"fork fb stats: {pstats}"
 assert pstats["posix_sockpairs_proved"] == 1 and pstats["posix_sockpairs_rewritten"] == 1, f"sockpair stats: {pstats}"
 assert pstats["posix_sockpairs_fallback"] == 1, f"sockpair fb stats: {pstats}"
 assert pstats["posix_mutexes_proved"] == 1 and pstats["posix_mutexes_rewritten"] == 1, f"mutex stats: {pstats}"
 assert pstats["posix_mutexes_fallback"] == 1, f"mutex fb stats: {pstats}"
 assert pstats.get("noinstr_skipped", 0) >= 1, f"noinstr was not skipped: {pstats}"
-print("ALL 4 POSIX FAMILIES + SOUND MULTI-FORK + FORTIFY=3 + NOINSTR + WP,-MMD .D OK!", flush=True)
+print("3 POSIX FAMILIES + REAL FORK + FORTIFY=3 + NOINSTR + WP,-MMD .D OK!", flush=True)
 
 # 5a. Test automatic extern "C" fallback (forced)
 fb_log = Path("/tmp/zc_clang_cc_fb.jsonl")
