@@ -3385,11 +3385,13 @@ fn main() -> i64 {
             }
         }
     }
-    let o_ok = match try_option_chain(true, true) {
+    let present = true;
+    let absent = false;
+    let o_ok = match try_option_chain(present, present) {
         Some(v) => v,
         None => -1,
     };
-    let o_no = match try_option_chain(true, false) {
+    let o_no = match try_option_chain(present, absent) {
         Some(v) => v,
         None => 7,
     };
@@ -5461,8 +5463,8 @@ fn main() -> i64 {
         name="qtt_erased_runtime_use",
         source="""
 fn main() -> i64 {
-    let erased ghost: i64 = 42;
-    ghost + 1
+    let erased hidden: i64 = 42;
+    hidden + 1
 }
 """,
         expected_exit=4,
@@ -7587,7 +7589,8 @@ fn main() -> i32 {
     }
     acc := 0i64
     for i in 0..13 {
-        acc = acc * 31 + i64(p[i].x * 100000.0f32) + i64(p[i].vx * 100000.0f32)
+        // Hash over 13 lanes: wraparound is intended, so say it (plain `*`/`+` trap on signed overflow).
+        acc = acc *% 31 +% i64(p[i].x * 100000.0f32) +% i64(p[i].vx * 100000.0f32)
     }
     zc_ffi_print_i64("soa13", acc)
     0i32
