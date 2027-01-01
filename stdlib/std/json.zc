@@ -230,8 +230,7 @@ fn json_scan_number(src: const u8[], pos: i64) -> i64 {
 //   expect: 0 = value, 1 = after_value (',' or close), 2 = obj_key_or_close, 3 = obj_key_only, 4 = colon
 #[aara(n = src)]
 pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_pos: &i64) -> i64 ! i32 {
-    used := 0 // a local the C compiler can keep in a register
-    defer count = used
+    count = 0
     err_pos = -1
     n := src.len
     if n <= 0 {
@@ -269,7 +268,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
                     err_pos = pos
                     return Err(JSON_ERR_SYNTAX)
                 }
-                if json_push_tok(tokens, &used, &err_pos, JsonKind.Str, pos + 1, end_k - pos - 2, i32(used)) < 0 {
+                if json_push_tok(tokens, &count, &err_pos, JsonKind.Str, pos + 1, end_k - pos - 2, i32(count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos = end_k
@@ -286,7 +285,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
             } else if expect == 2 && src[pos] == '}' {
                 depth -= 1
                 oidx := i64(frame_open[depth & 31])
-                cidx := json_push_tok(tokens, &used, &err_pos, JsonKind.ObjEnd, pos, 1, i32(oidx))
+                cidx := json_push_tok(tokens, &count, &err_pos, JsonKind.ObjEnd, pos, 1, i32(oidx))
                 if cidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
@@ -316,7 +315,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
                     err_pos = pos
                     return Err(JSON_ERR_SYNTAX)
                 }
-                if json_push_tok(tokens, &used, &err_pos, JsonKind.Str, pos + 1, end_s - pos - 2, i32(used)) < 0 {
+                if json_push_tok(tokens, &count, &err_pos, JsonKind.Str, pos + 1, end_s - pos - 2, i32(count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos = end_s
@@ -326,7 +325,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
                     err_pos = pos
                     return Err(JSON_ERR_SYNTAX)
                 }
-                if json_push_tok(tokens, &used, &err_pos, JsonKind.Num, pos, end_n - pos, i32(used)) < 0 {
+                if json_push_tok(tokens, &count, &err_pos, JsonKind.Num, pos, end_n - pos, i32(count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos = end_n
@@ -335,7 +334,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
                     err_pos = pos
                     return Err(JSON_ERR_DEPTH)
                 }
-                oidx := json_push_tok(tokens, &used, &err_pos, JsonKind.ObjStart, pos, 1, -1i32)
+                oidx := json_push_tok(tokens, &count, &err_pos, JsonKind.ObjStart, pos, 1, -1i32)
                 if oidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
@@ -350,7 +349,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
                     err_pos = pos
                     return Err(JSON_ERR_DEPTH)
                 }
-                aidx := json_push_tok(tokens, &used, &err_pos, JsonKind.ArrStart, pos, 1, -1i32)
+                aidx := json_push_tok(tokens, &count, &err_pos, JsonKind.ArrStart, pos, 1, -1i32)
                 if aidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
@@ -362,7 +361,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
                     pos = json_skip_ws(src, pos)
                 }
                 if pos >= 0 && pos < src.len && src[pos] == ']' {
-                    cidx := json_push_tok(tokens, &used, &err_pos, JsonKind.ArrEnd, pos, 1, i32(aidx))
+                    cidx := json_push_tok(tokens, &count, &err_pos, JsonKind.ArrEnd, pos, 1, i32(aidx))
                     if cidx < 0 {
                         return Err(JSON_ERR_OVERFLOW)
                     }
@@ -378,17 +377,17 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
                 }
                 next
             } else if c == 't' && pos + 4 <= src.len && src[pos + 1] == 'r' && src[pos + 2] == 'u' && src[pos + 3] == 'e' {
-                if json_push_tok(tokens, &used, &err_pos, JsonKind.BoolTrue, pos, 4, i32(used)) < 0 {
+                if json_push_tok(tokens, &count, &err_pos, JsonKind.BoolTrue, pos, 4, i32(count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos += 4
             } else if c == 'f' && pos + 5 <= src.len && src[pos + 1] == 'a' && src[pos + 2] == 'l' && src[pos + 3] == 's' && src[pos + 4] == 'e' {
-                if json_push_tok(tokens, &used, &err_pos, JsonKind.BoolFalse, pos, 5, i32(used)) < 0 {
+                if json_push_tok(tokens, &count, &err_pos, JsonKind.BoolFalse, pos, 5, i32(count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos += 5
             } else if c == 'n' && pos + 4 <= src.len && src[pos + 1] == 'u' && src[pos + 2] == 'l' && src[pos + 3] == 'l' {
-                if json_push_tok(tokens, &used, &err_pos, JsonKind.Null, pos, 4, i32(used)) < 0 {
+                if json_push_tok(tokens, &count, &err_pos, JsonKind.Null, pos, 4, i32(count)) < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
                 pos += 4
@@ -435,7 +434,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
             } else if c == '}' && top_kind == 1u8 {
                 depth -= 1
                 oidx := i64(frame_open[depth & 31])
-                cidx := json_push_tok(tokens, &used, &err_pos, JsonKind.ObjEnd, pos, 1, i32(oidx))
+                cidx := json_push_tok(tokens, &count, &err_pos, JsonKind.ObjEnd, pos, 1, i32(oidx))
                 if cidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
@@ -457,7 +456,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
             } else if c == ']' && top_kind == 2u8 {
                 depth -= 1
                 aidx := i64(frame_open[depth & 31])
-                cidx := json_push_tok(tokens, &used, &err_pos, JsonKind.ArrEnd, pos, 1, i32(aidx))
+                cidx := json_push_tok(tokens, &count, &err_pos, JsonKind.ArrEnd, pos, 1, i32(aidx))
                 if cidx < 0 {
                     return Err(JSON_ERR_OVERFLOW)
                 }
@@ -499,7 +498,7 @@ pub fn json_parse_into(src: const u8[], tokens: JsonToken[], count: &i64, err_po
         err_pos = pos
         return Err(JSON_ERR_TRAILING)
     }
-    Ok(used)
+    Ok(count)
 }
 
 pub fn json_parse_tape(src: const u8[], tape: &JsonTape) -> i64 ! i32 {

@@ -143,6 +143,9 @@ def refused(d: Path, src: str, *args: str) -> None:
 
 def test_euclid(d: Path) -> None:
     assert run(d, LOOP.format(body=GCD)).returncode == 0
+    outer = "    r := 0\n    while b != 0 {"  # the remainder held by a variable from outside
+    held = LOOP.format(body="        r = a % b\n        a = b\n        b = r").replace("    while b != 0 {", outer)
+    assert run(d, held).returncode == 0
     for body in NOT_EUCLID.values():
         refused(d, LOOP.format(body=body))
 
