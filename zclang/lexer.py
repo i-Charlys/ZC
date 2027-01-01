@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import re
 from typing import Dict, List, Optional
 
 from zclang.errors import SourceSpan, ZcError
@@ -224,6 +225,9 @@ _VALID_INT_SUFFIXES = frozenset(
 )
 _VALID_FLOAT_SUFFIXES = frozenset({"f32", "f64"})
 _ASCII_WHITESPACE = frozenset(" \t\r\n\x0b\x0c")
+# One match per run, instead of one method call per character.
+_IDENT_TAIL_RE = re.compile(r"[A-Za-z0-9_]*")
+_BLANK_RE = re.compile(r"(?:[ \t\r\n\x0b\x0c]+|//[^\n]*)*")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _OCT_DIGITS = frozenset("01234567")
 
@@ -365,21 +369,21 @@ class Lexer:
         )
 
     def _skip_whitespace_and_comments(self) -> None:
-        while self.pos < self.n:
-            ch = self._peek()
-            if ch in _ASCII_WHITESPACE:
-                self._advance()
-                continue
-            if ch == "/" and self._peek(1) == "/":
-                self._advance()
-                self._advance()
-                while self.pos < self.n and self._peek() != "\n":
-                    self._advance()
-                continue
-            if ch == "/" and self._peek(1) == "*":
-                self._skip_block_comment()
-                continue
-            break
+        source = self.source
+        while True:
+            start = self.pos
+            end = _BLANK_RE.match(source, start).end()
+            if end != start:
+                newlines = source.count("\n", start, end)
+                if newlines:
+                    self.line += newlines
+                    self.col = end - source.rindex("\n", start, end)
+                else:
+                    self.col += end - start
+                self.pos = end
+            if not source.startswith("/*", end):
+                break
+            self._skip_block_comment()
 
     def _skip_block_comment(self) -> None:
         start_line, start_col, start_off = self.line, self.col, self.pos
@@ -417,8 +421,9 @@ class Lexer:
 
     def _lex_ident_or_keyword(self) -> Token:
         start_line, start_col, start_off = self.line, self.col, self.pos
-        while self.pos < self.n and _is_ident_cont(self._peek()):
-            self._advance()
+        end = _IDENT_TAIL_RE.match(self.source, start_off).end()
+        self.col += end - start_off
+        self.pos = end
         lexeme = self.source[start_off:self.pos]
         span = self._make_span(start_line, start_col, start_off)
         kind = KEYWORDS.get(lexeme, TokenKind.IDENT)
