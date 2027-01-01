@@ -22839,16 +22839,20 @@ class _C11Codegen:
         if by_block:
             first = self._fresh_tmp("zb")
             many = self._fresh_tmp("zn")
+            short = block_shortcut(
+                stmt, used, self.tc.type_of, lambda n: self._lookup_var(n) is not None
+            )
+            # First row past the last block whose base moved: the chunks before it are done.
+            done = self._fresh_tmp("done") if short is not None and short.shifts else ""
+            if done:
+                self._emit_line(f"uint64_t {done} = 0u;")
             self._emit_line(f"for (uint32_t {first} = 0u; {first} < {cnt_tmp}; {first} += ZC_COL_CHUNK) {{")
             self._indent += 1
             self._emit_line(
                 f"uint32_t {many} = {cnt_tmp} - {first} < ZC_COL_CHUNK ? {cnt_tmp} - {first} : ZC_COL_CHUNK;"
             )
-            short = block_shortcut(
-                stmt, used, self.tc.type_of, lambda n: self._lookup_var(n) is not None
-            )
             if short is not None:
-                self._emit_block_shortcut(short, fe.table_name, fe.state_name, first, many, cnt_tmp)
+                self._emit_block_shortcut(short, fe.table_name, fe.state_name, first, many, done)
             for col, written in used.items():
                 sym = self._block_cols[(fe.table_name, fe.state_name, col)]
                 buf = self._fresh_tmp("zv")
@@ -22944,7 +22948,7 @@ class _C11Codegen:
             self._emit_line(f"if ({sit['on']}) {{ ZC_SIT_DONE({sit['busy']}); }}")
 
     def _emit_block_shortcut(
-        self, short: "Shortcut", table: str, state: str, first: str, many: str, cnt: str
+        self, short: "Shortcut", table: str, state: str, first: str, many: str, done: str
     ) -> None:
         """Settle the chunk from `first` by its block's window when `short` allows it.
 
@@ -22968,7 +22972,9 @@ class _C11Codegen:
             self._emit_line(f"const int {how} = zc_col_match_range({_col(cond.column)}, {first}, {rng});")
             self._emit_line(f"if ({how} == 0) {{ continue; }}")
         if short.shifts:
-            # A block whose rows all take the constant only needs a new base.
+            # A block whose rows all take the constant only needs a new base. `first`
+            # still goes chunk by chunk: moving it here makes GCC emit a slower loop.
+            self._emit_line(f"if ({first} < {done}) {{ continue; }}")
             every = f" && {how} == 1" if how else ""
             self._emit_line(f"if (({first} & (ZC_COL_BLOCK - 1u)) == 0u{every}) {{")
             self._indent += 1
@@ -22989,8 +22995,7 @@ class _C11Codegen:
             self._indent += 1
             for sym, step in steps:
                 self._emit_line(f"zc_col_shift({sym}, {first}, {step});")
-            self._emit_line(f"if ({cnt} - {first} <= ZC_COL_BLOCK) {{ break; }}")
-            self._emit_line(f"{first} += ZC_COL_BLOCK - ZC_COL_CHUNK;")
+            self._emit_line(f"{done} = (uint64_t){first} + ZC_COL_BLOCK;")
             self._emit_line("continue;")
             self._indent -= 1
             self._emit_line("}")

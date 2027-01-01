@@ -696,8 +696,11 @@ widens by itself. Nothing changes in the program, only its memory and speed.
   would run once per distinct situation. In any doubt the column stays a plain array.
 * A loop takes 512 rows at a time. A body with a call, a loop, `break` or `return` goes
   row by row instead.
+* Overflow is still checked, but often once for 512 rows instead of once per row: for
+  `s += e.x` (or `e.x * e.y`), `if e.x > k { ... }` and `e.x += k`, the block's range
+  answers. When it cannot, the loop runs as written and traps on the same row.
 * Whole-column work on small values gets faster; a few large values widen only their
-  block, many of them spread out cost more than a plain array.
+  block. A block that needs 8 bytes costs more than a plain array to rewrite.
 * `--dump-columns` says what was chosen and why. `--no-block-columns` turns it off, as
   do `--tiny`, `--ram-budget`, `--target`, CompCert and Windows. `zc build` keeps plain
   arrays for now.

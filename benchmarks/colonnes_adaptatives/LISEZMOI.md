@@ -96,18 +96,40 @@ une fois par situation. Sinon elle reste en `i64`. `--dump-columns` dit pourquoi
 largeur une fois, travaille sur des i64, puis range avec un test pour le paquet. Un corps
 avec appel, boucle, `break` ou `return` passe ligne par ligne.
 
-`depuis_zc/table.zc`, memes boucles, 2^24 lignes (gcc 13.3, un coeur) :
+### Un seul controle de depassement par paquet
 
-| par passe | blocs | i64 |
-|---|---|---|
-| somme | 9,5 ms | 18 ms |
-| filtre | 17 ms | 22 ms |
-| `e.x += 1` | 13 ms | 12 ms |
-| RAM du programme | 339 Mo | 451 Mo |
+La fenetre du bloc (minimum, minimum + largeur) repond souvent sans lire les lignes
+(`zclang/block_loops.py`) :
 
-Ce qui reste est le controle de depassement fait a chaque ligne, dans les deux cas.
-`col_sum` le fait une fois par bloc (0,7 ms) : faire pareil dans ces boucles est l'etape
-suivante.
+* `s += e.x`, `s -= e.x * e.y`, ... : un test pour 512 lignes, puis une boucle sans
+  controle ; s'il ne passe pas, la boucle ecrite, qui s'arrete a la meme ligne ;
+* `if e.x > k { ... }` : un paquet ou rien ne passe est saute ; si le corps ne fait
+  qu'accumuler, les lignes sont comptees ou additionnees sans controle ;
+* `e.x += k` : un bloc entier touche et qui ne peut pas deborder ne change que sa base.
+
+`tests/test_block_loops.py` tire des programmes au hasard, avec des sommes posees pile a
+la limite de `i64` et un cran apres, et compare a un modele Python et a
+`--no-block-columns` (meme sortie, meme message d'arret).
+
+2^24 lignes, une passe, meilleur de 3 lancements (gcc 13.3, un coeur, machine virtuelle).
+Petites : 0..199. Grandes : au hasard sur 0..2^38 (8 octets). Limite : alternance de
++2^62 et -2^62, ou le test de somme echoue a chaque paquet.
+
+| ms par passe | `i64` | blocs avant | blocs |
+|---|---|---|---|
+| petites, somme | 19 | 10 | 0,7 |
+| petites, filtre | 20 | 17 | 0,8 |
+| petites, `+= 1` | 13,6 | 13 | 0,02 |
+| grandes, somme | 20 | 17 | 9 |
+| grandes, filtre | 18 | 22 | 11 |
+| grandes, `+= 1` | 13 | 21 | 21 |
+| limite, somme | 19 | 17 | 18 |
+| limite, filtre | 13 | 16 | 9 |
+| limite, `+= 1` | 13 | 21 | 21 |
+
+Les blocs de 8 octets ne peuvent pas changer de base : `+= 1` y reste plus lent qu'un
+tableau `i64` simple, comme avant. La seule perte ajoutee est la somme du cas limite
+(un balayage pour rien).
 
 ## Deja vu ailleurs
 ZC avait deja `ZcFor64Array` (`zc_ultra_mem.h`) : base + ecarts en bits par blocs de 64,
