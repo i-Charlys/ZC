@@ -61,7 +61,20 @@ Somme en ms / RAM en Mo, autres cas :
 - Quelques grandes valeurs frequentes (1 sur 100) elargissent tous les blocs.
 - Pas de tranche `[]i64` possible sur une telle colonne.
 
+## Dans ZC : `std/col`
+`csrc/zc_col.h` reprend le rangement `pages` en C portable (SSE2 sur x86, NEON sur arm64),
+et `std/col` l'expose : `col_open`, `col_push`, `col_set`, `col_get`, `col_sum` (verifiee),
+`col_count_gt`, `col_add_all`, `col_bytes`. Tests : `csrc/test_col.c` (x86, et arm64 sous
+qemu avec des blocs de 16384 lignes) et `tests/test_std_col.py`.
+
+Mesure du coeur C (2^27 lignes, valeurs de 0 a 199, gcc -O3) : ajout 3 ns par ligne,
+somme verifiee 8 ms (colonne i64 avec un controle par ligne : 119 ms), comptage 14 ms.
+Depuis ZC, chaque appel traverse une frontiere C et prend le verrou de la colonne :
+une boucle de `col_get` coute donc bien plus qu'un tableau.
+
 ## Deja vu ailleurs
+ZC avait deja `ZcFor64Array` (`zc_ultra_mem.h`) : base + ecarts en bits par blocs de 64,
+construit une fois, sans ecriture.
 Plans d'octets avec arret anticipe : ByteSlice (SIGMOD 2015). Base + ecarts par bloc :
 technique classique de compression de colonnes. Je n'ai pas trouve la combinaison avec
 des pages jamais ecrites et des plans de pages, apres une recherche rapide seulement.

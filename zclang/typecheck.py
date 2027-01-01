@@ -485,6 +485,7 @@ _EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
     ("zc_std_print_", "stdout"),
     ("zc_std_arena_", None),
     ("zc_std_vvec_", None),
+    ("zc_std_col_", None),
     ("zc_std_tape_", None),
     ("zc_std_smap_", None),
     ("zc_std_csr_", None),

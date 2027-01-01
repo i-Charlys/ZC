@@ -1,0 +1,509 @@
+/*
+ * zc_col.h - i64 column that only pays for the bytes its values need.
+ *
+ * Rows are cut in blocks of one OS page of rows. Each block stores
+ * `base + delta` with deltas of 0, 1, 2, 4 or 8 bytes (0: every row equals
+ * base). Page k of every block lives in region k, so region 0 is one dense
+ * u8 array and the pages of the other regions are only materialised for the
+ * blocks that grew. A block is widened in place, from its last row to its
+ * first, and never narrows on its own.
+ *
+ * Measured against plain u64 / u8 columns in benchmarks/colonnes_adaptatives.
+ *
+ * Not thread-safe: a widening write moves every row of its block.
+ * No heap allocator: memory comes from mmap / VirtualAlloc.
+ */
+#ifndef ZC_COL_H
+#define ZC_COL_H
+
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#  define _DEFAULT_SOURCE
+#endif
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#  include <emmintrin.h>
+#elif defined(__aarch64__)
+#  include <arm_neon.h>
+#endif
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#    define MAP_ANONYMOUS MAP_ANON
+#  endif
+#  ifndef MAP_NORESERVE
+#    define MAP_NORESERVE 0
+#  endif
+#endif
+
+/* Rows per block = bytes of one page: 4 KiB on x86-64, up to 16 KiB on arm64. */
+#ifndef ZC_COL_BLOCK_LOG2
+#  if defined(__aarch64__) || defined(_M_ARM64)
+#    define ZC_COL_BLOCK_LOG2 14
+#  else
+#    define ZC_COL_BLOCK_LOG2 12
+#  endif
+#endif
+#define ZC_COL_BLOCK ((size_t)1 << ZC_COL_BLOCK_LOG2)
+#define ZC_COL_MAX_ROWS ((uint64_t)1 << 32)
+
+#define ZC_COL_OK 0
+#define ZC_COL_EINVAL (-22)
+#define ZC_COL_ENOMEM (-12)
+#define ZC_COL_EFULL (-28)
+#define ZC_COL_EBOUNDS (-34)
+#define ZC_COL_EOVERFLOW (-75)
+
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint16_t __attribute__((may_alias)) zc_col_u16;
+typedef uint32_t __attribute__((may_alias)) zc_col_u32;
+typedef uint64_t __attribute__((may_alias)) zc_col_u64;
+#  define ZC_COL_FN static inline __attribute__((unused))
+#else
+typedef uint16_t zc_col_u16;
+typedef uint32_t zc_col_u32;
+typedef uint64_t zc_col_u64;
+#  define ZC_COL_FN static inline
+#endif
+
+typedef struct ZcColMeta {
+    int64_t base;    /* lower bound of the block; 0 when width is 8 */
+    uint8_t width;   /* delta bytes: 0, 1, 2, 4 or 8 */
+    uint8_t rebased; /* re-bases since the width last changed */
+    uint8_t pad[6];
+} ZcColMeta;
+
+typedef struct ZcCol {
+    uint8_t *data;   /* 8 regions of `blocks` pages */
+    ZcColMeta *meta;
+    void *map;       /* what to release */
+    size_t map_len;
+    uint64_t len;
+    uint64_t max_rows;
+    size_t blocks;
+} ZcCol;
+
+ZC_COL_FN uint64_t zc_col_mask(unsigned width) {
+    return width >= 8u ? ~(uint64_t)0 : ((uint64_t)1 << (8u * width)) - 1u;
+}
+
+/* Byte `off` of block `b`: off / page selects the region. */
+ZC_COL_FN uint8_t *zc_col_at(const ZcCol *c, size_t b, size_t off) {
+    return c->data + (off >> ZC_COL_BLOCK_LOG2) * (c->blocks << ZC_COL_BLOCK_LOG2)
+           + (b << ZC_COL_BLOCK_LOG2) + (off & (ZC_COL_BLOCK - 1u));
+}
+
+ZC_COL_FN uint64_t zc_col_read(const uint8_t *p, unsigned width, size_t j) {
+    switch (width) {
+    case 1: return p[j];
+    case 2: return ((const zc_col_u16 *)(const void *)p)[j];
+    case 4: return ((const zc_col_u32 *)(const void *)p)[j];
+    case 8: return ((const zc_col_u64 *)(const void *)p)[j];
+    default: return 0u;
+    }
+}
+
+ZC_COL_FN void zc_col_write(uint8_t *p, unsigned width, size_t j, uint64_t x) {
+    switch (width) {
+    case 1: p[j] = (uint8_t)x; break;
+    case 2: ((zc_col_u16 *)(void *)p)[j] = (uint16_t)x; break;
+    case 4: ((zc_col_u32 *)(void *)p)[j] = (uint32_t)x; break;
+    case 8: ((zc_col_u64 *)(void *)p)[j] = x; break;
+    default: break;
+    }
+}
+
+ZC_COL_FN uint64_t zc_col_delta(const ZcCol *c, size_t b, unsigned width, size_t j) {
+    return width == 0u ? 0u : zc_col_read(zc_col_at(c, b, j * width), width, 0u);
+}
+
+/* Rows of block `b` that exist. */
+ZC_COL_FN size_t zc_col_rows_in(const ZcCol *c, size_t b) {
+    uint64_t first = (uint64_t)b << ZC_COL_BLOCK_LOG2;
+    if (c->len <= first) return 0u;
+    return c->len - first < ZC_COL_BLOCK ? (size_t)(c->len - first) : ZC_COL_BLOCK;
+}
+
+ZC_COL_FN int zc_col_open(ZcCol *c, uint64_t max_rows) {
+    memset(c, 0, sizeof(*c));
+    if (max_rows == 0u || max_rows > ZC_COL_MAX_ROWS ||
+        max_rows > (uint64_t)(SIZE_MAX / 32u)) {
+        return ZC_COL_EINVAL;
+    }
+    size_t blocks = (size_t)((max_rows + ZC_COL_BLOCK - 1u) >> ZC_COL_BLOCK_LOG2);
+    size_t data_len = (blocks << ZC_COL_BLOCK_LOG2) * 8u;
+    size_t meta_len = (blocks * sizeof(ZcColMeta) + ZC_COL_BLOCK - 1u) & ~(ZC_COL_BLOCK - 1u);
+    size_t huge = (size_t)2u << 20;
+    size_t map_len = huge + data_len + meta_len;
+#if defined(_WIN32)
+    uint8_t *m = (uint8_t *)VirtualAlloc(NULL, map_len, MEM_RESERVE, PAGE_NOACCESS);
+    if (m == NULL) return ZC_COL_ENOMEM;
+#else
+    void *raw = mmap(NULL, map_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (raw == MAP_FAILED) return ZC_COL_ENOMEM;
+    uint8_t *m = (uint8_t *)raw;
+#endif
+    c->map = m;
+    c->map_len = map_len;
+    c->data = m + ((huge - ((uintptr_t)m & (huge - 1u))) & (huge - 1u));
+    c->meta = (ZcColMeta *)(void *)(c->data + data_len);
+    c->max_rows = max_rows;
+    c->blocks = blocks;
+#if defined(_WIN32)
+    if (VirtualAlloc(c->meta, meta_len, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+        VirtualFree(m, 0, MEM_RELEASE);
+        memset(c, 0, sizeof(*c));
+        return ZC_COL_ENOMEM;
+    }
+#elif defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+    /* One huge page in an upper region would materialise 2 MiB for one wide block. */
+    (void)madvise(c->data, data_len, MADV_NOHUGEPAGE);
+    if (data_len / 8u >= huge) (void)madvise(c->data, (data_len / 8u) & ~(huge - 1u), MADV_HUGEPAGE);
+#endif
+    return ZC_COL_OK;
+}
+
+ZC_COL_FN void zc_col_close(ZcCol *c) {
+    if (c->map != NULL) {
+#if defined(_WIN32)
+        VirtualFree(c->map, 0, MEM_RELEASE);
+#else
+        (void)munmap(c->map, c->map_len);
+#endif
+    }
+    memset(c, 0, sizeof(*c));
+}
+
+/* Make the pages of block `b` usable up to `width` bytes per row. */
+ZC_COL_FN bool zc_col_commit(ZcCol *c, size_t b, unsigned width) {
+#if defined(_WIN32)
+    for (unsigned k = 0u; k < width; ++k) {
+        if (VirtualAlloc(zc_col_at(c, b, (size_t)k << ZC_COL_BLOCK_LOG2), ZC_COL_BLOCK,
+                         MEM_COMMIT, PAGE_READWRITE) == NULL) {
+            return false;
+        }
+    }
+#else
+    (void)c;
+    (void)b;
+    (void)width;
+#endif
+    return true;
+}
+
+/* Rewrite block `b` with a new base and a width at least as large, in place:
+ * row i moves from byte i*old to byte i*new >= i*old, so go backwards. */
+ZC_COL_FN void zc_col_recode(ZcCol *c, size_t b, unsigned width, int64_t base) {
+    ZcColMeta *m = &c->meta[b];
+    unsigned old = m->width;
+    uint64_t shift = (uint64_t)m->base - (uint64_t)base;
+    if (width != 0u) {
+        for (size_t i = zc_col_rows_in(c, b); i-- > 0u;) {
+            uint64_t d = zc_col_delta(c, b, old, i) + shift;
+            zc_col_write(zc_col_at(c, b, i * width), width, 0u, d);
+        }
+    }
+    m->width = (uint8_t)width;
+    m->base = base;
+}
+
+/* `v` does not fit block `b`: take the real bounds, then a new base and width. */
+ZC_COL_FN int zc_col_refit(ZcCol *c, size_t b, int64_t v) {
+    ZcColMeta *m = &c->meta[b];
+    size_t n = zc_col_rows_in(c, b);
+    if (n == 0u) { /* first row of the block: a constant */
+        m->base = v;
+        m->width = 0u;
+        return ZC_COL_OK;
+    }
+    int64_t lo = v, hi = v;
+    for (size_t i = 0u; i < n; ++i) {
+        int64_t x = (int64_t)((uint64_t)m->base + zc_col_delta(c, b, m->width, i));
+        if (x < lo) lo = x;
+        if (x > hi) hi = x;
+    }
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    unsigned old = m->width;
+    unsigned w = old == 0u ? 1u : old;
+    while (w < 8u && span > zc_col_mask(w)) w *= 2u;
+    /* After 8 re-bases at one width, ask for 1/8 of slack: a window that
+     * drifts would otherwise be rewritten at every step. */
+    if (w == old && m->rebased >= 8u && w < 8u && span > zc_col_mask(w) - zc_col_mask(w) / 8u) {
+        w *= 2u;
+    }
+    if (!zc_col_commit(c, b, w)) return ZC_COL_ENOMEM;
+    if (w != old) {
+        m->rebased = 0u;
+    } else if (m->rebased < 255u) {
+        m->rebased++;
+    }
+    int64_t base = 0;
+    if (w < 8u) {
+        /* Centre the values in the window so both directions have room. */
+        int64_t slack = (int64_t)((zc_col_mask(w) - span) / 2u);
+        int64_t top = INT64_MAX - (int64_t)zc_col_mask(w);
+        base = lo < INT64_MIN + slack ? INT64_MIN : lo - slack;
+        if (base > top) base = top;
+    }
+    zc_col_recode(c, b, w, base);
+    return ZC_COL_OK;
+}
+
+/* Write row `i`, `i < len` or the row being appended. */
+ZC_COL_FN int zc_col_store(ZcCol *c, uint64_t i, int64_t v) {
+    size_t b = (size_t)(i >> ZC_COL_BLOCK_LOG2);
+    size_t j = (size_t)i & (ZC_COL_BLOCK - 1u);
+    ZcColMeta *m = &c->meta[b];
+    if (zc_col_rows_in(c, b) == 0u || (uint64_t)v - (uint64_t)m->base > zc_col_mask(m->width)) {
+        int rc = zc_col_refit(c, b, v);
+        if (rc != ZC_COL_OK) return rc;
+    }
+    if (m->width != 0u) {
+        zc_col_write(zc_col_at(c, b, j * m->width), m->width, 0u,
+                     (uint64_t)v - (uint64_t)m->base);
+    }
+    return ZC_COL_OK;
+}
+
+ZC_COL_FN int zc_col_push(ZcCol *c, int64_t v) {
+    if (c->len >= c->max_rows) return ZC_COL_EFULL;
+    int rc = zc_col_store(c, c->len, v);
+    if (rc == ZC_COL_OK) c->len++;
+    return rc;
+}
+
+ZC_COL_FN int zc_col_set(ZcCol *c, uint64_t i, int64_t v) {
+    return i < c->len ? zc_col_store(c, i, v) : ZC_COL_EBOUNDS;
+}
+
+ZC_COL_FN int zc_col_get(const ZcCol *c, uint64_t i, int64_t *out) {
+    if (i >= c->len) {
+        *out = 0;
+        return ZC_COL_EBOUNDS;
+    }
+    size_t b = (size_t)(i >> ZC_COL_BLOCK_LOG2);
+    const ZcColMeta *m = &c->meta[b];
+    *out = (int64_t)((uint64_t)m->base
+                     + zc_col_delta(c, b, m->width, (size_t)i & (ZC_COL_BLOCK - 1u)));
+    return ZC_COL_OK;
+}
+
+/* Sum of n bytes, n at most one page. Compilers do not find this one alone. */
+ZC_COL_FN uint64_t zc_col_sum_bytes(const uint8_t *p, size_t n) {
+    uint64_t s = 0u;
+    size_t i = 0u;
+#if defined(__SSE2__) || defined(_M_X64)
+    __m128i acc = _mm_setzero_si128();
+    for (; i + 16u <= n; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        acc = _mm_add_epi64(acc, _mm_sad_epu8(v, _mm_setzero_si128()));
+    }
+    uint64_t lane[2];
+    _mm_storeu_si128((__m128i *)(void *)lane, acc);
+    s = lane[0] + lane[1];
+#elif defined(__aarch64__)
+    uint32x4_t acc = vdupq_n_u32(0u);
+    for (; i + 16u <= n; i += 16u) acc = vpadalq_u16(acc, vpaddlq_u8(vld1q_u8(p + i)));
+    s = vaddlvq_u32(acc);
+#endif
+    for (; i < n; ++i) s += p[i];
+    return s;
+}
+
+/* How many of n bytes exceed x. */
+ZC_COL_FN uint64_t zc_col_count_bytes_gt(const uint8_t *p, size_t n, uint8_t x) {
+    uint64_t s = 0u;
+    size_t i = 0u;
+#if defined(__SSE2__) || defined(_M_X64)
+    __m128i vx = _mm_set1_epi8((char)x), one = _mm_set1_epi8(1), below = _mm_setzero_si128();
+    for (; i + 16u <= n; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        /* max(v, x) == x exactly when v <= x */
+        __m128i le = _mm_and_si128(_mm_cmpeq_epi8(_mm_max_epu8(v, vx), vx), one);
+        below = _mm_add_epi64(below, _mm_sad_epu8(le, _mm_setzero_si128()));
+    }
+    uint64_t lane[2];
+    _mm_storeu_si128((__m128i *)(void *)lane, below);
+    s = i - (lane[0] + lane[1]);
+#elif defined(__aarch64__)
+    uint8x16_t vx = vdupq_n_u8(x), one = vdupq_n_u8(1u);
+    uint32x4_t acc = vdupq_n_u32(0u);
+    for (; i + 16u <= n; i += 16u) {
+        uint8x16_t gt = vandq_u8(vcgtq_u8(vld1q_u8(p + i), vx), one);
+        acc = vpadalq_u16(acc, vpaddlq_u8(gt));
+    }
+    s = vaddlvq_u32(acc);
+#endif
+    for (; i < n; ++i) s += p[i] > x;
+    return s;
+}
+
+/* Sum of the n deltas of one page; cannot overflow for widths 1, 2 and 4. */
+ZC_COL_FN uint64_t zc_col_sum_page(const uint8_t *p, unsigned width, size_t n) {
+    uint64_t s = 0u;
+    if (width == 1u) {
+        s = zc_col_sum_bytes(p, n);
+    } else if (width == 2u) {
+        const zc_col_u16 *q = (const zc_col_u16 *)(const void *)p;
+        uint32_t t = 0u;
+        for (size_t i = 0u; i < n; ++i) t += q[i];
+        s = t;
+    } else {
+        const zc_col_u32 *q = (const zc_col_u32 *)(const void *)p;
+        for (size_t i = 0u; i < n; ++i) s += q[i];
+    }
+    return s;
+}
+
+ZC_COL_FN bool zc_col_add_i64(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+    *out = a + b;
+    return true;
+}
+
+/* Signed sum with one check per block instead of one per row (widths below 8).
+ * ZC_COL_EOVERFLOW when a partial total leaves i64. */
+ZC_COL_FN int zc_col_sum(const ZcCol *c, int64_t *out) {
+    int64_t s = 0;
+    *out = 0;
+    for (size_t b = 0u; b < c->blocks; ++b) {
+        size_t n = zc_col_rows_in(c, b);
+        if (n == 0u) break;
+        const ZcColMeta *m = &c->meta[b];
+        unsigned w = m->width;
+        if (w == 8u) {
+            for (size_t i = 0u; i < n; ++i) {
+                if (!zc_col_add_i64(s, (int64_t)zc_col_delta(c, b, 8u, i), &s)) {
+                    return ZC_COL_EOVERFLOW;
+                }
+            }
+            continue;
+        }
+        uint64_t e = 0u;
+        size_t per = w == 0u ? 0u : ZC_COL_BLOCK / w;
+        for (unsigned k = 0u; k < w; ++k) {
+            size_t first = (size_t)k * per;
+            if (first >= n) break;
+            e += zc_col_sum_page(zc_col_at(c, b, (size_t)k << ZC_COL_BLOCK_LOG2), w,
+                                 n - first < per ? n - first : per);
+        }
+        if (m->base > INT64_MAX / (int64_t)n || m->base < INT64_MIN / (int64_t)n) {
+            return ZC_COL_EOVERFLOW;
+        }
+        int64_t t = m->base * (int64_t)n;
+        if (!zc_col_add_i64(t, (int64_t)e, &t) || !zc_col_add_i64(s, t, &s)) {
+            return ZC_COL_EOVERFLOW;
+        }
+    }
+    *out = s;
+    return ZC_COL_OK;
+}
+
+/* Rows whose value is greater than `t`. Blocks entirely above or below the
+ * threshold are decided from their base and width without being read. */
+ZC_COL_FN uint64_t zc_col_count_gt(const ZcCol *c, int64_t t) {
+    uint64_t total = 0u;
+    for (size_t b = 0u; b < c->blocks; ++b) {
+        size_t n = zc_col_rows_in(c, b);
+        if (n == 0u) break;
+        const ZcColMeta *m = &c->meta[b];
+        unsigned w = m->width;
+        if (w == 8u) {
+            for (size_t i = 0u; i < n; ++i) total += (int64_t)zc_col_delta(c, b, 8u, i) > t;
+            continue;
+        }
+        if (t < m->base) {
+            total += n;
+            continue;
+        }
+        uint64_t u = (uint64_t)t - (uint64_t)m->base;
+        if (u >= zc_col_mask(w)) continue;
+        size_t per = ZC_COL_BLOCK / w; /* w == 0 never gets here: mask 0 */
+        for (unsigned k = 0u; k < w; ++k) {
+            size_t first = (size_t)k * per;
+            if (first >= n) break;
+            size_t cnt = n - first < per ? n - first : per;
+            const uint8_t *p = zc_col_at(c, b, (size_t)k << ZC_COL_BLOCK_LOG2);
+            uint32_t hits = 0u;
+            if (w == 1u) {
+                uint8_t x = (uint8_t)u;
+                hits = (uint32_t)zc_col_count_bytes_gt(p, cnt, x);
+            } else if (w == 2u) {
+                const zc_col_u16 *q = (const zc_col_u16 *)(const void *)p;
+                uint16_t x = (uint16_t)u;
+                for (size_t i = 0u; i < cnt; ++i) hits += q[i] > x;
+            } else {
+                const zc_col_u32 *q = (const zc_col_u32 *)(const void *)p;
+                uint32_t x = (uint32_t)u;
+                for (size_t i = 0u; i < cnt; ++i) hits += q[i] > x;
+            }
+            total += hits;
+        }
+    }
+    return total;
+}
+
+/* Add `d` to every row, or to none (ZC_COL_EOVERFLOW). A block whose window
+ * stays inside i64 only moves its base. */
+ZC_COL_FN int zc_col_add_all(ZcCol *c, int64_t d) {
+    /* Pass 1: nothing is written until every row is known to fit. */
+    for (size_t b = 0u; b < c->blocks; ++b) {
+        size_t n = zc_col_rows_in(c, b);
+        if (n == 0u) break;
+        const ZcColMeta *m = &c->meta[b];
+        int64_t low, high;
+        if (m->width < 8u && zc_col_add_i64(m->base, d, &low) &&
+            zc_col_add_i64(low, (int64_t)zc_col_mask(m->width), &high)) {
+            continue;
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            int64_t x = (int64_t)((uint64_t)m->base + zc_col_delta(c, b, m->width, i));
+            if (!zc_col_add_i64(x, d, &x)) return ZC_COL_EOVERFLOW;
+        }
+    }
+    /* Pass 2 */
+    for (size_t b = 0u; b < c->blocks; ++b) {
+        size_t n = zc_col_rows_in(c, b);
+        if (n == 0u) break;
+        ZcColMeta *m = &c->meta[b];
+        int64_t low, high;
+        if (m->width < 8u) {
+            if (zc_col_add_i64(m->base, d, &low) &&
+                zc_col_add_i64(low, (int64_t)zc_col_mask(m->width), &high)) {
+                m->base = low;
+                continue;
+            }
+            /* The window would leave i64: store this block as plain i64. */
+            if (!zc_col_commit(c, b, 8u)) return ZC_COL_ENOMEM;
+            zc_col_recode(c, b, 8u, 0);
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            uint8_t *p = zc_col_at(c, b, i * 8u);
+            zc_col_write(p, 8u, 0u, zc_col_read(p, 8u, 0u) + (uint64_t)d);
+        }
+    }
+    return ZC_COL_OK;
+}
+
+/* Bytes of value storage the blocks currently use. */
+ZC_COL_FN uint64_t zc_col_bytes(const ZcCol *c) {
+    uint64_t total = 0u;
+    for (size_t b = 0u; b < c->blocks; ++b) {
+        if (zc_col_rows_in(c, b) == 0u) break;
+        total += (uint64_t)c->meta[b].width << ZC_COL_BLOCK_LOG2;
+    }
+    return total;
+}
+
+#endif /* ZC_COL_H */
