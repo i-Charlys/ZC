@@ -4696,7 +4696,15 @@ class _C11Codegen:
                         id(self._scopes[0]),
                     )
 
-        self._emit_fn_requires_contracts(fdef)
+        # A tail-call loop reassigns the parameters without re-entering the function:
+        # a `requires` that is not proved must then be re-checked on every iteration.
+        requires_in_loop = (
+            tce_ctx is not None
+            and self._contracts_mode != "assume"
+            and any(id(e) not in self._contract_proved_ids for e in fdef.requires)
+        )
+        if not requires_in_loop:
+            self._emit_fn_requires_contracts(fdef)
 
         # Static zero-malloc memoization (`#[memo(N)]` / `#[memo_ring(K)]`)
         memo_file_decls: List[str] = []
@@ -4805,6 +4813,7 @@ class _C11Codegen:
             and not fdef.ensures
             and fdef.name != "main"
             and not self._block_has_vararray_or_region(fdef.body)
+            and not requires_in_loop
         ):
             apa_plan = analyze_fn_apa(
                 fdef=fdef,
@@ -4830,6 +4839,7 @@ class _C11Codegen:
                 and self._cur_memo_ctx is None
                 and not fdef.ensures
                 and not needs_reg
+                and not requires_in_loop
                 and self._try_emit_monoid_tce_loop(fdef, finfo, param_vbs, tce_ctx)
             ):
                 pass
@@ -4844,6 +4854,8 @@ class _C11Codegen:
                 self._emit_line("for (;;) {")
                 self._indent += 1
                 self._emit_line(f"{tce_ctx['loop_label']}:;")
+                if requires_in_loop:
+                    self._emit_fn_requires_contracts(fdef)
                 self._emit_tce_tail_block(fdef.body, is_root=True)
                 self._indent -= 1
                 self._emit_line("}")

@@ -17,7 +17,7 @@ Verification Architecture:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from fractions import Fraction
 import importlib.util
 from itertools import product
@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.ast import (
+    ClosureExpr,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
@@ -1969,6 +1970,9 @@ class _ContractVerifier:
         self._total_components_count: int = 0
         self._total_pruned_constraints: int = 0
         self.decoupled_invariants: List[Dict[str, Any]] = []
+        # Calls whose callee `requires` were actually checked. A call missing from
+        # this set keeps the callee's runtime guard (see `_guard_unchecked_calls`).
+        self._checked_calls: Set[int] = set()
 
     def _fresh_sym(self, base: str) -> str:
         self._havoc_id += 1
@@ -2226,6 +2230,7 @@ class _ContractVerifier:
                     if m.name in self.tc.fns:
                         self._verify_fn(m)
 
+        self._guard_unchecked_calls()
         self.errors.raise_if_errors()
         return ContractVerificationReport(
             records=tuple(self.records),
@@ -2237,6 +2242,56 @@ class _ContractVerifier:
             pruned_constraints=self._total_pruned_constraints,
             decoupled_invariants=tuple(self.decoupled_invariants),
         )
+
+    def _guard_unchecked_calls(self) -> None:
+        """A `requires` is only elided if EVERY call to its function was checked.
+
+        The symbolic walk does not reach every expression (closure bodies, for
+        instance), so any call it missed forces the runtime guard back.
+        """
+        contracted: Dict[str, FnDef] = {}
+        for item in self.prog.items:
+            fns = item.methods if isinstance(item, ImplBlock) else (item,)
+            for fd in fns:
+                if isinstance(fd, FnDef) and fd.requires:
+                    contracted[fd.name] = fd
+        if not contracted:
+            return
+
+        def _walk(node: Any, fn_name: str) -> None:
+            if isinstance(node, (tuple, list)):
+                for child in node:
+                    _walk(child, fn_name)
+                return
+            if not is_dataclass(node) or isinstance(node, SourceSpan):
+                return
+            if isinstance(node, FnDef):
+                fn_name = node.name
+            if isinstance(node, CallExpr) and id(node) not in self._checked_calls:
+                ct = self.tc.call_targets.get(id(node))
+                if ct is not None and ct.kind in ("fn", "method") and ct.name in contracted:
+                    for req in contracted[ct.name].requires:
+                        self.proved_expr_ids.discard(id(req))
+                        self.runtime_expr_ids.add(id(req))
+                        self._record_result(
+                            fn_name=fn_name,
+                            kind="contract_requires",
+                            expr_id=id(node),
+                            obligation_text=f"{ct.name}: requires({format_expr_short(req)})",
+                            span=node.span,
+                            status=TIER_RUNTIME,
+                            certs=[],
+                            cex=None,
+                            cg_cuts=0,
+                            reason="call_site_not_analyzed",
+                            err_code="E5205",
+                            err_kind="nonlinear_contract_unproved",
+                            err_msg="",
+                        )
+            for f in fields(node):
+                _walk(getattr(node, f.name), fn_name)
+
+        _walk(self.prog.items, "<top>")
 
     def _verify_fn(self, fdef: FnDef) -> None:
         finfo = self.tc.fns[fdef.name]
@@ -2316,13 +2371,19 @@ class _ContractVerifier:
             for st in fallthrough:
                 return_pairs.append((st, None))
 
+        # A `return` the walk did not collect (inside a loop, say) was never
+        # checked against `ensures`, so the runtime guard has to stay.
+        unchecked_return = bool(fdef.ensures) and _has_unchecked_return(
+            fdef.body, [e for _, e in return_pairs]
+        )
+
         # Check all `ensures(...)` clauses across all return paths
         for ens_e in fdef.ensures:
             ob_txt = format_expr_short(ens_e)
             all_certs: List[Dict[str, Any]] = []
             total_cg = 0
-            any_runtime = False
-            runtime_reason = ""
+            any_runtime = unchecked_return
+            runtime_reason = "return_not_analyzed" if unchecked_return else ""
             violated_cex: Optional[Dict[str, int]] = None
             elina_st: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
 
@@ -2739,6 +2800,7 @@ class _ContractVerifier:
                             sym_len = self._fresh_sym(f"{p.name}_len")
                             call_env[f"{p.name}.len"] = _Aff.var(sym_len)
                             arg_havocs.add(sym_len)
+                    self._checked_calls.add(id(expr))
                     for req in callee.requires:
                         ob_txt = f"{callee.name}: requires({format_expr_short(req)})"
                         req_elina: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
@@ -2799,6 +2861,9 @@ class _ContractVerifier:
         elif isinstance(expr, (TupleExpr, ArrayLitExpr)):
             for el in expr.elems:
                 self._check_expr_calls(fdef, el, st)
+        elif isinstance(expr, StructLitExpr):
+            for _, v in expr.fields:
+                self._check_expr_calls(fdef, v, st)
         elif isinstance(expr, Block):
             self._check_block_calls_only(fdef, expr, st)
         elif isinstance(expr, (RawBlockExpr, RegionExpr)):
@@ -4260,6 +4325,44 @@ class _ContractVerifier:
         # Temporarily inject `lo <= i` into entry states as premise
         _ = lo_in_cond
         return self._verify_while_loop(fdef, synth_while, for_entry, return_pairs)
+
+
+def _has_unchecked_return(body: Block, checked: Sequence[Optional[Expr]]) -> bool:
+    """True if some `return` in `body` is not among the `checked` return values.
+
+    A checked `if` / `switch` / block value also covers the `return`s nested in its
+    branches (`_expand_return_expr` follows them), but not those inside loops.
+    """
+    covered: Set[int] = set()
+
+    def _cover(node: Any) -> None:
+        if isinstance(node, (tuple, list)):
+            for child in node:
+                _cover(child)
+        elif is_dataclass(node) and not isinstance(
+            node, (SourceSpan, ForStmt, WhileStmt, ClosureExpr)
+        ):
+            if isinstance(node, ReturnStmt) and node.value is not None:
+                covered.add(id(node.value))
+            for f in fields(node):
+                _cover(getattr(node, f.name))
+
+    for expr in checked:
+        if expr is not None:
+            covered.add(id(expr))
+            if isinstance(expr, (IfExpr, MatchExpr, Block)):
+                _cover(expr)
+
+    stack: List[Any] = [body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (tuple, list)):
+            stack.extend(node)
+        elif is_dataclass(node) and not isinstance(node, (SourceSpan, ClosureExpr)):
+            if isinstance(node, ReturnStmt) and (node.value is None or id(node.value) not in covered):
+                return True
+            stack.extend(getattr(node, f.name) for f in fields(node))
+    return False
 
 
 def verify_contracts(
