@@ -23,7 +23,7 @@ import importlib.util
 from itertools import product
 from math import floor, gcd
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.ast import (
     ClosureExpr,
@@ -52,6 +52,7 @@ from zclang.ast import (
     LitExpr,
     LitPat,
     MatchExpr,
+    NamedType,
     ParForStmt,
     PrimType,
     Program,
@@ -1973,6 +1974,22 @@ class _ContractVerifier:
         # Calls whose callee `requires` were actually checked. A call missing from
         # this set keeps the callee's runtime guard (see `_guard_unchecked_calls`).
         self._checked_calls: Set[int] = set()
+        # Integer constants have one known value; a contract naming one means it.
+        self._consts: Dict[str, _Aff] = {
+            name: _Aff.lit(info.const_int)
+            for name, info in tc.consts.items()
+            if info.const_int is not None
+        }
+
+    def _consts_visible_in(self, fdef: FnDef) -> Dict[str, _Aff]:
+        """Constants that no parameter or local binding of `fdef` can hide."""
+        hidden = _bound_names(fdef) if self._consts else set()
+        return {name: aff for name, aff in self._consts.items() if name not in hidden}
+
+    def _callee_consts(self, callee: FnDef) -> Dict[str, _Aff]:
+        """Constants as the callee's own clauses see them."""
+        params = {p.name for p in callee.params}
+        return {name: aff for name, aff in self._consts.items() if name not in params}
 
     def _fresh_sym(self, base: str) -> str:
         self._havoc_id += 1
@@ -2303,7 +2320,7 @@ class _ContractVerifier:
         self._fn_var_types = {}
         self._fn_addr_taken_vars = set()
 
-        init_env: Dict[str, _Aff] = {}
+        init_env: Dict[str, _Aff] = self._consts_visible_in(fdef)
         base_premises: List[_Ineq] = []
         for p in finfo.params:
             self._fn_var_types[p.name] = p.ty
@@ -2414,6 +2431,8 @@ class _ContractVerifier:
                         check_env["result"] = _Aff.var("result")
                         if is_int_type(finfo.return_type):
                             self._add_type_bounds("result", finfo.return_type, check_premises)
+                            if ret_expr is not None:
+                                check_premises.extend(self._value_facts(ret_expr, b_st, check_env["result"]))
                         if ret_poly is not None:
                             check_poly_env["result"] = ret_poly
                         else:
@@ -2748,7 +2767,8 @@ class _ContractVerifier:
         *,
         premises: Sequence[_Ineq] = (),
     ) -> List[_Ineq]:
-        sub_env: Dict[str, _Aff] = {"result": res_aff}
+        sub_env: Dict[str, _Aff] = self._callee_consts(callee)
+        sub_env["result"] = res_aff
         for p, a in zip(callee.params, args):
             aa = _linearize_arith(a, caller_env, tc=self.tc, premises=premises)
             sub_env[p.name] = aa if aa is not None else _Aff.var(self._fresh_sym(p.name))
@@ -2758,6 +2778,79 @@ class _ContractVerifier:
             if dnf is not None and len(dnf) == 1:
                 out.extend(dnf[0])
         return out
+
+    def _value_facts(self, expr: Expr, st: _PathState, value: _Aff) -> List[_Ineq]:
+        """What is known about `value`, the result of an expression too rich to linearize.
+
+        Covers a call with `ensures`, `min`, and unsigned `%`, `&`, `>>`, `/` by a
+        constant. Bit casts keep these facts only when the value provably fits.
+        """
+        if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind == "fn" and ct.name in self.fn_defs:
+                return self._instantiate_callee_ensures(
+                    self.fn_defs[ct.name], expr.args, st.env, value, premises=st.premises
+                )
+            if isinstance(expr.callee, IdentExpr) and expr.callee.name == "min" and "min" not in self.fn_defs:
+                bounds = [_linearize_arith(a, st.env, tc=self.tc, premises=st.premises) for a in expr.args]
+                return [_Ineq.le(value, b) for b in bounds if b is not None]
+            return []
+        if isinstance(expr, CastExpr):
+            inner = self._value_facts(expr.expr, st, value)
+            limits = _cast_target_bounds(expr, self.tc)
+            if inner and limits is not None:
+                known = list(st.premises) + inner
+                if _prove_aff_in_range(known, value, limits[0], limits[1]):
+                    return inner
+            return []
+        if not isinstance(expr, BinExpr) or expr.op not in ("%", "&", ">>", "/"):
+            return []
+        ty = self.tc.expr_types.get(id(expr))
+        if ty is None or not is_unsigned_int_type(ty):
+            return []
+        left = _linearize_arith(expr.left, st.env, tc=self.tc, premises=st.premises)
+        right = _linearize_arith(expr.right, st.env, tc=self.tc, premises=st.premises)
+        if expr.op == "&":
+            masks = [m.const for m in (left, right) if m is not None and m.is_const() and m.const >= 0]
+            return [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(min(masks)))] if masks else []
+        if right is None or not right.is_const() or right.const <= 0:
+            return []
+        k = right.const
+        if expr.op == "%":
+            return [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(k - 1))]
+        limits = _int_bounds_of_type(ty)
+        if limits is None:
+            return []
+        if expr.op == ">>":
+            return [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(limits[1] >> min(k, 128)))]
+        out = [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(limits[1] // k))]
+        if left is not None:
+            out.append(_Ineq.le(value.scale(k), left))
+            out.append(_Ineq.ge(value.scale(k), left.sub(_Aff.lit(k - 1))))
+        return out
+
+    def _bind_value_facts(self, state: _PathState, expr: Expr, before: _PathState, name: str) -> _PathState:
+        """Attach the facts of `expr` to the fresh symbol `name` was just bound to."""
+        value = state.env.get(name)
+        if value is None:
+            return state
+        facts = self._value_facts(expr, before, value)
+        return state.clone_with(add_premises=facts) if facts else state
+
+    def _assign_call_result(self, name: str, call: CallExpr, ps: _PathState) -> Optional[_PathState]:
+        """State after `name = f(...)` when `f` has `ensures`, else None."""
+        ct = self.tc.call_targets.get(id(call))
+        if ct is None or ct.kind != "fn" or ct.name not in self.fn_defs or not self.fn_defs[ct.name].ensures:
+            return None
+        sym = self._fresh_sym(name)
+        aff = _Aff.var(sym)
+        extra = self._instantiate_callee_ensures(
+            self.fn_defs[ct.name], call.args, ps.env, aff, premises=ps.premises
+        )
+        vty = self._fn_var_types.get(name)
+        if vty is not None:
+            self._add_type_bounds(sym, vty, extra)
+        return ps.clone_with(add_premises=extra, set_var=(name, aff), add_havoc_syms=(sym,))
 
     def _check_expr_calls(self, fdef: FnDef, expr: Optional[Expr], st: _PathState) -> None:
         if expr is None:
@@ -2770,8 +2863,10 @@ class _ContractVerifier:
                 callee = self.fn_defs[ct.name]
                 if callee.requires:
                     call_env = dict(st.env)
+                    call_env.update(self._callee_consts(callee))
                     call_poly_env = dict(st.poly_env)
                     arg_havocs: Set[str] = set(st.havoc_syms)
+                    arg_facts: List[_Ineq] = []
                     for p, a in zip(callee.params, expr.args):
                         aa = _linearize_arith(a, st.env, tc=self.tc, premises=st.premises)
                         if aa is not None:
@@ -2781,6 +2876,7 @@ class _ContractVerifier:
                             sym = self._fresh_sym(p.name)
                             call_env[p.name] = _Aff.var(sym)
                             arg_havocs.add(sym)
+                            arg_facts.extend(self._value_facts(a, st, _Aff.var(sym)))
                             ap = _polynomialize_arith(
                                 a,
                                 st.env,
@@ -2805,7 +2901,7 @@ class _ContractVerifier:
                         ob_txt = f"{callee.name}: requires({format_expr_short(req)})"
                         req_elina: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
                         status, certs, cex, n_cg, reason = _prove_implication(
-                            st.premises,
+                            st.premises + tuple(arg_facts),
                             req,
                             call_env,
                             kind="contract_requires",
@@ -3132,6 +3228,8 @@ class _ContractVerifier:
                             else None
                         )
                         nst = self._havoc_var_in_state(ps, stmt.bind.name)
+                        if not call_muts:
+                            nst = self._bind_value_facts(nst, stmt.init, ps, stmt.bind.name)
                         if poly_val is not None:
                             nst = nst.clone_with(set_poly=(stmt.bind.name, poly_val))
                             havoc_aff = nst.env.get(stmt.bind.name)
@@ -3166,6 +3264,11 @@ class _ContractVerifier:
                             else:
                                 nxt.append(self._havoc_var_in_state(b_st, stmt.target.name))
                         continue
+                    if isinstance(rhs_e, CallExpr) and not call_muts:
+                        after = self._assign_call_result(stmt.target.name, rhs_e, ps)
+                        if after is not None:
+                            nxt.append(after)
+                            continue
                     brs = _linearize_arith_branches(rhs_e, ps.env, tc=self.tc, premises=ps.premises)
                     if brs is not None:
                         for g, a in brs:
@@ -3311,6 +3414,34 @@ class _ContractVerifier:
             else:
                 out.extend(self._exec_if_stmt(fdef, expr.else_branch, self._cap_states(f_in), return_pairs))
         return self._cap_states(out)
+
+    def _for_range_premises(
+        self, fdef: FnDef, stmt: ForStmt, entry: _PathState, body: _PathState
+    ) -> List[_Ineq]:
+        """`start <= v < end` for a `for` body, when neither bound can change in it."""
+        body_muts = _collect_mutated_vars(stmt.body, self.tc)
+        if stmt.var in body_muts:
+            return []
+        reads = {n.name for n in _walk_nodes((stmt.start, stmt.end)) if isinstance(n, IdentExpr)}
+        aliased: Set[str] = set()
+        for node in _walk_nodes(fdef.body):
+            if isinstance(node, UnaryExpr) and node.op == "&":
+                aliased.update(_extract_lvalue_base_names(node.operand)[0])
+        if reads & (body_muts | aliased | {stmt.var}):
+            return []
+        if any(name not in entry.env and f"{name}.len" not in entry.env for name in reads):
+            return []
+        var = body.env.get(stmt.var)
+        if var is None:
+            return []
+        out: List[_Ineq] = []
+        lo = _linearize_arith(stmt.start, entry.env, tc=self.tc, premises=entry.premises)
+        if lo is not None:
+            out.append(_Ineq.ge(var, lo))
+        hi = _linearize_arith(stmt.end, entry.env, tc=self.tc, premises=entry.premises)
+        if hi is not None:
+            out.append(_Ineq.le(var, hi if stmt.inclusive else hi.sub(_Aff.lit(1))))
+        return out
 
     def _loop_body_is_clean_for_decoupled(
         self, block: Block, mut_vars: Set[str], cond: Optional[Expr] = None
@@ -4283,7 +4414,10 @@ class _ContractVerifier:
             havoc_states: List[_PathState] = []
             for ps in entry_states:
                 hs = self._havoc_vars(ps, mut_vars)
-                self._check_block_calls_only(fdef, stmt.body, hs)
+                # Inside the body the loop variable is within its range; after
+                # the loop nothing is assumed about it.
+                in_body = hs.clone_with(add_premises=self._for_range_premises(fdef, stmt, ps, hs))
+                self._check_block_calls_only(fdef, stmt.body, in_body)
                 havoc_states.append(hs)
             return havoc_states
 
@@ -4325,6 +4459,33 @@ class _ContractVerifier:
         # Temporarily inject `lo <= i` into entry states as premise
         _ = lo_in_cond
         return self._verify_while_loop(fdef, synth_while, for_entry, return_pairs)
+
+
+def _walk_nodes(node: Any) -> Iterator[Any]:
+    """Every AST dataclass under `node`, including `node` itself."""
+    if isinstance(node, (tuple, list)):
+        for child in node:
+            yield from _walk_nodes(child)
+    elif is_dataclass(node) and not isinstance(node, SourceSpan):
+        yield node
+        for f in fields(node):
+            yield from _walk_nodes(getattr(node, f.name))
+
+
+def _bound_names(fdef: FnDef) -> Set[str]:
+    """Every name `fdef` might bind. Deliberately generous: a name listed here
+    only means a constant of that name is not assumed inside `fdef`."""
+    names: Set[str] = set()
+    for node in _walk_nodes(fdef):
+        if isinstance(node, (IdentExpr, NamedType)):
+            continue
+        for f in fields(node):
+            value = getattr(node, f.name)
+            if isinstance(value, str):
+                names.add(value)
+            elif isinstance(value, tuple):
+                names.update(v for v in value if isinstance(v, str))
+    return names
 
 
 def _has_unchecked_return(body: Block, checked: Sequence[Optional[Expr]]) -> bool:

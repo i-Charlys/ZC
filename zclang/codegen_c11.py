@@ -7361,6 +7361,69 @@ class _C11Codegen:
                 break
         return cur
 
+    def _ensures_range(self, call: CallExpr) -> Optional[Tuple[int, Optional[int]]]:
+        """Constant bounds the callee's `ensures` put on its integer result.
+
+        Only clauses that hold in every build are used: statically proved, or
+        checked at run time (`check`, `strict`), or asserted by `--contracts assume`.
+        """
+        ct = self.tc.call_targets.get(id(call))
+        if ct is None or ct.kind != "fn":
+            return None
+        fdef = self._all_fn_defs_by_name.get(ct.name)
+        if fdef is None or not fdef.ensures:
+            return None
+        params = {p.name for p in fdef.params}
+
+        def _const(e: Expr) -> Optional[int]:
+            if isinstance(e, LitExpr):
+                return e.value if e.kind == "int" and isinstance(e.value, int) else None
+            if isinstance(e, IdentExpr) and e.name not in params:
+                info = self.tc.consts.get(e.name)
+                return info.const_int if info is not None else None
+            return None
+
+        lo: Optional[int] = None
+        hi: Optional[int] = None
+
+        def _bound(op: str, left: Expr, right: Expr) -> None:
+            nonlocal lo, hi
+            if isinstance(right, IdentExpr) and right.name == "result":
+                op = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+                left, right = right, left
+            if not (isinstance(left, IdentExpr) and left.name == "result"):
+                return
+            c = _const(right)
+            if c is None:
+                return
+            if op in ("<", "<=", "=="):
+                top = c - 1 if op == "<" else c
+                hi = top if hi is None else min(hi, top)
+            if op in (">", ">=", "=="):
+                bottom = c + 1 if op == ">" else c
+                lo = bottom if lo is None else max(lo, bottom)
+
+        def _clause(e: Expr) -> None:
+            if isinstance(e, ChainedCmpExpr):
+                for k, op in enumerate(e.ops):
+                    _bound(op, e.operands[k], e.operands[k + 1])
+            elif isinstance(e, BinExpr):
+                if e.op == "&&":
+                    _clause(e.left)
+                    _clause(e.right)
+                else:
+                    _bound(e.op, e.left, e.right)
+
+        for ens in fdef.ensures:
+            if self._contracts_mode == "debug" and id(ens) not in self._contract_proved_ids:
+                continue
+            _clause(ens)
+        if lo is None and hi is None:
+            return None
+        ty = self.tc.type_of(call)
+        t_lo = _INT_TYPE_BOUNDS[ty.name][0] if isinstance(ty, PrimTy) and ty.name in _INT_TYPE_BOUNDS else 0
+        return (t_lo if lo is None else lo, hi)
+
     def _eval_guarded_const_range(
         self, expr: Expr, _depth: int = 0
     ) -> Optional[Tuple[int, Optional[int]]]:
@@ -7375,6 +7438,11 @@ class _C11Codegen:
         cv = self._const_int_expr(expr)
         if cv is not None and t_lo <= cv <= t_hi:
             return (cv, cv)
+
+        if isinstance(expr, CallExpr):
+            ens = self._ensures_range(expr)
+            if ens is not None:
+                return (max(t_lo, ens[0]), min(t_hi, ens[1]) if ens[1] is not None else t_hi)
 
         if isinstance(expr, IdentExpr):
             vb = self._lookup_var(expr.name)

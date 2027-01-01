@@ -460,7 +460,41 @@ fn sum_to(n: i64) -> i64
   - **`VIOLATED` (`E5201`–`E5204`):** compile error with exact integer counterexample.
   - **`RUNTIME_CHECKED` (`W5205`, or `E5205` with `--strict`):** degrades to checked runtime assertion.
 - `requires`, `ensures`, `invariant`, `decreases`, `result` are contextual (not reserved keywords).
+- The solver knows integer constants, the range of a `for` variable whose bounds do not change in the body, what a callee's `ensures` says about its result, and unsigned `%`, `&`, `>>`, `/` by a constant and `min`. Constant bounds from `ensures` also remove array bounds checks at the caller.
 - **`ghost` statements (0 B runtime cost):** `ghost x := ...` and `ghost { ... }` are type-checked normally but completely erased from emitted C11 code.
+
+### 8.1 Refinement Types (`type X = Base where ...`)
+
+```zc
+const CAP: u32 := 64u32
+type Slot = u32 where self < CAP
+type Percent = u64 where self <= 100u64
+
+struct Table { a: u32[64] }
+
+fn read(t: &Table, s: Slot) -> u32 { t.a[s] }     // no bounds check
+fn half(p: Percent) -> Percent { p / 2u64 }
+
+fn lookup(t: &Table, hash: u32) -> u32 {
+    s: Slot := hash % CAP                          // proved: no check
+    read(t, s) + read(t, Slot(hash >> 26u32))      // `Slot(x)` converts explicitly
+}
+```
+
+A refinement type is a number that always satisfies a condition on `self`. It is shorthand for contracts, so it costs nothing at run time when the condition is proved:
+
+- a parameter `p: Slot` adds `requires`, a return type `Slot` adds `ensures`;
+- `Slot(x)` is an identity function with that `requires`;
+- a local `s: Slot` is checked when initialised and on every assignment (`s += 1u32` too).
+
+An unproved conversion is a run-time check (`W5205`), and one that is provably wrong is a compile error (`E5201`). `--contracts` applies to it like to any other contract.
+
+- The condition may use only `self`, literals, constants and operators.
+- Allowed for parameters, return types and local variables. Struct fields, arrays, `?T`, generics and `extern` functions are rejected: nothing would check the condition there.
+- A refined variable cannot be passed by reference (`&x`, `&T` parameter), because the callee could write any value to it. Copy it into a base-type variable first.
+- `pub type` exports it. `type` is not a reserved word.
+
+The idea comes from [Blood](https://github.com/anomalyco/blood); the implementation is ZC's own.
 
 ---
 

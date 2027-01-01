@@ -110,6 +110,7 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.errors import SourceSpan, ZcError
+from zclang.refine import desugar_refinements
 from zclang.typesys import (
     BOOL_TY,
     CSTR_TY,
@@ -4155,7 +4156,7 @@ class _Monomorphizer:
 
 def monomorphize_program(prog: Program) -> Program:
     """Lower all `impl` blocks and monomorphize all generic functions/methods."""
-    return _Monomorphizer(prog).run()
+    return _Monomorphizer(desugar_refinements(prog)).run()
 
 
 __all__ = ["MAX_MONO_DEPTH", "monomorphize_program"]

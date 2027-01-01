@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from zclang.ast import (
+    RefinementTypeDef,
     ArrayFillExpr,
     ArrayInitEntry,
     ArrayLitExpr,
@@ -440,9 +441,49 @@ class Parser:
             )
         return AttrArg(key=None, value=key_tok.lexeme, span=key_tok.span)
 
+    def _at_refinement_type(self, offset: int) -> bool:
+        """`type` stays an ordinary identifier: only `type Name =` starts a declaration."""
+        head = self._peek(offset)
+        return (
+            head.kind == TokenKind.IDENT
+            and head.lexeme == "type"
+            and self._peek(offset + 1).kind == TokenKind.IDENT
+            and self._peek(offset + 2).kind == TokenKind.EQ
+        )
+
+    def _parse_refinement_type_def(self, attrs: Tuple[Attr, ...]) -> RefinementTypeDef:
+        first = self._cur()
+        is_pub = first.kind == TokenKind.KW_PUB
+        if is_pub:
+            self._advance()
+        self._advance()  # `type`
+        name_tok = self._advance()
+        self._advance()  # `=`
+        if attrs:
+            raise ZcError.single(code="E1005", message="attributes are not allowed on `type`", span=first.span)
+        base = self._parse_type()
+        where = self._cur()
+        if not (where.kind == TokenKind.IDENT and where.lexeme == "where"):
+            raise ZcError.single(
+                code="E1005",
+                message=f"expected `where <condition on self>` after `type {name_tok.lexeme} = ...`",
+                span=where.span,
+            )
+        self._advance()
+        pred = self._parse_expr()
+        return RefinementTypeDef(
+            name=name_tok.lexeme,
+            base=base,
+            pred=pred,
+            span=first.span.merge(pred.span),
+            is_pub=is_pub,
+        )
+
     def _parse_top_item(self) -> TopItem:
         attrs = self._parse_attrs()
         tok = self._cur()
+        if self._at_refinement_type(0) or (tok.kind == TokenKind.KW_PUB and self._at_refinement_type(1)):
+            return self._parse_refinement_type_def(attrs)
         if tok.kind == TokenKind.KW_PUB:
             pub_tok = self._advance()
             ntok = self._cur()

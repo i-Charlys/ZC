@@ -264,6 +264,17 @@ class LinkDecl(TopItem):
 
 
 @dataclass(frozen=True)
+class RefinementTypeDef(TopItem):
+    """`[pub] type Name = Base where pred`: `Base` values for which `pred(self)` holds."""
+
+    name: str
+    base: TypeExpr
+    pred: Expr
+    span: SourceSpan
+    is_pub: bool = False
+
+
+@dataclass(frozen=True)
 class ComptimeIfTop(TopItem):
     """Top-level conditional compilation `comptime if cond { ... } else { ... }`."""
 
