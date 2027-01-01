@@ -177,6 +177,53 @@ fn main() -> i32 {
                                 f"--cflag=-DZC_PHASE_PAR_MIN_NS={min_ns}", "-o", str(exe)], cwd=ROOT, check=True)
                 self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
 
+    def test_skipping_an_optional_phase_cannot_change_the_result(self):
+        head = """
+table T [cap 4] { a: i64, b: i64 }
+table U [cap 4] { a: i64 }
+fn grow() { _h := U.spawn(1) }
+"""
+        for phases, says in (
+            ("phase O optional writes(T.a) { for r in T { r.a = 1 } }\nphase R writes(T.b) reads(T.a) { for r in T { r.b = r.a } }", "`T.a`"),
+            ("phase O optional writes(T.a) { for r in T { r.a = 1 } }\nphase R writes(T.a) { for r in T { r.a = 2 } }", "`T.a`"),
+            ("phase O optional writes(U.a) { grow() }\nphase R writes(T.b) { for r in T { r.b = U.count() } }", "rows of `U`"),
+            ("phase O optional { raw { } }", "`raw`"),
+        ):
+            with self.assertRaises(ZcError) as cm:
+                check_program(parse_source(head + phases + "\nfn main() -> i64 { 0 }", filename="o.zc"))
+            self.assertIn(says, str(cm.exception), phases)
+        # Reading what the others compute is what an optional phase is for.
+        check_program(parse_source(head + "phase R writes(T.a) { for r in T { r.a = 1 } }\n"
+                                   "phase O optional reads(T.a) writes(T.b) { for r in T { r.b = r.a } }\n"
+                                   "fn main() -> i64 { 0 }", filename="o.zc"))
+
+    @unittest.skipUnless(shutil.which("cc") or shutil.which("gcc"), "needs a C compiler")
+    def test_optional_phases_are_skipped_without_budget(self):
+        src = """
+table T [cap 4] { a: i64, spark: i64, dust: i64 }
+phase Move writes(T.a) { for r in T { r.a = r.a + 1 } }
+phase Sparks optional writes(T.spark) { for r in T { r.spark = r.spark + 1 } }
+phase Dust optional every 2 reads(T.a) writes(T.dust) { for r in T { r.dust = r.dust + r.a } }
+fn main() -> i32 {
+    _h := T.spawn(0, 0, 0)
+    for t in 1i32..11i32 { run_phases_within(0, Move, Sparks) }
+    for t in 1i32..11i32 { run_phases_within(1000000000, Move, Sparks) }
+    for t in 1i32..11i32 { run_phases_at_within(t, 1000000000, Move, Dust) }
+    for t in 1i32..11i32 { run_phases_at_within(t, 0i64 - 5, Move, Dust) }
+    for t in 1i32..6i32 { run_phases(Move, Sparks) }
+    code: i64 := 0
+    for r in T { code = r.a * 1000000 + r.spark * 1000 + r.dust }
+    if code == 45015130 { 0i32 } else { 1i32 }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "o.zc").write_text(src, encoding="utf-8")
+            for i, min_ns in enumerate(("0u", "1000000000000u")):
+                exe = Path(tmp) / f"o{i}.exe"
+                subprocess.run([sys.executable, "-B", "-m", "zclang", str(Path(tmp) / "o.zc"),
+                                f"--cflag=-DZC_PHASE_PAR_MIN_NS={min_ns}", "-o", str(exe)], cwd=ROOT, check=True)
+                self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+
     @unittest.skipUnless(shutil.which("cc") or shutil.which("gcc"), "needs a C compiler")
     def test_same_result_on_one_core_or_several(self):
         with tempfile.TemporaryDirectory() as tmp:

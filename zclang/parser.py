@@ -1336,6 +1336,7 @@ class Parser:
         seen_on = False
         every: Optional[Expr] = None
         after: Optional[Expr] = None
+        optional = False
 
         while not self._at(TokenKind.LBRACE) and not self._at(TokenKind.EOF):
             ct = self._cur()
@@ -1397,6 +1398,9 @@ class Parser:
                 self._expect(
                     TokenKind.RPAREN, "expected `)` or `,` inside `phase` `transitions(...)` clause"
                 )
+            elif ct.kind == TokenKind.IDENT and ct.lexeme == "optional" and not optional:
+                self._advance()  # contextual `optional`
+                optional = True
             elif ct.kind == TokenKind.IDENT and ct.lexeme == "every":
                 if every is not None:
                     raise ZcError.single(
@@ -1435,7 +1439,7 @@ class Parser:
                 raise ZcError.single(
                     code="E1005",
                     message=(
-                        f"expected `reads(...)`, `writes(...)`, `transitions(...)`, `every N [after K]`, `on <space>`, or `{{` "
+                        f"expected `reads(...)`, `writes(...)`, `transitions(...)`, `every N [after K]`, `optional`, `on <space>`, or `{{` "
                         f"in `phase {name_tok.lexeme}`, found `{ct.lexeme or ct.kind.value}`"
                     ),
                     span=ct.span,
@@ -1455,6 +1459,7 @@ class Parser:
             exec_space=exec_space,
             every=every,
             after=after,
+            optional=optional,
         )
 
     def _parse_phase_count(self, clause: str) -> Expr:
