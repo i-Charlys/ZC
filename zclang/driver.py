@@ -1587,6 +1587,9 @@ def build_cc_compile_flags(
         flags.extend(
             ["-Wno-self-assign", "-Wno-parentheses-equality", "-Wno-tautological-constant-out-of-range-compare"]
         )
+    if cc_kind in ("clang", "zig"):
+        # One long `a + b + ...` becomes that many parentheses; Clang stops at 256 by default.
+        flags.append("-fbracket-depth=8192")
     if tiny:
         flags.extend(["-ffunction-sections", "-fdata-sections"])
     if cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0":
@@ -5071,8 +5074,43 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
-    cli_prog = prog if prog is not None else _default_prog_name()
+    """Run one command. Input nested too deeply ends in E1010, not in a Python traceback."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    limit = sys.getrecursionlimit()
+    # Since 3.12 Python frames no longer use the C stack, so a deeper limit is safe there.
+    if sys.version_info >= (3, 12):
+        sys.setrecursionlimit(max(limit, 20_000))
+    try:
+        return _run_command(raw_argv, prog=prog)
+    except RecursionError:
+        err = ZcError.single(
+            code="E1010",
+            message="nesting is too deep for the compiler (brackets, blocks, types or one operator chain)",
+            hint="name intermediate values with `x := ...` or move inner blocks into functions",
+        )
+        mode = "human"
+        for i, arg in enumerate(raw_argv):
+            if arg.startswith("--diag="):
+                mode = arg.split("=", 1)[1]
+            elif arg == "--diag" and i + 1 < len(raw_argv):
+                mode = raw_argv[i + 1]
+        print(
+            _format_diagnostics_for_mode(
+                err.diagnostics,
+                diag_mode=mode,
+                primary_file=next((a for a in raw_argv if a.endswith(".zc")), "<input>"),
+                source="",
+                exit_code=err.exit_code,
+            ),
+            file=sys.stderr,
+        )
+        return err.exit_code
+    finally:
+        sys.setrecursionlimit(limit)
+
+
+def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
+    cli_prog = prog if prog is not None else _default_prog_name()
 
     if raw_argv:
         sub = raw_argv[0]

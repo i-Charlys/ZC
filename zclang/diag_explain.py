@@ -148,6 +148,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
     ),
     # ------------------------------------------------------------------
     # E2xxx: Typechecking, Contracts, Law of Exclusivity, Definite Assign
+    ErrorExplanation(
+        code="E1010",
+        title="Source nested too deeply",
+        category="Syntax",
+        cause="Brackets, blocks, types or one operator chain are nested beyond what the compiler can walk.",
+        bad="x := ((((((((((/* thousands of levels */ 1))))))))))",
+        good="a := 1\nx := a + 1",
+        fix="Name intermediate values with `x := ...`, or move inner blocks into functions.",
+    ),
     # ------------------------------------------------------------------
     ErrorExplanation(
         code="E2001",
