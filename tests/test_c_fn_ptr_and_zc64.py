@@ -763,6 +763,7 @@ class TestNative64Zc(unittest.TestCase):
             self.assertIn(f"fn {name}(", zc)
 
     @unittest.skipUnless(CC, "no C compiler")
+    @unittest.skipIf(sys.platform == "darwin", "reads ELF section names, which Mach-O does not have")
     def test_exported_symbol_keeps_its_section(self) -> None:
         src = '__attribute__((section(".text.fast"))) unsigned long id(unsigned long x) { return x; }\n'
         with tempfile.TemporaryDirectory() as d:
